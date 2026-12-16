@@ -31,7 +31,7 @@ then boot it with `scripts/qemu-test.py --disk COPY --shots 90,180,270`.
 | out/d2 | dirty, `macbox` | Finder with no alert (out/d2/shot-270s.png). S50 printed "was not unmounted cleanly; Mac OS will check it". |
 | out/c2 | clean, `macbox` | Finder with no alert. |
 | out/rt1 | dirty, MountCheck patch off | Flashing "?" disk, with macbox still alive. |
-| out/fin-dirty, out/fin-clean | as d2 and c2, final build | see "Final check" below |
+| out/fin-dirty2, out/fin-clean2 | as d2 and c2, final build (commit 20b63b0), `-icount shift=7` | see "Final check" below |
 
 ## 2. Colour
 
@@ -285,3 +285,19 @@ ROM has set up the vectors again. Not fixed. Shut Down was not tested;
 killing macbox from Linux still works.
 
 ## Final check
+
+Final build (commit 20b63b0, out/initramfs.cpio.gz built with SKIP_KERNEL=1
+against the prebuilt out/vmlinux), QEMU q800, 128 MB, `-icount shift=7`.
+The guest was started with the session's qstart.sh, which runs
+qemu-system-m68k like qemu-test.py but adds FIFO serial and the extra
+arguments. The MDB counts were read from the qcow2 overlay after the run.
+
+| run | disk | S50macbox | screen (about 5 min) | macbox | MDB after (drAtrb, root files, files) |
+|---|---|---|---|---|---|
+| out/fin-dirty2 | out/dirty.dsk (system753 with drAtrb bit 8 clear) | "removed Shutdown Check", "was not unmounted cleanly; Mac OS will check it" | Finder, no alert (out/fin-dirty2/s1.png) | alive, no signal or exception lines in the log | 0003, 3, 445: MountCheck corrected the counts Linux left (2, 444) |
+| out/fin-clean2 | images/system753.dsk | "removed Shutdown Check" | Finder, no alert (out/fin-clean2/s1.png) | alive, as above | 0000, 2, 444: no MountCheck |
+
+The same disks without `-icount` (out/fin-dirty, out/fin-clean) ran into the
+guest livelock described in section 4, while the host's load average was
+50-60. fin-clean had reached the Finder at 350 s. fin-dirty was still on
+"Starting up..." with the kernel spinning in hrtimer code.
