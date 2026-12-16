@@ -27,3 +27,18 @@ General Controls "Warn me if computer was shut down improperly" checkbox,
 stored as bit 0x40 of the 'Smrt' 0 resource in
 System Folder:Preferences:General Controls Prefs; scripts/mac-shutdown-warning.py
 DISK --off clears it in a raw disk image (use it on images we build).
+
+## QEMU q800: SCSI reads over 128 KiB stall (root on disk)
+
+On QEMU 11.1.2 q800 a READ larger than 128 KiB (QEMU's scsi-disk buffer)
+stalls in the ESP pseudo-DMA; Linux aborts and resets the bus every 30 s.
+It shows up as soon as the root filesystem is on the SCSI disk (page-cache
+readahead makes requests of up to 4 MB). Workaround in rootfs/init:
+`max_sectors_kb` = 128 for every sd disk. Details in docs/disk-boot.md.
+
+## QEMU q800: Linux sometimes freezes in hrtimer / VIA1 clock code
+
+Seen in 3 of 6 real-ROM boots of an already-used disk (docs/disk-boot.md):
+no serial echo, CPU at IPL 7 in `__hrtimer_run_queues` / `ktime_get` /
+`mac_read_clk` for minutes. Probably the same VIA1 clocksource glitch that
+made CLOCK_MONOTONIC jump ~5480 s for the macbox tick thread. Not root-caused.

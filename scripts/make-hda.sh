@@ -33,6 +33,9 @@
 #   CMDLINE   kernel command line (default below)
 #   DELAY     Penguin boot delay in seconds (default 3)
 #   RAMSIZE   macbox ramsize in MB written to /etc/macbox/prefs (default: keep)
+#   MAC_MINIMAL 1: rename Extensions and Control Panels to "... (Disabled)",
+#             as Extensions Manager does, so Penguin gets enough memory on an
+#             8 MB machine in 24-bit mode (SE/30, IIcx, LC II; docs/disk-boot.md)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -102,6 +105,11 @@ H hmkdir ":$sysf:Startup Items" 2>/dev/null || true
 H hdel ":$sysf:Startup Items:Boot Linux" 2>/dev/null || true
 H hcopy -m "$bootlinux" ":$sysf:Startup Items:Boot Linux"
 H hdel ":Shutdown Check" 2>/dev/null && echo "removed Shutdown Check" || true
+if [ "${MAC_MINIMAL:-0}" = 1 ]; then
+    for d in Extensions "Control Panels"; do
+        H hrename ":$sysf:$d" ":$sysf:$d (Disabled)" && echo "disabled $d"
+    done
+fi
 H hls -la ":$sysf:Startup Items"
 H humount >/dev/null
 python3 scripts/mac-shutdown-warning.py "$work/mac.hfs" --off

@@ -29,7 +29,7 @@ ap.add_argument("--at", action="append", default=[])
 ap.add_argument("--mon", action="append", default=[])
 ap.add_argument("--pram")
 ap.add_argument("--graphic", default="800x600x8")
-ap.add_argument("--keep-overlay", action="store_true")
+ap.add_argument("--keep-overlay", action="store_true", help="keep OUT/disk-overlay.qcow2 (the disk after this run)")
 a = ap.parse_args()
 os.chdir(os.path.join(os.path.dirname(__file__), ".."))
 os.makedirs(a.out, exist_ok=True)
@@ -37,7 +37,9 @@ mon = os.path.abspath(f"{a.out}/monitor.sock")
 if os.path.exists(mon): os.unlink(mon)
 ovl = os.path.abspath(f"{a.out}/disk-overlay.qcow2")
 if os.path.exists(ovl): os.unlink(ovl)
-subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.hda), ovl], check=True)
+# a .qcow2 --hda (e.g. a kept overlay of an earlier run) is a second boot of that disk state
+subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2" if a.hda.endswith(".qcow2") else "raw",
+                "-b", os.path.abspath(a.hda), ovl], check=True)
 args = ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-bios", a.rom,
         "-display", "none", "-serial", "stdio", "-g", a.graphic,
         "-monitor", f"unix:{mon},server,nowait",

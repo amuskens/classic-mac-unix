@@ -8,6 +8,6 @@ R=${RETRO68:-$HOME/repo/toolchain/Retro68-build/toolchain}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "$R/bin/m68k-apple-macos-gcc" -Os -Wall -Wno-multichar -o "$tmp/code.bin" bootlinux.c
-"$R/bin/Rez" "$R/RIncludes/Retro68APPL.r" -I"$R/RIncludes" \
+"$R/bin/Rez" bootlinux.r -I"$R/RIncludes" \
     --copy "$tmp/code.bin" -o BootLinux.bin -t APPL -c BtLx
 ls -l BootLinux.bin
