@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Boot a Mac disk image on QEMU q800 with the REAL Quadra ROM (no -kernel):
+the ROM boots Mac OS from the SCSI disk, as on a real Quadra 610/650/800.
+
+  scripts/qemu-rom-boot.py --hda out/HD00_512.hda --out out/rom1 --every 20 --total 900 \
+      [--ram 128] [--pram out/pram.img] [--wait-for TEXT] [--at SECS:CMD] [--mon SECS:CMD]
+
+The disk is attached through a qcow2 overlay in --out (never modified).
+Serial port A/B (whichever Linux calls ttyS0 on q800) goes to OUT/serial.log.
+Screenshots every --every seconds (OUT/shot-NNNs.png) and at the end.
+--wait-for: stop early (after a final screenshot plus --after seconds) once
+TEXT appears on the serial console. --at SECS:CMD types CMD + Return on the
+serial console SECS after TEXT was seen ("+SECS") or after start ("SECS").
+--mon SECS:CMD runs a QEMU monitor command at SECS after start.
+--pram FILE keeps the 256-byte PRAM in FILE (if=mtd; created zeroed).
+"""
+import argparse, os, socket, subprocess, sys, time
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--hda", required=True)
+ap.add_argument("--rom", default="images/quadra.rom")
+ap.add_argument("--ram", type=int, default=128)
+ap.add_argument("--out", default="out/rom-boot")
+ap.add_argument("--every", type=float, default=30)
+ap.add_argument("--total", type=float, default=900)
+ap.add_argument("--wait-for")
+ap.add_argument("--after", type=float, default=0, help="seconds to keep running after --wait-for text")
+ap.add_argument("--at", action="append", default=[])
+ap.add_argument("--mon", action="append", default=[])
+ap.add_argument("--pram")
+ap.add_argument("--graphic", default="800x600x8")
+ap.add_argument("--keep-overlay", action="store_true")
+a = ap.parse_args()
+os.chdir(os.path.join(os.path.dirname(__file__), ".."))
+os.makedirs(a.out, exist_ok=True)
+mon = os.path.abspath(f"{a.out}/monitor.sock")
+if os.path.exists(mon): os.unlink(mon)
+ovl = os.path.abspath(f"{a.out}/disk-overlay.qcow2")
+if os.path.exists(ovl): os.unlink(ovl)
+subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.hda), ovl], check=True)
+args = ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-bios", a.rom,
+        "-display", "none", "-serial", "stdio", "-g", a.graphic,
+        "-monitor", f"unix:{mon},server,nowait",
+        "-nic", "user,model=dp83932",
+        "-drive", f"file={ovl},format=qcow2,if=none,id=hd0", "-device", "scsi-hd,drive=hd0,scsi-id=0"]
+if a.pram:
+    if not os.path.exists(a.pram):
+        open(a.pram, "wb").write(bytes(256))
+    args += ["-drive", f"file={os.path.abspath(a.pram)},format=raw,if=mtd"]
+print(" ".join(args))
+qemu = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+os.set_blocking(qemu.stdout.fileno(), False)
+log = open(f"{a.out}/serial.log", "wb")
+t0 = time.time()
+seen_at = None
+buf = b""
+
+def monitor(cmd):
+    s = socket.socket(socket.AF_UNIX); s.connect(mon); s.sendall(cmd.encode() + b"\n")
+    time.sleep(0.5); s.settimeout(0.5); out = b""
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d: break
+            out += d
+    except OSError:
+        pass
+    s.close()
+    return out.decode(errors="replace")
+
+def shot(name):
+    p = os.path.abspath(f"{a.out}/{name}")
+    monitor(f"screendump {p}.ppm")
+    subprocess.run(["sips", "-s", "format", "png", f"{p}.ppm", "--out", f"{p}.png"], capture_output=True)
+    try: os.unlink(f"{p}.ppm")
+    except OSError: pass
+
+events = []  # (abs-or-rel, secs, kind, arg)
+for m in a.at:
+    s, c = m.split(":", 1)
+    events.append((s.startswith("+"), float(s.lstrip("+")), "sh", c))
+for m in a.mon:
+    s, c = m.split(":", 1)
+    events.append((s.startswith("+"), float(s.lstrip("+")), "mon", c))
+done = set()
+next_shot = a.every
+time.sleep(1)
+while True:
+    now = time.time() - t0
+    try: chunk = qemu.stdout.read(4096)
+    except BlockingIOError: chunk = None
+    if chunk:
+        log.write(chunk); log.flush(); sys.stdout.buffer.write(chunk); sys.stdout.flush()
+        buf = (buf + chunk)[-65536:]
+        if a.wait_for and seen_at is None and a.wait_for.encode() in buf:
+            seen_at = now
+            print(f"\n*** {a.wait_for!r} seen at {now:.0f}s")
+            shot(f"seen-{int(now)}s")
+    elif qemu.poll() is not None:
+        print("\n*** qemu exited"); break
+    else:
+        time.sleep(0.05)
+    for i, (rel, secs, kind, arg) in enumerate(events):
+        if i in done: continue
+        if rel and seen_at is None: continue
+        if now >= (seen_at if rel else 0) + secs:
+            done.add(i)
+            if kind == "sh":
+                qemu.stdin.write(arg.encode() + b"\n"); print(f"\n*** {now:.0f}s serial: {arg}")
+            else:
+                r = monitor(arg); print(f"\n*** {now:.0f}s monitor: {arg}")
+                open(f"{a.out}/monitor.log", "a").write(f"[{now:.0f}s] {arg}\n{r}\n")
+    if a.every and now >= next_shot:
+        shot(f"shot-{int(next_shot):04d}s"); next_shot += a.every
+    pending = [e for i, e in enumerate(events) if i not in done]
+    if now >= a.total or (seen_at is not None and now >= seen_at + a.after and not pending):
+        break
+shot("final")
+try: monitor("quit")
+except OSError: pass
+try: qemu.wait(10)
+except subprocess.TimeoutExpired: qemu.kill()
+if not a.keep_overlay:
+    os.unlink(ovl)
+print(f"\n*** {time.time() - t0:.0f}s; log {a.out}/serial.log; final screenshot {a.out}/final.png")
+sys.exit(0 if (not a.wait_for or seen_at is not None) else 1)
