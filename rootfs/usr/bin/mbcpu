@@ -1,0 +1,16 @@
+#!/bin/sh
+# mbcpu [INTERVAL] [COUNT]: macbox CPU use (whole process) every INTERVAL
+# seconds (default 5): uptime, user %, sys % of one CPU, and the totals in
+# clock ticks (USER_HZ = 100). Used for the old-vs-new trap path numbers in
+# docs/kernel-personality.md.
+iv=${1:-5}; n=${2:-1000000}
+pid=$(pidof macbox) || { echo "mbcpu: macbox not running"; exit 1; }
+snap() { set -- $(cat /proc/$pid/stat 2>/dev/null); u=${14:-0}; s=${15:-0}; read t _ < /proc/uptime; }
+snap; u0=$u; s0=$s; t0=$t
+while [ "$n" -gt 0 ] && [ -d /proc/$pid ]; do
+    sleep "$iv"; snap
+    awk -v t="$t" -v t0="$t0" -v u="$u" -v u0="$u0" -v s="$s" -v s0="$s0" 'BEGIN {
+        d = t - t0; if (d <= 0) d = 1
+        printf "mbcpu t=%.1f user %.1f%% sys %.1f%% (total user %d sys %d ticks)\n", t, (u-u0)/d, (s-s0)/d, u, s }'
+    u0=$u; s0=$s; t0=$t; n=$((n-1))
+done

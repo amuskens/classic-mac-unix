@@ -24,7 +24,38 @@ if [ ! -d "$KDIR" ] && [ "${SKIP_KERNEL:-0}" != 1 ]; then
           "$WORK/dl/linux-$KERNEL_VERSION.tar.xz"
     tar -C "$WORK" -xf "$WORK/dl/linux-$KERNEL_VERSION.tar.xz"
 fi
+# Apply patches/kernel/*.patch idempotently. $KDIR/.apple-linux-patches/ keeps
+# the set that is applied (copies + hash). When the set changes, the old one
+# is reverse-applied (keeping the objects of untouched files), then the new
+# one applied; if that fails, the tree is extracted afresh.
+kernel_patches() {
+    local st=$KDIR/.apple-linux-patches want p
+    want=$(cat "$SRC"/patches/kernel/*.patch 2>/dev/null | sha256sum | cut -c1-16)
+    [ "$(cat "$st/hash" 2>/dev/null)" = "$want" ] && return 0
+    if [ -d "$st" ]; then
+        for p in $(ls -r "$st"/*.patch 2>/dev/null); do
+            patch -d "$KDIR" -p1 -R -s -f --dry-run < "$p" >/dev/null || return 1
+            patch -d "$KDIR" -p1 -R -s -f --no-backup-if-mismatch < "$p" || return 1
+            echo "kernel: reverted $(basename "$p")"
+        done
+    fi
+    rm -rf "$st"; mkdir -p "$st"
+    for p in "$SRC"/patches/kernel/*.patch; do
+        [ -e "$p" ] || continue
+        patch -d "$KDIR" -p1 -N -s -f --dry-run < "$p" >/dev/null || return 1
+        patch -d "$KDIR" -p1 -N -s -f --no-backup-if-mismatch < "$p" || return 1
+        cp "$p" "$st/"
+        echo "kernel: applied $(basename "$p")"
+    done
+    echo "$want" > "$st/hash"
+}
 if [ "${SKIP_KERNEL:-0}" != 1 ]; then
+    if ! kernel_patches; then
+        echo "kernel: patch set does not apply to $KDIR; extracting a fresh tree"
+        rm -rf "$KDIR"
+        tar -C "$WORK" -xf "$WORK/dl/linux-$KERNEL_VERSION.tar.xz"
+        kernel_patches || { echo "kernel: patches/kernel/*.patch do not apply" >&2; exit 1; }
+    fi
     cd "$KDIR"
     make -s allnoconfig KCONFIG_ALLCONFIG="$SRC/config/kernel.fragment"
     # Report fragment options that did not stick (renamed/unavailable symbols).

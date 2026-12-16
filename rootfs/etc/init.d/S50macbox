@@ -27,6 +27,9 @@ if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/c
         umount /tmp/macdisk
     fi
 fi
+# "nomacpers" on the kernel command line forces the old SIGILL trap path
+# (same as MACBOX_PERSONALITY=0; see docs/kernel-personality.md).
+grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
 (
     cd /root
     HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1
