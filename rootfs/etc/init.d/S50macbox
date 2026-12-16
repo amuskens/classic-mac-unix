@@ -6,6 +6,23 @@ grep -qw macbox /proc/cmdline || exit 0
 [ -x /usr/bin/macbox ] || { echo "macbox: not installed"; exit 0; }
 [ -f /etc/macbox/ROM ] || { echo "macbox: no ROM in /etc/macbox/ROM"; exit 0; }
 [ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }
+# macbox usually dies with the machine instead of shutting the Mac down. Mac OS
+# 7.5 keeps an invisible "Shutdown Check" file in the startup volume's root
+# while it runs and deletes it on a proper Shut Down; if the file is there at
+# startup it shows "This computer may not have been shut down properly". Delete
+# it before macbox starts. Linux mounts an uncleanly unmounted HFS volume
+# read-only, so mark the volume clean first (hfsclean). This hides the warning;
+# it does not check the volume.
+DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
+if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ]; then
+    /usr/bin/hfsclean "$DISK"
+    mkdir -p /tmp/macdisk
+    if mount -t hfs "$DISK" /tmp/macdisk 2>/dev/null; then
+        [ -e "/tmp/macdisk/Shutdown Check" ] && rm -f "/tmp/macdisk/Shutdown Check" &&
+            echo "macbox: removed Shutdown Check from $DISK"
+        umount /tmp/macdisk
+    fi
+fi
 (
     cd /root
     HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1

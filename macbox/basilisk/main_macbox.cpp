@@ -174,6 +174,10 @@ void QuitEmulator(void)
 // Tick thread heartbeat and current step, for the SIGUSR2 sampler
 static volatile uint32 tick_heartbeat;
 static volatile int tick_step;
+// Clock reads that jumped implausibly (seen under QEMU: one CLOCK_MONOTONIC
+// read ~5480 s = 2^32 VIA cycles ahead, which parked this thread for 90 min)
+static volatile uint32 tick_glitches;
+static volatile int32 tick_glitch_sec;	// last bogus read minus a fresh one
 
 static void *tick_func(void *arg)
 {
@@ -197,12 +201,31 @@ static void *tick_func(void *arg)
 		// 60.15 Hz: 16625 us
 		next.tv_nsec += 16625000;
 		if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
-		tick_step = 1;
-		while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) ;
+		// Never sleep towards a deadline far beyond the current time: a single
+		// bad clock read must not stop the Mac's clock.
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (now.tv_sec > next.tv_sec + 1)	// fell far behind (host stalled): resync
+		if (next.tv_sec > now.tv_sec + 1) {
+			tick_glitches++;
+			tick_glitch_sec = (int32)(next.tv_sec - now.tv_sec);
 			next = now;
+		}
+		tick_step = 1;
+		while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) ;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec > next.tv_sec + 1) {
+			// Far behind: either the host really stalled (resync) or this read
+			// is bogus. Read again; only a confirmed stall moves the schedule.
+			struct timespec chk;
+			clock_gettime(CLOCK_MONOTONIC, &chk);
+			if (chk.tv_sec > next.tv_sec + 1 && chk.tv_sec <= now.tv_sec + 1)
+				next = now = chk;
+			else {
+				tick_glitches++;
+				tick_glitch_sec = (int32)(now.tv_sec - chk.tv_sec);
+				now = chk;
+			}
+		}
 		if (tick_inhibit)
 			continue;
 
@@ -530,10 +553,10 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	uint32 pc = g[R_PC];
 	int n = snprintf(buf, sizeof buf,
 		"macbox: sample pc %08x (%s) sr %04x emulsr %04x a7 %08x ticks %u\n"
-		"  traps total: atrap %u emulop %u priv %u irq %u  tick thread: heartbeat %u step %d intflags %x",
+		"  traps total: atrap %u emulop %u priv %u irq %u  tick thread: heartbeat %u step %d glitches %u (last %d s) intflags %x",
 		(unsigned)pc, pc >= 0x80000000 ? "host" : "Mac", (unsigned)g[R_PS], EmulatedSR,
 		(unsigned)g[R_A7], (unsigned)ReadMacInt32(0x16a),
-		stat_atrap, stat_emulop, stat_priv, stat_irq, tick_heartbeat, tick_step, InterruptFlags);
+		stat_atrap, stat_emulop, stat_priv, stat_irq, tick_heartbeat, tick_step, tick_glitches, tick_glitch_sec, InterruptFlags);
 	write(2, buf, n);
 	if (dt > 0) {
 		n = snprintf(buf, sizeof buf, "   per second: atrap %.0f emulop %.0f priv %.0f irq %.0f",
