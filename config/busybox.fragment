@@ -1,0 +1,6 @@
+# Applied on top of BusyBox defconfig.
+CONFIG_STATIC=y
+CONFIG_EXTRA_CFLAGS="-Os"
+# Broken against current kernel headers / not needed
+CONFIG_TC=n
+CONFIG_FEATURE_TC_INGRESS=n

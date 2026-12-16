@@ -1,0 +1,16 @@
+#!/bin/sh
+hostname aux68
+echo
+echo "  Apple-Linux (working name) - booted on $(uname -m), kernel $(uname -r)"
+grep -E '^(CPU|MMU|FPU|Model|System Memory)' /proc/hardware 2>/dev/null | sed 's/^/  /'
+echo "  $(free -k | awk '/Mem:/ {printf "RAM: %d KB total, %d KB free", $2, $4}')"
+echo
+ifconfig lo 127.0.0.1 up
+if ifconfig eth0 >/dev/null 2>&1; then
+    ifconfig eth0 up
+    udhcpc -i eth0 -q -n -t 3 -s /etc/udhcpc.script >/dev/null 2>&1 && \
+        echo "  eth0: $(ifconfig eth0 | awk '/inet addr/ {print $2}')"
+fi
+# macbox maps Mac OS low memory at address 0.
+# TODO: scope this to macbox processes (kernel personality) instead of system-wide.
+echo 0 > /proc/sys/vm/mmap_min_addr
