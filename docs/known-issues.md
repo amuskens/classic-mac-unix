@@ -54,13 +54,15 @@ which repairs the volume's counts. Verified on QEMU q800, 128 MB:
 that were clean before; on a multi-partition disk Mac OS then checks all of
 them. Harmless, but slower.
 
-## Mac "Restart" hangs macbox
+## Mac "Restart" ends macbox (it used to hang)
 
-Special -> Restart in the Finder writes the preferences, resets the Mac
-("macbox: Mac reset #2" in /var/log/macbox.log) and then hangs: no A-traps,
-Ticks stuck at 0xffffffff, the CPU looping in the ROM's exception code
-(0200280e/0200282a/020026a0). Not fixed (Shut Down was not tested). Details in
-docs/macbox-robustness.md.
+Special -> Restart, and the Restart button of a system error box, reset the
+Mac. Re-running the ROM in the same process hung (no A-traps, Ticks stuck at
+0xffffffff, the CPU looping in the ROM's exception code). Now any reset after
+the boot ends macbox with exit status 0 ("macbox: Mac restart requested;
+exiting"), as docs/macbox-design.md specifies; S50macbox prints "macbox
+exited with status 0" on the console. Nothing restarts the box yet (a
+supervisor is planned).
 
 ## "This computer may not have been shut down properly"
 

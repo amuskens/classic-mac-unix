@@ -86,7 +86,19 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 
 		case M68K_EMUL_OP_RESET: {			// MacOS reset
 			D(bug("*** RESET ***\n"));
-			{ static int resets; fprintf(stderr, "macbox: Mac reset #%d\n", ++resets); }
+			{
+				static int resets;
+				fprintf(stderr, "macbox: Mac reset #%d\n", ++resets);
+				// macbox: the first reset is the boot. A later one is the
+				// Mac's Restart (Special menu, a system error's Restart
+				// button): end the box with exit 0 (docs/macbox-design.md);
+				// re-running the ROM in the same process hangs. S50macbox
+				// (or a supervisor) decides what happens next.
+				if (resets > 1) {
+					fprintf(stderr, "macbox: Mac restart requested; exiting\n");
+					QuitEmulator();
+				}
+			}
 			tick_inhibit = true;
 			CDROMRemount(); // for System 7.x
 			TimerReset();
