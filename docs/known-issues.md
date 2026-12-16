@@ -54,6 +54,14 @@ which repairs the volume's counts. Verified on QEMU q800, 128 MB:
 that were clean before; on a multi-partition disk Mac OS then checks all of
 them. Harmless, but slower.
 
+## Mac "Restart" hangs macbox
+
+Special -> Restart in the Finder writes the preferences, resets the Mac
+("macbox: Mac reset #2" in /var/log/macbox.log) and then hangs: no A-traps,
+Ticks stuck at 0xffffffff, the CPU looping in the ROM's exception code
+(0200280e/0200282a/020026a0). Not fixed (Shut Down was not tested). Details in
+docs/macbox-robustness.md.
+
 ## "This computer may not have been shut down properly"
 
 Not a bug in macbox: General Controls keeps an invisible "Shutdown Check" file
@@ -76,7 +84,11 @@ not cache flushes) with pc, opcode, SR, d0/d1/a0/a1/a7 and the top 8 stack
 longs, and writes them to /var/log/macbox.trace when macbox crashes or gets
 SIGUSR2. `MACBOX_BREAK=f970,fb3c` puts an ILLEGAL instruction at those ROM
 offsets; reaching one prints the registers and 48 stack longs, writes the
-trace and exits. The SIGSEGV report now includes the Mac stack, the trap
+trace and exits. `MACBOX_BREAK=f456:fe00` writes that opcode instead of
+ILLEGAL (no breakpoint), and with `MACBOX_USR2_OPCODE=4afc` the first A-line
+trap after a SIGUSR2 is taken as that opcode instead; both test how macbox hands
+illegal, F-line and privileged instructions to Mac OS (docs/macbox-robustness.md).
+The SIGSEGV report now includes the Mac stack, the trap
 counters and the recent-trap ring. Disassemble the ROM with
 `m68k-linux-gnu-objdump -D -b binary -m m68k:68040 --start-address=... images/quadra.rom`
 in the build image (ROM offset = Mac address - 0x02000000 with 32 MB RAM).

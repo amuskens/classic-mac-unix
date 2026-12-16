@@ -273,12 +273,17 @@ static volatile uint32 ring_pos;
 // (pc, opcode, SR, d0/d1/a0/a1/a7 and the top 8 stack longs) and writes them
 // to /var/log/macbox.trace when macbox crashes or gets SIGUSR2.
 // MACBOX_BREAK=off[,off...] puts ILLEGAL at those ROM offsets; reaching one
-// prints the registers and stack, writes the trace and exits.
+// prints the registers and stack, writes the trace and exits. off:opcode
+// writes that opcode instead (to test exception delivery to Mac OS).
+// MACBOX_USR2_OPCODE=op: after a SIGUSR2, the next A-line trap is taken as
+// that opcode instead (same purpose, with Mac OS fully up).
 struct trace_ent { uint32 pc, d0, d1, a0, a1, a7, st[8]; uint16 op, sr; };
 #define TRACE_MAX 65536
 static trace_ent *trace_buf;
 static volatile uint32 trace_n;
 static bool break_enabled;
+static uint16 usr2_opcode;
+static volatile bool usr2_armed;
 
 static void trace_dump(void)
 {
@@ -328,6 +333,41 @@ static void dump_and_quit(greg_t *g, uint16 opcode)
 	QuitEmulator();
 }
 
+// An illegal, F-line or unemulated privileged instruction in Mac code goes
+// to the Mac's own exception vector, as on a real 68040 (format 0 frame),
+// so Mac OS shows a system error instead of macbox exiting.
+static void mac_exception(greg_t *g, uint16 opcode, int si_code)
+{
+	uint32 pc = g[R_PC];
+	uint16 vec = (opcode & 0xf000) == 0xf000 ? 0x2c :	// line 1111
+	             si_code == ILL_PRVOPC ? 0x20 : 0x10;	// privilege, illegal
+	uint32 handler = ReadMacInt32(vec);
+	uint32 a7 = g[R_A0 + 7];
+	if (pc >= RAMSize + ROMSize || (handler & 1) || handler < 0x100 ||
+	    handler >= RAMSize + ROMSize || a7 >= RAMSize || a7 < 0x100) {
+		dump_and_quit(g, opcode);
+		return;
+	}
+	static unsigned count, repeats;
+	static uint32 last_pc;
+	repeats = pc == last_pc ? repeats + 1 : 0;
+	last_pc = pc;
+	if (repeats >= 1000) {		// the Mac handler keeps returning here
+		fprintf(stderr, "macbox: Mac exception handler did not get past %08x\n", (unsigned)pc);
+		dump_and_quit(g, opcode);
+		return;
+	}
+	if (++count <= 20)
+		fprintf(stderr, "macbox: opcode %04x at pc %08x -> Mac exception vector %02x (%08x)\n",
+		        opcode, (unsigned)pc, vec, (unsigned)handler);
+	a7 -= 2; WriteMacInt16(a7, vec);
+	a7 -= 4; WriteMacInt32(a7, pc);
+	a7 -= 2; WriteMacInt16(a7, (g[R_PS] & 0xff) | EmulatedSR);
+	g[R_A0 + 7] = a7;
+	EmulatedSR |= 0x2000;		// supervisor
+	g[R_PC] = handler;
+}
+
 static void sigill_handler(int sig, siginfo_t *si, void *uc)
 {
 	greg_t *g = GREGS(uc);
@@ -357,7 +397,12 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 #define DREG(n) g[R_D0 + (n)]
 #define AREG(n) g[R_A0 + (n)]
 
-	if ((opcode & 0xf000) == 0xa000) {
+	if ((opcode & 0xf000) == 0xa000 && usr2_armed) {
+		usr2_armed = false;
+		fprintf(stderr, "macbox: trap %04x at %08x taken as opcode %04x\n", opcode, (unsigned)pc, usr2_opcode);
+		mac_exception(g, usr2_opcode, ILL_ILLOPC);
+		usr2_opcode = 0;
+	} else if ((opcode & 0xf000) == 0xa000) {
 		stat_atrap++;
 		// A-line trap: build the exception frame the Mac dispatcher expects
 		uint32 a7 = AREG(7);
@@ -517,8 +562,13 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 					DREG(1) = 0; break;		// sfc/dfc/tc/vbr,d1
 				case 0x0801: DREG(0) = 0; break;		// vbr,d0
 				case 0x8801: AREG(0) = 0; break;		// vbr,a0
-				case 0x9801: AREG(1) = 0; break;		// vbr,a1
-				default: dump_and_quit(g, opcode);
+				default:
+					if ((pc[1] & 0x0fff) == 0x0801) {	// vbr,rn: always 0
+						g[R_D0 + (pc[1] >> 12)] = 0;
+						break;
+					}
+					mac_exception(g, opcode, si->si_code);
+					return;
 			}
 			INC_PC(4);
 			break;
@@ -531,7 +581,11 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 				case 0x0002: case 0x1002:	// cacr
 					FlushCodeCache(NULL, 0);
 					break;
-				default: dump_and_quit(g, opcode);
+				default:
+					if ((pc[1] & 0x0fff) == 0x0801)	// rn,vbr: ignore
+						break;
+					mac_exception(g, opcode, si->si_code);
+					return;
 			}
 			INC_PC(4);
 			break;
@@ -552,7 +606,7 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 			break;
 
 		default:
-			dump_and_quit(g, opcode);
+			mac_exception(g, opcode, si->si_code);
 	}
 #undef DREG
 #undef AREG
@@ -658,6 +712,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		}
 		write(2, "\n", 1);
 	}
+	usr2_armed = usr2_opcode != 0;
 }
 
 // SIGABRT (e.g. glibc fatal errors): print the thread and the A6 frame chain
@@ -809,11 +864,15 @@ int main(int argc, char **argv)
 		for (char *e; *b; b = e + (*e == ',')) {
 			uint32 off = strtoul(b, &e, 16);
 			if (e == b) break;
-			WriteMacInt16(ROMBaseMac + off, 0x4afc);
-			fprintf(stderr, "macbox: breakpoint at ROM+%x\n", off);
-			break_enabled = true;
+			uint16 op = 0x4afc;
+			if (*e == ':') op = strtoul(e + 1, &e, 16);	// off:opcode
+			else break_enabled = true;
+			WriteMacInt16(ROMBaseMac + off, op);
+			fprintf(stderr, "macbox: opcode %04x at ROM+%x\n", op, off);
 		}
 	}
+	if (const char *o = getenv("MACBOX_USR2_OPCODE"))
+		usr2_opcode = strtoul(o, NULL, 16);
 	memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 
 	// Virtual supervisor mode, interrupts disabled
