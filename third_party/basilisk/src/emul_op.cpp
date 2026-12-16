@@ -86,6 +86,7 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 
 		case M68K_EMUL_OP_RESET: {			// MacOS reset
 			D(bug("*** RESET ***\n"));
+			{ static int resets; fprintf(stderr, "macbox: Mac reset #%d\n", ++resets); }
 			tick_inhibit = true;
 			CDROMRemount(); // for System 7.x
 			TimerReset();

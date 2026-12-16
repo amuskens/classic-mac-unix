@@ -268,6 +268,35 @@ static volatile uint32 ring_pos;
 
 #define GREGS(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs)
 
+// Debug aids (docs/known-issues.md, "Debugging Mac code"):
+// MACBOX_TRACE=1 records the first TRACE_MAX SIGILLs other than cache flushes
+// (pc, opcode, SR, d0/d1/a0/a1/a7 and the top 8 stack longs) and writes them
+// to /var/log/macbox.trace when macbox crashes or gets SIGUSR2.
+// MACBOX_BREAK=off[,off...] puts ILLEGAL at those ROM offsets; reaching one
+// prints the registers and stack, writes the trace and exits.
+struct trace_ent { uint32 pc, d0, d1, a0, a1, a7, st[8]; uint16 op, sr; };
+#define TRACE_MAX 65536
+static trace_ent *trace_buf;
+static volatile uint32 trace_n;
+static bool break_enabled;
+
+static void trace_dump(void)
+{
+	if (!trace_buf) return;
+	int fd = open("/var/log/macbox.trace", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return;
+	char buf[256];
+	uint32 n = trace_n < TRACE_MAX ? trace_n : TRACE_MAX;
+	for (uint32 i = 0; i < n; i++) {
+		trace_ent *t = &trace_buf[i];
+		int k = snprintf(buf, sizeof buf, "%u %08x %04x sr %04x d0 %08x d1 %08x a0 %08x a1 %08x a7 %08x | %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			i, t->pc, t->op, t->sr, t->d0, t->d1, t->a0, t->a1, t->a7,
+			t->st[0], t->st[1], t->st[2], t->st[3], t->st[4], t->st[5], t->st[6], t->st[7]);
+		write(fd, buf, k);
+	}
+	close(fd);
+}
+
 static void sigirq_handler(int sig, siginfo_t *si, void *uc)
 {
 	if (EmulatedSR & 0x0700)	// Virtual interrupts masked
@@ -309,6 +338,13 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 		ring_pc[i] = (uint32)pc;
 		ring_op[i] = opcode;
 	}
+	if (trace_buf && (opcode & 0xff00) != 0xf400 && trace_n < TRACE_MAX) {
+		trace_ent *t = &trace_buf[trace_n++];
+		t->pc = (uint32)pc; t->op = opcode; t->sr = (g[R_PS] & 0xff) | EmulatedSR;
+		t->d0 = g[R_D0]; t->d1 = g[R_D0 + 1]; t->a0 = g[R_A0]; t->a1 = g[R_A0 + 1]; t->a7 = g[R_A7];
+		if (t->a7 < RAMSize - 64)
+			for (int k = 0; k < 8; k++) t->st[k] = ReadMacInt32(t->a7 + 4 * k);
+	}
 
 #define INC_PC(n) g[R_PC] += (n)
 #define GET_SR ((g[R_PS] & 0xff) | EmulatedSR)
@@ -342,6 +378,15 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 		AREG(7) = a7;
 		g[R_PC] = (uint32)EmulOpTrampoline;
 
+	} else if (opcode == 0x4afc && break_enabled) {
+		fprintf(stderr, "macbox: BREAK at %08x\n", (unsigned)pc);
+		for (int i = 0; i < 8; i++)
+			fprintf(stderr, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
+		for (int i = 0; i < 48; i++)
+			fprintf(stderr, "%s%08x", i % 8 ? " " : "\n   ", (unsigned)ReadMacInt32(g[R_A7] + 4 * i));
+		fprintf(stderr, "\n");
+		trace_dump();
+		_exit(5);
 	} else switch (stat_priv++, opcode) {
 
 		case 0x40e7:	// move sr,-(sp)
@@ -537,6 +582,28 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 			((uint16 *)pc)[0], ((uint16 *)pc)[1], ((uint16 *)pc)[2], ((uint16 *)pc)[3]);
 		write(2, buf, n);
 	}
+	// Mac stack and recent traps, to see who got here
+	uint32 sp = g[R_A7];
+	if (sp < RAMSize - 128 && sp >= 0x10) {
+		write(2, "  stack:", 8);
+		for (int i = 0; i < 32; i++) {
+			n = snprintf(buf, sizeof buf, "%s%08x", i % 8 ? " " : "\n   ", (unsigned)ReadMacInt32(sp + 4 * i));
+			write(2, buf, n);
+		}
+		write(2, "\n", 1);
+	}
+	n = snprintf(buf, sizeof buf, "  traps total: atrap %u emulop %u priv %u irq %u ticks %u\n",
+		stat_atrap, stat_emulop, stat_priv, stat_irq, (unsigned)ReadMacInt32(0x16a));
+	write(2, buf, n);
+	write(2, "  recent traps (oldest first):", 30);
+	uint32 end = ring_pos;
+	for (uint32 k = end - TRAP_RING; k != end; k++) {
+		uint32 i = k % TRAP_RING;
+		n = snprintf(buf, sizeof buf, "%s%08x:%04x", (k - end) % 6 ? " " : "\n   ", (unsigned)ring_pc[i], ring_op[i]);
+		write(2, buf, n);
+	}
+	write(2, "\n", 1);
+	trace_dump();
 	VideoQuitFullScreen();
 	_exit(3);
 }
@@ -572,6 +639,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	write(2, "\n", 1);
+	trace_dump();
 	last_t = now; last_a = stat_atrap; last_e = stat_emulop; last_p = stat_priv; last_i = stat_irq;
 	extern int macbox_ether_stats(char *buf, int size);	// net_macbox.cpp
 	n = macbox_ether_stats(buf, sizeof buf);
@@ -685,6 +753,9 @@ int main(int argc, char **argv)
 	segv_sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
 	sigaction(SIGUSR2, &segv_sa, NULL);
 
+	if (getenv("MACBOX_TRACE"))
+		trace_buf = (trace_ent *)calloc(TRACE_MAX, sizeof(trace_ent));
+
 	PrefsInit(NULL, argc, argv);
 	SysInit();
 
@@ -734,6 +805,15 @@ int main(int argc, char **argv)
 
 	if (!InitAll(NULL))
 		QuitEmulator();
+	if (const char *b = getenv("MACBOX_BREAK")) {	// debug: ILLEGAL at ROM offsets
+		for (char *e; *b; b = e + (*e == ',')) {
+			uint32 off = strtoul(b, &e, 16);
+			if (e == b) break;
+			WriteMacInt16(ROMBaseMac + off, 0x4afc);
+			fprintf(stderr, "macbox: breakpoint at ROM+%x\n", off);
+			break_enabled = true;
+		}
+	}
 	memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 
 	// Virtual supervisor mode, interrupts disabled
