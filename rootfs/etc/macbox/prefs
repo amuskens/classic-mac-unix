@@ -10,5 +10,9 @@ nosound true
 nogui true
 seriala none
 serialb none
+# Ethernet through Basilisk's built-in user-mode NAT (no root setup):
+# Mac uses DHCP or 10.0.2.15 / gateway 10.0.2.2 / DNS 10.0.2.3.
+# Delete this line for no Ethernet.
+ether slirp
 bootdrive 0
 bootdriver 0
