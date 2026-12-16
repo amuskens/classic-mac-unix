@@ -260,6 +260,13 @@ static void *tick_func(void *arg)
 
 // Trap statistics (reported on SIGUSR2)
 static volatile uint32 stat_atrap, stat_emulop, stat_priv, stat_irq;
+// SIGILLs (traps, EMUL_OPs, privileged instructions) taken with the virtual
+// interrupt mask at 0, i.e. by code that a virtual interrupt can interrupt,
+// and interrupts taken. ether_unix.cpp's receive gate uses them to see that
+// the Mac has run since its last transmit.
+static volatile uint32 stat_ipl0;
+uint32 macbox_mac_progress(void) { return stat_ipl0; }
+uint32 macbox_mac_irqs(void) { return stat_irq; }
 // Ring buffer of recent SIGILLs (Mac pc, opcode) for the SIGUSR2 sampler
 #define TRAP_RING 64
 static uint32 ring_pc[TRAP_RING];
@@ -309,6 +316,8 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 		ring_pc[i] = (uint32)pc;
 		ring_op[i] = opcode;
 	}
+	if (!(EmulatedSR & 0x0700))
+		stat_ipl0++;
 
 #define INC_PC(n) g[R_PC] += (n)
 #define GET_SR ((g[R_PS] & 0xff) | EmulatedSR)
