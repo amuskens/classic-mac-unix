@@ -1,0 +1,1 @@
+This folder is shared between Mac OS and Linux.On the Mac it is the "Unix" disk on the desktop; on Linux it is /home/mac.Files you put here can be used from both sides.

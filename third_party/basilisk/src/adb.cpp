@@ -394,6 +394,18 @@ void ADBInterrupt(void)
                 button_read_ptr = (button_read_ptr + 1) % BUTTON_BUFFER_SIZE;
                 mouse_button[button & 0x3] = (button & 0x80) ? false : true;
             }
+            // ADB deltas are 7-bit signed (10-bit in the extended protocol):
+            // send a large accumulated movement as several packets instead of
+            // letting it wrap around (macbox: a fast move or a late tick made
+            // the pointer jump the wrong way).
+            int lim = (mouse_reg_3[1] == 4) ? 511 : 63;
+            int sx = mx > lim ? lim : (mx < -lim ? -lim : mx);
+            int sy = my > lim ? lim : (my < -lim ? -lim : my);
+            mx -= sx;
+            my -= sy;
+            int rest_x = mx, rest_y = my;
+            mx = sx;
+            my = sy;
             // Call mouse ADB handler
             if (mouse_reg_3[1] == 4) {
                 // Extended mouse protocol
@@ -417,8 +429,8 @@ void ADBInterrupt(void)
             old_mouse_button[0] = mouse_button[0];
             old_mouse_button[1] = mouse_button[1];
             old_mouse_button[2] = mouse_button[2];
-            mx = 0;
-            my = 0;
+            mx = rest_x;
+            my = rest_y;
         }
 
 	} else {

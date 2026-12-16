@@ -14,5 +14,9 @@ serialb none
 # Mac uses DHCP or 10.0.2.15 / gateway 10.0.2.2 / DNS 10.0.2.3.
 # Delete this line for no Ethernet.
 ether slirp
+# The "Unix" volume on the Mac desktop: a folder shared between Mac OS and
+# Linux. macbox runs as root, so pointing this at / would let anything on the
+# Mac change any Linux file; use "extfs /" only if you want that.
+extfs /home/mac
 bootdrive 0
 bootdriver 0
