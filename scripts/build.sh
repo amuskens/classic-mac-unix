@@ -5,8 +5,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 docker build -q -t apple-linux-build docker >/dev/null
-docker volume create apple-linux-work >/dev/null
+# BUILD_VOLUME: docker volume holding sources and objects. Use a separate one
+# per worktree so parallel builds never share /work.
+VOL=${BUILD_VOLUME:-apple-linux-work}
+docker volume create "$VOL" >/dev/null
 docker run --rm \
-    -e SKIP_KERNEL="${SKIP_KERNEL:-0}" -e KERNEL_VERSION -e BUSYBOX_VERSION \
-    -v "$PWD":/src -v apple-linux-work:/work \
+    -e SKIP_KERNEL="${SKIP_KERNEL:-0}" -e SKIP_MACBOX="${SKIP_MACBOX:-0}" -e JOBS \
+    -e KERNEL_VERSION -e BUSYBOX_VERSION \
+    -v "$PWD":/src -v "$VOL":/work \
     apple-linux-build bash /src/scripts/build-in-container.sh

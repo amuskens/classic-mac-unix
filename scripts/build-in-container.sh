@@ -19,7 +19,7 @@ fetch() { # url dest
 
 # ---------------------------------------------------------------- kernel
 KDIR=$WORK/linux-$KERNEL_VERSION
-if [ ! -d "$KDIR" ]; then
+if [ ! -d "$KDIR" ] && [ "${SKIP_KERNEL:-0}" != 1 ]; then
     fetch "https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_VERSION%%.*}.x/linux-$KERNEL_VERSION.tar.xz" \
           "$WORK/dl/linux-$KERNEL_VERSION.tar.xz"
     tar -C "$WORK" -xf "$WORK/dl/linux-$KERNEL_VERSION.tar.xz"
