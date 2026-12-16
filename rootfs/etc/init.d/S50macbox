@@ -27,6 +27,9 @@ if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/c
         umount /tmp/macdisk
     fi
 fi
+# The folder shared with the Mac as its "Unix" volume (extfs in the prefs).
+SHARE=$(awk '$1 == "extfs" { print $2; exit }' /etc/macbox/prefs)
+[ -n "$SHARE" ] && mkdir -p "$SHARE"
 (
     cd /root
     HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1
