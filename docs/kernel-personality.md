@@ -212,14 +212,21 @@ The 68040 ROM flushes the caches with `CPUSHA` after every `BlockMove` (and the
 the TrapLoad workload it was 1 of the ~29 traps per iteration but about a
 quarter of the remaining time. With `M68K_MACOS_F_CACHE` the kernel emulates
 the whole 68040 `CINV`/`CPUSH` family (`$F408-$F4FF` with a scope) and
-`MOVEC Rn,CACR` as `flush_icache()` (040: `CPUSHA BC`; 020/030: CACR clear of
-both caches). The CACR value is ignored. A push where the guest asked for an
+`MOVEC Rn,CACR` as `flush_icache()` (040: `CPUSHA BC`; 020/030: sets CACR's
+CI bit only, which is enough because the 030 data cache is write-through).
+The CACR value is ignored. `MOVEC CACR,Rn` reads the fixed value
+`M68K_MACOS_CACR_VALUE` ($3111, what macbox's SIGILL handler returns), so a
+020/030 read-modify-write of CACR costs no signal either (the 030 sequence
+is inferred, not yet traced on a Snow SE/30/IIcx). A push where the guest asked for an
 invalidate only keeps data it meant to throw away, which cannot matter to a
 process (no DMA). Flushing the whole cache is what `cacheflush(FLUSH_SCOPE_ALL)`
 reserves for `CAP_SYS_ADMIN`, so ENABLE with this flag needs that capability
-(`-EPERM` otherwise; macbox then retries without it). `MOVEC` reads, `MOVEC
-VBR` and the other control registers still go to SIGILL, where macbox returns
-the same fixed values as before.
+(`-EPERM` otherwise; macbox then retries without it). `MOVEC VBR` and the
+other control registers still go to SIGILL, where macbox returns the same
+fixed values as before. On the SIGILL path macbox emulates every CINV/CPUSH
+form and treats the 68040 PFLUSH/PTEST as no-ops; any other privileged
+instruction goes to the Mac's privilege-violation vector (the kernel's
+`si_code` is checked before the F-line test).
 
 ### 2.8 TRAP #n from guest code (`PR_M68K_MACOS_TRAPS`)
 

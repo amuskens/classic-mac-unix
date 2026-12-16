@@ -36,8 +36,9 @@ saves the full register file and calls mac_trap_c():
 
  - With M68K_MACOS_F_CACHE (CAP_SYS_ADMIN at enable, like
    cacheflush(FLUSH_SCOPE_ALL)): CINV/CPUSH and MOVEC Rn,CACR are
-   emulated as a flush of both caches.  The 68040 ROM flushes the caches
-   after every BlockMove, so without this one SIGILL per BlockMove stays.
+   emulated as a cache flush, and MOVEC CACR,Rn reads a fixed value.
+   The 68040 ROM flushes the caches after every BlockMove, so without
+   this one SIGILL per BlockMove stays.
  - With M68K_MACOS_F_STATS the block's counters count fast-path A-line
    traps, SR instructions, TRAPs, delivered interrupts, traps taken at
    virtual IPL 0 and fallbacks to SIGILL.
@@ -63,27 +64,27 @@ keeps it.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- arch/m68k/Kconfig.cpu              |  13 +
+ arch/m68k/Kconfig.cpu              |  16 +
  arch/m68k/include/asm/processor.h  |  12 +
- arch/m68k/include/uapi/asm/macos.h |  81 ++++
+ arch/m68k/include/uapi/asm/macos.h |  85 ++++
  arch/m68k/kernel/Makefile          |   1 +
  arch/m68k/kernel/asm-offsets.c     |   3 +
  arch/m68k/kernel/entry.S           |  37 ++
- arch/m68k/kernel/macos.c           | 656 +++++++++++++++++++++++++++++
+ arch/m68k/kernel/macos.c           | 663 +++++++++++++++++++++++++++++
  arch/m68k/kernel/process.c         |  21 +
  arch/m68k/kernel/traps.h           |   5 +
- arch/m68k/kernel/vectors.c         |  12 +
+ arch/m68k/kernel/vectors.c         |  16 +
  include/uapi/linux/prctl.h         |  10 +
  kernel/sys.c                       |   6 +
- 12 files changed, 857 insertions(+)
+ 12 files changed, 875 insertions(+)
  create mode 100644 arch/m68k/include/uapi/asm/macos.h
  create mode 100644 arch/m68k/kernel/macos.c
 
 diff --git a/arch/m68k/Kconfig.cpu b/arch/m68k/Kconfig.cpu
-index 83f46fd..8ceeeee 100644
+index 83f46fd..5e82f58 100644
 --- a/arch/m68k/Kconfig.cpu
 +++ b/arch/m68k/Kconfig.cpu
-@@ -343,6 +343,19 @@ config M68KFPU_EMU
+@@ -343,6 +343,22 @@ config M68KFPU_EMU
  	  sleep-deprived psychotic hacker types can say Y now, everyone else
  	  should probably wait a while.
  
@@ -95,8 +96,11 @@ index 83f46fd..8ceeeee 100644
 +	  with prctl(PR_M68K_MACOS), to having A-line traps redirected
 +	  straight to its own virtual vector table and privileged SR
 +	  instructions (interrupt masking) emulated against a virtual SR,
-+	  instead of receiving SIGILL for each one.  Processes that do not
-+	  opt in see no change.
++	  instead of receiving SIGILL for each one.  It can also take
++	  TRAP #n executed in a given address range (the guest code) as
++	  the process's own virtual exception instead of a system call.
++	  Processes that do not opt in see no change, except one test and
++	  branch on every system call.
 +
 +	  If unsure, say N.
 +
@@ -130,10 +134,10 @@ index 3c43c09..8549dae 100644
  	.sr	= PS_S,							\
 diff --git a/arch/m68k/include/uapi/asm/macos.h b/arch/m68k/include/uapi/asm/macos.h
 new file mode 100644
-index 0000000..ba6d839
+index 0000000..446bc8a
 --- /dev/null
 +++ b/arch/m68k/include/uapi/asm/macos.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,85 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +/*
 + * Classic Mac OS process personality for m68k.
@@ -153,8 +157,9 @@ index 0000000..ba6d839
 + *    MOVE SR,<ea>, RTE, MOVE USP) are emulated against vcpu.sr.  The real
 + *    SR never leaves user mode; only its condition codes are shared.
 + *  - With M68K_MACOS_F_CACHE (needs CAP_SYS_ADMIN at ENABLE): the 68040
-+ *    CINV/CPUSH instructions and MOVEC Rn,CACR are emulated as a flush of
-+ *    both caches (the value written to CACR is ignored).
++ *    CINV/CPUSH instructions and MOVEC Rn,CACR are emulated as a cache
++ *    flush (the value written to CACR is ignored), and MOVEC CACR,Rn reads
++ *    M68K_MACOS_CACR_VALUE.
 + *  - After an emulated instruction lowers the virtual IPL, after an RTE,
 + *    and at every Line-A entry, the highest level n in vcpu.pending with
 + *    n > IPL is delivered as a virtual autovector interrupt through
@@ -198,6 +203,9 @@ index 0000000..ba6d839
 +	__u32	n_slow;		/* traps that fell back to SIGILL */
 +	__u32	n_trap;		/* TRAP #n taken as virtual exceptions */
 +};
++
++/* what MOVEC CACR,Rn reads under M68K_MACOS_F_CACHE */
++#define M68K_MACOS_CACR_VALUE	0x3111
 +
 +/* flags for PR_M68K_MACOS_ENABLE */
 +#define M68K_MACOS_F_ALINE	0x1	/* redirect A-line traps */
@@ -305,10 +313,10 @@ index 338b474..62d49fa 100644
  	bnes	1b			| if so, skip resched, signals
 diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
 new file mode 100644
-index 0000000..27ea1f6
+index 0000000..e97fa16
 --- /dev/null
 +++ b/arch/m68k/kernel/macos.c
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,663 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Classic Mac OS process personality ("macbox" fast path).
@@ -329,7 +337,7 @@ index 0000000..27ea1f6
 + *    MOVE SR,<ea>, RTE (formats $0 and $2) and MOVE USP against the
 + *    virtual SR, then deliver a pending virtual interrupt if the IPL
 + *    dropped below it.  With M68K_MACOS_F_CACHE also the 68040 CINV/CPUSH
-+ *    family and MOVEC Rn,CACR, as a flush of both caches.
++ *    family and MOVEC Rn,CACR, as a cache flush, and MOVEC CACR,Rn.
 + *  - TRAP #n from the guest code range set with PR_M68K_MACOS_TRAPS: the
 + *    virtual exception 32 + n, instead of a system call (TRAP #0, see
 + *    mac_syscall in entry.S) or SIGILL/SIGTRAP (TRAP #1..#15).
@@ -715,10 +723,13 @@ index 0000000..27ea1f6
 +
 +	/*
 +	 * 68040/060 CINV and CPUSH (1111 0100 cc p ss rrr, ss != 0) and MOVEC
-+	 * Rn,CACR: flush and invalidate both caches, whatever the scope.  A
++	 * Rn,CACR: flush and invalidate the caches, whatever the scope.  A
 +	 * push where the guest asked for an invalidate only keeps data the
 +	 * guest meant to discard, which is harmless for a process (no DMA).
 +	 * The CACR value is ignored: the guest cannot change cache modes.
++	 * MOVEC CACR,Rn reads back a fixed value (the same one macbox's
++	 * SIGILL handler returns), so that a 68020/030 read-modify-write of
++	 * CACR to flush the caches costs no signal either.
 +	 */
 +	if ((op & 0xff00) == 0xf400 && (op & 0x0018)) {
 +		if (!(c->flags & M68K_MACOS_F_CACHE))
@@ -726,14 +737,17 @@ index 0000000..27ea1f6
 +		c->flush = true;
 +		return 0;
 +	}
-+	if (op == 0x4e7b) {		/* MOVEC Rn,Rc */
++	if (op == 0x4e7b || op == 0x4e7a) {	/* MOVEC Rn,Rc / MOVEC Rc,Rn */
 +		if (!(c->flags & M68K_MACOS_F_CACHE))
 +			return -EINVAL;
 +		if (mac_fetch(c, &imm))
 +			return -EFAULT;
 +		if ((imm & 0x0fff) != 0x002)	/* only CACR */
 +			return -EINVAL;
-+		c->flush = true;
++		if (op == 0x4e7a)
++			mac_set_reg(c, imm >> 12, M68K_MACOS_CACR_VALUE);
++		else
++			c->flush = true;
 +		return 0;
 +	}
 +
@@ -833,7 +847,8 @@ index 0000000..27ea1f6
 +	regs->pc = c.pc;
 +	regs->sr = (regs->sr & ~SR_CCR) | c.ccr;
 +	if (c.flush)
-+		flush_icache();		/* 040: CPUSHA BC; 020/030: CACR CI|CD */
++		flush_icache();		/* 040: CPUSHA BC; 020/030: CACR CI only
++					 * (the 030 data cache is write-through) */
 +
 +	if (flags & M68K_MACOS_F_STATS) {
 +		mac_count(vector == VEC_LINE10 ? &vcpu->n_aline :
@@ -1018,7 +1033,7 @@ index 6414b4a..3e3814e 100644
 +asmlinkage int mac_syscall_c(struct pt_regs *regs);
 +#endif
 diff --git a/arch/m68k/kernel/vectors.c b/arch/m68k/kernel/vectors.c
-index 667e848..e21995d 100644
+index 667e848..000e7da 100644
 --- a/arch/m68k/kernel/vectors.c
 +++ b/arch/m68k/kernel/vectors.c
 @@ -38,6 +38,9 @@ asmlinkage void nmihandler(void);
@@ -1031,7 +1046,7 @@ index 667e848..e21995d 100644
  
  e_vector vectors[256];
  
-@@ -88,6 +91,15 @@ void __init trap_init (void)
+@@ -88,6 +91,19 @@ void __init trap_init (void)
  	for (i = VEC_USER; i < 256; i++)
  		vectors[i] = bad_inthandler;
  
@@ -1039,9 +1054,13 @@ index 667e848..e21995d 100644
 +	/* see arch/m68k/kernel/macos.c */
 +	vectors[VEC_PRIV] = mactrap;
 +	vectors[VEC_LINE10] = mactrap;
-+	/* TRAP #1..#15: guest traps for PR_M68K_MACOS_TRAPS, else as before */
++	/*
++	 * TRAP #1..#15: guest traps for PR_M68K_MACOS_TRAPS, else as before.
++	 * Vectors a platform set up earlier (sun3x: TRAP #14) are kept.
++	 */
 +	for (i = VEC_TRAP1; i <= VEC_TRAP15; i++)
-+		vectors[i] = mactrap;
++		if (vectors[i] == trap)
++			vectors[i] = mactrap;
 +#endif
 +
  #ifdef CONFIG_M68KFPU_EMU

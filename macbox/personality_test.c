@@ -394,9 +394,10 @@ static void tests(void)
 	check(r == 0x201f, "MOVE SR,Dn = vSR | live CCR ($201F)");
 	__asm__ volatile("move.w #0x2300,%%sr\n\tmove.w %%ccr,%0" : "=d"(r) :: "cc", "memory");
 	check(v->sr == 0x2300 && r == 0, "MOVE #$2300,SR sets vSR, clears CCR");
-	__asm__ volatile("ori.w #0x0705,%%sr\n\tmove.w %%ccr,%0" : "=d"(r) :: "cc", "memory");
+	/* the CCR is set in the same asm: compiled code in between changes it */
+	__asm__ volatile("move.w #0,%%ccr\n\tori.w #0x0705,%%sr\n\tmove.w %%ccr,%0" : "=d"(r) :: "cc", "memory");
 	check(v->sr == 0x2700 && r == 0x05, "ORI #$0705,SR");
-	__asm__ volatile("andi.w #0xf8fe,%%sr\n\tmove.w %%ccr,%0" : "=d"(r) :: "cc", "memory");
+	__asm__ volatile("move.w #5,%%ccr\n\tandi.w #0xf8fe,%%sr\n\tmove.w %%ccr,%0" : "=d"(r) :: "cc", "memory");
 	check(v->sr == 0x2000 && r == 0x04, "ANDI #$F8FE,SR");
 	__asm__ volatile("eori.w #0x0500,%%sr" ::: "cc", "memory");
 	check(v->sr == 0x2500, "EORI #$0500,SR");
@@ -532,6 +533,14 @@ static void tests(void)
 			p0 = v->n_priv;
 			__asm__ volatile("moveq #0,%%d0\n\t.short 0x4e7b,0x0002" ::: "d0", "cc", "memory");
 			check(unexpected_sigill == u0 && v->n_priv == p0 + 1, "MOVEC D0,CACR emulated (cache flush)");
+			{
+				uint32_t d1v;
+				p0 = v->n_priv;
+				__asm__ volatile("moveq #0,%%d1\n\t.short 0x4e7a,0x1002\n\tmovel %%d1,%0"
+						 : "=g"(d1v) :: "d1", "cc", "memory");
+				check(unexpected_sigill == u0 && v->n_priv == p0 + 1 && d1v == 0x3111,
+				      "MOVEC CACR,D1 emulated (reads $3111)");
+			}
 			__asm__ volatile("moveq #0,%%d0\n\t.short 0x4e7b,0x0801" ::: "d0", "cc", "memory");
 			check(unexpected_sigill == u0 + 1, "MOVEC D0,VBR still declined (SIGILL)");
 			expected_slow++;

@@ -468,18 +468,19 @@ static void dump_and_quit(greg_t *g, uint16 opcode)
 	QuitEmulator();
 }
 
-// An illegal, F-line or unemulated privileged instruction in Mac code goes
-// to the Mac's own exception vector, as on a real 68040 (format 0 frame),
-// so Mac OS shows a system error instead of macbox exiting.
-static void mac_exception(greg_t *g, uint16 opcode, int si_code)
+// Deliver Mac exception vector offset vec with a format 0 frame whose PC is
+// frame_pc (the faulting instruction, or for TRAP the next one), as a real
+// 68040 does, so Mac OS handles it (usually a system error) instead of
+// macbox exiting. Quits if the vector or the stack is unusable.
+static void mac_deliver(greg_t *g, uint16 vec, uint32 frame_pc, uint16 opcode)
 {
-	uint32 pc = g[R_PC];
-	uint16 vec = (opcode & 0xf000) == 0xf000 ? 0x2c :	// line 1111
-	             si_code == ILL_PRVOPC ? 0x20 : 0x10;	// privilege, illegal
+	uint32 pc = frame_pc;
 	uint32 handler = ReadMacInt32(vec);
 	uint32 a7 = g[R_A0 + 7];
 	if (pc >= RAMSize + ROMSize || (handler & 1) || handler < 0x100 ||
 	    handler >= RAMSize + ROMSize || a7 >= RAMSize || a7 < 0x100) {
+		fprintf(stderr, "macbox: cannot deliver Mac exception vector %02x for opcode %04x at %08x "
+		        "(handler %08x, a7 %08x)\n", vec, opcode, (unsigned)pc, (unsigned)handler, (unsigned)a7);
 		dump_and_quit(g, opcode);
 		return;
 	}
@@ -503,9 +504,40 @@ static void mac_exception(greg_t *g, uint16 opcode, int si_code)
 	g[R_PC] = handler;
 }
 
+// An illegal, F-line or unemulated privileged instruction in Mac code. The
+// kernel's si_code comes first: a privileged F-line instruction (CINV,
+// CPUSH, PFLUSH, MOVES, ...) is a privilege violation on a real CPU too.
+static void mac_exception(greg_t *g, uint16 opcode, int si_code)
+{
+	uint16 vec = si_code == ILL_PRVOPC ? 0x20 :		// privilege violation
+	             (opcode & 0xf000) == 0xf000 ? 0x2c :	// line 1111
+	             0x10;					// illegal instruction
+	mac_deliver(g, vec, g[R_PC], opcode);
+}
+
+// TRAP #n from Mac code that the kernel did not take as a Mac exception
+// (SIGILL path, or the personality could not deliver it). The signal comes
+// with the PC already past the TRAP: deliver vector 32 + n with that PC.
+static bool guest_trap(greg_t *g, int si_code)
+{
+	uint32 pc = g[R_PC];
+	if (si_code != ILL_ILLTRP || pc < 2 || pc - 2 >= RAMSize + ROMSize)
+		return false;
+	uint16 op = ReadMacInt16(pc - 2);
+	if ((op & 0xfff0) != 0x4e40)
+		return false;
+	static unsigned count;
+	if (++count <= 20)
+		fprintf(stderr, "macbox: TRAP #%d at %08x -> Mac exception vector %02x\n",
+		        op & 15, (unsigned)(pc - 2), 0x80 + 4 * (op & 15));
+	mac_deliver(g, 0x80 + 4 * (op & 15), pc, op);
+	return true;
+}
 static void sigill_handler(int sig, siginfo_t *si, void *uc)
 {
 	greg_t *g = GREGS(uc);
+	if (guest_trap(g, si->si_code))	// must not decode the next instruction
+		return;
 	uint16 *pc = (uint16 *)g[R_PC];
 	uint16 opcode = *pc;
 	{
@@ -743,7 +775,15 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 			break;
 
 		default:
-			mac_exception(g, opcode, si->si_code);
+			if ((opcode & 0xff00) == 0xf400 && (opcode & 0x0018)) {
+				// any other 68040 CINV/CPUSH form (line, page, all)
+				FlushCodeCache(NULL, 0);
+				INC_PC(2);
+			} else if ((opcode & 0xffe0) == 0xf500 || (opcode & 0xffd8) == 0xf548) {
+				// 68040 PFLUSH / PTEST: there is no MMU to flush or probe
+				INC_PC(2);
+			} else
+				mac_exception(g, opcode, si->si_code);
 	}
 #undef DREG
 #undef AREG
@@ -797,6 +837,28 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 	trace_dump();
 	VideoQuitFullScreen();
 	_exit(3);
+}
+
+// SIGTRAP: TRAP #15 (the Linux/m68k breakpoint trap) executed by Mac code
+// on the SIGILL path goes to Mac vector 47, as on a real Mac; anything else
+// (e.g. a debugger's breakpoint in macbox itself) ends macbox with a report.
+static void sigtrap_handler(int sig, siginfo_t *si, void *uc)
+{
+	greg_t *g = GREGS(uc);
+	uint32 pc = g[R_PC];
+	if (si->si_code == TRAP_BRKPT && pc >= 2 && pc - 2 < RAMSize + ROMSize &&
+	    ReadMacInt16(pc - 2) == 0x4e4f) {
+		static unsigned count;
+		if (++count <= 20)
+			fprintf(stderr, "macbox: TRAP #15 at %08x -> Mac exception vector bc\n", (unsigned)(pc - 2));
+		mac_deliver(g, 0xbc, pc, 0x4e4f);
+		return;
+	}
+	char buf[128];
+	int n = snprintf(buf, sizeof buf, "macbox: SIGTRAP (code %d) at pc %08x\n", si->si_code, (unsigned)pc);
+	write(2, buf, n);
+	VideoQuitFullScreen();
+	_exit(6);
 }
 
 // SIGUSR2: sample the Mac CPU state and trap counters into the log
@@ -1048,6 +1110,8 @@ int main(int argc, char **argv)
 	sa.sa_sigaction = sigill_handler;
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 	if (sigaction(SIGILL, &sa, NULL) < 0) { perror("macbox: sigaction SIGILL"); return 1; }
+	sa.sa_sigaction = sigtrap_handler;
+	if (sigaction(SIGTRAP, &sa, NULL) < 0) { perror("macbox: sigaction SIGTRAP"); return 1; }
 
 	memset(&sa, 0, sizeof sa);
 	sigemptyset(&sa.sa_mask);
