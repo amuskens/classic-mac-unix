@@ -243,3 +243,23 @@ Promote a cheap P0 'card boot runbook' (docs only) ahead of W2. It should say: (
 - May I install MAME (Homebrew bottle 0.289) on this host to test card drivers against emulated cards using ROMs you dump?
 
 - On the IIcx, would you rather keep one card as the Linux console and use the other cards only through the later passthrough work, or is one screen enough for now?
+
+## Testing cards in MAME
+
+MAME 0.289 (Homebrew) emulates the IIcx (`maciicx`) and Quadra 610 (`macqd610`),
+both "imperfect, good emulation", with NuBus cards in any IIcx slot (`-nb9`,
+`-nba`, `-nbb`, ...): RasterOps ColorBoard 264 (`cb264`), SuperMac Spectrum/8
+Series III (`spec8s3`) and Spectrum PDQ (`specpdq`), Radius Thunder IV GX
+(`thunder4gx`), Radius Two Page Display (`radiustpd`), Apple 4•8/8•24
+(`mdc48`/`mdc824`, the IIcx default), Macintosh II Video / Hi-Res / Portrait /
+Workstation cards, Sigma LaserView, Moniterm Viking, Lapis ProColor Server 8,
+and Ethernet: Apple NuBus Ethernet (`enetnb`), Ethernet NB Twisted-Pair
+(`enetnbtp`), Asante MC3NB (`asmc3nb`).
+
+`scripts/run-mame.sh [--check] SYSTEM [options]` runs it with ROMs from
+`images/mame/roms/` (gitignored) and lists any missing file with the folder MAME
+looks in. Present locally: the IIcx ROM (97221136, same as the SE/30) and both
+Quadra 610 ROMs (F1ACAD13, F1A6F343). Missing: `342s0440-b.bin` (1 KB ADB
+microcontroller ROM, needed by both machines) and every card ROM (e.g. the 8•24's
+`3410868.bin`, the CB264's `264-1914.bin`/`264-1915.bin`). They are copyrighted
+and not downloaded here: supply your own dumps.
