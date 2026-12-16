@@ -23,7 +23,8 @@ S50macbox now deletes "Shutdown Check" and then marks the volume dirty again
 counts that Linux left behind.
 
 How to test: clear bit 0 of byte 1034 of a copy of the disk (drAtrb bit 8),
-then boot it with `scripts/qemu-test.py --disk COPY --shots 90,180,270`.
+then boot it with `scripts/qemu-test.py --disk COPY --append macbox --shots 90,180,270`
+(add `-icount shift=7` to QEMU when the host is busy, see section 4).
 
 | run | disk, cmdline | result |
 |---|---|---|
@@ -61,8 +62,8 @@ normally killed. After Special -> Restart, Display Preferences gained
 **Making colour the default.** `scripts/mac-display-colors.py DISK --colors`
 writes those same bytes into a raw disk image, in place. It rewrites the
 existing Basilisk 'scrn' entry, so no space is allocated and the fork keeps
-its size. Run it without options to list the entries. It does not touch
-images/system753.dsk; run it on the images we ship.
+its size. Run it without options to list the entries. Run it on the images
+we ship; images/system753.dsk itself was left unmodified (tests used copies).
 
 | run | disk | non-grey colours | non-grey pixels | logo |
 |---|---|---|---|---|
