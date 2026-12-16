@@ -10,7 +10,7 @@ DISK=${DISK:-out/net/sys-net.dsk}
 [ -f out/nettest/NetTest.bin ] || tools/nettest/build.sh
 mkdir -p "$(dirname "$DISK")" "$DISK.hfshome"
 cp images/system753.dsk "$DISK"
-export HOME=$PWD/$DISK.hfshome
+export HOME="$(cd "$(dirname "$DISK")" && pwd)/$(basename "$DISK").hfshome"	# DISK may be absolute
 hmount "$DISK" >/dev/null
 hcopy -m out/nettest/NetTest.bin ":System Folder:Startup Items:NetTest"
 for c in "$@"; do eval "$c"; done

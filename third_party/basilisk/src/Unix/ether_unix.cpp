@@ -182,17 +182,23 @@ static bool net_trace = false;
 // (main_macbox.cpp). 32-bit loads and stores are atomic on m68k.
 extern uint32 macbox_mac_progress(void);	// traps etc. at interrupt mask 0
 extern uint32 macbox_mac_irqs(void);		// virtual interrupts taken
+extern bool macbox_mac_counters_ok(void);	// false: the two above do not move
+extern uint32 macbox_tick_count(void);		// 60 Hz tick thread periods
 static volatile uint32 tx_seq;			// +1 before and after send(): odd = inside send()
 static bool in_ether_irq;			// Mac thread is in ether_do_interrupt()
 static volatile uint32 last_tx_in_irq;		// last transmit came from a protocol handler
 static volatile uint32 last_tx_usec;		// low 32 bits of GetTicks_usec() after send()
 static volatile uint32 last_tx_progress;	// macbox_mac_progress() after send()
 static volatile uint32 last_tx_irqs;		// macbox_mac_irqs() after send()
+static volatile uint32 last_tx_ticks;		// macbox_tick_count() after send()
 static uint32 rx_progress_min = 2;		// MACBOX_NET_PROGRESS overrides
 static uint32 rx_turnaround_usec = 0;		// MACBOX_NET_TURNAROUND_US: extra wall-time floor
 static uint32 rx_irqs_min = 2;			// MACBOX_NET_TICKS overrides
-static const uint32 rx_gate_max_usec = 1000000;	// last resort
+static uint32 rx_gate_max_usec = 1000000;	// last resort (MACBOX_NET_GATE_MAX_US)
+static const uint32 rx_gate_tcp_max_usec = 200000;	// last resort for TCP segments
+static const uint32 rx_gate_late_usec = 100000;	// transmit this long ago: relaxed
 volatile uint32 ether_stat_gate_wait, ether_stat_gate_timeout;	// sampler
+volatile uint32 ether_stat_gate_strict, ether_stat_gate_tcp;	// frames per class
 
 static uint16 get16(const uint8 *p) { return (p[0] << 8) | p[1]; }
 
@@ -391,6 +397,11 @@ bool ether_init(void)
 		rx_progress_min = atoi(getenv("MACBOX_NET_PROGRESS"));
 	if (getenv("MACBOX_NET_TICKS"))
 		rx_irqs_min = atoi(getenv("MACBOX_NET_TICKS"));
+	if (getenv("MACBOX_NET_GATE_MAX_US"))
+		rx_gate_max_usec = atoi(getenv("MACBOX_NET_GATE_MAX_US"));
+	if (!macbox_mac_counters_ok())
+		printf("macbox: ether: no Mac progress counters (MACBOX_PERSONALITY=nostats); "
+		       "the receive gate falls back to 60 Hz ticks\n");
 
 	// Determine Ethernet device type
 	net_if_type = -1;
@@ -1013,6 +1024,7 @@ static int16 ether_do_write(uint32 arg)
 		ssize_t sent = send(slirp_input_fds[1], packet, len, MSG_DONTWAIT);
 		last_tx_progress = macbox_mac_progress();
 		last_tx_irqs = macbox_mac_irqs();
+		last_tx_ticks = macbox_tick_count();
 		last_tx_in_irq = in_ether_irq;
 		last_tx_usec = (uint32)GetTicks_usec();
 		tx_seq++;
@@ -1180,40 +1192,93 @@ void slirp_output(const uint8 *packet, int len)
 
 /*
  *  macbox: wait until the Mac has run since its last transmit (see
- *  receive_func()). Passes when the Mac thread is not inside send() (tx_seq
- *  even) and, counted from when send() returned:
- *   - in general (MacTCP's ipctlEchoICMP, TCPSend, timers): the Mac has
- *     taken rx_irqs_min (2) virtual interrupts, i.e. it has executed for at
- *     least one 60 Hz tick period after the write returned. Counting traps
- *     is not enough: MacTCP calls the driver with interrupts masked, and
- *     with "2 traps at interrupt mask 0" 2 of 10 pings were still dropped.
- *   - transmit from a protocol handler called by ether_do_interrupt() (TCP
- *     ACKs for received data): our next interrupt cannot be taken before
- *     that handler has returned anyway, so rx_progress_min (2) traps/
- *     EMUL_OPs/privileged instructions at interrupt mask 0 are enough. This
- *     keeps downloads from waiting a tick for every segment.
- *  Both count only what the Mac thread actually executes, so a CPU hog or
- *  the slirp thread running instead of the Mac does not open the gate (a
- *  wall-time delay did, on a slow single CPU). rx_turnaround_usec adds an
- *  optional wall-time floor. Frames that arrive when the last transmit is
- *  long past pass at once. rx_gate_max_usec is a last resort (counted).
+ *  receive_func()). Always waits while the Mac thread is inside send()
+ *  (tx_seq odd). Then, counted from when send() returned, by the class of
+ *  the frame at the head of the receive queue (rx_frame_class()):
+ *   - strict (ICMP, UDP, ARP, anything not TCP): MacTCP's ipctlEchoICMP
+ *     and UDP/DNS requests must be queued before the reply arrives, or the
+ *     reply is dropped. Required: rx_irqs_min (2) virtual interrupts, at
+ *     least one of the tick thread's 60 Hz periods, and mainline progress
+ *     (a trap at interrupt mask 0) observed after the first of those
+ *     interrupts. Two interrupts alone are not proof that the Mac ran: a
+ *     flag set again while the first handler runs gives a second interrupt
+ *     right at its RTE, with no mainline code in between. Traps at mask 0
+ *     cannot come from an interrupt handler, so progress seen after the
+ *     first interrupt was taken means the interrupted code ran on.
+ *   - TCP: rx_progress_min (2) traps at mask 0. TCP does not lose a segment
+ *     that arrives early (MacTCP queues before it transmits, and anything
+ *     lost is retransmitted), and holding every ACK for two ticks cost
+ *     uploads 30-45% of their throughput.
+ *   - transmit from a protocol handler called by ether_do_interrupt()
+ *     (ACKs for received data), any class: rx_progress_min traps at mask 0;
+ *     our next interrupt cannot be taken before that handler has returned.
+ *  A frame that arrives when the last transmit is more than
+ *  rx_gate_late_usec ago passes once the Mac has taken rx_irqs_min
+ *  interrupts and made progress since. All counters count only what the Mac
+ *  thread actually executes, so a CPU hog or the slirp thread running
+ *  instead of the Mac does not open the gate (a wall-time delay did, on a
+ *  slow single CPU). With the kernel fast path they include the kernel's
+ *  counters (main_macbox.cpp); without them (MACBOX_PERSONALITY=nostats)
+ *  strict frames wait for 2 tick periods instead. rx_turnaround_usec adds
+ *  an optional wall-time floor. rx_gate_max_usec (strict; 1 s) and
+ *  rx_gate_tcp_max_usec (200 ms) are last resorts (counted).
+ *
+ *  Only the head frame is classified; ether_do_interrupt() then delivers
+ *  everything queued, so a strict frame queued behind a TCP segment can
+ *  arrive early (rare: the tests ping with no TCP traffic running).
  */
+
+enum { RX_STRICT, RX_TCP };
+
+static int rx_frame_class(void)
+{
+	if (net_if_type != NET_IF_SLIRP)
+		return RX_STRICT;
+	uint8 h[34];
+	ssize_t n = recv(fd, h, sizeof h, MSG_PEEK | MSG_DONTWAIT);
+	if (n >= 34 && get16(h + 12) == 0x0800 && h[23] == 6)	// IPv4, TCP
+		return RX_TCP;
+	return RX_STRICT;
+}
 
 static void rx_gate(void)
 {
 	uint32 start = (uint32)GetTicks_usec();
 	bool waited = false;
+	int cls = rx_frame_class();
+	bool counters = macbox_mac_counters_ok();
+	uint32 cap = cls == RX_TCP && rx_gate_tcp_max_usec < rx_gate_max_usec ? rx_gate_tcp_max_usec : rx_gate_max_usec;
+	bool marked = false, mainline = false;
+	uint32 mark = 0;
+	if (cls == RX_TCP)
+		ether_stat_gate_tcp++;
+	else
+		ether_stat_gate_strict++;
 	for (int i = 0;; i++) {
 		uint32 seq = tx_seq;
 		uint32 progress = macbox_mac_progress() - last_tx_progress;
 		uint32 irqs = macbox_mac_irqs() - last_tx_irqs;
+		uint32 ticks = macbox_tick_count() - last_tx_ticks;
 		uint32 now = (uint32)GetTicks_usec();
 		uint32 since_tx = now - last_tx_usec;
-		bool ran = irqs >= rx_irqs_min || (last_tx_in_irq && progress >= rx_progress_min);
+		// mainline progress after the first interrupt since the transmit
+		if (!marked && irqs >= 1) {
+			marked = true;
+			mark = progress;
+		} else if (marked && progress != mark)
+			mainline = true;
+		bool ran;
+		if (!counters)
+			ran = cls == RX_TCP || last_tx_in_irq || ticks >= 2;
+		else if (last_tx_in_irq || cls == RX_TCP)
+			ran = progress >= rx_progress_min;
+		else
+			ran = irqs >= rx_irqs_min && (mainline || (since_tx >= rx_gate_late_usec && progress >= 1)) &&
+			      ticks >= 1;
 		if (!(seq & 1) && seq == tx_seq &&
-		    ((ran && since_tx >= rx_turnaround_usec) || since_tx >= rx_gate_max_usec))
+		    ((ran && since_tx >= rx_turnaround_usec) || since_tx >= cap))
 			break;
-		if (now - start >= rx_gate_max_usec) {
+		if (now - start >= cap) {
 			ether_stat_gate_timeout++;
 			break;
 		}

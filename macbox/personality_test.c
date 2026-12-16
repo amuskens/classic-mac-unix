@@ -51,7 +51,7 @@ struct m68k_macos_vcpu {
 	uint16_t pending;
 	uint32_t vbr;
 	uint32_t alt_sp;
-	uint32_t reserved;
+	uint32_t n_ipl0;
 	uint32_t n_aline, n_priv, n_irq, n_slow;
 	uint32_t n_trap;
 };
@@ -677,10 +677,14 @@ int main(int argc, char **argv)
 	/* 3. correctness */
 	tests();
 	check(unexpected_sigill == 0, "no trap fell back to SIGILL");
-	printf("kernel counters: aline=%u priv=%u irq=%u trap=%u slow=%u (deliberate: %u)\n",
+	printf("kernel counters: aline=%u priv=%u irq=%u trap=%u slow=%u (deliberate: %u) ipl0=%u\n",
 	       macos_vcpu.n_aline, macos_vcpu.n_priv, macos_vcpu.n_irq, macos_vcpu.n_trap,
-	       macos_vcpu.n_slow, expected_slow);
+	       macos_vcpu.n_slow, expected_slow, macos_vcpu.n_ipl0);
 	check(macos_vcpu.n_slow == expected_slow, "kernel counter n_slow = deliberate fallbacks only");
+	/* the IPL-0 subset of the fast-path traps; some tests run at IPL 7 */
+	check(macos_vcpu.n_ipl0 > 0 &&
+	      macos_vcpu.n_ipl0 < macos_vcpu.n_aline + macos_vcpu.n_priv + macos_vcpu.n_trap,
+	      "kernel counter n_ipl0 counts only traps at IPL 0");
 
 	/* 4. fast path timings (stats off, as in production) */
 	macos_prctl(PR_M68K_MACOS_DISABLE, 0, 0);

@@ -38,6 +38,9 @@ saves the full register file and calls mac_trap_c():
    cacheflush(FLUSH_SCOPE_ALL)): CINV/CPUSH and MOVEC Rn,CACR are
    emulated as a flush of both caches.  The 68040 ROM flushes the caches
    after every BlockMove, so without this one SIGILL per BlockMove stays.
+ - With M68K_MACOS_F_STATS the block's counters count fast-path A-line
+   traps, SR instructions, TRAPs, delivered interrupts, traps taken at
+   virtual IPL 0 and fallbacks to SIGILL.
  - prctl(PR_M68K_MACOS, PR_M68K_MACOS_TRAPS, lo, hi): TRAP #n executed in
    [lo, hi) (the guest code) becomes the virtual exception 32 + n instead
    of a system call (TRAP #0; checked in system_call with one test of the
@@ -66,13 +69,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  arch/m68k/kernel/Makefile          |   1 +
  arch/m68k/kernel/asm-offsets.c     |   3 +
  arch/m68k/kernel/entry.S           |  37 ++
- arch/m68k/kernel/macos.c           | 653 +++++++++++++++++++++++++++++
+ arch/m68k/kernel/macos.c           | 656 +++++++++++++++++++++++++++++
  arch/m68k/kernel/process.c         |  21 +
  arch/m68k/kernel/traps.h           |   5 +
  arch/m68k/kernel/vectors.c         |  12 +
  include/uapi/linux/prctl.h         |  10 +
  kernel/sys.c                       |   6 +
- 12 files changed, 854 insertions(+)
+ 12 files changed, 857 insertions(+)
  create mode 100644 arch/m68k/include/uapi/asm/macos.h
  create mode 100644 arch/m68k/kernel/macos.c
 
@@ -127,7 +130,7 @@ index 3c43c09..8549dae 100644
  	.sr	= PS_S,							\
 diff --git a/arch/m68k/include/uapi/asm/macos.h b/arch/m68k/include/uapi/asm/macos.h
 new file mode 100644
-index 0000000..e69b276
+index 0000000..ba6d839
 --- /dev/null
 +++ b/arch/m68k/include/uapi/asm/macos.h
 @@ -0,0 +1,81 @@
@@ -187,8 +190,8 @@ index 0000000..e69b276
 +	__u32	vbr;		/* user address of the 256-entry vector table */
 +	__u32	alt_sp;		/* the inactive stack pointer: the virtual USP
 +				 * while S=1, the virtual SSP while S=0 */
-+	__u32	reserved;
 +	/* statistics, maintained only with M68K_MACOS_F_STATS */
++	__u32	n_ipl0;		/* fast-path traps taken at virtual IPL 0 */
 +	__u32	n_aline;	/* A-line traps redirected */
 +	__u32	n_priv;		/* privileged instructions emulated */
 +	__u32	n_irq;		/* virtual interrupts delivered by the kernel */
@@ -302,10 +305,10 @@ index 338b474..62d49fa 100644
  	bnes	1b			| if so, skip resched, signals
 diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
 new file mode 100644
-index 0000000..ab27edb
+index 0000000..27ea1f6
 --- /dev/null
 +++ b/arch/m68k/kernel/macos.c
-@@ -0,0 +1,653 @@
+@@ -0,0 +1,656 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Classic Mac OS process personality ("macbox" fast path).
@@ -837,6 +840,9 @@ index 0000000..ab27edb
 +			  vector == VEC_PRIV ? &vcpu->n_priv : &vcpu->n_trap);
 +		if (c.irq)
 +			mac_count(&vcpu->n_irq);
++		/* trapped with the virtual IPL at 0: interruptible code ran */
++		if (!((w >> 16) & SR_IPL))
++			mac_count(&vcpu->n_ipl0);
 +	}
 +	return true;
 +}

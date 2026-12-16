@@ -28,6 +28,7 @@ extern volatile uint32 ether_stat_tx, ether_stat_tx_bytes, ether_stat_tx_drop;
 extern volatile uint32 ether_stat_rx, ether_stat_rx_bytes, ether_stat_rx_unclaimed;
 extern volatile uint32 ether_stat_rx_drop, ether_stat_irq;
 extern volatile uint32 ether_stat_gate_wait, ether_stat_gate_timeout;
+extern volatile uint32 ether_stat_gate_strict, ether_stat_gate_tcp;
 
 // One line for the SIGUSR2 sampler. Async-signal-safe: snprintf on plain
 // integers only, no locks, no allocation.
@@ -35,9 +36,10 @@ int macbox_ether_stats(char *buf, int size)
 {
 	return snprintf(buf, size,
 		"  ether: tx %u frames %u bytes (%u dropped)  rx %u frames %u bytes (%u no handler, %u dropped)  irqs %u"
-		"  rx gate: waited %u, gave up %u\n",
+		"  rx gate: waited %u, gave up %u (frames: %u strict, %u tcp)\n",
 		(unsigned)ether_stat_tx, (unsigned)ether_stat_tx_bytes, (unsigned)ether_stat_tx_drop,
 		(unsigned)ether_stat_rx, (unsigned)ether_stat_rx_bytes, (unsigned)ether_stat_rx_unclaimed,
 		(unsigned)ether_stat_rx_drop, (unsigned)ether_stat_irq,
-		(unsigned)ether_stat_gate_wait, (unsigned)ether_stat_gate_timeout);
+		(unsigned)ether_stat_gate_wait, (unsigned)ether_stat_gate_timeout,
+		(unsigned)ether_stat_gate_strict, (unsigned)ether_stat_gate_tcp);
 }

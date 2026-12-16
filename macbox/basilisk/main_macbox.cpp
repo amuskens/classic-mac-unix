@@ -78,9 +78,9 @@ struct macbox_vcpu_t {
 	uint16 pending;		// bit 1: virtual level-1 IRQ asserted (InterruptFlags != 0)
 	uint32 vbr;			// Mac VBR: 0
 	uint32 alt_sp;		// inactive stack pointer (Mac OS stays in S=1)
-	uint32 reserved;
-	uint32 n_aline, n_priv, n_irq, n_slow;	// kernel counters (M68K_MACOS_F_STATS)
-	uint32 n_trap;
+	uint32 n_ipl0;		// kernel counters (M68K_MACOS_F_STATS): traps at IPL 0,
+	uint32 n_aline, n_priv, n_irq, n_slow;	// A-line, SR, IRQs, declined,
+	uint32 n_trap;		// TRAP #n
 };
 // Accessed from asm_support.S (EmulatedSR = first word)
 extern "C" {
@@ -98,6 +98,7 @@ uint32 InterruptFlags = 0;
 #define M68K_MACOS_F_STATS		0x4
 #define M68K_MACOS_F_CACHE		0x8
 static int personality_flags;		// 0: SIGILL path for everything
+static int personality_flags_for_counters(void) { return personality_flags & M68K_MACOS_F_STATS; }
 
 char *vde_sock = NULL;
 
@@ -367,10 +368,26 @@ static volatile uint32 stat_atrap, stat_emulop, stat_priv, stat_irq;
 // SIGILLs (traps, EMUL_OPs, privileged instructions) taken with the virtual
 // interrupt mask at 0, i.e. by code that a virtual interrupt can interrupt,
 // and interrupts taken. ether_unix.cpp's receive gate uses them to see that
-// the Mac has run since its last transmit.
+// the Mac has run since its last transmit. With the kernel personality most
+// traps and many interrupts never reach macbox's handlers, so the kernel's
+// counters (kept with M68K_MACOS_F_STATS) are added: n_ipl0 = fast-path traps
+// at IPL 0, n_irq = interrupts the kernel delivered.
 static volatile uint32 stat_ipl0;
-uint32 macbox_mac_progress(void) { return stat_ipl0; }
-uint32 macbox_mac_irqs(void) { return stat_irq; }
+uint32 macbox_mac_progress(void)
+{
+	return stat_ipl0 + (personality_flags_for_counters() ? macbox_vcpu.n_ipl0 : 0);
+}
+uint32 macbox_mac_irqs(void)
+{
+	return stat_irq + (personality_flags_for_counters() ? macbox_vcpu.n_irq : 0);
+}
+// false if Mac progress cannot be measured (personality on without the
+// kernel's counters, MACBOX_PERSONALITY=nostats): the receive gate then
+// falls back to wall-time ticks.
+bool macbox_mac_counters_ok(void)
+{
+	return !personality_flags || personality_flags_for_counters();
+}
 // Ring buffer of recent SIGILLs (Mac pc, opcode) for the SIGUSR2 sampler
 #define TRAP_RING 64
 static uint32 ring_pc[TRAP_RING];
@@ -811,8 +828,8 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		// The SIGILL counters above then only count what the kernel declined.
 		uint32 ka = macbox_vcpu.n_aline, kp = macbox_vcpu.n_priv, ki = macbox_vcpu.n_irq, ks = macbox_vcpu.n_slow;
 		uint32 kt = macbox_vcpu.n_trap;
-		n = snprintf(buf, sizeof buf, "  kernel personality (flags %x): aline %u priv %u irq %u trap %u declined %u",
-			personality_flags, ka, kp, ki, kt, ks);
+		n = snprintf(buf, sizeof buf, "  kernel personality (flags %x): aline %u priv %u irq %u trap %u declined %u ipl0 %u",
+			personality_flags, ka, kp, ki, kt, ks, (unsigned)macbox_vcpu.n_ipl0);
 		write(2, buf, n);
 		if (dt > 0) {
 			n = snprintf(buf, sizeof buf, "   per second: aline %.0f priv %.0f irq %.0f trap %.0f declined %.0f",
@@ -1049,6 +1066,10 @@ int main(int argc, char **argv)
 		const char *pe = getenv("MACBOX_PERSONALITY");
 		if (pe && strcmp(pe, "0") == 0)
 			printf("macbox: kernel personality disabled by MACBOX_PERSONALITY=0 (SIGILL path)\n");
+		else if (trace_buf || usr2_opcode)
+			// These debug aids hook the SIGILL path; on the fast path they
+			// would only see what the kernel declines.
+			printf("macbox: kernel personality off for MACBOX_TRACE/MACBOX_USR2_OPCODE (SIGILL path)\n");
 		else {
 			// F_CACHE: CPUSH/CINV/MOVEC to CACR in the kernel too (the
 			// 68040 ROM flushes after every BlockMove); needs root.

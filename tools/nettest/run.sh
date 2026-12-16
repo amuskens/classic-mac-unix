@@ -11,12 +11,14 @@
 # log, the report and the frame counters are printed on the serial console
 # (OUTDIR/serial.log) and here.
 # Environment:
-#   NET_APPEND   extra kernel command line (e.g. MACBOX_NET_TURNAROUND_US=0)
+#   NET_APPEND   extra kernel command line (e.g. MACBOX_NET_TICKS=1)
 #   QEMU_ARGS    extra QEMU arguments (e.g. "-icount shift=8" for a slow CPU)
 #   GUEST_CMD    extra shell command run on the guest before the test
 #                (e.g. a CPU hog: "nice -n 5 sh -c 'while :; do :; done' &")
 #   INITRD       initramfs (default out/initramfs.cpio.gz)
-# Exit status: 0 if the Mac's report reached Linux, 1 otherwise.
+# Exit status: 0 if the Mac's report reached Linux with 10/10 ping replies,
+# the full 256 KB download and Linux received the full 256 KB upload;
+# 1 otherwise. MIN_PINGS (default 10) lowers the ping threshold.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 OUT=${1:-out/nettest-run}
@@ -56,4 +58,17 @@ if ! sed -n '/^==7778/,/^==7780/p' "$OUT/result.txt" | grep -q "report to Linux"
 fi
 echo "summary:"
 sed -n '/^==7778/,/^==7780/p' "$OUT/result.txt" | grep -E "replies|KB/s|ipctlGetAddr|example.com =|status line" | sed 's/^/  /'
-echo "PASS: report received (qemu-test.py exit $rc)"
+grep -E "^==7780 bytes received" "$OUT/result.txt" | sed 's/^==/  /'
+grep -E "rx gate:" "$OUT/result.txt" | tail -1 | sed 's/^ */  /'
+fail=
+pings=$(sed -n '/^==7778/,/^==7780/p' "$OUT/result.txt" | sed -n 's/.*ICMP echo [0-9.]*: \([0-9]*\)\/10 replies.*/\1/p' | head -1)
+[ "${pings:-0}" -ge "${MIN_PINGS:-10}" ] || fail="$fail pings ${pings:-none}/10;"
+down=$(sed -n '/^==7778/,/^==7780/p' "$OUT/result.txt" | sed -n 's/.*received \([0-9]*\) bytes in .* KB\/s.*/\1/p' | head -1)
+[ "${down:-0}" = 262144 ] || fail="$fail download ${down:-none} bytes;"
+up=$(sed -n 's/^==7780 bytes received by Linux: *\([0-9]*\).*/\1/p' "$OUT/result.txt" | head -1)
+[ "${up:-0}" = 262144 ] || fail="$fail upload ${up:-none} bytes reached Linux;"
+if [ -n "$fail" ]; then
+    echo "FAIL:$fail (qemu-test.py exit $rc)"
+    exit 1
+fi
+echo "PASS: report received, 10/10 pings, 262144 bytes each way (qemu-test.py exit $rc)"

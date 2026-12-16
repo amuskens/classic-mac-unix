@@ -122,6 +122,11 @@ unmodified from macemu d93287b5 (commit `ae1277c`), then changed (all marked
   instead of interrupts was tried and still lost pings (see "Hardening");
   MacTCP calls the driver with interrupts masked, so the interrupt mask
   cannot tell a ping from an ACK either.
+  **Since the round 2 integration** (see "Receive gate with the kernel fast
+  path" below) the gate classifies the frame at the head of the queue and
+  holds only non-TCP frames (ICMP, UDP, ARP) for the strict condition, which
+  now also needs mainline progress after the first interrupt; TCP passes on
+  2 traps at mask 0.
 - **Thread stacks.** `Set_pthread_attr()` only called `pthread_attr_init`,
   and the slirp thread was created with NULL attributes, so both helper
   threads got glibc's default 8 MB stacks (`RLIMIT_STACK`): only touched
@@ -280,6 +285,46 @@ tick thread also logged `glitches 1-2 (last 5472-5483 s)`: the guest's
 CLOCK_MONOTONIC jumping by 1.5 hours. Looks like a guest-kernel timekeeping
 problem when QEMU's vCPU is starved; worth its own investigation.
 
+## Receive gate with the kernel fast path (round 2 integration)
+
+The gate's counters used to be macbox's own: SIGILLs at interrupt mask 0
+(`stat_ipl0`) and interrupts its SIGUSR1 handler built (`stat_irq`). With the
+kernel personality (docs/kernel-personality.md) A-line traps and SR
+instructions never reach the SIGILL handler, and the kernel delivers pending
+interrupts itself when the mask drops, so both counters nearly stopped and
+the gate would have fallen back to its 1 s last resort. Changes:
+
+- `macbox_mac_progress()` = `stat_ipl0` + the kernel's `n_ipl0` (fast-path
+  traps taken at virtual IPL 0, a counter added to patch 0001 in the slot
+  that was `reserved`, so the block keeps its size), and
+  `macbox_mac_irqs()` = `stat_irq` + the kernel's `n_irq`. The kernel keeps
+  them under `M68K_MACOS_F_STATS`, which macbox always sets unless
+  `MACBOX_PERSONALITY=nostats`; then `macbox_mac_counters_ok()` is false, a
+  line in the log says so, and strict frames wait for 2 tick-thread periods
+  instead (TCP passes at once).
+- "2 interrupts" was not proof that the Mac ran: a flag set again while
+  the first handler runs gives a second interrupt right at its RTE, with no
+  mainline code in between. The strict condition is now: 2 interrupts since
+  the transmit, at least one 60 Hz tick-thread period, and a trap at mask 0
+  seen *after* the first of those interrupts (traps at mask 0 cannot come
+  from an interrupt handler). A frame arriving more than 100 ms after the
+  transmit needs 2 interrupts and any progress since the transmit.
+- Only ICMP, UDP, ARP and other non-TCP frames wait for that (peeked with
+  `MSG_PEEK` from the datagram socketpair). TCP segments pass after 2 traps
+  at mask 0: MacTCP has queued a segment before it transmits it, and an
+  early ACK is not lost. This is what cost uploads 30-45 %. Only the head
+  frame is classified; `ether_do_interrupt()` then delivers everything
+  queued.
+- Last resorts: 1 s for strict frames (`MACBOX_NET_GATE_MAX_US`), 200 ms
+  for TCP. The sampler line shows `rx gate: waited N, gave up M (frames: S
+  strict, T tcp)`.
+- `tools/nettest/run.sh` now fails (exit 1) unless the report arrives with
+  10/10 ping replies (`MIN_PINGS`), the full 262144-byte download and
+  262144 bytes received by Linux; `make-disk.sh` works with an absolute
+  `OUTDIR`.
+
+Results with the fast path: docs/integration-round2.md.
+
 ## How to test
 
 ```
@@ -352,10 +397,8 @@ starting before (or without) a Linux DHCP lease.
 - At LC II speed (`-icount shift=7` or `8`) MacTCP's open never completes
   (see "Hardening"); networking on the LC II is therefore unverified, even
   in emulation.
-- The receive gate costs upload throughput (30-45 % in these tests): an
-  ACK for data the Mac sent from task level waits 2 ticks. A gate that
-  knows which frames MacTCP can take early (e.g. only hold ICMP echo
-  replies, peeking at the queued frame) could get that back; not tried.
+- The receive gate classifies only the frame at the head of the queue: a
+  ping reply queued behind a TCP segment is delivered with it, early.
 - slirp's TCP retransmit timeout is now realistic (at least 1 s): a frame
   dropped between slirp and the Mac (`rx ... dropped` in the sampler, never
   seen in these runs) costs a second instead of 10 ms.
