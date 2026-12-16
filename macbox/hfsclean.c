@@ -1,18 +1,21 @@
 /*
- * hfsclean - mark the HFS/HFS+ volumes on a Mac disk as cleanly unmounted.
+ * hfsclean - set or clear the "unmounted cleanly" bit (kHFSVolumeUnmountedBit,
+ * attribute bit 8) of the HFS/HFS+ volumes on a Mac disk.
  *
- * Mac OS 7.5+ shows "the computer was not shut down properly" when the boot
- * volume's kHFSVolumeUnmountedBit (attribute bit 8) is clear at mount time.
- * macbox is killed with the machine rather than shutting the Mac down, so
- * the bit stays clear and the warning comes up on every start. Run this on
- * the disk just before macbox opens it.
- *
- * Caveat: this hides the warning, it does not check the volume. If the Mac
- * was killed mid-write the catalog can still be damaged; Disk First Aid is
- * the tool for that. Proper fix later: shut the Mac down cleanly on SIGTERM.
+ * Mac OS clears the bit on disk while a volume is mounted and sets it on a
+ * proper unmount. macbox is usually killed with the machine, so the bit stays
+ * clear. Linux's HFS driver then mounts the volume read-only, which stops
+ * S50macbox from deleting the "Shutdown Check" file that makes Mac OS 7.5 warn
+ * about an improper shutdown (that file, not this bit, is what triggers the
+ * warning). S50macbox marks the volume clean and deletes the file. -d puts the
+ * bit back to dirty, so Mac OS would run its own check on mount; not used at
+ * boot yet because a dirty boot volume crashes macbox (docs/known-issues.md).
  *
  * Handles a bare volume (signature at byte 1024) and an Apple partition map
- * (every Apple_HFS partition). usage: hfsclean [-n] /dev/sdX
+ * (every Apple_HFS partition).
+ *   usage: hfsclean [-n] [-d] DISK
+ *   -n  dry run   -d  mark dirty instead of clean
+ * Exit status: 0 nothing changed, 10 something changed, 1 error.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -21,7 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static int dry_run;
+static int dry_run, mark_dirty;
 
 static uint32_t be32(const unsigned char *p)
 {
@@ -47,15 +50,17 @@ static int clean_volume(int fd, off_t vol, const char *what)
         fprintf(stderr, "hfsclean: %s: no HFS volume\n", what);
         return 0;
     }
-    if (hdr[attr_off] & 0x01) {
-        printf("hfsclean: %s: %s volume already clean\n", what, kind);
+    int clean = hdr[attr_off] & 0x01;
+    if (clean != mark_dirty) {
+        printf("hfsclean: %s: %s volume already %s\n", what, kind,
+               clean ? "clean" : "dirty");
         return 0;
     }
-    printf("hfsclean: %s: %s volume marked clean%s\n", what, kind,
-           dry_run ? " (dry run)" : "");
+    printf("hfsclean: %s: %s volume marked %s%s\n", what, kind,
+           mark_dirty ? "dirty" : "clean", dry_run ? " (dry run)" : "");
     if (dry_run)
         return 1;
-    hdr[attr_off] |= 0x01;
+    hdr[attr_off] ^= 0x01;
     if (pwrite(fd, hdr + attr_off, 1, at + attr_off) != 1) {
         fprintf(stderr, "hfsclean: %s: write failed: %s\n", what, strerror(errno));
         return -1;
@@ -66,9 +71,13 @@ static int clean_volume(int fd, off_t vol, const char *what)
 int main(int argc, char **argv)
 {
     int a = 1;
-    if (a < argc && !strcmp(argv[a], "-n")) { dry_run = 1; a++; }
+    for (; a < argc && argv[a][0] == '-'; a++) {
+        if (!strcmp(argv[a], "-n")) dry_run = 1;
+        else if (!strcmp(argv[a], "-d")) mark_dirty = 1;
+        else break;
+    }
     if (a + 1 != argc) {
-        fprintf(stderr, "usage: hfsclean [-n] DISK\n");
+        fprintf(stderr, "usage: hfsclean [-n] [-d] DISK\n");
         return 2;
     }
     const char *dev = argv[a];
@@ -112,5 +121,5 @@ int main(int argc, char **argv)
     if (changed && !dry_run)
         fsync(fd);
     close(fd);
-    return bad ? 1 : 0;
+    return bad ? 1 : changed ? 10 : 0;
 }

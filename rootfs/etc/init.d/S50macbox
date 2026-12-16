@@ -7,15 +7,19 @@ grep -qw macbox /proc/cmdline || exit 0
 [ -f /etc/macbox/ROM ] || { echo "macbox: no ROM in /etc/macbox/ROM"; exit 0; }
 [ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }
 # macbox usually dies with the machine instead of shutting the Mac down. Mac OS
-# 7.5 keeps an invisible "Shutdown Check" file in the startup volume's root
-# while it runs and deletes it on a proper Shut Down; if the file is there at
-# startup it shows "This computer may not have been shut down properly". Delete
-# it before macbox starts. Linux mounts an uncleanly unmounted HFS volume
-# read-only, so mark the volume clean first (hfsclean). This hides the warning;
-# it does not check the volume.
+# 7.5 (General Controls) keeps an invisible "Shutdown Check" file in the
+# startup volume's root while it runs and deletes it on a proper Shut Down; if
+# the file is there at startup it shows "This computer may not have been shut
+# down properly". Delete it before macbox starts. Linux mounts an uncleanly
+# unmounted HFS volume read-only, so mark the volume clean first.
+# The volume is left marked clean: that hides an unclean shutdown from Mac OS,
+# but booting a volume marked dirty currently crashes macbox early in the ROM
+# (SIGSEGV at 0200dc0c reading 0xffffff00; see docs/known-issues.md).
+# Add "shutdownwarn" to the kernel command line to skip all of this.
 DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
-if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ]; then
-    /usr/bin/hfsclean "$DISK"
+if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
+    /usr/bin/hfsclean "$DISK" > /dev/null
+    [ $? = 10 ] && echo "macbox: $DISK was not unmounted cleanly; marked clean"
     mkdir -p /tmp/macdisk
     if mount -t hfs "$DISK" /tmp/macdisk 2>/dev/null; then
         [ -e "/tmp/macdisk/Shutdown Check" ] && rm -f "/tmp/macdisk/Shutdown Check" &&
