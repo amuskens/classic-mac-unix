@@ -166,6 +166,62 @@ const bool ether_driver_opened = true;		// Flag: is the MacOS driver opened?
 static uint8 packet_buffer[2048];
 #endif
 
+// macbox: frame counters, printed by the SIGUSR2 sampler (main_macbox.cpp)
+volatile uint32 ether_stat_tx, ether_stat_tx_bytes, ether_stat_tx_drop;	// Mac -> network
+volatile uint32 ether_stat_rx, ether_stat_rx_bytes, ether_stat_rx_unclaimed;	// network -> Mac
+volatile uint32 ether_stat_rx_drop, ether_stat_irq;
+
+// macbox: MACBOX_NET_TRACE=1 in the environment (e.g. on the kernel command
+// line, which init passes on) logs a one-line summary of every frame.
+static bool net_trace = false;
+
+// Time of the Mac's last transmit (low 32 bits of GetTicks_usec(): 32-bit
+// loads and stores are atomic on m68k), see receive_func()
+static volatile uint32 last_tx_usec;
+static uint32 rx_turnaround_usec = 2000;	// MACBOX_NET_TURNAROUND_US overrides
+
+static void trace_frame(const char *dir, const uint8 *p, int len)
+{
+	if (len < 14)
+		return;
+	char buf[160];
+	int n = snprintf(buf, sizeof buf, "macbox: ether %s %4d ", dir, len);
+	uint16 type = (p[12] << 8) | p[13];
+	const uint8 *ip = p + 14;
+	if (type == 0x0806 && len >= 42)
+		n += snprintf(buf + n, sizeof buf - n, "ARP %s %d.%d.%d.%d -> %d.%d.%d.%d",
+			ip[7] == 1 ? "request" : "reply", ip[14], ip[15], ip[16], ip[17], ip[24], ip[25], ip[26], ip[27]);
+	else if (type == 0x0800 && len >= 34) {
+		int hl = (ip[0] & 15) * 4, proto = ip[9];
+		const uint8 *l4 = ip + hl;
+		n += snprintf(buf + n, sizeof buf - n, "IP %d.%d.%d.%d -> %d.%d.%d.%d ",
+			ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19]);
+		if (proto == 1) {
+			// ICMP: type, id/seq and whether the IP and ICMP checksums add up
+			int tot = (ip[2] << 8) | ip[3];
+			uint32 sum = 0, isum = 0;
+			for (int i = 0; i < hl; i += 2)
+				isum += (ip[i] << 8) | ip[i + 1];
+			for (int i = hl; i + 1 < tot && 14 + i + 1 < len; i += 2)
+				sum += (ip[i] << 8) | ip[i + 1];
+			if ((tot - hl) & 1)
+				sum += ip[tot - 1] << 8;
+			while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+			while (isum >> 16) isum = (isum & 0xffff) + (isum >> 16);
+			n += snprintf(buf + n, sizeof buf - n, "ICMP type %d id %d seq %d ttl %d, IP sum %s, ICMP sum %s",
+				l4[0], (l4[4] << 8) | l4[5], (l4[6] << 8) | l4[7], ip[8],
+				isum == 0xffff ? "ok" : "BAD", sum == 0xffff ? "ok" : "BAD");
+		}
+		else if ((proto == 6 || proto == 17) && 14 + hl + 4 <= len)
+			n += snprintf(buf + n, sizeof buf - n, "%s %d -> %d", proto == 6 ? "TCP" : "UDP",
+				(l4[0] << 8) | l4[1], (l4[2] << 8) | l4[3]);
+		else
+			n += snprintf(buf + n, sizeof buf - n, "proto %d", proto);
+	} else
+		n += snprintf(buf + n, sizeof buf - n, "type 0x%04x", type);
+	printf("%s\n", buf);
+}
+
 // Attached network protocols, maps protocol type to MacOS handler address
 static map<uint16, uint32> net_protocols;
 
@@ -196,24 +252,35 @@ static bool start_thread(void)
 		return false;
 	}
 
+	// macbox: the helper threads must never take SIGUSR1 (virtual
+	// interrupt, sent to the Mac thread) or SIGUSR2 (sampler). New threads
+	// inherit the creator's mask, so block both around pthread_create().
+	sigset_t block, old;
+	sigemptyset(&block);
+	sigaddset(&block, SIGUSR1);
+	sigaddset(&block, SIGUSR2);
+	pthread_sigmask(SIG_BLOCK, &block, &old);
+
+	bool ok = true;
 	Set_pthread_attr(&ether_thread_attr, 1);
 	thread_active = (pthread_create(&ether_thread, &ether_thread_attr, receive_func, NULL) == 0);
 	if (!thread_active) {
 		printf("WARNING: Cannot start Ethernet thread");
-		return false;
+		ok = false;
 	}
 
 #ifdef HAVE_SLIRP
-	if (net_if_type == NET_IF_SLIRP) {
+	if (ok && net_if_type == NET_IF_SLIRP) {
 		slirp_thread_active = (pthread_create(&slirp_thread, NULL, slirp_receive_func, NULL) == 0);
 		if (!slirp_thread_active) {
 			printf("WARNING: Cannot start slirp reception thread\n");
-			return false;
+			ok = false;
 		}
 	}
 #endif
 
-	return true;
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	return ok;
 }
 
 
@@ -290,6 +357,10 @@ bool ether_init(void)
 	if (name == NULL)
 		return false;
 
+	net_trace = getenv("MACBOX_NET_TRACE") != NULL;
+	if (getenv("MACBOX_NET_TURNAROUND_US"))
+		rx_turnaround_usec = atoi(getenv("MACBOX_NET_TURNAROUND_US"));
+
 	// Determine Ethernet device type
 	net_if_type = -1;
 	if (strncmp(name, "tap", 3) == 0) {
@@ -350,16 +421,21 @@ bool ether_init(void)
 			return false;
 		}
 
-		// Open slirp output pipe
+		// macbox: datagram socketpairs instead of pipes. A pipe is a byte
+		// stream, so two frames queued back to back came out of one read()
+		// as one frame (the second was lost). One datagram = one frame.
+		// slirp -> Mac: slirp thread writes fds[1], Mac thread reads fd.
 		int fds[2];
-		if (pipe(fds) < 0)
+		if (socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) < 0)
 			return false;
 		fd = fds[0];
 		slirp_output_fd = fds[1];
 
-		// Open slirp input pipe
-		if (pipe(slirp_input_fds) < 0)
+		// Mac -> slirp: Mac thread writes [1], slirp thread reads [0]
+		if (socketpair(AF_UNIX, SOCK_DGRAM, 0, slirp_input_fds) < 0)
 			return false;
+		printf("macbox: ether: slirp user-mode NAT, Mac net 10.0.2.0/24 (gateway 10.0.2.2, DNS 10.0.2.3, DHCP 10.0.2.15)%s\n",
+		       slirp_update_dns() ? "" : ", no host DNS yet");
 
 		// Set up port redirects
 		slirp_add_redirs();
@@ -740,13 +816,19 @@ static void ether_dispatch_packet(uint32 p, uint32 length)
 
 	// Look for protocol
 	uint16 search_type = (type <= 1500 ? 0 : type);
-	if (net_protocols.find(search_type) == net_protocols.end())
+	if (net_protocols.find(search_type) == net_protocols.end()) {
+		ether_stat_rx_unclaimed++;
 		return;
+	}
 	uint32 handler = net_protocols[search_type];
 
 	// No default handler
 	if (handler == 0)
 		return;
+	if (net_trace)
+		trace_frame("rx", Mac2HostAddr(p), length);
+	ether_stat_rx++;
+	ether_stat_rx_bytes += length;
 
 	// Copy header to RHA
 	Mac2Mac_memcpy(ether_data + ed_RHA, p, 14);
@@ -767,6 +849,7 @@ static void ether_dispatch_packet(uint32 p, uint32 length)
 void EtherInterrupt(void)
 {
 	D(bug("EtherIRQ\n"));
+	ether_stat_irq++;
 	ether_do_interrupt();
 
 	// Acknowledge interrupt to reception thread
@@ -839,6 +922,9 @@ int16 ether_attach_ph(uint16 type, uint32 handler)
 	if (net_protocols.find(type) != net_protocols.end())
 		return lapProtErr;
 	net_protocols[type] = handler;
+	// macbox: Mac-side evidence that the .ENET driver is open and in use
+	// (0x0800 IP, 0x0806 ARP, 0 = 802.3/AppleTalk)
+	printf("macbox: ether: Mac attached protocol handler type 0x%04x at %08x\n", type, handler);
 	return noErr;
 }
 
@@ -884,9 +970,18 @@ static int16 ether_do_write(uint32 arg)
 	// Transmit packet
 #ifdef HAVE_SLIRP
 	if (net_if_type == NET_IF_SLIRP) {
-		const int slirp_input_fd = slirp_input_fds[1];
-		write(slirp_input_fd, &len, sizeof(len));
-		write(slirp_input_fd, packet, len);
+		// One datagram per frame. MSG_DONTWAIT: if the slirp thread has
+		// fallen behind, drop the frame (as a busy NIC would) rather than
+		// block the Mac thread.
+		if (net_trace)
+			trace_frame("tx", packet, len);
+		last_tx_usec = (uint32)GetTicks_usec();
+		if (send(slirp_input_fds[1], packet, len, MSG_DONTWAIT) != len) {
+			ether_stat_tx_drop++;
+			return noErr;
+		}
+		ether_stat_tx++;
+		ether_stat_tx_bytes += len;
 		return noErr;
 	} else
 #endif
@@ -967,52 +1062,67 @@ int slirp_can_output(void)
 
 void slirp_output(const uint8 *packet, int len)
 {
-	write(slirp_output_fd, packet, len);
+	// Never block the slirp thread on a Mac that is not reading (masked
+	// interrupts, driver closed): drop like a full receive ring.
+	if (send(slirp_output_fd, packet, len, MSG_DONTWAIT) != len)
+		ether_stat_rx_drop++;
 }
 
+// macbox: one select() over slirp's sockets *and* the Mac's frame queue, so
+// a frame from the Mac is handled at once and an idle slirp sleeps (the
+// original polled the queue and woke up every 2 ms even when idle).
 void *slirp_receive_func(void *arg)
 {
-	const int slirp_input_fd = slirp_input_fds[0];
+	const int in_fd = slirp_input_fds[0];
+	bool dns_known = slirp_update_dns();
+	time_t next_dns_try = 0;
 
 	for (;;) {
-		// Wait for packets to arrive
 		fd_set rfds, wfds, xfds;
-		int nfds;
-		struct timeval tv;
-
-		// ... in the input queue
-		FD_ZERO(&rfds);
-		FD_SET(slirp_input_fd, &rfds);
-		tv.tv_sec = 0;
-		tv.tv_usec = 0;
-		if (select(slirp_input_fd + 1, &rfds, NULL, NULL, &tv) > 0) {
-			int len;
-			read(slirp_input_fd, &len, sizeof(len));
-			uint8 packet[1516];
-			assert(len <= sizeof(packet));
-			read(slirp_input_fd, packet, len);
-			slirp_input(packet, len);
-		}
-
-		// ... in the output queue
-		nfds = -1;
+		int nfds = -1;
 		FD_ZERO(&rfds);
 		FD_ZERO(&wfds);
 		FD_ZERO(&xfds);
 		int timeout = slirp_select_fill(&nfds, &rfds, &wfds, &xfds);
-#if ! USE_SLIRP_TIMEOUT
-		timeout = 10000;
-#endif
-		tv.tv_sec = 0;
-		tv.tv_usec = timeout;
-		if (select(nfds + 1, &rfds, &wfds, &xfds, &tv) >= 0)
-			slirp_select_poll(&rfds, &wfds, &xfds);
+		FD_SET(in_fd, &rfds);
+		if (in_fd > nfds)
+			nfds = in_fd;
+		if (timeout < 0)		// nothing pending: wake once a second at most
+			timeout = 1000000;
+		struct timeval tv;
+		tv.tv_sec = timeout / 1000000;
+		tv.tv_usec = timeout % 1000000;
+		int n = select(nfds + 1, &rfds, &wfds, &xfds, &tv);
+		if (n < 0) {
+			FD_ZERO(&rfds);
+			FD_ZERO(&wfds);
+			FD_ZERO(&xfds);
+		}
+		bool from_mac = n > 0 && FD_ISSET(in_fd, &rfds);
+		FD_CLR(in_fd, &rfds);
 
-#ifdef HAVE_PTHREAD_TESTCANCEL
-		// Explicit cancellation point if select() was not covered
-		// This seems to be the case on MacOS X 10.2
+		// Sockets and TCP timers first (the fd sets are only valid for the
+		// sockets that existed at slirp_select_fill time) ...
+		slirp_select_poll(&rfds, &wfds, &xfds);
+
+		// ... then every frame the Mac has queued
+		if (from_mac) {
+			uint8 packet[1516];
+			ssize_t len;
+			while ((len = recv(in_fd, packet, sizeof(packet), MSG_DONTWAIT)) > 0)
+				slirp_input(packet, len);
+		}
+
+		// No host resolver at start-up (DHCP still running)? Retry.
+		if (!dns_known && time(NULL) >= next_dns_try) {
+			dns_known = slirp_update_dns();
+			if (dns_known)
+				printf("macbox: ether: host DNS server found, Mac DNS 10.0.2.3 forwards to it\n");
+			else
+				next_dns_try = time(NULL) + 5;
+		}
+
 		pthread_testcancel();
-#endif
 	}
 	return NULL;
 }
@@ -1067,6 +1177,16 @@ static void *receive_func(void *arg)
 		if (ether_driver_opened) {
 			// Trigger Ethernet interrupt
 			D(bug(" packet received, triggering Ethernet interrupt\n"));
+			// macbox: minimum wire turnaround. slirp answers in the same
+			// instant the Mac sends (the Mac thread's send() wakes the slirp
+			// thread, which wakes this one), so without this the reply's
+			// interrupt arrives on return from the driver's write call,
+			// before MacTCP has queued its request: MacTCP then drops
+			// replies (ICMP echo timed out every time). Real Ethernet always
+			// takes longer than that.
+			uint32 since_tx = (uint32)GetTicks_usec() - last_tx_usec;
+			if (since_tx < rx_turnaround_usec)
+				Delay_usec(rx_turnaround_usec - since_tx);
 			SetInterruptFlag(INTFLAG_ETHER);
 			TriggerInterrupt();
 

@@ -550,6 +550,9 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	}
 	write(2, "\n", 1);
 	last_t = now; last_a = stat_atrap; last_e = stat_emulop; last_p = stat_priv; last_i = stat_irq;
+	extern int macbox_ether_stats(char *buf, int size);	// net_macbox.cpp
+	n = macbox_ether_stats(buf, sizeof buf);
+	write(2, buf, n);
 	for (int i = 0; i < 8; i++) {
 		n = snprintf(buf, sizeof buf, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
 		write(2, buf, n);

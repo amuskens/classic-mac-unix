@@ -123,6 +123,15 @@ static int get_dns_addr(struct in_addr *pdns_addr)
 
 #endif
 
+/* macbox: (re)read the host resolver if none was found yet.
+ * Returns 1 when a DNS server address is known. */
+int slirp_update_dns(void)
+{
+    if (dns_addr.s_addr == 0 && get_dns_addr(&dns_addr) < 0)
+        dns_addr.s_addr = 0;
+    return dns_addr.s_addr != 0;
+}
+
 #ifdef _WIN32
 void slirp_cleanup(void)
 {
@@ -156,8 +165,10 @@ int slirp_init(void)
     /* set default addresses */
     inet_aton("127.0.0.1", &loopback_addr);
 
+    /* macbox: the host may not have a resolver yet (DHCP still running when
+     * macbox starts) or at all. Start anyway; slirp_update_dns() retries. */
     if (get_dns_addr(&dns_addr) < 0)
-        return -1;
+        dns_addr.s_addr = 0;
 
     inet_aton(CTL_SPECIAL, &special_addr);
 	alias_addr.s_addr = special_addr.s_addr | htonl(CTL_ALIAS);
@@ -344,7 +355,10 @@ int slirp_select_fill(int *pnfds,
 	 * Adjust the timeout to make the minimum timeout
 	 * 2ms (XXX?) to lessen the CPU load
 	 */
-	if (timeout < (FAST_TIMO * 1000))
+	/* macbox: -1 (nothing pending) is passed through so that the caller
+	 * can sleep until a socket or the Mac has data, instead of waking up
+	 * every 2 ms on an idle 68k. */
+	if (timeout >= 0 && timeout < (FAST_TIMO * 1000))
 		timeout = FAST_TIMO * 1000;
 
 	return timeout;

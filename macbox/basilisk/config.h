@@ -30,3 +30,12 @@
 #define HAVE_SIGACTION 1
 #define STDC_HEADERS 1
 #define FPU_IEEE 1
+
+/* Networking: Unix/ether_unix.cpp with Basilisk's built-in slirp NAT
+ * ("ether slirp" pref). ../../third_party/basilisk/src/slirp is plain C and
+ * takes the rest of its settings from SLIRP_DEFS in the Makefile. */
+#define HAVE_SLIRP 1
+#define HAVE_POLL 1
+#define HAVE_SYS_POLL_H 1
+#define HAVE_PTHREAD_CANCEL 1
+#define HAVE_PTHREAD_TESTCANCEL 1

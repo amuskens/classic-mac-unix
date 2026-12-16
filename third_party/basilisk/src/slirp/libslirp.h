@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 int slirp_init(void);
+int slirp_update_dns(void);	/* macbox */
 
 int slirp_select_fill(int *pnfds, 
 					  fd_set *readfds, fd_set *writefds, fd_set *xfds);
