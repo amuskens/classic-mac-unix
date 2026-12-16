@@ -12,8 +12,9 @@ echo 0 > /proc/sys/vm/mmap_min_addr
 ifconfig lo 127.0.0.1 up
 echo "  rcS: lo up"
 # Network comes up in the background so a slow or missing DHCP server never
-# holds up the desktop.
-if ifconfig eth0 >/dev/null 2>&1; then
+# holds up the desktop. "nodhcp" on the kernel command line skips it (tests
+# of macbox starting before Linux has a lease, tools/nettest).
+if ifconfig eth0 >/dev/null 2>&1 && ! grep -qw nodhcp /proc/cmdline; then
     (
         ifconfig eth0 up
         if udhcpc -i eth0 -q -n -t 3 -s /etc/udhcpc.script >/dev/null 2>&1; then

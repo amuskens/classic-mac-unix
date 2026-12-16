@@ -47,9 +47,9 @@ in `out/net16.result`. (`out/` is not in git.)
 
 Not tested: Open Transport (not on this disk), AppleTalk/EtherTalk (slirp
 only routes IP and ARP; AppleTalk frames would be dropped), the TCP/IP
-control-panel GUI, `redir`, real hardware, and the start-up path where
-Linux has no `/etc/resolv.conf` yet (the code retries every 5 s, but in
-every run DHCP had finished before macbox opened the network).
+control-panel GUI, `redir` and real hardware. The start-up path where
+Linux gets its DHCP lease only after macbox has opened the network is
+tested now (see "Hardening" below).
 
 ## Changes to the imported Basilisk code
 
@@ -77,36 +77,84 @@ unmodified from macemu d93287b5 (commit `ae1277c`), then changed (all marked
   with no traffic. Now one `select()` covers slirp's sockets and the Mac's
   queue, and slirp's "nothing pending" timeout (-1, previously clamped to
   2 ms in `slirp_select_fill`) means sleep for up to 1 s. Measured: 31
-  wakeups in 31 s on an idle desktop. With TCP connections open, slirp's
-  own 5 ms timer (Basilisk's tuning) still applies.
+  wakeups in 31 s on an idle desktop.
+- **slirp's slow timer back to 500 ms.** Basilisk had cut qemu's
+  `SLOW_TIMO` from 500 ms to 5 ms, but the TCP timers count slow-timer calls
+  and assume `PR_SLOWHZ` (2) per second: every TCP timer ran 100 times too
+  fast (75 s connect timeout became 750 ms, 2*MSL TIME_WAIT 100 ms, maximum
+  retransmit timeout 120 ms), and the slirp thread woke up 200 times a second
+  whenever any TCP socket (or a recent non-DNS UDP socket) existed. Now
+  500 ms again (the select timeout follows from it). `FAST_TIMO` (delayed
+  ACKs) stays at Basilisk's 2 ms. See "Hardening" below for measurements.
 - **No DNS at start.** `slirp_init` failed (and Ethernet stayed off) when
   `/etc/resolv.conf` did not exist yet. rcS runs DHCP in the background, so
   that is a real race at boot. Now slirp starts anyway and
   `slirp_update_dns()` retries every 5 s.
-- **Minimum rx turnaround (fixes MacTCP ping).** slirp answers the instant
-  the Mac sends: the Mac thread's `send()` wakes the slirp thread, which
-  wakes the receive thread, which raises the interrupt, all before the Mac
-  thread runs again. The reply was delivered when the .ENET write call
-  returned, before MacTCP had queued its request, and MacTCP dropped it:
-  every `ipctlEchoICMP` timed out after 5 s although a correct reply (same
-  id/seq, valid checksums) reached MacTCP's IP handler. A 30 ms delay made it
-  work (that confirmed the race). The fix: the receive thread does not raise
-  the interrupt sooner than 2 ms after the Mac's last transmit
-  (`MACBOX_NET_TURNAROUND_US` overrides). Real Ethernet is never that fast
-  anyway. It costs at most 2 ms per round trip.
+- **Receive gate (fixes MacTCP ping).** slirp answers the instant the Mac
+  sends: the Mac thread's `send()` wakes the slirp thread, which wakes the
+  receive thread, which raises the interrupt, all before the Mac thread runs
+  again. The reply was delivered when the .ENET write call returned, before
+  MacTCP had queued its request, and MacTCP dropped it: every
+  `ipctlEchoICMP` timed out after 5 s although a correct reply (same id/seq,
+  valid checksums) reached MacTCP's IP handler. A 30 ms delay made it work
+  (that confirmed the race). The first fix waited 2 ms of wall time after
+  the transmit; that is not enough on a slow single CPU, where the slirp
+  thread (or any other process) can use up the 2 ms while the Mac thread is
+  still inside `send()`. Now the receive thread (`rx_gate()` in
+  `ether_unix.cpp`) waits for the *Mac* to have run since its last transmit
+  returned: the Mac thread must not be inside `send()` (a sequence counter
+  bumped before and after it) and must have taken 2 virtual interrupts since
+  `send()` returned, i.e. executed for at least one 60 Hz tick period after
+  the write. Transmits made by a protocol handler while `ether_do_interrupt()`
+  hands frames to the Mac (TCP ACKs for received data) only need 2
+  traps/EMUL_OPs/privileged instructions at interrupt mask 0: our next
+  interrupt cannot be taken before that handler has returned anyway, and this
+  keeps downloads from waiting a tick per segment. Both counters
+  (`macbox_mac_irqs()`, `macbox_mac_progress()` in `main_macbox.cpp`) only
+  move when the Mac thread executes, so a CPU hog or the slirp thread does
+  not open the gate. The receive thread polls with `sched_yield()` (any sleep
+  lasts 10-20 ms with HZ=100 and no high-resolution timers), then 1 ms
+  sleeps; frames that arrive long after the last transmit pass at once; 1 s
+  is a counted last resort. The sampler line shows `rx gate: waited N, gave
+  up M`. Environment overrides: `MACBOX_NET_TICKS` (interrupts, default 2),
+  `MACBOX_NET_PROGRESS` (traps, default 2), `MACBOX_NET_TURNAROUND_US`
+  (extra wall-time floor, default 0). Counting a few traps after the write
+  instead of interrupts was tried and still lost pings (see "Hardening");
+  MacTCP calls the driver with interrupts masked, so the interrupt mask
+  cannot tell a ping from an ACK either.
+- **Thread stacks.** `Set_pthread_attr()` only called `pthread_attr_init`,
+  and the slirp thread was created with NULL attributes, so both helper
+  threads got glibc's default 8 MB stacks (`RLIMIT_STACK`): only touched
+  pages use RAM, but it is 16 MB of address space and commit charge, which
+  matters on a 10 MB LC II with strict overcommit. Both now use 128 KB
+  (`pthread_attr_setstacksize`); they need a 1.5 KB frame buffer, three
+  `fd_set`s and `printf`. macbox `VmSize` 70628 kB -> 54504 kB, RSS
+  unchanged. Threads are named `macbox-ether` and `macbox-slirp` (`ps -T`,
+  `/proc/<pid>/task/*/comm`).
 - **Diagnostics.** Frame counters (`ether: tx/rx frames, bytes, dropped,
   no handler, irqs`) in the SIGUSR2 sampler. A log line for each protocol
   handler the Mac attaches. `MACBOX_NET_TRACE=1` in macbox's environment
   (put it on the kernel command line; init passes it on) logs one line per
   frame: ARP, IP addresses, TCP/UDP ports, ICMP type/id/seq and checksum
-  check.
+  check; transmits from inside the receive interrupt are marked
+  `tx (rx irq)`. The decoder checks every field against the frame length (the
+  first version trusted the IP header's lengths and read past short or
+  malformed frames; `tools/nettest/tracetest.sh` runs it on all truncations
+  of a valid frame and 2 million random frames under AddressSanitizer:
+  the old code overflows, the new one is clean).
 
 macbox side: `macbox/basilisk/net_macbox.cpp` (`Set_pthread_attr`, the
-sampler line), three lines in the sampler in `main_macbox.cpp`, five
+sampler line, thread stack size), three lines in the sampler and the two
+progress counters for the receive gate in `main_macbox.cpp`, five
 `HAVE_*` defines in `config.h` (`HAVE_SLIRP`, `HAVE_POLL`,
 `HAVE_SYS_POLL_H`, `HAVE_PTHREAD_CANCEL`, `HAVE_PTHREAD_TESTCANCEL`) and
 the Makefile. slirp's own settings (`HAVE_STRING_H` ... ) are only in the
-Makefile's `SLIRP_DEFS` and do not reach the C++ code. Endianness: slirp
+Makefile's `SLIRP_DEFS` and do not reach the C++ code; `SLIRP_DEFS` lists
+only the ones `slirp_config.h` does not `#undef` or `#define` itself
+(dropping the other seven changed no generated code: `objdump -d` of all 17
+other slirp objects identical). `-I.../slirp` is only on `ether_unix.o`,
+which, like the slirp objects, now depends on the slirp headers.
+Endianness: slirp
 uses `WORDS_BIGENDIAN`, already in `config.h`; its wire-format structs are
 `__attribute__((packed))`, so m68k's 2-byte alignment does not matter.
 slirp builds cleanly with `-Wall` apart from two harmless warnings (`-w` in
@@ -134,26 +182,141 @@ stripped binary grew from 990 KB to 1056 KB. Throughput inside QEMU is in
 the table above (about 180-220 KB/s down, 105-110 KB/s up; QEMU-emulated
 68040, host load average about 6). Real hardware is untested.
 
+## Hardening (second round)
+
+A review found six problems; all are fixed (details in "Changes" above):
+the ping fix depended on wall time; slirp's TCP timers ran 100x too fast
+and woke the slirp thread 200x/s; 8 MB thread stacks; the trace decoder
+read past malformed frames; `run.sh` always exited 0 and all runs shared
+one disk path; Makefile flags/dependencies. Also checked: macbox starting
+before Linux has a DHCP lease, and with no lease at all.
+
+**Slow-CPU tests.** `QEMU_ARGS="-icount shift=N"` ties the guest clock to
+the instruction count, so the guest sees a slow CPU whatever the host load:
+shift=6 gives 15.4 BogoMIPS (about 4x an LC II), shift=7 7.6, shift=8 3.7
+(LC II class). The CPU hog is `nice -n 5 sh -c 'while :; do :; done'`, the
+same weight as macbox (which S50macbox starts at nice 5). "old" is main
+(`e85ad7c`, 2 ms wall-time turnaround, `SLOW_TIMO` 5 ms), "new" is this
+branch. Each row is one run of `tools/nettest/run.sh` (out dirs in
+parentheses, under `out/`; the run.sh output of each is also in
+`out/evidence/<name>.log`):
+
+| run | pings answered | download | upload | slirp thread, idle TCP connection open, 30 s |
+|---|---|---|---|---|
+| shift=6, old (`nSB6`) | **4/10** | 79 KB/s | 77 KB/s | 2639 wakeups, 0.54 s CPU |
+| shift=6, new (`nS6`) | **10/10** | 84 KB/s | 53 KB/s | 63 wakeups, 0 CPU ticks |
+| shift=6 + hog, old (`nSB6H`) | **0/10** | 48 KB/s | 51 KB/s | 2058 wakeups, 0.17 s CPU |
+| shift=6 + hog, new (`nS6H`) | **10/10** | 53 KB/s | 33 KB/s | 63 wakeups, 0 CPU ticks |
+| shift=6, new, `MACBOX_NET_TICKS=1` (`nS6T1`) | 6/10 | 79 KB/s | 57 KB/s | 63 wakeups |
+| no icount, host load ~40, old (`nB3`) | **2/10** | 119 KB/s | 84 KB/s | (not measured: Linux's nc closed it) |
+| no icount, same time, new (`nN3`) | **10/10** | 96 KB/s | 48 KB/s | |
+| no icount + hog, new (`nK2`) | 10/10 | 79 KB/s | 40 KB/s | |
+| no icount, trace on, new (`nJ2`) | 10/10 | 98 KB/s | 50 KB/s | 60 wakeups |
+
+So the old fix already lost pings on a 15-BogoMIPS guest (and on the
+normal guest when the host was overloaded), and lost all of them with a CPU
+hog; the gate never lost one (7 runs, 70 pings, `rx gate: ... gave up 0`
+in every run). One interrupt instead of two (`MACBOX_NET_TICKS=1`) is not
+enough: the first one is often the 60 Hz tick taken right as the write
+returns. The price is upload speed: every ACK that answers a segment the
+Mac sent from task level waits for 2 ticks, about 30-45 % slower uploads
+(53 vs 77 KB/s at shift=6, 33 vs 51 with the hog, 48 vs 84 unthrottled).
+Downloads are about the same at shift=6 (84 vs 79, 53 vs 48 KB/s), because
+the Mac sends those ACKs from inside the receive interrupt; 19 % lower in
+the one unthrottled pair (96 vs 119 KB/s, noisy host). With an idle TCP
+connection open the slirp thread now wakes up twice a second (`SLOW_TIMO`)
+instead of 70-90 times.
+
+Intermediate designs that failed: 2 traps of any kind plus 2 ms wall time
+plus a 20 ms cap lost 1 of 10 pings with the hog (the cap expired while the
+hog had the CPU); "2 interrupts or 2 traps at interrupt mask 0" for every
+transmit got 8/10 in one unthrottled run (read off the screen; that guest
+froze later, see below, so there is no log) and 10/10 in another (`nI`).
+
+**shift=7 and shift=8 (LC II speed) do not get that far, old or new:**
+MacTCP's `OpenDriver(".IPP")` never returns. The Mac sends its BOOTP
+request, gets the reply, sends one ARP request for its own address
+(conflict check), and then spins at 0x000bda3a (`move sr,-(sp)`; `ori
+#$xx00,sr`; `move (sp)+,sr`) while a Time Manager task re-primes itself on
+every tick (`_PrimeTime`, EMUL_OP 0x7126). Seen with the new code at
+shift=7 (`nS7`, with hog) and shift=8 (with and without hog), and with the
+old code at shift=8 (with hog): same three frames, same place
+(`out/evidence/nS7-icount7-serial.log` has the trap ring). This is the next
+thing to look at for the LC II; it is not caused by the gate (it waited
+once in that run and never gave up).
+
+**DHCP after macbox (`nL1`).** `NET_APPEND=nodhcp` and `GUEST_CMD='(sleep
+40; ifconfig eth0 up; udhcpc ...) &'`: macbox logged `no host DNS yet` at
+start and `host DNS server found, Mac DNS 10.0.2.3 forwards to it` once the
+lease came; the Mac's DNS query (sent later, after its boot) was answered
+(`example.com = 104.20.23.154`), HTTP 200, 10/10 pings, report delivered.
+**No lease at all (`nL2`, `nodhcp`, shift=6).** macbox starts with `no
+host DNS yet` and keeps retrying every 5 s. Everything that stays inside
+the box works: BOOTP, TCP to Linux, 10/10 pings, download 80 KB/s, upload
+54 KB/s, idle connection, report. DNS gets no answer (`UDPRead error
+-23016`, after MacTCP's timeout) and the HTTP fallback to 1.1.1.1 fails at
+once (`TCPActiveOpen ... error -23015`): no hang, no crash.
+
+**Thread stacks.** `VmSize` 70628 kB (old) -> 54504 kB (new) in every run,
+`VmRSS` unchanged (4448-4480 kB).
+
+**Trace decoder.** `tools/nettest/tracetest.sh`: old decoder
+`AddressSanitizer: heap-buffer-overflow ... in trace_frame`, new one `ok,
+1767075 lines` (all truncations of a valid ICMP frame plus 2 million random
+frames).
+
+**run.sh.** Exits 1 with `FAIL: no report from the Mac` when the report is
+missing (seen in the stalled runs below), 0 with `PASS`.
+
+**Test environment problems (not networking).** During these tests the host
+load average was 35-116 (other builds and QEMUs). Several unthrottled runs
+froze the whole guest: the serial console stopped echoing, and `info
+registers` showed the guest kernel with interrupts masked in
+`__hrtimer_run_queues`, `dl_task_timer`, `rb_erase` and `mac_read_clk`
+(`out/evidence/nK-stall-pcs.txt`). It happened with the old and the new
+macbox, once in rcS before macbox had even started, and never in the
+`-icount` runs (where the guest clock does not follow the host). macbox's
+tick thread also logged `glitches 1-2 (last 5472-5483 s)`: the guest's
+CLOCK_MONOTONIC jumping by 1.5 hours. Looks like a guest-kernel timekeeping
+problem when QEMU's vCPU is starved; worth its own investigation.
+
 ## How to test
 
 ```
 export BUILD_VOLUME=<your volume> JOBS=4
 SKIP_KERNEL=1 scripts/build.sh       # macbox with slirp, initramfs
 tools/nettest/run.sh out/nettest-run # builds NetTest (Retro68), makes
-                                     # out/net/sys-net.dsk, boots, prints results
+                                     # OUTDIR/sys-net.dsk, boots, prints results
 TRACE=0 tools/nettest/run.sh ...     # without the per-frame trace
+tools/nettest/tracetest.sh           # trace decoder under ASan (host clang)
 ```
 
+`run.sh` exits 0 only if NetTest's report reached Linux (it ends with
+`PASS:` or `FAIL:` and a summary: address, DNS, HTTP, `N/10` pings,
+throughput). The disk copy is `OUTDIR/sys-net.dsk` (deleted afterwards
+unless `KEEP_DISK=1`), and hfsutils' `~/.hcwd` goes to a directory next to
+it, so parallel runs with different OUTDIRs do not collide. Knobs (see the
+header of `run.sh`): `QEMU_ARGS` (e.g. `-icount shift=7` for a slower CPU),
+`GUEST_CMD` (e.g. a CPU hog `nice -n 5 sh -c 'while :; do :; done' &`),
+`NET_APPEND` (kernel command line, e.g. `nodhcp` or `MACBOX_NET_TICKS=1`),
+`INITRD`, `WAIT_LOOPS`. NetTest pings 10 times, leaves a TCP connection to
+Linux port 7781 open, and after the report `run.sh` counts per-thread
+wakeups and CPU ticks over 30 s with that idle connection open.
+
 `tools/nettest/make-disk.sh` copies `images/system753.dsk` to
-`out/net/sys-net.dsk` (the original is never written), adds NetTest to
-Startup Items, and here also deletes the root-level `Shutdown Check` file
-(see below). On a running system: `kill -USR2 $(pidof macbox)` puts the
-frame counters into `/var/log/macbox.log`.
+`$DISK` (default `out/net/sys-net.dsk`; the original is never written), adds
+NetTest to Startup Items, and here also deletes the root-level `Shutdown
+Check` file (see below). On a running system: `kill -USR2 $(pidof macbox)`
+puts the frame and receive-gate counters into `/var/log/macbox.log`.
 
 `scripts/qemu-test.py` gained `--at SECS:CMD` (type a shell command on the
 serial console at a given time) and `--wait-for TEXT` (keep running until
-TEXT appears), because boot times vary between 60 s and over 290 s on the
-loaded host. Fixed timings were unreliable.
+TEXT appears, at most `--wait-secs`, default 600), because boot times vary
+between 60 s and over 290 s on the loaded host. Fixed timings were
+unreliable. `--qemu-arg=ARG` (repeatable) passes extra QEMU arguments.
+
+`nodhcp` on the kernel command line makes rcS skip `udhcpc`, to test macbox
+starting before (or without) a Linux DHCP lease.
 
 ## Side findings
 
@@ -186,3 +349,13 @@ loaded host. Fixed timings were unreliable.
   10.0.2.15 / 255.255.255.0 / gateway 10.0.2.2 / DNS 10.0.2.3.
 - The test app's results come from MacTCP's synchronous calls on an
   emulated CPU. Throughput on a real 68030/040 will be different.
+- At LC II speed (`-icount shift=7` or `8`) MacTCP's open never completes
+  (see "Hardening"); networking on the LC II is therefore unverified, even
+  in emulation.
+- The receive gate costs upload throughput (30-45 % in these tests): an
+  ACK for data the Mac sent from task level waits 2 ticks. A gate that
+  knows which frames MacTCP can take early (e.g. only hold ICMP echo
+  replies, peeking at the queued frame) could get that back; not tried.
+- slirp's TCP retransmit timeout is now realistic (at least 1 s): a frame
+  dropped between slirp and the Mac (`rx ... dropped` in the sampler, never
+  seen in these runs) costs a second instead of 10 ms.
