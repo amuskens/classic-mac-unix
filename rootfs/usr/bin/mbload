@@ -1,0 +1,31 @@
+#!/bin/sh
+# mbload [TIMEOUT]: follow the TrapLoad Mac app (tools/trapload) through the
+# mailbox it keeps at Mac address $A78 and print its timings together with
+# macbox's user/sys CPU time over the measured rounds. SIGUSR2 sampler
+# snapshots at the start and end of the rounds give the trap rates.
+to=${1:-900}
+pid=$(pidof macbox) || { echo "mbload: macbox not running"; exit 1; }
+box() { dd if=/proc/$pid/mem bs=8 skip=335 count=2 2>/dev/null | hexdump -v -e '16/1 "%02x"'; }
+cpu() { set -- $(cat /proc/$pid/stat); U=${14}; S=${15}; ST=${22}; read T _ < /proc/uptime; }
+waitstate() { # state seconds -> sets M (mailbox hex); polls every 0.25 s
+    n=$(($2 * 4))
+    while [ "$n" -gt 0 ]; do
+        M=$(box)
+        case "$M" in 544c4431000$1*) return 0;; esac
+        [ -d /proc/$pid ] || { echo "mbload: macbox exited"; exit 1; }
+        usleep 250000; n=$((n - 1))
+    done
+    echo "mbload: timeout waiting for state $1 (mailbox $M); sampling"
+    kill -USR2 $pid; sleep 5; kill -USR2 $pid; sleep 5; kill -USR2 $pid; sleep 1
+    exit 1
+}
+waitstate 1 $to; cpu; TL=$T
+echo "mbload: TrapLoad launched at uptime $TL (macbox started at $((ST / 100)).$((ST % 100)))"
+waitstate 2 120; cpu; T0=$T U0=$U S0=$S; kill -USR2 $pid
+waitstate 3 $to; cpu; T1=$T U1=$U S1=$S; kill -USR2 $pid
+tk=$((0x$(echo "$M" | cut -c17-24)))
+awk -v st="$ST" -v tl="$TL" -v t0="$T0" -v t1="$T1" -v u="$((U1 - U0))" -v s="$((S1 - S0))" -v tk="$tk" 'BEGIN {
+    w = t1 - t0
+    printf "mbload: macbox start -> TrapLoad launch %.1f s\n", tl - st / 100
+    printf "mbload: rounds: %.1f s wall (Mac: %d ticks = %.1f s), macbox CPU user %.2f s sys %.2f s (%.0f%% / %.0f%% of wall)\n",
+        w, tk, tk / 60.15, u / 100, s / 100, u / w, s / w }'
