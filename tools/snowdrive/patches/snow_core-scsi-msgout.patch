@@ -1,0 +1,102 @@
+--- a/core/src/mac/scsi/controller.rs	2026-12-16 16:41:02
++++ b/core/src/mac/scsi/controller.rs	2026-12-16 17:21:56
+@@ -216,6 +216,10 @@
+ 
+     /// Selected with attention
+     sel_atn: bool,
++
++    /// LUN from the IDENTIFY message (MESSAGE OUT after selection with ATN)
++    #[serde(default)]
++    sel_lun: u8,
+ 
+     /// Command buffer
+     cmdbuf: Vec<u8>,
+@@ -303,6 +307,7 @@
+             dma_armed: false,
+             sel_id: 0,
+             sel_atn: false,
++            sel_lun: 0,
+             cmdbuf: vec![],
+             responsebuf: VecDeque::default(),
+             cmdlen: 0,
+@@ -455,7 +460,17 @@
+         }
+         self.sel_id = id;
+         self.sel_atn = self.reg_icr.assert_atn();
+-        self.set_phase(ScsiBusPhase::Command);
++        self.sel_lun = 0;
++        // Selection with ATN asserted: the target goes to MESSAGE OUT to take
++        // the initiator's IDENTIFY (and any further messages while ATN stays
++        // up) before COMMAND. Linux's NCR5380 driver always selects with ATN
++        // and fails the command ("IDENTIFY message transfer failed") if the
++        // bus goes straight to COMMAND, so it found no disks at all.
++        if self.sel_atn {
++            self.set_phase(ScsiBusPhase::MessageOut);
++        } else {
++            self.set_phase(ScsiBusPhase::Command);
++        }
+     }
+ 
+     fn set_phase(&mut self, phase: ScsiBusPhase) {
+@@ -523,6 +538,14 @@
+                 self.reg_csr.set_io(true);
+                 self.reg_csr.set_msg(true);
+                 self.reg_cdr = 0;
++
++                self.assert_req();
++            }
++            ScsiBusPhase::MessageOut => {
++                self.reg_csr.set_bsy(true);
++                self.reg_csr.set_cd(true);
++                self.reg_csr.set_io(false);
++                self.reg_csr.set_msg(true);
+ 
+                 self.assert_req();
+             }
+@@ -555,7 +578,18 @@
+             );
+         }
+ 
++        // Every target here has a single LUN 0. Answer INQUIRY to any other
++        // LUN with "no device" (peripheral qualifier 3) and fail the rest,
++        // instead of making each disk appear 8 times to an initiator that
++        // scans LUNs (Linux).
++        let lun = self.sel_lun;
+         let result = match cmd_op {
++            _ if lun != 0 && cmd_op == 0x12 => {
++                let mut d = vec![0u8; (cmd.get(4).copied().unwrap_or(36) as usize).max(5)];
++                d[0] = 0x7F;
++                Ok(ScsiCmdResult::DataIn(d))
++            }
++            _ if lun != 0 && cmd_op != 0x03 => Ok(ScsiCmdResult::Status(0x02)),
+             0xD0..=0xD9 => Ok(self
+                 .toolbox
+                 .handle_command(cmd, outdata, &mut self.scsi_debug)),
+@@ -674,6 +708,7 @@
+             | ScsiBusPhase::DataOut
+             | ScsiBusPhase::Status
+             | ScsiBusPhase::MessageIn
++            | ScsiBusPhase::MessageOut
+             | ScsiBusPhase::DataIn => {
+                 self.deassert_req();
+             }
+@@ -721,6 +756,19 @@
+             ScsiBusPhase::MessageIn => {
+                 self.set_phase(ScsiBusPhase::Free);
+             }
++            ScsiBusPhase::MessageOut => {
++                // IDENTIFY (bit 7) carries the LUN; other messages are
++                // accepted and ignored (these targets never disconnect).
++                // While the initiator keeps ATN up it has more bytes to send.
++                if self.reg_odr & 0x80 != 0 {
++                    self.sel_lun = self.reg_odr & 0x07;
++                }
++                if self.reg_icr.assert_atn() {
++                    self.assert_req();
++                } else {
++                    self.set_phase(ScsiBusPhase::Command);
++                }
++            }
+             ScsiBusPhase::DataIn => {
+                 if let Some(b) = self.responsebuf.pop_front() {
+                     self.reg_cdr = b;

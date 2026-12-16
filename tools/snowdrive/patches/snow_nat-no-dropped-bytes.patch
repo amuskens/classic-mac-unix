@@ -1,0 +1,39 @@
+--- a/nat/src/lib.rs	2026-10-27 04:20:02
++++ b/nat/src/lib.rs	2026-10-27 04:20:14
+@@ -1322,9 +1322,16 @@
+ 
+             let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+ 
+-            // Forward data from Internet (OS socket) to emulator (smoltcp)
+-            if socket.can_send() {
+-                match entry.os_socket.read(&mut self.recv_buffer) {
++            // Forward data from Internet (OS socket) to emulator (smoltcp).
++            // Read only what the smoltcp send buffer can take: send_slice
++            // enqueues as much as fits and the rest of a larger read would
++            // be dropped - silently losing bytes of the stream whenever the
++            // host sends faster than the guest acknowledges (a >64KB reply
++            // to a slow emulated Mac stalled at the loss).
++            let room = socket.send_capacity() - socket.send_queue();
++            if socket.can_send() && room > 0 {
++                let room = room.min(self.recv_buffer.len());
++                match entry.os_socket.read(&mut self.recv_buffer[..room]) {
+                     Ok(0) => {
+                         // Connection closed by remote
+                         self.stats
+@@ -1388,11 +1395,14 @@
+ 
+             let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+ 
+-            if !socket.can_send() {
++            // As forward_tcp_os_to_smoltcp: never read more than fits.
++            let room = socket.send_capacity() - socket.send_queue();
++            if !socket.can_send() || room == 0 {
+                 continue;
+             }
++            let room = room.min(self.recv_buffer.len());
+ 
+-            match tls_socket.read(&mut self.recv_buffer) {
++            match tls_socket.read(&mut self.recv_buffer[..room]) {
+                 Ok(0) => {
+                     // Connection closed by remote
+                     log::debug!("HTTPS stripping: TLS socket closed by remote");

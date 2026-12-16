@@ -1,0 +1,13 @@
+#!/bin/sh
+# Boot to the Mac desktop: run macbox on the console if the kernel command
+# line asks for it (macbox) and a Mac disk is present. When macbox exits the
+# Linux console comes back. Serial console stays a Linux shell for debugging.
+grep -qw macbox /proc/cmdline || exit 0
+[ -x /usr/bin/macbox ] || { echo "macbox: not installed"; exit 0; }
+[ -f /etc/macbox/ROM ] || { echo "macbox: no ROM in /etc/macbox/ROM"; exit 0; }
+[ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }
+(
+    cd /root
+    HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1
+    echo "macbox exited with status $? (log: /var/log/macbox.log)" > /dev/console
+) &

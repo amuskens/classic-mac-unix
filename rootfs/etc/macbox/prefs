@@ -1,0 +1,14 @@
+# macbox preferences (Basilisk II format)
+rom /etc/macbox/ROM
+disk /dev/sda
+ramsize 32
+modelid 14
+cpu 4
+fpu true
+nocdrom true
+nosound true
+nogui true
+seriala none
+serialb none
+bootdrive 0
+bootdriver 0

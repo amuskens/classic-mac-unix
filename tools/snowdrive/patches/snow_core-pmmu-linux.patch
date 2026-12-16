@@ -1,0 +1,83 @@
+--- a/core/src/cpu_m68k/cpu.rs	2026-12-16 17:36:09
++++ b/core/src/cpu_m68k/cpu.rs	2026-12-16 17:36:09
+@@ -363,6 +363,16 @@
+     #[serde(with = "crate::cpu_m68k::pmmu::translate::atc_serde")]
+     pub(in crate::cpu_m68k) pmmu_atc: [Vec<Option<crate::cpu_m68k::pmmu::translate::PmmuAtcEntry>>;
+         crate::cpu_m68k::pmmu::translate::PMMU_ATCS],
++
++    /// Indices of pmmu_atc filled since the last flush, so PFLUSH can clear
++    /// just those instead of the whole table (2^20 entries with 4K pages:
++    /// a guest that flushes on every page fault, like Linux, otherwise spends
++    /// most of its time in memset). Not saved: after a state load the first
++    /// flush is a full one (pmmu_atc_used_valid starts false).
++    #[serde(skip)]
++    pub(in crate::cpu_m68k) pmmu_atc_used: [Vec<usize>; crate::cpu_m68k::pmmu::translate::PMMU_ATCS],
++    #[serde(skip)]
++    pub(in crate::cpu_m68k) pmmu_atc_used_valid: bool,
+ 
+     /// 68020+ I-cache lines
+     #[serde(with = "BigArray")]
+@@ -418,6 +428,8 @@
+             systrap_history: VecDeque::with_capacity(Self::HISTORY_SIZE),
+             systrap_history_enabled: false,
+             pmmu_atc: Default::default(),
++            pmmu_atc_used: Default::default(),
++            pmmu_atc_used_valid: false,
+             icache_lines: core::array::from_fn(|_| Default::default()),
+             icache_tags: [ICACHE_TAG_INVALID; ICACHE_LINES],
+             restart_regs: None,
+--- a/core/src/cpu_m68k/pmmu/translate.rs	2026-12-16 17:36:09
++++ b/core/src/cpu_m68k/pmmu/translate.rs	2026-12-16 17:36:09
+@@ -222,7 +222,20 @@
+ 
+     /// Flushes complete ATC
+     pub(in crate::cpu_m68k) fn pmmu_cache_invalidate(&mut self) {
+-        self.pmmu_atc.iter_mut().for_each(|atc| atc.fill(None));
++        for i in 0..PMMU_ATCS {
++            let used = std::mem::take(&mut self.pmmu_atc_used[i]);
++            if self.pmmu_atc_used_valid && used.len() < self.pmmu_atc[i].len() / 16 {
++                for k in &used {
++                    self.pmmu_atc[i][*k] = None;
++                }
++            } else {
++                self.pmmu_atc[i].fill(None);
++            }
++            let mut used = used;
++            used.clear();
++            self.pmmu_atc_used[i] = used;
++        }
++        self.pmmu_atc_used_valid = true;
+     }
+ 
+     #[inline(always)]
+@@ -538,6 +551,9 @@
+         let (paddr, wp, s, leaf_desc_addr, modified) =
+             self.pmmu_translate_lookup::<false>(fc, vaddr, writing)?;
+         let cache_key = ((vaddr & !is_mask) >> self.regs.pmmu.tc.ps()) as usize;
++        if self.pmmu_atc[atc][cache_key].is_none() {
++            self.pmmu_atc_used[atc].push(cache_key);
++        }
+         self.pmmu_atc[atc][cache_key] = Some(PmmuAtcEntry {
+             paddr: paddr & !page_mask,
+             wp,
+@@ -690,6 +706,20 @@
+             }
+         }
+ 
++        // PTEST reports WP and M in the PSR whatever the access type: the
++        // 68030's MMUSR W bit is set when any descriptor on the walk is
++        // write-protected, for PTESTR as for PTESTW. Linux's 030 bus error
++        // handler uses PTESTR on a write fault and needs W to recognise a
++        // copy-on-write fault (otherwise: "unexpected bus error", forever).
++        if PTEST {
++            if wp {
++                self.regs.pmmu.psr.set_write_protected(true);
++            }
++            if modified {
++                self.regs.pmmu.psr.set_modified(true);
++            }
++        }
++
+         // Enforce write-protect on the resolved page
+         if writing && wp {
+             if !PTEST {

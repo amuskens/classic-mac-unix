@@ -1,0 +1,746 @@
+/*
+ *  main_macbox.cpp - macbox: classic Mac OS running natively on the host
+ *  68k CPU as a Linux user process.
+ *
+ *  Derived from Basilisk II's Unix/main_unix.cpp (C) 1997-2008 Christian
+ *  Bauer and Marc Hellwig, GPL v2. The native-68k (EMULATED_68K=0) paths
+ *  were written for NetBSD/m68k; this file reimplements them for Linux/m68k
+ *  with SA_SIGINFO/ucontext, and drops X11/GTK/SDL/GUI/monitor support.
+ *
+ *  Address space (Linux/m68k loads ELF programs at 0x80000000):
+ *    0x00000000            Mac RAM (low-memory globals at 0)
+ *    RAMSize               Mac ROM (1 MB max), then scratch memory
+ *    (kernel-chosen)       /dev/fb0, mapped directly as the Mac screen
+ *
+ *  Mac code runs in user mode. Privileged instructions, A-line traps and
+ *  EMUL_OP opcodes (0x71xx) raise SIGILL and are handled below. The virtual
+ *  supervisor/interrupt-mask bits of SR live in EmulatedSR.
+ */
+
+#include "sysdeps.h"
+
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <stdarg.h>
+#include <string>
+using std::string;
+
+#include "cpu_emulation.h"
+#include "main.h"
+#include "prefs.h"
+#include "prefs_editor.h"
+#include "rom_patches.h"
+#include "xpram.h"
+#include "timer.h"
+#include "video.h"
+#include "emul_op.h"
+#include "user_strings.h"
+#include "version.h"
+#include "sys.h"
+#include "disk_unix.h"
+
+#define DEBUG 0
+#include "debug.h"
+
+// Constants
+const int SIG_STACK_SIZE = 64 * 1024;
+const int SCRATCH_MEM_SIZE = 0x10000;
+const int ROM_MAX_SIZE = 0x100000;
+#define SIG_IRQ SIGUSR1
+
+// RAM and ROM pointers
+uint32 RAMBaseMac;
+uint8 *RAMBaseHost;
+uint32 RAMSize;
+uint32 ROMBaseMac;
+uint8 *ROMBaseHost;
+uint32 ROMSize;
+uint8 *ScratchMem;
+
+// CPU and FPU type, addressing mode
+int CPUType;
+bool CPUIs68060;
+int FPUType;
+bool TwentyFourBitAddressing;
+
+// Accessed from asm_support.S
+extern "C" {
+uint16 EmulatedSR;			// Emulated bits of SR (supervisor bit and interrupt mask)
+}
+uint32 InterruptFlags = 0;
+
+char *vde_sock = NULL;
+
+static pthread_t emul_thread;
+static pthread_t tick_thread;
+static volatile bool tick_thread_cancel = false;
+static bool tick_thread_active = false;
+static pthread_mutex_t intflag_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8 last_xpram[XPRAM_SIZE];
+bool tick_inhibit = false;			// set by emul_op.cpp while the Mac is resetting
+
+static void sigill_handler(int sig, siginfo_t *si, void *uc);
+static void sigirq_handler(int sig, siginfo_t *si, void *uc);
+extern "C" void EmulOpTrampoline(void);
+extern "C" void macbox_start_rom(uint32 stack, uint32 entry);
+
+// Called from asm_support.S (C linkage, no C++ mangling in asm)
+extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r) { EmulOp((uint16)opcode, r); }
+extern "C" void macbox_trigger_irq(void) { TriggerInterrupt(); }
+
+
+/*
+ *  Alerts and helpers
+ */
+
+void ErrorAlert(const char *text) { fprintf(stderr, "macbox: ERROR: %s\n", text); }
+void WarningAlert(const char *text) { fprintf(stderr, "macbox: WARNING: %s\n", text); }
+bool ChoiceAlert(const char *text, const char *pos, const char *neg)
+{
+	fprintf(stderr, "macbox: %s [%s]\n", text, pos);
+	return true;
+}
+
+struct B2_mutex { pthread_mutex_t m; };
+B2_mutex *B2_create_mutex(void) { B2_mutex *m = new B2_mutex; pthread_mutex_init(&m->m, NULL); return m; }
+void B2_lock_mutex(B2_mutex *m) { pthread_mutex_lock(&m->m); }
+void B2_unlock_mutex(B2_mutex *m) { pthread_mutex_unlock(&m->m); }
+void B2_delete_mutex(B2_mutex *m) { pthread_mutex_destroy(&m->m); delete m; }
+
+// Linux/m68k cacheflush(2): scope 3 = FLUSH_SCOPE_ALL, cache 3 = both
+void FlushCodeCache(void *start, uint32 size)
+{
+	syscall(__NR_cacheflush, (unsigned long)start, 3, 3, (unsigned long)size);
+}
+
+// Sparsebundle disk images are not supported (would need tinyxml2)
+disk_generic::status disk_sparsebundle_factory(const char *path, bool read_only, disk_generic **disk)
+{
+	return disk_generic::DISK_UNKNOWN;
+}
+
+// No GUI prefs editor
+bool PrefsEditor(void) { return true; }
+
+
+/*
+ *  Interrupt flags
+ */
+
+void SetInterruptFlag(uint32 flag)
+{
+	pthread_mutex_lock(&intflag_lock);
+	InterruptFlags |= flag;
+	pthread_mutex_unlock(&intflag_lock);
+}
+
+void ClearInterruptFlag(uint32 flag)
+{
+	pthread_mutex_lock(&intflag_lock);
+	InterruptFlags &= ~flag;
+	pthread_mutex_unlock(&intflag_lock);
+}
+
+void TriggerInterrupt(void)
+{
+	pthread_kill(emul_thread, SIG_IRQ);
+}
+
+void TriggerNMI(void) {}
+
+
+/*
+ *  Quit
+ */
+
+void QuitEmulator(void)
+{
+	if (tick_thread_active) {
+		tick_thread_cancel = true;
+		pthread_join(tick_thread, NULL);
+	}
+	ExitAll();
+	PrefsExit();
+	exit(0);
+}
+
+
+/*
+ *  60Hz tick thread: drives VBL, ADB polling, the 1Hz clock and XPRAM saves
+ */
+
+// Tick thread heartbeat and current step, for the SIGUSR2 sampler
+static volatile uint32 tick_heartbeat;
+static volatile int tick_step;
+
+static void *tick_func(void *arg)
+{
+	// Never take the virtual-interrupt or sampler signals on this thread
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIG_IRQ);
+	sigaddset(&set, SIGUSR2);
+	pthread_sigmask(SIG_BLOCK, &set, NULL);
+
+	// Mac clock: read the local time once here, then advance it with the
+	// monotonic clock, so this thread never calls localtime() (which would
+	// contend with the Mac thread for glibc's timezone lock).
+	uint32 mac_time_base = TimerDateTime();
+	struct timespec base, next;
+	clock_gettime(CLOCK_MONOTONIC, &base);
+	next = base;
+	int tick_counter = 0, second_counter = 0;
+	while (!tick_thread_cancel) {
+		tick_heartbeat++;
+		// 60.15 Hz: 16625 us
+		next.tv_nsec += 16625000;
+		if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
+		tick_step = 1;
+		while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) ;
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec > next.tv_sec + 1)	// fell far behind (host stalled): resync
+			next = now;
+		if (tick_inhibit)
+			continue;
+
+		tick_step = 2;
+		if (++tick_counter > 60) {
+			tick_counter = 0;
+			WriteMacInt32(0x20c, mac_time_base + (uint32)(now.tv_sec - base.tv_sec));	// Time
+			SetInterruptFlag(INTFLAG_1HZ);
+			TriggerInterrupt();
+			if (++second_counter >= 60) {
+				second_counter = 0;
+				tick_step = 3;
+				if (memcmp(last_xpram, XPRAM, XPRAM_SIZE)) {
+					memcpy(last_xpram, XPRAM, XPRAM_SIZE);
+					SaveXPRAM();
+				}
+			}
+		}
+		tick_step = 4;
+		SetInterruptFlag(INTFLAG_60HZ);
+		TriggerInterrupt();
+		tick_step = 5;
+	}
+	return NULL;
+}
+
+
+/*
+ *  Virtual 68k interrupt: build a level-1 autovector frame on the Mac stack
+ *  and continue at the Mac's interrupt handler (vector 0x64).
+ */
+
+// Trap statistics (reported on SIGUSR2)
+static volatile uint32 stat_atrap, stat_emulop, stat_priv, stat_irq;
+// Ring buffer of recent SIGILLs (Mac pc, opcode) for the SIGUSR2 sampler
+#define TRAP_RING 64
+static uint32 ring_pc[TRAP_RING];
+static uint16 ring_op[TRAP_RING];
+static volatile uint32 ring_pos;
+
+#define GREGS(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs)
+
+static void sigirq_handler(int sig, siginfo_t *si, void *uc)
+{
+	if (EmulatedSR & 0x0700)	// Virtual interrupts masked
+		return;
+	greg_t *g = GREGS(uc);
+	uint32 a7 = g[R_A7];
+	a7 -= 2; WriteMacInt16(a7, 0x64);			// format 0, vector offset 0x64
+	a7 -= 4; WriteMacInt32(a7, g[R_PC]);
+	a7 -= 2; WriteMacInt16(a7, (g[R_PS] & 0xff) | EmulatedSR);
+	g[R_A7] = a7;
+	EmulatedSR |= 0x2100;						// supervisor, IPL 1
+	stat_irq++;
+	g[R_PC] = ReadMacInt32(0x64);
+}
+
+
+/*
+ *  SIGILL: privileged instructions, A-line traps, EMUL_OP opcodes
+ *  (instruction set follows Basilisk II's NetBSD native handler)
+ */
+
+static void dump_and_quit(greg_t *g, uint16 opcode)
+{
+	fprintf(stderr, "macbox: unhandled SIGILL opcode %04x at pc %08x sr %04x emulsr %04x\n",
+	        opcode, (unsigned)g[R_PC], (unsigned)g[R_PS], EmulatedSR);
+	for (int i = 0; i < 8; i++)
+		fprintf(stderr, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
+	VideoQuitFullScreen();
+	QuitEmulator();
+}
+
+static void sigill_handler(int sig, siginfo_t *si, void *uc)
+{
+	greg_t *g = GREGS(uc);
+	uint16 *pc = (uint16 *)g[R_PC];
+	uint16 opcode = *pc;
+	{
+		uint32 i = ring_pos++ % TRAP_RING;
+		ring_pc[i] = (uint32)pc;
+		ring_op[i] = opcode;
+	}
+
+#define INC_PC(n) g[R_PC] += (n)
+#define GET_SR ((g[R_PS] & 0xff) | EmulatedSR)
+#define STORE_SR(v) do { \
+		g[R_PS] = (g[R_PS] & ~0xff) | ((v) & 0xff); \
+		EmulatedSR = (v) & 0xe700; \
+		if (((v) & 0x0700) == 0 && InterruptFlags) \
+			TriggerInterrupt(); \
+	} while (0)
+#define DREG(n) g[R_D0 + (n)]
+#define AREG(n) g[R_A0 + (n)]
+
+	if ((opcode & 0xf000) == 0xa000) {
+		stat_atrap++;
+		// A-line trap: build the exception frame the Mac dispatcher expects
+		uint32 a7 = AREG(7);
+		a7 -= 2; WriteMacInt16(a7, 0x28);
+		a7 -= 4; WriteMacInt32(a7, (uint32)pc);
+		a7 -= 2; WriteMacInt16(a7, GET_SR);
+		AREG(7) = a7;
+		g[R_PC] = ReadMacInt32(0x28);
+
+	} else if ((opcode & 0xff00) == 0x7100) {
+		stat_emulop++;
+		// EMUL_OP: push PC, SR, a7..a0, d7..d0 and run EmulOpTrampoline
+		uint32 a7 = AREG(7);
+		a7 -= 4; WriteMacInt32(a7, (uint32)pc);
+		a7 -= 2; WriteMacInt16(a7, g[R_PS] & 0xffff);
+		for (int i = 7; i >= 0; i--) { a7 -= 4; WriteMacInt32(a7, AREG(i)); }
+		for (int i = 7; i >= 0; i--) { a7 -= 4; WriteMacInt32(a7, DREG(i)); }
+		AREG(7) = a7;
+		g[R_PC] = (uint32)EmulOpTrampoline;
+
+	} else switch (stat_priv++, opcode) {
+
+		case 0x40e7:	// move sr,-(sp)
+			AREG(7) -= 2;
+			WriteMacInt16(AREG(7), GET_SR);
+			INC_PC(2);
+			break;
+
+		case 0x46df: {	// move (sp)+,sr
+			uint16 sr = ReadMacInt16(AREG(7));
+			STORE_SR(sr);
+			AREG(7) += 2;
+			INC_PC(2);
+			break;
+		}
+
+		case 0x007c: {	// ori #xxxx,sr (cannot lower the mask)
+			uint16 sr = GET_SR | pc[1];
+			g[R_PS] = (g[R_PS] & ~0xff) | (sr & 0xff);
+			EmulatedSR = sr & 0xe700;
+			INC_PC(4);
+			break;
+		}
+
+		case 0x027c: {	// andi #xxxx,sr
+			uint16 sr = GET_SR & pc[1];
+			STORE_SR(sr);
+			INC_PC(4);
+			break;
+		}
+
+		case 0x0a7c: {	// eori #xxxx,sr
+			uint16 sr = GET_SR ^ pc[1];
+			STORE_SR(sr);
+			INC_PC(4);
+			break;
+		}
+
+		case 0x46fc:	// move #xxxx,sr
+			STORE_SR(pc[1]);
+			INC_PC(4);
+			break;
+
+		case 0x46ef: {	// move (d16,sp),sr
+			uint16 sr = ReadMacInt16(AREG(7) + (int32)(int16)pc[1]);
+			STORE_SR(sr);
+			INC_PC(4);
+			break;
+		}
+
+		case 0x46d8:	// move (a0)+,sr
+		case 0x46d9: {	// move (a1)+,sr
+			uint16 sr = ReadMacInt16(AREG(opcode & 7));
+			STORE_SR(sr);
+			AREG(opcode & 7) += 2;
+			INC_PC(2);
+			break;
+		}
+
+		case 0x46d0: case 0x46d1: case 0x46d2: case 0x46d3:
+		case 0x46d4: case 0x46d5: case 0x46d6: {	// move (an),sr
+			uint16 sr = ReadMacInt16(AREG(opcode & 7));
+			STORE_SR(sr);
+			INC_PC(2);
+			break;
+		}
+
+		case 0x40f8:	// move sr,xxxx.w
+			WriteMacInt16((int32)(int16)pc[1], GET_SR);
+			INC_PC(4);
+			break;
+
+		case 0x40d0: case 0x40d1: case 0x40d2: case 0x40d3:
+		case 0x40d4: case 0x40d5: case 0x40d6: case 0x40d7:	// move sr,(an)
+			WriteMacInt16(AREG(opcode & 7), GET_SR);
+			INC_PC(2);
+			break;
+
+		case 0x40c0: case 0x40c1: case 0x40c2: case 0x40c3:
+		case 0x40c4: case 0x40c5: case 0x40c6: case 0x40c7:	// move sr,dn
+			DREG(opcode & 7) = (DREG(opcode & 7) & 0xffff0000) | GET_SR;
+			INC_PC(2);
+			break;
+
+		case 0x46c0: case 0x46c1: case 0x46c2: case 0x46c3:
+		case 0x46c4: case 0x46c5: case 0x46c6: case 0x46c7: {	// move dn,sr
+			uint16 sr = DREG(opcode & 7);
+			STORE_SR(sr);
+			INC_PC(2);
+			break;
+		}
+
+		case 0xf327:	// fsave -(sp): pretend the FPU is idle (4-byte idle frame;
+			AREG(7) -= 4;	// we also emulate the matching frestore, so the
+			WriteMacInt32(AREG(7), 0x41000000);	// format only has to agree with itself)
+			INC_PC(2);
+			break;
+
+		case 0xf35f:	// frestore (sp)+
+			AREG(7) += 4;
+			INC_PC(2);
+			break;
+
+		case 0x4e73: {	// rte
+			uint32 a7 = AREG(7);
+			uint16 sr = ReadMacInt16(a7); a7 += 2;
+			g[R_PS] = (g[R_PS] & ~0xff) | (sr & 0xff);
+			EmulatedSR = sr & 0xe700;
+			g[R_PC] = ReadMacInt32(a7); a7 += 4;
+			uint16 format = ReadMacInt16(a7) >> 12; a7 += 2;
+			static const int frame_adj[16] = {
+				0, 0, 4, 4, 8, 0, 0, 52, 50, 12, 24, 84, 16, 0, 0, 0
+			};
+			AREG(7) = a7 + frame_adj[format];
+			if ((sr & 0x0700) == 0 && InterruptFlags)
+				TriggerInterrupt();
+			break;
+		}
+
+		case 0x4e7a:	// movec cr,rn
+			switch (pc[1]) {
+				case 0x0002: DREG(0) = 0x3111; break;	// cacr,d0
+				case 0x1002: DREG(1) = 0x3111; break;	// cacr,d1
+				case 0x0003: case 0x0004: case 0x0005: case 0x0006:
+				case 0x0007: case 0x0806: case 0x0807:
+					DREG(0) = 0; break;		// tc/itt/dtt/urp/srp,d0
+				case 0x1000: case 0x1001: case 0x1003: case 0x1801:
+					DREG(1) = 0; break;		// sfc/dfc/tc/vbr,d1
+				case 0x0801: DREG(0) = 0; break;		// vbr,d0
+				case 0x8801: AREG(0) = 0; break;		// vbr,a0
+				case 0x9801: AREG(1) = 0; break;		// vbr,a1
+				default: dump_and_quit(g, opcode);
+			}
+			INC_PC(4);
+			break;
+
+		case 0x4e7b:	// movec rn,cr
+			switch (pc[1]) {
+				case 0x1000: case 0x1001: case 0x0801: case 0x1801:
+				case 0x0000: case 0x0001:
+					break;			// sfc/dfc/vbr: ignore
+				case 0x0002: case 0x1002:	// cacr
+					FlushCodeCache(NULL, 0);
+					break;
+				default: dump_and_quit(g, opcode);
+			}
+			INC_PC(4);
+			break;
+
+		case 0xf478:	// cpusha dc
+		case 0xf4f8:	// cpusha dc/ic
+		case 0xf4b8:	// cpusha ic
+		case 0xf498:	// cinva ic
+		case 0xf458:	// cinva dc
+		case 0xf4d8:	// cinva bc
+			FlushCodeCache(NULL, 0);
+			INC_PC(2);
+			break;
+
+		case 0x4e72:	// stop #xxxx: wait for the next virtual interrupt
+			STORE_SR(pc[1]);
+			INC_PC(4);
+			break;
+
+		default:
+			dump_and_quit(g, opcode);
+	}
+#undef DREG
+#undef AREG
+}
+
+
+/*
+ *  SIGSEGV/SIGBUS: report where it happened (host code or Mac code) and quit
+ */
+
+static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
+{
+	greg_t *g = GREGS(uc);
+	uint32 pc = g[R_PC];
+	char buf[512];
+	int n = snprintf(buf, sizeof buf,
+		"macbox: %s at pc %08x (%s code), fault address %p, sr %04x emulsr %04x\n",
+		sig == SIGBUS ? "SIGBUS" : "SIGSEGV", (unsigned)pc,
+		pc >= 0x80000000 ? "host" : "Mac", si->si_addr, (unsigned)g[R_PS], EmulatedSR);
+	write(2, buf, n);
+	for (int i = 0; i < 8; i++) {
+		n = snprintf(buf, sizeof buf, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
+		write(2, buf, n);
+	}
+	if (pc < 0x80000000 && pc >= 0x10) {
+		n = snprintf(buf, sizeof buf, "  code at pc: %04x %04x %04x %04x\n",
+			((uint16 *)pc)[0], ((uint16 *)pc)[1], ((uint16 *)pc)[2], ((uint16 *)pc)[3]);
+		write(2, buf, n);
+	}
+	VideoQuitFullScreen();
+	_exit(3);
+}
+
+// SIGUSR2: sample the Mac CPU state and trap counters into the log
+static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
+{
+	greg_t *g = GREGS(uc);
+	static uint64 last_t;
+	static uint32 last_a, last_e, last_p, last_i;
+	uint64 now = GetTicks_usec();
+	double dt = last_t ? (now - last_t) / 1e6 : 0;
+	char buf[512];
+	uint32 pc = g[R_PC];
+	int n = snprintf(buf, sizeof buf,
+		"macbox: sample pc %08x (%s) sr %04x emulsr %04x a7 %08x ticks %u\n"
+		"  traps total: atrap %u emulop %u priv %u irq %u  tick thread: heartbeat %u step %d intflags %x",
+		(unsigned)pc, pc >= 0x80000000 ? "host" : "Mac", (unsigned)g[R_PS], EmulatedSR,
+		(unsigned)g[R_A7], (unsigned)ReadMacInt32(0x16a),
+		stat_atrap, stat_emulop, stat_priv, stat_irq, tick_heartbeat, tick_step, InterruptFlags);
+	write(2, buf, n);
+	if (dt > 0) {
+		n = snprintf(buf, sizeof buf, "   per second: atrap %.0f emulop %.0f priv %.0f irq %.0f",
+			(stat_atrap - last_a) / dt, (stat_emulop - last_e) / dt, (stat_priv - last_p) / dt, (stat_irq - last_i) / dt);
+		write(2, buf, n);
+	}
+	write(2, "\n", 1);
+	write(2, "  recent traps (oldest first):", 30);
+	uint32 end = ring_pos;
+	for (uint32 k = end - TRAP_RING; k != end; k++) {
+		uint32 i = k % TRAP_RING;
+		n = snprintf(buf, sizeof buf, "%s%08x:%04x", (k - end) % 6 ? " " : "\n   ", (unsigned)ring_pc[i], ring_op[i]);
+		write(2, buf, n);
+	}
+	write(2, "\n", 1);
+	last_t = now; last_a = stat_atrap; last_e = stat_emulop; last_p = stat_priv; last_i = stat_irq;
+	for (int i = 0; i < 8; i++) {
+		n = snprintf(buf, sizeof buf, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
+		write(2, buf, n);
+	}
+	if (pc < RAMSize + ROMSize && pc >= 0x10) {
+		uint16 *p = (uint16 *)((pc - 16) & ~1);
+		n = snprintf(buf, sizeof buf, "  code %08x:", (unsigned)(uint32)p);
+		write(2, buf, n);
+		for (int i = 0; i < 24; i++) {
+			n = snprintf(buf, sizeof buf, " %04x", p[i]);
+			write(2, buf, n);
+		}
+		write(2, "\n", 1);
+	}
+}
+
+// SIGABRT (e.g. glibc fatal errors): print the thread and the A6 frame chain
+static void sigabrt_handler(int sig, siginfo_t *si, void *uc)
+{
+	greg_t *g = GREGS(uc);
+	char buf[256];
+	int n = snprintf(buf, sizeof buf, "macbox: SIGABRT in %s thread, pc %08x sp %08x emulsr %04x\n",
+		pthread_equal(pthread_self(), emul_thread) ? "main (Mac)" : "helper",
+		(unsigned)g[R_PC], (unsigned)g[R_A7], EmulatedSR);
+	write(2, buf, n);
+	uint32 *sp = (uint32 *)g[R_A7];
+	write(2, "  stack:", 8);
+	for (int i = 0; i < 256; i++) {
+		n = snprintf(buf, sizeof buf, "%s%08x", i % 8 ? " " : "\n   ", (unsigned)((uint32)sp[i] - 0));
+		write(2, buf, n);
+	}
+	write(2, "\n  host return addresses on stack:", 34);
+	uint16 *sp16 = (uint16 *)g[R_A7];	// stack may be only 2-byte aligned
+	for (int i = 0; i < 1024; i++) {
+		uint32 v = ((uint32)sp16[i] << 16) | sp16[i + 1];
+		if (v >= 0x80000000 && v < 0x80200000) {
+			n = snprintf(buf, sizeof buf, " %08x@+%d", (unsigned)v, i * 2);
+			write(2, buf, n);
+		}
+	}
+	write(2, "\n", 1);
+	VideoQuitFullScreen();
+	_exit(4);
+}
+
+/*
+ *  main
+ */
+
+static void usage(const char *prg)
+{
+	printf("Usage: %s [--config FILE] [Basilisk II prefs options...]\n", prg);
+	PrefsPrintUsage();
+	exit(0);
+}
+
+static int detect_cpu(void)
+{
+	// /proc/cpuinfo on Linux/m68k: "CPU:\t\t68040"
+	FILE *f = fopen("/proc/cpuinfo", "r");
+	int type = 4;
+	if (f) {
+		char line[256];
+		while (fgets(line, sizeof line, f)) {
+			if (strncmp(line, "CPU:", 4) == 0) {
+				if (strstr(line, "68020")) type = 2;
+				else if (strstr(line, "68030")) type = 3;
+				else if (strstr(line, "68040")) type = 4;
+				else if (strstr(line, "68060")) { type = 4; CPUIs68060 = true; }
+			}
+		}
+		fclose(f);
+	}
+	return type;
+}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, NULL, _IONBF, 0);
+	printf("macbox: classic Mac OS on native 68k, based on Basilisk II %d.%d\n",
+	       VERSION_MAJOR, VERSION_MINOR);
+
+	extern string UserPrefsPath;	// prefs_unix.cpp
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--help") == 0) {
+			usage(argv[0]);
+		} else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+			UserPrefsPath = argv[i + 1];
+			argv[i] = argv[i + 1] = NULL;
+			i++;
+		}
+	}
+	int n = 1;
+	for (int i = 1; i < argc; i++)
+		if (argv[i]) argv[n++] = argv[i];
+	argc = n;
+
+	struct sigaction segv_sa;
+	memset(&segv_sa, 0, sizeof segv_sa);
+	segv_sa.sa_sigaction = sigsegv_handler;
+	segv_sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	sigaction(SIGSEGV, &segv_sa, NULL);
+	sigaction(SIGBUS, &segv_sa, NULL);
+	segv_sa.sa_sigaction = sigabrt_handler;
+	sigaction(SIGABRT, &segv_sa, NULL);
+	segv_sa.sa_sigaction = sigusr2_handler;
+	segv_sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+	sigaction(SIGUSR2, &segv_sa, NULL);
+
+	PrefsInit(NULL, argc, argv);
+	SysInit();
+
+	// RAM size
+	RAMSize = PrefsFindInt32("ramsize");
+	if (RAMSize <= 1000) RAMSize *= 1024 * 1024;
+	RAMSize &= 0xfff00000;
+	if (RAMSize < 1024 * 1024) RAMSize = 1024 * 1024;
+
+	// Mac RAM + ROM at address 0, contiguous
+	void *mem = mmap((void *)0, RAMSize + ROM_MAX_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+	                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	if (mem == MAP_FAILED) {
+		fprintf(stderr, "macbox: cannot map %u KB at address 0: %s\n"
+		        "  (needs root and vm.mmap_min_addr=0)\n", (unsigned)(RAMSize + ROM_MAX_SIZE) >> 10, strerror(errno));
+		return 1;
+	}
+	RAMBaseHost = (uint8 *)0;
+	ROMBaseHost = RAMBaseHost + RAMSize;
+	RAMBaseMac = 0;
+	ROMBaseMac = RAMSize;
+
+	uint8 *scratch = (uint8 *)mmap(NULL, SCRATCH_MEM_SIZE, PROT_READ | PROT_WRITE,
+	                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (scratch == MAP_FAILED) { perror("macbox: scratch"); return 1; }
+	ScratchMem = scratch + SCRATCH_MEM_SIZE / 2;
+
+	// ROM
+	const char *rom_path = PrefsFindString("rom");
+	int rom_fd = open(rom_path ? rom_path : "ROM", O_RDONLY);
+	if (rom_fd < 0) { fprintf(stderr, "macbox: cannot open ROM %s\n", rom_path ? rom_path : "ROM"); return 1; }
+	ROMSize = lseek(rom_fd, 0, SEEK_END);
+	if (ROMSize != 512 * 1024 && ROMSize != 1024 * 1024) {
+		fprintf(stderr, "macbox: ROM must be a 512K or 1M 32-bit clean ROM\n");
+		return 1;
+	}
+	lseek(rom_fd, 0, SEEK_SET);
+	if (read(rom_fd, ROMBaseHost, ROMSize) != (ssize_t)ROMSize) { perror("macbox: ROM read"); return 1; }
+	close(rom_fd);
+
+	CPUIs68060 = false;
+	CPUType = detect_cpu();
+	FPUType = 1;	// 68882 on 030 targets, FPU (or kernel emulation) on 040
+	TwentyFourBitAddressing = false;
+	printf("macbox: RAM %u MB at 0x%08x, ROM %u KB at 0x%08x, CPU 680%d0\n",
+	       (unsigned)RAMSize >> 20, (unsigned)RAMBaseMac, (unsigned)ROMSize >> 10, (unsigned)ROMBaseMac, CPUType);
+
+	if (!InitAll(NULL))
+		QuitEmulator();
+	memcpy(last_xpram, XPRAM, XPRAM_SIZE);
+
+	// Virtual supervisor mode, interrupts disabled
+	EmulatedSR = 0x2700;
+	emul_thread = pthread_self();
+
+	// Signal stack (keeps handler frames off the Mac stack)
+	stack_t ss;
+	ss.ss_sp = malloc(SIG_STACK_SIZE);
+	ss.ss_size = SIG_STACK_SIZE;
+	ss.ss_flags = 0;
+	if (!ss.ss_sp || sigaltstack(&ss, NULL) < 0) { perror("macbox: sigaltstack"); return 1; }
+
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sigemptyset(&sa.sa_mask);
+	sigaddset(&sa.sa_mask, SIG_IRQ);	// no virtual IRQs inside the SIGILL handler
+	sa.sa_sigaction = sigill_handler;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	if (sigaction(SIGILL, &sa, NULL) < 0) { perror("macbox: sigaction SIGILL"); return 1; }
+
+	memset(&sa, 0, sizeof sa);
+	sigemptyset(&sa.sa_mask);
+	sa.sa_sigaction = sigirq_handler;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+	if (sigaction(SIG_IRQ, &sa, NULL) < 0) { perror("macbox: sigaction SIG_IRQ"); return 1; }
+
+	// 60Hz tick
+	tick_thread_active = pthread_create(&tick_thread, NULL, tick_func, NULL) == 0;
+	if (!tick_thread_active) { perror("macbox: tick thread"); return 1; }
+
+	printf("macbox: jumping into ROM at 0x%08x\n", (unsigned)(ROMBaseMac + 0x2a));
+	FlushCodeCache(NULL, 0);
+	macbox_start_rom(RAMBaseMac + 0x8000, ROMBaseMac + 0x2a);
+	return 0;
+}

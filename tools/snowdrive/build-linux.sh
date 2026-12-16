@@ -1,0 +1,55 @@
+#!/bin/bash
+# Build the snowdrive that apple-linux uses: snowdrive against Snow v1.5.0
+# with this project's core patches applied:
+#
+#   patches/snow_core-scsi-msgout.patch  NCR5380 target: MESSAGE OUT phase after
+#       a selection with ATN. Linux's NCR5380 driver always selects with ATN
+#       and sends IDENTIFY; stock Snow went straight to COMMAND, so Linux's
+#       SCSI scan failed every target silently and found no disks.
+#       Also: IDENTIFY's LUN is honoured, and INQUIRY to LUN != 0 answers
+#       "no device" (else every disk showed up 7 times, once per LUN).
+#   patches/snow_core-pmmu-linux.patch  68030 PMMU: (1) PTEST reports WP/M in
+#       the PSR for PTESTR too - Linux's 030 bus-error handler PTESTRs a write
+#       fault and, without W, looped on "unexpected bus error (0x101,0x3)" at
+#       the first copy-on-write in /init; (2) PFLUSH clears only the ATC
+#       entries filled since the last flush instead of memset'ing the whole
+#       2^20-entry table (Linux flushes on every fault and context switch).
+#   patches/snow_nat-no-dropped-bytes.patch  (from retro-writer) NAT fix.
+#
+# The profiler patch is left out. Like build-profiler.sh, this copies the
+# Snow source into BUILD-DIR, patches it and overrides the git dependency on
+# the cargo command line; Cargo.toml/Cargo.lock are untouched.
+#
+# usage: tools/snowdrive/build-linux.sh [BUILD-DIR]   (default target/linux)
+#   SNOW_SRC (default ~/repo/toolchain/snow-src/snow, a clean v1.5.0
+#   checkout: read only, copied) - or unset it and it is cloned from GitHub.
+# Binary: BUILD-DIR/target/release/snowdrive (run-snow.py prefers it).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-$here/target/linux}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+export PATH=/opt/homebrew/opt/rustup/bin:$PATH
+SNOW_SRC=${SNOW_SRC-$HOME/repo/toolchain/snow-src/snow}
+
+if [ ! -d "$out/snow/core" ]; then
+    if [ -n "$SNOW_SRC" ]; then
+        mkdir -p "$out/snow"
+        (cd "$SNOW_SRC" && tar cf - --exclude ./target --exclude ./.git .) | (cd "$out/snow" && tar xf -)
+    else
+        git clone --depth 1 --branch v1.5.0 https://github.com/twvd/snow "$out/snow"
+    fi
+    for p in "$here"/patches/snow_core-scsi-msgout.patch "$here"/patches/snow_core-pmmu-linux.patch \
+             "$here"/patches/snow_nat-no-dropped-bytes.patch; do
+        (cd "$out/snow" && patch -p1 < "$p")
+    done
+fi
+
+mkdir -p "$out/snowdrive"
+cp "$here/Cargo.toml" "$here/Cargo.lock" "$here/rust-toolchain.toml" "$out/snowdrive/"
+rm -rf "$out/snowdrive/src"
+cp -R "$here/src" "$out/snowdrive/src"
+cd "$out/snowdrive"
+cargo build --release --offline --target-dir "$out/target" \
+    --config "patch.'https://github.com/twvd/snow'.snow_core.path='$out/snow/core'"
+echo "built $out/target/release/snowdrive"

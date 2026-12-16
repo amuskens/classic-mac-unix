@@ -1,0 +1,6 @@
+#!/bin/sh
+# mbwait [seconds]: wait until macbox exits (or the timeout), then show its log.
+t=${1:-60}
+while [ "$t" -gt 0 ] && pidof macbox >/dev/null; do sleep 1; t=$((t-1)); done
+if pidof macbox >/dev/null; then echo "mbwait: macbox still running"; else echo "mbwait: macbox not running"; fi
+cat /var/log/macbox.log

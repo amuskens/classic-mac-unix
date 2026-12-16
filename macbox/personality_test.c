@@ -1,0 +1,560 @@
+/*
+ * personality_test - exercise the m68k "Mac OS personality" kernel fast path
+ * (patches/kernel/, docs/kernel-personality.md).
+ *
+ * 1. Slow-path baseline: the same loops as trapbench (A-line trap, ORI/ANDI
+ *    to SR), handled by a SIGILL handler.  Numbers are comparable with
+ *    trapbench's output.
+ * 2. prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, &vcpu, flags): if the kernel
+ *    does not know it, stop here with exit status 3.
+ * 3. Correctness: SR emulation (all addressing modes the kernel decodes),
+ *    CCR preservation, the format $0 A-line frame, RTE, MOVE USP, virtual
+ *    user mode with stack switching and a virtual privilege violation,
+ *    virtual interrupt delivery from the kernel when the IPL drops, and
+ *    delivery from a SIGALRM handler (the userspace half of the design),
+ *    fork inheritance, exec clearing, DISABLE.
+ * 4. Fast-path timings, printed in trapbench's format.
+ *
+ * Exit status: 0 all passed, 1 a check failed, 3 kernel lacks the prctl.
+ * No root or vm.mmap_min_addr change needed.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <sys/prctl.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+
+/* ---- uapi (include/uapi/linux/prctl.h, arch/m68k/include/uapi/asm/macos.h) */
+#ifndef PR_M68K_MACOS
+#define PR_M68K_MACOS		0x4d61634f
+#define PR_M68K_MACOS_ENABLE	1
+#define PR_M68K_MACOS_DISABLE	2
+#define PR_M68K_MACOS_GET	3
+#endif
+
+struct m68k_macos_vcpu {
+	uint16_t sr;
+	uint16_t pending;
+	uint32_t vbr;
+	uint32_t alt_sp;
+	uint32_t reserved;
+	uint32_t n_aline, n_priv, n_irq, n_slow;
+};
+
+#define M68K_MACOS_F_ALINE	0x1
+#define M68K_MACOS_F_PRIV	0x2
+#define M68K_MACOS_F_STATS	0x4
+
+#define SR_S	0x2000
+#define SR_IPL	0x0700
+
+/* ---- state shared with the "Mac" code below (globals: absolute addressing) */
+struct m68k_macos_vcpu macos_vcpu __attribute__((aligned(4)));
+uint32_t vectors[256] __attribute__((aligned(4)));
+volatile uint32_t aline_count, irq_count, irq1_count, priv_count;
+volatile uint32_t last_pc, last_fv, priv_pc, irq_seen_progress, progress;
+volatile uint32_t stop_flag;
+static uint8_t user_stack[4096] __attribute__((aligned(4)));
+
+/* ---- "Mac code": handlers and test sequences, run with the personality on */
+void mac_code_start(void), mac_code_end(void);
+void aline_rts(void), aline_rte(void), aline_super(void);
+void priv_handler(void), irq2_handler(void), irq1_handler(void);
+long test_smode(void), test_irq(void), spin_until_stop(void);
+void aline_insn(void), smode_ori(void);
+
+__asm__(
+"	.text\n"
+"	.even\n"
+"	.globl mac_code_start\n"
+"mac_code_start:\n"
+
+/* A-line handler returning with RTS, as a user-mode-friendly dispatcher
+ * would: records the frame, skips the trap word, restores CCR. 1 kernel entry. */
+"	.globl aline_rts\n"
+"aline_rts:\n"
+"	addql	#1,aline_count\n"
+"	movel	%sp@(2),last_pc\n"
+"	clrl	last_fv\n"
+"	movew	%sp@(6),last_fv+2\n"
+"	movel	%sp@(2),%sp@(4)\n"		/* PC over the format word */
+"	addql	#2,%sp@(4)\n"			/* skip the A-line opcode   */
+"	movew	%sp@,%ccr\n"			/* CCR from the frame (MOVE to CCR is user-mode) */
+"	addql	#4,%sp\n"
+"	rts\n"
+
+/* A-line handler returning with RTE: 2 kernel entries per trap. */
+"	.globl aline_rte\n"
+"aline_rte:\n"
+"	addql	#1,aline_count\n"
+"	addql	#2,%sp@(2)\n"
+"	rte\n"
+
+/* A-line from virtual user mode: stay in supervisor mode, continue after it. */
+"	.globl aline_super\n"
+"aline_super:\n"
+"	movel	%sp@(2),%a0\n"
+"	addql	#8,%sp\n"
+"	jmp	%a0@(2)\n"
+
+/* Virtual privilege violation: record, skip the 4-byte instruction, RTE. */
+"	.globl priv_handler\n"
+"priv_handler:\n"
+"	addql	#1,priv_count\n"
+"	movel	%sp@(2),priv_pc\n"
+"	addql	#4,%sp@(2)\n"
+"	rte\n"
+
+/* Level 2 autovector: deassert the line (level triggered), RTE. */
+"	.globl irq2_handler\n"
+"irq2_handler:\n"
+"	addql	#1,irq_count\n"
+"	movel	progress,irq_seen_progress\n"
+"	bclr	#2,macos_vcpu+3\n"
+"	rte\n"
+
+/* Level 1 autovector, raised from SIGALRM. */
+"	.globl irq1_handler\n"
+"irq1_handler:\n"
+"	addql	#1,irq1_count\n"
+"	bclr	#1,macos_vcpu+3\n"
+"	rte\n"
+
+/* IRQ ordering: pending level 2 is set by the caller; IPL 7 -> 0 must take
+ * it before the instruction after the ANDI. */
+"	.globl test_irq\n"
+"test_irq:\n"
+"	clrl	progress\n"
+"	oriw	#0x0700,%sr\n"
+"	movel	#1,progress\n"
+"	andiw	#0xf8ff,%sr\n"
+"	movel	#2,progress\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
+
+/* Virtual user mode.  Caller sets vcpu.alt_sp = top of user_stack. */
+"	.globl test_smode\n"
+"test_smode:\n"
+"	movel	%sp,%a1\n"
+"	movew	#0x0000,%sr\n"			/* S=0: A7 <- alt_sp */
+"	movel	%sp,%d1\n"
+"	.globl smode_ori\n"
+"smode_ori:\n"
+"	oriw	#0x0700,%sr\n"			/* virtual privilege violation */
+"	cmpl	%sp,%d1\n"
+"	bnes	1f\n"
+"	.short	0xA0FE\n"			/* A-line -> aline_super, S=1 */
+"	cmpl	%sp,%a1\n"
+"	bnes	2f\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
+"1:	moveq	#1,%d0\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+"2:	moveq	#2,%d0\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+
+/* Spin in "Mac code" with IPL 0 until SIGALRM-delivered IRQs set stop_flag. */
+"	.globl spin_until_stop\n"
+"spin_until_stop:\n"
+"	andiw	#0xf8ff,%sr\n"
+"3:	tstl	stop_flag\n"
+"	beqs	3b\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
+
+"	.globl aline_insn\n"
+"aline_insn:\n"
+"	.short	0xA9FF\n"
+"	rts\n"
+
+"	.globl mac_code_end\n"
+"mac_code_end:\n"
+"	rts\n"
+);
+
+/* ---------------------------------------------------------------- helpers */
+static int failures;
+
+static void check(int ok, const char *what)
+{
+	printf("  %-52s %s\n", what, ok ? "ok" : "FAIL");
+	if (!ok)
+		failures++;
+}
+
+static double now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static long macos_prctl(long op, unsigned long a3, unsigned long a4)
+{
+	return prctl(PR_M68K_MACOS, op, a3, a4, 0);
+}
+
+/* ---- slow path: SIGILL handler as in trapbench */
+static volatile unsigned long slow_atraps, slow_sr_ops, unexpected_sigill;
+static volatile uint16_t slow_virt_sr = 0x2000;
+static int slow_mode;
+
+static void on_sigill(int sig, siginfo_t *si, void *uc_)
+{
+	ucontext_t *uc = uc_;
+	greg_t *g = uc->uc_mcontext.gregs;
+	uint16_t *pc = (uint16_t *)g[R_PC];
+	uint16_t op = pc[0];
+
+	(void)sig; (void)si;
+	if (slow_mode) {
+		if ((op & 0xF000) == 0xA000) {
+			slow_atraps++;
+			g[R_PC] += 2;
+			return;
+		}
+		switch (op) {
+		case 0x007C: slow_virt_sr |= pc[1]; slow_sr_ops++; g[R_PC] += 4; return;
+		case 0x027C: slow_virt_sr &= pc[1]; slow_sr_ops++; g[R_PC] += 4; return;
+		case 0x46FC: slow_virt_sr = pc[1]; slow_sr_ops++; g[R_PC] += 4; return;
+		}
+	}
+	/* With the personality on, any SIGILL means the fast path declined. */
+	fprintf(stderr, "personality_test: SIGILL at %p op=%04x\n", (void *)pc, op);
+	unexpected_sigill++;
+	g[R_PC] += ((op & 0xF000) == 0xA000) ? 2 : 4;	/* best effort */
+}
+
+/*
+ * Userspace half of virtual interrupts: a host signal handler raising a
+ * virtual IRQ.  It sets the pending bit; if the interrupted code is Mac
+ * code and the virtual IPL allows it, it delivers the interrupt itself by
+ * editing the ucontext (same frame as the kernel builds).  Otherwise the
+ * kernel delivers it at the next fast-path trap that lowers the IPL.
+ *
+ * The handler MUST run on a sigaltstack (SA_ONSTACK).  On the interrupted
+ * stack, the kernel's rt_sigframe ends 0 or 4 bytes below the interrupted
+ * A7 (get_sigframe(): (usp - 684) & -8), so the 8-byte frame written at
+ * A7-8 below would overwrite uc_sigmask, and rt_sigreturn would install
+ * SR/PC/vector bits as the blocked-signal mask.
+ */
+static uint8_t virq_sigstack[16384] __attribute__((aligned(8)));
+
+static void raise_virq(ucontext_t *uc, int level)
+{
+	greg_t *g = uc->uc_mcontext.gregs;
+	struct m68k_macos_vcpu *v = &macos_vcpu;
+	uint32_t pc = g[R_PC], sp;
+	uint16_t sr;
+
+	v->pending |= 1u << level;
+	if (pc < (uint32_t)mac_code_start || pc >= (uint32_t)mac_code_end)
+		return;
+	if (((v->sr & SR_IPL) >> 8) >= level)
+		return;
+	sr = (v->sr & 0xF700) | (g[R_PS] & 0x1F);
+	sp = g[R_SP];
+	if (!(v->sr & SR_S)) {			/* to the supervisor stack */
+		uint32_t t = v->alt_sp;
+		v->alt_sp = sp;
+		sp = t;
+	}
+	sp -= 8;
+	*(uint16_t *)sp = sr;
+	*(uint32_t *)(sp + 2) = pc;
+	*(uint16_t *)(sp + 6) = (24 + level) * 4;
+	g[R_SP] = sp;
+	g[R_PC] = vectors[24 + level];
+	v->sr = (v->sr & ~SR_IPL) | SR_S | (level << 8);
+}
+
+static volatile int alarm_ticks;
+
+static void on_sigalrm(int sig, siginfo_t *si, void *uc_)
+{
+	(void)sig; (void)si;
+	raise_virq(uc_, 1);
+	if (++alarm_ticks >= 5)
+		stop_flag = 1;
+}
+
+#define N 20000
+
+static void bench(const char *label, long n, unsigned long fast)
+{
+	double t0, t_loop, t_a, t_sr, t_rte = 0;
+
+	t0 = now();
+	for (long i = 0; i < n; i++)
+		__asm__ volatile("nop");
+	t_loop = now() - t0;
+
+	vectors[10] = (uint32_t)aline_rts;
+	t0 = now();
+	for (long i = 0; i < n; i++)
+		__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+	t_a = now() - t0 - t_loop;
+
+	if (fast) {
+		vectors[10] = (uint32_t)aline_rte;
+		t0 = now();
+		for (long i = 0; i < n; i++)
+			__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+		t_rte = now() - t0 - t_loop;
+		vectors[10] = (uint32_t)aline_rts;
+	}
+
+	t0 = now();
+	for (long i = 0; i < n; i++)
+		__asm__ volatile("ori.w #0x0700,%%sr\n\tandi.w #0xF8FF,%%sr" ::: "cc", "memory");
+	t_sr = now() - t0 - t_loop;
+
+	printf("%s\n", label);
+	printf("iterations:        %ld\n", n);
+	printf("A-line traps:      %ld   %.1f us each   (%.0f/s)\n",
+	       n, t_a / n * 1e6, n / t_a);
+	if (fast)
+		printf("A-line + RTE:      %ld   %.1f us each   (%.0f/s)\n",
+		       n, t_rte / n * 1e6, n / t_rte);
+	printf("SR ops (privviol): %ld   %.1f us each   (%.0f/s)\n",
+	       2 * n, t_sr / (2.0 * n) * 1e6, 2.0 * n / t_sr);
+}
+
+static uint16_t get_sr(void)
+{
+	uint16_t v;
+	__asm__ volatile("move.w %%sr,%0" : "=d"(v) :: "memory");
+	return v;
+}
+
+static void tests(void)
+{
+	struct m68k_macos_vcpu *v = &macos_vcpu;
+	volatile uint16_t mem = 0, mem2 = 0;
+	volatile uint16_t arr[4] = { 0, 0, 0, 0 };
+	uint32_t a, b, sp0, sp1;
+	uint16_t r;
+
+	printf("SR emulation\n");
+	v->sr = 0x2000;
+	__asm__ volatile("move.w #0x1f,%%ccr\n\tmove.w %%sr,%0" : "=d"(r) :: "cc");
+	check(r == 0x201f, "MOVE SR,Dn = vSR | live CCR ($201F)");
+	__asm__ volatile("move.w #0x2300,%%sr\n\tmove.w %%ccr,%0" : "=d"(r) :: "cc", "memory");
+	check(v->sr == 0x2300 && r == 0, "MOVE #$2300,SR sets vSR, clears CCR");
+	__asm__ volatile("ori.w #0x0705,%%sr\n\tmove.w %%ccr,%0" : "=d"(r) :: "cc", "memory");
+	check(v->sr == 0x2700 && r == 0x05, "ORI #$0705,SR");
+	__asm__ volatile("andi.w #0xf8fe,%%sr\n\tmove.w %%ccr,%0" : "=d"(r) :: "cc", "memory");
+	check(v->sr == 0x2000 && r == 0x04, "ANDI #$F8FE,SR");
+	__asm__ volatile("eori.w #0x0500,%%sr" ::: "cc", "memory");
+	check(v->sr == 0x2500, "EORI #$0500,SR");
+	__asm__ volatile("move.l %%sp,%0\n\t"
+			 "move.w %%sr,-(%%sp)\n\t"
+			 "ori.w #0x0700,%%sr\n\t"
+			 "move.w (%%sp)+,%%sr\n\t"
+			 "move.l %%sp,%1" : "=&d"(sp0), "=d"(sp1) :: "cc", "memory");
+	check(sp0 == sp1 && v->sr == 0x2500, "MOVE SR,-(SP) / ORI / MOVE (SP)+,SR");
+	__asm__ volatile("move.w %%sr,%0" : "=m"(mem) :: "memory");
+	check((mem & 0xff00) == 0x2500, "MOVE SR,(d16,An)/(xxx).L");
+	mem2 = 0x2200;
+	__asm__ volatile("lea %0,%%a0\n\tmove.w (%%a0),%%sr" :: "m"(mem2) : "a0", "cc", "memory");
+	check(v->sr == 0x2200, "MOVE (An),SR");
+	arr[2] = 0x2600;
+	__asm__ volatile("lea %0,%%a0\n\tmoveq #2,%%d1\n\tmove.w 0(%%a0,%%d1.l*2),%%sr"
+			 :: "m"(arr) : "a0", "d1", "cc", "memory");
+	check(v->sr == 0x2600, "MOVE (d8,An,Xn*2),SR");
+	__asm__ volatile("lea %0,%%a0\n\tmoveq #3,%%d1\n\tmove.w %%sr,(%%a0,%%d1.w*2)"
+			 :: "m"(arr) : "a0", "d1", "cc", "memory");
+	check((arr[3] & 0xff00) == 0x2600, "MOVE SR,(d8,An,Xn.W*2)");
+	__asm__ volatile("move.w 1f(%%pc),%%sr\n\tbra 2f\n1:\t.short 0x2100\n2:" ::: "cc", "memory");
+	check(v->sr == 0x2100, "MOVE (d16,PC),SR");
+	__asm__ volatile("moveq #-1,%%d6\n\tmove.w %%sr,%%d6\n\tmove.l %%d6,%0"
+			 : "=d"(a) :: "d6", "cc", "memory");
+	mem = a;
+	check((a >> 16) == 0xffff, "MOVE SR,D6 leaves the upper word alone");
+	check((mem & 0xff00) == 0x2100, "MOVE SR,D6 (switch_stack register)");
+	__asm__ volatile("move.w #0x2000,%%sr" ::: "cc", "memory");
+
+	printf("MOVE USP\n");
+	__asm__ volatile("move.l #0x12345678,%%a3\n\tmove.l %%a3,%%usp\n\t"
+			 "sub.l %%a3,%%a3\n\tmove.l %%usp,%%a3\n\tmove.l %%a3,%0"
+			 : "=d"(a) :: "a3", "memory");
+	check(a == 0x12345678 && v->alt_sp == 0x12345678, "MOVE A3,USP / MOVE USP,A3 via vcpu.alt_sp");
+
+	printf("A-line\n");
+	vectors[10] = (uint32_t)aline_rts;
+	aline_count = 0;
+	__asm__ volatile("move.w #0x0b,%%ccr\n\tjsr aline_insn\n\tmove.w %%ccr,%0"
+			 : "=d"(r) :: "cc", "memory", "a0", "a1", "d0", "d1");
+	check(aline_count == 1, "redirected to vbr[10]");
+	check(last_fv == 0x0028, "frame format $0, vector offset $28");
+	check(last_pc == (uint32_t)aline_insn, "stacked PC = address of the A-line word");
+	check(r == 0x0b, "CCR preserved across trap + RTS-style return");
+	vectors[10] = (uint32_t)aline_rte;
+	__asm__ volatile("move.w #0x13,%%ccr\n\t.short 0xA123\n\tmove.w %%ccr,%0"
+			 : "=d"(r) :: "cc", "memory");
+	check(aline_count == 2 && r == 0x13, "handler returning with RTE (emulated)");
+	check(v->sr == 0x2000, "vSR unchanged by A-line + RTE");
+
+	printf("virtual interrupts\n");
+	vectors[26] = (uint32_t)irq2_handler;
+	irq_count = 0;
+	v->pending = 1 << 2;
+	__asm__ volatile("move.w #0x2700,%%sr" ::: "cc", "memory");
+	check(irq_count == 0, "level 2 pending, IPL 7: held off");
+	test_irq();
+	check(irq_count == 1, "delivered when ANDI lowers IPL to 0");
+	check(irq_seen_progress == 1, "taken before the next instruction");
+	check(v->pending == 0 && (v->sr & SR_IPL) == 0, "handler acked; RTE restored IPL 0");
+	v->pending = 1 << 2;
+	vectors[10] = (uint32_t)aline_rts;
+	irq_count = 0;
+	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+	check(irq_count == 1 && v->pending == 0, "pending IRQ taken at an A-line trap");
+
+	printf("virtual user mode\n");
+	vectors[8] = (uint32_t)priv_handler;
+	vectors[10] = (uint32_t)aline_super;
+	v->alt_sp = (uint32_t)(user_stack + sizeof user_stack);
+	priv_count = 0;
+	b = test_smode();
+	check(b == 0, "S=0 switches to alt_sp; A-line switches back");
+	check(priv_count == 1 && priv_pc == (uint32_t)smode_ori,
+	      "privileged insn in S=0 -> virtual vector 8");
+	check(v->sr == 0x2000 && v->alt_sp == (uint32_t)(user_stack + sizeof user_stack),
+	      "vSR S=1 again, alt_sp = user stack");
+	if (b) {		/* test_smode restored A7; repair the vcpu */
+		v->sr = 0x2000;
+	}
+	vectors[10] = (uint32_t)aline_rts;
+
+	printf("virtual IRQ from a host signal (userspace delivery)\n");
+	{
+		struct sigaction sa;
+		struct itimerval it = { { 0, 10000 }, { 0, 10000 } };
+		stack_t ss;
+
+		/* see raise_virq(): must not run on the Mac stack */
+		memset(&ss, 0, sizeof ss);
+		ss.ss_sp = virq_sigstack;
+		ss.ss_size = sizeof virq_sigstack;
+		check(sigaltstack(&ss, NULL) == 0, "sigaltstack for the IRQ-raising handler");
+		memset(&sa, 0, sizeof sa);
+		sa.sa_sigaction = on_sigalrm;
+		sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+		sigaction(SIGALRM, &sa, NULL);
+		vectors[25] = (uint32_t)irq1_handler;
+		irq1_count = 0;
+		stop_flag = 0;
+		setitimer(ITIMER_REAL, &it, NULL);
+		spin_until_stop();
+		memset(&it, 0, sizeof it);
+		setitimer(ITIMER_REAL, &it, NULL);
+		check(irq1_count >= 3, "level 1 IRQs delivered into a spinning loop");
+		check(v->pending == 0 && (v->sr & SR_IPL) == 0, "all acked, IPL back to 0");
+	}
+
+	printf("process semantics\n");
+	{
+		pid_t pid = fork();
+		int st;
+
+		if (pid == 0) {
+			aline_count = 0;
+			__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+			_exit(aline_count == 1 && !unexpected_sigill ? 0 : 1);
+		}
+		waitpid(pid, &st, 0);
+		check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child keeps the personality");
+	}
+	{
+		unsigned long p = 0;
+		long f = macos_prctl(PR_M68K_MACOS_GET, (unsigned long)&p, 0);
+		check(f == (M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS) &&
+		      p == (unsigned long)&macos_vcpu, "PR_M68K_MACOS_GET");
+		check(macos_prctl(PR_M68K_MACOS_ENABLE, 2, M68K_MACOS_F_ALINE) == -1 &&
+		      errno == EINVAL, "ENABLE rejects a misaligned block");
+		check(macos_prctl(PR_M68K_MACOS_ENABLE, 0x100000, 0x80) == -1 &&
+		      errno == EINVAL, "ENABLE rejects unknown flags");
+	}
+	{
+		pid_t pid = fork();
+		int st;
+
+		if (pid == 0) {
+			execl("/proc/self/exe", "personality_test", "--expect-off", (char *)NULL);
+			_exit(2);
+		}
+		waitpid(pid, &st, 0);
+		check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "exec clears the personality");
+	}
+}
+
+int main(int argc, char **argv)
+{
+	long n = N;
+	struct sigaction sa;
+	long r;
+
+	if (argc > 1 && !strcmp(argv[1], "--expect-off"))
+		return macos_prctl(PR_M68K_MACOS_GET, 0, 0) == 0 ? 0 : 1;
+	if (argc > 1)
+		n = atol(argv[1]);
+	setvbuf(stdout, NULL, _IOLBF, 0);
+
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = on_sigill;
+	sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+	sigaction(SIGILL, &sa, NULL);
+
+	/* 1. slow path baseline */
+	slow_mode = 1;
+	bench("== slow path (SIGILL), as trapbench ==", n, 0);
+	slow_mode = 0;
+
+	/* 2. opt in */
+	macos_vcpu.sr = 0x2000;		/* supervisor, IPL 0 */
+	macos_vcpu.vbr = (uint32_t)vectors;
+	r = macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS);
+	if (r != 0) {
+		printf("prctl(PR_M68K_MACOS) failed: %s -- kernel without the Mac personality patch\n",
+		       strerror(errno));
+		return 3;
+	}
+
+	/* 3. correctness */
+	tests();
+	check(unexpected_sigill == 0, "no trap fell back to SIGILL");
+	printf("kernel counters: aline=%u priv=%u irq=%u slow=%u\n",
+	       macos_vcpu.n_aline, macos_vcpu.n_priv, macos_vcpu.n_irq, macos_vcpu.n_slow);
+	check(macos_vcpu.n_slow == 0, "kernel counter n_slow == 0");
+
+	/* 4. fast path timings (stats off, as in production) */
+	macos_prctl(PR_M68K_MACOS_DISABLE, 0, 0);
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+		    M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV);
+	macos_vcpu.sr = 0x2000;
+	macos_vcpu.pending = 0;
+	bench("== fast path (PR_M68K_MACOS) ==", n, 1);
+	printf("virtual SR now:    $%04x\n", get_sr());
+
+	/* DISABLE puts SIGILL back */
+	macos_prctl(PR_M68K_MACOS_DISABLE, 0, 0);
+	slow_mode = 1;
+	slow_atraps = 0;
+	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+	check(slow_atraps == 1, "DISABLE: A-line raises SIGILL again");
+
+	printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
+	return failures ? 1 : 0;
+}

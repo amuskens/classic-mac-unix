@@ -1,0 +1,5 @@
+#!/bin/sh
+# mbpeek ADDR [LEN]: hex dump LEN bytes (default 16) of macbox memory.
+# Mac RAM is at 0, so Mac addresses work directly. ADDR is hex without 0x.
+pid=$(pidof macbox) || { echo "macbox not running"; exit 1; }
+dd if=/proc/$pid/mem bs=1 skip=$((0x$1)) count=${2:-16} 2>/dev/null | hexdump -C | head -4

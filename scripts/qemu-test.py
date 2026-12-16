@@ -17,6 +17,9 @@ ap.add_argument("--timeout", type=float, default=240)
 ap.add_argument("--out", default="out/test")
 ap.add_argument("--kernel", default="out/vmlinux")
 ap.add_argument("--append", default="", help="extra kernel command line")
+ap.add_argument("--disk", help="SCSI disk image (attached through a qcow2 overlay, never modified)")
+ap.add_argument("--shots", default="", help="comma list of seconds after the prompt at which to take screenshots")
+ap.add_argument("--mon", action="append", default=[], help="SECS:monitor command, run SECS after the prompt (e.g. 30:sendkey ret)")
 a = ap.parse_args()
 cmds = a.cmd or ["uname -a", "cat /proc/hardware", "free", "cat /proc/meminfo | head -5",
                  "ifconfig eth0", "ls /dev/fb* /dev/input", "trapbench 20000"]
@@ -25,13 +28,18 @@ os.makedirs(a.out, exist_ok=True)
 mon = os.path.abspath(f"{a.out}/monitor.sock")
 if os.path.exists(mon): os.unlink(mon)
 
+disk_args = []
+if a.disk:
+    ovl = os.path.abspath(f"{a.out}/disk-overlay.qcow2")
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.disk), ovl], check=True)
+    disk_args = ["-drive", f"file={ovl},format=qcow2,if=none,id=macdisk", "-device", "scsi-hd,drive=macdisk,scsi-id=0"]
 qemu = subprocess.Popen(
     ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram),
      "-kernel", a.kernel, "-initrd", "out/initramfs.cpio.gz",
      "-append", ("console=tty0 console=ttyS0 " + a.append).strip(),
      "-display", "none", "-serial", "stdio", "-g", "800x600x8",
      "-monitor", f"unix:{mon},server,nowait",
-     "-nic", "user,model=dp83932"],
+     "-nic", "user,model=dp83932"] + disk_args,
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
 os.set_blocking(qemu.stdout.fileno(), False)
 log = open(f"{a.out}/serial.log", "wb")
@@ -56,18 +64,50 @@ def read_until(marker, timeout):
 
 def monitor(cmd):
     s = socket.socket(socket.AF_UNIX); s.connect(mon); s.sendall(cmd.encode() + b"\n")
-    time.sleep(1); s.close()
+    time.sleep(1)
+    s.settimeout(0.5)
+    out = b""
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d: break
+            out += d
+    except OSError:
+        pass
+    s.close()
+    return out.decode(errors="replace")
 
 ok = read_until(b"# ", a.timeout)
 boot_s = time.time() - t_start
 rc = 0
 if not ok:
     print(f"\n*** no shell prompt after {a.timeout}s"); rc = 1
+    for i in range(3):
+        regs = monitor("info registers")
+        open(f"{a.out}/registers-{i}.txt", "w").write(regs)
+        pc = [l for l in regs.splitlines() if "PC=" in l]
+        print("*** stalled CPU state:", pc[:1])
+    monitor(f"screendump {os.path.abspath(a.out)}/screen.ppm")
+    subprocess.run(["sips", "-s", "format", "png", f"{a.out}/screen.ppm", "--out", f"{a.out}/screen.png"],
+                   capture_output=True)
 else:
     print(f"\n*** shell prompt after {boot_s:.1f}s wall clock")
     for c in cmds:
         qemu.stdin.write(c.encode() + b"\n")
         if not read_until(b"# ", 300): print(f"\n*** timeout on: {c}"); rc = 1; break
+    t0 = time.time()
+    events = [(float(x), "shot", None) for x in a.shots.split(",") if x]
+    events += [(float(m.split(":", 1)[0]), "mon", m.split(":", 1)[1]) for m in a.mon]
+    for sec, kind, arg in sorted(events, key=lambda e: e[0]):
+        read_until(b"\x00never", max(0, sec - (time.time() - t0)))
+        if kind == "mon":
+            monitor(arg)
+            print(f"\n*** {sec:.0f}s monitor: {arg}")
+            continue
+        name = f"{a.out}/shot-{int(sec)}s"
+        monitor(f"screendump {os.path.abspath(name)}.ppm")
+        subprocess.run(["sips", "-s", "format", "png", f"{name}.ppm", "--out", f"{name}.png"], capture_output=True)
+        print(f"\n*** screenshot {name}.png")
     monitor(f"screendump {os.path.abspath(a.out)}/screen.ppm")
     subprocess.run(["sips", "-s", "format", "png", f"{a.out}/screen.ppm", "--out", f"{a.out}/screen.png"],
                    capture_output=True)

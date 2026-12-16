@@ -1,0 +1,22 @@
+[package]
+name = "snowdrive"
+version = "0.1.0"
+edition = "2024"
+description = "Headless Snow (snow_core) runner driven by text commands on a FIFO - Quill's 68000 + MacTCP test rig"
+publish = false
+
+# Snow's emulator core, at the release the rig was built and tested with
+# (2026-10-20). The toolchain pin (rust-toolchain.toml) is Snow's own.
+[dependencies]
+snow_core = { git = "https://github.com/twvd/snow", tag = "v1.5.0", features = ["ethernet_nat", "ethernet_nat_mactcp_helpers", "mmap", "savestates"] }
+anyhow = "1"
+png = "0.17"
+
+# The PC-sampling profiler (`profile start` / `profile stop`) needs a small
+# patch to snow_core (patches/snow_core-profiler.patch): the sampling hook
+# has to sit in the core's instruction loop, which nothing outside the core
+# can reach. build-profiler.sh fetches v1.5.0, applies the patch and builds
+# with this feature on; a plain `cargo build` leaves it out and answers
+# `profile` with an error.
+[features]
+profiler = []

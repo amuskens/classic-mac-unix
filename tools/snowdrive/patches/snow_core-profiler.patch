@@ -1,0 +1,358 @@
+diff -ruN orig/core/src/emulator/mod.rs new/core/src/emulator/mod.rs
+--- orig/core/src/emulator/mod.rs	2026-10-27 01:30:25
++++ new/core/src/emulator/mod.rs	2026-10-27 03:02:26
+@@ -1,4 +1,5 @@
+ pub mod comm;
++pub mod profile;
+ 
+ #[cfg(feature = "savestates")]
+ pub mod save;
+@@ -250,6 +251,8 @@
+     /// Serial bridges for SCC channels (index 0 = Channel A, index 1 = Channel B)
+     serial_bridges: [Option<SccBridge>; 2],
+     audio_provider: Option<Arc<Mutex<dyn AudioProvider>>>,
++    /// PC-sampling profiler (snowdrive); None = off
++    profiler: Option<Box<profile::Profiler>>,
+ }
+ 
+ impl Emulator {
+@@ -473,6 +476,7 @@
+             peripheral_debug: false,
+             serial_bridges: [None, None],
+             audio_provider: None,
++            profiler: None,
+         };
+         emu.status_update()?;
+ 
+@@ -522,6 +526,7 @@
+             peripheral_debug: false,
+             serial_bridges: [None, None],
+             audio_provider: None,
++            profiler: None,
+         };
+         emu.status_update()?;
+ 
+@@ -861,6 +866,46 @@
+         self.config.cpu_cycles()
+     }
+ 
++    /// Start sampling every `interval` emulated cycles (see profile.rs),
++    /// walking up to `stack_bytes` of stack per sample.
++    pub fn profile_start(&mut self, interval: Ticks, stack_bytes: u32) {
++        let now = self.config.cpu_cycles();
++        self.profiler = Some(Box::new(profile::Profiler::new(interval, stack_bytes, now)));
++    }
++
++    /// Stop sampling and hand back the samples (None if none was running).
++    pub fn profile_stop(&mut self) -> Option<Vec<profile::ProfileSample>> {
++        self.profiler.take().map(|p| p.samples)
++    }
++
++    /// A copy of guest RAM (for locating code the profile sampled).
++    pub fn ram_snapshot(&self) -> Vec<u8> {
++        self.config.ram().to_vec()
++    }
++
++    /// Is this a Mac II family machine (ROM at $40800000)?
++    pub fn profile_macii(&self) -> bool {
++        !matches!(self.config, EmulatorConfig::Compact(_))
++    }
++
++    #[inline(always)]
++    fn profile_check(&mut self) {
++        let now = self.config.cpu_cycles();
++        let p = self.profiler.as_mut().unwrap();
++        if now < p.next {
++            return;
++        }
++        let j = p.jitter();
++        p.next = now + j;
++        let regs = self.config.cpu_regs();
++        let (pc, sr, sp, a6) = (regs.pc, regs.sr.0, regs.read_a::<u32>(7), regs.a[6]);
++        let p = self.profiler.take().unwrap();
++        let sample = profile::take_sample(&mut self.config, &p, now, pc, sr, sp, a6);
++        let mut p = p;
++        p.samples.push(sample);
++        self.profiler = Some(p);
++    }
++
+     #[allow(clippy::significant_drop_tightening)]
+     pub fn attach_cdrom(&mut self, id: usize) {
+         let mut audio_provider = self.audio_provider.as_deref().map(|ap| ap.lock().unwrap());
+@@ -1414,6 +1459,9 @@
+                     break;
+                 }
+                 self.try_step();
++                if self.profiler.is_some() {
++                    self.profile_check();
++                }
+ 
+                 // Demand-driven LocalTalk polling: poll immediately when Mac re-enables RX
+                 // Only poll if RX is enabled and no character is available (ready for new packet)
+@@ -1475,5 +1523,17 @@
+         }
+ 
+         Ok(ticks)
++    }
++}
++
++impl profile::ProfileMem for EmulatorConfig {
++    fn ram(&self) -> &[u8] {
++        EmulatorConfig::ram(self)
++    }
++    fn rom_byte(&mut self, addr: Address) -> Option<u8> {
++        self.bus_inspect_read(addr)
++    }
++    fn macii(&self) -> bool {
++        !matches!(self, EmulatorConfig::Compact(_))
+     }
+ }
+diff -ruN orig/core/src/emulator/profile.rs new/core/src/emulator/profile.rs
+--- orig/core/src/emulator/profile.rs	1970-01-01 01:00:00
++++ new/core/src/emulator/profile.rs	2026-10-27 03:30:19
+@@ -0,0 +1,245 @@
++//! PC-sampling profiler (added for snowdrive, retro-writer's headless rig).
++//!
++//! Every `interval` emulated CPU cycles (jittered, so a loop whose period
++//! divides the interval cannot alias with it) the runner records the PC,
++//! SR, SP and a walk up the stack for things that look like live call
++//! frames:
++//!
++//! - `Call`: a longword whose preceding instruction is a JSR/BSR - a
++//!   return address, which is what gives inclusive (caller) time without
++//!   needing frame pointers.
++//! - `Trap`: a longword whose preceding word is an A-line trap - the
++//!   return address the Toolbox trap dispatcher pushes, so the trap word
++//!   says WHICH Toolbox call the time is inside.
++//! - `OsTrap`: a longword pointing AT an A-line word, directly above an SR
++//!   with the supervisor bit set - the exception frame an OS trap ($A0xx)
++//!   leaves on the stack while the dispatcher runs it.
++//!
++//! The walk is a heuristic (a stale local can look like a return
++//! address); the report treats it as such. Off by default: the step loop
++//! pays one `Option` check per instruction while no profile is running.
++
++use crate::bus::Address;
++use crate::tickable::Ticks;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FrameKind {
++    Call,
++    Trap,
++    OsTrap,
++    /// A link of the A6 frame-pointer chain: `addr` is the return address
++    /// stored at A6+4, `offset` where that A6 points. Exact, where the
++    /// stack scan is a guess - but only functions that LINK appear.
++    A6,
++}
++
++#[derive(Clone, Debug)]
++pub struct ProfileFrame {
++    pub kind: FrameKind,
++    /// Stack offset from SP the longword was found at
++    pub offset: u16,
++    /// The (canonicalised) address found
++    pub addr: Address,
++    /// The trap word for Trap/OsTrap frames
++    pub trap: u16,
++}
++
++#[derive(Clone, Debug)]
++pub struct ProfileSample {
++    pub cycles: Ticks,
++    pub pc: Address,
++    pub sr: u16,
++    pub sp: Address,
++    pub a6: Address,
++    pub frames: Vec<ProfileFrame>,
++}
++
++pub struct Profiler {
++    pub interval: Ticks,
++    pub next: Ticks,
++    pub stack_bytes: u32,
++    pub max_frames: usize,
++    pub rng: u64,
++    pub samples: Vec<ProfileSample>,
++}
++
++impl Profiler {
++    pub fn new(interval: Ticks, stack_bytes: u32, now: Ticks) -> Self {
++        let mut p = Self {
++            interval: interval.max(100),
++            next: 0,
++            stack_bytes,
++            max_frames: 128,
++            rng: 0x9E37_79B9_7F4A_7C15 ^ now,
++            samples: Vec::with_capacity(1 << 16),
++        };
++        p.next = now + p.jitter();
++        p
++    }
++
++    /// Uniform in [interval/2, interval*3/2): the mean stays `interval`.
++    pub fn jitter(&mut self) -> Ticks {
++        self.rng ^= self.rng << 13;
++        self.rng ^= self.rng >> 7;
++        self.rng ^= self.rng << 17;
++        self.interval / 2 + self.rng % self.interval
++    }
++}
++
++/// Memory as the profiler sees it: RAM directly, ROM through the bus's
++/// side-effect-free inspect read.
++pub trait ProfileMem {
++    fn ram(&self) -> &[u8];
++    fn rom_byte(&mut self, addr: Address) -> Option<u8>;
++    /// Mac II family (ROM at $40800000, 24-bit alias at $800000) or compact
++    fn macii(&self) -> bool;
++}
++
++/// Canonical form of a code/stack address: in 24-bit mode the top byte of
++/// a stacked PC can carry a master pointer's flag bits (the code was
++/// reached through a locked handle), so it is masked off, except for the
++/// Mac II ROM's own 32-bit address.
++pub fn canon(macii: bool, addr: Address) -> Address {
++    if macii && addr & 0xF000_0000 == 0x4000_0000 {
++        return 0x4080_0000 | (addr & 0x000F_FFFF);
++    }
++    let a = addr & 0x00FF_FFFF;
++    if macii && (0x80_0000..0x90_0000).contains(&a) {
++        return 0x4080_0000 | (a & 0x000F_FFFF);
++    }
++    a
++}
++
++fn word<M: ProfileMem>(m: &mut M, addr: Address) -> Option<u16> {
++    let ram = m.ram();
++    let a = addr as usize;
++    if a + 1 < ram.len() {
++        return Some(u16::from_be_bytes([ram[a], ram[a + 1]]));
++    }
++    let rom = if m.macii() {
++        (0x4000_0000..0x5000_0000).contains(&addr)
++    } else {
++        (0x40_0000..0x50_0000).contains(&addr)
++    };
++    if !rom {
++        return None;
++    }
++    Some(u16::from_be_bytes([m.rom_byte(addr)?, m.rom_byte(addr + 1)?]))
++}
++
++fn ram_long(ram: &[u8], addr: Address) -> Option<u32> {
++    let a = addr as usize;
++    (a + 3 < ram.len()).then(|| u32::from_be_bytes([ram[a], ram[a + 1], ram[a + 2], ram[a + 3]]))
++}
++
++/// Does the instruction ending at `ret` look like a subroutine call?
++fn is_call_before<M: ProfileMem>(m: &mut M, ret: Address) -> bool {
++    if ret < 6 {
++        return false;
++    }
++    if let Some(w) = word(m, ret - 2) {
++        // JSR (An)
++        if (0x4E90..=0x4E97).contains(&w) {
++            return true;
++        }
++        // BSR.S (displacement byte not 00/FF, which mean .W/.L)
++        if w & 0xFF00 == 0x6100 && w & 0xFF != 0 && w & 0xFF != 0xFF {
++            return true;
++        }
++    }
++    if let Some(w) = word(m, ret - 4) {
++        // BSR.W, JSR d16(An), JSR (d8,An,Xn), JSR abs.w, JSR d16(PC), JSR (d8,PC,Xn)
++        if w == 0x6100 || (0x4EA8..=0x4EBB).contains(&w) && w != 0x4EB9 {
++            return true;
++        }
++    }
++    if let Some(w) = word(m, ret - 6) {
++        // JSR abs.l, BSR.L (68020+)
++        if w == 0x4EB9 || w == 0x61FF {
++            return true;
++        }
++    }
++    false
++}
++
++/// Take one sample. `stack_base` bounds the walk (CurStackBase, $908).
++pub fn take_sample<M: ProfileMem>(
++    m: &mut M,
++    p: &Profiler,
++    cycles: Ticks,
++    pc: Address,
++    sr: u16,
++    sp: Address,
++    a6: Address,
++) -> ProfileSample {
++    let macii = m.macii();
++    let mut frames = Vec::new();
++    let stack_base = ram_long(m.ram(), 0x908).map(|b| b & 0x00FF_FFFF).unwrap_or(0);
++    let sp_c = sp & 0x00FF_FFFF;
++    let mut end = sp_c.saturating_add(p.stack_bytes);
++    if stack_base > sp_c && stack_base < end {
++        end = stack_base;
++    }
++    let mut at = sp_c;
++    while at + 4 <= end && frames.len() < p.max_frames {
++        let Some(raw) = ram_long(m.ram(), at) else { break };
++        let v = canon(macii, raw);
++        // A pointer into the stack itself (a saved A6, CurStackBase) is
++        // data, whatever the bytes in front of it look like.
++        let in_stack = v >= sp_c && v <= end.max(stack_base) + 16;
++        if v & 1 == 0 && v >= 0x100 && !in_stack {
++            let off = (at - sp_c) as u16;
++            // A call whose LAST word is an extension word (JSR d16(An),
++            // JSR d16(PC), BSR.W, JSR abs.l): that word can look like an
++            // A-line trap - JSR -$54FE(A5) ends in $AB02 - so these forms
++            // are recognised before the trap test.
++            let w4 = word(m, v.wrapping_sub(4));
++            let w6 = word(m, v.wrapping_sub(6));
++            if matches!(w4, Some(0x6100 | 0x4EA8..=0x4EAF | 0x4EBA)) || matches!(w6, Some(0x4EB9 | 0x61FF)) {
++                frames.push(ProfileFrame { kind: FrameKind::Call, offset: off, addr: v, trap: 0 });
++                at += 2;
++                continue;
++            }
++            // A toolbox trap's return address: the word before it is the trap
++            if let Some(w) = word(m, v - 2) {
++                if w & 0xF000 == 0xA000 && w & 0x0800 != 0 {
++                    frames.push(ProfileFrame { kind: FrameKind::Trap, offset: off, addr: v, trap: w });
++                    at += 2;
++                    continue;
++                }
++            }
++            // An OS trap's exception frame: SR (supervisor) then the PC of the trap word
++            if at >= sp_c + 2 {
++                if let (Some(w), Some(srw)) = (word(m, v), ram_long(m.ram(), at - 2).map(|l| (l >> 16) as u16)) {
++                    if w & 0xF800 == 0xA000 && srw & 0x2000 != 0 && srw & 0x5800 == 0 {
++                        frames.push(ProfileFrame { kind: FrameKind::OsTrap, offset: off, addr: v, trap: w });
++                        at += 2;
++                        continue;
++                    }
++                }
++            }
++            if is_call_before(m, v) {
++                frames.push(ProfileFrame { kind: FrameKind::Call, offset: off, addr: v, trap: 0 });
++            }
++        }
++        at += 2;
++    }
++    // The A6 chain, innermost first: each LINK frame holds the caller's
++    // A6 at (A6) and the return address at 4(A6). It also says where
++    // each linking function's LOCALS are, which is where the scan's stale
++    // return addresses live (main alone keeps 2 KB of them).
++    let mut link = a6 & 0x00FF_FFFF;
++    let limit = end.max(stack_base);
++    let mut n = 0;
++    while n < 32 && link >= sp_c && link + 8 <= limit {
++        let (Some(saved), Some(ret)) = (ram_long(m.ram(), link), ram_long(m.ram(), link + 4)) else { break };
++        frames.push(ProfileFrame { kind: FrameKind::A6, offset: (link - sp_c).min(0xFFFF) as u16, addr: canon(macii, ret), trap: 0 });
++        let next = saved & 0x00FF_FFFF;
++        if next <= link {
++            break;
++        }
++        link = next;
++        n += 1;
++    }
++    ProfileSample { cycles, pc: canon(macii, pc), sr, sp, a6, frames }
++}

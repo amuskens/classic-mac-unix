@@ -73,8 +73,21 @@ make -s CONFIG_PREFIX="$ROOT" install >/dev/null
 mkdir -p "$OUT/rootfs-extra/usr/bin"
 for c in "$SRC"/macbox/*.c; do
     [ -e "$c" ] || continue
+    # macbox.c is the from-scratch design skeleton; /usr/bin/macbox is the
+    # Basilisk-based build below.
+    [ "$(basename "$c")" = macbox.c ] && continue
     m68k-linux-gnu-gcc -m68030 -Os -static -Wall -fno-delete-null-pointer-checks -Wno-array-bounds -o "$OUT/rootfs-extra/usr/bin/$(basename "$c" .c)" "$c"
 done
+
+# macbox (Basilisk II core, native 68k): built in the volume, binary into rootfs
+if [ "${SKIP_MACBOX:-0}" != 1 ]; then
+    make -C "$SRC/macbox/basilisk" OBJ="$WORK/macbox-obj" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
+fi
+# Mac ROM (not in git): images/quadra.rom -> /etc/macbox/ROM
+if [ -f "$SRC/images/quadra.rom" ]; then
+    mkdir -p "$OUT/rootfs-extra/etc/macbox"
+    cp "$SRC/images/quadra.rom" "$OUT/rootfs-extra/etc/macbox/ROM"
+fi
 
 # --------------------------------------------------------------- rootfs
 mkdir -p "$ROOT"/{dev,proc,sys,tmp,run,root,mnt,var/log,etc}

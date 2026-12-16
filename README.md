@@ -10,6 +10,18 @@ provides memory protection between boxes, restart on crash, real networking
 Quadra 800 (QEMU `q800`). Snow emulates the SE/30 and IIcx with a PMMU, for
 testing at the minimum spec.
 
+## Test hardware
+
+| machine | CPU / FPU | RAM max | video | network | soft power | emulator stand-in | what it tests |
+|---|---|---|---|---|---|---|---|
+| Quadra 610 | 68040 25 MHz (check: LC040 = no FPU) | 68 MB | DAFB onboard | SONIC onboard (AAUI) | check | QEMU `q800` (same DAFB/SONIC/ESP family) | primary dev box |
+| IIcx | 68030 16 MHz + 68882 | 128 MB | NuBus card | NuBus card or BlueSCSI DaynaPORT | yes (ADB power key) | Snow `MacIIcx` | minimum-spec 030, NuBus, 5380 SCSI, 32-bit-dirty ROM |
+| LC II | 68030 16 MHz, **no FPU**, 16-bit bus | **10 MB** | V8 onboard | LC PDS card or BlueSCSI DaynaPORT | no (rocker) | MAME `maclc2` | memory floor, FPU emulation, Egret ADB |
+
+Real-hardware loop: serial console (SCC, `console=ttyS0`) to the dev Mac, then
+SSH and `kexec` once networking works. Power control: ADB pin 2 to ground is the
+power key (IIcx, maybe Q610); a smart plug for the LC II.
+
 ## Layout
 
 | path | what |
