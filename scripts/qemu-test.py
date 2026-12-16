@@ -16,7 +16,7 @@ ap.add_argument("-c", "--cmd", action="append")
 ap.add_argument("--timeout", type=float, default=240)
 ap.add_argument("--out", default="out/test")
 ap.add_argument("--kernel", default="out/vmlinux")
-ap.add_argument("--initrd", default="out/initramfs.cpio.gz")
+ap.add_argument("--initrd", default="out/initramfs.cpio.gz", help="'none': boot without one (root= on --disk)")
 ap.add_argument("--append", default="", help="extra kernel command line")
 ap.add_argument("--disk", help="SCSI disk image (attached through a qcow2 overlay, never modified)")
 ap.add_argument("--shots", default="", help="comma list of seconds after the prompt at which to take screenshots")
@@ -42,7 +42,7 @@ if a.disk:
     disk_args = ["-drive", f"file={ovl},format=qcow2,if=none,id=macdisk", "-device", "scsi-hd,drive=macdisk,scsi-id=0"]
 qemu = subprocess.Popen(
     ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram),
-     "-kernel", a.kernel, "-initrd", a.initrd,
+     "-kernel", a.kernel] + ([] if a.initrd == "none" else ["-initrd", a.initrd]) + [
      "-append", ("console=tty0 console=ttyS0 " + a.append).strip(),
      "-display", "none", "-serial", "stdio", "-g", "800x600x8",
      "-monitor", f"unix:{mon},server,nowait",

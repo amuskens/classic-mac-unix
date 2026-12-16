@@ -101,3 +101,18 @@ macbox uses the kernel's A-line/SR fast path when the kernel has it
 fine, but watch for it: `mbwatch 600 10` on the serial console prints Mac Ticks
 every 10 s and samples macbox if they stop. `nomacpers` on the kernel command
 line (or `MACBOX_PERSONALITY=0`) goes back to the SIGILL path.
+
+## QEMU q800: SCSI reads over 128 KiB stall (root on disk)
+
+On QEMU 11.1.2 q800 a READ larger than 128 KiB (QEMU's scsi-disk buffer)
+stalls in the ESP pseudo-DMA; Linux aborts and resets the bus every 30 s.
+It shows up as soon as the root filesystem is on the SCSI disk (page-cache
+readahead makes requests of up to 4 MB). Workaround in rootfs/init:
+`max_sectors_kb` = 128 for every sd disk. Details in docs/disk-boot.md.
+
+## QEMU q800: Linux sometimes freezes in hrtimer / VIA1 clock code
+
+Seen in 3 of 6 real-ROM boots of an already-used disk (docs/disk-boot.md):
+no serial echo, CPU at IPL 7 in `__hrtimer_run_queues` / `ktime_get` /
+`mac_read_clk` for minutes. Probably the same VIA1 clocksource glitch that
+made CLOCK_MONOTONIC jump ~5480 s for the macbox tick thread. Not root-caused.

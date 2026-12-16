@@ -36,8 +36,21 @@ SHARE=$(awk '$1 == "extfs" { print $2; exit }' /etc/macbox/prefs)
 # "nomacpers" on the kernel command line forces the old SIGILL trap path
 # (same as MACBOX_PERSONALITY=0; see docs/kernel-personality.md).
 grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
+# Small machines (LC II, 10 MB): every thread reserves RLIMIT_STACK (8 MB) of
+# address space, which a 10 MB machine refuses ("tick thread: Cannot allocate
+# memory"), and the Mac RAM from the prefs must fit: use at most half of
+# Linux's RAM, but no less than 4 MB (System 7.5's minimum).
+ulimit -s 512
+mem=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)
+ram=$(awk '$1 == "ramsize" { print ($2 > 1000 ? int($2 / 1048576) : $2); exit }' /etc/macbox/prefs)
+ramarg=
+if [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
+    ram=$((mem / 2)); [ "$ram" -lt 4 ] && ram=4
+    ramarg="--ramsize $ram"
+    echo "macbox: ${mem} MB RAM, Mac gets $ram MB"
+fi
 (
     cd /root
-    HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1
+    HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs $ramarg > /var/log/macbox.log 2>&1
     echo "macbox exited with status $? (log: /var/log/macbox.log)" > /dev/console
 ) &

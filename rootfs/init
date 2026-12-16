@@ -1,8 +1,13 @@
 #!/bin/sh
-# PID 1 for the initramfs.
+# PID 1, for the initramfs and for a root filesystem on disk (init=/init).
 mount -t devtmpfs dev /dev 2>/dev/null
 mount -t proc proc /proc
 mount -t sysfs sys /sys
+# QEMU 11 q800: a SCSI read over 128 KiB (QEMU's scsi-disk buffer size) stalls
+# in the ESP's pseudo-DMA and the disk resets. With the root on disk the page
+# cache reads ahead in up to 4 MB requests, so cap requests at 128 KiB (no
+# measurable cost on real hardware: the ESP moves at most 64 KiB per DMA).
+for q in /sys/block/sd*/queue/max_sectors_kb; do [ -w "$q" ] && echo 128 > "$q"; done
 mount -t tmpfs tmp /tmp
 mount -t tmpfs run /run
 exec /sbin/init
