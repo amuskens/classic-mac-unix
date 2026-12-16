@@ -189,11 +189,15 @@ void TriggerNMI(void) {}
  *  Quit
  */
 
+static void tick_kick(void);
+
 void QuitEmulator(void)
 {
 	if (tick_thread_active) {
 		tick_thread_cancel = true;
+		tick_kick();		// it may be in a long sleep
 		pthread_join(tick_thread, NULL);
+		tick_thread_active = false;
 	}
 	ExitAll();
 	PrefsExit();
@@ -208,65 +212,131 @@ void QuitEmulator(void)
 // Tick thread heartbeat and current step, for the SIGUSR2 sampler
 static volatile uint32 tick_heartbeat;
 static volatile int tick_step;
-// Clock reads that jumped implausibly (seen under QEMU: one CLOCK_MONOTONIC
-// read ~5480 s = 2^32 VIA cycles ahead, which parked this thread for 90 min)
+// Clock reads that jumped implausibly. The kernel's VIA clocksource used to
+// step back now and then, which the timekeeping core turns into a read
+// 2^32 VIA cycles = 5482.7 s ahead (patches/kernel/0002); a sleep armed
+// from such a read parked this thread for 91 minutes and the Mac's Ticks
+// stopped. The kernel is fixed; this thread still never trusts one read:
+// no single sleep is longer than TICK_MAX_SLEEP_NS, a deadline more than
+// two periods away is dropped, and the watchdog below interrupts a sleep
+// that overstays anyway.
 static volatile uint32 tick_glitches;
-static volatile int32 tick_glitch_sec;	// last bogus read minus a fresh one
+static volatile int32 tick_glitch_sec;	// size of the last implausible step
+static volatile uint32 tick_kicks;	// watchdog interruptions
+#define TICK_PERIOD_NS 16625000LL	// 60.15 Hz
+#define TICK_MAX_SLEEP_NS 20000000LL
+#define TICK_WATCHDOG_NS 500000000LL
+#define SIG_TICK_KICK SIGURG		// unblocked in the tick thread, no-op handler
+
+static inline int64 ts_ns(const struct timespec &t) { return (int64)t.tv_sec * 1000000000LL + t.tv_nsec; }
+static inline int64 mono_ns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return ts_ns(t);
+}
+
+static void tick_kick_handler(int sig) {}	// only there to interrupt the sleep
+
+static void tick_kick(void)
+{
+	if (tick_thread_active)
+		pthread_kill(tick_thread, SIG_TICK_KICK);
+}
+
+// Called from the input thread about every 100 ms (video_fbdev.cpp): if
+// the tick thread's heartbeat has not moved for TICK_WATCHDOG_NS, interrupt
+// its sleep. Its loop then recomputes the deadline from a fresh read.
+void macbox_tick_watchdog(void)
+{
+	static uint32 last_hb;
+	static int64 last_change;
+	int64 now = mono_ns();
+	uint32 hb = tick_heartbeat;
+	if (hb != last_hb || last_change == 0 || now < last_change) {
+		last_hb = hb;
+		last_change = now;
+		return;
+	}
+	if (now - last_change > TICK_WATCHDOG_NS && tick_thread_active && !tick_thread_cancel) {
+		tick_kicks++;
+		tick_kick();
+		last_change = now;	// at most one kick per period
+	}
+}
+
+uint32 macbox_tick_count(void) { return tick_heartbeat; }
 
 static void *tick_func(void *arg)
 {
-	// Never take the virtual-interrupt or sampler signals on this thread
+	// Never take the virtual-interrupt or sampler signals on this thread;
+	// the watchdog's kick signal must get through.
 	sigset_t set;
 	sigemptyset(&set);
 	sigaddset(&set, SIG_IRQ);
 	sigaddset(&set, SIGUSR2);
 	pthread_sigmask(SIG_BLOCK, &set, NULL);
+	sigemptyset(&set);
+	sigaddset(&set, SIG_TICK_KICK);
+	pthread_sigmask(SIG_UNBLOCK, &set, NULL);
 
 	// Mac clock: read the local time once here, then advance it with the
 	// monotonic clock, so this thread never calls localtime() (which would
-	// contend with the Mac thread for glibc's timezone lock).
+	// contend with the Mac thread for glibc's timezone lock). Only reads
+	// that passed the far-behind check below advance it.
 	uint32 mac_time_base = TimerDateTime();
-	struct timespec base, next;
-	clock_gettime(CLOCK_MONOTONIC, &base);
-	next = base;
+	int64 base = mono_ns(), next = base, good = base;
 	int tick_counter = 0, second_counter = 0;
 	while (!tick_thread_cancel) {
 		tick_heartbeat++;
-		// 60.15 Hz: 16625 us
-		next.tv_nsec += 16625000;
-		if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
-		// Never sleep towards a deadline far beyond the current time: a single
-		// bad clock read must not stop the Mac's clock.
-		struct timespec now;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (next.tv_sec > now.tv_sec + 1) {
-			tick_glitches++;
-			tick_glitch_sec = (int32)(next.tv_sec - now.tv_sec);
-			next = now;
-		}
+		next += TICK_PERIOD_NS;
 		tick_step = 1;
-		while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) ;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (now.tv_sec > next.tv_sec + 1) {
+		// Sleep until next, in relative steps of at most TICK_MAX_SLEEP_NS,
+		// re-reading the clock after every step (and after EINTR, e.g. a
+		// watchdog kick). A deadline more than two periods ahead cannot be
+		// right (the last read or this one is bogus): restart the schedule.
+		for (;;) {
+			int64 now = mono_ns();
+			int64 rem = next - now;
+			if (rem <= 0)
+				break;
+			if (rem > 2 * TICK_PERIOD_NS) {
+				tick_glitches++;
+				tick_glitch_sec = (int32)(rem / 1000000000LL);
+				next = now + TICK_PERIOD_NS;
+				rem = TICK_PERIOD_NS;
+			}
+			if (rem > TICK_MAX_SLEEP_NS)
+				rem = TICK_MAX_SLEEP_NS;
+			struct timespec rel = { (time_t)(rem / 1000000000LL), (long)(rem % 1000000000LL) };
+			clock_nanosleep(CLOCK_MONOTONIC, 0, &rel, NULL);
+			if (tick_thread_cancel)
+				break;
+		}
+		int64 now = mono_ns();
+		if (now - next > 1000000000LL) {
 			// Far behind: either the host really stalled (resync) or this read
 			// is bogus. Read again; only a confirmed stall moves the schedule.
-			struct timespec chk;
-			clock_gettime(CLOCK_MONOTONIC, &chk);
-			if (chk.tv_sec > next.tv_sec + 1 && chk.tv_sec <= now.tv_sec + 1)
+			int64 chk = mono_ns();
+			if (chk - next > 1000000000LL && chk - now <= 1000000000LL && chk >= now)
 				next = now = chk;
 			else {
 				tick_glitches++;
-				tick_glitch_sec = (int32)(now.tv_sec - chk.tv_sec);
+				tick_glitch_sec = (int32)((now - chk) / 1000000000LL);
 				now = chk;
+				if (now < next || now - next > 1000000000LL)
+					next = now;
 			}
 		}
+		if (now > good)
+			good = now;		// checked above: advances the Mac clock
 		if (tick_inhibit)
 			continue;
 
 		tick_step = 2;
 		if (++tick_counter > 60) {
 			tick_counter = 0;
-			WriteMacInt32(0x20c, mac_time_base + (uint32)(now.tv_sec - base.tv_sec));	// Time
+			WriteMacInt32(0x20c, mac_time_base + (uint32)((good - base) / 1000000000LL));	// Time
 			SetInterruptFlag(INTFLAG_1HZ);
 			TriggerInterrupt();
 			if (++second_counter >= 60) {
@@ -725,10 +795,10 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	uint32 pc = g[R_PC];
 	int n = snprintf(buf, sizeof buf,
 		"macbox: sample pc %08x (%s) sr %04x emulsr %04x a7 %08x ticks %u\n"
-		"  traps total: atrap %u emulop %u priv %u irq %u  tick thread: heartbeat %u step %d glitches %u (last %d s) intflags %x",
+		"  traps total: atrap %u emulop %u priv %u irq %u  tick thread: heartbeat %u step %d glitches %u (last %d s) kicks %u intflags %x",
 		(unsigned)pc, pc >= 0x80000000 ? "host" : "Mac", (unsigned)g[R_PS], EmulatedSR,
 		(unsigned)g[R_A7], (unsigned)ReadMacInt32(0x16a),
-		stat_atrap, stat_emulop, stat_priv, stat_irq, tick_heartbeat, tick_step, tick_glitches, tick_glitch_sec, InterruptFlags);
+		stat_atrap, stat_emulop, stat_priv, stat_irq, tick_heartbeat, tick_step, tick_glitches, tick_glitch_sec, tick_kicks, InterruptFlags);
 	write(2, buf, n);
 	if (dt > 0) {
 		n = snprintf(buf, sizeof buf, "   per second: atrap %.0f emulop %.0f priv %.0f irq %.0f",
@@ -1007,9 +1077,23 @@ int main(int argc, char **argv)
 		}
 	}
 
-	// 60Hz tick
-	tick_thread_active = pthread_create(&tick_thread, NULL, tick_func, NULL) == 0;
-	if (!tick_thread_active) { perror("macbox: tick thread"); return 1; }
+	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,
+	// 8 MB of address space, too much on a 10 MB machine). Its sleep can be
+	// interrupted by the watchdog (macbox_tick_watchdog) with SIG_TICK_KICK.
+	{
+		struct sigaction ka;
+		memset(&ka, 0, sizeof ka);
+		ka.sa_handler = tick_kick_handler;
+		ka.sa_flags = SA_ONSTACK;		// no SA_RESTART: the sleep returns EINTR
+		sigaction(SIG_TICK_KICK, &ka, NULL);
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, 128 * 1024);
+		int err = pthread_create(&tick_thread, &attr, tick_func, NULL);
+		pthread_attr_destroy(&attr);
+		tick_thread_active = err == 0;
+		if (!tick_thread_active) { fprintf(stderr, "macbox: tick thread: %s\n", strerror(err)); return 1; }
+	}
 
 	printf("macbox: jumping into ROM at 0x%08x\n", (unsigned)(ROMBaseMac + 0x2a));
 	FlushCodeCache(NULL, 0);

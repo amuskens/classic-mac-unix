@@ -96,11 +96,48 @@ in the build image (ROM offset = Mac address - 0x02000000 with 32 MB RAM).
 ## Kernel Mac personality (fast trap path)
 
 macbox uses the kernel's A-line/SR fast path when the kernel has it
-(docs/kernel-personality.md). Two boots with an intermediate build stalled
-(Ticks stopped advancing); the suspected cause was fixed, and 7 later boots were
-fine, but watch for it: `mbwatch 600 10` on the serial console prints Mac Ticks
-every 10 s and samples macbox if they stop. `nomacpers` on the kernel command
-line (or `MACBOX_PERSONALITY=0`) goes back to the SIGILL path.
+(docs/kernel-personality.md). `nomacpers` on the kernel command line (or
+`MACBOX_PERSONALITY=0`) goes back to the SIGILL path. `mbwatch 600 10` on the
+serial console prints Mac Ticks every 10 s and samples macbox if they stop.
+
+## Fixed: Mac Ticks stall ("glitches 1 (last 5483 s)")
+
+Symptom: the desktop stays drawn but the Mac's Ticks stop; the SIGUSR2
+sample shows the tick thread's heartbeat frozen at `step 1` (in its sleep)
+with `glitches 1 (last 5483 s)`, irq/s 0 and InterruptFlags 0, while A-line
+counters keep rising. Seen on both trap paths; it was first blamed on the
+fast path's interrupt injection, which was wrong.
+
+Cause: the kernel's VIA1 clocksource (`mac_read_clk`, arch/m68k/mac/via.c)
+can step back by up to one timer period (10 ms) when the timer interrupt is
+held off for more than a period: two counter wraps collapse into one
+interrupt flag and one `clk_total` increment, and a read between the wraps
+and the late handler has already counted the period that the handler does
+not add again. QEMU makes this likely under host load (its 6522 sets the
+flag on a register read without raising the interrupt); on real hardware it
+takes a >10 ms interrupts-off section. The timekeeping core only notices
+negative clock motion when the delta exceeds the clocksource's `max_cycles`
+(`timekeeping_cycles_to_ns`), but `clocks_calc_max_nsecs()` caps
+`max_cycles` at the mask, and for this 32-bit 783360 Hz clock
+`max_cycles == mask`. A read slightly behind `cycle_last` therefore becomes
+a delta of almost 2^32 cycles: CLOCK_MONOTONIC 2^32 / 783360 = 5482.7 s in
+the future for that reader. A sleep armed from such a read parks for 91
+minutes. The same bogus reads inside the kernel's hrtimer code are the
+likely cause of the "Linux freezes in hrtimer / VIA1 clock code" entry
+below.
+
+Fix: patches/kernel/0002 makes `mac_read_clk` monotonic (it returns the
+last value instead of going backwards; the clock then holds still for at
+most one period). macbox's tick thread no longer trusts a single read: it
+sleeps in relative steps of at most 20 ms, re-reads the clock after every
+step and after EINTR, drops a deadline more than two periods away, and the
+input thread kicks it (SIGURG, no-op handler) if its heartbeat has not moved
+for 500 ms. The sampler shows `kicks N`. Results: docs/integration-round2.md.
+
+The generic weakness stays in the kernel: any clocksource whose
+`max_cycles` equals its mask turns a small backwards step into a huge
+forward jump. Upstream relies on clocksources being monotonic, which this
+one was not.
 
 ## QEMU q800: SCSI reads over 128 KiB stall (root on disk)
 

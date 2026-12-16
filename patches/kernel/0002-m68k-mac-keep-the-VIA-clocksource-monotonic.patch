@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 17 Dec 2026 00:26:48 +0100
+Subject: [PATCH] m68k: mac: keep the VIA clocksource monotonic
+
+mac_read_clk() infers a pending counter wrap from the timer 1 interrupt
+flag.  When the timer interrupt is held off for more than one period
+(long IRQ-off sections on real hardware; routinely under QEMU when the
+host is loaded), two wraps collapse into one flag and one clk_total
+increment, and a read taken between the wraps and the late handler has
+already counted a period the handler does not add again: the clock
+steps back by up to one period (7833 cycles, 10 ms).
+
+The timekeeping core only notices negative clock motion when the delta
+exceeds the clocksource's max_cycles, and clocks_calc_max_nsecs() caps
+max_cycles at the mask.  For this 32-bit 783360 Hz clocksource
+max_cycles == mask, so a read slightly behind cycle_last is taken as a
+delta of almost 2^32 cycles, i.e. +5482.7 s, for that reader.  Seen in
+macbox as its 60 Hz thread parked in clock_nanosleep() for 91 minutes
+(the Mac's Ticks stop) and as hrtimers being programmed 5483 s out.
+
+Return the last value instead of going backwards.  The clock then holds
+still for at most one period until it has caught up.  local_irq_save()
+already serialises the read on these uniprocessor machines.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/m68k/mac/via.c | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/arch/m68k/mac/via.c b/arch/m68k/mac/via.c
+index 9cb813e..bbc87c6 100644
+--- a/arch/m68k/mac/via.c
++++ b/arch/m68k/mac/via.c
+@@ -581,7 +581,7 @@ static struct clocksource mac_clk = {
+ 	.flags  = CLOCK_SOURCE_IS_CONTINUOUS,
+ };
+ 
+-static u32 clk_total, clk_offset;
++static u32 clk_total, clk_offset, clk_last;
+ 
+ static irqreturn_t via_timer_handler(int irq, void *dev_id)
+ {
+@@ -648,6 +648,25 @@ static u64 mac_read_clk(struct clocksource *cs)
+ 	count = count_high << 8;
+ 	ticks = VIA_TIMER_CYCLES - count;
+ 	ticks += clk_offset + clk_total;
++
++	/*
++	 * Never return less than the last value returned.  If the timer
++	 * interrupt is held off for more than one period (long IRQ-off
++	 * sections; QEMU under host load), two counter wraps collapse into
++	 * one interrupt flag and one clk_total increment, and the inference
++	 * above counts a period that the late handler does not add again:
++	 * the clock steps back by up to VIA_TIMER_CYCLES.  The timekeeping
++	 * core only detects negative motion when the delta exceeds
++	 * max_cycles, and for this 32-bit, 783360 Hz clocksource max_cycles
++	 * is the mask, so a read slightly behind cycle_last becomes a delta
++	 * of almost 2^32 cycles: CLOCK_MONOTONIC 5482.7 s in the future for
++	 * that reader, and any timer armed from it fires 91 minutes late.
++	 * Holding the clock still until it catches up costs at most one
++	 * period.  local_irq_save() serialises this on these UP machines.
++	 */
++	if ((s32)(ticks - clk_last) < 0)
++		ticks = clk_last;
++	clk_last = ticks;
+ 	local_irq_restore(flags);
+ 
+ 	return ticks;
+-- 
+2.56.1
+

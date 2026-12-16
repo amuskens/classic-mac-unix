@@ -506,18 +506,18 @@ normal rate is far lower, but section 6 items 1-2 matter at the minimum spec.
 
 ## 11. Known problems and gaps
 
-- **Two stalled boots with an intermediate macbox build** (`out/tl-fast4`:
-  TrapLoad stuck in its 5-second `Delay`; `out/s1-fast-1`: stuck at "Starting
-  up..." for 10 minutes). Both had the SIGUSR1 handler keyed on the PC being in
-  Mac RAM/ROM, which drops interrupts that arrive in `EmulOpTrampoline` or in
-  `macbox_trigger_irq` and leaves them to the next A-line/IPL drop. A loop of
-  EMUL_OPs and Ticks polling without A-line traps could then starve. That is the
-  suspected cause, not a proven one: the hangs were not reproduced on purpose.
-  With the A7-based rule (the old behaviour for EMUL_OP code), all 7 macbox
-  boots with the fast path reached the desktop and finished their workload
-  (`out/w1`, `out/s2-fast-1`, `out/ic8-fast`, `out/ic6-fast-1`,
-  `out/ic6-fast-2`, `out/desk-final`, `out/net-fast`). 7 is not many. Watch for this; `mbwatch` (rootfs) prints Ticks
-  every N seconds and samples macbox when Ticks stops.
+- **Stalled boots (Ticks stop) were not the fast path.** Two boots stalled
+  with an intermediate build (`out/tl-fast4`, `out/s1-fast-1`) and this
+  section blamed the SIGUSR1 rule keyed on the PC. A review boot of the final
+  build stalled the same way, and its SIGUSR2 samples showed the real
+  mechanism: the tick thread parked in `clock_nanosleep` with `glitches 1
+  (last 5483 s)`, i.e. a CLOCK_MONOTONIC read 2^32 VIA cycles ahead. The
+  cause is the kernel's VIA1 clocksource stepping back under delayed timer
+  interrupts, which the timekeeping core turns into +5482.7 s
+  (docs/known-issues.md, "Mac Ticks stall"). Fixed by
+  patches/kernel/0002 (monotonic `mac_read_clk`), plus a tick thread that
+  caps every sleep at 20 ms and a watchdog that kicks it. It happened on
+  both trap paths.
 - Not run on a 68030 at all (Snow SE/30/IIcx, real IIcx/LC II). The 030 code
   path differs only in `flush_icache()` and frame details (section 3), but it
   is untested.
