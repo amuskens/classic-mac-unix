@@ -11,20 +11,23 @@ grep -qw macbox /proc/cmdline || exit 0
 # startup volume's root while it runs and deletes it on a proper Shut Down; if
 # the file is there at startup it shows "This computer may not have been shut
 # down properly". Delete it before macbox starts. Linux mounts an uncleanly
-# unmounted HFS volume read-only, so mark the volume clean first.
-# The volume is left marked clean: that hides an unclean shutdown from Mac OS,
-# but booting a volume marked dirty currently crashes macbox early in the ROM
-# (SIGSEGV at 0200dc0c reading 0xffffff00; see docs/known-issues.md).
+# unmounted HFS volume read-only, so mark the volume clean for the delete and
+# dirty again afterwards: Mac OS then still sees the unclean shutdown and checks
+# the volume (MountCheck) as it mounts it.
 # Add "shutdownwarn" to the kernel command line to skip all of this.
 DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
 if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
     /usr/bin/hfsclean "$DISK" > /dev/null
-    [ $? = 10 ] && echo "macbox: $DISK was not unmounted cleanly; marked clean"
+    was_dirty=$?
     mkdir -p /tmp/macdisk
     if mount -t hfs "$DISK" /tmp/macdisk 2>/dev/null; then
         [ -e "/tmp/macdisk/Shutdown Check" ] && rm -f "/tmp/macdisk/Shutdown Check" &&
             echo "macbox: removed Shutdown Check from $DISK"
         umount /tmp/macdisk
+    fi
+    if [ $was_dirty = 10 ]; then
+        /usr/bin/hfsclean -d "$DISK" > /dev/null
+        echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
     fi
 fi
 # The folder shared with the Mac as its "Unix" volume (extfs in the prefs).

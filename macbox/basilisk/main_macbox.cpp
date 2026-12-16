@@ -275,6 +275,40 @@ static volatile uint32 ring_pos;
 
 #define GREGS(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs)
 
+// Debug aids (docs/known-issues.md, "Debugging Mac code"):
+// MACBOX_TRACE=1 records the first TRACE_MAX SIGILLs other than cache flushes
+// (pc, opcode, SR, d0/d1/a0/a1/a7 and the top 8 stack longs) and writes them
+// to /var/log/macbox.trace when macbox crashes or gets SIGUSR2.
+// MACBOX_BREAK=off[,off...] puts ILLEGAL at those ROM offsets; reaching one
+// prints the registers and stack, writes the trace and exits. off:opcode
+// writes that opcode instead (to test exception delivery to Mac OS).
+// MACBOX_USR2_OPCODE=op: after a SIGUSR2, the next A-line trap is taken as
+// that opcode instead (same purpose, with Mac OS fully up).
+struct trace_ent { uint32 pc, d0, d1, a0, a1, a7, st[8]; uint16 op, sr; };
+#define TRACE_MAX 65536
+static trace_ent *trace_buf;
+static volatile uint32 trace_n;
+static bool break_enabled;
+static uint16 usr2_opcode;
+static volatile bool usr2_armed;
+
+static void trace_dump(void)
+{
+	if (!trace_buf) return;
+	int fd = open("/var/log/macbox.trace", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return;
+	char buf[256];
+	uint32 n = trace_n < TRACE_MAX ? trace_n : TRACE_MAX;
+	for (uint32 i = 0; i < n; i++) {
+		trace_ent *t = &trace_buf[i];
+		int k = snprintf(buf, sizeof buf, "%u %08x %04x sr %04x d0 %08x d1 %08x a0 %08x a1 %08x a7 %08x | %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			i, t->pc, t->op, t->sr, t->d0, t->d1, t->a0, t->a1, t->a7,
+			t->st[0], t->st[1], t->st[2], t->st[3], t->st[4], t->st[5], t->st[6], t->st[7]);
+		write(fd, buf, k);
+	}
+	close(fd);
+}
+
 static void sigirq_handler(int sig, siginfo_t *si, void *uc)
 {
 	if (EmulatedSR & 0x0700)	// Virtual interrupts masked
@@ -306,6 +340,41 @@ static void dump_and_quit(greg_t *g, uint16 opcode)
 	QuitEmulator();
 }
 
+// An illegal, F-line or unemulated privileged instruction in Mac code goes
+// to the Mac's own exception vector, as on a real 68040 (format 0 frame),
+// so Mac OS shows a system error instead of macbox exiting.
+static void mac_exception(greg_t *g, uint16 opcode, int si_code)
+{
+	uint32 pc = g[R_PC];
+	uint16 vec = (opcode & 0xf000) == 0xf000 ? 0x2c :	// line 1111
+	             si_code == ILL_PRVOPC ? 0x20 : 0x10;	// privilege, illegal
+	uint32 handler = ReadMacInt32(vec);
+	uint32 a7 = g[R_A0 + 7];
+	if (pc >= RAMSize + ROMSize || (handler & 1) || handler < 0x100 ||
+	    handler >= RAMSize + ROMSize || a7 >= RAMSize || a7 < 0x100) {
+		dump_and_quit(g, opcode);
+		return;
+	}
+	static unsigned count, repeats;
+	static uint32 last_pc;
+	repeats = pc == last_pc ? repeats + 1 : 0;
+	last_pc = pc;
+	if (repeats >= 1000) {		// the Mac handler keeps returning here
+		fprintf(stderr, "macbox: Mac exception handler did not get past %08x\n", (unsigned)pc);
+		dump_and_quit(g, opcode);
+		return;
+	}
+	if (++count <= 20)
+		fprintf(stderr, "macbox: opcode %04x at pc %08x -> Mac exception vector %02x (%08x)\n",
+		        opcode, (unsigned)pc, vec, (unsigned)handler);
+	a7 -= 2; WriteMacInt16(a7, vec);
+	a7 -= 4; WriteMacInt32(a7, pc);
+	a7 -= 2; WriteMacInt16(a7, (g[R_PS] & 0xff) | EmulatedSR);
+	g[R_A0 + 7] = a7;
+	EmulatedSR |= 0x2000;		// supervisor
+	g[R_PC] = handler;
+}
+
 static void sigill_handler(int sig, siginfo_t *si, void *uc)
 {
 	greg_t *g = GREGS(uc);
@@ -318,6 +387,13 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 	}
 	if (!(EmulatedSR & 0x0700))
 		stat_ipl0++;
+	if (trace_buf && (opcode & 0xff00) != 0xf400 && trace_n < TRACE_MAX) {
+		trace_ent *t = &trace_buf[trace_n++];
+		t->pc = (uint32)pc; t->op = opcode; t->sr = (g[R_PS] & 0xff) | EmulatedSR;
+		t->d0 = g[R_D0]; t->d1 = g[R_D0 + 1]; t->a0 = g[R_A0]; t->a1 = g[R_A0 + 1]; t->a7 = g[R_A7];
+		if (t->a7 < RAMSize - 64)
+			for (int k = 0; k < 8; k++) t->st[k] = ReadMacInt32(t->a7 + 4 * k);
+	}
 
 #define INC_PC(n) g[R_PC] += (n)
 #define GET_SR ((g[R_PS] & 0xff) | EmulatedSR)
@@ -330,7 +406,12 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 #define DREG(n) g[R_D0 + (n)]
 #define AREG(n) g[R_A0 + (n)]
 
-	if ((opcode & 0xf000) == 0xa000) {
+	if ((opcode & 0xf000) == 0xa000 && usr2_armed) {
+		usr2_armed = false;
+		fprintf(stderr, "macbox: trap %04x at %08x taken as opcode %04x\n", opcode, (unsigned)pc, usr2_opcode);
+		mac_exception(g, usr2_opcode, ILL_ILLOPC);
+		usr2_opcode = 0;
+	} else if ((opcode & 0xf000) == 0xa000) {
 		stat_atrap++;
 		// A-line trap: build the exception frame the Mac dispatcher expects
 		uint32 a7 = AREG(7);
@@ -351,6 +432,15 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 		AREG(7) = a7;
 		g[R_PC] = (uint32)EmulOpTrampoline;
 
+	} else if (opcode == 0x4afc && break_enabled) {
+		fprintf(stderr, "macbox: BREAK at %08x\n", (unsigned)pc);
+		for (int i = 0; i < 8; i++)
+			fprintf(stderr, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
+		for (int i = 0; i < 48; i++)
+			fprintf(stderr, "%s%08x", i % 8 ? " " : "\n   ", (unsigned)ReadMacInt32(g[R_A7] + 4 * i));
+		fprintf(stderr, "\n");
+		trace_dump();
+		_exit(5);
 	} else switch (stat_priv++, opcode) {
 
 		case 0x40e7:	// move sr,-(sp)
@@ -481,8 +571,13 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 					DREG(1) = 0; break;		// sfc/dfc/tc/vbr,d1
 				case 0x0801: DREG(0) = 0; break;		// vbr,d0
 				case 0x8801: AREG(0) = 0; break;		// vbr,a0
-				case 0x9801: AREG(1) = 0; break;		// vbr,a1
-				default: dump_and_quit(g, opcode);
+				default:
+					if ((pc[1] & 0x0fff) == 0x0801) {	// vbr,rn: always 0
+						g[R_D0 + (pc[1] >> 12)] = 0;
+						break;
+					}
+					mac_exception(g, opcode, si->si_code);
+					return;
 			}
 			INC_PC(4);
 			break;
@@ -495,7 +590,11 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 				case 0x0002: case 0x1002:	// cacr
 					FlushCodeCache(NULL, 0);
 					break;
-				default: dump_and_quit(g, opcode);
+				default:
+					if ((pc[1] & 0x0fff) == 0x0801)	// rn,vbr: ignore
+						break;
+					mac_exception(g, opcode, si->si_code);
+					return;
 			}
 			INC_PC(4);
 			break;
@@ -516,7 +615,7 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 			break;
 
 		default:
-			dump_and_quit(g, opcode);
+			mac_exception(g, opcode, si->si_code);
 	}
 #undef DREG
 #undef AREG
@@ -546,6 +645,28 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 			((uint16 *)pc)[0], ((uint16 *)pc)[1], ((uint16 *)pc)[2], ((uint16 *)pc)[3]);
 		write(2, buf, n);
 	}
+	// Mac stack and recent traps, to see who got here
+	uint32 sp = g[R_A7];
+	if (sp < RAMSize - 128 && sp >= 0x10) {
+		write(2, "  stack:", 8);
+		for (int i = 0; i < 32; i++) {
+			n = snprintf(buf, sizeof buf, "%s%08x", i % 8 ? " " : "\n   ", (unsigned)ReadMacInt32(sp + 4 * i));
+			write(2, buf, n);
+		}
+		write(2, "\n", 1);
+	}
+	n = snprintf(buf, sizeof buf, "  traps total: atrap %u emulop %u priv %u irq %u ticks %u\n",
+		stat_atrap, stat_emulop, stat_priv, stat_irq, (unsigned)ReadMacInt32(0x16a));
+	write(2, buf, n);
+	write(2, "  recent traps (oldest first):", 30);
+	uint32 end = ring_pos;
+	for (uint32 k = end - TRAP_RING; k != end; k++) {
+		uint32 i = k % TRAP_RING;
+		n = snprintf(buf, sizeof buf, "%s%08x:%04x", (k - end) % 6 ? " " : "\n   ", (unsigned)ring_pc[i], ring_op[i]);
+		write(2, buf, n);
+	}
+	write(2, "\n", 1);
+	trace_dump();
 	VideoQuitFullScreen();
 	_exit(3);
 }
@@ -581,6 +702,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	write(2, "\n", 1);
+	trace_dump();
 	last_t = now; last_a = stat_atrap; last_e = stat_emulop; last_p = stat_priv; last_i = stat_irq;
 	extern int macbox_ether_stats(char *buf, int size);	// net_macbox.cpp
 	n = macbox_ether_stats(buf, sizeof buf);
@@ -599,6 +721,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		}
 		write(2, "\n", 1);
 	}
+	usr2_armed = usr2_opcode != 0;
 }
 
 // SIGABRT (e.g. glibc fatal errors): print the thread and the A6 frame chain
@@ -694,6 +817,9 @@ int main(int argc, char **argv)
 	segv_sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
 	sigaction(SIGUSR2, &segv_sa, NULL);
 
+	if (getenv("MACBOX_TRACE"))
+		trace_buf = (trace_ent *)calloc(TRACE_MAX, sizeof(trace_ent));
+
 	PrefsInit(NULL, argc, argv);
 	SysInit();
 
@@ -743,6 +869,19 @@ int main(int argc, char **argv)
 
 	if (!InitAll(NULL))
 		QuitEmulator();
+	if (const char *b = getenv("MACBOX_BREAK")) {	// debug: ILLEGAL at ROM offsets
+		for (char *e; *b; b = e + (*e == ',')) {
+			uint32 off = strtoul(b, &e, 16);
+			if (e == b) break;
+			uint16 op = 0x4afc;
+			if (*e == ':') op = strtoul(e + 1, &e, 16);	// off:opcode
+			else break_enabled = true;
+			WriteMacInt16(ROMBaseMac + off, op);
+			fprintf(stderr, "macbox: opcode %04x at ROM+%x\n", op, off);
+		}
+	}
+	if (const char *o = getenv("MACBOX_USR2_OPCODE"))
+		usr2_opcode = strtoul(o, NULL, 16);
 	memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 
 	// Virtual supervisor mode, interrupts disabled

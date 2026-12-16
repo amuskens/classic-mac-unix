@@ -1,22 +1,66 @@
 # Known issues
 
-## A boot volume marked "not unmounted cleanly" crashes macbox
+## Fixed: a boot volume marked "not unmounted cleanly" crashed macbox
 
 Mac OS clears the HFS "unmounted cleanly" bit (drAtrb bit 8) while a volume is
 mounted and sets it again on a proper Shut Down. macbox is usually killed with
-the machine, so the bit stays clear. Booting such a volume crashes macbox early
-in the ROM, before the Happy Mac:
+the machine, so the bit stays clear. Booting such a volume used to crash
+macbox early in the ROM, before the Happy Mac:
 
     macbox: SIGSEGV at pc 0200dc0c (Mac code), fault address 0xffffff00
       a6 fffffec4  a7 0100fb58   code at pc: 202e 003c 6010 200e
 
-Reproduced with `shutdownwarn` on the kernel command line (S50macbox leaves the
-disk alone) on a copy of system753.dsk with the bit cleared; the same build
-boots the unmodified image. On a real Mac the File Manager would run its
-consistency check (MountCheck) on such a volume.
+Two ROM problems, both fixed by patches in
+third_party/basilisk/src/rom_patches.cpp (found by byte pattern, so they apply
+to any ROM that has the code; offsets below are for the Quadra 650/800 ROM):
 
-Workaround in rootfs/etc/init.d/S50macbox: mark the volume clean (hfsclean)
-before macbox starts. This hides an unclean shutdown from Mac OS.
+1. **MountCheck fails on this volume.** The File Manager runs MountCheck on a
+   volume that was not unmounted cleanly. It bounds its walk of the extents
+   B-tree by ceil(PEOF / 12) records, computed by a helper at ROM+0xf456
+   (`divu.w d1,d0`). The extents file of system753.dsk is 1 MB, so the
+   quotient (87382) overflows 16 bits; divu.w then leaves d0 alone and the
+   helper returns 1. The walk stops after one record, MountCheck returns
+   badMDBErr (-60), MountVol fails and the boot code gives up on the disk.
+   A real Mac with this ROM does the same with this disk (it is the ROM's
+   code, not an emulation difference). Patch: the helper becomes a 32-bit
+   `divu.l` with the same interface (d1.w divisor, d1 preserved). Every
+   extents file of 768 KB or more hit this.
+2. **The boot retry path crashed macbox.** When the boot volume cannot be
+   mounted, the boot code ejects it and restarts the Start Manager at its
+   re-entry point (ROM+0x130a -> 0x1a6). That path does not refill low memory
+   with -1, so the setup of the hardware dispatch table (ROM+0x6d60) calls
+   DisposePtr on its previous table, a pointer into the system heap that was
+   just rebuilt. The Memory Manager reads a junk block header and then
+   0xffffff00, which is unmapped in a macbox process. Patch: never dispose
+   the old table (the heap it was in is gone anyway). With only this patch,
+   the dirty disk now ends at the flashing "?" disk, as on a real Mac, instead
+   of a crash.
+
+Found with `MACBOX_TRACE=1` (trap trace) and `MACBOX_BREAK` (ROM breakpoints),
+see "Debugging Mac code" below.
+
+S50macbox now puts the dirty bit back after deleting "Shutdown Check"
+(`hfsclean -d`), so Mac OS sees the unclean shutdown and runs MountCheck,
+which repairs the volume's counts. Verified on QEMU q800, 128 MB:
+
+| disk | kernel cmdline | result |
+|---|---|---|
+| system753.dsk with drAtrb bit 8 cleared | `macbox shutdownwarn` | Finder + "may not have been shut down properly" alert (expected with shutdownwarn); MDB file count 445 -> 446 and root file count 3 -> 4 (MountCheck repaired them: the catalog has 446 file records) |
+| same | `macbox` | S50macbox: "removed Shutdown Check", "was not unmounted cleanly; Mac OS will check it"; Finder, no alert; MDB counts corrected from Linux's 444/2 to 445/3 |
+| system753.dsk unmodified | `macbox` | Finder, no alert; counts left at 444/2 (no MountCheck on a clean volume) |
+| dirty disk, MountCheck patch disabled | (manual run) | flashing "?" disk, macbox alive (boot retry path) |
+
+`hfsclean -d` marks every HFS partition on the disk dirty, including ones
+that were clean before; on a multi-partition disk Mac OS then checks all of
+them. Harmless, but slower.
+
+## Mac "Restart" hangs macbox
+
+Special -> Restart in the Finder writes the preferences, resets the Mac
+("macbox: Mac reset #2" in /var/log/macbox.log) and then hangs: no A-traps,
+Ticks stuck at 0xffffffff, the CPU looping in the ROM's exception code
+(0200280e/0200282a/020026a0). Not fixed (Shut Down was not tested). Details in
+docs/macbox-robustness.md.
 
 ## "This computer may not have been shut down properly"
 
@@ -27,3 +71,24 @@ General Controls "Warn me if computer was shut down improperly" checkbox,
 stored as bit 0x40 of the 'Smrt' 0 resource in
 System Folder:Preferences:General Controls Prefs; scripts/mac-shutdown-warning.py
 DISK --off clears it in a raw disk image (use it on images we build).
+
+## Debugging Mac code
+
+macbox has two environment switches for chasing crashes in Mac code (run it
+by hand from the serial shell, without `macbox` on the kernel command line):
+
+    MACBOX_TRACE=1 macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1
+
+records the first 65536 SIGILLs (A-traps, EMUL_OPs, privileged instructions;
+not cache flushes) with pc, opcode, SR, d0/d1/a0/a1/a7 and the top 8 stack
+longs, and writes them to /var/log/macbox.trace when macbox crashes or gets
+SIGUSR2. `MACBOX_BREAK=f970,fb3c` puts an ILLEGAL instruction at those ROM
+offsets; reaching one prints the registers and 48 stack longs, writes the
+trace and exits. `MACBOX_BREAK=f456:fe00` writes that opcode instead of
+ILLEGAL (no breakpoint), and with `MACBOX_USR2_OPCODE=4afc` the first A-line
+trap after a SIGUSR2 is taken as that opcode instead; both test how macbox hands
+illegal, F-line and privileged instructions to Mac OS (docs/macbox-robustness.md).
+The SIGSEGV report now includes the Mac stack, the trap
+counters and the recent-trap ring. Disassemble the ROM with
+`m68k-linux-gnu-objdump -D -b binary -m m68k:68040 --start-address=... images/quadra.rom`
+in the build image (ROM offset = Mac address - 0x02000000 with 32 MB RAM).
