@@ -166,6 +166,70 @@ static OSErr tcp_exchange(unsigned long host, unsigned port, const char *msg, ch
 	return err;
 }
 
+/* Bulk transfer: download `bytes` from host:port (or upload them when
+ * `upload`), report the rate. */
+static char bulk[4096];
+static char bulk_rcv[16384];
+
+static void tcp_bulk(unsigned long host, unsigned port, long bytes, int upload)
+{
+	PB p;
+	OSErr err;
+	unsigned long stream, t0, t1;
+	long done = 0;
+
+	memset(&p, 0, sizeof p);
+	W32(&p, 32, (unsigned long)bulk_rcv);
+	W32(&p, 36, sizeof bulk_rcv);
+	if ((err = call(&p, TCPCreate, 0)) != noErr) { out("  TCPCreate error %d", err); return; }
+	stream = R32(&p, 28);
+	memset(&p, 0, sizeof p);
+	W8(&p, 32, 15); W8(&p, 33, 1); W8(&p, 34, 0xC0); W8(&p, 35, 15);
+	W32(&p, 36, host);
+	W16(&p, 40, port);
+	if ((err = call(&p, TCPActiveOpen, stream)) != noErr) {
+		out("  TCPActiveOpen %s:%u error %d", ipstr(host), port, err);
+		goto release;
+	}
+	t0 = TickCount();
+	if (upload) {
+		struct { unsigned short len; Ptr ptr; unsigned short end; } __attribute__((packed)) wds;
+		memset(bulk, 'M', sizeof bulk);
+		while (done < bytes) {
+			wds.len = sizeof bulk;
+			wds.ptr = bulk;
+			wds.end = 0;
+			memset(&p, 0, sizeof p);
+			W8(&p, 32, 15); W8(&p, 33, 1); W8(&p, 34, 0xC0);
+			W32(&p, 38, (unsigned long)&wds);
+			if ((err = call(&p, TCPSend, stream)) != noErr)
+				break;
+			done += sizeof bulk;
+		}
+	} else {
+		while (done < bytes) {
+			memset(&p, 0, sizeof p);
+			W8(&p, 32, 5);
+			W32(&p, 36, (unsigned long)bulk);
+			W16(&p, 40, sizeof bulk);
+			if ((err = call(&p, TCPRcv, stream)) != noErr)
+				break;
+			done += R16(&p, 40);
+		}
+	}
+	t1 = TickCount();
+	out("  %s %ld bytes in %lu ticks = %ld KB/s (last call %d)", upload ? "sent" : "received", done,
+	    t1 - t0, t1 > t0 ? done * 60 / 1024 / (long)(t1 - t0) : 0, err);
+	memset(&p, 0, sizeof p);
+	W8(&p, 32, 5); W8(&p, 33, 1); W8(&p, 34, 0xC0);
+	call(&p, TCPClose, stream);
+release:
+	memset(&p, 0, sizeof p);
+	call(&p, TCPAbort, stream);
+	memset(&p, 0, sizeof p);
+	call(&p, TCPRelease, stream);
+}
+
 /* ---------------------------------------------------------------- UDP DNS */
 static char udp_buf[4096];
 
@@ -249,12 +313,12 @@ static unsigned long dns_lookup(unsigned long server, const char *name)
 /* ---------------------------------------------------------------- ICMP */
 /* ipctlEchoICMP returns once the request is sent. When the reply arrives
  * (or the timeout expires) MacTCP calls icmpCompletion at interrupt time
- * with an ICMPParamBlock (icmpEchoInfo at offset 50). Our own IPEchoPB is
- * not updated, and a pascal (callee-pops) routine crashed MacTCP, so the
- * routine is a register-safe stub that records both A0 and the first
- * stack argument and returns without popping; the caller then reads the
- * block through whichever pointer holds an echo result. Retro68 code uses
- * absolute addresses for globals, so they are safe at interrupt time. */
+ * with a pointer to its own ICMPParamBlock (icmpEchoInfo at offset 50),
+ * in A0 and as a C-style stack argument; our IPEchoPB is not updated. A
+ * pascal (callee-pops) routine left MacTCP's stack 4 bytes off and crashed
+ * it, so the routine is a stub that records A0 and the stack argument and
+ * returns without popping. Retro68 code uses absolute addresses for
+ * globals, so they are safe at interrupt time. */
 volatile unsigned long echo_a0, echo_sp4, echo_done;
 extern void echo_notify(void);
 __asm__(".text\n"
@@ -353,6 +417,11 @@ int main(void)
 		out("  status line: %.80s", reply);
 
 		ping(IP(10, 0, 2, 2));
+
+		out("TCP download 256 KB from Linux 10.0.2.2:7779");
+		tcp_bulk(IP(10, 0, 2, 2), 7779, 262144, 0);
+		out("TCP upload 256 KB to Linux 10.0.2.2:7780");
+		tcp_bulk(IP(10, 0, 2, 2), 7780, 262144, 1);
 
 		out("report to Linux 10.0.2.2:7778");
 		static char rep[2048];
