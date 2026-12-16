@@ -1,7 +1,7 @@
 #!/bin/bash
 # Alternate fast (kernel personality) and slow (nomacpers) TrapLoad runs so
 # that both see similar host load; print the mbload lines of each.
-#   tools/trapload/series.sh N OUTPREFIX
+#   [ICOUNT=8] tools/trapload/series.sh N OUTPREFIX
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 N=${1:-3}; P=${2:-out/series}

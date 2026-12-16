@@ -11,9 +11,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 OUT=${1:-out/trapload-run}; shift || true
 [ -f out/trapload/sys-load.dsk ] || tools/trapload/make-disk.sh >/dev/null
-SHOW='if mbload 1200; then sleep 3; echo ==macbox.log; grep -v "^  [ad][0-7] " /var/log/macbox.log; else echo ==macbox.log; cat /var/log/macbox.log; fi; echo "==e""nd"'
+SHOW='if mbload 400; then sleep 3; echo ==macbox.log; grep -v "^  [ad][0-7] " /var/log/macbox.log; else echo ==macbox.log; cat /var/log/macbox.log; fi; echo "==e""nd"'
+# ICOUNT=N: QEMU -icount shift=N (guest timings independent of host load)
 python3 scripts/qemu-test.py --ram 128 --disk out/trapload/sys-load.dsk --append "macbox $*" \
-    --out "$OUT" --timeout 300 -c "sleep 1" \
+    --out "$OUT" --timeout 600 -c "sleep 1" ${ICOUNT:+--icount $ICOUNT} \
     --at "1:$SHOW" --wait-for "==end" >/dev/null 2>&1 || true
 sed -n '/^mbload/,/^==end/p' "$OUT/serial.log"
 echo "screen: $OUT/screen.png"

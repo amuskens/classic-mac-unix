@@ -27,3 +27,12 @@ General Controls "Warn me if computer was shut down improperly" checkbox,
 stored as bit 0x40 of the 'Smrt' 0 resource in
 System Folder:Preferences:General Controls Prefs; scripts/mac-shutdown-warning.py
 DISK --off clears it in a raw disk image (use it on images we build).
+
+## Kernel Mac personality (fast trap path)
+
+macbox uses the kernel's A-line/SR fast path when the kernel has it
+(docs/kernel-personality.md). Two boots with an intermediate build stalled
+(Ticks stopped advancing); the suspected cause was fixed, and 7 later boots were
+fine, but watch for it: `mbwatch 600 10` on the serial console prints Mac Ticks
+every 10 s and samples macbox if they stop. `nomacpers` on the kernel command
+line (or `MACBOX_PERSONALITY=0`) goes back to the SIGILL path.
