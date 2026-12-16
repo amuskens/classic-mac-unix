@@ -92,3 +92,12 @@ The SIGSEGV report now includes the Mac stack, the trap
 counters and the recent-trap ring. Disassemble the ROM with
 `m68k-linux-gnu-objdump -D -b binary -m m68k:68040 --start-address=... images/quadra.rom`
 in the build image (ROM offset = Mac address - 0x02000000 with 32 MB RAM).
+
+## Kernel Mac personality (fast trap path)
+
+macbox uses the kernel's A-line/SR fast path when the kernel has it
+(docs/kernel-personality.md). Two boots with an intermediate build stalled
+(Ticks stopped advancing); the suspected cause was fixed, and 7 later boots were
+fine, but watch for it: `mbwatch 600 10` on the serial console prints Mac Ticks
+every 10 s and samples macbox if they stop. `nomacpers` on the kernel command
+line (or `MACBOX_PERSONALITY=0`) goes back to the SIGILL path.

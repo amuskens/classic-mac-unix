@@ -4,9 +4,13 @@ Patch: `patches/kernel/0001-m68k-add-a-classic-Mac-OS-process-personality-A-line
 (made with `git format-patch` against linux-6.18.68, option `CONFIG_M68K_MACOS_PERSONALITY`).
 Test program: `macbox/personality_test.c`.
 
-Status: compiles with no warnings (also with `W=1` on the touched files), with the
-option on and with it off, using the project's `config/kernel.fragment`. It has
-**not been booted yet**. See the test plan below.
+Status (2026-12-16): **booted and in use on QEMU q800 (68040)**.
+`scripts/build-in-container.sh` applies `patches/kernel/*.patch` and
+`config/kernel.fragment` enables `CONFIG_M68K_MACOS_PERSONALITY`.
+`personality_test` passes all 56 checks, macbox uses the fast path by default
+and reaches the Finder desktop with it, and a Toolbox-heavy workload runs 5.5x
+faster than on the SIGILL path (section 10). Not yet run on a 68030 (Snow or
+real hardware). Results, the macbox side and open problems are in sections 7-11.
 
 ## 1. The problem
 
@@ -52,9 +56,10 @@ of an SE/30, so it cannot reach the minimum spec.
 ### 2.1 Opt-in: `prctl(PR_M68K_MACOS, ...)`, not `personality()`
 
 ```c
-prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE,  &vcpu, flags, 0);  /* flags: F_ALINE|F_PRIV|F_STATS */
+prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE,  &vcpu, flags, 0);  /* flags: F_ALINE|F_PRIV|F_STATS|F_CACHE */
 prctl(PR_M68K_MACOS, PR_M68K_MACOS_DISABLE, 0, 0, 0);
 prctl(PR_M68K_MACOS, PR_M68K_MACOS_GET,     &ptr_or_NULL, 0, 0); /* returns flags */
+prctl(PR_M68K_MACOS, PR_M68K_MACOS_TRAPS,   lo, hi, 0);          /* section 2.8 */
 ```
 
 `PR_M68K_MACOS` is `0x4d61634f` ("MacO"). It is a magic value like `PR_SET_VMA`,
@@ -86,6 +91,7 @@ struct m68k_macos_vcpu {          /* arch/m68k/include/uapi/asm/macos.h, 4-byte 
     __u32 alt_sp;    /* inactive stack pointer: virtual USP while S=1, SSP while S=0 */
     __u32 reserved;
     __u32 n_aline, n_priv, n_irq, n_slow;   /* only with M68K_MACOS_F_STATS */
+    __u32 n_trap;                           /* TRAP #n taken as virtual exceptions */
 };
 ```
 
@@ -102,7 +108,8 @@ The kernel loads the first word (SR and pending in one `moves.l`) plus `vbr` and
 
 ### 2.3 Entry and dispatch
 
-`vectors[VEC_PRIV]` and `vectors[VEC_LINE10]` point to the new `mactrap` entry.
+`vectors[VEC_PRIV]`, `vectors[VEC_LINE10]` and (for section 2.8)
+`vectors[VEC_TRAP1..VEC_TRAP15]` point to the new `mactrap` entry.
 It is `trap` plus `SAVE_SWITCH_STACK`, because emulating `MOVE SR,D6` or
 `MOVE (A3)+,SR` needs the whole user register file:
 
@@ -158,9 +165,10 @@ A change of the S bit swaps A7 and `alt_sp`. A new SR with T1 or T0 set is
 declined, because virtual tracing is not implemented. The M bit is stored but has
 no effect: there is a single virtual supervisor stack, and Mac OS never sets M.
 
-Declined, so still SIGILL for the macbox: `STOP`, `RESET`, `MOVEC` (VBR/CACR),
-`CPUSH`/`CINV`, `PFLUSH`/`PMOVE`, the full-format index EA, and RTE of formats
-$1/$3/$4/$7/$9/$A/$B.
+Declined, so still SIGILL for the macbox: `STOP`, `RESET`, `MOVEC` other than
+a CACR write (section 2.7), `FSAVE`/`FRESTORE`, `PFLUSH`/`PMOVE`, the
+full-format index EA, and RTE of formats $1/$3/$4/$7/$9/$A/$B. On the System
+7.5.3 desktop that is a handful per second (`declined` in the macbox sampler).
 
 ### 2.6 Virtual interrupts
 
@@ -174,8 +182,7 @@ a format $0 frame, IPL = n, and stacked PC = the next instruction. It does this:
   reflected to virtual vector 8 from virtual user mode.
 
 It does *not* check after `MOVE SR,<ea>` or `MOVE USP`, which leave the IPL
-unchanged. (The uapi header comment and the commit message say "on any
-fast-path entry"; that overstates it.)
+unchanged. (The uapi header comment now says exactly this.)
 
 Level 7 is masked by IPL 7 like the other levels: there is no NMI edge.
 
@@ -197,6 +204,57 @@ or more) never land on the Mac's own stack. A kernel-side timer source (an hrtim
 plus `TIF_NOTIFY_RESUME`) is possible later, but it needs a "running Mac code"
 flag in the block, because the macbox's own C code must not be interrupted by
 Mac IRQs.
+
+### 2.7 Cache instructions (`M68K_MACOS_F_CACHE`)
+
+The 68040 ROM flushes the caches with `CPUSHA` after every `BlockMove` (and the
+030 code path writes CACR). Without help that is one SIGILL per BlockMove: in
+the TrapLoad workload it was 1 of the ~29 traps per iteration but about a
+quarter of the remaining time. With `M68K_MACOS_F_CACHE` the kernel emulates
+the whole 68040 `CINV`/`CPUSH` family (`$F408-$F4FF` with a scope) and
+`MOVEC Rn,CACR` as `flush_icache()` (040: `CPUSHA BC`; 020/030: CACR clear of
+both caches). The CACR value is ignored. A push where the guest asked for an
+invalidate only keeps data it meant to throw away, which cannot matter to a
+process (no DMA). Flushing the whole cache is what `cacheflush(FLUSH_SCOPE_ALL)`
+reserves for `CAP_SYS_ADMIN`, so ENABLE with this flag needs that capability
+(`-EPERM` otherwise; macbox then retries without it). `MOVEC` reads, `MOVEC
+VBR` and the other control registers still go to SIGILL, where macbox returns
+the same fixed values as before.
+
+### 2.8 TRAP #n from guest code (`PR_M68K_MACOS_TRAPS`)
+
+Before this, `TRAP #0` executed by Mac code was a Linux system call with
+whatever happened to be in D0, and `TRAP #1-#15` were SIGILL/SIGTRAP (macbox
+then quit). Now:
+
+```c
+prctl(PR_M68K_MACOS, PR_M68K_MACOS_TRAPS, lo, hi, 0);   /* 0, 0 turns it off */
+```
+
+makes a `TRAP #n` whose opcode lies in `[lo, hi)` the virtual exception
+`32 + n`: format $0 frame, stacked PC = the next instruction, handler
+`vbr[32 + n]`, exactly as on hardware in supervisor mode. macbox passes the Mac
+RAM + ROM range. `TRAP #0` elsewhere (the host binary, libc, signal
+trampolines on the signal stack) is a system call as before.
+
+- `TRAP #0`: `system_call` (entry.S) tests the thread's `macos_trap_hi`
+  (`tstl` + branch, for every task). Only when it is set does it call
+  `mac_syscall_c()`, which checks the range, sets `orig_d0 = -1` (so syscall
+  restart logic never looks at the guest's D0) and builds the frame. If the
+  frame cannot be built (bad vector, unwritable stack, traced, not format $0)
+  the task gets **SIGILL**: an instruction in the guest range is never taken as
+  a system call. Seccomp, audit and syscall tracing never see these traps,
+  because no system call happens.
+- `TRAP #1-#15`: these vectors now also enter through `mactrap`; outside the
+  range (or for other tasks) `trap_c()` runs as before.
+- The range is per thread, cleared by DISABLE, exec and `CLONE_VM`.
+
+**This is not confinement.** Mac code shares the address space with macbox: it
+can jump into macbox's code (or libc's `syscall()` wrapper) and make any system
+call from there. What it does stop is a stray or hostile `TRAP #0` inside Mac
+code reaching the kernel directly. Real confinement needs the guest in its own
+address space (or a seccomp filter plus a host-code layout the guest cannot
+reach), which is future work (section 11).
 
 ## 3. 68030 and 68040 details
 
@@ -236,7 +294,11 @@ Mac IRQs.
   fewer SIGILLs, which is intended. Single-stepping still uses the old path.
 - The opt-in does not survive exec, so a setuid program is never affected. It
   does not need privileges: it only changes how the thread's own exceptions
-  are reported to itself.
+  are reported to itself. The exception is `M68K_MACOS_F_CACHE` (whole-cache
+  flushes), which needs `CAP_SYS_ADMIN` like `cacheflush(FLUSH_SCOPE_ALL)`.
+- Guest TRAPs (section 2.8) skip the system call path entirely (`orig_d0 = -1`),
+  so seccomp, audit and ptrace syscall stops never see them; a TRAP #0 outside
+  the registered range is an ordinary system call with all of those.
 
 ## 5. Cost of the fast path (estimate)
 
@@ -273,65 +335,206 @@ a little, at the cost of some hardening.
    becomes stubs that edit `vcpu.sr` and check `pending`. It can also replace the
    ROM A-trap dispatcher with one that returns via `RTS`/`MOVE to CCR` instead of
    `RTE`, which is one kernel entry per Toolbox call instead of two (see the
-   `aline_rts` and `aline_rte` handlers in the test). This removes most SR traps.
+   `aline_rts` and `aline_rte` handlers in the test: 13.9 vs 26.9 µs at 15.6
+   MIPS, section 10). The dispatcher's RTE is about half of all fast-path entries.
 2. **Assembly fast path for Line-A** in `mactrap`, before `SAVE_ALL_INT`. It
-   needs only USP, the vcpu pointer and three `moves`: about 40 instructions,
-   so about 250 clocks on an 030.
-3. **More instructions:** `MOVEC CACR` writes and `CPUSHA`/`CINVA` (cache flushes
-   from `BlockMove` and `_HWPriv` on the 040), mapped to `flush_icache_user_range`;
-   `MOVEC VBR` to `vcpu.vbr`; `STOP #imm` to "set the SR and sleep until a signal
-   or IRQ".
-4. A kernel IRQ source plus an "in Mac code" flag (section 2.6). Also make
+   needs only USP, the vcpu pointer and three `moves`: about 40 instructions
+   instead of the ~215 measured now.
+3. **EMUL_OPs** (Basilisk's `$71xx` illegal opcodes: disk, BlockMove, IRQ, ...)
+   are still full SIGILLs, 50-300 per second on the desktop. A personality
+   flag could reflect vector 4 for `$71xx` to a user-mode vector the same way.
+4. **FSAVE/FRESTORE, MOVEC reads, STOP** into the kernel (STOP = "set SR and
+   sleep until a signal or IRQ").
+5. A kernel IRQ source plus an "in Mac code" flag (section 2.6). Also make
    `vm.mmap_min_addr=0` a per-task permission tied to this opt-in, with a
    capability check, so it is no longer global.
 
-## 7. How to build it
+## 7. Build
 
-1. Apply the patch to the kernel tree before `make`:
-   `git -C $KDIR apply /src/patches/kernel/*.patch`, or `patch -p1` in the tree.
-   `scripts/build-in-container.sh` does not do this yet. The main session owns
-   that script.
-2. Add `CONFIG_M68K_MACOS_PERSONALITY=y` to `config/kernel.fragment`. The
-   option depends on `MMU_MOTOROLA`.
-3. `personality_test.c` builds standalone like every `macbox/*.c`. It does not
-   need root or `vm.mmap_min_addr=0`.
+`scripts/build-in-container.sh` applies every `patches/kernel/*.patch` to the
+kernel tree in the build volume. The applied set and its hash are kept in
+`$KDIR/.apple-linux-patches/`. If the set changes, the old one is
+reverse-applied (so unchanged objects stay valid and the rebuild is
+incremental) and the new one applied. If either step fails, the tree is
+extracted afresh. Checked: an unchanged set does nothing (21 s no-op build); a
+changed set logs `kernel: reverted ...` / `kernel: applied ...` and rebuilds
+~720 objects that depend on the touched headers (2.5 min with JOBS=4). `SKIP_KERNEL=1` skips all of this. `config/kernel.fragment`
+sets `CONFIG_M68K_MACOS_PERSONALITY=y` (`macos.o` is 3.2 KB of text; kernel
+text is 3.4 KB larger than main's build).
 
-## 8. Test plan
+Regenerating the patch after editing the tree: the patch was regenerated with
+`git format-patch --zero-commit` from a scratch git repo holding pristine copies
+of the touched files (from the tarball in the build volume) with the old patch
+applied as a commit, then amended. To keep the build volume's tree in sync
+without a full rebuild, copy the new patch into `.apple-linux-patches/` and
+write the new hash (`cat patches/kernel/*.patch | sha256sum | cut -c1-16`) to its
+`hash` file; check with `patch -p1 -R --dry-run`.
 
-On QEMU q800 (68040) first, then Snow SE/30/IIcx (68030 frames and PMMU), then a
-real Quadra and an SE/30.
+## 8. Tests (QEMU q800, 68040)
 
-1. **Unpatched kernel:** `personality_test` prints the slow-path numbers and
-   exits **3**. `trapbench` output is unchanged.
-2. **Kernel with the option off:** the same as 1. `nm vmlinux | grep mactrap`
-   is empty.
-3. **Kernel with the option on:** `personality_test` should exit 0. It checks:
-   - MOVE SR,Dn returns the virtual system byte plus the live CCR;
-   - MOVE #imm/ORI/ANDI/EORI to SR, including the CCR result;
-   - MOVE SR,-(SP) … MOVE (SP)+,SR with the stack balanced;
-   - EA modes: (An), (d8,An,Xn*2), (d8,An,Xn.W*2), (d16,PC), d16(An), and D6
-     (a switch_stack register);
-   - MOVE USP through `alt_sp`;
-   - an A-line trap: redirected to vbr[10], frame format $0 with `$0028`,
-     stacked PC = the trap word, CCR preserved, RTE-return variant;
-   - IRQ held off at IPL 7, taken by ANDI before the next instruction, acked,
-     and the IPL restored by the emulated RTE;
-   - IRQ taken at an A-line entry;
-   - virtual user mode: stack swap, privileged instruction to vector 8, A-line
-     back to S=1 on the original stack;
-   - SIGALRM-raised IRQs delivered into a spinning Mac loop;
-   - fork keeps the personality, exec clears it, GET and the EINVAL cases
-     work, DISABLE brings SIGILL back;
-   - the kernel counters show `slow=0`.
+`personality_test` (as root): **PASS, 56 checks**, `kernel counter n_slow =
+deliberate fallbacks only` (5). It covers everything listed in the original
+plan below, plus:
+- cache ops: `MOVEC D0,CACR` is SIGILL without `F_CACHE` and emulated with it;
+  `MOVEC D0,VBR` is still declined; `CPUSHA BC`, `CINVA BC`, `CPUSHA DC` (040);
+- TRAPs: `TRAPS` rejects lo > hi; `TRAP #0` in the range goes to `vbr[32]` with
+  D0 = `SYS_getpid` unchanged (so not a system call), frame `$0080` with PC =
+  next instruction; host system calls keep working; `TRAP #5` goes to `vbr[37]`;
+  `n_trap` counts; `vbr[32] = 0` gives SIGILL and still no system call; `TRAPS
+  0,0` makes `TRAP #0` a system call again; `TRAP #5` outside a range is SIGILL;
+- fallbacks: unreadable vector table and an odd handler address give SIGILL.
 
-   It then prints fast-path timings in trapbench's format. Record both the slow
-   and fast blocks for q800 and Snow-030 in this document.
-4. **Fault injection** (to add to the test): munmap the vcpu page, which should
-   give SIGILL fallback with no crash. mprotect it read-only after enabling,
-   which should give SIGSEGV on the first SR change. Point `vbr` at unmapped
-   memory or an odd handler, which should give SIGILL fallback.
-5. **Regression:** run BusyBox programs, ptrace (`strace` and gdb `stepi` over
-   an A-line word in a test program), and two `personality_test` instances in
-   parallel. Run with `RAM=8`.
-6. **Soak:** run `personality_test 200000` in a loop for an hour, and watch
-   `dmesg` for oopses.
+Not done from the original plan: the munmap/mprotect fault injection on the
+vcpu block, ptrace/gdb `stepi` over an A-line, two parallel instances, the
+one-hour soak, `RAM=8`, and everything on a 68030. `dmesg` showed no oops
+after the test runs. Run as non-root, the F_CACHE checks print "skipped".
+
+Kernel without the patch (main's `out/vmlinux` with this initramfs):
+`personality_test` prints the slow numbers and `prctl(PR_M68K_MACOS) failed:
+Invalid argument` (the path that returns 3; the exit status itself was hidden
+by a pipe in that run); macbox logs `kernel personality not available (Invalid
+argument), SIGILL path` and reaches the desktop (`out/unpatched/shot-150s.png`).
+
+Original plan, for reference:
+1. Unpatched kernel: `personality_test` fails the prctl (done, above).
+2. Option off: same as 1 (not re-run; it compiled).
+3. Option on: the checks above.
+4. Fault injection: munmap the vcpu page (SIGILL fallback), mprotect it
+   read-only (SIGSEGV on the first SR change), bad `vbr` (done: SIGILL).
+5. Regression: BusyBox, strace/gdb over an A-line, two instances, `RAM=8`.
+6. Soak: `personality_test 200000` in a loop for an hour.
+
+## 9. macbox integration
+
+`macbox/basilisk/main_macbox.cpp`:
+
+- **One virtual SR for both paths.** The vcpu block `macbox_vcpu` is a global;
+  its first word *is* `EmulatedSR` (`#define EmulatedSR (macbox_vcpu.sr)`;
+  `asm_support.S` uses `macbox_vcpu`). The kernel fast path, the SIGILL handler
+  (for whatever the kernel declines), the SIGUSR1 interrupt handler and
+  `EmulOpTrampoline` all read and write the same S/IPL bits, so mixing the
+  paths is safe.
+- **Opt-in** on the Mac thread just before the tick thread starts:
+  `ENABLE(&macbox_vcpu, ALINE|PRIV|CACHE|STATS)`, retried without `CACHE` on
+  `EPERM`; then `TRAPS(0, ROM end)`. `vbr = 0`. Other threads (tick, slirp,
+  input) never have it. If `prctl` fails (kernel without the patch) everything
+  stays on the SIGILL path.
+- **Forcing the old path:** `MACBOX_PERSONALITY=0` in macbox's environment, or
+  the word `nomacpers` on the kernel command line (S50macbox exports the
+  variable). `MACBOX_PERSONALITY=nostats` keeps the fast path but drops the
+  kernel counters (saves two user accesses per trap).
+- **Virtual interrupts.** `macbox_vcpu.pending` bit 1 mirrors
+  `InterruptFlags != 0` (set in `SetInterruptFlag`, cleared in
+  `ClearInterruptFlag` when the last flag goes, both under `intflag_lock`).
+  The Mac's level-1 handler (Basilisk's `EMUL_OP_IRQ`) clears the flags, so the
+  line is level-triggered as the kernel expects. The kernel then delivers the
+  level-1 interrupt itself when an emulated SR change or RTE lowers the IPL, or
+  at an A-line trap. The 60 Hz SIGUSR1 is still needed for Mac code spinning
+  without traps (e.g. waiting for Ticks). The SIGUSR1 handler now delivers only
+  when the interrupted A7 is in Mac RAM (Mac code, or macbox code called from an
+  EMUL_OP, which runs on the Mac stack); it no longer redirects code on the
+  signal stack (e.g. the SIGUSR2 sampler). An intermediate version keyed this on
+  the PC being in Mac RAM/ROM instead; that stopped delivery into
+  `EmulOpTrampoline`, and two boots with it stalled (section 11).
+- **Sampler** (`kill -USR2`): a second line `kernel personality (flags f):
+  aline N priv N irq N trap N declined N` with per-second rates. The `traps
+  total` line keeps counting only what reached the SIGILL handler.
+- `FlushCodeCache` (the cacheflush syscall for EMUL_OP BlockMove etc.) is
+  unchanged.
+
+## 10. Measurements (QEMU q800)
+
+QEMU is not cycle-accurate and the host was heavily loaded during this work
+(load average 30-100 from parallel builds and emulators), so wall-clock numbers
+from normal runs scatter by 2-3x. The comparison numbers below use
+`scripts/qemu-test.py --icount 6` (`-icount shift=6`): guest time is
+instructions x 64 ns, a 15.6 MIPS machine, so guest-side timings depend on the
+instruction count only, not on host load. Repeat runs agreed to within 3%.
+They count instructions, not cycles: memory and exception-processing costs of
+a real 68030/68040 are not in them.
+
+**Microbenchmark** (`personality_test 20000`, `trapbench 20000`, `out/pt-ic6`):
+
+| | per trap | instructions (÷ 64 ns) |
+|---|---|---|
+| SIGILL path, A-line (personality_test / trapbench) | 215 / 205 µs | ~3,300 |
+| SIGILL path, SR op | 205 µs | ~3,200 |
+| fast path, A-line, handler returns with RTS | 13.9 µs | ~215 |
+| fast path, A-line + emulated RTE (2 entries) | 26.9 µs | ~420 |
+| fast path, SR op (ORI/ANDI) | 13.4 µs | ~210 |
+
+That is 15x per trap, close to the static estimate in section 5 (about 175
+instructions on the A-line path). Without icount (host loaded) the same test
+gave 51-129 µs slow vs 1.2 µs fast: QEMU makes exceptions relatively cheaper
+and signal delivery relatively dearer than a real CPU, so do not read 40x from
+that.
+
+**TrapLoad** (`tools/trapload`: a Retro68 app in Startup Items, 6 rounds x 4000
+iterations; each iteration is ~24 A-line traps and ~4.4 SR instructions:
+Memory Manager, QuickDraw, BlockMove, TickCount, OSEventAvail;
+`ICOUNT=6 tools/trapload/series.sh 2 out/ic6`, logs in `out/ic6-*`):
+
+| | SIGILL path (`nomacpers`) | kernel fast path | |
+|---|---|---|---|
+| macbox start -> TrapLoad launched (boot to Finder + Startup Items) | 51.4 s, 51.4 s | 16.5 s, 16.4 s | 3.1x |
+| 24,000 iterations, guest wall time | 215.8 s, 215.9 s | 39.5 s, 38.3 s | 5.5x |
+| macbox CPU during the rounds: user | 24.3 s | 22.7 s | |
+| macbox CPU during the rounds: sys | 165.8 s (77% of wall) | 11.2 s (28%) | 15x less |
+| trap rates during the rounds | 2,690 A-line/s, 580 SR/s (all SIGILL) | 14,800 A-line/s, 2,700 SR/s, 0 declined | |
+
+User time hardly changes (the Mac code itself, plus the C handler on the slow
+path); system time drops by 15x. Per trap that is ~235 µs of system time on the
+slow path and ~16 µs on the fast path, both including the rest of the
+system-time load (SIGUSR1 ticks, EMUL_OP SIGILLs, which stay).
+
+Without icount, under host load, one pair gave: launch 25.3 s vs 12.9-14.6 s,
+rounds 35.4 s (user 10.6 s, sys 22.1 s) vs 5.0-5.1 s (user 1.9-2.0 s, sys
+2.5-2.8 s), i.e. 7x (`out/tl-slow1`, `out/tl-fast2`, `out/tl-fast3`; before
+`F_CACHE`, so ~1 declined CPUSHA per iteration remained on the fast path).
+
+Desktop idle was not re-measured (it is ~1.5% CPU already, see
+docs/known-issues.md). Networking (tools/nettest/run.sh) passes with the fast
+path: TCP, DNS, HTTP, ICMP, 256 KB down at 193 KB/s and up at 96 KB/s, the
+same as before (`out/net-fast`). Mouse and keyboard work (menu click, Cmd-N
+made a folder: `out/desk-final/shot-170s.png`).
+
+Estimate for real hardware, scaling the instruction counts by ~5 clocks per
+instruction on a 16 MHz 68030: SIGILL path ~1 ms per trap, fast path ~65 µs
+(A-line with an RTS return) to ~130 µs (with the dispatcher's RTE). At the
+~15,000 traps/s of TrapLoad that would still saturate an SE/30; Mac OS's
+normal rate is far lower, but section 6 items 1-2 matter at the minimum spec.
+
+## 11. Known problems and gaps
+
+- **Two stalled boots with an intermediate macbox build** (`out/tl-fast4`:
+  TrapLoad stuck in its 5-second `Delay`; `out/s1-fast-1`: stuck at "Starting
+  up..." for 10 minutes). Both had the SIGUSR1 handler keyed on the PC being in
+  Mac RAM/ROM, which drops interrupts that arrive in `EmulOpTrampoline` or in
+  `macbox_trigger_irq` and leaves them to the next A-line/IPL drop. A loop of
+  EMUL_OPs and Ticks polling without A-line traps could then starve. That is the
+  suspected cause, not a proven one: the hangs were not reproduced on purpose.
+  With the A7-based rule (the old behaviour for EMUL_OP code), all 7 macbox
+  boots with the fast path reached the desktop and finished their workload
+  (`out/w1`, `out/s2-fast-1`, `out/ic8-fast`, `out/ic6-fast-1`,
+  `out/ic6-fast-2`, `out/desk-final`, `out/net-fast`). 7 is not many. Watch for this; `mbwatch` (rootfs) prints Ticks
+  every N seconds and samples macbox when Ticks stops.
+- Not run on a 68030 at all (Snow SE/30/IIcx, real IIcx/LC II). The 030 code
+  path differs only in `flush_icache()` and frame details (section 3), but it
+  is untested.
+- TRAP redirection is not confinement (section 2.8).
+- EMUL_OPs, FSAVE/FRESTORE, MOVEC reads and STOP remain SIGILLs.
+- QEMU-only numbers; see section 10 for what icount does and does not model.
+
+### Tools
+
+- `tools/trapload/`: `build.sh` (Retro68), `make-disk.sh` (copy of
+  system753.dsk with TrapLoad in Startup Items), `run.sh OUT [kernel words]`
+  (one boot; `ICOUNT=N` for `-icount`), `series.sh N PREFIX` (alternating fast
+  and `nomacpers` runs). TrapLoad writes its state to ApplScratch ($A78) and
+  draws the per-round ticks in its window.
+- `rootfs/usr/bin/mbload`: follows TrapLoad through /proc/PID/mem and prints the
+  launch time, the rounds' guest wall time, Mac ticks and macbox user/sys CPU;
+  sends SIGUSR2 at the start and end of the rounds for trap rates.
+- `rootfs/usr/bin/mbcpu INTERVAL`: macbox user/sys CPU % every INTERVAL s.
+- `rootfs/usr/bin/mbwatch SECONDS INTERVAL`: Ticks/CPU/mailbox progress and
+  stall sampling.

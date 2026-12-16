@@ -33,6 +33,9 @@ fi
 # The folder shared with the Mac as its "Unix" volume (extfs in the prefs).
 SHARE=$(awk '$1 == "extfs" { print $2; exit }' /etc/macbox/prefs)
 [ -n "$SHARE" ] && mkdir -p "$SHARE"
+# "nomacpers" on the kernel command line forces the old SIGILL trap path
+# (same as MACBOX_PERSONALITY=0; see docs/kernel-personality.md).
+grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
 (
     cd /root
     HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1

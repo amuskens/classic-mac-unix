@@ -23,6 +23,7 @@
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/prctl.h>
 #include <stdarg.h>
 #include <string>
 using std::string;
@@ -65,11 +66,38 @@ bool CPUIs68060;
 int FPUType;
 bool TwentyFourBitAddressing;
 
-// Accessed from asm_support.S
+/*
+ *  Virtual CPU block shared with the kernel's Mac personality
+ *  (patches/kernel/, docs/kernel-personality.md). Its first word is the
+ *  virtual SR system byte, which is also EmulatedSR on the SIGILL path, so
+ *  both paths see the same supervisor bit and interrupt mask. Layout as
+ *  struct m68k_macos_vcpu in arch/m68k/include/uapi/asm/macos.h.
+ */
+struct macbox_vcpu_t {
+	uint16 sr;			// virtual SR system byte (S, IPL)
+	uint16 pending;		// bit 1: virtual level-1 IRQ asserted (InterruptFlags != 0)
+	uint32 vbr;			// Mac VBR: 0
+	uint32 alt_sp;		// inactive stack pointer (Mac OS stays in S=1)
+	uint32 reserved;
+	uint32 n_aline, n_priv, n_irq, n_slow;	// kernel counters (M68K_MACOS_F_STATS)
+	uint32 n_trap;
+};
+// Accessed from asm_support.S (EmulatedSR = first word)
 extern "C" {
-uint16 EmulatedSR;			// Emulated bits of SR (supervisor bit and interrupt mask)
+volatile macbox_vcpu_t macbox_vcpu __attribute__((aligned(4))) = { 0x2700 };
 }
+#define EmulatedSR (macbox_vcpu.sr)
 uint32 InterruptFlags = 0;
+
+#define PR_M68K_MACOS			0x4d61634f
+#define PR_M68K_MACOS_ENABLE	1
+#define PR_M68K_MACOS_DISABLE	2
+#define PR_M68K_MACOS_TRAPS		4
+#define M68K_MACOS_F_ALINE		0x1
+#define M68K_MACOS_F_PRIV		0x2
+#define M68K_MACOS_F_STATS		0x4
+#define M68K_MACOS_F_CACHE		0x8
+static int personality_flags;		// 0: SIGILL path for everything
 
 char *vde_sock = NULL;
 
@@ -129,10 +157,14 @@ bool PrefsEditor(void) { return true; }
  *  Interrupt flags
  */
 
+// macbox_vcpu.pending mirrors InterruptFlags != 0 (a level-triggered
+// level-1 line): with the kernel personality, the kernel delivers the
+// interrupt itself as soon as an emulated SR change or RTE lowers the IPL.
 void SetInterruptFlag(uint32 flag)
 {
 	pthread_mutex_lock(&intflag_lock);
 	InterruptFlags |= flag;
+	macbox_vcpu.pending = 1 << 1;
 	pthread_mutex_unlock(&intflag_lock);
 }
 
@@ -140,6 +172,8 @@ void ClearInterruptFlag(uint32 flag)
 {
 	pthread_mutex_lock(&intflag_lock);
 	InterruptFlags &= ~flag;
+	if (!InterruptFlags)
+		macbox_vcpu.pending = 0;
 	pthread_mutex_unlock(&intflag_lock);
 }
 
@@ -314,6 +348,13 @@ static void sigirq_handler(int sig, siginfo_t *si, void *uc)
 	if (EmulatedSR & 0x0700)	// Virtual interrupts masked
 		return;
 	greg_t *g = GREGS(uc);
+	// Only when running on the Mac stack (Mac code, or macbox code called
+	// from an EMUL_OP, which runs on the Mac stack and returns with RTE
+	// semantics intact). Never on the signal stack (e.g. inside the SIGUSR2
+	// sampler): the interrupt stays pending for the next tick or, with the
+	// kernel personality, for the next IPL drop or A-line trap.
+	if ((uint32)g[R_A7] >= RAMSize)
+		return;
 	uint32 a7 = g[R_A7];
 	a7 -= 2; WriteMacInt16(a7, 0x64);			// format 0, vector offset 0x64
 	a7 -= 4; WriteMacInt32(a7, g[R_PC]);
@@ -677,6 +718,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	greg_t *g = GREGS(uc);
 	static uint64 last_t;
 	static uint32 last_a, last_e, last_p, last_i;
+	static uint32 last_ka, last_kp, last_ki, last_ks, last_kt;
 	uint64 now = GetTicks_usec();
 	double dt = last_t ? (now - last_t) / 1e6 : 0;
 	char buf[512];
@@ -694,6 +736,23 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	write(2, "\n", 1);
+	if (personality_flags) {
+		// Kernel fast path counters (zero without M68K_MACOS_F_STATS).
+		// The SIGILL counters above then only count what the kernel declined.
+		uint32 ka = macbox_vcpu.n_aline, kp = macbox_vcpu.n_priv, ki = macbox_vcpu.n_irq, ks = macbox_vcpu.n_slow;
+		uint32 kt = macbox_vcpu.n_trap;
+		n = snprintf(buf, sizeof buf, "  kernel personality (flags %x): aline %u priv %u irq %u trap %u declined %u",
+			personality_flags, ka, kp, ki, kt, ks);
+		write(2, buf, n);
+		if (dt > 0) {
+			n = snprintf(buf, sizeof buf, "   per second: aline %.0f priv %.0f irq %.0f trap %.0f declined %.0f",
+				(ka - last_ka) / dt, (kp - last_kp) / dt, (ki - last_ki) / dt, (kt - last_kt) / dt, (ks - last_ks) / dt);
+			write(2, buf, n);
+		}
+		write(2, "\n", 1);
+		last_ka = ka; last_kp = kp; last_ki = ki; last_ks = ks; last_kt = kt;
+	} else
+		write(2, "  kernel personality: off (SIGILL path)\n", 40);
 	write(2, "  recent traps (oldest first):", 30);
 	uint32 end = ring_pos;
 	for (uint32 k = end - TRAP_RING; k != end; k++) {
@@ -908,6 +967,45 @@ int main(int argc, char **argv)
 	sa.sa_sigaction = sigirq_handler;
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
 	if (sigaction(SIG_IRQ, &sa, NULL) < 0) { perror("macbox: sigaction SIG_IRQ"); return 1; }
+
+	// Kernel Mac personality: A-line traps and SR instructions on the
+	// kernel fast path instead of SIGILL (docs/kernel-personality.md).
+	// MACBOX_PERSONALITY=0 (environment, or on the kernel command line)
+	// forces the SIGILL path; MACBOX_PERSONALITY=nostats skips the kernel's
+	// trap counters. Without the kernel patch the prctl fails with EINVAL and
+	// everything stays on the SIGILL path, which handles whatever the kernel
+	// declines in any case.
+	{
+		const char *pe = getenv("MACBOX_PERSONALITY");
+		if (pe && strcmp(pe, "0") == 0)
+			printf("macbox: kernel personality disabled by MACBOX_PERSONALITY=0 (SIGILL path)\n");
+		else {
+			// F_CACHE: CPUSH/CINV/MOVEC to CACR in the kernel too (the
+			// 68040 ROM flushes after every BlockMove); needs root.
+			int fl = M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_CACHE;
+			if (!pe || strcmp(pe, "nostats") != 0)
+				fl |= M68K_MACOS_F_STATS;
+			macbox_vcpu.vbr = 0;		// Mac vectors at address 0
+			macbox_vcpu.alt_sp = 0;
+			int r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			if (r < 0 && errno == EPERM) {
+				fl &= ~M68K_MACOS_F_CACHE;
+				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			}
+			if (r == 0) {
+				personality_flags = fl;
+				// TRAP #n from Mac RAM/ROM goes to the Mac's own vectors
+				// ($80 + 4n) instead of being a Linux system call (TRAP #0)
+				// or a SIGILL. Not a sandbox: Mac code can still jump into
+				// macbox's code, which shares the address space.
+				bool traps = prctl(PR_M68K_MACOS, PR_M68K_MACOS_TRAPS,
+				                   (unsigned long)RAMBaseMac, (unsigned long)(ROMBaseMac + ROMSize), 0) == 0;
+				printf("macbox: kernel personality on (A-line and SR fast path, flags %x%s)\n",
+				       fl, traps ? ", Mac TRAPs to Mac vectors" : "");
+			} else
+				printf("macbox: kernel personality not available (%s), SIGILL path\n", strerror(errno));
+		}
+	}
 
 	// 60Hz tick
 	tick_thread_active = pthread_create(&tick_thread, NULL, tick_func, NULL) == 0;

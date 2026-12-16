@@ -1,0 +1,22 @@
+#!/bin/sh
+# mbwatch [SECONDS] [INTERVAL]: print macbox progress every INTERVAL s (10):
+# uptime, Mac Ticks ($16A), user/sys CPU ticks, TrapLoad mailbox ($A78).
+# If Ticks stops advancing for two intervals, take three SIGUSR2 samples and
+# print the log tail (stall diagnosis).
+end=${1:-600}; iv=${2:-10}
+pid=$(pidof macbox) || { echo "mbwatch: macbox not running"; exit 1; }
+rd() { dd if=/proc/$pid/mem bs=$1 skip=$2 count=$3 2>/dev/null | hexdump -v -e '16/1 "%02x"'; }
+last=; same=0; t=0
+while [ $t -lt $end ] && [ -d /proc/$pid ]; do
+    set -- $(cat /proc/$pid/stat); u=${14}; s=${15}
+    read up _ < /proc/uptime
+    tk=$((0x$(rd 2 181 2)))
+    echo "mbwatch up=$up ticks=$tk user=$u sys=$s mbox=$(rd 8 335 2)"
+    if [ "$tk" = "$last" ]; then same=$((same + 1)); else same=0; fi
+    if [ $same -ge 2 ]; then
+        echo "mbwatch: Ticks stalled at $tk"
+        kill -USR2 $pid; sleep 3; kill -USR2 $pid; sleep 3; kill -USR2 $pid; sleep 1
+        tail -n 80 /var/log/macbox.log; exit 1
+    fi
+    last=$tk; sleep $iv; t=$((t + iv))
+done

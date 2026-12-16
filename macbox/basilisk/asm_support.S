@@ -87,10 +87,10 @@ exectrapret:
 		.type	EmulOpTrampoline,@function
 EmulOpTrampoline:
 		movel	%sp,%a0			| a0 -> saved registers
-		movew	EmulatedSR,%d0		| save EmulatedSR, disable interrupts
+		movew	macbox_vcpu,%d0		| save EmulatedSR (= macbox_vcpu.sr), disable interrupts
 		movew	%d0,%sp@-
 		oriw	#0x0700,%d0
-		movew	%d0,EmulatedSR
+		movew	%d0,macbox_vcpu
 
 		movel	%a0,%sp@-		| arg 2: M68kRegisters *
 		movel	%a0@(66),%a1		| saved PC
@@ -101,7 +101,7 @@ EmulOpTrampoline:
 		addql	#8,%sp
 
 		movew	%sp@+,%d0		| restore EmulatedSR
-		movew	%d0,EmulatedSR
+		movew	%d0,macbox_vcpu
 		andiw	#0x0700,%d0
 		bnes	1f
 		tstl	InterruptFlags

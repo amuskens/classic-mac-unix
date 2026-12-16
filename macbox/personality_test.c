@@ -12,7 +12,9 @@
  *    user mode with stack switching and a virtual privilege violation,
  *    virtual interrupt delivery from the kernel when the IPL drops, and
  *    delivery from a SIGALRM handler (the userspace half of the design),
- *    fork inheritance, exec clearing, DISABLE.
+ *    fork inheritance, exec clearing, DISABLE.  Cache instructions
+ *    (M68K_MACOS_F_CACHE), TRAP #n from the guest range (PR_M68K_MACOS_TRAPS),
+ *    and the SIGILL fallbacks for an unusable vector table.
  * 4. Fast-path timings, printed in trapbench's format.
  *
  * Exit status: 0 all passed, 1 a check failed, 3 kernel lacks the prctl.
@@ -29,6 +31,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 
@@ -39,6 +42,9 @@
 #define PR_M68K_MACOS_DISABLE	2
 #define PR_M68K_MACOS_GET	3
 #endif
+#ifndef PR_M68K_MACOS_TRAPS
+#define PR_M68K_MACOS_TRAPS	4
+#endif
 
 struct m68k_macos_vcpu {
 	uint16_t sr;
@@ -47,11 +53,13 @@ struct m68k_macos_vcpu {
 	uint32_t alt_sp;
 	uint32_t reserved;
 	uint32_t n_aline, n_priv, n_irq, n_slow;
+	uint32_t n_trap;
 };
 
 #define M68K_MACOS_F_ALINE	0x1
 #define M68K_MACOS_F_PRIV	0x2
 #define M68K_MACOS_F_STATS	0x4
+#define M68K_MACOS_F_CACHE	0x8
 
 #define SR_S	0x2000
 #define SR_IPL	0x0700
@@ -62,6 +70,7 @@ uint32_t vectors[256] __attribute__((aligned(4)));
 volatile uint32_t aline_count, irq_count, irq1_count, priv_count;
 volatile uint32_t last_pc, last_fv, priv_pc, irq_seen_progress, progress;
 volatile uint32_t stop_flag;
+volatile uint32_t trap_count, trap_nr;
 static uint8_t user_stack[4096] __attribute__((aligned(4)));
 
 /* ---- "Mac code": handlers and test sequences, run with the personality on */
@@ -70,6 +79,8 @@ void aline_rts(void), aline_rte(void), aline_super(void);
 void priv_handler(void), irq2_handler(void), irq1_handler(void);
 long test_smode(void), test_irq(void), spin_until_stop(void);
 void aline_insn(void), smode_ori(void);
+void trap_handler(void), after_trap0(void);
+long do_trap0(void), do_trap5(void);
 
 __asm__(
 "	.text\n"
@@ -172,6 +183,31 @@ __asm__(
 "	moveq	#0,%d0\n"
 "	rts\n"
 
+/* TRAP #n handler: record the frame, RTE (emulated by the kernel). */
+"	.globl trap_handler\n"
+"trap_handler:\n"
+"	addql	#1,trap_count\n"
+"	movel	%sp@(2),last_pc\n"
+"	clrl	last_fv\n"
+"	movew	%sp@(6),last_fv+2\n"
+"	rte\n"
+
+/* TRAP #0 with d0 = SYS_getpid: returns d0 (getpid's result if it was a
+ * system call, SYS_getpid if it went to the guest vector). */
+"	.globl do_trap0\n"
+"do_trap0:\n"
+"	movel	trap_nr,%d0\n"
+"	trap	#0\n"
+"	.globl after_trap0\n"
+"after_trap0:\n"
+"	rts\n"
+
+"	.globl do_trap5\n"
+"do_trap5:\n"
+"	movel	trap_nr,%d0\n"
+"	trap	#5\n"
+"	rts\n"
+
 "	.globl aline_insn\n"
 "aline_insn:\n"
 "	.short	0xA9FF\n"
@@ -206,6 +242,9 @@ static long macos_prctl(long op, unsigned long a3, unsigned long a4)
 
 /* ---- slow path: SIGILL handler as in trapbench */
 static volatile unsigned long slow_atraps, slow_sr_ops, unexpected_sigill;
+static volatile unsigned long trap_sigills;
+static unsigned expected_slow;		/* deliberate fallbacks (n_slow) */
+static volatile int expect_trap_sigill;
 static volatile uint16_t slow_virt_sr = 0x2000;
 static int slow_mode;
 
@@ -217,6 +256,10 @@ static void on_sigill(int sig, siginfo_t *si, void *uc_)
 	uint16_t op = pc[0];
 
 	(void)sig; (void)si;
+	if (expect_trap_sigill) {	/* TRAP: the PC is already past it */
+		trap_sigills++;
+		return;
+	}
 	if (slow_mode) {
 		if ((op & 0xF000) == 0xA000) {
 			slow_atraps++;
@@ -463,6 +506,105 @@ static void tests(void)
 		check(v->pending == 0 && (v->sr & SR_IPL) == 0, "all acked, IPL back to 0");
 	}
 
+	printf("cache instructions (M68K_MACOS_F_CACHE)\n");
+	{
+		unsigned long u0 = unexpected_sigill;
+		uint32_t p0 = v->n_priv;
+		int is040 = 0;
+		char line[128];
+		FILE *f = fopen("/proc/cpuinfo", "r");
+
+		while (f && fgets(line, sizeof line, f))
+			if (!strncmp(line, "CPU:", 4) && (strstr(line, "68040") || strstr(line, "68060")))
+				is040 = 1;
+		if (f)
+			fclose(f);
+		/* without the flag: declined, SIGILL as before */
+		__asm__ volatile("moveq #0,%%d0\n\t.short 0x4e7b,0x0002" ::: "d0", "cc", "memory");
+		check(unexpected_sigill == u0 + 1, "MOVEC D0,CACR without F_CACHE: SIGILL");
+		expected_slow++;
+		unexpected_sigill = u0;
+		if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+				M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS |
+				M68K_MACOS_F_CACHE) != 0) {
+			printf("  (F_CACHE refused: %s; needs CAP_SYS_ADMIN, skipped)\n", strerror(errno));
+		} else {
+			p0 = v->n_priv;
+			__asm__ volatile("moveq #0,%%d0\n\t.short 0x4e7b,0x0002" ::: "d0", "cc", "memory");
+			check(unexpected_sigill == u0 && v->n_priv == p0 + 1, "MOVEC D0,CACR emulated (cache flush)");
+			__asm__ volatile("moveq #0,%%d0\n\t.short 0x4e7b,0x0801" ::: "d0", "cc", "memory");
+			check(unexpected_sigill == u0 + 1, "MOVEC D0,VBR still declined (SIGILL)");
+			expected_slow++;
+			unexpected_sigill = u0;
+			if (is040) {
+				p0 = v->n_priv;
+				__asm__ volatile(".short 0xf4f8\n\t.short 0xf4d8\n\t.short 0xf478" ::: "memory");
+				check(unexpected_sigill == u0 && v->n_priv == p0 + 3,
+				      "CPUSHA BC / CINVA BC / CPUSHA DC emulated (68040)");
+			}
+			macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+				    M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS);
+		}
+	}
+
+	printf("TRAP #n from the guest code range\n");
+	{
+		long d0;
+		pid_t pid = getpid();
+
+		trap_nr = SYS_getpid;
+		check(macos_prctl(PR_M68K_MACOS_TRAPS, (unsigned long)mac_code_end,
+				  (unsigned long)mac_code_start) == -1 && errno == EINVAL,
+		      "TRAPS rejects lo > hi");
+		check(macos_prctl(PR_M68K_MACOS_TRAPS, (unsigned long)mac_code_start,
+				  (unsigned long)mac_code_end) == 0, "PR_M68K_MACOS_TRAPS [mac_code_start, end)");
+		vectors[32] = (uint32_t)trap_handler;
+		vectors[37] = (uint32_t)trap_handler;
+		trap_count = 0;
+		d0 = do_trap0();
+		check(trap_count == 1 && d0 == SYS_getpid, "TRAP #0 -> vbr[32], not a system call");
+		check(last_fv == 0x0080 && last_pc == (uint32_t)after_trap0,
+		      "frame format $0, vector offset $80, PC = next instruction");
+		check(getpid() == pid, "system calls from host code still work");
+		do_trap5();
+		check(trap_count == 2 && last_fv == 0x0094, "TRAP #5 -> vbr[37]");
+		check(v->n_trap >= 2, "kernel counter n_trap");
+		vectors[32] = 0;
+		expect_trap_sigill = 1;
+		d0 = do_trap0();
+		expect_trap_sigill = 0;
+		check(trap_sigills == 1 && d0 == SYS_getpid,
+		      "TRAP #0 with vbr[32] = 0: SIGILL, still no system call");
+		expected_slow++;
+		check(macos_prctl(PR_M68K_MACOS_TRAPS, 0, 0) == 0, "TRAPS 0,0 turns it off");
+		d0 = do_trap0();
+		check(d0 == pid, "TRAP #0 is a system call again");
+		expect_trap_sigill = 1;
+		trap_sigills = 0;
+		do_trap5();
+		expect_trap_sigill = 0;
+		check(trap_sigills == 1, "TRAP #5 outside a range: SIGILL as before");
+	}
+
+	printf("fallbacks to SIGILL\n");
+	{
+		uint32_t vbr = v->vbr;
+
+		slow_mode = 1;
+		slow_atraps = 0;
+		v->vbr = 0x1000;		/* unmapped */
+		__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+		v->vbr = vbr;
+		check(slow_atraps == 1, "vector table unreadable: A-line raises SIGILL");
+		vectors[10] = (uint32_t)aline_rts + 1;	/* odd handler */
+		__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+		check(slow_atraps == 2, "odd handler address: A-line raises SIGILL");
+		expected_slow += 2;
+		vectors[10] = (uint32_t)aline_rts;
+		slow_mode = 0;
+		slow_atraps = 0;
+	}
+
 	printf("process semantics\n");
 	{
 		pid_t pid = fork();
@@ -535,9 +677,10 @@ int main(int argc, char **argv)
 	/* 3. correctness */
 	tests();
 	check(unexpected_sigill == 0, "no trap fell back to SIGILL");
-	printf("kernel counters: aline=%u priv=%u irq=%u slow=%u\n",
-	       macos_vcpu.n_aline, macos_vcpu.n_priv, macos_vcpu.n_irq, macos_vcpu.n_slow);
-	check(macos_vcpu.n_slow == 0, "kernel counter n_slow == 0");
+	printf("kernel counters: aline=%u priv=%u irq=%u trap=%u slow=%u (deliberate: %u)\n",
+	       macos_vcpu.n_aline, macos_vcpu.n_priv, macos_vcpu.n_irq, macos_vcpu.n_trap,
+	       macos_vcpu.n_slow, expected_slow);
+	check(macos_vcpu.n_slow == expected_slow, "kernel counter n_slow = deliberate fallbacks only");
 
 	/* 4. fast path timings (stats off, as in production) */
 	macos_prctl(PR_M68K_MACOS_DISABLE, 0, 0);

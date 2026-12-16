@@ -25,6 +25,8 @@ ap.add_argument("--at", action="append", default=[], help="SECS:shell command ty
 ap.add_argument("--wait-for", help="after the timed events, wait up to --wait-secs for this text on the serial console")
 ap.add_argument("--wait-secs", type=float, default=600)
 ap.add_argument("--qemu-arg", action="append", default=[], help="extra QEMU argument, repeatable (e.g. --qemu-arg=-icount --qemu-arg=shift=8)")
+ap.add_argument("--icount", type=int, help="QEMU -icount shift=N: guest time = instructions x 2^N ns, "
+                "so guest-side timings no longer depend on host load (8 = ~3.9 MIPS, 68030 class)")
 a = ap.parse_args()
 cmds = a.cmd or ["uname -a", "cat /proc/hardware", "free", "cat /proc/meminfo | head -5",
                  "ifconfig eth0", "ls /dev/fb* /dev/input", "trapbench 20000"]
@@ -44,7 +46,8 @@ qemu = subprocess.Popen(
      "-append", ("console=tty0 console=ttyS0 " + a.append).strip(),
      "-display", "none", "-serial", "stdio", "-g", "800x600x8",
      "-monitor", f"unix:{mon},server,nowait",
-     "-nic", "user,model=dp83932"] + disk_args + a.qemu_arg,
+     "-nic", "user,model=dp83932"] + disk_args
+    + (["-icount", f"shift={a.icount}"] if a.icount is not None else []) + a.qemu_arg,
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
 os.set_blocking(qemu.stdout.fileno(), False)
 log = open(f"{a.out}/serial.log", "wb")

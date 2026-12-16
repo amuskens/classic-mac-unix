@@ -123,3 +123,6 @@ CONFIG_NET_VENDOR_8390=y
 CONFIG_MAC8390=y
 CONFIG_TUN=y
 CONFIG_ATALK=y
+
+# --- macbox: A-line/SR fast path (patches/kernel/, docs/kernel-personality.md) ---
+CONFIG_M68K_MACOS_PERSONALITY=y
