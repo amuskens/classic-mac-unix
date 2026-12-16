@@ -58,7 +58,7 @@ static OSErr call(PB *p, int code, unsigned long stream)
 /* ---------------------------------------------------------------- output */
 static WindowPtr win;
 static int line_y = 16;
-static char report[2048];
+static char report[3072];
 
 static void out(const char *fmt, ...)
 {
@@ -310,6 +310,29 @@ static unsigned long dns_lookup(unsigned long server, const char *name)
 	return addr;
 }
 
+/* Open a TCP connection and leave it open and idle (run.sh measures what
+ * an idle connection costs macbox's slirp thread). */
+static char idle_buf[4096];
+
+static void tcp_hold(unsigned long host, unsigned port)
+{
+	PB p;
+	OSErr err;
+	memset(&p, 0, sizeof p);
+	W32(&p, 32, (unsigned long)idle_buf);
+	W32(&p, 36, sizeof idle_buf);
+	if ((err = call(&p, TCPCreate, 0)) != noErr) { out("  TCPCreate error %d", err); return; }
+	unsigned long stream = R32(&p, 28);
+	memset(&p, 0, sizeof p);
+	W8(&p, 32, 15); W8(&p, 33, 1); W8(&p, 34, 0xC0); W8(&p, 35, 15);
+	W32(&p, 36, host);
+	W16(&p, 40, port);
+	if ((err = call(&p, TCPActiveOpen, stream)) != noErr)
+		out("  TCPActiveOpen %s:%u error %d", ipstr(host), port, err);
+	else
+		out("  connected %s:%u from local port %u, left open", ipstr(host), port, R16(&p, 46));
+}
+
 /* ---------------------------------------------------------------- ICMP */
 /* ipctlEchoICMP returns once the request is sent. When the reply arrives
  * (or the timeout expires) MacTCP calls icmpCompletion at interrupt time
@@ -341,7 +364,8 @@ static int echo_fields(unsigned long a, unsigned long *out_t, unsigned long *in_
 	return *in_t != 0 && *in_t >= *out_t;
 }
 
-static void ping(unsigned long host)
+/* One echo; verbose prints the details. Returns 1 if the reply came back. */
+static int ping(unsigned long host, int verbose)
 {
 	static PB p;
 	static char data[] = "macbox ping";
@@ -358,17 +382,22 @@ static void ping(unsigned long host)
 		;
 	if (err != noErr) {
 		out("ICMP echo %s: error %d", ipstr(host), err);
-		return;
+		return 0;
 	}
-	out("ICMP echo %s: completion %s after %lu ticks (A0 %08lx, arg %08lx)", ipstr(host),
-	    echo_done ? "called" : "NOT called", TickCount() - t0, echo_a0, echo_sp4);
+	if (verbose)
+		out("ICMP echo %s: completion %s after %lu ticks (A0 %08lx, arg %08lx)", ipstr(host),
+		    echo_done ? "called" : "NOT called", TickCount() - t0, echo_a0, echo_sp4);
 	unsigned long o, in;
 	unsigned n;
 	char *d;
-	if (echo_fields(echo_a0, &o, &in, &n, &d) || echo_fields(echo_sp4, &o, &in, &n, &d))
-		out("  reply: round trip %lu ticks, %u bytes echoed: %.*s", in - o, n, n < 20 ? n : 20, d);
-	else
+	if (echo_done && (echo_fields(echo_a0, &o, &in, &n, &d) || echo_fields(echo_sp4, &o, &in, &n, &d))) {
+		if (verbose)
+			out("  reply: round trip %lu ticks, %u bytes echoed: %.*s", in - o, n, n < 20 ? n : 20, d);
+		return 1;
+	}
+	if (verbose)
 		out("  no echo result in either block");
+	return 0;
 }
 
 /* ---------------------------------------------------------------- main */
@@ -416,15 +445,26 @@ int main(void)
 		if (eol) *eol = 0;
 		out("  status line: %.80s", reply);
 
-		ping(IP(10, 0, 2, 2));
+		/* MacTCP drops a reply that arrives before it has queued the
+		 * request (docs/networking.md, receive gate): ping repeatedly. */
+		{
+			int ok = ping(IP(10, 0, 2, 2), 1);
+			unsigned long t0 = TickCount();
+			for (int i = 1; i < 10; i++)
+				ok += ping(IP(10, 0, 2, 2), 0);
+			out("ICMP echo 10.0.2.2: %d/10 replies (%lu ticks for the last 9)", ok, TickCount() - t0);
+		}
 
 		out("TCP download 256 KB from Linux 10.0.2.2:7779");
 		tcp_bulk(IP(10, 0, 2, 2), 7779, 262144, 0);
 		out("TCP upload 256 KB to Linux 10.0.2.2:7780");
 		tcp_bulk(IP(10, 0, 2, 2), 7780, 262144, 1);
 
+		out("idle TCP connection to Linux 10.0.2.2:7781");
+		tcp_hold(IP(10, 0, 2, 2), 7781);
+
 		out("report to Linux 10.0.2.2:7778");
-		static char rep[2048];
+		static char rep[3072];
 		strcpy(rep, report);
 		tcp_exchange(IP(10, 0, 2, 2), 7778, rep, reply, 200);
 	}
