@@ -266,10 +266,10 @@ note("Mac agent running")
 if uid == "0":
     # root (rootshell) is served by every box (SO_PEERCRED), but mactool
     # looks for root's own /run/macbox/0: point it at the box's socket
-    rc, out = sh("awk '/^Uid:/ {print $2}' /proc/$(pidof macbox | cut -d' ' -f1)/status")
-    box = out.strip().splitlines()[-1].strip() if out.strip() else "0"
-    sh(f"export MACBOX_TOOLBOX=/run/macbox/{box}/toolbox")
-    note(f"root shell: MACBOX_TOOLBOX=/run/macbox/{box}/toolbox")
+    rc, out = sh("ls -d /run/macbox/[1-9]*/toolbox | head -1")
+    sock = out.strip().splitlines()[-1].strip() if out.strip() else "/run/macbox/0/toolbox"
+    sh(f"export MACBOX_TOOLBOX={sock}")
+    note(f"root shell: MACBOX_TOOLBOX={sock}")
 time.sleep(25)        # let the Finder and Note Pad settle
 shot("01-desktop")
 last_req = 0
