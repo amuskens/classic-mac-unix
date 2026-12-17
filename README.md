@@ -71,6 +71,13 @@ System 7 will use Retro68 from `~/repo/toolchain`.
    on the screen before the first shell of each session, and extra Macs
    (`macbox-run`) have no Terminal by default.
 
+## Status and roadmap
+
+What is built, the design decisions and the open items (one app per Mac,
+printing through a Linux AppleTalk LaserWriter, serial passthrough, the OS
+X-style filesystem, real-hardware testing) are in
+[docs/roadmap.md](docs/roadmap.md).
+
 ## Open design questions
 
 - **24-bit ROMs.** The SE/30 and IIcx ROMs are not 32-bit clean. A macbox
