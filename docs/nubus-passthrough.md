@@ -139,41 +139,71 @@ Not `/dev/mem`: that would expose the whole bus and RAM, needs
   non-blocking, `poll` works). `write` of 1 unmasks, 0 masks. The slot is
   masked from boot (`IRQF_NO_AUTOEN`) until an opener unmasks it, and
   `release` masks it again: a card that Mac OS left interrupting before
-  Penguin booted Linux, or whose macbox died, stays quiet with nobody to
-  serve it. Unmasking while the card still asserts gives an interrupt at
-  once (level semantics; see below for how that works on VIA2).
+  Penguin booted Linux, or whose macbox died, never reaches the handler.
+  It can still hold its /NMRQ line low; on VIA2 machines the other slots
+  are then served by polling (below). Unmasking while the card still
+  asserts gives an interrupt at once (level semantics).
 - `probe` refuses the slot that holds Linux's boot console
   (`mac_bi_data.videoaddr`).
 - `arch/m68k/mac/via.c`: the VIA2 slot dispatcher no longer spins on a
-  disabled slot that still asserts /NMRQ (section 10, E).
+  slot line that stays low (section 10, E and G).
 
-**VIA2: one slot is masked without masking the others** [code:
-`arch/m68k/mac/via.c`; test: section 10, F]. On VIA2 machines (Mac II, IIx,
-IIcx, SE/30, Quadra 610/650/700/800, QEMU q800) all slot /NMRQ lines are
-ORed into one edge-triggered input, CA1, and the VIA cannot mask one slot.
-Upstream Linux therefore masks CA1, i.e. **every** slot, while any slot
-IRQ is disabled. That is harmless for a Linux driver that disables its
-IRQ for microseconds, but a passthrough slot stays masked from the card's
-interrupt until the Mac driver has run, which can be forever (Mac OS has
-interrupts off, the card's driver is not open, macbox died). On a IIcx or
-Quadra that would stall a NuBus Ethernet card (mac8390) and, on the
-Quadras, the built-in Ethernet on the slot-9 line.
+**VIA2: one slot is masked without masking the others, and a line that
+stays low cannot silence the others** [code: `arch/m68k/mac/via.c`;
+test: section 10, F and G]. On VIA2 machines (Mac II, IIx, IIcx, SE/30,
+Quadra 610/650/700/800/900/950, QEMU q800) all slot /NMRQ lines are ORed into one
+edge-triggered input, CA1, and the VIA cannot mask one slot. CA1 sees a
+falling edge only when a line goes low while **all** lines are high: as
+long as any line stays low, no slot gets another interrupt. Upstream
+Linux handles this by masking CA1 (every slot) while any slot IRQ is
+disabled, and its dispatcher loops until every line is high, i.e. it
+assumes every handler quiets its card at once. Neither holds for a
+passthrough slot, which stays masked until the Mac driver has run: that
+can be forever (Mac OS has interrupts off, the card's driver is not open,
+macbox is stopped or died, or the card was left interrupting by Mac OS
+before Linux booted and nobody has opened it). On a IIcx or Quadra that
+would stall a NuBus Ethernet card (mac8390) or any other slot card.
 
-So patch 0051 masks a passthrough slot **in software only**
-(`via_nubus_set_soft_mask()`): `disable_irq()` sets a bit, the dispatcher
-skips that slot, CA1 stays enabled. While a masked slot holds its line
-low, CA1 sees no edge when another slot interrupts, so a timer reads the
-slot lines once per jiffy (10 ms at HZ=100) and dispatches the other
-slots itself for as long as that lasts; it also dispatches a slot that is
-unmasked while its line is already low (no edge will come for it). A slot
-held for more than 5 s is logged once (`via: NuBus slot C has held its
-interrupt line for 5 s while masked; polling the other slots every 10
-ms`). Cost: other slots can see up to 10 ms extra latency while the
-passthrough card is waiting for macbox, which is normally well under a
-millisecond per interrupt, and a 100 Hz timer while a card is stuck.
-Normal Linux drivers keep upstream behaviour. RBV machines (IIci, IIsi)
-and the LC family's V8 mask per slot in hardware and do not use this; OSS
-machines (IIfx, Quadra 900/950) mask per slot in the OSS.
+Patch 0051 therefore:
+
+- masks a passthrough slot **in software only**
+  (`via_nubus_set_soft_mask()`): `disable_irq()` sets a bit, the
+  dispatcher skips that slot, CA1 stays enabled;
+- keeps one invariant: **whenever a slot line is left low, a poll runs
+  until all lines are high again.** The CA1 dispatcher handles each slot
+  at most 8 times per interrupt and never a disabled or software-masked
+  one; if it returns with any line low (a masked slot, a slot with no
+  handler, a disabled slot, a handler that did not quiet its card), and
+  whenever a slot is masked or unmasked, at boot, and when the
+  passthrough mask is set, it starts a timer. The timer reads the slot
+  lines once per jiffy (10 ms at HZ=100), dispatches the slots that can
+  be served, and re-arms itself while any line is low or any slot is
+  disabled. Once all lines are high, the next assertion is a CA1 edge
+  again, so stopping is safe;
+- tracks each line: one held low for 5 s is logged once with the reason
+  (`via: NuBus slot C has held its interrupt line for 5 s (masked for its
+  user (nubus-pt)); polling the other slots every 10 ms`; other reasons:
+  `no handler`, `disabled`, `its handler does not quiet the card`), and
+  its release is logged too.
+
+Side effects for ordinary Linux drivers: a card with no driver that
+asserts (Mac OS left it on) no longer hangs the boot in the dispatcher;
+while any slot is disabled with `disable_irq()`, the other slots are
+polled instead of waiting for CA1 to be unmasked.
+
+Cost: while a line is held, the other slots' interrupts are taken by the
+poll, i.e. **up to 10 ms latency** (HZ=100), and a handler whose card
+keeps re-asserting is called at most 100 times a second. For a NuBus
+Ethernet card (mac8390) that means much lower throughput and more
+receive-ring overruns for as long as the passthrough card holds its line:
+while macbox is stopped (SIGSTOP, Ctrl-Z), while Mac OS runs with
+interrupts off, or while a card's VBL is left on with no macbox. In normal
+operation macbox serves the card within about a millisecond and the
+others get their CA1 edges as usual. A 100 Hz timer runs while a line is
+stuck. Normal Linux drivers keep upstream behaviour otherwise. RBV
+machines (IIci, IIsi) and the LC family's V8 mask per slot in hardware
+and do not use this; the IIfx (OSS) masks per slot in
+the OSS.
 
 ## 5. The macbox side (`macbox/basilisk/nubus_pt.cpp`)
 
@@ -474,10 +504,12 @@ the first VBL: QEMU's monitor showed the CPU at SR `2200` looping in
 `via_nubus_irq` (`arch/m68k/mac/via.c`), which re-reads port A until no
 slot asserts /NMRQ, and calls the handler of a *disabled* slot again and
 again. A level interrupt masked by its handler (the whole point of the
-UIO-style forwarding) therefore locks the machine. Patch 0051 now makes
-the re-check skip disabled slots (they were dispatched once and stay
-pending). This affects any Linux driver that masks a slot IRQ while the
-card still asserts it, not only passthrough [code + test].
+UIO-style forwarding) therefore locks the machine. Patch 0051 now
+dispatches each slot at most 8 times per CA1 interrupt and never a
+disabled or software-masked one; a line still low after that is left to
+the slot poll (section 4). This affects any Linux driver that masks a slot
+IRQ while the card still asserts it, and any card with no driver that
+asserts (G), not only passthrough [code + test].
 
 **F. Other slots keep their interrupts while the passthrough slot is
 masked** (review fixes: software masking in via.c, slot masked until
@@ -524,6 +556,63 @@ for 2 s (...); still trying`, retries ten times a second (`kernel IRQs
 1211, serviced 0` after about 125 s), and slot D meanwhile took **300
 interrupts at 60.2/s**.
 
+**G. A masked slot asserting with no mask change, against a real Linux
+driver in the other slot** (second review: the poll used to start only
+from `enable_irq`/`disable_irq`, so a passthrough card asserting from
+boot, or after its user had gone, starved every other slot; fixed by the
+"line left low" invariant in section 4). Test kernels with
+`tools/nubus-testcard/kernel` (`KERNEL_EXTRA=tools/nubus-testcard/kernel
+scripts/build.sh` builds `out/vmlinux-test`; never shipped): slot D is
+driven by `nubus-testcard`, an ordinary Linux NuBus driver with a level
+slot interrupt (the test card's VBL, which it acknowledges in its
+handler), and `nubus_testcard.assert=c` / `assert_late=c` turns on slot
+C's VBL and leaves it unacknowledged, before or after nubus-pt has masked
+C. `old` is patch 0051 before this fix (commit 2fe8afe), `new` is 0051 as
+now; both on the tree merged with main (personality, accounts). [test]
+
+QEMU's VIA2 drives CA1 from whichever slot line changed *last*, not the
+wired-OR, so any acknowledge of D's card raises CA1 again and D's next
+interrupt is an edge even while C holds its line. Only D's *first*
+interrupt behaves as on hardware: `run=2` enables D's VBL without an
+acknowledge first, so that interrupt makes no edge while C is low. That is
+exactly the situation of the review: on hardware every interrupt of D
+would be in it. The later interrupts in QEMU mostly arrive as edges; on
+hardware the poll carries them (10 ms latency, VBL at 60/s fits).
+
+| Run (`out/`) | Kernel | Case | Slot D |
+|---|---|---|---|
+| `t1b-old.log` | old | C asserting after probe, masked, no opener; D `run=2` | **0 in 20 s** (starved; no poll running) |
+| `t1b-new.log` | new | same | **603 in 10 s, 1205 in 20 s** (60.3/s); dmesg `via: NuBus slot C has held its interrupt line for 5 s (masked for its user (nubus-pt)); polling the other slots every 10 ms` 5.0 s after C asserted |
+| `t1-new.log` | new | same, D `run=1` | 604 in 10 s |
+| `t1-old-early.log` | old | C asserting from boot (`assert=c`, before any driver) | **boot hangs** right after `NuBus: Scanning NuBus slots` (no prompt in 300 s; the upstream dispatcher loop on a slot with no handler, not checked with the monitor) |
+| `t1-new-early.log` | new | same | boots; D 603 in 10 s, 1207 in 20 s; `slot C has held ... 5 s` at 5.13 s |
+| `t1*-new.log` | new | `nubuspt-probe c hold 10` (an opener that never acknowledges: a Mac with interrupts off) | D 482-483 in 8 s (60.3/s) |
+
+With macbox (`t3.log`, `t5.log`; disk `images/system753.dsk`; card C
+asserting from boot, D driven by nubus-testcard from the shell prompt on;
+`MACBOX_NUBUS=c macbox --user mac`, i.e. the accounts world: macbox opens
+`/dev/nubus-pt-c` and maps the slot as root, then drops to `mac`):
+
+- macbox: `slot C mapped at fc000000; byte lanes 0f, test pattern
+  5a932bc7 (ok)`, `NuBus info for slot C: 08 -> 07`, `GetDevBase made
+  slot-aware`, then `running as mac (uid 501 gid 20, 7 threads checked):
+  no capabilities, no new privileges`. The fd and the mapping stay valid
+  after the drop: Mac OS drew its desktop on the card (`t3/shot-200s-card.png`).
+- Slot D over the whole run, sampled every 10 s: 603-607 per 10 s while
+  Linux booted Mac OS and while macbox drove C (60.4/s).
+- `kill -STOP` of macbox for 15 s (the Mac cannot serve the card at all,
+  like a Mac with interrupts off): **D 905 in 15 s** (60.3/s), C's count
+  frozen, `slot C has held its interrupt line for 5 s`, then after
+  `kill -CONT` `slot C released its interrupt line` and C at 60.3/s again;
+  macbox `kernel IRQs 11317, serviced 11309, unserviced tries 38`.
+- `kill -KILL` of macbox (`t5.log`): release masks C, the card keeps
+  asserting, **D 1205 in 20 s** afterwards.
+
+The shipped kernel (`out/vmlinux`, no test driver) repeats B and F
+(`pt-twoslot-r3.log`): ROM CRC ok, D 240 in 4.01 s (59.9/s) while C is
+held, `no interrupt delivered while masked (ok)`, `pending: interrupt
+delivered after unmask`, SIGBUS at `fc500000`.
+
 **How to repeat**
 
 ```
@@ -532,15 +621,26 @@ scripts/build.sh                              # kernel with 0050-0052, initramfs
 # native Mac OS with the card (needs a bootable System 7 hard disk image):
 python3 tools/nubus-testcard/qemu-card.py --rom-boot --disk HD.hda --out out/pt-native --shots 100
 # Linux + macbox with the card passed through:
-python3 tools/nubus-testcard/qemu-card.py --append nubus_pt=c --disk images/system753.dsk --out out/pt-linux \
+python3 tools/nubus-testcard/qemu-card.py --append "rootshell nubus_pt=c" --disk images/system753.dsk --out out/pt-linux \
     -c "nubuspt-probe c" -c "nubuspt-probe c vbl 120" \
     -c "MACBOX_NUBUS=c MACBOX_NUBUS_DEBUG=1 macbox --config /etc/macbox/prefs > /tmp/mb.log 2>&1 &" \
     --shots 150 --at "180:kill -USR2 \$(pidof macbox); sleep 2; cat /tmp/mb.log"
 # another slot keeps its interrupts while the passthrough slot is held (F):
-python3 tools/nubus-testcard/qemu-card.py --card2 d --append nubus_pt=c,d --out out/pt-twoslot \
+python3 tools/nubus-testcard/qemu-card.py --card2 d --append "rootshell nubus_pt=c,d" --out out/pt-twoslot \
     -c "nubuspt-probe c hold 8 & sleep 2; nubuspt-probe d vbl 240; wait" \
     -c "nubuspt-probe c vblon; sleep 1; nubuspt-probe c pending"
+# G: a Linux driver in slot D while C is masked and asserting
+KERNEL_EXTRA=tools/nubus-testcard/kernel scripts/build.sh        # out/vmlinux-test
+python3 tools/nubus-testcard/qemu-card.py --kernel out/vmlinux-test --card2 d --out out/t1b \
+    --append "rootshell nubus_pt=c nubus_testcard.slot=0xd nubus_testcard.assert_late=0xc" \
+    -c 'T=/sys/module/nubus_testcard/parameters; echo 2 > $T/run; sleep 10; cat $T/count'
+# (assert=0xc instead: C asserting from boot; add --disk images/system753.dsk and
+#  -c 'MACBOX_NUBUS=c macbox --user mac --config /etc/macbox/prefs > /tmp/mb.log 2>&1 &'
+#  for macbox, then kill -STOP / -KILL it and watch $T/count)
 ```
+
+The serial console needs `rootshell` since the accounts merge (it logs in
+`mac` otherwise).
 
 On a real Mac: boot with `nubus_pt=<slot>` and put `nubus <slot>` in
 `/etc/macbox/prefs` (or `MACBOX_NUBUS=<slot>`).
@@ -552,16 +652,20 @@ On a real Mac: boot with `nubus_pt=<slot>` and put `nubus <slot>` in
 - Real hardware of any kind, and any real third-party card.
 - A Mac bus error from a passed-through card inside macbox (SIGBUS is
   still fatal to macbox).
-- Opening the device as a non-root user (we only ran as root; the code
-  checks CAP_SYS_RAWIO).
+- Opening the device as a non-root user: macbox opens it as root before
+  it drops to the user (G); a process without CAP_SYS_RAWIO gets EPERM
+  by the code, not run.
 - The Monitors control panel itself (the GDevice list is what it shows).
-- The merged personality-branch build (this branch is on main). The
-  reviewer built and ran the merged tree before the fixes in F; the
-  fixed patch 0051 was checked to apply on top of main's 0002 (both edit
-  via.c), not built there.
-- The software slot mask on real VIA2 hardware (ORed CA1), and with a
-  real Linux NuBus driver (mac8390) in the other slot: QEMU has no NuBus
-  Ethernet card, so the second device in F is a second passthrough slot.
+- The software slot mask and the slot poll on real VIA2 hardware: QEMU
+  does not OR the slot lines (G), so only the first interrupt of the
+  other slot is a faithful test there; a card left interrupting by Mac OS
+  before Penguin boots Linux on a real IIcx or Quadra, with the built-in
+  or a NuBus Ethernet card in use, is the test to do.
+- A real Linux NuBus driver for real hardware (mac8390) in the other
+  slot: QEMU has no NuBus Ethernet card; G uses a test-only driver for
+  the test card, which takes its interrupt the same way.
+- The cost of the poll on throughput (mac8390 or SONIC while a passthrough
+  card holds its line) was not measured.
 - The ROM refusal paths in macbox (non-F1ACAD13 ROM, unknown GetDevBase
   code): there is no other ROM to try them with.
 

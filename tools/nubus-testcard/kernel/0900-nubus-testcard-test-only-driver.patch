@@ -26,10 +26,10 @@ index b4d9b5b..99c2449 100644
 +obj-$(CONFIG_NUBUS_TESTCARD) += nubus-testcard.o
 diff --git a/drivers/nubus/nubus-testcard.c b/drivers/nubus/nubus-testcard.c
 new file mode 100644
-index 0000000..5b99500
+index 0000000..cba21e7
 --- /dev/null
 +++ b/drivers/nubus/nubus-testcard.c
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,150 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * TEST ONLY: a Linux driver for apple-linux's QEMU NuBus test card
@@ -42,7 +42,14 @@ index 0000000..5b99500
 + *
 + *   nubus_testcard.slot=d      bind to the card in slot D
 + *   .../parameters/run         write 1: enable the card's VBL interrupt;
-+ *                              0: disable it
++ *                              0: disable it; 2: enable it without
++ *                              acknowledging first. QEMU's VIA2 drives CA1
++ *                              from whichever slot line changed last, so
++ *                              the acknowledge would raise CA1 and let the
++ *                              card's first interrupt through as an edge
++ *                              even while another slot holds its line low;
++ *                              with 2 the first interrupt makes no edge,
++ *                              as on real hardware (wired-OR).
 + *   .../parameters/count       interrupts handled (and acknowledged)
 + *   nubus_testcard.assert=c    early at boot, before any slot driver: turn
 + *                              on the VBL interrupt of the card in slot C
@@ -88,21 +95,24 @@ index 0000000..5b99500
 +
 +static int run_set(const char *val, const struct kernel_param *kp)
 +{
-+	bool on;
-+	int err = kstrtobool(val, &on);
++	unsigned int mode;
++	int err = kstrtouint(val, 0, &mode);
 +
 +	if (err)
 +		return err;
 +	if (!regs)
 +		return -ENODEV;
-+	if (on) {
++	if (mode == 1) {
 +		vbl_on(regs);
++	} else if (mode == 2) {
++		out_be32(regs + INTR_MASK, INTR_VBL);
 +	} else {
 +		out_be32(regs + INTR_MASK, 0);
 +		out_be32(regs + INTR_CLEAR, 0);
 +	}
 +	pr_info("nubus-testcard: slot %X VBL interrupt %s (count %u)\n",
-+		slot, on ? "on" : "off", count);
++		slot, mode == 1 ? "on" : mode == 2 ? "on, no acknowledge first" : "off",
++		count);
 +	return 0;
 +}
 +
