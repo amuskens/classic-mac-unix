@@ -1,0 +1,202 @@
+/*
+ * test_render.c - host-side test of the window manager (no Linux needed):
+ * drives wm.c with scripted pointer input on an in-memory screen and writes
+ * PPM screenshots. Checks the painting invariants:
+ *   - repainting everything from scratch gives the same pixels as the
+ *     incremental painting did (no stale or missing damage);
+ *   - polled windows pick up changes in their buffer and translate palettes.
+ *
+ *   cc -O2 -o test_render test_render.c wm.c gfx.c && ./test_render OUTDIR
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include "wm.h"
+
+static Surface scr;
+static int events, closes, commands[16], ncommands;
+static Win *closed_win;
+
+void plat_event(Win *w, struct desk_event *ev)
+{
+	events++;
+	if (ev->kind == DESK_EV_CLOSE) {
+		closes++;
+		closed_win = w;
+	}
+}
+void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
+void plat_present(Rect r) { (void)r; }
+uint32_t plat_now_us(void)
+{
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	return tv.tv_sec * 1000000u + tv.tv_usec;
+}
+
+static void shot(const char *dir, const char *name)
+{
+	char path[512];
+	snprintf(path, sizeof path, "%s/%s.ppm", dir, name);
+	FILE *f = fopen(path, "wb");
+	fprintf(f, "P6\n%d %d\n255\n", scr.w, scr.h);
+	for (int y = 0; y < scr.h; y++)
+		for (int x = 0; x < scr.w; x++)
+			fwrite(desk_palette[scr.pix[y * scr.stride + x]], 3, 1, f);
+	fclose(f);
+	printf("wrote %s\n", path);
+}
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL: " __VA_ARGS__); printf("\n"); fails++; } } while (0)
+
+/* repaint from scratch into a copy and compare (cursor excluded: move it away) */
+static void check_consistent(const char *what)
+{
+	size_t n = (size_t)scr.stride * scr.h;
+	uint8_t *before = malloc(n);
+	memcpy(before, scr.pix, n);
+	wm_redraw_all();
+	int diff = 0;
+	for (size_t i = 0; i < n; i++)
+		diff += before[i] != scr.pix[i];
+	CHECK(diff == 0, "%s: incremental painting differs from a full repaint in %d pixels", what, diff);
+	free(before);
+}
+
+static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
+
+int main(int argc, char **argv)
+{
+	const char *dir = argc > 1 ? argv[1] : ".";
+	int W = 800, H = 600;
+	uint8_t *pix = calloc(W, H);
+	surface_init(&scr, pix, W, H, W);
+	palette_init();
+	uint32_t t = 1000;
+	wm_init(&scr);
+	shot(dir, "01-empty");
+
+	/* a text note, a "clock"-like client window and a polled "Mac" window */
+	Win *note = wm_note("Read Me", "This is a test of the desktop's window manager. "
+			    "Windows overlap, can be dragged by their title bars and closed with the close box.",
+			    300, 120, 60, 100);
+	uint8_t *cbuf = calloc(132, 150);
+	Surface cs;
+	surface_init(&cs, cbuf, 132, 150, 132);
+	gfx_fill(&cs, rect_make(0, 0, 132, 150), C_WHITE);
+	gfx_disc(&cs, 66, 62, 54, C_GRAY1);
+	gfx_circle(&cs, 66, 62, 54, C_BLACK);
+	gfx_text(&cs, 30, 140, "12:34:56", C_BLACK, 1);
+	Win *clock = wm_create(132, 150, 250, 150, "Clock", 0, cbuf, 132, NULL, WK_CLIENT);
+	int MW = 320, MH = 240;
+	uint8_t *mbuf = calloc(MW, MH);
+	Win *mac = wm_create(MW, MH, 420, 200, "Mac OS", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE,
+			     mbuf, MW, NULL, WK_CLIENT);
+	CHECK(wm_front() == mac, "new window is in front");
+	/* the "Mac" draws: gray desktop and a menu bar, inverted palette order */
+	Surface ms;
+	surface_init(&ms, mbuf, MW, MH, MW);
+	gfx_fill(&ms, rect_make(0, 0, MW, MH), C_GRAY3);
+	gfx_fill(&ms, rect_make(0, 0, MW, 18), C_WHITE);
+	gfx_text(&ms, 10, 13, "File Edit View", C_BLACK, 1);
+	wm_tick(t += 1000);
+	CHECK(mac->polls == 1 && mac->poll_rows > 0, "poll copied rows (%u polls, %u rows)", mac->polls, mac->poll_rows);
+	check_consistent("after poll");
+	shot(dir, "02-windows");
+
+	/* open the emblem menu and highlight "About" */
+	move_to(16, 8, &t);
+	wm_button(0, 1, t += 16);
+	move_to(40, 20 + 8, &t);
+	shot(dir, "03-menu");
+	wm_button(0, 0, t += 16);
+	CHECK(ncommands == 1 && commands[0] == CMD_ABOUT, "About chosen (%d commands, first %d)", ncommands,
+	      ncommands ? commands[0] : -1);
+	check_consistent("after menu");
+
+	/* drag the note by its title bar to overlap the clock */
+	Rect nc = note->content;
+	move_to(nc.x0 + 150, nc.y0 - 10, &t);
+	wm_button(0, 1, t += 16);	/* brings it to the front */
+	CHECK(wm_front() == note, "click brought the note to the front");
+	for (int i = 1; i <= 10; i++)
+		move_to(nc.x0 + 150 + i * 20, nc.y0 - 10 + i * 12, &t);
+	shot(dir, "04-dragging");
+	/* polling is skipped while dragging, but must stay scheduled (a
+	 * timeout of 0 would make the server spin) */
+	mac->next_poll = t;
+	wm_tick(t);
+	CHECK(wm_timeout(t) > 0, "poll rescheduled during a drag (timeout %d)", wm_timeout(t));
+	wm_button(0, 0, t += 16);
+	CHECK(note->content.x0 == nc.x0 + 200 && note->content.y0 == nc.y0 + 120,
+	      "note moved by 200,120 (now %d,%d from %d,%d)", note->content.x0, note->content.y0, nc.x0, nc.y0);
+	check_consistent("after drag");
+	shot(dir, "05-dragged");
+
+	/* the Mac changes its palette: pixel values now mean other colours */
+	uint8_t rgb[256 * 3];
+	for (int i = 0; i < 256; i++) {
+		rgb[3 * i] = 255 - i;
+		rgb[3 * i + 1] = 255 - i;
+		rgb[3 * i + 2] = 255 - i;	/* a gray ramp */
+	}
+	wm_set_palette(mac, 0, 256, rgb);
+	CHECK(!mac->lut_identity, "palette translation is active");
+	check_consistent("after palette");
+
+	/* a click into the Mac window activates it; the next goes to the Mac */
+	move_to(mac->content.x0 + 250, mac->content.y0 + 150, &t);
+	wm_button(0, 1, t += 16);
+	wm_button(0, 0, t += 16);
+	CHECK(wm_front() == mac, "Mac window in front");
+	int before = events;
+	wm_button(0, 1, t += 16);
+	wm_button(0, 0, t += 16);
+	CHECK(events - before == 2, "Mac got down and up (%d events)", events - before);
+	check_consistent("after Mac click");
+
+	/* close the clock with its close box: bring it forward, click the box */
+	move_to(clock->content.x0 + 60, clock->content.y0 - 10, &t);
+	wm_button(0, 1, t += 16);
+	wm_button(0, 0, t += 16);
+	move_to(clock->content.x0 + 10, clock->content.y0 - 10, &t);
+	wm_button(0, 1, t += 16);
+	wm_button(0, 0, t += 16);
+	CHECK(closes == 1 && closed_win == clock, "close box sent CLOSE to the clock (%d)", closes);
+	wm_destroy(clock);
+	check_consistent("after close");
+	shot(dir, "06-closed");
+
+	/* a one-row change shows up within POLL_BAND (8) polls */
+	gfx_fill(&ms, rect_make(0, 101, MW, 1), C_RED);
+	int seen = -1;
+	for (int i = 0; i < 8 && seen < 0; i++) {
+		uint32_t rows = mac->poll_rows;
+		mac->next_poll = 0;
+		wm_tick(t += 100);
+		if (mac->poll_rows != rows)
+			seen = i;
+	}
+	CHECK(seen >= 0, "one-row change seen within 8 polls");
+	printf("one-row change seen after %d polls\n", seen + 1);
+	check_consistent("after one-row change");
+	/* a 12-row change (a line of text) shows up in the next poll, completely */
+	gfx_fill(&ms, rect_make(10, 150, 200, 12), C_BLUE);
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	check_consistent("after 12-row change, one poll");
+
+	/* poll cost on this host, for the record */
+	uint32_t t0 = plat_now_us();
+	for (int i = 0; i < 100; i++) {
+		gfx_fill(&ms, rect_make(0, 20 + (i % 200), MW, 1), (uint8_t)i);
+		mac->next_poll = 0;
+		wm_tick(t += 100);
+	}
+	printf("poll: %u polls, %u us average (host)\n", mac->polls, mac->poll_us / mac->polls);
+	(void)t0;
+	printf("%s (%d failures)\n", fails ? "FAILED" : "ok", fails);
+	return fails != 0;
+}

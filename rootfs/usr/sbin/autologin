@@ -1,0 +1,34 @@
+#!/bin/sh
+# Console login (docs/accounts.md), run as root by getty on tty1 and ttyS0
+# (/etc/inittab). Logs in the user named in /etc/autologin without asking for
+# a password, like Mac OS X's automatic login. Without that file, or with an
+# empty one, it is the usual login prompt. It never logs in root.
+#
+# "rootshell" on the kernel command line gives a root shell on the serial
+# console instead (development and tests), but only where the root
+# filesystem allows it with /etc/rootshell (the initramfs has it; a disk made
+# by make-hda.sh only with ROOTSHELL=1). When rcS found a kernel command line
+# that differs from the one the disk was set up with (/run/cmdline-untrusted),
+# there is neither a root shell nor an automatic login (docs/accounts.md).
+tty=$(tty)
+if [ -e /run/cmdline-untrusted ]; then
+    echo "autologin: the kernel command line was changed; log in by name"
+    exec /bin/login
+fi
+case " $(cat /proc/cmdline) " in
+*" rootshell "*)
+    if [ -f /etc/rootshell ] && [ ! -L /etc/rootshell ]; then
+        case $tty in /dev/ttyS*) cd /root && exec /bin/sh -l;; esac
+    else
+        echo "autologin: rootshell is not enabled on this system (/etc/rootshell)"
+    fi;;
+esac
+user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
+if [ -n "$user" ]; then
+    uid=$(awk -F: -v u="$user" '$1 == u { print $3 }' /etc/passwd)
+    if [ -n "$uid" ] && [ "$uid" != 0 ]; then
+        exec /bin/login -f "$user"
+    fi
+    echo "autologin: no user \"$user\" (or it is root); asking instead"
+fi
+exec /bin/login

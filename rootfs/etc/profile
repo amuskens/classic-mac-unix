@@ -1,0 +1,9 @@
+# Login shells (docs/accounts.md)
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+PS1='\u@\h:\w\$ '
+# Logging in on the console (tty1) opens your Mac desktop. When the Mac quits
+# you are back here; "doas macbox-start" opens it again.
+if [ "$(tty)" = /dev/tty1 ] && [ "$(id -u)" != 0 ] && grep -qw macbox /proc/cmdline; then
+    doas /usr/sbin/macbox-start
+fi

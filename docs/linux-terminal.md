@@ -9,7 +9,7 @@ that runs inside macbox. Each of its windows is an interactive Linux shell
 
 ## Using it
 
-* **Open**: Apple menu > Linux Terminal. A window with a `root:~#` prompt
+* **Open**: Apple menu > Linux Terminal. A window with a `mac@aux68:~$` prompt (the console user; `root:~#` before round 3)
   appears. File > New Window (Command-N) opens another shell; up to 8 at a
   time.
 * **Keys**: Return, Tab, Esc, Delete (sends DEL, 0x7F; Terminal > "Delete
@@ -106,7 +106,7 @@ the Mac with any tool that keeps resource forks.
   `POSIX_SPAWN_SETSID`, the slave opened as fd 0 (so it becomes the
   controlling terminal), fds 1/2 duplicated, every other macbox fd closed
   (`addclosefrom_np`), all signals unblocked and set to default. The
-  environment is clean: `TERM=vt100`, `HOME=/root`, `PATH`, `SHELL`,
+  environment is clean: `TERM=vt100`, `HOME` (the user's), `PATH`, `SHELL`,
   `USER`, `LOGNAME`, `PS1`; the window size goes in through TIOCSWINSZ
   before the shell starts.
 * Reaping: one detached helper thread per shell, all signals blocked (like
@@ -245,10 +245,11 @@ titles; the other three are from the automated run):
 
 ## Known gaps
 
-* **Root shell.** The shells run as root. Next step: a `mac` user
-  (passwd entry, home /home/mac, which S50macbox already creates for the
-  Mac's Unix volume) and `setuidgid` or a setuid helper, with `su` for
-  administration.
+* ~~Root shell~~: done (docs/accounts.md). The shells run as the user
+  macbox runs as (`mac` by default), with that user's `HOME`, `USER` and
+  `LOGNAME`, in the home folder. macbox has no new privileges and an empty
+  capability bounding set, so `doas` does not work in the Terminal, on
+  purpose: administration is on the console.
 * No scrollback: what scrolls off the top is gone (the right-hand gutter
   is where a scroll bar would go). No mouse reporting, no double-click
   word selection, no Find.

@@ -1,0 +1,3 @@
+# While this file exists, "rootshell" on the kernel command line gives a root
+# shell on the serial console (tests, development; /usr/sbin/autologin).
+# scripts/make-hda.sh leaves it out of disk images unless ROOTSHELL=1.

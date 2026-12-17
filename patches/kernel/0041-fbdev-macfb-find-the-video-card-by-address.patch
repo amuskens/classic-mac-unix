@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 17 Dec 2026 01:20:00 +0100
+Subject: [PATCH] fbdev: macfb: find the video card by address; super slot
+ space; Toby clones
+
+macfb decided "the frame buffer is on a NuBus card" only when a
+functional sResource of category Display / type Video sat in the slot
+whose standard space (0xFs000000-0xFsFFFFFF) holds the frame buffer.
+Otherwise it fell through to the onboard switch, which on a Quadra or
+LC II maps and writes the DAFB or V8 CLUT registers. Two cases did that
+with the frame buffer actually on a card:
+
+ - a card whose frame buffer is in its super slot space
+   (0xs0000000-0xsFFFFFFF, e.g. cards with more VRAM than fits in 16 MB
+   of standard space);
+ - a card whose sResource for the active mode is not category Display /
+   type Video.
+
+Match the board by address first, standard or super slot space: a
+NuBus card answers for both, so the frame buffer is on it whatever its
+sResources say. Call it "Generic NuBus" (no CLUT writer) unless a
+display/video sResource names a CLUT macfb knows. Log which slot and
+board it is.
+
+Some third-party cards reuse Apple's Toby DrHW (0x0001). NetBSD
+(sys/arch/mac68k/nubus/grf_nubus.c, grf_nubus_attach) tells the
+Cornerstone/Samsung 768x1006 card apart by its board name "Samsung 768"
+and warns about any other name that does not start with "Toby frame".
+Do the same: no Toby palette for "Samsung 768", a warning for other
+non-Toby names (they keep the Toby palette, as on NetBSD).
+
+Signed-off-by: apple-linux <apple-linux@localhost>
+---
+--- a/drivers/video/fbdev/macfb.c
++++ b/drivers/video/fbdev/macfb.c
+@@ -671,30 +671,57 @@
+ 	 * in nubus slot space, that the nubus card is driving video.
+ 	 * Penguin really ought to tell us whether we are using internal
+ 	 * video or not.
+-	 * Hopefully we only find one of them.  Otherwise our NuBus
+-	 * code is really broken :-)
+-	 */
+-
++	 *
++	 * Match the board by address first: a card answers for all of its
++	 * standard slot space (0xFs000000-0xFsFFFFFF) and its super slot
++	 * space (0xs0000000-0xsFFFFFFF). Whatever its sResources say, a
++	 * frame buffer in that space is on the card, so the onboard CLUT
++	 * registers (DAFB, V8, ...) below must not be touched. Only then
++	 * look for a display/video sResource that names a CLUT we know.
++	 */
+ 	for_each_func_rsrc(ndev) {
+-		unsigned long base = ndev->board->slot_addr;
++		struct nubus_board *board = ndev->board;
++		unsigned long base = board->slot_addr;
++		unsigned long addr = mac_bi_data.videoaddr;
+ 
+-		if (mac_bi_data.videoaddr < base ||
+-		    mac_bi_data.videoaddr - base > 0xFFFFFF)
++		if ((addr < base || addr - base > 0xFFFFFF) &&
++		    addr >> 28 != board->slot)
+ 			continue;
++
++		if (!video_is_nubus) {
++			video_is_nubus = 1;
++			slot_addr = (unsigned char *)base;
++			strcpy(macfb_fix.id, "Generic NuBus");
++			pr_info("macfb: frame buffer is on the card in slot %X (%s)\n",
++				board->slot, board->name);
++		}
+ 
+ 		if (ndev->category != NUBUS_CAT_DISPLAY ||
+ 		    ndev->type != NUBUS_TYPE_VIDEO)
+ 			continue;
+ 
+-		video_is_nubus = 1;
+-		slot_addr = (unsigned char *)base;
+-
+ 		switch(ndev->dr_hw) {
+ 		case NUBUS_DRHW_APPLE_MDC:
+ 			strcpy(macfb_fix.id, "Mac Disp. Card");
+ 			macfb_setpalette = mdc_setpalette;
+ 			break;
+ 		case NUBUS_DRHW_APPLE_TFB:
++			/*
++			 * Some third-party cards reuse Apple's Toby DrHW.
++			 * NetBSD (sys/arch/mac68k/nubus/grf_nubus.c) tells
++			 * the Cornerstone/Samsung 768x1006 card apart by its
++			 * board name and warns about other names that do
++			 * not start with "Toby frame". Its CLUT is not
++			 * Toby's, so leave it without a palette driver.
++			 */
++			if (!strncmp(board->name, "Samsung 768", 11)) {
++				pr_warn("macfb: slot %X: %s reuses the Toby DrHW; no palette driver\n",
++					board->slot, board->name);
++				break;
++			}
++			if (strncmp(board->name, "Toby frame", 10))
++				pr_warn("macfb: slot %X: %s claims to be a Toby frame buffer; using the Toby palette\n",
++					board->slot, board->name);
+ 			strcpy(macfb_fix.id, "Toby");
+ 			macfb_setpalette = toby_setpalette;
+ 			break;
+@@ -703,7 +730,6 @@
+ 			macfb_setpalette = jet_setpalette;
+ 			break;
+ 		default:
+-			strcpy(macfb_fix.id, "Generic NuBus");
+ 			break;
+ 		}
+ 	}
+-- 
+2.47.0

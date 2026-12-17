@@ -227,3 +227,94 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
 - **Robustness helpers**: the exception-injection runs in
   docs/macbox-robustness.md used ad-hoc scripts that are not committed
   (the colour counter is: `scripts/count-colours.py`).
+
+## Accounts (docs/accounts.md)
+
+- **Fixed in round 3: the Mac could change the kernel command line (hda
+  boot).** Penguin reads its prefs, including the kernel command line, from
+  the Mac boot volume, and that volume was also macbox's disk, so the user's
+  Mac could get root at the next boot (`init=/bin/sh`, or a Startup Item or
+  INIT that runs on the bare machine). `make-hda.sh` now gives macbox its own
+  volume (`sda6`, type `Linux_macbox`, which the real Mac never mounts);
+  `macbox-start` refuses the boot volume; rcS compares the command line with
+  `/etc/boot-cmdline` and turns off autologin, `rootshell` and the Mac when
+  it differs; `rootshell` needs `/etc/rootshell`. **Remaining:** whoever can
+  boot Mac OS on the machine (physical access) can still change the boot
+  volume, and an `init=` boot never reaches the rcS check. Details in
+  docs/accounts.md, "Boot volume".
+- **Root mounts the Mac's disk.** macbox-start (root) marks the user's HFS
+  volume clean and mounts it to delete "Shutdown Check". The volume is written
+  by the Mac, that is by the user, and the kernel's HFS driver is not hardened
+  against crafted volumes. Doing the check without a mount, in
+  hfsclean (user space), would remove this.
+- **"login: bad salt" when someone tries to log in as root.** BusyBox login
+  cannot hash with root's locked "!" entry and exits; getty starts a new
+  prompt. The login is refused, but the message is not "Login incorrect" and
+  there is no delay after the failure.
+- **doas does not work in the Linux Terminal app** (no new privileges for
+  macbox and its children). That is on purpose: see docs/accounts.md.
+- **Serial autologin with an empty password.** `/etc/inittab` logs `mac`
+  in automatically on ttyS0 as well as tty1, and `mac` starts with no
+  password and in `admin`: anyone at the serial port can run `passwd` and
+  then `doas`. On a real Mac the port may be wired to a modem or a terminal
+  server. Set a password first; an empty password would let a `login:`
+  prompt in just the same, so the fix is a first-boot password, not only
+  autologin on tty1. (Accounts review, minor.)
+- **macbox keeps an fd to `/dev/tty0`** (video_fbdev's `console_graphics`,
+  opened while root). Without capabilities the VT ioctls and TIOCSTI only
+  work on the controlling tty, and only tty1 has a getty, so nothing found
+  to abuse; revisit with more VTs or per-user boxes (open the caller's tty
+  instead). (Accounts review, minor.)
+- **sha256-crypt cost on a 68030 not measured** (0.07 s in QEMU). If a
+  16 MHz LC II or IIcx takes seconds per `doas`/login, lower the rounds with
+  an explicit `$5$rounds=`. (Accounts review, minor.)
+
+## Round 3 integration: open items (docs/integration-round3.md)
+
+Cards (docs/cards.md):
+- **0041 matches the frame buffer by address alone.** On DAFB Quadras the
+  onboard frame buffer (0xF9000E00) is inside slot 9's standard space; a
+  slot-9 declaration ROM on such a machine would make Linux call DAFB
+  "Generic NuBus" and lose its palette. NuBus Quadras have no physical slot
+  9 and the Q610's card is in slot E, so no target machine is affected.
+- **No-CLUT warnings in desktop mode**: video_desk does not check the card;
+  only S10cards' boot line warns (cards-runbook.md says so).
+
+Remote Toolbox (docs/remote-toolbox.md):
+- **Memory peaks for large clipboards**: a 256 KB Mac clipboard costs about
+  1-2.3 MB of transient heap in macbox (UTF-8 copy, frame, output buffer).
+  On 8-10 MB machines lower the clipboard limit or build replies in place.
+- **maccopy can lose to a lazily exported scrap**: when the agent comes to
+  the front for a CLIP_SYNC, an application that exports its private scrap
+  on suspend (ZeroScrap + PutScrap) overwrites the Linux text, and maccopy
+  still exits 0. Note Pad and the Linux Terminal export at once, so the test
+  does not see it.
+- **The agent shows a modal alert when it is started outside macbox.** On
+  the .hda the agent is only on macbox's own volume (sda6) since round 3, so
+  a native boot never runs it; any other disk that boots natively and has
+  the agent in Startup Items shows the alert at every start.
+- **macask prints the typed text even when Cancel is clicked** (the exit
+  status says which button). **macfile** prints raw MacRoman bytes for
+  non-ASCII names (ExtFS passes names through unchanged).
+- **Test gaps**: no test for the "agent not running" (60 s, exit 69) and
+  agent Quit paths; selftest case 13 (truncated frame) prints "ok" without
+  a check (the PING after it is the real check).
+
+Desktop (docs/desktop.md):
+- **desk itself still runs as root** (frame buffer and input devices); its
+  programs and the windowed Mac run as the session user. A privileged
+  starter that hands the descriptors to an unprivileged desk is the plan
+  (section 8).
+- **send_msg drops messages on EAGAIN**, including a DESK_WINDOW reply (the
+  client then waits forever) and key-up events (a key stays down in the
+  Mac). Unlikely with the 32 KB send buffer. No cap on the total size of
+  window buffers (16 clients x 8 windows x 768 KB would exhaust a 10 MB
+  machine; clients are the session user's programs).
+- **desk is a 666 KB static glibc binary** in the initramfs: about 650 KB
+  of RAM on every RAM-disk boot, also without "desktop". `--gc-sections`
+  saves 24 bytes; a musl build (as doas has) is the way to shrink it.
+- **1-bit path untested** (the SE/30 is a target); polling cost measured on
+  QEMU, where reading VRAM costs as much as reading RAM.
+- **Mac in a window and the desktop going away**: the Mac keeps running
+  without a screen (the watchdog stays fed) until macbox is stopped; it is
+  not shut down cleanly.
