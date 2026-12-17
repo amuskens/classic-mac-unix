@@ -1,0 +1,1168 @@
+/*
+ * wm.c - menu bar, windows, painting and input tracking.
+ *
+ * Painting works like the classic Window Manager's visible regions: a damaged
+ * rectangle is split front to back (open menu, menu bar, windows, desktop) so
+ * every screen pixel is drawn exactly once, straight into the frame buffer.
+ * There is no back buffer (it would cost 192-300 KB, too much for a 10 MB
+ * LC II) and nothing flickers. Windows are moved Mac-style: a dotted outline
+ * follows the pointer and the window moves when the button is released.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "wm.h"
+
+Win *wm_wins[MAX_WINDOWS];
+int wm_nwins;
+Surface *wm_screen;
+int wm_ptr_x, wm_ptr_y;
+static int next_id = 1;
+
+/* ------------------------------------------------------------- artwork */
+/* All original: a neutral cube emblem (no Apple logo), a generic arrow, a
+ * sparse dot desktop pattern. */
+
+static const char *const emblem[] = {
+	"......k......",
+	"....kkakk....",
+	"..kkaaaaakk..",
+	"kkaaaaaaaaakk",
+	"kbkkaaaaakkck",
+	"kbbbkkakkccck",
+	"kbbbbbkccccck",
+	"kbbbbbkccccck",
+	"kbbbbbkccccck",
+	"kbbbbbkccccck",
+	"kkbbbbkcccckk",
+	"..kkbbkcckk..",
+	"....kkkkk....",
+};
+#define EMBLEM_W 13
+#define EMBLEM_H 13
+
+static const char *const arrow[] = {
+	"B...........",
+	"BB..........",
+	"BWB.........",
+	"BWWB........",
+	"BWWWB.......",
+	"BWWWWB......",
+	"BWWWWWB.....",
+	"BWWWWWWB....",
+	"BWWWWWWWB...",
+	"BWWWWWBBBB..",
+	"BWWBWWB.....",
+	"BWB.BWWB....",
+	"BB..BWWB....",
+	"B....BWWB...",
+	".....BWWB...",
+	"......BB....",
+};
+#define CURSOR_W 12
+#define CURSOR_H 16
+
+static const uint8_t desk_pat[8] = { 0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00 };
+
+/* --------------------------------------------------------------- menus */
+
+typedef struct { const char *label; int cmd; int enabled; } MenuItem;
+typedef struct {
+	const char *title;	/* NULL: the emblem */
+	MenuItem items[8];
+	int n;
+	Rect trect;		/* title in the bar (set by layout_menus) */
+	Rect box;		/* pulled-down box, without shadow */
+} Menu;
+
+static Menu menus[] = {
+	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
+		  { "Terminal", CMD_TERMINAL, 1 }, { "Clock", CMD_CLOCK, 1 },
+		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 } }, 6 },
+	{ "File", { { "Close Window", CMD_CLOSE, 1 } }, 1 },
+	{ "Edit", { { "Undo", 0, 0 }, { "-", 0, 0 }, { "Cut", 0, 0 }, { "Copy", 0, 0 },
+		    { "Paste", 0, 0 }, { "Clear", 0, 0 } }, 6 },
+	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
+		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
+};
+#define NMENUS (int)(sizeof menus / sizeof menus[0])
+#define ITEM_H 16
+
+static int open_menu = -1, hilite_item = -1;
+
+/* -------------------------------------------------------------- state */
+
+enum { TR_NONE, TR_MENU, TR_DRAG, TR_CLOSE, TR_CONTENT };
+static int tracking = TR_NONE;
+static Win *track_win;
+static int drag_dx, drag_dy, drag_moved;
+static Rect drag_outline;
+static int close_pressed;
+static int ol_drawn;
+static Rect ol_rect;
+static int ol_drawn_any(Rect r);
+static void outline_hide(void);
+static void outline_show(Rect r);
+
+/* cursor */
+static int cur_drawn, cur_hidden;	/* hidden: over a raw (Mac) window */
+static Rect cur_rect;
+static uint8_t cur_save[CURSOR_W * CURSOR_H];
+static int screen_nest, cur_need_redraw;
+
+static Rect screen_rect(void) { return rect_make(0, 0, wm_screen->w, wm_screen->h); }
+
+static Rect win_frame(Win *w)
+{
+	return (Rect){ w->content.x0 - 1, w->content.y0 - TITLE_H, w->content.x1 + 1, w->content.y1 + 1 };
+}
+
+static Rect win_bounds(Win *w)	/* frame plus shadow */
+{
+	Rect f = win_frame(w);
+	f.x1++;
+	f.y1++;
+	return f;
+}
+
+static Rect close_box(Win *w)
+{
+	Rect f = win_frame(w);
+	return rect_make(f.x0 + 8, f.y0 + 4, 11, 11);
+}
+
+Win *wm_front(void) { return wm_nwins ? wm_wins[0] : NULL; }
+
+Win *wm_find(int id)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->id == id)
+			return wm_wins[i];
+	return NULL;
+}
+
+/* -------------------------------------------------------------- cursor */
+
+static void cursor_erase(void)
+{
+	if (!cur_drawn)
+		return;
+	Rect r = rect_isect(cur_rect, screen_rect());
+	for (int y = r.y0; y < r.y1; y++)
+		memcpy(wm_screen->pix + y * wm_screen->stride + r.x0,
+		       cur_save + (y - cur_rect.y0) * CURSOR_W + (r.x0 - cur_rect.x0), r.x1 - r.x0);
+	cur_drawn = 0;
+}
+
+static void cursor_draw(void)
+{
+	if (cur_drawn || cur_hidden)
+		return;
+	cur_rect = rect_make(wm_ptr_x, wm_ptr_y, CURSOR_W, CURSOR_H);
+	Rect r = rect_isect(cur_rect, screen_rect());
+	for (int y = r.y0; y < r.y1; y++)
+		memcpy(cur_save + (y - cur_rect.y0) * CURSOR_W + (r.x0 - cur_rect.x0),
+		       wm_screen->pix + y * wm_screen->stride + r.x0, r.x1 - r.x0);
+	Rect save = wm_screen->clip;
+	wm_screen->clip = screen_rect();
+	uint8_t c[2] = { C_BLACK, C_WHITE };
+	gfx_picture(wm_screen, wm_ptr_x, wm_ptr_y, arrow, CURSOR_H, "BW", c);
+	wm_screen->clip = save;
+	cur_drawn = 1;
+}
+
+/* Bracket every screen drawing: the cursor is taken off where it is in the
+ * way and put back afterwards, and the platform is told what changed. */
+static void screen_begin(Rect r)
+{
+	if (screen_nest++ == 0)
+		cur_need_redraw = 0;
+	if (cur_drawn && !rect_empty(rect_isect(r, cur_rect))) {
+		cursor_erase();
+		cur_need_redraw = 1;
+	}
+}
+
+static void screen_end(Rect r)
+{
+	if (--screen_nest > 0)
+		return;
+	Rect cr = cur_rect;
+	if (cur_need_redraw)
+		cursor_draw();
+	plat_present(cur_need_redraw ? rect_union(r, cr) : r);
+}
+
+static void cursor_update(void)
+{
+	Rect old = cur_rect;
+	int was = cur_drawn;
+	cursor_erase();
+	cursor_draw();
+	if (was)
+		plat_present(old);
+	if (cur_drawn)
+		plat_present(cur_rect);
+}
+
+/* ------------------------------------------------------------ painting */
+
+static void draw_desktop(Rect clip)
+{
+	gfx_set_clip(wm_screen, clip);
+	gfx_pattern(wm_screen, clip, desk_pat, C_DESK_FG, C_DESK_BG);
+}
+
+static void layout_menus(void)
+{
+	int x = 10;
+	for (int i = 0; i < NMENUS; i++) {
+		Menu *m = &menus[i];
+		int tw = m->title ? gfx_text_width(m->title, 1) : EMBLEM_W;
+		m->trect = (Rect){ x - 8 + (m->title ? 0 : 2), 0, x + tw + 8 - (m->title ? 0 : 2), MENUBAR_H - 1 };
+		x += tw + 16 - (m->title ? 0 : 4);
+		int bw = 0;
+		for (int k = 0; k < m->n; k++) {
+			int iw = gfx_text_width(m->items[k].label, 1);
+			if (iw > bw) bw = iw;
+		}
+		bw += 32;
+		int bx = m->trect.x0;
+		if (bx + bw + 2 > wm_screen->w) bx = wm_screen->w - bw - 2;
+		m->box = rect_make(bx, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
+	}
+}
+
+static void draw_menubar(Rect clip)
+{
+	Surface *s = wm_screen;
+	gfx_set_clip(s, clip);
+	gfx_fill(s, (Rect){ 0, 0, s->w, MENUBAR_H - 1 }, C_WHITE);
+	gfx_hline(s, 0, s->w, MENUBAR_H - 1, C_BLACK);
+	for (int i = 0; i < NMENUS; i++) {
+		Menu *m = &menus[i];
+		int on = (i == open_menu);
+		if (on)
+			gfx_fill(s, m->trect, C_BLACK);
+		if (m->title) {
+			gfx_text(s, m->trect.x0 + 8, 14, m->title, on ? C_WHITE : C_BLACK, 1);
+		} else {
+			static const char keys[] = "kabc";
+			uint8_t c[4] = { on ? C_WHITE : C_BLACK, C_FACE1, C_FACE2, C_FACE3 };
+			gfx_picture(s, m->trect.x0 + 6, 3, emblem, EMBLEM_H, keys, c);
+		}
+	}
+	/* rounded top corners of the screen */
+	static const int cr[4] = { 4, 2, 1, 1 };
+	for (int y = 0; y < 4; y++) {
+		gfx_hline(s, 0, cr[y], y, C_BLACK);
+		gfx_hline(s, s->w - cr[y], s->w, y, C_BLACK);
+	}
+}
+
+static Rect item_rect(Menu *m, int k)
+{
+	return rect_make(m->box.x0 + 1, m->box.y0 + 1 + k * ITEM_H, m->box.x1 - m->box.x0 - 2, ITEM_H);
+}
+
+static void draw_menu(Rect clip)
+{
+	Surface *s = wm_screen;
+	Menu *m = &menus[open_menu];
+	gfx_set_clip(s, clip);
+	gfx_fill(s, m->box, C_WHITE);
+	gfx_frame(s, m->box, C_BLACK);
+	for (int k = 0; k < m->n; k++) {
+		Rect ir = item_rect(m, k);
+		MenuItem *it = &m->items[k];
+		if (it->label[0] == '-') {
+			for (int x = ir.x0; x < ir.x1; x += 2)
+				gfx_fill(s, rect_make(x, ir.y0 + ITEM_H / 2 - 1, 1, 1), C_GRAY3);
+			continue;
+		}
+		int on = (k == hilite_item);
+		if (on)
+			gfx_fill(s, ir, C_BLACK);
+		gfx_text(s, ir.x0 + 14, ir.y0 + 12, it->label,
+			 !it->enabled ? C_GRAY3 : on ? C_WHITE : C_BLACK, 1);
+	}
+}
+
+static void draw_shadow(Rect clip)
+{
+	gfx_set_clip(wm_screen, clip);
+	gfx_fill(wm_screen, clip, C_BLACK);
+}
+
+static void draw_window(Win *w, Rect clip)
+{
+	Surface *s = wm_screen;
+	Rect f = win_frame(w);
+	int active = (w == wm_front());
+	gfx_set_clip(s, clip);
+	Rect tb = { f.x0 + 1, f.y0 + 1, f.x1 - 1, w->content.y0 - 1 };
+	if (!rect_empty(rect_isect(clip, (Rect){ f.x0, f.y0, f.x1, w->content.y0 }))) {
+		gfx_frame(s, f, C_BLACK);
+		gfx_hline(s, f.x0, f.x1, w->content.y0 - 1, C_BLACK);
+		gfx_fill(s, tb, active ? C_TITLE_BG : C_WHITE);
+		int tw = gfx_text_width(w->title, 1);
+		int tx = (f.x0 + f.x1 - tw) / 2;
+		if (active) {
+			for (int i = 0; i < 6; i++)
+				gfx_hline(s, tb.x0 + 1, tb.x1 - 1, f.y0 + 4 + 2 * i, C_TITLE_LINE);
+			gfx_fill(s, (Rect){ tx - 7, tb.y0, tx + tw + 6, tb.y1 }, C_TITLE_BG);
+			if (!(w->flags & DESK_WF_NOCLOSE)) {
+				Rect cb = close_box(w);
+				gfx_fill(s, rect_inset(cb, -2), C_TITLE_BG);
+				gfx_fill(s, cb, C_WHITE);
+				gfx_frame(s, cb, C_BLACK);
+				if (tracking == TR_CLOSE && track_win == w && close_pressed) {
+					gfx_line(s, cb.x0 + 2, cb.y0 + 2, cb.x1 - 3, cb.y1 - 3, C_BLACK);
+					gfx_line(s, cb.x1 - 3, cb.y0 + 2, cb.x0 + 2, cb.y1 - 3, C_BLACK);
+					gfx_hline(s, cb.x0 + 2, cb.x1 - 2, (cb.y0 + cb.y1) / 2, C_BLACK);
+					gfx_vline(s, (cb.x0 + cb.x1) / 2, cb.y0 + 2, cb.y1 - 2, C_BLACK);
+				}
+			}
+		}
+		gfx_text(s, tx, f.y0 + 14, w->title, active ? C_BLACK : C_GRAY4, 1);
+	}
+	gfx_frame(s, f, C_BLACK);
+	Rect cr = rect_isect(clip, w->content);
+	if (!rect_empty(cr) && w->buf) {
+		gfx_set_clip(s, cr);
+		gfx_blit(s, w->content.x0, w->content.y0, w->buf, w->stride, w->bw, w->bh,
+			 w->lut_identity ? NULL : w->lut);
+	}
+}
+
+typedef struct { Rect r; int what; Win *w; } Piece;	/* what: 0 menu, 1 bar, 2 shadow, 3 window */
+
+static int layer_pieces(Piece *p, int max)
+{
+	int n = 0;
+	if (open_menu >= 0) {
+		Rect b = menus[open_menu].box;
+		p[n++] = (Piece){ b, 0, NULL };
+		p[n++] = (Piece){ { b.x1, b.y0 + 2, b.x1 + 1, b.y1 + 1 }, 2, NULL };
+		p[n++] = (Piece){ { b.x0 + 2, b.y1, b.x1, b.y1 + 1 }, 2, NULL };
+	}
+	p[n++] = (Piece){ { 0, 0, wm_screen->w, MENUBAR_H }, 1, NULL };
+	for (int i = 0; i < wm_nwins && n + 3 <= max; i++) {
+		Win *w = wm_wins[i];
+		Rect f = win_frame(w);
+		p[n++] = (Piece){ f, 3, w };
+		p[n++] = (Piece){ { f.x1, f.y0 + 2, f.x1 + 1, f.y1 + 1 }, 2, NULL };
+		p[n++] = (Piece){ { f.x0 + 2, f.y1, f.x1, f.y1 + 1 }, 2, NULL };
+	}
+	return n;
+}
+
+static void draw_piece(Piece *p, Rect clip)
+{
+	switch (p->what) {
+	case 0: draw_menu(clip); break;
+	case 1: draw_menubar(clip); break;
+	case 2: draw_shadow(clip); break;
+	case 3: draw_window(p->w, clip); break;
+	}
+}
+
+static void paint(Rect r)
+{
+	static Region rem;
+	static Piece pieces[3 * MAX_WINDOWS + 8];
+	r = rect_isect(r, screen_rect());
+	if (rect_empty(r))
+		return;
+	screen_begin(r);
+	Rect ol = ol_rect;
+	int had_outline = ol_drawn_any(r);
+	if (had_outline)
+		outline_hide();
+	int n = layer_pieces(pieces, sizeof pieces / sizeof pieces[0]);
+	region_set(&rem, r);
+	for (int i = 0; i < n && rem.n; i++) {
+		for (int k = 0; k < rem.n; k++) {
+			Rect x = rect_isect(rem.r[k], pieces[i].r);
+			if (!rect_empty(x))
+				draw_piece(&pieces[i], x);
+		}
+		region_subtract(&rem, pieces[i].r);
+		if (rem.overflow)
+			break;
+	}
+	if (rem.overflow) {
+		/* too fragmented: paint back to front instead (correct, may flicker) */
+		draw_desktop(r);
+		for (int i = n - 1; i >= 0; i--) {
+			Rect x = rect_isect(r, pieces[i].r);
+			if (!rect_empty(x))
+				draw_piece(&pieces[i], x);
+		}
+	} else {
+		for (int k = 0; k < rem.n; k++)
+			draw_desktop(rem.r[k]);
+	}
+	wm_screen->clip = screen_rect();
+	if (had_outline)
+		outline_show(ol);
+	screen_end(r);
+}
+
+void wm_redraw_all(void) { paint(screen_rect()); }
+
+/* ------------------------------------------------------------- windows */
+
+void wm_init(Surface *screen)
+{
+	wm_screen = screen;
+	wm_ptr_x = screen->w / 2;
+	wm_ptr_y = screen->h / 2;
+	layout_menus();
+	wm_redraw_all();
+	cursor_draw();
+	plat_present(cur_rect);
+}
+
+static void send_simple(Win *w, int kind)
+{
+	struct desk_event ev;
+	memset(&ev, 0, sizeof ev);
+	ev.kind = kind;
+	plat_event(w, &ev);
+}
+
+static void release_input(Win *w)
+{
+	/* keys and buttons this window saw go down must also go up */
+	for (int i = 0; i < (int)sizeof w->keys * 8; i++)
+		if (w->keys[i / 8] & (1 << (i % 8))) {
+			struct desk_event ev;
+			memset(&ev, 0, sizeof ev);
+			ev.kind = DESK_EV_KEY;
+			ev.code = i;
+			ev.value = 0;
+			plat_event(w, &ev);
+		}
+	memset(w->keys, 0, sizeof w->keys);
+	if (w->button_down) {
+		struct desk_event ev;
+		memset(&ev, 0, sizeof ev);
+		ev.kind = DESK_EV_MOUSE_UP;
+		ev.x = wm_ptr_x - w->content.x0;
+		ev.y = wm_ptr_y - w->content.y0;
+		plat_event(w, &ev);
+		w->button_down = 0;
+	}
+}
+
+static void update_cursor_visibility(void)
+{
+	Win *f = wm_front();
+	int hide = f && (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
+		   rect_contains(f->content, wm_ptr_x, wm_ptr_y);
+	if (hide != cur_hidden) {
+		if (hide) {
+			Rect r = cur_rect;
+			cursor_erase();
+			cur_hidden = 1;
+			plat_present(r);
+		} else {
+			cur_hidden = 0;
+			cursor_draw();
+			plat_present(cur_rect);
+		}
+	}
+}
+
+Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
+	       uint8_t *buf, int stride, struct Client *cl, int kind)
+{
+	if (wm_nwins >= MAX_WINDOWS)
+		return NULL;
+	Win *win = calloc(1, sizeof *win);
+	if (!win)
+		return NULL;
+	win->id = next_id++;
+	win->kind = kind;
+	win->cl = cl;
+	snprintf(win->title, sizeof win->title, "%s", title ? title : "");
+	win->buf = buf;
+	win->stride = stride;
+	win->bw = w;
+	win->bh = h;
+	win->flags = flags;
+	win->lut_identity = 1;
+	for (int i = 0; i < 256; i++)
+		win->lut[i] = i;
+	if (x < 0 || y < 0) {
+		int k = (wm_nwins + 0) % 8;
+		x = 24 + 26 * k;
+		y = MENUBAR_H + TITLE_H + 14 + 22 * k;
+		if (x + w + 2 > wm_screen->w) x = wm_screen->w - w - 2;
+		if (y + h + 2 > wm_screen->h) y = wm_screen->h - h - 2;
+		if (x < 1) x = 1;
+		if (y < MENUBAR_H + TITLE_H) y = MENUBAR_H + TITLE_H;
+	}
+	win->content = rect_make(x, y, w, h);
+	Win *old = wm_front();
+	memmove(wm_wins + 1, wm_wins, wm_nwins * sizeof wm_wins[0]);
+	wm_wins[0] = win;
+	wm_nwins++;
+	if (old) {
+		release_input(old);
+		send_simple(old, DESK_EV_DEACTIVATE);
+		paint(win_frame(old));
+	}
+	paint(win_bounds(win));
+	send_simple(win, DESK_EV_ACTIVATE);
+	update_cursor_visibility();
+	return win;
+}
+
+void wm_destroy(Win *w)
+{
+	int i;
+	for (i = 0; i < wm_nwins && wm_wins[i] != w; i++)
+		;
+	if (i == wm_nwins)
+		return;
+	int was_front = (i == 0);
+	Rect b = win_bounds(w);
+	memmove(wm_wins + i, wm_wins + i + 1, (wm_nwins - i - 1) * sizeof wm_wins[0]);
+	wm_nwins--;
+	if (track_win == w) {
+		if (tracking == TR_DRAG)
+			outline_hide();
+		tracking = TR_NONE;
+		track_win = NULL;
+	}
+	paint(b);
+	if (was_front && wm_front()) {
+		paint(win_frame(wm_front()));
+		send_simple(wm_front(), DESK_EV_ACTIVATE);
+	}
+	free(w);
+	update_cursor_visibility();
+}
+
+void wm_select(Win *w)
+{
+	Win *old = wm_front();
+	if (w == old)
+		return;
+	int i;
+	for (i = 0; i < wm_nwins && wm_wins[i] != w; i++)
+		;
+	if (i == wm_nwins)
+		return;
+	memmove(wm_wins + 1, wm_wins, i * sizeof wm_wins[0]);
+	wm_wins[0] = w;
+	if (old) {
+		release_input(old);
+		send_simple(old, DESK_EV_DEACTIVATE);
+		paint(win_frame(old));
+	}
+	paint(win_bounds(w));
+	send_simple(w, DESK_EV_ACTIVATE);
+	update_cursor_visibility();
+}
+
+void wm_damage(Win *w, Rect r)
+{
+	r = rect_isect(r, rect_make(0, 0, w->bw, w->bh));
+	if (!rect_empty(r))
+		paint(rect_offset(r, w->content.x0, w->content.y0));
+}
+
+void wm_set_title(Win *w, const char *title)
+{
+	snprintf(w->title, sizeof w->title, "%s", title);
+	Rect f = win_frame(w);
+	f.y1 = w->content.y0;
+	paint(f);
+}
+
+void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
+{
+	if (first < 0 || first > 255)
+		return;
+	if (count > 256 - first)
+		count = 256 - first;
+	for (int i = 0; i < count; i++)
+		w->lut[first + i] = palette_nearest(rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]);
+	w->lut_identity = 1;
+	for (int i = 0; i < 256; i++)
+		if (w->lut[i] != i)
+			w->lut_identity = 0;
+	paint(w->content);
+}
+
+static void clamp_origin(Win *w, int *x, int *y)
+{
+	int width = w->bw + 2;
+	if (*y < MENUBAR_H + TITLE_H) *y = MENUBAR_H + TITLE_H;
+	if (*y > wm_screen->h - 8) *y = wm_screen->h - 8;
+	if (*x + width < 40) *x = 40 - width;
+	if (*x > wm_screen->w - 40) *x = wm_screen->w - 40;
+}
+
+void wm_move(Win *w, int x, int y)
+{
+	clamp_origin(w, &x, &y);
+	Rect old = win_bounds(w);
+	w->content = rect_make(x, y, w->bw, w->bh);
+	paint(old);
+	paint(win_bounds(w));
+	update_cursor_visibility();
+}
+
+/* --------------------------------------------------------------- input */
+
+static void menu_close(void)
+{
+	if (open_menu < 0)
+		return;
+	Menu *m = &menus[open_menu];
+	Rect b = m->box;
+	b.x1++;
+	b.y1++;
+	Rect t = m->trect;
+	open_menu = -1;
+	hilite_item = -1;
+	paint(b);
+	paint(t);
+}
+
+static void menu_open(int i)
+{
+	if (open_menu == i)
+		return;
+	menu_close();
+	open_menu = i;
+	hilite_item = -1;
+	Menu *m = &menus[i];
+	/* the File menu's item depends on the front window */
+	if (m->items[0].cmd == CMD_CLOSE)
+		m->items[0].enabled = wm_front() && !(wm_front()->flags & DESK_WF_NOCLOSE);
+	paint(m->trect);
+	Rect b = m->box;
+	b.x1++;
+	b.y1++;
+	paint(b);
+}
+
+static void menu_track(void)
+{
+	if (wm_ptr_y < MENUBAR_H) {
+		for (int i = 0; i < NMENUS; i++)
+			if (wm_ptr_x >= menus[i].trect.x0 && wm_ptr_x < menus[i].trect.x1) {
+				menu_open(i);
+				break;
+			}
+	}
+	if (open_menu < 0)
+		return;
+	Menu *m = &menus[open_menu];
+	int k = -1;
+	if (rect_contains(rect_inset(m->box, 1), wm_ptr_x, wm_ptr_y)) {
+		k = (wm_ptr_y - m->box.y0 - 1) / ITEM_H;
+		if (k >= m->n || !m->items[k].enabled || m->items[k].label[0] == '-')
+			k = -1;
+	}
+	if (k != hilite_item) {
+		int old = hilite_item;
+		hilite_item = k;
+		if (old >= 0) paint(item_rect(m, old));
+		if (k >= 0) paint(item_rect(m, k));
+	}
+}
+
+static Rect drag_rect_at(int x, int y)	/* x, y: pointer */
+{
+	Win *w = track_win;
+	int cx = x - drag_dx, cy = y - drag_dy;
+	clamp_origin(w, &cx, &cy);
+	return (Rect){ cx - 1, cy - TITLE_H, cx + w->bw + 1, cy + w->bh + 1 };
+}
+
+/*
+ * The drag outline: dotted black and white, so it shows on any colour. The
+ * pixels under it are saved and put back (an XOR outline is invisible on
+ * some palette entries). paint() takes it off and puts it back when it
+ * repaints anything under it.
+ */
+static uint8_t *ol_save;
+static int ol_cap;
+
+static int outline_strips(Rect r, Rect *st)
+{
+	Rect sr = screen_rect();
+	Rect all[5] = {
+		{ r.x0, r.y0, r.x1, r.y0 + 1 },
+		{ r.x0, r.y1 - 1, r.x1, r.y1 },
+		{ r.x0, r.y0 + 1, r.x0 + 1, r.y1 - 1 },
+		{ r.x1 - 1, r.y0 + 1, r.x1, r.y1 - 1 },
+		{ r.x0 + 1, r.y0 + TITLE_H - 1, r.x1 - 1, r.y0 + TITLE_H },
+	};
+	int n = 0;
+	for (int i = 0; i < 5; i++) {
+		Rect x = rect_isect(all[i], sr);
+		if (!rect_empty(x))
+			st[n++] = x;
+	}
+	return n;
+}
+
+static void outline_io(int restore)
+{
+	Rect st[5];
+	int n = outline_strips(ol_rect, st), k = 0;
+	Surface *s = wm_screen;
+	for (int i = 0; i < n; i++)
+		for (int y = st[i].y0; y < st[i].y1; y++)
+			for (int x = st[i].x0; x < st[i].x1; x++, k++) {
+				uint8_t *p = s->pix + y * s->stride + x;
+				if (restore)
+					*p = ol_save[k];
+				else {
+					ol_save[k] = *p;
+					*p = ((x + y) & 1) ? C_WHITE : C_BLACK;
+				}
+			}
+}
+
+static void outline_show(Rect r)
+{
+	int need = 2 * (r.x1 - r.x0) + 2 * (r.y1 - r.y0) + (r.x1 - r.x0);
+	if (need > ol_cap) {
+		free(ol_save);
+		ol_save = malloc(need);
+		ol_cap = ol_save ? need : 0;
+		if (!ol_save)
+			return;
+	}
+	ol_rect = r;
+	screen_begin(r);
+	outline_io(0);
+	ol_drawn = 1;
+	screen_end(r);
+}
+
+static int ol_drawn_any(Rect r)
+{
+	return ol_drawn && !rect_empty(rect_isect(r, ol_rect));
+}
+
+static void outline_hide(void)
+{
+	if (!ol_drawn)
+		return;
+	screen_begin(ol_rect);
+	outline_io(1);
+	ol_drawn = 0;
+	screen_end(ol_rect);
+}
+
+static void send_mouse(Win *w, int kind, int button, uint32_t now)
+{
+	struct desk_event ev;
+	memset(&ev, 0, sizeof ev);
+	ev.kind = kind;
+	int x = wm_ptr_x - w->content.x0, y = wm_ptr_y - w->content.y0;
+	if (w->flags & DESK_WF_RAW) {	/* a Mac wants its pointer inside its screen */
+		if (x < 0) x = 0;
+		if (y < 0) y = 0;
+		if (x >= w->bw) x = w->bw - 1;
+		if (y >= w->bh) y = w->bh - 1;
+	}
+	ev.x = x;
+	ev.y = y;
+	ev.code = button;
+	ev.time_ms = now;
+	w->last_input = now;
+	if (w->next_poll > now + 30)
+		w->next_poll = now + 30;	/* show the Mac's reaction soon */
+	plat_event(w, &ev);
+}
+
+static void pointer_moved(uint32_t now)
+{
+	switch (tracking) {
+	case TR_MENU:
+		menu_track();
+		break;
+	case TR_DRAG: {
+		Rect r = drag_rect_at(wm_ptr_x, wm_ptr_y);
+		if (r.x0 != drag_outline.x0 || r.y0 != drag_outline.y0) {
+			outline_hide();
+			drag_outline = r;
+			outline_show(drag_outline);
+			drag_moved = 1;
+		}
+		break;
+	}
+	case TR_CLOSE: {
+		int in = rect_contains(close_box(track_win), wm_ptr_x, wm_ptr_y);
+		if (in != close_pressed) {
+			close_pressed = in;
+			paint(close_box(track_win));
+		}
+		break;
+	}
+	case TR_CONTENT:
+		send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
+		break;
+	default: {
+		Win *f = wm_front();
+		if (f && (f->flags & DESK_WF_RAW) && rect_contains(f->content, wm_ptr_x, wm_ptr_y))
+			send_mouse(f, DESK_EV_MOUSE_MOVE, 0, now);
+		break;
+	}
+	}
+	update_cursor_visibility();
+	cursor_update();
+}
+
+void wm_mouse_abs(int x, int y, uint32_t now)
+{
+	if (x < 0) x = 0;
+	if (y < 0) y = 0;
+	if (x >= wm_screen->w) x = wm_screen->w - 1;
+	if (y >= wm_screen->h) y = wm_screen->h - 1;
+	if (x == wm_ptr_x && y == wm_ptr_y)
+		return;
+	wm_ptr_x = x;
+	wm_ptr_y = y;
+	pointer_moved(now);
+}
+
+void wm_mouse_rel(int dx, int dy, uint32_t now)
+{
+	wm_mouse_abs(wm_ptr_x + dx, wm_ptr_y + dy, now);
+}
+
+static Win *window_at(int x, int y)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (rect_contains(win_frame(wm_wins[i]), x, y))
+			return wm_wins[i];
+	return NULL;
+}
+
+static void start_drag(Win *w)
+{
+	tracking = TR_DRAG;
+	track_win = w;
+	drag_dx = wm_ptr_x - w->content.x0;
+	drag_dy = wm_ptr_y - w->content.y0;
+	drag_moved = 0;
+	drag_outline = win_frame(w);
+	outline_show(drag_outline);
+}
+
+void wm_button(int button, int down, uint32_t now)
+{
+	if (down) {
+		if (tracking != TR_NONE)
+			return;
+		if (wm_ptr_y < MENUBAR_H) {
+			tracking = TR_MENU;
+			menu_track();
+			return;
+		}
+		Win *w = window_at(wm_ptr_x, wm_ptr_y);
+		if (!w)
+			return;
+		int in_title = wm_ptr_y < w->content.y0;
+		if (w != wm_front()) {
+			/* the first click only brings the window forward (and may drag it) */
+			wm_select(w);
+			if (in_title)
+				start_drag(w);
+			return;
+		}
+		if (in_title) {
+			if (!(w->flags & DESK_WF_NOCLOSE) && rect_contains(rect_inset(close_box(w), -2), wm_ptr_x, wm_ptr_y)) {
+				tracking = TR_CLOSE;
+				track_win = w;
+				close_pressed = 1;
+				paint(close_box(w));
+			} else
+				start_drag(w);
+		} else if (rect_contains(w->content, wm_ptr_x, wm_ptr_y)) {
+			tracking = TR_CONTENT;
+			track_win = w;
+			w->button_down = 1;
+			send_mouse(w, DESK_EV_MOUSE_DOWN, button, now);
+		}
+		update_cursor_visibility();
+		return;
+	}
+
+	/* button up */
+	int tr = tracking;
+	Win *w = track_win;
+	tracking = TR_NONE;
+	track_win = NULL;
+	switch (tr) {
+	case TR_MENU: {
+		int cmd = CMD_NONE;
+		if (open_menu >= 0 && hilite_item >= 0) {
+			Menu *m = &menus[open_menu];
+			cmd = m->items[hilite_item].cmd;
+			/* blink the chosen item once */
+			Rect ir = item_rect(m, hilite_item);
+			int k = hilite_item;
+			hilite_item = -1;
+			paint(ir);
+			hilite_item = k;
+			paint(ir);
+		}
+		menu_close();
+		if (cmd == CMD_CLOSE) {
+			Win *f = wm_front();
+			if (f) send_simple(f, DESK_EV_CLOSE);
+		} else if (cmd == CMD_CLEANUP) {
+			for (int i = wm_nwins - 1, k = 0; i >= 0; i--, k++) {
+				Win *x = wm_wins[i];
+				wm_move(x, 24 + 26 * (k % 8), MENUBAR_H + TITLE_H + 14 + 22 * (k % 8));
+			}
+		} else if (cmd != CMD_NONE)
+			plat_command(cmd);
+		break;
+	}
+	case TR_DRAG:
+		outline_hide();
+		if (drag_moved)
+			wm_move(w, drag_outline.x0 + 1, drag_outline.y0 + TITLE_H);
+		break;
+	case TR_CLOSE:
+		if (close_pressed) {
+			close_pressed = 0;
+			paint(close_box(w));
+			send_simple(w, DESK_EV_CLOSE);
+		}
+		break;
+	case TR_CONTENT:
+		w->button_down = 0;
+		send_mouse(w, DESK_EV_MOUSE_UP, button, now);
+		break;
+	}
+	update_cursor_visibility();
+}
+
+void wm_key(int code, int value, int ch, int mods, uint32_t now)
+{
+	Win *w = wm_front();
+	if (!w || code < 0 || code >= (int)sizeof w->keys * 8)
+		return;
+	if (value == 1)
+		w->keys[code / 8] |= 1 << (code % 8);
+	else if (value == 0) {
+		if (!(w->keys[code / 8] & (1 << (code % 8))))
+			return;		/* went down in another window */
+		w->keys[code / 8] &= ~(1 << (code % 8));
+	}
+	struct desk_event ev;
+	memset(&ev, 0, sizeof ev);
+	ev.kind = DESK_EV_KEY;
+	ev.code = code;
+	ev.value = value;
+	ev.ch = ch;
+	ev.mods = mods;
+	ev.time_ms = now;
+	w->last_input = now;
+	if (w->next_poll > now + 30)
+		w->next_poll = now + 30;
+	plat_event(w, &ev);
+}
+
+/* ------------------------------------------------------------- polling */
+
+/*
+ * A Mac draws with QuickDraw straight into its buffer and never says where.
+ * The server compares the buffer with what is on the screen and copies the
+ * rows that differ. Only the visible part of the window is compared, so the
+ * screen itself is the "previous frame" and no shadow copy is needed.
+ *
+ * Comparing every row of a 512x384 Mac costs about as much as copying it,
+ * too much for a 16 MHz 68030 ten times a second. So each poll compares one
+ * row in every band of POLL_BAND rows (a different row each time, so every
+ * row is looked at within POLL_BAND polls); where a sample row differs, the
+ * band and its two neighbours are compared in full. Anything QuickDraw draws
+ * that is at least POLL_BAND rows tall (text lines, the cursor, windows,
+ * menus) shows up in the next poll; thinner changes within a few polls.
+ */
+#define POLL_BAND 8
+
+/* compare one row segment of the window with the screen; copy what differs */
+static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
+{
+	Surface *s = wm_screen;
+	int n = x1 - x0;
+	const uint8_t *src = w->buf + (y - w->content.y0) * w->stride + (x0 - w->content.x0);
+	uint8_t *dst = s->pix + y * s->stride + x0;
+	int first = -1, last = -1;
+	if (w->lut_identity) {
+		if (!memcmp(src, dst, n))
+			return 0;
+		for (first = 0; src[first] == dst[first]; first++)
+			;
+		for (last = n - 1; src[last] == dst[last]; last--)
+			;
+		memcpy(dst + first, src + first, last - first + 1);
+	} else {
+		for (int i = 0; i < n; i++)
+			if (w->lut[src[i]] != dst[i]) {
+				if (first < 0) first = i;
+				last = i;
+				dst[i] = w->lut[src[i]];
+			}
+		if (first < 0)
+			return 0;
+	}
+	w->poll_rows++;
+	*changed = rect_union(*changed, (Rect){ x0 + first, y, x0 + last + 1, y + 1 });
+	return 1;
+}
+
+static void poll_rect(Win *w, Rect r, int phase, Rect *changed)
+{
+	uint8_t dirty[1024 / POLL_BAND + 2];
+	int b0 = (r.y0 - w->content.y0) / POLL_BAND, b1 = (r.y1 - 1 - w->content.y0) / POLL_BAND;
+	if (b1 - b0 + 1 > (int)sizeof dirty - 2)
+		b1 = b0 + sizeof dirty - 3;
+	memset(dirty, 0, sizeof dirty);
+	for (int b = b0; b <= b1; b++) {
+		int y = w->content.y0 + b * POLL_BAND + phase;
+		if (y >= r.y0 && y < r.y1 && poll_row(w, y, r.x0, r.x1, changed))
+			dirty[b - b0] = dirty[b - b0 + 1] = dirty[b - b0 + 2] = 1;	/* b-1, b, b+1 (shifted by one) */
+	}
+	for (int b = b0 - 1; b <= b1 + 1; b++) {
+		if (!dirty[b - b0 + 1])
+			continue;
+		int y0 = w->content.y0 + b * POLL_BAND, y1 = y0 + POLL_BAND;
+		if (y0 < r.y0) y0 = r.y0;
+		if (y1 > r.y1) y1 = r.y1;
+		for (int y = y0; y < y1; y++)
+			poll_row(w, y, r.x0, r.x1, changed);
+	}
+}
+
+static void poll_window(Win *w)
+{
+	static Region vis;
+	region_set(&vis, rect_isect(w->content, screen_rect()));
+	region_subtract(&vis, (Rect){ 0, 0, wm_screen->w, MENUBAR_H });
+	if (open_menu >= 0) {
+		Rect b = menus[open_menu].box;
+		b.x1++;
+		b.y1++;
+		region_subtract(&vis, b);
+	}
+	for (int i = 0; i < wm_nwins && wm_wins[i] != w; i++)
+		region_subtract(&vis, win_bounds(wm_wins[i]));
+	if (vis.overflow || !vis.n)
+		return;
+	uint32_t t0 = plat_now_us();
+	Rect changed = { 0, 0, 0, 0 };
+	screen_begin(w->content);
+	int phase = (w->polls * 3) % POLL_BAND;	/* 0 3 6 1 4 7 2 5: spread out */
+	for (int k = 0; k < vis.n; k++)
+		poll_rect(w, vis.r[k], phase, &changed);
+	screen_nest--;		/* like screen_end, but present only what changed */
+	if (cur_need_redraw && !screen_nest) {
+		cursor_draw();
+		changed = rect_union(changed, cur_rect);
+	}
+	if (!rect_empty(changed))
+		plat_present(changed);
+	w->polls++;
+	w->poll_us += plat_now_us() - t0;
+}
+
+static int poll_interval(Win *w, uint32_t now)
+{
+	if (w != wm_front())
+		return 500;
+	return (now - w->last_input < 1000) ? 40 : 100;
+}
+
+int wm_timeout(uint32_t now)
+{
+	int t = -1;
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if (!(w->flags & DESK_WF_POLL))
+			continue;
+		int d = (int)(w->next_poll - now);
+		if (d < 0) d = 0;
+		if (t < 0 || d < t) t = d;
+	}
+	return t;
+}
+
+void wm_tick(uint32_t now)
+{
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if (!(w->flags & DESK_WF_POLL) || (int)(w->next_poll - now) > 0)
+			continue;
+		w->next_poll = now + poll_interval(w, now);
+		/* not while the drag outline is on the screen: polling compares
+		 * with the screen and would copy over the outline */
+		if (tracking != TR_DRAG)
+			poll_window(w);
+	}
+}
+
+/* ------------------------------------------------------- server windows */
+
+int wm_draw_text_block(Surface *s, int x, int y, int width, const char *text, uint8_t c)
+{
+	int y0 = y;
+	const char *p = text;
+	y += FONT_ASCENT + 2;
+	while (*p) {
+		/* one line: as many words as fit */
+		int n = 0, fit = 0;
+		while (p[n] && p[n] != '\n') {
+			int e = n;
+			while (p[e] == ' ') e++;
+			while (p[e] && p[e] != ' ' && p[e] != '\n') e++;
+			if (gfx_text_width_n(p, e, 0) > width && fit > 0)
+				break;
+			n = e;
+			fit = n;
+		}
+		gfx_text_n(s, x, y, p, n, c, 0);
+		p += n;
+		while (*p == ' ') p++;
+		if (*p == '\n') p++;
+		y += FONT_HEIGHT;
+	}
+	return y - y0;
+}
+
+Win *wm_note(const char *title, const char *text, int w, int h, int x, int y)
+{
+	uint8_t *buf = malloc((size_t)w * h);
+	if (!buf)
+		return NULL;
+	Surface s;
+	surface_init(&s, buf, w, h, w);
+	gfx_fill(&s, rect_make(0, 0, w, h), C_WHITE);
+	wm_draw_text_block(&s, 10, 6, w - 20, text, C_BLACK);
+	Win *win = wm_create(w, h, x, y, title, 0, buf, w, NULL, WK_NOTE);
+	if (!win)
+		free(buf);
+	return win;
+}
+
+void wm_free_server_window(Win *w)
+{
+	uint8_t *buf = w->buf;
+	wm_destroy(w);
+	free(buf);
+}
