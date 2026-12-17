@@ -45,7 +45,8 @@ password. macbox starts as root only long enough to open its devices and map
 low memory, then runs as the user ([accounts.md](accounts.md)).
 
 The Mac's "Unix" volume is a dedicated shared folder (`~/Mac`), not the home
-folder and not `/`. Showing the whole home folder let Mac code rewrite the
+folder and not `/` (this arrives with the sandbox merge; main still shares
+the home folder). Showing the whole home folder let Mac code rewrite the
 user's shell startup files, which then ran outside the sandbox.
 
 ### Shut Down and Restart
