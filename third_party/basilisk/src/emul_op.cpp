@@ -517,6 +517,16 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 				if (HasMacStarted())
 					TriggerNMI();
 			}
+
+			// macbox: NuBus passthrough (macbox/basilisk/nubus_pt.cpp). Runs
+			// the slot's interrupt queue if the card interrupted; retried at
+			// every interrupt until the card's driver has a handler.
+			if (InterruptFlags & INTFLAG_NUBUS)
+				ClearInterruptFlag(INTFLAG_NUBUS);
+			{
+				extern void NubusPassthroughInterrupt(void);
+				NubusPassthroughInterrupt();
+			}
 			break;
 
 		case M68K_EMUL_OP_PUT_SCRAP: {		// PutScrap() patch

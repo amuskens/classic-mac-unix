@@ -573,6 +573,8 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	}
 	write(2, "\n", 1);
 	last_t = now; last_a = stat_atrap; last_e = stat_emulop; last_p = stat_priv; last_i = stat_irq;
+	extern void NubusPassthroughReport(void);	// nubus_pt.cpp
+	NubusPassthroughReport();
 	extern int macbox_ether_stats(char *buf, int size);	// net_macbox.cpp
 	n = macbox_ether_stats(buf, sizeof buf);
 	write(2, buf, n);
@@ -734,6 +736,8 @@ int main(int argc, char **argv)
 
 	if (!InitAll(NULL))
 		QuitEmulator();
+	extern void NubusPassthroughInit(void);	// nubus_pt.cpp (docs/nubus-passthrough.md)
+	NubusPassthroughInit();
 	memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 
 	// Virtual supervisor mode, interrupts disabled

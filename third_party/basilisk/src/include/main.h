@@ -74,7 +74,8 @@ enum {
 	INTFLAG_AUDIO = 16,	// Audio block read
 	INTFLAG_TIMER = 32,	// Time Manager
 	INTFLAG_ADB = 64,	// ADB
-	INTFLAG_NMI = 128	// NMI
+	INTFLAG_NMI = 128,	// NMI
+	INTFLAG_NUBUS = 256	// macbox: NuBus passthrough slot interrupt (nubus_pt.cpp)
 };
 
 extern uint32 InterruptFlags;									// Currently pending interrupts
