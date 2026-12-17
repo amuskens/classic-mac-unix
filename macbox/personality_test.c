@@ -30,6 +30,7 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -54,12 +55,16 @@ struct m68k_macos_vcpu {
 	uint32_t n_ipl0;
 	uint32_t n_aline, n_priv, n_irq, n_slow;
 	uint32_t n_trap;
+	uint32_t n_emulop;		/* patches/kernel/0071 */
+	uint32_t emulop_entry;
 };
 
 #define M68K_MACOS_F_ALINE	0x1
 #define M68K_MACOS_F_PRIV	0x2
 #define M68K_MACOS_F_STATS	0x4
 #define M68K_MACOS_F_CACHE	0x8
+#define M68K_MACOS_F_FASTASM	0x10	/* patches/kernel/0070 */
+#define M68K_MACOS_F_EMULOP	0x20	/* patches/kernel/0071 */
 
 #define SR_S	0x2000
 #define SR_IPL	0x0700
@@ -78,9 +83,12 @@ void mac_code_start(void), mac_code_end(void);
 void aline_rts(void), aline_rte(void), aline_super(void);
 void priv_handler(void), irq2_handler(void), irq1_handler(void);
 long test_smode(void), test_irq(void), spin_until_stop(void);
+long test_irq_pop(void), test_irq_move(void), push_sr_on(uint32_t sp), aline_on(uint32_t sp);
 void aline_insn(void), smode_ori(void);
 void trap_handler(void), after_trap0(void);
 long do_trap0(void), do_trap5(void);
+void emulop_entry(void), do_emulop(void), after_emulop(void), do_illegal(void);
+volatile uint32_t emulop_count, emulop_pc;
 
 __asm__(
 "	.text\n"
@@ -151,6 +159,53 @@ __asm__(
 "	moveq	#0,%d0\n"
 "	rts\n"
 
+/* Same with MOVE SR,-(SP) / ORI / MOVE (SP)+,SR (the ROM's critical
+ * section): the IRQ must come right after the MOVE (SP)+,SR. */
+"	.globl test_irq_pop\n"
+"test_irq_pop:\n"
+"	clrl	progress\n"
+"	movew	%sr,%sp@-\n"
+"	oriw	#0x0700,%sr\n"
+"	movel	#1,progress\n"
+"	movew	#0x2000,%sp@\n"	/* the caller runs at IPL 7: restore an IPL 0 SR */
+"	movew	%sp@+,%sr\n"
+"	movel	#2,progress\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
+
+/* MOVE #$2700,SR then MOVE #$2000,SR. */
+"	.globl test_irq_move\n"
+"test_irq_move:\n"
+"	clrl	progress\n"
+"	movew	#0x2700,%sr\n"
+"	movel	#1,progress\n"
+"	movew	#0x2000,%sr\n"
+"	movel	#2,progress\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
+
+/* MOVE SR,-(SP) and an A-line trap with A7 = the argument (an unwritable
+ * page): the kernel cannot push, so it must decline (SIGILL, no oops). The
+ * SIGILL handler (on the altstack) moves the PC to the label after it. */
+"	.globl push_sr_on\n"
+"push_sr_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	movew	%sr,%sp@-\n"
+"	.globl push_sr_back\n"
+"push_sr_back:\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+"	.globl aline_on\n"
+"aline_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	.short	0xA9FF\n"
+"	.globl aline_back\n"
+"aline_back:\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+
 /* Virtual user mode.  Caller sets vcpu.alt_sp = top of user_stack. */
 "	.globl test_smode\n"
 "test_smode:\n"
@@ -208,6 +263,24 @@ __asm__(
 "	trap	#5\n"
 "	rts\n"
 
+/* EMUL_OP entry (F_EMULOP): (sp) = address of the $71xx; continue after it. */
+"	.globl emulop_entry\n"
+"emulop_entry:\n"
+"	addql	#1,emulop_count\n"
+"	movel	%sp@,emulop_pc\n"
+"	addql	#2,%sp@\n"
+"	rts\n"
+"	.globl do_emulop\n"
+"do_emulop:\n"
+"	.short	0x7123\n"
+"	.globl after_emulop\n"
+"after_emulop:\n"
+"	rts\n"
+"	.globl do_illegal\n"
+"do_illegal:\n"
+"	.short	0x4afc\n"
+"	rts\n"
+
 "	.globl aline_insn\n"
 "aline_insn:\n"
 "	.short	0xA9FF\n"
@@ -247,6 +320,11 @@ static unsigned expected_slow;		/* deliberate fallbacks (n_slow) */
 static volatile int expect_trap_sigill;
 static volatile uint16_t slow_virt_sr = 0x2000;
 static int slow_mode;
+static int asm_mode, emulop_bench;
+static unsigned long base_flags = M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS;
+static volatile uint32_t fault_resume;	/* SIGILL on a bad stack: continue here */
+static volatile unsigned long fault_sigills;
+extern void push_sr_back(void), aline_back(void);
 
 static void on_sigill(int sig, siginfo_t *si, void *uc_)
 {
@@ -256,13 +334,19 @@ static void on_sigill(int sig, siginfo_t *si, void *uc_)
 	uint16_t op = pc[0];
 
 	(void)sig; (void)si;
+	if (fault_resume) {		/* deliberate: the guest stack is unwritable */
+		fault_sigills++;
+		g[R_PC] = fault_resume;
+		fault_resume = 0;
+		return;
+	}
 	if (expect_trap_sigill) {	/* TRAP: the PC is already past it */
 		trap_sigills++;
 		return;
 	}
 	if (slow_mode) {
-		if ((op & 0xF000) == 0xA000) {
-			slow_atraps++;
+		if ((op & 0xF000) == 0xA000 || (op & 0xFF00) == 0x7100) {
+			slow_atraps++;		/* A-line, or an EMUL_OP for the bench */
 			g[R_PC] += 2;
 			return;
 		}
@@ -270,6 +354,15 @@ static void on_sigill(int sig, siginfo_t *si, void *uc_)
 		case 0x007C: slow_virt_sr |= pc[1]; slow_sr_ops++; g[R_PC] += 4; return;
 		case 0x027C: slow_virt_sr &= pc[1]; slow_sr_ops++; g[R_PC] += 4; return;
 		case 0x46FC: slow_virt_sr = pc[1]; slow_sr_ops++; g[R_PC] += 4; return;
+		case 0x40E7:		/* MOVE SR,-(SP) */
+			g[R_SP] -= 2;
+			*(uint16_t *)g[R_SP] = (slow_virt_sr & 0xFF00) | (g[R_PS] & 0x1F);
+			slow_sr_ops++; g[R_PC] += 2; return;
+		case 0x46DF:		/* MOVE (SP)+,SR */
+			slow_virt_sr = *(uint16_t *)g[R_SP] & 0xFF00;
+			g[R_PS] = (g[R_PS] & 0xFF00) | (*(uint16_t *)g[R_SP] & 0x1F);
+			g[R_SP] += 2;
+			slow_sr_ops++; g[R_PC] += 2; return;
 		}
 	}
 	/* With the personality on, any SIGILL means the fast path declined. */
@@ -362,6 +455,22 @@ static void bench(const char *label, long n, unsigned long fast)
 		__asm__ volatile("ori.w #0x0700,%%sr\n\tandi.w #0xF8FF,%%sr" ::: "cc", "memory");
 	t_sr = now() - t0 - t_loop;
 
+	/* the ROM's critical section: MOVE SR,-(SP); ORI #$700,SR; MOVE (SP)+,SR */
+	double t_cs;
+	t0 = now();
+	for (long i = 0; i < n; i++)
+		__asm__ volatile("move.w %%sr,-(%%sp)\n\tori.w #0x0700,%%sr\n\tmove.w (%%sp)+,%%sr" ::: "cc", "memory");
+	t_cs = now() - t0 - t_loop;
+
+	/* EMUL_OP ($71xx): SIGILL, or emulop_entry with F_EMULOP */
+	double t_e = -1;
+	if (!fast || emulop_bench) {
+		t0 = now();
+		for (long i = 0; i < n; i++)
+			__asm__ volatile("jsr do_emulop" ::: "cc", "memory", "d0", "d1", "a0", "a1");
+		t_e = now() - t0 - t_loop;
+	}
+
 	printf("%s\n", label);
 	printf("iterations:        %ld\n", n);
 	printf("A-line traps:      %ld   %.1f us each   (%.0f/s)\n",
@@ -371,6 +480,9 @@ static void bench(const char *label, long n, unsigned long fast)
 		       n, t_rte / n * 1e6, n / t_rte);
 	printf("SR ops (privviol): %ld   %.1f us each   (%.0f/s)\n",
 	       2 * n, t_sr / (2.0 * n) * 1e6, 2.0 * n / t_sr);
+	printf("SR save/mask/restore (3 insns): %ld   %.1f us each\n", n, t_cs / n * 1e6);
+	if (t_e >= 0)
+		printf("EMUL_OP ($7123):   %ld   %.1f us each\n", n, t_e / n * 1e6);
 }
 
 static uint16_t get_sr(void)
@@ -464,6 +576,26 @@ static void tests(void)
 	irq_count = 0;
 	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
 	check(irq_count == 1 && v->pending == 0, "pending IRQ taken at an A-line trap");
+	irq_count = 0;
+	v->pending = 1 << 2;
+	__asm__ volatile("move.w #0x2700,%%sr\n\tori.w #0x0700,%%sr\n\tmove.w %%sr,-(%%sp)\n\t"
+			 "addq.l #2,%%sp" ::: "cc", "memory");
+	check(irq_count == 0 && v->pending == 1 << 2, "IPL 7: ORI and MOVE SR,-(SP) do not take it");
+	test_irq_pop();
+	check(irq_count == 1 && irq_seen_progress == 1 && (v->sr & SR_IPL) == 0,
+	      "MOVE (SP)+,SR lowering the IPL takes it at once");
+	v->pending = 1 << 2;
+	test_irq_move();
+	check(irq_count == 2 && irq_seen_progress == 1 && (v->sr & SR_IPL) == 0,
+	      "MOVE #$2000,SR lowering the IPL takes it at once");
+	v->pending = 1 << 2;
+	__asm__ volatile("move.w #0x2300,%%sr\n\tandi.w #0xfeff,%%sr" ::: "cc", "memory");
+	check(irq_count == 2 && v->pending == 1 << 2 && (v->sr & SR_IPL) == 0x200,
+	      "level 2 pending, IPL 3 -> 2: still held off");
+	__asm__ volatile("andi.w #0xfdff,%%sr" ::: "cc", "memory");
+	check(irq_count == 3 && v->pending == 0 && (v->sr & SR_IPL) == 0,
+	      "IPL 2 -> 0: taken");
+	__asm__ volatile("move.w #0x2000,%%sr" ::: "cc", "memory");
 
 	printf("virtual user mode\n");
 	vectors[8] = (uint32_t)priv_handler;
@@ -526,8 +658,7 @@ static void tests(void)
 		expected_slow++;
 		unexpected_sigill = u0;
 		if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
-				M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS |
-				M68K_MACOS_F_CACHE) != 0) {
+				base_flags | M68K_MACOS_F_CACHE) != 0) {
 			printf("  (F_CACHE refused: %s; needs CAP_SYS_ADMIN, skipped)\n", strerror(errno));
 		} else {
 			p0 = v->n_priv;
@@ -551,8 +682,7 @@ static void tests(void)
 				check(unexpected_sigill == u0 && v->n_priv == p0 + 3,
 				      "CPUSHA BC / CINVA BC / CPUSHA DC emulated (68040)");
 			}
-			macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
-				    M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS);
+			macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
 		}
 	}
 
@@ -585,6 +715,39 @@ static void tests(void)
 		check(trap_sigills == 1 && d0 == SYS_getpid,
 		      "TRAP #0 with vbr[32] = 0: SIGILL, still no system call");
 		expected_slow++;
+		if (asm_mode) {
+			unsigned long u0;
+			int ok = macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+					     base_flags | M68K_MACOS_F_EMULOP) == 0;
+
+			if (!ok) {
+				printf("  (F_EMULOP refused: %s; kernel without 0071, skipped)\n", strerror(errno));
+			} else {
+				v->emulop_entry = (uint32_t)emulop_entry;
+				v->n_emulop = 0;
+				emulop_count = 0;
+				do_emulop();
+				check(emulop_count == 1 && emulop_pc == (uint32_t)do_emulop && v->n_emulop == 1,
+				      "EMUL_OP $7123 -> emulop_entry, (sp) = its address");
+				u0 = unexpected_sigill;
+				fault_resume = (uint32_t)do_illegal + 2;	/* its rts */
+				do_illegal();
+				check(fault_sigills >= 1 && emulop_count == 1, "ILLEGAL ($4AFC): SIGILL as before");
+				v->emulop_entry = 0;
+				fault_resume = (uint32_t)after_emulop;
+				do_emulop();
+				check(emulop_count == 1 && fault_resume == 0, "emulop_entry = 0: SIGILL as before");
+				v->emulop_entry = (uint32_t)emulop_entry;
+				macos_prctl(PR_M68K_MACOS_TRAPS, 0, 0);
+				fault_resume = (uint32_t)after_emulop;
+				do_emulop();
+				check(emulop_count == 1 && fault_resume == 0, "outside the TRAPS range: SIGILL as before");
+				unexpected_sigill = u0;
+				macos_prctl(PR_M68K_MACOS_TRAPS, (unsigned long)mac_code_start,
+					    (unsigned long)mac_code_end);
+				macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
+			}
+		}
 		check(macos_prctl(PR_M68K_MACOS_TRAPS, 0, 0) == 0, "TRAPS 0,0 turns it off");
 		d0 = do_trap0();
 		check(d0 == pid, "TRAP #0 is a system call again");
@@ -614,6 +777,25 @@ static void tests(void)
 		slow_atraps = 0;
 	}
 
+	printf("guest stack not writable\n");
+	{
+		uint8_t *pg = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		uint32_t a0 = v->n_slow;
+
+		check(pg != MAP_FAILED, "read-only page for the guest stack");
+		fault_sigills = 0;
+		fault_resume = (uint32_t)push_sr_back;
+		push_sr_on((uint32_t)pg + 2048);
+		check(fault_sigills == 1 && v->n_slow == a0 + 1, "MOVE SR,-(SP): declined, SIGILL");
+		vectors[10] = (uint32_t)aline_rts;
+		fault_resume = (uint32_t)aline_back;
+		aline_on((uint32_t)pg + 2048);
+		check(fault_sigills == 2 && v->n_slow == a0 + 2, "A-line: declined, SIGILL");
+		check(v->sr == 0x2000, "vSR untouched by the declined traps");
+		expected_slow += 2;
+		munmap(pg, 4096);
+	}
+
 	printf("process semantics\n");
 	{
 		pid_t pid = fork();
@@ -630,7 +812,7 @@ static void tests(void)
 	{
 		unsigned long p = 0;
 		long f = macos_prctl(PR_M68K_MACOS_GET, (unsigned long)&p, 0);
-		check(f == (M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS) &&
+		check(f == (long)base_flags &&
 		      p == (unsigned long)&macos_vcpu, "PR_M68K_MACOS_GET");
 		check(macos_prctl(PR_M68K_MACOS_ENABLE, 2, M68K_MACOS_F_ALINE) == -1 &&
 		      errno == EINVAL, "ENABLE rejects a misaligned block");
@@ -658,13 +840,30 @@ int main(int argc, char **argv)
 
 	if (argc > 1 && !strcmp(argv[1], "--expect-off"))
 		return macos_prctl(PR_M68K_MACOS_GET, 0, 0) == 0 ? 0 : 1;
+	if (argc > 1 && !strcmp(argv[1], "--asm")) {
+		/* the same checks on the kernel's assembly fast path (0070) */
+		asm_mode = 1;
+		base_flags |= M68K_MACOS_F_FASTASM;
+		argv++;
+		argc--;
+	}
 	if (argc > 1)
 		n = atol(argv[1]);
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	printf("personality_test: %s path\n", asm_mode ? "assembly (F_FASTASM)" : "C");
 
+	{	/* SIGILL may come with the guest A7 on an unwritable page */
+		static uint8_t ill_stack[16384] __attribute__((aligned(8)));
+		stack_t ss;
+
+		memset(&ss, 0, sizeof ss);
+		ss.ss_sp = ill_stack;
+		ss.ss_size = sizeof ill_stack;
+		sigaltstack(&ss, NULL);
+	}
 	memset(&sa, 0, sizeof sa);
 	sa.sa_sigaction = on_sigill;
-	sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+	sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
 	sigaction(SIGILL, &sa, NULL);
 
 	/* 1. slow path baseline */
@@ -675,8 +874,12 @@ int main(int argc, char **argv)
 	/* 2. opt in */
 	macos_vcpu.sr = 0x2000;		/* supervisor, IPL 0 */
 	macos_vcpu.vbr = (uint32_t)vectors;
-	r = macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
-			M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS);
+	r = macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
+	if (r != 0 && asm_mode) {
+		printf("prctl(PR_M68K_MACOS, F_FASTASM) failed: %s -- kernel without patch 0070, skipped\n",
+		       strerror(errno));
+		return 0;
+	}
 	if (r != 0) {
 		printf("prctl(PR_M68K_MACOS) failed: %s -- kernel without the Mac personality patch\n",
 		       strerror(errno));
@@ -697,8 +900,13 @@ int main(int argc, char **argv)
 
 	/* 4. fast path timings (stats off, as in production) */
 	macos_prctl(PR_M68K_MACOS_DISABLE, 0, 0);
-	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
-		    M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV);
+	if (!(asm_mode && macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+		    (base_flags & ~M68K_MACOS_F_STATS) | M68K_MACOS_F_EMULOP) == 0 &&
+	      macos_prctl(PR_M68K_MACOS_TRAPS, (unsigned long)mac_code_start,
+			  (unsigned long)mac_code_end) == 0 && (emulop_bench = 1)))
+		macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			    (base_flags & ~M68K_MACOS_F_STATS));
+	macos_vcpu.emulop_entry = (uint32_t)emulop_entry;
 	macos_vcpu.sr = 0x2000;
 	macos_vcpu.pending = 0;
 	bench("== fast path (PR_M68K_MACOS) ==", n, 1);
@@ -711,6 +919,25 @@ int main(int argc, char **argv)
 	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
 	check(slow_atraps == 1, "DISABLE: A-line raises SIGILL again");
 
-	printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
+	printf("%s: %d failure(s)%s\n", failures ? "FAIL" : "PASS", failures,
+	       asm_mode ? " (assembly path)" : "");
+	if (!asm_mode && !getenv("PT_C_ONLY")) {
+		/* then everything again on the assembly fast path */
+		char nbuf[32];
+		pid_t pid;
+		int st;
+
+		snprintf(nbuf, sizeof nbuf, "%ld", n);
+		fflush(stdout);
+		pid = fork();
+		if (pid == 0) {
+			execl("/proc/self/exe", "personality_test", "--asm", nbuf, (char *)NULL);
+			_exit(2);
+		}
+		waitpid(pid, &st, 0);
+		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+			failures++;
+		printf("%s: both paths\n", failures ? "FAIL" : "PASS");
+	}
 	return failures ? 1 : 0;
 }

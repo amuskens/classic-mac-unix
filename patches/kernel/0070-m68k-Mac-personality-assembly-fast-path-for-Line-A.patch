@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 17 Dec 2026 02:57:21 +0100
+Subject: [PATCH] m68k: Mac personality: assembly fast path for Line-A and SR
+ instructions
+
+The Mac personality's C fast path (mac_trap_c) costs about 215
+instructions per trap: SAVE_ALL_INT plus the switch_stack, the decode in
+mac_fast(), and ret_from_exception.  On a 16 MHz 68030 that is most of
+the cost of a Toolbox call.
+
+Add M68K_MACOS_F_FASTASM.  With it, mactrap handles the common cases
+before building pt_regs, in eight scratch registers:
+
+ - Line-A from virtual supervisor mode with no virtual interrupt to take:
+   push the format $0 frame on the guest stack, continue at vbr[10];
+ - MOVE SR,-(SP), MOVE (SP)+,SR, ORI.W/ANDI.W #imm,SR and MOVE #imm,SR
+   that keep the virtual S bit set, set no virtual trace bit and leave no
+   pending virtual level above the new mask.
+
+The results are the same as mac_fast(): the same frame, the same
+virtual SR, CCR, A7 and PC, the same counters (n_aline, n_priv, n_ipl0)
+with M68K_MACOS_F_STATS.  Everything else falls through to the
+unchanged C path, which handles every case the assembly declines: the
+virtual user mode, stack switches, interrupt delivery, other
+instructions, a traced task.  Every user access is a MOVES with an
+exception table entry; a fault before the commit point (the virtual SR
+write, or the guest stack writes) restores the scratch registers and
+takes the C path, which retries the access and declines to SIGILL if it
+still fails.  A fault on a counter after the commit skips the counters.
+Before returning to user mode directly, the thread_info flags are tested
+as in ret_from_exception; with work pending the exit goes through
+SAVE_ALL_INT and ret_from_exception.
+
+Tasks without the flag pay a BTST, a MOVEM pair and a flags load on
+these (already exceptional) vectors before the old path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/m68k/include/uapi/asm/macos.h |   6 +-
+ arch/m68k/kernel/asm-offsets.c     |  14 +++
+ arch/m68k/kernel/entry.S           | 185 +++++++++++++++++++++++++++++
+ 3 files changed, 204 insertions(+), 1 deletion(-)
+
+diff --git a/arch/m68k/include/uapi/asm/macos.h b/arch/m68k/include/uapi/asm/macos.h
+index 446bc8a..1527f81 100644
+--- a/arch/m68k/include/uapi/asm/macos.h
++++ b/arch/m68k/include/uapi/asm/macos.h
+@@ -73,7 +73,11 @@ struct m68k_macos_vcpu {
+ #define M68K_MACOS_F_STATS	0x4	/* maintain the n_* counters */
+ #define M68K_MACOS_F_CACHE	0x8	/* emulate CINV/CPUSH/MOVEC to CACR
+ 					 * (needs CAP_SYS_ADMIN) */
+-#define M68K_MACOS_F_ALL	0xf
++#define M68K_MACOS_F_FASTASM	0x10	/* assembly fast path for Line-A and
++					 * MOVE SR,-(SP), MOVE (SP)+,SR,
++					 * ORI/ANDI/MOVE #imm,SR (entry.S);
++					 * same results, fewer instructions */
++#define M68K_MACOS_F_ALL	0x1f
+ 
+ /* virtual SR bits */
+ #define M68K_MACOS_SR_T1	0x8000
+diff --git a/arch/m68k/kernel/asm-offsets.c b/arch/m68k/kernel/asm-offsets.c
+index 3fc42d0..9ce8743 100644
+--- a/arch/m68k/kernel/asm-offsets.c
++++ b/arch/m68k/kernel/asm-offsets.c
+@@ -20,6 +20,10 @@
+ #include <asm/irq.h>
+ #include <asm/amigahw.h>
+ #include <linux/font.h>
++#include <linux/log2.h>
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++#include <asm/macos.h>
++#endif
+ 
+ int main(void)
+ {
+@@ -37,6 +41,16 @@ int main(void)
+ 	DEFINE(THREAD_ESP0, offsetof(struct thread_struct, esp0));
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+ 	DEFINE(THREAD_MACOS_TRAPHI, offsetof(struct thread_struct, macos_trap_hi));
++	DEFINE(THREAD_MACOS_FLAGS, offsetof(struct thread_struct, macos_flags));
++	DEFINE(THREAD_MACOS_VCPU, offsetof(struct thread_struct, macos_vcpu));
++	DEFINE(MACOS_VCPU_VBR, offsetof(struct m68k_macos_vcpu, vbr));
++	DEFINE(MACOS_VCPU_N_IPL0, offsetof(struct m68k_macos_vcpu, n_ipl0));
++	DEFINE(MACOS_VCPU_N_ALINE, offsetof(struct m68k_macos_vcpu, n_aline));
++	DEFINE(MACOS_VCPU_N_PRIV, offsetof(struct m68k_macos_vcpu, n_priv));
++	DEFINE(MACOS_F_ALINE_BIT, ilog2(M68K_MACOS_F_ALINE));
++	DEFINE(MACOS_F_PRIV_BIT, ilog2(M68K_MACOS_F_PRIV));
++	DEFINE(MACOS_F_STATS_BIT, ilog2(M68K_MACOS_F_STATS));
++	DEFINE(MACOS_F_FASTASM_BIT, ilog2(M68K_MACOS_F_FASTASM));
+ #endif
+ 	DEFINE(THREAD_FPREG, offsetof(struct thread_struct, fp));
+ 	DEFINE(THREAD_FPCNTL, offsetof(struct thread_struct, fpcntl));
+diff --git a/arch/m68k/kernel/entry.S b/arch/m68k/kernel/entry.S
+index 62d49fa..9c2e681 100644
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -129,7 +129,192 @@ ENTRY(trap)
+ 	| switch_stack (d6-d7/a3-a6), because emulating MOVE <ea>,SR and
+ 	| friends needs the complete user register file.  mac_trap_c may
+ 	| modify any of it; RESTORE_SWITCH_STACK reloads the result.
++	|
++	| Assembly fast path (M68K_MACOS_F_FASTASM): Line-A, and MOVE SR,-(SP),
++	| MOVE (SP)+,SR, ORI/ANDI #imm,SR and MOVE #imm,SR, taken in virtual
++	| supervisor mode with no virtual interrupt to deliver, are handled
++	| here with eight scratch registers and no C call.  Same semantics as
++	| mac_fast() in macos.c.  Everything else, and any fault on a user
++	| access before the commit point, goes on to the C path below with the
++	| task state untouched (the exception table sends faults there).
++	|
++#define MF_SR	32			/* exception frame after the moveml */
++#define MF_PC	34
++#define MF_FV	38
+ ENTRY(mactrap)
++	btst	#5,%sp@			| trapped in supervisor mode: C path
++	jne	.Lmac_c
++	moveml	%d0-%d5/%a0-%a1,%sp@-
++	movel	%sp,%d0
++	andl	#-THREAD_SIZE,%d0
++	movel	%d0,%a0
++	movel	%a0@,%a0		| thread_info->task
++	movel	%a0@(TASK_THREAD+THREAD_MACOS_FLAGS),%d1
++	btst	#MACOS_F_FASTASM_BIT,%d1
++	jeq	.Lmac_c_restore
++	moveal	%a0@(TASK_THREAD+THREAD_MACOS_VCPU),%a1
++	moveb	%sp@(MF_SR),%d0		| real trace bits (ptrace): C path
++	andib	#0xc0,%d0
++	jne	.Lmac_c_restore
++.Lmf1:	movesl	%a1@,%d2		| d2 = virtual SR : pending levels
++	movel	%d2,%d0			| virtual supervisor mode, no virtual
++	andil	#0xe0000000,%d0		| trace; else C path
++	cmpil	#0x20000000,%d0
++	jne	.Lmac_c_restore
++	movew	%sp@(MF_FV),%d0
++	cmpiw	#VEC_LINE10*4,%d0	| format $0, Line-A
++	jeq	.Lmac_aline
++	cmpiw	#VEC_PRIV*4,%d0		| format $0, privilege violation
++	jne	.Lmac_c_restore
++	btst	#MACOS_F_PRIV_BIT,%d1
++	jeq	.Lmac_c_restore
++	moveal	%sp@(MF_PC),%a0
++.Lmf2:	movesl	%a0@,%d0		| opcode : the word after it (a fault on
++					| the second word only costs the C path)
++	movel	%d2,%d3
++	swap	%d3
++	andiw	#0xf700,%d3
++	moveb	%sp@(MF_SR+1),%d3	| d3.w = SR as the guest sees it
++	movel	%usp,%a0		| a0 = guest A7
++	swap	%d0			| d0.w = opcode
++	cmpiw	#0x40e7,%d0		| MOVE SR,-(SP)
++	jeq	.Lmac_push
++	moveq	#2,%d5			| d5 = instruction length
++	cmpiw	#0x46df,%d0		| MOVE (SP)+,SR
++	jeq	.Lmac_pop
++	moveq	#4,%d5
++	cmpiw	#0x007c,%d0		| ORI.W #imm,SR
++	jeq	.Lmac_ori
++	cmpiw	#0x027c,%d0		| ANDI.W #imm,SR
++	jeq	.Lmac_andi
++	cmpiw	#0x46fc,%d0		| MOVE #imm,SR
++	jne	.Lmac_c_restore
++	swap	%d0
++	jra	.Lmac_setsr
++.Lmac_ori:
++	swap	%d0
++	orw	%d3,%d0
++	jra	.Lmac_setsr
++.Lmac_andi:
++	swap	%d0
++	andw	%d3,%d0
++	jra	.Lmac_setsr
++.Lmac_pop:
++.Lmf3:	movesw	%a0@+,%d0
++.Lmac_setsr:				| d0.w new SR, d5 length, a0 new A7
++	btst	#13,%d0			| S cleared (stack switch): C path
++	jeq	.Lmac_c_restore
++	movew	%d0,%d4			| virtual trace: C path
++	andiw	#0xc000,%d4
++	jne	.Lmac_c_restore
++	moveq	#0,%d4			| a pending level above the new mask:
++	moveb	%d2,%d4			| C path, which takes the interrupt
++	andib	#0xfe,%d4
++	jeq	1f
++	movew	%d0,%d3
++	lsrw	#8,%d3
++	andiw	#7,%d3
++	addqw	#1,%d3
++	lsrl	%d3,%d4
++	jne	.Lmac_c_restore
++1:	movew	%d0,%d4
++	andiw	#0xf700,%d4
++.Lmf4:	movesw	%d4,%a1@		| commit: the virtual SR first, then
++	andib	#0x1f,%d0		| CCR, A7 and PC
++	moveb	%d0,%sp@(MF_SR+1)
++	movel	%a0,%usp
++	addl	%d5,%sp@(MF_PC)
++	jra	.Lmac_count_priv
++.Lmac_push:
++.Lmf5:	movesw	%d3,%a0@-
++	movel	%a0,%usp		| commit
++	addql	#2,%sp@(MF_PC)
++.Lmac_count_priv:
++	moveq	#MACOS_VCPU_N_PRIV,%d0
++	jra	.Lmac_count
++
++.Lmac_aline:
++	btst	#MACOS_F_ALINE_BIT,%d1
++	jeq	.Lmac_c_restore
++	moveq	#0,%d4			| a pending level above the mask: C
++	moveb	%d2,%d4			| path, which takes it before the
++	andib	#0xfe,%d4		| first handler instruction
++	jeq	1f
++	movel	%d2,%d3
++	swap	%d3
++	lsrw	#8,%d3
++	andiw	#7,%d3
++	addqw	#1,%d3
++	lsrl	%d3,%d4
++	jne	.Lmac_c_restore
++1:
++.Lmf6:	movesl	%a1@(MACOS_VCPU_VBR),%a0
++.Lmf7:	movesl	%a0@(VEC_LINE10*4),%d0	| handler = vbr[10]
++	tstl	%d0
++	jeq	.Lmac_c_restore
++	btst	#0,%d0
++	jne	.Lmac_c_restore
++	movel	%d2,%d3
++	swap	%d3
++	andiw	#0xf700,%d3
++	moveb	%sp@(MF_SR+1),%d3	| SR for the frame
++	movel	%usp,%a0
++	movew	#VEC_LINE10*4,%d4
++.Lmf8:	movesw	%d4,%a0@-		| format $0, vector offset $28
++	movel	%sp@(MF_PC),%d4
++.Lmf9:	movesl	%d4,%a0@-		| PC = the A-line word
++.Lmf10:	movesw	%d3,%a0@-		| SR
++	movel	%a0,%usp		| commit; the virtual SR is unchanged
++	movel	%d0,%sp@(MF_PC)		| (S already set, no trace)
++	moveq	#MACOS_VCPU_N_ALINE,%d0
++
++.Lmac_count:				| d0 = offset of the counter
++	btst	#MACOS_F_STATS_BIT,%d1
++	jeq	.Lmac_ret
++	moveal	%a1,%a0
++	addal	%d0,%a0
++.Lmf11:	movesl	%a0@,%d3
++	addql	#1,%d3
++.Lmf12:	movesl	%d3,%a0@
++	andil	#0x07000000,%d2		| trapped at virtual IPL 0
++	jne	.Lmac_ret
++.Lmf13:	movesl	%a1@(MACOS_VCPU_N_IPL0),%d3
++	addql	#1,%d3
++.Lmf14:	movesl	%d3,%a1@(MACOS_VCPU_N_IPL0)
++.Lmac_ret:
++	movel	%sp,%d0			| work to do before user mode (signal,
++	andl	#-THREAD_SIZE,%d0	| reschedule)?  As ret_from_exception.
++	movel	%d0,%a0
++	tstb	%a0@(TINFO_FLAGS+3)
++	jne	1f
++	moveml	%sp@+,%d0-%d5/%a0-%a1
++	rte
++1:	moveml	%sp@+,%d0-%d5/%a0-%a1
++	SAVE_ALL_INT
++	GET_CURRENT(%d0)
++	jra	ret_from_exception
++
++	.section __ex_table,"a"
++	.align	4
++	.long	.Lmf1,.Lmac_c_restore
++	.long	.Lmf2,.Lmac_c_restore
++	.long	.Lmf3,.Lmac_c_restore
++	.long	.Lmf4,.Lmac_c_restore
++	.long	.Lmf5,.Lmac_c_restore
++	.long	.Lmf6,.Lmac_c_restore
++	.long	.Lmf7,.Lmac_c_restore
++	.long	.Lmf8,.Lmac_c_restore
++	.long	.Lmf9,.Lmac_c_restore
++	.long	.Lmf10,.Lmac_c_restore
++	.long	.Lmf11,.Lmac_ret	| counters: after the commit, skip them
++	.long	.Lmf12,.Lmac_ret
++	.long	.Lmf13,.Lmac_ret
++	.long	.Lmf14,.Lmac_ret
++	.previous
++
++.Lmac_c_restore:
++	moveml	%sp@+,%d0-%d5/%a0-%a1
++.Lmac_c:
+ 	SAVE_ALL_INT
+ 	GET_CURRENT(%d0)
+ 	subql	#4,%sp			| switch_stack.retpc (unused)
+-- 
+2.56.1
+

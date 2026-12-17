@@ -13,6 +13,7 @@
 		.globl	Execute68k
 		.globl	Execute68kTrap
 		.globl	EmulOpTrampoline
+		.globl	EmulOpEntry
 
 /*
  *  void macbox_start_rom(uint32 stack, uint32 entry)
@@ -77,6 +78,21 @@ exectrapret:
 		addql	#6,%sp			| drop regs pointer and trap word
 		moveml	%sp@+,%d2-%d7/%a2-%a6
 		rts
+
+/*
+ *  EmulOpEntry: where the kernel sends an EMUL_OP ($71xx) with the Mac
+ *  personality's M68K_MACOS_F_EMULOP (patches/kernel/0071), instead of a
+ *  SIGILL. The kernel pushed the opcode's address; build the same block as
+ *  the SIGILL handler (d0-d7, a0-a7, SR word, PC) and continue in
+ *  EmulOpTrampoline. The saved SR is the CCR (high byte 0), as from the
+ *  ucontext; the saved A7 is the one before the kernel's push.
+ */
+		.type	EmulOpEntry,@function
+EmulOpEntry:
+		movew	%ccr,%sp@-		| sr (no flags change)
+		pea	%sp@(6)			| a7 as it was before the PC push
+		moveml	%d0-%d7/%a0-%a6,%sp@-
+						| falls through into EmulOpTrampoline
 
 /*
  *  EmulOpTrampoline: the SIGILL handler pushed d0-d7/a0-a7, SR(word), PC(long)
