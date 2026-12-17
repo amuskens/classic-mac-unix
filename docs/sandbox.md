@@ -33,7 +33,7 @@ docs/accounts.md):
 
 | what | how | before |
 |---|---|---|
-| the user's files | extfs share (`~`) and any system call: `open()` anything the user may open | all of the user's files, every user-readable system file, any other Mac's disk image or state that belongs to the same user |
+| the user's files | extfs share (it was `~`, the whole home) and any system call: `open()` anything the user may open | all of the user's files, every user-readable system file, any other Mac's disk image or state that belongs to the same user; and through `~/.profile` and the other startup files, code that runs later as the user outside any sandbox |
 | Linux shells | `.LinuxPTY` (Linux Terminal) spawns `/bin/sh`; or `execve()` directly | any program, as the user |
 | network | slirp's sockets; or `socket()` directly | anything the user can reach: the Internet, every loopback service (slirp maps 10.0.2.2 to 127.0.0.1 on purpose: NetTest uses it) |
 | devices | descriptors macbox opened as root: the Mac disk (on the .hda boot `/dev/sda`, the **whole** disk with the Linux root on it), `/dev/fb0`, input devices, `/dev/tty0` | raw write access to them; `ioctl()`s on them; on the .hda the Penguin prefs on the Mac volume carry the kernel command line (known-issues.md) |
@@ -45,7 +45,23 @@ docs/accounts.md):
 
 Out of scope: Mac code harming its own Mac (no memory protection inside
 Mac OS), and the user's own shells (the Linux Terminal is a deliberate
-escape hatch, section 3.6).
+escape hatch, section 2.6).
+
+**The red-team review** of the first version (verdict "do not merge") found
+three ways out that the layers below now close, and several weaker spots;
+each is listed with its fix and its test in section 5.1:
+
+- B1: the console Mac's state folder was `~/.macbox`, and the Landlock rule
+  for it was made by path, following links: a link put there (possible from
+  the Linux Terminal) would have widened the rule to the link's target.
+- B2: the console Mac's share was the whole home folder, so Mac code could
+  write `~/.profile`, which runs later as the user with no sandbox, and from
+  there reach the other Macs of the same user.
+- B3: on the .hda boot, a whole-disk device given to the Mac would hold the
+  Linux root and the boot volume (main's round 3 already gives it only
+  `sda6`; macbox now refuses such a disk on every path).
+
+Everything else that remains is in section 6.
 
 ## 2. Layers
 
@@ -56,6 +72,7 @@ environment (from the kernel command line, which `macbox-start` and
 
 ```
 sandbox all                       (default; same as no line)
+sandbox all besteffort            run even if this kernel cannot apply a layer
 sandbox off                       nothing below
 sandbox all -seccomp              everything but seccomp
 sandbox ns landlock               only these
@@ -65,11 +82,28 @@ sandboxlimits as=24 shellas=64 pids=128 nofile=256 tmp=16 nproc=0 fsize=0
 nolinuxterminal true              no shells for this Mac
 ```
 
-Order at start-up (macbox is root and has one thread until step 5):
+**Fail closed.** Every layer that is asked for (`all`, or by name) must be
+applied, or the Mac does not start: macbox logs `macbox: sandbox: ...
+REFUSING to start the Mac without it`, also to the kernel log, and exits
+with status 3; macbox-start shows that line on the console. A kernel built
+without the fragment, or booted with an `lsm=` list that leaves Landlock
+out, used to give a silently unconfined Mac. `besteffort` in the pref (or
+`MACBOX_SANDBOX=all,besteffort`) turns that back into a log line per
+missing layer (`layer OFF (besteffort)`). Landlock needs ABI 6 or newer
+(signal and abstract-socket scoping). The Linux Terminal's helper never
+runs shells without its Landlock domain and filter: if they cannot be
+applied, the Terminal is off.
 
-1. `MacboxUserInit` (accounts): `NO_NEW_PRIVS`, empty bounding set.
-2. `MacboxSandboxInit`: instance lock, rlimits (core, memlock, msgqueue),
-   pids cgroup, namespaces, the shell helper, then macbox's Landlock domain.
+Order at start-up (macbox is root and has one thread until step 3):
+
+1. `MacboxUserInit` (accounts): `NO_NEW_PRIVS`, empty bounding set; the
+   state folder's name (`statedir`, `%u` = user, `%i` = instance).
+2. `MacboxSandboxInit`: the disk checks (2.7), the instance lock (in root's
+   `/run/macbox/lock`), the user's state and share folders (made and
+   checked without following links, 2.8), rlimits (core, memlock,
+   msgqueue), pids cgroup, namespaces, the shell helper, the Remote Toolbox
+   socket (made now, while root, so that macbox needs no rights in
+   `/run/macbox` later), then macbox's Landlock domain.
 3. Mac RAM/ROM mapping, ROM, `InitAll` (disks, frame buffer, input, slirp,
    threads), kernel personality: as before, but already inside Landlock.
 4. `MacboxDropPrivileges` (accounts): the user, verified.
@@ -108,16 +142,28 @@ newer.) Rules, from the prefs:
 |---|---|
 | `rom` | read |
 | each `disk`, `floppy`, `cdrom` | read, write, truncate, device ioctl |
-| `extfs` (the share) | read, write, make/remove files and folders, rename (refer), truncate; no exec, no device nodes, no symlinks |
-| `statedir` (XPRAM) | same as the share |
+| `extfs` (the share, `~/Mac` for the console Mac) | read, write, make/remove files and folders, rename (refer), truncate; no exec, no device nodes, no symlinks |
+| `statedir` (XPRAM; `/var/lib/macbox/main/USER` for the console Mac) | same as the share |
 | `fbdevicefile` (`/dev/fb0`), `/dev/tty0`, `/dev/tty1` | read, write, device ioctl (not with `fbdevicefile none`) |
 | `/dev/input` | read, device ioctl |
 | `/dev/null`, `/dev/urandom`, `/proc`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/localtime` | read (null also write) |
 
 Everything else, `/etc/passwd` included, is refused (`EACCES`) even where
-DAC would allow it. Root does not bypass Landlock, so this also covers the
-root phase (step 3), and a user who swaps a file in their folder for a link
-gains nothing outside these paths. TCP `bind()` is handled with no rule: no
+DAC would allow it; for the console Mac that includes the rest of the
+user's home (`~/.profile`, `~/.ashrc`, ...). Root does not bypass Landlock,
+so this also covers the root phase (step 3).
+
+**No rule through a link.** A Landlock rule is bound to the inode of the
+descriptor it is made from. The first version opened each path with
+`O_PATH` and followed links, so a link in place of the state folder
+`~/.macbox` would have given macbox read/write rights on whatever the link
+pointed at (review B1). Now every rule path is opened with
+`openat2(RESOLVE_NO_SYMLINKS)` (a component-by-component `O_NOFOLLOW` walk
+if the kernel lacks `openat2`): a link anywhere in it means no rule, and
+for a disk, the share or the state folder, no Mac (section 2.8). The share
+and state rules are made from the very descriptors MacboxSandboxInit
+checked. Only `/etc/resolv.conf`, `/etc/hosts` and `/etc/localtime`, in
+root's `/etc`, may be links (`localtime` usually is). TCP `bind()` is handled with no rule: no
 listening sockets (slirp only listens for port redirections, which macbox
 does not configure, and for active-mode FTP data connections, which now
 fail; passive FTP works). `LANDLOCK_SCOPE_SIGNAL` and
@@ -163,8 +209,13 @@ The filter (`build_filter`) is installed after the drop to the user with
    argument checks (below) and refused calls run it.
 4. argument checks:
    - `socket`: `AF_INET` only (slirp)
-   - `clone`: `CLONE_THREAD` set (threads, no processes); `clone3` returns
-     `ENOSYS` so glibc falls back to `clone`
+   - `clone`: `CLONE_THREAD`, `CLONE_VM` and `CLONE_SIGHAND` set and no
+     namespace flag (threads, no processes; namespace flags also need
+     capabilities macbox no longer has, and `USER_NS` is off); `clone3`
+     returns `ENOSYS` so glibc falls back to `clone`
+   - `accept4`: only on the Remote Toolbox's listening socket (made before
+     the lock-down; `rtb_macbox.cpp` makes the direct system call, so the
+     filter can compare the descriptor). `listen` stays refused
    - `prctl`: `PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE`,
      `PR_M68K_MACOS` with `GET` only (no `ENABLE`, `TRAPS`, `DISABLE`)
    - `prlimit64`: reading only (new limit NULL)
@@ -188,7 +239,8 @@ The filter (`build_filter`) is installed after the drop to the user with
 
 Not on the list: `execve`/`execveat`, `fork`/`vfork`, `ptrace`,
 `process_vm_*`, `mount` and friends, `unshare`/`setns`, `chmod`/`chown`/
-`link`/`symlink` (Landlock cannot restrict those; extfs uses none),
+`link`/`symlink` (Landlock refuses making links too, as `MAKE_SYM` and
+`MAKE_REG` + `REFER` are not granted; extfs uses none of them),
 `listen`/`accept`, `set*id`, `kexec`, modules, `bpf`, `perf_event_open`,
 `io_uring`, `keyctl`, `userfaultfd`, `personality`, `mknod`, `swapon`,
 `reboot`, `acct`, `syslog`, `setrlimit`.
@@ -290,7 +342,8 @@ program as the user. In a sandboxed Mac:
   (`SCM_RIGHTS`); window-size changes go straight to the master, signals
   and session hang-ups go through the helper, which also reports exits.
 - shells run as the Mac's user (never root; it used to hard-code
-  `HOME=/root`, `USER=root`), `HOME` = the Mac's share, in the box's
+  `HOME=/root`, `USER=root`), `HOME` = the Mac's share (`~/Mac` for the
+  console Mac: the shells cannot write `~/.profile` either), in the box's
   namespaces (they see only the box's processes, its `/tmp` and its
   pseudo-terminals)
 - their Landlock domain: read and run `/bin`, `/sbin`, `/usr`, `/lib`;
@@ -304,11 +357,86 @@ program as the user. In a sandboxed Mac:
   `userfaultfd`, `io_uring`, keys, `kexec`, modules, mounts, `unshare`,
   `setns`, `chroot`, `swapon`, `reboot`, `syslog`, `acct`, `personality`,
   `open_by_handle_at`, `kcmp`, `pidfd_getfd`, `prctl(PR_M68K_MACOS)`,
-  `ioctl(TIOCSTI)`: `EPERM`
+  `ioctl(TIOCSTI)`, and since the review `memfd_create`, `vmsplice`,
+  `quotactl(_fd)`, `pidfd_open`, `pidfd_send_signal`, `process_madvise`,
+  `process_mrelease`, `fanotify_init`, `clone` with namespace flags:
+  `EPERM`; `clone3`: `ENOSYS` (libc falls back to `clone`). It is still a
+  denylist: a system call added later is allowed until it is listed.
+- shells can `connect()` to any pathname Unix socket the user can reach
+  (Landlock ABI 7 has no right for it): the user's Remote Toolbox socket
+  (`/run/macbox/UID/toolbox`, served by whichever of the user's Macs
+  started first) and the native desktop's socket. Section 6.
 - limits: `shellas`, `nofile`, and the box's pids cgroup
 - `NO_NEW_PRIVS` (accounts): `doas` and `passwd` do not work in it.
 - `nolinuxterminal true`: `.LinuxPTY` refuses to open (`openErr`), no
   helper process is started.
+
+### 2.7 Disks
+
+macbox checks every `disk`, `floppy` and `cdrom` path at start-up, while
+root, whatever the layers (`check_disks`):
+
+- no symbolic link anywhere in the path;
+- a **whole disk** (a block device without `/sys/dev/block/M:m/partition`)
+  is refused if it has an Apple partition map with any entry that is not a
+  Mac one (`Apple_partition_map`, `Apple_Driver*`, `Apple_HFS`,
+  `Apple_Free`, `Apple_Void`, `Apple_Extra`, `Apple_Scratch`,
+  `Apple_Patches`, `Apple_FWDriver`, `Apple_Bootstrap`), a GPT, a PC (MBR)
+  partition table, or partitions Linux has found on it. A plain HFS volume
+  on a whole device (the QEMU test disks) and a disk with only Mac
+  partitions are fine. A partition device is always fine: that slice is all
+  the Mac can reach.
+
+Refused: `macbox: REFUSING disk /dev/sda: it is a whole disk whose
+partition 5 is "Apple_UNIX_SVR2". Give the Mac its own partition or disk`,
+exit status 3. Boot paths:
+
+- **.hda** (scripts/make-hda.sh, round 3 fix A): `disk /dev/sda6`, the Mac's
+  own `Linux_macbox` partition; macbox-start also refuses the boot volume
+  `/etc/macbox/bootvol` (`sda3`). The whole `/dev/sda` (Linux root `sda5`,
+  Penguin's prefs on `sda3`) is never given to it, and the check above would
+  refuse it.
+- **initramfs** (QEMU, or the rescue ramdisk on a real Mac): the prefs say
+  `disk /dev/sda`. In QEMU that is the dedicated test disk (a plain HFS
+  volume). On a real Mac booted from the .hda with the initramfs as root,
+  `/dev/sda` is the whole .hda: refused by the check (tested, 5.1).
+- `macbox-run` instances: whatever their root-owned prefs name; same check.
+
+### 2.8 What root does before the Mac is confined
+
+macbox, macbox-start and macbox-run act as root on paths that users can
+influence. Since the review:
+
+- **State and share folders** (`prepare_user_dir`): every component is
+  opened without following links; the parent must be root's and not
+  writable by others, or the user's own home; a missing folder is made
+  `0700` and handed over with `fchown` on the descriptor (never a path); an
+  existing one must already belong to the user. Otherwise macbox refuses to
+  start (`REFUSING the share (extfs) /home/mac/Mac: ... (a symbolic link or
+  not a folder)`). The console Mac's state is in `/var/lib/macbox/main/USER`
+  (root's `/var/lib/macbox/main`, 0755; the user's folder 0700), so the user
+  cannot rename or replace it at all. XPRAM from an old `~/.macbox` is not
+  carried over.
+- **Instance locks** are in `/run/macbox/lock` (root's, 0700), made and
+  opened by root before the drop. A user cannot open them, so cannot hold
+  one to keep a Mac from starting (review: any user could `flock` the old
+  0644 `/run/macbox/NAME.lock`). If the lock cannot be made or taken, macbox
+  does not start.
+- **Shutdown Check** (macbox-start, macbox-run): the Mac's disk is mounted
+  on a fresh `mktemp -d /run/macbox-mnt.XXXXXX` (0700, root's) with
+  `nosuid,nodev,noexec`, never on a fixed name in `/tmp`, where a user could
+  plant a link and have root mount the Mac's disk where they like.
+- **rcS** sets `fs.protected_symlinks=1`, `protected_hardlinks=1`,
+  `protected_regular=2`, `protected_fifos=2` (kernel defaults 0): root no
+  longer follows other users' links in sticky folders such as `/tmp`.
+- **macbox-run --stop** signals the pid in `/run/macbox/NAME.pid` only if
+  that process carries `MACBOX_RUN=NAME` in its environment (a pid reused
+  after a crash is left alone).
+- **The log** goes through `macbox-logcap` (an `awk` that writes at most
+  4 MB and then reads and drops the rest): Mac code can make macbox print,
+  and `/var/log` is on the root file system. Log lines can still be forged
+  by Mac code; the tests read the state they check from `/proc` and the file
+  system where they can, and treat log lines only as the Mac's own account.
 
 ## 3. Several Macs
 
@@ -322,13 +450,13 @@ stop it. Per Mac:
 |---|---|---|
 | prefs | `/etc/macbox/prefs` | `/etc/macbox/instances/NAME` |
 | disk | `/dev/sda` (prefs) | its own: a device (`/dev/sdb`) or image files, which must not be another Mac's |
-| XPRAM | `~/.macbox/xpram` | `/var/lib/macbox/NAME/state/xpram` |
-| share ("Unix" volume) | `~` | `/var/lib/macbox/NAME/share` |
+| XPRAM | `/var/lib/macbox/main/USER/xpram` | `/var/lib/macbox/NAME/state/xpram` |
+| share ("Unix" volume) | `~/Mac` | `/var/lib/macbox/NAME/share` |
 | network | own slirp | own slirp |
 | pseudo-terminals | own devpts | own devpts |
 | display | `/dev/fb0` + input | `fbdevicefile none`: offscreen 640x480x8, no input |
-| log | `/var/log/macbox.log` | `/var/log/macbox-NAME.log` |
-| cgroup, lock | `macbox-main`, `/run/macbox/main.lock` | `macbox-NAME`, `/run/macbox/NAME.lock` |
+| log (at most 4 MB) | `/var/log/macbox.log` | `/var/log/macbox-NAME.log` |
+| cgroup, lock | `macbox-main`, `/run/macbox/lock/main.lock` | `macbox-NAME`, `/run/macbox/lock/NAME.lock` |
 
 `/var/lib/macbox` and `/var/lib/macbox/NAME` are root's (0755);
 `state/` and `share/` are the user's (0700), made by macbox-run. macbox
@@ -337,18 +465,21 @@ disks must be devices or files in root-owned folders (accounts.md).
 `macbox-run --list` shows which run, `macbox-run --stop NAME` ends one
 (SIGTERM to `macbox-ns`, forwarded; the box's init then ends everything in
 it). One process per instance name: macbox holds
-`/run/macbox/NAME.lock`; macbox-start's old "a Mac is running" check
-(`pidof macbox`) is gone, so the console Mac and other Macs can run
-together.
+`/run/macbox/lock/NAME.lock`; macbox-start's old "a Mac is running" check
+(`pidof macbox`, which main still had) is gone, so the console Mac and
+other Macs can run together.
 
 **Display.** Only one Mac can own the frame buffer and the input devices
-(`EVIOCGRAB`). The native desktop branch (Macs as windows) is not merged
-here. A Mac with `fbdevicefile none` draws into an offscreen buffer and
-gets no input; `touch STATEDIR/screenshot` makes it write
+(`EVIOCGRAB`). A Mac with `fbdevicefile none` draws into an offscreen
+buffer and gets no input; `touch STATEDIR/screenshot` makes it write
 `STATEDIR/screen.ppm` (the tests copy it out over the serial console).
-When the desktop branch lands, each Mac becomes a window and its own box;
-nothing in the sandbox depends on the frame buffer (Landlock simply gets
-the desktop's socket path instead of `/dev/fb0`).
+The native desktop (main, round 3) runs the console Mac in a window when
+`desktop` is on the command line (`MACBOX_DESKTOP`): macbox connects to
+`/run/desk/socket` during `InitAll`, before seccomp (Landlock does not
+restrict `connect()`), and then only sends and receives on that socket and
+maps the window buffer it was handed. That path has not been run with the
+sandbox in this round (section 6). macbox-run Macs are not desktop windows
+yet.
 
 ## 4. Kernel cost (m68k, 6.18.68)
 
@@ -383,7 +514,69 @@ check a per-task pointer (`NULL` for every process outside a box);
 ## 5. Test results
 
 All in QEMU (q800, 6.18.68 with this fragment), the userland of this
-branch. Logs and screenshots are in the `out/` folders named.
+branch. Logs and screenshots are in the `out/` folders named. Section 5.1
+has the runs after the red-team fixes and the merge of main's round 3; the
+rest of this section is the first version's runs, kept for the numbers
+(paths there are the old ones: share `~`, XPRAM `~/.macbox`).
+
+### 5.1 After the review fixes (tree merged with main's round 3)
+
+| test | result | evidence |
+|---|---|---|
+| `tools/sandbox/run-test.sh out/sbx11` (two Macs, probes, EscapeTest, crash, lock, the blocker probes) | **75/75 PASS** | `out/sbx11/report.txt`, `serial.log`, `01`-`04` screenshots |
+| `tools/sandbox/qemu-test.py --nolandlock` (`lsm=capability`) | **3/3 PASS** | `out/sbx-noll1/report.txt` |
+| `tools/terminal/qemu-test.py --out out/term-f3` | **15/15 PASS** | `out/term-f3.log` (`out/term-f1`, `term-f2`: 14/15 with four QEMUs on the host at once: the wall-clock idle-CPU check, 328-337 ticks against a limit of 300, with the Finder alone at 154-224; `term-sb1` failed the same way before the review) |
+| `tools/nettest/run.sh out/net-f1` | **PASS** | `out/net-f1/result.txt`: DHCP, DNS, HTTP 200, 10/10 pings, 262 144 bytes each way |
+| `tools/toolbox/qemu-test.py --out out/rtb-f1` (Remote Toolbox, all layers) | **18/18 PASS** | `out/rtb-f1.log`; `macfile` paths are now in `~/Mac` |
+| default boot `scripts/qemu-test.py --out out/boot-f1` | PASS | `out/boot-f1/serial.log` |
+| `.hda` (make-hda.sh, `ROOTSHELL=1`), root on `sda5` | PASS: no `cmdline-untrusted`, `disk /dev/sda6`, macbox's only disk descriptor `/dev/sda6`, Landlock ABI 7 (12 rules), seccomp on, XPRAM in `/var/lib/macbox/main/mac`, Finder | `out/hda-f1/serial.log`, `shot-120s.png` |
+| initramfs with the whole `.hda` as `/dev/sda` | PASS: `REFUSING disk /dev/sda: it is a whole disk whose partition 5 is "Apple_UNIX_SVR2"`, no macbox | `out/hda-f2/serial.log` |
+| `desktop macbox` (Mac in a desktop window, all layers) | PASS (boot only): `desktop window 3, 512x384`, Landlock and seccomp on, no refused system calls, Finder in the window | `out/desk-f1/serial.log`, `shot-200s.png` |
+| overhead, `--measure --icount 6`, all layers vs `MACBOX_SANDBOX=off` | boot to the Startup Item 41.88 s vs 37.86 s (+4.0 s, +11 %); idle 147 vs 58 ticks / 60 s (2.4 % vs 1.0 %) | `out/meas-f1.log`, `out/meas-f1off.log` (main's round 3 made the boot itself 4 s longer than in the table below) |
+
+The review's findings, each with its test in `out/sbx11` unless noted:
+
+- **B1, links into Landlock rules.** The console Mac's state folder is
+  `/var/lib/macbox/main/mac` (`drwx------ mac staff`) in root's
+  `/var/lib/macbox/main` (`drwxr-xr-x root root`). As user `mac` outside
+  any sandbox: `mv /var/lib/macbox/main/mac ...` and `ln -s ...
+  /var/lib/macbox/main/y`: Permission denied. A state folder that is a
+  link (`statedir /home/mac/Mac/evil-state` -> Mac B's state, made by
+  `mac`): `REFUSING the state folder`. `~/Mac` swapped by `mac` for a link
+  to the home, with the console Mac's prefs (`extfs ~/Mac`): `REFUSING the
+  share`. From the Terminal: `symlink / /var/lib/macbox/main/mac/rootlink`
+  blocked (allowed outside). Mac code: its own state folder opens (the rule
+  is on the right inode).
+- **B2, startup files.** Mac code (EscapeTest through the gadget):
+  `open(~/.profile, O_WRONLY|O_CREAT|O_APPEND)` and `~/.ashrc` EACCES,
+  `symlink(/home/mac, ~/Mac/home-link)` ENOSYS, a file through such a link
+  ENOENT; no `~/.profile` or `~/.ashrc` after it ran. From the Terminal:
+  `write /home/mac/.profile` blocked (allowed outside), a link to the home
+  made in the share (allowed: `MAKE_SYM`) and `write
+  /home/mac/Mac/home-link/.profile` through it blocked; no `~/.profile`
+  afterwards. Writing in `~/Mac` works from both.
+- **B3, whole disks.** A 2 MB Apple-map disk with `Apple_HFS` and
+  `Apple_UNIX_SVR2` (`/dev/sdc`): `REFUSING disk /dev/sdc: it is a whole
+  disk whose partition 3 is "Apple_UNIX_SVR2"`; a PC-partitioned disk
+  (`/dev/sdd`): `... a PC (MBR) partition table`; the HFS partition
+  `/dev/sdc2`: accepted (macbox confines itself and starts). The `.hda`
+  runs above: `sda6` on the disk boot, the whole `sda` refused.
+- **Lock DoS.** `/run/macbox/lock` is `drwx------ root root` with
+  `main.lock` 0600; `flock` on `main.lock` and `second.lock` as `mac` and
+  as `nobody` outside any sandbox, and from the Terminal: Permission
+  denied. A second "main" still prints `the Mac "main" is already running`.
+- **Fail open.** `lsm=capability` (Landlock not active): `landlock: not
+  available in this kernel (ABI 0; macbox needs 6 ...). REFUSING to start
+  the Mac`, no macbox running; the Terminal helper refuses to run shells
+  without its domain. With `MACBOX_SANDBOX=all,besteffort`: `layer OFF
+  (besteffort)`, seccomp, namespaces and the pids cgroup on, the Mac runs.
+- **/tmp mounts, protected links, `--stop`, log size, clone flags, shell
+  denylist**: by code review (2.8, 2.3, 2.6) and indirectly: Mac B's
+  starts go through the new `/run` mount for Shutdown Check, every log
+  through `macbox-logcap`, and `macbox-run --list` as root through the
+  environment check (`second: running`, then `stopped` after the crash).
+  `--stop` itself, the 4 MB cap being reached, and a `clone` with namespace
+  flags were not exercised.
 
 **Sandbox test** `tools/sandbox/run-test.sh out/sbx9` (384 MB guest, disk
 A = a copy of the 7.5.3 disk with Linux Terminal and EscapeTest as a
@@ -505,28 +698,60 @@ cacheable): 7.5 s more boot and 6 % idle CPU. With the cache it is 3.9 s
 and about 2.3 % of an emulated 68040. On an LC II (68030, 16 MHz) that is
 the price of the seccomp layer; `sandbox all -seccomp` keeps the rest.
 
-## 6. Not done / open
+## 6. What remains (threat model after the review)
 
-- **Native desktop (Macs as windows):** not merged here; a second Mac has
-  no screen of its own on the console (offscreen buffer, screenshots on
-  request) and no input. Section 3.
+Closed since the review: B1 (links widening a Landlock rule), B2 (the share
+was the home folder), B3 (whole-disk devices), the lock-file denial of
+service, root's mounts in `/tmp`, layers that failed open, root following
+links in user folders, `--stop` signalling a reused pid, an unlimited log,
+`clone` with namespace flags, and a shorter shell denylist (5.1). What a
+hostile Mac, or someone at its Linux Terminal, can still do:
+
+- **Same uid as the user's other Macs.** All of a user's Macs (the console
+  Mac, `macbox-run` instances with `#@user` that user) run as one uid.
+  Inside a box, Landlock, the PID namespace and the signal scope keep them
+  apart (tested). Anything that runs as the user *outside* a box (their
+  login shell, a program they start from the share by hand) can reach every
+  one of them. Giving each Mac its own uid was not done.
+- **The kernel's HFS driver sees Mac-written volumes as root**: macbox-start
+  and macbox-run mount the Mac's disk (in a private `/run` folder now) to
+  delete "Shutdown Check". A crafted HFS volume written by Mac code is
+  parsed by the kernel at the next start. `shutdownwarn` on the command
+  line skips it; a user-space HFS edit (hfsutils) as an unprivileged user
+  would remove the surface.
+- **Unix sockets from the shells**: Landlock ABI 7 does not cover
+  `connect()` on pathname sockets, so a Linux Terminal shell can talk to the
+  user's Remote Toolbox socket (and through it to whichever of the user's
+  Macs owns it: dialogs, its clipboard) and to the desktop's socket. Mac
+  code itself cannot: `socket(AF_UNIX)` is refused by seccomp.
+- **UDP `bind()`**: Landlock handles TCP only and the filter cannot see the
+  address in memory, so Mac code can bind UDP ports (reachable from
+  loopback and the network). No TCP listening.
+- **ioctls are checked by request number only**, not per descriptor (the
+  22 allowed requests work on any descriptor macbox has).
+- **The shells' filter is a denylist**: new system calls are allowed until
+  listed. Shells can run any system program and read `/etc` and `/proc`;
+  the terminal is an escape hatch by design. `ls /` fails in it.
 - **The Mac can reach Linux's loopback services** and anything the user
   can reach (no network namespace, 2.4). There is no egress filter.
 - **No memory cgroup, no CPU weight, no disk quota** (2.5): a box is bounded
   by address-space limits and pids.max; it can still fill the file system
-  its share is on.
+  its share is on (the log is capped at 4 MB).
+- **Log lines can be forged** by Mac code (it can make macbox write
+  anything to its stdout); they are the Mac's own account, not evidence.
+- **The desktop window mode** (`desktop`, main's round 3) with every layer
+  on was only booted once here (5.1), not run through its own tests.
 - **The seccomp cost** (section 5) is the one layer with a price; a
   `get_thread_area`-free thread pointer on m68k (a kernel helper page, as
   ARM has) would remove most of it, for every program, sandboxed or not.
 - **m68k `syscall_get_arguments()` bug** (known-issues.md): worked around
   at run time; worth an upstream patch.
-- **Shells see `/etc` and `/proc` read-only**, can run any system program,
-  and can connect anywhere the user can: the terminal is an escape hatch
-  by design. `ls /` fails in it (no rule on `/`).
+- **XPRAM in an old `~/.macbox`** is not carried over to
+  `/var/lib/macbox/main/USER` (the Mac starts with default settings once).
 - **The File Manager copy of EscapeTest's report** fails (`HCreate`
   returns -43 through Retro68's glue, the same glue problem UnixTest works
   around with parameter blocks); the report is written through the gadget
-  to `~/escape-report.txt` instead, which is what the test reads.
+  to `~/Mac/escape-report.txt` instead, which is what the test reads.
 - **Not tested on hardware** (LC II, IIcx, Quadra 610): QEMU only.
 - **`macbox-run` Macs and shutdown:** `/etc/init.d/shutdown` stops every
   Mac (SIGTERM, then 5 s, then SIGKILL); a headless Mac cannot be shut

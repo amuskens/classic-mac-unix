@@ -65,6 +65,8 @@ System 7 will use Retro68 from `~/repo/toolchain`.
    local TLS proxy for classic browsers.
 6. Multiple macboxes and a window server. Sandboxing and several Macs at
    once (one on the screen, others without one): done, docs/sandbox.md.
+   The Mac's "Unix" volume is the folder `~/Mac`, not the whole home
+   folder: Mac programs cannot change the user's settings or startup files.
 
 ## Open design questions
 

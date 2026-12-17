@@ -300,6 +300,18 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
   `sandbox all -seccomp` turns just that layer off.
 - **`ls /` fails in a sandboxed Linux Terminal** (no Landlock rule on `/`,
   which would cover the whole tree); `ls /bin`, `/etc`, `/usr` work.
+- **The Mac's share moved to `~/Mac`, its XPRAM to
+  `/var/lib/macbox/main/USER`** (sandbox review B1/B2). Files a Mac saved in
+  the home folder before stay there (move them into `~/Mac`); XPRAM in an
+  old `~/.macbox` is not read (Mac settings start from the defaults once).
+- **A sandbox layer the kernel cannot apply stops the Mac** (`REFUSING to
+  start the Mac without it` in the log and on the console). `sandbox all
+  besteffort` in `/etc/macbox/prefs` runs it anyway.
+- **Shells can reach pathname Unix sockets** (Landlock ABI 7): from a
+  Linux Terminal, the user's Remote Toolbox socket and the desktop's
+  socket. Mac code cannot (seccomp). UDP `bind()` is not restricted.
+- **The kernel HFS driver parses Mac-written volumes as root** when
+  macbox-start/macbox-run delete "Shutdown Check" (`shutdownwarn` skips it).
 
 ## Round 3 integration: open items (docs/integration-round3.md)
 

@@ -65,7 +65,8 @@ mactool ping             # is macbox / the agent there?
 * **macdialog** prints `NAME=value` per field/checkbox (checkboxes `1`/`0`),
   in order; `--shell` quotes the values for `eval "$(macdialog ...)"`.
 * **macfile** starts in the folder shared with the Mac (the "Unix" volume,
-  `extfs` in `/etc/macbox/prefs`, `/home/mac` by default) or in `--dir`,
+  `extfs` in `/etc/macbox/prefs`, `~/Mac` (`/home/mac/Mac`) by default
+  since the sandbox review; it was the whole home) or in `--dir`,
   which must be inside it. It prints the Linux path. A file on another Mac
   volume has no Linux path: exit 2 and the Mac path on stderr, or with
   `--mac` the Mac path (`Volume:Folder:File`, UTF-8) on stdout and exit 0.
@@ -278,7 +279,7 @@ System 7.5.3, host load around 40-60) with `tools/toolbox/qemu-test.py`:
 | `macalert -b Yes -b No -b Maybe`, pointer moved onto "No" through the QEMU monitor, click -> exit 1 | pass (03) |
 | `macask`: typed `Caf` Option-e e ` ` Option-[ `Mac` Option-Shift-[ -> stdout bytes `43 61 66 c3 a9 20 e2 80 9c 4d 61 63 e2 80 9d 0a` ("Café “Mac”") | pass (04) |
 | `macdialog` title, text, two fields, two checkboxes -> `user='anders' shell='/bin/sh' admin='0' ssh='1'` | pass (05) |
-| `macfile open --dir /home/mac/Projects` -> `/home/mac/Projects/readme.txt`; `macfile save --name report.txt` -> `/home/mac/report.txt` | pass (06, 07) |
+| `macfile open --dir /home/mac/Projects` -> `/home/mac/Projects/readme.txt`; `macfile save --name report.txt` -> `/home/mac/report.txt` (with the share at `~/Mac`: `/home/mac/Mac/...`, `out/rtb-f1`) | pass (06, 07) |
 | Linux program killed while its alert is up -> the alert closes | pass (08, 09) |
 | `macalert -t 4` -> exit 124 | pass |
 | `maccopy` of "From Linux: café “double” ‘single’ naïve — done…", Command-V in Note Pad shows it | pass (11) |
