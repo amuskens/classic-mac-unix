@@ -65,6 +65,37 @@ System 7 will use Retro68 from `~/repo/toolchain`.
    local TLS proxy for classic browsers.
 6. Multiple macboxes and a window server.
 
+## Next step (open): one app per Mac
+
+Goal: each Mac program runs in its own macbox, so Linux schedules them
+preemptively and protects their memory from each other. A long Photoshop
+filter must not freeze the Finder, and a crashed app takes down only its own
+Mac. Inside one Mac, System 7 stays cooperative; the preemption comes from
+running separate Macs.
+
+The pieces exist but are not joined up:
+
+| piece | status |
+|---|---|
+| Several Macs at once, each its own Linux process with its own disk, memory, sandbox and supervisor (`macbox-run NAME`) | built on the sandbox branch, merging next ([docs/sandbox.md](docs/sandbox.md)) |
+| Instant start: clone a Mac from a snapshot of a booted System, with unchanged memory shared between clones | on main ([docs/snapshots.md](docs/snapshots.md)) |
+| A Mac shown in a window of the native desktop | on main, one Mac window ([docs/desktop.md](docs/desktop.md)) |
+| Clipboard and files between Linux and each Mac | on main ([docs/remote-toolbox.md](docs/remote-toolbox.md), shared folder) |
+
+Still to build:
+
+- **Several Mac windows** on the native desktop at once. Extra Macs run
+  offscreen today (screenshots only).
+- **App launching:** opening an app (e.g. Photoshop) clones a snapshot, starts
+  the app in that Mac, and gives it a window on the desktop; quitting the app
+  ends its Mac.
+- **Working across Macs:** clipboard between Macs, one menu bar or app
+  switcher across them, a shared way to open each other's documents (two Macs
+  cannot open the same Mac disk read-write; files go through the shared
+  folder).
+- **Limits:** on a 68030 the CPU is shared, so two busy Macs each run at about
+  half speed; each Mac has its own System 7 and memory partition.
+
 ## Open design questions
 
 - **24-bit ROMs.** The SE/30 and IIcx ROMs are not 32-bit clean. A macbox
