@@ -253,9 +253,9 @@ costs about 2% (one redraw of hands and text and one damage message a
 second; the face is drawn once and copied).
 
 **CPU, Mac OS in a window** (full QEMU speed, Finder idle, the Mac in front):
-in 59 s the server used 5 ticks (0.1%) and macbox 157 ticks (2.7%; the
-Mac's own idle cost, as in full-screen mode). Polling the 512x384 Mac
-averaged 587 us over 2647 polls, boot-time redraws included.
+in 60 s the server used 2 ticks (0.03%) and macbox 100 ticks (1.7%; the
+Mac's own idle cost). Polling the 512x384 Mac averaged 513 us over 1526
+polls, boot-time redraws included.
 
 **Polling cost at 3.9 MIPS** (`deskbench`: a 512x384 polled window, 20 s
 each, the clock and Read Me open; server CPU from `deskstat`):
@@ -397,4 +397,6 @@ and there is no Apple logo.
 
 The scripts drive the pointer with QEMU monitor `mouse_move` and
 `mouse_button` (relative moves; a large negative move first pins the
-pointer to the top-left corner).
+pointer to the top-left corner), using `scripts/qemu-test.py` options
+`--append`, `--disk`, `--mon`, `--at` and `--shots` (`--icount` from the
+integration branch's version for the benchmark).
