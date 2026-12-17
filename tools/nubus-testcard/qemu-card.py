@@ -11,6 +11,8 @@ Two modes:
   tools/nubus-testcard/qemu-card.py --rom-boot --shots 30,60 --out out/pt-native
   tools/nubus-testcard/qemu-card.py --out out/pt-linux -c 'nubuspt-probe c' \
       --at 20:'macbox ...' --shots 120,240
+  tools/nubus-testcard/qemu-card.py --card2 d --append nubus_pt=c,d \
+      -c 'nubuspt-probe c hold 6 & sleep 1; nubuspt-probe d vbl 120; wait'
 
 Screenshots are taken of both displays: shot-Ns-main.png (slot 9, the q800's
 built-in DAFB, Linux's fb0) and shot-Ns-card.png (the test card in slot C).
@@ -25,6 +27,8 @@ ap.add_argument("--rom", default="images/quadra.rom")
 ap.add_argument("--card-rom", default="out/nubus-testcard.rom")
 ap.add_argument("--slot", type=lambda s: int(s, 16), default=0xc)
 ap.add_argument("--no-card", action="store_true")
+ap.add_argument("--card2", type=lambda s: int(s, 16),
+                help="a second test card in this slot (e.g. d): another slot interrupt source")
 ap.add_argument("--ram", type=int, default=64)
 ap.add_argument("--kernel", default="out/vmlinux")
 ap.add_argument("--initrd", default="out/initramfs.cpio.gz")
@@ -52,6 +56,8 @@ args = ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-display", "none",
         "-nic", "user,model=dp83932"]
 if not a.no_card:
     args += ["-device", f"nubus-macfb,id=card,slot={a.slot},romfile={a.card_rom}"]
+if a.card2 is not None:
+    args += ["-device", f"nubus-macfb,id=card2,slot={a.card2},romfile={a.card_rom}"]
 if a.rom_boot:
     args += ["-bios", a.rom]
 else:

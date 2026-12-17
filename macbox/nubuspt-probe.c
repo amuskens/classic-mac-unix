@@ -10,6 +10,21 @@
  *   nubuspt-probe SLOT vbl N        QEMU nubus-macfb test card only: enable
  *                                   its VBL interrupt and take N interrupts
  *                                   through read()/write() as macbox does
+ *   nubuspt-probe SLOT hold SECS    QEMU test card only: enable VBL, take one
+ *                                   interrupt and then neither clear the card
+ *                                   nor unmask the slot for SECS seconds, so
+ *                                   the card holds its /NMRQ line low (a Mac
+ *                                   with interrupts off, or a driver that
+ *                                   never acknowledges). Other slots must keep
+ *                                   getting their interrupts meanwhile.
+ *   nubuspt-probe SLOT vblon        QEMU test card only: turn its VBL
+ *                                   interrupt on and leave it on, as Mac OS
+ *                                   can leave a card before Linux boots
+ *   nubuspt-probe SLOT pending      unmask without touching the card and
+ *                                   wait 2 s for an interrupt: after vblon
+ *                                   the line is already low, so no new edge
+ *                                   comes and only the kernel's slot poll
+ *                                   (patch 0051, via.c) can deliver it
  *
  * Built static for m68k by scripts/build-in-container.sh, like every macbox/<name>.c.
  */
@@ -115,7 +130,7 @@ static int check_rom(void)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s SLOT [berr OFFSET | vbl N]\n", argv[0]);
+		fprintf(stderr, "usage: %s SLOT [berr OFFSET | vbl N | hold SECS | vblon | pending]\n", argv[0]);
 		return 2;
 	}
 	int slot = (int)strtol(argv[1], NULL, 16);
@@ -162,6 +177,8 @@ int main(int argc, char **argv)
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		regs[0x10c / 4] = 0;			/* DAFB_INTR_CLEAR first: see driver.c set_irq */
 		regs[0x104 / 4] = 4;			/* DAFB_INTR_MASK: VBL on */
+		if (write(fd, &one, 4) != 4)		/* the slot starts masked */
+			perror("write");
 		int got = 0;
 		for (int i = 0; i < n; i++, got++) {
 			struct pollfd p = { fd, POLLIN, 0 };
@@ -182,6 +199,55 @@ int main(int argc, char **argv)
 		double dt = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
 		printf("%d slot interrupts in %.2f s (%.1f/s), kernel count %u\n", got, dt, got / dt, c);
 		return got == n ? 0 : 1;
+	}
+	if (argc >= 3 && strcmp(argv[2], "vblon") == 0) {
+		volatile uint32_t *regs = (volatile uint32_t *)(base + 0x800000);
+		regs[0x10c / 4] = 0;
+		regs[0x104 / 4] = 4;
+		printf("slot %X: VBL interrupt on, not acknowledged\n", slot);
+		return 0;
+	}
+	if (argc >= 3 && strcmp(argv[2], "pending") == 0) {
+		volatile uint32_t *regs = (volatile uint32_t *)(base + 0x800000);
+		uint32_t one = 1, c = 0;
+		if (write(fd, &one, 4) != 4)
+			perror("write");
+		struct pollfd p = { fd, POLLIN, 0 };
+		int got = poll(&p, 1, 2000) == 1 && read(fd, &c, 4) == 4;
+		regs[0x10c / 4] = 0;
+		regs[0x104 / 4] = 0;
+		if (write(fd, &one, 4) != 4)
+			perror("write");
+		printf("pending: %s (kernel count %u)\n",
+		       got ? "interrupt delivered after unmask" : "NO interrupt within 2 s of unmask", c);
+		return got ? 0 : 1;
+	}
+	if (argc >= 4 && strcmp(argv[2], "hold") == 0) {
+		int secs = atoi(argv[3]);
+		volatile uint32_t *regs = (volatile uint32_t *)(base + 0x800000);
+		uint32_t one = 1, c = 0;
+		regs[0x10c / 4] = 0;
+		regs[0x104 / 4] = 4;
+		if (write(fd, &one, 4) != 4)
+			perror("write");
+		struct pollfd p = { fd, POLLIN, 0 };
+		if (poll(&p, 1, 2000) != 1 || read(fd, &c, 4) != 4) {
+			printf("hold: no slot interrupt within 2 s\n");
+			regs[0x104 / 4] = 0;
+			return 1;
+		}
+		printf("hold: slot %X interrupted (kernel count %u); holding its line for %d s\n", slot, c, secs);
+		fflush(stdout);
+		sleep(secs);
+		/* Nothing new may arrive while the slot is masked */
+		int quiet = poll(&p, 1, 0) == 0;
+		regs[0x10c / 4] = 0;
+		regs[0x104 / 4] = 0;
+		if (write(fd, &one, 4) != 4)
+			perror("write");
+		printf("hold: released slot %X; %s\n", slot,
+		       quiet ? "no interrupt delivered while masked (ok)" : "INTERRUPT DELIVERED WHILE MASKED");
+		return quiet ? 0 : 1;
 	}
 	return check_rom();
 }
