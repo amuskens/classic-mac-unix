@@ -99,7 +99,7 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 				// (or a supervisor) decides what happens next.
 				if (resets > 1) {
 					fprintf(stderr, "macbox: Mac restart requested; exiting\n");
-					QuitEmulator();
+					MacboxQuit(MACBOX_EXIT_RESTART);	// QuitEmulator() is a fatal error
 				}
 			}
 			tick_inhibit = true;

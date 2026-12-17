@@ -67,8 +67,8 @@ Mac (docs/crash-handling.md).
 - The Restart button of a system error box: sometimes Mac OS's own restart
   procedure hangs in a File Manager call (the error hit while the File
   Manager was busy) with the button highlighted. macbox notices this
-  (`$BFF` bit 7 still set 10 s after a click) and restarts
-  the Mac itself (exit 81). See docs/crash-handling.md.
+  (`$BFF` bit 7 still set 10 s after a press on the box's button row) and
+  restarts the Mac itself (exit 81). See docs/crash-handling.md.
 - An illegal instruction injected with `MACBOX_USR2_OPCODE` while the Finder
   is idle lands inside the Process Manager. Its handler's ExitToShell
   follows a bad handle. The bad read now goes to Mac OS as a bus error,

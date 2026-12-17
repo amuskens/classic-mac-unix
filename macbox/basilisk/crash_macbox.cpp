@@ -41,7 +41,8 @@ extern void macbox_request_sample(void);
 #define RESTART_HOLD_MS 1500		// the restart keys must be held this long
 #define HANG_SECS_DEFAULT 60
 
-static volatile uint32 mouse_presses;	// mouse button presses seen (input thread)
+static uint32 errbox_button_presses;	// presses on a system error box's buttons (input thread)
+static bool errbox_press(void);
 static bool key_ctrl[2], key_opt[2], key_cmd[2], key_esc, key_power;
 static int64 restart_down_ms;		// when the combination became complete (0: not held)
 static int hang_secs = HANG_SECS_DEFAULT;	// 0: watchdog off
@@ -185,8 +186,8 @@ bool CrashKey(int code, int value)
 	bool down = value != 0;		// 1 press, 2 autorepeat, 0 release
 	switch (code) {
 		case BTN_LEFT: case BTN_RIGHT: case BTN_MIDDLE:
-			if (value == 1)
-				mouse_presses++;
+			if (value == 1 && errbox_press())
+				errbox_button_presses++;
 			return false;
 		case KEY_LEFTCTRL: key_ctrl[0] = down; break;
 		case KEY_RIGHTCTRL: key_ctrl[1] = down; break;
@@ -248,19 +249,43 @@ void CrashResetWatchdog(void)
  *  first, and when the error hit in the middle of a File Manager call, that
  *  code waits for ever for the File Manager (docs/crash-handling.md): the
  *  button stays highlighted and nothing else happens. So once the box has
- *  settled (no trap for ERRBOX_QUIET_MS), a mouse button press means
- *  someone is using it; if it is still up ERRBOX_RESTART_MS after that, the
- *  Mac did not restart (or resume) itself, and macbox restarts it.
+ *  settled (no trap for ERRBOX_QUIET_MS), a mouse button press on its
+ *  button row (errbox_press) means someone is using a button; if the box
+ *  is still up ERRBOX_RESTART_MS after that, the Mac did not restart (or
+ *  resume) itself, and macbox restarts it.
  *  (Traps are no sign of a click: moving the mouse over the box makes
  *  some.)
  */
 
 #define ERRBOX_QUIET_MS 2000
 #define ERRBOX_RESTART_MS 10000
+// The box's buttons (Restart, and Resume when there is one) sit in a row
+// along its bottom edge: presses inside the box rectangle (DSAlertRect,
+// low memory $3F8) and no more than this far above its bottom count
+#define ERRBOX_BUTTON_BAND 40
 
 static int errbox_state;	// 0 no box, 1 being drawn, 2 waiting for a click, 3 in use
 static uint32 errbox_traps, errbox_presses;
 static int64 errbox_ms;
+
+// A mouse button press (input thread): true if it is on the system error
+// box's button row while the box waits for a click. The pointer position
+// is the Mac's own (low memory Mouse, $830), which the press does not move.
+static bool errbox_press(void)
+{
+	if (errbox_state != 2)
+		return false;
+	// the ROM sets the top's high bit once the box is drawn
+	int16 top = ReadMacInt16(0x3f8) & 0x7fff, left = ReadMacInt16(0x3fa);
+	int16 bottom = ReadMacInt16(0x3fc), right = ReadMacInt16(0x3fe);
+	int16 v = ReadMacInt16(0x830), h = ReadMacInt16(0x832);
+	bool sane = bottom - top >= 2 * ERRBOX_BUTTON_BAND && right - left >= 100;
+	bool on = !sane || (h >= left && h < right && v >= bottom - ERRBOX_BUTTON_BAND && v < bottom);
+	fprintf(stderr, "macbox: system error box: mouse press at (%d,%d), box (%d,%d)-(%d,%d)%s: %s\n",
+	        h, v, left, top, right, bottom, sane ? "" : " (box rectangle unknown)",
+	        on ? "on its buttons" : "not on its buttons, ignored");
+	return on;
+}
 
 static void errbox_poll(int64 now)
 {
@@ -283,15 +308,16 @@ static void errbox_poll(int64 now)
 				errbox_ms = now;
 			} else if (now - errbox_ms >= ERRBOX_QUIET_MS) {
 				errbox_state = 2;
-				errbox_presses = mouse_presses;
+				errbox_presses = errbox_button_presses;
 				fprintf(stderr, "macbox: system error box up, waiting for a click\n");
 			}
 			break;
 		case 2:
-			if (mouse_presses != errbox_presses) {
+			if (errbox_button_presses != errbox_presses) {
 				errbox_state = 3;
 				errbox_ms = now;
-				fprintf(stderr, "macbox: system error box: mouse button pressed\n");
+				fprintf(stderr, "macbox: system error box: button pressed; restarting in %d s if it stays\n",
+				        ERRBOX_RESTART_MS / 1000);
 			}
 			break;
 		case 3:

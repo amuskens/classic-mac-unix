@@ -13,11 +13,16 @@ enum {
 	MACBOX_EXIT_BREAK = 5,		// MACBOX_BREAK breakpoint reached (debugging)
 	MACBOX_EXIT_TRAP = 6,		// SIGTRAP that is not the Mac's
 	MACBOX_EXIT_EXCEPTION = 7,	// Mac exception macbox could not hand to Mac OS
+	MACBOX_EXIT_FATAL = 8,		// Basilisk's own fatal errors (QuitEmulator(): bogus
+					// EMUL_OP, illegal SCSIDispatch selector, ExtFS or
+					// audio init failure)
 	MACBOX_EXIT_SHUTDOWN = 80,	// the Mac was shut down (Special > Shut Down)
 	MACBOX_EXIT_FORCED = 81,	// restart forced by the user (restart keys, "not responding" box)
 };
 
-// Leave with this status (QuitEmulator's status is MACBOX_EXIT_RESTART)
+// Leave with this status. QuitEmulator() means MACBOX_EXIT_FATAL: in
+// Basilisk it is the way out of fatal errors; the Mac's restart (EMUL_OP
+// RESET) calls MacboxQuit(MACBOX_EXIT_RESTART) itself.
 void MacboxQuit(int status);
 
 #endif

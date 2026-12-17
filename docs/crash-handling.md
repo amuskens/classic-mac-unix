@@ -10,9 +10,9 @@ restarts, shuts down, crashes or hangs, and how each case was tested.
 | Mac OS itself crashes (system error box) | the user clicks Restart | macbox exits 0 (or 81 if Mac OS's restart code hangs); the supervisor starts a fresh Mac |
 | Special > Restart | Mac OS | macbox exits 0; fresh Mac |
 | Special > Shut Down | Mac OS | macbox exits 80; Linux powers off |
-| macbox dies (signal, its own error exit) | supervisor | crash report, fresh Mac after a back-off delay; stops after 5 crashes in 10 minutes |
+| macbox dies (signal, SIGKILL or OOM kill included, its own error exit, a Basilisk fatal error) | supervisor | console back in text mode, crash report, fresh Mac after a back-off delay; after 5 crashes in 10 minutes it waits for the restart keys or `macbox-restart` |
 | the Mac hangs | macbox's input thread | after 60 s without progress a "not responding" box offers a restart |
-| anything stuck | the user holds Control-Option-Command-Escape | fresh Mac (exit 81) |
+| anything stuck | the user holds Control-Option-Command-Escape | fresh Mac (exit 81); with no Mac running (back-off, given up) the supervisor's `macbox-console waitkey` sees the same keys |
 | anything stuck, from Linux | `macbox-restart` (root) | fresh Mac |
 
 ## Exit statuses
@@ -29,12 +29,18 @@ macbox's exit status says what happened (`macbox/basilisk/macbox_exit.h`).
 | 5 | `MACBOX_BREAK` breakpoint (debugging) | crash |
 | 6 | SIGTRAP that is not the Mac's | crash |
 | 7 | a Mac exception macbox could not hand to Mac OS (bad vector or stack, or the handler keeps returning to the same instruction) | crash |
+| 8 | Basilisk's own fatal errors: everything that calls `QuitEmulator()` (bogus EMUL_OP, illegal SCSIDispatch selector, ExtFS or audio data block setup failure; "FATAL: ..." in the log) | crash |
 | 80 | the Mac was shut down (the PowerOff trap) | `poweroff` |
 | 81 | restart forced by the user (restart keys, "not responding" box, a system error box whose Restart hung) | crash report, starts it again at once |
 | 128+n | killed by signal n | crash (`macbox-restart`: forced restart) |
 
 Before round 3, Shut Down and an unhandled SIGILL also exited 0, so a
-supervisor could not tell them from a restart.
+supervisor could not tell them from a restart. `QuitEmulator()` now means
+status 8; the Mac's restart (EMUL_OP RESET after the boot) calls
+`MacboxQuit(MACBOX_EXIT_RESTART)` itself. As a second line of defence the
+supervisor counts an exit 0 less than `MACBOX_MIN_RUN` (10) seconds after
+the start as a crash ("the Mac restarted only N s after it started"), so a
+Mac that "restarts" at once for ever is not run in a tight loop.
 
 ## The supervisor
 
@@ -51,6 +57,13 @@ runs the Mac and loops. `S50macbox` starts it in the background:
   has a Shutdown Check file again.
 - The log is `/var/log/macbox.log`; the previous run's log is kept as
   `macbox.log.1`.
+- **After every exit** it runs `macbox-console text` (`macbox/macbox-console.c`,
+  a small static helper): `KDSETMODE KD_TEXT` on the current VT and an
+  unblank. macbox does this itself when it quits, but not when it is
+  killed (SIGKILL, the OOM killer, SIGTERM). Without it the screen kept the
+  frozen Mac picture and none of the messages below were seen (reproduced:
+  out/t/k0/shot-130s.png, a give-up after SIGKILLs showing only the Mac's
+  "Starting up..." screen).
 - **Crash reports** go to `/var/log/macbox/crash-DATE-TIME.txt` (the newest
   20 are kept): the exit status or signal, how long the Mac ran, Linux
   uptime and free memory, the command, the last 80 lines of the log
@@ -60,27 +73,41 @@ runs the Mac and loops. `S50macbox` starts it in the background:
   `/var/log/macbox/supervise.log`.
 - **Back-off**: after a crash it waits 2 s, then 4, 8, 16, ... up to 60 s
   before starting again; a Mac that ran for the whole window before
-  crashing starts the back-off afresh. Restarts (0) and forced restarts
-  (81) are immediate and not counted.
+  crashing starts the back-off afresh. Restarts (0, unless under
+  `MACBOX_MIN_RUN` seconds) and forced restarts (81) are immediate and
+  not counted. During the delay
+  `macbox-console waitkey` watches the keyboards (no grab, so the keys
+  also reach the console): the restart keys, or `macbox-restart`
+  (SIGUSR1 to the supervisor), start the Mac at once.
 - **Giving up**: after `MACBOX_MAX_CRASHES` (5) crashes within
-  `MACBOX_CRASH_WINDOW` (600) seconds it stops and clears the screen
-  (the text console, which is back as soon as macbox has gone) with:
+  `MACBOX_CRASH_WINDOW` (600) seconds it stops starting Macs and clears the
+  screen with:
 
       The Mac crashed 5 times in 10 minutes, so it was not started again.
-      Last crash: macbox exited with status 3 after 5 s.
-      Crash reports: /var/log/macbox/ (newest: crash-20261217-025906.txt).
+      Last crash: it was ended by signal KILL after 3 s.
+      Crash reports: /var/log/macbox/ (newest: crash-20261217-053026.txt).
 
-      To start it again: macbox-restart (as root), or restart the computer.
+      To start it again: hold Control-Option-Command-Escape,
+      or run macbox-restart (as root), or restart the computer.
 
+  The supervisor stays (it waits in `macbox-console waitkey`); the restart
+  keys or `macbox-restart` start a fresh Mac with the crash count cleared.
   Between crashes the screen shows "The Mac quit unexpectedly: ... A fresh
-  Mac starts in N seconds." for the length of the delay.
+  Mac starts in N seconds (hold Control-Option-Command-Escape to start it
+  now)." for the length of the delay.
 - **Shut Down** (status 80): `poweroff` (`MACBOX_ON_SHUTDOWN=halt` halts
   instead, `exit` only returns). On QEMU q800 this ends in
   `reboot: Power down` and QEMU exits.
 - **Linux shutting down**: `/etc/init.d/shutdown` sends SIGTERM to the
   supervisor first (`/run/macbox/supervisor.pid`); the supervisor passes it
-  to macbox, waits for it and does not start a new Mac. The rest of the
-  shutdown script is unchanged.
+  to macbox, waits for it and does not start a new Mac (also when the TERM
+  arrives while `--prepare` runs). The rest of the shutdown script is
+  unchanged.
+- **One supervisor**: a second `macbox-supervise` exits at once while the
+  one in `/run/macbox/supervisor.pid` is alive (two Macs on one HFS disk
+  would corrupt it). SIGHUP is ignored, so a supervisor started from an ssh
+  session (`macbox-restart` with no supervisor) survives the hang-up.
+- `/var/log/macbox/supervise.log` is cut to its last 200 lines at start.
 - `MACBOX_SUPERVISE=0` in its environment: start once, no restarts (the old
   behaviour).
 - Files: `/run/macbox/supervisor.pid`, `/run/macbox/macbox.pid`,
@@ -89,8 +116,9 @@ runs the Mac and loops. `S50macbox` starts it in the background:
 `/usr/sbin/macbox-restart` (root) is the Linux-side way out: with a Mac
 running under the supervisor it marks the restart as requested, sends
 SIGTERM and after 5 s SIGKILL; the supervisor counts that as a forced
-restart (81). With no supervisor running (it gave up) it starts
-`/etc/init.d/S50macbox` again.
+restart (81). With the supervisor waiting (back-off, or given up) it sends
+it SIGUSR1: start now. With no supervisor at all it starts
+`$MACBOX_START` (default `/etc/init.d/S50macbox`).
 
 The supervisor is a plain `sh` script (BusyBox ash). It costs nothing while
 the Mac runs (it sits in `wait`).
@@ -111,6 +139,10 @@ exits with status 81, and the supervisor starts a fresh Mac at once.
   interrupts off, a loop with interrupts on, a deadlock in Mac OS).
   Not covered: macbox itself stopped (SIGSTOP) or its input thread dead;
   then use `macbox-restart` from a serial console or ssh.
+- **With no Mac running** (the back-off delay after a crash, or after the
+  supervisor gave up) nobody grabs the keyboard; the supervisor runs
+  `macbox-console waitkey`, which reads the same evdev keys without a grab
+  and ends the wait when they are held for 1.5 s (tested: k1).
 - **No accidents**: three modifiers plus Escape, held for 1.5 s. While
   Control, Option and Command are down, Escape does not reach the Mac
   (Command-Option-Escape would open Force Quit); neither does Power with
@@ -227,9 +259,15 @@ procedure returns. The input thread does this:
 1. Once the Mac has made no A-line trap for 2 s with the bit set, the box
    is drawn and waits for a click (ROM+0x2a38: `tst.b MBState; bne`). It
    logs "system error box up, waiting for a click".
-2. A mouse button press after that (the input thread sees the evdev
-   events itself) means someone is using the box. It logs "system error
-   box: mouse button pressed".
+2. A mouse button press after that on the box's button row means someone
+   is using a button. The input thread sees the evdev press itself and
+   takes the pointer position from the Mac (low memory `Mouse`, $830) and
+   the box from `DSAlertRect` ($3F8): the press counts if it is inside the
+   box and no more than 40 pixels above its bottom edge, where Restart (and
+   Resume) sit. Each press is logged ("mouse press at (h,v), box
+   (l,t)-(r,b): on its buttons" or "not on its buttons, ignored"); a
+   counted one logs "system error box: button pressed; restarting in 10 s
+   if it stays".
 3. If `$BFF` bit 7 is still set 10 s later, the Mac did not restart or
    resume itself. macbox restarts it with exit 81 and a crash report
    ("system error box: still up 10 s after a click").
@@ -241,10 +279,12 @@ The first version counted A-line traps after the box had settled as
 traps too. In test f3, the harness's pointer moves set it off before any
 click, and the Mac was restarted 10 s later.
 
-There is one false case: a click anywhere while the box is up (outside
-the button, or pressing the button, dragging off and releasing) also
-restarts the Mac 10 s later. System 7.5's system error box only offers
-Restart, or Restart and Resume, so a restart is still a reasonable answer.
+Remaining false cases: a press in the button row that misses the buttons,
+or pressing a button, dragging off and releasing, also restarts the Mac
+10 s later. Presses elsewhere (outside the box, on its text) are ignored.
+System 7.5's system error box only offers Restart, or Restart and Resume,
+so a restart is still a reasonable answer. If `DSAlertRect` does not hold
+a plausible box (smaller than 100 x 80), any press counts, as before.
 The logic needs the trap counters, so it is off with
 `MACBOX_PERSONALITY=nostats`.
 
@@ -377,11 +417,27 @@ start.
 | fallback restart (first version, set off by pointer moves) | "still up 10 s after its button was pressed", exit 81, fresh Mac at the Finder | f3/after-click.png |
 | hung Restart with the final code | not reproduced: injections at Ticks 750, 900, 1000 and 1500 landed in the Process Manager case (next row) | f4 |
 | illegal instruction injected with the Finder up (also f4 at Ticks 750-1500) | bus error loop at $24DEA goes to Mac OS, after 100 repeats exit 3 with report, fresh Mac 2 s later | f2 crash-20261217-034543.txt (in the guest), f2/finder-usr2.png |
+| **Round-3 fixes** (`out/initramfs-fix1/fix2.cpio.gz`, `scripts/qemu-test.py` and `qh.py`, Crasher disk) | | |
+| SIGKILL x5 before the fix (k0: final3 build, the reviewer's scenario) | log says "giving up", screen shows only the frozen "Starting up..." Mac picture | k0/shot-130s.png |
+| SIGKILL x5 after the fix (k1) | back-off screens readable ("ended by signal KILL ... starts in 16 seconds (hold Control-Option-Command-Escape ...)"), give-up screen readable | k1/shot-75s.png, k1/shot-120s.png |
+| restart keys after giving up (k1, `sendkey ctrl-alt-meta_l-esc 2500`, no macbox running) | "starting the Mac again (restart keys or macbox-restart)", fresh Mac at the Finder | k1/shot-200s.png, k1.out |
+| `macbox-restart` after giving up (k2) | SIGUSR1: "the supervisor is starting the Mac now", fresh Mac | k2/shot-200s.png, k2.out |
+| Basilisk fatal path (k2, `MACBOX_USR2_OPCODE=fatal`: a bogus EMUL_OP through `EmulOp()`'s default case) | "FATAL: EMUL_OP called with bogus opcode 00007139", exit 8, "the emulator hit a fatal error (status 8)", crash report, 2 s back-off | k2.out |
+| boot bomb, press outside the box, then on its text (e1) | both logged "not on its buttons, ignored"; box stays, no restart after 15 s | e1/outside-15s.png, e1/text-15s.png |
+| boot bomb, press in the button row beside Restart (Mac ignores it) (e1) | "on its buttons", "button pressed; restarting in 10 s if it stays", 10 s later exit 81, crash report, fresh Mac: the fallback end to end with the final code | e1/row-5s.png, e1/row-25s.png |
+| boot bomb, click on Restart (e1) | "on its buttons", `Mac reset #2`, exit 0, "the Mac restarted" | e1/restart-20s.png |
+| `DSAlertRect` read (k3) | box (176,112)-(624,238), matches the screenshot (the top's high bit, set by the ROM once drawn, is masked) | k3.out |
+| tools/nettest/run.sh (fix1 build) | PASS: 10/10 pings, 263924 bytes down, 262144 up | out/t/net1.out |
 | /init fsck handling | simulated with stub commands: rc 0/1 rw, rc 2/3 reboot then the read-only path when reboot returns, rc 4/8/12 read-only + tmpfs /var/log + message | out/t/initsim.txt |
 
 Not tested: the 68030 format $A bus-error frame (q800 is a 68040),
 Control-Command-Power (QEMU's ADB keyboard has no Power key), real
-hardware, nettest after the run.sh change (only `bash -n`).
+hardware, a system error box whose Restart really hangs with the final
+code (not reproduced again; the fallback was driven end to end by a press
+the Mac ignores instead), an OOM kill (SIGKILL stands in for it), the
+SCSIDispatch / ExtFS / audio fatal paths (they share `QuitEmulator()` with
+the tested bogus EMUL_OP path), the restart keys during the back-off
+delay (the same `waitkey` as after giving up).
 
 ## Merge notes
 
@@ -403,4 +459,16 @@ hardware, nettest after the run.sh change (only `bash -n`).
   fbe-4 change the same loop. With an offscreen frame buffer (fbe-4) the
   "not responding" box must be drawn into whatever `VideoMonitors[0]`'s
   frame base is, which is what it does now.
+- `QuitEmulator()` now exits 8 (a crash). Branches merged with this one
+  that call `QuitEmulator()` for a normal end must call
+  `MacboxQuit(MACBOX_EXIT_RESTART)` (or another status) instead; check
+  `grep -rn QuitEmulator` after the merge. The snapshots branch's RESET
+  change sits next to this branch's `MacboxQuit(MACBOX_EXIT_RESTART)` in
+  `emul_op.cpp`.
+- `macbox/macbox-console.c` is new (built by the `macbox/*.c` loop into
+  `/usr/bin`). Under the accounts stream the supervisor runs as root from
+  `macbox-start`; it needs root for `KDSETMODE` and to read
+  `/dev/input/event*`. When macbox-start runs the supervisor in the
+  foreground of the tty1 login, the restart keys typed during the wait
+  also reach that tty (harmless: Escape characters).
 - No kernel patches.

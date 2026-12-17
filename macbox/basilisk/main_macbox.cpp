@@ -230,9 +230,12 @@ void MacboxQuit(int status)
 	exit(status);
 }
 
+// Basilisk calls this on its fatal errors ("FATAL: ..." in the log): a
+// crash for the supervisor, not a restart (macbox_exit.h)
 void QuitEmulator(void)
 {
-	MacboxQuit(MACBOX_EXIT_RESTART);
+	fprintf(stderr, "macbox: fatal emulator error; exiting (exit %d)\n", MACBOX_EXIT_FATAL);
+	MacboxQuit(MACBOX_EXIT_FATAL);
 }
 
 
@@ -461,6 +464,9 @@ static volatile bool sample_requested;	// SIGUSR2 from macbox_request_sample()
 // a hung Mac, to test the restart keys and the hang watchdog
 #define USR2_HANG7 0xfff7
 #define USR2_HANG0 0xfff0
+// MACBOX_USR2_OPCODE=fatal: the trap runs a bogus EMUL_OP instead, which
+// takes Basilisk's own fatal error path (QuitEmulator, exit 8)
+#define USR2_FATAL 0xfffe
 static uint16 hang_loop[2] = { 0x60fe, 0x60fe };
 
 static void trace_dump(void)
@@ -623,6 +629,11 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 			        opcode, (unsigned)pc, usr2_opcode == USR2_HANG7 ? 7 : 0);
 			EmulatedSR = usr2_opcode == USR2_HANG7 ? 0x2700 : 0x2000;
 			g[R_PC] = (uint32)hang_loop;
+		} else if (usr2_opcode == USR2_FATAL) {
+			fprintf(stderr, "macbox: trap %04x at %08x: bogus EMUL_OP (test)\n", opcode, (unsigned)pc);
+			M68kRegisters r;
+			memset(&r, 0, sizeof r);
+			EmulOp(M68K_EMUL_OP_MAX, &r);
 		} else {
 			fprintf(stderr, "macbox: trap %04x at %08x taken as opcode %04x\n", opcode, (unsigned)pc, usr2_opcode);
 			mac_exception(g, usr2_opcode, ILL_ILLOPC);
@@ -1226,7 +1237,8 @@ int main(int argc, char **argv)
 		}
 	}
 	if (const char *o = getenv("MACBOX_USR2_OPCODE"))
-		usr2_opcode = !strcmp(o, "hang7") ? USR2_HANG7 : !strcmp(o, "hang0") ? USR2_HANG0 : strtoul(o, NULL, 16);
+		usr2_opcode = !strcmp(o, "hang7") ? USR2_HANG7 : !strcmp(o, "hang0") ? USR2_HANG0 :
+		              !strcmp(o, "fatal") ? USR2_FATAL : strtoul(o, NULL, 16);
 	memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 
 	// Virtual supervisor mode, interrupts disabled
