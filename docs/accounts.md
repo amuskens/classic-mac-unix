@@ -426,3 +426,12 @@ folder:
 - Not run on the ext2 root from `make-hda.sh`; the ownership reasoning is in
   the merge notes, untested.
 
+
+### Remaining risk: an admin account's own Mac
+
+User `mac` is an admin (group `admin`, may use `doas`), and Mac code runs
+as `mac`. Through the Linux Terminal, Mac code can run any command as `mac`,
+for example rewrite `~/.profile` to wrap `doas` and capture the password the
+next time `mac` uses it. This is the same risk as any sudo-style admin
+account. A separate non-admin account for daily use avoids it (`mkuser NAME`
+without `--admin`).

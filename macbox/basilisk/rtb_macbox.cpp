@@ -956,14 +956,17 @@ static bool open_socket(void)
 	listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (listen_fd < 0)
 		return false;
-	mode_t old = umask(077);
+	// umask 0177 gives the socket mode 0600 at creation, so no path-based
+	// chmod is needed afterwards (the directory belongs to the box's user,
+	// who could swap the name for a symlink between bind and a chmod)
+	mode_t old = umask(0177);
 	int r = bind(listen_fd, (struct sockaddr *)&sa, sizeof sa);
 	umask(old);
 	// bound as root: the socket file must belong to the box's user, who
 	// connects to it (and unlinks it at exit, after the drop)
 	if (r == 0 && geteuid() == 0 && owner_uid != 0 && lchown(sock_path.c_str(), owner_uid, owner_gid) < 0)
 		r = -1;
-	if (r < 0 || chmod(sock_path.c_str(), 0600) < 0 || listen(listen_fd, 4) < 0) {
+	if (r < 0 || listen(listen_fd, 4) < 0) {
 		fprintf(stderr, "macbox: toolbox: cannot listen on %s: %s\n", sock_path.c_str(), strerror(errno));
 		close(listen_fd);
 		listen_fd = -1;
