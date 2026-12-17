@@ -1,0 +1,8 @@
+#!/bin/sh
+# Start Mac OS (macbox) in a window of the desktop (the desktop's Apple-style
+# menu, "Mac OS"). At boot S50macbox does this with more disk preparation
+# when the kernel command line has "macbox desktop".
+export MACBOX_DESKTOP=${DESK_SOCKET:-/run/desk/socket}
+ulimit -s 512
+cd /root
+HOME=/root exec nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1

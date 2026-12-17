@@ -3,6 +3,8 @@
 # line asks for it (macbox) and a Mac disk is present. When macbox exits the
 # Linux console comes back. Serial console stays a Linux shell for debugging.
 grep -qw macbox /proc/cmdline || exit 0
+# desktop: the Mac runs in a window of the native desktop (S49desktop, docs/desktop.md)
+grep -qw desktop /proc/cmdline && export MACBOX_DESKTOP=/run/desk/socket
 [ -x /usr/bin/macbox ] || { echo "macbox: not installed"; exit 0; }
 [ -f /etc/macbox/ROM ] || { echo "macbox: no ROM in /etc/macbox/ROM"; exit 0; }
 [ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }
