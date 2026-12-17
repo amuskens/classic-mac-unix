@@ -177,6 +177,12 @@ report_slot() { # SLOT ("9".."e" as /proc prints it)
     drv=; [ -e "$S/slot.$S_/driver" ] && drv=$(readlink "$S/slot.$S_/driver"); drv=${drv##*/}
     net=; [ -d "$S/slot.$S_/net" ] && net=$(ls "$S/slot.$S_/net" | tr '\n' ' ')
     echo "Slot $S_: ${bname:-?}"
+    # A passthrough driver (if this kernel has one) owns the whole board
+    pt=no
+    case "$drv" in *-pt|*passthrough*)
+        pt=yes
+        echo "  driver:   $drv: the card is reserved for passthrough to a macbox, not used by Linux";;
+    esac
     if [ "$mode" != boot ] && [ $populated = yes ] && [ -d "$P/$s" ]; then
         bd=$(board_dir "$s")
         if [ -n "$bd" ]; then
@@ -218,14 +224,15 @@ report_slot() { # SLOT ("9".."e" as /proc prints it)
                 r=$(net_ident "$dsw" "$dhw" "$bname")
                 name=${r%%|*}; r=${r#*|}; want=${r%%|*}; note=${r#*|}
                 echo "  function: $name [network; IDs $ids]"
-                if [ -n "$drv" ]; then
+                if [ $pt = yes ]; then :
+                elif [ -n "$drv" ]; then
                     echo "    driver: $drv${net:+ -> $net}"
                     echo "    status: OK if ${net:-the interface} gets a link (macbox uses Linux networking)"
                 else
                     echo "    driver: none bound (expected: $want)"
                     echo "    status: NOT WORKING in Linux${note:+; $note}"
                 fi
-                [ -n "$drv" ] && [ -n "$note" ] && echo "    note:   $note"
+                [ -n "$drv" ] && [ $pt = no ] && [ -n "$note" ] && echo "    note:   $note"
                 ;;
             000a:*)
                 echo "  function: CPU board [$ids]"
@@ -233,7 +240,7 @@ report_slot() { # SLOT ("9".."e" as /proc prints it)
                 ;;
             *)
                 echo "  function: $(category_name "$cat") card [IDs $ids]"
-                if [ -n "$drv" ]; then echo "    driver: $drv"
+                if [ -n "$drv" ]; then [ $pt = yes ] || echo "    driver: $drv"
                 else
                     echo "    status: no Linux driver (sound, SCSI, serial and other cards are not supported; passthrough is planned)"
                 fi
@@ -253,6 +260,10 @@ report_slot() { # SLOT ("9".."e" as /proc prints it)
             echo "    printed on the card, ROM chip labels and the card's length (7 or 12 inch)."
         fi
     done
+    if [ "$S_" = "$fbslot" ] && ! grep -qE "^$s[[:space:]]+0003 " "$P/devices" 2>/dev/null; then
+        echo "  note: the main screen (fb0, \"$fbid\") is on this card, although none of its"
+        echo "        sResources says display/video"
+    fi
     # Slot interrupt hazard (arch/m68k/mac/via.c:90-96)
     if [ -z "$drv" ] && grep -qE "^$s[[:space:]]+(0004|0006|000c) " "$P/devices" 2>/dev/null; then
         echo "  !! This card has no Linux driver. If Mac OS opened it before Penguin ran"
@@ -305,7 +316,7 @@ echo "Screen: fb0 = \"${fbid:-none}\" ${fbsize:+${fbsize} }${fbbpp:+at $fbbpp bp
 n=$(machine_notes); [ -n "$n" ] && echo "Notes: $n"
 [ $populated = no ] && echo "(Boot with nubus.populate_procfs=1 for vendor, part and revision from the cards' ROMs.)"
 echo
-if [ -r "$P/devices" ] && [ -s "$P/devices" ]; then
+if [ -n "$(cat "$P/devices" 2>/dev/null)" ]; then
     for s in $(cut -f1 "$P/devices" | sort -u); do report_slot "$s"; echo; done
 else
     echo "No NuBus or PDS cards found (onboard devices are not listed here)."

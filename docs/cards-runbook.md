@@ -1,0 +1,227 @@
+# Booting with NuBus/PDS cards on the LC II, IIcx and Quadra 610: runbook
+
+What to set in Mac OS before Penguin starts Linux, what can go wrong, and
+what to collect and send back. It goes with docs/cards.md (support matrix
+and plan; this is its item W0) and the card report tool `nubus-report`
+(item W1). Nothing here has been tried on real hardware yet; statements
+marked "unverified" come from documentation or memory, not from a test.
+
+## 1. Short version
+
+On every machine, in Mac OS, before you start Penguin:
+
+1. **Main screen.** In Monitors, drag the menu bar to the screen of the card
+   you want Linux to use. Linux and macbox use only that screen; other
+   screens stay dark (or show their last Mac picture) under Linux.
+2. **Colour depth.** If that screen is on any card other than the onboard
+   video (Quadra 610 DAFB, LC II V8) or Apple's Macintosh Display Card
+   4•8 / 8•24 or Macintosh II Video Card, choose **Thousands** or
+   **Millions**. At 256 colours or less, Linux has no palette driver for
+   those cards: colours come out wrong and cannot be fixed from Linux.
+   Depth and resolution cannot be changed after Linux boots.
+3. **Network.** In the Network control panel choose **LocalTalk Built-in**,
+   or turn AppleTalk off in the Chooser. Restart Mac OS once, then start
+   Penguin. See section 3 for why.
+4. **IIcx only:** install MODE32 7.5 and turn 32-bit addressing on in the
+   Memory control panel (section 4.2).
+5. **Kernel command line:** add `nubus.populate_procfs=1 cardreport`
+   (section 5).
+6. Boot, then send back what section 6 lists.
+
+## 2. What Linux does with cards
+
+- **Video:** Linux does not set video modes. Penguin passes the frame
+  buffer Mac OS was using for the main screen (address, size, depth), and
+  the `macfb` driver uses it as it is. Only the main screen is passed.
+  - At Thousands (16 bpp) and Millions (32 bpp) no palette is involved, so
+    any card should work (unverified for third-party cards).
+  - At 2, 4 or 8 bpp the colours depend on the card's colour table (CLUT).
+    macfb can load it only on onboard DAFB, V8/Sonora/RBV and on Apple's
+    Macintosh Display Card (4•8, 8•24) and Macintosh II Video Card
+    ("Toby"). On any other card Linux now says so at boot:
+
+        macfb: no palette (CLUT) driver for Generic NuBus video: at 8 bpp the colours are the ones Mac OS left in the DAC and cannot be changed; choose Thousands or Millions in Monitors before booting Linux
+
+    and macbox writes the same advice to its log (`/var/log/macbox.log`) and
+    to the kernel log. macbox still starts: Mac OS inside macbox uses the
+    standard 256-colour palette, which is probably what the card holds if
+    the real Mac OS was in 256 colours (not Grays) when Penguin started
+    (unverified). Programs that change the palette will look wrong.
+  - The Linux text console on such a card at 8 bpp may be hard to read
+    (Linux's console colours map to the Mac palette's light colours). Use
+    the serial console, or Thousands/Millions.
+- **Ethernet:** any card with a Linux driver (`mac8390` for the 8390-based
+  cards, `macsonic` for SONIC-based ones) becomes `ethN`, and macbox uses
+  it through Linux. The Apple Ethernet NB Twisted-Pair and SMC-based cards
+  have no Linux driver.
+- **Everything else** (sound, video capture, SCSI, serial, IIe Card,
+  coprocessors) has no Linux driver and macbox cannot use the card either.
+  Passing a card through to a macbox is planned (docs/cards.md, route P),
+  not done.
+
+## 3. The slot interrupt risk (all three machines)
+
+On the IIcx and the Quadra 610 every NuBus/PDS slot interrupt goes through
+one VIA2 input. If a card raises its interrupt line while Linux boots and
+no Linux driver clears it, Linux has to mask that input, and from then on
+**no slot interrupt works**, including those of cards that do have a Linux
+driver (Linux `arch/m68k/mac/via.c`, comment at lines 90-96 and the code at
+526-541). The kernel comment names the typical cause: a network card that a
+Mac OS driver brought up before Penguin ran. Possible results: a hang
+during boot, an Ethernet card that never receives anything, or a screen
+whose vertical-blank interrupt dies.
+
+So before Penguin:
+
+- Network control panel: **LocalTalk Built-in**, or AppleTalk inactive in
+  the Chooser; then restart Mac OS so the EtherTalk driver is never opened.
+- Do not use Mac OS programs that open a card Linux cannot drive (sound
+  or capture card software, a card-based SCSI disk) in the same session
+  before starting Penguin.
+- If Linux stops right after `NuBus: Scanning NuBus slots.` or during the
+  network driver messages: take the non-video cards out, boot once with
+  only the video card, and add cards back one at a time.
+
+Penguin may try to quiet video cards before it boots; whether it does, and
+for which cards, is unverified (docs/cards.md, review corrections), so do
+not count on it.
+
+`nubus-report` marks every card without a Linux driver with this warning.
+
+## 4. Machine by machine
+
+### 4.1 Quadra 610 (the main test machine)
+
+- **Video:** onboard DAFB, with a CLUT driver: 256 colours is fine there.
+- **Slot:** one processor-direct (PDS) slot. Apple's NuBus adapter for it
+  takes **one 7-inch NuBus card** with a limited power budget (from
+  memory, unverified; Apple's Centris/Quadra 610 Developer Note has the
+  figures). 12-inch cards (Macintosh II Video Card, most RasterOps,
+  SuperMac and Radius 24-bit cards) do not fit. 7-inch examples: Apple
+  4•8, 8•24, 8•24 GC, 24AC. The card is believed to appear as slot E
+  (unverified: the report tells).
+- **Card as main screen:** if the card has the menu bar, Linux uses the
+  card and not the DAFB. With patch 0041 macfb finds the card by its slot
+  address, so it never writes DAFB registers while drawing on a card.
+- **Ethernet:** onboard SONIC (AAUI port, `macsonic`). With an Ethernet
+  card as well there are two interfaces; which one is `eth0` is unverified,
+  and the boot scripts configure only `eth0` (DHCP). Check `ifconfig -a`
+  and the report's `-> ethN` lines.
+- **CPU:** a 68LC040 has no FPU; the kernel emulates it (slow for Mac FPU
+  code). A Power Macintosh Upgrade Card must be set to boot in 68040 mode:
+  Linux/m68k cannot use the 601.
+- **Cache:** frame buffer writes over NuBus through the adapter are
+  uncached on the 040 (serialised), so Thousands/Millions on a card will
+  be slower than the onboard DAFB.
+
+### 4.2 IIcx
+
+- **Video:** no onboard video, so a video card is required and it is the
+  Linux screen. Apple 4•8 / 8•24 and the Macintosh II Video Card have CLUT
+  drivers (8•24 at 8 bpp is checked only against emulator models; Toby
+  1/2/4 bpp is unverified). Any other card: Thousands or Millions.
+- **Slots:** three NuBus slots, 9, A and B; 12-inch cards fit.
+- **24/32-bit addressing:** the IIcx ROM is not 32-bit clean, so Mac OS
+  runs in 24-bit mode unless MODE32 7.5 (or the 32-bit System Enabler) is
+  installed. Install it and turn 32-bit addressing on:
+  - with more than 8 MB in 24-bit mode Penguin hands Linux a bad memory
+    map and the kernel panics before the console (seen in Snow with 16 MB,
+    docs/se30-boot.md);
+  - in 24-bit mode each card shows only a 1 MB window; cards with more
+    video memory in use (an 8•24 at Millions, large screens) use 32-bit
+    pixmaps, and what Penguin passes then is unverified. The Thousands/
+    Millions advice is untested in 24-bit mode.
+  - Without MODE32: 8 MB and 256 colours on an Apple card is the safe set.
+- **Ethernet:** NuBus 8390 cards (Apple EtherTalk NB, Asante MacCon,
+  Farallon, Dayna, Kinetics, Interlan, Cabletron) have a driver but none is
+  tested. The Apple Ethernet NB Twisted-Pair has none. The BlueSCSI
+  DaynaPORT has no Linux driver yet either.
+- **Memory floor:** see docs/disk-boot.md (`MAC_MINIMAL=1`, 8-10 MB notes).
+
+### 4.3 LC II
+
+- **Video:** onboard V8, CLUT driver present but never run anywhere
+  (no LC II ROM for an emulator): please test 256 colours and report.
+- **Slot:** one LC PDS slot, believed to appear as slot E (unverified).
+  PDS video cards (e.g. RasterOps ColorVue 8LC) have no CLUT driver: if
+  one is the main screen, use Thousands if it offers it.
+- **Ethernet PDS cards:** Apple Ethernet LC Twisted-Pair and Asante MacCon
+  LC (SONIC, `macsonic`), DaynaPort E/LC and LC cards (8390, `mac8390`),
+  Farallon. An Apple SONIC card that reports DrSW 1 / DrHW 0x110 may be
+  claimed by the wrong driver first (docs/cards.md W10; the report says).
+  The DaynaPort CS/LC-CS (CS8900, no declaration ROM) needs a kernel
+  option that is off (`MAC89x0`); tell us if you have one.
+- **No FPU:** a PDS card with a 68882 might help macbox a lot, but whether
+  Linux sees and uses it is unverified.
+- **Memory:** 10 MB is the floor of the whole project; macbox does not fit
+  in 10 MB yet (docs/disk-boot.md).
+
+## 5. Booting with the card report
+
+Kernel command line additions:
+
+- `nubus.populate_procfs=1`: Linux puts every card's declaration-ROM
+  resources under `/proc/bus/nubus/<slot>/`: board name, vendor, part
+  number, revision, the functional resource names. This is what identifies
+  an unknown card. It costs a little kernel memory (a few KB per card).
+- `cardreport`: the boot script `S10cards` then writes the full report to
+  `/var/log/nubus-report.txt`, and to `/home/mac/nubus-report.txt` (the
+  "Unix" volume inside macbox) so it can be opened from the Mac side.
+- Without `cardreport`, the boot still prints one line per card and the
+  palette warning:
+
+        cards: slot 9: Macintosh Display Card 8*24 [screen]
+        cards: slot B: Apple Ethernet NB Twisted-Pair [NO LINUX DRIVER]
+
+Where to put them:
+
+- Building the disk: `CMDLINE="root=/dev/sda5 rootfstype=ext2 rw rootwait
+  init=/init console=tty0 console=ttyS0,9600 macbox nubus.populate_procfs=1
+  cardreport" scripts/make-hda.sh` (the default command line with the
+  serial speed and the two words added; docs/disk-boot.md).
+- Or in Penguin's settings dialog (the kernel command line field), then
+  save the settings.
+
+Serial console: `ttyS0` is SCC channel A, the modem port (from the
+address map QEMU and Linux use; unverified on hardware), with a Mac 8-pin
+mini-DIN to RS-232/USB serial cable, 8N1. Speed: with a bare
+`console=ttyS0` the kernel prints at 38400 baud (pmac_zilog's default),
+but `/etc/inittab` starts the serial shell at 9600. Write
+`console=ttyS0,9600` instead, so both use 9600. Log the whole boot to a
+file on the other computer: it shows the kernel's messages even when the
+screen stays dark.
+
+Commands (Linux shell, serial console or the text console before macbox):
+
+    nubus-report                    # readable summary
+    nubus-report --full -o /tmp/r   # everything to send back
+    cat /tmp/r                      # print it on the serial console
+
+## 6. What to send back
+
+Per machine:
+
+1. A list of the cards: maker and model as printed on the card or box, ROM
+   chip labels, card length (7 or 12 inch), which slot, which monitor.
+2. The serial log of the whole boot with `nubus.populate_procfs=1`.
+3. The output of `nubus-report --full` (or `/var/log/nubus-report.txt`).
+   It contains `dmesg`, `/proc/nubus`, `/proc/bus/nubus/devices`,
+   `/proc/fb`, the fb0 sysfs attributes, the bound drivers and network
+   interfaces, and a hex dump of every `/proc/bus/nubus/<slot>` resource.
+4. Photos of the screen: the Linux text console and the macbox desktop,
+   at each depth you can set in Monitors (1, 4, 8 bit, Thousands,
+   Millions), noting which depth each photo is.
+5. Anything odd: a hang (where, last line on the serial log), a black
+   screen, colours wrong at a depth the report calls OK.
+
+### The "TrueColor 24"
+
+Not identified yet. If it is a 24-bit NuBus card that keeps its frame
+buffer in normal slot space, it should work as "Generic NuBus" at Millions
+today (unverified). To identify it, the report prints its board name,
+vendor, part number, revision and date from its own ROM, its category /
+type / DrSW / DrHW numbers and its functional resource names, and marks it
+`UNIDENTIFIED` if Linux has no name for its DrHW. Send that block, the
+maker and model printed on the card, and its length. Guesses so far, all
+unverified: a Truevision NuVista/NuVista+, or a RasterOps, SuperMac or
+Radius 24-bit card sold under another name. The DrHW number settles it.

@@ -3,10 +3,12 @@
 without a Mac: an IIcx with an Apple 8*24 (main screen, slot 9), an unknown
 24-bit card (slot A, stands in for the user's "TrueColor 24") and an Apple
 Ethernet NB Twisted-Pair (slot B, no Linux driver); or (--q610) a Quadra 610
-whose main screen is a "Generic NuBus" card in slot E at 8 bpp.
+whose main screen is a "Generic NuBus" card in slot E at 8 bpp. --pt binds
+the slot B card to a passthrough driver ("nubus-pt").
 
-  tools/cards/mock-root.py DIR [--q610]
+  tools/cards/mock-root.py DIR [--q610] [--pt]
   NUBUS_REPORT_ROOT=DIR NUBUS_REPORT_DMESG=DIR/dmesg sh rootfs/usr/bin/nubus-report --full
+  (any BusyBox sh works, e.g. docker run --rm -v $PWD:/src -v DIR:DIR busybox:musl sh ...)
 All names, vendors and part numbers here are invented test data."""
 import os, struct, sys
 
@@ -62,4 +64,7 @@ for s, name, funcs, vend, drv in cards:
         dev += f"{s}\t{c:04x} {ty:04x} {sw:04x} {hw:04x}\tf{s}000000\n"
     os.makedirs(os.path.join(root, f"sys/bus/nubus/devices/slot.{s.upper()}"), exist_ok=True)
 w("/proc/bus/nubus/devices", dev)
+if "--pt" in sys.argv and not q610:
+    os.makedirs(os.path.join(root, "sys/bus/nubus/drivers/nubus-pt"), exist_ok=True)
+    os.symlink("../../drivers/nubus-pt", os.path.join(root, "sys/bus/nubus/devices/slot.B/driver"))
 w("/dmesg", "\n".join("[    1.000000] " + l for l in dm) + "\n")
