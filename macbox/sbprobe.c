@@ -89,7 +89,14 @@ static int probe(int argc, char **argv)
 		strncpy(sa.sun_path, arg, sizeof sa.sun_path - 1);
 		int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 		if (fd < 0) return blocked(what, errno);
-		if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { int e = errno; close(fd); return blocked(what, e); }
+		int r = connect(fd, (struct sockaddr *)&sa, sizeof sa);
+		if (r < 0 && errno == EPROTOTYPE) {	/* a SEQPACKET server (the desktop) */
+			close(fd);
+			fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+			if (fd < 0) return blocked(what, errno);
+			r = connect(fd, (struct sockaddr *)&sa, sizeof sa);
+		}
+		if (r < 0) { int e = errno; close(fd); return blocked(what, e); }
 		/* connected: macbox may still refuse and close at once */
 		char c;
 		struct timeval tv = { 2, 0 };

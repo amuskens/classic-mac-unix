@@ -369,8 +369,14 @@ static int in_mac_box(pid_t pid)
 		return 1;		/* gone or unreadable: do not trust it */
 	ssize_t n = read(fd, buf, sizeof buf - 1);
 	close(fd);
-	if (n <= 0)
+	if (n < 0)
 		return 1;
+	/* Empty: no cgroup v2 hierarchy has been mounted yet (the kernel
+	 * shows the "0::" line only after the first mount), so no Mac's box
+	 * exists; macbox mounts cgroup2 before it makes one. Desk's own
+	 * programs start that early. */
+	if (n == 0)
+		return 0;
 	buf[n] = 0;
 	return strstr(buf, "::/macbox-") != NULL;
 }
