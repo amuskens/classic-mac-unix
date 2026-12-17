@@ -98,6 +98,7 @@ static Win *track_win;
 static int drag_dx, drag_dy, drag_moved;
 static Rect drag_outline;
 static int close_pressed;
+static void clamp_origin(Win *w, int *x, int *y);
 static int ol_drawn;
 static Rect ol_rect;
 static int ol_drawn_any(Rect r);
@@ -504,6 +505,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		if (x < 1) x = 1;
 		if (y < MENUBAR_H + TITLE_H) y = MENUBAR_H + TITLE_H;
 	}
+	clamp_origin(win, &x, &y);
 	win->content = rect_make(x, y, w, h);
 	Win *old = wm_front();
 	memmove(wm_wins + 1, wm_wins, wm_nwins * sizeof wm_wins[0]);
@@ -601,6 +603,7 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 static void clamp_origin(Win *w, int *x, int *y)
 {
 	int width = w->bw + 2;
+	*x &= ~3;	/* contents start on a long-word boundary (fast polling and copying) */
 	if (*y < MENUBAR_H + TITLE_H) *y = MENUBAR_H + TITLE_H;
 	if (*y > wm_screen->h - 8) *y = wm_screen->h - 8;
 	if (*x + width < 40) *x = 40 - width;
@@ -996,6 +999,28 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
  */
 #define POLL_BAND 8
 
+/* Are two rows equal? An inline long-word loop, 16 bytes per step, about
+ * four instructions per long word on m68k. Window contents start on a
+ * multiple of 4 pixels, so the loads are usually aligned (and the 68020+
+ * allows unaligned ones). */
+typedef uint32_t u32_unaligned __attribute__((aligned(1), may_alias));
+static int row_equal(const uint8_t *a, const uint8_t *b, int n)
+{
+	const u32_unaligned *p = (const u32_unaligned *)a, *q = (const u32_unaligned *)b;
+	for (int k = n >> 4; k > 0; k--) {
+		if (*p++ != *q++) return 0;
+		if (*p++ != *q++) return 0;
+		if (*p++ != *q++) return 0;
+		if (*p++ != *q++) return 0;
+	}
+	a = (const uint8_t *)p;
+	b = (const uint8_t *)q;
+	for (n &= 15; n > 0; n--)
+		if (*a++ != *b++)
+			return 0;
+	return 1;
+}
+
 /* compare one row segment of the window with the screen; copy what differs */
 static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 {
@@ -1005,7 +1030,7 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 	uint8_t *dst = s->pix + y * s->stride + x0;
 	int first = -1, last = -1;
 	if (w->lut_identity) {
-		if (!memcmp(src, dst, n))
+		if (row_equal(src, dst, n))
 			return 0;
 		for (first = 0; src[first] == dst[first]; first++)
 			;
@@ -1085,8 +1110,9 @@ static void poll_window(Win *w)
 static int poll_interval(Win *w, uint32_t now)
 {
 	if (w != wm_front())
-		return 500;
-	return (now - w->last_input < 1000) ? 40 : 100;
+		return 500;		/* in the background */
+	uint32_t idle = now - w->last_input;
+	return idle < 1000 ? 40 : idle < 5000 ? 100 : 200;
 }
 
 int wm_timeout(uint32_t now)

@@ -30,18 +30,24 @@ int desk_clock_main(int argc, char **argv)
 		return 1;
 	Surface *s = &w->s;
 	int cx = W / 2, cy = 62, r = 54;
+	/* the face is drawn once and copied each second; only hands and text
+	 * are drawn anew (a full redraw cost ~30 ms a second at 4 MIPS) */
+	static uint8_t face[132 * 150];
+	Surface fs;
+	surface_init(&fs, face, W, H, W);
+	gfx_fill(&fs, rect_make(0, 0, W, H), C_WHITE);
+	gfx_disc(&fs, cx, cy, r, C_GRAY1);
+	gfx_circle(&fs, cx, cy, r, C_BLACK);
+	for (int i = 0; i < 60; i += 5) {
+		int len = (i % 15) ? 5 : 9;
+		gfx_line(&fs, cx + isin60(i) * (r - 2) / 1024, cy - icos60(i) * (r - 2) / 1024,
+			 cx + isin60(i) * (r - 2 - len) / 1024, cy - icos60(i) * (r - 2 - len) / 1024, C_BLACK);
+	}
 	for (;;) {
 		time_t t = time(NULL);
 		struct tm tm;
 		localtime_r(&t, &tm);
-		gfx_fill(s, rect_make(0, 0, W, H), C_WHITE);
-		gfx_disc(s, cx, cy, r, C_GRAY1);
-		gfx_circle(s, cx, cy, r, C_BLACK);
-		for (int i = 0; i < 60; i += 5) {
-			int len = (i % 15) ? 5 : 9;
-			gfx_line(s, cx + isin60(i) * (r - 2) / 1024, cy - icos60(i) * (r - 2) / 1024,
-				 cx + isin60(i) * (r - 2 - len) / 1024, cy - icos60(i) * (r - 2 - len) / 1024, C_BLACK);
-		}
+		gfx_blit(s, 0, 0, face, W, W, H, NULL);
 		int hpos = (tm.tm_hour % 12) * 5 + tm.tm_min / 12;
 		for (int d = -1; d <= 1; d++) {	/* thick hands */
 			gfx_line(s, cx + d, cy, cx + d + isin60(hpos) * (r * 5 / 10) / 1024,
