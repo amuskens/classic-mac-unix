@@ -4,3 +4,10 @@ CONFIG_EXTRA_CFLAGS="-Os"
 # Broken against current kernel headers / not needed
 CONFIG_TC=n
 CONFIG_FEATURE_TC_INGRESS=n
+# --- User accounts (docs/accounts.md) ---
+# Password hashes: SHA-256 crypt ($5$). SHA-512 is much slower on a 68030
+# (64-bit arithmetic in software); DES and MD5 are too weak.
+CONFIG_FEATURE_DEFAULT_PASSWD_ALGO="sha256"
+# BusyBox is not set-user-ID; /usr/bin/passwd (tools/accounts) runs its
+# passwd applet set-user-ID, with BusyBox's built-in rules only
+CONFIG_FEATURE_SUID_CONFIG=n

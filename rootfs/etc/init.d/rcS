@@ -5,15 +5,41 @@ echo "  Apple-Linux (working name) - booted on $(uname -m), kernel $(uname -r)"
 grep -E '^(CPU|MMU|FPU|Model|System Memory)' /proc/hardware 2>/dev/null | sed 's/^/  /'
 echo "  $(free -k | awk '/Mem:/ {printf "RAM: %d KB total, %d KB free", $2, $4}')"
 echo
-# macbox maps Mac OS low memory at address 0.
-# TODO: scope this to macbox processes (kernel personality) instead of system-wide.
-echo 0 > /proc/sys/vm/mmap_min_addr
+# vm.mmap_min_addr stays at the kernel default (4096): ordinary programs
+# cannot map page 0. macbox maps Mac RAM at 0 while it is still root
+# (CAP_SYS_RAWIO) and then drops privileges (docs/accounts.md).
+
+# Disk boot (scripts/make-hda.sh): the kernel command line comes from
+# Penguin's prefs on the Mac boot volume. make-hda.sh keeps a copy on this
+# root (/etc/boot-cmdline, root's). If the two differ, whoever changed the
+# prefs is not trusted: no automatic login, no "rootshell", no macbox until
+# an administrator accepts the new line (docs/accounts.md, "Boot volume").
+if [ -f /etc/boot-cmdline ]; then
+    want=$(tr -s ' \t\n' '   ' < /etc/boot-cmdline | sed 's/^ //; s/ $//')
+    have=$(tr -s ' \t\n' '   ' < /proc/cmdline | sed 's/^ //; s/ $//')
+    if [ "$want" != "$have" ]; then
+        : > /run/cmdline-untrusted
+        for t in /dev/console /dev/tty1; do
+            {
+                echo
+                echo "  *** The kernel command line is not the one this system was set up with."
+                echo "  ***   expected: $want"
+                echo "  ***   got:      $have"
+                echo "  *** Penguin's prefs on the Mac boot volume were changed. Automatic login,"
+                echo "  *** rootshell and the Mac desktop are off for this boot. If the change is"
+                echo "  *** yours, log in and run:  doas boot-cmdline accept   then restart."
+                echo
+            } > "$t" 2>/dev/null
+        done
+    fi
+fi
 
 ifconfig lo 127.0.0.1 up
 echo "  rcS: lo up"
 # Network comes up in the background so a slow or missing DHCP server never
-# holds up the desktop.
-if ifconfig eth0 >/dev/null 2>&1; then
+# holds up the desktop. "nodhcp" on the kernel command line skips it (tests
+# of macbox starting before Linux has a lease, tools/nettest).
+if ifconfig eth0 >/dev/null 2>&1 && ! grep -qw nodhcp /proc/cmdline; then
     (
         ifconfig eth0 up
         if udhcpc -i eth0 -q -n -t 3 -s /etc/udhcpc.script >/dev/null 2>&1; then

@@ -2,6 +2,20 @@
 
 Research round of 2026-12-16 (read-only survey of Linux 6.18.68, Basilisk II, QEMU 11, MAME sources and vintage Mac references). Nothing here is tested on real hardware yet. The review corrections at the end override the plan where they conflict.
 
+## Work item status (2026-12-17)
+
+The work items W0-W10 and P1-P5 are listed in section 7. Done in this round:
+
+| item | status | where |
+|---|---|---|
+| W0 runbook | **Written**; the hardware run itself is the user's | docs/cards-runbook.md: main screen and depth, MODE32 on the IIcx, Q610 7-inch adapter limit (unverified), slot-IRQ/EtherTalk boot hang, serial console speed, what to send back |
+| W1 card report | **Done** (QEMU only) | `rootfs/usr/bin/nubus-report` (BusyBox sh, ~15 KB): per slot the board name, vendor/part/revision/date (with `nubus.populate_procfs=1`), IDs and their names (Linux and NetBSD ID tables), the bound Linux driver and netdev, the status from this matrix, the slot-IRQ warning for cards without a driver, and an `UNIDENTIFIED` block for display cards with an unknown DrHW (the "TrueColor 24" path). `--full` adds dmesg, /proc, sysfs and hex dumps of every `/proc/bus/nubus` resource. `/etc/init.d/S10cards` prints one line per card at boot plus the palette warning; `cardreport` on the command line also writes `/var/log/nubus-report.txt` and `/home/mac/nubus-report.txt`. `tools/cards/mock-root.py` fakes /proc and /sys to test it without a Mac; `tools/cards/mkdeclrom.py` makes synthetic declaration ROMs for QEMU |
+| W2 missing CLUT | **Done** (QEMU only) | `patches/kernel/0040`: macfb reports `FB_VISUAL_STATIC_PSEUDOCOLOR` and fails FBIOPUTCMAP with -EINVAL when it has no CLUT writer at 2/4/8 bpp, and logs `macfb: no palette (CLUT) driver for ... choose Thousands or Millions ...`. macbox (`video_fbdev.cpp`) detects it (or a FBIOPUTCMAP error, or "Generic NuBus" on an old kernel), writes a warning to its log and to the kernel log, keeps running at that depth and drops Mac palette changes (logged once). It does not declare the device fixed-CLUT to QuickDraw (not investigated) |
+| W4 macfb fixes | **Done** (QEMU for the address match and the Toby name check; super slot space by code review only) | `patches/kernel/0041`: the card holding the frame buffer is found by address first (standard slot space or super slot space `0xs0000000-0xsFFFFFFF`, slots 9-E), whatever its sResources say, so onboard DAFB/V8 CLUT registers are never written for a card's frame buffer; logs `macfb: frame buffer is on the card in slot X (name)`. A Toby DrHW with board name "Samsung 768" gets no Toby palette and other non-"Toby frame" names a warning, as in NetBSD `grf_nubus.c` |
+| W3, W5-W10, P1-P5, V1 | not started | |
+
+Test evidence (QEMU 11 q800, kernel 6.18.68 with patches 0001, 0002, 0040, 0041, merged with the round-2 integration branch) is in section 8 at the end.
+
 # NuBus / PDS card support plan for apple-linux (macbox)
 
 Research only: nothing in the repo was changed. Kernel line numbers refer to linux-6.18.68 in the `apple-linux-work` volume.
@@ -74,7 +88,7 @@ Status today means kernel 6.18.68 with this project's config, booted by Penguin.
 | Radius GS/C, DirectColor/GX, PrecisionColor 8 / 24X / 24Xp / 8XJ | NuBus 0x153, 0x27C, 0x291, 0x40A, 0x406, 0x40B | IIcx, Q610 | L (Generic); P | FB ok; no CLUT | Undocumented; passthrough |
 | E-Machines Futura SX (and other E-Machines) | NuBus 0x2AE | IIcx, Q610 | L (Generic); P | FB ok; no CLUT | Undocumented, not in MAME; passthrough |
 | Sigma ColorMax, Micron Xceed, Lapis ProColorServer 8 | NuBus 0x07, 0x146, 0x292 | IIcx, Q610 | L | FB ok; no CLUT | Lapis PC8 in MAME (S); the others are undocumented |
-| "TrueColor 24" (you mentioned it) | **not identified** | ? | L (Generic) at Millions | If it is a 24-bit NuBus card whose framebuffer is in standard slot space, it should work today at Millions as Generic 32 bpp (unverified) | Need the maker and model, then the DrHW from `/proc/bus/nubus/devices` |
+| "TrueColor 24" (you mentioned it) | **not identified** | ? | L (Generic) at Millions | If it is a 24-bit NuBus card whose framebuffer is in standard slot space, it should work today at Millions as Generic 32 bpp (unverified); with patch 0041 also if it is in super slot space | Run `nubus-report` (booted with `nubus.populate_procfs=1`): it prints the card's own name, vendor, part, revision and DrHW and marks it UNIDENTIFIED. Unverified guesses: Truevision NuVista/NuVista+, or a RasterOps/SuperMac/Radius card under another name |
 | Any video card that is **not** the main screen (menu bar) | any | IIcx with 2-3 cards; Q610 card plus DAFB | P (preferred) or V | **Not usable.** Penguin passes only `GetMainDevice()`, Linux has one bootinfo video record and macfb has one `fb_info` (macintosh.h:99-113; macfb.c:134) | Passthrough, or booter tags plus a nubusfb driver plus multi-monitor macbox (L each) |
 | Card whose framebuffer is in super slot space (0xs0000000) | any | ? | L | Risky: macfb does not match it (macfb.c:658-660) and on a Q610 would write the DAFB CLUT | 3-line range fix; which cards are affected is unverified |
 | Changing depth or resolution from macbox | all | all | P (or L per card) | Not possible: macfb has no `check_var`/`set_par` | Choose depth in the real Mac OS Monitors panel before Penguin |
@@ -263,3 +277,83 @@ Quadra 610 ROMs (F1ACAD13, F1A6F343). Missing: `342s0440-b.bin` (1 KB ADB
 microcontroller ROM, needed by both machines) and every card ROM (e.g. the 8•24's
 `3410868.bin`, the CB264's `264-1914.bin`/`264-1915.bin`). They are copyrighted
 and not downloaded here: supply your own dumps.
+
+## 7. Work items
+
+From the research plan (2026-12-16), with the review's reordering. Status
+as of 2026-12-17 is in the table at the top.
+
+| id | priority | what |
+|---|---|---|
+| W0 | P0 | Card inventory from the three machines and the boot runbook (docs/cards-runbook.md). User action, about an hour per machine |
+| W1 | P0 | Card report (`nubus-report`), `nubus.populate_procfs=1` as a boot option |
+| W2 | P0 | Report a missing CLUT honestly: macfb STATIC_PSEUDOCOLOR / -EINVAL plus a macbox warning; Thousands/Millions advice |
+| W3 | P1 | Ethernet small fixes: DHCP on every ethN (not only eth0); `MAC89x0` only if a DaynaPort CS card exists |
+| W4 | P1 | macfb: super slot match, Toby clone name check, match the board by address first |
+| W5 | P1 | Verify DAFB/Toby/JMFB CLUT code at 1/2/4/8 bpp (emulators with user ROMs, then hardware) |
+| W6 | P1 | Mac-side declaration-ROM dump tool (Retro68) for emulator tests with the user's cards |
+| W7 | P2 | Per-card CLUT writers for owned cards MAME documents (CB264, Spectrum/8, TPD, Thunder IV GX, Lapis, Apple Hi-Res, ColorVue 8LC) |
+| W8 | P2 | Driver for the Apple Ethernet NB Twisted-Pair (SONIC, DrHW 0x118), after the slot-IRQ hazard is understood |
+| W9 | P2 | BlueSCSI DaynaPORT bridge (SG_IO to TUN) for the IIcx and LC II |
+| W10 | P2 | Ethernet ID ambiguities (DrSW 1 / DrHW 0x110, GatorCard, Dayna SONIC) from real dumps |
+| P1-P5 | P3-P4 | Passthrough: open test card ROM, kernel slot mapping and SIGBUS, macbox side on the 040, then the 030, then real cards |
+| V1 | P5 | Several Linux fbdevs as several macbox monitors (deferred) |
+
+## 8. Tests of the 2026-12-17 round
+
+Tree: this branch merged with the round-2 integration branch
+(`worktree-wf_1288fd86-654-1`: kernel patches 0001 and 0002, macbox
+robustness, networking), kernel 6.18.68 plus patches 0001, 0002, 0040 and
+0041, QEMU 11.1.2 `q800`, `scripts/qemu-test.py`. Synthetic declaration
+ROMs from `tools/cards/mkdeclrom.py` (made-up IDs and names, no real card
+ROM). `-global nubus-macfb.romfile=ROM` gives QEMU's built-in DAFB (which
+QEMU models as a NuBus device in slot 9, frame buffer at 0xf9000e00) a
+declaration ROM, so Linux sees "a card in slot 9 that holds the frame
+buffer": the only way to put a card frame buffer in front of macfb under
+`qemu -kernel`, since QEMU's bootinfo always points at that address. Logs
+and screenshots: `out/cards-tests/<run>/` in this worktree (not in git).
+
+| run | setup | result |
+|---|---|---|
+| c2 | plain q800, macbox desktop (system753.dsk) | `fb0: DAFB`, no macfb or macbox warning, `nubus-report --boot` prints nothing, desktop up at 300 s (`c2/shot-300s.png`). Non-regression OK |
+| col-plain | plain q800, disk set to 256 colours (`scripts/mac-display-colors.py --colors` on a copy) | DAFB, palette loaded: blue desktop, colour Apple menu (`col-plain/shot-300s.png`) |
+| col-generic | same disk, slot 9 ROM DrHW 0x13B ("Generic NuBus") | `macfb: frame buffer is on the card in slot 9 (...)`, `macfb: no palette (CLUT) driver for Generic NuBus video ...`, fb0 "Generic NuBus"; macbox logs the warning (also in dmesg) and `palette change dropped (256 entries)`; desktop up but in the wrong colours (grey desktop, black window frames: QEMU's DAC was never loaded) (`col-generic/shot-300s.png`). On a real Mac the DAC would hold the palette Mac OS left, not QEMU's |
+| c1 | slot 9 Generic ROM + extra `nubus-macfb` cards in slot D (unknown DrHW 0x7777 with vendor info: the "TrueColor 24" stand-in) and slot E (Ethernet NB TP IDs, 0/0x118), `nubus.populate_procfs=1 cardreport`, desktop | boot lines `cards: slot 9 ... [screen]`, `slot D ...`, `slot E ... [NO LINUX DRIVER]`, the palette warning; `/var/log/nubus-report.txt` and `/home/mac/nubus-report.txt` written; desktop up (`c1/shot-300s.png`). The interactive `nubus-report` in this run printed "No NuBus or PDS cards found": `[ -s ]` on a /proc file (size 0); fixed and re-run in c3 |
+| c3 | slot 9 ROM whose only functional sResource is category 6 (serial), not display/video; slots D and E as c1 | **W4**: macfb finds the board by address and calls it "Generic NuBus" (before 0041 this case fell through to the onboard DAFB code). Full `nubus-report` output: vendor/part/revision/date/serial of slot D, `UNIDENTIFIED` block, slot E "no Linux driver" plus the slot-IRQ warning, sRsrc names; `--full` = 291 lines with 20 hex-dumped resources |
+| c-sam768 | slot 9 ROM DrHW 0x0001 (Toby), board name "Samsung 768 (synthetic)" | `macfb: slot 9: Samsung 768 (synthetic) reuses the Toby DrHW; no palette driver`, fb0 "Generic NuBus", palette warning |
+| c-toby | slot 9 ROM DrHW 0x0001, board name "Toby frame buffer card (synthetic)" | fb0 "Toby", no warning (the Toby CLUT writes land in QEMU's VRAM: no visible check) |
+| final | this branch merged with main at c97de7b (round 2 and the Linux Terminal merged), slot 9 Generic ROM + slot D unknown card, desktop | same kernel lines and macbox warnings as col-generic, `nubus-report` lists both cards with the slot D vendor block and the UNIDENTIFIED note, desktop up at 300 s (`final/shot-300s.png`) |
+| mock | `tools/cards/mock-root.py` (IIcx with 8•24, unknown card and NB TP; Q610 with a Generic card at 8 bpp; `--pt` with a passthrough driver bound) under BusyBox sh in docker | report, `--boot` and `--full` outputs as intended |
+
+Not tested: super slot space (QEMU cannot put the boot frame buffer
+there; code review only), real cards of any kind, the 030 (Snow/MAME), 2/4
+bpp, 16/32 bpp on a card, the macbox behaviour on an unpatched kernel with
+a "Generic NuBus" card (code path present: warning only), anything on the
+LC II, IIcx or Quadra 610.
+
+### MAME check (2026-12-17)
+
+`scripts/run-mame.sh --check` with MAME 0.289 and `images/mame/roms/`
+(`out/cards-tests/mame-check.txt`):
+
+| command | missing |
+|---|---|
+| `maciicx` (default card: 8•24, `nb_mdc824`) | `3410868.bin` (8•24 card ROM), `342s0440-b.bin` (ADB MCU) |
+| `maciicx -nb9 ""` (no video card) | `342s0440-b.bin` |
+| `maciicx -nb9 cb264` | `264-1914.bin`, `264-1915.bin`, `342s0440-b.bin` |
+| `maciicx -nb9 enetnbtp` | `341-1096.bin`, `342s0440-b.bin` |
+| `macqd610` | `342s0440-b.bin` |
+| `macqd610 -nbe enetnbtp` | `341-1096.bin`, `342s0440-b.bin` |
+
+MAME will not start a machine with a required ROM missing, and the 1 KB ADB
+microcontroller ROM `342s0440-b.bin` is required by both machines, so
+**nothing runs in MAME on this host**: no Linux boot, no card test. Once
+that ROM is supplied, `macqd610` has every other file it needs (both
+F1ACAD13 and F1A6F343 are present) and `maciicx` runs with `-nb9 ""` but
+then has no screen; a card needs its own ROM. MAME's `macqd610` offers
+NuBus slots C, D and E (`-nbc/-nbd/-nbe`), which is not the real machine's
+single PDS slot with a one-card adapter. No ROM was downloaded.
+
+`run-mame.sh` reported "All ROMs present" when MAME refused for another
+reason (an unknown system or card name, e.g. a quoting mistake); it now
+says "MAME refused" and exits 2.

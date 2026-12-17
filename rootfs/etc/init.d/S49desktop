@@ -1,0 +1,33 @@
+#!/bin/sh
+# The native desktop (docs/desktop.md): "desktop" on the kernel command line
+# starts it on the frame buffer instead of the full-screen Mac. With "macbox"
+# as well, the console login's macbox-start runs the Mac in a window of the
+# desktop.
+#
+# desk itself runs as root (frame buffer, input devices). The programs it
+# starts run as the session's user, the one /etc/autologin names
+# (docs/accounts.md); without one they would run as root, so the desktop
+# does not start. Its log is in /run (tmpfs): nothing of the desktop keeps a
+# file open on the root filesystem, which /etc/init.d/shutdown remounts
+# read-only.
+grep -qw desktop /proc/cmdline || exit 0
+[ -x /usr/bin/desk ] || { echo "desk: not installed"; exit 0; }
+[ -e /dev/fb0 ] || { echo "desk: no frame buffer"; exit 0; }
+user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
+uid=$(awk -F: -v u="$user" '$1 == u { print $3 }' /etc/passwd)
+if [ -z "$user" ] || [ -z "$uid" ] || [ "$uid" = 0 ] || [ -e /run/cmdline-untrusted ]; then
+    echo "desk: no session user (/etc/autologin), or an untrusted command line; not starting"
+    exit 0
+fi
+mkdir -p -m 0755 /run/desk
+(
+    cd /
+    HOME=/root /usr/bin/desk -v -u "$user" -s /etc/desk/session > /run/desk/desk.log 2>&1 < /dev/null
+    rc=$?
+    /usr/bin/desk -R          # console back to text mode, whatever happened
+    echo "desk exited with status $rc (log: /run/desk/desk.log)" > /dev/console
+) &
+# Wait (up to 10 s) for the socket so that the console login's Mac finds it at once.
+i=0
+while [ ! -S /run/desk/socket ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+echo "  desk: desktop started for $user (log: /run/desk/desk.log)"

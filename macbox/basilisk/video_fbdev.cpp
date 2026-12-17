@@ -10,7 +10,9 @@
 
 #include "sysdeps.h"
 
+#include <errno.h>
 #include <signal.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <linux/fb.h>
@@ -61,9 +63,51 @@ public:
 	virtual void set_gamma(uint8 *gamma, int num) {}
 };
 
+/*
+ *  Frame buffers without a Linux palette (CLUT) driver (docs/cards.md W2).
+ *  macfb (patches/kernel/0040) reports them as STATIC_PSEUDOCOLOR and fails
+ *  FBIOPUTCMAP; older kernels said PSEUDOCOLOR and dropped the colours
+ *  silently ("Generic NuBus" cards). Either way the screen keeps the palette
+ *  the real Mac OS loaded before Penguin ran, and nothing macbox does can
+ *  change it. macbox keeps running at that depth: Mac OS's standard 256
+ *  colours are probably what the card already holds if the Mac was in
+ *  256 colours (not Grays) when Penguin started (unverified); palette
+ *  changes from Mac programs are dropped. The fix is Thousands or Millions.
+ */
+static bool fb_no_clut = false;
+static unsigned long fb_palette_drops = 0;
+
+static void warn_no_clut(const char *why)
+{
+	char msg[512];
+	snprintf(msg, sizeof msg,
+	         "macbox: WARNING: %s (\"%.16s\", %d bpp) %s: Mac colours will be wrong "
+	         "and Mac palette changes are dropped. Set the card to Thousands or "
+	         "Millions in the Monitors control panel before booting Linux "
+	         "(docs/cards-runbook.md).\n",
+	         PrefsFindString("fbdevicefile") ? PrefsFindString("fbdevicefile") : "/dev/fb0",
+	         fb_fix.id, fb_var.bits_per_pixel, why);
+	fputs(msg, stderr);
+	// Also into the kernel log, so dmesg and the console show it
+	int k = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+	if (k >= 0) {
+		char kmsg[520];
+		int n = snprintf(kmsg, sizeof kmsg, "<4>%s", msg);
+		if (write(k, kmsg, n) < 0) {}
+		close(k);
+	}
+}
+
 void fbdev_monitor_desc::set_palette(uint8 *pal, int num)
 {
-	if (fb_fix.visual != FB_VISUAL_PSEUDOCOLOR || num <= 0)
+	if (num <= 0)
+		return;
+	if (fb_no_clut) {
+		if (fb_palette_drops++ == 0)
+			fprintf(stderr, "macbox: palette change dropped (%d entries): the frame buffer has no palette driver\n", num);
+		return;
+	}
+	if (fb_fix.visual != FB_VISUAL_PSEUDOCOLOR)
 		return;
 	uint16 r[256], g[256], b[256];
 	if (num > 256) num = 256;
@@ -79,7 +123,22 @@ void fbdev_monitor_desc::set_palette(uint8 *pal, int num)
 	cmap.green = g;
 	cmap.blue = b;
 	cmap.transp = NULL;
-	ioctl(fb_fd, FBIOPUTCMAP, &cmap);
+	if (fb_fd < 0)		// no frame buffer (headless): nothing to load
+		return;
+	if (ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0) {
+		// EINVAL is macfb's "no palette driver" (patch 0040). Anything
+		// else (EFAULT, ENOMEM in fb_set_user_cmap) may be transient:
+		// log it once and keep trying with the next palette.
+		static bool other_logged = false;
+		if (errno == EINVAL) {
+			fb_no_clut = true;
+			warn_no_clut("refused the palette (FBIOPUTCMAP)");
+		} else if (!other_logged) {
+			other_logged = true;
+			fprintf(stderr, "macbox: FBIOPUTCMAP failed (%s); will retry on the next palette change\n",
+			        strerror(errno));
+		}
+	}
 }
 
 static video_depth depth_from_bpp(int bpp)
@@ -159,7 +218,11 @@ static void *input_func(void *arg)
 		pfds[i].events = POLLIN;
 	}
 	int dx = 0, dy = 0;
+	extern void macbox_tick_watchdog(void);	// main_macbox.cpp
 	while (!input_thread_cancel) {
+		// Also the tick thread's watchdog: this thread wakes at least
+		// every 100 ms, independently of the tick thread's sleep.
+		macbox_tick_watchdog();
 		if (poll(pfds.data(), pfds.size(), 100) <= 0)
 			continue;
 		for (size_t i = 0; i < pfds.size(); i++) {
@@ -196,8 +259,18 @@ static void *input_func(void *arg)
  *  Init/exit
  */
 
+// desktop (docs/desktop.md): MACBOX_DESKTOP=<socket> shows the Mac in a
+// window of the native desktop instead of on /dev/fb0 (video_desk.cpp)
+extern bool DeskVideoInit(bool classic);
+extern void DeskVideoExit(void);
+static bool desk_mode;
+
 bool VideoInit(bool classic)
 {
+	if (getenv("MACBOX_DESKTOP") && *getenv("MACBOX_DESKTOP")) {
+		desk_mode = true;
+		return DeskVideoInit(classic);
+	}
 	memset(adb_from_evdev, 0xff, sizeof adb_from_evdev);
 	for (size_t i = 0; i < sizeof evdev_to_adb / sizeof evdev_to_adb[0]; i++)
 		adb_from_evdev[evdev_to_adb[i].linux_code] = evdev_to_adb[i].adb;
@@ -228,8 +301,13 @@ bool VideoInit(bool classic)
 	mode.user_data = 0;
 	vector<video_mode> modes;
 	modes.push_back(mode);
-	printf("macbox: screen %dx%d, %d bpp, %d bytes/row, at 0x%08x\n",
-	       mode.x, mode.y, bpp, mode.bytes_per_row, (unsigned)Host2MacAddr(screen));
+	printf("macbox: screen %dx%d, %d bpp, %d bytes/row, at 0x%08x (%.16s)\n",
+	       mode.x, mode.y, bpp, mode.bytes_per_row, (unsigned)Host2MacAddr(screen), fb_fix.id);
+	if (fb_fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR) {
+		fb_no_clut = true;
+		warn_no_clut("has no Linux palette driver");
+	} else if (fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && strncmp(fb_fix.id, "Generic NuBus", 13) == 0)
+		warn_no_clut("probably has no Linux palette driver (kernel without patch 0040)");
 
 	fbdev_monitor_desc *monitor = new fbdev_monitor_desc(modes, mode.depth, mode.resolution_id);
 	monitor->set_mac_frame_base(Host2MacAddr(screen));
@@ -240,12 +318,20 @@ bool VideoInit(bool classic)
 
 	open_input_devices();
 	ADBSetRelMouseMode(true);
-	input_thread_active = pthread_create(&input_thread, NULL, input_func, NULL) == 0;
+	pthread_attr_t attr;		// small stack (see the tick thread)
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 128 * 1024);
+	input_thread_active = pthread_create(&input_thread, &attr, input_func, NULL) == 0;
+	pthread_attr_destroy(&attr);
 	return true;
 }
 
 void VideoExit(void)
 {
+	if (desk_mode) {	// desktop window (video_desk.cpp)
+		DeskVideoExit();
+		return;
+	}
 	if (input_thread_active) {
 		input_thread_cancel = true;
 		pthread_join(input_thread, NULL);
@@ -262,6 +348,6 @@ void VideoExit(void)
 	fb_fd = -1;
 }
 
-void VideoQuitFullScreen(void) { console_graphics(false); }
+void VideoQuitFullScreen(void) { if (!desk_mode) console_graphics(false); }
 void VideoInterrupt(void) {}
 void VideoRefresh(void) {}

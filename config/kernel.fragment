@@ -25,7 +25,8 @@ CONFIG_PRINTK_TIME=y
 CONFIG_LOG_BUF_SHIFT=14
 CONFIG_PROC_HARDWARE=y
 CONFIG_BUG=y
-CONFIG_KALLSYMS=y
+# No symbol table in the image (~250 KB): symbolise oopses with System.map
+CONFIG_KALLSYMS=n
 CONFIG_FUTEX=y
 # glibc on m68k still uses the 32-bit-time futex/clock syscalls; allnoconfig
 # turns these off (futex then returns ENOSYS and every contended mutex aborts)
@@ -104,6 +105,9 @@ CONFIG_MISC_FILESYSTEMS=y
 CONFIG_HFS_FS=y
 CONFIG_HFSPLUS_FS=y
 CONFIG_EXT2_FS=y
+# /init runs "e2fsck -p" on the root while it is mounted read-only; without
+# this the kernel refuses to open a mounted block device for writing (EBUSY)
+CONFIG_BLK_DEV_WRITE_MOUNTED=y
 CONFIG_BLK_DEV_LOOP=y
 
 # --- Network: onboard SONIC/MACE, NuBus 8390 cards ---
@@ -123,6 +127,21 @@ CONFIG_NET_VENDOR_8390=y
 CONFIG_MAC8390=y
 CONFIG_TUN=y
 CONFIG_ATALK=y
+
+# --- macbox: A-line/SR fast path (patches/kernel/, docs/kernel-personality.md) ---
+CONFIG_M68K_MACOS_PERSONALITY=y
+
+# --- Memory cuts for 10 MB machines (LC II: 68030, no FPU, 10 MB) ---
+# Smaller kernel hash tables and allocator; see docs/disk-boot.md for numbers.
+CONFIG_BASE_SMALL=y
+CONFIG_SLUB_TINY=y
+# TCP source-port perturbation table: the default order 16 is 65536 entries,
+# 256 KB of RAM at boot. Order 10 (1024 entries, 4 KB) keeps most of the
+# protection upstream added for CVE-2022-32296 (tracking a client by the
+# source ports it picks): with 2^order slots an observer needs on the order
+# of 2^order connections to map them, and a 10 MB Mac makes few. Below 10
+# the table is small enough to map quickly; don't go lower.
+CONFIG_INET_TABLE_PERTURB_ORDER=10
 
 # --- NuBus card passthrough to one macbox (patches/kernel/0050-0052,
 # docs/nubus-passthrough.md). Inert unless nubus_pt=<slots> is on the

@@ -1,0 +1,92 @@
+#!/bin/sh
+# macbox-start [USER]: run USER's Mac desktop (macbox) on the console, as
+# root, in the foreground; docs/accounts.md. /etc/profile runs it through
+# doas at a login on tty1. macbox becomes USER once it has the devices.
+# The native desktop's session user (desk, running as root, makes
+# /run/desk/socket theirs; nobody else can create files in root's /run/desk)
+desk_user=
+grep -qw desktop /proc/cmdline && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
+    [ "$(stat -c %U /run/desk)" = root ] && desk_user=$(stat -c %U /run/desk/socket)
+# At a console login only with "macbox" on the kernel command line; from the
+# desktop's menu (desk-macos) also without it
+grep -qw macbox /proc/cmdline || [ -n "$desk_user" ] || exit 0
+[ -x /usr/bin/macbox ] || { echo "macbox: not installed"; exit 0; }
+[ -f /etc/macbox/ROM ] || { echo "macbox: no ROM in /etc/macbox/ROM"; exit 0; }
+[ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }
+[ "$(id -u)" = 0 ] || { echo "macbox-start: run it with doas" >&2; exit 1; }
+user=${1:-$DOAS_USER}
+# Without USER: only for whoever logged in on the console, from there, or
+# for the native desktop's session user (above)
+[ -n "$1" ] || { [ "$(tty)" = /dev/tty1 ] && [ "$(stat -c %U /dev/tty1)" = "$user" ]; } ||
+    { [ -n "$desk_user" ] && [ "$desk_user" = "$user" ]; } ||
+    { echo "macbox-start: only from a login on the console (tty1) or the desktop" >&2; exit 1; }
+home=$(awk -F: -v u="$user" '$1 == u && $3 != 0 { print $6 }' /etc/passwd)
+[ -n "$home" ] || { echo "macbox-start: no user '$user' (not root)" >&2; exit 1; }
+pidof macbox > /dev/null && { echo "macbox-start: a Mac is running" >&2; exit 1; }
+[ -e /run/cmdline-untrusted ] &&
+    { echo "macbox-start: the kernel command line was changed (see the boot messages); not starting the Mac" >&2; exit 1; }
+# MACBOX_* from the kernel command line (login and doas clear the environment)
+for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
+# macbox usually dies with the machine instead of shutting the Mac down. Mac OS
+# 7.5 (General Controls) keeps an invisible "Shutdown Check" file in the
+# startup volume's root while it runs and deletes it on a proper Shut Down; if
+# the file is there at startup it shows "This computer may not have been shut
+# down properly". Delete it before macbox starts. Linux mounts an uncleanly
+# unmounted HFS volume read-only, so mark the volume clean for the delete and
+# dirty again afterwards: Mac OS then still sees the unclean shutdown and checks
+# the volume (MountCheck) as it mounts it.
+# Add "shutdownwarn" to the kernel command line to skip all of this.
+DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
+# Never give the user's Mac the volume the real Mac boots from: Mac code that
+# can write it controls the next boot (Penguin's prefs hold the kernel
+# command line; Startup Items and INITs run with the whole machine).
+# make-hda.sh names it in /etc/macbox/bootvol.
+bootvol=$(cat /etc/macbox/bootvol 2>/dev/null)
+if [ -n "$bootvol" ] && [ -n "$DISK" ] &&
+   [ "$(readlink -f "$DISK")" = "$(readlink -f "$bootvol")" ]; then
+    echo "macbox-start: $DISK is the Mac boot volume; refusing to give it to the Mac (docs/accounts.md)" >&2
+    exit 1
+fi
+if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
+    /usr/bin/hfsclean "$DISK" > /dev/null
+    was_dirty=$?
+    mkdir -p /tmp/macdisk
+    if mount -t hfs "$DISK" /tmp/macdisk 2>/dev/null; then
+        [ -e "/tmp/macdisk/Shutdown Check" ] && rm -f "/tmp/macdisk/Shutdown Check" &&
+            echo "macbox: removed Shutdown Check from $DISK"
+        umount /tmp/macdisk
+    fi
+    if [ $was_dirty = 10 ]; then
+        /usr/bin/hfsclean -d "$DISK" > /dev/null
+        echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
+    fi
+fi
+# "desktop": the Mac runs in a window of the native desktop (S49desktop,
+# docs/desktop.md), if the desktop is running; otherwise full screen.
+if grep -qw desktop /proc/cmdline; then
+    if [ -S /run/desk/socket ]; then
+        export MACBOX_DESKTOP=/run/desk/socket
+    else
+        echo "macbox: the desktop is not running; the Mac gets the whole screen"
+    fi
+fi
+# "nomacpers" on the kernel command line forces the old SIGILL trap path
+# (same as MACBOX_PERSONALITY=0; see docs/kernel-personality.md).
+grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
+# Small machines (LC II, 10 MB): every thread reserves RLIMIT_STACK (8 MB) of
+# address space, which a 10 MB machine refuses ("tick thread: Cannot allocate
+# memory"), and the Mac RAM from the prefs must fit: use at most half of
+# Linux's RAM, but no less than 4 MB (System 7.5's minimum).
+ulimit -s 512
+mem=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)
+ram=$(awk '$1 == "ramsize" { print ($2 > 1000 ? int($2 / 1048576) : $2); exit }' /etc/macbox/prefs)
+ramarg=
+if [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
+    ram=$((mem / 2)); [ "$ram" -lt 4 ] && ram=4
+    ramarg="--ramsize $ram"
+    echo "macbox: ${mem} MB RAM, Mac gets $ram MB"
+fi
+# The "Unix" volume is the user's home ("extfs ~"); macbox makes ~/.macbox
+cd "$home" 2>/dev/null || cd /
+nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" $ramarg > /var/log/macbox.log 2>&1
+echo "macbox exited with status $? (log: /var/log/macbox.log)"

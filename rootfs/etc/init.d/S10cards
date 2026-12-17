@@ -1,0 +1,30 @@
+#!/bin/sh
+# NuBus/PDS cards at boot (docs/cards-runbook.md): one line per card, and a
+# warning when the screen has no Linux palette driver (wrong colours at
+# 2/4/8 bpp; choose Thousands or Millions in Mac OS before booting Linux).
+# "cardreport" on the kernel command line also writes the full report to
+# /var/log/nubus-report.txt and a copy into the console user's home (the
+# Mac's "Unix" volume in macbox), so it can be read or copied from the Mac.
+[ -x /usr/bin/nubus-report ] || exit 0
+/usr/bin/nubus-report --boot
+# The macfb/NuBus kernel lines, for nubus-report runs after they have left
+# the (small) kernel log buffer
+dmesg 2>/dev/null | grep -E 'macfb|nubus|NuBus|Slot [0-9A-F]' > /var/log/nubus-boot.dmesg 2>/dev/null
+if grep -qw cardreport /proc/cmdline; then
+    /usr/bin/nubus-report --full -o /var/log/nubus-report.txt &&
+        echo "  cards: full report in /var/log/nubus-report.txt"
+    # The home belongs to the user, who could have left a symlink or hard
+    # link named nubus-report.txt pointing at a system file. Remove the name
+    # first (rm does not follow links) and create a new file; nothing of the
+    # user's runs yet (rcS is before any login), so nothing can race this.
+    user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
+    home=$(awk -F: -v u="${user:-mac}" '$1 == u && $3 >= 500 { print $6 }' /etc/passwd)
+    if [ -f /var/log/nubus-report.txt ] && [ -n "$home" ] && [ -d "$home" ] && [ ! -L "$home" ]; then
+        f=$home/nubus-report.txt
+        if rm -f "$f" && ( set -C; umask 077; cat /var/log/nubus-report.txt > "$f" ) 2>/dev/null &&
+           chown "$(stat -c %u:%g "$home")" "$f"; then
+            echo "  cards: and in $f (Unix volume in macbox)"
+        fi
+    fi
+fi
+exit 0

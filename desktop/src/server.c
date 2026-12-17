@@ -1,0 +1,1028 @@
+/*
+ * server.c - the desktop server: frame buffer, evdev input, the client
+ * socket, session programs, and the server's own windows (About, notes).
+ *
+ *   desk [-v] [-u USER] [-s SESSIONFILE] [-S SOCKET] [-f /dev/fb0]
+ *   desk -R          put the console back into text mode (after a crash)
+ *
+ * The server runs as root (it owns the frame buffer and the input devices).
+ * With -u, USER is the session's user (docs/accounts.md): the socket belongs
+ * to USER, USER's programs may connect, and the programs the desktop starts
+ * (session file, menus) run as USER, not as root.
+ *
+ * See docs/desktop.md.
+ */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <linux/kd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <grp.h>
+#include <sys/types.h>
+
+#include "wm.h"
+
+#define MAX_CLIENTS 16
+#define MAX_INPUTS 8
+#define MAX_CLIENT_WINDOWS 8
+#define MAX_WIN_PIXELS (1024 * 768)
+
+typedef struct Client {
+	int fd;
+	pid_t pid;
+	uid_t uid;
+	char name[32];
+	int nwins;
+	uint32_t dropped;	/* events the client did not read in time */
+} Client;
+
+static Client *clients[MAX_CLIENTS];
+static int listen_fd = -1;
+static int input_fds[MAX_INPUTS], ninputs;
+static int fb_fd = -1, tty_fd = -1;
+static struct fb_var_screeninfo fb_var;
+static struct fb_fix_screeninfo fb_fix;
+static uint8_t *fb_map, *shadow;
+static size_t fb_map_len;
+static int fb_bpp;
+static Surface screen;
+static int verbose;
+static const char *sock_path = DESK_SOCKET_DEFAULT;
+static volatile sig_atomic_t quit_flag, dump_flag, child_flag;
+static Win *about_win;
+static uint32_t about_next;
+static int mods;
+static uint8_t lum[256];
+/* -u USER: the session's user (0 = none: clients run as the server does) */
+static uid_t sess_uid;
+static gid_t sess_gid;
+static char sess_name[33], sess_home[256];
+
+static void logf_(const char *fmt, ...)
+{
+	va_list ap;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	fprintf(stderr, "desk %5ld.%03ld: ", (long)ts.tv_sec, ts.tv_nsec / 1000000);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+}
+#define LOG(...) logf_(__VA_ARGS__)
+#define VLOG(...) do { if (verbose) logf_(__VA_ARGS__); } while (0)
+
+static uint32_t now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000u + ts.tv_nsec / 1000000;
+}
+
+uint32_t plat_now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000u + ts.tv_nsec / 1000;
+}
+
+/* ------------------------------------------------------- frame buffer */
+
+static void console_graphics(int on)
+{
+	if (tty_fd < 0)
+		tty_fd = open("/dev/tty0", O_RDWR | O_CLOEXEC);
+	if (tty_fd >= 0)
+		ioctl(tty_fd, KDSETMODE, on ? KD_GRAPHICS : KD_TEXT);
+}
+
+static void set_palette(void)
+{
+	uint16_t r[256], g[256], b[256];
+	for (int i = 0; i < 256; i++) {
+		r[i] = desk_palette[i][0] * 0x0101;
+		g[i] = desk_palette[i][1] * 0x0101;
+		b[i] = desk_palette[i][2] * 0x0101;
+		lum[i] = (desk_palette[i][0] * 77 + desk_palette[i][1] * 150 + desk_palette[i][2] * 29) >> 8;
+	}
+	struct fb_cmap cmap = { 0, 256, r, g, b, NULL };
+	if (fb_fd >= 0 && fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0)
+		LOG("FBIOPUTCMAP: %s", strerror(errno));
+}
+
+static int fb_init(const char *dev)
+{
+	fb_fd = open(dev, O_RDWR | O_CLOEXEC);
+	if (fb_fd < 0) {
+		LOG("cannot open %s: %s", dev, strerror(errno));
+		return -1;
+	}
+	if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0 || ioctl(fb_fd, FBIOGET_FSCREENINFO, &fb_fix) < 0) {
+		LOG("fb ioctl: %s", strerror(errno));
+		return -1;
+	}
+	fb_bpp = fb_var.bits_per_pixel;
+	if (fb_bpp != 8 && fb_bpp != 1) {
+		LOG("%d bits per pixel: only 8 (and 1) are supported", fb_bpp);
+		return -1;
+	}
+	/* smem_start may not be page aligned (DAFB): map from the page start */
+	fb_map_len = ((fb_fix.smem_start & 4095) + fb_fix.smem_len + 4095) & ~4095UL;
+	fb_map = mmap(NULL, fb_map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
+	if (fb_map == MAP_FAILED) {
+		LOG("fb mmap: %s", strerror(errno));
+		return -1;
+	}
+	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+	if (fb_bpp == 8) {
+		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
+	} else {
+		/* 1-bit screen (compact Macs): draw 8-bit into a shadow, dither on present */
+		shadow = calloc(fb_var.xres, fb_var.yres);
+		if (!shadow)
+			return -1;
+		surface_init(&screen, shadow, fb_var.xres, fb_var.yres, fb_var.xres);
+	}
+	LOG("screen %dx%d, %d bpp, %d bytes/row", fb_var.xres, fb_var.yres, fb_bpp, fb_fix.line_length);
+	return 0;
+}
+
+void plat_present(Rect r)
+{
+	static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+	if (!shadow || rect_empty(r))
+		return;
+	r = rect_isect(r, rect_make(0, 0, screen.w, screen.h));
+	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+	int ink = fb_fix.visual == FB_VISUAL_MONO10 ? 0 : 1;	/* bit value of black */
+	int x0 = r.x0 & ~7, x1 = (r.x1 + 7) & ~7;
+	if (x1 > screen.w) x1 = screen.w;
+	for (int y = r.y0; y < r.y1; y++) {
+		const uint8_t *s = shadow + y * screen.w;
+		uint8_t *d = pix + y * fb_fix.line_length;
+		for (int x = x0; x < x1; x += 8) {
+			uint8_t byte = 0;
+			for (int b = 0; b < 8 && x + b < screen.w; b++) {
+				int black = lum[s[x + b]] * 16 / 256 <= bayer[y & 3][(x + b) & 3];
+				if (black == ink) byte |= 0x80 >> b;
+			}
+			d[x >> 3] = byte;
+		}
+	}
+}
+
+/* --------------------------------------------------------------- input */
+
+static int test_bit(const unsigned long *bits, int bit)
+{
+	return (bits[bit / (8 * sizeof(long))] >> (bit % (8 * sizeof(long)))) & 1;
+}
+
+static void input_init(void)
+{
+	DIR *d = opendir("/dev/input");
+	struct dirent *de;
+	if (!d)
+		return;
+	while ((de = readdir(d)) && ninputs < MAX_INPUTS) {
+		if (strncmp(de->d_name, "event", 5))
+			continue;
+		char path[64], name[64] = "?";
+		snprintf(path, sizeof path, "/dev/input/%.40s", de->d_name);
+		int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		unsigned long ev[(EV_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = { 0 };
+		ioctl(fd, EVIOCGBIT(0, sizeof ev), ev);
+		if (!test_bit(ev, EV_KEY) && !test_bit(ev, EV_REL)) {
+			close(fd);
+			continue;
+		}
+		ioctl(fd, EVIOCGNAME(sizeof name), name);
+		if (ioctl(fd, EVIOCGRAB, 1) < 0)
+			LOG("warning: cannot grab %s", path);
+		LOG("input %s (%s)", path, name);
+		input_fds[ninputs++] = fd;
+	}
+	closedir(d);
+}
+
+/* US layout, enough for text clients; raw (Mac) windows use the codes */
+static int key_char(int code, int shift)
+{
+	static const char *lower = "\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+	static const char *upper = "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+	if (code < 0 || code > KEY_SPACE)
+		return 0;
+	return (unsigned char)(shift ? upper : lower)[code];
+}
+
+static void handle_input(int fd)
+{
+	static int dx, dy;
+	struct input_event ev[32];
+	ssize_t n = read(fd, ev, sizeof ev);
+	if (n <= 0)
+		return;
+	uint32_t now = now_ms();
+	for (int i = 0; i < (int)(n / sizeof ev[0]); i++) {
+		struct input_event *e = &ev[i];
+		if (e->type == EV_REL) {
+			if (e->code == REL_X) dx += e->value;
+			else if (e->code == REL_Y) dy += e->value;
+		} else if (e->type == EV_SYN) {
+			if (dx || dy)
+				wm_mouse_rel(dx, dy, now);
+			dx = dy = 0;
+		} else if (e->type == EV_KEY) {
+			if (e->code == BTN_LEFT || e->code == BTN_RIGHT || e->code == BTN_MIDDLE) {
+				if (dx || dy) {
+					wm_mouse_rel(dx, dy, now);
+					dx = dy = 0;
+				}
+				int b = e->code == BTN_LEFT ? 0 : e->code == BTN_RIGHT ? 1 : 2;
+				VLOG("button %d %s at %d,%d", b, e->value ? "down" : "up", wm_ptr_x, wm_ptr_y);
+				wm_button(b, e->value, now);
+				continue;
+			}
+			int bit = 0;
+			switch (e->code) {
+			case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT: bit = DESK_MOD_SHIFT; break;
+			case KEY_LEFTCTRL: case KEY_RIGHTCTRL: bit = DESK_MOD_CTRL; break;
+			case KEY_LEFTALT: case KEY_RIGHTALT: bit = DESK_MOD_ALT; break;
+			case KEY_LEFTMETA: case KEY_RIGHTMETA: bit = DESK_MOD_META; break;
+			}
+			if (bit) {
+				if (e->value) mods |= bit; else mods &= ~bit;
+			}
+			int ch = e->value ? key_char(e->code, mods & DESK_MOD_SHIFT) : 0;
+			wm_key(e->code, e->value, ch, mods, now);
+		}
+	}
+}
+
+/* ------------------------------------------------------------- clients */
+
+static int send_msg(Client *c, void *msg, int len, int fd)
+{
+	struct iovec iov = { msg, len };
+	struct msghdr mh = { 0 };
+	char cbuf[CMSG_SPACE(sizeof(int))];
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	if (fd >= 0) {
+		memset(cbuf, 0, sizeof cbuf);
+		mh.msg_control = cbuf;
+		mh.msg_controllen = sizeof cbuf;
+		struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+		cm->cmsg_level = SOL_SOCKET;
+		cm->cmsg_type = SCM_RIGHTS;
+		cm->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+	}
+	if (sendmsg(c->fd, &mh, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
+		if (errno == EAGAIN)
+			c->dropped++;
+		return -1;
+	}
+	return 0;
+}
+
+static void send_error(Client *c, int code, const char *msg)
+{
+	struct desk_error e;
+	memset(&e, 0, sizeof e);
+	e.h.type = DESK_ERROR;
+	e.h.len = sizeof e;
+	e.code = code;
+	snprintf(e.msg, sizeof e.msg, "%s", msg);
+	send_msg(c, &e, sizeof e, -1);
+}
+
+void plat_event(Win *w, struct desk_event *ev)
+{
+	if (!w->cl) {
+		/* the server's own windows: only the close box matters */
+		if (ev->kind == DESK_EV_CLOSE) {
+			if (w == about_win)
+				about_win = NULL;
+			wm_free_server_window(w);
+		}
+		return;
+	}
+	ev->h.type = DESK_EVENT;
+	ev->h.len = sizeof *ev;
+	ev->h.win = w->id;
+	send_msg(w->cl, ev, sizeof *ev, -1);
+}
+
+static void destroy_client_window(Win *w)
+{
+	if (w->polls)
+		LOG("window \"%s\" closed: %u polls, %u us average, %u rows copied", w->title, w->polls,
+		    w->poll_us / w->polls, w->poll_rows);
+	uint8_t *buf = w->buf;
+	size_t size = w->buf_size;
+	if (w->cl)
+		w->cl->nwins--;
+	wm_destroy(w);
+	if (buf)
+		munmap(buf, size);
+}
+
+static void client_gone(int slot)
+{
+	Client *c = clients[slot];
+	VLOG("client %s (pid %d) gone, %u events dropped", c->name, c->pid, c->dropped);
+	for (int i = wm_nwins - 1; i >= 0; i--)
+		if (wm_wins[i]->cl == c)
+			destroy_client_window(wm_wins[i]);
+	close(c->fd);
+	free(c);
+	clients[slot] = NULL;
+}
+
+static void accept_client(void)
+{
+	int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+	if (fd < 0)
+		return;
+	struct ucred cr;
+	socklen_t len = sizeof cr;
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) < 0 ||
+	    (cr.uid != 0 && cr.uid != getuid() && !(sess_uid && cr.uid == sess_uid))) {
+		LOG("refused a client (uid %d)", (int)cr.uid);
+		close(fd);
+		return;
+	}
+	int slot;
+	for (slot = 0; slot < MAX_CLIENTS && clients[slot]; slot++)
+		;
+	if (slot == MAX_CLIENTS) {
+		LOG("too many clients");
+		close(fd);
+		return;
+	}
+	Client *c = calloc(1, sizeof *c);
+	if (!c) {
+		close(fd);
+		return;
+	}
+	c->fd = fd;
+	c->pid = cr.pid;
+	c->uid = cr.uid;
+	strcpy(c->name, "?");
+	clients[slot] = c;
+	/* bigger send buffer: a burst of pointer events must not be dropped */
+	int sz = 32 * 1024;
+	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+}
+
+static Win *client_win(Client *c, uint32_t id)
+{
+	Win *w = wm_find(id);
+	return (w && w->cl == c) ? w : NULL;
+}
+
+static void new_window(Client *c, struct desk_new_window *m)
+{
+	int w = m->w, h = m->h_;
+	if (w < 16 || h < 16 || w > screen.w || h > screen.h || w * h > MAX_WIN_PIXELS) {
+		send_error(c, EINVAL, "bad window size");
+		return;
+	}
+	if (c->nwins >= MAX_CLIENT_WINDOWS) {
+		send_error(c, ENOSPC, "too many windows");
+		return;
+	}
+	int stride = (w + 3) & ~3;
+	/* a few spare rows: a Mac's ROM writes just past the last row while it
+	 * sets up the screen (Basilisk also allocates its frame buffers with
+	 * two extra rows) */
+	size_t size = ((size_t)stride * (h + 8) + 4095) & ~4095UL;
+	int fd = memfd_create("desk-window", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0 || ftruncate(fd, size) < 0 ||
+	    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+		send_error(c, errno, "memfd");
+		if (fd >= 0) close(fd);
+		return;
+	}
+	uint8_t *buf = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+	if (buf == MAP_FAILED) {
+		send_error(c, errno, "mmap");
+		close(fd);
+		return;
+	}
+	m->title[DESK_TITLE_LEN - 1] = 0;
+	int flags = m->flags & (DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE);
+	Win *win = wm_create(w, h, m->x, m->y, m->title, flags, buf, stride, c, WK_CLIENT);
+	if (!win) {
+		send_error(c, ENOSPC, "too many windows");
+		munmap(buf, size);
+		close(fd);
+		return;
+	}
+	win->buf_size = size;
+	c->nwins++;
+	struct desk_window r;
+	memset(&r, 0, sizeof r);
+	r.h.type = DESK_WINDOW;
+	r.h.len = sizeof r;
+	r.h.win = win->id;
+	r.w = w;
+	r.h_ = h;
+	r.stride = stride;
+	r.size = size;
+	send_msg(c, &r, sizeof r, fd);
+	close(fd);
+	VLOG("client %s: window %d \"%s\" %dx%d at %d,%d flags %x", c->name, win->id, win->title,
+	     w, h, win->content.x0, win->content.y0, flags);
+}
+
+static void client_message(int slot)
+{
+	Client *c = clients[slot];
+	union {
+		struct desk_hdr h;
+		struct desk_hello hello;
+		struct desk_new_window nw;
+		struct desk_damage dmg;
+		struct desk_title title;
+		struct desk_palette pal;
+		char raw[DESK_MAX_MSG];
+	} m;
+	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
+	if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+		client_gone(slot);
+		return;
+	}
+	if (n < (ssize_t)sizeof m.h || m.h.len != n)
+		return;
+	Win *w;
+	switch (m.h.type) {
+	case DESK_HELLO:
+		if (n < (ssize_t)sizeof m.hello)
+			break;
+		m.hello.name[sizeof m.hello.name - 1] = 0;
+		snprintf(c->name, sizeof c->name, "%s", m.hello.name);
+		{
+			struct desk_welcome r;
+			memset(&r, 0, sizeof r);
+			r.h.type = DESK_WELCOME;
+			r.h.len = sizeof r;
+			r.version = DESK_PROTO_VERSION;
+			r.screen_w = screen.w;
+			r.screen_h = screen.h;
+			r.depth = fb_bpp;
+			r.menubar_h = MENUBAR_H;
+			send_msg(c, &r, sizeof r, -1);
+		}
+		VLOG("client %s (pid %d) connected", c->name, c->pid);
+		break;
+	case DESK_NEW_WINDOW:
+		if (n >= (ssize_t)sizeof m.nw)
+			new_window(c, &m.nw);
+		break;
+	case DESK_DAMAGE:
+		if (n >= (ssize_t)sizeof m.dmg && (w = client_win(c, m.h.win)))
+			wm_damage(w, rect_make(m.dmg.x, m.dmg.y, m.dmg.w, m.dmg.h_));
+		break;
+	case DESK_TITLE:
+		if (n >= (ssize_t)sizeof m.title && (w = client_win(c, m.h.win))) {
+			m.title.title[DESK_TITLE_LEN - 1] = 0;
+			wm_set_title(w, m.title.title);
+		}
+		break;
+	case DESK_DESTROY:
+		if ((w = client_win(c, m.h.win)))
+			destroy_client_window(w);
+		break;
+	case DESK_PALETTE:
+		if (n >= (ssize_t)(sizeof m.pal - sizeof m.pal.rgb) && (w = client_win(c, m.h.win)) &&
+		    m.pal.count <= 256 && n >= (ssize_t)(sizeof m.pal - sizeof m.pal.rgb + 3 * m.pal.count))
+			wm_set_palette(w, m.pal.first, m.pal.count, m.pal.rgb);
+		break;
+	case DESK_SELECT:
+		if ((w = client_win(c, m.h.win)))
+			wm_select(w);
+		break;
+	}
+}
+
+static int listen_init(void)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	char dir[sizeof sa.sun_path];
+	snprintf(dir, sizeof dir, "%s", sock_path);
+	char *slash = strrchr(dir, '/');
+	if (slash && slash != dir) {
+		*slash = 0;
+		/* root's directory; only the socket in it belongs to the session's
+		 * user (connecting needs write permission on the socket) */
+		mkdir(dir, 0755);
+		struct stat st;
+		if (lstat(dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+			LOG("socket directory %s is not ours", dir);
+			return -1;
+		}
+		chmod(dir, sess_uid ? 0755 : 0700);
+	}
+	snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
+	unlink(sock_path);
+	listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	mode_t old = umask(077);
+	int r = listen_fd < 0 ? -1 : bind(listen_fd, (struct sockaddr *)&sa, sizeof sa);
+	umask(old);
+	if (r < 0 || listen(listen_fd, 8) < 0) {
+		LOG("socket %s: %s", sock_path, strerror(errno));
+		return -1;
+	}
+	chmod(sock_path, 0600);
+	if (sess_uid && lchown(sock_path, sess_uid, sess_gid) < 0) {
+		LOG("socket %s: chown: %s", sock_path, strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+/* /etc/passwd lookup without NSS (a static glibc binary cannot load it) */
+static int lookup_user(const char *name)
+{
+	FILE *f = fopen("/etc/passwd", "re");
+	char line[512];
+	int found = 0;
+	if (!f)
+		return 0;
+	while (!found && fgets(line, sizeof line, f)) {
+		char *fld[7], *p = line, *end;
+		int n;
+		line[strcspn(line, "\n")] = 0;
+		for (n = 0; n < 7 && p; n++) {
+			fld[n] = p;
+			p = strchr(p, ':');
+			if (p) *p++ = 0;
+		}
+		if (n != 7 || strcmp(fld[0], name))
+			continue;
+		unsigned long uid = strtoul(fld[2], &end, 10);
+		if (!*fld[2] || *end) break;
+		unsigned long gid = strtoul(fld[3], &end, 10);
+		if (!*fld[3] || *end) break;
+		sess_uid = uid;
+		sess_gid = gid;
+		snprintf(sess_name, sizeof sess_name, "%s", fld[0]);
+		snprintf(sess_home, sizeof sess_home, "%s", fld[5]);
+		found = 1;
+	}
+	fclose(f);
+	return found;
+}
+
+/* The session user's groups from /etc/group (no NSS in a static binary) */
+static int user_groups(gid_t *g, int max)
+{
+	int n = 0;
+	g[n++] = sess_gid;
+	FILE *f = fopen("/etc/group", "re");
+	char line[512];
+	if (!f)
+		return n;
+	while (n < max && fgets(line, sizeof line, f)) {
+		char *fld[4], *p = line, *end;
+		int k;
+		line[strcspn(line, "\n")] = 0;
+		for (k = 0; k < 4 && p; k++) {
+			fld[k] = p;
+			p = strchr(p, ':');
+			if (p) *p++ = 0;
+		}
+		if (k != 4)
+			continue;
+		unsigned long gid = strtoul(fld[2], &end, 10);
+		if (!*fld[2] || *end || gid == sess_gid)
+			continue;
+		for (char *m = strtok(fld[3], ","); m; m = strtok(NULL, ","))
+			if (!strcmp(m, sess_name)) {
+				g[n++] = gid;
+				break;
+			}
+	}
+	fclose(f);
+	return n;
+}
+
+/* -------------------------------------------------------- session, menus */
+
+static pid_t spawn(const char *cmd)
+{
+	pid_t pid = fork();
+	if (pid == 0) {
+		setsid();
+		setenv("DESK_SOCKET", sock_path, 1);
+		sigset_t none;
+		sigemptyset(&none);
+		sigprocmask(SIG_SETMASK, &none, NULL);
+		/* No log or console file for the programs: an inherited fd on
+		 * the root filesystem would keep a disk root from being remounted
+		 * read-only at shutdown */
+		int nul = open("/dev/null", O_RDWR);
+		if (nul >= 0) {
+			dup2(nul, 0);
+			dup2(nul, 1);
+			dup2(nul, 2);
+			if (nul > 2)
+				close(nul);
+		}
+		if (sess_uid) {
+			/* the session's user, for good (docs/accounts.md) */
+			gid_t groups[16];
+			int ng = user_groups(groups, 16);
+			if (setgroups(ng, groups) < 0 || setresgid(sess_gid, sess_gid, sess_gid) < 0 ||
+			    setresuid(sess_uid, sess_uid, sess_uid) < 0 || getuid() != sess_uid)
+				_exit(126);
+			setenv("HOME", sess_home, 1);
+			setenv("USER", sess_name, 1);
+			setenv("LOGNAME", sess_name, 1);
+			setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
+			if (chdir(sess_home) < 0 && chdir("/") < 0)
+				_exit(126);
+		}
+		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+		_exit(127);
+	}
+	VLOG("started \"%s\" (pid %d)", cmd, (int)pid);
+	return pid;
+}
+
+static void run_session(const char *path)
+{
+	FILE *f = fopen(path, "re");
+	char line[256];
+	if (!f)
+		return;
+	while (fgets(line, sizeof line, f)) {
+		line[strcspn(line, "\n")] = 0;
+		char *p = line;
+		while (*p == ' ' || *p == '\t') p++;
+		if (*p && *p != '#')
+			spawn(p);
+	}
+	fclose(f);
+}
+
+static Client *find_client(const char *name)
+{
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i] && !strcmp(clients[i]->name, name))
+			return clients[i];
+	return NULL;
+}
+
+static long rss_kb(pid_t pid)
+{
+	char path[64], line[128];
+	long kb = -1;
+	snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
+	FILE *f = fopen(path, "re");
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof line, f))
+		if (!strncmp(line, "VmRSS:", 6)) {
+			kb = strtol(line + 6, NULL, 10);
+			break;
+		}
+	fclose(f);
+	return kb;
+}
+
+static long meminfo_kb(const char *key)
+{
+	char line[128];
+	long kb = -1;
+	size_t n = strlen(key);
+	FILE *f = fopen("/proc/meminfo", "re");
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof line, f))
+		if (!strncmp(line, key, n) && line[n] == ':') {
+			kb = strtol(line + n + 1, NULL, 10);
+			break;
+		}
+	fclose(f);
+	return kb;
+}
+
+static void cpu_name(char *out, size_t len)
+{
+	char line[128];
+	snprintf(out, len, "m68k");
+	FILE *f = fopen("/proc/cpuinfo", "re");
+	if (!f)
+		return;
+	while (fgets(line, sizeof line, f))
+		if (!strncmp(line, "CPU:", 4)) {
+			char *p = line + 4;
+			while (*p == ' ' || *p == '\t') p++;
+			p[strcspn(p, "\n")] = 0;
+			snprintf(out, len, "%.40s", p);
+			break;
+		}
+	fclose(f);
+}
+
+#define ABOUT_W 380
+#define ABOUT_H 200
+
+static void about_draw(void)
+{
+	Surface s;
+	surface_init(&s, about_win->buf, ABOUT_W, ABOUT_H, ABOUT_W);
+	gfx_fill(&s, rect_make(0, 0, ABOUT_W, ABOUT_H), C_WHITE);
+	struct utsname u;
+	uname(&u);
+	char cpu[48], line[96];
+	cpu_name(cpu, sizeof cpu);
+	long total = meminfo_kb("MemTotal"), avail = meminfo_kb("MemAvailable");
+	gfx_text(&s, 12, 20, "apple-linux", C_BLACK, 1);
+	snprintf(line, sizeof line, "Linux %.32s, %.40s", u.release, cpu);
+	gfx_text(&s, 12, 36, line, C_BLACK, 0);
+	snprintf(line, sizeof line, "Built-in Memory: %ld K", total);
+	gfx_text(&s, 200, 20, line, C_BLACK, 0);
+	snprintf(line, sizeof line, "Available: %ld K", avail);
+	gfx_text(&s, 200, 36, line, C_BLACK, 0);
+	gfx_hline(&s, 8, ABOUT_W - 8, 46, C_GRAY3);
+	/* one row per program, as "About This Macintosh" lists applications */
+	struct { char name[32]; long kb; } rows[MAX_CLIENTS + 2];
+	int n = 0;
+	snprintf(rows[n].name, sizeof rows[n].name, "Desktop");
+	rows[n++].kb = rss_kb(getpid());
+	for (int i = 0; i < MAX_CLIENTS && n < MAX_CLIENTS + 1; i++)
+		if (clients[i]) {
+			snprintf(rows[n].name, sizeof rows[n].name, "%s", clients[i]->name);
+			rows[n++].kb = rss_kb(clients[i]->pid);
+		}
+	int y = 62;
+	for (int i = 0; i < n && y < ABOUT_H - 8; i++, y += 16) {
+		gfx_text(&s, 12, y, rows[i].name, C_BLACK, 0);
+		snprintf(line, sizeof line, "%ld K", rows[i].kb);
+		gfx_text(&s, 150 - gfx_text_width(line, 0), y, line, C_BLACK, 0);
+		Rect bar = { 162, y - 9, ABOUT_W - 12, y + 1 };
+		gfx_frame(&s, bar, C_BLACK);
+		int fill = total > 0 && rows[i].kb > 0 ? (int)((long long)(bar.x1 - bar.x0 - 2) * rows[i].kb / total) : 0;
+		if (fill < 1 && rows[i].kb > 0) fill = 1;
+		gfx_fill(&s, (Rect){ bar.x0 + 1, bar.y0 + 1, bar.x0 + 1 + fill, bar.y1 - 1 }, C_BAR);
+	}
+	/* polling cost of Mac windows, the main CPU cost of the desktop */
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if (!(w->flags & DESK_WF_POLL) || !w->polls || y >= ABOUT_H - 4)
+			continue;
+		snprintf(line, sizeof line, "%s window: %u polls, %u us avg", w->title, w->polls, w->poll_us / w->polls);
+		gfx_text(&s, 12, y + 4, line, C_GRAY5, 0);
+		y += 14;
+	}
+	wm_damage(about_win, rect_make(0, 0, ABOUT_W, ABOUT_H));
+}
+
+static void about_open(void)
+{
+	if (about_win) {
+		wm_select(about_win);
+		return;
+	}
+	uint8_t *buf = calloc(ABOUT_W, ABOUT_H);
+	if (!buf)
+		return;
+	about_win = wm_create(ABOUT_W, ABOUT_H, (screen.w - ABOUT_W) / 2, MENUBAR_H + TITLE_H + 40,
+			      "About This Computer", 0, buf, ABOUT_W, NULL, WK_ABOUT);
+	if (!about_win) {
+		free(buf);
+		return;
+	}
+	about_draw();
+	about_next = now_ms() + 2000;
+}
+
+static void power(int cmd)
+{
+	if (find_client("Mac OS")) {
+		wm_note("Mac OS Is Running",
+			"Mac OS is still running in its window. Choose Shut Down from its Special "
+			"menu first, so that its disk is closed cleanly, then try again.", 300, 80, -1, -1);
+		return;
+	}
+	LOG("%s", cmd == CMD_SHUTDOWN ? "shutting down" : "restarting");
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->cl) {
+			struct desk_event ev;
+			memset(&ev, 0, sizeof ev);
+			ev.kind = DESK_EV_CLOSE;
+			plat_event(wm_wins[i], &ev);
+		}
+	console_graphics(0);
+	sync();
+	execl("/bin/sh", "sh", "-c", cmd == CMD_SHUTDOWN ? "poweroff" : "reboot", (char *)NULL);
+}
+
+void plat_command(int cmd)
+{
+	VLOG("menu command %d", cmd);
+	switch (cmd) {
+	case CMD_ABOUT:
+		about_open();
+		break;
+	case CMD_TERMINAL:
+		wm_note("Terminal",
+			"The Linux Terminal is not part of this prototype yet. It will be a desktop "
+			"client with a VT100 emulator on a pseudo-terminal. Until then use the serial "
+			"console, or the Linux Terminal inside Mac OS.", 320, 96, -1, -1);
+		break;
+	case CMD_CLOCK:
+		spawn("deskclock");
+		break;
+	case CMD_README:
+		spawn("desktext -t 'Read Me' /usr/share/desk/readme.txt");
+		break;
+	case CMD_MACOS: {
+		Client *c = find_client("Mac OS");
+		if (c) {
+			for (int i = 0; i < wm_nwins; i++)
+				if (wm_wins[i]->cl == c) {
+					wm_select(wm_wins[i]);
+					break;
+				}
+		} else if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
+			wm_note("Mac OS", "Mac OS cannot start: macbox or the Mac ROM "
+				"(/etc/macbox/ROM) is missing.", 280, 60, -1, -1);
+		} else
+			spawn("desk-macos");
+		break;
+	}
+	case CMD_RESTART:
+	case CMD_SHUTDOWN:
+		power(cmd);
+		break;
+	}
+}
+
+static void dump_stats(void)
+{
+	LOG("stats: %d windows, pointer %d,%d, rss %ld K", wm_nwins, wm_ptr_x, wm_ptr_y, rss_kb(getpid()));
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		LOG("  window %d \"%s\" at %d,%d %dx%d%s%s polls %u avg %u us rows %u", w->id, w->title,
+		    w->content.x0, w->content.y0, w->bw, w->bh, i == 0 ? " front" : "",
+		    (w->flags & DESK_WF_POLL) ? " poll" : "", w->polls, w->polls ? w->poll_us / w->polls : 0,
+		    w->poll_rows);
+	}
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i])
+			LOG("  client %s pid %d rss %ld K dropped %u", clients[i]->name, clients[i]->pid,
+			    rss_kb(clients[i]->pid), clients[i]->dropped);
+}
+
+/* ---------------------------------------------------------------- main */
+
+/* A crash must not leave the console in graphics mode with a frozen
+ * picture (keys would then go to tty1 unseen) */
+static void on_fatal(int sig)
+{
+	if (tty_fd >= 0)
+		ioctl(tty_fd, KDSETMODE, KD_TEXT);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+static void on_signal(int sig)
+{
+	if (sig == SIGUSR1) dump_flag = 1;
+	else if (sig == SIGCHLD) child_flag = 1;
+	else quit_flag = 1;
+}
+
+int desk_server_main(int argc, char **argv)
+{
+	const char *fbdev = "/dev/fb0", *session = NULL;
+	int opt;
+	while ((opt = getopt(argc, argv, "vRu:s:S:f:")) != -1)
+		switch (opt) {
+		case 'R':
+			console_graphics(0);
+			return 0;
+		case 'u':
+			if (!lookup_user(optarg) || sess_uid == 0) {
+				fprintf(stderr, "desk: -u %s: no such user (or root)\n", optarg);
+				return 2;
+			}
+			break;
+		case 'v': verbose = 1; break;
+		case 's': session = optarg; break;
+		case 'S': sock_path = optarg; break;
+		case 'f': fbdev = optarg; break;
+		default:
+			fprintf(stderr, "usage: desk [-v] [-u user] [-s session] [-S socket] [-f fbdev] | desk -R\n");
+			return 2;
+		}
+	setvbuf(stderr, NULL, _IOLBF, 0);
+	palette_init();
+	if (fb_init(fbdev) < 0)
+		return 1;
+	if (listen_init() < 0)
+		return 1;
+	struct sigaction sa = { 0 };
+	sa.sa_handler = on_signal;
+	sa.sa_flags = SA_NOCLDSTOP;
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL);
+	sigaction(SIGUSR1, &sa, NULL);
+	sigaction(SIGCHLD, &sa, NULL);
+	signal(SIGPIPE, SIG_IGN);
+	console_graphics(1);
+	struct sigaction fa = { 0 };
+	fa.sa_handler = on_fatal;
+	sigaction(SIGSEGV, &fa, NULL);
+	sigaction(SIGBUS, &fa, NULL);
+	sigaction(SIGILL, &fa, NULL);
+	sigaction(SIGFPE, &fa, NULL);
+	sigaction(SIGABRT, &fa, NULL);
+	set_palette();
+	input_init();
+	wm_init(&screen);
+	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
+	if (session)
+		run_session(session);
+
+	while (!quit_flag) {
+		struct pollfd pf[1 + MAX_INPUTS + MAX_CLIENTS];
+		int slot_of[MAX_CLIENTS], n = 0;
+		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
+		for (int i = 0; i < ninputs; i++)
+			pf[n++] = (struct pollfd){ input_fds[i], POLLIN, 0 };
+		int first_client = n;
+		for (int i = 0; i < MAX_CLIENTS; i++)
+			if (clients[i]) {
+				slot_of[n - first_client] = i;
+				pf[n++] = (struct pollfd){ clients[i]->fd, POLLIN, 0 };
+			}
+		uint32_t now = now_ms();
+		int timeout = wm_timeout(now);
+		if (about_win) {
+			int t = (int)(about_next - now);
+			if (t < 0) t = 0;
+			if (timeout < 0 || t < timeout) timeout = t;
+		}
+		int r = poll(pf, n, timeout);
+		if (child_flag) {
+			child_flag = 0;
+			while (waitpid(-1, NULL, WNOHANG) > 0)
+				;
+		}
+		if (dump_flag) {
+			dump_flag = 0;
+			dump_stats();
+		}
+		if (r > 0) {
+			if (pf[0].revents & POLLIN)
+				accept_client();
+			for (int i = 1; i < first_client; i++)
+				if (pf[i].revents & POLLIN)
+					handle_input(pf[i].fd);
+			for (int i = first_client; i < n; i++)
+				if (pf[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+					int slot = slot_of[i - first_client];
+					if (clients[slot])
+						client_message(slot);
+				}
+		}
+		now = now_ms();
+		wm_tick(now);
+		if (about_win && (int)(now - about_next) >= 0) {
+			about_draw();
+			about_next = now + 2000;
+		}
+	}
+	LOG("quitting");
+	for (int i = 0; i < ninputs; i++)
+		ioctl(input_fds[i], EVIOCGRAB, 0);
+	console_graphics(0);
+	unlink(sock_path);
+	return 0;
+}

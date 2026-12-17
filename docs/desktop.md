@@ -1,0 +1,420 @@
+# The native desktop: design and first prototype
+
+A small, System 7-inspired desktop that Linux draws itself on the frame
+buffer. It has three jobs:
+
+1. a home for Linux programs with a Toolbox-like look (menus, windows,
+   About This Computer, a terminal later);
+2. the compositor for several macbox instances: each Mac becomes a window;
+3. the session: one desktop per logged-in user, as Mac OS X's WindowServer
+   and loginwindow do.
+
+Today the default boot still runs one Mac full screen (`macbox` on the kernel
+command line, the console login). The desktop starts only with `desktop` on the
+command line. With `desktop macbox` the Mac runs in a window of the desktop.
+
+Code: `desktop/` (C, one static m68k binary), `macbox/basilisk/video_desk.cpp`
+(the Mac-in-a-window backend), `rootfs/etc/init.d/S49desktop`,
+`rootfs/etc/desk/session`, `rootfs/usr/bin/desk-macos`, `rootfs/usr/bin/deskstat`.
+
+## 1. Constraints
+
+The design is set by the smallest machine, the **LC II**: a 68030 at 16 MHz,
+no FPU, 10 MB of RAM, V8 video with 256 KB of VRAM (512x384 at 8 bits, or
+640x480 at 4 bits; 640x480x8 needs the 512 KB VRAM SIMM). The IIcx (NuBus
+video card) and the Quadra 610 (DAFB, 640x480 or 832x624 at 8 bits) have
+more room. The consequences:
+
+* **No back buffer.** A full 8-bit 640x480 back buffer is 300 KB, 3% of the
+  LC II's RAM, and copying it costs about as much as drawing. The desktop
+  draws straight into the frame buffer, each pixel once (section 3).
+* **8-bit indexed colour only**, one hardware palette (CLUT) for everything,
+  plus a 1-bit fallback for compact Macs. No true-colour paths, no alpha.
+* **No floating point.** Everything is integer: clock hands use a 60-entry
+  sine table.
+* **Idle costs nothing.** A blocked `poll()` and no timers unless a window
+  needs them. The 60 Hz world belongs to the Macs.
+* **One copy of the program text.** The server and all clients are one
+  static binary (busybox style), so the text pages are shared.
+
+## 2. Architecture: server, library or hybrid
+
+Three shapes were considered:
+
+| | display server (X11, Wayland) | library (SVGAlib, DirectFB, classic Mac OS) | **hybrid (chosen)** |
+|---|---|---|---|
+| who touches the frame buffer | the server only | every program | the server only |
+| who draws window contents | server (X11) or client (Wayland) | the program | the client, into its own buffer |
+| a crashing program | loses its windows | can take the screen and input down | loses its windows |
+| memory protection between programs | yes | no | yes |
+| cost per program | a connection + a buffer | none | a connection + a buffer |
+| menus, window frames, cursor | server or window manager | the library in each program | the server |
+
+The library model is what the Toolbox was: every application links QuickDraw
+and the Window Manager and draws to the screen itself. It is the cheapest, but
+it is exactly what this project is moving away from: one bad program can
+scribble over everything. A full X11-style server that renders on behalf of
+clients needs a large drawing protocol and a lot of server code.
+
+The hybrid keeps the Toolbox's split of work but puts a process boundary in
+the right place:
+
+* **The server (`desk`)** owns the frame buffer, the palette, the keyboard and
+  mouse (evdev, grabbed). It draws the desktop pattern, the menu bar, menus,
+  window frames and the cursor: the jobs of the Menu Manager and the Window
+  Manager. It composites client windows from their buffers.
+* **Clients** draw their window contents into a shared-memory buffer with a
+  small drawing library (`gfx.c`, QuickDraw's job) and tell the server which
+  rectangle changed. They get input events for their windows.
+* **A Mac is a client** whose "drawing library" is QuickDraw itself, running
+  inside macbox, drawing into the same kind of buffer.
+
+This is close to how Mac OS X split the work (WindowServer composites, each
+application draws into its own backing store), scaled down to a 16 MHz
+machine.
+
+## 3. Painting
+
+The screen is painted in layers: the open menu, the menu bar, the windows
+front to back, then the desktop pattern. To repaint a damaged rectangle the
+server walks the layers front to back with a rectangle list: each layer draws
+only into what is still uncovered and then subtracts itself (`paint()` in
+`wm.c`). That is the classic Window Manager's visible-region scheme. Every
+pixel is written once, nothing flickers, and no back buffer is needed. A
+fall-back (painting back to front) exists for pathological fragmentation (more
+than 256 rectangles), which has not occurred.
+
+* **Damage.** A client sends `DESK_DAMAGE` with a rectangle in its window;
+  the server repaints that rectangle of the screen, which copies only the
+  visible parts of the window.
+* **Moving windows** works as in System 7: a dotted outline follows the
+  pointer, and the window moves when the button is released (one repaint of
+  the old and new rectangles). Live dragging would repaint the window and what
+  it uncovers 20-60 times a second, which a 68030 cannot do at 640x480. The
+  outline saves the pixels under it and is taken off and put back by any
+  repaint underneath it.
+* **Menus** are a layer like windows: opening one paints its box; closing it
+  repaints what was under it from the windows' buffers. No "save bits behind".
+* **The cursor** is a 12x16 software sprite with a saved background. Every
+  drawing operation that overlaps it takes it off first and puts it back after
+  (`screen_begin`/`screen_end`).
+* **Palette.** One 256-entry palette for the whole screen, loaded once with
+  `FBIOPUTCMAP`. It is the usual algorithmic layout (6x6x6 colour cube from
+  white, ten-step red, green, blue and gray ramps, black last), which is also
+  what classic Mac OS uses by default. Client buffers hold indices into it.
+
+## 4. Protocol
+
+`desktop/src/deskproto.h`. An `AF_UNIX` `SOCK_SEQPACKET` socket
+(`/run/desk/socket`; `DESK_SOCKET` overrides): one message per packet, fixed
+C structs, no parsing. The pixels never travel through the socket.
+
+| client to server | | server to client | |
+|---|---|---|---|
+| `HELLO` name | | `WELCOME` screen size, depth, menu bar height | |
+| `NEW_WINDOW` size, position, flags, title | | `WINDOW` id, stride, size **+ memfd** | or `ERROR` |
+| `DAMAGE` window, rectangle | | `EVENT` mouse down/up/move, key, activate, deactivate, close | |
+| `TITLE`, `DESTROY`, `SELECT` | | | |
+| `PALETTE` window, first, count, RGB | | | |
+
+* **Buffers.** The server creates each window's buffer with
+  `memfd_create(MFD_ALLOW_SEALING)`, sizes it, seals it against shrinking and
+  growing, maps it read-only for itself and passes the descriptor with
+  `SCM_RIGHTS`. The seal matters: a client that could shrink its buffer would
+  make the server die of SIGBUS while compositing. Clients map it read/write
+  and draw. A client can only reach its own buffers.
+* **Window flags.** `DESK_WF_POLL`: the server looks for changes itself (a Mac
+  never says where it drew). `DESK_WF_RAW`: input as raw evdev key codes and an
+  absolute pointer position while the window is active, and no desktop cursor
+  over it (the Mac draws its own). `DESK_WF_NOCLOSE`: no close box.
+* **Input routing.** Keys go to the front window. A click in a background
+  window only brings it forward (System 7's first click). A click in the front
+  window's content goes to its client, with moves until the button is
+  released. When a window loses the front, the server sends key-up and
+  button-up for whatever it had sent down, so no key sticks in a Mac.
+* **Close box** sends `EVENT CLOSE`; the client decides (a document could
+  ask to save). The server's own windows (About, notes) close directly.
+* **Slow clients.** Events are sent non-blocking; if a client's socket buffer
+  is full the event is dropped and counted (`deskstat -u` shows it), so a hung
+  client never blocks the desktop.
+
+## 5. A Mac in a window
+
+`MACBOX_DESKTOP=/run/desk/socket` in macbox's environment selects
+`video_desk.cpp` instead of the fbdev backend (a 10-line hook in
+`video_fbdev.cpp`). macbox connects, asks for a `DESK_WF_POLL | DESK_WF_RAW |
+DESK_WF_NOCLOSE` window and maps the memfd it gets. Basilisk's video driver
+gets one 8-bit mode whose frame buffer is that buffer, exactly as it gets
+`/dev/fb0` in full-screen mode: QuickDraw draws straight into it and macbox
+does no per-frame work at all.
+
+**Finding what changed.** A Mac does not report damage. The server compares
+the visible part of the Mac's buffer with what is on the screen and copies
+the spans that differ; the screen itself is the previous frame, so this needs
+no shadow copy. Comparing every row costs about as much as copying the
+window, so each poll compares one row in every band of 8 (a different row
+each time, so every row is looked at within 8 polls) with a long-word loop;
+where a sample row differs, that band and its two neighbours are compared in
+full and copied. Anything 8 or more rows tall (a line of text, the cursor, a
+menu, a window) appears completely in the next poll; thinner changes within
+8 polls. Polls run 25 times a second for one second after input to the Mac
+(so the pointer and menus feel direct), 10 times a second for the next four
+seconds, then 5 times a second; twice a second for a Mac in the background;
+never for parts covered by other windows or while a window is being dragged.
+Section 7 has the measured cost. Cheaper
+ways, for later:
+
+* write-protect the buffer in macbox and catch the first write to each page
+  (Basilisk's "VOSF"); costs a fault per page per frame and fights with the
+  bus-error decoding in macbox's SIGSEGV handler;
+* read the PMMU's modified bits: the 68030 and 68040 set them in hardware.
+  A small kernel interface (soft-dirty for m68k, or an `madvise`-style
+  "collect and clear dirty bits for this range") would give exact damage at
+  page granularity for free. This is the preferred long-term route.
+
+**Screen size.** A Mac's screen size is fixed when it boots (Basilisk offers
+the modes, the Mac chooses at startup and in the Monitors control panel). The
+window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,
+else the `screen win/W/H` pref, else 512x384, at most what fits under the menu
+bar. Later: offer several sizes as Basilisk modes, so a switch in Monitors
+resizes the window; and a "zoom" that hands the whole screen to one Mac (the
+current full-screen mode) and back.
+
+**Palette.** When the Mac sets its colour table (Basilisk's `set_palette`),
+macbox sends it as `DESK_PALETTE`. The server builds a 256-byte lookup table
+(nearest desktop colour) and translates while copying. With the Mac's default
+table the lookup table is the identity and the copy is a plain `memcpy`.
+Programs that animate the palette (games, some screen savers) would lose that
+effect; the alternative, kept for later, is the X11 approach: when the Mac
+window is in front, load its palette into the hardware CLUT and let the rest
+of the desktop be shown in the Mac's colours (the "palette flash" of
+PseudoColor visuals).
+
+**Input.** Key codes go to macbox as evdev codes and are mapped to ADB with
+the same table as in full-screen mode (`keymap_adb.h`). The pointer is
+absolute: macbox switches Basilisk to absolute mouse mode and the Mac's own
+cursor sits exactly under the desktop's pointer. Over the Mac's content the
+desktop hides its cursor, since the Mac draws one.
+
+**The Mac's menu bar** stays inside its window. Merging Mac menus into the
+desktop's menu bar, as Classic did on Mac OS X ("rootless"), needs patches
+inside Mac OS (Menu Manager, Window Manager) and is out of scope here.
+
+**Closing.** The Mac window has no close box: closing it would have to shut
+Mac OS down cleanly first. Shut Down and Restart in the desktop refuse while a
+Mac is running and say so.
+
+## 6. The 1-bit fallback
+
+Compact Macs (SE/30: 512x342, 1 bit) get the same desktop: the server draws
+8-bit into a shadow buffer (175 KB at 512x342) and converts each repainted
+rectangle with a 4x4 ordered dither on the palette's luminance
+(`plat_present()` in `server.c`). Black stays black and white stays white, so
+menus and frames are crisp. Written, not yet tested on a 1-bit frame buffer
+(QEMU's q800 has none; Snow's SE/30 does).
+
+## 7. Measurements
+
+All on QEMU's q800 (68040, 800x600x8), measured with `deskstat` (RSS split
+from `/proc/PID/status`, CPU from `/proc/PID/stat`, ticks of 10 ms) and the
+server's own polling counters (`deskstat -u`). QEMU without `-icount` runs
+far faster than any real 68k Mac, so CPU figures that matter for the LC II
+come from `-icount shift=8`: every guest instruction takes 256 ns, 3.9
+million instructions per second, roughly a 16 MHz 68030 (it does not model
+memory wait states; the LC II's 16-bit RAM bus makes memory-bound loops
+slower still). Logs and screenshots: section 13.
+
+**Program size.** `desk` is one static binary of 637 KB text (glibc static;
+the desktop's own code is 33 KB: window manager 13 KB, server 10 KB,
+graphics 5 KB, clients 3 KB, protocol 2 KB). Its text is shared by every
+desktop process.
+
+**Memory (resident, KB).** With the root on the initramfs, program text
+counts as shared memory (SHMEM), not as file pages.
+
+| process | RSS | private (anon) | shared (text + window buffers) |
+|---|---|---|---|
+| `desk`, 3 windows incl. a 512x384 Mac | 908 | 64 | 844 |
+| `desk`, 2 windows, no Mac | 680-716 | 64 | 616-652 |
+| `deskclock` | 632-652 | 44-64 | 588 |
+| `desktext` (Read Me) | 680 | 48 | 632 |
+| `macbox`, Mac OS 7.5.3 with 32 MB, in a window | 4572 | 3352 | 1220 |
+
+So the desktop's real cost is the shared text (about 600 KB, once) plus
+64 KB for the server, 45-65 KB per client and the window buffers
+(stride x (height + 8): clock 21 KB, Read Me 66 KB, a 512x384 Mac 200 KB,
+shared between the Mac and the server, not copied). With the clock and
+Read Me open, `free` reported 5.7-5.9 MB used of 28.9 MB on a 32 MB q800
+(kernel data and the initramfs included).
+
+**CPU, desktop idle** (clock with a second hand, Read Me): at full QEMU speed
+the server used 0 ticks and the clock 1 tick in 59 s. At 3.9 MIPS the clock
+costs about 2% (one redraw of hands and text and one damage message a
+second; the face is drawn once and copied).
+
+**CPU, Mac OS in a window** (full QEMU speed, Finder idle, the Mac in front):
+in 60 s the server used 2 ticks (0.03%) and macbox 100 ticks (1.7%; the
+Mac's own idle cost). Polling the 512x384 Mac averaged 513 us over 1526
+polls, boot-time redraws included.
+
+**Polling cost at 3.9 MIPS** (`deskbench`: a 512x384 polled window, 20 s
+each, the clock and Read Me open; server CPU from `deskstat`):
+
+| bench window content | polls in 20 s | average per poll | server CPU |
+|---|---|---|---|
+| unchanged (`idle`) | 95 | 14.4 ms | 5.7% |
+| 16 rows change every 100 ms (`rows`) | 97 | 20.4 ms | 7.8% |
+| the whole window changes every 100 ms (`full`) | 97 | 63.6 ms | 17.6% |
+
+No input reaches the bench window, so it is polled 5 times a second. The
+averages include the first poll, which copies the whole window; server CPU
+includes compositing the clock once a second. The clock process used 1.9-2.0%
+meanwhile. A Mac being typed into or clicked is polled up to 25 times a
+second, so its cost is up to five times the figures above while input lasts.
+
+Comparing every row (the first version) cost 10 ms per poll at full QEMU
+speed; sampling one row in eight (section 5) cut the cost of an unchanged
+window by 5.8x in the host test (58 to 10 us per poll).
+
+**Dragging** a window costs nothing between pointer moves. A bug in the
+first version (polling stayed due during a drag, so the main loop spun with
+a zero timeout) used 8.9 s of CPU in a 35 s window; fixed, the same drag cost
+3 ticks.
+
+**LC II estimate.** At about 4 MIPS the desktop itself (menus, windows,
+clock) is cheap, and its memory (about 0.9 MB with two small clients, most
+of it static glibc that a musl or shared build would shrink) fits next to a
+4 MB Mac on a 10 MB machine with the root on disk. A Mac *in a window* is the
+expensive part: polling costs several per cent of the CPU even when the Mac
+does nothing, and tens of per cent while it redraws the whole window. On the
+LC II the Mac should therefore stay full screen (the default) until exact
+damage from the PMMU's dirty bits (section 5) replaces polling; on the
+Quadra 610 (about 3x faster) a Mac window is usable as it is.
+
+## 8. Sessions and the account model
+
+The desktop is per user, like a Mac OS X login session. Round 3 (accounts
+merged, docs/accounts.md) does this much:
+
+* `desk` still runs as root and opens `/dev/fb0` and the input devices
+  itself. `S49desktop` starts it with `-u USER`, the user `/etc/autologin`
+  names (no user, or root: the desktop does not start).
+* The socket is `/run/desk/socket`, 0600 and owned by USER, in root's
+  `/run/desk` (0755). The server checks `SO_PEERCRED` and accepts USER, its
+  own uid and root.
+* Every program the desktop starts (the session file, the menus) runs as
+  USER: `spawn()` sets USER's groups (from `/etc/group`), gid and uid, HOME,
+  USER, LOGNAME and PATH, changes to the home folder and points stdin,
+  stdout and stderr at `/dev/null`.
+* A Mac is one more client and runs as USER too: at boot the console login
+  runs `doas macbox-start` as before, and with `desktop` on the command line
+  macbox-start exports `MACBOX_DESKTOP` (only if the socket exists;
+  otherwise the Mac gets the whole screen). macbox connects while it is
+  still root and keeps the connection after it becomes USER. Mac OS from the
+  menu (`desk-macos`, run as USER) is `doas -n macbox-start`: macbox-start
+  accepts the desktop's user (the owner of `/run/desk/socket`) without a
+  console login, and does the same disk preparation and RAM limit as at
+  boot.
+* The log is `/run/desk/desk.log` (tmpfs). `/etc/init.d/shutdown` stops the
+  clients and `desk` after macbox and before it remounts `/` read-only, so a
+  disk root stays clean also after Shut Down from the desktop's menu.
+* If `desk` crashes it puts the console back into text mode (handler for
+  SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT), and S49desktop runs `desk -R`
+  after it exits in any case.
+
+Still to do: a privileged session starter (the future login window) that
+opens the devices and starts `desk` itself as the user, handing it the
+descriptors, so that no part of the desktop runs as root; the user never
+gets the devices themselves, and switching users (or VTs) revokes them.
+Logging out would send every window `CLOSE`, then end the session's
+processes. Shut Down and Restart in the desktop's menu run as root today
+(`desk` execs `poweroff`), which is what Mac OS X's console user may do too.
+
+## 9. Boot
+
+| kernel command line | result |
+|---|---|
+| (nothing) | Linux console and serial shell, as before |
+| `macbox` | the Mac full screen (console login, `macbox-start`), as before |
+| `desktop` | the desktop (S49desktop) with the clock and Read Me; Mac OS from the menu (`desk-macos`) |
+| `desktop macbox` | the desktop, and the console login's `macbox-start` runs the Mac in a window (the same disk preparation) |
+
+S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
+20 s. `/etc/desk/session` lists the programs the desktop starts.
+
+## 10. What the prototype does
+
+* menu bar with an original emblem menu (About This Computer, Terminal, Clock,
+  Read Me, Mac OS), File (Close Window), Edit (disabled; no clipboard yet),
+  Special (Clean Up Windows, Restart, Shut Down); pull-down menus with
+  highlight tracking and a blink on choice;
+* desktop pattern, overlapping windows with striped title bars, a close box,
+  drop shadows, click-to-front, outline dragging;
+* About This Computer: kernel, CPU, memory, and one bar per program with its
+  resident size (like About This Macintosh), refreshed every 2 s;
+* clients: an analog clock (`deskclock`), a text viewer (`desktext`), a
+  polling benchmark (`deskbench`);
+* Mac OS in a window (`desktop macbox`, or the menu);
+* `deskstat`: memory and CPU per desktop process and macbox;
+* a host test of the window manager (`make -C desktop test`): scripted input,
+  screenshots, and a check that incremental painting equals a full repaint.
+
+Artwork and font are original: "Desk Sans" (`desktop/tools/mkfont.py`) is a
+1-pixel font drawn for this project, shown bold by doubling pixels (QuickDraw's
+bold style); the emblem is a neutral cube; the arrow, close box and desktop
+pattern are drawn here. Nothing is taken from Apple's fonts, icons or patterns,
+and there is no Apple logo.
+
+## 11. Not done yet
+
+* **Terminal**: the menu item opens a placeholder note. The plan is a desktop
+  client with the VT100 emulator from `tools/terminal/vt.c` on a pty.
+* **Keyboard shortcuts**: no Command-key equivalents in the desktop's own
+  menus; the keyboard map for text clients is US only (Macs get raw codes and
+  use their own keyboard layout).
+* **Clipboard** between clients and Macs (Edit menu is disabled).
+* **Window resizing** (no grow box), zoom box, collapse; scroll bars.
+* **Per-user sessions**: the programs run as the session's user, but desk
+  itself still runs as root; no fd hand-off yet (section 8).
+* **Mac palette in the hardware CLUT** while the Mac is in front (section 5).
+* **Damage from the PMMU's dirty bits** instead of polling (section 5).
+* **1-bit fallback** untested on hardware or Snow.
+* **Real hardware**: only QEMU's q800 (DAFB-like 800x600x8) was used.
+  The LC II's V8 at 512x384 has room for the desktop but not for a 512x384 Mac
+  window plus title bar; there the Mac should take the whole screen (the
+  current full-screen mode) or use a smaller window.
+
+## 12. Roadmap
+
+1. Terminal client (VT100 from `tools/terminal`), keyboard shortcuts,
+   keyboard layouts; a window list in the menu bar.
+2. Sessions: login window, per-user `desk`, fd hand-off, privilege drop;
+   `desk-macos` runs macbox as the user in its sandbox.
+3. Several Macs: one window per macbox, each with its own disk; "zoom" a Mac
+   to full screen and back; Monitors-driven window sizes.
+4. Exact damage for Mac windows from PMMU dirty bits (kernel interface);
+   palette-in-front option.
+5. Clipboard bridge between Macs and Linux clients (Basilisk's `clip_*`
+   hooks on the Mac side, a `DESK_CLIP` message on the desktop side).
+6. Toolbox-look widgets for Linux clients (buttons, scroll bars, text fields,
+   standard file dialogs) in the client library; a Finder-like file window.
+
+## 13. Tests and evidence
+
+* `make -C desktop test` (host, no QEMU): scripted menu, drag, close box,
+  palette change, polling; incremental painting is compared with a full
+  repaint after each step. 0 failures.
+* QEMU, `desktop`: the session's clock and Read Me, the emblem menu open,
+  About This Computer over Read Me, Read Me dragged (outline, then moved).
+* QEMU, `desktop macbox`: Mac OS 7.5.3 boots to the Finder in a window; its
+  Apple menu and About This Macintosh work through the window; the Mac window
+  is dragged; the desktop's menu and About window open over it.
+* QEMU, `macbox` (no `desktop`): the Mac still boots full screen to the
+  Finder and no desktop runs.
+* QEMU `-icount shift=8`: `deskbench idle|rows|full`.
+
+The scripts drive the pointer with QEMU monitor `mouse_move` and
+`mouse_button` (relative moves; a large negative move first pins the
+pointer to the top-left corner), using `scripts/qemu-test.py` options
+`--append`, `--disk`, `--mon`, `--at` and `--shots` (`--icount` from the
+integration branch's version for the benchmark).

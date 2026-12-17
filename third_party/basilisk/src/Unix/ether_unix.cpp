@@ -65,6 +65,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <sched.h>			// macbox: sched_yield() in rx_gate()
 #include <errno.h>
 #include <stdio.h>
 #include <signal.h>
@@ -175,50 +176,79 @@ volatile uint32 ether_stat_rx_drop, ether_stat_irq;
 // line, which init passes on) logs a one-line summary of every frame.
 static bool net_trace = false;
 
-// Time of the Mac's last transmit (low 32 bits of GetTicks_usec(): 32-bit
-// loads and stores are atomic on m68k), see receive_func()
-static volatile uint32 last_tx_usec;
-static uint32 rx_turnaround_usec = 2000;	// MACBOX_NET_TURNAROUND_US overrides
+// macbox: receive gate (see receive_func() and rx_gate()). The Mac thread
+// bumps tx_seq before and after its send() to slirp and, once send() has
+// returned, records the time and the Mac's progress counters
+// (main_macbox.cpp). 32-bit loads and stores are atomic on m68k.
+extern uint32 macbox_mac_progress(void);	// traps etc. at interrupt mask 0
+extern uint32 macbox_mac_irqs(void);		// virtual interrupts taken
+extern bool macbox_mac_counters_ok(void);	// false: the two above do not move
+extern uint32 macbox_tick_count(void);		// 60 Hz tick thread periods
+static volatile uint32 tx_seq;			// +1 before and after send(): odd = inside send()
+static bool in_ether_irq;			// Mac thread is in ether_do_interrupt()
+static volatile uint32 last_tx_in_irq;		// last transmit came from a protocol handler
+static volatile uint32 last_tx_usec;		// low 32 bits of GetTicks_usec() after send()
+static volatile uint32 last_tx_progress;	// macbox_mac_progress() after send()
+static volatile uint32 last_tx_irqs;		// macbox_mac_irqs() after send()
+static volatile uint32 last_tx_ticks;		// macbox_tick_count() after send()
+static uint32 rx_progress_min = 2;		// MACBOX_NET_PROGRESS overrides
+static uint32 rx_turnaround_usec = 0;		// MACBOX_NET_TURNAROUND_US: extra wall-time floor
+static uint32 rx_irqs_min = 2;			// MACBOX_NET_TICKS overrides
+static uint32 rx_gate_max_usec = 1000000;	// last resort (MACBOX_NET_GATE_MAX_US)
+static const uint32 rx_gate_tcp_max_usec = 200000;	// last resort for TCP segments
+static const uint32 rx_gate_late_usec = 100000;	// transmit this long ago: relaxed
+volatile uint32 ether_stat_gate_wait, ether_stat_gate_timeout;	// sampler
+volatile uint32 ether_stat_gate_strict, ether_stat_gate_tcp;	// frames per class
 
+static uint16 get16(const uint8 *p) { return (p[0] << 8) | p[1]; }
+
+// One line per frame. Everything is bounds-checked against len: a short or
+// malformed frame (bad IP header length, IP total length larger than the
+// frame) is reported as such, never read past.
 static void trace_frame(const char *dir, const uint8 *p, int len)
 {
 	if (len < 14)
 		return;
-	char buf[160];
+	char buf[192];
 	int n = snprintf(buf, sizeof buf, "macbox: ether %s %4d ", dir, len);
-	uint16 type = (p[12] << 8) | p[13];
+#define ADD(...) do { if (n < (int)sizeof buf) n += snprintf(buf + n, sizeof buf - n, __VA_ARGS__); } while (0)
+	uint16 type = get16(p + 12);
 	const uint8 *ip = p + 14;
-	if (type == 0x0806 && len >= 42)
-		n += snprintf(buf + n, sizeof buf - n, "ARP %s %d.%d.%d.%d -> %d.%d.%d.%d",
+	int avail = len - 14;			// bytes after the Ethernet header
+	if (type == 0x0806 && avail >= 28)
+		ADD("ARP %s %d.%d.%d.%d -> %d.%d.%d.%d",
 			ip[7] == 1 ? "request" : "reply", ip[14], ip[15], ip[16], ip[17], ip[24], ip[25], ip[26], ip[27]);
-	else if (type == 0x0800 && len >= 34) {
+	else if (type == 0x0800 && avail >= 20) {
 		int hl = (ip[0] & 15) * 4, proto = ip[9];
-		const uint8 *l4 = ip + hl;
-		n += snprintf(buf + n, sizeof buf - n, "IP %d.%d.%d.%d -> %d.%d.%d.%d ",
+		int tot = get16(ip + 2);
+		ADD("IP %d.%d.%d.%d -> %d.%d.%d.%d ",
 			ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19]);
-		if (proto == 1) {
+		if (hl < 20 || hl > tot || tot > avail) {
+			// slirp's ip_input drops these too; Ethernet padding (tot < avail) is fine
+			ADD("malformed (header %d, total %d, frame has %d)", hl, tot, avail);
+		} else if (proto == 1 && tot - hl >= 8) {
 			// ICMP: type, id/seq and whether the IP and ICMP checksums add up
-			int tot = (ip[2] << 8) | ip[3];
+			const uint8 *l4 = ip + hl;
 			uint32 sum = 0, isum = 0;
-			for (int i = 0; i < hl; i += 2)
-				isum += (ip[i] << 8) | ip[i + 1];
-			for (int i = hl; i + 1 < tot && 14 + i + 1 < len; i += 2)
-				sum += (ip[i] << 8) | ip[i + 1];
+			for (int i = 0; i + 1 < hl; i += 2)
+				isum += get16(ip + i);
+			for (int i = hl; i + 1 < tot; i += 2)
+				sum += get16(ip + i);
 			if ((tot - hl) & 1)
 				sum += ip[tot - 1] << 8;
 			while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
 			while (isum >> 16) isum = (isum & 0xffff) + (isum >> 16);
-			n += snprintf(buf + n, sizeof buf - n, "ICMP type %d id %d seq %d ttl %d, IP sum %s, ICMP sum %s",
-				l4[0], (l4[4] << 8) | l4[5], (l4[6] << 8) | l4[7], ip[8],
+			ADD("ICMP type %d id %d seq %d ttl %d, IP sum %s, ICMP sum %s",
+				l4[0], get16(l4 + 4), get16(l4 + 6), ip[8],
 				isum == 0xffff ? "ok" : "BAD", sum == 0xffff ? "ok" : "BAD");
 		}
-		else if ((proto == 6 || proto == 17) && 14 + hl + 4 <= len)
-			n += snprintf(buf + n, sizeof buf - n, "%s %d -> %d", proto == 6 ? "TCP" : "UDP",
-				(l4[0] << 8) | l4[1], (l4[2] << 8) | l4[3]);
+		else if ((proto == 6 || proto == 17) && tot - hl >= 4)
+			ADD("%s %d -> %d", proto == 6 ? "TCP" : "UDP", get16(ip + hl), get16(ip + hl + 2));
 		else
-			n += snprintf(buf + n, sizeof buf - n, "proto %d", proto);
+			ADD("proto %d", proto);
 	} else
-		n += snprintf(buf + n, sizeof buf - n, "type 0x%04x", type);
+		ADD("type 0x%04x", type);
+#undef ADD
 	printf("%s\n", buf);
 }
 
@@ -267,15 +297,18 @@ static bool start_thread(void)
 	if (!thread_active) {
 		printf("WARNING: Cannot start Ethernet thread");
 		ok = false;
-	}
+	} else
+		pthread_setname_np(ether_thread, "macbox-ether");	// macbox: for ps/top
 
 #ifdef HAVE_SLIRP
 	if (ok && net_if_type == NET_IF_SLIRP) {
-		slirp_thread_active = (pthread_create(&slirp_thread, NULL, slirp_receive_func, NULL) == 0);
+		// macbox: same attributes (small stack, see Set_pthread_attr())
+		slirp_thread_active = (pthread_create(&slirp_thread, &ether_thread_attr, slirp_receive_func, NULL) == 0);
 		if (!slirp_thread_active) {
 			printf("WARNING: Cannot start slirp reception thread\n");
 			ok = false;
-		}
+		} else
+			pthread_setname_np(slirp_thread, "macbox-slirp");
 	}
 #endif
 
@@ -360,6 +393,15 @@ bool ether_init(void)
 	net_trace = getenv("MACBOX_NET_TRACE") != NULL;
 	if (getenv("MACBOX_NET_TURNAROUND_US"))
 		rx_turnaround_usec = atoi(getenv("MACBOX_NET_TURNAROUND_US"));
+	if (getenv("MACBOX_NET_PROGRESS"))
+		rx_progress_min = atoi(getenv("MACBOX_NET_PROGRESS"));
+	if (getenv("MACBOX_NET_TICKS"))
+		rx_irqs_min = atoi(getenv("MACBOX_NET_TICKS"));
+	if (getenv("MACBOX_NET_GATE_MAX_US"))
+		rx_gate_max_usec = atoi(getenv("MACBOX_NET_GATE_MAX_US"));
+	if (!macbox_mac_counters_ok())
+		printf("macbox: ether: no Mac progress counters (MACBOX_PERSONALITY=nostats); "
+		       "the receive gate falls back to 60 Hz ticks\n");
 
 	// Determine Ethernet device type
 	net_if_type = -1;
@@ -974,9 +1016,19 @@ static int16 ether_do_write(uint32 arg)
 		// fallen behind, drop the frame (as a busy NIC would) rather than
 		// block the Mac thread.
 		if (net_trace)
-			trace_frame("tx", packet, len);
+			trace_frame(in_ether_irq ? "tx (rx irq)" : "tx", packet, len);
+		// Receive gate bookkeeping (receive_func()): the stamps are taken
+		// after send() returns, because on a single CPU the slirp thread
+		// can run (and answer) inside send().
+		tx_seq++;
+		ssize_t sent = send(slirp_input_fds[1], packet, len, MSG_DONTWAIT);
+		last_tx_progress = macbox_mac_progress();
+		last_tx_irqs = macbox_mac_irqs();
+		last_tx_ticks = macbox_tick_count();
+		last_tx_in_irq = in_ether_irq;
 		last_tx_usec = (uint32)GetTicks_usec();
-		if (send(slirp_input_fds[1], packet, len, MSG_DONTWAIT) != len) {
+		tx_seq++;
+		if (sent != len) {
 			ether_stat_tx_drop++;
 			return noErr;
 		}
@@ -1139,6 +1191,112 @@ void slirp_output(const uint8 *packet, int len)
 
 
 /*
+ *  macbox: wait until the Mac has run since its last transmit (see
+ *  receive_func()). Always waits while the Mac thread is inside send()
+ *  (tx_seq odd). Then, counted from when send() returned, by the class of
+ *  the frame at the head of the receive queue (rx_frame_class()):
+ *   - strict (ICMP, UDP, ARP, anything not TCP): MacTCP's ipctlEchoICMP
+ *     and UDP/DNS requests must be queued before the reply arrives, or the
+ *     reply is dropped. Required: rx_irqs_min (2) virtual interrupts, at
+ *     least one of the tick thread's 60 Hz periods, and mainline progress
+ *     (a trap at interrupt mask 0) observed after the first of those
+ *     interrupts. Two interrupts alone are not proof that the Mac ran: a
+ *     flag set again while the first handler runs gives a second interrupt
+ *     right at its RTE, with no mainline code in between. Traps at mask 0
+ *     cannot come from an interrupt handler, so progress seen after the
+ *     first interrupt was taken means the interrupted code ran on.
+ *   - TCP: rx_progress_min (2) traps at mask 0. TCP does not lose a segment
+ *     that arrives early (MacTCP queues before it transmits, and anything
+ *     lost is retransmitted), and holding every ACK for two ticks cost
+ *     uploads 30-45% of their throughput.
+ *   - transmit from a protocol handler called by ether_do_interrupt()
+ *     (ACKs for received data), any class: rx_progress_min traps at mask 0;
+ *     our next interrupt cannot be taken before that handler has returned.
+ *  A frame that arrives when the last transmit is more than
+ *  rx_gate_late_usec ago passes once the Mac has taken rx_irqs_min
+ *  interrupts and made progress since. All counters count only what the Mac
+ *  thread actually executes, so a CPU hog or the slirp thread running
+ *  instead of the Mac does not open the gate (a wall-time delay did, on a
+ *  slow single CPU). With the kernel fast path they include the kernel's
+ *  counters (main_macbox.cpp); without them (MACBOX_PERSONALITY=nostats)
+ *  strict frames wait for 2 tick periods instead. rx_turnaround_usec adds
+ *  an optional wall-time floor. rx_gate_max_usec (strict; 1 s) and
+ *  rx_gate_tcp_max_usec (200 ms) are last resorts (counted).
+ *
+ *  Only the head frame is classified; ether_do_interrupt() then delivers
+ *  everything queued, so a strict frame queued behind a TCP segment can
+ *  arrive early (rare: the tests ping with no TCP traffic running).
+ */
+
+enum { RX_STRICT, RX_TCP };
+
+static int rx_frame_class(void)
+{
+	if (net_if_type != NET_IF_SLIRP)
+		return RX_STRICT;
+	uint8 h[34];
+	ssize_t n = recv(fd, h, sizeof h, MSG_PEEK | MSG_DONTWAIT);
+	if (n >= 34 && get16(h + 12) == 0x0800 && h[23] == 6)	// IPv4, TCP
+		return RX_TCP;
+	return RX_STRICT;
+}
+
+static void rx_gate(void)
+{
+	uint32 start = (uint32)GetTicks_usec();
+	bool waited = false;
+	int cls = rx_frame_class();
+	bool counters = macbox_mac_counters_ok();
+	uint32 cap = cls == RX_TCP && rx_gate_tcp_max_usec < rx_gate_max_usec ? rx_gate_tcp_max_usec : rx_gate_max_usec;
+	bool marked = false, mainline = false;
+	uint32 mark = 0;
+	if (cls == RX_TCP)
+		ether_stat_gate_tcp++;
+	else
+		ether_stat_gate_strict++;
+	for (int i = 0;; i++) {
+		uint32 seq = tx_seq;
+		uint32 progress = macbox_mac_progress() - last_tx_progress;
+		uint32 irqs = macbox_mac_irqs() - last_tx_irqs;
+		uint32 ticks = macbox_tick_count() - last_tx_ticks;
+		uint32 now = (uint32)GetTicks_usec();
+		uint32 since_tx = now - last_tx_usec;
+		// mainline progress after the first interrupt since the transmit
+		if (!marked && irqs >= 1) {
+			marked = true;
+			mark = progress;
+		} else if (marked && progress != mark)
+			mainline = true;
+		bool ran;
+		if (!counters)
+			ran = cls == RX_TCP || last_tx_in_irq || ticks >= 2;
+		else if (last_tx_in_irq || cls == RX_TCP)
+			ran = progress >= rx_progress_min;
+		else
+			ran = irqs >= rx_irqs_min && (mainline || (since_tx >= rx_gate_late_usec && progress >= 1)) &&
+			      ticks >= 1;
+		if (!(seq & 1) && seq == tx_seq &&
+		    ((ran && since_tx >= rx_turnaround_usec) || since_tx >= cap))
+			break;
+		if (now - start >= cap) {
+			ether_stat_gate_timeout++;
+			break;
+		}
+		waited = true;
+		// Let the Mac thread run. sched_yield() rather than a sleep: with
+		// HZ=100 and no high-resolution timers any sleep lasts 10-20 ms.
+		// If the Mac thread is not runnable, yielding returns at once, so
+		// fall back to sleeping after a while.
+		if (i < 100)
+			sched_yield();
+		else
+			Delay_usec(1000);
+	}
+	if (waited)
+		ether_stat_gate_wait++;
+}
+
+/*
  *  Packet reception thread
  */
 
@@ -1150,6 +1308,12 @@ static void *receive_func(void *arg)
 #if USE_POLL
 		struct pollfd pf = {fd, POLLIN, 0};
 		int res = poll(&pf, 1, -1);
+		// macbox: a signal is not an error. glibc interrupts every thread
+		// when macbox drops root (set*id() runs on all threads,
+		// docs/accounts.md); this thread used to end there, and the Mac
+		// never received another frame.
+		if (res < 0 && errno == EINTR)
+			continue;
 #else
 		fd_set rfds;
 		FD_ZERO(&rfds);
@@ -1177,16 +1341,17 @@ static void *receive_func(void *arg)
 		if (ether_driver_opened) {
 			// Trigger Ethernet interrupt
 			D(bug(" packet received, triggering Ethernet interrupt\n"));
-			// macbox: minimum wire turnaround. slirp answers in the same
-			// instant the Mac sends (the Mac thread's send() wakes the slirp
-			// thread, which wakes this one), so without this the reply's
-			// interrupt arrives on return from the driver's write call,
-			// before MacTCP has queued its request: MacTCP then drops
-			// replies (ICMP echo timed out every time). Real Ethernet always
-			// takes longer than that.
-			uint32 since_tx = (uint32)GetTicks_usec() - last_tx_usec;
-			if (since_tx < rx_turnaround_usec)
-				Delay_usec(rx_turnaround_usec - since_tx);
+			// macbox: receive gate. slirp answers in the same instant the
+			// Mac sends (the Mac thread's send() wakes the slirp thread,
+			// which wakes this one). An interrupt raised then is taken when
+			// the driver's write call returns, before MacTCP has queued its
+			// request, and MacTCP drops the reply (every ICMP echo timed
+			// out). Real Ethernet is never that fast. So hold the interrupt
+			// until the Mac has made progress since its last transmit
+			// returned. Wall time alone is not enough: on a slow single CPU
+			// the slirp thread can use it up while the Mac thread is still
+			// inside send().
+			rx_gate();
 			SetInterruptFlag(INTFLAG_ETHER);
 			TriggerInterrupt();
 
@@ -1209,6 +1374,7 @@ void ether_do_interrupt(void)
 	EthernetPacket ether_packet;
 	uint32 packet = ether_packet.addr();
 	ssize_t length;
+	in_ether_irq = true;	// macbox: see rx_gate()
 	for (;;) {
 
 #ifndef SHEEPSHAVER
@@ -1275,6 +1441,7 @@ void ether_do_interrupt(void)
 			ether_dispatch_packet(p, length);
 		}
 	}
+	in_ether_irq = false;
 }
 
 // Helper function for port forwarding

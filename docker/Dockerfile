@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libc6-dev-m68k-cross \
         build-essential bc bison flex libssl-dev libelf-dev cpio kmod \
         rsync xz-utils bzip2 curl ca-certificates file python3 \
-        hfsplus \
+        hfsplus e2fsprogs \
     && rm -rf /var/lib/apt/lists/*
 
 ENV ARCH=m68k CROSS_COMPILE=m68k-linux-gnu-

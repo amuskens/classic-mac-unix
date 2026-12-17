@@ -325,11 +325,18 @@ int slirp_select_fill(int *pnfds,
 	timeout = -1;
 
 	/*
-	 * If a slowtimo is needed, set timeout to 5ms from the last
+	 * If a slowtimo is needed, set timeout to 500ms from the last
 	 * slow timeout. If a fast timeout is needed, set timeout within
 	 * 2ms of when it was requested.
 	 */
-#	define SLOW_TIMO 5
+	/* macbox: SLOW_TIMO back to qemu's 500 ms. The TCP timers count
+	 * slowtimo calls and assume PR_SLOWHZ (2) of them per second; Basilisk's
+	 * 5 ms ran them 100x too fast (750 ms connect timeout, 100 ms
+	 * TIME_WAIT, 120 ms maximum retransmit timeout) and woke this thread
+	 * 200 times a second while any TCP socket existed. FAST_TIMO (delayed
+	 * ACKs, tcp_fasttimo) stays at Basilisk's 2 ms: qemu's 200 ms would
+	 * hold back every other ACK the Mac waits for. */
+#	define SLOW_TIMO 500
 #	define FAST_TIMO 2
 	if (do_slowtimo) {
 		timeout = (SLOW_TIMO - (curtime - last_slowtimo)) * 1000;

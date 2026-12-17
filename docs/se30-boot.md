@@ -175,8 +175,9 @@ Not applied (the fragment belongs to the main build):
 
 ```
 # INET_TABLE_PERTURB_ORDER=16 allocates 256 KB at boot ("Table-perturb hash
-# table entries: 65536"); 8 is plenty for a desktop Mac.
-CONFIG_INET_TABLE_PERTURB_ORDER=8
+# table entries: 65536"). Applied later as 10 (4 KB), not 8: the table is
+# the CVE-2022-32296 source-port anti-tracking fix (config/kernel.fragment).
+CONFIG_INET_TABLE_PERTURB_ORDER=10
 CONFIG_BASE_SMALL=y          # smaller hash tables / log buffer
 CONFIG_LOG_BUF_SHIFT=14
 CONFIG_SLUB_TINY=y

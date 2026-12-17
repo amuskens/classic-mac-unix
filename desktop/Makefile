@@ -1,0 +1,45 @@
+# The native desktop (docs/desktop.md): one static m68k binary, "desk", with
+# the clients as symlinks to it (busybox style: one copy of the program text
+# in memory however many clients run).
+# Built inside the apple-linux-build container (scripts/build-in-container.sh):
+#   make -C desktop OBJ=/work/desk-obj OUT=/src/out/rootfs-extra/usr/bin
+# Host test of the window manager (no Linux needed):
+#   make -C desktop test
+CC       = m68k-linux-gnu-gcc
+OBJ     ?= obj
+OUT     ?= .
+CFLAGS   = -m68030 -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
+LDFLAGS  = -m68030 -static
+SRCS     = main.c server.c wm.c gfx.c deskc.c clients.c
+OBJS     = $(SRCS:%.c=$(OBJ)/%.o)
+HDRS     = $(wildcard src/*.h)
+CLIENTS  = deskclock desktext deskbench
+
+all: $(OUT)/desk
+
+$(OUT)/desk: $(OBJS)
+	@mkdir -p $(OUT)
+	$(CC) $(LDFLAGS) -o $(OBJ)/desk.debug $(OBJS)
+	m68k-linux-gnu-strip -o $@ $(OBJ)/desk.debug
+	for c in $(CLIENTS); do ln -sf desk $(OUT)/$$c; done
+
+$(OBJ)/%.o: src/%.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+src/font_data.h: tools/mkfont.py
+	python3 tools/mkfont.py > $@
+
+HOSTCC  ?= cc
+test: $(OBJ)/test_render $(OBJ)/test_race
+	mkdir -p $(OBJ)/shots && $(OBJ)/test_render $(OBJ)/shots
+	$(OBJ)/test_race
+$(OBJ)/test_render: src/test_render.c src/wm.c src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/wm.c src/gfx.c
+$(OBJ)/test_race: src/test_race.c src/wm.c src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_race.c src/wm.c src/gfx.c
+
+clean:
+	rm -rf $(OBJ) $(OUT)/desk $(CLIENTS:%=$(OUT)/%)

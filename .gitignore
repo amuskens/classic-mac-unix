@@ -1,3 +1,4 @@
 out/
 images/
 tools/snowdrive/target/
+__pycache__/
