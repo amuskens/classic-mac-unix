@@ -123,3 +123,8 @@ CONFIG_NET_VENDOR_8390=y
 CONFIG_MAC8390=y
 CONFIG_TUN=y
 CONFIG_ATALK=y
+
+# --- NuBus card passthrough to one macbox (patches/kernel/0050-0052,
+# docs/nubus-passthrough.md). Inert unless nubus_pt=<slots> is on the
+# kernel command line.
+CONFIG_NUBUS_PASSTHROUGH=y

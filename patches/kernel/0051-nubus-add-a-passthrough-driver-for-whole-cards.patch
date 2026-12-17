@@ -1,0 +1,423 @@
+From: apple-linux <noreply@anthropic.com>
+Subject: [PATCH] nubus: add a passthrough driver for whole cards (nubus_pt=)
+
+drivers/nubus/nubus-pt.c gives one process (macbox) a NuBus card: mmap of
+its slot space, slot interrupt forwarding with UIO-style read/write, and
+exclusive ownership (bus.c keeps every other driver off reserved slots).
+See the comment at the top of nubus-pt.c and apple-linux
+docs/nubus-passthrough.md.
+---
+--- a/arch/m68k/Kconfig.bus
++++ b/arch/m68k/Kconfig.bus
+@@ -17,6 +17,21 @@
+ 	depends on MAC
+ 	default y
+ 
++config NUBUS_PASSTHROUGH
++	bool "NuBus card passthrough to one user process (macbox)"
++	depends on NUBUS && MMU && !SUN3 && !COLDFIRE
++	select M68K_USER_SLOT_SPACE
++	help
++	  Hand whole NuBus cards to one process each, so that a classic
++	  Mac OS environment running as a Linux process (macbox) can drive
++	  them with the card's own Mac OS driver. Slots are chosen at boot
++	  with nubus_pt=<slots> (e.g. nubus_pt=c); Linux drivers never bind
++	  to those slots. /dev/nubus-pt-<slot> (CAP_SYS_RAWIO) maps the
++	  card's slot space and forwards its slot interrupt.
++
++	  This gives the process raw access to a bus-master capable bus:
++	  it is root-equivalent. Say N unless you need it.
++
+ config M68K_USER_SLOT_SPACE
+ 	bool
+ 	help
+--- a/drivers/nubus/Makefile
++++ b/drivers/nubus/Makefile
+@@ -6,3 +6,4 @@
+ obj-y := nubus.o bus.o
+ 
+ obj-$(CONFIG_PROC_FS) += proc.o
++obj-$(CONFIG_NUBUS_PASSTHROUGH) += nubus-pt.o
+--- a/drivers/nubus/bus.c
++++ b/drivers/nubus/bus.c
+@@ -10,6 +10,7 @@
+ #include <linux/nubus.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ 
+ #define to_nubus_board(d)       container_of(d, struct nubus_board, dev)
+ #define to_nubus_driver(d)      container_of(d, struct nubus_driver, driver)
+@@ -19,6 +20,10 @@
+ 	struct nubus_driver *ndrv = to_nubus_driver(dev->driver);
+ 	int err = -ENODEV;
+ 
++	/* A slot reserved with nubus_pt= belongs to the passthrough driver */
++	if (nubus_pt_reserved(to_nubus_board(dev)->slot) &&
++	    strcmp(ndrv->driver.name, "nubus-pt"))
++		return -ENODEV;
+ 	if (ndrv->probe)
+ 		err = ndrv->probe(to_nubus_board(dev));
+ 	return err;
+--- /dev/null
++++ b/drivers/nubus/nubus-pt.c
+@@ -0,0 +1,343 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * NuBus card passthrough: hand a whole NuBus card to one user process.
++ *
++ * Built for macbox (classic Mac OS running as a Linux process, see
++ * apple-linux docs/nubus-passthrough.md), so that a card's own Mac OS
++ * driver can run the real hardware. Slots are reserved on the kernel
++ * command line with nubus_pt=<slots>, e.g. nubus_pt=c or nubus_pt=9,c.
++ * No Linux driver binds to a reserved slot (drivers/nubus/bus.c).
++ *
++ * For each reserved slot with a card, /dev/nubus-pt-<slot> (mode 0600,
++ * opening it needs CAP_SYS_RAWIO, one opener at a time) offers:
++ *
++ *  mmap   offset 0: the slot's standard space, 16 MB at 0xFs000000.
++ *         The process maps it MAP_FIXED at the same address
++ *         (CONFIG_M68K_USER_SLOT_SPACE raises TASK_SIZE for that).
++ *         offset 16 MB: the slot's super space, 256 MB at 0xs0000000
++ *         (only with nubus_pt.super=1).
++ *         An access the card does not answer is a NuBus timeout: the
++ *         process gets SIGBUS with si_addr = the address.
++ *  read   4 bytes: the number of slot interrupts so far. Blocks until it
++ *         differs from the last value read (as UIO). poll() and
++ *         O_ASYNC/F_SETSIG are supported.
++ *  write  4 bytes: 1 unmasks the slot interrupt, 0 masks it (as UIO's
++ *         irqcontrol). The interrupt handler masks the slot each time it
++ *         fires, because /NMRQ is level-triggered and only the card's own
++ *         (Mac OS) driver knows how to acknowledge it. The process unmasks
++ *         after the Mac driver's interrupt handler has run.
++ *
++ * On VIA2 machines (Mac II family incl. IIcx, Quadra 610/650/800) the
++ * VIA2 can only mask all slot interrupts together (arch/m68k/mac/via.c):
++ * while the passthrough slot is masked, no other NuBus slot interrupt is
++ * delivered either. RBV machines (IIci, IIsi) mask per slot.
++ *
++ * Access to a card is access to the bus: a bus-master card can write any
++ * physical memory. This interface is root-equivalent by design.
++ */
++
++#include <linux/capability.h>
++#include <linux/fs.h>
++#include <linux/hex.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/nubus.h>
++#include <linux/poll.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#include <asm/macintosh.h>
++#include <asm/macints.h>
++#include <asm/setup.h>
++
++#define SLOT_SIZE	0x01000000UL
++#define SUPER_SIZE	0x10000000UL
++
++static unsigned int nubus_pt_slots;	/* bit n: slot n is reserved */
++static bool super;
++module_param(super, bool, 0444);
++MODULE_PARM_DESC(super, "also offer the 256 MB super slot space");
++
++static int __init nubus_pt_setup(char *str)
++{
++	for (; *str; str++) {
++		int v = hex_to_bin(*str);
++
++		if (v >= 9 && v <= 0xe)
++			nubus_pt_slots |= 1U << v;
++		else if (*str != ',')
++			pr_warn("nubus_pt: ignoring '%c' (slots are 9-e)\n", *str);
++	}
++	return 1;
++}
++__setup("nubus_pt=", nubus_pt_setup);
++
++bool nubus_pt_reserved(int slot)
++{
++	return slot >= 0 && slot < 16 && (nubus_pt_slots & (1U << slot));
++}
++
++struct nubus_pt {
++	struct miscdevice misc;
++	char name[16];
++	struct nubus_board *board;
++	int slot, irq;
++	bool in_use;
++	struct mutex lock;
++	spinlock_t irq_lock;
++	bool irq_masked;
++	u32 irq_count, irq_seen;
++	wait_queue_head_t wait;
++	struct fasync_struct *fasync;
++};
++
++static irqreturn_t nubus_pt_interrupt(int irq, void *data)
++{
++	struct nubus_pt *pt = data;
++	unsigned long flags;
++
++	spin_lock_irqsave(&pt->irq_lock, flags);
++	if (!pt->irq_masked) {
++		disable_irq_nosync(irq);
++		pt->irq_masked = true;
++	}
++	pt->irq_count++;
++	spin_unlock_irqrestore(&pt->irq_lock, flags);
++	wake_up_interruptible(&pt->wait);
++	kill_fasync(&pt->fasync, SIGIO, POLL_IN);
++	return IRQ_HANDLED;
++}
++
++static void nubus_pt_irq_control(struct nubus_pt *pt, bool on)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&pt->irq_lock, flags);
++	if (on && pt->irq_masked) {
++		pt->irq_masked = false;
++		enable_irq(pt->irq);
++	} else if (!on && !pt->irq_masked) {
++		pt->irq_masked = true;
++		disable_irq_nosync(pt->irq);
++	}
++	spin_unlock_irqrestore(&pt->irq_lock, flags);
++}
++
++static struct nubus_pt *to_pt(struct file *file)
++{
++	return container_of(file->private_data, struct nubus_pt, misc);
++}
++
++static int nubus_pt_open(struct inode *inode, struct file *file)
++{
++	struct nubus_pt *pt = to_pt(file);
++
++	if (!capable(CAP_SYS_RAWIO))
++		return -EPERM;
++	mutex_lock(&pt->lock);
++	if (pt->in_use) {
++		mutex_unlock(&pt->lock);
++		return -EBUSY;
++	}
++	pt->in_use = true;
++	pt->irq_seen = READ_ONCE(pt->irq_count);
++	mutex_unlock(&pt->lock);
++	return 0;
++}
++
++static int nubus_pt_fasync(int fd, struct file *file, int on)
++{
++	return fasync_helper(fd, file, on, &to_pt(file)->fasync);
++}
++
++static int nubus_pt_release(struct inode *inode, struct file *file)
++{
++	struct nubus_pt *pt = to_pt(file);
++
++	nubus_pt_fasync(-1, file, 0);
++	/*
++	 * Leave the slot unmasked. If the card still asserts /NMRQ (its Mac
++	 * driver is gone), the handler masks it again at once and it stays
++	 * masked: with no driver nobody can quiet the card.
++	 */
++	nubus_pt_irq_control(pt, true);
++	mutex_lock(&pt->lock);
++	pt->in_use = false;
++	mutex_unlock(&pt->lock);
++	return 0;
++}
++
++static ssize_t nubus_pt_read(struct file *file, char __user *buf, size_t count,
++			     loff_t *ppos)
++{
++	struct nubus_pt *pt = to_pt(file);
++	u32 n;
++	int err;
++
++	if (count != sizeof(u32))
++		return -EINVAL;
++	for (;;) {
++		n = READ_ONCE(pt->irq_count);
++		if (n != pt->irq_seen)
++			break;
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		err = wait_event_interruptible(pt->wait,
++					       READ_ONCE(pt->irq_count) != pt->irq_seen);
++		if (err)
++			return err;
++	}
++	pt->irq_seen = n;
++	if (copy_to_user(buf, &n, sizeof(n)))
++		return -EFAULT;
++	return sizeof(n);
++}
++
++static ssize_t nubus_pt_write(struct file *file, const char __user *buf,
++			      size_t count, loff_t *ppos)
++{
++	u32 v;
++
++	if (count != sizeof(u32))
++		return -EINVAL;
++	if (copy_from_user(&v, buf, sizeof(v)))
++		return -EFAULT;
++	nubus_pt_irq_control(to_pt(file), v != 0);
++	return sizeof(v);
++}
++
++static __poll_t nubus_pt_poll(struct file *file, poll_table *wait)
++{
++	struct nubus_pt *pt = to_pt(file);
++
++	poll_wait(file, &pt->wait, wait);
++	return READ_ONCE(pt->irq_count) != pt->irq_seen ? EPOLLIN | EPOLLRDNORM : 0;
++}
++
++static int nubus_pt_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct nubus_pt *pt = to_pt(file);
++	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
++	unsigned long len = vma->vm_end - vma->vm_start;
++	unsigned long base, size;
++
++	if (off < SLOT_SIZE) {
++		base = (unsigned long)nubus_slot_addr(pt->slot);
++		size = SLOT_SIZE;
++	} else if (super && off >= SLOT_SIZE && off < SLOT_SIZE + SUPER_SIZE) {
++		off -= SLOT_SIZE;
++		base = (unsigned long)pt->slot << 28;
++		size = SUPER_SIZE;
++	} else {
++		return -EINVAL;
++	}
++	if (len > size || off > size - len)
++		return -EINVAL;
++	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
++	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
++	return remap_pfn_range(vma, vma->vm_start, (base + off) >> PAGE_SHIFT,
++			       len, vma->vm_page_prot);
++}
++
++static const struct file_operations nubus_pt_fops = {
++	.owner		= THIS_MODULE,
++	.open		= nubus_pt_open,
++	.release	= nubus_pt_release,
++	.read		= nubus_pt_read,
++	.write		= nubus_pt_write,
++	.poll		= nubus_pt_poll,
++	.mmap		= nubus_pt_mmap,
++	.fasync		= nubus_pt_fasync,
++	.llseek		= noop_llseek,
++};
++
++static bool in_slot(unsigned long addr, int slot)
++{
++	unsigned long std = (unsigned long)nubus_slot_addr(slot);
++	unsigned long sup = (unsigned long)slot << 28;
++
++	return (addr >= std && addr - std < SLOT_SIZE) ||
++	       (addr >= sup && addr - sup < SUPER_SIZE);
++}
++
++static int nubus_pt_probe(struct nubus_board *board)
++{
++	struct nubus_pt *pt;
++	int err;
++
++	if (!nubus_pt_reserved(board->slot))
++		return -ENODEV;
++	/* macfb drives the boot screen without binding to the board */
++	if (mac_bi_data.videoaddr && in_slot(mac_bi_data.videoaddr, board->slot)) {
++		dev_err(&board->dev, "slot %X holds the console frame buffer; not passing it through\n",
++			board->slot);
++		return -EBUSY;
++	}
++	pt = devm_kzalloc(&board->dev, sizeof(*pt), GFP_KERNEL);
++	if (!pt)
++		return -ENOMEM;
++	pt->board = board;
++	pt->slot = board->slot;
++	pt->irq = IRQ_NUBUS_9 + board->slot - 9;
++	mutex_init(&pt->lock);
++	spin_lock_init(&pt->irq_lock);
++	init_waitqueue_head(&pt->wait);
++	snprintf(pt->name, sizeof(pt->name), "nubus-pt-%x", board->slot);
++	pt->misc.minor = MISC_DYNAMIC_MINOR;
++	pt->misc.name = pt->name;
++	pt->misc.fops = &nubus_pt_fops;
++	pt->misc.mode = 0600;
++	pt->misc.parent = &board->dev;
++
++	/*
++	 * From here on the slot interrupt belongs to the passthrough: if the
++	 * card asserts it before a process runs its driver, the handler masks
++	 * the slot (and on VIA2 machines all slots) until the process unmasks.
++	 */
++	err = request_irq(pt->irq, nubus_pt_interrupt, 0, pt->name, pt);
++	if (err) {
++		dev_err(&board->dev, "cannot get IRQ %d: %d\n", pt->irq, err);
++		return err;
++	}
++	err = misc_register(&pt->misc);
++	if (err) {
++		free_irq(pt->irq, pt);
++		return err;
++	}
++	nubus_set_drvdata(board, pt);
++	dev_info(&board->dev, "slot %X (%s) passed through: /dev/%s, IRQ %d\n",
++		 board->slot, board->name, pt->name, pt->irq);
++	return 0;
++}
++
++static void nubus_pt_remove(struct nubus_board *board)
++{
++	struct nubus_pt *pt = nubus_get_drvdata(board);
++
++	misc_deregister(&pt->misc);
++	free_irq(pt->irq, pt);
++}
++
++static struct nubus_driver nubus_pt_driver = {
++	.probe = nubus_pt_probe,
++	.remove = nubus_pt_remove,
++	.driver = {
++		.name = "nubus-pt",
++	},
++};
++
++static int __init nubus_pt_init(void)
++{
++	if (!MACH_IS_MAC || !nubus_pt_slots)
++		return 0;
++	pr_info("nubus-pt: slots reserved for passthrough: %#x\n", nubus_pt_slots);
++	return nubus_driver_register(&nubus_pt_driver);
++}
++device_initcall(nubus_pt_init);
+--- a/include/linux/nubus.h
++++ b/include/linux/nubus.h
+@@ -178,6 +178,13 @@
+ 	return dev_get_drvdata(&board->dev);
+ }
+ 
++/* NuBus passthrough (drivers/nubus/nubus-pt.c): slot reserved with nubus_pt= */
++#ifdef CONFIG_NUBUS_PASSTHROUGH
++bool nubus_pt_reserved(int slot);
++#else
++static inline bool nubus_pt_reserved(int slot) { return false; }
++#endif
++
+ /* Returns a pointer to the "standard" slot space. */
+ static inline void *nubus_slot_addr(int slot)
+ {
