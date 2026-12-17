@@ -298,3 +298,61 @@ as of 2026-12-17 is in the table at the top.
 | W10 | P2 | Ethernet ID ambiguities (DrSW 1 / DrHW 0x110, GatorCard, Dayna SONIC) from real dumps |
 | P1-P5 | P3-P4 | Passthrough: open test card ROM, kernel slot mapping and SIGBUS, macbox side on the 040, then the 030, then real cards |
 | V1 | P5 | Several Linux fbdevs as several macbox monitors (deferred) |
+
+## 8. Tests of the 2026-12-17 round
+
+Tree: this branch merged with the round-2 integration branch
+(`worktree-wf_1288fd86-654-1`: kernel patches 0001 and 0002, macbox
+robustness, networking), kernel 6.18.68 plus patches 0001, 0002, 0040 and
+0041, QEMU 11.1.2 `q800`, `scripts/qemu-test.py`. Synthetic declaration
+ROMs from `tools/cards/mkdeclrom.py` (made-up IDs and names, no real card
+ROM). `-global nubus-macfb.romfile=ROM` gives QEMU's built-in DAFB (which
+QEMU models as a NuBus device in slot 9, frame buffer at 0xf9000e00) a
+declaration ROM, so Linux sees "a card in slot 9 that holds the frame
+buffer": the only way to put a card frame buffer in front of macfb under
+`qemu -kernel`, since QEMU's bootinfo always points at that address. Logs
+and screenshots: `out/cards-tests/<run>/` in this worktree (not in git).
+
+| run | setup | result |
+|---|---|---|
+| c2 | plain q800, macbox desktop (system753.dsk) | `fb0: DAFB`, no macfb or macbox warning, `nubus-report --boot` prints nothing, desktop up at 300 s (`c2/shot-300s.png`). Non-regression OK |
+| col-plain | plain q800, disk set to 256 colours (`scripts/mac-display-colors.py --colors` on a copy) | DAFB, palette loaded: blue desktop, colour Apple menu (`col-plain/shot-300s.png`) |
+| col-generic | same disk, slot 9 ROM DrHW 0x13B ("Generic NuBus") | `macfb: frame buffer is on the card in slot 9 (...)`, `macfb: no palette (CLUT) driver for Generic NuBus video ...`, fb0 "Generic NuBus"; macbox logs the warning (also in dmesg) and `palette change dropped (256 entries)`; desktop up but in the wrong colours (grey desktop, black window frames: QEMU's DAC was never loaded) (`col-generic/shot-300s.png`). On a real Mac the DAC would hold the palette Mac OS left, not QEMU's |
+| c1 | slot 9 Generic ROM + extra `nubus-macfb` cards in slot D (unknown DrHW 0x7777 with vendor info: the "TrueColor 24" stand-in) and slot E (Ethernet NB TP IDs, 0/0x118), `nubus.populate_procfs=1 cardreport`, desktop | boot lines `cards: slot 9 ... [screen]`, `slot D ...`, `slot E ... [NO LINUX DRIVER]`, the palette warning; `/var/log/nubus-report.txt` and `/home/mac/nubus-report.txt` written; desktop up (`c1/shot-300s.png`). The interactive `nubus-report` in this run printed "No NuBus or PDS cards found": `[ -s ]` on a /proc file (size 0); fixed and re-run in c3 |
+| c3 | slot 9 ROM whose only functional sResource is category 6 (serial), not display/video; slots D and E as c1 | **W4**: macfb finds the board by address and calls it "Generic NuBus" (before 0041 this case fell through to the onboard DAFB code). Full `nubus-report` output: vendor/part/revision/date/serial of slot D, `UNIDENTIFIED` block, slot E "no Linux driver" plus the slot-IRQ warning, sRsrc names; `--full` = 291 lines with 20 hex-dumped resources |
+| c-sam768 | slot 9 ROM DrHW 0x0001 (Toby), board name "Samsung 768 (synthetic)" | `macfb: slot 9: Samsung 768 (synthetic) reuses the Toby DrHW; no palette driver`, fb0 "Generic NuBus", palette warning |
+| c-toby | slot 9 ROM DrHW 0x0001, board name "Toby frame buffer card (synthetic)" | fb0 "Toby", no warning (the Toby CLUT writes land in QEMU's VRAM: no visible check) |
+| mock | `tools/cards/mock-root.py` (IIcx with 8•24, unknown card and NB TP; Q610 with a Generic card at 8 bpp; `--pt` with a passthrough driver bound) under BusyBox sh in docker | report, `--boot` and `--full` outputs as intended |
+
+Not tested: super slot space (QEMU cannot put the boot frame buffer
+there; code review only), real cards of any kind, the 030 (Snow/MAME), 2/4
+bpp, 16/32 bpp on a card, the macbox behaviour on an unpatched kernel with
+a "Generic NuBus" card (code path present: warning only), anything on the
+LC II, IIcx or Quadra 610.
+
+### MAME check (2026-12-17)
+
+`scripts/run-mame.sh --check` with MAME 0.289 and `images/mame/roms/`
+(`out/cards-tests/mame-check.txt`):
+
+| command | missing |
+|---|---|
+| `maciicx` (default card: 8•24, `nb_mdc824`) | `3410868.bin` (8•24 card ROM), `342s0440-b.bin` (ADB MCU) |
+| `maciicx -nb9 ""` (no video card) | `342s0440-b.bin` |
+| `maciicx -nb9 cb264` | `264-1914.bin`, `264-1915.bin`, `342s0440-b.bin` |
+| `maciicx -nb9 enetnbtp` | `341-1096.bin`, `342s0440-b.bin` |
+| `macqd610` | `342s0440-b.bin` |
+| `macqd610 -nbe enetnbtp` | `341-1096.bin`, `342s0440-b.bin` |
+
+MAME will not start a machine with a required ROM missing, and the 1 KB ADB
+microcontroller ROM `342s0440-b.bin` is required by both machines, so
+**nothing runs in MAME on this host**: no Linux boot, no card test. Once
+that ROM is supplied, `macqd610` has every other file it needs (both
+F1ACAD13 and F1A6F343 are present) and `maciicx` runs with `-nb9 ""` but
+then has no screen; a card needs its own ROM. MAME's `macqd610` offers
+NuBus slots C, D and E (`-nbc/-nbd/-nbe`), which is not the real machine's
+single PDS slot with a one-card adapter. No ROM was downloaded.
+
+`run-mame.sh` reported "All ROMs present" when MAME refused for another
+reason (an unknown system or card name, e.g. a quoting mistake); it now
+says "MAME refused" and exits 2.
