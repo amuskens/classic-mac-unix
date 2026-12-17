@@ -385,22 +385,26 @@ check a per-task pointer (`NULL` for every process outside a box);
 All in QEMU (q800, 6.18.68 with this fragment), the userland of this
 branch. Logs and screenshots are in the `out/` folders named.
 
-**Sandbox test** `tools/sandbox/run-test.sh out/sbx8` (384 MB guest, disk
+**Sandbox test** `tools/sandbox/run-test.sh out/sbx9` (384 MB guest, disk
 A = a copy of the 7.5.3 disk with Linux Terminal and EscapeTest as a
 Startup Item on `/dev/sda`, disk B = the plain 7.5.3 disk on `/dev/sdb`):
-**52/52 PASS** (`out/sbx8/report.txt`, serial log, screenshots
+**53/53 PASS** (`out/sbx9/report.txt`, serial log, screenshots
 `01-macA-finder.png` with EscapeTest's window, `02-macB-finder.png` (Mac B's
 offscreen screen), `03-terminal-probes.png`, `04-macA-after-B-crash.png`).
-The same 52/52 in `out/sbx7` (M1 host).
+The earlier full runs `out/sbx7` and `out/sbx8` (without the last step,
+the instance lock): 52/52 each.
 
-- Mac A, console, every layer on, reaches the Finder; `/proc/88/status`:
+- Mac A, console, every layer on, reaches the Finder (28 s after power on
+  without `-icount`); `/proc/PID/status` of macbox:
   uid/gid 501/20, `CapEff 0`, `CapBnd 0`, `NoNewPrivs 1`, `Seccomp 2`,
   own mnt/pid/ipc/uts namespaces, cgroup `/macbox-main`, `RLIMIT_AS`
   64 528 384, `RLIMIT_NOFILE` 256, core 0.
 - Mac B (`macbox-run second`, own disk `/dev/sdb` plus an 800 KB HFS
-  image, no screen) reaches its Finder 30-33 s after starting, alongside
+  image, no screen) reaches its Finder 27-33 s after starting, alongside
   Mac A; `/proc/PID/fd` shows A has only `/dev/sda`, B only `/dev/sdb` and
-  its image. Both Macs' idle CPU is measured while both run.
+  its image. CPU over 30 s right after B's Finder appeared (no `-icount`,
+  loaded host): A 389 ticks, B 439 ticks; this is not the overhead figure
+  (below), B is still settling.
 - The probes (`sbprobe`, `macbox/sbprobe.c`) as user `mac` **outside** any
   sandbox (`su mac` on the root console) and **inside** Mac A's Linux
   Terminal (typed on the Mac keyboard through the QEMU monitor):
@@ -449,8 +453,9 @@ The same 52/52 in `out/sbx7` (M1 host).
   is empty, `macbox-run --list` says stopped; Mac A's four are untouched and
   its Linux Terminal still answers (`alive-after-crash main`); Mac B starts
   again with `macbox-run second`.
-- The instance lock: a second `macbox` with `instance main` while the
-  console Mac runs refuses to start (`/run/macbox/main.lock`).
+- The instance lock: a second `macbox` with the console Mac's prefs
+  (`instance main`) started as root while Mac A runs prints `the Mac
+  "main" is already running` and exits; still two macboxes afterwards.
 
 **Networking** `tools/nettest/run.sh out/net-sb3` with every layer on:
 **PASS** (`out/net-sb3/result.txt`): DHCP 10.0.2.15, DNS
@@ -460,7 +465,10 @@ failed (`out/net-sb1`, `out/net-sb2`): glibc's `send()` and then
 `socket()` go through `socketcall`, which the filter refused (2.3).
 
 **Linux Terminal** `tools/terminal/qemu-test.py --out out/term-sb3` with
-every layer on: TERM_RESULT (`out/term-sb3`). Two fixes came from the
+every layer on: **15/15 PASS** (`out/term-sb3`): shell as `mac` through
+the helper, `uname`, `stty size`, vi, top, Control-C and Command-period,
+Command-W ends the shell and its background job, no zombies, Command-N
+and Command-Q. Two fixes came from the
 first run (`out/term-sb1`, 13/15): the helper ignored the hang-up of a
 session whose shell had already exited, so Command-W left a background
 `sleep` running (now the helper remembers its sessions until they are
