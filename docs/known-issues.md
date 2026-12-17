@@ -62,7 +62,20 @@ Mac. Re-running the ROM in the same process hung (no A-traps, Ticks stuck at
 the boot ends macbox with exit status 0 ("macbox: Mac restart requested;
 exiting"), as docs/macbox-design.md specifies; S50macbox prints "macbox
 exited with status 0" on the console. Nothing restarts the box yet (a
-supervisor is planned).
+supervisor is planned). Tested: Special -> Restart (docs/integration-round2.md).
+
+Not working yet:
+
+- The Restart button of a system error box ("illegal instruction" injected
+  during boot with `MACBOX_USR2_OPCODE=4afc`): after the click the Mac sits
+  at IPL 0 taking only its 60 Hz interrupts and never requests a reset, so
+  macbox neither restarts nor exits (alive, box on screen). The ROM's
+  restart there presumably pokes hardware macbox does not emulate; not
+  traced.
+- An illegal instruction once the Finder runs goes to the Process Manager's
+  handler, which calls SysError and ExitToShell; ExitToShell dereferences a
+  bad handle (`a0 22152a78`) and macbox gets a SIGSEGV (exit 3). Same with
+  the build before round 2.
 
 ## "This computer may not have been shut down properly"
 
@@ -94,6 +107,8 @@ The SIGSEGV report now includes the Mac stack, the trap
 counters and the recent-trap ring. Disassemble the ROM with
 `m68k-linux-gnu-objdump -D -b binary -m m68k:68040 --start-address=... images/quadra.rom`
 in the build image (ROM offset = Mac address - 0x02000000 with 32 MB RAM).
+`MACBOX_TRACE` and `MACBOX_USR2_OPCODE` turn the kernel fast path off for
+that run (they work on the SIGILL path, which the fast path bypasses).
 
 ## Kernel Mac personality (fast trap path)
 
@@ -151,9 +166,64 @@ It shows up as soon as the root filesystem is on the SCSI disk (page-cache
 readahead makes requests of up to 4 MB). Workaround in rootfs/init:
 `max_sectors_kb` = 128 for every sd disk. Details in docs/disk-boot.md.
 
-## QEMU q800: Linux sometimes freezes in hrtimer / VIA1 clock code
+## Fixed: QEMU q800 Linux froze in hrtimer / VIA1 clock code
 
-Seen in 3 of 6 real-ROM boots of an already-used disk (docs/disk-boot.md):
-no serial echo, CPU at IPL 7 in `__hrtimer_run_queues` / `ktime_get` /
-`mac_read_clk` for minutes. Probably the same VIA1 clocksource glitch that
-made CLOCK_MONOTONIC jump ~5480 s for the macbox tick thread. Not root-caused.
+Was: 3 of 6 real-ROM second boots froze, CPU at IPL 7 in
+`__hrtimer_run_queues` / `ktime_get` / `mac_read_clk`. Same cause as the
+Ticks stall above (backwards VIA clocksource read -> +5482.7 s). With
+patches/kernel/0002: 18 real-ROM boots (10 first, 5 second, a dirty boot and
+its fsck reboot), 0 freezes (docs/disk-boot.md).
+
+## Open minor items (round 2 integration)
+
+Known, not fixed; none blocks the QEMU desktop or the .hda boot.
+
+- **Kernel fast path, `mac_fast` and switch_stack**: `mac_fast` takes
+  `(struct switch_stack *)regs - 1`. On the TRAP #0 path (`mac_syscall`)
+  there is no switch_stack there; it is safe only because that path never
+  touches d6/d7/a3-a6. Pass the switch_stack explicitly (NULL for TRAP #0)
+  before extending it.
+- **Kernel fast path, semantics**: with Mac TRAPs redirected, a gdb
+  breakpoint (TRAP #15) in Mac RAM/ROM goes to Mac vector 47 (macbox's
+  SIGTRAP handler covers only TRAP #15 the kernel hands back); stepping a
+  guest TRAP #0 gives SIGILL. The kernel swaps A7 with `alt_sp` when the
+  virtual S bit changes, the SIGILL path does not: Mac code that drops to
+  virtual user mode sees different stacks on the two paths.
+- **Kernel option off**: a build with `CONFIG_M68K_MACOS_PERSONALITY=n` was
+  not re-run after round 2 (macbox falls back to SIGILL at run time; the
+  `nomacpers` path was tested).
+- **Receive gate**: frames are classified by the head of the socketpair
+  queue only (TCP vs everything else); a TCP segment queued behind an ICMP
+  reply waits for the strict gate. Without the kernel counters
+  (`MACBOX_PERSONALITY=nostats`) the strict gate falls back to tick counts.
+- **LC II-speed networking**: at QEMU `-icount shift=7/8` MacTCP's
+  OpenDriver(.IPP) never completes; not investigated (docs/networking.md).
+- **Mac Ticks under host load**: the tick thread runs at ~58-60/s, but the
+  Mac counts ~85% of the ticks when QEMU is starved (several QEMUs on one
+  host); coalesced 60 Hz interrupts are not replayed.
+- **Real-Mac boot, Mac volumes**: Boot Linux does not FlushVol the Mac
+  volumes before Penguin jumps into Linux; Mac OS cache contents not yet
+  written are lost. In the QEMU real-ROM runs S50macbox found sda3 clean
+  with no Shutdown Check (warning off), so neither of its messages appears.
+- **SCSI 128 KiB cap**: set in `/init`, i.e. after the kernel mounted the
+  root and ran `/init`; a kernel-side cap (mac_esp `max_sectors`) would be
+  safe from the first read. QEMU-only bug, not reported upstream.
+- **BlueSCSI ID**: `root=/dev/sda5` and `disk /dev/sda3` assume the BlueSCSI
+  is the lowest SCSI ID with a disk. A Quadra with its internal disk at ID 0
+  needs CMDLINE and the prefs changed.
+- **.hda reproducibility**: hformat dates, the mke2fs UUID/hash seed and
+  MacBinary dates differ per build (no `-U`, `-E hash_seed=`,
+  `E2FSPROGS_FAKE_TIME` yet).
+- **Colour script**: 640x480 and 800x600 boot-tested; 512x384 and
+  `--grays` not; 24 bpp shows a 1-bit desktop pattern (cosmetic, not
+  investigated).
+- **system753.dsk counts**: the shipped image's MDB file/folder counts are
+  one short of its catalog (MountCheck fixes them on a dirty boot);
+  `hfsclean -d` marks every Apple_HFS partition dirty, not only the ones it
+  cleaned.
+- **Small machines**: macbox does not fit at 10 MB (docs/disk-boot.md);
+  68030 paths (MOVEC CACR read, 030 cache flushes) are emulated but not run
+  on a 68030; SE/30 evidence `out/se30/run2/` was not kept.
+- **Robustness helpers**: the exception-injection runs in
+  docs/macbox-robustness.md used ad-hoc scripts that are not committed
+  (the colour counter is: `scripts/count-colours.py`).

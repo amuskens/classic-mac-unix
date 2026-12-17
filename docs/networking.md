@@ -319,8 +319,9 @@ the gate would have fallen back to its 1 s last resort. Changes:
   for TCP. The sampler line shows `rx gate: waited N, gave up M (frames: S
   strict, T tcp)`.
 - `tools/nettest/run.sh` now fails (exit 1) unless the report arrives with
-  10/10 ping replies (`MIN_PINGS`), the full 262144-byte download and
-  262144 bytes received by Linux; `make-disk.sh` works with an absolute
+  10/10 ping replies (`MIN_PINGS`), a download of at least 262144 bytes
+  (NetTest reads 4 KB at a time, so it overshoots a little) and 262144
+  bytes received by Linux; `make-disk.sh` works with an absolute
   `OUTDIR`.
 
 Results with the fast path: docs/integration-round2.md.
