@@ -50,6 +50,7 @@ extern int CPUType;
 extern std::string xpram_name;		// xpram_unix.cpp
 extern tm_time_t host_clock;		// timer_unix.cpp: Microseconds() base
 extern SERDPort *the_serd_port[2];	// serial.cpp
+extern int macbox_mac_resets;		// emul_op.cpp
 extern "C" void macbox_resume(M68kRegisters *r, const uint8 *fpu) __attribute__((noreturn));	// snapshot_asm.S
 extern "C" void macbox_fpu_save(uint8 *fpu);
 // .LinuxPTY driver (pty_macbox.cpp, Linux Terminal branch), if linked in
@@ -869,6 +870,7 @@ bool snapshot_restore_prepare(uint8 *scratch_base, uint32 scratch_size)
 
 void snapshot_resume(void)
 {
+	macbox_mac_resets = 1;			// the boot reset happened before the snapshot: a Restart ends macbox
 	macbox_vcpu.sr = resume_sr;		// = EmulatedSR
 	macbox_vcpu.pending = InterruptFlags ? 1 << 1 : 0;
 	printf("macbox: restore: resumed %.3f s after start\n", mono_now() - t_start);

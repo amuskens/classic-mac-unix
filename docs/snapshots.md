@@ -29,7 +29,8 @@ all clones until a clone writes to one; then that clone gets a private copy
 copy at boot and Mac OS writes some state there.
 
 Disks: the snapshot records each disk's identity (path, size, mtime for a
-file, CRC32 of the first 1 MB and the last 64 KB). From then on that disk is
+file, CRC32 of the first and the last 64 KB; a change in the middle of a
+block device with the same size is not detected). From then on that disk is
 the *base*. Every instance started from the snapshot gets a copy-on-write
 overlay: reads come from the base unless the block was written by this
 instance, writes go to the instance's own sparse delta file (section 5).
@@ -198,8 +199,9 @@ across runs (its header must match the base).
 
 Refused at restore, with a message naming the difference:
 - header magic/version/CRC, state CRC;
-- ROM: CRC32 and size of the ROM file;
-- macbox build: CRC32 and size of `/proc/self/exe`;
+- ROM: size, checksum (first long) and CRC32 of the first 64 KB of the ROM file;
+- macbox build: the GNU build-id note of the running binary (found through
+  `getauxval(AT_PHDR)`), so any rebuild invalidates old snapshots;
 - CPU type (from /proc/cpuinfo: an 040 snapshot has 040 code paths and
   CPUFlag) and RAM size;
 - prefs that shape the machine: rom, ramsize, modelid, cpu, fpu, disk list,
@@ -219,7 +221,16 @@ defeat demand paging and cost seconds on a 68030.
   clone are the page-cache pages of the snapshot file, shared by all clones.
 - On a tmpfs/initramfs root the snapshot file itself lives in RAM; the
   first clone costs only the pages it dirties.
-- The snapshot file holes (zero pages of the free Mac heap) cost nothing.
+- The snapshot file holes (zero pages of the free Mac heap) cost nothing
+  on disk. On tmpfs a read fault on a hole allocates a page in the file,
+  so the file grows by the zero pages the clones have touched (about
+  300 KB in the tests).
+- The test kernel has no `/proc/PID/smaps` (`CONFIG_PROC_PAGE_MONITOR` is
+  off to save memory), so the numbers in section 9 come from
+  `/proc/PID/status`: pages of the snapshot file mapped by a clone show as
+  `RssShmem` (the file is on the initramfs, i.e. shmem) and are the same
+  physical pages in every clone; `RssAnon` is the clone's private memory
+  (copied Mac pages, macbox heap, scratch, slirp).
 
 ## 8. Command line
 
@@ -242,4 +253,71 @@ overwrite each other's (or the origin's) PRAM.
 
 ## 9. Status and results
 
-See the end of this file (filled in with the test results).
+Prototype, working in QEMU q800 (68040, 128 MB, 800x600x8, `-icount
+shift=6`), System 7.5.3 disk, Mac RAM 32 MB, kernel personality on,
+on top of the integration branch at `7e6a7db`. Test driver:
+`tools/snapshot/snaptest.py --out out/snapN --icount 6`. All times are
+guest time printed by macbox (so they scale with the emulated CPU, not the
+Mac host); runs out/snap8 to out/snap11 agree within a few tenths.
+
+| | out/snap10 |
+|---|---|
+| cold boot, macbox start to first Finder idle (plain, no snapshot options) | **14.31 s** (snap9 14.24, snap8 14.06) |
+| same, origin instance (passthrough overlay) | 13.99 s |
+| restore, macbox start to resume | **2.02 s** (init 1.75, map 0.24, devices 0.02) |
+| restore, macbox start to first Finder idle | **2.04 s**; second clone while the first runs 2.50 s |
+| snapshot write (2640 KB non-zero of 33 MB RAM+ROM, through the bounce buffer) | 8.1 s; file 35 MB apparent, 3.2 MB allocated |
+| clone A (frame buffer) `/proc/PID/status` | RssShmem 2516 kB (shared snapshot pages), RssAnon 1988 kB |
+| clone B (headless) | RssShmem 2612 kB, RssAnon 1500 kB |
+
+So a clone starts about 7x faster than a cold boot, and most of its
+restore time is macbox's ordinary start-up (ROM load and patch, InitAll,
+frame buffer, slirp), which a cold boot also pays. Each further clone costs
+about 1.5-2 MB of private memory; the ~2.6 MB of Mac pages it reads are
+shared with the other clones.
+
+Tests (screenshots in out/snap9, out/snap10, out/snap11):
+- snapshot at the Finder: origin cold boots, the driver dismisses the
+  "not shut down properly" alert, the snapshot is taken 10 s after the first
+  Finder idle point and macbox exits (`origin exit 0`).
+- clone A restores on the frame buffer and shows the same Finder desktop
+  (`a-restored.png`). Mouse: the Apple menu opens by press-and-drag
+  (`a-menu-about.png`) and "About This Macintosh" opens its window
+  (`a-about.png`); keyboard: Cmd-W closes it (`a-closed.png`), Cmd-N makes
+  an "untitled folder" (`a-newfolder.png`); the menu-bar clock shows the
+  host's current time, not the snapshot's. In out/snap8, where the snapshot
+  had the "not shut down properly" alert up, a mouse click on its OK button
+  dismissed it in the clone (`a-ok-clicked.png`).
+- clone B restores headless from the same snapshot while A runs; its screen
+  (dumped through the control FIFO) still shows the snapshot's desktop
+  without A's folder (`b-headless.png`).
+- disks: both clones got their own delta; the base's first 16 MB have the
+  same MD5 before and after both clones ran (`BASE-UNCHANGED`).
+- ExtFS: in out/snap9 the Finder had the Unix volume's Desktop file open at
+  the snapshot; the clone reopened it (`reopened 1 ExtFS fork(s)`).
+
+Not done / known limits:
+- A snapshot of a clone (or a second snapshot of the same origin) is
+  refused: it would need chained deltas.
+- Refused, waiting at the idle point instead: CD-ROM with a medium, sound
+  (`nosound` required), open serial port with pending I/O, UDP tunnel
+  networking, an open `.LinuxPTY` session (terminal branch, once its hooks
+  are added).
+- Clones share the ExtFS directory (`extfs /home/mac`): it is host files,
+  not copy-on-write; two clones writing the same Unix file see each
+  other's writes.
+- slirp TCP connections do not survive a restore (section 4).
+- The base disk identity is size, mtime (files) and CRC32 of the first and
+  last 64 KB; other changes to a block-device base are not detected.
+- `pwrite()` from Mac memory at user address 0 fails with EFAULT on this
+  kernel (cause not investigated); macbox falls back to copying through a
+  256 KB buffer, which makes the write a few seconds slower.
+- No S50macbox integration (no boot-time "restore if a snapshot exists"),
+  and the snapshot and deltas live wherever the user puts them (on the
+  initramfs they are lost at power-off).
+- Only tested in QEMU q800 (68040). Not tested on the LC II/IIcx (68030,
+  10 MB). The code has no 040-only instructions; the FPU save/load
+  (FMOVEM) relies on the kernel's FPU emulation on the FPU-less LC II, as
+  all of macbox does. On a diskless machine the snapshot file's pages
+  live in RAM, so the snapshot costs its non-zero size (about 3 MB here)
+  in addition to the clones.

@@ -74,17 +74,24 @@ def sh(c, timeout=600, marker=None):
     if not ok: note(f"TIMEOUT: {c}")
     return ok
 
+MON = [None]
+
 def monitor(c):
-    s = socket.socket(socket.AF_UNIX); s.connect(mon); s.sendall(c.encode() + b"\n")
-    time.sleep(0.5); s.settimeout(0.5); out = b""
-    try:
-        while True:
-            d = s.recv(65536)
+    """One QEMU monitor command on a persistent connection; returns its output."""
+    def until_prompt():
+        out = b""
+        end = time.time() + 10
+        while not out.endswith(b"(qemu) ") and time.time() < end:
+            try: d = MON[0].recv(65536)
+            except socket.timeout: break
             if not d: break
             out += d
-    except OSError: pass
-    s.close()
-    return out.decode(errors="replace")
+        return out.decode(errors="replace")
+    if MON[0] is None:
+        MON[0] = socket.socket(socket.AF_UNIX); MON[0].connect(mon); MON[0].settimeout(10)
+        until_prompt()
+    MON[0].sendall(c.encode() + b"\n")
+    return until_prompt()
 
 def shot(name):
     p = f"{OUT}/{name}"
@@ -118,8 +125,8 @@ def ppm(path):
     return w, h, parts[3]
 
 def home():
-    # Pin the pointer to the top-left corner
-    for _ in range(6): monitor("mouse_move -120 -120"); time.sleep(0.15)
+    # Pin the pointer to the top-left corner (Mac pointer moves ~0.4 px per unit)
+    for _ in range(24): monitor("mouse_move -120 -120"); time.sleep(0.05)
     time.sleep(0.5)
 
 def move(x, y):
@@ -133,14 +140,14 @@ def move(x, y):
 def calibrate():
     """Measure how far the Mac pointer moves per mouse_move unit."""
     home(); shot("cal0")
-    move(160, 120); shot("cal1")
+    move(400, 300); shot("cal1")
     w, h, a = ppm(f"{OUT}/cal0.ppm"); _, _, b = ppm(f"{OUT}/cal1.ppm")
     pts = [(i % w, i // w) for i in range(0, w * h) if a[i*3:i*3+3] != b[i*3:i*3+3] and (i % w > 30 or i // w > 30)]
     if not pts:
         note("calibration: pointer did not move"); return False
     tx, ty = min(p[0] for p in pts), min(p[1] for p in pts)
-    SCALE[0], SCALE[1] = max(tx, 1) / 160, max(ty, 1) / 120
-    note(f"calibration: pointer tip at ({tx},{ty}) after (160,120): scale {SCALE[0]:.2f} x {SCALE[1]:.2f}")
+    SCALE[0], SCALE[1] = max(tx, 1) / 400, max(ty, 1) / 300
+    note(f"calibration: pointer tip at ({tx},{ty}) after (400,300): scale {SCALE[0]:.3f} x {SCALE[1]:.3f}")
     return True
 
 def click(x, y, double=False, hold=False):
@@ -150,6 +157,22 @@ def click(x, y, double=False, hold=False):
         monitor("mouse_button 1"); time.sleep(0.6); return
     for _ in range(2 if double else 1):
         monitor("mouse_button 1"); time.sleep(0.15); monitor("mouse_button 0"); time.sleep(0.25)
+
+def shutdown_a():
+    # Special > Shut Down (last item): the Mac flushes its disk cache to
+    # a.delta and macbox exits (EMUL_OP_SHUTDOWN)
+    click(232, 9, hold=True); time.sleep(1.5); shot("a-special-menu")
+    w, h, px = ppm(f"{OUT}/a-special-menu.ppm")
+    # the menu's bottom border is the first solid black row below the menu
+    # bar (its separators are dotted grey)
+    rows = [y for y in range(22, 400) if all(px[(y*w+x)*3] < 60 for x in range(225, 300))]
+    if rows:
+        bottom = rows[0]
+        note(f"Special menu bottom border at y={bottom}")
+        move(0, int(round((bottom - 5 - 9) / SCALE[1]))); time.sleep(1); shot("a-shutdown-item")
+    monitor("mouse_button 0")
+    sh("n=0; while kill -0 $(cat /tmp/s/a.pid) 2>/dev/null && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; echo A gone after $n s; tail -3 /tmp/s/a.log", 300)
+    shot("a-after-shutdown")
 
 if not pump(b"# ", 600):
     note("no shell prompt"); sys.exit(1)
@@ -161,7 +184,12 @@ sh("dd if=/dev/sda bs=1M count=16 2>/dev/null | md5sum > /tmp/s0.md5; cat /tmp/s
 
 # 1. cold boot + snapshot at the Finder, then exit
 note("origin: cold boot to the Finder, snapshot, exit")
-sh(f"({MB} --snapshot-save /tmp/s/finder.msnap --snapshot-when finder:5 --snapshot-exit > /tmp/s/origin.log 2>&1; echo origin exit $? >> /tmp/s/origin.log) & sleep 1")
+sh(f"({MB} --snapshot-save /tmp/s/finder.msnap --snapshot-when finder:10 --snapshot-exit > /tmp/s/origin.log 2>&1 & echo $! > /tmp/s/origin.pid; wait $!; echo origin exit $? >> /tmp/s/origin.log) & sleep 1")
+# The test image was not shut down cleanly, so the Finder starts with an
+# alert; dismiss it with Return before the snapshot (taken 10 s after the
+# Finder first goes idle)
+wait_log("/tmp/s/origin.log", "Finder idle", 400, "/tmp/s/origin.pid")
+time.sleep(2); monitor("sendkey ret"); time.sleep(1); shot("origin-finder")
 wait_log("/tmp/s/origin.log", "origin exit", 400)
 sh("grep -E 'macbox: (Finder|snapshot|kernel|overlay)|postponed|ERROR|SIG|exit' /tmp/s/origin.log | tail -30; ls -ls /tmp/s; du -k /tmp/s")
 if not os.path.exists(OUT) or b"written to" not in open(f"{OUT}/serial.log", "rb").read():
@@ -178,9 +206,6 @@ time.sleep(5)
 shot("a-restored")
 if a.clicks == "apple":
     calibrate()
-    # The snapshot was taken with the Finder's "not shut down properly"
-    # alert up (the test image was not shut down cleanly): click its OK button
-    click(554, 394); time.sleep(4); shot("a-ok-clicked")
     # Apple menu: press on the apple, drag to "About This Macintosh...", release
     click(20, 9, hold=True); time.sleep(1.5); shot("a-menu-open")
     move(0, int(round(20 / SCALE[1]))); time.sleep(1); shot("a-menu-about")
@@ -188,7 +213,9 @@ if a.clicks == "apple":
     time.sleep(5); shot("a-about")
     # Keyboard: Cmd-W closes the About window
     monitor("sendkey meta_l-w"); time.sleep(4); shot("a-closed")
-    # Cmd-N: the Finder makes a new folder on the desktop (writes the disk)
+    # Double-click the "Unix" volume icon (ExtFS) to open its window
+    click(760, 104, double=True); time.sleep(6); shot("a-unix-window")
+    # Cmd-N: the Finder makes a new folder (writes the disk)
     monitor("sendkey meta_l-n"); time.sleep(6); monitor("sendkey ret"); time.sleep(4); shot("a-newfolder")
 sh(SMAPS)
 
@@ -212,10 +239,23 @@ try:
 except Exception as e:
     note(f"b.ppm decode failed: {e}")
 
+if a.clicks == "apple":
+    note("clone A: Special > Shut Down")
+    shutdown_a()
+
 # 4. deltas and the frozen base
 sh("for d in /tmp/s/a.delta /tmp/s/b.delta; do macbox --overlay-info $d 2>&1 | tail -1; done; ls -ls /tmp/s; du -k /tmp/s/*")
+# Where is the new folder's name? Only in A's delta, not in B's, not in the base
+sh("for d in a b; do f=/tmp/s/$d.delta; info=$(macbox --overlay-info $f 2>&1 | tail -1); "
+   "first=$(echo \"$info\" | sed -n 's/.*first \\([0-9-]*\\) last \\([0-9-]*\\).*/\\1/p'); "
+   "last=$(echo \"$info\" | sed -n 's/.*first \\([0-9-]*\\) last \\([0-9-]*\\).*/\\2/p'); "
+   "doff=$(( ($(stat -c %s $f) - 234881024) / 512 )); "
+   "if [ \"$first\" -ge 0 ] 2>/dev/null; then echo $d.delta blocks $first..$last: untitled-folder hits $(dd if=$f bs=512 skip=$((doff+first)) count=$((last-first+1)) 2>/dev/null | grep -c 'untitled folder'); "
+   "for b in $(seq $first $last | head -4); do echo block $b: $d.delta $(dd if=$f bs=512 skip=$((doff+b)) count=1 2>/dev/null | md5sum | cut -c1-12) base $(dd if=/dev/sda bs=512 skip=$b count=1 2>/dev/null | md5sum | cut -c1-12); done; "
+   "echo base same range: untitled-folder hits $(dd if=/dev/sda bs=512 skip=$first count=$((last-first+1)) 2>/dev/null | grep -c 'untitled folder'); else echo $d.delta empty; fi; done", 600)
+
 sh("dd if=/dev/sda bs=1M count=16 2>/dev/null | md5sum > /tmp/s2.md5; cat /tmp/s1.md5 /tmp/s2.md5; cmp /tmp/s1.md5 /tmp/s2.md5 && echo BASE-UNCHANGED")
-sh("echo quit > /tmp/s/a.ctl; echo quit > /tmp/s/b.ctl; sleep 5; pidof macbox; tail -3 /tmp/s/a.log /tmp/s/b.log")
+sh("for c in a b; do kill -0 $(cat /tmp/s/$c.pid) 2>/dev/null && echo quit > /tmp/s/$c.ctl; done; sleep 5; pidof macbox; tail -3 /tmp/s/a.log /tmp/s/b.log")
 
 # 5. plain cold boot (no snapshot options) for the comparison
 if not a.skip_cold:
