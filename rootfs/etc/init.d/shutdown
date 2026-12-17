@@ -4,6 +4,9 @@
 # /var/log/macbox.log open for writing, which made the read-only remount of
 # a root on disk fail (EBUSY), so the ext2 root was never left clean.
 # Stop macbox first, sync, then remount / read-only.
+# The supervisor first, or it would start a new Mac (docs/crash-handling.md):
+# on SIGTERM it stops macbox and does not restart it.
+sup=$(cat /run/macbox/supervisor.pid 2>/dev/null) && kill -TERM "$sup" 2>/dev/null && usleep 200000
 pid=$(pidof macbox) && {
     echo "shutdown: stopping macbox"
     kill -TERM $pid 2>/dev/null

@@ -1,0 +1,30 @@
+#!/bin/sh
+# macbox-prepare-disk DISK: get the Mac's startup disk ready before macbox
+# starts (S50macbox; macbox-supervise runs it before every start, so also
+# after a crash). Moved here unchanged from S50macbox.
+#
+# macbox usually dies with the machine instead of shutting the Mac down. Mac OS
+# 7.5 (General Controls) keeps an invisible "Shutdown Check" file in the
+# startup volume's root while it runs and deletes it on a proper Shut Down; if
+# the file is there at startup it shows "This computer may not have been shut
+# down properly". Delete it before macbox starts. Linux mounts an uncleanly
+# unmounted HFS volume read-only, so mark the volume clean for the delete and
+# dirty again afterwards: Mac OS then still sees the unclean shutdown and checks
+# the volume (MountCheck) as it mounts it.
+# Add "shutdownwarn" to the kernel command line to skip all of this.
+DISK=$1
+if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
+    /usr/bin/hfsclean "$DISK" > /dev/null
+    was_dirty=$?
+    mkdir -p /tmp/macdisk
+    if mount -t hfs "$DISK" /tmp/macdisk 2>/dev/null; then
+        [ -e "/tmp/macdisk/Shutdown Check" ] && rm -f "/tmp/macdisk/Shutdown Check" &&
+            echo "macbox: removed Shutdown Check from $DISK"
+        umount /tmp/macdisk
+    fi
+    if [ $was_dirty = 10 ]; then
+        /usr/bin/hfsclean -d "$DISK" > /dev/null
+        echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
+    fi
+fi
+exit 0

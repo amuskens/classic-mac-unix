@@ -1,0 +1,27 @@
+#!/bin/sh
+# macbox-restart: get a fresh Mac (docs/crash-handling.md). Run as root,
+# e.g. over ssh or on the serial console when the Mac is stuck and the
+# restart keys (Control-Option-Command-Escape, held) do not help.
+# With a Mac running under macbox-supervise: stop it (SIGTERM, then SIGKILL
+# after 5 s); the supervisor starts a fresh one. With no supervisor (it gave
+# up after too many crashes): start the Mac again ($MACBOX_START, default
+# /etc/init.d/S50macbox).
+run=/run/macbox
+sup=$(cat $run/supervisor.pid 2>/dev/null)
+if [ -n "$sup" ] && kill -0 "$sup" 2>/dev/null; then
+    pid=$(cat $run/macbox.pid 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || { echo "macbox-restart: no Mac running (the supervisor is waiting to start one)"; exit 0; }
+    touch $run/restart-requested
+    kill -TERM "$pid"
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "macbox-restart: macbox did not stop; killing it"
+        kill -KILL "$pid"
+    fi
+    echo "macbox-restart: the supervisor is starting a fresh Mac"
+else
+    pidof macbox > /dev/null && { echo "macbox-restart: a macbox runs without a supervisor; stop it first" >&2; exit 1; }
+    echo "macbox-restart: starting the Mac"
+    exec ${MACBOX_START:-/etc/init.d/S50macbox}
+fi

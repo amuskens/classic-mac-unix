@@ -1,0 +1,153 @@
+#!/bin/sh
+# macbox-supervise [--prepare CMD] [--log FILE] -- COMMAND [ARGS...]
+#
+# Runs the Mac (COMMAND, normally "nice -n 5 /usr/bin/macbox --config ...")
+# and gets a fresh one when it ends (docs/crash-handling.md):
+#
+#   exit 0   the Mac restarted (Special > Restart, a system error's Restart):
+#            start it again at once
+#   exit 80  the Mac was shut down (Special > Shut Down): power off Linux
+#   exit 81  the user forced a restart (restart keys, "not responding" box,
+#            macbox-restart): crash report, start again at once
+#   other    a crash (signal, or macbox's own error exit): crash report,
+#            start again after a delay that doubles each time; after
+#            MACBOX_MAX_CRASHES crashes in MACBOX_CRASH_WINDOW seconds stop
+#            and say so on the screen
+#
+# CMD (--prepare) runs before every start (S50macbox: macbox-prepare-disk).
+# Run as root. Environment (defaults): MACBOX_MAX_CRASHES (5),
+# MACBOX_CRASH_WINDOW (600), MACBOX_ON_SHUTDOWN (poweroff; "halt", or
+# "exit" to just return), MACBOX_SUPERVISE=0 (start once, no restarts).
+prepare= log=/var/log/macbox.log
+while [ $# -gt 0 ]; do
+    case $1 in
+    --prepare) prepare=$2; shift 2;;
+    --log) log=$2; shift 2;;
+    --) shift; break;;
+    *) break;;
+    esac
+done
+[ $# -gt 0 ] || { echo "usage: macbox-supervise [--prepare CMD] [--log FILE] -- COMMAND..." >&2; exit 2; }
+command="$*"
+
+max_crashes=${MACBOX_MAX_CRASHES:-5}
+window=${MACBOX_CRASH_WINDOW:-600}
+run=/run/macbox
+reports=/var/log/macbox
+mkdir -p "$run" "$reports"
+echo $$ > "$run/supervisor.pid"
+
+# Messages go to the log of crashes, the system console and the screen (the
+# current virtual terminal: the Mac's screen is a text console again as
+# soon as macbox has gone).
+say() {
+    echo "macbox-supervise: $*" >> "$reports/supervise.log"
+    echo "macbox-supervise: $*" > /dev/console 2>/dev/null
+    [ /dev/tty0 -ef /dev/console ] || echo "macbox-supervise: $*" > /dev/tty0 2>/dev/null
+}
+screen() {	# clear the screen and show a message (text console)
+    { printf '\033[2J\033[H\n'; for l; do printf '  %s\n' "$l"; done; echo; } > /dev/tty0 2>/dev/null
+}
+
+stopping= pid=
+trap 'stopping=1; [ -n "$pid" ] && kill -TERM $pid 2>/dev/null' TERM INT HUP
+
+crashes=		# times of recent crashes (seconds since boot)
+delay=2
+starts=0
+now() { cut -d. -f1 /proc/uptime; }
+signame() { kill -l "$1" 2>/dev/null || echo "$1"; }
+
+report() {	# report KIND STATUS UPTIME: crash report, returns its path in $rpt
+    rpt="$reports/crash-$(date +%Y%m%d-%H%M%S).txt"
+    {
+        echo "macbox crash report ($1)"
+        echo "date:        $(date)"
+        if [ "$2" -gt 128 ]; then echo "ended by:    signal $(signame $(($2 - 128))) ($2)"
+        else echo "exit status: $2"; fi
+        echo "Mac ran for: $3 s (start $starts since boot)"
+        echo "Linux up:    $(now) s; $(free -k | awk '/Mem:/ { printf "RAM %d KB, %d KB free", $2, $4 }')"
+        echo "command:     $command"
+        echo
+        echo "--- last 80 lines of $log"
+        tail -n 80 "$log" 2>/dev/null
+        echo
+        echo "--- kernel messages (last 20)"
+        dmesg 2>/dev/null | tail -n 20
+    } > "$rpt" 2>&1
+    # keep the newest 20
+    ls -1t "$reports"/crash-*.txt 2>/dev/null | sed 1,20d | while read -r f; do rm -f "$f"; done
+}
+
+while :; do
+    [ -n "$stopping" ] && break
+    [ -n "$prepare" ] && $prepare
+    rm -f "$run/restart-requested"
+    starts=$((starts + 1))
+    t0=$(now)
+    # keep the previous run's log next to this one
+    [ -f "$log" ] && mv -f "$log" "$log.1"
+    "$@" > "$log" 2>&1 &
+    pid=$!
+    echo $pid > "$run/macbox.pid"
+    # wait returns early when a trapped signal arrives: wait until it is gone
+    while :; do
+        wait $pid; st=$?
+        kill -0 $pid 2>/dev/null || break
+    done
+    pid=
+    rm -f "$run/macbox.pid"
+    ran=$(($(now) - t0))
+    if [ -n "$stopping" ]; then
+        say "stopped (macbox status $st)"
+        break
+    fi
+    [ -f "$run/restart-requested" ] && [ $st != 0 ] && st=81
+    [ "${MACBOX_SUPERVISE:-1}" = 0 ] && { say "macbox exited with status $st (log: $log); not restarting"; exit $st; }
+    case $st in
+    0)
+        say "the Mac restarted; starting it again"
+        delay=2
+        continue;;
+    80)
+        say "the Mac was shut down"
+        case ${MACBOX_ON_SHUTDOWN:-poweroff} in
+        exit) rm -f "$run/supervisor.pid"; exit 0;;
+        halt) screen "The Mac has been shut down." "Linux is stopping."; halt;;
+        *) screen "The Mac has been shut down." "Linux is stopping; it is safe to switch off when the screen goes dark."; poweroff;;
+        esac
+        # init is stopping everything now
+        rm -f "$run/supervisor.pid"
+        exit 0;;
+    81)
+        report "forced restart" $st $ran
+        say "restart forced by the user; starting a fresh Mac (report: $rpt)"
+        continue;;
+    esac
+    # a crash
+    t=$(now)
+    report crash $st $ran
+    keep=
+    for c in $crashes; do [ $((t - c)) -lt "$window" ] && keep="$keep $c"; done
+    crashes="$keep $t"
+    n=$(echo $crashes | wc -w)
+    if [ $st -gt 128 ]; then why="it was ended by signal $(signame $((st - 128)))"; else why="macbox exited with status $st"; fi
+    if [ "$n" -ge "$max_crashes" ]; then
+        say "$n crashes in $window s; giving up (last: $why; report: $rpt)"
+        screen "The Mac crashed $n times in $((window / 60)) minutes, so it was not started again." \
+               "Last crash: $why after $ran s." \
+               "Crash reports: $reports/ (newest: $(basename "$rpt"))." \
+               "" \
+               "To start it again: macbox-restart (as root), or restart the computer."
+        rm -f "$run/supervisor.pid"
+        exit 1
+    fi
+    say "the Mac crashed ($why after $ran s, $n in the last $window s); starting it again in $delay s (report: $rpt)"
+    screen "The Mac quit unexpectedly: $why." "A fresh Mac starts in $delay seconds." "Report: $rpt"
+    # a Mac that ran for a while before crashing starts the back-off afresh
+    [ "$ran" -ge "$window" ] && delay=2
+    sleep $delay &
+    wait $!
+    delay=$((delay * 2)); [ $delay -gt 60 ] && delay=60
+done
+rm -f "$run/supervisor.pid"

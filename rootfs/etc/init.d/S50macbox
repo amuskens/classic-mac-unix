@@ -6,30 +6,9 @@ grep -qw macbox /proc/cmdline || exit 0
 [ -x /usr/bin/macbox ] || { echo "macbox: not installed"; exit 0; }
 [ -f /etc/macbox/ROM ] || { echo "macbox: no ROM in /etc/macbox/ROM"; exit 0; }
 [ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }
-# macbox usually dies with the machine instead of shutting the Mac down. Mac OS
-# 7.5 (General Controls) keeps an invisible "Shutdown Check" file in the
-# startup volume's root while it runs and deletes it on a proper Shut Down; if
-# the file is there at startup it shows "This computer may not have been shut
-# down properly". Delete it before macbox starts. Linux mounts an uncleanly
-# unmounted HFS volume read-only, so mark the volume clean for the delete and
-# dirty again afterwards: Mac OS then still sees the unclean shutdown and checks
-# the volume (MountCheck) as it mounts it.
-# Add "shutdownwarn" to the kernel command line to skip all of this.
+# Shutdown Check / dirty-volume handling: macbox-prepare-disk (run by the
+# supervisor before every start, so also after a crash).
 DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
-if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
-    /usr/bin/hfsclean "$DISK" > /dev/null
-    was_dirty=$?
-    mkdir -p /tmp/macdisk
-    if mount -t hfs "$DISK" /tmp/macdisk 2>/dev/null; then
-        [ -e "/tmp/macdisk/Shutdown Check" ] && rm -f "/tmp/macdisk/Shutdown Check" &&
-            echo "macbox: removed Shutdown Check from $DISK"
-        umount /tmp/macdisk
-    fi
-    if [ $was_dirty = 10 ]; then
-        /usr/bin/hfsclean -d "$DISK" > /dev/null
-        echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
-    fi
-fi
 # The folder shared with the Mac as its "Unix" volume (extfs in the prefs).
 SHARE=$(awk '$1 == "extfs" { print $2; exit }' /etc/macbox/prefs)
 [ -n "$SHARE" ] && mkdir -p "$SHARE"
@@ -49,8 +28,10 @@ if [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
     ramarg="--ramsize $ram"
     echo "macbox: ${mem} MB RAM, Mac gets $ram MB"
 fi
+# macbox-supervise starts the Mac again when it restarts or crashes, and
+# powers off when it is shut down (docs/crash-handling.md)
 (
     cd /root
-    HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs $ramarg > /var/log/macbox.log 2>&1
-    echo "macbox exited with status $? (log: /var/log/macbox.log)" > /dev/console
+    HOME=/root exec /usr/sbin/macbox-supervise --prepare "/usr/sbin/macbox-prepare-disk $DISK" -- \
+        nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs $ramarg
 ) &
