@@ -12,7 +12,16 @@
 #   other    a crash (signal, or macbox's own error exit): crash report,
 #            start again after a delay that doubles each time; after
 #            MACBOX_MAX_CRASHES crashes in MACBOX_CRASH_WINDOW seconds stop
-#            and say so on the screen
+#            and say so on the screen; the restart keys (or macbox-restart)
+#            then start it again
+#   0 after less than MACBOX_MIN_RUN (10) seconds: counted as a crash too,
+#            so a Mac that "restarts" at once for ever is not run in a loop
+#
+# macbox puts the console back into text mode when it quits, but not when
+# it is killed (SIGKILL, the OOM killer): macbox-console text does it here
+# after every exit, so the messages below are seen. While no Mac runs
+# (back-off, given up), macbox-console waitkey watches for the restart keys
+# (Control-Option-Command-Escape, held) without grabbing the keyboard.
 #
 # CMD (--prepare) runs before every start (S50macbox: macbox-prepare-disk).
 # Run as root. Environment (defaults): MACBOX_MAX_CRASHES (5),
@@ -35,7 +44,15 @@ window=${MACBOX_CRASH_WINDOW:-600}
 run=/run/macbox
 reports=/var/log/macbox
 mkdir -p "$run" "$reports"
+old=$(cat "$run/supervisor.pid" 2>/dev/null)
+if [ -n "$old" ] && [ "$old" != $$ ] && grep -q macbox-supervise "/proc/$old/cmdline" 2>/dev/null; then
+    echo "macbox-supervise: already running (pid $old); not starting a second Mac" >&2
+    exit 1
+fi
 echo $$ > "$run/supervisor.pid"
+# keep the supervisor's own log short (one line per restart)
+[ -f "$reports/supervise.log" ] && tail -n 200 "$reports/supervise.log" > "$reports/supervise.log.new" &&
+    mv -f "$reports/supervise.log.new" "$reports/supervise.log"
 
 # Messages go to the log of crashes, the system console and the screen (the
 # current virtual terminal: the Mac's screen is a text console again as
@@ -49,8 +66,33 @@ screen() {	# clear the screen and show a message (text console)
     { printf '\033[2J\033[H\n'; for l; do printf '  %s\n' "$l"; done; echo; } > /dev/tty0 2>/dev/null
 }
 
-stopping= pid=
-trap 'stopping=1; [ -n "$pid" ] && kill -TERM $pid 2>/dev/null' TERM INT HUP
+console() { command -v macbox-console > /dev/null && macbox-console "$@"; }
+# wait_keys SECS: wait SECS seconds (0: for ever) or until the restart keys
+# are held (returns 0) or macbox-restart sends USR1 (returns 0)
+wait_keys() {
+    wake=
+    if command -v macbox-console > /dev/null; then
+        macbox-console waitkey "$1" < /dev/null &
+    elif [ "$1" -gt 0 ]; then
+        sleep "$1" &
+    else
+        while :; do sleep 3600; done &
+    fi
+    waiter=$!
+    wait $waiter; w=$?
+    kill $waiter 2>/dev/null; wait $waiter 2>/dev/null
+    waiter=
+    [ -n "$wake" ] && return 0
+    return $w
+}
+
+stopping= pid= waiter= wake=
+trap 'stopping=1; [ -n "$pid" ] && kill -TERM $pid 2>/dev/null; [ -n "$waiter" ] && kill $waiter 2>/dev/null' TERM INT
+# a hang-up of the session that started us (macbox-restart over ssh) must
+# not stop the Mac
+trap '' HUP
+# macbox-restart: start now (back-off or given up)
+trap 'wake=1; [ -n "$waiter" ] && kill $waiter 2>/dev/null' USR1
 
 crashes=		# times of recent crashes (seconds since boot)
 delay=2
@@ -82,6 +124,8 @@ report() {	# report KIND STATUS UPTIME: crash report, returns its path in $rpt
 while :; do
     [ -n "$stopping" ] && break
     [ -n "$prepare" ] && $prepare
+    # a TERM during prepare (shutdown) must not start a Mac
+    [ -n "$stopping" ] && break
     rm -f "$run/restart-requested"
     starts=$((starts + 1))
     t0=$(now)
@@ -98,18 +142,26 @@ while :; do
     pid=
     rm -f "$run/macbox.pid"
     ran=$(($(now) - t0))
+    # a killed macbox leaves the console in graphics mode (frozen picture)
+    console text
     if [ -n "$stopping" ]; then
         say "stopped (macbox status $st)"
         break
     fi
     [ -f "$run/restart-requested" ] && [ $st != 0 ] && st=81
     [ "${MACBOX_SUPERVISE:-1}" = 0 ] && { say "macbox exited with status $st (log: $log); not restarting"; exit $st; }
-    case $st in
-    0)
+    min_run=${MACBOX_MIN_RUN:-10}
+    if [ $st = 0 ] && [ "$ran" -lt "$min_run" ]; then
+        st=0 short=1	# a crash, below
+    else
+        short=
+    fi
+    case $st:$short in
+    0:)
         say "the Mac restarted; starting it again"
         delay=2
         continue;;
-    80)
+    80:)
         say "the Mac was shut down"
         case ${MACBOX_ON_SHUTDOWN:-poweroff} in
         exit) rm -f "$run/supervisor.pid"; exit 0;;
@@ -119,7 +171,7 @@ while :; do
         # init is stopping everything now
         rm -f "$run/supervisor.pid"
         exit 0;;
-    81)
+    81:)
         report "forced restart" $st $ran
         say "restart forced by the user; starting a fresh Mac (report: $rpt)"
         continue;;
@@ -131,23 +183,30 @@ while :; do
     for c in $crashes; do [ $((t - c)) -lt "$window" ] && keep="$keep $c"; done
     crashes="$keep $t"
     n=$(echo $crashes | wc -w)
-    if [ $st -gt 128 ]; then why="it was ended by signal $(signame $((st - 128)))"; else why="macbox exited with status $st"; fi
+    if [ -n "$short" ]; then why="the Mac restarted only $ran s after it started"
+    elif [ $st -gt 128 ]; then why="it was ended by signal $(signame $((st - 128)))"
+    elif [ $st = 8 ]; then why="the emulator hit a fatal error (status 8)"
+    else why="macbox exited with status $st"; fi
     if [ "$n" -ge "$max_crashes" ]; then
         say "$n crashes in $window s; giving up (last: $why; report: $rpt)"
         screen "The Mac crashed $n times in $((window / 60)) minutes, so it was not started again." \
                "Last crash: $why after $ran s." \
                "Crash reports: $reports/ (newest: $(basename "$rpt"))." \
                "" \
-               "To start it again: macbox-restart (as root), or restart the computer."
-        rm -f "$run/supervisor.pid"
-        exit 1
+               "To start it again: hold Control-Option-Command-Escape," \
+               "or run macbox-restart (as root), or restart the computer."
+        wait_keys 0
+        [ -n "$stopping" ] && break
+        say "starting the Mac again (restart keys or macbox-restart)"
+        crashes= delay=2
+        continue
     fi
     say "the Mac crashed ($why after $ran s, $n in the last $window s); starting it again in $delay s (report: $rpt)"
-    screen "The Mac quit unexpectedly: $why." "A fresh Mac starts in $delay seconds." "Report: $rpt"
+    screen "The Mac quit unexpectedly: $why." "A fresh Mac starts in $delay seconds" \
+           "(hold Control-Option-Command-Escape to start it now)." "Report: $rpt"
     # a Mac that ran for a while before crashing starts the back-off afresh
     [ "$ran" -ge "$window" ] && delay=2
-    sleep $delay &
-    wait $!
+    wait_keys $delay && say "started early (restart keys or macbox-restart)"
     delay=$((delay * 2)); [ $delay -gt 60 ] && delay=60
 done
 rm -f "$run/supervisor.pid"

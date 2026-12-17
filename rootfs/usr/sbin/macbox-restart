@@ -3,14 +3,20 @@
 # e.g. over ssh or on the serial console when the Mac is stuck and the
 # restart keys (Control-Option-Command-Escape, held) do not help.
 # With a Mac running under macbox-supervise: stop it (SIGTERM, then SIGKILL
-# after 5 s); the supervisor starts a fresh one. With no supervisor (it gave
-# up after too many crashes): start the Mac again ($MACBOX_START, default
-# /etc/init.d/S50macbox).
+# after 5 s); the supervisor starts a fresh one. With the supervisor waiting
+# (back-off after a crash, or given up after too many): SIGUSR1 tells it to
+# start the Mac now. With no supervisor at all: start the Mac again
+# ($MACBOX_START, default /etc/init.d/S50macbox).
 run=/run/macbox
 sup=$(cat $run/supervisor.pid 2>/dev/null)
 if [ -n "$sup" ] && kill -0 "$sup" 2>/dev/null; then
     pid=$(cat $run/macbox.pid 2>/dev/null)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || { echo "macbox-restart: no Mac running (the supervisor is waiting to start one)"; exit 0; }
+    if ! { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }; then
+        # waiting before the next start, or given up after too many crashes
+        kill -USR1 "$sup"
+        echo "macbox-restart: the supervisor is starting the Mac now"
+        exit 0
+    fi
     touch $run/restart-requested
     kill -TERM "$pid"
     i=0
