@@ -64,7 +64,8 @@ fail=
 pings=$(sed -n '/^==7778/,/^==7780/p' "$OUT/result.txt" | sed -n 's/.*ICMP echo [0-9.]*: \([0-9]*\)\/10 replies.*/\1/p' | head -1)
 [ "${pings:-0}" -ge "${MIN_PINGS:-10}" ] || fail="$fail pings ${pings:-none}/10;"
 down=$(sed -n '/^==7778/,/^==7780/p' "$OUT/result.txt" | sed -n 's/.*received \([0-9]*\) bytes in .* KB\/s.*/\1/p' | head -1)
-[ "${down:-0}" = 262144 ] || fail="$fail download ${down:-none} bytes;"
+# NetTest reads 4 KB at a time until it has 256 KB, so it may get a little more
+[ "${down:-0}" -ge 262144 ] || fail="$fail download ${down:-none} bytes;"
 up=$(sed -n 's/^==7780 bytes received by Linux: *\([0-9]*\).*/\1/p' "$OUT/result.txt" | head -1)
 [ "${up:-0}" = 262144 ] || fail="$fail upload ${up:-none} bytes reached Linux;"
 if [ -n "$fail" ]; then

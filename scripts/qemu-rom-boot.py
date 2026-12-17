@@ -13,6 +13,11 @@ TEXT appears on the serial console. --at SECS:CMD types CMD + Return on the
 serial console SECS after TEXT was seen ("+SECS") or after start ("SECS").
 --mon SECS:CMD runs a QEMU monitor command at SECS after start.
 --pram FILE keeps the 256-byte PRAM in FILE (if=mtd; created zeroed).
+--pram32 (with --pram): make sure FILE holds a valid PRAM with 32-bit
+addressing (byte 0x8A = 0x45): a missing or uninitialised file gets the
+defaults the Quadra ROM writes under QEMU, with 32-bit addressing on. With
+a zeroed PRAM the ROM starts in 24-bit mode and Penguin stops on its
+24-bit warning (docs/disk-boot.md).
 """
 import argparse, os, socket, subprocess, sys, time
 
@@ -28,6 +33,7 @@ ap.add_argument("--after", type=float, default=0, help="seconds to keep running 
 ap.add_argument("--at", action="append", default=[])
 ap.add_argument("--mon", action="append", default=[])
 ap.add_argument("--pram")
+ap.add_argument("--pram32", action="store_true", help="--pram FILE: valid PRAM with 32-bit addressing")
 ap.add_argument("--graphic", default="800x600x8")
 ap.add_argument("--keep-overlay", action="store_true", help="keep OUT/disk-overlay.qcow2 (the disk after this run)")
 a = ap.parse_args()
@@ -45,9 +51,29 @@ args = ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-bios", a.rom,
         "-monitor", f"unix:{mon},server,nowait",
         "-nic", "user,model=dp83932",
         "-drive", f"file={ovl},format=qcow2,if=none,id=hd0", "-device", "scsi-hd,drive=hd0,scsi-id=0"]
+# PRAM the Quadra ROM (F1ACAD13) writes under QEMU q800 on a first boot
+# ("NuMc" validity bytes at 0x0C), with byte 0x8A = 0x45 (32-bit addressing)
+PRAM32 = bytes.fromhex(
+    "00004f4800000000138800cc4e754d63a8000101cc0acc0a0000000000026300"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "000000000000003b83cbcb080800000000000000000000000000000000000000"
+    "000000000000000000000000000000000000000000000001ffffffdf00000000"
+    "0000000000000000000045000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000005898000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000")
+assert len(PRAM32) == 256 and PRAM32[0x8A] == 0x45 and PRAM32[12:16] == b"NuMc"
+if a.pram32 and not a.pram:
+    sys.exit("--pram32 needs --pram FILE")
 if a.pram:
     if not os.path.exists(a.pram):
-        open(a.pram, "wb").write(bytes(256))
+        open(a.pram, "wb").write(PRAM32 if a.pram32 else bytes(256))
+    elif a.pram32:
+        p = bytearray(open(a.pram, "rb").read())
+        if len(p) != 256 or p[12:16] != b"NuMc":
+            p = bytearray(PRAM32)
+        p[0x8A] = 0x45
+        open(a.pram, "wb").write(p)
     args += ["-drive", f"file={os.path.abspath(a.pram)},format=raw,if=mtd"]
 print(" ".join(args))
 qemu = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
@@ -58,7 +84,13 @@ seen_at = None
 buf = b""
 
 def monitor(cmd):
-    s = socket.socket(socket.AF_UNIX); s.connect(mon); s.sendall(cmd.encode() + b"\n")
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(mon)
+    except OSError:      # QEMU already gone (e.g. after "poweroff")
+        s.close()
+        return ""
+    s.sendall(cmd.encode() + b"\n")
     time.sleep(0.5); s.settimeout(0.5); out = b""
     try:
         while True:

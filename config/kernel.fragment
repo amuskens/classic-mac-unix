@@ -105,6 +105,9 @@ CONFIG_MISC_FILESYSTEMS=y
 CONFIG_HFS_FS=y
 CONFIG_HFSPLUS_FS=y
 CONFIG_EXT2_FS=y
+# /init runs "e2fsck -p" on the root while it is mounted read-only; without
+# this the kernel refuses to open a mounted block device for writing (EBUSY)
+CONFIG_BLK_DEV_WRITE_MOUNTED=y
 CONFIG_BLK_DEV_LOOP=y
 
 # --- Network: onboard SONIC/MACE, NuBus 8390 cards ---
@@ -132,5 +135,10 @@ CONFIG_M68K_MACOS_PERSONALITY=y
 # Smaller kernel hash tables and allocator; see docs/disk-boot.md for numbers.
 CONFIG_BASE_SMALL=y
 CONFIG_SLUB_TINY=y
-# 65536 entries = 256 KB at boot ("Table-perturb hash table"); 256 is plenty
-CONFIG_INET_TABLE_PERTURB_ORDER=8
+# TCP source-port perturbation table: the default order 16 is 65536 entries,
+# 256 KB of RAM at boot. Order 10 (1024 entries, 4 KB) keeps most of the
+# protection upstream added for CVE-2022-32296 (tracking a client by the
+# source ports it picks): with 2^order slots an observer needs on the order
+# of 2^order connections to map them, and a 10 MB Mac makes few. Below 10
+# the table is small enough to map quickly; don't go lower.
+CONFIG_INET_TABLE_PERTURB_ORDER=10

@@ -120,6 +120,32 @@ if [ -f "$SRC/images/quadra.rom" ]; then
     cp "$SRC/images/quadra.rom" "$OUT/rootfs-extra/etc/macbox/ROM"
 fi
 
+# --------------------------------------------------------------- e2fsck
+# Static m68k e2fsck for the ext2 root on disk (scripts/make-hda.sh puts it
+# into the disk's root filesystem; /init runs "e2fsck -p" before mounting /
+# read-write). Not in the initramfs: it would only cost RAM there.
+E2FS_VERSION=${E2FS_VERSION:-1.47.2}
+E2FS_SHA256=08242e64ca0e8194d9c1caad49762b19209a06318199b63ce74ae4ef2d74e63c
+EDIR=$WORK/e2fsprogs-$E2FS_VERSION
+if [ "${SKIP_E2FSCK:-0}" != 1 ] && [ ! -x "$WORK/e2fsck.static" ]; then
+    fetch "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v$E2FS_VERSION/e2fsprogs-$E2FS_VERSION.tar.xz" \
+          "$WORK/dl/e2fsprogs-$E2FS_VERSION.tar.xz"
+    if [ "$E2FS_VERSION" = 1.47.2 ]; then
+        echo "$E2FS_SHA256  $WORK/dl/e2fsprogs-$E2FS_VERSION.tar.xz" | sha256sum -c --quiet
+    fi
+    rm -rf "$EDIR" && tar -C "$WORK" -xf "$WORK/dl/e2fsprogs-$E2FS_VERSION.tar.xz"
+    (cd "$EDIR" && CFLAGS="-m68030 -Os" ./configure -q --host=m68k-linux-gnu --disable-nls \
+        --disable-fuse2fs --disable-uuidd --disable-fsck --disable-defrag --disable-imager \
+        --disable-resizer --disable-debugfs --disable-e2initrd-helper --disable-tdb \
+        --disable-elf-shlibs --without-libarchive --without-udev-rules-dir \
+        --without-crond-dir --without-systemd-unit-dir >/dev/null &&
+     make -s -j"$JOBS" libs >/dev/null && make -s -C e2fsck e2fsck.static >/dev/null)
+    m68k-linux-gnu-strip -o "$WORK/e2fsck.static" "$EDIR/e2fsck/e2fsck.static"
+fi
+if [ -x "$WORK/e2fsck.static" ]; then
+    mkdir -p "$OUT/e2fsck" && cp "$WORK/e2fsck.static" "$OUT/e2fsck/e2fsck"
+fi
+
 # --------------------------------------------------------------- rootfs
 mkdir -p "$ROOT"/{dev,proc,sys,tmp,run,root,mnt,var/log,etc}
 rsync -a "$SRC/rootfs/" "$ROOT/"
