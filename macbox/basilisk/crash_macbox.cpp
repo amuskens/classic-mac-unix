@@ -44,6 +44,7 @@ extern void macbox_request_sample(void);
 static bool key_ctrl[2], key_opt[2], key_cmd[2], key_esc, key_power;
 static int64 restart_down_ms;		// when the combination became complete (0: not held)
 static int hang_secs = HANG_SECS_DEFAULT;	// 0: watchdog off
+static bool counters_ok;		// macbox_mac_atraps() counts
 
 static int64 now_ms(void)
 {
@@ -54,9 +55,10 @@ static int64 now_ms(void)
 
 void CrashInit(void)
 {
+	counters_ok = macbox_mac_counters_ok();
 	if (const char *s = getenv("MACBOX_HANG_SECS"))
 		hang_secs = atoi(s);
-	if (hang_secs && !macbox_mac_counters_ok()) {
+	if (hang_secs && !counters_ok) {
 		printf("macbox: hang watchdog off (no Mac progress counters, MACBOX_PERSONALITY=nostats)\n");
 		hang_secs = 0;
 	} else if (hang_secs)
@@ -232,11 +234,72 @@ void CrashResetWatchdog(void)
 	last_progress_ms = now_ms();
 }
 
+/*
+ *  The Mac's own system error box ("Sorry, a system error occurred"). The
+ *  ROM's handler sets low-memory flag $BFF bit 7, draws the box, waits for
+ *  a click on a button in a loop that calls nothing (no A-line traps),
+ *  tracks the button (traps) and calls the button's procedure, then clears
+ *  bit 7. The Restart procedure that Mac OS installs runs Mac OS code
+ *  first, and when the error hit in the middle of a File Manager call, that
+ *  code waits for ever for the File Manager (docs/crash-handling.md): the
+ *  button stays highlighted and nothing else happens. So once the box has
+ *  settled (no trap for ERRBOX_QUIET_MS), traps again mean someone is
+ *  using it; if it is still up ERRBOX_RESTART_MS after that, the Mac did
+ *  not restart (or resume) itself, and macbox restarts it.
+ */
+
+#define ERRBOX_QUIET_MS 2000
+#define ERRBOX_RESTART_MS 10000
+
+static int errbox_state;	// 0 no box, 1 being drawn, 2 waiting for a click, 3 in use
+static uint32 errbox_traps;
+static int64 errbox_ms;
+
+static void errbox_poll(int64 now)
+{
+	if (!(ReadMacInt8(0xbff) & 0x80)) {
+		if (errbox_state >= 2)
+			fprintf(stderr, "macbox: system error box gone\n");
+		errbox_state = 0;
+		return;
+	}
+	uint32 p = macbox_mac_atraps();
+	switch (errbox_state) {
+		case 0:
+			errbox_state = 1;
+			errbox_traps = p;
+			errbox_ms = now;
+			break;
+		case 1:
+			if (p != errbox_traps) {
+				errbox_traps = p;
+				errbox_ms = now;
+			} else if (now - errbox_ms >= ERRBOX_QUIET_MS) {
+				errbox_state = 2;
+				fprintf(stderr, "macbox: system error box up, waiting for a click\n");
+			}
+			break;
+		case 2:
+			if (p != errbox_traps) {
+				errbox_state = 3;
+				errbox_ms = now;
+				fprintf(stderr, "macbox: system error box: button pressed\n");
+			}
+			break;
+		case 3:
+			if (now - errbox_ms >= ERRBOX_RESTART_MS)
+				force_restart("system error box: still up 10 s after its button was pressed");
+			break;
+	}
+}
+
 void CrashPoll(void)
 {
 	int64 now = now_ms();
 	if (restart_down_ms && now - restart_down_ms >= RESTART_HOLD_MS)
 		force_restart("restart keys held");
+	if (counters_ok)
+		errbox_poll(now);
 	if (!hang_secs)
 		return;
 	uint32 p = macbox_mac_atraps();
