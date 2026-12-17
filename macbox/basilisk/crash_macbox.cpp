@@ -41,6 +41,7 @@ extern void macbox_request_sample(void);
 #define RESTART_HOLD_MS 1500		// the restart keys must be held this long
 #define HANG_SECS_DEFAULT 60
 
+static volatile uint32 mouse_presses;	// mouse button presses seen (input thread)
 static bool key_ctrl[2], key_opt[2], key_cmd[2], key_esc, key_power;
 static int64 restart_down_ms;		// when the combination became complete (0: not held)
 static int hang_secs = HANG_SECS_DEFAULT;	// 0: watchdog off
@@ -183,6 +184,10 @@ bool CrashKey(int code, int value)
 {
 	bool down = value != 0;		// 1 press, 2 autorepeat, 0 release
 	switch (code) {
+		case BTN_LEFT: case BTN_RIGHT: case BTN_MIDDLE:
+			if (value == 1)
+				mouse_presses++;
+			return false;
 		case KEY_LEFTCTRL: key_ctrl[0] = down; break;
 		case KEY_RIGHTCTRL: key_ctrl[1] = down; break;
 		case KEY_LEFTALT: key_opt[0] = down; break;
@@ -243,16 +248,18 @@ void CrashResetWatchdog(void)
  *  first, and when the error hit in the middle of a File Manager call, that
  *  code waits for ever for the File Manager (docs/crash-handling.md): the
  *  button stays highlighted and nothing else happens. So once the box has
- *  settled (no trap for ERRBOX_QUIET_MS), traps again mean someone is
- *  using it; if it is still up ERRBOX_RESTART_MS after that, the Mac did
- *  not restart (or resume) itself, and macbox restarts it.
+ *  settled (no trap for ERRBOX_QUIET_MS), a mouse button press means
+ *  someone is using it; if it is still up ERRBOX_RESTART_MS after that, the
+ *  Mac did not restart (or resume) itself, and macbox restarts it.
+ *  (Traps are no sign of a click: moving the mouse over the box makes
+ *  some.)
  */
 
 #define ERRBOX_QUIET_MS 2000
 #define ERRBOX_RESTART_MS 10000
 
 static int errbox_state;	// 0 no box, 1 being drawn, 2 waiting for a click, 3 in use
-static uint32 errbox_traps;
+static uint32 errbox_traps, errbox_presses;
 static int64 errbox_ms;
 
 static void errbox_poll(int64 now)
@@ -276,19 +283,20 @@ static void errbox_poll(int64 now)
 				errbox_ms = now;
 			} else if (now - errbox_ms >= ERRBOX_QUIET_MS) {
 				errbox_state = 2;
+				errbox_presses = mouse_presses;
 				fprintf(stderr, "macbox: system error box up, waiting for a click\n");
 			}
 			break;
 		case 2:
-			if (p != errbox_traps) {
+			if (mouse_presses != errbox_presses) {
 				errbox_state = 3;
 				errbox_ms = now;
-				fprintf(stderr, "macbox: system error box: button pressed\n");
+				fprintf(stderr, "macbox: system error box: mouse button pressed\n");
 			}
 			break;
 		case 3:
 			if (now - errbox_ms >= ERRBOX_RESTART_MS)
-				force_restart("system error box: still up 10 s after its button was pressed");
+				force_restart("system error box: still up 10 s after a click");
 			break;
 	}
 }
