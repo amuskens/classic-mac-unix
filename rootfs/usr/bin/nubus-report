@@ -1,0 +1,365 @@
+#!/bin/sh
+# nubus-report: list the NuBus/PDS cards Linux found, what each one is, which
+# Linux driver uses it and what works (docs/cards.md, docs/cards-runbook.md).
+#
+#   nubus-report                  human-readable report
+#   nubus-report --full [-o F]    report + everything to send back (dmesg,
+#                                 /proc/bus/nubus dumps, fb and net state)
+#   nubus-report --boot           short form for the boot console (S10cards)
+#
+# Reads /proc/nubus, /proc/bus/nubus/devices, /proc/fb, /sys/bus/nubus and
+# dmesg. Boot with nubus.populate_procfs=1 to also get the cards' names,
+# vendor, part number and revision from their declaration ROMs: that is what
+# identifies a card Linux has no name for (e.g. the "TrueColor 24").
+#
+# ID names come from Linux include/uapi/linux/nubus.h and NetBSD
+# sys/arch/mac68k/nubus/nubus.h (v1.66). Driver predictions mirror
+# mac8390_ident() and macsonic_ident() in Linux 6.18.68. "?" = not verified.
+
+mode=report out=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --full) mode=full;;
+        --boot) mode=boot;;
+        -o) out=$2; shift;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0;;
+        *) echo "nubus-report: unknown option $1" >&2; exit 2;;
+    esac
+    shift
+done
+if [ -n "$out" ]; then
+    exec > "$out" || exit 1
+fi
+
+# NUBUS_REPORT_ROOT / NUBUS_REPORT_DMESG: a fake /proc, /sys and dmesg for tests
+R=${NUBUS_REPORT_ROOT:-}
+P=$R/proc/bus/nubus
+S=$R/sys/bus/nubus/devices
+kdmesg() { if [ -n "${NUBUS_REPORT_DMESG:-}" ]; then cat "$NUBUS_REPORT_DMESG"; else dmesg 2>/dev/null; fi; }
+model=$(sed -n 's/^Model:[[:space:]]*//p' $R/proc/hardware 2>/dev/null)
+fbid=$(sed -n 's/^0 //p' $R/proc/fb 2>/dev/null)
+fbbpp=$(cat $R/sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)
+fbsize=$(cat $R/sys/class/graphics/fb0/virtual_size 2>/dev/null)
+kmsg=$(kdmesg | grep -E 'macfb|NuBus|Slot [0-9A-F]|mac8390|macsonic|SONIC|eth[0-9]')
+populated=no
+ls "$P" 2>/dev/null | grep -qv devices && populated=yes
+
+# Where the frame buffer is: macfb logs its physical address (and, with
+# patch 0041, the slot). 0xFsxxxxxx = standard slot space of slot s,
+# 0xs0000000-0xsFFFFFFF (s = 9..E) = super slot space; else onboard.
+fbaddr=$(echo "$kmsg" | sed -n 's/.*macfb: framebuffer at 0x\([0-9a-fA-F]*\).*/\1/p' | head -1)
+fbslot=$(echo "$kmsg" | sed -n 's/.*frame buffer is on the card in slot \([0-9A-F]\).*/\1/p' | head -1)
+if [ -z "$fbslot" ] && [ -n "$fbaddr" ]; then
+    case "$fbaddr" in
+        [fF]???????) fbslot=$(echo "$fbaddr" | cut -c2 | tr a-f A-F);;
+        [9a-eA-E]???????) fbslot=$(echo "$fbaddr" | cut -c1 | tr a-f A-F);;
+    esac
+    # only if a card really sits there (DAFB lives in slot 9's space)
+    grep -q "^Slot $fbslot:" $R/proc/nubus 2>/dev/null || fbslot=
+fi
+noclut=no
+case "$fbbpp" in
+    2|4|8)
+        if echo "$kmsg" | grep -q 'macfb: no palette'; then noclut=yes
+        else
+            case "$fbid" in "Generic NuBus"|Unknown|"Mac TV"|DDC|GSC|TIM|LC|"Color Classic") noclut=yes;; esac
+        fi;;
+esac
+
+# --- names --------------------------------------------------------------
+video_name() { # DRHW (4 hex digits) -> name; "L" = Linux header, "N" = NetBSD
+    case "$1" in
+        0001) echo "Apple Macintosh II Video Card (Toby)";;
+        0002) echo "Formac ProNitron 80.IVb (N)";;
+        0006) echo "Apple Workstation Video Card";;
+        0007) echo "Sigma Designs ColorMax";;
+        0009) echo "Apple SE/30 built-in video";;
+        0013) echo "Apple Macintosh II High-Resolution Video Card";;
+        0014) echo "Apple Macintosh II Monochrome Video Card";;
+        0017) echo "Apple Macintosh II Portrait Video Card";;
+        0018) echo "Apple IIci built-in video (RBV)";;
+        0019) echo "Apple Macintosh Display Card 4*8 / 8*24 (MDC)";;
+        001d) echo "Apple Macintosh Display Card 8*24 GC? (ID from research notes, unverified)";;
+        0020) echo "Apple Duo MiniDock video (ViSC)";;
+        0022) echo "Apple Sonora built-in video";;
+        0029) echo "Apple DuoDock II video (Jet)";;
+        002b) echo "Apple Macintosh Display Card 24AC";;
+        002e) echo "Apple Valkyrie built-in video";;
+        0102) echo "VillageTronic Mac Picasso 340 (N)";;
+        0105) echo "SuperMac GFX";;
+        0131) echo "Relax 19\" Model 200 (N)";;
+        013a) echo "Formac color card II (N)";;
+        013b) echo "RasterOps ColorBoard 264";;
+        0146) echo "Micron Xceed color";;
+        0153) echo "Radius GS/C";;
+        017b) echo "SuperMac Spectrum/8 Series III";;
+        017c) echo "SuperMac Spectrum/24 (Series III)";;
+        026e) echo "Interware Vimage (N)";;
+        026f) echo "RasterOps ColorBoard 364";;
+        0278) echo "Sigma Designs L-View (N)";;
+        027c) echo "Radius DirectColor/GX";;
+        0291) echo "Radius PrecisionColor 8";;
+        0292) echo "Lapis ProColorServer 8";;
+        02a0) echo "RasterOps 8/24 XLi";;
+        02a5) echo "RasterOps PaintBoard Prism GT";;
+        02ae) echo "E-Machines Futura SX";;
+        02b7) echo "RasterOps 24XLTV";;
+        02cb) echo "SuperMac Thunder/24";;
+        03d9) echo "SuperMac ThunderLight";;
+        03df) echo "RasterOps 24MxTV (N)";;
+        03fb) echo "Interware Grand Vimage (N)";;
+        0406) echo "Radius PrecisionColor 24Xp";;
+        040a) echo "Radius PrecisionColor 24X";;
+        040b) echo "Radius PrecisionColor 8XJ";;
+        0417) echo "E-Machines Futura II LX (N)";;
+        042f) echo "E-Machines Futura II SX/DSP (N)";;
+        0462) echo "MicroConversions 2124NB II (N)";;
+        *) return 1;;
+    esac
+}
+
+# Ethernet: name and the driver Linux 6.18.68 should bind (mac8390_ident,
+# macsonic_ident). Output: "name|expected driver|note"
+net_ident() { # DRSW DRHW BOARDNAME
+    case "$1:$2" in
+        0000:0118) echo "Apple Ethernet NB Twisted-Pair (SONIC)|none|no Linux driver (cards.md W8)";;
+        0000:0119) echo "Apple Ethernet LC Twisted-Pair (SONIC)|macsonic|";;
+        0000:011d) echo "Sonnet Ethernet|none|no Linux driver";;
+        0000:*)    echo "Apple EtherTalk NB / 3Com EtherLink NB (8390)|mac8390|";;
+        0001:010f) echo "Asante MacCon LC (SONIC)|macsonic|";;
+        0001:0109) echo "Cabletron Ethernet (8390)|mac8390|";;
+        0001:0110) echo "Apple SONIC Ethernet (comm slot / PDS)|macsonic?|mac8390 also claims DrSW 1 / DrHW 0x110 and probes first (cards.md W10)";;
+        0001:*)    echo "Apple-compatible 8390 Ethernet|mac8390|";;
+        0103:0100) echo "Interlan Ethernet (8390)|mac8390|";;
+        0103:0106)
+            case "$3" in
+                EtherPort*) echo "Kinetics EtherPort IIN (8390)|mac8390|";;
+                *) echo "DrSW 0x103 / DrHW 0x106 but not named EtherPort (Cayman GatorCard or Dayna SONIC?)|mac8390?|NetBSD treats non-EtherPort boards as Dayna/SONIC; Linux does not (cards.md W10)";;
+            esac;;
+        0103:*)    echo "Kinetics-compatible 8390 Ethernet|mac8390|";;
+        0104:*)    echo "Asante MacCon NuBus / MacCon-i (8390)|mac8390|";;
+        0109:0109|0115:0109|011e:0109) echo "Cabletron-type 8390 Ethernet|mac8390|";;
+        0109:*)    echo "Technology Works Ethernet (8390)|mac8390|";;
+        010b:0101) echo "Dayna SONIC NuBus|macsonic|untested in Linux (\"haven't seen one yet\")";;
+        010b:0100) echo "Dayna Ethernet (DrHW 0x100)|none|neither mac8390 nor macsonic takes it";;
+        010b:*)    echo "DaynaPort NuBus (8390)|mac8390|";;
+        010c:*)    echo "Farallon EtherWave / EtherMac or Sonic Systems (8390)|mac8390|";;
+        0115:*)    echo "DaynaPort E/LC (8390)|mac8390|";;
+        011a:*)    echo "API/Focus EtherRun LCa (SMC?)|none|no Linux driver";;
+        011d:*)    echo "Asante (SMC9194)|none|no Linux driver";;
+        011e:*)    echo "DaynaPort LC (8390)|mac8390|";;
+        *)         echo "unknown Ethernet card|none|not in Linux's ID tables";;
+    esac
+}
+
+category_name() {
+    case "$1" in
+        0001) echo "board";; 0003) echo "display";; 0004) echo "network";;
+        0006) echo "communications";; 0009) echo "memory/font";; 000a) echo "CPU";;
+        000c) echo "internal bus (SCSI)";; 0020) echo "dock";; *) echo "category 0x$1";;
+    esac
+}
+
+# --- declaration ROM details (need nubus.populate_procfs=1) --------------
+str() { [ -f "$1" ] && tr -d '\000' < "$1" | sed 's/[^ -~]//g'; }
+hexf() { [ -f "$1" ] && od -An -tx1 "$1" | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'; }
+board_dir() { # slot -> its board sResource directory (ID below 0x80)
+    for d in "$P/$1"/*; do
+        [ -d "$d" ] || continue
+        case "${d##*/}" in [0-7][0-9a-f]|[0-9a-f]) echo "$d"; return;; esac
+    done
+}
+
+# --- report ---------------------------------------------------------------
+report_slot() { # SLOT ("9".."e" as /proc prints it)
+    s=$1; S_=$(echo "$s" | tr a-f A-F)
+    bname=$(sed -n "s/^Slot $S_: //p" $R/proc/nubus 2>/dev/null)
+    drv=; [ -e "$S/slot.$S_/driver" ] && drv=$(readlink "$S/slot.$S_/driver"); drv=${drv##*/}
+    net=; [ -d "$S/slot.$S_/net" ] && net=$(ls "$S/slot.$S_/net" | tr '\n' ' ')
+    echo "Slot $S_: ${bname:-?}"
+    # A passthrough driver (if this kernel has one) owns the whole board
+    pt=no
+    case "$drv" in *-pt|*passthrough*)
+        pt=yes
+        echo "  driver:   $drv: the card is reserved for passthrough to a macbox, not used by Linux";;
+    esac
+    if [ "$mode" != boot ] && [ $populated = yes ] && [ -d "$P/$s" ]; then
+        bd=$(board_dir "$s")
+        if [ -n "$bd" ]; then
+            v=$bd/24
+            for f in 1:vendor 4:part 3:revision 5:date 2:serial; do
+                t=$(str "$v/${f%%:*}"); [ -n "$t" ] && printf '  %-9s %s\n' "${f#*:}:" "$t"
+            done
+            t=$(hexf "$bd/20"); [ -n "$t" ] && printf '  %-9s %s\n' "board ID:" "$t"
+        fi
+    fi
+    grep "^$s[[:space:]]" "$P/devices" 2>/dev/null | while read sl cat typ dsw dhw addr; do
+        ids="$cat $typ $dsw $dhw"
+        case "$cat:$typ" in
+            0003:0001|0003:0002)
+                if name=$(video_name "$dhw"); then :; else name="UNKNOWN video card"; fi
+                if [ "$dhw" = 0001 ] && [ "${bname#Samsung 768}" != "$bname" ]; then
+                    name="Cornerstone/Samsung 768x1006 (reuses Toby's DrHW)"
+                fi
+                case "$dhw" in 0001|0019|0029) pal="Linux palette driver: yes";; *) pal="no Linux palette driver";; esac
+                [ "$name" = "Cornerstone/Samsung 768x1006 (reuses Toby's DrHW)" ] && pal="no Linux palette driver"
+                if [ "$S_" = "$fbslot" ]; then
+                    use="main screen: Linux fb0 (macfb \"$fbid\", ${fbsize:-?} at ${fbbpp:-?} bpp) and the macbox desktop"
+                    if [ $noclut = yes ]; then
+                        st="WRONG COLOURS at ${fbbpp} bpp ($pal): choose Thousands or Millions in Monitors before booting Linux"
+                    elif [ "${fbbpp:-0}" -ge 16 ] 2>/dev/null; then
+                        st="OK (direct colour, no palette needed)"
+                    else
+                        st="OK ($pal)"
+                    fi
+                else
+                    use="not used: Linux and macbox use only the main screen (the one with the menu bar before Penguin)"
+                    st="$pal; second screens need passthrough (cards.md, later)"
+                fi
+                echo "  function: $name [display; IDs $ids]"
+                echo "    use:    $use"
+                echo "    status: $st"
+                ;;
+            0004:0001)
+                r=$(net_ident "$dsw" "$dhw" "$bname")
+                name=${r%%|*}; r=${r#*|}; want=${r%%|*}; note=${r#*|}
+                echo "  function: $name [network; IDs $ids]"
+                if [ $pt = yes ]; then :
+                elif [ -n "$drv" ]; then
+                    echo "    driver: $drv${net:+ -> $net}"
+                    echo "    status: OK if ${net:-the interface} gets a link (macbox uses Linux networking)"
+                else
+                    echo "    driver: none bound (expected: $want)"
+                    echo "    status: NOT WORKING in Linux${note:+; $note}"
+                fi
+                [ -n "$drv" ] && [ $pt = no ] && [ -n "$note" ] && echo "    note:   $note"
+                ;;
+            000a:*)
+                echo "  function: CPU board [$ids]"
+                echo "    status: no driver needed (accelerator: keep it in 68030/68040 mode; a 601 upgrade card is not usable by Linux/m68k)"
+                ;;
+            *)
+                echo "  function: $(category_name "$cat") card [IDs $ids]"
+                if [ -n "$drv" ]; then [ $pt = yes ] || echo "    driver: $drv"
+                else
+                    echo "    status: no Linux driver (sound, SCSI, serial and other cards are not supported; passthrough is planned)"
+                fi
+                ;;
+        esac
+        if [ "$mode" != boot ] && [ $populated = yes ]; then
+            fn=$(for d in "$P/$s"/*; do
+                    [ -f "$d/1" ] || continue
+                    [ "$(hexf "$d/1" | tr -d ' ')" = "$(echo "$ids" | tr -d ' ')" ] && { str "$d/2"; break; }
+                 done)
+            [ -n "$fn" ] && echo "    sRsrc name: $fn"
+        fi
+        # unidentified display card: say how to identify it
+        if [ "$cat" = 0003 ] && ! video_name "$dhw" >/dev/null && [ "$mode" != boot ]; then
+            echo "    UNIDENTIFIED: Linux has no name for DrHW 0x$dhw. Please send this whole report"
+            echo "    (nubus-report --full, booted with nubus.populate_procfs=1), the maker and model"
+            echo "    printed on the card, ROM chip labels and the card's length (7 or 12 inch)."
+        fi
+    done
+    if [ "$S_" = "$fbslot" ] && ! grep -qE "^$s[[:space:]]+0003 " "$P/devices" 2>/dev/null; then
+        echo "  note: the main screen (fb0, \"$fbid\") is on this card, although none of its"
+        echo "        sResources says display/video"
+    fi
+    # Slot interrupt hazard (arch/m68k/mac/via.c:90-96)
+    if [ -z "$drv" ] && grep -qE "^$s[[:space:]]+(0004|0006|000c) " "$P/devices" 2>/dev/null; then
+        echo "  !! This card has no Linux driver. If Mac OS opened it before Penguin ran"
+        echo "     (EtherTalk selected in AppleTalk/Network), it can raise slot interrupts"
+        echo "     that Linux cannot clear: boot hangs or dead slot interrupts for every"
+        echo "     card. Select LocalTalk (or AppleTalk off) before booting Linux."
+    fi
+}
+
+machine_notes() {
+    case "$model" in
+        *IIcx*) echo "IIcx: slots 9, A, B (12-inch cards fit). 32-bit-dirty ROM: install MODE32 7.5 and turn 32-bit addressing on for more than 8 MB or cards using 32-bit pixmaps (Millions on large screens).";;
+        *"LC II"*) echo "LC II: one LC PDS slot (believed to appear as slot E, unverified). No FPU: a PDS card with a 68882 is not used yet.";;
+        *610*) echo "Quadra/Centris 610: one PDS slot; the NuBus adapter takes one 7-inch card (from memory, unverified). Cards appear as slot E (unverified). Onboard DAFB is used when no card holds the main screen.";;
+    esac
+}
+
+if [ ! -r "$P/devices" ]; then
+    [ "$mode" = boot ] && exit 0
+    echo "nubus-report: $P/devices not found (kernel without NuBus/procfs, or not a NuBus Mac)"
+fi
+
+if [ "$mode" = boot ]; then
+    [ -r "$P/devices" ] && for s in $(cut -f1 "$P/devices" | sort -u); do
+        S_=$(echo "$s" | tr a-f A-F)
+        drv=; [ -e "$S/slot.$S_/driver" ] && drv=$(readlink "$S/slot.$S_/driver"); drv=${drv##*/}
+        b=$(sed -n "s/^Slot $S_: //p" $R/proc/nubus)
+        tag=
+        [ "$S_" = "$fbslot" ] && tag=" [screen]"
+        [ -n "$drv" ] && tag="$tag [$drv]"
+        if [ -z "$drv" ] && grep -qE "^$s[[:space:]]+(0004|0006|000c) " "$P/devices"; then
+            tag="$tag [NO LINUX DRIVER]"
+        fi
+        echo "  cards: slot $S_: ${b:-?}$tag"
+    done
+    if [ $noclut = yes ]; then
+        echo "  cards: WARNING: screen \"$fbid\" at $fbbpp bpp has no Linux palette driver: colours are"
+        echo "         wrong and cannot be fixed from Linux. Choose Thousands or Millions in the Mac's"
+        echo "         Monitors control panel before booting Linux (nubus-report for details)."
+    fi
+    exit 0
+fi
+
+echo "NuBus/PDS card report ($(date 2>/dev/null))"
+echo "Machine: ${model:-?}   kernel: $(uname -r)   cmdline: $(cat $R/proc/cmdline)"
+where="onboard video"; [ -n "$fbslot" ] && where="card in slot $fbslot"
+[ -z "$fbid" ] && where="no frame buffer"
+echo "Screen: fb0 = \"${fbid:-none}\" ${fbsize:+${fbsize} }${fbbpp:+at $fbbpp bpp }${fbaddr:+frame buffer 0x$fbaddr }($where)"
+[ $noclut = yes ] && echo "  !! fb0 has no Linux palette driver at $fbbpp bpp: colours are wrong. Use Thousands/Millions."
+n=$(machine_notes); [ -n "$n" ] && echo "Notes: $n"
+[ $populated = no ] && echo "(Boot with nubus.populate_procfs=1 for vendor, part and revision from the cards' ROMs.)"
+echo
+if [ -n "$(cat "$P/devices" 2>/dev/null)" ]; then
+    for s in $(cut -f1 "$P/devices" | sort -u); do report_slot "$s"; echo; done
+else
+    echo "No NuBus or PDS cards found (onboard devices are not listed here)."
+    echo
+fi
+# Linux network interfaces that are not cards (onboard SONIC/MACE, tun, ...)
+for i in $R/sys/class/net/eth*; do
+    [ -e "$i" ] || continue
+    d=$(readlink "$i/device" 2>/dev/null)
+    case "$d" in *nubus*) continue;; esac
+    echo "${i##*/}: onboard (${d##*/})"
+done
+
+[ "$mode" = full ] || exit 0
+
+section() { echo; echo "=== $* ==="; }
+section /proc/cmdline; cat $R/proc/cmdline
+section /proc/hardware; cat $R/proc/hardware 2>/dev/null
+section /proc/cpuinfo; cat $R/proc/cpuinfo
+section /proc/nubus; cat $R/proc/nubus 2>/dev/null
+section /proc/bus/nubus/devices "(slot category type DrSW DrHW slot-address)"; cat "$P/devices" 2>/dev/null
+section /proc/fb; cat $R/proc/fb 2>/dev/null
+section /sys/class/graphics/fb0
+for f in name bits_per_pixel virtual_size stride mode modes state; do
+    [ -r $R/sys/class/graphics/fb0/$f ] && echo "$f: $(cat $R/sys/class/graphics/fb0/$f 2>/dev/null | tr '\n' ' ')"
+done
+section /sys/bus/nubus
+for d in "$S"/slot.*; do
+    [ -e "$d" ] || continue
+    drv=$(readlink "$d/driver" 2>/dev/null)
+    echo "${d##*/}: driver=${drv##*/}${drv:+ }$( [ -d "$d/net" ] && ls "$d/net" | tr '\n' ' ')"
+done
+section network interfaces; ifconfig -a
+section "dmesg (cards, video, network)"; echo "$kmsg"
+section "dmesg (all)"; kdmesg
+section "/proc/bus/nubus/<slot> (declaration ROM resources)"
+if [ $populated = yes ]; then
+    find "$P" -type f ! -name devices 2>/dev/null | sort | while read f; do
+        sz=$(wc -c < "$f" 2>/dev/null)
+        echo "--- ${f#$P/} ($sz bytes)"
+        if [ "${sz:-0}" -gt 0 ]; then hexdump -C "$f" 2>/dev/null | head -64; fi
+    done
+else
+    echo "(empty: boot with nubus.populate_procfs=1)"
+fi
+section end

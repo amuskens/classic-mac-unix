@@ -1,0 +1,16 @@
+#!/bin/sh
+# NuBus/PDS cards at boot (docs/cards-runbook.md): one line per card, and a
+# warning when the screen has no Linux palette driver (wrong colours at
+# 2/4/8 bpp; choose Thousands or Millions in Mac OS before booting Linux).
+# "cardreport" on the kernel command line also writes the full report to
+# /var/log/nubus-report.txt and, if it exists, to /home/mac (the Mac's
+# "Unix" volume in macbox), so it can be read or copied from the Mac side.
+[ -x /usr/bin/nubus-report ] || exit 0
+/usr/bin/nubus-report --boot
+if grep -qw cardreport /proc/cmdline; then
+    /usr/bin/nubus-report --full -o /var/log/nubus-report.txt &&
+        echo "  cards: full report in /var/log/nubus-report.txt"
+    [ -d /home/mac ] && cp /var/log/nubus-report.txt /home/mac/nubus-report.txt 2>/dev/null &&
+        echo "  cards: and in /home/mac/nubus-report.txt (Unix volume in macbox)"
+fi
+exit 0

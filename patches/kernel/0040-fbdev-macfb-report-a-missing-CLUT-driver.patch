@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 17 Dec 2026 01:10:00 +0100
+Subject: [PATCH] fbdev: macfb: report a missing CLUT driver instead of
+ failing silently
+
+macfb knows how to load the colour table (CLUT) of only a few video
+chips: onboard DAFB, V8/Brazil/Sonora, RBV, Civic, CSC, and the NuBus
+Macintosh Display Card (MDC), Toby and Jet. Everything else, including
+every third-party NuBus/PDS card ("Generic NuBus"), runs at 2/4/8 bpp
+with the palette Mac OS left in the DAC before the booter ran.
+
+Until now such a frame buffer still claimed FB_VISUAL_PSEUDOCOLOR.
+macfb_setcolreg() returned 1, so fb_set_cmap() stopped its loop but
+returned 0 and copied the colours into info->cmap: FBIOPUTCMAP
+"succeeded", FBIOGETCMAP returned colours that were never loaded, and
+userspace (macbox, X) had no way to tell that every colour was wrong.
+
+When there is no CLUT writer at 2/4/8 bpp:
+ - report FB_VISUAL_STATIC_PSEUDOCOLOR, as vesafb and offb do for a
+   DAC they cannot program;
+ - make FBIOPUTCMAP fail with -EINVAL (a new fb_setcmap; otherwise the
+   same loop as fb_set_cmap()), so the software copy is not updated;
+ - print a warning at boot that tells the user what to do: choose
+   Thousands or Millions in the Monitors control panel before booting
+   Linux (16/32 bpp are TRUECOLOR and need no CLUT).
+
+No change for frame buffers that have a CLUT writer, or for 1/16/32 bpp.
+
+Signed-off-by: apple-linux <apple-linux@localhost>
+---
+--- a/drivers/video/fbdev/macfb.c
++++ b/drivers/video/fbdev/macfb.c
+@@ -496,10 +496,33 @@
+ 	return 0;
+ }
+ 
++/*
++ * Same as the fb_setcolreg loop in fb_set_cmap(), except that a frame
++ * buffer without a CLUT writer (visual STATIC_PSEUDOCOLOR, see
++ * macfb_init) fails with -EINVAL. Before, FBIOPUTCMAP returned 0 and
++ * FBIOGETCMAP gave back the colours that never reached the hardware.
++ */
++static int macfb_setcmap(struct fb_cmap *cmap, struct fb_info *info)
++{
++	u16 *transp = cmap->transp;
++	int i;
++
++	if (info->fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR)
++		return -EINVAL;
++
++	for (i = 0; i < cmap->len; i++)
++		if (macfb_setcolreg(cmap->start + i, cmap->red[i],
++				    cmap->green[i], cmap->blue[i],
++				    transp ? transp[i] : 0xffff, info))
++			break;
++	return 0;
++}
++
+ static const struct fb_ops macfb_ops = {
+ 	.owner		= THIS_MODULE,
+ 	FB_DEFAULT_IOMEM_OPS,
+ 	.fb_setcolreg	= macfb_setcolreg,
++	.fb_setcmap	= macfb_setcmap,
+ };
+ 
+ static void __init macfb_setup(char *options)
+@@ -870,6 +893,18 @@
+ 			break;
+ 		}
+ 
++	/*
++	 * 2, 4 or 8 bpp with no CLUT writer for this hardware: the palette
++	 * is whatever Mac OS left in the DAC before the booter ran, and
++	 * nothing can change it. Say so (as vesafb and offb do) instead of
++	 * pretending to be PSEUDOCOLOR.
++	 */
++	if (macfb_fix.visual == FB_VISUAL_PSEUDOCOLOR && !macfb_setpalette) {
++		macfb_fix.visual = FB_VISUAL_STATIC_PSEUDOCOLOR;
++		pr_warn("macfb: no palette (CLUT) driver for %s video: at %d bpp the colours are the ones Mac OS left in the DAC and cannot be changed; choose Thousands or Millions in Monitors before booting Linux\n",
++			macfb_fix.id, macfb_defined.bits_per_pixel);
++	}
++
+ 	fb_info.fbops		= &macfb_ops;
+ 	fb_info.var		= macfb_defined;
+ 	fb_info.fix		= macfb_fix;
+-- 
+2.47.0
