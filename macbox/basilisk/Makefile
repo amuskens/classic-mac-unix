@@ -18,7 +18,7 @@ UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix 
 # clip_dummy is replaced by the shared clipboard in rtb_macbox (Remote Toolbox)
 DUMMY  = audio_dummy scsi_dummy serial_dummy
 LOCAL  = main_macbox video_fbdev net_macbox pty_macbox rtb_macbox video_desk crash_macbox pvsr_macbox \
-         snapshot_macbox snapshot_format disk_overlay
+         snapshot_macbox snapshot_format disk_overlay nubus_pt
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp

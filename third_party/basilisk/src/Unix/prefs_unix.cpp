@@ -41,6 +41,7 @@ prefs_desc platform_prefs_items[] = {
 	{"dsp", TYPE_STRING, false,            "audio output (dsp) device name"},
 	{"mixer", TYPE_STRING, false,          "audio mixer device name"},
 	{"idlewait", TYPE_BOOLEAN, false,      "sleep when idle"},
+	{"nubus", TYPE_STRING, false,          "macbox: NuBus slot (9-e) to pass through (docs/nubus-passthrough.md)"},
 #ifdef USE_SDL_VIDEO
 	{"sdlrender", TYPE_STRING, false,      "SDL_Renderer driver (\"auto\", \"software\" (may be faster), etc.)"},
 #endif

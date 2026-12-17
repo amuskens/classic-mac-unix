@@ -1114,6 +1114,8 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	trace_dump();
 	prof_dump();
 	last_t = now; last_a = stat_atrap; last_e = stat_emulop; last_p = stat_priv; last_i = stat_irq;
+	extern void NubusPassthroughReport(void);	// nubus_pt.cpp
+	NubusPassthroughReport();
 	extern int macbox_ether_stats(char *buf, int size);	// net_macbox.cpp
 	n = macbox_ether_stats(buf, sizeof buf);
 	write(2, buf, n);
@@ -1312,6 +1314,8 @@ int main(int argc, char **argv)
 		MacboxQuit(MACBOX_EXIT_STARTUP);
 	extern void PvsrInstall(void);	// pvsr_macbox.cpp (speed stream): ROM SR sites -> user-mode trampolines
 	PvsrInstall();
+	extern void NubusPassthroughInit(void);	// nubus_pt.cpp (docs/nubus-passthrough.md)
+	NubusPassthroughInit();
 	if (const char *b = getenv("MACBOX_BREAK")) {	// debug: ILLEGAL at ROM offsets
 		for (char *e; *b; b = e + (*e == ',')) {
 			uint32 off = strtoul(b, &e, 16);

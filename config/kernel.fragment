@@ -142,3 +142,8 @@ CONFIG_SLUB_TINY=y
 # of 2^order connections to map them, and a 10 MB Mac makes few. Below 10
 # the table is small enough to map quickly; don't go lower.
 CONFIG_INET_TABLE_PERTURB_ORDER=10
+
+# --- NuBus card passthrough to one macbox (patches/kernel/0050-0052,
+# docs/nubus-passthrough.md). Inert unless nubus_pt=<slots> is on the
+# kernel command line.
+CONFIG_NUBUS_PASSTHROUGH=y
