@@ -7,9 +7,9 @@
  * clear. Linux's HFS driver then mounts the volume read-only, which stops
  * S50macbox from deleting the "Shutdown Check" file that makes Mac OS 7.5 warn
  * about an improper shutdown (that file, not this bit, is what triggers the
- * warning). S50macbox marks the volume clean and deletes the file. -d puts the
- * bit back to dirty, so Mac OS would run its own check on mount; not used at
- * boot yet because a dirty boot volume crashes macbox (docs/known-issues.md).
+ * warning). S50macbox marks the volume clean, deletes the file, and with -d
+ * puts the bit back to dirty so that Mac OS still runs its own check
+ * (MountCheck) when it mounts the volume.
  *
  * Handles a bare volume (signature at byte 1024) and an Apple partition map
  * (every Apple_HFS partition).

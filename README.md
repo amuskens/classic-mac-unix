@@ -6,7 +6,9 @@ Mac OS (System 7) running natively on the 68k CPU in one or more sandboxed
 provides memory protection between boxes, restart on crash, real networking
 (TCP/IP, TLS proxy, SSH, file sharing) and drivers.
 
-**Minimum spec: 68030 with FPU (SE/30, IIcx, IIci).** Primary dev target:
+**Target hardware: the SE/30, the Mac II series and the Quadras** (a 68030
+or 68040 with an MMU; the LC II is optional). See
+[docs/hardware-support.md](docs/hardware-support.md). Primary dev target:
 Quadra 800 (QEMU `q800`). Snow emulates the SE/30 and IIcx with a PMMU, for
 testing at the minimum spec.
 
@@ -16,7 +18,7 @@ testing at the minimum spec.
 |---|---|---|---|---|---|---|---|
 | Quadra 610 | 68040 25 MHz (check: LC040 = no FPU) | 68 MB | DAFB onboard | SONIC onboard (AAUI) | check | QEMU `q800` (same DAFB/SONIC/ESP family) | primary dev box |
 | IIcx | 68030 16 MHz + 68882 | 128 MB | NuBus card | NuBus card or BlueSCSI DaynaPORT | yes (ADB power key) | Snow `MacIIcx` | minimum-spec 030, NuBus, 5380 SCSI, 32-bit-dirty ROM |
-| LC II | 68030 16 MHz, **no FPU**, 16-bit bus | **10 MB** | V8 onboard | LC PDS card or BlueSCSI DaynaPORT | no (rocker) | MAME `maclc2` | memory floor, FPU emulation, Egret ADB |
+| LC II | 68030 16 MHz, **no FPU**, 16-bit bus | **10 MB** | V8 onboard | LC PDS card or BlueSCSI DaynaPORT | no (rocker) | MAME `maclc2` | optional (may be dropped): 10 MB, FPU emulation, Egret ADB |
 
 Real-hardware loop: serial console (SCC, `console=ttyS0`) to the dev Mac, then
 SSH and `kexec` once networking works. Power control: ADB pin 2 to ground is the
@@ -33,6 +35,8 @@ power key (IIcx, maybe Q610); a smart plug for the LC II.
 | `macbox/` | native m68k Linux programs for the Mac OS sandbox (currently `trapbench`) |
 | `scripts/build.sh` | builds `out/vmlinux` and `out/initramfs.cpio.gz` in docker |
 | `scripts/run-qemu.sh` | boots them on QEMU's Quadra 800 |
+| `scripts/make-hda.sh` | `out/HD00_512.hda`: bootable disk for real Macs / BlueSCSI (Mac OS 7.5.3 + Penguin + ext2 root), see docs/disk-boot.md |
+| `scripts/qemu-rom-boot.py` | boots a disk image on q800 with the real Quadra ROM |
 
 ```
 scripts/build.sh                       # first build takes ~15-20 min (kernel)
@@ -69,4 +73,7 @@ System 7 will use Retro68 from `~/repo/toolchain`.
 - ~~`vm.mmap_min_addr=0` system-wide~~: done. macbox maps page 0 as root and
   then runs as the logged-in user; `vm.mmap_min_addr` keeps its default
   (docs/accounts.md).
-- Kernel size: `mac_defconfig` is large. Cut it down to fit an 8 MB SE/30.
+- Filesystem: an OS X-style top level (`/Applications`, `/Library`,
+  `/System`, `/Users`, `/Volumes`) with the Unix folders hidden from the Mac,
+  case-insensitive user folders and an ext4 root with journaling. Planned; see
+  [docs/filesystem.md](docs/filesystem.md).

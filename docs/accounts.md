@@ -343,12 +343,12 @@ folder:
 - **Robustness (2b5-4).** A dirty volume now boots. `macbox-start` (formerly
   S50macbox) needs that branch's hfsclean `-d` logic merged in; git should
   follow the rename (55 % similar).
-- **Linux Terminal (d93).** `pty_macbox.cpp` hard-codes `HOME=/root`,
-  `USER=root` and `chdir("/root")` for its shells. It should use
-  `MacboxUserHome()`/`MacboxUserName()` (`user_macbox.h`), or `getenv("HOME")`
-  and `getenv("USER")`, which macbox now sets. As the user, `/root` (0700) is
-  not readable. `posix_openpt` needs devpts mounted on `/dev/pts`. With
-  `NO_NEW_PRIVS`, doas does not work in the Terminal, as intended (above).
+- **Linux Terminal (d93, now on main).** `pty_macbox.cpp` hard-coded
+  `HOME=/root`, `USER=root` and `chdir("/root")` for its shells. The merge
+  of main into this branch changes it to `MacboxUserHome()`/`MacboxUserName()`
+  (`user_macbox.h`), falling back to root's values only when macbox itself
+  runs as root. devpts is mounted by `/init`. With `NO_NEW_PRIVS`, doas does
+  not work in the Terminal, as intended (above).
 
 ## Not done
 
@@ -357,8 +357,8 @@ folder:
   68030 (LC II, IIcx).
 - A macbox started by root from outside tty1 (`macbox-start USER` over
   serial) cannot put the console back into text mode (above).
-- The Linux Terminal app still sets `HOME=/root` and `USER=root` for its
-  shells (merge note above).
+- The Linux Terminal as the user is built (merge of main) but its QEMU test
+  (`tools/terminal/qemu-test.py`) has not been run as mac yet.
 - Known gaps listed in known-issues.md: "login: bad salt" for root, the
   Penguin command line on the Mac's volume (hda), root mounting the
   user-written HFS volume.

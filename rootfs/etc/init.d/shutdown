@@ -1,0 +1,26 @@
+#!/bin/sh
+# Run by init on reboot/poweroff (inittab ::shutdown), before init sends
+# SIGTERM/SIGKILL to everything and before "umount -a -r". macbox keeps
+# /var/log/macbox.log open for writing, which made the read-only remount of
+# a root on disk fail (EBUSY), so the ext2 root was never left clean.
+# Stop macbox first, sync, then remount / read-only.
+pid=$(pidof macbox) && {
+    echo "shutdown: stopping macbox"
+    kill -TERM $pid 2>/dev/null
+    i=0
+    while [ -d /proc/$pid ] && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
+    kill -KILL $pid 2>/dev/null && usleep 200000
+}
+sync
+if awk '$2 == "/" && $1 ~ /^\/dev\// && $4 ~ /^rw/ { f = 1 } END { exit !f }' /proc/mounts; then
+    if mount -o remount,ro /; then
+        echo "shutdown: / is read-only (clean)"
+    else
+        echo "shutdown: could not remount / read-only; files open for writing:"
+        for f in /proc/[0-9]*/fd/*; do
+            t=$(readlink "$f" 2>/dev/null) || continue
+            case $t in /dev/*|/proc/*|/sys/*|pipe:*|socket:*|anon_inode:*|/tmp/*|/run/*) ;;
+                *) echo "  ${f%/fd/*}: $t" ;; esac
+        done
+    fi
+fi

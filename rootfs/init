@@ -1,8 +1,37 @@
 #!/bin/sh
-# PID 1 for the initramfs.
+# PID 1, for the initramfs and for a root filesystem on disk (init=/init).
 mount -t devtmpfs dev /dev 2>/dev/null
+# pseudo-terminals (Linux Terminal on the Mac, telnet/ssh later)
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 mount -t proc proc /proc
 mount -t sysfs sys /sys
+# QEMU 11 q800: a SCSI read over 128 KiB (QEMU's scsi-disk buffer size) stalls
+# in the ESP's pseudo-DMA and the disk resets. With the root on disk the page
+# cache reads ahead in up to 4 MB requests, so cap requests at 128 KiB (no
+# measurable cost on real hardware: the ESP moves at most 64 KiB per DMA).
+for q in /sys/block/sd*/queue/max_sectors_kb; do [ -w "$q" ] && echo 128 > "$q"; done
+# Root filesystem on disk (scripts/make-hda.sh boots with "root=/dev/sda5 ro"):
+# check it while it is still read-only, then mount it read-write. e2fsck is
+# only on the disk's root, not in the initramfs.
+rootdev=
+for w in $(cat /proc/cmdline); do case $w in root=/dev/*) rootdev=${w#root=};; esac; done
+if [ -n "$rootdev" ] && [ -b "$rootdev" ] &&
+   awk '$2 == "/" && $4 ~ /^ro(,|$)/ { f = 1 } END { exit !f }' /proc/mounts; then
+    if [ -x /sbin/e2fsck ]; then
+        # /proc/mounts calls the root "/dev/root": without that name e2fsck
+        # does not see that the device is mounted (read-only) and fails to
+        # open it exclusively (EBUSY)
+        [ -e /dev/root ] || ln -s "$rootdev" /dev/root
+        /sbin/e2fsck -p "$rootdev"
+        rc=$?
+        if [ $((rc & 2)) != 0 ]; then
+            echo "init: e2fsck repaired the mounted root filesystem; rebooting"
+            sync; reboot -f
+        fi
+        [ $rc -ge 4 ] && echo "init: e2fsck -p could not repair $rootdev (exit $rc): run 'e2fsck $rootdev' by hand"
+    fi
+    mount -o remount,rw,noatime / || echo "init: could not mount / read-write"
+fi
 mount -t tmpfs tmp /tmp
 mount -t tmpfs run /run
 exec /sbin/init
