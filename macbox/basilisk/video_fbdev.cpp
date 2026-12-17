@@ -196,8 +196,18 @@ static void *input_func(void *arg)
  *  Init/exit
  */
 
+// desktop (docs/desktop.md): MACBOX_DESKTOP=<socket> shows the Mac in a
+// window of the native desktop instead of on /dev/fb0 (video_desk.cpp)
+extern bool DeskVideoInit(bool classic);
+extern void DeskVideoExit(void);
+static bool desk_mode;
+
 bool VideoInit(bool classic)
 {
+	if (getenv("MACBOX_DESKTOP") && *getenv("MACBOX_DESKTOP")) {
+		desk_mode = true;
+		return DeskVideoInit(classic);
+	}
 	memset(adb_from_evdev, 0xff, sizeof adb_from_evdev);
 	for (size_t i = 0; i < sizeof evdev_to_adb / sizeof evdev_to_adb[0]; i++)
 		adb_from_evdev[evdev_to_adb[i].linux_code] = evdev_to_adb[i].adb;
@@ -246,6 +256,10 @@ bool VideoInit(bool classic)
 
 void VideoExit(void)
 {
+	if (desk_mode) {	// desktop window (video_desk.cpp)
+		DeskVideoExit();
+		return;
+	}
 	if (input_thread_active) {
 		input_thread_cancel = true;
 		pthread_join(input_thread, NULL);
@@ -262,6 +276,6 @@ void VideoExit(void)
 	fb_fd = -1;
 }
 
-void VideoQuitFullScreen(void) { console_graphics(false); }
+void VideoQuitFullScreen(void) { if (!desk_mode) console_graphics(false); }
 void VideoInterrupt(void) {}
 void VideoRefresh(void) {}

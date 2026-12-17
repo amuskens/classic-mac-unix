@@ -16,7 +16,7 @@ COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial
          ether sony disk cdrom scsi video audio extfs user_strings prefs prefs_items slot_rom
 UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix ether_unix
 DUMMY  = audio_dummy scsi_dummy serial_dummy clip_dummy
-LOCAL  = main_macbox video_fbdev net_macbox
+LOCAL  = main_macbox video_fbdev net_macbox video_desk
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
@@ -52,6 +52,9 @@ $(OBJ)/%.o: %.cpp config.h keymap_adb.h
 $(OBJ)/asm_support.o: asm_support.S
 	@mkdir -p $(OBJ)
 	$(CC) $(CPUFLAGS) -c $< -o $@
+
+# desktop window mode (docs/desktop.md)
+$(OBJ)/video_desk.o: ../../desktop/src/deskproto.h
 
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox
