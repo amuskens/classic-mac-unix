@@ -69,6 +69,7 @@
 
 static disk_factory *disk_factories[] = {
 #ifndef STANDALONE_GUI
+	disk_overlay_factory,	// macbox: copy-on-write overlay, only for registered paths (docs/snapshots.md)
 	disk_sparsebundle_factory,
 #if defined(HAVE_LIBVHD)
 	disk_vhd_factory,

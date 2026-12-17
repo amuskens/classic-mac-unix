@@ -674,3 +674,53 @@ void TimerInterrupt(void)
 #endif
 #endif
 }
+
+
+/*
+ *  macbox snapshot (docs/snapshots.md): Time Manager tasks with their
+ *  wakeup times relative to now, so a restore reschedules them relative
+ *  to its own clock. Only for PRECISE_TIMING == 0 (macbox: the 60 Hz
+ *  interrupt runs TimerInterrupt).
+ */
+
+#include "snapshot.h"
+
+bool TimerSnapshotSave(SnapBuf &b)
+{
+#if PRECISE_TIMING
+	snapshot_refusal = "PRECISE_TIMING Time Manager";
+	return false;
+#else
+	tm_time_t now;
+	timer_current_time(now);
+	uint32 n = 0;
+	for (TMDesc *d = tmDescList; d; d = d->next) n++;
+	b.u32(n);
+	for (TMDesc *d = tmDescList; d; d = d->next) {
+		b.u32(d->task);
+		int64 rel = ((int64)d->wakeup.tv_sec - now.tv_sec) * 1000000000LL + ((int64)d->wakeup.tv_nsec - now.tv_nsec);
+		b.u64((uint64)rel);
+	}
+	return true;
+#endif
+}
+
+bool TimerSnapshotRestore(SnapReader &r)
+{
+	TimerReset();
+	tm_time_t now;
+	timer_current_time(now);
+	uint32 n = r.u32();
+	TMDesc *last = NULL;
+	for (uint32 i = 0; i < n && !r.bad; i++) {
+		TMDesc *d = new TMDesc;
+		d->task = r.u32();
+		int64 t = (int64)now.tv_sec * 1000000000LL + now.tv_nsec + (int64)r.u64();
+		d->wakeup.tv_sec = t / 1000000000LL;
+		d->wakeup.tv_nsec = t % 1000000000LL;
+		d->next = NULL;
+		if (last) last->next = d; else tmDescList = d;
+		last = d;
+	}
+	return r.done();
+}

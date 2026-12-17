@@ -1,0 +1,245 @@
+# Snapshots: boot a Mac once, start clones from it
+
+Goal: boot System 7 to the Finder once, freeze that state, and start new
+macboxes from it in about a second instead of a full boot. Clones share the
+memory pages they have not changed, and each clone has its own disk.
+
+Status and measurements: section 9. CLI: section 8.
+
+## 1. What a snapshot is
+
+A snapshot is one file (`*.msnap`) plus the disk image(s) it was taken
+with, which are frozen from then on:
+
+```
+offset 0       header (4 KB): magic "MBXSNAP1", version, sizes, offsets,
+               snapshot id, bindings (ROM, macbox build, CPU, RAM size,
+               prefs digest), CRC32 of the state area, header CRC32
+offset 4096    state area: tagged chunks (tag, length, bytes) written by
+               each emulated device, padded to 4 KB
+ram_offset     Mac RAM + ROM area, exactly as mapped at address 0
+               (RAMSize + 1 MB), zero pages left as holes
+```
+
+The RAM image is the last part of the file and starts on a page boundary,
+so a clone maps it with `mmap(0, ..., MAP_PRIVATE | MAP_FIXED, fd,
+ram_offset)`. Pages are read on demand and stay shared (page cache) between
+all clones until a clone writes to one; then that clone gets a private copy
+(copy-on-write). The ROM area is included because Basilisk patches the ROM
+copy at boot and Mac OS writes some state there.
+
+Disks: the snapshot records each disk's identity (path, size, mtime for a
+file, CRC32 of the first 1 MB and the last 64 KB). From then on that disk is
+the *base*. Every instance started from the snapshot gets a copy-on-write
+overlay: reads come from the base unless the block was written by this
+instance, writes go to the instance's own sparse delta file (section 5).
+Restore refuses to run without an overlay, and refuses a base that no longer
+matches the recorded identity.
+
+## 2. Safe point
+
+The snapshot is taken only at one place: right after the `EMUL_OP_IDLE_TIME`
+EMUL_OP returns, i.e. in Basilisk's `SynchIdleTime()` patch
+(`rsrc_patches.cpp` patch_idle_time, `emul_op.cpp`). The Process Manager
+calls SynchIdleTime from `WaitNextEvent` when the front application has no
+events. Additional conditions, all checked:
+
+| condition | why |
+|---|---|
+| no other EMUL_OP is active (nesting depth 0 after this one) | no host C frames of macbox live on the Mac stack above the saved registers; nothing calls Mac code from host code |
+| the SR before the EMUL_OP had IPL 0 | task level, not inside an interrupt handler, Deferred Task or Time Manager task; a fresh interrupt can be taken right after the resume |
+| `HasMacStarted()` (WLSC at $CFC) | the Mac finished booting |
+| every open ExtFS fork has a known CNID | open ExtFS files are Linux file descriptors kept in the FCB (`fcbCatPos`). The Finder keeps the volume's `Desktop` file open all the time, so these are saved as (FCB, CNID, fork, access mode) and reopened at restore |
+| no hot-plugged disk pending, no CD-ROM medium (the empty placeholder drive is fine), `nosound`, no open serial port reading/writing, no UDP tunnel, no open `.LinuxPTY` session (terminal branch) | these devices keep host state that is not saved (section 4) |
+| for the automatic trigger: `CurApName` ($910) is "Finder" | "at the Finder" |
+
+Why here and not at an arbitrary instruction:
+- Disk, ExtFS, serial and video I/O in Basilisk are synchronous EMUL_OPs. At
+  the idle point none is in progress, so the host side is quiescent and the
+  RAM image needs no in-flight request state.
+- The CPU state is complete and simple: the SIGILL handler pushed
+  D0-D7/A0-A7/SR/PC on the Mac stack (`M68kRegisters`, 70 bytes) and
+  `EmulOpTrampoline` pushed the virtual SR word below it. Both are in Mac
+  RAM, so they are in the RAM image. Restoring them is exactly the
+  trampoline's own epilogue (`snapshot_asm.S` `macbox_resume`).
+- The Mac is idle; taking the snapshot costs the user nothing.
+- Interrupts are masked (virtual IPL 7) for the whole save, as in any
+  EMUL_OP. The 60 Hz thread keeps running; it only sets flags and writes
+  `Time` ($20C), which restore overwrites anyway.
+
+FPU registers: host code between the Mac code and the safe point is
+ordinary C, so FP0-FP7/FPCR/FPSR/FPIAR are saved with FMOVEM at the safe
+point and loaded just before the resume. (At the Finder's idle loop they hold
+nothing of value; the Process Manager saves an application's FPU state
+itself on a context switch.)
+
+Triggers: `--snapshot-save FILE --snapshot-when finder:SECS` (the first
+Finder idle point at least SECS seconds after the Finder first went idle),
+or a control FIFO (`--snapshot-ctl FIFO`; commands `snapshot FILE`,
+`snapshot-exit FILE`, `screenshot FILE`, `quit`). SIGUSR1 (virtual IRQ) and
+SIGUSR2 (sampler) are taken, and a FIFO needs no thread: it is opened
+`O_RDWR | O_NONBLOCK` and read once per idle point (one syscall per idle
+EMUL_OP, which sleeps 10 ms anyway).
+
+## 3. Kernel personality (patches/kernel/0001)
+
+With the fast path on, the kernel keeps per-thread only the *pointer* to
+the vCPU block and the flags (`thread_struct.macos_vcpu`, `.macos_flags`)
+plus the TRAP range. All virtual CPU state lives in the user-space block
+`macbox_vcpu`: virtual SR (also `EmulatedSR`), `pending`, `vbr`, `alt_sp`
+and the counters. So:
+- save: `sr` comes from the trampoline's saved word (the value before the
+  EMUL_OP masked interrupts), `alt_sp` and `vbr` from the block. The kernel
+  holds nothing else that the snapshot needs. `pending` is not saved: it
+  mirrors `InterruptFlags`, which start empty after a restore.
+- restore: macbox's normal start-up calls `prctl(PR_M68K_MACOS, ENABLE,
+  &macbox_vcpu, flags)` and `PR_M68K_MACOS_TRAPS(0, ROM end)` *before* the
+  restore code runs; the restore then fills `sr`, `vbr`, `alt_sp`. The
+  counters restart at 0 (they are per process).
+- the EMUL_OP that marks the safe point is always delivered as SIGILL (the
+  kernel never handles `$71xx`), so the safe point is the same with and
+  without the fast path, and a snapshot taken with the fast path can be
+  restored without it (`nomacpers`) and the other way round.
+
+This branch includes the personality (it is a fast-forward of the
+integration branch `worktree-wf_1288fd86-654-1` at `eab8de9`), and the
+tests ran with it on.
+
+## 4. What is saved besides RAM
+
+Restore runs macbox's normal initialisation (`InitAll()`: ROM load and
+patch, disk/ether/video/ADB/ExtFS init) with the same prefs, so every
+host-side object exists as on a cold boot and everything derived from the
+ROM and prefs (patch offsets, slot ROM, drive list order) is identical. It
+then maps the RAM image over address 0 and restores the state that Mac OS
+created at run time:
+
+| chunk | source | contents |
+|---|---|---|
+| `CPU ` | snapshot_macbox.cpp | address of the saved register block, saved virtual SR, vCPU `vbr`/`alt_sp`, FPU registers |
+| `XPRM` | xpram.cpp | the 256-byte XPRAM |
+| `SCRA` | main_macbox.cpp ScratchMem | address and contents of the 64 KB scratch area (fake hardware registers; the ROM's hardware base globals and the nil handle point here) |
+| `VIDE` | video.cpp `monitor_desc` | slot id, mode, palette, gamma table address, interrupt/luminance flags, slot parameter block address, frame buffer address |
+| `SCRN` | video_fbdev.cpp | frame buffer geometry, host address and the pixels |
+| `DISK`, `SONY`, `CDRM` | disk.cpp, sony.cpp, cdrom.cpp | per drive: drive number, DrvSts address, partition start/size, flags; `acc_run_called`. CDROMInit always adds an empty placeholder drive; its numbers are saved, a drive with a medium is refused |
+| `TIME` | timer.cpp | Time Manager tasks (TMTask address) with their wakeup time *relative to now*; the Microseconds() uptime |
+| `ADB ` | adb.cpp | mouse position/buttons, key matrix, key and button queues, ADB registers, relative mode |
+| `ETHR` | ether.cpp, ether_unix.cpp | `ether_data` (Mac driver globals) and the attached protocol handlers (type -> Mac handler address) |
+| `EXTF` | extfs.cpp | ExtFS globals address, drive number, next CNID and the CNID table (id, parent, host name, Mac name); open forks (FCB offset, CNID, data/resource, O_RDONLY/O_WRONLY/O_RDWR). Restore reopens each host file and writes the new descriptor into the clone's FCB |
+| `SERD` | serial.cpp | per port: open, error and done flags, Deferred Task addresses (the pending flags are only meaningful once a port is open) |
+| `UPTM` | snapshot_macbox.cpp | Microseconds() uptime at the snapshot |
+| `DSKB` | disk_overlay.cpp | identity of each base disk (size, mtime, CRC of the first and last 64 KB) |
+| `PTY ` | pty_macbox.cpp (terminal branch, weak hook) | only written when the build has `PtySnapshotSave` |
+| `AUDI` | audio.cpp | `audio_data`, open count, `AudioAvailable` |
+| `BIND` | snapshot_macbox.cpp | prefs that must match, disk identities |
+
+Not saved, by design:
+- TCP/UDP connections in slirp: a clone starts a fresh slirp. MacTCP keeps
+  its address (10.0.2.15) and ARP entries; open connections time out or get
+  reset. DHCP is not redone (slirp accepts the Mac's address as is).
+- Linux file descriptors: disks are reopened (by prefs order), input devices
+  and the frame buffer are reopened.
+- SCSI Manager state (scsi_dummy: bus free at the safe point), clipboard
+  (clip_dummy).
+
+Time:
+- `Time` ($20C, seconds since 1904) is set to the host's current local time
+  at restore; the 1 Hz tick keeps it up to date as on a cold boot.
+- `Ticks` continues from the snapshot value, like a machine that was asleep.
+- `Microseconds()` counts from the snapshot's uptime (`host_clock` is moved
+  back), so it never goes backwards for Mac code.
+- Time Manager wakeups are rebased: a task due 50 ms after the snapshot is
+  due 50 ms after the restore.
+
+Screen: the frame buffer is outside Mac RAM (an mmap of /dev/fb0), so its
+pixels are saved and written back, and the palette is loaded into the
+frame buffer's colour map. No Mac-side redraw is needed. The frame buffer
+must be mapped at the same address (QuickDraw's `screenBits.baseAddr`, the
+GDevice pixmap and `ScrnBase` hold it), so restore reserves that address
+range very early and VideoInit maps the frame buffer there. The geometry
+(xres, yres, depth, bytes per row) must match the snapshot. A `--headless`
+instance maps anonymous memory at that address instead (no frame buffer, no
+input devices); its screen can be dumped with the FIFO's `screenshot`
+command.
+
+## 5. Copy-on-write disk overlay (disk_overlay.cpp)
+
+A `disk_generic` (Basilisk's pluggable disk interface, `disk_unix.h`)
+registered first in `sys_unix.cpp`'s factory list. It only claims paths
+that were registered with `--overlay`/`--snapshot-*`; every other open, and
+every open without these options, takes the unchanged path.
+
+Delta file (one per disk per instance):
+
+```
+0      header 512 bytes: magic "MBXDELT1", version, block size (512),
+       block count, data offset, base identity, snapshot id, header CRC32
+4096   bitmap, 1 bit per 512-byte block (1 = block is in this delta),
+       padded to 4 KB
+data   data area: disk byte N is at data + N (sparse file: only written
+       blocks take space)
+```
+
+- read: runs of blocks are read from the delta or the base.
+- write: data goes to the delta, then the bitmap bytes; a write that does
+  not cover whole blocks first copies the partial blocks up from the base.
+- The bitmap is kept in memory and written through. 512-byte granularity
+  needs no copy-up for Mac OS (all its I/O is in whole blocks).
+- The base is opened read-only when a delta is active.
+- Passthrough mode (no delta yet) is used by the instance that takes a
+  snapshot: it writes the base directly until the snapshot, then switches
+  to its own delta (`FILE.origin.delta`) so the base stays frozen.
+
+The same layer gives persistent copy-on-write disks without snapshots:
+`--overlay DELTA` on a cold boot keeps the base untouched and reuses DELTA
+across runs (its header must match the base).
+
+## 6. Bindings and checks
+
+Refused at restore, with a message naming the difference:
+- header magic/version/CRC, state CRC;
+- ROM: CRC32 and size of the ROM file;
+- macbox build: CRC32 and size of `/proc/self/exe`;
+- CPU type (from /proc/cpuinfo: an 040 snapshot has 040 code paths and
+  CPUFlag) and RAM size;
+- prefs that shape the machine: rom, ramsize, modelid, cpu, fpu, disk list,
+  extfs, ether, nocdrom, nosound, seriala/b, udptunnel, bootdrive,
+  bootdriver, idlewait;
+- disk base identities;
+- frame buffer geometry;
+- no overlay given, or an overlay delta that already holds data.
+
+The RAM image's checksum (a 64-bit word sum written at save time) is
+checked only with `--restore-verify`, because reading the whole image would
+defeat demand paging and cost seconds on a 68030.
+
+## 7. Memory
+
+- Clones map the snapshot file `MAP_PRIVATE`: Mac pages never written by a
+  clone are the page-cache pages of the snapshot file, shared by all clones.
+- On a tmpfs/initramfs root the snapshot file itself lives in RAM; the
+  first clone costs only the pages it dirties.
+- The snapshot file holes (zero pages of the free Mac heap) cost nothing.
+
+## 8. Command line
+
+```
+macbox [--config PREFS] [prefs options]
+  --snapshot-save FILE      take a snapshot to FILE (see --snapshot-when)
+  --snapshot-when WHEN      finder:SECS (default finder:5), idle:SECS, or ctl (FIFO only)
+  --snapshot-exit           exit after the snapshot (default: keep running on FILE.origin.delta)
+  --snapshot-ctl FIFO       control FIFO (created if missing): "snapshot FILE",
+                            "snapshot-exit FILE", "screenshot FILE.ppm", "quit"
+  --restore FILE            start from a snapshot (needs --overlay)
+  --restore-verify          also check the RAM image checksum
+  --overlay DELTA           copy-on-write overlay for the disk(s): disk 0 uses
+                            DELTA, disk N uses DELTA.N; created if missing
+  --headless                no frame buffer or input devices; screen in memory
+```
+
+A restored instance uses `DELTA.xpram` for its XPRAM file, so clones do not
+overwrite each other's (or the origin's) PRAM.
+
+## 9. Status and results
+
+See the end of this file (filled in with the test results).

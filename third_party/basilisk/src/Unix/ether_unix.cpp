@@ -1670,3 +1670,39 @@ static int read_packet()
 }
 
 #endif
+
+
+/*
+ *  macbox snapshot (docs/snapshots.md): Mac driver globals and the attached
+ *  protocol handlers. The network itself (slirp and its connections) starts
+ *  afresh in a restored instance.
+ */
+
+#include "snapshot.h"
+
+bool EtherSnapshotSave(SnapBuf &b)
+{
+	if (PrefsFindBool("udptunnel")) {
+		snapshot_refusal = "AppleTalk UDP tunnel";
+		return false;
+	}
+	b.u32(ether_data);
+	b.u32(net_protocols.size());
+	for (map<uint16, uint32>::iterator i = net_protocols.begin(); i != net_protocols.end(); ++i) {
+		b.u16(i->first);
+		b.u32(i->second);
+	}
+	return true;
+}
+
+bool EtherSnapshotRestore(SnapReader &r)
+{
+	ether_data = r.u32();
+	uint32 n = r.u32();
+	net_protocols.clear();
+	for (uint32 i = 0; i < n && !r.bad; i++) {
+		uint16 type = r.u16();
+		net_protocols[type] = r.u32();
+	}
+	return r.done();
+}

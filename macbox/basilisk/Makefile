@@ -16,7 +16,7 @@ COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial
          ether sony disk cdrom scsi video audio extfs user_strings prefs prefs_items slot_rom
 UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix ether_unix
 DUMMY  = audio_dummy scsi_dummy serial_dummy clip_dummy
-LOCAL  = main_macbox video_fbdev net_macbox
+LOCAL  = main_macbox video_fbdev net_macbox snapshot_macbox disk_overlay
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
@@ -27,7 +27,7 @@ SLIRP_DEFS = -DHAVE_STDINT_H -DHAVE_STDLIB_H -DHAVE_STRING_H -DHAVE_INET_ATON \
 SLIRP_H = $(wildcard $(B)/slirp/*.h)
 
 OBJS = $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(DUMMY:%=$(OBJ)/%.o) \
-       $(LOCAL:%=$(OBJ)/%.o) $(SLIRP:%=$(OBJ)/slirp/%.o) $(OBJ)/asm_support.o
+       $(LOCAL:%=$(OBJ)/%.o) $(SLIRP:%=$(OBJ)/slirp/%.o) $(OBJ)/asm_support.o $(OBJ)/snapshot_asm.o
 
 all: $(OUT)/macbox
 
@@ -57,6 +57,11 @@ $(OBJ)/%.o: %.cpp config.h keymap_adb.h
 $(OBJ)/asm_support.o: asm_support.S
 	@mkdir -p $(OBJ)
 	$(CC) $(CPUFLAGS) -c $< -o $@
+$(OBJ)/snapshot_asm.o: snapshot_asm.S
+	@mkdir -p $(OBJ)
+	$(CC) $(CPUFLAGS) -c $< -o $@
+# macbox snapshot (docs/snapshots.md): device save/restore code includes these
+$(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(LOCAL:%=$(OBJ)/%.o): snapshot.h $(B)/include/video.h
 
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox

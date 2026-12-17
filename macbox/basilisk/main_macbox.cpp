@@ -41,6 +41,7 @@ using std::string;
 #include "version.h"
 #include "sys.h"
 #include "disk_unix.h"
+#include "snapshot.h"		// macbox snapshot (docs/snapshots.md)
 
 #define DEBUG 0
 #include "debug.h"
@@ -116,7 +117,13 @@ extern "C" void EmulOpTrampoline(void);
 extern "C" void macbox_start_rom(uint32 stack, uint32 entry);
 
 // Called from asm_support.S (C linkage, no C++ mangling in asm)
-extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r) { EmulOp((uint16)opcode, r); }
+extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
+{
+	snapshot_emulop_depth++;		// macbox snapshot: safe point only at depth 0
+	EmulOp((uint16)opcode, r);
+	snapshot_emulop_depth--;
+	snapshot_emulop_done((uint16)opcode, r);	// macbox snapshot: idle safe point
+}
 extern "C" void macbox_trigger_irq(void) { TriggerInterrupt(); }
 
 
@@ -969,7 +976,15 @@ static void sigabrt_handler(int sig, siginfo_t *si, void *uc)
 
 static void usage(const char *prg)
 {
-	printf("Usage: %s [--config FILE] [Basilisk II prefs options...]\n", prg);
+	printf("Usage: %s [--config FILE] [snapshot options] [Basilisk II prefs options...]\n", prg);
+	printf("Snapshot options (docs/snapshots.md):\n"
+	       "  --snapshot-save FILE   take a snapshot (when: --snapshot-when finder:SECS|idle:SECS|ctl)\n"
+	       "  --snapshot-exit        exit after it (default: continue on FILE.origin.delta)\n"
+	       "  --snapshot-ctl FIFO    commands: snapshot FILE, snapshot-exit FILE, screenshot FILE, quit\n"
+	       "  --restore FILE         start from a snapshot (needs --overlay); --restore-verify\n"
+	       "  --overlay DELTA        copy-on-write disk overlay (disk N > 0: DELTA.N)\n"
+	       "  --overlay-info DELTA   print a delta file's header and exit\n"
+	       "  --headless             no frame buffer or input devices\n");
 	PrefsPrintUsage();
 	exit(0);
 }
@@ -1010,6 +1025,7 @@ int main(int argc, char **argv)
 			i++;
 		}
 	}
+	snapshot_parse_args(argc, argv);	// macbox snapshot options
 	int n = 1;
 	for (int i = 1; i < argc; i++)
 		if (argv[i]) argv[n++] = argv[i];
@@ -1032,6 +1048,8 @@ int main(int argc, char **argv)
 
 	PrefsInit(NULL, argc, argv);
 	SysInit();
+	if (!snapshot_early_init())		// macbox snapshot: restore checks, overlays
+		return 1;
 
 	// RAM size
 	RAMSize = PrefsFindInt32("ramsize");
@@ -1052,8 +1070,9 @@ int main(int argc, char **argv)
 	RAMBaseMac = 0;
 	ROMBaseMac = RAMSize;
 
-	uint8 *scratch = (uint8 *)mmap(NULL, SCRATCH_MEM_SIZE, PROT_READ | PROT_WRITE,
-	                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	void *scratch_at = snapshot_scratch_addr();	// macbox snapshot: restore maps it where it was
+	uint8 *scratch = (uint8 *)mmap(scratch_at, SCRATCH_MEM_SIZE, PROT_READ | PROT_WRITE,
+	                               MAP_PRIVATE | MAP_ANONYMOUS | (scratch_at ? MAP_FIXED : 0), -1, 0);
 	if (scratch == MAP_FAILED) { perror("macbox: scratch"); return 1; }
 	ScratchMem = scratch + SCRATCH_MEM_SIZE / 2;
 
@@ -1164,6 +1183,15 @@ int main(int argc, char **argv)
 		}
 	}
 
+	// macbox snapshot: map the RAM image, restore devices (docs/snapshots.md)
+	if (snapshot_restoring()) {
+		if (!snapshot_restore_prepare(scratch, SCRATCH_MEM_SIZE)) {
+			ExitAll();
+			return 1;
+		}
+		memcpy(last_xpram, XPRAM, XPRAM_SIZE);
+	}
+
 	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,
 	// 8 MB of address space, too much on a 10 MB machine). Its sleep can be
 	// interrupted by the watchdog (macbox_tick_watchdog) with SIG_TICK_KICK.
@@ -1184,6 +1212,8 @@ int main(int argc, char **argv)
 
 	printf("macbox: jumping into ROM at 0x%08x\n", (unsigned)(ROMBaseMac + 0x2a));
 	FlushCodeCache(NULL, 0);
+	if (snapshot_restoring())
+		snapshot_resume();		// macbox snapshot: never returns
 	macbox_start_rom(RAMBaseMac + 0x8000, ROMBaseMac + 0x2a);
 	return 0;
 }
