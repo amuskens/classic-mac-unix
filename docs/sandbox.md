@@ -834,10 +834,10 @@ patches 0050-0052, 0070, 0071). Runs marked m1 used build m2 (before the
 |---|---|---|
 | `tools/sandbox/run-test.sh` (Mac A now under `macbox-supervise`) | **94/94 PASS** (m1 and m4) | `out/sbx-m1/report.txt`, `out/sbx-m4/report.txt` |
 | `tools/sandbox/qemu-test.py --nolandlock` | **4/4 PASS** (m1): the refusal exits 9, the supervisor logs `the sandbox refused to start the Mac: ... REFUSING ...` once and does not restart it; `besteffort` still starts | `out/sbx-noll-m1/report.txt` |
-| `tools/terminal/qemu-test.py` | **16/16 PASS** (m1), TERM4 | `out/term-m1.log`, `out/term-m4.log` |
+| `tools/terminal/qemu-test.py` | **16/16 PASS** (m1 and m4) | `out/term-m1.log`, `out/term-m4.log` |
 | `tools/terminal/qemu-test.py --deny` | **8/8 PASS** (m1) | `out/term-deny-m1.log` |
 | `tools/nettest/run.sh` | **PASS** (m1 and m4): 10/10 pings, 263 528 and 264 532 bytes down, 262 144 up | `out/net-m1.log`, `out/net-m4.log` |
-| `tools/toolbox/qemu-test.py --disk images/system753.dsk` | RTB4 | `out/rtb-m4.log` |
+| `tools/toolbox/qemu-test.py --disk out/rtb-test.dsk` | **20/20 PASS** (m4): per-instance socket, link refusal, peer checks | `out/rtb-m4.log` |
 | default boot `scripts/qemu-test.py` | PASS (m1) | `out/boot-m1/serial.log` |
 | crash under the supervisor (`macbox rootshell`, `kill -SEGV` macbox after 90 s) | PASS (m1): `the Mac crashed (macbox exited with status 3 after 90 s ...); starting it again in 2 s`, crash report written, the new Mac again `instance main: layers rlimits pids ns landlock seccomp`, Landlock and seccomp on, `running as mac`, no refused calls | `out/crash-m1/serial.log` (the harness's end marker came before its last screenshot, hence its exit 1) |
 | `desktop macbox` boot | PASS (m1): desk's clock and Read Me connect, the Mac's window connects (supervisor, `MACBOX_SUPERVISE_CONSOLE=0`), a process moved into `macbox-main` is refused, Linux Terminal off | `out/desk-m1/serial.log` |
@@ -1031,6 +1031,10 @@ hostile Mac, or someone at its Linux Terminal, can still do:
   on was only booted here (5.1, 5.2), not run through its own tests; its
   Linux Terminal is off unless the prefs say `linuxterminalconfirm false`
   (macbox cannot ask in a window).
+- **macbox-run's Macs have no supervisor** (round 4's `macbox-supervise`
+  runs only the console Mac): a crashed instance stays stopped until
+  `doas /usr/sbin/macbox-run NAME` again. Snapshot clones started by hand
+  are not supervised either.
 - **Links already in the share** are followed by the user's own programs
   (not by macbox, not by the Remote Toolbox): `~/Mac` is written by the
   Mac, and the user should treat it like a download folder.
