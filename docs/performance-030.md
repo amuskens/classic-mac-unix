@@ -44,8 +44,8 @@ from two places:
   there (an 8 MB SE/30 leaves Linux about 4.2 MB, the Mac needs 4 MB more;
   the IIcx model needs a video card ROM that we do not have, and Snow has no
   bigger 030 machine). `personality_test` does run there, which gives real
-  68030 timings for each trap path and exercises the 030 exception-table
-  fixups of the new assembly path (section 5).
+  68030 timings for each trap path and forces a fault on each user access of
+  the new assembly path on a 68030 (section 5).
 
 Tools:
 
@@ -111,6 +111,31 @@ Counters are updated after the commit; a fault there only skips the count.
 Before returning it checks the thread flags like `ret_from_exception`
 (signals, reschedule) and goes the normal way if anything is set.
 
+Exception table: every `moves` load has an entry, and every `moves` store has
+two, one for itself and one for the instruction after it, as the kernel's own
+`__put_user_asm` does. A 68040 completes stores through its write-back
+buffers, and a store that fails there may be reported with the PC of the next
+instruction (`access_error040`, `do_040writebacks`); without the second entry
+such a fault would be an oops in `mactrap` (the first version of 0070 lacked
+them: found in review). The next instruction has not run yet, so the fixup
+sees the same registers either way. QEMU and Snow both report the fault at
+the store itself, so this case cannot be forced in an emulator;
+`tools/speed/check-mactrap-extable.py out/vmlinux` checks the table of a
+built kernel instead (every load: 1 entry, every store: 2, all fixups inside
+`mactrap`). On the current kernel: 9 loads, 8 stores, 24 entries, none
+missing (`out/r/extable-011a323.log`); on the old one it reports the 7
+missing entries. Real 68040 hardware (the Quadra 610) has not run it yet.
+
+Traps taken in supervisor mode (a kernel `BUG()` on the illegal-instruction
+vector, which 0071 points at `mactrap`) go from `mactrap`'s first test
+straight to `trap`, the handler they had before.
+
+On a vcpu block that is read-only or partly unmapped (only a broken process
+can have one), the two paths may end differently: the assembly path neither
+writes back an unchanged virtual SR (A-line) nor reads `vbr`/`alt_sp` for an
+SR instruction, so it can complete a trap where `mac_fast()` raises SIGSEGV
+or declines to SIGILL. `personality_test` checks both outcomes.
+
 Per trap, at 15.6 MIPS (`personality_test 2000`, `out/r/pt3/serial.log`):
 
 | | C path (0001) | assembly (0070) | instructions (C -> asm) |
@@ -151,15 +176,18 @@ expected words) it
 
 1. checks that the ROM has exactly those words (another ROM version, or a
    Basilisk patch on top, makes the site skip);
-2. checks that no branch in the whole ROM lands inside the window (every
-   even offset decoded as Bcc/BRA/BSR/DBcc/JMP/JSR/LEA/PEA (d16,PC));
+2. checks that no **PC-relative** branch in the ROM lands inside the window
+   (every even offset decoded as Bcc/BRA/BSR/DBcc and JMP/JSR/LEA/PEA
+   (d16,PC)); what this does not see is listed below;
 3. emits a trampoline into a 64 KB mapping at ROM + 1 MB (fixed address, so
    identical in every macbox with the same RAM size): the privileged
    instructions become user-mode code on `macbox_vcpu.sr`, the copyable
    instructions between them (a short whitelist, none PC-relative) are
    copied, and a final JMP returns after the window (or the window's RTS
    ends it);
-4. replaces the window with `JMP tramp.L` and NOPs.
+4. replaces the window with `JMP tramp.L`, then `ILLEGAL` ($4AFC) words up to
+   the window's end (never executed on the normal path; a stray entry there
+   becomes an illegal-instruction exception instead of running on).
 
 The trampolines keep the semantics of the real instruction:
 
@@ -185,7 +213,47 @@ fails check 2, and ROM+a3e4 lies in code that Basilisk's own ROM patches
 replace (EMUL_OP `$7123` at a3e2), so its bytes differ at run time (check 1
 caught that in the first macbox runs: "14 ROM sites (1 skipped)").
 `MACBOX_PVSR_DEBUG=1` lists every site and its trampoline; skipped sites are
-always logged with the reason. System code in RAM is not patched:
+always logged with the reason.
+
+**What the branch scan does not cover, and why the 14 windows are taken as
+safe.** A jump into a window's interior would run the patched bytes: at +2
+or +4 the JMP's address words (`$0210` is `ANDI.B #,(A0)`: silent memory
+corruption), from +6 on an `ILLEGAL`. The ROM scan in step 2 finds only
+PC-relative branches inside the ROM. It does not see
+
+- absolute jumps or calls into the ROM (`JMP/JSR abs.L`, or addresses
+  computed from `ROMBase` at run time), in particular System 7 patches that
+  call or jump back into ROM code;
+- PC-indexed jump tables and the ROM's own offset tables;
+- the OS and Toolbox trap dispatch tables (`$400`, `$E00`);
+- System code in RAM.
+
+What covers them, in part:
+
+- `PvsrAfterStartup()` runs once at the end of startup (Basilisk's
+  `PatchAfterStartup()`, the first Sony accRun, after the System and its
+  extensions have installed their patches). It scans low memory (both trap
+  tables) and the System heap for any 32-bit word, at any even address, that
+  holds the address of a window's interior, and puts the original ROM bytes
+  back at such a window (logged). Every macbox run so far scanned about 1.1 MB
+  and found no such pointer (`out/r/b6-all`, `out/r/soak2`); the restore path
+  was exercised with the test hook `MACBOX_PVSR_FAKEPTR=b41e`
+  (`out/r/b6-fake`: the window restored, its SR traps back on the kernel path,
+  TrapLoad completed, `glitches 0`).
+- By construction: each window is an interrupt-masking sequence
+  (`MOVE SR,-(SP); ORI #$700,SR`, or the matching restore and its RTS).
+  Entering one after its first instruction would skip saving or masking the
+  SR, which is a bug in the original code as well, so callers enter at the
+  start. A hand disassembly of all 14 (by the builder, repeated by the
+  reviewer) found the code before each window falling through to its start,
+  and the four that are branch or call targets (Enqueue exit ROM+9950,
+  ROM+b596, ROM+b5d8, ROM+b616) targeted at their first instruction.
+
+Not covered: a jump into a window before the end of startup, or through an
+address that is computed rather than stored; System versions other than
+7.5.3 (the site list is keyed on the ROM's bytes, not on the System); and
+code loaded later into an application heap. A ROM other than F1ACAD13 fails
+check 1 and patches nothing. `MACBOX_PVSR=0` turns all of it off. System code in RAM is not patched:
 it is loaded from resources (and may be moved or purged), and its three hot
 sites are 12% of the SR traffic; a CheckLoad-time patch would be the way, see
 section 7.
@@ -235,9 +303,13 @@ Reading them:
 (68030 + 68882 at 15.67 MHz; kernel: `CPU: 68030, MMU: 68030, FPU: 68882`),
 same kernel and initramfs as above (0001 + 0002 + 0070 + 0071), root file
 system on a second SCSI disk (docs/se30-boot.md). Both paths pass all
-checks on the 68030 as well, including the unwritable-stack cases that go
-through the assembly path's exception-table fixups on the 68030's bus error
-frames (`out/r/snow-se30/serial-a.log`; recipe in section 7):
+checks on the 68030 as well, including the forced faults on each user access
+(section 6), which go through the assembly path's exception-table fixups on
+the 68030's bus error frames (`out/r/snow-se30/serial-a.log`; repeated with
+the fixed kernel and the fault tests, from commit 011a323/b165a69:
+`out/r/snow2-se30/serial-a.log`: per-trap times equal or up to 10% lower,
+within Snow's run-to-run spread; the table keeps the first run; recipe in
+section 7):
 
 | per trap, 68030 @ 15.67 MHz | SIGILL path | C fast path (0001) | assembly (0070/0071) |
 |---|---|---|---|
@@ -292,11 +364,29 @@ section 1.
 ## 6. Correctness
 
 All with the default configuration (all three changes on, kernel
-0001+0002+0070+0071), QEMU q800 unless noted, 2026-12-17:
+0001+0002+0070+0071), QEMU q800 unless noted, 2026-12-17.
+
+After review (commits 011a323..b165a69: the 68040 exception-table entries,
+the fault tests, the pvsr checks), built from the committed tree and run
+again (kernel from 011a323, which later commits do not change; initramfs
+from b165a69, whose `personality_test` source is that of 88e8d16 used for
+the QEMU run):
 
 | test | result | evidence |
 |---|---|---|
-| `personality_test 2000`, C path and `--asm` path | PASS, 69 checks each, 0 failures | `out/r/pt3/serial.log` |
+| `tools/speed/check-mactrap-extable.py out/vmlinux` | 9 MOVES loads, 8 stores, 24 entries, 0 missing (the old kernel: 7 missing) | `out/r/extable-011a323.log` |
+| `personality_test 2000`, both paths, with the fault tests | PASS, 82 checks (C path) and 88 (`--asm`), 0 failures | `out/r/pt4/serial.log` |
+| `personality_test 300` on a 68030 (Snow SE/30), both paths, with the fault tests | PASS, 0 failures | `out/r/snow2-se30/serial-a.log` |
+| TrapLoad, default configuration | 12.4 s to launch, rounds 30.3 s, sys 3.30 s, `glitches 0`; 14 sites patched, 0 skipped; after-startup scan: 1102 KB, 0 pointers into windows | `out/r/b6-all` |
+| TrapLoad with `MACBOX_PVSR_FAKEPTR=b41e` | window ROM+b41c restored after startup; 115k SR traps instead of 65k; completed, `glitches 0` | `out/r/b6-fake` |
+| desktop boot + 7 min idle (System 7.5.3) | Finder desktop, `glitches 0`, scan found nothing, 6 declined | `out/r/soak2/shot-400s.png`, `out/r/soak2/serial.log` |
+
+Before review (builds that still listed the never-patched ROM+a3e4 site, and
+without the fixes above):
+
+| test | result | evidence |
+|---|---|---|
+| `personality_test 2000`, C path and `--asm` path | PASS, 67 checks (C path) and 71 (`--asm`), 0 failures | `out/r/pt3/serial.log` |
 | `personality_test 300` on a 68030 (Snow SE/30, 8 MB), both paths | PASS, 0 failures | `out/r/snow-se30/serial-a.log` |
 | desktop boot + 11 min idle soak (`macbox` on the command line, System 7.5.3 disk) | Finder desktop, clock running, `glitches 0`; 14 ROM sites patched; 94k EMUL_OPs and 250k SR traps on the kernel paths, 6 declined | `out/r/soak/shot-*.png`, `out/r/soak/serial.log` |
 | `tools/nettest/run.sh` | PASS: 10/10 pings, DNS, HTTP 200, 256 KB each way (230 KB/s down, 78 KB/s up) | `out/r/net.log` |
@@ -308,9 +398,20 @@ The new `personality_test` checks, run on both paths:
 - interrupt ordering: `MOVE (SP)+,SR` and `MOVE #$2000,SR` lowering the IPL
   take a pending level 2 before the next instruction; IPL 3 -> 2 keeps it
   held off, 2 -> 0 takes it; at IPL 7 `ORI` and `MOVE SR,-(SP)` never take it;
-- an unwritable guest stack: `MOVE SR,-(SP)` and A-line are declined to
-  SIGILL with the virtual SR untouched (the assembly path's exception-table
-  fixups; no oops);
+- a fault forced on each user access of the trap path (labels `[mfN]` are
+  the `moves` in entry.S that faults first): the vcpu block unreadable or
+  read-only; a block that straddles a page boundary so that only `vbr`, the
+  counters, `n_ipl0` or `emulop_entry` fault; `MOVE (SP)+,SR` from an
+  unreadable page; `MOVE SR,-(SP)` with A7 at the start of a page whose
+  predecessor is read-only; A-line frames cut by a page boundary at the
+  format word, the PC and the SR; `MOVE SR,-(SP)` as the last word of a page
+  before an unmapped one (the fast path's 4-byte opcode read faults, the C
+  path pushes); an EMUL_OP push on a read-only stack. Each must end as the C
+  path decides (handled, SIGILL or SIGSEGV), with A7 and the virtual SR
+  kept, and without an oops. The one access not forced is the opcode read of
+  an EMUL_OP (`[mf15]`; the instruction was just executed, so the page is
+  readable). The 68040 report-at-the-next-PC case is covered only by the
+  static check above;
 - EMUL_OPs: `$71xx` goes to `emulop_entry` with the opcode address on the
   stack; `ILLEGAL` ($4AFC), entry 0, and a `$71xx` outside the TRAPS range
   stay SIGILLs.
@@ -335,7 +436,8 @@ m68k:68030`), and they run in every macbox test above.
 | `MACBOX_KASM=0` | on | no F_FASTASM (C fast path only); also turns off F_EMULOP |
 | `MACBOX_KEMULOP=0` | on | EMUL_OPs by SIGILL |
 | `MACBOX_PVSR=0` | on | no ROM rewriting |
-| `MACBOX_PVSR_DEBUG=1` | off | print skipped sites |
+| `MACBOX_PVSR_DEBUG=1` | off | list every site and its trampoline (skipped sites are always logged) |
+| `MACBOX_PVSR_FAKEPTR=<ROM offset>` | off | test hook: the after-startup scan acts as if it had found a pointer there |
 | `MACBOX_PROFILE=1` | off | per-site trap histogram on SIGUSR2 (forces the SIGILL path) |
 | `MACBOX_PERSONALITY=0` / `nomacpers` | on | everything by SIGILL, as before |
 
@@ -348,6 +450,10 @@ m68k:68030`), and they run in every macbox test above.
   every start; the ROM JMPs into them are at fixed addresses. A snapshot
   taken with `MACBOX_PVSR` on must be restored with it on (and the same
   RAM size), or the ROM image must be re-read on restore.
+- Snapshots must also know that the after-startup scan may have restored
+  windows (logged); a snapshot taken after it holds the ROM as it is then.
+- Not yet done: `personality_test --asm` on real 68040 hardware (the Quadra
+  610), which is where the next-instruction store faults happen.
 - Next steps, by expected payoff on a 68030:
   1. RTE in the assembly path (the interrupt return, about 50 per second
      idle, more under I/O).

@@ -2,8 +2,9 @@
 // MACBOX_PROFILE run of TrapLoad (tools/speed/profile.py, counts below are
 // privilege violations per run) and checked by hand in a disassembly:
 // every window is whole instructions, starts at an instruction boundary and
-// executes in place in the ROM. PvsrInstall() re-checks the bytes and that
-// no branch lands inside a window. docs/performance-030.md.
+// executes in place in the ROM. PvsrInstall() re-checks the bytes and that no
+// PC-relative branch in the ROM lands inside a window; PvsrAfterStartup()
+// looks for stored pointers into one. docs/performance-030.md, 3.3.
 //	ROM offset, length, bytes, what
 static const pv_site pv_sites[] = {
 	// queue at $14A: MOVE SR,-(SP); ORI #$700,SR (24051 x2)
