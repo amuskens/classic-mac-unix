@@ -111,11 +111,20 @@ Still to build:
   (Finder, file sharing). Apps with special needs get a profile with extra
   extensions. Chooser and page-setup choices live in the base and need an
   "update all app Macs" tool when changed.
-- **Printing (also needed with one Mac):** macbox cannot reach a printer today
-  (no serial pass-through for ImageWriter/StyleWriter, no AppleTalk for
-  networked LaserWriters). Plan: a "Linux printer" Chooser driver that hands
-  LaserWriter 8's PostScript to Linux over macbox's private channel, to print
-  with Linux or save as PostScript/PDF in the shared folder.
+- **Printing, including network printers (also needed with one Mac):**
+  macbox cannot reach a printer today. Plan: make Linux look like an
+  AppleTalk LaserWriter, so the Mac needs nothing new. macbox gets a private
+  virtual Ethernet link to Linux (next to slirp) carrying AppleTalk; Linux
+  runs AppleTalk (`CONFIG_ATALK`) and netatalk's `papd` (netatalk 4 has
+  AppleTalk again), which appears in the Chooser as e.g. "Linux Printer" for
+  the stock LaserWriter 8 driver and receives its PostScript. Linux forwards
+  the job to a PostScript network printer (IPP, LPD or port 9100), to a
+  CUPS/print server on the network (which also converts for non-PostScript
+  printers), or saves it as a file in the shared folder. Ghostscript-class
+  conversion is too heavy for a 68030 and belongs on the server. Bonus:
+  netatalk can also serve AppleShare volumes to the Macs. Needs: the virtual
+  AppleTalk link in macbox, the sandbox rules for it, and netatalk sized for
+  68k.
 - **Serial passthrough (also needed with one Mac):** macbox builds with
   Basilisk's `serial_dummy`, so the Mac's modem and printer ports go nowhere.
   Linux already drives the real SCC ports (`pmac_zilog`, ttyS0/ttyS1; ttyS0 is
