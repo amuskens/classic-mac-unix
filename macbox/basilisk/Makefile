@@ -17,7 +17,8 @@ COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial
 UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix ether_unix
 # clip_dummy is replaced by the shared clipboard in rtb_macbox (Remote Toolbox)
 DUMMY  = audio_dummy scsi_dummy serial_dummy
-LOCAL  = main_macbox video_fbdev net_macbox pty_macbox rtb_macbox video_desk
+LOCAL  = main_macbox video_fbdev net_macbox pty_macbox rtb_macbox video_desk crash_macbox pvsr_macbox \
+         snapshot_macbox snapshot_format disk_overlay nubus_pt
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
@@ -28,7 +29,7 @@ SLIRP_DEFS = -DHAVE_STDINT_H -DHAVE_STDLIB_H -DHAVE_STRING_H -DHAVE_INET_ATON \
 SLIRP_H = $(wildcard $(B)/slirp/*.h)
 
 OBJS = $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(DUMMY:%=$(OBJ)/%.o) \
-       $(LOCAL:%=$(OBJ)/%.o) $(SLIRP:%=$(OBJ)/slirp/%.o) $(OBJ)/asm_support.o
+       $(LOCAL:%=$(OBJ)/%.o) $(SLIRP:%=$(OBJ)/slirp/%.o) $(OBJ)/asm_support.o $(OBJ)/snapshot_asm.o
 
 # Running as an ordinary user (user_macbox.cpp, docs/accounts.md)
 LOCAL += user_macbox
@@ -42,7 +43,7 @@ $(OUT)/macbox: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $(OBJ)/macbox.debug $(OBJS)
 	m68k-linux-gnu-strip -o $@ $(OBJ)/macbox.debug
 
-$(OBJ)/%.o: $(B)/%.cpp config.h
+$(OBJ)/%.o: $(B)/%.cpp config.h macbox_exit.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(OBJ)/%.o: $(B)/Unix/%.cpp config.h
@@ -57,16 +58,22 @@ $(OBJ)/ether_unix.o: $(B)/slirp/libslirp.h $(B)/slirp/ctl.h
 $(OBJ)/slirp/%.o: $(B)/slirp/%.c config.h $(SLIRP_H)
 	@mkdir -p $(OBJ)/slirp
 	$(CC) $(CPUFLAGS) -O2 -g -fno-strict-aliasing -I. -I$(B)/slirp $(SLIRP_DEFS) -w -c $< -o $@
-$(OBJ)/%.o: %.cpp config.h keymap_adb.h
+$(OBJ)/%.o: %.cpp config.h keymap_adb.h macbox_exit.h font8x16.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(OBJ)/rtb_macbox.o: ../rtb_proto.h ../rtb_charset.h
 $(OBJ)/asm_support.o: asm_support.S
 	@mkdir -p $(OBJ)
 	$(CC) $(CPUFLAGS) -c $< -o $@
+$(OBJ)/snapshot_asm.o: snapshot_asm.S
+	@mkdir -p $(OBJ)
+	$(CC) $(CPUFLAGS) -c $< -o $@
+# macbox snapshot (docs/snapshots.md): device save/restore code includes these
+$(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(LOCAL:%=$(OBJ)/%.o): snapshot.h snapshot_format.h $(B)/include/video.h
 
 # desktop window mode (docs/desktop.md)
 $(OBJ)/video_desk.o: ../../desktop/src/deskproto.h
 
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox
+$(OBJ)/pvsr_macbox.o: pvsr_sites.h

@@ -1,0 +1,43 @@
+#!/bin/sh
+# macbox-restart: get a fresh Mac (docs/crash-handling.md). Run as root,
+# e.g. over ssh or on the serial console when the Mac is stuck and the
+# restart keys (Control-Option-Command-Escape, held) do not help.
+# With a Mac running under macbox-supervise: stop it (SIGTERM, then SIGKILL
+# after 5 s); the supervisor starts a fresh one. With the supervisor waiting
+# (back-off after a crash, or given up after too many): SIGUSR1 tells it to
+# start the Mac now. With no supervisor at all: start the Mac again for
+# whoever is logged in on the console (owner of /dev/tty1), detached from
+# this session (macbox-start USER).
+run=/run/macbox
+sup=$(cat $run/supervisor.pid 2>/dev/null)
+if [ -n "$sup" ] && kill -0 "$sup" 2>/dev/null; then
+    pid=$(cat $run/macbox.pid 2>/dev/null)
+    if ! { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }; then
+        # waiting before the next start, or given up after too many crashes
+        kill -USR1 "$sup"
+        echo "macbox-restart: the supervisor is starting the Mac now"
+        exit 0
+    fi
+    touch $run/restart-requested
+    kill -TERM "$pid"
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "macbox-restart: macbox did not stop; killing it"
+        kill -KILL "$pid"
+    fi
+    echo "macbox-restart: the supervisor is starting a fresh Mac"
+else
+    # (the console Mac: macbox-run's Macs carry MACBOX_RUN and may run alongside)
+    for p in $(macbox-pid); do
+        tr '\0' '\n' < /proc/$p/environ 2>/dev/null | grep -q '^MACBOX_RUN=' ||
+            { echo "macbox-restart: a macbox runs without a supervisor; stop it first" >&2; exit 1; }
+    done
+    user=$(stat -c %U /dev/tty1 2>/dev/null)
+    if [ -z "$user" ] || [ "$user" = root ]; then
+        echo "macbox-restart: nobody is logged in on the console; log in there to start the Mac" >&2
+        exit 1
+    fi
+    echo "macbox-restart: starting the Mac for $user"
+    setsid /usr/sbin/macbox-start "$user" < /dev/null > /dev/null 2>&1 &
+fi

@@ -1,0 +1,490 @@
+# macbox speed on a 68030
+
+Goal: make System 7 under macbox usable on the minimum spec (SE/30, IIcx,
+LC II: 16 MHz 68030). Everything the macbox costs on top of native Mac OS is
+in traps: every Toolbox call (A-line), every interrupt mask change
+(privileged SR instructions), and every Basilisk emulator call (EMUL_OP,
+`$71xx`). This document measures where the traps are, then cuts their cost in
+three places, each switchable off:
+
+| what | where | switch |
+|---|---|---|
+| assembly fast path for A-line and the common SR instructions, before `SAVE_ALL_INT` | kernel, `patches/kernel/0070-*` (`M68K_MACOS_F_FASTASM`) | `MACBOX_KASM=0` |
+| EMUL_OPs sent by the kernel straight to a user-mode entry, no signal | kernel, `patches/kernel/0071-*` (`M68K_MACOS_F_EMULOP`) | `MACBOX_KEMULOP=0` |
+| paravirtual SR: the hottest ROM interrupt-masking sequences rewritten at startup into user-mode code on the virtual SR | macbox, `macbox/basilisk/pvsr_macbox.cpp`, `pvsr_sites.h` | `MACBOX_PVSR=0` |
+
+Measurement aids: `MACBOX_PROFILE=1` (a per-site histogram of every trap,
+dumped on SIGUSR2 to `/var/log/macbox.prof.N`; it forces the SIGILL path so
+that it sees everything), `tools/speed/profile.py` (reads the dumps),
+`tools/speed/trapload.sh` (TrapLoad with a chosen kernel, initramfs, icount
+and `MACBOX_*` words), and `personality_test --asm` (per-trap costs and the
+correctness checks for all three paths).
+
+The `MACBOX_*` switches are environment variables of macbox. On the kernel
+command line, unknown `NAME=value` words become init's environment, so
+`macbox MACBOX_PVSR=0` on the QEMU/Penguin command line reaches macbox
+through `/usr/sbin/macbox-start` (that is how `tools/speed/trapload.sh` uses them).
+
+
+## 1. How it was measured
+
+There is no 68030 in QEMU: `qemu-system-m68k -M q800 -cpu m68030` stops with
+"Invalid CPU model: m68030 / The only valid type is: m68040" (the q800 board
+accepts only the 68040; QEMU's m68k target has no 68030 PMMU either, so a
+Linux 030 kernel could not run on it anyway). The numbers here therefore come
+from two places:
+
+- **QEMU q800 with `-icount`** (`scripts/qemu-test.py --icount N`): guest
+  time = instructions x 2^N ns, independent of host load. Shift 6 = 15.6 MIPS,
+  shift 8 = 3.9 MIPS (68030 class: a 16 MHz 68030 runs 2-4 MIPS). icount
+  counts instructions, not cycles: exception processing, MOVES, cache misses
+  and wait states of a real 68030 are not in it. Section 5 has real 68030 timings
+  per trap from Snow.
+- **Snow (SE/30, a real 68030 + 68882 model)**: macbox itself cannot run
+  there (an 8 MB SE/30 leaves Linux about 4.2 MB, the Mac needs 4 MB more;
+  the IIcx model needs a video card ROM that we do not have, and Snow has no
+  bigger 030 machine). `personality_test` does run there, which gives real
+  68030 timings for each trap path and forces a fault on each user access of
+  the new assembly path on a 68030 (section 5).
+
+Tools:
+
+- `personality_test N` (in the initramfs) runs every check on the C path and
+  again with `--asm` (F_FASTASM + F_EMULOP), and times N traps of each kind:
+  slow path (SIGILL), C fast path, assembly fast path.
+- `tools/speed/trapload.sh OUT [MACBOX_*=...]` boots QEMU with
+  `out/trapload/sys-load.dsk` (TrapLoad in Startup Items: 6 rounds x 4000
+  iterations, each about 24 A-line traps and 4.4 SR instructions, see
+  docs/kernel-personality.md section 10), prints "macbox start -> TrapLoad
+  launch" (boot to the Finder plus an application launch) and the rounds'
+  guest time, macbox CPU time and the trap counters. `KERNEL=`, `INITRD=`,
+  `ICOUNT=` choose the rest.
+- `MACBOX_PROFILE=1` + `tools/speed/profile.py out/.../serial.log
+  --rom-base 02000000`: where the traps are, by kind and by site.
+
+## 2. Where the traps are (profile)
+
+`MACBOX_PROFILE=1`, the whole TrapLoad run from macbox start (boot, Finder,
+TrapLoad, 24,000 iterations; `out/r/b1-prof/serial.log`):
+
+| kind | count | sites | notes |
+|---|---|---|---|
+| A-line | 654,111 | 4,891 | spread over the application, System and ROM; the top 40 sites are the TrapLoad loop itself |
+| SR instructions | 160,730 | 184 | 4 ROM sites are 60%, 25 sites 95% |
+| EMUL_OP (`$71xx`) | 39,371 | 31 | 59% is `$7129` (the 60 Hz interrupt, ROM+0a29a), 30% `$7130` |
+| CPUSHA (BlockMove's cache flush) | 29,271 | 1 | ROM+85032 |
+| RTE | 23,285 | 2 | all at ROM+09b88: the interrupt return. **No RTE from the A-trap dispatcher** |
+
+Two findings change the plan in docs/kernel-personality.md section 6:
+
+1. The Quadra ROM's A-trap dispatcher (vector 10 -> ROM+0x99b0) returns with
+   RTS/RTD, not RTE: a Toolbox call is already one kernel entry, not two.
+   Patching the dispatcher would gain nothing; the A-line entry itself has to
+   get cheaper (section 3.1).
+2. SR traffic is concentrated: a handful of ROM critical sections (the VBL /
+   deferred-task queue at $14A, Enqueue/Dequeue, the interrupt dispatcher's
+   `MOVE #$2000,SR`) are most of it. That makes a small hand-checked
+   whitelist worthwhile (section 3.3). The rest (12% at three System sites in
+   RAM, `0003ca80`, `00095822`, ...) is System code loaded from resources.
+
+## 3. The three changes
+
+### 3.1 Assembly fast path (kernel, F_FASTASM, patch 0070)
+
+`mactrap` (entry.S) now starts with a check for a user-mode trap of a task
+with `M68K_MACOS_F_FASTASM`. It saves eight registers (no `SAVE_ALL_INT`, no
+switch stack, no C call), reads the vcpu word (virtual SR : pending) with one
+`moves.l`, and handles:
+
+- Line-A: push the format $0 frame {SR, PC, $0028} on the guest stack, PC =
+  vbr[10];
+- privilege violations of `MOVE SR,-(SP)`, `MOVE (SP)+,SR`, `ORI.W #,SR`,
+  `ANDI.W #,SR`, `MOVE #,SR`.
+
+It only takes the common case: virtual S set, no virtual or real trace, a new
+SR that keeps S, and no pending interrupt above the (new) mask. Everything
+else, and any fault on a user access (exception-table entries), restores the
+registers and continues into the unchanged C path, which handles it exactly
+as before (delivers the interrupt, switches stacks, declines to SIGILL). The
+commit order is the C path's: the vcpu SR word first, then CCR, USP and PC.
+Counters are updated after the commit; a fault there only skips the count.
+Before returning it checks the thread flags like `ret_from_exception`
+(signals, reschedule) and goes the normal way if anything is set.
+
+Exception table: every `moves` load has an entry, and every `moves` store has
+two, one for itself and one for the instruction after it, as the kernel's own
+`__put_user_asm` does. A 68040 completes stores through its write-back
+buffers, and a store that fails there may be reported with the PC of the next
+instruction (`access_error040`, `do_040writebacks`); without the second entry
+such a fault would be an oops in `mactrap` (the first version of 0070 lacked
+them: found in review). The next instruction has not run yet, so the fixup
+sees the same registers either way. QEMU and Snow both report the fault at
+the store itself, so this case cannot be forced in an emulator;
+`tools/speed/check-mactrap-extable.py out/vmlinux` checks the table of a
+built kernel instead (every load: 1 entry, every store: 2, all fixups inside
+`mactrap`). On the current kernel: 9 loads, 8 stores, 24 entries, none
+missing (`out/r/extable-011a323.log`); on the old one it reports the 7
+missing entries. Real 68040 hardware (the Quadra 610) has not run it yet.
+
+Traps taken in supervisor mode (a kernel `BUG()` on the illegal-instruction
+vector, which 0071 points at `mactrap`) go from `mactrap`'s first test
+straight to `trap`, the handler they had before.
+
+On a vcpu block that is read-only or partly unmapped (only a broken process
+can have one), the two paths may end differently: the assembly path neither
+writes back an unchanged virtual SR (A-line) nor reads `vbr`/`alt_sp` for an
+SR instruction, so it can complete a trap where `mac_fast()` raises SIGSEGV
+or declines to SIGILL. `personality_test` checks both outcomes.
+
+Per trap, at 15.6 MIPS (`personality_test 2000`, `out/r/pt3/serial.log`):
+
+| | C path (0001) | assembly (0070) | instructions (C -> asm) |
+|---|---|---|---|
+| A-line, handler returns with RTS | 14.5 µs | 4.3 µs | 227 -> 67 |
+| A-line + RTE (RTE stays in C) | 28.7 µs | 20.7 µs | 448 -> 323 |
+| SR instruction (ORI/ANDI) | 14.0 µs | 5.0 µs | 219 -> 78 |
+| `MOVE SR,-(SP); ORI #$700,SR; MOVE (SP)+,SR` | 46.1 µs | 13.1 µs | 720 -> 205 |
+| SIGILL path, for comparison | 340-470 µs | | 5,300-7,300 |
+
+### 3.2 EMUL_OPs without a signal (kernel, F_EMULOP, patch 0071)
+
+Basilisk's emulator calls (`$71xx`: disk and serial I/O, the 60 Hz tick,
+BlockMove patches, ...) were full SIGILLs. With F_EMULOP, an illegal
+instruction whose opcode is `$71xx`, at a PC inside the
+`PR_M68K_MACOS_TRAPS` range (Mac RAM + ROM), in virtual supervisor mode, is
+reflected by the assembly path: the address of the opcode is pushed on the
+guest stack and the PC set to `vcpu.emulop_entry` (two new vcpu fields after
+`n_trap`: `n_emulop`, `emulop_entry`). macbox's `EmulOpEntry`
+(asm_support.S) builds the same `M68kRegisters` frame the SIGILL handler
+built and falls into the existing `EmulOpTrampoline`, so `EmulOp()` sees no
+difference. Everything else illegal (other opcodes, outside the range, entry
+0 or odd, virtual user mode, unwritable stack) goes to `trap_c()` and SIGILL
+as before; `VEC_ILLEGAL` now points at `mactrap` only if it was `trap`.
+
+| | SIGILL | F_EMULOP |
+|---|---|---|
+| EMUL_OP `$7123` round trip (`personality_test`, 15.6 MIPS) | 343 µs (~5,360 instructions) | 4.0 µs (~62) |
+
+The new remote-Toolbox EMUL_OPs (`$71E8-$71EC`, another stream) use the same
+`$71xx` path and need nothing extra.
+
+### 3.3 Paravirtual SR in the ROM (macbox, MACBOX_PVSR)
+
+`pvsr_macbox.cpp` runs once after `InitAll()` (after Basilisk's own ROM
+patches). For each entry of `pvsr_sites.h` (ROM offset, window length,
+expected words) it
+
+1. checks that the ROM has exactly those words (another ROM version, or a
+   Basilisk patch on top, makes the site skip);
+2. checks that no **PC-relative** branch in the ROM lands inside the window
+   (every even offset decoded as Bcc/BRA/BSR/DBcc and JMP/JSR/LEA/PEA
+   (d16,PC)); what this does not see is listed below;
+3. emits a trampoline into a 64 KB mapping at ROM + 1 MB (fixed address, so
+   identical in every macbox with the same RAM size): the privileged
+   instructions become user-mode code on `macbox_vcpu.sr`, the copyable
+   instructions between them (a short whitelist, none PC-relative) are
+   copied, and a final JMP returns after the window (or the window's RTS
+   ends it);
+4. replaces the window with `JMP tramp.L`, then `ILLEGAL` ($4AFC) words up to
+   the window's end (never executed on the normal path; a stray entry there
+   becomes an illegal-instruction exception instead of running on).
+
+The trampolines keep the semantics of the real instruction:
+
+- `MOVE SR,-(SP)` pushes virtual system byte : live CCR; `ORI #$700,SR` is
+  one read-modify-write of the virtual SR (a host signal sees the old or the
+  new mask, never a torn one); CCR results are as on the CPU.
+- Lowering the mask (`MOVE (SP)+,SR`, `ANDI`, `MOVE #,SR`, `MOVE Dn,SR`)
+  writes the new mask first and then tests `vcpu.pending`. If any level is
+  pending the trampoline executes the original privileged instruction, so
+  the kernel (or the SIGILL path) delivers the interrupt exactly where the
+  CPU would. An interrupt raised after the test is delivered by macbox's
+  SIGUSR1 handler, which sees the lowered mask; `mac_deliver` accepts a PC
+  in the trampoline area for that.
+- Virtual user mode, a new SR without S, with T or M: the original
+  instruction (kernel path) instead.
+- Trampolines use only the guest stack (one word below SP, like the CPU's
+  own push) and no registers.
+
+The whitelist (`pvsr_sites.h`, 14 windows, all executed in place in the ROM)
+came from the profile and a disassembly; each window was checked by hand for
+instruction boundaries. Two candidates are listed only as comments: ROM+a41e
+fails check 2, and ROM+a3e4 lies in code that Basilisk's own ROM patches
+replace (EMUL_OP `$7123` at a3e2), so its bytes differ at run time (check 1
+caught that in the first macbox runs: "14 ROM sites (1 skipped)").
+`MACBOX_PVSR_DEBUG=1` lists every site and its trampoline; skipped sites are
+always logged with the reason.
+
+**What the branch scan does not cover, and why the 14 windows are taken as
+safe.** A jump into a window's interior would run the patched bytes: at +2
+or +4 the JMP's address words (`$0210` is `ANDI.B #,(A0)`: silent memory
+corruption), from +6 on an `ILLEGAL`. The ROM scan in step 2 finds only
+PC-relative branches inside the ROM. It does not see
+
+- absolute jumps or calls into the ROM (`JMP/JSR abs.L`, or addresses
+  computed from `ROMBase` at run time), in particular System 7 patches that
+  call or jump back into ROM code;
+- PC-indexed jump tables and the ROM's own offset tables;
+- the OS and Toolbox trap dispatch tables (`$400`, `$E00`);
+- System code in RAM.
+
+What covers them, in part:
+
+- `PvsrAfterStartup()` runs once at the end of startup (Basilisk's
+  `PatchAfterStartup()`, the first Sony accRun, after the System and its
+  extensions have installed their patches). It scans low memory (both trap
+  tables) and the System heap for any 32-bit word, at any even address, that
+  holds the address of a window's interior, and puts the original ROM bytes
+  back at such a window (logged). Every macbox run so far scanned about 1.1 MB
+  and found no such pointer (`out/r/b6-all`, `out/r/soak2`); the restore path
+  was exercised with the test hook `MACBOX_PVSR_FAKEPTR=b41e`
+  (`out/r/b6-fake`: the window restored, its SR traps back on the kernel path,
+  TrapLoad completed, `glitches 0`).
+- By construction: each window is an interrupt-masking sequence
+  (`MOVE SR,-(SP); ORI #$700,SR`, or the matching restore and its RTS).
+  Entering one after its first instruction would skip saving or masking the
+  SR, which is a bug in the original code as well, so callers enter at the
+  start. A hand disassembly of all 14 (by the builder, repeated by the
+  reviewer) found the code before each window falling through to its start,
+  and the four that are branch or call targets (Enqueue exit ROM+9950,
+  ROM+b596, ROM+b5d8, ROM+b616) targeted at their first instruction.
+
+Not covered: a jump into a window before the end of startup, or through an
+address that is computed rather than stored; System versions other than
+7.5.3 (the site list is keyed on the ROM's bytes, not on the System); and
+code loaded later into an application heap. A ROM other than F1ACAD13 fails
+check 1 and patches nothing. `MACBOX_PVSR=0` turns all of it off. System code in RAM is not patched:
+it is loaded from resources (and may be moved or purged), and its three hot
+sites are 12% of the SR traffic; a CheckLoad-time patch would be the way, see
+section 7.
+
+Effect on the SR traps: 174,216 -> 65,560 per TrapLoad run (-62%).
+
+## 4. Results: TrapLoad, boot to Finder + application launch
+
+All with `out/vmlinux` = 0001 + 0002 + 0070 + 0071 except "base" (main's kernel,
+`out/base/vmlinux`), same initramfs, `tools/speed/trapload.sh`.
+
+**icount 6 (15.6 MIPS)**, logs `out/r/b1-base`, `out/r/b2-*`:
+
+| config | switches | start -> TrapLoad launched | rounds (guest s) | macbox CPU user / sys | SR traps (whole run) |
+|---|---|---|---|---|---|
+| base kernel (main) | `MACBOX_PVSR=0` | 19.3 s | 39.9 s | 22.45 / 12.03 s | 173,609 |
+| new kernel, C path | `MACBOX_KASM=0 MACBOX_PVSR=0` | 20.5 s | 42.4 s | 23.13 / 12.64 s | 174,216 |
+| + assembly path | `MACBOX_KEMULOP=0 MACBOX_PVSR=0` | 18.0 s | 31.5 s | 22.06 / 4.60 s | 172,731 |
+| + EMUL_OPs in kernel | `MACBOX_PVSR=0` | 11.6 s | 30.3 s | 22.10 / 3.89 s | 171,598 |
+| + paravirtual SR (**all, default**) | (none) | **11.5 s** | **30.3 s** | 22.01 / **3.31 s** | **65,560** |
+| paravirtual SR only, main kernel | `MACBOX_PVSR=1` | 20.4 s | 39.9 s | 22.39 / 11.50 s | 68,454 |
+
+**icount 8 (3.9 MIPS, 68030 class)**, logs `out/r/b2i8-*`:
+
+| config | start -> TrapLoad launched | rounds (guest s) | macbox CPU user / sys |
+|---|---|---|---|
+| base kernel, `MACBOX_PVSR=0` | 159.5 s | 380.8 s | 151.5 / 78.9 s |
+| all (default) | **74.6 s** (2.1x) | **250.5 s** (1.52x) | 131.2 / **20.4 s** |
+
+Reading them:
+
+- System time drops 3.6x (12.0 -> 3.3 s at icount 6, 78.9 -> 20.4 s at
+  icount 8). User time is the Mac code itself and stays.
+- Boot to the Finder plus launching an application is 1.7x faster at
+  15.6 MIPS and 2.1x at 3.9 MIPS; that is mostly the EMUL_OPs (disk I/O and
+  the tick were SIGILLs, each ~5,000 instructions).
+- The paravirtual SR sites remove 62% of the SR traps but hardly show in
+  QEMU time once the kernel path is in assembly (~78 instructions per trap).
+  On a real 68030 they are worth more (section 5).
+- Repeat runs scatter by about 5% (base vs C-path rows: the same code). A
+  second default run (`out/r/b4-all`) gave 11.6 s, 30.3 s, 22.05 / 3.32 s,
+  65,579.
+
+## 5. Real 68030 numbers (Snow SE/30)
+
+`personality_test 300` booted as init on an emulated **8 MB SE/30** in Snow
+(68030 + 68882 at 15.67 MHz; kernel: `CPU: 68030, MMU: 68030, FPU: 68882`),
+same kernel and initramfs as above (0001 + 0002 + 0070 + 0071), root file
+system on a second SCSI disk (docs/se30-boot.md). Both paths pass all
+checks on the 68030 as well, including the forced faults on each user access
+(section 6), which go through the assembly path's exception-table fixups on
+the 68030's bus error frames (`out/r/snow-se30/serial-a.log`; repeated with
+the fixed kernel and the fault tests, from commit 011a323/b165a69:
+`out/r/snow2-se30/serial-a.log`: per-trap times equal or up to 10% lower,
+within Snow's run-to-run spread; the table keeps the first run; recipe in
+section 7):
+
+| per trap, 68030 @ 15.67 MHz | SIGILL path | C fast path (0001) | assembly (0070/0071) |
+|---|---|---|---|
+| A-line, RTS return | 3,532 µs | 205.4 µs | **54.0 µs** (3.8x) |
+| A-line + RTE (RTE on the C path) | | 392.3 µs | 274.9 µs |
+| SR instruction (ORI/ANDI) | 3,540 µs | 187.7 µs | **47.8 µs** (3.9x) |
+| `MOVE SR,-(SP); ORI; MOVE (SP)+,SR` | 10,717 µs | 631.1 µs | **145.3 µs** (4.3x) |
+| EMUL_OP `$7123` | 3,542 µs | (SIGILL) | **50.3 µs** (70x) |
+
+The 68030 is much slower per instruction than the icount model assumed: the
+C path's ~220 instructions take ~3,200 clocks (about 14 clocks each: MOVES,
+`moveml`, the 256-byte I-cache missing on every entry, the SE/30's slow
+RAM), and a SIGILL costs 3.5 ms (55,000 clocks; the signal frame includes
+the 68882 state). The assembly path is ~850 clocks per trap, of which the
+exception and RTE are about 50.
+
+Applied to one TrapLoad run (about 660k A-line traps, 174k -> 66k SR traps
+plus 108k SR instructions in trampolines, about 19.5k EMUL_OPs, from the
+QEMU counters; trampoline cost estimated at ~9 instructions x 12 clocks =
+7 µs):
+
+| trap overhead on a 15.67 MHz 68030 | before (main) | after (default) |
+|---|---|---|
+| A-line | 660k x 205 µs = 135 s | 660k x 54 µs = 36 s |
+| SR | 174k x 188 µs = 33 s | 66k x 48 µs + 108k x 7 µs = 4 s |
+| EMUL_OP | 19.5k x 3.54 ms = 69 s | 19.5k x 50 µs = 1 s |
+| **total** | **~237 s** | **~41 s** (5.8x less) |
+
+The Mac code itself (about 344M instructions per run, from the icount user
+time) is another ~200-260 s on such a machine at 9-12 clocks per
+instruction, so TrapLoad as a whole should be about 1.7-2x faster on a
+68030, with trap overhead going from about half the CPU to about 15%.
+
+At desktop rates the gain is larger, because there the EMUL_OPs dominate.
+The 11-minute idle soak (section 6) ran at about 470 A-line, 360 SR and
+136 EMUL_OPs per second (the 60 Hz tick is an EMUL_OP), with the
+paravirtual sites already on. With the Snow costs that is
+470 x 54 + 360 x 48 + 136 x 50 µs = ~50 ms per second, 5% of a 68030; the
+same counts on main's paths cost 470 x 205 + 360 x 188 + 136 x 3,540 µs =
+~650 ms per second, two thirds of the machine before the Finder does
+anything (an upper bound for "before": without the trampolines there would
+be more SR traps, not fewer).
+
+Limits: Snow models the 68030's timing approximately (it is not
+cycle-exact for every bus cycle), the trap counts come from the 68040 ROM
+path in QEMU (on a 68030 the ROM flushes caches with MOVEC CACR instead of
+CPUSHA; both stay on the C path, ~29k per TrapLoad run, about 5.5 s at
+~190 µs), and the trampoline cost is an estimate (they are not used by
+`personality_test`). macbox itself cannot be timed on a 68030 yet: see
+section 1.
+
+## 6. Correctness
+
+All with the default configuration (all three changes on, kernel
+0001+0002+0070+0071), QEMU q800 unless noted, 2026-12-17.
+
+After review (commits 011a323..b165a69: the 68040 exception-table entries,
+the fault tests, the pvsr checks), built from the committed tree and run
+again (kernel from 011a323, which later commits do not change; initramfs
+from b165a69, whose `personality_test` source is that of 88e8d16 used for
+the QEMU run):
+
+| test | result | evidence |
+|---|---|---|
+| `tools/speed/check-mactrap-extable.py out/vmlinux` | 9 MOVES loads, 8 stores, 24 entries, 0 missing (the old kernel: 7 missing) | `out/r/extable-011a323.log` |
+| `personality_test 2000`, both paths, with the fault tests | PASS, 82 checks (C path) and 88 (`--asm`), 0 failures | `out/r/pt4/serial.log` |
+| `personality_test 300` on a 68030 (Snow SE/30), both paths, with the fault tests | PASS, 0 failures | `out/r/snow2-se30/serial-a.log` |
+| TrapLoad, default configuration | 12.4 s to launch, rounds 30.3 s, sys 3.30 s, `glitches 0`; 14 sites patched, 0 skipped; after-startup scan: 1102 KB, 0 pointers into windows | `out/r/b6-all` |
+| TrapLoad with `MACBOX_PVSR_FAKEPTR=b41e` | window ROM+b41c restored after startup; 115k SR traps instead of 65k; completed, `glitches 0` | `out/r/b6-fake` |
+| desktop boot + 7 min idle (System 7.5.3) | Finder desktop, `glitches 0`, scan found nothing, 6 declined | `out/r/soak2/shot-400s.png`, `out/r/soak2/serial.log` |
+
+Before review (builds that still listed the never-patched ROM+a3e4 site, and
+without the fixes above):
+
+| test | result | evidence |
+|---|---|---|
+| `personality_test 2000`, C path and `--asm` path | PASS, 67 checks (C path) and 71 (`--asm`), 0 failures | `out/r/pt3/serial.log` |
+| `personality_test 300` on a 68030 (Snow SE/30, 8 MB), both paths | PASS, 0 failures | `out/r/snow-se30/serial-a.log` |
+| desktop boot + 11 min idle soak (`macbox` on the command line, System 7.5.3 disk) | Finder desktop, clock running, `glitches 0`; 14 ROM sites patched; 94k EMUL_OPs and 250k SR traps on the kernel paths, 6 declined | `out/r/soak/shot-*.png`, `out/r/soak/serial.log` |
+| `tools/nettest/run.sh` | PASS: 10/10 pings, DNS, HTTP 200, 256 KB each way (230 KB/s down, 78 KB/s up) | `out/r/net.log` |
+| `tools/terminal/qemu-test.py` | PASS, all 15 steps (vi, top, Control-C, Command-period, hang-up, no zombies, idle 0.4% CPU) | `out/r/term.log` |
+| TrapLoad, every switch combination of section 4 | 24,000 iterations completed, `glitches 0` in each | `out/r/b2-*`, `out/r/b2i8-*` |
+
+The new `personality_test` checks, run on both paths:
+
+- interrupt ordering: `MOVE (SP)+,SR` and `MOVE #$2000,SR` lowering the IPL
+  take a pending level 2 before the next instruction; IPL 3 -> 2 keeps it
+  held off, 2 -> 0 takes it; at IPL 7 `ORI` and `MOVE SR,-(SP)` never take it;
+- a fault forced on each user access of the trap path (labels `[mfN]` are
+  the `moves` in entry.S that faults first): the vcpu block unreadable or
+  read-only; a block that straddles a page boundary so that only `vbr`, the
+  counters, `n_ipl0` or `emulop_entry` fault; `MOVE (SP)+,SR` from an
+  unreadable page; `MOVE SR,-(SP)` with A7 at the start of a page whose
+  predecessor is read-only; A-line frames cut by a page boundary at the
+  format word, the PC and the SR; `MOVE SR,-(SP)` as the last word of a page
+  before an unmapped one (the fast path's 4-byte opcode read faults, the C
+  path pushes); an EMUL_OP push on a read-only stack. Each must end as the C
+  path decides (handled, SIGILL or SIGSEGV), with A7 and the virtual SR
+  kept, and without an oops. The one access not forced is the opcode read of
+  an EMUL_OP (`[mf15]`; the instruction was just executed, so the page is
+  readable). The 68040 report-at-the-next-PC case is covered only by the
+  static check above;
+- EMUL_OPs: `$71xx` goes to `emulop_entry` with the opcode address on the
+  stack; `ILLEGAL` ($4AFC), entry 0, and a `$71xx` outside the TRAPS range
+  stay SIGILLs.
+
+A bug found on the way: the first version of 0071 put the EMUL_OP block
+directly after the A-line block, so a Line-A trap fell through into the
+EMUL_OP checks after it had already committed, and from there into the C
+path, which pushed a second frame. macbox died in Enqueue during the boot
+(`out/r/b1-kasm`); fixed with the missing `jra .Lmac_count`. The test that
+would have caught it (A-line on the `--asm` path) had not run because the
+old SIGILL benchmark spent the whole time budget printing; both are fixed.
+
+The paravirtual SR trampolines are not exercised by `personality_test` (they
+are macbox code on a ROM). Their encodings were checked by assembling each
+window on the host and disassembling the result (`m68k-elf-objdump -m
+m68k:68030`), and they run in every macbox test above.
+
+## 7. Switches, compatibility, next steps, recipes
+
+| switch | default | effect |
+|---|---|---|
+| `MACBOX_KASM=0` | on | no F_FASTASM (C fast path only); also turns off F_EMULOP |
+| `MACBOX_KEMULOP=0` | on | EMUL_OPs by SIGILL |
+| `MACBOX_PVSR=0` | on | no ROM rewriting |
+| `MACBOX_PVSR_DEBUG=1` | off | list every site and its trampoline (skipped sites are always logged) |
+| `MACBOX_PVSR_FAKEPTR=<ROM offset>` | off | test hook: the after-startup scan acts as if it had found a pointer there |
+| `MACBOX_PROFILE=1` | off | per-site trap histogram on SIGUSR2 (forces the SIGILL path) |
+| `MACBOX_PERSONALITY=0` / `nomacpers` | on | everything by SIGILL, as before |
+
+- A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
+  without them (logged as "flags f" instead of "flags 3f"), so a new macbox
+  runs on an old kernel and vice versa.
+- The vcpu block grew by two words (`n_emulop`, `emulop_entry`) at the end;
+  the old fields keep their offsets.
+- Snapshots: the trampolines live outside Mac RAM and are regenerated at
+  every start; the ROM JMPs into them are at fixed addresses. A snapshot
+  taken with `MACBOX_PVSR` on must be restored with it on (and the same
+  RAM size), or the ROM image must be re-read on restore.
+- Snapshots must also know that the after-startup scan may have restored
+  windows (logged); a snapshot taken after it holds the ROM as it is then.
+- Not yet done: `personality_test --asm` on real 68040 hardware (the Quadra
+  610), which is where the next-instruction store faults happen.
+- Next steps, by expected payoff on a 68030:
+  1. RTE in the assembly path (the interrupt return, about 50 per second
+     idle, more under I/O).
+  2. MOVEC CACR / CPUSHA in the assembly path (BlockMove's cache flush:
+     29k per TrapLoad run, still on the C path).
+  3. The System's SR sites in RAM (12% of the SR traffic) via a
+     CheckLoad-time patch with the same window checks, keyed on resource
+     type/ID and byte patterns.
+  4. Virtual-user-mode traps (vS=0) and EMUL_OPs from them still take the
+     C path; they are rare in the profile.
+
+Recipes:
+
+```
+# per-trap costs (QEMU, 15.6 MIPS)
+python3 scripts/qemu-test.py --icount 6 -c "personality_test 2000" --out out/r/pt
+# TrapLoad with a configuration (needs out/trapload/sys-load.dsk: tools/trapload/make-disk.sh)
+ICOUNT=6 tools/speed/trapload.sh out/r/all
+ICOUNT=6 KERNEL=out/base/vmlinux tools/speed/trapload.sh out/r/base MACBOX_PVSR=0
+# profile: every trap by site (SIGILL path), then
+ICOUNT=6 tools/speed/trapload.sh out/r/prof MACBOX_PROFILE=1
+python3 tools/speed/profile.py out/r/prof/serial.log --rom-base 02000000
+# 68030 (Snow SE/30): personality_test as init from an ext2 root on SCSI 1.
+# Make the rootfs as scripts/snow/make-rootfs-disk.sh does, plus a /pt.sh
+# that mounts /proc, runs "personality_test 300" and powers off; then
+NO_RAMDISK=1 CMDLINE="console=ttyS0,38400 root=/dev/sdb rootfstype=ext2 rootwait init=/pt.sh coherent_pool=32K" \
+  KERNEL=out/vmlinux.stripped scripts/snow/make-boot-disk.sh W/boot.hda
+scripts/snow/run-snow.py --snowdrive tools/snowdrive/target/linux/target/release/snowdrive \
+  --disk W/boot.hda --scsi 1:W/rootfs.img --ram-mb 8 --total-ms 150000 --every-ms 60000 \
+  --return-at 22000,26000,30000,34000,38000,42000 --outdir W/run
+```
+
+The Snow run takes about 15 minutes of wall time here (42 s of emulated
+Linux time after ~45 s of Mac OS + Penguin).

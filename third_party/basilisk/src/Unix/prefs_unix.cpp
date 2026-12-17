@@ -50,6 +50,7 @@ prefs_desc platform_prefs_items[] = {
 	{"nolinuxterminal", TYPE_BOOLEAN, false, "no Linux shells for the Mac (.LinuxPTY refuses to open)"},
 	{"linuxterminalconfirm", TYPE_BOOLEAN, false, "macbox asks on the screen before the first Linux shell of a session"},
 #endif
+	{"nubus", TYPE_STRING, false,          "macbox: NuBus slot (9-e) to pass through (docs/nubus-passthrough.md)"},
 #ifdef USE_SDL_VIDEO
 	{"sdlrender", TYPE_STRING, false,      "SDL_Renderer driver (\"auto\", \"software\" (may be faster), etc.)"},
 #endif

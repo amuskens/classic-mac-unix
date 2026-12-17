@@ -967,3 +967,62 @@ int16 VideoDriverStatus(uint32 pb, uint32 dce)
 	else
 		return nsDrvErr;
 }
+
+
+/*
+ *  macbox snapshot (docs/snapshots.md): the video driver's run-time state
+ *  (Mac addresses it allocated, mode, palette). The modes come from
+ *  VideoInit, so the current mode is saved as an index.
+ */
+
+#include "snapshot.h"
+
+void monitor_desc::snapshot_io(SnapBuf *b, SnapReader *r)
+{
+	if (b) {
+		b->u8(slot_id);
+		b->u32(current_mode - modes.begin());
+		b->u32(mac_frame_base);
+		b->put(palette, sizeof palette);
+		b->u8(luminance_mapping); b->u8(interrupts_enabled); b->u8(dm_present);
+		b->u32(gamma_table); b->u32(alloc_gamma_table_size);
+		b->u16(current_apple_mode); b->u32(current_id);
+		b->u16(preferred_apple_mode); b->u32(preferred_id);
+		b->u32(slot_param);
+		b->put(apple_mode_for_depth, sizeof apple_mode_for_depth);
+	} else {
+		slot_id = r->u8();
+		uint32 m = r->u32();
+		if (m < modes.size()) current_mode = modes.begin() + m; else r->bad = true;
+		mac_frame_base = r->u32();
+		r->get(palette, sizeof palette);
+		luminance_mapping = r->u8(); interrupts_enabled = r->u8(); dm_present = r->u8();
+		gamma_table = r->u32(); alloc_gamma_table_size = r->u32();
+		current_apple_mode = r->u16(); current_id = r->u32();
+		preferred_apple_mode = r->u16(); preferred_id = r->u32();
+		slot_param = r->u32();
+		r->get(apple_mode_for_depth, sizeof apple_mode_for_depth);
+		if (!r->bad && !IsDirectMode(*current_mode))
+			set_palette(palette, 256);
+	}
+}
+
+bool VideoSnapshotSave(SnapBuf &b)
+{
+	b.u32(VideoMonitors.size());
+	for (size_t i = 0; i < VideoMonitors.size(); i++)
+		VideoMonitors[i]->snapshot_io(&b, NULL);
+	return true;
+}
+
+bool VideoSnapshotRestore(SnapReader &r)
+{
+	uint32 n = r.u32();
+	if (n != VideoMonitors.size()) {
+		fprintf(stderr, "macbox: restore: snapshot has %u monitors, this instance %u\n", n, (unsigned)VideoMonitors.size());
+		return false;
+	}
+	for (size_t i = 0; i < VideoMonitors.size() && !r.bad; i++)
+		VideoMonitors[i]->snapshot_io(NULL, &r);
+	return r.done();
+}

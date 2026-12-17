@@ -286,6 +286,14 @@ try:
         note("== lsm=capability, the console Mac:\n" + out)
         step("kernel without Landlock: the console Mac refuses to start",
              "REFUSING" in out and "landlock" in out and "pids=\n" in out + "\n" and "landlock" not in out.split("\n")[0])
+        # the supervisor (round 4) shows the refusal (exit 9) and does not
+        # start the Mac again by itself
+        time.sleep(20)
+        out = sh("cat /var/log/macbox/supervise.log; echo starts=$(grep -c 'sandbox: instance' /var/log/macbox.log*)") or ""
+        note("== the supervisor after the refusal:\n" + out)
+        step("the supervisor shows the refusal and does not loop",
+             "the sandbox refused to start the Mac" in out and "crash" not in out)
+        sh("kill $(cat /run/macbox/supervisor.pid) 2>/dev/null; sleep 3")
         out = sh("MACBOX_SANDBOX=all,besteffort macbox-start mac > /tmp/be.out 2>&1 & sleep 60; "
                  "grep -E 'besteffort|seccomp: allow|namespaces:|running as' /var/log/macbox.log; echo pids=$(macbox-pid)", 200) or ""
         note("== the same with MACBOX_SANDBOX=all,besteffort:\n" + out)

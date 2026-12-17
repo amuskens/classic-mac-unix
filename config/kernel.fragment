@@ -165,3 +165,7 @@ CONFIG_TIME_NS=n
 # unlike RLIMIT_NPROC, does not count the same user's other Macs
 CONFIG_CGROUPS=y
 CONFIG_CGROUP_PIDS=y
+# --- NuBus card passthrough to one macbox (patches/kernel/0050-0052,
+# docs/nubus-passthrough.md). Inert unless nubus_pt=<slots> is on the
+# kernel command line.
+CONFIG_NUBUS_PASSTHROUGH=y

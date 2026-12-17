@@ -399,9 +399,8 @@ bool ether_init(void)
 		rx_irqs_min = atoi(getenv("MACBOX_NET_TICKS"));
 	if (getenv("MACBOX_NET_GATE_MAX_US"))
 		rx_gate_max_usec = atoi(getenv("MACBOX_NET_GATE_MAX_US"));
-	if (!macbox_mac_counters_ok())
-		printf("macbox: ether: no Mac progress counters (MACBOX_PERSONALITY=nostats); "
-		       "the receive gate falls back to 60 Hz ticks\n");
+	// (the "no Mac progress counters" notice is in main_macbox.cpp: this
+	// runs before the kernel personality is set up)
 
 	// Determine Ethernet device type
 	net_if_type = -1;
@@ -1679,3 +1678,39 @@ static int read_packet()
 }
 
 #endif
+
+
+/*
+ *  macbox snapshot (docs/snapshots.md): Mac driver globals and the attached
+ *  protocol handlers. The network itself (slirp and its connections) starts
+ *  afresh in a restored instance.
+ */
+
+#include "snapshot.h"
+
+bool EtherSnapshotSave(SnapBuf &b)
+{
+	if (PrefsFindBool("udptunnel")) {
+		snapshot_refusal = "AppleTalk UDP tunnel";
+		return false;
+	}
+	b.u32(ether_data);
+	b.u32(net_protocols.size());
+	for (map<uint16, uint32>::iterator i = net_protocols.begin(); i != net_protocols.end(); ++i) {
+		b.u16(i->first);
+		b.u32(i->second);
+	}
+	return true;
+}
+
+bool EtherSnapshotRestore(SnapReader &r)
+{
+	ether_data = r.u32();
+	uint32 n = r.u32();
+	net_protocols.clear();
+	for (uint32 i = 0; i < n && !r.bad; i++) {
+		uint16 type = r.u16();
+		net_protocols[type] = r.u32();
+	}
+	return r.done();
+}

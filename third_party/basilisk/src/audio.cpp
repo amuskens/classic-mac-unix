@@ -831,3 +831,30 @@ int16 SoundInClose(uint32 pb, uint32 dce)
 	D(bug("SoundInClose\n"));
 	return noErr;
 }
+
+
+/*
+ *  macbox snapshot (docs/snapshots.md): only with sound off ("nosound
+ *  true"); the audio component's Mac-side globals and open count.
+ */
+
+#include "snapshot.h"
+#include "prefs.h"
+
+bool AudioSnapshotSave(SnapBuf &b)
+{
+	if (audio_open || !PrefsFindBool("nosound")) {
+		snapshot_refusal = "sound output is on (use nosound true)";
+		return false;
+	}
+	b.u32(audio_data); b.u32(open_count); b.u8(AudioAvailable);
+	b.put(&AudioStatus, sizeof AudioStatus);
+	return true;
+}
+
+bool AudioSnapshotRestore(SnapReader &r)
+{
+	audio_data = r.u32(); open_count = r.u32(); AudioAvailable = r.u8();
+	r.get(&AudioStatus, sizeof AudioStatus);
+	return r.done();
+}

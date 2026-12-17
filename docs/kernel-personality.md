@@ -344,6 +344,9 @@ a little, at the cost of some hardening.
    `RTE`, which is one kernel entry per Toolbox call instead of two (see the
    `aline_rts` and `aline_rte` handlers in the test: 13.9 vs 26.9 µs at 15.6
    MIPS, section 10). The dispatcher's RTE is about half of all fast-path entries.
+   (Measured later, docs/performance-030.md: the Quadra ROM's dispatcher
+   already returns with RTS/RTD, so there is no such RTE. Items 1-3 are
+   done there: patches 0070/0071 and the macbox's ROM SR trampolines.)
 2. **Assembly fast path for Line-A** in `mactrap`, before `SAVE_ALL_INT`. It
    needs only USP, the vcpu pointer and three `moves`: about 40 instructions
    instead of the ~215 measured now.

@@ -176,6 +176,10 @@ public:
 
 	// Mac video driver functions
 	int16 driver_open(void);
+
+	// macbox snapshot (docs/snapshots.md): save (b) or restore (r) run-time state
+	void snapshot_io(struct SnapBuf *b, struct SnapReader *r);
+	const uint8 *snapshot_palette(void) const {return palette;}
 	int16 driver_control(uint16 code, uint32 param, uint32 dce);
 	int16 driver_status(uint16 code, uint32 param);
 

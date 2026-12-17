@@ -130,7 +130,9 @@ nolinuxterminal true              no shells for this Mac
 **Fail closed.** Every layer that is asked for (`all`, or by name) must be
 applied, or the Mac does not start: macbox logs `macbox: sandbox: ...
 REFUSING to start the Mac without it`, also to the kernel log, and exits
-with status 3; macbox-start shows that line on the console. A kernel built
+with status 9 (`MACBOX_EXIT_REFUSED`; status 3 before round 4, which gave
+3 to crashes); macbox-supervise shows that line on the console and does
+not start the Mac again (a refusal would only repeat). A kernel built
 without the fragment, or booted with an `lsm=` list that leaves Landlock
 out, used to give a silently unconfined Mac. `besteffort` in the pref (or
 `MACBOX_SANDBOX=all,besteffort`) turns that back into a log line per
@@ -496,7 +498,7 @@ root, whatever the layers (`check_disks`):
 
 Refused: `macbox: REFUSING disk /dev/sda: it is a whole disk whose
 partition 5 is "Apple_UNIX_SVR2". Give the Mac its own partition or disk`,
-exit status 3. Boot paths:
+exit status 9. Boot paths:
 
 - **.hda** (scripts/make-hda.sh, round 3 fix A): `disk /dev/sda6`, the Mac's
   own `Linux_macbox` partition; macbox-start also refuses the boot volume
@@ -555,6 +557,55 @@ influence. Since the review:
   and `/var/log` is on the root file system. Log lines can still be forged
   by Mac code; the tests read the state they check from `/proc` and the file
   system where they can, and treat log lines only as the Mac's own account.
+
+### 2.9 Main's round 4 under the sandbox (supervisor, snapshots, NuBus)
+
+Merged from main after the second review; what changed for the sandbox:
+
+- **Supervisor** (docs/crash-handling.md). macbox-start now execs
+  `macbox-supervise`, which runs `macbox-prepare-disk` (the Shutdown Check
+  mount, with this branch's private `/run` folder, `nosuid,nodev,noexec`
+  and the Penguin note) and then macbox, again after every restart or
+  crash. The log still goes through `macbox-logcap`, over a FIFO so the
+  supervisor's `$!` is macbox (in the sandbox: `macbox-ns`, which forwards
+  signals and passes the Mac's exit status on). Sandbox refusals now exit
+  with 9 (`MACBOX_EXIT_REFUSED`; round 4 gave 3 to SIGSEGV): the supervisor
+  shows the `REFUSING` line and does not loop. Mac code can exit with any
+  status itself (80 powers Linux off as Shut Down does; 9 stops the
+  restarts until the restart keys). The restart keys and the "not
+  responding" box run on macbox's input thread and need nothing the filter
+  refuses. `macbox-restart` and `mbpoke` use `macbox-pid` (and
+  `macbox-restart` ignores `macbox-run`'s Macs).
+- **Snapshots** (docs/snapshots.md). `snapshot_early_init` now runs before
+  the sandbox, so the snapshot directory, the control FIFO and the deltas
+  are opened (and checked) in Linux's own mount namespace. Landlock then
+  allows the snapshot directory by that descriptor: read, write, create
+  and remove plain files (snapshots, screenshots, the origin's delta after
+  a snapshot), no links, FIFOs or folders. A clone's `DELTA.xpram` gets a
+  rule on the file. The origin's new delta is opened through the snapshot
+  directory's descriptor instead of a new walk from `/` (which would need
+  the read-directory right on every folder on the way). The filter allows
+  `flock` and `fchmod` for that delta, and `alarm` (`MacboxQuit`'s 10 s
+  limit; refused before, seen at a clone's Shut Down). The snapshot code
+  looks up its owner's uid once, before the sandbox: under Landlock
+  `/etc/passwd` is out of reach, and the delta made after a snapshot was
+  left root's in the first merged run (`out/snap-m1`). A clone (`--restore` with
+  `--overlay DIR/NAME.delta`) is its own instance, `INSTANCE-NAME` (`main`
+  with `a.delta`: `main-a`): its own lock, cgroup, state folder and Remote
+  Toolbox socket, so clones run alongside each other and the origin
+  (round 4 had them share one socket). Not done: a delta or `.xpram` in
+  `/tmp` (the Mac's `/tmp` is its own tmpfs, so the path-based xpram rule
+  finds another folder; keep snapshots and deltas outside `/tmp`); a Mac
+  with `fbdevicefile none` refuses snapshots (no screen to save; use
+  `--headless`); `MACBOX_PROFILE` dumps cannot be written after the
+  lock-down (no rule for `/var/log` or the working folder). A second
+  restore on a delta in use is now refused by the instance lock (exit 9,
+  "already running") before the delta's own lock is reached.
+- **NuBus passthrough** (docs/nubus-passthrough.md). With `nubus` in the
+  prefs (or `MACBOX_NUBUS`), macbox's Landlock domain gets a rule for
+  `/dev/nubus-pt-SLOT`; the slot space is mapped before the filter. The
+  card itself is outside every layer here: a bus-master card can reach all
+  memory, as that document says.
 
 ## 3. Several Macs
 
@@ -642,7 +693,8 @@ check a per-task pointer (`NULL` for every process outside a box);
 All in QEMU (q800, 6.18.68 with this fragment), the userland of this
 branch. Logs and screenshots are in the `out/` folders named. Section 5.1
 has the runs after the red-team fixes and the merge of main's round 3, 5.2
-those after the second red-team round; the rest of this section is the first version's runs, kept for the numbers
+those after the second red-team round, 5.3 those after merging main's
+round 4; the rest of this section is the first version's runs, kept for the numbers
 (paths there are the old ones: share `~`, XPRAM `~/.macbox`).
 
 ### 5.1 After the review fixes (tree merged with main's round 3)
@@ -713,7 +765,7 @@ g3 used the build before that fix, which differs only in `desk` and in
 
 | test | result | evidence |
 |---|---|---|
-| `tools/sandbox/run-test.sh` (two Macs, Mac B started by user `mac` with `doas /usr/sbin/macbox-run second`, probes, EscapeTest, crash, lock, E1-E4) | **94/94 PASS** (g3), SBX4 | `out/sbx-g3/report.txt`, `out/sbx-g4/report.txt`, `03a-question.png` |
+| `tools/sandbox/run-test.sh` (two Macs, Mac B started by user `mac` with `doas /usr/sbin/macbox-run second`, probes, EscapeTest, crash, lock, E1-E4) | **94/94 PASS** (g3 and g4) | `out/sbx-g3/report.txt`, `out/sbx-g4/report.txt`, `03a-question.png` |
 | `tools/terminal/qemu-test.py --out out/term-g3` (Return at the question) | **16/16 PASS** | `out/term-g3.log`, `03a-question.png` |
 | `tools/terminal/qemu-test.py --deny --out out/term-deny-g3` (Esc, then a second try) | **8/8 PASS** | `out/term-deny-g3.log`, `03b-denied.png`, `03c-retry.png` |
 | `tools/nettest/run.sh out/net-g3` (Ethernet pairs now SEQPACKET) | **PASS** | `out/net-g3/result.txt`: 10/10 pings, 262 144 bytes each way |
@@ -771,6 +823,31 @@ g3 used the build before that fix, which differs only in `desk` and in
   took that as "cannot tell, refuse". An empty file now means "no box can
   exist yet"; an unreadable one is still refused (`out/desk-g6`: both
   clients connect).
+
+### 5.3 After merging main's round 4 (supervisor, snapshots, NuBus)
+
+Build `out/build-m4.log` (kernel from `out/build-m1.log`, with round 4's
+patches 0050-0052, 0070, 0071). Runs marked m1 used build m2 (before the
+`alarm` and snapshot-owner fixes below); m4 is the final code.
+
+| test | result | evidence |
+|---|---|---|
+| `tools/sandbox/run-test.sh` (Mac A now under `macbox-supervise`) | **94/94 PASS** (m1 and m4) | `out/sbx-m1/report.txt`, `out/sbx-m4/report.txt` |
+| `tools/sandbox/qemu-test.py --nolandlock` | **4/4 PASS** (m1): the refusal exits 9, the supervisor logs `the sandbox refused to start the Mac: ... REFUSING ...` once and does not restart it; `besteffort` still starts | `out/sbx-noll-m1/report.txt` |
+| `tools/terminal/qemu-test.py` | **16/16 PASS** (m1), TERM4 | `out/term-m1.log`, `out/term-m4.log` |
+| `tools/terminal/qemu-test.py --deny` | **8/8 PASS** (m1) | `out/term-deny-m1.log` |
+| `tools/nettest/run.sh` | **PASS** (m1 and m4): 10/10 pings, 263 528 and 264 532 bytes down, 262 144 up | `out/net-m1.log`, `out/net-m4.log` |
+| `tools/toolbox/qemu-test.py --disk images/system753.dsk` | RTB4 | `out/rtb-m4.log` |
+| default boot `scripts/qemu-test.py` | PASS (m1) | `out/boot-m1/serial.log` |
+| crash under the supervisor (`macbox rootshell`, `kill -SEGV` macbox after 90 s) | PASS (m1): `the Mac crashed (macbox exited with status 3 after 90 s ...); starting it again in 2 s`, crash report written, the new Mac again `instance main: layers rlimits pids ns landlock seccomp`, Landlock and seccomp on, `running as mac`, no refused calls | `out/crash-m1/serial.log` (the harness's end marker came before its last screenshot, hence its exit 1) |
+| `desktop macbox` boot | PASS (m1): desk's clock and Read Me connect, the Mac's window connects (supervisor, `MACBOX_SUPERVISE_CONSOLE=0`), a process moved into `macbox-main` is refused, Linux Terminal off | `out/desk-m1/serial.log` |
+| `tools/snapshot/snaptest.py --user mac --append rootshell --skip-cold` | PASS (m4): origin snapshot `written to /home/mac/s/finder.msnap`; clones `instance main-a` (frame buffer) and `main-b` (headless), each with its own `/run/macbox/501/main-X/toolbox`, every layer on; the base disk's MD5 unchanged; all files 0600 `mac staff`; every trust refusal as in round 4; a second restore on `a.delta` refused (exit 9, the instance lock); no refused system calls. In m1 the clone's Shut Down hit a refused `alarm` (27), and the deltas were root's (owner looked up under Landlock): both fixed | `out/snap-m4/serial.log`, `out/snap-m1/serial.log` |
+| snapshot without `--snapshot-exit` (the origin keeps running) | PASS (m4): snapshot written, then `disk 0 /dev/sda -> new delta /home/mac/s2/k.msnap.origin.delta`, the delta `501 20` 0600, macbox still running, no refused calls | `out/origin-m4/serial.log` |
+
+Not run in this round: NuBus passthrough (needs the test-card kernel and
+QEMU card of `tools/nubus-testcard`; only the Landlock rule was added), the
+restart keys and the "not responding" box under the sandbox, TrapLoad and
+the 68030 speed measurements with the sandbox on.
 
 **Sandbox test** `tools/sandbox/run-test.sh out/sbx9` (384 MB guest, disk
 A = a copy of the 7.5.3 disk with Linux Terminal and EscapeTest as a

@@ -1,0 +1,67 @@
+From: apple-linux <noreply@anthropic.com>
+Subject: [PATCH] m68k: let user processes map NuBus standard slot space
+
+Raise TASK_SIZE to 0xFF000000 under CONFIG_M68K_USER_SLOT_SPACE so that a
+process can map a NuBus card's standard slot space (0xF9000000-0xFEFFFFFF)
+MAP_FIXED at the address its classic Mac OS driver expects. STACK_TOP and
+arch_get_mmap_end() stay at 0xF0000000, so the stack and every non-fixed
+mmap are where they were. The kernel reaches slot space through its
+supervisor-only TT1 mapping, and the 030/040 user and supervisor roots are
+separate, so nothing of the kernel's is aliased. For apple-linux
+docs/nubus-passthrough.md.
+---
+--- a/arch/m68k/include/asm/processor.h
++++ b/arch/m68k/include/asm/processor.h
+@@ -47,6 +47,19 @@
+ #define TASK_SIZE	(0xC0000000UL)
+ #elif defined(CONFIG_SUN3)
+ #define TASK_SIZE	(0x0E000000UL)
++#elif defined(CONFIG_M68K_USER_SLOT_SPACE)
++/*
++ * Classic Mac NuBus passthrough: user processes may also map NuBus
++ * standard slot space 0xF9000000-0xFEFFFFFF, at the same addresses the
++ * cards' Mac OS drivers use (drivers/nubus/nubus-pt.c). Only MAP_FIXED
++ * mappings go there: the stack and every other mmap stay below
++ * USER_DEFAULT_TOP (see arch_get_mmap_end), so the layout of ordinary
++ * processes does not change. The kernel itself reaches slot space through
++ * its supervisor-only TT1 mapping (head.S), and the 030/040 use separate
++ * user and supervisor root pointers, so user page tables above 0xF0000000
++ * alias nothing of the kernel's.
++ */
++#define TASK_SIZE	(0xFF000000UL)
+ #else
+ #define TASK_SIZE	(0xF0000000UL)
+ #endif
+@@ -54,8 +67,15 @@
+ #define TASK_SIZE	(0xFFFFFFFFUL)
+ #endif
+ 
++#if defined(CONFIG_MMU) && defined(CONFIG_M68K_USER_SLOT_SPACE)
++#define USER_DEFAULT_TOP	(0xF0000000UL)
++#define arch_get_mmap_end(addr, len, flags)	(USER_DEFAULT_TOP)
++#else
++#define USER_DEFAULT_TOP	TASK_SIZE
++#endif
++
+ #ifdef __KERNEL__
+-#define STACK_TOP	TASK_SIZE
++#define STACK_TOP	USER_DEFAULT_TOP
+ #define STACK_TOP_MAX	STACK_TOP
+ #endif
+ 
+--- a/arch/m68k/Kconfig.bus
++++ b/arch/m68k/Kconfig.bus
+@@ -17,6 +17,13 @@
+ 	depends on MAC
+ 	default y
+ 
++config M68K_USER_SLOT_SPACE
++	bool
++	help
++	  Raise TASK_SIZE to 0xFF000000 so that MAP_FIXED mappings of NuBus
++	  standard slot space (0xF9000000-0xFEFFFFFF) are possible in user
++	  processes. The stack and non-fixed mmaps stay below 0xF0000000.
++
+ config ZORRO
+ 	bool "Amiga Zorro (AutoConfig) bus support"
+ 	depends on AMIGA

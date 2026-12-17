@@ -61,21 +61,21 @@ Mac. Re-running the ROM in the same process hung (no A-traps, Ticks stuck at
 0xffffffff, the CPU looping in the ROM's exception code). Now any reset after
 the boot ends macbox with exit status 0 ("macbox: Mac restart requested;
 exiting"), as docs/macbox-design.md specifies; S50macbox prints "macbox
-exited with status 0" on the console. Nothing restarts the box yet (a
-supervisor is planned). Tested: Special -> Restart (docs/integration-round2.md).
+exited with status 0" on the console. macbox-supervise then starts a fresh
+Mac (docs/crash-handling.md).
 
-Not working yet:
-
-- The Restart button of a system error box ("illegal instruction" injected
-  during boot with `MACBOX_USR2_OPCODE=4afc`): after the click the Mac sits
-  at IPL 0 taking only its 60 Hz interrupts and never requests a reset, so
-  macbox neither restarts nor exits (alive, box on screen). The ROM's
-  restart there presumably pokes hardware macbox does not emulate; not
-  traced.
-- An illegal instruction once the Finder runs goes to the Process Manager's
-  handler, which calls SysError and ExitToShell; ExitToShell dereferences a
-  bad handle (`a0 22152a78`) and macbox gets a SIGSEGV (exit 3). Same with
-  the build before round 2.
+- The Restart button of a system error box: sometimes Mac OS's own restart
+  procedure hangs in a File Manager call (the error hit while the File
+  Manager was busy) with the button highlighted. macbox notices this
+  (`$BFF` bit 7 still set 10 s after a press on the box's button row) and
+  restarts the Mac itself (exit 81). See docs/crash-handling.md.
+- An illegal instruction injected with `MACBOX_USR2_OPCODE` while the Finder
+  is idle lands inside the Process Manager. Its handler's ExitToShell
+  follows a bad handle. The bad read now goes to Mac OS as a bus error,
+  which faults again, and after 100 repeats macbox exits 3 and the
+  supervisor starts a fresh Mac. An application's own illegal instruction
+  gives the normal "unexpectedly quit" alert. Details in
+  docs/crash-handling.md.
 
 ## "This computer may not have been shut down properly"
 
@@ -378,3 +378,19 @@ Desktop (docs/desktop.md):
 - **Mac in a window and the desktop going away**: the Mac keeps running
   without a screen (the watchdog stays fed) until macbox is stopped; it is
   not shut down cleanly.
+
+## Snapshots and clones (prototype)
+
+`macbox --snapshot-save` / `--restore` / `--overlay` (docs/snapshots.md)
+work in QEMU q800: a clone is at the Finder 1.8 s after start against
+13.9 s for a cold boot. Not done: snapshot of a clone (chained deltas),
+CD-ROM media, sound, serial I/O, UDP tunnel and open `.LinuxPTY` sessions
+at snapshot time (the snapshot waits), S50macbox integration, real
+hardware. The ExtFS directory is shared by all clones (not copy-on-write).
+`pwrite()` from Mac memory at address 0 returns EFAULT on this kernel;
+macbox copies page 0 through a buffer and writes the rest directly (the
+kernel cause was not investigated). Snapshot files and deltas are
+created 0600 and only trusted snapshots are loaded (docs/snapshots.md
+section 10); writable floppies make the snapshot wait. The base-disk
+identity is sampled, not a full hash. Snapshots have no signature: trust
+is by file ownership.

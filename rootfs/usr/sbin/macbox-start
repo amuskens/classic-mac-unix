@@ -28,15 +28,6 @@ home=$(awk -F: -v u="$user" '$1 == u && $3 != 0 { print $6 }' /etc/passwd)
     { echo "macbox-start: the kernel command line was changed (see the boot messages); not starting the Mac" >&2; exit 1; }
 # MACBOX_* from the kernel command line (login and doas clear the environment)
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
-# macbox usually dies with the machine instead of shutting the Mac down. Mac OS
-# 7.5 (General Controls) keeps an invisible "Shutdown Check" file in the
-# startup volume's root while it runs and deletes it on a proper Shut Down; if
-# the file is there at startup it shows "This computer may not have been shut
-# down properly". Delete it before macbox starts. Linux mounts an uncleanly
-# unmounted HFS volume read-only, so mark the volume clean for the delete and
-# dirty again afterwards: Mac OS then still sees the unclean shutdown and checks
-# the volume (MountCheck) as it mounts it.
-# Add "shutdownwarn" to the kernel command line to skip all of this.
 DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
 # Never give the user's Mac the volume the real Mac boots from: Mac code that
 # can write it controls the next boot (Penguin's prefs hold the kernel
@@ -51,32 +42,8 @@ if [ -n "$bootvol" ] && [ -n "$DISK" ] &&
     echo "macbox-start: $DISK is the Mac boot volume; refusing to give it to the Mac (docs/accounts.md)" >&2
     exit 1
 fi
-if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
-    /usr/bin/hfsclean "$DISK" > /dev/null
-    was_dirty=$?
-    # (a fresh folder only root can enter, never in /tmp: a user could plant
-    # a link there and have root mount the Mac's disk where they like)
-    m=$(mktemp -d /run/macbox-mnt.XXXXXX) || exit 1
-    if mount -t hfs -o nosuid,nodev,noexec "$DISK" "$m" 2>/dev/null; then
-        [ -e "$m/Shutdown Check" ] && rm -f "$m/Shutdown Check" &&
-            echo "macbox: removed Shutdown Check from $DISK"
-        # Linux booted by Penguin from this very volume (docs/se30-boot.md):
-        # the Mac then has the kernel, initrd and Penguin's prefs (the kernel
-        # command line). Not refused: native Mac OS writes this volume
-        # unconfined on every boot before Penguin runs, so the sandbox
-        # cannot protect it; said plainly (docs/sandbox.md, "Disks")
-        if ls "$m"/Linux/vmlinux* "$m"/Linux/initrd* "$m/System Folder/Preferences/Penguin Prefs" > /dev/null 2>&1; then
-            echo "macbox: note: $DISK is the volume Linux was booted from (Penguin, kernel, initrd):"
-            echo "macbox: Mac programs can change what boots next, as they can when Mac OS runs on its own"
-        fi
-        umount "$m"
-    fi
-    rmdir "$m"
-    if [ $was_dirty = 10 ]; then
-        /usr/bin/hfsclean -d "$DISK" > /dev/null
-        echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
-    fi
-fi
+# The Shutdown Check / dirty-volume handling is macbox-prepare-disk, which
+# the supervisor runs before every start (so also after a crash).
 # "desktop": the Mac runs in a window of the native desktop (S49desktop,
 # docs/desktop.md), if the desktop is running; otherwise full screen.
 if grep -qw desktop /proc/cmdline; then
@@ -104,13 +71,19 @@ if [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
 fi
 # The "Unix" volume is the folder Mac in the user's home ("extfs ~/Mac"),
 # XPRAM is in /var/lib/macbox/main/USER: macbox makes both (as the user's,
-# without following links; docs/sandbox.md). The log goes through
-# macbox-logcap (at most 4 MB; Mac code can make macbox print).
+# without following links; docs/sandbox.md). The supervisor sends the log
+# through macbox-logcap (at most 4 MB; Mac code can make macbox print).
 cd /
-set -o pipefail
-nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" $ramarg 2>&1 | macbox-logcap /var/log/macbox.log
-rc=$?
-echo "macbox exited with status $rc (log: /var/log/macbox.log)"
-# A refusal (a sandbox layer this kernel cannot apply, a disk or folder that
-# is not safe to give the Mac) on the console, not only in the log
-[ $rc = 0 ] || grep -E 'REFUSING|already running' /var/log/macbox.log | head -3
+# macbox-supervise (docs/crash-handling.md) stays root, here in the
+# foreground of the console login, and starts macbox (which drops to USER
+# itself) again when the Mac restarts or crashes; it shows crash messages
+# on the console, watches for the restart keys while no Mac runs, and
+# powers Linux off when the Mac is shut down. A sandbox refusal (exit 9)
+# is shown and not retried. In a desktop window the Mac
+# is one window among others: Shut Down ends it (MACBOX_ON_SHUTDOWN=exit)
+# and the supervisor leaves the screen alone.
+if [ -n "$MACBOX_DESKTOP" ]; then
+    export MACBOX_ON_SHUTDOWN=${MACBOX_ON_SHUTDOWN:-exit} MACBOX_SUPERVISE_CONSOLE=0
+fi
+exec /usr/sbin/macbox-supervise --prepare "/usr/sbin/macbox-prepare-disk $DISK" -- \
+    nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" $ramarg

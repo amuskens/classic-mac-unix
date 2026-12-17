@@ -1,0 +1,23 @@
+From: apple-linux <noreply@anthropic.com>
+Subject: [PATCH] m68k: 68030: report a user bus error as SIGBUS with its address
+
+A bus error on a valid mapping (a device mapped into user space that does
+not answer, e.g. an empty NuBus slot through nubus-pt) reached
+send_fault_sig() with whatever signo the thread's last page fault left.
+Set SIGBUS/BUS_ADRERR and the fault address, as the 68040 path does.
+---
+--- a/arch/m68k/kernel/traps.c
++++ b/arch/m68k/kernel/traps.c
+@@ -558,7 +558,11 @@
+ 			if (do_page_fault (&fp->ptregs, addr, errorcode) < 0)
+ 				return;
+ 		} else if (!(mmusr & MMU_I)) {
+-			/* probably a 020 cas fault */
++			/* probably a 020 cas fault, or a bus error from a
++			   device mapped into user space (NuBus passthrough) */
++			current->thread.signo = SIGBUS;
++			current->thread.code = BUS_ADRERR;
++			current->thread.faddr = addr;
+ 			if (!(ssw & RM) && send_fault_sig(&fp->ptregs) > 0)
+ 				pr_err("unexpected bus error (%#x,%#x)\n", ssw,
+ 				       mmusr);

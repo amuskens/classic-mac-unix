@@ -238,8 +238,17 @@ static bool check_status(const char *path, bool want_nnp, char *why, size_t whyl
 
 // The user's saved XPRAM, keeping what InitAll() derived from the prefs
 // (boot drive, screen mode)
+bool snapshot_restoring(void);	// snapshot_macbox.cpp
+
 static void load_user_xpram(void)
 {
+	// A clone (macbox --restore) keeps the snapshot's XPRAM, saved next to
+	// its delta (DELTA.xpram, docs/snapshots.md): the user's own file
+	// would overwrite it and every clone would share it.
+	if (snapshot_restoring()) {
+		printf("macbox: XPRAM from the snapshot (kept in its clone's .xpram file)\n");
+		return;
+	}
 	if (mkdir(state_dir.c_str(), 0700) < 0 && errno != EEXIST)
 		fprintf(stderr, "macbox: cannot create %s: %s\n", state_dir.c_str(), strerror(errno));
 	string path = state_dir + "/xpram";

@@ -72,4 +72,4 @@ if [ -n "$fail" ]; then
     echo "FAIL:$fail (qemu-test.py exit $rc)"
     exit 1
 fi
-echo "PASS: report received, 10/10 pings, 262144 bytes each way (qemu-test.py exit $rc)"
+echo "PASS: report received, $pings/10 pings, download $down bytes, upload $up bytes (qemu-test.py exit $rc)"

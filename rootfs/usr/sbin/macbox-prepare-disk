@@ -1,0 +1,44 @@
+#!/bin/sh
+# macbox-prepare-disk DISK: get the Mac's startup disk ready before macbox
+# starts (S50macbox; macbox-supervise runs it before every start, so also
+# after a crash). Moved here from macbox-start; the mount is the sandbox's
+# (docs/sandbox.md).
+#
+# macbox usually dies with the machine instead of shutting the Mac down. Mac OS
+# 7.5 (General Controls) keeps an invisible "Shutdown Check" file in the
+# startup volume's root while it runs and deletes it on a proper Shut Down; if
+# the file is there at startup it shows "This computer may not have been shut
+# down properly". Delete it before macbox starts. Linux mounts an uncleanly
+# unmounted HFS volume read-only, so mark the volume clean for the delete and
+# dirty again afterwards: Mac OS then still sees the unclean shutdown and checks
+# the volume (MountCheck) as it mounts it.
+# Add "shutdownwarn" to the kernel command line to skip all of this.
+DISK=$1
+if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
+    /usr/bin/hfsclean "$DISK" > /dev/null
+    was_dirty=$?
+    # (a fresh folder only root can enter, never in /tmp: a user could plant
+    # a link there and have root mount the Mac's disk where they like;
+    # docs/sandbox.md)
+    m=$(mktemp -d /run/macbox-mnt.XXXXXX) || exit 0
+    if mount -t hfs -o nosuid,nodev,noexec "$DISK" "$m" 2>/dev/null; then
+        [ -e "$m/Shutdown Check" ] && rm -f "$m/Shutdown Check" &&
+            echo "macbox: removed Shutdown Check from $DISK"
+        # Linux booted by Penguin from this very volume (docs/se30-boot.md):
+        # the Mac then has the kernel, initrd and Penguin's prefs (the kernel
+        # command line). Not refused: native Mac OS writes this volume
+        # unconfined on every boot before Penguin runs, so the sandbox
+        # cannot protect it; said plainly (docs/sandbox.md, "Disks")
+        if ls "$m"/Linux/vmlinux* "$m"/Linux/initrd* "$m/System Folder/Preferences/Penguin Prefs" > /dev/null 2>&1; then
+            echo "macbox: note: $DISK is the volume Linux was booted from (Penguin, kernel, initrd):"
+            echo "macbox: Mac programs can change what boots next, as they can when Mac OS runs on its own"
+        fi
+        umount "$m"
+    fi
+    rmdir "$m"
+    if [ $was_dirty = 10 ]; then
+        /usr/bin/hfsclean -d "$DISK" > /dev/null
+        echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
+    fi
+fi
+exit 0

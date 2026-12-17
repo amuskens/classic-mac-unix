@@ -82,12 +82,16 @@ using std::vector;
 #include "prefs.h"
 #include "user_macbox.h"
 #include "sandbox_macbox.h"
+#include "macbox_exit.h"
 
 extern int PtySpawnShell(int rows, int cols, pid_t *pid, char *slave, size_t slave_len);	// pty_macbox.cpp
 extern void RtbPrepare(void);		// rtb_macbox.cpp: the Remote Toolbox socket, made while root
 extern int RtbListenFd(void);
 extern const char *RtbSocketPath(void);	// its path ("" if none)
 extern void VideoInputGrab(bool on);	// video_fbdev.cpp: macbox's exclusive hold on the keyboard and mouse
+extern int snapshot_dir_fd(void);		// snapshot_macbox.cpp: -1 without snapshots
+extern bool snapshot_restoring(void);
+extern std::string xpram_name;		// xpram_unix.cpp: where XPRAM is saved
 
 // clone() flags that make namespaces
 #define CLONE_NS_BITS (0x00020000 /*NEWNS*/ | 0x02000000 /*NEWCGROUP*/ | 0x04000000 /*NEWUTS*/ | \
@@ -171,7 +175,7 @@ static void layer_failed(bool *want, const char *fmt, ...)
 		if (write(k, km, n) < 0) {}
 		close(k);
 	}
-	_exit(3);
+	_exit(MACBOX_EXIT_REFUSED);
 }
 
 static void parse_layers(const char *s)
@@ -503,7 +507,7 @@ static void check_disks(const char *pref)
 		if (fd < 0 && errno == ELOOP) {
 			printf("macbox: REFUSING %s %s: it goes through a symbolic link (docs/sandbox.md)\n", pref, p);
 			fflush(stdout);
-			exit(3);
+			exit(MACBOX_EXIT_REFUSED);
 		}
 		if (fd < 0) continue;		// Basilisk reports a missing disk itself
 		struct stat st;
@@ -513,7 +517,7 @@ static void check_disks(const char *pref)
 			printf("macbox: REFUSING %s %s: %s. Give the Mac its own partition or disk "
 			       "(docs/sandbox.md, \"Disks\").\n", pref, p, why.c_str());
 			fflush(stdout);
-			exit(3);
+			exit(MACBOX_EXIT_REFUSED);
 		}
 	}
 }
@@ -676,6 +680,27 @@ static void landlock_macbox(void)
 	ll_allow(rs, "/etc/localtime", LANDLOCK_ACCESS_FS_READ_FILE, true, true);
 	if (getenv("MACBOX_TRACE"))
 		ll_allow(rs, "/var/log", LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_TRUNCATE);
+	// Snapshots (docs/snapshots.md): the snapshot directory, by the
+	// descriptor snapshot_early_init opened and checked (snapshots,
+	// screenshots, the origin's delta: plain files, no links or FIFOs);
+	// a clone's XPRAM file next to its delta (deltas themselves stay open
+	// from the start)
+	ll_allow_fd(rs, snapshot_dir_fd(), "the snapshot directory",
+	            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG |
+	            LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE);
+	if (snapshot_restoring())
+		ll_allow(rs, xpram_name.c_str(), LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE);
+	// NuBus passthrough (docs/nubus-passthrough.md): the slot's device
+	const char *nb = getenv("MACBOX_NUBUS");
+	if (!nb || !*nb) nb = PrefsFindString("nubus");
+	if (nb && *nb) {
+		char dev[32];
+		unsigned slot = strtoul(nb, NULL, 16);
+		if (slot >= 9 && slot <= 0xe) {
+			snprintf(dev, sizeof dev, "/dev/nubus-pt-%x", slot);
+			ll_allow(rs, dev, R_DEV);
+		}
+	}
 	int n = rs.rules;
 	if (!ll_enforce(rs, "macbox"))
 		return layer_failed(&want_landlock, "landlock: restrict_self failed");
@@ -896,7 +921,8 @@ extern "C" int socket(int domain, int type, int protocol) __THROW
 static vector<sc_rule> macbox_rules(void)
 {
 	static const int plain[] = {
-		__NR_restart_syscall, __NR_exit, __NR_exit_group, __NR_read, __NR_write, __NR_readv, __NR_writev,
+		// (alarm: MacboxQuit's 10 s limit)
+		__NR_restart_syscall, __NR_exit, __NR_exit_group, __NR_alarm, __NR_read, __NR_write, __NR_readv, __NR_writev,
 		__NR_pread64, __NR_pwrite64, __NR_open, __NR_openat, __NR_close, __NR_lseek, __NR__llseek,
 		__NR_dup, __NR_dup2, __NR_dup3, __NR_fcntl, __NR_fcntl64, __NR_pipe2,
 		__NR_stat, __NR_lstat, __NR_fstat, __NR_stat64, __NR_lstat64, __NR_fstat64, __NR_fstatat64, __NR_statx,
@@ -904,6 +930,7 @@ static vector<sc_rule> macbox_rules(void)
 		__NR_getdents, __NR_getdents64, __NR_getcwd, __NR_chdir, __NR_fchdir, __NR_readlink, __NR_readlinkat,
 		__NR_mkdir, __NR_mkdirat, __NR_rmdir, __NR_unlink, __NR_unlinkat, __NR_rename, __NR_renameat, __NR_renameat2,
 		__NR_truncate, __NR_ftruncate, __NR_truncate64, __NR_ftruncate64, __NR_fsync, __NR_fdatasync,
+		__NR_flock, __NR_fchmod,	// snapshots: the origin's delta after a snapshot
 		__NR_utime, __NR_utimes, __NR_utimensat, __NR_utimensat_time64,
 		__NR_brk, __NR_mmap, __NR_mmap2, __NR_munmap, __NR_mprotect, __NR_mremap, __NR_madvise,
 		__NR_cacheflush, __NR_get_thread_area, __NR_set_thread_area, __NR_atomic_cmpxchg_32, __NR_atomic_barrier,
@@ -1793,21 +1820,21 @@ void MacboxSandboxInit(int argc, char **argv)
 		if (dfd < 0 || fstat(dfd, &st) < 0 || st.st_uid != 0 || !S_ISDIR(st.st_mode) ||
 		    ((st.st_mode & 0777) != 0700 && fchmod(dfd, 0700) < 0)) {
 			printf("macbox: REFUSING to start: /run/macbox/lock is not root's own folder\n");
-			exit(3);
+			exit(MACBOX_EXIT_REFUSED);
 		}
 		string ln = instance + ".lock";
 		lfd = openat(dfd, ln.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
 		close(dfd);
 		if (lfd < 0) {
 			fprintf(stderr, "macbox: cannot open the lock /run/macbox/lock/%s: %s; not starting\n", ln.c_str(), strerror(errno));
-			exit(3);
+			exit(MACBOX_EXIT_REFUSED);
 		}
 		if (flock(lfd, LOCK_EX | LOCK_NB) < 0) {
 			if (errno == EWOULDBLOCK)
 				printf("macbox: the Mac \"%s\" is already running\n", instance.c_str());
 			else
 				fprintf(stderr, "macbox: lock %s: %s; not starting\n", ln.c_str(), strerror(errno));
-			exit(1);
+			exit(MACBOX_EXIT_REFUSED);
 		}
 	} else
 		log_msg("not root: no instance lock");
@@ -1822,7 +1849,7 @@ void MacboxSandboxInit(int argc, char **argv)
 		if (state_fd < 0) {
 			printf("macbox: REFUSING the state folder %s: %s\n", sd, why.c_str());
 			fflush(stdout);
-			exit(3);
+			exit(MACBOX_EXIT_REFUSED);
 		}
 	}
 	if (const char *share = PrefsFindString("extfs")) {
@@ -1831,7 +1858,7 @@ void MacboxSandboxInit(int argc, char **argv)
 			if (share_fd < 0) {
 				printf("macbox: REFUSING the share (extfs) %s: %s\n", share, why.c_str());
 				fflush(stdout);
-				exit(3);
+				exit(MACBOX_EXIT_REFUSED);
 			}
 		}
 	}

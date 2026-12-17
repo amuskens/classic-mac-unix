@@ -28,9 +28,14 @@ fi
 # the set that is applied (copies + hash). When the set changes, the old one
 # is reverse-applied (keeping the objects of untouched files), then the new
 # one applied; if that fails, the tree is extracted afresh.
+# KERNEL_EXTRA=<dir in this repo>: also apply <dir>/*.patch and <dir>/fragment
+# and write out/vmlinux-test only (test-only kernels, e.g.
+# tools/nubus-testcard/kernel); the next normal build reverts them.
+KPATCHES=("$SRC"/patches/kernel/*.patch)
+[ -n "${KERNEL_EXTRA:-}" ] && KPATCHES+=("$SRC/$KERNEL_EXTRA"/*.patch)
 kernel_patches() {
     local st=$KDIR/.apple-linux-patches want p
-    want=$(cat "$SRC"/patches/kernel/*.patch 2>/dev/null | sha256sum | cut -c1-16)
+    want=$(cat "${KPATCHES[@]}" 2>/dev/null | sha256sum | cut -c1-16)
     [ "$(cat "$st/hash" 2>/dev/null)" = "$want" ] && return 0
     if [ -d "$st" ]; then
         for p in $(ls -r "$st"/*.patch 2>/dev/null); do
@@ -40,7 +45,7 @@ kernel_patches() {
         done
     fi
     rm -rf "$st"; mkdir -p "$st"
-    for p in "$SRC"/patches/kernel/*.patch; do
+    for p in "${KPATCHES[@]}"; do
         [ -e "$p" ] || continue
         patch -d "$KDIR" -p1 -N -s -f --dry-run < "$p" >/dev/null || return 1
         patch -d "$KDIR" -p1 -N -s -f --no-backup-if-mismatch < "$p" || return 1
@@ -57,9 +62,14 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
         kernel_patches || { echo "kernel: patches/kernel/*.patch do not apply" >&2; exit 1; }
     fi
     cd "$KDIR"
-    make -s allnoconfig KCONFIG_ALLCONFIG="$SRC/config/kernel.fragment"
+    KFRAG=$SRC/config/kernel.fragment
+    if [ -n "${KERNEL_EXTRA:-}" ] && [ -f "$SRC/$KERNEL_EXTRA/fragment" ]; then
+        KFRAG=$WORK/kernel.fragment.test
+        cat "$SRC/config/kernel.fragment" "$SRC/$KERNEL_EXTRA/fragment" > "$KFRAG"
+    fi
+    make -s allnoconfig KCONFIG_ALLCONFIG="$KFRAG"
     # Report fragment options that did not stick (renamed/unavailable symbols).
-    grep -E '^CONFIG_[A-Z0-9_]+=' "$SRC/config/kernel.fragment" | while IFS= read -r line; do
+    grep -E '^CONFIG_[A-Z0-9_]+=' "$KFRAG" | while IFS= read -r line; do
         sym=${line%%=*}; val=${line#*=}
         if [ "$val" = n ]; then
             grep -q "^$sym=" .config && echo "kconfig: $sym wanted n, got $(grep "^$sym=" .config)"
@@ -68,6 +78,11 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
         fi
     done || true
     make -j"$JOBS" vmlinux
+    if [ -n "${KERNEL_EXTRA:-}" ]; then
+        cp vmlinux "$OUT/vmlinux-test"
+        echo "kernel: test kernel (KERNEL_EXTRA=$KERNEL_EXTRA) in out/vmlinux-test"
+        exit 0
+    fi
     cp vmlinux "$OUT/vmlinux"
     m68k-linux-gnu-strip -o "$OUT/vmlinux.stripped" vmlinux
     gzip -9c "$OUT/vmlinux.stripped" > "$OUT/vmlinux.gz"
