@@ -566,7 +566,10 @@ static uint16_t get_sr(void)
  * must end as the C path ends it (handled, SIGILL or SIGSEGV), never in a
  * kernel oops, and must leave A7 and the virtual SR as they were.
  * Every case runs on both paths; the label in [] is the access in entry.S
- * that faults first on the assembly path.  The 68040 case of a store fault
+ * that faults first on the assembly path.  On a vcpu block that is
+ * read-only or partly unmapped the two paths may end differently (the
+ * assembly path neither rewrites an unchanged vSR nor reads fields it does
+ * not need): both outcomes are checked, each on its own path.  The 68040 case of a store fault
  * reported at the next instruction cannot be forced in QEMU or Snow:
  * tools/speed/check-mactrap-extable.py checks those table entries.
  */
@@ -641,13 +644,22 @@ static void fault_tests(void)
 	check(segv_count == 1 && segv_addr == (uint32_t)t && t->sr == 0x2000,
 	      "[mf4] ORI #,SR, vcpu read-only: SIGSEGV, vSR kept");
 	segv_resume = 0;
-	/* [.Lmf12] same block: an A-line does not write the vSR; only the
-	 * counter store faults, after the commit: handled, not counted */
+	/* [.Lmf12] same block, A-line.  The assembly path does not write the
+	 * vSR (it is unchanged); only the counter store faults, after the
+	 * commit: handled, not counted.  mac_fast() writes the vSR back for
+	 * every exception: SIGSEGV, as for the ORI. */
 	fs = fault_sigills;
 	a0 = aline_count;
-	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
-	check(aline_count == a0 + 1 && fault_sigills == fs && t->n_aline == 0,
-	      "[mf12] A-line, counters read-only: handled, not counted");
+	segv_count = 0;
+	segv_resume = (uint32_t)aline_back;
+	aline_on(top);
+	if (asm_mode)
+		check(aline_count == a0 + 1 && fault_sigills == fs && segv_count == 0 &&
+		      t->n_aline == 0, "[mf12] A-line, counters read-only: handled, not counted");
+	else
+		check(aline_count == a0 && segv_count == 1 && segv_sp == top,
+		      "A-line, vcpu read-only: SIGSEGV, A7 kept (C path)");
+	segv_resume = 0;
 	munmap(pg, 8192);
 
 	/* [.Lmf6, .Lmf11] SR word on page 0, the rest on an unreadable page 1 */
@@ -659,9 +671,10 @@ static void fault_tests(void)
 	aline_on(top);
 	check(fault_sigills == fs + 1 && aline_count == a0 && fault_sp == top,
 	      "[mf6] A-line, vbr on an unreadable page: SIGILL");
-	/* The one difference between the paths: mac_fast() reads vbr and
-	 * alt_sp for every trap and declines; the assembly path does not
-	 * need them for an SR instruction and only skips the counters. */
+	/* As for [mf12], the paths differ on a broken block: mac_fast()
+	 * reads vbr and alt_sp for every trap and declines; the assembly
+	 * path does not need them for an SR instruction and only skips the
+	 * counters. */
 	fault_resume = (uint32_t)ori_sr_back;
 	ori_sr_try();
 	if (asm_mode)
@@ -679,9 +692,17 @@ static void fault_tests(void)
 	t = vcpu_on(pg, 4096 - 16, fl, PROT_READ, -1);
 	a0 = aline_count;
 	fs = fault_sigills;
-	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
-	check(aline_count == a0 + 1 && fault_sigills == fs && t->n_aline == 1 && t->n_ipl0 == 0,
-	      "[mf14] A-line at IPL 0, n_ipl0 read-only: counted n_aline only");
+	segv_count = 0;
+	segv_resume = (uint32_t)aline_back;
+	aline_on(top);
+	if (asm_mode)
+		check(aline_count == a0 + 1 && fault_sigills == fs && segv_count == 0 &&
+		      t->n_aline == 1 && t->n_ipl0 == 0,
+		      "[mf14] A-line at IPL 0, n_ipl0 read-only: counted n_aline only");
+	else
+		check(aline_count == a0 && segv_count == 1,
+		      "A-line, vSR read-only: SIGSEGV (C path)");
+	segv_resume = 0;
 	munmap(pg, 8192);
 
 	/* the guest stack: back to the real block */
