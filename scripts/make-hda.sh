@@ -41,6 +41,9 @@
 #             (default ~/repo/macemu/MacOS81.hda; read only)
 #   ROOT_MB   ext2 root size (default 64)   BOOT_MB "Linux Boot" size (default 16)
 #   CMDLINE   kernel command line (default below)
+#   RECORDED_CMDLINE  what /etc/boot-cmdline says the line should be (default
+#             CMDLINE). Tests only: a different value makes a disk whose
+#             Penguin prefs look changed, to show rcS's check (docs/accounts.md)
 #   DELAY     Penguin boot delay in seconds (default 3)
 #   RAMSIZE   macbox ramsize in MB written to /etc/macbox/prefs (default: keep)
 #   MAC_MINIMAL 1: rename Extensions and Control Panels to "... (Disabled)",
@@ -95,7 +98,7 @@ trap cleanup EXIT
 cp "$initrd" "$work/initrd.gz"
 cp "$e2fsck" "$work/e2fsck"
 docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e RAMSIZE="${RAMSIZE:-}" \
-    -e CMDLINE="$cmdline" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
+    -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
   mkdir /r && cd /r && gzip -dc /w/initrd.gz | cpio -idm --quiet
   mkdir -p proc sys dev tmp run mnt root var/log
