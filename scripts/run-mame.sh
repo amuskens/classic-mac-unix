@@ -16,8 +16,9 @@ out=$(mame "$sys" -rompath "$ROMS" "$@" -video none -sound none -seconds_to_run 
 mrc=$?
 # MAME's other refusals (unknown system, slot option or card) are not ROM
 # problems: report them instead of "All ROMs present".
-if grep -qiE "unknown system|unknown slot option|invalid (slot|option)|unknown option|error" <<<"$out" &&
-   ! grep -q "NOT FOUND\|WRONG" <<<"$out"; then
+# Only a non-zero exit is a refusal: a run that works may still print lines
+# with "error" in them.
+if [ "$mrc" -ne 0 ] && ! grep -q "NOT FOUND\|WRONG" <<<"$out"; then
     echo "MAME refused: $sys $* (exit $mrc)"
     head -5 <<<"$out" | sed 's/^/  /'
     exit 2
