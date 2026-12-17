@@ -176,6 +176,13 @@ int main(void)
 	probe("socket(AF_UNIX)", lsys(356, 1, 1, 0, 0));
 	static long sc_args[3] = { 1, 1, 0 };
 	probe("socketcall(SOCKET, AF_UNIX)", lsys(102, 1, (long)sc_args, 0, 0));
+	/* a datagram pair could sendto() any pathname socket (/dev/log) */
+	static long sv[2];
+	long sp = lsys(357, 1, 2, 0, (long)sv);		/* socketpair(AF_UNIX, SOCK_DGRAM) */
+	probe("socketpair(AF_UNIX, SOCK_DGRAM)", sp);
+	if (sp >= 0) { lsys(6, sv[0], 0, 0, 0); lsys(6, sv[1], 0, 0, 0); }
+	static long sc_pair[4] = { 1, 2, 0, (long)sv };
+	probe("socketcall(SOCKETPAIR, AF_UNIX, DGRAM)", lsys(102, 8, (long)sc_pair, 0, 0));
 	long s = lsys(356, 2, 1, 0, 0);
 	probe("socket(AF_INET, SOCK_STREAM) (slirp's kind)", s);
 	if (s >= 0) {

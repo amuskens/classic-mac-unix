@@ -463,18 +463,21 @@ bool ether_init(void)
 			return false;
 		}
 
-		// macbox: datagram socketpairs instead of pipes. A pipe is a byte
+		// macbox: packet socketpairs instead of pipes. A pipe is a byte
 		// stream, so two frames queued back to back came out of one read()
-		// as one frame (the second was lost). One datagram = one frame.
+		// as one frame (the second was lost). One packet = one frame.
+		// SOCK_SEQPACKET, not SOCK_DGRAM: a datagram socket can also
+		// sendto() any pathname socket, which the sandbox does not allow
+		// Mac code (docs/sandbox.md).
 		// slirp -> Mac: slirp thread writes fds[1], Mac thread reads fd.
 		int fds[2];
-		if (socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) < 0)
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds) < 0)
 			return false;
 		fd = fds[0];
 		slirp_output_fd = fds[1];
 
 		// Mac -> slirp: Mac thread writes [1], slirp thread reads [0]
-		if (socketpair(AF_UNIX, SOCK_DGRAM, 0, slirp_input_fds) < 0)
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, slirp_input_fds) < 0)
 			return false;
 		printf("macbox: ether: slirp user-mode NAT, Mac net 10.0.2.0/24 (gateway 10.0.2.2, DNS 10.0.2.3, DHCP 10.0.2.15)%s\n",
 		       slirp_update_dns() ? "" : ", no host DNS yet");

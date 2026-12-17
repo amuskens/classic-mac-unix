@@ -33,7 +33,11 @@ bootdriver 0
 # besteffort" runs it without the missing layer; "sandbox off", or a list
 # such as "sandbox ns landlock -seccomp", for A/B tests (also
 # MACBOX_SANDBOX=... on the kernel command line). "nolinuxterminal true"
-# gives the Mac no shells.
+# gives the Mac no shells. While the Linux Terminal is on, any Mac program
+# can use a shell, so Linux asks on the screen before the first shell of
+# each session (Return = allow, Esc = deny). "linuxterminalconfirm false"
+# skips the question (needed for a Terminal in the desktop's window mode,
+# where macbox cannot draw it).
 instance main
 statedir /var/lib/macbox/%i/%u
 sandbox all

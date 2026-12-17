@@ -10,13 +10,19 @@ results from the Linux serial console:
 
   1. Apple menu -> Linux Terminal (closed loop on screenshots: the pointer
      moves until the highlighted menu item is the right one; mouse
-     acceleration and a loaded host make blind moves unreliable)
+     acceleration and a loaded host make blind moves unreliable); macbox's
+     question before the first shell (drawn by the sandbox's helper on the
+     frame buffer, docs/sandbox.md) is answered with Return
   2. shell commands typed on the Mac keyboard; their output files are
      checked on the Linux side, screenshots show the window
   3. vi (insert, Esc, :wq) and top (q), Control-C, Command-period
   4. idle CPU of macbox with the terminal open
   5. Command-W hangs up and reaps the shell and its background job
   6. Command-N, Command-Q: every shell gone, the Finder in front again
+
+--deny instead answers the question with Esc: no shell, and the next
+attempt is refused without asking again (the Terminal stays off until the
+Mac quits).
 
 Waits are polls with generous limits: under host load the boot to the
 Finder takes 60-300 s. Prints PASS/FAIL per step; exit status 1 on failure.
@@ -29,6 +35,7 @@ ap.add_argument("--disk", default="out/term/sys-term.dsk")
 ap.add_argument("--ram", type=int, default=128)
 ap.add_argument("--kernel", default="out/vmlinux")
 ap.add_argument("--initrd", default="out/initramfs.cpio.gz")
+ap.add_argument("--deny", action="store_true", help="answer macbox's question with Esc")
 ap.add_argument("--item", type=int, default=186,
                 help="y of the Linux Terminal item in the open Apple menu (system753.dsk: 186)")
 a = ap.parse_args()
@@ -178,40 +185,77 @@ try:
     base_ticks = idle_ticks()      # baseline: the Finder alone
 
     # ------------------------------------------------------------ Apple menu
-    for _ in range(4): monitor("mouse_move -300 -300", 0.3)     # pin the pointer top left
-    time.sleep(3)
-    monitor("mouse_move 25 6", 0.5)
-    time.sleep(2)
-    monitor("mouse_button 1")
-    opened = wait_for(lambda: dark(screen(), 12, 200, 318, 324) > 150, 60, 3)  # the menu's bottom edge
-    step("Apple menu opens", bool(opened))
-    def highlighted_y(img):
-        # the highlighted item is a run of >= 10 rows whose blank left
-        # margin (between the menu's border at x=9 and the icons at x=24)
-        # is inverted; text rows break runs in the text column, the margin
-        # has none. The one-pixel bottom border is filtered by the length.
-        rows = [y for y in range(24, 330) if dark(img, 11, 21, y, y + 1) == 10]
-        runs, start = [], None
-        for y in rows + [None]:
-            if start is not None and (y is None or y != prev + 1):
-                runs.append((start, prev)); start = None
-            if y is not None and start is None: start = y
-            prev = y
-        runs = [r for r in runs if r[1] - r[0] >= 9]
-        return (runs[0][0] + runs[0][1]) / 2 if runs else None
-    hy = None
-    for _ in range(120):
-        img = screen()
-        hy = highlighted_y(img)
-        if hy is not None and abs(hy - a.item) <= 5: break
-        if hy is None: dy = 8
-        else: dy = max(-12, min(12, int(a.item - hy)))
-        monitor(f"mouse_move 0 {dy if dy else 1}", 0.2)
-        time.sleep(1.5)
-    screen("02-apple-menu")
-    step("Linux Terminal highlighted in the Apple menu", hy is not None and abs(hy - a.item) <= 5, f"bar at y={hy}")
-    if not (hy is not None and abs(hy - a.item) <= 5): raise SystemExit
-    monitor("mouse_button 0")
+    def open_terminal(shot="02-apple-menu"):
+        for _ in range(4): monitor("mouse_move -300 -300", 0.3)     # pin the pointer top left
+        time.sleep(3)
+        monitor("mouse_move 25 6", 0.5)
+        time.sleep(2)
+        monitor("mouse_button 1")
+        opened = wait_for(lambda: dark(screen(), 12, 200, 318, 324) > 150, 60, 3)  # the menu's bottom edge
+        step("Apple menu opens", bool(opened))
+        def highlighted_y(img):
+            # the highlighted item is a run of >= 10 rows whose blank left
+            # margin (between the menu's border at x=9 and the icons at x=24)
+            # is inverted; text rows break runs in the text column, the margin
+            # has none. The one-pixel bottom border is filtered by the length.
+            rows = [y for y in range(24, 330) if dark(img, 11, 21, y, y + 1) == 10]
+            runs, start = [], None
+            for y in rows + [None]:
+                if start is not None and (y is None or y != prev + 1):
+                    runs.append((start, prev)); start = None
+                if y is not None and start is None: start = y
+                prev = y
+            runs = [r for r in runs if r[1] - r[0] >= 9]
+            return (runs[0][0] + runs[0][1]) / 2 if runs else None
+        hy = None
+        for _ in range(120):
+            img = screen()
+            hy = highlighted_y(img)
+            if hy is not None and abs(hy - a.item) <= 5: break
+            if hy is None: dy = 8
+            else: dy = max(-12, min(12, int(a.item - hy)))
+            monitor(f"mouse_move 0 {dy if dy else 1}", 0.2)
+            time.sleep(1.5)
+        screen(shot)
+        step("Linux Terminal highlighted in the Apple menu", hy is not None and abs(hy - a.item) <= 5, f"bar at y={hy}")
+        if not (hy is not None and abs(hy - a.item) <= 5): raise SystemExit
+        monitor("mouse_button 0")
+
+    def question(timeout=120):
+        """macbox's question before the first shell: the log line and the box"""
+        q = wait_for(lambda: (sh("grep 'asking on the screen' /var/log/macbox.log") or "").strip(), timeout, 3)
+        time.sleep(2)
+        img = screen("03a-question")
+        w, h = img[0], img[1]
+        # a white box with black text in the middle of the screen (the
+        # desktop pattern there would be about half dark)
+        ink = dark(img, w // 2 - 150, w // 2 + 150, h // 3 - 10, h // 3 + 40)
+        return q, ink, ink / (300 * 50)
+    open_terminal()
+    q, ink, frac = question()
+    step("macbox asks before the first shell (box drawn on the screen)", bool(q) and ink > 50 and frac < 0.3,
+         f"{(q or '').strip()}; {ink} dark pixels ({frac:.0%}) in the box's top")
+    if a.deny:
+        monitor("sendkey esc")
+        den = wait_for(lambda: (sh("grep 'denied by the user' /var/log/macbox.log") or "").strip(), 60, 3)
+        time.sleep(8)
+        screen("03b-denied")
+        sessions = (sh("grep -c 'session 0' /var/log/macbox.log") or "").strip()
+        step("Esc denies: no shell", bool(den) and sessions == "0", f"{(den or '').strip()}; sessions {sessions}")
+        # the window says "Press Return to try again": Return now goes to
+        # the Mac (the helper let go of the keyboard)
+        monitor("sendkey ret")
+        off = wait_for(lambda: (sh("grep 'turned off for this Mac' /var/log/macbox.log") or "").strip(), 120, 5)
+        time.sleep(5)
+        screen("03c-retry")
+        asked = (sh("grep -c 'asking on the screen' /var/log/macbox.log") or "").strip()
+        sessions = (sh("grep -c 'session 0' /var/log/macbox.log") or "").strip()
+        step("the next attempt is refused without a question", bool(off) and asked == "1" and sessions == "0",
+             f"{(off or '').strip()[:100]}; questions asked {asked}, sessions {sessions}")
+        print(sh("grep -E 'Linux Terminal|LinuxPTY' /var/log/macbox.log"))
+        rc = 0 if all(ok for _, ok in results) else 1
+        raise SystemExit
+    monitor("sendkey ret")
     sess = wait_for(lambda: (sh("grep 'session 0' /var/log/macbox.log") or "").strip(), 180, 5)
     step("Linux Terminal opens a shell", bool(sess), sess or "")
     time.sleep(8)

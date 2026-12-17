@@ -3,15 +3,20 @@
 # (docs/sandbox.md). Each runs in its own sandbox with its own disk, XPRAM,
 # share, network (slirp) and pseudo-terminals.
 #
-#   doas macbox-run NAME [--fg]     start the Mac NAME (background; log in
-#                                   /var/log/macbox-NAME.log)
-#   doas macbox-run --stop NAME     stop it (SIGTERM: the whole box ends)
-#   macbox-run --list               which Macs exist and run
+#   doas /usr/sbin/macbox-run NAME [--fg]   start the Mac NAME (background;
+#                                           log in /var/log/macbox-NAME.log)
+#   doas /usr/sbin/macbox-run --stop NAME   stop it (SIGTERM: the whole box ends)
+#   macbox-run --list                       which Macs exist and run
+# (doas matches the command as typed: give the full path, as doas.conf has it)
 #
-# /etc/macbox/instances/NAME is a macbox prefs file owned by root. A line
-# "#@user LOGIN" names the user the Mac runs as; only that user (or root)
-# may start it. Per-Mac folders are made in /var/lib/macbox/NAME (root's):
-# state/ (XPRAM) and share/ (the Mac's "Unix" volume), both the user's.
+# /etc/macbox/instances/NAME is a macbox prefs file owned by root. It must
+# have a line "#@user LOGIN": the user the Mac runs as; only that user (or
+# root) may start it. Per-Mac folders are made in /var/lib/macbox/NAME
+# (root's): state/ (XPRAM) and share/ (the Mac's "Unix" volume), both that
+# user's; existing ones that belong to anybody else are refused, never
+# handed over. The Linux Terminal is off for these Macs unless the file
+# says "nolinuxterminal false" (and, as they have no screen to ask on,
+# "linuxterminalconfirm false"; docs/sandbox.md).
 set -u
 die() { echo "macbox-run: $*" >&2; exit 1; }
 inst=/etc/macbox/instances
@@ -38,16 +43,16 @@ case "${1:-}" in
     done
     exit 0;;
 --stop)
-    [ "$(id -u)" = 0 ] || die "run it with doas"
+    [ "$(id -u)" = 0 ] || die "run it with doas: doas /usr/sbin/macbox-run --stop NAME"
     n=${2:-}; [ -f "$inst/$n" ] || die "no Mac '$n'"
     owner=$(awk '$1 == "#@user" { print $2; exit }' "$inst/$n")
     [ "${DOAS_USER:-root}" = root ] || [ "${DOAS_USER:-}" = "$owner" ] || die "$n belongs to $owner"
     p=$(pid_of "$n") || die "$n is not running"
     kill -TERM "$p" && echo "macbox-run: stopping $n"
     exit 0;;
-''|-*) die "usage: macbox-run NAME [--fg] | --stop NAME | --list";;
+''|-*) die "usage: doas /usr/sbin/macbox-run NAME [--fg] | doas /usr/sbin/macbox-run --stop NAME | macbox-run --list";;
 esac
-[ "$(id -u)" = 0 ] || die "run it with doas"
+[ "$(id -u)" = 0 ] || die "run it with doas: doas /usr/sbin/macbox-run $1"
 name=$1
 case "$name" in *[!A-Za-z0-9_-]*) die "bad name '$name'";; esac
 conf=$inst/$name
@@ -56,8 +61,10 @@ conf=$inst/$name
 [ -x /usr/bin/macbox ] && [ -f /etc/macbox/ROM ] || die "macbox or its ROM is not installed"
 caller=${DOAS_USER:-root}
 owner=$(awk '$1 == "#@user" { print $2; exit }' "$conf")
-[ -n "$owner" ] || owner=$caller
-[ "$owner" != root ] || die "refusing to run a Mac as root (add '#@user LOGIN' to $conf)"
+# Every instance names its user: without one, whoever started it would get
+# its disk and (before) its folders handed over (red-team E4)
+[ -n "$owner" ] || die "$conf has no '#@user LOGIN' line: refusing (an instance must name its user)"
+[ "$owner" != root ] || die "refusing to run a Mac as root (name a user in '#@user LOGIN' in $conf)"
 [ "$caller" = root ] || [ "$caller" = "$owner" ] || die "$name belongs to $owner"
 ids=$(awk -F: -v u="$owner" '$1 == u && $3 != 0 { print $3 ":" $4 }' /etc/passwd)
 [ -n "$ids" ] || die "no user '$owner'"
@@ -67,11 +74,22 @@ grep -q "^instance[[:space:]]\+$name\$" "$conf" || die "$conf needs the line 'in
 dir=/var/lib/macbox/$name
 mkdir -p /var/lib/macbox "$dir" /run/macbox
 chown 0:0 /var/lib/macbox "$dir"; chmod 0755 /var/lib/macbox "$dir"
+uid=${ids%%:*}
 for d in state share; do
     [ -L "$dir/$d" ] && die "$dir/$d is a symbolic link"
-    [ -d "$dir/$d" ] || mkdir "$dir/$d"
-    chown "$ids" "$dir/$d"; chmod 0700 "$dir/$d"
+    if [ -d "$dir/$d" ]; then
+        # never hand another user's (or root's) existing folder over
+        [ "$(stat -c %u "$dir/$d")" = "$uid" ] || die "$dir/$d belongs to uid $(stat -c %u "$dir/$d"), not $owner ($uid); refusing"
+    else
+        mkdir -m 0700 "$dir/$d" && chown "$ids" "$dir/$d" || die "cannot make $dir/$d"
+    fi
+    chmod 0700 "$dir/$d"
 done
+# No Linux Terminal unless the instance asks for it: Mac code can open a
+# shell itself, so the Terminal widens what the Mac can reach
+# (docs/sandbox.md, "Threat model")
+term=
+grep -q '^nolinuxterminal[[:space:]]' "$conf" || term="--nolinuxterminal true"
 # Disks: must exist. Block devices get the same Shutdown Check treatment as
 # the console Mac (macbox-start): mounted on a fresh folder only root can
 # enter (never in /tmp, where a user could plant a link), nosuid/nodev/noexec.
@@ -97,13 +115,13 @@ export MACBOX_RUN=$name
 # much as it likes, and the log is on the root file system)
 if [ "${2:-}" = --fg ]; then
     set -o pipefail
-    nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" 2>&1 | macbox-logcap "$log"
+    nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" $term 2>&1 | macbox-logcap "$log"
     echo "macbox-run: $name exited with status $? (log $log)"
     exit 0
 fi
 f=/run/macbox/$name.logfifo
 rm -f "$f"; mkfifo -m 600 "$f" || die "mkfifo $f"
 setsid macbox-logcap "$log" < "$f" > /dev/null 2>&1 &
-setsid nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" > "$f" 2>&1 < /dev/null &
+setsid nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" $term > "$f" 2>&1 < /dev/null &
 echo $! > "/run/macbox/$name.pid"
 echo "macbox-run: $name started (pid $!, as $owner, log $log)"

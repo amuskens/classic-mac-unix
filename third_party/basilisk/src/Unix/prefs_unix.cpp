@@ -48,6 +48,7 @@ prefs_desc platform_prefs_items[] = {
 	{"sandbox", TYPE_STRING, false,        "confinement layers: all, off, or a list (ns pids landlock seccomp rlimits)"},
 	{"sandboxlimits", TYPE_STRING, false,  "limits in MB/counts: as= shellas= pids= nofile= nproc= tmp= fsize="},
 	{"nolinuxterminal", TYPE_BOOLEAN, false, "no Linux shells for the Mac (.LinuxPTY refuses to open)"},
+	{"linuxterminalconfirm", TYPE_BOOLEAN, false, "macbox asks on the screen before the first Linux shell of a session"},
 #endif
 #ifdef USE_SDL_VIDEO
 	{"sdlrender", TYPE_STRING, false,      "SDL_Renderer driver (\"auto\", \"software\" (may be faster), etc.)"},
@@ -349,6 +350,9 @@ void AddPlatformPrefsDefaults(void)
 	PrefsReplaceString("extfs", "/");
 	PrefsReplaceInt32("mousewheelmode", 1);
 	PrefsReplaceInt32("mousewheellines", 3);
+#ifdef MACBOX
+	PrefsReplaceBool("linuxterminalconfirm", true);
+#endif
 #ifdef __linux__
 	if (access("/dev/sound/dsp", F_OK) == 0)
 	{

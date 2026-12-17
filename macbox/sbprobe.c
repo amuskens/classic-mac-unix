@@ -4,7 +4,9 @@
  *   PROBE <what>: BLOCKED (<errno>)   or   PROBE <what>: ALLOWED (...)
  *
  *   sbprobe read PATH | write PATH | kill PID | ptrace PID | exec PATH |
- *           mem MB | fork N | bind PORT | raw | sti | personality | ps
+ *           mem MB | fork N | bind PORT | raw | sti | personality | ps |
+ *           symlink TARGET LINK | link FILE NEWNAME | mkfifo PATH |
+ *           connect SOCKETPATH
  *   sbprobe -f FILE     one probe per line
  *   sbprobe id          who and where am I (uid, namespaces, limits, Landlock)
  */
@@ -25,6 +27,8 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 
@@ -67,6 +71,32 @@ static int probe(int argc, char **argv)
 		snprintf(what, sizeof what, "symlink %s %s", arg, ln);
 		if (symlink(arg, ln) < 0) return blocked(what, errno);
 		return allowed(what, "link made");
+	}
+	if (!strcmp(cmd, "link")) {		/* link FILE NEWNAME (a hard link) */
+		const char *ln = argc > 2 ? argv[2] : "";
+		snprintf(what, sizeof what, "link %s %s", arg, ln);
+		if (link(arg, ln) < 0) return blocked(what, errno);
+		return allowed(what, "hard link made");
+	}
+	if (!strcmp(cmd, "mkfifo")) {
+		if (mkfifo(arg, 0600) < 0) return blocked(what, errno);
+		return allowed(what, "FIFO made");
+	}
+	if (!strcmp(cmd, "connect")) {		/* a pathname Unix socket */
+		struct sockaddr_un sa;
+		memset(&sa, 0, sizeof sa);
+		sa.sun_family = AF_UNIX;
+		strncpy(sa.sun_path, arg, sizeof sa.sun_path - 1);
+		int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (fd < 0) return blocked(what, errno);
+		if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { int e = errno; close(fd); return blocked(what, e); }
+		/* connected: macbox may still refuse and close at once */
+		char c;
+		struct timeval tv = { 2, 0 };
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		ssize_t n = recv(fd, &c, 1, 0);
+		close(fd);
+		return allowed(what, n == 0 ? "connected, then closed by the server" : "connected");
 	}
 	if (!strcmp(cmd, "lock")) {		/* hold a lock file (another Mac's start) */
 		int fd = open(arg, O_RDONLY);

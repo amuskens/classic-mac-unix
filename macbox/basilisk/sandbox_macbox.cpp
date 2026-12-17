@@ -51,6 +51,7 @@
 #include <ucontext.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -71,6 +72,8 @@
 #include <linux/fd.h>
 #include <linux/cdrom.h>
 #include <termios.h>
+#include <time.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 using std::string;
@@ -83,6 +86,8 @@ using std::vector;
 extern int PtySpawnShell(int rows, int cols, pid_t *pid, char *slave, size_t slave_len);	// pty_macbox.cpp
 extern void RtbPrepare(void);		// rtb_macbox.cpp: the Remote Toolbox socket, made while root
 extern int RtbListenFd(void);
+extern const char *RtbSocketPath(void);	// its path ("" if none)
+extern void VideoInputGrab(bool on);	// video_fbdev.cpp: macbox's exclusive hold on the keyboard and mouse
 
 // clone() flags that make namespaces
 #define CLONE_NS_BITS (0x00020000 /*NEWNS*/ | 0x02000000 /*NEWCGROUP*/ | 0x04000000 /*NEWUTS*/ | \
@@ -112,6 +117,13 @@ static bool terminal_on = true;
 static unsigned lim_as = 24, lim_shellas = 64, lim_pids = 128, lim_nofile = 256,
                 lim_nproc = 0, lim_tmp = 16, lim_fsize = 0;	// MB or counts; 0 = no limit
 static string instance = "main";
+
+// The Linux Terminal confirmation (docs/sandbox.md): before the first shell
+// of a session the helper process (not macbox, whose memory Mac code can
+// change) asks on the screen, and only a key typed on the keyboard answers.
+static bool confirm_wanted = true;	// "linuxterminalconfirm" (default true)
+static bool pty_confirmed;		// macbox: the helper has said yes
+static string shell_toolbox;		// the Remote Toolbox socket the shells may use ("" = none)
 
 static int pty_req = -1;		// macbox end of the request socket
 static int pty_evt = -1;		// macbox end of the exit-event socket
@@ -224,6 +236,12 @@ void SandboxShellEnv(const char **home, const char **user)
 		*home = getenv("HOME") ? getenv("HOME") : "/";
 	*user = MacboxUserName() ? MacboxUserName() : (getuid() == 0 ? "root" : "user");
 }
+
+// For the shells' environment: MACBOX_TOOLBOX (this Mac's own Remote
+// Toolbox socket, the only one the shells can reach) and MACBOX_INSTANCE
+static bool in_helper;
+const char *SandboxShellToolbox(void) { return in_helper ? shell_toolbox.c_str() : RtbSocketPath(); }
+const char *SandboxInstance(void) { return instance.c_str(); }
 
 // Overwrite argv[0..] in place so ps/pidof show what an extra process is
 static void set_proc_name(int argc, char **argv, const char *name)
@@ -367,6 +385,8 @@ static int prepare_user_dir(const char *path, uid_t uid, gid_t gid, string *why)
 }
 
 static int share_fd = -1, state_fd = -1;	// prepared by MacboxSandboxInit
+static int shared_fd_for_rtb = -1;		// a copy of share_fd kept for the Remote Toolbox
+int SandboxShareFd(void) { return shared_fd_for_rtb; }
 
 // The pref paths of disks: none may go through a link, and a whole disk
 // that also holds other systems' partitions is refused (red-team review
@@ -383,6 +403,21 @@ static bool apm_type_is_mac(const char *t)
 	return false;
 }
 
+static bool read_sys_ulong(const string &path, unsigned long long *v)
+{
+	FILE *f = fopen(path.c_str(), "r");
+	if (!f) return false;
+	bool ok = fscanf(f, "%llu", v) == 1;
+	fclose(f);
+	return ok;
+}
+
+// Every partition is checked, not the first N: a map with more entries
+// than are checked, or a partition Linux sees that the check did not
+// account for, is refused (red-team E3: a 66-entry map whose last entry is
+// Apple_UNIX_SVR2 passed a check of the first 64)
+#define APM_MAX_ENTRIES 255		// the kernel ignores maps with 256 or more (DISK_MAX_PARTS)
+
 // "" = fine; otherwise why the device must not be given to a Mac
 static string whole_disk_problem(int fd, const struct stat &st)
 {
@@ -390,33 +425,64 @@ static string whole_disk_problem(int fd, const struct stat &st)
 	char sys[96];
 	snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/partition", major(st.st_rdev), minor(st.st_rdev));
 	if (access(sys, F_OK) == 0) return "";		// a partition: only that slice
-	// a whole disk: does Linux see partitions on it?
-	int kparts = 0;
+	// a whole disk: the partitions Linux sees on it (number, start sector)
+	struct kpart { unsigned long long no, start; };
+	vector<kpart> kparts;
 	snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u", major(st.st_rdev), minor(st.st_rdev));
 	if (DIR *d = opendir(sys)) {
 		while (struct dirent *de = readdir(d)) {
-			string pp = string(sys) + "/" + de->d_name + "/partition";
-			if (de->d_name[0] != '.' && access(pp.c_str(), F_OK) == 0) kparts++;
+			if (de->d_name[0] == '.') continue;
+			string dir = string(sys) + "/" + de->d_name;
+			kpart k;
+			if (!read_sys_ulong(dir + "/partition", &k.no)) continue;
+			if (!read_sys_ulong(dir + "/start", &k.start)) k.start = ~0ULL;
+			kparts.push_back(k);
 		}
 		closedir(d);
-	}
+	} else
+		return "cannot read its partitions in /sys";
 	uint8 b[1024];
 	if (pread(fd, b, sizeof b, 0) != (ssize_t)sizeof b) return "cannot read its first blocks";
-	if (b[0] == 'E' && b[1] == 'R') {
-		// Apple partition map: every entry must be a Mac one
-		uint32 bs = (uint32)b[2] << 8 | b[3];
-		if (bs < 512 || bs > 4096) bs = 512;
+	uint32 bs = (uint32)b[2] << 8 | b[3];
+	if (b[0] == 'E' && b[1] == 'R' && bs >= 512) {
+		// Apple partition map, read the way the kernel reads it (block/
+		// partitions/mac.c: entry i at byte i * block size): every entry
+		// must be a Mac one, and every partition Linux sees must be one of
+		// them
 		uint8 e[512];
 		uint32 n = 1;
-		for (uint32 i = 1; i <= n && i <= 64; i++) {
-			if (pread(fd, e, sizeof e, (off_t)i * bs) != (ssize_t)sizeof e || e[0] != 'P' || e[1] != 'M')
-				return "its Apple partition map is unreadable";
-			if (i == 1) n = be32(e + 4);
+		struct apm { bool mac; unsigned long long start; };
+		vector<apm> map(1);
+		for (uint32 i = 1; i <= n; i++) {
+			if (pread(fd, e, sizeof e, (off_t)i * bs) != (ssize_t)sizeof e || e[0] != 'P' || e[1] != 'M') {
+				char r[96];
+				snprintf(r, sizeof r, "its Apple partition map is unreadable at entry %u of %u", i, n);
+				return r;
+			}
+			if (i == 1) {
+				n = be32(e + 4);
+				if (n < 1 || n > APM_MAX_ENTRIES) {
+					char r[96];
+					snprintf(r, sizeof r, "its Apple partition map claims %u entries (at most %u are checked)", n, APM_MAX_ENTRIES);
+					return r;
+				}
+			}
 			char type[33];
 			memcpy(type, e + 48, 32); type[32] = 0;
 			if (!apm_type_is_mac(type)) {
 				char r[96];
 				snprintf(r, sizeof r, "it is a whole disk whose partition %u is \"%s\"", i, type);
+				return r;
+			}
+			apm a = { true, (unsigned long long)be32(e + 8) * (bs / 512) };
+			map.push_back(a);
+		}
+		for (size_t k = 0; k < kparts.size(); k++) {
+			unsigned long long p = kparts[k].no;
+			if (p < 1 || p > n || !map[p].mac || map[p].start != kparts[k].start) {
+				char r[128];
+				snprintf(r, sizeof r, "Linux sees partition %llu (start sector %llu) that its Apple map (%u entries) "
+				         "does not account for", p, kparts[k].start, n);
 				return r;
 			}
 		}
@@ -425,7 +491,7 @@ static string whole_disk_problem(int fd, const struct stat &st)
 	if (memcmp(b + 512, "EFI PART", 8) == 0) return "it is a whole disk with a GPT partition table";
 	if (b[510] == 0x55 && b[511] == 0xaa && !(b[0] == 'L' && b[1] == 'K'))
 		return "it is a whole disk with a PC (MBR) partition table";
-	if (kparts) return "it is a whole disk and Linux sees partitions on it";
+	if (!kparts.empty()) return "it is a whole disk and Linux sees partitions on it";
 	return "";		// a plain HFS volume on the whole device
 }
 
@@ -640,11 +706,15 @@ static void landlock_shells(void)
 	ll_allow(rs, "/tmp", R_TREE | LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_MAKE_FIFO |
 	         LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_EXECUTE);
 	// the share (the shells' HOME): the descriptor checked by
-	// MacboxSandboxInit, so a link there cannot widen this rule
+	// MacboxSandboxInit, so a link there cannot widen this rule. No
+	// symbolic links, FIFOs or sockets in the share (red-team E1): Mac code
+	// can drive a shell itself (.LinuxPTY), and a link it leaves in the
+	// share, such as ~/Mac/notes.txt -> ../.profile, would redirect the
+	// user's own later writes there (outside any box) to anywhere the user
+	// can write. The shells keep those rights in their private /tmp.
 	const char *home, *user;
 	SandboxShellEnv(&home, &user);
-	ll_allow_fd(rs, share_fd, home, R_TREE | LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_MAKE_FIFO |
-	            LANDLOCK_ACCESS_FS_EXECUTE);
+	ll_allow_fd(rs, share_fd, home, R_TREE | LANDLOCK_ACCESS_FS_EXECUTE);
 	int n = rs.rules;
 	if (!ll_enforce(rs, "shells")) {
 		log_msg("terminal helper: Landlock failed; the Linux Terminal is off");
@@ -849,7 +919,7 @@ static vector<sc_rule> macbox_rules(void)
 		__NR_gettimeofday, __NR_time, __NR_times, __NR_getrusage, __NR_sysinfo, __NR_uname, __NR_getrandom,
 		__NR_ugetrlimit, __NR_getpriority,
 		__NR_select, __NR__newselect, __NR_pselect6, __NR_pselect6_time64, __NR_poll, __NR_ppoll, __NR_ppoll_time64,
-		__NR_socketpair, __NR_connect, __NR_bind, __NR_getsockopt, __NR_setsockopt, __NR_getsockname,
+		__NR_connect, __NR_bind, __NR_getsockopt, __NR_setsockopt, __NR_getsockname,
 		__NR_getpeername, __NR_sendto, __NR_sendmsg, __NR_recvfrom, __NR_recvmsg, __NR_shutdown,
 		__NR_close_range,
 	};
@@ -859,6 +929,20 @@ static vector<sc_rule> macbox_rules(void)
 	// Only Internet sockets (slirp); no raw/packet/netlink/Unix sockets
 	x = R(__NR_socket);
 	x.alts.push_back(C(0, AF_INET));
+	r.push_back(x);
+	// Socket pairs only connected ones (stream, seqpacket): a datagram
+	// pair could sendto() any pathname datagram socket (/dev/log, ...)
+	// without socket(AF_UNIX). macbox's own pairs (Ethernet, the Terminal
+	// helper) are made before the lock-down and are seqpacket too.
+	x = R(__NR_socketpair);
+	{
+		vector<sc_cond> c = C(0, AF_UNIX);
+		sc_cond t = { 1, 0xf, SOCK_STREAM };
+		c.push_back(t);
+		x.alts.push_back(c);
+		c[1].value = SOCK_SEQPACKET;
+		x.alts.push_back(c);
+	}
 	r.push_back(x);
 	// Threads only, no new processes and no namespace flags (those also
 	// need capabilities macbox no longer has, and USER_NS is off)
@@ -903,10 +987,10 @@ static vector<sc_rule> macbox_rules(void)
 	// send() and recv() through it (found by NetTest). Calls on existing
 	// sockets only: never SYS_SOCKET (its family is in memory, where the
 	// filter cannot check it; macbox's socket() above makes the direct,
-	// checked call), accept or listen
+	// checked call), socketpair (its type is in memory too), accept or listen
 	x = R(__NR_socketcall);
 	static const int calls[] = { 2 /*bind*/, 3 /*connect*/, 6 /*getsockname*/, 7 /*getpeername*/,
-	                             8 /*socketpair*/, 9 /*send*/, 10 /*recv*/, 11 /*sendto*/, 12 /*recvfrom*/, 13 /*shutdown*/,
+	                             9 /*send*/, 10 /*recv*/, 11 /*sendto*/, 12 /*recvfrom*/, 13 /*shutdown*/,
 	                             14 /*setsockopt*/, 15 /*getsockopt*/, 16 /*sendmsg*/, 17 /*recvmsg*/ };
 	for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) x.alts.push_back(C(0, calls[i]));
 	r.push_back(x);
@@ -1070,10 +1154,283 @@ static int helper_signal_session(pid_t sid, int sig)
 
 static void sigchld_noop(int) {}
 
+/*
+ *  The confirmation before the first shell (helper process)
+ *
+ *  Mac code can open .LinuxPTY itself, without anybody choosing Linux
+ *  Terminal, and then drive a shell: with the Terminal on, a Mac program
+ *  has the shells' whole domain (docs/sandbox.md, "Threat model"). So the
+ *  first shell of each session needs a yes from the person at the machine:
+ *  the helper (a separate process Mac code cannot write into) draws a box
+ *  straight into the frame buffer and reads the keyboard itself, through
+ *  descriptors it opened while still root. macbox gives up its exclusive
+ *  hold (EVIOCGRAB) on the input devices for the question; the helper then
+ *  takes it, so neither the Mac nor the Linux console sees the answer. If
+ *  macbox (Mac code) keeps its hold, the helper cannot read the keyboard
+ *  and the answer is no. Mac code cannot type: it cannot write to an input
+ *  device (Landlock gives macbox read only, no uinput) and TIOCSTI is
+ *  refused.
+ */
+
+#include "../../desktop/src/font_data.h"	// "Desk Sans", the native desktop's bitmap font
+
+static int ask_fb = -1;			// opened while root, close-on-exec
+static vector<int> ask_in;		// keyboards
+static int ask_state;			// 0 not asked yet, 1 allowed, -1 refused for this session
+
+static void ask_open_devices(void)
+{
+	const char *fb = PrefsFindString("fbdevicefile");
+	if (!fb || !*fb) fb = "/dev/fb0";
+	ask_fb = open(fb, O_RDWR | O_CLOEXEC);
+	if (DIR *d = opendir("/dev/input")) {
+		while (struct dirent *de = readdir(d)) {
+			if (strncmp(de->d_name, "event", 5) != 0) continue;
+			string path = string("/dev/input/") + de->d_name;
+			int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+			if (fd < 0) continue;
+			unsigned long keys[(KEY_MAX + 8 * sizeof(long)) / (8 * sizeof(long))];
+			memset(keys, 0, sizeof keys);
+			ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+			const int bits = 8 * sizeof(long);
+			if ((keys[KEY_ENTER / bits] >> (KEY_ENTER % bits)) & 1) ask_in.push_back(fd);
+			else close(fd);
+		}
+		closedir(d);
+	}
+}
+
+static void ask_close_devices(void)
+{
+	if (ask_fb >= 0) close(ask_fb);
+	ask_fb = -1;
+	for (size_t i = 0; i < ask_in.size(); i++) close(ask_in[i]);
+	ask_in.clear();
+}
+
+struct ask_screen {
+	uint8 *base;			// first pixel
+	uint8 *map;
+	size_t maplen;
+	int w, h, bpp, stride;
+	uint32 white, black;
+};
+
+static void ask_pixel(ask_screen &s, int x, int y, bool black)
+{
+	if (x < 0 || y < 0 || x >= s.w || y >= s.h) return;
+	uint8 *row = s.base + (size_t)y * s.stride;
+	uint32 v = black ? s.black : s.white;
+	switch (s.bpp) {
+		case 1: case 2: case 4: {
+			int ppb = 8 / s.bpp, sh = 8 - s.bpp * (x % ppb + 1);
+			uint8 m = (uint8)(((1 << s.bpp) - 1) << sh);
+			row[x / ppb] = (uint8)((row[x / ppb] & ~m) | ((v << sh) & m));
+			break;
+		}
+		case 8: row[x] = (uint8)v; break;
+		case 15: case 16: ((uint16 *)row)[x] = (uint16)v; break;
+		case 24: row[x * 3] = v >> 16; row[x * 3 + 1] = v >> 8; row[x * 3 + 2] = v; break;
+		default: ((uint32 *)row)[x] = v; break;
+	}
+}
+
+static int ask_text_width(const char *t, int scale)
+{
+	int w = 0;
+	for (; *t; t++) {
+		int c = (unsigned char)*t;
+		if (c < FONT_FIRST || c > FONT_LAST) c = '?';
+		w += (font_glyphs[c - FONT_FIRST][0] + 1) * scale;
+	}
+	return w;
+}
+
+static void ask_text(ask_screen &s, int x, int y, const char *t, int scale)
+{
+	for (; *t; t++) {
+		int c = (unsigned char)*t;
+		if (c < FONT_FIRST || c > FONT_LAST) c = '?';
+		const unsigned char *g = font_glyphs[c - FONT_FIRST];
+		for (int r = 0; r < FONT_ROWS; r++)
+			for (int col = 0; col < g[0]; col++)
+				if (g[1 + r] & (0x80 >> col))
+					for (int dy = 0; dy < scale; dy++)
+						for (int dx = 0; dx < scale; dx++)
+							ask_pixel(s, x + col * scale + dx, y + r * scale + dy, true);
+		x += (g[0] + 1) * scale;
+	}
+}
+
+static const char *ask_lines[] = {
+	"Allow this Mac to open a Linux shell?",
+	"",
+	"A Mac program (Linux Terminal, or any other) asks for a",
+	"Linux shell. The shell can run Linux programs and use the",
+	"network as you, and write your ~/Mac folder.",
+	"",
+	"Return = allow (until the Mac quits)     Esc = deny",
+	"(This question comes from Linux, not from the Mac.)",
+};
+#define ASK_LINES (int)(sizeof ask_lines / sizeof ask_lines[0])
+
+struct ask_box { int x0, y0, x1, y1, scale; };
+
+static void ask_draw(ask_screen &s, const ask_box &b)
+{
+	for (int y = b.y0; y < b.y1; y++)
+		for (int x = b.x0; x < b.x1; x++) {
+			// a Mac alert's frame: black edge, white gap, thick black line
+			int e = std::min(std::min(x - b.x0, b.x1 - 1 - x), std::min(y - b.y0, b.y1 - 1 - y));
+			bool black = e == 0 || (e >= 3 * b.scale && e < 6 * b.scale);
+			ask_pixel(s, x, y, black);
+		}
+	int lh = (FONT_ROWS + 3) * b.scale, y = b.y0 + 14 * b.scale;
+	for (int i = 0; i < ASK_LINES; i++, y += lh)
+		ask_text(s, b.x0 + 16 * b.scale, y, ask_lines[i], b.scale);
+}
+
+// 1 = allow, -1 = deny, 0 = no answer (no screen or keyboard, timeout)
+static int ask_user(void)
+{
+	if (ask_fb < 0 || ask_in.empty()) { log_msg("Linux Terminal: no screen or keyboard to ask on"); return 0; }
+	struct fb_var_screeninfo var;
+	struct fb_fix_screeninfo fix;
+	if (ioctl(ask_fb, FBIOGET_VSCREENINFO, &var) < 0 || ioctl(ask_fb, FBIOGET_FSCREENINFO, &fix) < 0) return 0;
+	ask_screen s;
+	s.maplen = ((fix.smem_start & 4095) + fix.smem_len + 4095) & ~4095UL;
+	s.map = (uint8 *)mmap(NULL, s.maplen, PROT_READ | PROT_WRITE, MAP_SHARED, ask_fb, 0);
+	if (s.map == MAP_FAILED) { log_msg("Linux Terminal: cannot map the screen: %s", strerror(errno)); return 0; }
+	s.base = s.map + (fix.smem_start & 4095);
+	s.w = var.xres; s.h = var.yres; s.stride = fix.line_length;
+	s.bpp = var.bits_per_pixel;
+	if (s.bpp == 16 && var.green.length == 5) s.bpp = 15;
+	if (fix.visual == FB_VISUAL_PSEUDOCOLOR || fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR ||
+	    s.bpp <= 8) {
+		s.white = 0;					// Mac colour tables: 0 is white,
+		s.black = s.bpp >= 32 ? 255 : (1u << s.bpp) - 1;	// the last entry black
+	} else {
+		s.black = 0;
+		s.white = (((1u << var.red.length) - 1) << var.red.offset) | (((1u << var.green.length) - 1) << var.green.offset) |
+		          (((1u << var.blue.length) - 1) << var.blue.offset);
+	}
+	ask_box b;
+	b.scale = s.w >= 1024 ? 2 : 1;
+	int tw = 0;
+	for (int i = 0; i < ASK_LINES; i++) tw = std::max(tw, ask_text_width(ask_lines[i], b.scale));
+	int bw = tw + 32 * b.scale, bh = ASK_LINES * (FONT_ROWS + 3) * b.scale + 26 * b.scale;
+	if (bw > s.w) bw = s.w;
+	if (bh > s.h) bh = s.h;
+	b.x0 = (s.w - bw) / 2; b.y0 = (s.h - bh) / 3; b.x1 = b.x0 + bw; b.y1 = b.y0 + bh;
+
+	// the keyboard: macbox has let go of it (SandboxPtyOpen); if it has
+	// not, the grab fails and there is no answer
+	vector<int> held;
+	for (int t = 0; t < 20 && held.empty(); t++) {
+		for (size_t i = 0; i < ask_in.size(); i++)
+			if (ioctl(ask_in[i], EVIOCGRAB, 1) == 0) held.push_back(ask_in[i]);
+		if (held.empty()) usleep(100000);
+	}
+	if (held.empty()) {
+		log_msg("Linux Terminal: macbox did not let go of the keyboard; not asking (no shell)");
+		munmap(s.map, s.maplen);
+		return 0;
+	}
+	struct input_event ev[16];
+	for (size_t i = 0; i < held.size(); i++)		// keys typed before the question do not count
+		while (read(held[i], ev, sizeof ev) > 0) ;
+
+	// what is under the box, put back afterwards
+	int bx0 = (int)((long)b.x0 * (s.bpp == 15 ? 16 : s.bpp) / 8), bx1 = (int)(((long)b.x1 * (s.bpp == 15 ? 16 : s.bpp) + 7) / 8);
+	vector<uint8> under((size_t)(bx1 - bx0) * (b.y1 - b.y0));
+	for (int y = b.y0; y < b.y1; y++)
+		memcpy(&under[(size_t)(y - b.y0) * (bx1 - bx0)], s.base + (size_t)y * s.stride + bx0, bx1 - bx0);
+
+	log_msg("Linux Terminal: asking on the screen before the first shell (Return = allow, Esc = deny)");
+	int answer = 0, key = 0;
+	struct timespec t0, now;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	vector<struct pollfd> pf(held.size());
+	for (size_t i = 0; i < held.size(); i++) { pf[i].fd = held[i]; pf[i].events = POLLIN; }
+	for (int round = 0;; round++) {
+		if (round % 4 == 0)
+			ask_draw(s, b);		// again every second: Mac code may draw over it
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+		if (answer && (key == 0 || ms > 1000)) break;	// (the key released, or a second at most)
+		if (!answer && ms > 120000) { log_msg("Linux Terminal: no answer in 2 minutes; no shell"); break; }
+		if (poll(pf.data(), pf.size(), 250) <= 0) continue;
+		for (size_t i = 0; i < held.size(); i++) {
+			ssize_t n;
+			while ((n = read(held[i], ev, sizeof ev)) > 0)
+				for (int j = 0; j < (int)(n / (ssize_t)sizeof ev[0]); j++) {
+					if (ev[j].type != EV_KEY) continue;
+					int c = ev[j].code;
+					if (!answer && ev[j].value == 1) {
+						if (c == KEY_ENTER || c == KEY_KPENTER) { answer = 1; key = c; t0 = now; }
+						else if (c == KEY_ESC) { answer = -1; key = c; t0 = now; }
+					} else if (answer && c == key && ev[j].value == 0)
+						key = 0;
+				}
+		}
+	}
+	for (int y = b.y0; y < b.y1; y++)
+		memcpy(s.base + (size_t)y * s.stride + bx0, &under[(size_t)(y - b.y0) * (bx1 - bx0)], bx1 - bx0);
+	for (size_t i = 0; i < held.size(); i++) ioctl(held[i], EVIOCGRAB, 0);
+	munmap(s.map, s.maplen);
+	return answer;
+}
+
+// The shells' own view of /run (a mount namespace of the helper, made
+// while root): an empty read-only tmpfs with only this Mac's own Remote
+// Toolbox folder bound in. Landlock (ABI 7) does not cover connect() to a
+// pathname socket, so without this a shell (which Mac code can drive)
+// could talk to another Mac's Remote Toolbox (its clipboard, dialogs:
+// red-team E2) or to the desktop's socket (/run/desk).
+static bool helper_private_run(void)
+{
+	string sock = RtbSocketPath();
+	string own = sock.substr(0, sock.rfind('/') == string::npos ? 0 : sock.rfind('/'));
+	if (own.compare(0, 5, "/run/") != 0) own = "";	// (MACBOX_TOOLBOX elsewhere: not reachable)
+	if (unshare(CLONE_NEWNS) < 0) { log_msg("terminal helper: mount namespace: %s", strerror(errno)); return false; }
+	// (opened in the new namespace: a bind mount's source must be in it)
+	int ofd = own.empty() ? -1 : open_nolinks(own.c_str(), O_PATH | O_DIRECTORY);
+	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
+	    mount("run", "/run", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=16k,mode=755") < 0) {
+		log_msg("terminal helper: a private /run: %s", strerror(errno));
+		return false;
+	}
+	if (ofd >= 0) {
+		for (size_t at = 5; at <= own.size(); at++)
+			if (at == own.size() || own[at] == '/') mkdir(own.substr(0, at).c_str(), 0755);
+		char src[48];
+		snprintf(src, sizeof src, "/proc/self/fd/%d", ofd);
+		if (mount(src, own.c_str(), NULL, MS_BIND, NULL) < 0)
+			log_msg("terminal helper: binding %s: %s (no Remote Toolbox in the shells)", own.c_str(), strerror(errno));
+		else
+			shell_toolbox = sock;
+		close(ofd);
+	}
+	if (mount("run", "/run", "tmpfs", MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=16k,mode=755") < 0) {
+		log_msg("terminal helper: /run read-only: %s", strerror(errno));
+		return false;
+	}
+	return true;
+}
+
 static void __attribute__((noreturn)) helper_main(int req, int evt)
 {
 	// The shells' world: the user, no way back, own Landlock domain,
-	// smaller limits, a denylist filter. Inherited across exec.
+	// smaller limits, a denylist filter. Inherited across exec. First,
+	// while root: the screen and keyboards for the confirmation, and a
+	// /run without other Macs' sockets.
+	in_helper = true;
+	if (shared_fd_for_rtb >= 0) { close(shared_fd_for_rtb); shared_fd_for_rtb = -1; }
+	if (confirm_wanted) ask_open_devices();
+	if (geteuid() == 0 && !helper_private_run()) {
+		log_msg("terminal helper: the Linux Terminal is off");
+		_exit(1);
+	}
 	if (!become_user()) { log_msg("terminal helper: cannot become the user: %s", strerror(errno)); _exit(1); }
 	if (want_landlock) landlock_shells();
 	if (want_rlimits) {
@@ -1123,6 +1480,20 @@ static void __attribute__((noreturn)) helper_main(int req, int evt)
 		}
 		if (n != sizeof m) continue;
 		if (m.type == REQ_OPEN) {
+			if (confirm_wanted && ask_state == 0) {
+				int a = ask_user();
+				if (a > 0) log_msg("Linux Terminal: allowed by the user (no more questions until the Mac quits)");
+				else if (a < 0) log_msg("Linux Terminal: denied by the user; no shells until the Mac quits");
+				if (a != 0) { ask_state = a; ask_close_devices(); }
+			}
+			if (confirm_wanted && ask_state != 1) {
+				pty_msg r;
+				memset(&r, 0, sizeof r);
+				r.type = REQ_OPEN;
+				r.result = ask_state < 0 ? -EACCES : -ETIMEDOUT;
+				send_with_fd(req, r, -1);
+				continue;
+			}
 			pid_t pid = 0;
 			char slave[32] = "";
 			int fd = PtySpawnShell(m.a, m.b, &pid, slave, sizeof slave);
@@ -1157,13 +1528,24 @@ int SandboxPtyOpen(int rows, int cols, pid_t *pid, char *slave, size_t slave_len
 	m.type = REQ_OPEN; m.a = rows; m.b = cols;
 	pthread_mutex_lock(&pty_lock);
 	int fd = -1;
-	if (send_with_fd(pty_req, m, -1) && recv_with_fd(pty_req, r, &fd) == sizeof r && r.result > 0 && fd >= 0) {
+	// The first shell: the helper asks on the screen and needs the keyboard
+	// that macbox holds exclusively (the Mac waits meanwhile)
+	bool ask = confirm_wanted && !pty_confirmed;
+	if (ask) VideoInputGrab(false);
+	bool got = send_with_fd(pty_req, m, -1) && recv_with_fd(pty_req, r, &fd) == sizeof r;
+	if (ask) VideoInputGrab(true);
+	if (got && r.result > 0 && fd >= 0) {
 		*pid = r.result;
 		strncpy(slave, r.slave, slave_len);
 		slave[slave_len - 1] = 0;
+		pty_confirmed = true;
 	} else {
 		if (fd >= 0) close(fd);
 		fd = -1;
+		if (got && r.result == -EACCES) {
+			terminal_on = false;	// the user said no: .LinuxPTY stays closed until the Mac quits
+			fprintf(stderr, "macbox: .LinuxPTY: the user denied Linux shells for this session\n");
+		}
 	}
 	pthread_mutex_unlock(&pty_lock);
 	return fd;
@@ -1379,6 +1761,7 @@ void MacboxSandboxInit(int argc, char **argv)
 	parse_limits(getenv("MACBOX_SANDBOX_LIMITS"));
 	debug = getenv("MACBOX_SANDBOX_DEBUG") != NULL;
 	if (PrefsFindBool("nolinuxterminal")) terminal_on = false;
+	confirm_wanted = PrefsFindBool("linuxterminalconfirm");
 	if (const char *n = PrefsFindString("instance")) {
 		instance = "";
 		for (const char *p = n; *p && instance.size() < 32; p++)
@@ -1450,6 +1833,22 @@ void MacboxSandboxInit(int argc, char **argv)
 				fflush(stdout);
 				exit(3);
 			}
+		}
+	}
+
+	// The share for the Remote Toolbox's checks of Standard File paths
+	// (rtb_macbox.cpp: no symbolic links under the share)
+	if (share_fd >= 0) shared_fd_for_rtb = fcntl(share_fd, F_DUPFD_CLOEXEC, 0);
+
+	// The confirmation before the first shell needs the screen and keyboard
+	// (not there: "fbdevicefile none", or a window of the native desktop)
+	if (terminal_on && confirm_wanted) {
+		const char *fb = PrefsFindString("fbdevicefile");
+		const char *desk = getenv("MACBOX_DESKTOP");
+		if ((fb && strcmp(fb, "none") == 0) || (desk && *desk)) {
+			log_msg("Linux Terminal off: macbox cannot ask before the first shell without its own screen "
+			        "(\"linuxterminalconfirm false\" in the prefs turns the question off; docs/sandbox.md)");
+			terminal_on = false;
 		}
 	}
 

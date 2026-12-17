@@ -238,6 +238,15 @@ static void open_input_devices(void)
 	closedir(d);
 }
 
+// The Linux Terminal's confirmation (sandbox_macbox.cpp): macbox lets go
+// of its exclusive hold on the input devices while the sandbox's helper
+// process asks the user, and takes it back afterwards
+void VideoInputGrab(bool on)
+{
+	for (size_t i = 0; i < input_fds.size(); i++)
+		ioctl(input_fds[i], EVIOCGRAB, on ? 1 : 0);
+}
+
 static void *input_func(void *arg)
 {
 	sigset_t set;

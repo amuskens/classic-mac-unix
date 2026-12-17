@@ -32,5 +32,13 @@ void SandboxPtySetExitHandler(void (*fn)(pid_t pid, int status));
 // The shell's environment and folder (HOME, USER, cwd): the Mac's user and
 // share, never root's
 void SandboxShellEnv(const char **home, const char **user);
+// MACBOX_TOOLBOX for the shells: this Mac's own Remote Toolbox socket ("" =
+// none), and MACBOX_INSTANCE: this Mac's instance name
+const char *SandboxShellToolbox(void);
+const char *SandboxInstance(void);
+
+// The share (extfs) folder as checked while root (O_RDONLY|O_DIRECTORY), or
+// -1: the Remote Toolbox resolves Standard File paths from it
+int SandboxShareFd(void);
 
 #endif

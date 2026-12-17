@@ -1,8 +1,13 @@
 # A second Mac next to the console one, without a screen (docs/sandbox.md).
-#   doas macbox-run second        start (log: /var/log/macbox-second.log)
-#   doas macbox-run --stop second
+#   doas /usr/sbin/macbox-run second          start (log: /var/log/macbox-second.log)
+#   doas /usr/sbin/macbox-run --stop second
+# (the full path: doas matches the command as typed)
 # macbox reads this file as root: keep it root-owned, and name only devices
-# and files in folders users cannot write.
+# and files in folders users cannot write. "#@user" is required: the user
+# this Mac runs as (and the only one besides root who may start it).
+# No Linux Terminal (macbox-run's default): Mac code could open a shell
+# itself. To have one, add "nolinuxterminal false" and, as this Mac has no
+# screen to ask on, "linuxterminalconfirm false" (docs/sandbox.md).
 #@user mac
 instance second
 rom /etc/macbox/ROM

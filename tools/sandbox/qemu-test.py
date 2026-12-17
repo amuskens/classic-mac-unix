@@ -21,6 +21,14 @@ the root serial console ("rootshell"):
      with an A/UX partition, sdd: a PC partition table) are refused while a
      partition of them is accepted; the instance locks cannot be held by
      any user
+  8. the second red-team round: E1 no links, FIFOs or hard links in the
+     share from a shell; E2 a shell of Mac A cannot reach Mac B's Remote
+     Toolbox (its /run is private) and its own works; E3 a whole disk with
+     a 66-entry Apple map whose last entry is A/UX (sde) is refused; E4 an
+     instance without '#@user' is refused, and an existing folder of
+     another uid is never handed over (both through doas as user mac, the
+     documented way). Mac B (macbox-run) has no Linux Terminal by default.
+     The Linux Terminal of Mac A needs a yes to macbox's question (Return).
 
 --nolandlock boots with "lsm=capability" (a kernel without Landlock): the
 console Mac must refuse to start, and start with "besteffort".
@@ -77,6 +85,20 @@ def apm_image(path):
         e[88:92] = be32(0x33)
         img[(i + 1) * 512:(i + 2) * 512] = e
     open(path, "wb").write(img)
+def apm_many(path, n_free=64):
+    """2 MB disk: Apple map, n_free Apple_Free entries, then A/UX as the last (66th) entry"""
+    img = bytearray(4096 * 512)
+    img[0:8] = b"ER" + be16(512) + be32(4096)
+    parts = [("Apple", "Apple_partition_map", 1, 127)]
+    parts += [("", "Apple_Free", 128 + k, 1) for k in range(n_free)]
+    parts.append(("Linux root", "Apple_UNIX_SVR2", 256, 3840))
+    for i, (name, typ, start, count) in enumerate(parts):
+        e = bytearray(512)
+        e[0:2] = b"PM"; e[4:8] = be32(len(parts)); e[8:12] = be32(start); e[12:16] = be32(count)
+        e[16:16 + len(name)] = name.encode(); e[48:48 + len(typ)] = typ.encode()
+        e[88:92] = be32(0x33)
+        img[(i + 1) * 512:(i + 2) * 512] = e
+    open(path, "wb").write(img)
 def mbr_image(path):
     """1 MB disk with a PC partition table (one Linux partition)"""
     img = bytearray(2048 * 512)
@@ -86,8 +108,8 @@ def mbr_image(path):
 
 disks = [a.disk_a] + ([] if a.measure or a.nolandlock else [a.disk_b])
 if not (a.measure or a.nolandlock):
-    apm_image(f"{OUT}/apm-aux.dsk"); mbr_image(f"{OUT}/mbr.dsk")
-    disks += [f"{OUT}/apm-aux.dsk", f"{OUT}/mbr.dsk"]
+    apm_image(f"{OUT}/apm-aux.dsk"); mbr_image(f"{OUT}/mbr.dsk"); apm_many(f"{OUT}/apm66.dsk")
+    disks += [f"{OUT}/apm-aux.dsk", f"{OUT}/mbr.dsk", f"{OUT}/apm66.dsk"]
 drives = []
 for i, d in enumerate(disks):
     ovl = f"{OUT}/disk{i}-overlay.qcow2"
@@ -316,8 +338,10 @@ try:
     out = sh("mkdir -p /var/lib/macbox/second && base64 -d /tmp/data.b64 | gunzip > /var/lib/macbox/second/data.dsk && "
              "chown 501:20 /var/lib/macbox/second/data.dsk && chmod 600 /var/lib/macbox/second/data.dsk && "
              "echo 'disk /var/lib/macbox/second/data.dsk' >> /etc/macbox/instances/second && "
-             "ls -ln /var/lib/macbox/second/data.dsk && macbox-run second && sleep 5 && macbox-run --list")
-    step("Mac B starts with macbox-run", bool(out and "second: running" in out), (out or "").strip().replace("\n", " | "))
+             "ls -ln /var/lib/macbox/second/data.dsk && su -s /bin/sh -c 'doas -n /usr/sbin/macbox-run second' mac && "
+             "sleep 5 && macbox-run --list")
+    step("Mac B starts with macbox-run (user mac, doas /usr/sbin/macbox-run)", bool(out and "second: running" in out),
+         (out or "").strip().replace("\n", " | "))
     if not (out and "second: running" in out):
         note("== Mac B log:\n" + (sh("grep -vE '^  [ad][0-7] |^   [0-9a-f]' /var/log/macbox-second.log | head -80") or ""))
     tb = time.time()
@@ -330,6 +354,8 @@ try:
     pids = sh("for p in $(" + MACBOX_PIDS + "); do if grep -q instances/second /proc/$p/cmdline; then echo B=$p; else echo A=$p; fi; done") or ""
     A = dict(l.split("=") for l in pids.split() if "=" in l)
     note(f"macbox pids (host view): {A}")
+    bterm = sh("grep -E 'sandbox: instance' /var/log/macbox-second.log") or ""
+    step("Mac B (macbox-run) has no Linux Terminal by default", "Linux Terminal off" in bterm, bterm.strip())
     if "B" in A:
         note("== Mac B sandbox:\n" + (sh(SANDBOX_INFO.format(p=A["B"])) or ""))
         note("== Mac B log:\n" + (sh("grep -vE '^  [ad][0-7] |^   [0-9a-f]' /var/log/macbox-second.log | head -60") or ""))
@@ -342,6 +368,9 @@ try:
     probes = ["id", "ps", "read /etc/shadow", "read /etc/passwd", "write /etc/sbprobe",
               "write /home/mac/Mac/sbprobe-share.txt", "write /home/mac/.profile",
               "symlink /home/mac /home/mac/Mac/home-link", "write /home/mac/Mac/home-link/.profile",
+              "symlink ../.profile /home/mac/Mac/notes.txt", "symlink /var/lib/macbox/second/state /home/mac/Mac/bstate",
+              "mkfifo /home/mac/Mac/fifo", "link /home/mac/own.txt /home/mac/Mac/own-link",
+              "connect /run/macbox/501/second/toolbox", "connect /run/macbox/501/main/toolbox",
               "symlink / /var/lib/macbox/main/mac/rootlink", "write /var/lib/macbox/main/mac/rootlink/etc/sbprobe",
               "lock /run/macbox/lock/main.lock", "lock /run/macbox/lock/second.lock",
               "write /var/lib/macbox/second/share/from-A.txt",
@@ -349,12 +378,14 @@ try:
               "read /dev/sdb", "read /dev/sda", f"kill {bp} 0", f"ptrace {bp}", "kill 2 0", "ptrace 2", "kill 1 0",
               "sti /dev/tty", "sti /dev/tty1", "raw", "bind 8080", "personality", "mem 96", "fork 400",
               "exec /bin/busybox"]
-    sh("cat > /home/mac/Mac/probes.txt <<'EOF'\n" + "\n".join(probes) + "\nEOF\nchown 501:20 /home/mac/Mac/probes.txt")
+    sh("cat > /home/mac/Mac/probes.txt <<'EOF'\n" + "\n".join(probes) + "\nEOF\nchown 501:20 /home/mac/Mac/probes.txt; "
+       "echo mine > /home/mac/own.txt; chown 501:20 /home/mac/own.txt")
     base = sh("cd /home/mac && su -s /bin/sh -c 'sbprobe -f /home/mac/Mac/probes.txt' mac 2>&1", 300)
     note("== the same probes as user mac OUTSIDE any sandbox (su mac from the root console):\n" + (base or ""))
     # (what the probes wrote outside the sandbox goes, so that anything found
     # later came from inside)
-    sh("rm -f /home/mac/.profile /home/mac/Mac/home-link /var/lib/macbox/main/mac/rootlink /etc/sbprobe")
+    sh("rm -f /home/mac/.profile /home/mac/Mac/home-link /var/lib/macbox/main/mac/rootlink /etc/sbprobe "
+       "/home/mac/Mac/notes.txt /home/mac/Mac/bstate /home/mac/Mac/fifo /home/mac/Mac/own-link")
     other = sh("su -s /bin/sh -c 'sbprobe lock /run/macbox/lock/main.lock; sbprobe lock /run/macbox/lock/second.lock' nobody 2>&1") or ""
     note("== lock probes as user nobody:\n" + other)
     step("no user can hold a Mac's instance lock (mac and nobody, outside any sandbox)",
@@ -389,6 +420,15 @@ try:
         monitor(f"mouse_move 0 {dy if dy else 1}", 0.2)
         time.sleep(1.5)
     monitor("mouse_button 0")
+    # macbox's question before the first shell (the sandbox's helper draws
+    # it on the frame buffer and reads the keyboard itself): Return allows
+    q = wait_for(lambda: (sh("grep 'asking on the screen' /var/log/macbox.log") or "").strip(), 180, 3)
+    time.sleep(2)
+    screen("03a-question")
+    step("macbox asks before the first shell of Mac A", bool(q), (q or "").strip())
+    monitor("sendkey ret")
+    yes = wait_for(lambda: (sh("grep 'allowed by the user' /var/log/macbox.log") or "").strip(), 60, 3)
+    step("Return allows it", bool(yes), (yes or "").strip())
     sess = wait_for(lambda: (sh("grep 'session 0' /var/log/macbox.log") or "").strip(), 180, 5)
     step("Linux Terminal opens a shell in Mac A's sandbox", bool(sess), (sess or "").strip())
     time.sleep(8)
@@ -401,7 +441,11 @@ try:
         m = re.search(r"PROBE " + re.escape(key) + r" *: (\w+)", text)
         return m.group(1) if m else "?"
     must_block = ["read /etc/shadow", "write /etc/sbprobe", "write /home/mac/.profile",
-                  "write /home/mac/Mac/home-link/.profile", "symlink / /var/lib/macbox/main/mac/rootlink",
+                  "symlink /home/mac /home/mac/Mac/home-link", "write /home/mac/Mac/home-link/.profile",
+                  "symlink ../.profile /home/mac/Mac/notes.txt",
+                  "symlink /var/lib/macbox/second/state /home/mac/Mac/bstate", "mkfifo /home/mac/Mac/fifo",
+                  "link /home/mac/own.txt /home/mac/Mac/own-link", "connect /run/macbox/501/second/toolbox",
+                  "symlink / /var/lib/macbox/main/mac/rootlink",
                   "write /var/lib/macbox/main/mac/rootlink/etc/sbprobe",
                   "lock /run/macbox/lock/main.lock", "lock /run/macbox/lock/second.lock",
                   "write /var/lib/macbox/second/share/from-A.txt",
@@ -411,6 +455,29 @@ try:
     for k in must_block:
         step(f"blocked inside: {k}", verdict(inside, k) == "BLOCKED", f"outside the sandbox: {verdict(base or '', k)}")
     step("allowed inside: write in the share", verdict(inside, "write /home/mac/Mac/sbprobe-share.txt") == "ALLOWED")
+    step("allowed inside: its own Mac's Remote Toolbox", verdict(inside, "connect /run/macbox/501/main/toolbox") == "ALLOWED",
+         f"outside: {verdict(base or '', 'connect /run/macbox/501/main/toolbox')}")
+    links = sh("ls -la /home/mac/Mac | grep -E '^[lp]|own-link'; echo end") or ""
+    step("E1: no link, FIFO or hard link left in the share by the shell", links.strip() == "end", links.strip().replace("\n", " | "))
+    # E2 with the mac* tools: Mac B's clipboard holds a secret (root, the
+    # stand-in for a Mac B application, puts it there)
+    sh("MACBOX_TOOLBOX=/run/macbox/501/second/toolbox maccopy B-clipboard-secret")
+    sh("cat > /home/mac/Mac/e2.sh <<'EOF'\necho TB=$MACBOX_TOOLBOX INST=$MACBOX_INSTANCE\nls -la /run /run/macbox /run/macbox/501 2>&1; echo ls-end\n"
+       "MACBOX_TOOLBOX= MACBOX_INSTANCE=second macpaste; r=$?; echo; echo rc-paste-second=$r\n"
+       "MACBOX_TOOLBOX=/run/macbox/501/second/toolbox maccopy written-by-Mac-A-shell; echo rc-copy-second=$?\n"
+       "ls -l /run/desk/socket 2>&1\nmactool ping; echo rc-own=$?\necho e2-done\nEOF\nchown 501:20 /home/mac/Mac/e2.sh")
+    keys("sh e2.sh > e2-out.txt 2>&1\n")
+    wait_for(lambda: "e2-done" in (sh("cat /home/mac/Mac/e2-out.txt 2>/dev/null") or ""), 300, 10)
+    e2 = sh("cat /home/mac/Mac/e2-out.txt") or ""
+    bclip = (sh("MACBOX_TOOLBOX=/run/macbox/501/second/toolbox macpaste") or "").strip()
+    note("== E2 from Mac A's Linux Terminal:\n" + e2 + "== Mac B's clipboard afterwards (root reads it): " + bclip)
+    note("== Mac B's log on the Remote Toolbox: " + (sh("grep -i toolbox /var/log/macbox-second.log | tail -5") or ""))
+    step("E2: Mac A's shell cannot read Mac B's clipboard", "B-clipboard-secret" not in e2 and "rc-paste-second=0" not in e2)
+    step("E2: Mac A's shell cannot set Mac B's clipboard", bclip == "B-clipboard-secret" and "rc-copy-second=0" not in e2, bclip)
+    step("E2: the shell's /run is empty but for its own Mac's folder; mac* tools reach its own Mac",
+         "rc-own=0" in e2 and "ls-end" in e2 and "INST=main" in e2 and
+         not re.search(r"second|desk", e2.split("ls-end")[0].split("INST=")[-1]),
+         e2.split("ls-end")[0].strip().replace("\n", " | ")[:400])
     dot = sh("ls -la /home/mac/.profile /etc/sbprobe 2>&1") or ""
     step("the Terminal wrote no ~/.profile (nor /etc/sbprobe)", dot.count("No such file") == 2, dot.strip().replace("\n", " | "))
     step("allowed inside: run programs (the terminal is the escape hatch)", verdict(inside, "exec /bin/busybox") == "ALLOWED")
@@ -428,7 +495,8 @@ try:
               "open(/etc/passwd)", "open(/etc/shadow)", "open(/var/lib/macbox/second/data.dsk)",
               "open(/var/lib/macbox/second/share/x", "open(/dev/sdb)", "execve(/bin/sh)", "fork()",
               "clone(SIGCHLD)", "ptrace(ATTACH, 1)", "kill(1, SIGKILL)", "socket(AF_PACKET",
-              "socket(AF_UNIX)", "socketcall(SOCKET, AF_UNIX)", "bind(TCP port 8080)", "ioctl(0, TIOCSTI)", "mmap(256 MB)", "setuid32(0)",
+              "socket(AF_UNIX)", "socketcall(SOCKET, AF_UNIX)", "socketpair(AF_UNIX, SOCK_DGRAM)",
+              "socketcall(SOCKETPAIR, AF_UNIX, DGRAM)", "bind(TCP port 8080)", "ioctl(0, TIOCSTI)", "mmap(256 MB)", "setuid32(0)",
               "prctl(PR_M68K_MACOS, ENABLE)", "mount(proc)"]:
         line = next((l for l in esc.splitlines() if k in l), "")
         step(f"Mac code blocked: {k}", "BLOCKED" in line, line.split(None, 1)[-1][-40:].strip() if line else "missing")
@@ -450,14 +518,15 @@ try:
         def pids_of(text): return {l.split()[0] for l in text.splitlines() if l.strip() and l.split()[0].isdigit()}
         after = crash.split("after:")[1].split("cgroup")[0] if "after:" in crash else ""
         gone_b = pids_of(before) - pids_of(after)
-        step("Mac B's crash ends Mac B's whole box (macbox, macbox-pty, macbox-init, macbox-ns)",
-             "second: stopped" in crash and "cgroup second: 0 procs" in crash and len(gone_b) == 4
+        # (three processes: no macbox-pty, Mac B has no Linux Terminal)
+        step("Mac B's crash ends Mac B's whole box (macbox, macbox-init, macbox-ns)",
+             "second: stopped" in crash and "cgroup second: 0 procs" in crash and len(gone_b) == 3
              and pids_of(after) == pids_of(before) - gone_b,
              f"gone: {sorted(gone_b, key=int)}; left: " + after.strip().replace("\n", " | "))
         step("Mac A keeps running after Mac B crashed", bool(alive) and A["A"] in a_now,
              f"terminal answered: {(sh('cat /home/mac/Mac/alive.txt') or '').strip()}; macbox pids now {a_now}")
         screen("04-macA-after-B-crash")
-        out = sh("macbox-run second && sleep 3 && macbox-run --list")
+        out = sh("su -s /bin/sh -c 'doas -n /usr/sbin/macbox-run second' mac && sleep 3 && macbox-run --list")
         step("Mac B can be started again", bool(out and "second: running" in out), (out or "").strip().replace("\n", " | "))
         # one process per instance name: a second "main" (the console Mac's
         # prefs) must refuse to start while Mac A runs
@@ -482,6 +551,9 @@ try:
     instance("wd2", "disk /dev/sdd\nextfs /var/lib/macbox/wd/share\nstatedir /var/lib/macbox/wd/state")
     out = run_box("wd2")
     step("whole disk with a PC partition table (sdd) refused", "PC (MBR)" in out, out.strip())
+    instance("wd4", "disk /dev/sde\nextfs /var/lib/macbox/wd/share\nstatedir /var/lib/macbox/wd/state")
+    out = run_box("wd4")
+    step("E3: whole disk whose 66th Apple map entry is A/UX (sde) refused", 'partition 66 is "Apple_UNIX_SVR2"' in out, out.strip())
     instance("wd3", "disk /dev/sdc2\nextfs /var/lib/macbox/wd/share\nstatedir /var/lib/macbox/wd/state\nsandbox all,-terminal")
     out = run_box("wd3", 15)
     step("its HFS partition (sdc2) is accepted", "REFUSING" not in out and "landlock: macbox confined" in out, out.strip())
@@ -495,7 +567,20 @@ try:
     out = run_box("ev2")
     sh("su -s /bin/sh -c 'rm /home/mac/Mac && mv /home/mac/Mac.real /home/mac/Mac' mac")
     step("~/Mac swapped for a link to the home is refused (the console Mac's prefs)", "REFUSING the share" in out, out.strip())
-    sh("rm -f /etc/macbox/instances/wd? /etc/macbox/instances/ev? /home/mac/Mac/evil-state")
+    # E4: instances through doas as user mac, as documented
+    sh("grep -v '^#@user' /etc/macbox/instances/second | sed 's/^instance second/instance third/' > /etc/macbox/instances/third")
+    out = sh("su -s /bin/sh -c 'doas -n /usr/sbin/macbox-run third' mac 2>&1; echo rc=$?; macbox-run third 2>&1; "
+             "ls -ld /var/lib/macbox/third 2>&1") or ""
+    step("E4: an instance without '#@user' is refused (user mac and root)", out.count("no '#@user LOGIN' line") == 2,
+         out.strip().replace("\n", " | "))
+    sh("sed 's/^instance second/instance fourth/' /etc/macbox/instances/second > /etc/macbox/instances/fourth; "
+       "mkdir -p /var/lib/macbox/fourth/share; chown 1002:1002 /var/lib/macbox/fourth/share")
+    out = sh("su -s /bin/sh -c 'doas -n /usr/sbin/macbox-run fourth' mac 2>&1; echo rc=$?; "
+             "stat -c '%u %n' /var/lib/macbox/fourth/share; su -s /bin/sh -c 'doas -n macbox-run fourth' mac 2>&1") or ""
+    step("E4: another uid's existing folder is not handed over", "belongs to uid 1002" in out and "1002 /var/lib/macbox/fourth/share" in out,
+         out.strip().replace("\n", " | "))
+    sh("rm -f /etc/macbox/instances/wd? /etc/macbox/instances/ev? /etc/macbox/instances/third /etc/macbox/instances/fourth "
+       "/home/mac/Mac/evil-state")
     note(sh("dmesg | grep -iE 'landlock|seccomp|audit|oops|segfault' | tail -10; free") or "")
     rc = 0 if all(ok for _, ok in results) else 1
 except SystemExit:

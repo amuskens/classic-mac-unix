@@ -306,8 +306,12 @@ int PtySpawnShell(int rows, int cols, pid_t *pid_out, char *slave, size_t slave_
 	posix_spawnattr_setsigdefault(&attr, &all);
 	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
 
-	char e_home[300], e_user[64], e_logname[72];
+	char e_home[300], e_user[64], e_logname[72], e_tb[160], e_inst[64];
 	snprintf(e_home, sizeof e_home, "HOME=%s", home);
+	// mac* tools (Remote Toolbox) in the shell talk to this Mac, the only
+	// one whose socket the shells can reach (docs/remote-toolbox.md)
+	snprintf(e_tb, sizeof e_tb, "MACBOX_TOOLBOX=%s", *SandboxShellToolbox() ? SandboxShellToolbox() : "off");
+	snprintf(e_inst, sizeof e_inst, "MACBOX_INSTANCE=%s", SandboxInstance());
 	snprintf(e_user, sizeof e_user, "USER=%s", user);
 	snprintf(e_logname, sizeof e_logname, "LOGNAME=%s", user);
 	char *argv[] = { (char *)"-sh", NULL };
@@ -319,6 +323,8 @@ int PtySpawnShell(int rows, int cols, pid_t *pid_out, char *slave, size_t slave_
 		e_logname,
 		(char *)(getuid() == 0 ? "PATH=/sbin:/usr/sbin:/bin:/usr/bin" : "PATH=/bin:/usr/bin:/sbin:/usr/sbin"),
 		(char *)"PS1=\\u@\\h:\\w\\$ ",
+		e_tb,
+		e_inst,
 		NULL
 	};
 	pid_t pid;
@@ -353,7 +359,8 @@ static void helper_exit(pid_t pid, int status)
 static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t *pid_out)
 {
 	if (!SandboxTerminalAllowed()) {
-		fprintf(stderr, "macbox: .LinuxPTY: the Linux Terminal is turned off for this Mac (nolinuxterminal)\n");
+		fprintf(stderr, "macbox: .LinuxPTY: the Linux Terminal is turned off for this Mac "
+		        "(nolinuxterminal, no screen to ask on, or denied at the question)\n");
 		return -23;	// openErr
 	}
 	pthread_mutex_lock(&sess_lock);
