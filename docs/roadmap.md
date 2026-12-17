@@ -24,7 +24,7 @@ has run on real hardware yet.
 | Native System 7-style Linux desktop (prototype; a Mac in a window) | on main | [desktop.md](desktop.md) |
 | NuBus cards: `nubus-report`, a no-palette warning, a real-hardware runbook | on main | [cards.md](cards.md), [cards-runbook.md](cards-runbook.md) |
 | NuBus card passthrough to one Mac (prototype: a passed-through video card is found and driven by Mac OS) | on main | [nubus-passthrough.md](nubus-passthrough.md) |
-| Sandbox for each Mac (Landlock, seccomp, namespaces, limits) and several Macs at once (`macbox-run NAME`) | branch `worktree-wf_03598e7c-8fe-1`: third red-team review says merge with follow-ups; 4 majors to fix first (Remote Toolbox path forgery by Mac code, `/run` is world-writable 1777, Mac code can recolour the shell question via the palette, snapshot folder shared between a user's Macs) | [sandbox.md](sandbox.md) once merged |
+| Sandbox for each Mac (Landlock, seccomp, namespaces, limits) and several Macs at once (`macbox-run NAME`) | on main, with 4 open follow-ups from the third red-team review (Remote Toolbox path forgery by Mac code, `/run` is world-writable 1777, Mac code can recolour the shell question via the palette, snapshot folder shared between a user's Macs) | [sandbox.md](sandbox.md) |
 
 Known problems are listed in [known-issues.md](known-issues.md).
 
@@ -45,8 +45,7 @@ password. macbox starts as root only long enough to open its devices and map
 low memory, then runs as the user ([accounts.md](accounts.md)).
 
 The Mac's "Unix" volume is a dedicated shared folder (`~/Mac`), not the home
-folder and not `/` (this arrives with the sandbox merge; main still shares
-the home folder). Showing the whole home folder let Mac code rewrite the
+folder and not `/` (on main since the sandbox merge). Showing the whole home folder let Mac code rewrite the
 user's shell startup files, which then ran outside the sandbox.
 
 ### Shut Down and Restart
@@ -95,7 +94,7 @@ The pieces exist but are not joined up:
 
 | piece | status |
 |---|---|
-| Several Macs at once, each its own Linux process with its own disk, memory, sandbox and supervisor (`macbox-run NAME`) | sandbox branch, merging next |
+| Several Macs at once, each its own Linux process with its own disk, memory, sandbox and supervisor (`macbox-run NAME`) | on main |
 | Instant start from a snapshot, with unchanged memory shared between clones | on main ([snapshots.md](snapshots.md)) |
 | A Mac in a window of the native desktop | on main, one Mac window ([desktop.md](desktop.md)) |
 | Clipboard and files between Linux and each Mac | on main ([remote-toolbox.md](remote-toolbox.md), shared folder) |
