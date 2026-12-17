@@ -93,6 +93,16 @@ Still to build:
   switcher across them, a shared way to open each other's documents (two Macs
   cannot open the same Mac disk read-write; files go through the shared
   folder).
+- **Stripped app Macs:** today every macbox boots a complete System 7.5.3
+  with the Finder. An app Mac would instead boot straight into its app (the
+  boot blocks name the startup application; write it from Linux), from a
+  minimal per-app System Folder (only the extensions that app needs). It
+  reads the frozen base System disk through its own copy-on-write delta, and
+  is cloned from a snapshot taken just after the app launched. Unchanged
+  memory pages are shared between clones, so each app Mac mainly costs the
+  memory its app changes. One ordinary Mac with the Finder stays for browsing
+  files and installing software; an "open document" from it must start the
+  right app Mac.
 - **Limits:** on a 68030 the CPU is shared, so two busy Macs each run at about
   half speed; each Mac has its own System 7 and memory partition.
 
