@@ -1,0 +1,1053 @@
+/*
+ * Linux Toolbox - the Mac half of the Remote Toolbox (docs/remote-toolbox.md).
+ * Retro68, 68k, classic Toolbox, System 7.
+ *
+ * Runs in the background (Startup Items). It polls macbox's .LinuxToolbox
+ * driver from its event loop; when a Linux program asks for an alert, a
+ * text prompt, a simple dialog or a Standard File dialog, it comes to the
+ * front, shows it with the real Dialog Manager / Standard File, sends the
+ * answer back through the driver and gives the front back to whoever had
+ * it. While a dialog is up it keeps polling for a cancel (the Linux
+ * program went away) and for its timeout.
+ *
+ * It only ever answers requests: the driver gives it nothing it could use
+ * to start Linux programs or touch Linux files. The frame format is in
+ * macbox/rtb_proto.h; macbox has already converted every string to
+ * MacRoman with CR line ends and checked the field sizes, but this code
+ * still parses defensively.
+ *
+ * Event-loop, Apple-event and SIZE patterns follow tools/terminal/main.c
+ * (and through it the retro-writer classic apps).
+ */
+#include <Quickdraw.h>
+#include <Windows.h>
+#include <Menus.h>
+#include <Fonts.h>
+#include <Dialogs.h>
+#include <Events.h>
+#include <AppleEvents.h>
+#include <Gestalt.h>
+#include <OSUtils.h>
+#include <Memory.h>
+#include <Resources.h>
+#include <ToolUtils.h>
+#include <TextUtils.h>
+#include <TextEdit.h>
+#include <Devices.h>
+#include <Files.h>
+#include <StandardFile.h>
+#include <Processes.h>
+#include <SegLoad.h>
+#include <LowMem.h>
+#include <string.h>
+#include <stdio.h>
+
+#include "../../macbox/rtb_proto.h"
+
+#ifndef suspendResumeMessage
+#define suspendResumeMessage 0x01
+#endif
+#ifndef resumeFlag
+#define resumeFlag 1
+#endif
+
+/* GetFrontProcess is missing from the Multiversal interfaces */
+pascal OSErr RtbGetFrontProcess(ProcessSerialNumber *psn) M68K_INLINE(0x70FF, 0x2F00, 0x3F3C, 0x0039, 0xA88F);
+
+enum { mApple = 128, mFile };
+enum { kFrameMax = RTB_HDR + RTB_MAX_UI_PAYLOAD };
+enum { kAbortTimeout = 1000, kAbortCancel = 1001 };	/* fake item numbers */
+enum { kExtFSID = 0x6261 };	/* 'ba': Basilisk's ExtFS (the "Unix" volume) */
+
+static short gRefNum;
+static Boolean gDone;
+static Boolean gDriverOK;
+static Boolean gInFront;
+static unsigned char gReq[kFrameMax];		/* the request being served */
+static unsigned char gOut[kFrameMax];		/* reply under construction */
+static long gOutLen;
+static unsigned char gCancelBuf[64];
+
+/* ------------------------------------------------------------ driver */
+
+static void W16(CntrlParam *p, int off, unsigned short v) { p->csParam[off / 2] = (short)v; }
+static void W32(CntrlParam *p, int off, unsigned long v)
+{
+	p->csParam[off / 2] = (short)(v >> 16);
+	p->csParam[off / 2 + 1] = (short)(v & 0xFFFF);
+}
+static unsigned long R32(CntrlParam *p, int off)
+{
+	return ((unsigned long)(unsigned short)p->csParam[off / 2] << 16) | (unsigned short)p->csParam[off / 2 + 1];
+}
+
+static OSErr DrvCall(CntrlParam *p, short code, Boolean status)
+{
+	p->ioCompletion = NULL;
+	p->ioCRefNum = gRefNum;
+	p->csCode = code;
+	return status ? PBStatusSync((ParmBlkPtr)p) : PBControlSync((ParmBlkPtr)p);
+}
+
+static OSErr DrvOpen(void)
+{
+	ParamBlockRec pb;
+	CntrlParam cp;
+	OSErr err;
+	memset(&pb, 0, sizeof pb);
+	pb.ioParam.ioNamePtr = (StringPtr)RTB_DRVR_NAME;
+	err = PBOpenSync(&pb);
+	if (err != noErr) return err;
+	gRefNum = pb.ioParam.ioRefNum;
+	memset(&cp, 0, sizeof cp);
+	err = DrvCall(&cp, RTB_CS_VERSION, true);
+	if (err != noErr) return err;
+	if (R32(&cp, 10) != RTB_DRVR_SIG) return -1;
+	return noErr;
+}
+
+/* Next frame from macbox into buf; 0 if none. cancelsOnly: leave UI
+   requests queued (used while a dialog is up). */
+static long DrvNext(unsigned char *buf, long max, Boolean cancelsOnly)
+{
+	CntrlParam cp;
+	memset(&cp, 0, sizeof cp);
+	W32(&cp, 2, (unsigned long)buf);
+	W32(&cp, 6, max);
+	W16(&cp, 14, cancelsOnly ? 1 : 0);
+	if (DrvCall(&cp, RTB_CS_NEXT, true) != noErr) return 0;
+	return (long)R32(&cp, 10);
+}
+
+static void DrvSimple(short code, const void *buf, long len)
+{
+	CntrlParam cp;
+	memset(&cp, 0, sizeof cp);
+	W32(&cp, 2, (unsigned long)buf);
+	W32(&cp, 6, len);
+	DrvCall(&cp, code, false);
+}
+
+static void Log(const char *s) { if (gDriverOK) DrvSimple(RTB_CS_LOG, s, strlen(s)); }
+
+/* ------------------------------------------------------------ frames */
+
+static unsigned short G16(const unsigned char *p) { return (unsigned short)((p[0] << 8) | p[1]); }
+static unsigned long G32(const unsigned char *p)
+{
+	return ((unsigned long)p[0] << 24) | ((unsigned long)p[1] << 16) | ((unsigned long)p[2] << 8) | p[3];
+}
+static void P16(unsigned char *p, unsigned short v) { p[0] = v >> 8; p[1] = v; }
+static void P32(unsigned char *p, unsigned long v) { P16(p, v >> 16); P16(p + 2, v & 0xFFFF); }
+
+static void ReplyBegin(unsigned long id)
+{
+	P32(gOut, RTB_MAGIC);
+	P16(gOut + 4, RTB_VERSION);
+	P16(gOut + 6, RTB_T_REPLY);
+	P32(gOut + 8, id);
+	P32(gOut + 12, 0);
+	P32(gOut + 16, 0);
+	gOutLen = RTB_HDR;
+}
+
+static void ReplyField(unsigned short tag, const void *d, unsigned short n)
+{
+	if (gOutLen + 4 + n > kFrameMax) return;
+	P16(gOut + gOutLen, tag);
+	P16(gOut + gOutLen + 2, n);
+	if (n) BlockMoveData(d, gOut + gOutLen + 4, n);
+	gOutLen += 4 + n;
+}
+
+static void ReplyU16(unsigned short tag, unsigned short v)
+{
+	unsigned char b[2];
+	P16(b, v);
+	ReplyField(tag, b, 2);
+}
+
+static void ReplySend(long status)
+{
+	if (!gDriverOK) return;
+	P32(gOut + 12, (unsigned long)status);
+	P32(gOut + 16, gOutLen - RTB_HDR);
+	DrvSimple(RTB_CS_REPLY, gOut, gOutLen);
+}
+
+/* A parsed request: pointers into gReq */
+typedef struct { const unsigned char *p; short n; } Str;
+typedef struct { short kind; Str label; Str def; short checked; } DItem;	/* kind: tag */
+
+typedef struct {
+	unsigned short type;
+	unsigned long id;
+	Str text, info, title, deftext, name;
+	Str buttons[RTB_MAX_BUTTONS];
+	short nbuttons, def, cancel, icon;
+	unsigned long timeout;
+	DItem items[RTB_MAX_ITEMS];
+	short nitems;
+	OSType types[4];
+	short ntypes;
+	Str comps[32];
+	short ncomps;
+} Req;
+
+static Req gR;
+
+static Boolean ParseRequest(long len)
+{
+	unsigned long plen, i;
+	const unsigned char *pl = gReq + RTB_HDR;
+	memset(&gR, 0, sizeof gR);
+	if (len < RTB_HDR || G32(gReq) != RTB_MAGIC) return false;
+	plen = G32(gReq + 16);
+	if (plen > (unsigned long)(len - RTB_HDR)) return false;
+	gR.type = G16(gReq + 6);
+	gR.id = G32(gReq + 8);
+	gR.cancel = -1;
+	for (i = 0; i + 4 <= plen; ) {
+		unsigned short tag = G16(pl + i), n = G16(pl + i + 2);
+		const unsigned char *d = pl + i + 4;
+		Str s;
+		if (i + 4 + n > plen) return false;
+		i += 4 + n;
+		s.p = d;
+		s.n = n > 2048 ? 2048 : n;
+		switch (tag) {
+		case RTB_F_TEXT: gR.text = s; break;
+		case RTB_F_INFO: gR.info = s; break;
+		case RTB_F_TITLE: gR.title = s; break;
+		case RTB_F_DEFTEXT: gR.deftext = s; break;
+		case RTB_F_NAME: gR.name = s; break;
+		case RTB_F_BUTTON:
+			if (gR.nbuttons < RTB_MAX_BUTTONS) gR.buttons[gR.nbuttons++] = s;
+			break;
+		case RTB_F_DEFAULT: if (n == 2) gR.def = G16(d); break;
+		case RTB_F_CANCELIDX: if (n == 2) gR.cancel = (short)G16(d); break;
+		case RTB_F_ICON: if (n == 2) gR.icon = G16(d); break;
+		case RTB_F_TIMEOUT: if (n == 4) gR.timeout = G32(d); break;
+		case RTB_F_FILETYPE: if (n == 4 && gR.ntypes < 4) gR.types[gR.ntypes++] = (OSType)G32(d); break;
+		case RTB_F_COMP: if (gR.ncomps < 32 && n >= 1 && n <= 31) gR.comps[gR.ncomps++] = s; break;
+		case RTB_F_LABEL: case RTB_F_FIELD: case RTB_F_CHECK:
+			if (gR.nitems < RTB_MAX_ITEMS) {
+				DItem *it = &gR.items[gR.nitems++];
+				it->kind = tag;
+				it->label = s;
+				if (tag == RTB_F_FIELD) {
+					short k;
+					for (k = 0; k < s.n && s.p[k]; k++) ;
+					it->label.n = k;
+					if (k < s.n) { it->def.p = s.p + k + 1; it->def.n = s.n - k - 1; }
+				}
+			}
+			break;
+		case RTB_F_CHECKED:
+			if (n == 2 && gR.nitems > 0 && gR.items[gR.nitems - 1].kind == RTB_F_CHECK)
+				gR.items[gR.nitems - 1].checked = G16(d) ? 1 : 0;
+			break;
+		}
+	}
+	if (gR.def >= gR.nbuttons) gR.def = 0;
+	if (gR.cancel >= gR.nbuttons) gR.cancel = -1;
+	return true;
+}
+
+static void PStrN(Str255 out, const unsigned char *s, short n)
+{
+	if (n > 255) n = 255;
+	if (n < 0) n = 0;
+	out[0] = (unsigned char)n;
+	if (n) BlockMoveData(s, out + 1, n);
+}
+
+/* ---------------------------------------------- cancel and timeout */
+
+static long gDeadline;		/* TickCount, 0 = none */
+static long gNextPoll;
+static short gAbort;		/* 0, RTB_E_TIMEOUT or RTB_E_CANCELLED */
+
+static Boolean CheckAbort(void)
+{
+	long now = TickCount();
+	if (gAbort) return true;
+	if (gDeadline && now >= gDeadline) { gAbort = RTB_E_TIMEOUT; return true; }
+	if (now >= gNextPoll) {
+		long n;
+		gNextPoll = now + 10;
+		while ((n = DrvNext(gCancelBuf, sizeof gCancelBuf, true)) >= RTB_HDR) {
+			if (G16(gCancelBuf + 6) == RTB_T_CANCEL && G32(gCancelBuf + 8) == gR.id) {
+				gAbort = RTB_E_CANCELLED;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* ---------------------------------------------- front and back */
+
+static ProcessSerialNumber gPrevFront;
+static Boolean gHavePrev;
+
+static Boolean IsMe(ProcessSerialNumber *psn)
+{
+	ProcessSerialNumber me;
+	Boolean same = false;
+	GetCurrentProcess(&me);
+	SameProcess(psn, &me, &same);
+	return same;
+}
+
+/* Come to the front for a dialog. The application that was in front is
+   remembered once per batch of requests and gets the front back after. */
+static void ComeForward(void)
+{
+	ProcessSerialNumber front, me;
+	long until;
+	short spins = 0;
+	if (!gHavePrev && RtbGetFrontProcess(&front) == noErr && !IsMe(&front)) {
+		gPrevFront = front;
+		gHavePrev = true;
+	}
+	if (gInFront && RtbGetFrontProcess(&front) == noErr && IsMe(&front)) return;
+	GetCurrentProcess(&me);
+	SetFrontProcess(&me);
+	/* wait until we really are in front (the resume event): only then is
+	   it safe to put up a modal dialog */
+	until = TickCount() + 180;
+	while (TickCount() < until) {
+		EventRecord ev;
+		if (WaitNextEvent(everyEvent, &ev, 1, NULL)) {
+			if (ev.what == osEvt && ((ev.message >> 24) & 0xFF) == suspendResumeMessage)
+				gInFront = (ev.message & resumeFlag) != 0;
+			else if (ev.what == kHighLevelEvent)
+				AEProcessAppleEvent(&ev);
+		}
+		if (RtbGetFrontProcess(&front) == noErr && IsMe(&front) && (gInFront || ++spins > 20)) break;
+	}
+	gInFront = true;
+}
+
+static void GoBack(void)
+{
+	if (gHavePrev) {
+		SetFrontProcess(&gPrevFront);
+		gInFront = false;
+	}
+	gHavePrev = false;
+}
+
+static void HandToFinder(void)
+{
+	ProcessSerialNumber psn;
+	ProcessInfoRec info;
+	psn.highLongOfPSN = 0;
+	psn.lowLongOfPSN = kNoProcess;
+	while (GetNextProcess(&psn) == noErr) {
+		memset(&info, 0, sizeof info);
+		info.processInfoLength = sizeof info;
+		if (GetProcessInformation(&psn, &info) == noErr && info.processSignature == 'MACS') {
+			SetFrontProcess(&psn);
+			return;
+		}
+	}
+}
+
+/* ---------------------------------------------- dialog building */
+
+typedef struct { Handle h; short count; } Ditl;
+
+static void DitlInit(Ditl *d)
+{
+	d->h = NewHandleClear(2);
+	d->count = 0;
+	if (d->h) *(short *)*d->h = -1;
+}
+
+static short DitlAdd(Ditl *d, short type, short t, short l, short b, short r, const void *data, short len)
+{
+	long old;
+	unsigned char *p;
+	short *rp;
+	if (!d->h) return 0;
+	if (len > 255) len = 255;
+	old = GetHandleSize(d->h);
+	SetHandleSize(d->h, old + 14 + len + (len & 1));
+	if (MemError() != noErr) return 0;
+	p = (unsigned char *)*d->h + old;
+	memset(p, 0, 4);
+	rp = (short *)(p + 4);
+	rp[0] = t; rp[1] = l; rp[2] = b; rp[3] = r;
+	p[12] = (unsigned char)type;
+	p[13] = (unsigned char)len;
+	if (len) BlockMoveData(data, p + 14, len);
+	if (len & 1) p[14 + len] = 0;
+	d->count++;
+	*(short *)*d->h = d->count - 1;
+	return d->count;
+}
+
+/* user items that show wrapped text */
+typedef struct { const unsigned char *p; short n, font, size; } UText;
+static UText gUText[40];
+
+static pascal void DrawUText(DialogPtr d, short item)
+{
+	short t;
+	Handle h;
+	Rect r;
+	GrafPtr port;
+	short of, os;
+	if (item < 1 || item >= 40 || !gUText[item].p) return;
+	GetPort(&port);
+	SetPort(d);
+	of = d->txFont;
+	os = d->txSize;
+	GetDialogItem(d, item, &t, &h, &r);
+	TextFont(gUText[item].font);
+	TextSize(gUText[item].size);
+	TETextBox((Ptr)gUText[item].p, gUText[item].n, &r, 0);
+	TextFont(of);
+	TextSize(os);
+	SetPort(port);
+}
+
+/* Height of text wrapped to width w in font/size (TextEdit does the wrapping) */
+static short WrapHeight(const unsigned char *s, short n, short w, short font, short size, short maxh)
+{
+	Rect r;
+	TEHandle te;
+	GrafPtr port;
+	short of, os, h;
+	if (n <= 0) return 0;
+	GetPort(&port);
+	of = port->txFont;
+	os = port->txSize;
+	TextFont(font);
+	TextSize(size);
+	SetRect(&r, 0, 0, w, 2000);
+	te = TENew(&r, &r);
+	if (!te) { TextFont(of); TextSize(os); return maxh; }
+	TESetText((Ptr)s, n, te);
+	TECalText(te);
+	h = (**te).nLines * (**te).lineHeight;
+	if (n > 0 && s[n - 1] == '\r') h += (**te).lineHeight;
+	TEDispose(te);
+	TextFont(of);
+	TextSize(os);
+	if (h > maxh) h = maxh;
+	return h + 2;
+}
+
+static ProcPtr gStdFilter;
+
+static pascal Boolean Filter(DialogPtr d, EventRecord *e, short *item)
+{
+	if (CheckAbort()) {
+		*item = gAbort == RTB_E_TIMEOUT ? kAbortTimeout : kAbortCancel;
+		return true;
+	}
+	if (e->what == mouseDown) {
+		WindowPtr w;
+		if (FindWindow(e->where, &w) == inDrag && w == d) {
+			Rect lim = qd.screenBits.bounds;
+			InsetRect(&lim, 4, 4);
+			DragWindow(w, e->where, &lim);
+			*item = 0;
+			return true;
+		}
+	}
+	if (gStdFilter)
+		return ((ModalFilterProcPtr)gStdFilter)(d, e, item);
+	return false;
+}
+
+static pascal Boolean FilterYD(DialogPtr d, EventRecord *e, short *item, void *data)
+{
+	(void)d; (void)e; (void)data;
+	if (CheckAbort()) {
+		*item = sfItemCancelButton;
+		return true;
+	}
+	return false;
+}
+
+/* Button row, right to left in request order. Returns the row's width. */
+static short ButtonWidth(const Str *s)
+{
+	Str255 t;
+	short w;
+	PStrN(t, s->p, s->n);
+	w = StringWidth(t) + 24;
+	return w < 64 ? 64 : w;
+}
+
+static short ButtonsWidth(void)
+{
+	short k, w = 0;
+	for (k = 0; k < gR.nbuttons; k++) w += ButtonWidth(&gR.buttons[k]) + (k ? 12 : 0);
+	return w;
+}
+
+static void AddButtons(Ditl *dl, short y, short width)
+{
+	short k, x = width - 20;
+	for (k = 0; k < gR.nbuttons; k++) {
+		short bw = ButtonWidth(&gR.buttons[k]);
+		DitlAdd(dl, ctrlItem + btnCtrl, y, x - bw, y + 20, x, gR.buttons[k].p, gR.buttons[k].n);
+		x -= bw + 12;
+	}
+}
+
+static DialogPtr MakeDialog(Ditl *dl, short width, short height)
+{
+	Rect b, scr = qd.screenBits.bounds;
+	Str255 title;
+	short mbar = GetMBarHeight();
+	short top = mbar + (scr.bottom - scr.top - mbar - height) / 3;
+	DialogPtr d;
+	if (top < mbar + 20) top = mbar + 20;
+	SetRect(&b, (scr.right - scr.left - width) / 2, top, (scr.right - scr.left - width) / 2 + width, top + height);
+	PStrN(title, gR.title.p, gR.title.n);
+	d = NewDialog(NULL, &b, title, false, gR.title.n ? movableDBoxProc : dBoxProc,
+	              (WindowPtr)-1, false, 0, dl->h);
+	if (!d) return NULL;
+	SetDialogDefaultItem(d, gR.def + 1);
+	if (gR.cancel >= 0) SetDialogCancelItem(d, gR.cancel + 1);
+	return d;
+}
+
+static void SetUserItem(DialogPtr d, short item, const unsigned char *p, short n, short font, short size)
+{
+	short t;
+	Handle h;
+	Rect r;
+	if (item <= 0 || item >= 40) return;
+	gUText[item].p = p;
+	gUText[item].n = n;
+	gUText[item].font = font;
+	gUText[item].size = size;
+	GetDialogItem(d, item, &t, &h, &r);
+	SetDialogItem(d, item, userItem + itemDisable, (Handle)NewUserItemUPP(DrawUText), &r);
+}
+
+/* Log where the buttons are, in global coordinates (for automated tests) */
+static void LogButtons(DialogPtr d)
+{
+	short k, t;
+	Handle h;
+	Rect r;
+	char line[120];
+	GrafPtr port;
+	GetPort(&port);
+	SetPort(d);
+	for (k = 0; k < gR.nbuttons; k++) {
+		Point c;
+		GetDialogItem(d, k + 1, &t, &h, &r);
+		c.h = (r.left + r.right) / 2;
+		c.v = (r.top + r.bottom) / 2;
+		LocalToGlobal(&c);
+		sprintf(line, "request %lu: button %d at %d,%d", gR.id, k, c.h, c.v);
+		Log(line);
+	}
+	SetPort(port);
+}
+
+/* Run a modal dialog until a button is hit. Checkboxes toggle. Returns the
+   button index or -1 on abort (gAbort set). */
+static short RunModal(DialogPtr d, short firstCheck, short lastCheck)
+{
+	short item = 0;
+	ModalFilterUPP f = NewModalFilterUPP(Filter);
+	ShowWindow(d);
+	SelectWindow(d);
+	SetPort(d);
+	LogButtons(d);
+	InitCursor();
+	for (;;) {
+		ModalDialog(f, &item);
+		if (item == kAbortTimeout || item == kAbortCancel) return -1;
+		if (item >= 1 && item <= gR.nbuttons) return item - 1;
+		if (item >= firstCheck && item <= lastCheck && firstCheck > 0) {
+			short t;
+			Handle h;
+			Rect r;
+			GetDialogItem(d, item, &t, &h, &r);
+			if ((t & 0x7F) == ctrlItem + chkCtrl)
+				SetControlValue((ControlHandle)h, !GetControlValue((ControlHandle)h));
+		}
+	}
+}
+
+/* ---------------------------------------------- the requests */
+
+static void Alert1(void)
+{
+	Ditl dl;
+	DialogPtr d;
+	short width = gR.text.n > 300 ? 480 : 400;
+	short left, tw, msgH, infoH, y, iconNo = 0, msgItem, infoItem = 0, button;
+	short maxh = qd.screenBits.bounds.bottom - qd.screenBits.bounds.top - 140;
+	if (ButtonsWidth() + 40 > width) width = ButtonsWidth() + 40;
+	left = gR.icon ? 74 : 20;
+	tw = width - left - 20;
+	msgH = WrapHeight(gR.text.p, gR.text.n, tw, systemFont, 12, maxh / 2);
+	infoH = WrapHeight(gR.info.p, gR.info.n, tw, applFont, 10, maxh / 2);
+	y = 12;
+	DitlInit(&dl);
+	AddButtons(&dl, 0, width);			/* placed again below, once y is known */
+	msgItem = DitlAdd(&dl, userItem + itemDisable, y, left, y + msgH, left + tw, NULL, 0);
+	y += msgH;
+	if (gR.info.n) {
+		y += 6;
+		infoItem = DitlAdd(&dl, userItem + itemDisable, y, left, y + infoH, left + tw, NULL, 0);
+		y += infoH;
+	}
+	if (gR.icon) {
+		unsigned char id[2];
+		short icon = gR.icon == RTB_ICON_STOP ? 0 : gR.icon == RTB_ICON_CAUTION ? 2 : 1;
+		id[0] = 0; id[1] = (unsigned char)icon;
+		iconNo = DitlAdd(&dl, iconItem + itemDisable, 12, 20, 44, 52, id, 2);
+		if (y < 44) y = 44;
+	}
+	y += 14;
+	/* move the buttons to their row */
+	{
+		short k;
+		unsigned char *p = (unsigned char *)*dl.h + 2;
+		for (k = 0; k < gR.nbuttons; k++) {
+			short *rp = (short *)(p + 4);
+			rp[0] = y; rp[2] = y + 20;
+			p += 14 + p[13] + (p[13] & 1);
+		}
+	}
+	d = MakeDialog(&dl, width, y + 20 + 14);
+	if (!d) { ReplySend(RTB_E_MAC); return; }
+	SetUserItem(d, msgItem, gR.text.p, gR.text.n, systemFont, 12);
+	if (infoItem) SetUserItem(d, infoItem, gR.info.p, gR.info.n, applFont, 10);
+	(void)iconNo;
+	button = RunModal(d, 0, -1);
+	DisposeDialog(d);
+	if (button < 0) { ReplySend(gAbort); return; }
+	ReplyU16(RTB_F_BUTTONIDX, button);
+	ReplySend(RTB_OK);
+}
+
+static void Ask(void)
+{
+	Ditl dl;
+	DialogPtr d;
+	short width = 400, tw = 360, msgH, y = 12, msgItem, editItem, button, t;
+	Handle h;
+	Rect r;
+	Str255 s;
+	if (ButtonsWidth() + 40 > width) { width = ButtonsWidth() + 40; tw = width - 40; }
+	msgH = WrapHeight(gR.text.p, gR.text.n, tw, systemFont, 12, 200);
+	DitlInit(&dl);
+	AddButtons(&dl, 0, width);
+	msgItem = DitlAdd(&dl, userItem + itemDisable, y, 20, y + msgH, 20 + tw, NULL, 0);
+	y += msgH + 10;
+	editItem = DitlAdd(&dl, editText, y, 23, y + 16, width - 23, gR.deftext.p, gR.deftext.n);
+	y += 16 + 18;
+	{
+		short k;
+		unsigned char *p = (unsigned char *)*dl.h + 2;
+		for (k = 0; k < gR.nbuttons; k++) {
+			short *rp = (short *)(p + 4);
+			rp[0] = y; rp[2] = y + 20;
+			p += 14 + p[13] + (p[13] & 1);
+		}
+	}
+	d = MakeDialog(&dl, width, y + 20 + 14);
+	if (!d) { ReplySend(RTB_E_MAC); return; }
+	SetUserItem(d, msgItem, gR.text.p, gR.text.n, systemFont, 12);
+	SelectDialogItemText(d, editItem, 0, 32767);
+	button = RunModal(d, 0, -1);
+	if (button < 0) { DisposeDialog(d); ReplySend(gAbort); return; }
+	GetDialogItem(d, editItem, &t, &h, &r);
+	GetDialogItemText(h, s);
+	DisposeDialog(d);
+	ReplyU16(RTB_F_BUTTONIDX, button);
+	ReplyField(RTB_F_VALUE, s + 1, s[0]);
+	ReplySend(RTB_OK);
+}
+
+static void Dialog1(void)
+{
+	Ditl dl;
+	DialogPtr d;
+	short width = 420, labelW = 0, k, y = 12, button;
+	short itemNo[RTB_MAX_ITEMS], labelNo[RTB_MAX_ITEMS];
+	short firstCheck = 0, lastCheck = -1, firstEdit = 0;
+	Str255 s;
+	for (k = 0; k < gR.nitems; k++) {
+		if (gR.items[k].kind == RTB_F_FIELD) {
+			short w;
+			PStrN(s, gR.items[k].label.p, gR.items[k].label.n);
+			w = StringWidth(s);
+			if (w > labelW) labelW = w;
+		}
+	}
+	if (labelW > 180) labelW = 180;
+	if (ButtonsWidth() + 40 > width) width = ButtonsWidth() + 40;
+	DitlInit(&dl);
+	AddButtons(&dl, 0, width);
+	for (k = 0; k < gR.nitems; k++) {
+		DItem *it = &gR.items[k];
+		labelNo[k] = itemNo[k] = 0;
+		if (it->kind == RTB_F_LABEL) {
+			short h = WrapHeight(it->label.p, it->label.n, width - 40, systemFont, 12, 160);
+			itemNo[k] = DitlAdd(&dl, userItem + itemDisable, y, 20, y + h, width - 20, NULL, 0);
+			y += h + 8;
+		} else if (it->kind == RTB_F_FIELD) {
+			labelNo[k] = DitlAdd(&dl, userItem + itemDisable, y + 1, 20, y + 17, 20 + labelW, NULL, 0);
+			itemNo[k] = DitlAdd(&dl, editText, y, 20 + labelW + 13, y + 16, width - 23, it->def.p, it->def.n);
+			if (!firstEdit) firstEdit = itemNo[k];
+			y += 16 + 12;
+		} else {
+			PStrN(s, it->label.p, it->label.n);
+			itemNo[k] = DitlAdd(&dl, ctrlItem + chkCtrl, y, 20, y + 18, width - 20, it->label.p, it->label.n);
+			if (!firstCheck) firstCheck = itemNo[k];
+			lastCheck = itemNo[k];
+			y += 18 + 6;
+		}
+	}
+	y += 10;
+	{
+		unsigned char *p = (unsigned char *)*dl.h + 2;
+		for (k = 0; k < gR.nbuttons; k++) {
+			short *rp = (short *)(p + 4);
+			rp[0] = y; rp[2] = y + 20;
+			p += 14 + p[13] + (p[13] & 1);
+		}
+	}
+	d = MakeDialog(&dl, width, y + 20 + 14);
+	if (!d) { ReplySend(RTB_E_MAC); return; }
+	for (k = 0; k < gR.nitems; k++) {
+		DItem *it = &gR.items[k];
+		if (it->kind == RTB_F_LABEL)
+			SetUserItem(d, itemNo[k], it->label.p, it->label.n, systemFont, 12);
+		else if (it->kind == RTB_F_FIELD)
+			SetUserItem(d, labelNo[k], it->label.p, it->label.n, systemFont, 12);
+		else {
+			short t;
+			Handle h;
+			Rect r;
+			GetDialogItem(d, itemNo[k], &t, &h, &r);
+			SetControlValue((ControlHandle)h, it->checked);
+		}
+	}
+	if (firstEdit) SelectDialogItemText(d, firstEdit, 0, 32767);
+	button = RunModal(d, firstCheck, lastCheck);
+	if (button < 0) { DisposeDialog(d); ReplySend(gAbort); return; }
+	ReplyU16(RTB_F_BUTTONIDX, button);
+	for (k = 0; k < gR.nitems; k++) {
+		DItem *it = &gR.items[k];
+		short t;
+		Handle h;
+		Rect r;
+		if (it->kind == RTB_F_LABEL) continue;
+		GetDialogItem(d, itemNo[k], &t, &h, &r);
+		if (it->kind == RTB_F_FIELD) {
+			GetDialogItemText(h, s);
+			ReplyField(RTB_F_VALUE, s + 1, s[0]);
+		} else
+			ReplyField(RTB_F_VALUE, GetControlValue((ControlHandle)h) ? "1" : "0", 1);
+	}
+	DisposeDialog(d);
+	ReplySend(RTB_OK);
+}
+
+/* The shared folder's volume: ExtFS ("Unix"), 0 if not mounted */
+static short ExtFSVolume(void)
+{
+	HParamBlockRec pb;
+	short i;
+	for (i = 1; i < 64; i++) {
+		memset(&pb, 0, sizeof pb);
+		pb.volumeParam.ioVolIndex = i;
+		if (PBHGetVInfoSync(&pb) != noErr) break;
+		if (pb.volumeParam.ioVFSID == kExtFSID) return pb.volumeParam.ioVRefNum;
+	}
+	return 0;
+}
+
+/* Start Standard File in the shared folder, or in --dir inside it */
+static void SetStartFolder(void)
+{
+	short vref = ExtFSVolume(), k;
+	long dir = 2;			/* fsRtDirID */
+	if (!vref) return;
+	for (k = 0; k < gR.ncomps; k++) {
+		CInfoPBRec pb;
+		Str255 name;
+		PStrN(name, gR.comps[k].p, gR.comps[k].n);
+		memset(&pb, 0, sizeof pb);
+		pb.dirInfo.ioNamePtr = name;
+		pb.dirInfo.ioVRefNum = vref;
+		pb.dirInfo.ioDrDirID = dir;
+		pb.dirInfo.ioFDirIndex = 0;
+		if (PBGetCatInfoSync(&pb) != noErr || !(pb.dirInfo.ioFlAttrib & 0x10)) break;
+		dir = pb.dirInfo.ioDrDirID;
+	}
+	LMSetSFSaveDisk(-vref);
+	LMSetCurDirStore(dir);
+}
+
+static void ReplyFile(const FSSpec *fs)
+{
+	HParamBlockRec vp;
+	Str63 names[33];
+	short n = 0, k;
+	long dir = fs->parID;
+	memset(&vp, 0, sizeof vp);
+	vp.volumeParam.ioVRefNum = fs->vRefNum;
+	if (PBHGetVInfoSync(&vp) == noErr)
+		ReplyU16(RTB_F_FSID, (unsigned short)vp.volumeParam.ioVFSID);
+	BlockMoveData(fs->name, names[n++], fs->name[0] + 1);
+	while (dir != 1 && n < 33) {	/* 1: the root's parent */
+		CInfoPBRec pb;
+		memset(&pb, 0, sizeof pb);
+		pb.dirInfo.ioNamePtr = names[n];
+		pb.dirInfo.ioVRefNum = fs->vRefNum;
+		pb.dirInfo.ioFDirIndex = -1;
+		pb.dirInfo.ioDrDirID = dir;
+		if (PBGetCatInfoSync(&pb) != noErr) break;
+		n++;
+		dir = pb.dirInfo.ioDrParID;
+	}
+	for (k = n - 1; k >= 0; k--)
+		ReplyField(RTB_F_COMP, names[k] + 1, names[k][0]);
+}
+
+static void File1(Boolean save)
+{
+	StandardFileReply reply;
+	Point where;
+	where.h = where.v = -1;
+	SetStartFolder();
+	{
+		char line[60];
+		sprintf(line, "request %lu: standard file", gR.id);
+		Log(line);
+	}
+	memset(&reply, 0, sizeof reply);
+	InitCursor();
+	if (save) {
+		Str255 prompt, name;
+		PStrN(prompt, gR.text.p, gR.text.n);
+		if (!gR.text.n) PStrN(prompt, (const unsigned char *)"Save as:", 8);
+		PStrN(name, gR.name.p, gR.name.n > 31 ? 31 : gR.name.n);
+		CustomPutFile(prompt, name, &reply, sfPutDialogID, where, NULL,
+		              NewModalFilterYDUPP(FilterYD), NULL, NULL, NULL);
+	} else {
+		CustomGetFile(NULL, gR.ntypes ? gR.ntypes : -1, gR.types, &reply, sfGetDialogID, where,
+		              NULL, NewModalFilterYDUPP(FilterYD), NULL, NULL, NULL);
+	}
+	if (gAbort) { ReplySend(gAbort); return; }
+	ReplyU16(RTB_F_BUTTONIDX, reply.sfGood ? 0 : 1);
+	if (reply.sfGood) ReplyFile(&reply.sfFile);
+	ReplySend(RTB_OK);
+}
+
+/* Clipboard sync: we are in front now, so the application that was in
+   front has exported its private scrap (macbox saw the PutScrap). Reading
+   the scrap here makes macbox put pending Linux text into it; going back
+   hands it to that application with its resume event. */
+static void ClipSync(void)
+{
+	Handle h = NewHandle(0);
+	long off = 0;
+	if (h) {
+		GetScrap(h, 'TEXT', &off);
+		DisposeHandle(h);
+	}
+	ReplySend(RTB_OK);
+}
+
+static void Serve(long len)
+{
+	if (!ParseRequest(len)) return;
+	if (gR.type == RTB_T_CANCEL) return;	/* for a request already answered */
+	gAbort = 0;
+	gNextPoll = 0;
+	gDeadline = gR.timeout ? TickCount() + (long)(gR.timeout > 86400 ? 86400 : gR.timeout) * 60 : 0;
+	memset(gUText, 0, sizeof gUText);
+	ReplyBegin(gR.id);
+	ComeForward();
+	switch (gR.type) {
+	case RTB_T_ALERT: if (gR.nbuttons) Alert1(); else ReplySend(RTB_E_PROTO); break;
+	case RTB_T_ASK: if (gR.nbuttons) Ask(); else ReplySend(RTB_E_PROTO); break;
+	case RTB_T_DIALOG: if (gR.nbuttons) Dialog1(); else ReplySend(RTB_E_PROTO); break;
+	case RTB_T_FILE_OPEN: File1(false); break;
+	case RTB_T_FILE_SAVE: File1(true); break;
+	case RTB_T_CLIP_SYNC: ClipSync(); break;
+	default: ReplySend(RTB_E_TYPE); break;
+	}
+}
+
+/* Requests waiting? Serve them all, then give the front back */
+static void Poll(void)
+{
+	long n;
+	Boolean served = false;
+	if (!gDriverOK) return;
+	while ((n = DrvNext(gReq, sizeof gReq, false)) >= RTB_HDR) {
+		Serve(n);
+		served = true;
+	}
+	if (served) GoBack();
+}
+
+/* ------------------------------------------------------------ app */
+
+static void About(void)
+{
+	static const char msg[] = "Linux Toolbox 1.0";
+	static const char info[] = "Shows alerts, prompts and file dialogs for Linux programs "
+		"(macalert, macask, macdialog, macfile) and shares the clipboard with Linux "
+		"(maccopy, macpaste). Part of apple-linux; see docs/remote-toolbox.md.";
+	static const char ok[] = "OK";
+	memset(&gR, 0, sizeof gR);
+	gR.text.p = (const unsigned char *)msg; gR.text.n = sizeof msg - 1;
+	gR.info.p = (const unsigned char *)info; gR.info.n = sizeof info - 1;
+	gR.buttons[0].p = (const unsigned char *)ok; gR.buttons[0].n = 2;
+	gR.nbuttons = 1;
+	gR.cancel = 0;
+	gR.icon = RTB_ICON_NOTE;
+	gAbort = 0;
+	gDeadline = 0;
+	gNextPoll = 0x7FFFFFFF;		/* no cancel polling: not a Linux request */
+	memset(gUText, 0, sizeof gUText);
+	ReplyBegin(0);
+	gOutLen = 0;
+	{
+		/* Alert1 replies through ReplySend; keep it from reaching macbox */
+		Boolean ok = gDriverOK;
+		gDriverOK = false;
+		Alert1();
+		gDriverOK = ok;
+	}
+}
+
+static void DoMenu(long mr)
+{
+	short menu = mr >> 16, item = mr & 0xFFFF;
+	if (menu == mApple) {
+		if (item == 1) About();
+		else {
+			Str255 name;
+			GetMenuItemText(GetMenuHandle(mApple), item, name);
+			OpenDeskAcc(name);
+		}
+	} else if (menu == mFile && item == 1)
+		gDone = true;
+	HiliteMenu(0);
+}
+
+static void DoEvent(EventRecord *ev)
+{
+	WindowPtr w;
+	switch (ev->what) {
+	case mouseDown:
+		switch (FindWindow(ev->where, &w)) {
+		case inMenuBar: DoMenu(MenuSelect(ev->where)); break;
+		case inSysWindow: SystemClick(ev, w); break;
+		}
+		break;
+	case keyDown:
+		if (ev->modifiers & cmdKey) DoMenu(MenuKey(ev->message & charCodeMask));
+		break;
+	case osEvt:
+		if (((ev->message >> 24) & 0xFF) == suspendResumeMessage)
+			gInFront = (ev->message & resumeFlag) != 0;
+		break;
+	case kHighLevelEvent:
+		AEProcessAppleEvent(ev);
+		break;
+	}
+}
+
+static pascal OSErr AEQuit(const AppleEvent *e, AppleEvent *r, long refcon) { gDone = true; return noErr; }
+static pascal OSErr AENoOp(const AppleEvent *e, AppleEvent *r, long refcon) { return noErr; }
+
+static void InstallAEHandlers(void)
+{
+	long resp;
+	if (Gestalt('evnt', &resp) != noErr) return;
+	AEInstallEventHandler('aevt', 'oapp', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AENoOp), 0, false);
+	AEInstallEventHandler('aevt', 'rapp', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AENoOp), 0, false);
+	AEInstallEventHandler('aevt', 'odoc', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AENoOp), 0, false);
+	AEInstallEventHandler('aevt', 'pdoc', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AENoOp), 0, false);
+	AEInstallEventHandler('aevt', 'quit', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AEQuit), 0, false);
+}
+
+static void EnsureStack(long bytes)	/* tools/terminal/main.c */
+{
+	Ptr limit = LMGetCurStackBase() - bytes;
+	if (limit < LMGetApplLimit()) SetApplLimit(limit);
+}
+
+int main(void)
+{
+	OSErr err;
+
+	/* macbox's host code runs on this stack while it serves a driver call */
+	EnsureStack(48L * 1024L);
+	MaxApplZone();
+	MoreMasters();
+	InitGraf(&qd.thePort);
+	InitFonts();
+	InitWindows();
+	InitMenus();
+	TEInit();
+	InitDialogs(NULL);
+	InitCursor();
+	FlushEvents(everyEvent, 0);
+	GetStdFilterProc(&gStdFilter);
+
+	{
+		MenuHandle apple = GetMenu(mApple);
+		AppendResMenu(apple, 'DRVR');
+		InsertMenu(apple, 0);
+		InsertMenu(GetMenu(mFile), 0);
+		DrawMenuBar();
+	}
+	InstallAEHandlers();
+
+	err = DrvOpen();
+	if (err != noErr) {
+		/* not under macbox: say so once, then quit */
+		static const char m[] = "Linux Toolbox only works on apple-linux, where Mac OS runs inside macbox.";
+		static const char ok[] = "OK";
+		memset(&gR, 0, sizeof gR);
+		gR.text.p = (const unsigned char *)m; gR.text.n = sizeof m - 1;
+		gR.buttons[0].p = (const unsigned char *)ok; gR.buttons[0].n = 2;
+		gR.nbuttons = 1;
+		gR.icon = RTB_ICON_CAUTION;
+		gNextPoll = 0x7FFFFFFF;
+		Alert1();
+		return 0;
+	}
+	gDriverOK = true;
+	DrvSimple(RTB_CS_REGISTER, NULL, 0);
+	Log("Linux Toolbox 1.0 started");
+
+	/* launched from Startup Items, we may be in front: give it to the Finder */
+	{
+		ProcessSerialNumber front;
+		if (RtbGetFrontProcess(&front) == noErr && IsMe(&front)) HandToFinder();
+	}
+
+	while (!gDone) {
+		EventRecord ev;
+		/* 4 polls a second in the background is plenty and costs almost nothing */
+		if (WaitNextEvent(everyEvent, &ev, gInFront ? 6 : 15, NULL))
+			DoEvent(&ev);
+		Poll();
+	}
+	DrvSimple(RTB_CS_GOODBYE, NULL, 0);
+	return 0;
+}

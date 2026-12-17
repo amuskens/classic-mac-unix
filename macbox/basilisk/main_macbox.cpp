@@ -121,13 +121,20 @@ extern "C" void macbox_start_rom(uint32 stack, uint32 entry);
 // Basilisk's; it is installed right after Basilisk's own drivers.
 extern bool PtyEmulOp(uint16 opcode, M68kRegisters *r);
 extern void PtyInstallDriver(void);
+// Remote Toolbox (rtb_macbox.cpp): .LinuxToolbox driver, EMUL_OPs 0x71E8-0x71EC
+extern bool RtbEmulOp(uint16 opcode, M68kRegisters *r);
+extern void RtbInstallDriver(void);
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
 	if (PtyEmulOp((uint16)opcode, r))
 		return;
+	if (RtbEmulOp((uint16)opcode, r))	// Remote Toolbox
+		return;
 	EmulOp((uint16)opcode, r);
-	if ((uint16)opcode == M68K_EMUL_OP_INSTALL_DRIVERS)
+	if ((uint16)opcode == M68K_EMUL_OP_INSTALL_DRIVERS) {
 		PtyInstallDriver();
+		RtbInstallDriver();				// Remote Toolbox
+	}
 }
 extern "C" void macbox_trigger_irq(void) { TriggerInterrupt(); }
 

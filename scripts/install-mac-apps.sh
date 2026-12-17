@@ -1,7 +1,9 @@
 #!/bin/bash
-# Install the apple-linux Mac applications (currently Linux Terminal) into
-# "System Folder:Apple Menu Items" of a Mac disk, so they appear in the
-# Apple menu. Builds them first if needed (tools/terminal/build.sh).
+# Install the apple-linux Mac applications into a Mac disk: Linux Terminal
+# into "System Folder:Apple Menu Items" (the Apple menu), and the Remote
+# Toolbox agent Linux Toolbox into "System Folder:Startup Items" (starts
+# with the Mac, runs in the background). Builds them first if needed
+# (tools/terminal/build.sh, tools/toolbox/build.sh).
 #
 #   scripts/install-mac-apps.sh                 # into the run-desktop.sh overlay
 #                                               # (out/desktop-overlay.qcow2), keeping
@@ -18,9 +20,14 @@ BASE=${DISK:-images/system753.dsk}
 OVL=${OVL:-out/desktop-overlay.qcow2}
 APP=out/terminal/LinuxTerminal.bin
 DEST=":System Folder:Apple Menu Items"
+# Remote Toolbox agent (docs/remote-toolbox.md)
+TBX=out/toolbox/LinuxToolbox.bin
+TBX_DEST=":System Folder:Startup Items"
 
 [ -f "$APP" ] && [ "$APP" -nt tools/terminal/main.c ] && [ "$APP" -nt tools/terminal/vt.c ] ||
     tools/terminal/build.sh >/dev/null
+[ -f "$TBX" ] && [ "$TBX" -nt tools/toolbox/main.c ] && [ "$TBX" -nt macbox/rtb_proto.h ] ||
+    NO_TEST=1 tools/toolbox/build.sh >/dev/null
 
 install_into() { # raw image
     local img=$1
@@ -35,6 +42,11 @@ install_into() { # raw image
     hattrib -t APPL -c LTRM "$DEST:Linux Terminal"
     echo "installed Linux Terminal in $img:"
     hls -l "$DEST" | grep -i "linux terminal"
+    hdel "$TBX_DEST:Linux Toolbox" 2>/dev/null || true
+    hcopy -m "$TBX" "$TBX_DEST:Linux Toolbox"
+    hattrib -t APPL -c LTBX "$TBX_DEST:Linux Toolbox"
+    echo "installed Linux Toolbox in $img:"
+    hls -l "$TBX_DEST" | grep -i "linux toolbox"
     humount >/dev/null
     trap - RETURN
 }
