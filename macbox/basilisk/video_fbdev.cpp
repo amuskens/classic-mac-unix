@@ -344,14 +344,14 @@ bool ScreenSnapshotRestore(SnapReader &r)
 
 // Write the screen as a PPM (8-bit indexed with the Mac palette, or 16/32-bit
 // direct); used for --headless instances, which have no frame buffer.
-bool ScreenSnapshotPPM(const char *path)
+bool ScreenSnapshotPPM(int fd)
 {
-	if (VideoMonitors.empty()) return false;
+	FILE *f = fdopen(fd, "wb");		// fd: created 0600 in the snapshot directory
+	if (!f) { close(fd); return false; }
+	if (VideoMonitors.empty()) { fclose(f); return false; }
 	const uint8 *pal = VideoMonitors[0]->snapshot_palette();
 	uint32 bpp = fb_var.bits_per_pixel;
 	uint8 *screen = fb_base + (fb_fix.smem_start & 4095);
-	FILE *f = fopen(path, "wb");
-	if (!f) return false;
 	fprintf(f, "P6\n%u %u\n255\n", fb_var.xres, fb_var.yres);
 	uint8 *row = (uint8 *)malloc(fb_var.xres * 3);
 	for (uint32 y = 0; y < fb_var.yres && row; y++) {
@@ -371,7 +371,8 @@ bool ScreenSnapshotPPM(const char *path)
 		}
 		fwrite(row, 3, fb_var.xres, f);
 	}
+	bool ok = row != NULL && !ferror(f);
 	free(row);
-	fclose(f);
-	return true;
+	ok = fflush(f) == 0 && fsync(fileno(f)) == 0 && ok;
+	return fclose(f) == 0 && ok;
 }

@@ -12,13 +12,26 @@
  *  devices' state back and returns into Mac code through the trampoline's
  *  own epilogue (snapshot_asm.S).
  *
+ *  Trust (docs/snapshots.md section 10): a snapshot is executable code and
+ *  its files hold all of the Mac's RAM and disk writes. Snapshots, deltas,
+ *  clone PRAM and screenshots are created 0600 without following symlinks;
+ *  a snapshot is only loaded from a file and directory that the user macbox
+ *  runs as (or root) owns and nobody else can write, and it is validated
+ *  completely (snapshot_format.cpp) before any of it is used. The control
+ *  FIFO must be the user's own, mode 0600, and its commands can only write
+ *  into the snapshot directory.
+ *
  *  GPL v2, like the Basilisk II code it is linked with.
  */
 
 #include "sysdeps.h"
 
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <linux/fs.h>
+#include <pwd.h>
 #include <sys/auxv.h>
 #include <elf.h>
 #include <link.h>
@@ -53,6 +66,9 @@ extern SERDPort *the_serd_port[2];	// serial.cpp
 extern int macbox_mac_resets;		// emul_op.cpp
 extern "C" void macbox_resume(M68kRegisters *r, const uint8 *fpu) __attribute__((noreturn));	// snapshot_asm.S
 extern "C" void macbox_fpu_save(uint8 *fpu);
+// Accounts branch (user_macbox.cpp): the user macbox runs as after it drops
+// root, if linked in and --user was given
+const char *MacboxUserName(void) __attribute__((weak));
 // .LinuxPTY driver (pty_macbox.cpp, Linux Terminal branch), if linked in
 bool PtySnapshotSave(SnapBuf &b) __attribute__((weak));
 bool PtySnapshotRestore(SnapReader &r) __attribute__((weak));
@@ -60,50 +76,16 @@ bool PtySnapshotRestore(SnapReader &r) __attribute__((weak));
 const char *snapshot_refusal;
 volatile int snapshot_emulop_depth;		// EMUL_OPs active (main_macbox.cpp)
 
-static const uint32 SCRATCH_SIZE = 0x10000;	// main_macbox.cpp SCRATCH_MEM_SIZE
-static const uint32 ROM_AREA = 0x100000;	// main_macbox.cpp ROM_MAX_SIZE
-static const uint32 FPU_STATE = 8 * 12 + 3 * 4;
-
-static const char SNAP_MAGIC[8] = {'M','B','X','S','N','A','P','1'};
-static const uint32 SNAP_VERSION = 1;
-
-struct snap_header {
-	char magic[8];
-	uint32 version, header_size;
-	uint64 snap_id;
-	uint64 created;			// Unix time
-	uint64 state_off, state_len;
-	uint64 ram_off, ram_len;
-	uint32 state_crc;
-	uint32 pad0;
-	uint64 ram_sum;			// Fletcher-style sum over the RAM image's 32-bit words
-	uint32 rom_size, rom_checksum, rom_crc64k;
-	uint8 build_id[20];
-	uint32 cpu_type, ram_size;
-	uint32 pages_nonzero;
-	char app[32];			// front application at the snapshot (CurApName)
-	uint32 crc;
-};
-
+static const uint32 SCRATCH_SIZE = SNAP_SCRATCH_SIZE;
+static const uint32 ROM_AREA = SNAP_ROM_AREA;
+static const uint32 FPU_STATE = SNAP_FPU_STATE;
+static_assert(XPRAM_SIZE == SNAP_XPRAM_SIZE, "snapshot_format.cpp XPRM size");
+// SNAP_REGS_SIZE: M68kRegisters (66 bytes) plus the PC the trap pushed after it
+static_assert(sizeof(snap_header) == 160 && sizeof(base_ident) == 32, "snapshot layouts");
 
 /*
  *  Small helpers
  */
-
-uint32 snapshot_crc32(uint32 crc, const void *p, size_t n)
-{
-	static uint32 table[256];
-	if (!table[1])
-		for (uint32 i = 0; i < 256; i++) {
-			uint32 c = i;
-			for (int k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >> 1) : c >> 1;
-			table[i] = c;
-		}
-	const uint8 *b = (const uint8 *)p;
-	crc = ~crc;
-	while (n--) crc = table[(crc ^ *b++) & 0xff] ^ (crc >> 8);
-	return ~crc;
-}
 
 static double mono_now(void)
 {
@@ -131,25 +113,26 @@ static bool write_full(int fd, const void *buf, size_t len, loff_t off)
 	return true;
 }
 
-// Mac memory to the file. The kernel may refuse a user buffer at or near
-// address 0 (EFAULT) even though it is mapped; then copy through a host
-// buffer.
+// Mac memory to the file. The kernel refuses (EFAULT) a write whose user
+// buffer starts at address 0, although it is mapped (docs/known-issues.md):
+// the first page goes through a host buffer, everything else is written
+// directly (and falls back to the buffer on EFAULT).
 static bool write_mac(int fd, uint32 addr, size_t len, loff_t off)
 {
-	static bool bounce;
 	static uint8 *buf;
-	if (!bounce) {
-		ssize_t n;
-		do n = pwrite64(fd, (const void *)addr, len, off); while (n < 0 && errno == EINTR);
-		if (n == (ssize_t)len) return true;
-		if (n >= 0 || errno != EFAULT)
-			return write_full(fd, (const uint8 *)addr + (n > 0 ? n : 0), len - (n > 0 ? n : 0), off + (n > 0 ? n : 0));
-		printf("macbox: snapshot: direct write of Mac memory at %08x refused (EFAULT), copying through a buffer\n", addr);
-		bounce = true;
-	}
-	if (!buf) buf = new uint8[256 * 1024];
 	while (len) {
-		size_t c = len < 256 * 1024 ? len : 256 * 1024;
+		size_t c = len;
+		if (addr >= 4096) {
+			ssize_t n;
+			do n = pwrite64(fd, (const void *)addr, c, off); while (n < 0 && errno == EINTR);
+			if (n > 0) { addr += n; len -= n; off += n; continue; }
+			if (n == 0 || errno != EFAULT)
+				return write_full(fd, (const uint8 *)addr, len, off);	// reports the error
+		}
+		// page 0 (or EFAULT): copy through a buffer, up to the next 256 KB
+		if (!buf && !(buf = new uint8[256 * 1024])) return false;
+		if (c > 256 * 1024) c = 256 * 1024;
+		if (addr < 4096 && c > 4096 - addr) c = 4096 - addr;
 		memcpy(buf, (const void *)addr, c);
 		if (!write_full(fd, buf, c, off)) return false;
 		addr += c; len -= c; off += c;
@@ -216,6 +199,10 @@ static std::string prefs_binding(void)
 	std::string s;
 	char line[600];
 	static const char *strs[] = {"rom", "extfs", "ether", "seriala", "serialb", NULL};
+	// (floppy and cdrom are not here: SonyInit/CDROMInit add default
+	// entries after this is checked; the floppies are compared by FLPB
+	// after InitAll, and a CD-ROM medium is refused at the snapshot)
+	static const char *lists[] = {"disk", NULL};
 	static const char *ints[] = {"modelid", "cpu", "bootdrive", "bootdriver", NULL};
 	static const char *bools[] = {"fpu", "nocdrom", "nosound", "udptunnel", "idlewait", NULL};
 	for (int i = 0; strs[i]; i++) {
@@ -231,12 +218,20 @@ static std::string prefs_binding(void)
 		snprintf(line, sizeof line, "%s=%d\n", bools[i], PrefsFindBool(bools[i]));
 		s += line;
 	}
-	const char *d;
-	for (int i = 0; (d = PrefsFindString("disk", i)) != NULL; i++) {
-		snprintf(line, sizeof line, "disk%d=%s\n", i, d);
-		s += line;
+	for (int k = 0; lists[k]; k++) {
+		const char *d;
+		for (int i = 0; (d = PrefsFindString(lists[k], i)) != NULL; i++) {
+			snprintf(line, sizeof line, "%s%d=%s\n", lists[k], i, d);
+			s += line;
+		}
 	}
 	return s;
+}
+
+// Front application is the Finder (cheap: no allocation)
+static bool finder_in_front(void)
+{
+	return ReadMacInt8(0x910) == 6 && !memcmp(Mac2HostAddr(0x911), "Finder", 6);
 }
 
 static std::string cur_app_name(void)
@@ -251,10 +246,11 @@ static std::string cur_app_name(void)
  *  Options
  */
 
-static const char *opt_save, *opt_ctl, *opt_restore, *opt_overlay;
+static const char *opt_save, *opt_ctl, *opt_restore, *opt_overlay, *opt_dir;
 static bool opt_exit, opt_headless, opt_verify;
 static enum { WHEN_FINDER, WHEN_IDLE, WHEN_CTL } opt_when = WHEN_FINDER;
 static double opt_when_secs = 5;
+static bool active;			// any snapshot option given
 
 void snapshot_parse_args(int argc, char **argv)
 {
@@ -265,6 +261,7 @@ void snapshot_parse_args(int argc, char **argv)
 		const char **val = NULL;
 		if (!strcmp(a, "--snapshot-save")) val = &opt_save;
 		else if (!strcmp(a, "--snapshot-ctl")) val = &opt_ctl;
+		else if (!strcmp(a, "--snapshot-dir")) val = &opt_dir;
 		else if (!strcmp(a, "--restore")) val = &opt_restore;
 		else if (!strcmp(a, "--overlay")) val = &opt_overlay;
 		else if (!strcmp(a, "--snapshot-when") && has) {
@@ -289,10 +286,147 @@ void snapshot_parse_args(int argc, char **argv)
 			i++;
 		}
 	}
+	active = opt_save || opt_ctl || opt_restore || opt_overlay;
 }
 
 bool snapshot_headless(void) { return opt_headless; }
 bool snapshot_restoring(void) { return opt_restore != NULL; }
+
+
+/*
+ *  Trust: whose files, which directories (docs/snapshots.md section 10)
+ *
+ *  macbox may run as root (the default prefs) or, with the accounts work,
+ *  start as root and become an ordinary user just before the Mac starts.
+ *  Files are judged against that user ("the owner"): what macbox creates
+ *  belongs to the owner, mode 0600; what it loads must belong to the owner
+ *  or root and be writable by nobody else, in a directory with the same
+ *  property whose ancestors other users cannot change either (sticky
+ *  directories such as /tmp are fine as ancestors, not as the directory).
+ */
+
+static void owner_ids(uid_t &uid, gid_t &gid)
+{
+	uid = geteuid();
+	gid = getegid();
+	const char *name = MacboxUserName ? MacboxUserName() : NULL;
+	if (name) {
+		struct passwd *pw = getpwnam(name);
+		if (pw) { uid = pw->pw_uid; gid = pw->pw_gid; }
+	}
+}
+
+static void split_path(const char *path, std::string &dir, std::string &base)
+{
+	const char *sl = strrchr(path, '/');
+	if (!sl) { dir = "."; base = path; return; }
+	dir = sl == path ? std::string("/") : std::string(path, sl - path);
+	base = sl + 1;
+}
+
+bool snapshot_trusted_dir(const char *dir, std::string &why, std::string *real_out)
+{
+	uid_t uid; gid_t gid;
+	owner_ids(uid, gid);
+	char *real = realpath(dir, NULL);
+	if (!real) { why = std::string(dir) + ": " + strerror(errno); return false; }
+	std::string p = real;
+	free(real);
+	if (real_out) *real_out = p;
+	for (bool leaf = true; ; leaf = false) {
+		struct stat st;
+		if (lstat(p.c_str(), &st) < 0) { why = p + ": " + strerror(errno); return false; }
+		if (!S_ISDIR(st.st_mode)) { why = p + " is not a directory"; return false; }
+		if (st.st_uid != uid && st.st_uid != 0) {
+			why = p + " belongs to another user (uid " + std::to_string(st.st_uid) + ")";
+			return false;
+		}
+		if ((st.st_mode & 022) && (leaf || !(st.st_mode & S_ISVTX))) {
+			char m[16];
+			snprintf(m, sizeof m, "%04o", (unsigned)(st.st_mode & 07777));
+			why = p + " can be written by other users (mode " + m + ")";
+			return false;
+		}
+		if (p == "/") break;
+		size_t sl = p.rfind('/');
+		p = sl == 0 ? std::string("/") : p.substr(0, sl);
+	}
+	return true;
+}
+
+static int open_dir(const char *dir, std::string &why, std::string *real = NULL)
+{
+	std::string r;
+	if (!snapshot_trusted_dir(dir, why, &r)) return -1;
+	int fd = open(r.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) why = r + ": " + strerror(errno);
+	if (real) *real = r;
+	return fd;
+}
+
+// A file for the owner: chown it if root creates it on the owner's behalf
+static void give_to_owner(int fd)
+{
+	uid_t uid; gid_t gid;
+	owner_ids(uid, gid);
+	if (geteuid() == 0 && uid != 0)
+		fchown(fd, uid, gid);
+}
+
+int snapshot_open_private(const char *path, bool create_new, std::string &why)
+{
+	std::string dir, base;
+	split_path(path, dir, base);
+	if (base.empty() || base == "." || base == "..") { why = "not a file name"; return -1; }
+	int dfd = open_dir(dir.c_str(), why);
+	if (dfd < 0) return -1;
+	int fd = openat(dfd, base.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	bool created = fd >= 0;
+	if (fd < 0 && errno == EEXIST && !create_new)
+		fd = openat(dfd, base.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+	int err = errno;
+	close(dfd);
+	if (fd < 0) { why = strerror(err); if (err == ELOOP) why += " (a symbolic link)"; return -1; }
+	if (created) {
+		give_to_owner(fd);
+		return fd;
+	}
+	uid_t uid; gid_t gid;
+	owner_ids(uid, gid);
+	struct stat st;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != uid) {
+		why = "exists and is not a regular file of the user's own with one link";
+		close(fd);
+		return -1;
+	}
+	if (st.st_mode & 077)
+		fchmod(fd, st.st_mode & 0700);
+	return fd;
+}
+
+// A file macbox only reads and trusts (a snapshot): owner or root, nobody
+// else may write it or its directory
+static int open_trusted(const char *path, std::string &why)
+{
+	std::string dir, base;
+	split_path(path, dir, base);
+	int dfd = open_dir(dir.c_str(), why);
+	if (dfd < 0) return -1;
+	int fd = openat(dfd, base.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	int err = errno;
+	close(dfd);
+	if (fd < 0) { why = strerror(err); if (err == ELOOP) why += " (a symbolic link)"; return -1; }
+	uid_t uid; gid_t gid;
+	owner_ids(uid, gid);
+	struct stat st;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) why = "not a regular file";
+	else if (st.st_uid != uid && st.st_uid != 0) why = "belongs to another user (uid " + std::to_string(st.st_uid) + ")";
+	else if (st.st_mode & 022) why = "can be written by other users";
+	else if (st.st_nlink != 1) why = "has more than one link";
+	else return fd;
+	close(fd);
+	return -1;
+}
 
 
 /*
@@ -302,16 +436,19 @@ bool snapshot_restoring(void) { return opt_restore != NULL; }
 static int snap_fd = -1;
 static snap_header snap_hdr;
 static uint8 *snap_state;		// state area (anonymous mmap, low)
-struct chunk_ref { char tag[4]; const uint8 *p; uint32 n; };
-static std::vector<chunk_ref> chunks;
+static size_t snap_state_map;
+static std::vector<snap_chunk> chunks;
 static uint32 fb_addr, fb_len, fb_x, fb_y, fb_bpp, fb_bpr;
 static uint32 scratch_addr;
 static int ctl_fd = -1;
+static int snap_dirfd = -1;		// snapshot directory (snapshots, screenshots)
+static std::string save_name;	// --snapshot-save: its name in there
+static std::string snap_dir;	// its real path
 
 static bool find_chunk(const char *tag, SnapReader &r)
 {
 	for (size_t i = 0; i < chunks.size(); i++)
-		if (!memcmp(chunks[i].tag, tag, 4)) { r = SnapReader(chunks[i].p, chunks[i].n); return true; }
+		if (!memcmp(chunks[i].tag, tag, 4)) { r = SnapReader(snap_state + chunks[i].off, chunks[i].len); return true; }
 	r = SnapReader();
 	return false;
 }
@@ -345,39 +482,42 @@ static bool reserve(uint32 addr, uint32 len, const char *what)
 
 static bool load_snapshot(void)
 {
-	snap_fd = open(opt_restore, O_RDONLY);
-	if (snap_fd < 0) { fprintf(stderr, "macbox: restore: %s: %s\n", opt_restore, strerror(errno)); return false; }
+	std::string why;
+	snap_fd = open_trusted(opt_restore, why);
+	if (snap_fd < 0) {
+		fprintf(stderr, "macbox: restore: refusing %s: %s\n"
+		        "  (a snapshot runs as code: it must belong to you or root, in a directory only you or root can write)\n",
+		        opt_restore, why.c_str());
+		return false;
+	}
+	struct stat st;
+	uint8 raw[sizeof(snap_header)];
+	if (fstat(snap_fd, &st) < 0 || !read_full(snap_fd, raw, st.st_size < (off_t)sizeof raw ? 0 : sizeof raw, 0)) {
+		fprintf(stderr, "macbox: restore: %s: cannot read the header\n", opt_restore);
+		return false;
+	}
 	snap_header &h = snap_hdr;
-	if (!read_full(snap_fd, &h, sizeof h, 0) || memcmp(h.magic, SNAP_MAGIC, 8)) {
-		fprintf(stderr, "macbox: restore: %s is not a macbox snapshot\n", opt_restore);
+	const char *e = snap_header_check(raw, st.st_size, h);
+	if (e) {
+		fprintf(stderr, "macbox: restore: %s: %s\n", opt_restore, e);
 		return false;
 	}
-	uint32 crc = h.crc;
-	h.crc = 0;
-	if (h.version != SNAP_VERSION || h.header_size != sizeof h || crc != snapshot_crc32(0, &h, sizeof h)) {
-		fprintf(stderr, "macbox: restore: %s: header version %u or checksum wrong\n", opt_restore, h.version);
-		return false;
-	}
-	h.crc = crc;
 	// The state holds the screen pixels (hundreds of KB): a malloc that size
 	// is an mmap in the top-down area, where the origin had its frame
 	// buffer. Put it low (above Mac RAM) so the frame buffer and scratch
-	// addresses can still be reserved.
-	void *sp = mmap((void *)0x40000000, h.state_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	// addresses can still be reserved. state_len is at most SNAP_STATE_MAX.
+	snap_state_map = (h.state_len + 4095) & ~(size_t)4095;
+	void *sp = mmap((void *)0x40000000, snap_state_map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	snap_state = sp == MAP_FAILED ? NULL : (uint8 *)sp;
 	if (!snap_state || !read_full(snap_fd, snap_state, h.state_len, h.state_off) ||
 	    snapshot_crc32(0, snap_state, h.state_len) != h.state_crc) {
 		fprintf(stderr, "macbox: restore: %s: device state damaged (CRC)\n", opt_restore);
 		return false;
 	}
-	for (const uint8 *p = snap_state; p + 8 <= snap_state + h.state_len; ) {
-		chunk_ref c;
-		memcpy(c.tag, p, 4);
-		memcpy(&c.n, p + 4, 4);
-		c.p = p + 8;
-		if (c.p + c.n > snap_state + h.state_len) break;
-		chunks.push_back(c);
-		p = c.p + ((c.n + 3) & ~3);
+	if ((e = snap_parse_chunks(snap_state, h.state_len, chunks)) != NULL ||
+	    (e = snap_validate(h, snap_state, chunks, NULL)) != NULL) {
+		fprintf(stderr, "macbox: restore: %s: invalid snapshot: %s\n", opt_restore, e);
+		return false;
 	}
 	// Bindings that can be checked before init
 	uint8 id[20];
@@ -393,34 +533,124 @@ static bool load_snapshot(void)
 		return false;
 	}
 	SnapReader r;
-	if (!find_chunk("BIND", r)) return false;
+	find_chunk("BIND", r);
 	std::string want = r.str(), have = prefs_binding();
 	if (want != have) {
 		fprintf(stderr, "macbox: restore: prefs differ from the snapshot's.\n  snapshot:\n%s  now:\n%s", want.c_str(), have.c_str());
 		return false;
 	}
-	if (!find_chunk("SCRN", r)) return false;
+	find_chunk("SCRN", r);		// validated: snapshot_format.cpp check_screen
 	fb_addr = r.u32(); fb_len = r.u32(); fb_x = r.u32(); fb_y = r.u32(); fb_bpp = r.u32(); fb_bpr = r.u32();
-	if (!find_chunk("SCRA", r)) return false;
+	find_chunk("SCRA", r);
 	scratch_addr = r.u32();
 	return !r.bad;
 }
 
+// The control FIFO: the owner's own, mode 0600, in a trusted directory.
+// An existing path that is anything else is refused, not replaced.
 static bool open_ctl(void)
 {
-	struct stat st;
-	if (stat(opt_ctl, &st) < 0 && mkfifo(opt_ctl, 0600) < 0) {
-		fprintf(stderr, "macbox: cannot create control FIFO %s: %s\n", opt_ctl, strerror(errno));
+	std::string dir, base, why;
+	split_path(opt_ctl, dir, base);
+	int dfd = open_dir(dir.c_str(), why);
+	if (dfd < 0) {
+		fprintf(stderr, "macbox: control FIFO %s: %s\n", opt_ctl, why.c_str());
 		return false;
 	}
-	ctl_fd = open(opt_ctl, O_RDWR | O_NONBLOCK);
-	if (ctl_fd < 0) { fprintf(stderr, "macbox: cannot open %s: %s\n", opt_ctl, strerror(errno)); return false; }
+	struct stat st;
+	if (fstatat(dfd, base.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0) {
+		if (errno != ENOENT || mkfifoat(dfd, base.c_str(), 0600) < 0) {
+			fprintf(stderr, "macbox: cannot create control FIFO %s: %s\n", opt_ctl, strerror(errno));
+			close(dfd);
+			return false;
+		}
+		uid_t uid; gid_t gid;
+		owner_ids(uid, gid);
+		if (geteuid() == 0 && uid != 0)
+			fchownat(dfd, base.c_str(), uid, gid, AT_SYMLINK_NOFOLLOW);
+	}
+	ctl_fd = openat(dfd, base.c_str(), O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+	close(dfd);
+	uid_t uid; gid_t gid;
+	owner_ids(uid, gid);
+	if (ctl_fd < 0 || fstat(ctl_fd, &st) < 0 || !S_ISFIFO(st.st_mode) || st.st_uid != uid || (st.st_mode & 077)) {
+		fprintf(stderr, "macbox: refusing control FIFO %s: it must be a FIFO of uid %u with mode 0600 (%s)\n",
+		        opt_ctl, (unsigned)uid, ctl_fd < 0 ? strerror(errno) : "it is not");
+		if (ctl_fd >= 0) close(ctl_fd);
+		ctl_fd = -1;
+		return false;
+	}
 	printf("macbox: control FIFO %s\n", opt_ctl);
 	return true;
 }
 
+// A target for "snapshot NAME" / "screenshot NAME": a plain name, or a path
+// whose directory is the snapshot directory
+static bool target_name(const char *arg, std::string &name)
+{
+	std::string dir, base;
+	split_path(arg, dir, base);
+	if (base.empty() || base == "." || base == ".." || base[0] == '.')
+		return false;
+	if (strchr(arg, '/')) {
+		char *real = realpath(dir.c_str(), NULL);
+		bool same = real && snap_dir == real;
+		free(real);
+		if (!same) return false;
+	}
+	name = base;
+	return true;
+}
+
+// Write a new file in the snapshot directory: a temporary name created with
+// O_EXCL, then renamed over NAME (rename replaces a link, never follows it)
+struct dir_file {
+	std::string name, tmp;
+	int fd;
+	dir_file() : fd(-1) {}
+	bool create(const std::string &n) {
+		name = n;
+		static unsigned seq;
+		char t[64];
+		snprintf(t, sizeof t, ".new.%u.%u", (unsigned)getpid(), ++seq);
+		tmp = std::string(t);
+		fd = openat(snap_dirfd, tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		return fd >= 0;
+	}
+	bool commit(void) {
+		struct stat st;
+		if (fstatat(snap_dirfd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
+			errno = EEXIST;
+			abort_();
+			return false;
+		}
+		if (renameat(snap_dirfd, tmp.c_str(), snap_dirfd, name.c_str()) < 0) { int e = errno; abort_(); errno = e; return false; }
+		return true;
+	}
+	void abort_(void) { unlinkat(snap_dirfd, tmp.c_str(), 0); }
+};
+
 bool snapshot_early_init(void)
 {
+	if (!active)
+		return true;
+	if (opt_save || opt_ctl) {
+		// The snapshot directory: --snapshot-dir, else where --snapshot-save
+		// or the FIFO is
+		std::string d, b, why;
+		if (opt_dir) d = opt_dir;
+		else split_path(opt_save ? opt_save : opt_ctl, d, b);
+		snap_dirfd = open_dir(d.c_str(), why, &snap_dir);
+		if (snap_dirfd < 0) {
+			fprintf(stderr, "macbox: snapshot directory %s: %s\n", d.c_str(), why.c_str());
+			return false;
+		}
+		if (opt_save && !target_name(opt_save, save_name)) {
+			fprintf(stderr, "macbox: --snapshot-save %s: must be a file name in the snapshot directory %s\n", opt_save, snap_dir.c_str());
+			return false;
+		}
+		printf("macbox: snapshot directory %s\n", snap_dir.c_str());
+	}
 	if (opt_ctl && !open_ctl())
 		return false;
 	if (opt_save && (opt_overlay || opt_restore)) {
@@ -439,8 +669,16 @@ bool snapshot_early_init(void)
 		if (!reserve(fb_addr & ~4095, fb_len, "the screen") || !reserve(scratch_addr, SCRATCH_SIZE, "ScratchMem"))
 			return false;
 		overlay_set_snapshot_id(snap_hdr.snap_id);
-		// Each clone keeps its PRAM next to its delta
+		// Each clone keeps its PRAM next to its delta. Create it 0600 now
+		// (SaveXPRAM opens it later without O_NOFOLLOW and with mode 0666).
 		xpram_name = std::string(opt_overlay) + ".xpram";
+		std::string why;
+		int fd = snapshot_open_private(xpram_name.c_str(), false, why);
+		if (fd < 0) {
+			fprintf(stderr, "macbox: restore: PRAM file %s: %s\n", xpram_name.c_str(), why.c_str());
+			return false;
+		}
+		close(fd);
 	}
 	// Disks: the overlay layer claims them when needed. Without any of
 	// these options nothing is registered and the disk path is unchanged.
@@ -465,6 +703,49 @@ bool snapshot_early_init(void)
 
 struct out_chunk { char tag[4]; SnapBuf b; };
 
+// Floppy images: their identity (path, present, size, mtime, CRCs). The
+// snapshot refuses a writable floppy (SonySnapshotSave), so a floppy is
+// frozen like a base disk; a restore checks it is still the same medium.
+static bool floppy_idents(SnapBuf *save, SnapReader *check)
+{
+	uint32 n = 0;
+	while (PrefsFindString("floppy", n)) n++;
+	if (save) save->u32(n);
+	else if (check->u32() != n) {
+		fprintf(stderr, "macbox: restore: the snapshot has another number of floppy drives\n");
+		return false;
+	}
+	for (uint32 i = 0; i < n; i++) {
+		const char *path = PrefsFindString("floppy", i);
+		if (*path == '*') path++;
+		base_ident id;
+		memset(&id, 0, sizeof id);
+		bool present = false;
+		int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd >= 0) {
+			struct stat st;
+			uint64 size = 0;
+			if (fstat(fd, &st) == 0)
+				size = S_ISREG(st.st_mode) ? st.st_size : (ioctl(fd, BLKGETSIZE64, &size) == 0 ? size : 0);
+			present = size > 0 && overlay_ident_fd(fd, 0, size, id);
+			close(fd);
+		}
+		if (save) {
+			save->str(path); save->u8(present); save->put(&id, sizeof id);
+			continue;
+		}
+		std::string want_path = check->str();
+		bool want_present = check->u8();
+		base_ident want;
+		check->get(&want, sizeof want);
+		if (check->bad || want_path != path || want_present != present || memcmp(&want, &id, sizeof id)) {
+			fprintf(stderr, "macbox: restore: floppy %s differs from the snapshot's\n", path);
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool save_all(std::vector<out_chunk> &out, M68kRegisters *r, uint16 saved_sr)
 {
 	struct { const char *tag; bool (*fn)(SnapBuf &); } devs[] = {
@@ -474,7 +755,7 @@ static bool save_all(std::vector<out_chunk> &out, M68kRegisters *r, uint16 saved
 		{"AUDI", AudioSnapshotSave},
 	};
 	out.resize(0);
-	out.reserve(20);
+	out.reserve(32);		// references into out stay valid
 	#define ADD(t) do { out.push_back(out_chunk()); memcpy(out.back().tag, t, 4); } while (0)
 
 	ADD("CPU ");
@@ -486,6 +767,9 @@ static bool save_all(std::vector<out_chunk> &out, M68kRegisters *r, uint16 saved
 	macbox_fpu_save(fpu);
 	cpu.put(fpu, sizeof fpu);
 	cpu.put(r, 70);		// the register block itself (also in RAM; for the log)
+
+	ADD("IRQF");		// interrupt sources pending at the safe point
+	out.back().b.u32(InterruptFlags);
 
 	ADD("BIND");
 	out.back().b.str(prefs_binding().c_str());
@@ -519,7 +803,8 @@ static bool save_all(std::vector<out_chunk> &out, M68kRegisters *r, uint16 saved
 		SnapBuf &b = out.back().b;
 		b.u8(p != NULL);
 		if (!p) continue;
-		b.u8(p->is_open); b.u8(p->cum_errors); b.u8(p->read_done); b.u8(p->write_done);
+		bool o = p->is_open;		// the done flags are uninitialised until the port opens
+		b.u8(o); b.u8(p->cum_errors); b.u8(o && p->read_done); b.u8(o && p->write_done);
 		b.u32(p->input_dt); b.u32(p->output_dt);
 	}
 
@@ -535,17 +820,23 @@ static bool save_all(std::vector<out_chunk> &out, M68kRegisters *r, uint16 saved
 	for (int i = 0; i < n; i++)
 		if (!overlay_check_base(i, &out.back().b, NULL))
 			return false;
+
+	ADD("FLPB");
+	if (!floppy_idents(&out.back().b, NULL))
+		return false;
 	#undef ADD
 	return true;
 }
 
-// Write the snapshot file: header, state chunks, RAM image (zero pages as holes)
-static bool write_snapshot(const char *path, std::vector<out_chunk> &chunks_out, uint64 snap_id)
+// Write the snapshot file NAME in the snapshot directory: header, state
+// chunks, RAM image (zero pages as holes). Mode 0600: it holds all Mac RAM.
+static bool write_snapshot(const std::string &name, std::vector<out_chunk> &chunks_out, uint64 snap_id)
 {
 	double t0 = mono_now();
-	std::string tmp = std::string(path) + ".tmp";
-	int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0) { fprintf(stderr, "macbox: snapshot: %s: %s\n", tmp.c_str(), strerror(errno)); return false; }
+	const char *path = name.c_str();
+	dir_file out;
+	if (!out.create(name)) { fprintf(stderr, "macbox: snapshot: %s/%s: %s\n", snap_dir.c_str(), out.tmp.c_str(), strerror(errno)); return false; }
+	int fd = out.fd;
 
 	snap_header h;
 	memset(&h, 0, sizeof h);
@@ -570,6 +861,19 @@ static bool write_snapshot(const char *path, std::vector<out_chunk> &chunks_out,
 	h.state_crc = snapshot_crc32(0, &st.v[0], st.v.size());
 	h.ram_off = (h.state_off + h.state_len + 4095) & ~(uint64)4095;
 	h.ram_len = RAMSize + ROM_AREA;
+	h.ram_size = RAMSize;
+	// The restore validates every chunk; check the same here so a layout
+	// mismatch between a device's save code and snapshot_format.cpp shows
+	// at once instead of as a snapshot that cannot be restored
+	std::vector<snap_chunk> parsed;
+	const char *e = st.v.size() > SNAP_STATE_MAX ? "state area too large" : snap_parse_chunks(&st.v[0], st.v.size(), parsed);
+	if (!e) e = snap_validate(h, &st.v[0], parsed, NULL);
+	if (e) {
+		fprintf(stderr, "macbox: snapshot: the saved state does not validate: %s\n", e);
+		close(fd);
+		out.abort_();
+		return false;
+	}
 	bool ok = write_full(fd, &st.v[0], st.v.size(), h.state_off);
 
 	// RAM + ROM area: skip zero pages, batch runs of non-zero pages
@@ -600,7 +904,6 @@ static bool write_snapshot(const char *path, std::vector<out_chunk> &chunks_out,
 	rom_ident(h.rom_size, h.rom_checksum, h.rom_crc64k);
 	get_build_id(h.build_id);
 	h.cpu_type = CPUType;
-	h.ram_size = RAMSize;
 	h.pages_nonzero = nonzero;
 	std::string app = cur_app_name();
 	strncpy(h.app, app.c_str(), sizeof h.app - 1);
@@ -608,13 +911,17 @@ static bool write_snapshot(const char *path, std::vector<out_chunk> &chunks_out,
 	h.crc = snapshot_crc32(0, &h, sizeof h);
 	ok = ok && write_full(fd, &h, sizeof h, 0) && fsync(fd) == 0;
 	close(fd);
-	if (!ok || rename(tmp.c_str(), path) < 0) {
+	if (!ok) {
 		fprintf(stderr, "macbox: snapshot: writing %s failed: %s\n", path, strerror(errno));
-		unlink(tmp.c_str());
+		out.abort_();
 		return false;
 	}
-	printf("macbox: snapshot %016llx written to %s in %.2f s: RAM+ROM %u KB (%u KB non-zero), state %u bytes, front app \"%s\"\n",
-	       (unsigned long long)snap_id, path, mono_now() - t0, (unsigned)(h.ram_len >> 10), nonzero * 4,
+	if (!out.commit()) {
+		fprintf(stderr, "macbox: snapshot: cannot rename it to %s/%s: %s\n", snap_dir.c_str(), path, strerror(errno));
+		return false;
+	}
+	printf("macbox: snapshot %016llx written to %s/%s in %.2f s: RAM+ROM %u KB (%u KB non-zero), state %u bytes, front app \"%s\"\n",
+	       (unsigned long long)snap_id, snap_dir.c_str(), path, mono_now() - t0, (unsigned)(h.ram_len >> 10), nonzero * 4,
 	       (unsigned)h.state_len, h.app);
 	return true;
 }
@@ -628,7 +935,7 @@ static uint64 new_snap_id(void)
 	return id;
 }
 
-static bool take_snapshot(M68kRegisters *r, const char *path, bool exit_after)
+static bool take_snapshot(M68kRegisters *r, const std::string &name, bool exit_after)
 {
 	snapshot_refusal = NULL;
 	uint16 saved_sr = ReadMacInt16((uint32)r - 2);	// EmulOpTrampoline's saved virtual SR
@@ -645,7 +952,7 @@ static bool take_snapshot(M68kRegisters *r, const char *path, bool exit_after)
 		return false;
 	if (!overlay_sync_bases()) { snapshot_refusal = "disk sync failed"; return false; }
 	uint64 id = new_snap_id();
-	if (!write_snapshot(path, out, id)) { snapshot_refusal = "write failed"; return false; }
+	if (!write_snapshot(name, out, id)) { snapshot_refusal = "write failed"; return false; }
 	printf("macbox: snapshot taken %.3f s after start (save %.2f s), registers at %08x, pc %08x, sr %04x\n",
 	       t0 - t_start, mono_now() - t0, (unsigned)(uint32)r, (unsigned)ReadMacInt32((uint32)r + 66), saved_sr);
 	if (exit_after) {
@@ -653,7 +960,7 @@ static bool take_snapshot(M68kRegisters *r, const char *path, bool exit_after)
 		QuitEmulator();
 	}
 	// Keep running, but the base disks are frozen now: continue on a delta
-	std::string od = std::string(path) + ".origin.delta";
+	std::string od = snap_dir + "/" + name + ".origin.delta";
 	if (!overlay_switch_to_delta(od.c_str(), id)) {
 		fprintf(stderr, "macbox: cannot switch to %s after the snapshot; exiting to keep the base frozen\n", od.c_str());
 		QuitEmulator();
@@ -668,7 +975,7 @@ static bool take_snapshot(M68kRegisters *r, const char *path, bool exit_after)
 
 static bool restored, restored_logged, finder_logged;
 static double finder_since;
-static std::string pending_path;
+static std::string pending_path;		// a name in the snapshot directory
 static bool pending_exit, auto_done;
 static const char *last_refusal;
 
@@ -685,11 +992,23 @@ static void ctl_poll(M68kRegisters *r)
 		*nl = 0;
 		char cmd[32] = "", arg[900] = "";
 		sscanf(buf, "%31s %899s", cmd, arg);
-		if (!strcmp(cmd, "snapshot") || !strcmp(cmd, "snapshot-exit")) {
-			if (*arg) { pending_path = arg; pending_exit = !strcmp(cmd, "snapshot-exit"); }
-			printf("macbox: control: %s %s\n", cmd, arg);
-		} else if (!strcmp(cmd, "screenshot") && *arg) {
-			printf("macbox: control: screenshot %s: %s\n", arg, ScreenSnapshotPPM(arg) ? "ok" : "failed");
+		std::string name;
+		bool is_snap = !strcmp(cmd, "snapshot") || !strcmp(cmd, "snapshot-exit");
+		if ((is_snap || !strcmp(cmd, "screenshot")) && (!*arg || !target_name(arg, name))) {
+			printf("macbox: control: %s %s: refused: give a file name in the snapshot directory %s\n",
+			       cmd, arg, snap_dir.c_str());
+		} else if (is_snap) {
+			pending_path = name;
+			pending_exit = !strcmp(cmd, "snapshot-exit");
+			printf("macbox: control: %s %s\n", cmd, name.c_str());
+		} else if (!strcmp(cmd, "screenshot")) {
+			dir_file f;
+			bool ok = f.create(name);
+			if (ok) {
+				ok = ScreenSnapshotPPM(f.fd);		// closes the fd
+				ok = ok ? f.commit() : (f.abort_(), false);
+			}
+			printf("macbox: control: screenshot %s/%s: %s\n", snap_dir.c_str(), name.c_str(), ok ? "ok" : strerror(errno));
 		} else if (!strcmp(cmd, "quit")) {
 			printf("macbox: control: quit\n");
 			QuitEmulator();
@@ -705,6 +1024,15 @@ void snapshot_emulop_done(uint16 opcode, M68kRegisters *r)
 {
 	if (opcode != M68K_EMUL_OP_IDLE_TIME || snapshot_emulop_depth != 0)
 		return;
+	if (!active) {
+		// Without snapshot options only the one "Finder idle" line (boot
+		// time): no clock call or allocation per idle point (about 260/s)
+		if (!finder_logged && finder_in_front()) {
+			finder_logged = true;
+			printf("macbox: Finder idle %.3f s after start\n", mono_now() - t_start);
+		}
+		return;
+	}
 	double now = mono_now();
 	static uint32 idle_points;
 	static double last_status;
@@ -719,7 +1047,7 @@ void snapshot_emulop_done(uint16 opcode, M68kRegisters *r)
 		printf("macbox: restore: first idle point %.3f s after start, front app \"%s\"\n",
 		       now - t_start, cur_app_name().c_str());
 	}
-	if (!finder_logged && cur_app_name() == "Finder") {
+	if (!finder_logged && finder_in_front()) {
 		finder_logged = true;
 		finder_since = now;
 		printf("macbox: Finder idle %.3f s after start%s\n", now - t_start, restored ? " (restored)" : "");
@@ -729,14 +1057,14 @@ void snapshot_emulop_done(uint16 opcode, M68kRegisters *r)
 	if (opt_save && !auto_done && pending_path.empty()) {
 		bool go = false;
 		if (opt_when == WHEN_FINDER)
-			go = finder_logged && cur_app_name() == "Finder" && now - finder_since >= opt_when_secs;
+			go = finder_logged && finder_in_front() && now - finder_since >= opt_when_secs;
 		else if (opt_when == WHEN_IDLE)
 			go = now - t_start >= opt_when_secs;
-		if (go) { pending_path = opt_save; pending_exit = opt_exit; auto_done = true; }
+		if (go) { pending_path = save_name; pending_exit = opt_exit; auto_done = true; }
 	}
 	if (!pending_path.empty()) {
 		std::string path = pending_path;
-		if (take_snapshot(r, path.c_str(), pending_exit)) {
+		if (take_snapshot(r, path, pending_exit)) {
 			pending_path.clear();
 			last_refusal = NULL;
 		} else if (snapshot_refusal && !strcmp(snapshot_refusal, "write failed")) {
@@ -760,6 +1088,7 @@ void snapshot_emulop_done(uint16 opcode, M68kRegisters *r)
 static M68kRegisters *resume_regs;
 static uint16 resume_sr;
 static uint8 resume_fpu[FPU_STATE];
+static uint32 resume_irq;
 
 bool snapshot_restore_prepare(uint8 *scratch_base, uint32 scratch_size)
 {
@@ -784,6 +1113,9 @@ bool snapshot_restore_prepare(uint8 *scratch_base, uint32 scratch_size)
 	for (uint32 i = 0; i < nd; i++)
 		if (!overlay_check_base(i, NULL, &r))
 			return false;
+	find_chunk("FLPB", r);
+	if (!floppy_idents(NULL, &r))
+		return false;
 
 	// Mac RAM + ROM: private file mapping over the anonymous one
 	void *m = mmap((void *)0, h.ram_len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, snap_fd, h.ram_off);
@@ -859,18 +1191,34 @@ bool snapshot_restore_prepare(uint8 *scratch_base, uint32 scratch_size)
 		fprintf(stderr, "macbox: restore: saved registers not found on the Mac stack\n");
 		return false;
 	}
+	find_chunk("IRQF", r);
+	resume_irq = r.u32();
 	restored = true;
 	double t1 = mono_now();
 	printf("macbox: restore: snapshot %016llx (front app \"%s\", %u KB non-zero RAM): init %.3f s, map %.3f s, devices %.3f s; resuming at pc %08x\n",
 	       (unsigned long long)h.snap_id, h.app, h.pages_nonzero * 4, t0 - t_start, t_map - t0, t1 - t_map,
 	       (unsigned)ReadMacInt32((uint32)resume_regs + 66));
 	FlushCodeCache(NULL, 0);
+	// Nothing points into the state area any more (each device copied what
+	// it needs): give the memory back (hundreds of KB: the screen pixels)
+	chunks.clear();
+	munmap(snap_state, snap_state_map);
+	snap_state = NULL;
 	return true;
 }
 
 void snapshot_resume(void)
 {
+	// Open ExtFS forks are reopened only now: with the accounts work macbox
+	// has given up root by this point, so a snapshot cannot make root open
+	// a file for the user
+	if (!ExtFSSnapshotReopen()) {
+		fprintf(stderr, "macbox: restore: cannot reopen the open files of the Unix volume; giving up\n");
+		exit(1);
+	}
 	macbox_mac_resets = 1;			// the boot reset happened before the snapshot: a Restart ends macbox
+	if (resume_irq)					// interrupt sources pending at the safe point
+		SetInterruptFlag(resume_irq);
 	macbox_vcpu.sr = resume_sr;		// = EmulatedSR
 	macbox_vcpu.pending = InterruptFlags ? 1 << 1 : 0;
 	printf("macbox: restore: resumed %.3f s after start\n", mono_now() - t_start);

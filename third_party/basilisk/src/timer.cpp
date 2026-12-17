@@ -699,6 +699,11 @@ bool TimerSnapshotSave(SnapBuf &b)
 	for (TMDesc *d = tmDescList; d; d = d->next) {
 		b.u32(d->task);
 		int64 rel = ((int64)d->wakeup.tv_sec - now.tv_sec) * 1000000000LL + ((int64)d->wakeup.tv_nsec - now.tv_nsec);
+		// A task that was installed but never primed has an uninitialised
+		// wakeup (alloc_desc), which can be anything. Clamp to +-1e18 ns
+		// (31 years): what the restore validates, far from int64 overflow.
+		if (rel < -1000000000000000000LL) rel = -1000000000000000000LL;
+		if (rel > 1000000000000000000LL) rel = 1000000000000000000LL;
 		b.u64((uint64)rel);
 	}
 	return true;

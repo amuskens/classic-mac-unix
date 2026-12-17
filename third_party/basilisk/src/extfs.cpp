@@ -2360,8 +2360,21 @@ bool ExtFSSnapshotSave(SnapBuf &b)
 	return true;
 }
 
+// Mac memory for snap_fcb_offset_ok
+struct extfs_mac_mem : snap_mem {
+	uint16 rd16(uint32 a) { return ReadMacInt16(a); }
+	uint32 rd32(uint32 a) { return ReadMacInt32(a); }
+};
+
+// Open forks to reopen in ExtFSSnapshotReopen (after the privilege drop)
+struct extfs_reopen { uint32 fcb; FSItem *item; bool rsrc; int mode; };
+static std::vector<extfs_reopen> extfs_pending;
+
 bool ExtFSSnapshotRestore(SnapReader &r)
 {
+	// The chunk was validated (snapshot_format.cpp check_extfs): item names
+	// are single path components, parents come before children, ids are
+	// unique, modes are -1/O_RDONLY/O_WRONLY/O_RDWR
 	bool was_ready = r.u8();
 	if (!was_ready)
 		return r.done() && !ready;
@@ -2381,40 +2394,57 @@ bool ExtFSSnapshotRestore(SnapReader &r)
 		q->id = r.u32(); q->parent_id = r.u32();
 		std::string name = r.str();
 		q->name = new char[name.size() + 1];
-		strcpy(q->name, name.c_str());
+		memcpy(q->name, name.c_str(), name.size() + 1);
 		r.get(q->guest_name, 32);
 		q->guest_name[31] = 0;
 		q->mtime = 0;
 		q->cache_dircount = 0;
-		q->parent = NULL;
+		// parents precede their children (validated)
+		q->parent = q->parent_id ? find_fsitem_by_id(q->parent_id) : NULL;
+		if (i >= 2 && (!q->parent || !snap_name_ok(name))) r.bad = true;
 		if (last_fs_item) last_fs_item->next = q; else first_fs_item = q;
 		last_fs_item = q;
 	}
-	for (FSItem *q = first_fs_item; q; q = q->next)
-		q->parent = q->parent_id ? find_fsitem_by_id(q->parent_id) : NULL;
+	if (r.bad || !first_fs_item || first_fs_item->id != ROOT_PARENT_ID || !first_fs_item->next ||
+	    first_fs_item->next->id != ROOT_ID)
+		return false;
 	uint32 nopen = r.u32();
 	uint32 fcbs = ReadMacInt32(0x34e);
+	extfs_mac_mem mem;
+	extfs_pending.clear();
 	for (uint32 i = 0; i < nopen && !r.bad; i++) {
 		uint32 off = r.u32(), id = r.u32();
 		bool rsrc = r.u8();
 		int mode = (int)r.u32();
-		uint32 fcb = fcbs + off;
 		FSItem *item = find_fsitem_by_id(id);
-		if (!item || ReadMacInt32(fcb + fcbFlNm) != id) {
-			fprintf(stderr, "macbox: restore: ExtFS FCB %08x does not match file %u\n", fcb, id);
+		if (!snap_fcb_offset_ok(off, RAMSize, mem) || !item || ReadMacInt32(fcbs + off + fcbFlNm) != id ||
+		    (mode != -1 && mode != O_RDONLY && mode != O_WRONLY && mode != O_RDWR)) {
+			fprintf(stderr, "macbox: restore: ExtFS FCB at offset %u does not match file %u\n", off, id);
 			return false;
 		}
+		extfs_reopen e = { fcbs + off, item, rsrc, mode };
+		extfs_pending.push_back(e);
+		WriteMacInt32(fcbs + off + fcbCatPos, (uint32)-1);	// no descriptor until reopened
+	}
+	return r.done();
+}
+
+bool ExtFSSnapshotReopen(void)
+{
+	for (size_t i = 0; i < extfs_pending.size(); i++) {
+		extfs_reopen &e = extfs_pending[i];
 		int fd = -1;
-		if (mode >= 0) {
-			get_path_for_fsitem(item);
-			fd = rsrc ? open_rfork(full_path, mode) : open(full_path, mode);
+		if (e.mode >= 0) {
+			get_path_for_fsitem(e.item);
+			fd = e.rsrc ? open_rfork(full_path, e.mode) : open(full_path, e.mode);
 			if (fd < 0) {
-				fprintf(stderr, "macbox: restore: cannot reopen %s%s: %s\n", full_path, rsrc ? " (resource fork)" : "", strerror(errno));
+				fprintf(stderr, "macbox: restore: cannot reopen %s%s: %s\n", full_path, e.rsrc ? " (resource fork)" : "", strerror(errno));
 				return false;
 			}
 		}
-		WriteMacInt32(fcb + fcbCatPos, fd);
+		WriteMacInt32(e.fcb + fcbCatPos, fd);
 	}
-	if (nopen) printf("macbox: restore: reopened %u ExtFS fork(s)\n", nopen);
-	return r.done();
+	if (!extfs_pending.empty()) printf("macbox: restore: reopened %u ExtFS fork(s)\n", (unsigned)extfs_pending.size());
+	extfs_pending.clear();
+	return true;
 }

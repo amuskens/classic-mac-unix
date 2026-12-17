@@ -659,8 +659,19 @@ bool DiskSnapshotRestore(SnapReader &r)
 		return false;
 	}
 	for (drive_vec::iterator i = drives.begin(); i != drives.end(); ++i) {
-		i->num = r.u32(); i->start_byte = r.u64(); i->num_blocks = r.u32();
-		i->to_be_mounted = r.u8(); i->read_only = r.u8(); i->status = r.u32();
+		i->num = r.u32();
+		// The HFS partition DiskOpen found: it must lie on this medium
+		loff_t start = r.u64(); uint32 blocks = r.u32();
+		loff_t size = i->fh ? SysGetFileSize(i->fh) : 0;
+		if (start < 0 || (start & 511) || start > size || (loff_t)blocks * 512 > size - start) {
+			fprintf(stderr, "macbox: restore: the snapshot's disk partition is not on this medium\n");
+			return false;
+		}
+		i->start_byte = start; i->num_blocks = blocks;
+		i->to_be_mounted = r.u8();
+		bool ro = r.u8();
+		i->read_only = i->read_only || ro;	// never make a read-only medium writable
+		i->status = r.u32();
 	}
 	return r.done();
 }

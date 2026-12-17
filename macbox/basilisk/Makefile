@@ -16,7 +16,7 @@ COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial
          ether sony disk cdrom scsi video audio extfs user_strings prefs prefs_items slot_rom
 UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix ether_unix
 DUMMY  = audio_dummy scsi_dummy serial_dummy clip_dummy
-LOCAL  = main_macbox video_fbdev net_macbox snapshot_macbox disk_overlay
+LOCAL  = main_macbox video_fbdev net_macbox snapshot_macbox snapshot_format disk_overlay
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
@@ -61,7 +61,7 @@ $(OBJ)/snapshot_asm.o: snapshot_asm.S
 	@mkdir -p $(OBJ)
 	$(CC) $(CPUFLAGS) -c $< -o $@
 # macbox snapshot (docs/snapshots.md): device save/restore code includes these
-$(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(LOCAL:%=$(OBJ)/%.o): snapshot.h $(B)/include/video.h
+$(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(LOCAL:%=$(OBJ)/%.o): snapshot.h snapshot_format.h $(B)/include/video.h
 
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox

@@ -7,6 +7,13 @@
  *  factory (sys_unix.cpp). It only claims paths registered with
  *  overlay_register(); all other opens take Basilisk's normal path.
  *
+ *  Locks (flock): a delta is held LOCK_EX by the one instance that writes
+ *  it; a base is held LOCK_SH by clones (read-only) and LOCK_EX by an origin
+ *  that still writes it (passthrough). A second writer fails to start.
+ *  Files are created 0600 (they hold the Mac's disk writes), never through
+ *  a symlink, and an existing delta must be a regular file owned by the
+ *  user macbox runs as (snapshot_open_private).
+ *
  *  Delta file layout:
  *    0       header (512 bytes, CRC32-protected)
  *    4096    bitmap: 1 bit per 512-byte block, 1 = block lives in the delta
@@ -17,6 +24,7 @@
 
 #include "sysdeps.h"
 
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <linux/fs.h>
@@ -29,16 +37,7 @@
 
 static const int BS = 512;
 static const char DELTA_MAGIC[8] = {'M','B','X','D','E','L','T','1'};
-static const uint32 DELTA_VERSION = 1;
-
-struct base_ident {
-	uint64 size;		// usable size (after any image header)
-	uint64 mtime_ns;	// regular files only, else 0
-	uint32 crc_head;	// first 64 KB
-	uint32 crc_tail;	// last 64 KB
-	uint32 is_file;
-	uint32 pad;
-};
+static const uint32 DELTA_VERSION = 2;		// 2: base_ident with crc_sample
 
 struct delta_header {
 	char magic[8];
@@ -99,9 +98,11 @@ struct disk_overlay : public disk_generic {
 	uint32 nblocks, bitmap_len;
 	loff_t data_off;
 	uint32 delta_blocks;	// blocks present in the delta
+	base_ident frozen_id;	// identity of the base once it is frozen (a delta is active)
+	bool frozen_id_valid;
 
 	disk_overlay() : base_fd(-1), delta_fd(-1), base_rw(false), ro(false), base_start(0), sz(0),
-		bitmap(NULL), nblocks(0), bitmap_len(0), data_off(0), delta_blocks(0) {}
+		bitmap(NULL), nblocks(0), bitmap_len(0), data_off(0), delta_blocks(0), frozen_id_valid(false) {}
 	virtual ~disk_overlay() {
 		if (delta_fd >= 0) { fdatasync(delta_fd); close(delta_fd); }
 		if (base_fd >= 0) close(base_fd);
@@ -164,26 +165,7 @@ struct disk_overlay : public disk_generic {
 		return len;
 	}
 
-	bool ident(base_ident &id) {
-		memset(&id, 0, sizeof id);
-		id.size = sz;
-		id.is_file = S_ISREG(base_st.st_mode);
-		if (id.is_file) {
-			struct stat st;
-			if (fstat(base_fd, &st) == 0)
-				id.mtime_ns = (uint64)st.st_mtim.tv_sec * 1000000000ULL + st.st_mtim.tv_nsec;
-		}
-		const size_t W = 65536;
-		uint8 *buf = (uint8 *)malloc(W);
-		if (!buf) return false;
-		size_t n = sz < (loff_t)W ? (size_t)sz : W;
-		bool ok = pread_full(base_fd, buf, n, base_start);
-		id.crc_head = snapshot_crc32(0, buf, n);
-		ok = ok && pread_full(base_fd, buf, n, base_start + sz - n);
-		id.crc_tail = snapshot_crc32(0, buf, n);
-		free(buf);
-		return ok;
-	}
+	bool ident(base_ident &id) { return overlay_ident_fd(base_fd, base_start, sz, id); }
 
 	bool write_header(uint64 snap_id, const base_ident &id) {
 		delta_header h;
@@ -201,7 +183,7 @@ struct disk_overlay : public disk_generic {
 	}
 
 	// Create or open the delta file; fresh = must not contain data yet
-	bool open_delta(const std::string &dpath, uint64 snap_id, bool fresh) {
+	bool open_delta(const std::string &dpath, uint64 snap_id, bool fresh, bool create_new) {
 		nblocks = (sz + BS - 1) / BS;
 		bitmap_len = (nblocks + 7) / 8;
 		data_off = 4096 + (((loff_t)bitmap_len + 4095) & ~(loff_t)4095);
@@ -209,9 +191,16 @@ struct disk_overlay : public disk_generic {
 		if (!bitmap) return false;
 		base_ident id;
 		if (!ident(id)) { fprintf(stderr, "macbox: overlay: cannot read base %s\n", path.c_str()); return false; }
-		int fd = open(dpath.c_str(), O_RDWR | O_CREAT, 0644);
-		if (fd < 0) { fprintf(stderr, "macbox: overlay: cannot open %s: %s\n", dpath.c_str(), strerror(errno)); return false; }
+		frozen_id = id;			// the base does not change while a delta is active
+		frozen_id_valid = true;
+		std::string why;
+		int fd = snapshot_open_private(dpath.c_str(), create_new, why);
+		if (fd < 0) { fprintf(stderr, "macbox: overlay: delta %s: %s\n", dpath.c_str(), why.c_str()); return false; }
 		delta_fd = fd;
+		if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+			fprintf(stderr, "macbox: overlay: delta %s is in use by another macbox (%s)\n", dpath.c_str(), strerror(errno));
+			return false;
+		}
 		delta_path = dpath;
 		struct stat st;
 		fstat(fd, &st);
@@ -233,7 +222,7 @@ struct disk_overlay : public disk_generic {
 			return false;
 		}
 		if (h.base.size != id.size || h.base.crc_head != id.crc_head || h.base.crc_tail != id.crc_tail ||
-		    (id.is_file && h.base.mtime_ns != id.mtime_ns)) {
+		    h.base.crc_sample != id.crc_sample || (id.is_file && h.base.mtime_ns != id.mtime_ns)) {
 			fprintf(stderr, "macbox: overlay: base %s changed since %s was made (size/mtime/CRC differ)\n",
 			        path.c_str(), dpath.c_str());
 			return false;
@@ -308,8 +297,15 @@ disk_generic::status disk_overlay_factory(const char *path, bool read_only, disk
 		d->base_start = 0;
 		d->sz = bytes;
 	}
+	// A clone only reads the base; the origin writes it until the snapshot
+	if (flock(d->base_fd, (d->base_rw ? LOCK_EX : LOCK_SH) | LOCK_NB) < 0) {
+		fprintf(stderr, "macbox: overlay: base %s is in use by another macbox that %s (%s)\n", path,
+		        d->base_rw ? "reads or writes it" : "writes it", strerror(errno));
+		delete d;
+		return disk_generic::DISK_INVALID;
+	}
 	if (!rg.passthrough) {
-		if (!d->open_delta(rg.delta, cur_snap_id, restoring_fresh)) {
+		if (!d->open_delta(rg.delta, cur_snap_id, restoring_fresh, false)) {
 			delete d;
 			return disk_generic::DISK_INVALID;
 		}
@@ -354,8 +350,10 @@ bool overlay_switch_to_delta(const char *prefix, uint64 snap_id)
 		if (i == 0) snprintf(p, sizeof p, "%s", prefix);
 		else snprintf(p, sizeof p, "%s.%d", prefix, (int)i);
 		unlink(p);
-		if (!d->open_delta(p, snap_id, true))
+		if (!d->open_delta(p, snap_id, true, true))
 			return false;
+		// The base is frozen from now on: let clones read it
+		flock(d->base_fd, LOCK_SH | LOCK_NB);
 	}
 	return true;
 }
@@ -367,7 +365,9 @@ bool overlay_check_base(int index, const SnapBuf *save_c, SnapReader *check)
 	disk_overlay *d = index < (int)regs.size() ? regs[index].opened : NULL;
 	base_ident id;
 	memset(&id, 0, sizeof id);
-	if (d && !d->ident(id)) {
+	if (d && d->frozen_id_valid)
+		id = d->frozen_id;
+	else if (d && !d->ident(id)) {
 		snapshot_refusal = "cannot read a disk base";
 		return false;
 	}
@@ -388,10 +388,10 @@ bool overlay_check_base(int index, const SnapBuf *save_c, SnapReader *check)
 		return false;
 	}
 	if (want.size != id.size || want.crc_head != id.crc_head || want.crc_tail != id.crc_tail ||
-	    (want.is_file && id.is_file && want.mtime_ns != id.mtime_ns)) {
-		fprintf(stderr, "macbox: restore: disk %d base %s differs from the snapshot's (%s): size %llu/%llu crc %08x/%08x %08x/%08x mtime %llu/%llu\n",
+	    want.crc_sample != id.crc_sample || want.is_file != id.is_file || (want.is_file && want.mtime_ns != id.mtime_ns)) {
+		fprintf(stderr, "macbox: restore: disk %d base %s differs from the snapshot's (%s): size %llu/%llu crc %08x/%08x %08x/%08x %08x/%08x mtime %llu/%llu\n",
 		        index, d->path.c_str(), path.c_str(), (unsigned long long)id.size, (unsigned long long)want.size,
-		        id.crc_head, want.crc_head, id.crc_tail, want.crc_tail,
+		        id.crc_head, want.crc_head, id.crc_tail, want.crc_tail, id.crc_sample, want.crc_sample,
 		        (unsigned long long)id.mtime_ns, (unsigned long long)want.mtime_ns);
 		return false;
 	}
@@ -401,12 +401,13 @@ bool overlay_check_base(int index, const SnapBuf *save_c, SnapReader *check)
 // --overlay-info DELTA: print a delta's header and how many blocks it holds
 void overlay_info(const char *dpath)
 {
-	int fd = open(dpath, O_RDONLY);
+	int fd = open(dpath, O_RDONLY | O_NOFOLLOW);
 	if (fd < 0) { printf("%s: %s\n", dpath, strerror(errno)); return; }
 	delta_header h;
 	if (!pread_full(fd, &h, sizeof h, 0) || memcmp(h.magic, DELTA_MAGIC, 8)) { printf("%s: not a delta\n", dpath); close(fd); return; }
 	uint32 bl = (h.nblocks + 7) / 8, n = 0;
 	uint8 *bm = (uint8 *)calloc(1, bl + 1);
+	if (!bm) { close(fd); return; }
 	pread_full(fd, bm, bl, h.bitmap_off);
 	uint32 first = 0xffffffff, last = 0;
 	for (uint32 b = 0; b < h.nblocks; b++)
@@ -420,4 +421,38 @@ void overlay_info(const char *dpath)
 	       (long long)st.st_size, (long long)st.st_blocks / 2);
 	free(bm);
 	close(fd);
+}
+
+
+// Identity of a medium: size, mtime (files), CRC32 of the first and last
+// 64 KB and of 32 blocks of 4 KB spread evenly over it (256 KB read in all).
+// A full hash of the medium would catch every change but is too slow for
+// every start (docs/snapshots.md section 5: measured).
+bool overlay_ident_fd(int fd, loff_t start, loff_t size, base_ident &id)
+{
+	memset(&id, 0, sizeof id);
+	id.size = size;
+	struct stat st;
+	if (fstat(fd, &st) < 0) return false;
+	id.is_file = S_ISREG(st.st_mode);
+	if (id.is_file)
+		id.mtime_ns = (uint64)st.st_mtim.tv_sec * 1000000000ULL + st.st_mtim.tv_nsec;
+	const size_t W = 65536;
+	uint8 *buf = (uint8 *)malloc(W);
+	if (!buf) return false;
+	size_t n = size < (loff_t)W ? (size_t)size : W;
+	bool ok = pread_full(fd, buf, n, start);
+	id.crc_head = snapshot_crc32(0, buf, n);
+	ok = ok && pread_full(fd, buf, n, start + size - n);
+	id.crc_tail = snapshot_crc32(0, buf, n);
+	uint32 crc = 0;
+	if (size >= 4096)
+		for (int i = 0; ok && i < 32; i++) {
+			loff_t off = ((size - 4096) / 31) * i & ~(loff_t)511;
+			ok = pread_full(fd, buf, 4096, start + off);
+			crc = snapshot_crc32(crc, buf, 4096);
+		}
+	id.crc_sample = crc;
+	free(buf);
+	return ok;
 }

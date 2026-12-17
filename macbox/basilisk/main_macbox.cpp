@@ -1210,7 +1210,10 @@ int main(int argc, char **argv)
 		if (!tick_thread_active) { fprintf(stderr, "macbox: tick thread: %s\n", strerror(err)); return 1; }
 	}
 
-	printf("macbox: jumping into ROM at 0x%08x\n", (unsigned)(ROMBaseMac + 0x2a));
+	if (snapshot_restoring())
+		printf("macbox: resuming from the snapshot\n");
+	else
+		printf("macbox: jumping into ROM at 0x%08x\n", (unsigned)(ROMBaseMac + 0x2a));
 	FlushCodeCache(NULL, 0);
 	if (snapshot_restoring())
 		snapshot_resume();		// macbox snapshot: never returns

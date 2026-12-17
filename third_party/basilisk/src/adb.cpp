@@ -557,6 +557,9 @@ bool ADBSnapshotRestore(SnapReader &r)
 	r.get(button_buffer, sizeof button_buffer); button_read_ptr = r.u32(); button_write_ptr = r.u32();
 	r.get(mouse_reg_3, sizeof mouse_reg_3); r.get(key_reg_2, sizeof key_reg_2); r.get(key_reg_3, sizeof key_reg_3);
 	m_keyboard_type = r.u8();
+	// validated by snapshot_format.cpp; kept in range here as well
+	key_read_ptr %= KEY_BUFFER_SIZE; key_write_ptr %= KEY_BUFFER_SIZE;
+	button_read_ptr %= BUTTON_BUFFER_SIZE; button_write_ptr %= BUTTON_BUFFER_SIZE;
 	B2_unlock_mutex(mouse_lock);
 	return r.done();
 }
