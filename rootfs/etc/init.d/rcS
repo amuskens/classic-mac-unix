@@ -5,9 +5,9 @@ echo "  Apple-Linux (working name) - booted on $(uname -m), kernel $(uname -r)"
 grep -E '^(CPU|MMU|FPU|Model|System Memory)' /proc/hardware 2>/dev/null | sed 's/^/  /'
 echo "  $(free -k | awk '/Mem:/ {printf "RAM: %d KB total, %d KB free", $2, $4}')"
 echo
-# macbox maps Mac OS low memory at address 0.
-# TODO: scope this to macbox processes (kernel personality) instead of system-wide.
-echo 0 > /proc/sys/vm/mmap_min_addr
+# vm.mmap_min_addr stays at the kernel default (4096): ordinary programs
+# cannot map page 0. macbox maps Mac RAM at 0 while it is still root
+# (CAP_SYS_RAWIO) and then drops privileges (docs/accounts.md).
 
 ifconfig lo 127.0.0.1 up
 echo "  rcS: lo up"

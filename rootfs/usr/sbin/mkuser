@@ -1,0 +1,28 @@
+#!/bin/sh
+# mkuser NAME ["Full Name"] [--admin]: add a person (docs/accounts.md).
+# Run as root: doas mkuser NAME. The account gets the next free user ID from
+# 501, group staff, the home folder /home/NAME (private; it is also that
+# user's "Unix" volume on the Mac), and a locked password until one is set:
+#   doas passwd NAME        (or "doas passwd -d NAME": no password, the
+#                            user picks one with passwd; doas refuses until then)
+# --admin also puts NAME in group admin (may use doas). Remove with
+#   doas deluser NAME       (the home folder stays; delete it by hand)
+set -e
+[ "$(id -u)" = 0 ] || { echo "mkuser: run it as root: doas mkuser $*" >&2; exit 1; }
+name= gecos= admin=
+for a; do
+    case $a in
+    --admin) admin=1;;
+    -*) echo "usage: mkuser NAME [\"Full Name\"] [--admin]" >&2; exit 1;;
+    *) if [ -z "$name" ]; then name=$a; else gecos=$a; fi;;
+    esac
+done
+echo "$name" | grep -qx '[a-z_][a-z0-9_-]\{0,30\}' ||
+    { echo "mkuser: NAME: lower case letters, digits, - and _ (\"$name\")" >&2; exit 1; }
+grep -q "^$name:" /etc/passwd && { echo "mkuser: $name exists" >&2; exit 1; }
+uid=$(awk -F: 'BEGIN { m = 500 } $3 > m && $3 < 60000 { m = $3 } END { print m + 1 }' /etc/passwd)
+adduser -D -h "/home/$name" -s /bin/sh -G staff -u "$uid" -g "${gecos:-$name}" "$name"
+chmod 0700 "/home/$name"
+[ -n "$admin" ] && addgroup "$name" admin
+echo "mkuser: added $name (uid $uid, group staff${admin:+, admin}), home /home/$name"
+echo "mkuser: the password is locked; set one with: doas passwd $name"

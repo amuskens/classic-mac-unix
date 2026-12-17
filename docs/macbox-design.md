@@ -71,11 +71,11 @@ check only.)
 
 Notes:
 
-* **Low memory at 0.** Mapping page 0 needs `vm.mmap_min_addr=0` (set in
-  `rootfs/etc/init.d/rcS`), or `CAP_SYS_RAWIO` at mmap time. Plan: start
-  macbox as root, map page 0, then drop every capability and setuid to a box
-  user. The mapping stays. That lets `mmap_min_addr` go back to 4096 for the
-  rest of the system. AmigaOS Basilisk had the same need and used chip memory
+* **Low memory at 0.** Mapping page 0 needs `CAP_SYS_RAWIO` at mmap time
+  (or `vm.mmap_min_addr=0`, no longer set). Done: macbox starts as root, maps
+  page 0, opens its devices, then drops every capability and becomes the
+  logged-in user (`--user`, docs/accounts.md). The mapping stays, and
+  `mmap_min_addr` is the kernel default (4096) for the rest of the system. AmigaOS Basilisk had the same need and used chip memory
   at 0 (`AmigaOS/main_amiga.cpp:227-231, 324`).
 * **No protection inside the box.** Mac code can scribble over macbox's own
   data at `0x80000000+`. It shares one address space, as in every

@@ -70,8 +70,9 @@ System 7 will use Retro68 from `~/repo/toolchain`.
   probably uses a 32-bit-clean ROM (IIci or Quadra) no matter what the host
   machine is, as Basilisk II does. The other option is a 24-bit-mode address
   space set up by the kernel.
-- `vm.mmap_min_addr=0` is set system-wide for now. It should apply only to
-  macbox processes.
+- ~~`vm.mmap_min_addr=0` system-wide~~: done. macbox maps page 0 as root and
+  then runs as the logged-in user; `vm.mmap_min_addr` keeps its default
+  (docs/accounts.md).
 - Filesystem: an OS X-style top level (`/Applications`, `/Library`,
   `/System`, `/Users`, `/Volumes`) with the Unix folders hidden from the Mac,
   case-insensitive user folders and an ext4 root with journaling. Planned; see

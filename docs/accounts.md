@@ -1,0 +1,297 @@
+# User accounts and the unprivileged Mac
+
+Every person has their own Linux account, as on Mac OS X. The console logs
+in automatically as the default user `mac`. Root has no password and cannot
+log in. Administrators use `doas` with their own password. The Mac desktop
+(macbox) runs as the user who is logged in on the console, not as root.
+
+## Accounts
+
+| account | uid | groups | home | password |
+|---|---|---|---|---|
+| `root` | 0 | root | `/root` (0700) | locked (`!` in `/etc/shadow`): no login, no `su` |
+| `mac` | 501 | `staff` (20, primary), `admin` (80) | `/home/mac` (0700) | none until set (see below) |
+| `nobody` | 65534 | `nogroup` | none | locked |
+
+The numbers follow Mac OS X: the first person is uid 501, everyone's primary
+group is `staff` (gid 20), and administrators are in `admin` (gid 80). `tty`
+(5) and `wheel` (10) exist but are unused. Files: `rootfs/etc/passwd`,
+`group`, `shadow` (0600), `doas.conf` (0400), `autologin`, `profile`.
+Ownership and modes are set at build time by `tools/accounts/rootfs-perms.sh`:
+everything is root's except home folders, which belong to their users. The
+initramfs keeps those owners (no `--owner=0:0` any more), and so does the
+ext2 root that `scripts/make-hda.sh` makes from it.
+
+`/home/mac` is also the Mac's "Unix" volume (`extfs ~` in
+`/etc/macbox/prefs`: `~` is the home folder of the user the Mac runs as).
+Files the Mac saves there belong to that user. Dot files and folders (for
+example `~/.macbox`, `~/.ash_history`) do not appear on the Mac: Basilisk's
+extfs hides names that start with a dot.
+
+### Console login (autologin)
+
+`/etc/inittab` runs `getty -n -l /usr/sbin/autologin` on tty1 (screen and
+keyboard) and ttyS0 (serial). `autologin` runs `login -f USER` for the user
+named on the first line of `/etc/autologin` (`mac` by default), with no
+password, as Mac OS X's automatic login does. It never logs in root.
+
+**To turn autologin off**, empty the file: `doas sh -c ': > /etc/autologin'`.
+The next login on each console is then the usual `login:` prompt. To log in
+someone else automatically, put their name in the file instead.
+
+`rootshell` on the kernel command line gives a root shell on the serial
+console instead (development and tests). Whoever sets the kernel command line
+already has root (`init=/bin/sh`), so it opens nothing new.
+
+### First password, and doas
+
+`mac` starts with an **empty password**: autologin needs none, and the user
+chooses one with `passwd`, which does not ask for an old password while
+there is none. Until then **doas refuses** with a message:
+
+```
+mac@aux68:~$ doas id
+doas: mac has no password yet. Choose one with passwd, then try again.
+mac@aux68:~$ passwd
+Changing password for mac
+New password:
+Retype password:
+passwd: password for mac changed by mac
+mac@aux68:~$ doas id
+doas (mac@aux68) password:
+uid=0(root) gid=0(root) groups=0(root)
+```
+
+Hashes are SHA-256 crypt (`$5$`, BusyBox `FEATURE_DEFAULT_PASSWD_ALGO`).
+SHA-512 needs 64-bit arithmetic, which a 68030 does in software. A 5000-round
+hash took 0.07 s in QEMU (not timed on a real 68030; see "Not done").
+
+While the password is empty, anyone at the serial port can log in as `mac`
+without one. Physical access to the serial port is like access to the
+keyboard, which autologin already logs in. There is no network login
+(no sshd or telnetd). Set a password before adding one.
+
+`doas` is OpenDoas 6.8.2 (`tools/accounts/build.sh`), built without PAM and
+without timestamps, so every `doas` asks for the password again. One patch
+(`tools/accounts/opendoas-no-password.patch`) prints the message above
+instead of a bare "Authentication failed" when the password is empty or
+locked. `/etc/doas.conf`:
+
+```
+permit :admin
+permit nopass :staff as root cmd /usr/sbin/macbox-start args
+```
+
+The second rule lets whoever is logged in on the console start their own
+Mac (below). `args` with nothing after it means no arguments are allowed.
+
+The only set-user-ID programs are `/usr/bin/doas` and `/usr/bin/passwd`. The
+second is a 9 KB front end (`tools/accounts/passwd-suid.c`) that runs BusyBox's
+`passwd` applet with a fixed environment. BusyBox itself is not set-user-ID,
+so `su` says "must be suid to work properly", and root's password is locked
+anyway. BusyBox's passwd applet is built for this: it uses the real uid to
+decide whose password may change. Both programs are static musl binaries.
+glibc's static `getpwnam`/`getspnam` would load NSS modules at run time, and
+glibc no longer has `crypt`. musl reads `/etc/passwd` and `/etc/shadow`
+itself. doas is 99 KB, against about 500 KB for a static glibc program.
+
+### More people
+
+`doas mkuser NAME ["Full Name"] [--admin]` (`/usr/sbin/mkuser`, a wrapper
+around BusyBox `adduser`):
+
+- gives the account the next free uid from 501 and group `staff`
+- makes `/home/NAME` (0700), which is also that user's "Unix" volume
+- leaves the password locked
+- `--admin` also adds the user to `admin`, so they can use doas
+
+Then, as an administrator:
+
+- `doas passwd NAME` sets the password.
+- `doas passwd -d NAME` empties it instead, and the user chooses one.
+- `doas deluser NAME` removes the account. The home folder stays.
+
+Tested: `doas mkuser bob "Bob Test"` gave `bob:x:502:20:Bob Test:/home/bob`,
+`/home/bob` as `drwx------ 502 20`, and `mac` cannot list it.
+
+## macbox runs as the user
+
+At a login on tty1, `/etc/profile` runs `doas /usr/sbin/macbox-start`, which
+the `nopass` rule allows. That replaces the old `/etc/init.d/S50macbox`,
+which started macbox as root from `rcS` at boot. The Mac is now part of the
+user's login session, as the Finder is on Mac OS X. When macbox exits, the
+user is at their shell on tty1, and `doas macbox-start` opens the Mac again.
+
+`macbox-start` runs as root. It refuses unless one of these holds:
+
+- it was given a user name by root
+- it was called through doas from tty1 by the user who owns `/dev/tty1`
+  (login gives the console to that user)
+
+It also refuses when a macbox is already running. Then it does what
+`S50macbox` did: marks the disk clean, removes the Shutdown Check file, and
+picks up `MACBOX_*` variables from init's environment (the kernel command
+line), because login and doas clear the environment. Finally it runs
+`macbox --config /etc/macbox/prefs --user USER` in the foreground. The log is
+still `/var/log/macbox.log`.
+
+macbox (`macbox/basilisk/user_macbox.cpp`) does the privileged work as root
+and then becomes USER:
+
+1. **Before any thread exists** (`MacboxUserInit`, right after `PrefsInit`):
+   - looks USER up in `/etc/passwd` (its own parser; static glibc has no NSS)
+   - refuses uid 0
+   - sets `PR_SET_NO_NEW_PRIVS`
+   - empties the capability bounding set and the ambient set
+   - sets HOME, USER and LOGNAME
+   - expands `~` in the extfs pref
+
+   Every thread created later inherits these.
+2. **As root** it then does what needs privileges, all at start-up:
+   - maps Mac RAM and ROM at address 0
+   - opens `/dev/fb0`, the input devices, `/dev/tty0` and the Mac disk
+   - on the kernel-personality branch, enables the personality, whose
+     cache flag needs `CAP_SYS_ADMIN` at enable time
+3. **Just before the Mac's first instruction** (`MacboxDropPrivileges`):
+   - `setgroups(1, {gid})`, `setresgid`, `setresuid` to USER. glibc applies
+     these to every thread.
+   - checks the result and exits rather than run the Mac privileged:
+     `getresuid`/`getresgid`, `getgroups`, that `setuid(0)`, `seteuid(0)` and
+     `setgid(0)` fail with EPERM, and in `/proc/self/status` and every
+     `/proc/self/task/*/status` all uids/gids USER's and all five capability
+     sets zero.
+   - logs `macbox: running as mac (uid 501 gid 20, 4 threads checked): no
+     capabilities, no new privileges`.
+
+Nothing maps low memory again later. A Mac restart ends the process (on the
+robustness branch), and macbox-start does not loop.
+
+**Mac RAM at address 0 without `vm.mmap_min_addr=0`.** In 6.18.68 without
+`CONFIG_SECURITY`, `security_mmap_addr()` is `cap_mmap_addr()`
+(`include/linux/security.h`). That function lets an address below
+`dac_mmap_min_addr` be mapped only with `CAP_SYS_RAWIO`
+(`security/commoncap.c:1459-1471`, checked from `mm/mmap.c:862` for MAP_FIXED
+too). macbox has that capability while it is root, and the mapping stays
+after the drop. So `rcS` no longer writes `vm.mmap_min_addr`, and the kernel
+default (`CONFIG_DEFAULT_MMAP_MIN_ADDR=4096`) holds for every other program.
+`/usr/bin/lowmap` tries it: `lowmap: uid 501: mmap(0, MAP_FIXED) failed:
+Operation not permitted (vm.mmap_min_addr 4096)`.
+
+**What macbox writes, as the user:**
+- `~/.macbox/xpram` (made 0700 by macbox). It used to be
+  `/etc/macbox/.basilisk_ii_xpram`. It is read only after the drop, with
+  `O_NOFOLLOW`, so a user cannot make root read another file through a link.
+  The boot drive and screen mode bytes still come from the prefs, as before.
+- the Unix volume, i.e. the home folder (`.finf/`, `.rsrc/`, `Desktop`, and
+  whatever the Mac saves)
+- slirp's sockets
+
+The log is opened by `macbox-start` (root) and inherited. Basilisk's
+`SavePrefs` at exit can no longer overwrite `/etc/macbox/prefs`, which used
+to lose its comments.
+
+**What macbox reads as root** is root-controlled only: `/etc/passwd`,
+`/etc/macbox/prefs` and the devices and files it names. Keep the prefs file
+root-owned. Name only devices, and files in folders users cannot write. A
+user could replace a disk image in their own folder with a link to
+`/dev/sda` or `/etc/shadow` before root opens it. Per-user disks belong in a
+root-owned folder (below).
+
+**No new privileges, and the Linux Terminal.** Mac code can read and write
+all of macbox's memory: there is no protection inside the box, and Mac OS 7
+has none between applications. A password typed into any Mac application,
+the Linux Terminal app included, can be read by any other Mac program. So
+the box gets `NO_NEW_PRIVS` and an empty bounding set: nothing it starts can
+become root, and `doas` in the Linux Terminal fails. Administration belongs
+on a real console (tty1 after quitting the Mac, or the serial port).
+
+**Devices.** The kernel's devtmpfs creates `fb0`, `input/event*`, `sd*` and
+`tty1` as `root:root 0600`, and macbox opens them while it is root. The only
+world-writable nodes are the usual `null`, `zero`, `full`, `random`,
+`urandom`, `tty` and `ptmx`. No device group is needed for console users,
+and none was added. `login` gives the login tty to the user (0600).
+
+macbox keeps the console in graphics mode while it runs and puts it back to
+text when it exits. `KDSETMODE` needs `CAP_SYS_TTY_CONFIG`, or the VT must be
+the caller's controlling tty (`drivers/tty/vt/vt_ioctl.c:741-743`). macbox
+inherits tty1 as its controlling tty from the login session, so this still
+works after the drop. A macbox started by root from elsewhere (`macbox-start
+USER` over serial) cannot restore text mode. Switch VTs, or start it from
+tty1.
+
+**Inspecting macbox.** After the uid change the kernel marks macbox
+non-dumpable. Other processes of the same user (for example a shell in the
+Linux Terminal) cannot ptrace it or read `/proc/PID/mem`. `mbpeek`, and
+`mbload`/`mbwatch` on the personality branch, need `doas`. `kill -USR2`
+(the sampler) still works for the user, and `/proc/PID/status` is readable.
+
+## Tests
+
+QEMU q800, `out/vmlinux` from main, initramfs from this branch,
+`tools/accounts/run-test.sh` (Mac disk: a copy of system753.dsk with NetTest
+and UnixTest in Startup Items). Results: see "Test results" below.
+
+## Per-user Macs (plan, not built)
+
+Each person gets their own Mac, the way each Mac OS X user gets a home
+folder:
+
+- **Disk.** `/var/lib/macbox/disks/USER.dsk`, owned by USER, in a root-owned
+  folder (0755). `mkuser` would copy it from a template:
+  `/var/lib/macbox/template.dsk`, a clean System 7.5.3 volume. That is a full
+  copy, so 20-200 MB each. With the snapshot stream's copy-on-write overlays,
+  it becomes a per-user overlay on a shared read-only base, which is cheap.
+  The Mac's own boot volume on the hda (`/dev/sda3`) stays the machine's
+  disk, used for booting Linux, and no user's Mac writes it.
+- **Prefs.** A root-owned `/etc/macbox/users/USER.prefs` with the user's
+  `disk`, `ramsize` and screen, read before the drop. Never a prefs file the
+  user can write, because macbox reads prefs while it is root. Per-user state
+  that only matters after the drop (XPRAM) is already in `~/.macbox`.
+- **Shared:** the ROM, the macbox binary, `/etc/macbox/prefs` defaults,
+  read-only shared Mac volumes (a CD-ROM image, an "Applications" volume)
+  that every box opens read-only, and the network (each box has its own
+  slirp NAT, so boxes cannot see each other's traffic).
+- **Not shared:** the boot disk, XPRAM, and the Unix volume (each user's
+  home).
+- **Several at once.** Only one box can own the screen today. Fast user
+  switching needs the window-server or VT plan from the README, plus a
+  macbox per logged-in user, each on its own VT, with the input devices
+  handed over on switch (EVIOCGRAB is per open file). `macbox-start`'s "one
+  Mac at a time" check would become per-user.
+- **Memory.** On the LC II (10 MB) one box is the limit. Per-user Macs are
+  for the Quadra 610 (68 MB) and up.
+
+## Merging with the other branches
+
+- **Kernel personality (2b5-1).**
+  - Its `prctl(PR_M68K_MACOS, ENABLE, ..., M68K_MACOS_F_CACHE)` needs
+    `CAP_SYS_ADMIN`. It runs before the drop, which is called right before
+    `FlushCodeCache`/`macbox_start_rom`, after the personality block. Keep it
+    there.
+  - The personality survives `setresuid`: it is cleared only on exec and for
+    CLONE_VM children.
+  - The kernel's mmap_min_addr idea in `docs/kernel-personality.md` (section
+    6, item 4) is not needed any more.
+  - `mbload` reads `/proc/PID/mem` and now needs doas.
+- **ext2 root and .hda (2b5-2).**
+  - `make-hda.sh` unpacks the initramfs as root with `cpio -idm`, and
+    `mke2fs -d` keeps owners and modes. So `/home/mac` (501:20), set-user-ID
+    doas and passwd, and `/etc/shadow` 0600 come out right on the ext2 root.
+  - `/etc/passwd`, `/etc/shadow` and `/home` are then persistent: a password
+    set with `passwd` survives reboots, and so do users added with mkuser.
+    `rootfs-perms.sh` runs only at build time, so it never resets a user's
+    files on the disk.
+  - The Penguin prefs that hold the kernel command line are on the Mac
+    volume (`System Folder:Preferences:Penguin Prefs` on sda3). That volume
+    is the disk macbox gives the Mac. Mac code, running as mac, can change
+    the next boot's command line (`init=/bin/sh`, `rootshell`) and so get
+    root at the next boot. See known-issues.md.
+- **Robustness (2b5-4).** A dirty volume now boots. `macbox-start` (formerly
+  S50macbox) needs that branch's hfsclean `-d` logic merged in; git should
+  follow the rename (55 % similar).
+- **Linux Terminal (d93).** `pty_macbox.cpp` hard-codes `HOME=/root`,
+  `USER=root` and `chdir("/root")` for its shells. It should use
+  `MacboxUserHome()`/`MacboxUserName()` (`user_macbox.h`), or `getenv("HOME")`
+  and `getenv("USER")`, which macbox now sets. As the user, `/root` (0700) is
+  not readable. `posix_openpt` needs devpts mounted on `/dev/pts`. With
+  `NO_NEW_PRIVS`, doas does not work in the Terminal, as intended (above).

@@ -63,9 +63,11 @@ def read_until(marker, timeout):
         if chunk:
             log.write(chunk); log.flush(); sys.stdout.buffer.write(chunk); sys.stdout.flush()
             buf += chunk
-            i = buf.find(marker)
-            if i >= 0:
-                buf = buf[i + len(marker):]; return True
+            hits = [(buf.find(m), m) for m in (marker if isinstance(marker, tuple) else (marker,))]
+            hits = [h for h in hits if h[0] >= 0]
+            if hits:
+                i, m = min(hits)
+                buf = buf[i + len(m):]; return True
         elif qemu.poll() is not None: return False
         else: time.sleep(0.05)
     return False
@@ -85,7 +87,9 @@ def monitor(cmd):
     s.close()
     return out.decode(errors="replace")
 
-ok = read_until(b"# ", a.timeout)
+# Shell prompt: "$ " for the autologin user (mac), "# " for root ("rootshell")
+PROMPT = (b"# ", b"$ ")
+ok = read_until(PROMPT, a.timeout)
 boot_s = time.time() - t_start
 rc = 0
 if not ok:
@@ -102,7 +106,7 @@ else:
     print(f"\n*** shell prompt after {boot_s:.1f}s wall clock")
     for c in cmds:
         qemu.stdin.write(c.encode() + b"\n")
-        if not read_until(b"# ", 300): print(f"\n*** timeout on: {c}"); rc = 1; break
+        if not read_until(PROMPT, 300): print(f"\n*** timeout on: {c}"); rc = 1; break
     t0 = time.time()
     events = [(float(x), "shot", None) for x in a.shots.split(",") if x]
     events += [(float(m.split(":", 1)[0]), "mon", m.split(":", 1)[1]) for m in a.mon]

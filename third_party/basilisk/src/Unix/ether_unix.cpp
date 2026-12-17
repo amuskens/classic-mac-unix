@@ -1308,6 +1308,12 @@ static void *receive_func(void *arg)
 #if USE_POLL
 		struct pollfd pf = {fd, POLLIN, 0};
 		int res = poll(&pf, 1, -1);
+		// macbox: a signal is not an error. glibc interrupts every thread
+		// when macbox drops root (set*id() runs on all threads,
+		// docs/accounts.md); this thread used to end there, and the Mac
+		// never received another frame.
+		if (res < 0 && errno == EINTR)
+			continue;
 #else
 		fd_set rfds;
 		FD_ZERO(&rfds);

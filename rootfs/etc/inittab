@@ -1,7 +1,9 @@
 ::sysinit:/etc/init.d/rcS
-# Framebuffer console and serial console (SCC port B = ttyS0 on QEMU q800)
-tty1::respawn:/sbin/getty -n -l /bin/sh 38400 tty1
-ttyS0::respawn:/sbin/getty -n -l /bin/sh 9600 ttyS0
+# Framebuffer console and serial console (SCC port B = ttyS0 on QEMU q800).
+# autologin logs in the user named in /etc/autologin, or asks for a login
+# (docs/accounts.md). Logging in on tty1 starts that user's Mac desktop.
+tty1::respawn:/sbin/getty -n -l /usr/sbin/autologin 38400 tty1
+ttyS0::respawn:/sbin/getty -n -l /usr/sbin/autologin 9600 ttyS0
 ::ctrlaltdel:/sbin/reboot
 # stop macbox, sync, remount / read-only (a root on disk stays clean)
 ::shutdown:/etc/init.d/shutdown

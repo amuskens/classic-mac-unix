@@ -114,6 +114,8 @@ done
 if [ "${SKIP_MACBOX:-0}" != 1 ]; then
     make -C "$SRC/macbox/basilisk" OBJ="$WORK/macbox-obj" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
 fi
+# User accounts: doas and passwd, static musl, set-user-ID (docs/accounts.md)
+WORK=$WORK OUT=$OUT SRC=$SRC JOBS=$JOBS bash "$SRC/tools/accounts/build.sh"
 # Mac ROM (not in git): images/quadra.rom -> /etc/macbox/ROM
 if [ -f "$SRC/images/quadra.rom" ]; then
     mkdir -p "$OUT/rootfs-extra/etc/macbox"
@@ -151,7 +153,9 @@ mkdir -p "$ROOT"/{dev,proc,sys,tmp,run,root,mnt,var/log,etc}
 rsync -a "$SRC/rootfs/" "$ROOT/"
 # Optional extra binaries (e.g. macbox) built for m68k
 if [ -d "$OUT/rootfs-extra" ]; then rsync -a "$OUT/rootfs-extra/" "$ROOT/"; fi
+# Owners and modes: root, except home folders; doas and passwd set-user-ID
+sh "$SRC/tools/accounts/rootfs-perms.sh" "$ROOT"
 cd "$ROOT"
-find . -print0 | cpio --null -o -H newc --owner=0:0 2>/dev/null | gzip -9 > "$OUT/initramfs.cpio.gz"
+find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 > "$OUT/initramfs.cpio.gz"
 
 ls -l "$OUT"
