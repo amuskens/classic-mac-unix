@@ -1,0 +1,17 @@
+#!/bin/sh
+# The native desktop (docs/desktop.md): "desktop" on the kernel command line
+# starts it on the frame buffer instead of the full-screen Mac. With "macbox"
+# as well, S50macbox then runs the Mac in a window of the desktop.
+grep -qw desktop /proc/cmdline || exit 0
+[ -x /usr/bin/desk ] || { echo "desk: not installed"; exit 0; }
+[ -e /dev/fb0 ] || { echo "desk: no frame buffer"; exit 0; }
+mkdir -p /run/desk
+(
+    cd /root
+    HOME=/root /usr/bin/desk -v -s /etc/desk/session > /var/log/desk.log 2>&1
+    echo "desk exited with status $? (log: /var/log/desk.log)" > /dev/console
+) &
+# Wait (up to 10 s) for the socket so that S50macbox's Mac finds it at once.
+i=0
+while [ ! -S /run/desk/socket ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+echo "  desk: desktop started (log: /var/log/desk.log)"

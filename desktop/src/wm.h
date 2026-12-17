@@ -1,0 +1,80 @@
+/*
+ * wm.h - the desktop's window manager: menu bar, windows, painting, input
+ * tracking. Platform-free: the server (server.c) and the host test harness
+ * (test_render.c) supply the plat_* hooks.
+ */
+#ifndef DESK_WM_H
+#define DESK_WM_H
+
+#include "gfx.h"
+#include "deskproto.h"
+
+#define MENUBAR_H 20
+#define TITLE_H 20		/* frame top to content top (border, 18-row bar, separator) */
+#define MAX_WINDOWS 32
+
+struct Client;
+
+enum { WK_CLIENT, WK_NOTE, WK_ABOUT };
+
+typedef struct Win {
+	int id;
+	int kind;
+	struct Client *cl;		/* NULL: the server's own window */
+	char title[DESK_TITLE_LEN];
+	Rect content;			/* on screen */
+	uint8_t *buf;			/* content pixels (shared memfd for clients) */
+	int stride, bw, bh;
+	size_t buf_size;
+	int flags;			/* DESK_WF_* */
+	uint8_t lut[256];		/* client palette index -> desktop palette index */
+	int lut_identity;
+	uint8_t keys[96];		/* evdev keys sent down to this window (bitmap) */
+	int button_down;
+	/* polling (DESK_WF_POLL) */
+	uint32_t next_poll, last_input;
+	uint32_t polls, poll_us, poll_rows;	/* totals, for About and the log */
+} Win;
+
+/* menu commands */
+enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
+       CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN };
+
+extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
+extern int wm_nwins;
+extern Surface *wm_screen;
+extern int wm_ptr_x, wm_ptr_y;
+
+void wm_init(Surface *screen);
+Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
+	       uint8_t *buf, int stride, struct Client *cl, int kind);
+void wm_destroy(Win *w);
+void wm_select(Win *w);
+void wm_damage(Win *w, Rect r);		/* r in content coordinates */
+void wm_set_title(Win *w, const char *title);
+void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb);
+void wm_move(Win *w, int x, int y);	/* content origin */
+Win *wm_find(int id);
+Win *wm_front(void);
+void wm_redraw_all(void);
+
+void wm_mouse_rel(int dx, int dy, uint32_t now);
+void wm_mouse_abs(int x, int y, uint32_t now);
+void wm_button(int button, int down, uint32_t now);
+void wm_key(int code, int value, int ch, int mods, uint32_t now);
+int wm_timeout(uint32_t now);		/* ms until wm_tick() is due, -1 = never */
+void wm_tick(uint32_t now);
+
+/* A server-owned window showing wrapped text. */
+Win *wm_note(const char *title, const char *text, int w, int h, int x, int y);
+void wm_free_server_window(Win *w);
+/* Render wrapped text into a surface; returns the height used. */
+int wm_draw_text_block(Surface *s, int x, int y, int width, const char *text, uint8_t c);
+
+/* provided by the platform */
+void plat_event(Win *w, struct desk_event *ev);
+void plat_command(int cmd);
+void plat_present(Rect r);
+uint32_t plat_now_us(void);
+
+#endif
