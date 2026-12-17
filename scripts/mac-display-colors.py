@@ -15,33 +15,40 @@ the Monitors control panel does not survive.
 
 This script reuses the disk's existing Basilisk 'scrn' entry (no allocation
 or catalog changes, the fork keeps its size): it sets the rectangle to the
-screen size, the depth mode, the colour flag and the base address, gives it
-the ID Mac OS itself used for that configuration, and points 'dmpg' at it.
-The bytes are those Mac OS 7.5.3 wrote after Monitors -> Colors at 800x600x8
-under macbox (verified: the next boot comes up in colour). Other sizes use
-the same layout; only 800x600 is verified.
+screen size, depth mode 0x80 (the only mode macbox's driver offers; the
+disk's own entry has 0x83, so it never matched), the colour flag and the
+base address, and points 'dmpg' at it. The values are those Mac OS 7.5.3
+wrote after Monitors -> Colors at 800x600x8 under macbox. The entry keeps
+its resource ID: Mac OS used 11477 for 800x600, but the ID turned out not
+to matter. Verified under QEMU (next boot in colour, counted with
+scripts/count-colours.py) at 800x600 and 640x480, the size the Quadra ROM
+picks; 512x384 (LC II with a 12" monitor) cannot be tested in QEMU q800 and
+is written the same way. The size must be the one macbox gets, i.e. the
+framebuffer size Linux inherits from Mac OS (or the QEMU -g size).
 
 Works on a raw HFS volume or a disk with an Apple partition map (first
 Apple_HFS partition, or --partition N).
 
   scripts/mac-display-colors.py DISK              # show the 'scrn' entries
-  scripts/mac-display-colors.py DISK --colors     # start in 256 colours
+  scripts/mac-display-colors.py DISK --colors [--size 640x480]   # start in 256 colours
+  scripts/mac-display-colors.py DISK --grays  [--size 640x480]   # start in 256 grays
 """
 import argparse, struct, sys
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
 ap.add_argument("disk")
 ap.add_argument("--colors", action="store_true", help="make the macbox screen start in colour")
-ap.add_argument("--size", default="800x600", help="screen size WxH (default 800x600, the QEMU -g size)")
+ap.add_argument("--grays", action="store_true", help="make it start in grays (undoes --colors)")
+ap.add_argument("--size", default="800x600", help="screen size WxH macbox will have (default 800x600, qemu-test.py's -g size)")
 ap.add_argument("--partition", type=int, help="partition map entry number (1-based) of the HFS volume")
 a = ap.parse_args()
 
-# Values Mac OS wrote for 800x600x8 (scrn 11477, dmpg -> 11477)
-SCRN_ID = {(800, 600): 11477}
 MODE_8BIT = 0x80            # Basilisk's driver: first (only) depth mode
 FLAG_COLOR = 0x0001         # gdDevType
 
-f = open(a.disk, "r+b" if a.colors else "rb")
+write = a.colors or a.grays
+if a.colors and a.grays: sys.exit("mac-display-colors: --colors or --grays, not both")
+f = open(a.disk, "r+b" if write else "rb")
 
 def rd(off, n):
     f.seek(off); b = f.read(n)
@@ -163,29 +170,27 @@ for (t, rid) in sorted(res):
           f"{right - left}x{bottom - top} {name}")
     if hw == 0x4232 and (basilisk is None or rid == cur):
         basilisk = rid
-if not a.colors:
+if not write:
     sys.exit(0)
 
-w, h = (int(x) for x in a.size.lower().split("x"))
-new_id = SCRN_ID.get((w, h))
-if new_id is None:
-    die(f"no known 'scrn' ID for {w}x{h}; only 800x600 is known (set Colors in Monitors and Restart once)")
+try:
+    w, h = (int(x) for x in a.size.lower().split("x"))
+except ValueError:
+    die(f"--size {a.size!r}: want WxH, e.g. 640x480")
+if not (64 <= w <= 4096 and 64 <= h <= 4096): die(f"--size {w}x{h} out of range")
 if (b"dmpg", 0) not in res: die("no 'dmpg' 0 resource")
 if basilisk is None: die("no Basilisk ('B2') 'scrn' entry to reuse")
-if (b"scrn", new_id) in res and new_id != basilisk:
-    basilisk = new_id                       # already there: just update it
 
 pos, d = rdata((b"scrn", basilisk))
 d = bytearray(d)
-struct.pack_into(">I", d, 6, 0xC1012E00)    # dCtlDevBase as Mac OS recorded it (not used for matching here)
+struct.pack_into(">I", d, 6, 0xC1012E00)    # dCtlDevBase as Mac OS recorded it (not used for matching)
 struct.pack_into(">H", d, 10, MODE_8BIT)
-struct.pack_into(">H", d, 14, struct.unpack(">H", d[14:16])[0] | FLAG_COLOR)
+fl = struct.unpack(">H", d[14:16])[0]
+struct.pack_into(">H", d, 14, fl | FLAG_COLOR if a.colors else fl & ~FLAG_COLOR)
 struct.pack_into(">hhhh", d, 20, 0, 0, h, w)
 d[43] = MODE_8BIT                           # depth mode in the Display Manager record
 fork_write(rext, pos, bytes(d))
-refpos = res[(b"scrn", basilisk)][0]
-fork_write(rext, refpos, struct.pack(">h", new_id))
 dpos, dd = rdata((b"dmpg", 0))
-fork_write(rext, dpos + 6, struct.pack(">h", new_id))
+fork_write(rext, dpos + 6, struct.pack(">h", basilisk))
 f.flush()
-print(f"wrote scrn {new_id} ({w}x{h}, 256 colours) and pointed dmpg at it")
+print(f"wrote scrn {basilisk} ({w}x{h}, 256 {'colours' if a.colors else 'grays'}) and pointed dmpg at it")

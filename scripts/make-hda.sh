@@ -36,6 +36,18 @@
 #   MAC_MINIMAL 1: rename Extensions and Control Panels to "... (Disabled)",
 #             as Extensions Manager does, so Penguin gets enough memory on an
 #             8 MB machine in 24-bit mode (SE/30, IIcx, LC II; docs/disk-boot.md)
+#   SCREEN    screen size macbox will have = the size Mac OS runs the display
+#             at before Penguin (default 640x480; "none" leaves Display
+#             Preferences alone): scripts/mac-display-colors.py makes it
+#             start in 256 colours instead of 256 grays
+#   E2FSCK    static m68k e2fsck for the root (default out/e2fsck/e2fsck,
+#             built by scripts/build.sh); /init runs "e2fsck -p" on it
+#
+# Host requirements: bash, python3, docker with the apple-linux-build image
+# (scripts/build.sh builds it; mke2fs runs in it), hfsutils (hformat, hmount,
+# hcopy, hattrib, hls, hdel, hmkdir, hrename, humount; Homebrew "hfsutils"
+# on macOS, Debian "hfsutils"). Optional: "cp -c" (APFS clone; plain cp is
+# the fallback). Written for macOS; nothing in it is macOS-only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -47,11 +59,14 @@ template=${TEMPLATE:-$HOME/repo/macemu/MacOS81.hda}
 root_mb=${ROOT_MB:-64}
 boot_mb=${BOOT_MB:-16}
 delay=${DELAY:-3}
-cmdline=${CMDLINE:-root=/dev/sda5 rootfstype=ext2 rw rootwait init=/init console=tty0 console=ttyS0 macbox}
+# "ro": /init checks the root with e2fsck before it mounts it read-write
+cmdline=${CMDLINE:-root=/dev/sda5 rootfstype=ext2 ro rootwait init=/init console=tty0 console=ttyS0 macbox}
+screen=${SCREEN:-640x480}
+e2fsck=${E2FSCK:-out/e2fsck/e2fsck}
 penguin=scripts/snow/penguin/Penguin-19.hqx
 bootlinux=tools/bootlinux/BootLinux.bin
 prefs_tpl=scripts/snow/penguin/Penguin-Prefs-753.macbin
-for f in "$kernel" "$initrd" "$macvol" "$template" "$penguin" "$prefs_tpl" "$bootlinux"; do
+for f in "$kernel" "$initrd" "$macvol" "$template" "$penguin" "$prefs_tpl" "$bootlinux" "$e2fsck"; do
     [ -f "$f" ] || { echo "make-hda: missing $f" >&2; exit 1; }
 done
 
@@ -65,6 +80,7 @@ trap cleanup EXIT
 # ------------------------------------------------------------ ext2 root (sda5)
 # The initramfs contents, plus what changes when they live on a disk.
 cp "$initrd" "$work/initrd.gz"
+cp "$e2fsck" "$work/e2fsck"
 docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e RAMSIZE="${RAMSIZE:-}" \
     -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
@@ -74,11 +90,13 @@ docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e RAMSIZE="${RAMSIZE:-}" \
   sed -i "s|^disk .*|disk /dev/sda3|" etc/macbox/prefs
   [ -n "$RAMSIZE" ] && sed -i "s|^ramsize .*|ramsize $RAMSIZE|" etc/macbox/prefs
   printf "/dev/root\t/\text2\trw,noatime\t0 1\n" > etc/fstab
+  install -m 755 /w/e2fsck sbin/e2fsck
+  ln -sf /proc/mounts etc/mtab        # e2fsck checks whether / is mounted
   mke2fs -q -t ext2 -b 1024 -m 0 -L aux68root -d /r /w/rootfs.ext2 ${ROOT_MB}M
   chown $HUID:$HGID /w/rootfs.ext2'
 
 # ------------------------------------------------------- "Linux Boot" HFS (sda4)
-dd if=/dev/zero of="$work/boot.hfs" bs=1m count="$boot_mb" 2>/dev/null
+dd if=/dev/zero of="$work/boot.hfs" bs=1048576 count="$boot_mb" 2>/dev/null
 H hformat -l "Linux Boot" "$work/boot.hfs" >/dev/null
 H hmount "$work/boot.hfs" >/dev/null
 H hcopy -b "$penguin" ":Penguin"
@@ -113,6 +131,8 @@ fi
 H hls -la ":$sysf:Startup Items"
 H humount >/dev/null
 python3 scripts/mac-shutdown-warning.py "$work/mac.hfs" --off
+# macbox's screen in 256 colours (Display Preferences 'scrn' for this size)
+[ "$screen" = none ] || python3 scripts/mac-display-colors.py "$work/mac.hfs" --colors --size "$screen"
 
 # ------------------------------------------------------------------ assemble
 mkdir -p "$(dirname "$out")"

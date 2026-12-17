@@ -36,10 +36,18 @@ scripts/make-hda.sh                  # -> out/HD00_512.hda, ~10 s
 ```
 
 `make-hda.sh` (env: KERNEL, INITRD, MACVOL, TEMPLATE, ROOT_MB, BOOT_MB,
-CMDLINE, DELAY, RAMSIZE, MAC_MINIMAL; see the header):
+CMDLINE, DELAY, RAMSIZE, MAC_MINIMAL, SCREEN, E2FSCK; see the header).
+Host requirements: bash, python3, docker with the `apple-linux-build` image
+(`scripts/build.sh` makes it; `mke2fs` runs in it), hfsutils (`hformat`,
+`hmount`, `hcopy`, `hattrib`, `hls`, `hdel`, `hmkdir`, `hrename`,
+`humount`; Homebrew or Debian package `hfsutils`). Written on macOS, nothing
+in it is macOS-only (`cp -c` falls back to `cp`, `dd bs=1048576`).
 
 1. **ext2 root** (in docker, `mke2fs -d`): the initramfs contents, plus
-   `/etc/fstab`, and `/etc/macbox/prefs` with `disk /dev/sda3`.
+   `/etc/fstab`, `/etc/macbox/prefs` with `disk /dev/sda3`, a static
+   `/sbin/e2fsck` (`out/e2fsck/e2fsck`, built by `scripts/build.sh` from
+   e2fsprogs 1.47.2, 1.2 MB, only on the disk, not in the initramfs) and
+   `/etc/mtab` -> `/proc/mounts`.
 2. **Linux Boot** HFS (`hformat`): Penguin (from the .hqx), `vmlinux`,
    `initrd.gz`.
 3. **Penguin prefs without the GUI** (`scripts/penguin-setup.py`): Penguin
@@ -53,13 +61,20 @@ CMDLINE, DELAY, RAMSIZE, MAC_MINIMAL; see the header):
 4. **System 7.5.3 volume** (a copy): prefs installed, `tools/bootlinux`
    app copied to `Startup Items:Boot Linux`, `Shutdown Check` deleted,
    General Controls' shut-down warning turned off
-   (`scripts/mac-shutdown-warning.py --off`).
+   (`scripts/mac-shutdown-warning.py --off`), and Display Preferences set
+   so the screen starts in 256 colours at SCREEN (default 640x480)
+   (`scripts/mac-display-colors.py --colors --size 640x480`; without it
+   macbox came up in 256 grays). The script keeps whatever `scrn` resource
+   ID the file has (checked: the ID does not matter) and takes any WxH;
+   640x480 and 800x600 were boot-tested (13 non-grey colours on the
+   desktop, `scripts/count-colours.py`), 512x384 was not.
 5. `scripts/hda-assemble.py`: DDM + map + driver from the template, then
    the three partitions.
 
-Default command line: `root=/dev/sda5 rootfstype=ext2 rw rootwait
+Default command line: `root=/dev/sda5 rootfstype=ext2 ro rootwait
 init=/init console=tty0 console=ttyS0 macbox` (the last `console=` is
-/dev/console, so rcS messages go to the serial port).
+/dev/console, so rcS messages go to the serial port; `ro` so `/init` can
+check the root before it mounts it read-write).
 
 **BlueSCSI**: copy `out/HD00_512.hda` to the SD card root (ID 0, LUN 0,
 512-byte sectors). Keep the Mac's PRAM in 32-bit addressing on Quadras.
@@ -95,8 +110,20 @@ never sees it).
 ## Root on disk
 
 - `/init` is shared by both paths (`init=/init`); devtmpfs is mounted by
-  the kernel (DEVTMPFS_MOUNT). `rw` on the command line; `/etc/fstab` has
+  the kernel (DEVTMPFS_MOUNT). `ro` on the command line; `/etc/fstab` has
   `/dev/root / ext2 rw,noatime`.
+- **fsck**: when `/` is a block device mounted read-only, `/init` runs
+  `/sbin/e2fsck -p` on the `root=` device, reboots (`reboot -f`) if e2fsck
+  says it changed the mounted root (exit bit 2), prints a warning if it
+  could not repair (exit >= 4), then `mount -o remount,rw,noatime /`. This
+  needs `CONFIG_BLK_DEV_WRITE_MOUNTED=y` (allnoconfig leaves it off, and
+  then the kernel refuses e2fsck's read-write open of the mounted device:
+  "Device or resource busy while trying to open /dev/sda5").
+- **Clean shutdown**: `/etc/inittab` runs `/etc/init.d/shutdown` first on
+  reboot/poweroff: it stops macbox (TERM, 5 s, KILL), syncs and remounts
+  `/` read-only ("shutdown: / is read-only (clean)"); before, macbox still
+  had `/var/log/macbox.log` open for writing when `umount -a -r` ran, the
+  read-only remount failed and every boot left the ext2 root dirty.
 - `/etc/macbox/.basilisk_ii_xpram` (macbox keeps it next to the prefs
   file) now persists. Checked with two real-ROM boots of the same disk:
   boot 1 (`out/rf1`) wrote it (256 bytes, 22:26:24, md5 1391abaa...);
@@ -105,9 +132,9 @@ never sees it).
   again. Boot 2 also showed the real-Mac second boot is clean: Mac OS
   started from the volume macbox had left dirty with no alert, and Linux
   said `EXT2-fs (sda5): warning: mounting unchecked fs`.
-- No fsck: BusyBox has no e2fsck, so an unclean ext2 is mounted as is
-  ("mounting unchecked fs"). A power-off loses writes younger than the
-  30 s dirty-expire time. Gap: a static e2fsck, or ext4 with a journal.
+- After a power cut the next boot's `e2fsck -p` replays nothing (ext2 has
+  no journal) but checks and repairs the root before it is written to;
+  writes younger than the 30 s dirty-expire time are still lost.
 
 ## QEMU q800 with the real Quadra ROM
 
@@ -127,7 +154,10 @@ addressing (byte 0x8A = 0x40); Mac OS then has 8 MB and Penguin warns
 "System in 24-bit addressing mode" and waits for OK
 (`out/rom/run1/final.png`). Boot once with `--pram FILE` (the ROM writes
 its defaults), set byte 0x8A to 0x45 (32-bit), keep the file:
-`printf '\x45' | dd of=FILE bs=1 seek=138 conv=notrunc`.
+`printf '\x45' | dd of=FILE bs=1 seek=138 conv=notrunc`. Or pass
+`--pram32` with `--pram FILE`: a missing FILE is created from an embedded
+256-byte image (the ROM's defaults with 0x8A = 0x45, identical to the
+`pram-32bit.img` used before), and an existing one gets 0x8A = 0x45.
 
 Result (`out/rom/run4/`, montage `out/rom/run4/montage.png`): Mac OS 7.5.3
 "Starting up" at 15 s, Penguin console "Using 'System 7
@@ -142,23 +172,29 @@ Final image (`out/rf1/`): rcS done at 51 s, Finder desktop by 150 s, still
 up and idle at 450 s (0 aborts, 92 MB free). Boot times vary with host load
 (rcS done at 23-100 s over ten runs).
 
-### Intermittent freeze on later boots (open)
+### Intermittent freeze on later boots (fixed)
 
-Booting the disk a second time (`--hda out/rf1/disk-after-boot1.qcow2`),
-Linux froze completely in 3 of 6 runs (rf2, rf3, rf7: no serial echo, no
-kernel message; rf4, rf5, rf6 were fine) between ~60 s and ~3 min after
-rcS, after macbox had shown the Mac OS splash or the Finder menu bar. QEMU
-`info registers` during the freeze (rf7, `out/rf7/monitor.log`): supervisor
-mode, SR 0x2700 (interrupts masked), PC in `__hrtimer_run_queues`,
-`ktime_get` and `mac_read_clk` (the VIA1 clocksource) at every sample over
-300 s, i.e. the CPU never leaves hrtimer expiry. That points at the VIA1
-clocksource glitch already seen from user space (a CLOCK_MONOTONIC read
-2^32 VIA cycles = ~5480 s ahead, which the macbox tick thread now
-tolerates): `mac_read_clk` assumes the counter can never read 0xFF after
-the wrap interrupt was handled, which QEMU's VIA timing does not guarantee.
-Not root-caused; not seen in the first-boot runs (run4, rf1) and not
-measured on the initramfs path. Next step: count glitches in
-`timekeeping` / make `mac_read_clk` monotonic, then re-run rf2-style boots.
+Before round 2, booting the disk a second time froze Linux in 3 of 6 runs
+(rf2, rf3, rf7): no serial echo, CPU at IPL 7 in `__hrtimer_run_queues` /
+`ktime_get` / `mac_read_clk` for minutes. Cause: the VIA1 clocksource could
+step backwards, and the timekeeping core turns a backwards step into a jump
+of 2^32 VIA cycles (+5482.7 s) (docs/known-issues.md, "Mac Ticks stall").
+patches/kernel/0002 keeps `mac_read_clk` monotonic.
+
+With 0002 (round-2 integration, `scripts/qemu-rom-boot.py --pram32`, 5 to 7
+QEMUs in parallel on a 10-core host; `out/rom/`):
+
+| runs | disk | result |
+|---|---|---|
+| r1-r5 | first boot, .hda before the fsck fix | 5/5 Finder, macbox alive at +420 s, `glitches 0`, `shutdown: / is read-only (clean)` |
+| r6-r10 | first boot, final .hda | 5/5: `aux68root: clean`, Finder in 256 colours, alive at +420 s, `glitches 0`, clean shutdown |
+| s6-s10 | second boot of r6-r10's disks | 5/5: `aux68root: clean` (no "mounting unchecked fs"), Finder, alive, clean shutdown |
+| d1 -> d2 | d1 killed at 332 s without shutdown; d2 boots its disk | d2: "was not cleanly unmounted, check forced", `***** REBOOT SYSTEM *****`, `/init` reboots, Mac OS -> Penguin -> Linux again, `clean`, Finder, clean shutdown |
+
+18 Linux boots through the real ROM and Penguin, 0 freezes, 0 SCSI
+aborts. The watchdog kicked the tick thread once in r9 and once in s7
+(heartbeat still for > 500 ms under that load); Mac Ticks were 85% of the
+tick thread's heartbeat (r6-r10: 20789-21570 Ticks for ~24600 heartbeats).
 
 ### QEMU ESP stalls on requests over 128 KiB
 
@@ -179,8 +215,10 @@ anyway); keep the line until it is checked there.
 
 ## Kernel memory cuts (config/kernel.fragment)
 
-`BASE_SMALL=y`, `SLUB_TINY=y`, `KALLSYMS=n`, `INET_TABLE_PERTURB_ORDER=8`
-(was 16: a 256 KB table). `LOG_BUF_SHIFT=14` and `M68KFPU_EMU=y` were
+`BASE_SMALL=y`, `SLUB_TINY=y`, `KALLSYMS=n`, `INET_TABLE_PERTURB_ORDER=10`
+(was 16: a 256 KB table; 10 = 4 KB. The table is the CVE-2022-32296 fix,
+which makes TCP source ports hard to use for tracking a host; 8 was cut
+too far, see the comment in config/kernel.fragment). `LOG_BUF_SHIFT=14` and `M68KFPU_EMU=y` were
 already set. Not applied: `INIT_STACK_NONE` (saves 34 KB; it hides
 uninitialised-stack bugs, keep the zeroing), `NET_RX_BUSY_POLL=n` (not
 user-selectable).
@@ -232,6 +270,9 @@ scripts/snow/run-snow.py --disk out/se30/HD00_se30.hda --ram-mb 8 --total-ms 300
   --return-at 30000,36000,42000,48000,54000,60000,66000,72000,80000 --outdir out/se30/run3
 ```
 
+(That run predates the fsck in `/init`; with `rw` in CMDLINE `/init` skips
+the check. Use `ro` to get it; e2fsck on 8 MB was not tried.)
+
 - With the full System Folder, 7.5.3 in 24-bit mode leaves less than
   Penguin's 2 MB minimum partition: "Boot Linux: could not start Penguin,
   error -108" (memFullErr; `out/se30/run2/shot-0030000.png`).
@@ -282,9 +323,8 @@ Path for the minimum-spec machines (not tested on hardware):
 ## Known gaps
 
 - Not run on real hardware (Quadra 610, IIcx, LC II).
-- Intermittent kernel freeze in hrtimer/VIA1 clock code under QEMU on
-  later boots (above); 3 of 6 second-boot runs.
-- No fsck for the ext2 root; no journal.
+- ext2 has no journal: after a power cut `e2fsck -p` checks the whole
+  root (64 MB: seconds) and `/init` reboots once if it changed anything.
 - macbox at 10 MB is OOM-killed (above).
 - The SCSI 128 KiB cap is a workaround for an emulator bug; not reported
   upstream yet.

@@ -3,4 +3,6 @@
 tty1::respawn:/sbin/getty -n -l /bin/sh 38400 tty1
 ttyS0::respawn:/sbin/getty -n -l /bin/sh 9600 ttyS0
 ::ctrlaltdel:/sbin/reboot
+# stop macbox, sync, remount / read-only (a root on disk stays clean)
+::shutdown:/etc/init.d/shutdown
 ::shutdown:/bin/umount -a -r
