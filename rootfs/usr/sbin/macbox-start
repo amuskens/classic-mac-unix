@@ -2,18 +2,21 @@
 # macbox-start [USER]: run USER's Mac desktop (macbox) on the console, as
 # root, in the foreground; docs/accounts.md. /etc/profile runs it through
 # doas at a login on tty1. macbox becomes USER once it has the devices.
-grep -qw macbox /proc/cmdline || exit 0
+# The native desktop's session user (desk, running as root, makes
+# /run/desk/socket theirs; nobody else can create files in root's /run/desk)
+desk_user=
+grep -qw desktop /proc/cmdline && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
+    [ "$(stat -c %U /run/desk)" = root ] && desk_user=$(stat -c %U /run/desk/socket)
+# At a console login only with "macbox" on the kernel command line; from the
+# desktop's menu (desk-macos) also without it
+grep -qw macbox /proc/cmdline || [ -n "$desk_user" ] || exit 0
 [ -x /usr/bin/macbox ] || { echo "macbox: not installed"; exit 0; }
 [ -f /etc/macbox/ROM ] || { echo "macbox: no ROM in /etc/macbox/ROM"; exit 0; }
 [ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }
 [ "$(id -u)" = 0 ] || { echo "macbox-start: run it with doas" >&2; exit 1; }
 user=${1:-$DOAS_USER}
 # Without USER: only for whoever logged in on the console, from there, or
-# for the native desktop's session user (desk, running as root, makes
-# /run/desk/socket theirs; nobody else can create files in /run/desk)
-desk_user=
-grep -qw desktop /proc/cmdline && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
-    [ "$(stat -c %U /run/desk)" = root ] && desk_user=$(stat -c %U /run/desk/socket)
+# for the native desktop's session user (above)
 [ -n "$1" ] || { [ "$(tty)" = /dev/tty1 ] && [ "$(stat -c %U /dev/tty1)" = "$user" ]; } ||
     { [ -n "$desk_user" ] && [ "$desk_user" = "$user" ]; } ||
     { echo "macbox-start: only from a login on the console (tty1) or the desktop" >&2; exit 1; }
