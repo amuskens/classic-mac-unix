@@ -353,8 +353,11 @@ void NubusPassthroughInit(void)
 		        (unsigned)GETDEVBASE_PATCH, ntohs(wp[0]), ntohs(wp[1]));
 		return;
 	}
-	if (orig & 0x08) {
-		fprintf(stderr, "macbox: nubus: the ROM itself disables slot %X (%02x); no passthrough\n", slot, orig);
+	// $08 disables the slot. F1ACAD13 has $07 for slot C (the only one
+	// seen); $00 would be a value nobody has seen work: refuse it too.
+	if ((orig & 0x08) || orig == 0) {
+		fprintf(stderr, "macbox: nubus: the ROM's NuBus table has %02x for slot %X (%s); no passthrough\n",
+		        orig, slot, orig ? "slot disabled" : "unknown value");
 		return;
 	}
 
