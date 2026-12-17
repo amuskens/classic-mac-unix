@@ -16,7 +16,7 @@ COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial
          ether sony disk cdrom scsi video audio extfs user_strings prefs prefs_items slot_rom
 UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix ether_unix
 DUMMY  = audio_dummy scsi_dummy serial_dummy clip_dummy
-LOCAL  = main_macbox video_fbdev net_macbox pty_macbox
+LOCAL  = main_macbox video_fbdev net_macbox pty_macbox crash_macbox
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
@@ -36,7 +36,7 @@ $(OUT)/macbox: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $(OBJ)/macbox.debug $(OBJS)
 	m68k-linux-gnu-strip -o $@ $(OBJ)/macbox.debug
 
-$(OBJ)/%.o: $(B)/%.cpp config.h
+$(OBJ)/%.o: $(B)/%.cpp config.h macbox_exit.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(OBJ)/%.o: $(B)/Unix/%.cpp config.h
@@ -51,7 +51,7 @@ $(OBJ)/ether_unix.o: $(B)/slirp/libslirp.h $(B)/slirp/ctl.h
 $(OBJ)/slirp/%.o: $(B)/slirp/%.c config.h $(SLIRP_H)
 	@mkdir -p $(OBJ)/slirp
 	$(CC) $(CPUFLAGS) -O2 -g -fno-strict-aliasing -I. -I$(B)/slirp $(SLIRP_DEFS) -w -c $< -o $@
-$(OBJ)/%.o: %.cpp config.h keymap_adb.h
+$(OBJ)/%.o: %.cpp config.h keymap_adb.h macbox_exit.h font8x16.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(OBJ)/asm_support.o: asm_support.S

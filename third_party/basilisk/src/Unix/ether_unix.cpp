@@ -399,9 +399,8 @@ bool ether_init(void)
 		rx_irqs_min = atoi(getenv("MACBOX_NET_TICKS"));
 	if (getenv("MACBOX_NET_GATE_MAX_US"))
 		rx_gate_max_usec = atoi(getenv("MACBOX_NET_GATE_MAX_US"));
-	if (!macbox_mac_counters_ok())
-		printf("macbox: ether: no Mac progress counters (MACBOX_PERSONALITY=nostats); "
-		       "the receive gate falls back to 60 Hz ticks\n");
+	// (the "no Mac progress counters" notice is in main_macbox.cpp: this
+	// runs before the kernel personality is set up)
 
 	// Determine Ethernet device type
 	net_if_type = -1;
