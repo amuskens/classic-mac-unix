@@ -41,6 +41,7 @@
 #include "ether.h"
 #include "extfs.h"
 #include "emul_op.h"
+#include "macbox_exit.h"
 
 #ifdef ENABLE_MON
 #include "mon.h"
@@ -52,6 +53,10 @@
 extern bool tick_inhibit;
 
 void PlayStartupSound();
+
+// macbox: number of Mac resets seen (the first is the boot); a snapshot
+// restore sets it to 1 because the restored Mac has already booted
+int macbox_mac_resets;
 
 /*
  *  Execute EMUL_OP opcode (called by 68k emulator or Illegal Instruction trap handler)
@@ -81,13 +86,15 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 		}
 
 		case M68K_EMUL_OP_SHUTDOWN:			// Quit emulator
-			QuitEmulator();
+			// macbox: Shut Down is not a restart (macbox_exit.h)
+			fprintf(stderr, "macbox: Mac shut down; exiting\n");
+			MacboxQuit(MACBOX_EXIT_SHUTDOWN);
 			break;
 
 		case M68K_EMUL_OP_RESET: {			// MacOS reset
 			D(bug("*** RESET ***\n"));
 			{
-				static int resets;
+				int &resets = macbox_mac_resets;	// macbox snapshot: a restored clone starts at 1
 				fprintf(stderr, "macbox: Mac reset #%d\n", ++resets);
 				// macbox: the first reset is the boot. A later one is the
 				// Mac's Restart (Special menu, a system error's Restart
@@ -96,7 +103,7 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 				// (or a supervisor) decides what happens next.
 				if (resets > 1) {
 					fprintf(stderr, "macbox: Mac restart requested; exiting\n");
-					QuitEmulator();
+					MacboxQuit(MACBOX_EXIT_RESTART);	// QuitEmulator() is a fatal error
 				}
 			}
 			tick_inhibit = true;

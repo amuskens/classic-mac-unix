@@ -1294,3 +1294,55 @@ void CDROMInterrupt(void)
 	
 	mount_mountable_volumes();
 }
+
+
+/*
+ *  macbox snapshot (docs/snapshots.md): CDROMInit always creates a
+ *  placeholder drive without media (for images dropped later); its Mac-side
+ *  numbers are saved. A drive with a medium keeps host state (file handle,
+ *  audio play) that is not saved, so snapshots refuse it.
+ */
+
+#include "snapshot.h"
+
+bool CDROMSnapshotSave(SnapBuf &b)
+{
+	for (drive_vec::iterator i = drives.begin(); i != drives.end(); ++i)
+		if (i->fh) {
+			snapshot_refusal = "a CD-ROM drive has a medium (not supported)";
+			return false;
+		}
+	if (!remount_map.empty()) {
+		snapshot_refusal = "a CD-ROM remount is pending";
+		return false;
+	}
+	b.u8(acc_run_called);
+	b.u32(drives.size());
+	for (drive_vec::iterator i = drives.begin(); i != drives.end(); ++i) {
+		b.u32(i->num); b.u32(i->block_size); b.u32(i->twok_offset); b.u64(i->start_byte);
+		b.u8(i->to_be_mounted); b.u8(i->mount_non_hfs);
+		b.put(i->toc, sizeof i->toc); b.put(i->lead_out, 3); b.put(i->stop_at, 3); b.put(i->start_at, 3);
+		b.u8(i->play_mode); b.u8(i->play_order); b.u8(i->repeat); b.u8(i->power_mode);
+		b.u32(i->status); b.u8(i->drop); b.u8(i->init_null); b.u16(i->driver_reference_number);
+	}
+	return true;
+}
+
+bool CDROMSnapshotRestore(SnapReader &r)
+{
+	acc_run_called = r.u8();
+	uint32 n = r.u32();
+	if (n != drives.size()) {
+		fprintf(stderr, "macbox: restore: snapshot has %u CD-ROM drives, this instance %u\n", n, (unsigned)drives.size());
+		return false;
+	}
+	for (drive_vec::iterator i = drives.begin(); i != drives.end(); ++i) {
+		if (i->fh) return false;
+		i->num = r.u32(); i->block_size = r.u32(); i->twok_offset = r.u32(); i->start_byte = r.u64();
+		i->to_be_mounted = r.u8(); i->mount_non_hfs = r.u8();
+		r.get(i->toc, sizeof i->toc); r.get(i->lead_out, 3); r.get(i->stop_at, 3); r.get(i->start_at, 3);
+		i->play_mode = r.u8(); i->play_order = r.u8(); i->repeat = r.u8(); i->power_mode = r.u8();
+		i->status = r.u32(); i->drop = r.u8(); i->init_null = r.u8(); i->driver_reference_number = r.u16();
+	}
+	return r.done();
+}

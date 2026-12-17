@@ -13,7 +13,7 @@ for q in /sys/block/sd*/queue/max_sectors_kb; do [ -w "$q" ] && echo 128 > "$q";
 # Root filesystem on disk (scripts/make-hda.sh boots with "root=/dev/sda5 ro"):
 # check it while it is still read-only, then mount it read-write. e2fsck is
 # only on the disk's root, not in the initramfs.
-rootdev=
+rootdev= keep_ro=
 for w in $(cat /proc/cmdline); do case $w in root=/dev/*) rootdev=${w#root=};; esac; done
 if [ -n "$rootdev" ] && [ -b "$rootdev" ] &&
    awk '$2 == "/" && $4 ~ /^ro(,|$)/ { f = 1 } END { exit !f }' /proc/mounts; then
@@ -24,14 +24,27 @@ if [ -n "$rootdev" ] && [ -b "$rootdev" ] &&
         [ -e /dev/root ] || ln -s "$rootdev" /dev/root
         /sbin/e2fsck -p "$rootdev"
         rc=$?
-        if [ $((rc & 2)) != 0 ]; then
+        if [ $rc -ge 4 ]; then
+            # Errors e2fsck -p does not fix on its own: never write to this
+            # filesystem. Boot on with / read-only (and logs in RAM) and say
+            # so where it is seen; fixing it needs a person.
+            keep_ro="e2fsck -p could not repair $rootdev (exit $rc)"
+        elif [ $((rc & 2)) != 0 ]; then
             echo "init: e2fsck repaired the mounted root filesystem; rebooting"
             sync; reboot -f
+            sleep 5
+            keep_ro="e2fsck repaired $rootdev but the reboot failed"
         fi
-        [ $rc -ge 4 ] && echo "init: e2fsck -p could not repair $rootdev (exit $rc): run 'e2fsck $rootdev' by hand"
     fi
-    mount -o remount,rw,noatime / || echo "init: could not mount / read-write"
+    if [ -n "$keep_ro" ]; then
+        msg="init: $keep_ro. The root filesystem stays READ-ONLY. Log in as root and run 'e2fsck $rootdev', then reboot."
+        echo "$msg"; echo "$msg" > /dev/tty0 2>/dev/null
+    else
+        mount -o remount,rw,noatime / || echo "init: could not mount / read-write"
+    fi
 fi
 mount -t tmpfs tmp /tmp
 mount -t tmpfs run /run
+# a read-only root on disk: logs (macbox's, crash reports) go to RAM
+[ -n "$keep_ro" ] && mount -t tmpfs varlog /var/log
 exec /sbin/init

@@ -133,9 +133,12 @@ static void *desk_input_func(void *arg)
 	sigaddset(&set, SIGUSR1);
 	sigaddset(&set, SIGUSR2);
 	pthread_sigmask(SIG_BLOCK, &set, NULL);
+	extern void CrashPoll(void);			// crash_macbox.cpp
+	extern bool CrashKey(int code, int value);
 	while (!desk_cancel) {
 		if (macbox_tick_watchdog)
 			macbox_tick_watchdog();
+		CrashPoll();	// restart keys, hang watchdog (docs/crash-handling.md)
 		struct pollfd pf = { desk_fd, POLLIN, 0 };
 		if (poll(&pf, 1, 100) <= 0)
 			continue;
@@ -160,6 +163,7 @@ static void *desk_input_func(void *arg)
 			break;
 		case DESK_EV_MOUSE_DOWN:
 			ADBMouseMoved(ev.x, ev.y);
+			CrashKey(ev.code == 1 ? BTN_RIGHT : ev.code == 2 ? BTN_MIDDLE : BTN_LEFT, 1);
 			ADBMouseDown(ev.code < 3 ? ev.code : 0);
 			break;
 		case DESK_EV_MOUSE_UP:
@@ -167,6 +171,8 @@ static void *desk_input_func(void *arg)
 			ADBMouseUp(ev.code < 3 ? ev.code : 0);
 			break;
 		case DESK_EV_KEY:
+			if (CrashKey(ev.code, ev.value))
+				break;		// macbox's own keys
 			if (ev.code <= KEY_MAX && desk_adb[ev.code] != 0xff) {
 				if (ev.value == 1) ADBKeyDown(desk_adb[ev.code]);
 				else if (ev.value == 0) ADBKeyUp(desk_adb[ev.code]);

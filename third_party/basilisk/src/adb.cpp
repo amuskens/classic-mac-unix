@@ -523,3 +523,43 @@ void ADBInterrupt(void)
 	WriteMacInt32(tmp_data, 0);
 	WriteMacInt32(tmp_data + 4, 0);
 }
+
+
+/*
+ *  macbox snapshot (docs/snapshots.md): host-side ADB device state
+ */
+
+#include "snapshot.h"
+
+bool ADBSnapshotSave(SnapBuf &b)
+{
+	B2_lock_mutex(mouse_lock);
+	b.u32(mouse_x); b.u32(mouse_y); b.u32(old_mouse_x); b.u32(old_mouse_y);
+	b.put(mouse_button, sizeof mouse_button); b.put(old_mouse_button, sizeof old_mouse_button);
+	b.u8(relative_mouse);
+	b.put(key_states, sizeof key_states);
+	b.put(key_buffer, sizeof key_buffer); b.u32(key_read_ptr); b.u32(key_write_ptr);
+	b.put(button_buffer, sizeof button_buffer); b.u32(button_read_ptr); b.u32(button_write_ptr);
+	b.put(mouse_reg_3, sizeof mouse_reg_3); b.put(key_reg_2, sizeof key_reg_2); b.put(key_reg_3, sizeof key_reg_3);
+	b.u8(m_keyboard_type);
+	B2_unlock_mutex(mouse_lock);
+	return true;
+}
+
+bool ADBSnapshotRestore(SnapReader &r)
+{
+	B2_lock_mutex(mouse_lock);
+	mouse_x = r.u32(); mouse_y = r.u32(); old_mouse_x = r.u32(); old_mouse_y = r.u32();
+	r.get(mouse_button, sizeof mouse_button); r.get(old_mouse_button, sizeof old_mouse_button);
+	relative_mouse = r.u8();
+	r.get(key_states, sizeof key_states);
+	r.get(key_buffer, sizeof key_buffer); key_read_ptr = r.u32(); key_write_ptr = r.u32();
+	r.get(button_buffer, sizeof button_buffer); button_read_ptr = r.u32(); button_write_ptr = r.u32();
+	r.get(mouse_reg_3, sizeof mouse_reg_3); r.get(key_reg_2, sizeof key_reg_2); r.get(key_reg_3, sizeof key_reg_3);
+	m_keyboard_type = r.u8();
+	// validated by snapshot_format.cpp; kept in range here as well
+	key_read_ptr %= KEY_BUFFER_SIZE; key_write_ptr %= KEY_BUFFER_SIZE;
+	button_read_ptr %= BUTTON_BUFFER_SIZE; button_write_ptr %= BUTTON_BUFFER_SIZE;
+	B2_unlock_mutex(mouse_lock);
+	return r.done();
+}
