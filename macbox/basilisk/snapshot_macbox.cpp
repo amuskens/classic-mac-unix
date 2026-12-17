@@ -674,13 +674,31 @@ static bool open_ctl(void)
 		if (geteuid() == 0 && uid != 0)
 			fchownat(dfd, base.c_str(), uid, gid, AT_SYMLINK_NOFOLLOW);
 	}
-	ctl_fd = openat(dfd, base.c_str(), O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+	// Check what the name refers to through an O_PATH descriptor first (no
+	// open side effects, even as root), and only then open that very inode
+	// for reading and writing through /proc/self/fd: the user who owns the
+	// directory cannot swap the name between the check and the open.
+	int pfd = openat(dfd, base.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	int err = errno;
 	close(dfd);
 	uid_t uid; gid_t gid;
 	owner_ids(uid, gid);
-	if (ctl_fd < 0 || fstat(ctl_fd, &st) < 0 || !S_ISFIFO(st.st_mode) || st.st_uid != uid || (st.st_mode & 077)) {
+	const char *bad = NULL;
+	if (pfd < 0)
+		bad = strerror(err);
+	else if (fstat(pfd, &st) < 0 || !S_ISFIFO(st.st_mode) || st.st_uid != uid || (st.st_mode & 077))
+		bad = "it is not";
+	else {
+		char proc[64];
+		snprintf(proc, sizeof proc, "/proc/self/fd/%d", pfd);
+		ctl_fd = open(proc, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		if (ctl_fd < 0)
+			bad = strerror(errno);
+	}
+	if (pfd >= 0) close(pfd);
+	if (bad) {
 		fprintf(stderr, "macbox: refusing control FIFO %s: it must be a FIFO of uid %u with mode 0600 (%s)\n",
-		        opt_ctl, (unsigned)uid, ctl_fd < 0 ? strerror(errno) : "it is not");
+		        opt_ctl, (unsigned)uid, bad);
 		if (ctl_fd >= 0) close(ctl_fd);
 		ctl_fd = -1;
 		return false;
