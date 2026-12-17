@@ -35,6 +35,8 @@ power key (IIcx, maybe Q610); a smart plug for the LC II.
 | `macbox/` | native m68k Linux programs for the Mac OS sandbox (currently `trapbench`) |
 | `scripts/build.sh` | builds `out/vmlinux` and `out/initramfs.cpio.gz` in docker |
 | `scripts/run-qemu.sh` | boots them on QEMU's Quadra 800 |
+| `scripts/make-hda.sh` | `out/HD00_512.hda`: bootable disk for real Macs / BlueSCSI (Mac OS 7.5.3 + Penguin + ext2 root), see docs/disk-boot.md |
+| `scripts/qemu-rom-boot.py` | boots a disk image on q800 with the real Quadra ROM |
 
 ```
 scripts/build.sh                       # first build takes ~15-20 min (kernel)

@@ -1523,6 +1523,44 @@ static bool patch_rom_32(void)
 		*wp = htons(M68K_NOP);
 	}
 
+	// File Manager: the ceiling-divide helper (d0 = ceil(d0 / d1.w)) uses
+	// divu.w, which overflows when the quotient exceeds 65535. MountCheck,
+	// which runs when a volume was not unmounted cleanly, sizes its scan of
+	// the extents B-tree as ceil(PEOF / 12); an extents file of 768 KB or more
+	// overflows, the scan stops after one record and the volume fails to
+	// mount with badMDBErr (-60). A startup volume like that never boots.
+	// Replace the helper with a 32-bit divide (68020+). [macbox]
+	static const uint8 ceildiv_dat[] = {0x80, 0xc1, 0x48, 0x40, 0x4a, 0x40, 0x67, 0x08, 0x42, 0x40,
+	                                    0x48, 0x40, 0x52, 0x40, 0x60, 0x02, 0x48, 0x40, 0x4e, 0x75};
+	base = find_rom_data(0, ROMSize, ceildiv_dat, sizeof(ceildiv_dat));
+	D(bug("ceildiv %08lx\n", base));
+	if (base) {
+		static const uint16 ceildiv_new[10] = {
+			0x2f01,					// move.l	d1,-(sp)
+			0x0281, 0x0000, 0xffff,	// andi.l	#$ffff,d1	(divisor is a word)
+			0xd081,					// add.l	d1,d0
+			0x5380,					// subq.l	#1,d0
+			0x4c41, 0x0000,			// divu.l	d1,d0
+			0x221f,					// move.l	(sp)+,d1
+			M68K_RTS
+		};
+		wp = (uint16 *)(ROMBaseHost + base);
+		for (int i = 0; i < 10; i++)
+			*wp++ = htons(ceildiv_new[i]);
+	}
+
+	// Boot retry (the boot code ejects an unbootable disk and restarts the
+	// Start Manager at its re-entry point): low memory is not refilled with
+	// -1 on that path, so the hardware-dispatch-table setup calls DisposePtr
+	// on its old table, which lay in the system heap that was just rebuilt.
+	// On a real Mac that reads junk; here it faults on an unmapped address.
+	// Never dispose the old table. [macbox]
+	static const uint8 hwtab_dat[] = {0x0c, 0xb8, 0xff, 0xff, 0xff, 0xff, 0x0d, 0xb8, 0x67, 0x06, 0x20, 0x78, 0x0d, 0xb8, 0xa0, 0x1f};
+	base = find_rom_data(0, ROMSize, hwtab_dat, sizeof(hwtab_dat));
+	D(bug("hwtab %08lx\n", base));
+	if (base)
+		ROMBaseHost[base + 8] = 0x60;		// beq.s -> bra.s
+
 	// Patch .EDisk driver (don't scan for EDisks in the area ROMBase..0xe00000)
 	uint32 edisk_offset = find_rom_resource(FOURCC('D','R','V','R'), 51);
 	if (edisk_offset) {

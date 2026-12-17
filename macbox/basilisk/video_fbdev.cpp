@@ -159,7 +159,11 @@ static void *input_func(void *arg)
 		pfds[i].events = POLLIN;
 	}
 	int dx = 0, dy = 0;
+	extern void macbox_tick_watchdog(void);	// main_macbox.cpp
 	while (!input_thread_cancel) {
+		// Also the tick thread's watchdog: this thread wakes at least
+		// every 100 ms, independently of the tick thread's sleep.
+		macbox_tick_watchdog();
 		if (poll(pfds.data(), pfds.size(), 100) <= 0)
 			continue;
 		for (size_t i = 0; i < pfds.size(); i++) {
@@ -240,7 +244,11 @@ bool VideoInit(bool classic)
 
 	open_input_devices();
 	ADBSetRelMouseMode(true);
-	input_thread_active = pthread_create(&input_thread, NULL, input_func, NULL) == 0;
+	pthread_attr_t attr;		// small stack (see the tick thread)
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 128 * 1024);
+	input_thread_active = pthread_create(&input_thread, &attr, input_func, NULL) == 0;
+	pthread_attr_destroy(&attr);
 	return true;
 }
 

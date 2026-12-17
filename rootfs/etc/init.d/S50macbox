@@ -11,27 +11,46 @@ grep -qw macbox /proc/cmdline || exit 0
 # startup volume's root while it runs and deletes it on a proper Shut Down; if
 # the file is there at startup it shows "This computer may not have been shut
 # down properly". Delete it before macbox starts. Linux mounts an uncleanly
-# unmounted HFS volume read-only, so mark the volume clean first.
-# The volume is left marked clean: that hides an unclean shutdown from Mac OS,
-# but booting a volume marked dirty currently crashes macbox early in the ROM
-# (SIGSEGV at 0200dc0c reading 0xffffff00; see docs/known-issues.md).
+# unmounted HFS volume read-only, so mark the volume clean for the delete and
+# dirty again afterwards: Mac OS then still sees the unclean shutdown and checks
+# the volume (MountCheck) as it mounts it.
 # Add "shutdownwarn" to the kernel command line to skip all of this.
 DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
 if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
     /usr/bin/hfsclean "$DISK" > /dev/null
-    [ $? = 10 ] && echo "macbox: $DISK was not unmounted cleanly; marked clean"
+    was_dirty=$?
     mkdir -p /tmp/macdisk
     if mount -t hfs "$DISK" /tmp/macdisk 2>/dev/null; then
         [ -e "/tmp/macdisk/Shutdown Check" ] && rm -f "/tmp/macdisk/Shutdown Check" &&
             echo "macbox: removed Shutdown Check from $DISK"
         umount /tmp/macdisk
     fi
+    if [ $was_dirty = 10 ]; then
+        /usr/bin/hfsclean -d "$DISK" > /dev/null
+        echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
+    fi
 fi
 # The folder shared with the Mac as its "Unix" volume (extfs in the prefs).
 SHARE=$(awk '$1 == "extfs" { print $2; exit }' /etc/macbox/prefs)
 [ -n "$SHARE" ] && mkdir -p "$SHARE"
+# "nomacpers" on the kernel command line forces the old SIGILL trap path
+# (same as MACBOX_PERSONALITY=0; see docs/kernel-personality.md).
+grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
+# Small machines (LC II, 10 MB): every thread reserves RLIMIT_STACK (8 MB) of
+# address space, which a 10 MB machine refuses ("tick thread: Cannot allocate
+# memory"), and the Mac RAM from the prefs must fit: use at most half of
+# Linux's RAM, but no less than 4 MB (System 7.5's minimum).
+ulimit -s 512
+mem=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)
+ram=$(awk '$1 == "ramsize" { print ($2 > 1000 ? int($2 / 1048576) : $2); exit }' /etc/macbox/prefs)
+ramarg=
+if [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
+    ram=$((mem / 2)); [ "$ram" -lt 4 ] && ram=4
+    ramarg="--ramsize $ram"
+    echo "macbox: ${mem} MB RAM, Mac gets $ram MB"
+fi
 (
     cd /root
-    HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1
+    HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs $ramarg > /var/log/macbox.log 2>&1
     echo "macbox exited with status $? (log: /var/log/macbox.log)" > /dev/console
 ) &

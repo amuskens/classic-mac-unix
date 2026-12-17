@@ -1,0 +1,84 @@
+/*
+ * Boot Linux - the Startup Items launcher of the disks made by
+ * scripts/make-hda.sh.
+ *
+ * On a real Mac the startup volume ("MacOS") and the "Linux Boot" partition
+ * (Penguin, kernel, initramfs) are both mounted: launch "Linux Boot:Penguin",
+ * which reads its prefs from the System Folder and auto-boots Linux.
+ * Inside macbox the same System Folder starts up, but macbox only has the
+ * MacOS partition: "Linux Boot" is not mounted, so do nothing and quit
+ * quietly (a Finder alias in Startup Items would stop the desktop with
+ * "the disk 'Linux Boot' could not be found").
+ * Hold Shift while the Finder starts to skip all Startup Items (Mac OS
+ * behaviour), or click Penguin's Cancel during its boot delay.
+ */
+#include <Files.h>
+#include <Processes.h>
+#include <TextUtils.h>
+#include <Memory.h>
+#include <OSUtils.h>   /* NMInstall (Multiverse.h) */
+#include <string.h>
+
+static const unsigned char kVolume[] = "\012Linux Boot";
+static const unsigned char kPenguin[] = "\007Penguin";
+
+/* Tell the user through the Notification Manager (no UI of our own); the
+ * record and text live in the system heap because this app quits at once. */
+static void complain(const char *what, short err)
+{
+    static const char hex[] = "0123456789";
+    NMRec *nm = (NMRec *)NewPtrSysClear(sizeof(NMRec) + 256);
+    unsigned char *msg;
+    char num[8];
+    int n = 0, len, i;
+    unsigned short v = err < 0 ? -err : err;
+    if (!nm)
+        return;
+    msg = (unsigned char *)(nm + 1);
+    do { num[n++] = hex[v % 10]; v /= 10; } while (v);
+    len = strlen(what);
+    memcpy(msg + 1, what, len);
+    msg[++len] = ' ';
+    if (err < 0) msg[++len] = '-';
+    for (i = n - 1; i >= 0; i--) msg[++len] = num[i];
+    msg[0] = len;
+    nm->qType = 8;                  /* nmType */
+    nm->nmSound = (Handle)-1;      /* system beep */
+    nm->nmStr = msg;
+    nm->nmResp = (ProcPtr)-1;       /* remove after the alert is dismissed */
+    NMInstall(nm);
+}
+
+int main(void)
+{
+    HParamBlockRec pb;
+    Str255 name;
+    short i;
+
+    for (i = 1; ; i++) {
+        memset(&pb, 0, sizeof pb);
+        pb.volumeParam.ioNamePtr = name;
+        pb.volumeParam.ioVolIndex = i;
+        if (PBHGetVInfoSync(&pb) != noErr)
+            break;                              /* no more volumes */
+        if (EqualString(name, kVolume, false, true)) {
+            FSSpec spec;
+            LaunchParamBlockRec lp;
+            OSErr err = FSMakeFSSpec(pb.volumeParam.ioVRefNum, 2 /* root folder */, kPenguin, &spec);
+            if (err != noErr) {
+                complain("Boot Linux: no Penguin on the Linux Boot disk, error", err);
+                break;
+            }
+            memset(&lp, 0, sizeof lp);
+            lp.launchBlockID = extendedBlock;
+            lp.launchEPBLength = extendedBlockLen;
+            lp.launchControlFlags = launchContinue | 0x0800; /* launchNoFileFlags */
+            lp.launchAppSpec = &spec;
+            err = LaunchApplication(&lp);
+            if (err != noErr)
+                complain("Boot Linux: could not start Penguin, error", err);
+            break;
+        }
+    }
+    return 0;
+}

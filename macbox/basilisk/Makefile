@@ -9,7 +9,7 @@ OUT     ?= .
 CPUFLAGS = -m68030
 CXXFLAGS = $(CPUFLAGS) -O2 -g -fno-omit-frame-pointer -fno-strict-aliasing -fno-delete-null-pointer-checks \
            -Wno-narrowing -Wno-write-strings -DDATADIR=\"/etc/macbox\" \
-           -I. -I$(B)/Unix -I$(B)/include -I$(B)/native_cpu -I$(B) -I$(B)/slirp
+           -I. -I$(B)/Unix -I$(B)/include -I$(B)/native_cpu -I$(B)
 LDFLAGS  = $(CPUFLAGS) -static -pthread
 
 COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial \
@@ -20,9 +20,11 @@ LOCAL  = main_macbox video_fbdev net_macbox
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
+# Only what slirp_config.h leaves alone: it #undefs HAVE_GETHOSTID, _SRANDOM,
+# _RANDOM, _SETENV, _INDEX and _BCMP and #defines HAVE_MEMMOVE itself.
 SLIRP_DEFS = -DHAVE_STDINT_H -DHAVE_STDLIB_H -DHAVE_STRING_H -DHAVE_INET_ATON \
-         -DHAVE_SYS_SELECT_H -DHAVE_SYS_SIGNAL_H -DHAVE_SYS_WAIT_H -DHAVE_MEMMOVE \
-         -DHAVE_GETHOSTID -DHAVE_SRANDOM -DHAVE_RANDOM -DHAVE_SETENV -DHAVE_INDEX -DHAVE_BCMP
+         -DHAVE_SYS_SELECT_H -DHAVE_SYS_SIGNAL_H -DHAVE_SYS_WAIT_H
+SLIRP_H = $(wildcard $(B)/slirp/*.h)
 
 OBJS = $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(DUMMY:%=$(OBJ)/%.o) \
        $(LOCAL:%=$(OBJ)/%.o) $(SLIRP:%=$(OBJ)/slirp/%.o) $(OBJ)/asm_support.o
@@ -43,7 +45,10 @@ $(OBJ)/%.o: $(B)/Unix/%.cpp config.h
 $(OBJ)/%.o: $(B)/dummy/%.cpp config.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-$(OBJ)/slirp/%.o: $(B)/slirp/%.c config.h
+# ether_unix.cpp includes libslirp.h and ctl.h; nothing else needs slirp/
+$(OBJ)/ether_unix.o: CXXFLAGS += -I$(B)/slirp
+$(OBJ)/ether_unix.o: $(B)/slirp/libslirp.h $(B)/slirp/ctl.h
+$(OBJ)/slirp/%.o: $(B)/slirp/%.c config.h $(SLIRP_H)
 	@mkdir -p $(OBJ)/slirp
 	$(CC) $(CPUFLAGS) -O2 -g -fno-strict-aliasing -I. -I$(B)/slirp $(SLIRP_DEFS) -w -c $< -o $@
 $(OBJ)/%.o: %.cpp config.h keymap_adb.h

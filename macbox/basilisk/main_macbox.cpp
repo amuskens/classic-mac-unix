@@ -23,6 +23,7 @@
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/prctl.h>
 #include <stdarg.h>
 #include <string>
 using std::string;
@@ -65,11 +66,39 @@ bool CPUIs68060;
 int FPUType;
 bool TwentyFourBitAddressing;
 
-// Accessed from asm_support.S
+/*
+ *  Virtual CPU block shared with the kernel's Mac personality
+ *  (patches/kernel/, docs/kernel-personality.md). Its first word is the
+ *  virtual SR system byte, which is also EmulatedSR on the SIGILL path, so
+ *  both paths see the same supervisor bit and interrupt mask. Layout as
+ *  struct m68k_macos_vcpu in arch/m68k/include/uapi/asm/macos.h.
+ */
+struct macbox_vcpu_t {
+	uint16 sr;			// virtual SR system byte (S, IPL)
+	uint16 pending;		// bit 1: virtual level-1 IRQ asserted (InterruptFlags != 0)
+	uint32 vbr;			// Mac VBR: 0
+	uint32 alt_sp;		// inactive stack pointer (Mac OS stays in S=1)
+	uint32 n_ipl0;		// kernel counters (M68K_MACOS_F_STATS): traps at IPL 0,
+	uint32 n_aline, n_priv, n_irq, n_slow;	// A-line, SR, IRQs, declined,
+	uint32 n_trap;		// TRAP #n
+};
+// Accessed from asm_support.S (EmulatedSR = first word)
 extern "C" {
-uint16 EmulatedSR;			// Emulated bits of SR (supervisor bit and interrupt mask)
+volatile macbox_vcpu_t macbox_vcpu __attribute__((aligned(4))) = { 0x2700 };
 }
+#define EmulatedSR (macbox_vcpu.sr)
 uint32 InterruptFlags = 0;
+
+#define PR_M68K_MACOS			0x4d61634f
+#define PR_M68K_MACOS_ENABLE	1
+#define PR_M68K_MACOS_DISABLE	2
+#define PR_M68K_MACOS_TRAPS		4
+#define M68K_MACOS_F_ALINE		0x1
+#define M68K_MACOS_F_PRIV		0x2
+#define M68K_MACOS_F_STATS		0x4
+#define M68K_MACOS_F_CACHE		0x8
+static int personality_flags;		// 0: SIGILL path for everything
+static int personality_flags_for_counters(void) { return personality_flags & M68K_MACOS_F_STATS; }
 
 char *vde_sock = NULL;
 
@@ -129,10 +158,14 @@ bool PrefsEditor(void) { return true; }
  *  Interrupt flags
  */
 
+// macbox_vcpu.pending mirrors InterruptFlags != 0 (a level-triggered
+// level-1 line): with the kernel personality, the kernel delivers the
+// interrupt itself as soon as an emulated SR change or RTE lowers the IPL.
 void SetInterruptFlag(uint32 flag)
 {
 	pthread_mutex_lock(&intflag_lock);
 	InterruptFlags |= flag;
+	macbox_vcpu.pending = 1 << 1;
 	pthread_mutex_unlock(&intflag_lock);
 }
 
@@ -140,6 +173,8 @@ void ClearInterruptFlag(uint32 flag)
 {
 	pthread_mutex_lock(&intflag_lock);
 	InterruptFlags &= ~flag;
+	if (!InterruptFlags)
+		macbox_vcpu.pending = 0;
 	pthread_mutex_unlock(&intflag_lock);
 }
 
@@ -155,11 +190,15 @@ void TriggerNMI(void) {}
  *  Quit
  */
 
+static void tick_kick(void);
+
 void QuitEmulator(void)
 {
 	if (tick_thread_active) {
 		tick_thread_cancel = true;
+		tick_kick();		// it may be in a long sleep
 		pthread_join(tick_thread, NULL);
+		tick_thread_active = false;
 	}
 	ExitAll();
 	PrefsExit();
@@ -174,65 +213,133 @@ void QuitEmulator(void)
 // Tick thread heartbeat and current step, for the SIGUSR2 sampler
 static volatile uint32 tick_heartbeat;
 static volatile int tick_step;
-// Clock reads that jumped implausibly (seen under QEMU: one CLOCK_MONOTONIC
-// read ~5480 s = 2^32 VIA cycles ahead, which parked this thread for 90 min)
+// Clock reads that jumped implausibly. The kernel's VIA clocksource used to
+// step back now and then, which the timekeeping core turns into a read
+// 2^32 VIA cycles = 5482.7 s ahead (patches/kernel/0002); a sleep armed
+// from such a read parked this thread for 91 minutes and the Mac's Ticks
+// stopped. The kernel is fixed; this thread still never trusts one read:
+// no single sleep is longer than TICK_MAX_SLEEP_NS, a deadline more than
+// two periods away is dropped, and the watchdog below interrupts a sleep
+// that overstays anyway.
 static volatile uint32 tick_glitches;
-static volatile int32 tick_glitch_sec;	// last bogus read minus a fresh one
+static volatile int32 tick_glitch_sec;	// size of the last implausible step
+static volatile uint32 tick_kicks;	// watchdog interruptions
+#define TICK_PERIOD_NS 16625000LL	// 60.15 Hz
+#define TICK_MAX_SLEEP_NS 20000000LL
+#define TICK_WATCHDOG_NS 500000000LL
+#define SIG_TICK_KICK SIGURG		// unblocked in the tick thread, no-op handler
+
+static inline int64 ts_ns(const struct timespec &t) { return (int64)t.tv_sec * 1000000000LL + t.tv_nsec; }
+static inline int64 mono_ns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return ts_ns(t);
+}
+
+static void tick_kick_handler(int sig) {}	// only there to interrupt the sleep
+
+static void tick_kick(void)
+{
+	if (tick_thread_active)
+		pthread_kill(tick_thread, SIG_TICK_KICK);
+}
+
+// Called from the input thread about every 100 ms (video_fbdev.cpp): if
+// the tick thread's heartbeat has not moved for TICK_WATCHDOG_NS, interrupt
+// its sleep. Its loop then recomputes the deadline from a fresh read.
+void macbox_tick_watchdog(void)
+{
+	static uint32 last_hb;
+	static int64 last_change;
+	int64 now = mono_ns();
+	uint32 hb = tick_heartbeat;
+	if (hb != last_hb || last_change == 0 || now < last_change) {
+		last_hb = hb;
+		last_change = now;
+		return;
+	}
+	if (now - last_change > TICK_WATCHDOG_NS && tick_thread_active && !tick_thread_cancel) {
+		tick_kicks++;
+		tick_kick();
+		last_change = now;	// at most one kick per period
+	}
+}
+
+uint32 macbox_tick_count(void) { return tick_heartbeat; }
 
 static void *tick_func(void *arg)
 {
-	// Never take the virtual-interrupt or sampler signals on this thread
+	// Never take the virtual-interrupt or sampler signals on this thread;
+	// the watchdog's kick signal must get through.
 	sigset_t set;
 	sigemptyset(&set);
 	sigaddset(&set, SIG_IRQ);
 	sigaddset(&set, SIGUSR2);
 	pthread_sigmask(SIG_BLOCK, &set, NULL);
+	sigemptyset(&set);
+	sigaddset(&set, SIG_TICK_KICK);
+	pthread_sigmask(SIG_UNBLOCK, &set, NULL);
 
 	// Mac clock: read the local time once here, then advance it with the
 	// monotonic clock, so this thread never calls localtime() (which would
-	// contend with the Mac thread for glibc's timezone lock).
+	// contend with the Mac thread for glibc's timezone lock). Only reads
+	// that passed the far-behind check below advance it.
 	uint32 mac_time_base = TimerDateTime();
-	struct timespec base, next;
-	clock_gettime(CLOCK_MONOTONIC, &base);
-	next = base;
+	int64 base = mono_ns(), next = base, good = base;
 	int tick_counter = 0, second_counter = 0;
 	while (!tick_thread_cancel) {
 		tick_heartbeat++;
-		// 60.15 Hz: 16625 us
-		next.tv_nsec += 16625000;
-		if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
-		// Never sleep towards a deadline far beyond the current time: a single
-		// bad clock read must not stop the Mac's clock.
-		struct timespec now;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (next.tv_sec > now.tv_sec + 1) {
-			tick_glitches++;
-			tick_glitch_sec = (int32)(next.tv_sec - now.tv_sec);
-			next = now;
-		}
+		next += TICK_PERIOD_NS;
 		tick_step = 1;
-		while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) ;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (now.tv_sec > next.tv_sec + 1) {
+		// Sleep until next, in steps of at most TICK_MAX_SLEEP_NS, re-reading
+		// the clock after every step (and after EINTR, e.g. a watchdog kick).
+		// A deadline more than two periods ahead cannot be right (the last
+		// read or this one is bogus): restart the schedule. The sleeps are
+		// absolute: m68k is CONFIG_TIME_LOW_RES, where the kernel adds a
+		// whole jiffy (10 ms) to every relative sleep, which made the ticks
+		// late and bunched and cost the Mac a fifth of its Ticks.
+		for (;;) {
+			int64 now = mono_ns();
+			int64 rem = next - now;
+			if (rem <= 0)
+				break;
+			if (rem > 2 * TICK_PERIOD_NS) {
+				tick_glitches++;
+				tick_glitch_sec = (int32)(rem / 1000000000LL);
+				next = now + TICK_PERIOD_NS;
+				rem = TICK_PERIOD_NS;
+			}
+			int64 until = rem > TICK_MAX_SLEEP_NS ? now + TICK_MAX_SLEEP_NS : next;
+			struct timespec abs_ts = { (time_t)(until / 1000000000LL), (long)(until % 1000000000LL) };
+			clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL);
+			if (tick_thread_cancel)
+				break;
+		}
+		int64 now = mono_ns();
+		if (now - next > 1000000000LL) {
 			// Far behind: either the host really stalled (resync) or this read
 			// is bogus. Read again; only a confirmed stall moves the schedule.
-			struct timespec chk;
-			clock_gettime(CLOCK_MONOTONIC, &chk);
-			if (chk.tv_sec > next.tv_sec + 1 && chk.tv_sec <= now.tv_sec + 1)
+			int64 chk = mono_ns();
+			if (chk - next > 1000000000LL && chk - now <= 1000000000LL && chk >= now)
 				next = now = chk;
 			else {
 				tick_glitches++;
-				tick_glitch_sec = (int32)(now.tv_sec - chk.tv_sec);
+				tick_glitch_sec = (int32)((now - chk) / 1000000000LL);
 				now = chk;
+				if (now < next || now - next > 1000000000LL)
+					next = now;
 			}
 		}
+		if (now > good)
+			good = now;		// checked above: advances the Mac clock
 		if (tick_inhibit)
 			continue;
 
 		tick_step = 2;
 		if (++tick_counter > 60) {
 			tick_counter = 0;
-			WriteMacInt32(0x20c, mac_time_base + (uint32)(now.tv_sec - base.tv_sec));	// Time
+			WriteMacInt32(0x20c, mac_time_base + (uint32)((good - base) / 1000000000LL));	// Time
 			SetInterruptFlag(INTFLAG_1HZ);
 			TriggerInterrupt();
 			if (++second_counter >= 60) {
@@ -260,6 +367,29 @@ static void *tick_func(void *arg)
 
 // Trap statistics (reported on SIGUSR2)
 static volatile uint32 stat_atrap, stat_emulop, stat_priv, stat_irq;
+// SIGILLs (traps, EMUL_OPs, privileged instructions) taken with the virtual
+// interrupt mask at 0, i.e. by code that a virtual interrupt can interrupt,
+// and interrupts taken. ether_unix.cpp's receive gate uses them to see that
+// the Mac has run since its last transmit. With the kernel personality most
+// traps and many interrupts never reach macbox's handlers, so the kernel's
+// counters (kept with M68K_MACOS_F_STATS) are added: n_ipl0 = fast-path traps
+// at IPL 0, n_irq = interrupts the kernel delivered.
+static volatile uint32 stat_ipl0;
+uint32 macbox_mac_progress(void)
+{
+	return stat_ipl0 + (personality_flags_for_counters() ? macbox_vcpu.n_ipl0 : 0);
+}
+uint32 macbox_mac_irqs(void)
+{
+	return stat_irq + (personality_flags_for_counters() ? macbox_vcpu.n_irq : 0);
+}
+// false if Mac progress cannot be measured (personality on without the
+// kernel's counters, MACBOX_PERSONALITY=nostats): the receive gate then
+// falls back to wall-time ticks.
+bool macbox_mac_counters_ok(void)
+{
+	return !personality_flags || personality_flags_for_counters();
+}
 // Ring buffer of recent SIGILLs (Mac pc, opcode) for the SIGUSR2 sampler
 #define TRAP_RING 64
 static uint32 ring_pc[TRAP_RING];
@@ -268,11 +398,52 @@ static volatile uint32 ring_pos;
 
 #define GREGS(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs)
 
+// Debug aids (docs/known-issues.md, "Debugging Mac code"):
+// MACBOX_TRACE=1 records the first TRACE_MAX SIGILLs other than cache flushes
+// (pc, opcode, SR, d0/d1/a0/a1/a7 and the top 8 stack longs) and writes them
+// to /var/log/macbox.trace when macbox crashes or gets SIGUSR2.
+// MACBOX_BREAK=off[,off...] puts ILLEGAL at those ROM offsets; reaching one
+// prints the registers and stack, writes the trace and exits. off:opcode
+// writes that opcode instead (to test exception delivery to Mac OS).
+// MACBOX_USR2_OPCODE=op: after a SIGUSR2, the next A-line trap is taken as
+// that opcode instead (same purpose, with Mac OS fully up).
+struct trace_ent { uint32 pc, d0, d1, a0, a1, a7, st[8]; uint16 op, sr; };
+#define TRACE_MAX 65536
+static trace_ent *trace_buf;
+static volatile uint32 trace_n;
+static bool break_enabled;
+static uint16 usr2_opcode;
+static volatile bool usr2_armed;
+
+static void trace_dump(void)
+{
+	if (!trace_buf) return;
+	int fd = open("/var/log/macbox.trace", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return;
+	char buf[256];
+	uint32 n = trace_n < TRACE_MAX ? trace_n : TRACE_MAX;
+	for (uint32 i = 0; i < n; i++) {
+		trace_ent *t = &trace_buf[i];
+		int k = snprintf(buf, sizeof buf, "%u %08x %04x sr %04x d0 %08x d1 %08x a0 %08x a1 %08x a7 %08x | %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			i, t->pc, t->op, t->sr, t->d0, t->d1, t->a0, t->a1, t->a7,
+			t->st[0], t->st[1], t->st[2], t->st[3], t->st[4], t->st[5], t->st[6], t->st[7]);
+		write(fd, buf, k);
+	}
+	close(fd);
+}
+
 static void sigirq_handler(int sig, siginfo_t *si, void *uc)
 {
 	if (EmulatedSR & 0x0700)	// Virtual interrupts masked
 		return;
 	greg_t *g = GREGS(uc);
+	// Only when running on the Mac stack (Mac code, or macbox code called
+	// from an EMUL_OP, which runs on the Mac stack and returns with RTE
+	// semantics intact). Never on the signal stack (e.g. inside the SIGUSR2
+	// sampler): the interrupt stays pending for the next tick or, with the
+	// kernel personality, for the next IPL drop or A-line trap.
+	if ((uint32)g[R_A7] >= RAMSize)
+		return;
 	uint32 a7 = g[R_A7];
 	a7 -= 2; WriteMacInt16(a7, 0x64);			// format 0, vector offset 0x64
 	a7 -= 4; WriteMacInt32(a7, g[R_PC]);
@@ -299,15 +470,91 @@ static void dump_and_quit(greg_t *g, uint16 opcode)
 	QuitEmulator();
 }
 
+// Deliver Mac exception vector offset vec with a format 0 frame whose PC is
+// frame_pc (the faulting instruction, or for TRAP the next one), as a real
+// 68040 does, so Mac OS handles it (usually a system error) instead of
+// macbox exiting. Quits if the vector or the stack is unusable.
+static void mac_deliver(greg_t *g, uint16 vec, uint32 frame_pc, uint16 opcode)
+{
+	uint32 pc = frame_pc;
+	uint32 handler = ReadMacInt32(vec);
+	uint32 a7 = g[R_A0 + 7];
+	if (pc >= RAMSize + ROMSize || (handler & 1) || handler < 0x100 ||
+	    handler >= RAMSize + ROMSize || a7 >= RAMSize || a7 < 0x100) {
+		fprintf(stderr, "macbox: cannot deliver Mac exception vector %02x for opcode %04x at %08x "
+		        "(handler %08x, a7 %08x)\n", vec, opcode, (unsigned)pc, (unsigned)handler, (unsigned)a7);
+		dump_and_quit(g, opcode);
+		return;
+	}
+	static unsigned count, repeats;
+	static uint32 last_pc;
+	repeats = pc == last_pc ? repeats + 1 : 0;
+	last_pc = pc;
+	if (repeats >= 1000) {		// the Mac handler keeps returning here
+		fprintf(stderr, "macbox: Mac exception handler did not get past %08x\n", (unsigned)pc);
+		dump_and_quit(g, opcode);
+		return;
+	}
+	if (++count <= 20)
+		fprintf(stderr, "macbox: opcode %04x at pc %08x -> Mac exception vector %02x (%08x)\n",
+		        opcode, (unsigned)pc, vec, (unsigned)handler);
+	a7 -= 2; WriteMacInt16(a7, vec);
+	a7 -= 4; WriteMacInt32(a7, pc);
+	a7 -= 2; WriteMacInt16(a7, (g[R_PS] & 0xff) | EmulatedSR);
+	g[R_A0 + 7] = a7;
+	EmulatedSR |= 0x2000;		// supervisor
+	g[R_PC] = handler;
+}
+
+// An illegal, F-line or unemulated privileged instruction in Mac code. The
+// kernel's si_code comes first: a privileged F-line instruction (CINV,
+// CPUSH, PFLUSH, MOVES, ...) is a privilege violation on a real CPU too.
+static void mac_exception(greg_t *g, uint16 opcode, int si_code)
+{
+	uint16 vec = si_code == ILL_PRVOPC ? 0x20 :		// privilege violation
+	             (opcode & 0xf000) == 0xf000 ? 0x2c :	// line 1111
+	             0x10;					// illegal instruction
+	mac_deliver(g, vec, g[R_PC], opcode);
+}
+
+// TRAP #n from Mac code that the kernel did not take as a Mac exception
+// (SIGILL path, or the personality could not deliver it). The signal comes
+// with the PC already past the TRAP: deliver vector 32 + n with that PC.
+static bool guest_trap(greg_t *g, int si_code)
+{
+	uint32 pc = g[R_PC];
+	if (si_code != ILL_ILLTRP || pc < 2 || pc - 2 >= RAMSize + ROMSize)
+		return false;
+	uint16 op = ReadMacInt16(pc - 2);
+	if ((op & 0xfff0) != 0x4e40)
+		return false;
+	static unsigned count;
+	if (++count <= 20)
+		fprintf(stderr, "macbox: TRAP #%d at %08x -> Mac exception vector %02x\n",
+		        op & 15, (unsigned)(pc - 2), 0x80 + 4 * (op & 15));
+	mac_deliver(g, 0x80 + 4 * (op & 15), pc, op);
+	return true;
+}
 static void sigill_handler(int sig, siginfo_t *si, void *uc)
 {
 	greg_t *g = GREGS(uc);
+	if (guest_trap(g, si->si_code))	// must not decode the next instruction
+		return;
 	uint16 *pc = (uint16 *)g[R_PC];
 	uint16 opcode = *pc;
 	{
 		uint32 i = ring_pos++ % TRAP_RING;
 		ring_pc[i] = (uint32)pc;
 		ring_op[i] = opcode;
+	}
+	if (!(EmulatedSR & 0x0700))
+		stat_ipl0++;
+	if (trace_buf && (opcode & 0xff00) != 0xf400 && trace_n < TRACE_MAX) {
+		trace_ent *t = &trace_buf[trace_n++];
+		t->pc = (uint32)pc; t->op = opcode; t->sr = (g[R_PS] & 0xff) | EmulatedSR;
+		t->d0 = g[R_D0]; t->d1 = g[R_D0 + 1]; t->a0 = g[R_A0]; t->a1 = g[R_A0 + 1]; t->a7 = g[R_A7];
+		if (t->a7 < RAMSize - 64)
+			for (int k = 0; k < 8; k++) t->st[k] = ReadMacInt32(t->a7 + 4 * k);
 	}
 
 #define INC_PC(n) g[R_PC] += (n)
@@ -321,7 +568,12 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 #define DREG(n) g[R_D0 + (n)]
 #define AREG(n) g[R_A0 + (n)]
 
-	if ((opcode & 0xf000) == 0xa000) {
+	if ((opcode & 0xf000) == 0xa000 && usr2_armed) {
+		usr2_armed = false;
+		fprintf(stderr, "macbox: trap %04x at %08x taken as opcode %04x\n", opcode, (unsigned)pc, usr2_opcode);
+		mac_exception(g, usr2_opcode, ILL_ILLOPC);
+		usr2_opcode = 0;
+	} else if ((opcode & 0xf000) == 0xa000) {
 		stat_atrap++;
 		// A-line trap: build the exception frame the Mac dispatcher expects
 		uint32 a7 = AREG(7);
@@ -342,6 +594,15 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 		AREG(7) = a7;
 		g[R_PC] = (uint32)EmulOpTrampoline;
 
+	} else if (opcode == 0x4afc && break_enabled) {
+		fprintf(stderr, "macbox: BREAK at %08x\n", (unsigned)pc);
+		for (int i = 0; i < 8; i++)
+			fprintf(stderr, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
+		for (int i = 0; i < 48; i++)
+			fprintf(stderr, "%s%08x", i % 8 ? " " : "\n   ", (unsigned)ReadMacInt32(g[R_A7] + 4 * i));
+		fprintf(stderr, "\n");
+		trace_dump();
+		_exit(5);
 	} else switch (stat_priv++, opcode) {
 
 		case 0x40e7:	// move sr,-(sp)
@@ -472,8 +733,13 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 					DREG(1) = 0; break;		// sfc/dfc/tc/vbr,d1
 				case 0x0801: DREG(0) = 0; break;		// vbr,d0
 				case 0x8801: AREG(0) = 0; break;		// vbr,a0
-				case 0x9801: AREG(1) = 0; break;		// vbr,a1
-				default: dump_and_quit(g, opcode);
+				default:
+					if ((pc[1] & 0x0fff) == 0x0801) {	// vbr,rn: always 0
+						g[R_D0 + (pc[1] >> 12)] = 0;
+						break;
+					}
+					mac_exception(g, opcode, si->si_code);
+					return;
 			}
 			INC_PC(4);
 			break;
@@ -486,7 +752,11 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 				case 0x0002: case 0x1002:	// cacr
 					FlushCodeCache(NULL, 0);
 					break;
-				default: dump_and_quit(g, opcode);
+				default:
+					if ((pc[1] & 0x0fff) == 0x0801)	// rn,vbr: ignore
+						break;
+					mac_exception(g, opcode, si->si_code);
+					return;
 			}
 			INC_PC(4);
 			break;
@@ -507,7 +777,15 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 			break;
 
 		default:
-			dump_and_quit(g, opcode);
+			if ((opcode & 0xff00) == 0xf400 && (opcode & 0x0018)) {
+				// any other 68040 CINV/CPUSH form (line, page, all)
+				FlushCodeCache(NULL, 0);
+				INC_PC(2);
+			} else if ((opcode & 0xffe0) == 0xf500 || (opcode & 0xffd8) == 0xf548) {
+				// 68040 PFLUSH / PTEST: there is no MMU to flush or probe
+				INC_PC(2);
+			} else
+				mac_exception(g, opcode, si->si_code);
 	}
 #undef DREG
 #undef AREG
@@ -537,33 +815,19 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 			((uint16 *)pc)[0], ((uint16 *)pc)[1], ((uint16 *)pc)[2], ((uint16 *)pc)[3]);
 		write(2, buf, n);
 	}
-	VideoQuitFullScreen();
-	_exit(3);
-}
-
-// SIGUSR2: sample the Mac CPU state and trap counters into the log
-static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
-{
-	greg_t *g = GREGS(uc);
-	static uint64 last_t;
-	static uint32 last_a, last_e, last_p, last_i;
-	uint64 now = GetTicks_usec();
-	double dt = last_t ? (now - last_t) / 1e6 : 0;
-	char buf[512];
-	uint32 pc = g[R_PC];
-	int n = snprintf(buf, sizeof buf,
-		"macbox: sample pc %08x (%s) sr %04x emulsr %04x a7 %08x ticks %u\n"
-		"  traps total: atrap %u emulop %u priv %u irq %u  tick thread: heartbeat %u step %d glitches %u (last %d s) intflags %x",
-		(unsigned)pc, pc >= 0x80000000 ? "host" : "Mac", (unsigned)g[R_PS], EmulatedSR,
-		(unsigned)g[R_A7], (unsigned)ReadMacInt32(0x16a),
-		stat_atrap, stat_emulop, stat_priv, stat_irq, tick_heartbeat, tick_step, tick_glitches, tick_glitch_sec, InterruptFlags);
-	write(2, buf, n);
-	if (dt > 0) {
-		n = snprintf(buf, sizeof buf, "   per second: atrap %.0f emulop %.0f priv %.0f irq %.0f",
-			(stat_atrap - last_a) / dt, (stat_emulop - last_e) / dt, (stat_priv - last_p) / dt, (stat_irq - last_i) / dt);
-		write(2, buf, n);
+	// Mac stack and recent traps, to see who got here
+	uint32 sp = g[R_A7];
+	if (sp < RAMSize - 128 && sp >= 0x10) {
+		write(2, "  stack:", 8);
+		for (int i = 0; i < 32; i++) {
+			n = snprintf(buf, sizeof buf, "%s%08x", i % 8 ? " " : "\n   ", (unsigned)ReadMacInt32(sp + 4 * i));
+			write(2, buf, n);
+		}
+		write(2, "\n", 1);
 	}
-	write(2, "\n", 1);
+	n = snprintf(buf, sizeof buf, "  traps total: atrap %u emulop %u priv %u irq %u ticks %u\n",
+		stat_atrap, stat_emulop, stat_priv, stat_irq, (unsigned)ReadMacInt32(0x16a));
+	write(2, buf, n);
 	write(2, "  recent traps (oldest first):", 30);
 	uint32 end = ring_pos;
 	for (uint32 k = end - TRAP_RING; k != end; k++) {
@@ -572,6 +836,83 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	write(2, "\n", 1);
+	trace_dump();
+	VideoQuitFullScreen();
+	_exit(3);
+}
+
+// SIGTRAP: TRAP #15 (the Linux/m68k breakpoint trap) executed by Mac code
+// on the SIGILL path goes to Mac vector 47, as on a real Mac; anything else
+// (e.g. a debugger's breakpoint in macbox itself) ends macbox with a report.
+static void sigtrap_handler(int sig, siginfo_t *si, void *uc)
+{
+	greg_t *g = GREGS(uc);
+	uint32 pc = g[R_PC];
+	if (si->si_code == TRAP_BRKPT && pc >= 2 && pc - 2 < RAMSize + ROMSize &&
+	    ReadMacInt16(pc - 2) == 0x4e4f) {
+		static unsigned count;
+		if (++count <= 20)
+			fprintf(stderr, "macbox: TRAP #15 at %08x -> Mac exception vector bc\n", (unsigned)(pc - 2));
+		mac_deliver(g, 0xbc, pc, 0x4e4f);
+		return;
+	}
+	char buf[128];
+	int n = snprintf(buf, sizeof buf, "macbox: SIGTRAP (code %d) at pc %08x\n", si->si_code, (unsigned)pc);
+	write(2, buf, n);
+	VideoQuitFullScreen();
+	_exit(6);
+}
+
+// SIGUSR2: sample the Mac CPU state and trap counters into the log
+static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
+{
+	greg_t *g = GREGS(uc);
+	static uint64 last_t;
+	static uint32 last_a, last_e, last_p, last_i;
+	static uint32 last_ka, last_kp, last_ki, last_ks, last_kt;
+	uint64 now = GetTicks_usec();
+	double dt = last_t ? (now - last_t) / 1e6 : 0;
+	char buf[512];
+	uint32 pc = g[R_PC];
+	int n = snprintf(buf, sizeof buf,
+		"macbox: sample pc %08x (%s) sr %04x emulsr %04x a7 %08x ticks %u\n"
+		"  traps total: atrap %u emulop %u priv %u irq %u  tick thread: heartbeat %u step %d glitches %u (last %d s) kicks %u intflags %x",
+		(unsigned)pc, pc >= 0x80000000 ? "host" : "Mac", (unsigned)g[R_PS], EmulatedSR,
+		(unsigned)g[R_A7], (unsigned)ReadMacInt32(0x16a),
+		stat_atrap, stat_emulop, stat_priv, stat_irq, tick_heartbeat, tick_step, tick_glitches, tick_glitch_sec, tick_kicks, InterruptFlags);
+	write(2, buf, n);
+	if (dt > 0) {
+		n = snprintf(buf, sizeof buf, "   per second: atrap %.0f emulop %.0f priv %.0f irq %.0f",
+			(stat_atrap - last_a) / dt, (stat_emulop - last_e) / dt, (stat_priv - last_p) / dt, (stat_irq - last_i) / dt);
+		write(2, buf, n);
+	}
+	write(2, "\n", 1);
+	if (personality_flags) {
+		// Kernel fast path counters (zero without M68K_MACOS_F_STATS).
+		// The SIGILL counters above then only count what the kernel declined.
+		uint32 ka = macbox_vcpu.n_aline, kp = macbox_vcpu.n_priv, ki = macbox_vcpu.n_irq, ks = macbox_vcpu.n_slow;
+		uint32 kt = macbox_vcpu.n_trap;
+		n = snprintf(buf, sizeof buf, "  kernel personality (flags %x): aline %u priv %u irq %u trap %u declined %u ipl0 %u",
+			personality_flags, ka, kp, ki, kt, ks, (unsigned)macbox_vcpu.n_ipl0);
+		write(2, buf, n);
+		if (dt > 0) {
+			n = snprintf(buf, sizeof buf, "   per second: aline %.0f priv %.0f irq %.0f trap %.0f declined %.0f",
+				(ka - last_ka) / dt, (kp - last_kp) / dt, (ki - last_ki) / dt, (kt - last_kt) / dt, (ks - last_ks) / dt);
+			write(2, buf, n);
+		}
+		write(2, "\n", 1);
+		last_ka = ka; last_kp = kp; last_ki = ki; last_ks = ks; last_kt = kt;
+	} else
+		write(2, "  kernel personality: off (SIGILL path)\n", 40);
+	write(2, "  recent traps (oldest first):", 30);
+	uint32 end = ring_pos;
+	for (uint32 k = end - TRAP_RING; k != end; k++) {
+		uint32 i = k % TRAP_RING;
+		n = snprintf(buf, sizeof buf, "%s%08x:%04x", (k - end) % 6 ? " " : "\n   ", (unsigned)ring_pc[i], ring_op[i]);
+		write(2, buf, n);
+	}
+	write(2, "\n", 1);
+	trace_dump();
 	last_t = now; last_a = stat_atrap; last_e = stat_emulop; last_p = stat_priv; last_i = stat_irq;
 	extern int macbox_ether_stats(char *buf, int size);	// net_macbox.cpp
 	n = macbox_ether_stats(buf, sizeof buf);
@@ -590,6 +931,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		}
 		write(2, "\n", 1);
 	}
+	usr2_armed = usr2_opcode != 0;
 }
 
 // SIGABRT (e.g. glibc fatal errors): print the thread and the A6 frame chain
@@ -685,6 +1027,9 @@ int main(int argc, char **argv)
 	segv_sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
 	sigaction(SIGUSR2, &segv_sa, NULL);
 
+	if (getenv("MACBOX_TRACE"))
+		trace_buf = (trace_ent *)calloc(TRACE_MAX, sizeof(trace_ent));
+
 	PrefsInit(NULL, argc, argv);
 	SysInit();
 
@@ -734,6 +1079,19 @@ int main(int argc, char **argv)
 
 	if (!InitAll(NULL))
 		QuitEmulator();
+	if (const char *b = getenv("MACBOX_BREAK")) {	// debug: ILLEGAL at ROM offsets
+		for (char *e; *b; b = e + (*e == ',')) {
+			uint32 off = strtoul(b, &e, 16);
+			if (e == b) break;
+			uint16 op = 0x4afc;
+			if (*e == ':') op = strtoul(e + 1, &e, 16);	// off:opcode
+			else break_enabled = true;
+			WriteMacInt16(ROMBaseMac + off, op);
+			fprintf(stderr, "macbox: opcode %04x at ROM+%x\n", op, off);
+		}
+	}
+	if (const char *o = getenv("MACBOX_USR2_OPCODE"))
+		usr2_opcode = strtoul(o, NULL, 16);
 	memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 
 	// Virtual supervisor mode, interrupts disabled
@@ -754,6 +1112,8 @@ int main(int argc, char **argv)
 	sa.sa_sigaction = sigill_handler;
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 	if (sigaction(SIGILL, &sa, NULL) < 0) { perror("macbox: sigaction SIGILL"); return 1; }
+	sa.sa_sigaction = sigtrap_handler;
+	if (sigaction(SIGTRAP, &sa, NULL) < 0) { perror("macbox: sigaction SIGTRAP"); return 1; }
 
 	memset(&sa, 0, sizeof sa);
 	sigemptyset(&sa.sa_mask);
@@ -761,9 +1121,66 @@ int main(int argc, char **argv)
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
 	if (sigaction(SIG_IRQ, &sa, NULL) < 0) { perror("macbox: sigaction SIG_IRQ"); return 1; }
 
-	// 60Hz tick
-	tick_thread_active = pthread_create(&tick_thread, NULL, tick_func, NULL) == 0;
-	if (!tick_thread_active) { perror("macbox: tick thread"); return 1; }
+	// Kernel Mac personality: A-line traps and SR instructions on the
+	// kernel fast path instead of SIGILL (docs/kernel-personality.md).
+	// MACBOX_PERSONALITY=0 (environment, or on the kernel command line)
+	// forces the SIGILL path; MACBOX_PERSONALITY=nostats skips the kernel's
+	// trap counters. Without the kernel patch the prctl fails with EINVAL and
+	// everything stays on the SIGILL path, which handles whatever the kernel
+	// declines in any case.
+	{
+		const char *pe = getenv("MACBOX_PERSONALITY");
+		if (pe && strcmp(pe, "0") == 0)
+			printf("macbox: kernel personality disabled by MACBOX_PERSONALITY=0 (SIGILL path)\n");
+		else if (trace_buf || usr2_opcode)
+			// These debug aids hook the SIGILL path; on the fast path they
+			// would only see what the kernel declines.
+			printf("macbox: kernel personality off for MACBOX_TRACE/MACBOX_USR2_OPCODE (SIGILL path)\n");
+		else {
+			// F_CACHE: CPUSH/CINV/MOVEC to CACR in the kernel too (the
+			// 68040 ROM flushes after every BlockMove); needs root.
+			int fl = M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_CACHE;
+			if (!pe || strcmp(pe, "nostats") != 0)
+				fl |= M68K_MACOS_F_STATS;
+			macbox_vcpu.vbr = 0;		// Mac vectors at address 0
+			macbox_vcpu.alt_sp = 0;
+			int r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			if (r < 0 && errno == EPERM) {
+				fl &= ~M68K_MACOS_F_CACHE;
+				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			}
+			if (r == 0) {
+				personality_flags = fl;
+				// TRAP #n from Mac RAM/ROM goes to the Mac's own vectors
+				// ($80 + 4n) instead of being a Linux system call (TRAP #0)
+				// or a SIGILL. Not a sandbox: Mac code can still jump into
+				// macbox's code, which shares the address space.
+				bool traps = prctl(PR_M68K_MACOS, PR_M68K_MACOS_TRAPS,
+				                   (unsigned long)RAMBaseMac, (unsigned long)(ROMBaseMac + ROMSize), 0) == 0;
+				printf("macbox: kernel personality on (A-line and SR fast path, flags %x%s)\n",
+				       fl, traps ? ", Mac TRAPs to Mac vectors" : "");
+			} else
+				printf("macbox: kernel personality not available (%s), SIGILL path\n", strerror(errno));
+		}
+	}
+
+	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,
+	// 8 MB of address space, too much on a 10 MB machine). Its sleep can be
+	// interrupted by the watchdog (macbox_tick_watchdog) with SIG_TICK_KICK.
+	{
+		struct sigaction ka;
+		memset(&ka, 0, sizeof ka);
+		ka.sa_handler = tick_kick_handler;
+		ka.sa_flags = SA_ONSTACK;		// no SA_RESTART: the sleep returns EINTR
+		sigaction(SIG_TICK_KICK, &ka, NULL);
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, 128 * 1024);
+		int err = pthread_create(&tick_thread, &attr, tick_func, NULL);
+		pthread_attr_destroy(&attr);
+		tick_thread_active = err == 0;
+		if (!tick_thread_active) { fprintf(stderr, "macbox: tick thread: %s\n", strerror(err)); return 1; }
+	}
 
 	printf("macbox: jumping into ROM at 0x%08x\n", (unsigned)(ROMBaseMac + 0x2a));
 	FlushCodeCache(NULL, 0);
