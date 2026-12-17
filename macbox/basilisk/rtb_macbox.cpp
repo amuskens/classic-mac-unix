@@ -1020,7 +1020,10 @@ static bool open_socket(void)
 		mkdir("/run/macbox", 0755);
 		int run = open("/run/macbox", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 		struct stat st;
-		if (run < 0 || fstat(run, &st) < 0 || (st.st_uid != 0 && st.st_uid != owner_uid)) {
+		// root's only: whoever owns /run/macbox can rename or replace the
+		// other users' folders in it (it used to accept the box's user too,
+		// who could make it first while /run was world-writable)
+		if (run < 0 || fstat(run, &st) < 0 || st.st_uid != 0 || (st.st_mode & 022)) {
 			fprintf(stderr, "macbox: toolbox: /run/macbox is not root's folder; Remote Toolbox off\n");
 			if (run >= 0) close(run);
 			return false;

@@ -1815,8 +1815,17 @@ void MacboxSandboxInit(int argc, char **argv)
 	if (root) {
 		mkdir("/run/macbox", 0755);
 		mkdir("/run/macbox/lock", 0700);
-		int dfd = open_nolinks("/run/macbox/lock", O_RDONLY | O_DIRECTORY);
+		// /run/macbox itself must be root's and writable by root only: its
+		// owner could rename lock/ away and make another (sandbox review 3:
+		// /run was world-writable, so a user could make /run/macbox first)
 		struct stat st;
+		int pfd = open_nolinks("/run/macbox", O_RDONLY | O_DIRECTORY);
+		if (pfd < 0 || fstat(pfd, &st) < 0 || st.st_uid != 0 || (st.st_mode & 022)) {
+			printf("macbox: REFUSING to start: /run/macbox is not root's own folder\n");
+			exit(MACBOX_EXIT_REFUSED);
+		}
+		close(pfd);
+		int dfd = open_nolinks("/run/macbox/lock", O_RDONLY | O_DIRECTORY);
 		if (dfd < 0 || fstat(dfd, &st) < 0 || st.st_uid != 0 || !S_ISDIR(st.st_mode) ||
 		    ((st.st_mode & 0777) != 0700 && fchmod(dfd, 0700) < 0)) {
 			printf("macbox: REFUSING to start: /run/macbox/lock is not root's own folder\n");

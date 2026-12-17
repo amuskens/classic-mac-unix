@@ -4,6 +4,12 @@
 # macbox-run send macbox's output through it: Mac code can make macbox print
 # without limit, and /var/log is on the root file system (docs/sandbox.md).
 # Past the limit the rest is read and dropped, so macbox never blocks.
+# The log is 0640 root:admin: it shows the user's session, and Mac code can
+# make macbox print anything, so it is no channel to other local users
+# (sandbox review 3). A file left by an older version is narrowed too.
+umask 027
+: >> "$1" && chgrp admin "$1" 2>/dev/null; chmod 0640 "$1"
+[ -f "$1.1" ] && { chgrp admin "$1.1" 2>/dev/null; chmod 0640 "$1.1"; }
 exec awk -v max="${2:-4194304}" '
 { n += length($0) + 1
   if (n <= max) { print; fflush() }
