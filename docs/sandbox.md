@@ -1006,7 +1006,8 @@ unlimited log, `clone` with namespace flags, and a shorter shell denylist
 (5.1). Closed since the second review: E1 (links in the share), E2 (another
 Mac's Remote Toolbox), E3 (partition maps past 64 entries), E4 (instances
 without `#@user`), datagram socket pairs, the doas usage, the cards report
-in the home folder (5.2). Closed since the third review: R2 (`/run` was
+in the home folder (5.2). Closed since the third review: R1 (Remote
+Toolbox path forgery: `mactool` checks the path itself), R2 (`/run` was
 1777), readable logs, `macbox-pid` by name only, Mac text on the
 supervisor's exit-9 screen. What a hostile Mac, or someone at its Linux
 Terminal, can still do:
@@ -1037,6 +1038,11 @@ Terminal, can still do:
   (`socket(AF_UNIX)` and datagram socket pairs are refused) and macbox's
   own Unix sockets are all connected stream or seqpacket ones, which
   cannot `sendto()` an address.
+- **What `macfile` prints is checked by `mactool`**, not by macbox (Mac
+  code controls macbox's side of the socket): a path in the shared folder,
+  without links (docs/remote-toolbox.md). A Mac can still answer with any
+  *file in its share*; a script that writes the file it was given writes
+  there.
 - **macbox's own peer check is partial**: a peer outside the Mac's PID
   namespace shows as pid 0 to macbox, so macbox can check the cgroup only
   of its own shells; it relies on the other Macs' shells not seeing

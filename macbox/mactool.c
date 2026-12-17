@@ -24,6 +24,7 @@
  * (C) 2026 apple-linux project, GPL v2.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -541,6 +542,70 @@ static uint32_t ostype(const char *s)
 	       (uint32_t)(unsigned char)t[2] << 8 | (unsigned char)t[3];
 }
 
+/*
+ * A Linux path from the Mac (macfile) is checked here, outside the box,
+ * before it is printed. macbox builds it from the shared folder and checks
+ * it, but that code runs in the Mac's address space: Mac code can skip it
+ * and send any path, for instance the user's ~/.profile, which a script
+ * would then write as the user, outside every sandbox (sandbox review 3).
+ * The shared folder comes from SOCKET.share, which macbox writes before the
+ * Mac runs, in a folder the confined macbox cannot write (rtb_macbox.cpp).
+ * The path must be that folder, '/', then names that are not empty, "." or
+ * ".."; every folder on the way is opened without following links, and the
+ * last name must not be a link (it may not exist yet: a Save dialog).
+ * Returns NULL if the path is fine, else why not.
+ */
+static const char *check_mac_path(const unsigned char *p, unsigned n)
+{
+	static char root[1024];
+	char rec[128];
+	struct stat st;
+	const char *sp = sock_path();
+	if (strlen(sp) + 7 > sizeof rec) return "socket path too long";
+	snprintf(rec, sizeof rec, "%s.share", sp);
+	int fd = open(rec, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) return "no record of the shared folder (macbox too old, or no shared folder)";
+	ssize_t got = -1;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (st.st_uid == 0 || st.st_uid == getuid()) && !(st.st_mode & 022))
+		got = read(fd, root, sizeof root - 1);
+	close(fd);
+	if (got < 3 || root[got - 1] != '\n') return "the record of the shared folder is not macbox's";
+	root[got - 1] = 0;
+	if (root[0] != '/' || memchr(root, 0, got - 1)) return "the record of the shared folder is not macbox's";
+	size_t rl = strlen(root);
+
+	if (n <= rl + 1 || memcmp(p, root, rl) != 0 || p[rl] != '/') return "not in the shared folder";
+	if (memchr(p, 0, n) || memchr(p, '\n', n)) return "a NUL or newline in the path";
+	int dir = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dir < 0) return "cannot open the shared folder";
+	unsigned i = rl + 1;
+	while (i < n) {
+		unsigned j = i;
+		while (j < n && p[j] != '/') j++;
+		char name[256];
+		if (j == i || j - i >= sizeof name) { close(dir); return "an empty or too long name"; }
+		memcpy(name, p + i, j - i);
+		name[j - i] = 0;
+		if (!strcmp(name, ".") || !strcmp(name, "..")) { close(dir); return "a . or .. name"; }
+		int last = j == n;
+		if (last) {
+			int r = fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW);
+			int e = errno;
+			close(dir);
+			if (r < 0) return e == ENOENT ? NULL : "cannot check the file";
+			if (S_ISLNK(st.st_mode)) return "a symbolic link";
+			return S_ISDIR(st.st_mode) || S_ISREG(st.st_mode) ? NULL : "not a file or folder";
+		}
+		int sub = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		close(dir);
+		if (sub < 0) return errno == ELOOP || errno == ENOTDIR ? "a symbolic link or file on the way" : "a folder on the way cannot be opened";
+		dir = sub;
+		i = j + 1;
+	}
+	close(dir);
+	return "a path that ends in /";
+}
+
 static int cmd_file(int argc, char **argv)
 {
 	Buf b = {0};
@@ -594,7 +659,15 @@ static int cmd_file(int argc, char **argv)
 		if (tag == RTB_F_MACPATH) { macpath = d; macn = n; }
 	}
 	if (mac && macpath) { print_value(macpath, macn); return 0; }
-	if (path) { print_value(path, pathn); return 0; }
+	if (path) {
+		const char *bad = check_mac_path(path, pathn);
+		if (!bad) { print_value(path, pathn); return 0; }
+		fprintf(stderr, "%s: refusing the path the Mac returned (%s): ", prog, bad);
+		for (unsigned k = 0; k < pathn && k < 300; k++)	// (no control characters to the terminal)
+			fputc(path[k] < 0x20 || path[k] == 0x7f ? '?' : path[k], stderr);
+		fputc('\n', stderr);
+		return 2;
+	}
 	fprintf(stderr, "%s: not in the folder shared with Linux: ", prog);
 	if (macpath) fwrite(macpath, 1, macn, stderr);
 	fputc('\n', stderr);
