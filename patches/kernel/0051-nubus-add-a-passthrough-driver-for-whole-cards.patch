@@ -4,6 +4,9 @@ Subject: [PATCH] nubus: add a passthrough driver for whole cards (nubus_pt=)
 drivers/nubus/nubus-pt.c gives one process (macbox) a NuBus card: mmap of
 its slot space, slot interrupt forwarding with UIO-style read/write, and
 exclusive ownership (bus.c keeps every other driver off reserved slots).
+via.c: the VIA2 slot dispatcher no longer loops forever on a disabled
+slot that still asserts /NMRQ (the passthrough masks a level interrupt
+until its user has quieted the card).
 See the comment at the top of nubus-pt.c and apple-linux
 docs/nubus-passthrough.md.
 ---
@@ -31,6 +34,23 @@ docs/nubus-passthrough.md.
  config M68K_USER_SLOT_SPACE
  	bool
  	help
+--- a/arch/m68k/mac/via.c
++++ b/arch/m68k/mac/via.c
+@@ -474,7 +474,13 @@
+ 		if (rbv_present)
+ 			events &= via2[rSIER];
+ 		else
+-			events &= ~via2[vDirA];
++			/*
++			 * A disabled slot that still asserts /NMRQ (a level
++			 * interrupt its handler masked, e.g. nubus-pt waiting
++			 * for its user) would keep this loop going forever.
++			 * It was dispatched once above; leave it pending.
++			 */
++			events &= ~via2[vDirA] & ~nubus_disabled;
+ 	} while (events);
+ }
+ 
 --- a/drivers/nubus/Makefile
 +++ b/drivers/nubus/Makefile
 @@ -6,3 +6,4 @@

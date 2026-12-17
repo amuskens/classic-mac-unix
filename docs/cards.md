@@ -21,7 +21,7 @@ So today a card "works" only through Linux:
 
 There are three possible routes for a card:
 - **L, Linux driver:** macfb or a netdev, used by macbox as today.
-- **P, passthrough:** macbox maps the real slot and runs the card's own declaration ROM and driver. This is a design only.
+- **P, passthrough:** macbox maps the real slot and runs the card's own declaration ROM and driver. Design and a QEMU q800 (040) prototype: [nubus-passthrough.md](nubus-passthrough.md).
 - **V, virtual multi-monitor:** several Linux fbdevs exposed as several Basilisk monitors. This is a design only.
 
 ## 1. Cross-check of the four research reports
