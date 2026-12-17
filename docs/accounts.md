@@ -259,11 +259,16 @@ not committed):
 | Unix volume, Mac to Linux | files the Mac creates are mac's (501:20): the Finder's `Desktop`, `.finf`, `.rsrc`, UnixTest's `from-mac.txt`. Its content arrived (94 bytes): `hello from Mac OS; from-linux.txt said: "hello from Linux, written by mac" (read 0, create 0)`; result file name `uv0r0c0o0w0n94p0` (all calls noErr, also an open by full pathname) |
 | `cryptpw -m sha256` | 0.07 s in QEMU (no timing on a real 68030 yet) |
 
-The same test on the branch merged with the kernel-personality integration
-branch (`worktree-wf_1288fd86-654-1`, its kernel) passed the same way, with
-`macbox: kernel personality on (A-line and SR fast path, ...)` printed
-before the drop, so `M68K_MACOS_F_CACHE` was enabled while still root
-(`out/acct-int1`, not committed).
+After merging main (round-2 integration and the Linux Terminal) into this
+branch, with main's kernel: `tools/terminal/qemu-test.py` passed 15/15
+(`out/acct-term`), with the Terminal's shell running as mac
+(`mac@aux68:~$` in `04-ls-cpuinfo.png`) and XPRAM in `~/.macbox`.
+`tools/accounts/run-test.sh` on the merged tree (`out/acct-merge`) passed
+every check in the table again, with `macbox: kernel personality on (A-line
+and SR fast path, flags f, ...)` before `macbox: running as mac (uid 501
+gid 20, 5 threads checked)`: the personality is enabled while still root,
+then the drop. Unix volume both ways (`uv0r0c0o0w0n94p0`), NetTest
+complete (HTTP 200, 256 KB down at 228 KB/s and up at 77 KB/s).
 
 Two bugs found by these tests and fixed:
 
@@ -357,8 +362,6 @@ folder:
   68030 (LC II, IIcx).
 - A macbox started by root from outside tty1 (`macbox-start USER` over
   serial) cannot put the console back into text mode (above).
-- The Linux Terminal as the user is built (merge of main) but its QEMU test
-  (`tools/terminal/qemu-test.py`) has not been run as mac yet.
 - Known gaps listed in known-issues.md: "login: bad salt" for root, the
   Penguin command line on the Mac's volume (hda), root mounting the
   user-written HFS volume.
