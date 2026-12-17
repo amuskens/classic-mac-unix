@@ -1,6 +1,8 @@
 #!/bin/sh
 # PID 1 for the initramfs.
 mount -t devtmpfs dev /dev 2>/dev/null
+# pseudo-terminals (Linux Terminal on the Mac, telnet/ssh later)
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t tmpfs tmp /tmp

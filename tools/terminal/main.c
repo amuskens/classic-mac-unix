@@ -369,8 +369,10 @@ static Boolean StartShell(Term *t)
     if (err != noErr) {
         char msg[120];
         t->sid = -1;
-        sprintf(msg, "Linux could not start a shell (error %d). Close some terminal windows and try again.", err);
-        Message(msg);
+        t->ended = true;
+        sprintf(msg, "\033[0m[Linux could not start a shell (error %d; see /var/log/macbox.log). "
+                     "Press Return to try again.]\r\n", err);
+        FeedText(t, msg);
         return false;
     }
     t->ended = false;
@@ -643,7 +645,8 @@ static void DoKey(Term *t, EventRecord *ev)
     if (t->ended) {
         if (ch == '\r' || ch == 3) {
             FeedText(t, "\r\n");
-            if (StartShell(t)) Flush(t);
+            StartShell(t);
+            Flush(t);
         }
         return;
     }
@@ -922,12 +925,21 @@ int main(void)
     }
     InstallAEHandlers();
 
-    /* character cell size of Monaco 9 */
-    SetPort(qd.thePort);
-    TextFont(kFontIDMonaco);
-    TextSize(9);
-    GetFontInfo(&fi);
-    gCharW = CharWidth('M');
+    /* character cell size of Monaco 9, measured in a private port: the
+       current port here is the Window Manager's, shared by every
+       application (setting its font changed the Finder's menu bar) */
+    {
+        GrafPort measure;
+        GrafPtr old;
+        GetPort(&old);
+        OpenPort(&measure);
+        TextFont(kFontIDMonaco);
+        TextSize(9);
+        GetFontInfo(&fi);
+        gCharW = CharWidth('M');
+        ClosePort(&measure);
+        SetPort(old);
+    }
     gLineH = fi.ascent + fi.descent + fi.leading;
     gAscent = fi.ascent;
     if (gCharW < 4) gCharW = 6;

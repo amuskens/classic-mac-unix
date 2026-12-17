@@ -33,6 +33,8 @@ resource 'SIZE' (-1) {
     384 * 1024
 };
 
+/* MENU enable flags: Rez takes a 31-bit value for the items (its bit i-1
+   is item i) followed by a separate flag for the menu itself. */
 resource 'MENU' (128, preload) {
     128, textMenuProc, 0x7FFFFFFD, enabled, apple,
     {

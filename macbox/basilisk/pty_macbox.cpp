@@ -49,6 +49,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <pthread.h>
+#include <dirent.h>
 
 #include "cpu_emulation.h"
 #include "main.h"
@@ -143,6 +144,7 @@ struct pty_session {
 	uint32 gen;			// bumped on every reuse (for the delayed SIGKILL)
 	volatile bool exited;
 	volatile int status;	// wait status
+	int empty_polls;		// reads that found nothing after the shell exited
 };
 
 static pty_session sessions[MAX_SESSIONS];
@@ -205,18 +207,41 @@ static void *killer_func(void *arg)
 	return NULL;
 }
 
+// Signal every process in the terminal's session (the shell is the session
+// leader, so the session id is its pid). Closing the master only hangs up
+// the shell and the foreground job, and BusyBox ash does not pass SIGHUP on
+// to background jobs; a closed terminal window should end them too
+// (nohup still protects a job, as on any terminal).
+static void signal_session(pid_t sid, int sig)
+{
+	DIR *d = opendir("/proc");
+	if (!d) {
+		kill(-sid, sig);
+		return;
+	}
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		pid_t p = atoi(de->d_name);
+		if (p > 1 && getsid(p) == sid)
+			kill(p, sig);
+	}
+	closedir(d);
+}
+
 static void close_session_locked(pty_session *s)
 {
 	if (!s->mac_open)
 		return;
 	s->mac_open = false;
 	if (s->fd >= 0) {
-		close(s->fd);		// hangs up the terminal: SIGHUP to the shell and its jobs
+		close(s->fd);		// hangs up the terminal: SIGHUP to the shell and the foreground job
 		s->fd = -1;
 	}
+	if (s->pid > 0) {
+		signal_session(s->pid, SIGHUP);
+		signal_session(s->pid, SIGCONT);
+	}
 	if (s->pid > 0 && !s->exited) {
-		kill(-s->pid, SIGHUP);
-		kill(-s->pid, SIGCONT);
 		kill_req *k = new kill_req;
 		k->s = s; k->gen = s->gen; k->pid = s->pid;
 		if (!start_helper(killer_func, k))
@@ -228,10 +253,13 @@ static void close_session_locked(pty_session *s)
 static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t *pid_out)
 {
 	int fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
-	if (fd < 0)
+	if (fd < 0) {
+		fprintf(stderr, "macbox: .LinuxPTY: no pseudo-terminal: %s (is devpts mounted on /dev/pts?)\n", strerror(errno));
 		return -23;	// openErr
+	}
 	char slave[64];
 	if (grantpt(fd) < 0 || unlockpt(fd) < 0 || ptsname_r(fd, slave, sizeof slave) != 0) {
+		fprintf(stderr, "macbox: .LinuxPTY: pseudo-terminal setup failed: %s\n", strerror(errno));
 		close(fd);
 		return -23;
 	}
@@ -248,6 +276,7 @@ static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t 
 		if (!sessions[i].used) { sid = i; break; }
 	if (sid < 0) {
 		pthread_mutex_unlock(&sess_lock);
+		fprintf(stderr, "macbox: .LinuxPTY: all %d sessions in use\n", MAX_SESSIONS);
 		close(fd);
 		return -23;
 	}
@@ -260,6 +289,7 @@ static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t 
 	s->gen++;
 	s->exited = false;
 	s->status = 0;
+	s->empty_polls = 0;
 	pthread_mutex_unlock(&sess_lock);
 
 	// The child: new session, the slave as stdin/out/err and controlling
@@ -438,6 +468,11 @@ static int16 pty_status(uint32 pb)
 				} else if (n == 0)
 					eof = true;
 			}
+			// The session is over when the shell has exited and its output is
+			// drained: EIO once nothing holds the slave open, or, if a
+			// background job still does, after several empty reads
+			if (s->exited && n == 0 && !eof && ++s->empty_polls >= 10)
+				eof = true;
 			WriteMacInt32(p + 10, n);
 			WriteMacInt16(p + 14, session_flags(s, eof && s->exited));
 			WriteMacInt16(p + 16, s->exited ? (uint16)s->status : 0);

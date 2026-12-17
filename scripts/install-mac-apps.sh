@@ -11,7 +11,7 @@
 #
 # images/system753.dsk itself is never written. Stop QEMU first: the
 # overlay is locked while it runs (qemu-img then refuses, nothing changes).
-# Needs hfsutils (hmount/hcopy) and, for the overlay, qemu-img.
+# Needs hfsutils (hmount/hcopy) and, for the overlay, qemu-img, qemu-io and python3.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BASE=${DISK:-images/system753.dsk}
@@ -47,21 +47,48 @@ case "${1:-}" in
         install_into "$OUT"
         ;;
     "")
-        # The overlay is qcow2 on top of the base image. Flatten it to a
-        # temporary raw image, install there, then write a new overlay that
-        # holds only the differences from the base (old changes + the app).
+        # The overlay is qcow2 on top of the base image, which hfsutils
+        # cannot open. Flatten it to a temporary raw image, install there,
+        # and write only the 64 KB clusters that changed back into the
+        # overlay (qemu-io), so it keeps every earlier change and stays small.
         mkdir -p out
         TMP=out/.install-mac-apps.raw
-        rm -f "$TMP"
+        BEFORE=$BASE
+        rm -f "$TMP" out/.install-mac-apps.before
         if [ -f "$OVL" ]; then
-            qemu-img convert -O raw "$OVL" "$TMP"
+            BEFORE=out/.install-mac-apps.before
+            qemu-img convert -O raw "$OVL" "$BEFORE"
         else
-            cp "$BASE" "$TMP"
+            BASE_ABS="$(cd "$(dirname "$BASE")" && pwd)/$(basename "$BASE")"
+            qemu-img create -q -f qcow2 -F raw -b "$BASE_ABS" "$OVL"
         fi
+        cp "$BEFORE" "$TMP"
         install_into "$TMP"
-        qemu-img convert -O qcow2 -B "$PWD/$BASE" -F raw "$TMP" "$OVL.new"
-        rm -f "$TMP"
-        mv "$OVL.new" "$OVL"
+        python3 - "$BEFORE" "$TMP" "$OVL" <<'PY'
+import os, subprocess, sys
+before, after, ovl = sys.argv[1:4]
+CH = 65536
+cmds, chunks, off = [], [], 0
+with open(before, "rb") as fa, open(after, "rb") as fb:
+    while True:
+        x, y = fa.read(CH), fb.read(CH)
+        if not y:
+            break
+        if x != y:
+            name = f"out/.install-mac-apps.{len(chunks)}"
+            open(name, "wb").write(y)
+            chunks.append(name)
+            cmds += ["-c", f"write -q -s {name} {off} {len(y)}"]
+        off += len(y)
+try:
+    if cmds:
+        subprocess.run(["qemu-io", "-f", "qcow2"] + cmds + [ovl], check=True)
+finally:
+    for c in chunks:
+        os.unlink(c)
+print(f"{len(chunks)} changed 64 KB clusters written to {ovl}")
+PY
+        rm -f "$TMP" out/.install-mac-apps.before
         echo "updated $OVL (base $BASE); start it with scripts/run-desktop.sh"
         ;;
     *)
