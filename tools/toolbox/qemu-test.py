@@ -257,8 +257,9 @@ note(f"serial shell: {out.strip().splitlines()[-1] if out.strip() else '?'}")
 results.append(("tools run as uid " + uid, True, out.strip().splitlines()[-1] if out.strip() else ""))
 end = time.time() + a.boot_timeout
 while time.time() < end:
-    rc, out = sh("grep -c 'Mac agent running' /var/log/macbox.log", 60)
-    if out.strip().splitlines() and out.strip().splitlines()[-1].strip() not in ("", "0"): break
+    rc, out = sh("grep -c 'Mac agent running' /var/log/macbox.log 2>/dev/null || true", 60)
+    last = out.strip().splitlines()[-1].strip() if out.strip() else ""
+    if last.isdigit() and int(last) > 0: break
     time.sleep(10)
 else:
     shot("no-agent"); sh("tail -30 /var/log/macbox.log"); raise SystemExit("Mac agent never started")
