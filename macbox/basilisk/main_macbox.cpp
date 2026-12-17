@@ -292,10 +292,13 @@ static void *tick_func(void *arg)
 		tick_heartbeat++;
 		next += TICK_PERIOD_NS;
 		tick_step = 1;
-		// Sleep until next, in relative steps of at most TICK_MAX_SLEEP_NS,
-		// re-reading the clock after every step (and after EINTR, e.g. a
-		// watchdog kick). A deadline more than two periods ahead cannot be
-		// right (the last read or this one is bogus): restart the schedule.
+		// Sleep until next, in steps of at most TICK_MAX_SLEEP_NS, re-reading
+		// the clock after every step (and after EINTR, e.g. a watchdog kick).
+		// A deadline more than two periods ahead cannot be right (the last
+		// read or this one is bogus): restart the schedule. The sleeps are
+		// absolute: m68k is CONFIG_TIME_LOW_RES, where the kernel adds a
+		// whole jiffy (10 ms) to every relative sleep, which made the ticks
+		// late and bunched and cost the Mac a fifth of its Ticks.
 		for (;;) {
 			int64 now = mono_ns();
 			int64 rem = next - now;
@@ -307,10 +310,9 @@ static void *tick_func(void *arg)
 				next = now + TICK_PERIOD_NS;
 				rem = TICK_PERIOD_NS;
 			}
-			if (rem > TICK_MAX_SLEEP_NS)
-				rem = TICK_MAX_SLEEP_NS;
-			struct timespec rel = { (time_t)(rem / 1000000000LL), (long)(rem % 1000000000LL) };
-			clock_nanosleep(CLOCK_MONOTONIC, 0, &rel, NULL);
+			int64 until = rem > TICK_MAX_SLEEP_NS ? now + TICK_MAX_SLEEP_NS : next;
+			struct timespec abs_ts = { (time_t)(until / 1000000000LL), (long)(until % 1000000000LL) };
+			clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL);
 			if (tick_thread_cancel)
 				break;
 		}

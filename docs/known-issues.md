@@ -131,8 +131,10 @@ below.
 Fix: patches/kernel/0002 makes `mac_read_clk` monotonic (it returns the
 last value instead of going backwards; the clock then holds still for at
 most one period). macbox's tick thread no longer trusts a single read: it
-sleeps in relative steps of at most 20 ms, re-reads the clock after every
-step and after EINTR, drops a deadline more than two periods away, and the
+sleeps in steps of at most 20 ms (absolute deadlines: m68k is
+CONFIG_TIME_LOW_RES, which adds a jiffy to every relative sleep and cut the
+Mac's Ticks rate by a fifth), re-reads the clock after every step and after
+EINTR, drops a deadline more than two periods away, and the
 input thread kicks it (SIGURG, no-op handler) if its heartbeat has not moved
 for 500 ms. The sampler shows `kicks N`. Results: docs/integration-round2.md.
 
