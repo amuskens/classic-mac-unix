@@ -1,0 +1,172 @@
+diff --git a/arch/m68k/Kconfig.bus b/arch/m68k/Kconfig.bus
+index d1b3fb1..af1d55d 100644
+--- a/arch/m68k/Kconfig.bus
++++ b/arch/m68k/Kconfig.bus
+@@ -32,6 +32,12 @@ config NUBUS_PASSTHROUGH
+ 	  This gives the process raw access to a bus-master capable bus:
+ 	  it is root-equivalent. Say N unless you need it.
+ 
++config NUBUS_TESTCARD
++	bool "Test-only driver for apple-linux's QEMU NuBus test card"
++	depends on NUBUS
++	help
++	  TEST ONLY (apple-linux tools/nubus-testcard). Say N.
++
+ config M68K_USER_SLOT_SPACE
+ 	bool
+ 	help
+diff --git a/drivers/nubus/Makefile b/drivers/nubus/Makefile
+index b4d9b5b..99c2449 100644
+--- a/drivers/nubus/Makefile
++++ b/drivers/nubus/Makefile
+@@ -7,3 +7,4 @@ obj-y := nubus.o bus.o
+ 
+ obj-$(CONFIG_PROC_FS) += proc.o
+ obj-$(CONFIG_NUBUS_PASSTHROUGH) += nubus-pt.o
++obj-$(CONFIG_NUBUS_TESTCARD) += nubus-testcard.o
+diff --git a/drivers/nubus/nubus-testcard.c b/drivers/nubus/nubus-testcard.c
+new file mode 100644
+index 0000000..5b99500
+--- /dev/null
++++ b/drivers/nubus/nubus-testcard.c
+@@ -0,0 +1,140 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * TEST ONLY: a Linux driver for apple-linux's QEMU NuBus test card
++ * (tools/nubus-testcard: QEMU's nubus-macfb with its own declaration ROM).
++ * It is an ordinary Linux NuBus driver with a level-triggered slot
++ * interrupt (the card's VBL interrupt, 60 per second), so that a test can
++ * check that such a driver keeps getting its interrupts while a
++ * passthrough slot (nubus-pt) is masked and holds its /NMRQ line low.
++ * Never built into a shipped kernel (tools/nubus-testcard/kernel/).
++ *
++ *   nubus_testcard.slot=d      bind to the card in slot D
++ *   .../parameters/run         write 1: enable the card's VBL interrupt;
++ *                              0: disable it
++ *   .../parameters/count       interrupts handled (and acknowledged)
++ *   nubus_testcard.assert=c    early at boot, before any slot driver: turn
++ *                              on the VBL interrupt of the card in slot C
++ *                              and leave it unacknowledged, as Mac OS can
++ *                              leave a card before Linux boots
++ *   nubus_testcard.assert_late=c   the same, after every driver has
++ *                              probed (nubus-pt has masked slot C)
++ */
++
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/nubus.h>
++
++#include <asm/macintosh.h>
++#include <asm/macints.h>
++
++#define REGS		0x800000	/* nubus-macfb's DAFB-like registers */
++#define INTR_MASK	0x104
++#define INTR_CLEAR	0x10c
++#define INTR_VBL	4
++
++static int slot, assert_early, assert_late;
++static unsigned int count;
++static void __iomem *regs;
++module_param(slot, int, 0444);
++module_param_named(assert, assert_early, int, 0444);
++module_param(assert_late, int, 0444);
++module_param(count, uint, 0444);
++
++static void __iomem *card_regs(int s)
++{
++	return (void __iomem *)nubus_slot_addr(s) + REGS;
++}
++
++static void vbl_on(void __iomem *r)
++{
++	out_be32(r + INTR_CLEAR, 0);
++	out_be32(r + INTR_MASK, INTR_VBL);
++}
++
++static int run_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	int err = kstrtobool(val, &on);
++
++	if (err)
++		return err;
++	if (!regs)
++		return -ENODEV;
++	if (on) {
++		vbl_on(regs);
++	} else {
++		out_be32(regs + INTR_MASK, 0);
++		out_be32(regs + INTR_CLEAR, 0);
++	}
++	pr_info("nubus-testcard: slot %X VBL interrupt %s (count %u)\n",
++		slot, on ? "on" : "off", count);
++	return 0;
++}
++
++static const struct kernel_param_ops run_ops = { .set = run_set };
++module_param_cb(run, &run_ops, NULL, 0200);
++
++static irqreturn_t testcard_irq(int irq, void *data)
++{
++	out_be32(regs + INTR_CLEAR, 0);		/* acknowledge: /NMRQ goes high */
++	count++;
++	return IRQ_HANDLED;
++}
++
++static int testcard_probe(struct nubus_board *board)
++{
++	int err;
++
++	if (board->slot != slot)
++		return -ENODEV;
++	regs = card_regs(slot);
++	out_be32(regs + INTR_MASK, 0);
++	out_be32(regs + INTR_CLEAR, 0);
++	err = request_irq(IRQ_NUBUS_9 + slot - 9, testcard_irq, 0,
++			  "nubus-testcard", board);
++	if (err) {
++		regs = NULL;
++		return err;
++	}
++	dev_info(&board->dev, "test card driver on slot %X, IRQ %d\n",
++		 slot, IRQ_NUBUS_9 + slot - 9);
++	return 0;
++}
++
++static struct nubus_driver testcard_driver = {
++	.probe = testcard_probe,
++	.driver = { .name = "nubus-testcard" },
++};
++
++static int __init testcard_init(void)
++{
++	if (!MACH_IS_MAC || slot < 9 || slot > 0xe)
++		return 0;
++	return nubus_driver_register(&testcard_driver);
++}
++device_initcall(testcard_init);
++
++static int __init testcard_assert_early(void)
++{
++	if (MACH_IS_MAC && assert_early >= 9 && assert_early <= 0xe) {
++		vbl_on(card_regs(assert_early));
++		pr_info("nubus-testcard: slot %X VBL interrupt left on from boot\n",
++			assert_early);
++	}
++	return 0;
++}
++postcore_initcall(testcard_assert_early);
++
++static int __init testcard_assert_late(void)
++{
++	if (MACH_IS_MAC && assert_late >= 9 && assert_late <= 0xe) {
++		vbl_on(card_regs(assert_late));
++		pr_info("nubus-testcard: slot %X VBL interrupt on, left unacknowledged\n",
++			assert_late);
++	}
++	return 0;
++}
++late_initcall(testcard_assert_late);
