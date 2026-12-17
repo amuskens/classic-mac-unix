@@ -41,6 +41,11 @@ fbid=$(sed -n 's/^0 //p' $R/proc/fb 2>/dev/null)
 fbbpp=$(cat $R/sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)
 fbsize=$(cat $R/sys/class/graphics/fb0/virtual_size 2>/dev/null)
 kmsg=$(kdmesg | grep -E 'macfb|NuBus|Slot [0-9A-F]|mac8390|macsonic|SONIC|eth[0-9]')
+# After a long uptime the boot lines may have left the kernel's small log
+# buffer: S10cards keeps the macfb/NuBus ones in /var/log/nubus-boot.dmesg
+if [ -z "${NUBUS_REPORT_DMESG:-}" ] && ! echo "$kmsg" | grep -q macfb && [ -r /var/log/nubus-boot.dmesg ]; then
+    kmsg=$(printf '%s\n' "$kmsg"; cat /var/log/nubus-boot.dmesg)
+fi
 populated=no
 ls "$P" 2>/dev/null | grep -qv devices && populated=yes
 

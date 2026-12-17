@@ -216,7 +216,7 @@ and then becomes USER:
      `setgid(0)` fail with EPERM, and in `/proc/self/status` and every
      `/proc/self/task/*/status` all uids/gids USER's and all five capability
      sets zero.
-   - logs `macbox: running as mac (uid 501 gid 20, 4 threads checked): no
+   - logs `macbox: running as mac (uid 501 gid 20, 5 threads checked): no
      capabilities, no new privileges`.
 
 Nothing maps low memory again later. A Mac restart ends the process (on the

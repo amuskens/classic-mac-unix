@@ -10,7 +10,9 @@
 
 #include "sysdeps.h"
 
+#include <errno.h>
 #include <signal.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <linux/fb.h>
@@ -121,9 +123,21 @@ void fbdev_monitor_desc::set_palette(uint8 *pal, int num)
 	cmap.green = g;
 	cmap.blue = b;
 	cmap.transp = NULL;
-	if (ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0 && !fb_no_clut) {
-		fb_no_clut = true;
-		warn_no_clut("refused the palette (FBIOPUTCMAP)");
+	if (fb_fd < 0)		// no frame buffer (headless): nothing to load
+		return;
+	if (ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0) {
+		// EINVAL is macfb's "no palette driver" (patch 0040). Anything
+		// else (EFAULT, ENOMEM in fb_set_user_cmap) may be transient:
+		// log it once and keep trying with the next palette.
+		static bool other_logged = false;
+		if (errno == EINVAL) {
+			fb_no_clut = true;
+			warn_no_clut("refused the palette (FBIOPUTCMAP)");
+		} else if (!other_logged) {
+			other_logged = true;
+			fprintf(stderr, "macbox: FBIOPUTCMAP failed (%s); will retry on the next palette change\n",
+			        strerror(errno));
+		}
 	}
 }
 

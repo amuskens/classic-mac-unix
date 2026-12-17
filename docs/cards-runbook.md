@@ -42,8 +42,12 @@ On every machine, in Mac OS, before you start Penguin:
 
         macfb: no palette (CLUT) driver for Generic NuBus video: at 8 bpp the colours are the ones Mac OS left in the DAC and cannot be changed; choose Thousands or Millions in Monitors before booting Linux
 
-    and macbox writes the same advice to its log (`/var/log/macbox.log`) and
-    to the kernel log. macbox still starts: Mac OS inside macbox uses the
+    and macbox writes the same advice to its log (`/var/log/macbox.log`) and,
+    when it sees the problem at start-up (still root), to the kernel log. A
+    palette refusal noticed later, after macbox has become the console user,
+    goes to its log only (the user cannot write `/dev/kmsg`). With the
+    native desktop (`desktop macbox`) macbox draws into a desktop window and
+    does not check the card at all; only the boot line above appears. macbox still starts: Mac OS inside macbox uses the
     standard 256-colour palette, which is probably what the card holds if
     the real Mac OS was in 256 colours (not Grays) when Penguin started
     (unverified). Programs that change the palette will look wrong.
@@ -165,8 +169,11 @@ Kernel command line additions:
   number, revision, the functional resource names. This is what identifies
   an unknown card. It costs a little kernel memory (a few KB per card).
 - `cardreport`: the boot script `S10cards` then writes the full report to
-  `/var/log/nubus-report.txt`, and to `/home/mac/nubus-report.txt` (the
-  "Unix" volume inside macbox) so it can be opened from the Mac side.
+  `/var/log/nubus-report.txt`, and a copy, owned by the user, to
+  `nubus-report.txt` in the console user's home (`/home/mac`, the "Unix"
+  volume inside macbox) so it can be opened from the Mac side. S10cards
+  removes whatever has that name first and creates a new file, so a link
+  the user left there cannot point root's write at a system file.
 - Without `cardreport`, the boot still prints one line per card and the
   palette warning:
 
