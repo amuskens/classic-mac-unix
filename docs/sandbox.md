@@ -623,9 +623,16 @@ Merged from main after the second review; what changed for the sandbox:
 - **Snapshots** (docs/snapshots.md). `snapshot_early_init` now runs before
   the sandbox, so the snapshot directory, the control FIFO and the deltas
   are opened (and checked) in Linux's own mount namespace. Landlock then
-  allows the snapshot directory by that descriptor: read, write, create
-  and remove plain files (snapshots, screenshots, the origin's delta after
-  a snapshot), no links, FIFOs or folders. A clone's `DELTA.xpram` gets a
+  allows, in the snapshot directory (by that descriptor), only adding new
+  plain files (`MAKE_REG`, `REFER`); a Mac's snapshots, screenshots and
+  the origin's delta after a snapshot are written in its own staging
+  folder `.macbox-staging-INSTANCE` (every plain-file right) and moved in
+  with `RENAME_NOREPLACE`. The third review found that the old rule (read,
+  write, truncate, remove every file there) let one Mac rewrite the
+  snapshot all clones restore, and other clones' deltas. A delta is now
+  refused in a folder that has a staging folder, and every snapshot file
+  and folder is refused inside the Mac's share or state folder
+  (docs/snapshots.md section 10). A clone's `DELTA.xpram` gets a
   rule on the file. The origin's new delta is opened through the snapshot
   directory's descriptor instead of a new walk from `/` (which would need
   the read-directory right on every folder on the way). The filter allows
@@ -1025,7 +1032,8 @@ Mac's Remote Toolbox), E3 (partition maps past 64 entries), E4 (instances
 without `#@user`), datagram socket pairs, the doas usage, the cards report
 in the home folder (5.2). Closed since the third review: R1 (Remote
 Toolbox path forgery: `mactool` checks the path itself), R2 (`/run` was
-1777), the question's colours and key timing, readable logs, `macbox-pid` by name only, Mac text on the
+1777), the question's colours and key timing, the snapshot folder shared
+between a user's Macs, readable logs, `macbox-pid` by name only, Mac text on the
 supervisor's exit-9 screen. What a hostile Mac, or someone at its Linux
 Terminal, can still do:
 
@@ -1077,6 +1085,9 @@ Terminal, can still do:
 - **No memory cgroup, no CPU weight, no disk quota** (2.5): a box is bounded
   by address-space limits and pids.max; it can still fill the file system
   its share is on (the log is capped at 4 MB).
+- **New files in a snapshot directory**: a Mac that takes snapshots or
+  screenshots can add files there (never change existing ones). Restore
+  only snapshots you took (docs/snapshots.md section 10).
 - **The question is a frame-buffer box**: Mac code can still draw a
   look-alike prompt before the real one appears and ask for Return; the
   first second's keys are ignored and the real box says it is from Linux,

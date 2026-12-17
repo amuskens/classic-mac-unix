@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <linux/fs.h>
 #include <pwd.h>
+#include <dirent.h>
 #include <ctype.h>
 #include <sys/auxv.h>
 #include <elf.h>
@@ -497,19 +498,142 @@ static std::string snap_dir;	// its real path
 // (docs/sandbox.md, "Snapshots"); -1 if there is none
 int snapshot_dir_fd(void) { return snap_dirfd; }
 
+/*
+ *  The staging folder (sandbox review 3: "snapshot folder shared between a
+ *  user's Macs"). A Mac's Landlock domain used to allow reading, writing,
+ *  truncating and removing every file in its snapshot directory. That
+ *  directory also holds the snapshots that clones map (MAP_PRIVATE: pages
+ *  not yet copied still show later writes to the file) and, usually, the
+ *  clones' deltas. So Mac code in one Mac could change another Mac's RAM
+ *  while it ran, or its disk at the next start.
+ *
+ *  Now a Mac writes snapshots, screenshots and its own delta into a folder
+ *  of its own inside the snapshot directory, .macbox-staging-INSTANCE, made
+ *  here before the sandbox, and moves each finished file into the snapshot
+ *  directory with renameat2(RENAME_NOREPLACE). Its Landlock domain has every
+ *  file right in the staging folder but only "make a file" and "move a file
+ *  in" (MAKE_REG, REFER) in the snapshot directory itself: it can add new
+ *  names there, never write, truncate, replace or remove a file that is
+ *  already there. A file name that exists is refused ("remove it first").
+ *
+ *  It could still add a file under a name a clone will use later (a delta
+ *  that does not exist yet). So a delta (and a clone's PRAM next to it) is
+ *  refused in any folder that has a staging folder in it: deltas go into a
+ *  folder of their own (snapshot_open_private).
+ */
+static int stage_fd = -1;
+#define STAGE_PREFIX ".macbox-staging-"
+
+int snapshot_stage_fd(void) { return stage_fd; }
+
+// The folders of every snapshot file this Mac uses (the snapshot directory,
+// the restored snapshot's, the deltas' and the clone PRAM's), for the
+// sandbox: none of them may be inside the Mac's share or state folder,
+// where the Mac (and every other Mac with the same share) may write
+// anything (MacboxSandboxInit). Descriptors, closed by the sandbox.
+static std::vector<int> used_dirs;
+static void note_dir(int dfd)
+{
+	int d = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
+	if (d >= 0) used_dirs.push_back(d);
+}
+std::vector<int> &snapshot_used_dirs(void) { return used_dirs; }
+
+static bool open_stage(void)
+{
+	const char *inst = PrefsFindString("instance");
+	std::string n = STAGE_PREFIX;
+	for (const char *p = inst && *inst ? inst : "main"; *p; p++)
+		n += isalnum((unsigned char)*p) || *p == '_' || *p == '-' ? *p : '-';
+	mkdirat(snap_dirfd, n.c_str(), 0700);
+	int fd = openat(snap_dirfd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	uid_t uid; gid_t gid;
+	owner_ids(uid, gid);
+	struct stat st;
+	const char *bad = NULL;
+	if (fd < 0 || fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode))
+		bad = "not a folder (or a symbolic link)";
+	else if (st.st_uid != uid && !(st.st_uid == 0 && geteuid() == 0 && uid != 0 && fchown(fd, uid, gid) == 0))
+		bad = "belongs to another user";
+	else if ((st.st_mode & 077) && fchmod(fd, 0700) < 0)
+		bad = "cannot make it private";
+	if (bad) {
+		fprintf(stderr, "macbox: snapshot staging folder %s/%s: %s\n", snap_dir.c_str(), n.c_str(), bad);
+		if (fd >= 0) close(fd);
+		return false;
+	}
+	// Leftovers of an earlier run (a snapshot cut short): anything but folders
+	int dd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+	if (DIR *d = dd >= 0 ? fdopendir(dd) : NULL) {
+		while (struct dirent *de = readdir(d)) {
+			if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+			if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(st.st_mode))
+				unlinkat(fd, de->d_name, 0);
+		}
+		closedir(d);
+	} else if (dd >= 0)
+		close(dd);
+	stage_fd = fd;
+	return true;
+}
+
+// true if folder DFD holds a staging folder (some Mac can add files to it)
+static bool has_stage(int dfd)
+{
+	int dd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
+	DIR *d = dd >= 0 ? fdopendir(dd) : NULL;
+	if (!d) { if (dd >= 0) close(dd); return true; }	// (cannot tell: as if it had)
+	bool found = false;
+	while (struct dirent *de = readdir(d))
+		if (!strncmp(de->d_name, STAGE_PREFIX, sizeof STAGE_PREFIX - 1)) { found = true; break; }
+	closedir(d);
+	return found;
+}
+
+// A new file NAME in the snapshot directory: made in the staging folder and
+// moved in without replacing anything. Returns a read-write descriptor.
+static int stage_new_file(const std::string &name, std::string &why)
+{
+	if (stage_fd < 0) { why = "no staging folder"; return -1; }
+	unlinkat(stage_fd, name.c_str(), 0);
+	int fd = openat(stage_fd, name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0) { why = strerror(errno); return -1; }
+	if (renameat2(stage_fd, name.c_str(), snap_dirfd, name.c_str(), RENAME_NOREPLACE) < 0) {
+		int e = errno;
+		why = e == EEXIST ? "exists in the snapshot directory (a Mac never replaces files there: remove it first)" : strerror(e);
+		close(fd);
+		unlinkat(stage_fd, name.c_str(), 0);
+		return -1;
+	}
+	give_to_owner(fd);
+	return fd;
+}
+
 int snapshot_open_private(const char *path, bool create_new, std::string &why)
 {
 	std::string dir, base;
 	split_path(path, dir, base);
 	if (base.empty() || base == "." || base == "..") { why = "not a file name"; return -1; }
 	// A file in the snapshot directory (the origin's delta after a
-	// snapshot): through the descriptor opened and checked at start. Under
-	// the sandbox a new walk from "/" would need Landlock's read-directory
-	// right on every folder on the way, and in the Mac's mount namespace
-	// /tmp is another folder (docs/sandbox.md, "Snapshots")
-	int dfd = snap_dirfd >= 0 && dir == snap_dir ? fcntl(snap_dirfd, F_DUPFD_CLOEXEC, 0) : open_dir(dir.c_str(), why);
-	if (dfd < 0 && snap_dirfd >= 0 && dir == snap_dir) why = strerror(errno);
+	// snapshot): a new file through the staging folder (see open_stage).
+	// Under the sandbox a new walk from "/" would need Landlock's
+	// read-directory right on every folder on the way, and in the Mac's
+	// mount namespace /tmp is another folder (docs/sandbox.md, "Snapshots")
+	if (snap_dirfd >= 0 && dir == snap_dir) {
+		if (!create_new) { why = "is in the snapshot directory: keep deltas in a folder of their own"; return -1; }
+		return stage_new_file(base, why);
+	}
+	int dfd = open_dir(dir.c_str(), why);
 	if (dfd < 0) return -1;
+	// Not where a Mac can add files: it could leave a delta there for a
+	// clone that has not been started yet (see open_stage)
+	if (has_stage(dfd)) {
+		why = "is in a snapshot directory (it has a " STAGE_PREFIX "* folder: a Mac that takes snapshots or "
+		      "screenshots there can add files to it); keep deltas in a folder of their own";
+		close(dfd);
+		return -1;
+	}
+	note_dir(dfd);
 	int fd = openat(dfd, base.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	bool created = fd >= 0;
 	if (fd < 0 && errno == EEXIST && !create_new)
@@ -542,6 +666,7 @@ static int open_trusted(const char *path, std::string &why)
 	split_path(path, dir, base);
 	int dfd = open_dir(dir.c_str(), why);
 	if (dfd < 0) return -1;
+	note_dir(dfd);
 	int fd = openat(dfd, base.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	int err = errno;
 	close(dfd);
@@ -749,31 +874,30 @@ static bool target_name(const char *arg, std::string &name)
 }
 
 // Write a new file in the snapshot directory: a temporary name created with
-// O_EXCL, then renamed over NAME (rename replaces a link, never follows it)
+// O_EXCL in this Mac's staging folder, then moved to NAME in the snapshot
+// directory without replacing anything (renameat2 RENAME_NOREPLACE: an
+// existing NAME, link or not, gives EEXIST; see open_stage)
 struct dir_file {
 	std::string name, tmp;
 	int fd;
 	dir_file() : fd(-1) {}
 	bool create(const std::string &n) {
 		name = n;
+		if (stage_fd < 0) { errno = ENOENT; return false; }
+		struct stat st;
+		if (fstatat(snap_dirfd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) { errno = EEXIST; return false; }
 		static unsigned seq;
 		char t[64];
 		snprintf(t, sizeof t, ".new.%u.%u", (unsigned)getpid(), ++seq);
 		tmp = std::string(t);
-		fd = openat(snap_dirfd, tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		fd = openat(stage_fd, tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 		return fd >= 0;
 	}
 	bool commit(void) {
-		struct stat st;
-		if (fstatat(snap_dirfd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
-			errno = EEXIST;
-			abort_();
-			return false;
-		}
-		if (renameat(snap_dirfd, tmp.c_str(), snap_dirfd, name.c_str()) < 0) { int e = errno; abort_(); errno = e; return false; }
+		if (renameat2(stage_fd, tmp.c_str(), snap_dirfd, name.c_str(), RENAME_NOREPLACE) < 0) { int e = errno; abort_(); errno = e; return false; }
 		return true;
 	}
-	void abort_(void) { unlinkat(snap_dirfd, tmp.c_str(), 0); }
+	void abort_(void) { unlinkat(stage_fd, tmp.c_str(), 0); }
 };
 
 // A clone (--restore) runs alongside the origin and other clones of the
@@ -822,6 +946,9 @@ bool snapshot_early_init(void)
 			return false;
 		}
 		printf("macbox: snapshot directory %s\n", snap_dir.c_str());
+		note_dir(snap_dirfd);
+		if (!open_stage())
+			return false;
 	}
 	if (opt_ctl && !open_ctl())
 		return false;
@@ -864,6 +991,8 @@ bool snapshot_early_init(void)
 			else snprintf(delta, sizeof delta, "%s.%d", opt_overlay ? opt_overlay : "", i);
 			overlay_register(i, d, delta, passthrough);
 		}
+		if (!overlay_preopen_deltas())
+			return false;
 	}
 	return true;
 }
@@ -1015,7 +1144,11 @@ static bool write_snapshot(const std::string &name, std::vector<out_chunk> &chun
 	double t0 = mono_now();
 	const char *path = name.c_str();
 	dir_file out;
-	if (!out.create(name)) { fprintf(stderr, "macbox: snapshot: %s/%s: %s\n", snap_dir.c_str(), out.tmp.c_str(), strerror(errno)); return false; }
+	if (!out.create(name)) {
+		fprintf(stderr, "macbox: snapshot: %s/%s: %s\n", snap_dir.c_str(), name.c_str(),
+		        errno == EEXIST ? "exists (a Mac never replaces files in the snapshot directory: remove it first)" : strerror(errno));
+		return false;
+	}
 	int fd = out.fd;
 
 	snap_header h;
@@ -1125,6 +1258,23 @@ static bool take_snapshot(M68kRegisters *r, const std::string &name, bool exit_a
 	if (!overlay_all_passthrough()) {
 		snapshot_refusal = "the disks are on a copy-on-write delta (snapshot of a clone, or a second snapshot): not supported";
 		return false;
+	}
+	// Every file this snapshot makes must be new: a Mac never replaces a file
+	// in the snapshot directory (open_stage). Checked now, before anything is
+	// written, so that the origin does not have to exit after the snapshot.
+	{
+		struct stat st;
+		std::vector<std::string> names(1, name);
+		if (!exit_after)
+			for (int i = 0; PrefsFindString("disk", i); i++)
+				names.push_back(i == 0 ? name + ".origin.delta" : name + ".origin.delta." + std::to_string(i));
+		for (size_t i = 0; i < names.size(); i++)
+			if (fstatat(snap_dirfd, names[i].c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+				static std::string why;
+				why = names[i] + " exists in the snapshot directory (a Mac never replaces files there: remove it first)";
+				snapshot_refusal = why.c_str();
+				return false;
+			}
 	}
 	double t0 = mono_now();
 	std::vector<out_chunk> out;

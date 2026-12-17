@@ -287,9 +287,9 @@ overwrite each other's (or the origin's) PRAM.
 Typical use (as root or, with the accounts work, as the user):
 
 ```
-mkdir -m 700 ~/.macbox/snapshots
+mkdir -m 700 ~/.macbox/snapshots ~/.macbox/deltas
 macbox --snapshot-save ~/.macbox/snapshots/finder.msnap --snapshot-exit
-macbox --restore ~/.macbox/snapshots/finder.msnap --overlay ~/.macbox/snapshots/a.delta
+macbox --restore ~/.macbox/snapshots/finder.msnap --overlay ~/.macbox/deltas/a.delta
 ```
 
 ## 9. Status and results
@@ -436,12 +436,18 @@ through the weak `MacboxUserName()`, else the effective uid), whether macbox
 is root at that moment or not.
 
 Files macbox creates:
-- snapshot, its temporary file, screenshots: mode 0600, created with
-  `O_CREAT | O_EXCL | O_NOFOLLOW` under a temporary name in the snapshot
-  directory and renamed over the target (rename replaces a symlink, it never
-  writes through one);
+- snapshot, its temporary file, screenshots, the origin's delta after a
+  snapshot: mode 0600, created with `O_CREAT | O_EXCL | O_NOFOLLOW` in this
+  Mac's own staging folder inside the snapshot directory
+  (`.macbox-staging-INSTANCE`, 0700, the owner's, made before the sandbox)
+  and moved into the snapshot directory with `renameat2(RENAME_NOREPLACE)`.
+  A Mac never replaces a file in the snapshot directory: if the name
+  exists, the snapshot or screenshot is refused ("remove it first");
 - deltas and `DELTA.xpram`: mode 0600, `O_NOFOLLOW`; an existing one must be
-  a regular file of the owner's with one link (its mode is reset to 0600);
+  a regular file of the owner's with one link (its mode is reset to 0600).
+  A clone's delta must be in a folder of its own: one that holds a
+  `.macbox-staging-*` folder (a snapshot directory) is refused, and so is
+  any snapshot file or folder inside the Mac's share or state folder;
 - the control FIFO: `mkfifo` 0600;
 - created by root on the owner's behalf: `fchown` to the owner.
 
@@ -507,8 +513,16 @@ refused as before; the ExtFS directory is shared, as before.
 
 Under the sandbox (docs/sandbox.md 2.9): the snapshot directory, the
 control FIFO and the deltas are opened before the sandbox, in Linux's own
-mount namespace; macbox's Landlock domain then allows plain files in the
-snapshot directory (by its descriptor) and a clone's `DELTA.xpram`. A
+mount namespace. macbox's Landlock domain then allows, in the snapshot
+directory, only adding new files (`MAKE_REG`, and `REFER` to move one in);
+every plain-file right in its own staging folder; and a clone's
+`DELTA.xpram`. Before the third sandbox review a Mac could read, write,
+truncate and remove every file in the snapshot directory. That directory
+holds the snapshot every clone maps (`MAP_PRIVATE`: pages not yet copied
+show later writes to the file) and, in the documented layout, the clones'
+deltas, so Mac code in one Mac could change another Mac's RAM while it ran
+or its disk at the next start. Now a Mac can only add names there, and
+deltas live elsewhere. A
 clone is its own sandbox instance, `INSTANCE-NAME` for `--overlay
 NAME.delta` (lock, cgroup, state folder, Remote Toolbox socket), so clones
 no longer share a socket. Keep snapshots and deltas outside `/tmp`: the
@@ -518,6 +532,10 @@ Remaining trust limits:
 - Snapshots are authenticated only by who owns the file; there is no
   signature. Anyone who can write a snapshot the owner trusts (the owner,
   root) can run code as the Mac of whoever restores it.
+- Mac code in a Mac that takes snapshots or screenshots can add *new*
+  files to its snapshot directory, with any content and the owner's
+  ownership. Restore only snapshots you took yourself, by a name you chose;
+  a file that appeared there by itself may have been written by a Mac.
 - The ancestors of a trusted directory are checked once at start, on the
   descriptors that are then used: since round 4 the directory is opened by
   walking from `/` one component at a time with
