@@ -379,21 +379,27 @@ void PvsrInstall(void)
 		if (!s.len)
 			continue;
 		uint16 *site = (uint16 *)(ROMBaseHost + s.start);
-		bool ok = s.start + s.len <= ROMSize && s.len >= 6 && s.len <= 12;
-		for (int k = 0; ok && k < s.len / 2; k++)
-			ok = ntohs(site[k]) == s.bytes[k];
-		for (int k = 2; ok && k < s.len; k += 2)	// nothing may branch into the window
-			ok = !is_target(s.start + k);
+		const char *why = NULL;
+		if (s.start + s.len > ROMSize || s.len < 6 || s.len > 12)
+			why = "bad entry";
+		for (int k = 0; !why && k < s.len / 2; k++)
+			if (ntohs(site[k]) != s.bytes[k])
+				why = "different bytes (other ROM, or patched)";
+		for (int k = 2; !why && k < s.len; k += 2)	// nothing may branch into the window
+			if (is_target(s.start + k))
+				why = "a branch lands inside";
 		uint16 code[6];
-		for (int k = 0; ok && k < s.len / 2; k++)
+		for (int k = 0; !why && k < s.len / 2; k++)
 			code[k] = s.bytes[k];
-		uint32 tramp = ok ? emit_window(s.start, code, s.len) : 0;
+		uint32 tramp = why ? 0 : emit_window(s.start, code, s.len);
 		if (!tramp) {
 			skipped++;
-			if (getenv("MACBOX_PVSR_DEBUG"))
-				fprintf(stderr, "macbox: pvsr: site ROM+%x (%s) skipped\n", s.start, s.what);
+			printf("macbox: pvsr: site ROM+%x (%s) skipped: %s\n", s.start, s.what,
+			       why ? why : "cannot emit");
 			continue;
 		}
+		if (getenv("MACBOX_PVSR_DEBUG"))
+			printf("macbox: pvsr: site ROM+%x (%s) -> %08x\n", s.start, s.what, tramp);
 		// jmp tramp, then NOPs up to the window length
 		site[0] = htons(0x4ef9);
 		site[1] = htons(tramp >> 16);

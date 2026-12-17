@@ -23,8 +23,8 @@ static const pv_site pv_sites[] = {
 	{ 0xb5fc, 6, { 0x40e7, 0x007c, 0x0700 }, "b5fc push+ori" },
 	{ 0xb610, 6, { 0x7000, 0x46df, 0x4e75 }, "b610 pop+rts" },
 	{ 0xb616, 6, { 0x46df, 0x2069, 0x0008 }, "b616 pop" },
-	// (423 each)
-	{ 0xa3e4, 6, { 0x40e7, 0x007c, 0x0700 }, "a3e4 push+ori" },
+	// (423 each: ROM+a3dc..a40e is rewritten by Basilisk's own ROM patches,
+	// EMUL_OP $7123 at a3e2, so the original a3e4 bytes are gone; not patched)
 	// (a41e MOVEQ/MOVE (SP)+,SR/MOVEM: a branch lands inside, not patched)
 	// (375 each)
 	{ 0x6cfa, 6, { 0x40e7, 0x007c, 0x0700 }, "6cfa push+ori" },
