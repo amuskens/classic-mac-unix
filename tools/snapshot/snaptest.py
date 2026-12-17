@@ -93,20 +93,61 @@ def shot(name):
     subprocess.run(["sips", "-s", "format", "png", f"{p}.ppm", "--out", f"{p}.png"], capture_output=True)
     note(f"screenshot {p}.png")
 
-def wait_log(path, pattern, timeout):
-    """Wait in the guest until pattern appears in a log file."""
-    return sh(f"n=0; while ! grep -q '{pattern}' {path} && [ $n -lt {int(timeout)} ]; do sleep 1; n=$((n+1)); done; grep -E 'macbox: (restore|Finder|snapshot|overlay|kernel|headless|control)' {path}", timeout + 120)
+def wait_log(path, pattern, timeout, pidfile=None):
+    """Wait in the guest until pattern appears in a log file (or the process in pidfile died)."""
+    alive = f" && kill -0 $(cat {pidfile}) 2>/dev/null" if pidfile else ""
+    return sh(f"n=0; while ! grep -q '{pattern}' {path}{alive} && [ $n -lt {int(timeout)} ]; do sleep 1; n=$((n+1)); done; echo waited $n s; "
+              f"grep -E 'macbox: (restore|Finder|snapshot|overlay|kernel|headless|control)|rror|in the way' {path}", timeout + 120)
 
-def click(x, y, double=False):
-    # Pin the pointer to the top-left corner, then move in small steps
-    # (small ADB deltas are not accelerated by Mac OS).
+def clone(name, extra):
+    """Start a restored clone in the background; its PID goes to /tmp/s/NAME.pid."""
+    sh(f"({MB} --restore /tmp/s/finder.msnap --overlay /tmp/s/{name}.delta --snapshot-ctl /tmp/s/{name}.ctl {extra} > /tmp/s/{name}.log 2>&1 & echo $! > /tmp/s/{name}.pid); sleep 1")
+    ok = wait_log(f"/tmp/s/{name}.log", "first idle point", 600, f"/tmp/s/{name}.pid")
+    sh(f"kill -0 $(cat /tmp/s/{name}.pid) && echo CLONE-{name}-ALIVE; grep -v '^  [ad][0-7] ' /tmp/s/{name}.log | tail -25")
+    return ok
+
+SMAPS = ("for p in $(cat /tmp/s/*.pid); do kill -0 $p 2>/dev/null || continue; echo == PID $p $(tr '\\0' ' ' < /proc/$p/cmdline | grep -o 'overlay [^ ]*'); "
+         "grep -A20 '^00000000' /proc/$p/smaps | grep -E '^(0000|Size|Rss|Pss|Shared|Private|Anon)'; grep -E 'VmRSS|RssFile|RssAnon|RssShmem' /proc/$p/status; done; free")
+
+SCALE = [1.0, 1.0]	# screen pixels per mouse_move unit (calibrated)
+
+def ppm(path):
+    d = open(path, "rb").read()
+    parts = d.split(b"\n", 3)
+    w, h = map(int, parts[1].split())
+    return w, h, parts[3]
+
+def home():
+    # Pin the pointer to the top-left corner
     for _ in range(6): monitor("mouse_move -120 -120"); time.sleep(0.15)
     time.sleep(0.5)
+
+def move(x, y):
+    # small steps: small ADB deltas are not accelerated by Mac OS
     while x > 0 or y > 0:
         dx, dy = min(x, 4), min(y, 4)
         monitor(f"mouse_move {dx} {dy}"); x -= dx; y -= dy
         time.sleep(0.08)
     time.sleep(0.7)
+
+def calibrate():
+    """Measure how far the Mac pointer moves per mouse_move unit."""
+    home(); shot("cal0")
+    move(160, 120); shot("cal1")
+    w, h, a = ppm(f"{OUT}/cal0.ppm"); _, _, b = ppm(f"{OUT}/cal1.ppm")
+    pts = [(i % w, i // w) for i in range(0, w * h) if a[i*3:i*3+3] != b[i*3:i*3+3] and (i % w > 30 or i // w > 30)]
+    if not pts:
+        note("calibration: pointer did not move"); return False
+    tx, ty = min(p[0] for p in pts), min(p[1] for p in pts)
+    SCALE[0], SCALE[1] = max(tx, 1) / 160, max(ty, 1) / 120
+    note(f"calibration: pointer tip at ({tx},{ty}) after (160,120): scale {SCALE[0]:.2f} x {SCALE[1]:.2f}")
+    return True
+
+def click(x, y, double=False, hold=False):
+    home()
+    move(int(round(x / SCALE[0])), int(round(y / SCALE[1])))
+    if hold:
+        monitor("mouse_button 1"); time.sleep(0.6); return
     for _ in range(2 if double else 1):
         monitor("mouse_button 1"); time.sleep(0.15); monitor("mouse_button 0"); time.sleep(0.25)
 
@@ -132,32 +173,31 @@ sh("macbox --overlay-info /tmp/s/finder.msnap.origin.delta 2>&1 | tail -1; free"
 
 # 2. clone A on the frame buffer
 note("clone A: restore on the frame buffer")
-sh(f"({MB} --restore /tmp/s/finder.msnap --overlay /tmp/s/a.delta --snapshot-ctl /tmp/s/a.ctl > /tmp/s/a.log 2>&1 &); sleep 1")
-wait_log("/tmp/s/a.log", "first idle point", 600)
+clone("a", "")
 time.sleep(5)
 shot("a-restored")
 if a.clicks == "apple":
-    # Apple menu (top left), then "About This Macintosh..." (first item)
-    click(14, 8)
-    time.sleep(2); shot("a-applemenu")
-    click(14, 8); time.sleep(0.5)
-    # hold the button down and drag to the first item, release there
-    monitor("mouse_button 1"); time.sleep(0.6)
-    for _ in range(6): monitor("mouse_move 1 4"); time.sleep(0.1)
-    time.sleep(0.6); shot("a-menu-open"); monitor("mouse_button 0")
-    time.sleep(4); shot("a-about")
-    # File menu > New Folder (Cmd-N) in the Finder, to make the clone write its disk
-    monitor("sendkey meta_l-n"); time.sleep(6); shot("a-newfolder")
-sh("PA=$(pidof macbox); echo PID $PA; grep -A16 '^00000000' /proc/$PA/smaps | grep -E '^(0000|Rss|Pss|Shared|Private|Anon)'")
+    calibrate()
+    # The snapshot was taken with the Finder's "not shut down properly"
+    # alert up (the test image was not shut down cleanly): click its OK button
+    click(554, 394); time.sleep(4); shot("a-ok-clicked")
+    # Apple menu: press on the apple, drag to "About This Macintosh...", release
+    click(20, 9, hold=True); time.sleep(1.5); shot("a-menu-open")
+    move(0, int(round(20 / SCALE[1]))); time.sleep(1); shot("a-menu-about")
+    monitor("mouse_button 0")
+    time.sleep(5); shot("a-about")
+    # Keyboard: Cmd-W closes the About window
+    monitor("sendkey meta_l-w"); time.sleep(4); shot("a-closed")
+    # Cmd-N: the Finder makes a new folder on the desktop (writes the disk)
+    monitor("sendkey meta_l-n"); time.sleep(6); monitor("sendkey ret"); time.sleep(4); shot("a-newfolder")
+sh(SMAPS)
 
 # 3. clone B headless from the same snapshot
 note("clone B: headless restore")
-sh(f"({MB} --restore /tmp/s/finder.msnap --overlay /tmp/s/b.delta --headless --snapshot-ctl /tmp/s/b.ctl > /tmp/s/b.log 2>&1 &); sleep 1")
-wait_log("/tmp/s/b.log", "first idle point", 600)
+clone("b", "--headless")
 time.sleep(20)
 sh("echo screenshot /tmp/s/b.ppm > /tmp/s/b.ctl; sleep 5; ls -l /tmp/s/b.ppm")
-sh("for p in $(pidof macbox); do echo == PID $p $(tr '\\0' ' ' < /proc/$p/cmdline | grep -o 'overlay [^ ]*'); "
-   "grep -A16 '^00000000' /proc/$p/smaps | grep -E '^(0000|Rss|Pss|Shared|Private|Anon)'; grep -E 'VmRSS|RssFile|RssAnon' /proc/$p/status; done; free")
+sh(SMAPS)
 # B's screen back to the host (gzip + base64 over the serial console)
 sh("gzip -c /tmp/s/b.ppm | base64 > /tmp/s/b.b64; echo B64BEGIN; cat /tmp/s/b.b64; echo B64END", 900)
 try:
@@ -173,7 +213,7 @@ except Exception as e:
     note(f"b.ppm decode failed: {e}")
 
 # 4. deltas and the frozen base
-sh("for d in /tmp/s/a.delta /tmp/s/b.delta /tmp/s/finder.msnap.origin.delta; do macbox --overlay-info $d 2>&1 | tail -1; done")
+sh("for d in /tmp/s/a.delta /tmp/s/b.delta; do macbox --overlay-info $d 2>&1 | tail -1; done; ls -ls /tmp/s; du -k /tmp/s/*")
 sh("dd if=/dev/sda bs=1M count=16 2>/dev/null | md5sum > /tmp/s2.md5; cat /tmp/s1.md5 /tmp/s2.md5; cmp /tmp/s1.md5 /tmp/s2.md5 && echo BASE-UNCHANGED")
 sh("echo quit > /tmp/s/a.ctl; echo quit > /tmp/s/b.ctl; sleep 5; pidof macbox; tail -3 /tmp/s/a.log /tmp/s/b.log")
 

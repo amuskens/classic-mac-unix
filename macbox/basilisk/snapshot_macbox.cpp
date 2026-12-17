@@ -300,7 +300,7 @@ bool snapshot_restoring(void) { return opt_restore != NULL; }
 
 static int snap_fd = -1;
 static snap_header snap_hdr;
-static uint8 *snap_state;		// state area (malloc)
+static uint8 *snap_state;		// state area (anonymous mmap, low)
 struct chunk_ref { char tag[4]; const uint8 *p; uint32 n; };
 static std::vector<chunk_ref> chunks;
 static uint32 fb_addr, fb_len, fb_x, fb_y, fb_bpp, fb_bpr;
@@ -331,6 +331,14 @@ static bool reserve(uint32 addr, uint32 len, const char *what)
 	if (p != MAP_FAILED) munmap(p, len);	// old kernel: hint not honoured
 	fprintf(stderr, "macbox: restore: cannot reserve %s at 0x%08x (%u KB): %s\n", what, addr, len >> 10,
 	        p == MAP_FAILED ? strerror(errno) : "address taken");
+	FILE *f = fopen("/proc/self/maps", "r");	// what is in the way
+	char line[256];
+	while (f && fgets(line, sizeof line, f)) {
+		unsigned long lo, hi;
+		if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && lo < addr + len && hi > addr)
+			fprintf(stderr, "  in the way: %s", line);
+	}
+	if (f) fclose(f);
 	return false;
 }
 
@@ -350,7 +358,12 @@ static bool load_snapshot(void)
 		return false;
 	}
 	h.crc = crc;
-	snap_state = (uint8 *)malloc(h.state_len);
+	// The state holds the screen pixels (hundreds of KB): a malloc that size
+	// is an mmap in the top-down area, where the origin had its frame
+	// buffer. Put it low (above Mac RAM) so the frame buffer and scratch
+	// addresses can still be reserved.
+	void *sp = mmap((void *)0x40000000, h.state_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	snap_state = sp == MAP_FAILED ? NULL : (uint8 *)sp;
 	if (!snap_state || !read_full(snap_fd, snap_state, h.state_len, h.state_off) ||
 	    snapshot_crc32(0, snap_state, h.state_len) != h.state_crc) {
 		fprintf(stderr, "macbox: restore: %s: device state damaged (CRC)\n", opt_restore);
