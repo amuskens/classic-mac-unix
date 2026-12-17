@@ -235,3 +235,9 @@ How it fits:
   inside the Mac and only the data crosses the channel. The alternative is
   drawing it with the native desktop toolkit ([desktop.md](desktop.md)),
   which is faster but is a System 7 look-alike rather than the real Toolbox.
+- **Decision (2026-12-17): use the Toolbox.** The real ROM and System do the
+  drawing (QuickDraw and the Window, Menu and Control Managers in the Quadra
+  ROM; Chicago, window and control definitions and icons from the System
+  file), so it looks exactly right, and nothing of Apple's has to be
+  recreated or shipped: the user's own licensed ROM and System draw it. The
+  native desktop stays the outer layer that shows the Macs as windows.
