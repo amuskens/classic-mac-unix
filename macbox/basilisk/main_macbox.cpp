@@ -116,7 +116,18 @@ extern "C" void EmulOpTrampoline(void);
 extern "C" void macbox_start_rom(uint32 stack, uint32 entry);
 
 // Called from asm_support.S (C linkage, no C++ mangling in asm)
-extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r) { EmulOp((uint16)opcode, r); }
+// .LinuxPTY driver (pty_macbox.cpp): its EMUL_OPs (0x71E0-0x71E4) are not
+// Basilisk's; it is installed right after Basilisk's own drivers.
+extern bool PtyEmulOp(uint16 opcode, M68kRegisters *r);
+extern void PtyInstallDriver(void);
+extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
+{
+	if (PtyEmulOp((uint16)opcode, r))
+		return;
+	EmulOp((uint16)opcode, r);
+	if ((uint16)opcode == M68K_EMUL_OP_INSTALL_DRIVERS)
+		PtyInstallDriver();
+}
 extern "C" void macbox_trigger_irq(void) { TriggerInterrupt(); }
 
 

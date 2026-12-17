@@ -1,6 +1,8 @@
 #!/bin/sh
 # PID 1, for the initramfs and for a root filesystem on disk (init=/init).
 mount -t devtmpfs dev /dev 2>/dev/null
+# pseudo-terminals (Linux Terminal on the Mac, telnet/ssh later)
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 # QEMU 11 q800: a SCSI read over 128 KiB (QEMU's scsi-disk buffer size) stalls
