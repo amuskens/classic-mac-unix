@@ -625,3 +625,53 @@ void DiskInterrupt(void)
 	install_pending_drive();
 	mount_mountable_volumes();
 }
+
+
+/*
+ *  macbox snapshot (docs/snapshots.md): drive numbers and DrvSts addresses
+ *  that Mac OS assigned at DiskOpen; the drive list itself comes from the
+ *  prefs (same order on a restore).
+ */
+
+#include "snapshot.h"
+
+bool DiskSnapshotSave(SnapBuf &b)
+{
+	if (pending_add_fh) {
+		snapshot_refusal = "a hot-plugged disk is pending";
+		return false;
+	}
+	b.u8(acc_run_called);
+	b.u32(drives.size());
+	for (drive_vec::iterator i = drives.begin(); i != drives.end(); ++i) {
+		b.u32(i->num); b.u64(i->start_byte); b.u32(i->num_blocks);
+		b.u8(i->to_be_mounted); b.u8(i->read_only); b.u32(i->status);
+	}
+	return true;
+}
+
+bool DiskSnapshotRestore(SnapReader &r)
+{
+	acc_run_called = r.u8();
+	uint32 n = r.u32();
+	if (n != drives.size()) {
+		fprintf(stderr, "macbox: restore: snapshot has %u disks, prefs give %u\n", n, (unsigned)drives.size());
+		return false;
+	}
+	for (drive_vec::iterator i = drives.begin(); i != drives.end(); ++i) {
+		i->num = r.u32();
+		// The HFS partition DiskOpen found: it must lie on this medium
+		loff_t start = r.u64(); uint32 blocks = r.u32();
+		loff_t size = i->fh ? SysGetFileSize(i->fh) : 0;
+		if (start < 0 || (start & 511) || start > size || (loff_t)blocks * 512 > size - start) {
+			fprintf(stderr, "macbox: restore: the snapshot's disk partition is not on this medium\n");
+			return false;
+		}
+		i->start_byte = start; i->num_blocks = blocks;
+		i->to_be_mounted = r.u8();
+		bool ro = r.u8();
+		i->read_only = i->read_only || ro;	// never make a read-only medium writable
+		i->status = r.u32();
+	}
+	return r.done();
+}

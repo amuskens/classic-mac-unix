@@ -57,6 +57,7 @@
 #include "main.h"
 #include "macos_util.h"
 #include "user_macbox.h"
+#include "snapshot.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -586,4 +587,44 @@ void PtyInstallDriver(void)
 	WriteMacInt16(dce + dCtlFlags, PtyDriverFlags);
 	pty_unit = unit;
 	fprintf(stderr, "macbox: .LinuxPTY driver installed, unit %d (refNum %d)\n", unit, ~unit);
+}
+
+
+/*
+ *  Snapshots (docs/snapshots.md): only with no terminal session open. A
+ *  session is a Linux process and a pty that a clone cannot have, so the
+ *  snapshot waits until every Linux Terminal window is closed. What is
+ *  saved is the driver's unit number; a clone starts with no sessions.
+ */
+
+bool PtySnapshotSave(SnapBuf &b)
+{
+	pthread_mutex_lock(&sess_lock);
+	bool open = false;
+	for (int i = 0; i < MAX_SESSIONS; i++)
+		if (sessions[i].used) open = true;
+	pthread_mutex_unlock(&sess_lock);
+	if (open) {
+		snapshot_refusal = "a Linux Terminal (.LinuxPTY) session is open";
+		return false;
+	}
+	b.u32((uint32)pty_unit);
+	return true;
+}
+
+bool PtySnapshotRestore(SnapReader &r)
+{
+	int32 unit = (int32)r.u32();
+	if (!r.done() || unit < -1 || unit >= 4096)	// validated: snapshot_format.cpp
+		return false;
+	// PtyInstallDriver (which sets these up) ran in the origin only
+	pthread_mutex_lock(&sess_lock);
+	for (int i = 0; i < MAX_SESSIONS; i++) {
+		sessions[i].used = sessions[i].mac_open = false;
+		sessions[i].fd = -1;
+		sessions[i].pid = 0;
+	}
+	pthread_mutex_unlock(&sess_lock);
+	pty_unit = unit;
+	return true;
 }

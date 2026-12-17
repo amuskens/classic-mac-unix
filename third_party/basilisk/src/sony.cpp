@@ -558,3 +558,45 @@ void SonyInterrupt(void)
 
 	mount_mountable_volumes();
 }
+
+
+/*
+ *  macbox snapshot (docs/snapshots.md)
+ */
+
+#include "snapshot.h"
+
+bool SonySnapshotSave(SnapBuf &b)
+{
+	// A writable floppy would go on being written by the origin and every
+	// clone (only "disk" media get a copy-on-write overlay): the floppy
+	// image must be read-only ("floppy *PATH" or a read-only file)
+	for (drive_vec::iterator i = drives.begin(); i != drives.end(); ++i)
+		if (i->fh && !i->read_only && !SysIsReadOnly(i->fh) && SysIsDiskInserted(i->fh)) {
+			snapshot_refusal = "a writable floppy disk is inserted (make the floppy image read-only)";
+			return false;
+		}
+	b.u8(acc_run_called);
+	b.u32(drives.size());
+	for (drive_vec::iterator i = drives.begin(); i != drives.end(); ++i) {
+		b.u32(i->num); b.u8(i->to_be_mounted); b.u8(i->read_only); b.u32(i->status);
+	}
+	return true;
+}
+
+bool SonySnapshotRestore(SnapReader &r)
+{
+	acc_run_called = r.u8();
+	uint32 n = r.u32();
+	if (n != drives.size()) {
+		fprintf(stderr, "macbox: restore: snapshot has %u floppy drives, prefs give %u\n", n, (unsigned)drives.size());
+		return false;
+	}
+	for (drive_vec::iterator i = drives.begin(); i != drives.end(); ++i) {
+		i->num = r.u32(); i->to_be_mounted = r.u8();
+		bool ro = r.u8();
+		i->read_only = i->read_only || ro;	// never make a read-only medium writable
+		i->status = r.u32();
+	}
+	return r.done();
+}

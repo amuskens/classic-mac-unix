@@ -58,6 +58,7 @@
 #include "prefs.h"
 #include "clip.h"
 #include "emul_op.h"
+#include "snapshot.h"
 
 #include "../rtb_proto.h"
 #include "../rtb_charset.h"
@@ -1304,4 +1305,50 @@ void GetScrap(void **handle, uint32 type, int32 offset)
 	}
 	r.a[0] = scrap_area;
 	Execute68kTrap(0xa01f, &r);			// DisposePtr
+}
+
+
+/*
+ *  Snapshots (docs/snapshots.md): only when no Toolbox request is queued,
+ *  delivered to the Mac agent or being cancelled, and no client waits for
+ *  an answer (their sockets cannot be in a clone). Saved: the driver's
+ *  unit, the next request id and whether the Mac agent had registered (it
+ *  keeps running in the clone's RAM and polls again). The clone's
+ *  clipboard bookkeeping starts afresh (clip_valid false: it asks the Mac).
+ */
+
+bool RtbSnapshotSave(SnapBuf &b)
+{
+	pthread_mutex_lock(&rtb_lock);
+	bool busy = !requests.empty() || !cancels.empty();
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i].fd >= 0 && clients[i].busy) busy = true;
+	uint32 iid = next_iid;
+	bool reg = agent_registered;
+	pthread_mutex_unlock(&rtb_lock);
+	if (busy) {
+		snapshot_refusal = "a Remote Toolbox request is in progress";
+		return false;
+	}
+	b.u32((uint32)rtb_unit);
+	b.u32(iid);
+	b.u8(reg);
+	return true;
+}
+
+bool RtbSnapshotRestore(SnapReader &r)
+{
+	int32 unit = (int32)r.u32();
+	uint32 iid = r.u32();
+	bool reg = r.flag();
+	if (!r.done() || unit < -1 || unit >= 4096 || iid == 0)	// validated: snapshot_format.cpp
+		return false;
+	pthread_mutex_lock(&rtb_lock);
+	rtb_unit = unit;
+	next_iid = iid;
+	agent_registered = reg;
+	agent_last_poll = reg ? now_secs() : 0;
+	clip_valid = false;
+	pthread_mutex_unlock(&rtb_lock);
+	return true;
 }

@@ -318,3 +318,19 @@ Desktop (docs/desktop.md):
 - **Mac in a window and the desktop going away**: the Mac keeps running
   without a screen (the watchdog stays fed) until macbox is stopped; it is
   not shut down cleanly.
+
+## Snapshots and clones (prototype)
+
+`macbox --snapshot-save` / `--restore` / `--overlay` (docs/snapshots.md)
+work in QEMU q800: a clone is at the Finder 1.8 s after start against
+13.9 s for a cold boot. Not done: snapshot of a clone (chained deltas),
+CD-ROM media, sound, serial I/O, UDP tunnel and open `.LinuxPTY` sessions
+at snapshot time (the snapshot waits), S50macbox integration, real
+hardware. The ExtFS directory is shared by all clones (not copy-on-write).
+`pwrite()` from Mac memory at address 0 returns EFAULT on this kernel;
+macbox copies page 0 through a buffer and writes the rest directly (the
+kernel cause was not investigated). Snapshot files and deltas are
+created 0600 and only trusted snapshots are loaded (docs/snapshots.md
+section 10); writable floppies make the snapshot wait. The base-disk
+identity is sampled, not a full hash. Snapshots have no signature: trust
+is by file ownership.

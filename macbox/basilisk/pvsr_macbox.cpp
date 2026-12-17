@@ -501,3 +501,20 @@ void PvsrAfterStartup(void)
 	printf("macbox: pvsr: after startup, %u KB of low memory and System heap scanned: "
 	       "%d pointer(s) into windows, %d window(s) restored\n", end / 1024, hits, restored);
 }
+
+/*
+ *  Snapshots (docs/snapshots.md): a snapshot's ROM image holds the JMPs
+ *  into the trampoline area and its stacks may hold return addresses in
+ *  there, but the area itself is outside the RAM+ROM image. The snapshot
+ *  records it (active, base, size, CRC of the code) and a restore refuses
+ *  an instance whose area differs (snapshot_macbox.cpp).
+ */
+#include "snapshot_format.h"
+
+void PvsrSnapshotIdent(uint32 &active, uint32 &base, uint32 &used, uint32 &crc)
+{
+	active = pv_base && pv_nsites > 0;
+	base = active ? pvsr_area_mac : 0;
+	used = active ? pv_used : 0;
+	crc = active ? snapshot_crc32(0, pv_base, pv_used) : 0;
+}
