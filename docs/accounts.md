@@ -40,8 +40,64 @@ The next login on each console is then the usual `login:` prompt. To log in
 someone else automatically, put their name in the file instead.
 
 `rootshell` on the kernel command line gives a root shell on the serial
-console instead (development and tests). Whoever sets the kernel command line
-already has root (`init=/bin/sh`), so it opens nothing new.
+console instead (development and tests), but only while `/etc/rootshell`
+exists. The initramfs has it (QEMU `-kernel` tests); a disk made by
+`make-hda.sh` has it only with `ROOTSHELL=1`. It is also ignored when the
+command line is not the expected one (below, "Boot volume").
+
+### Boot volume (BlueSCSI .hda)
+
+On a real Mac the kernel command line comes from Penguin's prefs in the
+System Folder of the Mac volume the machine boots from. Anything that can
+write that volume owns the next boot, and not only through the command line
+(`init=/bin/sh`, `rootshell`): a Startup Items application or an INIT on the
+boot volume runs on the bare machine with Mac OS, before Linux, and can
+write any disk block through the SCSI Manager.
+
+Until round 3 that volume (`sda3`) was also macbox's disk, so the user's Mac,
+running as `mac` with no capabilities, could still become root at the next
+boot. Now `make-hda.sh` makes two System 7.5.3 volumes:
+
+| partition | type | used by | writable by |
+|---|---|---|---|
+| `sda3` "MacOS" | `Apple_HFS` | the real Mac's boot: Penguin prefs, `Startup Items:Boot Linux` | root only (`/dev/sda3` is 0600 root; macbox never opens it) |
+| `sda6` "Mac" | `Linux_macbox` | macbox (`disk /dev/sda6` in `/etc/macbox/prefs`) | the user's Mac |
+
+`sda6`'s partition type is not `Apple_HFS`, so the real Mac's SCSI driver
+does not mount it: nothing the user's Mac writes there runs outside macbox.
+It has no Penguin prefs and no Boot Linux. `macbox-start` also refuses to
+start the Mac when the prefs' `disk` is the boot volume named in
+`/etc/macbox/bootvol`.
+
+A tripwire for the case that the boot volume is changed anyway (someone at
+the machine boots Mac OS alone, with Shift held, and edits the prefs):
+`make-hda.sh` writes the command line it put into Penguin's prefs to
+`/etc/boot-cmdline` on the ext2 root (root's, 0644). rcS compares it with
+`/proc/cmdline`. If they differ it prints both lines on the serial console
+and on the screen, and for that boot:
+
+- autologin asks for a user name instead of logging in;
+- `rootshell` is ignored;
+- `macbox-start` refuses to start the Mac.
+
+An administrator who changed the line on purpose runs `doas boot-cmdline
+accept` and restarts. `boot-cmdline` alone shows both lines.
+
+What is left, precisely:
+
+- **`init=` is not covered.** The kernel runs `init=PROGRAM` before rcS
+  exists, so the tripwire never sees such a boot. Only keeping the boot
+  volume out of the box protects against it, which is what the separate
+  partition does.
+- **Physical access is root.** Whoever can boot Mac OS on the machine can
+  change the prefs, run any Mac program and write any disk block. That is
+  true of every Mac and every disk boot without a locked firmware; the
+  tripwire only makes it visible.
+- **The QEMU `-kernel` boot** has no boot volume: QEMU's `-append` sets the
+  command line, and the initramfs has `/etc/rootshell`. Only whoever runs
+  QEMU can change either.
+- **Disk images made before round 3** still give the Mac `sda3`. Rebuild
+  them with `make-hda.sh`.
 
 ### First password, and doas
 
@@ -295,7 +351,8 @@ folder:
   copy, so 20-200 MB each. With the snapshot stream's copy-on-write overlays,
   it becomes a per-user overlay on a shared read-only base, which is cheap.
   The Mac's own boot volume on the hda (`/dev/sda3`) stays the machine's
-  disk, used for booting Linux, and no user's Mac writes it.
+  disk, used for booting Linux, and no user's Mac writes it (already true
+  since round 3: the one Mac today uses `sda6`).
 - **Prefs.** A root-owned `/etc/macbox/users/USER.prefs` with the user's
   `disk`, `ramsize` and screen, read before the drop. Never a prefs file the
   user can write, because macbox reads prefs while it is root. Per-user state
@@ -335,10 +392,10 @@ folder:
     `rootfs-perms.sh` runs only at build time, so it never resets a user's
     files on the disk.
   - The Penguin prefs that hold the kernel command line are on the Mac
-    volume (`System Folder:Preferences:Penguin Prefs` on sda3). That volume
-    is the disk macbox gives the Mac. Mac code, running as mac, can change
-    the next boot's command line (`init=/bin/sh`, `rootshell`) and so get
-    root at the next boot. See known-issues.md.
+    boot volume (`System Folder:Preferences:Penguin Prefs` on sda3). Until
+    round 3 that volume was also macbox's disk, so the Mac could get root at
+    the next boot. Fixed in round 3: macbox has its own volume (sda6), see
+    "Boot volume" above.
 - **Round-2 integration branch.** A test merge gave conflicts only in
   `docs/known-issues.md` (keep both sections) and `macbox-start` (keep the
   integration branch's `nomacpers`, `ulimit` and `ramsize` lines, drop the
@@ -362,9 +419,9 @@ folder:
   68030 (LC II, IIcx).
 - A macbox started by root from outside tty1 (`macbox-start USER` over
   serial) cannot put the console back into text mode (above).
-- Known gaps listed in known-issues.md: "login: bad salt" for root, the
-  Penguin command line on the Mac's volume (hda), root mounting the
-  user-written HFS volume.
+- Known gaps listed in known-issues.md: "login: bad salt" for root, `init=`
+  on a disk boot whose boot volume someone at the machine changed (see "Boot
+  volume"), root mounting the user-written HFS volume.
 - Not run on the ext2 root from `make-hda.sh`; the ownership reasoning is in
   the merge notes, untested.
 

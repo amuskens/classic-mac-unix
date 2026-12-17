@@ -14,6 +14,8 @@ user=${1:-$DOAS_USER}
 home=$(awk -F: -v u="$user" '$1 == u && $3 != 0 { print $6 }' /etc/passwd)
 [ -n "$home" ] || { echo "macbox-start: no user '$user' (not root)" >&2; exit 1; }
 pidof macbox > /dev/null && { echo "macbox-start: a Mac is running" >&2; exit 1; }
+[ -e /run/cmdline-untrusted ] &&
+    { echo "macbox-start: the kernel command line was changed (see the boot messages); not starting the Mac" >&2; exit 1; }
 # MACBOX_* from the kernel command line (login and doas clear the environment)
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
 # macbox usually dies with the machine instead of shutting the Mac down. Mac OS
@@ -26,6 +28,16 @@ for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$')
 # the volume (MountCheck) as it mounts it.
 # Add "shutdownwarn" to the kernel command line to skip all of this.
 DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
+# Never give the user's Mac the volume the real Mac boots from: Mac code that
+# can write it controls the next boot (Penguin's prefs hold the kernel
+# command line; Startup Items and INITs run with the whole machine).
+# make-hda.sh names it in /etc/macbox/bootvol.
+bootvol=$(cat /etc/macbox/bootvol 2>/dev/null)
+if [ -n "$bootvol" ] && [ -n "$DISK" ] &&
+   [ "$(readlink -f "$DISK")" = "$(readlink -f "$bootvol")" ]; then
+    echo "macbox-start: $DISK is the Mac boot volume; refusing to give it to the Mac (docs/accounts.md)" >&2
+    exit 1
+fi
 if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
     /usr/bin/hfsclean "$DISK" > /dev/null
     was_dirty=$?

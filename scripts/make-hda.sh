@@ -7,26 +7,36 @@
 # Layout (Apple partition map; Linux numbers partitions by map entry):
 #   sda1  Apple_partition_map
 #   sda2  Apple_Driver43     SCSI driver, copied from TEMPLATE
-#   sda3  Apple_HFS "MacOS"  System 7.5.3 (MACVOL). The Mac boots from it, and
-#                            it is also macbox's Mac disk (/etc/macbox/prefs).
+#   sda3  Apple_HFS "MacOS"  System 7.5.3 (BOOTVOL, default MACVOL): the real
+#                            Mac boots from it. It holds Penguin's prefs (the
+#                            kernel command line) and "Boot Linux". Only root
+#                            can write it; macbox never gets it.
 #   sda4  Apple_HFS "Linux Boot"  Penguin, the kernel and the initramfs
 #   sda5  Apple_UNIX_SVR2 "Linux root"  ext2 root filesystem (as A/UX and
 #                            Debian m68k type their root partitions)
+#   sda6  Linux_macbox "Mac" System 7.5.3 (MACVOL): macbox's Mac disk, which
+#                            the user's Mac writes. Not Apple_HFS, so the real
+#                            Mac's driver never mounts it and nothing on it
+#                            runs outside macbox (docs/accounts.md, "Boot
+#                            volume").
 #
-# Boot chain: ROM -> driver -> Mac OS 7.5.3 -> Finder launches the Startup
-# Items app "Boot Linux" (tools/bootlinux) -> it launches Penguin from the
-# "Linux Boot" volume -> Penguin reads its prefs from the System Folder, loads
-# Linux Boot:vmlinux and boots with root=/dev/sda5 -> rcS -> S50macbox runs
-# macbox on /dev/sda3. Inside macbox only sda3 exists: "Boot Linux" finds no
-# "Linux Boot" volume and quits, so Penguin never starts inside macbox
-# (docs/disk-boot.md).
+# Boot chain: ROM -> driver -> Mac OS 7.5.3 (sda3) -> Finder launches the
+# Startup Items app "Boot Linux" (tools/bootlinux) -> it launches Penguin from
+# the "Linux Boot" volume -> Penguin reads its prefs from the System Folder,
+# loads Linux Boot:vmlinux and boots with root=/dev/sda5 -> rcS -> the tty1
+# login runs macbox-start -> macbox, as the user, on /dev/sda6 (docs/disk-boot.md).
 #
 # Env:
 #   KERNEL    kernel ELF for Penguin       (default out/vmlinux.stripped)
 #   INITRD    initramfs: the root fs contents, and a rescue ramdisk on
 #             "Linux Boot"                 (default out/initramfs.cpio.gz)
-#   MACVOL    bare HFS volume with System 7.5.3 (default images/system753.dsk;
-#             copied, never modified)
+#   MACVOL    bare HFS volume with System 7.5.3 for macbox (default
+#             images/system753.dsk; copied, never modified)
+#   BOOTVOL   bare HFS volume the real Mac boots from (default MACVOL; copied).
+#             Any System 7 volume that can run Penguin will do.
+#   ROOTSHELL 1: honour "rootshell" on the kernel command line (a root shell
+#             on the serial console, for tests). Default 0: the disk's root
+#             has no /etc/rootshell and autologin ignores the word.
 #   TEMPLATE  bootable device image to take the DDM + driver from
 #             (default ~/repo/macemu/MacOS81.hda; read only)
 #   ROOT_MB   ext2 root size (default 64)   BOOT_MB "Linux Boot" size (default 16)
@@ -55,6 +65,7 @@ out=${1:-out/HD00_512.hda}
 kernel=${KERNEL:-out/vmlinux.stripped}
 initrd=${INITRD:-out/initramfs.cpio.gz}
 macvol=${MACVOL:-images/system753.dsk}
+bootvol=${BOOTVOL:-$macvol}
 template=${TEMPLATE:-$HOME/repo/macemu/MacOS81.hda}
 root_mb=${ROOT_MB:-64}
 boot_mb=${BOOT_MB:-16}
@@ -66,7 +77,7 @@ e2fsck=${E2FSCK:-out/e2fsck/e2fsck}
 penguin=scripts/snow/penguin/Penguin-19.hqx
 bootlinux=tools/bootlinux/BootLinux.bin
 prefs_tpl=scripts/snow/penguin/Penguin-Prefs-753.macbin
-for f in "$kernel" "$initrd" "$macvol" "$template" "$penguin" "$prefs_tpl" "$bootlinux" "$e2fsck"; do
+for f in "$kernel" "$initrd" "$macvol" "$bootvol" "$template" "$penguin" "$prefs_tpl" "$bootlinux" "$e2fsck"; do
     [ -f "$f" ] || { echo "make-hda: missing $f" >&2; exit 1; }
 done
 
@@ -82,12 +93,18 @@ trap cleanup EXIT
 cp "$initrd" "$work/initrd.gz"
 cp "$e2fsck" "$work/e2fsck"
 docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e RAMSIZE="${RAMSIZE:-}" \
-    -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
+    -e CMDLINE="$cmdline" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
   mkdir /r && cd /r && gzip -dc /w/initrd.gz | cpio -idm --quiet
   mkdir -p proc sys dev tmp run mnt root var/log
-  # macbox Mac disk = the System 7.5.3 partition
-  sed -i "s|^disk .*|disk /dev/sda3|" etc/macbox/prefs
+  # macbox Mac disk = its own System 7.5.3 partition, never the boot volume
+  sed -i "s|^disk .*|disk /dev/sda6|" etc/macbox/prefs
+  # The boot volume and the command line the booter should pass; rcS
+  # compares /proc/cmdline with it (docs/accounts.md, "Boot volume")
+  echo /dev/sda3 > etc/macbox/bootvol
+  printf "%s\n" "$CMDLINE" > etc/boot-cmdline
+  chmod 0644 etc/macbox/bootvol etc/boot-cmdline
+  [ "$ROOTSHELL" = 1 ] || rm -f etc/rootshell
   [ -n "$RAMSIZE" ] && sed -i "s|^ramsize .*|ramsize $RAMSIZE|" etc/macbox/prefs
   printf "/dev/root\t/\text2\trw,noatime\t0 1\n" > etc/fstab
   install -m 755 /w/e2fsck sbin/e2fsck
@@ -111,10 +128,10 @@ python3 scripts/penguin-setup.py --vol "$work/boot.hfs" --template "$prefs_tpl" 
     --cmdline "$cmdline" --delay "$delay" --penguin Penguin \
     --prefs-out "$work/prefs.bin"
 
-# --------------------------------------------------- System 7.5.3 volume (sda3)
-cp -c "$macvol" "$work/mac.hfs" 2>/dev/null || cp "$macvol" "$work/mac.hfs"
-chmod u+w "$work/mac.hfs"
-H hmount "$work/mac.hfs" >/dev/null
+# --------------------------------------- boot volume, System 7.5.3 (sda3)
+cp -c "$bootvol" "$work/boot-mac.hfs" 2>/dev/null || cp "$bootvol" "$work/boot-mac.hfs"
+chmod u+w "$work/boot-mac.hfs"
+H hmount "$work/boot-mac.hfs" >/dev/null
 sysf=$(H hls -1 ":" | grep '^System Folder' | head -1)
 H hmkdir ":$sysf:Preferences" 2>/dev/null || true
 H hdel ":$sysf:Preferences:Penguin Prefs" 2>/dev/null || true
@@ -122,13 +139,26 @@ H hcopy -m "$work/prefs.bin" ":$sysf:Preferences:Penguin Prefs"
 H hmkdir ":$sysf:Startup Items" 2>/dev/null || true
 H hdel ":$sysf:Startup Items:Boot Linux" 2>/dev/null || true
 H hcopy -m "$bootlinux" ":$sysf:Startup Items:Boot Linux"
-H hdel ":Shutdown Check" 2>/dev/null && echo "removed Shutdown Check" || true
+H hdel ":Shutdown Check" 2>/dev/null && echo "boot volume: removed Shutdown Check" || true
 if [ "${MAC_MINIMAL:-0}" = 1 ]; then
     for d in Extensions "Control Panels"; do
         H hrename ":$sysf:$d" ":$sysf:$d (Disabled)" && echo "disabled $d"
     done
 fi
 H hls -la ":$sysf:Startup Items"
+H humount >/dev/null
+python3 scripts/mac-shutdown-warning.py "$work/boot-mac.hfs" --off
+[ "$screen" = none ] || python3 scripts/mac-display-colors.py "$work/boot-mac.hfs" --colors --size "$screen"
+
+# ------------------------------------------- macbox's Mac disk, System 7.5.3 (sda6)
+# No Penguin prefs and no "Boot Linux" here: this volume never boots the real Mac.
+cp -c "$macvol" "$work/mac.hfs" 2>/dev/null || cp "$macvol" "$work/mac.hfs"
+chmod u+w "$work/mac.hfs"
+H hmount "$work/mac.hfs" >/dev/null
+sysf=$(H hls -1 ":" | grep '^System Folder' | head -1)
+H hdel ":$sysf:Preferences:Penguin Prefs" 2>/dev/null && echo "macbox volume: removed Penguin Prefs" || true
+H hdel ":$sysf:Startup Items:Boot Linux" 2>/dev/null && echo "macbox volume: removed Boot Linux" || true
+H hdel ":Shutdown Check" 2>/dev/null && echo "macbox volume: removed Shutdown Check" || true
 H humount >/dev/null
 python3 scripts/mac-shutdown-warning.py "$work/mac.hfs" --off
 # macbox's screen in 256 colours (Display Preferences 'scrn' for this size)
@@ -137,7 +167,8 @@ python3 scripts/mac-shutdown-warning.py "$work/mac.hfs" --off
 # ------------------------------------------------------------------ assemble
 mkdir -p "$(dirname "$out")"
 python3 scripts/hda-assemble.py --template "$template" --out "$out" \
-    "Apple_HFS:MacOS:$work/mac.hfs" \
+    "Apple_HFS:MacOS:$work/boot-mac.hfs" \
     "Apple_HFS:Linux Boot:$work/boot.hfs" \
-    "Apple_UNIX_SVR2:Linux root:$work/rootfs.ext2"
+    "Apple_UNIX_SVR2:Linux root:$work/rootfs.ext2" \
+    "Linux_macbox:Mac:$work/mac.hfs"
 ls -l "$out"

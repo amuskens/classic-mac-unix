@@ -1,0 +1,20 @@
+#!/bin/sh
+# boot-cmdline [show|accept]: the kernel command line this system expects
+# (/etc/boot-cmdline, written by scripts/make-hda.sh). rcS compares it with
+# /proc/cmdline at every boot (docs/accounts.md, "Boot volume").
+#   boot-cmdline          show both
+#   doas boot-cmdline accept   make the running command line the expected one
+case ${1:-show} in
+show)
+    echo "expected: $(cat /etc/boot-cmdline 2>/dev/null || echo '(none: not a disk boot)')"
+    echo "running:  $(cat /proc/cmdline)"
+    [ -e /run/cmdline-untrusted ] && echo "differs: automatic login, rootshell and the Mac are off for this boot"
+    exit 0;;
+accept)
+    [ "$(id -u)" = 0 ] || { echo "boot-cmdline: run it with doas" >&2; exit 1; }
+    [ -f /etc/boot-cmdline ] || { echo "boot-cmdline: not a disk boot" >&2; exit 1; }
+    cat /proc/cmdline > /etc/boot-cmdline.new && mv /etc/boot-cmdline.new /etc/boot-cmdline &&
+        echo "boot-cmdline: accepted; restart to use it";;
+*)
+    echo "usage: boot-cmdline [show|accept]" >&2; exit 2;;
+esac

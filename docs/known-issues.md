@@ -230,13 +230,18 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
 
 ## Accounts (docs/accounts.md)
 
-- **The Mac can change the kernel command line (hda boot).** On the BlueSCSI
-  .hda (docs/disk-boot.md) Penguin reads its prefs, including the kernel
-  command line, from the Mac boot volume, which is also the disk macbox gives
-  the Mac. Mac code runs as the console user, but it can write that file, and
-  `init=/bin/sh` on the next boot is root. Fix: keep the booter's settings
-  where the box cannot write (the "Linux Boot" volume, or a read-only copy),
-  or give macbox a different Mac volume from the one the machine boots.
+- **Fixed in round 3: the Mac could change the kernel command line (hda
+  boot).** Penguin reads its prefs, including the kernel command line, from
+  the Mac boot volume, and that volume was also macbox's disk, so the user's
+  Mac could get root at the next boot (`init=/bin/sh`, or a Startup Item or
+  INIT that runs on the bare machine). `make-hda.sh` now gives macbox its own
+  volume (`sda6`, type `Linux_macbox`, which the real Mac never mounts);
+  `macbox-start` refuses the boot volume; rcS compares the command line with
+  `/etc/boot-cmdline` and turns off autologin, `rootshell` and the Mac when
+  it differs; `rootshell` needs `/etc/rootshell`. **Remaining:** whoever can
+  boot Mac OS on the machine (physical access) can still change the boot
+  volume, and an `init=` boot never reaches the rcS check. Details in
+  docs/accounts.md, "Boot volume".
 - **Root mounts the Mac's disk.** macbox-start (root) marks the user's HFS
   volume clean and mounts it to delete "Shutdown Check". The volume is written
   by the Mac, that is by the user, and the kernel's HFS driver is not hardened
