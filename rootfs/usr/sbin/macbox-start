@@ -40,10 +40,6 @@ if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/c
         echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
     fi
 fi
-<<<<<<< HEAD:rootfs/etc/init.d/S50macbox
-# The folder shared with the Mac as its "Unix" volume (extfs in the prefs).
-SHARE=$(awk '$1 == "extfs" { print $2; exit }' /etc/macbox/prefs)
-[ -n "$SHARE" ] && mkdir -p "$SHARE"
 # "nomacpers" on the kernel command line forces the old SIGILL trap path
 # (same as MACBOX_PERSONALITY=0; see docs/kernel-personality.md).
 grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
@@ -60,14 +56,7 @@ if [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
     ramarg="--ramsize $ram"
     echo "macbox: ${mem} MB RAM, Mac gets $ram MB"
 fi
-(
-    cd /root
-    HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs $ramarg > /var/log/macbox.log 2>&1
-    echo "macbox exited with status $? (log: /var/log/macbox.log)" > /dev/console
-) &
-=======
 # The "Unix" volume is the user's home ("extfs ~"); macbox makes ~/.macbox
 cd "$home" 2>/dev/null || cd /
-nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" > /var/log/macbox.log 2>&1
+nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs $ramarg --user "$user" > /var/log/macbox.log 2>&1
 echo "macbox exited with status $? (log: /var/log/macbox.log)"
->>>>>>> worktree-wf_868c6789-fbe-1:rootfs/usr/sbin/macbox-start
