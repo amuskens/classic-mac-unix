@@ -116,6 +116,8 @@ if [ "${SKIP_MACBOX:-0}" != 1 ]; then
 fi
 # User accounts: doas and passwd, static musl, set-user-ID (docs/accounts.md)
 WORK=$WORK OUT=$OUT SRC=$SRC JOBS=$JOBS bash "$SRC/tools/accounts/build.sh"
+# native desktop (docs/desktop.md): one static binary, clients as symlinks
+make -C "$SRC/desktop" OBJ="$WORK/desk-obj" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
 # Mac ROM (not in git): images/quadra.rom -> /etc/macbox/ROM
 if [ -f "$SRC/images/quadra.rom" ]; then
     mkdir -p "$OUT/rootfs-extra/etc/macbox"

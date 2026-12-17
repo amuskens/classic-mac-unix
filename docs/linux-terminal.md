@@ -9,7 +9,7 @@ that runs inside macbox. Each of its windows is an interactive Linux shell
 
 ## Using it
 
-* **Open**: Apple menu > Linux Terminal. A window with a `root:~#` prompt
+* **Open**: Apple menu > Linux Terminal. A window with a `mac@aux68:~$` prompt (the console user; `root:~#` before round 3)
   appears. File > New Window (Command-N) opens another shell; up to 8 at a
   time.
 * **Keys**: Return, Tab, Esc, Delete (sends DEL, 0x7F; Terminal > "Delete

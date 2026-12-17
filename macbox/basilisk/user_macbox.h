@@ -24,4 +24,11 @@ bool MacboxUserIds(uid_t *uid, gid_t *gid);
 // Folder for XPRAM etc. ("statedir" pref, default ~/.macbox); NULL without --user
 const char *MacboxStateDir(void);
 
+// The uid/gid macbox will run as once MacboxDropPrivileges() has run: the
+// --user account, or the current effective ids without --user. For things
+// set up while still root that the user must own afterwards (the Remote
+// Toolbox socket).
+#include <sys/types.h>
+void MacboxTargetIds(uid_t *uid, gid_t *gid);
+
 #endif

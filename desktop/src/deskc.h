@@ -1,0 +1,30 @@
+/*
+ * deskc.h - client side of the desktop protocol (deskproto.h).
+ */
+#ifndef DESK_CLIENT_H
+#define DESK_CLIENT_H
+
+#include "gfx.h"
+#include "deskproto.h"
+
+typedef struct {
+	int fd;
+	int screen_w, screen_h, menubar_h;
+} DeskConn;
+
+typedef struct {
+	DeskConn *conn;
+	uint32_t id;
+	Surface s;		/* the shared buffer */
+	size_t size;
+} DeskWin;
+
+int desk_connect(DeskConn *c, const char *name);	/* 0 or -1 */
+DeskWin *desk_window(DeskConn *c, int w, int h, int x, int y, const char *title, int flags);
+void desk_damage(DeskWin *w, Rect r);
+void desk_set_title(DeskWin *w, const char *title);
+/* Wait up to timeout_ms (-1 forever) for an event. 1 = event, 0 = timeout,
+ * -1 = the desktop went away. */
+int desk_next_event(DeskConn *c, struct desk_event *ev, int timeout_ms);
+
+#endif

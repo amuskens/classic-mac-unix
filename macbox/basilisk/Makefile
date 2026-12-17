@@ -15,8 +15,9 @@ LDFLAGS  = $(CPUFLAGS) -static -pthread
 COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial \
          ether sony disk cdrom scsi video audio extfs user_strings prefs prefs_items slot_rom
 UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix ether_unix
-DUMMY  = audio_dummy scsi_dummy serial_dummy clip_dummy
-LOCAL  = main_macbox video_fbdev net_macbox pty_macbox
+# clip_dummy is replaced by the shared clipboard in rtb_macbox (Remote Toolbox)
+DUMMY  = audio_dummy scsi_dummy serial_dummy
+LOCAL  = main_macbox video_fbdev net_macbox pty_macbox rtb_macbox video_desk
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
@@ -59,9 +60,13 @@ $(OBJ)/slirp/%.o: $(B)/slirp/%.c config.h $(SLIRP_H)
 $(OBJ)/%.o: %.cpp config.h keymap_adb.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(OBJ)/rtb_macbox.o: ../rtb_proto.h ../rtb_charset.h
 $(OBJ)/asm_support.o: asm_support.S
 	@mkdir -p $(OBJ)
 	$(CC) $(CPUFLAGS) -c $< -o $@
+
+# desktop window mode (docs/desktop.md)
+$(OBJ)/video_desk.o: ../../desktop/src/deskproto.h
 
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox

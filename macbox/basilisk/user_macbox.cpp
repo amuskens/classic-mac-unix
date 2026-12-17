@@ -67,6 +67,12 @@ bool MacboxUserIds(uid_t *uid, gid_t *gid)
 }
 const char *MacboxStateDir(void) { return state_dir.empty() ? NULL : state_dir.c_str(); }
 
+void MacboxTargetIds(uid_t *uid, gid_t *gid)
+{
+	*uid = have_user ? user_uid : geteuid();
+	*gid = have_user ? user_gid : getegid();
+}
+
 static void die(const char *fmt, const char *arg = "")
 {
 	fprintf(stderr, "macbox: ");

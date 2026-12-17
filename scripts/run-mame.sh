@@ -13,6 +13,16 @@ check=0
 [ "${1:-}" = --check ] && { check=1; shift; }
 sys=${1:?usage: run-mame.sh [--check] SYSTEM [MAME options]}; shift
 out=$(mame "$sys" -rompath "$ROMS" "$@" -video none -sound none -seconds_to_run 1 -nothrottle 2>&1)
+mrc=$?
+# MAME's other refusals (unknown system, slot option or card) are not ROM
+# problems: report them instead of "All ROMs present".
+# Only a non-zero exit is a refusal: a run that works may still print lines
+# with "error" in them.
+if [ "$mrc" -ne 0 ] && ! grep -q "NOT FOUND\|WRONG" <<<"$out"; then
+    echo "MAME refused: $sys $* (exit $mrc)"
+    head -5 <<<"$out" | sed 's/^/  /'
+    exit 2
+fi
 if grep -q "NOT FOUND\|WRONG" <<<"$out"; then
     echo "Missing or wrong ROM files for: $sys $*"
     grep "NOT FOUND\|WRONG" <<<"$out" | sed "s|^|  |; s|(tried in \([^ )]*\)|(put it in $ROMS/\1/|"

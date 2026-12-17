@@ -1,0 +1,9 @@
+#!/bin/sh
+# Start Mac OS (macbox) in a window of the desktop (the desktop's Apple-style
+# menu, "Mac OS"). The desktop starts this as the session's user; macbox
+# needs root to open its devices and map page 0 before it becomes that user,
+# so it goes through macbox-start, as the console login does (doas rule
+# "permit nopass :staff ... macbox-start"; docs/accounts.md). macbox-start
+# does the disk preparation and the RAM limit, and accepts the desktop's
+# user (the owner of /run/desk/socket) without a console login.
+exec doas -n /usr/sbin/macbox-start

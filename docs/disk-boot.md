@@ -18,11 +18,18 @@ tested on real hardware yet.
 ```
 sda1  Apple_partition_map  Apple                63 blocks
 sda2  Apple_Driver43       Macintosh            32 blocks   SCSI driver (copied from ~/repo/macemu/MacOS81.hda)
-sda3  Apple_HFS            MacOS             224 MB         System 7.5.3 (images/system753.dsk): Mac boot volume AND macbox's disk
+sda3  Apple_HFS            MacOS             224 MB         System 7.5.3 (BOOTVOL, default images/system753.dsk): the real Mac's boot volume; root only
 sda4  Apple_HFS            Linux Boot         16 MB         Penguin, vmlinux (stripped ELF), initrd.gz (rescue ramdisk)
 sda5  Apple_UNIX_SVR2      Linux root         64 MB         ext2, label aux68root, root=/dev/sda5
-total 305 MB (624640 blocks); partitions start on 1 MB boundaries
+sda6  Linux_macbox         Mac               224 MB         System 7.5.3 (MACVOL): macbox's disk, written by the user's Mac
+total 529 MB; partitions start on 1 MB boundaries
 ```
+
+Round 3 split the Mac volume in two (docs/accounts.md, "Boot volume"):
+before, sda3 was both the boot volume and macbox's disk, so the user's Mac
+could rewrite Penguin's prefs (the kernel command line) and Startup Items
+and get root at the next boot. `Linux_macbox` is not a type the Apple
+driver mounts, so the real Mac never sees sda6.
 
 Linux numbers Mac partitions by map entry (`sda: [mac] sda1 sda2 sda3 sda4
 sda5`). Apple_UNIX_SVR2 is the type A/UX and Debian m68k use for Unix
@@ -44,7 +51,9 @@ Host requirements: bash, python3, docker with the `apple-linux-build` image
 in it is macOS-only (`cp -c` falls back to `cp`, `dd bs=1048576`).
 
 1. **ext2 root** (in docker, `mke2fs -d`): the initramfs contents, plus
-   `/etc/fstab`, `/etc/macbox/prefs` with `disk /dev/sda3`, a static
+   `/etc/fstab`, `/etc/macbox/prefs` with `disk /dev/sda6`,
+   `/etc/macbox/bootvol` (`/dev/sda3`), `/etc/boot-cmdline` (the command
+   line below; rcS checks it), no `/etc/rootshell` unless `ROOTSHELL=1`, a static
    `/sbin/e2fsck` (`out/e2fsck/e2fsck`, built by `scripts/build.sh` from
    e2fsprogs 1.47.2, 1.2 MB, only on the disk, not in the initramfs) and
    `/etc/mtab` -> `/proc/mounts`.
@@ -83,7 +92,8 @@ check the root before it mounts it read-write).
 
 The Mac boot volume is also macbox's disk, so whatever starts Penguin on
 the real Mac also runs when System 7.5.3 starts inside macbox, where Penguin
-must never run. macbox only has sda3; the Linux Boot volume exists only on
+must never run. macbox only has its own volume (sda6 since round 3, sda3
+before); the Linux Boot volume exists only on
 the real Mac.
 
 - First try: a Finder alias to `Linux Boot:Penguin` in Startup Items. On
@@ -100,12 +110,13 @@ the real Mac.
 To boot Mac OS without Linux on the real Mac: hold Shift while the Finder
 starts (skips Startup Items), or Cancel during Penguin's 3 s delay.
 
-Linux never mounts sda3 while macbox runs: S50macbox's hfsclean + mount +
-`Shutdown Check` removal + umount happen before macbox starts. Penguin
-does not unmount the Mac volumes, so after every real-Mac boot sda3 is
-marked dirty and has a `Shutdown Check`; S50macbox handles both (as for
-the QEMU desktop). Linux may mount sda4 to install a new kernel (macbox
-never sees it).
+Linux never mounts the Mac volumes while macbox runs: macbox-start's
+hfsclean + mount + `Shutdown Check` removal + umount happen on sda6 before
+macbox starts. Penguin does not unmount the Mac volumes, so after every
+real-Mac boot sda3 is marked dirty and has a `Shutdown Check`. Since round 3
+Linux leaves sda3 alone: Mac OS checks the volume at the next real boot, and
+make-hda.sh turned General Controls' shut-down warning off on it. Linux may
+mount sda4 to install a new kernel (macbox never sees it).
 
 ## Root on disk
 
