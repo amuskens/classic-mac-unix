@@ -87,7 +87,8 @@ def sh(cmd, timeout=120):
     seq += 1
     tag = f"__RC{seq}__"
     buf = b""
-    qemu.stdin.write(f"{cmd}; echo {tag}$?{tag}\n".encode())
+    sep = " " if cmd.rstrip().endswith("&") else "; "
+    qemu.stdin.write(f"{cmd}{sep}echo {tag}$?{tag}\n".encode())
     rx = re.compile(rf"{tag}(\d+){tag}".encode())
     end = time.time() + timeout
     while True:
@@ -99,7 +100,8 @@ def sh(cmd, timeout=120):
         pump(1.0)
     out = buf[:m.start()]
     buf = buf[m.end():]
-    nl = out.find(b"\n")          # drop the echoed command line
+    k = out.find(b"$?")            # drop the echoed command line
+    nl = out.find(b"\n", k if k >= 0 else 0)
     out = out[nl + 1:] if nl >= 0 else b""
     return int(m.group(1)), out.decode("utf-8", "replace").replace("\r", "")
 
@@ -145,18 +147,69 @@ def type_text(s):
         elif ch.isalnum(): key(ch, 0.15)
         else: key(KEYS[ch], 0.15)
 
+def grab():
+    """framebuffer as (w, h, bytes) from a PPM screendump"""
+    p = f"{OUT}/.grab.ppm"
+    mon.cmd(f"screendump {p}")
+    for _ in range(50):
+        if os.path.exists(p) and os.path.getsize(p) > 1000: break
+        time.sleep(0.1)
+    time.sleep(0.2)
+    d = open(p, "rb").read()
+    os.unlink(p)
+    parts = d.split(b"\n", 3)          # P6, "w h", maxval, data
+    w, h = map(int, parts[1].split())
+    return w, h, parts[3]
+
+def black(img, x, y):
+    w, h, d = img
+    i = (y * w + x) * 3
+    return d[i] < 64 and d[i + 1] < 64 and d[i + 2] < 64
+
+def move(dx, dy):
+    """relative move in 2-unit steps (keeps the Mac's acceleration out of it)"""
+    while dx or dy:
+        sx = max(-2, min(2, dx)); sy = max(-2, min(2, dy))
+        mon.cmd(f"mouse_move {sx} {sy}")
+        dx -= sx; dy -= sy
+        time.sleep(0.03)
+    time.sleep(0.6)
+
+def cursor_pos():
+    """Find the arrow's tip (its hot spot): a pixel that changes when the
+    pointer moves a little and has the arrow's shape below it."""
+    move(-30, -30)
+    a = grab()
+    move(30, 30)
+    b = grab()
+    w, h, d = b
+    def blk(x, y): return 0 <= x < w and 0 <= y < h and black(b, x, y)
+    for y in range(1, h - 3):
+        row = y * w
+        for x in range(1, w - 3):
+            i = (row + x) * 3
+            if d[i] < 64 and a[2][i:i + 3] != d[i:i + 3] and \
+               blk(x, y + 1) and blk(x + 1, y + 1) and blk(x, y + 2) and blk(x + 1, y + 2) and blk(x + 2, y + 2) and \
+               not blk(x - 1, y) and not blk(x + 1, y) and not blk(x, y - 1):
+                return (x, y)
+    return None
+
 def click_at(x, y):
-    """Pointer to the top-left corner, then to (x, y) in small steps so the
-    Mac's mouse acceleration stays at 1:1, then click."""
-    for _ in range(8):
-        mon.cmd("mouse_move -120 -120"); time.sleep(0.05)
-    time.sleep(0.5)
-    cx = cy = 0
-    while cx < x or cy < y:
-        dx = min(2, x - cx); dy = min(2, y - cy)
-        mon.cmd(f"mouse_move {dx} {dy}")
-        cx += dx; cy += dy
-        time.sleep(0.04)
+    """Move the pointer onto (x, y), checked on screenshots, and click."""
+    gain = 0.3
+    p = cursor_pos()
+    for it in range(8):
+        if p is None: note("pointer not found"); break
+        ex, ey = x - p[0], y - p[1]
+        note(f"pointer at {p}, target ({x}, {y}), gain {gain:.2f}")
+        if abs(ex) <= 2 and abs(ey) <= 2: break
+        cx, cy = int(round(ex / gain)), int(round(ey / gain))
+        move(cx, cy)
+        q = cursor_pos()
+        if q and abs(cx) + abs(cy) > 40:
+            g = (abs(q[0] - p[0]) + abs(q[1] - p[1])) / (abs(cx) + abs(cy))
+            if 0.05 < g < 5: gain = g
+        p = q
     time.sleep(0.5)
     mon.cmd("mouse_button 1"); time.sleep(0.2); mon.cmd("mouse_button 0")
 
@@ -165,9 +218,10 @@ def button_pos(req_hint=None, timeout=90):
     end = time.time() + timeout
     while time.time() < end:
         rc, out = sh("grep 'toolbox agent: request' /var/log/macbox.log | tail -6", 60)
+        reqs = [int(r) for r in re.findall(r"request (\d+):", out)]
         lines = re.findall(r"request (\d+): button (\d+) at (-?\d+),(-?\d+)", out)
-        if lines:
-            last = max(int(l[0]) for l in lines)
+        if reqs:
+            last = max(reqs)
             if req_hint is None or last > req_hint:
                 return last, {int(b): (int(x), int(y)) for r, b, x, y in lines if int(r) == last}
         time.sleep(3)
@@ -193,7 +247,7 @@ if not read_until(rb"# ", a.boot_timeout):
     raise SystemExit("no shell prompt")
 note("shell prompt")
 mon = Monitor(mon_path)
-sh("export PS1='# '")
+sh("export PS1='# '; stty cols 1000")
 end = time.time() + a.boot_timeout
 while time.time() < end:
     rc, out = sh("grep -c 'Mac agent running' /var/log/macbox.log", 60)
@@ -237,7 +291,7 @@ if want("alert-click"):
     out = wait_file("/tmp/a2", 40)
     record("macalert mouse click on 'No' (exit 1)", out.strip().endswith("1"), f"exit={out.strip()!r}")
     if not out.strip():
-        shot("03b-after-click"); key("esc", 1); wait_file("/tmp/a2", 20)
+        shot("03b-after-click"); key("ret", 1); wait_file("/tmp/a2", 20)
 
 if want("ask"):
     sh("rm -f /tmp/ask; (macask -d 'ignored' 'What is your name?' > /tmp/ask.txt; echo $? > /tmp/ask) &")
@@ -323,6 +377,20 @@ if want("clip"):
     expect = "From Linux: café “double” ‘single’ naïve — done…\n"
     record("macpaste after Linux->Mac paste in Note Pad", expect.encode().hex() in out.replace("\n", ""), out.strip()[-200:])
     record("macpaste Mac-typed text (ö, ’)", "ö Mac’s".encode().hex() in out.replace("\n", ""), "")
+
+if want("perm"):
+    sh("adduser -D -H -s /bin/sh tester 2>/dev/null; id tester")
+    rc, out = sh("chpst -u tester mactool ping")
+    record("other user, private socket dir -> exit 77", rc == 77, f"rc={rc} {out.strip()[-80:]}")
+    # open the file permissions up: SO_PEERCRED must still refuse
+    sh("chmod 755 /run/macbox/0; chmod 666 /run/macbox/0/toolbox")
+    rc, out = sh("chpst -u tester mactool ping")
+    rc2, log2 = sh("grep -c 'refused a connection from another user' /var/log/macbox.log")
+    sh("chmod 700 /run/macbox/0; chmod 600 /run/macbox/0/toolbox")
+    record("other user, open socket -> SO_PEERCRED refuses (exit 69)", rc == 69 and log2.strip().endswith(("1", "2", "3")),
+           f"rc={rc} refused-lines={log2.strip()[-3:]}")
+    rc, out = sh("MACBOX_TOOLBOX=/tmp/nothing-here macalert hi")
+    record("no macbox -> exit 69", rc == 69, f"rc={rc} {out.strip()[-70:]}")
 
 sh("grep -i 'toolbox' /var/log/macbox.log | tail -40")
 shot("99-final")

@@ -828,6 +828,11 @@ static void File1(Boolean save)
 	Point where;
 	where.h = where.v = -1;
 	SetStartFolder();
+	{
+		char line[60];
+		sprintf(line, "request %lu: standard file", gR.id);
+		Log(line);
+	}
 	memset(&reply, 0, sizeof reply);
 	InitCursor();
 	if (save) {

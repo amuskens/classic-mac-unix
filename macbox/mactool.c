@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -317,6 +318,10 @@ static void add_common(Buf *b, Common *c, const char *d1, const char *d2)
 		if (strlen(c->buttons[k]) > 63) die(X_USAGE, "button title too long: %s", c->buttons[k]);
 		fstr(b, RTB_F_BUTTON, c->buttons[k]);
 	}
+	/* Mac convention: Esc / Command-period mean the button called Cancel */
+	if (!c->cancel)
+		for (k = 0; k < c->nbuttons; k++)
+			if (!strcasecmp(c->buttons[k], "Cancel")) c->cancel = c->buttons[k];
 	fu16(b, RTB_F_DEFAULT, c->def ? (unsigned)button_index(c, c->def) : 0);
 	if (c->cancel) fu16(b, RTB_F_CANCELIDX, (unsigned)button_index(c, c->cancel));
 	if (c->timeout) fu32(b, RTB_F_TIMEOUT, (uint32_t)c->timeout);
