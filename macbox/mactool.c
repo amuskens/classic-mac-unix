@@ -410,7 +410,8 @@ static int cmd_ask(int argc, char **argv)
 		c.print = 0;
 		r = transact(&b, wait_secs(&c));
 		code = clicked(&c, &r);
-		if (p) fprintf(stderr, "%s\n", c.buttons[code]);
+		if (p && r.status == RTB_OK && code >= 0 && code < c.nbuttons)
+			fprintf(stderr, "%s\n", c.buttons[code]);
 	}
 	while (next_field(&r, &pos, &tag, &d, &n))
 		if (tag == RTB_F_VALUE) { print_value(d, n); break; }
@@ -454,6 +455,10 @@ static int cmd_dialog(int argc, char **argv)
 			char *label = strchr(spec, '='), *def;
 			if (!label || label == spec) die(X_USAGE, "expected NAME=LABEL: %s", argv[i]);
 			*label++ = 0;
+			/* NAME becomes a shell variable with --shell (eval): only [A-Za-z_][A-Za-z0-9_]* */
+			if (!((spec[0] >= 'A' && spec[0] <= 'Z') || (spec[0] >= 'a' && spec[0] <= 'z') || spec[0] == '_') ||
+			    spec[strspn(spec, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")] != 0)
+				die(X_USAGE, "NAME must be a shell variable name: %s", argv[i]);
 			def = strchr(label, '=');
 			if (def) *def++ = 0;
 			if (strlen(label) > 255 || (def && strlen(def) > 255)) die(X_USAGE, "label or value too long: %s", argv[i]);
@@ -480,7 +485,8 @@ static int cmd_dialog(int argc, char **argv)
 		c.print = 0;
 		r = transact(&b, wait_secs(&c));
 		code = clicked(&c, &r);
-		if (p) fprintf(stderr, "%s\n", c.buttons[code]);
+		if (p && r.status == RTB_OK && code >= 0 && code < c.nbuttons)
+			fprintf(stderr, "%s\n", c.buttons[code]);
 	}
 	while (next_field(&r, &pos, &tag, &d, &n) && k < nitems) {
 		if (tag != RTB_F_VALUE) continue;

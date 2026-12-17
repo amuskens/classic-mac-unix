@@ -59,6 +59,12 @@ static gid_t user_gid;
 const char *MacboxUserName(void) { return have_user ? user_name.c_str() : NULL; }
 const char *MacboxUserHome(void) { return have_user ? user_home.c_str() : NULL; }
 
+void MacboxTargetIds(uid_t *uid, gid_t *gid)
+{
+	*uid = have_user ? user_uid : geteuid();
+	*gid = have_user ? user_gid : getegid();
+}
+
 static void die(const char *fmt, const char *arg = "")
 {
 	fprintf(stderr, "macbox: ");

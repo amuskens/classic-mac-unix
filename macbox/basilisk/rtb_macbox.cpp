@@ -47,12 +47,14 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <deque>
+#include <new>
 #include <vector>
 #include <string>
 
 #include "cpu_emulation.h"
 #include "main.h"
 #include "macos_util.h"
+#include "user_macbox.h"
 #include "prefs.h"
 #include "clip.h"
 #include "emul_op.h"
@@ -746,13 +748,18 @@ static bool client_input_locked(int slot)
 	return true;
 }
 
+// The user this macbox runs as after the privilege drop (docs/accounts.md);
+// set in open_socket, which runs while macbox may still be root
+static uid_t owner_uid;
+static gid_t owner_gid;
+
 static bool peer_allowed(int fd)
 {
 	struct ucred cred;
 	socklen_t len = sizeof cred;
 	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 || len != sizeof cred)
 		return false;
-	return cred.uid == geteuid() || cred.uid == 0;
+	return cred.uid == owner_uid || cred.uid == 0;
 }
 
 static void *server_func(void *arg)
@@ -767,7 +774,11 @@ static void *server_func(void *arg)
 		for (int i = 0; i < MAX_CLIENTS; i++) {
 			if (clients[i].fd < 0) continue;
 			pfd[n].fd = clients[i].fd;
-			pfd[n].events = (clients[i].close_after_send ? 0 : POLLIN) | (clients[i].out.empty() ? 0 : POLLOUT);
+			// mactool is strictly request/response: while replies are
+			// unsent, read nothing more from it (a client that pipelines
+			// requests without reading cannot grow macbox's heap)
+			pfd[n].events = (clients[i].close_after_send || !clients[i].out.empty() ? 0 : POLLIN) |
+			                (clients[i].out.empty() ? 0 : POLLOUT);
 			slot_of[n++] = i;
 		}
 		pthread_mutex_unlock(&rtb_lock);
@@ -812,7 +823,14 @@ static void *server_func(void *arg)
 				Client &c = clients[s];
 				if (c.fd != pfd[k].fd) continue;
 				if (pfd[k].revents & POLLIN) {
-					if (!client_input_locked(s)) { drop_client_locked(s); continue; }
+					bool ok;
+					try {
+						ok = client_input_locked(s);
+					} catch (const std::bad_alloc &) {
+						fprintf(stderr, "macbox: toolbox: out of memory; dropping a client\n");
+						ok = false;
+					}
+					if (!ok) { drop_client_locked(s); continue; }
 				} else if (pfd[k].revents & (POLLHUP | POLLERR | POLLNVAL)) {
 					drop_client_locked(s);
 					continue;
@@ -864,23 +882,32 @@ static void *server_func(void *arg)
  *  Socket setup
  */
 
-// A directory only this user can enter
+// A directory only the box's user can enter. ClipInit runs while macbox is
+// still root (before MacboxDropPrivileges), so a directory root creates here
+// is handed to that user; one that belongs to anybody else is refused.
 static bool private_dir(const string &d, bool create)
 {
 	if (create)
 		mkdir(d.c_str(), 0700);
 	struct stat st;
-	if (lstat(d.c_str(), &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
-		fprintf(stderr, "macbox: toolbox: %s is not a directory owned by uid %d\n", d.c_str(), (int)geteuid());
+	if (lstat(d.c_str(), &st) < 0 || !S_ISDIR(st.st_mode)) {
+		fprintf(stderr, "macbox: toolbox: %s is not a directory\n", d.c_str());
 		return false;
 	}
-	if ((st.st_mode & 077) && chmod(d.c_str(), 0700) < 0)
+	if (st.st_uid != owner_uid) {
+		if (!(st.st_uid == 0 && geteuid() == 0 && lchown(d.c_str(), owner_uid, owner_gid) == 0)) {
+			fprintf(stderr, "macbox: toolbox: %s is not a directory owned by uid %d\n", d.c_str(), (int)owner_uid);
+			return false;
+		}
+	}
+	if ((st.st_mode & 07777) != 0700 && chmod(d.c_str(), 0700) < 0)
 		return false;
 	return true;
 }
 
 static bool open_socket(void)
 {
+	MacboxTargetIds(&owner_uid, &owner_gid);
 	const char *env = getenv("MACBOX_TOOLBOX");
 	if (env && strcmp(env, "off") == 0)
 		return false;
@@ -890,7 +917,7 @@ static bool open_socket(void)
 		char d[64];
 		mkdir("/run", 0755);
 		mkdir("/run/macbox", 0755);
-		snprintf(d, sizeof d, "/run/macbox/%d", (int)geteuid());
+		snprintf(d, sizeof d, "/run/macbox/%d", (int)owner_uid);
 		if (!private_dir(d, true))
 			return false;
 		sock_path = string(d) + "/toolbox";
@@ -915,7 +942,16 @@ static bool open_socket(void)
 		}
 		close(probe);
 	}
-	unlink(sock_path.c_str());
+	// A stale socket from an earlier run is removed; anything else at that
+	// path (MACBOX_TOOLBOX naming a file) is left alone
+	struct stat st;
+	if (lstat(sock_path.c_str(), &st) == 0) {
+		if (!S_ISSOCK(st.st_mode)) {
+			fprintf(stderr, "macbox: toolbox: %s exists and is not a socket; Remote Toolbox off\n", sock_path.c_str());
+			return false;
+		}
+		unlink(sock_path.c_str());
+	}
 
 	listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (listen_fd < 0)
@@ -923,6 +959,10 @@ static bool open_socket(void)
 	mode_t old = umask(077);
 	int r = bind(listen_fd, (struct sockaddr *)&sa, sizeof sa);
 	umask(old);
+	// bound as root: the socket file must belong to the box's user, who
+	// connects to it (and unlinks it at exit, after the drop)
+	if (r == 0 && geteuid() == 0 && owner_uid != 0 && lchown(sock_path.c_str(), owner_uid, owner_gid) < 0)
+		r = -1;
 	if (r < 0 || chmod(sock_path.c_str(), 0600) < 0 || listen(listen_fd, 4) < 0) {
 		fprintf(stderr, "macbox: toolbox: cannot listen on %s: %s\n", sock_path.c_str(), strerror(errno));
 		close(listen_fd);

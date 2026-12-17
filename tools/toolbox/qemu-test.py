@@ -243,11 +243,18 @@ def want(name):
     return not a.only or name in a.only.split(",")
 
 # ------------------------------------------------------------------ boot
-if not read_until(rb"# ", a.boot_timeout):
+# Since the accounts work the serial console logs in as the user "mac"
+# ("mac@aux68:~$ "); with "rootshell" in --append it is a root shell ("# ").
+# The tools run as whoever that shell is; the default run is the user's.
+if not read_until(rb"(\$|#) ", a.boot_timeout):
     raise SystemExit("no shell prompt")
 note("shell prompt")
 mon = Monitor(mon_path)
 sh("export PS1='# '; stty cols 1000")
+rc, out = sh("id -u; id")
+uid = out.strip().splitlines()[0].strip() if out.strip() else "?"
+note(f"serial shell: {out.strip().splitlines()[-1] if out.strip() else '?'}")
+results.append(("tools run as uid " + uid, True, out.strip().splitlines()[-1] if out.strip() else ""))
 end = time.time() + a.boot_timeout
 while time.time() < end:
     rc, out = sh("grep -c 'Mac agent running' /var/log/macbox.log", 60)
@@ -379,18 +386,37 @@ if want("clip"):
     record("macpaste Mac-typed text (ö, ’)", "ö Mac’s".encode().hex() in out.replace("\n", ""), "")
 
 if want("perm"):
-    sh("adduser -D -H -s /bin/sh tester 2>/dev/null; id tester")
-    rc, out = sh("MACBOX_TOOLBOX=/run/macbox/0/toolbox chpst -u tester mactool ping")
-    record("other user, private socket dir -> exit 77", rc == 77, f"rc={rc} {out.strip()[-80:]}")
-    # open the file permissions up: SO_PEERCRED must still refuse
-    sh("chmod 755 /run/macbox/0; chmod 666 /run/macbox/0/toolbox")
-    rc, out = sh("MACBOX_TOOLBOX=/run/macbox/0/toolbox chpst -u tester mactool ping")
-    rc2, log2 = sh("grep -c 'refused a connection from another user' /var/log/macbox.log")
-    sh("chmod 700 /run/macbox/0; chmod 600 /run/macbox/0/toolbox")
-    record("other user, open socket -> SO_PEERCRED refuses (exit 69)", rc == 69 and log2.strip().endswith(("1", "2", "3")),
-           f"rc={rc} refused-lines={log2.strip()[-3:]}")
+    # The box's socket belongs to the user macbox runs as (it is created
+    # while macbox is still root and handed over; docs/remote-toolbox.md)
+    rc, out = sh("pidof macbox >/dev/null && awk '/^Uid:/ {print $2}' /proc/$(pidof macbox | cut -d' ' -f1)/status")
+    box_uid = out.strip().splitlines()[-1].strip() if out.strip() else "?"
+    rc, out = sh(f"stat -c '%u:%g %a %F' /run/macbox/{box_uid} /run/macbox/{box_uid}/toolbox")
+    lines = out.strip().splitlines()
+    record(f"socket dir and socket belong to the box's user ({box_uid}), 0700/0600",
+           len(lines) == 2 and lines[0].startswith(f"{box_uid}:") and " 700 " in lines[0]
+           and lines[1].startswith(f"{box_uid}:") and " 600 " in lines[1] and "socket" in lines[1], " | ".join(lines))
+    if uid != "0":
+        rc, out = sh("MACBOX_TOOLBOX=/run/macbox/0/toolbox mactool ping")
+        record("root's socket path (none, or not ours) -> exit 69/77", rc in (69, 77), f"rc={rc} {out.strip()[-70:]}")
+    else:
+        # root shell ("rootshell"): another user against the box's socket
+        d = f"/run/macbox/{box_uid}"
+        sh("adduser -D -H -s /bin/sh tester 2>/dev/null; id tester")
+        rc, out = sh(f"MACBOX_TOOLBOX={d}/toolbox chpst -u tester mactool ping")
+        record("other user, private socket dir -> exit 77", rc == 77, f"rc={rc} {out.strip()[-80:]}")
+        # open the file permissions up: SO_PEERCRED must still refuse
+        sh(f"chmod 755 {d}; chmod 666 {d}/toolbox")
+        rc, out = sh(f"MACBOX_TOOLBOX={d}/toolbox chpst -u tester mactool ping")
+        rc2, log2 = sh("grep -c 'refused a connection from another user' /var/log/macbox.log")
+        sh(f"chmod 700 {d}; chmod 600 {d}/toolbox")
+        record("other user, open socket -> SO_PEERCRED refuses (exit 69)", rc == 69 and log2.strip().endswith(("1", "2", "3")),
+               f"rc={rc} refused-lines={log2.strip()[-3:]}")
+        rc, out = sh(f"chpst -u $(awk -F: '$3 == {box_uid} {{print $1; exit}}' /etc/passwd) mactool ping")
+        record("the box's user through its own socket -> exit 0", rc == 0, f"rc={rc} {out.strip()[-70:]}")
     rc, out = sh("MACBOX_TOOLBOX=/tmp/nothing-here macalert hi")
     record("no macbox -> exit 69", rc == 69, f"rc={rc} {out.strip()[-70:]}")
+    rc, out = sh("macask -p -t 3 'Timeout with -p?'")
+    record("macask -p with a timeout -> exit 124, no crash", rc == 124, f"rc={rc} {out.strip()[-70:]}")
 
 sh("grep -i 'toolbox' /var/log/macbox.log | tail -40")
 shot("99-final")

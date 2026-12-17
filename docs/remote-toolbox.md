@@ -171,12 +171,20 @@ output buffer; a pipe wakes the server thread to send it.
 ## Security model
 
 * **Who can talk to a box.** The socket is `/run/macbox/<uid>/toolbox`,
-  mode 0600, in a directory that macbox creates (or checks) as mode 0700 and
-  owned by its own uid; anything else and the feature stays off. Each
-  connection is checked with `SO_PEERCRED`: only macbox's own uid and root
+  where `<uid>` is the user the box runs as (`--user`, docs/accounts.md).
+  macbox sets it up in `ClipInit`, while it is still root, before
+  `MacboxDropPrivileges`: it creates the directory 0700, and if root made it
+  (or a root-owned one is left over) hands it to that user with `lchown`;
+  the socket is bound, `lchown`ed to the user and set to 0600. A directory
+  owned by anybody else, or a path that exists and is not a socket, turns
+  the feature off; nothing is unlinked that is not a socket. Each
+  connection is checked with `SO_PEERCRED`: only the box's user and root
   are served, everyone else is disconnected and logged. macbox does not take
   over a socket that another live macbox answers on (checked with a
-  `connect` before `unlink`).
+  `connect` before `unlink`). While a client has replies it has not read,
+  macbox reads nothing more from it, so a client cannot grow macbox's heap
+  by pipelining requests; an allocation failure drops that client, not the
+  Mac.
 * **What the Mac side can do.** Nothing it was not asked. The agent can
   only answer requests Linux made, with a button index, values and path
   components. It cannot start Linux programs, read or write Linux files, or
@@ -277,8 +285,17 @@ System 7.5.3, host load around 40-60) with `tools/toolbox/qemu-test.py`:
 | typed ö and ’ in Note Pad, Select All, Copy, `macpaste` -> the UTF-8 of both texts | pass (12) |
 | `perm`: user `tester` -> `/run/macbox/0/toolbox` in its 0700 directory -> exit 77; directory 0755 and socket 0666 -> `SO_PEERCRED` disconnects it (exit 69, one "refused a connection from another user" line in the log); no socket -> exit 69 | pass |
 
-Runs (screenshots, `serial.log` and `results.txt` under `out/<run>/`,
-not committed):
+Round 3 (accounts merged: macbox runs as `mac`, uid 501): the socket used
+to be created as root in `/run/macbox/0`, so after the privilege drop the
+user's tools found no socket and exited 69, and only root could use them.
+Now the `perm` test checks, as the logged-in user, that
+`/run/macbox/501` is `501:20 700` and the socket `501:20 600`, that root's
+path is refused, and that `macask -p -t 3` exits 124 (it used to read past
+the button array). With `--append rootshell` it also runs the other-user
+checks against `/run/macbox/501`. Results: docs/integration-round3.md.
+
+Runs before round 3 (screenshots, `serial.log` and `results.txt` under
+`out/<run>/`, not committed):
 
 * `rtb-qemu3`: this branch (main + Linux Terminal + this stream), main's
   kernel. All the checks above except `perm` pass.
