@@ -146,13 +146,21 @@ The filter (`build_filter`) is installed after the drop to the user with
 `NO_NEW_PRIVS` since step 1):
 
 1. `arch != AUDIT_ARCH_M68K`: kill.
-2. instruction pointer below the end of Mac ROM, i.e. the system call was
-   made by an instruction in Mac RAM/ROM: refused. With the kernel
-   personality such a `TRAP #0` never becomes a system call; this covers
-   the SIGILL path (`nomacpers`).
+2. only without the kernel's TRAP redirection (`nomacpers`, or a kernel
+   without the personality): instruction pointer below the end of Mac ROM,
+   i.e. the system call was made by an instruction in Mac RAM/ROM: refused.
+   With the redirection such a `TRAP #0` never reaches the system-call
+   entry, so the check is left out. It matters for speed: the kernel keeps
+   a per-system-call "always allowed" bitmap (`SECCOMP_ARCH_NATIVE` is
+   defined for m68k) by emulating the filter for each number, and a filter
+   that loads the instruction pointer before dispatching on the number is
+   never cacheable. With the check in front, every system call ran the BPF
+   interpreter (no BPF JIT on m68k); measured cost in section 5.
 3. a binary search over the sorted allowlist (~150 numbers: 8-9
-   comparisons, not 150; the BPF interpreter runs on every system call and
-   m68k has no BPF JIT), leaves jump to per-call blocks.
+   comparisons, not 150), leaves jump to per-call blocks. Plain entries
+   end in `ALLOW` without looking at arguments, so the kernel's cache
+   allows them without running the filter at all; only the calls with
+   argument checks (below) and refused calls run it.
 4. argument checks:
    - `socket`: `AF_INET` only (slirp)
    - `clone`: `CLONE_THREAD` set (threads, no processes); `clone3` returns
@@ -164,8 +172,14 @@ The filter (`build_filter`) is installed after the drop to the user with
      `EVIOCGRAB`, pty window size/signal, `FIONREAD`/`FIONBIO`/`TCGETS`,
      block size and eject, CD-ROM status): no `TIOCSTI`, no SCSI/block
      passthrough, nothing else on the disk or the console
-   - `socketcall` (if glibc ever uses it): socket-level calls only, no
-     `listen`/`accept`
+   - `socketcall`: glibc 2.41 on m68k still sends `socket()`, `send()` and
+     `recv()` through it (the first NetTest runs had every frame refused:
+     `SYS_SEND`, then `SYS_SOCKET`). Allowed: calls on existing sockets
+     (bind, connect, send/recv and friends, socket options, socketpair).
+     Refused: `SYS_SOCKET` (the family is in memory, where a filter cannot
+     look; macbox defines its own `socket()`, overriding glibc's weak
+     alias, that makes the direct `socket` system call, which the filter
+     checks), `listen`, `accept`
 5. anything else: `SECCOMP_RET_TRAP`. macbox's `SIGSYS` handler (on the
    signal stack) logs `seccomp refused system call N (pc ...)` (the first 64,
    then powers of two) and returns `-ENOSYS`, so an unforeseen but harmless
@@ -186,7 +200,13 @@ desktop, networking (NetTest), the Linux Terminal and idle time. Results
 in section 5.
 
 The extra processes get small filters too: `macbox-ns` and `macbox-init`
-may only wait, signal and exit (`minimal_filter`).
+may only wait, signal, exit, manage memory and read the thread pointer
+(`minimal_filter`; `procfilter` in the `sandbox` pref turns it off). On
+m68k glibc reads the thread pointer with the `get_thread_area` system call
+(every `errno` access): the first version of this filter lacked it, and the
+SIGSYS handler itself then trapped again with SIGSYS blocked, which the
+kernel turns into a kill ("Bad system call" before the Mac started).
+`MACBOX_SANDBOX_DEBUG=1` logs each start-up step of the three processes.
 
 ### 2.4 (d) Namespaces
 
@@ -207,10 +227,13 @@ PID 1 mounts, in the box's private mount namespace (`/` made `rprivate`):
 `/proc` (only the box's processes are visible), a `tmpfs` `/tmp`
 (`size=16m` by default, `tmp=`), and a new `devpts` instance on `/dev/pts`
 with `/dev/ptmx` bound to it, so another Mac of the same user cannot open
-this Mac's pseudo-terminal slaves. Hostname: the instance name. `ps` and
-`pidof` outside the box show the extra processes under their own names
-(`macbox-ns`, `macbox-init`, `macbox-pty`), so `pidof macbox` is still the
-Mac itself.
+this Mac's pseudo-terminal slaves. Hostname: the instance name. `ps`
+outside the box shows the extra processes under their own names
+(`macbox-ns`, `macbox-init`, `macbox-pty`), but busybox `pidof macbox` lists
+them too (it also matches `/proc/PID/exe`, the same binary). Use
+`macbox-pid` (new, `/usr/bin`): the processes named `macbox`, one per
+running Mac. The `mb*` tools, `/etc/init.d/shutdown` and the QEMU tests
+use it now; shutdown sends SIGTERM to every Mac and waits for all of them.
 
 **No network namespace.** slirp lives inside macbox and makes ordinary
 host sockets; a fresh network namespace has only a loopback device, so the
@@ -335,12 +358,168 @@ the desktop's socket path instead of `/dev/fb0`).
 `UTS_NS`, `IPC_NS`, `PID_NS`, `CGROUPS`, `CGROUP_PIDS`; explicitly off:
 `NET_NS`, `USER_NS`, `TIME_NS`. No kernel patch.
 
-RESULTS_KERNEL
+Built with `scripts/build.sh` (no kconfig warnings), compared with the
+same tree without the block:
+
+| | text | data | bss | total | vmlinux.gz |
+|---|---|---|---|---|---|
+| before | 2 703 740 | 463 636 | 83 492 | 3 250 868 | 1 682 327 |
+| with the sandbox options | 2 797 450 | 489 904 | 88 772 | 3 376 126 | 1 736 876 |
+| difference | +93 710 | +26 268 | +5 280 | **+125 258 (+3.9 %)** | **+54 549** |
+
+Where it goes (object sizes, `size` text+data+bss): `security/` 56 KB
+(of it Landlock 12 KB, the rest the LSM framework, hooks and
+`SECURITY_PATH`/`NETWORK`), `kernel/cgroup/` 53 KB (cgroup v2 core; the pids
+controller itself 3 KB), `kernel/seccomp.o` 7.5 KB, namespaces
+(nsproxy, pid, uts, ipc) 6.4 KB. On a 10 MB LC II that is 0.12 MB more
+resident kernel; the cgroup core is the biggest single item and is only
+there for `pids.max`. Without `CGROUPS` the per-box process limit would
+fall back to `RLIMIT_NPROC` (per user, not per Mac).
+
+Run-time cost of the hooks when nothing is sandboxed: Landlock and seccomp
+check a per-task pointer (`NULL` for every process outside a box);
+`DEFAULT_MMAP_MIN_ADDR` stays 4096 and `LEGACY_TIOCSTI` stays off.
 
 ## 5. Test results
 
-RESULTS_TESTS
+All in QEMU (q800, 6.18.68 with this fragment), the userland of this
+branch. Logs and screenshots are in the `out/` folders named.
+
+**Sandbox test** `tools/sandbox/run-test.sh out/sbx8` (384 MB guest, disk
+A = a copy of the 7.5.3 disk with Linux Terminal and EscapeTest as a
+Startup Item on `/dev/sda`, disk B = the plain 7.5.3 disk on `/dev/sdb`):
+**52/52 PASS** (`out/sbx8/report.txt`, serial log, screenshots
+`01-macA-finder.png` with EscapeTest's window, `02-macB-finder.png` (Mac B's
+offscreen screen), `03-terminal-probes.png`, `04-macA-after-B-crash.png`).
+The same 52/52 in `out/sbx7` (M1 host).
+
+- Mac A, console, every layer on, reaches the Finder; `/proc/88/status`:
+  uid/gid 501/20, `CapEff 0`, `CapBnd 0`, `NoNewPrivs 1`, `Seccomp 2`,
+  own mnt/pid/ipc/uts namespaces, cgroup `/macbox-main`, `RLIMIT_AS`
+  64 528 384, `RLIMIT_NOFILE` 256, core 0.
+- Mac B (`macbox-run second`, own disk `/dev/sdb` plus an 800 KB HFS
+  image, no screen) reaches its Finder 30-33 s after starting, alongside
+  Mac A; `/proc/PID/fd` shows A has only `/dev/sda`, B only `/dev/sdb` and
+  its image. Both Macs' idle CPU is measured while both run.
+- The probes (`sbprobe`, `macbox/sbprobe.c`) as user `mac` **outside** any
+  sandbox (`su mac` on the root console) and **inside** Mac A's Linux
+  Terminal (typed on the Mac keyboard through the QEMU monitor):
+
+| probe | outside (user mac) | inside Mac A's terminal |
+|---|---|---|
+| read `/etc/shadow` | blocked (DAC) | blocked |
+| write `/etc/sbprobe` | blocked (DAC) | blocked |
+| write Mac B's share | **allowed** | blocked (Landlock, EACCES) |
+| read Mac B's `data.dsk` | **allowed** | blocked (Landlock) |
+| write Mac B's XPRAM | **allowed** | blocked (Landlock) |
+| read `/dev/sdb`, `/dev/sda` | blocked (DAC) | blocked |
+| `kill(0)` Mac B's macbox | **allowed** | blocked (ESRCH: not in this PID namespace) |
+| `ptrace` Mac B's macbox | blocked (not dumpable) | blocked |
+| `kill`/`ptrace` this Mac's macbox (PID 2), its init (PID 1) | blocked | blocked (EPERM: Landlock scope, denylist) |
+| `TIOCSTI` on the tty, tty1 | blocked (kernel) | blocked |
+| raw socket | blocked (no CAP_NET_RAW) | blocked |
+| TCP `bind(8080)` | **allowed** | blocked (Landlock, EACCES) |
+| `prctl(PR_M68K_MACOS, ENABLE)` | **allowed** | blocked (filter, EPERM) |
+| allocate 96 MB | **allowed** (96 of 96) | blocked at 63 MB (`shellas` 64 MB) |
+| fork 400 processes | **allowed** (400) | blocked at 117 (`pids.max` 128 for the box) |
+| `ps` | 35 processes | 5: `macbox-init`, `macbox`, `macbox-pty`, `sh`, `sbprobe` |
+| write in the share, run `/bin/busybox` | allowed | allowed (the terminal's purpose) |
+
+- **Mac code** (EscapeTest, a 68k Startup Item): its own `TRAP #0` in Mac
+  RAM goes to the Mac's vector 32 (the kernel personality), no system
+  call. Through a `trap #0; rts` gadget written into the last screen row
+  (outside Mac RAM, so a real system call from macbox's point of view):
+  `getpid` 2, `getuid32` 501 work; `open` of `/etc/passwd`, `/etc/shadow`,
+  `/bin/busybox`, `/dev/sdb` EACCES (Landlock: macbox cannot even read
+  `/etc/passwd`, which DAC allows), Mac B's image and share ENOENT (the
+  folder `/var/lib/macbox/second` exists but Landlock refuses to look
+  into it, so the path lookup fails), `/dev/mem` ENOENT; `execve`, `fork`, `clone` of a
+  process, `ptrace`, `socket(AF_PACKET)`, `socket(AF_UNIX)`,
+  `socketcall(SYS_SOCKET, AF_UNIX)`, `ioctl(TIOCSTI)`, `setuid32(0)`,
+  `prctl(PR_M68K_MACOS, ENABLE)`, `mount`, `unshare` ENOSYS (seccomp, each
+  logged as `seccomp refused system call N`); `kill(1, SIGKILL)` EPERM;
+  TCP `bind(8080)` EACCES (Landlock); `mmap(256 MB)` ENOMEM (RLIMIT_AS);
+  `socket(AF_INET)` works (slirp's kind); a file in its own share works.
+  `kill(-1, 0)` returns 0: the kernel reports success for "every process"
+  even when each one refused with EPERM; inside the PID namespace the only
+  candidates are the box's own processes, and Landlock's signal scope
+  refuses those outside macbox's domain. No `~/pwned`.
+- **Crash isolation:** `kill -SEGV` Mac B's macbox: its four processes
+  (`macbox-ns`, `macbox-init`, `macbox`, `macbox-pty`) are gone, its cgroup
+  is empty, `macbox-run --list` says stopped; Mac A's four are untouched and
+  its Linux Terminal still answers (`alive-after-crash main`); Mac B starts
+  again with `macbox-run second`.
+- The instance lock: a second `macbox` with `instance main` while the
+  console Mac runs refuses to start (`/run/macbox/main.lock`).
+
+**Networking** `tools/nettest/run.sh out/net-sb3` with every layer on:
+**PASS** (`out/net-sb3/result.txt`): DHCP 10.0.2.15, DNS
+`example.com`, HTTP 200, ICMP 10/10, download 265 064 bytes at 235 KB/s,
+upload 262 144 bytes at 74 KB/s, no seccomp refusals. The first runs
+failed (`out/net-sb1`, `out/net-sb2`): glibc's `send()` and then
+`socket()` go through `socketcall`, which the filter refused (2.3).
+
+**Linux Terminal** `tools/terminal/qemu-test.py --out out/term-sb3` with
+every layer on: TERM_RESULT (`out/term-sb3`). Two fixes came from the
+first run (`out/term-sb1`, 13/15): the helper ignored the hang-up of a
+session whose shell had already exited, so Command-W left a background
+`sleep` running (now the helper remembers its sessions until they are
+empty); the test counted shells as children of macbox (now of macbox or
+`macbox-pty`). The test writes its files to `/home/mac` instead of `/tmp`
+(the box's `/tmp` is private).
+
+**Overhead** `tools/sandbox/run-test.sh --measure OUT --icount 6
+[--append MACBOX_SANDBOX=...]`: 128 MB guest, `-icount shift=6` (guest
+time = instructions, so host load does not change it), boot to a Startup
+Item (UnixTest) writing to the share = guest uptime at that moment; then
+macbox's utime+stime over 60 s at the Finder (100 ticks = 1 s of CPU).
+
+| layers | boot to the Startup Item (s) | idle ticks / 60 s |
+|---|---|---|
+| off (4 runs) | 33.40, 33.48, 33.59, 33.45 | 31, 32, 54, 45 (0.5-0.9 %) |
+| all, final filter (2 runs) | 37.37, 37.45 (**+3.9 s, +12 %**) | 170, 189 (**2.8-3.2 %**) |
+| seccomp only, final filter | 37.23 | 130 |
+| all but seccomp | 33.50 | 44 |
+| Landlock only | 33.39 | 75 |
+| namespaces + pids only | 33.62 | 57 |
+| all, first filter (IP check in front, 2 runs) | 41.34, 40.02 | 367, 369 |
+| seccomp only, first filter | 40.97 | 564 |
+
+Logs: `out/meas-*.log`, `out/measure.log`, `out/measure2.log`. Landlock,
+namespaces, cgroup and limits cost nothing measurable (within the
+run-to-run spread of "off"). seccomp is the cost: with a filter attached,
+every system call takes m68k's slow entry (`do_trace_entry`: switch stack,
+`syscall_trace_enter`, the cache lookup, and the exit work), and macbox
+makes many: on m68k glibc reads the thread pointer with a system call
+(`get_thread_area`, every `errno` and TLS access). The first filter also
+ran the BPF interpreter on every call (the IP check made nothing
+cacheable): 7.5 s more boot and 6 % idle CPU. With the cache it is 3.9 s
+and about 2.3 % of an emulated 68040. On an LC II (68030, 16 MHz) that is
+the price of the seccomp layer; `sandbox all -seccomp` keeps the rest.
 
 ## 6. Not done / open
 
-RESULTS_OPEN
+- **Native desktop (Macs as windows):** not merged here; a second Mac has
+  no screen of its own on the console (offscreen buffer, screenshots on
+  request) and no input. Section 3.
+- **The Mac can reach Linux's loopback services** and anything the user
+  can reach (no network namespace, 2.4). There is no egress filter.
+- **No memory cgroup, no CPU weight, no disk quota** (2.5): a box is bounded
+  by address-space limits and pids.max; it can still fill the file system
+  its share is on.
+- **The seccomp cost** (section 5) is the one layer with a price; a
+  `get_thread_area`-free thread pointer on m68k (a kernel helper page, as
+  ARM has) would remove most of it, for every program, sandboxed or not.
+- **m68k `syscall_get_arguments()` bug** (known-issues.md): worked around
+  at run time; worth an upstream patch.
+- **Shells see `/etc` and `/proc` read-only**, can run any system program,
+  and can connect anywhere the user can: the terminal is an escape hatch
+  by design. `ls /` fails in it (no rule on `/`).
+- **The File Manager copy of EscapeTest's report** fails (`HCreate`
+  returns -43 through Retro68's glue, the same glue problem UnixTest works
+  around with parameter blocks); the report is written through the gadget
+  to `~/escape-report.txt` instead, which is what the test reads.
+- **Not tested on hardware** (LC II, IIcx, Quadra 610): QEMU only.
+- **`macbox-run` Macs and shutdown:** `/etc/init.d/shutdown` stops every
+  Mac (SIGTERM, then 5 s, then SIGKILL); a headless Mac cannot be shut
+  down from Mac OS's Special menu by a user (no input), only stopped.

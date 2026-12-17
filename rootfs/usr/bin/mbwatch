@@ -4,7 +4,7 @@
 # If Ticks stops advancing for two intervals, take three SIGUSR2 samples and
 # print the log tail (stall diagnosis).
 end=${1:-600}; iv=${2:-10}
-pid=$(pidof macbox) || { echo "mbwatch: macbox not running"; exit 1; }
+pid=$(macbox-pid) || { echo "mbwatch: macbox not running"; exit 1; }
 rd() { dd if=/proc/$pid/mem bs=$1 skip=$2 count=$3 2>/dev/null | hexdump -v -e '16/1 "%02x"'; }
 last=; same=0; t=0
 while [ $t -lt $end ] && [ -d /proc/$pid ]; do

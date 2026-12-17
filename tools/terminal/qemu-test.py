@@ -151,7 +151,7 @@ def wait_for(pred, timeout, every=5):
 
 def idle_ticks():
     """CPU ticks (1/100 s) macbox used in 30 s, or None."""
-    out = sh('P=$(pidof macbox); a=$(awk "{print \\$14+\\$15}" /proc/$P/stat); sleep 30; '
+    out = sh('P=$(macbox-pid); a=$(awk "{print \\$14+\\$15}" /proc/$P/stat); sleep 30; '
              'b=$(awk "{print \\$14+\\$15}" /proc/$P/stat); echo $((b-a))', 90)
     try: return int(out.strip().splitlines()[-1])
     except Exception: return None
@@ -265,7 +265,9 @@ try:
 
     # ------------------------------------------------------------ close + reap
     shell_line("sleep 1000 &", 3)
-    CHILDREN = "ps -o ppid,pid,comm | awk -v m=$(pidof macbox) '$1 == m' | wc -l"
+    # shells are children of macbox, or of its helper macbox-pty when sandboxed
+    CHILDREN = ("ps -o ppid,pid,comm | awk -v m=\" $(macbox-pid) $(pidof macbox-pty) \" "
+                "'index(m, \" \" $1 \" \") && $3 != \"macbox-pty\"' | wc -l")
     before = sh(f"pidof sleep; {CHILDREN}")
     monitor("sendkey meta_l-w"); time.sleep(10)
     after = sh(f"pidof sleep || echo nosleep; {CHILDREN}; ps -o stat | grep -c Z")

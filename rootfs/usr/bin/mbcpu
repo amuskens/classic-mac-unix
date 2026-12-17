@@ -4,7 +4,7 @@
 # clock ticks (USER_HZ = 100). Used for the old-vs-new trap path numbers in
 # docs/kernel-personality.md.
 iv=${1:-5}; n=${2:-1000000}
-pid=$(pidof macbox) || { echo "mbcpu: macbox not running"; exit 1; }
+pid=$(macbox-pid) || { echo "mbcpu: macbox not running"; exit 1; }
 snap() { set -- $(cat /proc/$pid/stat 2>/dev/null); u=${14:-0}; s=${15:-0}; read t _ < /proc/uptime; }
 snap; u0=$u; s0=$s; t0=$t
 while [ "$n" -gt 0 ] && [ -d /proc/$pid ]; do

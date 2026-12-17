@@ -4,7 +4,7 @@
 # macbox's user/sys CPU time over the measured rounds. SIGUSR2 sampler
 # snapshots at the start and end of the rounds give the trap rates.
 to=${1:-900}
-pid=$(pidof macbox) || { echo "mbload: macbox not running"; exit 1; }
+pid=$(macbox-pid) || { echo "mbload: macbox not running"; exit 1; }
 box() { dd if=/proc/$pid/mem bs=8 skip=335 count=2 2>/dev/null | hexdump -v -e '16/1 "%02x"'; }
 cpu() { set -- $(cat /proc/$pid/stat); U=${14}; S=${15}; ST=${22}; read T _ < /proc/uptime; }
 # Each poll forks dd + hexdump; at low guest MIPS (qemu -icount) that is not

@@ -270,5 +270,13 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
   share is on. `/tmp` in a box is its own size-limited tmpfs.
 - **Active FTP from the Mac fails**: Landlock refuses TCP bind, which slirp
   needs for the data connection. Passive FTP works.
+- **`pidof macbox` lists four processes per Mac** with the sandbox on
+  (`macbox-ns`, `macbox-init`, `macbox`, `macbox-pty`: busybox also
+  matches the executable). Use `macbox-pid`. The `mb*` tools, shutdown and
+  the tests do.
+- **seccomp costs about 2 % idle CPU and 12 % boot time** on an emulated
+  68040 (sandbox.md section 5): every system call takes the slow entry
+  path, and m68k glibc makes one for each thread-pointer read.
+  `sandbox all -seccomp` turns just that layer off.
 - **`ls /` fails in a sandboxed Linux Terminal** (no Landlock rule on `/`,
   which would cover the whole tree); `ls /bin`, `/etc`, `/usr` work.

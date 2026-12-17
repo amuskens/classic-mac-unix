@@ -100,6 +100,7 @@ uint32 InterruptFlags = 0;
 #define M68K_MACOS_F_STATS		0x4
 #define M68K_MACOS_F_CACHE		0x8
 static int personality_flags;		// 0: SIGILL path for everything
+static bool mac_traps_redirected = false;	// PR_M68K_MACOS_TRAPS is on (main thread)
 static int personality_flags_for_counters(void) { return personality_flags & M68K_MACOS_F_STATS; }
 
 char *vde_sock = NULL;
@@ -1172,6 +1173,7 @@ int main(int argc, char **argv)
 				// macbox's code, which shares the address space.
 				bool traps = prctl(PR_M68K_MACOS, PR_M68K_MACOS_TRAPS,
 				                   (unsigned long)RAMBaseMac, (unsigned long)(ROMBaseMac + ROMSize), 0) == 0;
+				mac_traps_redirected = traps;
 				printf("macbox: kernel personality on (A-line and SR fast path, flags %x%s)\n",
 				       fl, traps ? ", Mac TRAPs to Mac vectors" : "");
 			} else
@@ -1200,7 +1202,11 @@ int main(int argc, char **argv)
 	printf("macbox: jumping into ROM at 0x%08x\n", (unsigned)(ROMBaseMac + 0x2a));
 	// Everything that needs root is done: become the --user for good
 	MacboxDropPrivileges();
-	MacboxSandboxLock(ROMBaseMac + ROMSize);	// rlimits, seccomp (docs/sandbox.md)
+	// rlimits, seccomp (docs/sandbox.md). With the kernel's TRAP redirection
+	// a TRAP #0 in Mac RAM/ROM never reaches the system-call entry, so the
+	// filter needs no instruction-pointer check (which would also turn off
+	// the kernel's per-system-call allow cache for every call)
+	MacboxSandboxLock(mac_traps_redirected ? 0 : ROMBaseMac + ROMSize);
 	FlushCodeCache(NULL, 0);
 	macbox_start_rom(RAMBaseMac + 0x8000, ROMBaseMac + 0x2a);
 	return 0;

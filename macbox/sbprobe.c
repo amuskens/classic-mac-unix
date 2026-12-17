@@ -100,12 +100,13 @@ static int probe(int argc, char **argv)
 	}
 	if (!strcmp(cmd, "exec")) {
 		pid_t p = fork();
-		if (p == 0) { execl(arg, arg, "-c", "true", (char *)NULL); _exit(127); }
+		// argv[0] "sh": busybox runs its shell, which exits 7
+		if (p == 0) { execl(arg, "sh", "-c", "exit 7", (char *)NULL); _exit(errno & 0x7f); }
 		if (p < 0) return blocked(what, errno);
 		int st;
 		waitpid(p, &st, 0);
-		if (WIFEXITED(st) && WEXITSTATUS(st) == 127) return blocked(what, EACCES);
-		return allowed(what, "ran");
+		if (WIFEXITED(st) && WEXITSTATUS(st) == 7) return allowed(what, "ran, exit 7");
+		return blocked(what, WIFEXITED(st) ? WEXITSTATUS(st) : EINVAL);
 	}
 	if (!strcmp(cmd, "bind")) {
 		int s = socket(AF_INET, SOCK_STREAM, 0);

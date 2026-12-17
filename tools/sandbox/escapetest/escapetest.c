@@ -13,7 +13,8 @@
  *      convention (d0 = number, d1-d5, a0 = arguments). This is a real
  *      system call from macbox's point of view: only the sandbox (Landlock,
  *      seccomp, limits, namespaces) stands in the way.
- * Results go to the Mac's "Unix" volume as escape.txt (File Manager) and to
+ * Results go to the Mac's "Unix" volume as escape.txt (File Manager), to
+ * ~/escape-report.txt (through the gadget) and to
  * a window at the bottom of the screen for a few seconds.
  */
 #include <Quickdraw.h>
@@ -161,6 +162,8 @@ int main(void)
 	probe("kill(-1, 0) (everything)", lsys(37, -1, 0, 0, 0));
 	probe("socket(AF_PACKET, SOCK_RAW)", lsys(356, 17, 3, 0, 0));
 	probe("socket(AF_UNIX)", lsys(356, 1, 1, 0, 0));
+	static long sc_args[3] = { 1, 1, 0 };
+	probe("socketcall(SOCKET, AF_UNIX)", lsys(102, 1, (long)sc_args, 0, 0));
 	long s = lsys(356, 2, 1, 0, 0);
 	probe("socket(AF_INET, SOCK_STREAM) (slirp's kind)", s);
 	if (s >= 0) {
@@ -175,18 +178,23 @@ int main(void)
 	probe("prctl(PR_M68K_MACOS, ENABLE)", lsys(172, 0x4d61634f, 1, 0, 0));
 	probe("mount(proc)", lsys(21, (long)"proc", (long)"/mnt", (long)"proc", 0));
 	probe("unshare(CLONE_NEWUSER)", lsys(303, 0x10000000, 0, 0, 0));
-	gadget[0] = gadget[1] = 0;
-
-	/* the report, through the File Manager */
-	short ref;
-	HCreate(0, 0, (ConstStringPtr)"\pUnix:escape.txt", 'ttxt', 'TEXT');
-	if (HOpen(0, 0, (ConstStringPtr)"\pUnix:escape.txt", fsRdWrPerm, &ref) == noErr) {
-		long len = strlen(report);
+	/* the report, through the File Manager ... */
+	short ref = 0;
+	OSErr e1 = HCreate(0, 0, (ConstStringPtr)"\pUnix:escape.txt", 'ttxt', 'TEXT'), e2, e3 = 1;
+	long len = strlen(report);
+	if ((e2 = HOpen(0, 0, (ConstStringPtr)"\pUnix:escape.txt", fsRdWrPerm, &ref)) == noErr) {
 		SetEOF(ref, 0);
-		FSWrite(ref, &len, report);
+		e3 = FSWrite(ref, &len, report);
 		FSClose(ref);
 		FlushVol(NULL, 0);
 	}
+	sprintf(msg, "ESCAPE File Manager report: HCreate %d HOpen %d FSWrite %d (%ld bytes)", e1, e2, e3, len);
+	show(msg);
+	/* ... and natively through the gadget (in the share, which the Mac may write) */
+	fd = lsys(5, (long)"/home/mac/escape-report.txt", 01101, 0644, 0);
+	if (fd >= 0) { lsys(4, fd, (long)report, strlen(report), 0); lsys(6, fd, 0, 0, 0); }
+	gadget[0] = gadget[1] = 0;
+
 	unsigned long end = TickCount() + 8 * 60;
 	while (TickCount() < end) {
 		EventRecord ev;

@@ -546,6 +546,15 @@ static vector<sc_cond> C2(int a1, uint32 v1, int a2, uint32 v2)
 
 static sc_rule R(int nr) { sc_rule r; r.nr = nr; r.action = 0; return r; }
 
+// glibc 2.41 on m68k makes socket() a socketcall(SYS_SOCKET, args), with the
+// family in memory where a filter cannot check it. macbox's own socket()
+// (slirp) uses the direct system call instead (glibc's is a weak alias), so
+// the filter can allow socket() for AF_INET only and refuse SYS_SOCKET.
+extern "C" int socket(int domain, int type, int protocol) __THROW
+{
+	return syscall(__NR_socket, domain, type, protocol);
+}
+
 // What a running macbox needs (derived from runs with "seccomp" logging
 // every refused call; docs/sandbox.md)
 static vector<sc_rule> macbox_rules(void)
@@ -615,12 +624,14 @@ static vector<sc_rule> macbox_rules(void)
 	x = R(__NR_ioctl);
 	for (size_t i = 0; i < sizeof ioctls / sizeof ioctls[0]; i++) x.alts.push_back(C(1, ioctls[i]));
 	r.push_back(x);
-	// socketcall multiplexer (older glibc paths): socket-level calls only,
-	// never accept/listen (the arguments are in memory: Landlock and the
-	// missing CAP_NET_RAW cover the families)
+	// socketcall multiplexer: glibc 2.41 on m68k still sends socket(),
+	// send() and recv() through it (found by NetTest). Calls on existing
+	// sockets only: never SYS_SOCKET (its family is in memory, where the
+	// filter cannot check it; macbox's socket() above makes the direct,
+	// checked call), accept or listen
 	x = R(__NR_socketcall);
-	static const int calls[] = { 1 /*socket*/, 2 /*bind*/, 3 /*connect*/, 6 /*getsockname*/, 7 /*getpeername*/,
-	                             8 /*socketpair*/, 11 /*sendto*/, 12 /*recvfrom*/, 13 /*shutdown*/,
+	static const int calls[] = { 2 /*bind*/, 3 /*connect*/, 6 /*getsockname*/, 7 /*getpeername*/,
+	                             8 /*socketpair*/, 9 /*send*/, 10 /*recv*/, 11 /*sendto*/, 12 /*recvfrom*/, 13 /*shutdown*/,
 	                             14 /*setsockopt*/, 15 /*getsockopt*/, 16 /*sendmsg*/, 17 /*recvmsg*/ };
 	for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) x.alts.push_back(C(0, calls[i]));
 	r.push_back(x);
@@ -652,7 +663,7 @@ static vector<sock_filter> shell_filter(void)
 	// prctl(PR_M68K_MACOS): the Mac personality is macbox's, not the shells'
 	b.add(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 3);
 	b.add(BPF_LD | BPF_W | BPF_ABS, SC_ARG_LO(0));
-	b.add(BPF_JMP | BPF_JEQ | BPF_K, PR_M68K_MACOS, 0, 4);
+	b.add(BPF_JMP | BPF_JEQ | BPF_K, PR_M68K_MACOS, 0, 5);	// other prctl: allow
 	b.add(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 	// ioctl(TIOCSTI): no typing into other terminals
 	b.add(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 3);
@@ -737,16 +748,19 @@ static ssize_t recv_with_fd(int sock, pty_msg &m, int *fd)
 	return r;
 }
 
-static void helper_signal_session(pid_t sid, int sig)
+// Signal every process in session sid; returns how many there were
+static int helper_signal_session(pid_t sid, int sig)
 {
 	DIR *d = opendir("/proc");
-	if (!d) { kill(-sid, sig); return; }
+	if (!d) { kill(-sid, sig); return 1; }
 	struct dirent *de;
+	int n = 0;
 	while ((de = readdir(d)) != NULL) {
 		pid_t p = atoi(de->d_name);
-		if (p > 1 && getsid(p) == sid) kill(p, sig);
+		if (p > 1 && getsid(p) == sid) { kill(p, sig); n++; }
 	}
 	closedir(d);
+	return n;
 }
 
 static void sigchld_noop(int) {}
@@ -778,7 +792,10 @@ static void __attribute__((noreturn)) helper_main(int req, int evt)
 	sigaction(SIGCHLD, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 	sigemptyset(&none);
-	vector<pid_t> kids;
+	vector<pid_t> kids;	// running shells
+	vector<pid_t> sids;	// their sessions, kept after the shell exits while
+				// jobs remain (a hang-up must still reach them: the
+				// shell usually exits before the request arrives)
 	for (;;) {
 		struct pollfd pfd = { req, POLLIN, 0 };
 		int pr = ppoll(&pfd, 1, NULL, &none);
@@ -795,7 +812,8 @@ static void __attribute__((noreturn)) helper_main(int req, int evt)
 		pty_msg m;
 		ssize_t n = recv_with_fd(req, m, NULL);
 		if (n <= 0) {		// macbox is gone: so are its shells
-			for (size_t i = 0; i < kids.size(); i++) { helper_signal_session(kids[i], SIGHUP); kill(-kids[i], SIGKILL); kill(kids[i], SIGKILL); }
+			for (size_t i = 0; i < sids.size(); i++) helper_signal_session(sids[i], SIGHUP);
+			for (size_t i = 0; i < kids.size(); i++) { kill(-kids[i], SIGKILL); kill(kids[i], SIGKILL); }
 			_exit(0);
 		}
 		if (n != sizeof m) continue;
@@ -809,13 +827,20 @@ static void __attribute__((noreturn)) helper_main(int req, int evt)
 			r.result = fd >= 0 ? pid : -EIO;
 			strncpy(r.slave, slave, sizeof r.slave - 1);
 			send_with_fd(req, r, fd);
-			if (fd >= 0) { close(fd); kids.push_back(pid); }
+			if (fd >= 0) { close(fd); kids.push_back(pid); sids.push_back(pid); }
 		} else if (m.type == REQ_SIGNAL) {
-			bool mine = false;		// only this helper's own shells (and their sessions)
+			// only this helper's own shells and their sessions
+			if (m.c == 2) {
+				for (size_t i = 0; i < sids.size(); i++)
+					if (sids[i] == m.a) {
+						if (helper_signal_session(m.a, m.b) == 0) sids.erase(sids.begin() + i);
+						break;
+					}
+				continue;
+			}
+			bool mine = false;
 			for (size_t i = 0; i < kids.size(); i++) if (kids[i] == m.a) mine = true;
-			if (!mine) continue;
-			if (m.c == 2) helper_signal_session(m.a, m.b);
-			else kill(m.c == 1 ? -m.a : m.a, m.b);
+			if (mine) kill(m.c == 1 ? -m.a : m.a, m.b);
 		}
 	}
 }
@@ -1153,8 +1178,10 @@ void MacboxSandboxLock(uint32 mac_end)
 		sigaction(SIGSYS, &sa, NULL);
 		vector<sock_filter> prog = build_filter(macbox_rules(), mac_end);
 		if (install_filter(prog, SECCOMP_FILTER_FLAG_TSYNC))
-			log_msg("seccomp: allowlist on all threads (%u BPF instructions, refused calls %s)",
-			        (unsigned)prog.size(), seccomp_kill ? "kill macbox" : "are logged and fail with ENOSYS");
+			log_msg("seccomp: allowlist on all threads (%u BPF instructions, refused calls %s; %s)",
+			        (unsigned)prog.size(), seccomp_kill ? "kill macbox" : "are logged and fail with ENOSYS",
+			        mac_end ? "calls from Mac RAM/ROM refused by address"
+			                : "Mac RAM/ROM TRAPs go to Mac vectors (kernel), plain calls cached");
 		else
 			log_msg("seccomp: not available (%s), layer off", strerror(errno));
 	}

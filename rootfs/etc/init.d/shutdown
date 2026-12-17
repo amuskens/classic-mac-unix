@@ -4,12 +4,18 @@
 # /var/log/macbox.log open for writing, which made the read-only remount of
 # a root on disk fail (EBUSY), so the ext2 root was never left clean.
 # Stop macbox first, sync, then remount / read-only.
-pid=$(pidof macbox) && {
-    echo "shutdown: stopping macbox"
-    kill -TERM $pid 2>/dev/null
+# (every Mac: the console one and those of macbox-run; macbox-pid, not
+# pidof, which also lists the sandbox's macbox-ns/-init/-pty processes)
+pids=$(macbox-pid) && {
+    echo "shutdown: stopping macbox ($pids)"
+    kill -TERM $pids 2>/dev/null
     i=0
-    while [ -d /proc/$pid ] && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
-    kill -KILL $pid 2>/dev/null && usleep 200000
+    while [ $i -lt 50 ]; do
+        alive=; for p in $pids; do [ -d /proc/$p ] && alive=1; done
+        [ -n "$alive" ] || break
+        usleep 100000; i=$((i + 1))
+    done
+    kill -KILL $pids 2>/dev/null && usleep 200000
 }
 sync
 if awk '$2 == "/" && $1 ~ /^\/dev\// && $4 ~ /^rw/ { f = 1 } END { exit !f }' /proc/mounts; then

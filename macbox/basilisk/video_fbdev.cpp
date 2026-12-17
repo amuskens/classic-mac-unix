@@ -246,7 +246,9 @@ bool VideoInit(bool classic)
 	if (strcmp(dev, "none") == 0) {
 		// No screen, no keyboard or mouse: an offscreen 8-bit buffer
 		offscreen = true;
-		off_screen = (uint8 *)mmap(NULL, OFF_W * OFF_H, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		// (with slack after the screen like a real frame buffer: the ROM's
+		// screen fill runs one row past the end; it faulted without it)
+		off_screen = (uint8 *)mmap(NULL, OFF_W * OFF_H + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (off_screen == MAP_FAILED) { perror("macbox: offscreen buffer"); return false; }
 		for (int i = 0; i < 256; i++) memset(off_pal + i * 3, 255 - i, 3);
 		video_mode mode;

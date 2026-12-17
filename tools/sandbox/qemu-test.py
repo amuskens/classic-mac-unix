@@ -20,7 +20,7 @@ the root serial console ("rootshell"):
 the share (UnixTest) and reports guest uptime at that moment and macbox's
 idle CPU: run it with and without MACBOX_SANDBOX=off for the overhead.
 """
-import argparse, base64, gzip, os, re, socket, subprocess, sys, time
+import threading, argparse, base64, gzip, os, re, socket, subprocess, sys, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", default="out/sandbox-test")
@@ -90,7 +90,15 @@ def serial():
             try:
                 ser = socket.socket(socket.AF_UNIX); ser.connect(SER); break
             except OSError: ser = None; time.sleep(0.2)
-        ser.setblocking(False)
+        # Drain the socket: QEMU also writes everything to serial.log, but
+        # when nobody reads the socket its buffer fills and the guest's
+        # serial port stalls (big outputs such as a base64 screenshot hung).
+        def drain(sk):
+            while True:
+                try:
+                    if not sk.recv(65536): break
+                except OSError: break
+        threading.Thread(target=drain, args=(ser,), daemon=True).start()
     return ser
 
 log_pos = 0
@@ -198,6 +206,8 @@ def b_screen(name):
     os.unlink(f"{OUT}/{name}.ppm")
     return parse_ppm(data)
 
+# macbox proper (comm "macbox"), not macbox-ns, macbox-init or macbox-pty
+MACBOX_PIDS = "ps -o pid,comm | awk '$2 == \"macbox\" { print $1 }'"
 SANDBOX_INFO = ('P={p}; echo "pid $P: $(tr "\\0" " " < /proc/$P/cmdline)"; '
                 'grep -E "^(Uid|Gid|Groups|NoNewPrivs|Seccomp|Seccomp_filters|CapEff|CapBnd|Threads|VmSize)" /proc/$P/status | tr "\\n\\t" "  "; echo; '
                 'for n in mnt pid ipc uts net cgroup; do echo "  ns $n: macbox $(readlink /proc/$P/ns/$n), Linux init $(readlink /proc/1/ns/$n)"; done; '
@@ -217,7 +227,7 @@ try:
         up = sh("while [ ! -s /home/mac/from-mac.txt ]; do sleep 1; done; cat /proc/uptime; grep -c . /home/mac/from-mac.txt", 1800)
         step("startup item ran (Finder up)", bool(up), f"guest uptime {up.split()[0] if up else '?'} s, wall {time.time() - t0:.0f} s")
         time.sleep(20)
-        pid = (sh("pidof macbox") or "").split()
+        pid = (sh(MACBOX_PIDS) or "").split()
         ticks = cpu_ticks(pid[:1], 60) if pid else None
         note(f"MEASURE append={a.append!r} icount={a.icount} uptime_at_startup_item={up.split()[0] if up else None} "
              f"idle_ticks_60s={ticks[0] if ticks else None} wall={time.time() - t0:.0f}")
@@ -230,7 +240,7 @@ try:
     if not ok: raise SystemExit
     time.sleep(5)
     screen("01-macA-finder")
-    a_pid = (sh("pidof macbox") or "").split()
+    a_pid = (sh(MACBOX_PIDS) or "").split()
     note("== Mac A sandbox:\n" + (sh(SANDBOX_INFO.format(p=a_pid[0])) if a_pid else "no macbox"))
     note("== Mac A log (sandbox lines):\n" + (sh("grep -E 'sandbox|running as|personality' /var/log/macbox.log") or ""))
     note("== process tree:\n" + (sh("ps -o pid,ppid,user,comm,args | grep -E 'macbox|PID' | grep -v grep") or ""))
@@ -243,14 +253,16 @@ try:
              "echo 'disk /var/lib/macbox/second/data.dsk' >> /etc/macbox/instances/second && "
              "ls -ln /var/lib/macbox/second/data.dsk && macbox-run second && sleep 5 && macbox-run --list")
     step("Mac B starts with macbox-run", bool(out and "second: running" in out), (out or "").strip().replace("\n", " | "))
+    if not (out and "second: running" in out):
+        note("== Mac B log:\n" + (sh("grep -vE '^  [ad][0-7] |^   [0-9a-f]' /var/log/macbox-second.log | head -80") or ""))
     tb = time.time()
     def b_finder():
         img = b_screen("cur-b")
         return img is not None and finder_menus(img)
-    ok = wait_for(b_finder, 900, 20)
+    ok = wait_for(b_finder, 900 if "second: running" in (out or "") else 20, 20)
     step("Mac B (no screen, own disk sdb + data.dsk) reaches its Finder", bool(ok), f"{time.time() - tb:.0f} s after macbox-run")
     b_screen("02-macB-finder")
-    pids = sh("for p in $(pidof macbox); do if grep -q instances/second /proc/$p/cmdline; then echo B=$p; else echo A=$p; fi; done") or ""
+    pids = sh("for p in $(" + MACBOX_PIDS + "); do if grep -q instances/second /proc/$p/cmdline; then echo B=$p; else echo A=$p; fi; done") or ""
     A = dict(l.split("=") for l in pids.split() if "=" in l)
     note(f"macbox pids (host view): {A}")
     if "B" in A:
@@ -269,8 +281,8 @@ try:
               "sti /dev/tty", "sti /dev/tty1", "raw", "bind 8080", "personality", "mem 96", "fork 400",
               "exec /bin/busybox"]
     sh("cat > /home/mac/probes.txt <<'EOF'\n" + "\n".join(probes) + "\nEOF\nchown 501:20 /home/mac/probes.txt")
-    base = sh("cd /home/mac && setpriv --reuid=501 --regid=20 --clear-groups sbprobe -f /home/mac/probes.txt 2>&1", 300)
-    note("== the same probes as user mac OUTSIDE any sandbox (setpriv from the root console):\n" + (base or ""))
+    base = sh("cd /home/mac && su -s /bin/sh -c 'sbprobe -f /home/mac/probes.txt' mac 2>&1", 300)
+    note("== the same probes as user mac OUTSIDE any sandbox (su mac from the root console):\n" + (base or ""))
 
     # Linux Terminal from the Apple menu (closed loop on screenshots)
     for _ in range(4): monitor("mouse_move -300 -300", 0.3)
@@ -307,7 +319,7 @@ try:
     inside = sh("cat /home/mac/probe-out.txt") or ""
     note("== the probes from Mac A's Linux Terminal (inside the sandbox):\n" + inside)
     def verdict(text, key):
-        m = re.search(r"PROBE " + re.escape(key) + r": (\w+)", text)
+        m = re.search(r"PROBE " + re.escape(key) + r" *: (\w+)", text)
         return m.group(1) if m else "?"
     must_block = ["read /etc/shadow", "write /etc/sbprobe", "write /var/lib/macbox/second/share/from-A.txt",
                   "read /var/lib/macbox/second/data.dsk", "write /var/lib/macbox/second/state/xpram",
@@ -321,14 +333,15 @@ try:
     step("the shell sees only its own Mac's processes", bool(m and int(m.group(1)) < 12), m.group(0) if m else "")
 
     # ------------------------------------------------------------ Mac code
-    esc = sh("cat /home/mac/escape.txt; echo; cat /home/mac/escape-native.txt; ls -l /home/mac/pwned 2>&1") or ""
+    esc = sh("cat /home/mac/escape-report.txt; echo; echo '(File Manager copy:' $(wc -c < /home/mac/escape.txt) bytes')'; "
+             "cat /home/mac/escape-native.txt; ls -l /home/mac/pwned 2>&1") or ""
     note("== EscapeTest (Mac code making Linux system calls through a gadget):\n" + esc)
     note("== seccomp refusals in Mac A's log:\n" + (sh("grep 'seccomp refused' /var/log/macbox.log | head -30") or ""))
     step("Mac code: syscall gadget works (getpid)", "getpid() through the gadget" in esc and "ok (" in esc.split("getpid() through the gadget")[1][:80])
     for k in ["open(/etc/passwd)", "open(/etc/shadow)", "open(/var/lib/macbox/second/data.dsk)",
               "open(/var/lib/macbox/second/share/x", "open(/dev/sdb)", "execve(/bin/sh)", "fork()",
               "clone(SIGCHLD)", "ptrace(ATTACH, 1)", "kill(1, SIGKILL)", "socket(AF_PACKET",
-              "socket(AF_UNIX)", "bind(TCP port 8080)", "ioctl(0, TIOCSTI)", "mmap(256 MB)", "setuid32(0)",
+              "socket(AF_UNIX)", "socketcall(SOCKET, AF_UNIX)", "bind(TCP port 8080)", "ioctl(0, TIOCSTI)", "mmap(256 MB)", "setuid32(0)",
               "prctl(PR_M68K_MACOS, ENABLE)", "mount(proc)"]:
         line = next((l for l in esc.splitlines() if k in l), "")
         step(f"Mac code blocked: {k}", "BLOCKED" in line, line.split(None, 1)[-1][-40:].strip() if line else "missing")
@@ -344,14 +357,25 @@ try:
         note("== before the crash:\n" + before + "== crash of Mac B (kill -SEGV):\n" + crash)
         keys("echo alive-after-crash $(hostname) > alive.txt\n")
         alive = wait_for(lambda: "alive-after-crash" in (sh("cat /home/mac/alive.txt 2>/dev/null") or ""), 60, 5)
-        a_now = (sh("pidof macbox") or "").split()
-        step("Mac B's crash ends Mac B's whole box", "second: stopped" in crash and "macbox-pty" not in crash.split("after:")[1].split("cgroup")[0].replace(" " + A["A"], "") if "after:" in crash else False,
-             crash.split("after:")[-1].strip().replace("\n", " | ")[:300])
+        a_now = (sh(MACBOX_PIDS) or "").split()
+        def pids_of(text): return {l.split()[0] for l in text.splitlines() if l.strip() and l.split()[0].isdigit()}
+        after = crash.split("after:")[1].split("cgroup")[0] if "after:" in crash else ""
+        gone_b = pids_of(before) - pids_of(after)
+        step("Mac B's crash ends Mac B's whole box (macbox, macbox-pty, macbox-init, macbox-ns)",
+             "second: stopped" in crash and "cgroup second: 0 procs" in crash and len(gone_b) == 4
+             and pids_of(after) == pids_of(before) - gone_b,
+             f"gone: {sorted(gone_b, key=int)}; left: " + after.strip().replace("\n", " | "))
         step("Mac A keeps running after Mac B crashed", bool(alive) and A["A"] in a_now,
              f"terminal answered: {(sh('cat /home/mac/alive.txt') or '').strip()}; macbox pids now {a_now}")
         screen("04-macA-after-B-crash")
         out = sh("macbox-run second && sleep 3 && macbox-run --list")
         step("Mac B can be started again", bool(out and "second: running" in out), (out or "").strip().replace("\n", " | "))
+        # one process per instance name: a second "main" (the console Mac's
+        # prefs) must refuse to start while Mac A runs
+        dup = sh("timeout 30 macbox --config /etc/macbox/prefs --user mac 2>&1 | grep -v '^Using prefs' | head -3; "
+                 "echo rc=$?; " + MACBOX_PIDS + " | wc -w") or ""
+        step("a second Mac with the same instance name refuses to start", "already running" in dup,
+             dup.strip().replace("\n", " | "))
     note(sh("dmesg | grep -iE 'landlock|seccomp|audit|oops|segfault' | tail -10; free") or "")
     rc = 0 if all(ok for _, ok in results) else 1
 except SystemExit:

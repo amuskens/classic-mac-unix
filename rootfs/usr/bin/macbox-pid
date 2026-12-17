@@ -1,0 +1,12 @@
+#!/bin/sh
+# macbox-pid: the pids of the running macbox emulators, like "pidof macbox"
+# used to print. With the sandbox (docs/sandbox.md) "pidof macbox" also
+# lists macbox-ns, macbox-init and macbox-pty (same executable); this lists
+# only the processes whose name is "macbox". Exit status 1 if there is none.
+found=1
+for d in /proc/[0-9]*; do
+    [ "$(cat "$d/comm" 2>/dev/null)" = macbox ] || continue
+    printf '%s%s' "${sep:-}" "${d#/proc/}"; sep=' '; found=0
+done
+[ $found = 0 ] && echo
+exit $found
