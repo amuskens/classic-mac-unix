@@ -263,6 +263,13 @@ while time.time() < end:
 else:
     shot("no-agent"); sh("tail -30 /var/log/macbox.log"); raise SystemExit("Mac agent never started")
 note("Mac agent running")
+if uid == "0":
+    # root (rootshell) is served by every box (SO_PEERCRED), but mactool
+    # looks for root's own /run/macbox/0: point it at the box's socket
+    rc, out = sh("awk '/^Uid:/ {print $2}' /proc/$(pidof macbox | cut -d' ' -f1)/status")
+    box = out.strip().splitlines()[-1].strip() if out.strip() else "0"
+    sh(f"export MACBOX_TOOLBOX=/run/macbox/{box}/toolbox")
+    note(f"root shell: MACBOX_TOOLBOX=/run/macbox/{box}/toolbox")
 time.sleep(25)        # let the Finder and Note Pad settle
 shot("01-desktop")
 last_req = 0
