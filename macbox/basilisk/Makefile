@@ -8,7 +8,7 @@ OBJ     ?= obj
 OUT     ?= .
 CPUFLAGS = -m68030
 CXXFLAGS = $(CPUFLAGS) -O2 -g -fno-omit-frame-pointer -fno-strict-aliasing -fno-delete-null-pointer-checks \
-           -Wno-narrowing -Wno-write-strings -DDATADIR=\"/etc/macbox\" \
+           -Wno-narrowing -Wno-write-strings -DDATADIR=\"/etc/macbox\" -DMACBOX \
            -I. -I$(B)/Unix -I$(B)/include -I$(B)/native_cpu -I$(B)
 LDFLAGS  = $(CPUFLAGS) -static -pthread
 
@@ -33,6 +33,8 @@ OBJS = $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(DUMMY:%=$(OBJ)/%.o) \
 
 # Running as an ordinary user (user_macbox.cpp, docs/accounts.md)
 LOCAL += user_macbox
+# Sandbox: namespaces, Landlock, seccomp, limits (docs/sandbox.md)
+LOCAL += sandbox_macbox
 
 all: $(OUT)/macbox
 

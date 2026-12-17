@@ -2,7 +2,8 @@
 # mbpoke ADDR BYTE...: write bytes into macbox memory (Mac RAM is at 0, so
 # Mac addresses work directly). ADDR and BYTEs are hex without 0x.
 # Example (tools/crashtest): mbpoke a7c 00 01   (Crasher: order 1)
-pid=$(pidof macbox) || { echo "macbox not running"; exit 1; }
+pid=$(macbox-pid) || { echo "macbox not running"; exit 1; }
+pid=${pid%% *}
 [ $# -ge 2 ] || { echo "usage: mbpoke ADDR BYTE..." >&2; exit 2; }
 addr=$((0x$1)); shift
 s=; for b; do s="$s\\$(printf %03o 0x$b)"; done

@@ -269,6 +269,66 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
   16 MHz LC II or IIcx takes seconds per `doas`/login, lower the rounds with
   an explicit `$5$rounds=`. (Accounts review, minor.)
 
+## Sandbox (docs/sandbox.md)
+
+- **m68k seccomp sees the system-call number as args[0].** In 6.18.68
+  `arch/m68k/include/asm/syscall.h` `syscall_get_arguments()` stores
+  `regs->orig_d0` in `args[0]` and d1-d5 in `args[1..5]`; every other
+  architecture puts the first argument in `args[0]` (and the sixth, a0 on
+  m68k, is lost). seccomp filters, `PTRACE_GET_SYSCALL_INFO` and audit see
+  the shifted layout. macbox detects it at start (a forked child filters
+  `getppid(7)` and looks at the errno it gets) and indexes arguments
+  accordingly, so a fixed kernel works too. Found when the first filter
+  refused macbox's own `ioctl(FBIOPUTCMAP)` and slirp's `socket(AF_INET)`.
+  Not reported upstream yet; the fix is
+  `memcpy(args, &regs->d1, 5 * sizeof(args[0])); args[5] = regs->a0;`.
+- **The Mac can reach Linux's loopback services** through slirp
+  (10.0.2.2 = 127.0.0.1; NetTest relies on it) and connect anywhere the
+  user can. No network namespace: slirp needs the host's sockets
+  (sandbox.md 2.4).
+- **No disk quota**: a Mac (or its shell) can fill the file system its
+  share is on. `/tmp` in a box is its own size-limited tmpfs.
+- **Active FTP from the Mac fails**: Landlock refuses TCP bind, which slirp
+  needs for the data connection. Passive FTP works.
+- **`pidof macbox` lists four processes per Mac** with the sandbox on
+  (`macbox-ns`, `macbox-init`, `macbox`, `macbox-pty`: busybox also
+  matches the executable). Use `macbox-pid`. The `mb*` tools, shutdown and
+  the tests do.
+- **seccomp costs about 2 % idle CPU and 12 % boot time** on an emulated
+  68040 (sandbox.md section 5): every system call takes the slow entry
+  path, and m68k glibc makes one for each thread-pointer read.
+  `sandbox all -seccomp` turns just that layer off.
+- **`ls /` fails in a sandboxed Linux Terminal** (no Landlock rule on `/`,
+  which would cover the whole tree); `ls /bin`, `/etc`, `/usr` work.
+- **The Mac's share moved to `~/Mac`, its XPRAM to
+  `/var/lib/macbox/main/USER`** (sandbox review B1/B2). Files a Mac saved in
+  the home folder before stay there (move them into `~/Mac`); XPRAM in an
+  old `~/.macbox` is not read (Mac settings start from the defaults once).
+- **A sandbox layer the kernel cannot apply stops the Mac** (`REFUSING to
+  start the Mac without it` in the log and on the console). `sandbox all
+  besteffort` in `/etc/macbox/prefs` runs it anyway.
+- **With the Linux Terminal on, Mac code has the shells' domain too**: any
+  Mac program can open `.LinuxPTY` and drive a shell itself. The console
+  Mac asks on the screen before the first shell of each session (Return
+  allows until the Mac quits, Esc denies); `macbox-run` Macs have no
+  Terminal by default; in the desktop's window mode the Terminal is off
+  unless `linuxterminalconfirm false` is in the prefs. A Mac program can
+  draw a look-alike of the question (sandbox.md 2.6, 6).
+- **Shells can reach some pathname Unix sockets** (Landlock ABI 7 has no
+  right for `connect()`): their `/run` is private (only their own Mac's
+  Remote Toolbox), but `/dev/log` and sockets in the home folder are
+  reachable. Mac code cannot make Unix sockets (seccomp). UDP `bind()` is
+  not restricted.
+- **`doas macbox-run NAME` says "Authentication required"**: doas matches
+  the command as typed; use `doas /usr/sbin/macbox-run NAME`.
+- **`macbox-run` instances need `#@user LOGIN`**, and refuse a `state/` or
+  `share/` folder that belongs to another uid (sandbox review E4).
+- **The Remote Toolbox socket is per Mac** now,
+  `/run/macbox/UID/INSTANCE/toolbox`; `mactool` picks it from
+  `MACBOX_INSTANCE`, or the only Mac that runs, or `main`.
+- **The kernel HFS driver parses Mac-written volumes as root** when
+  macbox-start/macbox-run delete "Shutdown Check" (`shutdownwarn` skips it).
+
 ## Round 3 integration: open items (docs/integration-round3.md)
 
 Cards (docs/cards.md):

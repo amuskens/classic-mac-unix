@@ -14,6 +14,8 @@
 #            MACBOX_MAX_CRASHES crashes in MACBOX_CRASH_WINDOW seconds stop
 #            and say so on the screen; the restart keys (or macbox-restart)
 #            then start it again
+#   exit 9   the sandbox refused to start the Mac (docs/sandbox.md): show
+#            why and wait for the restart keys, no automatic restarts
 #   0 after less than MACBOX_MIN_RUN (10) seconds: counted as a crash too,
 #            so a Mac that "restarts" at once for ever is not run in a loop
 #
@@ -140,7 +142,14 @@ while :; do
     t0=$(now)
     # keep the previous run's log next to this one
     [ -f "$log" ] && mv -f "$log" "$log.1"
-    "$@" > "$log" 2>&1 &
+    # The log goes through macbox-logcap (at most 4 MB: Mac code can make
+    # macbox print without limit, and /var/log is on the root file system;
+    # docs/sandbox.md). Through a FIFO, so that $! is macbox's own pid.
+    fifo=$run/supervise.logfifo
+    rm -f "$fifo"; mkfifo -m 600 "$fifo"
+    macbox-logcap "$log" < "$fifo" &
+    capper=$!
+    "$@" > "$fifo" 2>&1 &
     pid=$!
     wake=
     echo $pid > "$run/macbox.pid"
@@ -150,6 +159,7 @@ while :; do
         kill -0 $pid 2>/dev/null || break
     done
     pid=
+    wait $capper 2>/dev/null; rm -f "$fifo"
     rm -f "$run/macbox.pid"
     ran=$(($(now) - t0))
     # a killed macbox leaves the console in graphics mode (frozen picture)
@@ -167,6 +177,22 @@ while :; do
         short=
     fi
     case $st:$short in
+    9:)
+        # The sandbox refused to start the Mac (macbox_exit.h
+        # MACBOX_EXIT_REFUSED; docs/sandbox.md): the same start would be
+        # refused again. Show why and wait for the restart keys.
+        why=$(grep -E 'REFUSING|already running' "$log" | head -3)
+        say "the sandbox refused to start the Mac: $why"
+        screen "The Mac was not started:" "$why" "" "Log: $log." \
+               "To try again: hold Control-Option-Command-Escape, or run macbox-restart (as root)."
+        if [ "$text_console" != 1 ]; then
+            rm -f "$run/supervisor.pid"
+            exit 9
+        fi
+        wait_keys 0
+        [ -n "$stopping" ] && break
+        say "starting the Mac again (restart keys or macbox-restart)"
+        continue;;
     0:)
         say "the Mac restarted; starting it again"
         delay=2

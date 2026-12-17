@@ -28,7 +28,11 @@ if [ -n "$sup" ] && kill -0 "$sup" 2>/dev/null; then
     fi
     echo "macbox-restart: the supervisor is starting a fresh Mac"
 else
-    pidof macbox > /dev/null && { echo "macbox-restart: a macbox runs without a supervisor; stop it first" >&2; exit 1; }
+    # (the console Mac: macbox-run's Macs carry MACBOX_RUN and may run alongside)
+    for p in $(macbox-pid); do
+        tr '\0' '\n' < /proc/$p/environ 2>/dev/null | grep -q '^MACBOX_RUN=' ||
+            { echo "macbox-restart: a macbox runs without a supervisor; stop it first" >&2; exit 1; }
+    done
     user=$(stat -c %U /dev/tty1 2>/dev/null)
     if [ -z "$user" ] || [ "$user" = root ]; then
         echo "macbox-restart: nobody is logged in on the console; log in there to start the Mac" >&2

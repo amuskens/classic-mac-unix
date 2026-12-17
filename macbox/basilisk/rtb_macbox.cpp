@@ -7,9 +7,12 @@
  *  Three parts, one lock (rtb_lock):
  *
  *  1. A server thread (all signals blocked, like macbox's other helper
- *     threads) owns a Unix socket, by default /run/macbox/<uid>/toolbox,
- *     mode 0600 in a 0700 directory. Every connection is checked with
- *     SO_PEERCRED: only the user macbox runs as (and root) may talk to it.
+ *     threads) owns a Unix socket, by default
+ *     /run/macbox/<uid>/<instance>/toolbox (one per Mac), mode 0600 in 0700
+ *     directories. Every connection is checked with SO_PEERCRED: only the
+ *     user macbox runs as (and root) may talk to it, and no process of
+ *     another Mac's box (docs/sandbox.md: the Linux Terminal shells of the
+ *     other Macs do not even see /run/macbox).
  *     It reads framed requests from the Linux tools (macbox/mactool.c),
  *     answers PING and the clipboard itself, and queues UI requests for
  *     the Mac, with their strings converted to MacRoman.
@@ -44,8 +47,10 @@
 #include <pthread.h>
 #include <time.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <dirent.h>
 #include <deque>
 #include <new>
 #include <vector>
@@ -55,6 +60,7 @@
 #include "main.h"
 #include "macos_util.h"
 #include "user_macbox.h"
+#include "sandbox_macbox.h"
 #include "prefs.h"
 #include "clip.h"
 #include "emul_op.h"
@@ -431,6 +437,31 @@ static int32 build_mac_request(uint16 type, uint32 iid, const vector<Field> &fie
  *  Mac -> Linux: the agent's reply
  */
 
+
+// true if the path NAMES under the share has a symbolic link (or something
+// else than a folder on the way, or cannot be checked). The last name may
+// not exist yet (a new file from a Save dialog).
+static bool share_link_in(const vector<string> &names)
+{
+	int dir = SandboxShareFd();
+	if (dir < 0) return true;
+	dir = fcntl(dir, F_DUPFD_CLOEXEC, 0);
+	for (size_t i = 0; dir >= 0 && i < names.size(); i++) {
+		bool last = i + 1 == names.size();
+		int fd = openat(dir, names[i].c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+		int e = errno;
+		close(dir);
+		dir = -1;
+		if (fd < 0) return !(last && e == ENOENT);
+		struct stat st;
+		if (fstat(fd, &st) < 0 || S_ISLNK(st.st_mode) || (!last && !S_ISDIR(st.st_mode))) { close(fd); return true; }
+		if (last) { close(fd); return false; }
+		dir = fd;
+	}
+	if (dir >= 0) close(dir);
+	return true;
+}
+
 static int32 mac_status(int32 s)
 {
 	if (s > 0 || s < RTB_E_PERM)
@@ -514,13 +545,23 @@ static void handle_mac_reply(const uint8 *buf, uint32 len)
 		string path = share_root;
 		while (path.size() > 1 && path[path.size() - 1] == '/')
 			path.erase(path.size() - 1);
+		vector<string> names;
 		for (size_t i = 1; ok && i < comps.size(); i++) {
 			string c((const char *)comps[i]->data, comps[i]->len);
-			if (c == "." || c == ".." || c.find('\0') != string::npos) { ok = false; break; }
+			if (c == "." || c == ".." || c.empty() || c.find('\0') != string::npos) { ok = false; break; }
 			for (size_t k = 0; k < c.size(); k++)
 				if (c[k] == '/') c[k] = ':';
 			if (path != "/") path += '/';
 			path += c;
+			names.push_back(c);
+		}
+		// Never a path through a symbolic link in the share: the Linux
+		// program would write (or read) wherever the link points, as the
+		// user (red-team E1). Each component is looked up from the share
+		// folder checked at start-up, without following links.
+		if (ok && share_link_in(names)) {
+			fprintf(stderr, "macbox: toolbox: refused a Standard File path through a symbolic link in the share\n");
+			ok = false;
 		}
 		if (ok)
 			add_field(out, RTB_F_PATH, path.data(), path.size());
@@ -754,13 +795,49 @@ static bool client_input_locked(int slot)
 static uid_t owner_uid;
 static gid_t owner_gid;
 
-static bool peer_allowed(int fd)
+// The peer's cgroup ("" if it cannot be read): /proc/PID/cgroup, "0::/PATH"
+static string peer_cgroup(pid_t pid)
+{
+	char p[48], buf[256];
+	snprintf(p, sizeof p, "/proc/%d/cgroup", (int)pid);
+	int fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return "";
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n <= 0) return "";
+	buf[n] = 0;
+	string c = buf;
+	size_t at = c.find("0::");
+	if (at == string::npos) return "";
+	c = c.substr(at + 3);
+	return c.substr(0, c.find('\n'));
+}
+
+// The user macbox runs as, or root; and not a process in another Mac's box
+// (red-team E2: Mac code can drive a Linux Terminal shell, and a shell of
+// Mac A must not reach Mac B's clipboard or dialogs). A peer in this Mac's
+// own PID namespace (pid != 0) is one of its own shells: its cgroup must be
+// this Mac's. A peer outside the namespace (pid 0 here) cannot be another
+// Mac's shell: their /run is a private empty tmpfs (sandbox_macbox.cpp,
+// helper_private_run), so they cannot reach this socket at all.
+static bool peer_allowed(int fd, const char **why)
 {
 	struct ucred cred;
 	socklen_t len = sizeof cred;
+	*why = "another user";
 	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 || len != sizeof cred)
 		return false;
-	return cred.uid == owner_uid || cred.uid == 0;
+	if (cred.uid != owner_uid && cred.uid != 0)
+		return false;
+	if (cred.pid > 0) {
+		string cg = peer_cgroup(cred.pid);
+		string mine = string("/macbox-") + SandboxInstance();
+		if (cg.compare(0, 8, "/macbox-") == 0 && cg != mine && cg.compare(0, mine.size() + 1, mine + "/") != 0) {
+			*why = "another Mac's box";
+			return false;
+		}
+	}
+	return true;
 }
 
 static void *server_func(void *arg)
@@ -793,10 +870,14 @@ static void *server_func(void *arg)
 		for (int k = 0; k < n && r > 0; k++) {
 			if (!pfd[k].revents) continue;
 			if (slot_of[k] == -1) {
-				int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+				// (the direct system call: the sandbox's seccomp filter
+				// allows accept4 on listen_fd only, which it cannot check
+				// inside glibc's socketcall)
+				int fd = syscall(__NR_accept4, listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 				if (fd < 0) continue;
-				if (!peer_allowed(fd)) {
-					fprintf(stderr, "macbox: toolbox: refused a connection from another user\n");
+				const char *why;
+				if (!peer_allowed(fd, &why)) {
+					fprintf(stderr, "macbox: toolbox: refused a connection from %s\n", why);
 					close(fd);
 					continue;
 				}
@@ -883,27 +964,32 @@ static void *server_func(void *arg)
  *  Socket setup
  */
 
-// A directory only the box's user can enter. ClipInit runs while macbox is
-// still root (before MacboxDropPrivileges), so a directory root creates here
-// is handed to that user; one that belongs to anybody else is refused.
-static bool private_dir(const string &d, bool create)
+// A directory only the box's user can enter, NAME in the folder PARENT
+// (a descriptor): made if missing, never through a symbolic link, handed
+// to the user only if root has just made it or it is root's. Returns an
+// O_RDONLY|O_DIRECTORY descriptor, or -1.
+static int private_dir_at(int parent, const char *name, const string &shown)
 {
-	if (create)
-		mkdir(d.c_str(), 0700);
+	mkdirat(parent, name, 0700);
+	int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	struct stat st;
-	if (lstat(d.c_str(), &st) < 0 || !S_ISDIR(st.st_mode)) {
-		fprintf(stderr, "macbox: toolbox: %s is not a directory\n", d.c_str());
-		return false;
+	if (fd < 0 || fstat(fd, &st) < 0) {
+		fprintf(stderr, "macbox: toolbox: %s is not a directory\n", shown.c_str());
+		if (fd >= 0) close(fd);
+		return -1;
 	}
 	if (st.st_uid != owner_uid) {
-		if (!(st.st_uid == 0 && geteuid() == 0 && lchown(d.c_str(), owner_uid, owner_gid) == 0)) {
-			fprintf(stderr, "macbox: toolbox: %s is not a directory owned by uid %d\n", d.c_str(), (int)owner_uid);
-			return false;
+		if (!(st.st_uid == 0 && geteuid() == 0 && fchown(fd, owner_uid, owner_gid) == 0)) {
+			fprintf(stderr, "macbox: toolbox: %s is not a directory owned by uid %d\n", shown.c_str(), (int)owner_uid);
+			close(fd);
+			return -1;
 		}
 	}
-	if ((st.st_mode & 07777) != 0700 && chmod(d.c_str(), 0700) < 0)
-		return false;
-	return true;
+	if ((st.st_mode & 07777) != 0700 && fchmod(fd, 0700) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
 }
 
 static bool open_socket(void)
@@ -912,33 +998,51 @@ static bool open_socket(void)
 	const char *env = getenv("MACBOX_TOOLBOX");
 	if (env && strcmp(env, "off") == 0)
 		return false;
-	if (env && *env) {
-		sock_path = env;
-	} else {
-		char d[64];
-		mkdir("/run", 0755);
-		mkdir("/run/macbox", 0755);
-		snprintf(d, sizeof d, "/run/macbox/%d", (int)owner_uid);
-		if (!private_dir(d, true))
-			return false;
-		sock_path = string(d) + "/toolbox";
-	}
 	struct sockaddr_un sa;
 	memset(&sa, 0, sizeof sa);
 	sa.sun_family = AF_UNIX;
-	if (sock_path.size() >= sizeof sa.sun_path) {
-		fprintf(stderr, "macbox: toolbox: socket path too long\n");
-		return false;
+	int dir = -1;			// the socket's folder (default path)
+	if (env && *env) {
+		sock_path = env;
+		if (sock_path.size() >= sizeof sa.sun_path) {
+			fprintf(stderr, "macbox: toolbox: socket path too long\n");
+			return false;
+		}
+		strcpy(sa.sun_path, sock_path.c_str());
+	} else {
+		// /run/macbox/<uid>/<instance>/toolbox: one socket per Mac. The
+		// folders are opened one at a time without following links, and the
+		// socket is bound through the folder's descriptor, so nobody can
+		// redirect root's bind or chown with a link
+		char u[16];
+		snprintf(u, sizeof u, "%d", (int)owner_uid);
+		mkdir("/run", 0755);
+		mkdir("/run/macbox", 0755);
+		int run = open("/run/macbox", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		struct stat st;
+		if (run < 0 || fstat(run, &st) < 0 || (st.st_uid != 0 && st.st_uid != owner_uid)) {
+			fprintf(stderr, "macbox: toolbox: /run/macbox is not root's folder; Remote Toolbox off\n");
+			if (run >= 0) close(run);
+			return false;
+		}
+		int ud = private_dir_at(run, u, string("/run/macbox/") + u);
+		close(run);
+		if (ud < 0) return false;
+		dir = private_dir_at(ud, SandboxInstance(), string("/run/macbox/") + u + "/" + SandboxInstance());
+		close(ud);
+		if (dir < 0) return false;
+		sock_path = string("/run/macbox/") + u + "/" + SandboxInstance() + "/toolbox";
+		snprintf(sa.sun_path, sizeof sa.sun_path, "/proc/self/fd/%d/toolbox", dir);
 	}
-	strcpy(sa.sun_path, sock_path.c_str());
 
-	// Another macbox of this user already serving here? Leave it alone.
+	// Another macbox already serving here? Leave it alone.
 	int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (probe >= 0) {
 		if (connect(probe, (struct sockaddr *)&sa, sizeof sa) == 0) {
 			fprintf(stderr, "macbox: toolbox: %s is in use by another macbox; Remote Toolbox off "
 			        "(set MACBOX_TOOLBOX to another path)\n", sock_path.c_str());
 			close(probe);
+			if (dir >= 0) close(dir);
 			return false;
 		}
 		close(probe);
@@ -946,27 +1050,32 @@ static bool open_socket(void)
 	// A stale socket from an earlier run is removed; anything else at that
 	// path (MACBOX_TOOLBOX naming a file) is left alone
 	struct stat st;
-	if (lstat(sock_path.c_str(), &st) == 0) {
+	int at = dir >= 0 ? dir : AT_FDCWD;
+	const char *leaf = dir >= 0 ? "toolbox" : sock_path.c_str();
+	if (fstatat(at, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
 		if (!S_ISSOCK(st.st_mode)) {
 			fprintf(stderr, "macbox: toolbox: %s exists and is not a socket; Remote Toolbox off\n", sock_path.c_str());
+			if (dir >= 0) close(dir);
 			return false;
 		}
-		unlink(sock_path.c_str());
+		unlinkat(at, leaf, 0);
 	}
 
 	listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (listen_fd < 0)
+	if (listen_fd < 0) {
+		if (dir >= 0) close(dir);
 		return false;
-	// umask 0177 gives the socket mode 0600 at creation, so no path-based
-	// chmod is needed afterwards (the directory belongs to the box's user,
-	// who could swap the name for a symlink between bind and a chmod)
+	}
+	// umask 0177 gives the socket mode 0600 at creation, so no chmod is
+	// needed afterwards
 	mode_t old = umask(0177);
 	int r = bind(listen_fd, (struct sockaddr *)&sa, sizeof sa);
 	umask(old);
 	// bound as root: the socket file must belong to the box's user, who
-	// connects to it (and unlinks it at exit, after the drop)
-	if (r == 0 && geteuid() == 0 && owner_uid != 0 && lchown(sock_path.c_str(), owner_uid, owner_gid) < 0)
+	// connects to it
+	if (r == 0 && geteuid() == 0 && owner_uid != 0 && fchownat(at, leaf, owner_uid, owner_gid, AT_SYMLINK_NOFOLLOW) < 0)
 		r = -1;
+	if (dir >= 0) close(dir);
 	if (r < 0 || listen(listen_fd, 4) < 0) {
 		fprintf(stderr, "macbox: toolbox: cannot listen on %s: %s\n", sock_path.c_str(), strerror(errno));
 		close(listen_fd);
@@ -976,13 +1085,28 @@ static bool open_socket(void)
 	return true;
 }
 
+// The socket is made once, as early as possible: MacboxSandboxInit calls
+// RtbPrepare while macbox is still root and before Landlock (docs/sandbox.md),
+// so the confined macbox needs no rights in /run/macbox. Without the
+// sandbox, ClipInit makes it.
+static bool socket_tried;
+void RtbPrepare(void)
+{
+	if (socket_tried) return;
+	socket_tried = true;
+	open_socket();
+}
+int RtbListenFd(void) { return listen_fd; }
+const char *RtbSocketPath(void) { return listen_fd >= 0 ? sock_path.c_str() : ""; }
+
 static void rtb_start(void)
 {
 	for (int i = 0; i < MAX_CLIENTS; i++)
 		clients[i].fd = -1;
 	const char *root = PrefsFindString("extfs");
 	if (root) share_root = root;
-	if (!open_socket())
+	RtbPrepare();
+	if (listen_fd < 0)
 		return;
 	if (pipe2(wake_pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
 		close(listen_fd);

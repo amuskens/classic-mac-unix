@@ -1,8 +1,9 @@
 #!/bin/sh
 # mkuser NAME ["Full Name"] [--admin]: add a person (docs/accounts.md).
 # Run as root: doas mkuser NAME. The account gets the next free user ID from
-# 501, group staff, the home folder /home/NAME (private; it is also that
-# user's "Unix" volume on the Mac), and a locked password until one is set:
+# 501, group staff, the home folder /home/NAME (private; its folder Mac,
+# made by macbox at the first start, is that user's "Unix" volume on the
+# Mac; docs/sandbox.md), and a locked password until one is set:
 #   doas passwd NAME        (or "doas passwd -d NAME": no password, the
 #                            user picks one with passwd; doas refuses until then)
 # --admin also puts NAME in group admin (may use doas). Remove with

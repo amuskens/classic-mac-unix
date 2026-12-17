@@ -22,11 +22,17 @@ everything is root's except home folders, which belong to their users. The
 initramfs keeps those owners (no `--owner=0:0` any more), and so does the
 ext2 root that `scripts/make-hda.sh` makes from it.
 
-`/home/mac` is also the Mac's "Unix" volume (`extfs ~` in
-`/etc/macbox/prefs`: `~` is the home folder of the user the Mac runs as).
-Files the Mac saves there belong to that user. Dot files and folders (for
-example `~/.macbox`, `~/.ash_history`) do not appear on the Mac: Basilisk's
-extfs hides names that start with a dot.
+The Mac's "Unix" volume is the folder `Mac` in the user's home
+(`/home/mac/Mac`; `extfs ~/Mac` in `/etc/macbox/prefs`: `~` is the home
+folder of the user the Mac runs as). It used to be the whole home folder;
+the sandbox review (docs/sandbox.md) showed that Mac code could then write
+`~/.profile` and the other startup files, which run later as the user with
+no sandbox. Now the share is a dedicated folder: macbox makes it (0700, the
+user's) and gives the Mac, and the Linux Terminal's shells, only that
+subtree; a link in its place is refused. It is still a shared folder in the
+same sense: what Mac programs save there is the user's, and Linux sees it at
+`~/Mac`. Dot files in it do not appear on the Mac: Basilisk's extfs hides
+names that start with a dot.
 
 ### Console login (autologin)
 
@@ -235,12 +241,15 @@ default (`CONFIG_DEFAULT_MMAP_MIN_ADDR=4096`) holds for every other program.
 Operation not permitted (vm.mmap_min_addr 4096)`.
 
 **What macbox writes, as the user:**
-- `~/.macbox/xpram` (made 0700 by macbox). It used to be
-  `/etc/macbox/.basilisk_ii_xpram`. It is read only after the drop, with
-  `O_NOFOLLOW`, so a user cannot make root read another file through a link.
-  The boot drive and screen mode bytes still come from the prefs, as before.
-- the Unix volume, i.e. the home folder (`.finf/`, `.rsrc/`, `Desktop`, and
-  whatever the Mac saves)
+- `/var/lib/macbox/main/USER/xpram` (the `statedir` pref,
+  `/var/lib/macbox/%i/%u`; the folder is the user's, 0700, in root's
+  `/var/lib/macbox/main`, so the user cannot swap it for a link; it was
+  `~/.macbox` until the sandbox review, and `/etc/macbox/.basilisk_ii_xpram`
+  before that; an old `~/.macbox` is not read any more). It is read only
+  after the drop, with `O_NOFOLLOW`. The boot drive and screen mode bytes
+  still come from the prefs, as before.
+- the Unix volume, `~/Mac` (`.finf/`, `.rsrc/`, `Desktop`, and whatever the
+  Mac saves)
 - slirp's sockets
 
 The log is opened by `macbox-start` (root) and inherited. Basilisk's
@@ -310,7 +319,7 @@ not committed):
 | autologin off | `aux68 login:` prompt; `root` refused (`login: bad salt`, known-issues.md); `mac` logs in with the new password |
 | macbox-start from the serial console | `macbox-start: only from a login on the console (tty1)` |
 | macbox (started by tty1's login) | `macbox: running as mac (uid 501 gid 20, 5 threads checked): no capabilities, no new privileges`; all 5 tasks Uid 501, Gid 20, Groups 20, CapInh/Prm/Eff/Bnd/Amb 0, NoNewPrivs 1; `ps`: macbox-start root, macbox mac |
-| XPRAM | `~/.macbox/xpram`, 256 bytes, 501:20, in a 0700 folder |
+| XPRAM | `~/.macbox/xpram` at the time (now `/var/lib/macbox/main/mac/xpram`), 256 bytes, 501:20, in a 0700 folder |
 | networking as mac | NetTest's report on Linux: BOOTP 10.0.2.15, TCP to Linux, DNS, HTTP/1.1 200 OK, ICMP echo, 256 KB down at 178 KB/s, 256 KB up at 110 KB/s (262144 bytes arrived) |
 | Unix volume, Linux to Mac | `from-linux.txt`, written on Linux by mac; read by UnixTest without error (`read 0`), and its text came back inside `from-mac.txt` |
 | Unix volume, Mac to Linux | files the Mac creates are mac's (501:20): the Finder's `Desktop`, `.finf`, `.rsrc`, UnixTest's `from-mac.txt`. Its content arrived (94 bytes): `hello from Mac OS; from-linux.txt said: "hello from Linux, written by mac" (read 0, create 0)`; result file name `uv0r0c0o0w0n94p0` (all calls noErr, also an open by full pathname) |
@@ -357,7 +366,8 @@ folder:
 - **Prefs.** A root-owned `/etc/macbox/users/USER.prefs` with the user's
   `disk`, `ramsize` and screen, read before the drop. Never a prefs file the
   user can write, because macbox reads prefs while it is root. Per-user state
-  that only matters after the drop (XPRAM) is already in `~/.macbox`.
+  that only matters after the drop (XPRAM) is already per user, in
+  `/var/lib/macbox/main/USER`.
 - **Shared:** the ROM, the macbox binary, `/etc/macbox/prefs` defaults,
   read-only shared Mac volumes (a CD-ROM image, an "Applications" volume)
   that every box opens read-only, and the network (each box has its own

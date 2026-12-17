@@ -383,11 +383,11 @@ Not done / known limits:
   networking, an open `.LinuxPTY` session, a Remote Toolbox request in
   progress, a Mac in a desktop window (`MACBOX_DESKTOP`; use the full
   screen or `--headless`).
-- Two clones of the same user both serve the Remote Toolbox socket
-  `/run/macbox/UID/socket`: the later one replaces the earlier one's
-  socket (only a socket is ever unlinked), so `macalert` and friends reach
-  the clone started last.
-- Clones share the ExtFS directory (`extfs /home/mac`): it is host files,
+- (Before the sandbox merge two clones of the same user shared the Remote
+  Toolbox socket. Each clone is now its own instance with its own socket,
+  `/run/macbox/UID/INSTANCE-NAME/toolbox`; `MACBOX_INSTANCE` picks one for
+  `mactool`, docs/remote-toolbox.md.)
+- Clones share the ExtFS directory (`extfs ~/Mac`): it is host files,
   not copy-on-write; two clones writing the same Unix file see each
   other's writes.
 - slirp TCP connections do not survive a restore (section 4).
@@ -504,6 +504,15 @@ makes the snapshot wait ("a writable floppy disk is inserted"); use
 `floppy *PATH` or a read-only image. Floppy images are part of the prefs
 binding and of the identity check (`FLPB`). CD-ROMs with a medium are
 refused as before; the ExtFS directory is shared, as before.
+
+Under the sandbox (docs/sandbox.md 2.9): the snapshot directory, the
+control FIFO and the deltas are opened before the sandbox, in Linux's own
+mount namespace; macbox's Landlock domain then allows plain files in the
+snapshot directory (by its descriptor) and a clone's `DELTA.xpram`. A
+clone is its own sandbox instance, `INSTANCE-NAME` for `--overlay
+NAME.delta` (lock, cgroup, state folder, Remote Toolbox socket), so clones
+no longer share a socket. Keep snapshots and deltas outside `/tmp`: the
+Mac's `/tmp` is its own.
 
 Remaining trust limits:
 - Snapshots are authenticated only by who owns the file; there is no

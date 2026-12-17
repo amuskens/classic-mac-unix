@@ -1,0 +1,127 @@
+#!/bin/sh
+# macbox-run: start, stop and list the extra Macs of /etc/macbox/instances
+# (docs/sandbox.md). Each runs in its own sandbox with its own disk, XPRAM,
+# share, network (slirp) and pseudo-terminals.
+#
+#   doas /usr/sbin/macbox-run NAME [--fg]   start the Mac NAME (background;
+#                                           log in /var/log/macbox-NAME.log)
+#   doas /usr/sbin/macbox-run --stop NAME   stop it (SIGTERM: the whole box ends)
+#   macbox-run --list                       which Macs exist and run
+# (doas matches the command as typed: give the full path, as doas.conf has it)
+#
+# /etc/macbox/instances/NAME is a macbox prefs file owned by root. It must
+# have a line "#@user LOGIN": the user the Mac runs as; only that user (or
+# root) may start it. Per-Mac folders are made in /var/lib/macbox/NAME
+# (root's): state/ (XPRAM) and share/ (the Mac's "Unix" volume), both that
+# user's; existing ones that belong to anybody else are refused, never
+# handed over. The Linux Terminal is off for these Macs unless the file
+# says "nolinuxterminal false" (and, as they have no screen to ask on,
+# "linuxterminalconfirm false"; docs/sandbox.md).
+set -u
+die() { echo "macbox-run: $*" >&2; exit 1; }
+inst=/etc/macbox/instances
+# The pid in /run/macbox/NAME.pid is that Mac's only if the process still
+# carries MACBOX_RUN=NAME in its environment (a pid can be reused after a
+# crash; root then must not signal some other process)
+pid_of() {
+    p=$(cat "/run/macbox/$1.pid" 2>/dev/null) || return 1
+    case $p in ''|*[!0-9]*) return 1;; esac
+    tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "MACBOX_RUN=$1" || return 1
+    echo "$p"
+}
+running() { pid_of "$1" > /dev/null; }
+case "${1:-}" in
+--list)
+    for f in "$inst"/*; do
+        [ -f "$f" ] || continue
+        n=${f##*/}
+        if [ "$(id -u)" != 0 ]; then
+            # (a user cannot read root's /proc/PID/environ)
+            [ -s "/run/macbox/$n.pid" ] && [ -d "/proc/$(cat "/run/macbox/$n.pid")" ] &&
+                echo "$n: running (pid $(cat "/run/macbox/$n.pid"))" || echo "$n: stopped"
+        elif running "$n"; then echo "$n: running (pid $(pid_of "$n"))"; else echo "$n: stopped"; fi
+    done
+    exit 0;;
+--stop)
+    [ "$(id -u)" = 0 ] || die "run it with doas: doas /usr/sbin/macbox-run --stop NAME"
+    n=${2:-}; [ -f "$inst/$n" ] || die "no Mac '$n'"
+    owner=$(awk '$1 == "#@user" { print $2; exit }' "$inst/$n")
+    [ "${DOAS_USER:-root}" = root ] || [ "${DOAS_USER:-}" = "$owner" ] || die "$n belongs to $owner"
+    p=$(pid_of "$n") || die "$n is not running"
+    kill -TERM "$p" && echo "macbox-run: stopping $n"
+    exit 0;;
+''|-*) die "usage: doas /usr/sbin/macbox-run NAME [--fg] | doas /usr/sbin/macbox-run --stop NAME | macbox-run --list";;
+esac
+[ "$(id -u)" = 0 ] || die "run it with doas: doas /usr/sbin/macbox-run $1"
+name=$1
+case "$name" in *[!A-Za-z0-9_-]*) die "bad name '$name'";; esac
+conf=$inst/$name
+[ -f "$conf" ] && [ ! -L "$conf" ] || die "no Mac '$name' ($conf)"
+[ "$(stat -c %u "$conf")" = 0 ] || die "$conf must belong to root (macbox reads it as root)"
+[ -x /usr/bin/macbox ] && [ -f /etc/macbox/ROM ] || die "macbox or its ROM is not installed"
+caller=${DOAS_USER:-root}
+owner=$(awk '$1 == "#@user" { print $2; exit }' "$conf")
+# Every instance names its user: without one, whoever started it would get
+# its disk and (before) its folders handed over (red-team E4)
+[ -n "$owner" ] || die "$conf has no '#@user LOGIN' line: refusing (an instance must name its user)"
+[ "$owner" != root ] || die "refusing to run a Mac as root (name a user in '#@user LOGIN' in $conf)"
+[ "$caller" = root ] || [ "$caller" = "$owner" ] || die "$name belongs to $owner"
+ids=$(awk -F: -v u="$owner" '$1 == u && $3 != 0 { print $3 ":" $4 }' /etc/passwd)
+[ -n "$ids" ] || die "no user '$owner'"
+running "$name" && die "$name is already running"
+grep -q "^instance[[:space:]]\+$name\$" "$conf" || die "$conf needs the line 'instance $name'"
+
+dir=/var/lib/macbox/$name
+mkdir -p /var/lib/macbox "$dir" /run/macbox
+chown 0:0 /var/lib/macbox "$dir"; chmod 0755 /var/lib/macbox "$dir"
+uid=${ids%%:*}
+for d in state share; do
+    [ -L "$dir/$d" ] && die "$dir/$d is a symbolic link"
+    if [ -d "$dir/$d" ]; then
+        # never hand another user's (or root's) existing folder over
+        [ "$(stat -c %u "$dir/$d")" = "$uid" ] || die "$dir/$d belongs to uid $(stat -c %u "$dir/$d"), not $owner ($uid); refusing"
+    else
+        mkdir -m 0700 "$dir/$d" && chown "$ids" "$dir/$d" || die "cannot make $dir/$d"
+    fi
+    chmod 0700 "$dir/$d"
+done
+# No Linux Terminal unless the instance asks for it: Mac code can open a
+# shell itself, so the Terminal widens what the Mac can reach
+# (docs/sandbox.md, "Threat model")
+term=
+grep -q '^nolinuxterminal[[:space:]]' "$conf" || term="--nolinuxterminal true"
+# Disks: must exist. Block devices get the same Shutdown Check treatment as
+# the console Mac (macbox-start): mounted on a fresh folder only root can
+# enter (never in /tmp, where a user could plant a link), nosuid/nodev/noexec.
+for DISK in $(awk '$1 == "disk" { sub(/^\*/, "", $2); print $2 }' "$conf"); do
+    [ -e "$DISK" ] || die "$name: no disk $DISK"
+    if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
+        /usr/bin/hfsclean "$DISK" > /dev/null; was_dirty=$?
+        m=$(mktemp -d /run/macbox-mnt.XXXXXX) || die "mktemp"
+        if mount -t hfs -o nosuid,nodev,noexec "$DISK" "$m" 2>/dev/null; then
+            rm -f "$m/Shutdown Check"; umount "$m"
+        fi
+        rmdir "$m"
+        [ $was_dirty = 10 ] && /usr/bin/hfsclean -d "$DISK" > /dev/null
+    fi
+done
+for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
+grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
+ulimit -s 512
+log=/var/log/macbox-$name.log
+cd /
+export MACBOX_RUN=$name
+# The log goes through macbox-logcap (at most 4 MB: Mac code can print as
+# much as it likes, and the log is on the root file system)
+if [ "${2:-}" = --fg ]; then
+    set -o pipefail
+    nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" $term 2>&1 | macbox-logcap "$log"
+    echo "macbox-run: $name exited with status $? (log $log)"
+    exit 0
+fi
+f=/run/macbox/$name.logfifo
+rm -f "$f"; mkfifo -m 600 "$f" || die "mkfifo $f"
+setsid macbox-logcap "$log" < "$f" > /dev/null 2>&1 &
+setsid nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" $term > "$f" 2>&1 < /dev/null &
+echo $! > "/run/macbox/$name.pid"
+echo "macbox-run: $name started (pid $!, as $owner, log $log)"

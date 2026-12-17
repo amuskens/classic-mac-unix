@@ -359,6 +359,28 @@ static void client_gone(int slot)
 	clients[slot] = NULL;
 }
 
+/* Is PID in a Mac's box (the cgroup macbox-NAME, docs/sandbox.md)? */
+static int in_mac_box(pid_t pid)
+{
+	char p[48], buf[256];
+	snprintf(p, sizeof p, "/proc/%d/cgroup", (int)pid);
+	int fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 1;		/* gone or unreadable: do not trust it */
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n < 0)
+		return 1;
+	/* Empty: no cgroup v2 hierarchy has been mounted yet (the kernel
+	 * shows the "0::" line only after the first mount), so no Mac's box
+	 * exists; macbox mounts cgroup2 before it makes one. Desk's own
+	 * programs start that early. */
+	if (n == 0)
+		return 0;
+	buf[n] = 0;
+	return strstr(buf, "::/macbox-") != NULL;
+}
+
 static void accept_client(void)
 {
 	int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -369,6 +391,16 @@ static void accept_client(void)
 	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) < 0 ||
 	    (cr.uid != 0 && cr.uid != getuid() && !(sess_uid && cr.uid == sess_uid))) {
 		LOG("refused a client (uid %d)", (int)cr.uid);
+		close(fd);
+		return;
+	}
+	/* Nothing from inside a Mac's sandbox but macbox itself, which
+	 * connects while it is still root (red-team E2: Mac code can drive a
+	 * Linux Terminal shell; a shell must not put windows on the screen
+	 * that take the keyboard). The shells do not see /run/desk at all
+	 * (their /run is private); this is the second check. */
+	if (cr.uid != 0 && in_mac_box(cr.pid)) {
+		LOG("refused a client from a Mac's sandbox (pid %d, uid %d)", (int)cr.pid, (int)cr.uid);
 		close(fd);
 		return;
 	}

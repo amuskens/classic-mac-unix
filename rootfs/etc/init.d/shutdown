@@ -7,12 +7,18 @@
 # The supervisor first, or it would start a new Mac (docs/crash-handling.md):
 # on SIGTERM it stops macbox and does not restart it.
 sup=$(cat /run/macbox/supervisor.pid 2>/dev/null) && kill -TERM "$sup" 2>/dev/null && usleep 200000
-pid=$(pidof macbox) && {
-    echo "shutdown: stopping macbox"
-    kill -TERM $pid 2>/dev/null
+# (every Mac: the console one and those of macbox-run; macbox-pid, not
+# pidof, which also lists the sandbox's macbox-ns/-init/-pty processes)
+pids=$(macbox-pid) && {
+    echo "shutdown: stopping macbox ($pids)"
+    kill -TERM $pids 2>/dev/null
     i=0
-    while [ -d /proc/$pid ] && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
-    kill -KILL $pid 2>/dev/null && usleep 200000
+    while [ $i -lt 50 ]; do
+        alive=; for p in $pids; do [ -d /proc/$p ] && alive=1; done
+        [ -n "$alive" ] || break
+        usleep 100000; i=$((i + 1))
+    done
+    kill -KILL $pids 2>/dev/null && usleep 200000
 }
 # The native desktop (docs/desktop.md): its programs, then the server
 # (which puts the console back into text mode on SIGTERM)

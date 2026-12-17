@@ -30,6 +30,7 @@ macbox's exit status says what happened (`macbox/basilisk/macbox_exit.h`).
 | 6 | SIGTRAP that is not the Mac's | crash |
 | 7 | a Mac exception macbox could not hand to Mac OS (bad vector or stack, or the handler keeps returning to the same instruction) | crash |
 | 8 | Basilisk's own fatal errors: everything that calls `QuitEmulator()` (bogus EMUL_OP, illegal SCSIDispatch selector, ExtFS or audio data block setup failure; "FATAL: ..." in the log) | crash |
+| 9 | the sandbox refused to start the Mac (a layer the kernel cannot apply, an unsafe disk or folder, the instance already running; docs/sandbox.md) | shows the `REFUSING` line and waits for the restart keys or `macbox-restart`; no automatic restarts |
 | 80 | the Mac was shut down (the PowerOff trap) | `poweroff` |
 | 81 | restart forced by the user (restart keys, "not responding" box, a system error box whose Restart hung) | crash report, starts it again at once |
 | 128+n | killed by signal n | crash (`macbox-restart`: forced restart) |
@@ -41,6 +42,12 @@ status 8; the Mac's restart (EMUL_OP RESET after the boot) calls
 supervisor counts an exit 0 less than `MACBOX_MIN_RUN` (10) seconds after
 the start as a crash ("the Mac restarted only N s after it started"), so a
 Mac that "restarts" at once for ever is not run in a tight loop.
+
+The status is not proof of what happened: Mac code runs natively in macbox
+and may call `exit` with any status (docs/sandbox.md). 80 then powers
+Linux off, as Special > Shut Down would; 9 stops the automatic restarts.
+The supervisor sends macbox's output through `macbox-logcap` (at most
+4 MB, docs/sandbox.md), over a FIFO so that its `$!` is macbox itself.
 
 ## The supervisor
 

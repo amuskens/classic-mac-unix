@@ -13,8 +13,11 @@
  *   macpaste
  *   mactool ping | mactool COMMAND ARGS...
  *
- * They talk to the macbox of the calling user through its Unix socket
- * ($MACBOX_TOOLBOX, default /run/macbox/<uid>/toolbox). Exit status of the
+ * They talk to one of the calling user's Macs through its Unix socket:
+ * $MACBOX_TOOLBOX if set ("off": none), else
+ * /run/macbox/<uid>/$MACBOX_INSTANCE/toolbox, else the only Mac of the user
+ * that runs (with several, the console Mac "main"). In a Mac's Linux
+ * Terminal both are set to that Mac. Exit status of the
  * dialogs: the 0-based index of the button that was clicked (the first
  * button, the default, is 0); errors use the codes in usage() below.
  *
@@ -29,6 +32,8 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include <poll.h>
 #include <time.h>
 
@@ -148,8 +153,36 @@ static const char *sock_path(void)
 {
 	static char path[108];
 	const char *e = getenv("MACBOX_TOOLBOX");
-	if (e && *e) return e;
-	snprintf(path, sizeof path, "/run/macbox/%d/toolbox", (int)getuid());
+	if (e && *e) {
+		if (strcmp(e, "off") == 0)
+			die(X_UNAVAIL, "no Remote Toolbox here (MACBOX_TOOLBOX=off)%s", "");
+		return e;
+	}
+	const char *inst = getenv("MACBOX_INSTANCE");
+	if (inst && *inst) {
+		if (strchr(inst, '/') || strcmp(inst, ".") == 0 || strcmp(inst, "..") == 0)
+			die(X_USAGE, "bad MACBOX_INSTANCE %s", inst);
+		snprintf(path, sizeof path, "/run/macbox/%d/%s/toolbox", (int)getuid(), inst);
+		return path;
+	}
+	/* the user's Macs that run: one socket each */
+	char dir[48], found[64] = "", p[108];
+	int n = 0, have_main = 0;
+	snprintf(dir, sizeof dir, "/run/macbox/%d", (int)getuid());
+	DIR *d = opendir(dir);
+	struct dirent *de;
+	struct stat st;
+	while (d && (de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.' || strlen(de->d_name) > 40) continue;
+		snprintf(p, sizeof p, "%s/%s/toolbox", dir, de->d_name);
+		if (lstat(p, &st) != 0 || !S_ISSOCK(st.st_mode)) continue;
+		if (strcmp(de->d_name, "main") == 0) have_main = 1;
+		if (!n++) snprintf(found, sizeof found, "%s", de->d_name);
+	}
+	if (d) closedir(d);
+	if (n > 1 && !have_main)
+		die(X_USAGE, "several of your Macs run; say which with MACBOX_INSTANCE=NAME%s", "");
+	snprintf(path, sizeof path, "%s/%s/toolbox", dir, n == 1 ? found : "main");
 	return path;
 }
 

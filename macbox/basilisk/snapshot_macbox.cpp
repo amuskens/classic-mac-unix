@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <linux/fs.h>
 #include <pwd.h>
+#include <ctype.h>
 #include <sys/auxv.h>
 #include <elf.h>
 #include <link.h>
@@ -325,15 +326,26 @@ bool snapshot_restoring(void) { return opt_restore != NULL; }
  *  directories such as /tmp are fine as ancestors, not as the directory).
  */
 
+// (looked up once, at the first call in snapshot_early_init: later, under
+// the sandbox, /etc/passwd is out of macbox's reach and getpwnam fails;
+// a delta made after a snapshot was then left root's)
 static void owner_ids(uid_t &uid, gid_t &gid)
 {
-	uid = geteuid();
-	gid = getegid();
-	const char *name = MacboxUserName ? MacboxUserName() : NULL;
-	if (name) {
-		struct passwd *pw = getpwnam(name);
-		if (pw) { uid = pw->pw_uid; gid = pw->pw_gid; }
+	static bool known;
+	static uid_t ouid;
+	static gid_t ogid;
+	if (!known) {
+		ouid = geteuid();
+		ogid = getegid();
+		const char *name = MacboxUserName ? MacboxUserName() : NULL;
+		if (name) {
+			struct passwd *pw = getpwnam(name);
+			if (pw) { ouid = pw->pw_uid; ogid = pw->pw_gid; known = true; }
+		} else
+			known = true;
 	}
+	uid = ouid;
+	gid = ogid;
 }
 
 static void split_path(const char *path, std::string &dir, std::string &base)
@@ -478,12 +490,25 @@ static void give_to_owner(int fd)
 		fchown(fd, uid, gid);
 }
 
+static int snap_dirfd = -1;		// snapshot directory (snapshots, screenshots)
+static std::string snap_dir;	// its real path
+
+// The snapshot directory's descriptor, for the sandbox's Landlock rule
+// (docs/sandbox.md, "Snapshots"); -1 if there is none
+int snapshot_dir_fd(void) { return snap_dirfd; }
+
 int snapshot_open_private(const char *path, bool create_new, std::string &why)
 {
 	std::string dir, base;
 	split_path(path, dir, base);
 	if (base.empty() || base == "." || base == "..") { why = "not a file name"; return -1; }
-	int dfd = open_dir(dir.c_str(), why);
+	// A file in the snapshot directory (the origin's delta after a
+	// snapshot): through the descriptor opened and checked at start. Under
+	// the sandbox a new walk from "/" would need Landlock's read-directory
+	// right on every folder on the way, and in the Mac's mount namespace
+	// /tmp is another folder (docs/sandbox.md, "Snapshots")
+	int dfd = snap_dirfd >= 0 && dir == snap_dir ? fcntl(snap_dirfd, F_DUPFD_CLOEXEC, 0) : open_dir(dir.c_str(), why);
+	if (dfd < 0 && snap_dirfd >= 0 && dir == snap_dir) why = strerror(errno);
 	if (dfd < 0) return -1;
 	int fd = openat(dfd, base.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	bool created = fd >= 0;
@@ -546,9 +571,7 @@ static std::vector<snap_chunk> chunks;
 static uint32 fb_addr, fb_len, fb_x, fb_y, fb_bpp, fb_bpr;
 static uint32 scratch_addr;
 static int ctl_fd = -1;
-static int snap_dirfd = -1;		// snapshot directory (snapshots, screenshots)
 static std::string save_name;	// --snapshot-save: its name in there
-static std::string snap_dir;	// its real path
 
 static bool find_chunk(const char *tag, SnapReader &r)
 {
@@ -753,10 +776,34 @@ struct dir_file {
 	void abort_(void) { unlinkat(snap_dirfd, tmp.c_str(), 0); }
 };
 
+// A clone (--restore) runs alongside the origin and other clones of the
+// same prefs: give it its own instance ("main" with --overlay a.delta:
+// "main-a"), so that the sandbox's lock, cgroup, state folder and Remote
+// Toolbox socket are its own (docs/sandbox.md, "Snapshots")
+void snapshot_clone_instance(void)
+{
+	if (!opt_restore || !opt_overlay)
+		return;
+	const char *inst = PrefsFindString("instance");
+	std::string dir, base, name = inst && *inst ? inst : "main";
+	split_path(opt_overlay, dir, base);
+	if (base.size() > 6 && base.compare(base.size() - 6, 6, ".delta") == 0)
+		base.erase(base.size() - 6);
+	name += "-";
+	for (size_t i = 0; i < base.size(); i++)
+		name += isalnum((unsigned char)base[i]) || base[i] == '_' ? base[i] : '-';
+	if (name.size() > 32)
+		name.erase(32);
+	PrefsReplaceString("instance", name.c_str());
+	printf("macbox: clone of a snapshot: instance %s\n", name.c_str());
+}
+
 bool snapshot_early_init(void)
 {
 	if (!active)
 		return true;
+	uid_t ou; gid_t og;
+	owner_ids(ou, og);			// now, before the sandbox (see owner_ids)
 	uint32 rs, rc, r64;
 	rom_ident(rs, rc, r64);			// now, while still root (cached)
 	if (opt_save || opt_ctl) {

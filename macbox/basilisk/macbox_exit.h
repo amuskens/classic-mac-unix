@@ -16,6 +16,10 @@ enum {
 	MACBOX_EXIT_FATAL = 8,		// Basilisk's own fatal errors (QuitEmulator(): bogus
 					// EMUL_OP, illegal SCSIDispatch selector, ExtFS or
 					// audio init failure)
+	MACBOX_EXIT_REFUSED = 9,	// the sandbox refused to start the Mac (a layer this
+					// kernel cannot apply, an unsafe disk or folder, the
+					// instance already running; docs/sandbox.md): starting
+					// again would only be refused again
 	MACBOX_EXIT_SHUTDOWN = 80,	// the Mac was shut down (Special > Shut Down)
 	MACBOX_EXIT_FORCED = 81,	// restart forced by the user (restart keys, "not responding" box)
 };

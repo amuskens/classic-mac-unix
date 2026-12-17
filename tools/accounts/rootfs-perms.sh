@@ -21,4 +21,10 @@ while read -r uid gid home; do
     mkdir -p ".$home"
     chown -R "$uid:$gid" ".$home"
     chmod 0700 ".$home"
+    # the Mac's "Unix" volume (extfs ~/Mac in /etc/macbox/prefs)
+    [ -d ".$home/Mac" ] && chmod 0700 ".$home/Mac"
 done
+# Per-Mac state folders (docs/sandbox.md): root's; macbox makes the users'
+# folders inside, so a user cannot swap one for a link
+mkdir -p var/lib/macbox
+chmod 0755 var/lib var/lib/macbox

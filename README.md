@@ -63,7 +63,13 @@ System 7 will use Retro68 from `~/repo/toolchain`.
    ADB/evdev, Ethernet/AppleTalk (tap), SCSI passthrough (SG_IO), serial, sound.
 5. **Host integration**: Linux volume on the Mac desktop, clipboard, terminal app,
    local TLS proxy for classic browsers.
-6. Multiple macboxes and a window server.
+6. Multiple macboxes and a window server. Sandboxing and several Macs at
+   once (one on the screen, others without one): done, docs/sandbox.md.
+   The Mac's "Unix" volume is the folder `~/Mac`, not the whole home
+   folder: Mac programs cannot change the user's settings or startup files.
+   Any Mac program can use the Linux Terminal while it is on, so Linux asks
+   on the screen before the first shell of each session, and extra Macs
+   (`macbox-run`) have no Terminal by default.
 
 ## Status and roadmap
 

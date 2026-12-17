@@ -42,6 +42,7 @@ bool ScreenSnapshotPPM(int fd);		// fd: a new file in the snapshot directory
 // snapshot_macbox.cpp, called from main_macbox.cpp (small marked hooks)
 extern volatile int snapshot_emulop_depth;	// EMUL_OPs in progress
 void snapshot_parse_args(int argc, char **argv);	// consumes its options (sets them NULL)
+void snapshot_clone_instance(void);	// right after PrefsInit: a clone's own instance name
 bool snapshot_early_init(void);		// after PrefsInit/SysInit, before RAM/scratch mmap and InitAll
 void *snapshot_scratch_addr(void);	// fixed address for ScratchMem when restoring, else NULL
 bool snapshot_restoring(void);

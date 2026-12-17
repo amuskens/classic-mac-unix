@@ -5,6 +5,11 @@
  *  come from evdev (grabbed exclusively, so the Linux console doesn't also
  *  see the keystrokes).
  *
+ *  "fbdevicefile none" runs the Mac without a screen or input (a second Mac
+ *  next to the one on the console, docs/sandbox.md): QuickDraw draws into an
+ *  offscreen 640x480x8 buffer. Creating STATEDIR/screenshot makes the input
+ *  thread write STATEDIR/screen.ppm (and delete the request).
+ *
  *  Part of macbox. Uses Basilisk II's video/ADB core (GPL v2).
  */
 
@@ -36,6 +41,31 @@ using std::vector;
 
 #include "keymap_adb.h"
 #include "snapshot.h"
+#include "user_macbox.h"
+
+static bool offscreen = false;
+static uint8 *off_screen;
+static uint8 off_pal[256 * 3];
+static const int OFF_W = 640, OFF_H = 480;
+
+static void offscreen_shot(void)
+{
+	const char *sd = MacboxStateDir();
+	if (!offscreen || !sd) return;
+	char req[300], out[300], tmp[310];
+	snprintf(req, sizeof req, "%s/screenshot", sd);
+	if (access(req, F_OK) < 0) return;
+	unlink(req);
+	snprintf(out, sizeof out, "%s/screen.ppm", sd);
+	snprintf(tmp, sizeof tmp, "%s.part", out);
+	FILE *f = fopen(tmp, "w");
+	if (!f) return;
+	fprintf(f, "P6\n%d %d\n255\n", OFF_W, OFF_H);
+	for (int i = 0; i < OFF_W * OFF_H; i++)
+		fwrite(off_pal + off_screen[i] * 3, 1, 3, f);
+	fclose(f);
+	rename(tmp, out);
+}
 
 static int fb_fd = -1;
 static uint8 *fb_base;
@@ -102,6 +132,10 @@ static void warn_no_clut(const char *why)
 
 void fbdev_monitor_desc::set_palette(uint8 *pal, int num)
 {
+	if (offscreen) {
+		if (num > 0) memcpy(off_pal, pal, (num > 256 ? 256 : num) * 3);
+		return;
+	}
 	if (num <= 0)
 		return;
 	if (fb_no_clut) {
@@ -206,6 +240,15 @@ static void open_input_devices(void)
 	closedir(d);
 }
 
+// The Linux Terminal's confirmation (sandbox_macbox.cpp): macbox lets go
+// of its exclusive hold on the input devices while the sandbox's helper
+// process asks the user, and takes it back afterwards
+void VideoInputGrab(bool on)
+{
+	for (size_t i = 0; i < input_fds.size(); i++)
+		ioctl(input_fds[i], EVIOCGRAB, on ? 1 : 0);
+}
+
 static void *input_func(void *arg)
 {
 	sigset_t set;
@@ -227,6 +270,7 @@ static void *input_func(void *arg)
 		// Also the tick thread's watchdog: this thread wakes at least
 		// every 100 ms, independently of the tick thread's sleep.
 		macbox_tick_watchdog();
+		offscreen_shot();
 		CrashPoll();	// restart keys, hang watchdog (docs/crash-handling.md)
 		if (poll(pfds.data(), pfds.size(), 100) <= 0)
 			continue;
@@ -307,6 +351,37 @@ bool VideoInit(bool classic)
 	} else {
 	const char *dev = PrefsFindString("fbdevicefile");
 	if (!dev || !*dev) dev = "/dev/fb0";
+	if (strcmp(dev, "none") == 0) {
+		// No screen, no keyboard or mouse: an offscreen 8-bit buffer
+		offscreen = true;
+		// (with slack after the screen like a real frame buffer: the ROM's
+		// screen fill runs one row past the end; it faulted without it)
+		off_screen = (uint8 *)mmap(NULL, OFF_W * OFF_H + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (off_screen == MAP_FAILED) { perror("macbox: offscreen buffer"); return false; }
+		for (int i = 0; i < 256; i++) memset(off_pal + i * 3, 255 - i, 3);
+		video_mode mode;
+		mode.x = OFF_W;
+		mode.y = OFF_H;
+		mode.resolution_id = 0x80;
+		mode.depth = VDEPTH_8BIT;
+		mode.bytes_per_row = OFF_W;
+		mode.user_data = 0;
+		vector<video_mode> modes;
+		modes.push_back(mode);
+		fb_fix.visual = FB_VISUAL_PSEUDOCOLOR;
+		fbdev_monitor_desc *monitor = new fbdev_monitor_desc(modes, mode.depth, mode.resolution_id);
+		monitor->set_mac_frame_base(Host2MacAddr(off_screen));
+		VideoMonitors.push_back(monitor);
+		printf("macbox: no screen (fbdevicefile none): offscreen %dx%d, 8 bpp at 0x%08x, no input devices\n",
+		       OFF_W, OFF_H, (unsigned)Host2MacAddr(off_screen));
+		ADBSetRelMouseMode(true);
+		pthread_attr_t attr;		// the input thread still runs the tick watchdog
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, 128 * 1024);
+		input_thread_active = pthread_create(&input_thread, &attr, input_func, NULL) == 0;
+		pthread_attr_destroy(&attr);
+		return true;
+	}
 	fb_fd = open(dev, O_RDWR);
 	if (fb_fd < 0) { fprintf(stderr, "macbox: cannot open %s: %s\n", dev, strerror(errno)); return false; }
 	if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0 || ioctl(fb_fd, FBIOGET_FSCREENINFO, &fb_fix) < 0) {
@@ -380,6 +455,7 @@ void VideoExit(void)
 		close(input_fds[i]);
 	}
 	input_fds.clear();
+	if (offscreen) return;
 	if (!headless)
 		console_graphics(false);
 	if (fb_base && fb_base != MAP_FAILED) munmap(fb_base, fb_map_len);
@@ -387,7 +463,7 @@ void VideoExit(void)
 	fb_fd = -1;
 }
 
-void VideoQuitFullScreen(void) { if (!desk_mode && !headless) console_graphics(false); }
+void VideoQuitFullScreen(void) { if (!offscreen && !desk_mode && !headless) console_graphics(false); }
 void VideoInterrupt(void) {}
 void VideoRefresh(void) {}
 
@@ -401,6 +477,10 @@ bool ScreenSnapshotSave(SnapBuf &b)
 {
 	if (desk_mode) {	// the screen is a desktop window (video_desk.cpp): not supported
 		snapshot_refusal = "the Mac is in a desktop window (snapshots need the full screen or --headless)";
+		return false;
+	}
+	if (offscreen) {	// fbdevicefile none (a macbox-run Mac without a screen)
+		snapshot_refusal = "the Mac has no screen (fbdevicefile none; snapshots need the full screen or --headless)";
 		return false;
 	}
 	uint32 bpp = fb_var.bits_per_pixel;

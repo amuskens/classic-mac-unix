@@ -267,8 +267,9 @@ note("Mac agent running")
 if uid == "0":
     # root (rootshell) is served by every box (SO_PEERCRED), but mactool
     # looks for root's own /run/macbox/0: point it at the box's socket
-    rc, out = sh("ls -d /run/macbox/[1-9]*/toolbox | head -1")
-    sock = out.strip().splitlines()[-1].strip() if out.strip() else "/run/macbox/0/toolbox"
+    # (one socket per Mac: /run/macbox/<uid>/<instance>/toolbox)
+    rc, out = sh("ls -d /run/macbox/[1-9]*/*/toolbox | head -1")
+    sock = out.strip().splitlines()[-1].strip() if out.strip() else "/run/macbox/0/main/toolbox"
     sh(f"export MACBOX_TOOLBOX={sock}")
     note(f"root shell: MACBOX_TOOLBOX={sock}")
 time.sleep(25)        # let the Finder and Note Pad settle
@@ -340,22 +341,35 @@ if want("dialog"):
            and "shell='/bin/sh'" in txt and "admin='0'" in txt and "ssh='1'" in txt, txt.strip().replace("\n", " | ")[-160:])
 
 if want("file"):
-    sh("mkdir -p /home/mac/Projects && echo hello > /home/mac/Projects/readme.txt")
-    sh("rm -f /tmp/f1; (macfile open --dir /home/mac/Projects > /tmp/f1.txt; echo $? > /tmp/f1) &")
+    sh("mkdir -p /home/mac/Mac/Projects && echo hello > /home/mac/Mac/Projects/readme.txt")
+    sh("rm -f /tmp/f1; (macfile open --dir /home/mac/Mac/Projects > /tmp/f1.txt; echo $? > /tmp/f1) &")
     last_req, pos = button_pos(last_req, 60)
     time.sleep(6)
     shot("06-macfile-open")
     key("ret", 2)
     out = wait_file("/tmp/f1")
     rc, txt = sh("cat /tmp/f1.txt")
-    record("macfile open -> Linux path", out.strip().endswith("0") and "/home/mac/Projects/readme.txt" in txt, txt.strip()[-80:])
+    record("macfile open -> Linux path", out.strip().endswith("0") and "/home/mac/Mac/Projects/readme.txt" in txt, txt.strip()[-80:])
     sh("rm -f /tmp/f2; (macfile save --name 'report.txt' > /tmp/f2.txt; echo $? > /tmp/f2) &")
     time.sleep(10)
     shot("07-macfile-save")
     key("ret", 2)
     out = wait_file("/tmp/f2")
     rc, txt = sh("cat /tmp/f2.txt")
-    record("macfile save -> Linux path", out.strip().endswith("0") and txt.strip().endswith("/home/mac/report.txt"), txt.strip()[-80:])
+    record("macfile save -> Linux path", out.strip().endswith("0") and txt.strip().endswith("/home/mac/Mac/report.txt"), txt.strip()[-80:])
+    # a symbolic link in the share is never in a returned path (the Linux
+    # program would write wherever it points; docs/remote-toolbox.md)
+    sh("ln -sfn Projects /home/mac/Mac/Lnk; chown -h 501:20 /home/mac/Mac/Lnk")
+    sh("rm -f /tmp/f3; (macfile open --dir /home/mac/Mac/Lnk > /tmp/f3.txt 2>&1; echo $? > /tmp/f3) &")
+    last_req, pos = button_pos(last_req, 60)
+    time.sleep(6)
+    shot("07b-macfile-open-link")
+    key("ret", 2)
+    out = wait_file("/tmp/f3")
+    rc, txt = sh("cat /tmp/f3.txt; grep -c 'through a symbolic link' /var/log/macbox.log")
+    record("macfile open through a link in the share -> no path (exit 2)", out.strip().endswith("2") and "/home/mac" not in txt,
+           (out.strip()[-3:] + " " + txt.strip().replace("\n", " | "))[-120:])
+    sh("rm -f /home/mac/Mac/Lnk")
 
 if want("cancel"):
     sh("macalert 'This alert goes away when its Linux program is killed' & echo $! > /tmp/apid")
@@ -398,17 +412,17 @@ if want("perm"):
     # while macbox is still root and handed over; docs/remote-toolbox.md)
     rc, out = sh("pidof macbox >/dev/null && awk '/^Uid:/ {print $2}' /proc/$(pidof macbox | cut -d' ' -f1)/status")
     box_uid = out.strip().splitlines()[-1].strip() if out.strip() else "?"
-    rc, out = sh(f"stat -c '%u:%g %a %F' /run/macbox/{box_uid} /run/macbox/{box_uid}/toolbox")
+    rc, out = sh(f"stat -c '%u:%g %a %F' /run/macbox/{box_uid}/main /run/macbox/{box_uid}/main/toolbox")
     lines = out.strip().splitlines()
     record(f"socket dir and socket belong to the box's user ({box_uid}), 0700/0600",
            len(lines) == 2 and lines[0].startswith(f"{box_uid}:") and " 700 " in lines[0]
            and lines[1].startswith(f"{box_uid}:") and " 600 " in lines[1] and "socket" in lines[1], " | ".join(lines))
     if uid != "0":
-        rc, out = sh("MACBOX_TOOLBOX=/run/macbox/0/toolbox mactool ping")
+        rc, out = sh("MACBOX_TOOLBOX=/run/macbox/0/main/toolbox mactool ping")
         record("root's socket path (none, or not ours) -> exit 69/77", rc in (69, 77), f"rc={rc} {out.strip()[-70:]}")
     else:
         # root shell ("rootshell"): another user against the box's socket
-        d = f"/run/macbox/{box_uid}"
+        d = f"/run/macbox/{box_uid}/main"
         sh("adduser -D -H -s /bin/sh tester 2>/dev/null; id tester")
         rc, out = sh(f"MACBOX_TOOLBOX={d}/toolbox chpst -u tester mactool ping")
         record("other user, private socket dir -> exit 77", rc == 77, f"rc={rc} {out.strip()[-80:]}")

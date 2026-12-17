@@ -42,6 +42,7 @@ using std::string;
 #include "sys.h"
 #include "disk_unix.h"
 #include "user_macbox.h"
+#include "sandbox_macbox.h"
 #include "macbox_exit.h"
 #include "snapshot.h"		// macbox snapshot (docs/snapshots.md)
 
@@ -106,6 +107,7 @@ uint32 InterruptFlags = 0;
 #define M68K_MACOS_F_FASTASM	0x10	// patches/kernel/0070
 #define M68K_MACOS_F_EMULOP		0x20	// patches/kernel/0071
 static int personality_flags;		// 0: SIGILL path for everything
+static bool mac_traps_redirected = false;	// PR_M68K_MACOS_TRAPS is on (main thread)
 static int personality_flags_for_counters(void) { return personality_flags & M68K_MACOS_F_STATS; }
 
 char *vde_sock = NULL;
@@ -1258,12 +1260,17 @@ int main(int argc, char **argv)
 		prof_tab = (prof_ent *)calloc(PROF_SIZE, sizeof(prof_ent));
 
 	PrefsInit(NULL, argc, argv);
+	snapshot_clone_instance();	// a clone is its own Mac for the sandbox (docs/sandbox.md)
 	SysInit();
 	MacboxUserInit(argc, argv);	// --user NAME (docs/accounts.md)
 	// macbox snapshot: restore checks, overlays. After MacboxUserInit: the
-	// snapshot's files are judged against (and created for) the --user
+	// snapshot's files are judged against (and created for) the --user.
+	// Before the sandbox: its directories are opened here, in Linux's own
+	// /tmp, and Landlock then allows the snapshot directory by that
+	// descriptor (docs/sandbox.md, "Snapshots")
 	if (!snapshot_early_init())
 		return 1;
+	MacboxSandboxInit(argc, argv);	// namespaces, shell helper, Landlock (docs/sandbox.md)
 
 	// RAM size
 	RAMSize = PrefsFindInt32("ramsize");
@@ -1419,6 +1426,7 @@ int main(int argc, char **argv)
 				// macbox's code, which shares the address space.
 				bool traps = prctl(PR_M68K_MACOS, PR_M68K_MACOS_TRAPS,
 				                   (unsigned long)RAMBaseMac, (unsigned long)(ROMBaseMac + ROMSize), 0) == 0;
+				mac_traps_redirected = traps;
 				printf("macbox: kernel personality on (A-line and SR fast path, flags %x%s)\n",
 				       fl, traps ? ", Mac TRAPs to Mac vectors" : "");
 			} else
@@ -1466,6 +1474,11 @@ int main(int argc, char **argv)
 	// Everything that needs root is done: become the --user for good
 	// (before snapshot_resume: a snapshot's open files are reopened as the user)
 	MacboxDropPrivileges();
+	// rlimits, seccomp (docs/sandbox.md). With the kernel's TRAP redirection
+	// a TRAP #0 in Mac RAM/ROM never reaches the system-call entry, so the
+	// filter needs no instruction-pointer check (which would also turn off
+	// the kernel's per-system-call allow cache for every call)
+	MacboxSandboxLock(mac_traps_redirected ? 0 : ROMBaseMac + ROMSize);
 	FlushCodeCache(NULL, 0);
 	if (snapshot_restoring())
 		snapshot_resume();		// macbox snapshot: never returns

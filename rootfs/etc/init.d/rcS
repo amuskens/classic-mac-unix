@@ -8,6 +8,13 @@ echo
 # vm.mmap_min_addr stays at the kernel default (4096): ordinary programs
 # cannot map page 0. macbox maps Mac RAM at 0 while it is still root
 # (CAP_SYS_RAWIO) and then drops privileges (docs/accounts.md).
+# Links and files in sticky world-writable folders (/tmp): root does not
+# follow another user's symbolic link, nobody makes hard links to files they
+# cannot write, and root does not open another user's files or FIFOs there
+# with O_CREAT (the kernel defaults are all 0; docs/sandbox.md).
+for s in protected_symlinks=1 protected_hardlinks=1 protected_regular=2 protected_fifos=2; do
+    [ -w "/proc/sys/fs/${s%=*}" ] && echo "${s#*=}" > "/proc/sys/fs/${s%=*}"
+done
 
 # Disk boot (scripts/make-hda.sh): the kernel command line comes from
 # Penguin's prefs on the Mac boot volume. make-hda.sh keeps a copy on this

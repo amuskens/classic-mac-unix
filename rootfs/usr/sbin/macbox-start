@@ -22,7 +22,8 @@ user=${1:-$DOAS_USER}
     { echo "macbox-start: only from a login on the console (tty1) or the desktop" >&2; exit 1; }
 home=$(awk -F: -v u="$user" '$1 == u && $3 != 0 { print $6 }' /etc/passwd)
 [ -n "$home" ] || { echo "macbox-start: no user '$user' (not root)" >&2; exit 1; }
-pidof macbox > /dev/null && { echo "macbox-start: a Mac is running" >&2; exit 1; }
+# (one console Mac at a time: macbox itself refuses a second "main",
+# docs/sandbox.md; other Macs, macbox-run, may run alongside)
 [ -e /run/cmdline-untrusted ] &&
     { echo "macbox-start: the kernel command line was changed (see the boot messages); not starting the Mac" >&2; exit 1; }
 # MACBOX_* from the kernel command line (login and doas clear the environment)
@@ -32,6 +33,9 @@ DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
 # can write it controls the next boot (Penguin's prefs hold the kernel
 # command line; Startup Items and INITs run with the whole machine).
 # make-hda.sh names it in /etc/macbox/bootvol.
+# macbox itself also refuses a whole disk whose partition map holds anything
+# but Mac partitions (the Linux root, another system), and disk paths that go
+# through a symbolic link (docs/sandbox.md, "Disks").
 bootvol=$(cat /etc/macbox/bootvol 2>/dev/null)
 if [ -n "$bootvol" ] && [ -n "$DISK" ] &&
    [ "$(readlink -f "$DISK")" = "$(readlink -f "$bootvol")" ]; then
@@ -65,13 +69,17 @@ if [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
     ramarg="--ramsize $ram"
     echo "macbox: ${mem} MB RAM, Mac gets $ram MB"
 fi
-# The "Unix" volume is the user's home ("extfs ~"); macbox makes ~/.macbox
-cd "$home" 2>/dev/null || cd /
+# The "Unix" volume is the folder Mac in the user's home ("extfs ~/Mac"),
+# XPRAM is in /var/lib/macbox/main/USER: macbox makes both (as the user's,
+# without following links; docs/sandbox.md). The supervisor sends the log
+# through macbox-logcap (at most 4 MB; Mac code can make macbox print).
+cd /
 # macbox-supervise (docs/crash-handling.md) stays root, here in the
 # foreground of the console login, and starts macbox (which drops to USER
 # itself) again when the Mac restarts or crashes; it shows crash messages
 # on the console, watches for the restart keys while no Mac runs, and
-# powers Linux off when the Mac is shut down. In a desktop window the Mac
+# powers Linux off when the Mac is shut down. A sandbox refusal (exit 9)
+# is shown and not retried. In a desktop window the Mac
 # is one window among others: Shut Down ends it (MACBOX_ON_SHUTDOWN=exit)
 # and the supervisor leaves the screen alone.
 if [ -n "$MACBOX_DESKTOP" ]; then
