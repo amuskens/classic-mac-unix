@@ -818,6 +818,12 @@ static void ReplyFile(const FSSpec *fs)
 		n++;
 		dir = pb.dirInfo.ioDrParID;
 	}
+	/* Did not reach the volume (more than 32 folders deep, or an error):
+	   send no components rather than a path that starts in the middle,
+	   which macbox would turn into a wrong but plausible Linux path.
+	   macbox then answers "not in the shared folder". */
+	if (dir != 1)
+		return;
 	for (k = n - 1; k >= 0; k--)
 		ReplyField(RTB_F_COMP, names[k] + 1, names[k][0]);
 }
