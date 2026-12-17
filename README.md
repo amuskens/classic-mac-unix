@@ -103,6 +103,19 @@ Still to build:
   memory its app changes. One ordinary Mac with the Finder stays for browsing
   files and installing software; an "open document" from it must start the
   right app Mac.
+- **Extensions in app Macs:** Color QuickDraw (32-bit) is in the Quadra ROM
+  macbox uses, so every Mac has it. Rather than stripping hard, all app Macs
+  share one standard System Folder (printing, QuickTime, ATM, fonts); because
+  clones start from one snapshot, those pages are shared and an extra
+  extension costs almost nothing per Mac. Only per-session things go
+  (Finder, file sharing). Apps with special needs get a profile with extra
+  extensions. Chooser and page-setup choices live in the base and need an
+  "update all app Macs" tool when changed.
+- **Printing (also needed with one Mac):** macbox cannot reach a printer today
+  (no serial pass-through for ImageWriter/StyleWriter, no AppleTalk for
+  networked LaserWriters). Plan: a "Linux printer" Chooser driver that hands
+  LaserWriter 8's PostScript to Linux over macbox's private channel, to print
+  with Linux or save as PostScript/PDF in the shared folder.
 - **Limits:** on a 68030 the CPU is shared, so two busy Macs each run at about
   half speed; each Mac has its own System 7 and memory partition.
 
