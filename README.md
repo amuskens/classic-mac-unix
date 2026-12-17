@@ -31,6 +31,7 @@ power key (IIcx, maybe Q610); a smart plug for the LC II.
 | `config/busybox.fragment` | static BusyBox |
 | `rootfs/` | initramfs overlay (`/init`, inittab, rcS) |
 | `macbox/` | native m68k Linux programs for the Mac OS sandbox (currently `trapbench`) |
+| `desktop/` | native System 7-inspired Linux desktop on the frame buffer; Macs as windows (`docs/desktop.md`; kernel command line `desktop`) |
 | `scripts/build.sh` | builds `out/vmlinux` and `out/initramfs.cpio.gz` in docker |
 | `scripts/run-qemu.sh` | boots them on QEMU's Quadra 800 |
 
