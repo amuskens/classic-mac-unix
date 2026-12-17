@@ -50,10 +50,13 @@
 #include <sys/wait.h>
 #include <pthread.h>
 #include <dirent.h>
+#include <unistd.h>
+#include <string>
 
 #include "cpu_emulation.h"
 #include "main.h"
 #include "macos_util.h"
+#include "user_macbox.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -300,7 +303,15 @@ static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t 
 	posix_spawn_file_actions_adddup2(&fa, 0, 1);
 	posix_spawn_file_actions_adddup2(&fa, 0, 2);
 	posix_spawn_file_actions_addclosefrom_np(&fa, 3);
-	posix_spawn_file_actions_addchdir_np(&fa, "/root");
+	// macbox: the shells run as the user macbox runs as (docs/accounts.md)
+	const char *u_name = MacboxUserName(), *u_home = MacboxUserHome();
+	if (!u_name) {
+		u_name = getuid() == 0 ? "root" : (getenv("USER") ? getenv("USER") : "mac");
+		u_home = getuid() == 0 ? "/root" : (getenv("HOME") ? getenv("HOME") : "/");
+	}
+	std::string e_home = std::string("HOME=") + u_home, e_user = std::string("USER=") + u_name,
+	            e_logname = std::string("LOGNAME=") + u_name;
+	posix_spawn_file_actions_addchdir_np(&fa, u_home);
 	posix_spawnattr_t attr;
 	posix_spawnattr_init(&attr);
 	sigset_t none, all;
@@ -313,11 +324,11 @@ static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t 
 	char *argv[] = { (char *)"-sh", NULL };
 	char *envp[] = {
 		(char *)"TERM=vt100",
-		(char *)"HOME=/root",
+		(char *)e_home.c_str(),
 		(char *)"SHELL=/bin/sh",
-		(char *)"USER=root",
-		(char *)"LOGNAME=root",
-		(char *)"PATH=/sbin:/usr/sbin:/bin:/usr/bin",
+		(char *)e_user.c_str(),
+		(char *)e_logname.c_str(),
+		(char *)"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
 		(char *)"PS1=\\u:\\w\\$ ",
 		NULL
 	};

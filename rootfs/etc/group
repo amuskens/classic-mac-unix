@@ -1,1 +1,6 @@
 root:x:0:
+tty:x:5:
+wheel:x:10:
+staff:x:20:
+admin:x:80:mac
+nogroup:x:65534:

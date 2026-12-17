@@ -29,6 +29,9 @@ SLIRP_H = $(wildcard $(B)/slirp/*.h)
 OBJS = $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(DUMMY:%=$(OBJ)/%.o) \
        $(LOCAL:%=$(OBJ)/%.o) $(SLIRP:%=$(OBJ)/slirp/%.o) $(OBJ)/asm_support.o
 
+# Running as an ordinary user (user_macbox.cpp, docs/accounts.md)
+LOCAL += user_macbox
+
 all: $(OUT)/macbox
 
 $(OUT)/macbox: $(OBJS)
