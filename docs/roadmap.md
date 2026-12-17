@@ -1,0 +1,202 @@
+# Roadmap: status, decisions and open items
+
+Last updated 2026-12-17. This page collects what is built, the design
+decisions taken so far (with the reasons), and what is still open. Details
+live in the linked documents.
+
+## 1. What is built
+
+Everything below runs in QEMU (`q800`, a Quadra 800 with a 68040). Nothing
+has run on real hardware yet.
+
+| area | status | details |
+|---|---|---|
+| Linux 6.18 on 68k Macs, booting to System 7.5.3 in macbox | on main | [macbox-design.md](macbox-design.md) |
+| Kernel "Mac personality": A-line traps and privileged instructions handled in the kernel, with an assembly fast path | on main | [kernel-personality.md](kernel-personality.md), [performance-030.md](performance-030.md) |
+| 68030 speed-ups: per-trap cost on a 68030 cut about 4x (A-line 205 → 54 µs, macbox's own emulator calls 3,540 → 50 µs) | on main | [performance-030.md](performance-030.md) |
+| Booting from a BlueSCSI `.hda`: Mac OS → Penguin → Linux (ext2 root) → macbox | on main | [disk-boot.md](disk-boot.md) |
+| Networking inside the Mac (MacTCP over slirp) | on main | [networking.md](networking.md) |
+| User accounts: default user `mac`, root locked, `doas` with your own password; macbox drops root and runs as the user | on main | [accounts.md](accounts.md) |
+| Crash handling: bombs instead of process death, a supervisor that restarts the Mac with crash reports, a restart key (hold Control-Option-Command-Escape), a "not responding" box, Shut Down powers off | on main | [crash-handling.md](crash-handling.md) |
+| Snapshots: save a booted Mac and start clones from it in about 0.1-2 s, sharing unchanged memory | on main | [snapshots.md](snapshots.md) |
+| Linux Terminal in the Apple menu | on main | [linux-terminal.md](linux-terminal.md) |
+| Remote Toolbox: `macalert`, `macask`, `macdialog`, `macfile`, shared clipboard `maccopy`/`macpaste` | on main | [remote-toolbox.md](remote-toolbox.md) |
+| Native System 7-style Linux desktop (prototype; a Mac in a window) | on main | [desktop.md](desktop.md) |
+| NuBus cards: `nubus-report`, a no-palette warning, a real-hardware runbook | on main | [cards.md](cards.md), [cards-runbook.md](cards-runbook.md) |
+| NuBus card passthrough to one Mac (prototype: a passed-through video card is found and driven by Mac OS) | on main | [nubus-passthrough.md](nubus-passthrough.md) |
+| Sandbox for each Mac (Landlock, seccomp, namespaces, limits) and several Macs at once (`macbox-run NAME`) | branch, final review | [sandbox.md](sandbox.md) once merged |
+
+Known problems are listed in [known-issues.md](known-issues.md).
+
+## 2. Decisions
+
+### Supported hardware
+
+The target is the **SE/30, the Mac II series and the Quadras**: a 68030 or
+68040 with an MMU. The LC II (10 MB maximum) is optional and may be dropped;
+stability and security features win over fitting the smallest machine.
+See [hardware-support.md](hardware-support.md).
+
+### Accounts and the Mac's shared folder
+
+Like Mac OS X: everyone logs in as their own user; the default user is `mac`;
+root is locked; administration goes through `doas` with the user's own
+password. macbox starts as root only long enough to open its devices and map
+low memory, then runs as the user ([accounts.md](accounts.md)).
+
+The Mac's "Unix" volume is a dedicated shared folder (`~/Mac`), not the home
+folder and not `/`. Showing the whole home folder let Mac code rewrite the
+user's shell startup files, which then ran outside the sandbox.
+
+### Shut Down and Restart
+
+- **Shut Down** in the main Mac shuts Linux down cleanly and powers the
+  machine off, as on OS X. Machines without soft power stop at a "you can
+  switch off now" message.
+- **Restart** in the main Mac restarts only that Mac, which takes seconds; a
+  full system restart is a separate command.
+- In extra Macs (and in the desktop's Mac windows), Shut Down closes only
+  that Mac.
+
+### Filesystem
+
+Planned, not built: an OS X-style top level (`/Applications`, `/Library`,
+`/System`, `/Users`, `/Volumes`) with the Unix folders hidden from the Mac
+Finder and a "show Unix files" switch; case-insensitive user folders (Unix
+system folders stay case-sensitive); and an ext4 root with journaling
+(about +380 KB of kernel). See [filesystem.md](filesystem.md).
+
+### No PowerPC / Mac OS 8-9 version
+
+Considered and dropped. Mac OS X's Classic environment already runs Mac OS 9
+as a process on a Unix kernel, and does it well. A Linux version would add
+little (older PCI Power Macs, a newer kernel) and would top out at Mac OS
+9.0.4. On 68k nothing comparable exists; A/UX stopped at System 7.0.1.
+
+### Hardware cards: where this can beat Classic
+
+Classic could not use PCI cards: Pro Tools TDM systems, capture cards, SCSI
+cards and others needed a reboot into Mac OS 9. Here, a NuBus card can be
+handed to one Mac so that the card's own Mac OS driver runs the real hardware
+(NuBus passthrough, prototype on main). Candidates include NuBus Digidesign
+audio cards and video capture cards. Cards that copy data straight into memory
+(DMA) need more work, because Mac memory inside macbox is virtual.
+
+## 3. Next step: one app per Mac
+
+Goal: each Mac program runs in its own macbox, so Linux schedules them
+preemptively and protects their memory from each other. A long Photoshop
+filter must not freeze the Finder, and a crashed app takes down only its own
+Mac. Inside one Mac, System 7 stays cooperative: Finder and Photoshop in the
+same Mac still take turns. The preemption comes from running separate Macs.
+
+The pieces exist but are not joined up:
+
+| piece | status |
+|---|---|
+| Several Macs at once, each its own Linux process with its own disk, memory, sandbox and supervisor (`macbox-run NAME`) | sandbox branch, merging next |
+| Instant start from a snapshot, with unchanged memory shared between clones | on main ([snapshots.md](snapshots.md)) |
+| A Mac in a window of the native desktop | on main, one Mac window ([desktop.md](desktop.md)) |
+| Clipboard and files between Linux and each Mac | on main ([remote-toolbox.md](remote-toolbox.md), shared folder) |
+
+Still to build:
+
+- **Several Mac windows** on the native desktop at once. Extra Macs run
+  offscreen today (screenshots only).
+- **App launching:** opening an app clones a snapshot, starts the app in that
+  Mac and gives it a window on the desktop; quitting the app ends its Mac.
+- **Working across Macs:** clipboard between Macs, one menu bar or app
+  switcher across them, opening each other's documents. Two Macs cannot open
+  the same Mac disk read-write, so documents go through the shared folder.
+- **Limits:** on a 68030 the CPU is shared, so two busy Macs each run at about
+  half speed.
+
+### What each app Mac runs
+
+Today every macbox boots a complete System 7.5.3 with the Finder. An app Mac
+would instead:
+
+- **Boot straight into its app.** A System 7 disk's boot blocks name the
+  startup application (normally "Finder"); Linux tools can write another name
+  there. Quitting the app shuts that Mac down.
+- **Read a shared, frozen System disk** through its own copy-on-write delta
+  (built for snapshots).
+- **Start from a snapshot** taken just after the app launched, so it opens in
+  about 0.1-2 s. Unchanged memory is shared between clones, so each app Mac
+  mainly costs the memory its app changes.
+- **Keep one ordinary Mac with the Finder** for browsing files and
+  installing software. Some things expect a Finder (installers, "open
+  document" sent from the Finder, desk accessories, PrintMonitor). Opening a
+  document in that Finder must start the right app Mac, which means routing
+  "open document" between Macs.
+
+### Extensions in app Macs
+
+- **Color QuickDraw** (32-bit) is in the Quadra ROM that macbox uses, so every
+  Mac has it whatever its System Folder holds. The same is true of most of the
+  Toolbox.
+- **One standard System Folder for all app Macs** rather than a hard strip:
+  printing (Chooser drivers, PrintMonitor), QuickTime, ATM, fonts. Clones
+  start from one snapshot, so those pages are shared and an extra extension
+  costs almost nothing per Mac. Only per-session things go: the Finder, file
+  sharing, AppleTalk where it is unused.
+- **Per-app profiles** add what one app needs beyond that (a plug-in helper,
+  a scanner driver).
+- **Settings** (Chooser printer, page setup, fonts) live in the base; changing
+  them needs an "update all app Macs" tool that refreshes the base snapshot.
+
+## 4. Other open items
+
+### Printing, including network printers
+
+macbox cannot reach a printer today. Plan: make Linux look like an AppleTalk
+LaserWriter, so the Mac needs nothing new.
+
+1. macbox gets a private virtual Ethernet link to Linux (next to slirp)
+   carrying AppleTalk. It is not exposed to the real network.
+2. Linux runs AppleTalk (`CONFIG_ATALK`) and netatalk's `papd` (netatalk 4 has
+   AppleTalk again). The Mac's stock LaserWriter 8 driver sees it in the
+   Chooser as, for example, "Linux Printer" and sends it PostScript.
+3. Linux forwards the job to a PostScript network printer (IPP, LPD or port
+   9100), to a CUPS or print server on the network, or saves it as a `.ps`
+   file in the shared folder.
+
+- **Conversion** for non-PostScript printers (Ghostscript) and PDF output are
+  too heavy for a 68030; they belong on a print server elsewhere.
+- **Bonus:** netatalk can also serve AppleShare volumes, so Macs could see
+  Linux folders and each other as ordinary file servers.
+- **Needs:** the virtual AppleTalk link in macbox, sandbox rules for it, and
+  netatalk built and sized for 68k.
+
+### Serial passthrough
+
+macbox builds with Basilisk's `serial_dummy`, so the Mac's modem and printer
+ports go nowhere. Linux already drives the real SCC ports (`pmac_zilog`,
+ttyS0/ttyS1; ttyS0 is the serial console during development).
+
+- **Step 1, plain asynchronous serial:** Basilisk's `serial_unix.cpp` (in
+  macemu) maps the Mac's port drivers (.AIn/.AOut, .BIn/.BOut) to a Linux tty
+  chosen in the prefs: the printer port ttyS1, a USB serial adapter or a
+  pseudo-terminal. That covers ImageWriter and StyleWriter printers, modems
+  and serial terminals. Needs a sandbox rule for the device and the terminal
+  ioctls, and one Mac per port.
+- **Step 2, harder:** LocalTalk (synchronous SDLC at 230.4 kbit/s) and MIDI
+  interfaces (external SCC clock) need SCC modes that a tty does not offer: a
+  kernel SCC passthrough, built like the NuBus one, or a LocalTalk driver.
+
+### Other open items
+
+- **Real hardware:** first boots on the Quadra 610, IIcx and LC II (runbook in
+  [cards-runbook.md](cards-runbook.md)); the 68030 paths (bus-error frames,
+  speed-ups, passthrough) are tested only in emulators.
+- **NuBus passthrough on a real VIA2 machine.** QEMU's VIA2 does not combine
+  the slot interrupt lines the way the real chip does. A test with a patched
+  QEMU was blocked and needs approval; the real test is on the IIcx or
+  Quadra 610.
+- **ROMs for MAME card tests** (supplied by the owner, never downloaded): the
+  ADB microcontroller ROM `342s0440-b.bin` and the card ROMs listed in
+  [cards.md](cards.md).
+- **Card inventory:** the exact "TrueColor 24" card and the Ethernet cards
+  (`nubus-report` output from the real machines).
+- **24-bit ROMs:** the SE/30 and IIcx ROMs are not 32-bit clean; macbox uses
+  the 32-bit-clean Quadra ROM whatever the host machine is.
