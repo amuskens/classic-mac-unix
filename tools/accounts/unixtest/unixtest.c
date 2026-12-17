@@ -5,9 +5,11 @@
  *   1. reads  Unix:from-linux.txt   (made on Linux by the test)
  *   2. writes Unix:from-mac.txt     (Linux checks its owner: the user macbox
  *                                    runs as, docs/accounts.md)
- * The result codes are in the file and in a window at the bottom of the
- * screen, which closes after 2 minutes. HOpen, not HOpenDF: Basilisk's
- * extfs has no OpenDF (it answers paramErr).
+ * Files are named by the volume's vRefNum and the root dirID, as Standard
+ * File gives them to applications. The result codes are in the file, in
+ * the name of an empty file "uv..r..c..o..w..n..p.." next to it, and in a
+ * window at the bottom of the screen, which closes after 2 minutes.
+ * PBHOpen, not PBHOpenDF: Basilisk's extfs has no OpenDF (paramErr).
  */
 #include <Quickdraw.h>
 #include <Windows.h>
@@ -17,6 +19,8 @@
 #include <Memory.h>
 #include <string.h>
 #include <stdio.h>
+
+#define fsRtDirID 2L	/* the root directory of a volume */
 
 static WindowPtr win;
 static int line_y = 14;
@@ -47,36 +51,115 @@ int main(void)
 	TextSize(9);
 
 	char in[200], out[400], msg[300];
-	long n = sizeof in - 1;
-	short ref;
-	OSErr rerr = HOpen(0, 0, (ConstStringPtr)"\pUnix:from-linux.txt", fsRdPerm, &ref);
+	Str255 vname;
+
+	/* Find the "Unix" volume, then name files by vRefNum + root dirID, the
+	   way Standard File hands them to applications. Zeroed parameter blocks
+	   (the Retro68 glue for HOpen/FSWrite leaves unused fields as garbage). */
+	HParamBlockRec hpb;
+	memset(&hpb, 0, sizeof hpb);
+	memcpy(vname, "\pUnix:", 6);
+	hpb.volumeParam.ioNamePtr = vname;
+	hpb.volumeParam.ioVolIndex = -1;
+	OSErr verr = PBHGetVInfoSync(&hpb);
+	short vref = hpb.volumeParam.ioVRefNum;
+	sprintf(msg, "volume Unix: %d (vRefNum %d)", verr, vref);
+	show(msg);
+
+	long n = 0;
+	short ref = 0;
+	memset(&hpb, 0, sizeof hpb);
+	hpb.ioParam.ioVRefNum = vref;
+	hpb.fileParam.ioDirID = fsRtDirID;
+	hpb.ioParam.ioNamePtr = (StringPtr)"\pfrom-linux.txt";
+	hpb.ioParam.ioPermssn = fsRdPerm;
+	OSErr rerr = PBHOpenSync(&hpb);
 	if (rerr == noErr) {
-		OSErr e = FSRead(ref, &n, in);
+		ParamBlockRec pb;
+		ref = hpb.ioParam.ioRefNum;
+		memset(&pb, 0, sizeof pb);
+		pb.ioParam.ioRefNum = ref;
+		pb.ioParam.ioBuffer = in;
+		pb.ioParam.ioReqCount = sizeof in - 1;
+		pb.ioParam.ioPosMode = fsFromStart;
+		OSErr e = PBReadSync(&pb);
+		n = pb.ioParam.ioActCount;
 		if (e != noErr && e != eofErr) rerr = e;
 		FSClose(ref);
 	}
-	if (rerr != noErr) n = 0;
+	if (n < 0 || n >= (long)sizeof in) n = 0;
 	in[n] = 0;
 	char *nl = strpbrk(in, "\r\n");
 	if (nl) *nl = 0;
-	sprintf(msg, "read Unix:from-linux.txt: %d \"%.60s\"", rerr, in);
+	sprintf(msg, "read from-linux.txt: %d \"%.60s\"", rerr, in);
 	show(msg);
 
-	OSErr cerr = HCreate(0, 0, (ConstStringPtr)"\pUnix:from-mac.txt", 'ttxt', 'TEXT');
-	OSErr oerr = HOpen(0, 0, (ConstStringPtr)"\pUnix:from-mac.txt", fsRdWrPerm, &ref);
-	OSErr werr = oerr;
+	/* The same file by full pathname, for comparison */
+	memset(&hpb, 0, sizeof hpb);
+	hpb.ioParam.ioNamePtr = (StringPtr)"\pUnix:from-linux.txt";
+	hpb.ioParam.ioPermssn = fsRdPerm;
+	OSErr perr = PBHOpenSync(&hpb);
+	if (perr == noErr) FSClose(hpb.ioParam.ioRefNum);
+
+	memset(&hpb, 0, sizeof hpb);
+	hpb.fileParam.ioVRefNum = vref;
+	hpb.fileParam.ioDirID = fsRtDirID;
+	hpb.fileParam.ioNamePtr = (StringPtr)"\pfrom-mac.txt";
+	OSErr cerr = PBHCreateSync(&hpb);
+	if (cerr == noErr) {
+		hpb.fileParam.ioFDirIndex = 0;
+		hpb.fileParam.ioDirID = fsRtDirID;
+		if (PBHGetFInfoSync(&hpb) == noErr) {
+			hpb.fileParam.ioFlFndrInfo.fdType = 'TEXT';
+			hpb.fileParam.ioFlFndrInfo.fdCreator = 'ttxt';
+			hpb.fileParam.ioDirID = fsRtDirID;
+			PBHSetFInfoSync(&hpb);
+		}
+	}
+	memset(&hpb, 0, sizeof hpb);
+	hpb.ioParam.ioVRefNum = vref;
+	hpb.fileParam.ioDirID = fsRtDirID;
+	hpb.ioParam.ioNamePtr = (StringPtr)"\pfrom-mac.txt";
+	hpb.ioParam.ioPermssn = fsRdWrPerm;
+	OSErr oerr = PBHOpenSync(&hpb);
+	ref = hpb.ioParam.ioRefNum;
+	OSErr eerr = oerr, werr = oerr;
 	long len = 0;
 	if (oerr == noErr) {
 		sprintf(out, "hello from Mac OS; from-linux.txt said: \"%s\" (read %d, create %d)\n",
 		        in, rerr, cerr);
-		len = strlen(out);
-		SetEOF(ref, 0);
-		werr = FSWrite(ref, &len, out);
+		ParamBlockRec pb;
+		memset(&pb, 0, sizeof pb);
+		pb.ioParam.ioRefNum = ref;
+		eerr = PBSetEOFSync(&pb);
+		memset(&pb, 0, sizeof pb);
+		pb.ioParam.ioRefNum = ref;
+		pb.ioParam.ioBuffer = out;
+		pb.ioParam.ioReqCount = strlen(out);
+		pb.ioParam.ioPosMode = fsFromStart;
+		werr = PBWriteSync(&pb);
+		len = pb.ioParam.ioActCount;
 		FSClose(ref);
-		FlushVol(NULL, 0);
+		FlushVol(NULL, vref);
 	}
-	sprintf(msg, "write Unix:from-mac.txt: create %d open %d write %d (%ld bytes)", cerr, oerr, werr, len);
+	sprintf(msg, "write from-mac.txt: create %d open %d seteof %d write %d (%ld bytes)",
+	        cerr, oerr, eerr, werr, len);
 	show(msg);
+	sprintf(msg, "full pathname Unix:from-linux.txt: open %d", perr);
+	show(msg);
+	/* The codes again as the name of an empty file, which Linux sees even
+	   if the write failed: u v<vol> r<read> c<create> o<open> w<write>
+	   n<bytes> p<open by full pathname> */
+	Str255 diag;
+	sprintf((char *)diag + 1, "uv%dr%dc%do%dw%dn%ldp%d", verr, rerr, cerr, oerr, werr, len, perr);
+	diag[0] = strlen((char *)diag + 1);
+	if (diag[0] > 31) diag[0] = 31;
+	memset(&hpb, 0, sizeof hpb);
+	hpb.fileParam.ioVRefNum = vref;
+	hpb.fileParam.ioDirID = fsRtDirID;
+	hpb.fileParam.ioNamePtr = diag;
+	PBHCreateSync(&hpb);
+	FlushVol(NULL, vref);
 
 	unsigned long end = TickCount() + 120 * 60;
 	while (TickCount() < end) {

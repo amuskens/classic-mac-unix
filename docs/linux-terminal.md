@@ -249,8 +249,9 @@ titles; the other three are from the automated run):
 
 ## Known gaps
 
-* ~~Root shell~~: the shells run as the Mac's user, sandboxed
-  (docs/sandbox.md 2.6). With the sandbox on, `-sh` is a child of
+* ~~Root shell~~: the shells run as the Mac's user (docs/accounts.md),
+  sandboxed (docs/sandbox.md 2.6). `doas` does not work in the Terminal, on
+  purpose: administration is on the console. With the sandbox on, `-sh` is a child of
   `macbox-pty`, not of macbox.
 * No scrollback: what scrolls off the top is gone (the right-hand gutter
   is where a scroll bar would go). No mouse reporting, no double-click

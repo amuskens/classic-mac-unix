@@ -227,9 +227,62 @@ Linux Terminal) cannot ptrace it or read `/proc/PID/mem`. `mbpeek`, and
 
 ## Tests
 
-QEMU q800, `out/vmlinux` from main, initramfs from this branch,
-`tools/accounts/run-test.sh` (Mac disk: a copy of system753.dsk with NetTest
-and UnixTest in Startup Items). Results: see "Test results" below.
+`tools/accounts/run-test.sh OUTDIR` boots QEMU (q800, 128 MB, `out/vmlinux`
+and `out/initramfs.cpio.gz`) with a copy of system753.dsk that has NetTest
+(tools/nettest) and UnixTest (`tools/accounts/unixtest`) in Startup Items.
+The serial console is logged in automatically as mac; the script types the
+checks and passwords there, and the Mac runs on the framebuffer. Output:
+`OUTDIR/session.txt` (serial console) and screenshots.
+
+Results on this branch alone (main's kernel, 2026-12-17, `out/acct-final` and,
+for the Unix volume with the current UnixTest, `out/acct-final2`; `out/` is
+not committed):
+
+| check | result |
+|---|---|
+| serial login | autologin as `mac`: `uid=501(mac) gid=20(staff) groups=20(staff),80(admin)` |
+| `vm.mmap_min_addr` | 4096 (the kernel default; rcS no longer writes 0) |
+| page 0 as a user | `lowmap: uid 501: mmap(0, MAP_FIXED) failed: Operation not permitted` |
+| devices | fb0, sda, console, input/* are `0600 root`; tty1 belongs to mac (login); world-writable: only full, null, ptmx, random, tty, urandom, zero |
+| modes | doas and passwd `-rwsr-xr-x root`, shadow 0600, doas.conf 0400, /root 0700, /home/mac 0700 501:20 |
+| doas before a password | `doas: mac has no password yet. Choose one with passwd, then try again.` |
+| `passwd` (no old password) | `passwd: password for mac changed by mac`; shadow then has `mac:$5$...` (sha256) and still `root:!` |
+| doas | wrong password: `doas: Authentication failed`; right one: `uid=0(root)` |
+| su | `su: must be suid to work properly` (root is reached only through doas) |
+| `doas mkuser bob "Bob Test"` | uid 502, `/home/bob` 0700 502:20, and mac gets "Permission denied" there |
+| autologin off | `aux68 login:` prompt; `root` refused (`login: bad salt`, known-issues.md); `mac` logs in with the new password |
+| macbox-start from the serial console | `macbox-start: only from a login on the console (tty1)` |
+| macbox (started by tty1's login) | `macbox: running as mac (uid 501 gid 20, 5 threads checked): no capabilities, no new privileges`; all 5 tasks Uid 501, Gid 20, Groups 20, CapInh/Prm/Eff/Bnd/Amb 0, NoNewPrivs 1; `ps`: macbox-start root, macbox mac |
+| XPRAM | `~/.macbox/xpram`, 256 bytes, 501:20, in a 0700 folder |
+| networking as mac | NetTest's report on Linux: BOOTP 10.0.2.15, TCP to Linux, DNS, HTTP/1.1 200 OK, ICMP echo, 256 KB down at 178 KB/s, 256 KB up at 110 KB/s (262144 bytes arrived) |
+| Unix volume, Linux to Mac | `from-linux.txt`, written on Linux by mac; read by UnixTest without error (`read 0`), and its text came back inside `from-mac.txt` |
+| Unix volume, Mac to Linux | files the Mac creates are mac's (501:20): the Finder's `Desktop`, `.finf`, `.rsrc`, UnixTest's `from-mac.txt`. Its content arrived (94 bytes): `hello from Mac OS; from-linux.txt said: "hello from Linux, written by mac" (read 0, create 0)`; result file name `uv0r0c0o0w0n94p0` (all calls noErr, also an open by full pathname) |
+| `cryptpw -m sha256` | 0.07 s in QEMU (no timing on a real 68030 yet) |
+
+After merging main (round-2 integration and the Linux Terminal) into this
+branch, with main's kernel: `tools/terminal/qemu-test.py` passed 15/15
+(`out/acct-term`), with the Terminal's shell running as mac
+(`mac@aux68:~$` in `04-ls-cpuinfo.png`) and XPRAM in `~/.macbox`.
+`tools/accounts/run-test.sh` on the merged tree (`out/acct-merge`) passed
+every check in the table again, with `macbox: kernel personality on (A-line
+and SR fast path, flags f, ...)` before `macbox: running as mac (uid 501
+gid 20, 5 threads checked)`: the personality is enabled while still root,
+then the drop. Unix volume both ways (`uv0r0c0o0w0n94p0`), NetTest
+complete (HTTP 200, 256 KB down at 228 KB/s and up at 77 KB/s).
+
+Two bugs found by these tests and fixed:
+
+- glibc changes the uid of every thread by signalling them (SIGSETXID).
+  That interrupted the Ethernet receive thread's `poll()` with EINTR, and
+  the thread treated it as an error and ended: MacTCP then failed
+  (`OpenDriver .IPP: -23004`). `ether_unix.cpp` now retries on EINTR.
+- UnixTest's first versions used `HOpenDF`; Basilisk's extfs has no OpenDF
+  (paramErr). With the Retro68 glue for `HCreate`/`HOpen`, the file was
+  created but every later call answered fnfErr (-43) and `from-mac.txt`
+  stayed empty; the glue fills in only some fields of the parameter block.
+  UnixTest now calls `PBHCreate`/`PBHOpen`/`PBRead`/`PBWrite` with zeroed
+  parameter blocks, and every call succeeds. This was a test-program bug,
+  not an extfs or permissions one.
 
 ## Per-user Macs (plan, not built)
 
@@ -286,12 +339,32 @@ folder:
     is the disk macbox gives the Mac. Mac code, running as mac, can change
     the next boot's command line (`init=/bin/sh`, `rootshell`) and so get
     root at the next boot. See known-issues.md.
+- **Round-2 integration branch.** A test merge gave conflicts only in
+  `docs/known-issues.md` (keep both sections) and `macbox-start` (keep the
+  integration branch's `nomacpers`, `ulimit` and `ramsize` lines, drop the
+  old SHARE/mkdir lines, and end with `nice -n 5 /usr/bin/macbox --config
+  /etc/macbox/prefs --user "$user" $ramarg > /var/log/macbox.log 2>&1`).
+  `scripts/qemu-test.py` here only adds the `$ ` prompt for non-root shells.
 - **Robustness (2b5-4).** A dirty volume now boots. `macbox-start` (formerly
   S50macbox) needs that branch's hfsclean `-d` logic merged in; git should
   follow the rename (55 % similar).
-- **Linux Terminal (d93).** `pty_macbox.cpp` hard-codes `HOME=/root`,
-  `USER=root` and `chdir("/root")` for its shells. It should use
-  `MacboxUserHome()`/`MacboxUserName()` (`user_macbox.h`), or `getenv("HOME")`
-  and `getenv("USER")`, which macbox now sets. As the user, `/root` (0700) is
-  not readable. `posix_openpt` needs devpts mounted on `/dev/pts`. With
-  `NO_NEW_PRIVS`, doas does not work in the Terminal, as intended (above).
+- **Linux Terminal (d93, now on main).** `pty_macbox.cpp` hard-coded
+  `HOME=/root`, `USER=root` and `chdir("/root")` for its shells. The merge
+  of main into this branch changes it to `MacboxUserHome()`/`MacboxUserName()`
+  (`user_macbox.h`), falling back to root's values only when macbox itself
+  runs as root. devpts is mounted by `/init`. With `NO_NEW_PRIVS`, doas does
+  not work in the Terminal, as intended (above).
+
+## Not done
+
+- Per-user Macs: plan only (above).
+- sha256 password hashing was timed only in QEMU (0.07 s); not yet on a real
+  68030 (LC II, IIcx).
+- A macbox started by root from outside tty1 (`macbox-start USER` over
+  serial) cannot put the console back into text mode (above).
+- Known gaps listed in known-issues.md: "login: bad salt" for root, the
+  Penguin command line on the Mac's volume (hda), root mounting the
+  user-written HFS volume.
+- Not run on the ext2 root from `make-hda.sh`; the ownership reasoning is in
+  the merge notes, untested.
+
