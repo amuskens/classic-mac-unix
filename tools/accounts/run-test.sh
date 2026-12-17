@@ -24,7 +24,7 @@ L1='setsid sh -c "(echo \"hello Mac, this is Linux $(uname -r)\"; sleep 30) | nc
 L2='setsid sh -c "sleep 1200 | nc -l -p 7778 > /tmp/tcp7778.txt 2>&1" &'
 L3='setsid sh -c "(dd if=/dev/zero bs=1024 count=300 2>/dev/null; sleep 60) | nc -l -p 7779 > /dev/null 2>&1" &'
 L4='setsid sh -c "sleep 1200 | nc -l -p 7780 > /tmp/tcp7780.bin 2>/dev/null" &'
-WAIT='for i in $(seq 150); do [ -s /home/mac/from-mac.txt ] && grep -q "report to Linux" /tmp/tcp7778.txt 2>/dev/null && break; sleep 4; done'
+WAIT='for i in $(seq 300); do [ -e /home/mac/from-mac.txt ] && grep -q "report to Linux" /tmp/tcp7778.txt 2>/dev/null && break; sleep 4; done; sleep 10'
 SHOW='echo ==report; id; P=$(pidof macbox); echo "macbox pid $P"; grep -E "^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs)" /proc/$P/status; for t in /proc/$P/task/*; do echo "  task ${t##*/}: $(grep -E "^(Uid|Gid|CapEff|NoNewPrivs)" $t/status | tr "\n\t" "  ")"; done; ps -o pid,user,group,args | grep -v grep | grep -E "macbox|login|getty|-sh"; ls -lna /home/mac /home/mac/.macbox; echo ==from-mac.txt; cat /home/mac/from-mac.txt; echo ==7778; cat /tmp/tcp7778.txt; echo ==7777; cat /tmp/tcp7777.txt; echo "==7780 bytes received: $(wc -c < /tmp/tcp7780.bin)"; echo ==macbox.log; grep -v "^  [ad][0-7] \|^   [0-9a-f]" /var/log/macbox.log | head -80; cat /proc/sys/vm/mmap_min_addr; lowmap; echo "==e""nd"'
 python3 scripts/qemu-test.py --ram 128 --disk out/net/sys-net.dsk --append "macbox" \
     --out "$OUT" --timeout 400 ${QEMU_TEST_ARGS:-} \
@@ -49,6 +49,6 @@ python3 scripts/qemu-test.py --ram 128 --disk out/net/sys-net.dsk --append "macb
     --at "135:mac" --at "142:$PW" \
     --at '150:id; doas sh -c "cp /tmp/autologin.saved /etc/autologin"' --at "157:$PW" \
     --at "165:$WAIT; $SHOW" \
-    --shots 240 --wait-for "==end" >/dev/null 2>&1 || true
+    --shots 200,320 --wait-for "==end" --wait-secs 1500 >/dev/null 2>&1 || true
 tr -d '\r' < "$OUT/serial.log" > "$OUT/session.txt"
-echo "serial console: $OUT/session.txt; screenshots: $OUT/shot-240s.png $OUT/screen.png"
+echo "serial console: $OUT/session.txt; screenshots: $OUT/shot-200s.png $OUT/shot-320s.png $OUT/screen.png"
