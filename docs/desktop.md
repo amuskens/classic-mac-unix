@@ -301,7 +301,9 @@ merged, docs/accounts.md) does this much:
   names (no user, or root: the desktop does not start).
 * The socket is `/run/desk/socket`, 0600 and owned by USER, in root's
   `/run/desk` (0755). The server checks `SO_PEERCRED` and accepts USER, its
-  own uid and root.
+  own uid and root, and refuses non-root peers whose cgroup is a Mac's box
+  (`/macbox-NAME`, docs/sandbox.md 2.6): Mac code and a Mac's Linux Terminal
+  cannot open windows or read the desktop's input.
 * Every program the desktop starts (the session file, the menus) runs as
   USER: `spawn()` sets USER's groups (from `/etc/group`), gid and uid, HOME,
   USER, LOGNAME and PATH, changes to the home folder and points stdin,

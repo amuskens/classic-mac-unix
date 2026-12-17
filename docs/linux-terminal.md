@@ -9,8 +9,13 @@ that runs inside macbox. Each of its windows is an interactive Linux shell
 
 ## Using it
 
-* **Open**: Apple menu > Linux Terminal. A window with a `mac@aux68:~$` prompt (the console user; `root:~#` before round 3)
-  appears. File > New Window (Command-N) opens another shell; up to 8 at a
+* **Open**: Apple menu > Linux Terminal. The first time after the Mac
+  starts, Linux (not the Mac) asks first, in a box in the middle of the
+  screen: "Allow this Mac to open a Linux shell? Return = allow, Esc =
+  deny". Return: a window with a `mac@main:~$` prompt (the console user)
+  appears, and there is no more question until the Mac quits. Esc: the
+  window says Linux could not start a shell, and the Terminal stays off
+  until the Mac quits. File > New Window (Command-N) opens another shell; up to 8 at a
   time.
 * **Keys**: Return, Tab, Esc, Delete (sends DEL, 0x7F; Terminal > "Delete
   Key Sends Control-H" switches to ^H), arrows (normal or application
@@ -35,13 +40,27 @@ that runs inside macbox. Each of its windows is an interactive Linux shell
   an alert ("Linux Terminal only works on apple-linux…") and quits.
 
 **Security:** the shells run as the Mac's user (docs/accounts.md), never
-root, with `HOME` = the Mac's share. In a sandboxed Mac (the default,
-docs/sandbox.md) they are started by a helper process (`macbox-pty`), not
-by macbox, and are confined: the box's own process, `/tmp` and
-pseudo-terminal namespaces, writes only in the share and the private
-`/tmp`, a system-call denylist, memory and process limits. The terminal is
-still the deliberate escape hatch from Mac code to Linux programs;
-`nolinuxterminal true` in a Mac's prefs turns it off.
+root, with `HOME` = the Mac's share (`~/Mac`). In a sandboxed Mac (the
+default, docs/sandbox.md) they are started by a helper process
+(`macbox-pty`), not by macbox, and are confined: the box's own process,
+`/tmp` and pseudo-terminal namespaces, writes only in the share and the
+private `/tmp` (no links, FIFOs or sockets in the share), a private `/run`
+with only this Mac's Remote Toolbox in it, a system-call denylist, memory
+and process limits.
+
+**Plainly: while the Linux Terminal is on, every Mac program can use it.**
+Any Mac program can open the `.LinuxPTY` driver and type into a shell
+itself, without anybody choosing Linux Terminal. A Mac running a hostile
+program therefore can do whatever a Terminal shell can: run Linux
+programs as you, read `/etc` and `/proc`, write your `~/Mac` folder, and
+use the network as you. That is why Linux asks before the first shell of
+each session, and why the extra Macs started with `macbox-run` have no
+Linux Terminal unless their instance file turns it on. If the question
+appears when you did not open Linux Terminal, press Esc. `nolinuxterminal
+true` in `/etc/macbox/prefs` turns the Terminal off for the console Mac.
+In the native desktop's window mode macbox cannot draw the question, so
+the Terminal is off there unless the prefs say `linuxterminalconfirm
+false`.
 
 ## Installing it
 
@@ -250,7 +269,11 @@ titles; the other three are from the automated run):
 ## Known gaps
 
 * ~~Root shell~~: the shells run as the Mac's user (docs/accounts.md),
-  sandboxed (docs/sandbox.md 2.6). `doas` does not work in the Terminal, on
+  sandboxed (docs/sandbox.md 2.6).
+* The question before the first shell is drawn on the frame buffer by
+  Linux; a hostile Mac program can draw a look-alike before it and ask you
+  to press Return. The question says it comes from Linux; when in doubt,
+  press Esc (docs/sandbox.md 2.6, 6). `doas` does not work in the Terminal, on
   purpose: administration is on the console. With the sandbox on, `-sh` is a child of
   `macbox-pty`, not of macbox.
 * No scrollback: what scrolls off the top is gone (the right-hand gutter

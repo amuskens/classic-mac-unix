@@ -307,9 +307,25 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
 - **A sandbox layer the kernel cannot apply stops the Mac** (`REFUSING to
   start the Mac without it` in the log and on the console). `sandbox all
   besteffort` in `/etc/macbox/prefs` runs it anyway.
-- **Shells can reach pathname Unix sockets** (Landlock ABI 7): from a
-  Linux Terminal, the user's Remote Toolbox socket and the desktop's
-  socket. Mac code cannot (seccomp). UDP `bind()` is not restricted.
+- **With the Linux Terminal on, Mac code has the shells' domain too**: any
+  Mac program can open `.LinuxPTY` and drive a shell itself. The console
+  Mac asks on the screen before the first shell of each session (Return
+  allows until the Mac quits, Esc denies); `macbox-run` Macs have no
+  Terminal by default; in the desktop's window mode the Terminal is off
+  unless `linuxterminalconfirm false` is in the prefs. A Mac program can
+  draw a look-alike of the question (sandbox.md 2.6, 6).
+- **Shells can reach some pathname Unix sockets** (Landlock ABI 7 has no
+  right for `connect()`): their `/run` is private (only their own Mac's
+  Remote Toolbox), but `/dev/log` and sockets in the home folder are
+  reachable. Mac code cannot make Unix sockets (seccomp). UDP `bind()` is
+  not restricted.
+- **`doas macbox-run NAME` says "Authentication required"**: doas matches
+  the command as typed; use `doas /usr/sbin/macbox-run NAME`.
+- **`macbox-run` instances need `#@user LOGIN`**, and refuse a `state/` or
+  `share/` folder that belongs to another uid (sandbox review E4).
+- **The Remote Toolbox socket is per Mac** now,
+  `/run/macbox/UID/INSTANCE/toolbox`; `mactool` picks it from
+  `MACBOX_INSTANCE`, or the only Mac that runs, or `main`.
 - **The kernel HFS driver parses Mac-written volumes as root** when
   macbox-start/macbox-run delete "Shutdown Check" (`shutdownwarn` skips it).
 

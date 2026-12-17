@@ -75,9 +75,13 @@ mactool ping             # is macbox / the agent there?
   MacRoman (a Dialog Manager limit), messages 2048, button titles 63.
 * Killing the Linux program (Ctrl-C) closes its dialog on the Mac.
 
-Scripts find the box through `$MACBOX_TOOLBOX` or
-`/run/macbox/<uid>/toolbox`. macbox reads the same variable; `off` turns the
-feature off.
+Scripts find the box through `$MACBOX_TOOLBOX` (`off`: none), or
+`/run/macbox/<uid>/$MACBOX_INSTANCE/toolbox`, or else the only one of the
+user's Macs that runs (with several and no `MACBOX_INSTANCE`, the console
+Mac `main`). Each Mac has its own socket, `/run/macbox/<uid>/<instance>/toolbox`
+(the console Mac's instance is `main`; `macbox-run NAME` Macs are `NAME`).
+In a Mac's Linux Terminal both variables name that Mac. macbox reads
+`MACBOX_TOOLBOX` too; `off` turns the feature off.
 
 ## Clipboard
 
@@ -171,16 +175,31 @@ output buffer; a pipe wakes the server thread to send it.
 
 ## Security model
 
-* **Who can talk to a box.** The socket is `/run/macbox/<uid>/toolbox`,
-  where `<uid>` is the user the box runs as (`--user`, docs/accounts.md).
-  macbox sets it up in `ClipInit`, while it is still root, before
-  `MacboxDropPrivileges`: it creates the directory 0700, and if root made it
-  (or a root-owned one is left over) hands it to that user with `lchown`;
-  the socket is bound, `lchown`ed to the user and set to 0600. A directory
-  owned by anybody else, or a path that exists and is not a socket, turns
-  the feature off; nothing is unlinked that is not a socket. Each
-  connection is checked with `SO_PEERCRED`: only the box's user and root
-  are served, everyone else is disconnected and logged. macbox does not take
+* **Who can talk to a box.** The socket is
+  `/run/macbox/<uid>/<instance>/toolbox`, where `<uid>` is the user the box
+  runs as (`--user`, docs/accounts.md) and `<instance>` the Mac's name: one
+  socket per Mac (the sandbox's second review, E2: with one socket per user,
+  a Linux Terminal shell of one Mac, which Mac code can drive, read and set
+  another Mac's clipboard). macbox sets it up while it is still root
+  (`MacboxSandboxInit`, before Landlock): both directories are opened one
+  at a time without following links, made 0700 if missing, and handed to
+  that user with `fchown` on the descriptor if root made them (or a
+  root-owned one is left over); the socket is bound through the directory's
+  descriptor (`/proc/self/fd/N/toolbox`), mode 0600 from the umask, and
+  `fchownat`ed to the user without following links. A directory owned by
+  anybody else, or a path that exists and is not a socket, turns the
+  feature off; nothing is unlinked that is not a socket. Each connection is
+  checked with `SO_PEERCRED`: only the box's user and root are served,
+  everyone else is disconnected and logged. A peer in the Mac's own PID
+  namespace (one of its own Linux Terminal shells) must also be in its own
+  cgroup (`/proc/PID/cgroup` = `/macbox-<instance>`); a process of another
+  Mac's box is refused ("refused a connection from another Mac's box").
+  Other Macs' shells do not even see `/run/macbox`: their `/run` is a
+  private, empty tmpfs with only their own Mac's folder in it
+  (docs/sandbox.md 2.6). A process outside every box shows as pid 0 to the
+  sandboxed macbox and is judged by its uid. The native desktop
+  (`/run/desk/socket`) likewise refuses any peer in a `macbox-*` cgroup
+  that is not root (macbox itself connects while still root). macbox does not take
   over a socket that another live macbox answers on (checked with a
   `connect` before `unlink`). While a client has replies it has not read,
   macbox reads nothing more from it, so a client cannot grow macbox's heap
@@ -192,7 +211,14 @@ output buffer; a pipe wakes the server thread to send it.
   see other clients. The Linux path that `macfile` prints is built by macbox
   from the shared-folder root and the components, refusing `.`, `..` and
   NUL (a Mac file may well be called `..`); `/` in a Mac name is `:` on
-  Linux, as ExtFS does it. Clipboard text from the Mac is only ever data.
+  Linux, as ExtFS does it. A path through a symbolic link in the share is
+  refused too (`RTB_E_NOTSHARED`, `macfile` exits 2, the log says "refused a
+  Standard File path through a symbolic link in the share"): each component
+  is looked up from the share folder macbox checked at start-up with
+  `O_NOFOLLOW`; the last one may not exist yet (a Save dialog). Otherwise a
+  Mac could hand a Linux program `~/Mac/notes.txt` while that name is a
+  link to `~/.profile` (the sandbox's second review, E1; the Terminal
+  shells can no longer make links in the share either). Clipboard text from the Mac is only ever data.
   (Mac code in general can do anything macbox can, because they share an
   address space; that is the box boundary of `docs/macbox-design.md` §4,
   unchanged by this feature.)

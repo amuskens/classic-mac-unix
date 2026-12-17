@@ -170,10 +170,12 @@ Kernel command line additions:
   an unknown card. It costs a little kernel memory (a few KB per card).
 - `cardreport`: the boot script `S10cards` then writes the full report to
   `/var/log/nubus-report.txt`, and a copy, owned by the user, to
-  `nubus-report.txt` in the console user's home (`/home/mac`, the "Unix"
-  volume inside macbox) so it can be opened from the Mac side. S10cards
-  removes whatever has that name first and creates a new file, so a link
-  the user left there cannot point root's write at a system file.
+  `nubus-report.txt` in the console user's `~/Mac` (`/home/mac/Mac`, the
+  "Unix" volume inside macbox; docs/sandbox.md) so it can be opened from
+  the Mac side. S10cards makes `~/Mac` (the user's, 0700) if it is not
+  there yet, skips it if it is a link or not the user's, removes whatever
+  has the report's name first and creates a new file, so a link the user
+  left there cannot point root's write at a system file.
 - Without `cardreport`, the boot still prints one line per card and the
   palette warning:
 
