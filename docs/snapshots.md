@@ -258,25 +258,25 @@ shift=6`), System 7.5.3 disk, Mac RAM 32 MB, kernel personality on,
 on top of the integration branch at `7e6a7db`. Test driver:
 `tools/snapshot/snaptest.py --out out/snapN --icount 6`. All times are
 guest time printed by macbox (so they scale with the emulated CPU, not the
-Mac host); runs out/snap8 to out/snap11 agree within a few tenths.
+Mac host); runs out/snap8 to out/snap12 agree within half a second.
 
-| | out/snap10 |
+| | out/snap12 (final run) |
 |---|---|
-| cold boot, macbox start to first Finder idle (plain, no snapshot options) | **14.31 s** (snap9 14.24, snap8 14.06) |
-| same, origin instance (passthrough overlay) | 13.99 s |
-| restore, macbox start to resume | **2.02 s** (init 1.75, map 0.24, devices 0.02) |
-| restore, macbox start to first Finder idle | **2.04 s**; second clone while the first runs 2.50 s |
+| cold boot, macbox start to first Finder idle (plain, no snapshot options) | **13.85 s** (snap10 14.31, snap9 14.24, snap8 14.06) |
+| same, origin instance (passthrough overlay) | 13.90 s |
+| restore, macbox start to resume | **1.75 s** (init 1.57, map 0.12, devices 0.04) |
+| restore, macbox start to first Finder idle | **1.78 s**; second clone while the first runs 2.46 s |
 | snapshot write (2640 KB non-zero of 33 MB RAM+ROM, through the bounce buffer) | 8.1 s; file 35 MB apparent, 3.2 MB allocated |
-| clone A (frame buffer) `/proc/PID/status` | RssShmem 2516 kB (shared snapshot pages), RssAnon 1988 kB |
+| clone A (frame buffer) `/proc/PID/status` | RssShmem 2516 kB (shared snapshot pages), RssAnon 1992 kB |
 | clone B (headless) | RssShmem 2612 kB, RssAnon 1500 kB |
 
-So a clone starts about 7x faster than a cold boot, and most of its
-restore time is macbox's ordinary start-up (ROM load and patch, InitAll,
-frame buffer, slirp), which a cold boot also pays. Each further clone costs
-about 1.5-2 MB of private memory; the ~2.6 MB of Mac pages it reads are
-shared with the other clones.
+So a clone reaches the Finder about 7.8x faster than a cold boot, and most
+of its restore time is macbox's ordinary start-up (ROM load and patch,
+InitAll, frame buffer, slirp), which a cold boot also pays. Each further
+clone costs about 1.5-2 MB of private memory; the ~2.5 MB of Mac pages it
+reads are shared with the other clones.
 
-Tests (screenshots in out/snap9, out/snap10, out/snap11):
+Tests (screenshots in out/snap12 unless noted):
 - snapshot at the Finder: origin cold boots, the driver dismisses the
   "not shut down properly" alert, the snapshot is taken 10 s after the first
   Finder idle point and macbox exits (`origin exit 0`).
@@ -291,8 +291,15 @@ Tests (screenshots in out/snap9, out/snap10, out/snap11):
 - clone B restores headless from the same snapshot while A runs; its screen
   (dumped through the control FIFO) still shows the snapshot's desktop
   without A's folder (`b-headless.png`).
-- disks: both clones got their own delta; the base's first 16 MB have the
-  same MD5 before and after both clones ran (`BASE-UNCHANGED`).
+- Special menu in clone A (the driver aims at Shut Down but the pointer
+  lands on Restart, `a-shutdown-item.png`): the Mac flushes its caches
+  (22 blocks to `a.delta`; blocks 2-5, the volume header and bitmap,
+  differ from the base) and macbox exits ("Mac reset #2", "Mac restart
+  requested; exiting", gone after 2 s). Before the reset-counter fix the
+  clone re-ran the ROM and hung (out/snap11).
+- disks: `b.delta` stayed empty while A wrote, then got its own copy of
+  block 2067 (a Finder write); the base's first 16 MB have the same MD5
+  before and after both clones ran (`BASE-UNCHANGED`).
 - ExtFS: in out/snap9 the Finder had the Unix volume's Desktop file open at
   the snapshot; the clone reopened it (`reopened 1 ExtFS fork(s)`).
 

@@ -231,8 +231,8 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
 ## Snapshots and clones (prototype)
 
 `macbox --snapshot-save` / `--restore` / `--overlay` (docs/snapshots.md)
-work in QEMU q800: a clone resumes at the Finder 2.0 s after start against
-14.3 s for a cold boot. Not done: snapshot of a clone (chained deltas),
+work in QEMU q800: a clone is at the Finder 1.8 s after start against
+13.9 s for a cold boot. Not done: snapshot of a clone (chained deltas),
 CD-ROM media, sound, serial I/O, UDP tunnel and open `.LinuxPTY` sessions
 at snapshot time (the snapshot waits), S50macbox integration, real
 hardware. The ExtFS directory is shared by all clones (not copy-on-write).

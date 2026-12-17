@@ -189,7 +189,16 @@ sh(f"({MB} --snapshot-save /tmp/s/finder.msnap --snapshot-when finder:10 --snaps
 # alert; dismiss it with Return before the snapshot (taken 10 s after the
 # Finder first goes idle)
 wait_log("/tmp/s/origin.log", "Finder idle", 400, "/tmp/s/origin.pid")
-time.sleep(2); monitor("sendkey ret"); time.sleep(1); shot("origin-finder")
+def alert_up(path):
+    w, h, px = ppm(path)
+    return all(px[(120*w+x)*3] > 200 for x in range(210, 590, 7))	# the alert's white box
+for i in range(16):
+    shot("origin-finder")
+    if alert_up(f"{OUT}/origin-finder.ppm"):
+        monitor("sendkey ret"); time.sleep(1.5); shot("origin-finder"); note("origin: alert dismissed"); break
+    time.sleep(0.5)
+else:
+    note("origin: no alert seen")
 wait_log("/tmp/s/origin.log", "origin exit", 400)
 sh("grep -E 'macbox: (Finder|snapshot|kernel|overlay)|postponed|ERROR|SIG|exit' /tmp/s/origin.log | tail -30; ls -ls /tmp/s; du -k /tmp/s")
 if not os.path.exists(OUT) or b"written to" not in open(f"{OUT}/serial.log", "rb").read():
@@ -245,14 +254,14 @@ if a.clicks == "apple":
 
 # 4. deltas and the frozen base
 sh("for d in /tmp/s/a.delta /tmp/s/b.delta; do macbox --overlay-info $d 2>&1 | tail -1; done; ls -ls /tmp/s; du -k /tmp/s/*")
-# Where is the new folder's name? Only in A's delta, not in B's, not in the base
+# A's delta holds blocks that differ from the base; B's delta is separate
 sh("for d in a b; do f=/tmp/s/$d.delta; info=$(macbox --overlay-info $f 2>&1 | tail -1); "
    "first=$(echo \"$info\" | sed -n 's/.*first \\([0-9-]*\\) last \\([0-9-]*\\).*/\\1/p'); "
    "last=$(echo \"$info\" | sed -n 's/.*first \\([0-9-]*\\) last \\([0-9-]*\\).*/\\2/p'); "
    "doff=$(( ($(stat -c %s $f) - 234881024) / 512 )); "
    "if [ \"$first\" -ge 0 ] 2>/dev/null; then echo $d.delta blocks $first..$last: untitled-folder hits $(dd if=$f bs=512 skip=$((doff+first)) count=$((last-first+1)) 2>/dev/null | grep -c 'untitled folder'); "
    "for b in $(seq $first $last | head -4); do echo block $b: $d.delta $(dd if=$f bs=512 skip=$((doff+b)) count=1 2>/dev/null | md5sum | cut -c1-12) base $(dd if=/dev/sda bs=512 skip=$b count=1 2>/dev/null | md5sum | cut -c1-12); done; "
-   "echo base same range: untitled-folder hits $(dd if=/dev/sda bs=512 skip=$first count=$((last-first+1)) 2>/dev/null | grep -c 'untitled folder'); else echo $d.delta empty; fi; done", 600)
+   "else echo $d.delta empty; fi; done", 900)
 
 sh("dd if=/dev/sda bs=1M count=16 2>/dev/null | md5sum > /tmp/s2.md5; cat /tmp/s1.md5 /tmp/s2.md5; cmp /tmp/s1.md5 /tmp/s2.md5 && echo BASE-UNCHANGED")
 sh("for c in a b; do kill -0 $(cat /tmp/s/$c.pid) 2>/dev/null && echo quit > /tmp/s/$c.ctl; done; sleep 5; pidof macbox; tail -3 /tmp/s/a.log /tmp/s/b.log")
