@@ -42,6 +42,9 @@ DISK=$(awk '$1 == "disk" { print $2; exit }' /etc/macbox/prefs)
 # can write it controls the next boot (Penguin's prefs hold the kernel
 # command line; Startup Items and INITs run with the whole machine).
 # make-hda.sh names it in /etc/macbox/bootvol.
+# macbox itself also refuses a whole disk whose partition map holds anything
+# but Mac partitions (the Linux root, another system), and disk paths that go
+# through a symbolic link (docs/sandbox.md, "Disks").
 bootvol=$(cat /etc/macbox/bootvol 2>/dev/null)
 if [ -n "$bootvol" ] && [ -n "$DISK" ] &&
    [ "$(readlink -f "$DISK")" = "$(readlink -f "$bootvol")" ]; then
@@ -51,12 +54,15 @@ fi
 if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
     /usr/bin/hfsclean "$DISK" > /dev/null
     was_dirty=$?
-    mkdir -p /tmp/macdisk
-    if mount -t hfs "$DISK" /tmp/macdisk 2>/dev/null; then
-        [ -e "/tmp/macdisk/Shutdown Check" ] && rm -f "/tmp/macdisk/Shutdown Check" &&
+    # (a fresh folder only root can enter, never in /tmp: a user could plant
+    # a link there and have root mount the Mac's disk where they like)
+    m=$(mktemp -d /run/macbox-mnt.XXXXXX) || exit 1
+    if mount -t hfs -o nosuid,nodev,noexec "$DISK" "$m" 2>/dev/null; then
+        [ -e "$m/Shutdown Check" ] && rm -f "$m/Shutdown Check" &&
             echo "macbox: removed Shutdown Check from $DISK"
-        umount /tmp/macdisk
+        umount "$m"
     fi
+    rmdir "$m"
     if [ $was_dirty = 10 ]; then
         /usr/bin/hfsclean -d "$DISK" > /dev/null
         echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
@@ -87,7 +93,15 @@ if [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
     ramarg="--ramsize $ram"
     echo "macbox: ${mem} MB RAM, Mac gets $ram MB"
 fi
-# The "Unix" volume is the user's home ("extfs ~"); macbox makes ~/.macbox
-cd "$home" 2>/dev/null || cd /
-nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" $ramarg > /var/log/macbox.log 2>&1
-echo "macbox exited with status $? (log: /var/log/macbox.log)"
+# The "Unix" volume is the folder Mac in the user's home ("extfs ~/Mac"),
+# XPRAM is in /var/lib/macbox/main/USER: macbox makes both (as the user's,
+# without following links; docs/sandbox.md). The log goes through
+# macbox-logcap (at most 4 MB; Mac code can make macbox print).
+cd /
+set -o pipefail
+nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" $ramarg 2>&1 | macbox-logcap /var/log/macbox.log
+rc=$?
+echo "macbox exited with status $rc (log: /var/log/macbox.log)"
+# A refusal (a sandbox layer this kernel cannot apply, a disk or folder that
+# is not safe to give the Mac) on the console, not only in the log
+[ $rc = 0 ] || grep -E 'REFUSING|already running' /var/log/macbox.log | head -3

@@ -10,6 +10,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +61,19 @@ static int probe(int argc, char **argv)
 		close(fd);
 		snprintf(buf, sizeof buf, "wrote %zd bytes", n);
 		return allowed(what, buf);
+	}
+	if (!strcmp(cmd, "symlink")) {		/* symlink TARGET LINK */
+		const char *ln = argc > 2 ? argv[2] : "";
+		snprintf(what, sizeof what, "symlink %s %s", arg, ln);
+		if (symlink(arg, ln) < 0) return blocked(what, errno);
+		return allowed(what, "link made");
+	}
+	if (!strcmp(cmd, "lock")) {		/* hold a lock file (another Mac's start) */
+		int fd = open(arg, O_RDONLY);
+		if (fd < 0) return blocked(what, errno);
+		if (flock(fd, LOCK_EX | LOCK_NB) < 0) { int e = errno; close(fd); return blocked(what, e); }
+		close(fd);
+		return allowed(what, "locked");
 	}
 	if (!strcmp(cmd, "kill")) {
 		if (kill(atoi(arg), argc > 2 ? atoi(argv[2]) : 0) < 0) return blocked(what, errno);

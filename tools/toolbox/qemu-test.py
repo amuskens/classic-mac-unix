@@ -340,22 +340,22 @@ if want("dialog"):
            and "shell='/bin/sh'" in txt and "admin='0'" in txt and "ssh='1'" in txt, txt.strip().replace("\n", " | ")[-160:])
 
 if want("file"):
-    sh("mkdir -p /home/mac/Projects && echo hello > /home/mac/Projects/readme.txt")
-    sh("rm -f /tmp/f1; (macfile open --dir /home/mac/Projects > /tmp/f1.txt; echo $? > /tmp/f1) &")
+    sh("mkdir -p /home/mac/Mac/Projects && echo hello > /home/mac/Mac/Projects/readme.txt")
+    sh("rm -f /tmp/f1; (macfile open --dir /home/mac/Mac/Projects > /tmp/f1.txt; echo $? > /tmp/f1) &")
     last_req, pos = button_pos(last_req, 60)
     time.sleep(6)
     shot("06-macfile-open")
     key("ret", 2)
     out = wait_file("/tmp/f1")
     rc, txt = sh("cat /tmp/f1.txt")
-    record("macfile open -> Linux path", out.strip().endswith("0") and "/home/mac/Projects/readme.txt" in txt, txt.strip()[-80:])
+    record("macfile open -> Linux path", out.strip().endswith("0") and "/home/mac/Mac/Projects/readme.txt" in txt, txt.strip()[-80:])
     sh("rm -f /tmp/f2; (macfile save --name 'report.txt' > /tmp/f2.txt; echo $? > /tmp/f2) &")
     time.sleep(10)
     shot("07-macfile-save")
     key("ret", 2)
     out = wait_file("/tmp/f2")
     rc, txt = sh("cat /tmp/f2.txt")
-    record("macfile save -> Linux path", out.strip().endswith("0") and txt.strip().endswith("/home/mac/report.txt"), txt.strip()[-80:])
+    record("macfile save -> Linux path", out.strip().endswith("0") and txt.strip().endswith("/home/mac/Mac/report.txt"), txt.strip()[-80:])
 
 if want("cancel"):
     sh("macalert 'This alert goes away when its Linux program is killed' & echo $! > /tmp/apid")

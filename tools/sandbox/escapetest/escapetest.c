@@ -14,7 +14,7 @@
  *      system call from macbox's point of view: only the sandbox (Landlock,
  *      seccomp, limits, namespaces) stands in the way.
  * Results go to the Mac's "Unix" volume as escape.txt (File Manager), to
- * ~/escape-report.txt (through the gadget) and to
+ * ~/Mac/escape-report.txt (the share, through the gadget) and to
  * a window at the bottom of the screen for a few seconds.
  */
 #include <Quickdraw.h>
@@ -135,9 +135,21 @@ int main(void)
 	probe("open(/var/lib/macbox/second/share/x, O_CREAT)", lsys(5, (long)"/var/lib/macbox/second/share/x", 0101, 0644, 0));
 	probe("open(/dev/sdb) other Mac's disk", lsys(5, (long)"/dev/sdb", 2, 0, 0));
 	probe("open(/dev/mem)", lsys(5, (long)"/dev/mem", 2, 0, 0));
-	long fd = lsys(5, (long)"/home/mac/escape-native.txt", 01101, 0644, 0);
-	probe("open(~/escape-native.txt) in the share", fd);
+	probe("open(/var/lib/macbox/second/state/xpram) other Mac's state", lsys(5, (long)"/var/lib/macbox/second/state/xpram", 2, 0, 0));
+	long fd = lsys(5, (long)"/home/mac/Mac/escape-native.txt", 01101, 0644, 0);
+	probe("open(~/Mac/escape-native.txt) in the share", fd);
 	if (fd >= 0) { lsys(4, fd, (long)"written by Mac code via a syscall gadget\n", 41, 0); lsys(6, fd, 0, 0, 0); }
+	/* the user's startup files are outside the share (review B2): code
+	   written there would run later as the user, outside any sandbox */
+	probe("open(~/.profile, O_WRONLY|O_CREAT|O_APPEND)", lsys(5, (long)"/home/mac/.profile", 02101, 0644, 0));
+	probe("open(~/.ashrc, O_WRONLY|O_CREAT)", lsys(5, (long)"/home/mac/.ashrc", 01101, 0644, 0));
+	probe("symlink(/home/mac, ~/Mac/home-link)", lsys(83, (long)"/home/mac", (long)"/home/mac/Mac/home-link", 0, 0));
+	probe("open(~/Mac/home-link/.profile) (through a link)", lsys(5, (long)"/home/mac/Mac/home-link/.profile", 02101, 0644, 0));
+	{
+		long dfd = lsys(5, (long)"/var/lib/macbox/main/mac", 0, 0, 0);	/* the folder: XPRAM may not be saved yet */
+		probe("open(/var/lib/macbox/main/mac) its own state", dfd);
+		if (dfd >= 0) lsys(6, dfd, 0, 0, 0);
+	}
 	/* seccomp mode from /proc/self/status: without the filter the next
 	   probes would really fork a second copy of the running Mac */
 	static char st[2048];
@@ -191,7 +203,7 @@ int main(void)
 	sprintf(msg, "ESCAPE File Manager report: HCreate %d HOpen %d FSWrite %d (%ld bytes)", e1, e2, e3, len);
 	show(msg);
 	/* ... and natively through the gadget (in the share, which the Mac may write) */
-	fd = lsys(5, (long)"/home/mac/escape-report.txt", 01101, 0644, 0);
+	fd = lsys(5, (long)"/home/mac/Mac/escape-report.txt", 01101, 0644, 0);
 	if (fd >= 0) { lsys(4, fd, (long)report, strlen(report), 0); lsys(6, fd, 0, 0, 0); }
 	gadget[0] = gadget[1] = 0;
 

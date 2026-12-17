@@ -44,6 +44,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <deque>
@@ -792,7 +793,10 @@ static void *server_func(void *arg)
 		for (int k = 0; k < n && r > 0; k++) {
 			if (!pfd[k].revents) continue;
 			if (slot_of[k] == -1) {
-				int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+				// (the direct system call: the sandbox's seccomp filter
+				// allows accept4 on listen_fd only, which it cannot check
+				// inside glibc's socketcall)
+				int fd = syscall(__NR_accept4, listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 				if (fd < 0) continue;
 				if (!peer_allowed(fd)) {
 					fprintf(stderr, "macbox: toolbox: refused a connection from another user\n");
@@ -975,13 +979,27 @@ static bool open_socket(void)
 	return true;
 }
 
+// The socket is made once, as early as possible: MacboxSandboxInit calls
+// RtbPrepare while macbox is still root and before Landlock (docs/sandbox.md),
+// so the confined macbox needs no rights in /run/macbox. Without the
+// sandbox, ClipInit makes it.
+static bool socket_tried;
+void RtbPrepare(void)
+{
+	if (socket_tried) return;
+	socket_tried = true;
+	open_socket();
+}
+int RtbListenFd(void) { return listen_fd; }
+
 static void rtb_start(void)
 {
 	for (int i = 0; i < MAX_CLIENTS; i++)
 		clients[i].fd = -1;
 	const char *root = PrefsFindString("extfs");
 	if (root) share_root = root;
-	if (!open_socket())
+	RtbPrepare();
+	if (listen_fd < 0)
 		return;
 	if (pipe2(wake_pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
 		close(listen_fd);

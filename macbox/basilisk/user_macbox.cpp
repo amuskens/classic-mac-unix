@@ -15,8 +15,9 @@
  *  process becomes NAME for good: no supplementary groups, real/effective/
  *  saved IDs all NAME's, no capabilities, no way back.
  *
- *  Everything macbox writes later belongs to NAME: XPRAM in ~/.macbox/xpram,
- *  the "Unix" volume (extfs, "~" = NAME's home), slirp's sockets.
+ *  Everything macbox writes later belongs to NAME: XPRAM in /var/lib/macbox/main/NAME/xpram,
+ *  the "Unix" volume (extfs, "~/Mac" = a folder in NAME's home), slirp's
+ *  sockets.
  *
  *  Only root-controlled input is used while root: /etc/passwd, the prefs file
  *  (/etc/macbox/prefs, root-owned) and the devices and files it names.
@@ -28,6 +29,7 @@
 
 #include "sysdeps.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -149,21 +151,37 @@ void MacboxUserInit(int argc, char **argv)
 		return;		// already that user (and it will fail to map page 0)
 	}
 	have_user = true;
-	// Per-Mac state (XPRAM): "statedir" in the prefs, "~" = the user's
-	// home; default ~/.macbox. Several Macs need one each (docs/sandbox.md).
+	// Per-Mac state (XPRAM): "statedir" in the prefs, "%u" = the user's
+	// name, "%i" = the instance, "~" = the user's home; default
+	// /var/lib/macbox/%i/%u. Several Macs need one each. The folder is the
+	// user's, inside folders that only root can change, so that the user
+	// cannot swap it for a link (docs/sandbox.md); MacboxSandboxInit makes
+	// and checks it.
 	const char *sd = PrefsFindString("statedir");
-	if (sd && sd[0] == '~' && (sd[1] == 0 || sd[1] == '/'))
-		state_dir = user_home + (sd + 1);
-	else if (sd && sd[0] == '/')
-		state_dir = sd;
-	else
-		state_dir = user_home + "/.macbox";
+	string inst;
+	for (const char *p = PrefsFindString("instance") ? PrefsFindString("instance") : "main"; *p && inst.size() < 32; p++)
+		if (isalnum((unsigned char)*p) || *p == '-' || *p == '_') inst += *p;
+	if (inst.empty()) inst = "main";
+	string spec = sd && *sd ? sd : "/var/lib/macbox/%i/%u";
+	if (spec[0] == '~' && (spec.size() == 1 || spec[1] == '/'))
+		spec = user_home + spec.substr(1);
+	if (spec[0] != '/')
+		die("statedir %s: must be an absolute path", spec.c_str());
+	for (size_t i = 0; i < spec.size(); i++) {
+		if (spec[i] == '%' && i + 1 < spec.size() && (spec[i + 1] == 'u' || spec[i + 1] == 'i')) {
+			state_dir += spec[i + 1] == 'u' ? user_name : inst;
+			i++;
+		} else
+			state_dir += spec[i];
+	}
+	if (user_name.find('/') != string::npos || user_name == "." || user_name == "..")
+		die("--user %s: not a usable name", name);
 	setenv("HOME", user_home.c_str(), 1);
 	setenv("USER", user_name.c_str(), 1);
 	setenv("LOGNAME", user_name.c_str(), 1);
 	expand_extfs(user_home.c_str());
 
-	// XPRAM lives in the user's ~/.macbox; it is read after the switch
+	// XPRAM lives in the state folder; it is read after the switch
 	// (MacboxDropPrivileges). Until then InitAll() sees an empty one.
 	xpram_name = "/dev/null";
 

@@ -18,15 +18,22 @@ serialb none
 # Delete this line for no Ethernet.
 ether slirp
 # The "Unix" volume on the Mac desktop: a folder shared between Mac OS and
-# Linux. "~" is the home folder of the user the Mac runs as (macbox --user,
-# docs/accounts.md); the Mac can read and write what that user can.
-extfs ~
+# Linux, "Mac" in the home folder of the user the Mac runs as ("~" = that
+# home; macbox --user, docs/accounts.md). Only this folder: the rest of the
+# home (.profile and the other startup files) stays out of the Mac's reach
+# (docs/sandbox.md). macbox makes it (0700, the user's) and refuses it if it
+# is a symbolic link.
+extfs ~/Mac
 bootdrive 0
 bootdriver 0
 # Sandbox (docs/sandbox.md). This is the console Mac, "main"; its XPRAM is
-# in ~/.macbox. "sandbox all" is the default; "sandbox off", or a list such as
-# "sandbox ns landlock -seccomp", for A/B tests (also MACBOX_SANDBOX=... on
-# the kernel command line). "nolinuxterminal true" gives the Mac no shells.
+# in /var/lib/macbox/main/USER (%u = the user, %i = the instance), a folder
+# of the user's inside root's folders. "sandbox all" is the default: if this
+# kernel cannot apply a layer, the Mac does not start. "sandbox all
+# besteffort" runs it without the missing layer; "sandbox off", or a list
+# such as "sandbox ns landlock -seccomp", for A/B tests (also
+# MACBOX_SANDBOX=... on the kernel command line). "nolinuxterminal true"
+# gives the Mac no shells.
 instance main
-statedir ~/.macbox
+statedir /var/lib/macbox/%i/%u
 sandbox all

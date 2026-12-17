@@ -1,0 +1,10 @@
+#!/bin/sh
+# macbox-logcap FILE [MAX]: copy standard input to FILE, at most MAX bytes
+# (default 4 MB), a line at a time, flushed at once. macbox-start and
+# macbox-run send macbox's output through it: Mac code can make macbox print
+# without limit, and /var/log is on the root file system (docs/sandbox.md).
+# Past the limit the rest is read and dropped, so macbox never blocks.
+exec awk -v max="${2:-4194304}" '
+{ n += length($0) + 1
+  if (n <= max) { print; fflush() }
+  else if (!w) { print "macbox-logcap: " max " bytes logged; the rest is dropped"; fflush(); w = 1 } }' > "$1"

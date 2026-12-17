@@ -1,0 +1,1 @@
+This folder is shared between Mac OS and Linux.On the Mac it is the "Unix" disk on the desktop; on Linux it is the folder Mac in your home (/home/mac/Mac).Files you put here can be used from both sides.The rest of your home folder (your settings, .profile and other hidden files) is not on the Mac: Mac programs cannot change it.

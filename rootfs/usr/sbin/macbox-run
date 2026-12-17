@@ -15,13 +15,26 @@
 set -u
 die() { echo "macbox-run: $*" >&2; exit 1; }
 inst=/etc/macbox/instances
-running() { [ -s "/run/macbox/$1.pid" ] && kill -0 "$(cat "/run/macbox/$1.pid")" 2>/dev/null; }
+# The pid in /run/macbox/NAME.pid is that Mac's only if the process still
+# carries MACBOX_RUN=NAME in its environment (a pid can be reused after a
+# crash; root then must not signal some other process)
+pid_of() {
+    p=$(cat "/run/macbox/$1.pid" 2>/dev/null) || return 1
+    case $p in ''|*[!0-9]*) return 1;; esac
+    tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "MACBOX_RUN=$1" || return 1
+    echo "$p"
+}
+running() { pid_of "$1" > /dev/null; }
 case "${1:-}" in
 --list)
     for f in "$inst"/*; do
         [ -f "$f" ] || continue
         n=${f##*/}
-        if running "$n"; then echo "$n: running (pid $(cat "/run/macbox/$n.pid"))"; else echo "$n: stopped"; fi
+        if [ "$(id -u)" != 0 ]; then
+            # (a user cannot read root's /proc/PID/environ)
+            [ -s "/run/macbox/$n.pid" ] && [ -d "/proc/$(cat "/run/macbox/$n.pid")" ] &&
+                echo "$n: running (pid $(cat "/run/macbox/$n.pid"))" || echo "$n: stopped"
+        elif running "$n"; then echo "$n: running (pid $(pid_of "$n"))"; else echo "$n: stopped"; fi
     done
     exit 0;;
 --stop)
@@ -29,8 +42,8 @@ case "${1:-}" in
     n=${2:-}; [ -f "$inst/$n" ] || die "no Mac '$n'"
     owner=$(awk '$1 == "#@user" { print $2; exit }' "$inst/$n")
     [ "${DOAS_USER:-root}" = root ] || [ "${DOAS_USER:-}" = "$owner" ] || die "$n belongs to $owner"
-    running "$n" || die "$n is not running"
-    kill -TERM "$(cat "/run/macbox/$n.pid")" && echo "macbox-run: stopping $n"
+    p=$(pid_of "$n") || die "$n is not running"
+    kill -TERM "$p" && echo "macbox-run: stopping $n"
     exit 0;;
 ''|-*) die "usage: macbox-run NAME [--fg] | --stop NAME | --list";;
 esac
@@ -60,16 +73,17 @@ for d in state share; do
     chown "$ids" "$dir/$d"; chmod 0700 "$dir/$d"
 done
 # Disks: must exist. Block devices get the same Shutdown Check treatment as
-# the console Mac (macbox-start).
+# the console Mac (macbox-start): mounted on a fresh folder only root can
+# enter (never in /tmp, where a user could plant a link), nosuid/nodev/noexec.
 for DISK in $(awk '$1 == "disk" { sub(/^\*/, "", $2); print $2 }' "$conf"); do
     [ -e "$DISK" ] || die "$name: no disk $DISK"
     if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/cmdline; then
         /usr/bin/hfsclean "$DISK" > /dev/null; was_dirty=$?
-        m=/tmp/macdisk-$name; mkdir -p "$m"
-        if mount -t hfs "$DISK" "$m" 2>/dev/null; then
+        m=$(mktemp -d /run/macbox-mnt.XXXXXX) || die "mktemp"
+        if mount -t hfs -o nosuid,nodev,noexec "$DISK" "$m" 2>/dev/null; then
             rm -f "$m/Shutdown Check"; umount "$m"
         fi
-        rmdir "$m" 2>/dev/null
+        rmdir "$m"
         [ $was_dirty = 10 ] && /usr/bin/hfsclean -d "$DISK" > /dev/null
     fi
 done
@@ -77,12 +91,19 @@ for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$')
 grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
 ulimit -s 512
 log=/var/log/macbox-$name.log
-cd "$dir/share" || cd /
+cd /
+export MACBOX_RUN=$name
+# The log goes through macbox-logcap (at most 4 MB: Mac code can print as
+# much as it likes, and the log is on the root file system)
 if [ "${2:-}" = --fg ]; then
-    nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" > "$log" 2>&1
+    set -o pipefail
+    nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" 2>&1 | macbox-logcap "$log"
     echo "macbox-run: $name exited with status $? (log $log)"
     exit 0
 fi
-setsid nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" > "$log" 2>&1 < /dev/null &
+f=/run/macbox/$name.logfifo
+rm -f "$f"; mkfifo -m 600 "$f" || die "mkfifo $f"
+setsid macbox-logcap "$log" < "$f" > /dev/null 2>&1 &
+setsid nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" > "$f" 2>&1 < /dev/null &
 echo $! > "/run/macbox/$name.pid"
 echo "macbox-run: $name started (pid $!, as $owner, log $log)"

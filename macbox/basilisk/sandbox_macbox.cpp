@@ -57,6 +57,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <linux/filter.h>
@@ -80,6 +81,12 @@ using std::vector;
 #include "sandbox_macbox.h"
 
 extern int PtySpawnShell(int rows, int cols, pid_t *pid, char *slave, size_t slave_len);	// pty_macbox.cpp
+extern void RtbPrepare(void);		// rtb_macbox.cpp: the Remote Toolbox socket, made while root
+extern int RtbListenFd(void);
+
+// clone() flags that make namespaces
+#define CLONE_NS_BITS (0x00020000 /*NEWNS*/ | 0x02000000 /*NEWCGROUP*/ | 0x04000000 /*NEWUTS*/ | \
+                       0x08000000 /*NEWIPC*/ | 0x10000000 /*NEWUSER*/ | 0x20000000 /*NEWPID*/ | 0x40000000 /*NEWNET*/)
 
 #define PR_M68K_MACOS		0x4d61634f
 #define PR_M68K_MACOS_GET	3
@@ -90,6 +97,7 @@ extern int PtySpawnShell(int rows, int cols, pid_t *pid, char *slave, size_t sla
 
 static bool want_ns, want_pids, want_landlock, want_seccomp, want_rlimits;
 static bool seccomp_kill;
+static bool best_effort;		// "besteffort": run without a layer that cannot be applied
 static bool want_procfilter = true;	// small filters for macbox-ns and macbox-init
 static bool debug;
 
@@ -122,6 +130,38 @@ static void log_msg(const char *fmt, ...)
 	printf("macbox: sandbox: %s\n", buf);
 }
 
+// A layer that was asked for ("sandbox all" or by name) and cannot be
+// applied: the Mac does not start, unless "besteffort" is in the sandbox
+// pref (or MACBOX_SANDBOX). Fail closed: a kernel without Landlock or
+// seccomp must not silently give an unconfined Mac (docs/sandbox.md).
+static void layer_failed(bool *want, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void layer_failed(bool *want, const char *fmt, ...)
+{
+	char buf[400];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if (best_effort) {
+		log_msg("%s; layer OFF (besteffort)", buf);
+		if (want) *want = false;
+		return;
+	}
+	char msg[600];
+	snprintf(msg, sizeof msg, "macbox: sandbox: %s. REFUSING to start the Mac without it "
+	         "(\"sandbox ... besteffort\" in the prefs runs it anyway; docs/sandbox.md)\n", buf);
+	fputs(msg, stdout);		// (stdout and stderr both go to the log)
+	fflush(stdout);
+	int k = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);	// the console and dmesg
+	if (k >= 0) {
+		char km[620];
+		int n = snprintf(km, sizeof km, "<3>%s", msg);
+		if (write(k, km, n) < 0) {}
+		close(k);
+	}
+	_exit(3);
+}
+
 static void parse_layers(const char *s)
 {
 	if (!s) return;
@@ -144,6 +184,7 @@ static void parse_layers(const char *s)
 			else if (k == "rlimits") want_rlimits = on;
 			else if (k == "terminal") terminal_on = on;
 			else if (k == "procfilter") want_procfilter = on;
+			else if (k == "besteffort") best_effort = on;
 			else log_msg("unknown layer '%s' ignored", w.c_str());
 			w.clear();
 		}
@@ -216,6 +257,203 @@ static bool write_file(const char *path, const char *text)
 
 
 /*
+ *  Paths that root uses before the Mac is confined
+ *
+ *  Folders the user can write (the share in their home, their state folder)
+ *  are never resolved through symbolic links: a user, or Mac code in an
+ *  earlier session, could have swapped one for a link to somewhere else, and
+ *  root would then make, chown or grant Landlock rights on the link's target
+ *  (red-team review B1). Every component is opened with O_NOFOLLOW (openat2
+ *  RESOLVE_NO_SYMLINKS where the kernel has it), and the descriptor itself,
+ *  not the path, is what gets the Landlock rule.
+ */
+
+#ifndef __NR_openat2
+#define __NR_openat2 437
+#endif
+#ifndef RESOLVE_NO_SYMLINKS
+#define RESOLVE_NO_SYMLINKS 0x04
+#endif
+struct sb_open_how { uint64_t flags, mode, resolve; };
+
+// open(2) that fails (ELOOP) if any component of PATH is a symbolic link
+static int open_nolinks(const char *path, int flags)
+{
+	struct sb_open_how how;
+	how.flags = (uint64_t)(flags | O_CLOEXEC | O_NOFOLLOW);
+	how.mode = 0;
+	how.resolve = RESOLVE_NO_SYMLINKS;
+	int fd = syscall(__NR_openat2, AT_FDCWD, path, &how, sizeof how);
+	if (fd >= 0 || errno != ENOSYS)
+		return fd;
+	// (no openat2: walk the path one component at a time)
+	if (path[0] != '/') { errno = EINVAL; return -1; }
+	int dir = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+	string rest = path + 1;
+	while (dir >= 0) {
+		size_t sl = rest.find('/');
+		string comp = rest.substr(0, sl);
+		bool last = sl == string::npos || rest.find_first_not_of('/', sl) == string::npos;
+		int nfd = comp.empty() ? dup(dir) :
+		          openat(dir, comp.c_str(), (last ? flags : O_PATH | O_DIRECTORY) | O_NOFOLLOW | O_CLOEXEC);
+		int e = errno;
+		close(dir);
+		if (nfd < 0) { errno = e; return -1; }
+		if (last) {
+			struct stat st;
+			if (fstat(nfd, &st) == 0 && S_ISLNK(st.st_mode)) { close(nfd); errno = ELOOP; return -1; }
+			return nfd;
+		}
+		dir = nfd;
+		rest = rest.substr(sl + 1);
+	}
+	return -1;
+}
+
+// A folder for the user (state, share): made if missing, never through a
+// link, and it must belong to the user. Parents that are missing are made
+// as root's (mode 0755). Returns an O_RDONLY|O_DIRECTORY descriptor, or -1
+// with *why set.
+static int prepare_user_dir(const char *path, uid_t uid, gid_t gid, string *why)
+{
+	if (!path || path[0] != '/') { *why = "not an absolute path"; return -1; }
+	string p = path;
+	while (p.size() > 1 && p[p.size() - 1] == '/') p.erase(p.size() - 1);
+	size_t sl = p.rfind('/');
+	string parent = sl == 0 ? "/" : p.substr(0, sl), name = p.substr(sl + 1);
+	if (name.empty() || name == "." || name == "..") { *why = "bad folder name"; return -1; }
+	int pfd = open_nolinks(parent.c_str(), O_PATH | O_DIRECTORY);
+	if (pfd < 0 && errno == ENOENT && geteuid() == 0) {
+		// make the missing parents, root's, one component at a time
+		string sofar;
+		size_t at = 1;
+		for (;;) {
+			size_t e = parent.find('/', at);
+			sofar = parent.substr(0, e);
+			if (mkdir(sofar.c_str(), 0755) < 0 && errno != EEXIST) break;
+			if (e == string::npos) break;
+			at = e + 1;
+		}
+		pfd = open_nolinks(parent.c_str(), O_PATH | O_DIRECTORY);
+	}
+	if (pfd < 0) { *why = parent + ": " + strerror(errno) + (errno == ELOOP ? " (a symbolic link on the way)" : ""); return -1; }
+	struct stat pst;
+	if (fstat(pfd, &pst) < 0 || !S_ISDIR(pst.st_mode)) { close(pfd); *why = parent + ": not a folder"; return -1; }
+	// The parent: root's and not writable by others (then nobody but root can
+	// rename or replace the folder), or the user's own home
+	if (!((pst.st_uid == 0 && !(pst.st_mode & 022)) || pst.st_uid == uid)) {
+		close(pfd);
+		*why = parent + ": must belong to root (not writable by others) or to the user";
+		return -1;
+	}
+	bool made = mkdirat(pfd, name.c_str(), 0700) == 0;
+	int fd = openat(pfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	int e = errno;
+	close(pfd);
+	if (fd < 0) { *why = p + ": " + strerror(e) + (e == ELOOP || e == ENOTDIR ? " (a symbolic link or not a folder)" : ""); return -1; }
+	struct stat st;
+	if (fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode)) { close(fd); *why = p + ": not a folder"; return -1; }
+	if (st.st_uid != uid) {
+		// only a folder root has just made is handed over
+		if (!(made && st.st_uid == 0 && fchown(fd, uid, gid) == 0)) {
+			close(fd);
+			char b[64];
+			snprintf(b, sizeof b, " belongs to uid %u, not %u", (unsigned)st.st_uid, (unsigned)uid);
+			*why = p + b;
+			return -1;
+		}
+	}
+	return fd;
+}
+
+static int share_fd = -1, state_fd = -1;	// prepared by MacboxSandboxInit
+
+// The pref paths of disks: none may go through a link, and a whole disk
+// that also holds other systems' partitions is refused (red-team review
+// B3: on the .hda boot /dev/sda holds the Linux root and the Mac boot
+// volume; Mac code with write access to it would own the machine).
+static uint32 be32(const uint8 *p) { return (uint32)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
+static bool apm_type_is_mac(const char *t)
+{
+	static const char *ok[] = { "Apple_partition_map", "Apple_HFS", "Apple_Free", "Apple_Void", "Apple_Extra",
+	                            "Apple_Scratch", "Apple_Patches", "Apple_FWDriver", "Apple_Bootstrap", NULL };
+	if (strncmp(t, "Apple_Driver", 12) == 0) return true;
+	for (int i = 0; ok[i]; i++) if (strcmp(t, ok[i]) == 0) return true;
+	return false;
+}
+
+// "" = fine; otherwise why the device must not be given to a Mac
+static string whole_disk_problem(int fd, const struct stat &st)
+{
+	if (!S_ISBLK(st.st_mode)) return "";
+	char sys[96];
+	snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/partition", major(st.st_rdev), minor(st.st_rdev));
+	if (access(sys, F_OK) == 0) return "";		// a partition: only that slice
+	// a whole disk: does Linux see partitions on it?
+	int kparts = 0;
+	snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u", major(st.st_rdev), minor(st.st_rdev));
+	if (DIR *d = opendir(sys)) {
+		while (struct dirent *de = readdir(d)) {
+			string pp = string(sys) + "/" + de->d_name + "/partition";
+			if (de->d_name[0] != '.' && access(pp.c_str(), F_OK) == 0) kparts++;
+		}
+		closedir(d);
+	}
+	uint8 b[1024];
+	if (pread(fd, b, sizeof b, 0) != (ssize_t)sizeof b) return "cannot read its first blocks";
+	if (b[0] == 'E' && b[1] == 'R') {
+		// Apple partition map: every entry must be a Mac one
+		uint32 bs = (uint32)b[2] << 8 | b[3];
+		if (bs < 512 || bs > 4096) bs = 512;
+		uint8 e[512];
+		uint32 n = 1;
+		for (uint32 i = 1; i <= n && i <= 64; i++) {
+			if (pread(fd, e, sizeof e, (off_t)i * bs) != (ssize_t)sizeof e || e[0] != 'P' || e[1] != 'M')
+				return "its Apple partition map is unreadable";
+			if (i == 1) n = be32(e + 4);
+			char type[33];
+			memcpy(type, e + 48, 32); type[32] = 0;
+			if (!apm_type_is_mac(type)) {
+				char r[96];
+				snprintf(r, sizeof r, "it is a whole disk whose partition %u is \"%s\"", i, type);
+				return r;
+			}
+		}
+		return "";
+	}
+	if (memcmp(b + 512, "EFI PART", 8) == 0) return "it is a whole disk with a GPT partition table";
+	if (b[510] == 0x55 && b[511] == 0xaa && !(b[0] == 'L' && b[1] == 'K'))
+		return "it is a whole disk with a PC (MBR) partition table";
+	if (kparts) return "it is a whole disk and Linux sees partitions on it";
+	return "";		// a plain HFS volume on the whole device
+}
+
+static void check_disks(const char *pref)
+{
+	for (int i = 0; const char *p = PrefsFindString(pref, i); i++) {
+		if (*p == '*') p++;
+		int fd = open_nolinks(p, O_RDONLY | O_NONBLOCK);
+		if (fd < 0 && errno == ELOOP) {
+			printf("macbox: REFUSING %s %s: it goes through a symbolic link (docs/sandbox.md)\n", pref, p);
+			fflush(stdout);
+			exit(3);
+		}
+		if (fd < 0) continue;		// Basilisk reports a missing disk itself
+		struct stat st;
+		string why = fstat(fd, &st) < 0 ? string(strerror(errno)) : whole_disk_problem(fd, st);
+		close(fd);
+		if (!why.empty()) {
+			printf("macbox: REFUSING %s %s: %s. Give the Mac its own partition or disk "
+			       "(docs/sandbox.md, \"Disks\").\n", pref, p, why.c_str());
+			fflush(stdout);
+			exit(3);
+		}
+	}
+}
+
+
+/*
  *  Landlock
  */
 
@@ -279,12 +517,31 @@ static bool ll_create(ll_ruleset &rs, bool fs_rules, bool no_tcp_bind)
 	return rs.fd >= 0;
 }
 
-static void ll_allow(ll_ruleset &rs, const char *path, uint64_t access, bool quiet = false)
+static void ll_allow_fd(ll_ruleset &rs, int fd, const char *path, uint64_t access)
+{
+	if (fd < 0 || rs.fd < 0 || !rs.fs) return;
+	struct stat st;
+	if (fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode))
+		access &= LL_FILE_RIGHTS;
+	struct landlock_path_beneath_attr pb;
+	pb.allowed_access = access & rs.fs;
+	pb.parent_fd = fd;
+	if (pb.allowed_access && syscall(__NR_landlock_add_rule, rs.fd, LANDLOCK_RULE_PATH_BENEATH, &pb, 0) == 0)
+		rs.rules++;
+	else if (pb.allowed_access)
+		log_msg("landlock: rule for %s: %s", path, strerror(errno));
+}
+
+// A rule for PATH. Never through a symbolic link (FOLLOW: only for a few
+// system files in root's folders, such as /etc/localtime)
+static void ll_allow(ll_ruleset &rs, const char *path, uint64_t access, bool quiet = false, bool follow = false)
 {
 	if (!path || !*path || rs.fd < 0 || !rs.fs) return;
-	int fd = open(path, O_PATH | O_CLOEXEC);
+	int fd = follow ? open(path, O_PATH | O_CLOEXEC) : open_nolinks(path, O_PATH);
 	if (fd < 0) {
-		if (!quiet) log_msg("landlock: %s: %s (no rule)", path, strerror(errno));
+		if (!quiet || errno == ELOOP)
+			log_msg("landlock: %s: %s (no rule)%s", path, strerror(errno),
+			        errno == ELOOP ? ": a symbolic link on the way" : "");
 		return;
 	}
 	struct stat st;
@@ -324,22 +581,19 @@ static void ll_allow_pref_files(ll_ruleset &rs, const char *pref)
 static void landlock_macbox(void)
 {
 	ll_ruleset rs;
-	if (!ll_create(rs, true, true)) {
-		log_msg("landlock: not available (ABI %d), layer off", landlock_abi());
-		return;
-	}
+	if (landlock_abi() < 6)
+		return layer_failed(&want_landlock, "landlock: %s (ABI %d; macbox needs 6 for signal and socket scoping)",
+		                    landlock_abi() < 1 ? "not available in this kernel" : "too old", landlock_abi());
+	if (!ll_create(rs, true, true))
+		return layer_failed(&want_landlock, "landlock: cannot create a ruleset: %s", strerror(errno));
 	ll_allow(rs, PrefsFindString("rom") ? PrefsFindString("rom") : "ROM", LANDLOCK_ACCESS_FS_READ_FILE);
 	ll_allow_pref_files(rs, "disk");
 	ll_allow_pref_files(rs, "floppy");
 	ll_allow_pref_files(rs, "cdrom");
-	if (const char *share = PrefsFindString("extfs"))
-		ll_allow(rs, share, R_TREE);
-	if (const char *sd = MacboxStateDir()) {
-		mkdir(sd, 0700);		// owner fixed by load_user_xpram's mkdir otherwise; root-made here is chowned
-		uid_t u; gid_t g;
-		if (MacboxUserIds(&u, &g)) { struct stat st; if (lstat(sd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 0) chown(sd, u, g); }
-		ll_allow(rs, sd, R_TREE);
-	}
+	// the share and the state folder: the descriptors MacboxSandboxInit
+	// checked (the user's folders, reached without links)
+	ll_allow_fd(rs, share_fd, "the share", R_TREE);
+	ll_allow_fd(rs, state_fd, "the state folder", R_TREE);
 	const char *fb = PrefsFindString("fbdevicefile");
 	if (!fb || !*fb) fb = "/dev/fb0";
 	if (strcmp(fb, "none") != 0) {
@@ -351,22 +605,27 @@ static void landlock_macbox(void)
 	ll_allow(rs, "/dev/null", LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE);
 	ll_allow(rs, "/dev/urandom", LANDLOCK_ACCESS_FS_READ_FILE);
 	ll_allow(rs, "/proc", R_READ);
-	ll_allow(rs, "/etc/resolv.conf", LANDLOCK_ACCESS_FS_READ_FILE, true);
-	ll_allow(rs, "/etc/hosts", LANDLOCK_ACCESS_FS_READ_FILE, true);
-	ll_allow(rs, "/etc/localtime", LANDLOCK_ACCESS_FS_READ_FILE, true);
+	ll_allow(rs, "/etc/resolv.conf", LANDLOCK_ACCESS_FS_READ_FILE, true, true);
+	ll_allow(rs, "/etc/hosts", LANDLOCK_ACCESS_FS_READ_FILE, true, true);
+	ll_allow(rs, "/etc/localtime", LANDLOCK_ACCESS_FS_READ_FILE, true, true);
 	if (getenv("MACBOX_TRACE"))
 		ll_allow(rs, "/var/log", LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_TRUNCATE);
 	int n = rs.rules;
-	if (ll_enforce(rs, "macbox"))
-		log_msg("landlock: macbox confined (ABI %d, %d rules; no TCP bind; signals and abstract sockets scoped)",
-		        landlock_abi(), n);
+	if (!ll_enforce(rs, "macbox"))
+		return layer_failed(&want_landlock, "landlock: restrict_self failed");
+	log_msg("landlock: macbox confined (ABI %d, %d rules; no TCP bind; signals and abstract sockets scoped)",
+	        landlock_abi(), n);
 }
 
 // The shells' domain: run system programs, write only the share and /tmp
 static void landlock_shells(void)
 {
 	ll_ruleset rs;
-	if (!ll_create(rs, true, true)) return;
+	if (landlock_abi() < 6 || !ll_create(rs, true, true)) {
+		// (macbox itself refuses to start in that case, unless besteffort)
+		log_msg("terminal helper: no Landlock; the Linux Terminal is off");
+		_exit(1);
+	}
 	static const char *rx[] = { "/bin", "/sbin", "/usr", "/lib", "/lib64", NULL };
 	for (int i = 0; rx[i]; i++) ll_allow(rs, rx[i], R_RX, true);
 	ll_allow(rs, "/etc", R_READ);
@@ -380,14 +639,21 @@ static void landlock_shells(void)
 	ll_allow(rs, "/dev/pts", R_READ | R_DEV, true);
 	ll_allow(rs, "/tmp", R_TREE | LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_MAKE_FIFO |
 	         LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_EXECUTE);
+	// the share (the shells' HOME): the descriptor checked by
+	// MacboxSandboxInit, so a link there cannot widen this rule
 	const char *home, *user;
 	SandboxShellEnv(&home, &user);
-	ll_allow(rs, home, R_TREE | LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_MAKE_FIFO |
-	         LANDLOCK_ACCESS_FS_EXECUTE);
+	ll_allow_fd(rs, share_fd, home, R_TREE | LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_MAKE_FIFO |
+	            LANDLOCK_ACCESS_FS_EXECUTE);
 	int n = rs.rules;
-	if (ll_enforce(rs, "shells"))
-		log_msg("landlock: Linux Terminal shells confined (%d rules: system files read-only, writes only in %s and /tmp)",
-		        n, home);
+	if (!ll_enforce(rs, "shells")) {
+		log_msg("terminal helper: Landlock failed; the Linux Terminal is off");
+		_exit(1);
+	}
+	log_msg("landlock: Linux Terminal shells confined (%d rules: system files read-only, writes only in %s and /tmp)",
+	        n, home);
+	if (share_fd >= 0) { close(share_fd); share_fd = -1; }
+	if (state_fd >= 0) { close(state_fd); state_fd = -1; }
 }
 
 // Scope only (no file rules): the Mac's init, so that the processes of a box
@@ -594,10 +860,19 @@ static vector<sc_rule> macbox_rules(void)
 	x = R(__NR_socket);
 	x.alts.push_back(C(0, AF_INET));
 	r.push_back(x);
-	// Threads only, no new processes
+	// Threads only, no new processes and no namespace flags (those also
+	// need capabilities macbox no longer has, and USER_NS is off)
 	x = R(__NR_clone);
-	x.alts.push_back(C(0, CLONE_THREAD, CLONE_THREAD));
+	x.alts.push_back(C(0, CLONE_THREAD | CLONE_VM | CLONE_SIGHAND,
+	                   CLONE_THREAD | CLONE_VM | CLONE_SIGHAND | CLONE_NS_BITS));
 	r.push_back(x);
+	// The Remote Toolbox's listening socket (made before the lock-down;
+	// listen() itself stays refused): accept on that descriptor only
+	if (RtbListenFd() >= 0) {
+		x = R(__NR_accept4);
+		x.alts.push_back(C(0, (uint32)RtbListenFd()));
+		r.push_back(x);
+	}
 	// clone3's flags are in memory: make glibc fall back to clone
 	x = R(__NR_clone3);
 	x.action = SECCOMP_RET_ERRNO | ENOSYS;
@@ -650,6 +925,26 @@ static vector<sock_filter> shell_filter(void)
 		__NR_init_module, __NR_finit_module, __NR_delete_module, __NR_unshare, __NR_setns,
 		__NR_fsopen, __NR_fsmount, __NR_fspick, __NR_open_tree, __NR_move_mount, __NR_mount_setattr,
 		__NR_landlock_create_ruleset, __NR_personality,
+		// (review: more kernel surface no shell needs)
+		__NR_memfd_create, __NR_vmsplice, __NR_quotactl,
+#ifdef __NR_pidfd_open
+		__NR_pidfd_open, __NR_pidfd_send_signal,
+#endif
+#ifdef __NR_process_madvise
+		__NR_process_madvise,
+#endif
+#ifdef __NR_process_mrelease
+		__NR_process_mrelease,
+#endif
+#ifdef __NR_quotactl_fd
+		__NR_quotactl_fd,
+#endif
+#ifdef __NR_fanotify_init
+		__NR_fanotify_init,
+#endif
+#ifdef __NR_open_tree_attr
+		__NR_open_tree_attr,
+#endif
 	};
 	bpf_prog_builder b;
 	b.add(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
@@ -660,6 +955,16 @@ static vector<sock_filter> shell_filter(void)
 		b.add(BPF_JMP | BPF_JEQ | BPF_K, deny[i], 0, 1);
 		b.add(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 	}
+	// clone3: its flags are in memory; ENOSYS makes libc use clone
+	b.add(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1);
+	b.add(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+	// clone with namespace flags: no
+	b.add(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 5);
+	b.add(BPF_LD | BPF_W | BPF_ABS, SC_ARG_LO(0));
+	b.add(BPF_ALU | BPF_AND | BPF_K, CLONE_NS_BITS);
+	b.add(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
+	b.add(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+	b.add(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 	// prctl(PR_M68K_MACOS): the Mac personality is macbox's, not the shells'
 	b.add(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 3);
 	b.add(BPF_LD | BPF_W | BPF_ABS, SC_ARG_LO(0));
@@ -780,7 +1085,7 @@ static void __attribute__((noreturn)) helper_main(int req, int evt)
 	}
 	if (want_seccomp) {
 		vector<sock_filter> f = shell_filter();
-		if (!install_filter(f, 0)) log_msg("terminal helper: seccomp: %s", strerror(errno));
+		if (!install_filter(f, 0)) { log_msg("terminal helper: seccomp: %s; the Linux Terminal is off", strerror(errno)); _exit(1); }
 	}
 	sigset_t chld, none;
 	sigemptyset(&chld);
@@ -998,11 +1303,11 @@ static void __attribute__((noreturn)) init_main(int argc, char **argv, pid_t mac
 static bool setup_namespaces(int argc, char **argv)
 {
 	if (unshare(CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWUTS) < 0) {
-		log_msg("namespaces: unshare: %s, layer off", strerror(errno));
+		layer_failed(&want_ns, "namespaces: unshare: %s", strerror(errno));
 		return false;
 	}
 	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0)
-		log_msg("namespaces: making / private: %s", strerror(errno));
+		layer_failed(NULL, "namespaces: making / private: %s", strerror(errno));
 	fflush(stdout);
 	pid_t init = fork();
 	if (init < 0) { log_msg("namespaces: fork: %s", strerror(errno)); exit(1); }
@@ -1011,11 +1316,11 @@ static bool setup_namespaces(int argc, char **argv)
 	// PID 1 of the new namespace
 	prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
 	if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "hidepid=0") < 0)
-		log_msg("namespaces: /proc: %s", strerror(errno));
+		layer_failed(NULL, "namespaces: /proc: %s", strerror(errno));
 	char opt[64];
 	snprintf(opt, sizeof opt, "size=%um,mode=1777", lim_tmp ? lim_tmp : 16);
 	if (mount("tmp", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, opt) < 0)
-		log_msg("namespaces: /tmp: %s", strerror(errno));
+		layer_failed(NULL, "namespaces: /tmp: %s", strerror(errno));
 	// own pseudo-terminals: another Mac (same user) cannot open ours
 	if (mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") < 0)
 		log_msg("namespaces: /dev/pts: %s", strerror(errno));
@@ -1044,19 +1349,19 @@ static void setup_pids_cgroup(void)
 	const char *root = "/sys/fs/cgroup";
 	char path[128], buf[64];
 	snprintf(path, sizeof path, "%s/cgroup.controllers", root);
-	if (access(path, F_OK) < 0 && mount("cgroup2", root, "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) {
-		log_msg("pids: cannot mount cgroup2 on %s: %s, layer off", root, strerror(errno));
-		return;
-	}
+	if (access(path, F_OK) < 0 && mount("cgroup2", root, "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0)
+		return layer_failed(&want_pids, "pids: cannot mount cgroup2 on %s: %s", root, strerror(errno));
 	snprintf(path, sizeof path, "%s/cgroup.subtree_control", root);
 	write_file(path, "+pids");
 	snprintf(path, sizeof path, "%s/macbox-%s", root, instance.c_str());
-	if (mkdir(path, 0755) < 0 && errno != EEXIST) { log_msg("pids: %s: %s", path, strerror(errno)); return; }
+	if (mkdir(path, 0755) < 0 && errno != EEXIST)
+		return layer_failed(&want_pids, "pids: %s: %s", path, strerror(errno));
 	string p = path;
 	snprintf(buf, sizeof buf, "%u", lim_pids);
 	if (lim_pids && !write_file((p + "/pids.max").c_str(), buf))
-		log_msg("pids: pids.max: %s", strerror(errno));
-	if (!write_file((p + "/cgroup.procs").c_str(), "0")) { log_msg("pids: joining %s: %s", path, strerror(errno)); return; }
+		return layer_failed(&want_pids, "pids: %s/pids.max: %s", path, strerror(errno));
+	if (!write_file((p + "/cgroup.procs").c_str(), "0"))
+		return layer_failed(&want_pids, "pids: joining %s: %s", path, strerror(errno));
 	log_msg("pids: cgroup %s, pids.max %u (processes and threads of this Mac)", path, lim_pids);
 }
 
@@ -1087,21 +1392,74 @@ void MacboxSandboxInit(int argc, char **argv)
 	        (want_rlimits || want_pids || want_ns || want_landlock || want_seccomp) ? "" : " none (sandbox off)",
 	        terminal_on ? "on" : "off");
 
-	// One process per instance name (held by every process of the box)
-	mkdir("/run/macbox", 0755);
-	char lock[96];
-	snprintf(lock, sizeof lock, "/run/macbox/%s.lock", instance.c_str());
-	int lfd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
-	if (lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) < 0 && errno == EWOULDBLOCK) {
-		fprintf(stderr, "macbox: the Mac \"%s\" is already running\n", instance.c_str());
-		exit(1);
+	// Disks: never through a link, never a whole disk that holds other
+	// systems' partitions (always, whatever the layers)
+	check_disks("disk");
+	check_disks("floppy");
+	check_disks("cdrom");
+
+	// One process per instance name (held by every process of the box). The
+	// lock files are in a folder only root can open, made and opened by
+	// root here, so no user can hold a Mac's lock and keep it from starting.
+	int lfd = -1;
+	if (root) {
+		mkdir("/run/macbox", 0755);
+		mkdir("/run/macbox/lock", 0700);
+		int dfd = open_nolinks("/run/macbox/lock", O_RDONLY | O_DIRECTORY);
+		struct stat st;
+		if (dfd < 0 || fstat(dfd, &st) < 0 || st.st_uid != 0 || !S_ISDIR(st.st_mode) ||
+		    ((st.st_mode & 0777) != 0700 && fchmod(dfd, 0700) < 0)) {
+			printf("macbox: REFUSING to start: /run/macbox/lock is not root's own folder\n");
+			exit(3);
+		}
+		string ln = instance + ".lock";
+		lfd = openat(dfd, ln.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+		close(dfd);
+		if (lfd < 0) {
+			fprintf(stderr, "macbox: cannot open the lock /run/macbox/lock/%s: %s; not starting\n", ln.c_str(), strerror(errno));
+			exit(3);
+		}
+		if (flock(lfd, LOCK_EX | LOCK_NB) < 0) {
+			if (errno == EWOULDBLOCK)
+				printf("macbox: the Mac \"%s\" is already running\n", instance.c_str());
+			else
+				fprintf(stderr, "macbox: lock %s: %s; not starting\n", ln.c_str(), strerror(errno));
+			exit(1);
+		}
+	} else
+		log_msg("not root: no instance lock");
+
+	// The user's folders (state, share): made and checked now, while root,
+	// without following links; Landlock gets these descriptors
+	uid_t tu; gid_t tg;
+	MacboxTargetIds(&tu, &tg);
+	string why;
+	if (const char *sd = MacboxStateDir()) {
+		state_fd = prepare_user_dir(sd, tu, tg, &why);
+		if (state_fd < 0) {
+			printf("macbox: REFUSING the state folder %s: %s\n", sd, why.c_str());
+			fflush(stdout);
+			exit(3);
+		}
 	}
+	if (const char *share = PrefsFindString("extfs")) {
+		if (*share) {
+			share_fd = prepare_user_dir(share, tu, tg, &why);
+			if (share_fd < 0) {
+				printf("macbox: REFUSING the share (extfs) %s: %s\n", share, why.c_str());
+				fflush(stdout);
+				exit(3);
+			}
+		}
+	}
+
+	if (!root && (want_ns || want_pids))
+		layer_failed(NULL, "namespaces and the pids cgroup need macbox to be started as root (with --user)");
 
 	if (want_seccomp) {
 		int sh = detect_arg_shift();
 		if (sh < 0) {
-			log_msg("seccomp: cannot tell where the kernel puts system-call arguments; layer off");
-			want_seccomp = false;
+			layer_failed(&want_seccomp, "seccomp: not available, or cannot tell where the kernel puts system-call arguments");
 		} else {
 			arg_shift = sh;
 			if (sh) log_msg("seccomp: this kernel puts the system-call number in args[0] (m68k syscall_get_arguments); arguments are args[1..5]");
@@ -1115,6 +1473,10 @@ void MacboxSandboxInit(int argc, char **argv)
 	}
 	if (want_pids && root) setup_pids_cgroup();
 	if (want_ns && root && !setup_namespaces(argc, argv)) want_ns = false;
+
+	// The Remote Toolbox socket (rtb_macbox.cpp), while still root and
+	// before Landlock: macbox itself never gets rights in /run/macbox
+	RtbPrepare();
 
 	// The Linux Terminal's helper: before macbox confines itself
 	if (terminal_on && (want_ns || want_landlock || want_seccomp)) {
@@ -1143,6 +1505,8 @@ void MacboxSandboxInit(int argc, char **argv)
 		}
 	}
 	if (want_landlock) landlock_macbox();
+	if (share_fd >= 0) { close(share_fd); share_fd = -1; }
+	if (state_fd >= 0) { close(state_fd); state_fd = -1; }
 }
 
 void MacboxSandboxLock(uint32 mac_end)
@@ -1183,6 +1547,6 @@ void MacboxSandboxLock(uint32 mac_end)
 			        mac_end ? "calls from Mac RAM/ROM refused by address"
 			                : "Mac RAM/ROM TRAPs go to Mac vectors (kernel), plain calls cached");
 		else
-			log_msg("seccomp: not available (%s), layer off", strerror(errno));
+			layer_failed(&want_seccomp, "seccomp: cannot install the filter: %s", strerror(errno));
 	}
 }

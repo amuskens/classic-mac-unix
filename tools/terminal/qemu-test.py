@@ -218,10 +218,10 @@ try:
     screen("03-terminal")
 
     # ------------------------------------------------------------ commands
-    # (files go to the Mac's share, the user's home: a sandboxed Mac's shells
+    # (files go to the Mac's share, ~/Mac: a sandboxed Mac's shells
     # have a private /tmp, docs/sandbox.md)
-    shell_line("uname -a > /home/mac/t-uname; echo $TERM > /home/mac/t-term; stty size > /home/mac/t-size")
-    out = sh("cat /home/mac/t-uname /home/mac/t-term /home/mac/t-size")
+    shell_line("uname -a > /home/mac/Mac/t-uname; echo $TERM > /home/mac/Mac/t-term; stty size > /home/mac/Mac/t-size")
+    out = sh("cat /home/mac/Mac/t-uname /home/mac/Mac/t-term /home/mac/Mac/t-size")
     step("typed commands run in the shell", bool(out and "Linux" in out and "vt100" in out and "24 80" in out),
          (out or "").replace("\n", " | "))
     shell_line("ls -l --color=always / | head -12; cat /proc/cpuinfo | head -6", 6)
@@ -230,11 +230,11 @@ try:
     screen("05-scrolled")
 
     # ------------------------------------------------------------ vi
-    shell_line("vi /home/mac/t-vi.txt", 6)
+    shell_line("vi /home/mac/Mac/t-vi.txt", 6)
     keys("iHello from the Mac")
     monitor("sendkey esc"); time.sleep(1)
     keys(":wq\n"); time.sleep(4)
-    out = sh("cat /home/mac/t-vi.txt")
+    out = sh("cat /home/mac/Mac/t-vi.txt")
     step("vi edits and saves a file", bool(out and "Hello from the Mac" in out), (out or "").strip())
 
     # ------------------------------------------------------------ top
@@ -250,8 +250,8 @@ try:
     monitor("sendkey ctrl-c"); time.sleep(3)
     shell_line("sleep 301", 3)
     monitor("sendkey meta_l-dot"); time.sleep(3)
-    shell_line("echo status $? > /home/mac/t-int")
-    out = sh("cat /home/mac/t-int; pidof sleep || echo nosleep")
+    shell_line("echo status $? > /home/mac/Mac/t-int")
+    out = sh("cat /home/mac/Mac/t-int; pidof sleep || echo nosleep")
     step("Control-C and Command-period interrupt", bool(out and "status 130" in out and "nosleep" in out),
          (out or "").replace("\n", " | "))
     screen("07-interrupts")

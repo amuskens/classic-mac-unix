@@ -21,7 +21,7 @@ const char *MacboxUserName(void);
 const char *MacboxUserHome(void);
 // NAME's uid/gid (false without --user)
 bool MacboxUserIds(uid_t *uid, gid_t *gid);
-// Folder for XPRAM etc. ("statedir" pref, default ~/.macbox); NULL without --user
+// Folder for XPRAM etc. ("statedir" pref, default /var/lib/macbox/INSTANCE/USER); NULL without --user
 const char *MacboxStateDir(void);
 
 // The uid/gid macbox will run as once MacboxDropPrivileges() has run: the
