@@ -9,7 +9,7 @@ mkdir -p out/nubus-testcard
 docker run --rm -e DRVFLAGS -v "$PWD":/src -w /src/tools/nubus-testcard apple-linux-build bash -c '
 set -e
 O=/src/out/nubus-testcard
-CF="-m68020 -Os -mpcrel -ffreestanding -fno-builtin -nostdlib -fno-jump-tables -fomit-frame-pointer -fno-tree-loop-distribute-patterns -Wall -Werror"
+CF="-m68020 -Os -mpcrel -ffreestanding -fno-builtin -nostdlib -fno-jump-tables -fomit-frame-pointer -fno-tree-loop-distribute-patterns -Wall -Wno-array-bounds -Werror"
 m68k-linux-gnu-gcc $CF ${DRVFLAGS:-} -c driver.c -o $O/driver.o
 m68k-linux-gnu-gcc -m68020 ${DRVFLAGS:-} -c glue.S -o $O/glue.o
 m68k-linux-gnu-ld -T driver.ld -o $O/driver.elf $O/glue.o $O/driver.o

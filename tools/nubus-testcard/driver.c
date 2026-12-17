@@ -103,9 +103,11 @@ extern char t_swapmmu(char mode);
  *  so every hardware access is bracketed by _SwapMMUMode. Nothing else
  *  (traps, the caller's tables) is touched in 32-bit mode: in 24-bit mode
  *  their pointers may carry Memory Manager flags in the high byte.
+ *  Already in 32-bit mode (always under macbox) no trap is called.
  */
-static char hw_begin(void) { return t_swapmmu(1); }
-static void hw_end(char old) { t_swapmmu(old); }
+#define MMU32Bit	0x0cb2		/* low-memory global: current MMU mode */
+static char hw_begin(void) { return R8(MMU32Bit) ? 1 : t_swapmmu(1); }
+static void hw_end(char old) { if (!old) t_swapmmu(old); }
 
 static struct state *st(u8 *dce) { return (struct state *)R32(dce + dCtlStorage); }
 
@@ -145,9 +147,14 @@ static void set_irq(struct state *s, int on)
 {
 	u32 base = s->slot_base;
 	char old = hw_begin();
+	/*
+	 * Clear before enabling: besides dropping a stale VBL, this makes the
+	 * card deassert /NMRQ once. QEMU's VIA2 model (mac_via.c, mos6522.c)
+	 * starts the slot line "low" and only sees a falling edge after it
+	 * went high, so without this the first VBL is lost and none follow.
+	 */
+	R32(base + DAFB + INTR_CLEAR) = 0;
 	R32(base + DAFB + INTR_MASK) = on ? INTR_VBL : 0;
-	if (!on)
-		R32(base + DAFB + INTR_CLEAR) = 0;
 	hw_end(old);
 	s->irq_disabled = !on;
 }

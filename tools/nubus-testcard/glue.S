@@ -91,11 +91,16 @@ close:		moveml	%a0-%a1,%sp@-
  *  D0 = 1 ("serviced"). The ROM's slot dispatcher saves the registers.
  */
 		.globl	vbl_isr
-vbl_isr:	moveq	#1,%d0
+vbl_isr:	movel	%a1,%a0
+		tstb	0xcb2			| MMU32Bit: already 32-bit?
+		beq	1f
+		clrl	%a0@(0x80010c)		| DAFB_INTR_CLEAR
+		bra	2f
+1:		moveq	#1,%d0
 		.word	0xa05d			| _SwapMMUMode: 32-bit, D0.B = old mode
-		movel	%a1,%a0
 		clrl	%a0@(0x80010c)		| DAFB_INTR_CLEAR
 		.word	0xa05d			| back to the old mode (D0 kept by the trap)
+2:
 		lea	%pc@(isr_count),%a0
 		addql	#1,%a0@
 		movel	%a1,%d0
