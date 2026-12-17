@@ -322,6 +322,7 @@ and screenshots: `out/cards-tests/<run>/` in this worktree (not in git).
 | c3 | slot 9 ROM whose only functional sResource is category 6 (serial), not display/video; slots D and E as c1 | **W4**: macfb finds the board by address and calls it "Generic NuBus" (before 0041 this case fell through to the onboard DAFB code). Full `nubus-report` output: vendor/part/revision/date/serial of slot D, `UNIDENTIFIED` block, slot E "no Linux driver" plus the slot-IRQ warning, sRsrc names; `--full` = 291 lines with 20 hex-dumped resources |
 | c-sam768 | slot 9 ROM DrHW 0x0001 (Toby), board name "Samsung 768 (synthetic)" | `macfb: slot 9: Samsung 768 (synthetic) reuses the Toby DrHW; no palette driver`, fb0 "Generic NuBus", palette warning |
 | c-toby | slot 9 ROM DrHW 0x0001, board name "Toby frame buffer card (synthetic)" | fb0 "Toby", no warning (the Toby CLUT writes land in QEMU's VRAM: no visible check) |
+| final | this branch merged with main at c97de7b (round 2 and the Linux Terminal merged), slot 9 Generic ROM + slot D unknown card, desktop | same kernel lines and macbox warnings as col-generic, `nubus-report` lists both cards with the slot D vendor block and the UNIDENTIFIED note, desktop up at 300 s (`final/shot-300s.png`) |
 | mock | `tools/cards/mock-root.py` (IIcx with 8•24, unknown card and NB TP; Q610 with a Generic card at 8 bpp; `--pt` with a passthrough driver bound) under BusyBox sh in docker | report, `--boot` and `--full` outputs as intended |
 
 Not tested: super slot space (QEMU cannot put the boot frame buffer
