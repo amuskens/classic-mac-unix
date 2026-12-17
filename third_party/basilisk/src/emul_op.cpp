@@ -41,6 +41,7 @@
 #include "ether.h"
 #include "extfs.h"
 #include "emul_op.h"
+#include "macbox_exit.h"
 
 #ifdef ENABLE_MON
 #include "mon.h"
@@ -81,7 +82,9 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 		}
 
 		case M68K_EMUL_OP_SHUTDOWN:			// Quit emulator
-			QuitEmulator();
+			// macbox: Shut Down is not a restart (macbox_exit.h)
+			fprintf(stderr, "macbox: Mac shut down; exiting\n");
+			MacboxQuit(MACBOX_EXIT_SHUTDOWN);
 			break;
 
 		case M68K_EMUL_OP_RESET: {			// MacOS reset
@@ -96,7 +99,7 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 				// (or a supervisor) decides what happens next.
 				if (resets > 1) {
 					fprintf(stderr, "macbox: Mac restart requested; exiting\n");
-					QuitEmulator();
+					MacboxQuit(MACBOX_EXIT_RESTART);	// QuitEmulator() is a fatal error
 				}
 			}
 			tick_inhibit = true;

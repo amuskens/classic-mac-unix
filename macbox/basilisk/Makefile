@@ -17,7 +17,7 @@ COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial
 UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix ether_unix
 # clip_dummy is replaced by the shared clipboard in rtb_macbox (Remote Toolbox)
 DUMMY  = audio_dummy scsi_dummy serial_dummy
-LOCAL  = main_macbox video_fbdev net_macbox pty_macbox rtb_macbox video_desk
+LOCAL  = main_macbox video_fbdev net_macbox pty_macbox rtb_macbox video_desk crash_macbox
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
@@ -40,7 +40,7 @@ $(OUT)/macbox: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $(OBJ)/macbox.debug $(OBJS)
 	m68k-linux-gnu-strip -o $@ $(OBJ)/macbox.debug
 
-$(OBJ)/%.o: $(B)/%.cpp config.h
+$(OBJ)/%.o: $(B)/%.cpp config.h macbox_exit.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(OBJ)/%.o: $(B)/Unix/%.cpp config.h
@@ -55,7 +55,7 @@ $(OBJ)/ether_unix.o: $(B)/slirp/libslirp.h $(B)/slirp/ctl.h
 $(OBJ)/slirp/%.o: $(B)/slirp/%.c config.h $(SLIRP_H)
 	@mkdir -p $(OBJ)/slirp
 	$(CC) $(CPUFLAGS) -O2 -g -fno-strict-aliasing -I. -I$(B)/slirp $(SLIRP_DEFS) -w -c $< -o $@
-$(OBJ)/%.o: %.cpp config.h keymap_adb.h
+$(OBJ)/%.o: %.cpp config.h keymap_adb.h macbox_exit.h font8x16.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(OBJ)/rtb_macbox.o: ../rtb_proto.h ../rtb_charset.h

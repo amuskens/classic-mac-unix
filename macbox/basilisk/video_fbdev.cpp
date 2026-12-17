@@ -219,10 +219,13 @@ static void *input_func(void *arg)
 	}
 	int dx = 0, dy = 0;
 	extern void macbox_tick_watchdog(void);	// main_macbox.cpp
+	extern void CrashPoll(void);			// crash_macbox.cpp
+	extern bool CrashKey(int code, int value);
 	while (!input_thread_cancel) {
 		// Also the tick thread's watchdog: this thread wakes at least
 		// every 100 ms, independently of the tick thread's sleep.
 		macbox_tick_watchdog();
+		CrashPoll();	// restart keys, hang watchdog (docs/crash-handling.md)
 		if (poll(pfds.data(), pfds.size(), 100) <= 0)
 			continue;
 		for (size_t i = 0; i < pfds.size(); i++) {
@@ -235,6 +238,8 @@ static void *input_func(void *arg)
 					if (e.code == REL_X) dx += e.value;
 					else if (e.code == REL_Y) dy += e.value;
 				} else if (e.type == EV_KEY) {
+					if (CrashKey(e.code, e.value))
+						continue;	// macbox's own keys
 					if (e.code == BTN_LEFT || e.code == BTN_RIGHT || e.code == BTN_MIDDLE) {
 						int b = e.code == BTN_LEFT ? 0 : e.code == BTN_RIGHT ? 1 : 2;
 						if (e.value) ADBMouseDown(b); else ADBMouseUp(b);

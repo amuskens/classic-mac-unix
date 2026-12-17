@@ -42,6 +42,7 @@ using std::string;
 #include "sys.h"
 #include "disk_unix.h"
 #include "user_macbox.h"
+#include "macbox_exit.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -51,6 +52,7 @@ const int SIG_STACK_SIZE = 64 * 1024;
 const int SCRATCH_MEM_SIZE = 0x10000;
 const int ROM_MAX_SIZE = 0x100000;
 #define SIG_IRQ SIGUSR1
+#define SIG_TICK_KICK SIGURG		// unblocked in the tick thread, no-op handler
 
 // RAM and ROM pointers
 uint32 RAMBaseMac;
@@ -209,19 +211,39 @@ void TriggerNMI(void) {}
  *  Quit
  */
 
-static void tick_kick(void);
+// tick_kick() (input thread, watchdog) must not signal the tick thread
+// after MacboxQuit joined it: both hold this lock
+static pthread_mutex_t tick_thread_lock = PTHREAD_MUTEX_INITIALIZER;
+static int quit_status;
+static void quit_alarm(int sig) { _exit(quit_status); }
 
-void QuitEmulator(void)
+// Exit statuses: macbox_exit.h, docs/crash-handling.md
+void MacboxQuit(int status)
 {
+	quit_status = status;
+	// A Mac restart or shutdown must end the process even if a helper
+	// thread does not stop (ExitAll joins them)
+	signal(SIGALRM, quit_alarm);
+	alarm(10);
+	pthread_mutex_lock(&tick_thread_lock);
 	if (tick_thread_active) {
 		tick_thread_cancel = true;
-		tick_kick();		// it may be in a long sleep
+		pthread_kill(tick_thread, SIG_TICK_KICK);	// it may be in a long sleep
 		pthread_join(tick_thread, NULL);
 		tick_thread_active = false;
 	}
+	pthread_mutex_unlock(&tick_thread_lock);
 	ExitAll();
 	PrefsExit();
-	exit(0);
+	exit(status);
+}
+
+// Basilisk calls this on its fatal errors ("FATAL: ..." in the log): a
+// crash for the supervisor, not a restart (macbox_exit.h)
+void QuitEmulator(void)
+{
+	fprintf(stderr, "macbox: fatal emulator error; exiting (exit %d)\n", MACBOX_EXIT_FATAL);
+	MacboxQuit(MACBOX_EXIT_FATAL);
 }
 
 
@@ -246,7 +268,6 @@ static volatile uint32 tick_kicks;	// watchdog interruptions
 #define TICK_PERIOD_NS 16625000LL	// 60.15 Hz
 #define TICK_MAX_SLEEP_NS 20000000LL
 #define TICK_WATCHDOG_NS 500000000LL
-#define SIG_TICK_KICK SIGURG		// unblocked in the tick thread, no-op handler
 
 static inline int64 ts_ns(const struct timespec &t) { return (int64)t.tv_sec * 1000000000LL + t.tv_nsec; }
 static inline int64 mono_ns(void)
@@ -260,8 +281,10 @@ static void tick_kick_handler(int sig) {}	// only there to interrupt the sleep
 
 static void tick_kick(void)
 {
-	if (tick_thread_active)
+	pthread_mutex_lock(&tick_thread_lock);
+	if (tick_thread_active && !tick_thread_cancel)
 		pthread_kill(tick_thread, SIG_TICK_KICK);
+	pthread_mutex_unlock(&tick_thread_lock);
 }
 
 // Called from the input thread about every 100 ms (video_fbdev.cpp): if
@@ -398,6 +421,14 @@ uint32 macbox_mac_progress(void)
 {
 	return stat_ipl0 + (personality_flags_for_counters() ? macbox_vcpu.n_ipl0 : 0);
 }
+// A-line traps taken (both paths), for the hang watchdog (crash_macbox.cpp):
+// they are the Mac calling its own OS and Toolbox, which an idle Finder does
+// all the time; interrupt handlers rarely do. (macbox_mac_progress also
+// counts the interrupt exit code, which runs at IPL 0 once per tick.)
+uint32 macbox_mac_atraps(void)
+{
+	return stat_atrap + (personality_flags_for_counters() ? macbox_vcpu.n_aline : 0);
+}
 uint32 macbox_mac_irqs(void)
 {
 	return stat_irq + (personality_flags_for_counters() ? macbox_vcpu.n_irq : 0);
@@ -431,8 +462,20 @@ struct trace_ent { uint32 pc, d0, d1, a0, a1, a7, st[8]; uint16 op, sr; };
 static trace_ent *trace_buf;
 static volatile uint32 trace_n;
 static bool break_enabled;
+static bool segv_stop;			// MACBOX_SEGV_STOP: spin instead of exiting after a SIGSEGV
+static bool bus_errors_to_mac = true;	// MACBOX_BUSERR=0: a SIGSEGV in Mac code ends macbox (old behaviour)
 static uint16 usr2_opcode;
 static volatile bool usr2_armed;
+static volatile bool sample_requested;	// SIGUSR2 from macbox_request_sample()
+// MACBOX_USR2_OPCODE=hang7 / hang0: the trap goes to an endless loop
+// (bra.s *) at interrupt level 7 (Ticks stop) or 0 (interrupts still run):
+// a hung Mac, to test the restart keys and the hang watchdog
+#define USR2_HANG7 0xfff7
+#define USR2_HANG0 0xfff0
+// MACBOX_USR2_OPCODE=fatal: the trap runs a bogus EMUL_OP instead, which
+// takes Basilisk's own fatal error path (QuitEmulator, exit 8)
+#define USR2_FATAL 0xfffe
+static uint16 hang_loop[2] = { 0x60fe, 0x60fe };
 
 static void trace_dump(void)
 {
@@ -486,7 +529,7 @@ static void dump_and_quit(greg_t *g, uint16 opcode)
 	for (int i = 0; i < 8; i++)
 		fprintf(stderr, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
 	VideoQuitFullScreen();
-	QuitEmulator();
+	MacboxQuit(MACBOX_EXIT_EXCEPTION);
 }
 
 // Deliver Mac exception vector offset vec with a format 0 frame whose PC is
@@ -589,8 +632,20 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 
 	if ((opcode & 0xf000) == 0xa000 && usr2_armed) {
 		usr2_armed = false;
-		fprintf(stderr, "macbox: trap %04x at %08x taken as opcode %04x\n", opcode, (unsigned)pc, usr2_opcode);
-		mac_exception(g, usr2_opcode, ILL_ILLOPC);
+		if (usr2_opcode == USR2_HANG7 || usr2_opcode == USR2_HANG0) {
+			fprintf(stderr, "macbox: trap %04x at %08x: Mac hangs (endless loop at IPL %d)\n",
+			        opcode, (unsigned)pc, usr2_opcode == USR2_HANG7 ? 7 : 0);
+			EmulatedSR = usr2_opcode == USR2_HANG7 ? 0x2700 : 0x2000;
+			g[R_PC] = (uint32)hang_loop;
+		} else if (usr2_opcode == USR2_FATAL) {
+			fprintf(stderr, "macbox: trap %04x at %08x: bogus EMUL_OP (test)\n", opcode, (unsigned)pc);
+			M68kRegisters r;
+			memset(&r, 0, sizeof r);
+			EmulOp(M68K_EMUL_OP_MAX, &r);
+		} else {
+			fprintf(stderr, "macbox: trap %04x at %08x taken as opcode %04x\n", opcode, (unsigned)pc, usr2_opcode);
+			mac_exception(g, usr2_opcode, ILL_ILLOPC);
+		}
 		usr2_opcode = 0;
 	} else if ((opcode & 0xf000) == 0xa000) {
 		stat_atrap++;
@@ -621,7 +676,7 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 			fprintf(stderr, "%s%08x", i % 8 ? " " : "\n   ", (unsigned)ReadMacInt32(g[R_A7] + 4 * i));
 		fprintf(stderr, "\n");
 		trace_dump();
-		_exit(5);
+		_exit(MACBOX_EXIT_BREAK);
 	} else switch (stat_priv++, opcode) {
 
 		case 0x40e7:	// move sr,-(sp)
@@ -815,10 +870,68 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
  *  SIGSEGV/SIGBUS: report where it happened (host code or Mac code) and quit
  */
 
+// SIGSEGV/SIGBUS in Mac code: on a real Mac a bus error (an access to an
+// address with nothing behind it). Hand it to Mac OS through vector 8 with
+// the CPU's own access-fault frame, so that Mac OS shows a system error or,
+// in an application, quits only that application ("unexpectedly quit").
+// Not when the fault is in the system error code itself (low memory $BFF
+// bit 7), when the vector or stack is unusable, or when the same pc keeps
+// faulting: then macbox ends with the report below, as before.
+static bool mac_bus_error(greg_t *g, uint32 addr)
+{
+	uint32 pc = g[R_PC];
+	uint32 handler = ReadMacInt32(0x08);
+	uint32 a7 = g[R_A7];
+	if (pc >= RAMSize + ROMSize || pc < 0x100 || (handler & 1) || handler < 0x100 ||
+	    handler >= RAMSize + ROMSize || a7 >= RAMSize || a7 < 0x1000 ||
+	    (ReadMacInt8(0xbff) & 0x80) || segv_stop || !bus_errors_to_mac)
+		return false;
+	static uint32 last_pc;
+	static unsigned repeats, count;
+	repeats = pc == last_pc ? repeats + 1 : 0;
+	last_pc = pc;
+	if (repeats >= 100)
+		return false;
+	uint16 sr = (g[R_PS] & 0xff) | EmulatedSR;
+	if (CPUType >= 4) {
+		// 68040 format $7 access error frame, 30 words: EA, SSW (read,
+		// long, supervisor data), fault address; write-backs empty
+		a7 -= 60;
+		memset((void *)(uintptr)a7, 0, 60);
+		WriteMacInt16(a7 + 6, 0x7000 | 0x08);
+		WriteMacInt32(a7 + 8, addr);
+		WriteMacInt16(a7 + 12, 0x0105);
+		WriteMacInt32(a7 + 20, addr);
+	} else {
+		// 68030 format $A short bus cycle fault frame, 16 words: SSW (data
+		// fault, read, function code 5), data cycle fault address
+		a7 -= 32;
+		memset((void *)(uintptr)a7, 0, 32);
+		WriteMacInt16(a7 + 6, 0xa000 | 0x08);
+		WriteMacInt16(a7 + 10, 0x0145);
+		WriteMacInt32(a7 + 16, addr);
+	}
+	WriteMacInt16(a7, sr);
+	WriteMacInt32(a7 + 2, pc);
+	g[R_A7] = a7;
+	EmulatedSR |= 0x2000;		// supervisor
+	g[R_PC] = handler;
+	if (++count <= 20) {
+		char buf[160];
+		int n = snprintf(buf, sizeof buf, "macbox: bus error at pc %08x, address %08x -> Mac exception vector 08 (%08x)\n",
+		                 (unsigned)pc, (unsigned)addr, (unsigned)handler);
+		write(2, buf, n);
+	}
+	return true;
+}
+
 static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 {
 	greg_t *g = GREGS(uc);
 	uint32 pc = g[R_PC];
+	// a fault (not kill -SEGV) in Mac code: Mac OS handles it as a bus error
+	if (si->si_code > 0 && mac_bus_error(g, (uint32)si->si_addr))
+		return;
 	char buf[512];
 	int n = snprintf(buf, sizeof buf,
 		"macbox: %s at pc %08x (%s code), fault address %p, sr %04x emulsr %04x\n",
@@ -856,8 +969,16 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 	}
 	write(2, "\n", 1);
 	trace_dump();
+	if (segv_stop) {
+		// debugging (docs/crash-handling.md): keep the process and its Mac
+		// RAM for inspection, e.g. QEMU's "memsave 0 0x2000000 FILE" while
+		// this loop runs in macbox's address space
+		write(2, "macbox: MACBOX_SEGV_STOP: spinning for inspection\n", 51);
+		for (;;)
+			;
+	}
 	VideoQuitFullScreen();
-	_exit(3);
+	_exit(MACBOX_EXIT_SEGV);
 }
 
 // SIGTRAP: TRAP #15 (the Linux/m68k breakpoint trap) executed by Mac code
@@ -879,7 +1000,7 @@ static void sigtrap_handler(int sig, siginfo_t *si, void *uc)
 	int n = snprintf(buf, sizeof buf, "macbox: SIGTRAP (code %d) at pc %08x\n", si->si_code, (unsigned)pc);
 	write(2, buf, n);
 	VideoQuitFullScreen();
-	_exit(6);
+	_exit(MACBOX_EXIT_TRAP);
 }
 
 // SIGUSR2: sample the Mac CPU state and trap counters into the log
@@ -950,7 +1071,18 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		}
 		write(2, "\n", 1);
 	}
-	usr2_armed = usr2_opcode != 0;
+	if (sample_requested)
+		sample_requested = false;	// macbox's own request: no injection
+	else
+		usr2_armed = usr2_opcode != 0;
+}
+
+// Ask the Mac thread for a SIGUSR2 sample (crash_macbox.cpp, before a
+// forced restart: shows in the log where the Mac was)
+void macbox_request_sample(void)
+{
+	sample_requested = true;
+	pthread_kill(emul_thread, SIGUSR2);
 }
 
 // SIGABRT (e.g. glibc fatal errors): print the thread and the A6 frame chain
@@ -979,7 +1111,7 @@ static void sigabrt_handler(int sig, siginfo_t *si, void *uc)
 	}
 	write(2, "\n", 1);
 	VideoQuitFullScreen();
-	_exit(4);
+	_exit(MACBOX_EXIT_ABORT);
 }
 
 /*
@@ -1048,6 +1180,9 @@ int main(int argc, char **argv)
 
 	if (getenv("MACBOX_TRACE"))
 		trace_buf = (trace_ent *)calloc(TRACE_MAX, sizeof(trace_ent));
+	segv_stop = getenv("MACBOX_SEGV_STOP") != NULL;
+	if (const char *b = getenv("MACBOX_BUSERR"))
+		bus_errors_to_mac = strcmp(b, "0") != 0;
 
 	PrefsInit(NULL, argc, argv);
 	SysInit();
@@ -1098,7 +1233,7 @@ int main(int argc, char **argv)
 	       (unsigned)RAMSize >> 20, (unsigned)RAMBaseMac, (unsigned)ROMSize >> 10, (unsigned)ROMBaseMac, CPUType);
 
 	if (!InitAll(NULL))
-		QuitEmulator();
+		MacboxQuit(MACBOX_EXIT_STARTUP);
 	if (const char *b = getenv("MACBOX_BREAK")) {	// debug: ILLEGAL at ROM offsets
 		for (char *e; *b; b = e + (*e == ',')) {
 			uint32 off = strtoul(b, &e, 16);
@@ -1111,7 +1246,8 @@ int main(int argc, char **argv)
 		}
 	}
 	if (const char *o = getenv("MACBOX_USR2_OPCODE"))
-		usr2_opcode = strtoul(o, NULL, 16);
+		usr2_opcode = !strcmp(o, "hang7") ? USR2_HANG7 : !strcmp(o, "hang0") ? USR2_HANG0 :
+		              !strcmp(o, "fatal") ? USR2_FATAL : strtoul(o, NULL, 16);
 	memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 
 	// Virtual supervisor mode, interrupts disabled
@@ -1129,6 +1265,7 @@ int main(int argc, char **argv)
 	memset(&sa, 0, sizeof sa);
 	sigemptyset(&sa.sa_mask);
 	sigaddset(&sa.sa_mask, SIG_IRQ);	// no virtual IRQs inside the SIGILL handler
+	sigaddset(&sa.sa_mask, SIGUSR2);	// samples show the Mac's context, not this handler
 	sa.sa_sigaction = sigill_handler;
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 	if (sigaction(SIGILL, &sa, NULL) < 0) { perror("macbox: sigaction SIGILL"); return 1; }
@@ -1137,6 +1274,7 @@ int main(int argc, char **argv)
 
 	memset(&sa, 0, sizeof sa);
 	sigemptyset(&sa.sa_mask);
+	sigaddset(&sa.sa_mask, SIGUSR2);	// (as above)
 	sa.sa_sigaction = sigirq_handler;
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
 	if (sigaction(SIG_IRQ, &sa, NULL) < 0) { perror("macbox: sigaction SIG_IRQ"); return 1; }
@@ -1183,6 +1321,12 @@ int main(int argc, char **argv)
 				printf("macbox: kernel personality not available (%s), SIGILL path\n", strerror(errno));
 		}
 	}
+	// (here, not in EtherInit: InitAll runs before the personality is set up)
+	if (!macbox_mac_counters_ok() && PrefsFindString("ether"))
+		printf("macbox: ether: no Mac progress counters (MACBOX_PERSONALITY=nostats); "
+		       "the receive gate falls back to 60 Hz ticks\n");
+	extern void CrashInit(void);	// crash_macbox.cpp: restart keys, hang watchdog
+	CrashInit();
 
 	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,
 	// 8 MB of address space, too much on a 10 MB machine). Its sleep can be
