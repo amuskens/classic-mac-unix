@@ -84,6 +84,8 @@ struct macbox_vcpu_t {
 	uint32 n_ipl0;		// kernel counters (M68K_MACOS_F_STATS): traps at IPL 0,
 	uint32 n_aline, n_priv, n_irq, n_slow;	// A-line, SR, IRQs, declined,
 	uint32 n_trap;		// TRAP #n
+	uint32 n_emulop;	// EMUL_OPs sent to emulop_entry (F_EMULOP, patches/kernel/0071)
+	uint32 emulop_entry;	// EmulOpEntry (asm_support.S)
 };
 // Accessed from asm_support.S (EmulatedSR = first word)
 extern "C" {
@@ -100,6 +102,8 @@ uint32 InterruptFlags = 0;
 #define M68K_MACOS_F_PRIV		0x2
 #define M68K_MACOS_F_STATS		0x4
 #define M68K_MACOS_F_CACHE		0x8
+#define M68K_MACOS_F_FASTASM	0x10	// patches/kernel/0070
+#define M68K_MACOS_F_EMULOP		0x20	// patches/kernel/0071
 static int personality_flags;		// 0: SIGILL path for everything
 static int personality_flags_for_counters(void) { return personality_flags & M68K_MACOS_F_STATS; }
 
@@ -116,6 +120,7 @@ bool tick_inhibit = false;			// set by emul_op.cpp while the Mac is resetting
 static void sigill_handler(int sig, siginfo_t *si, void *uc);
 static void sigirq_handler(int sig, siginfo_t *si, void *uc);
 extern "C" void EmulOpTrampoline(void);
+extern "C" void EmulOpEntry(void);
 extern "C" void macbox_start_rom(uint32 stack, uint32 entry);
 
 // Called from asm_support.S (C linkage, no C++ mangling in asm)
@@ -477,6 +482,51 @@ static volatile bool sample_requested;	// SIGUSR2 from macbox_request_sample()
 #define USR2_FATAL 0xfffe
 static uint16 hang_loop[2] = { 0x60fe, 0x60fe };
 
+// MACBOX_PROFILE=1 (speed stream, docs/performance-030.md): count every
+// SIGILL by (pc, opcode) on the SIGILL path (it forces the personality off,
+// like MACBOX_TRACE: the kernel fast path would hide the traps). Each SIGUSR2
+// writes the cumulative table to /var/log/macbox.prof.N (N = 1, 2, ...), so
+// the difference of two dumps is the profile of what ran in between.
+#define PROF_SIZE 16384			// power of two
+struct prof_ent { uint32 pc, count; uint16 op; };
+static prof_ent *prof_tab;
+static uint32 prof_lost, prof_dumps;
+
+static inline void prof_hit(uint32 pc, uint16 op)
+{
+	uint32 h = (pc * 2654435761u) >> 18;	// 14 bits
+	for (int i = 0; i < 32; i++, h = (h + 1) & (PROF_SIZE - 1)) {
+		prof_ent *e = &prof_tab[h];
+		if (e->count && e->pc == pc && e->op == op) { e->count++; return; }
+		if (!e->count) { e->pc = pc; e->op = op; e->count = 1; return; }
+	}
+	prof_lost++;
+}
+
+static void prof_dump(void)
+{
+	if (!prof_tab) return;
+	char name[64], buf[96];
+	snprintf(name, sizeof name, "/var/log/macbox.prof.%u", ++prof_dumps);
+	int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+	if (fd < 0) {
+		// running as the user (--user, docs/accounts.md): /var/log is
+		// root's; write it into the current folder (the user's home)
+		snprintf(name, sizeof name, "macbox.prof.%u", prof_dumps);
+		fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+	}
+	if (fd < 0) return;
+	int k = snprintf(buf, sizeof buf, "# pc op count (cumulative; rom base %08x, lost %u)\n",
+		(unsigned)ROMBaseMac, prof_lost);
+	write(fd, buf, k);
+	for (uint32 i = 0; i < PROF_SIZE; i++)
+		if (prof_tab[i].count) {
+			k = snprintf(buf, sizeof buf, "%08x %04x %u\n", prof_tab[i].pc, prof_tab[i].op, prof_tab[i].count);
+			write(fd, buf, k);
+		}
+	close(fd);
+}
+
 static void trace_dump(void)
 {
 	if (!trace_buf) return;
@@ -541,7 +591,9 @@ static void mac_deliver(greg_t *g, uint16 vec, uint32 frame_pc, uint16 opcode)
 	uint32 pc = frame_pc;
 	uint32 handler = ReadMacInt32(vec);
 	uint32 a7 = g[R_A0 + 7];
-	if (pc >= RAMSize + ROMSize || (handler & 1) || handler < 0x100 ||
+	extern uint32 pvsr_area_mac, pvsr_area_size;	// trampolines (pvsr_macbox.cpp)
+	bool pc_ok = pc < RAMSize + ROMSize || pc - pvsr_area_mac < pvsr_area_size;
+	if (!pc_ok || (handler & 1) || handler < 0x100 ||
 	    handler >= RAMSize + ROMSize || a7 >= RAMSize || a7 < 0x100) {
 		fprintf(stderr, "macbox: cannot deliver Mac exception vector %02x for opcode %04x at %08x "
 		        "(handler %08x, a7 %08x)\n", vec, opcode, (unsigned)pc, (unsigned)handler, (unsigned)a7);
@@ -609,6 +661,8 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 		ring_pc[i] = (uint32)pc;
 		ring_op[i] = opcode;
 	}
+	if (prof_tab)
+		prof_hit((uint32)pc, opcode);
 	if (!(EmulatedSR & 0x0700))
 		stat_ipl0++;
 	if (trace_buf && (opcode & 0xff00) != 0xf400 && trace_n < TRACE_MAX) {
@@ -1009,7 +1063,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	greg_t *g = GREGS(uc);
 	static uint64 last_t;
 	static uint32 last_a, last_e, last_p, last_i;
-	static uint32 last_ka, last_kp, last_ki, last_ks, last_kt;
+	static uint32 last_ka, last_kp, last_ki, last_ks, last_kt, last_ke;
 	uint64 now = GetTicks_usec();
 	double dt = last_t ? (now - last_t) / 1e6 : 0;
 	char buf[512];
@@ -1031,17 +1085,18 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		// Kernel fast path counters (zero without M68K_MACOS_F_STATS).
 		// The SIGILL counters above then only count what the kernel declined.
 		uint32 ka = macbox_vcpu.n_aline, kp = macbox_vcpu.n_priv, ki = macbox_vcpu.n_irq, ks = macbox_vcpu.n_slow;
-		uint32 kt = macbox_vcpu.n_trap;
-		n = snprintf(buf, sizeof buf, "  kernel personality (flags %x): aline %u priv %u irq %u trap %u declined %u ipl0 %u",
-			personality_flags, ka, kp, ki, kt, ks, (unsigned)macbox_vcpu.n_ipl0);
+		uint32 kt = macbox_vcpu.n_trap, ke = macbox_vcpu.n_emulop;
+		n = snprintf(buf, sizeof buf, "  kernel personality (flags %x): aline %u priv %u irq %u trap %u declined %u ipl0 %u emulop %u",
+			personality_flags, ka, kp, ki, kt, ks, (unsigned)macbox_vcpu.n_ipl0, ke);
 		write(2, buf, n);
 		if (dt > 0) {
-			n = snprintf(buf, sizeof buf, "   per second: aline %.0f priv %.0f irq %.0f trap %.0f declined %.0f",
-				(ka - last_ka) / dt, (kp - last_kp) / dt, (ki - last_ki) / dt, (kt - last_kt) / dt, (ks - last_ks) / dt);
+			n = snprintf(buf, sizeof buf, "   per second: aline %.0f priv %.0f irq %.0f trap %.0f declined %.0f emulop %.0f",
+				(ka - last_ka) / dt, (kp - last_kp) / dt, (ki - last_ki) / dt, (kt - last_kt) / dt, (ks - last_ks) / dt,
+				(ke - last_ke) / dt);
 			write(2, buf, n);
 		}
 		write(2, "\n", 1);
-		last_ka = ka; last_kp = kp; last_ki = ki; last_ks = ks; last_kt = kt;
+		last_ka = ka; last_kp = kp; last_ki = ki; last_ks = ks; last_kt = kt; last_ke = ke;
 	} else
 		write(2, "  kernel personality: off (SIGILL path)\n", 40);
 	write(2, "  recent traps (oldest first):", 30);
@@ -1053,6 +1108,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	}
 	write(2, "\n", 1);
 	trace_dump();
+	prof_dump();
 	last_t = now; last_a = stat_atrap; last_e = stat_emulop; last_p = stat_priv; last_i = stat_irq;
 	extern int macbox_ether_stats(char *buf, int size);	// net_macbox.cpp
 	n = macbox_ether_stats(buf, sizeof buf);
@@ -1183,6 +1239,8 @@ int main(int argc, char **argv)
 	segv_stop = getenv("MACBOX_SEGV_STOP") != NULL;
 	if (const char *b = getenv("MACBOX_BUSERR"))
 		bus_errors_to_mac = strcmp(b, "0") != 0;
+	if (getenv("MACBOX_PROFILE"))
+		prof_tab = (prof_ent *)calloc(PROF_SIZE, sizeof(prof_ent));
 
 	PrefsInit(NULL, argc, argv);
 	SysInit();
@@ -1234,6 +1292,8 @@ int main(int argc, char **argv)
 
 	if (!InitAll(NULL))
 		MacboxQuit(MACBOX_EXIT_STARTUP);
+	extern void PvsrInstall(void);	// pvsr_macbox.cpp (speed stream): ROM SR sites -> user-mode trampolines
+	PvsrInstall();
 	if (const char *b = getenv("MACBOX_BREAK")) {	// debug: ILLEGAL at ROM offsets
 		for (char *e; *b; b = e + (*e == ',')) {
 			uint32 off = strtoul(b, &e, 16);
@@ -1290,19 +1350,41 @@ int main(int argc, char **argv)
 		const char *pe = getenv("MACBOX_PERSONALITY");
 		if (pe && strcmp(pe, "0") == 0)
 			printf("macbox: kernel personality disabled by MACBOX_PERSONALITY=0 (SIGILL path)\n");
-		else if (trace_buf || usr2_opcode)
+		else if (trace_buf || usr2_opcode || prof_tab)
 			// These debug aids hook the SIGILL path; on the fast path they
 			// would only see what the kernel declines.
-			printf("macbox: kernel personality off for MACBOX_TRACE/MACBOX_USR2_OPCODE (SIGILL path)\n");
+			printf("macbox: kernel personality off for MACBOX_TRACE/MACBOX_USR2_OPCODE/MACBOX_PROFILE (SIGILL path)\n");
 		else {
 			// F_CACHE: CPUSH/CINV/MOVEC to CACR in the kernel too (the
 			// 68040 ROM flushes after every BlockMove); needs root.
 			int fl = M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_CACHE;
 			if (!pe || strcmp(pe, "nostats") != 0)
 				fl |= M68K_MACOS_F_STATS;
+			// F_FASTASM (patches/kernel/0070, docs/performance-030.md): the
+			// kernel's assembly path for Line-A and the common SR
+			// instructions. MACBOX_KASM=0 keeps the C path for A/B tests.
+			// A kernel without 0070 rejects the flag: retry without it.
+			// F_EMULOP (patches/kernel/0071, needs F_FASTASM): EMUL_OPs
+			// ($71xx) go straight to EmulOpEntry instead of a SIGILL.
+			// MACBOX_KEMULOP=0 keeps them on SIGILL.
+			const char *ka = getenv("MACBOX_KASM"), *ke = getenv("MACBOX_KEMULOP");
+			if (!ka || strcmp(ka, "0") != 0) {
+				fl |= M68K_MACOS_F_FASTASM;
+				if (!ke || strcmp(ke, "0") != 0)
+					fl |= M68K_MACOS_F_EMULOP;
+			}
 			macbox_vcpu.vbr = 0;		// Mac vectors at address 0
 			macbox_vcpu.alt_sp = 0;
+			macbox_vcpu.emulop_entry = (uint32)EmulOpEntry;
 			int r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_EMULOP)) {
+				fl &= ~M68K_MACOS_F_EMULOP;	// kernel without 0071
+				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			}
+			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_FASTASM)) {
+				fl &= ~M68K_MACOS_F_FASTASM;	// kernel without 0070
+				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			}
 			if (r < 0 && errno == EPERM) {
 				fl &= ~M68K_MACOS_F_CACHE;
 				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);

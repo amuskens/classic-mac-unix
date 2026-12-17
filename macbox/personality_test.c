@@ -30,6 +30,7 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -54,12 +55,16 @@ struct m68k_macos_vcpu {
 	uint32_t n_ipl0;
 	uint32_t n_aline, n_priv, n_irq, n_slow;
 	uint32_t n_trap;
+	uint32_t n_emulop;		/* patches/kernel/0071 */
+	uint32_t emulop_entry;
 };
 
 #define M68K_MACOS_F_ALINE	0x1
 #define M68K_MACOS_F_PRIV	0x2
 #define M68K_MACOS_F_STATS	0x4
 #define M68K_MACOS_F_CACHE	0x8
+#define M68K_MACOS_F_FASTASM	0x10	/* patches/kernel/0070 */
+#define M68K_MACOS_F_EMULOP	0x20	/* patches/kernel/0071 */
 
 #define SR_S	0x2000
 #define SR_IPL	0x0700
@@ -78,9 +83,15 @@ void mac_code_start(void), mac_code_end(void);
 void aline_rts(void), aline_rte(void), aline_super(void);
 void priv_handler(void), irq2_handler(void), irq1_handler(void);
 long test_smode(void), test_irq(void), spin_until_stop(void);
+long test_irq_pop(void), test_irq_move(void), push_sr_on(uint32_t sp), aline_on(uint32_t sp);
 void aline_insn(void), smode_ori(void);
 void trap_handler(void), after_trap0(void);
 long do_trap0(void), do_trap5(void);
+void emulop_entry(void), do_emulop(void), after_emulop(void), do_illegal(void);
+void pop_sr_on(uint32_t sp), emulop_on(uint32_t sp), ori_sr_try(void), call_page(uint32_t pc);
+void pop_sr_back(void), emulop_on_back(void), ori_sr_back(void), call_page_back(void);
+volatile uint32_t page_saved_sp;
+volatile uint32_t emulop_count, emulop_pc;
 
 __asm__(
 "	.text\n"
@@ -151,6 +162,53 @@ __asm__(
 "	moveq	#0,%d0\n"
 "	rts\n"
 
+/* Same with MOVE SR,-(SP) / ORI / MOVE (SP)+,SR (the ROM's critical
+ * section): the IRQ must come right after the MOVE (SP)+,SR. */
+"	.globl test_irq_pop\n"
+"test_irq_pop:\n"
+"	clrl	progress\n"
+"	movew	%sr,%sp@-\n"
+"	oriw	#0x0700,%sr\n"
+"	movel	#1,progress\n"
+"	movew	#0x2000,%sp@\n"	/* the caller runs at IPL 7: restore an IPL 0 SR */
+"	movew	%sp@+,%sr\n"
+"	movel	#2,progress\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
+
+/* MOVE #$2700,SR then MOVE #$2000,SR. */
+"	.globl test_irq_move\n"
+"test_irq_move:\n"
+"	clrl	progress\n"
+"	movew	#0x2700,%sr\n"
+"	movel	#1,progress\n"
+"	movew	#0x2000,%sr\n"
+"	movel	#2,progress\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
+
+/* MOVE SR,-(SP) and an A-line trap with A7 = the argument (an unwritable
+ * page): the kernel cannot push, so it must decline (SIGILL, no oops). The
+ * SIGILL handler (on the altstack) moves the PC to the label after it. */
+"	.globl push_sr_on\n"
+"push_sr_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	movew	%sr,%sp@-\n"
+"	.globl push_sr_back\n"
+"push_sr_back:\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+"	.globl aline_on\n"
+"aline_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	.short	0xA9FF\n"
+"	.globl aline_back\n"
+"aline_back:\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+
 /* Virtual user mode.  Caller sets vcpu.alt_sp = top of user_stack. */
 "	.globl test_smode\n"
 "test_smode:\n"
@@ -208,6 +266,62 @@ __asm__(
 "	trap	#5\n"
 "	rts\n"
 
+/* EMUL_OP entry (F_EMULOP): (sp) = address of the $71xx; continue after it. */
+"	.globl emulop_entry\n"
+"emulop_entry:\n"
+"	addql	#1,emulop_count\n"
+"	movel	%sp@,emulop_pc\n"
+"	addql	#2,%sp@\n"
+"	rts\n"
+"	.globl do_emulop\n"
+"do_emulop:\n"
+"	.short	0x7123\n"
+"	.globl after_emulop\n"
+"after_emulop:\n"
+"	rts\n"
+"	.globl do_illegal\n"
+"do_illegal:\n"
+"	.short	0x4afc\n"
+"	rts\n"
+
+/* Fault tests (fault_tests()): the same instructions with A7 = the argument.
+ * The SIGILL/SIGSEGV handler moves the PC to the *_back label. */
+"	.globl pop_sr_on\n"
+"pop_sr_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	movew	%sp@+,%sr\n"
+"	.globl pop_sr_back\n"
+"pop_sr_back:\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+"	.globl emulop_on\n"
+"emulop_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	.short	0x7123\n"
+"	.globl emulop_on_back\n"
+"emulop_on_back:\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+"	.globl ori_sr_try\n"
+"ori_sr_try:\n"
+"	oriw	#0x0700,%sr\n"
+"	.globl ori_sr_back\n"
+"ori_sr_back:\n"
+"	rts\n"
+/* Run code at the argument (an instruction at the end of a page); the
+ * SIGSEGV on the next page's fetch continues at call_page_back. */
+"	.globl call_page\n"
+"call_page:\n"
+"	movel	%sp@(4),%a0\n"
+"	movel	%sp,page_saved_sp\n"
+"	jsr	%a0@\n"
+"	.globl call_page_back\n"
+"call_page_back:\n"
+"	movel	page_saved_sp,%sp\n"
+"	rts\n"
+
 "	.globl aline_insn\n"
 "aline_insn:\n"
 "	.short	0xA9FF\n"
@@ -247,6 +361,15 @@ static unsigned expected_slow;		/* deliberate fallbacks (n_slow) */
 static volatile int expect_trap_sigill;
 static volatile uint16_t slow_virt_sr = 0x2000;
 static int slow_mode;
+static int asm_mode, emulop_bench;
+static unsigned long base_flags = M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS;
+static volatile uint32_t fault_resume;	/* SIGILL on a bad stack: continue here */
+static volatile unsigned long fault_sigills;
+static volatile uint32_t fault_sp;		/* A7 at the deliberate SIGILL */
+static volatile uint32_t segv_resume;	/* SIGSEGV expected: continue here */
+static volatile unsigned long segv_count;
+static volatile uint32_t segv_pc, segv_sp, segv_addr;
+extern void push_sr_back(void), aline_back(void);
 
 static void on_sigill(int sig, siginfo_t *si, void *uc_)
 {
@@ -256,13 +379,20 @@ static void on_sigill(int sig, siginfo_t *si, void *uc_)
 	uint16_t op = pc[0];
 
 	(void)sig; (void)si;
+	if (fault_resume) {		/* deliberate: the guest stack is unwritable */
+		fault_sigills++;
+		fault_sp = g[R_SP];
+		g[R_PC] = fault_resume;
+		fault_resume = 0;
+		return;
+	}
 	if (expect_trap_sigill) {	/* TRAP: the PC is already past it */
 		trap_sigills++;
 		return;
 	}
 	if (slow_mode) {
-		if ((op & 0xF000) == 0xA000) {
-			slow_atraps++;
+		if ((op & 0xF000) == 0xA000 || (op & 0xFF00) == 0x7100) {
+			slow_atraps++;		/* A-line, or an EMUL_OP for the bench */
 			g[R_PC] += 2;
 			return;
 		}
@@ -270,12 +400,40 @@ static void on_sigill(int sig, siginfo_t *si, void *uc_)
 		case 0x007C: slow_virt_sr |= pc[1]; slow_sr_ops++; g[R_PC] += 4; return;
 		case 0x027C: slow_virt_sr &= pc[1]; slow_sr_ops++; g[R_PC] += 4; return;
 		case 0x46FC: slow_virt_sr = pc[1]; slow_sr_ops++; g[R_PC] += 4; return;
+		case 0x40E7:		/* MOVE SR,-(SP) */
+			g[R_SP] -= 2;
+			*(uint16_t *)g[R_SP] = (slow_virt_sr & 0xFF00) | (g[R_PS] & 0x1F);
+			slow_sr_ops++; g[R_PC] += 2; return;
+		case 0x46DF:		/* MOVE (SP)+,SR */
+			slow_virt_sr = *(uint16_t *)g[R_SP] & 0xFF00;
+			g[R_PS] = (g[R_PS] & 0xFF00) | (*(uint16_t *)g[R_SP] & 0x1F);
+			g[R_SP] += 2;
+			slow_sr_ops++; g[R_PC] += 2; return;
 		}
 	}
 	/* With the personality on, any SIGILL means the fast path declined. */
 	fprintf(stderr, "personality_test: SIGILL at %p op=%04x\n", (void *)pc, op);
 	unexpected_sigill++;
 	g[R_PC] += ((op & 0xF000) == 0xA000) ? 2 : 4;	/* best effort */
+}
+
+static void on_sigsegv(int sig, siginfo_t *si, void *uc_)
+{
+	ucontext_t *uc = uc_;
+	greg_t *g = uc->uc_mcontext.gregs;
+
+	if (!segv_resume) {
+		fprintf(stderr, "personality_test: SIGSEGV at %08x, address %p\n",
+			(unsigned)g[R_PC], si->si_addr);
+		signal(sig, SIG_DFL);
+		return;			/* faults again, now fatal */
+	}
+	segv_count++;
+	segv_pc = g[R_PC];
+	segv_sp = g[R_SP];
+	segv_addr = (uint32_t)si->si_addr;
+	g[R_PC] = segv_resume;
+	segv_resume = 0;
 }
 
 /*
@@ -362,6 +520,22 @@ static void bench(const char *label, long n, unsigned long fast)
 		__asm__ volatile("ori.w #0x0700,%%sr\n\tandi.w #0xF8FF,%%sr" ::: "cc", "memory");
 	t_sr = now() - t0 - t_loop;
 
+	/* the ROM's critical section: MOVE SR,-(SP); ORI #$700,SR; MOVE (SP)+,SR */
+	double t_cs;
+	t0 = now();
+	for (long i = 0; i < n; i++)
+		__asm__ volatile("move.w %%sr,-(%%sp)\n\tori.w #0x0700,%%sr\n\tmove.w (%%sp)+,%%sr" ::: "cc", "memory");
+	t_cs = now() - t0 - t_loop;
+
+	/* EMUL_OP ($71xx): SIGILL, or emulop_entry with F_EMULOP */
+	double t_e = -1;
+	if (!fast || emulop_bench) {
+		t0 = now();
+		for (long i = 0; i < n; i++)
+			__asm__ volatile("jsr do_emulop" ::: "cc", "memory", "d0", "d1", "a0", "a1");
+		t_e = now() - t0 - t_loop;
+	}
+
 	printf("%s\n", label);
 	printf("iterations:        %ld\n", n);
 	printf("A-line traps:      %ld   %.1f us each   (%.0f/s)\n",
@@ -371,6 +545,9 @@ static void bench(const char *label, long n, unsigned long fast)
 		       n, t_rte / n * 1e6, n / t_rte);
 	printf("SR ops (privviol): %ld   %.1f us each   (%.0f/s)\n",
 	       2 * n, t_sr / (2.0 * n) * 1e6, 2.0 * n / t_sr);
+	printf("SR save/mask/restore (3 insns): %ld   %.1f us each\n", n, t_cs / n * 1e6);
+	if (t_e >= 0)
+		printf("EMUL_OP ($7123):   %ld   %.1f us each\n", n, t_e / n * 1e6);
 }
 
 static uint16_t get_sr(void)
@@ -378,6 +555,251 @@ static uint16_t get_sr(void)
 	uint16_t v;
 	__asm__ volatile("move.w %%sr,%0" : "=d"(v) :: "memory");
 	return v;
+}
+
+/*
+ * A fault on every user access of the trap path (patch 0070/0071's MOVES,
+ * and the C path's get_user/put_user): an unreadable or read-only vcpu
+ * block, a block that straddles a page boundary so that only some fields
+ * fault, a guest stack that ends at a page boundary in the middle of a
+ * frame, an instruction whose second word is on an unmapped page.  Each
+ * must end as the C path ends it (handled, SIGILL or SIGSEGV), never in a
+ * kernel oops, and must leave A7 and the virtual SR as they were.
+ * Every case runs on both paths; the label in [] is the access in entry.S
+ * that faults first on the assembly path.  On a vcpu block that is
+ * read-only or partly unmapped the two paths may end differently (the
+ * assembly path neither rewrites an unchanged vSR nor reads fields it does
+ * not need): both outcomes are checked, each on its own path.  The 68040 case of a store fault
+ * reported at the next instruction cannot be forced in QEMU or Snow:
+ * tools/speed/check-mactrap-extable.py checks those table entries.
+ */
+static uint8_t *map2(int prot0, int prot1)
+{
+	uint8_t *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE | PROT_EXEC,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	if (p == MAP_FAILED)
+		return NULL;
+	memset(p, 0, 8192);
+	if (prot0 >= 0)
+		mprotect(p, 4096, prot0);
+	if (prot1 >= 0)
+		mprotect(p + 4096, 4096, prot1);
+	return p;
+}
+
+/* a vcpu block at pg + off, set up and enabled; prot0/prot1 applied after */
+static struct m68k_macos_vcpu *vcpu_on(uint8_t *pg, int off, unsigned long flags,
+				       int prot0, int prot1)
+{
+	struct m68k_macos_vcpu *t = (struct m68k_macos_vcpu *)(pg + off);
+
+	memset(t, 0, sizeof *t);
+	t->sr = 0x2000;
+	t->vbr = (uint32_t)vectors;
+	t->emulop_entry = (uint32_t)emulop_entry;
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)t, flags) != 0)
+		return NULL;
+	if (prot0 >= 0)
+		mprotect(pg, 4096, prot0);
+	if (prot1 >= 0)
+		mprotect(pg + 4096, 4096, prot1);
+	return t;
+}
+
+static void fault_tests(void)
+{
+	static uint8_t fstack[2048] __attribute__((aligned(4)));
+	uint32_t top = (uint32_t)(fstack + sizeof fstack);
+	unsigned long fl = base_flags, fs;
+	struct m68k_macos_vcpu *t;
+	uint8_t *pg;
+	uint32_t a0;
+
+	printf("faults on each access of the trap path\n");
+	vectors[10] = (uint32_t)aline_rts;
+
+	/* [.Lmf1] the whole block unreadable */
+	pg = map2(-1, -1);
+	t = vcpu_on(pg, 0, fl, PROT_NONE, -1);
+	check(t != NULL, "vcpu block enabled, then made unreadable");
+	fs = fault_sigills;
+	a0 = aline_count;
+	fault_resume = (uint32_t)aline_back;
+	aline_on(top);
+	check(fault_sigills == fs + 1 && aline_count == a0 && fault_sp == top,
+	      "[mf1] A-line, vcpu unreadable: SIGILL, A7 kept");
+	fault_resume = (uint32_t)ori_sr_back;
+	ori_sr_try();
+	check(fault_sigills == fs + 2, "[mf1] ORI #,SR, vcpu unreadable: SIGILL");
+	munmap(pg, 8192);
+
+	/* [.Lmf4] read-only block: the virtual SR write faults.  The C path
+	 * reads it, cannot write it back: SIGSEGV at the block (mac_fast). */
+	pg = map2(-1, -1);
+	t = vcpu_on(pg, 0, fl, PROT_READ, -1);
+	segv_count = 0;
+	segv_resume = (uint32_t)ori_sr_back;
+	ori_sr_try();
+	check(segv_count == 1 && segv_addr == (uint32_t)t && t->sr == 0x2000,
+	      "[mf4] ORI #,SR, vcpu read-only: SIGSEGV, vSR kept");
+	segv_resume = 0;
+	/* [.Lmf12] same block, A-line.  The assembly path does not write the
+	 * vSR (it is unchanged); only the counter store faults, after the
+	 * commit: handled, not counted.  mac_fast() writes the vSR back for
+	 * every exception: SIGSEGV, as for the ORI. */
+	fs = fault_sigills;
+	a0 = aline_count;
+	segv_count = 0;
+	segv_resume = (uint32_t)aline_back;
+	aline_on(top);
+	if (asm_mode)
+		check(aline_count == a0 + 1 && fault_sigills == fs && segv_count == 0 &&
+		      t->n_aline == 0, "[mf12] A-line, counters read-only: handled, not counted");
+	else
+		check(aline_count == a0 && segv_count == 1 && segv_sp == top,
+		      "A-line, vcpu read-only: SIGSEGV, A7 kept (C path)");
+	segv_resume = 0;
+	munmap(pg, 8192);
+
+	/* [.Lmf6, .Lmf11] SR word on page 0, the rest on an unreadable page 1 */
+	pg = map2(-1, -1);
+	t = vcpu_on(pg, 4096 - 4, fl, -1, PROT_NONE);
+	fs = fault_sigills;
+	a0 = aline_count;
+	fault_resume = (uint32_t)aline_back;
+	aline_on(top);
+	check(fault_sigills == fs + 1 && aline_count == a0 && fault_sp == top,
+	      "[mf6] A-line, vbr on an unreadable page: SIGILL");
+	/* As for [mf12], the paths differ on a broken block: mac_fast()
+	 * reads vbr and alt_sp for every trap and declines; the assembly
+	 * path does not need them for an SR instruction and only skips the
+	 * counters. */
+	fault_resume = (uint32_t)ori_sr_back;
+	ori_sr_try();
+	if (asm_mode)
+		check(fault_sigills == fs + 1 && fault_resume && t->sr == 0x2700,
+		      "[mf11] ORI #,SR, counters unreadable: handled");
+	else
+		check(fault_sigills == fs + 2 && t->sr == 0x2000,
+		      "ORI #,SR, vbr unreadable: SIGILL (C path)");
+	fault_resume = 0;
+	t->sr = 0x2000;
+	munmap(pg, 8192);
+
+	/* [.Lmf14] n_ipl0 on a read-only page 0, n_aline on page 1 */
+	pg = map2(-1, -1);
+	t = vcpu_on(pg, 4096 - 16, fl, PROT_READ, -1);
+	a0 = aline_count;
+	fs = fault_sigills;
+	segv_count = 0;
+	segv_resume = (uint32_t)aline_back;
+	aline_on(top);
+	if (asm_mode)
+		check(aline_count == a0 + 1 && fault_sigills == fs && segv_count == 0 &&
+		      t->n_aline == 1 && t->n_ipl0 == 0,
+		      "[mf14] A-line at IPL 0, n_ipl0 read-only: counted n_aline only");
+	else
+		check(aline_count == a0 && segv_count == 1,
+		      "A-line, vSR read-only: SIGSEGV (C path)");
+	segv_resume = 0;
+	munmap(pg, 8192);
+
+	/* the guest stack: back to the real block */
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl);
+
+	/* [.Lmf3] MOVE (SP)+,SR from an unreadable page */
+	pg = map2(PROT_NONE, -1);
+	fs = fault_sigills;
+	a0 = macos_vcpu.n_slow;
+	fault_resume = (uint32_t)pop_sr_back;
+	pop_sr_on((uint32_t)pg + 2048);
+	check(fault_sigills == fs + 1 && fault_sp == (uint32_t)pg + 2048 &&
+	      macos_vcpu.sr == 0x2000 && macos_vcpu.n_slow == a0 + 1,
+	      "[mf3] MOVE (SP)+,SR, stack unreadable: SIGILL, A7 kept");
+	expected_slow++;
+
+	/* [.Lmf5] MOVE SR,-(SP) with A7 at the start of a writable page, the
+	 * page below unreadable; then A-line frames cut by the boundary:
+	 * format word [.Lmf8], PC [.Lmf9], SR [.Lmf10] on the bad page */
+	munmap(pg, 8192);
+	pg = map2(PROT_READ, -1);
+	fault_resume = (uint32_t)push_sr_back;
+	push_sr_on((uint32_t)pg + 4096);
+	check(fault_sigills == fs + 2 && fault_sp == (uint32_t)pg + 4096,
+	      "[mf5] MOVE SR,-(SP) across a page boundary: SIGILL, A7 kept");
+	expected_slow++;
+	{
+		static const int off[3] = { 0, 2, 6 };
+		static const char *what[3] = {
+			"[mf8] A-line frame, format word on a read-only page",
+			"[mf9] A-line frame, PC on a read-only page",
+			"[mf10] A-line frame, SR on a read-only page",
+		};
+		for (int i = 0; i < 3; i++) {
+			uint32_t sp = (uint32_t)pg + 4096 + off[i];
+
+			fs = fault_sigills;
+			a0 = aline_count;
+			fault_resume = (uint32_t)aline_back;
+			aline_on(sp);
+			check(fault_sigills == fs + 1 && fault_sp == sp && aline_count == a0 &&
+			      macos_vcpu.sr == 0x2000, what[i]);
+			expected_slow++;
+		}
+	}
+	munmap(pg, 8192);
+
+	/* [.Lmf2] MOVE SR,-(SP) as the last word of a page, the next page
+	 * unmapped: the fast path's 4-byte opcode read faults, the C path
+	 * reads one word and pushes; then the next fetch is a SIGSEGV */
+	pg = map2(-1, -1);
+	*(uint16_t *)(pg + 4094) = 0x40e7;
+	__builtin___clear_cache((char *)pg + 4094, (char *)pg + 4096);
+	mprotect(pg + 4096, 4096, PROT_NONE);
+	a0 = macos_vcpu.n_priv;
+	fs = fault_sigills;
+	segv_count = 0;
+	segv_resume = (uint32_t)call_page_back;
+	call_page((uint32_t)pg + 4094);
+	check(segv_count == 1 && segv_pc == (uint32_t)pg + 4096 && fault_sigills == fs &&
+	      segv_sp == page_saved_sp - 6 && (*(uint16_t *)segv_sp & 0xff00) == 0x2000 &&
+	      macos_vcpu.n_priv == a0 + 1,
+	      "[mf2] MOVE SR,-(SP) at a page end: pushed, then SIGSEGV");
+	segv_resume = 0;
+	munmap(pg, 8192);
+
+	if (asm_mode) {			/* EMUL_OP (0071): the C path has none */
+		fs = fault_sigills;
+		pg = map2(-1, -1);
+		/* [.Lmf16] emulop_entry on an unreadable page */
+		t = vcpu_on(pg, 4096 - 40, fl | M68K_MACOS_F_EMULOP, -1, PROT_NONE);
+		if (!t) {
+			printf("  (F_EMULOP refused; kernel without 0071, skipped)\n");
+		} else {
+			macos_prctl(PR_M68K_MACOS_TRAPS, (unsigned long)mac_code_start,
+				    (unsigned long)mac_code_end);
+			a0 = emulop_count;
+			fault_resume = (uint32_t)after_emulop;
+			do_emulop();
+			check(fault_sigills == fs + 1 && emulop_count == a0,
+			      "[mf16] EMUL_OP, emulop_entry unreadable: SIGILL");
+			/* [.Lmf17] the push on a read-only stack */
+			macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+				    fl | M68K_MACOS_F_EMULOP);
+			macos_vcpu.emulop_entry = (uint32_t)emulop_entry;
+			munmap(pg, 8192);
+			pg = map2(PROT_READ, -1);
+			fault_resume = (uint32_t)emulop_on_back;
+			emulop_on((uint32_t)pg + 4096);
+			check(fault_sigills == fs + 2 && fault_sp == (uint32_t)pg + 4096 &&
+			      emulop_count == a0, "[mf17] EMUL_OP, stack read-only: SIGILL, A7 kept");
+			macos_prctl(PR_M68K_MACOS_TRAPS, 0, 0);
+		}
+		munmap(pg, 8192);
+	}
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl);
+	check(macos_vcpu.sr == 0x2000, "vSR untouched by all of it");
 }
 
 static void tests(void)
@@ -464,6 +886,26 @@ static void tests(void)
 	irq_count = 0;
 	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
 	check(irq_count == 1 && v->pending == 0, "pending IRQ taken at an A-line trap");
+	irq_count = 0;
+	v->pending = 1 << 2;
+	__asm__ volatile("move.w #0x2700,%%sr\n\tori.w #0x0700,%%sr\n\tmove.w %%sr,-(%%sp)\n\t"
+			 "addq.l #2,%%sp" ::: "cc", "memory");
+	check(irq_count == 0 && v->pending == 1 << 2, "IPL 7: ORI and MOVE SR,-(SP) do not take it");
+	test_irq_pop();
+	check(irq_count == 1 && irq_seen_progress == 1 && (v->sr & SR_IPL) == 0,
+	      "MOVE (SP)+,SR lowering the IPL takes it at once");
+	v->pending = 1 << 2;
+	test_irq_move();
+	check(irq_count == 2 && irq_seen_progress == 1 && (v->sr & SR_IPL) == 0,
+	      "MOVE #$2000,SR lowering the IPL takes it at once");
+	v->pending = 1 << 2;
+	__asm__ volatile("move.w #0x2300,%%sr\n\tandi.w #0xfeff,%%sr" ::: "cc", "memory");
+	check(irq_count == 2 && v->pending == 1 << 2 && (v->sr & SR_IPL) == 0x200,
+	      "level 2 pending, IPL 3 -> 2: still held off");
+	__asm__ volatile("andi.w #0xfdff,%%sr" ::: "cc", "memory");
+	check(irq_count == 3 && v->pending == 0 && (v->sr & SR_IPL) == 0,
+	      "IPL 2 -> 0: taken");
+	__asm__ volatile("move.w #0x2000,%%sr" ::: "cc", "memory");
 
 	printf("virtual user mode\n");
 	vectors[8] = (uint32_t)priv_handler;
@@ -526,8 +968,7 @@ static void tests(void)
 		expected_slow++;
 		unexpected_sigill = u0;
 		if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
-				M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS |
-				M68K_MACOS_F_CACHE) != 0) {
+				base_flags | M68K_MACOS_F_CACHE) != 0) {
 			printf("  (F_CACHE refused: %s; needs CAP_SYS_ADMIN, skipped)\n", strerror(errno));
 		} else {
 			p0 = v->n_priv;
@@ -551,8 +992,7 @@ static void tests(void)
 				check(unexpected_sigill == u0 && v->n_priv == p0 + 3,
 				      "CPUSHA BC / CINVA BC / CPUSHA DC emulated (68040)");
 			}
-			macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
-				    M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS);
+			macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
 		}
 	}
 
@@ -585,6 +1025,39 @@ static void tests(void)
 		check(trap_sigills == 1 && d0 == SYS_getpid,
 		      "TRAP #0 with vbr[32] = 0: SIGILL, still no system call");
 		expected_slow++;
+		if (asm_mode) {
+			unsigned long u0;
+			int ok = macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+					     base_flags | M68K_MACOS_F_EMULOP) == 0;
+
+			if (!ok) {
+				printf("  (F_EMULOP refused: %s; kernel without 0071, skipped)\n", strerror(errno));
+			} else {
+				v->emulop_entry = (uint32_t)emulop_entry;
+				v->n_emulop = 0;
+				emulop_count = 0;
+				do_emulop();
+				check(emulop_count == 1 && emulop_pc == (uint32_t)do_emulop && v->n_emulop == 1,
+				      "EMUL_OP $7123 -> emulop_entry, (sp) = its address");
+				u0 = unexpected_sigill;
+				fault_resume = (uint32_t)do_illegal + 2;	/* its rts */
+				do_illegal();
+				check(fault_sigills >= 1 && emulop_count == 1, "ILLEGAL ($4AFC): SIGILL as before");
+				v->emulop_entry = 0;
+				fault_resume = (uint32_t)after_emulop;
+				do_emulop();
+				check(emulop_count == 1 && fault_resume == 0, "emulop_entry = 0: SIGILL as before");
+				v->emulop_entry = (uint32_t)emulop_entry;
+				macos_prctl(PR_M68K_MACOS_TRAPS, 0, 0);
+				fault_resume = (uint32_t)after_emulop;
+				do_emulop();
+				check(emulop_count == 1 && fault_resume == 0, "outside the TRAPS range: SIGILL as before");
+				unexpected_sigill = u0;
+				macos_prctl(PR_M68K_MACOS_TRAPS, (unsigned long)mac_code_start,
+					    (unsigned long)mac_code_end);
+				macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
+			}
+		}
 		check(macos_prctl(PR_M68K_MACOS_TRAPS, 0, 0) == 0, "TRAPS 0,0 turns it off");
 		d0 = do_trap0();
 		check(d0 == pid, "TRAP #0 is a system call again");
@@ -614,6 +1087,26 @@ static void tests(void)
 		slow_atraps = 0;
 	}
 
+	printf("guest stack not writable\n");
+	{
+		uint8_t *pg = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		uint32_t a0 = v->n_slow;
+
+		check(pg != MAP_FAILED, "read-only page for the guest stack");
+		fault_sigills = 0;
+		fault_resume = (uint32_t)push_sr_back;
+		push_sr_on((uint32_t)pg + 2048);
+		check(fault_sigills == 1 && v->n_slow == a0 + 1, "MOVE SR,-(SP): declined, SIGILL");
+		vectors[10] = (uint32_t)aline_rts;
+		fault_resume = (uint32_t)aline_back;
+		aline_on((uint32_t)pg + 2048);
+		check(fault_sigills == 2 && v->n_slow == a0 + 2, "A-line: declined, SIGILL");
+		check(v->sr == 0x2000, "vSR untouched by the declined traps");
+		expected_slow += 2;
+		munmap(pg, 4096);
+	}
+	fault_tests();
+
 	printf("process semantics\n");
 	{
 		pid_t pid = fork();
@@ -630,7 +1123,7 @@ static void tests(void)
 	{
 		unsigned long p = 0;
 		long f = macos_prctl(PR_M68K_MACOS_GET, (unsigned long)&p, 0);
-		check(f == (M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS) &&
+		check(f == (long)base_flags &&
 		      p == (unsigned long)&macos_vcpu, "PR_M68K_MACOS_GET");
 		check(macos_prctl(PR_M68K_MACOS_ENABLE, 2, M68K_MACOS_F_ALINE) == -1 &&
 		      errno == EINVAL, "ENABLE rejects a misaligned block");
@@ -658,14 +1151,33 @@ int main(int argc, char **argv)
 
 	if (argc > 1 && !strcmp(argv[1], "--expect-off"))
 		return macos_prctl(PR_M68K_MACOS_GET, 0, 0) == 0 ? 0 : 1;
+	if (argc > 1 && !strcmp(argv[1], "--asm")) {
+		/* the same checks on the kernel's assembly fast path (0070) */
+		asm_mode = 1;
+		base_flags |= M68K_MACOS_F_FASTASM;
+		argv++;
+		argc--;
+	}
 	if (argc > 1)
 		n = atol(argv[1]);
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	printf("personality_test: %s path\n", asm_mode ? "assembly (F_FASTASM)" : "C");
 
+	{	/* SIGILL may come with the guest A7 on an unwritable page */
+		static uint8_t ill_stack[16384] __attribute__((aligned(8)));
+		stack_t ss;
+
+		memset(&ss, 0, sizeof ss);
+		ss.ss_sp = ill_stack;
+		ss.ss_size = sizeof ill_stack;
+		sigaltstack(&ss, NULL);
+	}
 	memset(&sa, 0, sizeof sa);
 	sa.sa_sigaction = on_sigill;
-	sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+	sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
 	sigaction(SIGILL, &sa, NULL);
+	sa.sa_sigaction = on_sigsegv;
+	sigaction(SIGSEGV, &sa, NULL);
 
 	/* 1. slow path baseline */
 	slow_mode = 1;
@@ -675,8 +1187,12 @@ int main(int argc, char **argv)
 	/* 2. opt in */
 	macos_vcpu.sr = 0x2000;		/* supervisor, IPL 0 */
 	macos_vcpu.vbr = (uint32_t)vectors;
-	r = macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
-			M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS);
+	r = macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
+	if (r != 0 && asm_mode) {
+		printf("prctl(PR_M68K_MACOS, F_FASTASM) failed: %s -- kernel without patch 0070, skipped\n",
+		       strerror(errno));
+		return 0;
+	}
 	if (r != 0) {
 		printf("prctl(PR_M68K_MACOS) failed: %s -- kernel without the Mac personality patch\n",
 		       strerror(errno));
@@ -697,8 +1213,13 @@ int main(int argc, char **argv)
 
 	/* 4. fast path timings (stats off, as in production) */
 	macos_prctl(PR_M68K_MACOS_DISABLE, 0, 0);
-	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
-		    M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV);
+	if (!(asm_mode && macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+		    (base_flags & ~M68K_MACOS_F_STATS) | M68K_MACOS_F_EMULOP) == 0 &&
+	      macos_prctl(PR_M68K_MACOS_TRAPS, (unsigned long)mac_code_start,
+			  (unsigned long)mac_code_end) == 0 && (emulop_bench = 1)))
+		macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			    (base_flags & ~M68K_MACOS_F_STATS));
+	macos_vcpu.emulop_entry = (uint32_t)emulop_entry;
 	macos_vcpu.sr = 0x2000;
 	macos_vcpu.pending = 0;
 	bench("== fast path (PR_M68K_MACOS) ==", n, 1);
@@ -711,6 +1232,25 @@ int main(int argc, char **argv)
 	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
 	check(slow_atraps == 1, "DISABLE: A-line raises SIGILL again");
 
-	printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
+	printf("%s: %d failure(s)%s\n", failures ? "FAIL" : "PASS", failures,
+	       asm_mode ? " (assembly path)" : "");
+	if (!asm_mode && !getenv("PT_C_ONLY")) {
+		/* then everything again on the assembly fast path */
+		char nbuf[32];
+		pid_t pid;
+		int st;
+
+		snprintf(nbuf, sizeof nbuf, "%ld", n);
+		fflush(stdout);
+		pid = fork();
+		if (pid == 0) {
+			execl("/proc/self/exe", "personality_test", "--asm", nbuf, (char *)NULL);
+			_exit(2);
+		}
+		waitpid(pid, &st, 0);
+		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+			failures++;
+		printf("%s: both paths\n", failures ? "FAIL" : "PASS");
+	}
 	return failures ? 1 : 0;
 }
