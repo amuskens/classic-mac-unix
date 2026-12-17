@@ -34,8 +34,12 @@
  *  everything read). Errors: paramErr (-50) bad session/argument,
  *  openErr (-23) cannot start a shell, notOpenErr (-28) session closed.
  *
- *  The shell runs as the user macbox runs as (root today); see
- *  docs/linux-terminal.md.
+ *  The shell runs as the user macbox runs as (never root with --user), with
+ *  HOME = the Mac's share. In a sandboxed macbox (docs/sandbox.md) shells
+ *  are not children of macbox: a helper process forked before macbox
+ *  confined itself spawns them (PtySpawnShell below, called there) and
+ *  passes the pty master back; signals go through the helper, which also
+ *  reports exits. See docs/linux-terminal.md.
  *
  *  (C) 2026 apple-linux project, GPL v2 (same as Basilisk II).
  */
@@ -54,6 +58,7 @@
 #include "cpu_emulation.h"
 #include "main.h"
 #include "macos_util.h"
+#include "sandbox_macbox.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -199,8 +204,13 @@ static void *killer_func(void *arg)
 	sleep(3);
 	pthread_mutex_lock(&sess_lock);
 	if (k->s->gen == k->gen && k->s->pid == k->pid && !k->s->exited) {
-		kill(-k->pid, SIGKILL);
-		kill(k->pid, SIGKILL);
+		if (SandboxPtyHelper()) {
+			SandboxPtySignal(k->pid, SIGKILL, 1);
+			SandboxPtySignal(k->pid, SIGKILL, 0);
+		} else {
+			kill(-k->pid, SIGKILL);
+			kill(k->pid, SIGKILL);
+		}
 	}
 	pthread_mutex_unlock(&sess_lock);
 	delete k;
@@ -214,6 +224,10 @@ static void *killer_func(void *arg)
 // (nohup still protects a job, as on any terminal).
 static void signal_session(pid_t sid, int sig)
 {
+	if (SandboxPtyHelper()) {
+		SandboxPtySignal(sid, sig, 2);
+		return;
+	}
 	DIR *d = opendir("/proc");
 	if (!d) {
 		kill(-sid, sig);
@@ -250,18 +264,19 @@ static void close_session_locked(pty_session *s)
 	free_slot_locked(s);
 }
 
-static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t *pid_out)
+// A shell on a new pseudo-terminal: returns the master (non-blocking,
+// close-on-exec) or -1. Runs in macbox, or in the sandbox's helper process.
+int PtySpawnShell(int rows, int cols, pid_t *pid_out, char *slave, size_t slave_len)
 {
 	int fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
 	if (fd < 0) {
 		fprintf(stderr, "macbox: .LinuxPTY: no pseudo-terminal: %s (is devpts mounted on /dev/pts?)\n", strerror(errno));
-		return -23;	// openErr
+		return -1;
 	}
-	char slave[64];
-	if (grantpt(fd) < 0 || unlockpt(fd) < 0 || ptsname_r(fd, slave, sizeof slave) != 0) {
+	if (grantpt(fd) < 0 || unlockpt(fd) < 0 || ptsname_r(fd, slave, slave_len) != 0) {
 		fprintf(stderr, "macbox: .LinuxPTY: pseudo-terminal setup failed: %s\n", strerror(errno));
 		close(fd);
-		return -23;
+		return -1;
 	}
 	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 	struct winsize ws;
@@ -270,37 +285,18 @@ static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t 
 	ws.ws_col = cols > 0 && cols < 1000 ? cols : 80;
 	ioctl(fd, TIOCSWINSZ, &ws);
 
-	pthread_mutex_lock(&sess_lock);
-	int sid = -1;
-	for (int i = 0; i < MAX_SESSIONS; i++)
-		if (!sessions[i].used) { sid = i; break; }
-	if (sid < 0) {
-		pthread_mutex_unlock(&sess_lock);
-		fprintf(stderr, "macbox: .LinuxPTY: all %d sessions in use\n", MAX_SESSIONS);
-		close(fd);
-		return -23;
-	}
-	pty_session *s = &sessions[sid];
-	s->used = true;
-	s->mac_open = true;
-	s->fd = fd;
-	s->pid = 0;
-	s->owner = owner;
-	s->gen++;
-	s->exited = false;
-	s->status = 0;
-	s->empty_polls = 0;
-	pthread_mutex_unlock(&sess_lock);
-
 	// The child: new session, the slave as stdin/out/err and controlling
-	// terminal, default signal handling, nothing else inherited from macbox
+	// terminal, default signal handling, nothing else inherited from macbox.
+	// It runs as the Mac's user, in the Mac's share (never /root).
+	const char *home, *user;
+	SandboxShellEnv(&home, &user);
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
 	posix_spawn_file_actions_addopen(&fa, 0, slave, O_RDWR, 0);
 	posix_spawn_file_actions_adddup2(&fa, 0, 1);
 	posix_spawn_file_actions_adddup2(&fa, 0, 2);
 	posix_spawn_file_actions_addclosefrom_np(&fa, 3);
-	posix_spawn_file_actions_addchdir_np(&fa, "/root");
+	posix_spawn_file_actions_addchdir_np(&fa, home);
 	posix_spawnattr_t attr;
 	posix_spawnattr_init(&attr);
 	sigset_t none, all;
@@ -310,38 +306,103 @@ static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t 
 	posix_spawnattr_setsigdefault(&attr, &all);
 	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
 
+	char e_home[300], e_user[64], e_logname[72];
+	snprintf(e_home, sizeof e_home, "HOME=%s", home);
+	snprintf(e_user, sizeof e_user, "USER=%s", user);
+	snprintf(e_logname, sizeof e_logname, "LOGNAME=%s", user);
 	char *argv[] = { (char *)"-sh", NULL };
 	char *envp[] = {
 		(char *)"TERM=vt100",
-		(char *)"HOME=/root",
+		e_home,
 		(char *)"SHELL=/bin/sh",
-		(char *)"USER=root",
-		(char *)"LOGNAME=root",
-		(char *)"PATH=/sbin:/usr/sbin:/bin:/usr/bin",
-		(char *)"PS1=\\u:\\w\\$ ",
+		e_user,
+		e_logname,
+		(char *)(getuid() == 0 ? "PATH=/sbin:/usr/sbin:/bin:/usr/bin" : "PATH=/bin:/usr/bin:/sbin:/usr/sbin"),
+		(char *)"PS1=\\u@\\h:\\w\\$ ",
 		NULL
 	};
 	pid_t pid;
 	int err = posix_spawn(&pid, "/bin/sh", &fa, &attr, argv, envp);
 	posix_spawn_file_actions_destroy(&fa);
 	posix_spawnattr_destroy(&attr);
-
-	pthread_mutex_lock(&sess_lock);
 	if (err != 0) {
 		fprintf(stderr, "macbox: .LinuxPTY: cannot start /bin/sh: %s\n", strerror(err));
 		close(fd);
-		s->fd = -1;
+		return -1;
+	}
+	*pid_out = pid;
+	return fd;
+}
+
+// A shell of the sandbox helper exited (event thread)
+static void helper_exit(pid_t pid, int status)
+{
+	pthread_mutex_lock(&sess_lock);
+	for (int i = 0; i < MAX_SESSIONS; i++) {
+		pty_session *s = &sessions[i];
+		if (s->used && s->pid == pid && !s->exited) {
+			s->status = status;
+			s->exited = true;
+			free_slot_locked(s);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&sess_lock);
+}
+
+static int16 open_session(int rows, int cols, uint32 owner, int *sid_out, pid_t *pid_out)
+{
+	if (!SandboxTerminalAllowed()) {
+		fprintf(stderr, "macbox: .LinuxPTY: the Linux Terminal is turned off for this Mac (nolinuxterminal)\n");
+		return -23;	// openErr
+	}
+	pthread_mutex_lock(&sess_lock);
+	int sid = -1;
+	for (int i = 0; i < MAX_SESSIONS; i++)
+		if (!sessions[i].used) { sid = i; break; }
+	if (sid < 0) {
+		pthread_mutex_unlock(&sess_lock);
+		fprintf(stderr, "macbox: .LinuxPTY: all %d sessions in use\n", MAX_SESSIONS);
+		return -23;
+	}
+	pty_session *s = &sessions[sid];
+	s->used = true;
+	s->mac_open = true;
+	s->fd = -1;
+	s->pid = 0;
+	s->owner = owner;
+	s->gen++;
+	s->exited = false;
+	s->status = 0;
+	s->empty_polls = 0;
+	// In the sandbox the lock stays held across the helper's round trip, so
+	// an exit event for this pid cannot be handled before s->pid is set
+	bool helper = SandboxPtyHelper();
+	if (!helper)
+		pthread_mutex_unlock(&sess_lock);
+
+	char slave[64] = "";
+	pid_t pid = 0;
+	int fd = helper ? SandboxPtyOpen(rows, cols, &pid, slave, sizeof slave)
+	                : PtySpawnShell(rows, cols, &pid, slave, sizeof slave);
+	if (!helper)
+		pthread_mutex_lock(&sess_lock);
+	if (fd < 0) {
 		s->mac_open = false;
 		s->used = false;
 		pthread_mutex_unlock(&sess_lock);
 		return -23;
 	}
+	s->fd = fd;
 	s->pid = pid;
 	pthread_mutex_unlock(&sess_lock);
-	if (!start_helper(reaper_func, s))
+	if (helper) {
+		static bool handler_set;
+		if (!handler_set) { SandboxPtySetExitHandler(helper_exit); handler_set = true; }
+	} else if (!start_helper(reaper_func, s))
 		fprintf(stderr, "macbox: .LinuxPTY: no reaper thread for pid %d\n", pid);
-	fprintf(stderr, "macbox: .LinuxPTY: session %d: shell pid %d on %s (%dx%d)\n",
-	        sid, pid, slave, ws.ws_col, ws.ws_row);
+	fprintf(stderr, "macbox: .LinuxPTY: session %d: shell pid %d on %s (%dx%d)%s\n",
+	        sid, pid, slave, cols, rows, helper ? " (sandbox helper)" : "");
 	*sid_out = sid;
 	*pid_out = pid;
 	return 0;
@@ -419,7 +480,10 @@ static int16 pty_control(uint32 pb)
 			if (sig < 1 || sig > 64) return -50;
 			// TIOCSIG: to the terminal's foreground process group
 			if (s->fd < 0 || ioctl(s->fd, TIOCSIG, sig) < 0)
-				if (s->pid > 0 && !s->exited) kill(-s->pid, sig);
+				if (s->pid > 0 && !s->exited) {
+					if (SandboxPtyHelper()) SandboxPtySignal(s->pid, sig, 1);
+					else kill(-s->pid, sig);
+				}
 			return 0;
 		}
 		case kCloseSession: {

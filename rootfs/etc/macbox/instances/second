@@ -1,0 +1,27 @@
+# A second Mac next to the console one, without a screen (docs/sandbox.md).
+#   doas macbox-run second        start (log: /var/log/macbox-second.log)
+#   doas macbox-run --stop second
+# macbox reads this file as root: keep it root-owned, and name only devices
+# and files in folders users cannot write.
+#@user mac
+instance second
+rom /etc/macbox/ROM
+# Its own disk: the second SCSI disk (or an image file in /var/lib/macbox/second)
+disk /dev/sdb
+ramsize 32
+modelid 14
+cpu 4
+fpu true
+nocdrom true
+nosound true
+nogui true
+seriala none
+serialb none
+ether slirp
+# The Mac's "Unix" volume and its XPRAM: its own, not the user's home
+extfs /var/lib/macbox/second/share
+statedir /var/lib/macbox/second/state
+# No screen or input; screenshots: touch .../state/screenshot -> screen.ppm
+fbdevicefile none
+bootdrive 0
+bootdriver 0

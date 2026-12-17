@@ -41,6 +41,14 @@ prefs_desc platform_prefs_items[] = {
 	{"dsp", TYPE_STRING, false,            "audio output (dsp) device name"},
 	{"mixer", TYPE_STRING, false,          "audio mixer device name"},
 	{"idlewait", TYPE_BOOLEAN, false,      "sleep when idle"},
+#ifdef MACBOX
+	// macbox (apple-linux): several sandboxed Macs, docs/sandbox.md
+	{"instance", TYPE_STRING, false,       "name of this Mac (hostname, cgroup, lock)"},
+	{"statedir", TYPE_STRING, false,       "folder for this Mac's XPRAM (~ = the user's home)"},
+	{"sandbox", TYPE_STRING, false,        "confinement layers: all, off, or a list (ns pids landlock seccomp rlimits)"},
+	{"sandboxlimits", TYPE_STRING, false,  "limits in MB/counts: as= shellas= pids= nofile= nproc= tmp= fsize="},
+	{"nolinuxterminal", TYPE_BOOLEAN, false, "no Linux shells for the Mac (.LinuxPTY refuses to open)"},
+#endif
 #ifdef USE_SDL_VIDEO
 	{"sdlrender", TYPE_STRING, false,      "SDL_Renderer driver (\"auto\", \"software\" (may be faster), etc.)"},
 #endif

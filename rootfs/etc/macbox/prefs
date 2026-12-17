@@ -23,3 +23,10 @@ ether slirp
 extfs ~
 bootdrive 0
 bootdriver 0
+# Sandbox (docs/sandbox.md). This is the console Mac, "main"; its XPRAM is
+# in ~/.macbox. "sandbox all" is the default; "sandbox off", or a list such as
+# "sandbox ns landlock -seccomp", for A/B tests (also MACBOX_SANDBOX=... on
+# the kernel command line). "nolinuxterminal true" gives the Mac no shells.
+instance main
+statedir ~/.macbox
+sandbox all

@@ -34,10 +34,14 @@ that runs inside macbox. Each of its windows is an interactive Linux shell
 * On a real Mac, or in an emulator without macbox, the application shows
   an alert ("Linux Terminal only works on apple-linux…") and quits.
 
-**Security: every shell runs as root**, because macbox runs as root today.
-Anyone at the Mac's keyboard has full control of the Linux system, the
-same as on the serial console. Running the shells as an unprivileged user
-is planned (see Known gaps).
+**Security:** the shells run as the Mac's user (docs/accounts.md), never
+root, with `HOME` = the Mac's share. In a sandboxed Mac (the default,
+docs/sandbox.md) they are started by a helper process (`macbox-pty`), not
+by macbox, and are confined: the box's own process, `/tmp` and
+pseudo-terminal namespaces, writes only in the share and the private
+`/tmp`, a system-call denylist, memory and process limits. The terminal is
+still the deliberate escape hatch from Mac code to Linux programs;
+`nolinuxterminal true` in a Mac's prefs turns it off.
 
 ## Installing it
 
@@ -106,7 +110,7 @@ the Mac with any tool that keeps resource forks.
   `POSIX_SPAWN_SETSID`, the slave opened as fd 0 (so it becomes the
   controlling terminal), fds 1/2 duplicated, every other macbox fd closed
   (`addclosefrom_np`), all signals unblocked and set to default. The
-  environment is clean: `TERM=vt100`, `HOME=/root`, `PATH`, `SHELL`,
+  environment is clean: `TERM=vt100`, `HOME` (the Mac's share), `PATH`, `SHELL`,
   `USER`, `LOGNAME`, `PS1`; the window size goes in through TIOCSWINSZ
   before the shell starts.
 * Reaping: one detached helper thread per shell, all signals blocked (like
@@ -245,10 +249,9 @@ titles; the other three are from the automated run):
 
 ## Known gaps
 
-* **Root shell.** The shells run as root. Next step: a `mac` user
-  (passwd entry, home /home/mac, which S50macbox already creates for the
-  Mac's Unix volume) and `setuidgid` or a setuid helper, with `su` for
-  administration.
+* ~~Root shell~~: the shells run as the Mac's user, sandboxed
+  (docs/sandbox.md 2.6). With the sandbox on, `-sh` is a child of
+  `macbox-pty`, not of macbox.
 * No scrollback: what scrolls off the top is gone (the right-hand gutter
   is where a scroll bar would go). No mouse reporting, no double-click
   word selection, no Find.

@@ -42,6 +42,7 @@ using std::string;
 #include "sys.h"
 #include "disk_unix.h"
 #include "user_macbox.h"
+#include "sandbox_macbox.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -1045,6 +1046,7 @@ int main(int argc, char **argv)
 	PrefsInit(NULL, argc, argv);
 	SysInit();
 	MacboxUserInit(argc, argv);	// --user NAME (docs/accounts.md)
+	MacboxSandboxInit(argc, argv);	// namespaces, shell helper, Landlock (docs/sandbox.md)
 
 	// RAM size
 	RAMSize = PrefsFindInt32("ramsize");
@@ -1198,6 +1200,7 @@ int main(int argc, char **argv)
 	printf("macbox: jumping into ROM at 0x%08x\n", (unsigned)(ROMBaseMac + 0x2a));
 	// Everything that needs root is done: become the --user for good
 	MacboxDropPrivileges();
+	MacboxSandboxLock(ROMBaseMac + ROMSize);	// rlimits, seccomp (docs/sandbox.md)
 	FlushCodeCache(NULL, 0);
 	macbox_start_rom(RAMBaseMac + 0x8000, ROMBaseMac + 0x2a);
 	return 0;

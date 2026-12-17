@@ -5,6 +5,8 @@
 #ifndef USER_MACBOX_H
 #define USER_MACBOX_H
 
+#include <sys/types.h>
+
 // After PrefsInit(): reads "--user NAME" (still root), sets no_new_privs and
 // empties the capability bounding set, expands "~" in the extfs pref.
 void MacboxUserInit(int argc, char **argv);
@@ -17,5 +19,9 @@ void MacboxDropPrivileges(void);
 // Terminal's shells
 const char *MacboxUserName(void);
 const char *MacboxUserHome(void);
+// NAME's uid/gid (false without --user)
+bool MacboxUserIds(uid_t *uid, gid_t *gid);
+// Folder for XPRAM etc. ("statedir" pref, default ~/.macbox); NULL without --user
+const char *MacboxStateDir(void);
 
 #endif

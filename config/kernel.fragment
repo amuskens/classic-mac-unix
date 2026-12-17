@@ -142,3 +142,26 @@ CONFIG_SLUB_TINY=y
 # of 2^order connections to map them, and a 10 MB Mac makes few. Below 10
 # the table is small enough to map quickly; don't go lower.
 CONFIG_INET_TABLE_PERTURB_ORDER=10
+
+# --- Sandboxed macboxes (docs/sandbox.md) ---
+# seccomp-bpf: macbox's system-call allowlist after start-up
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+# Landlock: unprivileged filesystem/signal confinement (the only LSM built)
+CONFIG_SECURITY=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_LSM="landlock"
+# Namespaces: each Mac gets its own mount, PID, IPC and UTS namespace. No
+# network namespace (slirp needs the host's sockets) and no user namespaces
+# (macbox starts as root anyway, and they are a large attack surface).
+CONFIG_NAMESPACES=y
+CONFIG_UTS_NS=y
+CONFIG_IPC_NS=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=n
+CONFIG_USER_NS=n
+CONFIG_TIME_NS=n
+# cgroup v2 with only the pids controller: a per-Mac process/thread cap that,
+# unlike RLIMIT_NPROC, does not count the same user's other Macs
+CONFIG_CGROUPS=y
+CONFIG_CGROUP_PIDS=y

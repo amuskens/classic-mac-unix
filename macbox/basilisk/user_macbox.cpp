@@ -58,6 +58,14 @@ static gid_t user_gid;
 
 const char *MacboxUserName(void) { return have_user ? user_name.c_str() : NULL; }
 const char *MacboxUserHome(void) { return have_user ? user_home.c_str() : NULL; }
+bool MacboxUserIds(uid_t *uid, gid_t *gid)
+{
+	if (!have_user) return false;
+	*uid = user_uid;
+	*gid = user_gid;
+	return true;
+}
+const char *MacboxStateDir(void) { return state_dir.empty() ? NULL : state_dir.c_str(); }
 
 static void die(const char *fmt, const char *arg = "")
 {
@@ -135,7 +143,15 @@ void MacboxUserInit(int argc, char **argv)
 		return;		// already that user (and it will fail to map page 0)
 	}
 	have_user = true;
-	state_dir = user_home + "/.macbox";
+	// Per-Mac state (XPRAM): "statedir" in the prefs, "~" = the user's
+	// home; default ~/.macbox. Several Macs need one each (docs/sandbox.md).
+	const char *sd = PrefsFindString("statedir");
+	if (sd && sd[0] == '~' && (sd[1] == 0 || sd[1] == '/'))
+		state_dir = user_home + (sd + 1);
+	else if (sd && sd[0] == '/')
+		state_dir = sd;
+	else
+		state_dir = user_home + "/.macbox";
 	setenv("HOME", user_home.c_str(), 1);
 	setenv("USER", user_name.c_str(), 1);
 	setenv("LOGNAME", user_name.c_str(), 1);

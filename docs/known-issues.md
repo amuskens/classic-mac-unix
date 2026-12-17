@@ -248,3 +248,27 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
   there is no delay after the failure.
 - **doas does not work in the Linux Terminal app** (no new privileges for
   macbox and its children). That is on purpose: see docs/accounts.md.
+
+## Sandbox (docs/sandbox.md)
+
+- **m68k seccomp sees the system-call number as args[0].** In 6.18.68
+  `arch/m68k/include/asm/syscall.h` `syscall_get_arguments()` stores
+  `regs->orig_d0` in `args[0]` and d1-d5 in `args[1..5]`; every other
+  architecture puts the first argument in `args[0]` (and the sixth, a0 on
+  m68k, is lost). seccomp filters, `PTRACE_GET_SYSCALL_INFO` and audit see
+  the shifted layout. macbox detects it at start (a forked child filters
+  `getppid(7)` and looks at the errno it gets) and indexes arguments
+  accordingly, so a fixed kernel works too. Found when the first filter
+  refused macbox's own `ioctl(FBIOPUTCMAP)` and slirp's `socket(AF_INET)`.
+  Not reported upstream yet; the fix is
+  `memcpy(args, &regs->d1, 5 * sizeof(args[0])); args[5] = regs->a0;`.
+- **The Mac can reach Linux's loopback services** through slirp
+  (10.0.2.2 = 127.0.0.1; NetTest relies on it) and connect anywhere the
+  user can. No network namespace: slirp needs the host's sockets
+  (sandbox.md 2.4).
+- **No disk quota**: a Mac (or its shell) can fill the file system its
+  share is on. `/tmp` in a box is its own size-limited tmpfs.
+- **Active FTP from the Mac fails**: Landlock refuses TCP bind, which slirp
+  needs for the data connection. Passive FTP works.
+- **`ls /` fails in a sandboxed Linux Terminal** (no Landlock rule on `/`,
+  which would cover the whole tree); `ls /bin`, `/etc`, `/usr` work.
