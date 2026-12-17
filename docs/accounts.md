@@ -216,8 +216,9 @@ and then becomes USER:
      `setgid(0)` fail with EPERM, and in `/proc/self/status` and every
      `/proc/self/task/*/status` all uids/gids USER's and all five capability
      sets zero.
-   - logs `macbox: running as mac (uid 501 gid 20, 5 threads checked): no
-     capabilities, no new privileges`.
+   - logs `macbox: running as mac (uid 501 gid 20, 6 threads checked): no
+     capabilities, no new privileges` (6 with the Remote Toolbox thread
+     since round 3; the test record below is from before it, with 5).
 
 Nothing maps low memory again later. A Mac restart ends the process (on the
 robustness branch), and macbox-start does not loop.
