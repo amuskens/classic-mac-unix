@@ -565,7 +565,7 @@ static int listen_init(void)
 /* /etc/passwd lookup without NSS (a static glibc binary cannot load it) */
 static int lookup_user(const char *name)
 {
-	FILE *f = fopen("/etc/passwd", "r");
+	FILE *f = fopen("/etc/passwd", "re");
 	char line[512];
 	int found = 0;
 	if (!f)
@@ -600,7 +600,7 @@ static int user_groups(gid_t *g, int max)
 {
 	int n = 0;
 	g[n++] = sess_gid;
-	FILE *f = fopen("/etc/group", "r");
+	FILE *f = fopen("/etc/group", "re");
 	char line[512];
 	if (!f)
 		return n;
@@ -673,7 +673,7 @@ static pid_t spawn(const char *cmd)
 
 static void run_session(const char *path)
 {
-	FILE *f = fopen(path, "r");
+	FILE *f = fopen(path, "re");
 	char line[256];
 	if (!f)
 		return;
@@ -700,7 +700,7 @@ static long rss_kb(pid_t pid)
 	char path[64], line[128];
 	long kb = -1;
 	snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
-	FILE *f = fopen(path, "r");
+	FILE *f = fopen(path, "re");
 	if (!f)
 		return -1;
 	while (fgets(line, sizeof line, f))
@@ -717,7 +717,7 @@ static long meminfo_kb(const char *key)
 	char line[128];
 	long kb = -1;
 	size_t n = strlen(key);
-	FILE *f = fopen("/proc/meminfo", "r");
+	FILE *f = fopen("/proc/meminfo", "re");
 	if (!f)
 		return -1;
 	while (fgets(line, sizeof line, f))
@@ -733,7 +733,7 @@ static void cpu_name(char *out, size_t len)
 {
 	char line[128];
 	snprintf(out, len, "m68k");
-	FILE *f = fopen("/proc/cpuinfo", "r");
+	FILE *f = fopen("/proc/cpuinfo", "re");
 	if (!f)
 		return;
 	while (fgets(line, sizeof line, f))
