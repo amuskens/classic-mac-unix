@@ -1020,6 +1020,24 @@ cacheable): 7.5 s more boot and 6 % idle CPU. With the cache it is 3.9 s
 and about 2.3 % of an emulated 68040. On an LC II (68030, 16 MHz) that is
 the price of the seccomp layer; `sandbox all -seccomp` keeps the rest.
 
+### 5.4 After the third review (R1, R2, the question, snapshots)
+
+QEMU q800, kernel and userland built from this tree (`out/build.log`).
+Runs on the stack's top unless marked; "r3" runs were on the same code
+before `macbox-pid`'s exe check was limited to root.
+
+| test | result | evidence |
+|---|---|---|
+| `tools/sandbox/run-test.sh` (now with section 9: `/run` 0755 `nosuid,nodev` and root's, another user cannot touch `/run/cmdline-untrusted` or make names in `/run/macbox`; logs `640 root admin`, unreadable by `nobody`; `macbox-pid` skips `nobody`'s `/tmp/fk/macbox`; both Macs' `toolbox.share` records `644 root root` with the right folder) | **99/99 PASS** | `out/sbx-final/report.txt` (and `out/sbx-r3b`) |
+| `tools/terminal/qemu-test.py` (the question with the 1 s arming and pinned colours: Return still allows it) | **16/16 PASS** | `out/term-final.log` |
+| `tools/terminal/qemu-test.py --recolour` (root keeps setting entry 255 to white for 6 s while the box is up, Return pressed) | **8/8 PASS** (r3): `the Mac changed the screen colours while Linux was asking; the answer is no`, `denied by the user (the Mac changed the question's colours)`, no session | `out/term-recolour.log` |
+| `tools/toolbox/qemu-test.py --disk out/rtb-test.dsk` (real `macfile open`/`save` paths pass mactool's check; a link is still refused) | **20/20 PASS** (r3) | `out/rtb-r3.log` |
+| `tools/toolbox/forge-test.py` in the build container (a fake, hostile macbox: `~/.profile`, `/etc/passwd`, `..`, `.`, `//`, links, a sibling folder with the share as prefix, the share itself, newline, no record, a writable record) | **16/16 PASS** (r3): 3 good paths printed, 13 forged ones exit 2 | (run on the host) |
+| `tools/snapshot/snaptest.py --user mac --append rootshell --skip-cold` (deltas in `~/d`) | PASS (r3): origin snapshot written through `.macbox-staging-main`; clones `main-a` and `main-b` alive, each with its own staging folder; files 0600 `mac staff`; `screenshot evil.ppm` onto a planted link refused (`File exists`, the link stays, `/etc/passwd` unchanged); a delta in the snapshot directory refused ("keep deltas in a folder of their own"); a delta in `~/Mac` refused (exit 9, "inside the share"); a delta in use refused (exit 9); every round-4 trust refusal as before | `out/snap-r3b/serial.log` |
+| each commit of the stack builds (macbox, mactool, sbprobe) | PASS | |
+
+Not run: the desktop window mode, NuBus passthrough, hardware.
+
 ## 6. What remains (threat model after the review)
 
 Closed since the first review: B1 (links widening a Landlock rule), B2 (the
