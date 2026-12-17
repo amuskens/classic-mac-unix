@@ -1,0 +1,21 @@
+/*
+ *  user_macbox.h - run macbox as an ordinary user (user_macbox.cpp,
+ *  docs/accounts.md)
+ */
+#ifndef USER_MACBOX_H
+#define USER_MACBOX_H
+
+// After PrefsInit(): reads "--user NAME" (still root), sets no_new_privs and
+// empties the capability bounding set, expands "~" in the extfs pref.
+void MacboxUserInit(int argc, char **argv);
+
+// After everything privileged (InitAll, kernel personality), before the Mac
+// starts: become NAME for good, verify it, load NAME's XPRAM. Exits on error.
+void MacboxDropPrivileges(void);
+
+// The user macbox runs as (NULL without --user), e.g. for the Linux
+// Terminal's shells
+const char *MacboxUserName(void);
+const char *MacboxUserHome(void);
+
+#endif

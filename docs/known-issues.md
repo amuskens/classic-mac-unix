@@ -27,3 +27,24 @@ General Controls "Warn me if computer was shut down improperly" checkbox,
 stored as bit 0x40 of the 'Smrt' 0 resource in
 System Folder:Preferences:General Controls Prefs; scripts/mac-shutdown-warning.py
 DISK --off clears it in a raw disk image (use it on images we build).
+
+## Accounts (docs/accounts.md)
+
+- **The Mac can change the kernel command line (hda boot).** On the BlueSCSI
+  .hda (docs/disk-boot.md) Penguin reads its prefs, including the kernel
+  command line, from the Mac boot volume, which is also the disk macbox gives
+  the Mac. Mac code runs as the console user, but it can write that file, and
+  `init=/bin/sh` on the next boot is root. Fix: keep the booter's settings
+  where the box cannot write (the "Linux Boot" volume, or a read-only copy),
+  or give macbox a different Mac volume from the one the machine boots.
+- **Root mounts the Mac's disk.** macbox-start (root) marks the user's HFS
+  volume clean and mounts it to delete "Shutdown Check". The volume is written
+  by the Mac, that is by the user, and the kernel's HFS driver is not hardened
+  against crafted volumes. Doing the check without a mount, in
+  hfsclean (user space), would remove this.
+- **"login: bad salt" when someone tries to log in as root.** BusyBox login
+  cannot hash with root's locked "!" entry and exits; getty starts a new
+  prompt. The login is refused, but the message is not "Login incorrect" and
+  there is no delay after the failure.
+- **doas does not work in the Linux Terminal app** (no new privileges for
+  macbox and its children). That is on purpose: see docs/accounts.md.

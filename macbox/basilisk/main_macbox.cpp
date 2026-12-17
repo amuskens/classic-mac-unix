@@ -40,6 +40,7 @@ using std::string;
 #include "version.h"
 #include "sys.h"
 #include "disk_unix.h"
+#include "user_macbox.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -687,6 +688,7 @@ int main(int argc, char **argv)
 
 	PrefsInit(NULL, argc, argv);
 	SysInit();
+	MacboxUserInit(argc, argv);	// --user NAME (docs/accounts.md)
 
 	// RAM size
 	RAMSize = PrefsFindInt32("ramsize");
@@ -699,7 +701,7 @@ int main(int argc, char **argv)
 	                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	if (mem == MAP_FAILED) {
 		fprintf(stderr, "macbox: cannot map %u KB at address 0: %s\n"
-		        "  (needs root and vm.mmap_min_addr=0)\n", (unsigned)(RAMSize + ROM_MAX_SIZE) >> 10, strerror(errno));
+		        "  (needs root: below vm.mmap_min_addr only CAP_SYS_RAWIO may map)\n", (unsigned)(RAMSize + ROM_MAX_SIZE) >> 10, strerror(errno));
 		return 1;
 	}
 	RAMBaseHost = (uint8 *)0;
@@ -766,6 +768,8 @@ int main(int argc, char **argv)
 	if (!tick_thread_active) { perror("macbox: tick thread"); return 1; }
 
 	printf("macbox: jumping into ROM at 0x%08x\n", (unsigned)(ROMBaseMac + 0x2a));
+	// Everything that needs root is done: become the --user for good
+	MacboxDropPrivileges();
 	FlushCodeCache(NULL, 0);
 	macbox_start_rom(RAMBaseMac + 0x8000, ROMBaseMac + 0x2a);
 	return 0;

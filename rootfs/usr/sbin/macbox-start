@@ -1,11 +1,21 @@
 #!/bin/sh
-# Boot to the Mac desktop: run macbox on the console if the kernel command
-# line asks for it (macbox) and a Mac disk is present. When macbox exits the
-# Linux console comes back. Serial console stays a Linux shell for debugging.
+# macbox-start [USER]: run USER's Mac desktop (macbox) on the console, as
+# root, in the foreground; docs/accounts.md. /etc/profile runs it through
+# doas at a login on tty1. macbox becomes USER once it has the devices.
 grep -qw macbox /proc/cmdline || exit 0
 [ -x /usr/bin/macbox ] || { echo "macbox: not installed"; exit 0; }
 [ -f /etc/macbox/ROM ] || { echo "macbox: no ROM in /etc/macbox/ROM"; exit 0; }
 [ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }
+[ "$(id -u)" = 0 ] || { echo "macbox-start: run it with doas" >&2; exit 1; }
+user=${1:-$DOAS_USER}
+# Without USER: only for whoever logged in on the console, from there
+[ -n "$1" ] || { [ "$(tty)" = /dev/tty1 ] && [ "$(stat -c %U /dev/tty1)" = "$user" ]; } ||
+    { echo "macbox-start: only from a login on the console (tty1)" >&2; exit 1; }
+home=$(awk -F: -v u="$user" '$1 == u && $3 != 0 { print $6 }' /etc/passwd)
+[ -n "$home" ] || { echo "macbox-start: no user '$user' (not root)" >&2; exit 1; }
+pidof macbox > /dev/null && { echo "macbox-start: a Mac is running" >&2; exit 1; }
+# MACBOX_* from the kernel command line (login and doas clear the environment)
+for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
 # macbox usually dies with the machine instead of shutting the Mac down. Mac OS
 # 7.5 (General Controls) keeps an invisible "Shutdown Check" file in the
 # startup volume's root while it runs and deletes it on a proper Shut Down; if
@@ -27,11 +37,7 @@ if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/c
         umount /tmp/macdisk
     fi
 fi
-# The folder shared with the Mac as its "Unix" volume (extfs in the prefs).
-SHARE=$(awk '$1 == "extfs" { print $2; exit }' /etc/macbox/prefs)
-[ -n "$SHARE" ] && mkdir -p "$SHARE"
-(
-    cd /root
-    HOME=/root nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs > /var/log/macbox.log 2>&1
-    echo "macbox exited with status $? (log: /var/log/macbox.log)" > /dev/console
-) &
+# The "Unix" volume is the user's home ("extfs ~"); macbox makes ~/.macbox
+cd "$home" 2>/dev/null || cd /
+nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" > /var/log/macbox.log 2>&1
+echo "macbox exited with status $? (log: /var/log/macbox.log)"

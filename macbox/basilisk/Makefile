@@ -27,6 +27,9 @@ SLIRP_DEFS = -DHAVE_STDINT_H -DHAVE_STDLIB_H -DHAVE_STRING_H -DHAVE_INET_ATON \
 OBJS = $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(DUMMY:%=$(OBJ)/%.o) \
        $(LOCAL:%=$(OBJ)/%.o) $(SLIRP:%=$(OBJ)/slirp/%.o) $(OBJ)/asm_support.o
 
+# Running as an ordinary user (user_macbox.cpp, docs/accounts.md)
+LOCAL += user_macbox
+
 all: $(OUT)/macbox
 
 $(OUT)/macbox: $(OBJS)
