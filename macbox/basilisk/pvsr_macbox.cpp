@@ -468,32 +468,36 @@ void PvsrAfterStartup(void)
 	if (end < 0x2000 || end > RAMSize)
 		end = 0x2000;				// low memory only
 	int restored = 0, hits = 0;
-	const uint16 *m = (const uint16 *)Mac2HostAddr(0);
-	const uint16 hw = htons(lo >> 16);
-	for (uint32 o = 0; o + 4 <= end; o += 2) {
-		if (m[o / 2] != hw && m[o / 2] != htons(hi >> 16))
-			continue;
-		uint32 v = (ntohs(m[o / 2]) << 16) | ntohs(m[o / 2 + 1]);
-		if (v < lo || v >= hi)
-			continue;
+	auto check = [&](uint32 o, uint32 v) {
 		for (int i = 0; i < pv_nsites; i++) {
 			pv_patched &d = pv_done[i];
 			uint32 w = ROMBaseMac + d.start;
 			if (v <= w || v >= w + d.len)
 				continue;
 			hits++;
-			printf("macbox: pvsr: %08x holds %08x, inside window ROM+%x (%s)%s\n",
-			       o, v, d.start, d.what, d.len ? ": ROM bytes restored" : "");
-			if (d.len) {
-				uint16 *site = (uint16 *)(ROMBaseHost + d.start);
-				for (int k = 0; k < d.len / 2; k++)
-					site[k] = htons(d.bytes[k]);
-				FlushCodeCache(site, d.len);
-				d.len = 0;		// no longer patched
-				restored++;
-			}
+			printf("macbox: pvsr: %08x holds %08x, inside window ROM+%x (%s): ROM bytes restored\n",
+			       o, v, d.start, d.what);
+			uint16 *site = (uint16 *)(ROMBaseHost + d.start);
+			for (int k = 0; k < d.len / 2; k++)
+				site[k] = htons(d.bytes[k]);
+			FlushCodeCache(site, d.len);
+			d.len = 0;			// no longer patched
+			restored++;
 		}
+	};
+	const uint16 *m = (const uint16 *)Mac2HostAddr(0);
+	const uint16 hw = htons(lo >> 16);
+	for (uint32 o = 0; o + 4 <= end; o += 2) {
+		if (m[o / 2] != hw && m[o / 2] != htons(hi >> 16))
+			continue;
+		uint32 v = (ntohs(m[o / 2]) << 16) | ntohs(m[o / 2 + 1]);
+		if (v >= lo && v < hi)
+			check(o, v);
 	}
+	// test hook: MACBOX_PVSR_FAKEPTR=<ROM offset> acts as one more such
+	// pointer (shown at address ffffffff), to exercise the restore
+	if (const char *f = getenv("MACBOX_PVSR_FAKEPTR"))
+		check(0xffffffff, ROMBaseMac + (uint32)strtoul(f, NULL, 16));
 	printf("macbox: pvsr: after startup, %u KB of low memory and System heap scanned: "
 	       "%d pointer(s) into windows, %d window(s) restored\n", end / 1024, hits, restored);
 }
