@@ -116,6 +116,18 @@ Still to build:
   networked LaserWriters). Plan: a "Linux printer" Chooser driver that hands
   LaserWriter 8's PostScript to Linux over macbox's private channel, to print
   with Linux or save as PostScript/PDF in the shared folder.
+- **Serial passthrough (also needed with one Mac):** macbox builds with
+  Basilisk's `serial_dummy`, so the Mac's modem and printer ports go nowhere.
+  Linux already drives the real SCC ports (`pmac_zilog`, ttyS0/ttyS1; ttyS0 is
+  the serial console during development). Step 1: plain asynchronous serial,
+  Basilisk's `serial_unix.cpp` (from macemu) mapping the Mac's .AIn/.AOut and
+  .BIn/.BOut drivers to a Linux tty chosen in the prefs (e.g. the printer port
+  ttyS1, a USB serial adapter, or a pseudo-terminal). That covers ImageWriter
+  and StyleWriter printers, modems, and serial terminals. It needs a Landlock
+  rule and the termios ioctls in the sandbox, and one Mac per port. Step 2,
+  harder: LocalTalk (SDLC at 230.4 kbit/s) and MIDI interfaces (external SCC
+  clock) need the SCC's synchronous and clock modes, which a tty does not
+  offer: a kernel SCC passthrough (like the NuBus one) or a LocalTalk driver.
 - **Limits:** on a 68030 the CPU is shared, so two busy Macs each run at about
   half speed; each Mac has its own System 7 and memory partition.
 
