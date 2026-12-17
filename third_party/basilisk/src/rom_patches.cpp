@@ -815,8 +815,13 @@ void InstallSERD(void)
  *  Install patches after MacOS startup
  */
 
+// macbox (pvsr_macbox.cpp): re-check its ROM patches once the System is up
+extern void PvsrAfterStartup(void) __attribute__((weak));
+
 void PatchAfterStartup(void)
 {
+	if (PvsrAfterStartup)
+		PvsrAfterStartup();
 #if SUPPORTS_EXTFS
 	// Install external file system
 	InstallExtFS();

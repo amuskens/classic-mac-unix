@@ -28,19 +28,24 @@ exception table entry; a fault before the commit point (the virtual SR
 write, or the guest stack writes) restores the scratch registers and
 takes the C path, which retries the access and declines to SIGILL if it
 still fails.  A fault on a counter after the commit skips the counters.
+As in __put_user_asm, each MOVES store has a second exception table
+entry for the instruction after it: a 68040 may report a store that
+fails in its write-back buffers with the PC of the next instruction.
 Before returning to user mode directly, the thread_info flags are tested
 as in ret_from_exception; with work pending the exit goes through
 SAVE_ALL_INT and ret_from_exception.
 
 Tasks without the flag pay a BTST, a MOVEM pair and a flags load on
-these (already exceptional) vectors before the old path.
+these (already exceptional) vectors before the old path.  Traps taken
+in supervisor mode (a kernel bug) go straight to trap, as before the
+personality: mac_trap_c sent them to trap_c anyway.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  arch/m68k/include/uapi/asm/macos.h |   6 +-
- arch/m68k/kernel/asm-offsets.c     |  14 +++
- arch/m68k/kernel/entry.S           | 185 +++++++++++++++++++++++++++++
- 3 files changed, 204 insertions(+), 1 deletion(-)
+ arch/m68k/kernel/asm-offsets.c     |  14 ++
+ arch/m68k/kernel/entry.S           | 200 +++++++++++++++++++++++++++++
+ 3 files changed, 219 insertions(+), 1 deletion(-)
 
 diff --git a/arch/m68k/include/uapi/asm/macos.h b/arch/m68k/include/uapi/asm/macos.h
 index 446bc8a..1527f81 100644
@@ -92,10 +97,10 @@ index 3fc42d0..9ce8743 100644
  	DEFINE(THREAD_FPREG, offsetof(struct thread_struct, fp));
  	DEFINE(THREAD_FPCNTL, offsetof(struct thread_struct, fpcntl));
 diff --git a/arch/m68k/kernel/entry.S b/arch/m68k/kernel/entry.S
-index 62d49fa..9c2e681 100644
+index 62d49fa..8f00511 100644
 --- a/arch/m68k/kernel/entry.S
 +++ b/arch/m68k/kernel/entry.S
-@@ -129,7 +129,192 @@ ENTRY(trap)
+@@ -129,7 +129,207 @@ ENTRY(trap)
  	| switch_stack (d6-d7/a3-a6), because emulating MOVE <ea>,SR and
  	| friends needs the complete user register file.  mac_trap_c may
  	| modify any of it; RESTORE_SWITCH_STACK reloads the result.
@@ -108,12 +113,20 @@ index 62d49fa..9c2e681 100644
 +	| access before the commit point, goes on to the C path below with the
 +	| task state untouched (the exception table sends faults there).
 +	|
++	| Exception table: as in __put_user_asm, every MOVES store has two
++	| entries, one for itself and one for the instruction after it (.LmfNn):
++	| a 68040 completes stores through its write-back buffers, and a store
++	| that cannot be completed may be reported with the PC of the next
++	| instruction (access_error040, do_040writebacks).  That instruction
++	| has not run yet, so the fixup sees the same registers either way.
++	| Loads are precise and need one entry.
++	|
 +#define MF_SR	32			/* exception frame after the moveml */
 +#define MF_PC	34
 +#define MF_FV	38
  ENTRY(mactrap)
-+	btst	#5,%sp@			| trapped in supervisor mode: C path
-+	jne	.Lmac_c
++	btst	#5,%sp@			| trapped in supervisor mode (BUG(),
++	jne	trap			| a kernel bug): trap_c, as without us
 +	moveml	%d0-%d5/%a0-%a1,%sp@-
 +	movel	%sp,%d0
 +	andl	#-THREAD_SIZE,%d0
@@ -190,14 +203,14 @@ index 62d49fa..9c2e681 100644
 +1:	movew	%d0,%d4
 +	andiw	#0xf700,%d4
 +.Lmf4:	movesw	%d4,%a1@		| commit: the virtual SR first, then
-+	andib	#0x1f,%d0		| CCR, A7 and PC
++.Lmf4n:	andib	#0x1f,%d0		| CCR, A7 and PC
 +	moveb	%d0,%sp@(MF_SR+1)
 +	movel	%a0,%usp
 +	addl	%d5,%sp@(MF_PC)
 +	jra	.Lmac_count_priv
 +.Lmac_push:
 +.Lmf5:	movesw	%d3,%a0@-
-+	movel	%a0,%usp		| commit
++.Lmf5n:	movel	%a0,%usp		| commit
 +	addql	#2,%sp@(MF_PC)
 +.Lmac_count_priv:
 +	moveq	#MACOS_VCPU_N_PRIV,%d0
@@ -231,10 +244,10 @@ index 62d49fa..9c2e681 100644
 +	movel	%usp,%a0
 +	movew	#VEC_LINE10*4,%d4
 +.Lmf8:	movesw	%d4,%a0@-		| format $0, vector offset $28
-+	movel	%sp@(MF_PC),%d4
++.Lmf8n:	movel	%sp@(MF_PC),%d4
 +.Lmf9:	movesl	%d4,%a0@-		| PC = the A-line word
-+.Lmf10:	movesw	%d3,%a0@-		| SR
-+	movel	%a0,%usp		| commit; the virtual SR is unchanged
++.Lmf10:	movesw	%d3,%a0@-		| SR (also .Lmf9's next instruction)
++.Lmf10n: movel	%a0,%usp		| commit; the virtual SR is unchanged
 +	movel	%d0,%sp@(MF_PC)		| (S already set, no trace)
 +	moveq	#MACOS_VCPU_N_ALINE,%d0
 +
@@ -246,11 +259,12 @@ index 62d49fa..9c2e681 100644
 +.Lmf11:	movesl	%a0@,%d3
 +	addql	#1,%d3
 +.Lmf12:	movesl	%d3,%a0@
-+	andil	#0x07000000,%d2		| trapped at virtual IPL 0
++.Lmf12n: andil	#0x07000000,%d2		| trapped at virtual IPL 0
 +	jne	.Lmac_ret
 +.Lmf13:	movesl	%a1@(MACOS_VCPU_N_IPL0),%d3
 +	addql	#1,%d3
 +.Lmf14:	movesl	%d3,%a1@(MACOS_VCPU_N_IPL0)
++.Lmf14n:
 +.Lmac_ret:
 +	movel	%sp,%d0			| work to do before user mode (signal,
 +	andl	#-THREAD_SIZE,%d0	| reschedule)?  As ret_from_exception.
@@ -270,16 +284,22 @@ index 62d49fa..9c2e681 100644
 +	.long	.Lmf2,.Lmac_c_restore
 +	.long	.Lmf3,.Lmac_c_restore
 +	.long	.Lmf4,.Lmac_c_restore
++	.long	.Lmf4n,.Lmac_c_restore
 +	.long	.Lmf5,.Lmac_c_restore
++	.long	.Lmf5n,.Lmac_c_restore
 +	.long	.Lmf6,.Lmac_c_restore
 +	.long	.Lmf7,.Lmac_c_restore
 +	.long	.Lmf8,.Lmac_c_restore
-+	.long	.Lmf9,.Lmac_c_restore
-+	.long	.Lmf10,.Lmac_c_restore
++	.long	.Lmf8n,.Lmac_c_restore
++	.long	.Lmf9,.Lmac_c_restore	| .Lmf9 is a store: its next
++	.long	.Lmf10,.Lmac_c_restore	| instruction is .Lmf10
++	.long	.Lmf10n,.Lmac_c_restore
 +	.long	.Lmf11,.Lmac_ret	| counters: after the commit, skip them
 +	.long	.Lmf12,.Lmac_ret
++	.long	.Lmf12n,.Lmac_ret
 +	.long	.Lmf13,.Lmac_ret
 +	.long	.Lmf14,.Lmac_ret
++	.long	.Lmf14n,.Lmac_ret
 +	.previous
 +
 +.Lmac_c_restore:

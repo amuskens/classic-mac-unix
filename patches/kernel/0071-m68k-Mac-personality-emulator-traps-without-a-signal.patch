@@ -20,8 +20,12 @@ vcpu.emulop_entry, like a JSR the guest did not make.  The process's
 own code takes it from there.  Anything else on vector 4 (another
 opcode, outside the range, no entry point, a fault on the user
 accesses, the flag not set) goes to trap_c() as before.  The vector now
-enters through mactrap for every task; tasks without the personality
-pay its short prologue on illegal instructions.
+enters through mactrap for every task; user tasks without the
+personality pay its short prologue on illegal instructions.  An illegal
+instruction in kernel mode (BUG()) is sent from mactrap's first test
+straight to trap, the old handler (patch 0070), so the kernel's own
+path is unchanged.  Like the other stores, the push on the guest stack
+has exception table entries for itself and the next instruction.
 
 Requires the assembly fast path (patch 0070) and M68K_MACOS_F_FASTASM.
 
@@ -29,9 +33,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  arch/m68k/include/uapi/asm/macos.h |  9 +++++++-
  arch/m68k/kernel/asm-offsets.c     |  4 ++++
- arch/m68k/kernel/entry.S           | 34 ++++++++++++++++++++++++++++++
+ arch/m68k/kernel/entry.S           | 35 ++++++++++++++++++++++++++++++
  arch/m68k/kernel/vectors.c         |  3 +++
- 4 files changed, 49 insertions(+), 1 deletion(-)
+ 4 files changed, 50 insertions(+), 1 deletion(-)
 
 diff --git a/arch/m68k/include/uapi/asm/macos.h b/arch/m68k/include/uapi/asm/macos.h
 index 1527f81..2738330 100644
@@ -76,10 +80,10 @@ index 9ce8743..2fe3068 100644
  	DEFINE(MACOS_VCPU_VBR, offsetof(struct m68k_macos_vcpu, vbr));
  	DEFINE(MACOS_VCPU_N_IPL0, offsetof(struct m68k_macos_vcpu, n_ipl0));
 diff --git a/arch/m68k/kernel/entry.S b/arch/m68k/kernel/entry.S
-index 9c2e681..5c8d5e3 100644
+index 8f00511..32233dd 100644
 --- a/arch/m68k/kernel/entry.S
 +++ b/arch/m68k/kernel/entry.S
-@@ -164,6 +164,8 @@ ENTRY(mactrap)
+@@ -172,6 +172,8 @@ ENTRY(mactrap)
  	movew	%sp@(MF_FV),%d0
  	cmpiw	#VEC_LINE10*4,%d0	| format $0, Line-A
  	jeq	.Lmac_aline
@@ -88,8 +92,8 @@ index 9c2e681..5c8d5e3 100644
  	cmpiw	#VEC_PRIV*4,%d0		| format $0, privilege violation
  	jne	.Lmac_c_restore
  	btst	#MACOS_F_PRIV_BIT,%d1
-@@ -267,6 +269,35 @@ ENTRY(mactrap)
- 	movel	%a0,%usp		| commit; the virtual SR is unchanged
+@@ -275,6 +277,35 @@ ENTRY(mactrap)
+ .Lmf10n: movel	%a0,%usp		| commit; the virtual SR is unchanged
  	movel	%d0,%sp@(MF_PC)		| (S already set, no trace)
  	moveq	#MACOS_VCPU_N_ALINE,%d0
 +	jra	.Lmac_count
@@ -118,22 +122,23 @@ index 9c2e681..5c8d5e3 100644
 +	jne	.Lmac_c_restore
 +	movel	%usp,%a0
 +.Lmf17:	movesl	%d0,%a0@-		| the address of the $71xx opcode
-+	movel	%a0,%usp		| commit
++.Lmf17n: movel	%a0,%usp		| commit
 +	movel	%d4,%sp@(MF_PC)
 +	moveq	#MACOS_VCPU_N_EMULOP,%d0
  
  .Lmac_count:				| d0 = offset of the counter
  	btst	#MACOS_F_STATS_BIT,%d1
-@@ -306,6 +337,9 @@ ENTRY(mactrap)
- 	.long	.Lmf8,.Lmac_c_restore
- 	.long	.Lmf9,.Lmac_c_restore
- 	.long	.Lmf10,.Lmac_c_restore
+@@ -319,6 +350,10 @@ ENTRY(mactrap)
+ 	.long	.Lmf9,.Lmac_c_restore	| .Lmf9 is a store: its next
+ 	.long	.Lmf10,.Lmac_c_restore	| instruction is .Lmf10
+ 	.long	.Lmf10n,.Lmac_c_restore
 +	.long	.Lmf15,.Lmac_c_restore
 +	.long	.Lmf16,.Lmac_c_restore
 +	.long	.Lmf17,.Lmac_c_restore
++	.long	.Lmf17n,.Lmac_c_restore
  	.long	.Lmf11,.Lmac_ret	| counters: after the commit, skip them
  	.long	.Lmf12,.Lmac_ret
- 	.long	.Lmf13,.Lmac_ret
+ 	.long	.Lmf12n,.Lmac_ret
 diff --git a/arch/m68k/kernel/vectors.c b/arch/m68k/kernel/vectors.c
 index 000e7da..c5522dc 100644
 --- a/arch/m68k/kernel/vectors.c

@@ -12,9 +12,23 @@
  *  share). The sites are an explicit whitelist: ROM offset, the exact bytes
  *  expected there, and a window of whole instructions that was checked by
  *  hand in a disassembly (instruction boundaries) and is checked here
- *  against every branch in the ROM (no branch may land inside the window
- *  except at its start). A site whose bytes differ (another ROM, or a
- *  Basilisk patch on top) is skipped.
+ *  against every PC-relative branch in the ROM (no Bcc/BSR/DBcc or
+ *  JMP/JSR/LEA/PEA (d16,PC) may land inside the window except at its
+ *  start). A site whose bytes differ (another ROM, or a Basilisk patch on
+ *  top) is skipped.
+ *
+ *  What that scan cannot see: absolute addresses into the ROM (System
+ *  patches that call or jump back into it, the trap dispatch tables, jump
+ *  tables built at run time). PvsrAfterStartup(), at the end of startup
+ *  (the first Sony accRun, after the System and its extensions installed
+ *  their patches), scans low memory (both trap tables) and the System heap
+ *  for any 32-bit word that holds the address of a window's interior, and
+ *  puts the original ROM bytes back at such a window. An entry before that
+ *  point, or from code that computes the address, is not caught: the
+ *  words after the JMP are ILLEGAL ($4AFC), so an entry from 6 bytes on
+ *  stops with an illegal-instruction exception instead of running on;
+ *  an entry at +2 or +4 would run the JMP's address words. See
+ *  docs/performance-030.md, 3.3.
  *
  *  Semantics kept:
  *   - the virtual SR: same S/IPL bits as the real instruction would leave,
@@ -37,6 +51,7 @@
 
 #include "sysdeps.h"
 #include <stdint.h>
+#include <algorithm>
 #include <arpa/inet.h>
 #include <sys/mman.h>
 #include "cpu_emulation.h"
@@ -50,6 +65,8 @@ extern "C" char macbox_vcpu[];
 #define ROM_AREA_SIZE	0x100000	// ROM_MAX_SIZE in main_macbox.cpp
 
 static uint16 *pv_base;		// trampoline area (host = Mac address)
+struct pv_patched { uint32 start; uint8 len; uint16 bytes[6]; const char *what; };
+static pv_patched pv_done[16];	// patched windows, for PvsrAfterStartup()
 static uint32 pv_used;		// bytes
 static int pv_nsites;
 uint32 pvsr_area_mac, pvsr_area_size;	// for the SIGUSR2 sampler / profile
@@ -400,16 +417,83 @@ void PvsrInstall(void)
 		}
 		if (getenv("MACBOX_PVSR_DEBUG"))
 			printf("macbox: pvsr: site ROM+%x (%s) -> %08x\n", s.start, s.what, tramp);
-		// jmp tramp, then NOPs up to the window length
+		if (pv_nsites >= (int)(sizeof pv_done / sizeof pv_done[0])) {
+			skipped++;
+			printf("macbox: pvsr: site ROM+%x skipped: table full\n", s.start);
+			continue;
+		}
+		// jmp tramp, then ILLEGAL up to the window length: never reached
+		// on the normal path; a stray entry there traps instead of running
 		site[0] = htons(0x4ef9);
 		site[1] = htons(tramp >> 16);
 		site[2] = htons(tramp & 0xffff);
 		for (int k = 3; k < s.len / 2; k++)
-			site[k] = htons(0x4e71);
-		pv_nsites++;
+			site[k] = htons(0x4afc);
+		pv_patched &d = pv_done[pv_nsites++];
+		d.start = s.start;
+		d.len = s.len;
+		memcpy(d.bytes, s.bytes, sizeof d.bytes);
+		d.what = s.what;
 	}
 	free(rom_targets);
 	FlushCodeCache(pv_base, PV_AREA_SIZE);
 	printf("macbox: paravirtual SR patches: %d ROM sites (%d skipped), %u bytes of trampolines at %08x\n",
 	       pv_nsites, skipped, pv_used, at);
+}
+
+/*
+ *  After startup (PatchAfterStartup(), the first Sony accRun): look for
+ *  absolute pointers into a window's interior that the ROM branch scan
+ *  cannot see: low memory (the OS and Toolbox trap tables at $400 and
+ *  $E00) and the System heap, every even offset. Such a window gets its
+ *  original ROM bytes back. Runs on the Mac thread inside an EMUL_OP, so
+ *  no Mac code is between the window's JMP and its end (the interior is
+ *  never executed, and a trampoline returns to the window's end, which
+ *  does not change).
+ */
+void PvsrAfterStartup(void)
+{
+	static bool done;
+	if (done || !pv_nsites)
+		return;
+	done = true;
+	uint32 lo = ~0u, hi = 0;
+	for (int i = 0; i < pv_nsites; i++) {
+		lo = std::min(lo, ROMBaseMac + pv_done[i].start + 2);
+		hi = std::max(hi, ROMBaseMac + pv_done[i].start + pv_done[i].len);
+	}
+	uint32 end = ReadMacInt32(0x2a6);		// SysZone
+	if (end >= 0x2000 && end < RAMSize)
+		end = ReadMacInt32(end);		// its bkLim
+	if (end < 0x2000 || end > RAMSize)
+		end = 0x2000;				// low memory only
+	int restored = 0, hits = 0;
+	const uint16 *m = (const uint16 *)Mac2HostAddr(0);
+	const uint16 hw = htons(lo >> 16);
+	for (uint32 o = 0; o + 4 <= end; o += 2) {
+		if (m[o / 2] != hw && m[o / 2] != htons(hi >> 16))
+			continue;
+		uint32 v = (ntohs(m[o / 2]) << 16) | ntohs(m[o / 2 + 1]);
+		if (v < lo || v >= hi)
+			continue;
+		for (int i = 0; i < pv_nsites; i++) {
+			pv_patched &d = pv_done[i];
+			uint32 w = ROMBaseMac + d.start;
+			if (v <= w || v >= w + d.len)
+				continue;
+			hits++;
+			printf("macbox: pvsr: %08x holds %08x, inside window ROM+%x (%s)%s\n",
+			       o, v, d.start, d.what, d.len ? ": ROM bytes restored" : "");
+			if (d.len) {
+				uint16 *site = (uint16 *)(ROMBaseHost + d.start);
+				for (int k = 0; k < d.len / 2; k++)
+					site[k] = htons(d.bytes[k]);
+				FlushCodeCache(site, d.len);
+				d.len = 0;		// no longer patched
+				restored++;
+			}
+		}
+	}
+	printf("macbox: pvsr: after startup, %u KB of low memory and System heap scanned: "
+	       "%d pointer(s) into windows, %d window(s) restored\n", end / 1024, hits, restored);
 }
