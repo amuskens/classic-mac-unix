@@ -201,3 +201,37 @@ ttyS0/ttyS1; ttyS0 is the serial console during development).
   (`nubus-report` output from the real machines).
 - **24-bit ROMs:** the SE/30 and IIcx ROMs are not 32-bit clean; macbox uses
   the 32-bit-clean Quadra ROM whatever the host machine is.
+
+## 5. Ideas tabled (not scheduled)
+
+### A Linux-side Finder with the Toolbox look
+
+A file manager that runs as a Linux program but draws its windows with the
+real Mac Toolbox through the Remote Toolbox, with features the 1990s Finder
+lacks:
+
+- path bar and typed paths, tabs, column view, Back/Forward;
+- fast search over the whole disk, including Linux files;
+- Unix owner and permissions in Get Info, a "show Unix files" switch
+  (see [filesystem.md](filesystem.md)), "Open With…";
+- every volume in one place: the Linux file system, HFS disks (through the
+  Linux HFS driver), network shares, and each Mac's shared folder.
+
+How it fits:
+
+- **It needs Remote Toolbox phase 2:** Linux programs owning Mac windows, lists and
+  events. Phase 1 (dialogs, clipboard) is on main; phase 2 is a design only
+  ([remote-toolbox.md](remote-toolbox.md)).
+- **It could be the Finder Mac's startup application** instead of the real
+  Finder (the boot blocks name the startup application), so the main Mac
+  becomes a light shell for this Finder.
+- **It ties into one app per Mac:** opening a document from it starts the
+  right app Mac, which is the "open document" routing that section 3 needs
+  anyway.
+- **Real Finder still needed sometimes:** installers, desk accessories and
+  Finder-specific Apple events still want the real Finder; keep it available.
+- **Costs:** each window update is a round trip between Linux and the Mac,
+  which matters on a 68030; a list view must be built so that redraws stay
+  inside the Mac and only the data crosses the channel. The alternative is
+  drawing it with the native desktop toolkit ([desktop.md](desktop.md)),
+  which is faster but is a System 7 look-alike rather than the real Toolbox.
