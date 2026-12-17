@@ -70,7 +70,6 @@ void gfx_line(Surface *s, int x0, int y0, int x1, int y1, uint8_t c);
 void gfx_circle(Surface *s, int cx, int cy, int r, uint8_t c);
 void gfx_disc(Surface *s, int cx, int cy, int r, uint8_t c);
 /* XOR a dotted (50% gray) outline: drawing it twice restores the pixels. */
-void gfx_xor_outline(Surface *s, Rect r);
 void gfx_invert(Surface *s, Rect r);	/* swap white/black-ish: index ^ 0xff */
 
 /* Text in Desk Sans. y is the baseline. Returns the x after the text. */

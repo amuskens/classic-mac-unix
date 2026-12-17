@@ -10,7 +10,7 @@ buffer. It has three jobs:
    and loginwindow do.
 
 Today the default boot still runs one Mac full screen (`macbox` on the kernel
-command line, S50macbox). The desktop starts only with `desktop` on the
+command line, the console login). The desktop starts only with `desktop` on the
 command line. With `desktop macbox` the Mac runs in a window of the desktop.
 
 Code: `desktop/` (C, one static m68k binary), `macbox/basilisk/video_desk.cpp`
@@ -293,37 +293,54 @@ Quadra 610 (about 3x faster) a Mac window is usable as it is.
 
 ## 8. Sessions and the account model
 
-The desktop is per user, like a Mac OS X login session:
+The desktop is per user, like a Mac OS X login session. Round 3 (accounts
+merged, docs/accounts.md) does this much:
 
-* A privileged session starter (the future login window; for now
-  `S49desktop`, as root) opens `/dev/fb0` and the input devices, then starts
-  `desk` as the user, handing it those descriptors. The user never gets the
-  devices themselves: switching users (or VTs) revokes them. Today `desk` runs
-  as root and opens them itself.
-* The socket lives in a per-user directory with mode 0700
-  (`/run/desk/socket` now; `/run/user/UID/desk` with accounts). The server
-  checks `SO_PEERCRED` and accepts only its own user (and root).
-* Each client is an ordinary process of that user with its own memory; it
-  sees only its own window buffers. A Mac is one more client: macbox runs as
-  the user (after mapping page 0, see `docs/macbox-design.md`), in its
-  sandbox, and its window buffer is the only thing it shares with the desktop.
-* Programs started from the menu (`spawn()`) inherit the session's
-  environment and socket. Logging out sends every window `CLOSE`, then ends
-  the session's processes.
+* `desk` still runs as root and opens `/dev/fb0` and the input devices
+  itself. `S49desktop` starts it with `-u USER`, the user `/etc/autologin`
+  names (no user, or root: the desktop does not start).
+* The socket is `/run/desk/socket`, 0600 and owned by USER, in root's
+  `/run/desk` (0755). The server checks `SO_PEERCRED` and accepts USER, its
+  own uid and root.
+* Every program the desktop starts (the session file, the menus) runs as
+  USER: `spawn()` sets USER's groups (from `/etc/group`), gid and uid, HOME,
+  USER, LOGNAME and PATH, changes to the home folder and points stdin,
+  stdout and stderr at `/dev/null`.
+* A Mac is one more client and runs as USER too: at boot the console login
+  runs `doas macbox-start` as before, and with `desktop` on the command line
+  macbox-start exports `MACBOX_DESKTOP` (only if the socket exists;
+  otherwise the Mac gets the whole screen). macbox connects while it is
+  still root and keeps the connection after it becomes USER. Mac OS from the
+  menu (`desk-macos`, run as USER) is `doas -n macbox-start`: macbox-start
+  accepts the desktop's user (the owner of `/run/desk/socket`) without a
+  console login, and does the same disk preparation and RAM limit as at
+  boot.
+* The log is `/run/desk/desk.log` (tmpfs). `/etc/init.d/shutdown` stops the
+  clients and `desk` after macbox and before it remounts `/` read-only, so a
+  disk root stays clean also after Shut Down from the desktop's menu.
+* If `desk` crashes it puts the console back into text mode (handler for
+  SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT), and S49desktop runs `desk -R`
+  after it exits in any case.
+
+Still to do: a privileged session starter (the future login window) that
+opens the devices and starts `desk` itself as the user, handing it the
+descriptors, so that no part of the desktop runs as root; the user never
+gets the devices themselves, and switching users (or VTs) revokes them.
+Logging out would send every window `CLOSE`, then end the session's
+processes. Shut Down and Restart in the desktop's menu run as root today
+(`desk` execs `poweroff`), which is what Mac OS X's console user may do too.
 
 ## 9. Boot
 
 | kernel command line | result |
 |---|---|
 | (nothing) | Linux console and serial shell, as before |
-| `macbox` | the Mac full screen (S50macbox), as before |
+| `macbox` | the Mac full screen (console login, `macbox-start`), as before |
 | `desktop` | the desktop (S49desktop) with the clock and Read Me; Mac OS from the menu (`desk-macos`) |
-| `desktop macbox` | the desktop, and S50macbox runs the Mac in a window (its disk preparation unchanged) |
+| `desktop macbox` | the desktop, and the console login's `macbox-start` runs the Mac in a window (the same disk preparation) |
 
-The only change to S50macbox is one marked line that exports
-`MACBOX_DESKTOP` when `desktop` is on the command line. S49desktop waits up to
-10 s for the desktop's socket; macbox also retries for 20 s.
-`/etc/desk/session` lists the programs the desktop starts.
+S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
+20 s. `/etc/desk/session` lists the programs the desktop starts.
 
 ## 10. What the prototype does
 
@@ -357,7 +374,8 @@ and there is no Apple logo.
   use their own keyboard layout).
 * **Clipboard** between clients and Macs (Edit menu is disabled).
 * **Window resizing** (no grow box), zoom box, collapse; scroll bars.
-* **Per-user sessions**: desk runs as root; no privilege drop or fd hand-off yet.
+* **Per-user sessions**: the programs run as the session's user, but desk
+  itself still runs as root; no fd hand-off yet (section 8).
 * **Mac palette in the hardware CLUT** while the Mac is in front (section 5).
 * **Damage from the PMMU's dirty bits** instead of polling (section 5).
 * **1-bit fallback** untested on hardware or Snow.

@@ -2,7 +2,13 @@
  * server.c - the desktop server: frame buffer, evdev input, the client
  * socket, session programs, and the server's own windows (About, notes).
  *
- *   desk [-v] [-s SESSIONFILE] [-S SOCKET] [-f /dev/fb0]
+ *   desk [-v] [-u USER] [-s SESSIONFILE] [-S SOCKET] [-f /dev/fb0]
+ *   desk -R          put the console back into text mode (after a crash)
+ *
+ * The server runs as root (it owns the frame buffer and the input devices).
+ * With -u, USER is the session's user (docs/accounts.md): the socket belongs
+ * to USER, USER's programs may connect, and the programs the desktop starts
+ * (session file, menus) run as USER, not as root.
  *
  * See docs/desktop.md.
  */
@@ -28,6 +34,8 @@
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <grp.h>
+#include <sys/types.h>
 
 #include "wm.h"
 
@@ -62,6 +70,10 @@ static Win *about_win;
 static uint32_t about_next;
 static int mods;
 static uint8_t lum[256];
+/* -u USER: the session's user (0 = none: clients run as the server does) */
+static uid_t sess_uid;
+static gid_t sess_gid;
+static char sess_name[33], sess_home[256];
 
 static void logf_(const char *fmt, ...)
 {
@@ -355,7 +367,7 @@ static void accept_client(void)
 	struct ucred cr;
 	socklen_t len = sizeof cr;
 	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) < 0 ||
-	    (cr.uid != 0 && cr.uid != getuid())) {
+	    (cr.uid != 0 && cr.uid != getuid() && !(sess_uid && cr.uid == sess_uid))) {
 		LOG("refused a client (uid %d)", (int)cr.uid);
 		close(fd);
 		return;
@@ -369,6 +381,10 @@ static void accept_client(void)
 		return;
 	}
 	Client *c = calloc(1, sizeof *c);
+	if (!c) {
+		close(fd);
+		return;
+	}
 	c->fd = fd;
 	c->pid = cr.pid;
 	c->uid = cr.uid;
@@ -518,18 +534,98 @@ static int listen_init(void)
 	char *slash = strrchr(dir, '/');
 	if (slash && slash != dir) {
 		*slash = 0;
-		mkdir(dir, 0700);	/* only the session's user (and root) get in */
+		/* root's directory; only the socket in it belongs to the session's
+		 * user (connecting needs write permission on the socket) */
+		mkdir(dir, 0755);
+		struct stat st;
+		if (lstat(dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+			LOG("socket directory %s is not ours", dir);
+			return -1;
+		}
+		chmod(dir, sess_uid ? 0755 : 0700);
 	}
 	snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
 	unlink(sock_path);
 	listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (listen_fd < 0 || bind(listen_fd, (struct sockaddr *)&sa, sizeof sa) < 0 ||
-	    listen(listen_fd, 8) < 0) {
+	mode_t old = umask(077);
+	int r = listen_fd < 0 ? -1 : bind(listen_fd, (struct sockaddr *)&sa, sizeof sa);
+	umask(old);
+	if (r < 0 || listen(listen_fd, 8) < 0) {
 		LOG("socket %s: %s", sock_path, strerror(errno));
 		return -1;
 	}
 	chmod(sock_path, 0600);
+	if (sess_uid && lchown(sock_path, sess_uid, sess_gid) < 0) {
+		LOG("socket %s: chown: %s", sock_path, strerror(errno));
+		return -1;
+	}
 	return 0;
+}
+
+/* /etc/passwd lookup without NSS (a static glibc binary cannot load it) */
+static int lookup_user(const char *name)
+{
+	FILE *f = fopen("/etc/passwd", "r");
+	char line[512];
+	int found = 0;
+	if (!f)
+		return 0;
+	while (!found && fgets(line, sizeof line, f)) {
+		char *fld[7], *p = line, *end;
+		int n;
+		line[strcspn(line, "\n")] = 0;
+		for (n = 0; n < 7 && p; n++) {
+			fld[n] = p;
+			p = strchr(p, ':');
+			if (p) *p++ = 0;
+		}
+		if (n != 7 || strcmp(fld[0], name))
+			continue;
+		unsigned long uid = strtoul(fld[2], &end, 10);
+		if (!*fld[2] || *end) break;
+		unsigned long gid = strtoul(fld[3], &end, 10);
+		if (!*fld[3] || *end) break;
+		sess_uid = uid;
+		sess_gid = gid;
+		snprintf(sess_name, sizeof sess_name, "%s", fld[0]);
+		snprintf(sess_home, sizeof sess_home, "%s", fld[5]);
+		found = 1;
+	}
+	fclose(f);
+	return found;
+}
+
+/* The session user's groups from /etc/group (no NSS in a static binary) */
+static int user_groups(gid_t *g, int max)
+{
+	int n = 0;
+	g[n++] = sess_gid;
+	FILE *f = fopen("/etc/group", "r");
+	char line[512];
+	if (!f)
+		return n;
+	while (n < max && fgets(line, sizeof line, f)) {
+		char *fld[4], *p = line, *end;
+		int k;
+		line[strcspn(line, "\n")] = 0;
+		for (k = 0; k < 4 && p; k++) {
+			fld[k] = p;
+			p = strchr(p, ':');
+			if (p) *p++ = 0;
+		}
+		if (k != 4)
+			continue;
+		unsigned long gid = strtoul(fld[2], &end, 10);
+		if (!*fld[2] || *end || gid == sess_gid)
+			continue;
+		for (char *m = strtok(fld[3], ","); m; m = strtok(NULL, ","))
+			if (!strcmp(m, sess_name)) {
+				g[n++] = gid;
+				break;
+			}
+	}
+	fclose(f);
+	return n;
 }
 
 /* -------------------------------------------------------- session, menus */
@@ -543,6 +639,31 @@ static pid_t spawn(const char *cmd)
 		sigset_t none;
 		sigemptyset(&none);
 		sigprocmask(SIG_SETMASK, &none, NULL);
+		/* No log or console file for the programs: an inherited fd on
+		 * the root filesystem would keep a disk root from being remounted
+		 * read-only at shutdown */
+		int nul = open("/dev/null", O_RDWR);
+		if (nul >= 0) {
+			dup2(nul, 0);
+			dup2(nul, 1);
+			dup2(nul, 2);
+			if (nul > 2)
+				close(nul);
+		}
+		if (sess_uid) {
+			/* the session's user, for good (docs/accounts.md) */
+			gid_t groups[16];
+			int ng = user_groups(groups, 16);
+			if (setgroups(ng, groups) < 0 || setresgid(sess_gid, sess_gid, sess_gid) < 0 ||
+			    setresuid(sess_uid, sess_uid, sess_uid) < 0 || getuid() != sess_uid)
+				_exit(126);
+			setenv("HOME", sess_home, 1);
+			setenv("USER", sess_name, 1);
+			setenv("LOGNAME", sess_name, 1);
+			setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
+			if (chdir(sess_home) < 0 && chdir("/") < 0)
+				_exit(126);
+		}
 		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
 		_exit(127);
 	}
@@ -779,6 +900,16 @@ static void dump_stats(void)
 
 /* ---------------------------------------------------------------- main */
 
+/* A crash must not leave the console in graphics mode with a frozen
+ * picture (keys would then go to tty1 unseen) */
+static void on_fatal(int sig)
+{
+	if (tty_fd >= 0)
+		ioctl(tty_fd, KDSETMODE, KD_TEXT);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
 static void on_signal(int sig)
 {
 	if (sig == SIGUSR1) dump_flag = 1;
@@ -790,14 +921,23 @@ int desk_server_main(int argc, char **argv)
 {
 	const char *fbdev = "/dev/fb0", *session = NULL;
 	int opt;
-	while ((opt = getopt(argc, argv, "vs:S:f:")) != -1)
+	while ((opt = getopt(argc, argv, "vRu:s:S:f:")) != -1)
 		switch (opt) {
+		case 'R':
+			console_graphics(0);
+			return 0;
+		case 'u':
+			if (!lookup_user(optarg) || sess_uid == 0) {
+				fprintf(stderr, "desk: -u %s: no such user (or root)\n", optarg);
+				return 2;
+			}
+			break;
 		case 'v': verbose = 1; break;
 		case 's': session = optarg; break;
 		case 'S': sock_path = optarg; break;
 		case 'f': fbdev = optarg; break;
 		default:
-			fprintf(stderr, "usage: desk [-v] [-s session] [-S socket] [-f fbdev]\n");
+			fprintf(stderr, "usage: desk [-v] [-u user] [-s session] [-S socket] [-f fbdev] | desk -R\n");
 			return 2;
 		}
 	setvbuf(stderr, NULL, _IOLBF, 0);
@@ -816,6 +956,13 @@ int desk_server_main(int argc, char **argv)
 	sigaction(SIGCHLD, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 	console_graphics(1);
+	struct sigaction fa = { 0 };
+	fa.sa_handler = on_fatal;
+	sigaction(SIGSEGV, &fa, NULL);
+	sigaction(SIGBUS, &fa, NULL);
+	sigaction(SIGILL, &fa, NULL);
+	sigaction(SIGFPE, &fa, NULL);
+	sigaction(SIGABRT, &fa, NULL);
 	set_palette();
 	input_init();
 	wm_init(&screen);

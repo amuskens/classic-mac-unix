@@ -19,6 +19,7 @@
 
 #include <signal.h>
 #include <poll.h>
+#include <unistd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -142,6 +143,13 @@ static void *desk_input_func(void *arg)
 		int n = desk_recv(&ev, sizeof ev, NULL);
 		if (n <= 0) {
 			printf("macbox: the desktop went away; the Mac keeps running without a screen\n");
+			// keep the tick thread's watchdog fed (the Ticks stall
+			// protection) until macbox is stopped
+			while (!desk_cancel) {
+				if (macbox_tick_watchdog)
+					macbox_tick_watchdog();
+				usleep(100000);
+			}
 			break;
 		}
 		if (n < (int)sizeof ev || ev.h.type != DESK_EVENT)

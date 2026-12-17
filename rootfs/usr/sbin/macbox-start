@@ -8,9 +8,15 @@ grep -qw macbox /proc/cmdline || exit 0
 [ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }
 [ "$(id -u)" = 0 ] || { echo "macbox-start: run it with doas" >&2; exit 1; }
 user=${1:-$DOAS_USER}
-# Without USER: only for whoever logged in on the console, from there
+# Without USER: only for whoever logged in on the console, from there, or
+# for the native desktop's session user (desk, running as root, makes
+# /run/desk/socket theirs; nobody else can create files in /run/desk)
+desk_user=
+grep -qw desktop /proc/cmdline && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
+    [ "$(stat -c %U /run/desk)" = root ] && desk_user=$(stat -c %U /run/desk/socket)
 [ -n "$1" ] || { [ "$(tty)" = /dev/tty1 ] && [ "$(stat -c %U /dev/tty1)" = "$user" ]; } ||
-    { echo "macbox-start: only from a login on the console (tty1)" >&2; exit 1; }
+    { [ -n "$desk_user" ] && [ "$desk_user" = "$user" ]; } ||
+    { echo "macbox-start: only from a login on the console (tty1) or the desktop" >&2; exit 1; }
 home=$(awk -F: -v u="$user" '$1 == u && $3 != 0 { print $6 }' /etc/passwd)
 [ -n "$home" ] || { echo "macbox-start: no user '$user' (not root)" >&2; exit 1; }
 pidof macbox > /dev/null && { echo "macbox-start: a Mac is running" >&2; exit 1; }
@@ -50,6 +56,15 @@ if [ -b "$DISK" ] && [ -x /usr/bin/hfsclean ] && ! grep -qw shutdownwarn /proc/c
     if [ $was_dirty = 10 ]; then
         /usr/bin/hfsclean -d "$DISK" > /dev/null
         echo "macbox: $DISK was not unmounted cleanly; Mac OS will check it"
+    fi
+fi
+# "desktop": the Mac runs in a window of the native desktop (S49desktop,
+# docs/desktop.md), if the desktop is running; otherwise full screen.
+if grep -qw desktop /proc/cmdline; then
+    if [ -S /run/desk/socket ]; then
+        export MACBOX_DESKTOP=/run/desk/socket
+    else
+        echo "macbox: the desktop is not running; the Mac gets the whole screen"
     fi
 fi
 # "nomacpers" on the kernel command line forces the old SIGILL trap path

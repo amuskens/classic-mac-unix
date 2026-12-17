@@ -3,7 +3,7 @@
 # SIGTERM/SIGKILL to everything and before "umount -a -r". macbox keeps
 # /var/log/macbox.log open for writing, which made the read-only remount of
 # a root on disk fail (EBUSY), so the ext2 root was never left clean.
-# Stop macbox first, sync, then remount / read-only.
+# Stop macbox first, then the desktop, sync, then remount / read-only.
 pid=$(pidof macbox) && {
     echo "shutdown: stopping macbox"
     kill -TERM $pid 2>/dev/null
@@ -11,6 +11,16 @@ pid=$(pidof macbox) && {
     while [ -d /proc/$pid ] && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
     kill -KILL $pid 2>/dev/null && usleep 200000
 }
+# The native desktop (docs/desktop.md): its programs, then the server
+# (which puts the console back into text mode on SIGTERM)
+for p in deskbench deskclock desktext desk; do
+    pids=$(pidof $p) || continue
+    echo "shutdown: stopping $p"
+    kill -TERM $pids 2>/dev/null
+    i=0
+    while [ $i -lt 30 ] && pidof $p > /dev/null; do usleep 100000; i=$((i + 1)); done
+    pids=$(pidof $p) && kill -KILL $pids 2>/dev/null
+done
 sync
 if awk '$2 == "/" && $1 ~ /^\/dev\// && $4 ~ /^rw/ { f = 1 } END { exit !f }' /proc/mounts; then
     if mount -o remount,ro /; then

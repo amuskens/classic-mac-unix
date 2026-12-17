@@ -236,28 +236,6 @@ void gfx_disc(Surface *s, int cx, int cy, int r, uint8_t c)
 	}
 }
 
-static void xor_dotted_h(Surface *s, int x0, int x1, int y)
-{
-	for (int x = x0; x < x1; x++)
-		if (((x + y) & 1) == 0 && rect_contains(s->clip, x, y))
-			s->pix[y * s->stride + x] ^= 0xff;
-}
-
-static void xor_dotted_v(Surface *s, int x, int y0, int y1)
-{
-	for (int y = y0; y < y1; y++)
-		if (((x + y) & 1) == 0 && rect_contains(s->clip, x, y))
-			s->pix[y * s->stride + x] ^= 0xff;
-}
-
-void gfx_xor_outline(Surface *s, Rect r)
-{
-	xor_dotted_h(s, r.x0, r.x1, r.y0);
-	xor_dotted_h(s, r.x0, r.x1, r.y1 - 1);
-	xor_dotted_v(s, r.x0, r.y0 + 1, r.y1 - 1);
-	xor_dotted_v(s, r.x1 - 1, r.y0 + 1, r.y1 - 1);
-}
-
 void gfx_invert(Surface *s, Rect r)
 {
 	r = rect_isect(r, s->clip);
