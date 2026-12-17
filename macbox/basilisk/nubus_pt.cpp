@@ -25,6 +25,10 @@
  *     handlers the card's driver installed with SIntInstall). After a
  *     handler has serviced it, the slot is unmasked in the kernel again.
  *
+ *  Only the F1ACAD13 (Quadra) ROM is supported: with any other ROM, or if
+ *  its GetDevBase code is not the expected one, passthrough is refused.
+ *  MACBOX_NUBUS_DEBUG=1 logs the Mac's GDevice list when it changes.
+ *
  *  Not done (docs/nubus-passthrough.md): bus errors from the card are not
  *  forwarded to Mac OS (macbox reports and exits), super slot space, DMA.
  */
@@ -55,80 +59,120 @@ static uint32 pt_base;
 static pthread_t pt_thread;
 static volatile bool pt_pending;		// slot interrupt waiting for the Mac
 static volatile uint32 pt_kernel_irqs;	// as counted by the kernel
-static volatile uint32 pt_serviced, pt_unserviced_tries, pt_no_queue;
+static volatile uint32 pt_serviced, pt_unserviced_tries, pt_no_queue, pt_unmask_failures;
+static volatile uint32 pt_unclaimed_ms;	// when an interrupt first went unclaimed (0: none)
+static volatile uint32 pt_last_retry_ms;
+static const uint32 PT_RETRY_MS = 100;		// unmask an unclaimed slot at most this often
+
+static uint32 now_ms(void) { return (uint32)(GetTicks_usec() / 1000) | 1; }
 
 bool NubusPassthroughActive(void) { return pt_fd >= 0; }
 
+// Async-signal-safe (it runs from the interrupt path too): no stdio
 static void pt_unmask(void)
 {
 	uint32 one = 1;
 	if (write(pt_fd, &one, sizeof one) != sizeof one)
-		fprintf(stderr, "macbox: nubus: unmask failed: %s\n", strerror(errno));
+		pt_unmask_failures++;
 }
 
 /*
- *  Print the Mac's GDevice list (DeviceList, $8A8) when it changes: shows
- *  whether Mac OS opened the card's video driver and where it draws.
+ *  Debug only (MACBOX_NUBUS_DEBUG=1): print the Mac's GDevice list
+ *  (DeviceList, $8A8) when it changes, to see whether Mac OS opened the
+ *  card's video driver and where it draws. It runs in the helper thread
+ *  while the Mac changes these structures, so every pointer is checked to
+ *  lie inside Mac RAM (mapped at host address 0..RAMSize) before it is
+ *  read: a stale or wild pointer gives a wrong line, never a fault.
  */
-static uint32 gdev_signature(void)
+static bool pt_debug;
+
+static bool mac_rd32(uint32 a, uint32 &v)
 {
-	uint32 sig = 0, h = ReadMacInt32(0x8a8);
-	for (int n = 0; h && n < 8; n++) {
-		uint32 gd = ReadMacInt32(h);
-		if (!gd || gd >= RAMSize) break;
-		uint32 pm = ReadMacInt32(gd + 22);
-		uint32 base = (pm && pm < RAMSize && ReadMacInt32(pm) < RAMSize) ? ReadMacInt32(ReadMacInt32(pm)) : 0;
-		sig = sig * 31 + (uint16)ReadMacInt16(gd) + base + ReadMacInt16(gd + 20);
-		h = ReadMacInt32(gd + 30);
-	}
-	return sig;
+	if (a >= RAMSize || RAMSize - a < 4) return false;
+	v = ReadMacInt32(a);
+	return true;
 }
 
-static void gdev_report(void)
+static bool mac_rd16(uint32 a, uint16 &v)
 {
-	uint32 h = ReadMacInt32(0x8a8);
-	fprintf(stderr, "macbox: nubus: GDevice list (MainDevice %08x):\n", (unsigned)ReadMacInt32(0x8a4));
-	for (int n = 0; h && n < 8; n++) {
-		uint32 gd = ReadMacInt32(h);
-		if (!gd || gd >= RAMSize) break;
-		int16 ref = ReadMacInt16(gd);
-		uint16 flags = ReadMacInt16(gd + 20);
-		uint32 pm = ReadMacInt32(gd + 22), base = 0, depth = 0;
-		if (pm && pm < RAMSize && ReadMacInt32(pm) && ReadMacInt32(pm) < RAMSize) {
-			uint32 p = ReadMacInt32(pm);
-			base = ReadMacInt32(p);
-			depth = ReadMacInt16(p + 32);	// pixelSize
-		}
-		int16 t = ReadMacInt16(gd + 34), l = ReadMacInt16(gd + 36), b = ReadMacInt16(gd + 38), r = ReadMacInt16(gd + 40);
-		// The driver's DCE (unit table, $11C) tells which slot it serves
-		int slot = -1;
-		uint32 utable = ReadMacInt32(0x11c);
-		int unit = ~ref;
-		if (ref < 0 && utable && unit < (int)ReadMacInt16(0x1d2)) {
-			uint32 dceh = ReadMacInt32(utable + 4 * unit);
-			if (dceh && ReadMacInt32(dceh))
-				slot = ReadMacInt8(ReadMacInt32(dceh) + 0x28);
-		}
+	if (a >= RAMSize || RAMSize - a < 2) return false;
+	v = ReadMacInt16(a);
+	return true;
+}
+
+struct gdev_info {
+	uint32 gd, base, depth;
+	int16 ref, t, l, b, r;
+	uint16 flags;
+	int slot;
+};
+
+// Reads GDevice n of the list; false at the end or on a bad pointer
+static bool gdev_read(uint32 &h, gdev_info &g)
+{
+	uint32 pm, p, utable, dceh, dce;
+	uint16 v, nunits;
+	memset(&g, 0, sizeof g);
+	g.slot = -1;
+	if (!h || !mac_rd32(h, g.gd) || !g.gd || g.gd >= RAMSize) return false;
+	if (!mac_rd16(g.gd, v)) return false;
+	g.ref = (int16)v;
+	if (!mac_rd16(g.gd + 20, g.flags)) return false;
+	if (mac_rd32(g.gd + 22, pm) && pm && mac_rd32(pm, p) && p && mac_rd32(p, g.base) && mac_rd16(p + 32, v))
+		g.depth = v;	// pixelSize
+	if (!mac_rd16(g.gd + 34, v)) return false; g.t = v;
+	if (!mac_rd16(g.gd + 36, v)) return false; g.l = v;
+	if (!mac_rd16(g.gd + 38, v)) return false; g.b = v;
+	if (!mac_rd16(g.gd + 40, v)) return false; g.r = v;
+	// The driver's DCE (unit table, $11C; UnitNtryCnt $1D2) tells the slot
+	int unit = ~g.ref;
+	if (g.ref < 0 && mac_rd32(0x11c, utable) && mac_rd16(0x1d2, nunits) && unit < (int)nunits &&
+	    mac_rd32(utable + 4 * unit, dceh) && dceh && mac_rd32(dceh, dce) && dce && dce + 0x28 < RAMSize)
+		g.slot = ReadMacInt8(dce + 0x28);
+	if (!mac_rd32(g.gd + 30, h)) h = 0;	// gdNextGD
+	return true;
+}
+
+static void gdev_debug(void)
+{
+	static uint32 last_sig;
+	uint32 h, sig = 0, main_dev = 0;
+	gdev_info g;
+	if (!mac_rd32(0x8a8, h)) return;
+	for (int n = 0; n < 8 && gdev_read(h, g); n++)
+		sig = sig * 31 + (uint16)g.ref + g.base + (uint16)(g.l * 7 + g.t);	// not gdFlags: it toggles
+	if (sig == last_sig) return;
+	last_sig = sig;
+	mac_rd32(0x8a4, main_dev);
+	fprintf(stderr, "macbox: nubus: GDevice list (MainDevice %08x):\n", (unsigned)main_dev);
+	if (!mac_rd32(0x8a8, h)) return;
+	for (int n = 0; n < 8 && gdev_read(h, g); n++)
 		fprintf(stderr, "  GDevice %08x: refNum %d slot %d flags %04x rect (%d,%d)-(%d,%d) base %08x depth %u%s%s\n",
-		        (unsigned)gd, ref, slot, flags, l, t, r, b, (unsigned)base, (unsigned)depth,
-		        (flags & 0x0800) ? " [main]" : "", (base >> 24) == (pt_base >> 24) ? " <- passed-through card" : "");
-		h = ReadMacInt32(gd + 30);
-	}
+		        (unsigned)g.gd, g.ref, g.slot, g.flags, g.l, g.t, g.r, g.b, (unsigned)g.base, (unsigned)g.depth,
+		        (g.flags & 0x0800) ? " [main]" : "", (g.base >> 24) == (pt_base >> 24) ? " <- passed-through card" : "");
 }
 
 /*
  *  Helper thread: wait for the card's interrupt and raise a macbox interrupt.
- *  Also logs the GDevice list when it changes (every 2 s at most).
+ *  It also does the logging the interrupt path cannot do (that runs in a
+ *  signal handler): an interrupt not serviced for 2 s (Mac OS has
+ *  interrupts off, or the card's driver is not open yet) is reported once,
+ *  and again when it is serviced. Meanwhile the slot is masked in the
+ *  kernel at least between retries; other NuBus slots are not affected
+ *  (patch 0051).
  */
+static const uint32 PT_UNCLAIMED_MS = 2000;
+
 static void *pt_thread_func(void *arg)
 {
 	sigset_t set;
 	sigfillset(&set);
 	pthread_sigmask(SIG_BLOCK, &set, NULL);	// signals belong to the Mac thread
-	uint32 last_sig = 0;
+	uint32 pending_since = 0, warned_since = 0, last_serviced = 0;
+	bool unmask_warned = false;
 	for (;;) {
 		struct pollfd p = { pt_fd, POLLIN, 0 };
-		int n = poll(&p, 1, 2000);
+		int n = poll(&p, 1, 1000);
 		if (n > 0 && (p.revents & POLLIN)) {
 			uint32 count;
 			if (read(pt_fd, &count, sizeof count) == sizeof count) {
@@ -141,11 +185,40 @@ static void *pt_thread_func(void *arg)
 			fprintf(stderr, "macbox: nubus: poll: %s\n", strerror(errno));
 			return NULL;
 		}
-		uint32 sig = gdev_signature();
-		if (sig != last_sig) {
-			last_sig = sig;
-			gdev_report();
+		// Not serviced for PT_UNCLAIMED_MS: pending all along (Mac OS has
+		// interrupts off), or retried without any handler claiming it
+		uint32 now = now_ms(), unclaimed = pt_unclaimed_ms;
+		// A retry unmasked the slot and the card stayed quiet: settled
+		if (unclaimed && !pt_pending && now - pt_last_retry_ms > 1000) {
+			pt_unclaimed_ms = 0;
+			unclaimed = 0;
 		}
+		// pending and nothing serviced since: the Mac has not run the queue
+		uint32 serv = pt_serviced;
+		if (pt_pending && serv == last_serviced) {
+			if (!pending_since)
+				pending_since = now;
+		} else {
+			pending_since = 0;
+			last_serviced = serv;
+		}
+		uint32 since = unclaimed ? unclaimed : pending_since;
+		if (since && !warned_since && now - since > PT_UNCLAIMED_MS) {
+			warned_since = since;
+			fprintf(stderr, "macbox: nubus: slot %X interrupt not serviced for %u s (Mac OS interrupts off, or no "
+			        "slot interrupt handler claims it: the card's driver is not open?); still trying\n",
+			        pt_slot, (unsigned)(PT_UNCLAIMED_MS / 1000));
+		} else if (!since && warned_since) {
+			fprintf(stderr, "macbox: nubus: slot %X interrupt no longer pending after %.1f s\n",
+			        pt_slot, (now - warned_since) / 1e3);
+			warned_since = 0;
+		}
+		if (pt_unmask_failures && !unmask_warned) {
+			unmask_warned = true;
+			fprintf(stderr, "macbox: nubus: unmasking slot %X failed\n", pt_slot);
+		}
+		if (pt_debug)
+			gdev_debug();
 	}
 	return NULL;
 }
@@ -164,68 +237,90 @@ void NubusPassthroughInterrupt(void)
 	if (!pt_pending)
 		return;
 	uint32 qdt = ReadMacInt32(0xd04);
-	if (!qdt || qdt >= RAMSize) {
-		pt_no_queue++;
-		return;			// Slot Manager not up yet: retried next interrupt
-	}
 	bool serviced = false;
-	uint32 elem = ReadMacInt32(qdt + 0x40 + 4 * pt_slot);
-	for (int n = 0; elem && elem < RAMSize && n < 16; n++) {
-		M68kRegisters r;
-		memset(&r, 0, sizeof r);
-		r.a[1] = ReadMacInt32(elem + 12);	// sqParm
-		Execute68k(ReadMacInt32(elem + 8), &r);	// sqAddr
-		if (r.d[0] & 0xffff) {
-			serviced = true;
-			break;
+	if (qdt && qdt < RAMSize) {
+		uint32 elem = ReadMacInt32(qdt + 0x40 + 4 * pt_slot);
+		for (int n = 0; elem && elem < RAMSize && n < 16; n++) {
+			M68kRegisters r;
+			memset(&r, 0, sizeof r);
+			r.a[1] = ReadMacInt32(elem + 12);	// sqParm
+			Execute68k(ReadMacInt32(elem + 8), &r);	// sqAddr
+			if (r.d[0] & 0xffff) {
+				serviced = true;
+				break;
+			}
+			elem = ReadMacInt32(elem);
 		}
-		elem = ReadMacInt32(elem);
+		if (!serviced)
+			pt_unserviced_tries++;
+	} else {
+		pt_no_queue++;		// Slot Manager not up yet
 	}
 	if (serviced) {
 		pt_pending = false;
 		pt_serviced++;
+		pt_unclaimed_ms = 0;
 		pt_unmask();
-	} else {
-		// No handler yet (driver not open) or none claimed it: the slot
-		// stays masked in the kernel, and this is retried at the next
-		// interrupt (at least 60 per second).
-		pt_unserviced_tries++;
+		return;
+	}
+	// No handler yet (driver not open) or none claimed it. The card may
+	// have stopped asserting meanwhile (a driver typically quiets the card
+	// when it opens), and then no new interrupt would ever come: unmask,
+	// at most every PT_RETRY_MS. If the card still asserts, the kernel
+	// hands the interrupt straight back and this runs again.
+	{
+		uint32 now = now_ms();
+		if (!pt_unclaimed_ms)
+			pt_unclaimed_ms = now;
+		if (now - pt_last_retry_ms >= PT_RETRY_MS) {
+			pt_last_retry_ms = now;
+			pt_pending = false;
+			pt_unmask();
+		}
 	}
 }
 
+// Called from the SIGUSR2 handler: no stdio
 void NubusPassthroughReport(void)
 {
 	if (pt_fd < 0)
 		return;
-	fprintf(stderr, "macbox: nubus: slot %X: kernel IRQs %u, serviced %u, unserviced tries %u, no queue %u, pending %d\n",
-	        pt_slot, pt_kernel_irqs, pt_serviced, pt_unserviced_tries, pt_no_queue, (int)pt_pending);
+	char buf[160];
+	int n = snprintf(buf, sizeof buf, "macbox: nubus: slot %X: kernel IRQs %u, serviced %u, unserviced tries %u, no queue %u, pending %d\n",
+	                 pt_slot, (unsigned)pt_kernel_irqs, (unsigned)pt_serviced, (unsigned)pt_unserviced_tries,
+	                 (unsigned)pt_no_queue, (int)pt_pending);
+	if (n > 0)
+		write(2, buf, n < (int)sizeof buf ? n : (int)sizeof buf - 1);
 }
 
 /*
- *  The NuBus info table byte the ROM itself has for this slot (Basilisk's
- *  patch_rom_32 overwrote it with $08 = disabled).
+ *  Reads the ROM file's checksum (the ROM's first long) and the NuBus info
+ *  table byte the ROM itself has for this slot (Basilisk's patch_rom_32
+ *  overwrote it with $08 = disabled). False if the file cannot be read.
  */
-static int original_slot_flags(int slot)
+static bool read_rom_facts(int slot, uint32 &checksum, uint8 &flags)
 {
 	const char *rom_path = PrefsFindString("rom");
-	int fd = open(rom_path ? rom_path : "ROM", O_RDONLY);
+	int fd = open(rom_path ? rom_path : "ROM", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		return -1;
-	uint8 ptr[4], flags = 0;
-	int ret = -1;
-	if (pread(fd, ptr, 4, UniversalInfo + 12) == 4) {
-		uint32 off = UniversalInfo + (int32)((ptr[0] << 24) | (ptr[1] << 16) | (ptr[2] << 8) | ptr[3]);
-		if (pread(fd, &flags, 1, off + slot) == 1)
-			ret = flags;
+		return false;
+	uint8 b[4];
+	bool ok = false;
+	if (pread(fd, b, 4, 0) == 4) {
+		checksum = (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+		if (pread(fd, b, 4, UniversalInfo + 12) == 4) {
+			uint32 off = UniversalInfo + (int32)((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]);
+			ok = pread(fd, &flags, 1, off + slot) == 1;
+		}
 	}
 	close(fd);
-	return ret;
+	return ok;
 }
 
-/*
- *  Called once from main() after InitAll() (the ROM is patched) and
- *  before the ROM runs.
- */
+// The only ROM whose GetDevBase and NuBus table this file knows
+static const uint32 KNOWN_ROM = 0xf1acad13;	// Quadra 650/800 (and 610 family)
+static const uint32 GETDEVBASE_PATCH = 0x5b78;
+
 void NubusPassthroughInit(void)
 {
 	const char *s = getenv("MACBOX_NUBUS");
@@ -238,6 +333,31 @@ void NubusPassthroughInit(void)
 		fprintf(stderr, "macbox: nubus: slot '%s' is not 9-e; no passthrough\n", s);
 		return;
 	}
+
+	// Only a ROM whose patch points are known: anything else would re-enable
+	// the slot with a guessed flag byte and leave GetDevBase wrong.
+	uint32 checksum = 0;
+	uint8 orig = 0;
+	uint16 *wp = (uint16 *)(ROMBaseHost + GETDEVBASE_PATCH);
+	if (!read_rom_facts(slot, checksum, orig)) {
+		fprintf(stderr, "macbox: nubus: cannot read the ROM file; no passthrough\n");
+		return;
+	}
+	if (checksum != KNOWN_ROM) {
+		fprintf(stderr, "macbox: nubus: ROM %08x: only the %08x (Quadra) ROM is supported; no passthrough\n",
+		        (unsigned)checksum, (unsigned)KNOWN_ROM);
+		return;
+	}
+	if (!(ntohs(wp[0]) == 0x4e71 && ntohs(wp[1]) == 0x4e71 && ntohs(wp[2]) == 0x2401 && ntohs(wp[3]) == 0x605e)) {
+		fprintf(stderr, "macbox: nubus: unknown GetDevBase code at ROM+%x (%04x %04x); no passthrough\n",
+		        (unsigned)GETDEVBASE_PATCH, ntohs(wp[0]), ntohs(wp[1]));
+		return;
+	}
+	if (orig & 0x08) {
+		fprintf(stderr, "macbox: nubus: the ROM itself disables slot %X (%02x); no passthrough\n", slot, orig);
+		return;
+	}
+
 	char dev[32];
 	snprintf(dev, sizeof dev, "/dev/nubus-pt-%x", slot);
 	int fd = open(dev, O_RDWR | O_CLOEXEC);
@@ -266,9 +386,6 @@ void NubusPassthroughInit(void)
 
 	// Let the Slot Manager see the slot again
 	uint8 *info = ROMBaseHost + UniversalInfo + ReadMacInt32(ROMBaseMac + UniversalInfo + 12);
-	int orig = original_slot_flags(slot);
-	if (orig <= 0 || (orig & 0x08))
-		orig = 0x07;		// this ROM's value for a populated slot (UniversalInfo of F1ACAD13)
 	fprintf(stderr, "macbox: nubus: NuBus info for slot %X: %02x -> %02x\n", slot, info[slot], orig);
 	info[slot] = orig;
 
@@ -277,31 +394,27 @@ void NubusPassthroughInit(void)
 	// move.l d1,d2; bra +$5BDE", i.e. devBase = minorBase for every slot.
 	// Keep that for slot 0 only; real slots take the ROM's own path
 	// (+$5BA6: 0xFs000000 | minorBase, or the 24-bit form).
-	uint16 *wp = (uint16 *)(ROMBaseHost + 0x5b78);
-	if (ntohs(wp[0]) == 0x4e71 && ntohs(wp[1]) == 0x4e71 && ntohs(wp[2]) == 0x2401 && ntohs(wp[3]) == 0x605e) {
-		static const uint16 code[] = {
-			0x4a28, 0x0031,		// tst.b spSlot(a0)
-			0x6628,			// bne.s +$5BA6 (ROM: build 0xFs000000 | minorBase)
-			0x2401,			// move.l d1,d2 (slot 0: Basilisk's frame buffer)
-			0x604a,			// bra.s +$5BCC (store d2 in spResult)
-			0x4e71, 0x4e71		// (+$5B82-$5B85 unused)
-		};
-		for (int i = 0; i < 7; i++)
-			wp[i] = htons(code[i]);
-		fprintf(stderr, "macbox: nubus: GetDevBase made slot-aware\n");
-	} else {
-		fprintf(stderr, "macbox: nubus: WARNING: unknown GetDevBase code at ROM+5b78 (%04x %04x); card frame buffers may get a wrong base\n",
-		        ntohs(wp[0]), ntohs(wp[1]));
-	}
+	static const uint16 code[] = {
+		0x4a28, 0x0031,		// tst.b spSlot(a0)
+		0x6628,			// bne.s +$5BA6 (ROM: build 0xFs000000 | minorBase)
+		0x2401,			// move.l d1,d2 (slot 0: Basilisk's frame buffer)
+		0x604a,			// bra.s +$5BCC (store d2 in spResult)
+		0x4e71, 0x4e71		// (+$5B82-$5B85 unused)
+	};
+	for (int i = 0; i < 7; i++)
+		wp[i] = htons(code[i]);
+	fprintf(stderr, "macbox: nubus: GetDevBase made slot-aware\n");
 	FlushCodeCache(ROMBaseHost, ROMSize);
 
+	const char *dbg = getenv("MACBOX_NUBUS_DEBUG");
+	pt_debug = dbg && *dbg && *dbg != '0';
 	pt_fd = fd;
 	pt_slot = slot;
 	pt_base = base;
 	if (pthread_create(&pt_thread, NULL, pt_thread_func, NULL) != 0)
 		fprintf(stderr, "macbox: nubus: no interrupt thread: %s\n", strerror(errno));
-	// The kernel may have masked the slot before we opened it (a card that
-	// interrupted early); unmask: if the card still asserts, the interrupt
-	// comes straight back and waits for the Mac driver's handler.
+	// The kernel keeps the slot masked until its opener unmasks it. If the
+	// card already asserts its interrupt (Mac OS left it on before Linux
+	// booted), it comes straight back and waits for the Mac driver's handler.
 	pt_unmask();
 }
