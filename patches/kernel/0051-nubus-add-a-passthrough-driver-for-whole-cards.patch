@@ -7,23 +7,32 @@ exclusive ownership (bus.c keeps every other driver off reserved slots).
 The slot interrupt is masked from boot until an opener unmasks it, and
 again when the opener closes.
 
-via.c, VIA2 machines (Mac II, IIcx, Quadra 610/650/800):
+via.c, VIA2 machines (Mac II, IIcx, Quadra 610/650/700/800/900/950):
+CA1 is the wired-OR of the slot /NMRQ lines, edge triggered, so while any
+line stays low no slot gets another interrupt. Upstream assumes every
+handler quiets its card before the dispatcher returns, and loops forever
+on a line that stays low (a card Mac OS left interrupting with no Linux
+driver hangs the boot).
  - a passthrough slot is masked in software only (via_nubus_set_soft_mask):
-   the usual disable_irq() masks CA1 and with it every slot, which would
-   stall all other NuBus cards for as long as the user process takes to
-   service the card (forever if it never does). While a software-masked
-   slot holds /NMRQ low, CA1 sees no edges, so a timer polls the slot
-   lines once per jiffy and dispatches the other slots; it also
-   dispatches a slot unmasked while its line is still low. A slot held
-   for more than 5 s is logged.
- - the slot dispatcher no longer loops forever on a disabled slot that
-   still asserts /NMRQ.
+   the usual disable_irq() masks CA1 and with it every slot, for as long as
+   the user process takes to service the card (forever if it never does).
+ - the dispatcher handles each slot at most 8 times per CA1 interrupt and
+   never a disabled or software-masked one. Whenever it, a mask change,
+   or boot leaves a slot line low (masked slot, slot without a handler,
+   disabled slot, handler that does not quiet its card), a timer reads the
+   slot lines every jiffy and dispatches the slots that can be served,
+   until all lines are high again and CA1 can see the next edge. It also
+   runs while any slot is disabled (CA1 masked). Each line is tracked;
+   one held low for 5 s is logged once, with the reason.
+RBV (IIci, IIsi) and OSS machines are unchanged.
 See the comment at the top of nubus-pt.c and apple-linux
 docs/nubus-passthrough.md.
 ---
+diff --git a/arch/m68k/Kconfig.bus b/arch/m68k/Kconfig.bus
+index 4be6ad1..d1b3fb1 100644
 --- a/arch/m68k/Kconfig.bus
 +++ b/arch/m68k/Kconfig.bus
-@@ -17,6 +17,21 @@
+@@ -17,6 +17,21 @@ config NUBUS
  	depends on MAC
  	default y
  
@@ -45,9 +54,11 @@ docs/nubus-passthrough.md.
  config M68K_USER_SLOT_SPACE
  	bool
  	help
+diff --git a/arch/m68k/include/asm/mac_via.h b/arch/m68k/include/asm/mac_via.h
+index b065cd8..ab75bec 100644
 --- a/arch/m68k/include/asm/mac_via.h
 +++ b/arch/m68k/include/asm/mac_via.h
-@@ -263,6 +263,7 @@
+@@ -263,6 +263,7 @@ extern void via_irq_enable(int);
  extern void via_irq_disable(int);
  extern void via_nubus_irq_startup(int irq);
  extern void via_nubus_irq_shutdown(int irq);
@@ -55,6 +66,8 @@ docs/nubus-passthrough.md.
  extern void via1_irq(struct irq_desc *desc);
  extern void via1_set_head(int);
  extern int via2_scsi_drq_pending(void);
+diff --git a/arch/m68k/mac/via.c b/arch/m68k/mac/via.c
+index bbc87c6..c45850d 100644
 --- a/arch/m68k/mac/via.c
 +++ b/arch/m68k/mac/via.c
 @@ -31,6 +31,8 @@
@@ -66,112 +79,205 @@ docs/nubus-passthrough.md.
  
  #include <asm/macintosh.h>
  #include <asm/macints.h>
-@@ -99,6 +101,30 @@
+@@ -99,6 +101,45 @@ static int gIER,gIFR,gBufA,gBufB;
  
  static u8 nubus_disabled;
  
 +/*
-+ * Slots masked in software only (CONFIG_NUBUS_PASSTHROUGH, nubus-pt.c).
++ * VIA2 slot interrupts and the slot poll.
 + *
-+ * A passthrough slot is masked from its interrupt until a user process has
-+ * run the card's own (Mac OS) driver, which can take long or never happen
-+ * (Mac OS has interrupts off, the driver is not open yet, the process died).
++ * CA1 is the wired-OR of the seven /NMRQ lines and is edge triggered: it
++ * sees a falling edge only when a line goes low while all of them are
++ * high. While any line stays low, no slot can cause another CA1 interrupt.
++ * Upstream relies on every slot interrupt being quieted by its handler
++ * before the dispatcher returns. That fails when a line stays low with
++ * nobody to quiet it:
++ *  - a slot masked in software (nubus_soft_masked below: a passthrough
++ *    slot whose user process has not run the card's Mac OS driver yet, has
++ *    the Mac's interrupts off, is stopped, or is gone);
++ *  - a slot with no handler, e.g. a card that Mac OS left interrupting
++ *    before Linux booted (upstream looped forever on it in the dispatcher);
++ *  - a slot disabled with disable_irq() while its card asserts;
++ *  - a handler that does not quiet its card.
++ * So the dispatcher handles each slot a bounded number of times, and
++ * whenever it, or anything that changes a slot's mask, leaves a line low,
++ * nubus_poll_timer reads the lines every jiffy and dispatches the slots
++ * that can be served, until every line is high again (from then on the
++ * next assertion is a CA1 edge again). While any slot is disabled the
++ * poll also runs, because CA1 is masked then. nubus_low_since tracks each
++ * line, and a line held low for 5 s is logged once, with the reason.
++ *
++ * Slots masked in software only (CONFIG_NUBUS_PASSTHROUGH, nubus-pt.c):
++ * a passthrough slot may stay masked for long or for ever (see above).
 + * Masking it the usual way would mask CA1, and with it every slot, for all
-+ * that time. So for these slots disable_irq() only sets a bit here, the
-+ * dispatcher skips the slot and CA1 stays enabled.
-+ *
-+ * That is not quite enough: while a masked slot holds its /NMRQ line low,
-+ * the OR'd CA1 input never sees another falling edge, so an interrupt from
-+ * any other slot would go unnoticed. For as long as a software-masked slot
-+ * holds its line low, nubus_poll_timer reads the slot lines every jiffy and
-+ * dispatches the other slots itself. A slot unmasked while its line is
-+ * still low (no new edge will come for it) is dispatched the same way.
++ * that time. So for these slots disable_irq() only sets a bit, the
++ * dispatcher and the poll skip the slot and CA1 stays enabled.
 + */
 +static u8 nubus_soft;		/* slots masked in software */
 +static u8 nubus_soft_masked;	/* ... of those, masked now */
-+static unsigned long nubus_held_since;
-+static bool nubus_held_warned;
++static unsigned long nubus_low_since[7];	/* jiffies | 1, 0: line high */
++static u8 nubus_low_warned;
 +static void via_nubus_poll(struct timer_list *unused);
++static void via_nubus_kick(void);
 +static DEFINE_TIMER(nubus_poll_timer, via_nubus_poll);
++#define NUBUS_MAX_PASSES	8	/* dispatcher passes before the poll takes over */
 +
  void via_debug_dump(void);
  static void via_nubus_init(void);
  
-@@ -365,6 +391,11 @@
+@@ -365,6 +406,12 @@ void via_nubus_irq_shutdown(int irq)
  	switch (macintosh_config->via_type) {
  	case MAC_VIA_II:
  	case MAC_VIA_QUADRA:
 +		/* A software-masked slot stays masked with nobody to serve it */
 +		if (nubus_soft & (1 << IRQ_IDX(irq))) {
 +			nubus_soft_masked |= 1 << IRQ_IDX(irq);
++			via_nubus_kick();
 +			break;
 +		}
  		/* Ensure that the umbrella CA1 interrupt remains enabled. */
  		via_irq_enable(irq);
  		break;
-@@ -452,7 +483,7 @@
- 	if (rbv_present)
- 		events &= via2[rSIER];
- 	else
--		events &= ~via2[vDirA];
-+		events &= ~via2[vDirA] & ~nubus_soft_masked;
- 	if (!events)
- 		return;
+@@ -443,16 +490,64 @@ static void via2_irq(struct irq_desc *desc)
+  * VIA2 dispatcher as a fast interrupt handler.
+  */
  
-@@ -474,11 +505,73 @@
- 		if (rbv_present)
- 			events &= via2[rSIER];
- 		else
--			events &= ~via2[vDirA];
-+			/*
-+			 * A disabled slot that still asserts /NMRQ (a level
-+			 * interrupt its handler masked, e.g. nubus-pt waiting
-+			 * for its user) would keep this loop going forever.
-+			 * It was dispatched once above; leave it pending.
-+			 */
-+			events &= ~via2[vDirA] & ~nubus_disabled &
-+				  ~nubus_soft_masked;
- 	} while (events);
- }
- 
++/* VIA2: the slots that assert /NMRQ (port A inputs only) */
++static inline u8 via_nubus_lines(void)
++{
++	return ~via2[gBufA] & 0x7F & ~via2[vDirA];
++}
++
++/* Highest slot first, as upstream */
++static void via_nubus_dispatch(u8 events, bool hardirq)
++{
++	int slot_irq = IRQ_NUBUS_F;
++	u8 slot_bit = 0x40;
++
++	for (; events; slot_bit >>= 1, slot_irq--) {
++		if (events & slot_bit) {
++			events &= ~slot_bit;
++			if (hardirq)
++				generic_handle_irq(slot_irq);
++			else
++				generic_handle_irq_safe(slot_irq);
++		}
++	}
++}
++
++/* Slot interrupts through a real VIA2 (not RBV, not OSS) */
++static bool via_nubus_is_via2(void)
++{
++	return via2 && !rbv_present &&
++	       (macintosh_config->via_type == MAC_VIA_II ||
++		macintosh_config->via_type == MAC_VIA_QUADRA);
++}
++
 +static void via_nubus_kick(void)
 +{
 +	timer_reduce(&nubus_poll_timer, jiffies + 1);
 +}
 +
+ static void via_nubus_irq(struct irq_desc *desc)
+ {
+-	int slot_irq;
+-	unsigned char slot_bit, events;
++	int slot_irq, pass;
++	unsigned char slot_bit, events, lines;
+ 
+-	events = ~via2[gBufA] & 0x7F;
+-	if (rbv_present)
+-		events &= via2[rSIER];
+-	else
+-		events &= ~via2[vDirA];
++	if (!rbv_present) {
++		/* VIA2: see nubus_poll_timer above */
++		for (pass = 0; ; pass++) {
++			lines = via_nubus_lines();
++			events = lines & ~nubus_disabled & ~nubus_soft_masked;
++			if (!events || pass == NUBUS_MAX_PASSES)
++				break;
++			via_nubus_dispatch(events, true);
++			/* clear the CA1 interrupt and look again */
++			via2[gIFR] = 0x02;
++		}
++		if (lines)
++			via_nubus_kick();
++		return;
++	}
++
++	events = ~via2[gBufA] & 0x7F & via2[rSIER];
+ 	if (!events)
+ 		return;
+ 
+@@ -470,14 +565,82 @@ static void via_nubus_irq(struct irq_desc *desc)
+ 
+  		/* clear the CA1 interrupt and make certain there's no more. */
+ 		via2[gIFR] = 0x02 | rbv_clear;
+-		events = ~via2[gBufA] & 0x7F;
+-		if (rbv_present)
+-			events &= via2[rSIER];
+-		else
+-			events &= ~via2[vDirA];
++		events = ~via2[gBufA] & 0x7F & via2[rSIER];
+ 	} while (events);
+ }
+ 
++static const char *via_nubus_why(int i)
++{
++	u8 bit = 1 << i;
++
++	if (nubus_soft_masked & bit)
++		return "masked for its user (nubus-pt)";
++	if (nubus_disabled & bit)
++		return "disabled";
++	if (!irq_has_action(IRQ_NUBUS_9 + i))
++		return "no handler";
++	return "its handler does not quiet the card";
++}
++
 +static void via_nubus_poll(struct timer_list *unused)
 +{
 +	unsigned long flags;
-+	u8 lines, events, held;
++	u8 lines, events;
 +	int i;
 +
 +	local_irq_save(flags);
-+	lines = ~via2[gBufA] & 0x7F & ~via2[vDirA];
-+	events = lines & ~nubus_soft_masked & ~nubus_disabled;
-+	held = lines & nubus_soft_masked;
-+	for (i = 0; events; i++, events >>= 1)
-+		if (events & 1)
-+			generic_handle_irq_safe(IRQ_NUBUS_9 + i);
-+	if (held) {
-+		if (!nubus_held_since) {
-+			nubus_held_since = jiffies;
-+		} else if (!nubus_held_warned &&
-+			   time_after(jiffies, nubus_held_since + 5 * HZ)) {
-+			nubus_held_warned = true;
-+			pr_warn("via: NuBus slot %X has held its interrupt line for 5 s while masked; polling the other slots every %u ms\n",
-+				(unsigned int)__ffs(held) + 9, jiffies_to_msecs(1));
++	lines = via_nubus_lines();
++	events = lines & ~nubus_disabled & ~nubus_soft_masked;
++	if (events)
++		via_nubus_dispatch(events, false);
++	for (i = 0; i < 7; i++) {
++		if (!(lines & (1 << i))) {
++			if (nubus_low_warned & (1 << i))
++				pr_info("via: NuBus slot %X released its interrupt line\n",
++					i + 9);
++			nubus_low_since[i] = 0;
++			nubus_low_warned &= ~(1 << i);
++		} else if (!nubus_low_since[i]) {
++			nubus_low_since[i] = jiffies | 1;
++		} else if (!(nubus_low_warned & (1 << i)) &&
++			   time_after(jiffies, nubus_low_since[i] + 5 * HZ)) {
++			nubus_low_warned |= 1 << i;
++			pr_warn("via: NuBus slot %X has held its interrupt line for 5 s (%s); polling the other slots every %u ms\n",
++				i + 9, via_nubus_why(i), jiffies_to_msecs(1));
 +		}
-+		mod_timer(&nubus_poll_timer, jiffies + 1);
-+	} else {
-+		if (nubus_held_warned)
-+			pr_info("via: NuBus slots no longer held\n");
-+		nubus_held_since = 0;
-+		nubus_held_warned = false;
 +	}
++	if (lines || nubus_disabled)
++		mod_timer(&nubus_poll_timer, jiffies + 1);
 +	local_irq_restore(flags);
 +}
 +
- /*
++/* A line can be low before Linux took the slot interrupts: start polling */
++static int __init via_nubus_poll_init(void)
++{
++	if (MACH_IS_MAC && via_nubus_is_via2())
++		via_nubus_kick();
++	return 0;
++}
++arch_initcall(via_nubus_poll_init);
++
++/*
 + * nubus-pt.c: mask this slot in software only (see nubus_soft above). The
 + * slot starts masked. VIA2 machines only: RBV masks each slot in hardware,
 + * OSS machines do not come through here.
@@ -180,43 +286,46 @@ docs/nubus-passthrough.md.
 +{
 +	unsigned long flags;
 +
-+	if (macintosh_config->via_type != MAC_VIA_II &&
-+	    macintosh_config->via_type != MAC_VIA_QUADRA)
++	if (!via_nubus_is_via2())
 +		return;
 +	local_irq_save(flags);
 +	nubus_soft |= 1 << IRQ_IDX(irq);
 +	nubus_soft_masked |= 1 << IRQ_IDX(irq);
++	via_nubus_kick();	/* its line may be low already, with no edge to come */
 +	local_irq_restore(flags);
 +}
 +
-+/*
+ /*
   * Register the interrupt dispatchers for VIA or RBV machines only.
   */
- 
-@@ -509,6 +602,11 @@
+@@ -509,6 +672,12 @@ void via_irq_enable(int irq) {
  		switch (macintosh_config->via_type) {
  		case MAC_VIA_II:
  		case MAC_VIA_QUADRA:
++			/* its line may be low already: no edge will come */
++			via_nubus_kick();
 +			if (nubus_soft & (1 << irq_idx)) {
 +				nubus_soft_masked &= ~(1 << irq_idx);
-+				via_nubus_kick();	/* its line may be low already */
 +				break;
 +			}
  			nubus_disabled &= ~(1 << irq_idx);
  			/* Enable the CA1 interrupt when no slot is disabled. */
  			if (!nubus_disabled)
-@@ -536,6 +634,11 @@
+@@ -536,6 +705,12 @@ void via_irq_disable(int irq) {
  		switch (macintosh_config->via_type) {
  		case MAC_VIA_II:
  		case MAC_VIA_QUADRA:
++			/* keep the other slots served (see nubus_poll_timer) */
++			via_nubus_kick();
 +			if (nubus_soft & (1 << irq_idx)) {
 +				nubus_soft_masked |= 1 << irq_idx;
-+				via_nubus_kick();	/* keep the other slots served */
 +				break;
 +			}
  			nubus_disabled |= 1 << irq_idx;
  			if (nubus_disabled)
  				via2[gIER] = IER_CLR_BIT(1);
+diff --git a/drivers/nubus/Makefile b/drivers/nubus/Makefile
+index 0f03032..b4d9b5b 100644
 --- a/drivers/nubus/Makefile
 +++ b/drivers/nubus/Makefile
 @@ -6,3 +6,4 @@
@@ -224,6 +333,8 @@ docs/nubus-passthrough.md.
  
  obj-$(CONFIG_PROC_FS) += proc.o
 +obj-$(CONFIG_NUBUS_PASSTHROUGH) += nubus-pt.o
+diff --git a/drivers/nubus/bus.c b/drivers/nubus/bus.c
+index 12df4d8..dae7259 100644
 --- a/drivers/nubus/bus.c
 +++ b/drivers/nubus/bus.c
 @@ -10,6 +10,7 @@
@@ -234,7 +345,7 @@ docs/nubus-passthrough.md.
  
  #define to_nubus_board(d)       container_of(d, struct nubus_board, dev)
  #define to_nubus_driver(d)      container_of(d, struct nubus_driver, driver)
-@@ -19,6 +20,10 @@
+@@ -19,6 +20,10 @@ static int nubus_device_probe(struct device *dev)
  	struct nubus_driver *ndrv = to_nubus_driver(dev->driver);
  	int err = -ENODEV;
  
@@ -245,9 +356,12 @@ docs/nubus-passthrough.md.
  	if (ndrv->probe)
  		err = ndrv->probe(to_nubus_board(dev));
  	return err;
+diff --git a/drivers/nubus/nubus-pt.c b/drivers/nubus/nubus-pt.c
+new file mode 100644
+index 0000000..4c2885c
 --- /dev/null
 +++ b/drivers/nubus/nubus-pt.c
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,356 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * NuBus card passthrough: hand a whole NuBus card to one user process.
@@ -279,17 +393,19 @@ docs/nubus-passthrough.md.
 + *
 + * The slot is masked from boot until an opener unmasks it, and again
 + * when the last opener closes it: a card that Mac OS left interrupting
-+ * before Linux booted, or whose user died, stays quiet. Unmasking while
-+ * the card still asserts /NMRQ gives an interrupt at once (level
-+ * semantics).
++ * before Linux booted, or whose user died, never reaches this handler.
++ * Unmasking while the card still asserts /NMRQ gives an interrupt at once
++ * (level semantics).
 + *
 + * On VIA2 machines (Mac II family incl. IIcx, Quadra 610/650/800) the VIA2
 + * cannot mask one slot: the usual disable_irq() masks all slots together.
 + * A passthrough slot is therefore masked in software only
-+ * (via_nubus_set_soft_mask(), arch/m68k/mac/via.c): the other slots keep
-+ * their interrupts however long it stays masked; while it holds its line
-+ * low they are polled once per jiffy. RBV machines (IIci, IIsi) mask per
-+ * slot in hardware.
++ * (via_nubus_set_soft_mask(), arch/m68k/mac/via.c). While a masked card
++ * holds its /NMRQ line low (from boot, while the Mac has interrupts off,
++ * or after its user died), the VIA2 gets no interrupt from any other slot,
++ * so via.c polls the slot lines once per jiffy and serves the other slots
++ * from there (up to 10 ms latency at HZ=100) until the line goes high.
++ * RBV machines (IIci, IIsi) mask per slot in hardware.
 + *
 + * Access to a card is access to the bus: a bus-master card can write any
 + * physical memory. This interface is root-equivalent by design.
@@ -602,9 +718,11 @@ docs/nubus-passthrough.md.
 +	return nubus_driver_register(&nubus_pt_driver);
 +}
 +device_initcall(nubus_pt_init);
+diff --git a/include/linux/nubus.h b/include/linux/nubus.h
+index 4d103ac..4b67ed6 100644
 --- a/include/linux/nubus.h
 +++ b/include/linux/nubus.h
-@@ -178,6 +178,13 @@
+@@ -178,6 +178,13 @@ static inline void *nubus_get_drvdata(struct nubus_board *board)
  	return dev_get_drvdata(&board->dev);
  }
  
