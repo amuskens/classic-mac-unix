@@ -190,7 +190,12 @@ struct disk_overlay : public disk_generic {
 		bitmap = (uint8 *)calloc(1, bitmap_len + 1);
 		if (!bitmap) return false;
 		base_ident id;
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
 		if (!ident(id)) { fprintf(stderr, "macbox: overlay: cannot read base %s\n", path.c_str()); return false; }
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		printf("macbox: overlay: base identity of %s read in %.3f s\n", path.c_str(),
+		       (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
 		frozen_id = id;			// the base does not change while a delta is active
 		frozen_id_valid = true;
 		std::string why;

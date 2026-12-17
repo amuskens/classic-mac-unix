@@ -1,7 +1,8 @@
 #!/bin/sh
 # Fuzz the snapshot parser on the host under ASan + UBSan.
 #   tools/snapshot/fuzz/run.sh SNAPSHOT [iterations] [seed]
-# SNAPSHOT: a real snapshot, e.g. OUT/finder.msnap from tools/snapshot/snaptest.py
+# SNAPSHOT: a real snapshot, e.g. OUT/finder.msnap from tools/snapshot/snaptest.py,
+# or a synthetic one with ExtFS items and an open fork: synth.py OUT.msnap
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src=$here/../../../macbox/basilisk

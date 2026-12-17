@@ -4,7 +4,8 @@ Goal: boot System 7 to the Finder once, freeze that state, and start new
 macboxes from it in about a second instead of a full boot. Clones share the
 memory pages they have not changed, and each clone has its own disk.
 
-Status and measurements: section 9. CLI: section 8.
+Status and measurements: section 9. CLI: section 8. Security and trust:
+section 10.
 
 ## 1. What a snapshot is
 
@@ -12,7 +13,7 @@ A snapshot is one file (`*.msnap`) plus the disk image(s) it was taken
 with, which are frozen from then on:
 
 ```
-offset 0       header (4 KB): magic "MBXSNAP1", version, sizes, offsets,
+offset 0       header (4 KB): magic "MBXSNAP2", version, sizes, offsets,
                snapshot id, bindings (ROM, macbox build, CPU, RAM size,
                prefs digest), CRC32 of the state area, header CRC32
 offset 4096    state area: tagged chunks (tag, length, bytes) written by
@@ -29,8 +30,8 @@ all clones until a clone writes to one; then that clone gets a private copy
 copy at boot and Mac OS writes some state there.
 
 Disks: the snapshot records each disk's identity (path, size, mtime for a
-file, CRC32 of the first and the last 64 KB; a change in the middle of a
-block device with the same size is not detected). From then on that disk is
+file, CRC32 of the first and the last 64 KB and of 32 blocks of 4 KB spread
+over the disk; section 5 on what this does not catch). From then on that disk is
 the *base*. Every instance started from the snapshot gets a copy-on-write
 overlay: reads come from the base unless the block was written by this
 instance, writes go to the instance's own sparse delta file (section 5).
@@ -76,8 +77,9 @@ itself on a context switch.)
 
 Triggers: `--snapshot-save FILE --snapshot-when finder:SECS` (the first
 Finder idle point at least SECS seconds after the Finder first went idle),
-or a control FIFO (`--snapshot-ctl FIFO`; commands `snapshot FILE`,
-`snapshot-exit FILE`, `screenshot FILE`, `quit`). SIGUSR1 (virtual IRQ) and
+or a control FIFO (`--snapshot-ctl FIFO`; commands `snapshot NAME`,
+`snapshot-exit NAME`, `screenshot NAME`, `quit`; NAME is a file in the
+snapshot directory, section 10). SIGUSR1 (virtual IRQ) and
 SIGUSR2 (sampler) are taken, and a FIFO needs no thread: it is opened
 `O_RDWR | O_NONBLOCK` and read once per idle point (one syscall per idle
 EMUL_OP, which sleeps 10 ms anyway).
@@ -92,7 +94,8 @@ and the counters. So:
 - save: `sr` comes from the trampoline's saved word (the value before the
   EMUL_OP masked interrupts), `alt_sp` and `vbr` from the block. The kernel
   holds nothing else that the snapshot needs. `pending` is not saved: it
-  mirrors `InterruptFlags`, which start empty after a restore.
+  mirrors `InterruptFlags`, which are saved (`IRQF`) and ORed back into
+  the clone's before the resume.
 - restore: macbox's normal start-up calls `prctl(PR_M68K_MACOS, ENABLE,
   &macbox_vcpu, flags)` and `PR_M68K_MACOS_TRAPS(0, ROM end)` *before* the
   restore code runs; the restore then fills `sr`, `vbr`, `alt_sp`. The
@@ -126,10 +129,12 @@ created at run time:
 | `TIME` | timer.cpp | Time Manager tasks (TMTask address) with their wakeup time *relative to now*; the Microseconds() uptime |
 | `ADB ` | adb.cpp | mouse position/buttons, key matrix, key and button queues, ADB registers, relative mode |
 | `ETHR` | ether.cpp, ether_unix.cpp | `ether_data` (Mac driver globals) and the attached protocol handlers (type -> Mac handler address) |
-| `EXTF` | extfs.cpp | ExtFS globals address, drive number, next CNID and the CNID table (id, parent, host name, Mac name); open forks (FCB offset, CNID, data/resource, O_RDONLY/O_WRONLY/O_RDWR). Restore reopens each host file and writes the new descriptor into the clone's FCB |
+| `EXTF` | extfs.cpp | ExtFS globals address, drive number, next CNID and the CNID table (id, parent, host name, Mac name); open forks (FCB offset, CNID, data/resource, O_RDONLY/O_WRONLY/O_RDWR). Restore reopens each host file and writes the new descriptor into the clone's FCB, at the resume (after the accounts work's privilege drop, so as the user) |
 | `SERD` | serial.cpp | per port: open, error and done flags, Deferred Task addresses (the pending flags are only meaningful once a port is open) |
 | `UPTM` | snapshot_macbox.cpp | Microseconds() uptime at the snapshot |
-| `DSKB` | disk_overlay.cpp | identity of each base disk (size, mtime, CRC of the first and last 64 KB) |
+| `DSKB` | disk_overlay.cpp | identity of each base disk (size, mtime, CRC of the first and last 64 KB and of 32 sampled 4 KB blocks) |
+| `FLPB` | snapshot_macbox.cpp | identity of each floppy image (path, present, same identity as a disk); a writable floppy is refused at the snapshot |
+| `IRQF` | snapshot_macbox.cpp | `InterruptFlags` at the safe point; ORed back before the resume so a pending one-shot source (ADB, Ethernet, Time Manager) is not lost |
 | `PTY ` | pty_macbox.cpp (terminal branch, weak hook) | only written when the build has `PtySnapshotSave` |
 | `AUDI` | audio.cpp | `audio_data`, open count, `AudioAvailable` |
 | `BIND` | snapshot_macbox.cpp | prefs that must match, disk identities |
@@ -173,7 +178,7 @@ every open without these options, takes the unchanged path.
 Delta file (one per disk per instance):
 
 ```
-0      header 512 bytes: magic "MBXDELT1", version, block size (512),
+0      header 512 bytes: magic "MBXDELT1", version 2, block size (512),
        block count, data offset, base identity, snapshot id, header CRC32
 4096   bitmap, 1 bit per 512-byte block (1 = block is in this delta),
        padded to 4 KB
@@ -195,19 +200,42 @@ The same layer gives persistent copy-on-write disks without snapshots:
 `--overlay DELTA` on a cold boot keeps the base untouched and reuses DELTA
 across runs (its header must match the base).
 
+Locks: each delta is held with `flock(LOCK_EX)` by the one instance that
+writes it, so a second macbox given the same `--overlay` fails at start
+("in use by another macbox"). A clone holds its base `LOCK_SH`; an origin in
+passthrough mode holds it `LOCK_EX` until its snapshot, then `LOCK_SH`. A
+macbox started without snapshot options takes no lock, so it can still
+open a frozen base read-write; do not do that.
+
+Base identity: size, mtime (image files), CRC32 of the first and last
+64 KB, and one CRC32 over 32 blocks of 4 KB at evenly spaced offsets
+(256 KB read in all: 0.29 s of the 2.1 s restore in QEMU, read once per
+clone). A change to a block device
+base that touches none of those blocks is not detected. A full hash would
+detect everything but is far too slow for every clone start: reading and
+hashing the whole 224 MB test disk (busybox `md5sum /dev/sda`) took 302.8 s
+of guest time in QEMU (out/snap17, `FULLHASH` line), against about 2 s for
+a whole restore; a 16 MHz 68030 would be slower still. Image files are also protected
+by their mtime; for block devices, keep the base read-only.
+
 ## 6. Bindings and checks
 
 Refused at restore, with a message naming the difference:
-- header magic/version/CRC, state CRC;
+- a file or directory the user cannot trust (section 10);
+- header magic/version/CRC, state CRC, and anything the validator rejects
+  (section 10);
 - ROM: size, checksum (first long) and CRC32 of the first 64 KB of the ROM file;
 - macbox build: the GNU build-id note of the running binary (found through
   `getauxval(AT_PHDR)`), so any rebuild invalidates old snapshots;
 - CPU type (from /proc/cpuinfo: an 040 snapshot has 040 code paths and
   CPUFlag) and RAM size;
-- prefs that shape the machine: rom, ramsize, modelid, cpu, fpu, disk list,
-  extfs, ether, nocdrom, nosound, seriala/b, udptunnel, bootdrive,
-  bootdriver, idlewait;
-- disk base identities;
+- prefs that shape the machine: rom, ramsize, modelid, cpu, fpu, disk
+  list, extfs, ether, nocdrom, nosound, seriala/b, udptunnel, bootdrive,
+  bootdriver, idlewait; the floppy list through `FLPB` (paths and images,
+  after SonyInit has added its default `/dev/fd0`);
+- disk base and floppy image identities; the disks' partition (start and
+  size, as the Mac's DiskOpen found it) must lie on the medium; a
+  read-only medium is never made writable by a snapshot;
 - frame buffer geometry;
 - no overlay given, or an overlay delta that already holds data.
 
@@ -236,11 +264,14 @@ defeat demand paging and cost seconds on a 68030.
 
 ```
 macbox [--config PREFS] [prefs options]
-  --snapshot-save FILE      take a snapshot to FILE (see --snapshot-when)
+  --snapshot-dir DIR        the snapshot directory (default: the directory of
+                            --snapshot-save, else of --snapshot-ctl)
+  --snapshot-save FILE      take a snapshot to FILE in the snapshot directory (see --snapshot-when)
   --snapshot-when WHEN      finder:SECS (default finder:5), idle:SECS, or ctl (FIFO only)
   --snapshot-exit           exit after the snapshot (default: keep running on FILE.origin.delta)
-  --snapshot-ctl FIFO       control FIFO (created if missing): "snapshot FILE",
-                            "snapshot-exit FILE", "screenshot FILE.ppm", "quit"
+  --snapshot-ctl FIFO       control FIFO (created 0600 if missing): "snapshot NAME",
+                            "snapshot-exit NAME", "screenshot NAME.ppm", "quit";
+                            NAME is a file in the snapshot directory
   --restore FILE            start from a snapshot (needs --overlay)
   --restore-verify          also check the RAM image checksum
   --overlay DELTA           copy-on-write overlay for the disk(s): disk 0 uses
@@ -251,6 +282,14 @@ macbox [--config PREFS] [prefs options]
 A restored instance uses `DELTA.xpram` for its XPRAM file, so clones do not
 overwrite each other's (or the origin's) PRAM.
 
+Typical use (as root or, with the accounts work, as the user):
+
+```
+mkdir -m 700 ~/.macbox/snapshots
+macbox --snapshot-save ~/.macbox/snapshots/finder.msnap --snapshot-exit
+macbox --restore ~/.macbox/snapshots/finder.msnap --overlay ~/.macbox/snapshots/a.delta
+```
+
 ## 9. Status and results
 
 Prototype, working in QEMU q800 (68040, 128 MB, 800x600x8, `-icount
@@ -258,52 +297,81 @@ shift=6`), System 7.5.3 disk, Mac RAM 32 MB, kernel personality on,
 on top of the integration branch at `7e6a7db`. Test driver:
 `tools/snapshot/snaptest.py --out out/snapN --icount 6`. All times are
 guest time printed by macbox (so they scale with the emulated CPU, not the
-Mac host); runs out/snap8 to out/snap13 agree within half a second.
+Mac host).
 
-| | out/snap13 (final run) |
-|---|---|
-| cold boot, macbox start to first Finder idle (plain, no snapshot options) | **14.10 s** (snap12 13.85, snap10 14.31, snap9 14.24, snap8 14.06) |
-| same, origin instance (passthrough overlay) | 13.88 s |
-| restore, macbox start to resume | **1.77 s** (init 1.57, map 0.14, devices 0.06) |
-| restore, macbox start to first Finder idle | **1.80 s**; second clone while the first runs 2.47 s |
-| snapshot write (2888 KB non-zero of 33 MB RAM+ROM, through the bounce buffer) | 8.7 s; file 35 MB apparent, about 3.3 MB allocated |
-| clone A (frame buffer) `/proc/PID/status` | RssShmem 2644 kB (shared snapshot pages), RssAnon 1984 kB |
-| clone B (headless) | RssShmem 3184 kB, RssAnon 1664 kB |
+Final run with the trust fixes of section 10: out/snap17 (earlier runs:
+out/snap13 before the fixes; out/snap14-failed-validate, out/snap15-partial
+and out/snap16 are the fix-up runs described below).
 
-So a clone reaches the Finder about 7.8x faster than a cold boot, and most
-of its restore time is macbox's ordinary start-up (ROM load and patch,
-InitAll, frame buffer, slirp), which a cold boot also pays. Each further
-clone costs about 1.5-2 MB of private memory; the 2.5-3 MB of Mac pages it
-reads are shared with the other clones.
+| | out/snap17 | out/snap13 (before section 10) |
+|---|---|---|
+| cold boot, macbox start to first Finder idle (plain, no snapshot options) | **13.67 s** | 14.10 s |
+| restore, macbox start to resume | **2.08 s** (init 2.03, map 0.01, devices 0.03) | 1.77 s (init 1.57, map 0.14, devices 0.06) |
+| of which: base disk identity (sampled CRCs, read once) | 0.29 s | (head and tail only, read twice) |
+| restore, macbox start to first Finder idle | **2.10 s**; second clone while the first runs 2.40 s | 1.80 s; 2.47 s |
+| snapshot write (2888 KB non-zero of 33 MB RAM+ROM) | 10.75 s (9.85 s in snap15/16) | 8.74 s |
+| full MD5 of the 224 MB base (what a full-hash identity would cost) | 302.6 s | - |
+| clone A (frame buffer) `/proc/PID/status` | RssShmem 2680 kB, RssAnon 1364 kB | 2644 / 1984 kB |
+| clone B (headless) | RssShmem 3168 kB, RssAnon 1052 kB | 3184 / 1664 kB |
 
-Tests (screenshots in out/snap13 unless noted):
-- snapshot at the Finder: origin cold boots, the driver waits for the
-  "not shut down properly" alert and dismisses it with Return, the snapshot
-  is taken 10 s after the first Finder idle point and macbox exits
-  (`origin exit 0`).
-- clone A restores on the frame buffer and shows the same Finder desktop
-  (`a-restored.png`); the Finder's open ExtFS Desktop file was reopened
-  (`reopened 1 ExtFS fork(s)`). Mouse: the Apple menu opens by
-  press-and-drag (`a-menu-about.png`) and "About This Macintosh" opens its
-  window (`a-about.png`, at the right edge where it was last placed);
-  keyboard: Cmd-W closes it (`a-closed.png`), Cmd-N makes an "untitled
-  folder" (`a-newfolder.png`); the menu-bar clock shows the host's current
-  time, not the snapshot's. In out/snap8, where the snapshot had the alert
-  up, a mouse click on its OK button dismissed it in the clone
-  (`a-ok-clicked.png`).
-- clone B restores headless from the same snapshot while A runs; its screen
-  (dumped through the control FIFO) still shows the snapshot's desktop
-  without A's folder (`b-headless.png`).
-- Special menu in clone A (the driver aims at Shut Down but the pointer
-  lands on Restart, `a-shutdown-item.png`): the Mac flushes its caches
-  (22 blocks to `a.delta`; blocks 2-5, the volume header and bitmap,
-  differ from the base) and macbox exits ("Mac reset #2", "Mac restart
-  requested; exiting", gone after 1 s). Before the reset-counter fix the
-  clone re-ran the ROM and hung (out/snap11).
-- disks: `b.delta` stayed empty (0 blocks) while A wrote 22 blocks to its
-  own delta; the base's first 16 MB have the same MD5 before and after
-  both clones ran (`BASE-UNCHANGED`). In out/snap12 B later wrote its own
-  copy of block 2067.
+So a clone reaches the Finder about 6.5x faster than a cold boot (7.8x
+before the stronger disk identity). The snapshot write is 1-2 s slower than
+before; the cause was not isolated (candidates: the save-time validation,
+writing Mac memory directly instead of through the buffer).
+
+Tests in out/snap17 (screenshots there):
+- origin: cold boot, the driver dismisses the "not shut down properly"
+  alert, waits until the desktop is drawn and asks for the snapshot through
+  the control FIFO (`snapshot-exit finder.msnap`); `origin exit 0`.
+- clone A on the frame buffer: Finder desktop (`a-restored.png`),
+  `reopened 1 ExtFS fork(s)` (now at the resume), mouse calibration and
+  the Apple menu (`a-menu-about.png`), About This Macintosh
+  (`a-about.png`), Cmd-W (`a-closed.png`), Cmd-N "untitled folder"
+  (`a-newfolder.png`). Special menu: the pointer lands on Restart, the Mac
+  writes 22 blocks to `a.delta` and macbox exits ("Mac reset #2", gone
+  after 1 s).
+- clone B headless from the same snapshot while A runs (`b-headless.png`:
+  the snapshot's desktop without A's folder); `b.delta` stays empty.
+- the whole base disk has the same MD5 before and after both clones
+  (`BASE-UNCHANGED-WHOLE-DISK`).
+- file modes: `finder.msnap`, `a.delta`, `a.delta.xpram`, `b.delta`,
+  `b.ppm`, `a.ctl` are all 0600.
+- control commands to clone B: `screenshot /etc/evil.ppm`,
+  `screenshot ../evil2.ppm` and `snapshot /tmp/x.msnap` are refused;
+  `screenshot evil.ppm` where `evil.ppm` was a symlink to /etc/passwd
+  replaces the link by a 0600 file and /etc/passwd is unchanged
+  (`EVIL-REPLACED-BY-FILE 600`, `PASSWD-UNCHANGED`).
+- refused at start (exit 1, before the Mac runs): a control FIFO with mode
+  0666, of another user, a regular file, a symlink to a FIFO, a FIFO or
+  `--snapshot-save` in a mode-0777 directory; `--restore` of a snapshot
+  with mode 0666, owned by uid 65534, with a second hard link, in a
+  mode-0777 directory, through a symlink, or truncated; a clone given the
+  delta of a running clone ("in use by another macbox").
+- a writable floppy (`--floppy f.img`, a blank image mode 0600): "snapshot
+  postponed: a writable floppy disk is inserted", no snapshot written.
+- the snapshot file copied back to the host (`finder.msnap`) is the
+  fuzzer's seed.
+
+Fuzzing (`tools/snapshot/fuzz/run.sh`, ASan + UBSan, host clang on arm64
+macOS): 1.0 M mutations of out/snap17/finder.msnap (one open ExtFS fork),
+1.1 M of out/snap16/finder.msnap, 1.2 M of the synthetic seed
+(`synth.py`, ExtFS items and an open fork): no sanitizer report, no crash;
+about half the mutations are accepted (they hit pixels, scratch memory or
+names, which have no structure to check), the rest are rejected by every
+one of the checks (per-reason counts are printed).
+
+Found by the new checks during these runs:
+- the save-time validation refused the first snapshot (out/snap14):
+  Time Manager tasks that were installed but never primed have an
+  uninitialised wakeup time, saved as a huge relative time that the
+  restore would have added to the clock with a signed overflow. Wakeups
+  are now clamped to +-1e18 ns at save time.
+- The prefs binding first included the floppy and CD-ROM lists, but
+  SonyInit/CDROMInit add their default entries after the restore checks the
+  binding; floppies are now compared by `FLPB` after InitAll.
+- The disk partition (start, size) is set by DiskOpen, i.e. by the Mac, so
+  a restore cannot compare it with a fresh instance; it is checked to lie on
+  the medium instead.
 
 Not done / known limits:
 - A snapshot of a clone (or a second snapshot of the same origin) is
@@ -316,11 +384,11 @@ Not done / known limits:
   not copy-on-write; two clones writing the same Unix file see each
   other's writes.
 - slirp TCP connections do not survive a restore (section 4).
-- The base disk identity is size, mtime (files) and CRC32 of the first and
-  last 64 KB; other changes to a block-device base are not detected.
+- The base disk identity is sampled (section 5); a change to a
+  block-device base that misses the sampled blocks is not detected.
 - `pwrite()` from Mac memory at user address 0 fails with EFAULT on this
-  kernel (cause not investigated); macbox falls back to copying through a
-  256 KB buffer, which makes the write a few seconds slower.
+  kernel (cause not investigated; docs/known-issues.md); only page 0 goes
+  through a buffer now, the rest is written directly.
 - No S50macbox integration (no boot-time "restore if a snapshot exists"),
   and the snapshot and deltas live wherever the user puts them (on the
   initramfs they are lost at power-off).
@@ -330,3 +398,108 @@ Not done / known limits:
   all of macbox does. On a diskless machine the snapshot file's pages
   live in RAM, so the snapshot costs its non-zero size (about 3 MB here)
   in addition to the clones.
+- Tested as root only. The accounts work (macbox started as root, then
+  running as `--user`) is designed for (section 10) but not run: this
+  branch does not have it. Merge notes: call `snapshot_early_init()` after
+  `MacboxUserInit()` so the owner is known; keep `snapshot_resume()` after
+  `MacboxDropPrivileges()` (ExtFS forks are reopened there, as the user);
+  `load_user_xpram()` would overwrite a clone's restored XPRAM with
+  `~/.macbox/xpram` and make all clones share that file, so on a restore
+  it should keep the snapshot's XPRAM and `DELTA.xpram`.
+- The `PTY ` chunk of the Linux Terminal branch is accepted unvalidated (it
+  is optional); add its layout to `snap_validate` when the hooks are merged.
+- The fuzzer covers the validator, not the device restore functions (they
+  need Basilisk); those only see validated chunks through `SnapReader`. It
+  ran on a 64-bit host: the 32-bit pointer-wrap class is avoided by
+  construction (only lengths are compared), not by a 32-bit fuzz run.
+- A read-only floppy (accepted by the snapshot) was not tested.
+
+## 10. Security and trust
+
+A snapshot file holds all of the Mac's RAM (documents, typed passwords) and
+is executable code: restoring it runs its RAM image as the Mac, inside
+macbox. A delta holds the clone's disk writes. With the accounts work macbox
+starts as root, does its privileged set-up (RAM at address 0, the frame
+buffer, the disks, and so also the snapshot's RAM mapping and the deltas)
+and only then becomes the user. So snapshot files are judged against *the
+user macbox runs as* ("the owner": the accounts branch's `--user`, found
+through the weak `MacboxUserName()`, else the effective uid), whether macbox
+is root at that moment or not.
+
+Files macbox creates:
+- snapshot, its temporary file, screenshots: mode 0600, created with
+  `O_CREAT | O_EXCL | O_NOFOLLOW` under a temporary name in the snapshot
+  directory and renamed over the target (rename replaces a symlink, it never
+  writes through one);
+- deltas and `DELTA.xpram`: mode 0600, `O_NOFOLLOW`; an existing one must be
+  a regular file of the owner's with one link (its mode is reset to 0600);
+- the control FIFO: `mkfifo` 0600;
+- created by root on the owner's behalf: `fchown` to the owner.
+
+Directories: the snapshot directory, the FIFO's directory, the directory of
+a snapshot being restored and the directory of each delta must belong to
+the owner or root and must not be writable by group or others; every
+ancestor must be the same, or sticky (so a snapshot directory under /tmp is
+fine, /tmp itself is not).
+
+Loading a snapshot (`--restore`): the file must be a regular file (no
+symlink: `O_NOFOLLOW`), owned by the owner or root, not writable by group
+or others, with one hard link (a hard link to a root file planted in the
+user's directory is refused), in a trusted directory.
+
+The control FIFO: an existing path is used only if it is a FIFO of the
+owner's with mode 0600 (checked with `fstat` on the opened descriptor, the
+open uses `O_NOFOLLOW`); anything else is refused, not replaced. Its
+`snapshot`, `snapshot-exit` and `screenshot` commands take a file name in
+the snapshot directory (or a path whose directory is the snapshot
+directory); other paths, `.` names and names starting with `.` are refused.
+
+Validation (`snapshot_format.cpp`, no Basilisk dependencies) runs before
+anything in the snapshot is used:
+- header: magic, version, header CRC, state offset and length (at most
+  16 MB, inside the file), RAM size, RAM image page-aligned, after the
+  state, inside the file (so a mapping never reaches past the end of the
+  file, which would be SIGBUS);
+- chunk table: lengths compared with the bytes left (never pointer sums
+  that could wrap on a 32-bit machine), padding inside the area, no
+  duplicate tags, no trailing bytes, at most 64 chunks;
+- every chunk exactly, with the layout of its device's save code: every
+  count is capped; the CPU register block lies in Mac RAM; scratch and
+  screen addresses are page-aligned and above Mac RAM+ROM; screen depth,
+  size, row length and mapping length agree; ADB queue indices are inside
+  their buffers; saved C++ bools copied raw are 0 or 1; Time Manager
+  wakeups and the uptime are bounded; ExtFS items form a tree (root items
+  first, every parent earlier in the list, unique ids below `next_cnid`),
+  every name is one path component (no `/`, `.`, `..`, at most 255
+  bytes), depth at most 128 and path at most 512 bytes; open forks name an
+  existing item with mode -1/O_RDONLY/O_WRONLY/O_RDWR and an FCB offset
+  inside the FCB buffer (checked against the live RAM image again in
+  `ExtFSSnapshotRestore`).
+The device restore functions still bounds-check every read (`SnapReader`)
+and check what depends on this instance (drive counts, disk layout, video
+mode index, screen geometry). macbox also runs the validator over the state
+it is about to write, so a save function whose layout drifted from the
+validator fails at the snapshot, not at a later restore.
+
+Fuzzing: `tools/snapshot/fuzz/run.sh SNAPSHOT [N]` builds the validator for
+the host with AddressSanitizer and UBSan and mutates a real snapshot N
+times (header fields, chunk lengths, chunk contents, the FCB words in the
+RAM image, truncated files; the state is copied into a buffer of exactly
+its length as macbox reads it). Result: section 9. The device restore
+functions themselves are not part of the host build; they consume only
+validated chunks through `SnapReader`.
+
+Media: only `disk` prefs go through the copy-on-write overlay. A floppy
+that is writable (an image opened read-write with a disk in the drive)
+makes the snapshot wait ("a writable floppy disk is inserted"); use
+`floppy *PATH` or a read-only image. Floppy images are part of the prefs
+binding and of the identity check (`FLPB`). CD-ROMs with a medium are
+refused as before; the ExtFS directory is shared, as before.
+
+Remaining trust limits:
+- Snapshots are authenticated only by who owns the file; there is no
+  signature. Anyone who can write a snapshot the owner trusts (the owner,
+  root) can run code as the Mac of whoever restores it.
+- The ancestors of a trusted directory are checked once at start; a
+  directory owned by the user can of course be changed by the user.
+- A macbox started without snapshot options takes no lock on a frozen base.

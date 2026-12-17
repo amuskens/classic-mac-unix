@@ -237,4 +237,9 @@ CD-ROM media, sound, serial I/O, UDP tunnel and open `.LinuxPTY` sessions
 at snapshot time (the snapshot waits), S50macbox integration, real
 hardware. The ExtFS directory is shared by all clones (not copy-on-write).
 `pwrite()` from Mac memory at address 0 returns EFAULT on this kernel;
-macbox copies through a buffer instead (not investigated).
+macbox copies page 0 through a buffer and writes the rest directly (the
+kernel cause was not investigated). Snapshot files and deltas are
+created 0600 and only trusted snapshots are loaded (docs/snapshots.md
+section 10); writable floppies make the snapshot wait. The base-disk
+identity is sampled, not a full hash. Snapshots have no signature: trust
+is by file ownership.

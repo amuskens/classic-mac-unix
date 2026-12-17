@@ -148,7 +148,7 @@ def calibrate():
     home(); shot("cal0")
     move(400, 300); shot("cal1")
     w, h, a = ppm(f"{OUT}/cal0.ppm"); _, _, b = ppm(f"{OUT}/cal1.ppm")
-    pts = [(i % w, i // w) for i in range(0, w * h) if a[i*3:i*3+3] != b[i*3:i*3+3] and (i % w > 30 or i // w > 30)]
+    pts = [(i % w, i // w) for i in range(0, w * h) if a[i*3:i*3+3] != b[i*3:i*3+3] and i // w > 24]	# below the menu bar (its clock changes)
     if not pts:
         note("calibration: pointer did not move"); return False
     tx, ty = min(p[0] for p in pts), min(p[1] for p in pts)
@@ -193,23 +193,31 @@ def timed_md5(out):
        f"echo FULLHASH $(cat {out}) $(blockdev --getsize64 /dev/sda 2>/dev/null) bytes in $(echo \"$t0 $t1\" | awk '{{printf \"%.1f\", $2-$1}}') s", 1800)
 # (the base is hashed after the origin's snapshot, when it is frozen)
 
-# 1. cold boot + snapshot at the Finder, then exit
+# 1. cold boot + snapshot at the Finder, then exit. The test image was not
+# shut down cleanly, so the Finder starts with an alert; the driver
+# dismisses it with Return, waits until the screen shows the desktop, and
+# then asks for the snapshot through the control FIFO (robust against a
+# slow host, unlike a fixed delay)
 note("origin: cold boot to the Finder, snapshot, exit")
-sh(f"({MB} --snapshot-save /root/s/finder.msnap --snapshot-when finder:10 --snapshot-exit > /root/s/origin.log 2>&1 & echo $! > /root/s/origin.pid; wait $!; echo origin exit $? >> /root/s/origin.log) & sleep 1")
-# The test image was not shut down cleanly, so the Finder starts with an
-# alert; dismiss it with Return before the snapshot (taken 10 s after the
-# Finder first goes idle)
+sh(f"({MB} --snapshot-ctl /root/s/origin.ctl --snapshot-when ctl > /root/s/origin.log 2>&1 & echo $! > /root/s/origin.pid; wait $!; echo origin exit $? >> /root/s/origin.log) & sleep 1")
 wait_log("/root/s/origin.log", "Finder idle", 400, "/root/s/origin.pid")
 def alert_up(path):
     w, h, px = ppm(path)
     return all(px[(120*w+x)*3] > 200 for x in range(210, 590, 7))	# the alert's white box
-for i in range(16):
+def desktop_up(path):
+    w, h, px = ppm(path)
+    return all(px[(10*w+x)*3] > 200 for x in range(300, 500, 5))	# the white menu bar
+for i in range(40):
     shot("origin-finder")
     if alert_up(f"{OUT}/origin-finder.ppm"):
-        monitor("sendkey ret"); time.sleep(1.5); shot("origin-finder"); note("origin: alert dismissed"); break
-    time.sleep(0.5)
+        monitor("sendkey ret"); time.sleep(2); note("origin: alert dismissed")
+    elif desktop_up(f"{OUT}/origin-finder.ppm"):
+        note("origin: desktop up"); break
+    time.sleep(2)
 else:
-    note("origin: no alert seen")
+    note("origin: desktop not seen")
+time.sleep(10)
+sh("echo snapshot-exit finder.msnap > /root/s/origin.ctl")
 wait_log("/root/s/origin.log", "origin exit", 400)
 sh("grep -E 'macbox: (Finder|snapshot|kernel|overlay)|postponed|ERROR|SIG|exit' /root/s/origin.log | tail -30; ls -ls /root/s; du -k /root/s")
 if not os.path.exists(OUT) or b"written to" not in open(f"{OUT}/serial.log", "rb").read():
