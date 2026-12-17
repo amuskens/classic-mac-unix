@@ -50,6 +50,8 @@
 #             at before Penguin (default 640x480; "none" leaves Display
 #             Preferences alone): scripts/mac-display-colors.py makes it
 #             start in 256 colours instead of 256 grays
+#   MAC_APPS  0: do not install Linux Terminal and Linux Toolbox into the
+#             macbox volume (default 1; scripts/install-mac-apps.sh)
 #   E2FSCK    static m68k e2fsck for the root (default out/e2fsck/e2fsck,
 #             built by scripts/build.sh); /init runs "e2fsck -p" on it
 #
@@ -160,6 +162,13 @@ H hdel ":$sysf:Preferences:Penguin Prefs" 2>/dev/null && echo "macbox volume: re
 H hdel ":$sysf:Startup Items:Boot Linux" 2>/dev/null && echo "macbox volume: removed Boot Linux" || true
 H hdel ":Shutdown Check" 2>/dev/null && echo "macbox volume: removed Shutdown Check" || true
 H humount >/dev/null
+# Linux Terminal (Apple menu) and the Remote Toolbox agent (Startup Items).
+# Safe here: this volume only ever runs inside macbox. Needs Retro68 to build
+# them the first time (scripts/install-mac-apps.sh); MAC_APPS=0 skips it.
+if [ "${MAC_APPS:-1}" = 1 ]; then
+    HFS_HOME=$hfshome scripts/install-mac-apps.sh "$work/mac.hfs" ||
+        echo "make-hda: WARNING: Linux Terminal / Linux Toolbox not installed (scripts/install-mac-apps.sh failed)"
+fi
 python3 scripts/mac-shutdown-warning.py "$work/mac.hfs" --off
 # macbox's screen in 256 colours (Display Preferences 'scrn' for this size)
 [ "$screen" = none ] || python3 scripts/mac-display-colors.py "$work/mac.hfs" --colors --size "$screen"

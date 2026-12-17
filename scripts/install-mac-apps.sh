@@ -14,6 +14,8 @@
 # images/system753.dsk itself is never written. Stop QEMU first: the
 # overlay is locked while it runs (qemu-img then refuses, nothing changes).
 # Needs hfsutils (hmount/hcopy) and, for the overlay, qemu-img, qemu-io and python3.
+# HFS_HOME: HOME for the hfsutils commands only (they keep their current
+# volume in $HOME/.hcwd); scripts/make-hda.sh passes its own.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BASE=${DISK:-images/system753.dsk}
@@ -29,25 +31,26 @@ TBX_DEST=":System Folder:Startup Items"
 [ -f "$TBX" ] && [ "$TBX" -nt tools/toolbox/main.c ] && [ "$TBX" -nt macbox/rtb_proto.h ] ||
     NO_TEST=1 tools/toolbox/build.sh >/dev/null
 
+H() { HOME=${HFS_HOME:-$HOME} "$@"; }
 install_into() { # raw image
     local img=$1
     case "$(cd "$(dirname "$img")" && pwd -P)/$(basename "$img")" in
         "$(cd "$(dirname "$BASE")" && pwd -P)/$(basename "$BASE")")
             echo "refusing to modify the base image $BASE (use --copy)"; exit 1;;
     esac
-    hmount "$img" >/dev/null
-    trap 'humount >/dev/null 2>&1 || true' RETURN
-    hdel "$DEST:Linux Terminal" 2>/dev/null || true
-    hcopy -m "$APP" "$DEST:Linux Terminal"
-    hattrib -t APPL -c LTRM "$DEST:Linux Terminal"
+    H hmount "$img" >/dev/null
+    trap 'H humount >/dev/null 2>&1 || true' RETURN
+    H hdel "$DEST:Linux Terminal" 2>/dev/null || true
+    H hcopy -m "$APP" "$DEST:Linux Terminal"
+    H hattrib -t APPL -c LTRM "$DEST:Linux Terminal"
     echo "installed Linux Terminal in $img:"
-    hls -l "$DEST" | grep -i "linux terminal"
-    hdel "$TBX_DEST:Linux Toolbox" 2>/dev/null || true
-    hcopy -m "$TBX" "$TBX_DEST:Linux Toolbox"
-    hattrib -t APPL -c LTBX "$TBX_DEST:Linux Toolbox"
+    H hls -l "$DEST" | grep -i "linux terminal"
+    H hdel "$TBX_DEST:Linux Toolbox" 2>/dev/null || true
+    H hcopy -m "$TBX" "$TBX_DEST:Linux Toolbox"
+    H hattrib -t APPL -c LTBX "$TBX_DEST:Linux Toolbox"
     echo "installed Linux Toolbox in $img:"
-    hls -l "$TBX_DEST" | grep -i "linux toolbox"
-    humount >/dev/null
+    H hls -l "$TBX_DEST" | grep -i "linux toolbox"
+    H humount >/dev/null
     trap - RETURN
 }
 
