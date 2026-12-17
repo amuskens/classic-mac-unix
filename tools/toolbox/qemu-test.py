@@ -380,11 +380,11 @@ if want("clip"):
 
 if want("perm"):
     sh("adduser -D -H -s /bin/sh tester 2>/dev/null; id tester")
-    rc, out = sh("chpst -u tester mactool ping")
+    rc, out = sh("MACBOX_TOOLBOX=/run/macbox/0/toolbox chpst -u tester mactool ping")
     record("other user, private socket dir -> exit 77", rc == 77, f"rc={rc} {out.strip()[-80:]}")
     # open the file permissions up: SO_PEERCRED must still refuse
     sh("chmod 755 /run/macbox/0; chmod 666 /run/macbox/0/toolbox")
-    rc, out = sh("chpst -u tester mactool ping")
+    rc, out = sh("MACBOX_TOOLBOX=/run/macbox/0/toolbox chpst -u tester mactool ping")
     rc2, log2 = sh("grep -c 'refused a connection from another user' /var/log/macbox.log")
     sh("chmod 700 /run/macbox/0; chmod 600 /run/macbox/0/toolbox")
     record("other user, open socket -> SO_PEERCRED refuses (exit 69)", rc == 69 and log2.strip().endswith(("1", "2", "3")),

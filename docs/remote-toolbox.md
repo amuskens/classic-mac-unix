@@ -260,8 +260,42 @@ Linux paths of shared-folder files only.
 
 ## Status
 
-Implemented: everything in Phase 1 above. See the test log referenced in
-the stream report for what ran on QEMU. Not done:
+Implemented: everything in Phase 1 above. Tested on QEMU q800 (128 MB,
+System 7.5.3, host load around 40-60) with `tools/toolbox/qemu-test.py`:
+
+| check | result |
+|---|---|
+| `mactool ping`, `mactool selftest` (12 malformed frames + truncated one), macbox alive after | pass |
+| `macalert` with é and curly quotes in the info text; Return -> exit 0 | pass (screenshot 02) |
+| `macalert -b Yes -b No -b Maybe`, pointer moved onto "No" through the QEMU monitor, click -> exit 1 | pass (03) |
+| `macask`: typed `Caf` Option-e e ` ` Option-[ `Mac` Option-Shift-[ -> stdout bytes `43 61 66 c3 a9 20 e2 80 9c 4d 61 63 e2 80 9d 0a` ("Café “Mac”") | pass (04) |
+| `macdialog` title, text, two fields, two checkboxes -> `user='anders' shell='/bin/sh' admin='0' ssh='1'` | pass (05) |
+| `macfile open --dir /home/mac/Projects` -> `/home/mac/Projects/readme.txt`; `macfile save --name report.txt` -> `/home/mac/report.txt` | pass (06, 07) |
+| Linux program killed while its alert is up -> the alert closes | pass (08, 09) |
+| `macalert -t 4` -> exit 124 | pass |
+| `maccopy` of "From Linux: café “double” ‘single’ naïve — done…", Command-V in Note Pad shows it | pass (11) |
+| typed ö and ’ in Note Pad, Select All, Copy, `macpaste` -> the UTF-8 of both texts | pass (12) |
+| `perm`: user `tester` -> `/run/macbox/0/toolbox` in its 0700 directory -> exit 77; directory 0755 and socket 0666 -> `SO_PEERCRED` disconnects it (exit 69, one "refused a connection from another user" line in the log); no socket -> exit 69 | pass |
+
+Runs (screenshots, `serial.log` and `results.txt` under `out/<run>/`,
+not committed):
+
+* `rtb-qemu3`: this branch (main + Linux Terminal + this stream), main's
+  kernel. All the checks above except `perm` pass.
+* `rtb-int1` / `rtb-int2`: this branch merged with the integration branch
+  (`worktree-wf_1288fd86-654-1` at 37190a9; the merge had no conflicts),
+  integration kernel (patches 0001 and 0002, Mac personality). `rtb-int1`
+  passed every check except `perm`, whose test was wrong at the time (the
+  other user looked for its own `/run/macbox/1000`). `rtb-int2` reran
+  `ping,perm` with the fixed test: all pass.
+* `rtb-qemu4`: the same code on main's kernel failed. The agent stopped
+  polling ("Mac agent not running" after 73 s) and the Mac clock in the
+  menu bar stayed at the same minute from 73 s to 168 s: `Ticks` stopped.
+  This looks like the main-kernel tick stall that the integration branch
+  fixes, not a Remote Toolbox fault. It did not happen on the integration
+  kernel.
+
+Not done:
 
 * masked password entry in `macask` (`RTB_F_PASSWORD` is reserved and
   refused);
@@ -269,4 +303,11 @@ the stream report for what ran on QEMU. Not done:
 * edit-field values longer than 255 bytes (Dialog Manager `GetDialogItemText`);
 * very long messages are clipped to about half the screen height, not
   scrolled;
-* real-hardware and LC II (10 MB) runs: only QEMU q800 was tested.
+* the "agent not running" path (requests fail after 60 s with exit 69) and
+  the agent's Quit/goodbye path were not exercised by the test;
+* runs on the LC II (10 MB) floor (MAME), on Snow or on real hardware:
+  only QEMU q800 was tested. The kernel Mac personality was tested only in
+  the merge with the integration branch (runs `rtb-int1`/`rtb-int2`);
+* on main's kernel the test can fail when `Ticks` stalls (run `rtb-qemu4`). Memory cost:
+  macbox +1 thread (64 KB stack) and small buffers; the agent's partition
+  is 128 KB of Mac RAM; `mactool` is 520 KB on disk.
