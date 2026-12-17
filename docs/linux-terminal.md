@@ -208,10 +208,14 @@ PASS: Finder in front again
 15/15 passed
 ```
 
-Idle CPU is measured from macbox's utime+stime in /proc over 30 s; with
-the terminal open and idle it is the same as the Finder alone (2.9 % vs
-3.0 % in that run; 4.4 % and 7.4 % in two earlier runs on a busier host,
-no baseline taken then). Earlier runs also found two bugs that are fixed:
+A repeat run on the committed tree (macbox rebuilt) also passed 15/15;
+idle CPU there was 2.3 % with the terminal open against 6.1 % for the
+Finder alone before launch.
+
+Idle CPU is measured from macbox's utime+stime in /proc over 30 s. With
+the terminal open and idle it is within the noise of the Finder alone
+(2.9 % vs 3.0 %, and 2.3 % vs 6.1 %; 4.4 % and 7.4 % in two earlier runs
+on a busier host, no baseline taken then). Earlier runs also found two bugs that are fixed:
 the Quit item disabled by wrong MENU enable masks (Rez's MENU template
 takes a 31-bit item mask, bit i-1 = item i, plus a separate menu flag),
 and the test's own menu-highlight detector.
