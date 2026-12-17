@@ -12,7 +12,9 @@ OUT=$1; shift
 mkdir -p "$OUT"
 [ -f out/trapload/sys-load.dsk ] || { echo "run tools/trapload/make-disk.sh first"; exit 1; }
 SHOW='if mbload '${TIMEOUT:-600}'; then sleep 3; fi; echo ==macbox.log; grep -v "^  [ad][0-7] " /var/log/macbox.log; for f in /var/log/macbox.prof.* /home/*/macbox.prof.*; do [ -f $f ] && { echo "==prof $f"; cat $f; }; done; echo "==e""nd"'
-python3 scripts/qemu-test.py --ram 128 --disk out/trapload/sys-load.dsk --append "macbox $*" \
+# rootshell: mbload reads /proc/PID/mem of macbox, which runs as the login
+# user (not dumpable after the privilege drop): only root can read it
+python3 scripts/qemu-test.py --ram 128 --disk out/trapload/sys-load.dsk --append "macbox rootshell $*" \
     --kernel "${KERNEL:-out/vmlinux}" --initrd "${INITRD:-out/initramfs.cpio.gz}" \
     --out "$OUT" --timeout 600 -c "sleep 1" --icount "${ICOUNT:-6}" \
     --at "1:$SHOW" --wait-for "==end" --wait-secs 3000 >/dev/null 2>&1 || true

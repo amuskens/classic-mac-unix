@@ -30,9 +30,12 @@ ap.add_argument("--append", default="")
 ap.add_argument("--clicks", default="apple", help="apple: open About This Macintosh from the Apple menu; none")
 ap.add_argument("--skip-cold", action="store_true", help="skip the final plain cold boot")
 ap.add_argument("--hold", type=float, default=0, help="keep QEMU running this many seconds at the end")
+ap.add_argument("--user", help="run every macbox with --user USER (root drops privileges before the ROM, as macbox-start does); "
+                "the files then live in /home/USER/s, owned by USER")
 a = ap.parse_args()
 os.chdir(os.path.join(os.path.dirname(__file__), "../.."))
 os.makedirs(a.out, exist_ok=True)
+S = f"/home/{a.user}/s" if a.user else "/root/s"
 OUT = os.path.abspath(a.out)
 mon = f"{OUT}/monitor.sock"
 if os.path.exists(mon): os.unlink(mon)
@@ -74,6 +77,9 @@ def pump(marker=None, timeout=0.0):
 
 def sh(c, timeout=600, marker=None):
     """Type a command; wait for the marker (default: an echoed end tag)."""
+    if a.user:	# accounts run: the user's own directory instead of /root/s
+        c = (c.replace("/root/s", S).replace("/root/w", "/tmp/w").replace("/root/evil2", f"/home/{a.user}/evil2")
+              .replace("chown 0 ", f"chown {a.user} "))
     tag = f"@@done{int(time.time()*1000) % 100000}@@"
     qemu.stdin.write((c + f"; echo {tag[:6]}''{tag[6:]}\n").encode())
     ok = pump(tag.encode(), timeout)
@@ -186,6 +192,9 @@ note("shell prompt")
 P = "/etc/macbox/prefs"
 MB = "ulimit -s 512; mkdir -p /home/mac; mkdir -p -m 700 /root/s; cd /root; macbox --config " + P
 NEG = "cd /root; timeout -s KILL 60 macbox --config " + P	# a refusal ends macbox at once
+if a.user:
+    MB = (f"ulimit -s 512; mkdir -p -m 700 {S}; chown {a.user} {S}; cd {S}; macbox --config {P} --user {a.user}")
+    NEG = f"cd {S}; timeout -s KILL 60 macbox --config {P} --user {a.user}"
 sh("uname -a; cat /proc/cmdline; free; grep -c . /proc/cpuinfo >/dev/null; head -3 /proc/cpuinfo")
 def timed_md5(out):
     """MD5 of the whole base disk, timed (guest time from /proc/uptime)."""
@@ -271,7 +280,7 @@ except Exception as e:
 note("trust: file modes")
 sh("ls -la /root/s | grep -v '^total'")
 sh("for f in /root/s/finder.msnap /root/s/a.delta /root/s/a.delta.xpram /root/s/b.delta /root/s/b.ppm /root/s/a.ctl; do "
-   "m=$(stat -c %a $f); echo MODE $f $m; done")
+   "m=$(stat -c '%a %u:%g' $f); echo MODE $f $m; done")
 note("trust: control command targets (clone B)")
 sh("md5sum /etc/passwd > /tmp/passwd.md5; ln -sf /etc/passwd /root/s/evil.ppm; "
    "echo screenshot /etc/evil.ppm > /root/s/b.ctl; echo screenshot ../evil2.ppm > /root/s/b.ctl; "
@@ -331,7 +340,8 @@ sh("for c in a b; do kill -0 $(cat /root/s/$c.pid) 2>/dev/null && echo quit > /r
 # next idle point on the snapshot is postponed because the floppy is
 # writable. macbox is ended by its PID (a FIFO write blocks without a reader).
 note("trust: writable floppy")
-sh("dd if=/dev/zero of=/root/s/f.img bs=1k count=1440 2>/dev/null; chmod 600 /root/s/f.img; rm -f /root/s/fl.ctl")
+sh("dd if=/dev/zero of=/root/s/f.img bs=1k count=1440 2>/dev/null; chmod 600 /root/s/f.img; rm -f /root/s/fl.ctl"
+   + (f"; chown {a.user} /root/s/f.img" if a.user else ""))
 sh(f"({MB} --floppy /root/s/f.img --snapshot-save /root/s/fl.msnap --snapshot-when idle:2 > /root/s/fl.log 2>&1 & echo $! > /root/s/fl.pid); sleep 1")
 for i in range(8):
     time.sleep(15); shot(f"floppy-{i}")
