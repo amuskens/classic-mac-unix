@@ -1029,21 +1029,39 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 	const uint8_t *src = w->buf + (y - w->content.y0) * w->stride + (x0 - w->content.x0);
 	uint8_t *dst = s->pix + y * s->stride + x0;
 	int first = -1, last = -1;
+	/* src is the client's shared buffer, which the client (the Mac) writes
+	 * while we read it: every scan is bounded, each byte is read once, and
+	 * a row that changed back between the checks is simply "no change". */
+	const volatile uint8_t *vs = src;
 	if (w->lut_identity) {
 		if (row_equal(src, dst, n))
 			return 0;
-		for (first = 0; src[first] == dst[first]; first++)
-			;
-		for (last = n - 1; src[last] == dst[last]; last--)
-			;
-		memcpy(dst + first, src + first, last - first + 1);
+		for (first = 0; first < n; first++) {
+			uint8_t v = vs[first];
+			if (v != dst[first]) {
+				dst[first] = v;
+				break;
+			}
+		}
+		if (first == n)
+			return 0;
+		last = first;
+		for (int i = first + 1; i < n; i++) {
+			uint8_t v = vs[i];
+			if (v != dst[i]) {
+				dst[i] = v;
+				last = i;
+			}
+		}
 	} else {
-		for (int i = 0; i < n; i++)
-			if (w->lut[src[i]] != dst[i]) {
+		for (int i = 0; i < n; i++) {
+			uint8_t v = w->lut[vs[i]];
+			if (v != dst[i]) {
 				if (first < 0) first = i;
 				last = i;
-				dst[i] = w->lut[src[i]];
+				dst[i] = v;
 			}
+		}
 		if (first < 0)
 			return 0;
 	}

@@ -31,11 +31,15 @@ src/font_data.h: tools/mkfont.py
 	python3 tools/mkfont.py > $@
 
 HOSTCC  ?= cc
-test: $(OBJ)/test_render
+test: $(OBJ)/test_render $(OBJ)/test_race
 	mkdir -p $(OBJ)/shots && $(OBJ)/test_render $(OBJ)/shots
+	$(OBJ)/test_race
 $(OBJ)/test_render: src/test_render.c src/wm.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/wm.c src/gfx.c
+$(OBJ)/test_race: src/test_race.c src/wm.c src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_race.c src/wm.c src/gfx.c
 
 clean:
 	rm -rf $(OBJ) $(OUT)/desk $(CLIENTS:%=$(OUT)/%)
