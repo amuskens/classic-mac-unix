@@ -13,6 +13,29 @@ or 68040 with an MMU; the LC II is optional). See
 Quadra 800 (QEMU `q800`). Snow emulates the SE/30 and IIcx with a PMMU, for
 testing at the minimum spec.
 
+## Installing classic Mac OS (planned)
+
+Copland OS will ship without Apple's system software. On first setup, the
+user will choose one of three sources for the Mac OS installation in macbox.
+
+- **Download System 7.5.3 from Apple.** With the user's approval, fetch all
+  19 parts of the US English installer directly from Apple over HTTPS.
+  Verify each part against a known checksum, reassemble the installer image
+  and launch Apple's installer. If the download fails, offer a retry or
+  either offline option.
+- **Insert an installation CD.** Use the user's own compatible Mac OS CD,
+  such as Mac OS 7.6. Compatibility with 7.6 still needs testing.
+- **Insert installation floppies.** Start with the first disk of a compatible
+  set and prompt for each subsequent disk by name.
+
+All three paths should install to a new local Mac disk image and leave the
+source media untouched. Before release, review Apple's licence terms and
+test each installation path.
+
+The current [BlueSCSI boot process](docs/disk-boot.md) already needs a Mac OS
+volume to start Penguin and load Linux. Setup on a blank disk will therefore
+need a separate way to start the installer before the first Linux boot.
+
 ## Test hardware
 
 | machine | CPU / FPU | RAM max | video | network | soft power | emulator stand-in | what it tests |
