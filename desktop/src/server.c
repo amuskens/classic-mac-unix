@@ -39,6 +39,9 @@
 
 #include "wm.h"
 #include "clip.h"
+#include "route.h"
+
+static pid_t spawn_argv(char *const argv[]);
 
 #define MAX_CLIENTS 16
 #define MAX_INPUTS 8
@@ -54,6 +57,7 @@ typedef struct Client {
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
 	uint32_t dropped;	/* events the client did not read in time */
 	ClipPeer clip;		/* the session clipboard's view of it (clip.c) */
+	RoutePeer route;	/* its requests to open documents in app Macs (route.c) */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -591,6 +595,69 @@ static void clip_message_in(Client *c, const void *msg, size_t n)
 	clip_window_update();
 }
 
+/* Is NAME a profile macbox-app would take: a regular file (not a link) in
+ * /etc/macbox/apps, root's, that only root can write? */
+static int app_profile_ok(const char *name)
+{
+	char path[64];
+	struct stat st;
+	if (!route_app_ok(name))
+		return 0;
+	snprintf(path, sizeof path, "/etc/macbox/apps/%s", name);
+	return lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & (S_IWGRP | S_IWOTH));
+}
+
+/* A Mac asks to open a document in an app Mac (DESK_OPEN; route.c has the
+ * rules). The desktop runs `desk-app --open APP PATH [N]` as the session's
+ * user, without a shell; N is the launch of APP whose window is nearest the
+ * front (desk-app checks that it runs, else starts a new one). That window
+ * comes to the front now, as the user's choice (so it is handed the
+ * clipboard); a new launch's window comes to the front when it opens. */
+static void open_message_in(Client *c, const void *msg, size_t n)
+{
+	char app[DESK_APP_LEN], path[DESK_OPEN_PATH];
+	int err = route_check(&c->route, msg, n, c->clip.is_mac, client_front(c) && c->clip.used,
+			      sess_uid ? sess_home : "/root", now_ms(), app, path);
+	if (!err && !app_profile_ok(app)) {
+		err = ENOENT;
+		c->route.opens--;
+		c->route.refused++;
+	}
+	if (err) {
+		if (c->route.refused <= 5 || c->route.refused % 100 == 0)
+			LOG("refused to open a document for %s (pid %d): %s (%u refused)", c->name, c->pid,
+			    err == EPERM ? (c->clip.is_mac ? "its window is not in front, or the user has not used it"
+						 : "not a Mac") :
+			    err == EBUSY ? "too often" : err == ENOENT ? "no such application profile" : "malformed",
+			    c->route.refused);
+		send_error(c, err, "open refused");
+		return;
+	}
+	/* the launch of APP nearest the front (Mac windows of other clients) */
+	const char *titles[MAX_WINDOWS];
+	Win *wins[MAX_WINDOWS];
+	int nt = 0;
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->cl && wm_wins[i]->cl != c && (wm_wins[i]->flags & DESK_WF_RAW) &&
+		    !(wm_wins[i]->flags & DESK_WF_NOCLOSE)) {
+			wins[nt] = wm_wins[i];
+			titles[nt++] = wm_wins[i]->title;
+		}
+	int launch = route_target(app, titles, nt);
+	char num[8];
+	snprintf(num, sizeof num, "%d", launch);
+	char *argv[] = { "/usr/bin/desk-app", "--open", app, path, num, NULL };
+	pid_t pid = spawn_argv(argv);
+	LOG("open from %s (pid %d): \"%s\" in %s (%s) by desk-app (pid %d)", c->name, c->pid, path, app,
+	    launch ? "a running launch" : "a new launch", (int)pid);
+	if (launch)
+		for (int i = 0; i < nt; i++)
+			if (route_target(app, &titles[i], 1) == launch) {
+				wm_select(wins[i]);
+				break;
+			}
+}
+
 static void client_message(int slot)
 {
 	Client *c = clients[slot];
@@ -603,6 +670,7 @@ static void client_message(int slot)
 		struct desk_title title;
 		struct desk_palette pal;
 		struct desk_clip clip;
+		struct desk_open open;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -682,6 +750,9 @@ static void client_message(int slot)
 		break;
 	case DESK_CLIP_WANT:
 		c->clip.want = 1;
+		break;
+	case DESK_OPEN:
+		open_message_in(c, &m, n);
 		break;
 	}
 }
@@ -790,7 +861,8 @@ static int user_groups(gid_t *g, int max)
 
 /* -------------------------------------------------------- session, menus */
 
-static pid_t spawn(const char *cmd)
+/* Run arguments from a Mac directly, never through the shell. */
+static pid_t spawn_argv(char *const argv[])
 {
 	pid_t pid = fork();
 	if (pid == 0) {
@@ -824,9 +896,16 @@ static pid_t spawn(const char *cmd)
 			if (chdir(sess_home) < 0 && chdir("/") < 0)
 				_exit(126);
 		}
-		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+		execv(argv[0], argv);
 		_exit(127);
 	}
+	return pid;
+}
+
+static pid_t spawn(const char *cmd)
+{
+	char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
+	pid_t pid = spawn_argv(argv);
 	VLOG("started \"%s\" (pid %d)", cmd, (int)pid);
 	return pid;
 }
@@ -1106,18 +1185,6 @@ void plat_command(int cmd)
  * macbox-app check the name again. */
 #define APPS_DIR "/etc/macbox/apps"
 
-static int app_name_ok(const char *n)
-{
-	size_t len = strlen(n);
-	if (len == 0 || len > 15 || n[0] == '-')
-		return 0;
-	for (size_t i = 0; i < len; i++)
-		if (!((n[i] >= 'A' && n[i] <= 'Z') || (n[i] >= 'a' && n[i] <= 'z') ||
-		      (n[i] >= '0' && n[i] <= '9') || n[i] == '-' || n[i] == '_'))
-			return 0;
-	return 1;
-}
-
 static int name_cmp(const void *a, const void *b) { return strcmp(a, b); }
 
 int plat_apps(char names[][DESK_TITLE_LEN], int max)
@@ -1131,7 +1198,7 @@ int plat_apps(char names[][DESK_TITLE_LEN], int max)
 		snprintf(path, sizeof path, APPS_DIR "/%s", e->d_name);
 		/* as macbox-app takes them: a regular file (not a link), root's,
 		 * that only root can write */
-		if (!app_name_ok(e->d_name) || lstat(path, &st) < 0 || !S_ISREG(st.st_mode) ||
+		if (!route_app_ok(e->d_name) || lstat(path, &st) < 0 || !S_ISREG(st.st_mode) ||
 		    st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)))
 			continue;
 		memcpy(names[n++], e->d_name, strlen(e->d_name) + 1);	/* (at most 15 characters) */
@@ -1148,7 +1215,7 @@ int plat_apps(char names[][DESK_TITLE_LEN], int max)
  * nobody root for this; macbox-app checks the caller and the profile. */
 void plat_app(const char *name)
 {
-	if (!app_name_ok(name))
+	if (!route_app_ok(name))
 		return;
 	if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
 		wm_note(name, "The application cannot start: macbox or the Mac ROM "

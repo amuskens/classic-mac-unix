@@ -10,7 +10,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = -m68030 -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = -m68030 -static
-SRCS     = main.c server.c wm.c gfx.c deskc.c clients.c clip.c
+SRCS     = main.c server.c wm.c gfx.c deskc.c clients.c clip.c route.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o)
 HDRS     = $(wildcard src/*.h)
 CLIENTS  = deskclock desktext deskbench
@@ -31,10 +31,11 @@ src/font_data.h: tools/mkfont.py
 	python3 tools/mkfont.py > $@
 
 HOSTCC  ?= cc
-test: $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip
+test: $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route
 	mkdir -p $(OBJ)/shots && $(OBJ)/test_render $(OBJ)/shots
 	$(OBJ)/test_race
 	$(OBJ)/test_clip
+	$(OBJ)/test_route
 $(OBJ)/test_render: src/test_render.c src/wm.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/wm.c src/gfx.c
@@ -44,6 +45,9 @@ $(OBJ)/test_race: src/test_race.c src/wm.c src/gfx.c $(HDRS)
 $(OBJ)/test_clip: src/test_clip.c src/clip.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_clip.c src/clip.c
+$(OBJ)/test_route: src/test_route.c src/route.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_route.c src/route.c
 
 clean:
 	rm -rf $(OBJ) $(OUT)/desk $(CLIENTS:%=$(OUT)/%)

@@ -38,6 +38,7 @@ enum {
 	DESK_CLIP_SET,		/* desk_clip: set the session clipboard (rules: clip.c) */
 	DESK_CLIP_GET,		/* desk_hdr: reply DESK_CLIP or DESK_ERROR (not for Macs) */
 	DESK_CLIP_WANT,		/* desk_hdr: send me the clipboard when my window comes to the front */
+	DESK_OPEN,		/* desk_open: open a document in an app Mac (rules: route.c); DESK_ERROR if refused */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -162,6 +163,22 @@ struct desk_clip {
 struct desk_flavor {
 	uint32_t type;
 	uint32_t len;		/* data bytes (without the padding) */
+};
+
+/*
+ * Opening a document in an app Mac (docs/app-macs.md section 6): a Mac (its
+ * macbox) asks the desktop to open the file PATH with the application APP,
+ * an app Mac profile in /etc/macbox/apps. The desktop checks the request
+ * (route.c) and runs `desk-app --open APP PATH [N]` as the session's user;
+ * N is the launch of APP whose window is nearest the front, if any.
+ */
+#define DESK_OPEN_PATH	960	/* path bytes, with the NUL */
+#define DESK_APP_LEN	16	/* an app Mac profile's name, with the NUL */
+
+struct desk_open {
+	struct desk_hdr h;
+	char app[DESK_APP_LEN];	/* profile name: [A-Za-z0-9_-], at most 15, not starting with - */
+	char path[DESK_OPEN_PATH];	/* absolute Linux path, in the session user's home */
 };
 
 #endif

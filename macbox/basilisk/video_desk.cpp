@@ -484,6 +484,27 @@ void DeskIdlePoint(M68kRegisters *r)
 	desk_close_pending = false;
 }
 
+/*
+ *  Opening documents across Macs (opendoc_macbox.cpp, rtb_macbox.cpp): ask
+ *  the desktop to open PATH in the app Mac APP. The desktop decides
+ *  (desktop/src/route.c: only while this Mac's window is in front and the
+ *  user works in it) and answers only with an error, which the input
+ *  thread ignores; its log says why.
+ */
+bool DeskOpenDoc(const char *app, const char *path)
+{
+	if (desk_fd < 0 || strlen(app) >= DESK_APP_LEN || strlen(path) >= DESK_OPEN_PATH)
+		return false;
+	struct desk_open m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_OPEN;
+	m.h.len = sizeof m;
+	m.h.win = desk_win;
+	strcpy(m.app, app);
+	strcpy(m.path, path);
+	return send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m;
+}
+
 void DeskVideoExit(void)
 {
 	if (desk_thread_active) {

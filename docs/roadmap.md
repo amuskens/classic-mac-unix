@@ -90,7 +90,7 @@ filter must not freeze the Finder, and a crashed app takes down only its own
 Mac. Inside one Mac, System 7 stays cooperative: Finder and Photoshop in the
 same Mac still take turns. The preemption comes from running separate Macs.
 
-The pieces exist but are not joined up:
+The desktop now connects these pieces.
 
 | piece | status |
 |---|---|
@@ -101,20 +101,14 @@ The pieces exist but are not joined up:
 | One clipboard for the session, between Macs and Linux, kept by the desktop (`TEXT`, `styl`, `PICT`; a Mac gets it only when the user brings its window forward) | on main ([desktop.md](desktop.md) "Clipboard") |
 | App Macs: a Mac that boots straight into one application on a shared frozen System disk, starts from a snapshot of the running application (clones in 0.2-0.35 s in QEMU, about 0.8 MB private memory each) and ends when the application quits (`doas macbox-app APP`) | on main ([app-macs.md](app-macs.md)); documents saved into ~/Mac stay there (ExtFS refuses to delete an open file, as HFS does) |
 | App Macs launched from the desktop's Applications menu, each in its own window, from a snapshot taken in a window | on main ([app-macs.md](app-macs.md) section 3, [desktop.md](desktop.md) section 5) |
+| Application menu, Command-Tab and opening shared documents from Finder in an app Mac | on main ([app-macs.md](app-macs.md) section 6), tested with SimpleText |
 
-Still to build:
-
-- **Working across Macs:** one menu bar or app switcher across them,
-  opening each other's documents (the clipboard between Macs is done). Two
-  Macs cannot open the same Mac disk read-write, so documents go through the
-  shared folder.
 - **Limits:** on a 68030 the CPU is shared, so two busy Macs each run at about
   half speed.
 
 ### What each app Mac runs
 
-Today every macbox boots a complete System 7.5.3 with the Finder. An app Mac
-would instead:
+An app Mac runs System 7.5.3 with the following changes.
 
 - **Boot straight into its app.** A System 7 disk's boot blocks name the
   startup application (normally "Finder"). macbox puts another name there
@@ -128,9 +122,8 @@ would instead:
   mainly costs the memory its app changes.
 - **Keep one ordinary Mac with the Finder** for browsing files and
   installing software. Some things expect a Finder (installers, "open
-  document" sent from the Finder, desk accessories, PrintMonitor). Opening a
-  document in that Finder must start the right app Mac, which means routing
-  "open document" between Macs.
+  document" sent from the Finder, desk accessories, PrintMonitor). The Finder
+  can launch an app Mac for a shared document or reuse a running one.
 
 ### Extensions in app Macs
 
@@ -227,8 +220,7 @@ How it fits:
   Finder (the boot blocks name the startup application), so the main Mac
   becomes a light shell for this Finder.
 - **It ties into one app per Mac:** opening a document from it starts the
-  right app Mac, which is the "open document" routing that section 3 needs
-  anyway.
+  right app Mac using the routing described in section 3.
 - **Real Finder still needed sometimes:** installers, desk accessories and
   Finder-specific Apple events still want the real Finder; keep it available.
 - **Costs:** each window update is a round trip between Linux and the Mac,

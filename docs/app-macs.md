@@ -182,5 +182,63 @@ resumed 0.14 s after its start.
   80: macbox-app reports that as a quit, and desk-app shows no note.
 - The application must be in the System Folder of the base disk, with a
   name of at most 15 characters.
-- One application per profile. Opening documents from the Finder Mac in
-  the right app Mac ("open document" routing) is not built.
+- One application per profile. The Finder can route a document when it
+  launches the application. If a local copy is already running, System 7
+  may send it the event directly.
+
+## 6. Opening documents across Macs
+
+From a built tree with QEMU, hfsutils, Retro68, the Quadra ROM and
+`images/system753.dsk`, run:
+
+```sh
+tools/appmacs/run-across-test.sh --interactive
+```
+
+Wait for the Finder, open **Unix** and double-click **Read Me.txt**.
+SimpleText starts in a separate Mac. Close the document with Command-W,
+bring the Finder forward and open it again. The same SimpleText Mac
+receives the document. Choose **Applications → SimpleText** for another
+instance. Use the menu at the right of the desktop bar to switch windows,
+or Command-Tab if the host passes it through. Close QEMU to finish.
+This test session uses temporary overlays and a RAM filesystem. Copy out
+anything you want to keep before quitting.
+
+Run `tools/appmacs/run-across-test.sh` without arguments for the automated
+test. It checks the Finder launch, text copied from the opened file,
+reuse of a running Mac, refusal of a symbolic link, switching, clipboard
+handoff and whether the app base disk stayed unchanged. Results and
+screenshots go in `out/across-test/`.
+
+### Routing a document
+
+The console Mac needs the current Linux Toolbox in Startup Items. The
+test installs it on a copy of the disk. On an existing installation,
+update it with `scripts/install-mac-apps.sh` while QEMU is stopped.
+A root-owned profile in `/etc/macbox/apps` opts in with the application's
+four-character creator code, for example `#@creator ttxt` for SimpleText.
+Use one profile per creator. Both Macs must share the same folder
+(`extfs ~/Mac` by default).
+
+When Finder launches a matching application with an open-documents Apple
+event, macbox asks Linux Toolbox to resolve the documents. Files on the
+Mac's own disk open locally. Shared files go to the desktop, which chooses
+the frontmost other launch of that profile or starts a new one. An older
+or missing agent leaves the launch local. Set `MACBOX_OPEN_IN_APPS=off`
+in the console macbox environment before startup to disable routing.
+
+The desktop accepts a request only from a front Mac that has received
+user input, at most eight requests per client in ten seconds. Selections
+of more than eight documents stay local. It runs
+`desk-app` with separate arguments as the desktop user. The receiving
+Mac walks the share without following symbolic links and sends an
+`odoc` Apple event when its startup application is in front. File names
+are limited to 31 bytes per component and the Mac path to 255 bytes.
+Delivery is asynchronous. Check the desktop and app logs for refusals.
+
+To open a file from the Linux shell in a new app Mac, use a path relative
+to the profile's shared folder:
+
+```sh
+doas /usr/sbin/macbox-app SimpleText --open "Read Me.txt"
+```

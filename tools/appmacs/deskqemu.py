@@ -1,0 +1,244 @@
+"""QEMU helpers for the desktop tests of app Macs (tools/appmacs/across-test.py).
+
+The same driving as tools/appmacs/desktop-test.py: a q800 booted with
+`desktop macbox rootshell`, a root shell on the serial console (QEMU logs it
+to OUT/serial.log), the QEMU monitor for screenshots, keys and the pointer
+(relative moves after pinning it to the top-left corner), and desk's log
+(desk runs verbose) for the windows on the screen.
+"""
+import os, re, socket, subprocess, threading, time
+
+
+class Desk:
+    def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
+                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False):
+        self.out = os.path.abspath(out)
+        os.makedirs(self.out, exist_ok=True)
+        self.sw, self.sh_ = (int(v) for v in geometry.split("x")[:2])
+        # (Unix socket paths must stay under 104 bytes: not in OUT)
+        self.mon = f"/tmp/amx-mon-{os.getpid()}.sock"
+        self.ser_path = f"/tmp/amx-ser-{os.getpid()}.sock"
+        for p in (self.mon, self.ser_path, f"{self.out}/serial.log"):
+            if os.path.exists(p): os.unlink(p)
+        self.results = []
+        self.report = open(f"{self.out}/report.txt", "w")
+        self.ovls = []
+        drives = []
+        for i, d in enumerate(disks):
+            ovl = f"{self.out}/disk{i}-overlay.qcow2"
+            subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(d), ovl],
+                           check=True)
+            self.ovls.append(ovl)
+            drives += ["-drive", f"file={ovl},format=qcow2,if=none,id=d{i}", "-device", f"scsi-hd,drive=d{i},scsi-id={i}"]
+        self.qemu = subprocess.Popen(
+            ["qemu-system-m68k", "-M", "q800", "-m", str(ram), "-kernel", kernel, "-initrd", initrd,
+             "-append", "console=tty0 console=ttyS0 " + append, "-g", geometry,
+             "-chardev", f"socket,id=s0,path={self.ser_path},server=on,wait=off,logfile={self.out}/serial.log",
+             "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", "user,model=dp83932"] + drives + ([] if interactive else ["-display", "none"]),
+            stdin=subprocess.DEVNULL, stdout=open(f"{self.out}/qemu.out", "wb"), stderr=subprocess.STDOUT)
+        self.ser = None
+        self.ptr = [0, 0]
+
+    # ------------------------------------------------------------ report
+    def note(self, text):
+        print(text, flush=True)
+        self.report.write(text + "\n"); self.report.flush()
+
+    def step(self, name, ok, detail=""):
+        self.results.append((name, bool(ok)))
+        self.note(f"{'PASS' if ok else 'FAIL'}: {name}{(' - ' + detail) if detail else ''}")
+
+    # ------------------------------------------------------------ QEMU
+    def monitor(self, cmd, wait=0.1):
+        for _ in range(50):
+            try:
+                s = socket.socket(socket.AF_UNIX); s.connect(self.mon); break
+            except OSError: time.sleep(0.2)
+        s.sendall(cmd.encode() + b"\n"); time.sleep(wait)
+        s.settimeout(0.03); out = b""
+        try:
+            while True:
+                d = s.recv(65536)
+                if not d: break
+                out += d
+        except OSError: pass
+        s.close()
+        return out.decode(errors="replace")
+
+    def serial(self):
+        if self.ser is None:
+            for _ in range(100):
+                try:
+                    self.ser = socket.socket(socket.AF_UNIX); self.ser.connect(self.ser_path); break
+                except OSError: self.ser = None; time.sleep(0.2)
+            def drain(sk):	# (QEMU logs to serial.log; an unread socket stalls the port)
+                while True:
+                    try:
+                        if not sk.recv(65536): break
+                    except OSError: break
+            threading.Thread(target=drain, args=(self.ser,), daemon=True).start()
+        return self.ser
+
+    def log_text(self, start=0):
+        try:
+            with open(f"{self.out}/serial.log", "rb") as f:
+                f.seek(start)
+                return f.read().decode(errors="replace")
+        except OSError: return ""
+
+    def sh(self, cmd, timeout=120):
+        """Run a shell command on the root serial console; return its output."""
+        tag = f"@@{time.time_ns() % 10**9}"
+        p = f"{self.out}/serial.log"
+        start = os.path.getsize(p) if os.path.exists(p) else 0
+        self.serial().sendall(f"echo {tag}B; {cmd}; echo {tag}E\n".encode())
+        end = time.time() + timeout
+        while time.time() < end:
+            m = re.search(re.escape(tag) + r"B\r?\n(.*?)" + re.escape(tag) + "E", self.log_text(start), re.S)
+            if m: return re.sub(r"\x1b\[[0-9;]*m", "", m.group(1).replace("\r", ""))
+            time.sleep(0.5)
+        return ""
+
+    def screen(self, name=None):
+        ppm = f"{self.out}/cur.ppm"
+        if os.path.exists(ppm): os.unlink(ppm)
+        self.monitor(f"screendump {ppm}", 0.5)
+        for _ in range(20):
+            if os.path.exists(ppm) and os.path.getsize(ppm) > 1000: break
+            time.sleep(0.2)
+        data = open(ppm, "rb").read()
+        if name:
+            subprocess.run(["sips", "-s", "format", "png", ppm, "--out", f"{self.out}/{name}.png"], capture_output=True)
+        os.unlink(ppm)
+        m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
+        return int(m.group(1)), int(m.group(2)), data[m.end():]
+
+    def key(self, k, wait=0.3):
+        self.monitor(f"sendkey {k}", wait)
+
+    def type(self, text):
+        names = {" ": "spc", ".": "dot", ",": "comma", "-": "minus", "/": "slash"}
+        for ch in text:
+            if ch.isupper(): self.key(f"shift-{ch.lower()}", 0.15)
+            else: self.key(names.get(ch, ch), 0.15)
+
+    # ------------------------------------------------------------ pointer
+    def ptr_home(self):
+        for _ in range(int(max(self.sw, self.sh_) / 100) + 4): self.monitor("mouse_move -120 -120", 0.05)
+        time.sleep(0.5)
+        self.ptr[0] = self.ptr[1] = 0
+
+    def ptr_to(self, x, y):
+        dx, dy = x - self.ptr[0], y - self.ptr[1]
+        while dx or dy:
+            sx = max(-60, min(60, dx)); sy = max(-60, min(60, dy))
+            self.monitor(f"mouse_move {sx} {sy}", 0.05)
+            dx -= sx; dy -= sy
+        self.ptr[0], self.ptr[1] = x, y
+        time.sleep(0.5)
+
+    def press(self): self.monitor("mouse_button 1", 0.3)
+    def release(self): self.monitor("mouse_button 0", 0.3)
+
+    def click(self, x, y, double=False):
+        self.ptr_to(x, y)
+        for _ in range(2 if double else 1):
+            self.monitor("mouse_button 1", 0.05); self.monitor("mouse_button 0", 0.1)
+        time.sleep(0.5)
+
+    # ------------------------------------------------------------ the desktop
+    def desk_log(self): return self.sh("cat /run/desk/desk.log")
+
+    def windows(self):
+        """{id: (title, x0, y0, w, h, closebox)} of the Mac windows still open (desk's log)"""
+        log = self.desk_log()
+        wins, by_pid = {}, {}
+        for m in re.finditer(r'client .*? \(pid (\d+)\): Mac window (\d+) "(.*?)" (\d+)x(\d+) at (\d+),(\d+)(, close box)?'
+                             r'|client .*? \(pid (\d+)\) gone', log):
+            if m.group(2):
+                k = int(m.group(2))
+                wins[k] = (m.group(3), int(m.group(6)), int(m.group(7)), int(m.group(4)), int(m.group(5)), bool(m.group(8)))
+                by_pid[m.group(1)] = k
+            else:
+                k = by_pid.pop(m.group(9), None)
+                if k is not None: wins.pop(k, None)
+        return wins
+
+    def window(self, title):
+        return next((w for i, w in sorted(self.windows().items()) if w[0] == title), None)
+
+    def front(self):
+        """The front window's title: desk's stats (SIGUSR1) mark it"""
+        self.sh("kill -USR1 $(ps -o pid,args | awk '$2 == \"/usr/bin/desk\" { print $1; exit }'); sleep 0.5")
+        out = self.sh("grep -E 'window [0-9]+ \".*\" at .* front' /run/desk/desk.log | tail -1")
+        m = re.search(r'window \d+ "(.*?)" at', out)
+        return m.group(1) if m else None
+
+    def wait_for(self, pred, timeout, every=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            r = pred()
+            if r: return r
+            time.sleep(every)
+        return None
+
+    def wait_log(self, log, pattern, timeout, every=3, count=1):
+        end = time.time() + timeout
+        while time.time() < end:
+            n = self.sh(f"grep -c -E '{pattern}' {log} 2>/dev/null").strip()
+            if n.isdigit() and int(n) >= count:
+                return True
+            time.sleep(every)
+        return False
+
+    def finish(self):
+        if self.qemu.poll() is not None:
+            self.cleanup()
+            return
+        try: self.note("== desk.log (tail):\n" + "\n".join(self.desk_log().splitlines()[-40:]))
+        except Exception: pass
+        try: self.monitor("quit")
+        except Exception: pass
+        try: self.qemu.wait(15)
+        except Exception: self.qemu.kill()
+        self.cleanup()
+
+    def cleanup(self):
+        for p in (self.mon, self.ser_path):
+            if os.path.exists(p): os.unlink(p)
+
+
+def dark(img, x0, x1, y0, y1):
+    w, h, px = img
+    n = 0
+    for y in range(max(y0, 0), min(y1, h)):
+        for x in range(max(x0, 0), min(x1, w)):
+            i = (y * w + x) * 3
+            if px[i] + px[i + 1] + px[i + 2] < 200: n += 1
+    return n
+
+
+def white(img, x0, x1, y0, y1):
+    w, h, px = img
+    n = t = 0
+    for y in range(max(y0, 0), min(y1, h), 2):
+        for x in range(max(x0, 0), min(x1, w), 2):
+            i = (y * w + x) * 3
+            t += 1
+            if px[i] > 240 and px[i + 1] > 240 and px[i + 2] > 240: n += 1
+    return n / t if t else 0
+
+
+def leftmost_dark(img, x0, x1, y0, y1):
+    """the leftmost column with a dark pixel in the area, or None"""
+    w, h, px = img
+    for x in range(max(x0, 0), min(x1, w)):
+        for y in range(max(y0, 0), min(y1, h)):
+            i = (y * w + x) * 3
+            if px[i] + px[i + 1] + px[i + 2] < 200: return x
+    return None
+
+
+def finder_in(img, x0, y0, w):
+    """The Finder's menu bar at the top of a Mac screen whose top-left is x0,y0"""
+    return dark(img, x0 + 30, x0 + w - 30, y0 + 1, y0 + 2) < 40 and 40 < dark(img, x0 + 205, x0 + 260, y0 + 3, y0 + 16) < 400

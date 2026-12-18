@@ -1384,6 +1384,13 @@ static void ctl_poll(M68kRegisters *r)
 		*nl = 0;
 		char cmd[32] = "", arg[900] = "";
 		sscanf(buf, "%31s %899s", cmd, arg);
+		if (!strncmp(buf, "open ", 5)) {
+			// open REL: a document of the shared folder in an app Mac's
+			// application (opendoc_macbox.cpp); the name may have spaces
+			extern void OpenDocQueue(const char *rel, const char *from);
+			OpenDocQueue(buf + 5, "control FIFO");
+			cmd[0] = arg[0] = 0;		// (nothing more to do below)
+		}
 		std::string name;
 		bool is_snap = !strcmp(cmd, "snapshot") || !strcmp(cmd, "snapshot-exit");
 		if ((is_snap || !strcmp(cmd, "screenshot")) && (!*arg || !target_name(arg, name))) {

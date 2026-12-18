@@ -218,4 +218,126 @@ macbox_close_stub:
 		moveml	%sp@+,%d0-%d7/%a0-%a6
 		rtr				| CCR and PC as before
 
+/*
+ *  macbox_odoc_stub: an app Mac opens a document (opendoc_macbox.cpp,
+ *  docs/app-macs.md section 6). Entered like macbox_close_stub (the PC of
+ *  an idle point's EMUL_OP is pointed here, the real one is kept in
+ *  macbox_odoc_ae+0). Sends the front process (the application) an
+ *  'aevt'/'odoc' Apple event whose direct object is a list with the FSSpec
+ *  of the full Mac path at macbox_odoc_ae+12 (a Str255), with kAENoReply,
+ *  and returns with every register and the CCR as they were. The result
+ *  goes to macbox_odoc_ae+4, +8 counts the runs.
+ *
+ *  Frame: AEDescs list -32, reply -24, event -16, target -8; PSN -40;
+ *  FSSpec (70 bytes) -112.
+ */
+		.globl	macbox_odoc_stub
+		.type	macbox_odoc_stub,@function
+macbox_odoc_stub:
+		lea	%sp@(-6),%sp		| room for CCR + PC (lea: CCR unchanged)
+		movew	%ccr,%sp@
+		movel	%a0,%sp@-
+		movel	macbox_odoc_ae,%a0
+		movel	%a0,%sp@(6)
+		movel	%sp@+,%a0
+		moveml	%d0-%d7/%a0-%a6,%sp@-
+		link	%a6,#-112
+		lea	%a6@(-32),%a0		| the four AEDescs: null
+		moveq	#7,%d0
+1:		clrl	%a0@+
+		dbra	%d0,1b
+		clrw	%sp@-			| FSMakeFSSpec(0, 0, path, &spec)
+		clrw	%sp@-
+		clrl	%sp@-
+		pea	macbox_odoc_ae+12
+		pea	%a6@(-112)
+		moveq	#1,%d0
+		.word	0xaa52			| _HFSDispatch
+		movew	%sp@+,%d7
+		bnew	8f
+		clrw	%sp@-			| AECreateList(NULL, 0, false, &list)
+		clrl	%sp@-
+		clrl	%sp@-
+		clrw	%sp@-
+		pea	%a6@(-32)
+		movew	#0x0706,%d0
+		.word	0xa816			| _Pack8 (Apple Event Manager)
+		movew	%sp@+,%d7
+		bnew	8f
+		clrw	%sp@-			| AEPutPtr(&list, 0, typeFSS, &spec, 70)
+		pea	%a6@(-32)
+		clrl	%sp@-
+		movel	#0x66737320,%sp@-
+		pea	%a6@(-112)
+		moveq	#70,%d0
+		movel	%d0,%sp@-
+		movew	#0x0a08,%d0
+		.word	0xa816
+		movew	%sp@+,%d7
+		bnew	8f
+		clrw	%sp@-			| GetFrontProcess(&psn)
+		pea	%a6@(-40)
+		moveq	#-1,%d0
+		movel	%d0,%sp@-
+		movew	#0x39,%sp@-
+		.word	0xa88f			| _OSDispatch
+		movew	%sp@+,%d7
+		bnew	8f
+		clrw	%sp@-			| AECreateDesc(typeProcessSerialNumber, &psn, 8, &target)
+		movel	#0x70736e20,%sp@-
+		pea	%a6@(-40)
+		moveq	#8,%d0
+		movel	%d0,%sp@-
+		pea	%a6@(-8)
+		movew	#0x0825,%d0
+		.word	0xa816
+		movew	%sp@+,%d7
+		bnew	8f
+		clrw	%sp@-			| AECreateAppleEvent('aevt', 'odoc', &target,
+		movel	#0x61657674,%sp@-	|   kAutoGenerateReturnID, kAnyTransactionID, &event)
+		movel	#0x6f646f63,%sp@-
+		pea	%a6@(-8)
+		movew	#-1,%sp@-
+		clrl	%sp@-
+		pea	%a6@(-16)
+		movew	#0x0b14,%d0
+		.word	0xa816
+		movew	%sp@+,%d7
+		bnew	8f
+		clrw	%sp@-			| AEPutParamDesc(&event, keyDirectObject, &list)
+		pea	%a6@(-16)
+		movel	#0x2d2d2d2d,%sp@-
+		pea	%a6@(-32)
+		movew	#0x0610,%d0
+		.word	0xa816
+		movew	%sp@+,%d7
+		bnew	8f
+		clrw	%sp@-			| AESend(&event, &reply, kAENoReply,
+		pea	%a6@(-16)		|   kAENormalPriority, kAEDefaultTimeout, NULL, NULL)
+		pea	%a6@(-24)
+		moveq	#1,%d0
+		movel	%d0,%sp@-
+		clrw	%sp@-
+		moveq	#-1,%d0
+		movel	%d0,%sp@-
+		clrl	%sp@-
+		clrl	%sp@-
+		movew	#0x0d17,%d0
+		.word	0xa816
+		movew	%sp@+,%d7
+8:		lea	%a6@(-32),%a2		| AEDisposeDesc() x 4 (null ones too)
+		moveq	#3,%d6
+2:		clrw	%sp@-
+		movel	%a2,%sp@-
+		movew	#0x0204,%d0
+		.word	0xa816
+		addql	#2,%sp
+		addql	#8,%a2
+		dbra	%d6,2b
+		movew	%d7,macbox_odoc_ae+4
+		addql	#1,macbox_odoc_ae+8
+		unlk	%a6
+		moveml	%sp@+,%d0-%d7/%a0-%a6
+		rtr				| CCR and PC as before
+
 		.section .note.GNU-stack,"",@progbits

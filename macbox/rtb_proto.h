@@ -48,6 +48,13 @@
 								   application exports its private scrap), read the scrap
 								   (the Linux text goes in), go back (the application gets
 								   it with its resume event) */
+#define RTB_T_OPEN_DOCS	7		/* macbox -> agent only: the Finder opened documents whose
+								   application has an app Mac (docs/app-macs.md section 6).
+								   Fields: AEDATA, AEREFCON (the launch's Apple event, flat),
+								   APPVREF, APPDIR, NAME (the application). The agent posts
+								   the event to itself and answers with a DOC field per
+								   document on the shared folder; it opens the others in the
+								   local application itself (after RTB_CS_PASS) */
 #define RTB_T_CLIP_SET	32
 #define RTB_T_CLIP_GET	33
 #define RTB_T_PING		34		/* reply: RTB_F_AGENT (u16 1/0), RTB_F_VERSION */
@@ -72,6 +79,8 @@
 #define RTB_F_CLIPTEXT	0x0D	/* CLIP_SET / CLIP_GET reply: the text */
 #define RTB_F_COMP		0x0E	/* agent reply: one path component, root first, repeatable */
 #define RTB_F_DIR		0x0F	/* FILE_*: start folder, a Linux path under the shared folder */
+#define RTB_F_DOC		0x10	/* OPEN_DOCS reply: a document on the shared folder, its Mac
+								   path "Volume:Folder:File" (MacRoman; Mac names have no ':') */
 /* integers / binary (>= 0x40) */
 #define RTB_F_BUTTONIDX	0x40	/* u16: reply: 0-based index of the button */
 #define RTB_F_DEFAULT	0x41	/* u16: index of the default button (Return) */
@@ -85,6 +94,11 @@
 #define RTB_F_VERSIONF	0x49	/* u16: PING reply: protocol version */
 #define RTB_F_CLIPTYPE	0x4A	/* u32 OSType of the clipboard data ('TEXT' only for now) */
 #define RTB_F_PASSWORD	0x4B	/* reserved: ASK with masked typing (not implemented) */
+#define RTB_F_AEDATA	0x4C	/* OPEN_DOCS: the Apple event's message buffer (binary) */
+#define RTB_F_AEREFCON	0x4D	/* u32 OPEN_DOCS: its eventRefCon */
+#define RTB_F_APPVREF	0x4E	/* u16 OPEN_DOCS: the application's FSSpec: vRefNum */
+#define RTB_F_APPDIR	0x4F	/* u32 OPEN_DOCS: ... parID (NAME: its name) */
+#define RTB_F_LOCAL		0x50	/* u16 OPEN_DOCS reply: documents opened in the local application */
 
 #define RTB_IS_STRING_TAG(t)	((t) < 0x40)
 
@@ -112,11 +126,15 @@
 #define RTB_DRVR_NAME	"\p.LinuxToolbox"
 #define RTB_CS_VERSION	300		/* Status: +10 'LTB1', +14 u16 protocol, +16 u32 max frame */
 #define RTB_CS_NEXT		301		/* Status: +2 buf.l +6 len.l +14 flags.w -> +10 count.l (0: nothing);
-						   flags bit 0: CANCEL frames only (a dialog is up) */
+						   flags bit 0: CANCEL frames only (a dialog is up)
+						   flags bit 1: agent handles OPEN_DOCS */
+#define RTB_NEXT_OPEN_DOCS 2
 #define RTB_CS_REPLY	310		/* Control: +2 buf.l +6 len.l */
 #define RTB_CS_REGISTER	311		/* Control: the agent is running */
 #define RTB_CS_GOODBYE	312		/* Control: the agent quits; open requests fail */
 #define RTB_CS_LOG		313		/* Control: +2 buf.l +6 len.l: a line for macbox's log */
+#define RTB_CS_PASS		314		/* Control: the agent launches an application itself: the next
+						   _Launch (within 3 s) is not diverted (OPEN_DOCS) */
 #define RTB_DRVR_SIG	0x4C544231UL	/* 'LTB1' */
 
 #endif

@@ -137,10 +137,16 @@ extern void RtbInstallDriver(void);
 // desktop window (video_desk.cpp): the close box's Shut Down request
 extern void DeskIdlePoint(M68kRegisters *r);
 extern bool desk_window_mode;
+// opening documents across Macs (opendoc_macbox.cpp): the _Launch patch's
+// EMUL_OP (0x71F0), and the idle point (install it; odoc in app Macs)
+extern bool OpenDocEmulOp(uint16 opcode, M68kRegisters *r);
+extern void OpenDocIdlePoint(M68kRegisters *r);
+extern void OpenDocPrepare(void);
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
 	snapshot_emulop_depth++;		// macbox snapshot: safe point only at depth 0
-	if (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r)) {	// .LinuxPTY, Remote Toolbox
+	if (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||	// .LinuxPTY, Remote Toolbox
+	    OpenDocEmulOp((uint16)opcode, r)) {					// _Launch patch
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -154,6 +160,9 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	// desktop window's close box (video_desk.cpp): at the same safe point
 	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0 && desk_window_mode)
 		DeskIdlePoint(r);
+	// documents across Macs (after the close box: it goes first)
+	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0)
+		OpenDocIdlePoint(r);
 }
 extern "C" void macbox_trigger_irq(void) { TriggerInterrupt(); }
 
@@ -1278,6 +1287,7 @@ int main(int argc, char **argv)
 	// Before the sandbox: its directories are opened here, in Linux's own
 	// /tmp, and Landlock then allows the snapshot directory by that
 	// descriptor (docs/sandbox.md, "Snapshots")
+	OpenDocPrepare();		// documents across Macs: the routes, read as root
 	if (!snapshot_early_init())
 		return 1;
 	MacboxSandboxInit(argc, argv);	// namespaces, shell helper, Landlock (docs/sandbox.md)

@@ -13,11 +13,44 @@
 # macbox-app's last lines in a window and waits until that is closed; the
 # full log is in /var/log/macbox-app-USER-APP-N.log (admin group).
 set -u
+# desk-app --open APP ABSOLUTE_PATH N: prefer launch N if it is listening.
+doc=
+if [ "${1:-}" = --open ]; then
+    [ "$#" = 4 ] && [ -n "$3" ] || exit 1
+    doc=$3 n=$4
+    shift
+fi
 app=${1:-}
 # (the names macbox-app accepts; it checks them again)
 case $app in ''|-*|*[!A-Za-z0-9_-]*) echo "desk-app: bad application name '$app'" >&2; exit 1;; esac
 [ ${#app} -le 15 ] || { echo "desk-app: bad application name '$app'" >&2; exit 1; }
-out=$(doas -n /usr/sbin/macbox-app "$app" --fg 2>&1)
+set -- "$app" --fg
+if [ -n "$doc" ]; then
+    share=$(awk '$1 == "extfs" { print $2; exit }' "/etc/macbox/apps/$app")
+    case $share in "~") share=$HOME;; "~/"*) share=$HOME/${share#"~/"};; esac
+    case $share in /*) ;; *) exit 1;; esac
+    case $doc in "$share"/*) rel=${doc#"$share"/};; *) exit 1;; esac
+    case /$rel/ in *//*|*/./*|*/../*) exit 1;; esac
+    # The FIFO uses one command per line. Never pass a second command.
+    printf '%s' "$rel" | LC_ALL=C grep -q '[[:cntrl:]]' && exit 1
+    case $rel in *'
+'*) exit 1;; esac
+    [ -f "$doc" ] && [ ! -L "$doc" ] || exit 1
+    case $n in
+        [1-8])
+            ctl=/var/lib/macbox/apps/$(id -un)/launch/$app-$n/ctl
+            # A stale FIFO can block on open. Write as the desktop user,
+            # with a timeout, and fall back to starting a fresh clone.
+            if [ -p "$ctl" ] && [ ! -L "$ctl" ] &&
+               timeout 2 sh -c 'printf "open %s\n" "$1" > "$2"' sh "$rel" "$ctl"; then
+                exit 0
+            fi;;
+        0) ;;
+        *) exit 1;;
+    esac
+    set -- "$@" --open "$rel"
+fi
+out=$(doas -n /usr/sbin/macbox-app "$@" 2>&1)
 rc=$?
 if [ $rc = 0 ]; then
     case $out in

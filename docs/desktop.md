@@ -226,10 +226,12 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   the Mac that loses the front gets key-up and button-up for what it had
   down. The server counts the key, button and move events it sends to each
   window (`deskstat -u`).
-* **Window menu.** An icon at the right end of the menu bar (where System 7
-  has its Application menu) lists every window, front to back, with a check
-  mark at the front one. Choosing one brings it to the front. The list is
-  built when the menu opens; a window that closes meanwhile is skipped.
+* **Application menu.** The right end of the bar names the front
+  window. The menu lists Macs first, then other windows, each group in
+  opening order. Choose a window to bring it forward. Command-Tab steps
+  through this list and Command-Shift-Tab goes back. The desktop consumes
+  the Tab and hands the clipboard to the Mac brought forward. A host OS
+  may reserve these keys. The menu works in that case too.
 * **Applications menu.** After Special, one item per app Mac profile in
   `/etc/macbox/apps` (docs/app-macs.md), read when the menu opens; "No
   Applications" (disabled) when there are none. Only names that
@@ -241,6 +243,8 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   application quits. If the launch fails, desk-app shows macbox-app's last
   lines in a note window. The desktop itself gives nobody root for this;
   the doas rule for macbox-app is the same as from a shell.
+* **Opening documents.** Finder can open a shared file in another
+  Mac through Linux Toolbox ([app-macs.md](app-macs.md), section 6).
 * **Close box.** A click sends `EVENT CLOSE`; macbox (`video_desk.cpp`)
   then, at the next idle point of Mac OS (the SynchIdleTime EMUL_OP, at
   task level, the same safe point as snapshots), points the return PC at a
@@ -469,7 +473,7 @@ S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
   polling benchmark (`deskbench`);
 * Mac OS in a window (`desktop macbox`, or the menu), and each Mac of
   `macbox-run` in a window of its own, with a close box that shuts it down;
-* a window menu at the right end of the menu bar;
+* an Application menu and Command-Tab for switching between windows;
 * an Applications menu that starts app Macs in windows (`desk-app`);
 * `deskstat`: memory and CPU per desktop process and macbox;
 * a host test of the window manager (`make -C desktop test`): scripted input,

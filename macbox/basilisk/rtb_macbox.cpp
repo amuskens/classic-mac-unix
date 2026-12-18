@@ -270,6 +270,7 @@ struct Request {
 	int state;
 	time_t queued_at;
 	vector<uint8> frame;	// MacRoman frame for the Mac
+	string app;				// OPEN_DOCS: the app Mac profile
 };
 
 static pthread_mutex_t rtb_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -278,7 +279,7 @@ static deque<Request *> requests;			// in arrival order
 static deque<vector<uint8> > cancels;		// CANCEL frames for the Mac, sent first
 static uint32 next_iid = 1;
 static time_t agent_last_poll;				// 0: never
-static bool agent_registered;
+static bool agent_registered, agent_open_docs;
 static int listen_fd = -1;
 static int wake_pipe[2] = { -1, -1 };
 static string sock_path;
@@ -486,6 +487,119 @@ static bool share_link_in(const vector<string> &names)
 	return true;
 }
 
+// Opening documents across Macs (opendoc_macbox.cpp): the agent's answer.
+// Each DOC field is a Mac path on the shared folder's volume; it becomes a
+// Linux path only if every name is one ExtFS could show (not empty, ".",
+// "..", no NUL, at most 31 bytes; ':' on Linux is '/' on the Mac) and the
+// file is a plain file reached without a symbolic link. Those go to the
+// desktop (DeskOpenDoc), which checks them again; the agent's word that a
+// file is on the shared volume counts for nothing here.
+extern bool DeskOpenDoc(const char *app, const char *path);
+
+static bool share_file_ok(const vector<string> &names)
+{
+	int dir = SandboxShareFd();
+	if (dir < 0 || names.empty()) return false;
+	dir = fcntl(dir, F_DUPFD_CLOEXEC, 0);
+	for (size_t i = 0; dir >= 0 && i < names.size(); i++) {
+		bool last = i + 1 == names.size();
+		int fd = openat(dir, names[i].c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+		close(dir);
+		dir = -1;
+		struct stat st;
+		if (fd < 0) return false;
+		if (fstat(fd, &st) < 0 || (last ? !S_ISREG(st.st_mode) : !S_ISDIR(st.st_mode))) { close(fd); return false; }
+		if (last) { close(fd); return true; }
+		dir = fd;
+	}
+	if (dir >= 0) close(dir);
+	return false;
+}
+
+static void open_docs_reply(int32 status, const vector<Field> &fields, const string &app)
+{
+	int sent = 0, refused = 0, local = -1;
+	for (size_t i = 0; i < fields.size(); i++) {
+		const Field &f = fields[i];
+		if (f.tag == RTB_F_LOCAL && f.len == 2)
+			local = get16(f.data);
+		if (f.tag != RTB_F_DOC)
+			continue;
+		string mac((const char *)f.data, f.len);
+		vector<string> names;
+		bool ok = !share_root.empty() && mac.find('\0') == string::npos;
+		size_t p = mac.find(':');			// (the volume's name: not used)
+		while (ok && p != string::npos && names.size() <= 32) {
+			size_t e = mac.find(':', p + 1);
+			string c = mac.substr(p + 1, e == string::npos ? string::npos : e - p - 1);
+			if (c.empty() || c == "." || c == ".." || c.size() > 31) ok = false;
+			for (size_t k = 0; k < c.size(); k++)
+				if (c[k] == '/') c[k] = ':';
+				else if ((uint8)c[k] < 0x20 || c[k] == 0x7f) ok = false;
+			names.push_back(c);
+			p = e;
+		}
+		if (names.empty() || names.size() > 32) ok = false;
+		if (ok && !share_file_ok(names)) ok = false;
+		string path = share_root;
+		while (path.size() > 1 && path[path.size() - 1] == '/')
+			path.erase(path.size() - 1);
+		for (size_t k = 0; ok && k < names.size(); k++)
+			path += (path == "/" ? "" : "/") + names[k];
+		if (ok && DeskOpenDoc(app.c_str(), path.c_str()))
+			sent++;
+		else {
+			refused++;
+			fprintf(stderr, "macbox: open in app Macs: refused a document the agent named (not a plain file "
+			        "in the shared folder, reached without a link)\n");
+		}
+	}
+	printf("macbox: open in app Macs: agent answered %d: %d document%s to %s via the desktop, %d refused, %d opened here\n",
+	       (int)status, sent, sent == 1 ? "" : "s", app.c_str(), refused, local);
+}
+
+// The _Launch patch diverted the Finder's launch of an application with an
+// app Mac: queue it for the agent (the Mac thread, inside the EMUL_OP).
+// false: no agent, or the queue is full (the launch then goes on here).
+bool RtbQueueOpenDocs(const uint8 *ae, uint32 len, uint32 refcon, uint16 vref, uint32 dir,
+                      const uint8 *name, const char *app, uint32 creator)
+{
+	(void)creator;
+	pthread_mutex_lock(&rtb_lock);
+	time_t now = now_secs();
+	if (!agent_open_docs || !agent_live(now) || requests.size() >= (size_t)MAX_QUEUED) {
+		pthread_mutex_unlock(&rtb_lock);
+		return false;
+	}
+	Request *r = new (std::nothrow) Request;
+	if (!r) {
+		pthread_mutex_unlock(&rtb_lock);
+		return false;
+	}
+	r->iid = next_iid++;
+	if (next_iid == 0) next_iid = 1;
+	r->cid = 0;
+	r->client = -1;
+	r->client_gen = 0;
+	r->type = RTB_T_OPEN_DOCS;
+	r->client_type = RTB_T_OPEN_DOCS;	// no client
+	r->state = REQ_QUEUED;
+	r->queued_at = now;
+	r->app = app;
+	begin_frame(r->frame, RTB_T_OPEN_DOCS, r->iid, 0);
+	add_field(r->frame, RTB_F_AEDATA, ae, len);
+	uint8 b[4] = { (uint8)(refcon >> 24), (uint8)(refcon >> 16), (uint8)(refcon >> 8), (uint8)refcon };
+	add_field(r->frame, RTB_F_AEREFCON, b, 4);
+	add_u16(r->frame, RTB_F_APPVREF, vref);
+	uint8 d[4] = { (uint8)(dir >> 24), (uint8)(dir >> 16), (uint8)(dir >> 8), (uint8)dir };
+	add_field(r->frame, RTB_F_APPDIR, d, 4);
+	add_field(r->frame, RTB_F_NAME, name + 1, name[0] < 64 ? name[0] : 63);
+	end_frame(r->frame);
+	requests.push_back(r);
+	pthread_mutex_unlock(&rtb_lock);
+	return true;
+}
+
 static int32 mac_status(int32 s)
 {
 	if (s > 0 || s < RTB_E_PERM)
@@ -524,6 +638,16 @@ static void handle_mac_reply(const uint8 *buf, uint32 len)
 		delete r;
 		pthread_mutex_unlock(&rtb_lock);
 		wake_server();
+		return;
+	}
+
+	if (r->type == RTB_T_OPEN_DOCS) {
+		string app = r->app;
+		for (deque<Request *>::iterator it = requests.begin(); it != requests.end(); ++it)
+			if (*it == r) { requests.erase(it); break; }
+		delete r;
+		pthread_mutex_unlock(&rtb_lock);
+		open_docs_reply(status, fields, app);
 		return;
 	}
 
@@ -1243,12 +1367,14 @@ static int16 rtb_status(uint32 pb)
 			return 0;
 		case RTB_CS_NEXT: {
 			uint32 buf = ReadMacInt32(p + 2), len = ReadMacInt32(p + 6);
-			bool cancels_only = ReadMacInt16(p + 14) & 1;	// a dialog is up
+			uint16 flags = ReadMacInt16(p + 14);
+			bool cancels_only = flags & 1;	// a dialog is up
 			WriteMacInt32(p + 10, 0);
 			if (!mac_buffer_ok(buf, len))
 				return -50;		// paramErr
 			pthread_mutex_lock(&rtb_lock);
 			agent_last_poll = now_secs();
+			agent_open_docs = flags & RTB_NEXT_OPEN_DOCS;
 			agent_registered = true;
 			uint32 n = 0;
 			if (!cancels.empty()) {
@@ -1299,6 +1425,7 @@ static int16 rtb_control(uint32 pb)
 		case RTB_CS_REGISTER:
 			pthread_mutex_lock(&rtb_lock);
 			agent_registered = true;
+			agent_open_docs = false;
 			agent_last_poll = now_secs();
 			pthread_mutex_unlock(&rtb_lock);
 			fprintf(stderr, "macbox: toolbox: Mac agent running\n");
@@ -1313,6 +1440,11 @@ static int16 rtb_control(uint32 pb)
 			wake_server();
 			fprintf(stderr, "macbox: toolbox: Mac agent quit\n");
 			return 0;
+		case RTB_CS_PASS: {
+			extern void OpenDocPass(void);		// opendoc_macbox.cpp
+			OpenDocPass();
+			return 0;
+		}
 		case RTB_CS_LOG: {
 			uint32 buf = ReadMacInt32(p + 2), len = ReadMacInt32(p + 6);
 			if (!mac_buffer_ok(buf, len))

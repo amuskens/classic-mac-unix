@@ -114,7 +114,7 @@ static long DrvNext(unsigned char *buf, long max, Boolean cancelsOnly)
 	memset(&cp, 0, sizeof cp);
 	W32(&cp, 2, (unsigned long)buf);
 	W32(&cp, 6, max);
-	W16(&cp, 14, cancelsOnly ? 1 : 0);
+	W16(&cp, 14, RTB_NEXT_OPEN_DOCS | (cancelsOnly ? 1 : 0));
 	if (DrvCall(&cp, RTB_CS_NEXT, true) != noErr) return 0;
 	return (long)R32(&cp, 10);
 }
@@ -192,6 +192,10 @@ typedef struct {
 	short ntypes;
 	Str comps[32];
 	short ncomps;
+	const unsigned char *aedata;	/* OPEN_DOCS */
+	long aelen;
+	unsigned long aerefcon, appdir;
+	short appvref;
 } Req;
 
 static Req gR;
@@ -230,6 +234,10 @@ static Boolean ParseRequest(long len)
 		case RTB_F_TIMEOUT: if (n == 4) gR.timeout = G32(d); break;
 		case RTB_F_FILETYPE: if (n == 4 && gR.ntypes < 4) gR.types[gR.ntypes++] = (OSType)G32(d); break;
 		case RTB_F_COMP: if (gR.ncomps < 32 && n >= 1 && n <= 31) gR.comps[gR.ncomps++] = s; break;
+		case RTB_F_AEDATA: gR.aedata = d; gR.aelen = n; break;
+		case RTB_F_AEREFCON: if (n == 4) gR.aerefcon = G32(d); break;
+		case RTB_F_APPVREF: if (n == 2) gR.appvref = (short)G16(d); break;
+		case RTB_F_APPDIR: if (n == 4) gR.appdir = G32(d); break;
 		case RTB_F_LABEL: case RTB_F_FIELD: case RTB_F_CHECK:
 			if (gR.nitems < RTB_MAX_ITEMS) {
 				DItem *it = &gR.items[gR.nitems++];
@@ -879,6 +887,239 @@ static void ClipSync(void)
 	ReplySend(RTB_OK);
 }
 
+/* ---------------------------------------------- documents for app Macs */
+
+/* The Finder opened documents whose application has an app Mac
+   (docs/app-macs.md section 6). macbox stopped the launch and handed us its
+   Apple event, still flat: we post it to ourselves so that the Apple Event
+   Manager unpacks it, and AEOpenDocs gets the documents. Those on the
+   shared folder (the ExtFS volume) go back to macbox, which has the desktop
+   open them in an app Mac; the others are on a disk only this Mac can open,
+   so they open in the local copy of the application, which we launch
+   ourselves (RTB_CS_PASS: macbox lets that launch through). */
+
+#ifndef launchNoFileFlags
+#define launchNoFileFlags 0x0800
+#endif
+#ifndef receiverIDisPSN
+#define receiverIDisPSN 0x00008000
+#endif
+pascal OSErr RtbAECoerceDesc(const AEDesc *d, DescType t, AEDesc *out) M68K_INLINE(0x303C, 0x0603, 0xA816);
+
+enum { kOpenAEMax = 7168, kOpenMax = 8 };
+static Boolean gOpenPending;
+static unsigned long gOpenId;
+static long gOpenSince;
+static FSSpec gOpenApp;
+static unsigned char gOpenAE[kOpenAEMax];
+static long gOpenAELen;
+static unsigned long gOpenRefcon;
+
+/* Launch the application of the pending request with launchAppParameters
+   PARAMS (an AppParameters block), not diverted again */
+static OSErr LaunchHere(Ptr params)
+{
+	LaunchParamBlockRec lp;
+	memset(&lp, 0, sizeof lp);
+	lp.launchBlockID = extendedBlock;
+	lp.launchEPBLength = extendedBlockLen;
+	lp.launchControlFlags = launchContinue | launchNoFileFlags;
+	lp.launchAppSpec = &gOpenApp;
+	lp.launchAppParameters = (AppParametersPtr)params;
+	DrvSimple(RTB_CS_PASS, NULL, 0);
+	return LaunchApplication(&lp);
+}
+
+/* All of the request's documents here: its own Apple event, as the Finder
+   built it */
+static OSErr LaunchHereAll(void)
+{
+	Ptr p = NewPtr(24 + gOpenAELen);
+	OSErr err;
+	if (!p) return memFullErr;
+	memset(p, 0, 24);
+	*(short *)p = kHighLevelEvent;
+	*(long *)(p + 2) = 'aevt';
+	*(long *)(p + 10) = 'odoc';
+	*(long *)(p + 16) = gOpenRefcon;
+	*(long *)(p + 20) = gOpenAELen;
+	BlockMoveData(gOpenAE, p + 24, gOpenAELen);
+	err = LaunchHere(p);
+	DisposePtr(p);
+	return err;
+}
+
+/* Some documents here: a new 'odoc' with them, coerced to launch
+   parameters (Inside Macintosh: Interapplication Communication, "Launching
+   applications with an Apple event") */
+static OSErr LaunchHereSome(const FSSpec *specs, short n)
+{
+	AEDesc target = { typeNull, NULL }, list = { typeNull, NULL }, params = { typeNull, NULL };
+	AppleEvent ev = { typeNull, NULL };
+	ProcessSerialNumber me;
+	OSErr err;
+	short k;
+	GetCurrentProcess(&me);
+	err = AECreateDesc(typeProcessSerialNumber, &me, sizeof me, &target);
+	if (!err) err = AECreateAppleEvent('aevt', 'odoc', &target, kAutoGenerateReturnID, kAnyTransactionID, &ev);
+	if (!err) err = AECreateList(NULL, 0, false, &list);
+	for (k = 0; !err && k < n; k++)
+		err = AEPutPtr(&list, 0, typeFSS, &specs[k], sizeof(FSSpec));
+	if (!err) err = AEPutParamDesc(&ev, keyDirectObject, &list);
+	if (!err) err = RtbAECoerceDesc(&ev, 'appa', &params);	/* typeAppParameters */
+	if (!err) {
+		HLock(params.dataHandle);
+		err = LaunchHere(*params.dataHandle);
+		HUnlock(params.dataHandle);
+	}
+	AEDisposeDesc(&params);
+	AEDisposeDesc(&list);
+	AEDisposeDesc(&ev);
+	AEDisposeDesc(&target);
+	return err;
+}
+
+static void OpenDocs(void)
+{
+	EventRecord ev;
+	ProcessSerialNumber me;
+	OSErr err;
+	char line[100];
+	ReplyBegin(gR.id);
+	if (gOpenPending || !gR.aedata || gR.aelen <= 0 || gR.aelen > kOpenAEMax || gR.name.n < 1 || gR.name.n > 63) {
+		ReplySend(RTB_E_PROTO);
+		return;
+	}
+	gOpenId = gR.id;
+	gOpenApp.vRefNum = gR.appvref;
+	gOpenApp.parID = (long)gR.appdir;
+	gOpenApp.name[0] = (unsigned char)gR.name.n;	/* (1 to 63, checked above) */
+	BlockMoveData(gR.name.p, gOpenApp.name + 1, gR.name.n);
+	BlockMoveData(gR.aedata, gOpenAE, gR.aelen);
+	gOpenAELen = gR.aelen;
+	gOpenRefcon = gR.aerefcon;
+	memset(&ev, 0, sizeof ev);
+	ev.what = kHighLevelEvent;
+	ev.message = 'aevt';
+	ev.where.v = 0x6F64;		/* 'od' 'oc': the event ID */
+	ev.where.h = 0x6F63;
+	ev.when = TickCount();
+	GetCurrentProcess(&me);
+	err = PostHighLevelEvent(&ev, (Ptr)&me, (long)gOpenRefcon, (Ptr)gOpenAE, gOpenAELen, receiverIDisPSN);
+	sprintf(line, "open documents: posted the Finder's event (%ld bytes): %d", gOpenAELen, err);
+	Log(line);
+	if (err != noErr) {
+		/* cannot look inside: open them all here, as the Finder meant */
+		err = LaunchHereAll();
+		ReplyU16(RTB_F_LOCAL, 0xFFFF);
+		ReplySend(err ? RTB_E_MAC : RTB_OK);
+		return;
+	}
+	gOpenPending = true;
+	gOpenSince = TickCount();
+}
+
+/* The event did not come back within 5 s: open everything here */
+static void OpenDocsCheck(void)
+{
+	if (!gOpenPending || TickCount() - gOpenSince < 300) return;
+	gOpenPending = false;
+	Log("open documents: the event did not arrive; opening them here");
+	LaunchHereAll();
+	ReplyBegin(gOpenId);
+	ReplyU16(RTB_F_LOCAL, 0xFFFF);
+	ReplySend(RTB_E_MAC);
+}
+
+/* A document's Mac path, "Volume:Folder:File", if it is on the shared
+   folder's volume (ExtFS); false otherwise */
+static Boolean SharedPath(const FSSpec *fs, unsigned char *out, short *outLen, short max)
+{
+	HParamBlockRec vp;
+	Str63 names[33];
+	short n = 0, k, len = 0;
+	long dir = fs->parID;
+	memset(&vp, 0, sizeof vp);
+	vp.volumeParam.ioVRefNum = fs->vRefNum;
+	if (PBHGetVInfoSync(&vp) != noErr || vp.volumeParam.ioVFSID != kExtFSID) return false;
+	BlockMoveData(fs->name, names[n++], fs->name[0] + 1);
+	while (dir != 1 && n < 33) {
+		CInfoPBRec pb;
+		memset(&pb, 0, sizeof pb);
+		pb.dirInfo.ioNamePtr = names[n];
+		pb.dirInfo.ioVRefNum = fs->vRefNum;
+		pb.dirInfo.ioFDirIndex = -1;
+		pb.dirInfo.ioDrDirID = dir;
+		if (PBGetCatInfoSync(&pb) != noErr) return false;
+		n++;
+		dir = pb.dirInfo.ioDrParID;
+	}
+	if (dir != 1) return false;
+	for (k = n - 1; k >= 0; k--) {
+		if (len + names[k][0] + 1 > max) return false;
+		BlockMoveData(names[k] + 1, out + len, names[k][0]);
+		len += names[k][0];
+		if (k) out[len++] = ':';
+	}
+	*outLen = len;
+	return true;
+}
+
+static pascal OSErr AEOpenDocs(const AppleEvent *e, AppleEvent *r, long refcon)
+{
+	AEDescList list = { typeNull, NULL };
+	long count = 0, i;
+	FSSpec local[kOpenMax];
+	short nlocal = 0, nshared = 0;
+	unsigned char path[1024];
+	short plen;
+	char line[100];
+	(void)r; (void)refcon;
+	if (!gOpenPending) return noErr;	/* (sent to us by someone else) */
+	gOpenPending = false;
+	ReplyBegin(gOpenId);
+	if (AEGetParamDesc((AppleEvent *)e, keyDirectObject, typeAEList, &list) != noErr || AECountItems(&list, &count) != noErr ||
+	    count < 1 || count > kOpenMax) {
+		AEDisposeDesc(&list);
+		LaunchHereAll();
+		ReplyU16(RTB_F_LOCAL, 0xFFFF);
+		ReplySend(RTB_E_MAC);
+		return noErr;
+	}
+	for (i = 1; i <= count; i++) {
+		FSSpec fs;
+		AEKeyword kw;
+		DescType type;
+		Size size;
+		if (AEGetNthPtr(&list, i, typeFSS, &kw, &type, &fs, sizeof fs, &size) != noErr) {
+			/* Keep the original selection intact if a descriptor cannot
+			   be decoded. Discard any partial routing reply. */
+			AEDisposeDesc(&list);
+			LaunchHereAll();
+			ReplyBegin(gOpenId);
+			ReplyU16(RTB_F_LOCAL, 0xFFFF);
+			ReplySend(RTB_E_MAC);
+			return noErr;
+		}
+		if (SharedPath(&fs, path, &plen, sizeof path)) {
+			ReplyField(RTB_F_DOC, path, plen);
+			nshared++;
+		} else
+			local[nlocal++] = fs;
+	}
+	AEDisposeDesc(&list);
+	if (nlocal) {
+		OSErr err = nshared ? LaunchHereSome(local, nlocal) : LaunchHereAll();
+		sprintf(line, "open documents: %d here (launch: %d)", nlocal, err);
+		Log(line);
+	}
+	sprintf(line, "open documents: %d of %ld on the shared folder", nshared, count);
+	Log(line);
+	ReplyU16(RTB_F_LOCAL, nlocal);
+	ReplySend(RTB_OK);
+	return noErr;
+}
+
 static void Serve(long len)
 {
 	if (!ParseRequest(len)) return;
@@ -888,6 +1129,10 @@ static void Serve(long len)
 	gDeadline = gR.timeout ? TickCount() + (long)(gR.timeout > 86400 ? 86400 : gR.timeout) * 60 : 0;
 	memset(gUText, 0, sizeof gUText);
 	ReplyBegin(gR.id);
+	if (gR.type == RTB_T_OPEN_DOCS) {	/* no UI: stays in the background */
+		OpenDocs();
+		return;
+	}
 	ComeForward();
 	switch (gR.type) {
 	case RTB_T_ALERT: if (gR.nbuttons) Alert1(); else ReplySend(RTB_E_PROTO); break;
@@ -991,7 +1236,7 @@ static void InstallAEHandlers(void)
 	if (Gestalt('evnt', &resp) != noErr) return;
 	AEInstallEventHandler('aevt', 'oapp', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AENoOp), 0, false);
 	AEInstallEventHandler('aevt', 'rapp', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AENoOp), 0, false);
-	AEInstallEventHandler('aevt', 'odoc', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AENoOp), 0, false);
+	AEInstallEventHandler('aevt', 'odoc', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AEOpenDocs), 0, false);
 	AEInstallEventHandler('aevt', 'pdoc', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AENoOp), 0, false);
 	AEInstallEventHandler('aevt', 'quit', NewAEEventHandlerUPP((AEEventHandlerProcPtr)AEQuit), 0, false);
 }
@@ -1059,6 +1304,7 @@ int main(void)
 		if (WaitNextEvent(everyEvent, &ev, gInFront ? 6 : 15, NULL))
 			DoEvent(&ev);
 		Poll();
+		OpenDocsCheck();
 	}
 	DrvSimple(RTB_CS_GOODBYE, NULL, 0);
 	return 0;

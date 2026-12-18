@@ -10,6 +10,13 @@
 #                                   frame buffer, only for the console's user
 #                                   (owner of /dev/tty1) when nothing else has
 #                                   the screen; else without a screen
+#   doas /usr/sbin/macbox-app APP --open REL [--fg]
+#                                   start APP and have it open the document
+#                                   REL, a path relative to the profile's
+#                                   shared folder (extfs, ~/Mac); see
+#                                   docs/app-macs.md section 6. A running
+#                                   launch gets documents through its control
+#                                   FIFO instead (desk-app does that)
 #   doas /usr/sbin/macbox-app --stop APP     stop all your launches of APP
 #   doas /usr/sbin/macbox-app --forget APP   delete your snapshots of APP (the
 #                                   next launch boots from cold again)
@@ -125,16 +132,22 @@ case "$cmd" in
     done
     [ $n -gt 0 ] || die "$a is not running"
     exit 0;;
-''|-*) die "usage: doas /usr/sbin/macbox-app APP [--fg] [--screen] | --stop APP | --forget APP | macbox-app --list";;
+''|-*) die "usage: doas /usr/sbin/macbox-app APP [--fg] [--screen] [--open REL] | --stop APP | --forget APP | macbox-app --list";;
 esac
 
 whoasked "$cmd"
 app=$cmd
 okname "$app" || die "bad application name '$app'"
-fg= screen=
+fg= screen= opendoc=
 shift
-for a in "$@"; do
-    case $a in --fg) fg=1;; --screen) screen=1;; *) die "unknown option $a";; esac
+while [ $# -gt 0 ]; do
+    case $1 in
+    --fg) fg=1;;
+    --screen) screen=1;;
+    --open) [ $# -ge 2 ] && [ -n "$2" ] || die "--open needs a path"; opendoc=$2; shift;;
+    *) die "unknown option $1";;
+    esac
+    shift
 done
 conf=$apps/$app
 [ -f "$conf" ] && [ ! -L "$conf" ] || die "no application '$app' ($conf)"
@@ -146,6 +159,37 @@ startapp=$(awk '$1 == "startupapp" { print $2; exit }' "$conf")
 # macbox-app names the Mac, its folders and its snapshot per launch
 grep -q '^[[:space:]]*\(instance\|statedir\|fbdevicefile\)[[:space:]]' "$conf" &&
     die "$conf must not set instance, statedir or fbdevicefile (macbox-app sets them per launch)"
+# --open REL: a document in the profile's shared folder (its extfs line,
+# ~ = the caller's home), named relative to it. Mac code chose this path
+# (docs/app-macs.md section 6): names that are not empty, . or .., without
+# control characters, at most 31 bytes (a Mac name), at most 32 deep; no
+# symbolic link on the way (root never opens the file: the Mac reads it
+# through ExtFS, in its sandbox), and a plain file at the end
+if [ -n "$opendoc" ]; then
+    home=$(awk -F: -v u="$caller" '$1 == u { print $6; exit }' /etc/passwd)
+    share=$(awk '$1 == "extfs" { print $2; exit }' "$conf")
+    case $share in "~") share=$home;; "~/"*) share=$home/${share#"~/"};; esac
+    case $share in /*) ;; *) die "--open: $conf has no shared folder (extfs)";; esac
+    [ -d "$share" ] && [ ! -L "$share" ] || die "--open: the shared folder $share is not a folder"
+    case $opendoc in ''|/*|*/) die "--open: give a path relative to the shared folder";; esac
+    case $opendoc in *'
+'*) die "--open: newline in the path";; esac
+    if printf '%s' "$opendoc" | LC_ALL=C grep -q '[[:cntrl:]]'; then die "--open: control characters in the path"; fi
+    p=$share depth=0 rest=$opendoc
+    while :; do
+        c=${rest%%/*}
+        case $c in ''|.|..) die "--open: '.', '..' or an empty name in the path";; esac
+        [ "$(printf '%s' "$c" | wc -c)" -le 31 ] || die "--open: a name longer than 31 bytes (Mac OS)"
+        depth=$((depth + 1)); [ $depth -le 32 ] || die "--open: more than 32 names deep"
+        p=$p/$c
+        [ ! -L "$p" ] || die "--open: $p is a symbolic link; refusing"
+        [ "$c" = "$rest" ] && break
+        [ -d "$p" ] || die "--open: $p is not a folder"
+        rest=${rest#*/}
+    done
+    [ -f "$p" ] || die "--open: $p is not a file"
+fi
+
 # The screen and its input devices: only for whoever is logged in on the
 # console (as macbox-start), else a user could grab the console's keyboard
 if [ -n "$screen" ]; then
@@ -208,7 +252,7 @@ trap 'rm -rf -- "$claim"' EXIT
 # (macbox's MACBOX_ settings from the kernel command line first, as
 # macbox-run; never the desktop ones)
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
-unset MACBOX_DESKTOP MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE
+unset MACBOX_DESKTOP MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
 desk=
 if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
    [ "$(stat -c %u /run/desk)" = 0 ] && [ "$(stat -c %u /run/desk/socket)" = "$uid" ]; then
@@ -260,6 +304,7 @@ macbox_run() {
 # Returns 0 if there is a snapshot now; else the Mac's exit status (it keeps
 # running as the app Mac if the snapshot is refused).
 take_snapshot() {
+    unset MACBOX_OPEN_DOC	# (never into a snapshot: only the clone opens it)
     echo "macbox-app: $id: cold boot, snapshot to $snap"
     macbox_run $common --instance "$id" --snapshot-dir "$sd" --snapshot-save "$app.msnap" \
         --snapshot-when app:2 --snapshot-exit
@@ -286,6 +331,8 @@ take_lock() {
 # A clone of the snapshot, with launch N's own control FIFO (instance
 # app<UID>; macbox extends it by the delta's name to app<UID>-APP-N)
 clone() {
+    # the document to open once the application is up (opendoc_macbox.cpp)
+    [ -z "$opendoc" ] || export MACBOX_OPEN_DOC="$opendoc"
     echo "macbox-app: $id: from the snapshot $snap"
     macbox_run $common --instance "app$uid" --restore "$snap" --snapshot-ctl "$ctl"
 }
@@ -311,10 +358,12 @@ launch() {
     echo "macbox-app: $id: $app for $caller at uptime $t0"
     st=
     [ -z "$desk" ] || echo "macbox-app: $id: in a window of the desktop"
+    [ -z "$opendoc" ] || echo "macbox-app: $id: will open $opendoc"
     if [ ! -e "$snap" ]; then
         if ! take_lock; then
             # another launch takes the snapshot: a plain cold boot
             echo "macbox-app: $id: cold boot (another launch takes the snapshot)"
+            [ -z "$opendoc" ] || export MACBOX_OPEN_DOC="$opendoc"
             macbox_run $common --instance "$id" --snapshot-ctl "$ctl"
             st=$?
         else
