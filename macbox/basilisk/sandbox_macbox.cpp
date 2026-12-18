@@ -1204,6 +1204,7 @@ static void sigchld_noop(int) {}
 static int ask_fb = -1;			// opened while root, close-on-exec
 static vector<int> ask_in;		// keyboards
 static int ask_state;			// 0 not asked yet, 1 allowed, -1 refused for this session
+static bool ask_recoloured;		// the Mac changed the question's colours (ask_user)
 
 static void ask_open_devices(void)
 {
@@ -1317,6 +1318,99 @@ static void ask_draw(ask_screen &s, const ask_box &b)
 		ask_text(s, b.x0 + 16 * b.scale, y, ask_lines[i], b.scale);
 }
 
+/*
+ *  The box's colours. With a palette (8 bits and fewer: PSEUDOCOLOR; or
+ *  DIRECTCOLOR, whose colour map is a per-channel ramp) the box's "white"
+ *  and "black" are only entries of a colour map that macbox loads with
+ *  FBIOPUTCMAP, and Mac code can call that ioctl itself: it could make both
+ *  entries the same colour (an empty box around its own fake text) or
+ *  recolour the box while the person reads it (sandbox review 3). So the
+ *  helper loads those entries itself for the question, checks every 50 ms
+ *  that they are unchanged and puts the Mac's own values back afterwards.
+ *  The Mac is stopped while Linux asks (its emulator thread waits in
+ *  SandboxPtyOpen), so no change is the Mac's normal work: any change means
+ *  the answer is no. A frame buffer without a palette driver (macfb's
+ *  STATIC_PSEUDOCOLOR, docs/cards.md) cannot be changed by anybody.
+ */
+struct ask_pin { unsigned idx; int chan; uint16 val; uint16 saved; };	// chan 0 r, 1 g, 2 b
+
+static bool ask_cmap_get(int fd, unsigned idx, uint16 rgb[3])
+{
+	struct fb_cmap c;
+	memset(&c, 0, sizeof c);
+	c.start = idx; c.len = 1;
+	c.red = &rgb[0]; c.green = &rgb[1]; c.blue = &rgb[2];
+	return ioctl(fd, FBIOGETCMAP, &c) == 0;
+}
+
+static bool ask_cmap_put(int fd, unsigned idx, uint16 rgb[3])
+{
+	struct fb_cmap c;
+	memset(&c, 0, sizeof c);
+	c.start = idx; c.len = 1;
+	c.red = &rgb[0]; c.green = &rgb[1]; c.blue = &rgb[2];
+	return ioctl(fd, FBIOPUTCMAP, &c) == 0;
+}
+
+// Load (want = true) or put back (want = false) the pinned entries
+static bool ask_pins_load(int fd, vector<ask_pin> &pins, bool want)
+{
+	bool ok = true;
+	for (size_t i = 0; i < pins.size(); i++) {
+		uint16 rgb[3];
+		if (!ask_cmap_get(fd, pins[i].idx, rgb)) { ok = false; continue; }
+		// every pin on this entry at once
+		for (size_t k = 0; k < pins.size(); k++)
+			if (pins[k].idx == pins[i].idx)
+				rgb[pins[k].chan] = want ? pins[k].val : pins[k].saved;
+		if (!ask_cmap_put(fd, pins[i].idx, rgb)) ok = false;
+	}
+	return ok;
+}
+
+// true if every pinned entry still holds the helper's colour
+static bool ask_pins_hold(int fd, const vector<ask_pin> &pins)
+{
+	for (size_t i = 0; i < pins.size(); i++) {
+		uint16 rgb[3];
+		if (!ask_cmap_get(fd, pins[i].idx, rgb) || rgb[pins[i].chan] != pins[i].val)
+			return false;
+	}
+	return true;
+}
+
+// The entries to pin for this screen (none: no colour map anybody can change)
+static vector<ask_pin> ask_pins_for(const struct fb_var_screeninfo &var, const struct fb_fix_screeninfo &fix,
+                                     unsigned white, unsigned black)
+{
+	vector<ask_pin> pins;
+	if (fix.visual == FB_VISUAL_PSEUDOCOLOR) {
+		for (int ch = 0; ch < 3; ch++) {
+			ask_pin w = { white, ch, 0xffff, 0 }, b = { black, ch, 0, 0 };
+			pins.push_back(w);
+			pins.push_back(b);
+		}
+	} else if (fix.visual == FB_VISUAL_DIRECTCOLOR) {
+		// each channel's value indexes that channel's ramp: white is the
+		// top entry of each, black entry 0
+		const struct fb_bitfield *f[3] = { &var.red, &var.green, &var.blue };
+		for (int ch = 0; ch < 3; ch++) {
+			if (f[ch]->length == 0 || f[ch]->length > 8) continue;
+			ask_pin w = { (1u << f[ch]->length) - 1, ch, 0xffff, 0 }, b = { 0, ch, 0, 0 };
+			pins.push_back(w);
+			pins.push_back(b);
+		}
+	}
+	for (size_t i = 0; i < pins.size(); i++) {
+		uint16 rgb[3] = { 0, 0, 0 };
+		ask_cmap_get(ask_fb, pins[i].idx, rgb);
+		pins[i].saved = rgb[pins[i].chan];
+	}
+	return pins;
+}
+
+#define ASK_ARM_MS 1000			// keys before this (ms after the box appears) are ignored
+
 // 1 = allow, -1 = deny, 0 = no answer (no screen or keyboard, timeout)
 static int ask_user(void)
 {
@@ -1373,26 +1467,61 @@ static int ask_user(void)
 	for (int y = b.y0; y < b.y1; y++)
 		memcpy(&under[(size_t)(y - b.y0) * (bx1 - bx0)], s.base + (size_t)y * s.stride + bx0, bx1 - bx0);
 
+	// the box's two colours, loaded by the helper (see ask_pins_for)
+	vector<ask_pin> pins = ask_pins_for(var, fix, s.white, s.black);
+	if (!pins.empty() && !ask_pins_load(ask_fb, pins, true)) {
+		int e = errno;
+		if (e == EINVAL)
+			pins.clear();		// no palette driver: nobody can change the colours
+		else {
+			log_msg("Linux Terminal: cannot set the screen colours for the question: %s; not asking (no shell)", strerror(e));
+			ask_pins_load(ask_fb, pins, false);
+			for (size_t i = 0; i < held.size(); i++) ioctl(held[i], EVIOCGRAB, 0);
+			munmap(s.map, s.maplen);
+			return 0;
+		}
+	}
+
 	log_msg("Linux Terminal: asking on the screen before the first shell (Return = allow, Esc = deny)");
 	int answer = 0, key = 0;
-	struct timespec t0, now;
+	bool recoloured = false;
+	struct timespec t0, now, t_shown;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
+	t_shown = t0;
 	vector<struct pollfd> pf(held.size());
 	for (size_t i = 0; i < held.size(); i++) { pf[i].fd = held[i]; pf[i].events = POLLIN; }
 	for (int round = 0;; round++) {
-		if (round % 4 == 0)
+		// The colours every 50 ms: the Mac must not touch them while Linux
+		// asks. If it does, they are loaded again and the answer is no.
+		if (!pins.empty() && !ask_pins_hold(ask_fb, pins)) {
+			ask_pins_load(ask_fb, pins, true);
+			if (!recoloured)
+				log_msg("Linux Terminal: the Mac changed the screen colours while Linux was asking; the answer is no");
+			recoloured = true;
+		}
+		if (round % 20 == 0)
 			ask_draw(s, b);		// again every second: Mac code may draw over it
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
-		if (answer && (key == 0 || ms > 1000)) break;	// (the key released, or a second at most)
+		long shown = (now.tv_sec - t_shown.tv_sec) * 1000 + (now.tv_nsec - t_shown.tv_nsec) / 1000000;
+		// Esc ends the question at once. Return counts only once it is
+		// let go again while the box is still up; held for more than 3 s,
+		// it is no answer (sandbox review 3: a program that has the
+		// person pressing Return over and over must not get a yes)
+		if (answer < 0) break;
+		if (answer > 0 && key == 0) break;
+		if (answer > 0 && ms > 3000) { log_msg("Linux Terminal: Return held down; no answer, no shell"); answer = 0; break; }
 		if (!answer && ms > 120000) { log_msg("Linux Terminal: no answer in 2 minutes; no shell"); break; }
-		if (poll(pf.data(), pf.size(), 250) <= 0) continue;
+		if (poll(pf.data(), pf.size(), 50) <= 0) continue;
 		for (size_t i = 0; i < held.size(); i++) {
 			ssize_t n;
 			while ((n = read(held[i], ev, sizeof ev)) > 0)
 				for (int j = 0; j < (int)(n / (ssize_t)sizeof ev[0]); j++) {
 					if (ev[j].type != EV_KEY) continue;
 					int c = ev[j].code;
+					// keys in the box's first second do not count (armed after
+					// ASK_ARM_MS), nor the release of a key pressed before
+					if (shown < ASK_ARM_MS) continue;
 					if (!answer && ev[j].value == 1) {
 						if (c == KEY_ENTER || c == KEY_KPENTER) { answer = 1; key = c; t0 = now; }
 						else if (c == KEY_ESC) { answer = -1; key = c; t0 = now; }
@@ -1403,8 +1532,16 @@ static int ask_user(void)
 	}
 	for (int y = b.y0; y < b.y1; y++)
 		memcpy(s.base + (size_t)y * s.stride + bx0, &under[(size_t)(y - b.y0) * (bx1 - bx0)], bx1 - bx0);
+	if (!pins.empty())
+		ask_pins_load(ask_fb, pins, false);	// the Mac's own colours back
 	for (size_t i = 0; i < held.size(); i++) ioctl(held[i], EVIOCGRAB, 0);
 	munmap(s.map, s.maplen);
+	// Mac code recoloured the question: whatever key was pressed, it was not
+	// an answer to a question the person could read. No shells until the
+	// Mac quits, as after Esc.
+	ask_recoloured = recoloured;
+	if (recoloured)
+		return -1;
 	return answer;
 }
 
@@ -1510,7 +1647,8 @@ static void __attribute__((noreturn)) helper_main(int req, int evt)
 			if (confirm_wanted && ask_state == 0) {
 				int a = ask_user();
 				if (a > 0) log_msg("Linux Terminal: allowed by the user (no more questions until the Mac quits)");
-				else if (a < 0) log_msg("Linux Terminal: denied by the user; no shells until the Mac quits");
+				else if (a < 0) log_msg("Linux Terminal: denied by the user%s; no shells until the Mac quits",
+				                        ask_recoloured ? " (the Mac changed the question's colours)" : "");
 				if (a != 0) { ask_state = a; ask_close_devices(); }
 			}
 			if (confirm_wanted && ask_state != 1) {

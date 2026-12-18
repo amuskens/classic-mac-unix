@@ -453,7 +453,24 @@ program as the user. In a sandboxed Mac:
   desktop's bitmap font; redrawn every second in case Mac code draws over
   it) and waits for Return (allow: no more questions until the Mac quits)
   or Esc (deny: `.LinuxPTY` stays closed until the Mac quits, no more
-  questions). No answer in 2 minutes is a no for that request. Then it
+  questions). Keys in the box's first second do not count, and Return
+  counts only once it is let go again while the box is up (held for more
+  than 3 s it is no answer), so a Mac program that has the user pressing
+  Return over and over does not get a yes by timing (third review). No
+  answer in 2 minutes is a no for that request.
+  **Colours:** at 8 bits and fewer the box's white and black are entries of
+  the colour map, and Mac code sets the colour map itself (Palette Manager,
+  `cscSetEntries` → `FBIOPUTCMAP`, which macbox's filter allows). It could
+  make the box's text invisible, or recolour the box while the user reads
+  it (third review). So the helper saves the entries it draws with, loads
+  white and black into them itself (`FBIOPUTCMAP` on its own descriptor),
+  checks them every 50 ms while the box is up and puts the Mac's values
+  back afterwards. The Mac is stopped while Linux asks (its emulator thread
+  waits in `SandboxPtyOpen`), so any change is Mac code at work: the
+  helper loads its colours again and the answer is **no**, whatever key was
+  pressed ("denied by the user (the Mac changed the question's colours)").
+  For direct-colour frame buffers the per-channel ramp entries are pinned
+  the same way; macfb's fixed palettes cannot be changed by anybody. Then it
   puts back what was under the box and lets go of the keyboard. Mac code
   cannot answer for the user: it cannot write to an input device
   (macbox's Landlock gives `/dev/input` read only; there is no uinput),
@@ -1008,7 +1025,7 @@ Mac's Remote Toolbox), E3 (partition maps past 64 entries), E4 (instances
 without `#@user`), datagram socket pairs, the doas usage, the cards report
 in the home folder (5.2). Closed since the third review: R1 (Remote
 Toolbox path forgery: `mactool` checks the path itself), R2 (`/run` was
-1777), readable logs, `macbox-pid` by name only, Mac text on the
+1777), the question's colours and key timing, readable logs, `macbox-pid` by name only, Mac text on the
 supervisor's exit-9 screen. What a hostile Mac, or someone at its Linux
 Terminal, can still do:
 
@@ -1060,6 +1077,10 @@ Terminal, can still do:
 - **No memory cgroup, no CPU weight, no disk quota** (2.5): a box is bounded
   by address-space limits and pids.max; it can still fill the file system
   its share is on (the log is capped at 4 MB).
+- **The question is a frame-buffer box**: Mac code can still draw a
+  look-alike prompt before the real one appears and ask for Return; the
+  first second's keys are ignored and the real box says it is from Linux,
+  but nothing more can be done without a secure attention key.
 - **Log lines can be forged** by Mac code (it can make macbox write
   anything to its stdout); they are the Mac's own account, not evidence.
 - **The desktop window mode** (`desktop`, main's round 3) with every layer
