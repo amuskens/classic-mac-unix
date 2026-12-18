@@ -14,8 +14,9 @@ Both use static m68k musl builds. Nano also links ncurses.
 
 ## Try the local repository
 
-The build places Lua 5.4.8 and CPython 3.13.18 in `out/apps`. It stores
-their SHA-256 digests in the guest’s `/etc/copland-apps.sha256`. Use the
+The build places Git 2.56.1, its HTTPS helper, Lua 5.4.8 and CPython
+3.13.18 in `out/apps`. It stores their SHA-256 digests in the guest’s
+`/etc/copland-apps.sha256`. Use the
 repository and image from the same build. From the project root on the
 QEMU host run
 
@@ -46,6 +47,38 @@ if the host address is 192.168.1.20, change the bind address above to
 192.168.1.20 and run `COPLAND_REPO=http://192.168.1.20:8080 copland-app install lua`
 in the guest. The example uses plain HTTP. The expected digest comes from
 the boot image. There is no public repository or remote catalog update.
+
+## Git on a small Mac
+
+Install the native command-line client from the same local server.
+The core executable is about 2.7 MiB and uses nano for editing.
+Run these commands from a writable folder on an ext2 disk.
+
+```sh
+copland-app install git
+git init -b main demo
+cd demo
+echo "Hello from Copland" > hello.txt
+git add hello.txt
+git -c user.name=Tester -c user.email=test@example.invalid commit -m initial
+git status
+```
+
+For HTTPS remotes install the additional 1.6 MiB transport. It uses
+libcurl and Mbed TLS with the system CA bundle copied from the build
+image. Check the Mac's clock before connecting. For a small checkout
+of your own project, replace the example URL below.
+
+```sh
+copland-app install git-remote-https
+git clone --depth 1 https://example.org/project.git
+```
+
+Allow space for the working tree and Git objects in addition to the tools.
+The build skips threaded packing and omits the GUI, Perl and Python tools.
+SSH requires a separate SSH client. The ordinary Git commands run under
+your own account. To remove the downloads, delete `~/.local/bin/git` and
+`~/.local/bin/git-remote-https`.
 
 ## Python on a small Mac
 
@@ -90,3 +123,9 @@ loopback server, checks corrupted and duplicate downloads, runs Lua,
 saves a file in nano and runs a Python script that reads it. It also
 reports the Python process's peak resident memory. Screenshots go in
 `out/iicx/apps`. The test uses no Mac system disk.
+
+Run `python3 tools/linux-apps/git-test.py` for the separate Git test.
+It uses host Git and OpenSSL to serve a temporary repository over
+loopback HTTPS. It checks a local commit, clone, fsck and push,
+certificate verification, an HTTPS clone and a fetch. The guest trusts the test
+certificate only for the two commands targeting that fixture.

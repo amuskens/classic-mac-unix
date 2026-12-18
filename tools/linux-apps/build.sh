@@ -65,3 +65,4 @@ install -Dm644 tree-2.2.1/LICENSE "$dest/share/doc/tree/LICENSE"
 # Keep the interpreter on the repository host. Only its digest ships on disk.
 ( source "$(dirname "$0")/python.sh" )
 (cd "$repo" && sha256sum python3) >> "$ROOT/etc/copland-apps.sha256"
+( source "$(dirname "$0")/git.sh" )

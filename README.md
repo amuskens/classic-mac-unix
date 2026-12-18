@@ -14,7 +14,7 @@ Quadra 800 (QEMU `q800`). Snow emulates the SE/30 and IIcx with a PMMU, for
 testing at the minimum spec.
 
 See [Linux applications and the local repository](docs/linux-apps.md) to
-use nano and tree, install Python 3 or Lua, and check the status of APT.
+use nano and tree, install Git, Python 3 or Lua, and check the status of APT.
 
 ## Installing classic Mac OS (planned)
 
