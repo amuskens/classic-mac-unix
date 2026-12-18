@@ -1,0 +1,34 @@
+#!/bin/sh
+# desk-app APP: start APP in a Mac of its own, in a window of the desktop
+# (the desktop's Applications menu; docs/app-macs.md, docs/desktop.md).
+# The desktop starts this as the session's user. macbox needs root to open
+# its devices and map page 0 before it becomes that user, so it goes
+# through macbox-app with doas, as from a shell (doas rule "permit nopass
+# :staff as root cmd /usr/sbin/macbox-app"). macbox-app checks the caller
+# and the profile, and gives the Mac a window of this user's desktop. The
+# window closes when the application quits.
+#
+# desk-app waits for the launch to end (--fg). If it could not start, or
+# ended other than by quitting or a restart (a crash, a refusal), it shows
+# macbox-app's last lines in a window and waits until that is closed; the
+# full log is in /var/log/macbox-app-USER-APP-N.log (admin group).
+set -u
+app=${1:-}
+# (the names macbox-app accepts; it checks them again)
+case $app in ''|-*|*[!A-Za-z0-9_-]*) echo "desk-app: bad application name '$app'" >&2; exit 1;; esac
+[ ${#app} -le 15 ] || { echo "desk-app: bad application name '$app'" >&2; exit 1; }
+out=$(doas -n /usr/sbin/macbox-app "$app" --fg 2>&1)
+rc=$?
+if [ $rc = 0 ]; then
+    case $out in
+    *"quit (or the Mac was shut down)"*|*": stopped"*|*"the Mac restarted"*) exit 0;;
+    esac
+fi
+# The note: desktext reads its file once, when it starts. A pipe instead of
+# a temporary file: nothing to clean up, and no race with a slow start.
+{
+    echo "$app could not start, or its Mac ended unexpectedly."
+    echo
+    printf '%s\n' "$out" | sed 's/^macbox-app: //' | tail -6
+} | desktext -t "$app" -w 420 -h 140 /proc/self/fd/0
+exit 1

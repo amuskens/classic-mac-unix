@@ -1100,6 +1100,66 @@ void plat_command(int cmd)
 	}
 }
 
+/* The Applications menu (docs/app-macs.md, docs/desktop.md): the app Mac
+ * profiles in /etc/macbox/apps, by the names macbox-app accepts (letters,
+ * digits, - and _, at most 15 characters, not starting with -). desk-app and
+ * macbox-app check the name again. */
+#define APPS_DIR "/etc/macbox/apps"
+
+static int app_name_ok(const char *n)
+{
+	size_t len = strlen(n);
+	if (len == 0 || len > 15 || n[0] == '-')
+		return 0;
+	for (size_t i = 0; i < len; i++)
+		if (!((n[i] >= 'A' && n[i] <= 'Z') || (n[i] >= 'a' && n[i] <= 'z') ||
+		      (n[i] >= '0' && n[i] <= '9') || n[i] == '-' || n[i] == '_'))
+			return 0;
+	return 1;
+}
+
+static int name_cmp(const void *a, const void *b) { return strcmp(a, b); }
+
+int plat_apps(char names[][DESK_TITLE_LEN], int max)
+{
+	DIR *d = opendir(APPS_DIR);
+	int n = 0;
+	struct dirent *e;
+	while (d && n < max && (e = readdir(d)) != NULL) {
+		char path[300];
+		struct stat st;
+		snprintf(path, sizeof path, APPS_DIR "/%s", e->d_name);
+		/* as macbox-app takes them: a regular file (not a link), root's,
+		 * that only root can write */
+		if (!app_name_ok(e->d_name) || lstat(path, &st) < 0 || !S_ISREG(st.st_mode) ||
+		    st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)))
+			continue;
+		memcpy(names[n++], e->d_name, strlen(e->d_name) + 1);	/* (at most 15 characters) */
+	}
+	if (d)
+		closedir(d);
+	qsort(names, n, DESK_TITLE_LEN, name_cmp);
+	return n;
+}
+
+/* Start NAME in a Mac of its own, in a window of this desktop: desk-app runs
+ * as the session's user (spawn) and asks macbox-app through doas, as from a
+ * shell (doas rule "permit nopass :staff ... macbox-app"). The desktop gives
+ * nobody root for this; macbox-app checks the caller and the profile. */
+void plat_app(const char *name)
+{
+	if (!app_name_ok(name))
+		return;
+	if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
+		wm_note(name, "The application cannot start: macbox or the Mac ROM "
+			"(/etc/macbox/ROM) is missing.", 280, 60, -1, -1);
+		return;
+	}
+	char cmd[64];
+	snprintf(cmd, sizeof cmd, "desk-app %s", name);	/* (name: [A-Za-z0-9_-] only) */
+	spawn(cmd);
+}
+
 static void dump_stats(void)
 {
 	LOG("stats: %d windows, pointer %d,%d, rss %ld K", wm_nwins, wm_ptr_x, wm_ptr_y, rss_kb(getpid()));
