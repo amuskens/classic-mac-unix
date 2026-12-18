@@ -336,6 +336,10 @@ int desk_term_main(void)
 	if (!child) {
 		signal(SIGPIPE, SIG_DFL);
 		setenv("TERM", "xterm-color", 1);
+		const char *home = getenv("HOME");
+		char path[512];
+		if (home && snprintf(path, sizeof path, "/usr/sbin:/usr/bin:/sbin:/bin:%s/.local/bin", home) < (int)sizeof path)
+			setenv("PATH", path, 1);
 		setenv("PS1", "\\u@\\h:\\w\\$ ", 1);
 		execl("/bin/sh", "sh", "-i", (char *)NULL);
 		_exit(127);

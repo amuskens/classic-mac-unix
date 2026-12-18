@@ -1,0 +1,27 @@
+#!/bin/sh
+# The trusted catalog ships in the image. Only the binary crosses the network.
+set -eu
+index=/etc/copland-apps.sha256
+[ -r "$index" ] || { echo "This image was built without Linux apps." >&2; exit 1; }
+case "${1:-list}" in
+    list) awk '{print $2}' "$index"; exit 0 ;;
+    install) [ "$#" = 2 ] || { echo 'Usage: copland-app install NAME' >&2; exit 2; } ;;
+    *) echo 'Usage: copland-app list | copland-app install NAME' >&2; exit 2 ;;
+esac
+[ "$(id -u)" != 0 ] || { echo 'Run this as your regular user.' >&2; exit 1; }
+case "$2" in ''|.*|-*|*[!a-zA-Z0-9._-]*) echo 'Invalid app name' >&2; exit 2;; esac
+hash=$(awk -v app="$2" '$2 == app {print $1}' "$index")
+[ -n "$hash" ] || { echo 'Unknown app. Try copland-app list.' >&2; exit 1; }
+repo=${COPLAND_REPO:-http://10.0.2.2:8080}
+bin=${HOME:?}/.local/bin
+umask 077
+mkdir -p "$bin"
+tmp=$(mktemp "$bin/.download.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+wget -T 30 -O "$tmp" "${repo%/}/$2"
+echo "$hash  $tmp" | sha256sum -c -
+chmod 700 "$tmp"
+# Hard linking in the same directory fails atomically on existing files.
+ln -T "$tmp" "$bin/$2" || { echo "Cannot install $bin/$2. Check for an existing file." >&2; exit 1; }
+echo "Installed $bin/$2"

@@ -11,6 +11,6 @@ VOL=${BUILD_VOLUME:-apple-linux-work}
 docker volume create "$VOL" >/dev/null
 docker run --rm \
     -e SKIP_KERNEL="${SKIP_KERNEL:-0}" -e SKIP_MACBOX="${SKIP_MACBOX:-0}" -e JOBS \
-    -e KERNEL_VERSION -e BUSYBOX_VERSION -e KERNEL_EXTRA \
+    -e LINUX_APPS -e KERNEL_VERSION -e BUSYBOX_VERSION -e KERNEL_EXTRA \
     -v "$PWD":/src -v "$VOL":/work \
     apple-linux-build bash /src/scripts/build-in-container.sh

@@ -168,6 +168,9 @@ fi
 # --------------------------------------------------------------- rootfs
 mkdir -p "$ROOT"/{dev,proc,sys,tmp,run,root,mnt,var/log,etc}
 rsync -a "$SRC/rootfs/" "$ROOT/"
+if [ "${LINUX_APPS:-1}" = 1 ]; then
+    WORK=$WORK OUT=$OUT ROOT=$ROOT JOBS=$JOBS bash "$SRC/tools/linux-apps/build.sh"
+fi
 # Optional extra binaries (e.g. macbox) built for m68k
 if [ -d "$OUT/rootfs-extra" ]; then rsync -a "$OUT/rootfs-extra/" "$ROOT/"; fi
 # Owners and modes: root, except home folders; doas and passwd set-user-ID

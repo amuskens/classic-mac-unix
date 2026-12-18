@@ -1,5 +1,6 @@
 # Login shells (docs/accounts.md)
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ "$(id -u)" = 0 ] || export PATH="$PATH:$HOME/.local/bin"
 umask 022
 PS1='\u@\h:\w\$ '
 # Logging in on the console (tty1) opens your Mac desktop. macbox-supervise
