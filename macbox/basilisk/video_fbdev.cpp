@@ -477,7 +477,7 @@ void VideoRefresh(void) {}
  *  its geometry, address and pixels go into the snapshot.
  */
 
-// A desktop window (video_desk.cpp): its buffer, 8 bpp
+// A desktop window (video_desk.cpp): its buffer (width aligned to eight pixels)
 extern bool DeskScreen(uint8 **buf, uint32 *w, uint32 *h, uint32 *bpr, uint32 *map_len);
 
 bool ScreenSnapshotSave(SnapBuf &b)
@@ -489,7 +489,7 @@ bool ScreenSnapshotSave(SnapBuf &b)
 			return false;
 		}
 		b.u32(Host2MacAddr(buf)); b.u32(map_len);
-		b.u32(w); b.u32(h); b.u32(8); b.u32(bpr);
+		b.u32(w); b.u32(h); b.u32(bpr / w * 8); b.u32(bpr);
 		b.u32(bpr * h);
 		b.put(buf, bpr * h);
 		return true;
@@ -512,12 +512,12 @@ bool ScreenSnapshotSave(SnapBuf &b)
 bool ScreenSnapshotRestore(SnapReader &r)
 {
 	uint32 addr = r.u32(); r.u32();
-	uint32 x = r.u32(), y = r.u32(); r.u32();
+	uint32 x = r.u32(), y = r.u32(), depth = r.u32();
 	uint32 bpr = r.u32(), len = r.u32();
 	if (desk_mode) {	// DeskVideoInit made the window the snapshot's size, at its address
 		uint8 *buf; uint32 w, h, dbpr, map_len;
 		if (r.bad || !DeskScreen(&buf, &w, &h, &dbpr, &map_len) || addr != Host2MacAddr(buf) ||
-		    x != w || y != h || bpr != dbpr || len != bpr * y) {
+		    x != w || y != h || depth != dbpr / w * 8 || bpr != dbpr || len != bpr * y) {
 			fprintf(stderr, "macbox: restore: desktop window geometry or address differs from the snapshot's\n");
 			return false;
 		}
@@ -547,7 +547,7 @@ bool ScreenSnapshotPPM(int fd)
 	if (desk_mode) {	// a desktop window: its buffer
 		uint32 map_len;
 		if (!DeskScreen(&screen, &xres, &yres, &bpr, &map_len)) { fclose(f); return false; }
-		bpp = 8;
+		bpp = bpr / xres * 8;
 	}
 	fprintf(f, "P6\n%u %u\n255\n", xres, yres);
 	uint8 *row = (uint8 *)malloc(xres * 3);

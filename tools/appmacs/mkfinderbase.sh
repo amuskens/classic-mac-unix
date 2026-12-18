@@ -20,4 +20,7 @@ if hls -ld "$folder:Adobe Photoshop*" 2>/dev/null | grep -q 'APPL/8BIM'; then
     hls -l ':System Folder:Photoshop'
 fi
 humount
+# System 7 defaults to grays when the display record does not match.
+# Set the color flag on the disposable copy, including for indexed mode.
+python3 scripts/mac-display-colors.py "$tmp/apps.dsk" --colors --size "${3:-800x600}"
 mv "$tmp/apps.dsk" "$out"

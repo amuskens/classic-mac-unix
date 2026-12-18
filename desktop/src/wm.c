@@ -389,10 +389,55 @@ static int app_contains(Win *w, int x, int y)
 	return 0;
 }
 
+uint32_t *wm_rgb;
+
+/* The same conversion for exposure and for polling shared Mac pixels.
+ * Low-depth hardware uses the desktop color cube and neutral ramp. */
+static int direct_row(Win *w, int y, int x0, int x1)
+{
+	const uint8_t *row = w->buf + (y - w->content.y0) * w->stride;
+	uint8_t *dst = wm_screen->pix + y * wm_screen->stride;
+	uint32_t *rgb = wm_rgb ? wm_rgb + y * wm_screen->w : NULL;
+	int changed = 0;
+	for (int x = x0; x < x1; x++) {
+		int i = x - w->content.x0;
+		uint32_t v;
+		if (w->flags & DESK_WF_RGB32)
+			v = ((const volatile uint32_t *)row)[i] & 0xffffff;
+		else {
+			unsigned c = ((const volatile uint16_t *)row)[i];
+			v = ((c & 0x7c00) << 9) | ((c & 0x3e0) << 6) | ((c & 31) << 3);
+			v |= (v >> 5) & 0x070707;
+		}
+		if (rgb) {
+			v |= 0x1000000;
+			if (rgb[x] == v && dst[x] == WM_DIRECT) continue;
+			rgb[x] = v;
+			dst[x] = WM_DIRECT;
+		} else {
+			int r = v >> 16, g = (v >> 8) & 255, b = v & 255;
+			int k = (5 - (r+25)/51)*36 + (5 - (g+25)/51)*6 + 5 - (b+25)/51;
+			if (k == 215) k = 255;
+			if (r == g && g == b) {
+				int level = (255 - r + 8) / 17;
+				if (level % 3) k = 244 + level - level / 3;
+			}
+			if (dst[x] == k) continue;
+			dst[x] = k;
+		}
+		changed = 1;
+	}
+	return changed;
+}
+
 static void app_pixels(Win *w, Rect clip)
 {
 	gfx_set_clip(wm_screen, clip);
-	gfx_blit(wm_screen, 0, 0, w->buf, w->stride, w->bw, w->bh,
+	if (w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) {
+		for (int y = clip.y0; y < clip.y1; y++) direct_row(w, y, clip.x0, clip.x1);
+		return;
+	}
+	gfx_blit(wm_screen, w->content.x0, w->content.y0, w->buf, w->stride, w->bw, w->bh,
 	         w->lut_identity ? NULL : w->lut);
 }
 
@@ -485,6 +530,15 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 			for (int j = 0; j < n_apple; j++)
 				if (!strcmp(apple_items[j].name, "Control Panels")) a = &apple_items[j];
 		}
+		if (it->cmd == CMD_DISPLAY) {
+			int x = ir.x0 + 5, y = ir.y0 + 2;
+			int ink = on ? C_WHITE : C_BLACK;
+			gfx_frame(s, rect_make(x, y, 15, 11), ink);
+			for (int i = 0; i < 3; i++)
+				gfx_fill(s, rect_make(x + 2 + i*4, y + 2, 3, 7), i == 0 ? C_RED : i == 1 ? 185 : C_BLUE);
+			gfx_hline(s, x + 3, x + 12, y + 12, ink);
+			left = ir.x0 + 26;
+		}
 		if (it->cmd == CMD_TCPIP) {
 			int x = ir.x0 + 12, y = ir.y0 + 8;
 			int ink = on ? C_WHITE : C_BLUE;
@@ -554,10 +608,60 @@ static void draw_window(Win *w, Rect clip)
 	gfx_frame(s, f, C_BLACK);
 	Rect cr = rect_isect(clip, w->content);
 	if (!rect_empty(cr) && w->buf) {
-		gfx_set_clip(s, cr);
-		gfx_blit(s, w->content.x0, w->content.y0, w->buf, w->stride, w->bw, w->bh,
-			 w->lut_identity ? NULL : w->lut);
+		app_pixels(w, cr);
 	}
+}
+
+/* Transient launch dock. Leave normal document space free when idle. */
+static unsigned animation;
+static uint32_t next_frame;
+static Win *starting(void)
+{
+	for (int i = wm_nwins - 1; i >= 0; i--)
+		if (wm_wins[i]->phase == WM_STARTING) return wm_wins[i];
+	return NULL;
+}
+
+static Rect launch_rect(void)
+{
+	return rect_make((wm_screen->w - 304)/2, wm_screen->h - 84, 304, 68);
+}
+
+static int launch_contains(int x, int y)
+{
+	Win *w = starting();
+	return w && (rect_contains(launch_rect(), x, y) || (w->nrects && rect_contains(w->rects[0], x, y)));
+}
+
+static int frame_delay(uint32_t now)
+{
+	int delay = (int)(next_frame - now);
+	return delay > 0 && delay <= 100 ? delay : 0;
+}
+
+static void draw_launch(Win *w, Rect clip)
+{
+	Surface *s = wm_screen;
+	Rect r = launch_rect();
+	int x = r.x0, y = r.y0;
+	gfx_set_clip(s, clip);
+	gfx_fill(s, r, C_BLACK);
+	gfx_fill(s, rect_inset(r, 1), C_WHITE);
+	gfx_frame(s, rect_inset(r, 3), C_GRAY4);
+	gfx_picture(s, x + 17, y + 15, emblem, EMBLEM_H, "kabc",
+		(uint8_t[]){C_BLACK, C_FACE1, C_FACE2, C_FACE3});
+	const char *stage = w->flags & DESK_WF_RESTORE ? "Restoring snapshot..." :
+		w->flags & DESK_WF_PREPARE ? "Preparing first launch snapshot..." : "Starting application...";
+	gfx_text(s, x + 42, y + 20, w->title, C_BLACK, 1);
+	gfx_text(s, x + 42, y + 37, stage, C_GRAY5, 0);
+	Rect bar = rect_make(x + 15, y + 45, 274, 11);
+	gfx_frame(s, bar, C_BLACK);
+	gfx_set_clip(s, rect_isect(clip, rect_inset(bar, 1)));
+	for (int i = -16; i < 288; i += 16)
+		for (int j = 1; j <= 9; j++) {
+			int left = bar.x0 + i + (animation % 16) - j;
+			gfx_hline(s, left, left + 9, bar.y0 + j, C_BLUE);
+		}
 }
 
 typedef struct { Rect r; int what; Win *w; } Piece;	/* what: 0 menu, 1 bar, 2 shadow, 3 window */
@@ -572,9 +676,14 @@ static int layer_pieces(Piece *p, int max)
 		p[n++] = (Piece){ { b.x0 + 2, b.y1, b.x1, b.y1 + 1 }, 2, NULL };
 	}
 	p[n++] = (Piece){ { 0, 0, wm_screen->w, MENUBAR_H }, 1, NULL };
+	Win *launch = starting();
+	if (launch) {
+		p[n++] = (Piece){ launch_rect(), 6, launch };
+		if (launch->nrects) p[n++] = (Piece){ launch->rects[0], 4, launch };
+	}
 	for (int i = 0; i < wm_nwins && n + 3 <= max; i++) {
 		Win *w = wm_wins[i];
-		if (w->flags & DESK_WF_DESKTOP) continue;
+		if (w->phase || (w->flags & DESK_WF_DESKTOP)) continue;
 		if (w->flags & DESK_WF_APP) {
 			for (int k = 0; k < w->nrects && n < max; k++)
 				p[n++] = (Piece){ w->rects[k], 4, w };
@@ -588,10 +697,18 @@ static int layer_pieces(Piece *p, int max)
 	return n;
 }
 
+static void clear_direct(Rect r)
+{
+	if (wm_rgb)
+		for (int y = r.y0; y < r.y1; y++)
+			memset(wm_rgb + y * wm_screen->w + r.x0, 0, (r.x1 - r.x0) * sizeof *wm_rgb);
+}
+
 static void draw_piece(Piece *p, Rect clip)
 {
 	switch (p->what) {
 	case 0: draw_menu(clip, &menus[open_menu], hilite_item); break;
+	case 6: draw_launch(p->w, clip); break;
 	case 5: draw_menu(clip, &panels, panel_hit); break;
 	case 1: draw_menubar(clip); break;
 	case 2: draw_shadow(clip); break;
@@ -603,7 +720,7 @@ static void draw_piece(Piece *p, Rect clip)
 static void paint(Rect r)
 {
 	static Region rem;
-	static Piece pieces[DESK_RECTS * MAX_WINDOWS + 8];
+	static Piece pieces[DESK_RECTS * MAX_WINDOWS + 10];
 	r = rect_isect(r, screen_rect());
 	if (rect_empty(r))
 		return;
@@ -612,6 +729,7 @@ static void paint(Rect r)
 	int had_outline = ol_drawn_any(r);
 	if (had_outline)
 		outline_hide();
+	clear_direct(r);
 	int n = layer_pieces(pieces, sizeof pieces / sizeof pieces[0]);
 	region_set(&rem, r);
 	for (int i = 0; i < n && rem.n; i++) {
@@ -626,9 +744,11 @@ static void paint(Rect r)
 	}
 	if (rem.overflow) {
 		/* too fragmented: paint back to front instead (correct, may flicker) */
+		clear_direct(r);
 		draw_desktop(r);
 		for (int i = n - 1; i >= 0; i--) {
 			Rect x = rect_isect(r, pieces[i].r);
+			if (!rect_empty(x)) clear_direct(x);
 			if (!rect_empty(x))
 				draw_piece(&pieces[i], x);
 		}
@@ -692,7 +812,7 @@ static void release_input(Win *w)
 static void update_cursor_visibility(void)
 {
 	Win *f = wm_front();
-	int hide = f && (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
+	int hide = f && !launch_contains(wm_ptr_x, wm_ptr_y) && (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
 		   ((f->flags & DESK_WF_APP) ? app_contains(f, wm_ptr_x, wm_ptr_y) :
 		    rect_contains(f->content, wm_ptr_x, wm_ptr_y));
 	if (hide != cur_hidden) {
@@ -732,10 +852,14 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		win->lut[i] = i;
 	if (flags & DESK_WF_APP) {
 		/* Keep the snapshot producer and boot screen out of focus,
-		 * hit testing, the switcher and all painting. */
+		 * hit testing and the switcher. Only preview the app splash. */
 		win->phase = WM_STARTING;
 		win->content = rect_make(0, 0, w, h);
+		Win *previous = starting();
 		wm_wins[wm_nwins++] = win;
+		if (previous && previous->nrects) paint(previous->rects[0]);
+		paint(launch_rect());
+		update_cursor_visibility();
 		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 		return win;
 	}
@@ -784,6 +908,12 @@ void wm_destroy(Win *w)
 	Rect b = win_bounds(w);
 	memmove(wm_wins + i, wm_wins + i + 1, (wm_nwins - i - 1) * sizeof wm_wins[0]);
 	wm_nwins--;
+	if (w->phase == WM_STARTING) {
+		paint(launch_rect());
+		if (w->nrects) paint(w->rects[0]);
+		Win *next = starting();
+		if (next && next->nrects) paint(next->rects[0]);
+	}
 	if (track_win == w) {
 		if (tracking == TR_DRAG || tracking == TR_CONTENT)
 			outline_hide();
@@ -826,6 +956,8 @@ void wm_select(Win *w)
 void wm_shape(Win *w, const struct desk_shape *shape)
 {
 	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING) return;
+	int preview = shape->h.type == DESK_PREVIEW;
+	if (preview && (w->phase != WM_STARTING || shape->count > 1 || shape->closing)) return;
 	Rect dirty = {0};
 	for (int i = 0; i < w->nrects; i++)
 		dirty = rect_union(dirty, w->rects[i]);
@@ -854,8 +986,11 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 			w->rects[w->nrects++] = r;
 			dirty = rect_union(dirty, r);
 		}
-		if (w->phase) {
+		if (w->phase && !preview) {
 			w->phase = WM_VISIBLE;
+			paint(launch_rect());
+			Win *next = starting();
+			if (next && next->nrects) paint(next->rects[0]);
 			if (w == wm_front()) {
 				send_simple(w, DESK_EV_ACTIVATE);
 				appmenu_update();
@@ -884,7 +1019,7 @@ void wm_set_title(Win *w, const char *title)
 
 void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 {
-	if (first < 0 || first > 255)
+	if ((w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) || first < 0 || first > 255)
 		return;
 	if (count > 256 - first)
 		count = 256 - first;
@@ -1096,7 +1231,7 @@ static void apple_menu_fill(void)
 	if (!original.n) original = *m;
 	*m = original;
 	Win *front = wm_front();
-	if (!front || !(front->flags & DESK_WF_FINDER)) return;
+	if (!front || (!(front->flags & DESK_WF_FINDER) && front->kind != WK_TCPIP && front->kind != WK_DISPLAY)) return;
 	int room = (wm_screen->h - MENUBAR_H - 3) / ITEM_H;
 	if (room > MAX_ITEMS) room = MAX_ITEMS;
 	room -= original.n + 1;
@@ -1153,6 +1288,7 @@ static void show_panels(Rect parent)
 	int width = 180;
 	panels.n = 0;
 	panels.items[panels.n++] = (MenuItem){"Linux TCP/IP", CMD_TCPIP, 1};
+	panels.items[panels.n++] = (MenuItem){"Displays", CMD_DISPLAY, 1};
 	if (n_panel) panels.items[panels.n++] = (MenuItem){"-", 0, 0};
 	for (int k = 0; k < n_panel && panels.n < max && panels.n < MAX_ITEMS; k++) {
 		const char *name = panel_items[k].name;
@@ -1391,6 +1527,7 @@ void wm_mouse_rel(int dx, int dy, uint32_t now)
 
 static Win *window_at(int x, int y)
 {
+	if (launch_contains(x, y)) return NULL;
 	Win *desktop = NULL;
 	for (int i = 0; i < wm_nwins; i++)
 		if (wm_wins[i]->flags & DESK_WF_DESKTOP) desktop = wm_wins[i];
@@ -1601,6 +1738,12 @@ static int row_equal(const uint8_t *a, const uint8_t *b, int n)
 static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 {
 	Surface *s = wm_screen;
+	if (w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) {
+		if (!direct_row(w, y, x0, x1)) return 0;
+		w->poll_rows++;
+		*changed = rect_union(*changed, (Rect){ x0, y, x1, y + 1 });
+		return 1;
+	}
 	int n = x1 - x0;
 	const uint8_t *src = w->buf + (y - w->content.y0) * w->stride + (x0 - w->content.x0);
 	uint8_t *dst = s->pix + y * s->stride + x0;
@@ -1693,6 +1836,11 @@ static void poll_window(Win *w)
 			for (int j = 0; j < a->nrects; j++) region_subtract(&vis, a->rects[j]);
 		} else region_subtract(&vis, win_bounds(a));
 	}
+	Win *launch = starting();
+	if (launch) {
+		region_subtract(&vis, launch_rect());
+		if (launch->nrects) region_subtract(&vis, launch->rects[0]);
+	}
 	if (vis.overflow || !vis.n) {
 		w->poll_changed = 0;
 		return;
@@ -1735,7 +1883,7 @@ static int poll_interval(Win *w, uint32_t now)
 
 int wm_timeout(uint32_t now)
 {
-	int t = -1;
+	int t = starting() ? frame_delay(now) : -1;
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		if (w->phase || !(w->flags & DESK_WF_POLL))
@@ -1749,6 +1897,13 @@ int wm_timeout(uint32_t now)
 
 void wm_tick(uint32_t now)
 {
+	Win *launch = starting();
+	if (launch && !frame_delay(now)) {
+		next_frame = now + 100;
+		animation += 2;
+		paint(launch_rect());
+		if (launch->nrects) paint(launch->rects[0]);
+	}
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		if (w->phase || !(w->flags & DESK_WF_POLL) || (int)(w->next_poll - now) > 0)

@@ -43,7 +43,8 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
     console = str(Path(tmp) / "console.dsk")
     apps = str(Path(tmp) / "apps.dsk")
     subprocess.run(["scripts/install-mac-apps.sh", "--copy", console], check=True)
-    subprocess.run(["tools/appmacs/mkfinderbase.sh", "images/system753.dsk", apps], check=True)
+    subprocess.run(["python3", "scripts/mac-display-colors.py", console, "--colors", "--size", "512x384"], check=True)
+    subprocess.run(["tools/appmacs/mkfinderbase.sh", "images/system753.dsk", apps, "1152x870"], check=True)
     digest = reference_fork(tmp)
     d = Desk(str(out), [console, apps], hfs=console)
     try:
@@ -84,7 +85,11 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
         time.sleep(5)
         d.key("meta_l-n", 1)
         d.key("ret", 2)
-        d.screen("document")
+        width, _, pixels = d.screen("document")
+        # Photoshop 3 places the Picker palette against the top right at this size.
+        colors = {pixels[i:i+3] for y in range(175, 270) for x in range(956, 1140)
+                  for i in [3*(y*width + x)] if len(set(pixels[i:i+3])) > 1}
+        check("Indexed Photoshop picker has color", len(colors) > 10)
         check("Photoshop integrated surfaces", "app Photoshop:" in d.desk_log())
     finally:
         d.finish()

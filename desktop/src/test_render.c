@@ -372,6 +372,12 @@ int main(int argc, char **argv)
 	CHECK(wm_front() == prior_front && n == wm_nwins - 1, "boot is offscreen and outside switch order");
 	wm_tick(t += 1100);
 	CHECK(pix[8*W+120] != C_RED, "boot menu remains hidden");
+	struct desk_shape preview = { .h.type = DESK_PREVIEW, .count = 1, .rects = {{180, 90, 620, 370}} };
+	wm_shape(app, &preview);
+	CHECK(wm_front() == prior_front && pix[200*W+350] == C_RED && pix[8*W+120] != C_RED,
+	      "cold launch shows only splash without focus");
+	CHECK(wm_timeout(t) >= 0 && wm_timeout(t) <= 100, "launch animation scheduled");
+	check_consistent("starting app");
 	struct desk_shape shape = { .count = 2, .rects = {{-10, 30, 180, 110}, {300, 450, 900, 700}} };
 	wm_shape(app, &shape);
 	CHECK(wm_front() == app && app->nrects == 2, "ready app activates");
@@ -406,6 +412,34 @@ int main(int argc, char **argv)
 	wm_destroy(app);
 	free(guest);
 	check_consistent("app quit");
+
+	/* Shared direct-color buffers, padded strides, indexed fallback and
+	 * native overlays that reuse the same palette index as the tag. */
+	for (int bytes = 2; bytes <= 4; bytes += 2) {
+		uint32_t buf[64 * 64] = {0};
+		int flags = DESK_WF_RAW | DESK_WF_POLL | (bytes == 2 ? DESK_WF_RGB16 : DESK_WF_RGB32);
+		int offset = 8*64 + 12;
+		if (bytes == 2) ((uint16_t *)buf)[offset] = 0x7c00;
+		else buf[offset] = 0xffff0000;
+		Win *rgb = wm_create(60, 64, 150, 100, "Color", flags, (uint8_t *)buf, 64*bytes, NULL, WK_CLIENT);
+		int pos = (rgb->content.y0 + 8)*W + rgb->content.x0 + 12;
+		CHECK(pix[pos] == palette_nearest(255,0,0), "direct red on indexed display");
+		wm_rgb = calloc(W * H, sizeof *wm_rgb);
+		wm_redraw_all();
+		CHECK(pix[pos] == WM_DIRECT && wm_rgb[pos] == 0x1ff0000, "direct red on true color display");
+		memset(buf, 0xff, sizeof buf);
+		wm_tick(t += 1100);
+		CHECK(wm_rgb[pos] == 0x1ffffff, "direct poll updates display");
+		uint8_t overlay[64 * 64];
+		memset(overlay, WM_DIRECT, sizeof overlay);
+		Win *above = wm_create(64, 64, 150, 100, "Native", 0, overlay, 64, NULL, WK_CLIENT);
+		CHECK(!wm_rgb[pos] && pix[pos] == WM_DIRECT, "native overlay covers direct color");
+		wm_destroy(above);
+		CHECK(wm_rgb[pos] == 0x1ffffff, "direct color exposed again");
+		wm_destroy(rgb);
+		free(wm_rgb);
+		wm_rgb = NULL;
+	}
 
 	/* poll cost on this host, for the record */
 	uint32_t t0 = plat_now_us();

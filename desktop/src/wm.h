@@ -16,7 +16,7 @@
 
 struct Client;
 
-enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP };
+enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY };
 enum { WM_VISIBLE, WM_STARTING, WM_CLOSING };
 
 typedef struct Win {
@@ -46,12 +46,16 @@ typedef struct Win {
 /* menu commands */
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
-       CMD_TCPIP, CMD_CONTROLS, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
+       CMD_DISPLAY, CMD_TCPIP, CMD_CONTROLS, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_APP = 200 /* + item: the Applications menu (plat_app) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
 extern int wm_nwins;
 extern Surface *wm_screen;
+/* A tagged direct pixel is covered by the cursor/outline when its
+ * indexed companion changes from WM_DIRECT to black or white. */
+#define WM_DIRECT 254
+extern uint32_t *wm_rgb;
 extern int wm_ptr_x, wm_ptr_y;
 
 void wm_init(Surface *screen);

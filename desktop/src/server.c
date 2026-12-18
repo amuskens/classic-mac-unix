@@ -125,6 +125,9 @@ static void console_graphics(int on)
 		ioctl(tty_fd, KDSETMODE, on ? KD_GRAPHICS : KD_TEXT);
 }
 
+static unsigned mac_depth;
+static uint32_t colors[256];
+
 static void set_palette(void)
 {
 	uint16_t r[256], g[256], b[256];
@@ -132,6 +135,7 @@ static void set_palette(void)
 		r[i] = desk_palette[i][0] * 0x0101;
 		g[i] = desk_palette[i][1] * 0x0101;
 		b[i] = desk_palette[i][2] * 0x0101;
+		colors[i] = desk_palette[i][0] << 16 | desk_palette[i][1] << 8 | desk_palette[i][2];
 		lum[i] = (desk_palette[i][0] * 77 + desk_palette[i][1] * 150 + desk_palette[i][2] * 29) >> 8;
 	}
 	struct fb_cmap cmap = { 0, 256, r, g, b, NULL };
@@ -151,8 +155,13 @@ static int fb_init(const char *dev)
 		return -1;
 	}
 	fb_bpp = fb_var.bits_per_pixel;
-	if (fb_bpp != 8 && fb_bpp != 1) {
-		LOG("%d bits per pixel: only 8 (and 1) are supported", fb_bpp);
+	/* Quadra DAFB calls its padded xRGB framebuffer 24-bit. */
+	if (fb_bpp == 24 || fb_bpp == 32) {
+		if (fb_fix.line_length < fb_var.xres * 4) return -1;
+		wm_rgb = calloc((size_t)fb_var.xres * fb_var.yres, sizeof *wm_rgb);
+		if (!wm_rgb) return -1;
+	} else if (fb_bpp != 8 && fb_bpp != 1) {
+		LOG("%d bits per pixel: unsupported framebuffer format", fb_bpp);
 		return -1;
 	}
 	/* smem_start may not be page aligned (DAFB): map from the page start */
@@ -166,7 +175,7 @@ static int fb_init(const char *dev)
 	if (fb_bpp == 8) {
 		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
 	} else {
-		/* 1-bit screen (compact Macs): draw 8-bit into a shadow, dither on present */
+		/* Indexed shadow for desktop drawing and cursor save/restore. */
 		shadow = calloc(fb_var.xres, fb_var.yres);
 		if (!shadow)
 			return -1;
@@ -183,6 +192,16 @@ void plat_present(Rect r)
 		return;
 	r = rect_isect(r, rect_make(0, 0, screen.w, screen.h));
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+	if (wm_rgb) {
+		for (int y = r.y0; y < r.y1; y++) {
+			uint32_t *d = (uint32_t *)(pix + y * fb_fix.line_length);
+			const uint8_t *s = shadow + y * screen.w;
+			const uint32_t *rgb = wm_rgb + y * screen.w;
+			for (int x = r.x0; x < r.x1; x++)
+				d[x] = s[x] == WM_DIRECT && rgb[x] ? rgb[x] & 0xffffff : colors[s[x]];
+		}
+		return;
+	}
 	int ink = fb_fix.visual == FB_VISUAL_MONO10 ? 0 : 1;	/* bit value of black */
 	int x0 = r.x0 & ~7, x1 = (r.x1 + 7) & ~7;
 	if (x1 > screen.w) x1 = screen.w;
@@ -348,9 +367,69 @@ static void clip_offer(Win *w)
 		VLOG("clipboard %u (%u bytes) sent to %s (pid %d)", m->gen, (unsigned)len, c->name, c->pid);
 }
 
+/* The launcher chooses a snapshot cache before connecting to desk.
+ * DESK_WELCOME and the snapshot geometry check remain authoritative. */
+static void set_depth(unsigned depth)
+{
+	mac_depth = depth;
+	if (strcmp(sock_path, DESK_SOCKET_DEFAULT)) return;
+	int fd = open("/run/desk/depth.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0) { LOG("cannot record desktop depth: %s", strerror(errno)); return; }
+	int ok = dprintf(fd, "%u\n", depth) > 0;
+	if (close(fd) || !ok || rename("/run/desk/depth.tmp", "/run/desk/depth"))
+		LOG("cannot publish desktop depth: %s", strerror(errno));
+}
+
+static Win *display_win;
+static void display_draw(void)
+{
+	Surface s;
+	Win *w = display_win;
+	surface_init(&s, w->buf, w->bw, w->bh, w->stride);
+	Rect bounds = rect_make(0, 0, w->bw, w->bh);
+	gfx_fill(&s, bounds, C_WHITE);
+	gfx_text(&s, 14, 20, "Color depth", C_BLACK, 1);
+	static const char *labels[] = {"256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"};
+	for (int i = 0; i < 3; i++) {
+		int y = 40 + i * 22;
+		gfx_circle(&s, 23, y, 6, C_BLACK);
+		if (mac_depth == (8u << i))
+			gfx_fill(&s, rect_make(21, y - 2, 5, 5), C_BLACK);
+		gfx_text(&s, 38, y + 4, labels[i], C_BLACK, 0);
+	}
+	for (int i = 0; i < 6; i++)
+		for (int j = 0; j < 6; j++)
+			gfx_fill(&s, rect_make(226 + 10*i, 34 + 10*j, 10, 10), 36*j + i*6 + 2);
+	gfx_frame(&s, rect_make(225, 33, 62, 62), C_BLACK);
+	gfx_hline(&s, 12, 300, 106, C_GRAY3);
+	gfx_text(&s, 14, 126, "Applies when you start a Mac or app.", C_BLACK, 0);
+	gfx_text(&s, 14, 145, wm_rgb ? "Display supports millions of colors." :
+		fb_bpp == 8 ? "Display limited to 256 colors." : "Display limited to black and white.", C_GRAY5, 0);
+	wm_damage(w, bounds);
+}
+
+static void display_open(void)
+{
+	if (display_win) { wm_select(display_win); return; }
+	enum { W = 312, H = 158 };
+	uint8_t *buf = calloc(W, H);
+	if (!buf) return;
+	display_win = wm_create(W, H, (screen.w - W)/2, 70, "Displays", 0, buf, W, NULL, WK_DISPLAY);
+	if (display_win) display_draw();
+	else free(buf);
+}
+
 void plat_event(Win *w, struct desk_event *ev)
 {
 	if (!w->cl) {
+		if (w->kind == WK_DISPLAY) {
+			if (ev->kind == DESK_EV_CLOSE) display_win = NULL;
+			if (ev->kind == DESK_EV_MOUSE_UP && ev->x >= 12 && ev->x < 205 &&
+			    ev->y >= 29 && ev->y < 95) {
+				set_depth(8u << ((ev->y - 29) / 22));
+				display_draw();
+			}
+		}
 		if (w->kind == WK_TCPIP) tcp_event(w, ev);
 		if (ev->kind == DESK_EV_CLOSE) {
 			if (w == about_win)
@@ -519,7 +598,13 @@ static void new_window(Client *c, struct desk_new_window *m)
 		send_error(c, ENOSPC, "too many windows");
 		return;
 	}
-	int stride = (w + 3) & ~3;
+	unsigned format = (m->flags & DESK_WF_RAW) ? m->flags & (DESK_WF_RGB16 | DESK_WF_RGB32) : 0;
+	if (format == (DESK_WF_RGB16 | DESK_WF_RGB32)) {
+		send_error(c, EINVAL, "ambiguous pixel format");
+		return;
+	}
+	int bytes = format == DESK_WF_RGB32 ? 4 : format ? 2 : 1;
+	int stride = (w * bytes + 3) & ~3;
 	/* a few spare rows: a Mac's ROM writes just past the last row while it
 	 * sets up the screen (Basilisk also allocates its frame buffers with
 	 * two extra rows) */
@@ -543,7 +628,8 @@ static void new_window(Client *c, struct desk_new_window *m)
 	/* a raw window is a Mac's (also with the sandbox off, when no cgroup
 	 * says so): the clipboard's Mac rules apply to its client */
 	if (app)
-		flags |= DESK_WF_APP;
+		flags |= DESK_WF_APP | (m->flags & (DESK_WF_PREPARE | DESK_WF_RESTORE));
+	flags |= format;
 	if (flags & DESK_WF_RAW)
 		c->clip.is_mac = 1;
 	/* a new window comes to the front at the client's request, not the
@@ -717,7 +803,7 @@ static void client_message(int slot)
 			r.version = DESK_PROTO_VERSION;
 			r.screen_w = screen.w;
 			r.screen_h = screen.h;
-			r.depth = fb_bpp;
+			r.depth = mac_depth;
 			r.menubar_h = MENUBAR_H;
 			send_msg(c, &r, sizeof r, -1);
 		}
@@ -773,6 +859,7 @@ static void client_message(int slot)
 	case DESK_CLIP_WANT:
 		c->clip.want = 1;
 		break;
+	case DESK_PREVIEW:
 	case DESK_SHAPE:
 		if (n == sizeof(struct desk_shape) && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_APP)) {
 			const struct desk_shape *shape = &m.shape;
@@ -1186,6 +1273,7 @@ void plat_command(int cmd)
 		else
 			clip_win = wm_note("Clipboard", clip_window_text(), 300, 160, -1, -1);
 		break;
+	case CMD_DISPLAY: display_open(); break;
 	case CMD_TCPIP: {
 		gid_t groups[16];
 		int ng = user_groups(groups, 16), admin = !sess_uid;
@@ -1378,6 +1466,7 @@ int desk_server_main(int argc, char **argv)
 	sigaction(SIGILL, &fa, NULL);
 	sigaction(SIGFPE, &fa, NULL);
 	sigaction(SIGABRT, &fa, NULL);
+	set_depth(wm_rgb ? 32 : 8);
 	set_palette();
 	input_init();
 	wm_init(&screen);

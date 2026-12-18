@@ -35,7 +35,7 @@
 # starts from the snapshot. Per user, in /var/lib/macbox/apps/USER (root's):
 #   snap/VARIANT/   (user, 0700) APP.msnap and its disk layer APP.msnap.layer.
 #                   VARIANT is APP (no screen), APP-screen (--screen) or
-#                   APP-desk (a window of the user's desktop). Only the
+#                   APP-desk (with -16 or -32 for direct color). Only the
 #                   launch that takes the snapshot is given this folder;
 #                   clones only read the snapshot (opened before the sandbox)
 #   launch/APP-N/   (user, 0700) launch N's own snapshot folder: its control
@@ -113,7 +113,7 @@ case "$cmd" in
     a=${2:-}
     okname "$a" || die "bad application name '$a'"
     if [ "$cmd" = --forget ]; then
-        for v in "$a" "$a-screen" "$a-desk"; do
+        for v in "$a" "$a-screen" "$a-desk" "$a-desk-16" "$a-desk-32"; do
             d=$top/$caller/snap/$v
             [ -d "$d" ] && [ ! -L "$d" ] || continue
             for f in "$d/$a.msnap" "$d/$a.msnap.layer" "$d/$a.msnap.layer".[0-9]; do
@@ -264,6 +264,10 @@ if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
 fi
 if [ -n "$desk" ]; then
     display= variant=$app-desk
+    case $(cat /run/desk/depth 2>/dev/null) in
+        16) variant=$app-desk-16;;
+        32) variant=$app-desk-32;;
+    esac
 elif [ -n "$screen" ]; then
     display= variant=$app-screen
 else

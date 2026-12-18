@@ -41,7 +41,7 @@ os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 parts = a.parts.split(",")
 if not set(parts) <= {"open", "switch"}:
     ap.error("parts must be open, switch or both")
-d = Desk(a.out, [a.disk, a.base], interactive=a.interactive, hfs=a.disk if a.finder else None)
+d = Desk(a.out, [a.disk, a.base], geometry="800x600x24" if a.interactive and a.finder else "1152x870x8", interactive=a.interactive, hfs=a.disk if a.finder else None)
 step, note, sh = d.step, d.note, d.sh
 APP = "/usr/sbin/macbox-app"
 LOG = "/var/log/macbox-app-mac-SimpleText-%d.log"

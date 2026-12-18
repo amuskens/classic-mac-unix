@@ -12,7 +12,8 @@
  *
  * Pixels are 8-bit indices into the desktop palette (gfx.c), unless the
  * client sends DESK_PALETTE for the window: then they are indices into that
- * palette and the server translates.
+ * palette and the server translates. Raw Mac windows may instead specify
+ * DESK_WF_RGB16 or DESK_WF_RGB32. All strides are in bytes.
  *
  * Shared by the desktop (C) and macbox (C++): plain fixed-size structs.
  */
@@ -43,6 +44,7 @@ enum {
 	DESK_APPLE_ITEM, /* desk_apple_item: Finder desktop only */
 	DESK_PANEL_ITEM, /* same layout, for Control Panels */
 	DESK_PANEL_OPEN, /* desktop Finder requests an installed control panel */
+	DESK_PREVIEW, /* desk_shape: noninteractive startup splash */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -58,6 +60,10 @@ enum {
 
 #define DESK_WF_FINDER 0x10 /* receives Finder menu commands and drop targets */
 #define DESK_WF_DESKTOP 0x20 /* fixed, frameless background */
+#define DESK_WF_RGB16 0x40 /* raw Mac RGB555, native byte order */
+#define DESK_WF_RGB32 0x80 /* raw Mac xRGB8888 */
+#define DESK_WF_PREPARE 0x100
+#define DESK_WF_RESTORE 0x200
 #define DESK_WF_APP 0x08       /* app Mac, invisible until the first shape */
 
 /* event kinds */
@@ -110,7 +116,7 @@ struct desk_welcome {
 	struct desk_hdr h;
 	uint32_t version;
 	uint16_t screen_w, screen_h;
-	uint16_t depth;		/* bits per pixel of the screen */
+	uint16_t depth;		/* session depth for new Mac screens */
 	uint16_t menubar_h;
 };
 

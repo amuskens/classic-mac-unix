@@ -27,11 +27,12 @@ no FPU, 10 MB of RAM, V8 video with 256 KB of VRAM (512x384 at 8 bits, or
 video card) and the Quadra 610 (DAFB, 640x480 or 832x624 at 8 bits) have
 more room. The consequences:
 
-* **No back buffer.** A full 8-bit 640x480 back buffer is 300 KB, 3% of the
+* **No back buffer on 8-bit hardware.** A full 8-bit 640x480 back buffer is 300 KB, 3% of the
   LC II's RAM, and copying it costs about as much as drawing. The desktop
   draws straight into the frame buffer, each pixel once (section 3).
-* **8-bit indexed colour only**, one hardware palette (CLUT) for everything,
-  plus a 1-bit fallback for compact Macs. No true-colour paths, no alpha.
+* **Indexed native controls** use one palette. Compact Macs can dither to
+  one bit. Direct-color DAFB screens retain a parallel RGB plane for Mac
+  windows, so the desktop palette does not limit QuickDraw colors.
 * **No floating point.** Everything is integer: clock hands use a 60-entry
   sine table.
 * **Idle costs nothing.** A blocked `poll()` and no timers unless a window
@@ -147,7 +148,7 @@ C structs, no parsing. The pixels never travel through the socket.
 `video_desk.cpp` instead of the fbdev backend (a 10-line hook in
 `video_fbdev.cpp`). macbox connects, asks for a `DESK_WF_POLL | DESK_WF_RAW |
 DESK_WF_NOCLOSE` window and maps the memfd it gets. Basilisk's video driver
-gets one 8-bit mode whose frame buffer is that buffer, exactly as it gets
+gets one mode at the selected depth whose frame buffer is that buffer, exactly as it gets
 `/dev/fb0` in full-screen mode: QuickDraw draws straight into it and macbox
 does no per-frame work at all.
 
@@ -201,7 +202,7 @@ desktop hides its cursor, since the Mac draws one.
 
 ### App windows and the global menu bar
 
-An app Mac has one shared 8-bit screen aligned with the Linux desktop.
+An app Mac has one shared screen aligned with the Linux desktop.
 The Mac draws the interface using its own System file and ROM. Linux
 composites the document frames, dialogs and menu rectangles directly
 over its desktop. There is no outer frame around an app Mac. The Finder
@@ -209,7 +210,9 @@ Mac and ordinary `macbox-run` instances keep their full screens in windows.
 
 * **Launch and quit.** `DESK_WF_APP` reserves an offscreen buffer. While
   the first launch takes its snapshot the previous window keeps focus.
-  The Linux menu bar shows an opening message when space permits. The
+  A transient dock animates during boot, snapshot creation and restore.
+  A cold app can publish a centered splash window with DESK_PREVIEW.
+  The preview accepts no input. Warm restores skip the original splash. The
   clone publishes its first shape once the startup app has a menu bar
   and reaches an idle point. A concurrent cold launch uses the same
   readiness check. When both WindowList and MenuList disappear, desk
@@ -696,3 +699,28 @@ lets administrators request a DHCP lease after confirmation. Opening MacTCP
 from Linux Finder routes to this panel. Choose MacTCP (Mac OS) in the submenu
 to configure the console Mac's private network separately. Mac panels require
 a mounted Finder snapshot and a console disk with the updated Toolbox agent.
+
+### Displays
+
+In Linux Finder choose the cube menu, Control Panels, Displays. The session
+setting applies to the next windowed Mac or app you start. Existing boxes
+keep their original depth. The launcher separates 8-bit indexed, 16-bit
+RGB555 and 32-bit xRGB snapshots under APP-desk, APP-desk-16 and APP-desk-32.
+The server sends the depth in DESK_WELCOME. The Mac requests the corresponding
+shared pixel format and checks the snapshot depth and stride before restoring.
+
+The interactive Finder demo boots QEMU at 800×600×24 (DAFB stores one
+32-bit word per pixel) and defaults to Millions. QEMU's 1152×870 mode
+supports up to 256 colors and defaults to indexed video. Choosing a higher
+depth there gives QuickDraw a direct-color screen. Linux maps the result
+to the hardware palette. The display setting resets at desktop startup.
+
+The demo sets the System 7 Display Preferences color flag and screen
+rectangle on the temporary console and application images. Unmatched
+preferences can cause System 7 to choose 256 grays on an indexed screen.
+For a custom disk, see `scripts/mac-display-colors.py`.
+
+After building, run `python3 tools/desktop/finder-color-test.py` for direct
+color, the Displays panel and separate snapshot caches. Run
+`python3 tools/desktop/finder-hfs-test.py` for the indexed HFS workflow.
+Both tests require the local System 7 image with Photoshop 3.

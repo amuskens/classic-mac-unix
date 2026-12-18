@@ -55,6 +55,7 @@ static int desk_fd = -1;
 bool desk_window_mode;			// a desktop window is up (main_macbox.cpp)
 static uint8 *desk_buf;
 static size_t desk_size;
+static uint32 desk_depth;
 static uint32 desk_w, desk_h, desk_stride;
 static uint32 desk_win;
 static pthread_t desk_thread;
@@ -141,7 +142,7 @@ public:
 
 void desk_monitor_desc::set_palette(uint8 *pal, int num)
 {
-	if (desk_fd < 0 || num <= 0)
+	if (desk_depth != 8 || desk_fd < 0 || num <= 0)
 		return;
 	if (num > 256) num = 256;
 	struct desk_palette m;
@@ -194,11 +195,14 @@ static void add_rect(desk_shape &m, uint32 a, int margin)
 // inside MenuSelect, so an idle-only hook would miss the entire gesture.
 static void publish_shape()
 {
-	if (!__atomic_load_n(&app_ready, __ATOMIC_ACQUIRE)) return;
+	bool preview = !__atomic_load_n(&app_ready, __ATOMIC_ACQUIRE);
+	// The cold producer exits before normal activation. Only sample an
+	// application window after the startup app owns the process name.
+	if (preview && (!HasMacStarted() || !appmac_in_front())) return;
 	static desk_shape last;
 	if (last.closing) return;
 	desk_shape m = {};
-	m.h.type = DESK_SHAPE;
+	m.h.type = preview ? DESK_PREVIEW : DESK_SHAPE;
 	m.h.len = sizeof m;
 	m.h.win = desk_win;
 	uint32 w = ReadMacInt32(0x9d6);
@@ -218,6 +222,22 @@ static void publish_shape()
 			}
 			w = ReadMacInt32(w + 144);
 		}
+	}
+	if (preview) {
+		// Exclude boot desktops, the menu bar, and tool palettes.
+		m.closing = 0;
+		int count = m.count;
+		m.count = 0;
+		for (int i = 0; i < count; i++) {
+			desk_rect d = m.rects[i];
+			if (d.left > 0 && d.top >= 20 && d.right < (int)desk_w && d.bottom < (int)desk_h &&
+			    d.right - d.left >= 240 && d.bottom - d.top >= 120 &&
+			    d.left < (int)desk_w / 2 && d.right > (int)desk_w / 2) {
+				m.rects[m.count++] = d;
+				break;
+			}
+		}
+		if (!m.count && !last.count) return;
 	}
 	if (memcmp(&m, &last, sizeof m) &&
 	    send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m)
@@ -405,9 +425,10 @@ bool DeskVideoInit(bool classic)
 	// origin's was (Mac OS holds pointers to it). snapshot_early_init has
 	// reserved that address range.
 	uint32 fix_addr = 0, fix_len = 0, fix_x = 0, fix_y = 0, fix_bpp = 0, fix_bpr = 0;
+	desk_depth = wel.depth == 32 || wel.depth == 16 ? wel.depth : 8;
 	bool fixed = snapshot_fb_fixed(fix_addr, fix_len, fix_x, fix_y, fix_bpp, fix_bpr);
 	if (fixed) {
-		if (fix_bpp != 8 || (fix_addr & 4095)) {
+		if (fix_bpp != desk_depth || (fix_addr & 4095)) {
 			fprintf(stderr, "macbox: restore: the snapshot's screen (%u bpp at 0x%08x) is not a desktop window's\n", fix_bpp, fix_addr);
 			return false;
 		}
@@ -433,6 +454,10 @@ bool DeskVideoInit(bool classic)
 	nw.w = w;
 	nw.h_ = h;
 	nw.flags = (integrated ? DESK_WF_APP : 0) | DESK_WF_POLL | DESK_WF_RAW | (desk_close_shutdown ? 0 : DESK_WF_NOCLOSE);
+	if (desk_depth == 32) nw.flags |= DESK_WF_RGB32;
+	if (desk_depth == 16) nw.flags |= DESK_WF_RGB16;
+	if (integrated && snapshot_preparing_app()) nw.flags |= DESK_WF_PREPARE;
+	if (fixed) nw.flags |= DESK_WF_RESTORE;
 	strcpy(nw.title, title);
 	struct desk_window win;
 	int fd = -1;
@@ -466,13 +491,13 @@ bool DeskVideoInit(bool classic)
 	mode.x = win.w;
 	mode.y = win.h_;
 	mode.resolution_id = 0x80;
-	mode.depth = VDEPTH_8BIT;
+	mode.depth = desk_depth == 32 ? VDEPTH_32BIT : desk_depth == 16 ? VDEPTH_16BIT : VDEPTH_8BIT;
 	mode.bytes_per_row = win.stride;
 	mode.user_data = 0;
 	vector<video_mode> modes;
 	modes.push_back(mode);
-	printf("macbox: desktop window %d \"%s\", %dx%d, 8 bpp, %d bytes/row, at 0x%08x%s\n",
-	       (int)desk_win, title, (int)mode.x, (int)mode.y, (int)mode.bytes_per_row, (unsigned)Host2MacAddr(desk_buf),
+	printf("macbox: desktop window %d \"%s\", %dx%d, %u bpp, %d bytes/row, at 0x%08x%s\n",
+	       (int)desk_win, title, (int)mode.x, (int)mode.y, desk_depth, (int)mode.bytes_per_row, (unsigned)Host2MacAddr(desk_buf),
 	       desk_close_shutdown ? ", close box shuts the Mac down" : "");
 	desk_monitor_desc *monitor = new desk_monitor_desc(modes, mode.depth, mode.resolution_id);
 	monitor->set_mac_frame_base(Host2MacAddr(desk_buf));
