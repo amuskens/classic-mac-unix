@@ -1,0 +1,18 @@
+--- a/core/src/cpu_m68k/cpu.rs
++++ b/core/src/cpu_m68k/cpu.rs
+@@ -3494,4 +3494,14 @@
+                 width = ((width.wrapping_sub(1)) & 31) + 1;
+
+-                let mut data = self.read_ticks::<Long>(ea)?;
++                // BFEXTU must not read beyond the field. Linux can put the
++                // interrupt vector in the last word of physical RAM.
++                let mut data = match offset as u32 + width {
++                    1..=8 => (self.read_ticks::<Byte>(ea)? as Long) << 24,
++                    9..=16 => (self.read_ticks::<Word>(ea)? as Long) << 16,
++                    17..=24 => {
++                        ((self.read_ticks::<Word>(ea)? as Long) << 16)
++                            | ((self.read_ticks::<Byte>(ea.wrapping_add(2))? as Long) << 8)
++                    }
++                    _ => self.read_ticks::<Long>(ea)?,
++                };
+                 data <<= offset as isize;

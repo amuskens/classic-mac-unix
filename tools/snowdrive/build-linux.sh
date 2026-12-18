@@ -45,6 +45,13 @@ if [ ! -d "$out/snow/core" ]; then
     done
 fi
 
+# Upgrade cached builds as well as new copies.
+if ! grep -q 'Preserve ADB button edges' "$out/snow/core/src/mac/adb/mouse.rs"; then
+    (cd "$out/snow" && patch -p1 < "$here/patches/snow_core-adb-clicks.patch")
+fi
+if ! grep -q 'BFEXTU must not read beyond' "$out/snow/core/src/cpu_m68k/cpu.rs"; then
+    (cd "$out/snow" && patch -p1 < "$here/patches/snow_core-bfextu.patch")
+fi
 mkdir -p "$out/snowdrive"
 cp "$here/Cargo.toml" "$here/Cargo.lock" "$here/rust-toolchain.toml" "$out/snowdrive/"
 rm -rf "$out/snowdrive/src"

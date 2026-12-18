@@ -1,0 +1,30 @@
+--- a/core/src/mac/adb/mouse.rs
++++ b/core/src/mac/adb/mouse.rs
+@@ -89,7 +89,16 @@
+         match reg {
+             0 => {
+                 if self.get_srq() {
+-                    while let Some(event) = self.event_queue.pop_front() {
++                    // Preserve ADB button edges across polls. Drain preceding
++                    // motion first so a click lands at its intended position.
++                    while let Some(next) = self.event_queue.front() {
++                        if next.button.is_some()
++                            && (self.rel_move_x.unsigned_abs() > MAX_REL_MOVE as u32
++                                || self.rel_move_y.unsigned_abs() > MAX_REL_MOVE as u32)
++                        {
++                            break;
++                        }
++                        let event = self.event_queue.pop_front().unwrap();
+                         if let Some(btn) = event.button {
+                             self.button = btn;
+                         }
+@@ -98,6 +107,9 @@
+                                 self.rel_move_x.saturating_add(rel_move.0 * MOUSE_FACTOR);
+                             self.rel_move_y =
+                                 self.rel_move_y.saturating_add(rel_move.1 * MOUSE_FACTOR);
++                        }
++                        if event.button.is_some() {
++                            break;
+                         }
+                     }
+                     let motion_x = take_from_accumulator(&mut self.rel_move_x, MAX_REL_MOVE) as i8;

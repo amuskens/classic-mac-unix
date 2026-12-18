@@ -12,6 +12,8 @@
 //!                  [--vrom VIDEO.ROM] [--ram-mb 4]
 //!                  [--scsi ID:image.hda]... [--eth ID] [--shared DIR]
 //!                  [--speed accurate|video|uncapped]
+//!                  [--se30-live]  Linux ADB mouse and changed 512x342
+//!                                 gray frames on stdout (scripts/snow/live.py)
 //!                  [--pram FILE]               (apple-linux: persistent 256-byte PRAM;
 //!                                               byte 0x8A |= 0x05 = 32-bit addressing)
 //!                  [--serial a|b:TCPPORT]...   (apple-linux: SCC channel A=modem,
@@ -24,6 +26,7 @@
 //!
 //! FIFO commands, one per line (coordinates are guest screen pixels):
 //!   move X Y | down | up | click X Y
+//!   rel DX DY                             signed ADB motion (--se30-live)
 //!   key CODE [cmd] [shift] [opt] [ctrl]   CODE = Mac ADB key code (decimal or 0x..)
 //!   type TEXT                             US layout, ASCII only
 //!   wait MS                               EMULATED milliseconds - deterministic
@@ -85,6 +88,7 @@ const ADB_CTRL: u8 = 0x3B;
 /// expand into these, so every wait between them is in emulated time.
 enum Step {
     Mouse(u16, u16),
+    Relative(i16, i16),
     Button(bool),
     KeyDown(u8),
     KeyUp(u8),
@@ -121,6 +125,7 @@ struct Args {
     pram: Option<PathBuf>,
     shared: Option<PathBuf>,
     speed: EmulatorSpeed,
+    live: bool,
     fifo: PathBuf,
     ack: PathBuf,
 }
@@ -138,6 +143,7 @@ fn parse_args() -> Result<Args> {
     let mut pram = None;
     let mut shared = None;
     let mut speed = EmulatorSpeed::Accurate;
+    let mut live = false;
     let mut fifo = None;
     let mut ack = None;
     while let Some(flag) = a.next() {
@@ -176,11 +182,15 @@ fn parse_args() -> Result<Args> {
                 serial.push((ch, port.parse()?));
             }
             "--shared" => shared = Some(PathBuf::from(val()?)),
+            "--se30-live" => live = true,
             "--speed" => speed = parse_speed(&val()?)?,
             "--fifo" => fifo = Some(PathBuf::from(val()?)),
             "--ack" => ack = Some(PathBuf::from(val()?)),
             f => bail!("unknown flag {f}"),
         }
+    }
+    if live && !matches!(model, MacModel::SE30) {
+        bail!("--se30-live requires --model se30");
     }
     Ok(Args {
         rom: rom.context("--rom is required")?,
@@ -194,6 +204,7 @@ fn parse_args() -> Result<Args> {
         pram,
         shared,
         speed,
+        live,
         fifo: fifo.context("--fifo is required")?,
         ack: ack.context("--ack is required")?,
     })
@@ -263,6 +274,12 @@ fn expand(line: &str, steps: &mut VecDeque<Step>) -> Result<()> {
     let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
     let nums = || -> Result<Vec<u16>> { rest.split_whitespace().map(|n| Ok(n.parse::<u16>()?)).collect() };
     match cmd {
+        "rel" => {
+            let mut fields = rest.split_whitespace();
+            let x = fields.next().context("rel DX DY")?.parse()?;
+            let y = fields.next().context("rel DX DY")?.parse()?;
+            steps.push_back(Step::Relative(x, y));
+        }
         "move" => {
             let n = nums()?;
             steps.push_back(Step::Mouse(n[0], n[1]));
@@ -472,7 +489,7 @@ fn main() -> Result<()> {
         &extra,
         args.model,
         None,
-        MouseMode::Absolute,
+        if args.live { MouseMode::RelativeHw } else { MouseMode::Absolute },
         Some(args.ram_mb * 1024 * 1024),
         None,
         false,
@@ -514,10 +531,27 @@ fn main() -> Result<()> {
     let mut dump_sp: u32 = 0;
     let mut dump_pages: Vec<(u32, Vec<u8>)> = vec![];
     let mut profile_started_at: u64 = 0;
+    let mut last_frame = std::time::Instant::now();
+    let mut previous = Vec::new();
+    let mut gray = Vec::new();
     loop {
         if let Some(buf) = frame_recv.lock().unwrap().take() {
             let (w, h) = (buf.width(), buf.height());
-            frame = Some((w, h, buf.into_inner()));
+            let pixels = buf.into_inner();
+            // The compact screen is monochrome. Skip identical frames and avoid
+            // a PNG encode, disk write and decode for every mouse movement.
+            if args.live && (w, h) == (512, 342) && last_frame.elapsed().as_millis() >= 32 {
+                last_frame = std::time::Instant::now();
+                gray.clear();
+                gray.extend(pixels.chunks_exact(4).map(|p| p[0]));
+                if gray != previous {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(&gray)?;
+                    out.flush()?;
+                    std::mem::swap(&mut gray, &mut previous);
+                }
+            }
+            frame = Some((w, h, pixels));
         }
         // Drained every pass so the channel cannot grow without bound. Only
         // a breakpoint stop with a `trap` armed is acted on: the core sends
@@ -612,6 +646,8 @@ fn main() -> Result<()> {
         while now >= wait_until {
             let Some(step) = steps.pop_front() else { break };
             match step {
+                Step::Relative(relx, rely) => cmd.send(EmulatorCommand::MouseUpdateRelative { relx, rely, btn: None })?,
+                Step::Mouse(_, _) if args.live => writeln!(ack, "error: use rel DX DY in live mode")?,
                 Step::Mouse(x, y) => cmd.send(EmulatorCommand::MouseUpdateAbsolute { x, y })?,
                 Step::Button(b) => cmd.send(EmulatorCommand::MouseUpdateRelative { relx: 0, rely: 0, btn: Some(b) })?,
                 Step::KeyDown(c) => cmd.send(EmulatorCommand::KeyEvent(KeyEvent::KeyDown(c, Keymap::Universal)))?,
