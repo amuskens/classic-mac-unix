@@ -61,3 +61,7 @@ install -Dm644 lua-5.4.8/doc/readme.html "$dest/share/doc/lua/readme.html"
 install -Dm644 nano-8.7/COPYING "$dest/share/doc/nano/COPYING"
 install -Dm644 ncurses-6.5/COPYING "$dest/share/doc/ncurses/COPYING"
 install -Dm644 tree-2.2.1/LICENSE "$dest/share/doc/tree/LICENSE"
+
+# Keep the interpreter on the repository host. Only its digest ships on disk.
+( source "$(dirname "$0")/python.sh" )
+(cd "$repo" && sha256sum python3) >> "$ROOT/etc/copland-apps.sha256"

@@ -14,9 +14,10 @@ Both use static m68k musl builds. Nano also links ncurses.
 
 ## Try the local repository
 
-The build places Lua 5.4.8 in `out/apps` and its SHA-256 digest in the
-guest's `/etc/copland-apps.sha256`. Use the repository and image from
-the same build. From the project root on the QEMU host run
+The build places Lua 5.4.8 and CPython 3.13.18 in `out/apps`. It stores
+their SHA-256 digests in the guest’s `/etc/copland-apps.sha256`. Use the
+repository and image from the same build. From the project root on the
+QEMU host run
 
 ```sh
 python3 -m http.server 8080 --bind 127.0.0.1 --directory out/apps
@@ -29,12 +30,15 @@ as your regular user run
 copland-app list
 copland-app install lua
 lua -e 'print(6 * 7)'
+copland-app install python3
+python3 -c 'import math; print(math.factorial(6))'
 ```
 
 The installer verifies the download against the local catalog before
 publishing the executable under `~/.local/bin`. It refuses to overwrite an
-existing file. Remove Lua with `rm ~/.local/bin/lua`. On an initramfs or
-disposable emulator overlay, changes disappear when you discard the session.
+existing file. Remove an app with `rm ~/.local/bin/lua` or
+`rm ~/.local/bin/python3`. On an initramfs or disposable emulator overlay,
+changes disappear when you discard the session.
 Use a writable disk for persistence.
 
 On hardware, serve only `out/apps` on a reachable LAN address. For example,
@@ -42,6 +46,28 @@ if the host address is 192.168.1.20, change the bind address above to
 192.168.1.20 and run `COPLAND_REPO=http://192.168.1.20:8080 copland-app install lua`
 in the guest. The example uses plain HTTP. The expected digest comes from
 the boot image. There is no public repository or remote catalog update.
+
+## Python on a small Mac
+
+Use a disk-backed root with at least 8 MiB free for the download.
+The interpreter, selected built-in extensions and compressed bytecode
+share a single executable of about 6.9 MiB. Only the checksum goes into
+the boot image. CPython reads its bundled library through `/proc/self/exe`,
+so keep procfs mounted. The installer uses a hard link on the same
+filesystem to publish the verified file.
+
+Run `python3` for the basic interactive prompt, or edit a script with
+`nano hello.py` and run `python3 hello.py`. Press Control-D at an empty
+prompt to exit. The build supports local scripts and pure Python modules
+whose dependencies are present. It omits pip, venv, TLS, SQLite, Tk,
+ctypes, multiprocessing and third-party native extensions.
+
+The build uses [CPython 3.13.18](https://www.python.org/downloads/release/python-31318/)
+and [zlib](https://zlib.net/). The Debian trixie builder provides a matching
+Python 3.13 host interpreter for freezing modules and compiling bytecode.
+The cross-build is cached in the Docker volume. The upstream CPython
+configure script flags m68k Linux as an unsupported target. Test new
+interpreter builds in QEMU before installing them on physical machines.
 
 ## Debian Ports and APT
 
@@ -60,6 +86,7 @@ include that environment.
 
 After building, run `python3 tools/linux-apps/qemu-test.py` from the project
 root. It uses a 20 MiB QEMU Quadra with an ext2 disk overlay, starts a
-loopback server, checks corrupted and duplicate downloads, runs Lua, and
-saves a file in nano through the native Terminal. Screenshots go in
+loopback server, checks corrupted and duplicate downloads, runs Lua,
+saves a file in nano and runs a Python script that reads it. It also
+reports the Python process's peak resident memory. Screenshots go in
 `out/iicx/apps`. The test uses no Mac system disk.

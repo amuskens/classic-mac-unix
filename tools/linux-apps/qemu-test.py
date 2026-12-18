@@ -2,6 +2,7 @@
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import threading
@@ -55,6 +56,34 @@ try:
     d.note(text)
     assert text.strip() == "copland"
     assert "Lua 5.4.8" in result
+
+    assert "python3" in versions.splitlines()
+    (repo / "python3").write_bytes(Path("out/apps/python3").read_bytes())
+    result = d.sh(f"su mac -c 'COPLAND_REPO={url} copland-app install python3' 2>&1 | tail -4", 180)
+    d.note(result)
+    assert "Installed /home/mac/.local/bin/python3" in result
+    script = """import csv, datetime, json, math, pathlib, random, resource, socket, sys, zlib
+assert sys.version_info[:3] == (3, 13, 18)
+assert zlib.decompress(zlib.compress(b'copland')) == b'copland'
+assert pathlib.Path('test.txt').read_text().strip() == 'copland'
+print(json.dumps({'answer': math.factorial(7) // 120}))
+print('Peak RSS (KiB)', resource.getrusage(0).ru_maxrss)
+"""
+    # Keep each line below the serial console's input buffer.
+    for line in script.splitlines():
+        cmd = f"echo {shlex.quote(line)} >> ~/Documents/check.py"
+        d.sh(f"su mac -c {shlex.quote(cmd)}")
+    output = d.sh("su mac -c 'cd ~/Documents && ~/.local/bin/python3 -I check.py'")
+    d.note(output)
+    assert '{"answer": 42}' in output and "Peak RSS" in output
+    d.type("python3 -i check.py")
+    d.key("ret", 4)
+    d.type("6")
+    d.key("shift-8")
+    d.type("7")
+    d.key("ret", 1)
+    d.screen("python")
+    d.key("ctrl-d")
 finally:
     server.shutdown()
     d.finish()
