@@ -48,6 +48,7 @@ prefs_desc platform_prefs_items[] = {
 	{"sandbox", TYPE_STRING, false,        "confinement layers: all, off, or a list (ns pids landlock seccomp rlimits)"},
 	{"sandboxlimits", TYPE_STRING, false,  "limits in MB/counts: as= shellas= pids= nofile= nproc= tmp= fsize="},
 	{"nolinuxterminal", TYPE_BOOLEAN, false, "no Linux shells for the Mac (.LinuxPTY refuses to open)"},
+	{"startupapp", TYPE_STRING, false,     "app Macs: application in the System Folder to start instead of the Finder (docs/app-macs.md)"},
 	{"linuxterminalconfirm", TYPE_BOOLEAN, false, "macbox asks on the screen before the first Linux shell of a session"},
 #endif
 	{"nubus", TYPE_STRING, false,          "macbox: NuBus slot (9-e) to pass through (docs/nubus-passthrough.md)"},
