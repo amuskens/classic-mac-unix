@@ -1,0 +1,53 @@
+#!/bin/sh
+# A private, persistent COW System disk per user and installation. Only
+# root-owned preferences and a fixed base are ever read with privilege.
+set -eu
+fail() { echo "macbox-local: $*" >&2; exit 1; }
+user=${DOAS_USER:-}
+[ -n "$user" ] && [ "$(id -u)" = 0 ] || fail "use doas"
+uid=$(id -u "$user")
+[ "$uid" != 0 ] && [ -S /run/desk/socket ] && [ "$(stat -c %u /run/desk/socket)" = "$uid" ] || fail "not the desktop user"
+key=${1:-}
+case "$key" in *[!0-9a-f]*|'') fail "bad installation ID";; esac
+[ "${#key}" = 16 ] || fail "bad installation ID"
+id=box$uid-$key
+base=/var/lib/macbox/appbase.dsk
+if grep -qw finder-hfs /proc/cmdline; then base=/dev/sdb; fi
+[ -e "$base" ] || fail "missing System 7 app disk"
+dir=/var/lib/macbox/$id
+mkdir -p "$dir"
+[ ! -L "$dir" ] && [ "$(stat -c %u "$dir")" = 0 ] || fail "unsafe state directory"
+chmod 0755 "$dir"
+if mkdir -m 700 "$dir/disk" 2>/dev/null; then chown "$uid" "$dir/disk"; fi
+[ ! -L "$dir/disk" ] && [ -d "$dir/disk" ] && [ "$(stat -c %u "$dir/disk")" = "$uid" ] || fail "unsafe disk directory"
+export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_CLOSE=shutdown MACBOX_DESKTOP_SIZE=640x480
+export MACBOX_DESKTOP_TITLE="${2:-Installer}"
+mode=${3:-}
+ram=${4:-48}
+case "$ram" in *[!0-9]*|'') fail "bad memory size";; esac
+[ "$ram" -ge 16 ] && [ "$ram" -le 128 ] || fail "expected 16 to 128 MB"
+set --
+case "$mode" in
+    app) export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE";;
+    media)
+        # Input is already open under the session uid. Never resolve a
+        # user-provided path as root. The sandbox only sees this copy.
+        image=$(mktemp "$dir/media.XXXXXX")
+        trap 'rm -f "$image"' EXIT
+        head -c 838860801 > "$image"
+        bytes=$(stat -c %s "$image")
+        [ "$bytes" -gt 1024 ] && [ "$bytes" -le 838860800 ] || fail "Image missing or larger than 800 MiB"
+        case "$MACBOX_DESKTOP_TITLE" in
+            *.[iI][sS][oO]|*.[tT][oO][aA][sS][tT]) set -- --nocdrom false --cdrom "$image";;
+            *) set -- --disk "*$image";;
+        esac;;
+    install) ;;
+    cd) [ -b /dev/sr0 ] || fail "No CD drive"
+        set -- --nocdrom false --cdrom /dev/sr0;;
+    *) fail "bad launch mode";;
+esac
+cd /
+ulimit -s 512
+set -o pipefail
+/usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" --instance "$id" --user "$user" \
+    --overlay "$dir/disk/system.delta" 2>&1 | macbox-logcap "/var/log/macbox-$id.log"

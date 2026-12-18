@@ -1,0 +1,65 @@
+#!/bin/sh
+# Invoked as the desktop user, with a single absolute path. Display any
+# error in the desktop even when Finder has no controlling terminal.
+set -eu
+umask 077
+run() {
+    action=$1 file=$2 name=${2##*/}
+    case $action in
+    memory)
+        case "$file" in
+            *.[mM][aA][cC][aA][pP][pP]) read -r key < "$file";;
+            *) key=$(printf '%s' "$file" | sha256sum | cut -c1-16);;
+        esac
+        case "$key" in *[!0-9a-f]*|'') exit 1;; esac
+        [ "${#key}" = 16 ] || exit 1
+        mkdir -p "$HOME/.macbox"
+        printf '%s\n' "$3" > "$HOME/.macbox/$key.ram"
+        ;;
+    expand)
+        parent=${file%/*}
+        [ -w "$parent" ] || parent=$HOME/Mac
+        out=$parent/${name%.*}
+        case ${out##*/} in ''|.|..) out=$parent/Expanded;; esac
+        [ "$out" != "$file" ] || out="$out expanded"
+        [ ! -e "$out" ] && [ ! -L "$out" ] || { echo "An item of that name already exists."; exit 1; }
+        dir=$(mktemp -d "$parent/.expand.XXXXXX")
+        trap 'rm -rf "$dir"' EXIT
+        macexpand "$file" "$dir/files"
+        mv -Tn "$dir/files" "$out"
+        [ ! -d "$dir/files" ] || exit 1
+        ;;
+    shortcut)
+        [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+        { read -r key; IFS= read -r path; } < "$file"
+        [ -n "$path" ] || exit 1
+        desk-local "$key" "${path##*:}" "$path" app
+        ;;
+    cd) desk-local 00000000000000cd "CD-ROM" "" cd;;
+    app|media)
+        key=$(printf '%s' "$file" | sha256sum | cut -c1-16)
+        if [ "$action" = media ]; then
+            desk-local "$key" "$name" "" media < "$file"
+            exit
+        fi
+        case "$file" in "$HOME"/Mac/*) ;; *) echo "Copy the application folder to Mac first."; exit 1;; esac
+        rel=${file#"$HOME/Mac/"}
+        case "$rel" in *:*) echo "Rename the item without a colon."; exit 1;; esac
+        # Unix volume names are raw MacRoman. The Toolbox protocol is UTF-8.
+        path=$(mactool utf8 "Unix:$(printf '%s' "$rel" | tr / :)")
+        name=${path##*:}
+        mode=app
+        case "$(printf '%s' "$name" | tr A-Z a-z)" in *install*|*setup*|*.sea) mode=install;; esac
+        desk-local "$key" "$name" "$path" "$mode"
+        ;;
+    esac
+}
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+set +e
+( set -e; run "$@" ) > "$log" 2>&1
+rc=$?
+if [ "$rc" != 0 ]; then
+    { echo "Could not open ${2##*/}."; tail -5 "$log"; } | desktext -t "Finder" -w 420 -h 120 /proc/self/fd/0
+fi
+exit "$rc"

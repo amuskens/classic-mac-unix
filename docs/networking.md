@@ -403,3 +403,33 @@ starting before (or without) a Linux DHCP lease.
 - slirp's TCP retransmit timeout is now realistic (at least 1 s): a frame
   dropped between slirp and the Mac (`rx ... dropped` in the sampler, never
   seen in these runs) costs a second instead of 10 ms.
+
+## Netscape Navigator 2.0 in the Linux Finder demo
+
+Build the guest, then run this from the repository root with your own installer.
+
+```sh
+tools/appmacs/run-across-test.sh --interactive --import "$HOME/Downloads/Netscape2.0.hqx"
+```
+
+Open Mac > Downloads and double-click the archive. The tested copy was
+a classic StuffIt archive with a .hqx extension. Finder identifies the
+contents. Open the expanded folder and launch Netscape 2.0 Installer.
+Install onto System 7 World. Wait for Navigator to appear in Linux
+Finder's Applications folder, quit the installer and shut down that Mac.
+Open the Navigator shortcut and follow its first-run prompts.
+
+To test a local page, run these commands in the Linux guest.
+
+```sh
+mkdir -p /tmp/web
+echo '<h1>Netscape on Apple Linux</h1>' > /tmp/web/index.html
+httpd -h /tmp/web -p 127.0.0.1:8080
+```
+
+Enter `http://10.0.2.2:8080/` in Navigator. This reaches the Linux guest's
+loopback server through the inner slirp network. Then try
+`http://example.com/` to exercise DNS and outbound TCP through QEMU.
+Both pages rendered in Navigator 2.0 on System 7.5.3 during testing.
+These checks cover plain HTTP. Modern HTTPS and JavaScript compatibility
+remain untested. Keep the vintage browser away from sensitive accounts.

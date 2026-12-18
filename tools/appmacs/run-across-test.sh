@@ -12,13 +12,14 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p out
 if [ "${1:-}" = --interactive ]; then
+    shift
     session=$(mktemp -d out/across-demo.XXXXXX)
     trap 'rm -rf "$session"' EXIT
     scripts/install-mac-apps.sh --copy "$session/console.dsk"
     python3 scripts/mac-display-colors.py "$session/console.dsk" --colors --size 512x384
     tools/appmacs/mkfinderbase.sh images/system753.dsk "$session/apps.dsk" 800x600
     ${HEAVY:-} python3 tools/appmacs/across-test.py --interactive --finder --out "$session" \
-        --disk "$session/console.dsk" --base "$session/apps.dsk"
+        --disk "$session/console.dsk" --base "$session/apps.dsk" "$@"
     exit
 fi
 if [ ! -f out/appbase.dsk ] || [ images/system753.dsk -nt out/appbase.dsk ] || [ tools/appmacs/mkappdisk.sh -nt out/appbase.dsk ]; then

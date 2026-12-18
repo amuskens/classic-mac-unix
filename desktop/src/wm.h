@@ -28,6 +28,7 @@ typedef struct Win {
 	uint8_t *buf;			/* content pixels (shared memfd for clients) */
 	int stride, bw, bh;
 	size_t buf_size;
+	int space;
 	int phase;                    /* WM_VISIBLE, WM_STARTING or WM_CLOSING */
 	int nrects;
 	Rect rects[DESK_RECTS];       /* mapped QuickDraw window bounds */
@@ -58,6 +59,7 @@ extern Surface *wm_screen;
 extern uint32_t *wm_rgb;
 extern int wm_ptr_x, wm_ptr_y;
 
+void wm_pin(const struct desk_apple_item *item);
 void wm_init(Surface *screen);
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind);

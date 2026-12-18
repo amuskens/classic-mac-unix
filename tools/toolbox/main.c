@@ -1120,6 +1120,32 @@ static pascal OSErr AEOpenDocs(const AppleEvent *e, AppleEvent *r, long refcon)
 	return noErr;
 }
 
+/* Return only file names. No access to Linux paths or preferences. */
+static void Catalog(short vol, long parent, long system, unsigned char *path, int length, int depth, int *budget)
+{
+	if (depth > 12) return;
+	for (short i = 1; *budget > 0; i++) {
+		CInfoPBRec pb = {0};
+		Str255 name;
+		pb.hFileInfo.ioNamePtr = name;
+		pb.hFileInfo.ioVRefNum = vol;
+		pb.hFileInfo.ioFDirIndex = i;
+		pb.hFileInfo.ioDirID = parent;
+		if (PBGetCatInfoSync(&pb)) break;
+		--*budget;
+		int n = length + 1 + name[0];
+		if (n > 255 || (pb.hFileInfo.ioFlFndrInfo.fdFlags & 0x4000)) continue;
+		path[length] = ':';
+		BlockMoveData(name + 1, path + length + 1, name[0]);
+		if (pb.hFileInfo.ioFlAttrib & 16) {
+			if (pb.dirInfo.ioDrDirID != system)
+				Catalog(vol, pb.dirInfo.ioDrDirID, system, path, n, depth+1, budget);
+		} else if (pb.hFileInfo.ioFlFndrInfo.fdType == 'APPL') {
+			ReplyField(RTB_F_VALUE, path, n);
+		}
+	}
+}
+
 static void Serve(long len)
 {
 	if (!ParseRequest(len)) return;
@@ -1129,7 +1155,23 @@ static void Serve(long len)
 	gDeadline = gR.timeout ? TickCount() + (long)(gR.timeout > 86400 ? 86400 : gR.timeout) * 60 : 0;
 	memset(gUText, 0, sizeof gUText);
 	ReplyBegin(gR.id);
-	if (gR.type == RTB_T_APPLE || gR.type == RTB_T_PANEL) {
+	if (gR.type == RTB_T_CATALOG) {
+		short vol;
+		long system;
+		int budget = 4096;
+		HParamBlockRec pb = {0};
+		Str255 path;
+		if (FindFolder(-32768, kSystemFolderType, false, &vol, &system)) { ReplySend(RTB_E_MAC); return; }
+		pb.volumeParam.ioVRefNum = vol;
+		pb.volumeParam.ioNamePtr = path;
+		pb.volumeParam.ioVolIndex = -1;
+		if (PBHGetVInfoSync(&pb)) { ReplySend(RTB_E_MAC); return; }
+		Catalog(vol, 2, system, path+1, path[0], 0, &budget);
+		ReplySend(RTB_OK);
+		return;
+	}
+	if (gR.type == RTB_T_APPLE || gR.type == RTB_T_PANEL || gR.type == RTB_T_LAUNCH) {
+		Boolean launch = gR.type == RTB_T_LAUNCH;
 		Boolean panel = gR.type == RTB_T_PANEL;
 		/* Restrict the request to a single item in the requested system
 		 * folder. The agent's menus may be inactive in the background. */
@@ -1137,16 +1179,20 @@ static void Serve(long len)
 		long parent;
 		FSSpec spec;
 		Str255 name;
-		if (!gR.name.n || gR.name.n > 31 || memchr(gR.name.p, ':', gR.name.n) ||
+		if (!gR.name.n || gR.name.n > (launch ? 255 : 31) ||
+		    (launch ? (!memchr(gR.name.p, ':', gR.name.n) || gR.name.p[0] == ':') :
+		              memchr(gR.name.p, ':', gR.name.n) != NULL) ||
 		    memchr(gR.name.p, 0, gR.name.n)) {
 			ReplySend(RTB_E_PROTO);
 			return;
 		}
 		PStrN(name, gR.name.p, gR.name.n);
-		if (FindFolder(-32768 /* kOnSystemDisk */, panel ? kControlPanelFolderType : kAppleMenuFolderType,
-		               false, &vol, &parent) ||
+		vol = 0;
+		parent = 0;
+		if ((!launch && FindFolder(-32768 /* kOnSystemDisk */, panel ? kControlPanelFolderType : kAppleMenuFolderType,
+		               false, &vol, &parent)) ||
 		    FSMakeFSSpec(vol, parent, name, &spec)) {
-			Log(panel ? "Control panel not found" : "Apple menu item not found");
+			Log(launch ? "Mac path not found" : panel ? "Control panel not found" : "Apple menu item not found");
 			ReplySend(RTB_E_PROTO);
 			return;
 		}
@@ -1170,7 +1216,7 @@ static void Serve(long len)
 		AEDisposeDesc(&ev);
 		AEDisposeDesc(&list);
 		AEDisposeDesc(&target);
-		Log(err ? "Finder event failed" : panel ? "Control panel event sent to Finder" : "Apple menu event sent to Finder");
+		Log(err ? "Finder event failed" : launch ? "Launch event sent to Finder" : panel ? "Control panel event sent to Finder" : "Apple menu event sent to Finder");
 		ReplySend(err ? RTB_E_PROTO : RTB_OK);
 		return;
 	}

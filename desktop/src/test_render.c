@@ -441,6 +441,24 @@ int main(int argc, char **argv)
 		wm_rgb = NULL;
 	}
 
+	/* Spaces share the desktop and retain individual window focus. */
+	uint8_t *deskbuf = calloc(W, H);
+	Win *desk = wm_create(W, H-20, 0, 20, "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER,
+	                      deskbuf, W, NULL, WK_CLIENT);
+	wm_select(mac);
+	wm_key(3, 1, 0, DESK_MOD_CTRL, ++t);
+	CHECK(wm_front() == desk, "Space 2 starts with the shared desktop");
+	wm_key(2, 1, 0, DESK_MOD_CTRL, ++t);
+	CHECK(wm_front() == mac, "Space 1 restores the Mac");
+	wm_key(3, 1, 0, DESK_MOD_CTRL | DESK_MOD_SHIFT, ++t);
+	CHECK(mac->space == 1 && wm_front() == mac, "move Mac to Space 2");
+	wm_key(67, 1, 0, 0, ++t);
+	wm_key(1, 1, 0, 0, ++t);
+	wm_key(2, 1, 0, DESK_MOD_CTRL | DESK_MOD_SHIFT, ++t);
+	CHECK(mac->space == 0 && wm_front() == mac, "return after Mission Control");
+	wm_destroy(desk);
+	free(deskbuf);
+
 	/* poll cost on this host, for the record */
 	uint32_t t0 = plat_now_us();
 	for (int i = 0; i < 100; i++) {

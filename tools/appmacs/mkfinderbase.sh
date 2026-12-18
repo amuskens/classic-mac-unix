@@ -8,6 +8,7 @@ tmp=$(mktemp -d)
 export HOME=$tmp
 trap 'humount >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
 tools/appmacs/mkappdisk.sh "$src" "$tmp/apps.dsk" ":Apple Extras:SimpleText"
+scripts/install-mac-apps.sh "$tmp/apps.dsk" >/dev/null
 hmount "$tmp/apps.dsk" >/dev/null
 folder=':Applications:Adobe Photoshop 3.0'
 if hls -ld "$folder:Adobe Photoshop*" 2>/dev/null | grep -q 'APPL/8BIM'; then

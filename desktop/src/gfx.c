@@ -258,11 +258,21 @@ static const unsigned char *glyph(unsigned char ch)
 	return font_glyphs[ch - FONT_FIRST];
 }
 
+/* Toolbox catalog entries are UTF-8. Shared folder names are MacRoman. */
+static int utf8_tm(const char *s)
+{
+	return (unsigned char)s[0] == 0xe2 && (unsigned char)s[1] == 0x84 &&
+	       (unsigned char)s[2] == 0xa2;
+}
+
 int gfx_text_width_n(const char *str, int n, int bold)
 {
 	int w = 0;
-	for (int i = 0; i < n && str[i]; i++)
-		w += glyph((unsigned char)str[i])[0] + 1 + (bold ? 1 : 0);
+	for (int i = 0; i < n && str[i]; i++) {
+		int tm = n - i >= 3 && utf8_tm(str + i);
+		w += glyph(tm ? 0xaa : (unsigned char)str[i])[0] + 1 + (bold ? 1 : 0);
+		if (tm) i += 2;
+	}
 	return w;
 }
 
@@ -275,7 +285,9 @@ int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bo
 {
 	int top = y - FONT_ASCENT * scale;
 	for (; *str; str++) {
-		const unsigned char *g = glyph((unsigned char)*str);
+		int tm = utf8_tm(str);
+		const unsigned char *g = glyph(tm ? 0xaa : (unsigned char)*str);
+		if (tm) str += 2;
 		int w = g[0];
 		for (int r = 0; r < FONT_ROWS; r++) {
 			unsigned bits = g[1 + r];

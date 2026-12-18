@@ -32,6 +32,8 @@ from deskqemu import Desk, dark, white, leftmost_dark, finder_in
 ap = argparse.ArgumentParser()
 ap.add_argument("--interactive", action="store_true", help="show QEMU and leave input to the user")
 ap.add_argument("--finder", action="store_true")
+ap.add_argument("--import", dest="downloads", action="append", default=[], metavar="FILE")
+ap.add_argument("--cdrom", metavar="IMAGE")
 ap.add_argument("--out", default="out/across-test")
 ap.add_argument("--disk", default="out/across-console.dsk")
 ap.add_argument("--base", default="out/appbase.dsk")
@@ -41,7 +43,8 @@ os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 parts = a.parts.split(",")
 if not set(parts) <= {"open", "switch"}:
     ap.error("parts must be open, switch or both")
-d = Desk(a.out, [a.disk, a.base], geometry="800x600x24" if a.interactive and a.finder else "1152x870x8", interactive=a.interactive, hfs=a.disk if a.finder else None)
+d = Desk(a.out, [a.disk, a.base], geometry="800x600x24" if a.interactive and a.finder else "1152x870x8",
+         interactive=a.interactive, hfs=a.disk if a.finder else None, downloads=a.downloads, cdrom=a.cdrom)
 step, note, sh = d.step, d.note, d.sh
 APP = "/usr/sbin/macbox-app"
 LOG = "/var/log/macbox-app-mac-SimpleText-%d.log"
@@ -82,6 +85,8 @@ try:
     if not ok: raise SystemExit
     d.serial().sendall(b"\n"); time.sleep(2)
     uid = sh("id -u mac").strip()
+    if a.downloads:
+        d.import_files()
     note("== setup:\n" + sh(
         "sed 's#^disk .*#disk /dev/sdb#' /etc/macbox/apps/SimpleText > /tmp/p && cat /tmp/p > /etc/macbox/apps/SimpleText; "
         "grep -E '^(disk|extfs|#@creator)' /etc/macbox/apps/SimpleText /etc/macbox/prefs; id mac"))

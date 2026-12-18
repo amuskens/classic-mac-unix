@@ -11,7 +11,7 @@ import os, re, socket, subprocess, threading, time
 
 class Desk:
     def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
-                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None):
+                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None):
         self.out = os.path.abspath(out)
         os.makedirs(self.out, exist_ok=True)
         self.sw, self.sh_ = (int(v) for v in geometry.split("x")[:2])
@@ -38,6 +38,17 @@ class Desk:
             append += " finder-hfs"
             drives += ["-drive", f"file={os.path.abspath(hfs)},format=raw,if=none,id=hfssnap,readonly=on",
                        "-device", "scsi-hd,drive=hfssnap,scsi-id=2"]
+        if downloads:
+            if not hfs:
+                raise ValueError("File import requires the Finder demo")
+            from inbox import prepare
+            tar = prepare(self.out, downloads).replace(",", ",,")
+            drives += ["-drive", f"file={tar},format=raw,if=none,id=inbox,readonly=on",
+                       "-device", "scsi-hd,drive=inbox,scsi-id=3"]
+        if cdrom:
+            image = os.path.abspath(cdrom).replace(",", ",,")
+            drives += ["-drive", f"file={image},format=raw,if=none,id=disc,media=cdrom,readonly=on",
+                       "-device", "scsi-cd,drive=disc,scsi-id=4"]
         self.qemu = subprocess.Popen(
             ["qemu-system-m68k", "-M", "q800", "-m", str(ram), "-kernel", kernel, "-initrd", initrd,
              "-append", "console=tty0 console=ttyS0 " + append, "-g", geometry,
@@ -87,6 +98,14 @@ class Desk:
                     except OSError: break
             threading.Thread(target=drain, args=(self.ser,), daemon=True).start()
         return self.ser
+
+    def import_files(self):
+        # The guest receives only selected files. Extract without privilege.
+        result = self.sh("test $(cat /sys/block/sdd/ro) = 1 && chown mac /dev/sdd && chmod 400 /dev/sdd && "
+                         "su mac -c 'mkdir -p ~/Mac/Downloads && cd ~/Mac/Downloads && tar xf /dev/sdd' && echo imported")
+        if "imported" not in result:
+            raise RuntimeError(result)
+        self.note("Downloads are available in Mac > Downloads")
 
     def log_text(self, start=0):
         try:

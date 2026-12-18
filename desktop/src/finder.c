@@ -20,7 +20,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define APPS "/etc/macbox/apps"
+#define PROFILES "/etc/macbox/apps"
+static char APPS[FIND_PATH];
 #define WINDOWS 8
 typedef struct {
 	char name[256];
@@ -132,7 +133,8 @@ static int add(View *v, const char *name, const char *target)
 	char p[FIND_PATH];
 	if (path_of(v, i, p) || lstat(p, &i->st))
 		return 0;
-	if (mac_volume(i->st.st_dev) || below(p, share) || below(p, APPS) || below(p, home)) {
+	if (mac_volume(i->st.st_dev) || below(p, PROFILES) || below(p, share) || below(p, APPS) ||
+	    below(p, home)) {
 		mac_info(p, &i->st, &i->mac);
 		if (i->mac.invisible && !v->hidden) {
 			free(i->mac.icon);
@@ -175,8 +177,15 @@ static void scan(View *v)
 		add(v, "Mac", share);
 		add(v, "Applications", APPS);
 		add(v, "Trash", trash);
+		if (!stat("/dev/sr0", &st) && S_ISBLK(st.st_mode))
+			add(v, "CD-ROM", "/dev/sr0");
 		if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev))
 			add(v, "Macintosh HD", MAC_VOLUME);
+	}
+	if (!strcmp(v->path, APPS)) {
+		static const char *profiles[] = {PROFILES "/Photoshop", PROFILES "/SimpleText"};
+		for (unsigned j = 0; j < sizeof profiles / sizeof profiles[0]; j++)
+			add(v, base(profiles[j]), profiles[j]);
 	}
 	struct dirent *e;
 	while ((e = readdir(d))) {
@@ -532,12 +541,29 @@ static void info(View *v, Item *i)
 		 "%s\n%s, %lld bytes    Mode %04o    Owner %u\nModified %s\n%.126s", i->name, kind(i),
 		 (long long)i->st.st_size, i->st.st_mode & 07777, (unsigned)i->st.st_uid, stamp, v->path);
 }
+static void import_item(View *v, const char *action, const char *path)
+{
+	pid_t child = fork();
+	if (child < 0)
+		failure(v);
+	if (!child) {
+		close(conn.fd);
+		signal(SIGCHLD, SIG_DFL);
+		execlp("desk-import", "desk-import", action, path, v->input, (char *)NULL);
+		_exit(127);
+	}
+}
+
 static void open_item(View *v, Item *i)
 {
 	char p[FIND_PATH];
 	struct stat st;
 	if (path_of(v, i, p) || stat(p, &st)) {
 		failure(v);
+		return;
+	}
+	if (!strcmp(p, "/dev/sr0") && i->shortcut) {
+		import_item(v, "cd", p);
 		return;
 	}
 	if (S_ISDIR(st.st_mode)) {
@@ -564,18 +590,44 @@ static void open_item(View *v, Item *i)
 	const char *ext = strrchr(p, '.');
 	int simple = below(p, share) && ext && (!strcasecmp(ext, ".txt") || !strcasecmp(ext, ".text")) &&
 		     !S_ISLNK(i->st.st_mode);
-	const char *app = !strcmp(v->path, APPS) ? i->name : NULL;
+	if (ext && (!strcasecmp(ext, ".hqx") || !strcasecmp(ext, ".bin") || !strcasecmp(ext, ".sit") ||
+		    !strcasecmp(ext, ".sitx") || !strcasecmp(ext, ".zip"))) {
+		import_item(v, "expand", p);
+		return;
+	}
+	if (ext && (!strcasecmp(ext, ".img") || !strcasecmp(ext, ".iso") || !strcasecmp(ext, ".toast") ||
+		    !strcasecmp(ext, ".dsk"))) {
+		import_item(v, "media", p);
+		return;
+	}
+	if (ext && !strcasecmp(ext, ".macapp")) {
+		import_item(v, "shortcut", p);
+		return;
+	}
+	if (below(p, share) && (!memcmp(i->mac.type, "APPL", 4) || (ext && !strcasecmp(ext, ".sea")))) {
+		import_item(v, "app", p);
+		return;
+	}
+	const char *app = below(p, PROFILES) ? i->name : NULL;
 	if (!app && (!memcmp(i->mac.type, "APPL", 4) || !memcmp(i->mac.type, "adrp", 4))) {
 		if (!memcmp(i->mac.creator, "8BIM", 4))
 			app = "Photoshop";
 		else if (!memcmp(i->mac.creator, "ttxt", 4))
 			app = "SimpleText";
 		if (!app) {
-			message(v, "This Mac application has no Linux launch profile.");
+			if (mac_volume(st.st_dev) && !memcmp(i->mac.type, "APPL", 4)) {
+				char dest[FIND_PATH];
+				if (find_join(dest, APPS, i->name) || find_transfer(p, dest, 1))
+					failure(v);
+				else
+					import_item(v, "app", dest);
+				return;
+			}
+			message(v, "Drag the application folder into Applications to install it.");
 			return;
 		}
 		char profile[FIND_PATH];
-		if (find_join(profile, APPS, app) || access(profile, R_OK)) {
+		if (find_join(profile, PROFILES, app) || access(profile, R_OK)) {
 			message(v, "The Mac application profile is not installed.");
 			return;
 		}
@@ -682,6 +734,16 @@ static void confirm_dialog(View *v)
 	v->dialog = 0;
 	if (cmd == F_INFO)
 		return;
+	if (cmd == F_MEMORY) {
+		char file[FIND_PATH];
+		Item *item = selected(v);
+		long ram = strtol(v->input, NULL, 10);
+		if (ram < 16 || ram > 128 || strspn(v->input, "0123456789") != strlen(v->input))
+			message(v, "Please specify 16 to 128 MB.");
+		else if (item && !path_of(v, item, file))
+			import_item(v, "memory", file);
+		return;
+	}
 	if (cmd == F_EMPTY) {
 		if (find_empty(trash))
 			failure(v);
@@ -782,6 +844,18 @@ static void action(View *v, int cmd)
 	case F_HOME:
 		if (open_folder(home, 0))
 			failure(v);
+		break;
+	case F_MEMORY:
+		if (!i || path_of(v, i, p) || !below(p, share) ||
+		    (memcmp(i->mac.type, "APPL", 4) &&
+		     !(strrchr(p, '.') && !strcasecmp(strrchr(p, '.'), ".macapp")))) {
+			message(v, "Select a shared Mac application or installed shortcut.");
+			break;
+		}
+		v->dialog = F_MEMORY;
+		strcpy(v->prompt, "RAM on next Mac startup (16 to 128 MB)");
+		strcpy(v->input, "48");
+		v->replace = 1;
 		break;
 	case F_INFO:
 		if (i)
@@ -976,17 +1050,39 @@ static void mouse(View *v, struct desk_event e)
 }
 /* Send only names and flattened icons to the window manager. All HFS
  * parsing is done here, under the session account. */
+static char pins[12][256];
+static int npins;
+static struct timespec pins_time;
 static void menu_items(const char *folder, int type)
 {
 	View menu = {.mode = F_NAME};
 	strcpy(menu.path, folder);
 	scan(&menu);
+	if (type == DESK_DOCK_ITEM) {
+		struct desk_apple_item reset = {.h = {type, sizeof reset, views[0].win->id}};
+		send(conn.fd, &reset, sizeof reset, MSG_NOSIGNAL);
+		npins = 0;
+		pins_time = menu.modified;
+	}
 	for (int k = 0; k < menu.count && k < 32; k++) {
 		Item *i = menu.items + k;
 		struct desk_apple_item m = {.h = {type, sizeof m, views[0].win->id}};
-		if (strlen(i->name) > 31)
-			continue;
-		strcpy(m.name, i->name);
+		if (type == DESK_DOCK_ITEM) {
+			if (npins >= 12)
+				break;
+			if (!i->shortcut && !S_ISDIR(i->st.st_mode) && memcmp(i->mac.type, "APPL", 4) &&
+			    !strstr(i->name, ".macapp"))
+				continue;
+			strcpy(pins[npins++], i->name);
+			snprintf(m.name, sizeof m.name, "%.47s", i->name);
+			char *suffix = strstr(m.name, ".macapp");
+			if (suffix)
+				*suffix = 0;
+		} else {
+			if (strlen(i->name) > 31)
+				continue;
+			strcpy(m.name, i->name);
+		}
 		if (i->mac.icon) {
 			memcpy(m.pixels, i->mac.icon->small, sizeof m.pixels);
 			memcpy(m.mask, i->mac.icon->smask, sizeof m.mask);
@@ -1007,9 +1103,12 @@ int desk_finder_main(void)
 		return 1;
 	strcpy(home, user);
 	if (find_join(trash, home, ".Trash") || find_join(share, home, "Mac") ||
-	    find_join(desktop, home, "Desktop"))
+	    find_join(desktop, home, "Desktop") || find_join(APPS, share, "Applications"))
 		return 1;
 	struct stat st;
+	if ((mkdir(share, 0700) && errno != EEXIST) || lstat(share, &st) || !S_ISDIR(st.st_mode) ||
+	    (mkdir(APPS, 0700) && errno != EEXIST) || lstat(APPS, &st) || !S_ISDIR(st.st_mode))
+		return 1;
 	if ((mkdir(desktop, 0700) && errno != EEXIST) || lstat(desktop, &st) || !S_ISDIR(st.st_mode))
 		return 1;
 	if ((mkdir(trash, 0700) && errno != EEXIST) || lstat(trash, &st) || !S_ISDIR(st.st_mode))
@@ -1028,12 +1127,16 @@ int desk_finder_main(void)
 		menu_items(MAC_VOLUME "/System Folder/Apple Menu Items", DESK_APPLE_ITEM);
 		menu_items(MAC_PANELS, DESK_PANEL_ITEM);
 	}
+	menu_items(APPS, DESK_DOCK_ITEM);
 	struct desk_event e;
 	for (;;) {
 		int rc = desk_next_event(&conn, &e, 1500);
 		if (rc < 0)
 			break;
 		if (!rc) {
+			if (!stat(APPS, &st) && (st.st_mtim.tv_sec != pins_time.tv_sec ||
+						 st.st_mtim.tv_nsec != pins_time.tv_nsec))
+				menu_items(APPS, DESK_DOCK_ITEM);
 			for (View *v = views; v < views + WINDOWS; v++)
 				if (v->win && !v->dialog && v->drag < 0) {
 					struct stat st;
@@ -1050,6 +1153,21 @@ int desk_finder_main(void)
 		if (!v)
 			continue;
 		switch (e.kind) {
+		case DESK_EV_DOCK:
+			if (e.code < npins) {
+				View menu = {.mode = F_NAME};
+				strcpy(menu.path, APPS);
+				scan(&menu);
+				for (int j = 0; j < menu.count; j++)
+					if (!strcmp(menu.items[j].name, pins[e.code])) {
+						open_item(&menu, menu.items + j);
+						if (menu.dialog)
+							message(v, menu.prompt);
+						break;
+					}
+				free_items(menu.items, menu.count);
+			}
+			break;
 		case DESK_EV_MENU:
 			action(v, e.code);
 			break;

@@ -870,6 +870,12 @@ static void client_message(int slot)
 			VLOG("app %s: %d surfaces%s", w->title, w->nrects, shape->closing ? " closing" : "");
 		}
 		break;
+	case DESK_DOCK_ITEM:
+		if (n == sizeof m.apple && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_DESKTOP)) {
+			m.apple.name[DESK_TITLE_LEN-1] = 0;
+			wm_pin(&m.apple);
+		}
+		break;
 	case DESK_PANEL_OPEN:
 	case DESK_PANEL_ITEM:
 	case DESK_APPLE_ITEM:

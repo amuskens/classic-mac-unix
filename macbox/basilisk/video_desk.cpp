@@ -29,6 +29,7 @@ using std::vector;
 
 #include "cpu_emulation.h"
 #include "main.h"
+#include "../rtb_charset.h"
 #include "adb.h"
 #include "prefs.h"
 #include "video.h"
@@ -164,6 +165,12 @@ void desk_monitor_desc::set_palette(uint8 *pal, int num)
 extern const char *appmac_name(void);
 extern bool appmac_in_front(void);
 static bool integrated;
+static uint8 target[256];
+static bool target_front()
+{
+	if (!target[0]) return appmac_in_front();
+	return ReadMacInt8(0x910) == target[0] && !memcmp(Mac2HostAddr(0x911), target + 1, target[0]);
+}
 static int app_ready;  // published by the Mac thread after an application idle
 
 // Read only bounded, individual values. QuickDraw may dispose a handle or
@@ -198,7 +205,7 @@ static void publish_shape()
 	bool preview = !__atomic_load_n(&app_ready, __ATOMIC_ACQUIRE);
 	// The cold producer exits before normal activation. Only sample an
 	// application window after the startup app owns the process name.
-	if (preview && (!HasMacStarted() || !appmac_in_front())) return;
+	if (preview && (!HasMacStarted() || !target_front())) return;
 	static desk_shape last;
 	if (last.closing) return;
 	desk_shape m = {};
@@ -206,9 +213,19 @@ static void publish_shape()
 	m.h.len = sizeof m;
 	m.h.win = desk_win;
 	uint32 w = ReadMacInt32(0x9d6);
-	if (!w && !ReadMacInt32(0xa1c)) {
+	// Finder regains focus briefly during some launches (Photoshop).
+	static uint32 finder_since;
+	if (target[0] && !preview && ReadMacInt8(0x910) == 6 &&
+	    !memcmp(Mac2HostAddr(0x911), "Finder", 6)) {
+		uint32 ticks = ReadMacInt32(0x16a);
+		if (!finder_since) finder_since = ticks;
+		if (ticks - finder_since < 600) return;
+		m.closing = 1;
+		desk_close_pending = true;
+	} else if (!target[0] && !w && !ReadMacInt32(0xa1c)) {
 		m.closing = 1;
 	} else {
+		finder_since = 0;
 		// MBSaveLoc: stack offset in bytes, then 28-byte menu saves.
 		uint32 p = handle_data(ReadMacInt32(0xb5c), 2);
 		int used = p ? ReadMacInt16(p) : 0;
@@ -407,7 +424,10 @@ bool DeskVideoInit(bool classic)
 	if (!parse_size(getenv("MACBOX_DESKTOP_SIZE"), &w, &h))
 		parse_size(PrefsFindString("screen"), &w, &h);
 	const char *framed = getenv("MACBOX_DESKTOP_FRAMED");
-	integrated = appmac_name() && !(framed && !strcmp(framed, "1"));
+	const char *name = getenv("MACBOX_DESKTOP_TARGET");
+	if (name && *name && strlen(name) <= 255)
+		target[0] = rtb_utf8_to_mac((const uint8 *)name, strlen(name), target+1);
+	integrated = (target[0] || appmac_name()) && !(framed && !strcmp(framed, "1"));
 	int maxw = wel.screen_w - 4, maxh = wel.screen_h - wel.menubar_h - 24;
 	if (integrated) {
 		// Global QuickDraw coordinates map directly onto the Linux desktop.
@@ -556,7 +576,7 @@ static void close_setup(bool finder)
 void DeskIdlePoint(M68kRegisters *r)
 {
 	if (integrated && !__atomic_load_n(&app_ready, __ATOMIC_RELAXED) &&
-	    !snapshot_preparing_app() && HasMacStarted() && appmac_in_front() && ReadMacInt32(0xa1c))
+	    !snapshot_preparing_app() && HasMacStarted() && target_front() && ReadMacInt32(0xa1c))
 		__atomic_store_n(&app_ready, 1, __ATOMIC_RELEASE);
 	if (macbox_close_ae.runs != desk_close_runs_seen) {
 		desk_close_runs_seen = macbox_close_ae.runs;

@@ -1,0 +1,58 @@
+#!/bin/sh
+# Launch through the real System 7 Finder. The desktop user owns the
+# shortcuts. Neither these files nor their contents are read as root.
+set -eu
+umask 077
+key=$1 title=$2 target=${3:-} mode=${4:-app}
+case "$key" in *[!0-9a-f]*|'') exit 1;; esac
+[ "${#key}" = 16 ] || exit 1
+export MACBOX_INSTANCE=box$(id -u)-$key
+if ! mactool ping >/dev/null 2>&1; then
+    # Preserve the already-open image across the asynchronous launch.
+    exec 3<&0
+    ram=48
+    if [ -f "$HOME/.macbox/$key.ram" ]; then read -r ram < "$HOME/.macbox/$key.ram"; fi
+    doas -n /usr/sbin/macbox-local "$key" "$title" "$mode" "$ram" <&3 &
+    pid=$!
+    i=0
+    until mactool ping >/dev/null 2>&1; do
+        [ -d "/proc/$pid" ] || { echo "Mac could not start."; exit 1; }
+        i=$((i+1))
+        [ "$i" -lt 100 ] || { echo "No Linux Toolbox agent."; exit 1; }
+        sleep 1
+    done
+fi
+if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
+    apps=$HOME/Mac/Applications
+    mkdir -p "$apps"
+    temp=$(mktemp -d)
+    trap 'rm -rf "$temp"' EXIT
+    # Retain the original catalog alongside the per-installation settings.
+    # A fast shutdown can otherwise hide an installation between polls.
+    mkdir -p "$HOME/.macbox"
+    baseline=$HOME/.macbox/$key.catalog
+    if [ ! -f "$baseline" ]; then
+        mactool catalog > "$temp/initial"
+        cp "$temp/initial" "$baseline"
+    fi
+    cp "$baseline" "$temp/before"
+fi
+[ -z "$target" ] || mactool launch "$target"
+if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
+    # Compare with the pre-install inventory. Keep polling if the
+    # installer installs several applications or takes time to finish.
+    while sleep 5 && mactool catalog > "$temp/after"; do
+        grep -Fvx -f "$temp/before" "$temp/after" > "$temp/new" || [ "$?" = 1 ]
+        while IFS= read -r path; do
+            case "$path" in *:*) ;; *) continue;; esac
+            name=${path##*:}
+            case "$name" in ''|*/*|.*) continue;; esac
+            # Atomic publication without replacing a user's existing file.
+            file=$(mktemp "$apps/.entry.XXXXXX")
+            printf '%s\n%s\n' "$key" "$path" > "$file"
+            ln -T "$file" "$apps/$name.macapp" 2>/dev/null || true
+            rm -f "$file"
+        done < "$temp/new"
+        cp "$temp/after" "$temp/before"
+    done
+fi

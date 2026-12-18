@@ -556,12 +556,11 @@ The Linux view shows the starting contents, so use **Mac** (the Mac's
   applications, aliases and folders via the Linux Toolbox startup agent.
   Recent folders open as folders. Changes to the menu appear on a new boot
   with an updated image.
-* In the supplied System 7 World configuration, select Adobe Photoshop in
-  the menu or double-click the application in the shared folder. Linux
-  Finder recognizes APPL/8BIM and APPL/ttxt and uses the installed Photoshop
-  and SimpleText profiles. It never installs or executes code from the
-  copied file. Other applications still need a configured launch path or
-  the original Mac Finder.
+* The supplied Photoshop and SimpleText profiles are launchers for the
+  applications on the prepared System 7 disk. Double-clicking an APPL file
+  in Mac instead runs that actual copy. Transfer the whole application
+  folder to preserve adjacent plug-ins and support files. If you copy only
+  Photoshop 3, it asks for the plug-ins folder. Choose None to skip it.
 
 The demo provides a third SCSI disk backed by the immutable console image.
 The explicit `finder-hfs` boot option requires a read-only `/dev/sdc` and
@@ -724,3 +723,52 @@ After building, run `python3 tools/desktop/finder-color-test.py` for direct
 color, the Displays panel and separate snapshot caches. Run
 `python3 tools/desktop/finder-hfs-test.py` for the indexed HFS workflow.
 Both tests require the local System 7 image with Photoshop 3.
+
+## Dock, Spaces and Mission Control
+
+The Dock appears with Linux Finder. Move to the bottom edge or press F12
+to reveal it over an application. The first two buttons select Finder and
+Mission Control. Finder supplies up to 12 launchers from Mac > Applications.
+Running windows appear as space permits. A dot marks an open window.
+Use F9 for Mission Control and Escape to return. Click a preview to focus
+it or a numbered Space to switch desktops. Ctrl+1 through Ctrl+4 select a
+Space. Add Shift to take the front window along. A Mac application and its
+palettes move together.
+
+## Installing classic applications
+
+Run the interactive demo after building the guest. Repeat `--import FILE`
+to stage selected files in Mac > Downloads. Use `--cdrom IMAGE` to attach
+a read-only CD. See [Networking](networking.md) for a browser example.
+
+* Double-click ZIP, BinHex, MacBinary or classic StuffIt archives to expand
+  beside the source. Pick a fresh name if that folder exists. The native
+  decoder accepts up to 64 MiB input and 64 MiB expanded content. It
+  restores Finder information and both forks for classic Mac formats.
+  ZIP restores AppleDouble forks from __MACOSX entries. Supported StuffIt methods are stored,
+  RLE and 13. For newer StuffIt and SITX, use the demo's host import with
+  `unar` installed. Support depends on the archive and host decoder.
+* For drag installs, copy the folder to Mac or Mac > Applications. Keep the
+  hidden .rsrc and .finf directories with the data files. Placing an APPL
+  file directly in Applications adds a Dock launcher. A folder opens in
+  Finder. File > Mac Memory sets 16–128 MB for the next private Mac boot
+  of a selected shared application or registered shortcut. Default is 48 MB.
+* Installers named Install, Setup (including longer names containing those
+  words) and .sea files open a separate System 7 desktop. For CD-ROM,
+  .iso, .toast, .img and .dsk, open the medium and run its installer there.
+  Images must be compatible with the Mac's disk or CD driver. File-backed
+  images have an 800 MiB cap and require free space for a temporary copy.
+* Install onto the System 7 disk in that window. Leave it open until the
+  new .macapp entry appears in Mac > Applications. The Toolbox agent
+  compares visible APPL files outside the System Folder every five seconds.
+  Existing names are preserved. Close the installer Mac cleanly and wait
+  for shutdown before launching the shortcut in integrated mode.
+* Each source path identifies a private writable System disk overlay.
+  Shortcuts refer to that installation. Moving a source changes its identity.
+  Deleting a shortcut leaves the installation on disk. The shared Unix
+  folder is writable across these Macs. Only run software you trust.
+  The interactive QEMU demo keeps state through Mac restarts **within the
+  same Linux session**. Quitting QEMU discards the demo installations.
+
+Run `python3 tools/desktop/test-archives.py` from the repository root for
+host archive checks and `make -C desktop test` for window management tests.

@@ -55,6 +55,8 @@
 								   the event to itself and answers with a DOC field per
 								   document on the shared folder; it opens the others in the
 								   local application itself (after RTB_CS_PASS) */
+#define RTB_T_CATALOG 11 /* visible applications on the startup disk */
+#define RTB_T_LAUNCH 10 /* Finder open by absolute Mac path */
 #define RTB_T_PANEL 9 /* open a named System 7 Control Panel */
 #define RTB_T_APPLE 8 /* select a named entry in the System 7 Apple menu */
 #define RTB_T_CLIP_SET	32

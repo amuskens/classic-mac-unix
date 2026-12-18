@@ -7,6 +7,7 @@ enum {
 	F_OPEN,
 	F_PARENT,
 	F_INFO,
+	F_MEMORY,
 	F_RENAME,
 	F_DUP,
 	F_ALIAS,

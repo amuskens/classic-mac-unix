@@ -130,48 +130,68 @@ void wm_apple_item(const struct desk_apple_item *item, int panel)
 }
 
 static Menu alternate[] = {
-	{ "File", {
-		{ "New Folder", F_NEW, 1 },
-		{ "Open", F_OPEN, 1 },
-		{ "Enclosing Folder", F_PARENT, 1 },
-		{ "Close Window", CMD_CLOSE, 1 }, { "-", 0, 0 },
-		{ "Get Info", F_INFO, 1 },
-		{ "Rename...", F_RENAME, 1 },
-		{ "Duplicate", F_DUP, 1 },
-		{ "Make Alias", F_ALIAS, 1 },
-		{ "Put Away", F_PUTBACK, 1 },
-		{ "Find...", F_FIND, 1 },
-		{ "Move to Trash", F_TRASH, 1 }, }, 12 },
-	{ "Edit", {
-		{ "Copy", F_COPY, 1 },
-		{ "Paste", F_PASTE, 1 },
-		{ "Select All", F_ALL, 1 }, { "-", 0, 0 },
-		{ "Show Clipboard", CMD_SHOWCLIP, 1 }, }, 5 },
-	{ "View", {
-		{ "by Icon", F_ICONS, 1 },
-		{ "by Small Icon", F_SMALL, 1 },
-		{ "by Name", F_NAME, 1 },
-		{ "by Size", F_SIZE, 1 },
-		{ "by Kind", F_KIND, 1 },
-		{ "by Date", F_DATE, 1 },
-		{ "by Label", F_LABEL, 1 }, { "-", 0, 0 },
-		{ "Show / Hide Unix Files", F_UNIX, 1 }, }, 9 },
-	{ "Label", {
-		{ "None", F_LABEL0 + 0, 1 },
-		{ "Essential", F_LABEL0 + 1, 1 },
-		{ "Hot", F_LABEL0 + 2, 1 },
-		{ "In Progress", F_LABEL0 + 3, 1 },
-		{ "Cool", F_LABEL0 + 4, 1 },
-		{ "Personal", F_LABEL0 + 5, 1 },
-		{ "Project 1", F_LABEL0 + 6, 1 },
-		{ "Project 2", F_LABEL0 + 7, 1 }, }, 8 },
-	{ "Special", {
-		{ "Clean Up", F_CLEAN, 1 },
-		{ "Empty Trash...", F_EMPTY, 1 },
-		{ "Refresh", F_REFRESH, 1 },
-		{ "Home", F_HOME, 1 }, { "-", 0, 0 },
-		{ "Restart", CMD_RESTART, 1 },
-		{ "Shut Down", CMD_SHUTDOWN, 1 }, }, 7 },
+    {"File",
+     {
+	 {"New Folder", F_NEW, 1},
+	 {"Open", F_OPEN, 1},
+	 {"Enclosing Folder", F_PARENT, 1},
+	 {"Close Window", CMD_CLOSE, 1},
+	 {"-", 0, 0},
+	 {"Get Info", F_INFO, 1},
+	 {"Rename...", F_RENAME, 1},
+	 {"Duplicate", F_DUP, 1},
+	 {"Make Alias", F_ALIAS, 1},
+	 {"Put Away", F_PUTBACK, 1},
+	 {"Find...", F_FIND, 1},
+	 {"Move to Trash", F_TRASH, 1},
+	 {"Mac Memory...", F_MEMORY, 1},
+     },
+     13},
+    {"Edit",
+     {
+	 {"Copy", F_COPY, 1},
+	 {"Paste", F_PASTE, 1},
+	 {"Select All", F_ALL, 1},
+	 {"-", 0, 0},
+	 {"Show Clipboard", CMD_SHOWCLIP, 1},
+     },
+     5},
+    {"View",
+     {
+	 {"by Icon", F_ICONS, 1},
+	 {"by Small Icon", F_SMALL, 1},
+	 {"by Name", F_NAME, 1},
+	 {"by Size", F_SIZE, 1},
+	 {"by Kind", F_KIND, 1},
+	 {"by Date", F_DATE, 1},
+	 {"by Label", F_LABEL, 1},
+	 {"-", 0, 0},
+	 {"Show / Hide Unix Files", F_UNIX, 1},
+     },
+     9},
+    {"Label",
+     {
+	 {"None", F_LABEL0 + 0, 1},
+	 {"Essential", F_LABEL0 + 1, 1},
+	 {"Hot", F_LABEL0 + 2, 1},
+	 {"In Progress", F_LABEL0 + 3, 1},
+	 {"Cool", F_LABEL0 + 4, 1},
+	 {"Personal", F_LABEL0 + 5, 1},
+	 {"Project 1", F_LABEL0 + 6, 1},
+	 {"Project 2", F_LABEL0 + 7, 1},
+     },
+     8},
+    {"Special",
+     {
+	 {"Clean Up", F_CLEAN, 1},
+	 {"Empty Trash...", F_EMPTY, 1},
+	 {"Refresh", F_REFRESH, 1},
+	 {"Home", F_HOME, 1},
+	 {"-", 0, 0},
+	 {"Restart", CMD_RESTART, 1},
+	 {"Shut Down", CMD_SHUTDOWN, 1},
+     },
+     7},
 };
 static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
@@ -256,7 +276,15 @@ static Rect close_box(Win *w)
 	return rect_make(f.x0 + 8, f.y0 + 4, 11, 11);
 }
 
-Win *wm_front(void) { return wm_nwins && !wm_wins[0]->phase ? wm_wins[0] : NULL; }
+static int space;
+static int here(Win *w) { return w->space == space || (w->flags & DESK_WF_DESKTOP); }
+Win *wm_front(void)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (!wm_wins[i]->phase && here(wm_wins[i]))
+			return wm_wins[i];
+	return NULL;
+}
 
 Win *wm_find(int id)
 {
@@ -393,6 +421,31 @@ uint32_t *wm_rgb;
 
 /* The same conversion for exposure and for polling shared Mac pixels.
  * Low-depth hardware uses the desktop color cube and neutral ramp. */
+static uint32_t direct_pixel(Win *w, const uint8_t *row, int i)
+{
+	uint32_t v;
+	if (w->flags & DESK_WF_RGB32)
+		v = ((const volatile uint32_t *)row)[i] & 0xffffff;
+	else {
+		unsigned c = ((const volatile uint16_t *)row)[i];
+		v = ((c & 0x7c00) << 9) | ((c & 0x3e0) << 6) | ((c & 31) << 3);
+		v |= (v >> 5) & 0x070707;
+	}
+	return v;
+}
+static uint8_t indexed_color(uint32_t v)
+{
+	int r = v >> 16, g = (v >> 8) & 255, b = v & 255;
+	int k = (5 - (r + 25) / 51) * 36 + (5 - (g + 25) / 51) * 6 + 5 - (b + 25) / 51;
+	if (k == 215)
+		k = 255;
+	if (r == g && g == b) {
+		int level = (255 - r + 8) / 17;
+		if (level % 3)
+			k = 244 + level - level / 3;
+	}
+	return k;
+}
 static int direct_row(Win *w, int y, int x0, int x1)
 {
 	const uint8_t *row = w->buf + (y - w->content.y0) * w->stride;
@@ -401,27 +454,15 @@ static int direct_row(Win *w, int y, int x0, int x1)
 	int changed = 0;
 	for (int x = x0; x < x1; x++) {
 		int i = x - w->content.x0;
-		uint32_t v;
-		if (w->flags & DESK_WF_RGB32)
-			v = ((const volatile uint32_t *)row)[i] & 0xffffff;
-		else {
-			unsigned c = ((const volatile uint16_t *)row)[i];
-			v = ((c & 0x7c00) << 9) | ((c & 0x3e0) << 6) | ((c & 31) << 3);
-			v |= (v >> 5) & 0x070707;
-		}
+		uint32_t v = direct_pixel(w, row, i);
 		if (rgb) {
 			v |= 0x1000000;
-			if (rgb[x] == v && dst[x] == WM_DIRECT) continue;
+			if (rgb[x] == v && dst[x] == WM_DIRECT)
+				continue;
 			rgb[x] = v;
 			dst[x] = WM_DIRECT;
 		} else {
-			int r = v >> 16, g = (v >> 8) & 255, b = v & 255;
-			int k = (5 - (r+25)/51)*36 + (5 - (g+25)/51)*6 + 5 - (b+25)/51;
-			if (k == 215) k = 255;
-			if (r == g && g == b) {
-				int level = (255 - r + 8) / 17;
-				if (level % 3) k = 244 + level - level / 3;
-			}
+			int k = indexed_color(v);
 			if (dst[x] == k) continue;
 			dst[x] = k;
 		}
@@ -664,6 +705,8 @@ static void draw_launch(Win *w, Rect clip)
 		}
 }
 
+#include "workspace.h"
+
 typedef struct { Rect r; int what; Win *w; } Piece;	/* what: 0 menu, 1 bar, 2 shadow, 3 window */
 
 static int layer_pieces(Piece *p, int max)
@@ -676,6 +719,21 @@ static int layer_pieces(Piece *p, int max)
 		p[n++] = (Piece){ { b.x0 + 2, b.y1, b.x1, b.y1 + 1 }, 2, NULL };
 	}
 	p[n++] = (Piece){ { 0, 0, wm_screen->w, MENUBAR_H }, 1, NULL };
+	if (overview) {
+		p[n++] = (Piece){{0, MENUBAR_H, wm_screen->w, wm_screen->h}, 8, NULL};
+		return n;
+	}
+	if (show_dock()) {
+		Tile list[MAX_WINDOWS + PINS + 2];
+		p[n++] = (Piece){dock_box(tiles(list)), 7, NULL};
+		if (hover >= 0 && hover < tiles(list)) {
+			int tw = gfx_text_width(list[hover].name, 1) + 12;
+			int x = dock_box(tiles(list)).x0 + 26 + 42 * hover - tw / 2;
+			if (x + tw > wm_screen->w)
+				x = wm_screen->w - tw;
+			p[n++] = (Piece){rect_make(x < 0 ? 0 : x, wm_screen->h - 65, tw, 18), 7, NULL};
+		}
+	}
 	Win *launch = starting();
 	if (launch) {
 		p[n++] = (Piece){ launch_rect(), 6, launch };
@@ -683,7 +741,8 @@ static int layer_pieces(Piece *p, int max)
 	}
 	for (int i = 0; i < wm_nwins && n + 3 <= max; i++) {
 		Win *w = wm_wins[i];
-		if (w->phase || (w->flags & DESK_WF_DESKTOP)) continue;
+		if (!here(w) || w->phase || (w->flags & DESK_WF_DESKTOP))
+			continue;
 		if (w->flags & DESK_WF_APP) {
 			for (int k = 0; k < w->nrects && n < max; k++)
 				p[n++] = (Piece){ w->rects[k], 4, w };
@@ -708,6 +767,12 @@ static void draw_piece(Piece *p, Rect clip)
 {
 	switch (p->what) {
 	case 0: draw_menu(clip, &menus[open_menu], hilite_item); break;
+	case 8:
+		draw_overview(clip);
+		break;
+	case 7:
+		draw_dock(clip);
+		break;
 	case 6: draw_launch(p->w, clip); break;
 	case 5: draw_menu(clip, &panels, panel_hit); break;
 	case 1: draw_menubar(clip); break;
@@ -720,7 +785,7 @@ static void draw_piece(Piece *p, Rect clip)
 static void paint(Rect r)
 {
 	static Region rem;
-	static Piece pieces[DESK_RECTS * MAX_WINDOWS + 10];
+	static Piece pieces[DESK_RECTS * MAX_WINDOWS + 12];
 	r = rect_isect(r, screen_rect());
 	if (rect_empty(r))
 		return;
@@ -812,9 +877,10 @@ static void release_input(Win *w)
 static void update_cursor_visibility(void)
 {
 	Win *f = wm_front();
-	int hide = f && !launch_contains(wm_ptr_x, wm_ptr_y) && (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
-		   ((f->flags & DESK_WF_APP) ? app_contains(f, wm_ptr_x, wm_ptr_y) :
-		    rect_contains(f->content, wm_ptr_x, wm_ptr_y));
+	int hide = f && !workspace_overlay(wm_ptr_x, wm_ptr_y) && !launch_contains(wm_ptr_x, wm_ptr_y) &&
+		   (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
+		   ((f->flags & DESK_WF_APP) ? app_contains(f, wm_ptr_x, wm_ptr_y)
+					     : rect_contains(f->content, wm_ptr_x, wm_ptr_y));
 	if (hide != cur_hidden) {
 		if (hide) {
 			Rect r = cur_rect;
@@ -840,6 +906,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		return NULL;
 	win->id = next_id++;
 	win->kind = kind;
+	win->space = space;
 	win->cl = cl;
 	snprintf(win->title, sizeof win->title, "%s", title ? title : "");
 	win->buf = buf;
@@ -940,6 +1007,9 @@ void wm_select(Win *w)
 		;
 	if (i == wm_nwins)
 		return;
+	int changed_space = !here(w);
+	if (changed_space)
+		space = w->space;
 	memmove(wm_wins + 1, wm_wins, i * sizeof wm_wins[0]);
 	wm_wins[0] = w;
 	if (old) {
@@ -947,7 +1017,10 @@ void wm_select(Win *w)
 		send_simple(old, DESK_EV_DEACTIVATE);
 		paint(win_frame(old));
 	}
-	paint(win_bounds(w));
+	if (changed_space)
+		wm_redraw_all();
+	else
+		paint(win_bounds(w));
 	send_simple(w, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
 	appmenu_update();
@@ -964,9 +1037,12 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 	w->nrects = 0;
 	if (shape->closing) {
 		if (wm_front() == w) {
-			if (wm_nwins > 1 && !wm_wins[1]->phase)
-				wm_select(wm_wins[1]);
-			else release_input(w);
+			release_input(w);
+			for (int k = 0; k < wm_nwins; k++)
+				if (wm_wins[k] != w && !wm_wins[k]->phase && here(wm_wins[k])) {
+					wm_select(wm_wins[k]);
+					break;
+				}
 		}
 		int i = 0;
 		while (i < wm_nwins && wm_wins[i] != w) i++;
@@ -991,6 +1067,8 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 			paint(launch_rect());
 			Win *next = starting();
 			if (next && next->nrects) paint(next->rects[0]);
+			if (!here(w))
+				return;
 			if (w == wm_front()) {
 				send_simple(w, DESK_EV_ACTIVATE);
 				appmenu_update();
@@ -1156,6 +1234,10 @@ static void appmenu_update(void)
 {
 	Win *f = wm_front();
 	static int finder;
+	if (desktop_window() && wm_screen) {
+		hover = -1;
+		paint(overview ? screen_rect() : dock_area());
+	}
 	int next = f && (f->flags & DESK_WF_FINDER);
 	const char *t = next ? "Finder" : f ? (f->title[0] ? f->title : "(untitled)") : "";
 	static Rect native_apps;
@@ -1498,7 +1580,18 @@ static void pointer_moved(uint32_t now)
 		break;
 	default: {
 		Win *f = wm_front();
-		if (f && (f->flags & DESK_WF_RAW) && rect_contains(f->content, wm_ptr_x, wm_ptr_y))
+		int old_reveal = reveal;
+		if (wm_ptr_y == wm_screen->h - 1)
+			reveal = 1;
+		if (wm_ptr_y < wm_screen->h - 67)
+			reveal = 0;
+		int hit = dock_hit(wm_ptr_x, wm_ptr_y);
+		if (old_reveal != reveal || hit != hover) {
+			hover = hit;
+			paint(dock_area());
+		}
+		if (!overview && hit < 0 && f && (f->flags & DESK_WF_RAW) &&
+		    rect_contains(f->content, wm_ptr_x, wm_ptr_y))
 			send_mouse(f, DESK_EV_MOUSE_MOVE, 0, now);
 		break;
 	}
@@ -1527,10 +1620,14 @@ void wm_mouse_rel(int dx, int dy, uint32_t now)
 
 static Win *window_at(int x, int y)
 {
-	if (launch_contains(x, y)) return NULL;
+	if (launch_contains(x, y) || workspace_overlay(x, y))
+		return NULL;
 	Win *desktop = NULL;
 	for (int i = 0; i < wm_nwins; i++)
-		if (wm_wins[i]->flags & DESK_WF_DESKTOP) desktop = wm_wins[i];
+		if (!here(wm_wins[i]))
+			continue;
+		else if (wm_wins[i]->flags & DESK_WF_DESKTOP)
+			desktop = wm_wins[i];
 		else if ((wm_wins[i]->flags & DESK_WF_APP) ? app_contains(wm_wins[i], x, y) : rect_contains(win_frame(wm_wins[i]), x, y))
 			return wm_wins[i];
 	return desktop;
@@ -1547,10 +1644,84 @@ static void start_drag(Win *w)
 	outline_show(drag_outline);
 }
 
+static void choose_space(int next, int move)
+{
+	Win *old = wm_front();
+	if (old) {
+		release_input(old);
+		if (move && !(old->flags & DESK_WF_DESKTOP))
+			old->space = next;
+	}
+	space = next;
+	/* Selecting the shared desktop on an empty Space must not bury
+	 * the window that was active on the destination Space. */
+	for (int j = 0; j < wm_nwins; j++) {
+		Win *candidate = wm_wins[j];
+		if (!candidate->phase && here(candidate) && !(candidate->flags & DESK_WF_DESKTOP)) {
+			memmove(wm_wins + 1, wm_wins, j * sizeof wm_wins[0]);
+			wm_wins[0] = candidate;
+			break;
+		}
+	}
+	Win *front = wm_front();
+	if (old != front) {
+		if (old)
+			send_simple(old, DESK_EV_DEACTIVATE);
+		if (front)
+			send_simple(front, DESK_EV_ACTIVATE);
+	}
+	overview = reveal = 0;
+	appmenu_update();
+	update_cursor_visibility();
+	wm_redraw_all();
+}
+
+static int workspace_click(void)
+{
+	int x = wm_ptr_x, y = wm_ptr_y;
+	if (overview) {
+		for (int j = 0; j < SPACES; j++)
+			if (rect_contains(space_box(j), x, y)) {
+				choose_space(j, 0);
+				return 1;
+			}
+		Win *list[MAX_WINDOWS];
+		int n = overview_list(list);
+		overview = 0;
+		for (int j = 0; j < n; j++)
+			if (rect_contains(card(j, n), x, y)) {
+				wm_select(list[j]);
+				break;
+			}
+	} else {
+		int hit = dock_hit(x, y);
+		if (hit < 0)
+			return 0;
+		Tile list[MAX_WINDOWS + PINS + 2];
+		tiles(list);
+		Tile a = list[hit];
+		reveal = 0;
+		if (hit == 1)
+			overview = 1;
+		else if (a.win)
+			wm_select(a.win);
+		else if (a.pin >= 0) {
+			struct desk_event e = {.kind = DESK_EV_DOCK, .code = a.pin};
+			plat_event(desktop_window(), &e);
+		}
+	}
+	hover = -1;
+	update_cursor_visibility();
+	wm_redraw_all();
+	return 1;
+}
+
 void wm_button(int button, int down, uint32_t now)
 {
 	if (down) {
 		if (tracking != TR_NONE)
+			return;
+		if (workspace_click())
 			return;
 		if (wm_ptr_y < MENUBAR_H && wm_ptr_x >= app_bar_end(wm_front())) {
 			tracking = TR_MENU;
@@ -1662,6 +1833,28 @@ void wm_button(int button, int down, uint32_t now)
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	Win *w = wm_front();
+	/* Linux input codes F9, F12, Escape, Ctrl+1 through Ctrl+4. */
+	if (desktop_window() && tracking == TR_NONE && value == 1) {
+		if (code == 67 || (overview && code == 1)) {
+			overview = !overview;
+			hover = -1;
+			update_cursor_visibility();
+			wm_redraw_all();
+			return;
+		}
+		if (code == 88) {
+			reveal = !reveal;
+			update_cursor_visibility();
+			paint(dock_area());
+			return;
+		}
+		if ((mods & DESK_MOD_CTRL) && code >= 2 && code < 2 + SPACES) {
+			choose_space(code - 2, mods & DESK_MOD_SHIFT);
+			return;
+		}
+	}
+	if (overview && value)
+		return;
 	if (!w || code < 0 || code >= (int)sizeof w->keys * 8)
 		return;
 	/* Command-Tab and Command-Shift-Tab switch windows (Macs first); the
@@ -1831,7 +2024,8 @@ static void poll_window(Win *w)
 	}
 	for (int i = 0; i < wm_nwins && wm_wins[i] != w; i++) {
 		Win *a = wm_wins[i];
-		if (a->flags & DESK_WF_DESKTOP) continue;
+		if (!here(a) || a->phase || (a->flags & DESK_WF_DESKTOP))
+			continue;
 		if (a->flags & DESK_WF_APP) {
 			for (int j = 0; j < a->nrects; j++) region_subtract(&vis, a->rects[j]);
 		} else region_subtract(&vis, win_bounds(a));
@@ -1840,6 +2034,12 @@ static void poll_window(Win *w)
 	if (launch) {
 		region_subtract(&vis, launch_rect());
 		if (launch->nrects) region_subtract(&vis, launch->rects[0]);
+	}
+	if (show_dock()) {
+		Tile list[MAX_WINDOWS + PINS + 2];
+		region_subtract(&vis, dock_box(tiles(list)));
+		if (hover >= 0)
+			region_subtract(&vis, dock_area());
 	}
 	if (vis.overflow || !vis.n) {
 		w->poll_changed = 0;
@@ -1886,7 +2086,7 @@ int wm_timeout(uint32_t now)
 	int t = starting() ? frame_delay(now) : -1;
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (w->phase || !(w->flags & DESK_WF_POLL))
+		if (overview || !here(w) || w->phase || !(w->flags & DESK_WF_POLL))
 			continue;
 		int d = (int)(w->next_poll - now);
 		if (d < 0) d = 0;
@@ -1906,7 +2106,8 @@ void wm_tick(uint32_t now)
 	}
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (w->phase || !(w->flags & DESK_WF_POLL) || (int)(w->next_poll - now) > 0)
+		if (overview || !here(w) || w->phase || !(w->flags & DESK_WF_POLL) ||
+		    (int)(w->next_poll - now) > 0)
 			continue;
 		/* not while the drag outline is on the screen: polling compares
 		 * with the screen and would copy over the outline */

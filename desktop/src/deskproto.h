@@ -44,6 +44,7 @@ enum {
 	DESK_APPLE_ITEM, /* desk_apple_item: Finder desktop only */
 	DESK_PANEL_ITEM, /* same layout, for Control Panels */
 	DESK_PANEL_OPEN, /* desktop Finder requests an installed control panel */
+	DESK_DOCK_ITEM, /* Finder pin, empty name starts a new list */
 	DESK_PREVIEW, /* desk_shape: noninteractive startup splash */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
@@ -75,6 +76,7 @@ enum {
 	DESK_EV_ACTIVATE,	/* the window became the front window */
 	DESK_EV_DEACTIVATE,
 	DESK_EV_CLOSE, /* close window */
+	DESK_EV_DOCK, /* code is the Finder pin index */
 	DESK_EV_MENU, /* code from finder.h */
 };
 

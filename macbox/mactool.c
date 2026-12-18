@@ -73,7 +73,7 @@ static void usage(void)
 	    "  macfile save [--name NAME] [--prompt TEXT] [--dir DIR] [--mac]\n"
 	    "  maccopy [--desk|--mac] [TEXT...]  (no TEXT: copies standard input)\n"
 	    "  macpaste [--desk|--mac]\n"
-	    "  mactool ping | mactool apple NAME | mactool panel NAME\n"
+	    "  mactool ping | mactool catalog | mactool apple NAME | mactool panel NAME | mactool launch Volume:Folder:File\n"
 	    "Buttons are laid out from the right in the order given; the first is the\n"
 	    "default (Return). Exit status: index of the clicked button (0 = first);\n"
 	    "1 = no text (macpaste) or Cancel; 2 = file not in the shared folder;\n"
@@ -993,6 +993,35 @@ int main(int argc, char **argv)
 		argv++; argc--;
 		name = argv[0];
 		if (!strcmp(name, "ping")) return cmd_ping();
+		if (!strcmp(name,"utf8") && argc==2) {
+			unsigned char value[3*255];
+			size_t n = strlen(argv[1]);
+			if(n>255) usage();
+			print_value(value, rtb_mac_to_utf8((const unsigned char *)argv[1], n, value));
+			return 0;
+		}
+		if (!strcmp(name, "catalog") && argc == 1) {
+			Buf b = {0};
+			begin(&b, RTB_T_CATALOG);
+			Reply r = transact(&b, 30);
+			exit_for(r.status);
+			uint32_t pos = 0;
+			unsigned tag, n;
+			const unsigned char *data;
+			while (next_field(&r, &pos, &tag, &data, &n))
+				if (tag == RTB_F_VALUE && !memchr(data, '\n', n) && !memchr(data, '\r', n))
+					print_value(data, n);
+			return 0;
+		}
+		if (!strcmp(name, "launch") && argc == 2) {
+			if (!strchr(argv[1], ':') || strlen(argv[1]) > 255) usage();
+			Buf b = {0};
+			begin(&b, RTB_T_LAUNCH);
+			fstr(&b, RTB_F_NAME, argv[1]);
+			Reply r = transact(&b, 30);
+			exit_for(r.status);
+			return 0;
+		}
 		if ((!strcmp(name, "apple") || !strcmp(name, "panel")) && (argc == 2 || (argc == 3 && !strcmp(argv[1], "--mac")))) {
 			Buf b = {0};
 			begin(&b, !strcmp(name, "panel") ? RTB_T_PANEL : RTB_T_APPLE);
