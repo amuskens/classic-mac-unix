@@ -413,6 +413,23 @@ int main(int argc, char **argv)
 	free(guest);
 	check_consistent("app quit");
 
+	Win *boot = wm_create(MW, MH, 420, 200, "Boot Mac",
+			      DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE | WM_BOOT_MAC,
+			      mbuf, MW, NULL, WK_CLIENT);
+	wm_tick(t += 1000);
+	CHECK(wm_front() == mac && !boot->polls && wm_switch_order(ord, MAX_WINDOWS, &nm) == wm_nwins - 1,
+	      "console boot stays hidden and does not steal focus");
+	wm_select(boot);
+	CHECK(wm_front() == boot, "explicit console reveal");
+	move_to(432, 189, &t);
+	wm_button(0, 1, t += 16);
+	wm_button(0, 0, t += 16);
+	CHECK(wm_front() == mac && boot->phase == WM_HIDDEN, "console close hides it");
+	check_consistent("console hidden");
+	wm_select(boot);
+	CHECK(wm_front() == boot, "reopen same console");
+	wm_destroy(boot);
+
 	/* Shared direct-color buffers, padded strides, indexed fallback and
 	 * native overlays that reuse the same palette index as the tag. */
 	for (int bytes = 2; bytes <= 4; bytes += 2) {

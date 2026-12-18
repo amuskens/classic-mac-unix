@@ -270,6 +270,11 @@ static Rect win_bounds(Win *w)	/* frame plus shadow */
 	return f;
 }
 
+static int closable(Win *w)
+{
+	return (w->flags & WM_BOOT_MAC) || !(w->flags & DESK_WF_NOCLOSE);
+}
+
 static Rect close_box(Win *w)
 {
 	Rect f = win_frame(w);
@@ -631,7 +636,7 @@ static void draw_window(Win *w, Rect clip)
 			for (int i = 0; i < 6; i++)
 				gfx_hline(s, tb.x0 + 1, tb.x1 - 1, f.y0 + 4 + 2 * i, C_TITLE_LINE);
 			gfx_fill(s, (Rect){ tx - 7, tb.y0, tx + tw + 6, tb.y1 }, C_TITLE_BG);
-			if (!(w->flags & DESK_WF_NOCLOSE)) {
+			if (closable(w)) {
 				Rect cb = close_box(w);
 				gfx_fill(s, rect_inset(cb, -2), C_TITLE_BG);
 				gfx_fill(s, cb, C_WHITE);
@@ -948,6 +953,11 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	clamp_origin(win, &x, &y);
 	if (flags & DESK_WF_DESKTOP) { x = 0; y = MENUBAR_H; }
 	win->content = rect_make(x, y, w, h);
+	if (flags & WM_BOOT_MAC) {
+		win->phase = WM_HIDDEN;
+		wm_wins[wm_nwins++] = win;
+		return win;
+	}
 	Win *old = wm_front();
 	memmove(wm_wins + 1, wm_wins, wm_nwins * sizeof wm_wins[0]);
 	wm_wins[0] = win;
@@ -1000,6 +1010,10 @@ void wm_destroy(Win *w)
 void wm_select(Win *w)
 {
 	Win *old = wm_front();
+	if (w->phase == WM_HIDDEN) {
+		w->phase = WM_VISIBLE;
+		w->space = space;
+	}
 	if (w->phase || w == old)
 		return;
 	int i;
@@ -1024,6 +1038,24 @@ void wm_select(Win *w)
 	send_simple(w, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
 	appmenu_update();
+}
+
+/* The console stays alive for the Toolbox agent. Only Mac OS itself
+ * should shut down its writable volume. */
+static void close_window(Win *w)
+{
+	if (!(w->flags & WM_BOOT_MAC)) {
+		send_simple(w, DESK_EV_CLOSE);
+		return;
+	}
+	release_input(w);
+	send_simple(w, DESK_EV_DEACTIVATE);
+	w->phase = WM_HIDDEN;
+	Win *next = wm_front();
+	if (next) send_simple(next, DESK_EV_ACTIVATE);
+	update_cursor_visibility();
+	appmenu_update();
+	wm_redraw_all();
 }
 
 void wm_shape(Win *w, const struct desk_shape *shape)
@@ -1356,7 +1388,7 @@ static void menu_open(int i)
 	Menu *m = &menus[i];
 	/* the File menu's item depends on the front window */
 	if (m->items[0].cmd == CMD_CLOSE)
-		m->items[0].enabled = wm_front() && !(wm_front()->flags & DESK_WF_NOCLOSE);
+		m->items[0].enabled = wm_front() && closable(wm_front());
 	paint(m->trect);
 	Rect b = m->box;
 	b.x1++;
@@ -1740,7 +1772,7 @@ void wm_button(int button, int down, uint32_t now)
 			if (in_title || !(w->flags & DESK_WF_FINDER)) return;
 		}
 		if (in_title) {
-			if (!(w->flags & DESK_WF_NOCLOSE) && rect_contains(rect_inset(close_box(w), -2), wm_ptr_x, wm_ptr_y)) {
+			if (closable(w) && rect_contains(rect_inset(close_box(w), -2), wm_ptr_x, wm_ptr_y)) {
 				tracking = TR_CLOSE;
 				track_win = w;
 				close_pressed = 1;
@@ -1787,7 +1819,7 @@ void wm_button(int button, int down, uint32_t now)
 			if (f && (f->flags & DESK_WF_FINDER)) plat_event(f, &ev);
 		} else if (cmd == CMD_CLOSE) {
 			Win *f = wm_front();
-			if (f) send_simple(f, DESK_EV_CLOSE);
+			if (f) close_window(f);
 		} else if (cmd >= CMD_APPLE && cmd < CMD_APPLE + MAX_ITEMS) {
 			plat_apple_open(apple_items[cmd - CMD_APPLE].name, 0);
 		} else if (cmd == CMD_CONTROLS) {
@@ -1818,7 +1850,7 @@ void wm_button(int button, int down, uint32_t now)
 		if (close_pressed) {
 			close_pressed = 0;
 			paint(close_box(w));
-			send_simple(w, DESK_EV_CLOSE);
+			close_window(w);
 		}
 		break;
 	case TR_CONTENT:

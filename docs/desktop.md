@@ -11,7 +11,7 @@ buffer. It has three jobs:
 
 Today the default boot still runs one Mac full screen (`macbox` on the kernel
 command line, the console login). The desktop starts only with `desktop` on the
-command line. With `desktop macbox` the Mac runs in a window of the desktop,
+command line. With `desktop macbox` the console Mac starts hidden,
 and every extra Mac started with `macbox-run NAME` gets a window of its own
 (section 5, "Several Macs").
 
@@ -489,7 +489,8 @@ processes. Shut Down and Restart in the desktop's menu run as root today
 | (nothing) | Linux console and serial shell, as before |
 | `macbox` | the Mac full screen (console login, `macbox-start`), as before |
 | `desktop` | the desktop (S49desktop) with the clock and Linux Finder; Mac OS from the menu (`desk-macos`) |
-| `desktop macbox` | the desktop, and the console login's `macbox-start` runs the Mac in a window (the same disk preparation) |
+| `desktop macbox` | Linux Finder with the console Mac running in the background |
+| `desktop macbox showmac` | show the console Mac window from startup |
 
 S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
 20 s. `/etc/desk/session` lists the programs the desktop starts.
@@ -501,8 +502,16 @@ the patterned background, desktop icons and Home window. The desktop server
 still draws the frames and menu bar. Click the background or a folder to
 bring back Finder's File, Edit, View, Label and Special menus. Read Me is
 available from the cube menu. With `desktop macbox`, the original System 7
-Finder runs in the separate Mac OS window and can handle Mac installers and
-HFS disks.
+Finder boots in the background. Its window stays out of the Dock, overview
+and application switcher. Choose Mac OS from the cube menu to reveal it in
+the current space. The console window's close box hides it again, keeping
+the same session and disk open. Mac accessories and control panels that
+need the console reveal it too. To end that session, use Special > Shut
+Down inside Mac OS. Linux reveals a hidden console if it needs to shut
+down before a restart or power off.
+
+Use `showmac` with `desktop macbox` to watch startup or troubleshoot a
+boot dialog. This keeps the original console window without a close box.
 
 Double-click Linux for `/`, Home for your home folder, Mac for `~/Mac`,
 Applications for the installed app Mac profiles or Trash for `~/.Trash`.

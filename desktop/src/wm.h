@@ -17,7 +17,8 @@
 struct Client;
 
 enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY };
-enum { WM_VISIBLE, WM_STARTING, WM_CLOSING };
+enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN };
+#define WM_BOOT_MAC 0x400 /* internal only, never accepted from a client */
 
 typedef struct Win {
 	int id;
@@ -29,7 +30,7 @@ typedef struct Win {
 	int stride, bw, bh;
 	size_t buf_size;
 	int space;
-	int phase;                    /* WM_VISIBLE, WM_STARTING or WM_CLOSING */
+	int phase;                    /* WM_VISIBLE, WM_STARTING, WM_CLOSING or WM_HIDDEN */
 	int nrects;
 	Rect rects[DESK_RECTS];       /* mapped QuickDraw window bounds */
 	int flags;			/* DESK_WF_* */

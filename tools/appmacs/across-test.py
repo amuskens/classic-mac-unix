@@ -44,6 +44,7 @@ parts = a.parts.split(",")
 if not set(parts) <= {"open", "switch"}:
     ap.error("parts must be open, switch or both")
 d = Desk(a.out, [a.disk, a.base], geometry="800x600x24" if a.interactive and a.finder else "1152x870x8",
+         append="desktop macbox rootshell" + ("" if a.interactive else " showmac"),
          interactive=a.interactive, hfs=a.disk if a.finder else None, downloads=a.downloads, cdrom=a.cdrom)
 step, note, sh = d.step, d.note, d.sh
 APP = "/usr/sbin/macbox-app"
@@ -94,13 +95,13 @@ try:
     step("the console Mac opens a window", ok)
     if not ok: raise SystemExit
     _, x0, y0, w, h, _ = d.window("Mac OS")
+    if a.interactive:
+        note("Linux Finder is ready. Choose Mac OS from the top-left menu to reveal the console.")
+        rc = d.qemu.wait()
+        raise SystemExit
     ok = d.wait_for(lambda: finder_in(d.screen(), x0, y0, w), 900, 10)
     step("the console Mac reaches the Finder in its window", ok, f"{time.time() - t0:.0f} s after power on")
     if not ok: d.screen("fail-console"); raise SystemExit
-    if a.interactive:
-        note("Ready. Open Macintosh HD in Linux Finder or Unix in Mac OS. Try File > New in the desktop bar. Close QEMU to finish.")
-        rc = d.qemu.wait()
-        raise SystemExit
     time.sleep(8)
     d.ptr_home()
     # the console Mac to the bottom right, out of the app Macs' way

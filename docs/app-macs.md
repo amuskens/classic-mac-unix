@@ -21,6 +21,22 @@ boot on a delta: the layer file), `rootfs/usr/sbin/macbox-app` (launcher),
 `rootfs/etc/macbox/apps/SimpleText` (profile), `tools/appmacs/` (base disk
 tool and QEMU test).
 
+## Choosing a System version
+
+Each root-managed app profile selects its own `disk`, `rom`, `modelid`
+and memory size. For example, testing an older System 7 release alongside
+7.5.3 would use a separate profile name and frozen startup disk with the
+application in its blessed System Folder. Keep snapshots and overlays
+separate. The imported application launcher (`macbox-local`) still uses
+a common base disk. There is no per-file OS picker.
+
+The current native MacBox requires 32-bit addressing and a 32-bit-clean
+ROM even on a IIcx host (see [MacBox design](macbox-design.md)). System 6
+requires 24-bit addressing. A System 6 disk alone cannot provide that.
+A separate emulated CPU and memory backend would need its own startup,
+application launch, window integration and quit tests. The behavior
+documented below was measured on System 7.5.3.
+
 ## 1. How System 7 picks the startup application
 
 Measured in QEMU (System 7.5.3, Quadra ROM):

@@ -45,6 +45,10 @@ fi
 chmod 0755 /run/desk
 (
     cd /
+    # Keep the autostart console Mac available for Toolbox requests.
+    if grep -qw macbox /proc/cmdline && ! grep -qw showmac /proc/cmdline; then
+        export DESK_HIDE_BOOT_MAC=1
+    fi
     HOME=/root /usr/bin/desk -v -u "$user" -s /etc/desk/session > /run/desk/desk.log 2>&1 < /dev/null
     rc=$?
     /usr/bin/desk -R          # console back to text mode, whatever happened

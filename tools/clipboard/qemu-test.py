@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Session clipboard end-to-end test on QEMU q800 (docs/desktop.md, "Clipboard").
 
-Boots `desktop macbox rootshell` with two copies of a System 7.5.3 disk that
+Boots `desktop macbox showmac rootshell` with two copies of a System 7.5.3 disk that
 has Linux Toolbox and Note Pad in Startup Items (tools/toolbox/make-test-disk.sh):
 the console Mac in a desktop window, and a second Mac ("clip2", started by
 hand from the serial console with macbox-run and MACBOX_DESKTOP) in another.
@@ -50,7 +50,7 @@ SW, SH = 1152, 870
 qemu = subprocess.Popen(
     ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram),
      "-kernel", a.kernel, "-initrd", a.initrd,
-     "-append", f"console=tty0 console=ttyS0 desktop macbox rootshell {a.append}".strip(),
+     "-append", f"console=tty0 console=ttyS0 desktop macbox showmac rootshell {a.append}".strip(),
      "-display", "none", "-serial", "stdio", "-g", f"{SW}x{SH}x8",
      "-monitor", f"unix:{mon_path},server,nowait",
      "-drive", f"file={ovl[0]},format=qcow2,if=none,id=d1", "-device", "scsi-hd,drive=d1,scsi-id=0",

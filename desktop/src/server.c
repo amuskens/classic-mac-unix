@@ -71,7 +71,7 @@ static uint8_t *fb_map, *shadow;
 static size_t fb_map_len;
 static int fb_bpp;
 static Surface screen;
-static int verbose;
+static int verbose, hide_boot_mac;
 static const char *sock_path = DESK_SOCKET_DEFAULT;
 static volatile sig_atomic_t quit_flag, dump_flag, child_flag;
 static Win *about_win;
@@ -630,6 +630,8 @@ static void new_window(Client *c, struct desk_new_window *m)
 	if (app)
 		flags |= DESK_WF_APP | (m->flags & (DESK_WF_PREPARE | DESK_WF_RESTORE));
 	flags |= format;
+	if (hide_boot_mac && !app && (flags & DESK_WF_RAW) && (flags & DESK_WF_NOCLOSE))
+		flags |= WM_BOOT_MAC;
 	if (flags & DESK_WF_RAW)
 		c->clip.is_mac = 1;
 	/* a new window comes to the front at the client's request, not the
@@ -643,6 +645,8 @@ static void new_window(Client *c, struct desk_new_window *m)
 		close(fd);
 		return;
 	}
+	if (flags & WM_BOOT_MAC)
+		hide_boot_mac = 0;
 	win->buf_size = size;
 	c->nwins++;
 	if (flags & DESK_WF_RAW)
@@ -1212,8 +1216,13 @@ static void power(int cmd)
 	char names[200], text[400];
 	int n = count_macs(names, sizeof names);
 	if (n) {
-		snprintf(text, sizeof text, "%s still running: %s. Shut %s down first (its close box, or Shut "
-			 "Down in its Special menu), so that %s disk is closed cleanly, then try again.",
+		for (int i = 0; i < wm_nwins; i++)
+			if (wm_wins[i]->phase == WM_HIDDEN) {
+				wm_select(wm_wins[i]);
+				break;
+			}
+		snprintf(text, sizeof text, "%s still running: %s. Shut %s down first (Special > Shut "
+			 "Down in Mac OS), so that %s disk is closed cleanly, then try again.",
 			 n == 1 ? "A Mac is" : "Macs are", names, n == 1 ? "it" : "them", n == 1 ? "its" : "their");
 		wm_note(n == 1 ? "A Mac Is Running" : "Macs Are Running", text, 320, 96, -1, -1);
 		LOG("%s refused: %d Mac%s running (%s)", cmd == CMD_SHUTDOWN ? "shut down" : "restart", n,
@@ -1304,6 +1313,7 @@ void plat_command(int cmd)
 		spawn("desktext -t 'Read Me' /usr/share/desk/readme.txt");
 		break;
 	case CMD_MACOS: {
+		hide_boot_mac = 0; /* explicit request during boot */
 		/* the console Mac (macbox-start): the Mac window without a close
 		 * box (macbox-run's Macs have one, and any title they like) */
 		Win *mac = NULL;
@@ -1397,7 +1407,7 @@ static void dump_stats(void)
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		LOG("  window %d \"%s\" at %d,%d %dx%d%s%s polls %u avg %u us rows %u keys %u buttons %u moves %u",
-		    w->id, w->title, w->content.x0, w->content.y0, w->bw, w->bh, i == 0 ? " front" : "",
+		    w->id, w->title, w->content.x0, w->content.y0, w->bw, w->bh, w == wm_front() ? " front" : "",
 		    (w->flags & DESK_WF_POLL) ? " poll" : "", w->polls, w->polls ? w->poll_us / w->polls : 0,
 		    w->poll_rows, w->ev_keys, w->ev_buttons, w->ev_moves);
 	}
@@ -1428,6 +1438,7 @@ static void on_signal(int sig)
 
 int desk_server_main(int argc, char **argv)
 {
+	hide_boot_mac = getenv("DESK_HIDE_BOOT_MAC") != NULL;
 	const char *fbdev = "/dev/fb0", *session = NULL;
 	int opt;
 	while ((opt = getopt(argc, argv, "vRu:s:S:f:")) != -1)

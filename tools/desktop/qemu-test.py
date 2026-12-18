@@ -3,7 +3,7 @@
 
   python3 tools/desktop/qemu-test.py [--out out/desktop-windows]
 
-Boots `desktop macbox rootshell` on a q800 with three SCSI disks (qcow2
+Boots `desktop macbox showmac rootshell` on a q800 with three SCSI disks (qcow2
 overlays of images/system753.dsk): the console Mac on sda (macbox-start, a
 window without a close box), and two extra Macs "second" (sdb) and "third"
 (sdc, an instance file made from "second") started with macbox-run as user
@@ -59,7 +59,7 @@ for i in range(3):
     ovl = f"{OUT}/disk{i}-overlay.qcow2"
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.disk), ovl], check=True)
     drives += ["-drive", f"file={ovl},format=qcow2,if=none,id=d{i}", "-device", f"scsi-hd,drive=d{i},scsi-id={i}"]
-append = f"console=tty0 console=ttyS0 desktop macbox rootshell {a.append}".strip()
+append = f"console=tty0 console=ttyS0 desktop macbox showmac rootshell {a.append}".strip()
 qemu = subprocess.Popen(
     ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", a.initrd,
      "-append", append, "-display", "none", "-g", a.geometry,

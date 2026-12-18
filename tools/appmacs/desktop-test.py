@@ -4,7 +4,7 @@
   tools/appmacs/run-desktop-test.sh [OUTDIR]   (makes the disks, then runs this)
   python3 tools/appmacs/desktop-test.py [--out out/appmacs-desktop]
 
-Boots `desktop macbox rootshell` on a q800: the console Mac in a window
+Boots `desktop macbox showmac rootshell` on a q800: the console Mac in a window
 (sda, a qcow2 overlay of images/system753.dsk) and the app base disk on sdb
 (an overlay of out/appbase.dsk: System 7.5.3 with SimpleText in the System
 Folder). The desktop runs for user mac. Checks:
@@ -75,7 +75,7 @@ for i, d in enumerate([a.disk, a.base]):
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(d), ovl], check=True)
     ovls.append(ovl)
     drives += ["-drive", f"file={ovl},format=qcow2,if=none,id=d{i}", "-device", f"scsi-hd,drive=d{i},scsi-id={i}"]
-append = "console=tty0 console=ttyS0 desktop macbox rootshell"
+append = "console=tty0 console=ttyS0 desktop macbox showmac rootshell"
 qemu = subprocess.Popen(
     ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", a.initrd,
      "-append", append, "-display", "none", "-g", a.geometry,
