@@ -9,7 +9,7 @@ run() {
     settings)
         shareable=yes
         case "$file" in
-            /etc/macbox/apps/*) desk box-settings "p-$name" "$name" 0 yes; exit;;
+            /etc/macbox/apps/*) desk box-settings "p-$name" "$name" 0 yes "$(desk app-size "$file")"; exit;;
             *.[mM][aA][cC][aA][pP][pP])
                 [ -f "$file" ] && [ ! -L "$file" ] || exit 1
                 read -r key < "$file"
@@ -20,7 +20,7 @@ run() {
         [ "${#key}" = 16 ] || exit 1
         ram=0
         if [ -f "$HOME/.macbox/$key.ram" ]; then read -r ram < "$HOME/.macbox/$key.ram"; fi
-        desk box-settings "i-$key" "$name" "$ram" "$shareable"
+        desk box-settings "i-$key" "$name" "$ram" "$shareable" "$(desk app-size "$file")"
         ;;
     expand)
         parent=${file%/*}
@@ -56,7 +56,7 @@ run() {
         name=${path##*:}
         mode=app
         case "$(printf '%s' "$name" | tr A-Z a-z)" in *install*|*setup*|*.sea) mode=install;; esac
-        desk-local "$key" "$name" "$path" "$mode"
+        desk-local "$key" "$name" "$path" "$mode" "$(desk app-size "$file")"
         ;;
     esac
 }

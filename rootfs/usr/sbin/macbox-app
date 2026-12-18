@@ -263,7 +263,12 @@ if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
     export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_TITLE="$title" MACBOX_DESKTOP_CLOSE=shutdown
 fi
 if [ -n "$desk" ]; then
-    settings=$(/usr/bin/desk box-resolve "$uid" "p-$app" 0) || die "invalid MacBox settings"
+    size=0:0
+    if grep -qw finder-hfs /proc/cmdline; then
+        # The profile path uses only the validated application name.
+        size=$(su "$caller" -c "/usr/bin/desk app-size $conf") || size=0:0
+    fi
+    settings=$(/usr/bin/desk box-resolve "$uid" "p-$app" 0 "$size") || die "invalid MacBox settings"
     ram=${settings% *}
     export MACBOX_DESKTOP_DEPTH=${settings#* }
     display="--ramsize $ram"

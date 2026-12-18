@@ -17,7 +17,7 @@ if ! mactool ping >/dev/null 2>&1; then
     exec 3<&0
     ram=0
     if [ -f "$HOME/.macbox/$key.ram" ]; then read -r ram < "$HOME/.macbox/$key.ram"; fi
-    doas -n /usr/sbin/macbox-local "$key" "$title" "$mode" "$ram" <&3 &
+    doas -n /usr/sbin/macbox-local "$key" "$title" "$mode" "$ram" "${5:-0:0}" <&3 &
     pid=$!
     i=0
     until mactool ping >/dev/null 2>&1; do

@@ -25,7 +25,7 @@ Switching (part "switch"):
      macbox's copy (macpaste --mac) has it; text copied in SimpleText reaches
      the console Mac after Command-Tab (macpaste --mac on the console Mac)
 """
-import argparse, os, re, sys, time
+import argparse, os, re, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from deskqemu import Desk, dark, white, leftmost_dark, finder_in
 
@@ -36,13 +36,22 @@ ap.add_argument("--import", dest="downloads", action="append", default=[], metav
 ap.add_argument("--cdrom", metavar="IMAGE")
 ap.add_argument("--out", default="out/across-test")
 ap.add_argument("--disk", default="out/across-console.dsk")
-ap.add_argument("--base", default="out/appbase.dsk")
+ap.add_argument("--base", help="prepared app disk (Finder needs a mkfinderbase image)")
 ap.add_argument("--parts", default="switch,open")
 a = ap.parse_args()
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 parts = a.parts.split(",")
 if not set(parts) <= {"open", "switch"}:
     ap.error("parts must be open, switch or both")
+if not a.base and a.finder:
+    # The ordinary test base has only SimpleText in its System Folder.
+    os.makedirs(a.out, exist_ok=True)
+    finder_base = tempfile.TemporaryDirectory(dir=a.out)
+    a.base = os.path.join(finder_base.name, "apps.dsk")
+    subprocess.run(["tools/appmacs/mkfinderbase.sh", "images/system753.dsk", a.base,
+                    "800x600" if a.interactive else "1152x870"], check=True)
+if not a.base:
+    a.base = "out/appbase.dsk"
 d = Desk(a.out, [a.disk, a.base], geometry="800x600x24" if a.interactive and a.finder else "1152x870x8",
          append="desktop macbox rootshell" + ("" if a.interactive else " showmac"),
          interactive=a.interactive, hfs=a.disk if a.finder else None, downloads=a.downloads, cdrom=a.cdrom)

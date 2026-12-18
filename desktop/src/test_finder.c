@@ -96,6 +96,47 @@ static void test_icon(const char *dir)
 	}
 }
 
+/* Each SIZE record is a length, flags, preferred bytes and minimum bytes.
+ * Override records deliberately disagree in the field Finder ignores. */
+static void test_partition(const char *dir)
+{
+	char path[FIND_PATH];
+	struct stat st;
+	assert(!find_join(path, dir, "App") && !stat(path, &st));
+	Byte b[132] = {0}, *map = b + 58;
+	b[3] = 16;
+	b[7] = 58;
+	b[11] = 42;
+	b[15] = 74;
+	map[25] = 28;
+	memcpy(map + 30, "SIZE", 4);
+	map[37] = 10;
+	map[38] = map[39] = 255;
+	map[57] = 14;
+	map[63] = 1;
+	map[69] = 28;
+	b[19] = b[33] = b[47] = 10;
+	b[23] = 0x80; /* 8 MiB */
+	b[27] = 0x40;
+	b[37] = 0x60; /* 6 MiB */
+	b[41] = 0x10;
+	b[51] = 0x20;
+	b[55] = 0x50; /* 5 MiB */
+	for (int k = 0; k < 5; k++) {
+		map[35] = k ? 2 : 0;
+		if (k == 2) b[33] = 9; /* incomplete preferred override */
+		if (k == 3) b[55] = 0x90; /* minimum exceeds preferred */
+		if (k == 4) map[37] = 255; /* malformed resource map */
+		FILE *f = fopen(".rsrc/App", "wb");
+		assert(f && fwrite(b, 1, sizeof b, f) == sizeof b && !fclose(f));
+		MacInfo m = {0};
+		mac_info(path, &st, &m);
+		assert(m.preferred == (k >= 3 ? 0 : k == 1 ? 6 : 8) * 1048576u);
+		assert(m.minimum == (k >= 3 ? 0 : k == 0 ? 4 : 5) * 1048576u);
+		free(m.icon);
+	}
+}
+
 int main(void)
 {
 	char tmp[] = "/tmp/deskfinder.XXXXXX";
@@ -106,6 +147,7 @@ int main(void)
 	assert(!find_join(bin, tmp, "Trash") && !find_join(entry, bin, "Read Me"));
 	assert(!mkdir(".rsrc", 0700) && !mkdir(".finf", 0700));
 	test_icon(tmp);
+	test_partition(tmp);
 	put(src, 1);
 	put(".rsrc/Read Me", 2);
 	put(".finf/Read Me", 3);
@@ -125,7 +167,7 @@ int main(void)
 	assert(!find_join(dst, tmp, "second") && !find_transfer(src, dst, 1));
 	assert(!find_trash(dst, bin) && !find_empty(bin) && get("Read Me") == 1);
 	assert(!chdir("/") && !find_empty(tmp) && !rmdir(tmp));
-	puts("test_finder: icons, malformed resources, forks, collisions, copy, Trash, restore and symlink "
+	puts("test_finder: icons, SIZE, malformed resources, forks, collisions, copy, Trash, restore and symlink "
 	     "safety passed");
 	return 0;
 }

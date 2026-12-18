@@ -29,7 +29,7 @@ if grep -qw finder-hfs /proc/cmdline && [ "$(cat /sys/block/sdc/ro 2>/dev/null)"
         chmod 0400 /dev/sdc
         if [ -d "$vol/Applications/Adobe Photoshop 3.0" ]; then
             sed -e 's/^startupapp .*/startupapp Photoshop/' -e 's/^ramsize .*/ramsize 48/' \
-                -e 's#^disk .*#disk /dev/sdb#' -e '/^#/d' /etc/macbox/apps/SimpleText > /etc/macbox/apps/Photoshop
+                -e 's#^disk .*#disk /dev/sdb#' -e 's/^#@creator .*/#@creator 8BIM/' -e '/^#@creator/b' -e '/^#/d' /etc/macbox/apps/SimpleText > /etc/macbox/apps/Photoshop
         fi
     else
         rmdir "$vol"

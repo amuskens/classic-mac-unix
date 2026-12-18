@@ -1,4 +1,4 @@
-/* Classic Resource Manager files. Decode only display data. Never load
+/* Classic Resource Manager files. Decode only metadata and display data. Never load
  * 68k code, including custom resource decompressors, into Finder. */
 #define _GNU_SOURCE
 #include "finder.h"
@@ -168,12 +168,35 @@ static struct MacIcon *family(Resources *r, int id)
 	}
 	return ic;
 }
+/* System 7.1+: Finder writes separate overrides for the preferred (0)
+ * and minimum (1) partition. The original pair lives in SIZE -1.
+ * Each record starts with two flag bytes, followed by two byte counts. */
+static void partition(Resources *r, MacInfo *m)
+{
+	Byte b[10];
+	uint32_t preferred = 0, minimum = 0;
+	if (fetch(r, "SIZE", -1, b, sizeof b) == sizeof b) {
+		preferred = be32(b + 2);
+		minimum = be32(b + 6);
+	}
+	if (fetch(r, "SIZE", 0, b, sizeof b) == sizeof b && be32(b + 2))
+		preferred = be32(b + 2);
+	if (fetch(r, "SIZE", 1, b, sizeof b) == sizeof b && be32(b + 6))
+		minimum = be32(b + 6);
+	if (!preferred || !minimum || preferred < minimum || preferred > INT32_MAX)
+		return;
+	m->preferred = preferred;
+	m->minimum = minimum;
+}
+
 static void unpack(Resources *r, MacInfo *m, int custom, int owner)
 {
 	int count = load_map(r);
 	if (count) {
 		if (!owner) {
 			m->resources = count;
+			if (!memcmp(m->type, "APPL", 4))
+				partition(r, m);
 			Byte vers[512];
 			int n = fetch(r, "vers", 1, vers, sizeof vers);
 			if (n > 6 && vers[6] <= n - 7 && vers[6] < sizeof m->version)
@@ -255,7 +278,7 @@ void mac_info(const char *path, const struct stat *st, MacInfo *m)
 		r.fd = side(path, ".rsrc");
 		if (r.fd >= 0) {
 			struct stat rs;
-			if (!fstat(r.fd, &rs))
+			if (!fstat(r.fd, &rs) && rs.st_size <= INT32_MAX)
 				r.size = rs.st_size;
 		}
 	}
@@ -277,4 +300,38 @@ void mac_info(const char *path, const struct stat *st, MacInfo *m)
 			unpack(&other, m, 0, 1);
 		}
 	}
+}
+
+/* Run as the session user. Only a pair of integer MiB counts crosses
+ * into the privileged launchers. Never follow a user path as root. */
+int mac_app_size(const char *path)
+{
+	if (!getuid())
+		return 1;
+	struct stat st;
+	MacInfo m = {0};
+	if (!strncmp(path, "/etc/macbox/apps/", 17)) {
+		/* The Finder demo exposes an immutable copy of the source volume.
+		 * Match by creator because startup applications may be renamed. */
+		char line[128], creator[5] = {0};
+		FILE *fp = fopen(path, "r");
+		if (fp) {
+			while (fgets(line, sizeof line, fp))
+				if (sscanf(line, "#@creator %4s", creator) == 1) break;
+			fclose(fp);
+		}
+		if (strlen(creator) == 4 && !stat(MAC_VOLUME, &st) && !mac_index("/dev/sdc", st.st_dev)) {
+			const MacFork *app = mac_application(creator);
+			if (app) {
+				Resources r = {.fork = app, .size = app->size};
+				if (load_map(&r)) partition(&r, &m);
+				free(r.map);
+			}
+		}
+	} else if (!lstat(path, &st) && S_ISREG(st.st_mode)) {
+		mac_info(path, &st, &m);
+		free(m.icon);
+	}
+	printf("%u:%u\n", (m.preferred + 1048575u) >> 20, (m.minimum + 1048575u) >> 20);
+	return 0;
 }

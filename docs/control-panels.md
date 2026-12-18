@@ -29,12 +29,29 @@ Direct `macbox-app` invocations always request a private launch.
 
 ## Automatic memory
 
-Linux-visible RAM is rounded down to whole MiB. Up to 24 MiB, the desktop
+MacBox Settings shows the next launch size. Per-app settings take
+precedence over system defaults. With both on automatic, Finder reads the
+application's classic `SIZE` resource as the desktop user. It uses the
+original preferred and minimum byte counts from ID −1 and applies Finder's
+overrides from IDs 0 and 1 respectively. Each is rounded up to whole MiB.
+Unix applications use the adjacent `.rsrc` fork. Profiles with a
+`#@creator` tag use the corresponding application on the read-only HFS
+source volume in the Finder demo. A shared Mac already has its RAM assigned.
+
+Automatic sizing adds 4 MiB for System 7 and extensions, or 1 MiB for an
+experimental minimal system. These are estimates. Photoshop 3.0.4 on the
+test disk requests 6,000 KiB with a 5 MiB minimum, so the default private
+MacBox gets 10 MiB. The automatic budget per guest is half of Linux-visible
+physical memory, up to 128 MiB. If necessary the app partition can shrink
+to its minimum. If even that will not fit, the launcher reports the minimum
+needed. Other running guests and Linux also need memory.
+
+When resources are absent or unusable, including shortcuts to apps inside
+private installer disks, automatic sizing uses the profile or 48 MiB for
+imports, capped at 4 MiB through 24 MiB of physical RAM, 6 through 40,
+8 through 64 and 16 through 128. On machines with up to 24 MiB, the desktop
 defers console startup unless booted with `showmac`, gives the console
-4 MB and defaults to 8-bit color. Automatic application RAM caps are 4 MB
-through 24 MiB, 6 through 40, 8 through 64 and 16 through 128. Larger
-machines use profile RAM or 48 MB for imports. Explicit settings override
-automatic sizing. Leave room for Linux, video buffers and the app.
+4 MiB and defaults to 8-bit color.
 
 ## Component sets
 

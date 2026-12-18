@@ -149,10 +149,35 @@ int box_set_depth(int depth)
 	o.depth = depth;
 	return save("defaults", o);
 }
-static Options resolve(Options o, Options defaults, int base)
+/* SIZE describes the application's partition only. Budget separately for
+ * the System heap, Toolbox and extensions. An explicit RAM choice wins. */
+typedef struct { int preferred, minimum; } Partition;
+
+static Partition parse_size(const char *text)
 {
-	if (!o.ram)
-		o.ram = defaults.ram ? defaults.ram : automatic(host_mb(), base);
+	Partition p = {0};
+	char extra;
+	if (text && strlen(text) <= 9 && sscanf(text, "%4d:%4d%c", &p.preferred, &p.minimum, &extra) == 2 &&
+	    p.minimum > 0 && p.preferred >= p.minimum && p.preferred <= 2048)
+		return p;
+	return (Partition){0};
+}
+
+static Options resolve(Options o, Options defaults, int base, int floor, Partition p)
+{
+	if (!o.ram) o.ram = defaults.ram;
+	if (!o.ram) {
+		int host = host_mb();
+		o.ram = automatic(host, base);
+		if (p.minimum > 0 && p.preferred >= p.minimum) {
+			int system = floor == 2 ? 1 : 4;
+			int limit = host > 256 ? 128 : host / 2;
+			int target = p.preferred + system;
+			if (target < floor) target = floor;
+			if (target > limit) target = limit;
+			o.ram = target >= floor && target >= p.minimum + system ? target : 0;
+		}
+	}
 	if (!o.depth)
 		o.depth = defaults.depth ? defaults.depth : current_depth();
 	return o;
@@ -167,7 +192,7 @@ int box_shared(unsigned uid, const char *key)
 }
 int box_resolve(int argc, char **argv)
 {
-	if (argc != 4 || getuid() || !valid_key(argv[2]))
+	if ((argc != 4 && argc != 5) || getuid() || !valid_key(argv[2]))
 		return 1;
 	char file[48];
 	snprintf(file, sizeof file, "%u-%s", (unsigned)strtoul(argv[1], NULL, 10), argv[2]);
@@ -176,14 +201,20 @@ int box_resolve(int argc, char **argv)
 	Options app = load(file, atoi(argv[3]));
 	if (app.ram < min_mb)
 		app.ram = 0;
-	Options o = resolve(app, load("defaults", 0), mb);
+	Partition p = parse_size(argc == 5 ? argv[4] : NULL);
+	Options o = resolve(app, load("defaults", 0), mb, min_mb, p);
+	if (!o.ram) {
+		fprintf(stderr, "MacBox needs at least %d MB including System 7. Check MacBox Settings.\n",
+			p.minimum + (min_mb == 2 ? 1 : 4));
+		return 1;
+	}
 	printf("%d %d\n", o.ram, o.depth);
 	return 0;
 }
 int box_request(int argc, char **argv)
 {
 	int route = !strcmp(argv[0], "box-route");
-	if (argc != (route ? 2 : 5) || !valid_key(argv[1]))
+	if ((route ? argc != 2 : argc != 5 && argc != 6) || !valid_key(argv[1]))
 		return 1;
 	DeskConn c;
 	if (desk_connect(&c, "MacBox Settings"))
@@ -192,6 +223,9 @@ int box_request(int argc, char **argv)
 	strcpy(req.key, argv[1]);
 	if (!route) {
 		snprintf(req.name, sizeof req.name, "%s", argv[2]);
+		Partition p = parse_size(argc == 6 ? argv[5] : NULL);
+		req.preferred_mb = p.preferred;
+		req.minimum_mb = p.minimum;
 		req.legacy_ram = atoi(argv[3]);
 		req.shareable = !strcmp(argv[4], "yes");
 	}
@@ -210,6 +244,7 @@ enum { W = 394, H = 262 };
 static Win *panel;
 static int auto_depth;
 static Options edit;
+static Partition partition;
 static int personal, editable, can_share, typing, base, minimum;
 static char file[48], label[DESK_TITLE_LEN], digits[4];
 static const char *error;
@@ -265,20 +300,25 @@ static void draw(void)
 		      ink);
 	gfx_hline(&s, 16, W - 16, 128, C_GRAY3);
 	Options d = personal ? load("defaults", 0) : (Options){0};
-	Options eff = resolve(edit, d, base);
+	Options eff = resolve(edit, d, base, minimum, partition);
 	if (!personal && !edit.depth)
 		eff.depth = auto_depth;
 	if (edit.shared) {
 		gfx_text(&s, 16, 150, "Shares the main Mac's RAM, screen and files.", C_BLACK, 1);
 		gfx_text(&s, 16, 170, "Apps in this Mac can affect each other.", C_BLACK, 0);
 	} else {
-		if (!personal && !edit.ram && host_mb() > 128)
-			snprintf(line, sizeof line, "Profile RAM or 48 MB for imports, %d-bit color",
+		if (!eff.ram)
+			snprintf(line, sizeof line, "Minimum exceeds automatic memory budget.");
+		else if (!personal && !edit.ram)
+			snprintf(line, sizeof line, "Automatic by application, %d-bit color",
 				 eff.depth);
 		else
 			snprintf(line, sizeof line, "Next launch   %d MB, %d-bit color", eff.ram, eff.depth);
 		gfx_text(&s, 16, 150, line, C_BLACK, 1);
+		snprintf(line, sizeof line, "App partition: %d MB preferred, %d MB minimum",
+			 partition.preferred, partition.minimum);
 		gfx_text(&s, 16, 170,
+			 partition.minimum ? line :
 			 personal && !can_share ? "Installed shortcuts need their private disk."
 			 : minimum == 2		? "Experimental minimum of 2 MB for this system."
 						: "Enter 4 to 128 MB. Quit the app before relaunching.",
@@ -315,6 +355,7 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 		free(buf);
 		return;
 	}
+	partition = req ? (Partition){req->preferred_mb, req->minimum_mb} : (Partition){0};
 	personal = req != NULL;
 	editable = personal || admin;
 	typing = 0;

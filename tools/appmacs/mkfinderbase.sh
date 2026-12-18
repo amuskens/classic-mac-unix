@@ -5,6 +5,7 @@ set -euo pipefail
 src=$1
 out=$2
 tmp=$(mktemp -d)
+export RETRO68=${RETRO68:-$HOME/repo/toolchain/Retro68-build/toolchain}
 export HOME=$tmp
 trap 'humount >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
 tools/appmacs/mkappdisk.sh "$src" "$tmp/apps.dsk" ":Apple Extras:SimpleText"

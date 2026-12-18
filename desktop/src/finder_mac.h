@@ -8,7 +8,7 @@
 typedef unsigned char Byte;
 typedef struct {
 	char type[5], creator[5], version[24];
-	uint32_t size;
+	uint32_t size, preferred, minimum;
 	int invisible, resources;
 	/* Pixels use the desktop's standard Mac 8-bit palette. */
 	struct MacIcon {
@@ -28,5 +28,6 @@ const MacFork *mac_fork(ino_t ino);
 const MacFork *mac_application(const char *creator);
 int mac_read(const MacFork *fork, uint32_t offset, void *data, size_t len);
 int mac_export(const struct stat *st, int dir, const char *name);
+int mac_app_size(const char *path);
 void mac_info(const char *path, const struct stat *st, MacInfo *info);
 #endif

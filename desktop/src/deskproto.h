@@ -125,7 +125,7 @@ struct desk_apple_item {
 struct desk_box_settings {
 	struct desk_hdr h;
 	char key[20], name[DESK_TITLE_LEN];
-	uint16_t legacy_ram, shareable;
+	uint16_t legacy_ram, shareable, preferred_mb, minimum_mb;
 };
 
 struct desk_welcome {

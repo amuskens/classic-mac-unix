@@ -28,9 +28,12 @@ def photoshop(number, depth):
     check(f"Photoshop starts at {depth} bits", d.wait_log(log, f"{depth} bpp", 30, 1))
     d.screen(f"loading-{depth}")
     check("Snapshot restored", d.wait_log(log, 'restore: first idle point .*"Photoshop"', 90))
-    check("Separate snapshot cache", f"Photoshop-desk-{depth}-ram48/" in d.sh(f"grep 'from the snapshot' {log}"))
+    check("Separate snapshot cache", f"Photoshop-desk-{depth}-ram10/" in d.sh(f"grep 'from the snapshot' {log}"))
     time.sleep(2)
-    width, _, pixels = d.screen(f"ready-{depth}")
+    d.screen(f"ready-{depth}")
+    d.key("meta_l-alt-d")
+    width, _, pixels = d.screen(f"picker-{depth}")
+    d.key("meta_l-alt-d")
     # The 800x600 Photoshop layout places the color picker along the bottom.
     ramp = pixels[3*(width*587 + 216):3*(width*587 + 410)]
     check("Color spectrum visible", len(set(zip(ramp[::3], ramp[1::3], ramp[2::3]))) > 50)

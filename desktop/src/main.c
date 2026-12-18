@@ -8,6 +8,7 @@
  *   deskbench  polling benchmark (also: desk bench MODE SECONDS)
  */
 #include "boxsettings.h"
+#include "finder_mac.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -27,6 +28,7 @@ int main(int argc, char **argv)
 		argc--;
 		argv++;
 	}
+	if (!strcmp(name, "app-size")) return argc == 2 ? mac_app_size(argv[1]) : 1;
 	if (!strcmp(name, "box-settings") || !strcmp(name, "box-route")) return box_request(argc, argv);
 	if (!strcmp(name, "box-resolve")) return box_resolve(argc, argv);
 	if (!strcmp(name, "deskterm") || !strcmp(name, "terminal"))

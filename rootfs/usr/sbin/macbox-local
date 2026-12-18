@@ -25,7 +25,7 @@ export MACBOX_DESKTOP_TITLE="${2:-Installer}"
 mode=${3:-}
 ram=${4:-0}
 case "$ram" in *[!0-9]*|'') fail "bad memory size";; esac
-settings=$(/usr/bin/desk box-resolve "$uid" "i-$key" "$ram") || fail "invalid MacBox settings"
+settings=$(/usr/bin/desk box-resolve "$uid" "i-$key" "$ram" "${5:-0:0}") || fail "invalid MacBox settings"
 ram=${settings% *}
 export MACBOX_DESKTOP_DEPTH=${settings#* }
 # System 7 may lack the CD extension. Present classic HFS volumes and

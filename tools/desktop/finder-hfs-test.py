@@ -84,10 +84,12 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
         check("Resource fork matches hcopy", d.wait_for(lambda: digest in
               d.sh("sha256sum /home/mac/Mac/.rsrc/Adobe*"), 30, 2))
         check("Type and creator", "APPL8BIM" in d.sh("head -c 8 /home/mac/Mac/.finf/Adobe*; echo"))
+        check("Shared SIZE partition", d.sh("su mac -c 'desk app-size /home/mac/Mac/Adobe*'").strip() == "6:5")
         d.screen("shared")
         d.click(215, 260, True)
         check("Photoshop started from shared item", d.wait_log(
             "/var/log/macbox-box*.log", 'Launch event sent to Finder', 120))
+        check("Shared MacBox memory", d.wait_log("/var/log/macbox-box*.log", 'RAM 10 MB', 10))
         # Only the application was copied. Choose None in Photoshop's
         # first-run "Please locate the plug-ins folder" dialog.
         check("Plug-ins prompt", d.wait_log("/run/desk/desk.log",
