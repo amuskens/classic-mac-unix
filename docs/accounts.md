@@ -112,15 +112,15 @@ chooses one with `passwd`, which does not ask for an old password while
 there is none. Until then **doas refuses** with a message:
 
 ```
-mac@aux68:~$ doas id
+mac@copland:~$ doas id
 doas: mac has no password yet. Choose one with passwd, then try again.
-mac@aux68:~$ passwd
+mac@copland:~$ passwd
 Changing password for mac
 New password:
 Retype password:
 passwd: password for mac changed by mac
-mac@aux68:~$ doas id
-doas (mac@aux68) password:
+mac@copland:~$ doas id
+doas (mac@copland) password:
 uid=0(root) gid=0(root) groups=0(root)
 ```
 

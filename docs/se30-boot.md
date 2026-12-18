@@ -51,6 +51,30 @@ The Return presses answer Penguin's "System in 24-bit addressing mode"
 warning (and, on 7.5, the "not shut down properly" notice). The serial
 console is in `OUTDIR/serial-a.log`; screenshots `OUTDIR/shot-*.png`.
 
+### Interactive Linux desktop
+
+Build the patched snowdrive as above. Use Python 3 with Tk and a System 7.0.1
+boot disk. The viewer runs writable temporary copies of both images.
+Closing the window discards the session.
+
+```sh
+DESK_DOUBLE_CLICK_MS=2500 scripts/snow/make-rootfs-disk.sh images/se30/desktop.img 96
+NO_RAMDISK=1 CMDLINE="console=ttyS0,38400 logo.nologo vt.global_cursor_default=0 root=/dev/sdb rootfstype=ext2 rootwait init=/init desktop" \
+  scripts/snow/make-boot-disk.sh images/se30/desktop.hda
+python3 scripts/snow/live.py --disk images/se30/desktop.hda --root images/se30/desktop.img
+```
+
+The patched Snow CPU reads only the bytes covered by a BFEXTU field.
+This matters when Linux takes an interrupt with its vector in the last
+word of RAM. A four-byte read there could fault at 0x00800000.
+
+The viewer uses hardware ADB motion and reads changed monochrome frames
+from snowdrive. Press F6 to realign the pointer if you moved it during boot.
+The guest runs uncapped. Adjust the double-click interval in guest milliseconds
+for host speed when building the root image. The example allows roughly half
+a second on a host running at five times real time. Without the override
+Finder uses 500 ms and window shading uses 450 ms.
+
 ## Result: shell on an 8 MB SE/30
 
 With the patched snowdrive and the root filesystem on a second SCSI disk,
@@ -61,7 +85,7 @@ Linux 6.18.68 boots to a BusyBox shell on an emulated **8 MB SE/30**
 ```
 [   17.290000] VFS: Mounted root (ext2 filesystem) readonly on device 8:16.
 [   17.420000] Run /init as init process
-  Apple-Linux (working name) - booted on m68k, kernel 6.18.68
+  Copland OS - booted on m68k, kernel 6.18.68
   Model:          Macintosh SE/30
   System Memory:  8192K
   RAM: 4632 KB total, 356 KB free
@@ -85,7 +109,7 @@ Emulated time: Mac OS + Penguin ~45 s, kernel to `/init` 17 s.
    warns about 24-bit mode (Return), reads its prefs ("Using 'OpenRetroSCSI
    7.0.1:System Folder 7.0.1:Preferences:Penguin Prefs' settings"), prints
    the memory map (`0x00000000 -> 0x00000000 : 0x00800000`) and boots.
-2. head.S prints `ABCFGHIJK` (MMU on, caches on), then the kernel:
+2. head.S prints `ABCFGHIJK` on serial (MMU on, caches on), then the kernel:
    `Detected Macintosh model: 9` / `Apple Macintosh SE/30`, memory node
    0-8 MB, VIA1 clocksource, `Calibrating delay loop... 3.07 BogoMIPS`.
 3. Drivers that work on the SE/30 without any config change:

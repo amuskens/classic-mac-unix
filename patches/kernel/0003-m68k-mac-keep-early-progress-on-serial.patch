@@ -1,0 +1,15 @@
+Subject: [PATCH] m68k: keep Mac assembly boot progress on serial
+
+The head.S progress letters go directly to video RAM before console=
+can take effect. Keep the SCC diagnostics without writing to the screen.
+Regular console selection still works once the kernel starts.
+
+--- a/arch/m68k/kernel/head.S
++++ b/arch/m68k/kernel/head.S
+@@ -271,6 +271,3 @@
+ #ifdef CONFIG_EARLY_PRINTK
+ #  define SERIAL_DEBUG
+-#  if defined(CONFIG_MAC) && defined(CONFIG_FONT_SUPPORT)
+-#    define CONSOLE_DEBUG
+-#  endif
+ #endif

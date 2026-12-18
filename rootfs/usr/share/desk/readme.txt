@@ -1,4 +1,4 @@
-Welcome to the apple-linux desktop.
+Welcome to the Copland OS desktop.
 
 This is a first prototype of a small, System 7-inspired desktop that Linux draws itself, on the frame buffer. Each program is a separate Linux process that draws into its own shared-memory window; a crashing program cannot take the desktop down.
 

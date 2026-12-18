@@ -46,7 +46,7 @@ resource 'MENU' (129, preload) {
 resource 'vers' (1) {
     0x01, 0x00, release, 0x00, verUS,
     "1.0",
-    "1.0, apple-linux"
+    "1.0, Copland OS"
 };
 
 resource 'BNDL' (128) {

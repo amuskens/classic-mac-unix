@@ -49,12 +49,16 @@ class Desk:
             image = os.path.abspath(cdrom).replace(",", ",,")
             drives += ["-drive", f"file={image},format=raw,if=none,id=disc,media=cdrom,readonly=on",
                        "-device", "scsi-cd,drive=disc,scsi-id=4"]
+        # Keep kernel and init output on serial until the desktop owns tty1.
+        consoles = "console=tty0 console=ttyS0 "
+        if "desktop" in append.split() and "nosplash" not in append.split():
+            consoles = "console=ttyS0 logo.nologo vt.global_cursor_default=0 "
         self.qemu = subprocess.Popen(
             ["qemu-system-m68k", "-M", "q800", "-m", str(ram), "-kernel", kernel, *(["-initrd", initrd] if initrd else []),
-             "-append", "console=tty0 console=ttyS0 " + append, "-g", geometry,
+             "-append", consoles + append, "-g", geometry,
              "-chardev", f"socket,id=s0,path={self.ser_path},server=on,wait=off,logfile={self.out}/serial.log",
              "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", "user,model=dp83932"] + drives +
-            (["-name", f"Classic Mac Unix - Linux Finder ({geometry})" if hfs else "Classic Mac Unix - Integrated desktop"] if interactive else ["-display", "none"]),
+            (["-name", f"Copland OS - Linux Finder ({geometry})" if hfs else "Copland OS - Integrated desktop"] if interactive else ["-display", "none"]),
             stdin=subprocess.DEVNULL, stdout=open(f"{self.out}/qemu.out", "wb"), stderr=subprocess.STDOUT)
         self.ser = None
         self.ptr = [0, 0]

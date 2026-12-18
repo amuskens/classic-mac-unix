@@ -244,7 +244,7 @@ def want(name):
 
 # ------------------------------------------------------------------ boot
 # Since the accounts work the serial console logs in as the user "mac"
-# ("mac@aux68:~$ "); with "rootshell" in --append it is a root shell ("# ").
+# ("mac@copland:~$ "); with "rootshell" in --append it is a root shell ("# ").
 # The tools run as whoever that shell is; the default run is the user's.
 if not read_until(rb"(\$|#) ", a.boot_timeout):
     raise SystemExit("no shell prompt")

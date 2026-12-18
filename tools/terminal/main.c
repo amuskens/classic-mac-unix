@@ -1,6 +1,6 @@
 /*
  * Linux Terminal - a VT100 terminal window onto the Linux system that
- * macbox (apple-linux) runs on. Retro68, 68k, classic Toolbox.
+ * macbox (Copland OS) runs on. Retro68, 68k, classic Toolbox.
  *
  * Each window is one Linux shell on a pseudo-terminal, reached through
  * macbox's .LinuxPTY driver (pty.c, macbox/basilisk/pty_macbox.cpp). The
@@ -948,7 +948,7 @@ int main(void)
     err = Pty_Init();
     if (err != noErr) {
         char msg[220];
-        sprintf(msg, "Linux Terminal only works on apple-linux, where Mac OS runs inside macbox. "
+        sprintf(msg, "Linux Terminal only works on Copland OS, where Mac OS runs inside macbox. "
                      "The .LinuxPTY driver was not found on this Mac (error %d).", err);
         Message(msg);
         return 0;

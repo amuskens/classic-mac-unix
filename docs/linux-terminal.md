@@ -37,7 +37,7 @@ that runs inside macbox. Each of its windows is an interactive Linux shell
   process started from it (background jobs too; `nohup` still protects a
   job). Quit (Command-Q, or Special > Shut Down) closes every shell.
 * On a real Mac, or in an emulator without macbox, the application shows
-  an alert ("Linux Terminal only works on apple-linux…") and quits.
+  an alert ("Linux Terminal only works on Copland OS…") and quits.
 
 **Security:** the shells run as the Mac's user (docs/accounts.md), never
 root, with `HOME` = the Mac's share (`~/Mac`). In a sandboxed Mac (the
@@ -86,7 +86,7 @@ Needs hfsutils (`brew install hfsutils`), qemu-img, qemu-io and python3.
 The Linux side needs nothing extra: the driver is part of `/usr/bin/macbox`
 and `/init` mounts devpts on `/dev/pts`.
 
-On a real 68k Mac with apple-linux the same MacBinary file can be copied to
+On a real 68k Mac with Copland OS the same MacBinary file can be copied to
 the Mac with any tool that keeps resource forks.
 
 ## Design

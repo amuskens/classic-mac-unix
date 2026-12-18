@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot apple-linux on QEMU's Quadra 800 straight into the Mac OS desktop
+# Boot Copland OS on QEMU's Quadra 800 straight into the Mac OS desktop
 # (macbox running System 7.5.3 from images/system753.dsk on /dev/sda).
 #
 #   scripts/run-desktop.sh               # window; Linux shell on serial (View > serial0)
@@ -34,5 +34,5 @@ exec qemu-system-m68k -M q800 -m "$RAM" -g 800x600x8 \
     -drive file="$OVL",format=qcow2,if=none,id=macdisk \
     -device scsi-hd,drive=macdisk,scsi-id=0 \
     -nic user,model=dp83932 \
-    -name "apple-linux: Mac OS desktop" \
+    -name "Copland OS: Mac OS desktop" \
     "${DISPLAY_ARGS[@]}" "$@"

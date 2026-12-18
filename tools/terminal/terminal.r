@@ -107,7 +107,7 @@ resource 'DITL' (129, purgeable) {
         { 148, 280, 168, 348 }, Button { enabled, "OK" };
         { 10, 60, 30, 348 }, StaticText { disabled, "Linux Terminal 1.0" };
         { 34, 60, 108, 348 }, StaticText { disabled, "^0" };
-        { 112, 60, 142, 348 }, StaticText { disabled, "Part of apple-linux. VT100 emulation; Monaco 9." };
+        { 112, 60, 142, 348 }, StaticText { disabled, "Part of Copland OS. VT100 emulation; Monaco 9." };
         { 10, 14, 42, 46 }, Icon { disabled, 128 };
     }
 };
@@ -115,7 +115,7 @@ resource 'DITL' (129, purgeable) {
 resource 'vers' (1) {
     0x01, 0x00, release, 0x00, verUS,
     "1.0",
-    "1.0, apple-linux"
+    "1.0, Copland OS"
 };
 
 resource 'BNDL' (128) {

@@ -1256,7 +1256,7 @@ static void About(void)
 	static const char msg[] = "Linux Toolbox 1.0";
 	static const char info[] = "Shows alerts, prompts and file dialogs for Linux programs "
 		"(macalert, macask, macdialog, macfile) and shares the clipboard with Linux "
-		"(maccopy, macpaste). Part of apple-linux; see docs/remote-toolbox.md.";
+		"(maccopy, macpaste). Part of Copland OS; see docs/remote-toolbox.md.";
 	static const char ok[] = "OK";
 	memset(&gR, 0, sizeof gR);
 	gR.text.p = (const unsigned char *)msg; gR.text.n = sizeof msg - 1;
@@ -1368,7 +1368,7 @@ int main(void)
 	err = DrvOpen();
 	if (err != noErr) {
 		/* not under macbox: say so once, then quit */
-		static const char m[] = "Linux Toolbox only works on apple-linux, where Mac OS runs inside macbox.";
+		static const char m[] = "Linux Toolbox only works on Copland OS, where Mac OS runs inside macbox.";
 		static const char ok[] = "OK";
 		memset(&gR, 0, sizeof gR);
 		gR.text.p = (const unsigned char *)m; gR.text.n = sizeof m - 1;

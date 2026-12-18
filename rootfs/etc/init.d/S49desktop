@@ -49,7 +49,9 @@ chmod 0755 /run/desk
     if grep -qw macbox /proc/cmdline && ! grep -qw showmac /proc/cmdline; then
         export DESK_HIDE_BOOT_MAC=1
     fi
-    HOME=/root /usr/bin/desk -v -u "$user" -s /etc/desk/session > /run/desk/desk.log 2>&1 < /dev/null
+    splash=-b
+    grep -qw nosplash /proc/cmdline && splash=
+    HOME=/root /usr/bin/desk $splash -v -u "$user" -s /etc/desk/session > /run/desk/desk.log 2>&1 < /dev/null
     rc=$?
     /usr/bin/desk -R          # console back to text mode, whatever happened
     echo "desk exited with status $rc (log: /run/desk/desk.log)" > /dev/console

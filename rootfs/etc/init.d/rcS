@@ -1,7 +1,16 @@
 #!/bin/sh
-hostname aux68
+# Paint before starting services. Keep recovery and text logins visible.
+unset DESK_SPLASH_PAINTED
+case " $(cat /proc/cmdline) " in
+    *" nosplash "*) ;;
+    *" desktop "*)
+        if [ -s /etc/autologin ] && [ -c /dev/fb0 ] && [ -x /usr/bin/desk ]; then
+            /usr/bin/desk -B && export DESK_SPLASH_PAINTED=1
+        fi;;
+esac
+hostname copland
 echo
-echo "  Apple-Linux (working name) - booted on $(uname -m), kernel $(uname -r)"
+echo "  Copland OS - booted on $(uname -m), kernel $(uname -r)"
 grep -E '^(CPU|MMU|FPU|Model|System Memory)' /proc/hardware 2>/dev/null | sed 's/^/  /'
 echo "  $(free -k | awk '/Mem:/ {printf "RAM: %d KB total, %d KB free", $2, $4}')"
 echo
@@ -31,6 +40,7 @@ if [ -f /etc/boot-cmdline ]; then
     want=$(tr -s ' \t\n' '   ' < /etc/boot-cmdline | sed 's/^ //; s/ $//')
     have=$(tr -s ' \t\n' '   ' < /proc/cmdline | sed 's/^ //; s/ $//')
     if [ "$want" != "$have" ]; then
+        [ -z "$DESK_SPLASH_PAINTED" ] || /usr/bin/desk -R
         : > /run/cmdline-untrusted
         for t in /dev/console /dev/tty1; do
             {
@@ -64,4 +74,7 @@ if ifconfig eth0 >/dev/null 2>&1 && ! grep -qw nodhcp /proc/cmdline; then
 fi
 echo "  rcS: starting services"
 for s in /etc/init.d/S*; do [ -x "$s" ] && "$s"; done
+if [ -n "$DESK_SPLASH_PAINTED" ] && [ ! -S /run/desk/socket ]; then
+    /usr/bin/desk -R
+fi
 echo "  rcS: done"
