@@ -384,7 +384,10 @@ const char *snap_validate(const snap_header &h, const uint8_t *state, const std:
 	find(state, c, "DSKB", r);
 	n = r.u32();
 	if (r.bad || n > 64) return "DSKB: count";
-	for (uint32_t i = 0; i < n; i++) { r.u8(); r.str(); r.skip(sizeof(base_ident)); }
+	for (uint32_t i = 0; i < n; i++) {
+		if (r.u8() > 2) return "DSKB: kind";	// 0 no overlay, 1 overlay, 2 overlay with a layer
+		r.str(); r.skip(sizeof(base_ident));
+	}
 	if (!r.done()) return "DSKB: size";
 
 	find(state, c, "FLPB", r);

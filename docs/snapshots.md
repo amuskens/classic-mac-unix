@@ -198,6 +198,14 @@ data   data area: disk byte N is at data + N (sparse file: only written
   snapshot: it writes the base directly until the snapshot, then switches
   to its own delta (`FILE.origin.delta`) so the base stays frozen.
 
+Layer (app Macs, [app-macs.md](app-macs.md)): `--snapshot-save` with
+`--overlay` cold-boots on a delta instead of writing the base. At the
+snapshot each disk's delta is written to `FILE.layer` (`FILE.layer.N` for
+disk N), a read-only file in the same format, and the origin goes on on its
+delta. Clones read their own delta, then the layer, then the base; DSKB
+records which disks need a layer, and a clone refuses a missing layer or
+one of another snapshot or base.
+
 The same layer gives persistent copy-on-write disks without snapshots:
 `--overlay DELTA` on a cold boot keeps the base untouched and reuses DELTA
 across runs (its header must match the base).
@@ -269,7 +277,8 @@ macbox [--config PREFS] [prefs options]
   --snapshot-dir DIR        the snapshot directory (default: the directory of
                             --snapshot-save, else of --snapshot-ctl)
   --snapshot-save FILE      take a snapshot to FILE in the snapshot directory (see --snapshot-when)
-  --snapshot-when WHEN      finder:SECS (default finder:5), idle:SECS, or ctl (FIFO only)
+  --snapshot-when WHEN      finder:SECS (default finder:5), app:SECS (the startupapp
+                            is front and idle), idle:SECS, or ctl (FIFO only)
   --snapshot-exit           exit after the snapshot (default: keep running on FILE.origin.delta)
   --snapshot-ctl FIFO       control FIFO (created 0600 if missing): "snapshot NAME",
                             "snapshot-exit NAME", "screenshot NAME.ppm", "quit";
