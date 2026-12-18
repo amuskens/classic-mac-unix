@@ -256,6 +256,17 @@ static void publish_shape()
 		}
 		if (!m.count && !last.count) return;
 	}
+	// System 7 swaps out WindowList while servicing background processes.
+	// Keep the previous application regions through a brief empty sample.
+	// A real last-window close must still leave the menu bar available.
+	static uint32 empty_since;
+	if (target[0] && !preview && !m.closing && !m.count && last.count) {
+		uint32 ticks = ReadMacInt32(0x16a);
+		if (!empty_since) empty_since = ticks;
+		if (ticks - empty_since < 12) return;
+	} else {
+		empty_since = 0;
+	}
 	if (memcmp(&m, &last, sizeof m) &&
 	    send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m)
 		last = m;

@@ -26,6 +26,13 @@ mode=${3:-}
 ram=${4:-48}
 case "$ram" in *[!0-9]*|'') fail "bad memory size";; esac
 [ "$ram" -ge 16 ] && [ "$ram" -le 128 ] || fail "expected 16 to 128 MB"
+# System 7 may lack the CD extension. Present classic HFS volumes and
+# Apple partition maps as disks so the built-in driver can mount them.
+hfs_medium() {
+    [ "$(od -An -tx1 -N2 -j1024 "$1" | tr -d ' ')" = 4244 ] ||
+    [ "$(od -An -tx1 -N2 "$1" | tr -d ' ')" = 4552 ] ||
+    [ "$(od -An -tx1 -N2 -j512 "$1" | tr -d ' ')" = 504d ]
+}
 set --
 case "$mode" in
     app) export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE";;
@@ -38,12 +45,15 @@ case "$mode" in
         bytes=$(stat -c %s "$image")
         [ "$bytes" -gt 1024 ] && [ "$bytes" -le 838860800 ] || fail "Image missing or larger than 800 MiB"
         case "$MACBOX_DESKTOP_TITLE" in
-            *.[iI][sS][oO]|*.[tT][oO][aA][sS][tT]) set -- --nocdrom false --cdrom "$image";;
+            *.[iI][sS][oO]|*.[tT][oO][aA][sS][tT])
+                if hfs_medium "$image"; then set -- --disk "*$image"
+                else set -- --nocdrom false --cdrom "$image"; fi;;
             *) set -- --disk "*$image";;
         esac;;
     install) ;;
     cd) [ -b /dev/sr0 ] || fail "No CD drive"
-        set -- --nocdrom false --cdrom /dev/sr0;;
+        if hfs_medium /dev/sr0; then set -- --disk "*/dev/sr0"
+        else set -- --nocdrom false --cdrom /dev/sr0; fi;;
     *) fail "bad launch mode";;
 esac
 cd /
