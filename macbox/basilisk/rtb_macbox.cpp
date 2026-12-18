@@ -641,6 +641,13 @@ static void handle_mac_reply(const uint8 *buf, uint32 len)
 		return;
 	}
 
+	// Finder receives explicit agent launches asynchronously. Keep its
+	// next _Launch local so a shared document cannot loop back to desk.
+	if (r->type == RTB_T_LAUNCH && status == RTB_OK) {
+		extern void OpenDocPass(void);
+		OpenDocPass();
+	}
+
 	if (r->type == RTB_T_OPEN_DOCS) {
 		string app = r->app;
 		for (deque<Request *>::iterator it = requests.begin(); it != requests.end(); ++it)

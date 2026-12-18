@@ -67,7 +67,10 @@ ulimit -s 512
 mem=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)
 ram=$(awk '$1 == "ramsize" { print ($2 > 1000 ? int($2 / 1048576) : $2); exit }' /etc/macbox/prefs)
 ramarg=
-if [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
+if [ "$mem" -le 24 ]; then
+    ramarg="--ramsize 4"
+    echo "macbox: low-memory host, console Mac gets 4 MB"
+elif [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then
     ram=$((mem / 2)); [ "$ram" -lt 4 ] && ram=4
     ramarg="--ramsize $ram"
     echo "macbox: ${mem} MB RAM, Mac gets $ram MB"

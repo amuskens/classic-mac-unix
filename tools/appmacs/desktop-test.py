@@ -333,9 +333,11 @@ try:
     time.sleep(4)
     img = screen("02-first-launch")
     step("one SimpleText window, showing SimpleText (no Finder)", len(W) == 1 and simpletext_in(img, W[0]), str(W))
-    ls = sh(f"ls -ln {TOP}/snap/SimpleText-desk")
+    ram, depth = sh(f"desk box-resolve {uid} p-SimpleText 0").split()
+    desk_variant = f"SimpleText-desk-{depth}-ram{ram}"
+    ls = sh(f"ls -ln {TOP}/snap/{desk_variant}")
     note(ls)
-    step("the window snapshot is mac's, in snap/SimpleText-desk", re.search(rf"-rw------- +1 {uid} .* SimpleText\.msnap\n", ls + "\n")
+    step(f"the window snapshot is mac's, in snap/{desk_variant}", re.search(rf"-rw------- +1 {uid} .* SimpleText\.msnap\n", ls + "\n")
          is not None and "SimpleText.msnap.layer" in ls)
 
     # ------------------------------------------------ 3. Command-Q closes it
@@ -476,9 +478,9 @@ try:
     ok = wait_log(LOG1, "startup application SimpleText running", 600, count=2)
     sh(f"DOAS_USER=mac {APP} --stop SimpleText")
     wait_log(LOG1, "ended after", 60)
-    note(sh(f"cd {TOP}/snap && cp SimpleText/SimpleText.msnap SimpleText-desk/ && "
-            f"cp SimpleText/SimpleText.msnap.layer SimpleText-desk/ && chown mac SimpleText-desk/* && "
-            f"chmod 600 SimpleText-desk/* && ls -ln SimpleText SimpleText-desk"))
+    note(sh(f"cd {TOP}/snap && cp SimpleText/SimpleText.msnap {desk_variant}/ && "
+            f"cp SimpleText/SimpleText.msnap.layer {desk_variant}/ && chown mac {desk_variant}/* && "
+            f"chmod 600 {desk_variant}/* && ls -ln SimpleText {desk_variant}"))
     sh(f"rm -f {LOG1}")
     choose_app(0)
     ok = wait_log(LOG1, "startup application SimpleText running", 600, count=2)

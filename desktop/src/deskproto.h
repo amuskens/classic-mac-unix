@@ -46,6 +46,8 @@ enum {
 	DESK_PANEL_OPEN, /* desktop Finder requests an installed control panel */
 	DESK_DOCK_ITEM, /* Finder pin, empty name starts a new list */
 	DESK_PREVIEW, /* desk_shape: noninteractive startup splash */
+	DESK_BOX_ROUTE,
+	DESK_BOX_SETTINGS, /* request the per-app editor */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -115,6 +117,12 @@ struct desk_apple_item {
 	struct desk_hdr h;
 	char name[DESK_TITLE_LEN]; /* single HFS leaf, MacRoman */
 	uint8_t pixels[256], mask[32];
+};
+
+struct desk_box_settings {
+	struct desk_hdr h;
+	char key[20], name[DESK_TITLE_LEN];
+	uint16_t legacy_ram, shareable;
 };
 
 struct desk_welcome {

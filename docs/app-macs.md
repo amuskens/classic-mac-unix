@@ -121,8 +121,8 @@ idle (desktop database, preferences), so the layer is small.
   owned by them, in root's `/run/desk`), macbox-app exports
   `MACBOX_DESKTOP=/run/desk/socket`, `MACBOX_DESKTOP_TITLE=APP` and
   `MACBOX_DESKTOP_CLOSE=shutdown`. The app Mac boots offscreen.
-  Each desktop depth has its own snapshot (`APP-desk`, `APP-desk-16` or
-  `APP-desk-32`). A cold launch can show the application's splash while
+  Desktop snapshots include depth and RAM (for example
+  `SimpleText-desk-8-ram2-set-minimal`). See [component sets](control-panels.md#component-sets). A cold launch can show the application's splash while
   the desktop animates a progress bar. The clone then shows its windows. Subsequent launches restore directly. The desktop displays
   the application's document windows and dialogs, with its menus in the
   global bar ([desktop.md](desktop.md), section 5). A document's close box

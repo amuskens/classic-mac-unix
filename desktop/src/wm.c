@@ -145,7 +145,7 @@ static Menu alternate[] = {
 	 {"Put Away", F_PUTBACK, 1},
 	 {"Find...", F_FIND, 1},
 	 {"Move to Trash", F_TRASH, 1},
-	 {"Mac Memory...", F_MEMORY, 1},
+	 {"MacBox Settings...", F_MEMORY, 1},
      },
      13},
     {"Edit",
@@ -1368,7 +1368,7 @@ static void apple_menu_fill(void)
 	if (!original.n) original = *m;
 	*m = original;
 	Win *front = wm_front();
-	if (!front || (!(front->flags & DESK_WF_FINDER) && front->kind != WK_TCPIP && front->kind != WK_DISPLAY)) return;
+	if (!front || (!(front->flags & DESK_WF_FINDER) && front->kind != WK_TCPIP && front->kind != WK_DISPLAY && front->kind != WK_BOX)) return;
 	int room = (wm_screen->h - MENUBAR_H - 3) / ITEM_H;
 	if (room > MAX_ITEMS) room = MAX_ITEMS;
 	room -= original.n + 1;
@@ -1430,6 +1430,7 @@ static void show_panels(Rect parent)
 	panels.n = 0;
 	panels.items[panels.n++] = (MenuItem){"Linux TCP/IP", CMD_TCPIP, 1};
 	panels.items[panels.n++] = (MenuItem){"Displays", CMD_DISPLAY, 1};
+	panels.items[panels.n++] = (MenuItem){"MacBox...", CMD_BOX, 1};
 	if (n_panel) panels.items[panels.n++] = (MenuItem){"Mac OS console only", 0, 0};
 	for (int k = 0; k < n_panel && panels.n < max && panels.n < MAX_ITEMS; k++) {
 		const char *name = panel_items[k].name;

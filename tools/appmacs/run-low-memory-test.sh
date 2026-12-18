@@ -1,0 +1,26 @@
+#!/bin/bash
+# Run from the repository root after scripts/build.sh. Use fresh disks in
+# a temporary folder. QEMU writes only to the overlays in the test output.
+set -euo pipefail
+tmp=$(mktemp -d out/low-XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+console=${1:-"$tmp/console.dsk"}
+if [ $# = 0 ]; then scripts/install-mac-apps.sh --copy "$console"; fi
+tools/appmacs/mkappdisk.sh --set minimal images/system753.dsk "$tmp/base.dsk" ":Apple Extras:SimpleText"
+docker run --rm -v "$PWD/out:/out" -w "/$tmp" apple-linux-build sh -ec '
+    mkdir /tmp/root
+    cd /tmp/root
+    gzip -dc /out/initramfs.cpio.gz | cpio -idmu --quiet
+    profile=etc/macbox/apps/SimpleText
+    sed -i "s|^disk .*|disk /dev/sdb|" "$profile"
+    for mode in shared private; do
+        if [ "$mode" = private ]; then
+            echo "#@set minimal" >> "$profile"
+            sed -i "s/^ramsize .*/ramsize 2/" "$profile"
+        fi
+        truncate -s 112M "/tmp/$mode.img"
+        mke2fs -q -t ext2 -b 1024 -d . "/tmp/$mode.img"
+        cp "/tmp/$mode.img" "$OLDPWD/"
+    done'
+python3 tools/appmacs/low-memory-test.py "$console" "$tmp/base.dsk" "$tmp/private.img" --private --out out/low-private
+python3 tools/appmacs/low-memory-test.py "$console" "$tmp/base.dsk" "$tmp/shared.img" --out out/low-shared

@@ -6,11 +6,16 @@ umask 077
 key=$1 title=$2 target=${3:-} mode=${4:-app}
 case "$key" in *[!0-9a-f]*|'') exit 1;; esac
 [ "${#key}" = 16 ] || exit 1
+# Only Unix files are visible to the console. Shortcuts belong to a private disk.
+if [ "$mode" = app ] && [ "${target%%:*}" = Unix ]; then
+    route=$(desk box-route "i-$key")
+    if [ "$route" = main ]; then exec desk-main "$target"; fi
+fi
 export MACBOX_INSTANCE=box$(id -u)-$key
 if ! mactool ping >/dev/null 2>&1; then
     # Preserve the already-open image across the asynchronous launch.
     exec 3<&0
-    ram=48
+    ram=0
     if [ -f "$HOME/.macbox/$key.ram" ]; then read -r ram < "$HOME/.macbox/$key.ram"; fi
     doas -n /usr/sbin/macbox-local "$key" "$title" "$mode" "$ram" <&3 &
     pid=$!

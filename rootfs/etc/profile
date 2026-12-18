@@ -8,5 +8,9 @@ PS1='\u@\h:\w\$ '
 # supervisor that stops, brings you back here; "doas macbox-start" opens it
 # again.
 if [ "$(tty)" = /dev/tty1 ] && [ "$(id -u)" != 0 ] && grep -qw macbox /proc/cmdline; then
-    doas /usr/sbin/macbox-start
+    # Small desktops bring up the console only when requested.
+    if [ ! -S /run/desk/socket ] || grep -qw showmac /proc/cmdline ||
+       awk '/^MemTotal:/ {exit !($2 >= 25600)}' /proc/meminfo; then
+        doas /usr/sbin/macbox-start
+    fi
 fi

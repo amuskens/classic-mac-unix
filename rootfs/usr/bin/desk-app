@@ -24,6 +24,21 @@ app=${1:-}
 # (the names macbox-app accepts; it checks them again)
 case $app in ''|-*|*[!A-Za-z0-9_-]*) echo "desk-app: bad application name '$app'" >&2; exit 1;; esac
 [ ${#app} -le 15 ] || { echo "desk-app: bad application name '$app'" >&2; exit 1; }
+route=$(desk box-route "p-$app") || exit 1
+if [ "$route" = main ]; then
+    if [ -n "$doc" ]; then
+        case "$doc" in "$HOME"/Mac/*) ;; *) exit 1;; esac
+        rel=${doc#"$HOME"/Mac/}
+        case /$rel/ in *:*|*//*|*/./*|*/../*) exit 1;; esac
+        [ -f "$doc" ] && [ ! -L "$doc" ] || exit 1
+        target=$(mactool utf8 "Unix:$(printf '%s' "$rel" | tr / :)") || exit 1
+    else
+        target=$(awk '$1 == "startupapp" {print $2; exit}' "/etc/macbox/apps/$app")
+    fi
+    if out=$(desk-main "$target" 2>&1); then exit 0; fi
+    printf '%s\n' "$out" | desktext -t "$app" -w 420 -h 140 /proc/self/fd/0
+    exit 1
+fi
 set -- "$app" --fg
 if [ -n "$doc" ]; then
     share=$(awk '$1 == "extfs" { print $2; exit }' "/etc/macbox/apps/$app")

@@ -35,7 +35,7 @@
 # starts from the snapshot. Per user, in /var/lib/macbox/apps/USER (root's):
 #   snap/VARIANT/   (user, 0700) APP.msnap and its disk layer APP.msnap.layer.
 #                   VARIANT is APP (no screen), APP-screen (--screen) or
-#                   APP-desk (with -16 or -32 for direct color). Only the
+#                   APP-desk-DEPTH-ramMB. Only the
 #                   launch that takes the snapshot is given this folder;
 #                   clones only read the snapshot (opened before the sandbox)
 #   launch/APP-N/   (user, 0700) launch N's own snapshot folder: its control
@@ -113,8 +113,8 @@ case "$cmd" in
     a=${2:-}
     okname "$a" || die "bad application name '$a'"
     if [ "$cmd" = --forget ]; then
-        for v in "$a" "$a-screen" "$a-desk" "$a-desk-16" "$a-desk-32"; do
-            d=$top/$caller/snap/$v
+        for d in "$top/$caller/snap/$a" "$top/$caller/snap/$a-set-"* "$top/$caller/snap/$a-screen-set-"* "$top/$caller/snap/$a-screen" "$top/$caller/snap/$a-desk" \
+                 "$top/$caller/snap/$a-desk-16" "$top/$caller/snap/$a-desk-32" "$top/$caller/snap/$a-desk-"*"-ram"[0-9]*; do
             [ -d "$d" ] && [ ! -L "$d" ] || continue
             for f in "$d/$a.msnap" "$d/$a.msnap.layer" "$d/$a.msnap.layer".[0-9]; do
                 [ -e "$f" ] || [ -L "$f" ] || continue
@@ -252,7 +252,7 @@ trap 'rm -rf -- "$claim"' EXIT
 # (macbox's MACBOX_ settings from the kernel command line first, as
 # macbox-run; never the desktop ones)
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
-unset MACBOX_DESKTOP MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
+unset MACBOX_DESKTOP MACBOX_DESKTOP_DEPTH MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
 desk=
 if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
    [ "$(stat -c %u /run/desk)" = 0 ] && [ "$(stat -c %u /run/desk/socket)" = "$uid" ]; then
@@ -263,16 +263,23 @@ if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
     export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_TITLE="$title" MACBOX_DESKTOP_CLOSE=shutdown
 fi
 if [ -n "$desk" ]; then
-    display= variant=$app-desk
-    case $(cat /run/desk/depth 2>/dev/null) in
-        16) variant=$app-desk-16;;
-        32) variant=$app-desk-32;;
-    esac
+    settings=$(/usr/bin/desk box-resolve "$uid" "p-$app" 0) || die "invalid MacBox settings"
+    ram=${settings% *}
+    export MACBOX_DESKTOP_DEPTH=${settings#* }
+    display="--ramsize $ram"
+    variant=$app-desk-$MACBOX_DESKTOP_DEPTH-ram$ram
 elif [ -n "$screen" ]; then
     display= variant=$app-screen
 else
     display="--headless" variant=$app
 fi
+# Separate snapshots even if several component sets use the same disk slot.
+setname=$(awk '$1 == "#@set" { print $2; exit }' "$conf")
+case "$setname" in
+    ""|full) ;;
+    minimal|printing|network) variant=$variant-set-$setname;;
+    *) die "unknown component set $setname";;
+esac
 sd=$top/$caller/snap/$variant
 ld=$top/$caller/launch/$app-$n
 userdir "$sd"; userdir "$ld"

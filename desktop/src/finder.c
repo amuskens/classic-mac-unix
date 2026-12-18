@@ -36,7 +36,7 @@ typedef struct {
 	char path[FIND_PATH];
 	Item *items;
 	int count, capacity, mode, scroll, hidden;
-	int dialog, replace;
+	int dialog, replace, box_info;
 	char prompt[512], input[256];
 	int last, drag, x, y;
 	unsigned when;
@@ -99,6 +99,7 @@ static void select_one(View *v, int k)
 static void message(View *v, const char *s)
 {
 	v->dialog = F_INFO;
+	v->box_info = 0;
 	snprintf(v->prompt, sizeof v->prompt, "%s", s);
 	v->input[0] = 0;
 }
@@ -423,6 +424,10 @@ static void draw(View *v)
 			if (!v->replace)
 				gfx_vline(s, x + 21 + gfx_text_width(p, 0), y + 44, y + 60, C_BLACK);
 		}
+		if (v->dialog == F_INFO && v->box_info) {
+			box(s, x + 15, y + 90, 114, 22, C_WHITE);
+			gfx_text(s, x + 32, y + 105, "MacBox...", C_BLACK, 1);
+		}
 		if (v->dialog != F_INFO) {
 			box(s, x + 168, y + 90, 74, 22, C_WHITE);
 			gfx_text(s, x + 182, y + 105, "Cancel", C_BLACK, 0);
@@ -524,9 +529,25 @@ static void refresh(void)
 			draw(v);
 		}
 }
+/* Match open_item's profile and installation identities. */
+static int box_path(View *v, Item *i, char *path)
+{
+	if (!i || !S_ISREG(i->st.st_mode) || path_of(v, i, path)) return 0;
+	if (below(path, PROFILES)) return 1;
+	const char *ext = strrchr(path, '.');
+	if (ext && !strcasecmp(ext, ".macapp")) return 1;
+	if (memcmp(i->mac.type, "APPL", 4)) return 0;
+	if (below(path, share)) return 1;
+	if (!memcmp(i->mac.creator, "8BIM", 4)) strcpy(path, PROFILES "/Photoshop");
+	else if (!memcmp(i->mac.creator, "ttxt", 4)) strcpy(path, PROFILES "/SimpleText");
+	else return 0;
+	return 1;
+}
+
 static void info(View *v, Item *i)
 {
-	char stamp[64];
+	char stamp[64], path[FIND_PATH];
+	v->box_info = box_path(v, i, path);
 	strftime(stamp, sizeof stamp, "%d %b %Y, %H:%M", localtime(&i->st.st_mtime));
 	v->dialog = F_INFO;
 	if (i->mac.type[0] || i->mac.size) {
@@ -734,16 +755,6 @@ static void confirm_dialog(View *v)
 	v->dialog = 0;
 	if (cmd == F_INFO)
 		return;
-	if (cmd == F_MEMORY) {
-		char file[FIND_PATH];
-		Item *item = selected(v);
-		long ram = strtol(v->input, NULL, 10);
-		if (ram < 16 || ram > 128 || strspn(v->input, "0123456789") != strlen(v->input))
-			message(v, "Please specify 16 to 128 MB.");
-		else if (item && !path_of(v, item, file))
-			import_item(v, "memory", file);
-		return;
-	}
 	if (cmd == F_EMPTY) {
 		if (find_empty(trash))
 			failure(v);
@@ -846,16 +857,10 @@ static void action(View *v, int cmd)
 			failure(v);
 		break;
 	case F_MEMORY:
-		if (!i || path_of(v, i, p) || !below(p, share) ||
-		    (memcmp(i->mac.type, "APPL", 4) &&
-		     !(strrchr(p, '.') && !strcasecmp(strrchr(p, '.'), ".macapp")))) {
-			message(v, "Select a shared Mac application or installed shortcut.");
-			break;
-		}
-		v->dialog = F_MEMORY;
-		strcpy(v->prompt, "RAM on next Mac startup (16 to 128 MB)");
-		strcpy(v->input, "48");
-		v->replace = 1;
+		if (box_path(v, i, p))
+			import_item(v, "settings", p);
+		else
+			message(v, "Select a Mac app in Applications or the shared Mac folder.");
 		break;
 	case F_INFO:
 		if (i)
@@ -1012,7 +1017,10 @@ static void mouse(View *v, struct desk_event e)
 		x -= r.x0;
 		y -= r.y0;
 		if (y >= 90 && y < 112) {
-			if (x >= 264 && x < 338)
+			if (v->dialog == F_INFO && v->box_info && x >= 15 && x < 129) {
+				v->dialog = 0;
+				action(v, F_MEMORY);
+			} else if (x >= 264 && x < 338)
 				confirm_dialog(v);
 			else if (x >= 168 && x < 242)
 				v->dialog = 0;

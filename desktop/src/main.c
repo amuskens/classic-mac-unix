@@ -7,6 +7,7 @@
  *   desktext   text window       (also: desk text FILE)
  *   deskbench  polling benchmark (also: desk bench MODE SECONDS)
  */
+#include "boxsettings.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -26,6 +27,8 @@ int main(int argc, char **argv)
 		argc--;
 		argv++;
 	}
+	if (!strcmp(name, "box-settings") || !strcmp(name, "box-route")) return box_request(argc, argv);
+	if (!strcmp(name, "box-resolve")) return box_resolve(argc, argv);
 	if (!strcmp(name, "deskterm") || !strcmp(name, "terminal"))
 		return desk_term_main();
 	if (!strcmp(name, "deskfinder") || !strcmp(name, "finder"))

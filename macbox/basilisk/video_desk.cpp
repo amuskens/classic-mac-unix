@@ -478,6 +478,10 @@ bool DeskVideoInit(bool classic)
 	// reserved that address range.
 	uint32 fix_addr = 0, fix_len = 0, fix_x = 0, fix_y = 0, fix_bpp = 0, fix_bpr = 0;
 	desk_depth = wel.depth == 32 || wel.depth == 16 ? wel.depth : 8;
+	// Pin the launcher's resolved depth across snapshot creation and restore.
+	const char *depth = getenv("MACBOX_DESKTOP_DEPTH");
+	if (depth && (!strcmp(depth, "8") || !strcmp(depth, "16") || !strcmp(depth, "32")))
+		desk_depth = atoi(depth);
 	bool fixed = snapshot_fb_fixed(fix_addr, fix_len, fix_x, fix_y, fix_bpp, fix_bpr);
 	if (fixed) {
 		if (fix_bpp != desk_depth || (fix_addr & 4095)) {

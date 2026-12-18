@@ -23,9 +23,11 @@ if mkdir -m 700 "$dir/disk" 2>/dev/null; then chown "$uid" "$dir/disk"; fi
 export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_CLOSE=shutdown MACBOX_DESKTOP_SIZE=640x480
 export MACBOX_DESKTOP_TITLE="${2:-Installer}"
 mode=${3:-}
-ram=${4:-48}
+ram=${4:-0}
 case "$ram" in *[!0-9]*|'') fail "bad memory size";; esac
-[ "$ram" -ge 16 ] && [ "$ram" -le 128 ] || fail "expected 16 to 128 MB"
+settings=$(/usr/bin/desk box-resolve "$uid" "i-$key" "$ram") || fail "invalid MacBox settings"
+ram=${settings% *}
+export MACBOX_DESKTOP_DEPTH=${settings#* }
 # System 7 may lack the CD extension. Present classic HFS volumes and
 # Apple partition maps as disks so the built-in driver can mount them.
 hfs_medium() {

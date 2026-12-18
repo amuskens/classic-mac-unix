@@ -730,10 +730,11 @@ a mounted Finder snapshot and a console disk with the updated Toolbox agent.
 
 ### Displays
 
-In Linux Finder choose the cube menu, Control Panels, Displays. The session
+In Linux Finder choose the cube menu, Control Panels, Displays. The system
 setting applies to the next windowed Mac or app you start. Existing boxes
 keep their original depth. The launcher separates 8-bit indexed, 16-bit
-RGB555 and 32-bit xRGB snapshots under APP-desk, APP-desk-16 and APP-desk-32.
+RGB555 and 32-bit xRGB snapshots by depth, memory and component set.
+See [MacBox settings](control-panels.md) for per-app overrides.
 The server sends the depth in DESK_WELCOME. The Mac requests the corresponding
 shared pixel format and checks the snapshot depth and stride before restoring.
 
@@ -780,8 +781,8 @@ a read-only CD. See [Networking](networking.md) for a browser example.
 * For drag installs, copy the folder to Mac or Mac > Applications. Keep the
   hidden .rsrc and .finf directories with the data files. Placing an APPL
   file directly in Applications adds a Dock launcher. A folder opens in
-  Finder. File > Mac Memory sets 16–128 MB for the next private Mac boot
-  of a selected shared application or registered shortcut. Default is 48 MB.
+  Finder. File > MacBox Settings controls RAM, depth and whether a shared
+  app opens in the main Finder Mac. Installed shortcuts use their private disk.
 * Installers named Install, Setup (including longer names containing those
   words) and .sea files open a separate System 7 desktop. For CD-ROM,
   .iso, .toast, .img and .dsk, open the medium and run its installer there.

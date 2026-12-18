@@ -50,7 +50,7 @@ class Desk:
             drives += ["-drive", f"file={image},format=raw,if=none,id=disc,media=cdrom,readonly=on",
                        "-device", "scsi-cd,drive=disc,scsi-id=4"]
         self.qemu = subprocess.Popen(
-            ["qemu-system-m68k", "-M", "q800", "-m", str(ram), "-kernel", kernel, "-initrd", initrd,
+            ["qemu-system-m68k", "-M", "q800", "-m", str(ram), "-kernel", kernel, *(["-initrd", initrd] if initrd else []),
              "-append", "console=tty0 console=ttyS0 " + append, "-g", geometry,
              "-chardev", f"socket,id=s0,path={self.ser_path},server=on,wait=off,logfile={self.out}/serial.log",
              "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", "user,model=dp83932"] + drives +

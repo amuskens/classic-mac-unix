@@ -39,6 +39,7 @@
 
 #include "wm.h"
 #include "tcpip.h"
+#include "boxsettings.h"
 #include "clip.h"
 #include "route.h"
 
@@ -369,6 +370,7 @@ static void clip_offer(Win *w)
 
 /* The launcher chooses a snapshot cache before connecting to desk.
  * DESK_WELCOME and the snapshot geometry check remain authoritative. */
+static int session_admin(void);
 static void set_depth(unsigned depth)
 {
 	mac_depth = depth;
@@ -408,6 +410,12 @@ static void display_draw(void)
 	wm_damage(w, bounds);
 }
 
+void box_publish_depth(unsigned depth)
+{
+	set_depth(depth);
+	if (display_win) display_draw();
+}
+
 static void display_open(void)
 {
 	if (display_win) { wm_select(display_win); return; }
@@ -426,9 +434,15 @@ void plat_event(Win *w, struct desk_event *ev)
 			if (ev->kind == DESK_EV_CLOSE) display_win = NULL;
 			if (ev->kind == DESK_EV_MOUSE_UP && ev->x >= 12 && ev->x < 205 &&
 			    ev->y >= 29 && ev->y < 95) {
-				set_depth(8u << ((ev->y - 29) / 22));
-				display_draw();
+				unsigned d = 8u << ((ev->y - 29) / 22);
+				if (!session_admin() || box_set_depth(d))
+					wm_note("Displays", "Cannot save the system default. Check admin access and disk.", 300, 70, -1, -1);
+				else box_publish_depth(d);
 			}
+		}
+		if (w->kind == WK_BOX) {
+			box_event(w, ev);
+			if (ev->kind != DESK_EV_CLOSE) return;
 		}
 		if (w->kind == WK_TCPIP) tcp_event(w, ev);
 		if (ev->kind == DESK_EV_CLOSE) {
@@ -786,6 +800,7 @@ static void client_message(int slot)
 		struct desk_palette pal;
 		struct desk_clip clip;
 		struct desk_open open;
+		struct desk_box_settings box;
 		struct desk_apple_item apple;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
@@ -876,6 +891,20 @@ static void client_message(int slot)
 			wm_shape(w, shape);
 			clip_quiet = 0;
 			VLOG("app %s: %d surfaces%s", w->title, w->nrects, shape->closing ? " closing" : "");
+		}
+		break;
+	case DESK_BOX_SETTINGS:
+	case DESK_BOX_ROUTE:
+		if (n != sizeof m.box || c->mac) break;
+		m.box.key[sizeof m.box.key - 1] = 0;
+		m.box.name[sizeof m.box.name - 1] = 0;
+		if (m.h.type == DESK_BOX_SETTINGS)
+			box_open(sess_uid, &m.box, 0);
+		else {
+			int shared = box_shared(sess_uid, m.box.key);
+			struct desk_hdr answer = {DESK_BOX_ROUTE, sizeof answer, shared};
+			if (shared) plat_command(CMD_MACOS);
+			send_msg(c, &answer, sizeof answer, -1);
 		}
 		break;
 	case DESK_DOCK_ITEM:
@@ -1282,6 +1311,15 @@ static void clip_window_update(void)
 		wm_note_set_text(clip_win, clip_window_text());
 }
 
+static int session_admin(void)
+{
+	gid_t groups[16];
+	int ng = user_groups(groups, 16);
+	for (int k = 0; k < ng; k++)
+		if (groups[k] == 80) return 1;
+	return !sess_uid;
+}
+
 void plat_command(int cmd)
 {
 	VLOG("menu command %d", cmd);
@@ -1293,12 +1331,9 @@ void plat_command(int cmd)
 			clip_win = wm_note("Clipboard", clip_window_text(), 300, 160, -1, -1);
 		break;
 	case CMD_DISPLAY: display_open(); break;
+	case CMD_BOX: box_open(sess_uid, NULL, session_admin()); break;
 	case CMD_TCPIP: {
-		gid_t groups[16];
-		int ng = user_groups(groups, 16), admin = !sess_uid;
-		for (int k = 0; k < ng; k++)
-			if (groups[k] == 80) admin = 1; /* admin, docs/accounts.md */
-		tcp_open(admin);
+		tcp_open(session_admin());
 		break;
 	}
 	case CMD_ABOUT:
@@ -1484,7 +1519,7 @@ int desk_server_main(int argc, char **argv)
 	sigaction(SIGILL, &fa, NULL);
 	sigaction(SIGFPE, &fa, NULL);
 	sigaction(SIGABRT, &fa, NULL);
-	set_depth(wm_rgb ? 32 : 8);
+	set_depth(box_depth(wm_rgb && sysconf(_SC_PHYS_PAGES) > 24 * 1024 * 1024 / sysconf(_SC_PAGESIZE) ? 32 : 8));
 	set_palette();
 	input_init();
 	wm_init(&screen);
