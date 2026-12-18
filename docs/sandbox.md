@@ -707,7 +707,13 @@ restrict `connect()`), and then only sends and receives on that socket and
 maps the window buffer it was handed (it connects while still root, so
 desk's check of a box's peers, 2.6, lets it in). That path has been booted
 with every layer on (5.2), not run through the desktop's own tests.
-macbox-run Macs are not desktop windows yet.
+macbox-run's Macs get a window the same way when the desktop runs for the
+instance's user (the owner of `/run/desk/socket`; docs/desktop.md,
+"Several Macs"). Mac code can use macbox's connection, so desk lets a
+connection that has a Mac window open no second window, change no title
+and bring nothing to the front: a Mac cannot put up look-alike windows or
+take the keyboard from another window. Its own window still gets the keys
+whenever the user brings it to the front.
 
 ## 4. Kernel cost (m68k, 6.18.68)
 

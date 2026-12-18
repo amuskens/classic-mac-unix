@@ -127,4 +127,95 @@ EmulOpTrampoline:
 		addql	#4,%sp			| skip saved a7
 		rtr				| pop CCR + PC
 
+/*
+ *  macbox_close_stub: the close box of a desktop window asks Mac OS to shut
+ *  down (video_desk.cpp, docs/desktop.md). DeskIdlePoint() sets the PC that
+ *  EmulOpTrampoline restores to this stub and keeps the real one in
+ *  macbox_close_ae (+0), so this runs as ordinary Mac code right after the
+ *  SynchIdleTime EMUL_OP, at task level, with the Mac's own SR. It sends one
+ *  Apple event with kAENoReply (the Finder's 'FNDR'/'shut' is what the
+ *  Finder's Special > Shut Down does; 'aevt'/'quit' for a Mac without a
+ *  Finder) and returns with every register and the CCR as they were.
+ *  The AESend result goes to macbox_close_ae+28 and +32 counts the runs.
+ *
+ *  macbox_close_ae (C struct in video_desk.cpp):
+ *    +0 ret PC, +4 event class, +8 event id, +12 target descriptor type,
+ *    +16 target data length, +20 target data (8 bytes), +28 result (word),
+ *    +30 nonzero: target = the front process (GetFrontProcess), +32 runs
+ */
+		.globl	macbox_close_stub
+		.type	macbox_close_stub,@function
+macbox_close_stub:
+		lea	%sp@(-6),%sp		| room for CCR + PC (lea: CCR unchanged)
+		movew	%ccr,%sp@		| the Mac's CCR
+		movel	%a0,%sp@-
+		movel	macbox_close_ae,%a0	| the PC the EMUL_OP returned to
+		movel	%a0,%sp@(6)
+		movel	%sp@+,%a0
+		moveml	%d0-%d7/%a0-%a6,%sp@-
+		link	%a6,#-24		| AEDescs: target -8, event -16, reply -24
+		clrl	%a6@(-24)
+		clrl	%a6@(-20)
+		clrl	%a6@(-16)
+		clrl	%a6@(-12)
+		clrl	%a6@(-8)
+		clrl	%a6@(-4)
+		tstw	macbox_close_ae+30
+		beqs	1f
+		clrw	%sp@-			| GetFrontProcess(&data)
+		pea	macbox_close_ae+20
+		moveq	#-1,%d0
+		movel	%d0,%sp@-
+		movew	#0x39,%sp@-
+		.word	0xa88f			| _OSDispatch
+		movew	%sp@+,%d7
+		bnew	8f
+1:		clrw	%sp@-			| AECreateDesc(type, &data, len, &target)
+		movel	macbox_close_ae+12,%sp@-
+		pea	macbox_close_ae+20
+		movel	macbox_close_ae+16,%sp@-
+		pea	%a6@(-8)
+		movew	#0x0825,%d0
+		.word	0xa816			| _Pack8 (Apple Event Manager)
+		movew	%sp@+,%d7
+		bnew	8f
+		clrw	%sp@-			| AECreateAppleEvent(class, id, &target,
+		movel	macbox_close_ae+4,%sp@-	|   kAutoGenerateReturnID, kAnyTransactionID, &event)
+		movel	macbox_close_ae+8,%sp@-
+		pea	%a6@(-8)
+		movew	#-1,%sp@-
+		clrl	%sp@-
+		pea	%a6@(-16)
+		movew	#0x0b14,%d0
+		.word	0xa816
+		movew	%sp@+,%d7
+		bnew	8f
+		clrw	%sp@-			| AESend(&event, &reply, kAENoReply,
+		pea	%a6@(-16)		|   kAENormalPriority, kAEDefaultTimeout, NULL, NULL)
+		pea	%a6@(-24)
+		moveq	#1,%d0
+		movel	%d0,%sp@-
+		clrw	%sp@-
+		moveq	#-1,%d0
+		movel	%d0,%sp@-
+		clrl	%sp@-
+		clrl	%sp@-
+		movew	#0x0d17,%d0
+		.word	0xa816
+		movew	%sp@+,%d7
+8:		lea	%a6@(-24),%a2		| AEDisposeDesc() x 3 (null ones too)
+		moveq	#2,%d6
+2:		clrw	%sp@-
+		movel	%a2,%sp@-
+		movew	#0x0204,%d0
+		.word	0xa816
+		addql	#2,%sp
+		addql	#8,%a2
+		dbra	%d6,2b
+		movew	%d7,macbox_close_ae+28
+		addql	#1,macbox_close_ae+32
+		unlk	%a6
+		moveml	%sp@+,%d0-%d7/%a0-%a6
+		rtr				| CCR and PC as before
+
 		.section .note.GNU-stack,"",@progbits

@@ -46,6 +46,9 @@ fi
 # the supervisor runs before every start (so also after a crash).
 # "desktop": the Mac runs in a window of the native desktop (S49desktop,
 # docs/desktop.md), if the desktop is running; otherwise full screen.
+# Its window is "Mac OS", without a close box (the desktop finds the console
+# Mac by that; macbox-run's Macs have one).
+unset MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE
 if grep -qw desktop /proc/cmdline; then
     if [ -S /run/desk/socket ]; then
         export MACBOX_DESKTOP=/run/desk/socket
