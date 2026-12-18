@@ -2,6 +2,8 @@
  * gfx.c - 8-bit indexed drawing, regions, palette, Desk Sans text.
  */
 #include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include "gfx.h"
 #include "font_data.h"
 
@@ -20,8 +22,63 @@ uint8_t C_WHITE, C_BLACK, C_GRAY1, C_GRAY2, C_GRAY3, C_GRAY4, C_GRAY5,
 	C_DESK_BG, C_DESK_FG, C_TITLE_BG, C_TITLE_LINE, C_HILITE, C_BLUE, C_RED,
 	C_FACE1, C_FACE2, C_FACE3, C_BAR;
 
+/* The F1ACAD13 ROM contains packed Macintosh FONT strikes. Read a few
+ * kilobytes once per native client. Never import font data into the build. */
+typedef struct {
+	uint8_t bytes[3200];
+	unsigned stride, rows, ascent, last, widths;
+} Strike;
+static Strike strikes[2];
+static int rom_fonts;
+static unsigned word(const uint8_t *p) { return (p[0] << 8) | p[1]; }
+static int read_strike(int fd, Strike *s, long offset, unsigned size)
+{
+	uint8_t *b = s->bytes;
+	if (size > sizeof s->bytes || pread(fd, b, size, offset) != size || word(b) != 0x9001 ||
+	    word(b + 2) || word(b + 8))
+		return 0;
+	s->last = word(b + 4);
+	s->rows = word(b + 14);
+	s->ascent = word(b + 18);
+	s->stride = 2 * word(b + 24);
+	s->widths = 16 + 2 * word(b + 16);
+	if (s->rows > 15 || !s->rows || s->ascent > s->rows || s->last < 126 || s->last > 255 ||
+	    26 + s->stride * s->rows + 2 * (s->last + 2) > s->widths || s->widths + 2 * (s->last + 1) > size)
+		return 0;
+	const uint8_t *locations = b + 26 + s->stride * s->rows;
+	for (unsigned ch = 0; ch <= s->last; ch++) {
+		unsigned l = word(locations + 2 * ch), r = word(locations + 2 * ch + 2);
+		unsigned metric = word(b + s->widths + 2 * ch);
+		if (r < l || r > s->stride * 8 || r - l > 16 ||
+		    (metric != 65535 && ((metric >> 8) > 16 || (metric & 255) > 16)))
+			return 0;
+	}
+	return 1;
+}
+static void load_fonts(void)
+{
+	int fd = open("/etc/macbox/ROM", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return;
+	uint8_t id[4];
+	rom_fonts = read(fd, id, 4) == 4 && !memcmp(id, "\xf1\xac\xad\x13", 4) &&
+		    read_strike(fd, &strikes[0], 0x7d130, 2150) &&
+		    read_strike(fd, &strikes[1], 0x7dbc0, 3124);
+	close(fd);
+}
+int gfx_rom_fonts(void) { return rom_fonts; }
+void gfx_fixed_cells(void) { rom_fonts = 0; }
+static const uint8_t *metric(const Strike *s, unsigned ch)
+{
+	if (!rom_fonts || ch > s->last || (ch < 32 && ch != 17 && ch != 20))
+		return NULL;
+	const uint8_t *p = s->bytes + s->widths + 2 * ch;
+	return p[1] && p[1] != 255 ? p : NULL;
+}
+
 void palette_init(void)
 {
+	load_fonts();
 	static const uint8_t cube[6] = { 0xff, 0xcc, 0x99, 0x66, 0x33, 0x00 };
 	static const uint8_t ramp[10] = { 0xee, 0xdd, 0xbb, 0xaa, 0x88, 0x77, 0x55, 0x44, 0x22, 0x11 };
 	int i = 0;
@@ -270,8 +327,11 @@ int gfx_text_width_n(const char *str, int n, int bold)
 	int w = 0;
 	for (int i = 0; i < n && str[i]; i++) {
 		int tm = n - i >= 3 && utf8_tm(str + i);
-		w += glyph(tm ? 0xaa : (unsigned char)str[i])[0] + 1 + (bold ? 1 : 0);
-		if (tm) i += 2;
+		unsigned ch = tm ? 0xaa : (unsigned char)str[i];
+		const uint8_t *m = metric(&strikes[!!bold], ch);
+		w += m ? m[1] : glyph(ch)[0] + 1 + (bold ? 1 : 0);
+		if (tm)
+			i += 2;
 	}
 	return w;
 }
@@ -286,8 +346,31 @@ int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bo
 	int top = y - FONT_ASCENT * scale;
 	for (; *str; str++) {
 		int tm = utf8_tm(str);
-		const unsigned char *g = glyph(tm ? 0xaa : (unsigned char)*str);
-		if (tm) str += 2;
+		unsigned ch = tm ? 0xaa : (unsigned char)*str;
+		if (tm)
+			str += 2;
+		const Strike *font = &strikes[!!bold];
+		const uint8_t *m = metric(font, ch);
+		if (m) {
+			const uint8_t *row = font->bytes + 26;
+			const uint8_t *loc = row + font->stride * font->rows + 2 * ch;
+			int first = word(loc), end = word(loc + 2);
+			for (int j = 0; j < font->rows; j++, row += font->stride) {
+				int py = y + (j - (int)font->ascent) * scale;
+				for (int bit = first; bit < end; bit++) {
+					if (!(row[bit / 8] & (128 >> (bit % 8))))
+						continue;
+					int px = x + (bit - first + m[0]) * scale;
+					if (scale == 1)
+						plot(s, px, py, c);
+					else
+						gfx_fill(s, rect_make(px, py, scale, scale), c);
+				}
+			}
+			x += m[1] * scale;
+			continue;
+		}
+		const unsigned char *g = glyph(ch);
 		int w = g[0];
 		for (int r = 0; r < FONT_ROWS; r++) {
 			unsigned bits = g[1 + r];

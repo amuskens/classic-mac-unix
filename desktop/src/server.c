@@ -47,7 +47,7 @@ static pid_t spawn_argv(char *const argv[]);
 
 #define MAX_CLIENTS 16
 #define MAX_INPUTS 8
-#define MAX_CLIENT_WINDOWS 8
+#define MAX_CLIENT_WINDOWS 10 /* desktop, seven folders, command dialog and patterns panel */
 #define MAX_WIN_PIXELS (1024 * 768)
 
 typedef struct Client {
@@ -1338,6 +1338,9 @@ void plat_command(int cmd)
 	}
 	case CMD_ABOUT:
 		about_open();
+		break;
+	case CMD_PROFILER:
+		spawn("system-profiler");
 		break;
 	case CMD_TERMINAL:
 		spawn("deskterm");

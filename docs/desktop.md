@@ -268,7 +268,7 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   through this list and Command-Shift-Tab goes back. The desktop consumes
   the Tab and hands the clipboard to the Mac brought forward. A host OS
   may reserve these keys. The menu works in that case too.
-* **Applications menu.** After Special on Linux, or beside the switcher
+* **Applications menu.** Finder uses Go > Applications. Other windows show this menu after Special, or beside the switcher
   when an app is active. One item per app Mac profile in
   `/etc/macbox/apps` (docs/app-macs.md), read when the menu opens; "No
   Applications" (disabled) when there are none. Only names that
@@ -498,12 +498,12 @@ S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
 ### Linux Finder
 
 The desktop session starts `deskfinder` under the login account. It owns
-the patterned background, desktop icons and Home window. The desktop server
+the background, desktop icons and folder windows. The desktop server
 still draws the frames and menu bar. Click the background or a folder to
-bring back Finder's File, Edit, View, Label and Special menus. Read Me is
-available from the cube menu. With `desktop macbox`, the original System 7
+bring back Finder's File, Edit, View, Label, Go and Special menus. Read Me is
+available from the top-left menu. With `desktop macbox`, the original System 7
 Finder boots in the background. Its window stays out of the Dock, overview
-and application switcher. Choose Mac OS from the cube menu to reveal it in
+and application switcher. Choose Mac OS from the top-left menu to reveal it in
 the current space. The console window's close box hides it again, keeping
 the same session and disk open. Mac accessories and control panels that
 need the console reveal it too. To end that session, use Special > Shut
@@ -513,10 +513,41 @@ down before a restart or power off.
 Use `showmac` with `desktop macbox` to watch startup or troubleshoot a
 boot dialog. This keeps the original console window without a close box.
 
-Double-click Linux for `/`, Home for your home folder, Mac for `~/Mac`,
-Applications for the installed app Mac profiles or Trash for `~/.Trash`.
-Files placed on the desktop live in `~/Desktop`. Each folder opens once.
-Up to seven folder windows can be open alongside the desktop.
+Double-click **Macintosh HD** for four shortcuts. Applications opens
+`~/Mac/Applications` with the prepared MacBox profiles, Library opens
+`/usr/share`, System opens `/usr` and Users opens `/home`. The user account
+folder opens as Home. This is a Finder view. Linux paths and file permissions
+stay the same. Files on the desktop live in `~/Desktop`. The desktop and
+up to seven folder windows can be open at once.
+
+| Destination or action | Shortcut |
+|---|---|
+| Macintosh HD, Applications, Home | Command-Shift-C, A or H |
+| Desktop, Documents, Downloads | Command-Shift-D, Command-Shift-O, Command-Option-L |
+| Go to Folder | Command-Shift-G accepts `/`, absolute paths, `~`, `~/Pictures` and relative paths. Paste with Command-V. |
+| Quick Search | Command-Space across the desktop. Type part of a destination or application name, choose with Up or Down and press Return. |
+| Copy Pathname | Command-Option-C copies the selected item or current folder to the MacRoman text clipboard. |
+| Open in Terminal | Command-Shift-T starts a shell in the selected directory or the current folder. |
+| Icons or list | Command-1 or Command-2 |
+| View Options | Command-J changes the open folder's view. Command-Option-P toggles its path bar. Command-Shift-period toggles hidden files. |
+
+Go > Mac Share opens `~/Mac`. Use Go > Classic Mac HD for a mounted
+System 7 disk snapshot. The host may intercept Command-Space before QEMU.
+Go > Quick Search is available in that case.
+
+Use the top-left menu > Control Panels > Desktop Patterns for twelve
+patterns, eight color combinations and a live preview. Next Picture cycles
+through uncompressed 24-bit BMPs in `~/Pictures` up to 4096 by 4096 pixels.
+The desktop scales a picture to fill the screen. Save stores the choice in
+`~/.desktop-patterns`. Cancel restores the previous background.
+
+Choose **System Profiler** in the top-left menu for a read-only snapshot of
+RAM, CPU, SCSI controllers and devices, floppy drives, expansion slots,
+displays, networking and input devices. Use the arrow keys or Page Down to
+scroll. Reopen to refresh. `system-profiler --text` prints the same report.
+PCI requires Linux PCI sysfs support, absent on the current m68k build.
+NuBus uses `nubus-report`. A slot reserved for [experimental passthrough](nubus-passthrough.md)
+does not by itself establish that a MacBox is using it.
 
 | Action | How |
 |---|---|
@@ -547,19 +578,19 @@ For a demo, run `tools/appmacs/run-across-test.sh --interactive` with the
 System 7 disk and ROM installed. The demo uses temporary overlays and a
 RAM-backed home. Save anything important outside the demo before closing it.
 
-#### Macintosh HD and Apple Menu Items
+#### Classic Mac HD and Apple Menu Items
 
-In the interactive demo, double-click **Macintosh HD** for a read-only
+In the interactive demo, choose **Go > Classic Mac HD** for a read-only
 snapshot of the System 7 startup volume. The Mac writes its own overlay.
 The Linux view shows the starting contents, so use **Mac** (the Mac's
 **Unix** volume) for changes you want to share during the session.
 
-* Drag a file or folder from Macintosh HD to Mac to copy it. Finder reads
+* Drag a file or folder from Classic Mac HD to Mac to copy it. Finder reads
   both forks and writes the resource fork and 32 bytes of Finder information
   in the ExtFS sidecar folders. Command-I shows type, creator, version,
   fork sizes and the resource count. Copying with plain Unix tools can
   discard these sidecars.
-* With Linux Finder active, the top-left cube menu lists the snapshot's
+* With Linux Finder active, the top-left menu lists the snapshot's
   Apple Menu Items above the Linux commands. The list is limited to the
   available screen height and 25 entries. The Mac Finder opens accessories,
   applications, aliases and folders via the Linux Toolbox startup agent.
@@ -589,14 +620,14 @@ It copies the complete fork regardless of the formats it can display.
 ## Native windows and Terminal
 
 The right side of the menu bar shows Linux local time in 24-hour format.
-Choose Clock from the cube menu to open the analog clock. Double-click a
+Choose Clock from the top-left menu to open the analog clock. Double-click a
 desktop title bar to roll up the window and double-click again to restore
 it. Finder folders, Terminal and text viewers have a zoom box at the
 right. Click again to return to the saved bounds. Integrated Mac apps
 draw their own window controls. Window Overview lists open windows,
 excluding integrated applications with no visible windows.
 
-Choose Terminal from the cube menu for a new shell as the session user
+Choose Terminal from the top-left menu for a new shell as the session user
 in their Linux home directory. Each window has its own controlling PTY.
 The native client (`deskterm`) shares the VT100 core with the [Mac-side
 Terminal](linux-terminal.md). It supports ANSI colors, interactive
@@ -629,11 +660,11 @@ window hangs up the PTY. Exiting the shell closes the window.
 * a host test of the window manager (`make -C desktop test`): scripted input,
   screenshots, and a check that incremental painting equals a full repaint.
 
-Artwork and font are original: "Desk Sans" (`desktop/tools/mkfont.py`) is a
-1-pixel font drawn for this project, shown bold by doubling pixels (QuickDraw's
-bold style); the emblem is a neutral cube; the arrow, close box and desktop
-pattern are drawn here. Nothing is taken from Apple's fonts, icons or patterns,
-and there is no Apple logo.
+With a locally installed F1ACAD13 Quadra ROM the desktop reads two bitmap
+fonts, including Chicago and its Apple and Command glyphs. The Terminal
+uses Desk Sans for fixed cells. Desk Sans and the cube emblem are also
+the fallback for missing or unrecognized ROMs. The four main folder badges
+are original indexed pixel art with separate small icons.
 
 ## 11. Not done yet
 
@@ -730,7 +761,7 @@ a mounted Finder snapshot and a console disk with the updated Toolbox agent.
 
 ### Displays
 
-In Linux Finder choose the cube menu, Control Panels, Displays. The system
+In Linux Finder choose the top-left menu, Control Panels, Displays. The system
 setting applies to the next windowed Mac or app you start. Existing boxes
 keep their original depth. The launcher separates 8-bit indexed, 16-bit
 RGB555 and 32-bit xRGB snapshots by depth, memory and component set.

@@ -1,0 +1,108 @@
+#!/bin/sh
+# Read-only inventory. NUBUS_REPORT_ROOT also supports host fixtures.
+root=${NUBUS_REPORT_ROOT:-}
+attr() {
+    if [ -r "$1" ]; then sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$1"; else echo '?'; fi
+}
+storage() {
+    awk -v name="${1##*/}" '{printf "    /dev/%s",name; if ($1) printf "    %.1f MB",$1/2048; print ""}' "$1/size"
+}
+report() {
+    echo "Hardware"
+    awk -F: '/^Model:/ {sub(/^[ \t]+/,"",$2); print "  Model    " $2}
+             /^System Memory:/ {printf "  Installed RAM    %.1f MB\n", $2/1024}' "$root/proc/hardware" 2>/dev/null
+    awk '/^(CPU|MMU|FPU):/ {print "  " $1 "    " $2}' "$root/proc/cpuinfo"
+    awk '/^MemTotal:/ {print "  Linux memory    " $2 " KB"} /^MemAvailable:/ {print "  Available    " $2 " KB"} /^SwapTotal:/ {print "  Swap    " $2 " KB"}' "$root/proc/meminfo"
+    [ -r "$root/proc/sys/kernel/osrelease" ] && echo "  Linux    $(cat "$root/proc/sys/kernel/osrelease")"
+    echo
+    echo "SCSI    Host : Channel : ID : LUN"
+    for host in "$root"/sys/class/scsi_host/host*; do
+        [ -d "$host" ] || continue
+        name=$(attr "$host/proc_name")
+        case "$name" in '(null)'|'?') name="SCSI controller";; esac
+        echo "  ${host##*/}    $name"
+    done
+    found=no
+    for dev in "$root"/sys/bus/scsi/devices/*:*:*:*; do
+        [ -d "$dev" ] || continue
+        found=yes
+        case "$(attr "$dev/type")" in
+            0) kind=Disk;; 1) kind=Tape;; 5) kind=CD-ROM;; 6) kind=Scanner;; *) kind=Device;;
+        esac
+        echo "  ${dev##*/}    $kind    $(attr "$dev/vendor") $(attr "$dev/model") $(attr "$dev/rev")"
+        for block in "$dev"/block/*; do
+            [ -d "$block" ] && storage "$block"
+        done
+    done
+    [ "$found" = yes ] || echo "  No devices reported."
+    echo
+    echo "Floppy drives"
+    found=no
+    for drive in "$root"/sys/block/fd[0-9]*; do
+        [ -d "$drive" ] || continue
+        found=yes
+        storage "$drive"
+    done
+    if [ "$found" = no ]; then
+        if [ -d "$root/sys/bus/platform/devices/swim" ]; then
+            echo "  SWIM controller listed. No drives reported by Linux."
+        else
+            echo "  No drives reported by Linux."
+        fi
+    fi
+    echo
+    echo "NuBus and PDS"
+    if [ -r "$root/proc/bus/nubus/devices" ]; then
+        if grep -q . "$root/proc/bus/nubus/devices"; then
+            nubus-report --boot | sed 's/^  cards: /  /'
+        else
+            echo "  No cards reported."
+        fi
+    else
+        echo "  Bus inventory unavailable."
+    fi
+    for node in "$root"/dev/nubus-pt-*; do
+        [ -c "$node" ] && echo "  Slot ${node##*-} reserved for passthrough."
+    done
+    echo
+    echo "PCI"
+    bus=$root/sys/bus/pci/devices
+    if [ -d "$bus" ]; then
+        found=no
+        for card in "$bus"/*; do
+            [ -d "$card" ] || continue
+            found=yes
+            driver=$(readlink "$card/driver")
+            printf '  %s    %s:%s    %s\n' "${card##*/}" "$(cat "$card/vendor")" "$(cat "$card/device")" "${driver##*/}"
+            printf '    Class %s\n' "$(cat "$card/class")"
+        done
+        [ "$found" = yes ] || echo "  No devices reported."
+    else
+        echo "  Bus inventory unavailable."
+    fi
+    echo
+    echo "Displays"
+    for fb in "$root"/sys/class/graphics/fb[0-9]*; do
+        [ -d "$fb" ] || continue
+        echo "  ${fb##*/}    $(attr "$fb/name")    $(attr "$fb/virtual_size" | tr , x)    $(attr "$fb/bits_per_pixel") bit"
+    done
+    echo
+    echo "Network"
+    for net in "$root"/sys/class/net/*; do
+        [ -d "$net" ] && [ "${net##*/}" != lo ] || continue
+        echo "  ${net##*/}    $(attr "$net/operstate")    $(attr "$net/address")"
+    done
+    echo
+    echo "Input devices"
+    for input in "$root"/sys/class/input/input*; do
+        [ -r "$input/name" ] && echo "  $(attr "$input/name")"
+    done
+    echo
+    echo "MacBox access"
+    echo "  Linux normally handles video and network devices."
+    echo "  Direct NuBus access requires a reserved slot and one MacBox."
+    echo "  NuBus passthrough is experimental. PCI passthrough is unavailable."
+}
+if [ "${1:-}" = --text ]; then report
+else report | desktext -t "System Profiler" -w 482 -h 300 /proc/self/fd/0
+fi

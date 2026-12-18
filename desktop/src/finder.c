@@ -2,6 +2,9 @@
  * have independent selection, scroll position and presentation. */
 #define _GNU_SOURCE
 #include "finder.h"
+#include "patterns.h"
+#include "../../tools/terminal/vt.h"
+#include "clip.h"
 #include "deskc.h"
 #include "finder_mac.h"
 #include <dirent.h>
@@ -21,7 +24,8 @@
 #include <unistd.h>
 
 #define PROFILES "/etc/macbox/apps"
-static char APPS[FIND_PATH];
+static char APPS[FIND_PATH], documents[FIND_PATH], downloads[FIND_PATH];
+static const char volume[] = "/";
 #define WINDOWS 8
 typedef struct {
 	char name[256];
@@ -36,8 +40,9 @@ typedef struct {
 	char path[FIND_PATH];
 	Item *items;
 	int count, capacity, mode, scroll, hidden;
-	int dialog, replace, box_info;
-	char prompt[512], input[256];
+	int dialog, replace, box_info, volume, bar;
+	int new_mode, new_hidden, new_bar;
+	char prompt[512], input[FIND_PATH];
 	int last, drag, x, y;
 	unsigned when;
 	struct timespec modified;
@@ -173,15 +178,22 @@ static void scan(View *v)
 	if (!fstat(dirfd(d), &st))
 		v->modified = st.st_mtim;
 	if (v == views) {
-		add(v, "Linux", "/");
-		add(v, "Home", home);
-		add(v, "Mac", share);
-		add(v, "Applications", APPS);
+		add(v, "Macintosh HD", volume);
 		add(v, "Trash", trash);
-		if (!stat("/dev/sr0", &st) && S_ISBLK(st.st_mode))
-			add(v, "CD-ROM", "/dev/sr0");
-		if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev))
-			add(v, "Macintosh HD", MAC_VOLUME);
+        /* An empty SCSI CD drive can have a device node. Only advertise media. */
+		FILE *size = fopen("/sys/block/sr0/size", "r");
+		if (size) {
+			unsigned long sectors;
+			if (fscanf(size, "%lu", &sectors) == 1 && sectors && !stat("/dev/sr0", &st) &&
+			    S_ISBLK(st.st_mode))
+				add(v, "CD-ROM", "/dev/sr0");
+			fclose(size);
+		}
+	} else if (v->volume) {
+		add(v, "Applications", APPS);
+		add(v, "Library", "/usr/share");
+		add(v, "Users", "/home");
+		add(v, "System", "/usr");
 	}
 	if (!strcmp(v->path, APPS)) {
 		static const char *profiles[] = {PROFILES "/Photoshop", PROFILES "/SimpleText"};
@@ -189,7 +201,7 @@ static void scan(View *v)
 			add(v, base(profiles[j]), profiles[j]);
 	}
 	struct dirent *e;
-	while ((e = readdir(d))) {
+	while (!v->volume && (e = readdir(d))) {
 		const char *s = e->d_name;
 		if ((!v->hidden && *s == '.') || !find_name_ok(s) || !strcmp(s, ".Trash"))
 			continue;
@@ -225,6 +237,7 @@ static void box(Surface *s, int x, int y, int w, int h, int color)
 	gfx_fill(s, r, color);
 	gfx_frame(s, r, C_BLACK);
 }
+#include "foldermarks.h"
 static void icon(Surface *s, Item *i, int x, int y, int small)
 {
 	if (i->mac.icon) {
@@ -241,8 +254,13 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 	}
 	int blue = palette_nearest(151, 192, 246), light = palette_nearest(213, 233, 255);
 	int folder = S_ISDIR(i->st.st_mode);
-	if (small) {
-		if (folder)
+	if (folder && i->shortcut && special_folder(s, i->name, x, y, small)) {
+		if (i->selected)
+			gfx_invert(s, rect_make(x, y, small ? 16 : 32, small ? 16 : 32));
+		return;
+	}
+    if (small) {
+        if (folder)
 			box(s, x, y + 2, 7, 5, blue);
 		box(s, x, y + (folder ? 4 : 1), folder ? 15 : 11, folder ? 10 : 14, folder ? blue : C_WHITE);
 		gfx_hline(s, x + 1, x + 10, y + 5, folder ? light : C_GRAY4);
@@ -271,12 +289,6 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 		gfx_hline(s, x + 1, x + 31, y + 12, C_WHITE);
 		gfx_vline(s, x + 1, y + 13, y + 28, light);
 		gfx_hline(s, x + 2, x + 31, y + 27, C_BLUE);
-		if (i->shortcut)
-			gfx_text(s, x + 12, y + 24,
-				 i->shortcut == home	? "H"
-				 : i->shortcut == share ? "M"
-							: "A",
-				 C_BLUE, 1);
 	} else {
 		box(s, x + 5, y + 1, 22, 29, C_WHITE);
 		for (int k = 0; k < 7; k++)
@@ -294,7 +306,8 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 }
 static int columns(View *v) { return v->mode >= F_NAME ? 1 : (v->win->s.w - 16) / 100; }
 static int rowheight(View *v) { return v->mode == F_ICONS ? 66 : v->mode == F_SMALL ? 46 : 20; }
-static int page(View *v) { return (v->win->s.h - 26) / rowheight(v); }
+static int bottom(View *v) { return v->win->s.h - (v->bar ? 20 : 0); }
+static int page(View *v) { return (bottom(v) - 26) / rowheight(v); }
 static int limit(View *v)
 {
 	int c = columns(v), m = (v->count + c - 1) / c - page(v);
@@ -317,7 +330,7 @@ static Rect cell(View *v, int n)
 }
 static int hit(View *v, int x, int y)
 {
-	if (v != views && y < 26)
+	if (v != views && (y < 26 || y >= bottom(v)))
 		return -1;
 	for (int k = v->count - 1; k >= 0; k--)
 		if (rect_contains(cell(v, k), x, y))
@@ -343,8 +356,7 @@ static void draw(View *v)
 	gfx_set_clip(s, all);
 	char text[512], name[256];
 	if (v == views) {
-		static const uint8_t pat[] = {128, 0, 8, 0, 128, 0, 8, 0};
-		gfx_pattern(s, all, pat, C_DESK_FG, C_DESK_BG);
+		patterns_paint(s);
 	} else {
 		gfx_fill(s, all, C_WHITE);
 		struct statvfs fs;
@@ -371,7 +383,15 @@ static void draw(View *v)
 		}
 		if (limit(v))
 			box(s, w - 16, 39 + (h - 71) * v->scroll / limit(v), 16, 16, C_WHITE);
-		gfx_set_clip(s, rect_make(0, 26, w - 16, h - 26));
+		if (v->bar) {
+			gfx_hline(s, 0, w - 16, h - 20, C_BLACK);
+			const char *path = v->volume ? "Macintosh HD" : v->path;
+			while (*path && gfx_text_width(path, 0) > w - 60)
+				path++;
+			gfx_text(s, 7, h - 6, "<", C_BLACK, 1);
+			gfx_text(s, 24, h - 6, path, C_BLACK, 0);
+		}
+		gfx_set_clip(s, rect_make(0, 26, w - 16, bottom(v) - 26));
 	}
 	for (int n = 0; n < v->count; n++) {
 		Item *i = v->items + n;
@@ -408,14 +428,29 @@ static void draw(View *v)
 		gfx_fill(s, r, C_WHITE);
 		gfx_frame(s, r, C_BLACK);
 		gfx_frame(s, rect_inset(r, 3), C_BLACK);
-		snprintf(text, sizeof text, "%s", v->prompt);
+		if (v->dialog == F_OPTIONS) {
+			gfx_text(s, x + 15, y + 21, "View Options", C_BLACK, 1);
+			const char *modes[] = {"Icons", "Small icons", "List"};
+			for (int k = 0; k < 3; k++) {
+				int on = k == v->new_mode - F_ICONS;
+				box(s, x + 15 + 110 * k, y + 30, 100, 22, on ? C_BLACK : C_WHITE);
+				gfx_text(s, x + 24 + 110 * k, y + 45, modes[k], on ? C_WHITE : C_BLACK, 0);
+			}
+			gfx_text(s, x + 15, y + 74, v->new_bar ? "[x] Show path bar" : "[ ] Show path bar",
+				 C_BLACK, 0);
+			gfx_text(s, x + 173, y + 74,
+				 v->new_hidden ? "[x] Show hidden files" : "[ ] Show hidden files", C_BLACK,
+				 0);
+			gfx_text(s, x + 15, y + 105, "This folder only", C_GRAY5, 0);
+		}
+		snprintf(text, sizeof text, "%s", v->dialog == F_OPTIONS ? "" : v->prompt);
 		int yy = y + 23;
 		for (char *p = strtok(text, "\n"); p; p = strtok(NULL, "\n")) {
 			fit(name, p, 323);
 			gfx_text(s, x + 15, yy, name, C_BLACK, 0);
 			yy += 18;
 		}
-		if (v->dialog != F_INFO && v->dialog != F_EMPTY) {
+		if (v->dialog != F_INFO && v->dialog != F_EMPTY && v->dialog != F_OPTIONS) {
 			box(s, x + 15, y + 40, 330, 24, v->replace ? C_BLACK : C_WHITE);
 			const char *p = v->input;
 			while (gfx_text_width(p, 0) > 312)
@@ -460,7 +495,7 @@ static void close_view(View *v)
 	free_items(v->items, v->count);
 	*v = (View){0};
 }
-static int open_folder(const char *path, int background)
+static int location(const char *path, int background, int hd)
 {
 	char *p = realpath(path, NULL);
 	if (!p)
@@ -472,7 +507,7 @@ static int open_folder(const char *path, int background)
 	}
 	View *v = NULL;
 	for (View *a = views; a < views + WINDOWS; a++) {
-		if (a->win && !strcmp(a->path, p)) {
+		if (a->win && a->volume == hd && (a == views) == background && !strcmp(a->path, p)) {
 			request(a, DESK_SELECT);
 			free(p);
 			return 0;
@@ -496,11 +531,17 @@ static int open_folder(const char *path, int background)
 	int n = v - views;
 	int width = conn.screen_w < 520 ? conn.screen_w - 32 : 470;
 	int height = conn.screen_h < 400 ? conn.screen_h - 100 : 292;
-	const char *title = !strcmp(v->path, "/")     ? "Linux"
-			    : !strcmp(v->path, home)  ? "Home"
-			    : !strcmp(v->path, trash) ? "Trash"
-			    : !strcmp(v->path, APPS)  ? "Applications"
-						      : base(v->path);
+	v->volume = hd;
+	const char *title = hd				     ? "Macintosh HD"
+			    : !strcmp(v->path, "/")	     ? "/"
+			    : !strcmp(v->path, MAC_VOLUME)   ? "Classic Mac HD"
+			    : !strcmp(v->path, "/home")	     ? "Users"
+			    : !strcmp(v->path, "/usr")	     ? "System"
+			    : !strcmp(v->path, "/usr/share") ? "Library"
+			    : !strcmp(v->path, home)	     ? "Home"
+			    : !strcmp(v->path, trash)	     ? "Trash"
+			    : !strcmp(v->path, APPS)	     ? "Applications"
+							     : base(v->path);
 	v->mode = F_ICONS;
 	if (background)
 		v->win = desk_window(&conn, conn.screen_w, conn.screen_h - conn.menubar_h, 0, conn.menubar_h,
@@ -516,6 +557,7 @@ static int open_folder(const char *path, int background)
 	draw(v);
 	return 0;
 }
+static int open_folder(const char *path, int background) { return location(path, background, 0); }
 static void refresh(void)
 {
 	for (View *v = views; v < views + WINDOWS; v++)
@@ -532,15 +574,23 @@ static void refresh(void)
 /* Match open_item's profile and installation identities. */
 static int box_path(View *v, Item *i, char *path)
 {
-	if (!i || !S_ISREG(i->st.st_mode) || path_of(v, i, path)) return 0;
-	if (below(path, PROFILES)) return 1;
+	if (!i || !S_ISREG(i->st.st_mode) || path_of(v, i, path))
+		return 0;
+	if (below(path, PROFILES))
+		return 1;
 	const char *ext = strrchr(path, '.');
-	if (ext && !strcasecmp(ext, ".macapp")) return 1;
-	if (memcmp(i->mac.type, "APPL", 4)) return 0;
-	if (below(path, share)) return 1;
-	if (!memcmp(i->mac.creator, "8BIM", 4)) strcpy(path, PROFILES "/Photoshop");
-	else if (!memcmp(i->mac.creator, "ttxt", 4)) strcpy(path, PROFILES "/SimpleText");
-	else return 0;
+	if (ext && !strcasecmp(ext, ".macapp"))
+		return 1;
+	if (memcmp(i->mac.type, "APPL", 4))
+		return 0;
+	if (below(path, share))
+		return 1;
+	if (!memcmp(i->mac.creator, "8BIM", 4))
+		strcpy(path, PROFILES "/Photoshop");
+	else if (!memcmp(i->mac.creator, "ttxt", 4))
+		strcpy(path, PROFILES "/SimpleText");
+	else
+		return 0;
 	return 1;
 }
 
@@ -588,7 +638,7 @@ static void open_item(View *v, Item *i)
 		return;
 	}
 	if (S_ISDIR(st.st_mode)) {
-		if (open_folder(p, 0))
+		if (location(p, 0, v == views && i->shortcut == volume))
 			failure(v);
 		return;
 	}
@@ -755,6 +805,15 @@ static void confirm_dialog(View *v)
 	v->dialog = 0;
 	if (cmd == F_INFO)
 		return;
+	if (cmd == F_OPTIONS) {
+		if (v->new_mode != F_NAME || v->mode < F_NAME)
+			v->mode = v->new_mode;
+		v->hidden = v->new_hidden;
+		v->bar = v->new_bar;
+		v->scroll = 0;
+		scan(v);
+		return;
+	}
 	if (cmd == F_EMPTY) {
 		if (find_empty(trash))
 			failure(v);
@@ -792,13 +851,288 @@ static void confirm_dialog(View *v)
 			break;
 		}
 }
+/* The command window belongs to Finder even when another app has focus.
+ * Collect names once on opening it. Never traverse the whole disk. */
+static View command;
+static int match;
+static const char *destinations[] = {"Macintosh HD", "Applications",   "Home",	    "Desktop",
+				     "Documents",    "Downloads",      "Mac Share", "Classic Mac HD",
+				     "Terminal",     "System Profiler"};
+static const char *paths[] = {"/", APPS, home, desktop, documents, downloads, share, MAC_VOLUME, NULL, NULL};
+enum { DESTS = sizeof paths / sizeof paths[0] };
+_Static_assert(F_CLASSIC - F_HD + 3 == DESTS && DESTS == sizeof destinations / sizeof destinations[0],
+	       "Finder destinations");
+static int go(int index, const char *path)
+{
+	if (index == F_CLASSIC - F_HD) {
+		struct stat st;
+		if (stat(MAC_VOLUME, &st) || !mac_volume(st.st_dev)) {
+			errno = ENODEV;
+			return -1;
+		}
+	}
+	if (!paths[index]) {
+		pid_t pid = fork();
+		if (!pid) {
+			const char *cmd = index == DESTS - 1 ? "system-profiler" : "deskterm";
+			if (!strcmp(cmd, "deskterm") && chdir(path))
+				_exit(1);
+			unsetenv("PWD");
+			execlp(cmd, cmd, (char *)NULL);
+			_exit(127);
+		}
+		return pid < 0 ? -1 : 0;
+	}
+	return location(paths[index], 0, index == 0);
+}
+static void copy_path(View *v, const char *path)
+{
+	struct {
+		struct desk_clip m;
+		struct desk_flavor f;
+		unsigned char text[FIND_PATH];
+	} msg = {0};
+	/* TEXT is MacRoman. Refuse paths which would paste as another name. */
+	unsigned n = 0;
+	while (*path) {
+		if ((unsigned char)*path < 128)
+			msg.text[n++] = *path++;
+		else {
+			int k;
+			for (k = 128; k < 256; k++) {
+				char bytes[4];
+				int len = vt_utf8_encode(vt_macroman_to_unicode(k), bytes);
+				if (!strncmp(path, bytes, len)) {
+					msg.text[n++] = k;
+					path += len;
+					break;
+				}
+			}
+			if (k == 256) {
+				message(v, "This path cannot be copied as MacRoman text.");
+				return;
+			}
+		}
+	}
+	msg.m.count = 1;
+	msg.m.h.type = DESK_CLIP_SET;
+	msg.m.h.len = sizeof msg.m + sizeof msg.f + ((n + 3) & ~3);
+	msg.f.type = DESK_CLIP_TEXT;
+	msg.f.len = n;
+	if (send(conn.fd, &msg, msg.m.h.len, MSG_NOSIGNAL) < 0)
+		failure(v);
+}
+static void paste_path(View *v)
+{
+	unsigned char *buf = malloc(DESK_CLIP_MSG_MAX);
+	if (!buf)
+		return;
+	int n = desk_get_clip(&conn, buf, DESK_CLIP_MSG_MAX);
+	if (n > 0 && !clip_check(buf, n)) {
+		struct desk_clip *m = (void *)buf;
+		unsigned char *p = (void *)(m + 1);
+		for (int j = 0; j < m->count; j++) {
+			struct desk_flavor f;
+			memcpy(&f, p, sizeof f);
+			p += sizeof f;
+			if (f.type == DESK_CLIP_TEXT) {
+				char result[FIND_PATH];
+				size_t used = strlen(v->input);
+				strcpy(result, v->input);
+				for (unsigned i = 0; i < f.len; i++) {
+					char bytes[4];
+					int len = vt_utf8_encode(vt_macroman_to_unicode(p[i]), bytes);
+					if (p[i] < 32 || used + len >= sizeof result)
+						goto done;
+					memcpy(result + used, bytes, len);
+					used += len;
+				}
+				result[used] = 0;
+				strcpy(v->input, result);
+				break;
+			}
+			p += (f.len + 3) & ~3;
+		}
+	}
+done:
+	free(buf);
+}
+static const char *candidate(int k) { return k < DESTS ? destinations[k] : command.items[k - DESTS].name; }
+static int next_match(int start, int step)
+{
+	int total = DESTS + command.count;
+	for (int n = 0; n < total; n++) {
+		start = (start + total + step) % total;
+		if (strcasestr(candidate(start), command.input))
+			return start;
+	}
+	return -1;
+}
+static void draw_command(void)
+{
+	View *v = &command;
+	Surface *s = &v->win->s;
+	Rect all = rect_make(0, 0, s->w, s->h);
+	gfx_fill(s, all, C_WHITE);
+	box(s, 12, 12, 376, 25, C_WHITE);
+	const char *p = v->input;
+	while (gfx_text_width(p, 0) > 360)
+		p++;
+	gfx_text(s, 18, 29, p, C_BLACK, 0);
+	gfx_vline(s, 19 + gfx_text_width(p, 0), 16, 33, C_BLACK);
+	int search = v->dialog == F_SEARCH;
+	char name[256];
+	fit(name,
+	    *v->prompt ? v->prompt
+	    : search   ? (match < 0 ? "No match" : candidate(match))
+		       : "Enter a folder path, such as / or ~/Documents",
+	    365);
+	gfx_text(s, 15, 57, name, C_BLACK, 1);
+	gfx_text(s, 15, 87, search ? "Up / Down to browse matches" : "Relative paths start in this folder",
+		 C_GRAY5, 0);
+	box(s, 252, 69, 67, 24, C_WHITE);
+	gfx_text(s, 265, 85, "Cancel", C_BLACK, 0);
+	box(s, 326, 69, 62, 24, C_WHITE);
+	gfx_frame(s, rect_make(324, 67, 66, 28), C_BLACK);
+	gfx_text(s, 341, 85, search ? "Open" : "Go", C_BLACK, 1);
+	desk_damage(v->win, all);
+}
+static void show_command(View *from, int cmd)
+{
+	View *v = &command;
+	if (v->win)
+		close_view(v);
+	strcpy(v->path, cmd == F_SEARCH ? APPS : from->path);
+	v->win = desk_window(&conn, 400, 106, -1, -1, cmd == F_SEARCH ? "Quick Search" : "Go to Folder",
+			     DESK_WF_FINDER);
+	if (!v->win) {
+		failure(from);
+		return;
+	}
+	if (cmd == F_SEARCH)
+		scan(v);
+	v->dialog = cmd;
+	match = 0;
+	draw_command();
+}
+static void command_event(struct desk_event e)
+{
+	View *v = &command;
+	int search = v->dialog == F_SEARCH;
+	if (e.kind == DESK_EV_CLOSE) {
+		close_view(v);
+		return;
+	}
+	if (e.kind == DESK_EV_MOUSE_DOWN && e.y >= 69 && e.y < 93 && e.x >= 252 && e.x < 388) {
+		e.code = e.x < 323 ? KEY_ESC : KEY_ENTER;
+	} else if (e.kind != DESK_EV_KEY || !e.value)
+		return;
+	*v->prompt = 0;
+	if (e.code == KEY_ESC || ((e.mods & DESK_MOD_META) && e.code == KEY_W)) {
+		close_view(v);
+		return;
+	}
+	if (e.code == KEY_ENTER) {
+		int ok = -1;
+		if (search) {
+			if (match < 0)
+				return;
+			if (match < DESTS)
+				ok = go(match, home);
+			else {
+				v->dialog = 0;
+				open_item(v, v->items + match - DESTS);
+				if (!v->dialog)
+					ok = 0;
+				v->dialog = F_SEARCH;
+			}
+		} else {
+			char path[FIND_PATH], *p = v->input;
+			if (!*p)
+				return;
+			if (*p == '/')
+				ok = open_folder(p, 0);
+			else if (!strcmp(p, "~"))
+				ok = open_folder(home, 0);
+			else {
+				int tilde = !strncmp(p, "~/", 2);
+				if (!find_join(path, tilde ? home : v->path, tilde ? p + 2 : p))
+					ok = open_folder(path, 0);
+			}
+		}
+		if (!ok) {
+			close_view(v);
+			return;
+		}
+		if (!*v->prompt)
+			snprintf(v->prompt, sizeof v->prompt, "%s", strerror(errno));
+	} else if (search && (e.code == KEY_UP || e.code == KEY_DOWN))
+		match = next_match(match, e.code == KEY_UP ? -1 : 1);
+	else {
+		size_t n = strlen(v->input);
+		if (e.mods & DESK_MOD_META) {
+			if (e.code == KEY_V)
+				paste_path(v);
+			else
+				return;
+		} else if (e.code == KEY_BACKSPACE && n) {
+			do
+				n--;
+			while (n && (v->input[n] & 0xc0) == 0x80);
+			v->input[n] = 0;
+		} else if (e.ch >= 32 && e.ch < 127 && n + 1 < sizeof v->input) {
+			v->input[n] = e.ch;
+			v->input[n + 1] = 0;
+		} else
+			return;
+		if (search)
+			match = next_match(-1, 1);
+	}
+	draw_command();
+}
+
 static void action(View *v, int cmd)
 {
 	Item *i = selected(v);
 	char p[FIND_PATH];
+	if (cmd == F_SEARCH || cmd == F_GO) {
+		show_command(v, cmd);
+		return;
+	}
 	if (v->dialog)
 		return;
+	if (cmd >= F_HD && cmd <= F_CLASSIC) {
+		if (go(cmd - F_HD, home))
+			failure(v);
+		return;
+	}
+	if (cmd == F_PATH || cmd == F_TERM) {
+		if (i && path_of(v, i, p)) {
+			failure(v);
+			return;
+		}
+		if (!i)
+			strcpy(p, v->path);
+		if (cmd == F_PATH)
+			copy_path(v, p);
+		else {
+			struct stat st;
+			if (stat(p, &st)) {
+				failure(v);
+				return;
+			}
+			if (!S_ISDIR(st.st_mode))
+				strcpy(p, v->path);
+			if (access(p, X_OK) || go(DESTS - 2, p))
+				failure(v);
+		}
+		return;
+	}
 	v->last = -1;
+	if (v->volume && (cmd == F_NEW || cmd == F_PASTE)) {
+		message(v, "Choose a folder first.");
+		return;
+	}
 	if ((cmd == F_NEW || cmd == F_PASTE) && (!strcmp(v->path, trash) || below(v->path, trash))) {
 		message(v, "Use Move to Trash to discard an item.");
 		return;
@@ -847,15 +1181,20 @@ static void action(View *v, int cmd)
 			open_item(v, i);
 		break;
 	case F_PARENT:
+		if (v->volume)
+			break;
+		if (!strcmp(v->path, APPS) || !strcmp(v->path, "/usr") || !strcmp(v->path, "/usr/share") ||
+		    !strcmp(v->path, "/home")) {
+			if (location("/", 0, 1))
+				failure(v);
+			break;
+		}
 		strcpy(p, v->path);
 		*strrchr(p, '/') = 0;
 		if (open_folder(*p ? p : "/", 0))
 			failure(v);
 		break;
-	case F_HOME:
-		if (open_folder(home, 0))
-			failure(v);
-		break;
+
 	case F_MEMORY:
 		if (box_path(v, i, p))
 			import_item(v, "settings", p);
@@ -887,6 +1226,20 @@ static void action(View *v, int cmd)
 		for (int n = 0; n < v->count; n++)
 			v->items[n].selected = !v->items[n].shortcut;
 		break;
+	case F_OPTIONS:
+		if (v == views) {
+			message(v, "Open a folder to change its view.");
+			break;
+		}
+		v->new_mode = v->mode >= F_NAME ? F_NAME : v->mode;
+		v->new_hidden = v->hidden;
+		v->new_bar = v->bar;
+		v->dialog = F_OPTIONS;
+		break;
+	case F_BAR:
+		if (v != views)
+			v->bar = !v->bar;
+		break;
 	case F_UNIX:
 		v->hidden = !v->hidden;
 		scan(v);
@@ -910,7 +1263,7 @@ static void key(View *v, struct desk_event e)
 			v->dialog = 0;
 		else if (e.code == KEY_ENTER)
 			confirm_dialog(v);
-		else if (v->dialog != F_INFO && v->dialog != F_EMPTY &&
+		else if (v->dialog != F_INFO && v->dialog != F_EMPTY && v->dialog != F_OPTIONS &&
 			 (e.code == KEY_BACKSPACE || (e.ch >= 32 && e.ch < 127))) {
 			if (v->replace)
 				v->input[0] = 0;
@@ -927,11 +1280,42 @@ static void key(View *v, struct desk_event e)
 		return;
 	}
 	if (e.mods & DESK_MOD_META) {
+		if (e.value == 1 && e.mods & DESK_MOD_SHIFT) {
+			int cmd = e.code == KEY_DOT ? F_UNIX
+				  : e.code == KEY_G ? F_GO
+				  : e.code == KEY_H ? F_HOME
+				  : e.code == KEY_A ? F_APPS
+				  : e.code == KEY_D ? F_DESKTOP
+				  : e.code == KEY_O ? F_DOCS
+				  : e.code == KEY_T ? F_TERM
+				  : e.code == KEY_C ? F_HD
+						    : 0;
+			if (cmd) {
+				action(v, cmd);
+				return;
+			}
+		}
+		if ((e.mods & DESK_MOD_ALT) && e.code == KEY_P) {
+			if (e.value == 1)
+				action(v, F_BAR);
+			return;
+		}
+		if (e.mods & DESK_MOD_ALT && e.code == KEY_C) {
+			if (e.value == 1)
+				action(v, F_PATH);
+			return;
+		}
+		if (e.mods & DESK_MOD_ALT && e.code == KEY_L) {
+			if (e.value == 1)
+				action(v, F_DOWNLOADS);
+			return;
+		}
 		static const int cmds[KEY_MAX + 1] = {
-		    [KEY_N] = F_NEW,	 [KEY_O] = F_OPEN,    [KEY_I] = F_INFO, [KEY_D] = F_DUP,
-		    [KEY_M] = F_ALIAS,	 [KEY_Y] = F_PUTBACK, [KEY_F] = F_FIND, [KEY_BACKSPACE] = F_TRASH,
-		    [KEY_C] = F_COPY,	 [KEY_V] = F_PASTE,   [KEY_A] = F_ALL,	[KEY_UP] = F_PARENT,
-		    [KEY_DOWN] = F_OPEN, [KEY_R] = F_REFRESH};
+		    [KEY_1] = F_ICONS,	 [KEY_2] = F_NAME, [KEY_J] = F_OPTIONS,	      [KEY_N] = F_NEW,
+		    [KEY_O] = F_OPEN,	 [KEY_I] = F_INFO, [KEY_D] = F_DUP,	      [KEY_M] = F_ALIAS,
+		    [KEY_Y] = F_PUTBACK, [KEY_F] = F_FIND, [KEY_BACKSPACE] = F_TRASH, [KEY_C] = F_COPY,
+		    [KEY_V] = F_PASTE,	 [KEY_A] = F_ALL,  [KEY_UP] = F_PARENT,	      [KEY_DOWN] = F_OPEN,
+		    [KEY_R] = F_REFRESH};
 		if (e.code == KEY_W)
 			close_view(v);
 		else if (e.code <= KEY_MAX && cmds[e.code] && e.value == 1)
@@ -1002,7 +1386,7 @@ static void mouse(View *v, struct desk_event e)
 				return;
 			}
 		}
-		if (!strcmp(path, v->path))
+		if (!strcmp(path, v->path) || !strcmp(path, "/"))
 			return;
 		if (!strcmp(path, trash))
 			action(v, F_TRASH);
@@ -1016,6 +1400,16 @@ static void mouse(View *v, struct desk_event e)
 		Rect r = panel(s);
 		x -= r.x0;
 		y -= r.y0;
+		if (v->dialog == F_OPTIONS) {
+			if (y >= 30 && y < 52 && x >= 15 && x < 345)
+				v->new_mode = F_ICONS + (x - 15) / 110;
+			if (y >= 57 && y < 82 && x >= 15 && x < 345) {
+				if (x < 170)
+					v->new_bar = !v->new_bar;
+				else
+					v->new_hidden = !v->new_hidden;
+			}
+		}
 		if (y >= 90 && y < 112) {
 			if (v->dialog == F_INFO && v->box_info && x >= 15 && x < 129) {
 				v->dialog = 0;
@@ -1025,6 +1419,13 @@ static void mouse(View *v, struct desk_event e)
 			else if (x >= 168 && x < 242)
 				v->dialog = 0;
 		}
+		return;
+	}
+	if (v->bar && y >= bottom(v) && x < s->w - 16) {
+		if (x < 23)
+			action(v, F_PARENT);
+		else
+			action(v, F_GO);
 		return;
 	}
 	if (v != views && x >= s->w - 16) {
@@ -1121,6 +1522,14 @@ int desk_finder_main(void)
 		return 1;
 	if ((mkdir(trash, 0700) && errno != EEXIST) || lstat(trash, &st) || !S_ISDIR(st.st_mode))
 		return 1;
+	if (find_join(documents, home, "Documents") || find_join(downloads, home, "Downloads"))
+		return 1;
+	const char *folders[] = {"Documents", "Downloads", "Pictures", "Music", "Movies", "Public"};
+	for (unsigned j = 0; j < sizeof folders / sizeof folders[0]; j++) {
+		char path[FIND_PATH];
+		if (!find_join(path, home, folders[j]))
+			mkdir(path, 0700);
+	}
 	if (!stat(MAC_VOLUME, &st) && mac_index("/dev/sdc", st.st_dev))
 		fprintf(stderr, "Finder: cannot index HFS snapshot\n");
 	signal(SIGCHLD, SIG_IGN);
@@ -1129,7 +1538,10 @@ int desk_finder_main(void)
 			   {136, 222, 140}, {130, 202, 255}, {191, 157, 254}, {200, 200, 200}};
 	for (int n = 0; n < 8; n++)
 		colors[n] = palette_nearest(shades[n][0], shades[n][1], shades[n][2]);
-	if (desk_connect(&conn, "Finder") || open_folder(desktop, 1) || open_folder(home, 0))
+	if (desk_connect(&conn, "Finder"))
+		return 1;
+	patterns_init(&conn, home);
+	if (open_folder(desktop, 1))
 		return 1;
 	if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev)) {
 		menu_items(MAC_VOLUME "/System Folder/Apple Menu Items", DESK_APPLE_ITEM);
@@ -1155,6 +1567,14 @@ int desk_finder_main(void)
 						draw(v);
 					}
 				}
+			continue;
+		}
+		if (patterns_event(&e)) {
+			draw(views);
+			continue;
+		}
+		if (command.win && e.h.win == command.win->id) {
+			command_event(e);
 			continue;
 		}
 		View *v = lookup(e.h.win);

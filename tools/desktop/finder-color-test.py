@@ -20,13 +20,15 @@ def check(name, passed):
 
 
 def photoshop(number, depth):
-    d.click(750, 240, True)
+    d.click(750, 240)
+    d.key("meta_l-shift-h")
+    d.key("meta_l-shift-a")
     d.click(119, 152, True)
     log = f"/var/log/macbox-app-mac-Photoshop-{number}.log"
     check(f"Photoshop starts at {depth} bits", d.wait_log(log, f"{depth} bpp", 30, 1))
     d.screen(f"loading-{depth}")
     check("Snapshot restored", d.wait_log(log, 'restore: first idle point .*"Photoshop"', 90))
-    check("Separate snapshot cache", f"Photoshop-desk-{depth}/" in d.sh(f"grep 'from the snapshot' {log}"))
+    check("Separate snapshot cache", f"Photoshop-desk-{depth}-ram48/" in d.sh(f"grep 'from the snapshot' {log}"))
     time.sleep(2)
     width, _, pixels = d.screen(f"ready-{depth}")
     # The 800x600 Photoshop layout places the color picker along the bottom.

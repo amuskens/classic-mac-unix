@@ -313,6 +313,7 @@ int desk_term_main(void)
 	vt.reply = queue;
 	vt.history = save_row;
 	palette_init();
+	gfx_fixed_cells();
 	static const int ansi[] = {0,	     0xb00000, 0x007000, 0x996600, 0x0033bb, 0x990099,
 				   0x007777, 0xcccccc, 0x666666, 0xff3333, 0x009933, 0xcc9900,
 				   0x3366ff, 0xcc33cc, 0x009999, 0xffffff};

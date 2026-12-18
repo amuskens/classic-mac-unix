@@ -21,9 +21,6 @@ int wm_ptr_x, wm_ptr_y;
 static int next_id = 1;
 
 /* ------------------------------------------------------------- artwork */
-/* All original: a neutral cube emblem (no Apple logo), a generic arrow, a
- * sparse dot desktop pattern. */
-
 static const char *const emblem[] = {
 	"......k......",
 	"....kkakk....",
@@ -130,6 +127,7 @@ void wm_apple_item(const struct desk_apple_item *item, int panel)
 		apple_items[n_apple++] = *item;
 }
 
+static int finder;
 static Menu alternate[] = {
     {"File",
      {
@@ -153,10 +151,11 @@ static Menu alternate[] = {
 	 {"Copy", F_COPY, 1},
 	 {"Paste", F_PASTE, 1},
 	 {"Select All", F_ALL, 1},
+	 {"Copy Pathname", F_PATH, 1},
 	 {"-", 0, 0},
 	 {"Show Clipboard", CMD_SHOWCLIP, 1},
      },
-     5},
+     6},
     {"View",
      {
 	 {"by Icon", F_ICONS, 1},
@@ -168,8 +167,10 @@ static Menu alternate[] = {
 	 {"by Label", F_LABEL, 1},
 	 {"-", 0, 0},
 	 {"Show / Hide Unix Files", F_UNIX, 1},
+     {"Show / Hide Path Bar", F_BAR, 1},
+     {"Show View Options...", F_OPTIONS, 1},
      },
-     9},
+     11},
     {"Label",
      {
 	 {"None", F_LABEL0 + 0, 1},
@@ -182,29 +183,45 @@ static Menu alternate[] = {
 	 {"Project 2", F_LABEL0 + 7, 1},
      },
      8},
+    {"Go",
+     {
+	 {"Enclosing Folder", F_PARENT, 1},
+     {"Macintosh HD", F_HD, 1},
+	 {"Applications", F_APPS, 1},
+	 {"Home", F_HOME, 1},
+	 {"Desktop", F_DESKTOP, 1},
+	 {"Documents", F_DOCS, 1},
+	 {"Downloads", F_DOWNLOADS, 1},
+	 {"Mac Share", F_SHARE, 1},
+	 {"Classic Mac HD", F_CLASSIC, 1},
+	 {"-", 0, 0},
+	 {"Go to Folder...", F_GO, 1},
+	 {"Quick Search...", F_SEARCH, 1},
+	 {"Open in Terminal", F_TERM, 1},
+     },
+     13},
     {"Special",
      {
 	 {"Clean Up", F_CLEAN, 1},
 	 {"Empty Trash...", F_EMPTY, 1},
 	 {"Refresh", F_REFRESH, 1},
-	 {"Home", F_HOME, 1},
 	 {"-", 0, 0},
 	 {"Restart", CMD_RESTART, 1},
 	 {"Shut Down", CMD_SHUTDOWN, 1},
      },
-     7},
+     6},
 };
 static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
 		  { "Terminal", CMD_TERMINAL, 1 }, { "Clock", CMD_CLOCK, 1 },
-		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 } }, 6 },
+		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 7 },
 	{ "File", { { "Close Window", CMD_CLOSE, 1 } }, 1 },
 	{ "Edit", { { "Undo", 0, 0 }, { "-", 0, 0 }, { "Cut", 0, 0 }, { "Copy", F_COPY, 0 },
 		    { "Paste", F_PASTE, 0 }, { "Clear", 0, 0 }, { "-", 0, 0 },
 		    { "Show Clipboard", CMD_SHOWCLIP, 1 } }, 8 },
 	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
 		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
-	{ "" }, { "" }, /* space for Finder menus */
+	{ "" }, { "" }, { "" }, /* space for Finder menus */
 	{ APPS_MENU, { { "No Applications", 0, 0 } }, 1 },	/* filled when it opens (apps_menu_fill) */
 	{ WINDOWS_MENU, { { 0 } }, 0 },	/* filled when it opens (windows_menu_fill) */
 };
@@ -388,11 +405,27 @@ static void draw_desktop(Rect clip)
 	gfx_pattern(wm_screen, clip, desk_pat, C_DESK_FG, C_DESK_BG);
 }
 
+/* Chicago includes the original Command key symbol. */
+static const char *shortcut(int cmd)
+{
+	static const char *keys[] = {
+	    [F_HD - F_NEW] = "Shift+C",	     [F_HOME - F_NEW] = "Shift+H", [F_APPS - F_NEW] = "Shift+A",
+	    [F_DESKTOP - F_NEW] = "Shift+D", [F_DOCS - F_NEW] = "Shift+O", [F_DOWNLOADS - F_NEW] = "Opt+L",
+	    [F_GO - F_NEW] = "Shift+G",	     [F_SEARCH - F_NEW] = "Space", [F_PATH - F_NEW] = "Opt+C",
+	    [F_TERM - F_NEW] = "Shift+T",    [F_OPTIONS - F_NEW] = "J",	   [F_ICONS - F_NEW] = "1",
+	    [F_NAME - F_NEW] = "2",	     [F_BAR - F_NEW] = "Opt+P",	   [F_UNIX - F_NEW] = "Shift+.",
+	    [F_NEW - F_NEW] = "N",	     [F_INFO - F_NEW] = "I",	   [F_OPEN - F_NEW] = "O",
+	    [F_DUP - F_NEW] = "D",	     [F_FIND - F_NEW] = "F",	   [F_COPY - F_NEW] = "C",
+	    [F_PASTE - F_NEW] = "V",	     [F_ALL - F_NEW] = "A",	   [F_REFRESH - F_NEW] = "R"};
+	return finder && cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
+}
+
 static void layout_menus(void)
 {
 	int x = 10;
 	for (int i = 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
+		if (i == APPSMENU && finder) { m->trect = (Rect){0}; continue; }
 		if (i < APPSMENU && m->title && !*m->title) { m->trect = (Rect){0}; continue; }
 		if (m->title == WINDOWS_MENU) {
 			m->trect = appmenu_trect();
@@ -405,7 +438,12 @@ static void layout_menus(void)
 		int bw = 0;
 		for (int k = 0; k < m->n; k++) {
 			int iw = gfx_text_width(m->items[k].label, 1);
-			if (iw > bw) bw = iw;
+			const char *key = shortcut(m->items[k].cmd);
+			if (key)
+				iw += 20 + gfx_text_width(gfx_rom_fonts() ? "\021" : "Cmd+", 1) +
+				      gfx_text_width(key, 1);
+			if (iw > bw)
+				bw = iw;
 		}
 		bw += 32;
 		int bx = m->trect.x0;
@@ -510,6 +548,7 @@ static void draw_menubar(Rect clip)
 	}
 	for (int i = end > 0 ? APPSMENU : 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
+		if (i == APPSMENU && finder) continue;
 		int on = (i == open_menu);
 		if (on)
 			gfx_fill(s, m->trect, C_BLACK);
@@ -529,7 +568,10 @@ static void draw_menubar(Rect clip)
 		} else {
 			static const char keys[] = "kabc";
 			uint8_t c[4] = { on ? C_WHITE : C_BLACK, C_FACE1, C_FACE2, C_FACE3 };
-			gfx_picture(s, m->trect.x0 + 6, 3, emblem, EMBLEM_H, keys, c);
+			if (gfx_rom_fonts())
+				gfx_text(s, m->trect.x0 + 7, 15, "\024", c[0], 1);
+			else
+				gfx_picture(s, m->trect.x0 + 6, 3, emblem, EMBLEM_H, keys, c);
 		}
 	}
 	/* A cold launch takes several seconds. Keep the existing desktop
@@ -617,7 +659,15 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 		}
 		gfx_text(s, left, ir.y0 + 12, it->label,
 			 !it->enabled ? C_GRAY3 : on ? C_WHITE : C_BLACK, 1);
-		if (open_menu == WINMENU && k == winmenu_front) {	/* check mark: the front window */
+		const char *key = shortcut(it->cmd);
+		if (key) {
+			const char *prefix = gfx_rom_fonts() ? "\021" : "Cmd+";
+			int x = ir.x1 - 10 - gfx_text_width(key, 1) - gfx_text_width(prefix, 1);
+			int ink = on ? C_WHITE : C_BLACK;
+			x = gfx_text(s, x, ir.y0 + 12, prefix, ink, 1);
+			gfx_text(s, x, ir.y0 + 12, key, ink, 1);
+		}
+	if (open_menu == WINMENU && k == winmenu_front) {	/* check mark: the front window */
 			uint8_t c = on ? C_WHITE : C_BLACK;
 			gfx_line(s, ir.x0 + 3, ir.y0 + 8, ir.x0 + 5, ir.y0 + 11, c);
 			gfx_line(s, ir.x0 + 5, ir.y0 + 11, ir.x0 + 10, ir.y0 + 4, c);
@@ -1288,7 +1338,6 @@ static void windows_menu_fill(void)
 static void appmenu_update(void)
 {
 	Win *f = wm_front();
-	static int finder;
 	if ((overview || desktop_window()) && wm_screen) {
 		hover = -1;
 		paint(overview ? screen_rect() : dock_area());
@@ -1298,7 +1347,7 @@ static void appmenu_update(void)
 	static Rect native_apps;
 	if (finder != next) {
 		finder = next;
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < APPSMENU - 1; i++) {
 			Menu tmp = menus[i + 1];
 			menus[i + 1] = alternate[i];
 			alternate[i] = tmp;
@@ -1431,6 +1480,7 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"Linux TCP/IP", CMD_TCPIP, 1};
 	panels.items[panels.n++] = (MenuItem){"Displays", CMD_DISPLAY, 1};
 	panels.items[panels.n++] = (MenuItem){"MacBox...", CMD_BOX, 1};
+	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Desktop Patterns...", F_PATTERNS, 1};
 	if (n_panel) panels.items[panels.n++] = (MenuItem){"Mac OS console only", 0, 0};
 	for (int k = 0; k < n_panel && panels.n < max && panels.n < MAX_ITEMS; k++) {
 		const char *name = panel_items[k].name;
@@ -1879,7 +1929,7 @@ void wm_button(int button, int down, uint32_t now)
 		}
 		menu_close();
 		if (cmd >= F_NEW && cmd <= F_LABEL7) {
-			Win *f = wm_front();
+			Win *f = cmd == F_PATTERNS ? desktop_window() : wm_front();
 			struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
 			if (f && (f->flags & (DESK_WF_FINDER | DESK_WF_TERMINAL))) plat_event(f, &ev);
 		} else if (cmd == CMD_CLOSE) {
@@ -1932,6 +1982,11 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	Win *w = wm_front();
 	/* Linux input codes F9, F12, Escape, Ctrl+1 through Ctrl+4. */
 	if (desktop_window() && tracking == TR_NONE && value == 1) {
+		if (code == 57 && (mods & DESK_MOD_META) && !overview) {
+			struct desk_event e = {.kind = DESK_EV_MENU, .code = F_SEARCH};
+			plat_event(desktop_window(), &e);
+			return;
+		}
 		if (code == 67 || (overview && code == 1)) {
 			overview = !overview;
 			hover = -1;
