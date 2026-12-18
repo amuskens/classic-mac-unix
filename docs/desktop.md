@@ -772,3 +772,25 @@ a read-only CD. See [Networking](networking.md) for a browser example.
 
 Run `python3 tools/desktop/test-archives.py` from the repository root for
 host archive checks and `make -C desktop test` for window management tests.
+
+### HyperCard on System 7 World
+
+The HyperCard 1.2.5 copy in Applications > Hypercard freezes in the
+“Where is Home?” dialog on the tested System 7.5.3 MacBox. Supplying the
+Home stack next to the executable lets it draw the first card, but it
+still stops responding. A sample during the freeze showed the Quadra ROM
+memory manager coalescing free blocks at ROM offset 0xe1b4. The cause of
+the invalid heap state is unresolved. Changing the Mac RAM to 8 MB or
+using indexed color did not restore interaction.
+
+With your own HyperCard 2.4.1 CD, run the Finder demo with
+`--interactive --cdrom /path/to/HyperCard241.iso`. Open CD-ROM, then the
+HyperCard volume in the installer Mac. Choose Software Installers >
+HyperCard Installer > Installer. Easy Install onto System 7 World includes
+the 68k application and Home stack. Quit the installer and wait for
+HyperCard.macapp in Linux Applications. Shut down the installer Mac,
+then open that shortcut. Keep the installed folder together.
+
+To check input, click Stack Kit on the Home stack, press Command-O, click
+Desktop and click Cancel. The file list should change to the volumes and
+then the dialog should close. This worked in the 800×600 direct-color demo.

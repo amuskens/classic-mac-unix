@@ -129,6 +129,15 @@ static void show_box(void)
 {
 	if (box_up || VideoMonitors.empty())
 		return;
+	// desk-local launches once, without the console restart supervisor.
+	if (getenv("MACBOX_DESKTOP_TARGET")) {
+		box_lines[0] = "The application is not responding.";
+		box_lines[2] = "You can wait or force this MacBox to quit.";
+		box_lines[3] = "Quitting loses unsaved changes in this Mac.";
+		box_lines[4] = "Open the application again from Finder";
+		box_lines[5] = "to start a new session.";
+		box_lines[7] = "  Return  force quit";
+	}
 	monitor_desc *m = VideoMonitors[0];
 	const video_mode &mode = m->get_current_mode();
 	static const int bpp_of[] = { 1, 2, 4, 8, 16, 32 };
@@ -165,6 +174,18 @@ static void show_box(void)
 						put_pixel(box_x + 16 + c * 8 + x, box_y + 16 + i * 16 + y, true);
 		}
 	box_up = true;
+}
+
+// The desktop compositor cannot discover this overlay in WindowList.
+// Called on the input thread, which also owns the watchdog dialog.
+bool CrashBoxBounds(int &left, int &top, int &right, int &bottom)
+{
+	if (!box_up) return false;
+	left = box_x;
+	top = box_y;
+	right = box_x + box_w;
+	bottom = box_y + box_h;
+	return true;
 }
 
 static void hide_box(void)

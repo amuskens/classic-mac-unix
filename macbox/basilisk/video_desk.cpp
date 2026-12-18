@@ -202,7 +202,15 @@ static void add_rect(desk_shape &m, uint32 a, int margin)
 // inside MenuSelect, so an idle-only hook would miss the entire gesture.
 static void publish_shape()
 {
+	extern bool CrashBoxBounds(int &, int &, int &, int &);
+	int left, top, right, bottom;
+	bool stalled = CrashBoxBounds(left, top, right, bottom);
+	// Once the WM activates this app it no longer accepts preview
+	// messages. Keep publishing normal regions after Escape.
+	if (stalled && target[0] && HasMacStarted() && target_front())
+		__atomic_store_n(&app_ready, 1, __ATOMIC_RELEASE);
 	bool preview = !__atomic_load_n(&app_ready, __ATOMIC_ACQUIRE);
+	if (preview && stalled) return;
 	// The cold producer exits before normal activation. Only sample an
 	// application window after the startup app owns the process name.
 	if (preview && (!HasMacStarted() || !target_front())) return;
@@ -215,7 +223,15 @@ static void publish_shape()
 	uint32 w = ReadMacInt32(0x9d6);
 	// Finder regains focus briefly during some launches (Photoshop).
 	static uint32 finder_since;
-	if (target[0] && !preview && ReadMacInt8(0x910) == 6 &&
+	if (stalled) {
+		// A hang can precede the first idle event. Give the recovery
+		// dialog focus even if the app was only a launch preview.
+		desk_rect &box = m.rects[m.count++];
+		box.left = left;
+		box.top = top;
+		box.right = right;
+		box.bottom = bottom;
+	} else if (target[0] && !preview && ReadMacInt8(0x910) == 6 &&
 	    !memcmp(Mac2HostAddr(0x911), "Finder", 6)) {
 		uint32 ticks = ReadMacInt32(0x16a);
 		if (!finder_since) finder_since = ticks;
