@@ -552,9 +552,36 @@ influence. Since the review:
 - **macbox-run --stop** signals the pid in `/run/macbox/NAME.pid` only if
   that process carries `MACBOX_RUN=NAME` in its environment (a pid reused
   after a crash is left alone).
+- **`/run` is root's, mode 0755** (third review, R2). It used to be a
+  plain `mount -t tmpfs`, so mode 1777: any user could make
+  `/run/cmdline-untrusted` (macbox-start then refused every console Mac
+  start) or make `/run/macbox` first, before any Mac had started (a first
+  login on the serial port), and get root to write pid files through
+  their links (`/etc/shadow` truncated to a pid) and rename root's lock
+  folder. `rootfs/init` now mounts `/run` with `mode=0755,nosuid,nodev`
+  (`/tmp` 1777 `nosuid,nodev`; the RAM `/var/log` 0755); rcS makes `/run`
+  and `/run/macbox` root's 0755 before anybody can log in; macbox,
+  macbox-run, macbox-supervise and the desktop's S49desktop refuse a
+  `/run/macbox` (or `/run/desk`) that is a link, not root's or writable by
+  others; the Remote Toolbox accepts only root's `/run/macbox` (it used to
+  accept one of the box's user). The supervisor checks that its log FIFO
+  really is a new FIFO before it opens it.
 - **The log** goes through `macbox-logcap` (an `awk` that writes at most
   4 MB and then reads and drops the rest): Mac code can make macbox print,
-  and `/var/log` is on the root file system. Log lines can still be forged
+  and `/var/log` is on the root file system. The logs are `0640
+  root:admin` (they were 0644: any local user could read another user's
+  Mac log, and Mac code could use it as a channel to them).
+- **`macbox-pid`**, run as root, lists a process only if it is called
+  `macbox` *and* runs `/usr/bin/macbox` (`/proc/PID/exe`); a user's own
+  script called `macbox` was listed before, and root's `macbox-restart`,
+  `mbpoke` and shutdown then acted on it. For other users the name is
+  enough, as before (they cannot read a sandboxed macbox's exe, and can
+  only act on their own processes).
+- **The supervisor's "The Mac was not started" screen** (exit 9) shows only
+  `REFUSING` lines macbox printed before its first `jumping into ROM` /
+  `resuming from the snapshot` line, without control characters. Before,
+  Mac code could print a `REFUSING` line of its own and `exit(9)`, and get
+  its text shown as a Linux screen until the restart keys. Log lines can still be forged
   by Mac code; the tests read the state they check from `/proc` and the file
   system where they can, and treat log lines only as the Mac's own account.
 
@@ -979,8 +1006,10 @@ unlimited log, `clone` with namespace flags, and a shorter shell denylist
 (5.1). Closed since the second review: E1 (links in the share), E2 (another
 Mac's Remote Toolbox), E3 (partition maps past 64 entries), E4 (instances
 without `#@user`), datagram socket pairs, the doas usage, the cards report
-in the home folder (5.2). What a
-hostile Mac, or someone at its Linux Terminal, can still do:
+in the home folder (5.2). Closed since the third review: R2 (`/run` was
+1777), readable logs, `macbox-pid` by name only, Mac text on the
+supervisor's exit-9 screen. What a hostile Mac, or someone at its Linux
+Terminal, can still do:
 
 - **Same uid as the user's other Macs.** All of a user's Macs (the console
   Mac, `macbox-run` instances with `#@user` that user) run as one uid.

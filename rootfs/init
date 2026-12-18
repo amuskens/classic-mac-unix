@@ -43,8 +43,13 @@ if [ -n "$rootdev" ] && [ -b "$rootdev" ] &&
         mount -o remount,rw,noatime / || echo "init: could not mount / read-write"
     fi
 fi
-mount -t tmpfs tmp /tmp
-mount -t tmpfs run /run
+# A tmpfs is world-writable (1777) unless told otherwise. /tmp should be;
+# /run and /var/log must not: root's scripts and macbox make fixed names in
+# them (/run/macbox/NAME.pid, the Remote Toolbox folders, /run/desk), and a
+# user who made /run/macbox or /run/desk first would own what root later
+# writes or connects to there (sandbox review 3, docs/sandbox.md 2.8).
+mount -t tmpfs -o mode=1777,nosuid,nodev tmp /tmp
+mount -t tmpfs -o mode=0755,nosuid,nodev run /run
 # a read-only root on disk: logs (macbox's, crash reports) go to RAM
-[ -n "$keep_ro" ] && mount -t tmpfs varlog /var/log
+[ -n "$keep_ro" ] && mount -t tmpfs -o mode=0755,nosuid,nodev varlog /var/log
 exec /sbin/init

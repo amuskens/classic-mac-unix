@@ -15,6 +15,12 @@ echo
 for s in protected_symlinks=1 protected_hardlinks=1 protected_regular=2 protected_fifos=2; do
     [ -w "/proc/sys/fs/${s%=*}" ] && echo "${s#*=}" > "/proc/sys/fs/${s%=*}"
 done
+# /run is root's and not world-writable (rootfs/init mounts it 0755; this
+# also covers an init that did not). Root's scripts and macbox use fixed
+# names under /run/macbox (pid files, the log FIFOs, locks, the Remote
+# Toolbox folders), so it is made now, root's, before anybody can log in.
+chown 0:0 /run && chmod 0755 /run
+mkdir -p -m 0755 /run/macbox && chown 0:0 /run/macbox && chmod 0755 /run/macbox
 
 # Disk boot (scripts/make-hda.sh): the kernel command line comes from
 # Penguin's prefs on the Mac boot volume. make-hda.sh keeps a copy on this

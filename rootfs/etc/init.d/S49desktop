@@ -20,6 +20,13 @@ if [ -z "$user" ] || [ -z "$uid" ] || [ "$uid" = 0 ] || [ -e /run/cmdline-untrus
     exit 0
 fi
 mkdir -p -m 0755 /run/desk
+# desk.log and the socket go here as root, and macbox-start trusts the
+# socket's owner: never in a folder somebody else made (sandbox review 3)
+if [ -L /run/desk ] || [ "$(stat -c %u /run/desk)" != 0 ]; then
+    echo "desk: /run/desk is not root's folder; not starting"
+    exit 0
+fi
+chmod 0755 /run/desk
 (
     cd /
     HOME=/root /usr/bin/desk -v -u "$user" -s /etc/desk/session > /run/desk/desk.log 2>&1 < /dev/null

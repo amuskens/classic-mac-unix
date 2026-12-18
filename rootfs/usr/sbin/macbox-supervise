@@ -51,6 +51,13 @@ window=${MACBOX_CRASH_WINDOW:-600}
 run=/run/macbox
 reports=/var/log/macbox
 mkdir -p "$run" "$reports"
+# root writes the pid files here: never in a folder a user made (sandbox review 3)
+if [ -L "$run" ] || [ "$(stat -c %u "$run")" != 0 ]; then
+    echo "macbox-supervise: $run is not root's folder; not starting the Mac" >&2
+    echo "macbox-supervise: $run is not root's folder; not starting the Mac" > /dev/console 2>/dev/null
+    exit 1
+fi
+chmod 0755 "$run"
 old=$(cat "$run/supervisor.pid" 2>/dev/null)
 if [ -n "$old" ] && [ "$old" != $$ ] && grep -q macbox-supervise "/proc/$old/cmdline" 2>/dev/null; then
     echo "macbox-supervise: already running (pid $old); not starting a second Mac" >&2
@@ -146,7 +153,12 @@ while :; do
     # macbox print without limit, and /var/log is on the root file system;
     # docs/sandbox.md). Through a FIFO, so that $! is macbox's own pid.
     fifo=$run/supervise.logfifo
-    rm -f "$fifo"; mkfifo -m 600 "$fifo"
+    rm -f "$fifo"
+    if ! mkfifo -m 600 "$fifo" || [ -L "$fifo" ] || [ ! -p "$fifo" ]; then
+        say "cannot make $fifo; not starting the Mac"
+        rm -f "$run/supervisor.pid"
+        exit 1
+    fi
     macbox-logcap "$log" < "$fifo" &
     capper=$!
     "$@" > "$fifo" 2>&1 &
@@ -181,7 +193,14 @@ while :; do
         # The sandbox refused to start the Mac (macbox_exit.h
         # MACBOX_EXIT_REFUSED; docs/sandbox.md): the same start would be
         # refused again. Show why and wait for the restart keys.
-        why=$(grep -E 'REFUSING|already running' "$log" | head -3)
+        # Only lines macbox printed before any Mac code ran: up to its
+        # first "jumping into ROM" / "resuming from the snapshot" line.
+        # Later lines may be the Mac's own (Mac code can make macbox print
+        # anything, then exit 9) and must not appear on Linux's own screen
+        # (sandbox review 3). No control characters reach the console.
+        why=$(awk '/^macbox: (jumping into ROM|resuming from the snapshot)/ { exit }
+                   /REFUSING|already running/ { print }' "$log" | head -3 | tr -d '\000-\010\013-\037\177')
+        [ -n "$why" ] || why="(no reason recorded before the Mac started; see the log)"
         say "the sandbox refused to start the Mac: $why"
         screen "The Mac was not started:" "$why" "" "Log: $log." \
                "To try again: hold Control-Option-Command-Escape, or run macbox-restart (as root)."

@@ -29,6 +29,9 @@ the root serial console ("rootshell"):
      another uid is never handed over (both through doas as user mac, the
      documented way). Mac B (macbox-run) has no Linux Terminal by default.
      The Linux Terminal of Mac A needs a yes to macbox's question (Return).
+  9. the third red-team round: /run and /run/macbox are root's 0755 and no
+     other user can make names in them (R2); the Macs' logs are 0640
+     root:admin; macbox-pid ignores another user's program called macbox.
 
 --nolandlock boots with "lsm=capability" (a kernel without Landlock): the
 console Mac must refuse to start, and start with "besteffort".
@@ -589,6 +592,34 @@ try:
          out.strip().replace("\n", " | "))
     sh("rm -f /etc/macbox/instances/wd? /etc/macbox/instances/ev? /etc/macbox/instances/third /etc/macbox/instances/fourth "
        "/home/mac/Mac/evil-state")
+    # ------------------------------------------------------------ review 3
+    # R2: /run is root's (mode 0755), so no other user can make names in it
+    out = sh("stat -c '%a %u %n' /run /run/macbox; grep ' /run ' /proc/mounts; "
+             "su -s /bin/sh -c 'touch /run/cmdline-untrusted; echo rc-touch=$?; mkdir /run/macbox2; echo rc-mkdir=$?; "
+             "ln -s /etc/shadow /run/macbox/x.pid; echo rc-ln=$?' nobody 2>&1; ls /run") or ""
+    note("== review 3, /run:\n" + out)
+    step("R2: /run and /run/macbox are root's, mode 755, nosuid,nodev",
+         "755 0 /run\n" in out and "755 0 /run/macbox" in out and re.search(r" /run tmpfs \S*nosuid,nodev", out) is not None,
+         out.split("\n")[2] if out.count("\n") > 2 else out)
+    step("R2: another user cannot make names in /run or /run/macbox",
+         "rc-touch=0" not in out and "rc-mkdir=0" not in out and "rc-ln=0" not in out and "cmdline-untrusted" not in out.split("rc-ln")[-1])
+    # minor: the Macs' logs are 0640 root:admin, not readable by other users
+    out = sh("stat -c '%a %U %G %n' /var/log/macbox.log /var/log/macbox-second.log; "
+             "su -s /bin/sh -c 'cat /var/log/macbox.log > /dev/null; echo rc-read=$?' nobody 2>&1") or ""
+    note("== review 3, logs:\n" + out)
+    step("logs are 0640 root:admin; another user cannot read them",
+         out.count("640 root admin") == 2 and "rc-read=0" not in out, out.strip().replace("\n", " | "))
+    # minor: a program merely called "macbox" is not listed by macbox-pid
+    out = sh("mkdir -p /tmp/fk && printf '#!/bin/sh\\nsleep 60\\n' > /tmp/fk/macbox && chmod 755 /tmp/fk/macbox; "
+             "su -s /bin/sh -c '/tmp/fk/macbox &' nobody; sleep 1; "
+             "echo fake=$(ps -o pid,user,comm | awk '$3 == \"macbox\" && $2 != \"mac\" { print $1 }'); "
+             "echo listed=$(macbox-pid); echo real=$(" + MACBOX_PIDS + " | tr '\\n' ' ')") or ""
+    note("== review 3, macbox-pid:\n" + out)
+    fake = re.search(r"fake=(\d+)", out)
+    listed = (re.search(r"listed=(.*)", out) or [None, ""])[1].split()
+    step("macbox-pid ignores another user's program called macbox",
+         bool(fake) and fake.group(1) not in listed and len(listed) >= 1, out.strip().replace("\n", " | "))
+    sh("pkill -f /tmp/fk/macbox; rm -rf /tmp/fk")
     note(sh("dmesg | grep -iE 'landlock|seccomp|audit|oops|segfault' | tail -10; free") or "")
     rc = 0 if all(ok for _, ok in results) else 1
 except SystemExit:

@@ -74,6 +74,12 @@ grep -q "^instance[[:space:]]\+$name\$" "$conf" || die "$conf needs the line 'in
 dir=/var/lib/macbox/$name
 mkdir -p /var/lib/macbox "$dir" /run/macbox
 chown 0:0 /var/lib/macbox "$dir"; chmod 0755 /var/lib/macbox "$dir"
+# root writes NAME.pid and NAME.logfifo here: never in a folder a user made
+# (with a world-writable /run a user could make /run/macbox first and point
+# NAME.pid at any file; sandbox review 3)
+[ ! -L /run/macbox ] && [ -d /run/macbox ] && [ "$(stat -c %u /run/macbox)" = 0 ] ||
+    die "/run/macbox is not root's folder; refusing"
+chmod 0755 /run/macbox
 uid=${ids%%:*}
 for d in state share; do
     [ -L "$dir/$d" ] && die "$dir/$d is a symbolic link"

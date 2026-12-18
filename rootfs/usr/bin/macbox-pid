@@ -3,9 +3,19 @@
 # used to print. With the sandbox (docs/sandbox.md) "pidof macbox" also
 # lists macbox-ns, macbox-init and macbox-pty (same executable); this lists
 # only the processes whose name is "macbox". Exit status 1 if there is none.
+#
+# The name alone proves nothing: anybody can run a program called macbox
+# (sandbox review 3: a user's /tmp/x/macbox was listed, and root's
+# macbox-restart and shutdown then acted on it). So for root, the process
+# must also run /usr/bin/macbox itself (/proc/PID/exe); a real macbox needs
+# root to start (it maps low memory). Other users cannot read the exe of a
+# sandboxed macbox (it is not dumpable) and can only act on their own
+# processes anyway, so for them the name is enough, as before.
+me=$(id -u)
 found=1
 for d in /proc/[0-9]*; do
     [ "$(cat "$d/comm" 2>/dev/null)" = macbox ] || continue
+    [ "$me" != 0 ] || [ "$(readlink "$d/exe" 2>/dev/null)" = /usr/bin/macbox ] || continue
     printf '%s%s' "${sep:-}" "${d#/proc/}"; sep=' '; found=0
 done
 [ $found = 0 ] && echo
