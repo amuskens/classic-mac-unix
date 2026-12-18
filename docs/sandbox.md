@@ -69,6 +69,33 @@ review showed that Mac code gets them too, with no user action. Therefore:
 `nolinuxterminal true` in `/etc/macbox/prefs` takes the shells' domain
 away from the console Mac too.
 
+**The desktop's session clipboard is a channel between Macs**
+(docs/desktop.md, "Clipboard"). Data now flows from one Mac to another
+and to the user's Linux programs, which it did not before. What limits it
+(rules in `desktop/src/clip.c`, enforced by desk, outside every box):
+
+- a Mac never asks for the clipboard; desk sends it only when the user
+  brings that Mac's window to the front (a click; not the Mac's own
+  `SELECT` or a new window). A Mac in the background does not see what
+  the user copies in another Mac or in Linux. A Mac the user brings
+  forward gets the current clipboard, as any Mac application would;
+- a Mac sets the clipboard only while its window is in front and the user
+  has pressed a key or button in it since, or up to 5 s after it lost the
+  front if nobody has set it since. A Mac in the background cannot plant
+  data for the user to paste elsewhere, nor overwrite a newer copy;
+- at most 10 sets a second, 65,532 bytes, the types `TEXT`, `styl` and
+  `PICT`, each once, checked by desk before it stores anything;
+- the data is never interpreted by desk beyond showing `TEXT` in Show
+  Clipboard (as ASCII), and never by `macpaste` beyond the MacRoman to
+  UTF-8 conversion. `PICT` and `styl` are handed from Mac to Mac as bytes:
+  a crafted `PICT` from a hostile Mac is parsed by QuickDraw in the Mac
+  that pastes it. Inside that Mac it is Mac code harming its own Mac (out
+  of scope above), but it is a way for one Mac's code to reach another's
+  memory with the user's help (Copy in A, Paste in B);
+- the user's own Linux programs (outside any box) read and set it freely,
+  as `macpaste` already read the Mac's clipboard. A Mac's shells cannot
+  reach the desktop's socket (private `/run`, cgroup check).
+
 **The red-team review** of the first version (verdict "do not merge") found
 three ways out that the layers below now close, and several weaker spots;
 each is listed with its fix and its test in section 5.1:
@@ -1112,6 +1139,12 @@ Terminal, can still do:
   but nothing more can be done without a secure attention key.
 - **Log lines can be forged** by Mac code (it can make macbox write
   anything to its stdout); they are the Mac's own account, not evidence.
+- **The session clipboard** (section 1): a Mac in front with the user
+  working in it can put any `TEXT`/`styl`/`PICT` there, 10 times a
+  second, and the next Mac the user brings forward gets it. A malformed
+  `PICT` or `styl` is parsed by the receiving Mac's QuickDraw or
+  TextEdit. Each set is logged in `/run/desk/desk.log` only at
+  `-v`; refusals, and each client's totals when it goes, always.
 - **The desktop window mode** (`desktop`, main's round 3) with every layer
   on was only booted here (5.1, 5.2), not run through its own tests; its
   Linux Terminal is off unless the prefs say `linuxterminalconfirm false`
