@@ -134,6 +134,9 @@ extern void PtyInstallDriver(void);
 // Remote Toolbox (rtb_macbox.cpp): .LinuxToolbox driver, EMUL_OPs 0x71E8-0x71EC
 extern bool RtbEmulOp(uint16 opcode, M68kRegisters *r);
 extern void RtbInstallDriver(void);
+extern void SoundInstallDriver(void);
+extern void SoundSignIn(M68kRegisters *);
+extern void SoundDefault(uint32);
 // desktop window (video_desk.cpp): the close box's Shut Down request
 extern void DeskIdlePoint(M68kRegisters *r);
 extern bool desk_window_mode;
@@ -145,6 +148,12 @@ extern void OpenDocPrepare(void);
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
 	snapshot_emulop_depth++;		// macbox snapshot: safe point only at depth 0
+	if (opcode == 0x71f1) {
+		// 16 saved registers, SR, PC, then the SoundDispatch return PC.
+		if (r->d[0] == 0x05180014) SoundDefault((uint32)r + 70);
+		snapshot_emulop_depth--;
+		return;
+	}
 	if (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||	// .LinuxPTY, Remote Toolbox
 	    OpenDocEmulOp((uint16)opcode, r)) {					// _Launch patch
 		snapshot_emulop_depth--;
@@ -154,7 +163,10 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	if ((uint16)opcode == M68K_EMUL_OP_INSTALL_DRIVERS) {
 		PtyInstallDriver();
 		RtbInstallDriver();				// Remote Toolbox
+		SoundInstallDriver();
 	}
+	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 1)
+		SoundSignIn(r);
 	snapshot_emulop_depth--;
 	snapshot_emulop_done((uint16)opcode, r);	// macbox snapshot: idle safe point
 	// desktop window's close box (video_desk.cpp): at the same safe point

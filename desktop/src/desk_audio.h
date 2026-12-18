@@ -1,0 +1,287 @@
+/* Included by server.c. Mix bounded client queues on the desktop clock.
+ * The optional QEMU forward is local to the emulated NIC. One byte
+ * identifies each fixed-size unsigned mono block on the host stream. */
+enum { SOUND_W = 392, SOUND_H = 226, PACKET = 1 + DESK_FRAMES };
+enum { INPUT_OFF, INPUT_MIC, INPUT_TONE };
+static struct {
+	Win *panel;
+	int enabled, fd, ready, input, gain, volume, mute, test, drag;
+	int output_peak, input_peak, sent, received, permission;
+	uint32_t next, retry, refresh, request;
+	uint8_t tx[PACKET], rx[PACKET], mic[4][DESK_FRAMES];
+	unsigned read, count;
+	unsigned phase, test_phase;
+	pid_t owner;
+} sound = {.fd = -1, .volume = 65, .gain = 100};
+
+static void sound_init(void)
+{
+	FILE *f = fopen("/proc/cmdline", "r");
+	char word[128];
+	if (!f) return;
+	while (fscanf(f, "%127s", word) == 1)
+		if (!strcmp(word, "copland-audio")) sound.enabled = 1;
+	fclose(f);
+}
+
+static void sound_disconnect(uint32_t now)
+{
+	if (sound.fd >= 0) close(sound.fd);
+	sound.fd = -1;
+	sound.permission = 0;
+	if (sound.input == INPUT_MIC) sound.input = INPUT_OFF;
+	sound.sent = sound.received = sound.ready = 0;
+	sound.retry = now + 3000;
+	sound.owner = 0;
+	sound.count = 0;
+}
+
+static void sound_link(uint32_t now)
+{
+	if (!sound.enabled || (int)(now - sound.retry) < 0 || sound.fd >= 0) return;
+	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(19071)};
+	inet_pton(AF_INET, "10.0.2.100", &a.sin_addr);
+	sound.fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	int on = 1;
+	if (sound.fd < 0 || setsockopt(sound.fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) ||
+	    (connect(sound.fd, (struct sockaddr *)&a, sizeof a) && errno != EINPROGRESS)) {
+		sound_disconnect(now);
+		return;
+	}
+	sound.retry = now + 3000;
+}
+
+static int scaled(int sample, int gain)
+{
+	int n = (sample - 128) * gain / 100;
+	return n > 127 ? 255 : n < -128 ? 0 : n + 128;
+}
+
+static int sound_wave(unsigned *phase)
+{
+	*phase = (*phase + 440) % 22050;
+	return 128 + (abs((int)*phase - 11025) - 5512) / 100;
+}
+
+static void sound_packet(Client *c, struct desk_pcm *p)
+{
+	if (p->frames && c->queued < 3) {
+		c->pcm[(c->next + c->queued) % 3] = *p;
+		c->queued++;
+		if ((int)(sound.next - now_ms()) > 17) sound.next = now_ms();
+	}
+	if (!p->capture) return;
+	Win *front = wm_front();
+	int allowed = front && front->cl == c && !front->phase && !front->shaded;
+	uint32_t now = now_ms();
+	int mic = allowed && sound.input == INPUT_MIC && sound.ready && sound.permission == 1;
+	if (mic) {
+		if (sound.owner != c->pid || (uint32_t)(now - sound.request) > 100)
+			sound.count = 0;
+		sound.owner = c->pid;
+		sound.request = now;
+		if ((int)(sound.next - now) > 17) sound.next = now;
+	}
+	/* Keep the guest clock running, with silence when input is off or
+	 * another application has focus. Never echo another Mac's output. */
+	p->frames = DESK_FRAMES;
+	p->capture = 0;
+	for (int i = 0; i < DESK_FRAMES; i++) {
+		int sample = mic && sound.count ? sound.mic[sound.read][i] : 128;
+		if (allowed && sound.input == INPUT_TONE) sample = sound_wave(&sound.phase);
+		p->samples[i] = scaled(sample, sound.gain);
+	}
+	if (mic && sound.count) {
+		sound.read = (sound.read + 1) % 4;
+		sound.count--;
+	}
+	send_msg(c, p, sizeof *p, -1);
+}
+
+static void sound_meter(Surface *s, int y, int peak)
+{
+	for (int i = 0; i < 12; i++) {
+		Rect b = rect_make(268 + i * 9, y, 7, 11);
+		gfx_frame(s, b, C_BLACK);
+		if (peak > i * 10) gfx_fill(s, b, gfx_screen_bits == 1 ? C_BLACK : i > 9 ? C_RED : C_BLUE);
+	}
+}
+
+static void sound_draw(void)
+{
+	Win *w = sound.panel;
+	if (!w) return;
+	Surface surface, *s = &surface;
+	surface_init(s, w->buf, SOUND_W, SOUND_H, SOUND_W);
+	gfx_fill(s, s->clip, C_WHITE);
+	gfx_text(s, 15, 21, "Sound output", C_BLACK, 1);
+	gfx_text(s, 139, 21, sound.ready ? "Mac speakers via QEMU" :
+		 sound.enabled ? "Waiting for audio bridge" : "No audio bridge", C_BLACK, 0);
+	for (int j = 0; j < 2; j++) {
+		int y = j ? 152 : 45;
+		gfx_text(s, 15, y + 4, j ? "Input gain" : "Volume", C_BLACK, 0);
+		gfx_frame(s, rect_make(100, y - 2, 146, 5), C_BLACK);
+		int x = 100 + (j ? sound.gain / 2 : sound.volume) * 145 / 100;
+		gfx_fill(s, rect_make(x - 4, y - 8, 9, 17), C_WHITE);
+		gfx_frame(s, rect_make(x - 4, y - 8, 9, 17), C_BLACK);
+		gfx_vline(s, x, y - 4, y + 5, C_BLACK);
+		sound_meter(s, y - 5, j ? sound.input_peak : sound.output_peak);
+	}
+	gfx_frame(s, rect_make(16, 65, 12, 12), C_BLACK);
+	if (sound.mute) {
+		gfx_line(s, 16, 65, 27, 76, C_BLACK);
+		gfx_line(s, 16, 76, 27, 65, C_BLACK);
+	}
+	gfx_text(s, 36, 76, "Mute", C_BLACK, 0);
+	gfx_frame(s, rect_make(267, 60, 109, 23), C_BLACK);
+	gfx_text(s, 282, 76, "Test Sound", C_BLACK, 1);
+	gfx_hline(s, 14, SOUND_W - 14, 92, C_BLACK);
+	gfx_text(s, 15, 111, "Sound input", C_BLACK, 1);
+	const char *labels[] = {"Off", "Microphone", "Test tone"};
+	for (int i = 0; i < 3; i++) {
+		int x = 22 + 118 * i;
+		gfx_circle(s, x, 127, 6, C_BLACK);
+		if (i == sound.input) gfx_fill(s, rect_make(x - 2, 125, 5, 5), C_BLACK);
+		gfx_text(s, x + 12, 131, labels[i], i == INPUT_MIC && !sound.ready ? C_GRAY4 : C_BLACK, 0);
+	}
+	gfx_hline(s, 14, SOUND_W - 14, 173, C_BLACK);
+	const char *status = sound.input == INPUT_OFF ? "Microphone off. Recordings will be silent." :
+		sound.input == INPUT_TONE ? "Test tone selected. No microphone is used." :
+		sound.permission < 0 ? "Microphone denied. Check host permissions." :
+		!sound.permission ? "Approve microphone access on the host Mac." :
+		"Microphone on for the front MacBox only.";
+	gfx_text(s, 15, 193, status, C_BLACK, 0);
+	gfx_text(s, 15, 213, "Mono, 22 kHz. Changes take effect immediately.", C_BLACK, 0);
+	wm_damage(w, s->clip);
+}
+
+static void sound_open(void)
+{
+	if (sound.panel) { wm_select(sound.panel); return; }
+	uint8_t *buf = calloc(SOUND_W, SOUND_H);
+	if (!buf) return;
+	sound.panel = wm_create(SOUND_W, SOUND_H, (screen.w - SOUND_W)/2, 52,
+				"Sound", 0, buf, SOUND_W, NULL, WK_AUDIO);
+	if (!sound.panel) free(buf);
+	else sound_draw();
+}
+
+static void sound_event(struct desk_event *e)
+{
+	if (e->kind == DESK_EV_CLOSE) {
+		sound.panel = NULL;
+		sound.drag = 0;
+		return;
+	}
+	int x = e->x, y = e->y;
+	if (e->kind == DESK_EV_MOUSE_DOWN) {
+		if (x >= 94 && x <= 251 && abs(y - 45) <= 10) sound.drag = 1;
+		else if (x >= 94 && x <= 251 && abs(y - 152) <= 10) sound.drag = 2;
+		else if (x >= 14 && x < 82 && y >= 61 && y < 82) sound.mute ^= 1;
+		else if (x >= 267 && x < 376 && y >= 60 && y < 83) sound.test = 24;
+		else if (x >= 14 && x < 368 && y >= 117 && y < 139) {
+			int input = (x - 14) / 118;
+			if (input != INPUT_MIC || sound.ready) {
+				sound.input = input;
+				sound.owner = 0;
+				sound.permission = 0;
+			}
+		}
+	} else if (e->kind != DESK_EV_MOUSE_UP && e->kind != DESK_EV_MOUSE_MOVE) return;
+	if (sound.drag) {
+		int v = x < 100 ? 0 : x > 245 ? 100 : (x - 100) * 100 / 145;
+		if (sound.drag == 1) sound.volume = v;
+		else sound.gain = 2 * v;
+	}
+	if (e->kind == DESK_EV_MOUSE_UP) sound.drag = 0;
+	if (sound.test) sound.next = now_ms();
+	sound_draw();
+}
+
+static int sound_timeout(uint32_t now, int timeout)
+{
+	int t = (int)(sound.next - now);
+	if (!sound.next || t < 0) t = 0;
+	return timeout < 0 || timeout > t ? t : timeout;
+}
+
+static void sound_tick(uint32_t now)
+{
+	if (sound.next && (int)(now - sound.next) < 0) return;
+	sound_link(now);
+	int mix[DESK_FRAMES] = {0};
+	int active = sound.test != 0;
+	for (int j = 0; j < MAX_CLIENTS; j++) {
+		Client *c = clients[j];
+		if (!c || !c->queued) continue;
+		struct desk_pcm *b = &c->pcm[c->next];
+		for (int i = 0; i < b->frames; i++) mix[i] += b->samples[i] - 128;
+		c->queued--;
+		c->next = (c->next + 1) % 3;
+		active = 1;
+	}
+	if (sound.test) {
+		sound.test--;
+		for (int i = 0; i < DESK_FRAMES; i++) mix[i] += sound_wave(&sound.test_phase) - 128;
+	}
+	Win *front = wm_front();
+	int authorize = sound.input == INPUT_MIC && sound.ready && !sound.permission;
+	int capture = sound.input == INPUT_MIC && sound.permission == 1 && front && front->cl &&
+		      front->cl->pid == sound.owner && (uint32_t)(now - sound.request) < 100;
+	if (!capture) {
+		sound.owner = 0;
+		sound.count = 0;
+	}
+	if (!sound.sent && (active || capture || authorize || (sound.enabled && !sound.ready))) {
+		sound.tx[0] = capture ? 'M' : active ? 'P' : authorize ? 'A' : '?';
+		for (int i = 0; i < DESK_FRAMES; i++) {
+			int sample = scaled(128 + mix[i], sound.mute ? 0 : sound.volume);
+			sound.tx[i+1] = sample;
+			if (abs(sample - 128) > sound.output_peak) sound.output_peak = abs(sample - 128);
+		}
+		if (sound.fd >= 0) sound.sent = PACKET;
+	}
+	if (sound.fd >= 0 && sound.sent) {
+		int n = send(sound.fd, sound.tx + PACKET - sound.sent, sound.sent, MSG_NOSIGNAL);
+		if (n > 0) sound.sent -= n;
+		else if (n < 0 && errno != EAGAIN && errno != EINTR && errno != ENOTCONN)
+			sound_disconnect(now);
+	}
+	for (int k = 0; sound.fd >= 0 && k < 4; k++) {
+		int n = recv(sound.fd, sound.rx + sound.received, PACKET - sound.received, MSG_DONTWAIT);
+		if (n <= 0) {
+			if (!n || (errno != EAGAIN && errno != EINTR && errno != ENOTCONN))
+				sound_disconnect(now);
+			break;
+		}
+		sound.received += n;
+		if (sound.received != PACKET) continue;
+		sound.received = 0;
+		sound.ready = 1;
+		if (sound.input == INPUT_MIC && sound.rx[0] == 'X') sound.permission = -1;
+		if (authorize && sound.rx[0] == 'A') sound.permission = 1;
+		if (capture && sound.rx[0] == 'M' && sound.count < 4) {
+			uint8_t *b = sound.mic[(sound.read + sound.count++) % 4];
+			memcpy(b, sound.rx + 1, DESK_FRAMES);
+			for (int i = 0; i < DESK_FRAMES; i++) {
+				int peak = abs(b[i] - 128);
+				if (peak > sound.input_peak) sound.input_peak = peak;
+			}
+		}
+	}
+	if (sound.fd >= 0 && !sound.ready && (int)(now - sound.retry) >= 0)
+		sound_disconnect(now);
+	if ((int)(now - sound.refresh) >= 0) {
+		if (sound.panel && wm_front() == sound.panel) sound_draw();
+		sound.input_peak /= 2;
+		sound.output_peak /= 2;
+		sound.refresh = now + 150;
+	}
+	if (active || capture || sound.sent || (sound.fd >= 0 && !sound.ready)) {
+		static unsigned fraction;
+		fraction += 1000 * DESK_FRAMES;
+		sound.next += fraction / 22050;
+		fraction %= 22050;
+		if ((int)(now - sound.next) >= 0) sound.next = now + 16;
+	} else sound.next = now + (sound.panel || authorize ? 100 : 1000);
+}

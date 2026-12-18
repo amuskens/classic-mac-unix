@@ -11,7 +11,7 @@ import os, re, socket, subprocess, threading, time
 
 class Desk:
     def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
-                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None):
+                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None, audio_socket=None):
         self.out = os.path.abspath(out)
         os.makedirs(self.out, exist_ok=True)
         self.sw, self.sh_ = (int(v) for v in geometry.split("x")[:2])
@@ -53,12 +53,19 @@ class Desk:
         consoles = "console=tty0 console=ttyS0 "
         if "desktop" in append.split() and "nosplash" not in append.split():
             consoles = "console=ttyS0 logo.nologo vt.global_cursor_default=0 "
+        network = "user,model=dp83932"
+        if audio_socket:
+            append += " copland-audio"
+            network += ",guestfwd=tcp:10.0.2.100:19071-unix:" + os.path.abspath(audio_socket).replace(",", ",,")
+        title = f"Copland OS - Linux Finder ({geometry})" if hfs else "Copland OS - Integrated desktop"
+        if audio_socket:
+            title += " - Audio"
         self.qemu = subprocess.Popen(
             ["qemu-system-m68k", "-M", "q800", "-m", str(ram), "-kernel", kernel, *(["-initrd", initrd] if initrd else []),
              "-append", consoles + append, "-g", geometry,
              "-chardev", f"socket,id=s0,path={self.ser_path},server=on,wait=off,logfile={self.out}/serial.log",
-             "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", "user,model=dp83932"] + drives +
-            (["-name", f"Copland OS - Linux Finder ({geometry})" if hfs else "Copland OS - Integrated desktop"] if interactive else ["-display", "none"]),
+             "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", network] + drives +
+            (["-name", title] if interactive else ["-display", "none"]),
             stdin=subprocess.DEVNULL, stdout=open(f"{self.out}/qemu.out", "wb"), stderr=subprocess.STDOUT)
         self.ser = None
         self.ptr = [0, 0]

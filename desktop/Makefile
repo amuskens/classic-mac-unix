@@ -37,13 +37,17 @@ src/font_data.h: tools/mkfont.py
 	python3 tools/mkfont.py > $@
 
 HOSTCC  ?= cc
-test: $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder
+test: $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio
+	$(OBJ)/test_audio
 	$(OBJ)/test_display
 	mkdir -p $(OBJ)/shots && $(OBJ)/test_render $(OBJ)/shots
 	$(OBJ)/test_race
 	$(OBJ)/test_clip
 	$(OBJ)/test_route
 	$(OBJ)/test_finder
+$(OBJ)/test_audio: src/test_audio.c src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_audio.c src/gfx.c
 $(OBJ)/test_display: src/test_display.c src/display.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_display.c src/display.c src/gfx.c

@@ -27,6 +27,43 @@ back. Quit individual apps normally. Shut down the main Mac to reclaim its
 memory. Installers and shortcuts to private disks need their own Mac.
 Direct `macbox-app` invocations always request a private launch.
 
+## Sound
+
+On macOS, launch with `tools/appmacs/run-across-test.sh --interactive`.
+The launcher builds a Core Audio helper with clang and connects QEMU to
+its private Unix socket using user networking. The title ends in Audio
+when this route is configured. Set `COPLAND_AUDIO=0` to skip it.
+
+In Linux Finder, choose Apple menu > Control Panels > Sound. Use Test
+Sound to check the default host output. Volume and mute apply to the
+mixed output of all desktop MacBoxes. Choose an input source.
+
+- **Off** starts each session with silence.
+- **Test tone** feeds a generated 440 Hz signal to a recording app
+  without using the microphone.
+- **Microphone** requires approval in the host session and macOS
+  microphone access. Wait for the panel to confirm the selection.
+  If denied, check the host's microphone permissions and restart the
+  session. The helper opens the device only on a recording request.
+  Only the front MacBox receives input. Switching away substitutes
+  silence. Select Off to disable input for the session.
+
+Close the panel and open SimpleText. Choose Sound > Record, press the
+round Record button, then Stop, Play and Save. Sound > Play plays the
+recording attached to the document. Save the document to keep changes.
+
+The shared format is 22,050 Hz, unsigned 8-bit mono. The desktop mixes
+short queues, applies gain and clips output at the sample limits. It
+does not change the host's system volume. The host helper uses the default
+macOS input and output devices. This bridge does not drive physical
+68k audio hardware or Snow. The microphone setting applies to the whole
+foreground MacBox, including applications sharing that Mac.
+
+To test a prepared Finder disk pair without accessing audio hardware,
+run `python3 tools/desktop/sound-test.py CONSOLE.dsk APPS.dsk`. The test
+supplies a synthetic 550 Hz microphone stream on a private socket and
+checks the frequency after recording, stopping, saving and playing.
+
 ## Automatic memory
 
 MacBox Settings shows the next launch size. Per-app settings take

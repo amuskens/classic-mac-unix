@@ -34,7 +34,7 @@ for i,p,n in items: ex+=u32(i)+u32(p)+st(n)+b'\0'*32
 FCBS=0x2000; FLEN=0x5e
 ex+=u32(1)+u32(2+FLEN)+u32(4)+u8(0)+u32(2)
 ch.append(('EXTF', ex))
-ch.append(('AUDI', u32(0)+u32(0)+u8(0)+b'\0'*20))
+ch.append(('AUDI', u32(0)+u32(0)+u8(0)+b'\0'*20+u32(0xffffffff)+b'\0'*15))
 ch.append(('SERD', u8(1)+u8(0)+u8(0)+u8(0)+u8(0)+u32(0)+u32(0)+u8(0)))
 ch.append(('UPTM', u64(10**8)))
 ident=u64(1000*512)+u64(0)+u32(1)+u32(2)+u32(3)+u32(0)

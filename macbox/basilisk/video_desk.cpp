@@ -53,6 +53,13 @@ extern void RtbDeskClipLeave(void);
 static bool desk_clip;
 
 static int desk_fd = -1;
+
+void DeskPlayback(const desk_pcm &block)
+{
+	if (desk_fd >= 0)
+		send(desk_fd, &block, sizeof block, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+extern void DeskCapture(const desk_pcm &block);
 bool desk_window_mode;			// a desktop window is up (main_macbox.cpp)
 static uint8 *desk_buf;
 static size_t desk_size;
@@ -333,6 +340,12 @@ static void *desk_input_func(void *arg)
 		if (n >= (int)sizeof(struct desk_clip) && ((struct desk_hdr *)msg)->type == DESK_CLIP) {
 			if (desk_clip)
 				RtbDeskClipGive(msg, n);
+			continue;
+		}
+		if (n == sizeof(desk_pcm) && ((desk_hdr *)msg)->type == DESK_PCM) {
+			desk_pcm block;
+			memcpy(&block, msg, sizeof block);
+			DeskCapture(block);
 			continue;
 		}
 		struct desk_event ev;

@@ -52,7 +52,7 @@ events. Additional conditions, all checked:
 | the SR before the EMUL_OP had IPL 0 | task level, not inside an interrupt handler, Deferred Task or Time Manager task; a fresh interrupt can be taken right after the resume |
 | `HasMacStarted()` (WLSC at $CFC) | the Mac finished booting |
 | every open ExtFS fork has a known CNID | open ExtFS files are Linux file descriptors kept in the FCB (`fcbCatPos`). The Finder keeps the volume's `Desktop` file open all the time, so these are saved as (FCB, CNID, fork, access mode) and reopened at restore |
-| no hot-plugged disk pending, no CD-ROM medium (the empty placeholder drive is fine), `nosound`, no open serial port reading/writing, no UDP tunnel, no open `.LinuxPTY` session (terminal branch) | these devices keep host state that is not saved (section 4) |
+| no hot-plugged disk pending, no CD-ROM medium (the empty placeholder drive is fine), no active audio stream, no open serial port reading/writing, no UDP tunnel, no open `.LinuxPTY` session (terminal branch) | these devices keep host state that is not saved (section 4) |
 | for the automatic trigger: `CurApName` ($910) is "Finder" | "at the Finder" |
 
 Why here and not at an arbitrary instruction:
@@ -138,7 +138,7 @@ created at run time:
 | `PTY ` | pty_macbox.cpp | the `.LinuxPTY` driver's unit; the snapshot waits while any Linux Terminal session is open (a session is a Linux process and pty a clone cannot have). A clone starts with an empty session table |
 | `RTB ` | rtb_macbox.cpp | Remote Toolbox: the `.LinuxToolbox` driver's unit, the next request id, whether the Mac agent had registered. The snapshot waits while a request is queued, delivered to the agent or being cancelled, or a client waits for an answer. The clone's clipboard bookkeeping starts afresh |
 | `PVSR` | pvsr_macbox.cpp | paravirtual SR trampolines (docs/performance-030.md): active, area base (ROM + 1 MB), bytes used, CRC32 of the code. The area is outside the RAM+ROM image, but the image's ROM holds JMPs into it and Mac stacks may hold return PCs in it: a snapshot taken with the patches is only restored into an instance whose area is identical (`MACBOX_PVSR` on, same build, ROM and RAM size); one taken without them has an unpatched ROM image and runs with or without them |
-| `AUDI` | audio.cpp | `audio_data`, open count, `AudioAvailable` |
+| `AUDI` | audio.cpp and audio_macbox.cpp | Sound Manager globals, mixer state, input driver registration and guest volume. Excludes samples, host devices and microphone permission. |
 | `BIND` | snapshot_macbox.cpp | prefs that must match, disk identities |
 
 Not saved, by design:
@@ -398,8 +398,8 @@ Found by the new checks during these runs:
 Not done / known limits:
 - A snapshot of a clone (or a second snapshot of the same origin) is
   refused: it would need chained deltas.
-- Refused, waiting at the idle point instead: CD-ROM with a medium, sound
-  (`nosound` required), open serial port with pending I/O, UDP tunnel
+- Refused, waiting at the idle point instead: CD-ROM with a medium, active
+  playback or recording, open serial port with pending I/O, UDP tunnel
   networking, an open `.LinuxPTY` session, a Remote Toolbox request in
   progress.
 - (Before the sandbox merge two clones of the same user shared the Remote

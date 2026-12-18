@@ -48,6 +48,7 @@ enum {
 	DESK_PREVIEW, /* desk_shape: noninteractive startup splash */
 	DESK_BOX_ROUTE,
 	DESK_BOX_SETTINGS, /* request the per-app editor */
+	DESK_PCM, /* a block of audio in either direction */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -98,6 +99,15 @@ struct desk_hdr {
 	uint16_t type;
 	uint16_t len;		/* whole message, including this header */
 	uint32_t win;		/* window id, or 0 */
+};
+
+/* Unsigned 8-bit mono at 22050 Hz. Capture is requested only during
+ * an active read. The server independently checks focus and permission. */
+#define DESK_FRAMES 368
+struct desk_pcm {
+	struct desk_hdr h;
+	uint16_t frames, capture;
+	uint8_t samples[DESK_FRAMES];
 };
 
 /* Half-open rectangles in the shared screen. A zero count leaves the

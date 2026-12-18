@@ -30,6 +30,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
@@ -59,6 +61,8 @@ typedef struct Client {
 	int nwins;
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
 	uint32_t dropped;	/* events the client did not read in time */
+	struct desk_pcm pcm[3];
+	unsigned queued, next;
 	ClipPeer clip;		/* the session clipboard's view of it (clip.c) */
 	RoutePeer route;	/* its requests to open documents in app Macs (route.c) */
 } Client;
@@ -440,9 +444,12 @@ static void display_open(void)
 	else free(buf);
 }
 
+#include "desk_audio.h"
+
 void plat_event(Win *w, struct desk_event *ev)
 {
 	if (!w->cl) {
+		if (w->kind == WK_AUDIO) sound_event(ev);
 		if (w->kind == WK_DISPLAY) {
 			if (ev->kind == DESK_EV_CLOSE) display_win = NULL;
 			if (ev->kind == DESK_EV_MOUSE_UP && ev->x >= 12 && ev->x < 205 &&
@@ -814,6 +821,7 @@ static void client_message(int slot)
 		struct desk_clip clip;
 		struct desk_open open;
 		struct desk_box_settings box;
+		struct desk_pcm pcm;
 		struct desk_apple_item apple;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
@@ -906,6 +914,10 @@ static void client_message(int slot)
 			clip_quiet = 0;
 			VLOG("app %s: %d surfaces%s", w->title, w->nrects, shape->closing ? " closing" : "");
 		}
+		break;
+	case DESK_PCM:
+		if (n == sizeof m.pcm && c->mac && !c->uid && m.pcm.frames <= DESK_FRAMES)
+			sound_packet(c, &m.pcm);
 		break;
 	case DESK_BOX_SETTINGS:
 	case DESK_BOX_ROUTE:
@@ -1345,6 +1357,7 @@ void plat_command(int cmd)
 			clip_win = wm_note("Clipboard", clip_window_text(), 300, 160, -1, -1);
 		break;
 	case CMD_DISPLAY: display_open(); break;
+	case CMD_AUDIO: sound_open(); break;
 	case CMD_BOX: box_open(sess_uid, NULL, session_admin()); break;
 	case CMD_TCPIP: {
 		tcp_open(session_admin());
@@ -1551,6 +1564,7 @@ int desk_server_main(int argc, char **argv)
 	if (session)
 		run_session(session);
 
+	sound_init();
 	while (!quit_flag) {
 		struct pollfd pf[1 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
@@ -1564,7 +1578,7 @@ int desk_server_main(int argc, char **argv)
 				pf[n++] = (struct pollfd){ clients[i]->fd, POLLIN, 0 };
 			}
 		uint32_t now = now_ms();
-		int timeout = tcp_timeout(now, wm_timeout(now));
+		int timeout = sound_timeout(now, tcp_timeout(now, wm_timeout(now)));
 		if (about_win) {
 			int t = (int)(about_next - now);
 			if (t < 0) t = 0;
@@ -1598,6 +1612,7 @@ int desk_server_main(int argc, char **argv)
 		now = now_ms();
 		wm_tick(now);
 		tcp_tick(now);
+		sound_tick(now);
 		if (about_win && (int)(now - about_next) >= 0) {
 			about_draw();
 			about_next = now + 2000;

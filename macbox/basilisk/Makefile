@@ -16,8 +16,8 @@ COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial
          ether sony disk cdrom scsi video audio extfs user_strings prefs prefs_items slot_rom
 UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix ether_unix
 # clip_dummy is replaced by the shared clipboard in rtb_macbox (Remote Toolbox)
-DUMMY  = audio_dummy scsi_dummy serial_dummy
-LOCAL  = main_macbox video_fbdev net_macbox pty_macbox rtb_macbox video_desk crash_macbox pvsr_macbox \
+DUMMY  = scsi_dummy serial_dummy
+LOCAL  = audio_macbox main_macbox video_fbdev net_macbox pty_macbox rtb_macbox video_desk crash_macbox pvsr_macbox \
          snapshot_macbox snapshot_format disk_overlay nubus_pt appmac_macbox opendoc_macbox
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
@@ -72,7 +72,7 @@ $(OBJ)/snapshot_asm.o: snapshot_asm.S
 $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(LOCAL:%=$(OBJ)/%.o): snapshot.h snapshot_format.h $(B)/include/video.h
 
 # desktop window mode (docs/desktop.md)
-$(OBJ)/video_desk.o: ../../desktop/src/deskproto.h
+$(OBJ)/audio_macbox.o $(OBJ)/video_desk.o: ../../desktop/src/deskproto.h
 
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox

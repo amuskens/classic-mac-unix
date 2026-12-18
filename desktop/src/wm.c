@@ -667,6 +667,17 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 			for (int j = 0; j < 5; j++)
 				gfx_vline(s, ir.x1 - 11 + j, ir.y0 + 4 + j, ir.y0 + 13 - j, on ? C_WHITE : C_BLACK);
 		}
+		if (it->cmd == CMD_AUDIO) {
+			int x = ir.x0 + 5, y = ir.y0 + 8;
+			int ink = on ? C_WHITE : C_BLACK;
+			for (int i = 0; i < 7; i++) {
+				int h = i < 3 ? 2 : i;
+				gfx_vline(s, x + i, y - h, y + h + 1, ink);
+			}
+			gfx_vline(s, x + 9, y - 2, y + 3, ink);
+			gfx_vline(s, x + 12, y - 4, y + 5, ink);
+			left = ir.x0 + 26;
+		}
 		if (it->cmd == CMD_DISPLAY) {
 			int x = ir.x0 + 5, y = ir.y0 + 2;
 			int ink = on ? C_WHITE : C_BLACK;
@@ -1504,6 +1515,7 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"Displays", CMD_DISPLAY, 1};
 	panels.items[panels.n++] = (MenuItem){"MacBox...", CMD_BOX, 1};
 	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Desktop Patterns...", F_PATTERNS, 1};
+	panels.items[panels.n++] = (MenuItem){"Sound...", CMD_AUDIO, 1};
 	if (n_panel) panels.items[panels.n++] = (MenuItem){"Mac OS console only", 0, 0};
 	for (int k = 0; k < n_panel && panels.n < max && panels.n < MAX_ITEMS; k++) {
 		const char *name = panel_items[k].name;

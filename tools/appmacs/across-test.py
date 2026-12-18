@@ -27,6 +27,7 @@ Switching (part "switch"):
 """
 import argparse, os, re, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from host_audio import start_audio
 from deskqemu import Desk, dark, white, leftmost_dark, finder_in
 
 ap = argparse.ArgumentParser()
@@ -54,6 +55,7 @@ if not a.base:
     a.base = "out/appbase.dsk"
 d = Desk(a.out, [a.disk, a.base], geometry="800x600x24" if a.interactive and a.finder else "1152x870x8",
          append="desktop macbox rootshell" + ("" if a.interactive else " showmac"),
+         audio_socket=start_audio() if a.interactive else None,
          interactive=a.interactive, hfs=a.disk if a.finder else None, downloads=a.downloads, cdrom=a.cdrom)
 step, note, sh = d.step, d.note, d.sh
 APP = "/usr/sbin/macbox-app"

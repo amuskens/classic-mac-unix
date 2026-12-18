@@ -1,0 +1,268 @@
+// MacBox Sound Manager backend. All guest memory and Toolbox operations
+// run on the Mac thread. The desktop input thread only posts PCM blocks.
+#include "sysdeps.h"
+#include "cpu_emulation.h"
+#include "main.h"
+#include "macos_util.h"
+#include "audio.h"
+#include "audio_defs.h"
+#include "prefs.h"
+#include "snapshot.h"
+#include "../../desktop/src/deskproto.h"
+
+extern void DeskPlayback(const desk_pcm &);
+extern int InstallSoundDriver(uint32 *);
+static const uint32 rate = 22050u << 16;
+static uint32 volume = 0x01000100, speaker = 0x01000100;
+static bool muted, speaker_muted;
+static int unit = -1;
+static uint32 driver, read_pb, read_dce;
+static bool registered, attempted, paused;
+static const unsigned slots = 8;
+static desk_pcm input[slots];
+static unsigned head, tail;
+
+static bool in_ram(uint32 p, uint32 n)
+{
+	return p >= 0x100 && p < RAMSize && n <= RAMSize - p;
+}
+
+void AudioInit()
+{
+	AudioStatus = {rate, 8, 1, 0, 0};
+	audio_component_flags = cmpWantsRegisterMessage | k8BitRawOut;
+	audio_sample_rates.push_back(rate);
+	audio_sample_sizes.push_back(8);
+	audio_channel_counts.push_back(1);
+	audio_frames_per_block = DESK_FRAMES;
+	audio_open = getenv("MACBOX_DESKTOP") && !PrefsFindBool("nosound");
+}
+void AudioExit() { audio_open = false; }
+void audio_enter_stream() {}
+void audio_exit_stream() {}
+bool audio_set_sample_rate(int index) { return index == 0; }
+bool audio_set_sample_size(int index) { return index == 0; }
+bool audio_set_channels(int index) { return index == 0; }
+bool audio_get_main_mute() { return muted; }
+uint32 audio_get_main_volume() { return volume; }
+bool audio_get_speaker_mute() { return speaker_muted; }
+uint32 audio_get_speaker_volume() { return speaker; }
+void audio_set_main_mute(bool m) { muted = m; }
+void audio_set_main_volume(uint32 v) { volume = v; }
+void audio_set_speaker_mute(bool m) { speaker_muted = m; }
+void audio_set_speaker_volume(uint32 v) { speaker = v; }
+
+void SoundInstallDriver()
+{
+	read_pb = 0;
+	registered = attempted = false;
+	unit = audio_open ? InstallSoundDriver(&driver) : -1;
+}
+
+void SoundSignIn(M68kRegisters *saved)
+{
+	if (unit < 0 || attempted || !HasMacStarted() || (uint32)saved >= RAMSize ||
+	    (ReadMacInt16((uint32)saved - 2) & 0x0700)) return;
+	attempted = true;
+	// SPBSignInDevice(~unit, driverName), Pascal calling convention.
+	static const uint16 code[] = {0x554f, 0x3f01, 0x2f08, 0x203c, 0x030c, 0x0014,
+				      0xa800, 0x301f, 0x4e75};
+	M68kRegisters r = {};
+	r.d[0] = 80;
+	Execute68kTrap(0xa71e, &r);
+	uint32 addr = r.a[0];
+	if (!addr) return;
+	M68kRegisters a = {};
+	WriteMacInt32(addr + ioNamePtr, driver + 18);
+	r.a[0] = addr;
+	Execute68kTrap(0xa000, &r); // Open the driver before registration
+	if ((int16)r.d[0]) {
+		r.a[0] = addr;
+		Execute68kTrap(0xa01f, &r);
+		return;
+	}
+	Host2Mac_memcpy(addr, code, sizeof code);
+	FlushCodeCache(Mac2HostAddr(addr), sizeof code);
+	r.a[0] = driver + 18;
+	r.d[1] = ~unit;
+	Execute68k(addr, &r);
+	bool ok = !(int16)r.d[0];
+	r.a[0] = addr;
+	Execute68kTrap(0xa01f, &r);
+	if (!ok) return;
+	registered = true;
+	// System 7 still prefers its built-in hardware driver for a nil
+	// device name. Redirect just that SPBOpenDevice argument, leaving
+	// named devices and all other SoundDispatch calls unchanged.
+	a.d[0] = 0xa800;
+	Execute68kTrap(0xa746, &a);
+	uint32 original = a.a[0];
+	a.d[0] = 8;
+	Execute68kTrap(0xa71e, &a);
+	uint32 tramp = a.a[0];
+	if (!tramp) return;
+	WriteMacInt16(tramp, 0x71f1);
+	WriteMacInt16(tramp + 2, 0x4ef9); // jmp original
+	WriteMacInt32(tramp + 4, original);
+	FlushCodeCache(Mac2HostAddr(tramp), 8);
+	a.d[0] = 0xa800;
+	Execute68kTrap(0xa647, &a);
+	fprintf(stderr, "macbox: Sound Input Manager registered .LinuxAudio\n");
+}
+
+bool SoundSave(SnapBuf &b)
+{
+	if (read_pb || AudioStatus.num_sources > 0) {
+		snapshot_refusal = "sound stream active";
+		return false;
+	}
+	b.u32(unit); b.u32(driver); b.u8(registered);
+	b.u32(volume); b.u32(speaker); b.u8(muted); b.u8(speaker_muted);
+	return true;
+}
+bool SoundRestore(SnapReader &r)
+{
+	unit = r.u32(); driver = r.u32(); registered = attempted = r.u8();
+	volume = r.u32(); speaker = r.u32(); muted = r.u8(); speaker_muted = r.u8();
+	return unit == -1 || (audio_open && unit >= 48 && in_ram(driver, 94));
+}
+
+void DeskCapture(const desk_pcm &b)
+{
+	unsigned h = __atomic_load_n(&head, __ATOMIC_RELAXED);
+	if (b.frames != DESK_FRAMES || h - __atomic_load_n(&tail, __ATOMIC_ACQUIRE) >= slots) return;
+	input[h % slots] = b;
+	__atomic_store_n(&head, h + 1, __ATOMIC_RELEASE);
+}
+
+static void record_tick()
+{
+	unsigned t = __atomic_load_n(&tail, __ATOMIC_RELAXED);
+	if (t == __atomic_load_n(&head, __ATOMIC_ACQUIRE)) return;
+	uint32 pb = read_pb;
+	uint32 p = ReadMacInt32(pb + ioBuffer), count = ReadMacInt32(pb + ioReqCount);
+	uint32 done = ReadMacInt32(pb + ioActCount);
+	int err = 0;
+	if (!in_ram(p, count) || done > count) err = -50;
+	else {
+		unsigned n = count - done;
+		if (n > DESK_FRAMES) n = DESK_FRAMES;
+		Host2Mac_memcpy(p + done, input[t % slots].samples, n);
+		done += n;
+		WriteMacInt32(pb + ioActCount, done);
+	}
+	__atomic_store_n(&tail, t + 1, __ATOMIC_RELEASE);
+	if (err || done == count) {
+		M68kRegisters r = {};
+		r.a[0] = pb;
+		r.a[1] = read_dce;
+		r.d[0] = err;
+		read_pb = 0;
+		Execute68k(ReadMacInt32(0x8fc), &r); // JIODone
+	}
+}
+
+void AudioInterrupt()
+{
+	if (!audio_open) return;
+	desk_pcm block = {};
+	if (read_pb && !paused) {
+		record_tick();
+		block.capture = read_pb != 0;
+	}
+	if (AudioStatus.num_sources > 0 && AudioStatus.mixer && in_ram(audio_data, SIZEOF_adat)) {
+		M68kRegisters r = {};
+		r.a[0] = audio_data + adatStreamInfo;
+		r.a[1] = AudioStatus.mixer;
+		Execute68k(audio_data + adatGetSourceData, &r);
+		uint32 info = ReadMacInt32(audio_data + adatStreamInfo);
+		if (in_ram(info, scd_buffer + 4) && !muted && !speaker_muted) {
+			uint32 n = ReadMacInt32(info + scd_sampleCount), p = ReadMacInt32(info + scd_buffer);
+			if (n > DESK_FRAMES) n = DESK_FRAMES;
+			if (n && in_ram(p, n)) {
+				block.frames = n;
+				Mac2Host_memcpy(block.samples, p, n);
+				unsigned v = volume & 0xffff, s = speaker & 0xffff;
+				if (v > 256) v = 256;
+				if (s > 256) s = 256;
+				for (unsigned i = 0; i < n; i++)
+					block.samples[i] = 128 + ((int(block.samples[i]) - 128) * int(v*s) >> 16);
+			}
+		}
+	}
+	if (block.frames || block.capture) {
+		block.h = {DESK_PCM, sizeof block, 0};
+		DeskPlayback(block);
+	}
+}
+
+int16 SoundInOpen(uint32, uint32) { return audio_open ? noErr : -23; }
+int16 SoundInClose(uint32, uint32) { read_pb = 0; return noErr; }
+
+int16 SoundInPrime(uint32 pb, uint32 dce)
+{
+	if (!in_ram(pb, 44) || read_pb || (ReadMacInt16(pb + 6) & 0x200)) return -50;
+	fprintf(stderr, "macbox: audio read %lu bytes\n", (unsigned long)ReadMacInt32(pb + ioReqCount));
+	if (!in_ram(ReadMacInt32(pb + ioBuffer), ReadMacInt32(pb + ioReqCount))) return -50;
+	WriteMacInt32(pb + ioActCount, 0);
+	read_pb = pb;
+	read_dce = dce;
+	paused = false;
+	__atomic_store_n(&tail, __atomic_load_n(&head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+	return 1; // queued, completed by JIODone
+}
+
+int16 SoundInControl(uint32 pb, uint32)
+{
+	if (!in_ram(pb, 36)) return -50;
+	uint16 code = ReadMacInt16(pb + csCode);
+	if (code == 1) { read_pb = 0; return noErr; }
+	if (code != 2) return -231;
+	uint32 sel = ReadMacInt32(pb + csParam);
+	uint16 val = ReadMacInt16(pb + csParam + 4);
+	switch (sel) {
+	case siCloseDriver: case siInitializeDriver: read_pb = 0; return noErr;
+	case FOURCC('p','a','u','s'): paused = val != 0; return noErr;
+	case siNumberChannels: return val == 1 ? noErr : -50;
+	case siSampleSize: return val == 8 ? noErr : -50;
+	case siSampleRate: return ReadMacInt32(pb + csParam + 4) == rate ? noErr : -50;
+	case FOURCC('c','o','m','p'):
+		return ReadMacInt32(pb + csParam + 4) == FOURCC('N','O','N','E') ? noErr : -50;
+	case FOURCC('l','m','e','t'):
+	case FOURCC('q','u','a','l'):
+	case FOURCC('u','s','e','r'): return noErr;
+	default: return -231;
+	}
+}
+
+int16 SoundInStatus(uint32 pb, uint32)
+{
+	if (!in_ram(pb, 36)) return -50;
+	if (ReadMacInt16(pb + csCode) != 2) return -231;
+	uint32 sel = ReadMacInt32(pb + csParam);
+	uint32 dst = ReadMacInt32(pb + csParam + 4);
+	uint32 val = 0, len = 2;
+	switch (sel) {
+	case siDeviceName:
+		if (!in_ram(dst, 8)) return -50;
+		Host2Mac_memcpy(dst, "\007Copland", 8);
+		len = 0;
+		break;
+	case siNumberChannels: case FOURCC('a','s','y','n'): case FOURCC('d','c','o','n'): val = 1; break;
+	case siSampleSize: val = 8; break;
+	case siSampleRate: val = rate; len = 4; break;
+	case FOURCC('c','o','m','p'): val = FOURCC('N','O','N','E'); len = 4; break;
+	case FOURCC('l','m','e','t'): case FOURCC('t','w','o','s'): case FOURCC('c','o','n','t'): break;
+	default: return -231;
+	}
+	WriteMacInt32(pb + csParam, len);
+	if (len == 2) WriteMacInt16(pb + csParam + 4, val);
+	if (len == 4) WriteMacInt32(pb + csParam + 4, val);
+	return noErr;
+}
+
+void SoundDefault(uint32 sp)
+{
+	if (registered && unit >= 0 && in_ram(sp, 16) && !ReadMacInt32(sp + 10))
+		WriteMacInt32(sp + 10, driver + 18);
+}

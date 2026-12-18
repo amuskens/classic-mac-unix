@@ -369,7 +369,13 @@ const char *snap_validate(const snap_header &h, const uint8_t *state, const std:
 
 	find(state, c, "AUDI", r);
 	r.u32(); r.u32(); r.u8(); r.skip(5 * 4);
+	uint32_t audio_unit = r.u32(), driver = r.u32();
+	bool registered = r.flag();
+	r.u32(); r.u32(); r.flag(); r.flag();
 	if (!r.done()) return "AUDI: size";
+	if (audio_unit == UINT32_MAX ? registered :
+	    (audio_unit < 48 || audio_unit > 32767 || driver < 256 || driver > h.ram_size - 94))
+		return "AUDI: input driver";
 
 	find(state, c, "SERD", r);
 	for (int i = 0; i < 2; i++)

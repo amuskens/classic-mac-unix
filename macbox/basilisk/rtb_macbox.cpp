@@ -1497,18 +1497,18 @@ bool RtbEmulOp(uint16 opcode, M68kRegisters *r)
 }
 
 // Called right after Basilisk's InstallDrivers (and .LinuxPTY's)
-void RtbInstallDriver(void)
+static int InstallMacDriver(const uint8 *driver, unsigned size, const char *name, uint32 *address)
 {
 	M68kRegisters r;
-	r.d[0] = sizeof(rtb_driver);
+	r.d[0] = size;
 	Execute68kTrap(0xa71e, &r);		// NewPtrSysClear()
 	uint32 drvr = r.a[0];
 	if (drvr == 0) {
-		fprintf(stderr, "macbox: .LinuxToolbox: no system heap memory\n");
-		return;
+		fprintf(stderr, "macbox: %s: no system heap memory\n", name);
+		return -1;
 	}
-	Host2Mac_memcpy(drvr, rtb_driver, sizeof(rtb_driver));
-	FlushCodeCache(Mac2HostAddr(drvr), sizeof(rtb_driver));
+	Host2Mac_memcpy(drvr, driver, size);
+	FlushCodeCache(Mac2HostAddr(drvr), size);
 
 	uint32 utable = ReadMacInt32(0x11c);	// UTableBase
 	int count = ReadMacInt16(0x1d2);		// UnitNtryCnt
@@ -1516,23 +1516,45 @@ void RtbInstallDriver(void)
 	for (int u = count - 1; u >= 48; u--)
 		if (ReadMacInt32(utable + u * 4) == 0) { unit = u; break; }
 	if (unit < 0) {
-		fprintf(stderr, "macbox: .LinuxToolbox: no free unit-table entry (%d entries)\n", count);
-		return;
+		fprintf(stderr, "macbox: %s: no free unit-table entry (%d entries)\n", name, count);
+		return -1;
 	}
 	r.a[0] = drvr;
 	r.d[0] = (uint32)~unit;
 	Execute68kTrap(0xa43d, &r);		// DrvrInstallRsrvMem()
 	if ((int16)r.d[0] != 0) {
-		fprintf(stderr, "macbox: .LinuxToolbox: DrvrInstall error %d\n", (int16)r.d[0]);
-		return;
+		fprintf(stderr, "macbox: %s: DrvrInstall error %d\n", name, (int16)r.d[0]);
+		return -1;
 	}
 	r.a[0] = ReadMacInt32(ReadMacInt32(0x11c) + unit * 4);	// DCE handle
 	Execute68kTrap(0xa029, &r);		// HLock()
 	uint32 dce = ReadMacInt32(r.a[0]);
 	WriteMacInt32(dce + dCtlDriver, drvr);
 	WriteMacInt16(dce + dCtlFlags, RtbDriverFlags);
-	rtb_unit = unit;
-	fprintf(stderr, "macbox: .LinuxToolbox driver installed, unit %d (refNum %d)\n", unit, ~unit);
+	if (address) *address = drvr;
+	fprintf(stderr, "macbox: %s driver installed, unit %d (refNum %d)\n", name, unit, ~unit);
+	return unit;
+}
+
+void RtbInstallDriver(void)
+{
+	rtb_unit = InstallMacDriver(rtb_driver, sizeof rtb_driver, ".LinuxToolbox", NULL);
+}
+
+/* Both drivers use the same Device Manager calling convention and return
+ * path. Only their Pascal names and five EMUL_OP dispatches differ. */
+int InstallSoundDriver(uint32 *address)
+{
+	uint8 driver[sizeof rtb_driver];
+	memcpy(driver, rtb_driver, sizeof driver);
+	memcpy(driver + 18, "\013.LinuxAudio", 12);
+	for (int i = 0; i < 5; i++) {
+		unsigned offset = driver[9 + 2 * i];
+		uint16 op = M68K_EMUL_OP_SOUNDIN_OPEN + i;
+		driver[offset] = op >> 8;
+		driver[offset + 1] = op;
+	}
+	return InstallMacDriver(driver, sizeof driver, ".LinuxAudio", address);
 }
 
 
