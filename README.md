@@ -1,4 +1,4 @@
-# apple-linux (working name)
+# Copland OS
 
 An A/UX-style OS for 68k Macs: a current Linux kernel underneath, with classic
 Mac OS (System 7) running natively on the 68k CPU in one or more sandboxed
