@@ -89,6 +89,7 @@ static const char *const winicon[] = {
 
 #define MAX_ITEMS 32
 #define CMD_APPLE 300
+#define CMD_PANEL 350
 typedef struct { const char *label; int cmd; int enabled; } MenuItem;
 typedef struct {
 	const char *title;	/* NULL: the emblem; WINDOWS_MENU: the window list */
@@ -100,11 +101,31 @@ typedef struct {
 
 #include "finder.h"
 static struct desk_apple_item apple_items[MAX_ITEMS];
-static int n_apple;
+static struct desk_apple_item panel_items[MAX_ITEMS];
+static int n_apple, n_panel;
+static Menu panels;
+static int submenu, panel_hit = -1;
 
-void wm_apple_item(const struct desk_apple_item *item)
+static int tcp_name(const char *s)
 {
-	if (n_apple < MAX_ITEMS)
+	return !strcasecmp(s, "MacTCP") || !strcasecmp(s, "TCP/IP") || !strcasecmp(s, "TCP:IP");
+}
+
+void wm_open_panel(const char *name)
+{
+	for (int k = 0; k < n_panel; k++)
+		if (!strcmp(panel_items[k].name, name)) {
+			if (tcp_name(name)) plat_command(CMD_TCPIP);
+			else plat_apple_open(name, 1);
+			return;
+		}
+}
+
+void wm_apple_item(const struct desk_apple_item *item, int panel)
+{
+	if (panel) {
+		if (n_panel < MAX_ITEMS) panel_items[n_panel++] = *item;
+	} else if (n_apple < MAX_ITEMS)
 		apple_items[n_apple++] = *item;
 }
 
@@ -435,10 +456,9 @@ static Rect item_rect(Menu *m, int k)
 	return rect_make(m->box.x0 + 1, m->box.y0 + 1 + k * ITEM_H, m->box.x1 - m->box.x0 - 2, ITEM_H);
 }
 
-static void draw_menu(Rect clip)
+static void draw_menu(Rect clip, Menu *m, int hit)
 {
 	Surface *s = wm_screen;
-	Menu *m = &menus[open_menu];
 	gfx_set_clip(s, clip);
 	gfx_fill(s, m->box, C_WHITE);
 	gfx_frame(s, m->box, C_BLACK);
@@ -450,12 +470,32 @@ static void draw_menu(Rect clip)
 				gfx_fill(s, rect_make(x, ir.y0 + ITEM_H / 2 - 1, 1, 1), C_GRAY3);
 			continue;
 		}
-		int on = (k == hilite_item);
+		int on = (k == hit);
 		if (on)
 			gfx_fill(s, ir, C_BLACK);
 		int left = ir.x0 + 14;
-		if (it->cmd >= CMD_APPLE && it->cmd < CMD_APPLE + n_apple) {
-			const struct desk_apple_item *a = &apple_items[it->cmd - CMD_APPLE];
+		const struct desk_apple_item *a = NULL;
+		if (it->cmd >= CMD_APPLE && it->cmd < CMD_APPLE + n_apple)
+			a = &apple_items[it->cmd - CMD_APPLE];
+		if (it->cmd >= CMD_PANEL && it->cmd < CMD_PANEL + n_panel)
+			a = &panel_items[it->cmd - CMD_PANEL];
+		if (it->cmd == CMD_CONTROLS) {
+			for (int j = 0; j < 5; j++)
+				gfx_vline(s, ir.x1 - 11 + j, ir.y0 + 4 + j, ir.y0 + 13 - j, on ? C_WHITE : C_BLACK);
+			for (int j = 0; j < n_apple; j++)
+				if (!strcmp(apple_items[j].name, "Control Panels")) a = &apple_items[j];
+		}
+		if (it->cmd == CMD_TCPIP) {
+			int x = ir.x0 + 12, y = ir.y0 + 8;
+			int ink = on ? C_WHITE : C_BLUE;
+			gfx_circle(s, x, y, 6, ink);
+			gfx_hline(s, x - 6, x + 7, y, ink);
+			gfx_vline(s, x, y - 6, y + 7, ink);
+			gfx_hline(s, x - 4, x + 5, y - 3, ink);
+			gfx_hline(s, x - 4, x + 5, y + 3, ink);
+			left = ir.x0 + 26;
+		}
+		if (a) {
 			for (int b = 0; b < 256; b++)
 				if (a->mask[b / 8] & (128 >> (b % 8)))
 					gfx_fill(s, rect_make(ir.x0 + 5 + b % 16, ir.y0 + b / 16, 1, 1),
@@ -525,9 +565,9 @@ typedef struct { Rect r; int what; Win *w; } Piece;	/* what: 0 menu, 1 bar, 2 sh
 static int layer_pieces(Piece *p, int max)
 {
 	int n = 0;
-	if (open_menu >= 0) {
-		Rect b = menus[open_menu].box;
-		p[n++] = (Piece){ b, 0, NULL };
+	for (int sub = submenu; sub >= 0 && open_menu >= 0; sub--) {
+		Rect b = sub ? panels.box : menus[open_menu].box;
+		p[n++] = (Piece){ b, sub ? 5 : 0, NULL };
 		p[n++] = (Piece){ { b.x1, b.y0 + 2, b.x1 + 1, b.y1 + 1 }, 2, NULL };
 		p[n++] = (Piece){ { b.x0 + 2, b.y1, b.x1, b.y1 + 1 }, 2, NULL };
 	}
@@ -551,7 +591,8 @@ static int layer_pieces(Piece *p, int max)
 static void draw_piece(Piece *p, Rect clip)
 {
 	switch (p->what) {
-	case 0: draw_menu(clip); break;
+	case 0: draw_menu(clip, &menus[open_menu], hilite_item); break;
+	case 5: draw_menu(clip, &panels, panel_hit); break;
 	case 1: draw_menubar(clip); break;
 	case 2: draw_shadow(clip); break;
 	case 3: draw_window(p->w, clip); break;
@@ -673,7 +714,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 {
 	if (wm_nwins >= MAX_WINDOWS)
 		return NULL;
-	if (flags & DESK_WF_DESKTOP) n_apple = 0;
+	if (flags & DESK_WF_DESKTOP) n_apple = n_panel = 0;
 	Win *win = calloc(1, sizeof *win);
 	if (!win)
 		return NULL;
@@ -879,8 +920,17 @@ void wm_move(Win *w, int x, int y)
 
 /* --------------------------------------------------------------- input */
 
+static void hide_panels(void)
+{
+	if (!submenu) return;
+	submenu = 0;
+	panel_hit = -1;
+	paint(rect_inset(panels.box, -1));
+}
+
 static void menu_close(void)
 {
+	hide_panels();
 	if (open_menu < 0)
 		return;
 	Menu *m = &menus[open_menu];
@@ -1052,13 +1102,22 @@ static void apple_menu_fill(void)
 	room -= original.n + 1;
 	if (room < 1) return;
 	int n = n_apple < room ? n_apple : room;
-	if (!n) return;
+	int controls = 0;
 	m->n = 2;
 	int width = original.box.x1 - original.box.x0;
 	for (int k = 0; k < n; k++) {
 		int w = gfx_text_width(apple_items[k].name, 1) + 44;
 		if (w > width) width = w;
-		m->items[m->n++] = (MenuItem){apple_items[k].name, CMD_APPLE + k, 1};
+		int cmd = CMD_APPLE + k;
+		if (!strcmp(apple_items[k].name, "Control Panels")) {
+			controls = 1;
+			cmd = CMD_CONTROLS;
+		}
+		m->items[m->n++] = (MenuItem){apple_items[k].name, cmd, 1};
+	}
+	if (!controls) {
+		if (n == room) m->n--;
+		m->items[m->n++] = (MenuItem){"Control Panels", CMD_CONTROLS, 1};
 	}
 	m->items[m->n++] = (MenuItem){"-", 0, 0};
 	for (int k = 2; k < original.n; k++) m->items[m->n++] = original.items[k];
@@ -1088,6 +1147,28 @@ static void menu_open(int i)
 	paint(b);
 }
 
+static void show_panels(Rect parent)
+{
+	int max = (wm_screen->h - MENUBAR_H - 3) / ITEM_H;
+	int width = 180;
+	panels.n = 0;
+	panels.items[panels.n++] = (MenuItem){"Linux TCP/IP", CMD_TCPIP, 1};
+	if (n_panel) panels.items[panels.n++] = (MenuItem){"-", 0, 0};
+	for (int k = 0; k < n_panel && panels.n < max && panels.n < MAX_ITEMS; k++) {
+		const char *name = panel_items[k].name;
+		const char *label = tcp_name(name) ? "MacTCP (Mac OS)" : name;
+		int w = gfx_text_width(label, 1) + 42;
+		if (w > width) width = w;
+		panels.items[panels.n++] = (MenuItem){label, CMD_PANEL + k, 1};
+	}
+	int h = panels.n * ITEM_H + 2, y = parent.y0 - 1;
+	if (y + h >= wm_screen->h) y = wm_screen->h - h - 1;
+	panels.box = rect_make(parent.x1, y, width, h);
+	submenu = 1;
+	panel_hit = -1;
+	paint(rect_inset(panels.box, -1));
+}
+
 static void menu_track(void)
 {
 	if (wm_ptr_y < MENUBAR_H) {
@@ -1100,6 +1181,19 @@ static void menu_track(void)
 	if (open_menu < 0)
 		return;
 	Menu *m = &menus[open_menu];
+	if (submenu) {
+		int inside = rect_contains(panels.box, wm_ptr_x, wm_ptr_y);
+		int row = -1;
+		if (inside && rect_contains(rect_inset(panels.box, 1), wm_ptr_x, wm_ptr_y)) {
+			row = (wm_ptr_y - panels.box.y0 - 1) / ITEM_H;
+			if (!panels.items[row].enabled) row = -1;
+		}
+		if (panel_hit != row) {
+			panel_hit = row;
+			paint(panels.box);
+		}
+		if (inside) return;
+	}
 	int k = -1;
 	if (rect_contains(rect_inset(m->box, 1), wm_ptr_x, wm_ptr_y)) {
 		k = (wm_ptr_y - m->box.y0 - 1) / ITEM_H;
@@ -1107,10 +1201,12 @@ static void menu_track(void)
 			k = -1;
 	}
 	if (k != hilite_item) {
+		hide_panels();
 		int old = hilite_item;
 		hilite_item = k;
 		if (old >= 0) paint(item_rect(m, old));
 		if (k >= 0) paint(item_rect(m, k));
+		if (k >= 0 && m->items[k].cmd == CMD_CONTROLS) show_panels(item_rect(m, k));
 	}
 }
 
@@ -1363,7 +1459,9 @@ void wm_button(int button, int down, uint32_t now)
 	switch (tr) {
 	case TR_MENU: {
 		int cmd = CMD_NONE;
-		if (open_menu >= 0 && hilite_item >= 0) {
+		if (submenu && rect_contains(panels.box, wm_ptr_x, wm_ptr_y)) {
+			if (panel_hit >= 0) cmd = panels.items[panel_hit].cmd;
+		} else if (open_menu >= 0 && hilite_item >= 0) {
 			Menu *m = &menus[open_menu];
 			cmd = m->items[hilite_item].cmd;
 			/* blink the chosen item once */
@@ -1383,7 +1481,12 @@ void wm_button(int button, int down, uint32_t now)
 			Win *f = wm_front();
 			if (f) send_simple(f, DESK_EV_CLOSE);
 		} else if (cmd >= CMD_APPLE && cmd < CMD_APPLE + MAX_ITEMS) {
-			plat_apple_open(apple_items[cmd - CMD_APPLE].name);
+			plat_apple_open(apple_items[cmd - CMD_APPLE].name, 0);
+		} else if (cmd == CMD_CONTROLS) {
+			if (n_panel) plat_apple_open("Control Panels", 0);
+			else plat_command(CMD_TCPIP);
+		} else if (cmd >= CMD_PANEL && cmd < CMD_PANEL + n_panel) {
+			plat_apple_open(panel_items[cmd - CMD_PANEL].name, 1);
 		} else if (cmd >= CMD_APP && cmd < CMD_APP + MAX_ITEMS) {
 			plat_app(appmenu_label[cmd - CMD_APP]);
 		} else if (cmd >= CMD_WINDOW && cmd < CMD_WINDOW + MAX_ITEMS) {
@@ -1581,6 +1684,7 @@ static void poll_window(Win *w)
 		b.x1++;
 		b.y1++;
 		region_subtract(&vis, b);
+		if (submenu) region_subtract(&vis, rect_inset(panels.box, -1));
 	}
 	for (int i = 0; i < wm_nwins && wm_wins[i] != w; i++) {
 		Win *a = wm_wins[i];

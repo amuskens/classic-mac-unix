@@ -69,6 +69,8 @@ static const char *kind(const Item *i)
 {
 	if (!memcmp(i->mac.type, "APPL", 4))
 		return "Application";
+	if (!memcmp(i->mac.type, "cdev", 4))
+		return "Control Panel";
 	if (!memcmp(i->mac.type, "dfil", 4))
 		return "Accessory";
 	if (i->shortcut == trash)
@@ -547,6 +549,12 @@ static void open_item(View *v, Item *i)
 		info(v, i);
 		return;
 	}
+	if (!strcmp(v->path, MAC_PANELS) && strlen(i->name) <= 31) {
+		struct desk_apple_item request = {.h = {DESK_PANEL_OPEN, sizeof request, views[0].win->id}};
+		strcpy(request.name, i->name);
+		send(conn.fd, &request, sizeof request, MSG_NOSIGNAL);
+		return;
+	}
 	/* ExtFS can finish writing sidecars after the data file appears. */
 	if (below(p, share)) {
 		free(i->mac.icon);
@@ -968,14 +976,14 @@ static void mouse(View *v, struct desk_event e)
 }
 /* Send only names and flattened icons to the window manager. All HFS
  * parsing is done here, under the session account. */
-static void apple_items(void)
+static void menu_items(const char *folder, int type)
 {
 	View menu = {.mode = F_NAME};
-	strcpy(menu.path, MAC_VOLUME "/System Folder/Apple Menu Items");
+	strcpy(menu.path, folder);
 	scan(&menu);
 	for (int k = 0; k < menu.count && k < 32; k++) {
 		Item *i = menu.items + k;
-		struct desk_apple_item m = {.h = {DESK_APPLE_ITEM, sizeof m, views[0].win->id}};
+		struct desk_apple_item m = {.h = {type, sizeof m, views[0].win->id}};
 		if (strlen(i->name) > 31)
 			continue;
 		strcpy(m.name, i->name);
@@ -1016,8 +1024,10 @@ int desk_finder_main(void)
 		colors[n] = palette_nearest(shades[n][0], shades[n][1], shades[n][2]);
 	if (desk_connect(&conn, "Finder") || open_folder(desktop, 1) || open_folder(home, 0))
 		return 1;
-	if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev))
-		apple_items();
+	if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev)) {
+		menu_items(MAC_VOLUME "/System Folder/Apple Menu Items", DESK_APPLE_ITEM);
+		menu_items(MAC_PANELS, DESK_PANEL_ITEM);
+	}
 	struct desk_event e;
 	for (;;) {
 		int rc = desk_next_event(&conn, &e, 1500);

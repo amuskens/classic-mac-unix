@@ -13,7 +13,7 @@
 static Surface scr;
 void plat_event(Win *w, struct desk_event *ev) { (void)w; (void)ev; }
 void plat_command(int cmd) { (void)cmd; }
-void plat_apple_open(const char *name) {}
+void plat_apple_open(const char *name, int panel) {}
 int plat_apps(char names[][DESK_TITLE_LEN], int max) { (void)names; (void)max; return 0; }
 void plat_app(const char *name) { (void)name; }
 void plat_present(Rect r) { (void)r; }

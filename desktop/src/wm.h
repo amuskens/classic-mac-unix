@@ -6,6 +6,7 @@
 #ifndef DESK_WM_H
 #define DESK_WM_H
 
+#include <stddef.h>
 #include "gfx.h"
 #include "deskproto.h"
 
@@ -15,7 +16,7 @@
 
 struct Client;
 
-enum { WK_CLIENT, WK_NOTE, WK_ABOUT };
+enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP };
 enum { WM_VISIBLE, WM_STARTING, WM_CLOSING };
 
 typedef struct Win {
@@ -45,7 +46,7 @@ typedef struct Win {
 /* menu commands */
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
-       CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
+       CMD_TCPIP, CMD_CONTROLS, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_APP = 200 /* + item: the Applications menu (plat_app) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
@@ -91,8 +92,9 @@ void plat_event(Win *w, struct desk_event *ev);
 void plat_command(int cmd);
 /* The Applications menu: fill NAMES with at most MAX application names
  * (app Mac profiles), return how many; start one */
-void wm_apple_item(const struct desk_apple_item *item);
-void plat_apple_open(const char *name);
+void wm_apple_item(const struct desk_apple_item *item, int panel);
+void wm_open_panel(const char *name);
+void plat_apple_open(const char *name, int panel);
 int plat_apps(char names[][DESK_TITLE_LEN], int max);
 void plat_app(const char *name);
 void plat_present(Rect r);

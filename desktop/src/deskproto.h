@@ -41,6 +41,8 @@ enum {
 	DESK_OPEN,		/* desk_open: open a document in an app Mac (rules: route.c); DESK_ERROR if refused */
 	DESK_SHAPE,		/* desk_shape: visible regions of an app Mac */
 	DESK_APPLE_ITEM, /* desk_apple_item: Finder desktop only */
+	DESK_PANEL_ITEM, /* same layout, for Control Panels */
+	DESK_PANEL_OPEN, /* desktop Finder requests an installed control panel */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */

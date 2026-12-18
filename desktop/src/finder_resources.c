@@ -173,14 +173,15 @@ static void unpack(Resources *r, MacInfo *m, int custom, int owner)
 			m->icon = family(r, -16455);
 		/* System 7 application aliases can carry their own icon or
 		 * borrow the application icon from the target creator. */
+		int accessory = !memcmp(m->type, "dfil", 4) || !memcmp(m->type, "cdev", 4);
 		int alias = !memcmp(m->type, "adrp", 4);
 		if (!m->icon && alias && !owner)
 			m->icon = family(r, -16496);
-		if (!m->icon && (owner || !memcmp(m->type, "APPL", 4) || !memcmp(m->type, "dfil", 4)))
+		if (!m->icon && (owner || !memcmp(m->type, "APPL", 4) || accessory))
 			m->icon = family(r, icon_id(r, owner && alias ? "APPL" : m->type));
 		if (!m->icon && !owner)
 			m->icon = family(r, 128);
-		if (!m->icon && !owner && !memcmp(m->type, "dfil", 4)) {
+		if (!m->icon && !owner && accessory) {
 			/* Older desk accessories often use a negative driver ID. */
 			Byte *base = r->map + r->len;
 			for (unsigned i = 0; i < r->types && !m->icon; i++) {

@@ -73,7 +73,7 @@ static void usage(void)
 	    "  macfile save [--name NAME] [--prompt TEXT] [--dir DIR] [--mac]\n"
 	    "  maccopy [--desk|--mac] [TEXT...]  (no TEXT: copies standard input)\n"
 	    "  macpaste [--desk|--mac]\n"
-	    "  mactool ping | mactool apple NAME\n"
+	    "  mactool ping | mactool apple NAME | mactool panel NAME\n"
 	    "Buttons are laid out from the right in the order given; the first is the\n"
 	    "default (Return). Exit status: index of the clicked button (0 = first);\n"
 	    "1 = no text (macpaste) or Cancel; 2 = file not in the shared folder;\n"
@@ -993,9 +993,9 @@ int main(int argc, char **argv)
 		argv++; argc--;
 		name = argv[0];
 		if (!strcmp(name, "ping")) return cmd_ping();
-		if (!strcmp(name, "apple") && (argc == 2 || (argc == 3 && !strcmp(argv[1], "--mac")))) {
+		if ((!strcmp(name, "apple") || !strcmp(name, "panel")) && (argc == 2 || (argc == 3 && !strcmp(argv[1], "--mac")))) {
 			Buf b = {0};
-			begin(&b, RTB_T_APPLE);
+			begin(&b, !strcmp(name, "panel") ? RTB_T_PANEL : RTB_T_APPLE);
 			if (argc == 3) {
 				unsigned char text[96];
 				if (strlen(argv[2]) > 31) usage();

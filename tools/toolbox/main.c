@@ -1129,9 +1129,10 @@ static void Serve(long len)
 	gDeadline = gR.timeout ? TickCount() + (long)(gR.timeout > 86400 ? 86400 : gR.timeout) * 60 : 0;
 	memset(gUText, 0, sizeof gUText);
 	ReplyBegin(gR.id);
-	if (gR.type == RTB_T_APPLE) {
-		/* Restrict the request to a single item in the real Apple Menu
-		 * Items folder. The agent's menus may be inactive in the background. */
+	if (gR.type == RTB_T_APPLE || gR.type == RTB_T_PANEL) {
+		Boolean panel = gR.type == RTB_T_PANEL;
+		/* Restrict the request to a single item in the requested system
+		 * folder. The agent's menus may be inactive in the background. */
 		short vol;
 		long parent;
 		FSSpec spec;
@@ -1142,9 +1143,10 @@ static void Serve(long len)
 			return;
 		}
 		PStrN(name, gR.name.p, gR.name.n);
-		if (FindFolder(-32768 /* kOnSystemDisk */, kAppleMenuFolderType, false, &vol, &parent) ||
+		if (FindFolder(-32768 /* kOnSystemDisk */, panel ? kControlPanelFolderType : kAppleMenuFolderType,
+		               false, &vol, &parent) ||
 		    FSMakeFSSpec(vol, parent, name, &spec)) {
-			Log("Apple menu item not found");
+			Log(panel ? "Control panel not found" : "Apple menu item not found");
 			ReplySend(RTB_E_PROTO);
 			return;
 		}
@@ -1168,7 +1170,7 @@ static void Serve(long len)
 		AEDisposeDesc(&ev);
 		AEDisposeDesc(&list);
 		AEDisposeDesc(&target);
-		Log(err ? "Apple menu event failed" : "Apple menu event sent to Finder");
+		Log(err ? "Finder event failed" : panel ? "Control panel event sent to Finder" : "Apple menu event sent to Finder");
 		ReplySend(err ? RTB_E_PROTO : RTB_OK);
 		return;
 	}

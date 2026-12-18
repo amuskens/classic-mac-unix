@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #define MAC_VOLUME "/Volumes/Macintosh HD"
+#define MAC_PANELS MAC_VOLUME "/System Folder/Control Panels"
 typedef unsigned char Byte;
 typedef struct {
 	char type[5], creator[5], version[24];

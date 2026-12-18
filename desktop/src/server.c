@@ -38,6 +38,7 @@
 #include <sys/types.h>
 
 #include "wm.h"
+#include "tcpip.h"
 #include "clip.h"
 #include "route.h"
 
@@ -350,7 +351,7 @@ static void clip_offer(Win *w)
 void plat_event(Win *w, struct desk_event *ev)
 {
 	if (!w->cl) {
-		/* the server's own windows: only the close box matters */
+		if (w->kind == WK_TCPIP) tcp_event(w, ev);
 		if (ev->kind == DESK_EV_CLOSE) {
 			if (w == about_win)
 				about_win = NULL;
@@ -782,11 +783,17 @@ static void client_message(int slot)
 			VLOG("app %s: %d surfaces%s", w->title, w->nrects, shape->closing ? " closing" : "");
 		}
 		break;
+	case DESK_PANEL_OPEN:
+	case DESK_PANEL_ITEM:
 	case DESK_APPLE_ITEM:
 		if (n == sizeof m.apple && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_DESKTOP)) {
 			m.apple.name[31] = 0;
-			if (*m.apple.name && !strpbrk(m.apple.name, "/:\r\n"))
-				wm_apple_item(&m.apple);
+			if (*m.apple.name && !strpbrk(m.apple.name, "/:\r\n")) {
+				if (m.h.type != DESK_PANEL_OPEN)
+					wm_apple_item(&m.apple, m.h.type == DESK_PANEL_ITEM);
+				else if (client_front(c) && c->clip.used)
+					wm_open_panel(m.apple.name);
+			}
 		}
 		break;
 	case DESK_OPEN:
@@ -1179,6 +1186,14 @@ void plat_command(int cmd)
 		else
 			clip_win = wm_note("Clipboard", clip_window_text(), 300, 160, -1, -1);
 		break;
+	case CMD_TCPIP: {
+		gid_t groups[16];
+		int ng = user_groups(groups, 16), admin = !sess_uid;
+		for (int k = 0; k < ng; k++)
+			if (groups[k] == 80) admin = 1; /* admin, docs/accounts.md */
+		tcp_open(admin);
+		break;
+	}
 	case CMD_ABOUT:
 		about_open();
 		break;
@@ -1225,9 +1240,9 @@ void plat_command(int cmd)
 
 static int name_cmp(const void *a, const void *b) { return strcmp(a, b); }
 
-void plat_apple_open(const char *name)
+void plat_apple_open(const char *name, int panel)
 {
-	if (!strncmp(name, "Adobe Photoshop", 15) && app_profile_ok("Photoshop")) {
+	if (!panel && !strncmp(name, "Adobe Photoshop", 15) && app_profile_ok("Photoshop")) {
 		plat_app("Photoshop");
 		return;
 	}
@@ -1235,7 +1250,7 @@ void plat_apple_open(const char *name)
 		Win *w = wm_wins[i];
 		if ((w->flags & (DESK_WF_RAW | DESK_WF_NOCLOSE)) != (DESK_WF_RAW | DESK_WF_NOCLOSE)) continue;
 		wm_select(w);
-		char *argv[] = { "/usr/bin/mactool", "apple", "--mac", (char *)name, NULL };
+		char *argv[] = { "/usr/bin/mactool", panel ? "panel" : "apple", "--mac", (char *)name, NULL };
 		spawn_argv(argv);
 		return;
 	}
@@ -1383,7 +1398,7 @@ int desk_server_main(int argc, char **argv)
 				pf[n++] = (struct pollfd){ clients[i]->fd, POLLIN, 0 };
 			}
 		uint32_t now = now_ms();
-		int timeout = wm_timeout(now);
+		int timeout = tcp_timeout(now, wm_timeout(now));
 		if (about_win) {
 			int t = (int)(about_next - now);
 			if (t < 0) t = 0;
@@ -1392,8 +1407,10 @@ int desk_server_main(int argc, char **argv)
 		int r = poll(pf, n, timeout);
 		if (child_flag) {
 			child_flag = 0;
-			while (waitpid(-1, NULL, WNOHANG) > 0)
-				;
+			int status;
+			pid_t child;
+			while ((child = waitpid(-1, &status, WNOHANG)) > 0)
+				tcp_reaped(child, status);
 		}
 		if (dump_flag) {
 			dump_flag = 0;
@@ -1414,6 +1431,7 @@ int desk_server_main(int argc, char **argv)
 		}
 		now = now_ms();
 		wm_tick(now);
+		tcp_tick(now);
 		if (about_win && (int)(now - about_next) >= 0) {
 			about_draw();
 			about_next = now + 2000;

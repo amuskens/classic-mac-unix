@@ -687,3 +687,12 @@ The scripts drive the pointer with QEMU monitor `mouse_move` and
 pointer to the top-left corner), using `scripts/qemu-test.py` options
 `--append`, `--disk`, `--mon`, `--at` and `--shots` (`--icount` from the
 integration branch's version for the benchmark).
+
+### Control Panels
+
+In Linux Finder, hold the top-left menu over Control Panels to browse the
+System Folder's panels. Linux TCP/IP shows the Linux eth0 configuration and
+lets administrators request a DHCP lease after confirmation. Opening MacTCP
+from Linux Finder routes to this panel. Choose MacTCP (Mac OS) in the submenu
+to configure the console Mac's private network separately. Mac panels require
+a mounted Finder snapshot and a console disk with the updated Toolbox agent.
