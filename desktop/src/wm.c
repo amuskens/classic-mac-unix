@@ -62,14 +62,35 @@ static const char *const arrow[] = {
 #define CURSOR_W 12
 #define CURSOR_H 16
 
+static const char WINDOWS_MENU[] = "";
 static const uint8_t desk_pat[8] = { 0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00 };
 
 /* --------------------------------------------------------------- menus */
 
+/* The window list: two overlapping windows, at the right end of the bar
+ * (where System 7 has its Application menu) */
+static const char *const winicon[] = {
+	"kkkkkkkkk....",
+	"kwwwwwwwk....",
+	"kkkkkkkkk....",
+	"kwwwwwwwk....",
+	"kwwkkkkkkkkkk",
+	"kwwkwwwwwwwwk",
+	"kwwkkkkkkkkkk",
+	"kkkkwwwwwwwwk",
+	"...kwwwwwwwwk",
+	"...kwwwwwwwwk",
+	"...kwwwwwwwwk",
+	"...kkkkkkkkkk",
+};
+#define WINICON_W 13
+#define WINICON_H 12
+
+#define MAX_ITEMS 16
 typedef struct { const char *label; int cmd; int enabled; } MenuItem;
 typedef struct {
-	const char *title;	/* NULL: the emblem */
-	MenuItem items[8];
+	const char *title;	/* NULL: the emblem; WINDOWS_MENU: the window list */
+	MenuItem items[MAX_ITEMS];
 	int n;
 	Rect trect;		/* title in the bar (set by layout_menus) */
 	Rect box;		/* pulled-down box, without shadow */
@@ -85,8 +106,13 @@ static Menu menus[] = {
 		    { "Show Clipboard", CMD_SHOWCLIP, 1 } }, 8 },
 	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
 		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
+	{ WINDOWS_MENU, { { 0 } }, 0 },	/* filled when it opens (windows_menu_fill) */
 };
 #define NMENUS (int)(sizeof menus / sizeof menus[0])
+#define WINMENU (NMENUS - 1)
+/* the window list's items: a copy of each title, and the window's id */
+static char winmenu_label[MAX_ITEMS][DESK_TITLE_LEN];
+static int winmenu_id[MAX_ITEMS], winmenu_front = -1;
 #define ITEM_H 16
 
 static int open_menu = -1, hilite_item = -1;
@@ -220,9 +246,13 @@ static void layout_menus(void)
 	int x = 10;
 	for (int i = 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
-		int tw = m->title ? gfx_text_width(m->title, 1) : EMBLEM_W;
-		m->trect = (Rect){ x - 8 + (m->title ? 0 : 2), 0, x + tw + 8 - (m->title ? 0 : 2), MENUBAR_H - 1 };
-		x += tw + 16 - (m->title ? 0 : 4);
+		if (m->title == WINDOWS_MENU) {
+			m->trect = (Rect){ wm_screen->w - WINICON_W - 18, 0, wm_screen->w - 6, MENUBAR_H - 1 };
+		} else {
+			int tw = m->title ? gfx_text_width(m->title, 1) : EMBLEM_W;
+			m->trect = (Rect){ x - 8 + (m->title ? 0 : 2), 0, x + tw + 8 - (m->title ? 0 : 2), MENUBAR_H - 1 };
+			x += tw + 16 - (m->title ? 0 : 4);
+		}
 		int bw = 0;
 		for (int k = 0; k < m->n; k++) {
 			int iw = gfx_text_width(m->items[k].label, 1);
@@ -246,7 +276,10 @@ static void draw_menubar(Rect clip)
 		int on = (i == open_menu);
 		if (on)
 			gfx_fill(s, m->trect, C_BLACK);
-		if (m->title) {
+		if (m->title == WINDOWS_MENU) {
+			uint8_t c[2] = { on ? C_WHITE : C_BLACK, on ? C_BLACK : C_WHITE };
+			gfx_picture(s, m->trect.x0 + 6, 4, winicon, WINICON_H, "kw", c);
+		} else if (m->title) {
 			gfx_text(s, m->trect.x0 + 8, 14, m->title, on ? C_WHITE : C_BLACK, 1);
 		} else {
 			static const char keys[] = "kabc";
@@ -287,6 +320,12 @@ static void draw_menu(Rect clip)
 			gfx_fill(s, ir, C_BLACK);
 		gfx_text(s, ir.x0 + 14, ir.y0 + 12, it->label,
 			 !it->enabled ? C_GRAY3 : on ? C_WHITE : C_BLACK, 1);
+		if (open_menu == WINMENU && k == winmenu_front) {	/* check mark: the front window */
+			uint8_t c = on ? C_WHITE : C_BLACK;
+			gfx_line(s, ir.x0 + 3, ir.y0 + 8, ir.x0 + 5, ir.y0 + 11, c);
+			gfx_line(s, ir.x0 + 5, ir.y0 + 11, ir.x0 + 10, ir.y0 + 4, c);
+			gfx_line(s, ir.x0 + 4, ir.y0 + 8, ir.x0 + 6, ir.y0 + 11, c);
+		}
 	}
 }
 
@@ -638,11 +677,44 @@ static void menu_close(void)
 	paint(t);
 }
 
+/* The window list, front to back as on the screen (System 7's Application
+ * menu lists applications; here every window, Macs included) */
+static void windows_menu_fill(void)
+{
+	Menu *m = &menus[WINMENU];
+	int bw = 0;
+	m->n = 0;
+	winmenu_front = -1;
+	for (int i = 0; i < wm_nwins && m->n < MAX_ITEMS; i++) {
+		Win *w = wm_wins[i];
+		snprintf(winmenu_label[m->n], DESK_TITLE_LEN, "%s", w->title[0] ? w->title : "(untitled)");
+		winmenu_id[m->n] = w->id;
+		if (i == 0)
+			winmenu_front = m->n;
+		m->items[m->n] = (MenuItem){ winmenu_label[m->n], CMD_WINDOW + m->n, 1 };
+		int iw = gfx_text_width(winmenu_label[m->n], 1);
+		if (iw > bw) bw = iw;
+		m->n++;
+	}
+	if (!m->n) {
+		snprintf(winmenu_label[0], DESK_TITLE_LEN, "No Windows");
+		m->items[0] = (MenuItem){ winmenu_label[0], 0, 0 };
+		bw = gfx_text_width(winmenu_label[0], 1);
+		m->n = 1;
+	}
+	bw += 32;
+	if (bw > wm_screen->w - 4)
+		bw = wm_screen->w - 4;	/* (long titles on a 512-wide screen) */
+	m->box = rect_make(wm_screen->w - bw - 2, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
+}
+
 static void menu_open(int i)
 {
 	if (open_menu == i)
 		return;
 	menu_close();
+	if (i == WINMENU)
+		windows_menu_fill();
 	open_menu = i;
 	hilite_item = -1;
 	Menu *m = &menus[i];
@@ -927,6 +999,9 @@ void wm_button(int button, int down, uint32_t now)
 		if (cmd == CMD_CLOSE) {
 			Win *f = wm_front();
 			if (f) send_simple(f, DESK_EV_CLOSE);
+		} else if (cmd >= CMD_WINDOW && cmd < CMD_WINDOW + MAX_ITEMS) {
+			Win *x = wm_find(winmenu_id[cmd - CMD_WINDOW]);	/* (it may have gone meanwhile) */
+			if (x) wm_select(x);
 		} else if (cmd == CMD_CLEANUP) {
 			for (int i = wm_nwins - 1, k = 0; i >= 0; i--, k++) {
 				Win *x = wm_wins[i];
@@ -1107,14 +1182,17 @@ static void poll_window(Win *w)
 	}
 	for (int i = 0; i < wm_nwins && wm_wins[i] != w; i++)
 		region_subtract(&vis, win_bounds(wm_wins[i]));
-	if (vis.overflow || !vis.n)
+	if (vis.overflow || !vis.n) {
+		w->poll_changed = 0;
 		return;
+	}
 	uint32_t t0 = plat_now_us();
 	Rect changed = { 0, 0, 0, 0 };
 	screen_begin(w->content);
 	int phase = (w->polls * 3) % POLL_BAND;	/* 0 3 6 1 4 7 2 5: spread out */
 	for (int k = 0; k < vis.n; k++)
 		poll_rect(w, vis.r[k], phase, &changed);
+	w->poll_changed = !rect_empty(changed);
 	screen_nest--;		/* like screen_end, but present only what changed */
 	if (cur_need_redraw && !screen_nest) {
 		cursor_draw();
@@ -1128,8 +1206,18 @@ static void poll_window(Win *w)
 
 static int poll_interval(Win *w, uint32_t now)
 {
-	if (w != wm_front())
-		return 500;		/* in the background */
+	if (w != wm_front()) {
+		/* In the background: twice a second while it changes, once a
+		 * second when its last poll found nothing; with more than two
+		 * polled windows behind the front one their polls are spread out
+		 * so that together they cost no more than two windows would */
+		int nbg = 0;
+		for (int i = 1; i < wm_nwins; i++)
+			if (wm_wins[i]->flags & DESK_WF_POLL)
+				nbg++;
+		int t = w->poll_changed ? 500 : 1000;
+		return nbg > 2 ? t * nbg / 2 : t;
+	}
 	uint32_t idle = now - w->last_input;
 	return idle < 1000 ? 40 : idle < 5000 ? 100 : 200;
 }
@@ -1154,11 +1242,11 @@ void wm_tick(uint32_t now)
 		Win *w = wm_wins[i];
 		if (!(w->flags & DESK_WF_POLL) || (int)(w->next_poll - now) > 0)
 			continue;
-		w->next_poll = now + poll_interval(w, now);
 		/* not while the drag outline is on the screen: polling compares
 		 * with the screen and would copy over the outline */
 		if (tracking != TR_DRAG)
 			poll_window(w);
+		w->next_poll = now + poll_interval(w, now);
 	}
 }
 

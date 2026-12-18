@@ -134,6 +134,9 @@ extern void PtyInstallDriver(void);
 // Remote Toolbox (rtb_macbox.cpp): .LinuxToolbox driver, EMUL_OPs 0x71E8-0x71EC
 extern bool RtbEmulOp(uint16 opcode, M68kRegisters *r);
 extern void RtbInstallDriver(void);
+// desktop window (video_desk.cpp): the close box's Shut Down request
+extern void DeskIdlePoint(M68kRegisters *r);
+extern bool desk_window_mode;
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
 	snapshot_emulop_depth++;		// macbox snapshot: safe point only at depth 0
@@ -148,6 +151,9 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	}
 	snapshot_emulop_depth--;
 	snapshot_emulop_done((uint16)opcode, r);	// macbox snapshot: idle safe point
+	// desktop window's close box (video_desk.cpp): at the same safe point
+	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0 && desk_window_mode)
+		DeskIdlePoint(r);
 }
 extern "C" void macbox_trigger_irq(void) { TriggerInterrupt(); }
 
@@ -232,6 +238,10 @@ static void quit_alarm(int sig) { _exit(quit_status); }
 void MacboxQuit(int status)
 {
 	quit_status = status;
+	if (status == MACBOX_EXIT_SHUTDOWN || status == MACBOX_EXIT_RESTART) {
+		printf("macbox: the Mac %s; exit %d\n", status ? "was shut down" : "restarted", status);
+		fflush(stdout);
+	}
 	// A Mac restart or shutdown must end the process even if a helper
 	// thread does not stop (ExitAll joins them)
 	signal(SIGALRM, quit_alarm);

@@ -2,3 +2,4 @@ out/
 images/
 tools/snowdrive/target/
 __pycache__/
+desktop/obj/

@@ -33,6 +33,8 @@ using std::vector;
 #include "prefs.h"
 #include "video.h"
 #include "video_defs.h"
+#include "macos_util.h"
+#include <time.h>
 
 #include "keymap_adb.h"
 #include "../../desktop/src/deskproto.h"
@@ -49,6 +51,7 @@ extern void RtbDeskClipLeave(void);
 static bool desk_clip;
 
 static int desk_fd = -1;
+bool desk_window_mode;			// a desktop window is up (main_macbox.cpp)
 static uint8 *desk_buf;
 static size_t desk_size;
 static uint32 desk_win;
@@ -56,6 +59,28 @@ static pthread_t desk_thread;
 static volatile bool desk_cancel;
 static bool desk_thread_active;
 static uint8 desk_adb[KEY_MAX + 1];
+
+// MACBOX_DESKTOP_CLOSE=shutdown: the window has a close box, and a click
+// asks Mac OS to shut down (its own Shut Down, so applications can save)
+static bool desk_close_shutdown;
+static volatile bool desk_close_pending;	// set by the input thread
+static double desk_close_last;			// last click (input thread)
+static int desk_close_stage;			// 0 idle, 1 Finder event sent, 2 quit sent
+
+// asm_support.S: macbox_close_stub sends the Apple event described here
+extern "C" void macbox_close_stub(void);
+extern "C" {
+struct macbox_close_req {
+	uint32 ret;		// +0 the PC the EMUL_OP returned to
+	uint32 cls, id;		// +4, +8 event class and id
+	uint32 ttype, tlen;	// +12, +16 target descriptor type and length
+	uint8 tdata[8];		// +20 target data
+	int16 err;		// +28 result of the last run
+	uint16 front;		// +30 target the front process
+	uint32 runs;		// +32
+} __attribute__((packed)) macbox_close_ae;
+}
+static uint32 desk_close_runs_seen;
 
 static int desk_recv(void *buf, int len, int *fd)
 {
@@ -191,6 +216,19 @@ static void *desk_input_func(void *arg)
 			ADBMouseMoved(ev.x, ev.y);
 			ADBMouseUp(ev.code < 3 ? ev.code : 0);
 			break;
+		case DESK_EV_CLOSE: {
+			if (!desk_close_shutdown)
+				break;		// (no close box: nothing sends this but a confused desk)
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			double now = ts.tv_sec + ts.tv_nsec / 1e9;
+			if (desk_close_pending || now - desk_close_last < 2)
+				break;		// one request per click, at most every 2 s
+			desk_close_last = now;
+			printf("macbox: close box: asking Mac OS to shut down\n");
+			desk_close_pending = true;
+			break;
+		}
 		case DESK_EV_KEY:
 			if (CrashKey(ev.code, ev.value))
 				break;		// macbox's own keys
@@ -252,7 +290,23 @@ bool DeskVideoInit(bool classic)
 	hello.h.type = DESK_HELLO;
 	hello.h.len = sizeof hello;
 	hello.version = DESK_PROTO_VERSION;
-	strcpy(hello.name, "Mac OS");
+	// The window title: MACBOX_DESKTOP_TITLE (macbox-run: the instance
+	// name), else "Mac OS". The client name (About This Computer) is the same.
+	char title[DESK_TITLE_LEN] = "Mac OS";
+	const char *t = getenv("MACBOX_DESKTOP_TITLE");
+	if (t && *t) {
+		int k = 0;
+		for (; *t && k < DESK_TITLE_LEN - 1; t++)
+			if ((unsigned char)*t >= 0x20 && *t != 0x7f)
+				title[k++] = *t;
+		title[k] = 0;
+		if (!k) strcpy(title, "Mac OS");
+	}
+	const char *cm = getenv("MACBOX_DESKTOP_CLOSE");
+	desk_close_shutdown = cm && !strcmp(cm, "shutdown");
+	if (cm && *cm && !desk_close_shutdown)
+		fprintf(stderr, "macbox: MACBOX_DESKTOP_CLOSE=%s: unknown (only \"shutdown\"); no close box\n", cm);
+	snprintf(hello.name, sizeof hello.name, "%s", title);
 	struct desk_welcome wel;
 	if (send(desk_fd, &hello, sizeof hello, MSG_NOSIGNAL) < 0 ||
 	    desk_wait(DESK_WELCOME, &wel, sizeof wel, NULL) < 0) {
@@ -280,8 +334,8 @@ bool DeskVideoInit(bool classic)
 	nw.y = -1;
 	nw.w = w;
 	nw.h_ = h;
-	nw.flags = DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE;
-	strcpy(nw.title, "Mac OS");
+	nw.flags = DESK_WF_POLL | DESK_WF_RAW | (desk_close_shutdown ? 0 : DESK_WF_NOCLOSE);
+	strcpy(nw.title, title);
 	struct desk_window win;
 	int fd = -1;
 	if (send(desk_fd, &nw, sizeof nw, MSG_NOSIGNAL) < 0 ||
@@ -307,13 +361,15 @@ bool DeskVideoInit(bool classic)
 	mode.user_data = 0;
 	vector<video_mode> modes;
 	modes.push_back(mode);
-	printf("macbox: desktop window %d, %dx%d, 8 bpp, %d bytes/row, at 0x%08x\n",
-	       (int)desk_win, (int)mode.x, (int)mode.y, (int)mode.bytes_per_row, (unsigned)Host2MacAddr(desk_buf));
+	printf("macbox: desktop window %d \"%s\", %dx%d, 8 bpp, %d bytes/row, at 0x%08x%s\n",
+	       (int)desk_win, title, (int)mode.x, (int)mode.y, (int)mode.bytes_per_row, (unsigned)Host2MacAddr(desk_buf),
+	       desk_close_shutdown ? ", close box shuts the Mac down" : "");
 	desk_monitor_desc *monitor = new desk_monitor_desc(modes, mode.depth, mode.resolution_id);
 	monitor->set_mac_frame_base(Host2MacAddr(desk_buf));
 	VideoMonitors.push_back(monitor);
 
 	ADBSetRelMouseMode(false);	// the desktop sends window coordinates
+	desk_window_mode = true;
 
 	// Share the desktop's clipboard (MACBOX_DESKTOP_CLIPBOARD=off: not)
 	const char *cl = getenv("MACBOX_DESKTOP_CLIPBOARD");
@@ -329,6 +385,69 @@ bool DeskVideoInit(bool classic)
 	desk_thread_active = pthread_create(&desk_thread, &attr, desk_input_func, NULL) == 0;
 	pthread_attr_destroy(&attr);
 	return true;
+}
+
+/*
+ *  The close box: at the idle safe point (after the SynchIdleTime EMUL_OP,
+ *  main_macbox.cpp) send Mac OS an Apple event, from Mac code
+ *  (macbox_close_stub), as an application would:
+ *    1. 'FNDR'/'shut' to the Finder (signature 'MACS'): the Finder's own
+ *       Shut Down. Each application gets its Quit Application event (and
+ *       can ask to save, or cancel); then the Mac powers off and macbox
+ *       exits with 80 (MACBOX_EXIT_SHUTDOWN). The window goes away when
+ *       macbox closes the socket.
+ *    2. the Finder event fails (procNotFound, -600: a Mac that boots
+ *       into an application): 'aevt'/'quit' to the front process.
+ *  A click while one is pending is ignored; a later click asks again (an
+ *  application may have cancelled the Shut Down).
+ */
+
+static void close_setup(bool finder)
+{
+	macbox_close_req &q = macbox_close_ae;
+	memset(q.tdata, 0, sizeof q.tdata);
+	if (finder) {
+		q.cls = FOURCC('F','N','D','R'); q.id = FOURCC('s','h','u','t');
+		q.ttype = FOURCC('s','i','g','n'); q.tlen = 4;
+		memcpy(q.tdata, "MACS", 4);
+		q.front = 0;
+	} else {
+		q.cls = FOURCC('a','e','v','t'); q.id = FOURCC('q','u','i','t');
+		q.ttype = FOURCC('p','s','n',' '); q.tlen = 8;
+		q.front = 1;
+	}
+}
+
+void DeskIdlePoint(M68kRegisters *r)
+{
+	if (macbox_close_ae.runs != desk_close_runs_seen) {
+		desk_close_runs_seen = macbox_close_ae.runs;
+		int err = macbox_close_ae.err;
+		if (desk_close_stage == 1 && err) {	// procNotFound (-600) &c.: no Finder
+			printf("macbox: close box: no Finder (result %d); sending Quit Application to the front process\n", err);
+			desk_close_stage = 2;
+			desk_close_pending = true;
+		} else {
+			printf("macbox: close box: %s event sent (result %d)%s\n",
+			       desk_close_stage == 1 ? "Finder Shut Down" : "Quit Application", err,
+			       err ? "" : "; waiting for Mac OS to shut down");
+			desk_close_stage = 0;
+		}
+	}
+	if (!desk_close_pending || !HasMacStarted())
+		return;
+	if ((uint32)r >= RAMSize)
+		return;			// not on a stack in Mac RAM: the next idle point
+	uint16 saved_sr = ReadMacInt16((uint32)r - 2);	// EmulOpTrampoline's saved virtual SR
+	if (saved_sr & 0x0700)
+		return;			// not at task level: the next idle point
+	if (desk_close_stage == 0)
+		desk_close_stage = 1;
+	close_setup(desk_close_stage == 1);
+	uint32 pc_addr = (uint32)r + 66;	// EmulOpTrampoline: d0-d7, a0-a7, sr, pc
+	macbox_close_ae.ret = ReadMacInt32(pc_addr);
+	WriteMacInt32(pc_addr, (uint32)macbox_close_stub);
+	desk_close_pending = false;
 }
 
 void DeskVideoExit(void)

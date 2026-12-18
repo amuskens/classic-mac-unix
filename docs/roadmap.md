@@ -1,6 +1,6 @@
 # Roadmap: status, decisions and open items
 
-Last updated 2026-12-17. This page collects what is built, the design
+Last updated 2026-12-18. This page collects what is built, the design
 decisions taken so far (with the reasons), and what is still open. Details
 live in the linked documents.
 
@@ -21,7 +21,7 @@ has run on real hardware yet.
 | Snapshots: save a booted Mac and start clones from it in about 0.1-2 s, sharing unchanged memory | on main | [snapshots.md](snapshots.md) |
 | Linux Terminal in the Apple menu | on main | [linux-terminal.md](linux-terminal.md) |
 | Remote Toolbox: `macalert`, `macask`, `macdialog`, `macfile`, shared clipboard `maccopy`/`macpaste` | on main | [remote-toolbox.md](remote-toolbox.md) |
-| Native System 7-style Linux desktop (prototype; a Mac in a window) | on main | [desktop.md](desktop.md) |
+| Native System 7-style Linux desktop (prototype; each Mac in its own window, a window menu) | on main | [desktop.md](desktop.md) |
 | NuBus cards: `nubus-report`, a no-palette warning, a real-hardware runbook | on main | [cards.md](cards.md), [cards-runbook.md](cards-runbook.md) |
 | NuBus card passthrough to one Mac (prototype: a passed-through video card is found and driven by Mac OS) | on main | [nubus-passthrough.md](nubus-passthrough.md) |
 | Sandbox for each Mac (Landlock, seccomp, namespaces, limits) and several Macs at once (`macbox-run NAME`) | on main; the third red-team review's four follow-ups (Remote Toolbox path forgery, `/run` 1777, the shell question's colours, the shared snapshot folder) and its minors are fixed in branches `sandbox-r3/*` (one PR each, stacked) | [sandbox.md](sandbox.md) |
@@ -96,14 +96,12 @@ The pieces exist but are not joined up:
 |---|---|
 | Several Macs at once, each its own Linux process with its own disk, memory, sandbox and supervisor (`macbox-run NAME`) | on main |
 | Instant start from a snapshot, with unchanged memory shared between clones | on main ([snapshots.md](snapshots.md)) |
-| A Mac in a window of the native desktop | on main, one Mac window ([desktop.md](desktop.md)) |
+| A Mac in a window of the native desktop | on main: every Mac of `macbox-run` in its own window next to the console Mac, with focus, dragging, a window menu and a close box that shuts the Mac down ([desktop.md](desktop.md), section 5) |
 | Clipboard and files between Linux and each Mac | on main ([remote-toolbox.md](remote-toolbox.md), shared folder) |
 | One clipboard for the session, between Macs and Linux, kept by the desktop (`TEXT`, `styl`, `PICT`; a Mac gets it only when the user brings its window forward) | on main ([desktop.md](desktop.md) "Clipboard") |
 
 Still to build:
 
-- **Several Mac windows** on the native desktop at once. Extra Macs run
-  offscreen today (screenshots only).
 - **App launching:** opening an app clones a snapshot, starts the app in that
   Mac and gives it a window on the desktop; quitting the app ends its Mac.
 - **Working across Macs:** one menu bar or app switcher across them,

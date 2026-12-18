@@ -17,6 +17,11 @@
 # handed over. The Linux Terminal is off for these Macs unless the file
 # says "nolinuxterminal false" (and, as they have no screen to ask on,
 # "linuxterminalconfirm false"; docs/sandbox.md).
+# Desktop window: when the native desktop runs for the instance's user (the
+# owner of /run/desk/socket), the Mac gets a window there, titled with its
+# instance name, with a close box that asks Mac OS to shut down
+# (docs/desktop.md). A line "#@desktop no" in the instance file keeps it
+# offscreen.
 set -u
 die() { echo "macbox-run: $*" >&2; exit 1; }
 inst=/etc/macbox/instances
@@ -26,7 +31,7 @@ inst=/etc/macbox/instances
 pid_of() {
     p=$(cat "/run/macbox/$1.pid" 2>/dev/null) || return 1
     case $p in ''|*[!0-9]*) return 1;; esac
-    tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "MACBOX_RUN=$1" || return 1
+    tr '\0' '\n' 2>/dev/null < "/proc/$p/environ" | grep -qx "MACBOX_RUN=$1" || return 1
     echo "$p"
 }
 running() { pid_of "$1" > /dev/null; }
@@ -112,6 +117,19 @@ for DISK in $(awk '$1 == "disk" { sub(/^\*/, "", $2); print $2 }' "$conf"); do
     fi
 done
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
+# A window of the native desktop if it runs for this Mac's user: the socket
+# is theirs, in root's /run/desk (desk makes both; nobody else can make
+# names in /run/desk). macbox connects while it is still root, as the
+# console Mac does (docs/sandbox.md, section 3).
+# (title and close box are always these: not from the kernel command line)
+unset MACBOX_DESKTOP MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE
+if ! awk '$1 == "#@desktop" && $2 == "no" { f = 1 } END { exit !f }' "$conf" &&
+   [ -S /run/desk/socket ] && [ ! -L /run/desk ] && [ "$(stat -c %u /run/desk)" = 0 ] &&
+   [ "$(stat -c %u /run/desk/socket)" = "$uid" ]; then
+    export MACBOX_DESKTOP=/run/desk/socket
+    export MACBOX_DESKTOP_TITLE=$name
+    export MACBOX_DESKTOP_CLOSE=shutdown
+fi
 grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
 ulimit -s 512
 log=/var/log/macbox-$name.log
@@ -130,4 +148,4 @@ rm -f "$f"; mkfifo -m 600 "$f" || die "mkfifo $f"
 setsid macbox-logcap "$log" < "$f" > /dev/null 2>&1 &
 setsid nice -n 5 /usr/bin/macbox --config "$conf" --user "$owner" $term > "$f" 2>&1 < /dev/null &
 echo $! > "/run/macbox/$name.pid"
-echo "macbox-run: $name started (pid $!, as $owner, log $log)"
+echo "macbox-run: $name started (pid $!, as $owner, log $log${MACBOX_DESKTOP:+, in a desktop window})"

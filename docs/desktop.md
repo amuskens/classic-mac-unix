@@ -11,7 +11,9 @@ buffer. It has three jobs:
 
 Today the default boot still runs one Mac full screen (`macbox` on the kernel
 command line, the console login). The desktop starts only with `desktop` on the
-command line. With `desktop macbox` the Mac runs in a window of the desktop.
+command line. With `desktop macbox` the Mac runs in a window of the desktop,
+and every extra Mac started with `macbox-run NAME` gets a window of its own
+(section 5, "Several Macs").
 
 Code: `desktop/` (C, one static m68k binary), `macbox/basilisk/video_desk.cpp`
 (the Mac-in-a-window backend), `rootfs/etc/init.d/S49desktop`,
@@ -160,8 +162,8 @@ full and copied. Anything 8 or more rows tall (a line of text, the cursor, a
 menu, a window) appears completely in the next poll; thinner changes within
 8 polls. Polls run 25 times a second for one second after input to the Mac
 (so the pointer and menus feel direct), 10 times a second for the next four
-seconds, then 5 times a second; twice a second for a Mac in the background;
-never for parts covered by other windows or while a window is being dragged.
+seconds, then 5 times a second; once or twice a second for a Mac in the
+background ("Several Macs" below); never for parts covered by other windows or while a window is being dragged.
 Section 7 has the measured cost. Cheaper
 ways, for later:
 
@@ -201,9 +203,52 @@ desktop hides its cursor, since the Mac draws one.
 desktop's menu bar, as Classic did on Mac OS X ("rootless"), needs patches
 inside Mac OS (Menu Manager, Window Manager) and is out of scope here.
 
-**Closing.** The Mac window has no close box: closing it would have to shut
-Mac OS down cleanly first. Shut Down and Restart in the desktop refuse while a
-Mac is running and say so.
+**Closing.** The console Mac's window ("Mac OS", from `macbox-start`) has no
+close box. The windows of `macbox-run`'s Macs have one, and it asks Mac OS
+to shut down (below). Shut Down and Restart in the desktop refuse while any
+Mac is running, and name the Macs in their note.
+
+### Several Macs
+
+`macbox-run NAME` gives the Mac a desktop window when the desktop runs for
+the instance's user: the socket `/run/desk/socket` belongs to that user, in
+root's `/run/desk`. It exports `MACBOX_DESKTOP`, `MACBOX_DESKTOP_TITLE=NAME`
+and `MACBOX_DESKTOP_CLOSE=shutdown`. macbox connects while it is still root,
+as the console Mac does, and keeps the connection after it becomes the user.
+A line `#@desktop no` in the instance file keeps the Mac offscreen. Without
+a desktop, or for another user's desktop, the Mac runs offscreen as before.
+
+* **Title.** The window title and the client name (About This Computer) are
+  the instance name. Control characters are dropped.
+* **Focus and input.** Each Mac is an ordinary `POLL | RAW` window, so the
+  rules of section 4 apply between Macs: keys, clicks and pointer moves go
+  to the front Mac only; a click in a background Mac only brings it forward;
+  the Mac that loses the front gets key-up and button-up for what it had
+  down. The server counts the key, button and move events it sends to each
+  window (`deskstat -u`).
+* **Window menu.** An icon at the right end of the menu bar (where System 7
+  has its Application menu) lists every window, front to back, with a check
+  mark at the front one. Choosing one brings it to the front. The list is
+  built when the menu opens; a window that closes meanwhile is skipped.
+* **Close box.** A click sends `EVENT CLOSE`; macbox (`video_desk.cpp`)
+  then, at the next idle point of Mac OS (the SynchIdleTime EMUL_OP, at
+  task level, the same safe point as snapshots), points the return PC at a
+  small piece of Mac code (`macbox_close_stub` in `asm_support.S`). That
+  code sends the Finder's own Shut Down Apple event (`FNDR`/`shut` to
+  `MACS`) with `kAENoReply` and returns with every register and the CCR
+  unchanged. Each application gets its Quit Application event and can ask
+  to save or cancel; then Mac OS powers off, macbox exits with 80, and its
+  window goes when the socket closes. If there is no Finder (`procNotFound`,
+  a Mac that boots into an application), macbox sends `aevt`/`quit` to the
+  front process instead. One request per click, at most one every 2 s; a
+  later click asks again (an application may have cancelled).
+* **Polling** behind the front window: twice a second while the Mac's
+  screen changes, once a second when the last poll found nothing; with more
+  than two polled windows behind the front one their intervals are
+  stretched so that together they cost no more than two would.
+* **The console Mac** is the Mac window without a close box: "Mac OS" in
+  the emblem menu brings that one forward (or starts it), whatever the
+  other Macs are called.
 
 ### Clipboard
 
@@ -411,7 +456,9 @@ S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
   resident size (like About This Macintosh), refreshed every 2 s;
 * clients: an analog clock (`deskclock`), a text viewer (`desktext`), a
   polling benchmark (`deskbench`);
-* Mac OS in a window (`desktop macbox`, or the menu);
+* Mac OS in a window (`desktop macbox`, or the menu), and each Mac of
+  `macbox-run` in a window of its own, with a close box that shuts it down;
+* a window menu at the right end of the menu bar;
 * `deskstat`: memory and CPU per desktop process and macbox;
 * a host test of the window manager (`make -C desktop test`): scripted input,
   screenshots, and a check that incremental painting equals a full repaint.
@@ -446,11 +493,11 @@ and there is no Apple logo.
 ## 12. Roadmap
 
 1. Terminal client (VT100 from `tools/terminal`), keyboard shortcuts,
-   keyboard layouts; a window list in the menu bar.
+   keyboard layouts.
 2. Sessions: login window, per-user `desk`, fd hand-off, privilege drop;
    `desk-macos` runs macbox as the user in its sandbox.
-3. Several Macs: one window per macbox, each with its own disk; "zoom" a Mac
-   to full screen and back; Monitors-driven window sizes.
+3. Several Macs: one window per macbox (done); "zoom" a Mac to full screen
+   and back; Monitors-driven window sizes.
 4. Exact damage for Mac windows from PMMU dirty bits (kernel interface);
    palette-in-front option.
 5. Clipboard between Macs and Linux clients: done (section 5,
