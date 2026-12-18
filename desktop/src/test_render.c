@@ -17,10 +17,25 @@
 static Surface scr;
 static int events, closes, commands[16], ncommands;
 static Win *closed_win;
+/* the events of the multi-Mac part: who got what */
+static struct { Win *w; int kind, code, value; } evlog[512];
+static int nev;
+
+static int count_ev(Win *w, int kind, int code, int value)
+{
+	int n = 0;
+	for (int i = 0; i < nev; i++)
+		if (evlog[i].w == w && evlog[i].kind == kind && (code < 0 || evlog[i].code == code) &&
+		    (value < 0 || evlog[i].value == value))
+			n++;
+	return n;
+}
 
 void plat_event(Win *w, struct desk_event *ev)
 {
 	events++;
+	if (nev < 512)
+		evlog[nev++] = (typeof(evlog[0])){ w, ev->kind, ev->code, ev->value };
 	if (ev->kind == DESK_EV_CLOSE) {
 		closes++;
 		closed_win = w;
@@ -187,6 +202,82 @@ int main(int argc, char **argv)
 	mac->next_poll = 0;
 	wm_tick(t += 100);
 	check_consistent("after 12-row change, one poll");
+
+	/* ---- several Macs: two more polled raw windows with close boxes */
+	uint8_t *b2 = calloc(MW, MH), *b3 = calloc(MW, MH);
+	memset(b2, C_GRAY2, MW * MH);
+	memset(b3, C_GRAY4, MW * MH);
+	Win *mac2 = wm_create(MW, MH, 40, 260, "second", DESK_WF_POLL | DESK_WF_RAW, b2, MW, NULL, WK_CLIENT);
+	Win *mac3 = wm_create(MW, MH, 200, 330, "third", DESK_WF_POLL | DESK_WF_RAW, b3, MW, NULL, WK_CLIENT);
+	CHECK(wm_front() == mac3, "the newest Mac is in front");
+	for (int i = 0; i < 3; i++) {
+		mac->next_poll = mac2->next_poll = mac3->next_poll = 0;
+		wm_tick(t += 100);
+	}
+	check_consistent("three Macs");
+	/* keys go to the front Mac only; key-up when it loses the front */
+	nev = 0;
+	move_to(mac3->content.x0 + 100, mac3->content.y0 + 100, &t);
+	wm_key(30, 1, 'a', 0, t += 16);		/* KEY_A down, held */
+	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 1) == 1 && count_ev(mac2, DESK_EV_KEY, -1, -1) == 0 &&
+	      count_ev(mac, DESK_EV_KEY, -1, -1) == 0, "key down went to the front Mac only");
+	CHECK(count_ev(mac3, DESK_EV_MOUSE_MOVE, -1, -1) >= 1 && count_ev(mac2, DESK_EV_MOUSE_MOVE, -1, -1) == 0,
+	      "pointer moves went to the front Mac only");
+	/* the window list: open it at the right end of the bar, choose "second" */
+	move_to(scr.w - 14, 8, &t);
+	wm_button(0, 1, t += 16);
+	int k2 = -1;
+	for (int k = 0; k < MAX_WINDOWS && k < 16; k++)
+		if (k < wm_nwins && wm_wins[k] == mac2)
+			k2 = k;		/* the list is front to back, as wm_wins */
+	CHECK(k2 >= 0, "second is in the window list");
+	move_to(scr.w - 60, 20 + k2 * 16 + 8, &t);
+	shot(dir, "07-windowmenu");
+	wm_button(0, 0, t += 16);
+	CHECK(wm_front() == mac2, "window list brought \"second\" to the front");
+	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 0) == 1, "the Mac that lost the front got the key-up");
+	CHECK(count_ev(mac3, DESK_EV_DEACTIVATE, -1, -1) == 1 && count_ev(mac2, DESK_EV_ACTIVATE, -1, -1) == 1,
+	      "deactivate/activate sent");
+	wm_key(30, 0, 0, 0, t += 16);		/* the real key-up: nobody gets it twice */
+	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 0) == 1 && count_ev(mac2, DESK_EV_KEY, 30, 0) == 0,
+	      "the late key-up went nowhere");
+	check_consistent("after the window list");
+	/* a click in a background Mac only brings it forward (System 7's first click) */
+	nev = 0;
+	Rect c3 = mac3->content;
+	move_to(c3.x1 - 20, c3.y1 - 20, &t);
+	wm_button(0, 1, t += 16);
+	wm_button(0, 0, t += 16);
+	CHECK(wm_front() == mac3 && count_ev(mac3, DESK_EV_MOUSE_DOWN, -1, -1) == 0, "first click only selects");
+	wm_button(0, 1, t += 16);
+	wm_button(0, 0, t += 16);
+	CHECK(count_ev(mac3, DESK_EV_MOUSE_DOWN, -1, -1) == 1 && count_ev(mac2, DESK_EV_MOUSE_DOWN, -1, -1) == 0,
+	      "second click reached only the front Mac");
+	/* background polling: once a second when nothing changes, spread out */
+	mac2->next_poll = 0;
+	wm_tick(t += 10);
+	CHECK((int)(mac2->next_poll - t) == 1000, "unchanged background Mac polled once a second (%d ms)",
+	      (int)(mac2->next_poll - t));
+	Surface s2;
+	surface_init(&s2, b2, MW, MH, MW);
+	gfx_fill(&s2, rect_make(0, 40, MW, 16), C_RED);
+	mac2->next_poll = 0;
+	wm_tick(t += 10);
+	CHECK((int)(mac2->next_poll - t) == 500, "changing background Mac polled twice a second (%d ms)",
+	      (int)(mac2->next_poll - t));
+	check_consistent("background polls");
+	/* the close box of a Mac with one sends CLOSE (the Mac decides) */
+	closes = 0;
+	Rect f3 = mac3->content;
+	move_to(f3.x0 + 1 + 8 + 5, f3.y0 - 20 + 4 + 5, &t);
+	wm_button(0, 1, t += 16);
+	wm_button(0, 0, t += 16);
+	CHECK(closes == 1 && closed_win == mac3, "close box of \"third\" sent CLOSE (%d)", closes);
+	CHECK(wm_find(mac3->id) == mac3, "the window stays until its client goes");
+	shot(dir, "08-three-macs");
+	wm_destroy(mac3);
+	wm_destroy(mac2);
+	check_consistent("Macs gone");
 
 	/* poll cost on this host, for the record */
 	uint32_t t0 = plat_now_us();

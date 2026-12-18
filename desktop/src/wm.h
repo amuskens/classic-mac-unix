@@ -34,11 +34,14 @@ typedef struct Win {
 	/* polling (DESK_WF_POLL) */
 	uint32_t next_poll, last_input;
 	uint32_t polls, poll_us, poll_rows;	/* totals, for About and the log */
+	int poll_changed;			/* the last poll copied something */
+	uint32_t ev_keys, ev_buttons, ev_moves;	/* events sent to the client (stats) */
 } Win;
 
 /* menu commands */
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
-       CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN };
+       CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN,
+       CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
 extern int wm_nwins;

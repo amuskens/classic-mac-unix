@@ -50,6 +50,7 @@ typedef struct Client {
 	uid_t uid;
 	char name[32];
 	int nwins;
+	int mac;		/* has a raw-input window: a macbox (see new_window) */
 	uint32_t dropped;	/* events the client did not read in time */
 } Client;
 
@@ -327,6 +328,9 @@ void plat_event(Win *w, struct desk_event *ev)
 		}
 		return;
 	}
+	if (ev->kind == DESK_EV_KEY) w->ev_keys++;
+	else if (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MOUSE_UP) w->ev_buttons++;
+	else if (ev->kind == DESK_EV_MOUSE_MOVE) w->ev_moves++;
 	ev->h.type = DESK_EVENT;
 	ev->h.len = sizeof *ev;
 	ev->h.win = w->id;
@@ -436,6 +440,15 @@ static Win *client_win(Client *c, uint32_t id)
 static void new_window(Client *c, struct desk_new_window *m)
 {
 	int w = m->w, h = m->h_;
+	/* A Mac (macbox) asks for its one window before Mac code runs. Mac
+	 * code can use macbox's connection, so after that the connection may
+	 * not open more windows, retitle them or bring them to the front: a
+	 * Mac must not put up look-alike windows or take the keyboard from
+	 * another window (with several Macs on the desktop, sandbox.md 3) */
+	if (c->mac) {
+		send_error(c, EPERM, "a Mac has one window");
+		return;
+	}
 	if (w < 16 || h < 16 || w > screen.w || h > screen.h || w * h > MAX_WIN_PIXELS) {
 		send_error(c, EINVAL, "bad window size");
 		return;
@@ -473,6 +486,8 @@ static void new_window(Client *c, struct desk_new_window *m)
 	}
 	win->buf_size = size;
 	c->nwins++;
+	if (flags & DESK_WF_RAW)
+		c->mac = 1;
 	struct desk_window r;
 	memset(&r, 0, sizeof r);
 	r.h.type = DESK_WINDOW;
@@ -484,8 +499,12 @@ static void new_window(Client *c, struct desk_new_window *m)
 	r.size = size;
 	send_msg(c, &r, sizeof r, fd);
 	close(fd);
-	VLOG("client %s: window %d \"%s\" %dx%d at %d,%d flags %x", c->name, win->id, win->title,
-	     w, h, win->content.x0, win->content.y0, flags);
+	if (flags & DESK_WF_RAW)
+		LOG("client %s (pid %d): Mac window %d \"%s\" %dx%d at %d,%d%s", c->name, (int)c->pid, win->id,
+		    win->title, w, h, win->content.x0, win->content.y0, (flags & DESK_WF_NOCLOSE) ? "" : ", close box");
+	else
+		VLOG("client %s: window %d \"%s\" %dx%d at %d,%d flags %x", c->name, win->id, win->title,
+		     w, h, win->content.x0, win->content.y0, flags);
 }
 
 static void client_message(int slot)
@@ -537,7 +556,7 @@ static void client_message(int slot)
 			wm_damage(w, rect_make(m.dmg.x, m.dmg.y, m.dmg.w, m.dmg.h_));
 		break;
 	case DESK_TITLE:
-		if (n >= (ssize_t)sizeof m.title && (w = client_win(c, m.h.win))) {
+		if (n >= (ssize_t)sizeof m.title && !c->mac && (w = client_win(c, m.h.win))) {
 			m.title.title[DESK_TITLE_LEN - 1] = 0;
 			wm_set_title(w, m.title.title);
 		}
@@ -552,7 +571,7 @@ static void client_message(int slot)
 			wm_set_palette(w, m.pal.first, m.pal.count, m.pal.rgb);
 		break;
 	case DESK_SELECT:
-		if ((w = client_win(c, m.h.win)))
+		if (!c->mac && (w = client_win(c, m.h.win)))
 			wm_select(w);
 		break;
 	}
@@ -719,14 +738,6 @@ static void run_session(const char *path)
 	fclose(f);
 }
 
-static Client *find_client(const char *name)
-{
-	for (int i = 0; i < MAX_CLIENTS; i++)
-		if (clients[i] && !strcmp(clients[i]->name, name))
-			return clients[i];
-	return NULL;
-}
-
 static long rss_kb(pid_t pid)
 {
 	char path[64], line[128];
@@ -852,12 +863,35 @@ static void about_open(void)
 	about_next = now_ms() + 2000;
 }
 
+/* The Macs among the windows: raw-input windows are macbox's (one per Mac).
+ * Their titles go into NAMES (comma separated). */
+static int count_macs(char *names, size_t len)
+{
+	int n = 0;
+	if (len) names[0] = 0;
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if (!w->cl || !(w->flags & DESK_WF_RAW))
+			continue;
+		size_t k = strlen(names);
+		if (k + 4 < len)
+			snprintf(names + k, len - k, "%s\"%s\"", n ? ", " : "", w->title);
+		n++;
+	}
+	return n;
+}
+
 static void power(int cmd)
 {
-	if (find_client("Mac OS")) {
-		wm_note("Mac OS Is Running",
-			"Mac OS is still running in its window. Choose Shut Down from its Special "
-			"menu first, so that its disk is closed cleanly, then try again.", 300, 80, -1, -1);
+	char names[200], text[400];
+	int n = count_macs(names, sizeof names);
+	if (n) {
+		snprintf(text, sizeof text, "%s still running: %s. Shut %s down first (its close box, or Shut "
+			 "Down in its Special menu), so that %s disk is closed cleanly, then try again.",
+			 n == 1 ? "A Mac is" : "Macs are", names, n == 1 ? "it" : "them", n == 1 ? "its" : "their");
+		wm_note(n == 1 ? "A Mac Is Running" : "Macs Are Running", text, 320, 96, -1, -1);
+		LOG("%s refused: %d Mac%s running (%s)", cmd == CMD_SHUTDOWN ? "shut down" : "restart", n,
+		    n == 1 ? "" : "s", names);
 		return;
 	}
 	LOG("%s", cmd == CMD_SHUTDOWN ? "shutting down" : "restarting");
@@ -893,13 +927,14 @@ void plat_command(int cmd)
 		spawn("desktext -t 'Read Me' /usr/share/desk/readme.txt");
 		break;
 	case CMD_MACOS: {
-		Client *c = find_client("Mac OS");
-		if (c) {
-			for (int i = 0; i < wm_nwins; i++)
-				if (wm_wins[i]->cl == c) {
-					wm_select(wm_wins[i]);
-					break;
-				}
+		/* the console Mac (macbox-start): the Mac window without a close
+		 * box (macbox-run's Macs have one, and any title they like) */
+		Win *mac = NULL;
+		for (int i = 0; i < wm_nwins && !mac; i++)
+			if (wm_wins[i]->cl && (wm_wins[i]->flags & DESK_WF_RAW) && (wm_wins[i]->flags & DESK_WF_NOCLOSE))
+				mac = wm_wins[i];
+		if (mac) {
+			wm_select(mac);
 		} else if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
 			wm_note("Mac OS", "Mac OS cannot start: macbox or the Mac ROM "
 				"(/etc/macbox/ROM) is missing.", 280, 60, -1, -1);
@@ -919,10 +954,10 @@ static void dump_stats(void)
 	LOG("stats: %d windows, pointer %d,%d, rss %ld K", wm_nwins, wm_ptr_x, wm_ptr_y, rss_kb(getpid()));
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		LOG("  window %d \"%s\" at %d,%d %dx%d%s%s polls %u avg %u us rows %u", w->id, w->title,
-		    w->content.x0, w->content.y0, w->bw, w->bh, i == 0 ? " front" : "",
+		LOG("  window %d \"%s\" at %d,%d %dx%d%s%s polls %u avg %u us rows %u keys %u buttons %u moves %u",
+		    w->id, w->title, w->content.x0, w->content.y0, w->bw, w->bh, i == 0 ? " front" : "",
 		    (w->flags & DESK_WF_POLL) ? " poll" : "", w->polls, w->polls ? w->poll_us / w->polls : 0,
-		    w->poll_rows);
+		    w->poll_rows, w->ev_keys, w->ev_buttons, w->ev_moves);
 	}
 	for (int i = 0; i < MAX_CLIENTS; i++)
 		if (clients[i])
