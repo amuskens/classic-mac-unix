@@ -13,6 +13,8 @@
 static Surface scr;
 void plat_event(Win *w, struct desk_event *ev) { (void)w; (void)ev; }
 void plat_command(int cmd) { (void)cmd; }
+int plat_apps(char names[][DESK_TITLE_LEN], int max) { (void)names; (void)max; return 0; }
+void plat_app(const char *name) { (void)name; }
 void plat_present(Rect r) { (void)r; }
 uint32_t plat_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000000u + tv.tv_usec; }
 static volatile uint8_t *row;

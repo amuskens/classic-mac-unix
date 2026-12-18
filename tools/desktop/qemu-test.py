@@ -331,14 +331,15 @@ try:
 
     # ------------------------------------------------ desk's Shut Down refused
     img = screen()
-    # the menu titles in the bar: runs of dark columns; Special is the last before the window icon
+    # the menu titles in the bar: runs of dark columns (the emblem, File,
+    # Edit, Special, Applications; the window icon is left out)
     cols = [x for x in range(0, SW - 40) if dark(img, x, x + 1, 4, 16) > 0]
     runs = []
     for x in cols:
         if runs and x - runs[-1][1] <= 6: runs[-1][1] = x
         else: runs.append([x, x])
     note(f"menu bar title runs: {runs}")
-    sx = (runs[-1][0] + runs[-1][1]) // 2
+    sx = (runs[3][0] + runs[3][1]) // 2
     ptr_to(sx, 10); press(); time.sleep(1)
     ptr_to(sx + 10, 19 + 1 + 3 * 16 + 8); time.sleep(0.5)
     screen("07-special-menu")

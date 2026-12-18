@@ -42,6 +42,22 @@ void plat_event(Win *w, struct desk_event *ev)
 	}
 }
 void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
+/* the Applications menu: two app Mac profiles; what was started */
+static char started_app[DESK_TITLE_LEN];
+static int napps_started;
+int plat_apps(char names[][DESK_TITLE_LEN], int max)
+{
+	static const char *const apps[] = { "SimpleText", "TeachText" };
+	int n = 0;
+	for (; n < 2 && n < max; n++)
+		snprintf(names[n], DESK_TITLE_LEN, "%s", apps[n]);
+	return n;
+}
+void plat_app(const char *name)
+{
+	snprintf(started_app, sizeof started_app, "%s", name);
+	napps_started++;
+}
 void plat_present(Rect r) { (void)r; }
 uint32_t plat_now_us(void)
 {
@@ -130,6 +146,19 @@ int main(int argc, char **argv)
 	CHECK(ncommands == 1 && commands[0] == CMD_ABOUT, "About chosen (%d commands, first %d)", ncommands,
 	      ncommands ? commands[0] : -1);
 	check_consistent("after menu");
+
+	/* the Applications menu: after Special in the bar (the bar's layout:
+	 * 10 + emblem + 12, then each title + 16); choose the second item */
+	int ax = 10 + 13 + 12 + gfx_text_width("File", 1) + 16 + gfx_text_width("Edit", 1) + 16 +
+		 gfx_text_width("Special", 1) + 16;
+	move_to(ax + 10, 8, &t);
+	wm_button(0, 1, t += 16);
+	move_to(ax + 20, 20 + 16 + 8, &t);
+	shot(dir, "03b-applications");
+	wm_button(0, 0, t += 16);
+	CHECK(napps_started == 1 && !strcmp(started_app, "TeachText") && ncommands == 1,
+	      "Applications > TeachText started it (%d started, \"%s\", %d commands)", napps_started, started_app, ncommands);
+	check_consistent("after the Applications menu");
 
 	/* drag the note by its title bar to overlap the clock */
 	Rect nc = note->content;

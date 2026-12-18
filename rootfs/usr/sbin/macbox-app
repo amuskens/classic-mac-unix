@@ -27,7 +27,8 @@
 # application is up and idle, and exits; every launch (that one too) then
 # starts from the snapshot. Per user, in /var/lib/macbox/apps/USER (root's):
 #   snap/VARIANT/   (user, 0700) APP.msnap and its disk layer APP.msnap.layer.
-#                   VARIANT is APP, or APP-screen with --screen. Only the
+#                   VARIANT is APP (no screen), APP-screen (--screen) or
+#                   APP-desk (a window of the user's desktop). Only the
 #                   launch that takes the snapshot is given this folder;
 #                   clones only read the snapshot (opened before the sandbox)
 #   launch/APP-N/   (user, 0700) launch N's own snapshot folder: its control
@@ -88,7 +89,7 @@ cmd=${1:-}
 case "$cmd" in
 --list)
     for f in "$apps"/*; do
-        [ -f "$f" ] || continue
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
         a=${f##*/}
         okname "$a" && echo "$a: $(awk '$1 == "startupapp" { print $2; exit }' "$f")"
     done
@@ -105,7 +106,7 @@ case "$cmd" in
     a=${2:-}
     okname "$a" || die "bad application name '$a'"
     if [ "$cmd" = --forget ]; then
-        for v in "$a" "$a-screen"; do
+        for v in "$a" "$a-screen" "$a-desk"; do
             d=$top/$caller/snap/$v
             [ -d "$d" ] && [ ! -L "$d" ] || continue
             for f in "$d/$a.msnap" "$d/$a.msnap.layer" "$d/$a.msnap.layer".[0-9]; do
@@ -198,12 +199,12 @@ echo $$ > "$claim/pid"
 trap 'rm -rf -- "$claim"' EXIT
 
 # Without --screen the Mac draws in memory (screenshots through its control
-# FIFO). The two need separate snapshots (the screen is part of one).
-# When the native desktop runs for the caller (desk, as root, makes
+# FIFO). When the native desktop runs for the caller (desk, as root, makes
 # /run/desk/socket the session user's; docs/desktop.md), the Mac gets a
 # window titled with the application's name whose close box shuts the Mac
-# down (video_desk.cpp). macbox refuses snapshots in a desktop window
-# (docs/snapshots.md), so such launches boot from cold on their delta.
+# down (video_desk.cpp); the window closes when the Mac ends. The three
+# need separate snapshots: the screen is part of one, and macbox refuses
+# a snapshot taken on another kind of screen (docs/snapshots.md).
 # (macbox's MACBOX_ settings from the kernel command line first, as
 # macbox-run; never the desktop ones)
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
@@ -286,15 +287,28 @@ clone() {
     macbox_run $common --instance "app$uid" --restore "$snap" --snapshot-ctl "$ctl"
 }
 
+# The clone could not start because of its snapshot: macbox exited 1
+# (MACBOX_EXIT_STARTUP) after a "macbox: restore: " line, e.g. a refusal in
+# its checks, or a desktop window that cannot be the snapshot's size. The
+# log is written by macbox-logcap at the other end of a pipe: give it a
+# moment to catch up with macbox's last lines.
+restore_refused() {
+    for i in 1 2 3 4; do
+        if grep -q '^macbox: restore: ' "$log" 2>/dev/null; then
+            ! grep -q '^macbox: resuming from the snapshot' "$log"
+            return
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 launch() {
     t0=$(cut -d' ' -f1 /proc/uptime)
     echo "macbox-app: $id: $app for $caller at uptime $t0"
     st=
-    if [ -n "$desk" ]; then
-        echo "macbox-app: $id: cold boot in a desktop window (no snapshots there)"
-        macbox_run $common --instance "$id" --snapshot-ctl "$ctl"
-        st=$?
-    elif [ ! -e "$snap" ]; then
+    [ -z "$desk" ] || echo "macbox-app: $id: in a window of the desktop"
+    if [ ! -e "$snap" ]; then
         if ! take_lock; then
             # another launch takes the snapshot: a plain cold boot
             echo "macbox-app: $id: cold boot (another launch takes the snapshot)"
@@ -310,8 +324,9 @@ launch() {
         clone
         st=$?
         # A snapshot this macbox cannot restore (a new macbox build, another
-        # ROM or base disk): forget it, take a new one, start from that
-        if [ $st = 1 ] && grep -q '^macbox: restore: ' "$log" 2>/dev/null; then
+        # ROM or base disk, a desktop too small for its window): forget it,
+        # take a new one, start from that
+        if [ $st = 1 ] && restore_refused; then
             echo "macbox-app: $id: the snapshot cannot be used; removing it and booting from cold"
             rm -f -- "$snap" "$snap.layer" "$snap.layer".[0-9]
             cleanup

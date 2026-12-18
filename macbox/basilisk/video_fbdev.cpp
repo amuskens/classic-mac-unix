@@ -477,11 +477,22 @@ void VideoRefresh(void) {}
  *  its geometry, address and pixels go into the snapshot.
  */
 
+// A desktop window (video_desk.cpp): its buffer, 8 bpp
+extern bool DeskScreen(uint8 **buf, uint32 *w, uint32 *h, uint32 *bpr, uint32 *map_len);
+
 bool ScreenSnapshotSave(SnapBuf &b)
 {
-	if (desk_mode) {	// the screen is a desktop window (video_desk.cpp): not supported
-		snapshot_refusal = "the Mac is in a desktop window (snapshots need the full screen or --headless)";
-		return false;
+	if (desk_mode) {	// the screen is a desktop window's buffer: same layout
+		uint8 *buf; uint32 w, h, bpr, map_len;
+		if (!DeskScreen(&buf, &w, &h, &bpr, &map_len)) {
+			snapshot_refusal = "the desktop window is not set up";
+			return false;
+		}
+		b.u32(Host2MacAddr(buf)); b.u32(map_len);
+		b.u32(w); b.u32(h); b.u32(8); b.u32(bpr);
+		b.u32(bpr * h);
+		b.put(buf, bpr * h);
+		return true;
 	}
 	if (offscreen) {	// fbdevicefile none (a macbox-run Mac without a screen)
 		snapshot_refusal = "the Mac has no screen (fbdevicefile none; snapshots need the full screen or --headless)";
@@ -503,6 +514,16 @@ bool ScreenSnapshotRestore(SnapReader &r)
 	uint32 addr = r.u32(); r.u32();
 	uint32 x = r.u32(), y = r.u32(); r.u32();
 	uint32 bpr = r.u32(), len = r.u32();
+	if (desk_mode) {	// DeskVideoInit made the window the snapshot's size, at its address
+		uint8 *buf; uint32 w, h, dbpr, map_len;
+		if (r.bad || !DeskScreen(&buf, &w, &h, &dbpr, &map_len) || addr != Host2MacAddr(buf) ||
+		    x != w || y != h || bpr != dbpr || len != bpr * y) {
+			fprintf(stderr, "macbox: restore: desktop window geometry or address differs from the snapshot's\n");
+			return false;
+		}
+		r.get(buf, len);
+		return r.done();
+	}
 	uint8 *screen = fb_base + (fb_fix.smem_start & 4095);
 	if (r.bad || addr != Host2MacAddr(screen) || x != fb_var.xres || y != fb_var.yres ||
 	    bpr != fb_fix.line_length || len != bpr * y) {
@@ -521,13 +542,18 @@ bool ScreenSnapshotPPM(int fd)
 	if (!f) { close(fd); return false; }
 	if (VideoMonitors.empty()) { fclose(f); return false; }
 	const uint8 *pal = VideoMonitors[0]->snapshot_palette();
-	uint32 bpp = fb_var.bits_per_pixel;
+	uint32 bpp = fb_var.bits_per_pixel, xres = fb_var.xres, yres = fb_var.yres, bpr = fb_fix.line_length;
 	uint8 *screen = fb_base + (fb_fix.smem_start & 4095);
-	fprintf(f, "P6\n%u %u\n255\n", fb_var.xres, fb_var.yres);
-	uint8 *row = (uint8 *)malloc(fb_var.xres * 3);
-	for (uint32 y = 0; y < fb_var.yres && row; y++) {
-		const uint8 *s = screen + y * fb_fix.line_length;
-		for (uint32 x = 0; x < fb_var.xres; x++) {
+	if (desk_mode) {	// a desktop window: its buffer
+		uint32 map_len;
+		if (!DeskScreen(&screen, &xres, &yres, &bpr, &map_len)) { fclose(f); return false; }
+		bpp = 8;
+	}
+	fprintf(f, "P6\n%u %u\n255\n", xres, yres);
+	uint8 *row = (uint8 *)malloc(xres * 3);
+	for (uint32 y = 0; y < yres && row; y++) {
+		const uint8 *s = screen + y * bpr;
+		for (uint32 x = 0; x < xres; x++) {
 			uint8 *d = row + 3 * x;
 			if (bpp <= 8) {
 				uint32 bit = x * bpp;
@@ -540,7 +566,7 @@ bool ScreenSnapshotPPM(int fd)
 				d[0] = s[4 * x + 1]; d[1] = s[4 * x + 2]; d[2] = s[4 * x + 3];
 			}
 		}
-		fwrite(row, 3, fb_var.xres, f);
+		fwrite(row, 3, xres, f);
 	}
 	bool ok = row != NULL && !ferror(f);
 	free(row);

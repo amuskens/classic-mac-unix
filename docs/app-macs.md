@@ -105,9 +105,20 @@ idle (desktop database, preferences), so the layer is small.
   owned by them, in root's `/run/desk`), macbox-app exports
   `MACBOX_DESKTOP=/run/desk/socket`, `MACBOX_DESKTOP_TITLE=APP` and
   `MACBOX_DESKTOP_CLOSE=shutdown`, so the Mac gets a window titled with
-  the application's name whose close box shuts it down. macbox refuses
-  snapshots in a desktop window, so these launches cold-boot on their delta
-  every time (not tested in QEMU for this change).
+  the application's name whose close box shuts it down. Window launches
+  have their own snapshot variant, `APP-desk` (a snapshot records which
+  kind of screen it was taken on; docs/snapshots.md). The first launch
+  cold-boots in a window and takes the snapshot (that window closes when
+  the snapshot is written); the clone, and every later launch, opens a new
+  window of the same size.
+- The desktop's Applications menu lists the profiles in `/etc/macbox/apps`
+  and starts the chosen one with `desk-app APP`, as the session's user.
+  desk-app runs `doas -n /usr/sbin/macbox-app APP --fg` (the doas rule
+  for macbox-app; the desktop gives nobody root) and waits. If the launch
+  fails or ends other than by quitting or a restart, it shows
+  macbox-app's last lines in a note window. The name is checked three
+  times: by the desktop (it lists only names macbox-app accepts, of
+  regular root-owned files, no links), by desk-app and by macbox-app.
 
 ## 4. Measurements
 
@@ -128,6 +139,14 @@ PRs #6 and #7):
 Each clone of SimpleText has about 0.8 MB of private memory; the rest of
 what it touches is the snapshot's pages, shared between clones.
 
+In desktop windows, `tools/appmacs/run-desktop-test.sh` (QEMU q800, 512
+MB, 1152x870, `desktop macbox`; 27/27 passed, run next to the headless
+test): the first launch from the Applications menu takes the window
+snapshot 11 s after the menu choice, and the clone runs SimpleText at
+12 s. A later launch: menu choice to the window 0.28 s, to SimpleText
+running 1.40 s (guest uptime, desk's log and a 0.1 s polling loop); macbox
+resumed 0.14 s after its start.
+
 ## 5. Limits and open issues
 
 - **Saving a new SimpleText document into ~/Mac does not work.** The
@@ -147,11 +166,18 @@ what it touches is the snapshot's pages, shared between clones.
   Implementing MakeFSSpec did not fix the save. The test reports this as a
   known issue, not as a pass. So the "document saved in one app Mac, opened
   in another" check is not done yet.
-- Desktop windows: no snapshot, so every launch cold-boots (about 8 s in
-  QEMU). Snapshots in desktop windows are needed first.
-- A crash of an app Mac goes through macbox's usual crash handling and ends
-  only that launch (macbox-app reports its exit status). This was not
-  tested in QEMU for this change.
+- Desktop windows: the window snapshot fixes the window's size. A desktop
+  screen too small for it makes the restore fail; macbox-app then removes
+  the snapshot and takes a new one (the same path as a snapshot refused for
+  other reasons, which the desktop test covers; the too-small case itself
+  was not run, as it needs a second boot with a smaller screen). Each
+  launch's window opens at the desktop's next default place (cascaded),
+  not where the last one was.
+- A crash of an app Mac ends only that launch. In the desktop test a bomb
+  in one app Mac (an illegal instruction, MACBOX_USR2_OPCODE) left the
+  other app Mac and the console Mac running. Mac OS ends the application
+  after the bomb, so macbox sees the startup application quit and exits
+  80: macbox-app reports that as a quit, and desk-app shows no note.
 - The application must be in the System Folder of the base disk, with a
   name of at most 15 characters.
 - One application per profile. Opening documents from the Finder Mac in
