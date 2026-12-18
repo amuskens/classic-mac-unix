@@ -433,3 +433,75 @@ loopback server through the inner slirp network. Then try
 Both pages rendered in Navigator 2.0 on System 7.5.3 during testing.
 These checks cover plain HTTP. Modern HTTPS and JavaScript compatibility
 remain untested. Keep the vintage browser away from sensitive accounts.
+
+## BlueSCSI v2 Wi-Fi
+
+The Linux driver runs in user space and uses the kernel's SCSI generic
+and TAP interfaces. It works with the DaynaPort protocol in the local
+BlueSCSI firmware checkout at 14cf3498. The implementation uses
+`lib/SCSI2SD/src/firmware/network.h` and `network.c` for the Wi-Fi and
+frame formats, and `src/BlueSCSI_config.h` for the default inquiry fields.
+
+### Set up the board
+
+Use a Wi-Fi capable board with networking firmware. On the BlueSCSI SD
+card, configure a network target at an unused SCSI ID. For example, an
+empty file named `NE4.hda` selects ID 4. Check for conflicts with the
+host and other targets first. Leave the default Dayna vendor and
+SCSI/Link product strings in place. Power up with the card installed.
+
+During Linux boot `S15bluescsi` starts a background probe. The driver
+checks for SCSI processor devices (type 3), matches the inquiry identity,
+requires a valid Wi-Fi INFO response and reads the Ethernet MAC. It
+creates `bswifi0` for the first matching adapter. Ordinary disk and CD
+targets are skipped. The AmigaNET variant and custom inquiry identities
+are outside this driver. The adapter needs a single network owner. Use
+MacBox's normal slirp connection for Mac applications.
+
+### Join from Linux
+
+1. Open Apple menu > Control Panels > Linux TCP/IP > Wi-Fi. The Wi-Fi
+   button appears only while the driver and its interface are present.
+2. Click Scan. Pick a network or enter an SSID manually. More shows the
+   second page when the firmware returns more than five entries.
+3. Enter the password and click Join. Use an empty password for an open
+   network. Tab switches fields. Escape clears the password. The panel
+   supports typed ASCII, SSIDs of up to 32 bytes and passphrases of
+   8–63 bytes. The firmware selects the security mode.
+4. Check the current network, signal and channel. Return to TCP/IP to
+   check the IPv4 lease. If both interfaces are present, click the
+   interface name to switch which settings the panel displays.
+
+Scanning and joining require a desktop administrator or root. The CLI
+prompts for the password separately. Run these from a Linux terminal.
+
+```sh
+doas bluescsi-wifi status
+doas bluescsi-wifi scan
+doas bluescsi-wifi join 'Network name'
+ifconfig bswifi0
+```
+
+The driver waits for the requested SSID and an associated BSSID. It
+requests DHCP on association unless `nodhcp` is set or eth0 already has
+an IPv4 address. The manual Renew DHCP action can change the default
+route and DNS. Association alone does not establish internet access.
+
+The Linux controls change the current connection. They do not write
+credentials to disk or update the SD card's `bluescsi.ini`. The board
+can reconnect using its own configured WiFiSSID, WiFiPassword and
+WiFiSecurity settings. The command protocol carries the passphrase to
+the board over SCSI. Use trusted hardware.
+
+### Testing and diagnostics
+
+Check `/var/log/bluescsi-wifi.log`, `/sys/class/scsi_generic/sg*/device/type`
+and `/dev/net/tun` if the button is missing. For a foreground probe when
+the service is stopped, run `doas bluescsi-wifi run --no-dhcp`.
+
+After building the guest, run `python3 tools/nettest/bluescsi-test.py`
+from the repository root. The disposable QEMU guest runs the production
+driver with simulated device discovery and SG_IO responses. TAP, the
+desktop, CLI and Linux network stack run in the guest. The test target
+is never included in the shipped filesystem. Physical SCSI timing,
+radio association and DHCP on a real access point require a hardware test.

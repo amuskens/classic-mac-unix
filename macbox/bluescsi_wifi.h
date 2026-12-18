@@ -1,0 +1,54 @@
+#ifndef BLUESCSI_WIFI_H
+#define BLUESCSI_WIFI_H
+/* Local root-only protocol. Only requests carry credentials. */
+#include <stdint.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#define WIFI_SOCKET "/run/bluescsi-wifi.sock"
+#define WIFI_IF "bswifi0"
+enum { WIFI_STATUS, WIFI_SCAN, WIFI_JOIN };
+enum { WIFI_IDLE, WIFI_SCANNING, WIFI_JOINING, WIFI_SCAN_FAILED, WIFI_JOIN_FAILED, WIFI_OFFLINE };
+static inline const char *wifi_message(int state)
+{
+	switch (state) {
+	case WIFI_IDLE:
+		return "Ready";
+	case WIFI_SCANNING:
+		return "Scanning...";
+	case WIFI_JOINING:
+		return "Joining...";
+	case WIFI_SCAN_FAILED:
+		return "Scan failed. Try again.";
+	case WIFI_JOIN_FAILED:
+		return "Join failed. Check SSID and password.";
+	default:
+		return "Adapter unavailable";
+	}
+}
+struct wifi_request {
+	uint8_t op;
+	char ssid[33], key[64];
+};
+struct wifi_ap {
+	char ssid[33];
+	uint8_t bssid[6];
+	int8_t rssi;
+	uint8_t channel, secured;
+};
+struct wifi_state {
+	uint8_t state, count;
+	struct wifi_ap current, list[10];
+};
+static inline int wifi_request_send(const struct wifi_request *req)
+{
+	struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = WIFI_SOCKET};
+	int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd >= 0 && (connect(fd, (struct sockaddr *)&addr, sizeof addr) ||
+			send(fd, req, sizeof *req, MSG_NOSIGNAL) != sizeof *req)) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+#endif

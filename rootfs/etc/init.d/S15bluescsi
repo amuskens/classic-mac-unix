@@ -1,0 +1,6 @@
+#!/bin/sh
+# Probe in the background. No generic SCSI devices are needed for Ethernet.
+[ -x /usr/bin/bluescsi-wifi ] && [ -d /sys/class/scsi_generic ] || exit 0
+set --
+if grep -qw nodhcp /proc/cmdline; then set -- --no-dhcp; fi
+/usr/bin/bluescsi-wifi run "$@" </dev/null >/var/log/bluescsi-wifi.log 2>&1 &

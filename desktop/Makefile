@@ -23,6 +23,7 @@ $(OUT)/desk: $(OBJS)
 	m68k-linux-gnu-strip -o $@ $(OBJ)/desk.debug
 	for c in $(CLIENTS); do ln -sf desk $(OUT)/$$c; done
 
+$(OBJ)/tcpip.o: ../macbox/bluescsi_wifi.h
 $(OBJ)/%.o: src/%.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
