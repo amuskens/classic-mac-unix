@@ -55,6 +55,7 @@ struct ov_reg {
 	std::string path, delta;
 	bool passthrough;
 	struct disk_overlay *opened;
+	int pre_fd;			// the delta, opened before the sandbox (overlay_preopen_deltas)
 };
 static std::vector<ov_reg> regs;		// index = disk number in prefs order
 static uint64 cur_snap_id;
@@ -183,7 +184,7 @@ struct disk_overlay : public disk_generic {
 	}
 
 	// Create or open the delta file; fresh = must not contain data yet
-	bool open_delta(const std::string &dpath, uint64 snap_id, bool fresh, bool create_new) {
+	bool open_delta(const std::string &dpath, uint64 snap_id, bool fresh, bool create_new, int pre_fd = -1) {
 		nblocks = (sz + BS - 1) / BS;
 		bitmap_len = (nblocks + 7) / 8;
 		data_off = 4096 + (((loff_t)bitmap_len + 4095) & ~(loff_t)4095);
@@ -192,14 +193,18 @@ struct disk_overlay : public disk_generic {
 		base_ident id;
 		struct timespec t0, t1;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
-		if (!ident(id)) { fprintf(stderr, "macbox: overlay: cannot read base %s\n", path.c_str()); return false; }
+		if (!ident(id)) {
+			fprintf(stderr, "macbox: overlay: cannot read base %s\n", path.c_str());
+			if (pre_fd >= 0) close(pre_fd);
+			return false;
+		}
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		printf("macbox: overlay: base identity of %s read in %.3f s\n", path.c_str(),
 		       (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
 		frozen_id = id;			// the base does not change while a delta is active
 		frozen_id_valid = true;
 		std::string why;
-		int fd = snapshot_open_private(dpath.c_str(), create_new, why);
+		int fd = pre_fd >= 0 ? pre_fd : snapshot_open_private(dpath.c_str(), create_new, why);
 		if (fd < 0) { fprintf(stderr, "macbox: overlay: delta %s: %s\n", dpath.c_str(), why.c_str()); return false; }
 		delta_fd = fd;
 		if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
@@ -256,6 +261,29 @@ void overlay_register(int index, const char *path, const char *delta, bool passt
 	regs[index].delta = delta ? delta : "";
 	regs[index].passthrough = passthrough;
 	regs[index].opened = NULL;
+	regs[index].pre_fd = -1;
+}
+
+// Open every registered delta now, before the sandbox (snapshot_early_init).
+// The disks themselves are opened later, in InitAll, inside macbox's
+// Landlock domain, which has no rights in the deltas' folder: a delta is
+// never in a folder a Mac can write (snapshot_open_private). The checks
+// (regular file of the user's own, one link, no staging folder next to it)
+// are those of snapshot_open_private.
+bool overlay_preopen_deltas(void)
+{
+	for (size_t i = 0; i < regs.size(); i++) {
+		ov_reg &rg = regs[i];
+		if (rg.path.empty() || rg.passthrough || rg.delta.empty() || rg.pre_fd >= 0)
+			continue;
+		std::string why;
+		rg.pre_fd = snapshot_open_private(rg.delta.c_str(), false, why);
+		if (rg.pre_fd < 0) {
+			fprintf(stderr, "macbox: overlay: delta %s: %s\n", rg.delta.c_str(), why.c_str());
+			return false;
+		}
+	}
+	return true;
 }
 
 bool overlay_any(void)
@@ -310,7 +338,9 @@ disk_generic::status disk_overlay_factory(const char *path, bool read_only, disk
 		return disk_generic::DISK_INVALID;
 	}
 	if (!rg.passthrough) {
-		if (!d->open_delta(rg.delta, cur_snap_id, restoring_fresh, false)) {
+		int pre = rg.pre_fd;
+		rg.pre_fd = -1;			// (open_delta owns it now)
+		if (!d->open_delta(rg.delta, cur_snap_id, restoring_fresh, false, pre)) {
 			delete d;
 			return disk_generic::DISK_INVALID;
 		}
@@ -354,7 +384,8 @@ bool overlay_switch_to_delta(const char *prefix, uint64 snap_id)
 		char p[1024];
 		if (i == 0) snprintf(p, sizeof p, "%s", prefix);
 		else snprintf(p, sizeof p, "%s.%d", prefix, (int)i);
-		unlink(p);
+		// a new file in the snapshot directory, never one that is there
+		// already (snapshot_open_private; take_snapshot checked the names)
 		if (!d->open_delta(p, snap_id, true, true))
 			return false;
 		// The base is frozen from now on: let clones read it

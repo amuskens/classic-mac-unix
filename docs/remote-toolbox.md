@@ -218,7 +218,23 @@ output buffer; a pipe wakes the server thread to send it.
   `O_NOFOLLOW`; the last one may not exist yet (a Save dialog). Otherwise a
   Mac could hand a Linux program `~/Mac/notes.txt` while that name is a
   link to `~/.profile` (the sandbox's second review, E1; the Terminal
-  shells can no longer make links in the share either). Clipboard text from the Mac is only ever data.
+  shells can no longer make links in the share either).
+  **mactool checks the path itself.** macbox's checks above run in the
+  Mac's address space, so Mac code can skip them and send `macfile` any
+  path at all (the sandbox's third review, R1: a forged reply made
+  `macfile save` print `~/.profile`). The check that counts is in `mactool`,
+  outside the box: macbox writes the shared folder's path to
+  `SOCKET.share` next to its socket (`/run/macbox/UID/INSTANCE/toolbox.share`,
+  one line, mode 0644) while it is still root and before any Mac code runs;
+  the confined macbox has no rights in `/run`, so Mac code cannot change it.
+  `mactool` prints a path only if it is that folder, `/`, then names that
+  are not empty, `.` or `..`, without NUL or newline, every folder on the
+  way opens with `O_NOFOLLOW` from the shared folder, and the last name is
+  a plain file, a folder or does not exist yet (a Save dialog). Anything
+  else exits 2 with `refusing the path the Mac returned (why)`. No record
+  (no shared folder, or an older macbox) means no Linux paths. Test:
+  `tools/toolbox/forge-test.py` (a fake, hostile macbox; 16 cases).
+  Clipboard text from the Mac is only ever data.
   (Mac code in general can do anything macbox can, because they share an
   address space; that is the box boundary of `docs/macbox-design.md` §4,
   unchanged by this feature.)

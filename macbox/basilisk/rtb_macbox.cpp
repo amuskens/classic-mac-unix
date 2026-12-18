@@ -992,6 +992,48 @@ static int private_dir_at(int parent, const char *name, const string &shown)
 	return fd;
 }
 
+// SOCKET.share next to the socket: the shared folder's Linux path, written
+// now (before the Mac runs; under the sandbox while still root, before
+// Landlock), one line. mactool reads it to check every path a Mac returns
+// (macfile) by itself, outside the box: macbox's own check of that path
+// runs in the Mac's address space, so Mac code can skip it and hand a
+// Linux program any path at all, say ~/.profile (sandbox review 3). The
+// confined macbox has no rights in /run, so Mac code cannot change the
+// record either. No share: no record, and macfile gets no Linux paths.
+static void write_share_record(int at, const char *leaf)
+{
+	string name = string(leaf) + ".share";
+	struct stat st;
+	if (fstatat(at, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (!S_ISREG(st.st_mode)) {
+			fprintf(stderr, "macbox: toolbox: %s exists and is not a file; macfile will refuse Linux paths\n", name.c_str());
+			return;
+		}
+		unlinkat(at, name.c_str(), 0);
+	}
+	const char *share = PrefsFindString("extfs");
+	if (!share || share[0] != '/')
+		return;
+	string root = share;
+	while (root.size() > 1 && root[root.size() - 1] == '/')
+		root.erase(root.size() - 1);
+	if (root.find('\n') != string::npos)
+		return;
+	root += '\n';
+	int fd = openat(at, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		fprintf(stderr, "macbox: toolbox: cannot write %s: %s; macfile will refuse Linux paths\n", name.c_str(), strerror(errno));
+		return;
+	}
+	if (write(fd, root.data(), root.size()) != (ssize_t)root.size()) {
+		close(fd);
+		unlinkat(at, name.c_str(), 0);
+		return;
+	}
+	fchmod(fd, 0644);		// (whatever the umask)
+	close(fd);
+}
+
 static bool open_socket(void)
 {
 	MacboxTargetIds(&owner_uid, &owner_gid);
@@ -1078,6 +1120,8 @@ static bool open_socket(void)
 	// connects to it
 	if (r == 0 && geteuid() == 0 && owner_uid != 0 && fchownat(at, leaf, owner_uid, owner_gid, AT_SYMLINK_NOFOLLOW) < 0)
 		r = -1;
+	if (r == 0)
+		write_share_record(at, leaf);
 	if (dir >= 0) close(dir);
 	if (r < 0 || listen(listen_fd, 4) < 0) {
 		fprintf(stderr, "macbox: toolbox: cannot listen on %s: %s\n", sock_path.c_str(), strerror(errno));

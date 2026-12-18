@@ -24,7 +24,7 @@ has run on real hardware yet.
 | Native System 7-style Linux desktop (prototype; a Mac in a window) | on main | [desktop.md](desktop.md) |
 | NuBus cards: `nubus-report`, a no-palette warning, a real-hardware runbook | on main | [cards.md](cards.md), [cards-runbook.md](cards-runbook.md) |
 | NuBus card passthrough to one Mac (prototype: a passed-through video card is found and driven by Mac OS) | on main | [nubus-passthrough.md](nubus-passthrough.md) |
-| Sandbox for each Mac (Landlock, seccomp, namespaces, limits) and several Macs at once (`macbox-run NAME`) | on main, with 4 open follow-ups from the third red-team review (Remote Toolbox path forgery by Mac code, `/run` is world-writable 1777, Mac code can recolour the shell question via the palette, snapshot folder shared between a user's Macs) | [sandbox.md](sandbox.md) |
+| Sandbox for each Mac (Landlock, seccomp, namespaces, limits) and several Macs at once (`macbox-run NAME`) | on main; the third red-team review's four follow-ups (Remote Toolbox path forgery, `/run` 1777, the shell question's colours, the shared snapshot folder) and its minors are fixed in branches `sandbox-r3/*` (one PR each, stacked) | [sandbox.md](sandbox.md) |
 
 Known problems are listed in [known-issues.md](known-issues.md).
 

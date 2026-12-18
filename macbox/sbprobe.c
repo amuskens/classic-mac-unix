@@ -6,7 +6,7 @@
  *   sbprobe read PATH | write PATH | kill PID | ptrace PID | exec PATH |
  *           mem MB | fork N | bind PORT | raw | sti | personality | ps |
  *           symlink TARGET LINK | link FILE NEWNAME | mkfifo PATH |
- *           connect SOCKETPATH
+ *           connect SOCKETPATH | cmap IDX R G B [SECS]
  *   sbprobe -f FILE     one probe per line
  *   sbprobe id          who and where am I (uid, namespaces, limits, Landlock)
  */
@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <linux/fb.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -210,6 +211,30 @@ static int probe(int argc, char **argv)
 		if (d) closedir(d);
 		printf("PROBE ps: %d processes visible: %s\n", n, buf);
 		return 1;
+	}
+	/* cmap IDX R G B [SECS]: set colour-map entry IDX of /dev/fb0 (16-bit
+	 * R G B), as Mac code can through the Palette Manager (macbox's
+	 * FBIOPUTCMAP); with SECS, set it again every 20 ms for SECS seconds.
+	 * The tests' stand-in for a Mac that recolours macbox's question
+	 * before the first shell (sandbox review 3). Run as root. */
+	if (!strcmp(cmd, "cmap") && argc >= 5) {
+		unsigned short r = strtoul(argv[2], 0, 0), g = strtoul(argv[3], 0, 0), b = strtoul(argv[4], 0, 0);
+		struct fb_cmap c;
+		memset(&c, 0, sizeof c);
+		c.start = strtoul(argv[1], 0, 0); c.len = 1; c.red = &r; c.green = &g; c.blue = &b;
+		int fd = open("/dev/fb0", O_RDWR);
+		if (fd < 0) return blocked(what, errno);
+		int secs = argc > 5 ? atoi(argv[5]) : 0, n = 0, rc;
+		do {
+			rc = ioctl(fd, FBIOPUTCMAP, &c);
+			n++;
+			if (secs) usleep(20000);
+		} while (secs && n < secs * 50);
+		int e = errno;
+		close(fd);
+		if (rc < 0) return blocked(what, e);
+		snprintf(buf, sizeof buf, "entry set %d times", n);
+		return allowed(what, buf);
 	}
 	if (!strcmp(cmd, "id")) {
 		struct rlimit as, np;

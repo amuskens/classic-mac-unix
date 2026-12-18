@@ -24,6 +24,11 @@ results from the Linux serial console:
 attempt is refused without asking again (the Terminal stays off until the
 Mac quits).
 
+--recolour instead keeps setting the box's black (palette entry 255) to
+white from a root shell while the question is up, as Mac code can through
+the Palette Manager, and presses Return: the helper must notice and the
+answer must be no (sandbox review 3).
+
 Waits are polls with generous limits: under host load the boot to the
 Finder takes 60-300 s. Prints PASS/FAIL per step; exit status 1 on failure.
 """
@@ -36,6 +41,9 @@ ap.add_argument("--ram", type=int, default=128)
 ap.add_argument("--kernel", default="out/vmlinux")
 ap.add_argument("--initrd", default="out/initramfs.cpio.gz")
 ap.add_argument("--deny", action="store_true", help="answer macbox's question with Esc")
+ap.add_argument("--recolour", action="store_true",
+                help="while the question is up, keep setting its black (palette entry 255) to white, "
+                     "as a hostile Mac can (FBIOPUTCMAP), then press Return: the answer must be no")
 ap.add_argument("--item", type=int, default=186,
                 help="y of the Linux Terminal item in the open Apple menu (system753.dsk: 186)")
 a = ap.parse_args()
@@ -55,7 +63,9 @@ ovl = f"{OUT}/disk-overlay.qcow2"
 subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.disk), ovl], check=True)
 qemu = subprocess.Popen(
     ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", a.initrd,
-     "-append", "console=tty0 console=ttyS0 macbox", "-display", "none", "-g", "800x600x8",
+     # --recolour: a root shell on the serial console stands in for Mac code
+     # setting the palette (only macbox, or root, may open /dev/fb0)
+     "-append", "console=tty0 console=ttyS0 macbox" + (" rootshell" if a.recolour else ""), "-display", "none", "-g", "800x600x8",
      "-chardev", f"socket,id=s0,path={SER},server=on,wait=off,logfile={OUT}/serial.log",
      "-serial", "chardev:s0", "-monitor", f"unix:{MON},server,nowait", "-nic", "user,model=dp83932",
      "-drive", f"file={ovl},format=qcow2,if=none,id=macdisk", "-device", "scsi-hd,drive=macdisk,scsi-id=0"],
@@ -235,6 +245,26 @@ try:
     q, ink, frac = question()
     step("macbox asks before the first shell (box drawn on the screen)", bool(q) and ink > 50 and frac < 0.3,
          f"{(q or '').strip()}; {ink} dark pixels ({frac:.0%}) in the box's top")
+    if a.recolour:
+        # sandbox review 3: Mac code sets the palette itself, so it could
+        # blank the box's text and wait for a Return meant for something
+        # else. Root stands in for the Mac here, fighting the helper for
+        # entry 255 every 20 ms for 6 s; Return is pressed meanwhile.
+        sh("(sbprobe cmap 255 0xffff 0xffff 0xffff 6 > /tmp/cmap.out 2>&1 &)")
+        time.sleep(2)
+        img = screen("03r-recoloured")
+        ink = dark(img, img[0] // 2 - 150, img[0] // 2 + 150, img[1] // 3 - 10, img[1] // 3 + 40)
+        monitor("sendkey ret")
+        time.sleep(6)
+        log = sh("grep -E 'Linux Terminal' /var/log/macbox.log; cat /tmp/cmap.out") or ""
+        print("== the question while the Mac recolours it:\n" + log)
+        sessions = (sh("grep -c 'session 0' /var/log/macbox.log") or "").strip()
+        step("the helper sees the palette change and keeps its colours (text still dark)",
+             "changed the screen colours" in log, f"{ink} dark pixels in the box's top during the fight (informational)")
+        step("Return pressed during the change is no yes: denied, no shell",
+             "denied by the user (the Mac changed the question's colours)" in log and sessions == "0", f"sessions {sessions}")
+        rc = 0 if all(ok for _, ok in results) else 1
+        raise SystemExit
     if a.deny:
         monitor("sendkey esc")
         den = wait_for(lambda: (sh("grep 'denied by the user' /var/log/macbox.log") or "").strip(), 60, 3)
