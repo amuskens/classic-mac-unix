@@ -21,6 +21,10 @@ enum { CW = 8, CH = 14, PAD = 5, HISTORY = 256 };
 static VT vt;
 static DeskWin *win;
 static int master, first = -1, last = -1, active, offset, head, lines;
+/* Four bytes per visible cell. The key includes the resolved cursor,
+ * selection and reverse-video colors, so plain typing changes two cells. */
+static uint32_t *painted;
+static int reset_surface = 1;
 static VTCell (*history)[VT_MAX_COLS];
 static unsigned char colors[16];
 static unsigned char *input;
@@ -55,16 +59,17 @@ static void draw(void)
 	Surface *s = &win->s;
 	int lo = first < last ? first : last, hi = first > last ? first : last;
 	static int old;
-	int full = vt.full_redraw || vt.scroll_n || offset;
-	int start = vt.rows, end = 0;
-	if (full)
-		gfx_fill(s, rect_make(0, 0, s->w, s->h), C_WHITE);
+	int full = reset_surface || vt.full_redraw || vt.scroll_n || offset;
+	Rect changed = {0};
+	if (reset_surface) {
+		free(painted);
+		painted = malloc((size_t)vt.cols * vt.rows * sizeof *painted);
+		changed = rect_make(0, 0, s->w, s->h);
+		gfx_fill(s, changed, C_WHITE);
+	}
 	for (int y = 0; y < vt.rows; y++) {
 		if (!full && !vt.dirty[y] && y != old && y != vt.cy)
 			continue;
-		if (y < start)
-			start = y;
-		end = y + 1;
 		for (int x = 0; x < vt.cols; x++) {
 			VTCell c = cell(x, y);
 			int i = y * vt.cols + x;
@@ -84,7 +89,14 @@ static void draw(void)
 				bg = gfx_screen_bits == 1 ? C_BLACK : C_BLUE;
 				fg = C_WHITE;
 			}
-			gfx_fill(s, rect_make(a, b, CW, CH), bg);
+			if (painted) {
+				uint32_t key = (uint32_t)c.ch << 24 | c.attr << 16 | fg << 8 | bg;
+				if (!reset_surface && painted[i] == key) continue;
+				painted[i] = key;
+			}
+			Rect box = rect_make(a, b, CW, CH);
+			if (!reset_surface) changed = rect_union(changed, box);
+			if (!reset_surface || bg != C_WHITE) gfx_fill(s, box, bg);
 			if (c.ch != ' ') {
 				char ch[2] = {c.ch, 0};
 				int bold = !!(c.attr & VT_BOLD);
@@ -97,10 +109,8 @@ static void draw(void)
 	}
 	old = vt.cy;
 	vt_clear_damage(&vt);
-	if (full)
-		desk_damage(win, rect_make(0, 0, s->w, s->h));
-	else if (start < end)
-		desk_damage(win, rect_make(0, PAD + start * CH, s->w, (end - start) * CH));
+	reset_surface = 0;
+	if (!rect_empty(changed)) desk_damage(win, changed);
 }
 static void copy(void)
 {
@@ -290,6 +300,7 @@ static int event(struct desk_event e)
 		if (vt_resize(&vt, (e.x - 2 * PAD) / CW, (e.y - 2 * PAD) / CH))
 			return 0;
 		surface_init(&win->s, win->s.pix, e.x, e.y, win->s.stride);
+		reset_surface = 1;
 		struct winsize ws = size();
 		ioctl(master, TIOCSWINSZ, &ws);
 		first = last = -1;
@@ -390,5 +401,6 @@ done:
 	vt_free(&vt);
 	free(input);
 	free(history);
+	free(painted);
 	return 0;
 }

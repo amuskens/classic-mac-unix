@@ -344,14 +344,17 @@ static void cursor_draw(void)
 		return;
 	cur_rect = rect_make(wm_ptr_x - 1, wm_ptr_y - 1, CURSOR_W, CURSOR_H);
 	Rect r = rect_isect(cur_rect, screen_rect());
-	for (int y = r.y0; y < r.y1; y++)
-		memcpy(cur_save + (y - cur_rect.y0) * CURSOR_W + (r.x0 - cur_rect.x0),
-		       wm_screen->pix + y * wm_screen->stride + r.x0, r.x1 - r.x0);
-	Rect save = wm_screen->clip;
-	wm_screen->clip = screen_rect();
-	uint8_t c[2] = { C_BLACK, C_WHITE };
-	gfx_picture(wm_screen, cur_rect.x0, cur_rect.y0, arrow, CURSOR_H, "BW", c);
-	wm_screen->clip = save;
+	/* Save and draw in one pass. Avoid a string lookup and clipping
+	 * call per pixel on the hot pointer path. */
+	int left = r.x0 - cur_rect.x0, width = r.x1 - r.x0;
+	for (int y = r.y0; y < r.y1; y++) {
+		int row = y - cur_rect.y0;
+		uint8_t *dst = wm_screen->pix + y * wm_screen->stride + r.x0;
+		memcpy(cur_save + row * CURSOR_W + left, dst, width);
+		const char *src = arrow[row] + left;
+		for (int i = 0; i < width; i++)
+			if (src[i] != '.') dst[i] = src[i] == 'B' ? C_BLACK : C_WHITE;
+	}
 	cur_drawn = 1;
 }
 
@@ -367,26 +370,48 @@ static void screen_begin(Rect r)
 	}
 }
 
+static void present_cursor_move(Rect old)
+{
+	Rect both = rect_union(old, cur_rect);
+	if ((both.x1-both.x0) * (both.y1-both.y0) <= 2 * CURSOR_W * CURSOR_H)
+		plat_present(both);
+	else {
+		plat_present(old);
+		plat_present(cur_rect);
+	}
+}
+
+/* Removing and replacing the cursor in the shadow at the same location
+ * leaves everything outside the damage unchanged. Never expand a small
+ * repaint to span the distance to the pointer. */
+static void finish_cursor(void)
+{
+	if (!cur_need_redraw) return;
+	Rect old = cur_rect;
+	cursor_draw();
+	if (!cur_drawn) plat_present(old);
+	else if (old.x0 != cur_rect.x0 || old.y0 != cur_rect.y0)
+		present_cursor_move(old);
+}
+
 static void screen_end(Rect r)
 {
-	if (--screen_nest > 0)
-		return;
-	Rect cr = cur_rect;
-	if (cur_need_redraw)
-		cursor_draw();
-	plat_present(cur_need_redraw ? rect_union(r, cr) : r);
+	if (--screen_nest > 0) return;
+	finish_cursor();
+	if (!rect_empty(r)) plat_present(r);
 }
 
 static void cursor_update(void)
 {
+	if (cur_drawn && cur_rect.x0 == wm_ptr_x-1 && cur_rect.y0 == wm_ptr_y-1)
+		return;
 	Rect old = cur_rect;
 	int was = cur_drawn;
 	cursor_erase();
 	cursor_draw();
-	if (was)
-		plat_present(old);
-	if (cur_drawn)
-		plat_present(cur_rect);
+	if (was && cur_drawn) present_cursor_move(old);
+	else if (was) plat_present(old);
+	else if (cur_drawn) plat_present(cur_rect);
 }
 
 /* ------------------------------------------------------------ painting */
@@ -1591,6 +1616,7 @@ static int outline_strips(Rect r, Rect *st)
 
 static void outline_io(int restore)
 {
+	screen_begin(ol_rect);
 	Rect st[5];
 	int n = outline_strips(ol_rect, st), k = 0;
 	Surface *s = wm_screen;
@@ -1605,6 +1631,13 @@ static void outline_io(int restore)
 					*p = ((x + y) & 1) ? C_WHITE : C_BLACK;
 				}
 			}
+	ol_drawn = !restore;
+	/* The interior never changed. Nested repaints restore the same
+	 * outline before the outer paint presents its own damage. */
+	if (--screen_nest == 0) {
+		finish_cursor();
+		for (int i = 0; i < n; i++) plat_present(st[i]);
+	}
 }
 
 static void outline_show(Rect r)
@@ -1618,10 +1651,7 @@ static void outline_show(Rect r)
 			return;
 	}
 	ol_rect = r;
-	screen_begin(r);
 	outline_io(0);
-	ol_drawn = 1;
-	screen_end(r);
 }
 
 static int ol_drawn_any(Rect r)
@@ -1633,10 +1663,7 @@ static void outline_hide(void)
 {
 	if (!ol_drawn)
 		return;
-	screen_begin(ol_rect);
 	outline_io(1);
-	ol_drawn = 0;
-	screen_end(ol_rect);
 }
 
 static Win *window_at(int x, int y);
@@ -2075,26 +2102,41 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
  */
 #define POLL_BAND 8
 
-/* Are two rows equal? An inline long-word loop, 16 bytes per step, about
- * four instructions per long word on m68k. Window contents start on a
- * multiple of 4 pixels, so the loads are usually aligned (and the 68020+
- * allows unaligned ones). */
+/* Compare and copy four bytes at a time on the 68030, including
+ * unaligned visible spans. Only mismatched words touch video RAM.
+ * Capture each shared word once so a concurrent writer cannot change
+ * the value between comparison and copy. */
 typedef uint32_t u32_unaligned __attribute__((aligned(1), may_alias));
-static int row_equal(const uint8_t *a, const uint8_t *b, int n)
+static int sync_row(const uint8_t *src, uint8_t *dst, int n, int *first, int *last)
 {
-	const u32_unaligned *p = (const u32_unaligned *)a, *q = (const u32_unaligned *)b;
-	for (int k = n >> 4; k > 0; k--) {
-		if (*p++ != *q++) return 0;
-		if (*p++ != *q++) return 0;
-		if (*p++ != *q++) return 0;
-		if (*p++ != *q++) return 0;
+	const volatile u32_unaligned *p = (const volatile u32_unaligned *)src;
+	u32_unaligned *q = (u32_unaligned *)dst;
+	int i = 0;
+#define SYNC_WORD() do { \
+	uint32_t v = *p++; \
+	if (v != *q) { \
+		*q = v; \
+		if (*first < 0) *first = i; \
+		*last = i + 3; \
+	} \
+	q++; i += 4; \
+} while (0)
+	while (i + 16 <= n) {
+		SYNC_WORD();
+		SYNC_WORD();
+		SYNC_WORD();
+		SYNC_WORD();
 	}
-	a = (const uint8_t *)p;
-	b = (const uint8_t *)q;
-	for (n &= 15; n > 0; n--)
-		if (*a++ != *b++)
-			return 0;
-	return 1;
+	while (i + 4 <= n) SYNC_WORD();
+#undef SYNC_WORD
+	for (; i < n; i++) {
+		uint8_t v = ((const volatile uint8_t *)src)[i];
+		if (v == dst[i]) continue;
+		dst[i] = v;
+		if (*first < 0) *first = i;
+		*last = i;
+	}
+	return *first >= 0;
 }
 
 /* compare one row segment of the window with the screen; copy what differs */
@@ -2116,25 +2158,7 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 	 * a row that changed back between the checks is simply "no change". */
 	const volatile uint8_t *vs = src;
 	if (w->lut_identity) {
-		if (row_equal(src, dst, n))
-			return 0;
-		for (first = 0; first < n; first++) {
-			uint8_t v = vs[first];
-			if (v != dst[first]) {
-				dst[first] = v;
-				break;
-			}
-		}
-		if (first == n)
-			return 0;
-		last = first;
-		for (int i = first + 1; i < n; i++) {
-			uint8_t v = vs[i];
-			if (v != dst[i]) {
-				dst[i] = v;
-				last = i;
-			}
-		}
+		if (!sync_row(src, dst, n, &first, &last)) return 0;
 	} else {
 		for (int i = 0; i < n; i++) {
 			uint8_t v = w->lut[vs[i]];
@@ -2170,8 +2194,10 @@ static void poll_rect(Win *w, Rect r, int phase, Rect *changed)
 		int y0 = w->content.y0 + b * POLL_BAND, y1 = y0 + POLL_BAND;
 		if (y0 < r.y0) y0 = r.y0;
 		if (y1 > r.y1) y1 = r.y1;
+		/* The sampling pass already synchronized this band's phase. */
+		int sampled = w->content.y0 + b * POLL_BAND + phase;
 		for (int y = y0; y < y1; y++)
-			poll_row(w, y, r.x0, r.x1, changed);
+			if (y != sampled) poll_row(w, y, r.x0, r.x1, changed);
 	}
 }
 
@@ -2222,13 +2248,7 @@ static void poll_window(Win *w)
 	for (int k = 0; k < vis.n; k++)
 		poll_rect(w, vis.r[k], phase, &changed);
 	w->poll_changed = !rect_empty(changed);
-	screen_nest--;		/* like screen_end, but present only what changed */
-	if (cur_need_redraw && !screen_nest) {
-		cursor_draw();
-		changed = rect_union(changed, cur_rect);
-	}
-	if (!rect_empty(changed))
-		plat_present(changed);
+	screen_end(changed);
 	w->polls++;
 	w->poll_us += plat_now_us() - t0;
 }

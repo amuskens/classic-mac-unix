@@ -76,7 +76,19 @@ void display_present(const Display *d, const Surface *src, uint8_t *dst, int str
 			for (; x < r.x1 && x + 8 <= src->w; x += 8)
 				*out++ = (m[s[x]] & 128) | (m[s[x+1]] & 64) | (m[s[x+2]] & 32) | (m[s[x+3]] & 16) |
 					 (m[s[x+4]] & 8) | (m[s[x+5]] & 4) | (m[s[x+6]] & 2) | (m[s[x+7]] & 1);
+		} else if (bits == 2) {
+			const uint8_t *m = d->map[0];
+			for (; x < r.x1 && x + 4 <= src->w; x += 4)
+				*out++ = m[s[x]] << 6 | m[s[x+1]] << 4 | m[s[x+2]] << 2 | m[s[x+3]];
+		} else if (bits == 4) {
+			const uint8_t *m = d->map[0];
+			for (; x < r.x1 && x + 2 <= src->w; x += 2)
+				*out++ = m[s[x]] << 4 | m[s[x+1]];
+		} else {
+			const uint8_t *m = d->map[0];
+			for (; x < r.x1; x++) *out++ = m[s[x]];
 		}
+		/* Partial final byte at odd display widths. */
 		for (; x < r.x1; x += group) {
 			unsigned byte = 0;
 			for (int j = 0; j < group && x+j < src->w; j++)

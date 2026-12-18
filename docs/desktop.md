@@ -4,7 +4,7 @@ A small, System 7-inspired desktop that Linux draws itself on the frame
 buffer. It has three jobs:
 
 1. a home for Linux programs with a Toolbox-like look (menus, windows,
-   About This Computer, a terminal later);
+   About This Computer, [Terminal](linux-apps.md));
 2. the compositor for several macbox instances: each Mac becomes a window;
 3. the session: one desktop per logged-in user, as Mac OS X's WindowServer
    and loginwindow do.
@@ -402,6 +402,35 @@ for host checks of pixel packing, palette endpoints, partial redraws and
 resource selection across depths.
 
 ## 7. Measurements
+
+### IIcx preparation
+
+The window manager submits the five outline strips and cursor damage during
+a drag. In the 300×120 note test, ten moves submit 27,720 pixels, down from
+855,720. This counts rectangles sent to the display converter. An 8-bit
+color framebuffer already draws directly. Terminal remembers four bytes
+per visible cell and redraws only changed cells. Packed 2- and 4-bit
+displays convert groups of four and two pixels respectively.
+
+For an 8-bit Mac window using the desktop palette, the server compares
+and copies changed 32-bit words in one pass. Each sampled row is visited
+once. Two runs against commit 0a8bd1d used a QEMU q800 with 64 MiB,
+640×480×8, Finder, and `-icount shift=8,sleep=off`. Each mode ran for
+12 guest seconds using `deskbench MODE 12`. The table shows the range of
+average guest milliseconds per poll across the two runs.
+
+| Mode | Before | After |
+|---|---:|---:|
+| idle | 27.5–28.5 | 20.8–21.0 |
+| rows | 84.8–87.0 | 37.2–38.1 |
+| full | 831.8–907.3 | 167.0–170.5 |
+
+The full-window test remains expensive. The previous build completed
+14 polls per run and the new one completed 58. These timings include
+scheduling and the initial copy. QEMU instruction counting cannot predict
+NuBus wait states or real IIcx performance.
+
+### Earlier prototype measurements
 
 All on QEMU's q800 (68040, 800x600x8), measured with `deskstat` (RSS split
 from `/proc/PID/status`, CPU from `/proc/PID/stat`, ticks of 10 ms) and the

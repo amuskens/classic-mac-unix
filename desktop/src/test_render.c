@@ -60,7 +60,17 @@ void plat_app(const char *name)
 	napps_started++;
 }
 int plat_startup_palette(const uint8_t (*rgb)[3]) { return 0; }
-void plat_present(Rect r) { (void)r; }
+/* Model a framebuffer that sees only the rectangles actually presented. */
+static uint8_t visible[600][800];
+static unsigned submitted;
+void plat_present(Rect r)
+{
+	r = rect_isect(r, rect_make(0, 0, scr.w, scr.h));
+	if (rect_empty(r)) return;
+	submitted += (r.x1-r.x0) * (r.y1-r.y0);
+	for (int y = r.y0; y < r.y1; y++)
+		memcpy(&visible[y][r.x0], scr.pix + y*scr.stride + r.x0, r.x1-r.x0);
+}
 uint32_t plat_now_us(void)
 {
 	struct timeval tv;
@@ -218,8 +228,13 @@ int main(int argc, char **argv)
 	move_to(nc.x0 + 150, nc.y0 - 10, &t);
 	wm_button(0, 1, t += 16);	/* brings it to the front */
 	CHECK(wm_front() == note, "click brought the note to the front");
-	for (int i = 1; i <= 10; i++)
+	submitted = 0;
+	for (int i = 1; i <= 10; i++) {
 		move_to(nc.x0 + 150 + i * 20, nc.y0 - 10 + i * 12, &t);
+		CHECK(!memcmp(visible, scr.pix, sizeof visible), "drag frame %d presented completely", i);
+	}
+	printf("drag: %u pixels submitted for 10 moves\n", submitted);
+	CHECK(submitted < 40000, "drag submits strips and cursor only");
 	shot(dir, "04-dragging");
 	/* polling is skipped while dragging, but must stay scheduled (a
 	 * timeout of 0 would make the server spin) */
