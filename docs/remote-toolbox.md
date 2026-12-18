@@ -44,8 +44,8 @@ macdialog [--title T] [--text TEXT] [--field NAME=LABEL[=DEFAULT]]
          [--check NAME=LABEL[=1]] [-b BUTTON]... [-t SECS] [--shell]
 macfile open [--type TYPE]... [--dir DIR] [--mac]            # prints a Linux path
 macfile save [--name NAME] [--prompt TEXT] [--dir DIR] [--mac]
-maccopy [TEXT...]        # no TEXT: copies standard input
-macpaste                 # prints the Mac clipboard's text
+maccopy [--desk|--mac] [TEXT...]   # no TEXT: copies standard input
+macpaste [--desk|--mac]            # prints the clipboard's text
 mactool ping             # is macbox / the agent there?
 ```
 
@@ -106,6 +106,19 @@ In a Mac's Linux Terminal both variables name that Mac. macbox reads
 * Line ends and characters are converted (CR <-> LF, MacRoman <-> UTF-8;
   MacRoman 0xDB is the currency sign of System 7's fonts, U+20AC is accepted
   for it).
+* **The desktop's clipboard.** With the native desktop running, a Mac in a
+  desktop window shares the desktop's session clipboard (`TEXT`, `styl`,
+  `PICT`; docs/desktop.md, "Clipboard"): what Mac applications copy goes
+  to the desktop while the Mac's window is in front, and the desktop's
+  clipboard comes into the scrap when the user brings the window to the
+  front (the same `CLIP_SYNC` with the agent). `maccopy` and `macpaste`
+  then use the desktop's clipboard when neither `MACBOX_TOOLBOX` nor
+  `MACBOX_INSTANCE` is set (so in a Mac's Linux Terminal they still reach
+  that Mac); `--desk` forces the desktop's, `--mac` the Mac's own through
+  the Remote Toolbox socket. The desktop holds at most 65,532 bytes:
+  `maccopy --desk` of more exits 65; a refusal by the desktop exits 77
+  (`EPERM`), 75 (too often) or 70. `macpaste --desk` prints the `TEXT`
+  flavour and exits 1 without one.
 * **PICT later.** The frame already carries a type (`RTB_F_CLIPTYPE`,
   only `'TEXT'` accepted today). PICT would be kept as bytes in macbox;
   `macpaste -t png` would convert with a small PICT decoder on the Linux side
@@ -359,7 +372,8 @@ Not done:
 
 * masked password entry in `macask` (`RTB_F_PASSWORD` is reserved and
   refused);
-* PICT / `styl` clipboard data (design above);
+* PICT / `styl` clipboard data for Linux (`maccopy`/`macpaste` handle
+  text only; between Macs the desktop carries `styl` and `PICT`);
 * edit-field values longer than 255 bytes (Dialog Manager `GetDialogItemText`);
 * very long messages are clipped to about half the screen height, not
   scrolled;

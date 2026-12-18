@@ -118,6 +118,7 @@ C structs, no parsing. The pixels never travel through the socket.
 | `DAMAGE` window, rectangle | | `EVENT` mouse down/up/move, key, activate, deactivate, close | |
 | `TITLE`, `DESTROY`, `SELECT` | | | |
 | `PALETTE` window, first, count, RGB | | | |
+| `CLIP_SET` flavours, `CLIP_GET`, `CLIP_WANT` | | `CLIP` generation, flavours | or `ERROR` |
 
 * **Buffers.** The server creates each window's buffer with
   `memfd_create(MFD_ALLOW_SEALING)`, sizes it, seals it against shrinking and
@@ -248,6 +249,59 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
 * **The console Mac** is the Mac window without a close box: "Mac OS" in
   the emblem menu brings that one forward (or starts it), whatever the
   other Macs are called.
+
+### Clipboard
+
+The desktop keeps one clipboard for the session, like Mac OS X's general
+pasteboard: what one Mac copies, another Mac or a Linux program can paste.
+The rules are in `desktop/src/clip.c` (host test `test_clip.c`), the Mac
+side in `rtb_macbox.cpp` (`RtbDeskClip*`) and `video_desk.cpp`.
+
+* **Format.** One `DESK_CLIP` message holds every flavour: a header
+  (generation, count), then per flavour a type, a length and the data
+  padded to 4 bytes. The types are classic scrap types: `TEXT` (MacRoman,
+  CR line ends), `styl` and `PICT`, each at most once; others are refused.
+  The whole message is at most 65,532 bytes (`DESK_CLIP_MSG_MAX`; the
+  header's length is 16 bits). Count 0 empties the clipboard.
+* **Mac -> desktop.** Basilisk's `PutScrap` hook in macbox keeps `TEXT`,
+  `styl` and `PICT`. 50 ms after the scrap stops changing, macbox's input
+  thread sends them as `CLIP_SET` (`TEXT` first; a flavour that does not fit
+  in the 64 KB is left out; text that does not fit at all empties the
+  desktop's clipboard, so nobody pastes what was copied before). Many
+  applications copy into a private scrap and export it only when they are
+  suspended, so when the Mac's window loses the front macbox has the Mac
+  agent come forward and go back (`CLIP_SYNC`, docs/remote-toolbox.md); the
+  export that follows arrives a moment after the click on the other window.
+* **Desktop -> Mac.** At start macbox sends `CLIP_WANT`. When the user
+  brings the Mac's window to the front (a click, not the Mac's own
+  `SELECT` or a new window) and the clipboard has changed since this Mac
+  last had it, the server sends `CLIP` before the activate event. macbox
+  puts it into the Mac scrap (`ZeroScrap`, one `PutScrap` per flavour) at
+  the next `GetScrap`; with the Mac agent running it queues a `CLIP_SYNC`
+  so that the front application is suspended and resumed and imports the
+  new scrap. An export of the application's old private scrap during that
+  switch is ignored (the desktop's clipboard is newer).
+* **Who may set it.** A Mac (a client in a Mac's cgroup, or one with a
+  `DESK_WF_RAW` window) only while its window is in front *and* the user
+  has pressed a key or a mouse button in it since it came there, or within
+  5 s after such a window lost the front if nobody set the clipboard since
+  (the late export above). At most 10 sets a second per client; an
+  unchanged clipboard keeps its generation, so nobody is sent it twice.
+  Refusals get `ERROR` (`EPERM`, `EBUSY`, `EMSGSIZE`, `EPROTONOSUPPORT`,
+  `EINVAL`) and are logged (the first five per client, then every 100th).
+* **Who may read it.** Linux clients (the desktop's own peers: its user and
+  root outside a Mac's box) with `CLIP_GET` at any time. A Mac never: it is
+  only sent the clipboard as above, so a Mac in the background does not see
+  what the user copies elsewhere.
+* **Linux.** `maccopy` and `macpaste` use the desktop's clipboard when the
+  desktop runs and neither `MACBOX_TOOLBOX` nor `MACBOX_INSTANCE` is set,
+  or with `--desk` (`--mac`: the Mac's own, docs/remote-toolbox.md).
+  **Edit > Show Clipboard** opens a window with the clipboard's text (the
+  desktop's font is ASCII: other characters show as `?`), updated when the
+  clipboard changes. Cut, Copy and Paste in the desktop's Edit menu stay
+  disabled until a text client uses them.
+* `MACBOX_DESKTOP_CLIPBOARD=off` in macbox's environment keeps a Mac out
+  of the shared clipboard.
 
 ## 6. The 1-bit fallback
 
@@ -392,7 +446,8 @@ S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
 ## 10. What the prototype does
 
 * menu bar with an original emblem menu (About This Computer, Terminal, Clock,
-  Read Me, Mac OS), File (Close Window), Edit (disabled; no clipboard yet),
+  Read Me, Mac OS), File (Close Window), Edit (Show Clipboard; Cut, Copy,
+  Paste disabled),
   Special (Clean Up Windows, Restart, Shut Down); pull-down menus with
   highlight tracking and a blink on choice;
 * desktop pattern, overlapping windows with striped title bars, a close box,
@@ -421,7 +476,9 @@ and there is no Apple logo.
 * **Keyboard shortcuts**: no Command-key equivalents in the desktop's own
   menus; the keyboard map for text clients is US only (Macs get raw codes and
   use their own keyboard layout).
-* **Clipboard** between clients and Macs (Edit menu is disabled).
+* **Clipboard**: the session clipboard works between Macs and Linux
+  programs (section 5); no desktop client uses Cut/Copy/Paste yet, and
+  `PICT` is carried but not shown or converted on the Linux side.
 * **Window resizing** (no grow box), zoom box, collapse; scroll bars.
 * **Per-user sessions**: the programs run as the session's user, but desk
   itself still runs as root; no fd hand-off yet (section 8).
@@ -443,8 +500,8 @@ and there is no Apple logo.
    and back; Monitors-driven window sizes.
 4. Exact damage for Mac windows from PMMU dirty bits (kernel interface);
    palette-in-front option.
-5. Clipboard bridge between Macs and Linux clients (Basilisk's `clip_*`
-   hooks on the Mac side, a `DESK_CLIP` message on the desktop side).
+5. Clipboard between Macs and Linux clients: done (section 5,
+   "Clipboard"); left: Cut/Copy/Paste in desktop text clients, PICT to PNG.
 6. Toolbox-look widgets for Linux clients (buttons, scroll bars, text fields,
    standard file dialogs) in the client library; a Finder-like file window.
 
@@ -461,6 +518,15 @@ and there is no Apple logo.
 * QEMU, `macbox` (no `desktop`): the Mac still boots full screen to the
   Finder and no desktop runs.
 * QEMU `-icount shift=8`: `deskbench idle|rows|full`.
+* `tools/clipboard/qemu-test.py --disk out/rtb-test.dsk` (QEMU,
+  `desktop macbox` and a second Mac started with `macbox-run` in another
+  window): copy in Mac 1's Note Pad, click Mac 2, paste (screenshot, and
+  `macpaste --mac` on Mac 2); `macpaste --desk`; `maccopy --desk` reaches
+  the front Mac at once and Mac 1 after a click on its window; a
+  background Mac is not sent it and cannot set it (`maccopy --mac` into
+  it: the desktop refuses); 70 KB `maccopy --desk` is refused (exit 65); a
+  100 KB Mac copy empties the desktop's clipboard; Edit > Show Clipboard.
+  10 of 10 pass.
 
 The scripts drive the pointer with QEMU monitor `mouse_move` and
 `mouse_button` (relative moves; a large negative move first pins the

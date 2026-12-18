@@ -305,8 +305,8 @@ static Boolean IsMe(ProcessSerialNumber *psn)
 static void ComeForward(void)
 {
 	ProcessSerialNumber front, me;
-	long until;
-	short spins = 0;
+	long start, until;
+	Boolean resumed = false;
 	if (!gHavePrev && RtbGetFrontProcess(&front) == noErr && !IsMe(&front)) {
 		gPrevFront = front;
 		gHavePrev = true;
@@ -314,18 +314,24 @@ static void ComeForward(void)
 	if (gInFront && RtbGetFrontProcess(&front) == noErr && IsMe(&front)) return;
 	GetCurrentProcess(&me);
 	SetFrontProcess(&me);
-	/* wait until we really are in front (the resume event): only then is
-	   it safe to put up a modal dialog */
-	until = TickCount() + 180;
+	/* wait for our resume event: only then is it safe to put up a modal
+	   dialog, and only then has the old front application handled its
+	   suspend event (and exported its private scrap: ClipSync must read
+	   the scrap after that). GetFrontProcess names us before the switch is
+	   done, so it is not enough. Without a resume event (we were in front
+	   already) go on after 1 s. */
+	start = TickCount();
+	until = start + 180;
 	while (TickCount() < until) {
 		EventRecord ev;
 		if (WaitNextEvent(everyEvent, &ev, 1, NULL)) {
-			if (ev.what == osEvt && ((ev.message >> 24) & 0xFF) == suspendResumeMessage)
+			if (ev.what == osEvt && ((ev.message >> 24) & 0xFF) == suspendResumeMessage) {
 				gInFront = (ev.message & resumeFlag) != 0;
-			else if (ev.what == kHighLevelEvent)
+				if (gInFront) resumed = true;
+			} else if (ev.what == kHighLevelEvent)
 				AEProcessAppleEvent(&ev);
 		}
-		if (RtbGetFrontProcess(&front) == noErr && IsMe(&front) && (gInFront || ++spins > 20)) break;
+		if (RtbGetFrontProcess(&front) == noErr && IsMe(&front) && (resumed || TickCount() - start > 60)) break;
 	}
 	gInFront = true;
 }

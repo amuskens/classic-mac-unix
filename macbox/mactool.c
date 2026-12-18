@@ -9,15 +9,19 @@
  *            [--check NAME=LABEL[=1]] [-b BUTTON]... [-t SECS] [--shell]
  *   macfile open [--type TYPE]... [--dir DIR] [--mac]
  *   macfile save [--name NAME] [--prompt TEXT] [--dir DIR] [--mac]
- *   maccopy [TEXT...]          (no TEXT: standard input)
- *   macpaste
+ *   maccopy [--desk|--mac] [TEXT...]   (no TEXT: standard input)
+ *   macpaste [--desk|--mac]
  *   mactool ping | mactool COMMAND ARGS...
  *
  * They talk to one of the calling user's Macs through its Unix socket:
  * $MACBOX_TOOLBOX if set ("off": none), else
  * /run/macbox/<uid>/$MACBOX_INSTANCE/toolbox, else the only Mac of the user
  * that runs (with several, the console Mac "main"). In a Mac's Linux
- * Terminal both are set to that Mac. Exit status of the
+ * Terminal both are set to that Mac.
+ * maccopy and macpaste use the native desktop's session clipboard instead
+ * (/run/desk/socket, or $DESK_SOCKET; docs/desktop.md "Clipboard") when the
+ * desktop runs and neither variable is set, or with --desk; --mac forces
+ * the Mac's own. Exit status of the
  * dialogs: the 0-based index of the button that was clicked (the first
  * button, the default, is 0); errors use the codes in usage() below.
  *
@@ -39,6 +43,8 @@
 #include <time.h>
 
 #include "rtb_proto.h"
+#include "rtb_charset.h"
+#include "../desktop/src/deskproto.h"
 
 /* exit codes (sysexits.h values) */
 #define X_USAGE		64
@@ -65,8 +71,8 @@ static void usage(void)
 	    "            [--check NAME=LABEL[=1]] [-b BUTTON]... [-t SECS] [--shell]\n"
 	    "  macfile open [--type TYPE]... [--dir DIR] [--mac]\n"
 	    "  macfile save [--name NAME] [--prompt TEXT] [--dir DIR] [--mac]\n"
-	    "  maccopy [TEXT...]      (no TEXT: copies standard input)\n"
-	    "  macpaste\n"
+	    "  maccopy [--desk|--mac] [TEXT...]  (no TEXT: copies standard input)\n"
+	    "  macpaste [--desk|--mac]\n"
 	    "  mactool ping\n"
 	    "Buttons are laid out from the right in the order given; the first is the\n"
 	    "default (Return). Exit status: index of the clicked button (0 = first);\n"
@@ -674,13 +680,158 @@ static int cmd_file(int argc, char **argv)
 	return 2;
 }
 
+/* The desktop's session clipboard (docs/desktop.md, "Clipboard") */
+static const char *desk_path(void)
+{
+	const char *e = getenv("DESK_SOCKET");
+	return e && *e ? e : DESK_SOCKET_DEFAULT;
+}
+
+static int desk_connect(void)
+{
+	struct sockaddr_un sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sun_family = AF_UNIX;
+	if (strlen(desk_path()) >= sizeof sa.sun_path) return -1;
+	strcpy(sa.sun_path, desk_path());
+	int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (fd < 0) return -1;
+	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(fd); return -1; }
+	struct desk_hello h;
+	memset(&h, 0, sizeof h);
+	h.h.type = DESK_HELLO;
+	h.h.len = sizeof h;
+	h.version = DESK_PROTO_VERSION;
+	snprintf(h.name, sizeof h.name, "%s", prog);
+	if (send(fd, &h, sizeof h, MSG_NOSIGNAL) != sizeof h) { close(fd); return -1; }
+	return fd;
+}
+
+/* Which clipboard: 1 the desktop's, 0 the Mac's. Options --desk / --mac
+   are taken out of argv. */
+static int use_desk(int *argc, char **argv)
+{
+	int want = -1, i, k;
+	for (i = 1; i < *argc; i++) {
+		if (!strcmp(argv[i], "--desk") || !strcmp(argv[i], "-D")) want = 1;
+		else if (!strcmp(argv[i], "--mac") || !strcmp(argv[i], "-M")) want = 0;
+		else if (!strcmp(argv[i], "--")) break;
+		else continue;
+		for (k = i; k < *argc; k++) argv[k] = argv[k + 1];
+		(*argc)--; i--;
+	}
+	if (want >= 0) return want;
+	const char *t = getenv("MACBOX_TOOLBOX"), *in = getenv("MACBOX_INSTANCE");
+	if ((t && *t) || (in && *in)) return 0;
+	int fd = desk_connect();
+	if (fd < 0) return 0;
+	close(fd);
+	return 1;
+}
+
+/* Wait for DESK_CLIP (returned in *buf, malloc'd) or DESK_ERROR (exits) */
+static size_t desk_wait_clip(int fd, unsigned char **buf)
+{
+	unsigned char *m = malloc(DESK_CLIP_MSG_MAX + 4);
+	time_t end = time(NULL) + 10;
+	if (!m) die(X_OSERR, "out of memory%s", "");
+	for (;;) {
+		struct pollfd pf = { fd, POLLIN, 0 };
+		if (time(NULL) > end) die(X_UNAVAIL, "no answer from the desktop%s", "");
+		if (poll(&pf, 1, 1000) <= 0) continue;
+		ssize_t n = recv(fd, m, DESK_CLIP_MSG_MAX + 4, 0);
+		if (n <= 0) die(X_UNAVAIL, "the desktop closed the connection%s", "");
+		if (n < (ssize_t)sizeof(struct desk_hdr)) continue;
+		struct desk_hdr h;
+		memcpy(&h, m, sizeof h);
+		if (h.type == DESK_ERROR && n >= (ssize_t)sizeof(struct desk_error)) {
+			struct desk_error e;
+			memcpy(&e, m, sizeof e);
+			e.msg[sizeof e.msg - 1] = 0;
+			switch (e.code) {
+			case EPERM: die(X_NOPERM, "the desktop refused: %s", e.msg);
+			case EMSGSIZE: die(X_DATAERR, "the desktop refused: %s (too large)", e.msg);
+			case EBUSY: die(X_TEMPFAIL, "the desktop refused: %s (too often)", e.msg);
+			default: die(X_SOFTWARE, "the desktop refused: %s", e.msg);
+			}
+		}
+		if (h.type == DESK_CLIP && n >= (ssize_t)sizeof(struct desk_clip) && h.len == n) {
+			*buf = m;
+			return (size_t)n;
+		}
+	}
+}
+
+static int desk_copy(Buf *text)
+{
+	unsigned char *mac = malloc(text->n + 1), *reply;
+	struct desk_clip c;
+	struct desk_flavor f;
+	struct desk_hdr get = { DESK_CLIP_GET, sizeof get, 0 };
+	Buf m = {0};
+	if (!mac) die(X_OSERR, "out of memory%s", "");
+	size_t n = rtb_utf8_to_mac(text->n ? text->p : NULL, text->n, mac);
+	memset(&c, 0, sizeof c);
+	c.h.type = DESK_CLIP_SET;
+	c.count = 1;
+	f.type = DESK_CLIP_TEXT;
+	f.len = n;
+	putbytes(&m, &c, sizeof c);
+	putbytes(&m, &f, sizeof f);
+	putbytes(&m, mac, n);
+	while (m.n & 3) put8(&m, 0);
+	if (m.n > DESK_CLIP_MSG_MAX)
+		die(X_DATAERR, "the desktop's clipboard holds at most %s KB", "63");
+	c.h.len = m.n;
+	memcpy(m.p, &c, sizeof c);
+	int fd = desk_connect();
+	if (fd < 0) die(X_UNAVAIL, "the desktop is not running (%s)", desk_path());
+	/* the answer to the GET after it says whether the SET was taken */
+	if (send(fd, m.p, m.n, MSG_NOSIGNAL) != (ssize_t)m.n || send(fd, &get, sizeof get, MSG_NOSIGNAL) < 0)
+		die(X_UNAVAIL, "cannot send to the desktop: %s", strerror(errno));
+	desk_wait_clip(fd, &reply);
+	return 0;
+}
+
+static int desk_paste(void)
+{
+	struct desk_hdr get = { DESK_CLIP_GET, sizeof get, 0 };
+	unsigned char *m;
+	int fd = desk_connect();
+	if (fd < 0) die(X_UNAVAIL, "the desktop is not running (%s)", desk_path());
+	if (send(fd, &get, sizeof get, MSG_NOSIGNAL) < 0)
+		die(X_UNAVAIL, "cannot send to the desktop: %s", strerror(errno));
+	size_t n = desk_wait_clip(fd, &m), off;
+	struct desk_clip c;
+	memcpy(&c, m, sizeof c);
+	off = sizeof c;
+	for (int i = 0; i < c.count && i < DESK_CLIP_FLAVORS; i++) {
+		struct desk_flavor f;
+		if (n - off < sizeof f) break;
+		memcpy(&f, m + off, sizeof f);
+		off += sizeof f;
+		if (f.len > n - off) break;
+		if (f.type == DESK_CLIP_TEXT) {
+			unsigned char *u = malloc((size_t)f.len * 3 + 1);
+			if (!u) die(X_OSERR, "out of memory%s", "");
+			fwrite(u, 1, rtb_mac_to_utf8(m + off, f.len, u), stdout);
+			return 0;
+		}
+		off += (f.len + 3) & ~3u;
+	}
+	fprintf(stderr, "%s: the clipboard holds no text\n", prog);
+	return 1;
+}
+
 static int cmd_copy(int argc, char **argv)
 {
 	Buf text = {0}, b = {0};
 	Reply r;
 	size_t off;
-	int i;
+	int i, desk;
 	if (argc > 1 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) usage();
+	desk = use_desk(&argc, argv);
+	if (argc > 1 && !strcmp(argv[1], "--")) { argv++; argc--; }
 	if (argc > 1) {
 		for (i = 1; i < argc; i++) {
 			if (i > 1) put8(&text, ' ');
@@ -697,6 +848,7 @@ static int cmd_copy(int argc, char **argv)
 			if (text.n > RTB_MAX_PAYLOAD - 4096) die(X_DATAERR, "more than %s KB of text", "250");
 		}
 	}
+	if (desk) return desk_copy(&text);
 	begin(&b, RTB_T_CLIP_SET);
 	fu32(&b, RTB_F_CLIPTYPE, 0x54455854UL);	/* 'TEXT' */
 	for (off = 0; off < text.n || off == 0; off += 0xFFFF)
@@ -705,11 +857,15 @@ static int cmd_copy(int argc, char **argv)
 	return exit_for(r.status);
 }
 
-static int cmd_paste(int argc)
+static int cmd_paste(int argc, char **argv)
 {
 	Buf b = {0};
 	Reply r;
 	uint32_t pos = 0; unsigned tag, n; const unsigned char *d;
+	if (use_desk(&argc, argv)) {
+		if (argc > 1) usage();
+		return desk_paste();
+	}
 	if (argc > 1) usage();
 	begin(&b, RTB_T_CLIP_GET);
 	r = transact(&b, 60);
@@ -847,7 +1003,7 @@ int main(int argc, char **argv)
 	if (!strcmp(name, "dialog")) return cmd_dialog(argc, argv);
 	if (!strcmp(name, "file")) return cmd_file(argc, argv);
 	if (!strcmp(name, "copy")) return cmd_copy(argc, argv);
-	if (!strcmp(name, "paste")) return cmd_paste(argc);
+	if (!strcmp(name, "paste")) return cmd_paste(argc, argv);
 	usage();
 	return X_USAGE;
 }

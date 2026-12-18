@@ -30,7 +30,11 @@
  *     PutScrap('TEXT') from any Mac application is kept here (that is what
  *     macpaste reads), and text set from Linux (maccopy) is put into the
  *     Mac scrap the next time a Mac application calls GetScrap(), the way
- *     Basilisk's clip_unix.cpp does it.
+ *     Basilisk's clip_unix.cpp does it. In a window of the native desktop
+ *     the Mac also shares the desktop's session clipboard (TEXT, styl,
+ *     PICT): what Mac applications copy goes to the desktop, and the
+ *     desktop's clipboard comes in when the Mac's window is brought to the
+ *     front (RtbDeskClip*, called from video_desk.cpp; docs/desktop.md).
  *
  *  The Mac side can only answer requests that Linux made: it cannot start
  *  programs, open files or reach the socket. Everything it hands back is
@@ -68,6 +72,7 @@
 
 #include "../rtb_proto.h"
 #include "../rtb_charset.h"
+#include "../../desktop/src/deskproto.h"
 
 using std::vector;
 using std::deque;
@@ -290,6 +295,25 @@ static uint32 clip_gen, clip_injected_gen;
 static uint16 clip_scrap_count;			// Mac ScrapCount when clip_text was taken
 static bool clip_valid;					// clip_text is what the Mac clipboard holds
 static bool we_put_this_data;			// our own ZeroScrap/PutScrap, not the user's
+// The other flavours the Mac scrap holds (styl, PICT), shared with the
+// desktop's session clipboard; same scrap count as clip_text
+struct Flavor { uint32 type; vector<uint8> data; };
+static vector<Flavor> clip_more;
+static bool clip_text_dropped;			// the scrap's TEXT was too large to keep
+static time_t clip_ext_since;			// when clip_from_linux was set
+static bool desk_clip_on;				// in a desktop window: share its clipboard
+static bool desk_clip_dirty;			// a Mac application copied: tell the desktop
+static uint32 desk_clip_changed_ms;
+static uint32 clip_injected_ms;			// when GetScrap put it into the scrap
+static uint32 clip_ignored;				// stale exports ignored (PutScrap), for the log
+static uint32 desk_clip_sent;			// clipboards sent to the desktop, for the log
+
+static uint32 now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000u + ts.tv_nsec / 1000000;
+}
 
 static time_t now_secs(void)
 {
@@ -675,8 +699,17 @@ static void handle_frame_locked(int slot, const uint8 *buf, uint32 len)
 		clip_text.resize(utf.size() + 1);
 		clip_text.resize(rtb_utf8_to_mac(utf.empty() ? NULL : &utf[0], utf.size(), &clip_text[0]));
 		clip_from_linux = true;
+		clip_ext_since = now_secs();
 		clip_valid = true;
+		clip_more.clear();
+		clip_text_dropped = false;
 		clip_gen++;
+		// the Mac's clipboard changed: the desktop takes it if this Mac's
+		// window is in front
+		if (desk_clip_on) {
+			desk_clip_dirty = true;
+			desk_clip_changed_ms = now_ms();
+		}
 		if (!queue_clip_sync_locked(slot, cid, type))
 			reply_clip_locked(slot, c.gen, cid, type);
 		return;
@@ -1386,82 +1419,141 @@ void ZeroScrap()
 {
 }
 
+static bool shared_flavor(uint32 type)
+{
+	return type == FOURCC('s','t','y','l') || type == FOURCC('P','I','C','T');
+}
+
 // A Mac application wrote to the clipboard
 void PutScrap(uint32 type, void *scrap, int32 length)
 {
-	if (we_put_this_data) {
-		we_put_this_data = false;
+	if (we_put_this_data)		// our own ZeroScrap/PutScrap (GetScrap below)
 		return;
-	}
 	uint16 count = ReadMacInt16(ScrapCount);
+	if (length < 0) length = 0;
 	pthread_mutex_lock(&rtb_lock);
+	// Text from Linux or the desktop is on its way into the scrap (the
+	// Mac agent's CLIP_SYNC, or the next GetScrap): the front application
+	// exporting its old private scrap as it is suspended for the agent
+	// must not win over it. After 3 s without a sync a copy in the Mac wins.
+	// An export that comes after the sync's GetScrap already put the new
+	// clipboard in (the application was slow to handle its suspend event)
+	// is just as stale: it is ignored and the clipboard goes in again at
+	// the next GetScrap (the application's own, when it is resumed).
+	if (clip_from_linux) {
+		bool syncing = false;
+		for (size_t i = 0; i < requests.size(); i++)
+			if (requests[i]->type == RTB_T_CLIP_SYNC) syncing = true;
+		bool pending = clip_injected_gen != clip_gen;
+		if ((pending && (syncing || now_secs() - clip_ext_since < 3)) ||
+		    (!pending && syncing && now_ms() - clip_injected_ms < 3000)) {
+			if (!pending)
+				clip_injected_gen = clip_gen - 1;	// put it in again
+			uint32 n = ++clip_ignored;
+			pthread_mutex_unlock(&rtb_lock);
+			if (n <= 5 || n % 100 == 0)
+				fprintf(stderr, "macbox: clipboard: ignored a Mac application's old clipboard (%.4s, %d bytes): "
+				        "Linux's is newer (%u ignored)\n", (const char *)&type, (int)length, (unsigned)n);
+			return;
+		}
+	}
+	if (count != clip_scrap_count) {
+		// ZeroScrap since the last PutScrap: a new clipboard
+		clip_valid = false;
+		clip_text.clear();
+		clip_more.clear();
+		clip_text_dropped = false;
+		clip_scrap_count = count;
+	}
 	if (type == FOURCC('T','E','X','T')) {
-		if (length < 0) length = 0;
 		if ((uint32)length > CLIP_MAX) {
 			clip_valid = false;			// too big to share; macpaste says empty
+			clip_text_dropped = true;
 			clip_text.clear();
 		} else {
 			clip_text.assign((uint8 *)scrap, (uint8 *)scrap + length);
 			clip_valid = true;
 		}
-		clip_from_linux = false;
-		clip_scrap_count = count;
-		clip_gen++;
-		clip_injected_gen = clip_gen;
-	} else if (count != clip_scrap_count) {
-		// The scrap was zeroed and now holds something else (PICT, ...)
-		// without text so far
-		clip_valid = false;
-		clip_text.clear();
-		clip_from_linux = false;
-		clip_scrap_count = count;
-		clip_gen++;
-		clip_injected_gen = clip_gen;
+	} else if (shared_flavor(type)) {
+		size_t i;
+		for (i = 0; i < clip_more.size() && clip_more[i].type != type; i++)
+			;
+		if (i == clip_more.size()) {
+			clip_more.push_back(Flavor());
+			clip_more[i].type = type;
+		}
+		if ((uint32)length <= DESK_CLIP_MSG_MAX)
+			clip_more[i].data.assign((uint8 *)scrap, (uint8 *)scrap + length);
+		else
+			clip_more.erase(clip_more.begin() + i);		// too big for the desktop
+	}
+	clip_from_linux = false;
+	clip_gen++;
+	clip_injected_gen = clip_gen;
+	if (desk_clip_on) {
+		desk_clip_dirty = true;
+		desk_clip_changed_ms = now_ms();
 	}
 	pthread_mutex_unlock(&rtb_lock);
 }
 
-// A Mac application reads the clipboard: put Linux's text there first
+// A Mac application reads the clipboard: put Linux's (or the desktop's)
+// clipboard there first: ZeroScrap, then PutScrap for each flavour
 void GetScrap(void **handle, uint32 type, int32 offset)
 {
 	pthread_mutex_lock(&rtb_lock);
-	bool inject = clip_from_linux && clip_valid && clip_injected_gen != clip_gen;
-	vector<uint8> data;
+	bool inject = clip_from_linux && clip_injected_gen != clip_gen;
+	vector<Flavor> fl;
 	uint32 gen = clip_gen;
-	if (inject)
-		data = clip_text;
+	if (inject) {
+		if (clip_valid) {
+			fl.push_back(Flavor());
+			fl.back().type = FOURCC('T','E','X','T');
+			fl.back().data = clip_text;
+		}
+		fl.insert(fl.end(), clip_more.begin(), clip_more.end());
+	}
 	pthread_mutex_unlock(&rtb_lock);
 	if (!inject)
 		return;
 
 	M68kRegisters r;
-	r.d[0] = data.size() ? data.size() : 1;
+	uint32 total = 0;
+	for (size_t i = 0; i < fl.size(); i++)
+		total += (fl[i].data.size() + 1) & ~1;
+	r.d[0] = total ? total : 2;
 	Execute68kTrap(0xa71e, &r);			// NewPtrSysClear()
 	uint32 scrap_area = r.a[0];
 	if (!scrap_area)
 		return;
-	if (data.size())
-		Host2Mac_memcpy(scrap_area, &data[0], data.size());
 
-	static const uint8 proc[] = {
-		0x59, 0x8f,					// subq.l	#4,sp
-		0xa9, 0xfc,					// ZeroScrap()
-		0x2f, 0x3c, 0, 0, 0, 0,		// move.l	#length,-(sp)
-		0x2f, 0x3c, 0, 0, 0, 0,		// move.l	#type,-(sp)
-		0x2f, 0x3c, 0, 0, 0, 0,		// move.l	#outbuf,-(sp)
-		0xa9, 0xfe,					// PutScrap()
-		0x58, 0x8f,					// addq.l	#4,sp
-		M68K_RTS >> 8, M68K_RTS & 0xff
-	};
-	r.d[0] = sizeof(proc);
+	// subq.l #4,sp; ZeroScrap; per flavour: move.l #length,-(sp);
+	// move.l #type,-(sp); move.l #data,-(sp); PutScrap; then addq.l #4,sp;
+	// rts. (ZeroScrap's result slot is each PutScrap's result slot.)
+	vector<uint8> proc;
+	proc.push_back(0x59); proc.push_back(0x8f);
+	proc.push_back(0xa9); proc.push_back(0xfc);
+	uint32 at = scrap_area;
+	for (size_t i = 0; i < fl.size(); i++) {
+		uint32 v[3] = { (uint32)fl[i].data.size(), fl[i].type, at };
+		for (int k = 0; k < 3; k++) {
+			proc.push_back(0x2f); proc.push_back(0x3c);
+			for (int b = 24; b >= 0; b -= 8) proc.push_back(v[k] >> b);
+		}
+		proc.push_back(0xa9); proc.push_back(0xfe);
+		if (fl[i].data.size())
+			Host2Mac_memcpy(at, &fl[i].data[0], fl[i].data.size());
+		at += (fl[i].data.size() + 1) & ~1;
+	}
+	proc.push_back(0x58); proc.push_back(0x8f);
+	proc.push_back(M68K_RTS >> 8); proc.push_back(M68K_RTS & 0xff);
+
+	r.d[0] = proc.size();
 	Execute68kTrap(0xa71e, &r);			// NewPtrSysClear()
 	uint32 proc_area = r.a[0];
 	if (proc_area) {
-		Host2Mac_memcpy(proc_area, proc, sizeof(proc));
-		WriteMacInt32(proc_area + 6, data.size());
-		WriteMacInt32(proc_area + 12, FOURCC('T','E','X','T'));
-		WriteMacInt32(proc_area + 18, scrap_area);
-		FlushCodeCache(Mac2HostAddr(proc_area), sizeof(proc));
+		Host2Mac_memcpy(proc_area, &proc[0], proc.size());
+		FlushCodeCache(Mac2HostAddr(proc_area), proc.size());
 		we_put_this_data = true;
 		Execute68k(proc_area, &r);
 		we_put_this_data = false;
@@ -1470,12 +1562,175 @@ void GetScrap(void **handle, uint32 type, int32 offset)
 		pthread_mutex_lock(&rtb_lock);
 		if (clip_gen == gen) {
 			clip_injected_gen = gen;
+			clip_injected_ms = now_ms();
 			clip_scrap_count = ReadMacInt16(ScrapCount);
 		}
 		pthread_mutex_unlock(&rtb_lock);
 	}
 	r.a[0] = scrap_area;
 	Execute68kTrap(0xa01f, &r);			// DisposePtr
+}
+
+
+/*
+ *  The desktop's session clipboard (docs/desktop.md, "Clipboard"). The
+ *  input thread of video_desk.cpp calls these: RtbDeskClipTake when it may
+ *  send (what Mac applications copied goes to the desktop; the desktop
+ *  takes it only while this Mac's window is in front), RtbDeskClipGive
+ *  with a DESK_CLIP message (the desktop sends it only when the user
+ *  brings this Mac's window to the front). Never from Mac code's own
+ *  requests: a Mac cannot ask the desktop for the clipboard.
+ */
+
+void RtbDeskClipStart(void)
+{
+	pthread_mutex_lock(&rtb_lock);
+	desk_clip_on = true;
+	pthread_mutex_unlock(&rtb_lock);
+}
+
+static void put_flavor(vector<uint8> &m, uint32 type, const vector<uint8> &d)
+{
+	struct desk_flavor f = { type, (uint32_t)d.size() };
+	m.insert(m.end(), (uint8 *)&f, (uint8 *)&f + sizeof f);
+	m.insert(m.end(), d.begin(), d.end());
+	m.resize((m.size() + 3) & ~3);
+}
+
+// A DESK_CLIP_SET with what the Mac's applications copied, once the scrap
+// has been quiet for 50 ms (TEXT and styl come one after the other); false:
+// nothing to send
+bool RtbDeskClipTake(vector<uint8> &m)
+{
+	pthread_mutex_lock(&rtb_lock);
+	if (!desk_clip_dirty || now_ms() - desk_clip_changed_ms < 50) {
+		pthread_mutex_unlock(&rtb_lock);
+		return false;
+	}
+	desk_clip_dirty = false;
+	struct desk_clip h;
+	memset(&h, 0, sizeof h);
+	h.h.type = DESK_CLIP_SET;
+	m.assign((uint8 *)&h, (uint8 *)&h + sizeof h);
+	const size_t fh = sizeof(struct desk_flavor);
+	// TEXT first; what does not fit in the desktop's 64 KB is left out
+	// (styl, then PICT). Text that does not fit at all empties the
+	// clipboard, so that nobody pastes what was copied before.
+	if (clip_valid && m.size() + fh + clip_text.size() + 3 <= DESK_CLIP_MSG_MAX) {
+		put_flavor(m, FOURCC('T','E','X','T'), clip_text);
+		h.count++;
+	}
+	if (h.count || (!clip_valid && !clip_text_dropped))
+		for (size_t i = 0; i < clip_more.size() && h.count < DESK_CLIP_FLAVORS; i++)
+			if (m.size() + fh + clip_more[i].data.size() + 3 <= DESK_CLIP_MSG_MAX) {
+				put_flavor(m, clip_more[i].type, clip_more[i].data);
+				h.count++;
+			}
+	h.h.len = m.size();
+	memcpy(&m[0], &h, sizeof h);
+	uint32 n = ++desk_clip_sent;
+	pthread_mutex_unlock(&rtb_lock);
+	// Mac code can copy as often as it likes: log the first ones, then
+	// every 100th
+	if (n <= 20 || n % 100 == 0)
+		fprintf(stderr, "macbox: clipboard: copied in the Mac, %d flavour%s, %u bytes to the desktop (%u sent)\n",
+		        (int)h.count, h.count == 1 ? "" : "s", (unsigned)m.size(), (unsigned)n);
+	return true;
+}
+
+// Have the Mac agent come forward and back: the front application exports
+// its private scrap as it is suspended, and imports the scrap (with what
+// macbox put there at the agent's GetScrap) as it is resumed. No client
+// waits for the answer. One such sync at a time; false: none queued (no
+// agent, or one is queued already: *queued)
+static bool queue_desk_sync_locked(bool *queued)
+{
+	*queued = false;
+	for (size_t i = 0; i < requests.size(); i++)
+		if (requests[i]->type == RTB_T_CLIP_SYNC && requests[i]->state == REQ_QUEUED) *queued = true;
+	time_t now = now_secs();
+	if (*queued || !agent_live(now) || requests.size() >= (size_t)MAX_QUEUED)
+		return false;
+	Request *r = new (std::nothrow) Request;
+	if (!r)
+		return false;
+	r->iid = next_iid++;
+	if (next_iid == 0) next_iid = 1;
+	r->cid = 0;
+	r->client = -1;
+	r->client_gen = 0;
+	r->type = RTB_T_CLIP_SYNC;
+	r->client_type = RTB_T_CLIP_GET;	// no client: answered by nobody
+	r->state = REQ_QUEUED;
+	r->queued_at = now;
+	begin_frame(r->frame, RTB_T_CLIP_SYNC, r->iid, 0);
+	end_frame(r->frame);
+	requests.push_back(r);
+	return true;
+}
+
+// This Mac's window lost the front: an application that copies into a
+// private scrap exports it only when it is suspended, so have the agent
+// sync now; the desktop still takes the copy for a few seconds
+// (CLIP_GRACE_MS in desktop/src/clip.h)
+void RtbDeskClipLeave(void)
+{
+	pthread_mutex_lock(&rtb_lock);
+	bool queued;
+	if (desk_clip_on)
+		queue_desk_sync_locked(&queued);
+	pthread_mutex_unlock(&rtb_lock);
+}
+
+// The desktop's clipboard, sent because this Mac's window came to the
+// front: into the Mac scrap before the front application looks (with the
+// Mac agent: CLIP_SYNC suspends and resumes it, so it imports the scrap;
+// without it: at the next GetScrap)
+void RtbDeskClipGive(const uint8 *msg, size_t n)
+{
+	struct desk_clip h;
+	if (n < sizeof h || n > DESK_CLIP_MSG_MAX)
+		return;
+	memcpy(&h, msg, sizeof h);
+	if (h.h.len != n || h.count > DESK_CLIP_FLAVORS)
+		return;
+	vector<uint8> text;
+	bool has_text = false;
+	vector<Flavor> more;
+	size_t off = sizeof h;
+	for (int i = 0; i < h.count; i++) {
+		struct desk_flavor f;
+		if (n - off < sizeof f)
+			return;
+		memcpy(&f, msg + off, sizeof f);
+		off += sizeof f;
+		if (f.len > n - off)
+			return;
+		if (f.type == FOURCC('T','E','X','T')) {
+			text.assign(msg + off, msg + off + f.len);
+			has_text = true;
+		} else if (shared_flavor(f.type)) {
+			more.push_back(Flavor());
+			more.back().type = f.type;
+			more.back().data.assign(msg + off, msg + off + f.len);
+		}
+		off += (f.len + 3) & ~3u;
+	}
+	pthread_mutex_lock(&rtb_lock);
+	clip_text.swap(text);
+	clip_valid = has_text;
+	clip_text_dropped = false;
+	clip_more.swap(more);
+	clip_from_linux = true;
+	clip_ext_since = now_secs();
+	clip_gen++;
+	desk_clip_dirty = false;
+	bool queued = false;
+	bool sync = queue_desk_sync_locked(&queued);
+	pthread_mutex_unlock(&rtb_lock);
+	fprintf(stderr, "macbox: clipboard: from the desktop (window in front), %d flavour%s, %u bytes%s\n",
+	        (int)h.count, h.count == 1 ? "" : "s", (unsigned)n,
+	        sync ? "; Mac agent syncs the scrap" : queued ? "" : "; into the scrap at the next GetScrap");
 }
 
 
@@ -1520,6 +1775,9 @@ bool RtbSnapshotRestore(SnapReader &r)
 	agent_registered = reg;
 	agent_last_poll = reg ? now_secs() : 0;
 	clip_valid = false;
+	clip_more.clear();
+	clip_text_dropped = false;
+	desk_clip_dirty = false;
 	pthread_mutex_unlock(&rtb_lock);
 	return true;
 }

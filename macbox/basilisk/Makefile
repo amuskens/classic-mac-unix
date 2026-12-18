@@ -61,7 +61,7 @@ $(OBJ)/slirp/%.o: $(B)/slirp/%.c config.h $(SLIRP_H)
 $(OBJ)/%.o: %.cpp config.h keymap_adb.h macbox_exit.h font8x16.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-$(OBJ)/rtb_macbox.o: ../rtb_proto.h ../rtb_charset.h
+$(OBJ)/rtb_macbox.o: ../rtb_proto.h ../rtb_charset.h ../../desktop/src/deskproto.h
 $(OBJ)/asm_support.o: asm_support.S
 	@mkdir -p $(OBJ)
 	$(CC) $(CPUFLAGS) -c $< -o $@

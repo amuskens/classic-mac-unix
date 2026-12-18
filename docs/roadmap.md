@@ -98,14 +98,16 @@ The pieces exist but are not joined up:
 | Instant start from a snapshot, with unchanged memory shared between clones | on main ([snapshots.md](snapshots.md)) |
 | A Mac in a window of the native desktop | on main: every Mac of `macbox-run` in its own window next to the console Mac, with focus, dragging, a window menu and a close box that shuts the Mac down ([desktop.md](desktop.md), section 5) |
 | Clipboard and files between Linux and each Mac | on main ([remote-toolbox.md](remote-toolbox.md), shared folder) |
+| One clipboard for the session, between Macs and Linux, kept by the desktop (`TEXT`, `styl`, `PICT`; a Mac gets it only when the user brings its window forward) | on main ([desktop.md](desktop.md) "Clipboard") |
 
 Still to build:
 
 - **App launching:** opening an app clones a snapshot, starts the app in that
   Mac and gives it a window on the desktop; quitting the app ends its Mac.
-- **Working across Macs:** clipboard between Macs, one menu bar or app
-  switcher across them, opening each other's documents. Two Macs cannot open
-  the same Mac disk read-write, so documents go through the shared folder.
+- **Working across Macs:** one menu bar or app switcher across them,
+  opening each other's documents (the clipboard between Macs is done). Two
+  Macs cannot open the same Mac disk read-write, so documents go through the
+  shared folder.
 - **Limits:** on a 68030 the CPU is shared, so two busy Macs each run at about
   half speed.
 

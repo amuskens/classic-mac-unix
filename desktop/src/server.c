@@ -38,6 +38,7 @@
 #include <sys/types.h>
 
 #include "wm.h"
+#include "clip.h"
 
 #define MAX_CLIENTS 16
 #define MAX_INPUTS 8
@@ -52,6 +53,7 @@ typedef struct Client {
 	int nwins;
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
 	uint32_t dropped;	/* events the client did not read in time */
+	ClipPeer clip;		/* the session clipboard's view of it (clip.c) */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -68,6 +70,10 @@ static int verbose;
 static const char *sock_path = DESK_SOCKET_DEFAULT;
 static volatile sig_atomic_t quit_flag, dump_flag, child_flag;
 static Win *about_win;
+static Win *clip_win;		/* Edit > Show Clipboard */
+/* set while a client (not the user) changes which window is in front: the
+ * window that comes forward then is not sent the clipboard (clip.c) */
+static int clip_quiet;
 static uint32_t about_next;
 static int mods;
 static uint8_t lum[256];
@@ -317,6 +323,26 @@ static void send_error(Client *c, int code, const char *msg)
 	send_msg(c, &e, sizeof e, -1);
 }
 
+/* Send the clipboard to W's client if it wants it and does not have it */
+static void clip_offer(Win *w)
+{
+	Client *c = w->cl;
+	if (!c || !clip_activate(&c->clip))
+		return;
+	size_t len;
+	const struct desk_clip *m = clip_message(&len);
+	struct desk_clip h = *m;
+	h.h.win = w->id;
+	struct iovec iov[2] = { { &h, sizeof h }, { (uint8_t *)m + sizeof h, len - sizeof h } };
+	struct msghdr mh = { .msg_iov = iov, .msg_iovlen = 2 };
+	if (sendmsg(c->fd, &mh, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
+		clip_unsent(&c->clip);
+		c->dropped++;
+		LOG("could not send the clipboard to %s (pid %d): %s", c->name, c->pid, strerror(errno));
+	} else
+		VLOG("clipboard %u (%u bytes) sent to %s (pid %d)", m->gen, (unsigned)len, c->name, c->pid);
+}
+
 void plat_event(Win *w, struct desk_event *ev)
 {
 	if (!w->cl) {
@@ -324,6 +350,8 @@ void plat_event(Win *w, struct desk_event *ev)
 		if (ev->kind == DESK_EV_CLOSE) {
 			if (w == about_win)
 				about_win = NULL;
+			if (w == clip_win)
+				clip_win = NULL;
 			wm_free_server_window(w);
 		}
 		return;
@@ -331,6 +359,14 @@ void plat_event(Win *w, struct desk_event *ev)
 	if (ev->kind == DESK_EV_KEY) w->ev_keys++;
 	else if (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MOUSE_UP) w->ev_buttons++;
 	else if (ev->kind == DESK_EV_MOUSE_MOVE) w->ev_moves++;
+	/* The clipboard goes to a client only when its window comes to the
+	 * front, and before the activate event (docs/desktop.md, "Clipboard") */
+	if (ev->kind == DESK_EV_ACTIVATE && !clip_quiet)
+		clip_offer(w);
+	else if (ev->kind == DESK_EV_DEACTIVATE)
+		clip_deactivate(&w->cl->clip, now_ms());
+	else if (ev->kind == DESK_EV_MOUSE_DOWN || (ev->kind == DESK_EV_KEY && ev->value))
+		clip_used(&w->cl->clip);	/* the user works in it: it may set the clipboard */
 	ev->h.type = DESK_EVENT;
 	ev->h.len = sizeof *ev;
 	ev->h.win = w->id;
@@ -355,9 +391,14 @@ static void client_gone(int slot)
 {
 	Client *c = clients[slot];
 	VLOG("client %s (pid %d) gone, %u events dropped", c->name, c->pid, c->dropped);
+	if (c->clip.sets || c->clip.refused)
+		LOG("client %s (pid %d): clipboard set %u times, refused %u times", c->name, c->pid,
+		    c->clip.sets, c->clip.refused);
+	clip_quiet = 1;
 	for (int i = wm_nwins - 1; i >= 0; i--)
 		if (wm_wins[i]->cl == c)
 			destroy_client_window(wm_wins[i]);
+	clip_quiet = 0;
 	close(c->fd);
 	free(c);
 	clients[slot] = NULL;
@@ -424,10 +465,13 @@ static void accept_client(void)
 	c->fd = fd;
 	c->pid = cr.pid;
 	c->uid = cr.uid;
+	/* macbox itself (root, in its box): a Mac for the clipboard's rules */
+	c->clip.is_mac = in_mac_box(cr.pid);
 	strcpy(c->name, "?");
 	clients[slot] = c;
-	/* bigger send buffer: a burst of pointer events must not be dropped */
-	int sz = 32 * 1024;
+	/* bigger send buffer: a burst of pointer events must not be dropped,
+	 * and the clipboard (up to 64 KB) must fit */
+	int sz = 96 * 1024;
 	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
 }
 
@@ -477,7 +521,15 @@ static void new_window(Client *c, struct desk_new_window *m)
 	}
 	m->title[DESK_TITLE_LEN - 1] = 0;
 	int flags = m->flags & (DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE);
+	/* a raw window is a Mac's (also with the sandbox off, when no cgroup
+	 * says so): the clipboard's Mac rules apply to its client */
+	if (flags & DESK_WF_RAW)
+		c->clip.is_mac = 1;
+	/* a new window comes to the front at the client's request, not the
+	 * user's: no clipboard with that activation */
+	clip_quiet = 1;
 	Win *win = wm_create(w, h, m->x, m->y, m->title, flags, buf, stride, c, WK_CLIENT);
+	clip_quiet = 0;
 	if (!win) {
 		send_error(c, ENOSPC, "too many windows");
 		munmap(buf, size);
@@ -507,17 +559,51 @@ static void new_window(Client *c, struct desk_new_window *m)
 		     w, h, win->content.x0, win->content.y0, flags);
 }
 
+static int client_front(Client *c)
+{
+	Win *f = wm_front();
+	return f && f->cl == c;
+}
+
+static void clip_window_update(void);
+
+static void clip_message_in(Client *c, const void *msg, size_t n)
+{
+	int err = clip_set(&c->clip, msg, n, client_front(c), now_ms());
+	if (err) {
+		/* log the first refusals of each client, then every 100th */
+		if (c->clip.refused <= 5 || c->clip.refused % 100 == 0)
+			LOG("refused the clipboard from %s (pid %d%s): %s (%u refused)", c->name, c->pid,
+			    c->clip.is_mac ? ", a Mac" : "",
+			    err == EPERM ? "its window is not in front" : err == EBUSY ? "too often" :
+			    err == EMSGSIZE ? "too large" : err == EPROTONOSUPPORT ? "unknown type" : "malformed",
+			    c->clip.refused);
+		send_error(c, err, "clipboard refused");
+		return;
+	}
+	VLOG("clipboard %u set by %s (pid %d): %u bytes", clip_generation(), c->name, c->pid,
+	     (unsigned)clip_bytes());
+	/* the front window's client gets it at once (it is in front: the user
+	 * works in it); everybody else when their window comes forward */
+	Win *f = wm_front();
+	if (f && f->cl && f->cl != c)
+		clip_offer(f);
+	clip_window_update();
+}
+
 static void client_message(int slot)
 {
 	Client *c = clients[slot];
-	union {
+	/* static: one client at a time, and a clipboard message is 64 KB */
+	static union {
 		struct desk_hdr h;
 		struct desk_hello hello;
 		struct desk_new_window nw;
 		struct desk_damage dmg;
 		struct desk_title title;
 		struct desk_palette pal;
-		char raw[DESK_MAX_MSG];
+		struct desk_clip clip;
+		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
 	if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
@@ -562,8 +648,11 @@ static void client_message(int slot)
 		}
 		break;
 	case DESK_DESTROY:
-		if ((w = client_win(c, m.h.win)))
+		if ((w = client_win(c, m.h.win))) {
+			clip_quiet = 1;
 			destroy_client_window(w);
+			clip_quiet = 0;
+		}
 		break;
 	case DESK_PALETTE:
 		if (n >= (ssize_t)(sizeof m.pal - sizeof m.pal.rgb) && (w = client_win(c, m.h.win)) &&
@@ -571,8 +660,28 @@ static void client_message(int slot)
 			wm_set_palette(w, m.pal.first, m.pal.count, m.pal.rgb);
 		break;
 	case DESK_SELECT:
-		if (!c->mac && (w = client_win(c, m.h.win)))
+		if (!c->mac && (w = client_win(c, m.h.win))) {
+			clip_quiet = 1;	/* not the user's choice: no clipboard */
 			wm_select(w);
+			clip_quiet = 0;
+		}
+		break;
+	case DESK_CLIP_SET:
+		clip_message_in(c, &m, n);
+		break;
+	case DESK_CLIP_GET:
+		if (!clip_may_read(&c->clip)) {
+			LOG("refused to show the clipboard to %s (pid %d): a Mac reads it only when "
+			    "its window comes to the front", c->name, c->pid);
+			send_error(c, EPERM, "a Mac may not read the clipboard");
+		} else {
+			size_t len;
+			const struct desk_clip *cm = clip_message(&len);
+			send_msg(c, (void *)cm, len, -1);
+		}
+		break;
+	case DESK_CLIP_WANT:
+		c->clip.want = 1;
 		break;
 	}
 }
@@ -907,10 +1016,52 @@ static void power(int cmd)
 	execl("/bin/sh", "sh", "-c", cmd == CMD_SHUTDOWN ? "poweroff" : "reboot", (char *)NULL);
 }
 
+/* Edit > Show Clipboard: the clipboard's text in a note window, as the
+ * Finder's Show Clipboard does; redrawn when the clipboard changes. The
+ * desktop's font is ASCII: other MacRoman characters show as '?'. */
+static const char *clip_window_text(void)
+{
+	static char text[1200];
+	size_t n = 0, len = 0, pl = 0;
+	const uint8_t *t = clip_flavor(DESK_CLIP_TEXT, &len);
+	const char *more = clip_flavor(DESK_CLIP_PICT, &pl) ? " and a picture" : "";
+	if (!clip_generation() || !clip_message(&pl)->count)
+		snprintf(text, sizeof text, "The clipboard is empty.");
+	else if (!t)
+		snprintf(text, sizeof text, "The clipboard holds a picture (%u bytes).",
+			 (unsigned)clip_bytes());
+	else {
+		n = snprintf(text, sizeof text, "Text, %u characters%s:\n\n", (unsigned)len, more);
+		for (size_t i = 0; i < len && n < sizeof text - 4; i++) {
+			uint8_t ch = t[i];
+			text[n++] = ch == '\r' ? '\n' : ch == '\t' ? ' ' :
+				    (ch >= 32 && ch < 127) ? ch : (ch == 0xd2 || ch == 0xd3) ? '"' :
+				    (ch == 0xd4 || ch == 0xd5) ? '\'' : '?';
+		}
+		if (n >= sizeof text - 4)
+			strcpy(text + n, "...");
+		else
+			text[n] = 0;
+	}
+	return text;
+}
+
+static void clip_window_update(void)
+{
+	if (clip_win)
+		wm_note_set_text(clip_win, clip_window_text());
+}
+
 void plat_command(int cmd)
 {
 	VLOG("menu command %d", cmd);
 	switch (cmd) {
+	case CMD_SHOWCLIP:
+		if (clip_win)
+			wm_select(clip_win);
+		else
+			clip_win = wm_note("Clipboard", clip_window_text(), 300, 160, -1, -1);
+		break;
 	case CMD_ABOUT:
 		about_open();
 		break;
