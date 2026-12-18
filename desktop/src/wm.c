@@ -63,6 +63,7 @@ static const char *const arrow[] = {
 #define CURSOR_H 16
 
 static const char WINDOWS_MENU[] = "";
+static const char APPS_MENU[] = "Applications";
 static const uint8_t desk_pat[8] = { 0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00 };
 
 /* --------------------------------------------------------------- menus */
@@ -106,10 +107,14 @@ static Menu menus[] = {
 		    { "Show Clipboard", CMD_SHOWCLIP, 1 } }, 8 },
 	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
 		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
+	{ APPS_MENU, { { "No Applications", 0, 0 } }, 1 },	/* filled when it opens (apps_menu_fill) */
 	{ WINDOWS_MENU, { { 0 } }, 0 },	/* filled when it opens (windows_menu_fill) */
 };
 #define NMENUS (int)(sizeof menus / sizeof menus[0])
 #define WINMENU (NMENUS - 1)
+#define APPSMENU (NMENUS - 2)
+/* the application list: app Macs (docs/app-macs.md), from plat_apps */
+static char appmenu_label[MAX_ITEMS][DESK_TITLE_LEN];
 /* the window list's items: a copy of each title, and the window's id */
 static char winmenu_label[MAX_ITEMS][DESK_TITLE_LEN];
 static int winmenu_id[MAX_ITEMS], winmenu_front = -1;
@@ -708,6 +713,33 @@ static void windows_menu_fill(void)
 	m->box = rect_make(wm_screen->w - bw - 2, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
 }
 
+/* The Applications menu: one item per app Mac profile, each starting that
+ * application in a Mac of its own (plat_app). Read when it opens. */
+static void apps_menu_fill(void)
+{
+	Menu *m = &menus[APPSMENU];
+	int n = plat_apps(appmenu_label, MAX_ITEMS);
+	if (n > MAX_ITEMS) n = MAX_ITEMS;
+	int bw = 0;
+	m->n = 0;
+	for (int k = 0; k < n; k++) {
+		appmenu_label[k][DESK_TITLE_LEN - 1] = 0;
+		m->items[m->n++] = (MenuItem){ appmenu_label[k], CMD_APP + k, 1 };
+	}
+	if (!m->n) {
+		snprintf(appmenu_label[0], DESK_TITLE_LEN, "No Applications");
+		m->items[m->n++] = (MenuItem){ appmenu_label[0], 0, 0 };
+	}
+	for (int k = 0; k < m->n; k++) {
+		int iw = gfx_text_width(m->items[k].label, 1);
+		if (iw > bw) bw = iw;
+	}
+	bw += 32;
+	int bx = m->trect.x0;
+	if (bx + bw + 2 > wm_screen->w) bx = wm_screen->w - bw - 2;
+	m->box = rect_make(bx, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
+}
+
 static void menu_open(int i)
 {
 	if (open_menu == i)
@@ -715,6 +747,8 @@ static void menu_open(int i)
 	menu_close();
 	if (i == WINMENU)
 		windows_menu_fill();
+	if (i == APPSMENU)
+		apps_menu_fill();
 	open_menu = i;
 	hilite_item = -1;
 	Menu *m = &menus[i];
@@ -999,6 +1033,8 @@ void wm_button(int button, int down, uint32_t now)
 		if (cmd == CMD_CLOSE) {
 			Win *f = wm_front();
 			if (f) send_simple(f, DESK_EV_CLOSE);
+		} else if (cmd >= CMD_APP && cmd < CMD_APP + MAX_ITEMS) {
+			plat_app(appmenu_label[cmd - CMD_APP]);
 		} else if (cmd >= CMD_WINDOW && cmd < CMD_WINDOW + MAX_ITEMS) {
 			Win *x = wm_find(winmenu_id[cmd - CMD_WINDOW]);	/* (it may have gone meanwhile) */
 			if (x) wm_select(x);

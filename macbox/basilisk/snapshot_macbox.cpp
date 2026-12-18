@@ -247,6 +247,14 @@ static std::string prefs_binding(void)
 			s += line;
 		}
 	}
+	// Where the screen is (VideoInit's order): it decides the mouse mode
+	// (absolute in a desktop window, relative elsewhere) and where the
+	// frame buffer comes from, so a snapshot only restores into the same
+	// kind of screen. The size and address are checked by SCRN.
+	const char *desk = getenv("MACBOX_DESKTOP"), *fb = PrefsFindString("fbdevicefile");
+	snprintf(line, sizeof line, "display=%s\n", desk && *desk ? "desktop window" : snapshot_headless() ? "headless" :
+	         fb && !strcmp(fb, "none") ? "none" : "frame buffer");
+	s += line;
 	return s;
 }
 

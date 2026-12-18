@@ -41,7 +41,8 @@ typedef struct Win {
 /* menu commands */
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
-       CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */ };
+       CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
+       CMD_APP = 200 /* + item: the Applications menu (plat_app) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
 extern int wm_nwins;
@@ -78,6 +79,10 @@ int wm_draw_text_block(Surface *s, int x, int y, int width, const char *text, ui
 /* provided by the platform */
 void plat_event(Win *w, struct desk_event *ev);
 void plat_command(int cmd);
+/* The Applications menu: fill NAMES with at most MAX application names
+ * (app Mac profiles), return how many; start one */
+int plat_apps(char names[][DESK_TITLE_LEN], int max);
+void plat_app(const char *name);
 void plat_present(Rect r);
 uint32_t plat_now_us(void);
 

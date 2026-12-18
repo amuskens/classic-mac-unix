@@ -230,6 +230,17 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   has its Application menu) lists every window, front to back, with a check
   mark at the front one. Choosing one brings it to the front. The list is
   built when the menu opens; a window that closes meanwhile is skipped.
+* **Applications menu.** After Special, one item per app Mac profile in
+  `/etc/macbox/apps` (docs/app-macs.md), read when the menu opens; "No
+  Applications" (disabled) when there are none. Only names that
+  `macbox-app` accepts are listed, of regular files (no links) that are
+  root's and that only root can write. Choosing one spawns `desk-app APP` as
+  the session's user, which runs `doas -n macbox-app APP --fg`: the
+  application starts in a Mac of its own, in a window titled with its name,
+  from a snapshot after the first launch. The window goes when the
+  application quits. If the launch fails, desk-app shows macbox-app's last
+  lines in a note window. The desktop itself gives nobody root for this;
+  the doas rule for macbox-app is the same as from a shell.
 * **Close box.** A click sends `EVENT CLOSE`; macbox (`video_desk.cpp`)
   then, at the next idle point of Mac OS (the SynchIdleTime EMUL_OP, at
   task level, the same safe point as snapshots), points the return PC at a
@@ -459,6 +470,7 @@ S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
 * Mac OS in a window (`desktop macbox`, or the menu), and each Mac of
   `macbox-run` in a window of its own, with a close box that shuts it down;
 * a window menu at the right end of the menu bar;
+* an Applications menu that starts app Macs in windows (`desk-app`);
 * `deskstat`: memory and CPU per desktop process and macbox;
 * a host test of the window manager (`make -C desktop test`): scripted input,
   screenshots, and a check that incremental painting equals a full repaint.
@@ -527,6 +539,15 @@ and there is no Apple logo.
   it: the desktop refuses); 70 KB `maccopy --desk` is refused (exit 65); a
   100 KB Mac copy empties the desktop's clipboard; Edit > Show Clipboard.
   10 of 10 pass.
+* `tools/appmacs/run-desktop-test.sh` (QEMU, `desktop macbox`, app Macs
+  from the Applications menu; docs/app-macs.md): the menu lists SimpleText;
+  desk-app runs as the user; first launch takes the window snapshot, later
+  launches are clones (window 0.28 s after the menu choice); Command-Q and
+  the close box end it and the window goes; a bomb in one of two app Macs
+  ends only that one; a headless snapshot in the window variant is refused
+  and taken again; desk-app's note for a refused launch. 27 of 27 pass.
+  `make -C desktop test` also opens the Applications menu and chooses an
+  item.
 
 The scripts drive the pointer with QEMU monitor `mouse_move` and
 `mouse_button` (relative moves; a large negative move first pins the
