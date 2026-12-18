@@ -40,7 +40,7 @@ static int recv_msg(int fd, void *buf, int len, int *passed_fd)
 /* Read messages until one of type want arrives; queue events meanwhile. */
 static int wait_reply(DeskConn *c, int want, void *buf, int len, int *passed_fd)
 {
-	char m[DESK_MAX_MSG];
+	char m[DESK_CLIP_MSG_MAX];
 	for (;;) {
 		int fd = -1;
 		int n = recv_msg(c->fd, m, sizeof m, &fd);
@@ -63,6 +63,14 @@ static int wait_reply(DeskConn *c, int want, void *buf, int len, int *passed_fd)
 		if (fd >= 0)
 			close(fd);
 	}
+}
+
+int desk_get_clip(DeskConn *c, void *buf, int size)
+{
+	struct desk_hdr get = { DESK_CLIP_GET, sizeof get, 0 };
+	if (send(c->fd, &get, sizeof get, MSG_NOSIGNAL) < 0)
+		return -1;
+	return wait_reply(c, DESK_CLIP, buf, size, NULL);
 }
 
 int desk_connect(DeskConn *c, const char *name)

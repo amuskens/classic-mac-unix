@@ -22,7 +22,7 @@ pids=$(macbox-pid) && {
 }
 # The native desktop (docs/desktop.md): its programs, then the server
 # (which puts the console back into text mode on SIGTERM)
-for p in deskbench deskclock desktext desk; do
+for p in deskbench deskclock deskterm desktext desk; do
     pids=$(pidof $p) || continue
     echo "shutdown: stopping $p"
     kill -TERM $pids 2>/dev/null

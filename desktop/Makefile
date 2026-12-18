@@ -10,10 +10,10 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = -m68030 -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = -m68030 -static
-SRCS     = main.c finder.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c wm.c gfx.c deskc.c clients.c clip.c route.c
-OBJS     = $(SRCS:%.c=$(OBJ)/%.o)
+SRCS     = main.c terminal.c finder.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c wm.c gfx.c deskc.c clients.c clip.c route.c
+OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
-CLIENTS  = deskfinder deskclock desktext deskbench
+CLIENTS  = deskterm deskfinder deskclock desktext deskbench
 
 all: $(OUT)/desk
 
@@ -22,6 +22,11 @@ $(OUT)/desk: $(OBJS)
 	$(CC) $(LDFLAGS) -o $(OBJ)/desk.debug $(OBJS)
 	m68k-linux-gnu-strip -o $@ $(OBJ)/desk.debug
 	for c in $(CLIENTS); do ln -sf desk $(OUT)/$$c; done
+
+$(OBJ)/terminal.o: ../tools/terminal/vt.h
+$(OBJ)/vt.o: ../tools/terminal/vt.c ../tools/terminal/vt.h
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(OBJ)/tcpip.o: ../macbox/bluescsi_wifi.h
 $(OBJ)/%.o: src/%.c $(HDRS)

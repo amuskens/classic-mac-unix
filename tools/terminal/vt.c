@@ -167,6 +167,10 @@ static void scroll_up(VT *vt, int top, int bot, int n)
     int h = bot - top + 1;
     if (n <= 0) return;
     if (n > h) n = h;
+    if (vt->history && !vt->alt_active && !top && bot == vt->rows - 1) {
+        int i;
+        for (i = 0; i < n; i++) vt->history(vt->ctx, &VT_CELL(vt, 0, i), vt->cols);
+    }
     if (n < h)
         memmove(&VT_CELL(vt, 0, top), &VT_CELL(vt, 0, top + n), (long)(h - n) * vt->cols * sizeof(VTCell));
     blank(vt, &VT_CELL(vt, 0, bot - n + 1), (long)n * vt->cols);

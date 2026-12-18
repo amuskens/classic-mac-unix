@@ -604,11 +604,15 @@ static void new_window(Client *c, struct desk_new_window *m)
 		return;
 	}
 	int bytes = format == DESK_WF_RGB32 ? 4 : format ? 2 : 1;
-	int stride = (w * bytes + 3) & ~3;
+	/* A zoomable client keeps a fixed stride and a sparse sealed mapping.
+	 * Only pages drawn into by the client need physical memory. */
+	int zoom = m->flags == DESK_WF_ZOOM || m->flags == (DESK_WF_ZOOM | DESK_WF_FINDER) ||
+	           m->flags == (DESK_WF_ZOOM | DESK_WF_TERMINAL);
+	int stride = ((zoom ? screen.w : w) * bytes + 3) & ~3;
 	/* a few spare rows: a Mac's ROM writes just past the last row while it
 	 * sets up the screen (Basilisk also allocates its frame buffers with
 	 * two extra rows) */
-	size_t size = ((size_t)stride * (h + 8) + 4095) & ~4095UL;
+	size_t size = ((size_t)stride * ((zoom ? screen.h : h) + 8) + 4095) & ~4095UL;
 	int fd = memfd_create("desk-window", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (fd < 0 || ftruncate(fd, size) < 0 ||
 	    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
@@ -624,7 +628,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	}
 	m->title[DESK_TITLE_LEN - 1] = 0;
 	int flags = m->flags & (DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE);
-	if (desktop || m->flags == DESK_WF_FINDER) flags = m->flags;
+	if (desktop || zoom || m->flags == DESK_WF_FINDER) flags = m->flags;
 	/* a raw window is a Mac's (also with the sandbox off, when no cgroup
 	 * says so): the clipboard's Mac rules apply to its client */
 	if (app)
@@ -1301,10 +1305,7 @@ void plat_command(int cmd)
 		about_open();
 		break;
 	case CMD_TERMINAL:
-		wm_note("Terminal",
-			"The Linux Terminal is not part of this prototype yet. It will be a desktop "
-			"client with a VT100 emulator on a pseudo-terminal. Until then use the serial "
-			"console, or the Linux Terminal inside Mac OS.", 320, 96, -1, -1);
+		spawn("deskterm");
 		break;
 	case CMD_CLOCK:
 		spawn("deskclock");

@@ -488,7 +488,7 @@ processes. Shut Down and Restart in the desktop's menu run as root today
 |---|---|
 | (nothing) | Linux console and serial shell, as before |
 | `macbox` | the Mac full screen (console login, `macbox-start`), as before |
-| `desktop` | the desktop (S49desktop) with the clock and Linux Finder; Mac OS from the menu (`desk-macos`) |
+| `desktop` | the desktop (S49desktop) with a menu-bar clock and Linux Finder; Mac OS from the menu (`desk-macos`) |
 | `desktop macbox` | Linux Finder with the console Mac running in the background |
 | `desktop macbox showmac` | show the console Mac window from startup |
 
@@ -586,11 +586,33 @@ folder icons, and BNDL/FREF associations. The reader skips compressed
 resources and uses a smaller, monochrome or generic icon when necessary.
 It copies the complete fork regardless of the formats it can display.
 
+## Native windows and Terminal
+
+The right side of the menu bar shows Linux local time in 24-hour format.
+Choose Clock from the cube menu to open the analog clock. Double-click a
+desktop title bar to roll up the window and double-click again to restore
+it. Finder folders, Terminal and text viewers have a zoom box at the
+right. Click again to return to the saved bounds. Integrated Mac apps
+draw their own window controls. Window Overview lists open windows,
+excluding integrated applications with no visible windows.
+
+Choose Terminal from the cube menu for a new shell as the session user
+in their Linux home directory. Each window has its own controlling PTY.
+The native client (`deskterm`) shares the VT100 core with the [Mac-side
+Terminal](linux-terminal.md). It supports ANSI colors, interactive
+programs, cursor keys and Control shortcuts. Zoom sends a terminal
+size change. Shift-Page Up and Shift-Page Down navigate 256 lines of
+primary-screen history. Drag to select and use Edit > Copy or Command-C.
+Edit > Paste or Command-V inserts text, replacing control characters
+including newlines with spaces. Press Return to submit it. Command-A
+selects the visible grid. Command-period sends an interrupt. Closing the
+window hangs up the PTY. Exiting the shell closes the window.
+
 ## 10. What the prototype does
 
 * menu bar with an original emblem menu (About This Computer, Terminal, Clock,
   Read Me, Mac OS), File (Close Window), Edit (Show Clipboard; Cut, Copy,
-  Paste disabled),
+  Paste disabled except for Terminal copy and paste),
   Special (Clean Up Windows, Restart, Shut Down); pull-down menus with
   highlight tracking and a blink on choice;
 * desktop pattern, overlapping windows with striped title bars, a close box,
@@ -615,15 +637,13 @@ and there is no Apple logo.
 
 ## 11. Not done yet
 
-* **Terminal**: the menu item opens a placeholder note. The plan is a desktop
-  client with the VT100 emulator from `tools/terminal/vt.c` on a pty.
 * **Keyboard shortcuts**: no Command-key equivalents in the desktop's own
   menus; the keyboard map for text clients is US only (Macs get raw codes and
   use their own keyboard layout).
 * **Clipboard**: the session clipboard works between Macs and Linux
-  programs (section 5); no desktop client uses Cut/Copy/Paste yet, and
+  programs (section 5); Terminal supports text copy and paste, and
   `PICT` is carried but not shown or converted on the Linux side.
-* **Window resizing** (no grow box), zoom box, collapse; scroll bars.
+* Free resizing with a grow box and general-purpose scroll bars.
 * **Per-user sessions**: the programs run as the session's user, but desk
   itself still runs as root; no fd hand-off yet (section 8).
 * **Mac palette in the hardware CLUT** while the Mac is in front (section 5).
@@ -636,7 +656,7 @@ and there is no Apple logo.
 
 ## 12. Roadmap
 
-1. Terminal client (VT100 from `tools/terminal`), keyboard shortcuts,
+1. More keyboard shortcuts and
    keyboard layouts.
 2. Sessions: login window, per-user `desk`, fd hand-off, privilege drop;
    `desk-macos` runs macbox as the user in its sandbox.
@@ -733,13 +753,13 @@ color, the Displays panel and separate snapshot caches. Run
 `python3 tools/desktop/finder-hfs-test.py` for the indexed HFS workflow.
 Both tests require the local System 7 image with Photoshop 3.
 
-## Dock, Spaces and Mission Control
+## Dock, Spaces and Window Overview
 
 The Dock appears with Linux Finder. Move to the bottom edge or press F12
 to reveal it over an application. The first two buttons select Finder and
-Mission Control. Finder supplies up to 12 launchers from Mac > Applications.
+Window Overview. Finder supplies up to 12 launchers from Mac > Applications.
 Running windows appear as space permits. A dot marks an open window.
-Use F9 for Mission Control and Escape to return. Click a preview to focus
+Use F9 for Window Overview and Escape to return. Click a preview to focus
 it or a numbered Space to switch desktops. Ctrl+1 through Ctrl+4 select a
 Space. Add Shift to take the front window along. A Mac application and its
 palettes move together.

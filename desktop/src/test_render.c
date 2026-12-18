@@ -74,7 +74,7 @@ static int menu_title_shows(const char *name)
 	int tw = gfx_text_width(name, 1);
 	int x0 = scr.w - 6 - (13 + 12) - tw - 6, n = 0, left = scr.w;
 	for (int y = 4; y < 16; y++)
-		for (int x = x0 - 40; x < scr.w - 6; x++)
+		for (int x = x0 - 3; x < scr.w - 6; x++)
 			if (scr.pix[y * scr.stride + x] == C_BLACK) {
 				n++;
 				if (x < left) left = x;
@@ -472,8 +472,55 @@ int main(int argc, char **argv)
 	wm_key(67, 1, 0, 0, ++t);
 	wm_key(1, 1, 0, 0, ++t);
 	wm_key(2, 1, 0, DESK_MOD_CTRL | DESK_MOD_SHIFT, ++t);
-	CHECK(mac->space == 0 && wm_front() == mac, "return after Mission Control");
+	CHECK(mac->space == 0 && wm_front() == mac, "return after Window Overview");
 	wm_destroy(desk);
+	free(deskbuf);
+
+	/* Zoomable clients keep the full buffer stride at either size. */
+	uint8_t *large = malloc(W * H);
+	memset(large, C_RED, W * H);
+	Win *z = wm_create(320, 200, 80, 90, "Terminal", DESK_WF_ZOOM, large, W, NULL, WK_CLIENT);
+	move_to(200, 80, &t);
+	for (int k = 0; k < 4; k++) {
+		wm_button(0, 1, t += 50);
+		wm_button(0, 0, t += 50);
+		if (k == 1)
+			CHECK(z->shaded && pix[150*W+150] != C_RED, "shade hides content");
+	}
+	CHECK(!z->shaded && pix[150*W+150] == C_RED, "double-click restores content");
+	for (int k = 0; k < 2; k++) {
+		move_to(z->content.x1 - 12, z->content.y0 - 10, &t);
+		wm_button(0, 1, t += 50);
+		wm_button(0, 0, t += 50);
+		CHECK(z->zoomed == !k && z->bw == (k ? 320 : W-8), "zoom toggles");
+		check_consistent("zoom");
+	}
+	CHECK(z->content.x0 == 80 && z->content.y0 == 90 && z->bh == 200, "restore original bounds");
+	wm_destroy(z);
+	free(large);
+
+	/* A guest with no document windows still owns a menu. It should
+	 * produce exactly the same overview as a closed guest. */
+	deskbuf = calloc(W, H);
+	desk = wm_create(W, H-20, 0, 20, "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER,
+	                 deskbuf, W, NULL, WK_CLIENT);
+	guest = malloc(W * H);
+	memset(guest, C_RED, W * H);
+	app = wm_create(W, H, 0, 0, "Empty", DESK_WF_APP | DESK_WF_RAW | DESK_WF_POLL,
+	                guest, W, NULL, WK_CLIENT);
+	shape = (struct desk_shape){.count = 1, .rects = {{20, 30, 200, 200}}};
+	wm_shape(app, &shape);
+	wm_key(67, 1, 0, 0, ++t);
+	shape.count = 0;
+	wm_shape(app, &shape);
+	uint8_t *empty_overview = malloc(W * H);
+	memcpy(empty_overview, pix, W * H);
+	wm_destroy(app);
+	CHECK(!memcmp(empty_overview + W*20, pix + W*20, W*(H-20)), "no stale card for a windowless Mac");
+	wm_key(1, 1, 0, 0, ++t);
+	wm_destroy(desk);
+	free(empty_overview);
+	free(guest);
 	free(deskbuf);
 
 	/* poll cost on this host, for the record */

@@ -83,6 +83,8 @@ struct VT {
     unsigned long ucs;          /* UTF-8 decoder */
     int ulen;
 
+    /* Optional history sink for rows leaving the primary screen. */
+    void (*history)(void *ctx, const VTCell *row, int cols);
     VTReplyProc reply;
     VTBellProc bell;
     void *ctx;

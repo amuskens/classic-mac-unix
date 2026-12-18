@@ -502,7 +502,7 @@ static int open_folder(const char *path, int background)
 				     "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER | DESK_WF_NOCLOSE);
 	else
 		v->win = desk_window(&conn, width, height, 32 + 32 * (n - 1), 72 + 36 * (n - 1), title,
-				     DESK_WF_FINDER);
+				     DESK_WF_FINDER | DESK_WF_ZOOM);
 	if (!v->win) {
 		errno = ENOMEM;
 		return -1;
@@ -1153,6 +1153,10 @@ int desk_finder_main(void)
 		if (!v)
 			continue;
 		switch (e.kind) {
+		case DESK_EV_RESIZE:
+			surface_init(&v->win->s, v->win->s.pix, e.x, e.y, v->win->s.stride);
+			v->scroll = 0;
+			break;
 		case DESK_EV_DOCK:
 			if (e.code < npins) {
 				View menu = {.mode = F_NAME};

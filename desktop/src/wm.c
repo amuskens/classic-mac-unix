@@ -9,6 +9,7 @@
  * follows the pointer and the window moves when the button is released.
  */
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include "wm.h"
@@ -198,8 +199,8 @@ static Menu menus[] = {
 		  { "Terminal", CMD_TERMINAL, 1 }, { "Clock", CMD_CLOCK, 1 },
 		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 } }, 6 },
 	{ "File", { { "Close Window", CMD_CLOSE, 1 } }, 1 },
-	{ "Edit", { { "Undo", 0, 0 }, { "-", 0, 0 }, { "Cut", 0, 0 }, { "Copy", 0, 0 },
-		    { "Paste", 0, 0 }, { "Clear", 0, 0 }, { "-", 0, 0 },
+	{ "Edit", { { "Undo", 0, 0 }, { "-", 0, 0 }, { "Cut", 0, 0 }, { "Copy", F_COPY, 0 },
+		    { "Paste", F_PASTE, 0 }, { "Clear", 0, 0 }, { "-", 0, 0 },
 		    { "Show Clipboard", CMD_SHOWCLIP, 1 } }, 8 },
 	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
 		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
@@ -223,11 +224,14 @@ static int open_menu = -1, hilite_item = -1;
  * the name of the front window (System 7 shows the front application's
  * icon there). The name is cut to what fits right of the other menus. */
 static char appmenu_name[DESK_TITLE_LEN];
+static char clock_text[6];
+static uint32_t clock_next;
+#define CLOCK_WIDTH 48
 static int menus_x1;			/* right end of the left-hand menu titles */
 static Rect appmenu_trect(void)
 {
 	int tw = appmenu_name[0] ? gfx_text_width(appmenu_name, 1) + 6 : 0;
-	int room = wm_screen->w - 6 - (WINICON_W + 12) - (menus_x1 + 16);
+	int room = wm_screen->w - 6 - (WINICON_W + 12) - (menus_x1 + 16 + CLOCK_WIDTH);
 	if (tw > room) tw = room > 0 ? room : 0;
 	return (Rect){ wm_screen->w - WINICON_W - 18 - tw, 0, wm_screen->w - 6, MENUBAR_H - 1 };
 }
@@ -259,7 +263,7 @@ static Rect screen_rect(void) { return rect_make(0, 0, wm_screen->w, wm_screen->
 static Rect win_frame(Win *w)
 {
 	if (w->flags & DESK_WF_APP) return w->content;
-	return (Rect){ w->content.x0 - 1, w->content.y0 - TITLE_H, w->content.x1 + 1, w->content.y1 + 1 };
+	return (Rect){ w->content.x0 - 1, w->content.y0 - TITLE_H, w->content.x1 + 1, (w->shaded ? w->content.y0 : w->content.y1) + 1 };
 }
 
 static Rect win_bounds(Win *w)	/* frame plus shadow */
@@ -273,6 +277,12 @@ static Rect win_bounds(Win *w)	/* frame plus shadow */
 static int closable(Win *w)
 {
 	return (w->flags & WM_BOOT_MAC) || !(w->flags & DESK_WF_NOCLOSE);
+}
+
+static Rect zoom_box(Win *w)
+{
+	Rect f = win_frame(w);
+	return rect_make(f.x1 - 19, f.y0 + 4, 11, 11);
 }
 
 static Rect close_box(Win *w)
@@ -409,7 +419,7 @@ static void layout_menus(void)
 static int app_bar_end(Win *w)
 {
 	if (!w || !(w->flags & DESK_WF_APP) || w->bh < MENUBAR_H) return 0;
-	int end = menus[WINMENU].trect.x0 - 106;
+	int end = menus[WINMENU].trect.x0 - 106 - CLOCK_WIDTH;
 	return end < w->bw ? end : w->bw;
 }
 
@@ -529,11 +539,14 @@ static void draw_menubar(Rect clip)
 			if (wm_wins[i]->phase != WM_STARTING) continue;
 			char label[DESK_TITLE_LEN + 16];
 			snprintf(label, sizeof label, "Opening %s...", wm_wins[i]->title);
-			int x = menus[WINMENU].trect.x0 - gfx_text_width(label, 0) - 16;
+			int x = menus[WINMENU].trect.x0 - CLOCK_WIDTH - gfx_text_width(label, 0) - 16;
 			if (x > menus_x1 + 8) gfx_text(s, x, 14, label, C_GRAY5, 0);
 			break;
 		}
 	}
+	int cx = menus[WINMENU].trect.x0 - CLOCK_WIDTH;
+	if (cx >= menus[APPSMENU].trect.x1)
+		gfx_text(s, cx + 5, 14, clock_text, C_BLACK, 1);
 	/* rounded top corners of the screen */
 	static const int cr[4] = { 4, 2, 1, 1 };
 	for (int y = 0; y < 4; y++) {
@@ -636,6 +649,13 @@ static void draw_window(Win *w, Rect clip)
 			for (int i = 0; i < 6; i++)
 				gfx_hline(s, tb.x0 + 1, tb.x1 - 1, f.y0 + 4 + 2 * i, C_TITLE_LINE);
 			gfx_fill(s, (Rect){ tx - 7, tb.y0, tx + tw + 6, tb.y1 }, C_TITLE_BG);
+			if (w->flags & DESK_WF_ZOOM) {
+				Rect z = zoom_box(w);
+				gfx_fill(s, rect_inset(z, -2), C_TITLE_BG);
+				gfx_fill(s, z, C_WHITE);
+				gfx_frame(s, z, C_BLACK);
+				gfx_frame(s, rect_make(z.x0, z.y0, w->zoomed ? 8 : 6, w->zoomed ? 8 : 6), C_BLACK);
+			}
 			if (closable(w)) {
 				Rect cb = close_box(w);
 				gfx_fill(s, rect_inset(cb, -2), C_TITLE_BG);
@@ -649,9 +669,12 @@ static void draw_window(Win *w, Rect clip)
 				}
 			}
 		}
+		gfx_set_clip(s, rect_isect(clip, (Rect){f.x0 + 22, f.y0, f.x1 - 22, f.y0 + TITLE_H}));
 		gfx_text(s, tx, f.y0 + 14, w->title, active ? C_BLACK : C_GRAY4, 1);
 	}
+	gfx_set_clip(s, clip);
 	gfx_frame(s, f, C_BLACK);
+	if (w->shaded) return;
 	Rect cr = rect_isect(clip, w->content);
 	if (!rect_empty(cr) && w->buf) {
 		app_pixels(w, cr);
@@ -882,7 +905,7 @@ static void release_input(Win *w)
 static void update_cursor_visibility(void)
 {
 	Win *f = wm_front();
-	int hide = f && !workspace_overlay(wm_ptr_x, wm_ptr_y) && !launch_contains(wm_ptr_x, wm_ptr_y) &&
+	int hide = f && !f->shaded && !workspace_overlay(wm_ptr_x, wm_ptr_y) && !launch_contains(wm_ptr_x, wm_ptr_y) &&
 		   (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
 		   ((f->flags & DESK_WF_APP) ? app_contains(f, wm_ptr_x, wm_ptr_y)
 					     : rect_contains(f->content, wm_ptr_x, wm_ptr_y));
@@ -1107,7 +1130,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 			} else wm_select(w);
 		}
 	}
-	paint(dirty);
+	paint(overview ? screen_rect() : dirty);
 	update_cursor_visibility();
 }
 
@@ -1266,7 +1289,7 @@ static void appmenu_update(void)
 {
 	Win *f = wm_front();
 	static int finder;
-	if (desktop_window() && wm_screen) {
+	if ((overview || desktop_window()) && wm_screen) {
 		hover = -1;
 		paint(overview ? screen_rect() : dock_area());
 	}
@@ -1386,6 +1409,10 @@ static void menu_open(int i)
 	open_menu = i;
 	hilite_item = -1;
 	Menu *m = &menus[i];
+	if (i == 2 && m->n >= 5 && m->items[0].cmd == 0) {
+		int terminal = wm_front() && (wm_front()->flags & DESK_WF_TERMINAL);
+		m->items[3].enabled = m->items[4].enabled = terminal;
+	}
 	/* the File menu's item depends on the front window */
 	if (m->items[0].cmd == CMD_CLOSE)
 		m->items[0].enabled = wm_front() && closable(wm_front());
@@ -1403,7 +1430,7 @@ static void show_panels(Rect parent)
 	panels.n = 0;
 	panels.items[panels.n++] = (MenuItem){"Linux TCP/IP", CMD_TCPIP, 1};
 	panels.items[panels.n++] = (MenuItem){"Displays", CMD_DISPLAY, 1};
-	if (n_panel) panels.items[panels.n++] = (MenuItem){"-", 0, 0};
+	if (n_panel) panels.items[panels.n++] = (MenuItem){"Mac OS console only", 0, 0};
 	for (int k = 0; k < n_panel && panels.n < max && panels.n < MAX_ITEMS; k++) {
 		const char *name = panel_items[k].name;
 		const char *label = tcp_name(name) ? "MacTCP (Mac OS)" : name;
@@ -1465,7 +1492,7 @@ static Rect drag_rect_at(int x, int y)	/* x, y: pointer */
 	Win *w = track_win;
 	int cx = x - drag_dx, cy = y - drag_dy;
 	clamp_origin(w, &cx, &cy);
-	return (Rect){ cx - 1, cy - TITLE_H, cx + w->bw + 1, cy + w->bh + 1 };
+	return (Rect){ cx - 1, cy - TITLE_H, cx + w->bw + 1, cy + (w->shaded ? 0 : w->bh) + 1 };
 }
 
 /*
@@ -1622,7 +1649,7 @@ static void pointer_moved(uint32_t now)
 			hover = hit;
 			paint(dock_area());
 		}
-		if (!overview && hit < 0 && f && (f->flags & DESK_WF_RAW) &&
+		if (!overview && hit < 0 && f && !f->shaded && (f->flags & DESK_WF_RAW) &&
 		    rect_contains(f->content, wm_ptr_x, wm_ptr_y))
 			send_mouse(f, DESK_EV_MOUSE_MOVE, 0, now);
 		break;
@@ -1656,7 +1683,7 @@ static Win *window_at(int x, int y)
 		return NULL;
 	Win *desktop = NULL;
 	for (int i = 0; i < wm_nwins; i++)
-		if (!here(wm_wins[i]))
+		if (wm_wins[i]->phase || !here(wm_wins[i]))
 			continue;
 		else if (wm_wins[i]->flags & DESK_WF_DESKTOP)
 			desktop = wm_wins[i];
@@ -1722,6 +1749,7 @@ static int workspace_click(void)
 		overview = 0;
 		for (int j = 0; j < n; j++)
 			if (rect_contains(card(j, n), x, y)) {
+				list[j]->shaded = 0;
 				wm_select(list[j]);
 				break;
 			}
@@ -1735,8 +1763,10 @@ static int workspace_click(void)
 		reveal = 0;
 		if (hit == 1)
 			overview = 1;
-		else if (a.win)
+		else if (a.win) {
+			a.win->shaded = 0;
 			wm_select(a.win);
+		}
 		else if (a.pin >= 0) {
 			struct desk_event e = {.kind = DESK_EV_DOCK, .code = a.pin};
 			plat_event(desktop_window(), &e);
@@ -1746,6 +1776,24 @@ static int workspace_click(void)
 	update_cursor_visibility();
 	wm_redraw_all();
 	return 1;
+}
+
+static void zoom_window(Win *w)
+{
+	w->shaded = 0;
+	if (w->zoomed)
+		w->content = w->normal;
+	else {
+		w->normal = w->content;
+		int bottom = (w->flags & DESK_WF_FINDER) ? 50 : 2;
+		w->content = (Rect){4, MENUBAR_H + TITLE_H, wm_screen->w - 4, wm_screen->h - bottom};
+	}
+	w->zoomed = !w->zoomed;
+	w->bw = w->content.x1 - w->content.x0;
+	w->bh = w->content.y1 - w->content.y0;
+	struct desk_event ev = {.kind = DESK_EV_RESIZE, .x = w->bw, .y = w->bh};
+	plat_event(w, &ev);
+	wm_redraw_all();
 }
 
 void wm_button(int button, int down, uint32_t now)
@@ -1764,6 +1812,14 @@ void wm_button(int button, int down, uint32_t now)
 		if (!w)
 			return;
 		int in_title = wm_ptr_y < w->content.y0;
+		static int title_id, title_x, title_y;
+		static uint32_t title_time;
+		int twice = in_title && title_id == w->id && now - title_time <= 450 &&
+			    abs(wm_ptr_x - title_x) <= 4 && abs(wm_ptr_y - title_y) <= 4;
+		title_id = in_title ? w->id : 0;
+		title_x = wm_ptr_x;
+		title_y = wm_ptr_y;
+		title_time = now;
 		if (w != wm_front()) {
 			/* the first click only brings the window forward (and may drag it) */
 			wm_select(w);
@@ -1772,11 +1828,19 @@ void wm_button(int button, int down, uint32_t now)
 			if (in_title || !(w->flags & DESK_WF_FINDER)) return;
 		}
 		if (in_title) {
-			if (closable(w) && rect_contains(rect_inset(close_box(w), -2), wm_ptr_x, wm_ptr_y)) {
+			if ((w->flags & DESK_WF_ZOOM) && rect_contains(rect_inset(zoom_box(w), -2), wm_ptr_x, wm_ptr_y)) {
+				title_id = 0;
+				zoom_window(w);
+			} else if (closable(w) && rect_contains(rect_inset(close_box(w), -2), wm_ptr_x, wm_ptr_y)) {
 				tracking = TR_CLOSE;
 				track_win = w;
 				close_pressed = 1;
 				paint(close_box(w));
+			} else if (twice) {
+				title_id = 0;
+				release_input(w);
+				w->shaded = !w->shaded;
+				wm_redraw_all();
 			} else
 				start_drag(w);
 		} else if (rect_contains(w->content, wm_ptr_x, wm_ptr_y)) {
@@ -1816,7 +1880,7 @@ void wm_button(int button, int down, uint32_t now)
 		if (cmd >= F_NEW && cmd <= F_LABEL7) {
 			Win *f = wm_front();
 			struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
-			if (f && (f->flags & DESK_WF_FINDER)) plat_event(f, &ev);
+			if (f && (f->flags & (DESK_WF_FINDER | DESK_WF_TERMINAL))) plat_event(f, &ev);
 		} else if (cmd == CMD_CLOSE) {
 			Win *f = wm_front();
 			if (f) close_window(f);
@@ -1898,6 +1962,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 		if (value != 0 || !(w->keys[code / 8] & (1 << (code % 8))))
 			return;
 	}
+	if (w->shaded) return;
 	if (value == 1)
 		w->keys[code / 8] |= 1 << (code % 8);
 	else if (value == 0) {
@@ -2115,10 +2180,12 @@ static int poll_interval(Win *w, uint32_t now)
 
 int wm_timeout(uint32_t now)
 {
-	int t = starting() ? frame_delay(now) : -1;
+	int t = (int)(clock_next - now);
+	if (!clock_next || t < 0) t = 0;
+	if (starting() && frame_delay(now) < t) t = frame_delay(now);
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (overview || !here(w) || w->phase || !(w->flags & DESK_WF_POLL))
+		if (overview || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL))
 			continue;
 		int d = (int)(w->next_poll - now);
 		if (d < 0) d = 0;
@@ -2129,6 +2196,19 @@ int wm_timeout(uint32_t now)
 
 void wm_tick(uint32_t now)
 {
+	if (!clock_next || (int)(now - clock_next) >= 0) {
+		time_t stamp = time(NULL);
+		struct tm tm;
+		clock_next = now + 1000;
+		if (localtime_r(&stamp, &tm)) {
+			char label[6];
+			strftime(label, sizeof label, "%H:%M", &tm);
+			if (strcmp(label, clock_text)) {
+				memcpy(clock_text, label, sizeof label);
+				paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
+			}
+		}
+	}
 	Win *launch = starting();
 	if (launch && !frame_delay(now)) {
 		next_frame = now + 100;
@@ -2138,7 +2218,7 @@ void wm_tick(uint32_t now)
 	}
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (overview || !here(w) || w->phase || !(w->flags & DESK_WF_POLL) ||
+		if (overview || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL) ||
 		    (int)(w->next_poll - now) > 0)
 			continue;
 		/* not while the drag outline is on the screen: polling compares

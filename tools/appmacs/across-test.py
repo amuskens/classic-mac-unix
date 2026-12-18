@@ -75,7 +75,8 @@ def app_menu(item=None, shot=None):
 
 def bar_left(img):
     """left end of the Application menu's title (icon + name) in the bar"""
-    return leftmost_dark(img, SW - 120, SW - 6, 4, 16)
+    # The switcher icon begins one pixel above the adjacent digital clock.
+    return leftmost_dark(img, SW - 120, SW - 6, 4, 5)
 
 
 rc = 1

@@ -290,7 +290,7 @@ try:
     order = window_menu("third", "03-window-menu-third")
     ft = front_title()
     note(f"window menu listed {order}; front now {ft!r}")
-    ok1 = ft == "third" and order[:1] == ["second"] and {"Mac OS", "third", "Home", "Finder", "Clock"} <= set(order)
+    ok1 = ft == "third" and order[:1] == ["second"] and {"Mac OS", "third", "Home", "Finder"} <= set(order)
     order = window_menu("second", "04-window-menu-second")
     ft = front_title()
     note(f"window menu listed {order}; front now {ft!r}")

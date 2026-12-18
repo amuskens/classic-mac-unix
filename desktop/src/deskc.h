@@ -20,6 +20,7 @@ typedef struct {
 	size_t size;
 } DeskWin;
 
+int desk_get_clip(DeskConn *c, void *buf, int size);
 int desk_connect(DeskConn *c, const char *name);	/* 0 or -1 */
 DeskWin *desk_window(DeskConn *c, int w, int h, int x, int y, const char *title, int flags);
 void desk_damage(DeskWin *w, Rect r);

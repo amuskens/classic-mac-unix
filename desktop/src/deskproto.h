@@ -55,6 +55,8 @@ enum {
 };
 
 /* window flags */
+#define DESK_WF_TERMINAL 0x1000 /* supports text clipboard menu commands */
+#define DESK_WF_ZOOM 0x800 /* indexed client accepts DESK_EV_RESIZE */
 #define DESK_WF_POLL	0x01	/* server polls the buffer for changes (no damage messages) */
 #define DESK_WF_RAW	0x02	/* raw input: evdev key codes, absolute pointer while active; no desktop cursor over it */
 #define DESK_WF_NOCLOSE	0x04	/* no close box */
@@ -78,6 +80,7 @@ enum {
 	DESK_EV_CLOSE, /* close window */
 	DESK_EV_DOCK, /* code is the Finder pin index */
 	DESK_EV_MENU, /* code from finder.h */
+	DESK_EV_RESIZE, /* new content width and height in x and y */
 };
 
 /* modifier bits in desk_event.mods */

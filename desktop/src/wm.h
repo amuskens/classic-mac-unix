@@ -29,7 +29,8 @@ typedef struct Win {
 	uint8_t *buf;			/* content pixels (shared memfd for clients) */
 	int stride, bw, bh;
 	size_t buf_size;
-	int space;
+	int space, shaded, zoomed;
+	Rect normal;
 	int phase;                    /* WM_VISIBLE, WM_STARTING, WM_CLOSING or WM_HIDDEN */
 	int nrects;
 	Rect rects[DESK_RECTS];       /* mapped QuickDraw window bounds */

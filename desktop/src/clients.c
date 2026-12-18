@@ -118,7 +118,7 @@ int desk_text_main(int argc, char **argv)
 	if (desk_connect(&c, title) < 0)
 		return 1;
 	palette_init();
-	DeskWin *w = desk_window(&c, W, H, -1, -1, title, 0);
+	DeskWin *w = desk_window(&c, W, H, -1, -1, title, DESK_WF_ZOOM);
 	if (!w)
 		return 1;
 	/* measure once (nothing is drawn with an empty clip), then draw the
@@ -138,6 +138,14 @@ int desk_text_main(int argc, char **argv)
 			e = desk_next_event(&c, &ev, -1);
 			if (e < 0 || (e > 0 && ev.kind == DESK_EV_CLOSE))
 				return 0;
+			if (ev.kind == DESK_EV_RESIZE) {
+				W = ev.x;
+				H = ev.y;
+				surface_init(s, s->pix, W, H, s->stride);
+				gfx_set_clip(s, rect_make(0, 0, 0, 0));
+				used = wm_draw_text_block(s, 10, 6, W - 20, text, C_BLACK) + 12;
+				break;
+			}
 		} while (!(ev.kind == DESK_EV_KEY && ev.value));
 		int step = 0;
 		if (ev.code == KEY_DOWN) step = FONT_HEIGHT;

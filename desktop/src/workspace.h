@@ -37,7 +37,7 @@ static int tiles(Tile *list)
 {
 	int n = 0, limit = (wm_screen->w - 20) / 42;
 	list[n++] = (Tile){desktop_window(), -1, "Finder"};
-	list[n++] = (Tile){NULL, -1, "Mission Control"};
+	list[n++] = (Tile){NULL, -1, "Window Overview"};
 	for (int j = 0; j < npins && n < limit; j++)
 		list[n++] = (Tile){NULL, j, pinned[j].name};
 	Win *order[MAX_WINDOWS];
@@ -173,7 +173,8 @@ static int overview_list(Win **out)
 	int n = 0;
 	for (int j = 0; j < wm_nwins; j++) {
 		Win *w = wm_wins[j];
-		if (!w->phase && !(w->flags & DESK_WF_DESKTOP))
+		if (!w->phase && !(w->flags & DESK_WF_DESKTOP) &&
+		    (!(w->flags & DESK_WF_APP) || w->nrects))
 			out[n++] = w;
 	}
 	return n;

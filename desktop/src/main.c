@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
+int desk_term_main(void);
 int desk_finder_main(void);
 int desk_server_main(int argc, char **argv);
 int desk_clock_main(int argc, char **argv);
@@ -25,6 +26,8 @@ int main(int argc, char **argv)
 		argc--;
 		argv++;
 	}
+	if (!strcmp(name, "deskterm") || !strcmp(name, "terminal"))
+		return desk_term_main();
 	if (!strcmp(name, "deskfinder") || !strcmp(name, "finder"))
 		return desk_finder_main();
 	if (!strcmp(name, "deskclock") || !strcmp(name, "clock"))
