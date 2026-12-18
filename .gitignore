@@ -3,3 +3,5 @@ images/
 tools/snowdrive/target/
 __pycache__/
 desktop/obj/
+.env
+.claude/worktrees/
