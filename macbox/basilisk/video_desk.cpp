@@ -37,6 +37,7 @@ using std::vector;
 #include <time.h>
 
 #include "keymap_adb.h"
+#include "snapshot.h"
 #include "../../desktop/src/deskproto.h"
 
 // main_macbox.cpp's tick-thread watchdog, where it exists (weak: this file
@@ -54,6 +55,7 @@ static int desk_fd = -1;
 bool desk_window_mode;			// a desktop window is up (main_macbox.cpp)
 static uint8 *desk_buf;
 static size_t desk_size;
+static uint32 desk_w, desk_h, desk_stride;
 static uint32 desk_win;
 static pthread_t desk_thread;
 static volatile bool desk_cancel;
@@ -326,6 +328,26 @@ bool DeskVideoInit(bool classic)
 	if (w < 320) w = 320;
 	if (h < 200) h = 200;
 
+	// A clone of a snapshot taken in a desktop window (docs/snapshots.md):
+	// the window must be the snapshot's size, and its buffer goes where the
+	// origin's was (Mac OS holds pointers to it). snapshot_early_init has
+	// reserved that address range.
+	uint32 fix_addr = 0, fix_len = 0, fix_x = 0, fix_y = 0, fix_bpp = 0, fix_bpr = 0;
+	bool fixed = snapshot_fb_fixed(fix_addr, fix_len, fix_x, fix_y, fix_bpp, fix_bpr);
+	if (fixed) {
+		if (fix_bpp != 8 || (fix_addr & 4095)) {
+			fprintf(stderr, "macbox: restore: the snapshot's screen (%u bpp at 0x%08x) is not a desktop window's\n", fix_bpp, fix_addr);
+			return false;
+		}
+		if ((int)fix_x > maxw || (int)fix_y > maxh) {
+			fprintf(stderr, "macbox: restore: the snapshot's %ux%u screen does not fit this desktop (at most %dx%d)\n",
+			        fix_x, fix_y, maxw, maxh);
+			return false;
+		}
+		w = fix_x;
+		h = fix_y;
+	}
+
 	struct desk_new_window nw;
 	memset(&nw, 0, sizeof nw);
 	nw.h.type = DESK_NEW_WINDOW;
@@ -345,12 +367,24 @@ bool DeskVideoInit(bool classic)
 	}
 	desk_win = win.h.win;
 	desk_size = win.size;
-	desk_buf = (uint8 *)mmap(NULL, desk_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (fixed && (win.w != fix_x || win.h_ != fix_y || win.stride != fix_bpr ||
+	              ((desk_size + 4095) & ~(size_t)4095) != fix_len)) {
+		fprintf(stderr, "macbox: restore: the desktop window (%dx%d, %d bytes/row, %u KB) differs from the snapshot's "
+		        "screen (%ux%u, %u bytes/row, %u KB)\n", (int)win.w, (int)win.h_, (int)win.stride,
+		        (unsigned)(desk_size >> 10), fix_x, fix_y, fix_bpr, fix_len >> 10);
+		close(fd);
+		return false;
+	}
+	desk_buf = (uint8 *)mmap(fixed ? (void *)fix_addr : NULL, desk_size, PROT_READ | PROT_WRITE,
+	                         MAP_SHARED | (fixed ? MAP_FIXED : 0), fd, 0);
 	close(fd);
 	if (desk_buf == MAP_FAILED) {
 		perror("macbox: mmap desktop window");
 		return false;
 	}
+	desk_w = win.w;
+	desk_h = win.h_;
+	desk_stride = win.stride;
 
 	video_mode mode;
 	mode.x = win.w;
@@ -463,4 +497,22 @@ void DeskVideoExit(void)
 	if (desk_buf && desk_buf != MAP_FAILED)
 		munmap(desk_buf, desk_size);
 	desk_buf = NULL;
+}
+
+/*
+ *  macbox snapshot (docs/snapshots.md): the window's buffer is the Mac's
+ *  screen, outside Mac RAM, so its geometry, address and pixels go into the
+ *  snapshot as for the full screen (SCRN chunk; video_fbdev.cpp). A clone
+ *  asks the desktop for a window of the same size and maps it at the same
+ *  address (DeskVideoInit). The window's palette comes back through the
+ *  VIDE chunk (set_palette).
+ */
+
+bool DeskScreen(uint8 **buf, uint32 *w, uint32 *h, uint32 *bpr, uint32 *map_len)
+{
+	if (!desk_buf || desk_buf == MAP_FAILED)
+		return false;
+	*buf = desk_buf; *w = desk_w; *h = desk_h; *bpr = desk_stride;
+	*map_len = (desk_size + 4095) & ~(size_t)4095;
+	return true;
 }

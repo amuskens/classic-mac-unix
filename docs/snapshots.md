@@ -124,7 +124,7 @@ created at run time:
 | `XPRM` | xpram.cpp | the 256-byte XPRAM |
 | `SCRA` | main_macbox.cpp ScratchMem | address and contents of the 64 KB scratch area (fake hardware registers; the ROM's hardware base globals and the nil handle point here) |
 | `VIDE` | video.cpp `monitor_desc` | slot id, mode, palette, gamma table address, interrupt/luminance flags, slot parameter block address, frame buffer address |
-| `SCRN` | video_fbdev.cpp | frame buffer geometry, host address and the pixels |
+| `SCRN` | video_fbdev.cpp | frame buffer (or desktop window buffer) geometry, host address and the pixels |
 | `DISK`, `SONY`, `CDRM` | disk.cpp, sony.cpp, cdrom.cpp | per drive: drive number, DrvSts address, partition start/size, flags; `acc_run_called`. CDROMInit always adds an empty placeholder drive; its numbers are saved, a drive with a medium is refused |
 | `TIME` | timer.cpp | Time Manager tasks (TMTask address) with their wakeup time *relative to now*; the Microseconds() uptime |
 | `ADB ` | adb.cpp | mouse position/buttons, key matrix, key and button queues, ADB registers, relative mode |
@@ -169,6 +169,16 @@ range very early and VideoInit maps the frame buffer there. The geometry
 instance maps anonymous memory at that address instead (no frame buffer, no
 input devices); its screen can be dumped with the FIFO's `screenshot`
 command.
+
+A Mac in a window of the native desktop (`MACBOX_DESKTOP`, docs/desktop.md)
+draws into the window's buffer, a shared mapping that the desktop gives it.
+That buffer goes into `SCRN` the same way (8 bpp). A clone asks the desktop
+for a window of the snapshot's size and maps its buffer at the snapshot's
+address (`DeskVideoInit`, video_desk.cpp; reserved early as above). The
+palette comes back through `VIDE`, which sends it to the desktop. The prefs
+binding records where the screen is (`display=`: desktop window, headless,
+none or frame buffer), so a snapshot taken on another kind of screen is
+refused; the mouse mode (absolute in a window) differs between them.
 
 ## 5. Copy-on-write disk overlay (disk_overlay.cpp)
 
@@ -246,7 +256,8 @@ Refused at restore, with a message naming the difference:
 - disk base and floppy image identities; the disks' partition (start and
   size, as the Mac's DiskOpen found it) must lie on the medium; a
   read-only medium is never made writable by a snapshot;
-- frame buffer geometry;
+- frame buffer geometry, and the kind of screen (`display=` in the prefs
+  binding);
 - no overlay given, or an overlay delta that already holds data.
 
 The RAM image's checksum (a 64-bit word sum written at save time) is
@@ -390,8 +401,7 @@ Not done / known limits:
 - Refused, waiting at the idle point instead: CD-ROM with a medium, sound
   (`nosound` required), open serial port with pending I/O, UDP tunnel
   networking, an open `.LinuxPTY` session, a Remote Toolbox request in
-  progress, a Mac in a desktop window (`MACBOX_DESKTOP`; use the full
-  screen or `--headless`).
+  progress.
 - (Before the sandbox merge two clones of the same user shared the Remote
   Toolbox socket. Each clone is now its own instance with its own socket,
   `/run/macbox/UID/INSTANCE-NAME/toolbox`; `MACBOX_INSTANCE` picks one for
