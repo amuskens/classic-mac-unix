@@ -21,7 +21,9 @@ Folder) through a qcow2 overlay. Everything runs as user mac through
      the snapshot folder; the clone is not given the snapshot folder)
   3. Command-Q quits SimpleText and that ends the Mac (exit 80); the
      launch's delta, PRAM, pid file and claim are gone
-  4. second launch on the screen: straight from the snapshot; quit again
+  4. second launch on the screen: straight from the snapshot; a document
+     saved into ~/Mac ("Unix") with Save As stays there; quit again; a
+     third launch opens that document
   5. two launches without a screen at once (cold boot + snapshot for that
      variant, then a second launch from it): separate instances, deltas and
      control FIFOs, a screenshot through each FIFO, shared snapshot pages;
@@ -89,11 +91,6 @@ def wait_log(log, pattern, timeout, every=3):
     return None
 
 
-def known(name, ok):
-    """A known issue: reported, not counted in the pass total."""
-    note(f"{'KNOWN-ISSUE FIXED' if ok else 'KNOWN ISSUE'}: {name}")
-
-
 def keys(*ks):
     for k in ks:
         q.monitor("sendkey " + k)
@@ -114,6 +111,19 @@ def white(img, x0, x1, y0, y1):
             i = (y * w + x) * 3
             t += 1
             if px[i] > 240 and px[i + 1] > 240 and px[i + 2] > 240:
+                n += 1
+    return n / t if t else 0
+
+
+def dark(img, x0, x1, y0, y1):
+    """share of dark (text) pixels in a rectangle of a PPM image"""
+    w, h, px = img
+    n = t = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            i = (y * w + x) * 3
+            t += 1
+            if px[i] < 80 and px[i + 1] < 80 and px[i + 2] < 80:
                 n += 1
     return n / t if t else 0
 
@@ -267,11 +277,9 @@ try:
     step("second launch starts from the snapshot (no cold boot) and shows SimpleText",
          m is not None and "cold boot" not in out and "from the snapshot" in out and simpletext_on(img),
          f"SimpleText running {t_up:.1f} s (wall, QEMU) after the launch; {m}")
-    # A document saved into the shared folder ("Unix" = ~/Mac). Known
-    # issue (docs/app-macs.md): SimpleText writes the file and then deletes
-    # it (the Resource Manager's update of its resource fork fails on the
-    # ExtFS volume; the same happens with SimpleText started from the
-    # Finder on a console-style Mac). Reported, not counted.
+    # A document saved into the shared folder ("Unix" = ~/Mac). SimpleText's
+    # Save As calls FSpDelete on the new file while its forks are open; ExtFS
+    # refuses that with fBsyErr, as HFS does (docs/app-macs.md).
     typ("Hello from an app Mac")
     keys("meta_l-s"); time.sleep(2)
     keys("meta_l-d"); time.sleep(1)
@@ -281,13 +289,40 @@ try:
     keys("meta_l-a"); typ("note1"); time.sleep(0.5)
     keys("ret"); time.sleep(4)
     screen("03b-saved")
-    out = sh("ls -la /home/mac/Mac; ls /home/mac/Mac/note1 2>&1")
+    out = sh("ls -la /home/mac/Mac; echo; cat /home/mac/Mac/note1; echo; "
+             "stat -c 'owner=%u size=%s %n' /home/mac/Mac/note1 /home/mac/Mac/.rsrc/note1 2>&1")
     note("== after Save as note1 in Unix:\n" + out)
-    known("SimpleText's Save into ~/Mac keeps the file", "No such file" not in out)
+    step("SimpleText's Save As into ~/Mac (Unix) keeps the file, with the text, owned by mac",
+         "Hello from an app Mac" in out and f"owner={uid} size=21 /home/mac/Mac/note1" in out)
     q.monitor("sendkey meta_l-q")
     m = wait_log(log1, "macbox-app: .* ended after", 120)
-    out = sh(f"cat /tmp/l2.out; pidof macbox; echo pids-end")
+    out = sh(f"cat /tmp/l2.out; pidof macbox; echo pids-end; od -A d -c /home/mac/Mac/.rsrc/note1 | tail -4")
+    note("== after the second Command-Q:\n" + out)
     step("second Command-Q ends it as well", "SimpleText quit" in out and re.search(r"\npids-end", out) is not None)
+    step("closing the document wrote its resource fork (the 'styl' resource)", "s   t   y   l" in out)
+
+    # ---------------------------------------------------------------- 4b
+    # The document from that Mac, opened in another one (a new launch)
+    sh(f"(su -s /bin/sh -c 'doas -n {APP} SimpleText --screen --fg' mac > /tmp/l3.out 2>&1 &); sleep 1")
+    m = wait_log(log1, "startup application SimpleText running .*", 300)
+    time.sleep(3)
+    keys("meta_l-o"); time.sleep(2)
+    keys("meta_l-d"); time.sleep(1)
+    typ("Unix"); time.sleep(1)
+    keys("ret"); time.sleep(2)
+    typ("note1"); time.sleep(1)
+    keys("ret"); time.sleep(5)
+    img = screen("03c-opened")
+    # the text's first line: dark pixels where an empty window is white
+    step("another app Mac opens the saved document (its text is on the screen)",
+         m is not None and simpletext_on(img) and dark(img, 12, 160, 44, 60) > 0.05,
+         f"dark share of the first line {dark(img, 12, 160, 44, 60):.2f}")
+    q.monitor("sendkey meta_l-q")
+    m = wait_log(log1, "macbox-app: .* ended after", 120)
+    out = sh(f"cat /tmp/l3.out; pidof macbox; echo pids-end; ls -l /home/mac/Mac/note1")
+    note("== after the third Command-Q:\n" + out)
+    step("third Command-Q ends it; the document is still there", "SimpleText quit" in out
+         and re.search(r"\npids-end", out) is not None and "No such file" not in out)
 
     # ---------------------------------------------------------------- 5
     la, lb = "/var/log/macbox-app-mac-SimpleText-1.log", "/var/log/macbox-app-mac-SimpleText-2.log"

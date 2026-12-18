@@ -123,7 +123,8 @@ idle (desktop database, preferences), so the layer is small.
 ## 4. Measurements
 
 QEMU q800, 256 MB, `tools/appmacs/run-test.sh` (21/21 passed on main after
-PRs #6 and #7):
+PRs #6 and #7; 25/25 with the ExtFS delete fix, which added the document
+checks of section 5):
 
 | | |
 |---|---|
@@ -149,23 +150,24 @@ resumed 0.14 s after its start.
 
 ## 5. Limits and open issues
 
-- **Saving a new SimpleText document into ~/Mac does not work.** The
-  Standard File dialog accepts the name and the window takes it, but the
-  file is gone afterwards. ExtFS debug output shows the sequence: SimpleText
-  creates the file, the Resource Manager creates and opens its resource
-  fork, the data fork gets the text, the resource fork's EOF is set to 588
-  and then 332 bytes with no write in between, and then SimpleText deletes
-  the file. Every ExtFS call returns noErr, so whatever fails happens
-  inside the Mac (probably in the Resource Manager's UpdateResFile on the
-  ExtFS volume). This is not specific to app Macs: SimpleText started from
-  the Finder fails the same way, and the sandbox makes no difference.
-  Saving to the Mac disk works. Two other ExtFS problems were seen and
-  ruled out as the cause: the volume does not implement MakeFSSpec
-  (selector $1B, so the File Manager's fallback is used), and some system
-  code calls MakeFSSpec with a name whose last character was not copied.
-  Implementing MakeFSSpec did not fix the save. The test reports this as a
-  known issue, not as a pass. So the "document saved in one app Mac, opened
-  in another" check is not done yet.
+- Saving into ~/Mac (the "Unix" volume) works since ExtFS refuses to
+  delete an open file. SimpleText's Save As creates the new document,
+  opens both forks, writes the text, adds its `styl` resource and then
+  calls `FSpDelete` on the document while both forks are still open
+  (unconditionally, also when the write succeeded). On HFS that call fails
+  with `fBsyErr` (-47) and nothing happens; ExtFS used to remove the file,
+  so the document was gone once the dialog closed. This was not specific
+  to app Macs: SimpleText from the Finder lost its documents on the Unix
+  volume the same way. `fs_delete` in `third_party/basilisk/src/extfs.cpp`
+  now looks for an FCB of the volume with the file's number and returns
+  `fBsyErr` as HFS does. The test saves a document in one app Mac and
+  opens it in the next launch (section 4).
+- Left over from that search: some system code calls `PBMakeFSSpec`
+  (selector $1B, which ExtFS does not implement, so it gets `paramErr`) and
+  then looks the name up with its last character not copied ("noteo" for
+  "note1"). That lookup fails and the code goes on with the parent
+  directory; nothing was seen to break because of it, and it is not the
+  cause of the lost documents.
 - Desktop windows: the window snapshot fixes the window's size. A desktop
   screen too small for it makes the restore fail; macbox-app then removes
   the snapshot and takes a new one (the same path as a snapshot refused for
