@@ -100,7 +100,7 @@ The desktop now connects these pieces.
 | Clipboard and files between Linux and each Mac | on main ([remote-toolbox.md](remote-toolbox.md), shared folder) |
 | One clipboard for the session, between Macs and Linux, kept by the desktop (`TEXT`, `styl`, `PICT`; a Mac gets it only when the user brings its window forward) | on main ([desktop.md](desktop.md) "Clipboard") |
 | App Macs: a Mac that boots straight into one application on a shared frozen System disk, starts from a snapshot of the running application (clones in 0.2-0.35 s in QEMU, about 0.8 MB private memory each) and ends when the application quits (`doas macbox-app APP`) | on main ([app-macs.md](app-macs.md)); documents saved into ~/Mac stay there (ExtFS refuses to delete an open file, as HFS does) |
-| App Macs launched from the desktop's Applications menu, each in its own window, from a snapshot taken in a window | on main ([app-macs.md](app-macs.md) section 3, [desktop.md](desktop.md) section 5) |
+| App Macs with offscreen boot, document windows on the Linux desktop and app menus in the desktop bar | on main ([app-macs.md](app-macs.md) section 3, [desktop.md](desktop.md) section 5) |
 | Application menu, Command-Tab and opening shared documents from Finder in an app Mac | on main ([app-macs.md](app-macs.md) section 6), tested with SimpleText |
 
 - **Limits:** on a 68030 the CPU is shared, so two busy Macs each run at about

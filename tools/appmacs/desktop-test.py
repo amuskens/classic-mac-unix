@@ -19,8 +19,8 @@ Folder). The desktop runs for user mac. Checks:
   4. second launch from the menu: a clone of the window snapshot (no cold
      boot), timed from the menu choice (desk's log) to SimpleText running
      (a guest loop polling macbox-app's log every 0.1 s)
-  5. the window's close box quits SimpleText (Quit Application event) and
-     the window goes
+  5. drag a document, use File > New from the global menu, close the new
+     document, then quit without exposing the guest shutdown screen
   6. crash isolation: two app Macs in windows (one from the menu, one
      started as root for mac with MACBOX_USR2_OPCODE, the crash injection
      of docs/crash-handling.md); SIGUSR2 to the second makes its next
@@ -172,10 +172,10 @@ def finder_in(img, x0, y0, w):
     return dark(img, x0 + 30, x0 + w - 30, y0 + 1, y0 + 2) < 40 and 40 < dark(img, x0 + 205, x0 + 260, y0 + 3, y0 + 16) < 400
 
 def simpletext_in(img, win):
-    """SimpleText's untitled window fills most of the Mac screen with white
-    (an app Mac has no Finder desktop: the rest is the grey pattern)"""
+    """An integrated SimpleText window with the guest menus at y=0."""
     _, x0, y0, w, h, _ = win
-    return white(img, x0 + 20, x0 + w * 29 // 40, y0 + 60, y0 + h - 60) > 0.97
+    return (x0 == y0 == 0 and dark(img, 110, 285, 3, 16) > 80 and
+            white(img, 20, 550, 68, 360) > 0.97)
 
 def wait_for(pred, timeout, every=5):
     end = time.time() + timeout
@@ -306,6 +306,11 @@ try:
     # the open menu: "SimpleText" (the only profile) below the title
     step("the Applications menu opens with an item (SimpleText)", dark(img, APPS_X - 40, APPS_X + 80, 22, 34) > 20)
     t_choose = time.time()
+    time.sleep(1)
+    boot = screen("01-cold-start")
+    step("the snapshot producer stays hidden and Finder remains visible",
+         finder_in(boot, nx, ny, w) and "app SimpleText:" not in desk_log() and
+         white(boot, 20, 390, 350, 600) < 0.7)
 
     # ------------------------------------------------ 2. first launch from the menu
     ok = wait_log(LOG1, "snapshot taken|ended after", 600)
@@ -366,18 +371,30 @@ try:
     img = screen("04-second-launch")
     step("the clone's window shows SimpleText", len(W) == 1 and simpletext_in(img, W[0]), str(W))
 
-    # ------------------------------------------------ 5. close box
-    _, wx, wy, ww, wh, cb = W[0] if W else (None, 0, 0, 0, 0, False)
-    click(wx + 12, wy - 11)
+    # Drag the actual document to the right, exposing the Linux desktop.
+    ptr_to(200, 30); press(); time.sleep(0.5)
+    ptr_to(620, 45); time.sleep(0.5); release(); time.sleep(2)
+    img = screen("05-dragged")
+    step("drag moves the document and exposes the desktop",
+         white(img, 20, 390, 350, 600) < 0.7 and white(img, 455, 995, 90, 370) > 0.97)
+    # The dropdown must be visible over the desktop outside the document.
+    ptr_to(52, 9); press(); time.sleep(1)
+    img = screen("05-global-file")
+    step("the global File menu drops down over the Linux desktop",
+         white(img, 36, 152, 22, 208) > 0.6 and dark(img, 36, 152, 22, 208) > 280)
+    ptr_to(65, 28); time.sleep(0.5); release(); time.sleep(2)
+    img = screen("05-two-documents")
+    step("File > New opens a second document in the same Mac",
+         white(img, 20, 390, 350, 600) > 0.97 and white(img, 680, 980, 90, 370) > 0.97)
+    click(18, 30)
+    time.sleep(2)
+    img = screen("05-closed")
+    step("the document close box leaves the first document open",
+         white(img, 20, 390, 350, 600) < 0.7 and white(img, 455, 995, 90, 370) > 0.97)
+    monitor("sendkey meta_l-q")
     ok = wait_log(LOG1, "ended after", 120)
-    time.sleep(3)
-    out = sh(f"grep -E 'close box|quit|ended' {LOG1} | tail -8")
-    note("== close box:\n" + out)
-    step("the close box quits SimpleText (Quit Application, no Finder) and the window goes",
-         cb and ok and "close box: asking Mac OS to shut down" in out and "sending Quit Application to the front process" in out
-         and "startup application SimpleText quit" in out
-         and not titled("SimpleText"))
-    screen("05-after-close-box")
+    step("the app withdraws its windows before the Mac exits",
+         ok and "app SimpleText: 0 surfaces closing" in desk_log() and not titled("SimpleText"))
 
     # ------------------------------------------------ 6. crash isolation
     sh(f"rm -f {LOG1} {LOG2}")
@@ -417,10 +434,10 @@ try:
     img = screen("07-after-crash")
     con = console()
     step("A still shows SimpleText and the console Mac its Finder",
-         W2 and simpletext_in(img, W2[0]) and con and finder_in(img, con[1], con[2], con[3]))
+         W2 and simpletext_in(img, W2[0]) and con and finder_in(img, nx, ny, w))
     # A still works: Command-Q (A is in front once B's window is gone? bring it forward)
     if W2:
-        click(W2[0][1] + 200, W2[0][2] - 10)
+        click(200, 120)
         monitor("sendkey meta_l-q")
         ok = wait_log(LOG1, "ended after", 120)
         step("A still answers: Command-Q ends it", ok and not titled("SimpleText"))
@@ -472,7 +489,7 @@ try:
          and "snapshot taken" in out)
     W = titled("SimpleText")
     if W:
-        click(W[0][1] + 12, W[0][2] - 11)
+        monitor("sendkey meta_l-q")
         wait_log(LOG1, "ended after", 120)
 
     # ------------------------------------------------ 8. desk-app's error note

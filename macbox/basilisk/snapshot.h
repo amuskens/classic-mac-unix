@@ -21,6 +21,7 @@ struct M68kRegisters;
 
 // Why a save function refused (shown in the log; NULL = ok)
 extern const char *snapshot_refusal;
+bool snapshot_preparing_app(void);
 
 // Per-device save/restore (implemented next to each device's state).
 // Save returns false (and sets snapshot_refusal) if the device is not at a

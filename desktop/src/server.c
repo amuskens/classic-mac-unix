@@ -497,7 +497,10 @@ static void new_window(Client *c, struct desk_new_window *m)
 		send_error(c, EPERM, "a Mac has one window");
 		return;
 	}
-	if (w < 16 || h < 16 || w > screen.w || h > screen.h || w * h > MAX_WIN_PIXELS) {
+	int app = (m->flags & (DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW)) ==
+	          (DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW);
+	if (w < 16 || h < 16 || w > screen.w || h > screen.h ||
+	    (app ? (w > 1280 || h > 1024 || h < MENUBAR_H) : w * h > MAX_WIN_PIXELS)) {
 		send_error(c, EINVAL, "bad window size");
 		return;
 	}
@@ -527,6 +530,8 @@ static void new_window(Client *c, struct desk_new_window *m)
 	int flags = m->flags & (DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE);
 	/* a raw window is a Mac's (also with the sandbox off, when no cgroup
 	 * says so): the clipboard's Mac rules apply to its client */
+	if (app)
+		flags |= DESK_WF_APP;
 	if (flags & DESK_WF_RAW)
 		c->clip.is_mac = 1;
 	/* a new window comes to the front at the client's request, not the
@@ -638,7 +643,7 @@ static void open_message_in(Client *c, const void *msg, size_t n)
 	Win *wins[MAX_WINDOWS];
 	int nt = 0;
 	for (int i = 0; i < wm_nwins; i++)
-		if (wm_wins[i]->cl && wm_wins[i]->cl != c && (wm_wins[i]->flags & DESK_WF_RAW) &&
+		if (!wm_wins[i]->phase && wm_wins[i]->cl && wm_wins[i]->cl != c && (wm_wins[i]->flags & DESK_WF_RAW) &&
 		    !(wm_wins[i]->flags & DESK_WF_NOCLOSE)) {
 			wins[nt] = wm_wins[i];
 			titles[nt++] = wm_wins[i]->title;
@@ -666,6 +671,7 @@ static void client_message(int slot)
 		struct desk_hdr h;
 		struct desk_hello hello;
 		struct desk_new_window nw;
+		struct desk_shape shape;
 		struct desk_damage dmg;
 		struct desk_title title;
 		struct desk_palette pal;
@@ -750,6 +756,16 @@ static void client_message(int slot)
 		break;
 	case DESK_CLIP_WANT:
 		c->clip.want = 1;
+		break;
+	case DESK_SHAPE:
+		if (n == sizeof(struct desk_shape) && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_APP)) {
+			const struct desk_shape *shape = &m.shape;
+			if (shape->count > DESK_RECTS || w->phase == WM_CLOSING) break;
+			clip_quiet = 1;
+			wm_shape(w, shape);
+			clip_quiet = 0;
+			VLOG("app %s: %d surfaces%s", w->title, w->nrects, shape->closing ? " closing" : "");
+		}
 		break;
 	case DESK_OPEN:
 		open_message_in(c, &m, n);

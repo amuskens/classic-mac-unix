@@ -160,6 +160,70 @@ void desk_monitor_desc::set_palette(uint8 *pal, int num)
  *  Input from the desktop
  */
 
+extern const char *appmac_name(void);
+extern bool appmac_in_front(void);
+static bool integrated;
+static int app_ready;  // published by the Mac thread after an application idle
+
+// Read only bounded, individual values. QuickDraw may dispose a handle or
+// move a window while the input thread is sampling the Mac's RAM.
+static bool ram_span(uint32 a, uint32 n)
+{
+	return a >= 0x100 && !(a & 1) && n <= RAMSize && a <= RAMSize - n;
+}
+
+static uint32 handle_data(uint32 h, uint32 bytes)
+{
+	if (!ram_span(h, 4)) return 0;
+	uint32 p = ReadMacInt32(h);
+	return ram_span(p, bytes) ? p : 0;
+}
+
+static void add_rect(desk_shape &m, uint32 a, int margin)
+{
+	if (m.count >= DESK_RECTS || !ram_span(a, 8)) return;
+	int x = (int16)ReadMacInt16(a + 2) - margin, y = (int16)ReadMacInt16(a) - margin;
+	int r = (int16)ReadMacInt16(a + 6) + margin, b = (int16)ReadMacInt16(a + 4) + margin;
+	if (r <= x || b <= y || x < -4096 || y < -4096 || r > 4096 || b > 4096) return;
+	desk_rect &d = m.rects[m.count++];
+	d.left = x; d.top = y; d.right = r; d.bottom = b;
+}
+
+// WindowList and WindowRecord are System 7 structures. Send rectangles,
+// never guest pointers, only when the visible set changes. Menus track
+// inside MenuSelect, so an idle-only hook would miss the entire gesture.
+static void publish_shape()
+{
+	if (!__atomic_load_n(&app_ready, __ATOMIC_ACQUIRE)) return;
+	static desk_shape last;
+	if (last.closing) return;
+	desk_shape m = {};
+	m.h.type = DESK_SHAPE;
+	m.h.len = sizeof m;
+	m.h.win = desk_win;
+	uint32 w = ReadMacInt32(0x9d6);
+	if (!w && !ReadMacInt32(0xa1c)) {
+		m.closing = 1;
+	} else {
+		// MBSaveLoc: stack offset in bytes, then 28-byte menu saves.
+		uint32 p = handle_data(ReadMacInt32(0xb5c), 2);
+		int used = p ? ReadMacInt16(p) : 0;
+		if (used <= 8 * 28 && used % 28 == 0 && ram_span(p, used + 8))
+			for (int off = used; off; off -= 28)
+				add_rect(m, p + off, 2);
+		for (int n = 0; n < 64 && ram_span(w, 148) && m.count < DESK_RECTS; n++) {
+			if (ReadMacInt8(w + 110)) { // visible, strucRgn (includes the frame)
+				uint32 r = handle_data(ReadMacInt32(w + 114), 10);
+				if (r) add_rect(m, r + 2, 0);
+			}
+			w = ReadMacInt32(w + 144);
+		}
+	}
+	if (memcmp(&m, &last, sizeof m) &&
+	    send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m)
+		last = m;
+}
+
 static void *desk_input_func(void *arg)
 {
 	sigset_t set;
@@ -173,6 +237,7 @@ static void *desk_input_func(void *arg)
 	static uint8 msg[DESK_CLIP_MSG_MAX + 4] __attribute__((aligned(4)));
 	vector<uint8> clip;
 	while (!desk_cancel) {
+		if (integrated) publish_shape();
 		if (macbox_tick_watchdog)
 			macbox_tick_watchdog();
 		CrashPoll();	// restart keys, hang watchdog (docs/crash-handling.md)
@@ -182,7 +247,7 @@ static void *desk_input_func(void *arg)
 		    send(desk_fd, &clip[0], clip.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
 			printf("macbox: clipboard: could not send it to the desktop: %s\n", strerror(errno));
 		struct pollfd pf = { desk_fd, POLLIN, 0 };
-		if (poll(&pf, 1, 100) <= 0)
+		if (poll(&pf, 1, integrated ? 35 : 100) <= 0)
 			continue;
 		int n = desk_recv(msg, sizeof msg, NULL);
 		if (n <= 0) {
@@ -321,7 +386,14 @@ bool DeskVideoInit(bool classic)
 	int w = 512, h = 384;
 	if (!parse_size(getenv("MACBOX_DESKTOP_SIZE"), &w, &h))
 		parse_size(PrefsFindString("screen"), &w, &h);
+	const char *framed = getenv("MACBOX_DESKTOP_FRAMED");
+	integrated = appmac_name() && !(framed && !strcmp(framed, "1"));
 	int maxw = wel.screen_w - 4, maxh = wel.screen_h - wel.menubar_h - 24;
+	if (integrated) {
+		// Global QuickDraw coordinates map directly onto the Linux desktop.
+		maxw = w = wel.screen_w > 1280 ? 1280 : wel.screen_w;
+		maxh = h = wel.screen_h > 1024 ? 1024 : wel.screen_h;
+	}
 	if (w > maxw) w = maxw;
 	if (h > maxh) h = maxh;
 	w &= ~7;		// QuickDraw likes rowBytes a multiple of 4; keep it simple
@@ -337,6 +409,10 @@ bool DeskVideoInit(bool classic)
 	if (fixed) {
 		if (fix_bpp != 8 || (fix_addr & 4095)) {
 			fprintf(stderr, "macbox: restore: the snapshot's screen (%u bpp at 0x%08x) is not a desktop window's\n", fix_bpp, fix_addr);
+			return false;
+		}
+		if (integrated && (fix_x != (uint32)w || fix_y != (uint32)h)) {
+			fprintf(stderr, "macbox: restore: app screen size changed; need a new desktop snapshot\n");
 			return false;
 		}
 		if ((int)fix_x > maxw || (int)fix_y > maxh) {
@@ -356,7 +432,7 @@ bool DeskVideoInit(bool classic)
 	nw.y = -1;
 	nw.w = w;
 	nw.h_ = h;
-	nw.flags = DESK_WF_POLL | DESK_WF_RAW | (desk_close_shutdown ? 0 : DESK_WF_NOCLOSE);
+	nw.flags = (integrated ? DESK_WF_APP : 0) | DESK_WF_POLL | DESK_WF_RAW | (desk_close_shutdown ? 0 : DESK_WF_NOCLOSE);
 	strcpy(nw.title, title);
 	struct desk_window win;
 	int fd = -1;
@@ -454,6 +530,9 @@ static void close_setup(bool finder)
 
 void DeskIdlePoint(M68kRegisters *r)
 {
+	if (integrated && !__atomic_load_n(&app_ready, __ATOMIC_RELAXED) &&
+	    !snapshot_preparing_app() && HasMacStarted() && appmac_in_front() && ReadMacInt32(0xa1c))
+		__atomic_store_n(&app_ready, 1, __ATOMIC_RELEASE);
 	if (macbox_close_ae.runs != desk_close_runs_seen) {
 		desk_close_runs_seen = macbox_close_ae.runs;
 		int err = macbox_close_ae.err;

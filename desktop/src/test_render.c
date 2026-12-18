@@ -360,6 +360,52 @@ int main(int argc, char **argv)
 	wm_destroy(mac2);
 	check_consistent("Macs gone");
 
+	/* A guest surface has no frame or focus until it is ready. Linux
+	 * windows remain visible and clickable through the holes. */
+	Win *prior_front = wm_front();
+	uint8_t *guest = malloc(W * H);
+	memset(guest, C_RED, W * H);
+	Win *app = wm_create(W, H, 0, 0, "Writer", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_APP,
+	                     guest, W, NULL, WK_CLIENT);
+	int n = wm_switch_order(ord, MAX_WINDOWS, &nm);
+	CHECK(wm_front() == prior_front && n == wm_nwins - 1, "boot is offscreen and outside switch order");
+	wm_tick(t += 1100);
+	CHECK(pix[8*W+120] != C_RED, "boot menu remains hidden");
+	struct desk_shape shape = { .count = 2, .rects = {{-10, 30, 180, 110}, {300, 450, 900, 700}} };
+	wm_shape(app, &shape);
+	CHECK(wm_front() == app && app->nrects == 2, "ready app activates");
+	CHECK(pix[8*W+120] == C_RED && pix[60*W+48] == C_RED && pix[599*W+799] == C_RED,
+	      "menu and separate guest windows painted and clipped");
+	CHECK(pix[40*W+780] != C_RED, "guest desktop is transparent");
+	check_consistent("app shown");
+	nev = 0;
+	move_to(54, 8, &t);
+	wm_button(0, 1, t += 16);
+	move_to(55, 190, &t);
+	wm_button(0, 0, t += 16);
+	CHECK(count_ev(app, DESK_EV_MOUSE_DOWN, -1, -1) == 1 && count_ev(app, DESK_EV_MOUSE_UP, -1, -1) == 1,
+	      "global menu passes the entire gesture to the app");
+	shape.count = 1;
+	shape.rects[0] = (struct desk_rect){ 32, 100, 250, 210 };
+	wm_shape(app, &shape);
+	CHECK(pix[60*W+48] != C_RED && pix[599*W+799] != C_RED, "old window locations restored");
+	check_consistent("app moved");
+	move_to(mac->content.x1 - 20, mac->content.y1 - 20, &t);
+	wm_button(0, 1, t += 16);
+	wm_button(0, 0, t += 16);
+	CHECK(wm_front() == mac && pix[8*W+120] != C_RED, "background click restores Linux menu");
+	wm_select(app);
+	shape.count = 0;
+	wm_shape(app, &shape);
+	CHECK(wm_front() == app && pix[8*W+120] == C_RED, "last document closed, app menu remains");
+	shape.closing = 1;
+	wm_shape(app, &shape);
+	wm_select(app);
+	CHECK(wm_front() == mac && pix[8*W+120] != C_RED, "quitting app cannot regain focus");
+	wm_destroy(app);
+	free(guest);
+	check_consistent("app quit");
+
 	/* poll cost on this host, for the record */
 	uint32_t t0 = plat_now_us();
 	for (int i = 0; i < 100; i++) {

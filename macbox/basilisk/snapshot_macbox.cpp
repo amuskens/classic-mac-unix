@@ -1371,6 +1371,13 @@ static std::string pending_path;		// a name in the snapshot directory
 static bool pending_exit, auto_done;
 static const char *last_refusal;
 
+// The temporary Mac taking the initial app snapshot never owns the
+// desktop. If writing fails it continues as a regular interactive Mac.
+bool snapshot_preparing_app(void)
+{
+	return opt_save && opt_exit && (!auto_done || !pending_path.empty());
+}
+
 static void ctl_poll(M68kRegisters *r)
 {
 	static char buf[1024];

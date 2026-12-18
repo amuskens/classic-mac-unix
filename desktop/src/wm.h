@@ -16,6 +16,7 @@
 struct Client;
 
 enum { WK_CLIENT, WK_NOTE, WK_ABOUT };
+enum { WM_VISIBLE, WM_STARTING, WM_CLOSING };
 
 typedef struct Win {
 	int id;
@@ -26,6 +27,9 @@ typedef struct Win {
 	uint8_t *buf;			/* content pixels (shared memfd for clients) */
 	int stride, bw, bh;
 	size_t buf_size;
+	int phase;                    /* WM_VISIBLE, WM_STARTING or WM_CLOSING */
+	int nrects;
+	Rect rects[DESK_RECTS];       /* mapped QuickDraw window bounds */
 	int flags;			/* DESK_WF_* */
 	uint8_t lut[256];		/* client palette index -> desktop palette index */
 	int lut_identity;
@@ -52,6 +56,7 @@ extern int wm_ptr_x, wm_ptr_y;
 void wm_init(Surface *screen);
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind);
+void wm_shape(Win *w, const struct desk_shape *shape);
 void wm_destroy(Win *w);
 void wm_select(Win *w);
 void wm_damage(Win *w, Rect r);		/* r in content coordinates */

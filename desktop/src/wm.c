@@ -161,6 +161,7 @@ static Rect screen_rect(void) { return rect_make(0, 0, wm_screen->w, wm_screen->
 
 static Rect win_frame(Win *w)
 {
+	if (w->flags & DESK_WF_APP) return w->content;
 	return (Rect){ w->content.x0 - 1, w->content.y0 - TITLE_H, w->content.x1 + 1, w->content.y1 + 1 };
 }
 
@@ -178,7 +179,7 @@ static Rect close_box(Win *w)
 	return rect_make(f.x0 + 8, f.y0 + 4, 11, 11);
 }
 
-Win *wm_front(void) { return wm_nwins ? wm_wins[0] : NULL; }
+Win *wm_front(void) { return wm_nwins && !wm_wins[0]->phase ? wm_wins[0] : NULL; }
 
 Win *wm_find(int id)
 {
@@ -285,13 +286,43 @@ static void layout_menus(void)
 	}
 }
 
+/* Keep the Linux Applications menu and switcher at the right. The
+ * active app supplies the left part of the bar in desktop coordinates. */
+static int app_bar_end(Win *w)
+{
+	if (!w || !(w->flags & DESK_WF_APP) || w->bh < MENUBAR_H) return 0;
+	int end = menus[WINMENU].trect.x0 - 106;
+	return end < w->bw ? end : w->bw;
+}
+
+static int app_contains(Win *w, int x, int y)
+{
+	if (w->phase) return 0;
+	if (y < MENUBAR_H) return w == wm_front() && x < app_bar_end(w);
+	for (int i = 0; i < w->nrects; i++)
+		if (rect_contains(w->rects[i], x, y)) return 1;
+	return 0;
+}
+
+static void app_pixels(Win *w, Rect clip)
+{
+	gfx_set_clip(wm_screen, clip);
+	gfx_blit(wm_screen, 0, 0, w->buf, w->stride, w->bw, w->bh,
+	         w->lut_identity ? NULL : w->lut);
+}
+
 static void draw_menubar(Rect clip)
 {
 	Surface *s = wm_screen;
 	gfx_set_clip(s, clip);
 	gfx_fill(s, (Rect){ 0, 0, s->w, MENUBAR_H - 1 }, C_WHITE);
 	gfx_hline(s, 0, s->w, MENUBAR_H - 1, C_BLACK);
-	for (int i = 0; i < NMENUS; i++) {
+	int end = app_bar_end(wm_front());
+	if (end > 0) {
+		app_pixels(wm_front(), rect_isect(clip, rect_make(0, 0, end, MENUBAR_H)));
+		gfx_set_clip(s, clip);
+	}
+	for (int i = end > 0 ? APPSMENU : 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
 		int on = (i == open_menu);
 		if (on)
@@ -313,6 +344,18 @@ static void draw_menubar(Rect clip)
 			static const char keys[] = "kabc";
 			uint8_t c[4] = { on ? C_WHITE : C_BLACK, C_FACE1, C_FACE2, C_FACE3 };
 			gfx_picture(s, m->trect.x0 + 6, 3, emblem, EMBLEM_H, keys, c);
+		}
+	}
+	/* A cold launch takes several seconds. Keep the existing desktop
+	 * usable and acknowledge the request in unused menu-bar space. */
+	if (!end) {
+		for (int i = wm_nwins - 1; i >= 0; i--) {
+			if (wm_wins[i]->phase != WM_STARTING) continue;
+			char label[DESK_TITLE_LEN + 16];
+			snprintf(label, sizeof label, "Opening %s...", wm_wins[i]->title);
+			int x = menus[WINMENU].trect.x0 - gfx_text_width(label, 0) - 16;
+			if (x > menus_x1 + 8) gfx_text(s, x, 14, label, C_GRAY5, 0);
+			break;
 		}
 	}
 	/* rounded top corners of the screen */
@@ -418,6 +461,11 @@ static int layer_pieces(Piece *p, int max)
 	p[n++] = (Piece){ { 0, 0, wm_screen->w, MENUBAR_H }, 1, NULL };
 	for (int i = 0; i < wm_nwins && n + 3 <= max; i++) {
 		Win *w = wm_wins[i];
+		if (w->flags & DESK_WF_APP) {
+			for (int k = 0; k < w->nrects && n < max; k++)
+				p[n++] = (Piece){ w->rects[k], 4, w };
+			continue;
+		}
 		Rect f = win_frame(w);
 		p[n++] = (Piece){ f, 3, w };
 		p[n++] = (Piece){ { f.x1, f.y0 + 2, f.x1 + 1, f.y1 + 1 }, 2, NULL };
@@ -433,13 +481,14 @@ static void draw_piece(Piece *p, Rect clip)
 	case 1: draw_menubar(clip); break;
 	case 2: draw_shadow(clip); break;
 	case 3: draw_window(p->w, clip); break;
+	case 4: app_pixels(p->w, clip); break;
 	}
 }
 
 static void paint(Rect r)
 {
 	static Region rem;
-	static Piece pieces[3 * MAX_WINDOWS + 8];
+	static Piece pieces[DESK_RECTS * MAX_WINDOWS + 8];
 	r = rect_isect(r, screen_rect());
 	if (rect_empty(r))
 		return;
@@ -529,7 +578,8 @@ static void update_cursor_visibility(void)
 {
 	Win *f = wm_front();
 	int hide = f && (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
-		   rect_contains(f->content, wm_ptr_x, wm_ptr_y);
+		   ((f->flags & DESK_WF_APP) ? app_contains(f, wm_ptr_x, wm_ptr_y) :
+		    rect_contains(f->content, wm_ptr_x, wm_ptr_y));
 	if (hide != cur_hidden) {
 		if (hide) {
 			Rect r = cur_rect;
@@ -564,10 +614,25 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	win->lut_identity = 1;
 	for (int i = 0; i < 256; i++)
 		win->lut[i] = i;
+	if (flags & DESK_WF_APP) {
+		/* Keep the snapshot producer and boot screen out of focus,
+		 * hit testing, the switcher and all painting. */
+		win->phase = WM_STARTING;
+		win->content = rect_make(0, 0, w, h);
+		wm_wins[wm_nwins++] = win;
+		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
+		return win;
+	}
 	if (x < 0 || y < 0) {
 		int k = (wm_nwins + 0) % 8;
 		x = 24 + 26 * k;
 		y = MENUBAR_H + TITLE_H + 14 + 22 * k;
+		/* Leave the left side free for app documents on wide desktops. */
+		if ((flags & (DESK_WF_NOCLOSE | DESK_WF_RAW)) == (DESK_WF_NOCLOSE | DESK_WF_RAW) &&
+		    wm_screen->w - w >= 640 && wm_screen->h - h >= 250) {
+			x = wm_screen->w - w - 4;
+			y = wm_screen->h - h - 4;
+		}
 		if (x + w + 2 > wm_screen->w) x = wm_screen->w - w - 2;
 		if (y + h + 2 > wm_screen->h) y = wm_screen->h - h - 2;
 		if (x < 1) x = 1;
@@ -598,7 +663,7 @@ void wm_destroy(Win *w)
 		;
 	if (i == wm_nwins)
 		return;
-	int was_front = (i == 0);
+	int was_front = (w == wm_front());
 	Rect b = win_bounds(w);
 	memmove(wm_wins + i, wm_wins + i + 1, (wm_nwins - i - 1) * sizeof wm_wins[0]);
 	wm_nwins--;
@@ -621,7 +686,7 @@ void wm_destroy(Win *w)
 void wm_select(Win *w)
 {
 	Win *old = wm_front();
-	if (w == old)
+	if (w->phase || w == old)
 		return;
 	int i;
 	for (i = 0; i < wm_nwins && wm_wins[i] != w; i++)
@@ -639,6 +704,49 @@ void wm_select(Win *w)
 	send_simple(w, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
 	appmenu_update();
+}
+
+void wm_shape(Win *w, const struct desk_shape *shape)
+{
+	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING) return;
+	Rect dirty = {0};
+	for (int i = 0; i < w->nrects; i++)
+		dirty = rect_union(dirty, w->rects[i]);
+	w->nrects = 0;
+	if (shape->closing) {
+		if (wm_front() == w) {
+			if (wm_nwins > 1 && !wm_wins[1]->phase)
+				wm_select(wm_wins[1]);
+			else release_input(w);
+		}
+		int i = 0;
+		while (i < wm_nwins && wm_wins[i] != w) i++;
+		if (i < wm_nwins) {
+			memmove(wm_wins + i, wm_wins + i + 1, (wm_nwins - i - 1) * sizeof w);
+			wm_wins[wm_nwins - 1] = w;
+		}
+		w->phase = WM_CLOSING;
+		appmenu_update();
+	} else {
+		Rect desk = w->content;
+		desk.y0 = MENUBAR_H;
+		for (int i = 0; i < shape->count; i++) {
+			const struct desk_rect *d = &shape->rects[i];
+			Rect r = rect_isect(desk, (Rect){d->left, d->top, d->right, d->bottom});
+			if (rect_empty(r)) continue;
+			w->rects[w->nrects++] = r;
+			dirty = rect_union(dirty, r);
+		}
+		if (w->phase) {
+			w->phase = WM_VISIBLE;
+			if (w == wm_front()) {
+				send_simple(w, DESK_EV_ACTIVATE);
+				appmenu_update();
+			} else wm_select(w);
+		}
+	}
+	paint(dirty);
+	update_cursor_visibility();
 }
 
 void wm_damage(Win *w, Rect r)
@@ -669,7 +777,7 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 	for (int i = 0; i < 256; i++)
 		if (w->lut[i] != i)
 			w->lut_identity = 0;
-	paint(w->content);
+	if (!w->phase) paint(w->content);
 }
 
 static void clamp_origin(Win *w, int *x, int *y)
@@ -684,6 +792,7 @@ static void clamp_origin(Win *w, int *x, int *y)
 
 void wm_move(Win *w, int x, int y)
 {
+	if (w->flags & DESK_WF_APP) return;
 	clamp_origin(w, &x, &y);
 	Rect old = win_bounds(w);
 	w->content = rect_make(x, y, w->bw, w->bh);
@@ -726,7 +835,7 @@ int wm_switch_order(Win **out, int max, int *nmacs)
 			for (int i = 0; i < wm_nwins; i++) {
 				Win *w = wm_wins[i];
 				int mac = (w->flags & DESK_WF_RAW) != 0;
-				if (mac == (pass == 0) && w->id > last && (!best || w->id < best->id))
+				if (!w->phase && mac == (pass == 0) && w->id > last && (!best || w->id < best->id))
 					best = w;
 			}
 			if (!best || n >= max)
@@ -788,10 +897,13 @@ static void appmenu_update(void)
 	const char *t = f ? (f->title[0] ? f->title : "(untitled)") : "";
 	if (!strcmp(t, appmenu_name))
 		return;
-	Rect old = menus[WINMENU].trect;
+	static Rect native_apps;
+	if (!native_apps.x1) native_apps = menus[APPSMENU].trect;
 	snprintf(appmenu_name, sizeof appmenu_name, "%s", t);
 	menus[WINMENU].trect = appmenu_trect();
-	paint(rect_union(old, menus[WINMENU].trect));
+	int end = app_bar_end(f);
+	menus[APPSMENU].trect = end > 0 ? rect_make(end, 0, 100, MENUBAR_H - 1) : native_apps;
+	paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 }
 
 /* Command-Tab: bring the next window of the Application menu's order to
@@ -864,7 +976,7 @@ static void menu_open(int i)
 static void menu_track(void)
 {
 	if (wm_ptr_y < MENUBAR_H) {
-		for (int i = 0; i < NMENUS; i++)
+		for (int i = app_bar_end(wm_front()) ? APPSMENU : 0; i < NMENUS; i++)
 			if (wm_ptr_x >= menus[i].trect.x0 && wm_ptr_x < menus[i].trect.x1) {
 				menu_open(i);
 				break;
@@ -1054,7 +1166,7 @@ void wm_mouse_rel(int dx, int dy, uint32_t now)
 static Win *window_at(int x, int y)
 {
 	for (int i = 0; i < wm_nwins; i++)
-		if (rect_contains(win_frame(wm_wins[i]), x, y))
+		if ((wm_wins[i]->flags & DESK_WF_APP) ? app_contains(wm_wins[i], x, y) : rect_contains(win_frame(wm_wins[i]), x, y))
 			return wm_wins[i];
 	return NULL;
 }
@@ -1075,7 +1187,7 @@ void wm_button(int button, int down, uint32_t now)
 	if (down) {
 		if (tracking != TR_NONE)
 			return;
-		if (wm_ptr_y < MENUBAR_H) {
+		if (wm_ptr_y < MENUBAR_H && wm_ptr_x >= app_bar_end(wm_front())) {
 			tracking = TR_MENU;
 			menu_track();
 			return;
@@ -1316,16 +1428,25 @@ static void poll_rect(Win *w, Rect r, int phase, Rect *changed)
 static void poll_window(Win *w)
 {
 	static Region vis;
-	region_set(&vis, rect_isect(w->content, screen_rect()));
-	region_subtract(&vis, (Rect){ 0, 0, wm_screen->w, MENUBAR_H });
+	if (w->flags & DESK_WF_APP) {
+		region_set(&vis, rect_make(0, 0, w == wm_front() ? app_bar_end(w) : 0, MENUBAR_H));
+		for (int k = 0; k < w->nrects; k++) vis.r[vis.n++] = w->rects[k];
+	} else {
+		region_set(&vis, rect_isect(w->content, screen_rect()));
+		region_subtract(&vis, (Rect){ 0, 0, wm_screen->w, MENUBAR_H });
+	}
 	if (open_menu >= 0) {
 		Rect b = menus[open_menu].box;
 		b.x1++;
 		b.y1++;
 		region_subtract(&vis, b);
 	}
-	for (int i = 0; i < wm_nwins && wm_wins[i] != w; i++)
-		region_subtract(&vis, win_bounds(wm_wins[i]));
+	for (int i = 0; i < wm_nwins && wm_wins[i] != w; i++) {
+		Win *a = wm_wins[i];
+		if (a->flags & DESK_WF_APP) {
+			for (int j = 0; j < a->nrects; j++) region_subtract(&vis, a->rects[j]);
+		} else region_subtract(&vis, win_bounds(a));
+	}
 	if (vis.overflow || !vis.n) {
 		w->poll_changed = 0;
 		return;
@@ -1357,7 +1478,7 @@ static int poll_interval(Win *w, uint32_t now)
 		 * so that together they cost no more than two windows would */
 		int nbg = 0;
 		for (int i = 1; i < wm_nwins; i++)
-			if (wm_wins[i]->flags & DESK_WF_POLL)
+			if (!wm_wins[i]->phase && (wm_wins[i]->flags & DESK_WF_POLL))
 				nbg++;
 		int t = w->poll_changed ? 500 : 1000;
 		return nbg > 2 ? t * nbg / 2 : t;
@@ -1371,7 +1492,7 @@ int wm_timeout(uint32_t now)
 	int t = -1;
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (!(w->flags & DESK_WF_POLL))
+		if (w->phase || !(w->flags & DESK_WF_POLL))
 			continue;
 		int d = (int)(w->next_poll - now);
 		if (d < 0) d = 0;
@@ -1384,7 +1505,7 @@ void wm_tick(uint32_t now)
 {
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (!(w->flags & DESK_WF_POLL) || (int)(w->next_poll - now) > 0)
+		if (w->phase || !(w->flags & DESK_WF_POLL) || (int)(w->next_poll - now) > 0)
 			continue;
 		/* not while the drag outline is on the screen: polling compares
 		 * with the screen and would copy over the outline */

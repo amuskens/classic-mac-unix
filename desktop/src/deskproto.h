@@ -39,6 +39,7 @@ enum {
 	DESK_CLIP_GET,		/* desk_hdr: reply DESK_CLIP or DESK_ERROR (not for Macs) */
 	DESK_CLIP_WANT,		/* desk_hdr: send me the clipboard when my window comes to the front */
 	DESK_OPEN,		/* desk_open: open a document in an app Mac (rules: route.c); DESK_ERROR if refused */
+	DESK_SHAPE,		/* desk_shape: visible regions of an app Mac */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -51,6 +52,8 @@ enum {
 #define DESK_WF_POLL	0x01	/* server polls the buffer for changes (no damage messages) */
 #define DESK_WF_RAW	0x02	/* raw input: evdev key codes, absolute pointer while active; no desktop cursor over it */
 #define DESK_WF_NOCLOSE	0x04	/* no close box */
+
+#define DESK_WF_APP 0x08       /* app Mac, invisible until the first shape */
 
 /* event kinds */
 enum {
@@ -73,6 +76,16 @@ struct desk_hdr {
 	uint16_t type;
 	uint16_t len;		/* whole message, including this header */
 	uint32_t win;		/* window id, or 0 */
+};
+
+/* Half-open rectangles in the shared screen. A zero count leaves the
+ * application's menu available with no documents open. */
+#define DESK_RECTS 32
+struct desk_rect { int16_t left, top, right, bottom; };
+struct desk_shape {
+	struct desk_hdr h;
+	uint16_t count, closing;
+	struct desk_rect rects[DESK_RECTS];
 };
 
 struct desk_hello {

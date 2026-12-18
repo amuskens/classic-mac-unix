@@ -199,9 +199,42 @@ absolute: macbox switches Basilisk to absolute mouse mode and the Mac's own
 cursor sits exactly under the desktop's pointer. Over the Mac's content the
 desktop hides its cursor, since the Mac draws one.
 
-**The Mac's menu bar** stays inside its window. Merging Mac menus into the
-desktop's menu bar, as Classic did on Mac OS X ("rootless"), needs patches
-inside Mac OS (Menu Manager, Window Manager) and is out of scope here.
+### App windows and the global menu bar
+
+An app Mac has one shared 8-bit screen aligned with the Linux desktop.
+The Mac draws the interface using its own System file and ROM. Linux
+composites the document frames, dialogs and menu rectangles directly
+over its desktop. There is no outer frame around an app Mac. The Finder
+Mac and ordinary `macbox-run` instances keep their full screens in windows.
+
+* **Launch and quit.** `DESK_WF_APP` reserves an offscreen buffer. While
+  the first launch takes its snapshot the previous window keeps focus.
+  The Linux menu bar shows an opening message when space permits. The
+  clone publishes its first shape once the startup app has a menu bar
+  and reaches an idle point. A concurrent cold launch uses the same
+  readiness check. When both WindowList and MenuList disappear, desk
+  withdraws the app before the guest finishes shutting down. Closing
+  the last document alone leaves the app's menus available.
+* **Geometry.** The macbox input thread samples the System 7 WindowList,
+  each visible WindowRecord's structure region and the Menu Manager's
+  MBSaveLoc stack. It sends a `DESK_SHAPE` packet only when the set
+  changes. Each packet holds up to 32 rectangles in screen coordinates.
+  The server clips every rectangle to the shared buffer and keeps
+  the top 20 rows for the bar. Painting, polling and hit testing use the
+  same visible areas. Transparent gaps expose the windows underneath.
+* **Menus and input.** The focused application draws its menus on the
+  left. Linux retains Applications and the switcher at the right. The
+  press, drag and release go to the app for the whole menu gesture.
+  QuickDraw handles window drags, resizing, document close boxes and
+  save prompts. The app's windows move together in the desktop stacking
+  order. Command-Tab switches between launches. Each launch has one
+  clipboard connection.
+* **Limits.** Windows use rectangular bounds. Unusual window definitions,
+  custom popups outside WindowList and long menu bars on small displays
+  may be clipped. The virtual screen is capped at 1280 by 1024. The
+  integration was tested with System 7.5.3 and SimpleText. For a program
+  that needs the whole guest desktop, boot with
+  `MACBOX_DESKTOP_FRAMED=1` on the Linux kernel command line.
 
 **Closing.** The console Mac's window ("Mac OS", from `macbox-start`) has no
 close box. The windows of `macbox-run`'s Macs have one, and it asks Mac OS
@@ -232,20 +265,20 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   through this list and Command-Shift-Tab goes back. The desktop consumes
   the Tab and hands the clipboard to the Mac brought forward. A host OS
   may reserve these keys. The menu works in that case too.
-* **Applications menu.** After Special, one item per app Mac profile in
+* **Applications menu.** After Special on Linux, or beside the switcher
+  when an app is active. One item per app Mac profile in
   `/etc/macbox/apps` (docs/app-macs.md), read when the menu opens; "No
   Applications" (disabled) when there are none. Only names that
   `macbox-app` accepts are listed, of regular files (no links) that are
   root's and that only root can write. Choosing one spawns `desk-app APP` as
   the session's user, which runs `doas -n macbox-app APP --fg`: the
-  application starts in a Mac of its own, in a window titled with its name,
-  from a snapshot after the first launch. The window goes when the
-  application quits. If the launch fails, desk-app shows macbox-app's last
+  application starts in a Mac of its own, from a snapshot after the first
+  launch. Its windows disappear when the application quits. If the launch fails, desk-app shows macbox-app's last
   lines in a note window. The desktop itself gives nobody root for this;
   the doas rule for macbox-app is the same as from a shell.
 * **Opening documents.** Finder can open a shared file in another
   Mac through Linux Toolbox ([app-macs.md](app-macs.md), section 6).
-* **Close box.** A click sends `EVENT CLOSE`; macbox (`video_desk.cpp`)
+* **Close box on a framed Mac.** A click sends `EVENT CLOSE`; macbox (`video_desk.cpp`)
   then, at the next idle point of Mac OS (the SynchIdleTime EMUL_OP, at
   task level, the same safe point as snapshots), points the return PC at a
   small piece of Mac code (`macbox_close_stub` in `asm_support.S`). That
@@ -545,11 +578,10 @@ and there is no Apple logo.
   10 of 10 pass.
 * `tools/appmacs/run-desktop-test.sh` (QEMU, `desktop macbox`, app Macs
   from the Applications menu; docs/app-macs.md): the menu lists SimpleText;
-  desk-app runs as the user; first launch takes the window snapshot, later
-  launches are clones (window 0.28 s after the menu choice); Command-Q and
-  the close box end it and the window goes; a bomb in one of two app Macs
-  ends only that one; a headless snapshot in the window variant is refused
-  and taken again; desk-app's note for a refused launch. 27 of 27 pass.
+  desk-app runs as the user. The first launch takes its snapshot offscreen.
+  The test drags a document, opens File > New over the desktop, closes one
+  document, and quits. It also checks crash isolation, snapshot replacement
+  and the error note for a refused launch.
   `make -C desktop test` also opens the Applications menu and chooses an
   item.
 

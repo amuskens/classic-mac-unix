@@ -34,7 +34,8 @@ class Desk:
             ["qemu-system-m68k", "-M", "q800", "-m", str(ram), "-kernel", kernel, "-initrd", initrd,
              "-append", "console=tty0 console=ttyS0 " + append, "-g", geometry,
              "-chardev", f"socket,id=s0,path={self.ser_path},server=on,wait=off,logfile={self.out}/serial.log",
-             "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", "user,model=dp83932"] + drives + ([] if interactive else ["-display", "none"]),
+             "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", "user,model=dp83932"] + drives +
+            (["-name", "Classic Mac Unix - Integrated desktop"] if interactive else ["-display", "none"]),
             stdin=subprocess.DEVNULL, stdout=open(f"{self.out}/qemu.out", "wb"), stderr=subprocess.STDOUT)
         self.ser = None
         self.ptr = [0, 0]

@@ -48,9 +48,10 @@ APPS_X, APPS_Y = 200, 10		# the Applications menu's title (desktop-test.py)
 SW = d.sw
 
 
-def choose_app(k=0):
-    d.ptr_to(APPS_X, APPS_Y); d.press(); time.sleep(1)
-    d.ptr_to(APPS_X + 10, 20 + 16 * k + 8); time.sleep(1)
+def choose_app(k=0, integrated=False):
+    x = SW - 150 if integrated else APPS_X
+    d.ptr_to(x, APPS_Y); d.press(); time.sleep(1)
+    d.ptr_to(x + 10, 20 + 16 * k + 8); time.sleep(1)
     d.release(); time.sleep(0.5)
 
 
@@ -69,7 +70,7 @@ def app_menu(item=None, shot=None):
 
 def bar_left(img):
     """left end of the Application menu's title (icon + name) in the bar"""
-    return leftmost_dark(img, SW // 2, SW - 6, 4, 16)
+    return leftmost_dark(img, SW - 120, SW - 6, 4, 16)
 
 
 rc = 1
@@ -91,7 +92,7 @@ try:
     step("the console Mac reaches the Finder in its window", ok, f"{time.time() - t0:.0f} s after power on")
     if not ok: d.screen("fail-console"); raise SystemExit
     if a.interactive:
-        note("Ready. Open Unix in the Finder and double-click Read Me.txt. Close QEMU to finish.")
+        note("Ready. Open Unix in Finder and double-click Read Me.txt. Try File > New in the desktop bar. Close QEMU to finish.")
         rc = d.qemu.wait()
         raise SystemExit
     time.sleep(8)
@@ -145,7 +146,7 @@ try:
         time.sleep(3)
 
     if "switch" in parts:
-        choose_app(0)
+        choose_app(0, integrated=True)
         ok2 = d.wait_log(LOG % 2, "startup application SimpleText running", 300)
         time.sleep(5)
         W1, W2 = d.window("SimpleText"), d.window("SimpleText 2")
