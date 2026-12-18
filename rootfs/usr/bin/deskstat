@@ -11,7 +11,7 @@ opt=$1
 printf "%5s %-10s %6s %6s %6s %6s %6s %6s\n" PID NAME RSS_K ANON FILE SHMEM UTIME STIME
 for d in /proc/[0-9]*; do
     n=$(awk '/^Name:/ { print $2 }' $d/status 2>/dev/null)
-    case "$n" in desk|deskclock|desktext|deskbench|macbox) ;; *) continue;; esac
+    case "$n" in desk|deskfinder|deskclock|desktext|deskbench|macbox) ;; *) continue;; esac
     mem=$(awk '/^(VmRSS|RssAnon|RssFile|RssShmem):/ { printf "%s ", $2 }' $d/status)
     set -- $(cut -d' ' -f14,15 $d/stat)
     printf "%5s %-10s %6s %6s %6s %6s %6s %6s\n" ${d#/proc/} $n $mem $1 $2

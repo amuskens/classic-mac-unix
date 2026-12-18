@@ -2,7 +2,8 @@
 
 An A/UX-style OS for 68k Macs: a current Linux kernel underneath, with classic
 Mac OS (System 7) running natively on the 68k CPU in one or more sandboxed
-"macbox" processes. The Finder in the first macbox is the desktop. Linux
+"macbox" processes. The desktop boot option runs a [Linux Finder](docs/desktop.md#linux-finder)
+alongside the original Mac Finder. Linux
 provides memory protection between boxes, restart on crash, real networking
 (TCP/IP, TLS proxy, SSH, file sharing) and drivers.
 

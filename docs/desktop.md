@@ -485,11 +485,55 @@ processes. Shut Down and Restart in the desktop's menu run as root today
 |---|---|
 | (nothing) | Linux console and serial shell, as before |
 | `macbox` | the Mac full screen (console login, `macbox-start`), as before |
-| `desktop` | the desktop (S49desktop) with the clock and Read Me; Mac OS from the menu (`desk-macos`) |
+| `desktop` | the desktop (S49desktop) with the clock and Linux Finder; Mac OS from the menu (`desk-macos`) |
 | `desktop macbox` | the desktop, and the console login's `macbox-start` runs the Mac in a window (the same disk preparation) |
 
 S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
 20 s. `/etc/desk/session` lists the programs the desktop starts.
+
+### Linux Finder
+
+The desktop session starts `deskfinder` under the login account. It owns
+the patterned background, desktop icons and Home window. The desktop server
+still draws the frames and menu bar. Click the background or a folder to
+bring back Finder's File, Edit, View, Label and Special menus. Read Me is
+available from the cube menu. With `desktop macbox`, the original System 7
+Finder runs in the separate Mac OS window and can handle Mac installers and
+HFS disks.
+
+Double-click Linux for `/`, Home for your home folder, Mac for `~/Mac`,
+Applications for the installed app Mac profiles or Trash for `~/.Trash`.
+Files placed on the desktop live in `~/Desktop`. Each folder opens once.
+Up to seven folder windows can be open alongside the desktop.
+
+| Action | How |
+|---|---|
+| Open an item or its enclosing folder | Double-click or Command-O, Command-Up for the parent |
+| Make a folder, rename, close | Command-N, Return, Command-W |
+| Inspect or find | Command-I shows size, modified time, Unix mode and owner. Command-F selects a matching name in this folder. |
+| Select items | Arrow keys, Shift-click, Command-A for all, Escape to clear |
+| Move or copy | Drag between folders, Option-drag to copy, Command-D to duplicate. Command-C and Command-V copy one item within Finder. |
+| Arrange icons | Drag to a free spot in icon view. Special > Clean Up resets positions. |
+| Make an alias | Command-M creates a symbolic link. Moving the original can break the link. |
+| Discard or restore | Drag to Trash or Command-Backspace. Select an item in Trash and use File > Put Away (Command-Y), or drag it to another folder. |
+| Erase discarded files | Special > Empty Trash, then confirm. Escape cancels. |
+
+View offers large and small icons, lists sorted by name, size, kind, date
+or label, and a switch for hidden Unix files. Label uses the
+`user.finder.label` extended attribute where supported and otherwise lasts
+for the open window. Finder hides Mac resource and metadata directories
+and transfers the matching `.rsrc` and `.finf` files with their data.
+Moves and Trash require the same filesystem. Existing destinations are
+never replaced. Folder size in Get Info is the directory entry size.
+
+Double-click a shared `.txt` or `.text` file to request SimpleText through
+the desktop's document router. This needs a configured app disk. Other
+small regular files open in the read-only text viewer, which displays the
+first 16 KiB. No Finder operation executes an arbitrary Linux file.
+
+For a demo, run `tools/appmacs/run-across-test.sh --interactive` with the
+System 7 disk and ROM installed. The demo uses temporary overlays and a
+RAM-backed home. Save anything important outside the demo before closing it.
 
 ## 10. What the prototype does
 
@@ -552,9 +596,17 @@ and there is no Apple logo.
 5. Clipboard between Macs and Linux clients: done (section 5,
    "Clipboard"); left: Cut/Copy/Paste in desktop text clients, PICT to PNG.
 6. Toolbox-look widgets for Linux clients (buttons, scroll bars, text fields,
-   standard file dialogs) in the client library; a Finder-like file window.
+   standard file dialogs) in the client library. Finder currently draws its own controls.
 
 ## 13. Tests and evidence
+
+Run `make -C desktop test` for host checks including file transfers and
+Trash. After building the kernel and initramfs, run
+`python3 tools/desktop/finder-test.py` from the repository root on macOS.
+Add `--apps` after preparing the two demo disks to test opening and
+reopening shared documents. Screenshots and logs go in `out/finder-test/`.
+
+The following measurements and screenshots predate Linux Finder.
 
 * `make -C desktop test` (host, no QEMU): scripted menu, drag, close box,
   palette change, polling; incremental painting is compared with a full

@@ -53,17 +53,20 @@ enum {
 #define DESK_WF_RAW	0x02	/* raw input: evdev key codes, absolute pointer while active; no desktop cursor over it */
 #define DESK_WF_NOCLOSE	0x04	/* no close box */
 
+#define DESK_WF_FINDER 0x10 /* receives Finder menu commands and drop targets */
+#define DESK_WF_DESKTOP 0x20 /* fixed, frameless background */
 #define DESK_WF_APP 0x08       /* app Mac, invisible until the first shape */
 
 /* event kinds */
 enum {
 	DESK_EV_MOUSE_DOWN = 1,	/* x, y in content coordinates; code = button (0 left) */
-	DESK_EV_MOUSE_UP,
+	DESK_EV_MOUSE_UP, /* Finder: value = drop window ID or 0, x/y relative to target */
 	DESK_EV_MOUSE_MOVE,	/* while a button is held in the content, or always for RAW windows */
 	DESK_EV_KEY,		/* code = evdev key code, value 1 down 0 up 2 repeat, ch = ASCII or 0 */
 	DESK_EV_ACTIVATE,	/* the window became the front window */
 	DESK_EV_DEACTIVATE,
-	DESK_EV_CLOSE,		/* close box clicked or session ending: the client decides */
+	DESK_EV_CLOSE, /* close window */
+	DESK_EV_MENU, /* code from finder.h */
 };
 
 /* modifier bits in desk_event.mods */
@@ -179,8 +182,8 @@ struct desk_flavor {
 };
 
 /*
- * Opening a document in an app Mac (docs/app-macs.md section 6): a Mac (its
- * macbox) asks the desktop to open the file PATH with the application APP,
+ * Opening a document in an app Mac (docs/app-macs.md section 6): a Mac or
+ * the Linux Finder asks the desktop to open the file PATH with the application APP,
  * an app Mac profile in /etc/macbox/apps. The desktop checks the request
  * (route.c) and runs `desk-app --open APP PATH [N]` as the session's user;
  * N is the launch of APP whose window is nearest the front, if any.

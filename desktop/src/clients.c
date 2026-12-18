@@ -25,7 +25,7 @@ int desk_clock_main(int argc, char **argv)
 		return 1;
 	palette_init();
 	const int W = 132, H = 150;
-	DeskWin *w = desk_window(&c, W, H, c.screen_w - W - 30, c.menubar_h + TITLE_H + 16, "Clock", 0);
+	DeskWin *w = desk_window(&c, W, H, c.screen_w - W - 110, c.menubar_h + TITLE_H + 16, "Clock", 0);
 	if (!w)
 		return 1;
 	Surface *s = &w->s;

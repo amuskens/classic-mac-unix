@@ -200,9 +200,12 @@ ttyS0/ttyS1; ttyS0 is the serial console during development).
 
 ### A Linux-side Finder with the Toolbox look
 
-A file manager that runs as a Linux program but draws its windows with the
-real Mac Toolbox through the Remote Toolbox, with features the 1990s Finder
-lacks:
+The [Linux Finder](desktop.md#linux-finder) now runs as a native desktop
+client, including folder windows, labels, Trash, Get Info and shared text
+documents in SimpleText. It works before any Mac starts. Rendering with the
+real Mac Toolbox through Remote Toolbox remains a possible later step.
+
+Further work beyond the System 7 feature set includes
 
 - path bar and typed paths, tabs, column view, Back/Forward;
 - fast search over the whole disk, including Linux files;
@@ -213,7 +216,7 @@ lacks:
 
 How it fits:
 
-- **It needs Remote Toolbox phase 2:** Linux programs owning Mac windows, lists and
+- **Toolbox rendering would need Remote Toolbox phase 2:** Linux programs owning Mac windows, lists and
   events. Phase 1 (dialogs, clipboard) is on main; phase 2 is a design only
   ([remote-toolbox.md](remote-toolbox.md)).
 - **It could be the Finder Mac's startup application** instead of the real

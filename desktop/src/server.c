@@ -360,6 +360,7 @@ void plat_event(Win *w, struct desk_event *ev)
 		}
 		return;
 	}
+	if (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MOUSE_UP) ev->mods = mods;
 	if (ev->kind == DESK_EV_KEY) w->ev_keys++;
 	else if (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MOUSE_UP) w->ev_buttons++;
 	else if (ev->kind == DESK_EV_MOUSE_MOVE) w->ev_moves++;
@@ -369,7 +370,7 @@ void plat_event(Win *w, struct desk_event *ev)
 		clip_offer(w);
 	else if (ev->kind == DESK_EV_DEACTIVATE)
 		clip_deactivate(&w->cl->clip, now_ms());
-	else if (ev->kind == DESK_EV_MOUSE_DOWN || (ev->kind == DESK_EV_KEY && ev->value))
+	else if (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MENU || (ev->kind == DESK_EV_KEY && ev->value))
 		clip_used(&w->cl->clip);	/* the user works in it: it may set the clipboard */
 	ev->h.type = DESK_EVENT;
 	ev->h.len = sizeof *ev;
@@ -497,10 +498,19 @@ static void new_window(Client *c, struct desk_new_window *m)
 		send_error(c, EPERM, "a Mac has one window");
 		return;
 	}
+	int desktop = m->flags == (DESK_WF_FINDER | DESK_WF_DESKTOP | DESK_WF_NOCLOSE) &&
+	              w == screen.w && h == screen.h - MENUBAR_H;
+	if (desktop) {
+		for (int i = 0; i < wm_nwins; i++)
+			if (wm_wins[i]->flags & DESK_WF_DESKTOP) {
+				send_error(c, EBUSY, "desktop already open");
+				return;
+			}
+	}
 	int app = (m->flags & (DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW)) ==
 	          (DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW);
 	if (w < 16 || h < 16 || w > screen.w || h > screen.h ||
-	    (app ? (w > 1280 || h > 1024 || h < MENUBAR_H) : w * h > MAX_WIN_PIXELS)) {
+	    (app ? (w > 1280 || h > 1024 || h < MENUBAR_H) : (!desktop && w * h > MAX_WIN_PIXELS))) {
 		send_error(c, EINVAL, "bad window size");
 		return;
 	}
@@ -528,6 +538,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	}
 	m->title[DESK_TITLE_LEN - 1] = 0;
 	int flags = m->flags & (DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE);
+	if (desktop || m->flags == DESK_WF_FINDER) flags = m->flags;
 	/* a raw window is a Mac's (also with the sandbox off, when no cgroup
 	 * says so): the clipboard's Mac rules apply to its client */
 	if (app)
@@ -612,7 +623,7 @@ static int app_profile_ok(const char *name)
 	return lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & (S_IWGRP | S_IWOTH));
 }
 
-/* A Mac asks to open a document in an app Mac (DESK_OPEN; route.c has the
+/* A Mac or the Linux Finder asks to open a document in an app Mac (DESK_OPEN; route.c has the
  * rules). The desktop runs `desk-app --open APP PATH [N]` as the session's
  * user, without a shell; N is the launch of APP whose window is nearest the
  * front (desk-app checks that it runs, else starts a new one). That window
@@ -621,7 +632,10 @@ static int app_profile_ok(const char *name)
 static void open_message_in(Client *c, const void *msg, size_t n)
 {
 	char app[DESK_APP_LEN], path[DESK_OPEN_PATH];
-	int err = route_check(&c->route, msg, n, c->clip.is_mac, client_front(c) && c->clip.used,
+	int finder = 0;
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->cl == c && (wm_wins[i]->flags & DESK_WF_DESKTOP)) finder = 1;
+	int err = route_check(&c->route, msg, n, c->clip.is_mac || finder, client_front(c) && c->clip.used,
 			      sess_uid ? sess_home : "/root", now_ms(), app, path);
 	if (!err && !app_profile_ok(app)) {
 		err = ENOENT;
@@ -631,8 +645,8 @@ static void open_message_in(Client *c, const void *msg, size_t n)
 	if (err) {
 		if (c->route.refused <= 5 || c->route.refused % 100 == 0)
 			LOG("refused to open a document for %s (pid %d): %s (%u refused)", c->name, c->pid,
-			    err == EPERM ? (c->clip.is_mac ? "its window is not in front, or the user has not used it"
-						 : "not a Mac") :
+			    err == EPERM ? (c->clip.is_mac || finder ? "its window is not in front, or the user has not used it"
+						 : "not a Mac or Finder") :
 			    err == EBUSY ? "too often" : err == ENOENT ? "no such application profile" : "malformed",
 			    c->route.refused);
 		send_error(c, err, "open refused");

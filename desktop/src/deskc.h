@@ -4,6 +4,7 @@
 #ifndef DESK_CLIENT_H
 #define DESK_CLIENT_H
 
+#include <stddef.h>
 #include "gfx.h"
 #include "deskproto.h"
 

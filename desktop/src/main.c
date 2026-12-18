@@ -2,6 +2,7 @@
  * main.c - one static binary for the desktop and its clients (busybox
  * style), so all processes share one copy of the program text in memory:
  *   desk       the server        (also: desk server ...)
+ *   deskfinder  file manager      (also: desk finder)
  *   deskclock  clock client      (also: desk clock)
  *   desktext   text window       (also: desk text FILE)
  *   deskbench  polling benchmark (also: desk bench MODE SECONDS)
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
+int desk_finder_main(void);
 int desk_server_main(int argc, char **argv);
 int desk_clock_main(int argc, char **argv);
 int desk_text_main(int argc, char **argv);
@@ -23,6 +25,8 @@ int main(int argc, char **argv)
 		argc--;
 		argv++;
 	}
+	if (!strcmp(name, "deskfinder") || !strcmp(name, "finder"))
+		return desk_finder_main();
 	if (!strcmp(name, "deskclock") || !strcmp(name, "clock"))
 		return desk_clock_main(argc, argv);
 	if (!strcmp(name, "desktext") || !strcmp(name, "text"))

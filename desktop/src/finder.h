@@ -1,0 +1,42 @@
+#ifndef DESK_FINDER_H
+#define DESK_FINDER_H
+/* Commands are sent to the focused Finder window. All filesystem work
+ * belongs to the session user, never to the privileged desktop server. */
+enum {
+	F_NEW = 400,
+	F_OPEN,
+	F_PARENT,
+	F_INFO,
+	F_RENAME,
+	F_DUP,
+	F_ALIAS,
+	F_PUTBACK,
+	F_FIND,
+	F_TRASH,
+	F_COPY,
+	F_PASTE,
+	F_ALL,
+	F_ICONS,
+	F_SMALL,
+	F_NAME,
+	F_SIZE,
+	F_KIND,
+	F_DATE,
+	F_LABEL,
+	F_UNIX,
+	F_CLEAN,
+	F_EMPTY,
+	F_HOME,
+	F_REFRESH,
+	F_LABEL0,
+	F_LABEL7 = F_LABEL0 + 7
+};
+#define FIND_PATH 1024
+int find_join(char *out, const char *dir, const char *leaf);
+int find_transfer(const char *src, const char *dst, int copy);
+int find_trash(const char *src, const char *trash);
+int find_recover(const char *src, const char *trash, const char *target);
+int find_restore(const char *src, const char *trash);
+int find_empty(const char *trash);
+int find_name_ok(const char *name);
+#endif

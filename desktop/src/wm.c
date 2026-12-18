@@ -97,6 +97,51 @@ typedef struct {
 	Rect box;		/* pulled-down box, without shadow */
 } Menu;
 
+#include "finder.h"
+static Menu alternate[] = {
+	{ "File", {
+		{ "New Folder", F_NEW, 1 },
+		{ "Open", F_OPEN, 1 },
+		{ "Enclosing Folder", F_PARENT, 1 },
+		{ "Close Window", CMD_CLOSE, 1 }, { "-", 0, 0 },
+		{ "Get Info", F_INFO, 1 },
+		{ "Rename...", F_RENAME, 1 },
+		{ "Duplicate", F_DUP, 1 },
+		{ "Make Alias", F_ALIAS, 1 },
+		{ "Put Away", F_PUTBACK, 1 },
+		{ "Find...", F_FIND, 1 },
+		{ "Move to Trash", F_TRASH, 1 }, }, 12 },
+	{ "Edit", {
+		{ "Copy", F_COPY, 1 },
+		{ "Paste", F_PASTE, 1 },
+		{ "Select All", F_ALL, 1 }, { "-", 0, 0 },
+		{ "Show Clipboard", CMD_SHOWCLIP, 1 }, }, 5 },
+	{ "View", {
+		{ "by Icon", F_ICONS, 1 },
+		{ "by Small Icon", F_SMALL, 1 },
+		{ "by Name", F_NAME, 1 },
+		{ "by Size", F_SIZE, 1 },
+		{ "by Kind", F_KIND, 1 },
+		{ "by Date", F_DATE, 1 },
+		{ "by Label", F_LABEL, 1 }, { "-", 0, 0 },
+		{ "Show / Hide Unix Files", F_UNIX, 1 }, }, 9 },
+	{ "Label", {
+		{ "None", F_LABEL0 + 0, 1 },
+		{ "Essential", F_LABEL0 + 1, 1 },
+		{ "Hot", F_LABEL0 + 2, 1 },
+		{ "In Progress", F_LABEL0 + 3, 1 },
+		{ "Cool", F_LABEL0 + 4, 1 },
+		{ "Personal", F_LABEL0 + 5, 1 },
+		{ "Project 1", F_LABEL0 + 6, 1 },
+		{ "Project 2", F_LABEL0 + 7, 1 }, }, 8 },
+	{ "Special", {
+		{ "Clean Up", F_CLEAN, 1 },
+		{ "Empty Trash...", F_EMPTY, 1 },
+		{ "Refresh", F_REFRESH, 1 },
+		{ "Home", F_HOME, 1 }, { "-", 0, 0 },
+		{ "Restart", CMD_RESTART, 1 },
+		{ "Shut Down", CMD_SHUTDOWN, 1 }, }, 7 },
+};
 static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
 		  { "Terminal", CMD_TERMINAL, 1 }, { "Clock", CMD_CLOCK, 1 },
@@ -107,6 +152,7 @@ static Menu menus[] = {
 		    { "Show Clipboard", CMD_SHOWCLIP, 1 } }, 8 },
 	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
 		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
+	{ "" }, { "" }, /* space for Finder menus */
 	{ APPS_MENU, { { "No Applications", 0, 0 } }, 1 },	/* filled when it opens (apps_menu_fill) */
 	{ WINDOWS_MENU, { { 0 } }, 0 },	/* filled when it opens (windows_menu_fill) */
 };
@@ -258,6 +304,13 @@ static void cursor_update(void)
 static void draw_desktop(Rect clip)
 {
 	gfx_set_clip(wm_screen, clip);
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if (w->flags & DESK_WF_DESKTOP) {
+			gfx_blit(wm_screen, 0, MENUBAR_H, w->buf, w->stride, w->bw, w->bh, NULL);
+			return;
+		}
+	}
 	gfx_pattern(wm_screen, clip, desk_pat, C_DESK_FG, C_DESK_BG);
 }
 
@@ -266,6 +319,7 @@ static void layout_menus(void)
 	int x = 10;
 	for (int i = 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
+		if (i < APPSMENU && m->title && !*m->title) { m->trect = (Rect){0}; continue; }
 		if (m->title == WINDOWS_MENU) {
 			m->trect = appmenu_trect();
 		} else {
@@ -461,6 +515,7 @@ static int layer_pieces(Piece *p, int max)
 	p[n++] = (Piece){ { 0, 0, wm_screen->w, MENUBAR_H }, 1, NULL };
 	for (int i = 0; i < wm_nwins && n + 3 <= max; i++) {
 		Win *w = wm_wins[i];
+		if (w->flags & DESK_WF_DESKTOP) continue;
 		if (w->flags & DESK_WF_APP) {
 			for (int k = 0; k < w->nrects && n < max; k++)
 				p[n++] = (Piece){ w->rects[k], 4, w };
@@ -630,7 +685,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		/* Leave the left side free for app documents on wide desktops. */
 		if ((flags & (DESK_WF_NOCLOSE | DESK_WF_RAW)) == (DESK_WF_NOCLOSE | DESK_WF_RAW) &&
 		    wm_screen->w - w >= 640 && wm_screen->h - h >= 250) {
-			x = wm_screen->w - w - 4;
+			x = wm_screen->w - w - 100;
 			y = wm_screen->h - h - 4;
 		}
 		if (x + w + 2 > wm_screen->w) x = wm_screen->w - w - 2;
@@ -639,6 +694,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		if (y < MENUBAR_H + TITLE_H) y = MENUBAR_H + TITLE_H;
 	}
 	clamp_origin(win, &x, &y);
+	if (flags & DESK_WF_DESKTOP) { x = 0; y = MENUBAR_H; }
 	win->content = rect_make(x, y, w, h);
 	Win *old = wm_front();
 	memmove(wm_wins + 1, wm_wins, wm_nwins * sizeof wm_wins[0]);
@@ -668,7 +724,7 @@ void wm_destroy(Win *w)
 	memmove(wm_wins + i, wm_wins + i + 1, (wm_nwins - i - 1) * sizeof wm_wins[0]);
 	wm_nwins--;
 	if (track_win == w) {
-		if (tracking == TR_DRAG)
+		if (tracking == TR_DRAG || tracking == TR_CONTENT)
 			outline_hide();
 		tracking = TR_NONE;
 		track_win = NULL;
@@ -792,7 +848,7 @@ static void clamp_origin(Win *w, int *x, int *y)
 
 void wm_move(Win *w, int x, int y)
 {
-	if (w->flags & DESK_WF_APP) return;
+	if (w->flags & (DESK_WF_APP | DESK_WF_DESKTOP)) return;
 	clamp_origin(w, &x, &y);
 	Rect old = win_bounds(w);
 	w->content = rect_make(x, y, w->bw, w->bh);
@@ -894,10 +950,21 @@ static void windows_menu_fill(void)
 static void appmenu_update(void)
 {
 	Win *f = wm_front();
-	const char *t = f ? (f->title[0] ? f->title : "(untitled)") : "";
-	if (!strcmp(t, appmenu_name))
-		return;
+	static int finder;
+	int next = f && (f->flags & DESK_WF_FINDER);
+	const char *t = next ? "Finder" : f ? (f->title[0] ? f->title : "(untitled)") : "";
 	static Rect native_apps;
+	if (finder != next) {
+		finder = next;
+		for (int i = 0; i < 5; i++) {
+			Menu tmp = menus[i + 1];
+			menus[i + 1] = alternate[i];
+			alternate[i] = tmp;
+		}
+		layout_menus();
+		native_apps = menus[APPSMENU].trect;
+	} else if (!strcmp(t, appmenu_name))
+		return;
 	if (!native_apps.x1) native_apps = menus[APPSMENU].trect;
 	snprintf(appmenu_name, sizeof appmenu_name, "%s", t);
 	menus[WINMENU].trect = appmenu_trect();
@@ -1085,6 +1152,7 @@ static void outline_hide(void)
 	screen_end(ol_rect);
 }
 
+static Win *window_at(int x, int y);
 static void send_mouse(Win *w, int kind, int button, uint32_t now)
 {
 	struct desk_event ev;
@@ -1100,6 +1168,15 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 	ev.x = x;
 	ev.y = y;
 	ev.code = button;
+	/* On release report a drop only within the same Finder connection. */
+	if (kind == DESK_EV_MOUSE_UP && (w->flags & DESK_WF_FINDER)) {
+		Win *target = window_at(wm_ptr_x, wm_ptr_y);
+		if (target && target->cl == w->cl && rect_contains(target->content, wm_ptr_x, wm_ptr_y)) {
+			ev.value = target->id;
+			ev.x = wm_ptr_x - target->content.x0;
+			ev.y = wm_ptr_y - target->content.y0;
+		}
+	}
 	ev.time_ms = now;
 	w->last_input = now;
 	if (w->next_poll > now + 30)
@@ -1132,7 +1209,12 @@ static void pointer_moved(uint32_t now)
 		break;
 	}
 	case TR_CONTENT:
-		send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
+		if (track_win->flags & DESK_WF_FINDER) {
+			outline_hide();
+			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6)
+				outline_show(rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32));
+		} else
+			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
 		break;
 	default: {
 		Win *f = wm_front();
@@ -1165,10 +1247,12 @@ void wm_mouse_rel(int dx, int dy, uint32_t now)
 
 static Win *window_at(int x, int y)
 {
+	Win *desktop = NULL;
 	for (int i = 0; i < wm_nwins; i++)
-		if ((wm_wins[i]->flags & DESK_WF_APP) ? app_contains(wm_wins[i], x, y) : rect_contains(win_frame(wm_wins[i]), x, y))
+		if (wm_wins[i]->flags & DESK_WF_DESKTOP) desktop = wm_wins[i];
+		else if ((wm_wins[i]->flags & DESK_WF_APP) ? app_contains(wm_wins[i], x, y) : rect_contains(win_frame(wm_wins[i]), x, y))
 			return wm_wins[i];
-	return NULL;
+	return desktop;
 }
 
 static void start_drag(Win *w)
@@ -1201,7 +1285,7 @@ void wm_button(int button, int down, uint32_t now)
 			wm_select(w);
 			if (in_title)
 				start_drag(w);
-			return;
+			if (in_title || !(w->flags & DESK_WF_FINDER)) return;
 		}
 		if (in_title) {
 			if (!(w->flags & DESK_WF_NOCLOSE) && rect_contains(rect_inset(close_box(w), -2), wm_ptr_x, wm_ptr_y)) {
@@ -1213,6 +1297,8 @@ void wm_button(int button, int down, uint32_t now)
 				start_drag(w);
 		} else if (rect_contains(w->content, wm_ptr_x, wm_ptr_y)) {
 			tracking = TR_CONTENT;
+			drag_dx = wm_ptr_x;
+			drag_dy = wm_ptr_y;
 			track_win = w;
 			w->button_down = 1;
 			send_mouse(w, DESK_EV_MOUSE_DOWN, button, now);
@@ -1241,7 +1327,11 @@ void wm_button(int button, int down, uint32_t now)
 			paint(ir);
 		}
 		menu_close();
-		if (cmd == CMD_CLOSE) {
+		if (cmd >= F_NEW && cmd <= F_LABEL7) {
+			Win *f = wm_front();
+			struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
+			if (f && (f->flags & DESK_WF_FINDER)) plat_event(f, &ev);
+		} else if (cmd == CMD_CLOSE) {
 			Win *f = wm_front();
 			if (f) send_simple(f, DESK_EV_CLOSE);
 		} else if (cmd >= CMD_APP && cmd < CMD_APP + MAX_ITEMS) {
@@ -1271,6 +1361,7 @@ void wm_button(int button, int down, uint32_t now)
 		}
 		break;
 	case TR_CONTENT:
+		outline_hide();
 		w->button_down = 0;
 		send_mouse(w, DESK_EV_MOUSE_UP, button, now);
 		break;
@@ -1443,6 +1534,7 @@ static void poll_window(Win *w)
 	}
 	for (int i = 0; i < wm_nwins && wm_wins[i] != w; i++) {
 		Win *a = wm_wins[i];
+		if (a->flags & DESK_WF_DESKTOP) continue;
 		if (a->flags & DESK_WF_APP) {
 			for (int j = 0; j < a->nrects; j++) region_subtract(&vis, a->rects[j]);
 		} else region_subtract(&vis, win_bounds(a));
