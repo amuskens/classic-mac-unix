@@ -11,6 +11,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p out
+if [ "${1:-}" = --interactive ]; then
+    session=$(mktemp -d out/across-demo.XXXXXX)
+    trap 'rm -rf "$session"' EXIT
+    scripts/install-mac-apps.sh --copy "$session/console.dsk"
+    tools/appmacs/mkfinderbase.sh images/system753.dsk "$session/apps.dsk"
+    ${HEAVY:-} python3 tools/appmacs/across-test.py --interactive --finder --out "$session" \
+        --disk "$session/console.dsk" --base "$session/apps.dsk"
+    exit
+fi
 if [ ! -f out/appbase.dsk ] || [ images/system753.dsk -nt out/appbase.dsk ] || [ tools/appmacs/mkappdisk.sh -nt out/appbase.dsk ]; then
     tools/appmacs/mkappdisk.sh images/system753.dsk out/appbase.dsk ":Apple Extras:SimpleText"
 fi
@@ -20,10 +29,4 @@ if [ ! -f out/across-console.dsk ] || [ tools/toolbox/main.c -nt out/across-cons
     scripts/install-mac-apps.sh --copy out/across-console.dsk
 fi
 H=${HEAVY:-}
-if [ "${1:-}" = --interactive ]; then
-    session=$(mktemp -d out/across-demo.XXXXXX)
-    trap 'rm -rf "$session"' EXIT
-    $H python3 tools/appmacs/across-test.py --interactive --out "$session"
-    exit
-fi
 exec $H python3 tools/appmacs/across-test.py --out "${1:-out/across-test}" --parts "${2:-switch,open}"

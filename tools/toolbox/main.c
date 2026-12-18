@@ -1129,6 +1129,49 @@ static void Serve(long len)
 	gDeadline = gR.timeout ? TickCount() + (long)(gR.timeout > 86400 ? 86400 : gR.timeout) * 60 : 0;
 	memset(gUText, 0, sizeof gUText);
 	ReplyBegin(gR.id);
+	if (gR.type == RTB_T_APPLE) {
+		/* Restrict the request to a single item in the real Apple Menu
+		 * Items folder. The agent's menus may be inactive in the background. */
+		short vol;
+		long parent;
+		FSSpec spec;
+		Str255 name;
+		if (!gR.name.n || gR.name.n > 31 || memchr(gR.name.p, ':', gR.name.n) ||
+		    memchr(gR.name.p, 0, gR.name.n)) {
+			ReplySend(RTB_E_PROTO);
+			return;
+		}
+		PStrN(name, gR.name.p, gR.name.n);
+		if (FindFolder(-32768 /* kOnSystemDisk */, kAppleMenuFolderType, false, &vol, &parent) ||
+		    FSMakeFSSpec(vol, parent, name, &spec)) {
+			Log("Apple menu item not found");
+			ReplySend(RTB_E_PROTO);
+			return;
+		}
+		/* Let the Finder resolve aliases, folders and desk accessories.
+		 * OpenDeskAcc alone only works from an active application's menu. */
+		OSType finder = 'MACS';
+		AEDesc target = { typeNull, NULL }, list = { typeNull, NULL };
+		AppleEvent ev = { typeNull, NULL }, reply = { typeNull, NULL };
+		OSErr err = AECreateDesc(typeApplSignature, &finder, sizeof finder, &target);
+		if (!err) err = AECreateAppleEvent('aevt', 'odoc', &target, kAutoGenerateReturnID,
+		                                   kAnyTransactionID, &ev);
+		if (!err) err = AECreateList(NULL, 0, false, &list);
+		if (!err) err = AEPutPtr(&list, 0, typeFSS, &spec, sizeof spec);
+		if (!err) err = AEPutParamDesc(&ev, keyDirectObject, &list);
+		if (!err) {
+			HandToFinder();
+			err = AESend(&ev, &reply, kAENoReply | kAECanInteract, kAENormalPriority,
+			             kAEDefaultTimeout, NULL, NULL);
+		}
+		AEDisposeDesc(&reply);
+		AEDisposeDesc(&ev);
+		AEDisposeDesc(&list);
+		AEDisposeDesc(&target);
+		Log(err ? "Apple menu event failed" : "Apple menu event sent to Finder");
+		ReplySend(err ? RTB_E_PROTO : RTB_OK);
+		return;
+	}
 	if (gR.type == RTB_T_OPEN_DOCS) {	/* no UI: stays in the background */
 		OpenDocs();
 		return;

@@ -46,6 +46,7 @@ macfile open [--type TYPE]... [--dir DIR] [--mac]            # prints a Linux pa
 macfile save [--name NAME] [--prompt TEXT] [--dir DIR] [--mac]
 maccopy [--desk|--mac] [TEXT...]   # no TEXT: copies standard input
 macpaste [--desk|--mac]            # prints the clipboard's text
+mactool apple Calculator # open an installed Apple Menu Item via Finder
 mactool ping             # is macbox / the agent there?
 ```
 
@@ -141,12 +142,18 @@ All integers big-endian. One frame:
 | 20 | n | fields: `u16 tag, u16 len, len bytes`, repeatable, in order |
 
 Types: `ALERT 1, ASK 2, DIALOG 3, FILE_OPEN 4, FILE_SAVE 5` (UI requests,
-forwarded to the Mac agent), `CLIP_SYNC 6` (macbox -> agent only),
+forwarded to the Mac agent), `CLIP_SYNC 6` and `OPEN_DOCS 7` (macbox to
+agent only), `APPLE 8` (one NAME in the Apple Menu Items folder),
 `CLIP_SET 32, CLIP_GET 33, PING 34` (answered by macbox), `REPLY 64`,
 `CANCEL 65` (macbox -> agent). Tags below `0x40` are strings (UTF-8 on the
 socket, MacRoman on the Mac side), the rest integers. The full list with
 sizes is in `rtb_proto.h`.
 
+* **Apple menu.** The agent resolves a single Mac filename of up to 31
+  bytes in the system Apple Menu Items folder, rejecting NULs and colons.
+  It sends an open-documents Apple event to Finder. Success means the
+  event was sent. The Finder handles launching and resolving aliases.
+  The Linux menu uses `mactool apple --mac` for raw MacRoman names.
 * **Versioning.** A frame with another version gets `RTB_E_VERSION` and the
   connection is closed. New fields may be added within a version (unknown
   ones are refused by macbox, so a newer tool talking to an older macbox

@@ -40,6 +40,7 @@ enum {
 	DESK_CLIP_WANT,		/* desk_hdr: send me the clipboard when my window comes to the front */
 	DESK_OPEN,		/* desk_open: open a document in an app Mac (rules: route.c); DESK_ERROR if refused */
 	DESK_SHAPE,		/* desk_shape: visible regions of an app Mac */
+	DESK_APPLE_ITEM, /* desk_apple_item: Finder desktop only */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -95,6 +96,12 @@ struct desk_hello {
 	struct desk_hdr h;
 	uint32_t version;
 	char name[32];
+};
+
+struct desk_apple_item {
+	struct desk_hdr h;
+	char name[DESK_TITLE_LEN]; /* single HFS leaf, MacRoman */
+	uint8_t pixels[256], mask[32];
 };
 
 struct desk_welcome {

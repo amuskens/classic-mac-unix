@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "finder.h"
 #include "deskc.h"
+#include "finder_mac.h"
 #include <dirent.h>
 #include <errno.h>
 #include <linux/input.h>
@@ -25,6 +26,7 @@ typedef struct {
 	char name[256];
 	const char *shortcut;
 	struct stat st;
+	MacInfo mac;
 	int selected, label;
 	int placed, x, y; /* free placement in icon view */
 } Item;
@@ -65,9 +67,13 @@ static int reserved(const char *p)
 }
 static const char *kind(const Item *i)
 {
+	if (!memcmp(i->mac.type, "APPL", 4))
+		return "Application";
+	if (!memcmp(i->mac.type, "dfil", 4))
+		return "Accessory";
 	if (i->shortcut == trash)
 		return "Trash";
-	if (i->shortcut && !strcmp(i->shortcut, "/"))
+	if (i->shortcut && (!strcmp(i->shortcut, "/") || !strcmp(i->shortcut, MAC_VOLUME)))
 		return "Disk";
 	if (S_ISLNK(i->st.st_mode))
 		return "Alias";
@@ -124,17 +130,32 @@ static int add(View *v, const char *name, const char *target)
 	char p[FIND_PATH];
 	if (path_of(v, i, p) || lstat(p, &i->st))
 		return 0;
+	if (mac_volume(i->st.st_dev) || below(p, share) || below(p, APPS) || below(p, home)) {
+		mac_info(p, &i->st, &i->mac);
+		if (i->mac.invisible && !v->hidden) {
+			free(i->mac.icon);
+			return 0;
+		}
+	}
 	unsigned char label;
 	if (!target && lgetxattr(p, "user.finder.label", &label, 1) == 1 && label < 8)
 		i->label = label;
 	v->count++;
 	return 0;
 }
+static void free_items(Item *items, int n)
+{
+	for (int k = 0; k < n; k++)
+		free(items[k].mac.icon);
+	free(items);
+}
 static void scan(View *v)
 {
 	DIR *d = opendir(v->path);
 	if (!d) {
-		v->count = 0;
+		free_items(v->items, v->count);
+		v->items = NULL;
+		v->count = v->capacity = 0;
 		message(v, strerror(errno));
 		return;
 	}
@@ -152,6 +173,8 @@ static void scan(View *v)
 		add(v, "Mac", share);
 		add(v, "Applications", APPS);
 		add(v, "Trash", trash);
+		if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev))
+			add(v, "Macintosh HD", MAC_VOLUME);
 	}
 	struct dirent *e;
 	while ((e = readdir(d))) {
@@ -179,7 +202,7 @@ static void scan(View *v)
 				}
 			}
 		}
-	free(old);
+	free_items(old, count);
 	order = v->mode;
 	if (v != views && v->count)
 		qsort(v->items, v->count, sizeof(Item), compare);
@@ -192,6 +215,18 @@ static void box(Surface *s, int x, int y, int w, int h, int color)
 }
 static void icon(Surface *s, Item *i, int x, int y, int small)
 {
+	if (i->mac.icon) {
+		struct MacIcon *ic = i->mac.icon;
+		Byte *im = small ? ic->small : ic->image, *mask = small ? ic->smask : ic->mask;
+		int w = small ? 16 : 32;
+		for (int j = 0; j < w * w; j++)
+			if (mask[j / 8] & (128 >> (j % 8))) {
+				int px = x + j % w, py = y + j / w;
+				if (rect_contains(s->clip, px, py))
+					s->pix[py * s->stride + px] = im[j] ^ (i->selected ? 255 : 0);
+			}
+		return;
+	}
 	int blue = palette_nearest(151, 192, 246), light = palette_nearest(213, 233, 255);
 	int folder = S_ISDIR(i->st.st_mode);
 	if (small) {
@@ -207,7 +242,7 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 		}
 		box(s, x + 12, y + 1, 8, 5, C_GRAY3);
 		box(s, x + 3, y + 4, 26, 5, C_GRAY1);
-	} else if (i->shortcut && !strcmp(i->shortcut, "/")) {
+	} else if (i->shortcut && (!strcmp(i->shortcut, "/") || !strcmp(i->shortcut, MAC_VOLUME))) {
 		for (int k = 0; k < 12; k++)
 			gfx_hline(s, x + 6 - k / 2, x + 26 + k / 2, y + 5 + k, k ? C_GRAY2 : C_BLACK);
 		gfx_line(s, x + 6, y + 5, x + 1, y + 16, C_BLACK);
@@ -406,7 +441,7 @@ static void close_view(View *v)
 	request(v, DESK_DESTROY);
 	munmap(v->win->s.pix, v->win->size);
 	free(v->win);
-	free(v->items);
+	free_items(v->items, v->count);
 	*v = (View){0};
 }
 static int open_folder(const char *path, int background)
@@ -483,6 +518,14 @@ static void info(View *v, Item *i)
 	char stamp[64];
 	strftime(stamp, sizeof stamp, "%d %b %Y, %H:%M", localtime(&i->st.st_mtime));
 	v->dialog = F_INFO;
+	if (i->mac.type[0] || i->mac.size) {
+		snprintf(
+		    v->prompt, sizeof v->prompt,
+		    "%s\n%.4s / %.4s    %s %s\nData %lld bytes    Resources %u bytes\n%d resources    %s",
+		    i->name, i->mac.type, i->mac.creator, kind(i), i->mac.version, (long long)i->st.st_size,
+		    (unsigned)i->mac.size, i->mac.resources, stamp);
+		return;
+	}
 	snprintf(v->prompt, sizeof v->prompt,
 		 "%s\n%s, %lld bytes    Mode %04o    Owner %u\nModified %s\n%.126s", i->name, kind(i),
 		 (long long)i->st.st_size, i->st.st_mode & 07777, (unsigned)i->st.st_uid, stamp, v->path);
@@ -504,11 +547,36 @@ static void open_item(View *v, Item *i)
 		info(v, i);
 		return;
 	}
+	/* ExtFS can finish writing sidecars after the data file appears. */
+	if (below(p, share)) {
+		free(i->mac.icon);
+		i->mac = (MacInfo){0};
+		mac_info(p, &st, &i->mac);
+	}
 	const char *ext = strrchr(p, '.');
 	int simple = below(p, share) && ext && (!strcasecmp(ext, ".txt") || !strcasecmp(ext, ".text")) &&
 		     !S_ISLNK(i->st.st_mode);
-	int app = !strcmp(v->path, APPS);
-	if (simple) {
+	const char *app = !strcmp(v->path, APPS) ? i->name : NULL;
+	if (!app && (!memcmp(i->mac.type, "APPL", 4) || !memcmp(i->mac.type, "adrp", 4))) {
+		if (!memcmp(i->mac.creator, "8BIM", 4))
+			app = "Photoshop";
+		else if (!memcmp(i->mac.creator, "ttxt", 4))
+			app = "SimpleText";
+		if (!app) {
+			message(v, "This Mac application has no Linux launch profile.");
+			return;
+		}
+		char profile[FIND_PATH];
+		if (find_join(profile, APPS, app) || access(profile, R_OK)) {
+			message(v, "The Mac application profile is not installed.");
+			return;
+		}
+	}
+	if (!app && !st.st_size && (i->mac.size || below(p, share))) {
+		info(v, i);
+		return;
+	}
+	if (simple && !app) {
 		struct desk_open m = {.h = {DESK_OPEN, sizeof m, 0}, .app = "SimpleText"};
 		if (strlen(p) >= sizeof m.path) {
 			message(v, "This path is too long to open in SimpleText.");
@@ -529,7 +597,7 @@ static void open_item(View *v, Item *i)
 	else if (!pid) {
 		close(conn.fd);
 		if (app)
-			execlp("desk-app", "desk-app", i->name, (char *)NULL);
+			execlp("desk-app", "desk-app", app, (char *)NULL);
 		else
 			execlp("desktext", "desktext", "-t", i->name, p, (char *)NULL);
 		_exit(127);
@@ -815,6 +883,7 @@ static void mouse(View *v, struct desk_event e)
 	if (e.kind == DESK_EV_MOUSE_UP) {
 		if (v->drag < 0)
 			return;
+		int snapshot = v->drag < v->count && mac_volume(v->items[v->drag].st.st_dev);
 		View *to = lookup(e.value);
 		v->drag = -1;
 		if (!to || (to == v && abs(x - v->x) + abs(y - v->y) < 6))
@@ -853,7 +922,7 @@ static void mouse(View *v, struct desk_event e)
 		else if (below(path, trash))
 			message(v, "Drop items on the Trash icon.");
 		else
-			apply(v, e.mods & DESK_MOD_ALT ? F_PASTE : F_OPEN, path);
+			apply(v, ((e.mods & DESK_MOD_ALT) || snapshot) ? F_PASTE : F_OPEN, path);
 		return;
 	}
 	if (v->dialog) {
@@ -897,6 +966,32 @@ static void mouse(View *v, struct desk_event e)
 	v->x = x;
 	v->y = y;
 }
+/* Send only names and flattened icons to the window manager. All HFS
+ * parsing is done here, under the session account. */
+static void apple_items(void)
+{
+	View menu = {.mode = F_NAME};
+	strcpy(menu.path, MAC_VOLUME "/System Folder/Apple Menu Items");
+	scan(&menu);
+	for (int k = 0; k < menu.count && k < 32; k++) {
+		Item *i = menu.items + k;
+		struct desk_apple_item m = {.h = {DESK_APPLE_ITEM, sizeof m, views[0].win->id}};
+		if (strlen(i->name) > 31)
+			continue;
+		strcpy(m.name, i->name);
+		if (i->mac.icon) {
+			memcpy(m.pixels, i->mac.icon->small, sizeof m.pixels);
+			memcpy(m.mask, i->mac.icon->smask, sizeof m.mask);
+		} else {
+			Surface s;
+			surface_init(&s, m.pixels, 16, 16, 16);
+			icon(&s, i, 0, 0, 1);
+			memset(m.mask, 255, sizeof m.mask);
+		}
+		send(conn.fd, &m, sizeof m, MSG_NOSIGNAL);
+	}
+	free_items(menu.items, menu.count);
+}
 int desk_finder_main(void)
 {
 	const char *user = getenv("HOME");
@@ -911,6 +1006,8 @@ int desk_finder_main(void)
 		return 1;
 	if ((mkdir(trash, 0700) && errno != EEXIST) || lstat(trash, &st) || !S_ISDIR(st.st_mode))
 		return 1;
+	if (!stat(MAC_VOLUME, &st) && mac_index("/dev/sdc", st.st_dev))
+		fprintf(stderr, "Finder: cannot index HFS snapshot\n");
 	signal(SIGCHLD, SIG_IGN);
 	palette_init();
 	int shades[][3] = {{255, 255, 255}, {255, 130, 130}, {255, 184, 99},  {255, 244, 120},
@@ -919,6 +1016,8 @@ int desk_finder_main(void)
 		colors[n] = palette_nearest(shades[n][0], shades[n][1], shades[n][2]);
 	if (desk_connect(&conn, "Finder") || open_folder(desktop, 1) || open_folder(home, 0))
 		return 1;
+	if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev))
+		apple_items();
 	struct desk_event e;
 	for (;;) {
 		int rc = desk_next_event(&conn, &e, 1500);

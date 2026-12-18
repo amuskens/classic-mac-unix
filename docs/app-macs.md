@@ -236,3 +236,14 @@ to the profile's shared folder:
 ```sh
 doas /usr/sbin/macbox-app SimpleText --open "Read Me.txt"
 ```
+
+### Photoshop in the Finder demo
+
+`tools/appmacs/run-across-test.sh --interactive` prepares a disposable
+app disk with `mkfinderbase.sh`. With Adobe Photoshop 3.0 installed in
+the System 7 World image, the script moves the APPL/8BIM file within
+that private HFS copy to `:System Folder:Photoshop` so its startup name
+fits the boot blocks. It also moves the adjacent Plug-ins folder into
+the System Folder. The originals on the console volume remain intact.
+The demo uses a 48 MB app Mac for Photoshop. Its document share is
+the same as SimpleText's. See [Linux Finder](desktop.md#linux-finder).

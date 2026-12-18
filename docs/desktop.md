@@ -535,6 +535,46 @@ For a demo, run `tools/appmacs/run-across-test.sh --interactive` with the
 System 7 disk and ROM installed. The demo uses temporary overlays and a
 RAM-backed home. Save anything important outside the demo before closing it.
 
+#### Macintosh HD and Apple Menu Items
+
+In the interactive demo, double-click **Macintosh HD** for a read-only
+snapshot of the System 7 startup volume. The Mac writes its own overlay.
+The Linux view shows the starting contents, so use **Mac** (the Mac's
+**Unix** volume) for changes you want to share during the session.
+
+* Drag a file or folder from Macintosh HD to Mac to copy it. Finder reads
+  both forks and writes the resource fork and 32 bytes of Finder information
+  in the ExtFS sidecar folders. Command-I shows type, creator, version,
+  fork sizes and the resource count. Copying with plain Unix tools can
+  discard these sidecars.
+* With Linux Finder active, the top-left cube menu lists the snapshot's
+  Apple Menu Items above the Linux commands. The list is limited to the
+  available screen height and 25 entries. The Mac Finder opens accessories,
+  applications, aliases and folders via the Linux Toolbox startup agent.
+  Recent folders open as folders. Changes to the menu appear on a new boot
+  with an updated image.
+* In the supplied System 7 World configuration, select Adobe Photoshop in
+  the menu or double-click the application in the shared folder. Linux
+  Finder recognizes APPL/8BIM and APPL/ttxt and uses the installed Photoshop
+  and SimpleText profiles. It never installs or executes code from the
+  copied file. Other applications still need a configured launch path or
+  the original Mac Finder.
+
+The demo provides a third SCSI disk backed by the immutable console image.
+The explicit `finder-hfs` boot option requires a read-only `/dev/sdc` and
+mounts it at `/Volumes/Macintosh HD` with nosuid, nodev and noexec. The
+session user has read access to that entire disk. Use a trusted image.
+The native HFS driver supplies data and catalog IDs. The unprivileged
+Finder reads the classic HFS catalog and extents overflow tree to locate
+resource forks. This reader supports bare classic HFS volumes up to the
+signed 32-bit file offset limit, with 512-byte B-tree nodes. It does not
+parse partition maps or HFS+.
+
+Icons come from ICN#/ics# masks, 8-bit and 4-bit color data, custom
+folder icons, and BNDL/FREF associations. The reader skips compressed
+resources and uses a smaller, monochrome or generic icon when necessary.
+It copies the complete fork regardless of the formats it can display.
+
 ## 10. What the prototype does
 
 * menu bar with an original emblem menu (About This Computer, Terminal, Clock,
@@ -605,6 +645,11 @@ Trash. After building the kernel and initramfs, run
 `python3 tools/desktop/finder-test.py` from the repository root on macOS.
 Add `--apps` after preparing the two demo disks to test opening and
 reopening shared documents. Screenshots and logs go in `out/finder-test/`.
+
+Run `python3 tools/desktop/finder-hfs-test.py` with the System 7 World
+image, hfsutils and Retro68. It checks the Apple menu, compares the
+transferred Photoshop resource fork with a separate MacBinary extraction,
+and starts Photoshop. Inspect `out/finder-hfs-test/` for the screenshots.
 
 The following measurements and screenshots predate Linux Finder.
 

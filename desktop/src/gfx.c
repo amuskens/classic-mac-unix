@@ -250,6 +250,9 @@ void gfx_invert(Surface *s, Rect r)
 
 static const unsigned char *glyph(unsigned char ch)
 {
+	/* MacRoman trademark, common in classic application names. */
+	static const unsigned char tm[1 + FONT_ROWS] = { 8, 0, 0xeb, 0x4f, 0x4f, 0x4b, 0x4b };
+	if (ch == 0xaa) return tm;
 	if (ch < FONT_FIRST || ch > FONT_LAST)
 		ch = '?';
 	return font_glyphs[ch - FONT_FIRST];

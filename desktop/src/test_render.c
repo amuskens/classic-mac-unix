@@ -45,6 +45,7 @@ void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
 /* the Applications menu: two app Mac profiles; what was started */
 static char started_app[DESK_TITLE_LEN];
 static int napps_started;
+void plat_apple_open(const char *name) {}
 int plat_apps(char names[][DESK_TITLE_LEN], int max)
 {
 	static const char *const apps[] = { "SimpleText", "TeachText" };

@@ -691,6 +691,7 @@ static void client_message(int slot)
 		struct desk_palette pal;
 		struct desk_clip clip;
 		struct desk_open open;
+		struct desk_apple_item apple;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -779,6 +780,13 @@ static void client_message(int slot)
 			wm_shape(w, shape);
 			clip_quiet = 0;
 			VLOG("app %s: %d surfaces%s", w->title, w->nrects, shape->closing ? " closing" : "");
+		}
+		break;
+	case DESK_APPLE_ITEM:
+		if (n == sizeof m.apple && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_DESKTOP)) {
+			m.apple.name[31] = 0;
+			if (*m.apple.name && !strpbrk(m.apple.name, "/:\r\n"))
+				wm_apple_item(&m.apple);
 		}
 		break;
 	case DESK_OPEN:
@@ -1216,6 +1224,23 @@ void plat_command(int cmd)
 #define APPS_DIR "/etc/macbox/apps"
 
 static int name_cmp(const void *a, const void *b) { return strcmp(a, b); }
+
+void plat_apple_open(const char *name)
+{
+	if (!strncmp(name, "Adobe Photoshop", 15) && app_profile_ok("Photoshop")) {
+		plat_app("Photoshop");
+		return;
+	}
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if ((w->flags & (DESK_WF_RAW | DESK_WF_NOCLOSE)) != (DESK_WF_RAW | DESK_WF_NOCLOSE)) continue;
+		wm_select(w);
+		char *argv[] = { "/usr/bin/mactool", "apple", "--mac", (char *)name, NULL };
+		spawn_argv(argv);
+		return;
+	}
+	wm_note("Apple Menu", "Start Mac OS to open this item.", 260, 62, -1, -1);
+}
 
 int plat_apps(char names[][DESK_TITLE_LEN], int max)
 {

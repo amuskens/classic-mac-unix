@@ -55,6 +55,7 @@
 								   the event to itself and answers with a DOC field per
 								   document on the shared folder; it opens the others in the
 								   local application itself (after RTB_CS_PASS) */
+#define RTB_T_APPLE 8 /* select a named entry in the System 7 Apple menu */
 #define RTB_T_CLIP_SET	32
 #define RTB_T_CLIP_GET	33
 #define RTB_T_PING		34		/* reply: RTB_F_AGENT (u16 1/0), RTB_F_VERSION */

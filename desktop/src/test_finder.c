@@ -1,5 +1,6 @@
 /* Exercise Finder's real filesystem operations in a private temporary home. */
 #include "finder.h"
+#include "finder_mac.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -23,6 +24,48 @@ static int get(const char *path)
 	return value;
 }
 
+/* One 16x16 monochrome resource with a single visible pixel. The
+ * 32x32 fallback must scale the mask as well as the image. */
+static void test_icon(const char *dir)
+{
+	char path[FIND_PATH];
+	assert(!find_join(path, dir, "App"));
+	put(path, 0);
+	struct stat st;
+	assert(!stat(path, &st));
+	FILE *f = fopen(".finf/App", "wb");
+	assert(f && fwrite("APPLTEST12345678", 1, 16, f) == 16 && !fclose(f));
+	Byte b[144] = {0};
+	b[3] = 16;
+	b[7] = 84;
+	b[11] = 68;
+	b[15] = 60;
+	b[19] = 64;
+	b[20] = 128;
+	b[52] = 128;
+	Byte *map = b + 84;
+	map[25] = 28;
+	memcpy(map + 30, "ics#", 4);
+	map[37] = 10;
+	map[39] = 128;
+	for (int malformed = 0; malformed < 2; malformed++) {
+		if (malformed)
+			map[36] = 255;
+		f = fopen(".rsrc/App", "wb");
+		assert(f && fwrite(b, 1, sizeof b, f) == sizeof b && !fclose(f));
+		MacInfo m = {0};
+		mac_info(path, &st, &m);
+		assert(!strcmp(m.type, "APPL") && !strcmp(m.creator, "TEST"));
+		if (malformed)
+			assert(!m.icon && !m.resources);
+		else
+			assert(m.resources == 1 && m.icon && m.icon->small[0] == 255 &&
+			       m.icon->smask[0] == 128 && m.icon->mask[0] == 192 && m.icon->mask[4] == 192 &&
+			       !m.icon->mask[8]);
+		free(m.icon);
+	}
+}
+
 int main(void)
 {
 	char tmp[] = "/tmp/deskfinder.XXXXXX";
@@ -32,6 +75,7 @@ int main(void)
 	assert(!find_join(src, tmp, "Read Me") && !find_join(dst, tmp, "Copy"));
 	assert(!find_join(bin, tmp, "Trash") && !find_join(entry, bin, "Read Me"));
 	assert(!mkdir(".rsrc", 0700) && !mkdir(".finf", 0700));
+	test_icon(tmp);
 	put(src, 1);
 	put(".rsrc/Read Me", 2);
 	put(".finf/Read Me", 3);
@@ -51,6 +95,7 @@ int main(void)
 	assert(!find_join(dst, tmp, "second") && !find_transfer(src, dst, 1));
 	assert(!find_trash(dst, bin) && !find_empty(bin) && get("Read Me") == 1);
 	assert(!chdir("/") && !find_empty(tmp) && !rmdir(tmp));
-	puts("test_finder: forks, collisions, copy, Trash, restore and symlink safety passed");
+	puts("test_finder: icons, malformed resources, forks, collisions, copy, Trash, restore and symlink "
+	     "safety passed");
 	return 0;
 }

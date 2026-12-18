@@ -73,7 +73,7 @@ static void usage(void)
 	    "  macfile save [--name NAME] [--prompt TEXT] [--dir DIR] [--mac]\n"
 	    "  maccopy [--desk|--mac] [TEXT...]  (no TEXT: copies standard input)\n"
 	    "  macpaste [--desk|--mac]\n"
-	    "  mactool ping\n"
+	    "  mactool ping | mactool apple NAME\n"
 	    "Buttons are laid out from the right in the order given; the first is the\n"
 	    "default (Return). Exit status: index of the clicked button (0 = first);\n"
 	    "1 = no text (macpaste) or Cancel; 2 = file not in the shared folder;\n"
@@ -993,6 +993,19 @@ int main(int argc, char **argv)
 		argv++; argc--;
 		name = argv[0];
 		if (!strcmp(name, "ping")) return cmd_ping();
+		if (!strcmp(name, "apple") && (argc == 2 || (argc == 3 && !strcmp(argv[1], "--mac")))) {
+			Buf b = {0};
+			begin(&b, RTB_T_APPLE);
+			if (argc == 3) {
+				unsigned char text[96];
+				if (strlen(argv[2]) > 31) usage();
+				size_t n = rtb_mac_to_utf8((const unsigned char *)argv[2], strlen(argv[2]), text);
+				field(&b, RTB_F_NAME, text, n);
+			} else fstr(&b, RTB_F_NAME, argv[1]);
+			Reply r = transact(&b, 30);
+			exit_for(r.status);
+			return 0;
+		}
 		if (!strcmp(name, "selftest")) return cmd_selftest();
 		if (!strncmp(name, "mac", 3)) name += 3;
 	} else if (!strncmp(name, "mac", 3))

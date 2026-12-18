@@ -1,0 +1,269 @@
+/* Classic Resource Manager files. Decode only display data. Never load
+ * 68k code, including custom resource decompressors, into Finder. */
+#define _GNU_SOURCE
+#include "finder.h"
+#include "finder_mac.h"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct {
+	const MacFork *fork;
+	int fd;
+	uint32_t size, data, bytes;
+	Byte *map;
+	unsigned len, types;
+} Resources;
+
+static int read_bytes(Resources *r, unsigned off, void *buf, unsigned n)
+{
+	if (off > r->size || n > r->size - off)
+		return -1;
+	if (r->fork)
+		return mac_read(r->fork, off, buf, n);
+	return pread(r->fd, buf, n, off) == n ? 0 : -1;
+}
+
+/* Return the number of resources, or zero for a missing/malformed map. */
+static int load_map(Resources *r)
+{
+	Byte b[16];
+	if (read_bytes(r, 0, b, 16))
+		return 0;
+	r->data = be32(b);
+	r->bytes = be32(b + 8);
+	unsigned pos = be32(b + 4), size = be32(b + 12);
+	if (r->data > r->size || r->bytes > r->size - r->data || size < 30 || size > 65536)
+		return 0;
+	r->map = malloc(size);
+	if (!r->map || read_bytes(r, pos, r->map, size))
+		return 0;
+	unsigned t = be16(r->map + 24);
+	if (t < 28 || t > size - 2)
+		return 0;
+	unsigned types = be16(r->map + t) + 1;
+	if (types > (size - t - 2) / 8)
+		return 0;
+	unsigned count = 0;
+	for (unsigned i = 0; i < types; i++) {
+		Byte *p = r->map + t + 2 + 8 * i;
+		unsigned n = be16(p + 4) + 1, ref = be16(p + 6);
+		if (ref > size - t || n > (size - t - ref) / 12 || count + n > 8192)
+			return 0;
+		count += n;
+	}
+	r->len = t;
+	r->types = types;
+	return count;
+}
+static int fetch(Resources *r, const char *type, int id, Byte *out, unsigned cap)
+{
+	Byte *base = r->map + r->len;
+	for (unsigned i = 0; i < r->types; i++) {
+		Byte *p = base + 2 + i * 8;
+		if (memcmp(type, p, 4))
+			continue;
+		for (unsigned j = 0; j <= be16(p + 4); j++) {
+			Byte *ref = base + be16(p + 6) + 12 * j;
+			if (id != 65536 && (int16_t)be16(ref) != id)
+				continue;
+			unsigned pos = be32(ref + 4) & 0xffffff;
+			Byte len[4];
+			if (pos > r->bytes || r->bytes - pos < 4 || read_bytes(r, r->data + pos, len, 4))
+				return 0;
+			unsigned n = be32(len);
+			if (n > cap || n > r->bytes - pos - 4 || read_bytes(r, r->data + pos + 4, out, n))
+				return 0;
+			if ((ref[4] & 1) && n >= 4 && be32(out) == 0xa89f6572)
+				return 0;
+			return n;
+		}
+	}
+	return 0;
+}
+/* BNDL maps local IDs to actual resource IDs. FREF supplies a document
+ * type and its local icon number, which need not equal the FREF ID. */
+static int icon_id(Resources *r, const char *type)
+{
+	Byte b[4096], fr[264];
+	int n = fetch(r, "BNDL", 65536, b, sizeof b);
+	if (n < 8)
+		return !memcmp(type, "APPL", 4) ? 128 : 65536;
+	int local = 65536, icons = 0, num = 0, at = 8;
+	for (unsigned k = 0; k <= be16(b + 6); k++) {
+		if (n - at < 6)
+			return 65536;
+		int m = be16(b + at + 4) + 1;
+		if (m > (n - at - 6) / 4)
+			return 65536;
+		if (!memcmp(b + at, "ICN#", 4)) {
+			icons = at + 6;
+			num = m;
+		}
+		if (!memcmp(b + at, "FREF", 4))
+			for (int j = 0; j < m; j++) {
+				int id = (int16_t)be16(b + at + 8 + 4 * j);
+				if (fetch(r, "FREF", id, fr, sizeof fr) >= 6 && !memcmp(fr, type, 4)) {
+					local = be16(fr + 4);
+					break;
+				}
+			}
+		at += 6 + 4 * m;
+	}
+	for (int j = 0; j < num; j++)
+		if (be16(b + icons + j * 4) == local)
+			return (int16_t)be16(b + icons + j * 4 + 2);
+	return 65536;
+}
+static int bit(Byte *b, int k) { return !!(b[k / 8] & (128 >> (k % 8))); }
+static int decode(Resources *r, int id, int small, Byte *pixels, Byte *mask)
+{
+	Byte b[256];
+	int n = small ? 256 : 1024;
+	if (fetch(r, small ? "ics#" : "ICN#", id, b, sizeof b) != n / 4)
+		return 0;
+	memcpy(mask, b + n / 8, n / 8);
+	if (fetch(r, small ? "ics8" : "icl8", id, pixels, n) != n) {
+		static const Byte clut[] = {0,	 12,  30, 180, 182, 183, 185, 210,
+					    198, 168, 96, 132, 242, 245, 249, 255};
+		Byte four[512];
+		int color = fetch(r, small ? "ics4" : "icl4", id, four, sizeof four) == n / 2;
+		for (int k = 0; k < n; k++)
+			pixels[k] = color ? clut[(four[k / 2] >> (k % 2 ? 0 : 4)) & 15] : bit(b, k) ? 255 : 0;
+	}
+	return 1;
+}
+static struct MacIcon *family(Resources *r, int id)
+{
+	if (id == 65536)
+		return NULL;
+	struct MacIcon *ic = calloc(1, sizeof *ic);
+	if (!ic)
+		return NULL;
+	int large = decode(r, id, 0, ic->image, ic->mask), small = decode(r, id, 1, ic->small, ic->smask);
+	if (!small && !large) {
+		free(ic);
+		return NULL;
+	}
+	if (!small || !large) {
+		int w = small ? 32 : 16;
+		for (int i = 0; i < w * w; i++) {
+			int j = small ? (i / 64) * 16 + i % 32 / 2 : (i / 16) * 64 + i % 16 * 2;
+			(small ? ic->image : ic->small)[i] = (small ? ic->small : ic->image)[j];
+			if (bit(small ? ic->smask : ic->mask, j))
+				(small ? ic->mask : ic->smask)[i / 8] |= 128 >> (i % 8);
+		}
+	}
+	return ic;
+}
+static void unpack(Resources *r, MacInfo *m, int custom, int owner)
+{
+	int count = load_map(r);
+	if (count) {
+		if (!owner) {
+			m->resources = count;
+			Byte vers[512];
+			int n = fetch(r, "vers", 1, vers, sizeof vers);
+			if (n > 6 && vers[6] <= n - 7 && vers[6] < sizeof m->version)
+				memcpy(m->version, vers + 7, vers[6]);
+		}
+		if (custom)
+			m->icon = family(r, -16455);
+		/* System 7 application aliases can carry their own icon or
+		 * borrow the application icon from the target creator. */
+		int alias = !memcmp(m->type, "adrp", 4);
+		if (!m->icon && alias && !owner)
+			m->icon = family(r, -16496);
+		if (!m->icon && (owner || !memcmp(m->type, "APPL", 4) || !memcmp(m->type, "dfil", 4)))
+			m->icon = family(r, icon_id(r, owner && alias ? "APPL" : m->type));
+		if (!m->icon && !owner)
+			m->icon = family(r, 128);
+		if (!m->icon && !owner && !memcmp(m->type, "dfil", 4)) {
+			/* Older desk accessories often use a negative driver ID. */
+			Byte *base = r->map + r->len;
+			for (unsigned i = 0; i < r->types && !m->icon; i++) {
+				Byte *p = base + 2 + i * 8;
+				if (!memcmp(p, "ics#", 4) || !memcmp(p, "ICN#", 4))
+					m->icon = family(r, (int16_t)be16(base + be16(p + 6)));
+			}
+		}
+	}
+	free(r->map);
+}
+static int side(const char *path, const char *part)
+{
+	char file[FIND_PATH];
+	const char *name = strrchr(path, '/');
+	if (!name || snprintf(file, sizeof file, "%.*s/%s", (int)(name - path), path, part) >= sizeof file)
+		return -1;
+	int dir = open(file, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (dir < 0)
+		return -1;
+	int fd = openat(dir, name + 1, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	close(dir);
+	struct stat st;
+	if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+void mac_info(const char *path, const struct stat *st, MacInfo *m)
+{
+	Byte fi[32] = {0};
+	Resources r = {.fd = -1};
+	int folder = S_ISDIR(st->st_mode);
+	char child[FIND_PATH];
+	struct stat icon;
+	if (folder) {
+		if (find_join(child, path, "Icon\r") || lstat(child, &icon))
+			return;
+		path = child;
+		st = &icon;
+	}
+	if (!S_ISREG(st->st_mode))
+		return;
+	if (mac_volume(st->st_dev))
+		r.fork = mac_fork(st->st_ino);
+	else if (!strcmp(path, "/etc/macbox/apps/Photoshop"))
+		r.fork = mac_application("8BIM");
+	else if (!strcmp(path, "/etc/macbox/apps/SimpleText"))
+		r.fork = mac_application("ttxt");
+	if (r.fork) {
+		memcpy(fi, r.fork->info, 32);
+		r.size = r.fork->size;
+	} else {
+		int fd = side(path, ".finf");
+		if (fd >= 0) {
+			if (read(fd, fi, 32) < 16)
+				memset(fi, 0, 32);
+			close(fd);
+		}
+		r.fd = side(path, ".rsrc");
+		if (r.fd >= 0) {
+			struct stat rs;
+			if (!fstat(r.fd, &rs))
+				r.size = rs.st_size;
+		}
+	}
+	unsigned flags = be16(fi + 8);
+	if (!folder) {
+		memcpy(m->type, fi, 4);
+		memcpy(m->creator, fi + 4, 4);
+		m->invisible = !!(flags & 0x4000);
+		m->size = r.size;
+	}
+	if (r.size)
+		unpack(&r, m, folder || (flags & 0x400), 0);
+	if (r.fd >= 0)
+		close(r.fd);
+	if (!folder && !m->icon && m->creator[0] && memcmp(m->type, "APPL", 4)) {
+		const MacFork *app = mac_application(m->creator);
+		if (app) {
+			Resources other = {.fork = app, .size = app->size};
+			unpack(&other, m, 0, 1);
+		}
+	}
+}

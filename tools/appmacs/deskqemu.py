@@ -11,7 +11,7 @@ import os, re, socket, subprocess, threading, time
 
 class Desk:
     def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
-                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False):
+                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None):
         self.out = os.path.abspath(out)
         os.makedirs(self.out, exist_ok=True)
         self.sw, self.sh_ = (int(v) for v in geometry.split("x")[:2])
@@ -30,12 +30,20 @@ class Desk:
                            check=True)
             self.ovls.append(ovl)
             drives += ["-drive", f"file={ovl},format=qcow2,if=none,id=d{i}", "-device", f"scsi-hd,drive=d{i},scsi-id={i}"]
+        if hfs:
+            # The console writes a private qcow2 overlay. Linux only sees its
+            # immutable backing image through this separate read-only disk.
+            if len(disks) != 2:
+                raise ValueError("the HFS browser expects two other disks")
+            append += " finder-hfs"
+            drives += ["-drive", f"file={os.path.abspath(hfs)},format=raw,if=none,id=hfssnap,readonly=on",
+                       "-device", "scsi-hd,drive=hfssnap,scsi-id=2"]
         self.qemu = subprocess.Popen(
             ["qemu-system-m68k", "-M", "q800", "-m", str(ram), "-kernel", kernel, "-initrd", initrd,
              "-append", "console=tty0 console=ttyS0 " + append, "-g", geometry,
              "-chardev", f"socket,id=s0,path={self.ser_path},server=on,wait=off,logfile={self.out}/serial.log",
              "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", "user,model=dp83932"] + drives +
-            (["-name", "Classic Mac Unix - Integrated desktop"] if interactive else ["-display", "none"]),
+            (["-name", "Classic Mac Unix - Linux Finder" if hfs else "Classic Mac Unix - Integrated desktop"] if interactive else ["-display", "none"]),
             stdin=subprocess.DEVNULL, stdout=open(f"{self.out}/qemu.out", "wb"), stderr=subprocess.STDOUT)
         self.ser = None
         self.ptr = [0, 0]

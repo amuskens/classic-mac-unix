@@ -10,7 +10,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = -m68030 -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = -m68030 -static
-SRCS     = main.c finder.c finder_files.c server.c wm.c gfx.c deskc.c clients.c clip.c route.c
+SRCS     = main.c finder.c finder_files.c finder_resources.c finder_hfs.c server.c wm.c gfx.c deskc.c clients.c clip.c route.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o)
 HDRS     = $(wildcard src/*.h)
 CLIENTS  = deskfinder deskclock desktext deskbench
@@ -50,9 +50,9 @@ $(OBJ)/test_route: src/test_route.c src/route.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_route.c src/route.c
 
-$(OBJ)/test_finder: src/test_finder.c src/finder_files.c $(HDRS)
+$(OBJ)/test_finder: src/test_finder.c src/finder_files.c src/finder_hfs.c src/finder_resources.c $(HDRS)
 	@mkdir -p $(OBJ)
-	$(HOSTCC) -O2 -Wall -o $@ src/test_finder.c src/finder_files.c
+	$(HOSTCC) -O2 -Wall -o $@ src/test_finder.c src/finder_files.c src/finder_hfs.c src/finder_resources.c
 
 clean:
 	rm -rf $(OBJ) $(OUT)/desk $(CLIENTS:%=$(OUT)/%)

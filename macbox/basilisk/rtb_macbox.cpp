@@ -228,7 +228,7 @@ static bool field_allowed(uint16 type, uint16 tag)
 		case RTB_F_FILETYPE:
 			return type == RTB_T_FILE_OPEN;
 		case RTB_F_NAME:
-			return type == RTB_T_FILE_SAVE;
+			return type == RTB_T_FILE_SAVE || type == RTB_T_APPLE;
 		case RTB_F_DIR:
 			return type == RTB_T_FILE_OPEN || type == RTB_T_FILE_SAVE;
 	}
@@ -845,7 +845,7 @@ static void handle_frame_locked(int slot, const uint8 *buf, uint32 len)
 		return;
 	}
 
-	if (!RTB_IS_UI(type) || type > RTB_T_FILE_SAVE) {
+	if (!RTB_IS_UI(type) || (type > RTB_T_FILE_SAVE && type != RTB_T_APPLE)) {
 		reply_status_locked(slot, c.gen, cid, RTB_E_TYPE);
 		return;
 	}

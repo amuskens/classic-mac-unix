@@ -1,0 +1,31 @@
+#ifndef FINDER_MAC_H
+#define FINDER_MAC_H
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#define MAC_VOLUME "/Volumes/Macintosh HD"
+typedef unsigned char Byte;
+typedef struct {
+	char type[5], creator[5], version[24];
+	uint32_t size;
+	int invisible, resources;
+	/* Pixels use the desktop's standard Mac 8-bit palette. */
+	struct MacIcon {
+		Byte image[1024], mask[128], small[256], smask[32];
+	} *icon;
+} MacInfo;
+static inline unsigned be16(const Byte *p) { return (unsigned)p[0] * 256 + p[1]; }
+static inline uint32_t be32(const Byte *p) { return (uint32_t)be16(p) << 16 | be16(p + 2); }
+typedef struct {
+	uint32_t id, size;
+	Byte info[32];
+	Byte ext[12];
+} MacFork;
+int mac_index(const char *dev, dev_t mounted);
+int mac_volume(dev_t dev);
+const MacFork *mac_fork(ino_t ino);
+const MacFork *mac_application(const char *creator);
+int mac_read(const MacFork *fork, uint32_t offset, void *data, size_t len);
+int mac_export(const struct stat *st, int dir, const char *name);
+void mac_info(const char *path, const struct stat *st, MacInfo *info);
+#endif

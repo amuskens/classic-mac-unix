@@ -19,6 +19,22 @@ if [ -z "$user" ] || [ -z "$uid" ] || [ "$uid" = 0 ] || [ -e /run/cmdline-untrus
     echo "desk: no session user (/etc/autologin), or an untrusted command line; not starting"
     exit 0
 fi
+# Only the explicit demo configuration supplies a third, hardware read-only
+# snapshot. Never mount the live console volume or the app disk here.
+if grep -qw finder-hfs /proc/cmdline && [ "$(cat /sys/block/sdc/ro 2>/dev/null)" = 1 ]; then
+    vol="/Volumes/Macintosh HD"
+    mkdir -p "$vol"
+    if mount -t hfs -o ro,nosuid,nodev,noexec,uid="$uid" /dev/sdc "$vol"; then
+        chown "$uid" /dev/sdc
+        chmod 0400 /dev/sdc
+        if [ -d "$vol/Applications/Adobe Photoshop 3.0" ]; then
+            sed -e 's/^startupapp .*/startupapp Photoshop/' -e 's/^ramsize .*/ramsize 48/' \
+                -e 's#^disk .*#disk /dev/sdb#' -e '/^#/d' /etc/macbox/apps/SimpleText > /etc/macbox/apps/Photoshop
+        fi
+    else
+        rmdir "$vol"
+    fi
+fi
 mkdir -p -m 0755 /run/desk
 # desk.log and the socket go here as root, and macbox-start trusts the
 # socket's owner: never in a folder somebody else made (sandbox review 3)

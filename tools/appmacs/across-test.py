@@ -31,6 +31,7 @@ from deskqemu import Desk, dark, white, leftmost_dark, finder_in
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--interactive", action="store_true", help="show QEMU and leave input to the user")
+ap.add_argument("--finder", action="store_true")
 ap.add_argument("--out", default="out/across-test")
 ap.add_argument("--disk", default="out/across-console.dsk")
 ap.add_argument("--base", default="out/appbase.dsk")
@@ -40,7 +41,7 @@ os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 parts = a.parts.split(",")
 if not set(parts) <= {"open", "switch"}:
     ap.error("parts must be open, switch or both")
-d = Desk(a.out, [a.disk, a.base], interactive=a.interactive)
+d = Desk(a.out, [a.disk, a.base], interactive=a.interactive, hfs=a.disk if a.finder else None)
 step, note, sh = d.step, d.note, d.sh
 APP = "/usr/sbin/macbox-app"
 LOG = "/var/log/macbox-app-mac-SimpleText-%d.log"
@@ -92,7 +93,7 @@ try:
     step("the console Mac reaches the Finder in its window", ok, f"{time.time() - t0:.0f} s after power on")
     if not ok: d.screen("fail-console"); raise SystemExit
     if a.interactive:
-        note("Ready. Open Unix in Finder and double-click Read Me.txt. Try File > New in the desktop bar. Close QEMU to finish.")
+        note("Ready. Open Macintosh HD in Linux Finder or Unix in Mac OS. Try File > New in the desktop bar. Close QEMU to finish.")
         rc = d.qemu.wait()
         raise SystemExit
     time.sleep(8)

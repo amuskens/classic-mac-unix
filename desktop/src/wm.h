@@ -91,6 +91,8 @@ void plat_event(Win *w, struct desk_event *ev);
 void plat_command(int cmd);
 /* The Applications menu: fill NAMES with at most MAX application names
  * (app Mac profiles), return how many; start one */
+void wm_apple_item(const struct desk_apple_item *item);
+void plat_apple_open(const char *name);
 int plat_apps(char names[][DESK_TITLE_LEN], int max);
 void plat_app(const char *name);
 void plat_present(Rect r);

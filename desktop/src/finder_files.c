@@ -1,6 +1,7 @@
 /* File operations for Finder. Names never pass through a command shell. */
 #define _GNU_SOURCE
 #include "finder.h"
+#include "finder_mac.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -149,6 +150,11 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 					rc = -1;
 				break;
 			}
+			if (mac_volume(st.st_dev) && !find_name_ok(e->d_name) &&
+			    strcmp(e->d_name, "Icon\r") && !dots(e->d_name)) {
+				rc = error(EINVAL);
+				break;
+			}
 			if (!dots(e->d_name))
 				rc = copy_item(fd, e->d_name, out, e->d_name, depth + 1);
 		}
@@ -193,6 +199,19 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 	}
 	if (close(out))
 		rc = -1;
+	if (!rc && mac_volume(st.st_dev)) {
+		const char *leaf = strrchr(to, '/');
+		if (!leaf)
+			rc = mac_export(&st, dst, to);
+		else {
+			char parent[FIND_PATH];
+			snprintf(parent, sizeof parent, "%.*s", (int)(leaf - to), to);
+			int d = open(*parent ? parent : "/", O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
+			rc = d < 0 ? -1 : mac_export(&st, d, leaf + 1);
+			if (d >= 0)
+				close(d);
+		}
+	}
 	int saved = errno;
 	close(in);
 	if (rc)
@@ -229,6 +248,11 @@ int find_transfer(const char *src, const char *dst, int copy)
 		return error(EINVAL);
 	if (lstat(src, &st))
 		return -1;
+	if (mac_volume(st.st_dev)) {
+		if (!copy)
+			return error(EROFS);
+		return copy_item(AT_FDCWD, src, AT_FDCWD, dst, 0);
+	}
 	if (!lstat(dst, &st))
 		return error(EEXIST);
 	if (errno != ENOENT)

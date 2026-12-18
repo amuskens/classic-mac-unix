@@ -87,7 +87,8 @@ static const char *const winicon[] = {
 #define WINICON_W 13
 #define WINICON_H 12
 
-#define MAX_ITEMS 16
+#define MAX_ITEMS 32
+#define CMD_APPLE 300
 typedef struct { const char *label; int cmd; int enabled; } MenuItem;
 typedef struct {
 	const char *title;	/* NULL: the emblem; WINDOWS_MENU: the window list */
@@ -98,6 +99,15 @@ typedef struct {
 } Menu;
 
 #include "finder.h"
+static struct desk_apple_item apple_items[MAX_ITEMS];
+static int n_apple;
+
+void wm_apple_item(const struct desk_apple_item *item)
+{
+	if (n_apple < MAX_ITEMS)
+		apple_items[n_apple++] = *item;
+}
+
 static Menu alternate[] = {
 	{ "File", {
 		{ "New Folder", F_NEW, 1 },
@@ -443,7 +453,16 @@ static void draw_menu(Rect clip)
 		int on = (k == hilite_item);
 		if (on)
 			gfx_fill(s, ir, C_BLACK);
-		gfx_text(s, ir.x0 + 14, ir.y0 + 12, it->label,
+		int left = ir.x0 + 14;
+		if (it->cmd >= CMD_APPLE && it->cmd < CMD_APPLE + n_apple) {
+			const struct desk_apple_item *a = &apple_items[it->cmd - CMD_APPLE];
+			for (int b = 0; b < 256; b++)
+				if (a->mask[b / 8] & (128 >> (b % 8)))
+					gfx_fill(s, rect_make(ir.x0 + 5 + b % 16, ir.y0 + b / 16, 1, 1),
+						 a->pixels[b] ^ (on ? 255 : 0));
+			left = ir.x0 + 26;
+		}
+		gfx_text(s, left, ir.y0 + 12, it->label,
 			 !it->enabled ? C_GRAY3 : on ? C_WHITE : C_BLACK, 1);
 		if (open_menu == WINMENU && k == winmenu_front) {	/* check mark: the front window */
 			uint8_t c = on ? C_WHITE : C_BLACK;
@@ -654,6 +673,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 {
 	if (wm_nwins >= MAX_WINDOWS)
 		return NULL;
+	if (flags & DESK_WF_DESKTOP) n_apple = 0;
 	Win *win = calloc(1, sizeof *win);
 	if (!win)
 		return NULL;
@@ -1018,11 +1038,39 @@ static void apps_menu_fill(void)
 	m->box = rect_make(bx, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
 }
 
+/* Finder lists the Mac accessories first, then the native desk commands. */
+static void apple_menu_fill(void)
+{
+	Menu *m = &menus[0];
+	static Menu original;
+	if (!original.n) original = *m;
+	*m = original;
+	Win *front = wm_front();
+	if (!front || !(front->flags & DESK_WF_FINDER)) return;
+	int room = (wm_screen->h - MENUBAR_H - 3) / ITEM_H;
+	if (room > MAX_ITEMS) room = MAX_ITEMS;
+	room -= original.n + 1;
+	if (room < 1) return;
+	int n = n_apple < room ? n_apple : room;
+	if (!n) return;
+	m->n = 2;
+	int width = original.box.x1 - original.box.x0;
+	for (int k = 0; k < n; k++) {
+		int w = gfx_text_width(apple_items[k].name, 1) + 44;
+		if (w > width) width = w;
+		m->items[m->n++] = (MenuItem){apple_items[k].name, CMD_APPLE + k, 1};
+	}
+	m->items[m->n++] = (MenuItem){"-", 0, 0};
+	for (int k = 2; k < original.n; k++) m->items[m->n++] = original.items[k];
+	m->box = rect_make(m->trect.x0, MENUBAR_H - 1, width, m->n * ITEM_H + 2);
+}
+
 static void menu_open(int i)
 {
 	if (open_menu == i)
 		return;
 	menu_close();
+	if (i == 0) apple_menu_fill();
 	if (i == WINMENU)
 		windows_menu_fill();
 	if (i == APPSMENU)
@@ -1334,6 +1382,8 @@ void wm_button(int button, int down, uint32_t now)
 		} else if (cmd == CMD_CLOSE) {
 			Win *f = wm_front();
 			if (f) send_simple(f, DESK_EV_CLOSE);
+		} else if (cmd >= CMD_APPLE && cmd < CMD_APPLE + MAX_ITEMS) {
+			plat_apple_open(apple_items[cmd - CMD_APPLE].name);
 		} else if (cmd >= CMD_APP && cmd < CMD_APP + MAX_ITEMS) {
 			plat_app(appmenu_label[cmd - CMD_APP]);
 		} else if (cmd >= CMD_WINDOW && cmd < CMD_WINDOW + MAX_ITEMS) {
