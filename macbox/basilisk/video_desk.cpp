@@ -272,11 +272,16 @@ static void publish_shape()
 		}
 		if (!m.count && !last.count) return;
 	}
-	// System 7 swaps out WindowList while servicing background processes.
-	// Keep the previous application regions through a brief empty sample.
-	// A real last-window close must still leave the menu bar available.
+	// WindowList belongs to the current process. Background tasks may
+	// run for arbitrarily long periods while Word still owns the screen.
+	// Only the target itself can confirm that its last window closed.
+	// Debounce short transitions while the Process Manager swaps globals.
 	static uint32 empty_since;
 	if (target[0] && !preview && !m.closing && !m.count && last.count) {
+		if (!target_front()) {
+			empty_since = 0;
+			return;
+		}
 		uint32 ticks = ReadMacInt32(0x16a);
 		if (!empty_since) empty_since = ticks;
 		if (ticks - empty_since < 12) return;
