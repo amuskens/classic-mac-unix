@@ -62,6 +62,9 @@ bool overlay_any(void);
 bool overlay_all_passthrough(void);	// every disk writes its base (no delta yet)
 bool overlay_sync_bases(void);		// fdatasync every base (before a snapshot)
 bool overlay_switch_to_delta(const char *prefix, uint64 snap_id);	// passthrough -> delta (origin after snapshot)
+bool overlay_all_layerable(void);	// every disk on a cold boot's delta (it becomes the snapshot's layer)
+bool overlay_write_layer(int index, int fd, uint64 snap_id, uint32 *blocks);
+void overlay_set_layer(int index, int fd);	// a clone's layer (before the disk opens)
 bool overlay_check_base(int index, const SnapBuf *save, SnapReader *check);	// identity of disk index
 void overlay_set_snapshot_id(uint64 id);
 void overlay_info(const char *delta);	// --overlay-info
@@ -74,5 +77,9 @@ bool snapshot_trusted_dir(const char *dir, std::string &why, std::string *real =
 // trusted directory, a regular file with one link owned by the user.
 // create_new: O_EXCL. Returns the fd, or -1 with why set.
 int snapshot_open_private(const char *path, bool create_new, std::string &why);
+
+// appmac_macbox.cpp (docs/app-macs.md)
+const char *appmac_name(void);		// the startupapp pref, or NULL
+bool appmac_in_front(void);		// CurApName is the startup application
 
 #endif

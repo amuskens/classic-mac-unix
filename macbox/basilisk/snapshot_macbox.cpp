@@ -220,7 +220,7 @@ static std::string prefs_binding(void)
 {
 	std::string s;
 	char line[600];
-	static const char *strs[] = {"rom", "extfs", "ether", "seriala", "serialb", NULL};
+	static const char *strs[] = {"rom", "extfs", "ether", "seriala", "serialb", "startupapp", NULL};
 	// (floppy and cdrom are not here: SonyInit/CDROMInit add default
 	// entries after this is checked; the floppies are compared by FLPB
 	// after InitAll, and a CD-ROM medium is refused at the snapshot)
@@ -270,7 +270,7 @@ static std::string cur_app_name(void)
 
 static const char *opt_save, *opt_ctl, *opt_restore, *opt_overlay, *opt_dir;
 static bool opt_exit, opt_headless, opt_verify;
-static enum { WHEN_FINDER, WHEN_IDLE, WHEN_CTL } opt_when = WHEN_FINDER;
+static enum { WHEN_FINDER, WHEN_APP, WHEN_IDLE, WHEN_CTL } opt_when = WHEN_FINDER;
 static double opt_when_secs = 5;
 static bool active;			// any snapshot option given
 
@@ -289,9 +289,10 @@ void snapshot_parse_args(int argc, char **argv)
 		else if (!strcmp(a, "--snapshot-when") && has) {
 			const char *w = argv[i + 1];
 			if (!strncmp(w, "finder", 6)) opt_when = WHEN_FINDER;
+			else if (!strncmp(w, "app", 3)) opt_when = WHEN_APP;	// the startupapp (docs/app-macs.md)
 			else if (!strncmp(w, "idle", 4)) opt_when = WHEN_IDLE;
 			else if (!strcmp(w, "ctl")) opt_when = WHEN_CTL;
-			else { fprintf(stderr, "macbox: --snapshot-when finder:SECS|idle:SECS|ctl\n"); exit(2); }
+			else { fprintf(stderr, "macbox: --snapshot-when finder:SECS|app:SECS|idle:SECS|ctl\n"); exit(2); }
 			const char *c = strchr(w, ':');
 			if (c) opt_when_secs = atof(c + 1);
 			argv[i] = argv[i + 1] = NULL;
@@ -952,8 +953,15 @@ bool snapshot_early_init(void)
 	}
 	if (opt_ctl && !open_ctl())
 		return false;
-	if (opt_save && (opt_overlay || opt_restore)) {
-		fprintf(stderr, "macbox: --snapshot-save writes the base disks until the snapshot; it cannot be combined with --overlay or --restore\n");
+	// --snapshot-save alone writes the base disks until the snapshot. With
+	// --overlay the cold boot writes a delta instead, which the snapshot
+	// freezes into a layer for its clones (app Macs, docs/app-macs.md).
+	if (opt_save && opt_restore) {
+		fprintf(stderr, "macbox: --snapshot-save cannot be combined with --restore (a snapshot of a clone is not supported)\n");
+		return false;
+	}
+	if (opt_when == WHEN_APP && !appmac_name()) {
+		fprintf(stderr, "macbox: --snapshot-when app needs the startupapp pref\n");
 		return false;
 	}
 	if (opt_restore) {
@@ -993,6 +1001,24 @@ bool snapshot_early_init(void)
 		}
 		if (!overlay_preopen_deltas())
 			return false;
+	}
+	// A clone of a snapshot whose origin ran on a delta: its layers, next
+	// to the snapshot, trusted like it (the DSKB chunk says which disks
+	// need one; overlay_check_base)
+	if (opt_restore) {
+		for (int i = 0; PrefsFindString("disk", i); i++) {
+			std::string lp = std::string(opt_restore) + ".layer" + (i ? "." + std::to_string(i) : "");
+			struct stat st;
+			if (lstat(lp.c_str(), &st) < 0 && errno == ENOENT)
+				continue;
+			std::string why;
+			int fd = open_trusted(lp.c_str(), why);
+			if (fd < 0) {
+				fprintf(stderr, "macbox: restore: refusing the layer %s: %s\n", lp.c_str(), why.c_str());
+				return false;
+			}
+			overlay_set_layer(i, fd);
+		}
 	}
 	return true;
 }
@@ -1255,7 +1281,12 @@ static bool take_snapshot(M68kRegisters *r, const std::string &name, bool exit_a
 	if (saved_sr & 0x0700) { snapshot_refusal = "interrupts masked at the idle point"; return false; }
 	if (!HasMacStarted()) { snapshot_refusal = "Mac OS has not started"; return false; }
 	if ((uint32)r >= RAMSize) { snapshot_refusal = "registers not on the Mac stack"; return false; }
-	if (!overlay_all_passthrough()) {
+	// Either every disk still writes its base (the snapshot freezes the
+	// bases and the origin goes on on a new delta), or every disk is on the
+	// delta of a cold boot (its contents become the snapshot's layer; the
+	// origin goes on on that same delta)
+	bool layered = !overlay_all_passthrough();
+	if (layered && !overlay_all_layerable()) {
 		snapshot_refusal = "the disks are on a copy-on-write delta (snapshot of a clone, or a second snapshot): not supported";
 		return false;
 	}
@@ -1265,8 +1296,10 @@ static bool take_snapshot(M68kRegisters *r, const std::string &name, bool exit_a
 	{
 		struct stat st;
 		std::vector<std::string> names(1, name);
-		if (!exit_after)
-			for (int i = 0; PrefsFindString("disk", i); i++)
+		for (int i = 0; PrefsFindString("disk", i); i++)
+			if (layered)
+				names.push_back(i == 0 ? name + ".layer" : name + ".layer." + std::to_string(i));
+			else if (!exit_after)
 				names.push_back(i == 0 ? name + ".origin.delta" : name + ".origin.delta." + std::to_string(i));
 		for (size_t i = 0; i < names.size(); i++)
 			if (fstatat(snap_dirfd, names[i].c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -1282,12 +1315,33 @@ static bool take_snapshot(M68kRegisters *r, const std::string &name, bool exit_a
 		return false;
 	if (!overlay_sync_bases()) { snapshot_refusal = "disk sync failed"; return false; }
 	uint64 id = new_snap_id();
+	// Layers first: a snapshot without its layers is refused by its clones
+	for (int i = 0; layered && PrefsFindString("disk", i); i++) {
+		dir_file f;
+		std::string ln = i == 0 ? name + ".layer" : name + ".layer." + std::to_string(i);
+		uint32 blocks = 0;
+		double tl = mono_now();
+		bool ok = f.create(ln) && overlay_write_layer(i, f.fd, id, &blocks);
+		if (f.fd >= 0) close(f.fd);
+		ok = ok ? f.commit() : (f.abort_(), false);
+		if (!ok) {
+			fprintf(stderr, "macbox: snapshot: cannot write the layer %s/%s: %s\n", snap_dir.c_str(), ln.c_str(), strerror(errno));
+			snapshot_refusal = "write failed";
+			return false;
+		}
+		printf("macbox: snapshot: disk %d layer %s/%s: %u blocks (%u KB) in %.2f s\n", i, snap_dir.c_str(), ln.c_str(),
+		       blocks, blocks / 2, mono_now() - tl);
+	}
 	if (!write_snapshot(name, out, id)) { snapshot_refusal = "write failed"; return false; }
 	printf("macbox: snapshot taken %.3f s after start (save %.2f s), registers at %08x, pc %08x, sr %04x\n",
 	       t0 - t_start, mono_now() - t0, (unsigned)(uint32)r, (unsigned)ReadMacInt32((uint32)r + 66), saved_sr);
 	if (exit_after) {
 		printf("macbox: exiting after the snapshot (--snapshot-exit)\n");
 		MacboxQuit(MACBOX_EXIT_RESTART);	// a normal end (QuitEmulator() is a fatal error)
+	}
+	if (layered) {
+		printf("macbox: continuing on the same delta (it holds what the layer holds)\n");
+		return true;
 	}
 	// Keep running, but the base disks are frozen now: continue on a delta
 	std::string od = snap_dir + "/" + name + ".origin.delta";
@@ -1303,8 +1357,8 @@ static bool take_snapshot(M68kRegisters *r, const std::string &name, bool exit_a
  *  The idle safe point (every SynchIdleTime EMUL_OP)
  */
 
-static bool restored, restored_logged, finder_logged;
-static double finder_since;
+static bool restored, restored_logged, finder_logged, app_logged;
+static double finder_since, app_since;
 static std::string pending_path;		// a name in the snapshot directory
 static bool pending_exit, auto_done;
 static const char *last_refusal;
@@ -1382,12 +1436,20 @@ void snapshot_emulop_done(uint16 opcode, M68kRegisters *r)
 		finder_since = now;
 		printf("macbox: Finder idle %.3f s after start%s\n", now - t_start, restored ? " (restored)" : "");
 	}
+	if (opt_when == WHEN_APP && !app_logged && appmac_in_front()) {
+		app_logged = true;
+		app_since = now;
+		printf("macbox: startup application %s idle %.3f s after start%s\n", appmac_name(), now - t_start,
+		       restored ? " (restored)" : "");
+	}
 	if (ctl_fd >= 0)
 		ctl_poll(r);
 	if (opt_save && !auto_done && pending_path.empty()) {
 		bool go = false;
 		if (opt_when == WHEN_FINDER)
 			go = finder_logged && finder_in_front() && now - finder_since >= opt_when_secs;
+		else if (opt_when == WHEN_APP)
+			go = app_logged && appmac_in_front() && now - app_since >= opt_when_secs;
 		else if (opt_when == WHEN_IDLE)
 			go = now - t_start >= opt_when_secs;
 		if (go) { pending_path = save_name; pending_exit = opt_exit; auto_done = true; }

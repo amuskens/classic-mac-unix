@@ -503,6 +503,10 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 					SonyInterrupt();
 					DiskInterrupt();
 					CDROMInterrupt();
+#ifdef MACBOX
+					extern void appmac_second(void);	// app Macs: did the startup app quit?
+					appmac_second();
+#endif
 				}
 			}
 

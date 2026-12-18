@@ -70,6 +70,7 @@ static void offscreen_shot(void)
 static int fb_fd = -1;
 static uint8 *fb_base;
 static size_t fb_map_len;
+static size_t fb_slack;		// --headless cold boot: mapped after the screen
 static struct fb_var_screeninfo fb_var;
 static struct fb_fix_screeninfo fb_fix;
 static int tty_fd = -1;
@@ -344,7 +345,10 @@ bool VideoInit(bool classic)
 		fb_fix.smem_start = fixed ? (fix_addr & 4095) : 0;
 		fb_fix.smem_len = fb_fix.line_length * fb_var.yres;
 		fb_map_len = ((fb_fix.smem_start & 4095) + fb_fix.smem_len + 4095) & ~4095;
-		fb_base = (uint8 *)mmap(fixed ? (void *)(fix_addr & ~4095) : NULL, fb_map_len, PROT_READ | PROT_WRITE,
+		// A cold boot (app Macs, docs/app-macs.md): slack after the screen,
+		// as for "fbdevicefile none" (the ROM's screen fill runs past the end)
+		fb_slack = fixed ? 0 : 65536;
+		fb_base = (uint8 *)mmap(fixed ? (void *)(fix_addr & ~4095) : NULL, fb_map_len + fb_slack, PROT_READ | PROT_WRITE,
 		                        MAP_PRIVATE | MAP_ANONYMOUS | (fixed ? MAP_FIXED : 0), -1, 0);
 		if (fb_base == MAP_FAILED) { perror("macbox: headless screen mmap"); return false; }
 		printf("macbox: headless (no frame buffer or input devices)\n");
@@ -458,7 +462,7 @@ void VideoExit(void)
 	if (offscreen) return;
 	if (!headless)
 		console_graphics(false);
-	if (fb_base && fb_base != MAP_FAILED) munmap(fb_base, fb_map_len);
+	if (fb_base && fb_base != MAP_FAILED) munmap(fb_base, fb_map_len + fb_slack);
 	if (fb_fd >= 0) close(fb_fd);
 	fb_fd = -1;
 }

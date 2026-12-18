@@ -417,6 +417,11 @@ int16 DiskPrime(uint32 pb, uint32 dce)
 		actual = Sys_read(info->fh, buffer, position + info->start_byte, length);
 		if (actual != length)
 			return readErr;
+#ifdef MACBOX
+		// app Macs: the startup application in the boot blocks (appmac_macbox.cpp)
+		extern void appmac_disk_read(void *buf, loff_t pos, size_t length);
+		appmac_disk_read(buffer, position, length);
+#endif
 
 	} else {
 

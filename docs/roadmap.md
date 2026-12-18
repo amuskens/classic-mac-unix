@@ -99,11 +99,15 @@ The pieces exist but are not joined up:
 | A Mac in a window of the native desktop | on main: every Mac of `macbox-run` in its own window next to the console Mac, with focus, dragging, a window menu and a close box that shuts the Mac down ([desktop.md](desktop.md), section 5) |
 | Clipboard and files between Linux and each Mac | on main ([remote-toolbox.md](remote-toolbox.md), shared folder) |
 | One clipboard for the session, between Macs and Linux, kept by the desktop (`TEXT`, `styl`, `PICT`; a Mac gets it only when the user brings its window forward) | on main ([desktop.md](desktop.md) "Clipboard") |
+| App Macs: a Mac that boots straight into one application on a shared frozen System disk, starts from a snapshot of the running application (clones in 0.2-0.35 s in QEMU, about 0.8 MB private memory each) and ends when the application quits (`doas macbox-app APP`) | on main ([app-macs.md](app-macs.md)); saving a new SimpleText document into ~/Mac does not work yet |
 
 Still to build:
 
-- **App launching:** opening an app clones a snapshot, starts the app in that
-  Mac and gives it a window on the desktop; quitting the app ends its Mac.
+- **App launching from the desktop:** `macbox-app` exists
+  ([app-macs.md](app-macs.md)); still to do are snapshots in desktop
+  windows (app Macs in a window cold-boot every time), starting apps from
+  the desktop, and saving documents into the shared folder (the ExtFS
+  problem in app-macs.md section 5).
 - **Working across Macs:** one menu bar or app switcher across them,
   opening each other's documents (the clipboard between Macs is done). Two
   Macs cannot open the same Mac disk read-write, so documents go through the
@@ -117,8 +121,10 @@ Today every macbox boots a complete System 7.5.3 with the Finder. An app Mac
 would instead:
 
 - **Boot straight into its app.** A System 7 disk's boot blocks name the
-  startup application (normally "Finder"); Linux tools can write another name
-  there. Quitting the app shuts that Mac down.
+  startup application (normally "Finder"). macbox puts another name there
+  as the Mac reads them (`startupapp`), and the application must be in the
+  System Folder. Quitting the app shuts that Mac down. Done:
+  [app-macs.md](app-macs.md).
 - **Read a shared, frozen System disk** through its own copy-on-write delta
   (built for snapshots).
 - **Start from a snapshot** taken just after the app launched, so it opens in

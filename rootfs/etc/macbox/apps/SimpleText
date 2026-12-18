@@ -1,0 +1,29 @@
+# App Mac profile (docs/app-macs.md): SimpleText in a Mac of its own.
+#   doas /usr/sbin/macbox-app SimpleText     (the full path: doas matches it as typed)
+# macbox reads this file as root: keep it root's, and name only devices and
+# files in folders users cannot write. macbox-app sets instance, statedir,
+# the screen, the snapshot options and the delta per launch; this file must
+# not set instance, statedir or fbdevicefile.
+rom /etc/macbox/ROM
+# The frozen base System disk for app Macs: never written (every launch
+# runs on a copy-on-write delta). Its System Folder must hold the startup
+# application: tools/appmacs/mkappdisk.sh makes one from a System 7 disk.
+# Root's, mode 0444 or 0644, shared by all users and app profiles.
+disk /var/lib/macbox/appbase.dsk
+# The application to start instead of the Finder: a file in that System
+# Folder, at most 15 characters. When it quits, the Mac ends.
+startupapp SimpleText
+ramsize 8
+modelid 14
+cpu 4
+fpu true
+nocdrom true
+nosound true
+nogui true
+seriala none
+serialb none
+# Documents: the user's share ~/Mac ("Unix" on the Mac), as on the console Mac
+extfs ~/Mac
+bootdrive 0
+bootdriver 0
+sandbox all

@@ -14,7 +14,13 @@
  *  a symlink, and an existing delta must be a regular file owned by the
  *  user macbox runs as (snapshot_open_private).
  *
- *  Delta file layout:
+ *  Layer (app Macs, docs/app-macs.md): an origin that cold-boots on a delta
+ *  (--snapshot-save with --overlay: the base is a shared disk it must not
+ *  write) freezes its delta into a read-only layer file next to the
+ *  snapshot (SNAPSHOT.layer, .layer.N for disk N). Its clones read a block
+ *  from their own delta, else from the layer, else from the base.
+ *
+ *  Delta file layout (a layer has the same layout):
  *    0       header (512 bytes, CRC32-protected)
  *    4096    bitmap: 1 bit per 512-byte block, 1 = block lives in the delta
  *    data    disk byte N at data + N (sparse: only written blocks use space)
@@ -56,6 +62,7 @@ struct ov_reg {
 	bool passthrough;
 	struct disk_overlay *opened;
 	int pre_fd;			// the delta, opened before the sandbox (overlay_preopen_deltas)
+	int layer_fd;			// the snapshot's layer for this disk, or -1 (overlay_set_layer)
 };
 static std::vector<ov_reg> regs;		// index = disk number in prefs order
 static uint64 cur_snap_id;
@@ -101,18 +108,27 @@ struct disk_overlay : public disk_generic {
 	uint32 delta_blocks;	// blocks present in the delta
 	base_ident frozen_id;	// identity of the base once it is frozen (a delta is active)
 	bool frozen_id_valid;
+	int layer_fd;			// read-only layer between the delta and the base, or -1
+	uint8 *layer_bitmap;
+	uint32 layer_blocks;
 
 	disk_overlay() : base_fd(-1), delta_fd(-1), base_rw(false), ro(false), base_start(0), sz(0),
-		bitmap(NULL), nblocks(0), bitmap_len(0), data_off(0), delta_blocks(0), frozen_id_valid(false) {}
+		bitmap(NULL), nblocks(0), bitmap_len(0), data_off(0), delta_blocks(0), frozen_id_valid(false),
+		layer_fd(-1), layer_bitmap(NULL), layer_blocks(0) {}
 	virtual ~disk_overlay() {
 		if (delta_fd >= 0) { fdatasync(delta_fd); close(delta_fd); }
 		if (base_fd >= 0) close(base_fd);
+		if (layer_fd >= 0) close(layer_fd);
 		free(bitmap);
+		free(layer_bitmap);
 		if (index >= 0 && index < (int)regs.size() && regs[index].opened == this)
 			regs[index].opened = NULL;
 	}
 
 	bool bit(uint32 b) const { return bitmap[b >> 3] & (0x80 >> (b & 7)); }
+	bool lbit(uint32 b) const { return layer_bitmap && (layer_bitmap[b >> 3] & (0x80 >> (b & 7))); }
+	// where block b is: 0 base, 1 layer, 2 delta
+	int src(uint32 b) const { return bit(b) ? 2 : lbit(b) ? 1 : 0; }
 
 	virtual bool is_read_only() { return ro; }
 	virtual loff_t size() { return sz; }
@@ -126,13 +142,14 @@ struct disk_overlay : public disk_generic {
 		loff_t pos = off, end = off + len;
 		while (pos < end) {
 			uint32 b = pos / BS;
-			bool in_delta = bit(b);
+			int from = src(b);
 			loff_t run_end = (loff_t)(b + 1) * BS;
-			while (run_end < end && bit(run_end / BS) == in_delta)
+			while (run_end < end && src(run_end / BS) == from)
 				run_end += BS;
 			if (run_end > end) run_end = end;
-			bool ok = in_delta ? pread_full(delta_fd, p, run_end - pos, data_off + pos)
-			                   : pread_full(base_fd, p, run_end - pos, base_start + pos);
+			bool ok = from == 2 ? pread_full(delta_fd, p, run_end - pos, data_off + pos)
+			        : from == 1 ? pread_full(layer_fd, p, run_end - pos, data_off + pos)
+			                    : pread_full(base_fd, p, run_end - pos, base_start + pos);
 			if (!ok) return 0;
 			p += run_end - pos;
 			pos = run_end;
@@ -140,11 +157,12 @@ struct disk_overlay : public disk_generic {
 		return len;
 	}
 
-	// Copy block b from the base into the delta (before a partial write)
+	// Copy block b from the layer or the base into the delta (before a partial write)
 	bool copy_up(uint32 b) {
 		if (bit(b)) return true;
 		uint8 tmp[BS];
-		if (!pread_full(base_fd, tmp, BS, base_start + (loff_t)b * BS)) return false;
+		if (lbit(b) ? !pread_full(layer_fd, tmp, BS, data_off + (loff_t)b * BS)
+		            : !pread_full(base_fd, tmp, BS, base_start + (loff_t)b * BS)) return false;
 		return pwrite_full(delta_fd, tmp, BS, data_off + (loff_t)b * BS);
 	}
 
@@ -251,6 +269,61 @@ struct disk_overlay : public disk_generic {
 		       index, path.c_str(), dpath.c_str(), delta_blocks, nblocks);
 		return true;
 	}
+
+	// The snapshot's layer (after open_delta: same geometry, same base,
+	// written for this snapshot)
+	bool open_layer(int fd) {
+		layer_fd = fd;
+		delta_header h;
+		if (!pread_full(fd, &h, sizeof h, 0)) { fprintf(stderr, "macbox: overlay: disk %d layer: short header\n", index); return false; }
+		uint32 crc = h.crc;
+		h.crc = 0;
+		if (memcmp(h.magic, DELTA_MAGIC, 8) || h.version != DELTA_VERSION || crc != snapshot_crc32(0, &h, sizeof h) ||
+		    h.block_size != BS || h.nblocks != nblocks || h.data_off != (uint64)data_off) {
+			fprintf(stderr, "macbox: overlay: disk %d: the snapshot's layer is not one for a %u-block disk\n", index, nblocks);
+			return false;
+		}
+		if (h.snap_id != cur_snap_id || !cur_snap_id) {
+			fprintf(stderr, "macbox: overlay: disk %d: the layer belongs to another snapshot (%016llx, not %016llx)\n",
+			        index, (unsigned long long)h.snap_id, (unsigned long long)cur_snap_id);
+			return false;
+		}
+		if (h.base.size != frozen_id.size || h.base.crc_head != frozen_id.crc_head || h.base.crc_tail != frozen_id.crc_tail ||
+		    h.base.crc_sample != frozen_id.crc_sample || (frozen_id.is_file && h.base.mtime_ns != frozen_id.mtime_ns)) {
+			fprintf(stderr, "macbox: overlay: base %s changed since the snapshot's layer was made\n", path.c_str());
+			return false;
+		}
+		layer_bitmap = (uint8 *)calloc(1, bitmap_len + 1);
+		if (!layer_bitmap || !pread_full(fd, layer_bitmap, bitmap_len, 4096)) {
+			fprintf(stderr, "macbox: overlay: disk %d: short layer bitmap\n", index);
+			return false;
+		}
+		for (uint32 i = 0; i < bitmap_len; i++)
+			layer_blocks += __builtin_popcount(layer_bitmap[i]);
+		printf("macbox: overlay: disk %d: snapshot layer with %u blocks\n", index, layer_blocks);
+		return true;
+	}
+
+	// Write this disk's delta (all of it) as a layer for snapshot snap_id to fd
+	bool write_layer(int fd, uint64 snap_id) {
+		int keep = delta_fd;
+		delta_fd = fd;
+		bool ok = write_header(snap_id, frozen_id) && ftruncate64(fd, data_off + sz) == 0 &&
+		          pwrite_full(fd, bitmap, bitmap_len, 4096);
+		delta_fd = keep;
+		uint8 *buf = (uint8 *)malloc(64 * BS);
+		if (!buf) return false;
+		for (uint32 b = 0; ok && b < nblocks; ) {
+			if (!bit(b)) { b++; continue; }
+			uint32 n = 1;
+			while (n < 64 && b + n < nblocks && bit(b + n)) n++;
+			loff_t off = data_off + (loff_t)b * BS;
+			ok = pread_full(delta_fd, buf, n * BS, off) && pwrite_full(fd, buf, n * BS, off);
+			b += n;
+		}
+		free(buf);
+		return ok && fdatasync(fd) == 0;
+	}
 };
 
 void overlay_register(int index, const char *path, const char *delta, bool passthrough)
@@ -262,6 +335,17 @@ void overlay_register(int index, const char *path, const char *delta, bool passt
 	regs[index].passthrough = passthrough;
 	regs[index].opened = NULL;
 	regs[index].pre_fd = -1;
+	regs[index].layer_fd = -1;
+}
+
+// Disk index of a clone reads the snapshot's layer FD (opened before the
+// sandbox by snapshot_early_init; checked when the disk opens)
+void overlay_set_layer(int index, int fd)
+{
+	if (index < (int)regs.size())
+		regs[index].layer_fd = fd;
+	else if (fd >= 0)
+		close(fd);
 }
 
 // Open every registered delta now, before the sandbox (snapshot_early_init).
@@ -344,6 +428,14 @@ disk_generic::status disk_overlay_factory(const char *path, bool read_only, disk
 			delete d;
 			return disk_generic::DISK_INVALID;
 		}
+		if (rg.layer_fd >= 0) {
+			int lfd = rg.layer_fd;
+			rg.layer_fd = -1;
+			if (!d->open_layer(lfd)) {
+				delete d;
+				return disk_generic::DISK_INVALID;
+			}
+		}
 	} else
 		printf("macbox: overlay: disk %d %s opened in passthrough mode (base written until the snapshot)\n", index, path);
 	rg.opened = d;
@@ -362,6 +454,30 @@ bool overlay_all_passthrough(void)
 		if (!regs[i].opened || regs[i].opened->delta_fd >= 0) return false;
 	}
 	return true;
+}
+
+// The other case a snapshot can freeze: every disk on a delta of a cold
+// boot (no snapshot, no layer below it). The deltas become the layers.
+bool overlay_all_layerable(void)
+{
+	bool any = false;
+	for (size_t i = 0; i < regs.size(); i++) {
+		if (regs[i].path.empty()) continue;
+		disk_overlay *d = regs[i].opened;
+		if (!d || d->delta_fd < 0 || d->layer_fd >= 0 || cur_snap_id) return false;
+		any = true;
+	}
+	return any;
+}
+
+// Write disk index's delta as the layer of snapshot snap_id to fd (a new
+// file in the snapshot's staging folder)
+bool overlay_write_layer(int index, int fd, uint64 snap_id, uint32 *blocks)
+{
+	disk_overlay *d = index < (int)regs.size() ? regs[index].opened : NULL;
+	if (!d || d->delta_fd < 0) return false;
+	if (blocks) *blocks = d->delta_blocks;
+	return d->write_layer(fd, snap_id);
 }
 
 bool overlay_sync_bases(void)
@@ -408,12 +524,13 @@ bool overlay_check_base(int index, const SnapBuf *save_c, SnapReader *check)
 		return false;
 	}
 	if (save) {
-		save->u8(d != NULL);
+		// 1: an overlay disk; 2: one whose delta becomes the snapshot's layer
+		save->u8(d == NULL ? 0 : d->delta_fd >= 0 ? 2 : 1);
 		save->str(d ? d->path.c_str() : "");
 		save->put(&id, sizeof id);
 		return true;
 	}
-	bool had = check->u8();
+	uint8 had = check->u8();
 	std::string path = check->str();
 	base_ident want;
 	check->get(&want, sizeof want);
@@ -421,6 +538,11 @@ bool overlay_check_base(int index, const SnapBuf *save_c, SnapReader *check)
 	if (!had) return true;	// not an overlay disk at save time (cannot happen with --snapshot-save)
 	if (!d) {
 		fprintf(stderr, "macbox: restore: disk %d (%s) is not opened through an overlay\n", index, path.c_str());
+		return false;
+	}
+	if ((had == 2) != (d->layer_fd >= 0)) {
+		fprintf(stderr, "macbox: restore: disk %d (%s): the snapshot %s a layer file, and there %s\n", index, path.c_str(),
+		        had == 2 ? "needs" : "has no", d->layer_fd >= 0 ? "is one" : "is none");
 		return false;
 	}
 	if (want.size != id.size || want.crc_head != id.crc_head || want.crc_tail != id.crc_tail ||
