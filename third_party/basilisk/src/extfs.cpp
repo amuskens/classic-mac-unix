@@ -1019,6 +1019,30 @@ static uint32 find_fcb(int16 refNum)
 
 
 /*
+ *  Is a fork of the file with this CNID open? (an FCB of our volume with
+ *  that file number; the FCB table as UTIndexFCB walks it)
+ */
+
+static bool file_is_open(uint32 cnid)
+{
+	uint32 fcbs = ReadMacInt32(0x34e);		// FCBSPtr
+	uint16 len = ReadMacInt16(0x3f6);		// FSFCBLen
+	if (fcbs == 0 || len == 0xffff || len < 0x40)
+		return false;
+	uint16 total = ReadMacInt16(fcbs);
+	for (uint32 o = 2; o + len <= total; o += len) {
+		uint32 fcb = fcbs + o;
+		if (ReadMacInt32(fcb + fcbFlNm) != cnid)
+			continue;
+		uint32 vcb = ReadMacInt32(fcb + fcbVPtr);
+		if (vcb && vcb < RAMSize && (int16)ReadMacInt16(vcb + vcbFSID) == MY_FSID)
+			return true;
+	}
+	return false;
+}
+
+
+/*
  *  HFS interface functions
  */
 
@@ -2001,6 +2025,13 @@ static int16 fs_delete(uint32 pb, uint32 dirID)
 	int16 result = get_item_and_path(pb, dirID, fs_item);
 	if (result != noErr)
 		return result;
+
+	// An open file is not deleted (fBsyErr, as HFS does). Applications
+	// rely on that: SimpleText's Save As calls FSpDelete on the new
+	// document while both its forks are still open, and on HFS that call
+	// fails and the document stays.
+	if (file_is_open(fs_item->id))
+		return fBsyErr;
 
 	// Delete file
 	if (!extfs_remove(full_path))

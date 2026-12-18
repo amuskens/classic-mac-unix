@@ -99,13 +99,11 @@ The pieces exist but are not joined up:
 | A Mac in a window of the native desktop | on main: every Mac of `macbox-run` in its own window next to the console Mac, with focus, dragging, a window menu and a close box that shuts the Mac down ([desktop.md](desktop.md), section 5) |
 | Clipboard and files between Linux and each Mac | on main ([remote-toolbox.md](remote-toolbox.md), shared folder) |
 | One clipboard for the session, between Macs and Linux, kept by the desktop (`TEXT`, `styl`, `PICT`; a Mac gets it only when the user brings its window forward) | on main ([desktop.md](desktop.md) "Clipboard") |
-| App Macs: a Mac that boots straight into one application on a shared frozen System disk, starts from a snapshot of the running application (clones in 0.2-0.35 s in QEMU, about 0.8 MB private memory each) and ends when the application quits (`doas macbox-app APP`) | on main ([app-macs.md](app-macs.md)); saving a new SimpleText document into ~/Mac does not work yet |
+| App Macs: a Mac that boots straight into one application on a shared frozen System disk, starts from a snapshot of the running application (clones in 0.2-0.35 s in QEMU, about 0.8 MB private memory each) and ends when the application quits (`doas macbox-app APP`) | on main ([app-macs.md](app-macs.md)); documents saved into ~/Mac stay there (ExtFS refuses to delete an open file, as HFS does) |
 | App Macs launched from the desktop's Applications menu, each in its own window, from a snapshot taken in a window | on main ([app-macs.md](app-macs.md) section 3, [desktop.md](desktop.md) section 5) |
 
 Still to build:
 
-- **Saving documents into the shared folder** from an app Mac (the ExtFS
-  problem in [app-macs.md](app-macs.md) section 5).
 - **Working across Macs:** one menu bar or app switcher across them,
   opening each other's documents (the clipboard between Macs is done). Two
   Macs cannot open the same Mac disk read-write, so documents go through the
