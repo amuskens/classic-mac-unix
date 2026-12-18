@@ -259,6 +259,19 @@ static int drag_dx, drag_dy, drag_moved;
 static Rect drag_outline;
 static int close_pressed;
 static void clamp_origin(Win *w, int *x, int *y);
+int wm_effects = 1;
+enum { ZOOM_STEPS = 7, TRAIL = 3, FRAME_MS = 21, FLASH_MS = 42 };
+static struct {
+	Rect from, to;
+	int step, reveal_id;
+	uint32_t next;
+} motion;
+static struct {
+	int left, row, panel, cmd, front_id;
+	uint32_t next;
+} flash;
+static void motion_finish(void);
+static void motion_start(Rect from, Rect to, int reveal_id);
 static int ol_drawn;
 static Rect ol_rect;
 static int ol_drawn_any(Rect r);
@@ -810,6 +823,27 @@ static int frame_delay(uint32_t now)
 
 #include "workspace.h"
 
+/* A MacBox may have several disjoint windows and a transparent desktop. */
+static Rect window_area(Win *w)
+{
+	if (!(w->flags & DESK_WF_APP)) return win_frame(w);
+	Rect r = {0};
+	for (int i = 0; i < w->nrects; i++) r = rect_union(r, w->rects[i]);
+	return r;
+}
+
+static Rect icon_area(Win *w)
+{
+	if (w->minimized && desktop_window()) {
+		Dock d;
+		dock_layout(&d);
+		for (int i = d.divider; i < d.n; i++)
+			if (d.items[i].win == w)
+				return rect_make(tile_center(&d, i) - 16, d.box.y0 + 6, 32, 32);
+	}
+	return rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32);
+}
+
 typedef struct { Rect r; int what; Win *w; } Piece;	/* what: 0 menu, 1 bar, 2 shadow, 3 window */
 
 static int layer_pieces(Piece *p, int max)
@@ -841,7 +875,7 @@ static int layer_pieces(Piece *p, int max)
 	}
 	for (int i = 0; i < wm_nwins && n + 3 <= max; i++) {
 		Win *w = wm_wins[i];
-		if (!here(w) || w->phase || (w->flags & DESK_WF_DESKTOP))
+		if (w->id == motion.reveal_id || !here(w) || w->phase || (w->flags & DESK_WF_DESKTOP))
 			continue;
 		if (w->flags & DESK_WF_APP) {
 			for (int k = 0; k < w->nrects && n < max; k++)
@@ -1106,7 +1140,11 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		send_simple(old, DESK_EV_DEACTIVATE);
 		paint_title(old);
 	}
-	paint(win_bounds(win));
+	if (!(flags & (DESK_WF_DESKTOP | DESK_WF_RAW))) {
+		win->origin = icon_area(win);
+		motion_start(win->origin, win_frame(win), win->id);
+	}
+	if (motion.reveal_id != win->id) paint(win_bounds(win));
 	send_simple(win, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
 	appmenu_update();
@@ -1120,7 +1158,9 @@ void wm_destroy(Win *w)
 		;
 	if (i == wm_nwins)
 		return;
+	if (motion.reveal_id == w->id) motion_finish();
 	int was_front = (w == wm_front());
+	Rect closing = was_front ? window_area(w) : (Rect){0};
 	Rect b = win_bounds(w);
 	memmove(wm_wins + i, wm_wins + i + 1, (wm_nwins - i - 1) * sizeof wm_wins[0]);
 	wm_nwins--;
@@ -1141,6 +1181,7 @@ void wm_destroy(Win *w)
 		paint_title(wm_front());
 		send_simple(wm_front(), DESK_EV_ACTIVATE);
 	}
+	if (!rect_empty(w->origin)) motion_start(closing, w->origin, 0);
 	free(w);
 	update_cursor_visibility();
 	appmenu_update();
@@ -1160,6 +1201,8 @@ void wm_select(Win *w)
 		;
 	if (i == wm_nwins)
 		return;
+	if (w->minimized && w->space == space)
+		motion_start(icon_area(w), window_area(w), w->id);
 	w->minimized = 0;
 	int changed_space = !here(w);
 	if (changed_space)
@@ -1209,6 +1252,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 	w->nrects = 0;
 	if (shape->closing) {
 		if (wm_front() == w) {
+			motion_start(dirty, w->origin, 0);
 			release_input(w);
 			for (int k = 0; k < wm_nwins; k++)
 				if (wm_wins[k] != w && !wm_wins[k]->phase && here(wm_wins[k])) {
@@ -1247,6 +1291,11 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 			} else wm_select(w);
 		}
 	}
+	if (!preview && !w->phase && here(w) && w == wm_front() && !rect_empty(window_area(w)) &&
+	    rect_empty(w->origin)) {
+		w->origin = icon_area(w);
+		motion_start(w->origin, window_area(w), w->id);
+	}
 	paint(overview ? screen_rect() : dirty);
 	update_cursor_visibility();
 }
@@ -1255,7 +1304,7 @@ void wm_damage(Win *w, Rect r)
 {
 	r = rect_isect(r, rect_make(0, 0, w->bw, w->bh));
 	if (startup && (w->flags & DESK_WF_DESKTOP) && !rect_empty(r)) desktop_ready = 1;
-	if (!rect_empty(r))
+	if (!rect_empty(r) && w->id != motion.reveal_id)
 		paint(rect_offset(r, w->content.x0, w->content.y0));
 }
 
@@ -1601,7 +1650,7 @@ static int outline_strips(Rect r, Rect *st)
 		{ r.x0 + 1, r.y0 + TITLE_H - 1, r.x1 - 1, r.y0 + TITLE_H },
 	};
 	int n = 0;
-	for (int i = 0; i < 5; i++) {
+	for (int i = 0; i < (motion.step ? 4 : 5); i++) {
 		Rect x = rect_isect(all[i], sr);
 		if (!rect_empty(x))
 			st[n++] = x;
@@ -1609,23 +1658,57 @@ static int outline_strips(Rect r, Rect *st)
 	return n;
 }
 
+/* Solid contrasting edges for ZoomRects, including over true-color guests. */
+static uint8_t edge_color(uint8_t index, int x, int y)
+{
+	if (!motion.step) return ((x+y) & 1) ? C_WHITE : C_BLACK;
+	if (index == WM_DIRECT && wm_rgb) {
+		uint32_t rgb = wm_rgb[y * wm_screen->w + x];
+		if (rgb) return (rgb & 0x8000) ? C_BLACK : C_WHITE;
+	}
+	return desk_palette[index][1] >= 128 ? C_BLACK : C_WHITE;
+}
+
+static Rect motion_frame(int step)
+{
+	Rect a = motion.from, b = motion.to;
+	int t = step;
+	return (Rect){a.x0 + (b.x0-a.x0)*t/ZOOM_STEPS, a.y0 + (b.y0-a.y0)*t/ZOOM_STEPS,
+	              a.x1 + (b.x1-a.x1)*t/ZOOM_STEPS, a.y1 + (b.y1-a.y1)*t/ZOOM_STEPS};
+}
+
 static void outline_io(int restore)
 {
 	screen_begin(ol_rect);
-	Rect st[5];
-	int n = outline_strips(ol_rect, st), k = 0;
+	Rect st[5 * TRAIL];
+	int n = 0, k = 0;
+	if (motion.step) {
+		for (int i = 0; i < TRAIL && motion.step > i; i++)
+			if (motion.step - i <= ZOOM_STEPS)
+				n += outline_strips(motion_frame(motion.step - i), st + n);
+	} else n = outline_strips(ol_rect, st);
+	/* Edges can overlap. Undo the strips in reverse drawing order. */
+	if (restore)
+		for (int i = 0; i < n; i++)
+			k += (st[i].x1 - st[i].x0) * (st[i].y1 - st[i].y0);
 	Surface *s = wm_screen;
-	for (int i = 0; i < n; i++)
+	for (int j = 0; j < n; j++) {
+		int i = restore ? n-1-j : j;
+		int size = (st[i].x1 - st[i].x0) * (st[i].y1 - st[i].y0);
+		if (restore) k -= size;
+		int pos = k;
 		for (int y = st[i].y0; y < st[i].y1; y++)
-			for (int x = st[i].x0; x < st[i].x1; x++, k++) {
+			for (int x = st[i].x0; x < st[i].x1; x++, pos++) {
 				uint8_t *p = s->pix + y * s->stride + x;
 				if (restore)
-					*p = ol_save[k];
+					*p = ol_save[pos];
 				else {
-					ol_save[k] = *p;
-					*p = ((x + y) & 1) ? C_WHITE : C_BLACK;
+					ol_save[pos] = *p;
+					*p = edge_color(*p, x, y);
 				}
 			}
+		if (!restore) k += size;
+	}
 	ol_drawn = !restore;
 	/* The interior never changed. Nested repaints restore the same
 	 * outline before the outer paint presents its own damage. */
@@ -1638,6 +1721,7 @@ static void outline_io(int restore)
 static void outline_show(Rect r)
 {
 	int need = 2 * (r.x1 - r.x0) + 2 * (r.y1 - r.y0) + (r.x1 - r.x0);
+	if (motion.step) need *= TRAIL;
 	if (need > ol_cap) {
 		free(ol_save);
 		ol_save = malloc(need);
@@ -1659,6 +1743,30 @@ static void outline_hide(void)
 	if (!ol_drawn)
 		return;
 	outline_io(1);
+}
+
+/* Only the outlines are animated. Never keep a client pointer across ticks. */
+static void motion_finish(void)
+{
+	if (!motion.step) return;
+	outline_hide();
+	int id = motion.reveal_id;
+	motion.step = motion.reveal_id = 0;
+	Win *w = id ? wm_find(id) : NULL;
+	if (w) paint(win_bounds(w));
+}
+
+static void motion_start(Rect from, Rect to, int reveal_id)
+{
+	if (!wm_effects || startup || overview || tracking != TR_NONE ||
+	    rect_empty(from) || rect_empty(to)) return;
+	motion_finish();
+	motion.from = from;
+	motion.to = to;
+	motion.reveal_id = reveal_id;
+	motion.step = 1;
+	motion.next = 0;
+	outline_show(rect_union(from, to));
 }
 
 static Win *window_at(int x, int y);
@@ -1899,8 +2007,10 @@ static void minimize_window(Win *w)
 {
 	release_input(w);
 	send_simple(w, DESK_EV_DEACTIVATE);
+	Rect from = window_area(w);
 	w->minimized = 1;
 	w->shaded = 0;
+	motion_start(from, icon_area(w), 0);
 	Win *next = wm_front();
 	if (next) send_simple(next, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
@@ -1910,6 +2020,7 @@ static void minimize_window(Win *w)
 
 static void zoom_window(Win *w)
 {
+	Rect from = win_frame(w);
 	w->shaded = 0;
 	if (w->zoomed)
 		w->content = w->normal;
@@ -1919,6 +2030,7 @@ static void zoom_window(Win *w)
 		w->content = (Rect){4, MENUBAR_H + TITLE_H, wm_screen->w - 4, wm_screen->h - bottom};
 	}
 	w->zoomed = !w->zoomed;
+	motion_start(from, win_frame(w), w->id);
 	w->bw = w->content.x1 - w->content.x0;
 	w->bh = w->content.y1 - w->content.y0;
 	struct desk_event ev = {.kind = DESK_EV_RESIZE, .x = w->bw, .y = w->bh};
@@ -1926,10 +2038,56 @@ static void zoom_window(Win *w)
 	wm_redraw_all();
 }
 
+static void flash_finish(void)
+{
+	if (!flash.left) return;
+	flash.left = 0;
+	int cmd = flash.cmd;
+	menu_close();
+	if (flash.front_id != (wm_front() ? wm_front()->id : 0)) return;
+	if (cmd >= F_NEW && cmd <= F_LABEL7) {
+		Win *f = cmd == F_PATTERNS ? desktop_window() : wm_front();
+		struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
+		if (f && (f->flags & (DESK_WF_FINDER | DESK_WF_TERMINAL))) plat_event(f, &ev);
+	} else if (cmd == CMD_CLOSE || cmd == CMD_QUIT) {
+		Win *f = wm_front();
+		if (f && closable(f)) close_window(f);
+	} else if (cmd >= CMD_PANEL && cmd < CMD_PANEL + n_panel) {
+		plat_panel_open(panel_items[cmd - CMD_PANEL].name);
+	} else if (cmd >= CMD_APP && cmd < CMD_APP + MAX_ITEMS) {
+		plat_app(appmenu_label[cmd - CMD_APP]);
+	} else if (cmd >= CMD_WINDOW && cmd < CMD_WINDOW + MAX_ITEMS) {
+		Win *x = wm_find(winmenu_id[cmd - CMD_WINDOW]);	/* (it may have gone meanwhile) */
+		if (x) wm_select(x);
+	} else if (cmd == CMD_CLEANUP) {
+		for (int i = wm_nwins - 1, k = 0; i >= 0; i--, k++) {
+			Win *x = wm_wins[i];
+			wm_move(x, 24 + 26 * (k % 8), MENUBAR_H + TITLE_H + 14 + 22 * (k % 8));
+		}
+	} else if (cmd != CMD_NONE && cmd != CMD_CONTROLS)
+		plat_command(cmd);
+}
+
+static void flash_step(uint32_t now)
+{
+	if (flash.left == 1 || open_menu < 0 ||
+	    flash.front_id != (wm_front() ? wm_front()->id : 0)) {
+		flash_finish();
+		return;
+	}
+	int *hit = flash.panel ? &panel_hit : &hilite_item;
+	*hit = (flash.left & 1) ? -1 : flash.row;
+	paint(item_rect(flash.panel ? &panels : &menus[open_menu], flash.row));
+	flash.left--;
+	flash.next = now + FLASH_MS;
+}
+
 void wm_button(int button, int down, uint32_t now)
 {
 	if (startup) return;
 	if (down) {
+		flash_finish();
+		motion_finish();
 		if (tracking != TR_NONE)
 			return;
 		if (workspace_click())
@@ -1974,7 +2132,9 @@ void wm_button(int button, int down, uint32_t now)
 			} else if (twice) {
 				title_id = 0;
 				release_input(w);
+				Rect from = win_frame(w);
 				w->shaded = !w->shaded;
+				motion_start(from, win_frame(w), w->id);
 				wm_redraw_all();
 			} else
 				start_drag(w);
@@ -1997,42 +2157,17 @@ void wm_button(int button, int down, uint32_t now)
 	track_win = NULL;
 	switch (tr) {
 	case TR_MENU: {
-		int cmd = CMD_NONE;
-		if (submenu && rect_contains(panels.box, wm_ptr_x, wm_ptr_y)) {
-			if (panel_hit >= 0) cmd = panels.items[panel_hit].cmd;
-		} else if (open_menu >= 0 && hilite_item >= 0) {
-			Menu *m = &menus[open_menu];
-			cmd = m->items[hilite_item].cmd;
-			/* blink the chosen item once */
-			Rect ir = item_rect(m, hilite_item);
-			int k = hilite_item;
-			hilite_item = -1;
-			paint(ir);
-			hilite_item = k;
-			paint(ir);
-		}
-		menu_close();
-		if (cmd >= F_NEW && cmd <= F_LABEL7) {
-			Win *f = cmd == F_PATTERNS ? desktop_window() : wm_front();
-			struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
-			if (f && (f->flags & (DESK_WF_FINDER | DESK_WF_TERMINAL))) plat_event(f, &ev);
-		} else if (cmd == CMD_CLOSE || cmd == CMD_QUIT) {
-			Win *f = wm_front();
-			if (f && closable(f)) close_window(f);
-		} else if (cmd >= CMD_PANEL && cmd < CMD_PANEL + n_panel) {
-			plat_panel_open(panel_items[cmd - CMD_PANEL].name);
-		} else if (cmd >= CMD_APP && cmd < CMD_APP + MAX_ITEMS) {
-			plat_app(appmenu_label[cmd - CMD_APP]);
-		} else if (cmd >= CMD_WINDOW && cmd < CMD_WINDOW + MAX_ITEMS) {
-			Win *x = wm_find(winmenu_id[cmd - CMD_WINDOW]);	/* (it may have gone meanwhile) */
-			if (x) wm_select(x);
-		} else if (cmd == CMD_CLEANUP) {
-			for (int i = wm_nwins - 1, k = 0; i >= 0; i--, k++) {
-				Win *x = wm_wins[i];
-				wm_move(x, 24 + 26 * (k % 8), MENUBAR_H + TITLE_H + 14 + 22 * (k % 8));
-			}
-		} else if (cmd != CMD_NONE && cmd != CMD_CONTROLS)
-			plat_command(cmd);
+		int panel = submenu && rect_contains(panels.box, wm_ptr_x, wm_ptr_y);
+		int row = panel ? panel_hit : hilite_item;
+		if (open_menu < 0 || row < 0) { menu_close(); break; }
+		Menu *m = panel ? &panels : &menus[open_menu];
+		flash.cmd = m->items[row].cmd;
+		flash.front_id = wm_front() ? wm_front()->id : 0;
+		flash.panel = panel;
+		flash.row = row;
+		flash.left = 5;
+		if (wm_effects && flash.cmd != CMD_CONTROLS) flash_step(now);
+		else flash_finish();
 		break;
 	}
 	case TR_DRAG:
@@ -2059,6 +2194,7 @@ void wm_button(int button, int down, uint32_t now)
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	if (startup) return;
+	if (value == 1) { flash_finish(); motion_finish(); }
 	Win *w = wm_front();
 	/* Linux input codes F9, F12, Escape, Ctrl+1 through Ctrl+4. */
 	if (desktop_window() && tracking == TR_NONE && value == 1) {
@@ -2325,6 +2461,14 @@ int wm_timeout(uint32_t now)
 	if (startup) return startup_left(now);
 	int t = (int)(clock_next - now);
 	if (!clock_next || t < 0) t = 0;
+	if (motion.step) {
+		int d = motion.next ? (int)(motion.next - now) : 0;
+		if (d < t) t = d < 0 ? 0 : d;
+	}
+	if (flash.left) {
+		int d = (int)(flash.next - now);
+		if (d < t) t = d < 0 ? 0 : d;
+	}
 	if (starting() && frame_delay(now) < t) t = frame_delay(now);
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
@@ -2346,6 +2490,21 @@ void wm_tick(uint32_t now)
 		wm_redraw_all();
 		cursor_draw();
 		plat_present(cur_rect);
+	}
+	if (flash.left && (int)(now - flash.next) >= 0) flash_step(now);
+	if (motion.step && (!motion.next || (int)(now - motion.next) >= 0)) {
+		if (!motion.next) motion.next = now + FRAME_MS;
+		else {
+			/* Skip missed frames on slow displays without blocking input. */
+			unsigned advance = 1 + (now - motion.next) / FRAME_MS;
+			if (motion.step + advance >= ZOOM_STEPS + TRAIL) motion_finish();
+			else {
+				outline_hide();
+				motion.step += advance;
+				outline_show(rect_union(motion.from, motion.to));
+				motion.next += advance * FRAME_MS;
+			}
+		}
 	}
 	if (!clock_next || (int)(now - clock_next) >= 0) {
 		time_t stamp = time(NULL);
@@ -2379,7 +2538,7 @@ void wm_tick(uint32_t now)
 			continue;
 		/* not while the drag outline is on the screen: polling compares
 		 * with the screen and would copy over the outline */
-		if (tracking != TR_DRAG)
+		if (tracking != TR_DRAG && !motion.step)
 			poll_window(w);
 		w->next_poll = now + poll_interval(w, now);
 	}

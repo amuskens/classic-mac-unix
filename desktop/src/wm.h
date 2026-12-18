@@ -21,6 +21,7 @@ enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN };
 #define WM_BOOT_MAC 0x400 /* internal only, never accepted from a client */
 
 typedef struct Win {
+	Rect origin; /* launch icon */
 	int id;
 	int kind;
 	struct Client *cl;		/* NULL: the server's own window */
@@ -65,6 +66,7 @@ extern int wm_ptr_x, wm_ptr_y;
 void wm_pin(const struct desk_apple_item *item);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
+extern int wm_effects;
 void wm_init(Surface *screen);
 void wm_startup(Surface *screen, uint32_t now, int painted);
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,

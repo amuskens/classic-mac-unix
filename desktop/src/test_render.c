@@ -133,6 +133,7 @@ int main(int argc, char **argv)
 	surface_init(&scr, pix, W, H, W);
 	palette_init();
 	uint32_t t = 1000;
+	wm_effects = 0;
 	wm_startup(&scr, t, 0);
 	shot(dir, "00-startup");
 	CHECK(pix[0] == C_WHITE && pix[W * H / 2 + W / 2] != C_WHITE, "centered startup artwork");
@@ -207,7 +208,15 @@ int main(int argc, char **argv)
 	wm_button(0, 1, t += 16);
 	move_to(40, 20 + 8, &t);
 	shot(dir, "03-menu");
+	wm_effects = 1;
+	uint8_t selected = pix[27*W+5];
 	wm_button(0, 0, t += 16);
+	for (int k = 0; k < 4; k++) {
+		CHECK(!ncommands && (pix[27*W+5] == selected) == (k & 1), "released menu flash %d", k);
+		CHECK(wm_timeout(t) <= 42, "menu repaint scheduled");
+		wm_tick(t += 42);
+	}
+	wm_effects = 0;
 	CHECK(ncommands == 1 && commands[0] == CMD_ABOUT, "About chosen (%d commands, first %d)", ncommands,
 	      ncommands ? commands[0] : -1);
 	check_consistent("after menu");
@@ -531,11 +540,22 @@ int main(int argc, char **argv)
 	/* Zoomable clients keep the full buffer stride at either size. */
 	uint8_t *large = malloc(W * H);
 	memset(large, C_RED, W * H);
+	wm_effects = 1;
 	Win *z = wm_create(320, 200, 80, 90, "Terminal", DESK_WF_ZOOM, large, W, NULL, WK_CLIENT);
+	for (int k = 0; k < 10; k++) {
+		wm_tick(t += 21);
+		if (k == 4) shot(dir, "09-opening");
+		check_consistent("opening");
+	}
+	CHECK(pix[150*W+150] == C_RED, "open reveals content");
 	move_to(200, 80, &t);
 	for (int k = 0; k < 4; k++) {
 		wm_button(0, 1, t += 50);
 		wm_button(0, 0, t += 50);
+		if (k % 2) for (int j = 0; j < 10; j++) {
+			wm_tick(t += 21);
+			check_consistent("shade");
+		}
 		if (k == 1)
 			CHECK(z->shaded && pix[150*W+150] != C_RED, "shade hides content");
 	}
@@ -545,11 +565,18 @@ int main(int argc, char **argv)
 		wm_button(0, 1, t += 50);
 		wm_button(0, 0, t += 50);
 		CHECK(z->zoomed == !k && z->bw == (k ? 320 : W-8), "zoom toggles");
-		check_consistent("zoom");
+		for (int j = 0; j < 10; j++) {
+			wm_tick(t += 21);
+			check_consistent("zoom");
+		}
 	}
 	CHECK(z->content.x0 == 80 && z->content.y0 == 90 && z->bh == 200, "restore original bounds");
 	wm_destroy(z);
 	free(large);
+	for (int j = 0; j < 10; j++) {
+		wm_tick(t += 21);
+		check_consistent("close");
+	}
 
 	/* A guest with no document windows still owns a menu. It should
 	 * produce exactly the same overview as a closed guest. */
@@ -576,7 +603,11 @@ int main(int argc, char **argv)
 	wm_shape(app, &shape);
 	wm_key(50, 1, 0, DESK_MOD_META, ++t);
 	CHECK(app->minimized && wm_front() != app, "Command-M releases focus");
-	check_consistent("minimize");
+	for (int j = 0; j < 10; j++) {
+		wm_tick(t += 21);
+		if (j == 4) shot(dir, "10-minimizing");
+		check_consistent("minimize");
+	}
 	/* The red guest thumbnail is on the right, immediately before Trash. */
 	int thumb = W - 1;
 	while (thumb >= 0 && pix[(H-22)*W+thumb] != C_RED) thumb--;
@@ -586,7 +617,10 @@ int main(int argc, char **argv)
 		wm_button(0, 1, ++t);
 		wm_button(0, 0, ++t);
 		CHECK(!app->minimized && wm_front() == app, "thumbnail restores guest");
-		check_consistent("restore");
+		for (int j = 0; j < 10; j++) {
+			wm_tick(t += 21);
+			check_consistent("restore");
+		}
 	}
 	move_to(20, 40, &t);
 	wm_key(32, 1, 0, DESK_MOD_META | DESK_MOD_ALT, ++t);

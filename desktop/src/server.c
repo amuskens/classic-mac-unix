@@ -1558,6 +1558,7 @@ int desk_server_main(int argc, char **argv)
 	set_depth(box_depth(wm_rgb && sysconf(_SC_PHYS_PAGES) > 24 * 1024 * 1024 / sysconf(_SC_PAGESIZE) ? 32 : 8));
 	if (!boot || fb_bpp < 8 || display.gray) set_palette(NULL);
 	input_init();
+	wm_effects = !getenv("DESK_NO_EFFECTS");
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
