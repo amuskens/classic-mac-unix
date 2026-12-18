@@ -19,6 +19,19 @@ Code: `desktop/` (C, one static m68k binary), `macbox/basilisk/video_desk.cpp`
 (the Mac-in-a-window backend), `rootfs/etc/init.d/S49desktop`,
 `rootfs/etc/desk/session`, `rootfs/usr/bin/desk-macos`, `rootfs/usr/bin/deskstat`.
 
+## Copland startup
+
+The Linux Finder launcher uses `console=ttyS0 logo.nologo vt.global_cursor_default=0`
+with `desktop`. This keeps kernel and service messages on serial. On the SE/30,
+use `console=ttyS0,38400` as in [the Snow instructions](se30-boot.md).
+The ROM and Penguin run before Linux takes control of the display.
+
+At the start of services, `desk -B` draws the Copland emblem and wordmark.
+The session keeps the picture until Finder paints, with an eight-second
+fallback after the window manager starts. About This Computer uses the same
+emblem in the desktop palette. For a diagnostic boot use
+`console=tty0 console=ttyS0 desktop nosplash`.
+
 ## 1. Constraints
 
 The design is set by the smallest machine, the **LC II**: a 68030 at 16 MHz,
@@ -27,7 +40,7 @@ no FPU, 10 MB of RAM, V8 video with 256 KB of VRAM (512x384 at 8 bits, or
 video card) and the Quadra 610 (DAFB, 640x480 or 832x624 at 8 bits) have
 more room. The consequences:
 
-* **No back buffer on 8-bit hardware.** A full 8-bit 640x480 back buffer is 300 KB, 3% of the
+* **No back buffer on 8-bit color hardware.** A full 8-bit 640x480 back buffer is 300 KB, 3% of the
   LC II's RAM, and copying it costs about as much as drawing. The desktop
   draws straight into the frame buffer, each pixel once (section 3).
 * **Indexed native controls** use one palette. Compact Macs can dither to
@@ -268,8 +281,14 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   through this list and Command-Shift-Tab goes back. The desktop consumes
   the Tab and hands the clipboard to the Mac brought forward. A host OS
   may reserve these keys. The menu works in that case too.
-* **Applications menu.** Finder uses Go > Applications. Other windows show this menu after Special, or beside the switcher
-  when an app is active. One item per app Mac profile in
+* **Native menus.** Ordinary native windows have File > Quit (Command-Q).
+  Terminal adds Edit > Copy and Paste. Finder keeps its own menus.
+  The Apple menu includes native commands and a Control Panels submenu.
+  System Profiler lists ADB input devices and their Linux physical paths
+  separately from other input devices.
+* **Applications menu.** Finder uses Go > Applications. The Mac OS console
+  shows the profile launcher after Special. An integrated Mac app shows
+  it beside the switcher. There is one item per app Mac profile in
   `/etc/macbox/apps` (docs/app-macs.md), read when the menu opens; "No
   Applications" (disabled) when there are none. Only names that
   `macbox-app` accepts are listed, of regular files (no links) that are
@@ -349,19 +368,38 @@ side in `rtb_macbox.cpp` (`RtbDeskClip*`) and `video_desk.cpp`.
   or with `--desk` (`--mac`: the Mac's own, docs/remote-toolbox.md).
   **Edit > Show Clipboard** opens a window with the clipboard's text (the
   desktop's font is ASCII: other characters show as `?`), updated when the
-  clipboard changes. Cut, Copy and Paste in the desktop's Edit menu stay
-  disabled until a text client uses them.
+  clipboard changes. Only clients with clipboard commands show them.
 * `MACBOX_DESKTOP_CLIPBOARD=off` in macbox's environment keeps a Mac out
   of the shared clipboard.
 
-## 6. The 1-bit fallback
+## 6. Monochrome and reduced palettes
 
-Compact Macs (SE/30: 512x342, 1 bit) get the same desktop: the server draws
-8-bit into a shadow buffer (175 KB at 512x342) and converts each repainted
-rectangle with a 4x4 ordered dither on the palette's luminance
-(`plat_present()` in `server.c`). Black stays black and white stays white, so
-menus and frames are crisp. Written, not yet tested on a 1-bit frame buffer
-(QEMU's q800 has none; Snow's SE/30 does).
+The server reads the physical framebuffer depth at startup. The MacBox
+color depth preference still controls the screen presented to a new Mac.
+Native clients receive the physical depth separately in `DESK_WELCOME`.
+
+| Framebuffer | Desktop output |
+| --- | --- |
+| 1 bit | Black and white, either framebuffer polarity |
+| 2 bits | 4 grays |
+| 4 bits | 16 classic Mac colors or 16 grays |
+| 8 bits | 256 colors or 256 grays |
+
+For 4- and 8-bit displays the server uses grayscale when fbdev reports it.
+Set `DESK_GRAYSCALE=1` in the server environment to request a gray ramp
+on indexed hardware. A fixed palette must already match the selected
+mode. Linux cannot reprogram it without a working CLUT driver.
+
+Packed displays and 8-bit grayscale use an indexed shadow buffer (171 KiB
+at 512×342). Only damaged rectangles are converted. The one-bit path keeps
+black and white exact and uses screen-aligned ordered dithering for
+intermediate shades. Finder uses monochrome ICN#/ics# artwork, black title
+stripes, outline folder badges and a checkerboard default on the SE/30.
+The Desktop Patterns panel offers both polarities of each pattern.
+
+The SE/30 desktop was exercised in Snow with 8 MB. Run `make -C desktop test`
+for host checks of pixel packing, palette endpoints, partial redraws and
+resource selection across depths.
 
 ## 7. Measurements
 
@@ -590,12 +628,10 @@ The Linux view shows the starting contents, so use **Mac** (the Mac's
   in the ExtFS sidecar folders. Command-I shows type, creator, version,
   fork sizes and the resource count. Copying with plain Unix tools can
   discard these sidecars.
-* With Linux Finder active, the top-left menu lists the snapshot's
-  Apple Menu Items above the Linux commands. The list is limited to the
-  available screen height and 25 entries. The Mac Finder opens accessories,
-  applications, aliases and folders via the Linux Toolbox startup agent.
-  Recent folders open as folders. Changes to the menu appear on a new boot
-  with an updated image.
+* Linux Finder leaves System 7 accessories such as Jigsaw and World Map
+  in Mac OS. The native Apple menu no longer imports the Apple Menu Items
+  folder or forwards accessory launches to the shared Mac. Classic control
+  panels remain labeled as Mac OS console actions.
 * The supplied Photoshop and SimpleText profiles are launchers for the
   applications on the prepared System 7 disk. Double-clicking an APPL file
   in Mac instead runs that actual copy. Transfer the whole application
@@ -679,7 +715,7 @@ are original indexed pixel art with separate small icons.
   itself still runs as root; no fd hand-off yet (section 8).
 * **Mac palette in the hardware CLUT** while the Mac is in front (section 5).
 * **Damage from the PMMU's dirty bits** instead of polling (section 5).
-* **1-bit fallback** untested on hardware or Snow.
+* **Reduced palettes** still need hardware tests on 2-bit and 4-bit video cards.
 * **Real hardware**: only QEMU's q800 (DAFB-like 800x600x8) was used.
   The LC II's V8 at 512x384 has room for the desktop but not for a 512x384 Mac
   window plus title bar; there the Mac should take the whole screen (the

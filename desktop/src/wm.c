@@ -39,26 +39,29 @@ static const char *const emblem[] = {
 #define EMBLEM_W 13
 #define EMBLEM_H 13
 
+/* The first black pixel is the hotspot. A white rim keeps the arrow
+ * visible against dark backgrounds, including a one-bit display. */
 static const char *const arrow[] = {
-	"B...........",
-	"BB..........",
-	"BWB.........",
-	"BWWB........",
-	"BWWWB.......",
-	"BWWWWB......",
-	"BWWWWWB.....",
-	"BWWWWWWB....",
-	"BWWWWWWWB...",
-	"BWWWWWBBBB..",
-	"BWWBWWB.....",
-	"BWB.BWWB....",
-	"BB..BWWB....",
-	"B....BWWB...",
-	".....BWWB...",
-	"......BB....",
+	"WW..........",
+	"WBW.........",
+	"WBBW........",
+	"WBBBW.......",
+	"WBBBBW......",
+	"WBBBBBW.....",
+	"WBBBBBBW....",
+	"WBBBBBBBW...",
+	"WBBBBBBBBW..",
+	"WBBBBBBBBBW.",
+	"WBBBBBWWWWW.",
+	"WBBWBBW.....",
+	"WBW.WBBW....",
+	"WW..WBBW....",
+	".....WBBW...",
+	".....WBBW...",
+	"......WW....",
 };
 #define CURSOR_W 12
-#define CURSOR_H 16
+#define CURSOR_H 17
 
 static const char WINDOWS_MENU[] = "";
 static const char APPS_MENU[] = "Applications";
@@ -86,7 +89,6 @@ static const char *const winicon[] = {
 #define WINICON_H 12
 
 #define MAX_ITEMS 32
-#define CMD_APPLE 300
 #define CMD_PANEL 350
 typedef struct { const char *label; int cmd; int enabled; } MenuItem;
 typedef struct {
@@ -98,9 +100,8 @@ typedef struct {
 } Menu;
 
 #include "finder.h"
-static struct desk_apple_item apple_items[MAX_ITEMS];
 static struct desk_apple_item panel_items[MAX_ITEMS];
-static int n_apple, n_panel;
+static int n_panel;
 static Menu panels;
 static int submenu, panel_hit = -1;
 
@@ -114,20 +115,17 @@ void wm_open_panel(const char *name)
 	for (int k = 0; k < n_panel; k++)
 		if (!strcmp(panel_items[k].name, name)) {
 			if (tcp_name(name)) plat_command(CMD_TCPIP);
-			else plat_apple_open(name, 1);
+			else plat_panel_open(name);
 			return;
 		}
 }
 
-void wm_apple_item(const struct desk_apple_item *item, int panel)
+void wm_panel_item(const struct desk_apple_item *item)
 {
-	if (panel) {
-		if (n_panel < MAX_ITEMS) panel_items[n_panel++] = *item;
-	} else if (n_apple < MAX_ITEMS)
-		apple_items[n_apple++] = *item;
+	if (n_panel < MAX_ITEMS) panel_items[n_panel++] = *item;
 }
 
-static int finder;
+static int finder, raw, terminal;
 static Menu alternate[] = {
     {"File",
      {
@@ -213,12 +211,11 @@ static Menu alternate[] = {
 };
 static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
+		  { "Control Panels", CMD_CONTROLS, 1 }, { "-", 0, 0 },
 		  { "Terminal", CMD_TERMINAL, 1 }, { "Clock", CMD_CLOCK, 1 },
-		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 7 },
-	{ "File", { { "Close Window", CMD_CLOSE, 1 } }, 1 },
-	{ "Edit", { { "Undo", 0, 0 }, { "-", 0, 0 }, { "Cut", 0, 0 }, { "Copy", F_COPY, 0 },
-		    { "Paste", F_PASTE, 0 }, { "Clear", 0, 0 }, { "-", 0, 0 },
-		    { "Show Clipboard", CMD_SHOWCLIP, 1 } }, 8 },
+		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 9 },
+	{ "File", { { "Quit", CMD_QUIT, 1 } }, 1 },
+	{ "Edit", { { "Copy", F_COPY, 1 }, { "Paste", F_PASTE, 1 } }, 2 },
 	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
 		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
 	{ "" }, { "" }, { "" }, /* space for Finder menus */
@@ -270,6 +267,8 @@ static void outline_show(Rect r);
 static void appmenu_update(void);
 
 /* cursor */
+static int startup, desktop_ready;
+static uint32_t startup_time;
 static int cur_drawn, cur_hidden;	/* hidden: over a raw (Mac) window */
 static Rect cur_rect;
 static uint8_t cur_save[CURSOR_W * CURSOR_H];
@@ -341,9 +340,9 @@ static void cursor_erase(void)
 
 static void cursor_draw(void)
 {
-	if (cur_drawn || cur_hidden)
+	if (startup || cur_drawn || cur_hidden)
 		return;
-	cur_rect = rect_make(wm_ptr_x, wm_ptr_y, CURSOR_W, CURSOR_H);
+	cur_rect = rect_make(wm_ptr_x - 1, wm_ptr_y - 1, CURSOR_W, CURSOR_H);
 	Rect r = rect_isect(cur_rect, screen_rect());
 	for (int y = r.y0; y < r.y1; y++)
 		memcpy(cur_save + (y - cur_rect.y0) * CURSOR_W + (r.x0 - cur_rect.x0),
@@ -351,7 +350,7 @@ static void cursor_draw(void)
 	Rect save = wm_screen->clip;
 	wm_screen->clip = screen_rect();
 	uint8_t c[2] = { C_BLACK, C_WHITE };
-	gfx_picture(wm_screen, wm_ptr_x, wm_ptr_y, arrow, CURSOR_H, "BW", c);
+	gfx_picture(wm_screen, cur_rect.x0, cur_rect.y0, arrow, CURSOR_H, "BW", c);
 	wm_screen->clip = save;
 	cur_drawn = 1;
 }
@@ -402,7 +401,11 @@ static void draw_desktop(Rect clip)
 			return;
 		}
 	}
-	gfx_pattern(wm_screen, clip, desk_pat, C_DESK_FG, C_DESK_BG);
+	if (gfx_screen_bits == 1) {
+		static const uint8_t checker[] = {170,85,170,85,170,85,170,85};
+		gfx_pattern(wm_screen, clip, checker, C_BLACK, C_WHITE);
+	} else
+		gfx_pattern(wm_screen, clip, desk_pat, C_DESK_FG, C_DESK_BG);
 }
 
 /* Chicago includes the original Command key symbol. */
@@ -417,7 +420,8 @@ static const char *shortcut(int cmd)
 	    [F_NEW - F_NEW] = "N",	     [F_INFO - F_NEW] = "I",	   [F_OPEN - F_NEW] = "O",
 	    [F_DUP - F_NEW] = "D",	     [F_FIND - F_NEW] = "F",	   [F_COPY - F_NEW] = "C",
 	    [F_PASTE - F_NEW] = "V",	     [F_ALL - F_NEW] = "A",	   [F_REFRESH - F_NEW] = "R"};
-	return finder && cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
+	if (cmd == CMD_QUIT) return "Q";
+	return (finder || terminal) && cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
 }
 
 static void layout_menus(void)
@@ -425,7 +429,11 @@ static void layout_menus(void)
 	int x = 10;
 	for (int i = 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
-		if (i == APPSMENU && finder) { m->trect = (Rect){0}; continue; }
+		/* Only show commands supplied by the active application. */
+		if ((i == APPSMENU && !raw) || (!finder && ((i == 2 && !terminal) || (i == 3 && !raw)))) {
+			m->trect = (Rect){0};
+			continue;
+		}
 		if (i < APPSMENU && m->title && !*m->title) { m->trect = (Rect){0}; continue; }
 		if (m->title == WINDOWS_MENU) {
 			m->trect = appmenu_trect();
@@ -548,7 +556,7 @@ static void draw_menubar(Rect clip)
 	}
 	for (int i = end > 0 ? APPSMENU : 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
-		if (i == APPSMENU && finder) continue;
+		if (rect_empty(m->trect)) continue;
 		int on = (i == open_menu);
 		if (on)
 			gfx_fill(s, m->trect, C_BLACK);
@@ -621,15 +629,11 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 			gfx_fill(s, ir, C_BLACK);
 		int left = ir.x0 + 14;
 		const struct desk_apple_item *a = NULL;
-		if (it->cmd >= CMD_APPLE && it->cmd < CMD_APPLE + n_apple)
-			a = &apple_items[it->cmd - CMD_APPLE];
 		if (it->cmd >= CMD_PANEL && it->cmd < CMD_PANEL + n_panel)
 			a = &panel_items[it->cmd - CMD_PANEL];
 		if (it->cmd == CMD_CONTROLS) {
 			for (int j = 0; j < 5; j++)
 				gfx_vline(s, ir.x1 - 11 + j, ir.y0 + 4 + j, ir.y0 + 13 - j, on ? C_WHITE : C_BLACK);
-			for (int j = 0; j < n_apple; j++)
-				if (!strcmp(apple_items[j].name, "Control Panels")) a = &apple_items[j];
 		}
 		if (it->cmd == CMD_DISPLAY) {
 			int x = ir.x0 + 5, y = ir.y0 + 2;
@@ -687,28 +691,29 @@ static void draw_window(Win *w, Rect clip)
 	Surface *s = wm_screen;
 	Rect f = win_frame(w);
 	int active = (w == wm_front());
+	uint8_t title = gfx_screen_bits == 1 ? C_WHITE : C_TITLE_BG;
 	gfx_set_clip(s, clip);
 	Rect tb = { f.x0 + 1, f.y0 + 1, f.x1 - 1, w->content.y0 - 1 };
 	if (!rect_empty(rect_isect(clip, (Rect){ f.x0, f.y0, f.x1, w->content.y0 }))) {
 		gfx_frame(s, f, C_BLACK);
 		gfx_hline(s, f.x0, f.x1, w->content.y0 - 1, C_BLACK);
-		gfx_fill(s, tb, active ? C_TITLE_BG : C_WHITE);
+		gfx_fill(s, tb, active ? title : C_WHITE);
 		int tw = gfx_text_width(w->title, 1);
 		int tx = (f.x0 + f.x1 - tw) / 2;
 		if (active) {
 			for (int i = 0; i < 6; i++)
-				gfx_hline(s, tb.x0 + 1, tb.x1 - 1, f.y0 + 4 + 2 * i, C_TITLE_LINE);
-			gfx_fill(s, (Rect){ tx - 7, tb.y0, tx + tw + 6, tb.y1 }, C_TITLE_BG);
+				gfx_hline(s, tb.x0 + 1, tb.x1 - 1, f.y0 + 4 + 2 * i, gfx_screen_bits == 1 ? C_BLACK : C_TITLE_LINE);
+			gfx_fill(s, (Rect){ tx - 7, tb.y0, tx + tw + 6, tb.y1 }, title);
 			if (w->flags & DESK_WF_ZOOM) {
 				Rect z = zoom_box(w);
-				gfx_fill(s, rect_inset(z, -2), C_TITLE_BG);
+				gfx_fill(s, rect_inset(z, -2), title);
 				gfx_fill(s, z, C_WHITE);
 				gfx_frame(s, z, C_BLACK);
 				gfx_frame(s, rect_make(z.x0, z.y0, w->zoomed ? 8 : 6, w->zoomed ? 8 : 6), C_BLACK);
 			}
 			if (closable(w)) {
 				Rect cb = close_box(w);
-				gfx_fill(s, rect_inset(cb, -2), C_TITLE_BG);
+				gfx_fill(s, rect_inset(cb, -2), title);
 				gfx_fill(s, cb, C_WHITE);
 				gfx_frame(s, cb, C_BLACK);
 				if (tracking == TR_CLOSE && track_win == w && close_pressed) {
@@ -862,6 +867,7 @@ static void draw_piece(Piece *p, Rect clip)
 
 static void paint(Rect r)
 {
+	if (startup) return;
 	static Region rem;
 	static Piece pieces[DESK_RECTS * MAX_WINDOWS + 12];
 	r = rect_isect(r, screen_rect());
@@ -909,15 +915,48 @@ void wm_redraw_all(void) { paint(screen_rect()); }
 
 /* ------------------------------------------------------------- windows */
 
+/* An uncapped emulator can run several guest seconds per host second.
+ * Preserve the ordinary hardware defaults unless explicitly configured. */
+unsigned wm_click_ms(unsigned normal)
+{
+	const char *s = getenv("DESK_DOUBLE_CLICK_MS");
+	if (!s) return normal;
+	char *end;
+	long ms = strtol(s, &end, 10);
+	return !*end && ms >= 100 && ms <= 5000 ? (unsigned)ms : normal;
+}
+
 void wm_init(Surface *screen)
 {
 	wm_screen = screen;
 	wm_ptr_x = screen->w / 2;
 	wm_ptr_y = screen->h / 2;
 	layout_menus();
+	if (startup) return;
 	wm_redraw_all();
 	cursor_draw();
 	plat_present(cur_rect);
+}
+
+/* Let Finder start while the artwork is on screen. The timeout keeps
+ * the desktop usable even if Finder fails to connect. */
+void wm_startup(Surface *screen, uint32_t now, int painted)
+{
+	startup = 1;
+	desktop_ready = 0;
+	startup_time = now;
+	wm_init(screen);
+	if (!painted) {
+		startup_draw(screen);
+		plat_present(screen_rect());
+	}
+}
+
+static int startup_left(uint32_t now)
+{
+	uint32_t elapsed = now - startup_time;
+	unsigned limit = desktop_ready ? 1500 : 8000;
+	return elapsed < limit ? limit - elapsed : 0;
 }
 
 static void send_simple(Win *w, int kind)
@@ -973,12 +1012,21 @@ static void update_cursor_visibility(void)
 	}
 }
 
+/* Focus changes affect the title, not the backing pixels. */
+static void paint_title(Win *w)
+{
+	if (w->flags & (DESK_WF_DESKTOP | DESK_WF_APP)) return;
+	Rect r = win_frame(w);
+	r.y1 = w->content.y0;
+	paint(r);
+}
+
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind)
 {
 	if (wm_nwins >= MAX_WINDOWS)
 		return NULL;
-	if (flags & DESK_WF_DESKTOP) n_apple = n_panel = 0;
+	if (flags & DESK_WF_DESKTOP) n_panel = 0;
 	Win *win = calloc(1, sizeof *win);
 	if (!win)
 		return NULL;
@@ -1038,7 +1086,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	if (old) {
 		release_input(old);
 		send_simple(old, DESK_EV_DEACTIVATE);
-		paint(win_frame(old));
+		paint_title(old);
 	}
 	paint(win_bounds(win));
 	send_simple(win, DESK_EV_ACTIVATE);
@@ -1072,7 +1120,7 @@ void wm_destroy(Win *w)
 	}
 	paint(b);
 	if (was_front && wm_front()) {
-		paint(win_frame(wm_front()));
+		paint_title(wm_front());
 		send_simple(wm_front(), DESK_EV_ACTIVATE);
 	}
 	free(w);
@@ -1102,7 +1150,7 @@ void wm_select(Win *w)
 	if (old) {
 		release_input(old);
 		send_simple(old, DESK_EV_DEACTIVATE);
-		paint(win_frame(old));
+		paint_title(old);
 	}
 	if (changed_space)
 		wm_redraw_all();
@@ -1187,6 +1235,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 void wm_damage(Win *w, Rect r)
 {
 	r = rect_isect(r, rect_make(0, 0, w->bw, w->bh));
+	if (startup && (w->flags & DESK_WF_DESKTOP) && !rect_empty(r)) desktop_ready = 1;
 	if (!rect_empty(r))
 		paint(rect_offset(r, w->content.x0, w->content.y0));
 }
@@ -1194,9 +1243,7 @@ void wm_damage(Win *w, Rect r)
 void wm_set_title(Win *w, const char *title)
 {
 	snprintf(w->title, sizeof w->title, "%s", title);
-	Rect f = win_frame(w);
-	f.y1 = w->content.y0;
-	paint(f);
+	paint_title(w);
 	appmenu_update();
 }
 
@@ -1343,6 +1390,11 @@ static void appmenu_update(void)
 		paint(overview ? screen_rect() : dock_area());
 	}
 	int next = f && (f->flags & DESK_WF_FINDER);
+	int next_raw = f && (f->flags & DESK_WF_RAW);
+	int next_terminal = f && (f->flags & DESK_WF_TERMINAL);
+	int changed = next != finder || next_raw != raw || next_terminal != terminal;
+	raw = next_raw;
+	terminal = next_terminal;
 	const char *t = next ? "Finder" : f ? (f->title[0] ? f->title : "(untitled)") : "";
 	static Rect native_apps;
 	if (finder != next) {
@@ -1352,11 +1404,15 @@ static void appmenu_update(void)
 			menus[i + 1] = alternate[i];
 			alternate[i] = tmp;
 		}
+	}
+	if (changed) {
+		if (!finder)
+			menus[1].items[0] = raw ? (MenuItem){"Close Window", CMD_CLOSE, 1}
+					       : (MenuItem){"Quit", CMD_QUIT, 1};
 		layout_menus();
 		native_apps = menus[APPSMENU].trect;
 	} else if (!strcmp(t, appmenu_name))
 		return;
-	if (!native_apps.x1) native_apps = menus[APPSMENU].trect;
 	snprintf(appmenu_name, sizeof appmenu_name, "%s", t);
 	menus[WINMENU].trect = appmenu_trect();
 	int end = app_bar_end(f);
@@ -1409,48 +1465,11 @@ static void apps_menu_fill(void)
 	m->box = rect_make(bx, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
 }
 
-/* Finder lists the Mac accessories first, then the native desk commands. */
-static void apple_menu_fill(void)
-{
-	Menu *m = &menus[0];
-	static Menu original;
-	if (!original.n) original = *m;
-	*m = original;
-	Win *front = wm_front();
-	if (!front || (!(front->flags & DESK_WF_FINDER) && front->kind != WK_TCPIP && front->kind != WK_DISPLAY && front->kind != WK_BOX)) return;
-	int room = (wm_screen->h - MENUBAR_H - 3) / ITEM_H;
-	if (room > MAX_ITEMS) room = MAX_ITEMS;
-	room -= original.n + 1;
-	if (room < 1) return;
-	int n = n_apple < room ? n_apple : room;
-	int controls = 0;
-	m->n = 2;
-	int width = original.box.x1 - original.box.x0;
-	for (int k = 0; k < n; k++) {
-		int w = gfx_text_width(apple_items[k].name, 1) + 44;
-		if (w > width) width = w;
-		int cmd = CMD_APPLE + k;
-		if (!strcmp(apple_items[k].name, "Control Panels")) {
-			controls = 1;
-			cmd = CMD_CONTROLS;
-		}
-		m->items[m->n++] = (MenuItem){apple_items[k].name, cmd, 1};
-	}
-	if (!controls) {
-		if (n == room) m->n--;
-		m->items[m->n++] = (MenuItem){"Control Panels", CMD_CONTROLS, 1};
-	}
-	m->items[m->n++] = (MenuItem){"-", 0, 0};
-	for (int k = 2; k < original.n; k++) m->items[m->n++] = original.items[k];
-	m->box = rect_make(m->trect.x0, MENUBAR_H - 1, width, m->n * ITEM_H + 2);
-}
-
 static void menu_open(int i)
 {
 	if (open_menu == i)
 		return;
 	menu_close();
-	if (i == 0) apple_menu_fill();
 	if (i == WINMENU)
 		windows_menu_fill();
 	if (i == APPSMENU)
@@ -1458,12 +1477,8 @@ static void menu_open(int i)
 	open_menu = i;
 	hilite_item = -1;
 	Menu *m = &menus[i];
-	if (i == 2 && m->n >= 5 && m->items[0].cmd == 0) {
-		int terminal = wm_front() && (wm_front()->flags & DESK_WF_TERMINAL);
-		m->items[3].enabled = m->items[4].enabled = terminal;
-	}
 	/* the File menu's item depends on the front window */
-	if (m->items[0].cmd == CMD_CLOSE)
+	if (m->items[0].cmd == CMD_CLOSE || m->items[0].cmd == CMD_QUIT)
 		m->items[0].enabled = wm_front() && closable(wm_front());
 	paint(m->trect);
 	Rect b = m->box;
@@ -1849,6 +1864,7 @@ static void zoom_window(Win *w)
 
 void wm_button(int button, int down, uint32_t now)
 {
+	if (startup) return;
 	if (down) {
 		if (tracking != TR_NONE)
 			return;
@@ -1865,7 +1881,7 @@ void wm_button(int button, int down, uint32_t now)
 		int in_title = wm_ptr_y < w->content.y0;
 		static int title_id, title_x, title_y;
 		static uint32_t title_time;
-		int twice = in_title && title_id == w->id && now - title_time <= 450 &&
+		int twice = in_title && title_id == w->id && now - title_time <= wm_click_ms(450) &&
 			    abs(wm_ptr_x - title_x) <= 4 && abs(wm_ptr_y - title_y) <= 4;
 		title_id = in_title ? w->id : 0;
 		title_x = wm_ptr_x;
@@ -1932,16 +1948,11 @@ void wm_button(int button, int down, uint32_t now)
 			Win *f = cmd == F_PATTERNS ? desktop_window() : wm_front();
 			struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
 			if (f && (f->flags & (DESK_WF_FINDER | DESK_WF_TERMINAL))) plat_event(f, &ev);
-		} else if (cmd == CMD_CLOSE) {
+		} else if (cmd == CMD_CLOSE || cmd == CMD_QUIT) {
 			Win *f = wm_front();
-			if (f) close_window(f);
-		} else if (cmd >= CMD_APPLE && cmd < CMD_APPLE + MAX_ITEMS) {
-			plat_apple_open(apple_items[cmd - CMD_APPLE].name, 0);
-		} else if (cmd == CMD_CONTROLS) {
-			if (n_panel) plat_apple_open("Control Panels", 0);
-			else plat_command(CMD_TCPIP);
+			if (f && closable(f)) close_window(f);
 		} else if (cmd >= CMD_PANEL && cmd < CMD_PANEL + n_panel) {
-			plat_apple_open(panel_items[cmd - CMD_PANEL].name, 1);
+			plat_panel_open(panel_items[cmd - CMD_PANEL].name);
 		} else if (cmd >= CMD_APP && cmd < CMD_APP + MAX_ITEMS) {
 			plat_app(appmenu_label[cmd - CMD_APP]);
 		} else if (cmd >= CMD_WINDOW && cmd < CMD_WINDOW + MAX_ITEMS) {
@@ -1952,7 +1963,7 @@ void wm_button(int button, int down, uint32_t now)
 				Win *x = wm_wins[i];
 				wm_move(x, 24 + 26 * (k % 8), MENUBAR_H + TITLE_H + 14 + 22 * (k % 8));
 			}
-		} else if (cmd != CMD_NONE)
+		} else if (cmd != CMD_NONE && cmd != CMD_CONTROLS)
 			plat_command(cmd);
 		break;
 	}
@@ -1979,6 +1990,7 @@ void wm_button(int button, int down, uint32_t now)
 
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
+	if (startup) return;
 	Win *w = wm_front();
 	/* Linux input codes F9, F12, Escape, Ctrl+1 through Ctrl+4. */
 	if (desktop_window() && tracking == TR_NONE && value == 1) {
@@ -2017,6 +2029,11 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 			wm_switch(mods & DESK_MOD_SHIFT ? -1 : 1);
 		if (value != 0 || !(w->keys[code / 8] & (1 << (code % 8))))
 			return;
+	}
+	/* Linux KEY_Q. Leave Finder and raw Mac keyboard handling alone. */
+	if (code == 16 && mods == DESK_MOD_META && !finder && !raw && value) {
+		if (value == 1 && tracking == TR_NONE && closable(w)) close_window(w);
+		return;
 	}
 	if (w->shaded) return;
 	if (value == 1)
@@ -2236,6 +2253,7 @@ static int poll_interval(Win *w, uint32_t now)
 
 int wm_timeout(uint32_t now)
 {
+	if (startup) return startup_left(now);
 	int t = (int)(clock_next - now);
 	if (!clock_next || t < 0) t = 0;
 	if (starting() && frame_delay(now) < t) t = frame_delay(now);
@@ -2252,6 +2270,14 @@ int wm_timeout(uint32_t now)
 
 void wm_tick(uint32_t now)
 {
+	if (startup) {
+		if (startup_left(now)) return;
+		startup = 0;
+		plat_startup_palette(NULL);
+		wm_redraw_all();
+		cursor_draw();
+		plat_present(cur_rect);
+	}
 	if (!clock_next || (int)(now - clock_next) >= 0) {
 		time_t stamp = time(NULL);
 		struct tm tm;

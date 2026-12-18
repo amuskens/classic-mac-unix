@@ -6,6 +6,7 @@
 #include "../../tools/terminal/vt.h"
 #include "clip.h"
 #include "deskc.h"
+#include "wm.h"
 #include "finder_mac.h"
 #include <dirent.h>
 #include <errno.h>
@@ -253,6 +254,7 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 		return;
 	}
 	int blue = palette_nearest(151, 192, 246), light = palette_nearest(213, 233, 255);
+	if (gfx_screen_bits == 1) blue = light = C_WHITE;
 	int folder = S_ISDIR(i->st.st_mode);
 	if (folder && i->shortcut && special_folder(s, i->name, x, y, small)) {
 		if (i->selected)
@@ -348,28 +350,32 @@ static void fit(char *out, const char *name, int width)
 	}
 }
 static Rect panel(Surface *s) { return rect_make((s->w - 360) / 2, (s->h - 126) / 2, 360, 126); }
-static void draw(View *v)
+static void draw_region(View *v, Rect dirty)
 {
 	Surface *s = &v->win->s;
 	int w = s->w, h = s->h;
 	Rect all = rect_make(0, 0, w, h);
-	gfx_set_clip(s, all);
+	dirty = rect_isect(dirty, all);
+	if (rect_empty(dirty)) return;
+	gfx_set_clip(s, dirty);
 	char text[512], name[256];
 	if (v == views) {
 		patterns_paint(s);
 	} else {
 		gfx_fill(s, all, C_WHITE);
-		struct statvfs fs;
-		snprintf(text, sizeof text, "%d item%s", v->count, v->count == 1 ? "" : "s");
-		gfx_text(s, 10, 16, text, C_BLACK, 0);
-		if (!statvfs(v->path, &fs) && fs.f_blocks) {
-			snprintf(text, sizeof text, "%lluK in disk       %lluK available",
-				 (unsigned long long)(fs.f_blocks - fs.f_bfree) * fs.f_frsize / 1024,
-				 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
-			gfx_text(s, 110, 16, text, C_BLACK, 0);
+		if (dirty.y0 < 26) {
+			struct statvfs fs;
+			snprintf(text, sizeof text, "%d item%s", v->count, v->count == 1 ? "" : "s");
+			gfx_text(s, 10, 16, text, C_BLACK, 0);
+			if (!statvfs(v->path, &fs) && fs.f_blocks) {
+				snprintf(text, sizeof text, "%lluK in disk       %lluK available",
+					 (unsigned long long)(fs.f_blocks - fs.f_bfree) * fs.f_frsize / 1024,
+					 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
+				gfx_text(s, 110, 16, text, C_BLACK, 0);
+			}
+			gfx_hline(s, 0, w, 22, C_BLACK);
+			gfx_hline(s, 0, w, 24, C_GRAY4);
 		}
-		gfx_hline(s, 0, w, 22, C_BLACK);
-		gfx_hline(s, 0, w, 24, C_GRAY4);
 		if (v->scroll > limit(v))
 			v->scroll = limit(v);
 		if (v->scroll < 0)
@@ -391,14 +397,15 @@ static void draw(View *v)
 			gfx_text(s, 7, h - 6, "<", C_BLACK, 1);
 			gfx_text(s, 24, h - 6, path, C_BLACK, 0);
 		}
-		gfx_set_clip(s, rect_make(0, 26, w - 16, bottom(v) - 26));
+		gfx_set_clip(s, rect_isect(dirty, rect_make(0, 26, w - 16, bottom(v) - 26)));
 	}
 	for (int n = 0; n < v->count; n++) {
 		Item *i = v->items + n;
 		Rect r = cell(v, n);
-		if (r.y1 <= 26 || r.y0 >= h)
+		if (rect_empty(rect_isect(r, s->clip)))
 			continue;
 		int fg = i->selected ? C_WHITE : C_BLACK, bg = i->selected ? C_BLACK : colors[i->label];
+		if (gfx_screen_bits == 1 && !i->selected) bg = C_WHITE;
 		int y = r.y0 + 3;
 		if (v != views && v->mode >= F_NAME) {
 			gfx_fill(s, r, bg);
@@ -471,7 +478,11 @@ static void draw(View *v)
 		gfx_frame(s, rect_make(x + 261, y + 87, 80, 28), C_BLACK);
 		gfx_text(s, x + 282, y + 105, v->dialog == F_EMPTY ? "Empty" : "OK", C_BLACK, 1);
 	}
-	desk_damage(v->win, all);
+	desk_damage(v->win, dirty);
+}
+static void draw(View *v)
+{
+	draw_region(v, rect_make(0, 0, v->win->s.w, v->win->s.h));
 }
 static View *lookup(unsigned id)
 {
@@ -1347,11 +1358,12 @@ static void key(View *v, struct desk_event e)
 		}
 	}
 }
-static void mouse(View *v, struct desk_event e)
+static void mouse(View *v, struct desk_event e, Rect *dirty)
 {
 	int x = e.x, y = e.y;
 	Surface *s = &v->win->s;
 	if (e.kind == DESK_EV_MOUSE_UP) {
+		*dirty = (Rect){0};
 		if (v->drag < 0)
 			return;
 		int snapshot = v->drag < v->count && mac_volume(v->items[v->drag].st.st_dev);
@@ -1361,6 +1373,7 @@ static void mouse(View *v, struct desk_event e)
 			return;
 		if (to->dialog || (to != views && (y < 26 || x >= to->win->s.w - 16)))
 			return;
+		*dirty = rect_make(0, 0, s->w, s->h);
 		int n = hit(to, x, y);
 		if (v == to && v->mode == F_ICONS && (n < 0 || v->items[n].selected)) {
 			for (int k = 0; k < v->count; k++) {
@@ -1438,19 +1451,29 @@ static void mouse(View *v, struct desk_event e)
 		return;
 	}
 	int n = hit(v, x, y);
+	/* A selection changes only the new and previously selected cells.
+	 * Repaint all intersecting icons in z order for free placement. */
+	Rect changed = {0};
+	if (n < 0 || (!(e.mods & DESK_MOD_SHIFT) && !v->items[n].selected))
+		for (int k = 0; k < v->count; k++)
+			if (v->items[k].selected) changed = rect_union(changed, cell(v, k));
 	if (n < 0) {
+		*dirty = changed;
 		select_one(v, -1);
 		v->last = -1;
 		return;
 	}
 	if (e.mods & DESK_MOD_SHIFT)
 		v->items[n].selected ^= 1;
-	else if (v->last == n && e.time_ms - v->when < 500) {
+	else if (v->last == n && e.time_ms - v->when < wm_click_ms(500)) {
 		v->last = -1;
+		int folder = S_ISDIR(v->items[n].st.st_mode);
 		open_item(v, v->items + n);
+		if (folder && !v->dialog) *dirty = (Rect){0};
 		return;
 	} else if (!v->items[n].selected)
 		select_one(v, n);
+	*dirty = rect_union(changed, cell(v, n));
 	v->last = n;
 	v->when = e.time_ms;
 	v->drag = n;
@@ -1544,7 +1567,6 @@ int desk_finder_main(void)
 	if (open_folder(desktop, 1))
 		return 1;
 	if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev)) {
-		menu_items(MAC_VOLUME "/System Folder/Apple Menu Items", DESK_APPLE_ITEM);
 		menu_items(MAC_PANELS, DESK_PANEL_ITEM);
 	}
 	menu_items(APPS, DESK_DOCK_ITEM);
@@ -1609,9 +1631,12 @@ int desk_finder_main(void)
 			key(v, e);
 			break;
 		case DESK_EV_MOUSE_DOWN:
-		case DESK_EV_MOUSE_UP:
-			mouse(v, e);
-			break;
+		case DESK_EV_MOUSE_UP: {
+			Rect dirty = rect_make(0, 0, v->win->s.w, v->win->s.h);
+			mouse(v, e, &dirty);
+			if (v->win) draw_region(v, dirty);
+			continue;
+		}
 		case DESK_EV_CLOSE:
 			close_view(v);
 			break;

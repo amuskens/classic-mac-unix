@@ -23,6 +23,8 @@ try:
     d.note(report)
     for field in ("Installed RAM", "/dev/sda", "Floppy drives", "NuBus", "PCI", "ADB mouse"):
         assert field in report, field
+    adb = report.split("Apple Desktop Bus (ADB)")[1].split("Other input devices")[0]
+    assert "ADB keyboard" in adb and "ADB mouse" in adb
     d.ptr_home()
     snap("desktop")
     d.click(750, 49, True)
@@ -64,9 +66,16 @@ try:
     snap("profiler")
     key("spc")
     snap("profiler2")
+    d.ptr_to(45, 10)
+    d.press()
+    d.ptr_to(48, 28)
+    snap("profiler-quit")
+    d.release()
+    snap("after-quit")
     log = d.desk_log()
     for title in ("Macintosh HD", "Home", "Go to Folder", "/", "Documents", "Terminal", "Quick Search", "System Profiler"):
         assert f'"{title}"' in log, title
     assert "set by Finder" in log
+    assert any("client System Profiler" in line and "gone" in line for line in log.splitlines()), log
 finally:
     d.finish()

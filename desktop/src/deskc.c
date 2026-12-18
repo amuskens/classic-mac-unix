@@ -93,9 +93,10 @@ int desk_connect(DeskConn *c, const char *name)
 	snprintf(h.name, sizeof h.name, "%s", name);
 	if (send(c->fd, &h, sizeof h, MSG_NOSIGNAL) < 0)
 		return -1;
-	struct desk_welcome w;
+	struct desk_welcome w = {0};
 	if (wait_reply(c, DESK_WELCOME, &w, sizeof w, NULL) < 0)
 		return -1;
+	gfx_screen_bits = w.screen_bits ? w.screen_bits : 8;
 	c->screen_w = w.screen_w;
 	c->screen_h = w.screen_h;
 	c->menubar_h = w.menubar_h;

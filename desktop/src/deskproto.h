@@ -41,7 +41,7 @@ enum {
 	DESK_CLIP_WANT,		/* desk_hdr: send me the clipboard when my window comes to the front */
 	DESK_OPEN,		/* desk_open: open a document in an app Mac (rules: route.c); DESK_ERROR if refused */
 	DESK_SHAPE,		/* desk_shape: visible regions of an app Mac */
-	DESK_APPLE_ITEM, /* desk_apple_item: Finder desktop only */
+	DESK_APPLE_ITEM, /* retired, keep message numbers stable */
 	DESK_PANEL_ITEM, /* same layout, for Control Panels */
 	DESK_PANEL_OPEN, /* desktop Finder requests an installed control panel */
 	DESK_DOCK_ITEM, /* Finder pin, empty name starts a new list */
@@ -131,6 +131,7 @@ struct desk_welcome {
 	uint16_t screen_w, screen_h;
 	uint16_t depth;		/* session depth for new Mac screens */
 	uint16_t menubar_h;
+	uint16_t screen_bits;	/* physical desktop, independent of Mac screen depth */
 };
 
 struct desk_new_window {

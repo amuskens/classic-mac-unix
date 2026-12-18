@@ -17,6 +17,7 @@
  * Because a Mac in a window starts with exactly this table, its pixels can be
  * shown without any translation in the common case (docs/desktop.md).
  */
+int gfx_screen_bits = 8;
 uint8_t desk_palette[256][3];
 uint8_t C_WHITE, C_BLACK, C_GRAY1, C_GRAY2, C_GRAY3, C_GRAY4, C_GRAY5,
 	C_DESK_BG, C_DESK_FG, C_TITLE_BG, C_TITLE_LINE, C_HILITE, C_BLUE, C_RED,
@@ -343,6 +344,7 @@ int gfx_text_width(const char *str, int bold)
 
 int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bold, int scale)
 {
+	if (gfx_screen_bits == 1 && (c == C_GRAY5 || c == C_RED)) c = C_BLACK;
 	int top = y - FONT_ASCENT * scale;
 	for (; *str; str++) {
 		int tm = utf8_tm(str);

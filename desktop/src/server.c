@@ -2,7 +2,7 @@
  * server.c - the desktop server: frame buffer, evdev input, the client
  * socket, session programs, and the server's own windows (About, notes).
  *
- *   desk [-v] [-u USER] [-s SESSIONFILE] [-S SOCKET] [-f /dev/fb0]
+ *   desk [-b] [-v] [-u USER] [-s SESSIONFILE] [-S SOCKET] [-f /dev/fb0]
  *   desk -R          put the console back into text mode (after a crash)
  *
  * The server runs as root (it owns the frame buffer and the input devices).
@@ -38,6 +38,7 @@
 #include <sys/types.h>
 
 #include "wm.h"
+#include "display.h"
 #include "tcpip.h"
 #include "boxsettings.h"
 #include "clip.h"
@@ -64,7 +65,7 @@ typedef struct Client {
 
 static Client *clients[MAX_CLIENTS];
 static int listen_fd = -1;
-static int input_fds[MAX_INPUTS], ninputs;
+static int input_fds[MAX_INPUTS], input_monotonic[MAX_INPUTS], ninputs;
 static int fb_fd = -1, tty_fd = -1;
 static struct fb_var_screeninfo fb_var;
 static struct fb_fix_screeninfo fb_fix;
@@ -82,7 +83,7 @@ static Win *clip_win;		/* Edit > Show Clipboard */
 static int clip_quiet;
 static uint32_t about_next;
 static int mods;
-static uint8_t lum[256];
+static Display display;
 /* -u USER: the session's user (0 = none: clients run as the server does) */
 static uid_t sess_uid;
 static gid_t sess_gid;
@@ -129,19 +130,32 @@ static void console_graphics(int on)
 static unsigned mac_depth;
 static uint32_t colors[256];
 
-static void set_palette(void)
+static int set_palette(const uint8_t (*brand)[3])
 {
 	uint16_t r[256], g[256], b[256];
-	for (int i = 0; i < 256; i++) {
-		r[i] = desk_palette[i][0] * 0x0101;
-		g[i] = desk_palette[i][1] * 0x0101;
-		b[i] = desk_palette[i][2] * 0x0101;
-		colors[i] = desk_palette[i][0] << 16 | desk_palette[i][1] << 8 | desk_palette[i][2];
-		lum[i] = (desk_palette[i][0] * 77 + desk_palette[i][1] * 150 + desk_palette[i][2] * 29) >> 8;
+	int count = brand ? 16 : fb_bpp <= 8 ? 1 << fb_bpp : 256;
+	for (int i = 0; i < count; i++) {
+		const uint8_t *rgb = brand ? brand[i] : wm_rgb ? desk_palette[i] : display.rgb[i];
+		r[i] = rgb[0] * 0x0101;
+		g[i] = rgb[1] * 0x0101;
+		b[i] = rgb[2] * 0x0101;
+		colors[i] = rgb[0] << 16 | rgb[1] << 8 | rgb[2];
 	}
-	struct fb_cmap cmap = { 0, 256, r, g, b, NULL };
-	if (fb_fd >= 0 && fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0)
+	struct fb_cmap cmap = { 0, count, r, g, b, NULL };
+	if (fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0) {
 		LOG("FBIOPUTCMAP: %s", strerror(errno));
+		return 0;
+	}
+	return 1;
+}
+
+/* The splash owns the display until the first desktop repaint. Fixed
+ * palettes and packed displays use the normal conversion path throughout. */
+int plat_startup_palette(const uint8_t (*rgb)[3])
+{
+	if (!wm_rgb && (fb_bpp != 8 || display.gray || fb_fix.visual != FB_VISUAL_PSEUDOCOLOR))
+		return 0;
+	return set_palette(rgb);
 }
 
 static int fb_init(const char *dev)
@@ -161,10 +175,16 @@ static int fb_init(const char *dev)
 		if (fb_fix.line_length < fb_var.xres * 4) return -1;
 		wm_rgb = calloc((size_t)fb_var.xres * fb_var.yres, sizeof *wm_rgb);
 		if (!wm_rgb) return -1;
-	} else if (fb_bpp != 8 && fb_bpp != 1) {
+	} else if (fb_bpp == 1 || fb_bpp == 2 || fb_bpp == 4 || fb_bpp == 8) {
+		if (fb_fix.line_length < (fb_var.xres * fb_bpp + 7) / 8) return -1;
+		const char *gray = getenv("DESK_GRAYSCALE");
+		display_init(&display, fb_bpp, fb_var.grayscale == 1 || (gray && !strcmp(gray, "1")),
+			     fb_fix.visual == FB_VISUAL_MONO10);
+	} else {
 		LOG("%d bits per pixel: unsupported framebuffer format", fb_bpp);
 		return -1;
 	}
+	gfx_screen_bits = fb_bpp;
 	/* smem_start may not be page aligned (DAFB): map from the page start */
 	fb_map_len = ((fb_fix.smem_start & 4095) + fb_fix.smem_len + 4095) & ~4095UL;
 	fb_map = mmap(NULL, fb_map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
@@ -173,7 +193,7 @@ static int fb_init(const char *dev)
 		return -1;
 	}
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
-	if (fb_bpp == 8) {
+	if (fb_bpp == 8 && !display.gray) {
 		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
 	} else {
 		/* Indexed shadow for desktop drawing and cursor save/restore. */
@@ -188,7 +208,6 @@ static int fb_init(const char *dev)
 
 void plat_present(Rect r)
 {
-	static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
 	if (!shadow || rect_empty(r))
 		return;
 	r = rect_isect(r, rect_make(0, 0, screen.w, screen.h));
@@ -203,21 +222,7 @@ void plat_present(Rect r)
 		}
 		return;
 	}
-	int ink = fb_fix.visual == FB_VISUAL_MONO10 ? 0 : 1;	/* bit value of black */
-	int x0 = r.x0 & ~7, x1 = (r.x1 + 7) & ~7;
-	if (x1 > screen.w) x1 = screen.w;
-	for (int y = r.y0; y < r.y1; y++) {
-		const uint8_t *s = shadow + y * screen.w;
-		uint8_t *d = pix + y * fb_fix.line_length;
-		for (int x = x0; x < x1; x += 8) {
-			uint8_t byte = 0;
-			for (int b = 0; b < 8 && x + b < screen.w; b++) {
-				int black = lum[s[x + b]] * 16 / 256 <= bayer[y & 3][(x + b) & 3];
-				if (black == ink) byte |= 0x80 >> b;
-			}
-			d[x >> 3] = byte;
-		}
-	}
+	display_present(&display, &screen, pix, fb_fix.line_length, r);
 }
 
 /* --------------------------------------------------------------- input */
@@ -251,6 +256,9 @@ static void input_init(void)
 		if (ioctl(fd, EVIOCGRAB, 1) < 0)
 			LOG("warning: cannot grab %s", path);
 		LOG("input %s (%s)", path, name);
+		/* Time clicks at the input device, even when a repaint delayed poll. */
+		int clock_id = CLOCK_MONOTONIC;
+		input_monotonic[ninputs] = ioctl(fd, EVIOCSCLOCKID, &clock_id) == 0;
 		input_fds[ninputs++] = fd;
 	}
 	closedir(d);
@@ -266,7 +274,7 @@ static int key_char(int code, int shift)
 	return (unsigned char)(shift ? upper : lower)[code];
 }
 
-static void handle_input(int fd)
+static void handle_input(int fd, int monotonic)
 {
 	static int dx, dy;
 	struct input_event ev[32];
@@ -276,6 +284,8 @@ static void handle_input(int fd)
 	uint32_t now = now_ms();
 	for (int i = 0; i < (int)(n / sizeof ev[0]); i++) {
 		struct input_event *e = &ev[i];
+		if (monotonic)
+			now = e->input_event_sec * 1000u + e->input_event_usec / 1000;
 		if (e->type == EV_REL) {
 			if (e->code == REL_X) dx += e->value;
 			else if (e->code == REL_Y) dy += e->value;
@@ -390,7 +400,7 @@ static void display_draw(void)
 	surface_init(&s, w->buf, w->bw, w->bh, w->stride);
 	Rect bounds = rect_make(0, 0, w->bw, w->bh);
 	gfx_fill(&s, bounds, C_WHITE);
-	gfx_text(&s, 14, 20, "Color depth", C_BLACK, 1);
+	gfx_text(&s, 14, 20, "MacBox color depth", C_BLACK, 1);
 	static const char *labels[] = {"256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"};
 	for (int i = 0; i < 3; i++) {
 		int y = 40 + i * 22;
@@ -405,8 +415,11 @@ static void display_draw(void)
 	gfx_frame(&s, rect_make(225, 33, 62, 62), C_BLACK);
 	gfx_hline(&s, 12, 300, 106, C_GRAY3);
 	gfx_text(&s, 14, 126, "Applies when you start a Mac or app.", C_BLACK, 0);
-	gfx_text(&s, 14, 145, wm_rgb ? "Display supports millions of colors." :
-		fb_bpp == 8 ? "Display limited to 256 colors." : "Display limited to black and white.", C_GRAY5, 0);
+	char mode[48];
+	if (wm_rgb) strcpy(mode, "Desktop: millions of colors");
+	else if (fb_bpp == 1) strcpy(mode, "Desktop: black and white");
+	else snprintf(mode, sizeof mode, "Desktop: %d %s", 1 << fb_bpp, display.gray ? "grays" : "colors");
+	gfx_text(&s, 14, 145, mode, C_GRAY5, 0);
 	wm_damage(w, bounds);
 }
 
@@ -827,6 +840,7 @@ static void client_message(int slot)
 			r.screen_w = screen.w;
 			r.screen_h = screen.h;
 			r.depth = mac_depth;
+			r.screen_bits = fb_bpp;
 			r.menubar_h = MENUBAR_H;
 			send_msg(c, &r, sizeof r, -1);
 		}
@@ -915,12 +929,11 @@ static void client_message(int slot)
 		break;
 	case DESK_PANEL_OPEN:
 	case DESK_PANEL_ITEM:
-	case DESK_APPLE_ITEM:
 		if (n == sizeof m.apple && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_DESKTOP)) {
 			m.apple.name[31] = 0;
 			if (*m.apple.name && !strpbrk(m.apple.name, "/:\r\n")) {
 				if (m.h.type != DESK_PANEL_OPEN)
-					wm_apple_item(&m.apple, m.h.type == DESK_PANEL_ITEM);
+					wm_panel_item(&m.apple);
 				else if (client_front(c) && c->clip.used)
 					wm_open_panel(m.apple.name);
 			}
@@ -1154,7 +1167,7 @@ static void cpu_name(char *out, size_t len)
 }
 
 #define ABOUT_W 380
-#define ABOUT_H 200
+#define ABOUT_H 240
 
 static void about_draw(void)
 {
@@ -1166,14 +1179,15 @@ static void about_draw(void)
 	char cpu[48], line[96];
 	cpu_name(cpu, sizeof cpu);
 	long total = meminfo_kb("MemTotal"), avail = meminfo_kb("MemAvailable");
-	gfx_text(&s, 12, 20, "apple-linux", C_BLACK, 1);
+	about_emblem(&s, 12, 10);
+	gfx_text(&s, 90, 21, "Copland OS", C_BLACK, 1);
 	snprintf(line, sizeof line, "Linux %.32s, %.40s", u.release, cpu);
-	gfx_text(&s, 12, 36, line, C_BLACK, 0);
+	gfx_text(&s, 90, 37, line, C_BLACK, 0);
 	snprintf(line, sizeof line, "Built-in Memory: %ld K", total);
-	gfx_text(&s, 200, 20, line, C_BLACK, 0);
+	gfx_text(&s, 90, 56, line, C_BLACK, 0);
 	snprintf(line, sizeof line, "Available: %ld K", avail);
-	gfx_text(&s, 200, 36, line, C_BLACK, 0);
-	gfx_hline(&s, 8, ABOUT_W - 8, 46, C_GRAY3);
+	gfx_text(&s, 90, 72, line, C_BLACK, 0);
+	gfx_hline(&s, 8, ABOUT_W - 8, 84, C_GRAY3);
 	/* one row per program, as "About This Macintosh" lists applications */
 	struct { char name[32]; long kb; } rows[MAX_CLIENTS + 2];
 	int n = 0;
@@ -1184,7 +1198,7 @@ static void about_draw(void)
 			snprintf(rows[n].name, sizeof rows[n].name, "%s", clients[i]->name);
 			rows[n++].kb = rss_kb(clients[i]->pid);
 		}
-	int y = 62;
+	int y = 100;
 	for (int i = 0; i < n && y < ABOUT_H - 8; i++, y += 16) {
 		gfx_text(&s, 12, y, rows[i].name, C_BLACK, 0);
 		snprintf(line, sizeof line, "%ld K", rows[i].kb);
@@ -1383,21 +1397,17 @@ void plat_command(int cmd)
 
 static int name_cmp(const void *a, const void *b) { return strcmp(a, b); }
 
-void plat_apple_open(const char *name, int panel)
+void plat_panel_open(const char *name)
 {
-	if (!panel && !strncmp(name, "Adobe Photoshop", 15) && app_profile_ok("Photoshop")) {
-		plat_app("Photoshop");
-		return;
-	}
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		if ((w->flags & (DESK_WF_RAW | DESK_WF_NOCLOSE)) != (DESK_WF_RAW | DESK_WF_NOCLOSE)) continue;
 		wm_select(w);
-		char *argv[] = { "/usr/bin/mactool", panel ? "panel" : "apple", "--mac", (char *)name, NULL };
+		char *argv[] = { "/usr/bin/mactool", "panel", "--mac", (char *)name, NULL };
 		spawn_argv(argv);
 		return;
 	}
-	wm_note("Apple Menu", "Start Mac OS to open this item.", 260, 62, -1, -1);
+	wm_note("Control Panels", "Start Mac OS to open this panel.", 260, 62, -1, -1);
 }
 
 int plat_apps(char names[][DESK_TITLE_LEN], int max)
@@ -1479,9 +1489,11 @@ int desk_server_main(int argc, char **argv)
 {
 	hide_boot_mac = getenv("DESK_HIDE_BOOT_MAC") != NULL;
 	const char *fbdev = "/dev/fb0", *session = NULL;
-	int opt;
-	while ((opt = getopt(argc, argv, "vRu:s:S:f:")) != -1)
+	int opt, boot = 0;
+	while ((opt = getopt(argc, argv, "BbvRu:s:S:f:")) != -1)
 		switch (opt) {
+		case 'B': boot = 2; break;
+		case 'b': boot = 1; break;
 		case 'R':
 			console_graphics(0);
 			return 0;
@@ -1496,14 +1508,14 @@ int desk_server_main(int argc, char **argv)
 		case 'S': sock_path = optarg; break;
 		case 'f': fbdev = optarg; break;
 		default:
-			fprintf(stderr, "usage: desk [-v] [-u user] [-s session] [-S socket] [-f fbdev] | desk -R\n");
+			fprintf(stderr, "usage: desk [-b] [-v] [-u user] [-s session] [-S socket] [-f fbdev] | desk -B | desk -R\n");
 			return 2;
 		}
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	palette_init();
 	if (fb_init(fbdev) < 0)
 		return 1;
-	if (listen_init() < 0)
+	if (boot != 2 && listen_init() < 0)
 		return 1;
 	struct sigaction sa = { 0 };
 	sa.sa_handler = on_signal;
@@ -1522,10 +1534,19 @@ int desk_server_main(int argc, char **argv)
 	sigaction(SIGILL, &fa, NULL);
 	sigaction(SIGFPE, &fa, NULL);
 	sigaction(SIGABRT, &fa, NULL);
+	/* rcS paints once before services start. Leave the VT in graphics
+	 * mode for the session, without holding memory or a socket open. */
+	if (boot == 2) {
+		set_palette(NULL);
+		startup_draw(&screen);
+		plat_present(rect_make(0, 0, screen.w, screen.h));
+		return 0;
+	}
 	set_depth(box_depth(wm_rgb && sysconf(_SC_PHYS_PAGES) > 24 * 1024 * 1024 / sysconf(_SC_PAGESIZE) ? 32 : 8));
-	set_palette();
+	if (!boot || fb_bpp < 8 || display.gray) set_palette(NULL);
 	input_init();
-	wm_init(&screen);
+	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
+	else wm_init(&screen);
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
 	if (session)
 		run_session(session);
@@ -1566,7 +1587,7 @@ int desk_server_main(int argc, char **argv)
 				accept_client();
 			for (int i = 1; i < first_client; i++)
 				if (pf[i].revents & POLLIN)
-					handle_input(pf[i].fd);
+					handle_input(pf[i].fd, input_monotonic[i - 1]);
 			for (int i = first_client; i < n; i++)
 				if (pf[i].revents & (POLLIN | POLLHUP | POLLERR)) {
 					int slot = slot_of[i - first_client];

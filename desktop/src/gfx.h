@@ -52,6 +52,7 @@ void region_subtract(Region *g, Rect r);	/* g -= r */
 
 /* Palette: 256 entries, index 0 = white, 255 = black (classic Mac order). */
 extern uint8_t desk_palette[256][3];
+extern int gfx_screen_bits;
 void palette_init(void);
 int gfx_rom_fonts(void);
 void gfx_fixed_cells(void);

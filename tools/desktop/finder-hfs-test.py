@@ -57,14 +57,14 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
         d.click(100, 230)
         d.ptr_to(15, 10)
         d.press()
-        d.ptr_to(70, 76)
+        # The native menu stays fixed even with an Apple Menu Items folder.
+        d.ptr_to(70, 156)
         d.screen("apple")
         d.release()
-        check("Calculator sent to Finder", d.wait_log("/var/log/macbox*.log",
-                                                      "Apple menu event sent to Finder", 20))
-        time.sleep(3)
-        d.screen("calculator")
-        d.click(1100, 380)
+        check("Native System Profiler", d.wait_for(
+            lambda: '"System Profiler" 482x300' in d.desk_log(), 10, 1))
+        d.key("meta_l-q")
+        time.sleep(1)
         d.key("meta_l-shift-h")
         d.key("meta_l-spc")
         d.type("classic")

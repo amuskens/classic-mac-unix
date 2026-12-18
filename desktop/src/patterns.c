@@ -91,9 +91,15 @@ out:
 	return result;
 }
 
+static Choice default_pattern(void)
+{
+	return gfx_screen_bits == 1 ? (Choice){ .pattern = 2, .color = 1 } : (Choice){0};
+}
+
 void patterns_init(DeskConn *c, const char *home)
 {
 	conn = c;
+	current = default_pattern();
 	if (find_join(settings, home, ".desktop-patterns") || find_join(pictures, home, "Pictures"))
 		return;
 	int fd = open(settings, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
@@ -114,7 +120,7 @@ void patterns_init(DeskConn *c, const char *home)
 	if (image)
 		sscanf(image+1, "%255[^\n]", name);
 	current.pattern = pat;
-	current.color = col;
+	current.color = gfx_screen_bits == 1 && col != 2 ? 1 : col;
 	if (*name && (wall = bitmap(name)))
 		strcpy(current.image, name);
 }
@@ -136,7 +142,12 @@ static int save(void)
 
 static void tile(Surface *s, Rect r, int pat, int color)
 {
-	gfx_pattern(s, r, tiles[pat], pairs[color][0], pairs[color][1]);
+	if (gfx_screen_bits == 1)
+		color = color == 2 ? 2 : 1;
+	if (gfx_screen_bits <= 4 && color == 0)
+		gfx_pattern(s, r, tiles[pat], C_GRAY3, C_GRAY5);
+	else
+		gfx_pattern(s, r, tiles[pat], pairs[color][0], pairs[color][1]);
 }
 
 void patterns_paint(Surface *s)
@@ -169,11 +180,12 @@ static void draw_panel(void)
 			gfx_frame(s, rect_inset(b, -2), C_BLACK);
 	}
 	gfx_text(s, 16, 119, "Colors", C_BLACK, 1);
-	for (int j = 0; j < COLORS; j++) {
+	for (int j = 0; j < (gfx_screen_bits == 1 ? 2 : COLORS); j++) {
+		int col = gfx_screen_bits == 1 ? j + 1 : j;
 		Rect b = rect_make(16 + j * 27, 127, 22, 22);
-		tile(s, b, 0, j);
+		tile(s, b, 0, col);
 		gfx_frame(s, b, C_BLACK);
-		if (!wall && current.color == j)
+		if (!wall && current.color == col)
 			gfx_frame(s, rect_inset(b, -2), C_BLACK);
 	}
 	Rect box = rect_make(250, 30, 140, 106);
@@ -266,13 +278,13 @@ int patterns_event(const struct desk_event *e)
 		if (rect_contains(rect_make(16, 30, 216, 72), x, y)) {
 			current.pattern = (x - 16) / 36 + (y - 30) / 36 * 6;
 			current.image[0] = 0;
-		} else if (rect_contains(rect_make(16, 127, 216, 22), x, y)) {
-			current.color = (x - 16) / 27;
+		} else if (rect_contains(rect_make(16, 127, gfx_screen_bits == 1 ? 54 : 216, 22), x, y)) {
+			current.color = (x - 16) / 27 + (gfx_screen_bits == 1);
 			current.image[0] = 0;
 		} else if (rect_contains(rect_make(16, 169, 114, 23), x, y))
 			next_image();
 		else if (rect_contains(rect_make(16, 216, 114, 23), x, y))
-			current = (Choice){0};
+			current = default_pattern();
 		else if (rect_contains(rect_make(232, 216, 72, 23), x, y))
 			cancel = 1;
 		else if (rect_contains(rect_make(316, 216, 74, 23), x, y))

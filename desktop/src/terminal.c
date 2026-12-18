@@ -70,6 +70,10 @@ static void draw(void)
 			int i = y * vt.cols + x;
 			int a = PAD + x * CW, b = PAD + y * CH;
 			int fg = c.fg < 16 ? colors[c.fg] : C_BLACK, bg = c.bg < 16 ? colors[c.bg] : C_WHITE;
+			if (gfx_screen_bits == 1) {
+				bg = bg == C_BLACK ? C_BLACK : C_WHITE;
+				fg = bg == C_WHITE ? C_BLACK : C_WHITE;
+			}
 			if (!!(c.attr & VT_REVERSE) ^ !!vt.reverse_video ^
 			    (active && !offset && vt.cursor_visible && x == vt.cx && y == vt.cy)) {
 				int tmp = fg;
@@ -77,7 +81,7 @@ static void draw(void)
 				bg = tmp;
 			}
 			if (i >= lo && i <= hi) {
-				bg = C_BLUE;
+				bg = gfx_screen_bits == 1 ? C_BLACK : C_BLUE;
 				fg = C_WHITE;
 			}
 			gfx_fill(s, rect_make(a, b, CW, CH), bg);

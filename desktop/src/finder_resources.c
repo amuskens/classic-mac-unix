@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "finder.h"
 #include "finder_mac.h"
+#include "gfx.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,14 +126,23 @@ static int decode(Resources *r, int id, int small, Byte *pixels, Byte *mask)
 	if (fetch(r, small ? "ics#" : "ICN#", id, b, sizeof b) != n / 4)
 		return 0;
 	memcpy(mask, b + n / 8, n / 8);
-	if (fetch(r, small ? "ics8" : "icl8", id, pixels, n) != n) {
-		static const Byte clut[] = {0,	 12,  30, 180, 182, 183, 185, 210,
+	/* Use the artist's one-bit artwork and mask on compact Macs. */
+	if (gfx_screen_bits > 1) {
+		static const Byte clut[] = {0, 12, 30, 180, 182, 183, 185, 210,
 					    198, 168, 96, 132, 242, 245, 249, 255};
 		Byte four[512];
-		int color = fetch(r, small ? "ics4" : "icl4", id, four, sizeof four) == n / 2;
-		for (int k = 0; k < n; k++)
-			pixels[k] = color ? clut[(four[k / 2] >> (k % 2 ? 0 : 4)) & 15] : bit(b, k) ? 255 : 0;
+		if (gfx_screen_bits > 4 && fetch(r, small ? "ics8" : "icl8", id, pixels, n) == n)
+			return 1;
+		if (fetch(r, small ? "ics4" : "icl4", id, four, sizeof four) == n / 2) {
+			for (int k = 0; k < n; k++)
+				pixels[k] = clut[(four[k / 2] >> (k % 2 ? 0 : 4)) & 15];
+			return 1;
+		}
+		if (gfx_screen_bits <= 4 && fetch(r, small ? "ics8" : "icl8", id, pixels, n) == n)
+			return 1;
 	}
+	for (int k = 0; k < n; k++)
+		pixels[k] = bit(b, k) ? 255 : 0;
 	return 1;
 }
 static struct MacIcon *family(Resources *r, int id)

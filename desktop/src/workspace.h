@@ -79,7 +79,8 @@ static void draw_dock(Rect clip)
 	int n = tiles(list);
 	Rect r = dock_box(n);
 	gfx_set_clip(s, clip);
-	gfx_fill(s, r, C_GRAY2);
+	int mono = gfx_screen_bits == 1;
+	gfx_fill(s, r, mono ? C_WHITE : C_GRAY2);
 	gfx_frame(s, r, C_BLACK);
 	gfx_frame(s, rect_inset(r, 1), C_WHITE);
 	for (int j = 0; j < n; j++) {
@@ -106,12 +107,12 @@ static void draw_dock(Rect clip)
 		} else if (j == 1) {
 			for (int i = 0; i < 4; i++) {
 				Rect b = rect_make(x + (i % 2) * 16, y + (i / 2) * 16, 15, 15);
-				gfx_fill(s, b, i == space ? C_BLUE : C_WHITE);
+				gfx_fill(s, b, i == space ? (mono ? C_BLACK : C_BLUE) : C_WHITE);
 				gfx_frame(s, b, C_BLACK);
 			}
 		} else if (!j) {
 			Rect face = rect_make(x + 1, y + 1, 30, 30);
-			gfx_fill(s, face, C_FACE2);
+			gfx_fill(s, face, mono ? C_WHITE : C_FACE2);
 			gfx_fill(s, rect_make(x + 16, y + 1, 15, 30), C_WHITE);
 			gfx_frame(s, face, C_BLACK);
 			gfx_vline(s, x + 9, y + 8, y + 13, C_BLACK);
@@ -188,9 +189,13 @@ static void draw_overview(Rect clip)
 		Rect b = space_box(j);
 		char label[] = "Space 1";
 		label[6] += j;
-		gfx_fill(s, b, space == j ? C_FACE1 : C_GRAY2);
+		if (gfx_screen_bits <= 4) {
+			gfx_fill(s, b, space == j ? C_BLACK : C_WHITE);
+			gfx_frame(s, rect_inset(b, 2), space == j ? C_WHITE : C_BLACK);
+		} else
+			gfx_fill(s, b, space == j ? C_FACE1 : C_GRAY2);
 		gfx_frame(s, b, C_BLACK);
-		gfx_text(s, b.x0 + 10, b.y0 + 20, label, C_BLACK, 1);
+		gfx_text(s, b.x0 + 10, b.y0 + 20, label, gfx_screen_bits <= 4 && space == j ? C_WHITE : C_BLACK, 1);
 	}
 	Win *list[MAX_WINDOWS];
 	int n = overview_list(list);

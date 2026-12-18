@@ -1,6 +1,7 @@
 /* Exercise Finder's real filesystem operations in a private temporary home. */
 #include "finder.h"
 #include "finder_mac.h"
+#include "gfx.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -62,6 +63,35 @@ static void test_icon(const char *dir)
 			assert(m.resources == 1 && m.icon && m.icon->small[0] == 255 &&
 			       m.icon->smask[0] == 128 && m.icon->mask[0] == 192 && m.icon->mask[4] == 192 &&
 			       !m.icon->mask[8]);
+		free(m.icon);
+	}
+
+	/* Add a 4-bit variant with a yellow first pixel alongside the black
+	 * ics# pixel. Both variants must keep the original mask. */
+	Byte family[286] = {0};
+	memcpy(family, b, 84);
+	family[7] = 216;
+	family[11] = 200;
+	family[15] = 70;
+	family[87] = 128;
+	family[88] = 0x10;
+	map = family + 216;
+	map[25] = 28;
+	map[29] = 1;
+	memcpy(map + 30, "ics#", 4);
+	memcpy(map + 38, "ics4", 4);
+	map[37] = 18;
+	map[45] = 30;
+	map[47] = map[59] = 128;
+	map[65] = 68;
+	f = fopen(".rsrc/App", "wb");
+	assert(f && fwrite(family, 1, sizeof family, f) == sizeof family && !fclose(f));
+	for (int bits = 1; bits <= 8; bits *= 2) {
+		gfx_screen_bits = bits;
+		MacInfo m = {0};
+		mac_info(path, &st, &m);
+		assert(m.icon && m.icon->small[0] == (bits == 1 ? 255 : 12));
+		assert(m.icon->smask[0] == 128);
 		free(m.icon);
 	}
 }

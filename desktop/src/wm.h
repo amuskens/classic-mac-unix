@@ -49,11 +49,12 @@ typedef struct Win {
 /* menu commands */
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
-       CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
+       CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_APP = 200 /* + item: the Applications menu (plat_app) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
 extern int wm_nwins;
+unsigned wm_click_ms(unsigned normal);
 extern Surface *wm_screen;
 /* A tagged direct pixel is covered by the cursor/outline when its
  * indexed companion changes from WM_DIRECT to black or white. */
@@ -62,7 +63,10 @@ extern uint32_t *wm_rgb;
 extern int wm_ptr_x, wm_ptr_y;
 
 void wm_pin(const struct desk_apple_item *item);
+void about_emblem(Surface *s, int left, int top);
+void startup_draw(Surface *screen);
 void wm_init(Surface *screen);
+void wm_startup(Surface *screen, uint32_t now, int painted);
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind);
 void wm_shape(Win *w, const struct desk_shape *shape);
@@ -100,12 +104,13 @@ void plat_event(Win *w, struct desk_event *ev);
 void plat_command(int cmd);
 /* The Applications menu: fill NAMES with at most MAX application names
  * (app Mac profiles), return how many; start one */
-void wm_apple_item(const struct desk_apple_item *item, int panel);
+void wm_panel_item(const struct desk_apple_item *item);
 void wm_open_panel(const char *name);
-void plat_apple_open(const char *name, int panel);
+void plat_panel_open(const char *name);
 int plat_apps(char names[][DESK_TITLE_LEN], int max);
 void plat_app(const char *name);
 void plat_present(Rect r);
+int plat_startup_palette(const uint8_t (*rgb)[3]);
 uint32_t plat_now_us(void);
 
 #endif

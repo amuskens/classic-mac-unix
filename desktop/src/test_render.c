@@ -45,7 +45,7 @@ void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
 /* the Applications menu: two app Mac profiles; what was started */
 static char started_app[DESK_TITLE_LEN];
 static int napps_started;
-void plat_apple_open(const char *name, int panel) {}
+void plat_panel_open(const char *name) {}
 int plat_apps(char names[][DESK_TITLE_LEN], int max)
 {
 	static const char *const apps[] = { "SimpleText", "TeachText" };
@@ -59,6 +59,7 @@ void plat_app(const char *name)
 	snprintf(started_app, sizeof started_app, "%s", name);
 	napps_started++;
 }
+int plat_startup_palette(const uint8_t (*rgb)[3]) { return 0; }
 void plat_present(Rect r) { (void)r; }
 uint32_t plat_now_us(void)
 {
@@ -122,8 +123,28 @@ int main(int argc, char **argv)
 	surface_init(&scr, pix, W, H, W);
 	palette_init();
 	uint32_t t = 1000;
-	wm_init(&scr);
+	wm_startup(&scr, t, 0);
+	shot(dir, "00-startup");
+	CHECK(pix[0] == C_WHITE && pix[W * H / 2 + W / 2] != C_WHITE, "centered startup artwork");
+	wm_tick(t += 2000);
+	CHECK(wm_timeout(t) == 6000, "startup fallback deadline without Finder");
+	wm_tick(t += 6000);
+	CHECK(pix[0] == C_BLACK, "startup timeout restores the menu bar");
 	shot(dir, "01-empty");
+
+	/* The black tip remains at the click position even at screen edges. */
+	for (int dark = 0; dark < 2; dark++) {
+		uint8_t bg = dark ? C_BLACK : C_WHITE;
+		gfx_set_clip(&scr, rect_make(0, 0, W, H));
+		gfx_fill(&scr, rect_make(0, 0, 32, 32), bg);
+		move_to(0, 0, &t);
+		CHECK(pix[0] == C_BLACK && pix[6*W+2] == C_BLACK && pix[6*W+7] == C_WHITE,
+		      "black cursor and white rim on %s", dark ? "black" : "white");
+		move_to(W-1, H-1, &t);
+		CHECK(pix[W*H-1] == C_BLACK && pix[0] == bg && pix[6*W+7] == bg,
+		      "clipped cursor restores background");
+	}
+	wm_redraw_all();
 
 	/* a text note, a "clock"-like client window and a polled "Mac" window */
 	Win *note = wm_note("Read Me", "This is a test of the desktop's window manager. "
@@ -137,6 +158,24 @@ int main(int argc, char **argv)
 	gfx_circle(&cs, 66, 62, 54, C_BLACK);
 	gfx_text(&cs, 30, 140, "12:34:56", C_BLACK, 1);
 	Win *clock = wm_create(132, 150, 250, 150, "Clock", 0, cbuf, 132, NULL, WK_CLIENT);
+	/* Plain native windows have a working Quit command and no inherited
+	 * Edit, Special or profile menu. The mock client records CLOSE. */
+	int blank = 1;
+	for (int y = 3; y < 16; y++)
+		for (int x = 75; x < 340; x++)
+			if (pix[y * W + x] != C_WHITE) blank = 0;
+	CHECK(blank, "native menu bar is clear after File");
+	move_to(43, 9, &t);
+	wm_button(0, 1, ++t);
+	move_to(55, 28, &t);
+	shot(dir, "02a-native-quit");
+	wm_button(0, 0, ++t);
+	CHECK(closes == 1 && closed_win == clock, "File > Quit closes the native window");
+	wm_key(16, 1, 'q', DESK_MOD_META, ++t);
+	wm_key(16, 0, 0, DESK_MOD_META, ++t);
+	CHECK(closes == 2 && closed_win == clock, "Command-Q closes the native window");
+	closes = 0;
+	check_consistent("after native Quit");
 	int MW = 320, MH = 240;
 	uint8_t *mbuf = calloc(MW, MH);
 	Win *mac = wm_create(MW, MH, 420, 200, "Mac OS", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE,
@@ -163,10 +202,8 @@ int main(int argc, char **argv)
 	      ncommands ? commands[0] : -1);
 	check_consistent("after menu");
 
-	/* the Applications menu: after Special in the bar (the bar's layout:
-	 * 10 + emblem + 12, then each title + 16); choose the second item */
-	int ax = 10 + 13 + 12 + gfx_text_width("File", 1) + 16 + gfx_text_width("Edit", 1) + 16 +
-		 gfx_text_width("Special", 1) + 16;
+	/* The raw Mac console retains its profile launcher after Special. */
+	int ax = 10 + 13 + 12 + gfx_text_width("File", 1) + 16 + gfx_text_width("Special", 1) + 16;
 	move_to(ax + 10, 8, &t);
 	wm_button(0, 1, t += 16);
 	move_to(ax + 20, 20 + 16 + 8, &t);

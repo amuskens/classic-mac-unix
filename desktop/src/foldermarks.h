@@ -146,6 +146,11 @@ static int special_folder(Surface *s, const char *name, int x, int y, int small)
 	int width = small ? 16 : 32, top = y + (small ? 5 : 9), bottom = y + (small ? 15 : 30);
 	int sky = palette_nearest(153, 204, 255), light = palette_nearest(204, 255, 255);
 	int shadow = palette_nearest(51, 102, 153);
+	if (gfx_screen_bits == 1) {
+		sky = light = shadow = C_WHITE;
+		for (unsigned j = 0; j < sizeof colors; j++)
+			colors[j] = j == 0 ? C_BLACK : C_WHITE;
+	}
 	box(s, x + 1, y + (small ? 1 : 2), small ? 7 : 13, small ? 6 : 9, light);
 	box(s, x + 1, y + (small ? 3 : 5), width - 2, small ? 5 : 8, sky);
 	gfx_hline(s, x + 2, x + (small ? 7 : 13), y + (small ? 3 : 5), light);
