@@ -4,7 +4,7 @@
 # finds the clients too; this goes by process name instead.
 #   deskstat        RSS and CPU ticks (1/100 s) per process
 #   deskstat -u     also ask the desktop server to log its window and
-#                   polling statistics to /var/log/desk.log
+#                   polling statistics to /run/desk/desk.log
 opt=$1
 # RSS = ANON (private) + FILE (program text, shared by all desk processes)
 # + SHMEM (window buffers, shared between the server and a client)
@@ -21,5 +21,6 @@ echo "uptime $(cut -d' ' -f1 /proc/uptime) s; $(free | awk '/Mem:/ { printf "RAM
 if [ "$opt" = -u ] && [ -n "$server" ]; then
     kill -USR1 $server
     sleep 1
-    sed -n '/stats:/,$p' /var/log/desk.log | tail -20
+    # the last stats block only
+    awk '/stats:/ { n = 0 } { l[n++] = $0 } END { for (i = 0; i < n; i++) print l[i] }' /run/desk/desk.log | grep -E 'stats:|  window |  client '
 fi
