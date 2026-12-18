@@ -38,7 +38,7 @@ typedef struct Win {
 
 /* menu commands */
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
-       CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN };
+       CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
 extern int wm_nwins;
@@ -68,6 +68,7 @@ void wm_tick(uint32_t now);
 /* A server-owned window showing wrapped text. */
 Win *wm_note(const char *title, const char *text, int w, int h, int x, int y);
 void wm_free_server_window(Win *w);
+void wm_note_set_text(Win *w, const char *text);
 /* Render wrapped text into a surface; returns the height used. */
 int wm_draw_text_block(Surface *s, int x, int y, int width, const char *text, uint8_t c);
 

@@ -81,7 +81,8 @@ static Menu menus[] = {
 		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 } }, 6 },
 	{ "File", { { "Close Window", CMD_CLOSE, 1 } }, 1 },
 	{ "Edit", { { "Undo", 0, 0 }, { "-", 0, 0 }, { "Cut", 0, 0 }, { "Copy", 0, 0 },
-		    { "Paste", 0, 0 }, { "Clear", 0, 0 } }, 6 },
+		    { "Paste", 0, 0 }, { "Clear", 0, 0 }, { "-", 0, 0 },
+		    { "Show Clipboard", CMD_SHOWCLIP, 1 } }, 8 },
 	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
 		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
 };
@@ -1202,6 +1203,16 @@ Win *wm_note(const char *title, const char *text, int w, int h, int x, int y)
 	if (!win)
 		free(buf);
 	return win;
+}
+
+/* Replace a note window's text (redrawn in place) */
+void wm_note_set_text(Win *w, const char *text)
+{
+	Surface s;
+	surface_init(&s, w->buf, w->bw, w->bh, w->stride);
+	gfx_fill(&s, rect_make(0, 0, w->bw, w->bh), C_WHITE);
+	wm_draw_text_block(&s, 10, 6, w->bw - 20, text, C_BLACK);
+	wm_damage(w, rect_make(0, 0, w->bw, w->bh));
 }
 
 void wm_free_server_window(Win *w)

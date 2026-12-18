@@ -35,11 +35,15 @@ enum {
 	DESK_DESTROY,		/* desk_hdr */
 	DESK_PALETTE,		/* desk_palette */
 	DESK_SELECT,		/* desk_hdr: bring the window to the front */
+	DESK_CLIP_SET,		/* desk_clip: set the session clipboard (rules: clip.c) */
+	DESK_CLIP_GET,		/* desk_hdr: reply DESK_CLIP or DESK_ERROR (not for Macs) */
+	DESK_CLIP_WANT,		/* desk_hdr: send me the clipboard when my window comes to the front */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
 	DESK_ERROR,		/* desk_error */
 	DESK_EVENT,		/* desk_event */
+	DESK_CLIP,		/* desk_clip: the session clipboard */
 };
 
 /* window flags */
@@ -131,6 +135,33 @@ struct desk_event {
 	uint16_t ch;
 	uint16_t mods;
 	uint32_t time_ms;
+};
+
+/*
+ * The session clipboard (docs/desktop.md, "Clipboard"). One message holds
+ * every flavour: struct desk_clip, then `count` times a struct desk_flavor
+ * followed by its data, padded to a multiple of 4. Flavours are classic Mac
+ * scrap types: 'TEXT' (MacRoman, CR line ends), 'styl', 'PICT'; each at most
+ * once. h.len is the whole message, at most DESK_CLIP_MSG_MAX (h.len is 16
+ * bits). count 0 empties the clipboard.
+ */
+#define DESK_CLIP_MSG_MAX	65532
+#define DESK_CLIP_FLAVORS	4
+#define DESK_FOURCC(a, b, c, d)	((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
+#define DESK_CLIP_TEXT		DESK_FOURCC('T', 'E', 'X', 'T')
+#define DESK_CLIP_STYL		DESK_FOURCC('s', 't', 'y', 'l')
+#define DESK_CLIP_PICT		DESK_FOURCC('P', 'I', 'C', 'T')
+
+struct desk_clip {
+	struct desk_hdr h;
+	uint32_t gen;		/* server -> client: the clipboard's generation */
+	uint16_t count;		/* flavours that follow */
+	uint16_t flags;		/* 0 */
+};
+
+struct desk_flavor {
+	uint32_t type;
+	uint32_t len;		/* data bytes (without the padding) */
 };
 
 #endif
