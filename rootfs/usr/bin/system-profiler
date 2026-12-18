@@ -8,6 +8,8 @@ storage() {
     awk -v name="${1##*/}" '{printf "    /dev/%s",name; if ($1) printf "    %.1f MB",$1/2048; print ""}' "$1/size"
 }
 report() {
+    echo "Copland OS"
+    echo
     echo "Hardware"
     awk -F: '/^Model:/ {sub(/^[ \t]+/,"",$2); print "  Model    " $2}
              /^System Memory:/ {printf "  Installed RAM    %.1f MB\n", $2/1024}' "$root/proc/hardware" 2>/dev/null
@@ -93,10 +95,28 @@ report() {
         echo "  ${net##*/}    $(attr "$net/operstate")    $(attr "$net/address")"
     done
     echo
-    echo "Input devices"
+    echo "Apple Desktop Bus (ADB)"
+    found=no
     for input in "$root"/sys/class/input/input*; do
-        [ -r "$input/name" ] && echo "  $(attr "$input/name")"
+        [ -r "$input/name" ] || continue
+        # Linux BUS_ADB is 0x17. The physical path comes from adbhid.
+        [ "$(attr "$input/id/bustype")" = 0017 ] || continue
+        found=yes
+        echo "  $(attr "$input/name")    ${input##*/}"
+        phys=$(attr "$input/phys")
+        case "$phys" in ''|'?') ;; *) echo "    $phys";; esac
     done
+    [ "$found" = yes ] || echo "  No ADB input devices reported by Linux."
+    echo
+    echo "Other input devices"
+    found=no
+    for input in "$root"/sys/class/input/input*; do
+        [ -r "$input/name" ] || continue
+        [ "$(attr "$input/id/bustype")" = 0017 ] && continue
+        found=yes
+        echo "  $(attr "$input/name")"
+    done
+    [ "$found" = yes ] || echo "  None reported."
     echo
     echo "MacBox access"
     echo "  Linux normally handles video and network devices."

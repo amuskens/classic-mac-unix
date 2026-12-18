@@ -11,6 +11,13 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, PATH=f"{Path('rootfs/usr/bin').absolute()}:{os.environ['PATH']}",
                NUBUS_REPORT_ROOT=tmp, NUBUS_REPORT_DMESG=f"{tmp}/dmesg")
     for path, data in {
+        "sys/class/input/input0/name": "ADB keyboard",
+        "sys/class/input/input0/id/bustype": "0017",
+        "sys/class/input/input0/phys": "adb2:2.01/input0",
+        "sys/class/input/input1/name": "Trackball",
+        "sys/class/input/input1/id/bustype": "0017",
+        "sys/class/input/input2/name": "USB mouse",
+        "sys/class/input/input2/id/bustype": "0003",
         "proc/cpuinfo": "CPU: 68030",
         "proc/meminfo": "MemTotal: 16384 kB",
         "sys/block/fd0/size": "2880",
@@ -28,3 +35,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for expected in ("68030", "/dev/fd0", "CD-ROM", "Test optical drive", "slot 9", "slot A",
                      "slot B", "0x1234:0x5678", "0000:01:02.0"):
         assert expected in report, expected
+    adb, other = report.split("Apple Desktop Bus (ADB)")[1].split("Other input devices")
+    assert "ADB keyboard" in adb and "adb2:2.01/input0" in adb and "Trackball" in adb
+    assert "USB mouse" not in adb and "USB mouse" in other and "Trackball" not in other
+    for device in ("input0", "input1"):
+        (root / "sys/class/input" / device / "id/bustype").unlink()
+    report = subprocess.check_output(["system-profiler", "--text"], env=env, text=True)
+    assert "No ADB input devices" in report
