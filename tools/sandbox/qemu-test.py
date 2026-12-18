@@ -31,7 +31,10 @@ the root serial console ("rootshell"):
      The Linux Terminal of Mac A needs a yes to macbox's question (Return).
   9. the third red-team round: /run and /run/macbox are root's 0755 and no
      other user can make names in them (R2); the Macs' logs are 0640
-     root:admin; macbox-pid ignores another user's program called macbox.
+     root:admin; macbox-pid ignores another user's program called macbox;
+     each Mac's shared folder is recorded next to its Remote Toolbox socket
+     for mactool's path check (R1; tools/toolbox/forge-test.py plays the
+     hostile Mac).
 
 --nolandlock boots with "lsm=capability" (a kernel without Landlock): the
 console Mac must refuse to start, and start with "besteffort".
@@ -620,6 +623,14 @@ try:
     step("macbox-pid ignores another user's program called macbox",
          bool(fake) and fake.group(1) not in listed and len(listed) >= 1, out.strip().replace("\n", " | "))
     sh("pkill -f /tmp/fk/macbox; rm -rf /tmp/fk")
+    # R1: mactool checks macfile paths against a record macbox wrote as root
+    out = sh("stat -c '%a %U %G %n' /run/macbox/501/main/toolbox.share /run/macbox/501/second/toolbox.share; "
+             "cat /run/macbox/501/main/toolbox.share; "
+             "cat /run/macbox/501/second/toolbox.share") or ""
+    note("== review 3, the shared-folder records:\n" + out)
+    step("R1: each Mac's shared folder is recorded next to its socket (root's, 0644)",
+         "/home/mac/Mac" in out and "/var/lib/macbox/second/share" in out and
+         out.count("644 root root /run/macbox/501/") == 2, out.strip().replace("\n", " | ")[:300])
     note(sh("dmesg | grep -iE 'landlock|seccomp|audit|oops|segfault' | tail -10; free") or "")
     rc = 0 if all(ok for _, ok in results) else 1
 except SystemExit:
