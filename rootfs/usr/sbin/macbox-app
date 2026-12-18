@@ -213,7 +213,10 @@ desk=
 if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
    [ "$(stat -c %u /run/desk)" = 0 ] && [ "$(stat -c %u /run/desk/socket)" = "$uid" ]; then
     desk=1
-    export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_TITLE=$app MACBOX_DESKTOP_CLOSE=shutdown
+    # The window (and the desktop's Application menu, Command-Tab) shows
+    # the application's name; a second launch of it is "APP 2", and so on
+    title=$app; [ $n = 1 ] || title="$app $n"
+    export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_TITLE="$title" MACBOX_DESKTOP_CLOSE=shutdown
 fi
 if [ -n "$desk" ]; then
     display= variant=$app-desk

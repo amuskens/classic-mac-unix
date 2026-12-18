@@ -66,6 +66,11 @@ void wm_mouse_rel(int dx, int dy, uint32_t now);
 void wm_mouse_abs(int x, int y, uint32_t now);
 void wm_button(int button, int down, uint32_t now);
 void wm_key(int code, int value, int ch, int mods, uint32_t now);
+#define WM_KEY_TAB 15		/* evdev KEY_TAB: Command-Tab switches windows */
+/* The Application menu's order (Macs first, then the other windows, each
+ * in the order they opened); *nmacs = how many are Macs */
+int wm_switch_order(Win **out, int max, int *nmacs);
+void wm_switch(int dir);		/* Command-Tab: +1 next, -1 previous */
 int wm_timeout(uint32_t now);		/* ms until wm_tick() is due, -1 = never */
 void wm_tick(uint32_t now);
 

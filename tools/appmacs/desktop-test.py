@@ -224,7 +224,8 @@ def mac_windows():
     return wins
 
 def titled(t):
-    return [w for i, w in sorted(mac_windows().items()) if w[0] == t]
+    """the windows of app T: titled T, or "T N" for its launch N > 1"""
+    return [w for i, w in sorted(mac_windows().items()) if w[0] == t or re.fullmatch(re.escape(t) + r" [2-9]", w[0])]
 
 # The Applications menu: after Special in the desk's bar (10 + emblem + 12,
 # then each title + 16; Desk Sans), one item per profile, 16 rows each

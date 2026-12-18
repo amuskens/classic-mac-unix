@@ -66,6 +66,21 @@ uint32_t plat_now_us(void)
 	return tv.tv_sec * 1000000u + tv.tv_usec;
 }
 
+/* The Application menu's title: its icon and, left of the right end, the
+ * front window's name; checked by the width of the dark pixels in the bar */
+static int menu_title_shows(const char *name)
+{
+	int tw = gfx_text_width(name, 1);
+	int x0 = scr.w - 6 - (13 + 12) - tw - 6, n = 0, left = scr.w;
+	for (int y = 4; y < 16; y++)
+		for (int x = x0 - 40; x < scr.w - 6; x++)
+			if (scr.pix[y * scr.stride + x] == C_BLACK) {
+				n++;
+				if (x < left) left = x;
+			}
+	return n > 20 && left >= x0 - 2 && left <= x0 + 14;
+}
+
 static void shot(const char *dir, const char *name)
 {
 	char path[512];
@@ -252,14 +267,17 @@ int main(int argc, char **argv)
 	      count_ev(mac, DESK_EV_KEY, -1, -1) == 0, "key down went to the front Mac only");
 	CHECK(count_ev(mac3, DESK_EV_MOUSE_MOVE, -1, -1) >= 1 && count_ev(mac2, DESK_EV_MOUSE_MOVE, -1, -1) == 0,
 	      "pointer moves went to the front Mac only");
-	/* the window list: open it at the right end of the bar, choose "second" */
+	/* the Application menu: open it at the right end of the bar, choose
+	 * "second". Its order: the Macs (raw windows) in the order they opened,
+	 * a separator, then the other windows */
+	CHECK(menu_title_shows("third"), "the menu bar names the front window (\"third\")");
+	Win *ord[MAX_WINDOWS];
+	int nm = 0, nord = wm_switch_order(ord, MAX_WINDOWS, &nm);
+	CHECK(nm == 3 && ord[0] == mac && ord[1] == mac2 && ord[2] == mac3 && nord == wm_nwins,
+	      "Macs first, in the order they opened (%d Macs of %d)", nm, nord);
 	move_to(scr.w - 14, 8, &t);
 	wm_button(0, 1, t += 16);
-	int k2 = -1;
-	for (int k = 0; k < MAX_WINDOWS && k < 16; k++)
-		if (k < wm_nwins && wm_wins[k] == mac2)
-			k2 = k;		/* the list is front to back, as wm_wins */
-	CHECK(k2 >= 0, "second is in the window list");
+	int k2 = 1;		/* "second": the second Mac */
 	move_to(scr.w - 60, 20 + k2 * 16 + 8, &t);
 	shot(dir, "07-windowmenu");
 	wm_button(0, 0, t += 16);
@@ -271,6 +289,40 @@ int main(int argc, char **argv)
 	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 0) == 1 && count_ev(mac2, DESK_EV_KEY, 30, 0) == 0,
 	      "the late key-up went nowhere");
 	check_consistent("after the window list");
+	CHECK(menu_title_shows("second"), "the menu bar names the new front window (\"second\")");
+	/* Command-Tab: the next in that order ("third"), Tab never reaches a
+	 * window; Command-Shift-Tab back; from the last Mac to the first other
+	 * window, and round */
+	nev = 0;
+	wm_key(125, 1, 0, DESK_MOD_META, t += 16);		/* KEY_LEFTMETA down: to "second" */
+	wm_key(WM_KEY_TAB, 1, '\t', DESK_MOD_META, t += 16);
+	CHECK(wm_front() == mac3, "Command-Tab: \"second\" -> \"third\"");
+	wm_key(WM_KEY_TAB, 0, 0, DESK_MOD_META, t += 16);
+	wm_key(125, 0, 0, 0, t += 16);
+	CHECK(count_ev(mac3, DESK_EV_KEY, WM_KEY_TAB, -1) == 0 && count_ev(mac2, DESK_EV_KEY, WM_KEY_TAB, -1) == 0,
+	      "the Tab of Command-Tab reached no window");
+	CHECK(count_ev(mac2, DESK_EV_KEY, 125, 0) == 1 && count_ev(mac3, DESK_EV_KEY, 125, -1) == 0,
+	      "Command went up in the Mac that had it down, not in the new one");
+	CHECK(count_ev(mac2, DESK_EV_DEACTIVATE, -1, -1) == 1 && count_ev(mac3, DESK_EV_ACTIVATE, -1, -1) == 1,
+	      "Command-Tab sends deactivate/activate as a click does");
+	wm_key(WM_KEY_TAB, 1, '\t', DESK_MOD_META, t += 16);
+	CHECK(wm_front() == ord[3], "Command-Tab after the last Mac: the first other window");
+	wm_key(WM_KEY_TAB, 2, '\t', DESK_MOD_META, t += 16);	/* auto-repeat steps on */
+	CHECK(nord < 5 || wm_front() == ord[4], "Command-Tab repeat: the next one");
+	wm_key(WM_KEY_TAB, 0, 0, DESK_MOD_META, t += 16);
+	for (int i = 0; i < nord && wm_front() != mac2; i++)
+		wm_key(WM_KEY_TAB, 1, '\t', DESK_MOD_META | DESK_MOD_SHIFT, t += 16);
+	CHECK(wm_front() == mac2, "Command-Shift-Tab goes back round to \"second\"");
+	wm_key(WM_KEY_TAB, 1, '\t', DESK_MOD_META | DESK_MOD_SHIFT, t += 16);
+	CHECK(wm_front() == mac, "Command-Shift-Tab: \"second\" -> the first Mac");
+	wm_key(WM_KEY_TAB, 1, '\t', DESK_MOD_META, t += 16);
+	CHECK(wm_front() == mac2, "Command-Tab: back to \"second\"");
+	nev = 0;
+	wm_key(WM_KEY_TAB, 1, '\t', 0, t += 16);		/* a plain Tab goes to the Mac */
+	wm_key(WM_KEY_TAB, 0, 0, 0, t += 16);
+	CHECK(count_ev(mac2, DESK_EV_KEY, WM_KEY_TAB, -1) == 2 && wm_front() == mac2, "a plain Tab reaches the Mac");
+	check_consistent("after Command-Tab");
+	shot(dir, "07b-switched");
 	/* a click in a background Mac only brings it forward (System 7's first click) */
 	nev = 0;
 	Rect c3 = mac3->content;

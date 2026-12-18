@@ -122,6 +122,19 @@ static int winmenu_id[MAX_ITEMS], winmenu_front = -1;
 
 static int open_menu = -1, hilite_item = -1;
 
+/* The Application menu's title at the right end of the bar: the icon and
+ * the name of the front window (System 7 shows the front application's
+ * icon there). The name is cut to what fits right of the other menus. */
+static char appmenu_name[DESK_TITLE_LEN];
+static int menus_x1;			/* right end of the left-hand menu titles */
+static Rect appmenu_trect(void)
+{
+	int tw = appmenu_name[0] ? gfx_text_width(appmenu_name, 1) + 6 : 0;
+	int room = wm_screen->w - 6 - (WINICON_W + 12) - (menus_x1 + 16);
+	if (tw > room) tw = room > 0 ? room : 0;
+	return (Rect){ wm_screen->w - WINICON_W - 18 - tw, 0, wm_screen->w - 6, MENUBAR_H - 1 };
+}
+
 /* -------------------------------------------------------------- state */
 
 enum { TR_NONE, TR_MENU, TR_DRAG, TR_CLOSE, TR_CONTENT };
@@ -136,6 +149,7 @@ static Rect ol_rect;
 static int ol_drawn_any(Rect r);
 static void outline_hide(void);
 static void outline_show(Rect r);
+static void appmenu_update(void);
 
 /* cursor */
 static int cur_drawn, cur_hidden;	/* hidden: over a raw (Mac) window */
@@ -252,11 +266,12 @@ static void layout_menus(void)
 	for (int i = 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
 		if (m->title == WINDOWS_MENU) {
-			m->trect = (Rect){ wm_screen->w - WINICON_W - 18, 0, wm_screen->w - 6, MENUBAR_H - 1 };
+			m->trect = appmenu_trect();
 		} else {
 			int tw = m->title ? gfx_text_width(m->title, 1) : EMBLEM_W;
 			m->trect = (Rect){ x - 8 + (m->title ? 0 : 2), 0, x + tw + 8 - (m->title ? 0 : 2), MENUBAR_H - 1 };
 			x += tw + 16 - (m->title ? 0 : 4);
+			menus_x1 = m->trect.x1;
 		}
 		int bw = 0;
 		for (int k = 0; k < m->n; k++) {
@@ -284,6 +299,14 @@ static void draw_menubar(Rect clip)
 		if (m->title == WINDOWS_MENU) {
 			uint8_t c[2] = { on ? C_WHITE : C_BLACK, on ? C_BLACK : C_WHITE };
 			gfx_picture(s, m->trect.x0 + 6, 4, winicon, WINICON_H, "kw", c);
+			if (appmenu_name[0]) {
+				Rect tr = rect_isect(clip, (Rect){ m->trect.x0 + WINICON_W + 10, 0, m->trect.x1 - 4, MENUBAR_H - 1 });
+				if (!rect_empty(tr)) {
+					gfx_set_clip(s, tr);
+					gfx_text(s, m->trect.x0 + WINICON_W + 12, 14, appmenu_name, on ? C_WHITE : C_BLACK, 1);
+					gfx_set_clip(s, clip);
+				}
+			}
 		} else if (m->title) {
 			gfx_text(s, m->trect.x0 + 8, 14, m->title, on ? C_WHITE : C_BLACK, 1);
 		} else {
@@ -315,7 +338,7 @@ static void draw_menu(Rect clip)
 	for (int k = 0; k < m->n; k++) {
 		Rect ir = item_rect(m, k);
 		MenuItem *it = &m->items[k];
-		if (it->label[0] == '-') {
+		if (!strcmp(it->label, "-")) {
 			for (int x = ir.x0; x < ir.x1; x += 2)
 				gfx_fill(s, rect_make(x, ir.y0 + ITEM_H / 2 - 1, 1, 1), C_GRAY3);
 			continue;
@@ -564,6 +587,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	paint(win_bounds(win));
 	send_simple(win, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
+	appmenu_update();
 	return win;
 }
 
@@ -591,6 +615,7 @@ void wm_destroy(Win *w)
 	}
 	free(w);
 	update_cursor_visibility();
+	appmenu_update();
 }
 
 void wm_select(Win *w)
@@ -613,6 +638,7 @@ void wm_select(Win *w)
 	paint(win_bounds(w));
 	send_simple(w, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
+	appmenu_update();
 }
 
 void wm_damage(Win *w, Rect r)
@@ -628,6 +654,7 @@ void wm_set_title(Win *w, const char *title)
 	Rect f = win_frame(w);
 	f.y1 = w->content.y0;
 	paint(f);
+	appmenu_update();
 }
 
 void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
@@ -682,19 +709,59 @@ static void menu_close(void)
 	paint(t);
 }
 
-/* The window list, front to back as on the screen (System 7's Application
- * menu lists applications; here every window, Macs included) */
+/* The order of the Application menu and of Command-Tab: the Macs (raw
+ * windows: the console Mac, macbox-run's Macs, app Macs, titled with the
+ * instance's or the application's name) first, then the desktop's other
+ * windows; each group in the order the windows were opened. Unlike the
+ * front-to-back order this does not change when a window comes forward,
+ * so Command-Tab steps through all of them. Returns the number of windows,
+ * and in *nmacs how many of them are Macs. */
+int wm_switch_order(Win **out, int max, int *nmacs)
+{
+	int n = 0;
+	for (int pass = 0; pass < 2; pass++) {
+		int last = 0;
+		for (;;) {	/* the next window by id in this group (ids only grow) */
+			Win *best = NULL;
+			for (int i = 0; i < wm_nwins; i++) {
+				Win *w = wm_wins[i];
+				int mac = (w->flags & DESK_WF_RAW) != 0;
+				if (mac == (pass == 0) && w->id > last && (!best || w->id < best->id))
+					best = w;
+			}
+			if (!best || n >= max)
+				break;
+			out[n++] = best;
+			last = best->id;
+		}
+		if (pass == 0 && nmacs)
+			*nmacs = n;
+	}
+	return n;
+}
+
+/* The Application menu (System 7 lists the running applications there;
+ * here each Mac by its name, then the desktop's own windows), with a check
+ * mark at the front one */
 static void windows_menu_fill(void)
 {
 	Menu *m = &menus[WINMENU];
+	Win *order[MAX_WINDOWS];
+	int nmacs = 0, n = wm_switch_order(order, MAX_WINDOWS, &nmacs);
 	int bw = 0;
 	m->n = 0;
 	winmenu_front = -1;
-	for (int i = 0; i < wm_nwins && m->n < MAX_ITEMS; i++) {
-		Win *w = wm_wins[i];
+	for (int i = 0; i < n && m->n < MAX_ITEMS; i++) {
+		Win *w = order[i];
+		if (i == nmacs && nmacs > 0 && m->n < MAX_ITEMS - 1) {	/* Macs above, the rest below */
+			snprintf(winmenu_label[m->n], DESK_TITLE_LEN, "-");
+			winmenu_id[m->n] = 0;
+			m->items[m->n] = (MenuItem){ winmenu_label[m->n], 0, 0 };
+			m->n++;
+		}
 		snprintf(winmenu_label[m->n], DESK_TITLE_LEN, "%s", w->title[0] ? w->title : "(untitled)");
 		winmenu_id[m->n] = w->id;
-		if (i == 0)
+		if (w == wm_front())
 			winmenu_front = m->n;
 		m->items[m->n] = (MenuItem){ winmenu_label[m->n], CMD_WINDOW + m->n, 1 };
 		int iw = gfx_text_width(winmenu_label[m->n], 1);
@@ -711,6 +778,38 @@ static void windows_menu_fill(void)
 	if (bw > wm_screen->w - 4)
 		bw = wm_screen->w - 4;	/* (long titles on a 512-wide screen) */
 	m->box = rect_make(wm_screen->w - bw - 2, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
+}
+
+/* The front window changed (or its title): the Application menu's title
+ * shows its name */
+static void appmenu_update(void)
+{
+	Win *f = wm_front();
+	const char *t = f ? (f->title[0] ? f->title : "(untitled)") : "";
+	if (!strcmp(t, appmenu_name))
+		return;
+	Rect old = menus[WINMENU].trect;
+	snprintf(appmenu_name, sizeof appmenu_name, "%s", t);
+	menus[WINMENU].trect = appmenu_trect();
+	paint(rect_union(old, menus[WINMENU].trect));
+}
+
+/* Command-Tab: bring the next window of the Application menu's order to
+ * the front (Command-Shift-Tab: the previous one). As the user's own
+ * choice, the Mac that comes forward is handed the clipboard, as with a
+ * click or the menu. */
+void wm_switch(int dir)
+{
+	Win *order[MAX_WINDOWS];
+	int n = wm_switch_order(order, MAX_WINDOWS, NULL);
+	if (n < 2)
+		return;
+	int k = 0;
+	while (k < n && order[k] != wm_front())
+		k++;
+	if (k == n)
+		k = 0;
+	wm_select(order[(k + (dir < 0 ? n - 1 : 1)) % n]);
 }
 
 /* The Applications menu: one item per app Mac profile, each starting that
@@ -777,7 +876,7 @@ static void menu_track(void)
 	int k = -1;
 	if (rect_contains(rect_inset(m->box, 1), wm_ptr_x, wm_ptr_y)) {
 		k = (wm_ptr_y - m->box.y0 - 1) / ITEM_H;
-		if (k >= m->n || !m->items[k].enabled || m->items[k].label[0] == '-')
+		if (k >= m->n || !m->items[k].enabled || !strcmp(m->items[k].label, "-"))
 			k = -1;
 	}
 	if (k != hilite_item) {
@@ -1072,6 +1171,15 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	Win *w = wm_front();
 	if (!w || code < 0 || code >= (int)sizeof w->keys * 8)
 		return;
+	/* Command-Tab and Command-Shift-Tab switch windows (Macs first); the
+	 * Tab key never reaches the window. Not while a menu, a drag or a
+	 * click is being tracked. */
+	if (code == WM_KEY_TAB && (mods & DESK_MOD_META) && !(mods & (DESK_MOD_CTRL | DESK_MOD_ALT))) {
+		if (value != 0 && tracking == TR_NONE)
+			wm_switch(mods & DESK_MOD_SHIFT ? -1 : 1);
+		if (value != 0 || !(w->keys[code / 8] & (1 << (code % 8))))
+			return;
+	}
 	if (value == 1)
 		w->keys[code / 8] |= 1 << (code % 8);
 	else if (value == 0) {
