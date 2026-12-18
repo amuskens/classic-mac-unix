@@ -35,7 +35,11 @@ ap.add_argument("--user", help="run every macbox with --user USER (root drops pr
 a = ap.parse_args()
 os.chdir(os.path.join(os.path.dirname(__file__), "../.."))
 os.makedirs(a.out, exist_ok=True)
-S = f"/home/{a.user}/s" if a.user else "/root/s"
+S = f"/home/{a.user}/s" if a.user else "/root/s"	# snapshot directory: snapshots, FIFOs, screenshots
+# The clones' deltas: a folder of their own. A Mac that takes snapshots or
+# screenshots can add files to its snapshot directory, so macbox refuses a
+# delta there (docs/snapshots.md section 10, sandbox review 3)
+D = f"/home/{a.user}/d" if a.user else "/root/d"
 OUT = os.path.abspath(a.out)
 mon = f"{OUT}/monitor.sock"
 if os.path.exists(mon): os.unlink(mon)
@@ -77,8 +81,9 @@ def pump(marker=None, timeout=0.0):
 
 def sh(c, timeout=600, marker=None):
     """Type a command; wait for the marker (default: an echoed end tag)."""
-    if a.user:	# accounts run: the user's own directory instead of /root/s
-        c = (c.replace("/root/s", S).replace("/root/w", "/tmp/w").replace("/root/evil2", f"/home/{a.user}/evil2")
+    if a.user:	# accounts run: the user's own directories instead of /root/s and /root/d
+        c = (c.replace("/root/s", S).replace("/root/d/", D + "/").replace("/root/d ", D + " ").replace("/root/w", "/tmp/w")
+              .replace("/root/evil2", f"/home/{a.user}/evil2")
               .replace("chown 0 ", f"chown {a.user} "))
     tag = f"@@done{int(time.time()*1000) % 100000}@@"
     qemu.stdin.write((c + f"; echo {tag[:6]}''{tag[6:]}\n").encode())
@@ -120,7 +125,7 @@ def wait_log(path, pattern, timeout, pidfile=None):
 
 def clone(name, extra):
     """Start a restored clone in the background; its PID goes to /root/s/NAME.pid."""
-    sh(f"({MB} --restore /root/s/finder.msnap --overlay /root/s/{name}.delta --snapshot-ctl /root/s/{name}.ctl {extra} > /root/s/{name}.log 2>&1 & echo $! > /root/s/{name}.pid); sleep 1")
+    sh(f"({MB} --restore /root/s/finder.msnap --overlay /root/d/{name}.delta --snapshot-ctl /root/s/{name}.ctl {extra} > /root/s/{name}.log 2>&1 & echo $! > /root/s/{name}.pid); sleep 1")
     ok = wait_log(f"/root/s/{name}.log", "first idle point", 600, f"/root/s/{name}.pid")
     sh(f"kill -0 $(cat /root/s/{name}.pid) && echo CLONE-{name}-ALIVE; grep -v '^  [ad][0-7] ' /root/s/{name}.log | tail -25")
     return ok
@@ -190,10 +195,10 @@ if not pump(b"# ", 600):
     note("no shell prompt"); sys.exit(1)
 note("shell prompt")
 P = "/etc/macbox/prefs"
-MB = "ulimit -s 512; mkdir -p /home/mac; mkdir -p -m 700 /root/s; cd /root; macbox --config " + P
+MB = "ulimit -s 512; mkdir -p /home/mac; mkdir -p -m 700 /root/s /root/d; cd /root; macbox --config " + P
 NEG = "cd /root; timeout -s KILL 60 macbox --config " + P	# a refusal ends macbox at once
 if a.user:
-    MB = (f"ulimit -s 512; mkdir -p -m 700 {S}; chown {a.user} {S}; cd {S}; macbox --config {P} --user {a.user}")
+    MB = (f"ulimit -s 512; mkdir -p -m 700 {S} {D}; chown {a.user} {S} {D}; cd {S}; macbox --config {P} --user {a.user}")
     NEG = f"cd {S}; timeout -s KILL 60 macbox --config {P} --user {a.user}"
 sh("uname -a; cat /proc/cmdline; free; grep -c . /proc/cpuinfo >/dev/null; head -3 /proc/cpuinfo")
 def timed_md5(out):
@@ -279,7 +284,7 @@ except Exception as e:
 # 3b. trust checks (docs/snapshots.md section 10)
 note("trust: file modes")
 sh("ls -la /root/s | grep -v '^total'")
-sh("for f in /root/s/finder.msnap /root/s/a.delta /root/s/a.delta.xpram /root/s/b.delta /root/s/b.ppm /root/s/a.ctl; do "
+sh("for f in /root/s/finder.msnap /root/d/a.delta /root/d/a.delta.xpram /root/d/b.delta /root/s/b.ppm /root/s/a.ctl; do "
    "m=$(stat -c '%a %u:%g' $f); echo MODE $f $m; done")
 note("trust: control command targets (clone B)")
 sh("md5sum /etc/passwd > /tmp/passwd.md5; ln -sf /etc/passwd /root/s/evil.ppm; "
@@ -304,25 +309,31 @@ for setup, undo, what in [("chmod 666 /root/s/finder.msnap", "chmod 600 /root/s/
                           ("chown 65534 /root/s/finder.msnap", "chown 0 /root/s/finder.msnap", "owned by another user"),
                           ("ln /root/s/finder.msnap /root/s/hard.msnap", "rm -f /root/s/hard.msnap", "a second hard link"),
                           ("chmod 777 /root/s", "chmod 700 /root/s", "directory mode 0777")]:
-    sh(f"{setup}; {NEG} --restore /root/s/finder.msnap --overlay /root/s/neg.delta --headless > /tmp/neg.log 2>&1; "
+    sh(f"{setup}; {NEG} --restore /root/s/finder.msnap --overlay /root/d/neg.delta --headless > /tmp/neg.log 2>&1; "
        f"echo NEG-RESTORE '{what}' rc=$?; {undo}; grep -E 'refusing|restore:' /tmp/neg.log | head -3", 120)
-sh(f"ln -sf /root/s/finder.msnap /root/s/link.msnap; {NEG} --restore /root/s/link.msnap --overlay /root/s/neg.delta --headless > /tmp/neg.log 2>&1; "
+sh(f"ln -sf /root/s/finder.msnap /root/s/link.msnap; {NEG} --restore /root/s/link.msnap --overlay /root/d/neg.delta --headless > /tmp/neg.log 2>&1; "
    f"echo NEG-RESTORE 'symbolic link' rc=$?; grep -E 'refusing|restore:' /tmp/neg.log | head -3; rm -f /root/s/link.msnap", 120)
 sh(f"dd if=/root/s/finder.msnap of=/root/s/trunc.msnap bs=4096 count=200 2>/dev/null; chmod 600 /root/s/trunc.msnap; "
-   f"{NEG} --restore /root/s/trunc.msnap --overlay /root/s/neg.delta --headless > /tmp/neg.log 2>&1; "
+   f"{NEG} --restore /root/s/trunc.msnap --overlay /root/d/neg.delta --headless > /tmp/neg.log 2>&1; "
    f"echo NEG-RESTORE 'truncated file' rc=$?; grep -E 'refusing|restore:' /tmp/neg.log | head -3; rm -f /root/s/trunc.msnap", 120)
-sh(f"{NEG} --restore /root/s/finder.msnap --overlay /root/s/a.delta --headless > /tmp/neg.log 2>&1; "
+sh(f"{NEG} --restore /root/s/finder.msnap --overlay /root/d/a.delta --headless > /tmp/neg.log 2>&1; "
    f"echo NEG-DELTA-IN-USE rc=$?; grep -E 'overlay|in use' /tmp/neg.log | head -3", 300)
-sh("ls -la /root/s | grep neg; rm -f /root/s/neg.delta*")
+sh("ls -la /root/s /root/d | grep neg; rm -f /root/d/neg.delta*")
+# sandbox review 3: a delta is never where a Mac can add files: not in a
+# snapshot directory (it has .macbox-staging-* folders), not in the share
+sh(f"{NEG} --restore /root/s/finder.msnap --overlay /root/s/neg.delta --headless > /tmp/neg.log 2>&1; "
+   f"echo NEG-DELTA-IN-SNAPDIR rc=$?; grep -E 'delta|REFUS' /tmp/neg.log | head -3; ls /root/s/neg.delta 2>&1", 120)
+sh(f"mkdir -p /home/mac/Mac; {NEG} --restore /root/s/finder.msnap --overlay /home/mac/Mac/neg.delta --headless > /tmp/neg.log 2>&1; "
+   f"echo NEG-DELTA-IN-SHARE rc=$?; grep -E 'REFUS' /tmp/neg.log | head -3; rm -f /home/mac/Mac/neg.delta*", 120)
 
 if a.clicks == "apple":
     note("clone A: Special > Shut Down")
     shutdown_a()
 
 # 4. deltas and the frozen base
-sh("for d in /root/s/a.delta /root/s/b.delta; do macbox --overlay-info $d 2>&1 | tail -1; done; ls -ls /root/s; du -k /root/s/*")
+sh("for d in /root/d/a.delta /root/d/b.delta; do macbox --overlay-info $d 2>&1 | tail -1; done; ls -ls /root/s /root/d; du -k /root/s/* /root/d/*")
 # A's delta holds blocks that differ from the base; B's delta is separate
-sh("for d in a b; do f=/root/s/$d.delta; info=$(macbox --overlay-info $f 2>&1 | tail -1); "
+sh("for d in a b; do f=/root/d/$d.delta; info=$(macbox --overlay-info $f 2>&1 | tail -1); "
    "first=$(echo \"$info\" | sed -n 's/.*first \\([0-9-]*\\) last \\([0-9-]*\\).*/\\1/p'); "
    "last=$(echo \"$info\" | sed -n 's/.*first \\([0-9-]*\\) last \\([0-9-]*\\).*/\\2/p'); "
    "doff=$(( ($(stat -c %s $f) - 234881024) / 512 )); "

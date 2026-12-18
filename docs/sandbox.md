@@ -623,9 +623,16 @@ Merged from main after the second review; what changed for the sandbox:
 - **Snapshots** (docs/snapshots.md). `snapshot_early_init` now runs before
   the sandbox, so the snapshot directory, the control FIFO and the deltas
   are opened (and checked) in Linux's own mount namespace. Landlock then
-  allows the snapshot directory by that descriptor: read, write, create
-  and remove plain files (snapshots, screenshots, the origin's delta after
-  a snapshot), no links, FIFOs or folders. A clone's `DELTA.xpram` gets a
+  allows, in the snapshot directory (by that descriptor), only adding new
+  plain files (`MAKE_REG`, `REFER`); a Mac's snapshots, screenshots and
+  the origin's delta after a snapshot are written in its own staging
+  folder `.macbox-staging-INSTANCE` (every plain-file right) and moved in
+  with `RENAME_NOREPLACE`. The third review found that the old rule (read,
+  write, truncate, remove every file there) let one Mac rewrite the
+  snapshot all clones restore, and other clones' deltas. A delta is now
+  refused in a folder that has a staging folder, and every snapshot file
+  and folder is refused inside the Mac's share or state folder
+  (docs/snapshots.md section 10). A clone's `DELTA.xpram` gets a
   rule on the file. The origin's new delta is opened through the snapshot
   directory's descriptor instead of a new walk from `/` (which would need
   the read-directory right on every folder on the way). The filter allows
@@ -1013,6 +1020,24 @@ cacheable): 7.5 s more boot and 6 % idle CPU. With the cache it is 3.9 s
 and about 2.3 % of an emulated 68040. On an LC II (68030, 16 MHz) that is
 the price of the seccomp layer; `sandbox all -seccomp` keeps the rest.
 
+### 5.4 After the third review (R1, R2, the question, snapshots)
+
+QEMU q800, kernel and userland built from this tree (`out/build.log`).
+Runs on the stack's top unless marked; "r3" runs were on the same code
+before `macbox-pid`'s exe check was limited to root.
+
+| test | result | evidence |
+|---|---|---|
+| `tools/sandbox/run-test.sh` (now with section 9: `/run` 0755 `nosuid,nodev` and root's, another user cannot touch `/run/cmdline-untrusted` or make names in `/run/macbox`; logs `640 root admin`, unreadable by `nobody`; `macbox-pid` skips `nobody`'s `/tmp/fk/macbox`; both Macs' `toolbox.share` records `644 root root` with the right folder) | **99/99 PASS** | `out/sbx-final/report.txt` (and `out/sbx-r3b`) |
+| `tools/terminal/qemu-test.py` (the question with the 1 s arming and pinned colours: Return still allows it) | **16/16 PASS** | `out/term-final.log` |
+| `tools/terminal/qemu-test.py --recolour` (root keeps setting entry 255 to white for 6 s while the box is up, Return pressed) | **8/8 PASS** (r3): `the Mac changed the screen colours while Linux was asking; the answer is no`, `denied by the user (the Mac changed the question's colours)`, no session | `out/term-recolour.log` |
+| `tools/toolbox/qemu-test.py --disk out/rtb-test.dsk` (real `macfile open`/`save` paths pass mactool's check; a link is still refused) | **20/20 PASS** (r3) | `out/rtb-r3.log` |
+| `tools/toolbox/forge-test.py` in the build container (a fake, hostile macbox: `~/.profile`, `/etc/passwd`, `..`, `.`, `//`, links, a sibling folder with the share as prefix, the share itself, newline, no record, a writable record) | **16/16 PASS** (r3): 3 good paths printed, 13 forged ones exit 2 | (run on the host) |
+| `tools/snapshot/snaptest.py --user mac --append rootshell --skip-cold` (deltas in `~/d`) | PASS (r3): origin snapshot written through `.macbox-staging-main`; clones `main-a` and `main-b` alive, each with its own staging folder; files 0600 `mac staff`; `screenshot evil.ppm` onto a planted link refused (`File exists`, the link stays, `/etc/passwd` unchanged); a delta in the snapshot directory refused ("keep deltas in a folder of their own"); a delta in `~/Mac` refused (exit 9, "inside the share"); a delta in use refused (exit 9); every round-4 trust refusal as before | `out/snap-r3b/serial.log` |
+| each commit of the stack builds (macbox, mactool, sbprobe) | PASS | |
+
+Not run: the desktop window mode, NuBus passthrough, hardware.
+
 ## 6. What remains (threat model after the review)
 
 Closed since the first review: B1 (links widening a Landlock rule), B2 (the
@@ -1025,7 +1050,8 @@ Mac's Remote Toolbox), E3 (partition maps past 64 entries), E4 (instances
 without `#@user`), datagram socket pairs, the doas usage, the cards report
 in the home folder (5.2). Closed since the third review: R1 (Remote
 Toolbox path forgery: `mactool` checks the path itself), R2 (`/run` was
-1777), the question's colours and key timing, readable logs, `macbox-pid` by name only, Mac text on the
+1777), the question's colours and key timing, the snapshot folder shared
+between a user's Macs, readable logs, `macbox-pid` by name only, Mac text on the
 supervisor's exit-9 screen. What a hostile Mac, or someone at its Linux
 Terminal, can still do:
 
@@ -1077,6 +1103,9 @@ Terminal, can still do:
 - **No memory cgroup, no CPU weight, no disk quota** (2.5): a box is bounded
   by address-space limits and pids.max; it can still fill the file system
   its share is on (the log is capped at 4 MB).
+- **New files in a snapshot directory**: a Mac that takes snapshots or
+  screenshots can add files there (never change existing ones). Restore
+  only snapshots you took (docs/snapshots.md section 10).
 - **The question is a frame-buffer box**: Mac code can still draw a
   look-alike prompt before the real one appears and ask for Return; the
   first second's keys are ignored and the real box says it is from Linux,

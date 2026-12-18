@@ -57,6 +57,7 @@ bool snapshot_fb_fixed(uint32 &addr, uint32 &map_len, uint32 &x, uint32 &y, uint
 // disk_overlay.cpp
 extern disk_factory disk_overlay_factory;
 void overlay_register(int index, const char *path, const char *delta, bool passthrough);
+bool overlay_preopen_deltas(void);	// open the registered deltas before the sandbox
 bool overlay_any(void);
 bool overlay_all_passthrough(void);	// every disk writes its base (no delta yet)
 bool overlay_sync_bases(void);		// fdatasync every base (before a snapshot)

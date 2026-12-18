@@ -90,6 +90,29 @@ extern int RtbListenFd(void);
 extern const char *RtbSocketPath(void);	// its path ("" if none)
 extern void VideoInputGrab(bool on);	// video_fbdev.cpp: macbox's exclusive hold on the keyboard and mouse
 extern int snapshot_dir_fd(void);		// snapshot_macbox.cpp: -1 without snapshots
+extern int snapshot_stage_fd(void);		// this Mac's staging folder in it (-1: none)
+extern vector<int> &snapshot_used_dirs(void);	// folders of the snapshot files it uses
+
+// true if folder DIR is folder TOP or inside it (walked up with "..")
+static bool dir_beneath(int dir, int top)
+{
+	struct stat t, s, u;
+	if (dir < 0 || top < 0 || fstat(top, &t) < 0) return false;
+	int cur = fcntl(dir, F_DUPFD_CLOEXEC, 0);
+	for (int depth = 0; cur >= 0 && depth < 512; depth++) {
+		if (fstat(cur, &s) < 0) break;
+		if (s.st_dev == t.st_dev && s.st_ino == t.st_ino) { close(cur); return true; }
+		int up = openat(cur, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (up < 0 || fstat(up, &u) < 0 || (u.st_dev == s.st_dev && u.st_ino == s.st_ino)) {	// "/"
+			if (up >= 0) close(up);
+			break;
+		}
+		close(cur);
+		cur = up;
+	}
+	if (cur >= 0) close(cur);
+	return false;
+}
 extern bool snapshot_restoring(void);
 extern std::string xpram_name;		// xpram_unix.cpp: where XPRAM is saved
 
@@ -680,14 +703,21 @@ static void landlock_macbox(void)
 	ll_allow(rs, "/etc/localtime", LANDLOCK_ACCESS_FS_READ_FILE, true, true);
 	if (getenv("MACBOX_TRACE"))
 		ll_allow(rs, "/var/log", LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_TRUNCATE);
-	// Snapshots (docs/snapshots.md): the snapshot directory, by the
-	// descriptor snapshot_early_init opened and checked (snapshots,
-	// screenshots, the origin's delta: plain files, no links or FIFOs);
-	// a clone's XPRAM file next to its delta (deltas themselves stay open
-	// from the start)
+	// Snapshots (docs/snapshots.md section 10): by the descriptors
+	// snapshot_early_init opened and checked. In the snapshot directory
+	// only "add a new file" (MAKE_REG, and REFER to move one in from the
+	// staging folder): no reading, writing, truncating, replacing or
+	// removing what is there, which may be another Mac's snapshot (mapped
+	// by running clones) or delta (sandbox review 3). All plain-file
+	// rights in this Mac's own staging folder, where snapshots, screenshots
+	// and the origin's delta are written before they are moved in. A
+	// clone's XPRAM file next to its delta; the deltas themselves were
+	// opened before the sandbox.
 	ll_allow_fd(rs, snapshot_dir_fd(), "the snapshot directory",
+	            LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_REFER);
+	ll_allow_fd(rs, snapshot_stage_fd(), "the snapshot staging folder",
 	            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG |
-	            LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE);
+	            LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE | LANDLOCK_ACCESS_FS_REFER);
 	if (snapshot_restoring())
 		ll_allow(rs, xpram_name.c_str(), LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE);
 	// NuBus passthrough (docs/nubus-passthrough.md): the slot's device
@@ -2077,6 +2107,22 @@ void MacboxSandboxInit(int argc, char **argv)
 			}
 		}
 	}
+	// Snapshot files never inside the share or the state folder: the Mac
+	// may write anything there, and every Mac with the same share (a
+	// console Mac's clones all share ~/Mac) could change another Mac's
+	// snapshot or delta (sandbox review 3; docs/snapshots.md section 10)
+	vector<int> &sd = snapshot_used_dirs();
+	for (size_t i = 0; i < sd.size(); i++) {
+		const char *in = dir_beneath(sd[i], share_fd) ? "the share (extfs)" : dir_beneath(sd[i], state_fd) ? "the state folder" : NULL;
+		if (in) {
+			printf("macbox: REFUSING to start: a snapshot, delta or snapshot directory is inside %s, "
+			       "where the Mac can write; keep them in a folder of their own\n", in);
+			exit(MACBOX_EXIT_REFUSED);
+		}
+	}
+	for (size_t i = 0; i < sd.size(); i++) close(sd[i]);
+	sd.clear();
+
 	if (want_landlock) landlock_macbox();
 	if (share_fd >= 0) { close(share_fd); share_fd = -1; }
 	if (state_fd >= 0) { close(state_fd); state_fd = -1; }
