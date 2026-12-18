@@ -41,6 +41,13 @@ using std::vector;
 // also builds against trees without it)
 extern void macbox_tick_watchdog(void) __attribute__((weak));
 
+// The session clipboard (rtb_macbox.cpp, docs/desktop.md "Clipboard")
+extern void RtbDeskClipStart(void);
+extern bool RtbDeskClipTake(vector<uint8> &msg);
+extern void RtbDeskClipGive(const uint8 *msg, size_t n);
+extern void RtbDeskClipLeave(void);
+static bool desk_clip;
+
 static int desk_fd = -1;
 static uint8 *desk_buf;
 static size_t desk_size;
@@ -135,15 +142,22 @@ static void *desk_input_func(void *arg)
 	pthread_sigmask(SIG_BLOCK, &set, NULL);
 	extern void CrashPoll(void);			// crash_macbox.cpp
 	extern bool CrashKey(int code, int value);
+	// events, and the clipboard (up to 64 KB)
+	static uint8 msg[DESK_CLIP_MSG_MAX + 4] __attribute__((aligned(4)));
+	vector<uint8> clip;
 	while (!desk_cancel) {
 		if (macbox_tick_watchdog)
 			macbox_tick_watchdog();
 		CrashPoll();	// restart keys, hang watchdog (docs/crash-handling.md)
+		// what Mac applications copied goes to the desktop (which takes it
+		// only while this window is in front)
+		if (desk_clip && RtbDeskClipTake(clip) &&
+		    send(desk_fd, &clip[0], clip.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+			printf("macbox: clipboard: could not send it to the desktop: %s\n", strerror(errno));
 		struct pollfd pf = { desk_fd, POLLIN, 0 };
 		if (poll(&pf, 1, 100) <= 0)
 			continue;
-		struct desk_event ev;
-		int n = desk_recv(&ev, sizeof ev, NULL);
+		int n = desk_recv(msg, sizeof msg, NULL);
 		if (n <= 0) {
 			printf("macbox: the desktop went away; the Mac keeps running without a screen\n");
 			// keep the tick thread's watchdog fed (the Ticks stall
@@ -155,8 +169,15 @@ static void *desk_input_func(void *arg)
 			}
 			break;
 		}
-		if (n < (int)sizeof ev || ev.h.type != DESK_EVENT)
+		if (n >= (int)sizeof(struct desk_clip) && ((struct desk_hdr *)msg)->type == DESK_CLIP) {
+			if (desk_clip)
+				RtbDeskClipGive(msg, n);
 			continue;
+		}
+		struct desk_event ev;
+		if (n < (int)sizeof ev || ((struct desk_hdr *)msg)->type != DESK_EVENT)
+			continue;
+		memcpy(&ev, msg, sizeof ev);
 		switch (ev.kind) {
 		case DESK_EV_MOUSE_MOVE:
 			ADBMouseMoved(ev.x, ev.y);
@@ -177,6 +198,12 @@ static void *desk_input_func(void *arg)
 				if (ev.value == 1) ADBKeyDown(desk_adb[ev.code]);
 				else if (ev.value == 0) ADBKeyUp(desk_adb[ev.code]);
 			}
+			break;
+		case DESK_EV_DEACTIVATE:
+			// the user left this Mac: what its front application copied
+			// goes to the desktop (rtb_macbox.cpp)
+			if (desk_clip)
+				RtbDeskClipLeave();
 			break;
 		}
 	}
@@ -287,6 +314,15 @@ bool DeskVideoInit(bool classic)
 	VideoMonitors.push_back(monitor);
 
 	ADBSetRelMouseMode(false);	// the desktop sends window coordinates
+
+	// Share the desktop's clipboard (MACBOX_DESKTOP_CLIPBOARD=off: not)
+	const char *cl = getenv("MACBOX_DESKTOP_CLIPBOARD");
+	if (!cl || strcmp(cl, "off")) {
+		struct desk_hdr want = { DESK_CLIP_WANT, sizeof want, desk_win };
+		desk_clip = send(desk_fd, &want, sizeof want, MSG_NOSIGNAL) == sizeof want;
+		if (desk_clip)
+			RtbDeskClipStart();
+	}
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setstacksize(&attr, 128 * 1024);
