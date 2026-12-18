@@ -252,7 +252,7 @@ static Rect appmenu_trect(void)
 
 /* -------------------------------------------------------------- state */
 
-enum { TR_NONE, TR_MENU, TR_DRAG, TR_CLOSE, TR_CONTENT };
+enum { TR_NONE, TR_MENU, TR_DRAG, TR_CLOSE, TR_CONTENT, TR_DOCK };
 static int tracking = TR_NONE;
 static Win *track_win;
 static int drag_dx, drag_dy, drag_moved;
@@ -270,6 +270,14 @@ static struct {
 	int left, row, panel, cmd, front_id;
 	uint32_t next;
 } flash;
+static struct {
+	Menu menu;
+	uint32_t deadline;
+	int visible, tile, id, pin, hit, cancel, sticky;
+	unsigned generation;
+	char name[DESK_TITLE_LEN];
+} popup;
+static void dock_track(void);
 static void motion_finish(void);
 static void motion_start(Rect from, Rect to, int reveal_id);
 static int ol_drawn;
@@ -719,7 +727,7 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 		}
 		gfx_text(s, left, ir.y0 + 12, it->label,
 			 !it->enabled ? C_GRAY3 : on ? C_WHITE : C_BLACK, 1);
-		const char *key = shortcut(it->cmd);
+		const char *key = m == &popup.menu ? NULL : shortcut(it->cmd);
 		if (key) {
 			const char *prefix = gfx_rom_fonts() ? "\021" : "Cmd+";
 			int x = ir.x1 - 10 - gfx_text_width(key, 1) - gfx_text_width(prefix, 1);
@@ -849,6 +857,12 @@ typedef struct { Rect r; int what; Win *w; } Piece;	/* what: 0 menu, 1 bar, 2 sh
 static int layer_pieces(Piece *p, int max)
 {
 	int n = 0;
+	if (popup.visible) {
+		Rect b = popup.menu.box;
+		p[n++] = (Piece){b, 9, NULL};
+		p[n++] = (Piece){{b.x1, b.y0+2, b.x1+1, b.y1+1}, 2, NULL};
+		p[n++] = (Piece){{b.x0+2, b.y1, b.x1, b.y1+1}, 2, NULL};
+	}
 	for (int sub = submenu; sub >= 0 && open_menu >= 0; sub--) {
 		Rect b = sub ? panels.box : menus[open_menu].box;
 		p[n++] = (Piece){ b, sub ? 5 : 0, NULL };
@@ -901,6 +915,7 @@ static void draw_piece(Piece *p, Rect clip)
 {
 	switch (p->what) {
 	case 0: draw_menu(clip, &menus[open_menu], hilite_item); break;
+	case 9: draw_menu(clip, &popup.menu, popup.hit); break;
 	case 8:
 		draw_overview(clip);
 		break;
@@ -1811,6 +1826,7 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 static void pointer_moved(uint32_t now)
 {
 	switch (tracking) {
+	case TR_DOCK: dock_track(); break;
 	case TR_MENU:
 		menu_track();
 		break;
@@ -1938,7 +1954,7 @@ static void choose_space(int next, int move)
 	wm_redraw_all();
 }
 
-static int workspace_click(void)
+static int workspace_click(int hit)
 {
 	int x = wm_ptr_x, y = wm_ptr_y;
 	if (overview) {
@@ -1957,7 +1973,6 @@ static int workspace_click(void)
 				break;
 			}
 	} else {
-		int hit = dock_hit(x, y);
 		if (hit < 0)
 			return 0;
 		Dock d;
@@ -2038,11 +2053,14 @@ static void zoom_window(Win *w)
 	wm_redraw_all();
 }
 
+#include "dock_menu.h"
+
 static void flash_finish(void)
 {
 	if (!flash.left) return;
 	flash.left = 0;
 	int cmd = flash.cmd;
+	if (popup.visible) { dock_run(cmd); return; }
 	menu_close();
 	if (flash.front_id != (wm_front() ? wm_front()->id : 0)) return;
 	if (cmd >= F_NEW && cmd <= F_LABEL7) {
@@ -2070,14 +2088,14 @@ static void flash_finish(void)
 
 static void flash_step(uint32_t now)
 {
-	if (flash.left == 1 || open_menu < 0 ||
-	    flash.front_id != (wm_front() ? wm_front()->id : 0)) {
+	if (flash.left == 1 || (!popup.visible && (open_menu < 0 ||
+	    flash.front_id != (wm_front() ? wm_front()->id : 0)))) {
 		flash_finish();
 		return;
 	}
-	int *hit = flash.panel ? &panel_hit : &hilite_item;
+	int *hit = popup.visible ? &popup.hit : flash.panel ? &panel_hit : &hilite_item;
 	*hit = (flash.left & 1) ? -1 : flash.row;
-	paint(item_rect(flash.panel ? &panels : &menus[open_menu], flash.row));
+	paint(item_rect(popup.visible ? &popup.menu : flash.panel ? &panels : &menus[open_menu], flash.row));
 	flash.left--;
 	flash.next = now + FLASH_MS;
 }
@@ -2088,10 +2106,29 @@ void wm_button(int button, int down, uint32_t now)
 	if (down) {
 		flash_finish();
 		motion_finish();
-		if (tracking != TR_NONE)
+		if (tracking == TR_DOCK) {
+			if (popup.visible && !rect_contains(popup.menu.box, wm_ptr_x, wm_ptr_y)) dock_dismiss();
 			return;
-		if (workspace_click())
+		}
+		if (tracking != TR_NONE) return;
+		if (overview) { workspace_click(-1); return; }
+		int hit = dock_hit(wm_ptr_x, wm_ptr_y);
+		if (hit >= 0) {
+			Dock d;
+			dock_layout(&d);
+			if (hit == d.launch) return;
+			Tile a = d.items[hit];
+			tracking = TR_DOCK;
+			popup.tile = hit;
+			popup.pin = a.pin;
+			popup.id = a.win ? a.win->id : 0;
+			popup.generation = pin_generation;
+			snprintf(popup.name, sizeof popup.name, "%s", a.name);
+			popup.cancel = popup.sticky = 0;
+			popup.deadline = now + DOCK_HOLD_MS;
+			if (button == 1) dock_open();
 			return;
+		}
 		if (wm_ptr_y < MENUBAR_H && wm_ptr_x >= app_bar_end(wm_front())) {
 			tracking = TR_MENU;
 			menu_track();
@@ -2150,6 +2187,28 @@ void wm_button(int button, int down, uint32_t now)
 		return;
 	}
 
+	/* A short click activates only on release. A held click may drag
+	 * straight to a command, or leave the menu up for a second click. */
+	if (tracking == TR_DOCK) {
+		if (flash.left) return;
+		if (!popup.visible) {
+			if (popup.cancel) { dock_dismiss(); return; }
+			if ((int)(now - popup.deadline) < 0) { dock_run(D_OPEN); return; }
+			dock_open();
+			if (!popup.visible) return;
+		}
+		if (popup.hit < 0) {
+			if (!popup.sticky && dock_hit(wm_ptr_x, wm_ptr_y) == popup.tile) popup.sticky = 1;
+			else dock_dismiss();
+		} else {
+			flash.row = popup.hit;
+			flash.cmd = popup.menu.items[popup.hit].cmd;
+			flash.left = 5;
+			if (wm_effects) flash_step(now);
+			else flash_finish();
+		}
+		return;
+	}
 	/* button up */
 	int tr = tracking;
 	Win *w = track_win;
@@ -2194,6 +2253,10 @@ void wm_button(int button, int down, uint32_t now)
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	if (startup) return;
+	if (tracking == TR_DOCK) {
+		if (value == 1 && code == 1 && !flash.left) dock_dismiss();
+		return;
+	}
 	if (value == 1) { flash_finish(); motion_finish(); }
 	Win *w = wm_front();
 	/* Linux input codes F9, F12, Escape, Ctrl+1 through Ctrl+4. */
@@ -2394,6 +2457,7 @@ static void poll_window(Win *w)
 		region_set(&vis, rect_isect(w->content, screen_rect()));
 		region_subtract(&vis, (Rect){ 0, 0, wm_screen->w, MENUBAR_H });
 	}
+	if (popup.visible) region_subtract(&vis, rect_inset(popup.menu.box, -1));
 	if (open_menu >= 0) {
 		Rect b = menus[open_menu].box;
 		b.x1++;
@@ -2465,6 +2529,10 @@ int wm_timeout(uint32_t now)
 		int d = motion.next ? (int)(motion.next - now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
 	}
+	if (tracking == TR_DOCK && !popup.visible && !popup.cancel) {
+		int d = (int)(popup.deadline - now);
+		if (d < t) t = d < 0 ? 0 : d;
+	}
 	if (flash.left) {
 		int d = (int)(flash.next - now);
 		if (d < t) t = d < 0 ? 0 : d;
@@ -2491,6 +2559,8 @@ void wm_tick(uint32_t now)
 		cursor_draw();
 		plat_present(cur_rect);
 	}
+	if (tracking == TR_DOCK && !popup.visible && !popup.cancel &&
+	    (int)(now - popup.deadline) >= 0) dock_open();
 	if (flash.left && (int)(now - flash.next) >= 0) flash_step(now);
 	if (motion.step && (!motion.next || (int)(now - motion.next) >= 0)) {
 		if (!motion.next) motion.next = now + FRAME_MS;

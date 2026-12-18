@@ -73,6 +73,7 @@ enum {
 #define DESK_WF_APP 0x08       /* app Mac, invisible until the first shape */
 
 #define DESK_DOCK_TRASH 0xffff
+#define DESK_DOCK_CONTEXT 1 /* value: reveal a pin or confirm emptying Trash */
 #define DESK_DROP_TRASH (-1)
 
 /* event kinds */

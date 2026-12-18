@@ -859,6 +859,15 @@ Icons shrink as the Dock fills. Hover for names and a larger icon when
 space permits. A black triangle marks a running app. During snapshot
 creation and restore the newest launching app bounces until it is ready.
 
+Hold a Dock icon for 450 ms or right-click it for a menu. Drag to a
+command and release, or release over the icon and click a command.
+Escape or a click outside dismisses the menu. A quick click still
+activates the item. Finder offers common folders and open windows.
+Window Overview lists Spaces. Terminal offers a new window when running.
+Use Show in Finder on a pinned item to select it in Applications.
+Empty Trash opens Finder's confirmation dialog. Running windows offer
+actions based on their state and whether the client supports closing.
+
 Press Command-M to minimize the front window, or click the small line
 button beside a native window's zoom box. A MacBox and its palettes
 minimize together. Click a thumbnail to the right of the divider to

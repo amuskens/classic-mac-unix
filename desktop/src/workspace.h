@@ -19,8 +19,10 @@ static int show_dock(void)
 	return desktop_window() && !overview && (!autohide || reveal || starting());
 }
 static Rect dock_area(void) { return rect_make(0, wm_screen->h - 80, wm_screen->w, 80); }
+static unsigned pin_generation;
 void wm_pin(const struct desk_apple_item *item)
 {
+	pin_generation++;
 	hover = -1;
 	if (!item->name[0])
 		npins = 0;

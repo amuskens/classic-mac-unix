@@ -506,7 +506,7 @@ static void close_view(View *v)
 	free_items(v->items, v->count);
 	*v = (View){0};
 }
-static int location(const char *path, int background, int hd)
+static int locate_view(const char *path, int background, int hd, View **result)
 {
 	char *p = realpath(path, NULL);
 	if (!p)
@@ -520,6 +520,7 @@ static int location(const char *path, int background, int hd)
 	for (View *a = views; a < views + WINDOWS; a++) {
 		if (a->win && a->volume == hd && (a == views) == background && !strcmp(a->path, p)) {
 			request(a, DESK_SELECT);
+			if (result) *result = a;
 			free(p);
 			return 0;
 		}
@@ -566,8 +567,10 @@ static int location(const char *path, int background, int hd)
 	}
 	scan(v);
 	draw(v);
+	if (result) *result = v;
 	return 0;
 }
+static int location(const char *path, int background, int hd) { return locate_view(path, background, hd, NULL); }
 static int open_folder(const char *path, int background) { return location(path, background, 0); }
 static void refresh(void)
 {
@@ -1614,7 +1617,26 @@ int desk_finder_main(void)
 			v->scroll = 0;
 			break;
 		case DESK_EV_DOCK:
-			if (e.code == DESK_DOCK_TRASH) {
+			if (e.value == DESK_DOCK_CONTEXT) {
+				View *folder;
+				int empty = e.code == DESK_DOCK_TRASH;
+				if (!empty && e.code >= npins) break;
+				if (locate_view(empty ? trash : APPS, 0, 0, &folder)) {
+					failure(v);
+					break;
+				}
+				if (empty) action(folder, F_EMPTY);
+				else {
+					scan(folder);
+					for (int j = 0; j < folder->count; j++)
+						if (!strcmp(folder->items[j].name, pins[e.code])) {
+							select_one(folder, j);
+							folder->scroll = j / columns(folder);
+							break;
+						}
+				}
+				draw(folder);
+			} else if (e.code == DESK_DOCK_TRASH) {
 				if (open_folder(trash, 0))
 					failure(v);
 			} else if (e.code < npins) {

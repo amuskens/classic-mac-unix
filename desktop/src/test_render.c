@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/time.h>
 #include "wm.h"
+#include "finder.h"
 
 static Surface scr;
 static int events, closes, commands[16], ncommands;
@@ -615,6 +616,20 @@ int main(int argc, char **argv)
 	if (thumb >= 0) {
 		move_to(thumb - 5, H-22, &t);
 		wm_button(0, 1, ++t);
+		CHECK(app->minimized && wm_timeout(t) <= 450, "press defers activation");
+		wm_tick(t += 450);
+		shot(dir, "11-dock-menu");
+		wm_button(0, 0, ++t);
+		CHECK(app->minimized, "holding a thumbnail leaves it minimized");
+		check_consistent("sticky Dock menu");
+		wm_key(1, 1, 0, 0, ++t);
+		check_consistent("Escape closes Dock menu");
+		wm_button(0, 1, ++t);
+		move_to(thumb - 5, H-95, &t);
+		wm_button(0, 0, ++t);
+		CHECK(app->minimized, "dragging off cancels a quick click");
+		move_to(thumb - 5, H-22, &t);
+		wm_button(0, 1, ++t);
 		wm_button(0, 0, ++t);
 		CHECK(!app->minimized && wm_front() == app, "thumbnail restores guest");
 		for (int j = 0; j < 10; j++) {
@@ -622,6 +637,28 @@ int main(int argc, char **argv)
 			check_consistent("restore");
 		}
 	}
+	/* The Dock is centered. Finder is the leftmost tile, Trash the
+	 * rightmost. Measure the border so other running apps do not matter. */
+	int left = W/2;
+	while (left > 0 && pix[(H-47)*W+left-1] == C_BLACK) left--;
+	move_to(left+26, H-25, &t);
+	wm_button(0, 1, ++t);
+	wm_tick(t += 450);
+	shot(dir, "12-finder-menu");
+	nev = 0;
+	move_to(left+26, H-90, &t);
+	wm_button(0, 0, ++t);
+	for (int j = 0; j < 4; j++) wm_tick(t += 42);
+	CHECK(count_ev(desk, DESK_EV_MENU, F_DOWNLOADS, -1) == 1, "hold and drag to Downloads");
+	move_to(W-left-26, H-25, &t);
+	wm_button(1, 1, ++t);
+	wm_button(1, 0, ++t);
+	move_to(W-left-26, H-106, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int j = 0; j < 4; j++) wm_tick(t += 42);
+	CHECK(count_ev(desk, DESK_EV_DOCK, DESK_DOCK_TRASH, 0) == 1, "right-click then Open Trash");
+	check_consistent("after Dock commands");
 	move_to(20, 40, &t);
 	wm_key(32, 1, 0, DESK_MOD_META | DESK_MOD_ALT, ++t);
 	check_consistent("auto-hide");
