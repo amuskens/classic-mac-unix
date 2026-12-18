@@ -1367,6 +1367,12 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		if (v->drag < 0)
 			return;
 		int snapshot = v->drag < v->count && mac_volume(v->items[v->drag].st.st_dev);
+		if (e.value == DESK_DROP_TRASH) {
+			v->drag = -1;
+			*dirty = rect_make(0, 0, s->w, s->h);
+			action(v, F_TRASH);
+			return;
+		}
 		View *to = lookup(e.value);
 		v->drag = -1;
 		if (!to || (to == v && abs(x - v->x) + abs(y - v->y) < 6))
@@ -1608,7 +1614,10 @@ int desk_finder_main(void)
 			v->scroll = 0;
 			break;
 		case DESK_EV_DOCK:
-			if (e.code < npins) {
+			if (e.code == DESK_DOCK_TRASH) {
+				if (open_folder(trash, 0))
+					failure(v);
+			} else if (e.code < npins) {
 				View menu = {.mode = F_NAME};
 				strcpy(menu.path, APPS);
 				scan(&menu);

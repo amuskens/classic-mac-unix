@@ -560,8 +560,41 @@ int main(int argc, char **argv)
 	memset(guest, C_RED, W * H);
 	app = wm_create(W, H, 0, 0, "Empty", DESK_WF_APP | DESK_WF_RAW | DESK_WF_POLL,
 	                guest, W, NULL, WK_CLIENT);
+	/* A pending snapshot moves only its icon. The active desktop remains
+	 * usable and the application stays out of the switcher. */
+	uint8_t *rest = malloc(W * 80);
+	memcpy(rest, pix + W*(H-80), W*80);
+	for (int k = 0; k < 20; k++) {
+		wm_tick(t += 100);
+		if (k == 4)
+			CHECK(memcmp(rest, pix + W*(H-80), W*80), "launch icon leaves the Dock");
+		check_consistent("bounce");
+	}
+	CHECK(!memcmp(rest, pix + W*(H-80), W*80), "launch icon returns to baseline");
+	free(rest);
 	shape = (struct desk_shape){.count = 1, .rects = {{20, 30, 200, 200}}};
 	wm_shape(app, &shape);
+	wm_key(50, 1, 0, DESK_MOD_META, ++t);
+	CHECK(app->minimized && wm_front() != app, "Command-M releases focus");
+	check_consistent("minimize");
+	/* The red guest thumbnail is on the right, immediately before Trash. */
+	int thumb = W - 1;
+	while (thumb >= 0 && pix[(H-22)*W+thumb] != C_RED) thumb--;
+	CHECK(thumb >= W/2, "minimized guest has a thumbnail");
+	if (thumb >= 0) {
+		move_to(thumb - 5, H-22, &t);
+		wm_button(0, 1, ++t);
+		wm_button(0, 0, ++t);
+		CHECK(!app->minimized && wm_front() == app, "thumbnail restores guest");
+		check_consistent("restore");
+	}
+	move_to(20, 40, &t);
+	wm_key(32, 1, 0, DESK_MOD_META | DESK_MOD_ALT, ++t);
+	check_consistent("auto-hide");
+	move_to(W/2, H-1, &t);
+	check_consistent("edge reveal");
+	wm_key(88, 1, 0, 0, ++t);
+	move_to(20, 40, &t);
 	wm_key(67, 1, 0, 0, ++t);
 	shape.count = 0;
 	wm_shape(app, &shape);

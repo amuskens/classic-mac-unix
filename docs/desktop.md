@@ -852,10 +852,22 @@ Both tests require the local System 7 image with Photoshop 3.
 
 ## Dock, Spaces and Window Overview
 
-The Dock appears with Linux Finder. Move to the bottom edge or press F12
-to reveal it over an application. The first two buttons select Finder and
-Window Overview. Finder supplies up to 12 launchers from Mac > Applications.
-Running windows appear as space permits. A dot marks an open window.
+The Dock stays visible across applications and Spaces. Click Finder to
+raise a folder in the current Space or open Home. Window Overview and
+Terminal follow Finder. Up to 12 launchers come from Mac > Applications.
+Icons shrink as the Dock fills. Hover for names and a larger icon when
+space permits. A black triangle marks a running app. During snapshot
+creation and restore the newest launching app bounces until it is ready.
+
+Press Command-M to minimize the front window, or click the small line
+button beside a native window's zoom box. A MacBox and its palettes
+minimize together. Click a thumbnail to the right of the divider to
+restore it on its original Space. Click Trash at the far right to open it,
+or drag selected Finder items onto it to move them to Trash.
+
+Command-Option-D or F12 toggles auto-hide. Move to the bottom edge to
+reveal the Dock. Launch feedback also reveals it temporarily.
+
 Use F9 for Window Overview and Escape to return. Click a preview to focus
 it or a numbered Space to switch desktops. Ctrl+1 through Ctrl+4 select a
 Space. Add Shift to take the front window along. A Mac application and its

@@ -301,6 +301,13 @@ static Rect zoom_box(Win *w)
 	return rect_make(f.x1 - 19, f.y0 + 4, 11, 11);
 }
 
+static Win *desktop_window(void);
+
+static Rect minimize_box(Win *w)
+{
+	return rect_offset(zoom_box(w), -16, 0);
+}
+
 static Rect close_box(Win *w)
 {
 	Rect f = win_frame(w);
@@ -308,7 +315,7 @@ static Rect close_box(Win *w)
 }
 
 static int space;
-static int here(Win *w) { return w->space == space || (w->flags & DESK_WF_DESKTOP); }
+static int here(Win *w) { return !w->minimized && (w->space == space || (w->flags & DESK_WF_DESKTOP)); }
 Win *wm_front(void)
 {
 	for (int i = 0; i < wm_nwins; i++)
@@ -730,6 +737,13 @@ static void draw_window(Win *w, Rect clip)
 				gfx_hline(s, tb.x0 + 1, tb.x1 - 1, f.y0 + 4 + 2 * i, gfx_screen_bits == 1 ? C_BLACK : C_TITLE_LINE);
 			gfx_fill(s, (Rect){ tx - 7, tb.y0, tx + tw + 6, tb.y1 }, title);
 			if (w->flags & DESK_WF_ZOOM) {
+				if (desktop_window()) {
+					Rect m = minimize_box(w);
+					gfx_fill(s, rect_inset(m, -2), title);
+					gfx_fill(s, m, C_WHITE);
+					gfx_frame(s, m, C_BLACK);
+					gfx_hline(s, m.x0 + 2, m.x1 - 2, m.y1 - 3, C_BLACK);
+				}
 				Rect z = zoom_box(w);
 				gfx_fill(s, rect_inset(z, -2), title);
 				gfx_fill(s, z, C_WHITE);
@@ -749,7 +763,7 @@ static void draw_window(Win *w, Rect clip)
 				}
 			}
 		}
-		gfx_set_clip(s, rect_isect(clip, (Rect){f.x0 + 22, f.y0, f.x1 - 22, f.y0 + TITLE_H}));
+		gfx_set_clip(s, rect_isect(clip, (Rect){f.x0 + 22, f.y0, f.x1 - ((w->flags & DESK_WF_ZOOM) && desktop_window() ? 38 : 22), f.y0 + TITLE_H}));
 		gfx_text(s, tx, f.y0 + 14, w->title, active ? C_BLACK : C_GRAY4, 1);
 	}
 	gfx_set_clip(s, clip);
@@ -761,7 +775,7 @@ static void draw_window(Win *w, Rect clip)
 	}
 }
 
-/* Transient launch dock. Leave normal document space free when idle. */
+/* MacBox launch animation and optional application splash. */
 static unsigned animation;
 static uint32_t next_frame;
 static Win *starting(void)
@@ -771,46 +785,16 @@ static Win *starting(void)
 	return NULL;
 }
 
-static Rect launch_rect(void)
-{
-	return rect_make((wm_screen->w - 304)/2, wm_screen->h - 84, 304, 68);
-}
-
 static int launch_contains(int x, int y)
 {
 	Win *w = starting();
-	return w && (rect_contains(launch_rect(), x, y) || (w->nrects && rect_contains(w->rects[0], x, y)));
+	return w && w->nrects && rect_contains(w->rects[0], x, y);
 }
 
 static int frame_delay(uint32_t now)
 {
 	int delay = (int)(next_frame - now);
 	return delay > 0 && delay <= 100 ? delay : 0;
-}
-
-static void draw_launch(Win *w, Rect clip)
-{
-	Surface *s = wm_screen;
-	Rect r = launch_rect();
-	int x = r.x0, y = r.y0;
-	gfx_set_clip(s, clip);
-	gfx_fill(s, r, C_BLACK);
-	gfx_fill(s, rect_inset(r, 1), C_WHITE);
-	gfx_frame(s, rect_inset(r, 3), C_GRAY4);
-	gfx_picture(s, x + 17, y + 15, emblem, EMBLEM_H, "kabc",
-		(uint8_t[]){C_BLACK, C_FACE1, C_FACE2, C_FACE3});
-	const char *stage = w->flags & DESK_WF_RESTORE ? "Restoring snapshot..." :
-		w->flags & DESK_WF_PREPARE ? "Preparing first launch snapshot..." : "Starting application...";
-	gfx_text(s, x + 42, y + 20, w->title, C_BLACK, 1);
-	gfx_text(s, x + 42, y + 37, stage, C_GRAY5, 0);
-	Rect bar = rect_make(x + 15, y + 45, 274, 11);
-	gfx_frame(s, bar, C_BLACK);
-	gfx_set_clip(s, rect_isect(clip, rect_inset(bar, 1)));
-	for (int i = -16; i < 288; i += 16)
-		for (int j = 1; j <= 9; j++) {
-			int left = bar.x0 + i + (animation % 16) - j;
-			gfx_hline(s, left, left + 9, bar.y0 + j, C_BLUE);
-		}
 }
 
 #include "workspace.h"
@@ -832,19 +816,16 @@ static int layer_pieces(Piece *p, int max)
 		return n;
 	}
 	if (show_dock()) {
-		Tile list[MAX_WINDOWS + PINS + 2];
-		p[n++] = (Piece){dock_box(tiles(list)), 7, NULL};
-		if (hover >= 0 && hover < tiles(list)) {
-			int tw = gfx_text_width(list[hover].name, 1) + 12;
-			int x = dock_box(tiles(list)).x0 + 26 + 42 * hover - tw / 2;
-			if (x + tw > wm_screen->w)
-				x = wm_screen->w - tw;
-			p[n++] = (Piece){rect_make(x < 0 ? 0 : x, wm_screen->h - 65, tw, 18), 7, NULL};
-		}
+		Dock d;
+		dock_layout(&d);
+		p[n++] = (Piece){d.box, 7, NULL};
+		if (!rect_empty(d.lift))
+			p[n++] = (Piece){d.lift, 7, NULL};
+		if (!rect_empty(d.tip))
+			p[n++] = (Piece){d.tip, 7, NULL};
 	}
 	Win *launch = starting();
 	if (launch) {
-		p[n++] = (Piece){ launch_rect(), 6, launch };
 		if (launch->nrects) p[n++] = (Piece){ launch->rects[0], 4, launch };
 	}
 	for (int i = 0; i < wm_nwins && n + 3 <= max; i++) {
@@ -881,7 +862,6 @@ static void draw_piece(Piece *p, Rect clip)
 	case 7:
 		draw_dock(clip);
 		break;
-	case 6: draw_launch(p->w, clip); break;
 	case 5: draw_menu(clip, &panels, panel_hit); break;
 	case 1: draw_menubar(clip); break;
 	case 2: draw_shadow(clip); break;
@@ -1075,8 +1055,10 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		win->content = rect_make(0, 0, w, h);
 		Win *previous = starting();
 		wm_wins[wm_nwins++] = win;
+		animation = 0;
+		hover = -1;
 		if (previous && previous->nrects) paint(previous->rects[0]);
-		paint(launch_rect());
+		paint(dock_area());
 		update_cursor_visibility();
 		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 		return win;
@@ -1132,7 +1114,7 @@ void wm_destroy(Win *w)
 	memmove(wm_wins + i, wm_wins + i + 1, (wm_nwins - i - 1) * sizeof wm_wins[0]);
 	wm_nwins--;
 	if (w->phase == WM_STARTING) {
-		paint(launch_rect());
+		paint(dock_area());
 		if (w->nrects) paint(w->rects[0]);
 		Win *next = starting();
 		if (next && next->nrects) paint(next->rects[0]);
@@ -1167,6 +1149,7 @@ void wm_select(Win *w)
 		;
 	if (i == wm_nwins)
 		return;
+	w->minimized = 0;
 	int changed_space = !here(w);
 	if (changed_space)
 		space = w->space;
@@ -1242,7 +1225,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 		}
 		if (w->phase && !preview) {
 			w->phase = WM_VISIBLE;
-			paint(launch_rect());
+			paint(dock_area());
 			Win *next = starting();
 			if (next && next->nrects) paint(next->rects[0]);
 			if (!here(w))
@@ -1685,7 +1668,14 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 	/* On release report a drop only within the same Finder connection. */
 	if (kind == DESK_EV_MOUSE_UP && (w->flags & DESK_WF_FINDER)) {
 		Win *target = window_at(wm_ptr_x, wm_ptr_y);
-		if (target && target->cl == w->cl && rect_contains(target->content, wm_ptr_x, wm_ptr_y)) {
+		int hit = dock_hit(wm_ptr_x, wm_ptr_y);
+		if (hit >= 0) {
+			Dock d;
+			dock_layout(&d);
+			if (hit == d.n - 1 &&
+			    abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6)
+				ev.value = DESK_DROP_TRASH;
+		} else if (target && target->cl == w->cl && rect_contains(target->content, wm_ptr_x, wm_ptr_y)) {
 			ev.value = target->id;
 			ev.x = wm_ptr_x - target->content.x0;
 			ev.y = wm_ptr_y - target->content.y0;
@@ -1733,7 +1723,7 @@ static void pointer_moved(uint32_t now)
 	default: {
 		Win *f = wm_front();
 		int old_reveal = reveal;
-		if (wm_ptr_y == wm_screen->h - 1)
+		if (autohide && wm_ptr_y == wm_screen->h - 1)
 			reveal = 1;
 		if (wm_ptr_y < wm_screen->h - 67)
 			reveal = 0;
@@ -1850,16 +1840,38 @@ static int workspace_click(void)
 		int hit = dock_hit(x, y);
 		if (hit < 0)
 			return 0;
-		Tile list[MAX_WINDOWS + PINS + 2];
-		tiles(list);
-		Tile a = list[hit];
+		Dock d;
+		dock_layout(&d);
+		Tile a = d.items[hit];
 		reveal = 0;
-		if (hit == 1)
+		if (hit == d.launch) return 1;
+		if (hit == 0) {
+			Win *folder = NULL;
+			for (int i = 0; i < wm_nwins; i++) {
+				Win *w = wm_wins[i];
+				if ((w->flags & DESK_WF_FINDER) && (w->flags & DESK_WF_ZOOM) &&
+				    w->space == space && !w->phase && !w->minimized) {
+					folder = w;
+					break;
+				}
+			}
+			if (folder) {
+				folder->shaded = 0;
+				wm_select(folder);
+			} else {
+				struct desk_event e = {.kind = DESK_EV_MENU, .code = F_HOME};
+				plat_event(a.win, &e);
+			}
+		} else if (hit == 1)
 			overview = 1;
-		else if (a.win) {
+		else if (hit == d.n - 1) {
+			struct desk_event e = {.kind = DESK_EV_DOCK, .code = DESK_DOCK_TRASH};
+			plat_event(desktop_window(), &e);
+		} else if (a.win) {
 			a.win->shaded = 0;
 			wm_select(a.win);
-		}
+		} else if (hit == 2)
+			plat_command(CMD_TERMINAL);
 		else if (a.pin >= 0) {
 			struct desk_event e = {.kind = DESK_EV_DOCK, .code = a.pin};
 			plat_event(desktop_window(), &e);
@@ -1871,6 +1883,19 @@ static int workspace_click(void)
 	return 1;
 }
 
+static void minimize_window(Win *w)
+{
+	release_input(w);
+	send_simple(w, DESK_EV_DEACTIVATE);
+	w->minimized = 1;
+	w->shaded = 0;
+	Win *next = wm_front();
+	if (next) send_simple(next, DESK_EV_ACTIVATE);
+	update_cursor_visibility();
+	appmenu_update();
+	wm_redraw_all();
+}
+
 static void zoom_window(Win *w)
 {
 	w->shaded = 0;
@@ -1878,7 +1903,7 @@ static void zoom_window(Win *w)
 		w->content = w->normal;
 	else {
 		w->normal = w->content;
-		int bottom = (w->flags & DESK_WF_FINDER) ? 50 : 2;
+		int bottom = desktop_window() && !autohide ? 50 : 2;
 		w->content = (Rect){4, MENUBAR_H + TITLE_H, wm_screen->w - 4, wm_screen->h - bottom};
 	}
 	w->zoomed = !w->zoomed;
@@ -1922,7 +1947,11 @@ void wm_button(int button, int down, uint32_t now)
 			if (in_title || !(w->flags & DESK_WF_FINDER)) return;
 		}
 		if (in_title) {
-			if ((w->flags & DESK_WF_ZOOM) && rect_contains(rect_inset(zoom_box(w), -2), wm_ptr_x, wm_ptr_y)) {
+			if ((w->flags & DESK_WF_ZOOM) && desktop_window() &&
+			    rect_contains(rect_inset(minimize_box(w), -2), wm_ptr_x, wm_ptr_y)) {
+				title_id = 0;
+				minimize_window(w);
+			} else if ((w->flags & DESK_WF_ZOOM) && rect_contains(rect_inset(zoom_box(w), -2), wm_ptr_x, wm_ptr_y)) {
 				title_id = 0;
 				zoom_window(w);
 			} else if (closable(w) && rect_contains(rect_inset(close_box(w), -2), wm_ptr_x, wm_ptr_y)) {
@@ -2033,8 +2062,14 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 			wm_redraw_all();
 			return;
 		}
-		if (code == 88) {
-			reveal = !reveal;
+		if (!overview && code == 50 && mods == DESK_MOD_META && w && !(w->flags & DESK_WF_DESKTOP)) {
+			minimize_window(w);
+			return;
+		}
+		if (!overview && (code == 88 || (code == 32 && mods == (DESK_MOD_META | DESK_MOD_ALT)))) {
+			autohide = !autohide;
+			reveal = 0;
+			hover = -1;
 			update_cursor_visibility();
 			paint(dock_area());
 			return;
@@ -2228,14 +2263,16 @@ static void poll_window(Win *w)
 	}
 	Win *launch = starting();
 	if (launch) {
-		region_subtract(&vis, launch_rect());
 		if (launch->nrects) region_subtract(&vis, launch->rects[0]);
 	}
 	if (show_dock()) {
-		Tile list[MAX_WINDOWS + PINS + 2];
-		region_subtract(&vis, dock_box(tiles(list)));
-		if (hover >= 0)
-			region_subtract(&vis, dock_area());
+		Dock d;
+		dock_layout(&d);
+		region_subtract(&vis, d.box);
+		if (!rect_empty(d.lift))
+			region_subtract(&vis, d.lift);
+		if (!rect_empty(d.tip))
+			region_subtract(&vis, d.tip);
 	}
 	if (vis.overflow || !vis.n) {
 		w->poll_changed = 0;
@@ -2313,9 +2350,14 @@ void wm_tick(uint32_t now)
 	}
 	Win *launch = starting();
 	if (launch && !frame_delay(now)) {
-		next_frame = now + 100;
-		animation += 2;
-		paint(launch_rect());
+		next_frame = now + 65;
+		animation++;
+		if (show_dock()) {
+			Dock d;
+			dock_layout(&d);
+			int x = tile_center(&d, d.launch);
+			paint(rect_make(x - 16, d.box.y0 - 32, 32, 79));
+		}
 		if (launch->nrects) paint(launch->rects[0]);
 	}
 	for (int i = 0; i < wm_nwins; i++) {

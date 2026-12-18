@@ -3,7 +3,7 @@
 #define SPACES 4
 #define PINS 12
 static struct desk_apple_item pinned[PINS];
-static int npins, overview, reveal, hover = -1;
+static int npins, overview, autohide, reveal, hover = -1;
 static void paint(Rect r);
 static void update_cursor_visibility(void);
 
@@ -16,12 +16,12 @@ static Win *desktop_window(void)
 }
 static int show_dock(void)
 {
-	Win *f = wm_front();
-	return desktop_window() && !overview && !starting() && (reveal || (f && (f->flags & DESK_WF_FINDER)));
+	return desktop_window() && !overview && (!autohide || reveal || starting());
 }
-static Rect dock_area(void) { return rect_make(0, wm_screen->h - 66, wm_screen->w, 66); }
+static Rect dock_area(void) { return rect_make(0, wm_screen->h - 80, wm_screen->w, 80); }
 void wm_pin(const struct desk_apple_item *item)
 {
+	hover = -1;
 	if (!item->name[0])
 		npins = 0;
 	else if (npins < PINS)
@@ -33,72 +33,157 @@ typedef struct {
 	int pin;
 	const char *name;
 } Tile;
-static int tiles(Tile *list)
+/* Keep hit testing, compositing and poll exclusions on the same geometry.
+ * A minimized window has its own tile beyond the divider. */
+typedef struct {
+	Tile items[2 * MAX_WINDOWS + PINS + 4];
+	int n, divider, pitch, launch, rise;
+	Rect box, tip, lift;
+} Dock;
+
+static int tile_center(const Dock *d, int i)
 {
-	int n = 0, limit = (wm_screen->w - 20) / 42;
+	return d->box.x0 + 5 + d->pitch * i + d->pitch / 2 + (i >= d->divider ? 8 : 0);
+}
+
+static void dock_layout(Dock *d)
+{
+	Tile *list = d->items;
+	int n = 0;
 	list[n++] = (Tile){desktop_window(), -1, "Finder"};
 	list[n++] = (Tile){NULL, -1, "Window Overview"};
-	for (int j = 0; j < npins && n < limit; j++)
+	list[n++] = (Tile){NULL, -1, "Terminal"};
+	for (int j = 0; j < npins; j++)
 		list[n++] = (Tile){NULL, j, pinned[j].name};
 	Win *order[MAX_WINDOWS];
 	int count = wm_switch_order(order, MAX_WINDOWS, NULL);
-	for (int i = 0; i < count && n < limit; i++) {
+	for (int i = 0; i < count; i++) {
 		Win *w = order[i];
 		if (w->flags & DESK_WF_FINDER)
 			continue;
-		int j = 2;
-		for (; j < n; j++)
-			if (!list[j].win && !strcmp(list[j].name, w->title)) {
-				list[j].win = w;
-				break;
-			}
-		if (j == n)
+		if (w->flags & DESK_WF_TERMINAL) {
+			if (!list[2].win || w == wm_front())
+				list[2].win = w;
+			continue;
+		}
+		int j = 3;
+		while (j < n && (list[j].win || strcmp(list[j].name, w->title)))
+			j++;
+		if (j < n)
+			list[j].win = w;
+		else
 			list[n++] = (Tile){w, -1, w->title};
 	}
-	return n;
+	/* Animate the newest pending launch without making it selectable or
+	 * adding it to the application switcher before its first window. */
+	d->launch = -1;
+	Win *pending = starting();
+	if (pending) {
+		int i = 3;
+		while (i < n && (list[i].win || strcmp(list[i].name, pending->title)))
+			i++;
+		if (i == n)
+			list[n++] = (Tile){NULL, -1, pending->title};
+		d->launch = i;
+	}
+	d->divider = n;
+	for (int i = 0; i < count; i++)
+		if (order[i]->minimized)
+			list[n++] = (Tile){order[i], -1, order[i]->title};
+	list[n++] = (Tile){NULL, -1, "Trash"};
+	d->n = n;
+	d->pitch = (wm_screen->w - 18) / n;
+	if (d->pitch > 42) d->pitch = 42;
+	int width = d->pitch * n + 18;
+	d->box = rect_make((wm_screen->w - width) / 2, wm_screen->h - 47, width, 47);
+	d->tip = (Rect){0};
+	d->lift = (Rect){0};
+	d->rise = 0;
+	if (pending) {
+		/* Two parabolic hops, then a short pause. Only repaint this slot. */
+		static const uint8_t heights[] = {0, 13, 23, 30, 34, 35, 34, 30, 23, 13,
+						  0, 9, 15, 17, 15, 9, 0, 0, 0, 0};
+		d->rise = heights[animation % sizeof heights];
+		int size = d->pitch > 34 ? 32 : d->pitch - 2;
+		int top = d->box.y1 - 7 - size - d->rise;
+		if (top < d->box.y0)
+			d->lift = rect_make(tile_center(d, d->launch) - size / 2, top, size, d->box.y0 - top);
+	} else if (hover >= 0 && hover < n) {
+		int tw = gfx_text_width(list[hover].name, 1) + 12;
+		int x = tile_center(d, hover) - tw / 2;
+		if (x + tw > wm_screen->w) x = wm_screen->w - tw;
+		d->tip = rect_make(x < 0 ? 0 : x, d->box.y0 - 18, tw, 18);
+	}
 }
-static Rect dock_box(int n)
-{
-	return rect_make((wm_screen->w - n * 42) / 2 - 5, wm_screen->h - 47, n * 42 + 10, 47);
-}
+
 static int dock_hit(int x, int y)
 {
-	if (!show_dock())
+	if (y < wm_screen->h - 47 || !show_dock())
 		return -1;
-	Tile list[MAX_WINDOWS + PINS + 2];
-	int n = tiles(list);
-	Rect r = dock_box(n);
-	r.x0 += 5;
-	r.x1 -= 5;
-	return rect_contains(r, x, y) ? (x - r.x0) / 42 : -1;
+	Dock d;
+	dock_layout(&d);
+	x -= d.box.x0 + 5;
+	if (x >= d.divider * d.pitch) {
+		x -= 8;
+		if (x < d.divider * d.pitch) return -1;
+	}
+	return x >= 0 && x < d.n * d.pitch ? x / d.pitch : -1;
 }
+
+static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip);
+
 static void draw_dock(Rect clip)
 {
-	Surface *s = wm_screen;
-	Tile list[MAX_WINDOWS + PINS + 2];
-	int n = tiles(list);
-	Rect r = dock_box(n);
-	gfx_set_clip(s, clip);
+	Dock d;
+	dock_layout(&d);
+	Surface *screen = wm_screen;
+	Rect r = d.box;
+	gfx_set_clip(screen, clip);
 	int mono = gfx_screen_bits == 1;
-	gfx_fill(s, r, mono ? C_WHITE : C_GRAY2);
-	gfx_frame(s, r, C_BLACK);
-	gfx_frame(s, rect_inset(r, 1), C_WHITE);
-	for (int j = 0; j < n; j++) {
-		int x = r.x0 + 10 + j * 42, y = r.y0 + 5;
-		Tile *a = list + j;
-		if (hover == j) {
-			int tw = gfx_text_width(a->name, 1) + 12, tx = x + 16 - tw / 2;
-			if (tx + tw > s->w)
-				tx = s->w - tw;
-			if (tx < 0)
-				tx = 0;
-			Rect tip = rect_make(tx, y - 23, tw, 18);
-			gfx_fill(s, tip, C_WHITE);
-			gfx_frame(s, tip, C_BLACK);
-			gfx_text(s, tx + 6, y - 10, a->name, C_BLACK, 1);
-			y -= 3;
-		}
-		if (a->pin >= 0) {
+	uint8_t bg = mono ? C_WHITE : C_GRAY2;
+	gfx_fill(screen, r, bg);
+	gfx_frame(screen, r, C_BLACK);
+	gfx_frame(screen, rect_inset(r, 1), C_WHITE);
+	int split = r.x0 + 9 + d.divider * d.pitch;
+	gfx_vline(screen, split, r.y0 + 6, r.y1 - 6, mono ? C_BLACK : C_GRAY5);
+	gfx_vline(screen, split + 1, r.y0 + 6, r.y1 - 6, C_WHITE);
+	if (!rect_empty(d.tip)) {
+		gfx_fill(screen, d.tip, C_WHITE);
+		gfx_frame(screen, d.tip, C_BLACK);
+		gfx_text(screen, d.tip.x0 + 6, d.tip.y0 + 13, d.items[hover].name, C_BLACK, 1);
+	}
+	for (int j = 0; j < d.n; j++) {
+		int center = tile_center(&d, j);
+		int size = d.pitch - 2;
+		if (size > 32 && (j != hover || j == d.launch)) size = 32;
+		int left = center - size / 2, top = r.y1 - 7 - size;
+		if (j == d.launch) top -= d.rise;
+		if (rect_empty(rect_isect(clip, rect_make(left, r.y0 - d.rise, size, 47 + d.rise))))
+			continue;
+		Tile *a = d.items + j;
+		uint8_t pixels[32 * 32];
+		Surface icon_surface, *s = &icon_surface;
+		surface_init(s, pixels, 32, 32, 32);
+		memset(pixels, bg, sizeof pixels);
+		int x = 0, y = 0;
+		if (j == d.n - 1) {
+			gfx_fill(s, rect_make(6, 6, 20, 25), C_WHITE);
+			gfx_frame(s, rect_make(6, 6, 20, 25), C_BLACK);
+			for (int i = 10; i <= 22; i += 4)
+				gfx_vline(s, i, 11, 27, C_BLACK);
+			gfx_frame(s, rect_make(12, 1, 8, 5), C_BLACK);
+			gfx_fill(s, rect_make(3, 4, 26, 4), C_WHITE);
+			gfx_frame(s, rect_make(3, 4, 26, 4), C_BLACK);
+		} else if (j >= d.divider) {
+			gfx_fill(s, rect_make(0, 3, 32, 26), C_WHITE);
+			gfx_frame(s, rect_make(0, 3, 32, 26), C_BLACK);
+			gfx_hline(s, 1, 31, 7, C_BLACK);
+			thumbnail(s, a->win, rect_make(1, 8, 30, 20), s->clip);
+		} else if (j == 2) {
+			gfx_fill(s, rect_make(0, 3, 32, 26), C_BLACK);
+			gfx_frame(s, rect_make(1, 4, 30, 24), C_WHITE);
+			gfx_text(s, 5, 20, ">_", C_WHITE, 1);
+		} else if (a->pin >= 0) {
 			const struct desk_apple_item *icon = pinned + a->pin;
 			for (int k = 0; k < 256; k++)
 				if (icon->mask[k / 8] & (128 >> (k % 8)))
@@ -150,9 +235,19 @@ static void draw_dock(Rect clip)
 			gfx_text_n(s, x + 5, y + 22, a->name, strlen(a->name) > 2 ? 2 : strlen(a->name),
 				   C_BLACK, 1);
 		}
-		if (a->win)
-			gfx_fill(s, rect_make(x + 13, r.y1 - 7, 6, 4),
-				 a->win == wm_front() ? C_BLUE : C_BLACK);
+		Rect part = rect_isect(clip, rect_make(left, top, size, size));
+		for (int v = part.y0; v < part.y1; v++) {
+			uint8_t *dst = screen->pix + v * screen->stride;
+			const uint8_t *row = pixels + (v - top) * 32 / size * 32;
+			if (size == 32 && part.x1 > part.x0)
+				memcpy(dst + part.x0, row + part.x0 - left, part.x1 - part.x0);
+			else
+				for (int u = part.x0; u < part.x1; u++)
+					dst[u] = row[(u - left) * 32 / size];
+		}
+		if (a->win && j < d.divider)
+			for (int i = 0; i < 4; i++)
+				gfx_hline(screen, center - i, center + i + 1, r.y1 - 6 + i, C_BLACK);
 	}
 }
 static Rect space_box(int j)
@@ -212,36 +307,46 @@ static void draw_overview(Rect clip)
 		gfx_text(s, b.x0 + 6, b.y0 + 14, title, C_BLACK, 1);
 		Rect dest = rect_inset(b, 5);
 		dest.y0 += 15;
-		int width = dest.x1 - dest.x0, height = dest.y1 - dest.y0;
-		if (!w->buf || width <= 0 || height <= 0) {
-			gfx_set_clip(s, clip);
-			continue;
-		}
-		if (width * w->bh > height * w->bw) {
-			int fit = height * w->bw / w->bh;
-			dest.x0 += (width - fit) / 2;
-			dest.x1 = dest.x0 + (width = fit);
-		} else {
-			int fit = width * w->bh / w->bw;
-			dest.y0 += (height - fit) / 2;
-			dest.y1 = dest.y0 + (height = fit);
-		}
-		Rect part = rect_isect(dest, clip);
-		for (int y = part.y0; y < part.y1; y++) {
-			int v = (y - dest.y0) * w->bh / height;
-			const uint8_t *row = w->buf + v * w->stride;
-			for (int x = part.x0; x < part.x1; x++) {
-				int u = (x - dest.x0) * w->bw / width;
-				uint8_t pixel;
-				if (w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) {
-					uint32_t c = direct_pixel(w, row, u);
-					pixel = indexed_color(c);
-				} else
-					pixel = w->lut[row[u]];
-				s->pix[y * s->stride + x] = pixel;
-			}
-		}
+		thumbnail(s, w, dest, clip);
 		gfx_set_clip(s, clip);
 	}
 }
-static int workspace_overlay(int x, int y) { return overview || dock_hit(x, y) >= 0; }
+static int workspace_overlay(int x, int y)
+{
+	if (overview || dock_hit(x, y) >= 0) return 1;
+	if (y < wm_screen->h - 80 || !starting() || !show_dock()) return 0;
+	Dock d;
+	dock_layout(&d);
+	return rect_contains(d.lift, x, y);
+}
+
+static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip)
+{
+	int width = dest.x1 - dest.x0, height = dest.y1 - dest.y0;
+	if (!w->buf || width <= 0 || height <= 0)
+		return;
+	if (width * w->bh > height * w->bw) {
+		int fit = height * w->bw / w->bh;
+		dest.x0 += (width - fit) / 2;
+		dest.x1 = dest.x0 + (width = fit);
+	} else {
+		int fit = width * w->bh / w->bw;
+		dest.y0 += (height - fit) / 2;
+		dest.y1 = dest.y0 + (height = fit);
+	}
+	Rect part = rect_isect(dest, clip);
+	for (int y = part.y0; y < part.y1; y++) {
+		int v = (y - dest.y0) * w->bh / height;
+		const uint8_t *row = w->buf + v * w->stride;
+		for (int x = part.x0; x < part.x1; x++) {
+			int u = (x - dest.x0) * w->bw / width;
+			uint8_t pixel;
+			if (w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) {
+				uint32_t c = direct_pixel(w, row, u);
+				pixel = indexed_color(c);
+			} else
+				pixel = w->lut[row[u]];
+			s->pix[y * s->stride + x] = pixel;
+		}
+	}
+}

@@ -71,16 +71,19 @@ enum {
 #define DESK_WF_RESTORE 0x200
 #define DESK_WF_APP 0x08       /* app Mac, invisible until the first shape */
 
+#define DESK_DOCK_TRASH 0xffff
+#define DESK_DROP_TRASH (-1)
+
 /* event kinds */
 enum {
 	DESK_EV_MOUSE_DOWN = 1,	/* x, y in content coordinates; code = button (0 left) */
-	DESK_EV_MOUSE_UP, /* Finder: value = drop window ID or 0, x/y relative to target */
+	DESK_EV_MOUSE_UP, /* Finder: value = drop window ID, DESK_DROP_TRASH or 0, x/y relative to target */
 	DESK_EV_MOUSE_MOVE,	/* while a button is held in the content, or always for RAW windows */
 	DESK_EV_KEY,		/* code = evdev key code, value 1 down 0 up 2 repeat, ch = ASCII or 0 */
 	DESK_EV_ACTIVATE,	/* the window became the front window */
 	DESK_EV_DEACTIVATE,
 	DESK_EV_CLOSE, /* close window */
-	DESK_EV_DOCK, /* code is the Finder pin index */
+	DESK_EV_DOCK, /* code is the Finder pin index or DESK_DOCK_TRASH */
 	DESK_EV_MENU, /* code from finder.h */
 	DESK_EV_RESIZE, /* new content width and height in x and y */
 };

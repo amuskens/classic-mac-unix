@@ -29,7 +29,7 @@ typedef struct Win {
 	uint8_t *buf;			/* content pixels (shared memfd for clients) */
 	int stride, bw, bh;
 	size_t buf_size;
-	int space, shaded, zoomed;
+	int space, shaded, zoomed, minimized;
 	Rect normal;
 	int phase;                    /* WM_VISIBLE, WM_STARTING, WM_CLOSING or WM_HIDDEN */
 	int nrects;
