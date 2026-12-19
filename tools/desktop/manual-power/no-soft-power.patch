@@ -1,0 +1,12 @@
+--- a/arch/m68k/mac/misc.c
++++ b/arch/m68k/mac/misc.c
+@@ -434,7 +434,8 @@
+ 	if (oss_present) {
+ 		oss_shutdown();
+ 	} else if (macintosh_config->adb_type == MAC_ADB_II) {
+-		via_shutdown();
++		/* Simulate a manual power switch on q800. */
++		(void)via_shutdown;
+ #ifdef CONFIG_ADB_CUDA
+ 	} else if (macintosh_config->adb_type == MAC_ADB_EGRET ||
+ 	           macintosh_config->adb_type == MAC_ADB_CUDA) {

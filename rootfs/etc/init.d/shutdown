@@ -4,6 +4,9 @@
 # /var/log/macbox.log open for writing, which made the read-only remount of
 # a root on disk fail (EBUSY), so the ext2 root was never left clean.
 # Stop macbox first, then the desktop, sync, then remount / read-only.
+# Keep the graphical VT through the final sync and hardware power-off.
+# /run is tmpfs. The marker also covers shutdown from a serial shell.
+if [ -d /run/desk ]; then touch /run/desk/shutdown; fi
 # The supervisor first, or it would start a new Mac (docs/crash-handling.md):
 # on SIGTERM it stops macbox and does not restart it.
 sup=$(cat /run/macbox/supervisor.pid 2>/dev/null) && kill -TERM "$sup" 2>/dev/null && usleep 200000
@@ -21,7 +24,7 @@ pids=$(macbox-pid) && {
     kill -KILL $pids 2>/dev/null && usleep 200000
 }
 # The native desktop (docs/desktop.md): its programs, then the server
-# (which puts the console back into text mode on SIGTERM)
+# (which paints the shutdown screen on SIGTERM)
 for p in deskbench deskclock deskterm desktext desk; do
     pids=$(pidof $p) || continue
     echo "shutdown: stopping $p"

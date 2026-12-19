@@ -558,9 +558,15 @@ merged, docs/accounts.md) does this much:
 * The log is `/run/desk/desk.log` (tmpfs). `/etc/init.d/shutdown` stops the
   clients and `desk` after macbox and before it remounts `/` read-only, so a
   disk root stays clean also after Shut Down from the desktop's menu.
+  During shutdown, a marker in /run/desk keeps the display in graphics
+  mode. Wait while the Copland emblem is on screen. If the machine stays
+  on after the hardware power-off attempt, the kernel draws “It is now
+  safe to turn off your computer.” Only then use the physical switch.
+  Serial shutdown diagnostics remain available. The two QEMU cases are
+  covered by `tools/desktop/shutdown-test.py`.
 * If `desk` crashes it puts the console back into text mode (handler for
   SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT), and S49desktop runs `desk -R`
-  after it exits in any case.
+  after it exits unless system shutdown is underway.
 
 Still to do: a privileged session starter (the future login window) that
 opens the devices and starts `desk` itself as the user, handing it the
