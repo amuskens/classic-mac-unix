@@ -228,10 +228,15 @@ static void publish_shape()
 {
 	extern bool CrashBoxBounds(int &, int &, int &, int &);
 	int left, top, right, bottom;
+	extern bool MacErrorBounds(int &, int &, int &, int &);
 	bool stalled = CrashBoxBounds(left, top, right, bottom);
+	bool system_error = !stalled && target[0] && HasMacStarted() &&
+		MacErrorBounds(left, top, right, bottom) &&
+		right <= (int)desk_w && bottom <= (int)desk_h;
+	stalled |= system_error;
 	// Once the WM activates this app it no longer accepts preview
 	// messages. Keep publishing normal regions after Escape.
-	if (stalled && target[0] && HasMacStarted() && target_front())
+	if (system_error || (stalled && target[0] && HasMacStarted() && target_front()))
 		__atomic_store_n(&app_ready, 1, __ATOMIC_RELEASE);
 	bool preview = !__atomic_load_n(&app_ready, __ATOMIC_ACQUIRE);
 	if (preview && stalled) return;
@@ -572,8 +577,10 @@ bool DeskVideoInit(bool classic)
 	nw.flags = (integrated ? DESK_WF_APP : 0) | DESK_WF_POLL | DESK_WF_RAW | (desk_close_shutdown ? 0 : DESK_WF_NOCLOSE);
 	if (desk_depth == 32) nw.flags |= DESK_WF_RGB32;
 	if (desk_depth == 16) nw.flags |= DESK_WF_RGB16;
-	if (integrated && snapshot_preparing_app()) {
-		nw.flags |= DESK_WF_PREPARE;
+	// Finder profiles restore into framed windows. During hidden preparation
+	// use the compositor's preload path with the same framebuffer dimensions.
+	if (snapshot_preparing_app() && (integrated || getenv("MACBOX_PRELOAD"))) {
+		nw.flags |= DESK_WF_APP | DESK_WF_PREPARE;
 		if (getenv("MACBOX_PRELOAD")) nw.flags |= DESK_WF_PRELOAD;
 	}
 	if (fixed) nw.flags |= DESK_WF_RESTORE;

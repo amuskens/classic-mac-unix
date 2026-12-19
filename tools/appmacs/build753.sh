@@ -43,6 +43,9 @@ H hmkdir ':Apple Extras'
 H hcopy -m "$tmp/hfs/text.bin" ':Apple Extras:SimpleText'
 H humount
 cp "$tmp/network.dsk" "$tmp/finder.dsk"
+H hmount "$tmp/finder.dsk"
+H hmkdir ":MacBox Applications"
+H humount
 for role in console finder; do
     # Finder must handle the Toolbox agent's open-document Apple events.
     H hmount "$tmp/$role.dsk"

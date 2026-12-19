@@ -46,6 +46,8 @@
 #   APPSET    full (default), minimal, network or printing, matching APPBASE
 #             With clean disks, APPSET alone selects a matching base.
 #             Use finder for the network profile with Finder integration.
+#   OTBASE    optional second, Open Transport-enabled Finder disk alongside
+#             APPBASE. Adds an independent OpenTransport snapshot profile.
 #   CMDLINE   kernel command line (default below)
 #   RECORDED_CMDLINE  what /etc/boot-cmdline says the line should be (default
 #             CMDLINE). Tests only: a different value makes a disk whose
@@ -104,6 +106,11 @@ if [ -n "${APPBASE:-}" ]; then
     root_mb=${ROOT_MB:-384}
     [ -n "${CMDLINE:-}" ] || cmdline="$cmdline desktop"
 fi
+if [ -n "${OTBASE:-}" ]; then
+    [ -n "${APPBASE:-}" ] || { echo "make-hda: OTBASE requires APPBASE or APPSET=finder" >&2; exit 1; }
+    [ -f "$OTBASE" ] && [ -s "$OTBASE" ] || { echo "make-hda: invalid OTBASE" >&2; exit 1; }
+    root_mb=${ROOT_MB:-$((root_mb + ($(wc -c < "$OTBASE") + 1048575) / 1048576 + 32))}
+fi
 screen=${SCREEN:-640x480}
 e2fsck=${E2FSCK:-out/e2fsck/e2fsck}
 penguin=scripts/snow/penguin/Penguin-19.hqx
@@ -127,6 +134,9 @@ cp "$e2fsck" "$work/e2fsck"
 if [ -n "${APPBASE:-}" ]; then
     cp -c "$APPBASE" "$work/appbase.dsk" 2>/dev/null || cp "$APPBASE" "$work/appbase.dsk"
 fi
+if [ -n "${OTBASE:-}" ]; then
+    cp -c "$OTBASE" "$work/otbase.dsk" 2>/dev/null || cp "$OTBASE" "$work/otbase.dsk"
+fi
 docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
     -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
@@ -136,6 +146,15 @@ docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e APPSET="${APPSET:-full}" 
     install -D -m 0444 /w/appbase.dsk var/lib/macbox/appbase.dsk
     echo "#@set $APPSET" >> etc/macbox/apps/SimpleText
     if [ "$APPSET" = minimal ]; then sed -i "s/^ramsize .*/ramsize 2/" etc/macbox/apps/SimpleText; fi
+  fi
+  if [ -f /w/otbase.dsk ]; then
+    install -D -m 0444 /w/otbase.dsk var/lib/macbox/otbase.dsk
+    {
+      echo "#@finder"
+      echo "disk /var/lib/macbox/otbase.dsk"
+      echo "screen win/640/480"
+      sed "s/^ramsize .*/ramsize 12/" etc/macbox/local
+    } > etc/macbox/apps/OpenTransport
   fi
   # macbox Mac disk = its own System 7.5.3 partition, never the boot volume
   sed -i "s|^disk .*|disk /dev/sda6|" etc/macbox/prefs

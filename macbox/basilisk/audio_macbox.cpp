@@ -91,12 +91,16 @@ void SoundSignIn(M68kRegisters *saved)
 	Execute68kTrap(0xa01f, &r);
 	if (!ok) return;
 	registered = true;
-	// System 7 still prefers its built-in hardware driver for a nil
+	// System 7 still prefers its built-in hardware driver for a nil or empty
 	// device name. Redirect just that SPBOpenDevice argument, leaving
 	// named devices and all other SoundDispatch calls unchanged.
 	a.d[0] = 0xa800;
 	Execute68kTrap(0xa746, &a);
 	uint32 original = a.a[0];
+	// SetToolTrapAddress would limit the redirect to the signing-in process.
+	// Only patch the classic Toolbox table if it matches GetToolTrapAddress.
+	const uint32 sound_dispatch = 0x0e00;
+	if (!original || ReadMacInt32(sound_dispatch) != original) return;
 	a.d[0] = 8;
 	Execute68kTrap(0xa71e, &a);
 	uint32 tramp = a.a[0];
@@ -105,8 +109,7 @@ void SoundSignIn(M68kRegisters *saved)
 	WriteMacInt16(tramp + 2, 0x4ef9); // jmp original
 	WriteMacInt32(tramp + 4, original);
 	FlushCodeCache(Mac2HostAddr(tramp), 8);
-	a.d[0] = 0xa800;
-	Execute68kTrap(0xa647, &a);
+	WriteMacInt32(sound_dispatch, tramp);
 	fprintf(stderr, "macbox: Sound Input Manager registered .LinuxAudio\n");
 }
 
@@ -243,6 +246,21 @@ int16 SoundInStatus(uint32 pb, uint32)
 	uint32 dst = ReadMacInt32(pb + csParam + 4);
 	uint32 val = 0, len = 2;
 	switch (sel) {
+	case siChannelAvailable: case siSampleSizeAvailable: case siSampleRateAvailable: {
+		if (!in_ram(dst, 6)) return -50;
+		M68kRegisters r = {};
+		unsigned width = sel == siSampleRateAvailable ? 4 : 2;
+		r.d[0] = width;
+		Execute68kTrap(0xa122, &r); // NewHandle for the caller's SoundInfoList
+		uint32 h = r.a[0];
+		if (!in_ram(h, 4) || !in_ram(ReadMacInt32(h), width)) return memFullErr;
+		if (width == 4) WriteMacInt32(ReadMacInt32(h), rate);
+		else WriteMacInt16(ReadMacInt32(h), sel == siChannelAvailable ? 1 : 8);
+		WriteMacInt16(dst + sil_count, 1);
+		WriteMacInt32(dst + sil_infoHandle, h);
+		len = 0;
+		break;
+	}
 	case siDeviceName:
 		if (!in_ram(dst, 8)) return -50;
 		Host2Mac_memcpy(dst, "\007Copland", 8);
@@ -250,19 +268,25 @@ int16 SoundInStatus(uint32 pb, uint32)
 		break;
 	case siNumberChannels: case FOURCC('a','s','y','n'): case FOURCC('d','c','o','n'): val = 1; break;
 	case siSampleSize: val = 8; break;
+	case FOURCC('c','m','f','a'): val = 1; break; // no compression
+	case FOURCC('d','b','i','n'): val = DESK_FRAMES; len = 4; break; // mono 8-bit bytes
 	case siSampleRate: val = rate; len = 4; break;
 	case FOURCC('c','o','m','p'): val = FOURCC('N','O','N','E'); len = 4; break;
 	case FOURCC('l','m','e','t'): case FOURCC('t','w','o','s'): case FOURCC('c','o','n','t'): break;
 	default: return -231;
 	}
-	WriteMacInt32(pb + csParam, len);
-	if (len == 2) WriteMacInt16(pb + csParam + 4, val);
-	if (len == 4) WriteMacInt32(pb + csParam + 4, val);
+	if (len && !in_ram(dst, len)) return -50;
+	// Results are written to the supplied buffer. No inline bytes to copy.
+	WriteMacInt32(pb + csParam, 0);
+	if (len == 2) WriteMacInt16(dst, val);
+	if (len == 4) WriteMacInt32(dst, val);
 	return noErr;
 }
 
 void SoundDefault(uint32 sp)
 {
-	if (registered && unit >= 0 && in_ram(sp, 16) && !ReadMacInt32(sp + 10))
+	if (!registered || unit < 0 || !in_ram(sp, 16)) return;
+	uint32 name = ReadMacInt32(sp + 10);
+	if (!name || (in_ram(name, 1) && !ReadMacInt8(name)))
 		WriteMacInt32(sp + 10, driver + 18);
 }

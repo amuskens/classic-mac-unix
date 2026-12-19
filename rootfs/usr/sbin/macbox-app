@@ -101,7 +101,7 @@ case "$cmd" in
     for f in "$apps"/*; do
         [ -f "$f" ] && [ ! -L "$f" ] || continue
         a=${f##*/}
-        okname "$a" && echo "$a: $(awk '$1 == "startupapp" { print $2; exit }' "$f")"
+        okname "$a" && echo "$a: $(awk '$1 == "#@finder" { print "Finder"; exit } $1 == "startupapp" { print $2; exit }' "$f")"
     done
     [ "$(id -u)" = 0 ] && [ -n "${DOAS_USER:-}" ] || exit 0
     uid=$(id -u "$DOAS_USER" 2>/dev/null) || exit 0
@@ -172,6 +172,13 @@ conf=$apps/$app
 case $(stat -c %A "$conf") in ?????w????|????????w?) die "$conf can be written by others than root";; esac
 [ -x /usr/bin/macbox ] && [ -f /etc/macbox/ROM ] || die "macbox or its ROM is not installed"
 startapp=$(awk '$1 == "startupapp" { print $2; exit }' "$conf")
+when=app:2
+if grep -qx '#@finder' "$conf"; then
+    [ -z "$startapp" ] || die "Finder profile cannot set startupapp"
+    [ -z "$opendoc" ] || die "Open documents inside the Finder profile"
+    startapp=Finder
+    when=finder:2
+fi
 [ -n "$startapp" ] || die "$conf has no 'startupapp NAME' line"
 # macbox-app names the Mac, its folders and its snapshot per launch
 grep -q '^[[:space:]]*\(instance\|statedir\|fbdevicefile\)[[:space:]]' "$conf" &&
@@ -347,7 +354,7 @@ take_snapshot() {
     unset MACBOX_OPEN_DOC	# (never into a snapshot: only the clone opens it)
     echo "macbox-app: $id: cold boot, snapshot to $snap"
     macbox_run $common --instance "$id" --snapshot-dir "$sd" --snapshot-save "$app.msnap" \
-        --snapshot-when app:2 --snapshot-exit
+        --snapshot-when "$when" --snapshot-exit
     st=$?
     rm -f "$taking"
     cleanup

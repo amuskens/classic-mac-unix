@@ -1146,6 +1146,91 @@ static void Catalog(short vol, long parent, long system, unsigned char *path, in
 	}
 }
 
+/* Copy only a known application or its named document. The destination
+   lives in the private Finder disk's overlay. Never replace user edits. */
+static OSErr CopyFork(FSSpec *src, FSSpec *dst, Boolean resource, long size)
+{
+	if (!size) return noErr;
+	if (size < 0 || size > 4L * 1024 * 1024) return paramErr;
+	short in, out;
+	OSErr err = resource ? FSpOpenRF(src, fsRdPerm, &in) : FSpOpenDF(src, fsRdPerm, &in);
+	if (err) return err;
+	err = resource ? FSpOpenRF(dst, fsWrPerm, &out) : FSpOpenDF(dst, fsWrPerm, &out);
+	if (!err) {
+		Ptr buf = NewPtr(8192);
+		if (!buf) err = memFullErr;
+		while (!err && size) {
+			long want = size > 8192 ? 8192 : size, n = want;
+			err = FSRead(in, &n, buf);
+			if (!err && n == want) err = FSWrite(out, &n, buf);
+			if (!err && n != want) err = ioErr;
+			size -= want;
+		}
+		if (buf) DisposePtr(buf);
+		if (FSClose(out) && !err) err = ioErr;
+	}
+	FSClose(in);
+	return err;
+}
+
+static OSErr StageFile(FSSpec *src, FSSpec *dst, short vol, long parent, Boolean app)
+{
+	CInfoPBRec pb = {0};
+	pb.hFileInfo.ioNamePtr = src->name;
+	pb.hFileInfo.ioVRefNum = src->vRefNum;
+	pb.hFileInfo.ioDirID = src->parID;
+	OSErr err = PBGetCatInfoSync(&pb);
+	if (err) return err;
+	FInfo info = pb.hFileInfo.ioFlFndrInfo;
+	if ((pb.hFileInfo.ioFlAttrib & 16) || (info.fdFlags & 0x8000) ||
+	    (info.fdType == 'APPL') != app) return paramErr;
+	err = FSMakeFSSpec(vol, parent, src->name, dst);
+	if (!err) {
+		FInfo existing;
+		if (FSpGetFInfo(dst, &existing) || existing.fdType != info.fdType ||
+		    existing.fdCreator != info.fdCreator || (existing.fdFlags & 0x8000)) return dupFNErr;
+		return noErr;
+	}
+	if (err != fnfErr) return err;
+	err = FSpCreate(dst, info.fdCreator, info.fdType, 0);
+	if (err) return err;
+	err = CopyFork(src, dst, false, pb.hFileInfo.ioFlLgLen);
+	if (!err) err = CopyFork(src, dst, true, pb.hFileInfo.ioFlRLgLen);
+	if (err) FSpDelete(dst);
+	return err;
+}
+
+static OSErr StageLocal(FSSpec *spec, Boolean jot)
+{
+	if (spec->vRefNum != ExtFSVolume()) return noErr;
+	short vol;
+	long system;
+	OSErr err = FindFolder(-32768, kSystemFolderType, false, &vol, &system);
+	if (err) return err;
+	CInfoPBRec folder = {0};
+	Str31 name = "\pMacBox Applications";
+	folder.hFileInfo.ioNamePtr = name;
+	folder.hFileInfo.ioVRefNum = vol;
+	folder.hFileInfo.ioDirID = 2;
+	err = PBGetCatInfoSync(&folder);
+	if (err == fnfErr) return noErr; /* Shared console or older disk */
+	if (err || !(folder.hFileInfo.ioFlAttrib & 16)) return paramErr;
+	long parent = folder.dirInfo.ioDrDirID;
+	FSSpec local;
+	if (jot) {
+		FSSpec pad;
+		err = FSMakeFSSpec(spec->vRefNum, spec->parID, (StringPtr)"\pDefault Pad", &pad);
+		if (!err) err = StageFile(&pad, &local, vol, parent, false);
+		if (err && err != fnfErr) return err;
+	}
+	err = StageFile(spec, &local, vol, parent, true);
+	if (!err) {
+		*spec = local;
+		Log("Using private HFS application copy");
+	}
+	return err;
+}
+
 /* Match only surveyed builds (creator and resource fork length). Leave
    unknown applications and inconclusive probes to the application's UI. */
 static Boolean LaunchBlocked(FSSpec *spec)
@@ -1162,8 +1247,12 @@ static Boolean LaunchBlocked(FSSpec *spec)
 	long size = pb.hFileInfo.ioFlRLgLen;
 	long version, attr;
 	const char *message;
-	Boolean coaster = creator == 'rC#1' && size == 327390;
-	if (coaster || (creator == 'Ch%T' && size == 606272)) {
+	Boolean jot = creator == 0x556d8163UL && size == 60223;
+	if (jot || (creator == 'pGGG' && size == 227287)) {
+		if (!StageLocal(spec, jot)) return false;
+		message = "Could not prepare the private HFS copy. Check disk space and file names.";
+	} else if ((creator == 'rC#1' && size == 327390) || (creator == 'Ch%T' && size == 606272)) {
+		Boolean coaster = creator == 'rC#1' && size == 327390;
 		if (Gestalt('sysv', &version) || version >= 0x0800) return false;
 		OSErr err = Gestalt('appr', &attr);
 		if (!err && (attr & 1)) {
@@ -1175,6 +1264,12 @@ static Boolean LaunchBlocked(FSSpec *spec)
 		if (err && err != undefinedSelector) return false;
 		message = coaster ? "Coaster requires Appearance Manager 1.0.1 or Mac OS 8."
 		                  : "CronoTask requires Appearance Manager or Mac OS 8.";
+	} else if (creator == 'NTSL' && size == 443109) {
+		/* NetScrawl 1.0 Read Me. otvr is a NumVersion starting with OT 1.1. */
+		OSErr err = Gestalt('otvr', &version);
+		if (err ? err != undefinedSelector : (unsigned long)version >= 0x01118000UL)
+			return false;
+		message = "NetScrawl requires Open Transport 1.1.1 or later with TCP/IP.";
 	} else if ((creator == 'dPnt' && size == 802971) ||
 	           (creator == 'ScrM' && size == 67060) ||
 	           (creator == 'SCPL' && size == 599976)) {
