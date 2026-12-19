@@ -852,6 +852,13 @@ color, the Displays panel and separate snapshot caches. Run
 `python3 tools/desktop/finder-hfs-test.py` for the indexed HFS workflow.
 Both tests require the local System 7 image with Photoshop 3.
 
+## Network volumes
+
+Use Go > Connect to Server (Command-K) to open an SMB or AppleShare
+volume. Go > Network (Command-Shift-K) lists connected volumes and
+lets you disconnect. See [Network volumes](network-shares.md) for
+addresses, login options, EtherTalk setup and limitations.
+
 ## Dock, Spaces and Window Overview
 
 The Dock stays visible across applications and Spaces. Click Finder to

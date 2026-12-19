@@ -11,7 +11,7 @@ import os, re, socket, subprocess, threading, time
 
 class Desk:
     def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
-                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None, audio_socket=None):
+                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None, audio_socket=None, ethernet=None):
         self.out = os.path.abspath(out)
         os.makedirs(self.out, exist_ok=True)
         self.sw, self.sh_ = (int(v) for v in geometry.split("x")[:2])
@@ -53,7 +53,7 @@ class Desk:
         consoles = "console=tty0 console=ttyS0 "
         if "desktop" in append.split() and "nosplash" not in append.split():
             consoles = "console=ttyS0 logo.nologo vt.global_cursor_default=0 "
-        network = "user,model=dp83932"
+        network = ethernet or "user,model=dp83932"
         if audio_socket:
             append += " copland-audio"
             network += ",guestfwd=tcp:10.0.2.100:19071-unix:" + os.path.abspath(audio_socket).replace(",", ",,")

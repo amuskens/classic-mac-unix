@@ -194,12 +194,14 @@ static Menu alternate[] = {
 	 {"Downloads", F_DOWNLOADS, 1},
 	 {"Mac Share", F_SHARE, 1},
 	 {"Classic Mac HD", F_CLASSIC, 1},
+	 {"Network", F_NETWORK, 1},
+	 {"Connect to Server...", F_CONNECT, 1},
 	 {"-", 0, 0},
 	 {"Go to Folder...", F_GO, 1},
 	 {"Quick Search...", F_SEARCH, 1},
 	 {"Open in Terminal", F_TERM, 1},
      },
-     13},
+     15},
     {"Special",
      {
 	 {"Clean Up", F_CLEAN, 1},
@@ -469,6 +471,7 @@ static const char *shortcut(int cmd)
 	static const char *keys[] = {
 	    [F_HD - F_NEW] = "Shift+C",	     [F_HOME - F_NEW] = "Shift+H", [F_APPS - F_NEW] = "Shift+A",
 	    [F_DESKTOP - F_NEW] = "Shift+D", [F_DOCS - F_NEW] = "Shift+O", [F_DOWNLOADS - F_NEW] = "Opt+L",
+	    [F_NETWORK - F_NEW] = "Shift+K", [F_CONNECT - F_NEW] = "K",
 	    [F_GO - F_NEW] = "Shift+G",	     [F_SEARCH - F_NEW] = "Space", [F_PATH - F_NEW] = "Opt+C",
 	    [F_TERM - F_NEW] = "Shift+T",    [F_OPTIONS - F_NEW] = "J",	   [F_ICONS - F_NEW] = "1",
 	    [F_NAME - F_NEW] = "2",	     [F_BAR - F_NEW] = "Opt+P",	   [F_UNIX - F_NEW] = "Shift+.",

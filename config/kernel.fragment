@@ -129,6 +129,13 @@ CONFIG_MAC8390=y
 CONFIG_TUN=y
 CONFIG_ATALK=y
 
+# Native Finder shares. Keep obsolete SMB1 disabled.
+CONFIG_NETWORK_FILESYSTEMS=y
+CONFIG_CIFS=y
+CONFIG_CIFS_ALLOW_INSECURE_LEGACY=n
+CONFIG_NLS_UTF8=y
+CONFIG_FUSE_FS=y
+
 # --- macbox: A-line/SR fast path (patches/kernel/, docs/kernel-personality.md) ---
 CONFIG_M68K_MACOS_PERSONALITY=y
 

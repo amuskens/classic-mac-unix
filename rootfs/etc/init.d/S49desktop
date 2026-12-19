@@ -43,6 +43,7 @@ if [ -L /run/desk ] || [ "$(stat -c %u /run/desk)" != 0 ]; then
     exit 0
 fi
 chmod 0755 /run/desk
+mkdir -p -m 0755 /run/desk/Network
 (
     cd /
     # Keep the autostart console Mac available for Toolbox requests.

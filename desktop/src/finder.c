@@ -1105,8 +1105,14 @@ static void command_event(struct desk_event e)
 	draw_command();
 }
 
+#include "finder_network.h"
+
 static void action(View *v, int cmd)
 {
+	if (cmd == F_CONNECT || cmd == F_NETWORK) {
+		network_show(cmd);
+		return;
+	}
 	Item *i = selected(v);
 	char p[FIND_PATH];
 	if (cmd == F_SEARCH || cmd == F_GO) {
@@ -1205,6 +1211,7 @@ static void action(View *v, int cmd)
 		}
 		strcpy(p, v->path);
 		*strrchr(p, '/') = 0;
+		if (!strcmp(p, NETWORK_DIR)) { network_show(F_NETWORK); break; }
 		if (open_folder(*p ? p : "/", 0))
 			failure(v);
 		break;
@@ -1296,6 +1303,7 @@ static void key(View *v, struct desk_event e)
 	if (e.mods & DESK_MOD_META) {
 		if (e.value == 1 && e.mods & DESK_MOD_SHIFT) {
 			int cmd = e.code == KEY_DOT ? F_UNIX
+				  : e.code == KEY_K ? F_NETWORK
 				  : e.code == KEY_G ? F_GO
 				  : e.code == KEY_H ? F_HOME
 				  : e.code == KEY_A ? F_APPS
@@ -1325,7 +1333,7 @@ static void key(View *v, struct desk_event e)
 			return;
 		}
 		static const int cmds[KEY_MAX + 1] = {
-		    [KEY_1] = F_ICONS,	 [KEY_2] = F_NAME, [KEY_J] = F_OPTIONS,	      [KEY_N] = F_NEW,
+		    [KEY_K] = F_CONNECT, [KEY_1] = F_ICONS,	 [KEY_2] = F_NAME, [KEY_J] = F_OPTIONS,	      [KEY_N] = F_NEW,
 		    [KEY_O] = F_OPEN,	 [KEY_I] = F_INFO, [KEY_D] = F_DUP,	      [KEY_M] = F_ALIAS,
 		    [KEY_Y] = F_PUTBACK, [KEY_F] = F_FIND, [KEY_BACKSPACE] = F_TRASH, [KEY_C] = F_COPY,
 		    [KEY_V] = F_PASTE,	 [KEY_A] = F_ALL,  [KEY_UP] = F_PARENT,	      [KEY_DOWN] = F_OPEN,
@@ -1414,8 +1422,12 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 			action(v, F_TRASH);
 		else if (below(path, trash))
 			message(v, "Drop items on the Trash icon.");
-		else
-			apply(v, ((e.mods & DESK_MOD_ALT) || snapshot) ? F_PASTE : F_OPEN, path);
+		else {
+			struct stat dest;
+			int across = (below(path, NETWORK_DIR) || below(v->path, NETWORK_DIR)) &&
+			             selected(v) && !stat(path, &dest) && selected(v)->st.st_dev != dest.st_dev;
+			apply(v, ((e.mods & DESK_MOD_ALT) || snapshot || across) ? F_PASTE : F_OPEN, path);
+		}
 		return;
 	}
 	if (v->dialog) {
@@ -1583,10 +1595,12 @@ int desk_finder_main(void)
 	menu_items(APPS, DESK_DOCK_ITEM);
 	struct desk_event e;
 	for (;;) {
-		int rc = desk_next_event(&conn, &e, 1500);
+		int rc = desk_next_event(&conn, &e, network.fd >= 0 ? 100 : 1500);
+		if (network.fd >= 0) network_poll();
 		if (rc < 0)
 			break;
 		if (!rc) {
+			if (network.fd >= 0) continue;
 			if (!stat(APPS, &st) && (st.st_mtim.tv_sec != pins_time.tv_sec ||
 						 st.st_mtim.tv_nsec != pins_time.tv_nsec))
 				menu_items(APPS, DESK_DOCK_ITEM);
@@ -1600,6 +1614,10 @@ int desk_finder_main(void)
 						draw(v);
 					}
 				}
+			continue;
+		}
+		if (network.view.win && e.h.win == network.view.win->id) {
+			network_event(e);
 			continue;
 		}
 		if (patterns_event(&e)) {

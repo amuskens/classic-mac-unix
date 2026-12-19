@@ -10,7 +10,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = -m68030 -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = -m68030 -static
-SRCS     = main.c boxsettings.c terminal.c patterns.c finder.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
+SRCS     = main.c netmount.c afp.c boxsettings.c terminal.c patterns.c finder.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
 CLIENTS  = deskterm deskfinder deskclock desktext deskbench
