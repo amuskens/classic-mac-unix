@@ -989,11 +989,12 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   .iso, .toast, .img and .dsk, open the medium and run its installer there.
   Images must be compatible with the Mac's disk or CD driver. File-backed
   images have an 800 MiB cap and require free space for a temporary copy.
-* Install onto the default System 7 disk. Leave it open until the
-  new .macapp entry appears in Mac > Applications. The Toolbox agent
-  compares visible APPL files outside the System Folder every five seconds.
-  Existing names are preserved. Close the installer Mac cleanly and wait
-  for shutdown before launching the shortcut in integrated mode.
+* Use the default System 7 destination. Every two seconds Copland checks
+  for new APPL files outside the System Folder and adds launchers to
+  Go > Applications. Existing entries are preserved. Quit the installer
+  normally. After shutdown Finder selects the first new application.
+  The launcher is a small .macapp file. Its application and support files
+  stay together on the private disk.
 * Each source path identifies a private writable System disk overlay.
   Shortcuts refer to that installation. Moving a source changes its identity.
   Deleting a shortcut leaves the installation on disk. The shared Unix

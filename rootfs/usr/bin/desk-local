@@ -52,7 +52,12 @@ fi
 if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
     # Compare with the pre-install inventory. Keep polling if the
     # installer installs several applications or takes time to finish.
-    while sleep 5 && mactool catalog > "$temp/after"; do
+    installed=
+    while sleep 2; do
+        if ! mactool catalog > "$temp/after"; then
+            mactool ping >/dev/null 2>&1 || break
+            continue
+        fi
         grep -Fvx -f "$temp/before" "$temp/after" > "$temp/new" || [ "$?" = 1 ]
         while IFS= read -r path; do
             case "$path" in *:*) ;; *) continue;; esac
@@ -61,11 +66,27 @@ if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
             # Atomic publication without replacing a user's existing file.
             file=$(mktemp "$apps/.entry.XXXXXX")
             printf '%s\n%s\n' "$key" "$path" > "$file"
-            ln -T "$file" "$apps/$name.macapp" 2>/dev/null || true
+            # A different installation may already own the short name.
+            # Reuse an identical entry and never replace someone else's.
+            for entry in "$name.macapp" "$name ($key).macapp"; do
+                if ln -T "$file" "$apps/$entry" 2>/dev/null ||
+                   { [ ! -L "$apps/$entry" ] && [ -f "$apps/$entry" ] && cmp -s "$file" "$apps/$entry"; }; then
+                    [ -n "$installed" ] || installed=$entry
+                    break
+                fi
+                [ -e "$apps/$entry" ] || [ -L "$apps/$entry" ] || break
+            done
             rm -f "$file"
         done < "$temp/new"
         cp "$temp/after" "$temp/before"
     done
+    # Reveal after shutdown, when the installation disk lock is released.
+    if [ -n "$installed" ]; then
+        if [ -n "${pid:-}" ]; then wait "$pid" || :; pid=; fi
+        marker=$(mktemp "$HOME/.macbox/.installed.XXXXXX")
+        printf '%s\n' "$installed" > "$marker"
+        mv -Tf "$marker" "$HOME/.macbox/installed"
+    fi
 fi
 # A staged executable can still be reading its resource fork after launch.
 if [ "${DESK_STAGED:-}" = 1 ]; then

@@ -50,7 +50,9 @@ try:
     assert d.wait_log("/var/log/macbox-box*.log", "Mac shut down", 45, 1)
     time.sleep(3)
     d.sh("mv /run/desk/installer-501 /run/desk/removed-cache")
-    d.sh("su mac -c 'desk-import shortcut /home/mac/Mac/Applications/Netscape*.macapp' >/tmp/openlog 2>&1 & true")
+    assert d.wait_log("/run/desk/desk.log", "client Finder.*window .*Applications", 18, 1)
+    d.screen("applications")
+    d.click(152, 190, double=True)  # Newly revealed Navigator launcher
     assert d.wait_log("/run/desk/desk.log", "app Netscape Navigator.*: [1-9].*surfaces", 70, 1)
     d.screen("navigator")
 finally:
