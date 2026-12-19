@@ -480,6 +480,25 @@ bool overlay_write_layer(int index, int fd, uint64 snap_id, uint32 *blocks)
 	return d->write_layer(fd, snap_id);
 }
 
+// Make the new installation delta independent of its temporary Finder
+// layer. The base and layer have already been verified. Publish the bits
+// only after copying all changed sectors, before the first guest instruction.
+bool overlay_seed_install(void)
+{
+	if (regs.size() != 1) return false;
+	disk_overlay *d = regs[0].opened;
+	if (!d || d->layer_fd < 0 || d->delta_fd < 0 || d->delta_blocks || d->ro) return false;
+	for (uint32 b = 0; b < d->nblocks; ++b)
+		if (d->lbit(b) && !d->copy_up(b)) return false;
+	if (fdatasync(d->delta_fd) < 0 ||
+	    !pwrite_full(d->delta_fd, d->layer_bitmap, d->bitmap_len, 4096) ||
+	    fdatasync(d->delta_fd) < 0) return false;
+	memcpy(d->bitmap, d->layer_bitmap, d->bitmap_len);
+	d->delta_blocks = d->layer_blocks;
+	printf("macbox: seeded installer disk with %u snapshot blocks\n", d->delta_blocks);
+	return true;
+}
+
 bool overlay_sync_bases(void)
 {
 	bool ok = true;

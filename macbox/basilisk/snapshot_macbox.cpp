@@ -280,6 +280,7 @@ static const char *opt_save, *opt_ctl, *opt_restore, *opt_overlay, *opt_dir;
 static bool opt_exit, opt_headless, opt_verify;
 static enum { WHEN_FINDER, WHEN_APP, WHEN_IDLE, WHEN_CTL } opt_when = WHEN_FINDER;
 static double opt_when_secs = 5;
+static bool install_restore;
 static bool active;			// any snapshot option given
 
 void snapshot_parse_args(int argc, char **argv)
@@ -293,6 +294,7 @@ void snapshot_parse_args(int argc, char **argv)
 		else if (!strcmp(a, "--snapshot-ctl")) val = &opt_ctl;
 		else if (!strcmp(a, "--snapshot-dir")) val = &opt_dir;
 		else if (!strcmp(a, "--restore")) val = &opt_restore;
+		else if (!strcmp(a, "--restore-install")) { install_restore = true; val = &opt_restore; }
 		else if (!strcmp(a, "--overlay")) val = &opt_overlay;
 		else if (!strcmp(a, "--snapshot-when") && has) {
 			const char *w = argv[i + 1];
@@ -915,7 +917,7 @@ struct dir_file {
 // Toolbox socket are its own (docs/sandbox.md, "Snapshots")
 void snapshot_clone_instance(void)
 {
-	if (!opt_restore || !opt_overlay)
+	if (!opt_restore || !opt_overlay || install_restore)
 		return;
 	const char *inst = PrefsFindString("instance");
 	std::string dir, base, name = inst && *inst ? inst : "main";
@@ -1629,6 +1631,11 @@ bool snapshot_restore_prepare(uint8 *scratch_base, uint32 scratch_size)
 	}
 	find_chunk("IRQF", r);
 	resume_irq = r.u32();
+	// The next launch will cold-boot this installation without the login cache.
+	if (install_restore && !overlay_seed_install()) {
+		fprintf(stderr, "macbox: restore: could not seed the installation disk\n");
+		return false;
+	}
 	restored = true;
 	double t1 = mono_now();
 	printf("macbox: restore: snapshot %016llx (front app \"%s\", %u KB non-zero RAM): init %.3f s, map %.3f s, devices %.3f s; resuming at pc %08x\n",

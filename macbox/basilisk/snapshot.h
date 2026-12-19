@@ -61,6 +61,7 @@ void overlay_register(int index, const char *path, const char *delta, bool passt
 bool overlay_preopen_deltas(void);	// open the registered deltas before the sandbox
 bool overlay_any(void);
 bool overlay_all_passthrough(void);	// every disk writes its base (no delta yet)
+bool overlay_seed_install(void);
 bool overlay_sync_bases(void);		// fdatasync every base (before a snapshot)
 bool overlay_switch_to_delta(const char *prefix, uint64 snap_id);	// passthrough -> delta (origin after snapshot)
 bool overlay_all_layerable(void);	// every disk on a cold boot's delta (it becomes the snapshot's layer)

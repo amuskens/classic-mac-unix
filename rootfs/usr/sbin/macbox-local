@@ -7,6 +7,16 @@ user=${DOAS_USER:-}
 [ -n "$user" ] && [ "$(id -u)" = 0 ] || fail "use doas"
 uid=$(id -u "$user")
 [ "$uid" != 0 ] && [ -S /run/desk/socket ] && [ "$(stat -c %u /run/desk/socket)" = "$uid" ] || fail "not the desktop user"
+# Prepare a small installer partition (1 MiB plus system overhead) using
+# the desktop defaults. The snapshot lives only for this Linux boot.
+warm=/run/desk/installer-$uid
+case "${3:-}" in prepare) fail "use --prepare";; esac
+if [ "${1:-}" = --prepare ]; then
+    grep -qw macbox /proc/cmdline || exit 0
+    [ ! -e /run/cmdline-untrusted ] || exit 0
+    awk '/^MemTotal:/ {exit !($2 >= 65536)}' /proc/meminfo || exit 0
+    set -- 0000000000000000 "Installer" prepare 0 1:1
+fi
 key=${1:-}
 case "$key" in *[!0-9a-f]*|'') fail "bad installation ID";; esac
 [ "${#key}" = 16 ] || fail "bad installation ID"
@@ -15,6 +25,11 @@ base=/var/lib/macbox/appbase.dsk
 if grep -qw finder-hfs /proc/cmdline; then base=/dev/sdb; fi
 [ -e "$base" ] || fail "missing System 7 app disk"
 dir=/var/lib/macbox/$id
+if [ "${3:-}" = prepare ]; then
+    [ "$key" = 0000000000000000 ] || fail "invalid preparation"
+    id=warm$uid
+    dir=$warm
+fi
 mkdir -p "$dir"
 [ ! -L "$dir" ] && [ "$(stat -c %u "$dir")" = 0 ] || fail "unsafe state directory"
 chmod 0755 "$dir"
@@ -37,7 +52,34 @@ hfs_medium() {
 }
 set --
 case "$mode" in
+    prepare)
+        exec 9>"$warm/lock"
+        flock -n 9 || exit 0
+        reserve=$((ram * 2048 + 24576))
+        awk -v n="$reserve" '/^MemAvailable:/ {exit !($2 >= n)}' /proc/meminfo || exit 0
+        [ "$(df -Pk /run | awk 'END {print $4}')" -ge "$reserve" ] || exit 0
+        export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE" MACBOX_PRELOAD=1
+        if mkdir -m 700 "$warm/work" 2>/dev/null; then chown "$uid" "$warm/work"; fi
+        [ ! -L "$warm/work" ] && [ -d "$warm/work" ] && [ "$(stat -c %u "$warm/work")" = "$uid" ] || fail "unsafe work directory"
+        rm -f "$warm/ready" "$warm/work/boot.delta"
+        trap 'rm -f "$warm/work/boot.delta"' EXIT
+        cd /
+        ulimit -s 512
+        set -o pipefail
+        timeout -k 5 90 nice -n 10 /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" \
+            --disk "$base" --instance "$id" --user "$user" --overlay "$warm/work/boot.delta" \
+            --snapshot-dir "$warm/disk" --snapshot-save Finder.msnap --snapshot-when finder:2 \
+            --snapshot-exit 9>&- 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
+        echo "$settings" >"$warm/ready"
+        exit 0;;
     app) export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE";;
+    install)
+        export MACBOX_INSTALLER=1 MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE"
+        if [ ! -e "$dir/disk/system.delta" ] && [ -f "$warm/ready" ] &&
+           [ "$(cat "$warm/ready")" = "$settings" ] && [ -s "$warm/disk/Finder.msnap" ] &&
+           [ -s "$warm/disk/Finder.msnap.layer" ]; then
+            set -- --restore-install "$warm/disk/Finder.msnap"
+        fi;;
     media)
         # Input is already open under the session uid. Never resolve a
         # user-provided path as root. The sandbox only sees this copy.
@@ -52,7 +94,6 @@ case "$mode" in
                 else set -- --nocdrom false --cdrom "$image"; fi;;
             *) set -- --disk "*$image";;
         esac;;
-    install) ;;
     cd) [ -b /dev/sr0 ] || fail "No CD drive"
         if hfs_medium /dev/sr0; then set -- --disk "*/dev/sr0"
         else set -- --nocdrom false --cdrom /dev/sr0; fi;;
@@ -61,5 +102,18 @@ esac
 cd /
 ulimit -s 512
 set -o pipefail
-/usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" --instance "$id" --user "$user" \
-    --overlay "$dir/disk/system.delta" 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
+launch() {
+    /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" --instance "$id" --user "$user" \
+        --overlay "$dir/disk/system.delta" 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
+}
+rc=0
+launch "$@" || rc=$?
+# Reject stale snapshots without deleting a user's installation or retrying
+# an installer that actually executed. Never replace a nonempty delta.
+if [ "$rc" = 1 ] && [ "${1:-}" = --restore-install ] &&
+   grep -q '^macbox: restore:' "/var/log/macbox-$id.log" &&
+   ! grep -q 'resuming at pc' "/var/log/macbox-$id.log"; then
+    launch
+else
+    exit "$rc"
+fi

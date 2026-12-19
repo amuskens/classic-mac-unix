@@ -15,7 +15,7 @@ out.mkdir(exist_ok=True)
 with tarfile.open(out / "download.tar", "w", format=tarfile.USTAR_FORMAT) as tar:
     tar.add(archive, "browser.hqx")
 d = Desk(str(out), [console, base, console, str(out / "download.tar")],
-         geometry="800x600x8", append="desktop macbox rootshell finder-hfs")
+         geometry="800x600x24", append="desktop macbox rootshell finder-hfs")
 try:
     assert d.wait_for(lambda: "rcS: done" in d.log_text(), 90, 1)
     d.serial().sendall(b"\n")
@@ -23,6 +23,8 @@ try:
     result = d.sh("cd /tmp && tar xf /dev/sdd && chmod 644 browser.hqx && "
                   "su mac -c 'macexpand /tmp/browser.hqx /home/mac/Downloads/Browser' && echo expanded")
     assert "expanded" in result, result
+    assert d.wait_log("/var/log/macbox-warm501.log", "snapshot taken", 90, 1)
+    assert 'app Installer:' not in d.desk_log()
     d.ptr_home()
     d.key("alt-meta_l-l", .8)
     d.screen("downloads")
@@ -32,7 +34,24 @@ try:
     d.click(114, 158, double=True)
     assert d.wait_log("/run/desk/desk.log", "Mac window .*Netscape 2.0 Installer", 60, 1)
     assert "match" in d.sh("cd /home/mac && cmp Downloads/Browser/.rsrc/* Mac/Launch.*/.rsrc/* && echo match")
-    time.sleep(15)
+    assert d.wait_log("/run/desk/desk.log", "app Netscape 2.0 Installer: [1-9].*surfaces", 45, 1)
+    assert "seeded installer disk" in d.sh("grep seeded /var/log/macbox-box*.log")
+    time.sleep(1)
     d.screen("installer")
+    d.click(400, 464)  # Continue
+    time.sleep(1)
+    d.click(560, 420)  # Easy Install to the private System volume
+    assert d.wait_for(lambda: "Navigator" in d.sh("cat /home/mac/Mac/Applications/*.macapp"), 50, 2)
+    time.sleep(2)
+    d.screen("installed")
+    d.click(565, 340)  # Quit
+    time.sleep(1)
+    d.click(487, 354)  # Continue Setup Later
+    assert d.wait_log("/var/log/macbox-box*.log", "Mac shut down", 45, 1)
+    time.sleep(3)
+    d.sh("mv /run/desk/installer-501 /run/desk/removed-cache")
+    d.sh("su mac -c 'desk-import shortcut /home/mac/Mac/Applications/Netscape*.macapp' >/tmp/openlog 2>&1 & true")
+    assert d.wait_log("/run/desk/desk.log", "app Netscape Navigator.*: [1-9].*surfaces", 70, 1)
+    d.screen("navigator")
 finally:
     d.finish()
