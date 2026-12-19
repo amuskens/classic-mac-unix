@@ -73,8 +73,40 @@ static int reserved(const char *p)
 	return !strcmp(p, home) || !strcmp(p, share) || !strcmp(p, desktop) || !strcmp(p, trash) ||
 	       !strcmp(p, "/") || !strcmp(p, APPS);
 }
+static int application(const char *p, const MacInfo *mac)
+{
+	const char *ext = strrchr(p, '.');
+	return below(p, PROFILES) || (ext && !strcasecmp(ext, ".macapp")) ||
+	       !memcmp(mac->type, "APPL", 4) || !memcmp(mac->type, "adrp", 4);
+}
+
+/* Follow Finder aliases for presentation and launching only. File operations
+ * keep the link's own path and inode, including rename and Move to Trash. */
+static int resolve_app(char *p, MacInfo *mac)
+{
+	if (!below(p, home)) return 0;
+	char *target = realpath(p, NULL);
+	if (!target) return 0;
+	struct stat st;
+	MacInfo info = {0};
+	int ok = strlen(target) < FIND_PATH && !lstat(target, &st) && S_ISREG(st.st_mode) &&
+	         (below(target, home) || below(target, PROFILES) || mac_volume(st.st_dev));
+	if (ok) {
+		mac_info(target, &st, &info);
+		ok = application(target, &info);
+	}
+	if (ok) {
+		strcpy(p, target);
+		free(mac->icon);
+		*mac = info;
+	} else free(info.icon);
+	free(target);
+	return ok;
+}
 static const char *kind(const Item *i)
 {
+	if (S_ISLNK(i->st.st_mode))
+		return "Alias";
 	if (!memcmp(i->mac.type, "APPL", 4))
 		return "Application";
 	if (!memcmp(i->mac.type, "cdev", 4))
@@ -85,8 +117,6 @@ static const char *kind(const Item *i)
 		return "Trash";
 	if (i->shortcut && (!strcmp(i->shortcut, "/") || !strcmp(i->shortcut, MAC_VOLUME)))
 		return "Disk";
-	if (S_ISLNK(i->st.st_mode))
-		return "Alias";
 	if (S_ISDIR(i->st.st_mode))
 		return "Folder";
 	return S_ISREG(i->st.st_mode) ? "Document" : "Unix object";
@@ -152,6 +182,7 @@ static int add(View *v, const char *name, const char *target)
 	unsigned char label;
 	if (!target && lgetxattr(p, "user.finder.label", &label, 1) == 1 && label < 8)
 		i->label = label;
+	if (S_ISLNK(i->st.st_mode)) resolve_app(p, &i->mac);
 	v->count++;
 	return 0;
 }
@@ -240,6 +271,17 @@ static void box(Surface *s, int x, int y, int w, int h, int color)
 	gfx_frame(s, r, C_BLACK);
 }
 #include "foldermarks.h"
+static void alias_badge(Surface *s, int x, int y, int small)
+{
+	y += small ? 8 : 22;
+	int size = small ? 8 : 10;
+	box(s, x, y, size, size, C_WHITE);
+	for (int k = 2; k < size-2; k++) {
+		gfx_hline(s, x+2, x+3, y+k, C_BLACK);
+		gfx_hline(s, x+k, x+k+1, y+2, C_BLACK);
+		gfx_hline(s, x+k, x+k+1, y+k, C_BLACK);
+	}
+}
 static void icon(Surface *s, Item *i, int x, int y, int small)
 {
 	if (i->mac.icon) {
@@ -252,6 +294,7 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 				if (rect_contains(s->clip, px, py))
 					s->pix[py * s->stride + px] = im[j] ^ (i->selected ? 255 : 0);
 			}
+		if (S_ISLNK(i->st.st_mode)) alias_badge(s, x, y, small);
 		return;
 	}
 	int blue = palette_nearest(151, 192, 246), light = palette_nearest(213, 233, 255);
@@ -301,9 +344,8 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 		gfx_hline(s, x + 19, x + 27, y + 8, C_BLACK);
 		for (int k = 12; k < 26; k += 3)
 			gfx_hline(s, x + 9, x + 23, y + k, C_GRAY4);
-		if (S_ISLNK(i->st.st_mode))
-			gfx_text(s, x, y + 28, "->", C_BLACK, 1);
 	}
+	if (S_ISLNK(i->st.st_mode)) alias_badge(s, x, y, small);
 	if (i->selected)
 		gfx_invert(s, rect_make(x, y, small ? 16 : 32, small ? 16 : 32));
 }
@@ -653,7 +695,8 @@ static void refresh(void)
 /* Match open_item's profile and installation identities. */
 static int box_path(View *v, Item *i, char *path)
 {
-	if (!i || !S_ISREG(i->st.st_mode) || path_of(v, i, path))
+	if (!i || path_of(v, i, path)) return 0;
+	if (!S_ISREG(i->st.st_mode) && !(S_ISLNK(i->st.st_mode) && resolve_app(path, &i->mac)))
 		return 0;
 	if (below(path, PROFILES))
 		return 1;
@@ -731,6 +774,12 @@ static void open_item(View *v, Item *i)
 		send(conn.fd, &request, sizeof request, MSG_NOSIGNAL);
 		return;
 	}
+	if (S_ISLNK(i->st.st_mode)) {
+		/* Do not launch a stale target if the link changed since scan. */
+		free(i->mac.icon);
+		i->mac = (MacInfo){0};
+		resolve_app(p, &i->mac);
+	}
 	/* ExtFS can finish writing sidecars after the data file appears. */
 	if (below(p, share)) {
 		free(i->mac.icon);
@@ -758,7 +807,7 @@ static void open_item(View *v, Item *i)
 		import_item(v, "app", p);
 		return;
 	}
-	const char *app = below(p, PROFILES) ? i->name : NULL;
+	const char *app = below(p, PROFILES) ? base(p) : NULL;
 	if (!app && (!memcmp(i->mac.type, "APPL", 4) || !memcmp(i->mac.type, "adrp", 4))) {
 		if (!memcmp(i->mac.creator, "8BIM", 4))
 			app = "Photoshop";
@@ -767,7 +816,7 @@ static void open_item(View *v, Item *i)
 		if (!app) {
 			if (mac_volume(st.st_dev) && !memcmp(i->mac.type, "APPL", 4)) {
 				char dest[FIND_PATH];
-				if (find_join(dest, APPS, i->name) || find_transfer(p, dest, 1))
+				if (find_join(dest, APPS, base(p)) || find_transfer(p, dest, 1))
 					failure(v);
 				else
 					import_item(v, "app", dest);
@@ -813,12 +862,15 @@ static void open_item(View *v, Item *i)
 		_exit(127);
 	}
 }
-static int change(View *v, Item *i, int cmd, const char *dir)
+static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 {
 	char p[FIND_PATH], to[FIND_PATH], leaf[256];
 	if (path_of(v, i, p))
 		return -1;
-	if (i->shortcut || reserved(p)) {
+	int desktop_app = created && S_ISREG(i->st.st_mode) && application(p, &i->mac) &&
+	                  strcmp(v->path, trash) && !below(v->path, trash);
+	if (desktop_app) cmd = F_ALIAS;
+	if ((i->shortcut && !desktop_app) || reserved(p)) {
 		errno = EPERM;
 		return -1;
 	}
@@ -848,6 +900,7 @@ static int change(View *v, Item *i, int cmd, const char *dir)
 			if (find_join(to, dir, leaf))
 				return -1;
 			int rc = cmd == F_DUP ? find_transfer(p, to, 1) : symlink(p, to);
+			if (!rc && desktop_app && !*created) strcpy(created, leaf);
 			if (!rc || errno != EEXIST)
 				return rc;
 		}
@@ -860,24 +913,44 @@ static int change(View *v, Item *i, int cmd, const char *dir)
 		return 0;
 	return find_transfer(p, to, cmd == F_PASTE);
 }
-static void apply(View *v, int cmd, const char *dir)
+static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 {
+	char created[256] = {0};
 	if (!selected(v)) {
 		message(v, "Select an item first.");
 		return;
 	}
 	for (int n = 0; n < v->count; n++)
 		if (v->items[n].selected) {
-			if (change(v, v->items + n, cmd, dir)) {
+			if (change(v, v->items + n, cmd, dir, x >= 0 ? created : NULL)) {
 				failure(v);
 				break;
 			}
 			if (cmd == F_COPY || cmd == F_RENAME)
 				break;
 		}
-	if (cmd != F_COPY)
-		refresh();
+	if (cmd != F_COPY) refresh();
+	if (!*created) return;
+	/* Place the first alias under the pointer. Other selected applications
+	 * keep their automatic grid positions. */
+	Surface *s = &views->win->s;
+	for (int n = 0; n < views->count; n++) {
+		Item *i = views->items + n;
+		if (i->shortcut || strcmp(i->name, created)) continue;
+		int w = scaled(96), h = 60 + extra();
+		i->placed = text_size;
+		i->x = x - w/2;
+		i->y = y - 19;
+		if (i->x + w > s->w) i->x = s->w - w;
+		if (i->y + h > s->h) i->y = s->h - h;
+		if (i->x < 0) i->x = 0;
+		if (i->y < 0) i->y = 0;
+		select_one(views, n);
+		draw(views);
+		break;
+	}
 }
+static void apply(View *v, int cmd, const char *dir) { apply_at(v, cmd, dir, -1, -1); }
 static void confirm_dialog(View *v)
 {
 	int cmd = v->dialog;
@@ -1492,7 +1565,8 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 			struct stat dest;
 			int across = (below(path, NETWORK_DIR) || below(v->path, NETWORK_DIR)) &&
 			             selected(v) && !stat(path, &dest) && selected(v)->st.st_dev != dest.st_dev;
-			apply(v, ((e.mods & DESK_MOD_ALT) || snapshot || across) ? F_PASTE : F_OPEN, path);
+			int copy = (e.mods & DESK_MOD_ALT) || snapshot || across;
+			apply_at(v, copy ? F_PASTE : F_OPEN, path, !strcmp(path, desktop) ? x : -1, y);
 		}
 		return;
 	}

@@ -635,7 +635,8 @@ does not by itself establish that a MacBox is using it.
 | Select items | Arrow keys, Shift-click, Command-A for all, Escape to clear |
 | Move or copy | Drag between folders, Option-drag to copy, Command-D to duplicate. Command-C and Command-V copy one item within Finder. |
 | Arrange icons | Drag to a free spot in icon view. Special > Clean Up resets positions. |
-| Make an alias | Command-M creates a symbolic link. Moving the original can break the link. |
+| Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop to create an alias. The original stays in place. Command-M makes an alias in the current folder. |
+| Use an alias | Double-click the arrow-badged icon to launch its target. Moving the original can break the symbolic link. Sending the alias to Trash leaves the original intact. |
 | Discard or restore | Drag to Trash or Command-Backspace. Select an item in Trash and use File > Put Away (Command-Y), or drag it to another folder. |
 | Erase discarded files | Special > Empty Trash, then confirm. Escape cancels. |
 
