@@ -1193,6 +1193,7 @@ static void about_draw(void)
 	long total = meminfo_kb("MemTotal"), avail = meminfo_kb("MemAvailable");
 	about_emblem(&s, 12, 10);
 	gfx_text(&s, 90, 21, "Copland OS", C_BLACK, 1);
+	gfx_text(&s, ABOUT_W - 12 - gfx_text_width(COPLAND_CREDIT, 0), 21, COPLAND_CREDIT, C_BLACK, 0);
 	snprintf(line, sizeof line, "Linux %.32s, %.40s", u.release, cpu);
 	gfx_text(&s, 90, 37, line, C_BLACK, 0);
 	snprintf(line, sizeof line, "Built-in Memory: %ld K", total);

@@ -10,6 +10,7 @@
 #include "gfx.h"
 #include "deskproto.h"
 
+#define COPLAND_CREDIT "(C) 2026 Anders Muskens"
 #define MENUBAR_H 20
 #define TITLE_H 20		/* frame top to content top (border, 18-row bar, separator) */
 #define MAX_WINDOWS 32

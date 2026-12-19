@@ -59,4 +59,9 @@ void startup_draw(Surface *s)
 			x += n;
 		}
 	}
+	int baseline = top + (BRAND_H + 22) * scale;
+	if (baseline > s->h - 6) baseline = s->h - 6;
+	if (baseline >= top + BRAND_H * scale + 12)
+		gfx_text_scaled(s, (s->w - gfx_text_width(COPLAND_CREDIT, 0) * scale) / 2,
+		                baseline, COPLAND_CREDIT, ink[1], 0, scale);
 }
