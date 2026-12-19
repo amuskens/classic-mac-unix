@@ -1321,9 +1321,11 @@ static void power(int cmd)
 			ev.kind = DESK_EV_CLOSE;
 			plat_event(wm_wins[i], &ev);
 		}
-	console_graphics(0);
+	/* Stay in graphics mode until init stops us. Replacing the server
+	 * here would make the session launcher restore the text console. */
 	sync();
-	execl("/bin/sh", "sh", "-c", cmd == CMD_SHUTDOWN ? "poweroff" : "reboot", (char *)NULL);
+	if (system(cmd == CMD_SHUTDOWN ? "/sbin/poweroff" : "/sbin/reboot") != 0)
+		wm_note("Copland", "Could not request a system shutdown.", 320, 96, -1, -1);
 }
 
 /* Edit > Show Clipboard: the clipboard's text in a note window, as the
@@ -1547,6 +1549,20 @@ static void on_fatal(int sig)
 	raise(sig);
 }
 
+/* Only the kernel can say when the disks and hardware have stopped. */
+static void shutdown_screen(void)
+{
+	Rect full = rect_make(0, 0, screen.w, screen.h);
+	const char *message = "Please wait while Copland shuts down...";
+	set_palette(NULL);
+	gfx_set_clip(&screen, full);
+	gfx_fill(&screen, full, C_WHITE);
+	about_emblem(&screen, (screen.w - 64) / 2, screen.h / 2 - 112);
+	gfx_text(&screen, (screen.w - gfx_text_width(message, 1)) / 2,
+		 screen.h / 2 + 4, message, C_BLACK, 1);
+	plat_present(full);
+}
+
 static void on_signal(int sig)
 {
 	if (sig == SIGUSR1) dump_flag = 1;
@@ -1708,7 +1724,10 @@ int desk_server_main(int argc, char **argv)
 	LOG("quitting");
 	for (int i = 0; i < ninputs; i++)
 		ioctl(input_fds[i], EVIOCGRAB, 0);
-	console_graphics(0);
+	if (access("/run/desk/shutdown", F_OK) == 0)
+		shutdown_screen();
+	else
+		console_graphics(0);
 	unlink(sock_path);
 	return 0;
 }

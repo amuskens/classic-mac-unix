@@ -1,0 +1,87 @@
+Show a final power-off card on graphical Macs still running after the hardware power-off attempt. Keep the existing serial diagnostic.
+
+--- a/arch/m68k/include/asm/macintosh.h
++++ b/arch/m68k/include/asm/macintosh.h
+@@ -113,5 +113,6 @@
+ };
+ 
+ extern struct mac_booter_data mac_bi_data;
++void macfb_poweroff(void);
+ 
+ #endif
+--- a/arch/m68k/mac/misc.c
++++ b/arch/m68k/mac/misc.c
+@@ -447,6 +447,9 @@
+ 	}
+ 
+ 	pr_crit("It is now safe to turn off your Macintosh.\n");
++#ifdef CONFIG_FB_MAC
++	macfb_poweroff();
++#endif
+ 	local_irq_disable();
+ 	while(1);
+ }
+--- a/drivers/video/fbdev/macfb.c
++++ b/drivers/video/fbdev/macfb.c
+@@ -29,6 +29,8 @@
+ #include <linux/nubus.h>
+ #include <linux/init.h>
+ #include <linux/fb.h>
++#include <linux/font.h>
++#include <linux/vt_kern.h>
+ 
+ #include <asm/setup.h>
+ #include <asm/macintosh.h>
+@@ -516,6 +518,52 @@
+ 				    transp ? transp[i] : 0xffff, info))
+ 			break;
+ 	return 0;
++}
++
++/* Only the last-resort halt path uses this. No scheduling, allocation,
++ * palette programming or VT switch after the power controller returns. */
++void macfb_poweroff(void)
++{
++#if defined(CONFIG_VT) && defined(CONFIG_FONT_8x16)
++	static const char text[] = "It is now safe to turn off your computer.";
++	struct fb_info *info = &fb_info;
++	struct vc_data *vc = vc_cons[fg_console].d;
++	const unsigned int width = (sizeof(text) - 1) * 8;
++	struct fb_fillrect r = { .width = width + 32, .height = 56 };
++	struct fb_image glyph = { .width = 8, .height = 16, .depth = 1 };
++	unsigned int i, ink;
++
++	if (!vc || vc->vc_mode != KD_GRAPHICS || !info->fbops ||
++	    info->var.xres < r.width || info->var.yres < r.height)
++		return;
++
++	/* Copland uses white at index zero and black at the last index. */
++	if (info->var.bits_per_pixel <= 8) {
++		ink = (1U << info->var.bits_per_pixel) - 1;
++	} else {
++		ink = 1;
++		pseudo_palette[0] = ~0U;
++		pseudo_palette[1] = 0;
++	}
++
++	r.dx = (info->var.xres - r.width) / 2;
++	r.dy = (info->var.yres - r.height) / 2;
++	for (i = 0; i < 4; i++) {
++		r.color = i % 2 ? 0 : ink;
++		info->fbops->fb_fillrect(info, &r);
++		r.dx += 2;
++		r.dy += 2;
++		r.width -= 4;
++		r.height -= 4;
++	}
++	glyph.fg_color = ink;
++	glyph.dx = (info->var.xres - width) / 2;
++	glyph.dy = (info->var.yres - 16) / 2;
++	for (i = 0; text[i]; i++, glyph.dx += 8) {
++		glyph.data = font_vga_8x16.data + 16 * text[i];
++		info->fbops->fb_imageblit(info, &glyph);
++	}
++#endif
+ }
+ 
+ static const struct fb_ops macfb_ops = {
