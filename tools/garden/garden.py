@@ -116,6 +116,11 @@ def package(row, dest):
         return target
 
 
+def requirement(log):
+    match = re.search(r'macbox: toolbox agent: ([^\n]*(?: requires |: optional )[^\n]*)', log)
+    return match[1] if match else ''
+
+
 def test(row, probe=None):
     sys.path.insert(0, str(ROOT / 'tools/appmacs'))
     from deskqemu import Desk
@@ -144,7 +149,8 @@ def test(row, probe=None):
         for i in range(12):
             log = d.sh('tail -15 /var/log/macbox-box*.log; tail -7 /run/desk/desk.log; cat /tmp/testlog', 5)
             (work / f'log{i}').write_text(log)
-            if 'Launch event sent' in log or 'recent traps' in log:
+            if ('Launch event sent' in log or 'recent traps' in log or
+                    ' requires ' in requirement(log)):
                 break
             time.sleep(2)
         time.sleep(1)
@@ -184,9 +190,26 @@ def exercise(app_id, d):
     time.sleep(2)
 
 
+def check_launch(work):
+    """Require a live application window at the final sample."""
+    log = (work / 'result.log').read_text()
+    target = Path((work / 'target').read_text()).name
+    error = re.search(r'macbox: (?:SIG[A-Z]+|system error box).*', log)
+    if error:
+        raise RuntimeError(error[0])
+    _, stats, final = log.rpartition('stats:')
+    if ('Launch event sent to Finder' not in log or not stats or
+            not re.search(r'window [0-9]+ "' + re.escape(target) + r'" at ', final) or
+            f'client {target} pid ' not in final):
+        raise RuntimeError(f'no confirmed live launch of {target}')
+
+
 def run_one(row):
     try:
         test(row, exercise if row.get("probe") else None)
+        if row.get('check'):
+            check_launch(OUT / row['id'])
+            print(row['id'], 'launch check passed', flush=True)
         return True
     except Exception as error:
         print(row['id'], 'ERROR', repr(error), flush=True)
@@ -238,7 +261,7 @@ def summarize(rows):
     dest = OUT / 'observations.csv'
     with dest.open('w', newline='') as stream:
         writer = csv.writer(stream)
-        writer.writerow(['id', 'application', 'launch_sent', 'surface_seen', 'front', 'error_signal', 'screenshot'])
+        writer.writerow(['id', 'application', 'launch_sent', 'surface_seen', 'front', 'error_signal', 'screenshot', 'requirement'])
         for row in rows:
             work = OUT / row['id']
             if not (work / 'result.log').exists():
@@ -249,14 +272,15 @@ def summarize(rows):
             signal = re.search(r'macbox: (SIG[A-Z]+[^\n]*|system error box[^\n]*)', log)
             writer.writerow([row['id'], row['application'], 'Launch event sent' in log,
                              bool(re.search(r'app .*: [1-9]\d* surfaces', log)),
-                             front[1] if front else '', signal[1] if signal else '', f"{row['id']}/late.png"])
+                             front[1] if front else '', signal[1] if signal else '', f"{row['id']}/late.png",
+                             requirement(log)])
     print(dest)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['list', 'fetch', 'test', 'exercise', 'summary'])
-    parser.add_argument('ids', type=int, nargs='*', help='optional application numbers (default all)')
+    parser.add_argument('action', choices=['list', 'fetch', 'test', 'exercise', 'check', 'summary'])
+    parser.add_argument('ids', type=int, nargs='*', help='optional application numbers (check defaults to 82 and 83, others to all)')
     parser.add_argument('--jobs', type=int, default=2, choices=range(1, 9))
     args = parser.parse_args()
     with MANIFEST.open(encoding='utf-8') as stream:
@@ -278,7 +302,10 @@ def main():
     if args.action == 'fetch':
         fetch(rows)
         return
-    if args.action in ('test', 'exercise'):
+    if args.action in ('test', 'exercise', 'check'):
+        if args.action == 'check':
+            rows = [dict(r, check=True) for r in rows
+                    if args.ids or r['id'] in ('082', '083')]
         if args.action == 'exercise':
             rows = [dict(r, probe=True) for r in rows
                     if r['id'] in ('006', '013', '014', '036', '086', '090')]
