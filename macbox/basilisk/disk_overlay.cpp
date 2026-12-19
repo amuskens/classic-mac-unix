@@ -257,7 +257,7 @@ struct disk_overlay : public disk_generic {
 		}
 		if (!pread_full(fd, bitmap, bitmap_len, 4096)) { fprintf(stderr, "macbox: overlay: %s: short bitmap\n", dpath.c_str()); return false; }
 		for (uint32 i = 0; i < bitmap_len; i++)
-			delta_blocks += __builtin_popcount(bitmap[i]);
+			if (bitmap[i]) delta_blocks += __builtin_popcount(bitmap[i]);
 		if (fresh && delta_blocks) {
 			fprintf(stderr, "macbox: overlay: %s already holds %u blocks; a restore needs a new delta\n",
 			        dpath.c_str(), delta_blocks);
@@ -299,7 +299,7 @@ struct disk_overlay : public disk_generic {
 			return false;
 		}
 		for (uint32 i = 0; i < bitmap_len; i++)
-			layer_blocks += __builtin_popcount(layer_bitmap[i]);
+			if (layer_bitmap[i]) layer_blocks += __builtin_popcount(layer_bitmap[i]);
 		printf("macbox: overlay: disk %d: snapshot layer with %u blocks\n", index, layer_blocks);
 		return true;
 	}
@@ -314,6 +314,9 @@ struct disk_overlay : public disk_generic {
 		uint8 *buf = (uint8 *)malloc(64 * BS);
 		if (!buf) return false;
 		for (uint32 b = 0; ok && b < nblocks; ) {
+			// App snapshots typically touch a few dozen of 458752 sectors.
+			// A clear bitmap byte skips the rest of its eight-sector group.
+			if (!bitmap[b >> 3]) { b = (b | 7u) + 1; continue; }
 			if (!bit(b)) { b++; continue; }
 			uint32 n = 1;
 			while (n < 64 && b + n < nblocks && bit(b + n)) n++;

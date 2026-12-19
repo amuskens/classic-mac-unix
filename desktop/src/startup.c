@@ -38,6 +38,32 @@ void about_emblem(Surface *s, int left, int top)
 	}
 }
 
+/* Cache the emblem at Dock size, remapping colours for the current display. */
+void dock_emblem(uint8_t *pixels)
+{
+	static uint8_t icon[32 * 32];
+	static int ready;
+	if (!ready) {
+		const uint8_t *p = brand_runs;
+		int row = 0;
+		for (int y = -3; y < 195; y++) {
+			int col = 0;
+			for (int x = 0; x < BRAND_W;) {
+				x += *p++;
+				int k = *p++;
+				if (y != (2*row+1)*195/64) continue;
+				while (col < 32 && 31 + (2*col+1)*195/64 < x)
+					icon[row*32 + col++] = k;
+			}
+			if (col) row++;
+		}
+		ready = 1;
+	}
+	uint8_t ink[16];
+	inks(ink, 0);
+	for (int i = 0; i < 1024; i++) pixels[i] = ink[icon[i]];
+}
+
 void startup_draw(Surface *s)
 {
 	uint8_t ink[16];

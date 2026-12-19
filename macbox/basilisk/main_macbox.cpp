@@ -1311,6 +1311,7 @@ int main(int argc, char **argv)
 	if (getenv("MACBOX_PROFILE"))
 		prof_tab = (prof_ent *)calloc(PROF_SIZE, sizeof(prof_ent));
 
+	const int64 init_begin = mono_ns();
 	PrefsInit(NULL, argc, argv);
 	snapshot_clone_instance();	// a clone is its own Mac for the sandbox (docs/sandbox.md)
 	SysInit();
@@ -1331,6 +1332,7 @@ int main(int argc, char **argv)
 	RAMSize &= 0xfff00000;
 	if (RAMSize < 1024 * 1024) RAMSize = 1024 * 1024;
 
+	const int64 init_config = mono_ns();
 	// Mac RAM + ROM at address 0, contiguous
 	void *mem = mmap((void *)0, RAMSize + ROM_MAX_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
 	                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -1370,10 +1372,16 @@ int main(int argc, char **argv)
 	printf("macbox: RAM %u MB at 0x%08x, ROM %u KB at 0x%08x, CPU 680%d0\n",
 	       (unsigned)RAMSize >> 20, (unsigned)RAMBaseMac, (unsigned)ROMSize >> 10, (unsigned)ROMBaseMac, CPUType);
 
+	const int64 init_rom = mono_ns();
 	if (!InitAll(NULL))
 		MacboxQuit(MACBOX_EXIT_STARTUP);
+	const int64 init_devices = mono_ns();
 	extern void PvsrInstall(void);	// pvsr_macbox.cpp (speed stream): ROM SR sites -> user-mode trampolines
 	PvsrInstall();
+	const int64 init_patches = mono_ns();
+	printf("macbox: startup phases (ms): config and snapshot %u, memory and ROM %u, InitAll %u, SR patches %u\n",
+	       (unsigned)((init_config-init_begin)/1000000), (unsigned)((init_rom-init_config)/1000000),
+	       (unsigned)((init_devices-init_rom)/1000000), (unsigned)((init_patches-init_devices)/1000000));
 	extern void NubusPassthroughInit(void);	// nubus_pt.cpp (docs/nubus-passthrough.md)
 	NubusPassthroughInit();
 	if (const char *b = getenv("MACBOX_BREAK")) {	// debug: ILLEGAL at ROM offsets

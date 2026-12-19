@@ -17,7 +17,7 @@
 
 struct Client;
 
-enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX };
+enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX, WK_REMOTE };
 enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN, WM_PRELOADING };
 #define WM_BOOT_MAC 0x400 /* internal only, never accepted from a client */
 
@@ -51,7 +51,7 @@ typedef struct Win {
 /* menu commands */
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
-       CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_AUDIO,
+       CMD_REMOTE, CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_AUDIO,
        CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_APP = 200 /* + item: the Applications menu (plat_app) */ };
 
@@ -66,6 +66,7 @@ extern uint32_t *wm_rgb;
 extern int wm_ptr_x, wm_ptr_y;
 
 void wm_pin(const struct desk_dock_item *item);
+void dock_emblem(uint8_t *pixels);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
 extern int wm_effects;

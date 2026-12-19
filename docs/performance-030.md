@@ -488,3 +488,32 @@ scripts/snow/run-snow.py --snowdrive tools/snowdrive/target/linux/target/release
 
 The Snow run takes about 15 minutes of wall time here (42 s of emulated
 Linux time after ~45 s of Mac OS + Penguin).
+
+## Timing an application launch on a Quadra
+
+Inspect the instance log, for example
+`/var/log/macbox-app-mac-SimpleText-1.log`. A cold snapshot producer and
+the first restored instance share this log. Each process has its own
+start time. Use a single application at a time when comparing builds.
+
+* `startup phases (ms)` separates configuration and snapshot checks,
+  memory and ROM setup, Basilisk initialization and SR patch installation.
+  Base disk identity checks can be part of initialization. Their own
+  timing is already included in the containing stage.
+* `snapshot taken` gives the time from the producer's start to the
+  beginning of the save, including its settling interval. The save
+  duration in parentheses is additional. `snapshot phases (ms)` splits
+  the main file into serialized state, memory and ROM, and final header
+  write, sync and commit. Disk layers have their own timing.
+* `restore: first idle point` measures guest progress since the restored
+  process started. For an integrated application, `sent first active
+  window layout` records when MacBox submitted a nonempty layout to the
+  desktop. To confirm the window appeared, inspect the display directly
+  or use [Remote Access](remote-access.md).
+
+For repeatable emulator comparisons use a fresh disposable disk overlay
+per run and the same RAM, display depth, launch order and snapshot
+preferences. Allow the first application to reach idle before opening
+the next one. QEMU wall times depend on the host. Record the actual 610
+timings separately. The empty-page optimization can be checked against
+the original running sums with `tools/snapshot/test-page.cpp`.

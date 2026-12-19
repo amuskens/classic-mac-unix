@@ -224,28 +224,24 @@ static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
 			if (icon->mask[k / 8] & (128 >> (k % 8)))
 				pixels[k] = icon->pixels[k];
 	} else if (kind == TILE_OVERVIEW) {
-		for (int i = 0; i < 4; i++) {
-			Rect b = rect_make(x + (i % 2) * 16, y + (i / 2) * 16, 15, 15);
-			gfx_fill(s, b, i == space ? (mono ? C_BLACK : C_BLUE) : C_WHITE);
-			gfx_frame(s, b, C_BLACK);
+		gfx_fill(s, rect_make(10, 28, 12, 3), C_BLACK);
+		gfx_fill(s, rect_make(7, 30, 18, 2), C_BLACK);
+		gfx_fill(s, rect_make(0, 2, 32, 26), C_BLACK);
+		gfx_frame(s, rect_make(1, 3, 30, 24), C_WHITE);
+		gfx_fill(s, rect_make(2, 4, 28, 20), mono ? C_WHITE : C_BLUE);
+		const Rect windows[] = {{3, 5, 16, 16}, {17, 7, 29, 19}, {8, 12, 23, 23}};
+		uint8_t fills[] = {C_FACE2, C_RED, C_WHITE};
+		for (int i = 0; i < 3; i++) {
+			Rect r = windows[i];
+			gfx_fill(s, r, mono ? C_WHITE : fills[i]);
+			gfx_frame(s, r, C_BLACK);
+			gfx_hline(s, r.x0+1, r.x1-1, r.y0+3, C_BLACK);
+			gfx_hline(s, r.x0+1, r.x1-1, r.y0+1, C_WHITE);
+			gfx_vline(s, r.x0+3, r.y0+1, r.y0+3, C_BLACK);
 		}
+		gfx_hline(s, 22, 27, 25, C_WHITE);
 	} else if (kind == TILE_FINDER) {
-		/* Copland file browser: tabbed folder and a hand lens. */
-		gfx_fill(s, rect_make(1, 3, 13, 7), mono ? C_WHITE : C_FACE2);
-		gfx_frame(s, rect_make(1, 3, 13, 7), C_BLACK);
-		gfx_fill(s, rect_make(1, 7, 28, 19), mono ? C_WHITE : C_FACE2);
-		gfx_frame(s, rect_make(1, 7, 28, 19), C_BLACK);
-		gfx_hline(s, 2, 13, 7, mono ? C_WHITE : C_FACE2);
-		gfx_hline(s, 2, 28, 9, C_WHITE);
-		gfx_hline(s, 2, 28, 11, C_BLACK);
-		gfx_hline(s, 2, 28, 12, C_WHITE);
-		for (int k = 0; k < 9; k++)
-			gfx_disc(s, 21+k, 21+k, 2, C_BLACK);
-		gfx_line(s, 23, 22, 29, 28, mono ? C_WHITE : C_FACE1);
-		gfx_disc(s, 17, 17, 9, C_BLACK);
-		gfx_disc(s, 17, 17, 7, C_WHITE);
-		gfx_line(s, 13, 16, 16, 13, mono ? C_BLACK : C_FACE2);
-		gfx_line(s, 13, 18, 18, 13, mono ? C_BLACK : C_FACE2);
+		dock_emblem(pixels);
 	} else if (!strcmp(a->name, "Clock")) {
 		for (int i = -13; i <= 13; i++) {
 			int half = 0;

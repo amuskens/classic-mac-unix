@@ -1418,6 +1418,20 @@ static void action(View *v, int cmd)
 	case F_INFO:
 		if (i)
 			info(v, i);
+		else {
+			struct stat st;
+			if (stat(v->path, &st)) {
+				failure(v);
+				break;
+			}
+			char stamp[64];
+			strftime(stamp, sizeof stamp, "%d %b %Y, %H:%M", localtime(&st.st_mtime));
+			v->box_info = 0;
+			v->dialog = F_INFO;
+			snprintf(v->prompt, sizeof v->prompt,
+				 "%.126s\nFolder, %d visible items\nMode %04o    Owner %u\nModified %s",
+				 v->path, v->count, st.st_mode & 07777, (unsigned)st.st_uid, stamp);
+		}
 		break;
 	case F_SHARING:
 		sharing_show(v);
@@ -1539,7 +1553,7 @@ static void key(View *v, struct desk_event e)
 		}
 		static const int cmds[KEY_MAX + 1] = {
 		    [KEY_K] = F_CONNECT, [KEY_1] = F_ICONS,	 [KEY_2] = F_NAME, [KEY_J] = F_OPTIONS,	      [KEY_N] = F_NEW,
-		    [KEY_O] = F_OPEN,	 [KEY_I] = F_INFO, [KEY_D] = F_DUP,	      [KEY_M] = F_ALIAS,
+		    [KEY_O] = F_OPEN,	 [KEY_I] = F_INFO, [KEY_D] = F_DUP,	      [KEY_L] = F_ALIAS, [KEY_DELETE] = F_TRASH,
 		    [KEY_Y] = F_PUTBACK, [KEY_F] = F_FIND, [KEY_BACKSPACE] = F_TRASH, [KEY_C] = F_COPY,
 		    [KEY_X] = F_CUT, [KEY_V] = F_PASTE,	 [KEY_A] = F_ALL,  [KEY_UP] = F_PARENT,	      [KEY_DOWN] = F_OPEN,
 		    [KEY_R] = F_REFRESH};

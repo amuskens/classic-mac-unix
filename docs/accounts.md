@@ -161,8 +161,9 @@ hash took 0.07 s in QEMU (not timed on a real 68030; see "Not done").
 
 While the password is empty, anyone at the serial port can log in as `mac`
 without one. Physical access to the serial port is like access to the
-keyboard, which autologin already logs in. There is no network login
-(no sshd or telnetd). Set a password before adding one.
+keyboard, which autologin already logs in. Ordinary builds have no network login.
+[Remote test disks](remote-access.md) explicitly opt into public-key SSH
+for mac. The account password cannot be used for SSH.
 
 `doas` is OpenDoas 6.8.2 (`tools/accounts/build.sh`), built without PAM and
 without timestamps, so every `doas` asks for the password again. One patch

@@ -77,3 +77,5 @@ $(OBJ)/audio_macbox.o $(OBJ)/video_desk.o: ../../desktop/src/deskproto.h
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox
 $(OBJ)/pvsr_macbox.o: pvsr_sites.h
+
+$(OBJ)/snapshot_macbox.o: snapshot_page.h

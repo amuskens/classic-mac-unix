@@ -42,10 +42,38 @@ static const char *error;
 static unsigned le16(const uint8_t *p) { return p[0] + 256 * p[1]; }
 static unsigned le32(const uint8_t *p) { return le16(p) + (le16(p + 2) << 16); }
 
+/* The disk build includes pre-dithered rasters in native palette order.
+ * Keep the small pattern on compact displays and on memory-only boots. */
+#define RIDGE "Blue Ridge"
+static const char *ridge_path(void)
+{
+	if (gfx_screen_bits < 8 || conn->menubar_h != 20) return NULL;
+	if (conn->screen_w == 640 && conn->screen_h == 480) return "/usr/share/desktop/blue-ridge-640.idx";
+	if (conn->screen_w == 800 && conn->screen_h == 600) return "/usr/share/desktop/blue-ridge-800.idx";
+	return NULL;
+}
+
+static uint8_t *ridge(void)
+{
+	const char *path = ridge_path();
+	if (!path) return NULL;
+	FILE *f = fopen(path, "re");
+	if (!f) return NULL;
+	size_t size = (size_t)conn->screen_w * (conn->screen_h - conn->menubar_h);
+	uint8_t *pixels = malloc(size);
+	if (pixels && fread(pixels, 1, size, f) != size) {
+		free(pixels);
+		pixels = NULL;
+	}
+	fclose(f);
+	return pixels;
+}
+
 /* Fit a 24-bit Windows bitmap directly into a single desktop-sized
  * indexed buffer. Read at most one source row at a time. */
 static uint8_t *bitmap(const char *name)
 {
+	if (!strcmp(name, RIDGE)) return ridge();
 	char path[FIND_PATH];
 	if (!find_name_ok(name) || find_join(path, pictures, name))
 		return NULL;
@@ -103,8 +131,10 @@ void patterns_init(DeskConn *c, const char *home)
 	if (find_join(settings, home, ".desktop-patterns") || find_join(pictures, home, "Pictures"))
 		return;
 	int fd = open(settings, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-	if (fd < 0)
+	if (fd < 0) {
+		if ((wall = ridge())) strcpy(current.image, RIDGE);
 		return;
+	}
 	char text[288];
 	struct stat st;
 	ssize_t n = (!fstat(fd, &st) && S_ISREG(st.st_mode)) ? read(fd, text, sizeof text - 1) : -1;
@@ -208,6 +238,7 @@ static void draw_panel(void)
 	if (error)
 		gfx_text(s, 16, 207, error, C_RED, 0);
 	button(16, 216, 114, "Restore Default");
+	if (ridge_path() && !access(ridge_path(), R_OK)) button(136, 216, 90, RIDGE);
 	button(232, 216, 72, "Cancel");
 	gfx_button(s, rect_make(316, 216, 74, 23), "Save", BUTTON_DEFAULT);
 	desk_damage(panel, all);
@@ -282,7 +313,14 @@ int patterns_event(const struct desk_event *e)
 			next_image();
 		else if (rect_contains(rect_make(16, 216, 114, 23), x, y))
 			current = default_pattern();
-		else if (rect_contains(rect_make(232, 216, 72, 23), x, y))
+		else if (rect_contains(rect_make(136, 216, 90, 23), x, y)) {
+			uint8_t *pic = ridge();
+			if (pic) {
+				free(wall);
+				wall = pic;
+				strcpy(current.image, RIDGE);
+			}
+		} else if (rect_contains(rect_make(232, 216, 72, 23), x, y))
 			cancel = 1;
 		else if (rect_contains(rect_make(316, 216, 74, 23), x, y))
 			apply = 1;

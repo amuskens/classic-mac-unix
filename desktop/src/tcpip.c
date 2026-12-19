@@ -121,7 +121,7 @@ static void wifi_draw(Surface *s)
 	gfx_set_clip(s, rect_make(0, 0, W, H));
 	gfx_frame(s, rect_make(18, 34, 380, 102), C_BLACK);
 	if (!wifi.count)
-		gfx_text(s, 28, 58, "Scan for networks or enter an SSID below.", C_GRAY5, 0);
+		gfx_text(s, 28, 58, wifi.current.ssid[0] ? "Using the adapter connection." : "Scan for networks or enter an SSID below.", C_GRAY5, 0);
 	for (int i = 0; i < 5 && page + i < wifi.count; i++) {
 		struct wifi_ap *a = wifi.list + page + i;
 		int y = 35 + 20 * i, sel = !strcmp(a->ssid, credentials.ssid);
@@ -158,7 +158,13 @@ static void wifi_draw(Surface *s)
 			  : notice ? notice
 				   : wifi_message(wifi.state);
 	if (admin && !notice && wifi.state == WIFI_IDLE && wifi.current.ssid[0]) {
-		snprintf(text, sizeof text, "Channel %d   %d dBm", wifi.current.channel, wifi.current.rssi);
+		char ip[INET_ADDRSTRLEN] = "No IPv4 address";
+		int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		if (fd >= 0) {
+			address(fd, SIOCGIFADDR, ip);
+			close(fd);
+		}
+		snprintf(text, sizeof text, "%s    Channel %d   %d dBm", ip, wifi.current.channel, wifi.current.rssi);
 		msg = text;
 	}
 	gfx_text(s, 18, 219, msg, C_BLUE, 0);

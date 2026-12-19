@@ -17,13 +17,16 @@
 FILE *mock_fopen(const char *path, const char *mode)
 {
 	assert(!strncmp(path, "/sys/class/scsi_generic/", 24));
-	if (strcmp(path, "/sys/class/scsi_generic/sg0/device/type"))
+	if (strcmp(path, "/sys/class/scsi_generic/sg0/device/type") &&
+	    strcmp(path, "/sys/class/scsi_generic/sg1/device/type"))
 		return NULL;
 	return fmemopen("3\n", 2, "r");
 }
 
+static int connected_fd;
 int mock_open(const char *path, int flags, ...)
 {
+	if (!strcmp(path, "/dev/sg1")) return connected_fd = open("/dev/null", flags);
 	if (!strcmp(path, "/dev/sg0")) {
 		/* Two independent Linux Ethernet interfaces, like two NuBus NICs. */
 		for (int i = 1; i <= 2; i++) {
@@ -37,7 +40,7 @@ int mock_open(const char *path, int flags, ...)
 	assert(!strncmp(path, "/run/", 5) || !strcmp(path, "/dev/net/tun"));
 	return open(path, flags, 0600);
 }
-static int joined, enabled, request_sent, reported;
+static int joined = 2, enabled, request_sent, reported;
 static void entry(uint8_t *p, const char *name, int secure)
 {
 	memcpy(p, name, strlen(name));
@@ -75,7 +78,7 @@ int mock_ioctl(int fd, unsigned long op, ...)
 		io->resid = n - 6;
 		// Two padded Ethernet frames including FCS space. The second asks
 		// for our address. A reply tests both directions through Linux.
-		if (reported && !request_sent) {
+		if (reported == 1 && !request_sent) {
 			static const uint8_t arp[] = {255, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0,   1, 8, 6,
 						      0,   1,	8,   0,	  6,   4,   0, 1, 2, 0, 0,   0, 0, 1,
 						      192, 0,	2,   1,	  0,   0,   0, 0, 0, 0, 192, 0, 2, 2};
@@ -126,6 +129,7 @@ int mock_ioctl(int fd, unsigned long op, ...)
 		case 4:
 			assert(n == 76);
 			p[1] = 74;
+			if (fd != connected_fd) break;
 			reported = joined;
 			if (joined)
 				entry(p + 2, joined == 1 ? "Orchard Lab" : "Guest", joined == 1);

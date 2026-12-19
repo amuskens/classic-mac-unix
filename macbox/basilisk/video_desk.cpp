@@ -345,8 +345,14 @@ static void publish_shape()
 		empty_since = 0;
 	}
 	if (memcmp(&m, &last, sizeof m) &&
-	    send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m)
+	    send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m) {
+		static bool reported;
+		if (!reported && m.h.type == DESK_SHAPE && m.count && !m.closing) {
+			printf("macbox: desktop: sent first active window layout (%u regions)\n", (unsigned)m.count);
+			reported = true;
+		}
 		last = m;
+	}
 }
 
 static void *desk_input_func(void *arg)

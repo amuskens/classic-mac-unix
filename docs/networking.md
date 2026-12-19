@@ -469,7 +469,14 @@ SCSI/Link product strings in place. Power up with the card installed.
 During Linux boot `S15bluescsi` starts a background probe. The driver
 checks for SCSI processor devices (type 3), matches the inquiry identity,
 requires a valid Wi-Fi INFO response and reads the Ethernet MAC. It
-creates `bswifi0` for the first matching adapter. Ordinary disk and CD
+prefers the first matching adapter that reports a live association at
+probe time. If none are connected it uses the first match. Only one
+`bswifi0` interface is created. Configure WiFiSSID and WiFiPassword
+on the board as described in the [BlueSCSI instructions](https://bluescsi.com/docs/WiFi-DaynaPORT).
+Linux reuses this connection without a scan, a manual join or access to
+the INI file. Check `/var/log/bluescsi-wifi.log` for the selected device
+and DHCP decision. The Wi-Fi tab shows the address when assigned.
+See [Remote Access](remote-access.md) for SSH and screen sharing. Ordinary disk and CD
 targets are skipped. The AmigaNET variant and custom inquiry identities
 are outside this driver. The adapter needs a single network owner. Use
 MacBox's normal slirp connection for Mac applications.

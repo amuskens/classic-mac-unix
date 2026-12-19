@@ -91,6 +91,7 @@ static int associated(const struct wifi_ap *ap)
 }
 static int probe(uint8_t *mac)
 {
+	int selected = -1, index = -1;
 	/* Check the kernel's device type before opening any generic device.
 	 * In particular never issue DaynaPort READ/WRITE to a disk or CD. */
 	for (int i = 0; i < 256; i++) {
@@ -107,18 +108,30 @@ static int probe(uint8_t *mac)
 		device = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
 		if (device < 0)
 			continue;
+		struct wifi_ap ap = {0};
 		uint8_t id[36] = {0}, stats[18] = {0};
 		if (command(0x12, 0, 0, id, sizeof id) == 36 && id[0] == 3 &&
-		    !memcmp(id + 8, "Dayna   SCSI/Link       ", 24) && info(&state.current) &&
+		    !memcmp(id + 8, "Dayna   SCSI/Link       ", 24) && info(&ap) &&
 		    command(9, 0, 0, stats, sizeof stats) == 18 && !(stats[0] & 1) &&
 		    memcmp(stats, "\0\0\0\0\0\0", 6)) {
-			memcpy(mac, stats, 6);
-			fprintf(stderr, "BlueSCSI: DaynaPort on %s\n", path);
-			return 1;
+			fprintf(stderr, "BlueSCSI: DaynaPort on %s (%s)\n", path,
+			        associated(&ap) ? "connected" : "no association");
+			/* Two boards can be on the bus. Prefer a firmware connection
+			 * without sending a join or enabling an unused interface. */
+			if (selected < 0 || associated(&ap)) {
+				if (selected >= 0) close(selected);
+				selected = device;
+				index = i;
+				memcpy(mac, stats, 6);
+				if (associated(&ap)) break;
+				continue;
+			}
 		}
 		close(device);
 	}
-	return 0;
+	device = selected;
+	if (selected >= 0) fprintf(stderr, "BlueSCSI: using /dev/sg%d\n", index);
+	return selected >= 0;
 }
 static int setup_tap(uint8_t *mac)
 {
@@ -254,8 +267,11 @@ static void lease(void)
 		return;
 	lease_pending = 0;
 	struct ifreq eth = {.ifr_name = "eth0"};
-	if (!auto_dhcp || !ioctl(net, SIOCGIFADDR, &eth))
+	if (!auto_dhcp || !ioctl(net, SIOCGIFADDR, &eth)) {
+		fprintf(stderr, "BlueSCSI: DHCP skipped (%s)\n", auto_dhcp ? "eth0 has IPv4" : "disabled");
 		return;
+	}
+	fprintf(stderr, "BlueSCSI: requesting DHCP on " WIFI_IF "\n");
 	dhcp = fork();
 	if (!dhcp) {
 		execl("/sbin/udhcpc", "udhcpc", "-f", "-i", WIFI_IF, "-n", "-q", "-t", "5", "-s",
@@ -300,8 +316,10 @@ static void update(void)
 		} else if (now() >= deadline)
 			state.state = WIFI_JOIN_FAILED;
 	}
-	if (changed)
+	if (changed) {
+		fprintf(stderr, "BlueSCSI: adapter associated\n");
 		lease_pending = 1;
+	}
 }
 static int run(void)
 {
@@ -353,8 +371,10 @@ static int run(void)
 			uint8_t data[6144] = {0};
 			int n = command(8, 0, 0, data, sizeof data);
 			if (receive_frames(data, n) < 0) {
-				if (++failures >= 5)
+				if (++failures >= 5) {
+					fprintf(stderr, "BlueSCSI: five failed frame reads, stopping\n");
 					break;
+				}
 				rx = now() + 500;
 			} else {
 				failures = 0;

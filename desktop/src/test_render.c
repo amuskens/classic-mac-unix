@@ -495,7 +495,7 @@ int main(int argc, char **argv)
 	wm_shape(app, &preview);
 	CHECK(wm_front() == prior_front && pix[200*W+350] == C_RED && pix[8*W+120] != C_RED,
 	      "cold launch shows only splash without focus");
-	CHECK(wm_timeout(t) >= 0 && wm_timeout(t) <= 100, "launch animation scheduled");
+	CHECK(wm_timeout(t) > 0 && wm_timeout(t) <= 500, "launch sleeps between animation frames");
 	check_consistent("starting app");
 	struct desk_shape shape = { .count = 2, .rects = {{-10, 30, 180, 110}, {300, 450, 900, 700}} };
 	wm_shape(app, &shape);

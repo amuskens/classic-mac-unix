@@ -210,11 +210,14 @@ static int fb_init(const char *dev)
 	return 0;
 }
 
+static void remote_damage(Rect r);
 void plat_present(Rect r)
 {
-	if (!shadow || rect_empty(r))
+	if (rect_empty(r))
 		return;
 	r = rect_isect(r, rect_make(0, 0, screen.w, screen.h));
+	remote_damage(r);
+	if (!shadow) return;
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
 	if (wm_rgb) {
 		for (int y = r.y0; y < r.y1; y++) {
@@ -282,6 +285,13 @@ static int key_char(int code, int shift)
 
 static int users_active(void);
 static void user_input(int code, int ch);
+
+static int session_admin(void);
+#include "remote.h"
+static void remote_damage(Rect r)
+{
+	if (viewer >= 0) rf.dirty = rect_union(rf.dirty,r);
+}
 
 static void handle_input(int fd, int monotonic)
 {
@@ -478,6 +488,7 @@ void plat_event(Win *w, struct desk_event *ev)
 			box_event(w, ev);
 			if (ev->kind != DESK_EV_CLOSE) return;
 		}
+		if (w->kind == WK_REMOTE) remote_event(ev);
 		if (w->kind == WK_TCPIP) tcp_event(w, ev);
 		if (ev->kind == DESK_EV_CLOSE) {
 			if (w == about_win)
@@ -488,7 +499,7 @@ void plat_event(Win *w, struct desk_event *ev)
 		}
 		return;
 	}
-	if (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MOUSE_UP) ev->mods = mods;
+	if (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MOUSE_UP) ev->mods = mods | rf.mods;
 	if (ev->kind == DESK_EV_KEY) w->ev_keys++;
 	else if (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MOUSE_UP) w->ev_buttons++;
 	else if (ev->kind == DESK_EV_MOUSE_MOVE) w->ev_moves++;
@@ -1393,6 +1404,7 @@ void plat_command(int cmd)
 	case CMD_AUDIO: sound_open(); break;
 	case CMD_SNAPSHOTS: spawn("desk snapshots"); break;
 	case CMD_BOX: box_open(sess_uid, NULL, session_admin()); break;
+	case CMD_REMOTE: remote_open(); break;
 	case CMD_TCPIP: {
 		tcp_open(session_admin());
 		break;
@@ -1654,8 +1666,9 @@ int desk_server_main(int argc, char **argv)
 	}
 	if (login) user_page(U_LOGIN);
 	else sound_init();
+	remote_init();
 	while (!quit_flag) {
-		struct pollfd pf[1 + MAX_INPUTS + MAX_CLIENTS];
+		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
 		for (int i = 0; i < ninputs; i++)
@@ -1673,7 +1686,9 @@ int desk_server_main(int argc, char **argv)
 			if (t < 0) t = 0;
 			if (timeout < 0 || t < timeout) timeout = t;
 		}
-		int r = poll(pf, n, timeout);
+		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
+		pf[n] = remote_poll();
+		int r = poll(pf, n+1, timeout);
 		if (child_flag) {
 			child_flag = 0;
 			int status;
@@ -1688,6 +1703,12 @@ int desk_server_main(int argc, char **argv)
 					else preload.retry = 0;
 					preload.idle = now_ms() + 30000;
 				}
+				if (child == ssh_pid) {
+					ssh_pid = 0;
+					remote_apply(0);
+					remote_error = "SSH stopped. Check the desktop log.";
+					remote_draw();
+				}
 				tcp_reaped(child, status);
 			}
 		}
@@ -1696,6 +1717,7 @@ int desk_server_main(int argc, char **argv)
 			dump_stats();
 		}
 		if (r > 0) {
+			if (pf[n].revents) remote_service(pf[n],now_ms());
 			if (pf[0].revents & POLLIN)
 				accept_client();
 			for (int i = 1; i < first_client; i++)
@@ -1711,6 +1733,7 @@ int desk_server_main(int argc, char **argv)
 				}
 		}
 		now = now_ms();
+		remote_started();
 		wm_tick(now);
 		users_tick(now);
 		preload_tick(now);
@@ -1721,6 +1744,7 @@ int desk_server_main(int argc, char **argv)
 			about_next = now + 2000;
 		}
 	}
+	remote_apply(0);
 	LOG("quitting");
 	for (int i = 0; i < ninputs; i++)
 		ioctl(input_fds[i], EVIOCGRAB, 0);

@@ -46,6 +46,7 @@ static void context_open(void)
 		else context_add("Move to Trash", F_TRASH, f & FC_EDIT);
 	} else {
 		context_add("New Folder...", F_NEW, f & FC_EDIT);
+		context_add("Get Info", F_INFO, 1);
 		context_add("Paste", F_PASTE, f & FC_PASTE);
 		context_add("Select All", F_ALL, 1);
 		context_add("-", 0, 0);
@@ -55,8 +56,16 @@ static void context_open(void)
 		context_add("Connect to Server...", F_CONNECT, 1);
 	}
 	int width = 168, height = m->n * ITEM_H + 2;
+	for (int i = 0; i < m->n; i++) {
+		const char *key = shortcut(m->items[i].cmd);
+		if (!key) continue;
+		int need = gfx_text_width(m->items[i].label, 1) + 52 +
+		           gfx_text_width(gfx_rom_fonts() ? "\021" : "Cmd+", 1) + gfx_text_width(key, 1);
+		if (need > width) width = need;
+	}
 	int x = drag_dx + 4, y = drag_dy + 3;
 	if (x + width >= wm_screen->w) x = drag_dx - width - 4;
+	if (x < 1) x = 1;
 	if (y + height >= wm_screen->h) y = wm_screen->h - height - 2;
 	if (y < MENUBAR_H) y = MENUBAR_H;
 	m->box = rect_make(x, y, width, height);

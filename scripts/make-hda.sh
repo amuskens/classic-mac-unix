@@ -66,6 +66,7 @@
 #             start in 256 colours instead of 256 grays
 #   MAC_APPS  0: do not install Linux Terminal and Linux Toolbox into the
 #             macbox volume (default 1; scripts/install-mac-apps.sh)
+#   REMOTE_KEY  optional Ed25519 public key for mac (run scripts/build-remote.sh first)
 #   E2FSCK    static m68k e2fsck for the root (default out/e2fsck/e2fsck,
 #             built by scripts/build.sh); /init runs "e2fsck -p" on it
 #
@@ -149,6 +150,13 @@ if [ "$root_name" != "Linux root" ]; then
     touch "$work/relative-root"
 fi
 cp "$e2fsck" "$work/e2fsck"
+cp desktop/blue-ridge-{640,800}.idx "$work/"
+if [ -n "${REMOTE_KEY:-}" ]; then
+    ssh-keygen -lf "$REMOTE_KEY" >/dev/null
+    awk 'NR != 1 || $1 != "ssh-ed25519" || $2 !~ /^[A-Za-z0-9+\/=]+$/ {exit 1}
+         {print $1, $2} END {if (NR != 1) exit 1}' "$REMOTE_KEY" > "$work/authorized_keys"
+    cp out/remote/dropbearmulti "$work/dropbearmulti"
+fi
 if [ -n "${APPBASE:-}" ]; then
     cp -c "$APPBASE" "$work/appbase.dsk" 2>/dev/null || cp "$APPBASE" "$work/appbase.dsk"
 fi
@@ -204,6 +212,15 @@ docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_D
   [ "$ROOTSHELL" = 1 ] || rm -f etc/rootshell
   [ -n "$RAMSIZE" ] && sed -i "s|^ramsize .*|ramsize $RAMSIZE|" etc/macbox/prefs
   printf "/dev/root\t/\text2\trw,noatime\t0 1\n" > etc/fstab
+  if [ -f /w/authorized_keys ]; then
+    install -m 755 /w/dropbearmulti usr/sbin/dropbear
+    ln -s dropbear usr/sbin/dropbearkey
+    install -D -m 644 /w/authorized_keys etc/remote/authorized_keys
+    echo "quadra-remote:x:781:mac" >> etc/group
+    echo 7 > etc/remote/mode
+  fi
+  mkdir -p usr/share/desktop
+  install -m 644 /w/blue-ridge-*.idx usr/share/desktop/
   install -m 755 /w/e2fsck sbin/e2fsck
   ln -sf /proc/mounts etc/mtab        # e2fsck checks whether / is mounted
   mke2fs -q -t ext2 -b 1024 -m 0 -L aux68root -d /r /w/rootfs.ext2 ${ROOT_MB}M

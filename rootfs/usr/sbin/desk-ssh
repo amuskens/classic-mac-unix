@@ -1,0 +1,14 @@
+#!/bin/sh
+# Foreground child of the desktop. Each writable test disk gets its own host key.
+set -eu
+umask 077
+cd /etc/remote
+test -s authorized_keys
+if [ ! -s hostkey ]; then
+    rm -f hostkey.new hostkey.new.pub
+    /usr/sbin/dropbearkey -t ed25519 -f hostkey.new >/dev/null
+    mv hostkey.new hostkey
+    mv hostkey.new.pub hostkey.pub
+    chmod 644 hostkey.pub
+fi
+exec /usr/sbin/dropbear -F -w -G quadra-remote -D /etc/remote -r /etc/remote/hostkey -P /run/desk/ssh.pid -p 22

@@ -42,6 +42,8 @@ try:
     d.sh("cd /root && tar xf /dev/sdd && chmod 700 wifi-mock; "
          "/root/wifi-mock run --no-dhcp >/tmp/mocklog 2>&1 & true")
     check("DaynaPort TAP", d.wait_log("/tmp/mocklog", "bswifi0 ready", 20))
+    check("Prefer firmware-connected second adapter before scan or join",
+          "Guest" in d.sh("bluescsi-wifi status") and "using /dev/sg1" in d.sh("cat /tmp/mocklog"))
     check("Set test address", "192.0.2.2" in d.sh("ifconfig bswifi0 192.0.2.2 netmask 255.255.255.0 up; "
                                                  "ifconfig bswifi0"))
     check("Non-root denied", "unavailable" in d.sh("su mac -c 'bluescsi-wifi scan' 2>&1"))

@@ -668,6 +668,17 @@ through uncompressed 24-bit BMPs in `~/Pictures` up to 4096 by 4096 pixels.
 The desktop scales a picture to fill the screen. Save stores the choice in
 `~/.desktop-patterns`. Cancel restores the previous background.
 
+Disk builds include **Blue Ridge** for 640×480 and 800×600 colour displays.
+Finder uses it when no preference exists. Select Blue Ridge to return to
+the wallpaper or Restore Default for the traditional pattern, then Save.
+The wallpaper adds one byte per desktop pixel to Finder's working set
+(288 KiB at 640×480). Other display sizes and monochrome configurations
+keep their patterns. The original [artwork](branding/blue-ridge.png) was
+generated using the Copland emblem and Ken Thomas's public-domain
+[Blue Ridge Mountains photograph](https://commons.wikimedia.org/wiki/File:Blue_Ridge_Mountains-27527-1.jpg)
+as references. The build uses the two precomputed indexed rasters.
+See `desktop/tools/mkwall.c` for the regeneration commands.
+
 Choose **System Profiler** in the top-left menu for a read-only snapshot of
 RAM, CPU, SCSI controllers and devices, floppy drives, expansion slots,
 displays, networking and input devices. Use the arrow keys or Page Down to
@@ -680,13 +691,13 @@ does not by itself establish that a MacBox is using it.
 |---|---|
 | Open an item or its enclosing folder | Double-click or Command-O, Command-Up for the parent |
 | Make a folder, rename, close | Command-N, Return, Command-W |
-| Inspect or find | Command-I shows size, modified time, Unix mode and owner. Command-F selects a matching name in this folder. |
+| Inspect or find | Command-I with no selection inspects the folder. For files, Command-I shows size, modified time, Unix mode and owner. Command-F selects a matching name in this folder. |
 | Select items | Arrow keys, Shift-click, Command-A for all, Escape to clear |
 | Resize | Drag the overlapping squares in the lower-right corner of a folder, Terminal or text window. Drag the scroll thumb in a folder to browse its contents. |
 | Spring-loaded folders | Drag over a background Finder window to raise it. Hold over a folder or either Trash icon for about a second. The target highlights, flashes twice and opens. Keep dragging to browse deeper. Release to drop or press Escape to cancel. Temporary windows close when the drag ends, except for the destination. |
 | Move or copy | Drag between folders on the same filesystem to move, drag across filesystems or Option-drag to copy, Command-D to duplicate. Use Command-X to cut or Command-C to copy one or more items, then Command-V to paste. Cut leaves each original in place until pasted. |
 | Arrange icons | Drag to a free spot in icon view. Special > Clean Up resets positions. |
-| Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop to create an alias. The original stays in place. Command-M makes an alias in the current folder. |
+| Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop to create an alias. The original stays in place. Command-L makes an alias in the current folder. |
 | Use an alias | Double-click the arrow-badged icon to launch its target. Moving the original can break the symbolic link. Sending the alias to Trash leaves the original intact. |
 | Discard or restore | Drag to Trash or Command-Backspace. Select an item in Trash and use File > Put Away (Command-Y), or drag it to another folder. |
 | Erase discarded files | Special > Empty Trash, then confirm. Escape cancels. |
@@ -695,7 +706,7 @@ Hold the mouse still for 450 ms, Control-click or right-click to open
 a shortcut menu. Drag before the hold expires to move an icon. On an
 item, choose Get Info, Copy Pathname, Rename or Sharing. On a folder,
 Paste Into Folder works without opening it. On empty space, choose
-New Folder, Paste, Open Terminal Here or Connect to Server. Escape
+Get Info for the current folder, New Folder, Paste, Open Terminal Here or Connect to Server. Escape
 dismisses the menu.
 
 **File > Sharing** copies the selection to Mac Share (`~/Mac`, the MacBox
@@ -904,7 +915,8 @@ integration branch's version for the benchmark).
 ### Control Panels
 
 In Linux Finder, Apple menu > Control Panels lists only native settings
-for Network, Displays, MacBox, Desktop Patterns and Sound. Network groups
+for Network, Displays, MacBox, Desktop Patterns, Sound, Users, Accessibility,
+Snapshots and [Remote Access](remote-access.md). Each has its own icon. Network groups
 settings by device. Each Ethernet card has a separate tab. See
 [Networking](networking.md#network-control-panel) for details.
 

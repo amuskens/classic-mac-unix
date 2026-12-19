@@ -73,11 +73,16 @@ uint16 ROMVersion;
 
 static uint32 find_rom_data(uint32 start, uint32 end, const uint8 *data, uint32 data_len)
 {
-	uint32 ofs = start;
-	while (ofs < end) {
-		if (!memcmp((void *)(ROMBaseHost + ofs), data, data_len))
-			return ofs;
-		ofs++;
+	// End limits candidate starts. Keep comparisons inside the actual ROM.
+	if (!data_len || data_len > ROMSize) return 0;
+	if (end > ROMSize - data_len + 1) end = ROMSize - data_len + 1;
+	while (start < end) {
+		const uint8 *p = (const uint8 *)memchr(ROMBaseHost + start, data[0], end - start);
+		if (!p) break;
+		start = p - ROMBaseHost;
+		if (data_len == 1 || (p[1] == data[1] && !memcmp(p, data, data_len)))
+			return start;
+		start++;
 	}
 	return 0;
 }

@@ -39,6 +39,7 @@
 #include <link.h>
 #include <string>
 #include <vector>
+#include "snapshot_page.h"
 
 #include "cpu_emulation.h"
 #include "main.h"
@@ -1198,6 +1199,12 @@ static bool write_snapshot(const std::string &name, std::vector<out_chunk> &chun
 
 	// State area
 	SnapBuf st;
+	// Reserve the complete serialized state once. Growing past the screen
+	// chunk used to allocate and copy another full screen on small machines.
+	size_t state_bytes = 0;
+	for (const auto &chunk : chunks_out)
+		state_bytes += 8 + ((chunk.b.v.size() + 3) & ~size_t(3));
+	if (state_bytes <= SNAP_STATE_MAX) st.v.reserve(state_bytes);
 	for (size_t i = 0; i < chunks_out.size(); i++) {
 		uint32 n = chunks_out[i].b.v.size();
 		st.put(chunks_out[i].tag, 4);
@@ -1225,18 +1232,13 @@ static bool write_snapshot(const std::string &name, std::vector<out_chunk> &chun
 	}
 	bool ok = write_full(fd, &st.v[0], st.v.size(), h.state_off);
 
+	const double state_done = mono_now();
 	// RAM + ROM area: skip zero pages, batch runs of non-zero pages
 	uint64 s1 = 0, s2 = 0;
 	uint32 nonzero = 0, run_start = 0, run_len = 0;
 	for (uint32 a = 0; ok && a < h.ram_len; a += 4096) {
 		const uint32 *w = (const uint32 *)a;
-		uint32 any = 0;
-		for (int k = 0; k < 1024; k++) {
-			uint32 v = w[k];
-			any |= v;
-			s1 += v; s2 += s1;
-		}
-		if (any) {
+		if (snapshot_page(w, s1, s2)) {
 			nonzero++;
 			if (run_len && run_start + run_len == a && run_len < 256 * 1024)
 				run_len += 4096;
@@ -1258,6 +1260,7 @@ static bool write_snapshot(const std::string &name, std::vector<out_chunk> &chun
 	strncpy(h.app, app.c_str(), sizeof h.app - 1);
 	h.crc = 0;
 	h.crc = snapshot_crc32(0, &h, sizeof h);
+	const double ram_done = mono_now();
 	ok = ok && write_full(fd, &h, sizeof h, 0) && fsync(fd) == 0;
 	close(fd);
 	if (!ok) {
@@ -1269,6 +1272,9 @@ static bool write_snapshot(const std::string &name, std::vector<out_chunk> &chun
 		fprintf(stderr, "macbox: snapshot: cannot rename it to %s/%s: %s\n", snap_dir.c_str(), path, strerror(errno));
 		return false;
 	}
+	printf("macbox: snapshot phases (ms): state %u, RAM and ROM %u, header and sync %u\n",
+	       (unsigned)((state_done-t0)*1000), (unsigned)((ram_done-state_done)*1000),
+	       (unsigned)((mono_now()-ram_done)*1000));
 	printf("macbox: snapshot %016llx written to %s/%s in %.2f s: RAM+ROM %u KB (%u KB non-zero), state %u bytes, front app \"%s\"\n",
 	       (unsigned long long)snap_id, snap_dir.c_str(), path, mono_now() - t0, (unsigned)(h.ram_len >> 10), nonzero * 4,
 	       (unsigned)h.state_len, h.app);

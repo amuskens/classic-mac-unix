@@ -304,20 +304,19 @@ static bool is_target(uint32 off) { return rom_targets[off >> 4] & (1 << ((off >
 static void scan_rom_targets(void)
 {
 	rom_targets = (uint8 *)calloc(ROMSize / 16 + 1, 1);
-	const uint8 *r = ROMBaseHost;
-	for (uint32 o = 0; o + 6 <= ROMSize; o += 2) {
-		uint16 w = (r[o] << 8) | r[o + 1];
-		int16 d16 = (int16)((r[o + 2] << 8) | r[o + 3]);
-		int32 d32 = (int32)((r[o + 2] << 24) | (r[o + 3] << 16) | (r[o + 4] << 8) | r[o + 5]);
+	// ROM is word-aligned. Only fetch extension words for instructions
+	// that actually use a displacement. Most words are not branches.
+	const uint16 *r = (const uint16 *)ROMBaseHost;
+	for (uint32 o = 0; o + 6 <= ROMSize; o += 2, r++) {
+		uint16 w = ntohs(r[0]);
 		if ((w & 0xf000) == 0x6000) {
 			int8 d8 = w & 0xff;
-			if (d8 == 0) mark(o + 2 + d16);
-			else if (d8 == -1) mark(o + 2 + d32);
+			if (d8 == 0) mark(o + 2 + (int16)ntohs(r[1]));
+			else if (d8 == -1) mark(o + 2 + ((uint32)ntohs(r[1]) << 16) + ntohs(r[2]));
 			else mark(o + 2 + d8);
-		} else if ((w & 0xf0f8) == 0x50c8) {		// DBcc Dn,d16
-			mark(o + 2 + d16);
-		} else if (w == 0x4efa || w == 0x4eba || w == 0x487a || (w & 0xf1ff) == 0x41fa) {
-			mark(o + 2 + d16);			// JMP/JSR/PEA/LEA (d16,PC)
+		} else if ((w & 0xf0f8) == 0x50c8 || w == 0x4efa || w == 0x4eba ||
+		           w == 0x487a || (w & 0xf1ff) == 0x41fa) {
+			mark(o + 2 + (int16)ntohs(r[1])); // DBcc or PC-relative JMP/JSR/PEA/LEA
 		}
 	}
 }

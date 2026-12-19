@@ -509,7 +509,8 @@ static void draw_desktop(Rect clip)
 static const char *shortcut(int cmd)
 {
 	static const char *keys[] = {
-	    [F_HD - F_NEW] = "Shift+C",	     [F_HOME - F_NEW] = "Shift+H", [F_APPS - F_NEW] = "Shift+A",
+	    [F_ALIAS - F_NEW] = "L", [F_PARENT - F_NEW] = "Up", [F_PUTBACK - F_NEW] = "Y",
+	    [F_TRASH - F_NEW] = "Delete", [F_HD - F_NEW] = "Shift+C",	     [F_HOME - F_NEW] = "Shift+H", [F_APPS - F_NEW] = "Shift+A",
 	    [F_DESKTOP - F_NEW] = "Shift+D", [F_DOCS - F_NEW] = "Shift+O", [F_DOWNLOADS - F_NEW] = "Opt+L",
 	    [F_NETWORK - F_NEW] = "Shift+K", [F_CONNECT - F_NEW] = "K",
 	    [F_GO - F_NEW] = "Shift+G",	     [F_SEARCH - F_NEW] = "Space", [F_PATH - F_NEW] = "Opt+C",
@@ -518,6 +519,7 @@ static const char *shortcut(int cmd)
 	    [F_NEW - F_NEW] = "N",	     [F_INFO - F_NEW] = "I",	   [F_OPEN - F_NEW] = "O",
 	    [F_DUP - F_NEW] = "D",	     [F_FIND - F_NEW] = "F",	   [F_COPY - F_NEW] = "C",
 	    [F_PASTE - F_NEW] = "V",	     [F_ALL - F_NEW] = "A",	   [F_REFRESH - F_NEW] = "R"};
+	if (finder && cmd == CMD_CLOSE) return "W";
 	if (cmd == CMD_QUIT) return "Q";
 	if (cmd == F_CUT) return "X";
 	return (finder || terminal) && cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
@@ -709,6 +711,8 @@ static Rect item_rect(Menu *m, int k)
 	return rect_make(m->box.x0 + 1, m->box.y0 + 1 + k * ITEM_H, m->box.x1 - m->box.x0 - 2, ITEM_H);
 }
 
+#include "panel_icons.h"
+
 static void draw_menu(Rect clip, Menu *m, int hit)
 {
 	Surface *s = wm_screen;
@@ -730,6 +734,10 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 		if (it->cmd == CMD_CONTROLS) {
 			for (int j = 0; j < 5; j++)
 				gfx_vline(s, ir.x1 - 11 + j, ir.y0 + 4 + j, ir.y0 + 13 - j, on ? C_WHITE : C_BLACK);
+		}
+		if (m == &panels && it->cmd != CMD_AUDIO && it->cmd != CMD_DISPLAY && it->cmd != CMD_TCPIP) {
+			panel_icon(s, it->cmd, ir.x0 + 5, ir.y0 + 1, on);
+			left = ir.x0 + 26;
 		}
 		if (it->cmd == CMD_AUDIO) {
 			int x = ir.x0 + 5, y = ir.y0 + 8;
@@ -763,11 +771,11 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 		}
 		gfx_text(s, left, ir.y0 + 12, it->label,
 			 !it->enabled ? C_GRAY3 : on ? C_WHITE : C_BLACK, 1);
-		const char *key = m == &popup.menu ? NULL : shortcut(it->cmd);
+		const char *key = m == &popup.menu && popup.tile >= 0 ? NULL : shortcut(it->cmd);
 		if (key) {
 			const char *prefix = gfx_rom_fonts() ? "\021" : "Cmd+";
 			int x = ir.x1 - 10 - gfx_text_width(key, 1) - gfx_text_width(prefix, 1);
-			int ink = on ? C_WHITE : C_BLACK;
+			int ink = !it->enabled ? C_GRAY3 : on ? C_WHITE : C_BLACK;
 			x = gfx_text(s, x, ir.y0 + 12, prefix, ink, 1);
 			gfx_text(s, x, ir.y0 + 12, key, ink, 1);
 		}
@@ -846,6 +854,7 @@ static void draw_window(Win *w, Rect clip)
 /* MacBox launch animation and optional application splash. */
 static unsigned animation;
 static uint32_t next_frame;
+static int launch_period(void) { return wm_effects ? 65 : 500; }
 static Win *starting(void)
 {
 	for (int i = wm_nwins - 1; i >= 0; i--)
@@ -862,7 +871,7 @@ static int launch_contains(int x, int y)
 static int frame_delay(uint32_t now)
 {
 	int delay = (int)(next_frame - now);
-	return delay > 0 && delay <= 100 ? delay : 0;
+	return delay > 0 && delay <= launch_period() ? delay : 0;
 }
 
 /* A MacBox may have several disjoint windows and a transparent desktop. */
@@ -1667,6 +1676,7 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"Users...", CMD_USERS, 1};
 	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Accessibility...", F_ACCESS, 1};
 	panels.items[panels.n++] = (MenuItem){"Snapshots...", CMD_SNAPSHOTS, 1};
+	panels.items[panels.n++] = (MenuItem){"Remote Access...", CMD_REMOTE, 1};
 	int h = panels.n * ITEM_H + 2, y = parent.y0 - 1;
 	if (y + h >= wm_screen->h) y = wm_screen->h - h - 1;
 	panels.box = rect_make(parent.x1, y, width, h);
@@ -3026,7 +3036,7 @@ void wm_tick(uint32_t now)
 	}
 	Win *launch = starting();
 	if (launch && !frame_delay(now)) {
-		next_frame = now + 65;
+		next_frame = now + launch_period();
 		animation++;
 		if (show_dock()) {
 			Dock d;
