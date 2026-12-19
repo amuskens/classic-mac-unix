@@ -103,8 +103,8 @@ static void dock_layout(Dock *d)
 	d->rise = 0;
 	if (pending) {
 		/* Two parabolic hops, then a short pause. Only repaint this slot. */
-		static const uint8_t heights[] = {0, 13, 23, 30, 34, 35, 34, 30, 23, 13,
-						  0, 9, 15, 17, 15, 9, 0, 0, 0, 0};
+		static const uint8_t heights[] = {0, 6, 12, 15, 17, 18, 17, 15, 12, 6,
+						  0, 4, 8, 9, 8, 4, 0, 0, 0, 0};
 		d->rise = heights[animation % sizeof heights];
 		int size = d->pitch > 34 ? 32 : d->pitch - 2;
 		int top = d->box.y1 - 7 - size - d->rise;

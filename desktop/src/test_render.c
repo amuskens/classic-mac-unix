@@ -769,8 +769,13 @@ int main(int argc, char **argv)
 	memcpy(rest, pix + W*(H-80), W*80);
 	for (int k = 0; k < 20; k++) {
 		wm_tick(t += 100);
-		if (k == 4)
-			CHECK(memcmp(rest, pix + W*(H-80), W*80), "launch icon leaves the Dock");
+		if (k == 4 || k == 12) {
+			/* The 32-pixel tile rests seven pixels above the screen edge. */
+			int top = 0;
+			while (top < 80 && !memcmp(rest + W*top, pix + W*(H-80+top), W)) top++;
+			int rise = 80 - 7 - 32 - top;
+			CHECK(rise == (k == 4 ? 18 : 9), "launch bounce peak %d pixels", rise);
+		}
 		check_consistent("bounce");
 	}
 	CHECK(!memcmp(rest, pix + W*(H-80), W*80), "launch icon returns to baseline");
