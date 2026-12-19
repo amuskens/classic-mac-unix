@@ -109,11 +109,29 @@ static int resolve_app(char *p, MacInfo *mac)
 	free(target);
 	return ok;
 }
+static int launcher(const char *name)
+{
+	const char *suffix = strrchr(name, '.');
+	return suffix && suffix != name && !strcasecmp(suffix, ".macapp");
+}
+
+/* Keep the actual Unix name and the exact HFS path for launching. */
+static const char *display_name(const Item *i, char *out)
+{
+	if (!S_ISREG(i->st.st_mode) || !launcher(i->name)) return i->name;
+	size_t n = strlen(i->name) - 7;
+	memcpy(out, i->name, n);
+	out[n] = 0;
+	char *mark = strstr(out, "™");
+	if (mark) memmove(mark, mark+3, strlen(mark+3)+1);
+	return out;
+}
+
 static const char *kind(const Item *i)
 {
 	if (S_ISLNK(i->st.st_mode))
 		return "Alias";
-	if (!memcmp(i->mac.type, "APPL", 4))
+	if (!memcmp(i->mac.type, "APPL", 4) || (S_ISREG(i->st.st_mode) && launcher(i->name)))
 		return "Application";
 	if (!memcmp(i->mac.type, "cdev", 4))
 		return "Control Panel";
@@ -301,13 +319,14 @@ static void alias_badge(Surface *s, int x, int y, int small)
 		gfx_hline(s, x+k, x+k+1, y+k, C_BLACK);
 	}
 }
-enum { COMPUTER_ICON, FLOPPY_ICON, TRASH_ICON, FOLDER_ICON, DOCUMENT_ICON, SYSTEM_ICON, SHARE_ICON, STOCK_COUNT };
+enum { COMPUTER_ICON, FLOPPY_ICON, TRASH_ICON, FOLDER_ICON, DOCUMENT_ICON, SYSTEM_ICON, SHARE_ICON, APPLICATION_ICON, STOCK_COUNT };
 static struct MacIcon *stock[STOCK_COUNT];
-static const int stock_ids[STOCK_COUNT] = {-16482, -3998, -3993, -3999, -4000, -3983, -3978};
+static const int stock_ids[STOCK_COUNT] = {-16482, -3998, -3993, -3999, -4000, -3983, -3978, -3996};
 
 static struct MacIcon *stock_icon(Item *i)
 {
 	if (i->mac.icon) return i->mac.icon;
+	if (!strcmp(kind(i), "Application")) return stock[APPLICATION_ICON];
 	if (i->badge == B_COMPUTER) return stock[COMPUTER_ICON];
 	if (i->badge == B_FLOPPY) return stock[FLOPPY_ICON];
 	if (i->badge == B_SERVER) return stock[SHARE_ICON];
@@ -319,6 +338,13 @@ static struct MacIcon *stock_icon(Item *i)
 
 static void paint_icon(Surface *s, Item *i, int x, int y, int small)
 {
+	if (!strcmp(kind(i), "Application")) {
+		int w = small ? 16 : 32;
+		box(s, x+1, y+1, w-2, w-2, C_WHITE);
+		gfx_hline(s, x+1, x+w-1, y+w/4, C_BLACK);
+		gfx_text(s, x+(w-gfx_text_width("A", 1))/2, y+w/2+5, "A", C_BLUE, 1);
+		return;
+	}
 	if (i->badge) { device_icon(s, i->badge, x, y, small); return; }
 	if (S_ISDIR(i->st.st_mode) && i->shortcut != trash) {
 		native_folder(s, x, y, small);
@@ -513,6 +539,8 @@ static void draw_region(View *v, Rect dirty)
 			continue;
 		int fg = i->selected ? C_WHITE : C_BLACK, bg = i->selected ? C_BLACK : colors[i->label];
 		if (gfx_screen_bits == 1 && !i->selected) bg = C_WHITE;
+		char label[256];
+		const char *shown = display_name(i, label);
 		int y = r.y0 + 3;
 		if (v != views && v->mode >= F_NAME) {
 			gfx_fill(s, r, bg);
@@ -522,7 +550,7 @@ static void draw_region(View *v, Rect dirty)
 			/* Keep names readable. Drop trailing columns as space runs out. */
 			int date = w >= scaled(420), type = w >= scaled(330), size = w >= scaled(260);
 			int x = w - 16 - scaled(85 * date + 89 * type + 60 * size);
-			field_text(s, 26, y, x - 34, i->name, fg);
+			field_text(s, 26, y, x - 34, shown, fg);
 			if (size) {
 				snprintf(text, sizeof text, "%ld K", (long)((i->st.st_size + 1023) / 1024));
 				field_text(s, x, y, scaled(56), S_ISDIR(i->st.st_mode) ? "--" : text, fg);
@@ -539,7 +567,7 @@ static void draw_region(View *v, Rect dirty)
 		} else {
 			int x = (r.x0 + r.x1) / 2, small = v != views && v->mode == F_SMALL;
 			icon(s, i, x - (small ? 8 : 16), y, small);
-			finder_fit(name, i->name, r.x1 - r.x0 - 9);
+			finder_fit(name, shown, r.x1 - r.x0 - 9);
 			int len = finder_width(name);
 			y += small ? 18 : 34;
 			gfx_fill(s, rect_make(x - len / 2 - 3, y, len + 6, 16 + extra()), bg);
@@ -1810,6 +1838,7 @@ int desk_finder_main(void)
 			break;
 		if (!rc) {
 			if (network.fd >= 0) continue;
+			reveal_installed();
 			if (volumes_changed())
 				for (View *v = views; v < views + WINDOWS; v++)
 					if (v->win && (v == views || v->volume)) v->mounts_dirty = 1;

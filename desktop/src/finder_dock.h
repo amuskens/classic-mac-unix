@@ -51,7 +51,8 @@ static int save_pins(int remove_index)
 static void send_pin(Item *i, int type)
 {
 	struct desk_dock_item m = {.h = {type, sizeof m, views->win->id}};
-	snprintf(m.name, sizeof m.name, "%.47s", i->name);
+	char label[256];
+	snprintf(m.name, sizeof m.name, "%.47s", display_name(i, label));
 	char *suffix = strrchr(m.name, '.');
 	if (suffix && suffix != m.name && !strcasecmp(suffix, ".macapp")) *suffix = 0;
 	struct MacIcon *ic = stock_icon(i);
@@ -178,4 +179,34 @@ static void dock_event(View *v, struct desk_event e)
 		message(v, "This application is no longer available.");
 	else open_item(v, &item);
 	free(item.mac.icon);
+}
+
+/* A one-shot notification from desk-local. Only reveal a regular launcher
+ * inside this user's Applications folder. Never execute the marker. */
+static void reveal_installed(void)
+{
+	char marker[FIND_PATH], entry[257], path[FIND_PATH];
+	if (find_join(marker, home, ".macbox/installed")) return;
+	int fd = open(marker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) return;
+	struct stat st;
+	ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) ? read(fd, entry, sizeof entry) : -1;
+	close(fd);
+	if (n < 2 || n > 256 || entry[n-1] != '\n') return;
+	entry[n-1] = 0;
+	if (!find_name_ok(entry) || !launcher(entry) || find_join(path, APPS, entry) ||
+	    lstat(path, &st) || !S_ISREG(st.st_mode)) return;
+	for (View *v = views; v < views+WINDOWS; v++)
+		if (v->win && (v->drag >= 0 || v->dialog)) return;
+	View *folder;
+	if (locate_view(APPS, 0, 0, &folder)) return;
+	scan(folder);
+	for (int k = 0; k < folder->count; k++) {
+		if (strcmp(folder->items[k].name, entry)) continue;
+		select_one(folder, k);
+		folder->scroll = k / columns(folder);
+		draw(folder);
+		break;
+	}
+	unlink(marker);
 }
