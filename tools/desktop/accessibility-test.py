@@ -30,7 +30,14 @@ try:
     d.screen("medium")
     d.click(450, 185)
     assert size() == '4'
-    d.screen("large")
+    width, _, pixels = d.screen("large")
+    # A pixel-doubled bitmap has all vertical edges on the same x parity.
+    # Inspect only the sample label inside the preview frame.
+    edges = set()
+    for y in range(215, 254):
+        row = pixels[3*y*width:3*(y+1)*width:3]
+        edges.update(x % 2 for x in range(200, 440) if row[x] != row[x-1])
+    assert edges == {0, 1}, "missing or pixel-doubled 200% preview"
     d.key("esc")
     # Double-click the disk at its new position.
     d.click(544, 48, True)

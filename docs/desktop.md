@@ -291,6 +291,13 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   Command-minus step through sizes, and Command-0 restores 100%. Labels,
   list rows, folder summaries and path bars adjust immediately. Narrow lists
   hide trailing columns to leave room for names. Zoom the window to see more.
+  At 100%, labels use Geneva 9 from the supported Quadra ROM when available.
+  The ROM also contains Geneva 12, but lacks matching sizes for 150% and
+  200%. Those settings use Finder Sans rendered from Liberation Sans at
+  16 and 22 pixels. Each size has its own one-bit glyphs and spacing.
+  No outline renderer is needed on the Mac. See
+  [font license](../rootfs/usr/share/licenses/finder-sans.txt) and
+  [generator](../desktop/tools/mkfinderfont.py).
   The setting is stored in `~/.finder-text-size`.
 * **Magnifier.** Point at text on the desktop or in a MacBox and press
   Control-Option-Z. A still view shows the area around the pointer at 2×.

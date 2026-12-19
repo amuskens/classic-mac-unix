@@ -27,7 +27,7 @@ static void draw_accessibility(void)
 	}
 	box(s, 16, 73, 356, 47, C_WHITE);
 	const char *sample = "Macintosh HD";
-	finder_text(s, (s->w - scaled(gfx_text_width(sample, 0)))/2, 100 + extra()/4, sample, C_BLACK);
+	finder_label(s, (s->w - finder_width(sample))/2, 100 + extra()/4, sample, C_BLACK);
 	gfx_text(s, 16, 139, save_error ? "Could not save. This change lasts until logout." :
 	         "In Finder, press Command + or - to adjust, 0 to reset.", C_BLACK, 0);
 	gfx_hline(s, 16, 372, 152, C_GRAY4);

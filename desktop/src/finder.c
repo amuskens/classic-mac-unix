@@ -407,37 +407,12 @@ static void fit(char *out, const char *name, int width)
 		strcpy(out + (n > 252 ? 252 : n), "...");
 	}
 }
-static void finder_text(Surface *s, int x, int baseline, const char *text, int fg)
-{
-	if (text_size != 3) {
-		gfx_text_scaled(s, x, baseline, text, fg, 0, text_size / 2);
-		return;
-	}
-	/* Rasterize one label at native size, then expand runs of ink.
-	 * The ROM and built-in strikes use the same path. */
-	static uint8_t bits[18 * 1024];
-	Surface mask;
-	int width = gfx_text_width(text, 0) + 2;
-	if (width > 1024) width = 1024;
-	surface_init(&mask, bits, width, 18, width);
-	memset(bits, 0, width * 18);
-	gfx_text(&mask, 0, 12, text, 1, 0);
-	for (int j = 0; j < 18; j++) {
-		uint8_t *row = bits + j * width;
-		for (int i = 0; i < width;) {
-			if (!row[i]) { i++; continue; }
-			int start = i;
-			while (i < width && row[i]) i++;
-			gfx_fill(s, rect_make(x + scaled(start), baseline - 18 + scaled(j),
-			                      scaled(i) - scaled(start), scaled(j+1) - scaled(j)), fg);
-		}
-	}
-}
+#include "finder_font.h"
 static void field_text(Surface *s, int x, int y, int width, const char *value, int fg)
 {
 	char label[256];
-	fit(label, value, width * 2 / text_size);
-	finder_text(s, x, y, label, fg);
+	finder_fit(label, value, width);
+	finder_label(s, x, y, label, fg);
 }
 static Rect panel(Surface *s) { return rect_make((s->w - 360) / 2, (s->h - 126) / 2, 360, 126); }
 static void draw_region(View *v, Rect dirty)
@@ -463,7 +438,7 @@ static void draw_region(View *v, Rect dirty)
 				snprintf(text, sizeof text, "%lluK in disk       %lluK available",
 					 (unsigned long long)(fs.f_blocks - fs.f_bfree) * fs.f_frsize / 1024,
 					 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
-				if (scaled(gfx_text_width(text, 0)) > w - space - 8)
+				if (finder_width(text) > w - space - 8)
 					snprintf(text, sizeof text, "%lluK available",
 						 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
 				field_text(s, space, baseline, w - space - 8, text, C_BLACK);
@@ -487,10 +462,10 @@ static void draw_region(View *v, Rect dirty)
 		if (v->bar) {
 			gfx_hline(s, 0, w - 16, bottom(v), C_BLACK);
 			const char *path = v->volume ? "Macintosh HD" : v->path;
-			while (*path && scaled(gfx_text_width(path, 0)) > w - scaled(24) - 28)
+			while (*path && finder_width(path) > w - scaled(24) - 28)
 				path++;
-			finder_text(s, 7, h - 6 - extra()/4, "<", C_BLACK);
-			finder_text(s, scaled(24), h - 6 - extra()/4, path, C_BLACK);
+			finder_label(s, 7, h - 6 - extra()/4, "<", C_BLACK);
+			finder_label(s, scaled(24), h - 6 - extra()/4, path, C_BLACK);
 		}
 		gfx_set_clip(s, rect_isect(dirty, rect_make(0, heading(), w - 16, bottom(v) - heading())));
 	}
@@ -526,11 +501,11 @@ static void draw_region(View *v, Rect dirty)
 		} else {
 			int x = (r.x0 + r.x1) / 2, small = v != views && v->mode == F_SMALL;
 			icon(s, i, x - (small ? 8 : 16), y, small);
-			fit(name, i->name, (r.x1 - r.x0 - 9) * 2 / text_size);
-			int len = scaled(gfx_text_width(name, 0));
+			finder_fit(name, i->name, r.x1 - r.x0 - 9);
+			int len = finder_width(name);
 			y += small ? 18 : 34;
 			gfx_fill(s, rect_make(x - len / 2 - 3, y, len + 6, 16 + extra()), bg);
-			finder_text(s, x - len / 2, y + 12 + scaled(10) - 10, name, fg);
+			finder_label(s, x - len / 2, y + 12 + scaled(10) - 10, name, fg);
 		}
 	}
 	gfx_set_clip(s, all);
