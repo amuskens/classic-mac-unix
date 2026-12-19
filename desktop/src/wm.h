@@ -51,7 +51,8 @@ typedef struct Win {
 /* menu commands */
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
-       CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_AUDIO, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
+       CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_AUDIO,
+       CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_APP = 200 /* + item: the Applications menu (plat_app) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
@@ -69,6 +70,7 @@ void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
 extern int wm_effects;
 void wm_init(Surface *screen);
+void wm_private_panel(void (*draw)(Surface *), Rect bounds);
 void wm_startup(Surface *screen, uint32_t now, int painted);
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind);

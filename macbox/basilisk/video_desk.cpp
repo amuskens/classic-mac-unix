@@ -365,8 +365,9 @@ static void *desk_input_func(void *arg)
 			ADBMouseMoved(ev.x, ev.y);
 			ADBMouseUp(ev.code < 3 ? ev.code : 0);
 			break;
+		case DESK_EV_END_SESSION:
 		case DESK_EV_CLOSE: {
-			if (!desk_close_shutdown)
+			if (ev.kind == DESK_EV_CLOSE && !desk_close_shutdown)
 				break;		// (no close box: nothing sends this but a confused desk)
 			struct timespec ts;
 			clock_gettime(CLOCK_MONOTONIC, &ts);

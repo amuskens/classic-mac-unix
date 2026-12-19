@@ -5,6 +5,37 @@ in automatically as the default user `mac`. Root has no password and cannot
 log in. Administrators use `doas` with their own password. The Mac desktop
 (macbox) runs as the user who is logged in on the console, not as root.
 
+## Finder sessions
+
+Open **Apple > Control Panels > Users** to set your password. Choose at
+least eight characters using the US keyboard layout. If the initial
+account has no password, Finder also asks you to choose one the first
+time you lock, switch users or log out.
+
+Administrators can create standard or administrator accounts, reset a
+password, and disable or enable another account. These actions require
+the administrator's own password. Disabling preserves the home folder.
+Setting a new password on a disabled account enables it. The current
+account and the automatic login account cannot be disabled here.
+
+Finder's **Special** menu includes three session commands.
+
+- **Lock Screen** keeps apps running and turns off microphone sharing.
+  Enter your own password to return.
+- **Switch User** checks the next account's credentials before closing
+  the current desktop. Only one desktop runs at a time to conserve RAM.
+- **Log Out** closes the desktop and displays a login dialog.
+
+Save work before switching users or logging out. Disconnect mounted
+shares in **Go > Network** and quit visible Mac apps first. Finder asks
+the hidden console Mac to shut down normally. A new desktop starts with
+the selected Linux account's home directory and group memberships.
+
+The screen lock applies to the running desktop. Rebooting still uses
+`/etc/autologin`. Changes on an initramfs-only boot are lost at reboot.
+After building, run `python3 tools/desktop/users-test.py` from the repo
+root to test with a disposable QEMU guest and simulated audio peer.
+
 ## Accounts
 
 | account | uid | groups | home | password |

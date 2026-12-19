@@ -47,6 +47,10 @@ CFL="-Os -m68030 -static -Wall"
 
 mkdir -p "$OUT/rootfs-extra/usr/bin"
 
+# Only the desktop server checks passwords. No setuid bit.
+"$MCC" $CFL -o "$OUT/rootfs-extra/usr/bin/desk-auth" "$SRC/tools/accounts/desk-auth.c"
+m68k-linux-gnu-strip "$OUT/rootfs-extra/usr/bin/desk-auth"
+
 # ---------------------------------------------------------------- passwd
 "$MCC" $CFL -o "$OUT/rootfs-extra/usr/bin/passwd" "$SRC/tools/accounts/passwd-suid.c"
 m68k-linux-gnu-strip "$OUT/rootfs-extra/usr/bin/passwd"

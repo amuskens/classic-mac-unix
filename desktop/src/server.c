@@ -86,7 +86,7 @@ static Win *clip_win;		/* Edit > Show Clipboard */
  * window that comes forward then is not sent the clipboard (clip.c) */
 static int clip_quiet;
 static uint32_t about_next;
-static int mods;
+static int mods, input_shared;
 static Display display;
 /* -u USER: the session's user (0 = none: clients run as the server does) */
 static uid_t sess_uid;
@@ -257,8 +257,10 @@ static void input_init(void)
 			continue;
 		}
 		ioctl(fd, EVIOCGNAME(sizeof name), name);
-		if (ioctl(fd, EVIOCGRAB, 1) < 0)
+		if (ioctl(fd, EVIOCGRAB, 1) < 0) {
 			LOG("warning: cannot grab %s", path);
+			input_shared = 1;
+		}
 		LOG("input %s (%s)", path, name);
 		/* Time clicks at the input device, even when a repaint delayed poll. */
 		int clock_id = CLOCK_MONOTONIC;
@@ -277,6 +279,9 @@ static int key_char(int code, int shift)
 		return 0;
 	return (unsigned char)(shift ? upper : lower)[code];
 }
+
+static int users_active(void);
+static void user_input(int code, int ch);
 
 static void handle_input(int fd, int monotonic)
 {
@@ -303,6 +308,10 @@ static void handle_input(int fd, int monotonic)
 					wm_mouse_rel(dx, dy, now);
 					dx = dy = 0;
 				}
+				if (users_active()) {
+					if (e->code == BTN_LEFT && e->value == 1) user_input(BTN_LEFT, 0);
+					continue;
+				}
 				int b = e->code == BTN_LEFT ? 0 : e->code == BTN_RIGHT ? 1 : 2;
 				VLOG("button %d %s at %d,%d", b, e->value ? "down" : "up", wm_ptr_x, wm_ptr_y);
 				wm_button(b, e->value, now);
@@ -319,6 +328,11 @@ static void handle_input(int fd, int monotonic)
 				if (e->value) mods |= bit; else mods &= ~bit;
 			}
 			int ch = e->value ? key_char(e->code, mods & DESK_MOD_SHIFT) : 0;
+			if (users_active()) {
+				if (!input_shared && (e->value == 1 || (e->value == 2 && e->code == KEY_BACKSPACE)))
+					user_input(e->code, ch);
+				continue;
+			}
 			wm_key(e->code, e->value, ch, mods, now);
 		}
 	}
@@ -1347,10 +1361,16 @@ static int session_admin(void)
 	return !sess_uid;
 }
 
+#include "users.h"
+static int users_active(void) { return users.page != 0; }
+
 void plat_command(int cmd)
 {
 	VLOG("menu command %d", cmd);
 	switch (cmd) {
+	case CMD_USERS: case CMD_LOCK: case CMD_LOGOUT: case CMD_SWITCH_USER:
+		users_open(cmd);
+		break;
 	case CMD_SHOWCLIP:
 		if (clip_win)
 			wm_select(clip_win);
@@ -1503,9 +1523,10 @@ int desk_server_main(int argc, char **argv)
 {
 	hide_boot_mac = getenv("DESK_HIDE_BOOT_MAC") != NULL;
 	const char *fbdev = "/dev/fb0", *session = NULL;
-	int opt, boot = 0;
-	while ((opt = getopt(argc, argv, "BbvRu:s:S:f:")) != -1)
+	int opt, boot = 0, login = 0;
+	while ((opt = getopt(argc, argv, "BbvRLu:s:S:f:")) != -1)
 		switch (opt) {
+		case 'L': login = 1; break;
 		case 'B': boot = 2; break;
 		case 'b': boot = 1; break;
 		case 'R':
@@ -1529,7 +1550,9 @@ int desk_server_main(int argc, char **argv)
 	palette_init();
 	if (fb_init(fbdev) < 0)
 		return 1;
-	if (boot != 2 && listen_init() < 0)
+	if (login && (session || sess_uid || boot || strcmp(sock_path, DESK_SOCKET_DEFAULT) ||
+	              screen.w < UW || screen.h < UH)) return 2;
+	if (!login && boot != 2 && listen_init() < 0)
 		return 1;
 	struct sigaction sa = { 0 };
 	sa.sa_handler = on_signal;
@@ -1539,6 +1562,7 @@ int desk_server_main(int argc, char **argv)
 	sigaction(SIGHUP, &sa, NULL);
 	sigaction(SIGUSR1, &sa, NULL);
 	sigaction(SIGCHLD, &sa, NULL);
+	child_flag = 1; /* reap clients that exited during a desktop exec */
 	signal(SIGPIPE, SIG_IGN);
 	console_graphics(1);
 	struct sigaction fa = { 0 };
@@ -1566,7 +1590,8 @@ int desk_server_main(int argc, char **argv)
 	if (session)
 		run_session(session);
 
-	sound_init();
+	if (login) user_page(U_LOGIN);
+	else sound_init();
 	while (!quit_flag) {
 		struct pollfd pf[1 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
@@ -1613,6 +1638,7 @@ int desk_server_main(int argc, char **argv)
 		}
 		now = now_ms();
 		wm_tick(now);
+		users_tick(now);
 		tcp_tick(now);
 		sound_tick(now);
 		if (about_win && (int)(now - about_next) >= 0) {

@@ -13,7 +13,9 @@ enum { frames = 368, slots = 8 };
 static AudioQueueRef output, input;
 static AudioQueueBufferRef buffers[slots];
 static _Atomic bool busy[slots];
-static _Atomic int consent; // 0 unasked, 1 waiting, 2 granted, 3 denied
+// Low bits: 0 unasked, 1 waiting, 2 granted, 3 denied. Upper bits change
+// on each new desktop handshake, including switches within a running VM.
+static _Atomic unsigned consent;
 static uint8_t capture[slots][frames];
 static _Atomic unsigned head, tail;
 static AudioStreamBasicDescription fmt = {
@@ -65,18 +67,28 @@ static void captured(void *ctx, AudioQueueRef q, AudioQueueBufferRef b,
 
 static void requestAccess(void)
 {
-	if (consent) return;
-	consent = 1;
+	unsigned session = consent;
+	if (session & 3) return;
+	consent = session + 1;
 	dispatch_async(dispatch_get_main_queue(), ^{
+		if (consent != session + 1) return;
 		NSAlert *alert = [[NSAlert alloc] init];
 		alert.messageText = @"Allow this Copland session to use the microphone?";
 		alert.informativeText = @"Recording apps in this QEMU session can receive microphone audio. Select Off in Copland’s Sound panel to stop sharing.";
 		[alert addButtonWithTitle:@"Don’t Allow"];
 		[alert addButtonWithTitle:@"Allow"];
 		[NSApp activateIgnoringOtherApps:YES];
-		if ([alert runModal] != NSAlertSecondButtonReturn) { consent = 3; return; }
+		if ([alert runModal] != NSAlertSecondButtonReturn) {
+			unsigned waiting = session + 1;
+			atomic_compare_exchange_strong(&consent, &waiting, session + 3);
+			return;
+		}
+		if (consent != session + 1) return;
 		[AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
-				       completionHandler:^(BOOL ok) { consent = ok ? 2 : 3; }];
+				       completionHandler:^(BOOL ok) {
+			unsigned waiting = session + 1;
+			atomic_compare_exchange_strong(&consent, &waiting, session + (ok ? 2 : 3));
+		}];
 	});
 }
 
@@ -122,12 +134,14 @@ static void serve(int fd)
 		if (op == 'P') continue;
 		memset(block + 1, 128, frames);
 		block[0] = '!';
-		if (op == 'A') {
+		if (op == '?') {
+			consent = (consent & ~3u) + 4;
+		} else if (op == 'A') {
 			requestAccess();
-			block[0] = consent == 2 ? 'A' : consent == 3 ? 'X' : 'W';
+			block[0] = (consent & 3) == 2 ? 'A' : (consent & 3) == 3 ? 'X' : 'W';
 		} else if (op == 'M') {
-			if (consent == 2 && !input && !startInput()) { stopInput(); consent = 3; }
-			block[0] = consent == 2 ? 'M' : 'X';
+			if ((consent & 3) == 2 && !input && !startInput()) { stopInput(); consent |= 3; }
+			block[0] = (consent & 3) == 2 ? 'M' : 'X';
 			unsigned t = tail;
 			if (input && t != head) {
 				memcpy(block + 1, capture[t % slots], frames);

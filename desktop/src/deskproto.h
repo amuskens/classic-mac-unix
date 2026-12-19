@@ -88,6 +88,7 @@ enum {
 	DESK_EV_DOCK, /* code is the Finder pin index or DESK_DOCK_TRASH */
 	DESK_EV_MENU, /* code from finder.h */
 	DESK_EV_RESIZE, /* new content width and height in x and y */
+	DESK_EV_END_SESSION, /* ask the hidden console to perform a normal Mac shutdown */
 };
 
 /* modifier bits in desk_event.mods */

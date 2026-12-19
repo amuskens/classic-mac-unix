@@ -208,10 +208,14 @@ static Menu alternate[] = {
 	 {"Empty Trash...", F_EMPTY, 1},
 	 {"Refresh", F_REFRESH, 1},
 	 {"-", 0, 0},
+	 {"Lock Screen", CMD_LOCK, 1},
+	 {"Switch User...", CMD_SWITCH_USER, 1},
+	 {"Log Out...", CMD_LOGOUT, 1},
+	 {"-", 0, 0},
 	 {"Restart", CMD_RESTART, 1},
 	 {"Shut Down", CMD_SHUTDOWN, 1},
      },
-     6},
+     10},
 };
 static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
@@ -292,7 +296,7 @@ static void outline_show(Rect r);
 static void appmenu_update(void);
 
 /* cursor */
-static int startup, desktop_ready;
+static int startup, desktop_ready, private_panel;
 static uint32_t startup_time;
 static int cur_drawn, cur_hidden;	/* hidden: over a raw (Mac) window */
 static Rect cur_rect;
@@ -927,7 +931,7 @@ static void draw_piece(Piece *p, Rect clip)
 
 static void paint(Rect r)
 {
-	if (startup) return;
+	if (private_panel || startup) return;
 	static Region rem;
 	static Piece pieces[DESK_RECTS * MAX_WINDOWS + 12];
 	r = rect_isect(r, screen_rect());
@@ -1054,7 +1058,7 @@ static void release_input(Win *w)
 static void update_cursor_visibility(void)
 {
 	Win *f = wm_front();
-	int hide = f && !f->shaded && !workspace_overlay(wm_ptr_x, wm_ptr_y) && !launch_contains(wm_ptr_x, wm_ptr_y) &&
+	int hide = !private_panel && f && !f->shaded && !workspace_overlay(wm_ptr_x, wm_ptr_y) && !launch_contains(wm_ptr_x, wm_ptr_y) &&
 		   (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
 		   ((f->flags & DESK_WF_APP) ? app_contains(f, wm_ptr_x, wm_ptr_y)
 					     : rect_contains(f->content, wm_ptr_x, wm_ptr_y));
@@ -1574,6 +1578,7 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"MacBox...", CMD_BOX, 1};
 	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Desktop Patterns...", F_PATTERNS, 1};
 	panels.items[panels.n++] = (MenuItem){"Sound...", CMD_AUDIO, 1};
+	panels.items[panels.n++] = (MenuItem){"Users...", CMD_USERS, 1};
 	int h = panels.n * ITEM_H + 2, y = parent.y0 - 1;
 	if (y + h >= wm_screen->h) y = wm_screen->h - h - 1;
 	panels.box = rect_make(parent.x1, y, width, h);
@@ -1757,9 +1762,37 @@ static void motion_finish(void)
 	if (w) paint(win_bounds(w));
 }
 
+/* A login or password dialog is server-owned. It covers the whole
+ * display independently of client windows, polling and the Dock. */
+void wm_private_panel(void (*draw)(Surface *), Rect bounds)
+{
+	if (!draw) {
+		private_panel = 0;
+		wm_redraw_all();
+		update_cursor_visibility();
+		return;
+	}
+	int first = !private_panel;
+	if (first) {
+		motion_finish();
+		if (wm_front()) release_input(wm_front());
+		private_panel = 1;
+		update_cursor_visibility();
+	}
+	Rect dirty = first ? screen_rect() : bounds;
+	screen_begin(dirty);
+	clear_direct(dirty);
+	if (first) gfx_pattern(wm_screen, screen_rect(), desk_pat, C_DESK_FG, C_DESK_BG);
+	Surface panel;
+	surface_init(&panel, wm_screen->pix + bounds.y0*wm_screen->stride + bounds.x0,
+	             bounds.x1-bounds.x0, bounds.y1-bounds.y0, wm_screen->stride);
+	draw(&panel);
+	screen_end(dirty);
+}
+
 static void motion_start(Rect from, Rect to, int reveal_id)
 {
-	if (!wm_effects || startup || overview || tracking != TR_NONE ||
+	if (private_panel || !wm_effects || startup || overview || tracking != TR_NONE ||
 	    rect_empty(from) || rect_empty(to)) return;
 	motion_finish();
 	motion.from = from;
@@ -1874,6 +1907,7 @@ void wm_mouse_abs(int x, int y, uint32_t now)
 		return;
 	wm_ptr_x = x;
 	wm_ptr_y = y;
+	if (private_panel) { cursor_update(); return; }
 	pointer_moved(now);
 }
 
@@ -2089,6 +2123,7 @@ void wm_button(int button, int down, uint32_t now)
 	if (startup) return;
 	if (down) {
 		flash_finish();
+		if (private_panel) return;
 		motion_finish();
 		if (tracking == TR_DOCK) {
 			if (popup.visible && !rect_contains(popup.menu.box, wm_ptr_x, wm_ptr_y)) dock_dismiss();
@@ -2242,6 +2277,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 		return;
 	}
 	if (value == 1) { flash_finish(); motion_finish(); }
+	if (private_panel) return;
 	Win *w = wm_front();
 	/* Linux input codes F9, F12, Escape, Ctrl+1 through Ctrl+4. */
 	if (desktop_window() && tracking == TR_NONE && value == 1) {
@@ -2506,6 +2542,7 @@ static int poll_interval(Win *w, uint32_t now)
 
 int wm_timeout(uint32_t now)
 {
+	if (private_panel) return 250;
 	if (startup) return startup_left(now);
 	int t = (int)(clock_next - now);
 	if (!clock_next || t < 0) t = 0;
@@ -2535,6 +2572,7 @@ int wm_timeout(uint32_t now)
 
 void wm_tick(uint32_t now)
 {
+	if (private_panel) return;
 	if (startup) {
 		if (startup_left(now)) return;
 		startup = 0;
@@ -2546,6 +2584,7 @@ void wm_tick(uint32_t now)
 	if (tracking == TR_DOCK && !popup.visible && !popup.cancel &&
 	    (int)(now - popup.deadline) >= 0) dock_open();
 	if (flash.left && (int)(now - flash.next) >= 0) flash_step(now);
+	if (private_panel) return;
 	if (motion.step && (!motion.next || (int)(now - motion.next) >= 0)) {
 		if (!motion.next) motion.next = now + FRAME_MS;
 		else {
