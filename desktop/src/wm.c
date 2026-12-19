@@ -1162,8 +1162,11 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		if (x < 1) x = 1;
 		if (y < MENUBAR_H + TITLE_H) y = MENUBAR_H + TITLE_H;
 	}
-	int spring = spring_stage > DESK_DRAG_OPEN && tracking == TR_CONTENT &&
+	/* Finder opens a folder on the second mouse-down. Its source still
+	 * owns the click, even when the new window is already frontmost. */
+	int folder = tracking == TR_CONTENT && (track_win->flags & DESK_WF_FINDER) &&
 	             (flags & DESK_WF_GROW) && (flags & DESK_WF_FINDER) && track_win->cl == cl;
+	int spring = folder && spring_stage > DESK_DRAG_OPEN;
 	if (spring) {
 		x = wm_ptr_x - w/2;
 		y = wm_ptr_y - h/2;
@@ -1188,9 +1191,8 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	}
 	if (!(flags & (DESK_WF_DESKTOP | DESK_WF_RAW))) {
 		win->origin = spring ? rect_make(wm_ptr_x-16, wm_ptr_y-16, 32, 32) : icon_area(win);
-		if (spring && wm_effects) {
-			/* The folder animation borrows the outline until the pointer
-			 * moves, the user releases the button or the animation ends. */
+		if (folder && (spring || !spring_stage) && wm_effects && !private_panel && !startup && !overview) {
+			/* Only a spring-loaded folder borrows an active drag outline. */
 			outline_hide();
 			motion.from = win->origin;
 			motion.to = win_frame(win);
@@ -1948,6 +1950,7 @@ static void pointer_moved(uint32_t now)
 		if (finder_scroll) {
 			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
 		} else if (track_win->flags & DESK_WF_FINDER) {
+			if (motion.step && !spring_stage) break;
 			motion_finish();
 			outline_hide();
 			if (autohide && (wm_ptr_y == wm_screen->h - 1 || wm_ptr_y < wm_screen->h - 67)) {
@@ -2355,7 +2358,7 @@ void wm_button(int button, int down, uint32_t now)
 		return;
 	}
 	/* button up */
-	if (tracking == TR_CONTENT) motion_finish();
+	if (tracking == TR_CONTENT && spring_stage) motion_finish();
 	int tr = tracking;
 	Win *w = track_win;
 	tracking = TR_NONE;
@@ -2393,7 +2396,7 @@ void wm_button(int button, int down, uint32_t now)
 		}
 		break;
 	case TR_CONTENT:
-		outline_hide();
+		if (!motion.step) outline_hide();
 		context.released = 1;
 		w->button_down = 0;
 		send_mouse(w, DESK_EV_MOUSE_UP, button, now);

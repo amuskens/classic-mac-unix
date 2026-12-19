@@ -716,6 +716,36 @@ int main(int argc, char **argv)
 	                 deskbuf, W, NULL, WK_CLIENT);
 	guest = malloc(W * H);
 	memset(guest, C_RED, W * H);
+	/* The second Finder mouse-down creates the folder before mouse-up. */
+	move_to(W-40, 52, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, t += 40);
+	wm_button(0, 1, t += 60);
+	Win *folder = wm_create(470, 292, 32, 72, "Everything",
+	                        DESK_WF_FINDER | DESK_WF_GROW | DESK_WF_ZOOM,
+	                        guest, W, NULL, WK_CLIENT);
+	wm_damage(folder, rect_make(0, 0, 470, 292));
+	CHECK(pix[150*W+150] != C_RED, "Finder holds window content during double-click");
+	wm_tick(t += 21);
+	move_to(W-39, 53, &t);
+	wm_button(0, 0, t += 10);
+	CHECK(!desk->button_down && pix[150*W+150] != C_RED, "release preserves Finder animation");
+	uint8_t *first_frame = malloc(W * H);
+	memcpy(first_frame, pix, W * H);
+	for (int k = 0; k < 10; k++) {
+		wm_tick(t += 21);
+		if (k == 3) {
+			CHECK(pix[150*W+150] != C_RED && memcmp(first_frame, pix, W*H),
+			      "outlines expand before desktop window appears");
+			shot(dir, "09b-desktop-open");
+		}
+		check_consistent("desktop opening");
+	}
+	free(first_frame);
+	CHECK(pix[150*W+150] == C_RED, "Finder reveals window after expanding outlines");
+	wm_destroy(folder);
+	for (int k = 0; k < 10; k++) wm_tick(t += 21);
+	check_consistent("desktop closing");
 	/* Maintenance snapshots need the exact desktop framebuffer but may
 	 * never raise a splash, take focus, or animate a pending launch. */
 	Win *front = wm_front();
