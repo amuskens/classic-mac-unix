@@ -37,6 +37,45 @@ static void show(const char *s)
 	line_y += 12;
 }
 
+/* HGetFInfo and HSetFInfo take an HFileParam. Only the catalog calls
+   may use the additional fields in HFileInfo. Keep the extra space
+   allocated so a regression reports failure without damaging the stack. */
+static int check_file_info(short vref)
+{
+	union {
+		HParamBlockRec pb;
+		unsigned char bytes[sizeof(HFileInfo)];
+	} buf;
+	Str255 name = "\pfrom-mac.txt";
+	unsigned char guard[sizeof(HFileInfo) - sizeof(HFileParam)];
+	memset(guard, 0xa5, sizeof guard);
+	memset(&buf, 0, sizeof buf);
+	memcpy(buf.bytes + sizeof(HFileParam), guard, sizeof guard);
+	HFileParam *f = &buf.pb.fileParam;
+	f->ioVRefNum = vref;
+	f->ioDirID = fsRtDirID;
+	f->ioNamePtr = name;
+	if (PBHGetFInfoSync(&buf.pb) != noErr) return 0;
+	int intact = !memcmp(buf.bytes + sizeof(HFileParam), guard, sizeof guard);
+
+	/* A set must not copy the guard into the new file's extended info. */
+	memcpy(buf.bytes + sizeof(HFileParam), guard, sizeof guard);
+	f->ioFlFndrInfo.fdType = 'TEXT';
+	f->ioFlFndrInfo.fdCreator = 'ttxt';
+	f->ioDirID = fsRtDirID;
+	if (PBHSetFInfoSync(&buf.pb) != noErr) return 0;
+
+	CInfoPBRec cat = {0};
+	FXInfo empty = {0};
+	cat.hFileInfo.ioVRefNum = vref;
+	cat.hFileInfo.ioDirID = fsRtDirID;
+	cat.hFileInfo.ioNamePtr = name;
+	return PBGetCatInfoSync(&cat) == noErr && intact &&
+	       cat.hFileInfo.ioFlFndrInfo.fdType == 'TEXT' &&
+	       cat.hFileInfo.ioFlFndrInfo.fdCreator == 'ttxt' &&
+	       !memcmp(&cat.hFileInfo.ioFlXFndrInfo, &empty, sizeof empty);
+}
+
 int main(void)
 {
 	InitGraf(&qd.thePort);
@@ -106,16 +145,7 @@ int main(void)
 	hpb.fileParam.ioDirID = fsRtDirID;
 	hpb.fileParam.ioNamePtr = (StringPtr)"\pfrom-mac.txt";
 	OSErr cerr = PBHCreateSync(&hpb);
-	if (cerr == noErr) {
-		hpb.fileParam.ioFDirIndex = 0;
-		hpb.fileParam.ioDirID = fsRtDirID;
-		if (PBHGetFInfoSync(&hpb) == noErr) {
-			hpb.fileParam.ioFlFndrInfo.fdType = 'TEXT';
-			hpb.fileParam.ioFlFndrInfo.fdCreator = 'ttxt';
-			hpb.fileParam.ioDirID = fsRtDirID;
-			PBHSetFInfoSync(&hpb);
-		}
-	}
+	int info_ok = cerr == noErr && check_file_info(vref);
 	memset(&hpb, 0, sizeof hpb);
 	hpb.ioParam.ioVRefNum = vref;
 	hpb.fileParam.ioDirID = fsRtDirID;
@@ -126,8 +156,8 @@ int main(void)
 	OSErr eerr = oerr, werr = oerr;
 	long len = 0;
 	if (oerr == noErr) {
-		sprintf(out, "hello from Mac OS; from-linux.txt said: \"%s\" (read %d, create %d)\n",
-		        in, rerr, cerr);
+		sprintf(out, "hello from Mac OS; from-linux.txt said: \"%s\" (read %d, create %d)\nfile info %s\n",
+		        in, rerr, cerr, info_ok ? "PASS" : "FAIL");
 		ParamBlockRec pb;
 		memset(&pb, 0, sizeof pb);
 		pb.ioParam.ioRefNum = ref;
