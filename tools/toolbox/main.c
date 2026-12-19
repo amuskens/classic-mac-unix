@@ -1208,11 +1208,11 @@ static void Serve(long len)
 		long system;
 		int budget = 4096;
 		HParamBlockRec pb = {0};
-		Str255 path;
+		Str255 path = {0};
 		if (FindFolder(-32768, kSystemFolderType, false, &vol, &system)) { ReplySend(RTB_E_MAC); return; }
 		pb.volumeParam.ioVRefNum = vol;
 		pb.volumeParam.ioNamePtr = path;
-		pb.volumeParam.ioVolIndex = -1;
+		pb.volumeParam.ioVolIndex = 0; /* Query by volume reference, returning its name. */
 		if (PBHGetVInfoSync(&pb)) { ReplySend(RTB_E_MAC); return; }
 		Catalog(vol, 2, system, path+1, path[0], 0, &budget);
 		ReplySend(RTB_OK);
