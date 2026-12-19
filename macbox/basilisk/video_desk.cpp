@@ -179,6 +179,19 @@ static bool target_front()
 	if (!target[0]) return appmac_in_front();
 	return ReadMacInt8(0x910) == target[0] && !memcmp(Mac2HostAddr(0x911), target + 1, target[0]);
 }
+// An installed application can register a Startup Items helper that owns
+// the first dialog before the Finder launch event runs (Netscape Setup).
+// Accept only a matching product prefix and a centered startup window.
+// Keep the exact target check for idle, shutdown and subsequent events.
+static bool setup_front()
+{
+	if (!target[0] || installer) return false;
+	const unsigned len = ReadMacInt8(0x910);
+	if (len <= 6 || len > 31 || target[0] <= len - 6) return false;
+	const uint8 *name = Mac2HostAddr(0x911);
+	return !memcmp(name + len - 6, " Setup", 6) && target[1 + len - 6] == ' ' &&
+	       !memcmp(name, target + 1, len - 6);
+}
 static int app_ready;  // an application idle, a startup dialog or crash recovery
 
 // Read only bounded, individual values. QuickDraw may dispose a handle or
@@ -221,7 +234,7 @@ static void publish_shape()
 	if (preview && stalled) return;
 	// The cold producer exits before normal activation. Only sample an
 	// application window after the startup app owns the process name.
-	if (preview && (!HasMacStarted() || !target_front())) return;
+	if (preview && (!HasMacStarted() || (!target_front() && !setup_front()))) return;
 	static desk_shape last;
 	if (last.closing) return;
 	desk_shape m = {};
