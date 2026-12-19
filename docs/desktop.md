@@ -977,11 +977,19 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   Finder. File > MacBox Settings controls RAM, depth and whether a shared
   app opens in the main Finder Mac. Installed shortcuts use their private disk.
 * Installers named Install, Setup (including longer names containing those
-  words) and .sea files open a separate System 7 desktop. For CD-ROM,
+  words) and .sea files open as integrated windows on a private System 7
+  disk. The hidden main Mac starts alongside Finder on systems with at
+  least 25 MiB visible to Linux. With at least 64 MiB visible and enough
+  free space in /run, desktop login also prepares a temporary, per-user
+  Finder snapshot for small installers (1 MiB application partition plus
+  System overhead). Only fresh installs with matching memory and depth
+  can reuse it. They copy changed disk sectors into their own overlay
+  before resuming so installed applications survive cache removal.
+  Existing installation disks use their own boot state. For CD-ROM,
   .iso, .toast, .img and .dsk, open the medium and run its installer there.
   Images must be compatible with the Mac's disk or CD driver. File-backed
   images have an 800 MiB cap and require free space for a temporary copy.
-* Install onto the System 7 disk in that window. Leave it open until the
+* Install onto the default System 7 disk. Leave it open until the
   new .macapp entry appears in Mac > Applications. The Toolbox agent
   compares visible APPL files outside the System Folder every five seconds.
   Existing names are preserved. Close the installer Mac cleanly and wait

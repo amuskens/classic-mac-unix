@@ -173,6 +173,7 @@ extern const char *appmac_name(void);
 extern bool appmac_in_front(void);
 static bool integrated;
 static uint8 target[256];
+static bool installer;
 static bool target_front()
 {
 	if (!target[0]) return appmac_in_front();
@@ -230,6 +231,11 @@ static void publish_shape()
 	uint32 w = ReadMacInt32(0x9d6);
 	// Finder regains focus briefly during some launches (Photoshop).
 	static uint32 finder_since;
+	// Background Toolbox catalog polling changes CurApName on each turn.
+	// It owns no UI and must not interrupt the Finder shutdown debounce.
+	if (!stalled && target[0] && !preview && ReadMacInt8(0x910) == 13 &&
+	    !memcmp(Mac2HostAddr(0x911), "Linux Toolbox", 13)) return;
+	bool hiding_finder = false;
 	if (stalled) {
 		// A hang can precede the first idle event. Give the recovery
 		// dialog focus even if the app was only a launch preview.
@@ -242,13 +248,17 @@ static void publish_shape()
 	    !memcmp(Mac2HostAddr(0x911), "Finder", 6)) {
 		uint32 ticks = ReadMacInt32(0x16a);
 		if (!finder_since) finder_since = ticks;
-		if (ticks - finder_since < 600) return;
-		m.closing = 1;
-		desk_close_pending = true;
+		if (ticks - finder_since < (installer ? 120u : 600u)) {
+			if (!installer) return;
+			hiding_finder = true;
+		} else {
+			m.closing = 1;
+			desk_close_pending = true;
+		}
 	} else if (!target[0] && !w && !ReadMacInt32(0xa1c)) {
 		m.closing = 1;
 	} else {
-		finder_since = 0;
+		if (!installer || target_front()) finder_since = 0;
 		// MBSaveLoc: stack offset in bytes, then 28-byte menu saves.
 		uint32 p = handle_data(ReadMacInt32(0xb5c), 2);
 		int used = p ? ReadMacInt16(p) : 0;
@@ -284,7 +294,7 @@ static void publish_shape()
 	// Only the target itself can confirm that its last window closed.
 	// Debounce short transitions while the Process Manager swaps globals.
 	static uint32 empty_since;
-	if (target[0] && !preview && !m.closing && !m.count && last.count) {
+	if (target[0] && !preview && !hiding_finder && !m.closing && !m.count && last.count) {
 		if (!target_front()) {
 			empty_since = 0;
 			return;
@@ -470,6 +480,7 @@ bool DeskVideoInit(bool classic)
 	if (!parse_size(getenv("MACBOX_DESKTOP_SIZE"), &w, &h))
 		parse_size(PrefsFindString("screen"), &w, &h);
 	const char *framed = getenv("MACBOX_DESKTOP_FRAMED");
+	installer = getenv("MACBOX_INSTALLER") != NULL;
 	const char *name = getenv("MACBOX_DESKTOP_TARGET");
 	if (name && *name && strlen(name) <= 255)
 		target[0] = rtb_utf8_to_mac((const uint8 *)name, strlen(name), target+1);

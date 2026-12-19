@@ -1220,6 +1220,7 @@ static void usage(const char *prg)
 	       "  --snapshot-save FILE   take a snapshot (when: --snapshot-when finder:SECS|idle:SECS|ctl)\n"
 	       "  --snapshot-exit        exit after it (default: continue on FILE.origin.delta)\n"
 	       "  --snapshot-ctl FIFO    commands: snapshot FILE, snapshot-exit FILE, screenshot FILE, quit\n"
+	       "  --restore-install FILE seed an independent single-disk installation from Finder\n"
 	       "  --restore FILE         start from a snapshot (needs --overlay); --restore-verify\n"
 	       "  --overlay DELTA        copy-on-write disk overlay (disk N > 0: DELTA.N)\n"
 	       "  --overlay-info DELTA   print a delta file's header and exit\n"
