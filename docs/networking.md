@@ -469,9 +469,15 @@ SCSI/Link product strings in place. Power up with the card installed.
 During Linux boot `S15bluescsi` starts a background probe. The driver
 checks for SCSI processor devices (type 3), matches the inquiry identity,
 requires a valid Wi-Fi INFO response and reads the Ethernet MAC. It
-prefers the first matching adapter that reports a live association at
-probe time. If none are connected it uses the first match. Only one
-`bswifi0` interface is created. Configure WiFiSSID and WiFiPassword
+assigns the first target reporting an SSID to `bswifi0` and creates
+additional interfaces through `bswifi7`. Each has its own TAP queue,
+control socket and worker. If no target reports an SSID, probe order
+determines the first interface. The Network panel shows the SCSI ID.
+Use distinct MAC addresses on separate boards. Targets with identical
+MAC addresses are treated as aliases to avoid competing for a single
+firmware packet queue.
+
+Configure WiFiSSID and WiFiPassword
 on the board as described in the [BlueSCSI instructions](https://bluescsi.com/docs/WiFi-DaynaPORT).
 Linux reuses this connection without a scan, a manual join or access to
 the INI file. Check `/var/log/bluescsi-wifi.log` for the selected device
@@ -500,20 +506,29 @@ prompts for the password separately. Run these from a Linux terminal.
 ```sh
 doas bluescsi-wifi status
 doas bluescsi-wifi scan
+doas bluescsi-wifi -i bswifi1 status
 doas bluescsi-wifi join 'Network name'
 ifconfig bswifi0
 ```
 
-The driver waits for the requested SSID and an associated BSSID. It
-requests DHCP on association unless `nodhcp` is set or eth0 already has
-an IPv4 address. The manual Renew DHCP action can change the default
-route and DNS. Association alone does not establish internet access.
+The April 2026 firmware leaves the access-point address zeroed. An SSID
+is enough to attempt DHCP. Check the IPv4 address and test connectivity
+separately. The scan reports password requirements. The INFO response
+alone cannot distinguish open and protected networks.
 
-The Linux controls change the current connection. They do not write
-credentials to disk or update the SD card's `bluescsi.ini`. The board
-can reconnect using its own configured WiFiSSID, WiFiPassword and
-WiFiSecurity settings. The command protocol carries the passphrase to
-the board over SCSI. Use trusted hardware.
+Automatic DHCP runs one adapter at a time, skips when eth0 or any
+BlueSCSI adapter already has IPv4 and retries after failure. The
+`nodhcp` option disables it. Manual Renew DHCP can change routing and DNS.
+
+**Save password** is off by default. When checked, a manually entered
+password replaces the one saved for that SCSI host, channel, ID and LUN
+once firmware reports the requested SSID. This does not verify the lease.
+Use saved reconnects to that network and Forget deletes the file. The
+driver tries a saved profile if the board reports no SSID after 12 seconds.
+Profiles are plaintext in root-only files in `/etc/bluescsi-wifi/`. Anyone
+with offline disk access can read them. Forget a profile before moving a
+different adapter to the same SCSI address. The driver never copies the
+board's INI credentials or changes its INI file.
 
 ### Testing and diagnostics
 

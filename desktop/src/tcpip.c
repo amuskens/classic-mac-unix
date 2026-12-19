@@ -14,7 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { W = 416, TABS = 36, H = 274 + TABS };
+enum { W = 416, TABS = 36, H = 306 + TABS };
 struct adapter {
 	char name[IFNAMSIZ], title[40], driver[64];
 	int ethernet;
@@ -32,7 +32,7 @@ static char lease_name[IFNAMSIZ];
 static const Rect left = {18, 233, 122, 257}, right = {263, 233, 398, 257};
 
 static char iface[IFNAMSIZ];
-static int is_wifi(void) { return !strcmp(iface, WIFI_IF); }
+static int is_wifi(void) { return wifi_index(iface) >= 0; }
 static void address(int sock, unsigned long op, char *out)
 {
 	struct ifreq r = {0};
@@ -85,9 +85,15 @@ static struct wifi_state wifi;
 static struct wifi_request credentials;
 static int radio, field, page, pending = -1;
 static const char *notice;
-static int detected(void) { return if_nametoindex(WIFI_IF) && !access(WIFI_SOCKET, F_OK); }
+static const Rect remember = {18, 266, 158, 290}, recall = {163, 266, 276, 290}, forget = {285, 266, 398, 290};
+static int detected(void)
+{
+	struct sockaddr_un addr = {0};
+	wifi_path(wifi_index(iface), &addr);
+	return if_nametoindex(iface) && !access(addr.sun_path, F_OK);
+}
 static int working(void) { return wifi.state == WIFI_JOINING || wifi.state == WIFI_SCANNING; }
-static void clear_key(void) { explicit_bzero(credentials.key, sizeof credentials.key); }
+static void clear_key(void) { explicit_bzero(credentials.key, sizeof credentials.key); credentials.remember = 0; }
 static void disconnect_panel(void)
 {
 	clear_key();
@@ -106,7 +112,7 @@ static void query(int op)
 		request.op = op;
 		clear_key();
 	}
-	pending = wifi_request_send(&request);
+	pending = wifi_request_send(wifi_index(iface), &request);
 	explicit_bzero(&request, sizeof request);
 	if (pending < 0)
 		wifi.state = WIFI_OFFLINE;
@@ -115,23 +121,28 @@ static void query(int op)
 static void wifi_draw(Surface *s)
 {
 	char text[96];
-	gfx_text(s, 18, 24, "BlueSCSI Wi-Fi", C_BLACK, 1);
+	snprintf(text, sizeof text, "BlueSCSI ID %d", wifi.target);
+	gfx_text(s, 18, 24, text, C_BLACK, 1);
 	gfx_set_clip(s, rect_make(148, 4, 250, 27));
 	gfx_text(s, 149, 24, wifi.current.ssid[0] ? wifi.current.ssid : "Not connected", C_BLACK, 0);
 	gfx_set_clip(s, rect_make(0, 0, W, H));
 	gfx_frame(s, rect_make(18, 34, 380, 102), C_BLACK);
 	if (!wifi.count)
-		gfx_text(s, 28, 58, wifi.current.ssid[0] ? "Using the adapter connection." : "Scan for networks or enter an SSID below.", C_GRAY5, 0);
+		gfx_text(s, 28, 58, wifi.current.ssid[0] ? (wifi.from_firmware ? "Using BlueSCSI firmware settings." : "Adapter reports this network.") : "Scan for networks or enter an SSID below.", C_GRAY5, 0);
 	for (int i = 0; i < 5 && page + i < wifi.count; i++) {
 		struct wifi_ap *a = wifi.list + page + i;
 		int y = 35 + 20 * i, sel = !strcmp(a->ssid, credentials.ssid);
 		if (sel)
 			gfx_fill(s, rect_make(19, y, 305, 20), C_BLACK);
-		gfx_set_clip(s, rect_make(22, y, 183, 20));
-		gfx_text(s, 25, y + 14, a->ssid, sel ? C_WHITE : C_BLACK, 0);
+		if (a->secured) {
+			gfx_frame(s, rect_make(26, y+4, 6, 7), sel ? C_WHITE : C_BLACK);
+			gfx_fill(s, rect_make(24, y+9, 10, 7), sel ? C_WHITE : C_BLACK);
+		}
+		gfx_set_clip(s, rect_make(38, y, 151, 20));
+		gfx_text(s, 39, y + 14, a->ssid, sel ? C_WHITE : C_BLACK, 0);
 		gfx_set_clip(s, rect_make(0, 0, W, H));
-		snprintf(text, sizeof text, "%d dBm  %s", a->rssi, a->secured ? "Locked" : "Open");
-		gfx_text(s, 210, y + 14, text, sel ? C_WHITE : C_BLACK, 0);
+		snprintf(text, sizeof text, "%d dBm  %s", a->rssi, a->secured ? "Password" : "Open");
+		gfx_text(s, 191, y + 14, text, sel ? C_WHITE : C_BLACK, 0);
 	}
 	if (wifi.count > 5)
 		button(s, more, page ? "Back" : "More", pressed == 6, 0);
@@ -167,6 +178,18 @@ static void wifi_draw(Surface *s)
 		snprintf(text, sizeof text, "%s    Channel %d   %d dBm", ip, wifi.current.channel, wifi.current.rssi);
 		msg = text;
 	}
+	if (wifi.saved[0] && gfx_text_width(msg, 0) < 210) {
+		snprintf(text + 64, 32, "Saved: %.22s", wifi.saved);
+		gfx_set_clip(s, rect_make(235, 202, 163, 22));
+		gfx_text(s, 235, 219, text + 64, C_GRAY5, 0);
+		gfx_set_clip(s, rect_make(0, 0, W, H));
+	}
+	if (wifi.save_failed) msg = "Cannot update saved password.";
+	gfx_frame(s, rect_make(18, 271, 14, 14), C_BLACK);
+	if (credentials.remember) gfx_fill(s, rect_make(21, 274, 8, 8), C_BLACK);
+	gfx_text(s, 38, 283, "Save password", C_BLACK, 0);
+	button(s, recall, "Use saved", pressed == 16, !admin || working() || !wifi.saved[0]);
+	button(s, forget, "Forget", pressed == 17, !admin || working() || !wifi.saved[0]);
 	gfx_text(s, 18, 219, msg, C_BLUE, 0);
 	button(s, left, "TCP/IP", pressed == 1, 0);
 	button(s, middle, "Scan", pressed == 3, !admin || working());
@@ -192,7 +215,12 @@ static void wifi_action(int hit)
 		query(WIFI_SCAN);
 	} else if (hit == 4 || hit == 5)
 		field = hit - 3;
-	else if (hit >= 10 && page + hit - 10 < wifi.count) {
+	else if (hit == 15) credentials.remember ^= 1;
+	else if ((hit == 16 || hit == 17) && wifi.saved[0]) {
+		clear_key();
+		field = 0;
+		query(hit == 16 ? WIFI_RECALL : WIFI_FORGET);
+	} else if (hit >= 10 && hit < 15 && page + hit - 10 < wifi.count) {
 		struct wifi_ap *a = wifi.list + page + hit - 10;
 		strcpy(credentials.ssid, a->ssid);
 		clear_key();
@@ -255,7 +283,7 @@ static void describe(struct adapter *card, const char *name, int fd)
 	strcpy(card->name, name);
 	strcpy(r.ifr_name, name);
 	card->ethernet = !ioctl(fd, SIOCGIFHWADDR, &r) && r.ifr_hwaddr.sa_family == ARPHRD_ETHER;
-	int blue = !strcmp(name, WIFI_IF);
+	int blue = wifi_index(name) >= 0;
 	snprintf(path, sizeof path, "/sys/class/net/%s/wireless", name);
 	const char *kind = blue || !access(path, F_OK) ? "Wi-Fi" :
 		card->ethernet ? "Ethernet" : "Network";
@@ -271,6 +299,8 @@ static void describe(struct adapter *card, const char *name, int fd)
 static void select_tab(int i)
 {
 	disconnect_panel();
+	memset(&wifi, 0, sizeof wifi);
+	memset(&credentials, 0, sizeof credentials);
 	tab = i;
 	strcpy(iface, cards[i].name);
 	radio = is_wifi();
@@ -508,6 +538,9 @@ void tcp_event(Win *w, const struct desk_event *e)
 			hit = 4;
 		else if (rect_contains(password_box, e->x, y))
 			hit = 5;
+		else if (rect_contains(remember, e->x, y)) hit = 15;
+		else if (rect_contains(recall, e->x, y)) hit = 16;
+		else if (rect_contains(forget, e->x, y)) hit = 17;
 		else if (wifi.count > 5 && rect_contains(more, e->x, y))
 			hit = 6;
 		else if (e->x >= 19 && e->x < 325 && y >= 35 && y < 135)

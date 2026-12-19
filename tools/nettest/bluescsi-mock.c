@@ -18,14 +18,16 @@ FILE *mock_fopen(const char *path, const char *mode)
 {
 	assert(!strncmp(path, "/sys/class/scsi_generic/", 24));
 	if (strcmp(path, "/sys/class/scsi_generic/sg0/device/type") &&
-	    strcmp(path, "/sys/class/scsi_generic/sg1/device/type"))
+	    strcmp(path, "/sys/class/scsi_generic/sg1/device/type") &&
+	    strcmp(path, "/sys/class/scsi_generic/sg2/device/type"))
 		return NULL;
 	return fmemopen("3\n", 2, "r");
 }
 
-static int connected_fd;
+static int connected_fd, alias_fd;
 int mock_open(const char *path, int flags, ...)
 {
+	if (!strcmp(path, "/dev/sg2")) return alias_fd = open("/dev/null", flags);
 	if (!strcmp(path, "/dev/sg1")) return connected_fd = open("/dev/null", flags);
 	if (!strcmp(path, "/dev/sg0")) {
 		/* Two independent Linux Ethernet interfaces, like two NuBus NICs. */
@@ -37,7 +39,7 @@ int mock_open(const char *path, int flags, ...)
 		}
 		return open("/dev/null", flags);
 	}
-	assert(!strncmp(path, "/run/", 5) || !strcmp(path, "/dev/net/tun"));
+	assert(!strncmp(path, "/etc/bluescsi-wifi/", 19) || !strncmp(path, "/run/", 5) || !strcmp(path, "/dev/net/tun"));
 	return open(path, flags, 0600);
 }
 static int joined = 2, enabled, request_sent, reported;
@@ -57,6 +59,12 @@ int mock_ioctl(int fd, unsigned long op, ...)
 	va_start(args, op);
 	void *arg = va_arg(args, void *);
 	va_end(args);
+	if (op == SG_GET_SCSI_ID) {
+		struct sg_scsi_id *id = arg;
+		id->scsi_type = 3;
+		id->scsi_id = fd == alias_fd ? 6 : fd == connected_fd ? 4 : 2;
+		return 0;
+	}
 	if (op != SG_IO)
 		return ioctl(fd, op, arg);
 	sg_io_hdr_t *io = arg;
@@ -70,11 +78,11 @@ int mock_ioctl(int fd, unsigned long op, ...)
 	} else if (c[0] == 9) {
 		assert(n == 18);
 		p[0] = 2;
-		p[5] = 9;
+		p[5] = (fd == connected_fd || fd == alias_fd) ? 9 : 8;
 	} else if (c[0] == 14) {
 		enabled = c[5] == 128;
 	} else if (c[0] == 8) {
-		assert(enabled && n >= 5000);
+		assert(enabled && c[5] == 0xc0 && n >= 5000);
 		io->resid = n - 6;
 		// Two padded Ethernet frames including FCS space. The second asks
 		// for our address. A reply tests both directions through Linux.
@@ -93,6 +101,10 @@ int mock_ioctl(int fd, unsigned long op, ...)
 		}
 	} else if (c[0] == 10) {
 		assert(enabled && n >= 60 && n <= 1520 && io->dxfer_direction == SG_DXFER_TO_DEV);
+		if (p[12] == 8 && !p[13] && p[23] == 17 && p[35] == 68 && p[37] == 67) {
+			assert(fd == connected_fd);
+			fprintf(stderr, "DHCP request over SCSI\n");
+		}
 		if (p[12] == 8 && p[13] == 6 && p[21] == 2 && p[31] == 2 && p[41] == 1)
 			fprintf(stderr, "ARP round trip passed\n");
 	} else {
@@ -133,6 +145,7 @@ int mock_ioctl(int fd, unsigned long op, ...)
 			reported = joined;
 			if (joined)
 				entry(p + 2, joined == 1 ? "Orchard Lab" : "Guest", joined == 1);
+			memset(p+66, 0, 6); /* firmware lacks BSSID */
 			break;
 		case 5:
 			assert(n == 130 && io->dxfer_direction == SG_DXFER_TO_DEV && !p[128] && !p[129]);

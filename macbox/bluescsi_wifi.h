@@ -2,12 +2,26 @@
 #define BLUESCSI_WIFI_H
 /* Local root-only protocol. Only requests carry credentials. */
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 #define WIFI_SOCKET "/run/bluescsi-wifi.sock"
 #define WIFI_IF "bswifi0"
-enum { WIFI_STATUS, WIFI_SCAN, WIFI_JOIN };
+#define WIFI_MAX 8
+enum { WIFI_STATUS, WIFI_SCAN, WIFI_JOIN, WIFI_RECALL, WIFI_FORGET };
+static inline int wifi_index(const char *name)
+{
+	return !strncmp(name, "bswifi", 6) && name[6] >= '0' && name[6] < '0'+WIFI_MAX && !name[7]
+	       ? name[6]-'0' : -1;
+}
+static inline void wifi_path(int index, struct sockaddr_un *addr)
+{
+	addr->sun_family = AF_UNIX;
+	if (!index) strcpy(addr->sun_path, WIFI_SOCKET);
+	else snprintf(addr->sun_path, sizeof addr->sun_path, "/run/bluescsi-wifi%d.sock", index);
+}
 enum { WIFI_IDLE, WIFI_SCANNING, WIFI_JOINING, WIFI_SCAN_START, WIFI_JOIN_FAILED, WIFI_OFFLINE,
        WIFI_SCAN_REJECTED, WIFI_SCAN_TIMEOUT, WIFI_SCAN_POLL, WIFI_SCAN_READ, WIFI_SCAN_INVALID };
 static inline const char *wifi_message(int state)
@@ -38,7 +52,7 @@ static inline const char *wifi_message(int state)
 	}
 }
 struct wifi_request {
-	uint8_t op;
+	uint8_t op, remember;
 	char ssid[33], key[64];
 };
 struct wifi_ap {
@@ -48,12 +62,16 @@ struct wifi_ap {
 	uint8_t channel, secured;
 };
 struct wifi_state {
-	uint8_t state, count;
+	uint8_t state, count, save_failed, from_firmware;
+	int target;
+	char saved[33];
 	struct wifi_ap current, list[10];
 };
-static inline int wifi_request_send(const struct wifi_request *req)
+static inline int wifi_request_send(int index, const struct wifi_request *req)
 {
-	struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = WIFI_SOCKET};
+	struct sockaddr_un addr = {0};
+	if (index < 0 || index >= WIFI_MAX) return -1;
+	wifi_path(index, &addr);
 	int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (fd >= 0 && (connect(fd, (struct sockaddr *)&addr, sizeof addr) ||
 			send(fd, req, sizeof *req, MSG_NOSIGNAL) != sizeof *req)) {

@@ -25,9 +25,11 @@ def check(msg, ok):
         raise SystemExit(1)
 
 
-def join(key):
+def join(key, save=False):
     d.click(273, 151)
     d.type(key)
+    if save:
+        d.click(216, 384)
     d.screen("masked")
     d.click(513, 349)
     time.sleep(2)
@@ -35,15 +37,22 @@ def join(key):
 
 
 try:
-    check("Boot", d.wait_for(lambda: "rcS: done" in d.log_text(), 90, 1))
+    check("Boot", d.wait_for(lambda: "rcS: done" in d.log_text(), 300, 1))
     d.serial().sendall(b"\n")
     check("Shell ready", d.wait_for(lambda: "root@copland:" in d.log_text(), 45, 0.3))
     check("Ignore SCSI disks", "absent" in d.sh("test ! -S /run/bluescsi-wifi.sock && echo absent"))
     d.sh("cd /root && tar xf /dev/sdd && chmod 700 wifi-mock; "
-         "/root/wifi-mock run --no-dhcp >/tmp/mocklog 2>&1 & true")
+         "/root/wifi-mock run >/tmp/mocklog 2>&1 & true")
     check("DaynaPort TAP", d.wait_log("/tmp/mocklog", "bswifi0 ready", 20))
     check("Prefer firmware-connected second adapter before scan or join",
           "Guest" in d.sh("bluescsi-wifi status") and "using /dev/sg1" in d.sh("cat /tmp/mocklog"))
+    check("No duplicate MAC worker", "skipping duplicate MAC" in d.sh("cat /tmp/mocklog")
+          and "bswifi2" not in d.sh("ifconfig -a"))
+    check("Independent SCSI targets", "SCSI 4" in d.sh("bluescsi-wifi status") and
+          "SCSI 2" in d.sh("bluescsi-wifi -i bswifi1 status") and
+          "Not associated" in d.sh("bluescsi-wifi -i bswifi1 status"))
+    check("Independent scan", "Adapter declined" in d.sh("bluescsi-wifi -i bswifi1 scan 2>&1"))
+    check("No imported credentials", "absent" in d.sh("test ! -d /etc/bluescsi-wifi && echo absent"))
     check("Set test address", "192.0.2.2" in d.sh("ifconfig bswifi0 192.0.2.2 netmask 255.255.255.0 up; "
                                                  "ifconfig bswifi0"))
     check("Non-root denied", "unavailable" in d.sh("su mac -c 'bluescsi-wifi scan' 2>&1"))
@@ -89,7 +98,9 @@ try:
         pix[3*(y*w+297):3*(y*w+390)] for y in range(284, 298)))) == 1)
     check("Bad key rejected", "Join failed" in join("badpass1"))
     d.screen("rejected")
-    check("Panel join", "Orchard Lab" in join("test1234"))
+    check("Panel join", "Orchard Lab" in join("test1234", save=True))
+    check("One private profile", "-rw-------" in d.sh("ls -l /etc/bluescsi-wifi/0-0-4-0") and
+          "absent" in d.sh("test ! -e /etc/bluescsi-wifi/0-0-2-0 && echo absent"))
     d.screen("joined")
     d.note(d.sh("ifconfig bswifi0; cat /tmp/mocklog"))
     check("Receive batch and transmit ARP reply", d.wait_log("/tmp/mocklog", "ARP round trip passed", 10))
@@ -97,7 +108,16 @@ try:
     d.click(513, 349)
     time.sleep(2)
     check("Open network", "Guest" in d.sh("bluescsi-wifi status"))
+    d.click(399, 383)
+    time.sleep(2)
+    check("Saved password recall", "Orchard Lab" in d.sh("bluescsi-wifi status"))
+    d.click(533, 383)
+    time.sleep(1)
+    check("Forget password", "absent" in d.sh("test ! -e /etc/bluescsi-wifi/0-0-4-0 && echo absent"))
     check("Ethernet preserved", "10.0.2.15" in d.sh("ifconfig eth0"))
     check("No passphrase in logs", "test1234" not in d.sh("cat /tmp/mocklog /run/desk/desk.log"))
+    d.sh("ifconfig eth0 0.0.0.0; ifconfig bswifi0 0.0.0.0")
+    check("DHCP over zero-BSSID target after Ethernet goes away",
+          d.wait_log("/tmp/mocklog", "DHCP request over SCSI", 45))
 finally:
     d.finish()

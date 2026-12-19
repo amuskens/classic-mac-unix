@@ -85,57 +85,72 @@ static int info(struct wifi_ap *ap)
 	uint8_t data[76] = {0};
 	return entries(ap, 1, data, command(0x1c, 4, 0, data, sizeof data)) == 1;
 }
+/* April 2026 firmware returns six zero bytes for the BSSID even after
+ * joining. Treat its SSID as a candidate link and let DHCP confirm IP.
+ * Never report the security of INFO as known on that firmware. */
 static int associated(const struct wifi_ap *ap)
 {
-	return ap->ssid[0] && memcmp(ap->bssid, "\0\0\0\0\0\0", 6) && !(ap->bssid[0] & 1);
+	return ap->ssid[0] && !(ap->bssid[0] & 1);
 }
-static int probe(uint8_t *mac)
+
+struct adapter {
+	int fd, sg, connected;
+	struct sg_scsi_id id;
+	uint8_t mac[6];
+};
+static char iface[IFNAMSIZ] = WIFI_IF, profile[128];
+static int slot;
+static int probe(struct adapter *all)
 {
-	int selected = -1, index = -1;
-	/* Check the kernel's device type before opening any generic device.
-	 * In particular never issue DaynaPort READ/WRITE to a disk or CD. */
-	for (int i = 0; i < 256; i++) {
+	int count = 0;
+	for (int i = 0; i < 256 && count < WIFI_MAX; i++) {
 		char path[80];
 		snprintf(path, sizeof path, "/sys/class/scsi_generic/sg%d/device/type", i);
 		FILE *f = fopen(path, "r");
-		if (!f)
-			continue;
+		if (!f) continue;
 		int type = fgetc(f), end = fgetc(f);
 		fclose(f);
-		if (type != '3' || end != '\n')
-			continue;
+		if (type != '3' || end != '\n') continue;
 		snprintf(path, sizeof path, "/dev/sg%d", i);
 		device = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-		if (device < 0)
-			continue;
+		if (device < 0) continue;
 		struct wifi_ap ap = {0};
-		uint8_t id[36] = {0}, stats[18] = {0};
-		if (command(0x12, 0, 0, id, sizeof id) == 36 && id[0] == 3 &&
-		    !memcmp(id + 8, "Dayna   SCSI/Link       ", 24) && info(&ap) &&
-		    command(9, 0, 0, stats, sizeof stats) == 18 && !(stats[0] & 1) &&
-		    memcmp(stats, "\0\0\0\0\0\0", 6)) {
-			fprintf(stderr, "BlueSCSI: DaynaPort on %s (%s)\n", path,
-			        associated(&ap) ? "connected" : "no association");
-			/* Two boards can be on the bus. Prefer a firmware connection
-			 * without sending a join or enabling an unused interface. */
-			if (selected < 0 || associated(&ap)) {
-				if (selected >= 0) close(selected);
-				selected = device;
-				index = i;
-				memcpy(mac, stats, 6);
-				if (associated(&ap)) break;
-				continue;
-			}
+		struct sg_scsi_id id = {0};
+		uint8_t inquiry[36] = {0}, stats[18] = {0};
+		if (ioctl(device, SG_GET_SCSI_ID, &id) || id.scsi_type != 3 ||
+		    command(0x12, 0, 0, inquiry, sizeof inquiry) != 36 || inquiry[0] != 3 ||
+		    memcmp(inquiry+8, "Dayna   SCSI/Link       ", 24) || !info(&ap) ||
+		    command(9, 0, 0, stats, sizeof stats) != 18 || (stats[0]&1) ||
+		    !memcmp(stats, "\0\0\0\0\0\0", 6)) {
+			close(device);
+			continue;
 		}
-		close(device);
+		fprintf(stderr, "BlueSCSI: DaynaPort %d:%d:%d:%d on %s (%s)\n",
+		        id.host_no, id.channel, id.scsi_id, id.lun, path,
+		        associated(&ap) ? "SSID reported" : "no association");
+		/* Multiple targets on one board share a radio and frame queue. */
+		int k = 0;
+		while (k < count && memcmp(all[k].mac, stats, 6)) k++;
+		if (k < count) {
+			fprintf(stderr, "BlueSCSI: skipping duplicate MAC for sg%d and sg%d\n", all[k].sg, i);
+			close(device);
+			continue;
+		}
+		all[count] = (struct adapter){device, i, associated(&ap), id, {0}};
+		memcpy(all[count].mac, stats, 6);
+		if (count && !all[0].connected && all[count].connected) {
+			struct adapter tmp = all[0];
+			all[0] = all[count];
+			all[count] = tmp;
+		}
+		count++;
 	}
-	device = selected;
-	if (selected >= 0) fprintf(stderr, "BlueSCSI: using /dev/sg%d\n", index);
-	return selected >= 0;
+	return count;
 }
 static int setup_tap(uint8_t *mac)
 {
-	struct ifreq r = {.ifr_name = WIFI_IF, .ifr_flags = IFF_TAP | IFF_NO_PI | IFF_TUN_EXCL};
+	struct ifreq r = {.ifr_flags = IFF_TAP | IFF_NO_PI | IFF_TUN_EXCL};
+	strcpy(r.ifr_name, iface);
 	tap = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	net = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (tap < 0 || net < 0 || ioctl(tap, TUNSETIFF, &r))
@@ -237,6 +252,57 @@ static int join(const struct wifi_request *req)
 	return n == 130 ? 0 : -1;
 }
 static int busy(void) { return state.state == WIFI_SCANNING || state.state == WIFI_JOINING; }
+/* Only explicit panel opt-in creates a profile. Firmware credentials
+ * never travel over this protocol. Keep at most one profile per target. */
+static struct wifi_request pending_save;
+static int load_profile(struct wifi_request *r)
+{
+	int fd = open(profile, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) return 0;
+	struct stat st;
+	int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_uid &&
+	         (st.st_mode & 0777) == 0600 && st.st_size == sizeof *r &&
+	         read(fd, r, sizeof *r) == sizeof *r && r->ssid[0] &&
+	         !r->ssid[32] && !r->key[63] && strlen(r->key) >= 8;
+	close(fd);
+	if (ok) strcpy(state.saved, r->ssid);
+	return ok;
+}
+static void save_profile(void)
+{
+	char tmp[160];
+	snprintf(tmp, sizeof tmp, "%s.XXXXXX", profile);
+	state.save_failed = 1;
+	if (mkdir("/etc/bluescsi-wifi", 0700) && errno != EEXIST) return;
+	int fd = mkstemp(tmp);
+	if (fd < 0) return;
+	int ok = write(fd, &pending_save, sizeof pending_save) == sizeof pending_save && !fsync(fd);
+	if (!close(fd) && ok && !rename(tmp, profile)) {
+		strcpy(state.saved, pending_save.ssid);
+		state.save_failed = 0;
+	} else unlink(tmp);
+}
+static void begin_join(struct wifi_request *req)
+{
+	state.save_failed = 0;
+	state.from_firmware = 0;
+	state.state = join(req) == 0 ? WIFI_JOINING : WIFI_JOIN_FAILED;
+	if (state.state == WIFI_JOINING) {
+		strcpy(wanted, req->ssid);
+		if (req->op == WIFI_JOIN && req->remember && req->key[0]) {
+			strcpy(pending_save.ssid, req->ssid);
+			strcpy(pending_save.key, req->key);
+		}
+		deadline = now() + 30000;
+	}
+}
+static void recall(void)
+{
+	struct wifi_request req = {0};
+	if (load_profile(&req)) begin_join(&req);
+	else state.state = WIFI_JOIN_FAILED;
+	explicit_bzero(&req, sizeof req);
+}
 static void request(int server)
 {
 	int fd = accept4(server, NULL, NULL, SOCK_CLOEXEC);
@@ -250,10 +316,12 @@ static void request(int server)
 		if (req.op == WIFI_SCAN) {
 			start_scan();
 		} else if (req.op == WIFI_JOIN) {
-			state.state = join(&req) == 0 ? WIFI_JOINING : WIFI_JOIN_FAILED;
-			if (state.state == WIFI_JOINING)
-				strcpy(wanted, req.ssid);
-			deadline = now() + 30000;
+			begin_join(&req);
+		} else if (req.op == WIFI_RECALL) {
+			recall();
+		} else if (req.op == WIFI_FORGET) {
+			state.save_failed = unlink(profile) && errno != ENOENT;
+			if (!state.save_failed) memset(state.saved, 0, sizeof state.saved);
 		}
 		send(fd, &state, sizeof state, MSG_NOSIGNAL);
 	}
@@ -261,22 +329,41 @@ done:
 	explicit_bzero(&req, sizeof req);
 	close(fd);
 }
+static int lease_lock, automatic_address;
 static void lease(void)
 {
-	if (!lease_pending || now() < dhcp_after || dhcp > 0)
-		return;
-	lease_pending = 0;
-	struct ifreq eth = {.ifr_name = "eth0"};
-	if (!auto_dhcp || !ioctl(net, SIOCGIFADDR, &eth)) {
-		fprintf(stderr, "BlueSCSI: DHCP skipped (%s)\n", auto_dhcp ? "eth0 has IPv4" : "disabled");
-		return;
+	if (!auto_dhcp || !lease_pending || now() < dhcp_after || dhcp > 0) return;
+	dhcp_after = now() + 3000;
+	if (flock(lease_lock, LOCK_EX | LOCK_NB)) return;
+	/* The lease script writes the system default route and resolv.conf. */
+	for (int i = -1; i < WIFI_MAX; i++) {
+		struct ifreq r = {0};
+		if (i < 0) strcpy(r.ifr_name, "eth0");
+		else snprintf(r.ifr_name, IFNAMSIZ, "bswifi%d", i);
+		if (!ioctl(net, SIOCGIFADDR, &r)) {
+			flock(lease_lock, LOCK_UN);
+			return;
+		}
 	}
-	fprintf(stderr, "BlueSCSI: requesting DHCP on " WIFI_IF "\n");
+	fprintf(stderr, "BlueSCSI: requesting DHCP on %s\n", iface);
 	dhcp = fork();
 	if (!dhcp) {
-		execl("/sbin/udhcpc", "udhcpc", "-f", "-i", WIFI_IF, "-n", "-q", "-t", "5", "-s",
+		execl("/sbin/udhcpc", "udhcpc", "-f", "-i", iface, "-n", "-q", "-t", "5", "-s",
 		      "/etc/udhcpc.script", (char *)NULL);
 		_exit(127);
+	}
+	if (dhcp < 0) flock(lease_lock, LOCK_UN);
+	else lease_pending = 0;
+}
+static void release_address(void)
+{
+	if (dhcp > 0) kill(dhcp, SIGTERM);
+	if (automatic_address) {
+		struct ifreq r = {0};
+		strcpy(r.ifr_name, iface);
+		r.ifr_addr.sa_family = AF_INET;
+		ioctl(net, SIOCSIFADDR, &r);
+		automatic_address = 0;
 	}
 }
 static void carrier(int connected)
@@ -285,8 +372,10 @@ static void carrier(int connected)
 		return;
 	ioctl(tap, TUNSETCARRIER, &connected);
 	link_up = connected;
-	if (!connected)
+	if (!connected) {
 		lease_pending = 0;
+		release_address();
+	}
 }
 static void update(void)
 {
@@ -296,6 +385,8 @@ static void update(void)
 	}
 	struct wifi_ap cur = {0};
 	if (!info(&cur)) {
+		if (state.state == WIFI_JOINING && now() < deadline) return;
+		explicit_bzero(&pending_save, sizeof pending_save);
 		state.state = WIFI_OFFLINE;
 		carrier(0);
 		memset(&state.current, 0, sizeof state.current);
@@ -307,35 +398,49 @@ static void update(void)
 	    associated(&cur) && (!associated(&state.current) || strcmp(cur.ssid, state.current.ssid));
 	if (!associated(&cur))
 		memset(&cur, 0, sizeof cur);
+	if (changed && associated(&state.current)) release_address();
 	carrier(associated(&cur));
 	state.current = cur;
 	if (state.state == WIFI_JOINING) {
 		if (associated(&cur) && !strcmp(cur.ssid, wanted)) {
 			state.state = WIFI_IDLE;
+			if (pending_save.key[0]) save_profile();
 			changed = 1;
 		} else if (now() >= deadline)
 			state.state = WIFI_JOIN_FAILED;
+		if (state.state != WIFI_JOINING) explicit_bzero(&pending_save, sizeof pending_save);
 	}
 	if (changed) {
-		fprintf(stderr, "BlueSCSI: adapter associated\n");
+		fprintf(stderr, "BlueSCSI: %s reports SSID%s\n", iface,
+		        !memcmp(cur.bssid, (uint8_t[6]){0}, 6) ? " without BSSID" : "");
 		lease_pending = 1;
 	}
 }
-static int run(void)
+static int serve(const struct adapter *a)
 {
+	device = a->fd;
+	state.target = a->id.scsi_id;
+	snprintf(iface, sizeof iface, "bswifi%d", slot);
+	snprintf(profile, sizeof profile, "/etc/bluescsi-wifi/%d-%d-%d-%d",
+	         a->id.host_no, a->id.channel, state.target, a->id.lun);
+	fprintf(stderr, "BlueSCSI: %s using /dev/sg%d (SCSI ID %d)\n", iface, a->sg, state.target);
+	state.from_firmware = 1;
+	struct wifi_request saved = {0};
+	load_profile(&saved);
+	explicit_bzero(&saved, sizeof saved);
+	int64_t recall_after = now() + 12000;
+	lease_lock = open("/run/bluescsi-lease.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	if (lease_lock < 0) return 1;
 	uint8_t mac[6];
-	int lock = open("/run/bluescsi-wifi.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-	if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB))
-		return 1;
-	if (!probe(mac))
-		return 0;
+	memcpy(mac, a->mac, 6);
 	if (setup_tap(mac) < 0) {
 		perror("BlueSCSI TAP");
 		return 1;
 	}
 	int server = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-	struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = WIFI_SOCKET};
-	unlink(WIFI_SOCKET);
+	struct sockaddr_un addr = {0};
+	wifi_path(slot, &addr);
+	unlink(addr.sun_path);
 	mode_t mask = umask(077);
 	if (server < 0 || bind(server, (void *)&addr, sizeof addr) || listen(server, 4) ||
 	    command(0x0e, 0, 0x80, NULL, 0) != 0) {
@@ -346,22 +451,34 @@ static int run(void)
 	link_up = 1; /* TAP starts with carrier on. */
 	signal(SIGTERM, quit);
 	signal(SIGINT, quit);
-	fprintf(stderr, "BlueSCSI Wi-Fi: " WIFI_IF " ready\n");
+	fprintf(stderr, "BlueSCSI Wi-Fi: %s ready\n", iface);
 	memset(&state.current, 0, sizeof state.current);
 	// Give rcS's parallel eth0 DHCP attempt first choice of the default route.
 	dhcp_after = now() + (if_nametoindex("eth0") ? 12000 : 0);
 	int64_t refresh = 0, rx = 0;
 	int failures = 0, idle_ms = 20;
 	while (!stop) {
-		if (dhcp > 0 && waitpid(dhcp, NULL, WNOHANG) == dhcp)
+		int status;
+		if (dhcp > 0 && waitpid(dhcp, &status, WNOHANG) == dhcp) {
 			dhcp = 0;
+			automatic_address = WIFEXITED(status) && !WEXITSTATUS(status);
+			if (!link_up) release_address();
+			else if (!automatic_address) {
+				lease_pending = 1;
+				dhcp_after = now() + 20000;
+			}
+			flock(lease_lock, LOCK_UN);
+		}
 		if (now() >= refresh) {
 			update();
+			if (state.from_firmware && state.saved[0] && !link_up &&
+			    now() >= recall_after && state.state == WIFI_IDLE) recall();
 			refresh = now() + (busy() ? 400 : 3000);
 		}
 		/* Linux activates the transmit queue asynchronously after carrier
 		 * comes up. Wait for linkwatch before injecting packets or DHCP. */
-		struct ifreq flags = {.ifr_name = WIFI_IF};
+		struct ifreq flags = {0};
+		strcpy(flags.ifr_name, iface);
 		if (!link_up || ioctl(net, SIOCGIFFLAGS, &flags) || !(flags.ifr_flags & IFF_RUNNING))
 			rx = now() + (link_up ? 20 : 200);
 		if (now() >= rx) {
@@ -369,13 +486,11 @@ static int run(void)
 			/* Firmware stops after crossing 3048 frame bytes. Allow
 			 * another maximum frame plus all possible packet headers. */
 			uint8_t data[6144] = {0};
-			int n = command(8, 0, 0, data, sizeof data);
+			int n = command(8, 0, 0xc0, data, sizeof data);
 			if (receive_frames(data, n) < 0) {
-				if (++failures >= 5) {
-					fprintf(stderr, "BlueSCSI: five failed frame reads, stopping\n");
-					break;
-				}
-				rx = now() + 500;
+				if (failures < 6 && ++failures == 5)
+					fprintf(stderr, "BlueSCSI: %s repeated frame read errors, retrying\n", iface);
+				rx = now() + (failures >= 5 ? 2000 : 500);
 			} else {
 				failures = 0;
 				/* Yield the shared SCSI bus to disk and CD after an idle
@@ -401,20 +516,60 @@ static int run(void)
 			uint8_t frame[1520] = {0};
 			ssize_t n = read(tap, frame, sizeof frame);
 			if (n >= 14) {
-				command(10, 0, 0, frame, n < 60 ? 60 : n);
+				int bytes = n < 60 ? 60 : n;
+				static int tx_error;
+				int failed = command(10, 0, 0, frame, bytes) != bytes;
+				if (failed && !tx_error) fprintf(stderr, "BlueSCSI: %s frame write failed\n", iface);
+				tx_error = failed;
 				idle_ms = 20;
 				if (rx > now() + 10) rx = now() + 10;
 			}
 		}
 	}
-	unlink(WIFI_SOCKET);
+	unlink(addr.sun_path);
 	command(0x0e, 0, 0, NULL, 0);
 	return stop ? 0 : 1;
 }
 
-static void show(const struct wifi_ap *ap)
+/* Independent workers keep blocking SG commands, scans, DHCP and TAP
+ * queues separate. The inherited lock prevents another probe on this bus. */
+static int run(void)
 {
-	printf("%4d dBm  ch %-3d %-7s  ", ap->rssi, ap->channel, ap->secured ? "secured" : "open");
+	int lock = open("/run/bluescsi-wifi.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) return 1;
+	struct adapter all[WIFI_MAX];
+	int n = probe(all);
+	if (!n) return 0;
+	if (n == 1) return serve(all);
+	pid_t children[WIFI_MAX] = {0};
+	signal(SIGTERM, quit);
+	signal(SIGINT, quit);
+	for (slot = 0; slot < n; slot++) {
+		children[slot] = fork();
+		if (children[slot] == 0) {
+			for (int j = 0; j < n; j++) if (j != slot) close(all[j].fd);
+			return serve(all+slot);
+		}
+		if (children[slot] < 0) perror("BlueSCSI worker");
+	}
+	for (int i = 0; i < n; i++) close(all[i].fd);
+	int live = 1;
+	while (!stop && live) {
+		live = 0;
+		for (int i = 0; i < n; i++) if (children[i] > 0) {
+			if (waitpid(children[i], NULL, WNOHANG) == children[i]) children[i] = 0;
+			else live++;
+		}
+		if (live) sleep(1);
+	}
+	for (int i = 0; i < n; i++) if (children[i] > 0) kill(children[i], SIGTERM);
+	while (wait(NULL) > 0 || errno == EINTR) {}
+	return stop ? 0 : 1;
+}
+
+static void show(const struct wifi_ap *ap, int scan)
+{
+	printf("%4d dBm  ch %-3d %-7s  ", ap->rssi, ap->channel, !scan ? "unknown" : ap->secured ? "secured" : "open");
 	for (const unsigned char *p = (const unsigned char *)ap->ssid; *p; p++)
 		if (*p >= 32 && *p < 127)
 			putchar(*p);
@@ -427,7 +582,7 @@ static int client(struct wifi_request *req)
 	int op = req->op;
 	int64_t until = now() + 40000;
 	do {
-		int fd = wifi_request_send(req);
+		int fd = wifi_request_send(slot, req);
 		explicit_bzero(req, sizeof *req);
 		if (fd < 0) {
 			fprintf(stderr, "BlueSCSI Wi-Fi unavailable. Check the adapter and root access.\n");
@@ -446,10 +601,10 @@ static int client(struct wifi_request *req)
 	} while (now() < until);
 	if (op == WIFI_STATUS) {
 		if (associated(&state.current))
-			show(&state.current);
+			show(&state.current, 0);
 		else
 			puts("Not associated");
-		printf("%s: %s\n", WIFI_IF, wifi_message(state.state));
+		printf("%s (SCSI %d): %s\n", iface, state.target, wifi_message(state.state));
 		return state.state == WIFI_OFFLINE;
 	}
 	if (state.state != WIFI_IDLE) {
@@ -458,16 +613,23 @@ static int client(struct wifi_request *req)
 	}
 	if (op == WIFI_SCAN) {
 		for (int i = 0; i < state.count; i++)
-			show(&state.list[i]);
+			show(&state.list[i], 1);
 		if (!state.count)
 			puts("No networks found");
 	} else
-		show(&state.current);
+		show(&state.current, 0);
 	return 0;
 }
 int main(int argc, char **argv)
 {
 	struct wifi_request req = {0};
+	if (argc >= 4 && !strcmp(argv[1], "-i")) {
+		slot = wifi_index(argv[2]);
+		if (slot < 0 || !strcmp(argv[3], "run")) return 2;
+		strcpy(iface, argv[2]);
+		argv += 2;
+		argc -= 2;
+	}
 	if (argc == 2 && !strcmp(argv[1], "status"))
 		return client(&req);
 	if (argc == 2 && !strcmp(argv[1], "scan")) {
@@ -494,6 +656,6 @@ int main(int argc, char **argv)
 		auto_dhcp = argc == 2;
 		return run();
 	}
-	fprintf(stderr, "usage: bluescsi-wifi status | scan | join SSID | run [--no-dhcp]\n");
+	fprintf(stderr, "usage: bluescsi-wifi [-i bswifiN] status | scan | join SSID | run [--no-dhcp]\n");
 	return 2;
 }
