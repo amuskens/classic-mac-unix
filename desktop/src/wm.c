@@ -1280,6 +1280,8 @@ void wm_select(Win *w)
 		space = w->space;
 	memmove(wm_wins + 1, wm_wins, i * sizeof wm_wins[0]);
 	wm_wins[0] = w;
+	/* Forget a background window's long deadline when it gains focus. */
+	if (w->flags & DESK_WF_POLL) w->next_poll = 0;
 	if (old) {
 		if (!finder_capture(old, w)) release_input(old);
 		send_simple(old, DESK_EV_DEACTIVATE);
@@ -1393,8 +1395,15 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 		return;
 	if (count > 256 - first)
 		count = 256 - first;
-	for (int i = 0; i < count; i++)
-		w->lut[first + i] = palette_nearest(rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]);
+	int changed = 0;
+	for (int i = 0; i < count; i++) {
+		uint8_t v = palette_nearest(rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]);
+		if (v != w->lut[first + i]) {
+			w->lut[first + i] = v;
+			changed = 1;
+		}
+	}
+	if (!changed) return;
 	w->lut_identity = 1;
 	for (int i = 0; i < 256; i++)
 		if (w->lut[i] != i)
@@ -1941,7 +1950,7 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 	}
 	ev.time_ms = now;
 	w->last_input = now;
-	if (w->next_poll > now + 30)
+	if (w->next_poll && (int32_t)(w->next_poll - now) > 30)
 		w->next_poll = now + 30;	/* show the Mac's reaction soon */
 	plat_event(w, &ev);
 }
@@ -2672,7 +2681,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	ev.mods = mods;
 	ev.time_ms = now;
 	w->last_input = now;
-	if (w->next_poll > now + 30)
+	if (w->next_poll && (int32_t)(w->next_poll - now) > 30)
 		w->next_poll = now + 30;
 	plat_event(w, &ev);
 }
@@ -2794,7 +2803,26 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 	if (w->lut_identity) {
 		if (!sync_row(src, dst, n, &first, &last)) return 0;
 	} else {
-		for (int i = 0; i < n; i++) {
+		/* Read VRAM one longword at a time even with a custom palette.
+		 * White document backgrounds and repeating desktop tiles reuse
+		 * the same four translated pixels for most of a scanline. */
+		union { uint32_t word; uint8_t bytes[4]; } raw, mapped;
+		uint32_t previous = 0;
+		int i = 0;
+		for (; i + 4 <= n; i += 4) {
+			raw.word = *(const volatile u32_unaligned *)(src + i);
+			if (!i || raw.word != previous) {
+				previous = raw.word;
+				for (int j = 0; j < 4; j++)
+					mapped.bytes[j] = w->lut[raw.bytes[j]];
+			}
+			u32_unaligned *d = (u32_unaligned *)(dst + i);
+			if (*d == mapped.word) continue;
+			*d = mapped.word;
+			if (first < 0) first = i;
+			last = i + 3;
+		}
+		for (; i < n; i++) {
 			uint8_t v = w->lut[vs[i]];
 			if (v != dst[i]) {
 				if (first < 0) first = i;
@@ -2906,7 +2934,7 @@ static int poll_interval(Win *w, uint32_t now)
 		return nbg > 2 ? t * nbg / 2 : t;
 	}
 	uint32_t idle = now - w->last_input;
-	return idle < 1000 ? 40 : idle < 5000 ? 100 : 200;
+	return idle < 1000 ? 40 : (idle < 5000 || w->poll_changed) ? 100 : 200;
 }
 
 int wm_timeout(uint32_t now)
@@ -2944,7 +2972,7 @@ int wm_timeout(uint32_t now)
 		Win *w = wm_wins[i];
 		if (overview || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL))
 			continue;
-		int d = (int)(w->next_poll - now);
+		int d = w->next_poll ? (int32_t)(w->next_poll - now) : 0;
 		if (d < 0) d = 0;
 		if (t < 0 || d < t) t = d;
 	}
@@ -3019,13 +3047,20 @@ void wm_tick(uint32_t now)
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		if (overview || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL) ||
-		    (int)(w->next_poll - now) > 0)
+		    (w->next_poll && (int32_t)(w->next_poll - now) > 0))
 			continue;
 		/* not while the drag outline is on the screen: polling compares
 		 * with the screen and would copy over the outline */
+		uint32_t prior = w->poll_us;
 		if (tracking != TR_DRAG && !motion.step)
 			poll_window(w);
-		w->next_poll = now + poll_interval(w, now);
+		uint32_t delay = poll_interval(w, now);
+		/* now precedes the scan. A costly redraw on slow VRAM can eat
+		 * the entire interval, starving the lower-priority MacBox.
+		 * Leave at least one 60 Hz tick after completing the poll. */
+		uint32_t cost_ms = (w->poll_us - prior + 999) / 1000;
+		if (cost_ms + 17 > delay) delay = cost_ms + 17;
+		w->next_poll = now + delay;
 	}
 }
 

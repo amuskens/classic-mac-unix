@@ -611,7 +611,12 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 
 		case M68K_EMUL_OP_IDLE_TIME:	// SynchIdleTime() patch
 			// Sleep if no events pending
+#ifdef MACBOX
+			extern bool DeskIdleWait(uint32 head);
+			if (DeskIdleWait(ReadMacInt32(0x14c)))
+#else
 			if (ReadMacInt32(0x14c) == 0)
+#endif
 				idle_wait();
 			r->a[0] = ReadMacInt32(0x2b6);
 			break;

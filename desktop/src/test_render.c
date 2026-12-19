@@ -72,8 +72,10 @@ void plat_present(Rect r)
 	for (int y = r.y0; y < r.y1; y++)
 		memcpy(&visible[y][r.x0], scr.pix + y*scr.stride + r.x0, r.x1-r.x0);
 }
+static uint32_t fake_poll_clock;
 uint32_t plat_now_us(void)
 {
+	if (fake_poll_clock) return fake_poll_clock += 70000;
 	struct timeval tv;
 	gettimeofday(&tv, NULL);
 	return tv.tv_sec * 1000000u + tv.tv_usec;
@@ -324,6 +326,9 @@ int main(int argc, char **argv)
 	wm_set_palette(mac, 0, 256, rgb);
 	CHECK(!mac->lut_identity, "palette translation is active");
 	check_consistent("after palette");
+	submitted = 0;
+	wm_set_palette(mac, 0, 256, rgb);
+	CHECK(!submitted, "same palette skips repaint");
 
 	/* a click into the Mac window activates it; the next goes to the Mac */
 	move_to(mac->content.x0 + 250, mac->content.y0 + 150, &t);
@@ -366,6 +371,18 @@ int main(int argc, char **argv)
 	mac->next_poll = 0;
 	wm_tick(t += 100);
 	check_consistent("after 12-row change, one poll");
+	/* Mixed and repeating words in one shared scanline, including a tail. */
+	for (int j = 0; j < 13; j++)
+		for (int i = 3; i < 194; i++)
+			ms.pix[(130 + j) * ms.stride + i] = i < 100 ? i : 22;
+	mac->next_poll = 0;
+	mac->last_input = t;
+	fake_poll_clock = 1;
+	wm_tick(t += 50);
+	fake_poll_clock = 0;
+	CHECK(mac->next_poll - t >= 87, "slow display leaves a guest tick after polling");
+	mac->poll_us -= 70000;
+	check_consistent("mixed and repeating palette indices");
 
 	/* ---- several Macs: two more polled raw windows with close boxes */
 	uint8_t *b2 = calloc(MW, MH), *b3 = calloc(MW, MH);

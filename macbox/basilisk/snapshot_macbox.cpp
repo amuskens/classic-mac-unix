@@ -128,7 +128,7 @@ static bool write_full(int fd, const void *buf, size_t len, loff_t off)
 // directly (and falls back to the buffer on EFAULT).
 static bool write_mac(int fd, uint32 addr, size_t len, loff_t off)
 {
-	static uint8 *buf;
+	static uint8 buf[4096];
 	while (len) {
 		size_t c = len;
 		if (addr >= 4096) {
@@ -138,9 +138,9 @@ static bool write_mac(int fd, uint32 addr, size_t len, loff_t off)
 			if (n == 0 || errno != EFAULT)
 				return write_full(fd, (const uint8 *)addr, len, off);	// reports the error
 		}
-		// page 0 (or EFAULT): copy through a buffer, up to the next 256 KB
-		if (!buf && !(buf = new uint8[256 * 1024])) return false;
-		if (c > 256 * 1024) c = 256 * 1024;
+		// Only the first page normally needs a bounce buffer. Keep the
+		// direct writes batched, but bound fallback copies to one page.
+		if (c > sizeof buf) c = sizeof buf;
 		if (addr < 4096 && c > 4096 - addr) c = 4096 - addr;
 		memcpy(buf, (const void *)addr, c);
 		if (!write_full(fd, buf, c, off)) return false;
@@ -1213,6 +1213,9 @@ static bool write_snapshot(const std::string &name, std::vector<out_chunk> &chun
 		static const uint8 zero[4] = {0};
 		st.put(zero, ((n + 3) & ~3) - n);
 	}
+	// Serialization consumes the device buffers. Release the extra copy of
+	// the screen before allocating or touching pages in the RAM image.
+	chunks_out.clear();
 	h.state_len = st.v.size();
 	h.state_crc = snapshot_crc32(0, &st.v[0], st.v.size());
 	h.ram_off = (h.state_off + h.state_len + 4095) & ~(uint64)4095;
@@ -1231,6 +1234,7 @@ static bool write_snapshot(const std::string &name, std::vector<out_chunk> &chun
 		return false;
 	}
 	bool ok = write_full(fd, &st.v[0], st.v.size(), h.state_off);
+	std::vector<uint8_t>().swap(st.v);
 
 	const double state_done = mono_now();
 	// RAM + ROM area: skip zero pages, batch runs of non-zero pages

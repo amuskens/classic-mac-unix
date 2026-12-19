@@ -61,9 +61,36 @@ static void check(int bits, int gray, int reverse)
 		assert(packed[0][0] == 0x1b);
 	}
 }
+static void check_damage(void)
+{
+	uint8_t full[24 * 64], part[24 * 64];
+	Surface a, b;
+	surface_init(&a, full, 64, 24, 64);
+	surface_init(&b, part, 64, 24, 64);
+	for (int bold = 0; bold <= 1; bold++) {
+		const char *label = "Preview™";
+		gfx_fill(&a, a.clip, C_WHITE);
+		int end = gfx_text(&a, -2, 15, label, C_BLUE, bold);
+		for (int x = 0; x < 64; x++) {
+			memset(part, 0x55, sizeof part);
+			gfx_set_clip(&b, rect_make(x, 6, 9, 8));
+			gfx_fill(&b, b.clip, C_WHITE);
+			assert(gfx_text(&b, -2, 15, label, C_BLUE, bold) == end);
+			for (int i = 0; i < sizeof part; i++)
+				assert(part[i] == (rect_contains(b.clip, i%64, i/64) ? full[i] : 0x55));
+		}
+	}
+	gfx_set_clip(&b, rect_make(0, 1, 64, 22));
+	gfx_blit(&b, 0, 0, full, 64, 64, 24, NULL);
+	gfx_vline(&b, 3, 0, 24, C_RED);
+	for (int i = 0; i < sizeof part; i++)
+		assert(part[i] == (i < 64 || i >= 23*64 ? 0x55 : i%64 == 3 ? C_RED : full[i]));
+}
+
 int main(void)
 {
 	palette_init();
+	check_damage();
 	check(1,1,0);
 	check(1,1,1);
 	check(2,1,0);

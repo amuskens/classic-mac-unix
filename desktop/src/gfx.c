@@ -195,6 +195,16 @@ void gfx_fill(Surface *s, Rect r, uint8_t c)
 		return;
 	uint8_t *p = s->pix + r.y0 * s->stride + r.x0;
 	int w = r.x1 - r.x0;
+	if (w == s->stride) {
+		memset(p, c, (size_t)w * (r.y1 - r.y0));
+		return;
+	}
+	/* Frame borders need one store per row, not a call to memset. */
+	if (w == 1) {
+		for (int y = r.y0; y < r.y1; y++, p += s->stride)
+			*p = c;
+		return;
+	}
 	for (int y = r.y0; y < r.y1; y++, p += s->stride)
 		memset(p, c, w);
 }
@@ -369,16 +379,30 @@ int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bo
 			const uint8_t *row = font->bytes + 26;
 			const uint8_t *loc = row + font->stride * font->rows + 2 * ch;
 			int first = word(loc), end = word(loc + 2);
+			/* Menu tracking often damages only a few columns. Clip the
+			 * glyph once, preserving its advance even outside the damage. */
+			if (scale == 1) {
+				int left = x + m[0], base = y - (int)font->ascent;
+				Rect r = rect_isect(rect_make(left, base, end-first, font->rows), s->clip);
+				x += m[1];
+				if (rect_empty(r)) continue;
+				int start = first + r.x0 - left;
+				row += (r.y0 - base) * font->stride;
+				for (int py = r.y0; py < r.y1; py++, row += font->stride) {
+					uint8_t *dst = s->pix + py * s->stride + r.x0;
+					for (int bit = start; bit < start + r.x1 - r.x0; bit++)
+						if (row[bit / 8] & (128 >> (bit % 8)))
+							dst[bit-start] = c;
+				}
+				continue;
+			}
 			for (int j = 0; j < font->rows; j++, row += font->stride) {
 				int py = y + (j - (int)font->ascent) * scale;
 				for (int bit = first; bit < end; bit++) {
 					if (!(row[bit / 8] & (128 >> (bit % 8))))
 						continue;
 					int px = x + (bit - first + m[0]) * scale;
-					if (scale == 1)
-						plot(s, px, py, c);
-					else
-						gfx_fill(s, rect_make(px, py, scale, scale), c);
+					gfx_fill(s, rect_make(px, py, scale, scale), c);
 				}
 			}
 			x += m[1] * scale;
@@ -386,6 +410,12 @@ int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bo
 		}
 		const unsigned char *g = glyph(ch);
 		int w = g[0];
+		int advance = (w + 1 + (bold ? 1 : 0)) * scale;
+		if (x >= s->clip.x1 || x + advance <= s->clip.x0 ||
+		    top >= s->clip.y1 || top + FONT_ROWS * scale <= s->clip.y0) {
+			x += advance;
+			continue;
+		}
 		for (int r = 0; r < FONT_ROWS; r++) {
 			unsigned bits = g[1 + r];
 			if (bold)
@@ -398,7 +428,7 @@ int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bo
 						gfx_fill(s, rect_make(x + b * scale, top + r * scale, scale, scale), c);
 				}
 		}
-		x += (w + 1 + (bold ? 1 : 0)) * scale;
+		x += advance;
 	}
 	return x;
 }
@@ -440,6 +470,10 @@ void gfx_blit(Surface *s, int dx, int dy, const uint8_t *src, int sstride, int w
 	int n = r.x1 - r.x0;
 	const uint8_t *sp = src + (r.y0 - dy) * sstride + (r.x0 - dx);
 	uint8_t *dp = s->pix + r.y0 * s->stride + r.x0;
+	if (!lut && n == sstride && n == s->stride) {
+		memcpy(dp, sp, (size_t)n * (r.y1 - r.y0));
+		return;
+	}
 	for (int y = r.y0; y < r.y1; y++, sp += sstride, dp += s->stride) {
 		if (!lut)
 			memcpy(dp, sp, n);

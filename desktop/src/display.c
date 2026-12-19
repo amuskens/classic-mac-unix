@@ -63,7 +63,14 @@ void display_present(const Display *d, const Surface *src, uint8_t *dst, int str
 {
 	r = rect_isect(r, rect_make(0, 0, src->w, src->h));
 	if (rect_empty(r)) return;
-	int bits = d->bits, group = 8 / bits;
+	int bits = d->bits;
+	if (bits == 8 && !d->gray) {
+		/* Native palette order. Leave padding and neighboring pixels alone. */
+		for (int y = r.y0; y < r.y1; y++)
+			memcpy(dst + y * stride + r.x0, src->pix + y * src->stride + r.x0, r.x1 - r.x0);
+		return;
+	}
+	int group = 8 / bits;
 	for (int y = r.y0; y < r.y1; y++) {
 		const uint8_t *s = src->pix + y * src->stride;
 		uint8_t *out = dst + y * stride + r.x0 / group;

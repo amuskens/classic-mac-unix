@@ -18,6 +18,7 @@
 #include "sysdeps.h"
 
 #include <signal.h>
+#include <errno.h>
 #include <poll.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -69,6 +70,25 @@ static uint32 desk_win;
 static pthread_t desk_thread;
 static volatile bool desk_cancel;
 static bool desk_thread_active;
+static int desk_background;  // written by the input thread, read at SynchIdleTime
+
+// A background process can repeatedly request a subset of Mac events,
+// leaving the same event at the head of the queue. Let it sleep after
+// several unchanged idle visits. Never dequeue an event on its behalf.
+bool DeskIdleWait(uint32 head)
+{
+	static uint32 last_head;
+	static unsigned repeats;
+	if (!head || !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ||
+	    head != last_head) {
+		last_head = head;
+		repeats = 0;
+		return !head;
+	}
+	if (++repeats < 4) return false;
+	repeats = 0;
+	return true;
+}
 static uint8 desk_adb[KEY_MAX + 1];
 
 // MACBOX_DESKTOP_CLOSE=shutdown: the window has a close box, and a click
@@ -367,8 +387,10 @@ static void *desk_input_func(void *arg)
 	// events, and the clipboard (up to 64 KB)
 	static uint8 msg[DESK_CLIP_MSG_MAX + 4] __attribute__((aligned(4)));
 	vector<uint8> clip;
+	const bool shapes = integrated && !getenv("MACBOX_PRELOAD");
+	unsigned buttons = 0;
 	while (!desk_cancel) {
-		if (integrated) publish_shape();
+		if (shapes) publish_shape();
 		if (macbox_tick_watchdog)
 			macbox_tick_watchdog();
 		CrashPoll();	// restart keys, hang watchdog (docs/crash-handling.md)
@@ -378,9 +400,12 @@ static void *desk_input_func(void *arg)
 		    send(desk_fd, &clip[0], clip.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
 			printf("macbox: clipboard: could not send it to the desktop: %s\n", strerror(errno));
 		struct pollfd pf = { desk_fd, POLLIN, 0 };
-		if (poll(&pf, 1, integrated ? 35 : 100) <= 0)
+		// A focus or input event wakes poll immediately. Only the passive
+		// shape scan runs less often while the Mac is behind other windows.
+		if (poll(&pf, 1, shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100) <= 0)
 			continue;
-		int n = desk_recv(msg, sizeof msg, NULL);
+		int n = recv(desk_fd, msg, sizeof msg, MSG_DONTWAIT);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 		if (n <= 0) {
 			printf("macbox: the desktop went away; the Mac keeps running without a screen\n");
 			// keep the tick thread's watchdog fed (the Ticks stall
@@ -392,6 +417,7 @@ static void *desk_input_func(void *arg)
 			}
 			break;
 		}
+dispatch:
 		if (n >= (int)sizeof(struct desk_clip) && ((struct desk_hdr *)msg)->type == DESK_CLIP) {
 			if (desk_clip)
 				RtbDeskClipGive(msg, n);
@@ -407,16 +433,39 @@ static void *desk_input_func(void *arg)
 		if (n < (int)sizeof ev || ((struct desk_hdr *)msg)->type != DESK_EVENT)
 			continue;
 		memcpy(&ev, msg, sizeof ev);
+		// While the 68k is busy, several absolute motion events may have
+		// accumulated. Deliver the latest position with a single ADB IRQ.
+		// Never merge drag samples or cross a key/button/clipboard boundary.
+		if (!buttons && ev.kind == DESK_EV_MOUSE_MOVE) {
+			for (int i = 0; i < 7; i++) {
+				n = recv(desk_fd, msg, sizeof msg, MSG_DONTWAIT);
+				if (n <= 0) break;
+				struct desk_event next;
+				if (n < (int)sizeof next) break;
+				memcpy(&next, msg, sizeof next);
+				if (next.h.type != DESK_EVENT || next.kind != DESK_EV_MOUSE_MOVE) break;
+				ev = next;
+				n = 0;
+			}
+			ADBMouseMoved(ev.x, ev.y);
+			if (n > 0) {
+				// Process the first non-motion record before polling again.
+				goto dispatch;
+			}
+			continue;
+		}
 		switch (ev.kind) {
 		case DESK_EV_MOUSE_MOVE:
 			ADBMouseMoved(ev.x, ev.y);
 			break;
 		case DESK_EV_MOUSE_DOWN:
+			buttons |= 1u << (ev.code < 3 ? ev.code : 0);
 			ADBMouseMoved(ev.x, ev.y);
 			CrashKey(ev.code == 1 ? BTN_RIGHT : ev.code == 2 ? BTN_MIDDLE : BTN_LEFT, 1);
 			ADBMouseDown(ev.code < 3 ? ev.code : 0);
 			break;
 		case DESK_EV_MOUSE_UP:
+			buttons &= ~(1u << (ev.code < 3 ? ev.code : 0));
 			ADBMouseMoved(ev.x, ev.y);
 			ADBMouseUp(ev.code < 3 ? ev.code : 0);
 			break;
@@ -442,7 +491,11 @@ static void *desk_input_func(void *arg)
 				else if (ev.value == 0) ADBKeyUp(desk_adb[ev.code]);
 			}
 			break;
+		case DESK_EV_ACTIVATE:
+			__atomic_store_n(&desk_background, 0, __ATOMIC_RELAXED);
+			break;
 		case DESK_EV_DEACTIVATE:
+			__atomic_store_n(&desk_background, 1, __ATOMIC_RELAXED);
 			// the user left this Mac: what its front application copied
 			// goes to the desktop (rtb_macbox.cpp)
 			if (desk_clip)

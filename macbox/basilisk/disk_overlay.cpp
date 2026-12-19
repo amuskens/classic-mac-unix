@@ -106,6 +106,7 @@ struct disk_overlay : public disk_generic {
 	uint32 nblocks, bitmap_len;
 	loff_t data_off;
 	uint32 delta_blocks;	// blocks present in the delta
+	bool bitmap_failed = false;	// after a short write, republish before reporting success
 	base_ident frozen_id;	// identity of the base once it is frozen (a delta is active)
 	bool frozen_id_valid;
 	int layer_fd;			// read-only layer between the delta and the base, or -1
@@ -134,7 +135,7 @@ struct disk_overlay : public disk_generic {
 	virtual loff_t size() { return sz; }
 
 	virtual size_t read(void *buf, loff_t off, size_t len) {
-		if (off >= sz) return 0;
+		if (off < 0 || off >= sz) return 0;
 		if ((loff_t)len > sz - off) len = sz - off;
 		if (delta_fd < 0)
 			return pread_full(base_fd, buf, len, base_start + off) ? len : 0;
@@ -167,20 +168,27 @@ struct disk_overlay : public disk_generic {
 	}
 
 	virtual size_t write(void *buf, loff_t off, size_t len) {
-		if (ro || off >= sz) return 0;
+		if (ro || off < 0 || off >= sz) return 0;
 		if ((loff_t)len > sz - off) len = sz - off;
 		if (len == 0) return 0;
 		if (delta_fd < 0)
 			return pwrite_full(base_fd, buf, len, base_start + off) ? len : 0;
 		uint32 first = off / BS, last = (off + len - 1) / BS;
 		if ((off % BS) && !copy_up(first)) return 0;
-		if (((off + len) % BS) && !copy_up(last)) return 0;
+		// An unaligned write wholly inside one sector only needs one copy.
+		if (((off + len) % BS) && (first != last || !(off % BS)) && !copy_up(last)) return 0;
 		if (!pwrite_full(delta_fd, buf, len, data_off + off)) return 0;
+		const uint32 before = delta_blocks;
 		for (uint32 b = first; b <= last; b++)
 			if (!bit(b)) { bitmap[b >> 3] |= 0x80 >> (b & 7); delta_blocks++; }
-		uint32 by0 = first >> 3, by1 = last >> 3;
-		if (!pwrite_full(delta_fd, bitmap + by0, by1 - by0 + 1, 4096 + by0))
-			return 0;
+		// Metadata sectors are rewritten frequently. Only the first write
+		// changes their bits. A failed bitmap write may have published a
+		// prefix, so retry the entire bitmap on the next successful write.
+		if (before == delta_blocks && !bitmap_failed) return len;
+		uint32 by0 = bitmap_failed ? 0 : first >> 3;
+		uint32 by1 = bitmap_failed ? bitmap_len - 1 : last >> 3;
+		bitmap_failed = !pwrite_full(delta_fd, bitmap + by0, by1 - by0 + 1, 4096 + by0);
+		if (bitmap_failed) return 0;
 		return len;
 	}
 
@@ -304,6 +312,28 @@ struct disk_overlay : public disk_generic {
 		return true;
 	}
 
+	// Layer creation and installer seeding copy the same sparse layout.
+	// Batch adjacent sectors into 32 KiB transfers in both directions.
+	bool copy_runs(int src_fd, int dst_fd, const uint8 *bits) const {
+		auto present = [bits](uint32 b) { return bits[b >> 3] & (0x80 >> (b & 7)); };
+		bool ok = true;
+		uint8 *buf = (uint8 *)malloc(64 * BS);
+		if (!buf) return false;
+		for (uint32 b = 0; ok && b < nblocks; ) {
+			// App snapshots typically touch a few dozen of 458752 sectors.
+			// A clear bitmap byte skips the rest of its eight-sector group.
+			if (!bits[b >> 3]) { b = (b | 7u) + 1; continue; }
+			if (!present(b)) { b++; continue; }
+			uint32 n = 1;
+			while (n < 64 && b + n < nblocks && present(b + n)) n++;
+			loff_t off = data_off + (loff_t)b * BS;
+			ok = pread_full(src_fd, buf, n * BS, off) && pwrite_full(dst_fd, buf, n * BS, off);
+			b += n;
+		}
+		free(buf);
+		return ok;
+	}
+
 	// Write this disk's delta (all of it) as a layer for snapshot snap_id to fd
 	bool write_layer(int fd, uint64 snap_id) {
 		int keep = delta_fd;
@@ -311,21 +341,7 @@ struct disk_overlay : public disk_generic {
 		bool ok = write_header(snap_id, frozen_id) && ftruncate64(fd, data_off + sz) == 0 &&
 		          pwrite_full(fd, bitmap, bitmap_len, 4096);
 		delta_fd = keep;
-		uint8 *buf = (uint8 *)malloc(64 * BS);
-		if (!buf) return false;
-		for (uint32 b = 0; ok && b < nblocks; ) {
-			// App snapshots typically touch a few dozen of 458752 sectors.
-			// A clear bitmap byte skips the rest of its eight-sector group.
-			if (!bitmap[b >> 3]) { b = (b | 7u) + 1; continue; }
-			if (!bit(b)) { b++; continue; }
-			uint32 n = 1;
-			while (n < 64 && b + n < nblocks && bit(b + n)) n++;
-			loff_t off = data_off + (loff_t)b * BS;
-			ok = pread_full(delta_fd, buf, n * BS, off) && pwrite_full(fd, buf, n * BS, off);
-			b += n;
-		}
-		free(buf);
-		return ok && fdatasync(fd) == 0;
+		return ok && copy_runs(delta_fd, fd, bitmap) && fdatasync(fd) == 0;
 	}
 };
 
@@ -491,8 +507,7 @@ bool overlay_seed_install(void)
 	if (regs.size() != 1) return false;
 	disk_overlay *d = regs[0].opened;
 	if (!d || d->layer_fd < 0 || d->delta_fd < 0 || d->delta_blocks || d->ro) return false;
-	for (uint32 b = 0; b < d->nblocks; ++b)
-		if (d->lbit(b) && !d->copy_up(b)) return false;
+	if (!d->copy_runs(d->layer_fd, d->delta_fd, d->layer_bitmap)) return false;
 	if (fdatasync(d->delta_fd) < 0 ||
 	    !pwrite_full(d->delta_fd, d->layer_bitmap, d->bitmap_len, 4096) ||
 	    fdatasync(d->delta_fd) < 0) return false;
@@ -622,16 +637,29 @@ bool overlay_ident_fd(int fd, loff_t start, loff_t size, base_ident &id)
 	if (!buf) return false;
 	size_t n = size < (loff_t)W ? (size_t)size : W;
 	bool ok = pread_full(fd, buf, n, start);
-	id.crc_head = snapshot_crc32(0, buf, n);
-	ok = ok && pread_full(fd, buf, n, start + size - n);
-	id.crc_tail = snapshot_crc32(0, buf, n);
+	if (ok) id.crc_head = snapshot_crc32(0, buf, n);
+	// The first and last samples fall within the two 64 KiB reads.
+	// Reuse those bytes while preserving every sample and its CRC order.
 	uint32 crc = 0;
-	if (size >= 4096)
-		for (int i = 0; ok && i < 32; i++) {
-			loff_t off = ((size - 4096) / 31) * i & ~(loff_t)511;
-			ok = pread_full(fd, buf, 4096, start + off);
-			crc = snapshot_crc32(crc, buf, 4096);
+	if (ok && size >= 4096) {
+		const loff_t step = (size - 4096) / 31;
+		const loff_t tail = size - n;
+		loff_t window = 0;
+		size_t bytes = n;
+		for (int i = 0; i < 32; i++) {
+			loff_t off = step * i & ~(loff_t)511;
+			if (off + 4096 > window + (loff_t)bytes) {
+				window = off >= tail ? tail : off;
+				bytes = window == tail ? n : 4096;
+				ok = pread_full(fd, buf, bytes, start + window);
+				if (!ok) break;
+			}
+			crc = snapshot_crc32(crc, buf + (off - window), 4096);
 		}
+		if (ok && window != tail)
+			ok = pread_full(fd, buf, n, start + tail);
+	}
+	if (ok) id.crc_tail = snapshot_crc32(0, buf, n);
 	id.crc_sample = crc;
 	free(buf);
 	return ok;
