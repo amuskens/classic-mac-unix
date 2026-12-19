@@ -6,8 +6,10 @@
 # The console Mac runs on a qcow2 overlay of images/system753.dsk; the app
 # base disk out/appbase.dsk is read through an overlay as well.
 set -euo pipefail
+clean=${COPLAND_SYSTEM753:-out/system753}
 cd "$(dirname "$0")/../.."
-if [ ! -f out/appbase.dsk ] || [ tools/appmacs/mkappdisk.sh -nt out/appbase.dsk ]; then
+if [ -z "${COPLAND_SYSTEM753:-}" ] && [ ! -d "$clean" ] &&
+   { [ ! -f out/appbase.dsk ] || [ tools/appmacs/mkappdisk.sh -nt out/appbase.dsk ]; }; then
     tools/appmacs/mkappdisk.sh images/system753.dsk out/appbase.dsk ":Apple Extras:SimpleText"
 fi
 H=${HEAVY:-}
