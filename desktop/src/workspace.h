@@ -198,18 +198,22 @@ static void draw_dock(Rect clip)
 				gfx_frame(s, b, C_BLACK);
 			}
 		} else if (!j) {
-			Rect face = rect_make(x + 1, y + 1, 30, 30);
-			gfx_fill(s, face, mono ? C_WHITE : C_FACE2);
-			gfx_fill(s, rect_make(x + 16, y + 1, 15, 30), C_WHITE);
-			gfx_frame(s, face, C_BLACK);
-			gfx_vline(s, x + 9, y + 8, y + 13, C_BLACK);
-			gfx_vline(s, x + 23, y + 8, y + 13, C_BLACK);
-			gfx_line(s, x + 17, y + 2, x + 14, y + 18, C_BLACK);
-			gfx_hline(s, x + 14, x + 18, y + 18, C_BLACK);
-			gfx_vline(s, x + 17, y + 18, y + 30, C_BLACK);
-			gfx_hline(s, x + 10, x + 23, y + 24, C_BLACK);
-			gfx_line(s, x + 7, y + 21, x + 10, y + 24, C_BLACK);
-			gfx_line(s, x + 22, y + 24, x + 25, y + 21, C_BLACK);
+			/* Copland file browser: tabbed folder and a hand lens. */
+			gfx_fill(s, rect_make(1, 3, 13, 7), mono ? C_WHITE : C_FACE2);
+			gfx_frame(s, rect_make(1, 3, 13, 7), C_BLACK);
+			gfx_fill(s, rect_make(1, 7, 28, 19), mono ? C_WHITE : C_FACE2);
+			gfx_frame(s, rect_make(1, 7, 28, 19), C_BLACK);
+			gfx_hline(s, 2, 13, 7, mono ? C_WHITE : C_FACE2);
+			gfx_hline(s, 2, 28, 9, C_WHITE);
+			gfx_hline(s, 2, 28, 11, C_BLACK);
+			gfx_hline(s, 2, 28, 12, C_WHITE);
+			for (int k = 0; k < 9; k++)
+				gfx_disc(s, 21+k, 21+k, 2, C_BLACK);
+			gfx_line(s, 23, 22, 29, 28, mono ? C_WHITE : C_FACE1);
+			gfx_disc(s, 17, 17, 9, C_BLACK);
+			gfx_disc(s, 17, 17, 7, C_WHITE);
+			gfx_line(s, 13, 16, 16, 13, mono ? C_BLACK : C_FACE2);
+			gfx_line(s, 13, 18, 18, 13, mono ? C_BLACK : C_FACE2);
 		} else if (!strcmp(a->name, "Clock")) {
 			for (int i = -13; i <= 13; i++) {
 				int half = 0;
@@ -322,33 +326,48 @@ static int workspace_overlay(int x, int y)
 	return rect_contains(d.lift, x, y);
 }
 
+/* Project each visible Mac window separately. The pixels between palettes,
+ * menus and documents belong to the hidden guest desktop. Round both edges
+ * up to match the floor used for nearest-neighbor sampling. */
+static void thumbnail_part(Surface *s, Win *w, Rect src, Rect dest, Rect visible, Rect clip)
+{
+	int sw = src.x1 - src.x0, sh = src.y1 - src.y0;
+	int width = dest.x1 - dest.x0, height = dest.y1 - dest.y0;
+	Rect part = {
+		dest.x0 + ((visible.x0 - src.x0) * width + sw-1) / sw,
+		dest.y0 + ((visible.y0 - src.y0) * height + sh-1) / sh,
+		dest.x0 + ((visible.x1 - src.x0) * width + sw-1) / sw,
+		dest.y0 + ((visible.y1 - src.y0) * height + sh-1) / sh
+	};
+	part = rect_isect(part, clip);
+	if (rect_empty(part)) return;
+	for (int y = part.y0; y < part.y1; y++) {
+		int v = src.y0 + (y - dest.y0) * sh / height;
+		const uint8_t *row = w->buf + v * w->stride;
+		for (int x = part.x0; x < part.x1; x++) {
+			int u = src.x0 + (x - dest.x0) * sw / width;
+			s->pix[y * s->stride + x] = w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)
+				? indexed_color(direct_pixel(w, row, u)) : w->lut[row[u]];
+		}
+	}
+}
+
 static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip)
 {
 	int width = dest.x1 - dest.x0, height = dest.y1 - dest.y0;
-	if (!w->buf || width <= 0 || height <= 0)
-		return;
-	if (width * w->bh > height * w->bw) {
-		int fit = height * w->bw / w->bh;
-		dest.x0 += (width - fit) / 2;
-		dest.x1 = dest.x0 + (width = fit);
-	} else {
-		int fit = width * w->bh / w->bw;
-		dest.y0 += (height - fit) / 2;
-		dest.y1 = dest.y0 + (height = fit);
-	}
-	Rect part = rect_isect(dest, clip);
-	for (int y = part.y0; y < part.y1; y++) {
-		int v = (y - dest.y0) * w->bh / height;
-		const uint8_t *row = w->buf + v * w->stride;
-		for (int x = part.x0; x < part.x1; x++) {
-			int u = (x - dest.x0) * w->bw / width;
-			uint8_t pixel;
-			if (w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) {
-				uint32_t c = direct_pixel(w, row, u);
-				pixel = indexed_color(c);
-			} else
-				pixel = w->lut[row[u]];
-			s->pix[y * s->stride + x] = pixel;
-		}
-	}
+	if (!w->buf || width <= 0 || height <= 0) return;
+	int app = w->flags & DESK_WF_APP;
+	Rect src = app ? window_area(w) : rect_make(0, 0, w->bw, w->bh);
+	int sw = src.x1 - src.x0, sh = src.y1 - src.y0;
+	if (sw <= 0 || sh <= 0) return;
+	int fit_w = width, fit_h = height;
+	if (width * sh > height * sw) fit_w = height * sw / sh;
+	else fit_h = width * sh / sw;
+	if (!fit_w || !fit_h) return;
+	dest = rect_make(dest.x0 + (width-fit_w)/2, dest.y0 + (height-fit_h)/2, fit_w, fit_h);
+	clip = rect_isect(s->clip, clip);
+	if (app) {
+		for (int i = 0; i < w->nrects; i++)
+			thumbnail_part(s, w, src, dest, w->rects[i], clip);
+	} else thumbnail_part(s, w, src, dest, src, clip);
 }

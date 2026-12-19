@@ -828,8 +828,6 @@ static int frame_delay(uint32_t now)
 	return delay > 0 && delay <= 100 ? delay : 0;
 }
 
-#include "workspace.h"
-
 /* A MacBox may have several disjoint windows and a transparent desktop. */
 static Rect window_area(Win *w)
 {
@@ -838,6 +836,8 @@ static Rect window_area(Win *w)
 	for (int i = 0; i < w->nrects; i++) r = rect_union(r, w->rects[i]);
 	return r;
 }
+
+#include "workspace.h"
 
 static Rect icon_area(Win *w)
 {
@@ -1319,8 +1319,14 @@ void wm_damage(Win *w, Rect r)
 {
 	r = rect_isect(r, rect_make(0, 0, w->bw, w->bh));
 	if (startup && (w->flags & DESK_WF_DESKTOP) && !rect_empty(r)) desktop_ready = 1;
-	if (!rect_empty(r) && w->id != motion.reveal_id)
-		paint(rect_offset(r, w->content.x0, w->content.y0));
+	if (rect_empty(r) || w->id == motion.reveal_id) return;
+	if (overview) {
+		/* Damage is in client coordinates, not overview coordinates. */
+		Win *list[MAX_WINDOWS];
+		int n = overview_list(list);
+		for (int i = 0; i < n; i++)
+			if (list[i] == w) { paint(card(i, n)); break; }
+	} else paint(rect_offset(r, w->content.x0, w->content.y0));
 }
 
 void wm_set_title(Win *w, const char *title)
@@ -2024,16 +2030,16 @@ static int workspace_click(int hit)
 			for (int i = 0; i < wm_nwins; i++) {
 				Win *w = wm_wins[i];
 				if ((w->flags & DESK_WF_FINDER) && (w->flags & DESK_WF_ZOOM) &&
-				    w->space == space && !w->phase && !w->minimized) {
-					folder = w;
-					break;
+				    w->space == space && !w->phase) {
+					if (!folder || !w->minimized) folder = w;
+					if (!w->minimized) break;
 				}
 			}
 			if (folder) {
 				folder->shaded = 0;
 				wm_select(folder);
 			} else {
-				struct desk_event e = {.kind = DESK_EV_MENU, .code = F_HOME};
+				struct desk_event e = {.kind = DESK_EV_MENU, .code = F_HD};
 				plat_event(a.win, &e);
 			}
 		} else if (hit == 1)

@@ -656,7 +656,7 @@ int main(int argc, char **argv)
 	}
 	CHECK(!memcmp(rest, pix + W*(H-80), W*80), "launch icon returns to baseline");
 	free(rest);
-	shape = (struct desk_shape){.count = 1, .rects = {{20, 30, 200, 200}}};
+	shape = (struct desk_shape){.count = 2, .rects = {{20, 30, 100, 200}, {140, 30, 200, 200}}};
 	wm_shape(app, &shape);
 	wm_key(50, 1, 0, DESK_MOD_META, ++t);
 	CHECK(app->minimized && wm_front() != app, "Command-M releases focus");
@@ -665,6 +665,28 @@ int main(int argc, char **argv)
 		if (j == 4) shot(dir, "10-minimizing");
 		check_consistent("minimize");
 	}
+	/* Change every hidden guest pixel, including the gap between windows.
+	 * Neither the Dock nor Overview should sample those pixels. */
+	uint8_t *snapshot = malloc(W * H);
+	memcpy(snapshot, pix, W * H);
+	for (int y = 0; y < H; y++)
+		for (int x = 0; x < W; x++)
+			if (!rect_contains(app->rects[0], x, y) && !rect_contains(app->rects[1], x, y))
+				guest[y * W + x] = C_BLUE;
+	wm_redraw_all();
+	CHECK(!memcmp(snapshot, pix, W * H), "Dock masks hidden guest desktop");
+	wm_key(67, 1, 0, 0, ++t);
+	memcpy(snapshot, pix, W * H);
+	memset(guest, C_RED, W * H);
+	wm_redraw_all();
+	CHECK(!memcmp(snapshot, pix, W * H), "Overview masks hidden guest desktop");
+	memset(guest, C_BLUE, W * H);
+	wm_damage(app, rect_make(0, 0, W, H));
+	CHECK(memcmp(snapshot, pix, W * H), "visible windows update in Overview");
+	check_consistent("Overview card damage");
+	memset(guest, C_RED, W * H);
+	wm_key(1, 1, 0, 0, ++t);
+	free(snapshot);
 	/* The red guest thumbnail is on the right, immediately before Trash. */
 	int thumb = W - 1;
 	while (thumb >= 0 && pix[(H-22)*W+thumb] != C_RED) thumb--;
@@ -698,6 +720,10 @@ int main(int argc, char **argv)
 	int left = W/2;
 	while (left > 0 && pix[(H-47)*W+left-1] == C_BLACK) left--;
 	move_to(left+26, H-25, &t);
+	nev = 0;
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(count_ev(desk, DESK_EV_MENU, F_HD, -1) == 1, "Finder tile opens native Macintosh HD");
 	wm_button(0, 1, ++t);
 	wm_tick(t += 450);
 	shot(dir, "12-finder-menu");

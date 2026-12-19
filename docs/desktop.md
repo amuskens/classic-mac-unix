@@ -872,8 +872,9 @@ addresses, login options, EtherTalk setup and limitations.
 
 ## Dock, Spaces and Window Overview
 
-The Dock stays visible across applications and Spaces. Click Finder to
-raise a folder in the current Space or open Home. Window Overview and
+The Dock stays visible across applications and Spaces. Click the folder with a
+magnifying glass to raise a Linux Finder folder in this Space, restore a
+minimized folder, or open Macintosh HD when none are open. Window Overview and
 Terminal follow Finder. Up to 12 launchers come from Mac > Applications.
 Icons shrink as the Dock fills. Hover for names and a larger icon when
 space permits. A black triangle marks a running app. During snapshot
