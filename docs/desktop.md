@@ -960,10 +960,21 @@ or drag selected Finder items onto it to move them to Trash.
 Command-Option-D or F12 toggles auto-hide. Move to the bottom edge to
 reveal the Dock. Launch feedback also reveals it temporarily.
 
-Use F9 for Window Overview and Escape to return. Click a preview to focus
-it or a numbered Space to switch desktops. Ctrl+1 through Ctrl+4 select a
-Space. Add Shift to take the front window along. A Mac application and its
-palettes move together.
+Press F9 or click Window Overview in the Dock. The menu bar and Dock hide
+while windows spread into application groups. The top strip shows all
+four Spaces. The larger previews below belong to the current Space and
+include minimized windows. Finder folders and Terminal windows each form
+a group. Other windows group by their displayed application name. A MacBox
+and its palettes move as one unit. Closed and preloading apps stay hidden.
+
+- Click a preview to bring it forward, or cycle through previews with
+  Tab and Shift-Tab and press Return. Escape or F9 returns to the desktop.
+- Drag a preview onto a Space to move it there while staying in Overview.
+  Click a Space to switch to it. Ctrl+1 through Ctrl+4 also select a Space.
+  Add Shift to take the front window along.
+
+Transitions use integer scaling and skip late frames. They share the Dock's
+thumbnail renderer and respect the desktop's DESK_NO_EFFECTS setting.
 
 ## Installing classic applications
 

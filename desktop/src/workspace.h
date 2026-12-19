@@ -174,6 +174,90 @@ static const uint8_t *dock_zoom(int pin, const uint8_t *pixels, int size)
 	return zoom;
 }
 
+enum { TILE_FINDER, TILE_OVERVIEW, TILE_TERM, TILE_APP, TILE_MINI, TILE_TRASH };
+
+/* The Dock and Window Overview share application artwork. */
+static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
+{
+	int mono = gfx_screen_bits == 1;
+	Surface icon_surface, *s = &icon_surface;
+	surface_init(s, pixels, 32, 32, 32);
+	memset(pixels, bg, 32 * 32);
+	int x = 0, y = 0;
+	if (kind == TILE_TRASH) {
+		gfx_fill(s, rect_make(6, 6, 20, 25), C_WHITE);
+		gfx_frame(s, rect_make(6, 6, 20, 25), C_BLACK);
+		for (int i = 10; i <= 22; i += 4)
+			gfx_vline(s, i, 11, 27, C_BLACK);
+		gfx_frame(s, rect_make(12, 1, 8, 5), C_BLACK);
+		gfx_fill(s, rect_make(3, 4, 26, 4), C_WHITE);
+		gfx_frame(s, rect_make(3, 4, 26, 4), C_BLACK);
+	} else if (kind == TILE_MINI) {
+		gfx_fill(s, rect_make(0, 3, 32, 26), C_WHITE);
+		gfx_frame(s, rect_make(0, 3, 32, 26), C_BLACK);
+		gfx_hline(s, 1, 31, 7, C_BLACK);
+		thumbnail(s, a->win, rect_make(1, 8, 30, 20), s->clip);
+	} else if (kind == TILE_TERM) {
+		gfx_fill(s, rect_make(0, 3, 32, 26), C_BLACK);
+		gfx_frame(s, rect_make(1, 4, 30, 24), C_WHITE);
+		gfx_text(s, 5, 20, ">_", C_WHITE, 1);
+	} else if (a->pin >= 0) {
+		const struct desk_dock_item *icon = pinned + a->pin;
+		for (int k = 0; k < 32*32; k++)
+			if (icon->mask[k / 8] & (128 >> (k % 8)))
+				pixels[k] = icon->pixels[k];
+	} else if (kind == TILE_OVERVIEW) {
+		for (int i = 0; i < 4; i++) {
+			Rect b = rect_make(x + (i % 2) * 16, y + (i / 2) * 16, 15, 15);
+			gfx_fill(s, b, i == space ? (mono ? C_BLACK : C_BLUE) : C_WHITE);
+			gfx_frame(s, b, C_BLACK);
+		}
+	} else if (kind == TILE_FINDER) {
+		/* Copland file browser: tabbed folder and a hand lens. */
+		gfx_fill(s, rect_make(1, 3, 13, 7), mono ? C_WHITE : C_FACE2);
+		gfx_frame(s, rect_make(1, 3, 13, 7), C_BLACK);
+		gfx_fill(s, rect_make(1, 7, 28, 19), mono ? C_WHITE : C_FACE2);
+		gfx_frame(s, rect_make(1, 7, 28, 19), C_BLACK);
+		gfx_hline(s, 2, 13, 7, mono ? C_WHITE : C_FACE2);
+		gfx_hline(s, 2, 28, 9, C_WHITE);
+		gfx_hline(s, 2, 28, 11, C_BLACK);
+		gfx_hline(s, 2, 28, 12, C_WHITE);
+		for (int k = 0; k < 9; k++)
+			gfx_disc(s, 21+k, 21+k, 2, C_BLACK);
+		gfx_line(s, 23, 22, 29, 28, mono ? C_WHITE : C_FACE1);
+		gfx_disc(s, 17, 17, 9, C_BLACK);
+		gfx_disc(s, 17, 17, 7, C_WHITE);
+		gfx_line(s, 13, 16, 16, 13, mono ? C_BLACK : C_FACE2);
+		gfx_line(s, 13, 18, 18, 13, mono ? C_BLACK : C_FACE2);
+	} else if (!strcmp(a->name, "Clock")) {
+		for (int i = -13; i <= 13; i++) {
+			int half = 0;
+			while ((half + 1) * (half + 1) + i * i < 196)
+				half++;
+			gfx_hline(s, x + 16 - half, x + 17 + half, y + 16 + i, C_WHITE);
+		}
+		gfx_circle(s, x + 16, y + 16, 14, C_BLACK);
+		gfx_line(s, x + 16, y + 16, x + 10, y + 12, C_BLACK);
+		gfx_line(s, x + 16, y + 16, x + 22, y + 7, C_BLACK);
+		gfx_line(s, x + 16, y + 16, x + 20, y + 26, C_RED);
+	} else if (!strcmp(a->name, "Mac OS")) {
+		gfx_fill(s, rect_make(x + 4, y, 24, 29), C_GRAY1);
+		gfx_frame(s, rect_make(x + 4, y, 24, 29), C_BLACK);
+		gfx_fill(s, rect_make(x + 7, y + 3, 18, 16), C_BLACK);
+		gfx_picture(s, x + 10, y + 4, emblem, EMBLEM_H, "kabc",
+			    (uint8_t[]){C_BLACK, C_FACE1, C_FACE2, C_FACE3});
+		gfx_hline(s, x + 16, x + 25, y + 23, C_BLACK);
+		gfx_fill(s, rect_make(x + 6, y + 29, 20, 3), C_GRAY5);
+	} else {
+		Rect b = rect_make(x, y + 2, 32, 27);
+		gfx_fill(s, b, C_WHITE);
+		gfx_frame(s, b, C_BLACK);
+		gfx_fill(s, rect_make(x + 1, y + 3, 30, 5), C_BLUE);
+		gfx_text_n(s, x + 5, y + 22, a->name, strlen(a->name) > 2 ? 2 : strlen(a->name),
+			   C_BLACK, 1);
+	}
+}
+
 static void draw_dock(Rect clip)
 {
 	Dock d;
@@ -204,82 +288,9 @@ static void draw_dock(Rect clip)
 			continue;
 		Tile *a = d.items + j;
 		uint8_t pixels[32 * 32];
-		Surface icon_surface, *s = &icon_surface;
-		surface_init(s, pixels, 32, 32, 32);
-		memset(pixels, bg, sizeof pixels);
-		int x = 0, y = 0;
-		if (j == d.n - 1) {
-			gfx_fill(s, rect_make(6, 6, 20, 25), C_WHITE);
-			gfx_frame(s, rect_make(6, 6, 20, 25), C_BLACK);
-			for (int i = 10; i <= 22; i += 4)
-				gfx_vline(s, i, 11, 27, C_BLACK);
-			gfx_frame(s, rect_make(12, 1, 8, 5), C_BLACK);
-			gfx_fill(s, rect_make(3, 4, 26, 4), C_WHITE);
-			gfx_frame(s, rect_make(3, 4, 26, 4), C_BLACK);
-		} else if (j >= d.divider) {
-			gfx_fill(s, rect_make(0, 3, 32, 26), C_WHITE);
-			gfx_frame(s, rect_make(0, 3, 32, 26), C_BLACK);
-			gfx_hline(s, 1, 31, 7, C_BLACK);
-			thumbnail(s, a->win, rect_make(1, 8, 30, 20), s->clip);
-		} else if (j == 2) {
-			gfx_fill(s, rect_make(0, 3, 32, 26), C_BLACK);
-			gfx_frame(s, rect_make(1, 4, 30, 24), C_WHITE);
-			gfx_text(s, 5, 20, ">_", C_WHITE, 1);
-		} else if (a->pin >= 0) {
-			const struct desk_dock_item *icon = pinned + a->pin;
-			for (int k = 0; k < 32*32; k++)
-				if (icon->mask[k / 8] & (128 >> (k % 8)))
-					pixels[k] = icon->pixels[k];
-		} else if (j == 1) {
-			for (int i = 0; i < 4; i++) {
-				Rect b = rect_make(x + (i % 2) * 16, y + (i / 2) * 16, 15, 15);
-				gfx_fill(s, b, i == space ? (mono ? C_BLACK : C_BLUE) : C_WHITE);
-				gfx_frame(s, b, C_BLACK);
-			}
-		} else if (!j) {
-			/* Copland file browser: tabbed folder and a hand lens. */
-			gfx_fill(s, rect_make(1, 3, 13, 7), mono ? C_WHITE : C_FACE2);
-			gfx_frame(s, rect_make(1, 3, 13, 7), C_BLACK);
-			gfx_fill(s, rect_make(1, 7, 28, 19), mono ? C_WHITE : C_FACE2);
-			gfx_frame(s, rect_make(1, 7, 28, 19), C_BLACK);
-			gfx_hline(s, 2, 13, 7, mono ? C_WHITE : C_FACE2);
-			gfx_hline(s, 2, 28, 9, C_WHITE);
-			gfx_hline(s, 2, 28, 11, C_BLACK);
-			gfx_hline(s, 2, 28, 12, C_WHITE);
-			for (int k = 0; k < 9; k++)
-				gfx_disc(s, 21+k, 21+k, 2, C_BLACK);
-			gfx_line(s, 23, 22, 29, 28, mono ? C_WHITE : C_FACE1);
-			gfx_disc(s, 17, 17, 9, C_BLACK);
-			gfx_disc(s, 17, 17, 7, C_WHITE);
-			gfx_line(s, 13, 16, 16, 13, mono ? C_BLACK : C_FACE2);
-			gfx_line(s, 13, 18, 18, 13, mono ? C_BLACK : C_FACE2);
-		} else if (!strcmp(a->name, "Clock")) {
-			for (int i = -13; i <= 13; i++) {
-				int half = 0;
-				while ((half + 1) * (half + 1) + i * i < 196)
-					half++;
-				gfx_hline(s, x + 16 - half, x + 17 + half, y + 16 + i, C_WHITE);
-			}
-			gfx_circle(s, x + 16, y + 16, 14, C_BLACK);
-			gfx_line(s, x + 16, y + 16, x + 10, y + 12, C_BLACK);
-			gfx_line(s, x + 16, y + 16, x + 22, y + 7, C_BLACK);
-			gfx_line(s, x + 16, y + 16, x + 20, y + 26, C_RED);
-		} else if (!strcmp(a->name, "Mac OS")) {
-			gfx_fill(s, rect_make(x + 4, y, 24, 29), C_GRAY1);
-			gfx_frame(s, rect_make(x + 4, y, 24, 29), C_BLACK);
-			gfx_fill(s, rect_make(x + 7, y + 3, 18, 16), C_BLACK);
-			gfx_picture(s, x + 10, y + 4, emblem, EMBLEM_H, "kabc",
-				    (uint8_t[]){C_BLACK, C_FACE1, C_FACE2, C_FACE3});
-			gfx_hline(s, x + 16, x + 25, y + 23, C_BLACK);
-			gfx_fill(s, rect_make(x + 6, y + 29, 20, 3), C_GRAY5);
-		} else {
-			Rect b = rect_make(x, y + 2, 32, 27);
-			gfx_fill(s, b, j ? C_WHITE : C_FACE2);
-			gfx_frame(s, b, C_BLACK);
-			gfx_fill(s, rect_make(x + 1, y + 3, 30, 5), j ? C_BLUE : C_FACE3);
-			gfx_text_n(s, x + 5, y + 22, a->name, strlen(a->name) > 2 ? 2 : strlen(a->name),
-				   C_BLACK, 1);
-		}
+		int kind = j == d.n-1 ? TILE_TRASH : j >= d.divider ? TILE_MINI :
+		           j == 0 ? TILE_FINDER : j == 1 ? TILE_OVERVIEW : j == 2 ? TILE_TERM : TILE_APP;
+		tile_art(pixels, a, kind, bg);
 		Rect part = rect_isect(clip, rect_make(left, top, size, size));
 		if (!rect_empty(part) && a->pin >= 0 && size > 32 && size <= 40 && gfx_screen_bits >= 8) {
 			const uint8_t *zoom = dock_zoom(a->pin, pixels, size);
@@ -298,67 +309,6 @@ static void draw_dock(Rect clip)
 		if (a->win && j < d.divider)
 			for (int i = 0; i < 4; i++)
 				gfx_hline(screen, center - i, center + i + 1, r.y1 - 6 + i, C_BLACK);
-	}
-}
-static Rect space_box(int j)
-{
-	int w = (wm_screen->w - 24) / SPACES;
-	return rect_make(14 + j * w, 34, w - 6, 32);
-}
-static Rect card(int i, int n)
-{
-	int cols = 1;
-	while (cols * cols < n)
-		cols++;
-	int rows = (n + cols - 1) / cols;
-	int w = (wm_screen->w - 20) / cols, h = (wm_screen->h - 88) / rows;
-	return rect_make(12 + i % cols * w, 78 + i / cols * h, w - 5, h - 5);
-}
-static int overview_list(Win **out)
-{
-	int n = 0;
-	for (int j = 0; j < wm_nwins; j++) {
-		Win *w = wm_wins[j];
-		if (!w->phase && !(w->flags & DESK_WF_DESKTOP) &&
-		    (!(w->flags & DESK_WF_APP) || w->nrects))
-			out[n++] = w;
-	}
-	return n;
-}
-static void draw_overview(Rect clip)
-{
-	Surface *s = wm_screen;
-	gfx_set_clip(s, clip);
-	gfx_fill(s, clip, C_HILITE);
-	for (int j = 0; j < SPACES; j++) {
-		Rect b = space_box(j);
-		char label[] = "Space 1";
-		label[6] += j;
-		if (gfx_screen_bits <= 4) {
-			gfx_fill(s, b, space == j ? C_BLACK : C_WHITE);
-			gfx_frame(s, rect_inset(b, 2), space == j ? C_WHITE : C_BLACK);
-		} else
-			gfx_fill(s, b, space == j ? C_FACE1 : C_GRAY2);
-		gfx_frame(s, b, C_BLACK);
-		gfx_text(s, b.x0 + 10, b.y0 + 20, label, gfx_screen_bits <= 4 && space == j ? C_WHITE : C_BLACK, 1);
-	}
-	Win *list[MAX_WINDOWS];
-	int n = overview_list(list);
-	for (int j = 0; j < n; j++) {
-		Win *w = list[j];
-		Rect b = card(j, n);
-		if (rect_empty(rect_isect(clip, b)))
-			continue;
-		gfx_fill(s, b, C_WHITE);
-		gfx_frame(s, b, C_BLACK);
-		gfx_set_clip(s, rect_isect(clip, rect_inset(b, 2)));
-		char title[DESK_TITLE_LEN + 16];
-		snprintf(title, sizeof title, "%d  %s", w->space + 1, w->title);
-		gfx_text(s, b.x0 + 6, b.y0 + 14, title, C_BLACK, 1);
-		Rect dest = rect_inset(b, 5);
-		dest.y0 += 15;
-		thumbnail(s, w, dest, clip);
-		gfx_set_clip(s, clip);
 	}
 }
 static int workspace_overlay(int x, int y)
@@ -415,3 +365,5 @@ static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip)
 			thumbnail_part(s, w, src, dest, w->rects[i], clip);
 	} else thumbnail_part(s, w, src, dest, src, clip);
 }
+
+#include "overview.h"

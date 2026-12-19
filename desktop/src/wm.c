@@ -872,6 +872,11 @@ typedef struct { Rect r; int what; Win *w; } Piece;	/* what: 0 menu, 1 bar, 2 sh
 
 static int layer_pieces(Piece *p, int max)
 {
+	/* Overview owns the entire display, including the menu bar and clock. */
+	if (overview) {
+		p[0] = (Piece){screen_rect(), 8, NULL};
+		return 1;
+	}
 	int n = 0;
 	if (popup.visible) {
 		Rect b = popup.menu.box;
@@ -886,10 +891,6 @@ static int layer_pieces(Piece *p, int max)
 		p[n++] = (Piece){ { b.x0 + 2, b.y1, b.x1, b.y1 + 1 }, 2, NULL };
 	}
 	p[n++] = (Piece){ { 0, 0, wm_screen->w, MENUBAR_H }, 1, NULL };
-	if (overview) {
-		p[n++] = (Piece){{0, MENUBAR_H, wm_screen->w, wm_screen->h}, 8, NULL};
-		return n;
-	}
 	if (show_dock()) {
 		Dock d;
 		dock_layout(&d);
@@ -1368,13 +1369,8 @@ void wm_damage(Win *w, Rect r)
 	r = rect_isect(r, rect_make(0, 0, w->bw, w->bh));
 	if (startup && (w->flags & DESK_WF_DESKTOP) && !rect_empty(r)) desktop_ready = 1;
 	if (rect_empty(r) || w->id == motion.reveal_id) return;
-	if (overview) {
-		/* Damage is in client coordinates, not overview coordinates. */
-		Win *list[MAX_WINDOWS];
-		int n = overview_list(list);
-		for (int i = 0; i < n; i++)
-			if (list[i] == w) { paint(card(i, n)); break; }
-	} else paint(rect_offset(r, w->content.x0, w->content.y0));
+	if (overview) ov_damage(w);
+	else paint(rect_offset(r, w->content.x0, w->content.y0));
 }
 
 void wm_set_title(Win *w, const char *title)
@@ -1396,7 +1392,8 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 	for (int i = 0; i < 256; i++)
 		if (w->lut[i] != i)
 			w->lut_identity = 0;
-	if (!w->phase) paint(w->content);
+	if (overview) ov_damage(w);
+	else if (!w->phase) paint(w->content);
 }
 
 static void clamp_origin(Win *w, int *x, int *y)
@@ -1922,6 +1919,7 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 
 static void pointer_moved(uint32_t now)
 {
+	if (overview) { ov_pointer(); cursor_update(); return; }
 	switch (tracking) {
 	case TR_DOCK: dock_track(); break;
 	case TR_MENU:
@@ -2070,63 +2068,166 @@ static void choose_space(int next, int move)
 	wm_redraw_all();
 }
 
+static void ov_open(void)
+{
+	if (wm_front()) release_input(wm_front());
+	memset(&ov,0,sizeof ov);
+	ov.destination = ov.target = hover = -1;
+	overview = 1;
+	ov.direction = wm_effects ? 1 : 0;
+	ov.step = wm_effects ? 1 : OV_STEPS;
+	update_cursor_visibility();
+	wm_redraw_all();
+}
+
+/* Keep the groups in place until the selected preview reaches its
+ * window. The client may have closed while the transition was running. */
+static void ov_finish(void)
+{
+	Win *w = wm_find(ov.select);
+	ov.direction = 0;
+	if (ov.destination >= 0) {
+		choose_space(ov.destination,0);
+		return;
+	}
+	if (w && ov_visible(w) && w->space == space) {
+		w->shaded = 0;
+		wm_select(w);
+	}
+	overview = 0;
+	update_cursor_visibility();
+	wm_redraw_all();
+}
+
+static void ov_close(Win *w)
+{
+	ov.select = w ? w->id : 0;
+	ov.pressed = ov.dragging = ov.focus = 0;
+	ov.target = -1;
+	if (wm_effects && ov.step > 1) {
+		ov.direction = -1;
+		ov.next = 0;
+	} else ov_finish();
+}
+
+static void ov_tick(uint32_t now)
+{
+	if (!overview || !ov.direction || (ov.next && (int32_t)(now-ov.next) < 0)) return;
+	unsigned late = ov.next ? (now-ov.next)/OV_MS : 0;
+	int advance = late >= OV_STEPS ? OV_STEPS : 1+(int)late;
+	ov.next = now + OV_MS;
+	ov.step += ov.direction*advance;
+	if (ov.step <= 0) {
+		ov_finish();
+		return;
+	}
+	if (ov.step >= OV_STEPS) {
+		ov.step = OV_STEPS;
+		ov.direction = 0;
+		ov_pointer();
+	}
+	paint(screen_rect());
+}
+
+static void ov_button(int down)
+{
+	if (ov.direction < 0) return;
+	int x = wm_ptr_x, y = wm_ptr_y;
+	if (down) {
+		if (ov.direction) {
+			ov.direction = 0;
+			ov.step = OV_STEPS;
+			wm_redraw_all();
+		}
+		int target = ov_space_at(x,y);
+		if (target >= 0) {
+			if (target != space) ov.destination = target;
+			ov_close(NULL);
+			return;
+		}
+		Preview list[MAX_WINDOWS];
+		int n = ov_layout(list);
+		ov.pressed = ov_hit(list,n,x,y);
+		ov.x = x;
+		ov.y = y;
+		ov_focus(list,n,ov.pressed);
+		if (!ov.pressed) ov_close(NULL);
+	} else if (ov.pressed) {
+		Win *w = wm_find(ov.pressed);
+		ov.pressed = 0;
+		if (!ov.dragging) { ov_close(w); return; }
+		int target = ov_space_at(x,y);
+		if (w && ov_visible(w) && target >= 0 && target != space) {
+			Win *old = wm_front();
+			w->space = target;
+			if (old == w) {
+				release_input(w);
+				send_simple(w,DESK_EV_DEACTIVATE);
+				if (wm_front()) send_simple(wm_front(),DESK_EV_ACTIVATE);
+				appmenu_update();
+			}
+		}
+		ov.dragging = ov.focus = 0;
+		ov.ghost = (Rect){0};
+		wm_redraw_all();
+	}
+}
+
+static void ov_key(int code, int mods)
+{
+	if (ov.direction < 0 || ov.pressed) return;
+	if (code == 28 && ov.focus) { ov_close(wm_find(ov.focus)); return; }
+	if (code != 15 && code != 105 && code != 106 && code != 103 && code != 108) return;
+	Preview list[MAX_WINDOWS];
+	int n = ov_layout(list);
+	if (!n) return;
+	int reverse = code == 105 || code == 103 || (code == 15 && (mods & DESK_MOD_SHIFT));
+	int i = 0;
+	while (i < n && list[i].win->id != ov.focus) i++;
+	int next = i == n ? (reverse ? n-1 : 0) : (i+n+(reverse ? -1 : 1))%n;
+	ov_focus(list,n,list[next].win->id);
+}
+
 static int workspace_click(int hit)
 {
-	int x = wm_ptr_x, y = wm_ptr_y;
-	if (overview) {
-		for (int j = 0; j < SPACES; j++)
-			if (rect_contains(space_box(j), x, y)) {
-				choose_space(j, 0);
-				return 1;
+	if (hit < 0)
+		return 0;
+	Dock d;
+	dock_layout(&d);
+	Tile a = d.items[hit];
+	reveal = 0;
+	if (hit == d.launch) return 1;
+	if (hit == 0) {
+		Win *folder = NULL;
+		for (int i = 0; i < wm_nwins; i++) {
+			Win *w = wm_wins[i];
+			if ((w->flags & DESK_WF_FINDER) && (w->flags & DESK_WF_ZOOM) &&
+			    w->space == space && !w->phase) {
+				if (!folder || !w->minimized) folder = w;
+				if (!w->minimized) break;
 			}
-		Win *list[MAX_WINDOWS];
-		int n = overview_list(list);
-		overview = 0;
-		for (int j = 0; j < n; j++)
-			if (rect_contains(card(j, n), x, y)) {
-				list[j]->shaded = 0;
-				wm_select(list[j]);
-				break;
-			}
-	} else {
-		if (hit < 0)
-			return 0;
-		Dock d;
-		dock_layout(&d);
-		Tile a = d.items[hit];
-		reveal = 0;
-		if (hit == d.launch) return 1;
-		if (hit == 0) {
-			Win *folder = NULL;
-			for (int i = 0; i < wm_nwins; i++) {
-				Win *w = wm_wins[i];
-				if ((w->flags & DESK_WF_FINDER) && (w->flags & DESK_WF_ZOOM) &&
-				    w->space == space && !w->phase) {
-					if (!folder || !w->minimized) folder = w;
-					if (!w->minimized) break;
-				}
-			}
-			if (folder) {
-				folder->shaded = 0;
-				wm_select(folder);
-			} else {
-				struct desk_event e = {.kind = DESK_EV_MENU, .code = F_HD};
-				plat_event(a.win, &e);
-			}
-		} else if (hit == 1)
-			overview = 1;
-		else if (hit == d.n - 1) {
-			struct desk_event e = {.kind = DESK_EV_DOCK, .code = DESK_DOCK_TRASH};
-			plat_event(desktop_window(), &e);
-		} else if (a.win) {
-			a.win->shaded = 0;
-			wm_select(a.win);
-		} else if (hit == 2)
-			plat_command(CMD_TERMINAL);
-		else if (a.pin >= 0) {
-			struct desk_event e = {.kind = DESK_EV_DOCK, .code = a.pin};
-			plat_event(desktop_window(), &e);
 		}
+		if (folder) {
+			folder->shaded = 0;
+			wm_select(folder);
+		} else {
+			struct desk_event e = {.kind = DESK_EV_MENU, .code = F_HD};
+			plat_event(a.win, &e);
+		}
+	} else if (hit == 1) {
+		ov_open();
+		return 1;
+	} else if (hit == d.n - 1) {
+		struct desk_event e = {.kind = DESK_EV_DOCK, .code = DESK_DOCK_TRASH};
+		plat_event(desktop_window(), &e);
+	} else if (a.win) {
+		a.win->shaded = 0;
+		wm_select(a.win);
+	} else if (hit == 2)
+		plat_command(CMD_TERMINAL);
+	else if (a.pin >= 0) {
+		struct desk_event e = {.kind = DESK_EV_DOCK, .code = a.pin};
+		plat_event(desktop_window(), &e);
 	}
 	hover = -1;
 	update_cursor_visibility();
@@ -2244,7 +2345,7 @@ void wm_button(int button, int down, uint32_t now)
 			return;
 		}
 		if (tracking != TR_NONE) return;
-		if (overview) { workspace_click(-1); return; }
+		if (overview) { ov_button(1); return; }
 		int hit = dock_hit(wm_ptr_x, wm_ptr_y);
 		if (hit >= 0) {
 			Dock d;
@@ -2333,6 +2434,7 @@ void wm_button(int button, int down, uint32_t now)
 		return;
 	}
 
+	if (overview) { ov_button(0); return; }
 	/* A short click activates only on release. A held click may drag
 	 * straight to a command, or leave the menu up for a second click. */
 	if (tracking == TR_CONTENT && context.id && context.flags &&
@@ -2468,10 +2570,8 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 			return;
 		}
 		if (code == 67 || (overview && code == 1)) {
-			overview = !overview;
-			hover = -1;
-			update_cursor_visibility();
-			wm_redraw_all();
+			if (overview) ov_close(NULL);
+			else ov_open();
 			return;
 		}
 		if (!overview && code == 50 && mods == DESK_MOD_META && w && !(w->flags & DESK_WF_DESKTOP)) {
@@ -2491,8 +2591,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 			return;
 		}
 	}
-	if (overview && value)
-		return;
+	if (overview && value) { ov_key(code,mods); return; }
 	if (value && tracking == TR_CONTENT && (track_win->flags & DESK_WF_FINDER)) {
 		if (code == 1) { /* Escape cancels a Finder drag without sending a drop. */
 			outline_hide();
@@ -2743,6 +2842,10 @@ int wm_timeout(uint32_t now)
 	if (startup) return startup_left(now);
 	int t = (int)(clock_next - now);
 	if (!clock_next || t < 0) t = 0;
+	if (overview && ov.direction) {
+		int d = ov.next ? (int)(ov.next-now) : 0;
+		if (d < t) t = d < 0 ? 0 : d;
+	}
 	if (motion.step) {
 		int d = motion.next ? (int)(motion.next - now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
@@ -2799,6 +2902,7 @@ void wm_tick(uint32_t now)
 	    (int)(now - popup.deadline) >= 0) dock_open();
 	if (flash.left && (int)(now - flash.next) >= 0) flash_step(now);
 	if (private_panel) return;
+	ov_tick(now);
 	if (motion.step && (!motion.next || (int)(now - motion.next) >= 0)) {
 		if (!motion.next) motion.next = now + FRAME_MS;
 		else {
