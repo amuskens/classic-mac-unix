@@ -267,6 +267,15 @@ static int tracking = TR_NONE;
 static Win *track_win;
 static int drag_dx, drag_dy, drag_moved, growing;
 static Rect drag_outline;
+static int spring_stage, finder_scroll;
+static uint32_t spring_due;
+/* A spring-loaded Finder window changes focus without ending the source
+ * drag. All other focus changes still balance the old client's input. */
+static int finder_capture(Win *old, Win *next)
+{
+	return tracking == TR_CONTENT && old == track_win && old->button_down &&
+	       (old->flags & DESK_WF_FINDER) && (next->flags & DESK_WF_FINDER) && old->cl == next->cl;
+}
 static int close_pressed;
 static void clamp_origin(Win *w, int *x, int *y);
 int wm_effects = 1;
@@ -1146,6 +1155,13 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		if (x < 1) x = 1;
 		if (y < MENUBAR_H + TITLE_H) y = MENUBAR_H + TITLE_H;
 	}
+	int spring = spring_stage > DESK_DRAG_OPEN && tracking == TR_CONTENT &&
+	             (flags & DESK_WF_GROW) && (flags & DESK_WF_FINDER) && track_win->cl == cl;
+	if (spring) {
+		x = wm_ptr_x - w/2;
+		y = wm_ptr_y - h/2;
+		if (x < 4) x = 4;
+	}
 	clamp_origin(win, &x, &y);
 	if (flags & DESK_WF_DESKTOP) { x = 0; y = MENUBAR_H; }
 	win->content = rect_make(x, y, w, h);
@@ -1159,13 +1175,23 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	wm_wins[0] = win;
 	wm_nwins++;
 	if (old) {
-		release_input(old);
+		if (!finder_capture(old, win)) release_input(old);
 		send_simple(old, DESK_EV_DEACTIVATE);
 		paint_title(old);
 	}
 	if (!(flags & (DESK_WF_DESKTOP | DESK_WF_RAW))) {
-		win->origin = icon_area(win);
-		motion_start(win->origin, win_frame(win), win->id);
+		win->origin = spring ? rect_make(wm_ptr_x-16, wm_ptr_y-16, 32, 32) : icon_area(win);
+		if (spring && wm_effects) {
+			/* The folder animation borrows the outline until the pointer
+			 * moves, the user releases the button or the animation ends. */
+			outline_hide();
+			motion.from = win->origin;
+			motion.to = win_frame(win);
+			motion.reveal_id = win->id;
+			motion.step = 1;
+			motion.next = 0;
+			outline_show(rect_union(motion.from, motion.to));
+		} else motion_start(win->origin, win_frame(win), win->id);
 	}
 	if (motion.reveal_id != win->id) paint(win_bounds(win));
 	send_simple(win, DESK_EV_ACTIVATE);
@@ -1238,7 +1264,7 @@ void wm_select(Win *w)
 	memmove(wm_wins + 1, wm_wins, i * sizeof wm_wins[0]);
 	wm_wins[0] = w;
 	if (old) {
-		release_input(old);
+		if (!finder_capture(old, w)) release_input(old);
 		send_simple(old, DESK_EV_DEACTIVATE);
 		paint_title(old);
 	}
@@ -1367,6 +1393,12 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 static void clamp_origin(Win *w, int *x, int *y)
 {
 	int width = w->bw + 2;
+	if (w->flags & DESK_WF_GROW) {
+		int right = wm_screen->w - width;
+		int bottom = wm_screen->h - w->bh - (desktop_window() && !autohide ? 50 : 2);
+		if (*x > right) *x = right;
+		if (*y > bottom) *y = bottom;
+	}
 	*x &= ~3;	/* contents start on a long-word boundary (fast polling and copying) */
 	if (*y < MENUBAR_H + TITLE_H) *y = MENUBAR_H + TITLE_H;
 	if (*y > wm_screen->h - 8) *y = wm_screen->h - 8;
@@ -1795,6 +1827,8 @@ static void motion_finish(void)
 	motion.step = motion.reveal_id = 0;
 	Win *w = id ? wm_find(id) : NULL;
 	if (w) paint(win_bounds(w));
+	if (tracking == TR_CONTENT && spring_stage)
+		outline_show(rect_make(wm_ptr_x-16, wm_ptr_y-16, 32, 32));
 }
 
 /* A login or password dialog is server-owned. It covers the whole
@@ -1854,8 +1888,8 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 	ev.x = x;
 	ev.y = y;
 	ev.code = button;
-	/* On release report a drop only within the same Finder connection. */
-	if (kind == DESK_EV_MOUSE_UP && (w->flags & DESK_WF_FINDER)) {
+	/* Never expose another client's ids or coordinates to Finder. */
+	if ((kind == DESK_EV_MOUSE_UP || (kind == DESK_EV_MOUSE_MOVE && !finder_scroll)) && (w->flags & DESK_WF_FINDER)) {
 		Win *target = window_at(wm_ptr_x, wm_ptr_y);
 		int hit = dock_hit(wm_ptr_x, wm_ptr_y);
 		Dock d;
@@ -1903,14 +1937,22 @@ static void pointer_moved(uint32_t now)
 		break;
 	}
 	case TR_CONTENT:
-		if (track_win->flags & DESK_WF_FINDER) {
+		if (finder_scroll) {
+			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
+		} else if (track_win->flags & DESK_WF_FINDER) {
+			motion_finish();
 			outline_hide();
 			if (autohide && (wm_ptr_y == wm_screen->h - 1 || wm_ptr_y < wm_screen->h - 67)) {
 				int next = wm_ptr_y == wm_screen->h - 1;
 				if (reveal != next) { reveal = next; paint(dock_area()); }
 			}
+			if (spring_stage > DESK_DRAG_OVER)
+				send_mouse(track_win, DESK_EV_MOUSE_MOVE, DESK_DRAG_LEAVE, now);
+			spring_stage = 0;
 			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6) {
 				context.id = 0;
+				spring_stage = DESK_DRAG_OVER;
+				spring_due = now + 90;
 				outline_show(rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32));
 			}
 		} else
@@ -2227,11 +2269,11 @@ void wm_button(int button, int down, uint32_t now)
 		title_y = wm_ptr_y;
 		title_time = now;
 		if (w != wm_front()) {
-			/* the first click only brings the window forward (and may drag it) */
+			/* Activate before tracking title controls, resize or a Finder item. */
 			wm_select(w);
-			if (in_title)
-				start_drag(w, 0);
-			if (in_title || !(w->flags & DESK_WF_FINDER)) return;
+			if (!in_title && !(w->flags & DESK_WF_FINDER) &&
+			    !((w->flags & DESK_WF_GROW) && wm_ptr_x >= w->content.x1 - DESK_GROW_SIZE &&
+			      wm_ptr_y >= w->content.y1 - DESK_GROW_SIZE)) return;
 		}
 		if (in_title) {
 			if ((w->flags & DESK_WF_ZOOM) && desktop_window() &&
@@ -2262,6 +2304,9 @@ void wm_button(int button, int down, uint32_t now)
 				return;
 			}
 			tracking = TR_CONTENT;
+			finder_scroll = (w->flags & DESK_WF_FINDER) && (w->flags & DESK_WF_GROW) &&
+			                wm_ptr_x >= w->content.x1 - 16;
+			spring_stage = 0;
 			drag_dx = wm_ptr_x;
 			drag_dy = wm_ptr_y;
 			track_win = w;
@@ -2302,6 +2347,7 @@ void wm_button(int button, int down, uint32_t now)
 		return;
 	}
 	/* button up */
+	if (tracking == TR_CONTENT) motion_finish();
 	int tr = tracking;
 	Win *w = track_win;
 	tracking = TR_NONE;
@@ -2436,6 +2482,16 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	}
 	if (overview && value)
 		return;
+	if (value && tracking == TR_CONTENT && (track_win->flags & DESK_WF_FINDER)) {
+		if (code == 1) { /* Escape cancels a Finder drag without sending a drop. */
+			outline_hide();
+			context.id = spring_stage = 0;
+			tracking = TR_NONE;
+			release_input(track_win);
+			track_win = NULL;
+		}
+		return;
+	}
 	if (!w || code < 0 || code >= (int)sizeof w->keys * 8)
 		return;
 	/* Command-Tab and Command-Shift-Tab switch windows (Macs first); the
@@ -2680,6 +2736,10 @@ int wm_timeout(uint32_t now)
 		int d = motion.next ? (int)(motion.next - now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
 	}
+	if (tracking == TR_CONTENT && spring_stage && spring_stage <= DESK_DRAG_OPEN) {
+		int d = (int)(spring_due - now);
+		if (d < t) t = d < 0 ? 0 : d;
+	}
 	if (tracking == TR_CONTENT && context.id && context.flags) {
 		int d = (int)(context.time + DOCK_HOLD_MS - now);
 		if (d < t) t = d < 0 ? 0 : d;
@@ -2717,6 +2777,13 @@ void wm_tick(uint32_t now)
 	}
 	if (tracking == TR_CONTENT && context.id && context.flags &&
 	    (int)(now - context.time) >= DOCK_HOLD_MS) context_open();
+	if (tracking == TR_CONTENT && spring_stage && spring_stage <= DESK_DRAG_OPEN &&
+	    (int)(now - spring_due) >= 0) {
+		send_mouse(track_win, DESK_EV_MOUSE_MOVE, spring_stage, now);
+		spring_due = now + (spring_stage == DESK_DRAG_OVER ? 310 :
+		                    spring_stage == DESK_DRAG_RAISE ? 250 : 100);
+		spring_stage++;
+	}
 	if (tracking == TR_DOCK && !popup.visible && !popup.cancel &&
 	    (int)(now - popup.deadline) >= 0) dock_open();
 	if (flash.left && (int)(now - flash.next) >= 0) flash_step(now);

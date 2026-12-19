@@ -51,7 +51,7 @@ typedef struct {
 	int dialog, replace, box_info, volume, bar, mounts_dirty;
 	int new_mode, new_hidden, new_bar;
 	char prompt[512], input[FIND_PATH];
-	int last, drag, x, y;
+	int last, drag, x, y, hover, temporary, thumb;
 	unsigned when;
 	struct timespec modified;
 } View;
@@ -223,6 +223,7 @@ static void scan(View *v)
 	int count = v->count;
 	v->count = v->capacity = 0;
 	v->items = NULL;
+	v->hover = 0;
 	v->last = v->drag = -1;
 	struct stat st;
 	if (!fstat(dirfd(d), &st))
@@ -483,15 +484,16 @@ static void draw_region(View *v, Rect dirty)
 			v->scroll = limit(v);
 		if (v->scroll < 0)
 			v->scroll = 0;
-		box(s, w - 16, heading()-3, 16, h - heading()+3, C_GRAY2);
+		box(s, w - 16, heading()-3, 16, h - heading()+3 - DESK_GROW_SIZE, C_GRAY2);
 		for (int k = 0; k < 2; k++) {
-			int y = k ? h - 16 : heading()-3;
+			int y = k ? h - 16 - DESK_GROW_SIZE : heading()-3;
 			box(s, w - 16, y, 16, 16, C_WHITE);
 			for (int j = 0; j < 5; j++)
 				gfx_hline(s, w - 8 - j, w - 7 + j, y + (k ? 10 - j : 5 + j), C_BLACK);
 		}
 		if (limit(v))
-			box(s, w - 16, heading()+13 + (h - heading()-45) * v->scroll / limit(v), 16, 16, C_WHITE);
+			box(s, w - 16, heading()+13 + (h - heading()-45 - DESK_GROW_SIZE) * v->scroll / limit(v), 16, 16, C_WHITE);
+		gfx_grow_box(s);
 		if (v->bar) {
 			gfx_hline(s, 0, w - 16, bottom(v), C_BLACK);
 			const char *path = v->volume ? everything : v->path;
@@ -540,6 +542,11 @@ static void draw_region(View *v, Rect dirty)
 			y += small ? 18 : 34;
 			gfx_fill(s, rect_make(x - len / 2 - 3, y, len + 6, 16 + extra()), bg);
 			finder_label(s, x - len / 2, y + 12 + scaled(10) - 10, name, fg);
+		}
+		if (v->hover == n+1) {
+			gfx_frame(s, rect_inset(r, 1), C_BLACK);
+			gfx_frame(s, rect_inset(r, 2), C_WHITE);
+			gfx_frame(s, rect_inset(r, 3), C_BLACK);
 		}
 	}
 	gfx_set_clip(s, all);
@@ -676,7 +683,7 @@ static int locate_view(const char *path, int background, int hd, View **result)
 				     "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER | DESK_WF_NOCLOSE);
 	else
 		v->win = desk_window(&conn, width, height, 32 + 32 * (n - 1), 72 + 36 * (n - 1), title,
-				     DESK_WF_FINDER | DESK_WF_ZOOM);
+				     DESK_WF_FINDER | DESK_WF_ZOOM | DESK_WF_GROW);
 	if (!v->win) {
 		errno = ENOMEM;
 		return -1;
@@ -1532,12 +1539,73 @@ static void key(View *v, struct desk_event e)
 	}
 }
 #include "finder_dock.h"
+/* Only Finder knows whether the pointer is over a folder. The compositor
+ * supplies dwell events so that slow guests do not flood the socket. */
+static View *sprung;
+
+static void spring_mark(View *to, int index)
+{
+	for (View *a = views; a < views + WINDOWS; a++) {
+		int mark = a == to ? index+1 : 0;
+		if (!a->win || a->hover == mark) continue;
+		int old = a->hover - 1;
+		a->hover = mark;
+		if (old >= 0 && old < a->count) draw_region(a, cell(a, old));
+		if (mark) draw_region(a, cell(a, index));
+	}
+}
+
+static void spring_move(View *from, struct desk_event e)
+{
+	if (from->drag < 0 || from->dialog) return;
+	sprung = NULL;
+	View *to = lookup(e.value);
+	if (e.code == DESK_DRAG_LEAVE || !to || to->dialog ||
+	    (to != views && (e.x >= to->win->s.w-16 || e.y >= bottom(to)))) {
+		spring_mark(NULL, -1);
+		return;
+	}
+	if (e.code == DESK_DRAG_RAISE && to != views) request(to, DESK_SELECT);
+	int n = hit(to, e.x, e.y);
+	char path[FIND_PATH];
+	if (n < 0 || !S_ISDIR(to->items[n].st.st_mode) || (from == to && to->items[n].selected) ||
+	    to->items[n].badge == B_NETWORK || path_of(to, to->items+n, path) ||
+	    !strcmp(path, trash) || !strcmp(path, from->path)) {
+		spring_mark(NULL, -1);
+		return;
+	}
+	if (e.code != DESK_DRAG_OPEN) {
+		spring_mark(to, e.code == DESK_DRAG_BLINK ? -1 : n);
+		return;
+	}
+	spring_mark(NULL, -1);
+	int existing[WINDOWS];
+	for (int k = 0; k < WINDOWS; k++) existing[k] = !!views[k].win;
+	if (!locate_view(path, 0, to->items[n].badge == B_COMPUTER, &sprung) && !existing[sprung-views])
+		sprung->temporary = 1;
+}
+
+static void spring_finish(View *destination)
+{
+	spring_mark(NULL, -1);
+	for (View *a = views+1; a < views+WINDOWS; a++) {
+		if (!a->temporary) continue;
+		a->temporary = 0;
+		if (a != destination) close_view(a);
+	}
+	sprung = NULL;
+}
+
 static void mouse(View *v, struct desk_event e, Rect *dirty)
 {
 	int x = e.x, y = e.y;
 	Surface *s = &v->win->s;
 	if (e.kind == DESK_EV_MOUSE_UP) {
 		*dirty = (Rect){0};
+		v->thumb = 0;
+		View *to = lookup(e.value);
+		int into_opened = to && to == sprung;
+		spring_finish(to);
 		if (e.value == DESK_DROP_CONTEXT) {
 			v->last = v->drag = -1;
 			return;
@@ -1552,14 +1620,14 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 			else action(v, F_TRASH);
 			return;
 		}
-		View *to = lookup(e.value);
 		v->drag = -1;
 		if (!to || (to == v && abs(x - v->x) + abs(y - v->y) < 6))
 			return;
 		if (to->dialog || (to != views && (y < heading() || x >= to->win->s.w - 16)))
 			return;
 		*dirty = rect_make(0, 0, s->w, s->h);
-		int n = hit(to, x, y);
+		v->last = -1;
+		int n = into_opened ? -1 : hit(to, x, y);
 		if (v == to && v->mode == F_ICONS && (n < 0 || v->items[n].selected)) {
 			for (int k = 0; k < v->count; k++) {
 				Item *item = v->items + k;
@@ -1592,8 +1660,7 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 			message(v, "Drop items on the Trash icon.");
 		else {
 			struct stat dest;
-			int across = (below(path, NETWORK_DIR) || below(v->path, NETWORK_DIR)) &&
-			             selected(v) && !stat(path, &dest) && selected(v)->st.st_dev != dest.st_dev;
+			int across = selected(v) && !stat(path, &dest) && selected(v)->st.st_dev != dest.st_dev;
 			int copy = (e.mods & DESK_MOD_ALT) || snapshot || across;
 			apply_at(v, copy ? F_PASTE : F_OPEN, path, !strcmp(path, desktop) ? x : -1, y);
 		}
@@ -1634,10 +1701,16 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 	if (v != views && x >= s->w - 16) {
 		if (y < heading()+13)
 			v->scroll--;
-		else if (y >= s->h - 16)
+		else if (y >= s->h - 16 - DESK_GROW_SIZE)
 			v->scroll++;
-		else
-			v->scroll = (y - heading()-13) * limit(v) / (s->h - heading()-29);
+		else {
+			int travel = s->h - heading()-45 - DESK_GROW_SIZE, max = limit(v);
+			if (travel > 0 && max) {
+				int thumb = heading()+13 + travel*v->scroll/max;
+				if (y >= thumb && y < thumb+16) v->thumb = y-thumb+1;
+				else v->scroll += y < thumb ? -page(v) : page(v);
+			}
+		}
 		return;
 	}
 	if (v != views && y < heading()) return;
@@ -1795,11 +1868,23 @@ int desk_finder_main(void)
 				continue;
 			key(v, e);
 			break;
+		case DESK_EV_MOUSE_MOVE:
+			if (v->thumb) {
+				int travel = v->win->s.h - heading()-45 - DESK_GROW_SIZE;
+				int delta = e.y - heading()-13 - (v->thumb-1);
+				if (delta < 0) delta = 0;
+				if (delta > travel) delta = travel;
+				if (travel > 0) {
+					int next = (delta*limit(v) + travel/2)/travel;
+					if (v->scroll != next) { v->scroll = next; draw(v); }
+				}
+			} else spring_move(v, e);
+			continue;
 		case DESK_EV_MOUSE_DOWN:
 		case DESK_EV_MOUSE_UP: {
 			Rect dirty = rect_make(0, 0, v->win->s.w, v->win->s.h);
 			mouse(v, e, &dirty);
-			if (v->win) draw_region(v, dirty);
+			if (v->win && !rect_empty(dirty)) draw_region(v, dirty);
 			continue;
 		}
 		case DESK_EV_CLOSE:

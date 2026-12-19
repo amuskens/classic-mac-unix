@@ -656,7 +656,9 @@ static void new_window(Client *c, struct desk_new_window *m)
 	 * Only pages drawn into by the client need physical memory. */
 	int zoom = m->flags == DESK_WF_ZOOM || m->flags == (DESK_WF_ZOOM | DESK_WF_GROW) ||
 	           m->flags == (DESK_WF_ZOOM | DESK_WF_FINDER) ||
-	           m->flags == (DESK_WF_ZOOM | DESK_WF_TERMINAL);
+	           m->flags == (DESK_WF_ZOOM | DESK_WF_TERMINAL) ||
+	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER) ||
+	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL);
 	int stride = ((zoom ? screen.w : w) * bytes + 3) & ~3;
 	/* a few spare rows: a Mac's ROM writes just past the last row while it
 	 * sets up the screen (Basilisk also allocates its frame buffers with
