@@ -248,8 +248,11 @@ static void publish_shape()
 	    !memcmp(Mac2HostAddr(0x911), "Finder", 6)) {
 		uint32 ticks = ReadMacInt32(0x16a);
 		if (!finder_since) finder_since = ticks;
+		// During installation the Process Manager briefly schedules Finder
+		// between dialog events. Do not withdraw a still-visible window
+		// on each switch. Hide the desktop on sustained return to Finder.
 		if (ticks - finder_since < (installer ? 120u : 600u)) {
-			if (!installer) return;
+			if (!installer || ticks - finder_since < 24) return;
 			hiding_finder = true;
 		} else {
 			m.closing = 1;
@@ -273,6 +276,9 @@ static void publish_shape()
 			w = ReadMacInt32(w + 144);
 		}
 	}
+	// Installers sometimes hand off to a separate setup utility. Its
+	// visible window also interrupts the return-to-Finder timer.
+	if (installer && m.count && !stalled) finder_since = 0;
 	if (preview) {
 		// Exclude boot desktops, the menu bar, and tool palettes.
 		m.closing = 0;
@@ -308,7 +314,7 @@ static void publish_shape()
 		}
 		uint32 ticks = ReadMacInt32(0x16a);
 		if (!empty_since) empty_since = ticks;
-		if (ticks - empty_since < 12) return;
+		if (ticks - empty_since < (installer ? 24u : 12u)) return;
 	} else {
 		empty_since = 0;
 	}
