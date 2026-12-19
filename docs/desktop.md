@@ -1000,8 +1000,11 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   for new APPL files outside the System Folder and adds launchers to
   Go > Applications. Existing entries are preserved. Quit the installer
   normally. After shutdown Finder selects the first new application.
-  The launcher is a small .macapp file. Its application and support files
-  stay together on the private disk.
+  The launcher is a small .macapp file. After the private disk closes,
+  Copland reads its HFS catalog under a shared lock and saves Finder info
+  and a compact resource fork in .finf and .rsrc beside the launcher.
+  Finder and the Dock can then display the application icon offline.
+  Application code and support files stay together on the private disk.
 * Each source path identifies a private writable System disk overlay.
   Shortcuts refer to that installation. Moving a source changes its identity.
   Deleting a shortcut leaves the installation on disk. The shared Unix

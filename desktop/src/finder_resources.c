@@ -350,3 +350,66 @@ int mac_app_size(const char *path)
 	printf("%u:%u\n", (m.preferred + 1048575u) >> 20, (m.minimum + 1048575u) >> 20);
 	return 0;
 }
+
+/* Build a small, ordinary resource fork for a launcher. Keep the original
+ * monochrome masks and color variants, not a screen-depth-specific bitmap.
+ * The application code and unrelated resources stay on the private disk. */
+static void store16(Byte *p, unsigned n) { p[0] = n >> 8; p[1] = n; }
+static void store32(Byte *p, unsigned n) { store16(p, n >> 16); store16(p+2, n); }
+
+int mac_launcher_resources(const MacFork *f, int fd)
+{
+	Resources r = {.fork = f, .fd = -1, .size = f->size};
+	static const char types[][5] = {"ICN#", "icl4", "icl8", "ics#", "ics4", "ics8", "vers", "SIZE"};
+	Byte data[8192] = {0};
+	unsigned offsets[8], indices[8], count = 0, pos = 256;
+	int rc = -1;
+	if (!load_map(&r)) goto done;
+	int ids[] = {-16455, icon_id(&r, "APPL"), 128};
+	int id = 65536;
+	for (unsigned j = (be16(f->info + 8) & 0x400) ? 0 : 1; j < 3; j++) {
+		Byte mask[256];
+		if (ids[j] != 65536 &&
+		    (fetch(&r, "ICN#", ids[j], mask, sizeof mask) == 256 ||
+		     fetch(&r, "ics#", ids[j], mask, sizeof mask) == 64)) {
+			id = ids[j];
+			break;
+		}
+	}
+	if (id == 65536) goto done;
+	for (unsigned i = 0; i < 8; i++) {
+		int source = i < 6 ? id : i == 6 ? 1 : -1;
+		unsigned n = fetch(&r, types[i], source, data + pos + 4, i < 6 ? 1024 : 512);
+		static const unsigned lengths[] = {256, 512, 1024, 64, 128, 256};
+		if (!n || (i < 6 && n != lengths[i])) continue;
+		indices[count] = i;
+		offsets[count++] = pos - 256;
+		store32(data + pos, n);
+		pos += 4 + n;
+	}
+	Byte *map = data + pos, *list = map + 28;
+	unsigned size = 30 + 20 * count;
+	/* A skipped compressed resource can leave bytes in the scratch area. */
+	memset(map, 0, size);
+	store32(data, 256);
+	store32(data+4, pos);
+	store32(data+8, pos - 256);
+	store32(data+12, size);
+	memcpy(map, data, 16);
+	store16(map + 24, 28);
+	store16(map + 26, size);
+	store16(list, count - 1);
+	for (unsigned j = 0; j < count; j++) {
+		unsigned i = indices[j], off = 2 + count * 8 + j * 12;
+		Byte *type = list + 2 + j * 8;
+		memcpy(type, types[i], 4);
+		store16(type + 6, off);
+		store16(list + off, i < 6 ? 128 : i == 6 ? 1 : 0xffff);
+		store16(list + off + 2, 0xffff);
+		store32(list + off + 4, offsets[j]);
+	}
+	rc = write(fd, data, pos + size) == pos + size ? 0 : -1;
+done:
+	free(r.map);
+	return rc;
+}
