@@ -735,38 +735,8 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 			for (int j = 0; j < 5; j++)
 				gfx_vline(s, ir.x1 - 11 + j, ir.y0 + 4 + j, ir.y0 + 13 - j, on ? C_WHITE : C_BLACK);
 		}
-		if (m == &panels && it->cmd != CMD_AUDIO && it->cmd != CMD_DISPLAY && it->cmd != CMD_TCPIP) {
-			panel_icon(s, it->cmd, ir.x0 + 5, ir.y0 + 1, on);
-			left = ir.x0 + 26;
-		}
-		if (it->cmd == CMD_AUDIO) {
-			int x = ir.x0 + 5, y = ir.y0 + 8;
-			int ink = on ? C_WHITE : C_BLACK;
-			for (int i = 0; i < 7; i++) {
-				int h = i < 3 ? 2 : i;
-				gfx_vline(s, x + i, y - h, y + h + 1, ink);
-			}
-			gfx_vline(s, x + 9, y - 2, y + 3, ink);
-			gfx_vline(s, x + 12, y - 4, y + 5, ink);
-			left = ir.x0 + 26;
-		}
-		if (it->cmd == CMD_DISPLAY) {
-			int x = ir.x0 + 5, y = ir.y0 + 2;
-			int ink = on ? C_WHITE : C_BLACK;
-			gfx_frame(s, rect_make(x, y, 15, 11), ink);
-			for (int i = 0; i < 3; i++)
-				gfx_fill(s, rect_make(x + 2 + i*4, y + 2, 3, 7), i == 0 ? C_RED : i == 1 ? 185 : C_BLUE);
-			gfx_hline(s, x + 3, x + 12, y + 12, ink);
-			left = ir.x0 + 26;
-		}
-		if (it->cmd == CMD_TCPIP) {
-			int x = ir.x0 + 12, y = ir.y0 + 8;
-			int ink = on ? C_WHITE : C_BLUE;
-			gfx_circle(s, x, y, 6, ink);
-			gfx_hline(s, x - 6, x + 7, y, ink);
-			gfx_vline(s, x, y - 6, y + 7, ink);
-			gfx_hline(s, x - 4, x + 5, y - 3, ink);
-			gfx_hline(s, x - 4, x + 5, y + 3, ink);
+		if (m == &panels) {
+			panel_icon(s, it->cmd, ir.x0 + 4, ir.y0, on);
 			left = ir.x0 + 26;
 		}
 		gfx_text(s, left, ir.y0 + 12, it->label,

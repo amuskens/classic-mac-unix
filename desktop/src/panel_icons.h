@@ -1,44 +1,138 @@
-/* Fourteen-pixel menu glyphs. The outline follows the row highlight. */
+/* System 7.5.3 small Control Panels icons. The face and slider follow
+ * Monitors and Sound. MacTCP has its slider on the left. */
 static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 {
+	static const char *const network[] = {
+		"       dkd    ",
+		" d   gkacakg  ",
+		" d   kaaaack  ",
+		" d  kaagkkkkkk",
+		" d  kaaccaagk ",
+		" d kkkkkkggcg ",
+		"  k kgcgccck  ",
+		"kkk  gkccckg  ",
+		" d     dkd    ",
+		" d      k     ",
+		" d     kpk    ",
+		" d     kkk    ",
+		" d pggdkkddggp",
+		"   gddk   dddd"};
+	static const char *const monitor[] = {
+		"              ",
+		"   kkkkkkkkk  ",
+		"  kpppppppppk ",
+		"  kpgdddddwpk ",
+		"  kpdwwwwwwpk ",
+		"  kpdwwwwwwpk ",
+		"  kpdwwwwwwpk ",
+		"  kpwwwwwwwpk ",
+		"  kpppppppppk ",
+		"   kkkkkkkkk  "};
 	static const char *const mac[] = {
-		"..kkkkkkkkkk..", "..kwwwwwwwwk..", "..kwkkkkkkwk..", "..kwkbbbbkwk..",
-		"..kwkbwbwkwk..", "..kwkbbbbkwk..", "..kwkwwwwkwk..", "..kwkkkkkkwk..",
-		"..kwwwwwwwwk..", "..kwgwwkkkwk..", "..kwrwwwwwdk..", "..kddddddddk..",
-		"..kkkkkkkkkk..", "...kkkkkkkk..."};
+		"              ",
+		"  kkkkkkkkkk  ",
+		"  kppppppppk  ",
+		"  kpkkkkkkpk  ",
+		"  kpkwllwkpk  ",
+		"  kpkwllwkpk  ",
+		"  kpkkkkkkpk  ",
+		"  kprppkkkpk  ",
+		"  kggggggggk  ",
+		"   kkkkkkkk   "};
 	static const char *const pattern[] = {
-		"..............", "kkkkkkkkkkkkkk", "kbbbyybbbbbbbk", "kbbyyyybbbbbbk",
-		"kbbyyyybbbbbbk", "kbbbyybbbwwbbk", "kbbbwbbbwwwwbk", "kbbwwwbwwggwwk",
-		"kbwwggwwgggggk", "kwwgggggggdddk", "kgggggdddddbbk", "kggddddbbbbbbk",
-		"kkkkkkkkkkkkkk", ".............."};
+		"              ",
+		" kkkkkkkkk    ",
+		" kwmwmwmwk    ",
+		" kmwmwmwmkkkk ",
+		" kwmwmwmwkpdk ",
+		" kmwmwmwmkdpk ",
+		" kwmwmwmwkpdk ",
+		"  kkkkkkkkdpk ",
+		"    kdpdpdpdk ",
+		"    kkkkkkkkk "};
+	static const char *const sound[] = {
+		"     k    k   ",
+		"    kb  k  k  ",
+		"   kbl  k  k  ",
+		" kkbww   k  k ",
+		" kwwwl   k  k ",
+		" kmmll   k  k ",
+		" kkbmm   k  k ",
+		"   kbb  k  k  ",
+		"    kb  k  k  ",
+		"     k    k   "};
 	static const char *const users[] = {
-		"....kkk.......", "...kyyyk..kkk.", "..kyyyyrkkyyyk", "..kyyyyrkkyyrk",
-		"..kyyyyrkkyyrk", "...krrrk..kkk.", "....kkk..kgggk", "..kkbbbkkggggk",
-		".kbwbbbbbkgdgk", "kbwbbbbbbbkddk", "kbbbbbbbbdkkkk", "kbbbbbbbddk...",
-		"kdddddddddk...", ".kkkkkkkkk...."};
+		"   kkk   kk   ",
+		"  kpppk kppk  ",
+		"  kppgk kpgk  ",
+		"  kppgk  kk   ",
+		"   kkk  kcck  ",
+		"  kpppkkaaaak ",
+		" kwwwwwkggggk ",
+		" kwwwwlk kkkk ",
+		" klllllmk     ",
+		" kkkkkkkk     "};
 	static const char *const access[] = {
-		".....kkkk.....", "....kbbbbk....", "...kbbwwbbk...", "..kbbbwwbbbk..",
-		".kbwwwwwwwwbk.", ".kbbbbwwbbbbk.", ".kbbbbwwbbbbk.", ".kbbbbwwbbbbk.",
-		".kbbbwwwwbbbk.", ".kbbwbbbbwbbk.", "..kbwbbbwbbk..", "...kbbbbbbk...",
-		"....kkkkkk....", ".............."};
+		"      kk      ",
+		"     kwwk     ",
+		"      kk      ",
+		"     k        ",
+		"    kkkkk     ",
+		"   k k        ",
+		"  k  kkkkk    ",
+		"  k     k k   ",
+		"   k   k  kkk ",
+		"    kkk       "};
 	static const char *const snapshots[] = {
-		"...kkkkkkkkkkk", "...kwwwwwwwwwk", ".kkkkkkkkkkkwk", ".kwwwwwwwwwkwk",
-		"kkkkkkkkkkwkwk", "kbbbbbbbbkwkwk", "kbwwwwwbbkwkwk", "kbwbbbwbbkwkkk",
-		"kbwbbwwbbkwk..", "kbwbbbbbbkkk..", "kbbwwwwbbk....", "kbbbbbbbbk....",
-		"kwwwwwwwwk....", "kkkkkkkkkk...."};
+		"              ",
+		"     kkkkkkkk ",
+		"     kppppppk ",
+		"   kkkkkkkkkk ",
+		"   kppppppkpk ",
+		" kkkkkkkkkkkk ",
+		" kwwwwwwkpk   ",
+		" kwmwwlwkkk   ",
+		" kwlmllwk     ",
+		" kkkkkkkk     "};
 	static const char *const remote[] = {
-		"kkkkkkkkkkkkk.", "kwwwwwwwwwwwk.", "kwbbbbbbbbbwk.", "kwbwbbbbbbbwk.",
-		"kwbwwbbbbbbwk.", "kwbwwwbbbbbwk.", "kwbwwwwbbbbwk.", "kwbwwwwwbbbwk.",
-		"kwbwwwwwwwbwk.", "kwwwwkwkwwwwk.", "kkkkkkkwkkkkk.", "....kdkkwk....",
-		"..kkkkkkkwk...", ".........k...."};
-	const char *const *rows = cmd == CMD_BOX ? mac : cmd == F_PATTERNS ? pattern :
-		cmd == CMD_USERS ? users : cmd == F_ACCESS ? access :
-		cmd == CMD_SNAPSHOTS ? snapshots : remote;
-	uint8_t ink = on ? C_WHITE : C_BLACK, paper = on ? C_BLACK : C_WHITE;
-	uint8_t colors[] = {ink, paper, C_BLUE, C_GRAY3, 185, C_RED, 5};
-	if (gfx_screen_bits == 1) {
-		colors[2] = colors[3] = colors[5] = ink;
-		colors[4] = colors[6] = paper;
+		"              ",
+		" kkkkkk       ",
+		" kwwllk       ",
+		" kwwllk       ",
+		" kkkkkk       ",
+		"   k          ",
+		"   k   kkkkkk ",
+		"   k   kcaack ",
+		"   kkkkkcaack ",
+		"       kkkkkk "};
+	const char *const *rows;
+	switch (cmd) {
+	case CMD_TCPIP: rows = network; break;
+	case CMD_DISPLAY: rows = monitor; break;
+	case CMD_BOX: rows = mac; break;
+	case F_PATTERNS: rows = pattern; break;
+	case CMD_AUDIO: rows = sound; break;
+	case CMD_USERS: rows = users; break;
+	case F_ACCESS: rows = access; break;
+	case CMD_SNAPSHOTS: rows = snapshots; break;
+	case CMD_REMOTE: rows = remote; break;
+	default: return;
 	}
-	gfx_picture(s, x, y, rows, 14, "kwbdgry", colors);
+
+	/* Keep the face light on the selected row and reverse the border.
+	 * In monochrome use the menu's foreground and background throughout. */
+	int mono = gfx_screen_bits == 1;
+	uint8_t ink = on ? C_WHITE : C_BLACK;
+	uint8_t paper = on ? C_BLACK : C_WHITE;
+	/* Classic Mac palette indices for the lavender and aqua ramps. */
+	const uint8_t color[] = {C_BLACK, C_GRAY5, C_GRAY3, 43, 42, 84, 127, 171, 72, 123, C_RED};
+	const uint8_t bw[] = {ink, ink, paper, paper, paper, ink, ink, ink, paper, ink, ink};
+	const uint8_t *colors = mono ? bw : color;
+	gfx_fill(s, rect_make(x, y, 16, 16), ink);
+	gfx_fill(s, rect_make(x + 1, y + 1, 14, 14), mono ? paper : C_GRAY2);
+	gfx_picture(s, x + 1, y + 1, rows, cmd == CMD_TCPIP ? 14 : 10, "kdgpwlmbcar", colors);
+	if (cmd != CMD_TCPIP) {
+		static const char *const slider[] = {"       k      ", " ddddd kddddd ", "      kk      "};
+		gfx_picture(s, x + 1, y + 12, slider, 3, "kd", colors);
+	}
 }
