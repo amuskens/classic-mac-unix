@@ -174,6 +174,9 @@ extern bool appmac_in_front(void);
 static bool integrated;
 static uint8 target[256];
 static bool installer, installed;
+// On a minimal System 7.5.3 install, Easy Install can hand control to
+// Finder for nearly a second while registering the application.
+static const uint32 installer_gap_ticks = 60;
 static bool target_front()
 {
 	if (!target[0]) return appmac_in_front();
@@ -267,7 +270,7 @@ static void publish_shape()
 		// Installed launchers own a private disk. Withdraw the old shape
 		// promptly, then let System 7 finish a clean shutdown offscreen.
 		const uint32 elapsed = ticks - finder_since;
-		const uint32 hide_after = installed ? 8 : installer ? 24 : 600;
+		const uint32 hide_after = installed ? 8 : installer ? installer_gap_ticks : 600;
 		const uint32 close_after = installed ? 90 : installer ? 120 : 600;
 		if (elapsed < hide_after) return;
 		if (elapsed < close_after) {
@@ -332,7 +335,7 @@ static void publish_shape()
 		}
 		uint32 ticks = ReadMacInt32(0x16a);
 		if (!empty_since) empty_since = ticks;
-		if (ticks - empty_since < (installer ? 24u : 12u)) return;
+		if (ticks - empty_since < (installer ? installer_gap_ticks : 12u)) return;
 	} else {
 		empty_since = 0;
 	}
