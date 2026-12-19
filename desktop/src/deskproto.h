@@ -50,6 +50,7 @@ enum {
 	DESK_BOX_SETTINGS, /* request the per-app editor */
 	DESK_PCM, /* a block of audio in either direction */
 	DESK_DOCK_PIN, /* user-added launcher, same payload as DESK_DOCK_ITEM */
+	DESK_CONTEXT, /* Finder selection for the current press */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -80,6 +81,7 @@ enum {
 #define DESK_DOCK_UNPIN 2
 #define DESK_DROP_TRASH (-1)
 #define DESK_DROP_DOCK (-2)
+#define DESK_DROP_CONTEXT (-3)
 
 /* event kinds */
 enum {
@@ -106,6 +108,11 @@ struct desk_hdr {
 	uint16_t type;
 	uint16_t len;		/* whole message, including this header */
 	uint32_t win;		/* window id, or 0 */
+};
+
+struct desk_context {
+	struct desk_hdr h;
+	uint32_t time_ms, flags;
 };
 
 /* Unsigned 8-bit mono at 22050 Hz. Capture is requested only during

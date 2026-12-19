@@ -51,7 +51,7 @@ typedef struct {
 } View;
 static View views[WINDOWS];
 static DeskConn conn;
-static char home[FIND_PATH], trash[FIND_PATH], share[FIND_PATH], desktop[FIND_PATH], clipboard[FIND_PATH];
+static char home[FIND_PATH], trash[FIND_PATH], share[FIND_PATH], desktop[FIND_PATH];
 static int colors[8];
 static const char *labels[] = {"None", "Essential", "Hot",	 "In Progress",
 			       "Cool", "Personal",  "Project 1", "Project 2"};
@@ -874,10 +874,6 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 		errno = EPERM;
 		return -1;
 	}
-	if (cmd == F_COPY) {
-		strcpy(clipboard, p);
-		return 0;
-	}
 	if (cmd == F_PUTBACK)
 		return find_restore(p, trash);
 
@@ -926,10 +922,10 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 				failure(v);
 				break;
 			}
-			if (cmd == F_COPY || cmd == F_RENAME)
+			if (cmd == F_RENAME)
 				break;
 		}
-	if (cmd != F_COPY) refresh();
+	refresh();
 	if (!*created) return;
 	/* Place the first alias under the pointer. Other selected applications
 	 * keep their automatic grid positions. */
@@ -1244,6 +1240,8 @@ static void command_event(struct desk_event e)
 }
 
 #include "finder_network.h"
+#include "finder_sharing.h"
+static void pin_selection(View *v);
 
 static void action(View *v, int cmd)
 {
@@ -1364,22 +1362,33 @@ static void action(View *v, int cmd)
 		if (i)
 			info(v, i);
 		break;
+	case F_SHARING:
+		sharing_show(v);
+		break;
+	case F_PIN:
+		pin_selection(v);
+		break;
 	case F_COPY:
+	case F_CUT:
+		remember_files(v, &file_clip, cmd == F_CUT);
+		break;
 	case F_DUP:
 	case F_ALIAS:
 	case F_PUTBACK:
 	case F_TRASH:
 		apply(v, cmd, cmd == F_TRASH ? trash : v->path);
 		break;
+	case F_PASTE_INTO:
 	case F_PASTE:
-		if (!*clipboard) {
-			message(v, "Copy a file or folder first.");
+		if (!file_clip.count) {
+			message(v, "Cut or copy a file or folder first.");
 			break;
 		}
-		if (find_join(p, v->path, base(clipboard)) || find_transfer(clipboard, p, 1))
-			failure(v);
-		else
-			refresh();
+		if (cmd == F_PASTE_INTO && (!i || !S_ISDIR(i->st.st_mode) || path_of(v, i, p))) break;
+		if (transfer_files(&file_clip, cmd == F_PASTE_INTO ? p : v->path)) {
+			if (errno == EXDEV) message(v, "Use Copy and Paste between different volumes.");
+			else failure(v);
+		}
 		break;
 	case F_ALL:
 		for (int n = 0; n < v->count; n++)
@@ -1475,7 +1484,7 @@ static void key(View *v, struct desk_event e)
 		    [KEY_K] = F_CONNECT, [KEY_1] = F_ICONS,	 [KEY_2] = F_NAME, [KEY_J] = F_OPTIONS,	      [KEY_N] = F_NEW,
 		    [KEY_O] = F_OPEN,	 [KEY_I] = F_INFO, [KEY_D] = F_DUP,	      [KEY_M] = F_ALIAS,
 		    [KEY_Y] = F_PUTBACK, [KEY_F] = F_FIND, [KEY_BACKSPACE] = F_TRASH, [KEY_C] = F_COPY,
-		    [KEY_V] = F_PASTE,	 [KEY_A] = F_ALL,  [KEY_UP] = F_PARENT,	      [KEY_DOWN] = F_OPEN,
+		    [KEY_X] = F_CUT, [KEY_V] = F_PASTE,	 [KEY_A] = F_ALL,  [KEY_UP] = F_PARENT,	      [KEY_DOWN] = F_OPEN,
 		    [KEY_R] = F_REFRESH};
 		if (e.code == KEY_W)
 			close_view(v);
@@ -1515,6 +1524,10 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 	Surface *s = &v->win->s;
 	if (e.kind == DESK_EV_MOUSE_UP) {
 		*dirty = (Rect){0};
+		if (e.value == DESK_DROP_CONTEXT) {
+			v->last = v->drag = -1;
+			return;
+		}
 		if (v->drag < 0)
 			return;
 		int snapshot = v->drag < v->count && mac_volume(v->items[v->drag].st.st_dev);
@@ -1613,7 +1626,9 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 			v->scroll = (y - heading()-13) * limit(v) / (s->h - heading()-29);
 		return;
 	}
+	if (v != views && y < heading()) return;
 	int n = hit(v, x, y);
+	int popup = e.code == 1 || (e.mods & DESK_MOD_CTRL);
 	/* A selection changes only the new and previously selected cells.
 	 * Repaint all intersecting icons in z order for free placement. */
 	Rect changed = {0};
@@ -1624,11 +1639,12 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		*dirty = changed;
 		select_one(v, -1);
 		v->last = -1;
+		finder_context(v, e, n);
 		return;
 	}
-	if (e.mods & DESK_MOD_SHIFT)
+	if (!popup && (e.mods & DESK_MOD_SHIFT))
 		v->items[n].selected ^= 1;
-	else if (v->last == n && e.time_ms - v->when < wm_click_ms(500)) {
+	else if (!popup && v->last == n && e.time_ms - v->when < wm_click_ms(500)) {
 		v->last = -1;
 		int folder = S_ISDIR(v->items[n].st.st_mode);
 		open_item(v, v->items + n);
@@ -1637,9 +1653,10 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 	} else if (!v->items[n].selected)
 		select_one(v, n);
 	*dirty = rect_union(changed, cell(v, n));
-	v->last = n;
+	if (v->items[n].selected) finder_context(v, e, n);
+	v->last = popup ? -1 : n;
 	v->when = e.time_ms;
-	v->drag = n;
+	v->drag = popup ? -1 : n;
 	v->x = x;
 	v->y = y;
 }
@@ -1721,6 +1738,10 @@ int desk_finder_main(void)
 						draw(v);
 					}
 				}
+			continue;
+		}
+		if (sharing.view.win && e.h.win == sharing.view.win->id) {
+			sharing_event(e);
 			continue;
 		}
 		if (network.view.win && e.h.win == network.view.win->id) {

@@ -87,6 +87,7 @@ void wm_redraw_all(void);
 
 void wm_mouse_rel(int dx, int dy, uint32_t now);
 void wm_mouse_abs(int x, int y, uint32_t now);
+void wm_context(Win *w, const struct desk_context *m);
 void wm_button(int button, int down, uint32_t now);
 void wm_key(int code, int value, int ch, int mods, uint32_t now);
 #define WM_KEY_TAB 15		/* evdev KEY_TAB: Command-Tab switches windows */

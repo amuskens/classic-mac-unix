@@ -633,12 +633,25 @@ does not by itself establish that a MacBox is using it.
 | Make a folder, rename, close | Command-N, Return, Command-W |
 | Inspect or find | Command-I shows size, modified time, Unix mode and owner. Command-F selects a matching name in this folder. |
 | Select items | Arrow keys, Shift-click, Command-A for all, Escape to clear |
-| Move or copy | Drag between folders, Option-drag to copy, Command-D to duplicate. Command-C and Command-V copy one item within Finder. |
+| Move or copy | Drag between folders, Option-drag to copy, Command-D to duplicate. Use Command-X to cut or Command-C to copy one or more items, then Command-V to paste. Cut leaves each original in place until pasted. |
 | Arrange icons | Drag to a free spot in icon view. Special > Clean Up resets positions. |
 | Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop to create an alias. The original stays in place. Command-M makes an alias in the current folder. |
 | Use an alias | Double-click the arrow-badged icon to launch its target. Moving the original can break the symbolic link. Sending the alias to Trash leaves the original intact. |
 | Discard or restore | Drag to Trash or Command-Backspace. Select an item in Trash and use File > Put Away (Command-Y), or drag it to another folder. |
 | Erase discarded files | Special > Empty Trash, then confirm. Escape cancels. |
+
+Hold the mouse still for 450 ms, Control-click or right-click to open
+a shortcut menu. Drag before the hold expires to move an icon. On an
+item, choose Get Info, Copy Pathname, Rename or Sharing. On a folder,
+Paste Into Folder works without opening it. On empty space, choose
+New Folder, Paste, Open Terminal Here or Connect to Server. Escape
+dismisses the menu.
+
+**File > Sharing** copies the selection to Mac Share (`~/Mac`, the MacBox
+Unix volume) or the root of a connected writable SMB share. Use Connect
+to Server in the Sharing window to add a destination. Read-only volumes
+such as AppleShare are excluded. Originals stay in place. Sharing does
+not start a file server or change access permissions on the originals.
 
 View offers large and small icons, lists sorted by name, size, kind, date
 or label, and a switch for hidden Unix files. Label uses the

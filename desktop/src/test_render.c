@@ -609,6 +609,41 @@ int main(int argc, char **argv)
 		}
 	}
 	CHECK(z->content.x0 == 80 && z->content.y0 == 90 && z->bh == 200, "restore original bounds");
+	/* Finder replies describe a particular press. Movement cancels the hold
+	 * even if a slow drag returns to the original point. */
+	z->flags |= DESK_WF_FINDER;
+	move_to(120, 115, &t);
+	struct desk_context ctx = {.flags = FC_ITEM | FC_SINGLE | FC_FILES | FC_EDIT};
+	nev = 0;
+	wm_button(0, 1, ++t);
+	ctx.time_ms = t;
+	wm_context(z, &ctx);
+	move_to(140, 115, &t);
+	move_to(120, 115, &t);
+	wm_tick(t += 600);
+	CHECK(z->button_down, "moving cancels the Finder context timer");
+	wm_button(0, 0, ++t);
+	wm_button(1, 1, ++t);
+	ctx.time_ms = t;
+	ctx.flags |= FC_NOW;
+	wm_context(z, &ctx);
+	wm_button(1, 0, ++t);
+	check_consistent("Finder right click");
+	move_to(150, 115+12+4*16, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int j = 0; j < 5; j++) wm_tick(t += 42);
+	CHECK(count_ev(z, DESK_EV_MENU, F_COPY, -1) == 1, "right click sends Copy to original window");
+	wm_button(0, 1, ++t);
+	ctx.time_ms = t;
+	ctx.flags = FC_EDIT;
+	wm_context(z, &ctx);
+	wm_tick(t += 450);
+	CHECK(!z->button_down, "stationary hold opens background menu");
+	wm_button(0, 0, ++t);
+	wm_key(1, 1, 0, 0, ++t);
+	check_consistent("Escape closes Finder context menu");
+	z->flags &= ~DESK_WF_FINDER;
 	z->flags |= DESK_WF_GROW;
 	move_to(393, 283, &t);
 	wm_button(0, 1, t += 50);

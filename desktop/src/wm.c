@@ -144,10 +144,12 @@ static Menu alternate[] = {
 	 {"Find...", F_FIND, 1},
 	 {"Move to Trash", F_TRASH, 1},
 	 {"MacBox Settings...", F_MEMORY, 1},
+	 {"Sharing...", F_SHARING, 1},
      },
-     13},
+     14},
     {"Edit",
      {
+	 {"Cut", F_CUT, 1},
 	 {"Copy", F_COPY, 1},
 	 {"Paste", F_PASTE, 1},
 	 {"Select All", F_ALL, 1},
@@ -155,7 +157,7 @@ static Menu alternate[] = {
 	 {"-", 0, 0},
 	 {"Show Clipboard", CMD_SHOWCLIP, 1},
      },
-     6},
+     7},
     {"View",
      {
 	 {"by Icon", F_ICONS, 1},
@@ -285,7 +287,12 @@ static struct {
 	unsigned generation;
 	char name[DESK_TITLE_LEN];
 } popup;
+static struct {
+	int id, released;
+	uint32_t time, flags;
+} context;
 static void dock_track(void);
+static void dock_dismiss(void);
 static void motion_finish(void);
 static void motion_start(Rect from, Rect to, int reveal_id);
 static int ol_drawn;
@@ -483,6 +490,7 @@ static const char *shortcut(int cmd)
 	    [F_DUP - F_NEW] = "D",	     [F_FIND - F_NEW] = "F",	   [F_COPY - F_NEW] = "C",
 	    [F_PASTE - F_NEW] = "V",	     [F_ALL - F_NEW] = "A",	   [F_REFRESH - F_NEW] = "R"};
 	if (cmd == CMD_QUIT) return "Q";
+	if (cmd == F_CUT) return "X";
 	return (finder || terminal) && cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
 }
 
@@ -1168,6 +1176,11 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 
 void wm_destroy(Win *w)
 {
+	if (context.id == w->id) context.id = 0;
+	if (popup.visible && popup.tile == -1 && popup.id == w->id) {
+		flash.left = 0;
+		dock_dismiss();
+	}
 	int i;
 	for (i = 0; i < wm_nwins && wm_wins[i] != w; i++)
 		;
@@ -1896,8 +1909,10 @@ static void pointer_moved(uint32_t now)
 				int next = wm_ptr_y == wm_screen->h - 1;
 				if (reveal != next) { reveal = next; paint(dock_area()); }
 			}
-			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6)
+			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6) {
+				context.id = 0;
 				outline_show(rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32));
+			}
 		} else
 			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
 		break;
@@ -2107,13 +2122,25 @@ static void zoom_window(Win *w)
 }
 
 #include "dock_menu.h"
+#include "finder_menu.h"
 
 static void flash_finish(void)
 {
 	if (!flash.left) return;
 	flash.left = 0;
 	int cmd = flash.cmd;
-	if (popup.visible) { dock_run(cmd); return; }
+	if (popup.visible) {
+		if (popup.tile >= 0) dock_run(cmd);
+		else {
+			Win *w = wm_find(popup.id);
+			dock_dismiss();
+			if (w && w == wm_front()) {
+				struct desk_event ev = {.kind = DESK_EV_MENU, .code = cmd};
+				plat_event(w, &ev);
+			}
+		}
+		return;
+	}
 	menu_close();
 	if (flash.front_id != (wm_front() ? wm_front()->id : 0)) return;
 	if (cmd >= F_NEW && cmd <= F_LABEL7) {
@@ -2155,6 +2182,7 @@ void wm_button(int button, int down, uint32_t now)
 {
 	if (startup) return;
 	if (down) {
+		context.id = 0;
 		flash_finish();
 		if (private_panel) return;
 		motion_finish();
@@ -2238,6 +2266,11 @@ void wm_button(int button, int down, uint32_t now)
 			drag_dy = wm_ptr_y;
 			track_win = w;
 			w->button_down = 1;
+			if ((w->flags & DESK_WF_FINDER) && (w->flags & (DESK_WF_DESKTOP | DESK_WF_ZOOM))) {
+				context.id = w->id;
+				context.time = now;
+				context.flags = context.released = 0;
+			}
 			send_mouse(w, DESK_EV_MOUSE_DOWN, button, now);
 		}
 		update_cursor_visibility();
@@ -2246,6 +2279,8 @@ void wm_button(int button, int down, uint32_t now)
 
 	/* A short click activates only on release. A held click may drag
 	 * straight to a command, or leave the menu up for a second click. */
+	if (tracking == TR_CONTENT && context.id && context.flags &&
+	    (int)(now - context.time) >= DOCK_HOLD_MS) context_open();
 	if (tracking == TR_DOCK) {
 		if (flash.left) return;
 		if (!popup.visible) {
@@ -2255,7 +2290,7 @@ void wm_button(int button, int down, uint32_t now)
 			if (!popup.visible) return;
 		}
 		if (popup.hit < 0) {
-			if (!popup.sticky && dock_hit(wm_ptr_x, wm_ptr_y) == popup.tile) popup.sticky = 1;
+			if (!popup.sticky && (popup.tile == -1 || dock_hit(wm_ptr_x, wm_ptr_y) == popup.tile)) popup.sticky = 1;
 			else dock_dismiss();
 		} else {
 			flash.row = popup.hit;
@@ -2305,6 +2340,7 @@ void wm_button(int button, int down, uint32_t now)
 		break;
 	case TR_CONTENT:
 		outline_hide();
+		context.released = 1;
 		w->button_down = 0;
 		send_mouse(w, DESK_EV_MOUSE_UP, button, now);
 		break;
@@ -2354,7 +2390,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 		if (value == 1 && code == 1 && !flash.left) dock_dismiss();
 		return;
 	}
-	if (value == 1) { flash_finish(); motion_finish(); }
+	if (value == 1) { context.id = 0; flash_finish(); motion_finish(); }
 	int magnifier_key = code == 44 && mods == (DESK_MOD_CTRL | DESK_MOD_ALT);
 	if (magnified) {
 		if (value == 1 && (code == 1 || magnifier_key)) {
@@ -2638,6 +2674,10 @@ int wm_timeout(uint32_t now)
 		int d = motion.next ? (int)(motion.next - now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
 	}
+	if (tracking == TR_CONTENT && context.id && context.flags) {
+		int d = (int)(context.time + DOCK_HOLD_MS - now);
+		if (d < t) t = d < 0 ? 0 : d;
+	}
 	if (tracking == TR_DOCK && !popup.visible && !popup.cancel) {
 		int d = (int)(popup.deadline - now);
 		if (d < t) t = d < 0 ? 0 : d;
@@ -2669,6 +2709,8 @@ void wm_tick(uint32_t now)
 		cursor_draw();
 		plat_present(cur_rect);
 	}
+	if (tracking == TR_CONTENT && context.id && context.flags &&
+	    (int)(now - context.time) >= DOCK_HOLD_MS) context_open();
 	if (tracking == TR_DOCK && !popup.visible && !popup.cancel &&
 	    (int)(now - popup.deadline) >= 0) dock_open();
 	if (flash.left && (int)(now - flash.next) >= 0) flash_step(now);

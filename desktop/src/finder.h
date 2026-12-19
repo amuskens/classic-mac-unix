@@ -46,8 +46,17 @@ enum {
 	F_OPTIONS,
 	F_PATTERNS,
 	F_ACCESS,
+	F_CUT,
+	F_SHARING,
+	F_PASTE_INTO,
+	F_PIN,
 	F_LABEL0,
 	F_LABEL7 = F_LABEL0 + 7
+};
+/* The client describes the selection, the server owns all menu labels and commands. */
+enum {
+	FC_ITEM = 1, FC_SINGLE = 2, FC_FOLDER = 4, FC_FILES = 8, FC_EDIT = 16,
+	FC_PASTE = 32, FC_TRASH = 64, FC_APP = 128, FC_NOW = 256, FC_VIEW = 512
 };
 #define FIND_PATH 1024
 int find_join(char *out, const char *dir, const char *leaf);

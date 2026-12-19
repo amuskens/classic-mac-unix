@@ -831,6 +831,7 @@ static void client_message(int slot)
 		struct desk_new_window nw;
 		struct desk_shape shape;
 		struct desk_damage dmg;
+		struct desk_context context;
 		struct desk_title title;
 		struct desk_palette pal;
 		struct desk_clip clip;
@@ -872,6 +873,10 @@ static void client_message(int slot)
 	case DESK_NEW_WINDOW:
 		if (n >= (ssize_t)sizeof m.nw)
 			new_window(c, &m.nw);
+		break;
+	case DESK_CONTEXT:
+		if (n == sizeof m.context && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_FINDER))
+			wm_context(w, &m.context);
 		break;
 	case DESK_DAMAGE:
 		if (n >= (ssize_t)sizeof m.dmg && (w = client_win(c, m.h.win)))
