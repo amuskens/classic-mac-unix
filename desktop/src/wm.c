@@ -613,6 +613,7 @@ static void app_pixels(Win *w, Rect clip)
 	         w->lut_identity ? NULL : w->lut);
 }
 
+static const int corner_width[4] = {4, 2, 1, 1};
 static void draw_menubar(Rect clip)
 {
 	Surface *s = wm_screen;
@@ -668,10 +669,9 @@ static void draw_menubar(Rect clip)
 	if (cx >= menus[APPSMENU].trect.x1)
 		gfx_text(s, cx + 5, 14, clock_text, C_BLACK, 1);
 	/* rounded top corners of the screen */
-	static const int cr[4] = { 4, 2, 1, 1 };
 	for (int y = 0; y < 4; y++) {
-		gfx_hline(s, 0, cr[y], y, C_BLACK);
-		gfx_hline(s, s->w - cr[y], s->w, y, C_BLACK);
+		gfx_hline(s, 0, corner_width[y], y, C_BLACK);
+		gfx_hline(s, s->w - corner_width[y], s->w, y, C_BLACK);
 	}
 }
 
@@ -2532,6 +2532,12 @@ static int sync_row(const uint8_t *src, uint8_t *dst, int n, int *first, int *la
 /* compare one row segment of the window with the screen; copy what differs */
 static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 {
+	/* The server paints the rounded corner over the guest menu bar.
+	 * Polling a guest after a Dock interaction must preserve that overlay. */
+	if ((unsigned)y < 4 && x0 < corner_width[y]) {
+		x0 = corner_width[y];
+		if (x0 >= x1) return 0;
+	}
 	Surface *s = wm_screen;
 	if (w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) {
 		if (!direct_row(w, y, x0, x1)) return 0;

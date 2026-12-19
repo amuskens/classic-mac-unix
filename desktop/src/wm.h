@@ -65,7 +65,7 @@ extern Surface *wm_screen;
 extern uint32_t *wm_rgb;
 extern int wm_ptr_x, wm_ptr_y;
 
-void wm_pin(const struct desk_apple_item *item);
+void wm_pin(const struct desk_dock_item *item);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
 extern int wm_effects;

@@ -839,6 +839,7 @@ static void client_message(int slot)
 		struct desk_box_settings box;
 		struct desk_pcm pcm;
 		struct desk_apple_item apple;
+		struct desk_dock_item dock;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -955,9 +956,9 @@ static void client_message(int slot)
 		break;
 	case DESK_DOCK_PIN:
 	case DESK_DOCK_ITEM:
-		if (n == sizeof m.apple && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_DESKTOP)) {
-			m.apple.name[DESK_TITLE_LEN-1] = 0;
-			wm_pin(&m.apple);
+		if (n == sizeof m.dock && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_DESKTOP)) {
+			m.dock.name[DESK_TITLE_LEN-1] = 0;
+			wm_pin(&m.dock);
 		}
 		break;
 	case DESK_PANEL_OPEN:

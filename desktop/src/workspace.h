@@ -2,7 +2,7 @@
  * names. All thumbnail reads stay inside the server-sized client buffers. */
 #define SPACES 4
 #define PINS 12
-static struct desk_apple_item pinned[PINS];
+static struct desk_dock_item pinned[PINS];
 static int npins, overview, autohide, reveal, hover = -1;
 static void paint(Rect r);
 static void update_cursor_visibility(void);
@@ -20,7 +20,7 @@ static int show_dock(void)
 }
 static Rect dock_area(void) { return rect_make(0, wm_screen->h - 80, wm_screen->w, 80); }
 static unsigned pin_generation;
-void wm_pin(const struct desk_apple_item *item)
+void wm_pin(const struct desk_dock_item *item)
 {
 	pin_generation++;
 	hover = -1;
@@ -134,6 +134,46 @@ static int dock_hit(int x, int y)
 
 static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip);
 
+/* Only the hovered tile can exceed 32 pixels. Cache one enlargement so
+ * cursor repaints on a 68030 just copy rows. Blend after masking, using
+ * the Dock background at transparent edges and integer pixel centers. */
+static const uint8_t *dock_zoom(int pin, const uint8_t *pixels, int size)
+{
+	static uint8_t zoom[40*40];
+	static int last_pin = -1, last_size;
+	static unsigned generation;
+	if (pin == last_pin && size == last_size && generation == pin_generation) return zoom;
+	last_pin = pin;
+	last_size = size;
+	generation = pin_generation;
+	int coord[40];
+	for (int i = 0; i < size; i++) {
+		int t = (2*i+1)*256/size - 8;
+		coord[i] = t < 0 ? 0 : t > 31*16 ? 31*16 : t;
+	}
+	for (int y = 0; y < size; y++) {
+		int fy = coord[y] & 15;
+		const uint8_t *row = pixels + (coord[y] >> 4)*32;
+		for (int x = 0; x < size; x++) {
+			int fx = coord[x] & 15;
+			const uint8_t *p = row + (coord[x] >> 4);
+			int dx = !!fx, dy = fy ? 32 : 0;
+			if (p[0] == p[dx] && p[0] == p[dy] && p[0] == p[dy+dx]) {
+				zoom[y*size+x] = *p;
+				continue;
+			}
+			uint32_t rgb = 0;
+			for (int c = 0; c < 3; c++) {
+				unsigned a = desk_palette[p[0]][c]*(16-fx) + desk_palette[p[dx]][c]*fx;
+				unsigned b = desk_palette[p[dy]][c]*(16-fx) + desk_palette[p[dy+dx]][c]*fx;
+				rgb = (rgb << 8) | ((a*(16-fy) + b*fy + 128) >> 8);
+			}
+			zoom[y*size+x] = indexed_color(rgb);
+		}
+	}
+	return zoom;
+}
+
 static void draw_dock(Rect clip)
 {
 	Dock d;
@@ -186,11 +226,10 @@ static void draw_dock(Rect clip)
 			gfx_frame(s, rect_make(1, 4, 30, 24), C_WHITE);
 			gfx_text(s, 5, 20, ">_", C_WHITE, 1);
 		} else if (a->pin >= 0) {
-			const struct desk_apple_item *icon = pinned + a->pin;
-			for (int k = 0; k < 256; k++)
+			const struct desk_dock_item *icon = pinned + a->pin;
+			for (int k = 0; k < 32*32; k++)
 				if (icon->mask[k / 8] & (128 >> (k % 8)))
-					gfx_fill(s, rect_make(x + k % 16 * 2, y + k / 16 * 2, 2, 2),
-						 icon->pixels[k]);
+					pixels[k] = icon->pixels[k];
 		} else if (j == 1) {
 			for (int i = 0; i < 4; i++) {
 				Rect b = rect_make(x + (i % 2) * 16, y + (i / 2) * 16, 15, 15);
@@ -242,7 +281,12 @@ static void draw_dock(Rect clip)
 				   C_BLACK, 1);
 		}
 		Rect part = rect_isect(clip, rect_make(left, top, size, size));
-		for (int v = part.y0; v < part.y1; v++) {
+		if (!rect_empty(part) && a->pin >= 0 && size > 32 && size <= 40 && gfx_screen_bits >= 8) {
+			const uint8_t *zoom = dock_zoom(a->pin, pixels, size);
+			for (int v = part.y0; v < part.y1; v++)
+				memcpy(screen->pix + v*screen->stride + part.x0,
+				       zoom + (v-top)*size + (part.x0-left), part.x1-part.x0);
+		} else for (int v = part.y0; v < part.y1; v++) {
 			uint8_t *dst = screen->pix + v * screen->stride;
 			const uint8_t *row = pixels + (v - top) * 32 / size * 32;
 			if (size == 32 && part.x1 > part.x0)

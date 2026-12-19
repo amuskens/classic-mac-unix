@@ -50,25 +50,28 @@ static int save_pins(int remove_index)
 
 static void send_pin(Item *i, int type)
 {
-	struct desk_apple_item m = {.h = {type, sizeof m, views->win->id}};
+	struct desk_dock_item m = {.h = {type, sizeof m, views->win->id}};
 	snprintf(m.name, sizeof m.name, "%.47s", i->name);
 	char *suffix = strrchr(m.name, '.');
 	if (suffix && suffix != m.name && !strcasecmp(suffix, ".macapp")) *suffix = 0;
-	if (i->mac.icon) {
-		memcpy(m.pixels, i->mac.icon->small, sizeof m.pixels);
-		memcpy(m.mask, i->mac.icon->smask, sizeof m.mask);
+	struct MacIcon *ic = stock_icon(i);
+	if (ic) {
+		memcpy(m.pixels, ic->image, sizeof m.pixels);
+		memcpy(m.mask, ic->mask, sizeof m.mask);
 	} else {
 		Surface s;
-		surface_init(&s, m.pixels, 16, 16, 16);
-		icon(&s, i, 0, 0, 1);
-		memset(m.mask, 255, sizeof m.mask);
+		surface_init(&s, m.pixels, 32, 32, 32);
+		memset(m.pixels, 254, sizeof m.pixels);
+		paint_icon(&s, i, 0, 0, 0);
+		for (int k = 0; k < 32*32; k++)
+			if (m.pixels[k] != 254) m.mask[k/8] |= 128 >> (k%8);
 	}
 	send(conn.fd, &m, sizeof m, MSG_NOSIGNAL);
 }
 
 static void refresh_pins(void)
 {
-	struct desk_apple_item reset = {.h = {DESK_DOCK_ITEM, sizeof reset, views->win->id}};
+	struct desk_dock_item reset = {.h = {DESK_DOCK_ITEM, sizeof reset, views->win->id}};
 	send(conn.fd, &reset, sizeof reset, MSG_NOSIGNAL);
 	npins = manual;
 	for (int k = 0; k < manual; k++) {

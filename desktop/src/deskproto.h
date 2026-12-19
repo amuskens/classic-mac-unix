@@ -146,6 +146,13 @@ struct desk_apple_item {
 	uint8_t pixels[256], mask[32];
 };
 
+/* The Dock uses the large System 7 family, independently of menu icons. */
+struct desk_dock_item {
+	struct desk_hdr h;
+	char name[DESK_TITLE_LEN];
+	uint8_t pixels[32*32], mask[32*32/8];
+};
+
 struct desk_box_settings {
 	struct desk_hdr h;
 	char key[20], name[DESK_TITLE_LEN];

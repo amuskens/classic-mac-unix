@@ -925,7 +925,10 @@ moves, remove the old pin and drag the application in again.
 
 The Dock shows up to 12 launchers. Pinned apps appear first, with
 remaining slots filled automatically from Mac > Applications.
-Icons shrink as the Dock fills. Hover for names and a larger icon when
+The Dock uses the 32×32 application resource and transparency mask.
+If the application supplies only small artwork, Finder falls back to it.
+Hover enlargement uses a cached, smoothed image on color displays with
+at least 8 bits per pixel. Icons shrink as the Dock fills. Hover for names and a larger icon when
 space permits. A black triangle marks a running app. During snapshot
 creation and restore the newest launching app bounces until it is ready.
 

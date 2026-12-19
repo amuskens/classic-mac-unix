@@ -750,6 +750,27 @@ int main(int argc, char **argv)
 			check_consistent("restore");
 		}
 	}
+	/* Keep one-pixel details all the way to the last row of the large
+	 * icon. A transparent pixel in the pattern must show the Dock. */
+	move_to(20, 40, &t);
+	struct desk_dock_item pin = {.name = "Fine detail"};
+	memset(pin.mask, 255, sizeof pin.mask);
+	for (int k = 0; k < 32*32; k++)
+		pin.pixels[k] = (k & 1) ? C_WHITE : C_BLACK;
+	pin.mask[127] &= ~1;
+	wm_pin(&pin);
+	int border = W/2;
+	while (border > 0 && pix[(H-47)*W+border-1] == C_BLACK) border--;
+	int px = border + 5 + 3*42 + 21 - 16;
+	uint8_t *row = pix + (H-8)*W + px;
+	CHECK(row[0] == C_BLACK && row[1] == C_WHITE && row[30] == C_BLACK &&
+	      row[31] == C_GRAY2, "large Dock icon detail and mask");
+	move_to(px+16, H-20, &t);
+	CHECK(row[1] != C_WHITE && row[1] != C_BLACK, "smooth Dock enlargement");
+	check_consistent("hover enlarged Dock icon");
+	move_to(20, 40, &t);
+	CHECK(row[1] == C_WHITE, "hover restores original Dock pixels");
+	wm_pin(&(struct desk_dock_item){0});
 	/* The Dock is centered. Finder is the leftmost tile, Trash the
 	 * rightmost. Measure the border so other running apps do not matter. */
 	int left = W/2;
