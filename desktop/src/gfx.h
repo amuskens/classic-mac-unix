@@ -79,6 +79,9 @@ void gfx_invert(Surface *s, Rect r);	/* swap white/black-ish: index ^ 0xff */
 #define FONT_ASCENT 9
 #define FONT_DESCENT 2
 #define FONT_HEIGHT 13	/* line spacing */
+/* Push buttons at least 18 x 16. The default ring extends 4 pixels. */
+enum { BUTTON_DEFAULT = 1, BUTTON_DOWN = 2, BUTTON_DISABLED = 4 };
+void gfx_button(Surface *s, Rect r, const char *label, unsigned flags);
 int gfx_text(Surface *s, int x, int y, const char *str, uint8_t c, int bold);
 int gfx_text_n(Surface *s, int x, int y, const char *str, int n, uint8_t c, int bold);
 int gfx_text_width(const char *str, int bold);

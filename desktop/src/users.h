@@ -111,10 +111,7 @@ static Rect user_bounds(void)
 
 static void user_button(Surface *s, int x, int w, const char *label, int active, int primary)
 {
-	Rect r = rect_make(x, 216, w, 24);
-	gfx_frame(s, r, C_BLACK);
-	if (primary) gfx_frame(s, rect_inset(r, -2), C_BLACK);
-	gfx_text(s, x + (w-gfx_text_width(label, primary))/2, 232, label, active ? C_BLACK : C_GRAY4, primary);
+	gfx_button(s, rect_make(x, 216, w, 24), label, (primary ? BUTTON_DEFAULT : 0) | (active ? 0 : BUTTON_DISABLED));
 }
 
 static char *user_field(int i, const char **label)

@@ -250,8 +250,7 @@ static char file[48], label[DESK_TITLE_LEN], digits[4];
 static const char *error;
 static void button(Surface *s, int x, int w, const char *name)
 {
-	gfx_frame(s, rect_make(x, 223, w, 24), C_BLACK);
-	gfx_text(s, x + (w - gfx_text_width(name, 1)) / 2, 239, name, C_BLACK, 1);
+	gfx_button(s, rect_make(x, 223, w, 24), name, 0);
 }
 static void radio(Surface *s, int x, int y, int on, const char *name, int ink)
 {
@@ -333,8 +332,7 @@ static void draw(void)
 	button(&s, 16, 114, personal ? "Use Defaults" : "Reset");
 	button(&s, 198, 78, "Cancel");
 	if (editable) {
-		button(&s, 292, 84, "Save");
-		gfx_frame(&s, rect_make(289, 220, 90, 30), C_BLACK);
+		gfx_button(&s, rect_make(292, 223, 84, 24), "Save", BUTTON_DEFAULT);
 	}
 	wm_damage(panel, rect_make(0, 0, W, H));
 }

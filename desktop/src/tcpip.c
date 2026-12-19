@@ -65,10 +65,7 @@ static void resolver(char *out)
 }
 static void button(Surface *s, Rect r, const char *label, int down, int disabled)
 {
-	int x = (r.x0 + r.x1 - gfx_text_width(label, 1)) / 2;
-	gfx_fill(s, r, down ? C_BLACK : C_WHITE);
-	gfx_frame(s, r, disabled ? C_GRAY3 : C_BLACK);
-	gfx_text(s, x, r.y0 + 16, label, disabled ? C_GRAY4 : down ? C_WHITE : C_BLACK, 1);
+	gfx_button(s, r, label, disabled ? BUTTON_DISABLED : down ? BUTTON_DOWN : 0);
 }
 static const Rect middle = {133, 233, 251, 257}, ssid_box = {98, 145, 398, 169},
 		  password_box = {98, 174, 398, 198};
