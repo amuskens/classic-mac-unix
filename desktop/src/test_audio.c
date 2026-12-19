@@ -65,6 +65,8 @@ int main(void)
 
 	front.cl = &a;
 	sound_event(&(struct desk_event){.kind = DESK_EV_MOUSE_DOWN, .x = 140, .y = 127});
+	assert(sound.input == INPUT_OFF);
+	sound_event(&(struct desk_event){.kind = DESK_EV_MOUSE_UP, .x = 140, .y = 127});
 	assert(sound.input == INPUT_MIC);
 	check_input(&a, 128);
 	assert(!sound.owner);

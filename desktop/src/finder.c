@@ -1909,8 +1909,9 @@ int desk_finder_main(void)
 			continue;
 		}
 		if (accessibility_event(e)) continue;
-		if (patterns_event(&e)) {
-			draw(views);
+		int pattern = patterns_event(&e);
+		if (pattern) {
+			if (pattern == PATTERNS_CHANGED) draw(views);
 			continue;
 		}
 		if (command.win && e.h.win == command.win->id) {

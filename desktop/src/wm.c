@@ -88,7 +88,7 @@ static const char *const winicon[] = {
 #define WINICON_W 13
 #define WINICON_H 12
 
-#define MAX_ITEMS 32
+#define MAX_ITEMS (MAX_WINDOWS + 10) /* room for the Dock commands above the window list */
 typedef struct { const char *label; int cmd; int enabled; } MenuItem;
 typedef struct {
 	const char *title;	/* NULL: the emblem; WINDOWS_MENU: the window list */
@@ -96,6 +96,8 @@ typedef struct {
 	int n;
 	Rect trect;		/* title in the bar (set by layout_menus) */
 	Rect box;		/* pulled-down box, without shadow */
+	int first, rows;	/* visible items, excluding the paging arrows */
+	int hit;		/* full item index, page arrow, or -1 */
 } Menu;
 
 #include "finder.h"
@@ -104,7 +106,7 @@ typedef struct {
 static char panel_names[MAX_ITEMS][32];
 static int n_panel;
 static Menu panels;
-static int submenu, panel_hit = -1;
+static int submenu;
 
 static int tcp_name(const char *s)
 {
@@ -241,8 +243,10 @@ static char appmenu_label[MAX_ITEMS][DESK_TITLE_LEN];
 static char winmenu_label[MAX_ITEMS][DESK_TITLE_LEN];
 static int winmenu_id[MAX_ITEMS], winmenu_front = -1;
 #define ITEM_H 16
+enum { PAGE_UP = -2, PAGE_DOWN = -3, PAGE_MS = 350 };
+static struct { int held, turned; uint32_t due; } page;
 
-static int open_menu = -1, hilite_item = -1;
+static int open_menu = -1, menu_front_id;
 
 /* The Application menu's title at the right end of the bar: the icon and
  * the name of the front window (System 7 shows the front application's
@@ -265,6 +269,7 @@ static Rect appmenu_trect(void)
 enum { TR_NONE, TR_MENU, TR_DRAG, TR_CLOSE, TR_CONTENT, TR_DOCK };
 static int tracking = TR_NONE;
 static Win *track_win;
+static int content_button;
 static int drag_dx, drag_dy, drag_moved, growing;
 static Rect drag_outline;
 /* Event 0 is idle. Two off/on pulses precede the spring-open request.
@@ -294,13 +299,13 @@ static struct {
 	uint32_t next;
 } motion;
 static struct {
-	int left, row, panel, cmd, front_id;
+	int left, row, panel, cmd;
 	uint32_t next;
 } flash;
 static struct {
 	Menu menu;
 	uint32_t deadline;
-	int visible, tile, id, pin, hit, cancel, sticky;
+	int visible, tile, id, pin, cancel, sticky;
 	unsigned generation;
 	char name[DESK_TITLE_LEN];
 } popup;
@@ -308,7 +313,7 @@ static struct {
 	int id, released;
 	uint32_t time, flags;
 } context;
-static void dock_track(void);
+static void dock_track(uint32_t now);
 static void dock_dismiss(void);
 static void motion_finish(void);
 static void motion_start(Rect from, Rect to, int reveal_id);
@@ -525,6 +530,23 @@ static const char *shortcut(int cmd)
 	return (finder || terminal) && cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
 }
 
+/* Keep a full row at each end of a long menu for the page arrows. The
+ * box stays put on the last page, even if it overlaps the previous one. */
+static void place_menu(Menu *m, int x, int y, int width, int bottom)
+{
+	int slots = (bottom - (MENUBAR_H - 1) - 2) / ITEM_H;
+	if (slots < 3) slots = 3;
+	m->first = 0;
+	m->hit = -1;
+	m->rows = m->n <= slots ? m->n : slots - 2;
+	int height = (m->n <= slots ? m->n : slots) * ITEM_H + 2;
+	if (width > wm_screen->w - 4) width = wm_screen->w - 4;
+	if (x + width + 2 > wm_screen->w) x = wm_screen->w - width - 2;
+	if (x < 1) x = 1;
+	if (y + height > bottom) y = bottom - height;
+	m->box = rect_make(x, y, width, height);
+}
+
 static void layout_menus(void)
 {
 	int x = 10;
@@ -554,10 +576,7 @@ static void layout_menus(void)
 			if (iw > bw)
 				bw = iw;
 		}
-		bw += 32;
-		int bx = m->trect.x0;
-		if (bx + bw + 2 > wm_screen->w) bx = wm_screen->w - bw - 2;
-		m->box = rect_make(bx, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
+		place_menu(m, m->trect.x0, MENUBAR_H - 1, bw + 32, wm_screen->h - 1);
 	}
 }
 
@@ -708,26 +727,49 @@ static void draw_menubar(Rect clip)
 
 static Rect item_rect(Menu *m, int k)
 {
-	return rect_make(m->box.x0 + 1, m->box.y0 + 1 + k * ITEM_H, m->box.x1 - m->box.x0 - 2, ITEM_H);
+	int slot = k == PAGE_UP ? 0 : k == PAGE_DOWN ? m->rows + 1 : k - m->first + (m->rows < m->n);
+	return rect_make(m->box.x0 + 1, m->box.y0 + 1 + slot * ITEM_H, m->box.x1 - m->box.x0 - 2, ITEM_H);
+}
+
+static int can_page(Menu *m, int k)
+{
+	return k == PAGE_UP ? m->first > 0 : k == PAGE_DOWN && m->first + m->rows < m->n;
+}
+
+static void draw_page_arrow(Menu *m, int k)
+{
+	Rect r = item_rect(m, k);
+	int enabled = can_page(m, k), on = enabled && m->hit == k;
+	if (on) gfx_fill(wm_screen, r, C_BLACK);
+	int x = (r.x0 + r.x1) / 2;
+	for (int i = 0; i < 6; i++)
+		gfx_hline(wm_screen, x-i, x+i+1, r.y0 + (k == PAGE_UP ? 5+i : 10-i),
+		          !enabled ? C_GRAY3 : on ? C_WHITE : C_BLACK);
 }
 
 #include "panel_icons.h"
 
-static void draw_menu(Rect clip, Menu *m, int hit)
+static void draw_menu(Rect clip, Menu *m)
 {
 	Surface *s = wm_screen;
 	gfx_set_clip(s, clip);
 	gfx_fill(s, m->box, C_WHITE);
 	gfx_frame(s, m->box, C_BLACK);
-	for (int k = 0; k < m->n; k++) {
+	gfx_set_clip(s, rect_isect(clip, rect_inset(m->box, 1)));
+	if (m->rows < m->n) {
+		draw_page_arrow(m, PAGE_UP);
+		draw_page_arrow(m, PAGE_DOWN);
+	}
+	for (int k = m->first; k < m->first + m->rows; k++) {
 		Rect ir = item_rect(m, k);
+		if (rect_empty(rect_isect(clip, ir))) continue;
 		MenuItem *it = &m->items[k];
 		if (!strcmp(it->label, "-")) {
 			for (int x = ir.x0; x < ir.x1; x += 2)
 				gfx_fill(s, rect_make(x, ir.y0 + ITEM_H / 2 - 1, 1, 1), C_GRAY3);
 			continue;
 		}
-		int on = (k == hit);
+		int on = (k == m->hit);
 		if (on)
 			gfx_fill(s, ir, C_BLACK);
 		int left = ir.x0 + 14;
@@ -749,7 +791,7 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 			x = gfx_text(s, x, ir.y0 + 12, prefix, ink, 1);
 			gfx_text(s, x, ir.y0 + 12, key, ink, 1);
 		}
-	if (open_menu == WINMENU && k == winmenu_front) {	/* check mark: the front window */
+		if (m == &menus[WINMENU] && k == winmenu_front) {	/* check mark: the front window */
 			uint8_t c = on ? C_WHITE : C_BLACK;
 			gfx_line(s, ir.x0 + 3, ir.y0 + 8, ir.x0 + 5, ir.y0 + 11, c);
 			gfx_line(s, ir.x0 + 5, ir.y0 + 11, ir.x0 + 10, ir.y0 + 4, c);
@@ -930,15 +972,15 @@ static void clear_direct(Rect r)
 static void draw_piece(Piece *p, Rect clip)
 {
 	switch (p->what) {
-	case 0: draw_menu(clip, &menus[open_menu], hilite_item); break;
-	case 9: draw_menu(clip, &popup.menu, popup.hit); break;
+	case 0: draw_menu(clip, &menus[open_menu]); break;
+	case 9: draw_menu(clip, &popup.menu); break;
 	case 8:
 		draw_overview(clip);
 		break;
 	case 7:
 		draw_dock(clip);
 		break;
-	case 5: draw_menu(clip, &panels, panel_hit); break;
+	case 5: draw_menu(clip, &panels); break;
 	case 1: draw_menubar(clip); break;
 	case 2: draw_shadow(clip); break;
 	case 3: draw_window(p->w, clip); break;
@@ -1072,6 +1114,8 @@ static void release_input(Win *w)
 		struct desk_event ev;
 		memset(&ev, 0, sizeof ev);
 		ev.kind = DESK_EV_MOUSE_UP;
+		ev.code = content_button;
+		if (!(w->flags & (DESK_WF_RAW | DESK_WF_FINDER))) ev.value = DESK_CANCEL;
 		ev.x = wm_ptr_x - w->content.x0;
 		ev.y = wm_ptr_y - w->content.y0;
 		plat_event(w, &ev);
@@ -1445,7 +1489,6 @@ static void hide_panels(void)
 {
 	if (!submenu) return;
 	submenu = 0;
-	panel_hit = -1;
 	paint(rect_inset(panels.box, -1));
 }
 
@@ -1460,7 +1503,6 @@ static void menu_close(void)
 	b.y1++;
 	Rect t = m->trect;
 	open_menu = -1;
-	hilite_item = -1;
 	paint(b);
 	paint(t);
 }
@@ -1530,10 +1572,7 @@ static void windows_menu_fill(void)
 		bw = gfx_text_width(winmenu_label[0], 1);
 		m->n = 1;
 	}
-	bw += 32;
-	if (bw > wm_screen->w - 4)
-		bw = wm_screen->w - 4;	/* (long titles on a 512-wide screen) */
-	m->box = rect_make(wm_screen->w - bw - 2, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
+	place_menu(m, wm_screen->w, MENUBAR_H - 1, bw + 32, wm_screen->h - 1);
 }
 
 /* The front window changed (or its title): the Application menu's title
@@ -1541,6 +1580,14 @@ static void windows_menu_fill(void)
 static void appmenu_update(void)
 {
 	Win *f = wm_front();
+	/* A paged menu can outlive the click that opened it. Retire it
+	 * before swapping in the next application's commands. */
+	if (open_menu >= 0 && menu_front_id != (f ? f->id : 0)) {
+		flash.left = 0;
+		tracking = TR_NONE;
+		menu_close();
+		update_cursor_visibility();
+	}
 	if ((overview || desktop_window()) && wm_screen) {
 		dock_refresh_hover();
 		paint(overview ? screen_rect() : dock_area());
@@ -1615,10 +1662,7 @@ static void apps_menu_fill(void)
 		int iw = gfx_text_width(m->items[k].label, 1);
 		if (iw > bw) bw = iw;
 	}
-	bw += 32;
-	int bx = m->trect.x0;
-	if (bx + bw + 2 > wm_screen->w) bx = wm_screen->w - bw - 2;
-	m->box = rect_make(bx, MENUBAR_H - 1, bw, m->n * ITEM_H + 2);
+	place_menu(m, m->trect.x0, MENUBAR_H - 1, bw + 32, wm_screen->h - 1);
 }
 
 static void menu_open(int i)
@@ -1631,8 +1675,10 @@ static void menu_open(int i)
 	if (i == APPSMENU)
 		apps_menu_fill();
 	open_menu = i;
-	hilite_item = -1;
+	menu_front_id = wm_front() ? wm_front()->id : 0;
 	Menu *m = &menus[i];
+	m->hit = -1;
+	m->first = 0;
 	/* the File menu's item depends on the front window */
 	if (m->items[0].cmd == CMD_CLOSE || m->items[0].cmd == CMD_QUIT)
 		m->items[0].enabled = wm_front() && closable(wm_front());
@@ -1656,15 +1702,38 @@ static void show_panels(Rect parent)
 	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Accessibility...", F_ACCESS, 1};
 	panels.items[panels.n++] = (MenuItem){"Snapshots...", CMD_SNAPSHOTS, 1};
 	panels.items[panels.n++] = (MenuItem){"Remote Access...", CMD_REMOTE, 1};
-	int h = panels.n * ITEM_H + 2, y = parent.y0 - 1;
-	if (y + h >= wm_screen->h) y = wm_screen->h - h - 1;
-	panels.box = rect_make(parent.x1, y, width, h);
+	place_menu(&panels, parent.x1, parent.y0 - 1, width, wm_screen->h - 1);
 	submenu = 1;
-	panel_hit = -1;
 	paint(rect_inset(panels.box, -1));
 }
 
-static void menu_track(void)
+/* Hits always refer to the full list, including during a selection flash.
+ * Arrow hits are distinct from both commands and the empty margin (-1). */
+static int menu_hit(Menu *m)
+{
+	if (!rect_contains(rect_inset(m->box, 1), wm_ptr_x, wm_ptr_y)) return -1;
+	int slot = (wm_ptr_y - m->box.y0 - 1) / ITEM_H;
+	if (m->rows < m->n) {
+		if (!slot) return PAGE_UP;
+		if (slot == m->rows + 1) return PAGE_DOWN;
+		slot--;
+	}
+	int k = m->first + slot;
+	return m->items[k].enabled && strcmp(m->items[k].label, "-") ? k : -1;
+}
+
+static void set_menu_hit(Menu *m, int k, uint32_t now)
+{
+	if (m->hit == k) return;
+	int old = m->hit;
+	m->hit = k;
+	page.turned = 0;
+	page.due = now + PAGE_MS;
+	if (old != -1) paint(item_rect(m, old));
+	if (k != -1) paint(item_rect(m, k));
+}
+
+static void menu_track(uint32_t now)
 {
 	if (wm_ptr_y < MENUBAR_H) {
 		for (int i = app_bar_end(wm_front()) ? APPSMENU : 0; i < NMENUS; i++)
@@ -1677,32 +1746,39 @@ static void menu_track(void)
 		return;
 	Menu *m = &menus[open_menu];
 	if (submenu) {
-		int inside = rect_contains(panels.box, wm_ptr_x, wm_ptr_y);
-		int row = -1;
-		if (inside && rect_contains(rect_inset(panels.box, 1), wm_ptr_x, wm_ptr_y)) {
-			row = (wm_ptr_y - panels.box.y0 - 1) / ITEM_H;
-			if (!panels.items[row].enabled) row = -1;
-		}
-		if (panel_hit != row) {
-			panel_hit = row;
-			paint(panels.box);
-		}
-		if (inside) return;
+		set_menu_hit(&panels, menu_hit(&panels), now);
+		if (rect_contains(panels.box, wm_ptr_x, wm_ptr_y)) return;
 	}
-	int k = -1;
-	if (rect_contains(rect_inset(m->box, 1), wm_ptr_x, wm_ptr_y)) {
-		k = (wm_ptr_y - m->box.y0 - 1) / ITEM_H;
-		if (k >= m->n || !m->items[k].enabled || !strcmp(m->items[k].label, "-"))
-			k = -1;
-	}
-	if (k != hilite_item) {
+	int k = menu_hit(m);
+	if (k != m->hit) {
 		hide_panels();
-		int old = hilite_item;
-		hilite_item = k;
-		if (old >= 0) paint(item_rect(m, old));
-		if (k >= 0) paint(item_rect(m, k));
+		set_menu_hit(m, k, now);
 		if (k >= 0 && m->items[k].cmd == CMD_CONTROLS) show_panels(item_rect(m, k));
 	}
+}
+
+static Menu *tracked_menu(void)
+{
+	if (tracking == TR_DOCK && popup.visible) return &popup.menu;
+	if (tracking != TR_MENU || open_menu < 0) return NULL;
+	if (submenu && rect_contains(panels.box, wm_ptr_x, wm_ptr_y)) return &panels;
+	return &menus[open_menu];
+}
+
+static void turn_page(Menu *m, int direction, uint32_t now)
+{
+	if (!can_page(m, direction)) return;
+	if (direction == PAGE_UP)
+		m->first = (m->first - 1) / m->rows * m->rows;
+	else {
+		m->first += m->rows;
+		if (m->first + m->rows > m->n) m->first = m->n - m->rows;
+	}
+	if (m != &panels) hide_panels();
+	m->hit = menu_hit(m);
+	page.turned = 1;
+	page.due = now + PAGE_MS;
+	paint(m->box);
 }
 
 static Rect drag_rect_at(int x, int y)	/* x, y: pointer */
@@ -1959,9 +2035,9 @@ static void pointer_moved(uint32_t now)
 {
 	if (overview) { ov_pointer(); cursor_update(); return; }
 	switch (tracking) {
-	case TR_DOCK: dock_track(); break;
+	case TR_DOCK: dock_track(now); break;
 	case TR_MENU:
-		menu_track();
+		menu_track(now);
 		break;
 	case TR_DRAG: {
 		Rect r = drag_rect_at(wm_ptr_x, wm_ptr_y);
@@ -2064,6 +2140,26 @@ static Win *window_at(int x, int y)
 		else if ((wm_wins[i]->flags & DESK_WF_APP) ? app_contains(wm_wins[i], x, y) : rect_contains(win_frame(wm_wins[i]), x, y))
 			return wm_wins[i];
 	return desktop;
+}
+
+void wm_scroll(int lines, uint32_t now)
+{
+	if (!lines || startup || private_panel || overview || tracking != TR_NONE || open_menu >= 0)
+		return;
+	Win *w = wm_front();
+	int x = wm_ptr_x, y = wm_ptr_y;
+	if (!w || w->shaded || w->id == motion.reveal_id || (w->flags & DESK_WF_RAW) ||
+	    !rect_contains(w->content, x, y) || window_at(x, y) != w) return;
+	/* The Dock's margins and tooltip cover content too, even where
+	 * there is no clickable tile. */
+	if (y >= wm_screen->h - 80 && show_dock()) {
+		Dock d;
+		dock_layout(&d);
+		if (rect_contains(d.box, x, y) || rect_contains(d.tip, x, y)) return;
+	}
+	struct desk_event ev = {.kind = DESK_EV_SCROLL, .value = lines,
+		.x = x - w->content.x0, .y = y - w->content.y0, .time_ms = now};
+	plat_event(w, &ev);
 }
 
 static void start_drag(Win *w, int resize)
@@ -2338,7 +2434,7 @@ static void flash_finish(void)
 		return;
 	}
 	menu_close();
-	if (flash.front_id != (wm_front() ? wm_front()->id : 0)) return;
+	if (menu_front_id != (wm_front() ? wm_front()->id : 0)) return;
 	if (cmd >= F_NEW && cmd <= F_LABEL7) {
 		Win *f = (cmd == F_PATTERNS || cmd == F_ACCESS) ? desktop_window() : wm_front();
 		struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
@@ -2363,25 +2459,39 @@ static void flash_finish(void)
 static void flash_step(uint32_t now)
 {
 	if (flash.left == 1 || (!popup.visible && (open_menu < 0 ||
-	    flash.front_id != (wm_front() ? wm_front()->id : 0)))) {
+	    menu_front_id != (wm_front() ? wm_front()->id : 0)))) {
 		flash_finish();
 		return;
 	}
-	int *hit = popup.visible ? &popup.hit : flash.panel ? &panel_hit : &hilite_item;
-	*hit = (flash.left & 1) ? -1 : flash.row;
-	paint(item_rect(popup.visible ? &popup.menu : flash.panel ? &panels : &menus[open_menu], flash.row));
+	Menu *m = popup.visible ? &popup.menu : flash.panel ? &panels : &menus[open_menu];
+	m->hit = (flash.left & 1) ? -1 : flash.row;
+	paint(item_rect(m, flash.row));
 	flash.left--;
 	flash.next = now + FLASH_MS;
 }
 
 void wm_button(int button, int down, uint32_t now)
 {
-	if (startup) return;
+	if (startup || (tracking == TR_CONTENT && button != content_button)) return;
+	page.held = down;
 	if (down) {
+		page.turned = 0;
+		page.due = now + PAGE_MS;
 		context.id = 0;
 		flash_finish();
 		if (private_panel) return;
 		motion_finish();
+		if (tracking == TR_MENU) {
+			/* A page click left the menu open. Consume a dismissal
+			 * here, without clicking the window underneath it. */
+			Menu *m = tracked_menu();
+			if (!m || !rect_contains(m->box, wm_ptr_x, wm_ptr_y)) {
+				tracking = TR_NONE;
+				menu_close();
+				update_cursor_visibility();
+			}
+			return;
+		}
 		if (tracking == TR_DOCK) {
 			if (popup.visible && !rect_contains(popup.menu.box, wm_ptr_x, wm_ptr_y)) dock_dismiss();
 			return;
@@ -2407,7 +2517,7 @@ void wm_button(int button, int down, uint32_t now)
 		}
 		if (wm_ptr_y < MENUBAR_H && wm_ptr_x >= app_bar_end(wm_front())) {
 			tracking = TR_MENU;
-			menu_track();
+			menu_track(now);
 			return;
 		}
 		Win *w = window_at(wm_ptr_x, wm_ptr_y);
@@ -2458,6 +2568,7 @@ void wm_button(int button, int down, uint32_t now)
 				return;
 			}
 			tracking = TR_CONTENT;
+			content_button = button;
 			finder_scroll = (w->flags & DESK_WF_FINDER) && (w->flags & DESK_WF_GROW) &&
 			                wm_ptr_x >= w->content.x1 - 16;
 			spring_stage = 0;
@@ -2477,6 +2588,16 @@ void wm_button(int button, int down, uint32_t now)
 	}
 
 	if (overview) { ov_button(0); return; }
+	Menu *active = tracked_menu();
+	if (active && (active->hit == PAGE_UP || active->hit == PAGE_DOWN)) {
+		/* A held arrow already advanced on its timer. Releasing it
+		 * never runs a command or turns a page twice. */
+		if (!page.turned) turn_page(active, active->hit, now);
+		if (tracking == TR_DOCK) popup.sticky = 1;
+		return;
+	}
+	if (tracking == TR_MENU && active && active->rows < active->n &&
+	    rect_contains(active->trect, wm_ptr_x, wm_ptr_y)) return;
 	/* A short click activates only on release. A held click may drag
 	 * straight to a command, or leave the menu up for a second click. */
 	if (tracking == TR_CONTENT && context.id && context.flags &&
@@ -2489,12 +2610,12 @@ void wm_button(int button, int down, uint32_t now)
 			dock_open();
 			if (!popup.visible) return;
 		}
-		if (popup.hit < 0) {
+		if (popup.menu.hit < 0) {
 			if (!popup.sticky && (popup.tile == -1 || dock_hit(wm_ptr_x, wm_ptr_y) == popup.tile)) popup.sticky = 1;
 			else dock_dismiss();
 		} else {
-			flash.row = popup.hit;
-			flash.cmd = popup.menu.items[popup.hit].cmd;
+			flash.row = popup.menu.hit;
+			flash.cmd = popup.menu.items[flash.row].cmd;
 			flash.left = 5;
 			if (wm_effects) flash_step(now);
 			else flash_finish();
@@ -2509,14 +2630,10 @@ void wm_button(int button, int down, uint32_t now)
 	track_win = NULL;
 	switch (tr) {
 	case TR_MENU: {
-		int panel = submenu && rect_contains(panels.box, wm_ptr_x, wm_ptr_y);
-		int row = panel ? panel_hit : hilite_item;
-		if (open_menu < 0 || row < 0) { menu_close(); break; }
-		Menu *m = panel ? &panels : &menus[open_menu];
-		flash.cmd = m->items[row].cmd;
-		flash.front_id = wm_front() ? wm_front()->id : 0;
-		flash.panel = panel;
-		flash.row = row;
+		if (!active || active->hit < 0) { menu_close(); break; }
+		flash.row = active->hit;
+		flash.cmd = active->items[flash.row].cmd;
+		flash.panel = active == &panels;
 		flash.left = 5;
 		if (wm_effects && flash.cmd != CMD_CONTROLS) flash_step(now);
 		else flash_finish();
@@ -2589,6 +2706,19 @@ static void magnify(void)
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	if (startup) return;
+	if (tracking == TR_MENU && code == 1 && value) {
+		tracking = TR_NONE;
+		menu_close();
+		update_cursor_visibility();
+		return;
+	}
+	if (!flash.left && value && (code == 104 || code == 109)) { /* Page Up / Down */
+		Menu *m = tracked_menu();
+		if (m && m->rows < m->n) {
+			turn_page(m, code == 104 ? PAGE_UP : PAGE_DOWN, now);
+			return;
+		}
+	}
 	if (tracking == TR_DOCK) {
 		if (value == 1 && code == 1 && !flash.left) dock_dismiss();
 		return;
@@ -2963,6 +3093,13 @@ int wm_timeout(uint32_t now)
 		int d = (int)(popup.deadline - now);
 		if (d < t) t = d < 0 ? 0 : d;
 	}
+	if (page.held) {
+		Menu *m = tracked_menu();
+		if (m && can_page(m, m->hit)) {
+			int d = (int)(page.due - now);
+			if (d < t) t = d < 0 ? 0 : d;
+		}
+	}
 	if (flash.left) {
 		int d = (int)(flash.next - now);
 		if (d < t) t = d < 0 ? 0 : d;
@@ -3002,6 +3139,10 @@ void wm_tick(uint32_t now)
 	}
 	if (tracking == TR_DOCK && !popup.visible && !popup.cancel &&
 	    (int)(now - popup.deadline) >= 0) dock_open();
+	if (page.held && (int)(now - page.due) >= 0) {
+		Menu *m = tracked_menu();
+		if (m) turn_page(m, m->hit, now);
+	}
 	if (flash.left && (int)(now - flash.next) >= 0) flash_step(now);
 	if (private_panel) return;
 	ov_tick(now);

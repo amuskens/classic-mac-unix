@@ -40,6 +40,7 @@
 #include <sys/types.h>
 
 #include "wm.h"
+#include "controls.h"
 #include "display.h"
 #include "tcpip.h"
 #include "boxsettings.h"
@@ -308,6 +309,11 @@ static void handle_input(int fd, int monotonic)
 		if (e->type == EV_REL) {
 			if (e->code == REL_X) dx += e->value;
 			else if (e->code == REL_Y) dy += e->value;
+			else if (e->code == REL_WHEEL && e->value && !users_active()) {
+				if (dx || dy) wm_mouse_rel(dx, dy, now);
+				dx = dy = 0;
+				wm_scroll(e->value < -32 ? 32 : e->value > 32 ? -32 : -e->value, now);
+			}
 		} else if (e->type == EV_SYN) {
 			if (dx || dy)
 				wm_mouse_rel(dx, dy, now);
@@ -421,6 +427,16 @@ static void set_depth(unsigned depth)
 }
 
 static Win *display_win;
+static UiState display_ui;
+static UiControl depths[3];
+static void display_controls(void)
+{
+	static const char *labels[] = {"256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"};
+	int flags = session_admin() ? 0 : UI_DISABLED;
+	for (int i = 0; i < 3; i++)
+		depths[i] = (UiControl){.id=i+1, .kind=UI_RADIO, .group=1, .label=labels[i],
+			.r=rect_make(15, 30+i*22, 185, 20), .value=mac_depth == (8u << i), .flags=flags};
+}
 static void display_draw(void)
 {
 	Surface s;
@@ -429,14 +445,8 @@ static void display_draw(void)
 	Rect bounds = rect_make(0, 0, w->bw, w->bh);
 	gfx_fill(&s, bounds, C_WHITE);
 	gfx_text(&s, 14, 20, "MacBox color depth", C_BLACK, 1);
-	static const char *labels[] = {"256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"};
-	for (int i = 0; i < 3; i++) {
-		int y = 40 + i * 22;
-		gfx_circle(&s, 23, y, 6, C_BLACK);
-		if (mac_depth == (8u << i))
-			gfx_fill(&s, rect_make(21, y - 2, 5, 5), C_BLACK);
-		gfx_text(&s, 38, y + 4, labels[i], C_BLACK, 0);
-	}
+	display_controls();
+	ui_draw(&s, &display_ui, depths, 3);
 	for (int i = 0; i < 6; i++)
 		for (int j = 0; j < 6; j++)
 			gfx_fill(&s, rect_make(226 + 10*i, 34 + 10*j, 10, 10), 36*j + i*6 + 2);
@@ -464,6 +474,7 @@ static void display_open(void)
 	uint8_t *buf = calloc(W, H);
 	if (!buf) return;
 	display_win = wm_create(W, H, (screen.w - W)/2, 70, "Displays", 0, buf, W, NULL, WK_DISPLAY);
+	display_ui = (UiState){0};
 	if (display_win) display_draw();
 	else free(buf);
 }
@@ -476,12 +487,14 @@ void plat_event(Win *w, struct desk_event *ev)
 		if (w->kind == WK_AUDIO) sound_event(ev);
 		if (w->kind == WK_DISPLAY) {
 			if (ev->kind == DESK_EV_CLOSE) display_win = NULL;
-			if (ev->kind == DESK_EV_MOUSE_UP && ev->x >= 12 && ev->x < 205 &&
-			    ev->y >= 29 && ev->y < 95) {
-				unsigned d = 8u << ((ev->y - 29) / 22);
-				if (!session_admin() || box_set_depth(d))
-					wm_note("Displays", "Cannot save the system default. Check admin access and disk.", 300, 70, -1, -1);
-				else box_publish_depth(d);
+			else if (w == display_win) {
+				int id = ui_event(&display_ui, depths, 3, rect_make(0,0,w->bw,w->bh), ev);
+				if (id > 0) {
+					unsigned d = 8u << (id-1);
+					if (!session_admin() || box_set_depth(d))
+						wm_note("Displays", "Cannot save the system default. Check admin access and disk.", 300, 70, -1, -1);
+					else box_publish_depth(d);
+				} else if (id) display_draw();
 			}
 		}
 		if (w->kind == WK_BOX) {

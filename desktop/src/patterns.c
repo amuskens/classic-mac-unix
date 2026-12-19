@@ -2,6 +2,7 @@
  * cross the privilege boundary to the desktop server. */
 #define _GNU_SOURCE
 #include "patterns.h"
+#include "controls.h"
 #include "finder.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -188,9 +189,52 @@ void patterns_paint(Surface *s)
 		tile(s, rect_make(0, 0, s->w, s->h), current.pattern, current.color);
 }
 
-static void button(int x, int y, int w, const char *name)
+enum { PICTURE = 1, NEXT, RESET, BLUE_RIDGE, CANCEL, SAVE };
+static UiState ui;
+/* Hold names only while this panel is open. Next Picture can still cycle
+ * through directories larger than the menu budget. */
+static const char *images[128];
+static int nimages, have_ridge;
+static int picture_name(const char *name)
 {
-	gfx_button(&panel->s, rect_make(x, y, w, 23), name, 0);
+	const char *ext = strrchr(name, '.');
+	return *name != '.' && ext && !strcasecmp(ext, ".bmp") && find_name_ok(name);
+}
+static int compare_image(const void *a, const void *b)
+{
+	return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+static void catalog(void)
+{
+	have_ridge = ridge_path() && !access(ridge_path(), R_OK);
+	if (have_ridge) images[nimages++] = RIDGE;
+	DIR *dir = opendir(pictures);
+	if (!dir) return;
+	struct dirent *e;
+	while (nimages < sizeof images / sizeof images[0] && (e = readdir(dir))) {
+		if (!picture_name(e->d_name)) continue;
+		char *copy = strdup(e->d_name);
+		if (!copy) break;
+		images[nimages++] = copy;
+	}
+	closedir(dir);
+	qsort(images+have_ridge, nimages-have_ridge, sizeof images[0], compare_image);
+}
+static int controls(UiControl *c)
+{
+	int choice = -1, n = 0;
+	for (int i = 0; i < nimages; i++)
+		if (!strcmp(current.image, images[i])) choice = i;
+	c[n++] = (UiControl){PICTURE, UI_POPUP, rect_make(140,169,250,23),
+	                     wall ? current.image : nimages ? "Choose picture" : "24-bit BMP files in ~/Pictures",
+	                     choice, .items=images, .count=nimages};
+	c[n++] = (UiControl){NEXT, UI_BUTTON, rect_make(16,169,114,23), "Next Picture"};
+	c[n++] = (UiControl){RESET, UI_BUTTON, rect_make(16,216,114,23), "Restore Default"};
+	if (have_ridge)
+		c[n++] = (UiControl){BLUE_RIDGE, UI_BUTTON, rect_make(136,216,90,23), RIDGE};
+	c[n++] = (UiControl){CANCEL, UI_BUTTON, rect_make(232,216,72,23), "Cancel"};
+	c[n++] = (UiControl){SAVE, UI_BUTTON, rect_make(316,216,74,23), "Save", .flags=UI_DEFAULT};
+	return n;
 }
 
 static void draw_panel(void)
@@ -231,16 +275,11 @@ static void draw_panel(void)
 	gfx_frame(s, rect_make(374, 42, 11, 8), C_BLACK);
 	gfx_fill(s, rect_make(375, 43, 9, 6), C_GRAY1);
 	gfx_hline(s, 16, W - 16, 160, C_GRAY3);
-	button(16, 169, 114, "Next Picture");
-	gfx_set_clip(s, rect_make(140, 167, 251, 26));
-	gfx_text(s, 140, 185, wall ? current.image : "24-bit BMP files in ~/Pictures", C_BLACK, 0);
-	gfx_set_clip(s, all);
 	if (error)
 		gfx_text(s, 16, 207, error, C_RED, 0);
-	button(16, 216, 114, "Restore Default");
-	if (ridge_path() && !access(ridge_path(), R_OK)) button(136, 216, 90, RIDGE);
-	button(232, 216, 72, "Cancel");
-	gfx_button(s, rect_make(316, 216, 74, 23), "Save", BUTTON_DEFAULT);
+	UiControl c[6];
+	int n = controls(c);
+	ui_draw(s, &ui, c, n);
 	desk_damage(panel, all);
 }
 
@@ -251,8 +290,8 @@ static void next_image(void)
 	if (d) {
 		struct dirent *e;
 		while ((e = readdir(d))) {
-			const char *name = e->d_name, *ext = strrchr(name, '.');
-			if (*name == '.' || !ext || strcasecmp(ext, ".bmp") || !find_name_ok(name))
+			const char *name = e->d_name;
+			if (!picture_name(name))
 				continue;
 			if (!*first || strcmp(name, first) < 0)
 				strcpy(first, name);
@@ -283,53 +322,56 @@ int patterns_event(const struct desk_event *e)
 	if (e->kind == DESK_EV_MENU && e->code == F_PATTERNS) {
 		if (panel) {
 			send_request(DESK_SELECT);
-			return 1;
+			return PATTERNS_HANDLED;
 		}
 		panel =
-		    desk_window(conn, W, H, (conn->screen_w - W) / 2, 64, "Desktop Patterns", DESK_WF_FINDER);
+		    desk_window(conn, W, H, (conn->screen_w - W) / 2, conn->screen_h < 365 ? 40 : 64, "Desktop Patterns", 0);
 		if (panel) {
+			ui = (UiState){0};
+			catalog();
 			saved = current;
 			error = NULL;
 			draw_panel();
 		}
-		return 1;
+		return PATTERNS_HANDLED;
 	}
 	if (!panel || e->h.win != panel->id)
 		return 0;
-	int cancel = e->kind == DESK_EV_CLOSE, apply = 0;
-	if (e->kind == DESK_EV_KEY && e->value) {
+	UiControl c[6];
+	int n = controls(c);
+	int hit = ui_event(&ui, c, n, rect_make(0,0,W,H), e);
+	int cancel = e->kind == DESK_EV_CLOSE || hit == CANCEL, apply = hit == SAVE;
+	if (hit < 0 && !cancel) {
+		draw_panel();
+		return PATTERNS_HANDLED;
+	}
+	if (!hit && e->kind == DESK_EV_KEY && e->value) {
 		cancel = e->code == 1 || e->ch == 27 || ((e->mods & DESK_MOD_META) && e->ch == 'w');
-		apply = e->ch == '\n' || e->ch == '\r';
-	} else if (e->kind == DESK_EV_MOUSE_DOWN) {
-		int x = e->x, y = e->y;
+		if (!cancel) return PATTERNS_HANDLED;
+	} else if (!cancel && !apply) {
 		error = NULL;
-		if (rect_contains(rect_make(16, 30, 216, 72), x, y)) {
-			current.pattern = (x - 16) / 36 + (y - 30) / 36 * 6;
+		if (hit == NEXT) next_image();
+		else if (hit == RESET) current = default_pattern();
+		else if (hit == PICTURE || hit == BLUE_RIDGE) {
+			strcpy(current.image, hit == PICTURE ? images[ui.value] : RIDGE);
+			free(wall);
+			wall = bitmap(current.image);
+			if (!wall) error = "Cannot read picture. Choose a 24-bit BMP.";
+		} else if (e->kind == DESK_EV_MOUSE_DOWN && !e->code) {
+			int x = e->x, y = e->y;
+			if (rect_contains(rect_make(16,30,216,72), x, y))
+				current.pattern = (x-16)/36 + (y-30)/36*6;
+			else if (rect_contains(rect_make(16,127,gfx_screen_bits == 1 ? 54 : 216,22), x, y))
+				current.color = (x-16)/27 + (gfx_screen_bits == 1);
+			else return PATTERNS_HANDLED;
+			ui.focus = 0;
 			current.image[0] = 0;
-		} else if (rect_contains(rect_make(16, 127, gfx_screen_bits == 1 ? 54 : 216, 22), x, y)) {
-			current.color = (x - 16) / 27 + (gfx_screen_bits == 1);
-			current.image[0] = 0;
-		} else if (rect_contains(rect_make(16, 169, 114, 23), x, y))
-			next_image();
-		else if (rect_contains(rect_make(16, 216, 114, 23), x, y))
-			current = default_pattern();
-		else if (rect_contains(rect_make(136, 216, 90, 23), x, y)) {
-			uint8_t *pic = ridge();
-			if (pic) {
-				free(wall);
-				wall = pic;
-				strcpy(current.image, RIDGE);
-			}
-		} else if (rect_contains(rect_make(232, 216, 72, 23), x, y))
-			cancel = 1;
-		else if (rect_contains(rect_make(316, 216, 74, 23), x, y))
-			apply = 1;
+		} else return PATTERNS_HANDLED;
 		if (!*current.image) {
 			free(wall);
 			wall = NULL;
 		}
-	} else if (!cancel)
-		return 0;
+	}
 	if (apply && *current.image && !wall) {
 		error = "Choose a valid picture or pattern.";
 		apply = 0;
@@ -344,11 +386,13 @@ int patterns_event(const struct desk_event *e)
 			free(wall);
 			wall = *saved.image ? bitmap(saved.image) : NULL;
 		}
+		for (int i = have_ridge; i < nimages; i++) free((void *)images[i]);
+		nimages = 0;
 		send_request(DESK_DESTROY);
 		munmap(panel->s.pix, panel->size);
 		free(panel);
 		panel = NULL;
 	} else
 		draw_panel();
-	return 1;
+	return PATTERNS_CHANGED;
 }

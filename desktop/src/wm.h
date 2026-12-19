@@ -86,6 +86,7 @@ Win *wm_find(int id);
 Win *wm_front(void);
 void wm_redraw_all(void);
 
+void wm_scroll(int lines, uint32_t now);
 void wm_mouse_rel(int dx, int dy, uint32_t now);
 void wm_mouse_abs(int x, int y, uint32_t now);
 void wm_context(Win *w, const struct desk_context *m);

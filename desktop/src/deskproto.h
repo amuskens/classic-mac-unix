@@ -86,6 +86,7 @@ enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_D
 #define DESK_DROP_TRASH (-1)
 #define DESK_DROP_DOCK (-2)
 #define DESK_DROP_CONTEXT (-3)
+#define DESK_CANCEL (-4) /* synthetic mouse-up on focus loss */
 
 /* event kinds */
 enum {
@@ -100,6 +101,7 @@ enum {
 	DESK_EV_MENU, /* code from finder.h */
 	DESK_EV_RESIZE, /* new content width and height in x and y */
 	DESK_EV_END_SESSION, /* ask the hidden console to perform a normal Mac shutdown */
+	DESK_EV_SCROLL, /* x/y in content coordinates, value = rows down */
 };
 
 /* modifier bits in desk_event.mods */

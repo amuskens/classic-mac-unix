@@ -23,7 +23,6 @@ static void context_open(void)
 	popup.id = w->id;
 	popup.visible = 1;
 	popup.sticky = context.released;
-	popup.hit = -1;
 	Menu *m = &popup.menu;
 	m->n = 0;
 	if (f & FC_ITEM) {
@@ -55,7 +54,7 @@ static void context_open(void)
 		context_add("Open Terminal Here", F_TERM, 1);
 		context_add("Connect to Server...", F_CONNECT, 1);
 	}
-	int width = 168, height = m->n * ITEM_H + 2;
+	int width = 168;
 	for (int i = 0; i < m->n; i++) {
 		const char *key = shortcut(m->items[i].cmd);
 		if (!key) continue;
@@ -65,10 +64,7 @@ static void context_open(void)
 	}
 	int x = drag_dx + 4, y = drag_dy + 3;
 	if (x + width >= wm_screen->w) x = drag_dx - width - 4;
-	if (x < 1) x = 1;
-	if (y + height >= wm_screen->h) y = wm_screen->h - height - 2;
-	if (y < MENUBAR_H) y = MENUBAR_H;
-	m->box = rect_make(x, y, width, height);
+	place_menu(m, x, y, width, wm_screen->h - 2);
 	paint(rect_inset(m->box, -1));
 	update_cursor_visibility();
 }

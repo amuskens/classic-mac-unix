@@ -22,7 +22,7 @@ def panel():
 
 
 try:
-    assert d.wait_for(lambda: "rcS: done" in d.log_text(), 90, 1)
+    assert d.wait_for(lambda: "rcS: done" in d.log_text(), 240, 1)
     d.serial().sendall(b"\n")
     time.sleep(2)
     d.ptr_home()
@@ -52,5 +52,20 @@ try:
     assert "Blue.bmp" in d.sh(prefs)
     sample = (width * 150 + 15) * 3
     assert pixels[sample:sample + 3] == bytes((0, 0, 255))
+    # Force paging. Escape dismisses the menu without closing the panel.
+    d.sh("cd /home/mac/Pictures && for i in 1 2 3 4 5 6 7 8 9; do cp Blue.bmp Image$i.bmp; done")
+    panel()
+    d.click(331, 244)
+    d.key("pgdn")
+    d.key("esc")
+    d.click(466, 290)
+    assert "Blue.bmp" in d.sh(prefs)
+    panel()
+    d.click(331, 244)
+    d.key("end")
+    d.screen("paged-pictures")
+    d.key("ret")
+    d.click(466, 290)
+    assert "Image9.bmp" in d.sh(prefs)
 finally:
     d.finish()

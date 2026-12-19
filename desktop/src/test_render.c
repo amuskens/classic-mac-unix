@@ -18,6 +18,7 @@
 static Surface scr;
 static int events, closes, commands[16], ncommands;
 static Win *closed_win;
+static struct desk_event last_scroll;
 /* the events of the multi-Mac part: who got what */
 static struct { Win *w; int kind, code, value; } evlog[512];
 static int nev;
@@ -35,6 +36,7 @@ static int count_ev(Win *w, int kind, int code, int value)
 void plat_event(Win *w, struct desk_event *ev)
 {
 	events++;
+	if (ev->kind == DESK_EV_SCROLL) last_scroll = *ev;
 	if (nev < 512)
 		evlog[nev++] = (typeof(evlog[0])){ w, ev->kind, ev->code, ev->value };
 	if (ev->kind == DESK_EV_CLOSE) {
@@ -43,16 +45,17 @@ void plat_event(Win *w, struct desk_event *ev)
 	}
 }
 void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
-/* the Applications menu: two app Mac profiles; what was started */
+/* Normally two app Mac profiles. Use a longer list for small screens. */
 static char started_app[DESK_TITLE_LEN];
-static int napps_started;
+static int napps_started, profiles = 2;
 void plat_panel_open(const char *name) {}
 int plat_apps(char names[][DESK_TITLE_LEN], int max)
 {
 	static const char *const apps[] = { "SimpleText", "TeachText" };
 	int n = 0;
-	for (; n < 2 && n < max; n++)
-		snprintf(names[n], DESK_TITLE_LEN, "%s", apps[n]);
+	for (; n < profiles && n < max; n++)
+		if (profiles == 2) snprintf(names[n], DESK_TITLE_LEN, "%s", apps[n]);
+		else snprintf(names[n], DESK_TITLE_LEN, "Profile%02d", n+1);
 	return n;
 }
 void plat_app(const char *name)
@@ -127,6 +130,91 @@ static void check_consistent(const char *what)
 }
 
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
+
+static void test_paged_menu(const char *dir, int ax, Win *other, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int w = scr.w, h = scr.h, started = napps_started;
+	profiles = 32;
+	scr.w = 640;
+	scr.h = 480;
+	wm_init(&scr);
+	int x = ax + 3, center = ax - 8 + (gfx_text_width("Profile01", 1) + 32) / 2;
+	move_to(x, 8, &t);
+	wm_button(0, 1, ++t);
+	/* 28 complete rows, with room for a border and shadow. */
+	int up = MENUBAR_H + 8, down = up + 27*16;
+	CHECK(visible[up][center] == C_GRAY3 && visible[down][center] == C_BLACK,
+	      "long menu has a disabled up arrow and a live down arrow");
+	shot(dir, "03c-paged-applications");
+	move_to(x, down, &t);
+	wm_button(0, 0, ++t);
+	CHECK(napps_started == started && visible[up][center] == C_BLACK && visible[down][center] == C_GRAY3,
+	      "releasing a page arrow advances without launching");
+	check_consistent("last Applications page");
+	move_to(x, up, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(visible[down][center] == C_BLACK, "clicking the up arrow returns to the first page");
+	wm_key(109, 1, 0, 0, ++t);
+	move_to(x, down - 16, &t);
+	wm_effects = 1;
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int k = 0; k < 4; k++) {
+		check_consistent("flashing a paged command");
+		wm_tick(t += 42);
+	}
+	wm_effects = 0;
+	CHECK(napps_started == started+1 && !strcmp(started_app, "Profile32"),
+	      "Page Down and click select the last profile");
+
+	/* Three pages. A timed turn followed by release must not skip the
+	 * middle page. The next click should select its first entry. */
+	move_to(x, 8, &t);
+	scr.h = 240;
+	wm_init(&scr);
+	move_to(x, 8, &t);
+	wm_button(0, 1, ++t);
+	move_to(x, up + 12*16, &t);
+	CHECK(wm_timeout(t) <= 350, "held page arrow schedules a turn");
+	wm_tick(t += 350);
+	wm_button(0, 0, ++t);
+	move_to(x, up + 16, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(napps_started == started+2 && !strcmp(started_app, "Profile12"),
+	      "held arrow advances exactly one page before release");
+	for (int escape = 0; escape < 2; escape++) {
+		move_to(x, 8, &t);
+		wm_button(0, 1, ++t);
+		wm_button(0, 0, ++t);
+		CHECK(visible[up][center] == C_GRAY3, "reopening starts on the first page");
+		wm_key(109, 1, 0, 0, ++t);
+		if (escape) wm_key(1, 1, 0, 0, ++t);
+		else {
+			move_to(scr.w - 6, 90, &t);
+			wm_button(0, 1, ++t);
+			wm_button(0, 0, ++t);
+		}
+		CHECK(napps_started == started+2 && visible[4][ax-5] == C_WHITE,
+		      "dismissal closes the paged menu without a command");
+		check_consistent("paged menu dismissed");
+	}
+	Win *original = wm_front();
+	uint8_t background = visible[up][center];
+	move_to(x, 8, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	wm_select(other);
+	CHECK(visible[up][center] == background, "changing focus dismisses the previous application's menu");
+	wm_select(original);
+	profiles = 2;
+	scr.w = w;
+	scr.h = h;
+	wm_init(&scr);
+	*clock = t;
+}
 
 static void check_dock_name(int center, int gap, const char *name)
 {
@@ -229,6 +317,31 @@ int main(int argc, char **argv)
 	gfx_circle(&cs, 66, 62, 54, C_BLACK);
 	gfx_text(&cs, 30, 140, "12:34:56", C_BLACK, 1);
 	Win *clock = wm_create(132, 150, 250, 150, "Clock", 0, cbuf, 132, NULL, WK_CLIENT);
+	move_to(clock->content.x0 + 15, clock->content.y0 + 22, &t);
+	wm_scroll(-3, ++t);
+	CHECK(count_ev(clock, DESK_EV_SCROLL, -1, -1) == 1 && last_scroll.value == -3 &&
+	      last_scroll.x == 15 && last_scroll.y == 22 && last_scroll.time_ms == t,
+	      "wheel event retains direction, window coordinates and timestamp");
+	wm_scroll(0, ++t);
+	move_to(265, 145, &t);
+	wm_scroll(1, ++t);
+	move_to(16, 8, &t);
+	wm_button(0, 1, ++t);
+	move_to(265, 172, &t);
+	wm_scroll(1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(count_ev(clock, DESK_EV_SCROLL, -1, -1) == 1, "no wheel events for idle input, chrome or menu tracking");
+	wm_button(0, 1, ++t);
+	wm_button(1, 0, ++t);
+	CHECK(clock->button_down && !count_ev(clock, DESK_EV_MOUSE_UP, -1, -1),
+	      "an unrelated button release does not end a press");
+	int before_focus = nev;
+	wm_select(note);
+	CHECK(!clock->button_down && nev > before_focus && evlog[before_focus].w == clock &&
+	      evlog[before_focus].kind == DESK_EV_MOUSE_UP && evlog[before_focus].value == DESK_CANCEL,
+	      "switching focus cancels the press without activating the control");
+	wm_button(0, 0, ++t);
+	wm_select(clock);
 	/* Plain native windows have a working Quit command and no inherited
 	 * Edit, Special or profile menu. The mock client records CLOSE. */
 	int blank = 1;
@@ -291,6 +404,10 @@ int main(int argc, char **argv)
 	CHECK(napps_started == 1 && !strcmp(started_app, "TeachText") && ncommands == 1,
 	      "Applications > TeachText started it (%d started, \"%s\", %d commands)", napps_started, started_app, ncommands);
 	check_consistent("after the Applications menu");
+	test_paged_menu(dir, ax, clock, &t);
+	move_to(mac->content.x0 + 10, mac->content.y0 + 10, &t);
+	wm_scroll(1, ++t);
+	CHECK(!count_ev(mac, DESK_EV_SCROLL, -1, -1), "wheel input stays out of raw Mac windows");
 
 	/* drag the note by its title bar to overlap the clock */
 	Rect nc = note->content;
@@ -708,6 +825,26 @@ int main(int argc, char **argv)
 	wm_button(0, 0, ++t);
 	for (int j = 0; j < 5; j++) wm_tick(t += 42);
 	CHECK(count_ev(z, DESK_EV_MENU, F_COPY, -1) == 1, "right click sends Copy to original window");
+	/* A Finder context menu also needs a second page on short screens.
+	 * Its last row is a real command even with the separator above it. */
+	scr.h = 220;
+	wm_redraw_all();
+	move_to(120, 115, &t);
+	wm_button(1, 1, ++t);
+	ctx.time_ms = t;
+	wm_context(z, &ctx);
+	wm_button(1, 0, ++t);
+	move_to(150, scr.h-11, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	move_to(150, scr.h-27, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int j = 0; j < 4; j++) wm_tick(t += 42);
+	CHECK(count_ev(z, DESK_EV_MENU, F_TRASH, -1) == 1, "paged Finder popup reaches its final command");
+	check_consistent("paged Finder popup dismissed");
+	scr.h = H;
+	wm_redraw_all();
 	wm_button(0, 1, ++t);
 	ctx.time_ms = t;
 	ctx.flags = FC_EDIT;
@@ -941,6 +1078,25 @@ int main(int argc, char **argv)
 	for (int j = 0; j < 4; j++) wm_tick(t += 42);
 	CHECK(count_ev(desk, DESK_EV_DOCK, DESK_DOCK_TRASH, 0) == 1, "right-click then Open Trash");
 	check_consistent("after Dock commands");
+	/* Only six rows fit above the Dock. Keep the final commands, with
+	 * arrows on the same rows throughout both pages. */
+	move_to(10, 40, &t);
+	scr.h = 176;
+	wm_redraw_all();
+	move_to(left+26, scr.h-25, &t);
+	wm_button(1, 1, ++t);
+	wm_button(1, 0, ++t);
+	move_to(left+26, scr.h-58, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	move_to(left+26, scr.h-106, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int j = 0; j < 4; j++) wm_tick(t += 42);
+	CHECK(count_ev(desk, DESK_EV_MENU, F_DOWNLOADS, -1) == 2, "short screen pages the Dock menu");
+	check_consistent("paged Dock menu dismissed");
+	scr.h = H;
+	wm_redraw_all();
 	/* Hold over the Dock Trash. A little hand movement must not reset
 	 * the countdown, and neither flash should release the source. */
 	move_to(W-50, 50, &t);

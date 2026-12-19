@@ -10,7 +10,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = -m68030 -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = -m68030 -static
-SRCS     = main.c snapshots.c netmount.c afp.c boxsettings.c terminal.c patterns.c finder.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
+SRCS     = main.c controls.c snapshots.c netmount.c afp.c boxsettings.c terminal.c patterns.c finder.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
 CLIENTS  = deskterm deskfinder deskclock desktext deskbench
@@ -37,7 +37,8 @@ src/font_data.h: tools/mkfont.py
 	python3 tools/mkfont.py > $@
 
 HOSTCC  ?= cc
-test: $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio
+test: $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls
+	$(OBJ)/test_controls
 	$(OBJ)/test_audio
 	$(OBJ)/test_display
 	mkdir -p $(OBJ)/shots && $(OBJ)/test_render $(OBJ)/shots
@@ -45,9 +46,12 @@ test: $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $
 	$(OBJ)/test_clip
 	$(OBJ)/test_route
 	$(OBJ)/test_finder
-$(OBJ)/test_audio: src/test_audio.c src/gfx.c $(HDRS)
+$(OBJ)/test_controls: src/test_controls.c src/controls.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
-	$(HOSTCC) -O2 -Wall -o $@ src/test_audio.c src/gfx.c
+	$(HOSTCC) -O2 -Wall -o $@ src/test_controls.c src/controls.c src/gfx.c
+$(OBJ)/test_audio: src/test_audio.c src/controls.c src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_audio.c src/controls.c src/gfx.c
 $(OBJ)/test_display: src/test_display.c src/display.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_display.c src/display.c src/gfx.c

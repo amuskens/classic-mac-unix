@@ -31,7 +31,7 @@ static void dock_dismiss(void)
 static void dock_add(const char *label, int cmd)
 {
 	Menu *m = &popup.menu;
-	if (m->n >= MAX_ITEMS || (m->n + 1) * ITEM_H > wm_screen->h - MENUBAR_H - 56) return;
+	if (m->n >= MAX_ITEMS) return;
 	m->items[m->n++] = (MenuItem){label, cmd, cmd != 0};
 }
 
@@ -43,7 +43,6 @@ static void dock_open(void)
 	Win *w = d.items[i].win;
 	Menu *m = &popup.menu;
 	m->n = 0;
-	popup.hit = -1;
 	popup.visible = 1;
 	hover = -1;
 	dock_add(popup.name, 0);
@@ -95,15 +94,13 @@ static void dock_open(void)
 	}
 	if (width > wm_screen->w - 4) width = wm_screen->w - 4;
 	int x = tile_center(&d, i) - width / 2;
-	if (x + width > wm_screen->w - 2) x = wm_screen->w - width - 2;
-	int height = m->n * ITEM_H + 2;
-	m->box = rect_make(x < 1 ? 1 : x, d.box.y0 - height - 2, width, height);
+	place_menu(m, x, d.box.y0, width, d.box.y0 - 2);
 	paint(dock_area());
 	paint(rect_inset(m->box, -1));
 	update_cursor_visibility();
 }
 
-static void dock_track(void)
+static void dock_track(uint32_t now)
 {
 	if (flash.left) return;
 	if (!popup.visible) {
@@ -111,17 +108,7 @@ static void dock_track(void)
 		return;
 	}
 	Menu *m = &popup.menu;
-	int row = -1;
-	if (rect_contains(rect_inset(m->box, 1), wm_ptr_x, wm_ptr_y)) {
-		row = (wm_ptr_y - m->box.y0 - 1) / ITEM_H;
-		if (!m->items[row].enabled) row = -1;
-	}
-	if (row != popup.hit) {
-		int old = popup.hit;
-		popup.hit = row;
-		if (old >= 0) paint(item_rect(m, old));
-		if (row >= 0) paint(item_rect(m, row));
-	}
+	set_menu_hit(m, menu_hit(m), now);
 }
 
 static void dock_run(int cmd)

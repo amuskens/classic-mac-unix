@@ -190,6 +190,7 @@ static int remote_message(uint32_t now)
 		if (remote_mode & INPUT_ON) {
 			wm_mouse_abs(r16(p+2),r16(p+4),now);
 			remote_buttons(p[1] & 7,now);
+			if (p[1] & 24) wm_scroll(p[1] & 8 ? -1 : 1, now);
 		}
 		return 6;
 	case 6: /* Ignore clipboard. */
@@ -260,6 +261,8 @@ static void remote_service(struct pollfd p, uint32_t now)
 	}
 }
 
+static UiState remote_ui;
+static UiControl remote_checks[3];
 static void remote_draw(void)
 {
 	if (!remote_win) return;
@@ -270,17 +273,14 @@ static void remote_draw(void)
 	gfx_text(&s,211,21,viewer >= 0 ? "Viewer connected" : "No viewer",C_BLUE,0);
 	gfx_hline(&s,14,RW-14,30,C_GRAY3);
 	const char *labels[] = {"Allow SSH login with test key", "Share desktop over SSH", "Allow keyboard and mouse"};
+	int admin = remote_available && session_admin();
 	for (int i = 0; i < 3; i++) {
-		int y = 42+i*28;
-		int enabled = remote_available && session_admin() && (!i || (remote_mode & (1<<(i-1))));
-		int ink = enabled ? C_BLACK : C_GRAY3;
-		gfx_frame(&s,rect_make(18,y,14,14),ink);
-		if (remote_mode & (1<<i)) {
-			gfx_line(&s,20,y+6,24,y+10,ink);
-			gfx_line(&s,24,y+10,30,y+2,ink);
-		}
-		gfx_text(&s,42,y+12,labels[i],ink,1);
+		int enabled = admin && (!i || (remote_mode & (1<<(i-1))));
+		remote_checks[i] = (UiControl){.id=i+1, .kind=UI_CHECK, .r=rect_make(17,38+i*28,293,22),
+			.label=labels[i], .value=!!(remote_mode & (1<<i)),
+			.flags=UI_BOLD | (enabled ? 0 : UI_DISABLED)};
 	}
+	ui_draw(&s, &remote_ui, remote_checks, 3);
 	gfx_hline(&s,14,RW-14,127,C_GRAY3);
 	const char *msg = !remote_available ? "Requires a test image with a public key." :
 	                  !session_admin() ? "Administrator access required." :
@@ -352,6 +352,7 @@ static void remote_open(void)
 	else {
 		uint8_t *buf = calloc(RW,RH);
 		if (!buf) return;
+		remote_ui = (UiState){0};
 		remote_win = wm_create(RW,RH,(screen.w-RW)/2,70,"Remote Access",0,buf,RW,NULL,WK_REMOTE);
 		if (!remote_win) { free(buf); return; }
 	}
@@ -360,9 +361,15 @@ static void remote_open(void)
 static void remote_event(const struct desk_event *e)
 {
 	if (e->kind == DESK_EV_CLOSE) { remote_win = NULL; return; }
-	if (e->kind != DESK_EV_MOUSE_UP || remote_injecting || !remote_available || !session_admin() ||
-	    e->x < 15 || e->x > 310 || e->y < 38 || e->y >= 122) return;
-	int bit = 1 << ((e->y-38)/28);
+	/* Synthetic input must never authorize its own remote session. */
+	if (remote_injecting && e->kind != DESK_EV_DEACTIVATE) return;
+	int hit = ui_event(&remote_ui, remote_checks, 3, rect_make(0,0,RW,RH), e);
+	if (hit <= 0) {
+		if (hit) remote_draw();
+		return;
+	}
+	if (!remote_available || !session_admin()) return;
+	int bit = 1 << (hit-1);
 	if (bit != 1 && !(remote_mode & (bit>>1))) return;
 	int mode = remote_mode & bit ? bit-1 : remote_mode|bit;
 	remote_apply(mode);

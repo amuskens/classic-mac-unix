@@ -663,8 +663,9 @@ System 7 disk snapshot. The host may intercept Command-Space before QEMU.
 Go > Quick Search is available in that case.
 
 Use the top-left menu > Control Panels > Desktop Patterns for twelve
-patterns, eight color combinations and a live preview. Next Picture cycles
-through uncompressed 24-bit BMPs in `~/Pictures` up to 4096 by 4096 pixels.
+patterns, eight color combinations and a live preview. The picture menu
+lists up to 128 choices when you open the panel. Next Picture cycles
+through all uncompressed 24-bit BMPs in `~/Pictures` up to 4096 by 4096 pixels.
 The desktop scales a picture to fill the screen. Save stores the choice in
 `~/.desktop-patterns`. Cancel restores the previous background.
 
@@ -919,6 +920,31 @@ for Network, Displays, MacBox, Desktop Patterns, Sound, Users, Accessibility,
 Snapshots and [Remote Access](remote-access.md). Each has its own icon. Network groups
 settings by device. Each Ethernet card has a separate tab. See
 [Networking](networking.md#network-control-panel) for details.
+
+Use Tab and Shift-Tab to move between controls. A dotted outline marks
+the current control. Disabled controls are skipped. Space toggles a
+checkbox or presses a button. Arrow keys change a radio selection.
+Return presses a focused button or the default button when editing a field.
+
+- **MacBox Settings and Desktop Patterns** have dropdown menus. Click
+  and drag to a choice or click once to leave the menu open. With the
+  keyboard, press Space to open, arrows to browse, Return to choose
+  and Escape to dismiss. Long menus have paging arrows.
+- **Snapshots and Network** have scrollable lists. Drag the thumb,
+  click the track or arrows, or use the wheel. The keyboard supports
+  arrows, Home, End, Page Up and Page Down. In Network, use Ctrl-Page Up
+  or Ctrl-Page Down to change adapter. Press Return on a Wi-Fi result
+  to focus the password field or Join.
+- **Long desktop menus** show arrows at the top and bottom. Click an
+  arrow, hold it to turn several pages, or press Page Up or Page Down.
+  Escape dismisses the menu.
+
+The shared controls live in `desktop/src/controls.h`. A panel keeps
+one `UiState` and supplies the same control IDs and rectangles to
+`ui_draw` and `ui_event`. The panel owns its settings, scroll offsets
+and text editing. Run `make -C desktop test` for host coverage and
+`python3 tools/desktop/controls-test.py` for a 48 MB QEMU test after
+building the desktop and initramfs.
 
 Classic panels remain in the mounted System Folder > Control Panels.
 Opening MacTCP from Linux Finder routes to Network. To configure

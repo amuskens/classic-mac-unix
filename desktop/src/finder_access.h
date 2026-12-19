@@ -1,7 +1,17 @@
 /* Included by finder.c. Preferences are owned by the current Linux user. */
+#include "controls.h"
 static View accessibility;
+static UiState access_ui;
 static char size_path[FIND_PATH];
 static int save_error;
+
+static void size_controls(UiControl *c)
+{
+	static const char *labels[] = {"100%", "150%", "200%"};
+	for (int k = 0; k < 3; k++)
+		c[k] = (UiControl){k+2, UI_RADIO, rect_make(16+k*122,34,112,28),
+		                   labels[k], text_size == k+2, UI_BOLD, 1};
+}
 
 static void load_text_size(void)
 {
@@ -19,11 +29,9 @@ static void draw_accessibility(void)
 	Surface *s = &accessibility.win->s;
 	gfx_fill(s, s->clip, C_WHITE);
 	gfx_text(s, 16, 23, "Finder text size", C_BLACK, 1);
-	for (int k = 0; k < 3; k++) {
-		int x = 16 + k * 122, on = text_size == k + 2;
-		const char *label = k == 0 ? "100%" : k == 1 ? "150%" : "200%";
-		gfx_button(s, rect_make(x, 34, 112, 28), label, on ? BUTTON_DOWN : 0);
-	}
+	UiControl c[3];
+	size_controls(c);
+	ui_draw(s, &access_ui, c, 3);
 	box(s, 16, 73, 356, 47, C_WHITE);
 	const char *sample = "Everything";
 	finder_label(s, (s->w - finder_width(sample))/2, 100 + extra()/4, sample, C_BLACK);
@@ -43,6 +51,7 @@ static void set_text_size(int size)
 	for (int k = 0; k < WINDOWS; k++)
 		if (views[k].win) old_columns[k] = columns(&views[k]);
 	text_size = size;
+	if (accessibility.win) access_ui.focus = size;
 	char temp[FIND_PATH];
 	save_error = 1;
 	if (!find_join(temp, home, ".finder-text-size.XXXXXX")) {
@@ -87,24 +96,25 @@ static int accessibility_event(struct desk_event e)
 	if (e.kind == DESK_EV_MENU && e.code == F_ACCESS) {
 		if (accessibility.win) request(&accessibility, DESK_SELECT);
 		else {
+			access_ui = (UiState){.focus=text_size};
 			accessibility.win = desk_window(&conn, 388, 228, (conn.screen_w-388)/2,
-			                                (conn.screen_h-228)/2 + 12, "Accessibility", 0);
+			                                conn.screen_h < 365 ? 40 : (conn.screen_h-228)/2 + 12,
+			                                "Accessibility", 0);
 			draw_accessibility();
 		}
 		return 1;
 	}
 	if (!accessibility.win || e.h.win != accessibility.win->id) return 0;
-	if (e.kind == DESK_EV_CLOSE ||
-	    (e.kind == DESK_EV_KEY && e.value && (e.code == KEY_ESC || e.code == KEY_ENTER ||
+	if (e.kind == DESK_EV_ACTIVATE) access_ui.focus = text_size;
+	UiControl c[3];
+	size_controls(c);
+	int hit = ui_event(&access_ui, c, 3, rect_make(0,0,388,228), &e);
+	if (hit > 0 && (text_size != hit || save_error)) set_text_size(hit);
+	else if (e.kind == DESK_EV_CLOSE ||
+	    (!hit && e.kind == DESK_EV_KEY && e.value && (e.code == KEY_ESC || e.code == KEY_ENTER ||
 	     (e.code == KEY_W && (e.mods & DESK_MOD_META)))))
 		close_view(&accessibility);
-	else if (e.kind == DESK_EV_MOUSE_DOWN && e.y >= 34 && e.y < 62 && e.x >= 16 &&
-	         e.x < 372 && (e.x - 16) % 122 < 112)
-		set_text_size(2 + (e.x - 16) / 122);
-	else if (e.kind == DESK_EV_KEY) {
-		if (e.value && e.code == KEY_LEFT) set_text_size(text_size - 1);
-		else if (e.value && e.code == KEY_RIGHT) set_text_size(text_size + 1);
-		else size_key(e);
-	}
+	else if (hit || e.kind == DESK_EV_ACTIVATE) draw_accessibility();
+	else if (e.kind == DESK_EV_KEY) size_key(e);
 	return 1;
 }

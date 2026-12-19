@@ -28,6 +28,10 @@ try:
     d.click(315, 185)
     assert size() == '3'
     d.screen("medium")
+    d.key("left")
+    assert size() == '2'
+    d.key("right")
+    assert size() == '3'
     d.click(450, 185)
     assert size() == '4'
     width, _, pixels = d.screen("large")

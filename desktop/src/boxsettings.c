@@ -2,6 +2,7 @@
  * numeric values before choosing a snapshot or opening an overlay. */
 #define _GNU_SOURCE
 #include "boxsettings.h"
+#include "controls.h"
 #include "deskc.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -248,16 +249,36 @@ static Partition partition;
 static int personal, editable, can_share, typing, base, minimum;
 static char file[48], label[DESK_TITLE_LEN], digits[4];
 static const char *error;
-static void button(Surface *s, int x, int w, const char *name)
+enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, RESET, CANCEL, SAVE };
+static UiState ui;
+static Options defaults;
+static const Rect memory_field = {240, 63, 289, 85};
+static int controls(UiControl *c)
 {
-	gfx_button(s, rect_make(x, 223, w, 24), name, 0);
-}
-static void radio(Surface *s, int x, int y, int on, const char *name, int ink)
-{
-	gfx_circle(s, x, y, 6, ink);
-	if (on)
-		gfx_disc(s, x, y, 3, ink);
-	gfx_text(s, x + 12, y + 4, name, ink, 0);
+	static const char *const labels[][4] = {
+		{"Automatic", "256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"},
+		{"Inherit", "256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"}
+	};
+	int n = 0, dim = editable ? 0 : UI_DISABLED;
+	if (personal) {
+		c[n++] = (UiControl){PRIVATE, UI_RADIO, rect_make(16,30,149,20), "Private MacBox",
+		                     !edit.shared, .group=1};
+		c[n++] = (UiControl){SHARED, UI_RADIO, rect_make(182,30,150,20), "Use main Mac",
+		                     edit.shared, can_share ? 0 : UI_DISABLED, .group=1};
+	}
+	int off = edit.shared ? UI_DISABLED : dim;
+	c[n++] = (UiControl){AUTOMATIC, UI_RADIO, rect_make(102,64,108,20),
+	                     personal ? "Inherit" : "Automatic", !edit.ram && !typing, off, .group=2};
+	c[n++] = (UiControl){CUSTOM, UI_RADIO, rect_make(218,64,20,20), "", edit.ram || typing, off, .group=2};
+	c[n++] = (UiControl){MEMORY, UI_FIELD, memory_field, .flags=off};
+	c[n++] = (UiControl){DEPTH, UI_POPUP, rect_make(102,94,224,24),
+	                     .value=edit.depth == 32 ? 3 : edit.depth == 16 ? 2 : !!edit.depth,
+	                     .flags=off, .items=labels[personal], .count=4};
+	c[n++] = (UiControl){RESET, UI_BUTTON, rect_make(16,223,114,24),
+	                     personal ? "Use Defaults" : "Reset", .flags=dim};
+	c[n++] = (UiControl){CANCEL, UI_BUTTON, rect_make(198,223,78,24), "Cancel"};
+	c[n++] = (UiControl){SAVE, UI_BUTTON, rect_make(292,223,84,24), "Save", .flags=dim | UI_DEFAULT};
+	return n;
 }
 static void draw(void)
 {
@@ -268,38 +289,29 @@ static void draw(void)
 	gfx_set_clip(&s, rect_make(16, 0, W - 32, 26));
 	gfx_text(&s, 16, 19, personal ? label : "Defaults for new application MacBoxes", C_BLACK, 1);
 	gfx_set_clip(&s, rect_make(0, 0, W, H));
-	if (personal) {
-		radio(&s, 24, 40, !edit.shared, "Private MacBox", C_BLACK);
-		radio(&s, 190, 40, edit.shared, "Use main Mac", can_share ? C_BLACK : C_GRAY4);
-	} else {
+	if (!personal) {
 		snprintf(line, sizeof line, "Linux sees %d MB of physical memory.", host_mb());
 		gfx_text(&s, 16, 43, line, C_GRAY5, 0);
 	}
 	gfx_hline(&s, 16, W - 16, 56, C_GRAY3);
-	int ink = edit.shared ? C_GRAY4 : C_BLACK;
+	int ink = edit.shared || !editable ? C_GRAY4 : C_BLACK;
 	gfx_text(&s, 16, 78, "Memory", ink, 1);
-	radio(&s, 110, 74, !edit.ram && !typing, personal ? "Inherit" : "Automatic", ink);
-	radio(&s, 226, 74, edit.ram || typing, "", ink);
-	Rect r = rect_make(240, 63, 49, 22);
-	gfx_frame(&s, r, typing ? C_BLUE : ink);
-	if (typing)
-		gfx_frame(&s, rect_inset(r, 1), C_BLUE);
+	UiControl c[9];
+	int n = controls(c);
+	Rect r = memory_field;
+	int active = ui.focus == MEMORY;
+	gfx_frame(&s, r, active ? C_BLUE : ink);
+	if (active) gfx_frame(&s, rect_inset(r, 1), C_BLUE);
 	if (!typing)
 		snprintf(digits, sizeof digits, "%d", edit.ram);
 	if (edit.ram || typing)
 		gfx_text(&s, 248, 78, digits, ink, 1);
+	if (active)
+		gfx_vline(&s, 248 + (edit.ram || typing ? gfx_text_width(digits,1) : 0), 67, 81, C_BLACK);
 	gfx_text(&s, 296, 78, "MB", ink, 0);
 	gfx_text(&s, 16, 110, "Color depth", ink, 1);
-	radio(&s, 110, 106, !edit.depth, personal ? "Inherit" : "Auto", ink);
-	for (int i = 0; i < 3; i++)
-		radio(&s, 196 + i * 66, 106, edit.depth == (8 << i),
-		      i == 0   ? "8 bit"
-		      : i == 1 ? "16 bit"
-			       : "32 bit",
-		      ink);
 	gfx_hline(&s, 16, W - 16, 128, C_GRAY3);
-	Options d = personal ? load("defaults", 0) : (Options){0};
-	Options eff = resolve(edit, d, base, minimum, partition);
+	Options eff = resolve(edit, defaults, base, minimum, partition);
 	if (!personal && !edit.depth)
 		eff.depth = auto_depth;
 	if (edit.shared) {
@@ -329,11 +341,7 @@ static void draw(void)
 			   : eff.ram > host_mb() / 2 ? "Warning: this uses over half of Linux memory."
 						     : "Running Macs keep their current settings.";
 	gfx_text(&s, 16, 201, note, error ? C_RED : C_GRAY5, 0);
-	button(&s, 16, 114, personal ? "Use Defaults" : "Reset");
-	button(&s, 198, 78, "Cancel");
-	if (editable) {
-		gfx_button(&s, rect_make(292, 223, 84, 24), "Save", BUTTON_DEFAULT);
-	}
+	ui_draw(&s, &ui, c, n);
 	wm_damage(panel, rect_make(0, 0, W, H));
 }
 void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
@@ -347,7 +355,7 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	uint8_t *buf = calloc(W, H);
 	if (!buf)
 		return;
-	panel = wm_create(W, H, (wm_screen->w - W) / 2, 66, req ? "MacBox Settings" : "MacBox", 0, buf, W,
+	panel = wm_create(W, H, (wm_screen->w - W) / 2, wm_screen->h < 380 ? 40 : 66, req ? "MacBox Settings" : "MacBox", 0, buf, W,
 			  NULL, WK_BOX);
 	if (!panel) {
 		free(buf);
@@ -355,6 +363,8 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	}
 	partition = req ? (Partition){req->preferred_mb, req->minimum_mb} : (Partition){0};
 	personal = req != NULL;
+	ui = (UiState){0};
+	defaults = personal ? load("defaults", 0) : (Options){0};
 	editable = personal || admin;
 	typing = 0;
 	error = NULL;
@@ -386,76 +396,57 @@ void box_event(Win *w, struct desk_event *e)
 {
 	if (!panel || panel != w)
 		return;
+	if (e->kind == DESK_EV_ACTIVATE && personal) {
+		defaults = load("defaults", 0);
+		draw();
+		return;
+	}
 	if (e->kind == DESK_EV_CLOSE) {
 		panel = NULL;
 		return;
 	}
-	int apply = 0;
-	if (e->kind == DESK_EV_KEY && e->value) {
-		if (e->ch == 27) {
-			dismiss();
-			return;
-		}
-		if (!editable)
-			return;
-		if (e->ch == '\n')
-			apply = 1;
-		else if (typing) {
-			int n = strlen(digits);
-			if (e->ch == 8 && n)
-				digits[n - 1] = 0;
-			else if (e->ch >= '0' && e->ch <= '9' && n < 3) {
-				digits[n] = e->ch;
-				digits[n + 1] = 0;
-			} else
-				return;
-			edit.ram = atoi(digits);
-			error = NULL;
-		}
-	} else if (e->kind == DESK_EV_MOUSE_UP) {
-		int x = e->x, y = e->y;
-		if (y >= 223 && y < 247 && x >= 198 && x < 276) {
-			dismiss();
-			return;
-		}
-		if (!editable)
-			return;
-		error = NULL;
-		if (y >= 223 && y < 247) {
-			if (x >= 292 && x < 376)
-				apply = 1;
-			if (x >= 16 && x < 130) {
-				edit = (Options){0};
-				typing = 0;
-			}
-		} else if (personal && y >= 28 && y < 53) {
-			if (x >= 14 && x < 160)
-				edit.shared = 0;
-			if (x >= 178 && x < 330 && can_share) {
-				edit.shared = 1;
-				typing = 0;
-				if (!valid_ram(edit.ram))
-					edit.ram = 0;
-			}
-		} else if (!edit.shared && y >= 62 && y < 87) {
-			if (x >= 100 && x < 212) {
-				edit.ram = 0;
-				typing = 0;
-			}
-			if (x >= 215 && x < 315) {
-				typing = 1;
-				digits[0] = 0;
-				edit.ram = 0;
-			}
-		} else if (!edit.shared && y >= 94 && y < 119) {
-			if (x >= 100 && x < 180)
-				edit.depth = 0;
-			if (x >= 185 && x < 383)
-				edit.depth = 8 << ((x - 185) / 66);
-		}
-	} else
+	UiControl c[9];
+	int n = controls(c);
+	int hit = ui_event(&ui, c, n, rect_make(0,0,W,H), e);
+	if (hit == CANCEL || (!hit && e->kind == DESK_EV_KEY && e->value == 1 && e->ch == 27)) {
+		dismiss();
 		return;
-	if (apply) {
+	}
+	if (!hit) {
+		if (!editable || edit.shared || ui.focus != MEMORY || e->kind != DESK_EV_KEY || !e->value ||
+		    (e->mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META))) return;
+		int len = edit.ram || typing ? strlen(digits) : 0;
+		if (e->ch == 8 && len)
+			digits[len-1] = 0;
+		else if (e->ch >= '0' && e->ch <= '9' && len < 3) {
+			digits[len] = e->ch;
+			digits[len+1] = 0;
+		} else return;
+		typing = 1;
+		edit.ram = atoi(digits);
+		error = NULL;
+	}
+	if (hit > 0) error = NULL;
+	switch (hit) {
+	case PRIVATE: edit.shared = 0; break;
+	case SHARED:
+		edit.shared = 1;
+		typing = 0;
+		if (!valid_ram(edit.ram) || edit.ram < minimum) edit.ram = 0;
+		break;
+	case AUTOMATIC:
+		edit.ram = typing = 0;
+		break;
+	case CUSTOM:
+		ui.focus = MEMORY;
+		if (!edit.ram) { typing = 1; digits[0] = 0; }
+		break;
+	case DEPTH: edit.depth = ui.value ? 8 << (ui.value-1) : 0; break;
+	case RESET:
+		edit = (Options){0};
+		typing = 0;
+		break;
+	case SAVE:
 		if (typing && (edit.ram < minimum || !valid_ram(edit.ram)))
 			error = minimum == 2 ? "Choose 2 to 128 MB or the default."
 					     : "Choose 4 to 128 MB or the default.";

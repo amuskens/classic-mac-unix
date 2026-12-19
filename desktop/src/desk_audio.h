@@ -2,6 +2,7 @@
  * The optional QEMU forward is local to the emulated NIC. One byte
  * identifies each fixed-size unsigned mono block on the host stream. */
 #include <fcntl.h>
+#include "controls.h"
 
 static int quadra_pcm = -1;
 enum { SOUND_W = 392, SOUND_H = 226, PACKET = 1 + DESK_FRAMES };
@@ -112,6 +113,18 @@ static void sound_meter(Surface *s, int y, int peak)
 	}
 }
 
+static UiState sound_ui;
+static void sound_controls(UiControl *controls)
+{
+	controls[0] = (UiControl){.id=1, .kind=UI_CHECK, .r=rect_make(15,60,70,22),
+		.label="Mute", .value=sound.mute};
+	controls[1] = (UiControl){.id=2, .kind=UI_BUTTON, .r=rect_make(267,60,109,23), .label="Test Sound"};
+	const char *labels[] = {"Off", "Microphone", "Test tone"};
+	for (int i = 0; i < 3; i++)
+		controls[i+2] = (UiControl){.id=i+3, .kind=UI_RADIO, .group=1,
+			.r=rect_make(14+118*i,117,114,20), .label=labels[i], .value=i == sound.input,
+			.flags=i == INPUT_MIC && !sound.ready ? UI_DISABLED : 0};
+}
 static void sound_draw(void)
 {
 	Win *w = sound.panel;
@@ -133,22 +146,11 @@ static void sound_draw(void)
 		gfx_vline(s, x, y - 4, y + 5, C_BLACK);
 		sound_meter(s, y - 5, j ? sound.input_peak : sound.output_peak);
 	}
-	gfx_frame(s, rect_make(16, 65, 12, 12), C_BLACK);
-	if (sound.mute) {
-		gfx_line(s, 16, 65, 27, 76, C_BLACK);
-		gfx_line(s, 16, 76, 27, 65, C_BLACK);
-	}
-	gfx_text(s, 36, 76, "Mute", C_BLACK, 0);
-	gfx_button(s, rect_make(267, 60, 109, 23), "Test Sound", 0);
+	UiControl controls[5];
+	sound_controls(controls);
+	ui_draw(s, &sound_ui, controls, 5);
 	gfx_hline(s, 14, SOUND_W - 14, 92, C_BLACK);
 	gfx_text(s, 15, 111, "Sound input", C_BLACK, 1);
-	const char *labels[] = {"Off", "Microphone", "Test tone"};
-	for (int i = 0; i < 3; i++) {
-		int x = 22 + 118 * i;
-		gfx_circle(s, x, 127, 6, C_BLACK);
-		if (i == sound.input) gfx_fill(s, rect_make(x - 2, 125, 5, 5), C_BLACK);
-		gfx_text(s, x + 12, 131, labels[i], i == INPUT_MIC && !sound.ready ? C_GRAY4 : C_BLACK, 0);
-	}
 	gfx_hline(s, 14, SOUND_W - 14, 173, C_BLACK);
 	const char *status = sound.input == INPUT_OFF ? "Microphone off. Recordings will be silent." :
 		sound.input == INPUT_TONE ? "Test tone selected. No microphone is used." :
@@ -175,26 +177,31 @@ static void sound_event(struct desk_event *e)
 {
 	if (e->kind == DESK_EV_CLOSE) {
 		sound.panel = NULL;
+		sound_ui = (UiState){0};
 		sound.drag = 0;
 		return;
 	}
 	int x = e->x, y = e->y;
-	if (e->kind == DESK_EV_MOUSE_DOWN) {
-		if (x >= 94 && x <= 251 && abs(y - 45) <= 10) sound.drag = 1;
-		else if (x >= 94 && x <= 251 && abs(y - 152) <= 10) sound.drag = 2;
-		else if (x >= 14 && x < 82 && y >= 61 && y < 82) sound.mute ^= 1;
-		else if (x >= 267 && x < 376 && y >= 60 && y < 83) {
+	if (e->kind == DESK_EV_DEACTIVATE) sound.drag = 0;
+	if (!sound.drag) {
+		UiControl controls[5];
+		sound_controls(controls);
+		int hit = ui_event(&sound_ui, controls, 5, rect_make(0,0,SOUND_W,SOUND_H), e);
+		if (hit == 1) sound.mute = sound_ui.value;
+		else if (hit == 2) {
 			sound.test = 24;
 			/* Prime the local queue with two extra blocks before sleeping. */
 			sound.next = now_ms() - (quadra_pcm >= 0 ? 34 : 0);
-		}
-		else if (x >= 14 && x < 368 && y >= 117 && y < 139) {
-			int input = (x - 14) / 118;
-			if (input != INPUT_MIC || sound.ready) {
-				sound.input = input;
-				sound.owner = 0;
-				sound.permission = 0;
-			}
+		} else if (hit >= 3 && sound.input != hit-3) {
+			sound.input = hit-3;
+			sound.owner = 0;
+			sound.permission = 0;
+		} else if (!hit) {
+			if (e->kind != DESK_EV_MOUSE_DOWN || e->code || x < 94 || x > 251) return;
+			if (abs(y - 45) <= 10) sound.drag = 1;
+			else if (abs(y - 152) <= 10) sound.drag = 2;
+			else return;
+			sound_ui.focus = 0;
 		}
 	} else if (e->kind != DESK_EV_MOUSE_UP && e->kind != DESK_EV_MOUSE_MOVE) return;
 	if (sound.drag) {
