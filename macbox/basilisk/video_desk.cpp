@@ -173,7 +173,7 @@ extern const char *appmac_name(void);
 extern bool appmac_in_front(void);
 static bool integrated;
 static uint8 target[256];
-static bool installer;
+static bool installer, installed;
 static bool target_front()
 {
 	if (!target[0]) return appmac_in_front();
@@ -264,8 +264,13 @@ static void publish_shape()
 		// During installation the Process Manager briefly schedules Finder
 		// between dialog events. Do not withdraw a still-visible window
 		// on each switch. Hide the desktop on sustained return to Finder.
-		if (ticks - finder_since < (installer ? 120u : 600u)) {
-			if (!installer || ticks - finder_since < 24) return;
+		// Installed launchers own a private disk. Withdraw the old shape
+		// promptly, then let System 7 finish a clean shutdown offscreen.
+		const uint32 elapsed = ticks - finder_since;
+		const uint32 hide_after = installed ? 8 : installer ? 24 : 600;
+		const uint32 close_after = installed ? 90 : installer ? 120 : 600;
+		if (elapsed < hide_after) return;
+		if (elapsed < close_after) {
 			hiding_finder = true;
 		} else {
 			m.closing = 1;
@@ -274,7 +279,7 @@ static void publish_shape()
 	} else if (!target[0] && !w && !ReadMacInt32(0xa1c)) {
 		m.closing = 1;
 	} else {
-		if (!installer || target_front()) finder_since = 0;
+		if ((!installer && !installed) || target_front()) finder_since = 0;
 		// MBSaveLoc: stack offset in bytes, then 28-byte menu saves.
 		uint32 p = handle_data(ReadMacInt32(0xb5c), 2);
 		int used = p ? ReadMacInt16(p) : 0;
@@ -291,7 +296,7 @@ static void publish_shape()
 	}
 	// Installers sometimes hand off to a separate setup utility. Its
 	// visible window also interrupts the return-to-Finder timer.
-	if (installer && m.count && !stalled) finder_since = 0;
+	if ((installer || installed) && m.count && !stalled) finder_since = 0;
 	if (preview) {
 		// Exclude boot desktops, the menu bar, and tool palettes.
 		m.closing = 0;
@@ -507,6 +512,7 @@ bool DeskVideoInit(bool classic)
 		parse_size(PrefsFindString("screen"), &w, &h);
 	const char *framed = getenv("MACBOX_DESKTOP_FRAMED");
 	installer = getenv("MACBOX_INSTALLER") != NULL;
+	installed = getenv("MACBOX_INSTALLED") != NULL;
 	const char *name = getenv("MACBOX_DESKTOP_TARGET");
 	if (name && *name && strlen(name) <= 255)
 		target[0] = rtb_utf8_to_mac((const uint8 *)name, strlen(name), target+1);

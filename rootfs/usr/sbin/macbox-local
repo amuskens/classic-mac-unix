@@ -73,6 +73,7 @@ case "$mode" in
         echo "$settings" >"$warm/ready"
         exit 0;;
     app) export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE";;
+    installed) export MACBOX_INSTALLED=1 MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE";;
     install)
         export MACBOX_INSTALLER=1 MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE"
         if [ ! -e "$dir/disk/system.delta" ] && [ -f "$warm/ready" ] &&

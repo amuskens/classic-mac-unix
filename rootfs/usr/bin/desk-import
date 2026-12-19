@@ -39,7 +39,7 @@ run() {
         [ -f "$file" ] && [ ! -L "$file" ] || exit 1
         { read -r key; IFS= read -r path; } < "$file"
         [ -n "$path" ] || exit 1
-        desk-local "$key" "${path##*:}" "$path" app
+        desk-local "$key" "${path##*:}" "$path" installed
         ;;
     cd) desk-local 00000000000000cd "CD-ROM" "" cd;;
     app|media)
