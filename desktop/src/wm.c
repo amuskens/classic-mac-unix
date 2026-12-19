@@ -1148,7 +1148,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		Win *previous = starting();
 		wm_wins[wm_nwins++] = win;
 		animation = 0;
-		hover = -1;
+		dock_refresh_hover();
 		if (previous && previous->nrects) paint(previous->rects[0]);
 		paint(dock_area());
 		update_cursor_visibility();
@@ -1535,7 +1535,7 @@ static void appmenu_update(void)
 {
 	Win *f = wm_front();
 	if ((overview || desktop_window()) && wm_screen) {
-		hover = -1;
+		dock_refresh_hover();
 		paint(overview ? screen_rect() : dock_area());
 	}
 	int next = f && (f->flags & DESK_WF_FINDER);

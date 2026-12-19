@@ -126,6 +126,24 @@ static void check_consistent(const char *what)
 
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
 
+static void check_dock_name(int center, int gap, const char *name)
+{
+	int width = gfx_text_width(name, 1) + 12;
+	uint8_t pixels[18 * width];
+	Surface expected;
+	surface_init(&expected, pixels, width, 18, width);
+	memset(pixels, C_WHITE, sizeof pixels);
+	gfx_frame(&expected, rect_make(0, 0, width, 18), C_BLACK);
+	gfx_text(&expected, 6, 13, name, C_BLACK, 1);
+	for (int y = 0; y < 18; y++) {
+		uint8_t *actual = scr.pix + (scr.h - 47 - gap - 18 + y)*scr.stride + center - width/2;
+		if (memcmp(actual, pixels + y*width, width)) {
+			CHECK(0, "Dock label for %s differs on row %d", name, y);
+			break;
+		}
+	}
+}
+
 static void test_buttons(void)
 {
 	uint8_t full[100*40], partial[100*40];
@@ -779,6 +797,19 @@ int main(int argc, char **argv)
 		check_consistent("bounce");
 	}
 	CHECK(!memcmp(rest, pix + W*(H-80), W*80), "launch icon returns to baseline");
+	int right = W/2;
+	while (right < W && pix[(H-47)*W+right] == C_BLACK) right++;
+	int launch_center = right - 5 - 42 - 8 - 21;
+	move_to(launch_center, H-20, &t);
+	for (int k = 0; k < 5; k++) {
+		wm_tick(t += 100);
+		check_dock_name(launch_center, 13, "Empty");
+		check_consistent("label over bouncing icon");
+	}
+	move_to(right-26, H-20, &t);
+	check_dock_name(right-26, 3, "Trash");
+	move_to(20, 40, &t);
+	check_consistent("leave Dock while launching");
 	free(rest);
 	shape = (struct desk_shape){.count = 2, .rects = {{20, 30, 100, 200}, {140, 30, 200, 200}}};
 	wm_shape(app, &shape);
@@ -858,7 +889,12 @@ int main(int argc, char **argv)
 	      row[31] == C_GRAY2, "large Dock icon detail and mask");
 	move_to(px+16, H-20, &t);
 	CHECK(row[1] != C_WHITE && row[1] != C_BLACK, "smooth Dock enlargement");
+	check_dock_name(px+16, 3, pin.name);
 	check_consistent("hover enlarged Dock icon");
+	wm_pin(&(struct desk_dock_item){0});
+	strcpy(pin.name, "Updated");
+	wm_pin(&pin);
+	check_dock_name(px+16, 3, pin.name);
 	move_to(20, 40, &t);
 	CHECK(row[1] == C_WHITE, "hover restores original Dock pixels");
 	wm_pin(&(struct desk_dock_item){0});

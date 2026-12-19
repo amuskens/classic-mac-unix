@@ -19,15 +19,23 @@ static int show_dock(void)
 	return desktop_window() && !overview && (!autohide || reveal || starting());
 }
 static Rect dock_area(void) { return rect_make(0, wm_screen->h - 80, wm_screen->w, 80); }
+static int dock_hit(int x, int y);
+
+/* A refresh can move a different tile under a stationary pointer. */
+static void dock_refresh_hover(void)
+{
+	hover = tracking == TR_NONE ? dock_hit(wm_ptr_x, wm_ptr_y) : -1;
+}
+
 static unsigned pin_generation;
 void wm_pin(const struct desk_dock_item *item)
 {
 	pin_generation++;
-	hover = -1;
 	if (!item->name[0])
 		npins = 0;
 	else if (npins < PINS)
 		pinned[npins++] = *item;
+	dock_refresh_hover();
 	paint(dock_area());
 }
 typedef struct {
@@ -110,11 +118,20 @@ static void dock_layout(Dock *d)
 		int top = d->box.y1 - 7 - size - d->rise;
 		if (top < d->box.y0)
 			d->lift = rect_make(tile_center(d, d->launch) - size / 2, top, size, d->box.y0 - top);
-	} else if (hover >= 0 && hover < n) {
+	}
+	if (hover >= 0 && hover < n) {
 		int tw = gfx_text_width(list[hover].name, 1) + 12;
 		int x = tile_center(d, hover) - tw / 2;
 		if (x + tw > wm_screen->w) x = wm_screen->w - tw;
-		d->tip = rect_make(x < 0 ? 0 : x, d->box.y0 - 18, tw, 18);
+		if (x < 0) x = 0;
+		/* Keep the label steady above the highest point of either hop.
+		 * A resting 32px tile has 8px of headroom inside the Dock. */
+		int gap = 3;
+		if (pending) {
+			int center = tile_center(d, d->launch);
+			if (x < center + 16 && x + tw > center - 16) gap += 18 - 8;
+		}
+		d->tip = rect_make(x, d->box.y0 - gap - 18, tw, 18);
 	}
 }
 
