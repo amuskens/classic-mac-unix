@@ -1086,3 +1086,18 @@ then open that shortcut. Keep the installed folder together.
 To check input, click Stack Kit on the Home stack, press Command-O, click
 Desktop and click Cancel. The file list should change to the volumes and
 then the dialog should close. This worked in the 800×600 direct-color demo.
+
+
+### Classic HFS on external SCSI volumes
+
+The hardware desktop mounts classic HFS partitions through read-only loop
+devices when available. Local administrators can read the raw mounted loop
+device, including unused sectors in that partition. Finder indexes each
+catalog on first access, with separate file IDs and extents per volume.
+List sizes include both forks. Get Info shows the data and resource sizes
+separately. Copying an item exports its Finder info and resource fork to
+hidden `.finf` and `.rsrc` sidecars. Keep the sidecars with the data file.
+The classic catalog reader handles up to eight volumes, each with up to
+32,768 files and 32-bit signed byte offsets. HFS+ and ISO volumes use
+the normal Linux mount view. If no loop device is available, a classic
+disk can still mount with only data forks visible.

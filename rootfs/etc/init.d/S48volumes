@@ -50,6 +50,13 @@ volume() {
             parent=$parent/${dev##*/}
             mkdir "$parent" || return
             loop=$(losetup -f) && losetup -r "$loop" "$dev" || return;;
+        /dev/sd*:hfs)
+            # Finder needs a read-only view of this partition for its
+            # resource fork catalog. Never grant access to the parent disk.
+            if ! loop=$(losetup -f) || ! losetup -r "$loop" "$dev"; then
+                loop=
+                echo "Volumes: $dev no loop available for resource forks"
+            fi;;
     esac
     dir=$parent/$label
     if [ -e "$dir" ]; then dir="$dir (${dev##*/})"; fi
@@ -58,6 +65,11 @@ volume() {
         return
     fi
     if mount -t "$type" -o "$opts" "${loop:-$dev}" "$dir"; then
+        if [ "$type" = hfs ] && [ -n "$loop" ]; then
+            # Read access only for local administrators. The loop itself
+            # is locked read-only, independent of mount options.
+            chgrp admin "$loop" && chmod 0440 "$loop"
+        fi
         echo "Volumes: $dev mounted read-only at $dir"
     else
         [ -z "$loop" ] || losetup -d "$loop"

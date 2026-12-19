@@ -16,10 +16,12 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/fs.h>
+#include <mntent.h>
 #include <sys/ioctl.h>
 #endif
 
 static int disk = -1;
+static uint64_t volume_offset;
 /* Only the short-lived install-icons process uses a private overlay.
  * Its base disk is supplied read-only on stdin after dropping privileges. */
 static int delta = -1;
@@ -47,6 +49,7 @@ static int bad(void)
 }
 static int read_at(uint64_t at, void *buf, size_t len)
 {
+	at += volume_offset;
 	if (at + len > INT32_MAX)
 		return bad();
 	if (delta < 0)
@@ -220,35 +223,116 @@ static int volume_header(Byte *mdb)
 	return tree(mdb + 130, 3);
 }
 
+/* CNIDs are local to a volume. Finder is single threaded and uses the
+ * selected index synchronously. Keep the index for each opened SCSI
+ * volume, never scan unopened volumes during desktop startup. */
+typedef struct {
+	dev_t dev;
+	int fd;
+	uint64_t offset;
+	unsigned block_size, start, length, nfiles, nextra;
+	MacFork *catalog;
+	Extra *overflow;
+} Volume;
+static Volume volumes[8];
+static unsigned nvolumes;
+
+int mac_volume(dev_t dev)
+{
+	if (disk >= 0 && dev == device) return 1;
+	for (unsigned i = 0; i < nvolumes; i++) {
+		Volume *v = volumes + i;
+		if (v->dev != dev) continue;
+		device = dev;
+		disk = v->fd;
+		volume_offset = v->offset;
+		block = v->block_size;
+		first = v->start;
+		blocks = v->length;
+		count = cap = v->nfiles;
+		extras = v->nextra;
+		files = v->catalog;
+		extra = v->overflow;
+		return 1;
+	}
+	return 0;
+}
+
+/* Linux can mount the first Apple_HFS partition of a mapped CD directly. */
+static int locate_volume(Byte *b)
+{
+	if (!read_at(1024, b, 512) && be16(b) == 0x4244) return 0;
+	if (read_at(0, b, 512) || be16(b) != 0x4552) return bad();
+	unsigned stride = be16(b+2);
+	if (stride != 512 && stride != 2048) return bad();
+	for (unsigned i = 1; i <= 256; i++) {
+		if (read_at(i*stride, b, 512) || be16(b) != 0x504d || i > be32(b+4)) break;
+		if (!memcmp(b+48, "Apple_HFS", 10)) {
+			volume_offset = (uint64_t)be32(b+8) * stride;
+			return 0;
+		}
+	}
+	return bad();
+}
 int mac_index(const char *dev, dev_t mounted)
 {
-	if (disk != -1)
-		return bad();
-	disk = open(dev, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-	if (disk < 0)
-		return -1;
+	if (mac_volume(mounted)) return 0;
+	if (nvolumes >= sizeof volumes / sizeof volumes[0]) return bad();
+	int fd = open(dev, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) return -1;
 #ifdef __linux__
 	struct stat st;
 	int ro = 0;
-	if (fstat(disk, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != mounted || ioctl(disk, BLKROGET, &ro) ||
-	    !ro)
-		goto fail;
+	if (fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != mounted || ioctl(fd, BLKROGET, &ro) ||
+	    !ro) {
+		close(fd);
+		return bad();
+	}
 #endif
-	Byte b[512];
-	if (volume_header(b) || tree(b + 146, 4)) goto fail;
-	device = mounted;
-	return 0;
-fail:
-	close(disk);
-	disk = -1;
-	free(files);
+	dev_t previous = device;
+	disk = fd;
+	volume_offset = 0;
 	files = NULL;
-	free(extra);
 	extra = NULL;
 	extras = count = cap = 0;
-	return bad();
+	Byte b[512];
+	if (locate_volume(b) || volume_header(b) || tree(b + 146, 4)) {
+		close(fd);
+		disk = -1;
+		free(files);
+		free(extra);
+		files = NULL;
+		extra = NULL;
+		extras = count = cap = 0;
+		mac_volume(previous);
+		return bad();
+	}
+	device = mounted;
+	volumes[nvolumes++] = (Volume){device, disk, volume_offset, block, first, blocks,
+	                              count, extras, files, extra};
+	return 0;
 }
-int mac_volume(dev_t dev) { return disk >= 0 && device == dev; }
+void mac_index_scsi(const char *path, dev_t mounted)
+{
+	#ifdef __linux__
+	if (strncmp(path, "/Volumes/SCSI/", 14) || mac_volume(mounted)) return;
+	FILE *f = setmntent("/proc/self/mounts", "r");
+	if (!f) return;
+	struct mntent m;
+	char buf[4096];
+	while (getmntent_r(f, &m, buf, sizeof buf)) {
+		if (strcmp(m.mnt_type, "hfs") || !hasmntopt(&m, "ro") ||
+		    strncmp(m.mnt_fsname, "/dev/loop", 9)) continue;
+		size_t len = strlen(m.mnt_dir);
+		if (strncmp(path, m.mnt_dir, len) || (path[len] && path[len] != '/')) continue;
+		if (mac_index(m.mnt_fsname, mounted))
+			fprintf(stderr, "Finder: cannot index HFS on %s\n", m.mnt_fsname);
+		break;
+	}
+	endmntent(f);
+#endif
+}
+
 const MacFork *mac_fork(ino_t ino)
 {
 	for (unsigned k = 0; k < count; k++)

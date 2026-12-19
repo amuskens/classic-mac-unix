@@ -344,6 +344,7 @@ int mac_app_size(const char *path)
 			}
 		}
 	} else if (!lstat(path, &st) && S_ISREG(st.st_mode)) {
+		mac_index_scsi(path, st.st_dev);
 		mac_info(path, &st, &m);
 		free(m.icon);
 	}

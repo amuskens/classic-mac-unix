@@ -176,8 +176,8 @@ static int compare(const void *l, const void *r)
 	const Item *a = l, *b = r;
 	if (categories_first && (a->badge >= B_DISK) != (b->badge >= B_DISK))
 		return (a->badge >= B_DISK) ? 1 : -1;
-	if (order == F_SIZE && a->st.st_size != b->st.st_size)
-		return a->st.st_size > b->st.st_size ? -1 : 1;
+	if (order == F_SIZE && a->st.st_size + a->mac.size != b->st.st_size + b->mac.size)
+		return a->st.st_size + a->mac.size > b->st.st_size + b->mac.size ? -1 : 1;
 	if (order == F_DATE && a->st.st_mtime != b->st.st_mtime)
 		return a->st.st_mtime > b->st.st_mtime ? -1 : 1;
 	if (order == F_KIND && strcmp(kind(a), kind(b)))
@@ -244,8 +244,10 @@ static void scan(View *v)
 	v->hover = 0;
 	v->last = v->drag = -1;
 	struct stat st;
-	if (!fstat(dirfd(d), &st))
+	if (!fstat(dirfd(d), &st)) {
+		mac_index_scsi(v->path, st.st_dev);
 		v->modified = st.st_mtim;
+	}
 	if (v == views) {
 		volume_item(v, everything, volume, B_COMPUTER);
 		add_volumes(v);
@@ -554,7 +556,7 @@ static void draw_region(View *v, Rect dirty)
 			int x = w - 16 - scaled(85 * date + 89 * type + 60 * size);
 			field_text(s, 26, y, x - 34, shown, fg);
 			if (size) {
-				snprintf(text, sizeof text, "%ld K", (long)((i->st.st_size + 1023) / 1024));
+				snprintf(text, sizeof text, "%ld K", (long)((i->st.st_size + i->mac.size + 1023) / 1024));
 				field_text(s, x, y, scaled(56), S_ISDIR(i->st.st_mode) ? "--" : text, fg);
 				x += scaled(60);
 			}

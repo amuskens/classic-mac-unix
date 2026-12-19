@@ -55,7 +55,7 @@ static void add_volumes(View *v)
 		    !below(dev, "/dev")) continue;
 		int badge = remote ? B_SERVER : !strncmp(dev, "/dev/fd", 7) ? B_FLOPPY :
 		            optical || !strcmp(m.mnt_type, "iso9660") ? B_CD :
-		            !strncmp(dev, "/dev/sd", 7) ? B_SCSI : B_DISK;
+		            (!strncmp(dev, "/dev/sd", 7) || below(p, "/Volumes/SCSI")) ? B_SCSI : B_DISK;
 		volume_item(v, !strcmp(p, MAC_VOLUME) ? "Classic Mac HD" : base(p), p, badge);
 	}
 	endmntent(f);
