@@ -48,7 +48,7 @@ typedef struct {
 	char path[FIND_PATH];
 	Item *items;
 	int count, capacity, mode, scroll, hidden, trash_index;
-	int dialog, replace, box_info, volume, bar, mounts_dirty;
+	int dialog, replace, box_info, volume, bar, mounts_dirty, sidecars;
 	int new_mode, new_hidden, new_bar;
 	char prompt[512], input[FIND_PATH];
 	int last, drag, x, y;
@@ -185,7 +185,7 @@ static int add(View *v, const char *name, const char *target)
 	if (path_of(v, i, p) || lstat(p, &i->st))
 		return 0;
 	if (mac_volume(i->st.st_dev) || below(p, PROFILES) || below(p, share) || below(p, APPS) ||
-	    below(p, home)) {
+	    below(p, home) || (v->sidecars && S_ISREG(i->st.st_mode))) {
 		mac_info(p, &i->st, &i->mac);
 		if (i->mac.invisible && !v->hidden) {
 			free(i->mac.icon);
@@ -245,6 +245,8 @@ static void scan(View *v)
 		for (unsigned j = 0; j < sizeof profiles / sizeof profiles[0]; j++)
 			add(v, base(profiles[j]), profiles[j]);
 	}
+	/* Avoid probing two absent sidecars for every binary in /usr/bin. */
+	v->sidecars = !fstatat(dirfd(d), ".finf", &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode);
 	struct dirent *e;
 	while (!v->volume && (e = readdir(d))) {
 		const char *s = e->d_name;
@@ -714,7 +716,7 @@ static int box_path(View *v, Item *i, char *path)
 		return 1;
 	if (memcmp(i->mac.type, "APPL", 4))
 		return 0;
-	if (below(path, share))
+	if (!mac_volume(i->st.st_dev) || below(path, share))
 		return 1;
 	if (!memcmp(i->mac.creator, "8BIM", 4))
 		strcpy(path, PROFILES "/Photoshop");
@@ -795,7 +797,7 @@ static void open_item(View *v, Item *i)
 		resolve_app(p, &i->mac);
 	}
 	/* ExtFS can finish writing sidecars after the data file appears. */
-	if (below(p, share)) {
+	if (!mac_volume(st.st_dev) && !below(p, PROFILES) && !S_ISLNK(i->st.st_mode)) {
 		free(i->mac.icon);
 		i->mac = (MacInfo){0};
 		mac_info(p, &st, &i->mac);
@@ -817,7 +819,9 @@ static void open_item(View *v, Item *i)
 		import_item(v, "shortcut", p);
 		return;
 	}
-	if (below(p, share) && (!memcmp(i->mac.type, "APPL", 4) || (ext && !strcasecmp(ext, ".sea")))) {
+	if (!below(p, PROFILES) && !mac_volume(st.st_dev) &&
+	    (!memcmp(i->mac.type, "APPL", 4) || !memcmp(i->mac.type, "adrp", 4) ||
+	     (ext && !strcasecmp(ext, ".sea")))) {
 		import_item(v, "app", p);
 		return;
 	}
@@ -836,7 +840,7 @@ static void open_item(View *v, Item *i)
 					import_item(v, "app", dest);
 				return;
 			}
-			message(v, "Drag the application folder into Applications to install it.");
+			message(v, "The original application for this alias is unavailable.");
 			return;
 		}
 		char profile[FIND_PATH];
@@ -1370,7 +1374,7 @@ static void action(View *v, int cmd)
 		if (box_path(v, i, p))
 			import_item(v, "settings", p);
 		else
-			message(v, "Select a Mac app in Applications or the shared Mac folder.");
+			message(v, "Select a Mac application.");
 		break;
 	case F_INFO:
 		if (i)

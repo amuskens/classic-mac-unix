@@ -9,7 +9,13 @@ case "$key" in *[!0-9a-f]*|'') exit 1;; esac
 # Only Unix files are visible to the console. Shortcuts belong to a private disk.
 if [ "$mode" = app ] && [ "${target%%:*}" = Unix ]; then
     route=$(desk box-route "i-$key")
-    if [ "$route" = main ]; then exec desk-main "$target"; fi
+    if [ "$route" = main ]; then
+        desk-main "$target"
+        if [ "${DESK_STAGED:-}" = 1 ]; then
+            while MACBOX_INSTANCE=main mactool ping >/dev/null 2>&1; do sleep 5; done
+        fi
+        exit 0
+    fi
 fi
 export MACBOX_INSTANCE=box$(id -u)-$key
 if ! mactool ping >/dev/null 2>&1; then
@@ -60,4 +66,10 @@ if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
         done < "$temp/new"
         cp "$temp/after" "$temp/before"
     done
+fi
+# A staged executable can still be reading its resource fork after launch.
+if [ "${DESK_STAGED:-}" = 1 ]; then
+    if [ -n "${pid:-}" ]; then wait "$pid" || :
+    else while mactool ping >/dev/null 2>&1; do sleep 5; done
+    fi
 fi
