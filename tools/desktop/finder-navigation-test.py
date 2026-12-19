@@ -73,7 +73,7 @@ try:
     d.release()
     snap("after-quit")
     log = d.desk_log()
-    for title in ("Macintosh HD", "Home", "Go to Folder", "/", "Documents", "Terminal", "Quick Search", "System Profiler"):
+    for title in ("Everything", "Home", "Go to Folder", "/", "Documents", "Terminal", "Quick Search", "System Profiler"):
         assert f'"{title}"' in log, title
     assert "set by Finder" in log
     assert any("client System Profiler" in line and "gone" in line for line in log.splitlines()), log

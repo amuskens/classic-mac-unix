@@ -598,16 +598,28 @@ down before a restart or power off.
 Use `showmac` with `desktop macbox` to watch startup or troubleshoot a
 boot dialog. This keeps the original console window without a close box.
 
-Double-click **Macintosh HD** for four shortcuts. Applications opens
+Double-click **Everything** for Applications, Library, Network, System,
+Users and mounted local disks. Open a disk directly from this window
+or the desktop. Network opens the server browser. Connected SMB and
+AppleShare volumes also appear on the desktop. Applications opens
 `~/Mac/Applications` with the prepared MacBox profiles, Library opens
 `/usr/share`, System opens `/usr` and Users opens `/home`. The user account
 folder opens as Home. This is a Finder view. Linux paths and file permissions
 stay the same. Files on the desktop live in `~/Desktop`. The desktop and
 up to seven folder windows can be open at once.
 
+Finder watches the Linux mount table for block-device mounts, volumes
+under `/Volumes`, `/media` and `/mnt`, and network shares. The Linux root
+remains accessible through Go to Folder. Finder does not automatically
+mount MacBox disks. The first CD and floppy drives also have shortcuts
+when Linux reports media. An unmounted CD opens the existing importer,
+and an unmounted floppy shows device information. Mounted volumes open
+as folders. Selected icons darken within their outline, turning black
+on a one-bit display.
+
 | Destination or action | Shortcut |
 |---|---|
-| Macintosh HD, Applications, Home | Command-Shift-C, A or H |
+| Everything, Applications, Home | Command-Shift-C, A or H |
 | Desktop, Documents, Downloads | Command-Shift-D, Command-Shift-O, Command-Option-L |
 | Go to Folder | Command-Shift-G accepts `/`, absolute paths, `~`, `~/Pictures` and relative paths. Paste with Command-V. |
 | Quick Search | Command-Space across the desktop. Type part of a destination or application name, choose with Up or Down and press Return. |
@@ -760,8 +772,14 @@ window hangs up the PTY. Exiting the shell closes the window.
 With a locally installed F1ACAD13 Quadra ROM the desktop reads two bitmap
 fonts, including Chicago and its Apple and Command glyphs. The Terminal
 uses Desk Sans for fixed cells. Desk Sans and the cube emblem are also
-the fallback for missing or unrecognized ROMs. The four main folder badges
-are original indexed pixel art with separate small icons.
+the fallback for missing or unrecognized ROMs. When the read-only System 7.5.3
+disk is available at startup, Finder reads the compact computer, floppy,
+Trash, folder, System Folder, document and shared folder icon families
+from the resource fork of `System Folder/System`. The loader chooses
+large and small artwork by display depth, with native fallbacks for missing
+families. File-specific and custom volume icons take priority. No System
+file artwork is stored in the repository. The native folder badges, CD,
+network and SCSI device drawings are indexed pixel art.
 
 ## 11. Not done yet
 
@@ -895,7 +913,7 @@ addresses, login options, EtherTalk setup and limitations.
 
 The Dock stays visible across applications and Spaces. Click the folder with a
 magnifying glass to raise a Linux Finder folder in this Space, restore a
-minimized folder, or open Macintosh HD when none are open. Window Overview and
+minimized folder, or open Everything when none are open. Window Overview and
 Terminal follow Finder.
 
 Drag an application or its Finder alias onto the Dock to pin it. With

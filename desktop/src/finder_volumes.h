@@ -1,0 +1,73 @@
+/* Included by finder.c. Only advertise mounts, never probe a MacBox's
+ * backing disk or mount a second writable copy of a live filesystem. */
+#include <mntent.h>
+#include <poll.h>
+
+static void volume_item(View *v, const char *name, const char *path, int badge)
+{
+	char *target = strdup(path);
+	int count = v->count;
+	if (!target) return;
+	if (add(v, name, target) || v->count == count) {
+		free(target);
+		return;
+	}
+	v->items[count].owned = target;
+	v->items[count].badge = badge;
+}
+
+static int medium_present(const char *device)
+{
+	char path[80];
+	snprintf(path, sizeof path, "/sys/block/%s/size", device);
+	FILE *f = fopen(path, "r");
+	if (!f) return 0;
+	unsigned long sectors;
+	int present = fscanf(f, "%lu", &sectors) == 1 && sectors;
+	fclose(f);
+	return present;
+}
+
+static int media_state(void)
+{
+	return medium_present("sr0") | (medium_present("fd0") << 1);
+}
+
+static void add_volumes(View *v)
+{
+	FILE *f = setmntent("/proc/self/mounts", "r");
+	if (!f) return;
+	struct mntent m;
+	char buf[4096];
+	int remaining = media_state();
+	while (getmntent_r(f, &m, buf, sizeof buf)) {
+		const char *p = m.mnt_dir, *dev = m.mnt_fsname;
+		if (!strcmp(dev, "/dev/sr0")) remaining &= ~1;
+		if (!strcmp(dev, "/dev/fd0")) remaining &= ~2;
+		if (!strcmp(p, "/") || strlen(p) >= FIND_PATH) continue;
+		int remote = below(p, NETWORK_DIR) || !strcmp(m.mnt_type, "cifs") ||
+		             !strcmp(m.mnt_type, "smb3") || !strncmp(m.mnt_type, "nfs", 3);
+		if (remote && v != views) continue;
+		if (!remote && !below(p, "/Volumes") && !below(p, "/media") && !below(p, "/mnt") &&
+		    !below(dev, "/dev")) continue;
+		int badge = remote ? B_SERVER : !strncmp(dev, "/dev/fd", 7) ? B_FLOPPY :
+		            !strncmp(dev, "/dev/sr", 7) || !strcmp(m.mnt_type, "iso9660") ? B_CD :
+		            !strncmp(dev, "/dev/sd", 7) ? B_SCSI : B_DISK;
+		volume_item(v, !strcmp(p, MAC_VOLUME) ? "Classic Mac HD" : base(p), p, badge);
+	}
+	endmntent(f);
+	if (remaining & 1) volume_item(v, "CD-ROM", "/dev/sr0", B_CD);
+	if (remaining & 2) volume_item(v, "Floppy", "/dev/fd0", B_FLOPPY);
+}
+
+/* Linux signals mount table changes via POLLPRI. No periodic network
+ * stat calls or directory scans are needed for desktop shortcuts. */
+static int volumes_changed(void)
+{
+	static int fd = -1, media = -1;
+	if (fd < 0) fd = open("/proc/self/mounts", O_RDONLY | O_CLOEXEC);
+	struct pollfd p = {fd, POLLPRI, 0};
+	int next = media_state(), changed = next != media;
+	media = next;
+	return (poll(&p, 1, 0) > 0 && (p.revents & POLLPRI)) || changed;
+}

@@ -758,7 +758,7 @@ int main(int argc, char **argv)
 	nev = 0;
 	wm_button(0, 1, ++t);
 	wm_button(0, 0, ++t);
-	CHECK(count_ev(desk, DESK_EV_MENU, F_HD, -1) == 1, "Finder tile opens native Macintosh HD");
+	CHECK(count_ev(desk, DESK_EV_MENU, F_HD, -1) == 1, "Finder tile opens native Everything");
 	wm_button(0, 1, ++t);
 	wm_tick(t += 450);
 	shot(dir, "12-finder-menu");

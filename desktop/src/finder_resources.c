@@ -168,6 +168,21 @@ static struct MacIcon *family(Resources *r, int id)
 	}
 	return ic;
 }
+/* Read the supplied System suitcase once, sharing decoded families across
+ * Finder windows. Missing resources leave the native drawing path intact. */
+void mac_system_icons(const int *ids, struct MacIcon **icons, size_t count)
+{
+	struct stat st;
+	if (lstat(MAC_VOLUME "/System Folder/System", &st) || !S_ISREG(st.st_mode) ||
+	    !mac_volume(st.st_dev)) return;
+	const MacFork *fork = mac_fork(st.st_ino);
+	if (!fork) return;
+	Resources r = {.fork = fork, .size = fork->size, .fd = -1};
+	if (load_map(&r))
+		for (size_t j = 0; j < count; j++) icons[j] = family(&r, ids[j]);
+	free(r.map);
+}
+
 /* System 7.1+: Finder writes separate overrides for the preferred (0)
  * and minimum (1) partition. The original pair lives in SIZE -1.
  * Each record starts with two flag bytes, followed by two byte counts. */

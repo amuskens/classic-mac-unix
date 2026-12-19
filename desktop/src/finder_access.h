@@ -26,7 +26,7 @@ static void draw_accessibility(void)
 		gfx_text(s, x + (112 - gfx_text_width(label, 1))/2, 52, label, on ? C_WHITE : C_BLACK, 1);
 	}
 	box(s, 16, 73, 356, 47, C_WHITE);
-	const char *sample = "Macintosh HD";
+	const char *sample = "Everything";
 	finder_label(s, (s->w - finder_width(sample))/2, 100 + extra()/4, sample, C_BLACK);
 	gfx_text(s, 16, 139, save_error ? "Could not save. This change lasts until logout." :
 	         "In Finder, press Command + or - to adjust, 0 to reset.", C_BLACK, 0);

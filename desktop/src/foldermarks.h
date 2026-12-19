@@ -129,7 +129,30 @@ static const FolderMark marks[] = {
      }},
 };
 
-static int special_folder(Surface *s, const char *name, int x, int y, int small)
+/* Soft periwinkle stipple, with a folded tab and a one-pixel bevel. */
+static void native_folder(Surface *s, int x, int y, int small)
+{
+	int w = small ? 16 : 32, top = y + (small ? 5 : 12), h = small ? 10 : 19;
+	int tab = small ? 2 : 4;
+	int sky = gfx_screen_bits == 1 ? C_WHITE : palette_nearest(204, 204, 255);
+	int edge = gfx_screen_bits == 1 ? C_WHITE : palette_nearest(153, 153, 204);
+	for (int k = 0; k < tab; k++) {
+		int l = x+tab-k, r = x+tab*3+k;
+		gfx_hline(s, l, r, top-tab+k, k ? sky : C_BLACK);
+		gfx_hline(s, l, l+1, top-tab+k, C_BLACK);
+		gfx_hline(s, r-1, r, top-tab+k, C_BLACK);
+	}
+	box(s, x, top, w-1, h, sky);
+	for (int j = 1; j < h-2; j++)
+		for (int k = 1+(j&1); k < w-3; k += 2)
+			if (rect_contains(s->clip, x+k, top+j))
+				s->pix[(top+j)*s->stride+x+k] = C_WHITE;
+	gfx_hline(s, x+1, x+w-2, top+1, C_WHITE);
+	gfx_vline(s, x+w-3, top+2, top+h-1, edge);
+	gfx_hline(s, x+1, x+w-2, top+h-2, edge);
+}
+
+static void folder_badge(Surface *s, const char *name, int x, int y, int small, int selected)
 {
 	const FolderMark *m = NULL;
 	for (unsigned j = 0; j < sizeof marks / sizeof marks[0]; j++)
@@ -137,30 +160,17 @@ static int special_folder(Surface *s, const char *name, int x, int y, int small)
 			m = marks + j;
 			break;
 		}
-	if (!m)
-		return 0;
-	uint8_t colors[] = {palette_nearest(0, 51, 102),    C_WHITE,
-			    palette_nearest(153, 170, 187), palette_nearest(51, 102, 204),
-			    palette_nearest(255, 102, 102), palette_nearest(255, 204, 51),
-			    palette_nearest(51, 204, 153)};
-	int width = small ? 16 : 32, top = y + (small ? 5 : 9), bottom = y + (small ? 15 : 30);
-	int sky = palette_nearest(153, 204, 255), light = palette_nearest(204, 255, 255);
-	int shadow = palette_nearest(51, 102, 153);
-	if (gfx_screen_bits == 1) {
-		sky = light = shadow = C_WHITE;
+	if (!m) return;
+	uint8_t colors[] = {C_BLACK,    C_WHITE,
+			    C_GRAY3, palette_nearest(51, 102, 204),
+			    palette_nearest(204, 51, 51), palette_nearest(255, 204, 51),
+			    palette_nearest(51, 153, 153)};
+	if (gfx_screen_bits == 1)
 		for (unsigned j = 0; j < sizeof colors; j++)
 			colors[j] = j == 0 ? C_BLACK : C_WHITE;
-	}
-	box(s, x + 1, y + (small ? 1 : 2), small ? 7 : 13, small ? 6 : 9, light);
-	box(s, x + 1, y + (small ? 3 : 5), width - 2, small ? 5 : 8, sky);
-	gfx_hline(s, x + 2, x + (small ? 7 : 13), y + (small ? 3 : 5), light);
-	box(s, x, top, width, bottom - top, sky);
-	gfx_hline(s, x + 1, x + width - 1, top + 1, C_WHITE);
-	gfx_vline(s, x + 1, top + 2, bottom - 1, light);
-	gfx_vline(s, x + width - 2, top + 2, bottom - 1, shadow);
-	gfx_hline(s, x + 1, x + width - 1, bottom - 2, shadow);
-	gfx_picture(s, x + (small ? 3 : 7), top + (small ? 1 : 2), small ? m->small : m->large,
+	if (selected)
+		for (unsigned j = 0; j < sizeof colors; j++) colors[j] = shade_icon(colors[j]);
+	gfx_picture(s, x + (small ? 3 : 7), y + (small ? 6 : 13), small ? m->small : m->large,
 		    small ? 8 : 16, "kwsbryg", colors);
-	return 1;
 }
 #endif

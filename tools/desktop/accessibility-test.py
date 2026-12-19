@@ -41,7 +41,7 @@ try:
     d.key("esc")
     # Double-click the disk at its new position.
     d.click(544, 48, True)
-    assert '"Macintosh HD" 470x292' in d.desk_log()
+    assert '"Everything" 470x292' in d.desk_log()
     d.screen("icons")
     d.key("meta_l-2", .5)
     d.screen("list")

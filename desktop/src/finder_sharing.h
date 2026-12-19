@@ -102,7 +102,7 @@ static void finder_context(View *v, struct desk_event e, int hit_index)
 		Item *i = v->items+hit_index;
 		if (count == 1) {
 			flags |= FC_SINGLE;
-			if (!bin && S_ISDIR(i->st.st_mode) && i->shortcut != trash && i->shortcut != volume) {
+			if (!bin && S_ISDIR(i->st.st_mode) && i->shortcut != trash && (!i->shortcut || strcmp(i->shortcut, volume))) {
 				flags |= FC_FOLDER;
 				if (file_clip.count) flags |= FC_PASTE;
 			}

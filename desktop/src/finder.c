@@ -8,6 +8,7 @@
 #include "deskc.h"
 #include "wm.h"
 #include "finder_mac.h"
+#include "netshare.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,10 +29,15 @@
 #define PROFILES "/etc/macbox/apps"
 static char APPS[FIND_PATH], documents[FIND_PATH], downloads[FIND_PATH];
 static const char volume[] = "/";
+enum { B_NONE, B_COMPUTER, B_NETWORK, B_DISK, B_SCSI, B_CD, B_FLOPPY, B_SERVER };
+static const char everything[] = "Everything";
+static void network_show(int cmd);
 #define WINDOWS 8
 typedef struct {
 	char name[256];
 	const char *shortcut;
+	char *owned;
+	int badge;
 	struct stat st;
 	MacInfo mac;
 	int selected, label;
@@ -41,8 +47,8 @@ typedef struct {
 	DeskWin *win;
 	char path[FIND_PATH];
 	Item *items;
-	int count, capacity, mode, scroll, hidden;
-	int dialog, replace, box_info, volume, bar;
+	int count, capacity, mode, scroll, hidden, trash_index;
+	int dialog, replace, box_info, volume, bar, mounts_dirty;
 	int new_mode, new_hidden, new_bar;
 	char prompt[512], input[FIND_PATH];
 	int last, drag, x, y;
@@ -113,6 +119,11 @@ static const char *kind(const Item *i)
 		return "Control Panel";
 	if (!memcmp(i->mac.type, "dfil", 4))
 		return "Accessory";
+	if (i->badge) {
+		static const char *types[] = {"", "Computer", "Network", "Disk",
+		                              "SCSI disk", "CD-ROM", "Floppy", "Server volume"};
+		return types[i->badge];
+	}
 	if (i->shortcut == trash)
 		return "Trash";
 	if (i->shortcut && (!strcmp(i->shortcut, "/") || !strcmp(i->shortcut, MAC_VOLUME)))
@@ -141,10 +152,12 @@ static void message(View *v, const char *s)
 	v->input[0] = 0;
 }
 static void failure(View *v) { message(v, strerror(errno)); }
-static int order;
+static int order, categories_first;
 static int compare(const void *l, const void *r)
 {
 	const Item *a = l, *b = r;
+	if (categories_first && (a->badge >= B_DISK) != (b->badge >= B_DISK))
+		return (a->badge >= B_DISK) ? 1 : -1;
 	if (order == F_SIZE && a->st.st_size != b->st.st_size)
 		return a->st.st_size > b->st.st_size ? -1 : 1;
 	if (order == F_DATE && a->st.st_mtime != b->st.st_mtime)
@@ -188,12 +201,16 @@ static int add(View *v, const char *name, const char *target)
 }
 static void free_items(Item *items, int n)
 {
-	for (int k = 0; k < n; k++)
+	for (int k = 0; k < n; k++) {
 		free(items[k].mac.icon);
+		free(items[k].owned);
+	}
 	free(items);
 }
+#include "finder_volumes.h"
 static void scan(View *v)
 {
+	v->mounts_dirty = 0;
 	DIR *d = opendir(v->path);
 	if (!d) {
 		free_items(v->items, v->count);
@@ -211,18 +228,13 @@ static void scan(View *v)
 	if (!fstat(dirfd(d), &st))
 		v->modified = st.st_mtim;
 	if (v == views) {
-		add(v, "Macintosh HD", volume);
+		volume_item(v, everything, volume, B_COMPUTER);
+		add_volumes(v);
+		v->trash_index = v->count;
 		add(v, "Trash", trash);
-        /* An empty SCSI CD drive can have a device node. Only advertise media. */
-		FILE *size = fopen("/sys/block/sr0/size", "r");
-		if (size) {
-			unsigned long sectors;
-			if (fscanf(size, "%lu", &sectors) == 1 && sectors && !stat("/dev/sr0", &st) &&
-			    S_ISBLK(st.st_mode))
-				add(v, "CD-ROM", "/dev/sr0");
-			fclose(size);
-		}
 	} else if (v->volume) {
+		add_volumes(v);
+		volume_item(v, "Network", volume, B_NETWORK);
 		add(v, "Applications", APPS);
 		add(v, "Library", "/usr/share");
 		add(v, "Users", "/home");
@@ -249,7 +261,9 @@ static void scan(View *v)
 			for (int k = 0; k < v->count; k++) {
 				Item *i = v->items + k;
 				if (i->st.st_ino == old[n].st.st_ino && i->st.st_dev == old[n].st.st_dev &&
-				    i->shortcut == old[n].shortcut) {
+				    i->badge == old[n].badge &&
+				    (i->shortcut == old[n].shortcut ||
+				     (i->owned && old[n].owned && !strcmp(i->owned, old[n].owned)))) {
 					i->selected = old[n].selected;
 					i->label = old[n].label;
 					i->placed = old[n].placed;
@@ -261,6 +275,7 @@ static void scan(View *v)
 		}
 	free_items(old, count);
 	order = v->mode;
+	categories_first = v->volume && (order == F_ICONS || order == F_SMALL);
 	if (v != views && v->count)
 		qsort(v->items, v->count, sizeof(Item), compare);
 }
@@ -270,6 +285,7 @@ static void box(Surface *s, int x, int y, int w, int h, int color)
 	gfx_fill(s, r, color);
 	gfx_frame(s, r, C_BLACK);
 }
+#include "finder_devices.h"
 #include "foldermarks.h"
 static void alias_badge(Surface *s, int x, int y, int small)
 {
@@ -282,34 +298,31 @@ static void alias_badge(Surface *s, int x, int y, int small)
 		gfx_hline(s, x+k, x+k+1, y+k, C_BLACK);
 	}
 }
-static void icon(Surface *s, Item *i, int x, int y, int small)
+enum { COMPUTER_ICON, FLOPPY_ICON, TRASH_ICON, FOLDER_ICON, DOCUMENT_ICON, SYSTEM_ICON, SHARE_ICON, STOCK_COUNT };
+static struct MacIcon *stock[STOCK_COUNT];
+static const int stock_ids[STOCK_COUNT] = {-16482, -3998, -3993, -3999, -4000, -3983, -3978};
+
+static struct MacIcon *stock_icon(Item *i)
 {
-	if (i->mac.icon) {
-		struct MacIcon *ic = i->mac.icon;
-		Byte *im = small ? ic->small : ic->image, *mask = small ? ic->smask : ic->mask;
-		int w = small ? 16 : 32;
-		for (int j = 0; j < w * w; j++)
-			if (mask[j / 8] & (128 >> (j % 8))) {
-				int px = x + j % w, py = y + j / w;
-				if (rect_contains(s->clip, px, py))
-					s->pix[py * s->stride + px] = im[j] ^ (i->selected ? 255 : 0);
-			}
-		if (S_ISLNK(i->st.st_mode)) alias_badge(s, x, y, small);
-		return;
-	}
-	int blue = palette_nearest(151, 192, 246), light = palette_nearest(213, 233, 255);
-	if (gfx_screen_bits == 1) blue = light = C_WHITE;
-	int folder = S_ISDIR(i->st.st_mode);
-	if (folder && i->shortcut && special_folder(s, i->name, x, y, small)) {
-		if (i->selected)
-			gfx_invert(s, rect_make(x, y, small ? 16 : 32, small ? 16 : 32));
-		return;
-	}
-    if (small) {
-        if (folder)
-			box(s, x, y + 2, 7, 5, blue);
-		box(s, x, y + (folder ? 4 : 1), folder ? 15 : 11, folder ? 10 : 14, folder ? blue : C_WHITE);
-		gfx_hline(s, x + 1, x + 10, y + 5, folder ? light : C_GRAY4);
+	if (i->mac.icon) return i->mac.icon;
+	if (i->badge == B_COMPUTER) return stock[COMPUTER_ICON];
+	if (i->badge == B_FLOPPY) return stock[FLOPPY_ICON];
+	if (i->badge == B_SERVER) return stock[SHARE_ICON];
+	if (i->badge) return NULL;
+	if (i->shortcut == trash) return stock[TRASH_ICON];
+	if (i->shortcut && !strcmp(i->shortcut, "/usr")) return stock[SYSTEM_ICON];
+	return stock[S_ISDIR(i->st.st_mode) ? FOLDER_ICON : DOCUMENT_ICON];
+}
+
+static void paint_icon(Surface *s, Item *i, int x, int y, int small)
+{
+	if (i->badge) { device_icon(s, i->badge, x, y, small); return; }
+	if (S_ISDIR(i->st.st_mode) && i->shortcut != trash) {
+		native_folder(s, x, y, small);
+		if (i->shortcut) folder_badge(s, i->name, x, y, small, 0);
+	} else if (small) {
+		box(s, x+2, y+1, 11, 14, C_WHITE);
+		gfx_hline(s, x+3, x+12, y+5, C_GRAY4);
 	} else if (i->shortcut == trash) {
 		box(s, x + 6, y + 7, 20, 23, C_GRAY2);
 		for (int k = 9; k < 25; k += 4) {
@@ -318,23 +331,6 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 		}
 		box(s, x + 12, y + 1, 8, 5, C_GRAY3);
 		box(s, x + 3, y + 4, 26, 5, C_GRAY1);
-	} else if (i->shortcut && (!strcmp(i->shortcut, "/") || !strcmp(i->shortcut, MAC_VOLUME))) {
-		for (int k = 0; k < 12; k++)
-			gfx_hline(s, x + 6 - k / 2, x + 26 + k / 2, y + 5 + k, k ? C_GRAY2 : C_BLACK);
-		gfx_line(s, x + 6, y + 5, x + 1, y + 16, C_BLACK);
-		gfx_line(s, x + 25, y + 5, x + 30, y + 16, C_BLACK);
-		box(s, x + 1, y + 16, 30, 11, C_GRAY3);
-		gfx_hline(s, x + 2, x + 30, y + 17, C_WHITE);
-		box(s, x + 4, y + 20, 15, 3, C_GRAY5);
-		gfx_fill(s, rect_make(x + 24, y + 21, 4, 2), colors[4]);
-	} else if (folder) {
-		box(s, x + 1, y + 4, 13, 9, light);
-		box(s, x + 1, y + 8, 30, 20, light);
-		gfx_hline(s, x + 2, x + 13, y + 8, light);
-		box(s, x, y + 11, 32, 18, blue);
-		gfx_hline(s, x + 1, x + 31, y + 12, C_WHITE);
-		gfx_vline(s, x + 1, y + 13, y + 28, light);
-		gfx_hline(s, x + 2, x + 31, y + 27, C_BLUE);
 	} else {
 		box(s, x + 5, y + 1, 22, 29, C_WHITE);
 		for (int k = 0; k < 7; k++)
@@ -346,8 +342,43 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 			gfx_hline(s, x + 9, x + 23, y + k, C_GRAY4);
 	}
 	if (S_ISLNK(i->st.st_mode)) alias_badge(s, x, y, small);
-	if (i->selected)
-		gfx_invert(s, rect_make(x, y, small ? 16 : 32, small ? 16 : 32));
+}
+
+/* Native artwork never uses index 254. Preserve wallpaper in the
+ * transparent area, including between parts of a device icon. */
+static void icon(Surface *s, Item *i, int x, int y, int small)
+{
+	struct MacIcon *ic = stock_icon(i);
+	if (ic) {
+		const Byte *im = small ? ic->small : ic->image, *mask = small ? ic->smask : ic->mask;
+		int w = small ? 16 : 32;
+		for (int j = 0; j < w * w; j++)
+			if (mask[j / 8] & (128 >> (j % 8))) {
+				int px = x + j % w, py = y + j / w;
+				if (rect_contains(s->clip, px, py))
+					s->pix[py * s->stride + px] = i->selected ? shade_icon(im[j]) : im[j];
+			}
+		if (ic == stock[FOLDER_ICON] && i->shortcut)
+			folder_badge(s, i->name, x, y, small, i->selected);
+		if (S_ISLNK(i->st.st_mode)) alias_badge(s, x, y, small);
+		return;
+	}
+	if (!i->selected) {
+		paint_icon(s, i, x, y, small);
+		return;
+	}
+	int w = small ? 16 : 32;
+	uint8_t pixels[32*32];
+	Surface tile;
+	memset(pixels, 254, w*w);
+	surface_init(&tile, pixels, w, w, w);
+	paint_icon(&tile, i, 0, 0, small);
+	Rect r = rect_isect(s->clip, rect_make(x, y, w, w));
+	for (int py = r.y0; py < r.y1; py++)
+		for (int px = r.x0; px < r.x1; px++) {
+			uint8_t c = pixels[(py-y)*w+px-x];
+			if (c != 254) s->pix[py*s->stride+px] = shade_icon(c);
+		}
 }
 /* Half-size units keep measurement and rasterization on the same pixel grid. */
 static int text_size = 2;
@@ -381,6 +412,8 @@ static Rect cell(View *v, int n)
 	if (v == views) {
 		if (v->items[n].shortcut == trash)
 			return rect_make(s->w - cw - 2, s->h - ch - 8, cw, ch);
+		/* Trash occupies the bottom corner, outside the regular grid. */
+		if (n > v->trash_index) n--;
 		int rows = (s->h - ch - 10) / (ch + 4);
 		if (rows < 1) rows = 1;
 		return rect_make(s->w - (cw + 2) * (1 + n / rows), 10 + (ch + 4) * (n % rows), cw, ch);
@@ -461,7 +494,7 @@ static void draw_region(View *v, Rect dirty)
 			box(s, w - 16, heading()+13 + (h - heading()-45) * v->scroll / limit(v), 16, 16, C_WHITE);
 		if (v->bar) {
 			gfx_hline(s, 0, w - 16, bottom(v), C_BLACK);
-			const char *path = v->volume ? "Macintosh HD" : v->path;
+			const char *path = v->volume ? everything : v->path;
 			while (*path && finder_width(path) > w - scaled(24) - 28)
 				path++;
 			finder_label(s, 7, h - 6 - extra()/4, "<", C_BLACK);
@@ -479,6 +512,7 @@ static void draw_region(View *v, Rect dirty)
 		int y = r.y0 + 3;
 		if (v != views && v->mode >= F_NAME) {
 			gfx_fill(s, r, bg);
+			if (i->selected) gfx_fill(s, rect_make(0, r.y0, 24, r.y1-r.y0), C_WHITE);
 			icon(s, i, 5, y - 1 + extra()/2, 1);
 			y += 11 + scaled(10) - 10;
 			/* Keep names readable. Drop trailing columns as space runs out. */
@@ -626,7 +660,7 @@ static int locate_view(const char *path, int background, int hd, View **result)
 	int width = conn.screen_w < 520 ? conn.screen_w - 32 : 470;
 	int height = conn.screen_h < 400 ? conn.screen_h - 100 : 292;
 	v->volume = hd;
-	const char *title = hd				     ? "Macintosh HD"
+	const char *title = hd ? everything
 			    : !strcmp(v->path, "/")	     ? "/"
 			    : !strcmp(v->path, MAC_VOLUME)   ? "Classic Mac HD"
 			    : !strcmp(v->path, "/home")	     ? "Users"
@@ -697,6 +731,10 @@ static void info(View *v, Item *i)
 	v->box_info = box_path(v, i, path);
 	strftime(stamp, sizeof stamp, "%d %b %Y, %H:%M", localtime(&i->st.st_mtime));
 	v->dialog = F_INFO;
+	if (i->badge && S_ISBLK(i->st.st_mode)) {
+		snprintf(v->prompt, sizeof v->prompt, "%s\n%s, unmounted\n%.126s", i->name, kind(i), i->shortcut);
+		return;
+	}
 	if (i->mac.type[0] || i->mac.size) {
 		snprintf(
 		    v->prompt, sizeof v->prompt,
@@ -735,7 +773,8 @@ static void open_item(View *v, Item *i)
 		return;
 	}
 	if (S_ISDIR(st.st_mode)) {
-		if (location(p, 0, v == views && i->shortcut == volume))
+		if (i->badge == B_NETWORK) { network_show(F_NETWORK); return; }
+		if (location(p, 0, i->badge == B_COMPUTER))
 			failure(v);
 		return;
 	}
@@ -978,7 +1017,7 @@ static void confirm_dialog(View *v)
  * Collect names once on opening it. Never traverse the whole disk. */
 static View command;
 static int match;
-static const char *destinations[] = {"Macintosh HD", "Applications",   "Home",	    "Desktop",
+static const char *destinations[] = {everything, "Applications",   "Home",	    "Desktop",
 				     "Documents",    "Downloads",      "Mac Share", "Classic Mac HD",
 				     "Terminal",     "System Profiler"};
 static const char *paths[] = {"/", APPS, home, desktop, documents, downloads, share, MAC_VOLUME, NULL, NULL};
@@ -1684,6 +1723,8 @@ int desk_finder_main(void)
 	if (desk_connect(&conn, "Finder"))
 		return 1;
 	patterns_init(&conn, home);
+	mac_system_icons(stock_ids, stock, STOCK_COUNT);
+	if (stock[COMPUTER_ICON]) fprintf(stderr, "Finder: using System suitcase icons\n");
 	load_text_size();
 	if (open_folder(desktop, 1))
 		return 1;
@@ -1700,15 +1741,18 @@ int desk_finder_main(void)
 			break;
 		if (!rc) {
 			if (network.fd >= 0) continue;
+			if (volumes_changed())
+				for (View *v = views; v < views + WINDOWS; v++)
+					if (v->win && (v == views || v->volume)) v->mounts_dirty = 1;
 			if (!stat(APPS, &st) && (st.st_mtim.tv_sec != pins_time.tv_sec ||
 						 st.st_mtim.tv_nsec != pins_time.tv_nsec))
 				refresh_pins();
 			for (View *v = views; v < views + WINDOWS; v++)
 				if (v->win && !v->dialog && v->drag < 0) {
 					struct stat st;
-					if (!stat(v->path, &st) &&
-					    (st.st_mtim.tv_sec != v->modified.tv_sec ||
-					     st.st_mtim.tv_nsec != v->modified.tv_nsec)) {
+					if (v->mounts_dirty ||
+					    (!stat(v->path, &st) && (st.st_mtim.tv_sec != v->modified.tv_sec ||
+					     st.st_mtim.tv_nsec != v->modified.tv_nsec))) {
 						scan(v);
 						draw(v);
 					}

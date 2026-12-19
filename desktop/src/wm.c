@@ -188,7 +188,7 @@ static Menu alternate[] = {
     {"Go",
      {
 	 {"Enclosing Folder", F_PARENT, 1},
-     {"Macintosh HD", F_HD, 1},
+     {"Everything", F_HD, 1},
 	 {"Applications", F_APPS, 1},
 	 {"Home", F_HOME, 1},
 	 {"Desktop", F_DESKTOP, 1},
