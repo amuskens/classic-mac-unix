@@ -10,6 +10,7 @@
 #include "boxsettings.h"
 #include "netshare.h"
 #include "finder_mac.h"
+#include "finder.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -32,6 +33,12 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(name, "snapshots")) return snapshots_main(argc, argv);
 	if (!strcmp(name, "netmount") && argc == 1) return netmount_main();
+	if (!strcmp(name, "stage-app")) {
+		if (argc != 3) return 1;
+		if (!find_transfer(argv[1], argv[2], 1)) return 0;
+		perror("Could not stage Mac application");
+		return 1;
+	}
 	if (!strcmp(name, "app-size")) return argc == 2 ? mac_app_size(argv[1]) : 1;
 	if (!strcmp(name, "box-settings") || !strcmp(name, "box-route")) return box_request(argc, argv);
 	if (!strcmp(name, "box-resolve")) return box_resolve(argc, argv);

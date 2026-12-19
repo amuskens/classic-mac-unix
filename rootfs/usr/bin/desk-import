@@ -48,7 +48,24 @@ run() {
             desk-local "$key" "$name" "" media < "$file"
             exit
         fi
-        case "$file" in "$HOME"/Mac/*) ;; *) echo "Copy the application folder to Mac first."; exit 1;; esac
+        # Only the Unix volume is exposed to the Mac. Stage just this file
+        # and its two forks as the session user, retaining the source key.
+        case "$file" in
+            "$HOME"/Mac/*) ;;
+            *)
+                [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+                stage=$(mktemp -d "$HOME/Mac/Launch.XXXXXX")
+                leaf=$name
+                cleanup_stage() {
+                    rm -f "$stage/$leaf" "$stage/.finf/$leaf" "$stage/.rsrc/$leaf"
+                    rmdir "$stage/.finf" "$stage/.rsrc" "$stage" 2>/dev/null || :
+                }
+                trap cleanup_stage EXIT
+                desk stage-app "$file" "$stage/$leaf"
+                file=$stage/$leaf
+                export DESK_STAGED=1
+                ;;
+        esac
         rel=${file#"$HOME/Mac/"}
         case "$rel" in *:*) echo "Rename the item without a colon."; exit 1;; esac
         # Unix volume names are raw MacRoman. The Toolbox protocol is UTF-8.
