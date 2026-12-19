@@ -348,6 +348,21 @@ int find_recover(const char *src, const char *trash, const char *target)
 	if (n <= 0 || n == sizeof dst || dst[0] != '/')
 		return error(EINVAL);
 	dst[n] = 0;
+	/* A shared volume can supply its own .origins files. Resolve the
+	 * parent and confine Put Away to that mount, including symlinks. */
+	const char *leaf = strrchr(trash, '/');
+	if (leaf && !strncmp(leaf, "/.Trash-", 8)) {
+		char *end = strrchr(dst, '/');
+		if (end == dst || !find_name_ok(end + 1) || memchr(dst, 0, n)) return error(EINVAL);
+		*end = 0;
+		char *parent = realpath(dst, NULL);
+		*end = '/';
+		if (!parent) return -1;
+		size_t len = leaf - trash;
+		int safe = !strncmp(parent, trash, len) && (!parent[len] || parent[len] == '/');
+		free(parent);
+		if (!safe) return error(EPERM);
+	}
 	if (find_transfer(src, dst, 0))
 		return -1;
 	unlink(key);

@@ -82,7 +82,7 @@ static int transfer_files(FileSelection *s, const char *dir)
 static void finder_context(View *v, struct desk_event e, int hit_index)
 {
 	unsigned flags = e.code == 1 || (e.mods & DESK_MOD_CTRL) ? FC_NOW : 0;
-	int bin = !strcmp(v->path, trash) || below(v->path, trash);
+	int bin = is_bin(v->path) || below(v->path, trash);
 	if (bin) flags |= FC_TRASH;
 	if (v != views) flags |= FC_VIEW;
 	if (!bin && !v->volume) flags |= FC_EDIT;
