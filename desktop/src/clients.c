@@ -101,10 +101,7 @@ static void text_scrollbar(Surface *s, int thumb, int enabled)
 		gfx_fill(s, r, C_WHITE);
 		gfx_frame(s, r, C_BLACK);
 	}
-	gfx_frame(s, rect_make(x+3, h-b+3, 7, 7), C_BLACK);
-	Rect grip = rect_make(x+6, h-b+6, 7, 7);
-	gfx_fill(s, grip, C_WHITE);
-	gfx_frame(s, grip, C_BLACK);
+	gfx_grow_box(s);
 }
 
 int desk_text_main(int argc, char **argv)

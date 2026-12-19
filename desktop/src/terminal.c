@@ -107,6 +107,7 @@ static void draw(void)
 				gfx_hline(s, a, a + CW, b + 12, fg);
 		}
 	}
+	if (reset_surface) gfx_grow_box(s);
 	old = vt.cy;
 	vt_clear_damage(&vt);
 	reset_surface = 0;
@@ -297,7 +298,7 @@ static int event(struct desk_event e)
 		break;
 	}
 	case DESK_EV_RESIZE: {
-		if (vt_resize(&vt, (e.x - 2 * PAD) / CW, (e.y - 2 * PAD) / CH))
+		if (vt_resize(&vt, (e.x - 2 * PAD - DESK_GROW_SIZE) / CW, (e.y - 2 * PAD) / CH))
 			return 0;
 		surface_init(&win->s, win->s.pix, e.x, e.y, win->s.stride);
 		reset_surface = 1;
@@ -334,8 +335,8 @@ int desk_term_main(void)
 				   0x3366ff, 0xcc33cc, 0x009999, 0xffffff};
 	for (int i = 0; i < 16; i++)
 		colors[i] = palette_nearest(ansi[i] >> 16, (ansi[i] >> 8) & 255, ansi[i] & 255);
-	win = desk_window(&conn, cols * CW + 2 * PAD, rows * CH + 2 * PAD, -1, -1, "Terminal",
-			  DESK_WF_ZOOM | DESK_WF_TERMINAL);
+	win = desk_window(&conn, cols * CW + 2 * PAD + DESK_GROW_SIZE, rows * CH + 2 * PAD, -1, -1, "Terminal",
+			  DESK_WF_ZOOM | DESK_WF_TERMINAL | DESK_WF_GROW);
 	if (!win)
 		return 1;
 	struct winsize ws = size();

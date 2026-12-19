@@ -68,6 +68,7 @@ void gfx_fill(Surface *s, Rect r, uint8_t c);
 void gfx_pattern(Surface *s, Rect r, const uint8_t pat[8], uint8_t fg, uint8_t bg);
 void gfx_hline(Surface *s, int x0, int x1, int y, uint8_t c);	/* x0..x1-1 */
 void gfx_vline(Surface *s, int x, int y0, int y1, uint8_t c);
+void gfx_grow_box(Surface *s);
 void gfx_frame(Surface *s, Rect r, uint8_t c);	/* 1-pixel outline inside r */
 void gfx_line(Surface *s, int x0, int y0, int x1, int y1, uint8_t c);
 void gfx_circle(Surface *s, int cx, int cy, int r, uint8_t c);

@@ -229,6 +229,18 @@ void gfx_vline(Surface *s, int x, int y0, int y1, uint8_t c)
 	gfx_fill(s, (Rect){ x, y0, x + 1, y1 }, c);
 }
 
+void gfx_grow_box(Surface *s)
+{
+	int x = s->w - 15, y = s->h - 15;
+	gfx_fill(s, rect_make(x, y, 15, 15), C_WHITE);
+	gfx_vline(s, x, y, s->h, C_BLACK);
+	gfx_hline(s, x, s->w, y, C_BLACK);
+	gfx_frame(s, rect_make(x+3, y+3, 7, 7), C_BLACK);
+	Rect grip = rect_make(x+6, y+6, 7, 7);
+	gfx_fill(s, grip, C_WHITE);
+	gfx_frame(s, grip, C_BLACK);
+}
+
 void gfx_frame(Surface *s, Rect r, uint8_t c)
 {
 	gfx_hline(s, r.x0, r.x1, r.y0, c);

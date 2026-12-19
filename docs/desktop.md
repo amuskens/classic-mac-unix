@@ -652,7 +652,9 @@ does not by itself establish that a MacBox is using it.
 | Make a folder, rename, close | Command-N, Return, Command-W |
 | Inspect or find | Command-I shows size, modified time, Unix mode and owner. Command-F selects a matching name in this folder. |
 | Select items | Arrow keys, Shift-click, Command-A for all, Escape to clear |
-| Move or copy | Drag between folders, Option-drag to copy, Command-D to duplicate. Use Command-X to cut or Command-C to copy one or more items, then Command-V to paste. Cut leaves each original in place until pasted. |
+| Resize | Drag the overlapping squares in the lower-right corner of a folder, Terminal or text window. Drag the scroll thumb in a folder to browse its contents. |
+| Spring-loaded folders | Hold a dragged selection over a background folder window to raise it. Pause over a folder icon for about three quarters of a second to open it. Escape cancels the drop. Temporary windows close when the drag ends, except for the destination. |
+| Move or copy | Drag between folders on the same filesystem to move, drag across filesystems or Option-drag to copy, Command-D to duplicate. Use Command-X to cut or Command-C to copy one or more items, then Command-V to paste. Cut leaves each original in place until pasted. |
 | Arrange icons | Drag to a free spot in icon view. Special > Clean Up resets positions. |
 | Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop to create an alias. The original stays in place. Command-M makes an alias in the current folder. |
 | Use an alias | Double-click the arrow-badged icon to launch its target. Moving the original can break the symbolic link. Sending the alias to Trash leaves the original intact. |
