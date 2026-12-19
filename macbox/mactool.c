@@ -1019,8 +1019,20 @@ int main(int argc, char **argv)
 			begin(&b, RTB_T_LAUNCH);
 			fstr(&b, RTB_F_NAME, argv[1]);
 			Reply r = transact(&b, 30);
-			exit_for(r.status);
-			return 0;
+			if (r.status == RTB_E_MAC) {
+				uint32_t pos = 0;
+				unsigned tag, n;
+				const unsigned char *data;
+				while (next_field(&r, &pos, &tag, &data, &n)) {
+					if (tag != RTB_F_VALUE || !n || n > 255) continue;
+					unsigned i = 0;
+					while (i < n && data[i] >= 32 && data[i] <= 126) i++;
+					if (i != n) continue;
+					fprintf(stderr, "%s: %.*s\n", prog, (int)n, data);
+					return X_UNAVAIL;
+				}
+			}
+			return exit_for(r.status);
 		}
 		if ((!strcmp(name, "apple") || !strcmp(name, "panel")) && (argc == 2 || (argc == 3 && !strcmp(argv[1], "--mac")))) {
 			Buf b = {0};

@@ -1146,6 +1146,54 @@ static void Catalog(short vol, long parent, long system, unsigned char *path, in
 	}
 }
 
+/* Match only surveyed builds (creator and resource fork length). Leave
+   unknown applications and inconclusive probes to the application's UI. */
+static Boolean LaunchBlocked(FSSpec *spec)
+{
+	enum { undefinedSelector = -5551 }; /* gestaltUndefSelectorErr */
+	CInfoPBRec pb = {0};
+	pb.hFileInfo.ioNamePtr = spec->name;
+	pb.hFileInfo.ioVRefNum = spec->vRefNum;
+	pb.hFileInfo.ioDirID = spec->parID;
+	if (PBGetCatInfoSync(&pb) || (pb.hFileInfo.ioFlAttrib & 16) ||
+	    pb.hFileInfo.ioFlFndrInfo.fdType != 'APPL') return false;
+
+	OSType creator = pb.hFileInfo.ioFlFndrInfo.fdCreator;
+	long size = pb.hFileInfo.ioFlRLgLen;
+	long version, attr;
+	const char *message;
+	Boolean coaster = creator == 'rC#1' && size == 327390;
+	if (coaster || (creator == 'Ch%T' && size == 606272)) {
+		if (Gestalt('sysv', &version) || version >= 0x0800) return false;
+		OSErr err = Gestalt('appr', &attr);
+		if (!err && (attr & 1)) {
+			if (!coaster) return false;
+			err = Gestalt('apvr', &version);
+			/* Appearance 1.0 has appr but no apvr selector. */
+			if (!err && version >= 0x0101) return false;
+		}
+		if (err && err != undefinedSelector) return false;
+		message = coaster ? "Coaster requires Appearance Manager 1.0.1 or Mac OS 8."
+		                  : "CronoTask requires Appearance Manager or Mac OS 8.";
+	} else if ((creator == 'dPnt' && size == 802971) ||
+	           (creator == 'ScrM' && size == 67060) ||
+	           (creator == 'SCPL' && size == 599976)) {
+		OSErr err = Gestalt('qtim', &version);
+		if (err ? err != undefinedSelector : version != 0) return false;
+		if (creator == 'SCPL') {
+			Log("SoundApp: optional QuickTime features unavailable");
+			return false;
+		}
+		message = creator == 'dPnt' ? "ImageViewer requires QuickTime."
+		                            : "ScreenMovie requires QuickTime.";
+	} else return false;
+
+	Log(message);
+	ReplyField(RTB_F_VALUE, message, strlen(message));
+	ReplySend(RTB_E_MAC);
+	return true;
+}
+
 static void Serve(long len)
 {
 	if (!ParseRequest(len)) return;
@@ -1196,6 +1244,7 @@ static void Serve(long len)
 			ReplySend(RTB_E_PROTO);
 			return;
 		}
+		if (launch && LaunchBlocked(&spec)) return;
 		/* Let the Finder resolve aliases, folders and desk accessories.
 		 * OpenDeskAcc alone only works from an active application's menu. */
 		OSType finder = 'MACS';

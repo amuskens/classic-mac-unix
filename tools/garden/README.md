@@ -85,3 +85,32 @@ Lite, Chipmunk BASIC, ClipsPad, iCalc, Calculator II and Edit II. Inspect
 the reviewed report, including File Buddy installation and license dialogs,
 were supervised separately. The script does not agree to terms or register
 software.
+
+## Launch regression checks
+
+Run `python3 tools/garden/garden.py check` to repeat the two crash cases
+(082 and 083) on the current build. Explicit numbers select other apps.
+Unlike `test`, this exits nonzero on a MacBox signal, a system error box,
+a missing Finder launch event, or a missing client or window under the
+staged application name at the final sample. Apps that rename their
+window or quit normally may fail this check. Review the screenshots for
+startup dialogs. The check covers only the launch interval.
+
+The `requirement` column in observations.csv records messages from the
+Linux Toolbox agent. To exercise the checks, rebuild the Linux userland
+and install the rebuilt Linux Toolbox on the test disks before running
+`python3 tools/garden/garden.py test 15 18 38 70 72`. On a System 7.5.3
+guest without either extension, expect the following results.
+
+| Survey IDs | Expected behaviour |
+| --- | --- |
+| 015, 018 | Coaster needs Appearance Manager 1.0.1 and CronoTask needs Appearance Manager. Both also accept Mac OS 8. |
+| 038, 070 | ImageViewer and ScreenMovie stop before the Finder event and report that QuickTime is required. |
+| 072 | SoundApp logs a warning about optional QuickTime features and proceeds to Finder. |
+
+These rules apply to `mactool launch` and match the surveyed APPL creator
+and resource fork length. This is a heuristic. Other builds, aliases,
+and launches made directly inside the Mac may bypass it. The agent checks
+the running guest with Gestalt. An inconclusive probe leaves the decision
+to the app. A positive QuickTime probe does not verify individual codecs.
+The checks do not install extensions or change the historical results.
