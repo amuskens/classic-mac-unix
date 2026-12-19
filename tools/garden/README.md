@@ -1,0 +1,87 @@
+# Copland 68k application survey
+
+This is a fixed sample of 100 distinct classic applications from the
+[Macintosh Garden public repository](https://macintoshgarden.org/forum/public-access-file-repository).
+The sample favours small, self-contained utilities, editors, graphics,
+science and network clients. It includes fat applications and one dedicated
+installer. It cannot predict compatibility across the whole Garden.
+
+## Run
+
+From the repository root on macOS, use Python 3.10+, unar, QEMU with q800
+support, qemu-img and sips. Build Copland with `scripts/build.sh` and prepare
+the [System 7.5.3 disks](../../docs/system753.md) for the VM steps. Listing and
+fetching need only Python and the adjacent CSV manifest.
+
+```sh
+python3 tools/garden/garden.py list
+python3 tools/garden/garden.py fetch
+python3 tools/garden/garden.py test --jobs 2
+python3 tools/garden/garden.py exercise --jobs 2
+python3 tools/garden/garden.py summary
+```
+
+Append numbers to select specific apps, for example
+`python3 tools/garden/garden.py test 6 13 36`. Use the software according
+to its terms. No application, ROM, license key or System disk is distributed.
+The script uses one public FTP session, checks sizes and SHA-256 against
+the surveyed archives, and reuses matching files in `out/garden/files`.
+Checksums identify the tested bytes and do not establish publisher authenticity.
+If the mirror changes a file, check it independently before changing the manifest.
+
+The harness extracts archives on the host with unar. It checks the chosen
+APPL for CODE 0 and a nonzero segment. It stages the package including data
+files, resource forks and Finder metadata in a fresh guest under
+`~/Mac/Applications/Test`. It normalizes filenames to a restricted ASCII
+subset and 31 characters. Renaming a companion file can affect an app.
+The initial sweep used AppleDouble metadata. A follow-up added native macOS
+FinderInfo for data-only files after Anagrams failed to find its dictionaries.
+That fix is included in the script.
+
+Each run boots an isolated q800 with 128 MiB of Linux RAM, 800×600 indexed
+8-bit video, restricted QEMU networking and fresh qcow2 overlays. It calls
+Finder's `desk-import app` as the desktop user. The shared console Mac is
+not started. These are private MacBox cold launches. The test stops the
+disposable VM after capturing the screens and logs. It does not exercise
+shutdown, the native archive expander or long-term persistence.
+
+## Read the results
+
+[results.csv](results.csv) contains the reviewed findings for Copland
+`7a864b2`. The initial sweep recorded two screenshots per application and
+a final desktop process report. The later screenshot was normally taken
+about six seconds after observing the launch event, with extra time for
+the pilot and some retries. All 100 launch events reached Finder. This
+alone does not demonstrate a working application.
+
+| Outcome | Count | Evidence |
+| --- | ---: | --- |
+| action | 20 | A specific interaction or computation produced the observed result |
+| ui | 32 | An app interface, document or task dialog appeared |
+| prompt | 17 | Only a startup, registration or other preliminary screen confirmed |
+| warning | 11 | A limitation or dependency warning appeared |
+| blocked | 10 | Startup or use blocked by an error, dependency or account requirement |
+| unclear | 3 | Insufficient evidence beyond menus or an ambiguous panel |
+| installer | 1 | File Buddy completed installation but required a catalog rescan |
+| error | 3 | Mac OS system error in the guest |
+| crash | 2 | MacBox SIGSEGV in Mac code |
+| forcequit | 1 | Force Quit alert without a confirmed process crash |
+
+The outcomes include follow-up checks. They do not certify every feature.
+In particular the network was restricted, no remote service was tested,
+and no printer, microphone, CD or floppy was attached. Physical 68030 and
+68040 systems were not tested.
+
+Each `test` run writes `out/garden/NNN/{early.png,late.png,result.log,serial.log}`.
+The generated `observations.csv` records technical signals only. Inspect
+the screenshots for dialogs and crash alerts. Exit status zero means the
+harness captured evidence. It does not mean every app worked. Re-running
+a selected ID replaces its disposable artifacts. Run `summary` to rebuild
+the full observations table.
+
+The optional `exercise` step sends fixed input in separate guests for BBEdit
+Lite, Chipmunk BASIC, ClipsPad, iCalc, Calculator II and Edit II. Inspect
+`out/garden/probe-NNN/after.png` for text, 123 or 5. Other follow-ups in
+the reviewed report, including File Buddy installation and license dialogs,
+were supervised separately. The script does not agree to terms or register
+software.

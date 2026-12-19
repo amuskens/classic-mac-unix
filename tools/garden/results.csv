@@ -1,0 +1,101 @@
+id,application,outcome,observation
+001,Address Pad,warning,Reached address book after dismissing missing Internet Config 2 warning.
+002,Anagrams,ui,Initially reported empty Word Lists. Preserving FinderInfo on data-only dictionaries restored the workspace.
+003,VSE Animation Maker 3.2.2,prompt,VSE startup and registration screen.
+004,Atom in a Box 68k,action,Selected Not Yet and observed the orbital visualization and plots.
+005,Audiocorder,error,MacBox logged “system error box up”. Copland stayed at Opening.
+006,BBEdit Lite,action,Chose New and typed Copland test 123 into the document.
+007,BeachText 2.0.2:68K,prompt,Shareware reminder.
+008,Bertrand16(68K),warning,Accepted the license in the disposable VM. Bertie Font missing.
+009,BitMapMusic 1.0,ui,Score and note palette.
+010,CalConvert FAT,action,Decimal field accepted 255. Conversion not verified.
+011,CatFinder 2.1.5 68K,ui,Try It opened the catalog window and first-run disk prompt.
+012,CGMiniViewer v2.0b47,action,Initially grey. Command-O displayed the file chooser.
+013,chipmunk-basic-3.2.8,action,Ran PRINT 123 and verified output 123 and a fresh prompt.
+014,ClipsPad.68k,action,Typed Copland test 123. Editor showed 16 characters and three words.
+015,Coaster 68K,blocked,Requires Mac OS 8 or Appearance 1.0.1.
+016,Coffee Timer,ui,Timer displayed a countdown.
+017,Coloristic,ui,Magnifier and RGB values.
+018,CronoTask.68k,blocked,Requires Appearance or Mac OS 8.
+019,DataThief II 68K,ui,Plot workspace and tools.
+020,Decoder 2.1,ui,Decoder Status window asks for files.
+021,Disinfectant,ui,Scan and Disinfect controls. No disk scan run.
+022,DiskSurveyor 2.5 68K,prompt,Registration and trial screen.
+023,DiskTracker 1.0.3,ui,Not Yet opened an empty Untitled catalog.
+024,Eudora Light,warning,Map location warning for mail date headers.
+025,Fancy Clock 68K,ui,Green digital clock.
+026,File Buddy 5.3.8 68K Installer,installer,"Easy Install succeeded. No shortcut after Quit or Restart. Reopening the disk and rescanning recovered the shortcut, which brought File Buddy 5.3.8 menus to the front."
+027,FindText 1.3.2 (FAT),ui,Dismissed the shareware reminder and reached search controls.
+028,FlowChart Maker.68k,ui,Later opened a new flowchart canvas with rulers.
+029,Fresnel Explorer 68k,ui,Computed diffraction pattern and controls.
+030,GBMac 0.9.5-68k,ui,Emulator window. No ROM loaded.
+031,GraphicConverter,action,Dismissed registration and Command-O opened the preview chooser.
+032,Gif•gIf•giF 1.24 (680x0),blocked,Reports read-only media and asks for a writable copy.
+033,Grackle68k 0.0.9ß,unclear,File menu only. No document window.
+034,Hotline Client 1.2.3 68K,blocked,"Transport support missing, ID 8/110."
+035,HypnOptic Classic 2.0.1 FAT,ui,Classic module drew full-screen checkerboard.
+036,iCalc (68K),action,Entered 2 + 3 and verified 5.
+037,Icon Archiver FAT,prompt,Registration over icon collection window.
+038,ImageViewer 4.42 68K,blocked,Requires QuickTime.
+039,iOrganize 68K US,warning,About dialog followed by an outdated-version message.
+040,ircle 3.1 Am. English 68k,prompt,Accepted the license in the disposable VM and reached the startup graphic.
+041,Jot-A-Lot FAT,blocked,Operation cancelled due to low application memory.
+042,Label it! ZIP v1.3,ui,Untitled label with Title and Content fields.
+043,LinkPad,prompt,Welcome dialog over LinkPad window.
+044,List Files FAT,action,Command-O opened a folder picker.
+045,Log Watcher.68k,prompt,Registration countdown.
+046,MacBinary III+ Decoder,action,Command-O opened a file picker.
+047,MacCVSClient 68K,warning,Scrapbook and project windows with MacTCP version error.
+048,MacEyes FAT,action,Eyes appeared after moving the pointer across the desktop.
+049,MacIRC 68K,ui,"Server, names and connections windows. No IRC connection attempted."
+050,MacTar.68k,unclear,MacTar menus only. Command-O produced no visible dialog.
+051,MacUnACE 68K,ui,Argument dialog with console and file options.
+052,MacVerter Metric 2.3 fat,ui,Metric conversion grid.
+053,MailCall,prompt,Registration over MailCall tabs.
+054,Mailstrom 68K,warning,Chose offline mode and reached the missing preferences dialog.
+055,MandelBrain68K NoFPU,action,Dismissed the FPU advisory and observed a rendered Mandelbrot set.
+056,md5classic FAT,ui,Empty checksum window with insertion point.
+057,MediaSizer FAT,unclear,MediaSizer menus with UpWare panel.
+058,MorseDec68K,error,System bomb reports an unimplemented trap.
+059,MPEGAud FAT,prompt,MPEG Audio Coder startup graphic.
+060,MR Browser 68K v0.39,blocked,Account PIN required. No sign-in attempted.
+061,Name Finder FAT,action,Command-O listed the bundled names files.
+062,NetScrawl 1.0 68K,blocked,"Transport support missing, ID 8/110."
+063,NiftyTelnet,ui,New Connection dialog with hostname and shortcuts.
+064,NPD 1.2 68K,ui,Cancelled registration and reached Mixed notes.
+065,Painting,prompt,New canvas and tools appeared behind a second registration prompt.
+066,Petri 1.0.1 (68K),action,Confirmed the setup and created a new dish.
+067,Photonick(68K),forcequit,Application - Force Quit alert on startup.
+068,PowerXplorer FAT,ui,Resolution chooser and controls.
+069,RealView 2.6.6 (68k),prompt,Trial reminder with Later button.
+070,ScreenMovie Fat 1.5,blocked,QuickTime is needed.
+071,Snak 1.4.1 68K,ui,Selected Not Yet and reached an offline IRC window.
+072,SoundApp Fat,warning,Information screen reports QuickTime features disabled.
+073,SurfSim 1.0 (68K),ui,Selected Not Yet and reached the mixer. Audio output untested.
+074,T-Minus Ten,error,"MacBox logged opcode FECF, Mac exception vector 2C and system error box. Copland stayed at Opening."
+075,NCSA Telnet 2.7b4 (68K),warning,MacTCP resolver unavailable. Hostnames will not work.
+076,Tess 1.41 (680x0),ui,Language picker responded and menus appeared. No drawing tested.
+077,TileEater for 68K,action,Command-O opened a file picker.
+078,TypeShuffler,prompt,About dialog.
+079,Verifile FAT,ui,Log asks for a file for CRC calculation.
+080,Vremya,warning,Geographic location unset in Map. Did not set the clock.
+081,WannaBe 68K,ui,Rendered the local About page with links.
+082,WebWarrior68k,crash,"MacBox SIGSEGV in Mac code at PC 0x68, address 0xfffffffc. Finder remained."
+083,what URL?! 68k,crash,"MacBox SIGSEGV in Mac code at PC 0x68, address 0xfffffff6. Finder remained."
+084,YOOZ US,warning,Requests printer selection in Chooser.
+085,ZipIt,prompt,Registration and trial choice.
+086,Calculator II,action,Entered 2 + 3 and verified 5.
+087,CalcWorks,prompt,Registration over calculator.
+088,Clockometer v2.0.3,warning,Detects Motorola 68040 but reports unknown MHz.
+089,DiskDup+,prompt,Shareware reminder above disk copy options. No writes attempted.
+090,Edit II,action,Typed Copland test 123 into the untitled document.
+091,Fetch 2.1.2,blocked,Error -98 at startup. Acknowledging left a grey rectangle.
+092,FileTyper,action,Command-O opened the file and folder picker with Get Info.
+093,Fractal Artist 1.6.4,action,Command-N displayed the Mandelbrot Set chooser.
+094,GifBuilder,ui,Frames list and untitled GIF preview.
+095,GIFConverter 2.3.4,prompt,Registration screen.
+096,HexEdit68k,ui,"Open dialog with Data, Resource and Auto choices."
+097,JPEGView,ui,Introduction in JPEGView Help.
+098,MacDraw,ui,Untitled document with drawing tools.
+099,MacGzip,prompt,Startup information and license text. Compression untested.
+100,ResEdit,action,Command-O reached the resource file chooser.
