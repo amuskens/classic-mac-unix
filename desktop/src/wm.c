@@ -267,7 +267,15 @@ static int tracking = TR_NONE;
 static Win *track_win;
 static int drag_dx, drag_dy, drag_moved, growing;
 static Rect drag_outline;
-static int spring_stage, finder_scroll;
+/* Event 0 is idle. Two off/on pulses precede the spring-open request.
+ * Send at most one phase per tick so a slow machine still shows the flash. */
+static const struct { int code, delay; } spring_events[] = {
+	{DESK_DRAG_LEAVE, 0}, {DESK_DRAG_OVER, 250}, {DESK_DRAG_RAISE, 175},
+	{DESK_DRAG_BLINK, 95}, {DESK_DRAG_OVER, 95},
+	{DESK_DRAG_BLINK, 95}, {DESK_DRAG_OVER, 95}, {DESK_DRAG_OPEN, 0}
+};
+enum { SPRING_DONE = sizeof spring_events / sizeof spring_events[0] };
+static int spring_stage, spring_x, spring_y, spring_trash, finder_scroll;
 static uint32_t spring_due;
 /* A spring-loaded Finder window changes focus without ending the source
  * drag. All other focus changes still balance the old client's input. */
@@ -1167,7 +1175,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	 * owns the click, even when the new window is already frontmost. */
 	int folder = tracking == TR_CONTENT && (track_win->flags & DESK_WF_FINDER) &&
 	             (flags & DESK_WF_GROW) && (flags & DESK_WF_FINDER) && track_win->cl == cl;
-	int spring = folder && spring_stage > DESK_DRAG_OPEN;
+	int spring = folder && spring_stage == SPRING_DONE;
 	if (spring) {
 		x = wm_ptr_x - w/2;
 		y = wm_ptr_y - h/2;
@@ -1235,6 +1243,7 @@ void wm_destroy(Win *w)
 		if (next && next->nrects) paint(next->rects[0]);
 	}
 	if (track_win == w) {
+		spring_stage = spring_trash = 0;
 		if (tracking == TR_DRAG || tracking == TR_CONTENT)
 			outline_hide();
 		tracking = TR_NONE;
@@ -1880,6 +1889,15 @@ static void motion_start(Rect from, Rect to, int reveal_id)
 }
 
 static Win *window_at(int x, int y);
+static void trash_highlight(int active)
+{
+	if (spring_trash == active) return;
+	spring_trash = active;
+	Dock d;
+	dock_layout(&d);
+	paint(rect_make(tile_center(&d, d.n-1)-d.pitch/2, d.box.y0, d.pitch, 47));
+}
+
 static void send_mouse(Win *w, int kind, int button, uint32_t now)
 {
 	struct desk_event ev;
@@ -1908,6 +1926,18 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 			ev.value = target->id;
 			ev.x = wm_ptr_x - target->content.x0;
 			ev.y = wm_ptr_y - target->content.y0;
+		}
+		if (kind == DESK_EV_MOUSE_MOVE && !finder_scroll)
+			trash_highlight(ev.value == DESK_DROP_TRASH && button != DESK_DRAG_LEAVE &&
+			                button != DESK_DRAG_BLINK && button != DESK_DRAG_OPEN);
+		/* A window clamped above the Dock can put its bottom border
+		 * under the stationary pointer. Keep the actual Finder window ID
+		 * and mark the chrome as outside. Only the sprung view accepts it. */
+		if (kind == DESK_EV_MOUSE_UP && !ev.value && spring_stage == SPRING_DONE &&
+		    target && target->cl == w->cl && wm_ptr_y == target->content.y1 &&
+		    wm_ptr_x >= target->content.x0 && wm_ptr_x < target->content.x1) {
+			ev.value = target->id;
+			ev.y = -1;
 		}
 	}
 	ev.time_ms = now;
@@ -1949,18 +1979,22 @@ static void pointer_moved(uint32_t now)
 			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
 		} else if (track_win->flags & DESK_WF_FINDER) {
 			if (motion.step && !spring_stage) break;
+			if (spring_stage && spring_stage < SPRING_DONE &&
+			    abs(wm_ptr_x-spring_x) + abs(wm_ptr_y-spring_y) <= 4) break;
 			motion_finish();
 			outline_hide();
 			if (autohide && (wm_ptr_y == wm_screen->h - 1 || wm_ptr_y < wm_screen->h - 67)) {
 				int next = wm_ptr_y == wm_screen->h - 1;
 				if (reveal != next) { reveal = next; paint(dock_area()); }
 			}
-			if (spring_stage > DESK_DRAG_OVER)
+			if (spring_stage > 1)
 				send_mouse(track_win, DESK_EV_MOUSE_MOVE, DESK_DRAG_LEAVE, now);
 			spring_stage = 0;
 			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6) {
 				context.id = 0;
-				spring_stage = DESK_DRAG_OVER;
+				spring_x = wm_ptr_x;
+				spring_y = wm_ptr_y;
+				spring_stage = 1;
 				spring_due = now + 90;
 				outline_show(rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32));
 			}
@@ -2502,6 +2536,8 @@ void wm_button(int button, int down, uint32_t now)
 		context.released = 1;
 		w->button_down = 0;
 		send_mouse(w, DESK_EV_MOUSE_UP, button, now);
+		trash_highlight(0);
+		spring_stage = 0;
 		break;
 	}
 	update_cursor_visibility();
@@ -2594,7 +2630,9 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	if (overview && value) { ov_key(code,mods); return; }
 	if (value && tracking == TR_CONTENT && (track_win->flags & DESK_WF_FINDER)) {
 		if (code == 1) { /* Escape cancels a Finder drag without sending a drop. */
+			motion_finish();
 			outline_hide();
+			trash_highlight(0);
 			context.id = spring_stage = 0;
 			tracking = TR_NONE;
 			release_input(track_win);
@@ -2850,7 +2888,7 @@ int wm_timeout(uint32_t now)
 		int d = motion.next ? (int)(motion.next - now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
 	}
-	if (tracking == TR_CONTENT && spring_stage && spring_stage <= DESK_DRAG_OPEN) {
+	if (tracking == TR_CONTENT && spring_stage && spring_stage < SPRING_DONE) {
 		int d = (int)(spring_due - now);
 		if (d < t) t = d < 0 ? 0 : d;
 	}
@@ -2891,11 +2929,12 @@ void wm_tick(uint32_t now)
 	}
 	if (tracking == TR_CONTENT && context.id && context.flags &&
 	    (int)(now - context.time) >= DOCK_HOLD_MS) context_open();
-	if (tracking == TR_CONTENT && spring_stage && spring_stage <= DESK_DRAG_OPEN &&
+	if (tracking == TR_CONTENT && spring_stage && spring_stage < SPRING_DONE &&
 	    (int)(now - spring_due) >= 0) {
-		send_mouse(track_win, DESK_EV_MOUSE_MOVE, spring_stage, now);
-		spring_due = now + (spring_stage == DESK_DRAG_OVER ? 310 :
-		                    spring_stage == DESK_DRAG_RAISE ? 250 : 100);
+		int event = spring_events[spring_stage].code;
+		if (!wm_effects && event == DESK_DRAG_BLINK) event = DESK_DRAG_OVER;
+		send_mouse(track_win, DESK_EV_MOUSE_MOVE, event, now);
+		spring_due = now + spring_events[spring_stage].delay;
 		spring_stage++;
 	}
 	if (tracking == TR_DOCK && !popup.visible && !popup.cancel &&

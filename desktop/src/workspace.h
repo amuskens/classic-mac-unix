@@ -291,6 +291,16 @@ static void draw_dock(Rect clip)
 		int kind = j == d.n-1 ? TILE_TRASH : j >= d.divider ? TILE_MINI :
 		           j == 0 ? TILE_FINDER : j == 1 ? TILE_OVERVIEW : j == 2 ? TILE_TERM : TILE_APP;
 		tile_art(pixels, a, kind, bg);
+		if (kind == TILE_TRASH && spring_trash) {
+			/* Lift the lid and darken the can, including on 1-bit screens. */
+			Surface bin;
+			surface_init(&bin, pixels, 32, 32, 32);
+			gfx_fill(&bin, rect_make(0,0,32,8), bg);
+			gfx_fill(&bin, rect_make(6,8,20,23), C_BLACK);
+			for (int k = 10; k <= 22; k += 4) gfx_vline(&bin,k,11,27,C_WHITE);
+			gfx_fill(&bin, rect_make(3,2,26,4), C_BLACK);
+			gfx_fill(&bin, rect_make(12,0,8,2), C_BLACK);
+		}
 		Rect part = rect_isect(clip, rect_make(left, top, size, size));
 		if (!rect_empty(part) && a->pin >= 0 && size > 32 && size <= 40 && gfx_screen_bits >= 8) {
 			const uint8_t *zoom = dock_zoom(a->pin, pixels, size);
