@@ -109,7 +109,7 @@ The default `full` keeps the source configuration. On the supplied disk
 disabled folders. `network` retains MacTCP, and `printing` retains ImageWriter.
 Use the corresponding `#@set` tag and disk in each profile. These sets
 do not configure Linux connectivity or printer hardware. Each app, user,
-depth, RAM size and set has its own desktop snapshot, built on first use.
+depth, RAM size and set has its own desktop snapshot, built on first use or [prepared while idle](snapshots.md#preparing-desktop-apps-before-first-use).
 Apps can share a frozen base disk. Independent processes still use separate
 guest RAM. Use `macbox-app --forget APP` when replacing the underlying image.
 

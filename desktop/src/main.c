@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
+int snapshots_main(int argc, char **argv);
 int desk_term_main(void);
 int desk_finder_main(void);
 int desk_server_main(int argc, char **argv);
@@ -29,6 +30,7 @@ int main(int argc, char **argv)
 		argc--;
 		argv++;
 	}
+	if (!strcmp(name, "snapshots")) return snapshots_main(argc, argv);
 	if (!strcmp(name, "netmount") && argc == 1) return netmount_main();
 	if (!strcmp(name, "app-size")) return argc == 2 ? mac_app_size(argv[1]) : 1;
 	if (!strcmp(name, "box-settings") || !strcmp(name, "box-route")) return box_request(argc, argv);

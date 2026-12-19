@@ -10,6 +10,9 @@
 #                                   frame buffer, only for the console's user
 #                                   (owner of /dev/tty1) when nothing else has
 #                                   the screen; else without a screen
+#   doas /usr/sbin/macbox-app APP --prepare
+#                                   prepare the current desktop variant only
+#                                   (synchronous, never starts a clone)
 #   doas /usr/sbin/macbox-app APP --open REL [--fg]
 #                                   start APP and have it open the document
 #                                   REL, a path relative to the profile's
@@ -113,6 +116,14 @@ case "$cmd" in
     a=${2:-}
     okname "$a" || die "bad application name '$a'"
     if [ "$cmd" = --forget ]; then
+        exec 9>/run/macbox/prepare.lock
+        flock -n 9 || die "wait for preparation to finish"
+        for busy in /run/macbox/app$uid-"$a"-[0-9].claim; do
+            [ -d "$busy" ] || continue
+            owner=$(cat "$busy/pid" 2>/dev/null)
+            [ -n "$owner" ] && [ ! -d "/proc/$owner" ] && continue
+            die "quit $a before removing its snapshots"
+        done
         for d in "$top/$caller/snap/$a" "$top/$caller/snap/$a-set-"* "$top/$caller/snap/$a-screen-set-"* "$top/$caller/snap/$a-screen" "$top/$caller/snap/$a-desk" \
                  "$top/$caller/snap/$a-desk-16" "$top/$caller/snap/$a-desk-32" "$top/$caller/snap/$a-desk-"*"-ram"[0-9]*; do
             [ -d "$d" ] && [ ! -L "$d" ] || continue
@@ -121,6 +132,8 @@ case "$cmd" in
                 rm -f -- "$f" && echo "macbox-app: removed $f"
             done
         done
+        status=/run/macbox/prepare-$uid
+        if [ -f "$status" ] && [ "$(cut -d' ' -f1 "$status")" = "$a" ]; then rm -f "$status"; fi
         exit 0
     fi
     n=0
@@ -132,23 +145,27 @@ case "$cmd" in
     done
     [ $n -gt 0 ] || die "$a is not running"
     exit 0;;
-''|-*) die "usage: doas /usr/sbin/macbox-app APP [--fg] [--screen] [--open REL] | --stop APP | --forget APP | macbox-app --list";;
+''|-*) die "usage: doas /usr/sbin/macbox-app APP [--fg] [--screen] [--open REL] | APP --prepare | --stop APP | --forget APP | macbox-app --list";;
 esac
 
 whoasked "$cmd"
 app=$cmd
 okname "$app" || die "bad application name '$app'"
-fg= screen= opendoc=
+fg= screen= opendoc= prepare=
 shift
 while [ $# -gt 0 ]; do
     case $1 in
     --fg) fg=1;;
+    --prepare) prepare=1;;
     --screen) screen=1;;
     --open) [ $# -ge 2 ] && [ -n "$2" ] || die "--open needs a path"; opendoc=$2; shift;;
     *) die "unknown option $1";;
     esac
     shift
 done
+if [ -n "$prepare" ] && [ -n "$screen$opendoc$fg" ]; then
+    die "--prepare cannot open documents or take other launch options"
+fi
 conf=$apps/$app
 [ -f "$conf" ] && [ ! -L "$conf" ] || die "no application '$app' ($conf)"
 [ "$(stat -c %u "$conf")" = 0 ] || die "$conf must belong to root (macbox reads it as root)"
@@ -252,7 +269,7 @@ trap 'rm -rf -- "$claim"' EXIT
 # (macbox's MACBOX_ settings from the kernel command line first, as
 # macbox-run; never the desktop ones)
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
-unset MACBOX_DESKTOP MACBOX_DESKTOP_DEPTH MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
+unset MACBOX_PRELOAD MACBOX_DESKTOP MACBOX_DESKTOP_DEPTH MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
 desk=
 if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
    [ "$(stat -c %u /run/desk)" = 0 ] && [ "$(stat -c %u /run/desk/socket)" = "$uid" ]; then
@@ -285,6 +302,7 @@ case "$setname" in
     minimal|printing|network) variant=$variant-set-$setname;;
     *) die "unknown component set $setname";;
 esac
+[ -z "$prepare" ] || [ -n "$desk" ] || die "--prepare needs your desktop session"
 sd=$top/$caller/snap/$variant
 ld=$top/$caller/launch/$app-$n
 userdir "$sd"; userdir "$ld"
@@ -310,7 +328,13 @@ common="--config $conf --user $caller --nolinuxterminal true --statedir $top/$ca
 
 # One macbox; returns its exit status
 macbox_run() {
-    nice -n 5 /usr/bin/macbox "$@" &
+    if [ -n "$prepare" ]; then
+        # A first-run dialog or a failed snapshot must never leave a hidden
+        # Mac running. BusyBox timeout execs the command at the same PID.
+        timeout -k 10 240 nice -n 15 /usr/bin/macbox "$@" 9>&- &
+    else
+        nice -n 5 /usr/bin/macbox "$@" &
+    fi
     echo $! > "/run/macbox/$id.pid"
     wait $!
 }
@@ -344,6 +368,59 @@ take_lock() {
     ( set -C; echo "$id" > "$taking" ) 2>/dev/null
 }
 
+# Preparation uses exactly the desktop launcher's profile, size, display,
+# delta and sandbox. Serialize across profiles on small machines. Keep
+# cache accounting unprivileged because the user owns variant contents.
+if [ -n "$prepare" ]; then
+    exec 9>/run/macbox/prepare.lock
+    flock -n 9 || die "another snapshot is being prepared"
+    status=/run/macbox/prepare-$uid
+    report() { echo "$app $variant $*" > "$status"; echo "macbox-app: $app $*"; }
+    defer() { report "Deferred - $*"; exit 75; }
+    complete() {
+        [ -f "$snap" ] && [ ! -L "$snap" ] && [ -s "$snap" ] || return 1
+        j=0
+        while [ "$j" -lt "$ndisks" ]; do
+            layer=$snap.layer
+            [ "$j" = 0 ] || layer=$layer.$j
+            [ -f "$layer" ] && [ ! -L "$layer" ] && [ -s "$layer" ] || return 1
+            j=$((j + 1))
+        done
+    }
+    if complete; then report "Cached"; exit 0; fi
+    # Reserve guest RAM, display storage and Linux headroom. Reserve
+    # twice the RAM size for the save, plus the layer and free space.
+    avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    [ "${avail:-0}" -ge $((ram * 1024 + MACBOX_DESKTOP_DEPTH * 96 + 4096)) ] || defer "low memory"
+    free=$(df -Pk "$top" | awk 'END {print $4}')
+    need=$((ram * 2048 + 4096))
+    [ "${free:-0}" -ge $((need + 8192)) ] || defer "low disk space"
+    used=$(su "$caller" -c "du -sk $top/$caller/snap") || defer "cannot measure cache"
+    [ "${used%%[[:space:]]*}" -le $((131072 - need)) ] || defer "128 MiB cache budget"
+    # Mark the producer before publishing the variant lock. A foreground
+    # launch can then wait for this producer instead of cold-booting twice.
+    touch "$claim/preparing" || die "cannot mark preparation"
+    take_lock || defer "snapshot busy"
+    if complete; then rm -f "$taking"; report "Cached"; exit 0; fi
+    export MACBOX_PRELOAD=1
+    report "Preparing"
+    log=/var/log/macbox-prepare-$caller-$app.log
+    # Keep the producer in this shell, with its real exit status. Use
+    # the standard bounded log writer, never write into the user cache as root.
+    fifo=/run/macbox/$id.logfifo
+    rm -f "$fifo"
+    mkfifo -m 600 "$fifo" || { rm -f "$taking"; die "cannot open log"; }
+    macbox-logcap "$log" 9>&- < "$fifo" &
+    logger=$!
+    take_snapshot > "$fifo" 2>&1
+    result=$?
+    wait "$logger"
+    rm -f "$fifo" "/run/macbox/$id.pid"
+    if [ "$result" = 0 ] && complete; then report "Ready"; exit 0; fi
+    report "Failed - see $log"
+    exit 1
+fi
+
 # A clone of the snapshot, with launch N's own control FIFO (instance
 # app<UID>; macbox extends it by the delta's name to app<UID>-APP-N)
 clone() {
@@ -375,6 +452,19 @@ launch() {
     st=
     [ -z "$desk" ] || echo "macbox-app: $id: in a window of the desktop"
     [ -z "$opendoc" ] || echo "macbox-app: $id: will open $opendoc"
+    producer=
+    if [ -f "$taking" ]; then read -r producer < "$taking"; fi
+    if [ -n "$producer" ] && [ -f "/run/macbox/$producer.claim/preparing" ]; then
+        echo "macbox-app: $id: waiting for $producer to prepare the snapshot"
+        waited=0
+        while [ -e "$taking" ] && [ -f "/run/macbox/$producer.claim/preparing" ]; do
+            [ "$waited" -lt 255 ] || break
+            waited=$((waited + 1))
+            owner=$(cat "/run/macbox/$producer.claim/pid" 2>/dev/null)
+            [ -n "$owner" ] && [ -d "/proc/$owner" ] || break
+            sleep 1
+        done
+    fi
     if [ ! -e "$snap" ]; then
         if ! take_lock; then
             # another launch takes the snapshot: a plain cold boot
