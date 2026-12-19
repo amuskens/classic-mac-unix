@@ -524,6 +524,29 @@ int main(int argc, char **argv)
 	uint8_t *deskbuf = calloc(W, H);
 	Win *desk = wm_create(W, H-20, 0, 20, "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER,
 	                      deskbuf, W, NULL, WK_CLIENT);
+	/* A mounted System Folder must not add guest settings to Finder. */
+	uint8_t *native_menu = malloc(W * H);
+	for (int pass = 0; pass < 2; pass++) {
+		if (pass) {
+			wm_panel_item(&(struct desk_apple_item){.name = "MacTCP"});
+			wm_panel_item(&(struct desk_apple_item){.name = "Monitors"});
+		}
+		move_to(13, 10, &t);
+		wm_button(0, 1, ++t);
+		move_to(70, 60, &t);
+		move_to(205, 60, &t);
+		move_to(245, 124, &t);
+		if (!pass) memcpy(native_menu, pix, W * H);
+		else {
+			CHECK(!memcmp(native_menu, pix, W * H), "guest panels stay out of the Apple menu");
+			shot(dir, "08b-native-panels");
+		}
+		wm_button(0, 0, ++t);
+		CHECK(ncommands && commands[ncommands-1] == CMD_AUDIO, "native Sound remains accessible");
+	}
+	free(native_menu);
+	wm_open_panel("MacTCP");
+	CHECK(commands[ncommands-1] == CMD_TCPIP, "direct MacTCP opens native TCP/IP");
 	wm_select(mac);
 	wm_key(3, 1, 0, DESK_MOD_CTRL, ++t);
 	CHECK(wm_front() == desk, "Space 2 starts with the shared desktop");

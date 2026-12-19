@@ -89,7 +89,6 @@ static const char *const winicon[] = {
 #define WINICON_H 12
 
 #define MAX_ITEMS 32
-#define CMD_PANEL 350
 typedef struct { const char *label; int cmd; int enabled; } MenuItem;
 typedef struct {
 	const char *title;	/* NULL: the emblem; WINDOWS_MENU: the window list */
@@ -100,7 +99,9 @@ typedef struct {
 } Menu;
 
 #include "finder.h"
-static struct desk_apple_item panel_items[MAX_ITEMS];
+/* Allow direct opens from the mounted System Folder without publishing
+ * guest settings in the native Apple menu. */
+static char panel_names[MAX_ITEMS][32];
 static int n_panel;
 static Menu panels;
 static int submenu, panel_hit = -1;
@@ -113,7 +114,7 @@ static int tcp_name(const char *s)
 void wm_open_panel(const char *name)
 {
 	for (int k = 0; k < n_panel; k++)
-		if (!strcmp(panel_items[k].name, name)) {
+		if (!strcmp(panel_names[k], name)) {
 			if (tcp_name(name)) plat_command(CMD_TCPIP);
 			else plat_panel_open(name);
 			return;
@@ -122,7 +123,8 @@ void wm_open_panel(const char *name)
 
 void wm_panel_item(const struct desk_apple_item *item)
 {
-	if (n_panel < MAX_ITEMS) panel_items[n_panel++] = *item;
+	if (n_panel < MAX_ITEMS && strlen(item->name) < sizeof panel_names[0])
+		strcpy(panel_names[n_panel++], item->name);
 }
 
 static int finder, raw, terminal;
@@ -681,9 +683,6 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 		if (on)
 			gfx_fill(s, ir, C_BLACK);
 		int left = ir.x0 + 14;
-		const struct desk_apple_item *a = NULL;
-		if (it->cmd >= CMD_PANEL && it->cmd < CMD_PANEL + n_panel)
-			a = &panel_items[it->cmd - CMD_PANEL];
 		if (it->cmd == CMD_CONTROLS) {
 			for (int j = 0; j < 5; j++)
 				gfx_vline(s, ir.x1 - 11 + j, ir.y0 + 4 + j, ir.y0 + 13 - j, on ? C_WHITE : C_BLACK);
@@ -716,13 +715,6 @@ static void draw_menu(Rect clip, Menu *m, int hit)
 			gfx_vline(s, x, y - 6, y + 7, ink);
 			gfx_hline(s, x - 4, x + 5, y - 3, ink);
 			gfx_hline(s, x - 4, x + 5, y + 3, ink);
-			left = ir.x0 + 26;
-		}
-		if (a) {
-			for (int b = 0; b < 256; b++)
-				if (a->mask[b / 8] & (128 >> (b % 8)))
-					gfx_fill(s, rect_make(ir.x0 + 5 + b % 16, ir.y0 + b / 16, 1, 1),
-						 a->pixels[b] ^ (on ? 255 : 0));
 			left = ir.x0 + 26;
 		}
 		gfx_text(s, left, ir.y0 + 12, it->label,
@@ -1572,7 +1564,6 @@ static void menu_open(int i)
 
 static void show_panels(Rect parent)
 {
-	int max = (wm_screen->h - MENUBAR_H - 3) / ITEM_H;
 	int width = 180;
 	panels.n = 0;
 	panels.items[panels.n++] = (MenuItem){"Linux TCP/IP", CMD_TCPIP, 1};
@@ -1580,14 +1571,6 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"MacBox...", CMD_BOX, 1};
 	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Desktop Patterns...", F_PATTERNS, 1};
 	panels.items[panels.n++] = (MenuItem){"Sound...", CMD_AUDIO, 1};
-	if (n_panel) panels.items[panels.n++] = (MenuItem){"Mac OS console only", 0, 0};
-	for (int k = 0; k < n_panel && panels.n < max && panels.n < MAX_ITEMS; k++) {
-		const char *name = panel_items[k].name;
-		const char *label = tcp_name(name) ? "MacTCP (Mac OS)" : name;
-		int w = gfx_text_width(label, 1) + 42;
-		if (w > width) width = w;
-		panels.items[panels.n++] = (MenuItem){label, CMD_PANEL + k, 1};
-	}
 	int h = panels.n * ITEM_H + 2, y = parent.y0 - 1;
 	if (y + h >= wm_screen->h) y = wm_screen->h - h - 1;
 	panels.box = rect_make(parent.x1, y, width, h);
@@ -2070,8 +2053,6 @@ static void flash_finish(void)
 	} else if (cmd == CMD_CLOSE || cmd == CMD_QUIT) {
 		Win *f = wm_front();
 		if (f && closable(f)) close_window(f);
-	} else if (cmd >= CMD_PANEL && cmd < CMD_PANEL + n_panel) {
-		plat_panel_open(panel_items[cmd - CMD_PANEL].name);
 	} else if (cmd >= CMD_APP && cmd < CMD_APP + MAX_ITEMS) {
 		plat_app(appmenu_label[cmd - CMD_APP]);
 	} else if (cmd >= CMD_WINDOW && cmd < CMD_WINDOW + MAX_ITEMS) {

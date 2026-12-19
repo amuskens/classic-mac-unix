@@ -1523,6 +1523,8 @@ static void menu_items(const char *folder, int type)
 			if (strlen(i->name) > 31)
 				continue;
 			strcpy(m.name, i->name);
+			send(conn.fd, &m, sizeof m, MSG_NOSIGNAL);
+			continue;
 		}
 		if (i->mac.icon) {
 			memcpy(m.pixels, i->mac.icon->small, sizeof m.pixels);
