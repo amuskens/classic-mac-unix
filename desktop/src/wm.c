@@ -1845,12 +1845,11 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 	if (kind == DESK_EV_MOUSE_UP && (w->flags & DESK_WF_FINDER)) {
 		Win *target = window_at(wm_ptr_x, wm_ptr_y);
 		int hit = dock_hit(wm_ptr_x, wm_ptr_y);
-		if (hit >= 0) {
-			Dock d;
-			dock_layout(&d);
-			if (hit == d.n - 1 &&
-			    abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6)
-				ev.value = DESK_DROP_TRASH;
+		Dock d;
+		if (show_dock() && wm_ptr_y >= wm_screen->h - 47 &&
+		    (dock_layout(&d), rect_contains(d.box, wm_ptr_x, wm_ptr_y))) {
+			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6)
+				ev.value = hit == d.n - 1 ? DESK_DROP_TRASH : DESK_DROP_DOCK;
 		} else if (target && target->cl == w->cl && rect_contains(target->content, wm_ptr_x, wm_ptr_y)) {
 			ev.value = target->id;
 			ev.x = wm_ptr_x - target->content.x0;
@@ -1893,6 +1892,10 @@ static void pointer_moved(uint32_t now)
 	case TR_CONTENT:
 		if (track_win->flags & DESK_WF_FINDER) {
 			outline_hide();
+			if (autohide && (wm_ptr_y == wm_screen->h - 1 || wm_ptr_y < wm_screen->h - 67)) {
+				int next = wm_ptr_y == wm_screen->h - 1;
+				if (reveal != next) { reveal = next; paint(dock_area()); }
+			}
 			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6)
 				outline_show(rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32));
 		} else

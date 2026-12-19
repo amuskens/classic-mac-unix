@@ -49,6 +49,7 @@ enum {
 	DESK_BOX_ROUTE,
 	DESK_BOX_SETTINGS, /* request the per-app editor */
 	DESK_PCM, /* a block of audio in either direction */
+	DESK_DOCK_PIN, /* user-added launcher, same payload as DESK_DOCK_ITEM */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -76,12 +77,14 @@ enum {
 
 #define DESK_DOCK_TRASH 0xffff
 #define DESK_DOCK_CONTEXT 1 /* value: reveal a pin or confirm emptying Trash */
+#define DESK_DOCK_UNPIN 2
 #define DESK_DROP_TRASH (-1)
+#define DESK_DROP_DOCK (-2)
 
 /* event kinds */
 enum {
 	DESK_EV_MOUSE_DOWN = 1,	/* x, y in content coordinates; code = button (0 left) */
-	DESK_EV_MOUSE_UP, /* Finder: value = drop window ID, DESK_DROP_TRASH or 0, x/y relative to target */
+	DESK_EV_MOUSE_UP, /* Finder: value = drop window ID, DESK_DROP_* or 0, x/y relative to target */
 	DESK_EV_MOUSE_MOVE,	/* while a button is held in the content, or always for RAW windows */
 	DESK_EV_KEY,		/* code = evdev key code, value 1 down 0 up 2 repeat, ch = ASCII or 0 */
 	DESK_EV_ACTIVATE,	/* the window became the front window */

@@ -948,6 +948,7 @@ static void client_message(int slot)
 			send_msg(c, &answer, sizeof answer, -1);
 		}
 		break;
+	case DESK_DOCK_PIN:
 	case DESK_DOCK_ITEM:
 		if (n == sizeof m.apple && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_DESKTOP)) {
 			m.apple.name[DESK_TITLE_LEN-1] = 0;

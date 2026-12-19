@@ -1508,6 +1508,7 @@ static void key(View *v, struct desk_event e)
 		}
 	}
 }
+#include "finder_dock.h"
 static void mouse(View *v, struct desk_event e, Rect *dirty)
 {
 	int x = e.x, y = e.y;
@@ -1517,10 +1518,11 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		if (v->drag < 0)
 			return;
 		int snapshot = v->drag < v->count && mac_volume(v->items[v->drag].st.st_dev);
-		if (e.value == DESK_DROP_TRASH) {
+		if (e.value == DESK_DROP_DOCK || e.value == DESK_DROP_TRASH) {
 			v->drag = -1;
 			*dirty = rect_make(0, 0, s->w, s->h);
-			action(v, F_TRASH);
+			if (e.value == DESK_DROP_DOCK) pin_selection(v);
+			else action(v, F_TRASH);
 			return;
 		}
 		View *to = lookup(e.value);
@@ -1641,52 +1643,15 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 	v->x = x;
 	v->y = y;
 }
-/* Send only names and flattened icons to the window manager. All HFS
- * parsing is done here, under the session account. */
-static char pins[12][256];
-static int npins;
-static struct timespec pins_time;
-static void menu_items(const char *folder, int type)
+static void panel_items(void)
 {
 	View menu = {.mode = F_NAME};
-	strcpy(menu.path, folder);
+	strcpy(menu.path, MAC_PANELS);
 	scan(&menu);
-	if (type == DESK_DOCK_ITEM) {
-		struct desk_apple_item reset = {.h = {type, sizeof reset, views[0].win->id}};
-		send(conn.fd, &reset, sizeof reset, MSG_NOSIGNAL);
-		npins = 0;
-		pins_time = menu.modified;
-	}
 	for (int k = 0; k < menu.count && k < 32; k++) {
-		Item *i = menu.items + k;
-		struct desk_apple_item m = {.h = {type, sizeof m, views[0].win->id}};
-		if (type == DESK_DOCK_ITEM) {
-			if (npins >= 12)
-				break;
-			if (!i->shortcut && !S_ISDIR(i->st.st_mode) && memcmp(i->mac.type, "APPL", 4) &&
-			    !strstr(i->name, ".macapp"))
-				continue;
-			strcpy(pins[npins++], i->name);
-			snprintf(m.name, sizeof m.name, "%.47s", i->name);
-			char *suffix = strstr(m.name, ".macapp");
-			if (suffix)
-				*suffix = 0;
-		} else {
-			if (strlen(i->name) > 31)
-				continue;
-			strcpy(m.name, i->name);
-			send(conn.fd, &m, sizeof m, MSG_NOSIGNAL);
-			continue;
-		}
-		if (i->mac.icon) {
-			memcpy(m.pixels, i->mac.icon->small, sizeof m.pixels);
-			memcpy(m.mask, i->mac.icon->smask, sizeof m.mask);
-		} else {
-			Surface s;
-			surface_init(&s, m.pixels, 16, 16, 16);
-			icon(&s, i, 0, 0, 1);
-			memset(m.mask, 255, sizeof m.mask);
-		}
+		struct desk_apple_item m = {.h = {DESK_PANEL_ITEM, sizeof m, views->win->id}};
+		if (strlen(menu.items[k].name) > 31) continue;
+		strcpy(m.name, menu.items[k].name);
 		send(conn.fd, &m, sizeof m, MSG_NOSIGNAL);
 	}
 	free_items(menu.items, menu.count);
@@ -1731,9 +1696,10 @@ int desk_finder_main(void)
 	if (open_folder(desktop, 1))
 		return 1;
 	if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev)) {
-		menu_items(MAC_PANELS, DESK_PANEL_ITEM);
+		panel_items();
 	}
-	menu_items(APPS, DESK_DOCK_ITEM);
+	load_pins();
+	refresh_pins();
 	struct desk_event e;
 	for (;;) {
 		int rc = desk_next_event(&conn, &e, network.fd >= 0 ? 100 : 1500);
@@ -1744,7 +1710,7 @@ int desk_finder_main(void)
 			if (network.fd >= 0) continue;
 			if (!stat(APPS, &st) && (st.st_mtim.tv_sec != pins_time.tv_sec ||
 						 st.st_mtim.tv_nsec != pins_time.tv_nsec))
-				menu_items(APPS, DESK_DOCK_ITEM);
+				refresh_pins();
 			for (View *v = views; v < views + WINDOWS; v++)
 				if (v->win && !v->dialog && v->drag < 0) {
 					struct stat st;
@@ -1779,41 +1745,7 @@ int desk_finder_main(void)
 			v->scroll = 0;
 			break;
 		case DESK_EV_DOCK:
-			if (e.value == DESK_DOCK_CONTEXT) {
-				View *folder;
-				int empty = e.code == DESK_DOCK_TRASH;
-				if (!empty && e.code >= npins) break;
-				if (locate_view(empty ? trash : APPS, 0, 0, &folder)) {
-					failure(v);
-					break;
-				}
-				if (empty) action(folder, F_EMPTY);
-				else {
-					scan(folder);
-					for (int j = 0; j < folder->count; j++)
-						if (!strcmp(folder->items[j].name, pins[e.code])) {
-							select_one(folder, j);
-							folder->scroll = j / columns(folder);
-							break;
-						}
-				}
-				draw(folder);
-			} else if (e.code == DESK_DOCK_TRASH) {
-				if (open_folder(trash, 0))
-					failure(v);
-			} else if (e.code < npins) {
-				View menu = {.mode = F_NAME};
-				strcpy(menu.path, APPS);
-				scan(&menu);
-				for (int j = 0; j < menu.count; j++)
-					if (!strcmp(menu.items[j].name, pins[e.code])) {
-						open_item(&menu, menu.items + j);
-						if (menu.dialog)
-							message(v, menu.prompt);
-						break;
-					}
-				free_items(menu.items, menu.count);
-			}
+			dock_event(v, e);
 			break;
 		case DESK_EV_MENU:
 			action(v, e.code);

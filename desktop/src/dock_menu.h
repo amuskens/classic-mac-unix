@@ -1,7 +1,7 @@
 /* Included by wm.c. Keep IDs and copied labels across the hold, since
  * clients can exit and Finder can refresh its launchers between events. */
 enum { DOCK_HOLD_MS = 450, D_OPEN = -1, D_MIN = -2, D_CLOSE = -3,
-       D_REVEAL = -4, D_NEW_TERM = -5, D_HIDE = -6, D_EMPTY = -7,
+       D_REVEAL = -4, D_NEW_TERM = -5, D_HIDE = -6, D_EMPTY = -7, D_UNPIN = -8,
        D_SPACE = -10, D_WINDOW = -100 };
 static char dock_titles[MAX_ITEMS][DESK_TITLE_LEN];
 
@@ -63,7 +63,11 @@ static void dock_open(void)
 	} else {
 		dock_add(w ? (w->minimized || w->shaded ? "Restore" : "Show") : "Open", D_OPEN);
 		if (i == 2 && w) dock_add("New Window", D_NEW_TERM);
-		if (popup.pin >= 0) dock_add("Show in Finder", D_REVEAL);
+		if (popup.pin >= 0) {
+			dock_add("Show in Finder", D_REVEAL);
+			if (pinned[popup.pin].h.type == DESK_DOCK_PIN)
+				dock_add("Remove from Dock", D_UNPIN);
+		}
 		if (w && !w->minimized) dock_add("Minimize", D_MIN);
 		if (w && closable(w))
 			dock_add(w->flags & WM_BOOT_MAC ? "Hide Console" :
@@ -139,8 +143,8 @@ static void dock_run(int cmd)
 	else if (cmd == D_MIN && w && !w->minimized) {
 		wm_select(w);
 		minimize_window(w);
-	} else if (cmd == D_REVEAL || cmd == D_EMPTY) {
-		struct desk_event e = {.kind = DESK_EV_DOCK, .value = DESK_DOCK_CONTEXT,
+	} else if (cmd == D_REVEAL || cmd == D_EMPTY || cmd == D_UNPIN) {
+		struct desk_event e = {.kind = DESK_EV_DOCK, .value = cmd == D_UNPIN ? DESK_DOCK_UNPIN : DESK_DOCK_CONTEXT,
 			.code = cmd == D_EMPTY ? DESK_DOCK_TRASH : popup.pin};
 		plat_event(desk, &e);
 	} else if (cmd <= D_WINDOW) {

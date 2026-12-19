@@ -876,7 +876,17 @@ addresses, login options, EtherTalk setup and limitations.
 The Dock stays visible across applications and Spaces. Click the folder with a
 magnifying glass to raise a Linux Finder folder in this Space, restore a
 minimized folder, or open Macintosh HD when none are open. Window Overview and
-Terminal follow Finder. Up to 12 launchers come from Mac > Applications.
+Terminal follow Finder.
+
+Drag an application or its Finder alias onto the Dock to pin it. With
+auto-hide enabled, drag to the bottom edge first. Dropping on Trash
+still moves the item to Trash. Finder stores the original application
+path in `~/.dock-pins` for this account. The application stays in place,
+and deleting a desktop alias leaves the pin intact. If the original
+moves, remove the old pin and drag the application in again.
+
+The Dock shows up to 12 launchers. Pinned apps appear first, with
+remaining slots filled automatically from Mac > Applications.
 Icons shrink as the Dock fills. Hover for names and a larger icon when
 space permits. A black triangle marks a running app. During snapshot
 creation and restore the newest launching app bounces until it is ready.
@@ -886,7 +896,8 @@ command and release, or release over the icon and click a command.
 Escape or a click outside dismisses the menu. A quick click still
 activates the item. Finder offers common folders and open windows.
 Window Overview lists Spaces. Terminal offers a new window when running.
-Use Show in Finder on a pinned item to select it in Applications.
+Use Show in Finder to select an app in its original folder. For a manually
+added launcher, Remove from Dock deletes only the pin.
 Empty Trash opens Finder's confirmation dialog. Running windows offer
 actions based on their state and whether the client supports closing.
 
