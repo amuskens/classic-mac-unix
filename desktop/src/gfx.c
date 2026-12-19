@@ -452,3 +452,50 @@ int isin60(int i)
 }
 
 int icos60(int i) { return isin60(i + 15); }
+
+/* Classic push-button corners, in scanline order from the top or bottom.
+ * Fill the middle in one operation even on a monochrome 68030 desktop. */
+static void button_face(Surface *s, Rect r, uint8_t ink, int grow)
+{
+	static const uint8_t face[] = {5, 3, 2, 1, 1};
+	static const uint8_t gap[] = {6, 4, 3, 2, 1, 1};
+	static const uint8_t outer[] = {9, 6, 5, 4, 3, 2, 1, 1, 1};
+	const uint8_t *inset = grow == 4 ? outer : grow ? gap : face;
+	int n = 5 + grow;
+	for (int i = 0; i < n; i++) {
+		int d = inset[i];
+		gfx_hline(s, r.x0+d, r.x1-d, r.y0+i, ink);
+		gfx_hline(s, r.x0+d, r.x1-d, r.y1-1-i, ink);
+	}
+	r.y0 += n;
+	r.y1 -= n;
+	gfx_fill(s, r, ink);
+}
+
+void gfx_button(Surface *s, Rect r, const char *label, unsigned flags)
+{
+	int dim = flags & BUTTON_DISABLED;
+	int down = !dim && (flags & BUTTON_DOWN);
+	uint8_t ink = dim && gfx_screen_bits > 1 ? C_GRAY4 : C_BLACK;
+	Rect clip = s->clip;
+	if (flags & BUTTON_DEFAULT) {
+		button_face(s, rect_inset(r, -4), ink, 4);
+		button_face(s, rect_inset(r, -1), C_WHITE, 1);
+	}
+	button_face(s, r, ink, 0);
+	if (!down)
+		button_face(s, rect_inset(r, 1), C_WHITE, 0);
+
+	/* The native system face uses the ROM strike when available. */
+	int system = gfx_text_width(label, 1) <= r.x1-r.x0-6;
+	int x = (r.x0+r.x1-gfx_text_width(label, system))/2;
+	s->clip = rect_isect(clip, rect_inset(r, 2));
+	gfx_text(s, x, (r.y0+r.y1)/2+4, label, down ? C_WHITE : ink, system);
+	if (dim && gfx_screen_bits == 1) {
+		Rect b = s->clip;
+		for (int y = b.y0; y < b.y1; y++)
+			for (int i = b.x0 + ((y+b.x0)&1); i < b.x1; i += 2)
+				s->pix[y*s->stride+i] = C_WHITE;
+	}
+	s->clip = clip;
+}

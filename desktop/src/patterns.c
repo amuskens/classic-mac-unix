@@ -160,9 +160,7 @@ void patterns_paint(Surface *s)
 
 static void button(int x, int y, int w, const char *name)
 {
-	Surface *s = &panel->s;
-	gfx_frame(s, rect_make(x, y, w, 23), C_BLACK);
-	gfx_text(s, x + (w - gfx_text_width(name, 1)) / 2, y + 16, name, C_BLACK, 1);
+	gfx_button(&panel->s, rect_make(x, y, w, 23), name, 0);
 }
 
 static void draw_panel(void)
@@ -211,8 +209,7 @@ static void draw_panel(void)
 		gfx_text(s, 16, 207, error, C_RED, 0);
 	button(16, 216, 114, "Restore Default");
 	button(232, 216, 72, "Cancel");
-	button(316, 216, 74, "Save");
-	gfx_frame(s, rect_make(313, 213, 80, 29), C_BLACK);
+	gfx_button(s, rect_make(316, 216, 74, 23), "Save", BUTTON_DEFAULT);
 	desk_damage(panel, all);
 }
 

@@ -29,9 +29,7 @@ static void network_list(void)
 
 static void net_button(Surface *s, int x, int w, const char *label, int enabled, int primary)
 {
-	box(s, x, 198, w, 24, C_WHITE);
-	if (primary) gfx_frame(s, rect_make(x-2, 196, w+4, 28), C_BLACK);
-	gfx_text(s, x + (w - gfx_text_width(label, primary))/2, 214, label, enabled ? C_BLACK : C_GRAY4, primary);
+	gfx_button(s, rect_make(x, 198, w, 24), label, (primary ? BUTTON_DEFAULT : 0) | (enabled ? 0 : BUTTON_DISABLED));
 }
 
 static char *net_field(int i)

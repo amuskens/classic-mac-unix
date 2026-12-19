@@ -133,8 +133,7 @@ static void sound_draw(void)
 		gfx_line(s, 16, 76, 27, 65, C_BLACK);
 	}
 	gfx_text(s, 36, 76, "Mute", C_BLACK, 0);
-	gfx_frame(s, rect_make(267, 60, 109, 23), C_BLACK);
-	gfx_text(s, 282, 76, "Test Sound", C_BLACK, 1);
+	gfx_button(s, rect_make(267, 60, 109, 23), "Test Sound", 0);
 	gfx_hline(s, 14, SOUND_W - 14, 92, C_BLACK);
 	gfx_text(s, 15, 111, "Sound input", C_BLACK, 1);
 	const char *labels[] = {"Off", "Microphone", "Test tone"};

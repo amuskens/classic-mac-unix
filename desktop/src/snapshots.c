@@ -75,9 +75,7 @@ static void run(const char *app, int forget)
 
 static void button(Surface *s, int x, int w, const char *text, int enabled)
 {
-	int ink = enabled ? C_BLACK : C_GRAY4;
-	gfx_frame(s, rect_make(x, 164, w, 24), ink);
-	gfx_text(s, x+(w-gfx_text_width(text, 0))/2, 180, text, ink, 0);
+	gfx_button(s, rect_make(x, 164, w, 24), text, enabled ? 0 : BUTTON_DISABLED);
 }
 
 /* Never follow links when counting a user's cached variants. */

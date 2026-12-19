@@ -555,8 +555,7 @@ static void draw_region(View *v, Rect dirty)
 			const char *modes[] = {"Icons", "Small icons", "List"};
 			for (int k = 0; k < 3; k++) {
 				int on = k == v->new_mode - F_ICONS;
-				box(s, x + 15 + 110 * k, y + 30, 100, 22, on ? C_BLACK : C_WHITE);
-				gfx_text(s, x + 24 + 110 * k, y + 45, modes[k], on ? C_WHITE : C_BLACK, 0);
+				gfx_button(s, rect_make(x + 15 + 110 * k, y + 30, 100, 22), modes[k], on ? BUTTON_DOWN : 0);
 			}
 			gfx_text(s, x + 15, y + 74, v->new_bar ? "[x] Show path bar" : "[ ] Show path bar",
 				 C_BLACK, 0);
@@ -582,16 +581,12 @@ static void draw_region(View *v, Rect dirty)
 				gfx_vline(s, x + 21 + gfx_text_width(p, 0), y + 44, y + 60, C_BLACK);
 		}
 		if (v->dialog == F_INFO && v->box_info) {
-			box(s, x + 15, y + 90, 114, 22, C_WHITE);
-			gfx_text(s, x + 32, y + 105, "MacBox...", C_BLACK, 1);
+			gfx_button(s, rect_make(x + 15, y + 90, 114, 22), "MacBox...", 0);
 		}
 		if (v->dialog != F_INFO) {
-			box(s, x + 168, y + 90, 74, 22, C_WHITE);
-			gfx_text(s, x + 182, y + 105, "Cancel", C_BLACK, 0);
+			gfx_button(s, rect_make(x + 168, y + 90, 74, 22), "Cancel", 0);
 		}
-		box(s, x + 264, y + 90, 74, 22, C_WHITE);
-		gfx_frame(s, rect_make(x + 261, y + 87, 80, 28), C_BLACK);
-		gfx_text(s, x + 282, y + 105, v->dialog == F_EMPTY ? "Empty" : "OK", C_BLACK, 1);
+		gfx_button(s, rect_make(x + 264, y + 90, 74, 22), v->dialog == F_EMPTY ? "Empty" : "OK", BUTTON_DEFAULT);
 	}
 	desk_damage(v->win, dirty);
 }
@@ -1152,11 +1147,8 @@ static void draw_command(void)
 	gfx_text(s, 15, 57, name, C_BLACK, 1);
 	gfx_text(s, 15, 87, search ? "Up / Down to browse matches" : "Relative paths start in this folder",
 		 C_GRAY5, 0);
-	box(s, 252, 69, 67, 24, C_WHITE);
-	gfx_text(s, 265, 85, "Cancel", C_BLACK, 0);
-	box(s, 326, 69, 62, 24, C_WHITE);
-	gfx_frame(s, rect_make(324, 67, 66, 28), C_BLACK);
-	gfx_text(s, 341, 85, search ? "Open" : "Go", C_BLACK, 1);
+	gfx_button(s, rect_make(252, 69, 67, 24), "Cancel", 0);
+	gfx_button(s, rect_make(326, 69, 62, 24), search ? "Open" : "Go", BUTTON_DEFAULT);
 	desk_damage(v->win, all);
 }
 static void show_command(View *from, int cmd)

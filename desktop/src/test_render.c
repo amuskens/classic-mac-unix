@@ -126,6 +126,44 @@ static void check_consistent(const char *what)
 
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
 
+static void test_buttons(void)
+{
+	uint8_t full[100*40], partial[100*40];
+	Surface a, b;
+	surface_init(&a, full, 100, 40, 100);
+	surface_init(&b, partial, 100, 40, 100);
+	Rect r = rect_make(10, 8, 80, 24);
+	int bits = gfx_screen_bits;
+	for (int depth = 1; depth <= 8; depth *= 2) {
+		gfx_screen_bits = depth;
+		for (int flags = 0; flags < 8; flags++) {
+			memset(full, C_WHITE, sizeof full);
+			memset(partial, C_WHITE, sizeof partial);
+			gfx_button(&a, r, "Save", flags);
+			CHECK(((flags & BUTTON_DEFAULT) || full[810] == C_WHITE) && full[850] != C_WHITE, "rounded button face");
+			CHECK((full[450] != C_WHITE) == !!(flags & BUTTON_DEFAULT), "default ring");
+			if (flags & BUTTON_DEFAULT) {
+				int prev = 50;
+				for (int y = 4; y <= 20; y++) {
+					int x = 0;
+					while (x < 50 && full[y*100+x] == C_WHITE) x++;
+					CHECK(x <= prev, "smooth default button corner");
+					prev = x;
+				}
+			}
+			CHECK((full[2015] == C_BLACK) == ((flags & (BUTTON_DOWN|BUTTON_DISABLED)) == BUTTON_DOWN),
+			      "disabled button cannot press");
+			for (int i = 0; i < 100; i += 5) {
+				b.clip = rect_make(i, 0, 5, 40);
+				gfx_button(&b, r, "Save", flags);
+				CHECK(b.clip.x0 == i && b.clip.x1 == i+5, "button preserves clip");
+			}
+			CHECK(!memcmp(full, partial, sizeof full), "button redraw across damage strips");
+		}
+	}
+	gfx_screen_bits = bits;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -133,6 +171,7 @@ int main(int argc, char **argv)
 	uint8_t *pix = calloc(W, H);
 	surface_init(&scr, pix, W, H, W);
 	palette_init();
+	test_buttons();
 	uint32_t t = 1000;
 	wm_effects = 0;
 	wm_startup(&scr, t, 0);

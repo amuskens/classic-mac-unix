@@ -21,9 +21,8 @@ static void draw_accessibility(void)
 	gfx_text(s, 16, 23, "Finder text size", C_BLACK, 1);
 	for (int k = 0; k < 3; k++) {
 		int x = 16 + k * 122, on = text_size == k + 2;
-		box(s, x, 34, 112, 28, on ? C_BLACK : C_WHITE);
 		const char *label = k == 0 ? "100%" : k == 1 ? "150%" : "200%";
-		gfx_text(s, x + (112 - gfx_text_width(label, 1))/2, 52, label, on ? C_WHITE : C_BLACK, 1);
+		gfx_button(s, rect_make(x, 34, 112, 28), label, on ? BUTTON_DOWN : 0);
 	}
 	box(s, 16, 73, 356, 47, C_WHITE);
 	const char *sample = "Everything";
