@@ -39,10 +39,12 @@ Screenshots and report.txt go to --out.
 """
 import argparse, os, re, socket, subprocess, threading, time
 
+from system753 import disk as system_disk
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", default="out/appmacs-desktop")
-ap.add_argument("--disk", default="images/system753.dsk")
-ap.add_argument("--base", default="out/appbase.dsk")
+ap.add_argument("--disk", default=system_disk("system", "images/system753.dsk"))
+ap.add_argument("--base", default=system_disk("minimal", "out/appbase.dsk"))
 ap.add_argument("--ram", type=int, default=512)
 ap.add_argument("--kernel", default="out/vmlinux")
 ap.add_argument("--initrd", default="out/initramfs.cpio.gz")

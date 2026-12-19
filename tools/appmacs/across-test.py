@@ -30,13 +30,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from host_audio import start_audio
 from deskqemu import Desk, dark, white, leftmost_dark, finder_in
 
+from system753 import disk as system_disk
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--interactive", action="store_true", help="show QEMU and leave input to the user")
 ap.add_argument("--finder", action="store_true")
 ap.add_argument("--import", dest="downloads", action="append", default=[], metavar="FILE")
 ap.add_argument("--cdrom", metavar="IMAGE")
 ap.add_argument("--out", default="out/across-test")
-ap.add_argument("--disk", default="out/across-console.dsk")
+ap.add_argument("--disk", default=system_disk("console", "out/across-console.dsk"))
 ap.add_argument("--base", help="prepared app disk (Finder needs a mkfinderbase image)")
 ap.add_argument("--parts", default="switch,open")
 a = ap.parse_args()
@@ -45,6 +47,8 @@ parts = a.parts.split(",")
 if not set(parts) <= {"open", "switch"}:
     ap.error("parts must be open, switch or both")
 if not a.base and a.finder:
+    a.base = system_disk("finder")
+if not a.base and a.finder:
     # The ordinary test base has only SimpleText in its System Folder.
     os.makedirs(a.out, exist_ok=True)
     finder_base = tempfile.TemporaryDirectory(dir=a.out)
@@ -52,7 +56,7 @@ if not a.base and a.finder:
     subprocess.run(["tools/appmacs/mkfinderbase.sh", "images/system753.dsk", a.base,
                     "800x600" if a.interactive else "1152x870"], check=True)
 if not a.base:
-    a.base = "out/appbase.dsk"
+    a.base = system_disk("minimal", "out/appbase.dsk")
 d = Desk(a.out, [a.disk, a.base], geometry="800x600x24" if a.interactive and a.finder else "1152x870x8",
          append="desktop macbox rootshell" + ("" if a.interactive else " showmac"),
          audio_socket=start_audio() if a.interactive else None,

@@ -31,8 +31,8 @@
 #   INITRD    initramfs: the root fs contents, and a rescue ramdisk on
 #             "Linux Boot"                 (default out/initramfs.cpio.gz)
 #   MACVOL    bare HFS volume with System 7.5.3 for macbox (default
-#             images/system753.dsk; copied, never modified)
-#   BOOTVOL   bare HFS volume the real Mac boots from (default MACVOL; copied).
+#             clean console when built, otherwise images/system753.dsk)
+#   BOOTVOL   bare HFS volume the real Mac boots from (clean system or MACVOL).
 #             Any System 7 volume that can run Penguin will do.
 #   ROOTSHELL 1: honour "rootshell" on the kernel command line (a root shell
 #             on the serial console, for tests). Default 0: the disk's root
@@ -44,6 +44,8 @@
 #             mkappdisk.sh image with SimpleText. Defaults to a 384 MiB root
 #             and enables desktop when CMDLINE is not set.
 #   APPSET    full (default), minimal, network or printing, matching APPBASE
+#             With clean disks, APPSET alone selects a matching base.
+#             Use finder for the network profile with Finder integration.
 #   CMDLINE   kernel command line (default below)
 #   RECORDED_CMDLINE  what /etc/boot-cmdline says the line should be (default
 #             CMDLINE). Tests only: a different value makes a disk whose
@@ -73,6 +75,21 @@ root=$PWD
 out=${1:-out/HD00_512.hda}
 kernel=${KERNEL:-out/vmlinux.stripped}
 initrd=${INITRD:-out/initramfs.cpio.gz}
+clean=${COPLAND_SYSTEM753:-out/system753}
+if [ -n "${COPLAND_SYSTEM753:-}" ] || [ -d "$clean" ]; then
+    if [ -z "${MACVOL:-}" ]; then
+        MACVOL="$clean/console.dsk"
+        BOOTVOL=${BOOTVOL:-"$clean/system.dsk"}
+    fi
+    if [ -z "${APPBASE:-}" ]; then
+        case ${APPSET:-} in
+            minimal|network|printing) APPBASE="$clean/$APPSET.dsk" ;;
+            finder) APPBASE="$clean/finder.dsk"; APPSET=network ;;
+            ""|full) ;;
+            *) echo "make-hda: invalid APPSET" >&2; exit 1 ;;
+        esac
+    fi
+fi
 macvol=${MACVOL:-images/system753.dsk}
 bootvol=${BOOTVOL:-$macvol}
 template=${TEMPLATE:-$HOME/repo/macemu/MacOS81.hda}

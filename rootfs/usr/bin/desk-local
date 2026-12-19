@@ -58,7 +58,12 @@ if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
             mactool ping >/dev/null 2>&1 || break
             continue
         fi
-        grep -Fvx -f "$temp/before" "$temp/after" > "$temp/new" || [ "$?" = 1 ]
+        # A minimal install may have no apps outside the System Folder.
+        if [ -s "$temp/before" ]; then
+            grep -Fvx -f "$temp/before" "$temp/after" > "$temp/new" || [ "$?" = 1 ]
+        else
+            cp "$temp/after" "$temp/new"
+        fi
         while IFS= read -r path; do
             case "$path" in *:*) ;; *) continue;; esac
             name=${path##*:}

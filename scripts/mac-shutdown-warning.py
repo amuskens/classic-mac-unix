@@ -114,6 +114,10 @@ gcp = lookup(prefs_id, "General Controls Prefs")
 check = lookup(2, "Shutdown Check")
 print(f"'Shutdown Check' marker file: {'present (last session was not shut down)' if check else 'absent'}")
 if not gcp:
+    panels = lookup(blessed, "Control Panels")
+    if a.off and panels and panels[0] == 1 and not lookup(struct.unpack(">I", panels[6:10])[0], "General Controls"):
+        print("General Controls is absent from Control Panels, no shutdown warning to disable")
+        sys.exit(0)
     print("General Controls Prefs: missing -> General Controls uses its default (warning ON)")
     if a.off: die("cannot disable: the prefs file does not exist yet (open General Controls once)")
     sys.exit(0)

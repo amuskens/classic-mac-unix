@@ -1,5 +1,7 @@
 # Snapshots: boot a Mac once, start clones from it
 
+See [Clean System 7.5.3 disks](system753.md) for the Apple installer, disk profiles and QEMU checks.
+
 Goal: boot System 7 to the Finder once, freeze that state, and start new
 macboxes from it in about a second instead of a full boot. Clones share the
 memory pages they have not changed, and each clone has its own disk.

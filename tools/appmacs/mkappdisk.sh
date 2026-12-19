@@ -14,7 +14,7 @@ set -euo pipefail
 setname=full
 if [ "${1:-}" = --set ]; then setname=$2; shift 2; fi
 case "$setname" in full|minimal|network|printing) ;; *) echo "Unknown set $setname" >&2; exit 2;; esac
-[ $# -ge 3 ] || { sed -n 2,10p "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n 2,10p "$0"; exit 2; }
 src=$1 out=$2; shift 2
 [ "$(cd "$(dirname "$src")" && pwd)/$(basename "$src")" != "$(cd "$(dirname "$out")" && pwd)/$(basename "$out")" ] || { echo "OUT must not be SYSTEM.dsk" >&2; exit 1; }
 tmp=$(mktemp -d)
@@ -38,7 +38,7 @@ if [ "$setname" != full ]; then
             exit 1
         }
         to="$from (Disabled)"
-        hls -d "$to" >/dev/null 2>&1 || hmkdir "$to"
+        hmkdir "$to" 2>/dev/null || hls -d "$to" | grep -q .
         while IFS= read -r item; do
             case "$setname/$folder/$item" in
                 "network/Control Panels/MacTCP"|"printing/Extensions/ImageWriter") continue;;
@@ -47,8 +47,8 @@ if [ "$setname" != full ]; then
         done < "$tmp/items"
     done
     case "$setname" in
-        network) hls -d ":System Folder:Control Panels:MacTCP" >/dev/null;;
-        printing) hls -d ":System Folder:Extensions:ImageWriter" >/dev/null;;
+        network) hls -d ":System Folder:Control Panels:MacTCP" | grep -q .;;
+        printing) hls -d ":System Folder:Extensions:ImageWriter" | grep -q .;;
     esac
 fi
 for app in "$@"; do

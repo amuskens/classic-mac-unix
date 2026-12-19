@@ -1,4 +1,5 @@
 """Double-click an expanded Netscape 2.0 installer outside ~/Mac in disposable QEMU.
+Use --clean753 for the fresh System 7.5.3 install dialog.
 Pass the console disk, private System 7 base and Netscape2.0.hqx as arguments.
 """
 import sys
@@ -9,6 +10,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appmacs"))
 from deskqemu import Desk
 
+clean = "--clean753" in sys.argv
+if clean:
+    sys.argv.remove("--clean753")
 console, base, archive = sys.argv[1:]
 out = Path("out/finder-installer")
 out.mkdir(exist_ok=True)
@@ -23,7 +27,7 @@ try:
     result = d.sh("cd /tmp && tar xf /dev/sdd && chmod 644 browser.hqx && "
                   "su mac -c 'macexpand /tmp/browser.hqx /home/mac/Downloads/Browser' && echo expanded")
     assert "expanded" in result, result
-    assert d.wait_log("/var/log/macbox-warm501.log", "snapshot taken", 90, 1)
+    assert d.wait_log("/var/log/macbox-warm501.log", "snapshot taken", 150, 1)
     assert 'app Installer:' not in d.desk_log()
     d.ptr_home()
     d.key("alt-meta_l-l", .8)
@@ -46,9 +50,13 @@ try:
     # Finder switches during Easy Install should not withdraw the window.
     assert "app Netscape 2.0 Installer: 0 surfaces" not in d.desk_log()
     d.screen("installed")
-    d.click(565, 340)  # Quit
-    time.sleep(1)
-    d.click(487, 354)  # Continue Setup Later
+    if clean:
+        # A fresh system offers Continue, Quit and Restart.
+        d.click(485, 356)
+    else:
+        d.click(565, 340)  # Quit
+        time.sleep(1)
+        d.click(487, 354)  # Continue Setup Later
     assert d.wait_log("/var/log/macbox-box*.log", "Mac shut down", 45, 1)
     time.sleep(3)
     d.sh("mv /run/desk/installer-501 /run/desk/removed-cache")

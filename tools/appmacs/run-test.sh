@@ -9,9 +9,11 @@
 # out/appmacs/console.dsk: a 1 MB stand-in for the console Mac's disk (sda,
 # what /etc/macbox/prefs names; no console Mac runs in the test).
 set -euo pipefail
+clean=${COPLAND_SYSTEM753:-out/system753}
 cd "$(dirname "$0")/../.."
 mkdir -p out/appmacs
-if [ ! -f out/appbase.dsk ] || [ tools/appmacs/mkappdisk.sh -nt out/appbase.dsk ]; then
+if [ -z "${COPLAND_SYSTEM753:-}" ] && [ ! -d "$clean" ] &&
+   { [ ! -f out/appbase.dsk ] || [ tools/appmacs/mkappdisk.sh -nt out/appbase.dsk ]; }; then
     tools/appmacs/mkappdisk.sh images/system753.dsk out/appbase.dsk ":Apple Extras:SimpleText"
 fi
 [ -f out/appmacs/console.dsk ] || dd if=/dev/zero of=out/appmacs/console.dsk bs=1024 count=1024 2>/dev/null

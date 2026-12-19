@@ -35,9 +35,11 @@ import argparse, os, re, subprocess, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qemulib import Qemu, ppm
 
+from system753 import disk as system_disk
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", default="out/appmacs-test")
-ap.add_argument("--base", default="out/appbase.dsk")
+ap.add_argument("--base", default=system_disk("minimal", "out/appbase.dsk"))
 ap.add_argument("--console", default="out/appmacs/console.dsk")
 ap.add_argument("--ram", type=int, default=256)
 a = ap.parse_args()

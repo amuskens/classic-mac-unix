@@ -1,5 +1,7 @@
 # App Macs: one application per Mac
 
+See [Clean System 7.5.3 disks](system753.md) for the Apple installer, disk profiles and QEMU checks.
+
 An app Mac is a macbox that boots straight into one application instead of
 the Finder, runs it on a shared, frozen System disk through its own
 copy-on-write delta, starts from a snapshot taken just after the

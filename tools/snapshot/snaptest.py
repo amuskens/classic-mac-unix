@@ -6,8 +6,8 @@ One boot. On the serial shell (macbox is NOT started by S50macbox):
      Finder first goes idle and exits (passthrough: writes the disk until then)
   2. clone A from the snapshot on the frame buffer (delta a.delta)
   3. screenshot, mouse clicks through the QEMU monitor, screenshots
-  4. clone B from the same snapshot, headless (delta b.delta)
-  5. page sharing (/proc/PID/smaps), delta contents, base disk unchanged
+  4. clone B from a separate headless snapshot (delta b.delta)
+  5. memory accounting (/proc/PID/smaps), delta contents, base disk unchanged
      (MD5 of the whole base disk, also timed: what a full-hash identity
      check would cost)
   6. trust checks (docs/snapshots.md section 10): file modes, refused
@@ -17,20 +17,23 @@ One boot. On the serial shell (macbox is NOT started by S50macbox):
   7. a cold boot without snapshot options for the boot-time comparison
 
   tools/snapshot/snaptest.py --out out/snap1 [--icount 6] [--ram 128]
-The disk is a qcow2 overlay of images/system753.dsk (never modified).
+The disk is a qcow2 overlay of the clean system disk or legacy fixture.
 """
 import argparse, os, re, socket, subprocess, sys, time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "appmacs"))
+from system753 import disk as system_disk
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", default="out/snaptest")
 ap.add_argument("--ram", type=int, default=128)
 ap.add_argument("--icount", type=int)
-ap.add_argument("--disk", default="images/system753.dsk")
-ap.add_argument("--append", default="")
+ap.add_argument("--disk", default=system_disk("system", "images/system753.dsk"))
+ap.add_argument("--append", default="rootshell")
 ap.add_argument("--clicks", default="apple", help="apple: open About This Macintosh from the Apple menu; none")
 ap.add_argument("--skip-cold", action="store_true", help="skip the final plain cold boot")
 ap.add_argument("--hold", type=float, default=0, help="keep QEMU running this many seconds at the end")
-ap.add_argument("--user", help="run every macbox with --user USER (root drops privileges before the ROM, as macbox-start does); "
+ap.add_argument("--user", default="mac", help="run every macbox with --user USER (root drops privileges before the ROM, as macbox-start does); "
                 "the files then live in /home/USER/s, owned by USER")
 a = ap.parse_args()
 os.chdir(os.path.join(os.path.dirname(__file__), "../.."))
@@ -123,12 +126,19 @@ def wait_log(path, pattern, timeout, pidfile=None):
     return sh(f"n=0; while ! grep -q '{pattern}' {path}{alive} && [ $n -lt {int(timeout)} ]; do sleep 1; n=$((n+1)); done; echo waited $n s; "
               f"grep -E 'macbox: (restore|Finder|snapshot|overlay|kernel|headless|control)|rror|in the way' {path}", timeout + 120)
 
-def clone(name, extra):
+def clone(name, extra, seed="finder"):
     """Start a restored clone in the background; its PID goes to /root/s/NAME.pid."""
-    sh(f"({MB} --restore /root/s/finder.msnap --overlay /root/d/{name}.delta --snapshot-ctl /root/s/{name}.ctl {extra} > /root/s/{name}.log 2>&1 & echo $! > /root/s/{name}.pid); sleep 1")
+    sh(f"({MB} --restore /root/s/{seed}.msnap --overlay /root/d/{name}.delta --snapshot-ctl /root/s/{name}.ctl {extra} > /root/s/{name}.log 2>&1 & echo $! > /root/s/{name}.pid); sleep 1")
     ok = wait_log(f"/root/s/{name}.log", "first idle point", 600, f"/root/s/{name}.pid")
-    sh(f"kill -0 $(cat /root/s/{name}.pid) && echo CLONE-{name}-ALIVE; grep -v '^  [ad][0-7] ' /root/s/{name}.log | tail -25")
-    return ok
+    # Never open the control FIFO if its reader has already exited.
+    sh(f"grep -v '^  [ad][0-7] ' /root/s/{name}.log | tail -25; "
+       f"kill -0 $(cat /root/s/{name}.pid) && grep -q 'first idle point' /root/s/{name}.log "
+       f"&& echo CLONE-{name}-ALIVE")
+    with open(f"{OUT}/serial.log", "rb") as serial:
+        if not ok or f"CLONE-{name}-ALIVE".encode() not in serial.read().splitlines():
+            monitor("quit")
+            sys.exit(f"Clone {name} did not reach idle")
+
 
 SMAPS = ("for p in $(cat /root/s/*.pid); do kill -0 $p 2>/dev/null || continue; echo == PID $p $(tr '\\0' ' ' < /proc/$p/cmdline | grep -o 'overlay [^ ]*'); "
          "grep -A20 '^00000000' /proc/$p/smaps | grep -E '^(0000|Size|Rss|Pss|Shared|Private|Anon)'; grep -E 'VmRSS|RssFile|RssAnon|RssShmem' /proc/$p/status; done; free")
@@ -261,9 +271,12 @@ if a.clicks == "apple":
     monitor("sendkey meta_l-n"); time.sleep(6); monitor("sendkey ret"); time.sleep(4); shot("a-newfolder")
 sh(SMAPS)
 
-# 3. clone B headless from the same snapshot
-note("clone B: headless restore")
-clone("b", "--headless")
+# Display type participates in snapshot identity. Boot headless on its
+# own overlay to keep the frozen base identical for both origins.
+note("clone B: prepare and restore a headless snapshot")
+sh(f"{MB} --headless --overlay /root/d/headless.delta --snapshot-save /root/s/headless.msnap "
+   "--snapshot-when finder:2 --snapshot-exit > /root/s/headless.log 2>&1; tail -10 /root/s/headless.log")
+clone("b", "--headless", "headless")
 time.sleep(20)
 sh("echo screenshot /root/s/b.ppm > /root/s/b.ctl; sleep 5; ls -l /root/s/b.ppm")
 sh(SMAPS)
@@ -305,25 +318,25 @@ sh(f"rm -f /root/s/n1.ctl /root/s/real.ctl; mkdir -p -m 777 /root/w; {NEG} --sna
    f"{NEG} --snapshot-save /root/w/x.msnap --headless > /tmp/neg.log 2>&1; echo NEG-SAVE 'world-writable directory' rc=$?; "
    f"grep -E 'directory' /tmp/neg.log | head -3; ls -la /root/w", 120)
 note("trust: refused snapshots")
-for setup, undo, what in [("chmod 666 /root/s/finder.msnap", "chmod 600 /root/s/finder.msnap", "mode 0666"),
-                          ("chown 65534 /root/s/finder.msnap", "chown 0 /root/s/finder.msnap", "owned by another user"),
-                          ("ln /root/s/finder.msnap /root/s/hard.msnap", "rm -f /root/s/hard.msnap", "a second hard link"),
+for setup, undo, what in [("chmod 666 /root/s/headless.msnap", "chmod 600 /root/s/headless.msnap", "mode 0666"),
+                          ("chown 65534 /root/s/headless.msnap", "chown 0 /root/s/headless.msnap", "owned by another user"),
+                          ("ln /root/s/headless.msnap /root/s/hard.msnap", "rm -f /root/s/hard.msnap", "a second hard link"),
                           ("chmod 777 /root/s", "chmod 700 /root/s", "directory mode 0777")]:
-    sh(f"{setup}; {NEG} --restore /root/s/finder.msnap --overlay /root/d/neg.delta --headless > /tmp/neg.log 2>&1; "
+    sh(f"{setup}; {NEG} --restore /root/s/headless.msnap --overlay /root/d/neg.delta --headless > /tmp/neg.log 2>&1; "
        f"echo NEG-RESTORE '{what}' rc=$?; {undo}; grep -E 'refusing|restore:' /tmp/neg.log | head -3", 120)
-sh(f"ln -sf /root/s/finder.msnap /root/s/link.msnap; {NEG} --restore /root/s/link.msnap --overlay /root/d/neg.delta --headless > /tmp/neg.log 2>&1; "
+sh(f"ln -sf /root/s/headless.msnap /root/s/link.msnap; {NEG} --restore /root/s/link.msnap --overlay /root/d/neg.delta --headless > /tmp/neg.log 2>&1; "
    f"echo NEG-RESTORE 'symbolic link' rc=$?; grep -E 'refusing|restore:' /tmp/neg.log | head -3; rm -f /root/s/link.msnap", 120)
-sh(f"dd if=/root/s/finder.msnap of=/root/s/trunc.msnap bs=4096 count=200 2>/dev/null; chmod 600 /root/s/trunc.msnap; "
+sh(f"dd if=/root/s/headless.msnap of=/root/s/trunc.msnap bs=4096 count=200 2>/dev/null; chmod 600 /root/s/trunc.msnap; "
    f"{NEG} --restore /root/s/trunc.msnap --overlay /root/d/neg.delta --headless > /tmp/neg.log 2>&1; "
    f"echo NEG-RESTORE 'truncated file' rc=$?; grep -E 'refusing|restore:' /tmp/neg.log | head -3; rm -f /root/s/trunc.msnap", 120)
-sh(f"{NEG} --restore /root/s/finder.msnap --overlay /root/d/a.delta --headless > /tmp/neg.log 2>&1; "
+sh(f"{NEG} --restore /root/s/headless.msnap --overlay /root/d/b.delta --headless > /tmp/neg.log 2>&1; "
    f"echo NEG-DELTA-IN-USE rc=$?; grep -E 'overlay|in use' /tmp/neg.log | head -3", 300)
 sh("ls -la /root/s /root/d | grep neg; rm -f /root/d/neg.delta*")
 # sandbox review 3: a delta is never where a Mac can add files: not in a
 # snapshot directory (it has .macbox-staging-* folders), not in the share
-sh(f"{NEG} --restore /root/s/finder.msnap --overlay /root/s/neg.delta --headless > /tmp/neg.log 2>&1; "
+sh(f"{NEG} --restore /root/s/headless.msnap --overlay /root/s/neg.delta --headless > /tmp/neg.log 2>&1; "
    f"echo NEG-DELTA-IN-SNAPDIR rc=$?; grep -E 'delta|REFUS' /tmp/neg.log | head -3; ls /root/s/neg.delta 2>&1", 120)
-sh(f"mkdir -p /home/mac/Mac; {NEG} --restore /root/s/finder.msnap --overlay /home/mac/Mac/neg.delta --headless > /tmp/neg.log 2>&1; "
+sh(f"mkdir -p /home/mac/Mac; {NEG} --restore /root/s/headless.msnap --overlay /home/mac/Mac/neg.delta --headless > /tmp/neg.log 2>&1; "
    f"echo NEG-DELTA-IN-SHARE rc=$?; grep -E 'REFUS' /tmp/neg.log | head -3; rm -f /home/mac/Mac/neg.delta*", 120)
 
 if a.clicks == "apple":
