@@ -795,6 +795,7 @@ int main(int argc, char **argv)
 	wm_redraw_all();
 	CHECK(!memcmp(snapshot, pix, W * H), "Dock masks hidden guest desktop");
 	wm_key(67, 1, 0, 0, ++t);
+	for (int k = 0; k < 9; k++) wm_tick(t += 27);
 	memcpy(snapshot, pix, W * H);
 	memset(guest, C_RED, W * H);
 	wm_redraw_all();
@@ -805,6 +806,7 @@ int main(int argc, char **argv)
 	check_consistent("Overview card damage");
 	memset(guest, C_RED, W * H);
 	wm_key(1, 1, 0, 0, ++t);
+	for (int k = 0; k < 9; k++) wm_tick(t += 27);
 	free(snapshot);
 	/* The red guest thumbnail is on the right, immediately before Trash. */
 	int thumb = W - 1;
@@ -894,8 +896,76 @@ int main(int argc, char **argv)
 	uint8_t *empty_overview = malloc(W * H);
 	memcpy(empty_overview, pix, W * H);
 	wm_destroy(app);
-	CHECK(!memcmp(empty_overview + W*20, pix + W*20, W*(H-20)), "no stale card for a windowless Mac");
+	CHECK(!memcmp(empty_overview, pix, W*H), "no stale card for a windowless Mac");
 	wm_key(1, 1, 0, 0, ++t);
+	/* Isolate two Finder windows and one terminal on an otherwise empty
+	 * Space. F9 animates without allocating another screen buffer. */
+	wm_key(5, 1, 0, DESK_MOD_CTRL, ++t);
+	wm_effects = 0;
+	int finder_flags = DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER;
+	Win *home = wm_create(400, 240, 50, 80, "Home", finder_flags, guest, W, NULL, WK_CLIENT);
+	Win *docs = wm_create(400, 240, 80, 120, "Documents", finder_flags, guest, W, NULL, WK_CLIENT);
+	Win *term = wm_create(480, 250, 140, 180, "Terminal", DESK_WF_TERMINAL, guest, W, NULL, WK_CLIENT);
+	wm_effects = 1;
+	move_to(0, 0, &t);
+	wm_key(67, 1, 0, 0, ++t);
+	memcpy(empty_overview,pix,W*H);
+	for (int k = 0; k < 9; k++) {
+		CHECK(k >= 7 || wm_timeout(t) <= 26, "overview redraw scheduled");
+		wm_tick(t += 27);
+		check_consistent("overview animation");
+	}
+	CHECK(memcmp(empty_overview,pix,W*H), "overview spreads windows apart");
+	CHECK(pix[19*W+15] != C_BLACK, "overview hides the menu bar separator");
+	shot(dir,"13-overview");
+	int saved_bits = gfx_screen_bits;
+	scr.w = 512;
+	scr.h = 342;
+	gfx_screen_bits = 1;
+	wm_redraw_all();
+	shot(dir,"14-compact-overview");
+	check_consistent("compact overview");
+	scr.w = W;
+	scr.h = H;
+	gfx_screen_bits = saved_bits;
+	wm_redraw_all();
+	move_to(200, 345, &t);
+	wm_button(0, 1, ++t);
+	move_to(312, 60, &t);
+	check_consistent("dragging preview onto Space 2");
+	wm_button(0, 0, ++t);
+	CHECK(term->space == 1 && home->space == 3 && docs->space == 3 && wm_front() == docs,
+	      "move only the dragged preview and reactivate the next window");
+	check_consistent("overview after moving preview");
+	wm_key(15, 1, 0, 0, ++t);
+	wm_key(15, 1, 0, 0, ++t);
+	wm_key(28, 1, 0, 0, ++t);
+	for (int k = 0; k < 9; k++) wm_tick(t += 27);
+	CHECK(wm_front() == home, "keyboard selection in Finder group");
+	CHECK(pix[19*W+15] == C_BLACK, "menu bar returns after overview");
+	wm_key(67, 1, 0, 0, ++t);
+	for (int k = 0; k < 9; k++) wm_tick(t += 27);
+	move_to(605, 340, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	wm_destroy(docs);
+	for (int k = 0; k < 9; k++) wm_tick(t += 27);
+	CHECK(wm_front() == home, "selected preview closed during transition");
+	check_consistent("return after client exit");
+	wm_key(67, 1, 0, 0, ++t);
+	for (int k = 0; k < 9; k++) wm_tick(t += 27);
+	move_to(313, 60, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int k = 0; k < 9; k++) {
+		wm_tick(t += 27);
+		check_consistent("expanding Space 2");
+	}
+	CHECK(wm_front() == term, "Space preview activates its front window");
+	wm_effects = 0;
+	wm_destroy(term);
+	wm_destroy(home);
+	wm_key(2, 1, 0, DESK_MOD_CTRL, ++t);
 	wm_destroy(desk);
 	free(empty_overview);
 	free(guest);
