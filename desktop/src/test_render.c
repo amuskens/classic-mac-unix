@@ -558,6 +558,20 @@ int main(int argc, char **argv)
 	wm_key(1, 1, 0, 0, ++t);
 	wm_key(2, 1, 0, DESK_MOD_CTRL | DESK_MOD_SHIFT, ++t);
 	CHECK(mac->space == 0 && wm_front() == mac, "return after Window Overview");
+	move_to(W/2, H/2, &t);
+	uint8_t *normal = malloc(W * H);
+	memcpy(normal, pix, W * H);
+	wm_key(44, 1, 0, DESK_MOD_CTRL | DESK_MOD_ALT, ++t);
+	int enlarged = 1;
+	for (int y = 0; y < H; y += 7)
+		for (int x = 0; x < W; x += 7) {
+			if (abs(x-W/2) < 48 && abs(y-H/2) < 48) continue;
+			if (pix[y*W+x] != normal[(H/4+y/2)*W+W/4+x/2]) enlarged = 0;
+		}
+	CHECK(enlarged, "magnifier doubles the pixels around the pointer");
+	wm_key(1, 1, 0, 0, ++t);
+	CHECK(!memcmp(normal, pix, W * H), "magnifier restores the Mac desktop");
+	free(normal);
 	wm_destroy(desk);
 	free(deskbuf);
 

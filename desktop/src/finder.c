@@ -10,6 +10,7 @@
 #include "finder_mac.h"
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/input.h>
 #include <signal.h>
 #include <stddef.h>
@@ -34,7 +35,7 @@ typedef struct {
 	struct stat st;
 	MacInfo mac;
 	int selected, label;
-	int placed, x, y; /* free placement in icon view */
+	int placed, x, y; /* text size at placement, and position in icon view */
 } Item;
 typedef struct {
 	DeskWin *win;
@@ -306,10 +307,23 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 	if (i->selected)
 		gfx_invert(s, rect_make(x, y, small ? 16 : 32, small ? 16 : 32));
 }
-static int columns(View *v) { return v->mode >= F_NAME ? 1 : (v->win->s.w - 16) / 100; }
-static int rowheight(View *v) { return v->mode == F_ICONS ? 66 : v->mode == F_SMALL ? 46 : 20; }
-static int bottom(View *v) { return v->win->s.h - (v->bar ? 20 : 0); }
-static int page(View *v) { return (bottom(v) - 26) / rowheight(v); }
+/* Half-size units keep measurement and rasterization on the same pixel grid. */
+static int text_size = 2;
+static int scaled(int n) { return n * text_size / 2; }
+static int extra(void) { return scaled(14) - 14; }
+static int heading(void) { return 26 + extra(); }
+static int columns(View *v)
+{
+	int n = (v->win->s.w - 16) / scaled(100);
+	return v->mode >= F_NAME || !n ? 1 : n;
+}
+static int rowheight(View *v) { return (v->mode == F_ICONS ? 66 : v->mode == F_SMALL ? 46 : 20) + extra(); }
+static int bottom(View *v) { return v->win->s.h - (v->bar ? 20 + extra() : 0); }
+static int page(View *v)
+{
+	int n = (bottom(v) - heading()) / rowheight(v);
+	return n > 0 ? n : 1;
+}
 static int limit(View *v)
 {
 	int c = columns(v), m = (v->count + c - 1) / c - page(v);
@@ -319,20 +333,22 @@ static Rect cell(View *v, int n)
 {
 	Surface *s = &v->win->s;
 	Item *i = v->items + n;
-	if (i->placed && v->mode == F_ICONS)
-		return rect_make(i->x, i->y - (v == views ? 0 : v->scroll * rowheight(v)), 96, 60);
+	int cw = scaled(96), ch = 60 + extra();
+	if (i->placed == text_size && v->mode == F_ICONS)
+		return rect_make(i->x, i->y - (v == views ? 0 : v->scroll * rowheight(v)), cw, ch);
 	if (v == views) {
 		if (v->items[n].shortcut == trash)
-			return rect_make(s->w - 98, s->h - 68, 96, 60);
-		int rows = (s->h - 70) / 64;
-		return rect_make(s->w - 98 - (n / rows) * 98, 10 + 64 * (n % rows), 96, 60);
+			return rect_make(s->w - cw - 2, s->h - ch - 8, cw, ch);
+		int rows = (s->h - ch - 10) / (ch + 4);
+		if (rows < 1) rows = 1;
+		return rect_make(s->w - (cw + 2) * (1 + n / rows), 10 + (ch + 4) * (n % rows), cw, ch);
 	}
 	int c = columns(v), w = (s->w - 16) / c, h = rowheight(v);
-	return rect_make(n % c * w, 26 + (n / c - v->scroll) * h, w, h);
+	return rect_make(n % c * w, heading() + (n / c - v->scroll) * h, w, h);
 }
 static int hit(View *v, int x, int y)
 {
-	if (v != views && (y < 26 || y >= bottom(v)))
+	if (v != views && (y < heading() || y >= bottom(v)))
 		return -1;
 	for (int k = v->count - 1; k >= 0; k--)
 		if (rect_contains(cell(v, k), x, y))
@@ -349,6 +365,38 @@ static void fit(char *out, const char *name, int width)
 		strcpy(out + (n > 252 ? 252 : n), "...");
 	}
 }
+static void finder_text(Surface *s, int x, int baseline, const char *text, int fg)
+{
+	if (text_size != 3) {
+		gfx_text_scaled(s, x, baseline, text, fg, 0, text_size / 2);
+		return;
+	}
+	/* Rasterize one label at native size, then expand runs of ink.
+	 * The ROM and built-in strikes use the same path. */
+	static uint8_t bits[18 * 1024];
+	Surface mask;
+	int width = gfx_text_width(text, 0) + 2;
+	if (width > 1024) width = 1024;
+	surface_init(&mask, bits, width, 18, width);
+	memset(bits, 0, width * 18);
+	gfx_text(&mask, 0, 12, text, 1, 0);
+	for (int j = 0; j < 18; j++) {
+		uint8_t *row = bits + j * width;
+		for (int i = 0; i < width;) {
+			if (!row[i]) { i++; continue; }
+			int start = i;
+			while (i < width && row[i]) i++;
+			gfx_fill(s, rect_make(x + scaled(start), baseline - 18 + scaled(j),
+			                      scaled(i) - scaled(start), scaled(j+1) - scaled(j)), fg);
+		}
+	}
+}
+static void field_text(Surface *s, int x, int y, int width, const char *value, int fg)
+{
+	char label[256];
+	fit(label, value, width * 2 / text_size);
+	finder_text(s, x, y, label, fg);
+}
 static Rect panel(Surface *s) { return rect_make((s->w - 360) / 2, (s->h - 126) / 2, 360, 126); }
 static void draw_region(View *v, Rect dirty)
 {
@@ -363,41 +411,46 @@ static void draw_region(View *v, Rect dirty)
 		patterns_paint(s);
 	} else {
 		gfx_fill(s, all, C_WHITE);
-		if (dirty.y0 < 26) {
+		if (dirty.y0 < heading()) {
 			struct statvfs fs;
 			snprintf(text, sizeof text, "%d item%s", v->count, v->count == 1 ? "" : "s");
-			gfx_text(s, 10, 16, text, C_BLACK, 0);
+			int baseline = 16 + scaled(10) - 10;
+			int space = scaled(100) + 10;
+			field_text(s, 10, baseline, space - 16, text, C_BLACK);
 			if (!statvfs(v->path, &fs) && fs.f_blocks) {
 				snprintf(text, sizeof text, "%lluK in disk       %lluK available",
 					 (unsigned long long)(fs.f_blocks - fs.f_bfree) * fs.f_frsize / 1024,
 					 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
-				gfx_text(s, 110, 16, text, C_BLACK, 0);
+				if (scaled(gfx_text_width(text, 0)) > w - space - 8)
+					snprintf(text, sizeof text, "%lluK available",
+						 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
+				field_text(s, space, baseline, w - space - 8, text, C_BLACK);
 			}
-			gfx_hline(s, 0, w, 22, C_BLACK);
-			gfx_hline(s, 0, w, 24, C_GRAY4);
+			gfx_hline(s, 0, w, heading()-4, C_BLACK);
+			gfx_hline(s, 0, w, heading()-2, C_GRAY4);
 		}
 		if (v->scroll > limit(v))
 			v->scroll = limit(v);
 		if (v->scroll < 0)
 			v->scroll = 0;
-		box(s, w - 16, 23, 16, h - 23, C_GRAY2);
+		box(s, w - 16, heading()-3, 16, h - heading()+3, C_GRAY2);
 		for (int k = 0; k < 2; k++) {
-			int y = k ? h - 16 : 23;
+			int y = k ? h - 16 : heading()-3;
 			box(s, w - 16, y, 16, 16, C_WHITE);
 			for (int j = 0; j < 5; j++)
 				gfx_hline(s, w - 8 - j, w - 7 + j, y + (k ? 10 - j : 5 + j), C_BLACK);
 		}
 		if (limit(v))
-			box(s, w - 16, 39 + (h - 71) * v->scroll / limit(v), 16, 16, C_WHITE);
+			box(s, w - 16, heading()+13 + (h - heading()-45) * v->scroll / limit(v), 16, 16, C_WHITE);
 		if (v->bar) {
-			gfx_hline(s, 0, w - 16, h - 20, C_BLACK);
+			gfx_hline(s, 0, w - 16, bottom(v), C_BLACK);
 			const char *path = v->volume ? "Macintosh HD" : v->path;
-			while (*path && gfx_text_width(path, 0) > w - 60)
+			while (*path && scaled(gfx_text_width(path, 0)) > w - scaled(24) - 28)
 				path++;
-			gfx_text(s, 7, h - 6, "<", C_BLACK, 1);
-			gfx_text(s, 24, h - 6, path, C_BLACK, 0);
+			finder_text(s, 7, h - 6 - extra()/4, "<", C_BLACK);
+			finder_text(s, scaled(24), h - 6 - extra()/4, path, C_BLACK);
 		}
-		gfx_set_clip(s, rect_isect(dirty, rect_make(0, 26, w - 16, bottom(v) - 26)));
+		gfx_set_clip(s, rect_isect(dirty, rect_make(0, heading(), w - 16, bottom(v) - heading())));
 	}
 	for (int n = 0; n < v->count; n++) {
 		Item *i = v->items + n;
@@ -409,22 +462,33 @@ static void draw_region(View *v, Rect dirty)
 		int y = r.y0 + 3;
 		if (v != views && v->mode >= F_NAME) {
 			gfx_fill(s, r, bg);
-			icon(s, i, 5, y - 1, 1);
-			fit(name, i->name, w - 285);
-			gfx_text(s, 26, y + 11, name, fg, 0);
-			snprintf(text, sizeof text, "%ld K", (long)((i->st.st_size + 1023) / 1024));
-			gfx_text(s, w - 250, y + 11, S_ISDIR(i->st.st_mode) ? "--" : text, fg, 0);
-			gfx_text(s, w - 190, y + 11, v->mode == F_LABEL ? labels[i->label] : kind(i), fg, 0);
-			strftime(text, sizeof text, "%d %b %Y", localtime(&i->st.st_mtime));
-			gfx_text(s, w - 101, y + 11, text, fg, 0);
+			icon(s, i, 5, y - 1 + extra()/2, 1);
+			y += 11 + scaled(10) - 10;
+			/* Keep names readable. Drop trailing columns as space runs out. */
+			int date = w >= scaled(420), type = w >= scaled(330), size = w >= scaled(260);
+			int x = w - 16 - scaled(85 * date + 89 * type + 60 * size);
+			field_text(s, 26, y, x - 34, i->name, fg);
+			if (size) {
+				snprintf(text, sizeof text, "%ld K", (long)((i->st.st_size + 1023) / 1024));
+				field_text(s, x, y, scaled(56), S_ISDIR(i->st.st_mode) ? "--" : text, fg);
+				x += scaled(60);
+			}
+			if (type) {
+				field_text(s, x, y, scaled(85), v->mode == F_LABEL ? labels[i->label] : kind(i), fg);
+				x += scaled(89);
+			}
+			if (date) {
+				strftime(text, sizeof text, "%d %b %Y", localtime(&i->st.st_mtime));
+				field_text(s, x, y, scaled(81), text, fg);
+			}
 		} else {
 			int x = (r.x0 + r.x1) / 2, small = v != views && v->mode == F_SMALL;
 			icon(s, i, x - (small ? 8 : 16), y, small);
-			fit(name, i->name, r.x1 - r.x0 - 9);
-			int len = gfx_text_width(name, 0);
+			fit(name, i->name, (r.x1 - r.x0 - 9) * 2 / text_size);
+			int len = scaled(gfx_text_width(name, 0));
 			y += small ? 18 : 34;
-			gfx_fill(s, rect_make(x - len / 2 - 3, y, len + 6, 16), bg);
-			gfx_text(s, x - len / 2, y + 12, name, fg, 0);
+			gfx_fill(s, rect_make(x - len / 2 - 3, y, len + 6, 16 + extra()), bg);
+			finder_text(s, x - len / 2, y + 12 + scaled(10) - 10, name, fg);
 		}
 	}
 	gfx_set_clip(s, all);
@@ -506,6 +570,7 @@ static void close_view(View *v)
 	free_items(v->items, v->count);
 	*v = (View){0};
 }
+#include "finder_access.h"
 static int locate_view(const char *path, int background, int hd, View **result)
 {
 	char *p = realpath(path, NULL);
@@ -1300,6 +1365,7 @@ static void key(View *v, struct desk_event e)
 		}
 		return;
 	}
+	if (size_key(e)) return;
 	if (e.mods & DESK_MOD_META) {
 		if (e.value == 1 && e.mods & DESK_MOD_SHIFT) {
 			int cmd = e.code == KEY_DOT ? F_UNIX
@@ -1388,7 +1454,7 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		v->drag = -1;
 		if (!to || (to == v && abs(x - v->x) + abs(y - v->y) < 6))
 			return;
-		if (to->dialog || (to != views && (y < 26 || x >= to->win->s.w - 16)))
+		if (to->dialog || (to != views && (y < heading() || x >= to->win->s.w - 16)))
 			return;
 		*dirty = rect_make(0, 0, s->w, s->h);
 		int n = hit(to, x, y);
@@ -1398,10 +1464,10 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 				if (!item->selected)
 					continue;
 				Rect r = rect_offset(cell(v, k), x - v->x, y - v->y);
-				if (r.x0 < 0 || r.y0 < (v == views ? 0 : 26) ||
-				    r.x0 + 96 > s->w - (v == views ? 0 : 16) || r.y0 + 60 > s->h)
+				if (r.x0 < 0 || r.y0 < (v == views ? 0 : heading()) ||
+				    r.x0 + scaled(96) > s->w - (v == views ? 0 : 16) || r.y0 + 60 + extra() > bottom(v))
 					continue;
-				item->placed = 1;
+				item->placed = text_size;
 				item->x = r.x0;
 				item->y = r.y0 + (v == views ? 0 : v->scroll * rowheight(v));
 			}
@@ -1456,19 +1522,19 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		return;
 	}
 	if (v->bar && y >= bottom(v) && x < s->w - 16) {
-		if (x < 23)
+		if (x < scaled(23))
 			action(v, F_PARENT);
 		else
 			action(v, F_GO);
 		return;
 	}
 	if (v != views && x >= s->w - 16) {
-		if (y < 39)
+		if (y < heading()+13)
 			v->scroll--;
 		else if (y >= s->h - 16)
 			v->scroll++;
 		else
-			v->scroll = (y - 39) * limit(v) / (s->h - 55);
+			v->scroll = (y - heading()-13) * limit(v) / (s->h - heading()-29);
 		return;
 	}
 	int n = hit(v, x, y);
@@ -1587,6 +1653,7 @@ int desk_finder_main(void)
 	if (desk_connect(&conn, "Finder"))
 		return 1;
 	patterns_init(&conn, home);
+	load_text_size();
 	if (open_folder(desktop, 1))
 		return 1;
 	if (!stat(MAC_VOLUME, &st) && mac_volume(st.st_dev)) {
@@ -1620,6 +1687,7 @@ int desk_finder_main(void)
 			network_event(e);
 			continue;
 		}
+		if (accessibility_event(e)) continue;
 		if (patterns_event(&e)) {
 			draw(views);
 			continue;

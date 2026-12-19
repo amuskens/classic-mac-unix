@@ -296,7 +296,7 @@ static void outline_show(Rect r);
 static void appmenu_update(void);
 
 /* cursor */
-static int startup, desktop_ready, private_panel;
+static int startup, desktop_ready, private_panel, magnified;
 static uint32_t startup_time;
 static int cur_drawn, cur_hidden;	/* hidden: over a raw (Mac) window */
 static Rect cur_rect;
@@ -376,7 +376,7 @@ static void cursor_erase(void)
 
 static void cursor_draw(void)
 {
-	if (startup || cur_drawn || cur_hidden)
+	if (startup || magnified || cur_drawn || cur_hidden)
 		return;
 	cur_rect = rect_make(wm_ptr_x - 1, wm_ptr_y - 1, CURSOR_W, CURSOR_H);
 	Rect r = rect_isect(cur_rect, screen_rect());
@@ -1580,6 +1580,7 @@ static void show_panels(Rect parent)
 	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Desktop Patterns...", F_PATTERNS, 1};
 	panels.items[panels.n++] = (MenuItem){"Sound...", CMD_AUDIO, 1};
 	panels.items[panels.n++] = (MenuItem){"Users...", CMD_USERS, 1};
+	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Accessibility...", F_ACCESS, 1};
 	int h = panels.n * ITEM_H + 2, y = parent.y0 - 1;
 	if (y + h >= wm_screen->h) y = wm_screen->h - h - 1;
 	panels.box = rect_make(parent.x1, y, width, h);
@@ -1915,6 +1916,7 @@ static void pointer_moved(uint32_t now)
 
 void wm_mouse_abs(int x, int y, uint32_t now)
 {
+	if (magnified) return;
 	if (x < 0) x = 0;
 	if (y < 0) y = 0;
 	if (x >= wm_screen->w) x = wm_screen->w - 1;
@@ -2106,7 +2108,7 @@ static void flash_finish(void)
 	menu_close();
 	if (flash.front_id != (wm_front() ? wm_front()->id : 0)) return;
 	if (cmd >= F_NEW && cmd <= F_LABEL7) {
-		Win *f = cmd == F_PATTERNS ? desktop_window() : wm_front();
+		Win *f = (cmd == F_PATTERNS || cmd == F_ACCESS) ? desktop_window() : wm_front();
 		struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
 		if (f && (f->flags & (DESK_WF_FINDER | DESK_WF_TERMINAL))) plat_event(f, &ev);
 	} else if (cmd == CMD_CLOSE || cmd == CMD_QUIT) {
@@ -2301,6 +2303,41 @@ void wm_button(int button, int down, uint32_t now)
 	update_cursor_visibility();
 }
 
+/* Freeze a 2x reading view only on request. Sample the composed display so
+ * guest-rendered menus, windows and direct-color MacBox pixels work too.
+ * No extra framebuffer or scaling cost while the desktop is live. */
+static void magnify(void)
+{
+	int w = (wm_screen->w+1)/2, h = (wm_screen->h+1)/2;
+	uint8_t *sample = malloc((size_t)w*h);
+	if (!sample) return;
+	int x = wm_ptr_x - w/2, y = wm_ptr_y - h/2;
+	if (x < 0) x = 0;
+	if (y < 0) y = 0;
+	if (x+w > wm_screen->w) x = wm_screen->w-w;
+	if (y+h > wm_screen->h) y = wm_screen->h-h;
+	if (wm_front()) release_input(wm_front());
+	magnified = private_panel = 1;
+	screen_begin(screen_rect());
+	for (int j = 0; j < h; j++) {
+		uint8_t *row = sample + j*w;
+		memcpy(row, wm_screen->pix + (y+j)*wm_screen->stride + x, w);
+		if (wm_rgb) {
+			uint32_t *rgb = wm_rgb + (y+j)*wm_screen->w + x;
+			for (int i = 0; i < w; i++)
+				if (row[i] == WM_DIRECT && rgb[i]) row[i] = indexed_color(rgb[i] & 0xffffff);
+		}
+	}
+	clear_direct(screen_rect());
+	for (int j = 0; j < wm_screen->h; j++) {
+		uint8_t *row = wm_screen->pix + j*wm_screen->stride;
+		for (int i = 0; i < wm_screen->w; i++) row[i] = sample[(j/2)*w + i/2];
+	}
+	free(sample);
+	screen_end(screen_rect());
+	update_cursor_visibility();
+}
+
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	if (startup) return;
@@ -2309,10 +2346,20 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 		return;
 	}
 	if (value == 1) { flash_finish(); motion_finish(); }
+	int magnifier_key = code == 44 && mods == (DESK_MOD_CTRL | DESK_MOD_ALT);
+	if (magnified) {
+		if (value == 1 && (code == 1 || magnifier_key)) {
+			magnified = 0;
+			wm_private_panel(NULL, (Rect){0});
+			cursor_update();
+		}
+		return;
+	}
 	if (private_panel) return;
 	Win *w = wm_front();
 	/* Linux input codes F9, F12, Escape, Ctrl+1 through Ctrl+4. */
 	if (desktop_window() && tracking == TR_NONE && value == 1) {
+		if (magnifier_key) { magnify(); return; }
 		if (code == 57 && (mods & DESK_MOD_META) && !overview) {
 			struct desk_event e = {.kind = DESK_EV_MENU, .code = F_SEARCH};
 			plat_event(desktop_window(), &e);

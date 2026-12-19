@@ -45,6 +45,7 @@ enum {
 	F_BAR,
 	F_OPTIONS,
 	F_PATTERNS,
+	F_ACCESS,
 	F_LABEL0,
 	F_LABEL7 = F_LABEL0 + 7
 };

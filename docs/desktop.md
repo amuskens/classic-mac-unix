@@ -286,6 +286,17 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   The Apple menu includes native commands and a Control Panels submenu.
   System Profiler lists ADB input devices and their Linux physical paths
   separately from other input devices.
+* **Accessibility.** Apple > Control Panels > Accessibility changes Linux
+  Finder text to 100%, 150% or 200% for this account. Command-plus and
+  Command-minus step through sizes, and Command-0 restores 100%. Labels,
+  list rows, folder summaries and path bars adjust immediately. Narrow lists
+  hide trailing columns to leave room for names. Zoom the window to see more.
+  The setting is stored in `~/.finder-text-size`.
+* **Magnifier.** Point at text on the desktop or in a MacBox and press
+  Control-Option-Z. A still view shows the area around the pointer at 2×.
+  Press Escape or repeat the shortcut to return. Apps keep running while
+  the picture is frozen. This also covers menus and dialogs that use fixed
+  fonts. It leaves Mac OS preferences and screen coordinates unchanged.
 * **Applications menu.** Finder uses Go > Applications. The Mac OS console
   shows the profile launcher after Special. An integrated Mac app shows
   it beside the switcher. There is one item per app Mac profile in
