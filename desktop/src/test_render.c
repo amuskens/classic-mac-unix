@@ -883,6 +883,30 @@ int main(int argc, char **argv)
 	for (int j = 0; j < 4; j++) wm_tick(t += 42);
 	CHECK(count_ev(desk, DESK_EV_DOCK, DESK_DOCK_TRASH, 0) == 1, "right-click then Open Trash");
 	check_consistent("after Dock commands");
+	/* Hold over the Dock Trash. A little hand movement must not reset
+	 * the countdown, and neither flash should release the source. */
+	move_to(W-50, 50, &t);
+	wm_button(0, 1, ++t);
+	nev = 0;
+	move_to(W-left-26, H-25, &t);
+	int pulse[] = {DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK,
+	               DESK_DRAG_OVER, DESK_DRAG_BLINK, DESK_DRAG_OVER, DESK_DRAG_OPEN};
+	for (int k = 0; k < 7; k++) {
+		if (k == 3) move_to(W-left-25, H-25, &t);
+		wm_tick(t += 260);
+		CHECK(nev == k+1 && evlog[k].w == desk && evlog[k].kind == DESK_EV_MOUSE_MOVE &&
+		      evlog[k].code == pulse[k] && evlog[k].value == DESK_DROP_TRASH,
+		      "Trash hover phase %d", k);
+		int dark = k != 2 && k != 4 && k != 6;
+		if (k == 1 || k == 2) shot(dir, dark ? "trash-lit" : "trash-dim");
+		CHECK((pix[(H-27)*W + W-left-34] == C_BLACK) == dark, "Trash pulse %d", k);
+		check_consistent("Trash flashing");
+	}
+	CHECK(desk->button_down, "spring-open keeps the original drag");
+	wm_key(1, 1, 0, 0, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(count_ev(desk, DESK_EV_MOUSE_UP, 0, 0) == 1, "cancel sends no drop destination");
+	check_consistent("cancel Trash drag");
 	move_to(20, 40, &t);
 	wm_key(32, 1, 0, DESK_MOD_META | DESK_MOD_ALT, ++t);
 	check_consistent("auto-hide");

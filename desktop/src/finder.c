@@ -376,7 +376,7 @@ static void paint_icon(Surface *s, Item *i, int x, int y, int small)
 
 /* Native artwork never uses index 254. Preserve wallpaper in the
  * transparent area, including between parts of a device icon. */
-static void icon(Surface *s, Item *i, int x, int y, int small)
+static void icon(Surface *s, Item *i, int x, int y, int small, int highlighted)
 {
 	struct MacIcon *ic = stock_icon(i);
 	if (ic) {
@@ -386,14 +386,14 @@ static void icon(Surface *s, Item *i, int x, int y, int small)
 			if (mask[j / 8] & (128 >> (j % 8))) {
 				int px = x + j % w, py = y + j / w;
 				if (rect_contains(s->clip, px, py))
-					s->pix[py * s->stride + px] = i->selected ? shade_icon(im[j]) : im[j];
+					s->pix[py * s->stride + px] = highlighted ? shade_icon(im[j]) : im[j];
 			}
 		if (ic == stock[FOLDER_ICON] && i->shortcut)
-			folder_badge(s, i->name, x, y, small, i->selected);
+			folder_badge(s, i->name, x, y, small, highlighted);
 		if (S_ISLNK(i->st.st_mode)) alias_badge(s, x, y, small);
 		return;
 	}
-	if (!i->selected) {
+	if (!highlighted) {
 		paint_icon(s, i, x, y, small);
 		return;
 	}
@@ -538,15 +538,16 @@ static void draw_region(View *v, Rect dirty)
 		Rect r = cell(v, n);
 		if (rect_empty(rect_isect(r, s->clip)))
 			continue;
-		int fg = i->selected ? C_WHITE : C_BLACK, bg = i->selected ? C_BLACK : colors[i->label];
-		if (gfx_screen_bits == 1 && !i->selected) bg = C_WHITE;
+		int highlighted = i->selected || v->hover == n+1;
+		int fg = highlighted ? C_WHITE : C_BLACK, bg = highlighted ? C_BLACK : colors[i->label];
+		if (gfx_screen_bits == 1 && !highlighted) bg = C_WHITE;
 		char label[256];
 		const char *shown = display_name(i, label);
 		int y = r.y0 + 3;
 		if (v != views && v->mode >= F_NAME) {
 			gfx_fill(s, r, bg);
-			if (i->selected) gfx_fill(s, rect_make(0, r.y0, 24, r.y1-r.y0), C_WHITE);
-			icon(s, i, 5, y - 1 + extra()/2, 1);
+			if (highlighted) gfx_fill(s, rect_make(0, r.y0, 24, r.y1-r.y0), C_WHITE);
+			icon(s, i, 5, y - 1 + extra()/2, 1, highlighted);
 			y += 11 + scaled(10) - 10;
 			/* Keep names readable. Drop trailing columns as space runs out. */
 			int date = w >= scaled(420), type = w >= scaled(330), size = w >= scaled(260);
@@ -567,7 +568,7 @@ static void draw_region(View *v, Rect dirty)
 			}
 		} else {
 			int x = (r.x0 + r.x1) / 2, small = v != views && v->mode == F_SMALL;
-			icon(s, i, x - (small ? 8 : 16), y, small);
+			icon(s, i, x - (small ? 8 : 16), y, small, highlighted);
 			finder_fit(name, shown, r.x1 - r.x0 - 9);
 			int len = finder_width(name);
 			y += small ? 18 : 34;
@@ -1595,17 +1596,31 @@ static void spring_move(View *from, struct desk_event e)
 	if (from->drag < 0 || from->dialog) return;
 	sprung = NULL;
 	View *to = lookup(e.value);
-	if (e.code == DESK_DRAG_LEAVE || !to || to->dialog ||
-	    (to != views && (e.x >= to->win->s.w-16 || e.y >= bottom(to)))) {
+	int dock_bin = e.value == DESK_DROP_TRASH;
+	int n = -1, hd = 0;
+	char path[FIND_PATH];
+	if (e.code == DESK_DRAG_LEAVE) {
 		spring_mark(NULL, -1);
 		return;
 	}
-	if (e.code == DESK_DRAG_RAISE && to != views) request(to, DESK_SELECT);
-	int n = hit(to, e.x, e.y);
-	char path[FIND_PATH];
-	if (n < 0 || !S_ISDIR(to->items[n].st.st_mode) || (from == to && to->items[n].selected) ||
-	    to->items[n].badge == B_NETWORK || path_of(to, to->items+n, path) ||
-	    !strcmp(path, trash) || !strcmp(path, from->path)) {
+	if (dock_bin) {
+		/* The server animates the Dock tile. Finder owns both Trash paths. */
+		strcpy(path, trash);
+	} else {
+		if (!to || to->dialog || (to != views && (e.x >= to->win->s.w-16 || e.y >= bottom(to)))) {
+			spring_mark(NULL, -1);
+			return;
+		}
+		if (e.code == DESK_DRAG_RAISE && to != views) request(to, DESK_SELECT);
+		n = hit(to, e.x, e.y);
+		if (n < 0 || !S_ISDIR(to->items[n].st.st_mode) || (from == to && to->items[n].selected) ||
+		    to->items[n].badge == B_NETWORK || path_of(to, to->items+n, path)) {
+			spring_mark(NULL, -1);
+			return;
+		}
+		hd = to->items[n].badge == B_COMPUTER;
+	}
+	if (!strcmp(path, from->path) || (is_bin(path) && is_bin(from->path))) {
 		spring_mark(NULL, -1);
 		return;
 	}
@@ -1616,7 +1631,7 @@ static void spring_move(View *from, struct desk_event e)
 	spring_mark(NULL, -1);
 	int existing[WINDOWS];
 	for (int k = 0; k < WINDOWS; k++) existing[k] = !!views[k].win;
-	if (!locate_view(path, 0, to->items[n].badge == B_COMPUTER, &sprung) && !existing[sprung-views])
+	if (!locate_view(path, 0, hd, &sprung) && !existing[sprung-views])
 		sprung->temporary = 1;
 }
 
@@ -1639,6 +1654,7 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		*dirty = (Rect){0};
 		v->thumb = 0;
 		View *to = lookup(e.value);
+		if (e.value == DESK_DROP_TRASH && sprung && is_bin(sprung->path)) to = sprung;
 		int into_opened = to && to == sprung;
 		spring_finish(to);
 		if (e.value == DESK_DROP_CONTEXT) {
@@ -1658,7 +1674,7 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		v->drag = -1;
 		if (!to || (to == v && abs(x - v->x) + abs(y - v->y) < 6))
 			return;
-		if (to->dialog || (to != views && (y < heading() || x >= to->win->s.w - 16)))
+		if (to->dialog || (!into_opened && to != views && (y < heading() || x >= to->win->s.w - 16)))
 			return;
 		*dirty = rect_make(0, 0, s->w, s->h);
 		v->last = -1;
