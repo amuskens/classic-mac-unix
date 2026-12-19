@@ -595,6 +595,25 @@ int main(int argc, char **argv)
 		}
 	}
 	CHECK(z->content.x0 == 80 && z->content.y0 == 90 && z->bh == 200, "restore original bounds");
+	z->flags |= DESK_WF_GROW;
+	move_to(393, 283, &t);
+	wm_button(0, 1, t += 50);
+	move_to(473, 333, &t);
+	CHECK(z->bw == 320 && z->bh == 200, "resize outline leaves client alone");
+	wm_button(0, 0, t += 50);
+	CHECK(z->bw == 400 && z->bh == 250 && z->content.x0 == 80 && z->content.y0 == 90,
+	      "grow box keeps top left fixed");
+	check_consistent("grow");
+	move_to(473, 333, &t);
+	wm_button(0, 1, t += 50);
+	move_to(100, 100, &t);
+	wm_button(0, 0, t += 50);
+	CHECK(z->bw == 180 && z->bh == 96, "grow box minimum size");
+	check_consistent("shrink");
+	Surface wrapped;
+	surface_init(&wrapped, large, 180, 96, W);
+	int wrapped_height = wm_draw_text_block(&wrapped, 0, 0, gfx_text_width("MMMM", 0), "MMMMMMMMM", C_BLACK);
+	CHECK(wrapped_height == FONT_ASCENT + 2 + 3 * FONT_HEIGHT, "unbroken identifiers wrap to the measured width");
 	wm_destroy(z);
 	free(large);
 	for (int j = 0; j < 10; j++) {

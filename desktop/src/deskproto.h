@@ -58,6 +58,8 @@ enum {
 };
 
 /* window flags */
+#define DESK_WF_GROW 0x2000 /* zoomable client draws a lower-right resize box */
+#define DESK_GROW_SIZE 15
 #define DESK_WF_TERMINAL 0x1000 /* supports text clipboard menu commands */
 #define DESK_WF_ZOOM 0x800 /* indexed client accepts DESK_EV_RESIZE */
 #define DESK_WF_POLL	0x01	/* server polls the buffer for changes (no damage messages) */

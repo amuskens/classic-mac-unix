@@ -83,6 +83,30 @@ int desk_clock_main(int argc, char **argv)
 	}
 }
 
+static void text_scrollbar(Surface *s, int thumb, int enabled)
+{
+	int b = DESK_GROW_SIZE, x = s->w - b, h = s->h;
+	gfx_vline(s, x, 0, h, C_BLACK);
+	gfx_hline(s, x, s->w, b-1, C_BLACK);
+	gfx_hline(s, x, s->w, h-2*b, C_BLACK);
+	gfx_hline(s, x, s->w, h-b, C_BLACK);
+	for (int i = 0; i < 5; i++) {
+		int ink = enabled ? C_BLACK : C_GRAY4;
+		gfx_hline(s, x+7-i, x+8+i, 4+i, ink);
+		gfx_hline(s, x+7-i, x+8+i, h-b-4-i, ink);
+	}
+	if (enabled) {
+		gfx_fill(s, rect_make(x+1, b, b-1, h-3*b), C_GRAY2);
+		Rect r = rect_make(x, thumb, b, b);
+		gfx_fill(s, r, C_WHITE);
+		gfx_frame(s, r, C_BLACK);
+	}
+	gfx_frame(s, rect_make(x+3, h-b+3, 7, 7), C_BLACK);
+	Rect grip = rect_make(x+6, h-b+6, 7, 7);
+	gfx_fill(s, grip, C_WHITE);
+	gfx_frame(s, grip, C_BLACK);
+}
+
 int desk_text_main(int argc, char **argv)
 {
 	const char *title = NULL;
@@ -118,43 +142,67 @@ int desk_text_main(int argc, char **argv)
 	if (desk_connect(&c, title) < 0)
 		return 1;
 	palette_init();
-	DeskWin *w = desk_window(&c, W, H, -1, -1, title, DESK_WF_ZOOM);
-	if (!w)
-		return 1;
-	/* measure once (nothing is drawn with an empty clip), then draw the
-	 * visible slice on every scroll */
+	/* Keep the grow box reachable on a compact Mac, above the Dock. */
+	int max_h = c.screen_h - c.menubar_h - TITLE_H - 50;
+	if (W < 180) W = 180;
+	if (H < 96) H = 96;
+	if (W > c.screen_w - 8) W = c.screen_w - 8;
+	if (H > max_h) H = max_h;
+	DeskWin *w = desk_window(&c, W, H, -1, -1, title, DESK_WF_ZOOM | DESK_WF_GROW);
+	if (!w) return 1;
 	Surface *s = &w->s;
-	gfx_set_clip(s, rect_make(0, 0, 0, 0));
-	int used = wm_draw_text_block(s, 10, 6, W - 20, text, C_BLACK) + 12;
-	int top = 0;
+	int top = 0, drag = -1, used = 0, reflow = 1;
+	const int bar = DESK_GROW_SIZE;
 	for (;;) {
+		if (reflow) {
+			gfx_set_clip(s, rect_make(0, 0, 0, 0));
+			used = wm_draw_text_block(s, 10, 6, W - bar - 20, text, C_BLACK) + 12;
+			reflow = 0;
+		}
+		int limit = used > H ? used - H : 0;
+		if (top > limit) top = limit;
+		if (top < 0) top = 0;
+		int travel = H - 4*bar;
+		int thumb = bar + (limit ? (int)((long long)top * travel / limit) : 0);
 		gfx_set_clip(s, rect_make(0, 0, W, H));
-		gfx_fill(s, rect_make(0, 0, W, H), C_WHITE);
-		wm_draw_text_block(s, 10, 6 - top, W - 20, text, C_BLACK);
-		desk_damage(w, rect_make(0, 0, W, H));
-		struct desk_event ev;
-		int e;
-		do {
-			e = desk_next_event(&c, &ev, -1);
-			if (e < 0 || (e > 0 && ev.kind == DESK_EV_CLOSE))
-				return 0;
+		gfx_fill(s, s->clip, C_WHITE);
+		wm_draw_text_block(s, 10, 6 - top, W - bar - 20, text, C_BLACK);
+		text_scrollbar(s, thumb, limit > 0);
+		desk_damage(w, s->clip);
+		for (;;) {
+			struct desk_event ev;
+			int e = desk_next_event(&c, &ev, -1);
+			if (e < 0 || (e > 0 && ev.kind == DESK_EV_CLOSE)) return 0;
+			if (!e) continue;
 			if (ev.kind == DESK_EV_RESIZE) {
 				W = ev.x;
 				H = ev.y;
 				surface_init(s, s->pix, W, H, s->stride);
-				gfx_set_clip(s, rect_make(0, 0, 0, 0));
-				used = wm_draw_text_block(s, 10, 6, W - 20, text, C_BLACK) + 12;
+				reflow = 1;
+				drag = -1;
 				break;
 			}
-		} while (!(ev.kind == DESK_EV_KEY && ev.value));
-		int step = 0;
-		if (ev.code == KEY_DOWN) step = FONT_HEIGHT;
-		else if (ev.code == KEY_UP) step = -FONT_HEIGHT;
-		else if (ev.code == KEY_PAGEDOWN || ev.code == KEY_SPACE) step = H - FONT_HEIGHT;
-		else if (ev.code == KEY_PAGEUP) step = -(H - FONT_HEIGHT);
-		top += step;
-		if (top > used - H) top = used - H;
-		if (top < 0) top = 0;
+			if (ev.kind == DESK_EV_MOUSE_UP || ev.kind == DESK_EV_DEACTIVATE) drag = -1;
+			if (ev.kind == DESK_EV_MOUSE_DOWN && ev.x >= W - bar && limit) {
+				if (ev.y < bar) top -= FONT_HEIGHT;
+				else if (ev.y >= H - 2*bar) top += FONT_HEIGHT;
+				else if (ev.y < thumb) top -= H - FONT_HEIGHT;
+				else if (ev.y >= thumb + bar) top += H - FONT_HEIGHT;
+				else { drag = ev.y - thumb; continue; }
+			} else if (ev.kind == DESK_EV_MOUSE_MOVE && drag >= 0 && travel > 0) {
+				int y = ev.y - drag - bar;
+				top = y <= 0 ? 0 : y >= travel ? limit : (int)((long long)y * limit / travel);
+			} else if (ev.kind == DESK_EV_KEY && ev.value) {
+				if (ev.code == KEY_DOWN) top += FONT_HEIGHT;
+				else if (ev.code == KEY_UP) top -= FONT_HEIGHT;
+				else if (ev.code == KEY_PAGEDOWN || ev.code == KEY_SPACE) top += H - FONT_HEIGHT;
+				else if (ev.code == KEY_PAGEUP) top -= H - FONT_HEIGHT;
+				else if (ev.code == KEY_HOME) top = 0;
+				else if (ev.code == KEY_END) top = limit;
+				else continue;
+			} else continue;
+			break;
+		}
 	}
 }
 

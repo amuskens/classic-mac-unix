@@ -263,7 +263,7 @@ static Rect appmenu_trect(void)
 enum { TR_NONE, TR_MENU, TR_DRAG, TR_CLOSE, TR_CONTENT, TR_DOCK };
 static int tracking = TR_NONE;
 static Win *track_win;
-static int drag_dx, drag_dy, drag_moved;
+static int drag_dx, drag_dy, drag_moved, growing;
 static Rect drag_outline;
 static int close_pressed;
 static void clamp_origin(Win *w, int *x, int *y);
@@ -1133,7 +1133,8 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 			y = wm_screen->h - h - 4;
 		}
 		if (x + w + 2 > wm_screen->w) x = wm_screen->w - w - 2;
-		if (y + h + 2 > wm_screen->h) y = wm_screen->h - h - 2;
+		int bottom = (flags & DESK_WF_GROW) && desktop_window() && !autohide ? 50 : 2;
+		if (y + h + bottom > wm_screen->h) y = wm_screen->h - h - bottom;
 		if (x < 1) x = 1;
 		if (y < MENUBAR_H + TITLE_H) y = MENUBAR_H + TITLE_H;
 	}
@@ -1631,6 +1632,20 @@ static void menu_track(void)
 static Rect drag_rect_at(int x, int y)	/* x, y: pointer */
 {
 	Win *w = track_win;
+	if (growing) {
+		Rect r = win_frame(w);
+		int width = w->bw + x - drag_dx, height = w->bh + y - drag_dy;
+		if (width < 180) width = 180;
+		if (height < 96) height = 96;
+		if (width > wm_screen->w) width = wm_screen->w;
+		if (height > wm_screen->h) height = wm_screen->h;
+		int right = wm_screen->w - 2, bottom = wm_screen->h - (desktop_window() && !autohide ? 50 : 2);
+		r.x1 = w->content.x0 + width + 1;
+		r.y1 = w->content.y0 + height + 1;
+		if (r.x1 > right && right - w->content.x0 > 180) r.x1 = right;
+		if (r.y1 > bottom && bottom - w->content.y0 > 96) r.y1 = bottom;
+		return r;
+	}
 	int cx = x - drag_dx, cy = y - drag_dy;
 	clamp_origin(w, &cx, &cy);
 	return (Rect){ cx - 1, cy - TITLE_H, cx + w->bw + 1, cy + (w->shaded ? 0 : w->bh) + 1 };
@@ -1851,7 +1866,8 @@ static void pointer_moved(uint32_t now)
 		break;
 	case TR_DRAG: {
 		Rect r = drag_rect_at(wm_ptr_x, wm_ptr_y);
-		if (r.x0 != drag_outline.x0 || r.y0 != drag_outline.y0) {
+		if (r.x0 != drag_outline.x0 || r.y0 != drag_outline.y0 ||
+		    r.x1 != drag_outline.x1 || r.y1 != drag_outline.y1) {
 			outline_hide();
 			drag_outline = r;
 			outline_show(drag_outline);
@@ -1931,12 +1947,13 @@ static Win *window_at(int x, int y)
 	return desktop;
 }
 
-static void start_drag(Win *w)
+static void start_drag(Win *w, int resize)
 {
 	tracking = TR_DRAG;
 	track_win = w;
-	drag_dx = wm_ptr_x - w->content.x0;
-	drag_dy = wm_ptr_y - w->content.y0;
+	growing = resize;
+	drag_dx = wm_ptr_x - (resize ? 0 : w->content.x0);
+	drag_dy = wm_ptr_y - (resize ? 0 : w->content.y0);
 	drag_moved = 0;
 	drag_outline = win_frame(w);
 	outline_show(drag_outline);
@@ -2053,6 +2070,15 @@ static void minimize_window(Win *w)
 	wm_redraw_all();
 }
 
+static void apply_size(Win *w)
+{
+	w->bw = w->content.x1 - w->content.x0;
+	w->bh = w->content.y1 - w->content.y0;
+	struct desk_event ev = {.kind = DESK_EV_RESIZE, .x = w->bw, .y = w->bh};
+	plat_event(w, &ev);
+	wm_redraw_all();
+}
+
 static void zoom_window(Win *w)
 {
 	Rect from = win_frame(w);
@@ -2066,11 +2092,7 @@ static void zoom_window(Win *w)
 	}
 	w->zoomed = !w->zoomed;
 	motion_start(from, win_frame(w), w->id);
-	w->bw = w->content.x1 - w->content.x0;
-	w->bh = w->content.y1 - w->content.y0;
-	struct desk_event ev = {.kind = DESK_EV_RESIZE, .x = w->bw, .y = w->bh};
-	plat_event(w, &ev);
-	wm_redraw_all();
+	apply_size(w);
 }
 
 #include "dock_menu.h"
@@ -2169,7 +2191,7 @@ void wm_button(int button, int down, uint32_t now)
 			/* the first click only brings the window forward (and may drag it) */
 			wm_select(w);
 			if (in_title)
-				start_drag(w);
+				start_drag(w, 0);
 			if (in_title || !(w->flags & DESK_WF_FINDER)) return;
 		}
 		if (in_title) {
@@ -2193,8 +2215,13 @@ void wm_button(int button, int down, uint32_t now)
 				motion_start(from, win_frame(w), w->id);
 				wm_redraw_all();
 			} else
-				start_drag(w);
+				start_drag(w, 0);
 		} else if (rect_contains(w->content, wm_ptr_x, wm_ptr_y)) {
+			if ((w->flags & DESK_WF_GROW) && wm_ptr_x >= w->content.x1 - DESK_GROW_SIZE &&
+			    wm_ptr_y >= w->content.y1 - DESK_GROW_SIZE) {
+				start_drag(w, 1);
+				return;
+			}
 			tracking = TR_CONTENT;
 			drag_dx = wm_ptr_x;
 			drag_dy = wm_ptr_y;
@@ -2250,7 +2277,12 @@ void wm_button(int button, int down, uint32_t now)
 	}
 	case TR_DRAG:
 		outline_hide();
-		if (drag_moved)
+		if (drag_moved && growing) {
+			w->content.x1 = drag_outline.x1 - 1;
+			w->content.y1 = drag_outline.y1 - 1;
+			w->zoomed = 0;
+			apply_size(w);
+		} else if (drag_moved)
 			wm_move(w, drag_outline.x0 + 1, drag_outline.y0 + TITLE_H);
 		break;
 	case TR_CLOSE:
@@ -2646,15 +2678,25 @@ int wm_draw_text_block(Surface *s, int x, int y, int width, const char *text, ui
 	y += FONT_ASCENT + 2;
 	while (*p) {
 		/* one line: as many words as fit */
-		int n = 0, fit = 0;
+		int n = 0;
 		while (p[n] && p[n] != '\n') {
 			int e = n;
 			while (p[e] == ' ') e++;
 			while (p[e] && p[e] != ' ' && p[e] != '\n') e++;
-			if (gfx_text_width_n(p, e, 0) > width && fit > 0)
+			if (gfx_text_width_n(p, e, 0) > width) {
+				/* Split an oversized path or identifier even on a narrow screen. */
+				if (!n) {
+					int hi = e;
+					n = 1;
+					while (hi - n > 1) {
+						int mid = (hi + n) / 2;
+						if (gfx_text_width_n(p, mid, 0) <= width) n = mid;
+						else hi = mid;
+					}
+				}
 				break;
+			}
 			n = e;
-			fit = n;
 		}
 		gfx_text_n(s, x, y, p, n, c, 0);
 		p += n;
