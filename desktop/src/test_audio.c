@@ -85,6 +85,26 @@ int main(void)
 	sound_disconnect(now_ms());
 	assert(!sound.owner && !sound.permission && sound.input == INPUT_OFF);
 	close(fd[1]);
+
+	assert(pipe(fd) == 0);
+	quadra_pcm = fd[1];
+	sound.next = 0;
+	sound_packet(&a, &left);
+	sound_tick(now_ms());
+	assert(read(fd[0], block, PACKET) == DESK_FRAMES);
+	assert(block[0] == 198 && block[1] == 0 && block[2] == 255);
+	sound.next = 0;
+	sound.test = 1;
+	sound_tick(now_ms());
+	assert(read(fd[0], block, PACKET) == DESK_FRAMES);
+	assert(block[0] != 128);
+	sound.next = 0;
+	sound.test = sound.mute = 1;
+	sound_tick(now_ms());
+	assert(read(fd[0], block, PACKET) == DESK_FRAMES);
+	for (int i = 0; i < DESK_FRAMES; i++) assert(block[i] == 128);
+	close(fd[0]);
+	close(fd[1]);
 	puts("PASS: audio mixing, clipping, consent and foreground capture");
 	return 0;
 }

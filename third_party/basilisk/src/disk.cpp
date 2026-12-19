@@ -421,6 +421,9 @@ int16 DiskPrime(uint32 pb, uint32 dce)
 		// app Macs: the startup application in the boot blocks (appmac_macbox.cpp)
 		extern void appmac_disk_read(void *buf, loff_t pos, size_t length);
 		appmac_disk_read(buffer, position, length);
+		// The ROM can execute freshly read boot blocks immediately.
+		if (!position && length >= 512 && ReadMacInt16(ReadMacInt32(pb + ioBuffer)) == 0x4c4b)
+			FlushCodeCache(buffer, length);
 #endif
 
 	} else {

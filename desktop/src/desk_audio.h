@@ -1,6 +1,9 @@
 /* Included by server.c. Mix bounded client queues on the desktop clock.
  * The optional QEMU forward is local to the emulated NIC. One byte
  * identifies each fixed-size unsigned mono block on the host stream. */
+#include <fcntl.h>
+
+static int quadra_pcm = -1;
 enum { SOUND_W = 392, SOUND_H = 226, PACKET = 1 + DESK_FRAMES };
 enum { INPUT_OFF, INPUT_MIC, INPUT_TONE };
 static struct {
@@ -22,6 +25,8 @@ static void sound_init(void)
 	while (fscanf(f, "%127s", word) == 1)
 		if (!strcmp(word, "copland-audio")) sound.enabled = 1;
 	fclose(f);
+	if (!sound.enabled)
+		quadra_pcm = open("/dev/quadra-pcm", O_WRONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
 }
 
 static void sound_disconnect(uint32_t now)
@@ -115,8 +120,9 @@ static void sound_draw(void)
 	surface_init(s, w->buf, SOUND_W, SOUND_H, SOUND_W);
 	gfx_fill(s, s->clip, C_WHITE);
 	gfx_text(s, 15, 21, "Sound output", C_BLACK, 1);
-	gfx_text(s, 139, 21, sound.ready ? "Mac speakers via QEMU" :
-		 sound.enabled ? "Waiting for audio bridge" : "No audio bridge", C_BLACK, 0);
+	gfx_text(s, 139, 21, quadra_pcm >= 0 ? "Quadra speaker" :
+		 sound.ready ? "Mac speakers via QEMU" :
+		 sound.enabled ? "Waiting for audio bridge" : "No audio output", C_BLACK, 0);
 	for (int j = 0; j < 2; j++) {
 		int y = j ? 152 : 45;
 		gfx_text(s, 15, y + 4, j ? "Input gain" : "Volume", C_BLACK, 0);
@@ -177,7 +183,11 @@ static void sound_event(struct desk_event *e)
 		if (x >= 94 && x <= 251 && abs(y - 45) <= 10) sound.drag = 1;
 		else if (x >= 94 && x <= 251 && abs(y - 152) <= 10) sound.drag = 2;
 		else if (x >= 14 && x < 82 && y >= 61 && y < 82) sound.mute ^= 1;
-		else if (x >= 267 && x < 376 && y >= 60 && y < 83) sound.test = 24;
+		else if (x >= 267 && x < 376 && y >= 60 && y < 83) {
+			sound.test = 24;
+			/* Prime the local queue with two extra blocks before sleeping. */
+			sound.next = now_ms() - (quadra_pcm >= 0 ? 34 : 0);
+		}
 		else if (x >= 14 && x < 368 && y >= 117 && y < 139) {
 			int input = (x - 14) / 118;
 			if (input != INPUT_MIC || sound.ready) {
@@ -193,7 +203,6 @@ static void sound_event(struct desk_event *e)
 		else sound.gain = 2 * v;
 	}
 	if (e->kind == DESK_EV_MOUSE_UP) sound.drag = 0;
-	if (sound.test) sound.next = now_ms();
 	sound_draw();
 }
 
@@ -239,6 +248,15 @@ static void sound_tick(uint32_t now)
 			if (abs(sample - 128) > sound.output_peak) sound.output_peak = abs(sample - 128);
 		}
 		if (sound.fd >= 0) sound.sent = PACKET;
+		if (active && quadra_pcm >= 0) {
+			/* The local device accepts one complete block or EAGAIN.
+			 * Drop on congestion rather than stall input or queue stale audio. */
+			ssize_t n = write(quadra_pcm, sound.tx + 1, DESK_FRAMES);
+			if (n != DESK_FRAMES && !(n < 0 && (errno == EAGAIN || errno == EINTR))) {
+				close(quadra_pcm);
+				quadra_pcm = -1;
+			}
+		}
 	}
 	if (sound.fd >= 0 && sound.sent) {
 		int n = send(sound.fd, sound.tx + PACKET - sound.sent, sound.sent, MSG_NOSIGNAL);
@@ -281,6 +299,9 @@ static void sound_tick(uint32_t now)
 		fraction += 1000 * DESK_FRAMES;
 		sound.next += fraction / 22050;
 		fraction %= 22050;
-		if ((int)(now - sound.next) >= 0) sound.next = now + 16;
+		/* A 100 Hz kernel can wake late. Keep the sample clock through
+		 * short delays instead of losing a whole block on each late poll. */
+		if ((int)(now - sound.next) >= (quadra_pcm >= 0 ? 50 : 0))
+			sound.next = now + 16;
 	} else sound.next = now + (sound.panel || authorize ? 100 : 1000);
 }

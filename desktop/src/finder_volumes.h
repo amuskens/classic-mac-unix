@@ -42,7 +42,10 @@ static void add_volumes(View *v)
 	int remaining = media_state();
 	while (getmntent_r(f, &m, buf, sizeof buf)) {
 		const char *p = m.mnt_dir, *dev = m.mnt_fsname;
-		if (!strcmp(dev, "/dev/sr0")) remaining &= ~1;
+		if (!strcmp(p, "/Volumes/SCSI")) continue;
+		/* HFS optical media uses a read-only 512-byte loop device. */
+		int optical = !strncmp(dev, "/dev/sr", 7) || !strncmp(p, "/Volumes/SCSI/sr", 16);
+		if (!strcmp(dev, "/dev/sr0") || below(p, "/Volumes/SCSI/sr0")) remaining &= ~1;
 		if (!strcmp(dev, "/dev/fd0")) remaining &= ~2;
 		if (!strcmp(p, "/") || strlen(p) >= FIND_PATH) continue;
 		int remote = below(p, NETWORK_DIR) || !strcmp(m.mnt_type, "cifs") ||
@@ -51,7 +54,7 @@ static void add_volumes(View *v)
 		if (!remote && !below(p, "/Volumes") && !below(p, "/media") && !below(p, "/mnt") &&
 		    !below(dev, "/dev")) continue;
 		int badge = remote ? B_SERVER : !strncmp(dev, "/dev/fd", 7) ? B_FLOPPY :
-		            !strncmp(dev, "/dev/sr", 7) || !strcmp(m.mnt_type, "iso9660") ? B_CD :
+		            optical || !strcmp(m.mnt_type, "iso9660") ? B_CD :
 		            !strncmp(dev, "/dev/sd", 7) ? B_SCSI : B_DISK;
 		volume_item(v, !strcmp(p, MAC_VOLUME) ? "Classic Mac HD" : base(p), p, badge);
 	}

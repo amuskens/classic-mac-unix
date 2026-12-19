@@ -8,7 +8,8 @@
 #define WIFI_SOCKET "/run/bluescsi-wifi.sock"
 #define WIFI_IF "bswifi0"
 enum { WIFI_STATUS, WIFI_SCAN, WIFI_JOIN };
-enum { WIFI_IDLE, WIFI_SCANNING, WIFI_JOINING, WIFI_SCAN_FAILED, WIFI_JOIN_FAILED, WIFI_OFFLINE };
+enum { WIFI_IDLE, WIFI_SCANNING, WIFI_JOINING, WIFI_SCAN_START, WIFI_JOIN_FAILED, WIFI_OFFLINE,
+       WIFI_SCAN_REJECTED, WIFI_SCAN_TIMEOUT, WIFI_SCAN_POLL, WIFI_SCAN_READ, WIFI_SCAN_INVALID };
 static inline const char *wifi_message(int state)
 {
 	switch (state) {
@@ -18,8 +19,18 @@ static inline const char *wifi_message(int state)
 		return "Scanning...";
 	case WIFI_JOINING:
 		return "Joining...";
-	case WIFI_SCAN_FAILED:
-		return "Scan failed. Try again.";
+	case WIFI_SCAN_START:
+		return "No reply to scan request.";
+	case WIFI_SCAN_REJECTED:
+		return "Adapter declined scan.";
+	case WIFI_SCAN_TIMEOUT:
+		return "Scan timed out.";
+	case WIFI_SCAN_POLL:
+		return "Cannot read scan status.";
+	case WIFI_SCAN_READ:
+		return "Cannot read scan results.";
+	case WIFI_SCAN_INVALID:
+		return "Invalid scan results.";
 	case WIFI_JOIN_FAILED:
 		return "Join failed. Check SSID and password.";
 	default:

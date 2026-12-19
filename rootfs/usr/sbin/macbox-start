@@ -89,6 +89,11 @@ cd /
 # is one window among others: Shut Down ends it (MACBOX_ON_SHUTDOWN=exit)
 # and the supervisor leaves the screen alone.
 if [ -n "$MACBOX_DESKTOP" ]; then
+    # Limit repeated failed boots on a physical desktop. Keep the report
+    # and allow another attempt from the menu.
+    if [ -f /etc/macbox/bootvol ]; then
+        export MACBOX_MAX_CRASHES=${MACBOX_MAX_CRASHES:-2}
+    fi
     export MACBOX_ON_SHUTDOWN=${MACBOX_ON_SHUTDOWN:-exit} MACBOX_SUPERVISE_CONSOLE=0
 fi
 exec /usr/sbin/macbox-supervise --prepare "/usr/sbin/macbox-prepare-disk $DISK" -- \

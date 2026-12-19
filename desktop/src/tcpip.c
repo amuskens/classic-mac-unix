@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <net/if.h>
+#include <net/if_arp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,15 +14,25 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { W = 416, H = 274 };
+enum { W = 416, TABS = 36, H = 274 + TABS };
+struct adapter {
+	char name[IFNAMSIZ], title[40], driver[64];
+	int ethernet;
+};
+static struct adapter *cards;
+static int tab, count;
+static const Rect tabs[] = {{35, 8, 207, 36}, {209, 8, 381, 36}};
+static const Rect prev_tab = {5, 9, 30, 32}, next_tab = {386, 9, 411, 32};
 static Win *window;
 static uint32_t next;
 static int admin, confirm, pressed;
 static pid_t client;
 static const char *status = "";
+static char lease_name[IFNAMSIZ];
 static const Rect left = {18, 233, 122, 257}, right = {263, 233, 398, 257};
 
-static const char *iface = "eth0";
+static char iface[IFNAMSIZ];
+static int is_wifi(void) { return !strcmp(iface, WIFI_IF); }
 static void address(int sock, unsigned long op, char *out)
 {
 	struct ifreq r = {0};
@@ -104,7 +115,6 @@ static void query(int op)
 static void wifi_draw(Surface *s)
 {
 	char text[96];
-	gfx_fill(s, rect_make(0, 0, W, H), C_WHITE);
 	gfx_text(s, 18, 24, "BlueSCSI Wi-Fi", C_BLACK, 1);
 	gfx_set_clip(s, rect_make(148, 4, 250, 27));
 	gfx_text(s, 149, 24, wifi.current.ssid[0] ? wifi.current.ssid : "Not connected", C_BLACK, 0);
@@ -232,18 +242,128 @@ static void wifi_key(const struct desk_event *e)
 		clear_key();
 }
 
+static void describe(struct adapter *card, const char *name, int fd)
+{
+	char path[96], target[256];
+	struct ifreq r = {0};
+	strcpy(card->name, name);
+	strcpy(r.ifr_name, name);
+	card->ethernet = !ioctl(fd, SIOCGIFHWADDR, &r) && r.ifr_hwaddr.sa_family == ARPHRD_ETHER;
+	int blue = !strcmp(name, WIFI_IF);
+	snprintf(path, sizeof path, "/sys/class/net/%s/wireless", name);
+	const char *kind = blue || !access(path, F_OK) ? "Wi-Fi" :
+		card->ethernet ? "Ethernet" : "Network";
+	snprintf(card->title, sizeof card->title, "%s (%s)", kind, name);
+	snprintf(path, sizeof path, "/sys/class/net/%s/device/driver", name);
+	ssize_t n = readlink(path, target, sizeof target - 1);
+	if (n > 0) target[n] = 0;
+	char *base = n > 0 ? strrchr(target, '/') : NULL;
+	snprintf(card->driver, sizeof card->driver, "%.63s", blue ? "BlueSCSI DaynaPort" :
+		 base ? base + 1 : kind);
+}
+
+static void select_tab(int i)
+{
+	disconnect_panel();
+	tab = i;
+	strcpy(iface, cards[i].name);
+	radio = is_wifi();
+	confirm = pressed = page = 0;
+	notice = NULL;
+	next = 0;
+	if (radio && detected()) query(WIFI_STATUS);
+}
+
+/* Enumerate only on open and explicit refresh. Never change the target
+ * under an in-progress DHCP confirmation or Wi-Fi password entry. */
+static int refresh_cards(void)
+{
+	struct if_nameindex *list = if_nameindex();
+	int n = 0;
+	while (list && list[n].if_index) n++;
+	struct adapter *fresh = calloc(n + 2, sizeof *fresh);
+	if (!fresh) {
+		if (list) if_freenameindex(list);
+		return 0;
+	}
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	int used = 0, selected = 0;
+	int details = is_wifi() && !radio;
+	/* Keep the primary Ethernet and BlueSCSI controls together. */
+	if (if_nametoindex("eth0")) describe(&fresh[used++], "eth0", fd);
+	describe(&fresh[used++], WIFI_IF, fd);
+	for (int i = 0; i < n; i++) {
+		const char *name = list[i].if_name;
+		if (!strcmp(name, "lo") || !strcmp(name, "eth0") || !strcmp(name, WIFI_IF)) continue;
+		describe(&fresh[used++], name, fd);
+	}
+	if (list) if_freenameindex(list);
+	if (fd >= 0) close(fd);
+	for (int i = 0; i < used; i++)
+		if (!strcmp(iface, fresh[i].name)) selected = i;
+	free(cards);
+	cards = fresh;
+	count = used;
+	select_tab(selected);
+	if (details && is_wifi() && detected()) {
+		disconnect_panel();
+		radio = 0;
+	}
+	return 1;
+}
+
+static void draw_tabs(Surface *s)
+{
+	gfx_fill(s, rect_make(0, 0, W, TABS), C_GRAY2);
+	gfx_hline(s, 0, W - 1, TABS - 1, C_BLACK);
+	int first = tab / 2 * 2;
+	if (count > 2) {
+		button(s, prev_tab, "<", pressed == 8, !first);
+		button(s, next_tab, ">", pressed == 9, first + 2 >= count);
+	}
+	for (int i = first; i < first + 2 && i < count; i++) {
+		Rect r = tabs[i - first];
+		int down = pressed == 20 + i;
+		if (i != tab) r.y0 += 3;
+		gfx_fill(s, r, down ? C_BLACK : i == tab ? C_WHITE : C_GRAY1);
+		gfx_frame(s, r, C_BLACK);
+		if (i == tab && !down)
+			gfx_hline(s, r.x0 + 1, r.x1 - 2, TABS - 1, C_WHITE);
+		const char *title = !strcmp(cards[i].name, WIFI_IF) && !cards[i].ethernet ?
+			"Wi-Fi (unavailable)" : cards[i].title;
+		int bold = i == tab && gfx_text_width(title, 1) <= 165;
+		int x = (r.x0 + r.x1 - gfx_text_width(title, bold)) / 2;
+		gfx_set_clip(s, rect_inset(r, 1));
+		gfx_text(s, x, r.y0 + 18, title, down ? C_WHITE : C_BLACK, bold);
+		gfx_set_clip(s, rect_make(0, 0, W, H));
+	}
+}
+
 static void draw(void)
 {
 	if (!window)
 		return;
 	Surface s;
 	surface_init(&s, window->buf, W, H, W);
+	draw_tabs(&s);
+	surface_init(&s, window->buf + TABS * W, W, H - TABS, W);
+	gfx_fill(&s, s.clip, C_WHITE);
+	if (is_wifi() && !detected()) {
+		wifi.state = WIFI_OFFLINE;
+		disconnect_panel();
+		gfx_text(&s, 18, 27, "No BlueSCSI Wi-Fi adapter detected.", C_BLACK, 1);
+		gfx_text(&s, 18, 56, "Check the network target in System Profiler.", C_BLACK, 0);
+		gfx_text(&s, 18, 76, "Each SCSI device needs a unique ID.", C_BLACK, 0);
+		button(&s, left, "Refresh", pressed == 1, 0);
+		wm_damage(window, rect_make(0, 0, W, H));
+		return;
+	}
 	if (radio) {
 		wifi_draw(&s);
 		return;
 	}
-	int available = detected();
-	int wireless = !strcmp(iface, WIFI_IF);
+
+	int wireless = is_wifi();
 	char ip[16] = "Unassigned", mask[16] = "--", router[16] = "--", dns[16] = "--", mac[24] = "--";
 	struct ifreq req = {0};
 	strcpy(req.ifr_name, iface);
@@ -253,7 +373,7 @@ static void draw(void)
 	if (present) {
 		address(fd, SIOCGIFADDR, ip);
 		address(fd, SIOCGIFNETMASK, mask);
-		if (!ioctl(fd, SIOCGIFHWADDR, &req)) {
+		if (cards[tab].ethernet && !ioctl(fd, SIOCGIFHWADDR, &req)) {
 			unsigned char *a = (unsigned char *)req.ifr_hwaddr.sa_data;
 			snprintf(mac, sizeof mac, "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3],
 				 a[4], a[5]);
@@ -263,10 +383,14 @@ static void draw(void)
 		close(fd);
 	gateway(router);
 	resolver(dns);
-	gfx_fill(&s, rect_make(0, 0, W, H), C_WHITE);
+
 	gfx_disc(&s, 25, 20, 6, up ? palette_nearest(0, 153, 51) : C_GRAY4);
 	gfx_circle(&s, 25, 20, 6, C_BLACK);
-	gfx_text(&s, 39, 24, wireless ? "BlueSCSI  (" WIFI_IF ")" : "Ethernet  (eth0)", C_BLACK, 1);
+	char title[96];
+	snprintf(title, sizeof title, "%s (%s)", cards[tab].driver, iface);
+	gfx_set_clip(&s, rect_make(38, 4, 246, 30));
+	gfx_text(&s, 39, 24, title, C_BLACK, 1);
+	gfx_set_clip(&s, rect_make(0, 0, W, H - TABS));
 	const char *link = !present	  ? "Unavailable"
 			   : !up	  ? "Link down"
 			   : ip[0] == 'U' ? "No address"
@@ -275,31 +399,27 @@ static void draw(void)
 	gfx_frame(&s, rect_make(17, 42, W - 34, 121), C_BLACK);
 	gfx_fill(&s, rect_make(27, 36, 109, 14), C_WHITE);
 	gfx_text(&s, 32, 47, "IPv4 settings", C_BLACK, 1);
-	const char *names[] = {"IP address", "Subnet mask", "Router", "DNS server", "Hardware address"};
+	const char *names[] = {"IP address", "Subnet mask", "Router", "DNS (system)", "Hardware address"};
 	const char *values[] = {ip, mask, router, dns, mac};
 	for (int k = 0; k < 5; k++) {
 		gfx_text(&s, 35, 67 + 20 * k, names[k], C_BLACK, 0);
 		gfx_text(&s, 191, 67 + 20 * k, values[k], C_BLACK, 1);
 	}
-	gfx_text(&s, 18, 181,
-		 confirm
-		     ? (wireless ? "Request a lease on " WIFI_IF "?" : "Request a new DHCP lease on eth0?")
-		 : available && if_nametoindex("eth0") ? "Click the interface name to switch networks."
-						       : "Linux supplies the Mac's external connection.",
-		 C_BLACK, 1);
+	snprintf(title, sizeof title, "Request a new DHCP lease on %s?", iface);
+	gfx_text(&s, 18, 181, confirm ? title : "Linux supplies the Mac's external connection.", C_BLACK, 1);
 	gfx_text(&s, 18, 199,
 		 confirm ? "This may replace the address, router and DNS."
 			 : "Mac OS keeps its own private network settings.",
 		 C_BLACK, 0);
-	gfx_text(&s, 18, 219, !admin ? "Administrator access required to renew." : status, C_BLUE, 0);
-	if (available && !confirm)
-		button(&s, middle, "Wi-Fi...", pressed == 3, 0);
+	gfx_text(&s, 18, 219, !admin ? "Administrator access required to renew." : !strcmp(lease_name, iface) ? status : "", C_BLUE, 0);
+	if (wireless && !confirm)
+		button(&s, middle, "Networks...", pressed == 3, 0);
 	button(&s, left, confirm ? "Cancel" : "Refresh", pressed == 1, 0);
 	button(&s, right,
 	       confirm	? "Renew"
 	       : client ? "Requesting..."
 			: "Renew DHCP...",
-	       pressed == 2, !admin || client);
+	       pressed == 2, !admin || client || !present || !cards[tab].ethernet);
 	wm_damage(window, rect_make(0, 0, W, H));
 }
 void tcp_open(int allowed)
@@ -310,22 +430,26 @@ void tcp_open(int allowed)
 		draw();
 		return;
 	}
-	iface = detected() ? WIFI_IF : "eth0";
+	iface[0] = 0;
 	uint8_t *buf = calloc(W, H);
 	if (!buf)
 		return;
-	window = wm_create(W, H, (wm_screen->w - W) / 2, MENUBAR_H + TITLE_H + 28, "Linux TCP/IP", 0, buf, W,
+	window = wm_create(W, H, (wm_screen->w - W) / 2, MENUBAR_H + TITLE_H + 28, "Network", 0, buf, W,
 			   NULL, WK_TCPIP);
 	if (!window) {
 		free(buf);
 		return;
 	}
-	confirm = pressed = 0;
-	next = 0;
+	if (!refresh_cards()) {
+		wm_destroy(window);
+		free(buf);
+		window = NULL;
+	}
 	draw();
 }
 static void renew(void)
 {
+	strcpy(lease_name, iface);
 	client = fork();
 	if (!client) {
 		char *const env[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL};
@@ -346,6 +470,8 @@ void tcp_event(Win *w, const struct desk_event *e)
 	if (e->kind == DESK_EV_CLOSE) {
 		disconnect_panel();
 		radio = 0;
+		free(cards);
+		cards = NULL;
 		window = NULL;
 		return;
 	}
@@ -356,38 +482,48 @@ void tcp_event(Win *w, const struct desk_event *e)
 		draw();
 		return;
 	}
-	if (radio && e->kind == DESK_EV_KEY) {
+	if (radio && e->kind == DESK_EV_KEY && wifi.state != WIFI_OFFLINE) {
 		wifi_key(e);
 		draw();
 		return;
 	}
 	if (e->kind != DESK_EV_MOUSE_DOWN && e->kind != DESK_EV_MOUSE_UP)
 		return;
-	int hit = rect_contains(left, e->x, e->y)			 ? 1
-		  : rect_contains(right, e->x, e->y) && admin && !client ? 2
+	int y = e->y - TABS;
+	int hit = rect_contains(left, e->x, y)			 ? 1
+		  : rect_contains(right, e->x, y) && admin && (!client || radio) ? 2
 									 : 0;
-	if (radio) {
-		if (rect_contains(middle, e->x, e->y))
+	if (is_wifi() && !detected()) {
+		hit = rect_contains(left, e->x, y) ? 7 : 0;
+	} else if (radio) {
+		if (rect_contains(middle, e->x, y))
 			hit = 3;
-		else if (rect_contains(ssid_box, e->x, e->y))
+		else if (rect_contains(ssid_box, e->x, y))
 			hit = 4;
-		else if (rect_contains(password_box, e->x, e->y))
+		else if (rect_contains(password_box, e->x, y))
 			hit = 5;
-		else if (wifi.count > 5 && rect_contains(more, e->x, e->y))
+		else if (wifi.count > 5 && rect_contains(more, e->x, y))
 			hit = 6;
-		else if (e->x >= 19 && e->x < 325 && e->y >= 35 && e->y < 135)
-			hit = 10 + (e->y - 35) / 20;
-	} else if (!confirm && detected()) {
-		if (rect_contains(middle, e->x, e->y))
-			hit = 3;
-		else if (e->x >= 18 && e->x < 220 && e->y < 32 && if_nametoindex("eth0") && !client)
-			hit = 4;
-	}
+		else if (e->x >= 19 && e->x < 325 && y >= 35 && y < 135)
+			hit = 10 + (y - 35) / 20;
+	} else if (!confirm && is_wifi() && rect_contains(middle, e->x, y))
+		hit = 3;
+	else if (hit == 2 && (!cards[tab].ethernet || !if_nametoindex(iface)))
+		hit = 0;
+	int first = tab / 2 * 2;
+	if (first && rect_contains(prev_tab, e->x, e->y)) hit = 8;
+	if (first + 2 < count && rect_contains(next_tab, e->x, e->y)) hit = 9;
+	for (int i = 0; i < 2 && first + i < count; i++)
+		if (rect_contains(tabs[i], e->x, e->y)) hit = 20 + first + i;
 	if (e->kind == DESK_EV_MOUSE_DOWN) {
 		pressed = hit;
 	} else {
 		if (pressed == hit && hit) {
-			if (radio)
+			if (hit >= 20) select_tab(hit - 20);
+			else if (hit == 8) select_tab(first - 2);
+			else if (hit == 9) select_tab(first + 2);
+			else if (hit == 7 || (!radio && hit == 1 && !confirm)) refresh_cards();
+			else if (radio)
 				wifi_action(hit);
 			else if (hit == 3) {
 				radio = 1;
@@ -395,9 +531,6 @@ void tcp_event(Win *w, const struct desk_event *e)
 				field = 1;
 				notice = NULL;
 				query(WIFI_STATUS);
-			} else if (hit == 4) {
-				iface = !strcmp(iface, "eth0") ? WIFI_IF : "eth0";
-				status = "";
 			} else if (hit == 1)
 				confirm = 0;
 			else if (!confirm)
@@ -432,7 +565,7 @@ int tcp_timeout(uint32_t now, int timeout)
 void tcp_tick(uint32_t now)
 {
 	if (window && (!next || (int)(now - next) >= 0)) {
-		if (radio) {
+		if (radio && detected()) {
 			if (pending < 0)
 				query(WIFI_STATUS);
 			if (pending >= 0) {

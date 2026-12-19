@@ -2,7 +2,7 @@
 
 Use the top-left menu > Control Panels > MacBox to set memory and color
 depth for new application Macs. Administrators can save system defaults.
-Displays edits the same depth. Linux TCP/IP controls host networking.
+Displays edits the same depth. Network shows host settings by interface.
 Mac OS panels change only the console Mac's System Folder.
 
 Select an application in Linux Finder and choose File > MacBox Settings
@@ -28,6 +28,28 @@ memory. Installers and shortcuts to private disks need their own Mac.
 Direct `macbox-app` invocations always request a private launch.
 
 ## Sound
+
+### Quadra speaker (experimental)
+
+On the Quadra 610 and 800, the desktop can play mixed MacBox audio
+through the built-in sound chip. Open Apple menu > Control Panels >
+Sound, check for **Quadra speaker**, clear Mute and click **Test Sound**.
+Expect a short 440 Hz tone. The output label indicates that the desktop
+opened the device. It cannot confirm that the physical speaker works.
+
+The root desktop writes 368-byte blocks of unsigned mono audio at
+22,050 Hz to `/dev/quadra-pcm`. The driver mirrors samples to both
+channels, feeds the FIFOs on timer ticks and stops when the queue drains.
+Slow producers can cause gaps. This output path supports neither
+physical microphone capture nor direct Mac application register access.
+The `copland-audio` boot option selects the QEMU bridge instead.
+
+After building an HDA, run
+`python3 tools/desktop/quadra-sound-test.py PATH/HD30_512.hda` with
+the matching `build.log` beside it and matching kernel in `out/vmlinux`.
+The test uses a disk overlay and QEMU WAV capture.
+
+### QEMU host bridge
 
 On macOS, launch with `tools/appmacs/run-across-test.sh --interactive`.
 The launcher builds a Core Audio helper with clang and connects QEMU to

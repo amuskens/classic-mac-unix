@@ -1,0 +1,161 @@
+--- a/arch/m68k/mac/Makefile
++++ b/arch/m68k/mac/Makefile
+@@ -7 +7,2 @@
+ 			baboon.o macboing.o misc.o
++obj-y += quadra_pcm.o
+--- /dev/null
++++ b/arch/m68k/mac/quadra_pcm.c
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Single desktop writer, unsigned mono PCM. Like macboing, feed the
++ * enhanced ASC FIFO on timer ticks. No device I/O until first playback.
++ * mac_mksound is inert on these machines in this kernel. */
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/kfifo.h>
++#include <linux/miscdevice.h>
++#include <linux/mutex.h>
++#include <linux/timer.h>
++#include <asm/macintosh.h>
++#include <asm/macints.h>
++#include <asm/mac_via.h>
++
++#define RATE 22050
++#define BLOCK 368
++static volatile u8 *const asc = (volatile u8 *)0x50f14000;
++static DEFINE_KFIFO(samples, u8, 2048);
++static DEFINE_MUTEX(writer);
++static atomic_t opened = ATOMIC_INIT(0);
++static unsigned int fraction, empty_ticks;
++static bool playing;
++static u8 old_volume;
++
++static void stop_pcm(void)
++{
++	if (playing) {
++		asc[0x801] = 0;
++		asc[0x806] = old_volume;
++		playing = false;
++	}
++}
++
++static void feed(struct timer_list *timer)
++{
++	unsigned int i, n;
++	u8 buf[BLOCK];
++
++	if (!playing) {
++		old_volume = asc[0x806];
++		asc[0x801] = 0;
++		asc[0x807] = 2;
++		asc[0x802] = 2;
++		asc[0x806] = 0xbc;
++		asc[0x801] = 1;
++		asc[0x803] = 0x80;
++		asc[0x803] = 0;
++		playing = true;
++		fraction = 0;
++		n = BLOCK;
++	} else {
++		fraction += RATE;
++		n = fraction / HZ;
++		fraction %= HZ;
++	}
++	if (kfifo_is_empty(&samples)) {
++		/* Allow the last block to drain before disabling output. */
++		if (++empty_ticks >= 3) {
++			stop_pcm();
++			return;
++		}
++	} else {
++		empty_ticks = 0;
++		/* Mirror mono to both hardware channels. */
++		n = kfifo_out(&samples, buf, min_t(unsigned int, n, BLOCK));
++		for (i = 0; i < n; i++) {
++			asc[0] = buf[i];
++			asc[0x400] = buf[i];
++		}
++	}
++	/* Linux 6.18 rounds wheel deadlines up one tick. Rearm for
++	 * the next tick, keeping the FIFO supplied at RATE per second. */
++	mod_timer(timer, jiffies);
++}
++static DEFINE_TIMER(pump, feed);
++
++static ssize_t pcm_write(struct file *file, const char __user *data,
++			 size_t len, loff_t *offset)
++{
++	u8 block[BLOCK];
++
++	if (len != BLOCK)
++		return -EINVAL;
++	if (copy_from_user(block, data, len))
++		return -EFAULT;
++	mutex_lock(&writer);
++	if (kfifo_avail(&samples) < len) {
++		mutex_unlock(&writer);
++		return -EAGAIN;
++	}
++	kfifo_in(&samples, block, len);
++	/* On m68k (UP) a timer callback cannot race process context
++	 * between this check and scheduling an inactive timer. */
++	if (!timer_pending(&pump))
++		mod_timer(&pump, jiffies + 1);
++	mutex_unlock(&writer);
++	return len;
++}
++
++static int pcm_open(struct inode *inode, struct file *file)
++{
++	return atomic_xchg(&opened, 1) ? -EBUSY : 0;
++}
++
++static int pcm_release(struct inode *inode, struct file *file)
++{
++	timer_delete_sync(&pump);
++	stop_pcm();
++	kfifo_reset(&samples);
++	atomic_set(&opened, 0);
++	return 0;
++}
++
++static const struct file_operations pcm_ops = {
++	.open = pcm_open,
++	.release = pcm_release,
++	.write = pcm_write,
++};
++
++static struct miscdevice pcm = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "quadra-pcm",
++	.fops = &pcm_ops,
++	.mode = 0600,
++};
++
++static irqreturn_t pcm_irq(int irq, void *data)
++{
++	/* Acknowledge the ASC FIFO interrupt even when the timer is
++	 * draining the last few samples. */
++	(void)asc[0x804];
++	return IRQ_HANDLED;
++}
++
++static int __init quadra_pcm_init(void)
++{
++	int irq, ret;
++
++	if (!MACH_IS_MAC || !macintosh_config ||
++	    (macintosh_config->ident != MAC_MODEL_Q610 &&
++	     macintosh_config->ident != MAC_MODEL_Q800))
++		return 0;
++	irq = via_alt_mapping ? IRQ_AUTO_5 : IRQ_VIA2_4;
++	ret = request_irq(irq, pcm_irq, 0, "quadra-pcm", &pcm);
++	if (ret)
++		return ret;
++	ret = misc_register(&pcm);
++	if (ret)
++		free_irq(irq, &pcm);
++	return ret;
++}
++device_initcall(quadra_pcm_init);

@@ -197,10 +197,30 @@ void B2_lock_mutex(B2_mutex *m) { pthread_mutex_lock(&m->m); }
 void B2_unlock_mutex(B2_mutex *m) { pthread_mutex_unlock(&m->m); }
 void B2_delete_mutex(B2_mutex *m) { pthread_mutex_destroy(&m->m); delete m; }
 
-// Linux/m68k cacheflush(2): scope 3 = FLUSH_SCOPE_ALL, cache 3 = both
+// FLUSH_SCOPE_ALL requires CAP_SYS_ADMIN, which we drop before entering
+// the ROM. Use FLUSH_SCOPE_PAGE on the actual mapping instead. Linux
+// validates that each requested range is within a single VMA.
 void FlushCodeCache(void *start, uint32 size)
 {
-	syscall(__NR_cacheflush, (unsigned long)start, 3, 3, (unsigned long)size);
+	int saved = errno;
+	unsigned long addr = (unsigned long)start;
+	bool ok;
+	if (!start && !size) {
+		ok = syscall(__NR_cacheflush, 0UL, 2, 3, (unsigned long)RAMSize) == 0 &&
+		     syscall(__NR_cacheflush, (unsigned long)ROMBaseHost, 2, 3, (unsigned long)ROMSize) == 0;
+	} else if (addr < RAMSize && size > RAMSize - addr && size <= RAMSize - addr + ROMSize) {
+		ok = syscall(__NR_cacheflush, addr, 2, 3, RAMSize - addr) == 0 &&
+		     syscall(__NR_cacheflush, (unsigned long)ROMBaseHost, 2, 3, size - (RAMSize - addr)) == 0;
+	} else {
+		ok = syscall(__NR_cacheflush, addr, 2, 3, (unsigned long)size) == 0;
+	}
+	static bool warned;
+	if (!ok && !warned) {
+		warned = true;
+		static const char msg[] = "macbox: executable cache range flush failed\n";
+		(void)write(2, msg, sizeof msg - 1);
+	}
+	errno = saved;
 }
 
 // Sparsebundle disk images are not supported (would need tinyxml2)

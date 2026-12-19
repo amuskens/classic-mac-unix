@@ -325,6 +325,9 @@ static uint32_t startup_time;
 static int cur_drawn, cur_hidden;	/* hidden: over a raw (Mac) window */
 static Rect cur_rect;
 static uint8_t cur_save[CURSOR_W * CURSOR_H];
+/* Most of the pointer rectangle is transparent. Trim off empty margins
+ * before reading from or writing to slow framebuffer memory. */
+static uint8_t cur_left[CURSOR_H], cur_right[CURSOR_H];
 static int screen_nest, cur_need_redraw;
 
 static Rect screen_rect(void) { return rect_make(0, 0, wm_screen->w, wm_screen->h); }
@@ -392,9 +395,14 @@ static void cursor_erase(void)
 	if (!cur_drawn)
 		return;
 	Rect r = rect_isect(cur_rect, screen_rect());
-	for (int y = r.y0; y < r.y1; y++)
-		memcpy(wm_screen->pix + y * wm_screen->stride + r.x0,
-		       cur_save + (y - cur_rect.y0) * CURSOR_W + (r.x0 - cur_rect.x0), r.x1 - r.x0);
+	for (int y = r.y0; y < r.y1; y++) {
+		int row = y - cur_rect.y0;
+		int l = cur_rect.x0 + cur_left[row], end = cur_rect.x0 + cur_right[row];
+		if (l < r.x0) l = r.x0;
+		if (end > r.x1) end = r.x1;
+		if (end > l) memcpy(wm_screen->pix + y * wm_screen->stride + l,
+		                    cur_save + row * CURSOR_W + (l - cur_rect.x0), end - l);
+	}
 	cur_drawn = 0;
 }
 
@@ -406,13 +414,17 @@ static void cursor_draw(void)
 	Rect r = rect_isect(cur_rect, screen_rect());
 	/* Save and draw in one pass. Avoid a string lookup and clipping
 	 * call per pixel on the hot pointer path. */
-	int left = r.x0 - cur_rect.x0, width = r.x1 - r.x0;
 	for (int y = r.y0; y < r.y1; y++) {
 		int row = y - cur_rect.y0;
-		uint8_t *dst = wm_screen->pix + y * wm_screen->stride + r.x0;
-		memcpy(cur_save + row * CURSOR_W + left, dst, width);
-		const char *src = arrow[row] + left;
-		for (int i = 0; i < width; i++)
+		int l = cur_rect.x0 + cur_left[row], end = cur_rect.x0 + cur_right[row];
+		if (l < r.x0) l = r.x0;
+		if (end > r.x1) end = r.x1;
+		if (end <= l) continue;
+		uint8_t *dst = wm_screen->pix + y * wm_screen->stride + l;
+		int offset = l - cur_rect.x0;
+		memcpy(cur_save + row * CURSOR_W + offset, dst, end - l);
+		const char *src = arrow[row] + offset;
+		for (int i = 0; i < end - l; i++)
 			if (src[i] != '.') dst[i] = src[i] == 'B' ? C_BLACK : C_WHITE;
 	}
 	cur_drawn = 1;
@@ -1019,6 +1031,13 @@ unsigned wm_click_ms(unsigned normal)
 void wm_init(Surface *screen)
 {
 	wm_screen = screen;
+	for (int y = 0; y < CURSOR_H; y++) {
+		int l = 0, r = CURSOR_W;
+		while (l < r && arrow[y][l] == '.') l++;
+		while (r > l && arrow[y][r - 1] == '.') r--;
+		cur_left[y] = l;
+		cur_right[y] = r;
+	}
 	wm_ptr_x = screen->w / 2;
 	wm_ptr_y = screen->h / 2;
 	layout_menus();
@@ -1640,7 +1659,7 @@ static void show_panels(Rect parent)
 {
 	int width = 180;
 	panels.n = 0;
-	panels.items[panels.n++] = (MenuItem){"Linux TCP/IP", CMD_TCPIP, 1};
+	panels.items[panels.n++] = (MenuItem){"Network", CMD_TCPIP, 1};
 	panels.items[panels.n++] = (MenuItem){"Displays", CMD_DISPLAY, 1};
 	panels.items[panels.n++] = (MenuItem){"MacBox...", CMD_BOX, 1};
 	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Desktop Patterns...", F_PATTERNS, 1};
@@ -2697,7 +2716,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 #define POLL_BAND 8
 
 /* Compare and copy four bytes at a time on the 68030, including
- * unaligned visible spans. Only mismatched words touch video RAM.
+ * unaligned visible spans. Skip unchanged groups of four words.
  * Capture each shared word once so a concurrent writer cannot change
  * the value between comparison and copy. */
 typedef uint32_t u32_unaligned __attribute__((aligned(1), may_alias));
@@ -2715,12 +2734,47 @@ static int sync_row(const uint8_t *src, uint8_t *dst, int n, int *first, int *la
 	} \
 	q++; i += 4; \
 } while (0)
-	while (i + 16 <= n) {
-		SYNC_WORD();
-		SYNC_WORD();
-		SYNC_WORD();
-		SYNC_WORD();
+#ifdef __m68k__
+	/* Keep the four shared words in registers through the comparison.
+	 * DBRA loops at most one screen width. Only the complete groups
+	 * use MOVEM, with the same bounded tail as the portable path. */
+	if (n >= 16) {
+		uintptr_t lo = 0, hi = 0;
+		int groups = (n >> 4) - 1;
+		asm volatile(
+			"1: movem.l (%[p])+,%%d0-%%d3\n"
+			"cmp.l (%[q]),%%d0\n bne.s 2f\n"
+			"cmp.l 4(%[q]),%%d1\n bne.s 2f\n"
+			"cmp.l 8(%[q]),%%d2\n bne.s 2f\n"
+			"cmp.l 12(%[q]),%%d3\n beq.s 3f\n"
+			"2: movem.l %%d0-%%d3,(%[q])\n"
+			"tst.l %[lo]\n bne.s 4f\n move.l %[q],%[lo]\n"
+			"4: move.l %[q],%[hi]\n"
+			"3: lea 16(%[q]),%[q]\n dbra %[groups],1b"
+			: [p] "+&a"(p), [q] "+&a"(q), [groups] "+&d"(groups),
+			  [lo] "+&d"(lo), [hi] "+&d"(hi)
+			: : "d0", "d1", "d2", "d3", "cc", "memory");
+		if (lo) {
+			*first = lo - (uintptr_t)dst;
+			*last = hi - (uintptr_t)dst + 15;
+		}
+		i = n & ~15;
 	}
+#else
+	while (i + 16 <= n) {
+		/* A scroll often changes every word. After the first mismatch,
+		 * finish the small burst without any more framebuffer reads. */
+		uint32_t a = p[0], b = p[1], c = p[2], d = p[3];
+		if (a != q[0] || b != q[1] || c != q[2] || d != q[3]) {
+			q[0] = a; q[1] = b; q[2] = c; q[3] = d;
+			if (*first < 0) *first = i;
+			*last = i + 15;
+		}
+		p += 4;
+		q += 4;
+		i += 16;
+	}
+#endif
 	while (i + 4 <= n) SYNC_WORD();
 #undef SYNC_WORD
 	for (; i < n; i++) {
@@ -2782,7 +2836,8 @@ static void poll_rect(Win *w, Rect r, int phase, Rect *changed)
 	int b0 = (r.y0 - w->content.y0) / POLL_BAND, b1 = (r.y1 - 1 - w->content.y0) / POLL_BAND;
 	if (b1 - b0 + 1 > (int)sizeof dirty - 2)
 		b1 = b0 + sizeof dirty - 3;
-	memset(dirty, 0, sizeof dirty);
+	if (b1 < b0) return;
+	memset(dirty, 0, b1 - b0 + 3);
 	for (int b = b0; b <= b1; b++) {
 		int y = w->content.y0 + b * POLL_BAND + phase;
 		if (y >= r.y0 && y < r.y1 && poll_row(w, y, r.x0, r.x1, changed))

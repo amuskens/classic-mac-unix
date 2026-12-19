@@ -50,6 +50,7 @@ mkdir -p -m 0755 /run/desk/Network
     if grep -qw macbox /proc/cmdline && ! grep -qw showmac /proc/cmdline; then
         export DESK_HIDE_BOOT_MAC=1
     fi
+    [ ! -e /etc/desk/low-overhead ] || export DESK_NO_EFFECTS=1
     splash=-b
     grep -qw nosplash /proc/cmdline && splash=
     HOME=/root /usr/bin/desk $splash -v -u "$user" -s /etc/desk/session > /run/desk/desk.log 2>&1 < /dev/null

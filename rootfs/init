@@ -13,8 +13,20 @@ for q in /sys/block/sd*/queue/max_sectors_kb; do [ -w "$q" ] && echo 128 > "$q";
 # Root filesystem on disk (scripts/make-hda.sh boots with "root=/dev/sda5 ro"):
 # check it while it is still read-only, then mount it read-write. e2fsck is
 # only on the disk's root, not in the initramfs.
-rootdev= keep_ro=
+rootdev= keep_ro= hda=
 for w in $(cat /proc/cmdline); do case $w in root=/dev/*) rootdev=${w#root=};; esac; done
+# For a labelled HDA use the actual mounted device, never the first disk.
+if [ -f /etc/macbox/bootvol ] && grep -qx /dev/copland-boot /etc/macbox/bootvol; then
+    devno=$(awk '$5 == "/" {print $3; exit}' /proc/self/mountinfo)
+    path=$(readlink -f "/sys/dev/block/$devno")
+    case ${path##*/} in
+        sd[a-z]5)
+            rootdev=/dev/${path##*/}
+            hda=${rootdev%5}
+            echo "init: Copland root $rootdev, boot ${hda}3, MacBox ${hda}6";;
+        *) echo "init: cannot identify Copland root ($devno)"; rootdev=;;
+    esac
+fi
 if [ -n "$rootdev" ] && [ -b "$rootdev" ] &&
    awk '$2 == "/" && $4 ~ /^ro(,|$)/ { f = 1 } END { exit !f }' /proc/mounts; then
     if [ -x /sbin/e2fsck ]; then
@@ -52,4 +64,13 @@ mount -t tmpfs -o mode=1777,nosuid,nodev tmp /tmp
 mount -t tmpfs -o mode=0755,nosuid,nodev run /run
 # a read-only root on disk: logs (macbox's, crash reports) go to RAM
 [ -n "$keep_ro" ] && mount -t tmpfs -o mode=0755,nosuid,nodev varlog /var/log
+# Keep the real device paths visible to all MacBox disk safety checks.
+# Bind temporary files so a later boot can have a different SCSI order.
+if [ -n "$hda" ] && [ -b "${hda}3" ] && [ -b "${hda}6" ]; then
+    echo "${hda}3" > /run/bootvol &&
+    sed "s|^disk /dev/copland-mac$|disk ${hda}6|" /etc/macbox/prefs > /run/mac-prefs &&
+    mount -o bind /run/bootvol /etc/macbox/bootvol &&
+    mount -o bind /run/mac-prefs /etc/macbox/prefs ||
+        echo "init: unable to bind Copland disk paths"
+fi
 exec /sbin/init

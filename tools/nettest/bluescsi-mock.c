@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <linux/if_tun.h>
+#include <net/if.h>
 #include <linux/sockios.h>
 #include <scsi/sg.h>
 #include <stdarg.h>
@@ -23,8 +24,16 @@ FILE *mock_fopen(const char *path, const char *mode)
 
 int mock_open(const char *path, int flags, ...)
 {
-	if (!strcmp(path, "/dev/sg0"))
+	if (!strcmp(path, "/dev/sg0")) {
+		/* Two independent Linux Ethernet interfaces, like two NuBus NICs. */
+		for (int i = 1; i <= 2; i++) {
+			int extra = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
+			struct ifreq r = {.ifr_flags = IFF_TAP | IFF_NO_PI | IFF_TUN_EXCL};
+			snprintf(r.ifr_name, sizeof r.ifr_name, "eth%d", i);
+			assert(extra >= 0 && !ioctl(extra, TUNSETIFF, &r));
+		}
 		return open("/dev/null", flags);
+	}
 	assert(!strncmp(path, "/run/", 5) || !strcmp(path, "/dev/net/tun"));
 	return open(path, flags, 0600);
 }
@@ -85,14 +94,30 @@ int mock_ioctl(int fd, unsigned long op, ...)
 			fprintf(stderr, "ARP round trip passed\n");
 	} else {
 		assert(c[0] == 28);
+		static int scan, polls, reads;
 		switch (c[1]) {
 		case 1:
+			assert(n == 1);
+			polls = reads = 0;
+			*p = ++scan <= 2 ? 255 : 1;
+			break;
 		case 2:
+			if (scan == 2 && !polls++) {
+				*p = 0; /* confirmed active scan */
+				break;
+			}
+			if (scan == 2 && polls == 2)
+				return -1;
 			assert(n == 1);
 			*p = 1;
 			break;
 		case 3:
 			assert(n == 742);
+			if (scan == 3 || (scan == 2 && !reads++)) {
+				p[1] = 74;
+				io->resid = n - 2; /* truncated entry */
+				break;
+			}
 			p[1] = 148;
 			entry(p + 2, "Orchard Lab", 1);
 			entry(p + 76, "Guest", 0);

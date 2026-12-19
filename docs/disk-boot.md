@@ -13,6 +13,33 @@ Tested: the whole chain on QEMU q800 with the **real Quadra ROM**
 Penguin -> Linux -> ext2 root -> shell on Snow's emulated 8 MB SE/30. Not
 tested on real hardware yet.
 
+## Booting with other SCSI disks
+
+The default HDA build gives the Apple partition map entry for Linux root
+a fresh `Copland-<hex>` name and passes it to Penguin as `root=PARTLABEL=...`.
+Build the kernel and userland together with `scripts/build.sh` first. Kernel
+patch 0081 exposes Apple partition names to Linux's early root lookup.
+An explicit `CMDLINE` preserves the old fixed-device layout for custom tests.
+
+The examples below assume the HDA is the first Linux disk. When another
+hard disk gets `sda`, the same image may instead use `sdb5` or `sdc5`.
+On labelled builds, `/init` reads the mounted root's device number, checks
+that filesystem and binds the matching boot and MacBox paths at runtime.
+Keep just one copy of a given HDA attached. Clones share a partition label.
+Use distinct SCSI IDs for all devices.
+
+Test an ID 3 boot with two extra disposable disks using the following
+command. Remove one or both `--blank-id` options for the other cases.
+
+```sh
+python3 scripts/qemu-rom-boot.py --hda out/HD30_512.hda --scsi-id 3 \
+  --blank-id 0 --blank-id 1 --out out/rom-scsi --pram out/rom-scsi/pram \
+  --pram32 --wait-for 'rcS: done' --after 15 --total 160 --ram 64
+```
+
+Look for `init: Copland root /dev/sdc5, boot /dev/sdc3, MacBox /dev/sdc6`
+in the serial log when both extra disks precede the HDA.
+
 ## Disk layout
 
 ```
@@ -20,7 +47,7 @@ sda1  Apple_partition_map  Apple                63 blocks
 sda2  Apple_Driver43       Macintosh            32 blocks   SCSI driver (copied from ~/repo/macemu/MacOS81.hda)
 sda3  Apple_HFS            MacOS             224 MB         System 7.5.3 (BOOTVOL, default images/system753.dsk): the real Mac's boot volume; root only
 sda4  Apple_HFS            Linux Boot         16 MB         Penguin, vmlinux (stripped ELF), initrd.gz (rescue ramdisk)
-sda5  Apple_UNIX_SVR2      Linux root         64 MB         ext2, label aux68root, root=/dev/sda5
+sda5  Apple_UNIX_SVR2      Copland-<hex>      64 MB         ext2, filesystem label aux68root
 sda6  Linux_macbox         Mac               224 MB         System 7.5.3 (MACVOL): macbox's disk, written by the user's Mac
 total 529 MB; partitions start on 1 MB boundaries
 ```
@@ -80,7 +107,7 @@ in it is macOS-only (`cp -c` falls back to `cp`, `dd bs=1048576`).
 5. `scripts/hda-assemble.py`: DDM + map + driver from the template, then
    the three partitions.
 
-Default command line: `root=/dev/sda5 rootfstype=ext2 ro rootwait
+The default command line is `root=PARTLABEL=Copland-<hex> rootfstype=ext2 ro rootwait
 init=/init console=tty0 console=ttyS0 macbox` (the last `console=` is
 /dev/console, so rcS messages go to the serial port; `ro` so `/init` can
 check the root before it mounts it read-write).
@@ -342,3 +369,31 @@ Path for the minimum-spec machines (not tested on hardware):
 - `make-hda.sh` takes the Apple driver from a local image
   (~/repo/macemu/MacOS81.hda, Apple_Driver43 "Macintosh", 9392 bytes);
   any bootable Apple-partitioned image works as TEMPLATE.
+
+## Starting Mac OS on demand
+
+For a desktop HDA built with the default command line, set
+`MAC_ON_DEMAND=1` alongside `APPSET=finder` or `APPBASE`. Finder starts
+without a hidden Mac. Choose Mac OS in the Apple menu to start the shared
+Mac when needed. The image also turns off automatic SimpleText preparation
+for the bundled mac account unless a preference already exists. Use
+Snapshots to prepare a profile now or enable its idle preparation.
+The first launch of an uncached profile still takes a full Mac boot.
+This build also skips the installer warm-up helper and disables desktop
+animation effects. A shared Mac on a disk desktop stops after two
+crashes in ten minutes by default. Launch Mac OS again from the menu
+to retry. Check `/var/log/macbox/` for the reports.
+
+## Additional disks and data CDs
+
+On a trusted hardware desktop boot, S48volumes scans additional SCSI disks
+and inserted data CDs before Finder starts. See
+`/var/log/scsi-volumes.log` for target IDs, device nodes and mount errors. It skips the disk containing
+the Linux root. Supported filesystems are HFS, HFS+ and ISO 9660 with
+Joliet. Mounts under `/Volumes/SCSI` are read-only, nodev, nosuid and
+noexec. HFS CDs use a read-only loop device for 512-byte block access.
+Duplicate names get a device suffix. This is a startup scan. Insert the
+disc before booting. Audio CDs, mounting discs inserted later and writing
+to external disks are outside this scan. Browsing files does not establish
+that classic resource forks can be copied or that applications can run
+from these volumes.

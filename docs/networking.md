@@ -434,6 +434,22 @@ Both pages rendered in Navigator 2.0 on System 7.5.3 during testing.
 These checks cover plain HTTP. Modern HTTPS and JavaScript compatibility
 remain untested. Keep the vintage browser away from sensitive accounts.
 
+## Network control panel
+
+Each Linux network interface except loopback has a separate tab named
+by type and device, such as Ethernet (eth0) and Ethernet (eth1).
+The arrows move between pairs of tabs. The panel shows the Linux
+driver name where available and the Ethernet hardware address.
+Use the address to distinguish two cards with the same driver.
+Refresh scans for devices again. Switching tabs cancels an unconfirmed
+lease request and clears an unsubmitted Wi-Fi password.
+
+Only eth0 starts wired DHCP at boot. To request a lease on another
+Ethernet adapter, select its tab and confirm Renew DHCP. This may change
+the default route and the system-wide DNS settings. Interface names
+can change across boots. Other interface types display status even
+when they have no IPv4 address.
+
 ## BlueSCSI v2 Wi-Fi
 
 The Linux driver runs in user space and uses the kernel's SCSI generic
@@ -460,17 +476,16 @@ MacBox's normal slirp connection for Mac applications.
 
 ### Join from Linux
 
-1. Open Apple menu > Control Panels > Linux TCP/IP > Wi-Fi. The Wi-Fi
-   button appears only while the driver and its interface are present.
+1. Open Apple menu > Control Panels > Network > Wi-Fi (bswifi0).
+   A missing adapter displays troubleshooting information.
 2. Click Scan. Pick a network or enter an SSID manually. More shows the
    second page when the firmware returns more than five entries.
 3. Enter the password and click Join. Use an empty password for an open
    network. Tab switches fields. Escape clears the password. The panel
    supports typed ASCII, SSIDs of up to 32 bytes and passphrases of
    8–63 bytes. The firmware selects the security mode.
-4. Check the current network, signal and channel. Return to TCP/IP to
-   check the IPv4 lease. If both interfaces are present, click the
-   interface name to switch which settings the panel displays.
+4. Check the current network, signal and channel. Click TCP/IP in the Wi-Fi tab to
+   check the IPv4 lease. Click Networks to return to the network list.
 
 Scanning and joining require a desktop administrator or root. The CLI
 prompts for the password separately. Run these from a Linux terminal.
@@ -494,6 +509,15 @@ WiFiSecurity settings. The command protocol carries the passphrase to
 the board over SCSI. Use trusted hardware.
 
 ### Testing and diagnostics
+
+If Scan fails, try typing the SSID and clicking Join directly. The driver
+can follow a scan already running on the adapter. It retries transient
+status and result errors and allows 30 seconds for completion. If it
+still fails, record the exact panel message and the corresponding
+BlueSCSI line from `/var/log/bluescsi-wifi.log`. A declined scan means
+the board returned a rejection. A timeout means completion was never
+confirmed. Invalid results indicate a malformed or incomplete list.
+Leave passwords and network names out of reports.
 
 Check `/var/log/bluescsi-wifi.log`, `/sys/class/scsi_generic/sg*/device/type`
 and `/dev/net/tun` if the button is missing. For a foreground probe when

@@ -5,6 +5,7 @@ the ROM boots Mac OS from the SCSI disk, as on a real Quadra 610/650/800.
   scripts/qemu-rom-boot.py --hda out/HD00_512.hda --out out/rom1 --every 20 --total 900 \
       [--ram 128] [--pram out/pram.img] [--wait-for TEXT] [--at SECS:CMD] [--mon SECS:CMD]
 
+--scsi-id selects the boot target. Repeat --blank-id for disposable extra hard disks.
 The disk is attached through a qcow2 overlay in --out (never modified).
 Serial port A/B (whichever Linux calls ttyS0 on q800) goes to OUT/serial.log.
 Screenshots every --every seconds (OUT/shot-NNNs.png) and at the end.
@@ -19,10 +20,12 @@ defaults the Quadra ROM writes under QEMU, with 32-bit addressing on. With
 a zeroed PRAM the ROM starts in 24-bit mode and Penguin stops on its
 24-bit warning (docs/disk-boot.md).
 """
-import argparse, os, socket, subprocess, sys, time
+import argparse, os, socket, subprocess, sys, tempfile, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--hda", required=True)
+ap.add_argument("--scsi-id", type=int, choices=range(7), default=0)
+ap.add_argument("--blank-id", type=int, choices=range(7), action="append", default=[])
 ap.add_argument("--rom", default="images/quadra.rom")
 ap.add_argument("--ram", type=int, default=128)
 ap.add_argument("--out", default="out/rom-boot")
@@ -37,6 +40,8 @@ ap.add_argument("--pram32", action="store_true", help="--pram FILE: valid PRAM w
 ap.add_argument("--graphic", default="800x600x8")
 ap.add_argument("--keep-overlay", action="store_true", help="keep OUT/disk-overlay.qcow2 (the disk after this run)")
 a = ap.parse_args()
+if len(set([a.scsi_id] + a.blank_id)) != 1 + len(a.blank_id):
+    ap.error("SCSI IDs must be distinct")
 os.chdir(os.path.join(os.path.dirname(__file__), ".."))
 os.makedirs(a.out, exist_ok=True)
 mon = os.path.abspath(f"{a.out}/monitor.sock")
@@ -50,7 +55,15 @@ args = ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-bios", a.rom,
         "-display", "none", "-serial", "stdio", "-g", a.graphic,
         "-monitor", f"unix:{mon},server,nowait",
         "-nic", "user,model=dp83932",
-        "-drive", f"file={ovl},format=qcow2,if=none,id=hd0", "-device", "scsi-hd,drive=hd0,scsi-id=0"]
+        "-drive", f"file={ovl},format=qcow2,if=none,id=hd0", "-device", f"scsi-hd,drive=hd0,scsi-id={a.scsi_id}"]
+if a.blank_id:
+    scratch = tempfile.TemporaryDirectory(dir=a.out)
+    for target in a.blank_id:
+        path = os.path.join(scratch.name, f"blank{target}.raw")
+        with open(path, "xb") as disk:
+            disk.truncate(24 * 1024 * 1024)
+        args += ["-drive", f"file={path},format=raw,if=none,id=blank{target}",
+                 "-device", f"scsi-hd,drive=blank{target},scsi-id={target}"]
 # PRAM the Quadra ROM (F1ACAD13) writes under QEMU q800 on a first boot
 # ("NuMc" validity bytes at 0x0C), with byte 0x8A = 0x45 (32-bit addressing)
 PRAM32 = bytes.fromhex(

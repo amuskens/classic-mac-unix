@@ -113,6 +113,7 @@ static int probe(uint8_t *mac)
 		    command(9, 0, 0, stats, sizeof stats) == 18 && !(stats[0] & 1) &&
 		    memcmp(stats, "\0\0\0\0\0\0", 6)) {
 			memcpy(mac, stats, 6);
+			fprintf(stderr, "BlueSCSI: DaynaPort on %s\n", path);
 			return 1;
 		}
 		close(device);
@@ -155,14 +156,60 @@ static int receive_frames(const uint8_t *p, int n)
 		n -= size;
 	}
 }
-static int scan_results(void)
+static unsigned scan_errors;
+
+static void scan_error(int reason, int detail)
 {
+	fprintf(stderr, "BlueSCSI: %s (reply %d)\n", wifi_message(reason), detail);
+	state.state = reason;
+}
+
+static void start_scan(void)
+{
+	uint8_t result = 0;
+	state.count = 0;
+	scan_errors = 0;
+	int n = command(0x1c, 1, 0, &result, 1);
+	if (n != 1 || result != 1) {
+		/* Firmware returns -1 for an active scan. A lost start reply
+		 * can also leave a scan running. Only adopt a confirmed scan. */
+		uint8_t done = 1;
+		if (command(0x1c, 2, 0, &done, 1) != 1 || done != 0) {
+			scan_error(n == 1 ? WIFI_SCAN_REJECTED : WIFI_SCAN_START, n == 1 ? (int8_t)result : n);
+			return;
+		}
+	}
+	state.state = WIFI_SCANNING;
+	deadline = now() + 30000;
+}
+
+static void poll_scan(void)
+{
+	uint8_t done = 0;
+	if (now() >= deadline) {
+		scan_error(WIFI_SCAN_TIMEOUT, 0);
+		return;
+	}
+	int n = command(0x1c, 2, 0, &done, 1);
+	if (n != 1 || done > 1) {
+		if (++scan_errors >= 3)
+			scan_error(WIFI_SCAN_POLL, n == 1 ? done : n);
+		return;
+	}
+	if (!done) {
+		scan_errors = 0;
+		return;
+	}
 	uint8_t data[742] = {0};
-	int n = entries(state.list, 10, data, command(0x1c, 3, 0, data, sizeof data));
-	if (n < 0)
-		return -1;
-	state.count = n;
-	return 0;
+	n = command(0x1c, 3, 0, data, sizeof data);
+	int count = entries(state.list, 10, data, n);
+	if (count < 0) {
+		if (++scan_errors >= 3)
+			scan_error(n < 2 ? WIFI_SCAN_READ : WIFI_SCAN_INVALID, n);
+		return;
+	}
+	state.count = count;
+	state.state = WIFI_IDLE;
 }
 static int join(const struct wifi_request *req)
 {
@@ -188,11 +235,7 @@ static void request(int server)
 		if (req.op != WIFI_STATUS && busy())
 			goto done;
 		if (req.op == WIFI_SCAN) {
-			uint8_t result = 0;
-			state.count = 0;
-			state.state = command(0x1c, 1, 0, &result, 1) == 1 && result == 1 ? WIFI_SCANNING
-											  : WIFI_SCAN_FAILED;
-			deadline = now() + 15000;
+			start_scan();
 		} else if (req.op == WIFI_JOIN) {
 			state.state = join(&req) == 0 ? WIFI_JOINING : WIFI_JOIN_FAILED;
 			if (state.state == WIFI_JOINING)
@@ -232,11 +275,7 @@ static void carrier(int connected)
 static void update(void)
 {
 	if (state.state == WIFI_SCANNING) {
-		uint8_t result = 0;
-		if (now() >= deadline || command(0x1c, 2, 0, &result, 1) != 1)
-			state.state = WIFI_SCAN_FAILED;
-		else if (result)
-			state.state = scan_results() == 0 ? WIFI_IDLE : WIFI_SCAN_FAILED;
+		poll_scan();
 		return;
 	}
 	struct wifi_ap cur = {0};
@@ -294,7 +333,7 @@ static int run(void)
 	// Give rcS's parallel eth0 DHCP attempt first choice of the default route.
 	dhcp_after = now() + (if_nametoindex("eth0") ? 12000 : 0);
 	int64_t refresh = 0, rx = 0;
-	int failures = 0;
+	int failures = 0, idle_ms = 20;
 	while (!stop) {
 		if (dhcp > 0 && waitpid(dhcp, NULL, WNOHANG) == dhcp)
 			dhcp = 0;
@@ -319,7 +358,11 @@ static int run(void)
 				rx = now() + 500;
 			} else {
 				failures = 0;
-				rx = now() + (be16(data) ? 1 : 20);
+				/* Yield the shared SCSI bus to disk and CD after an idle
+				 * period. Resume fast polling on either RX or TX. */
+				if (be16(data)) idle_ms = 20;
+				else if (idle_ms < 100) idle_ms += 10;
+				rx = now() + (be16(data) ? 1 : idle_ms);
 			}
 		}
 		struct pollfd p[2] = {{server, POLLIN, 0}, {tap, POLLIN, 0}};
@@ -337,8 +380,11 @@ static int run(void)
 		if (p[1].revents & POLLIN) {
 			uint8_t frame[1520] = {0};
 			ssize_t n = read(tap, frame, sizeof frame);
-			if (n >= 14)
+			if (n >= 14) {
 				command(10, 0, 0, frame, n < 60 ? 60 : n);
+				idle_ms = 20;
+				if (rx > now() + 10) rx = now() + 10;
+			}
 		}
 	}
 	unlink(WIFI_SOCKET);

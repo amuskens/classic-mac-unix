@@ -105,6 +105,8 @@ CONFIG_MSDOS_PARTITION=y
 CONFIG_MISC_FILESYSTEMS=y
 CONFIG_HFS_FS=y
 CONFIG_HFSPLUS_FS=y
+CONFIG_ISO9660_FS=y
+CONFIG_JOLIET=y
 CONFIG_EXT2_FS=y
 # /init runs "e2fsck -p" on the root while it is mounted read-only; without
 # this the kernel refuses to open a mounted block device for writing (EBUSY)

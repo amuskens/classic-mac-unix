@@ -23,7 +23,7 @@
 # Boot chain: ROM -> driver -> Mac OS 7.5.3 (sda3) -> Finder launches the
 # Startup Items app "Boot Linux" (tools/bootlinux) -> it launches Penguin from
 # the "Linux Boot" volume -> Penguin reads its prefs from the System Folder,
-# loads Linux Boot:vmlinux and boots with root=/dev/sda5 -> rcS -> the tty1
+# loads Linux Boot:vmlinux and boots by Apple partition label -> rcS -> the tty1
 # login runs macbox-start -> macbox, as the user, on /dev/sda6 (docs/disk-boot.md).
 #
 # Env:
@@ -48,6 +48,9 @@
 #             Use finder for the network profile with Finder integration.
 #   OTBASE    optional second, Open Transport-enabled Finder disk alongside
 #             APPBASE. Adds an independent OpenTransport snapshot profile.
+#   MAC_ON_DEMAND 1: boot only the native desktop, start Mac OS on request
+#             and opt the bundled mac account out of idle snapshot preparation.
+#             Requires APPBASE and the default CMDLINE.
 #   CMDLINE   kernel command line (default below)
 #   RECORDED_CMDLINE  what /etc/boot-cmdline says the line should be (default
 #             CMDLINE). Tests only: a different value makes a disk whose
@@ -99,12 +102,24 @@ root_mb=${ROOT_MB:-64}
 boot_mb=${BOOT_MB:-16}
 delay=${DELAY:-3}
 # "ro": /init checks the root with e2fsck before it mounts it read-write
-cmdline=${CMDLINE:-root=/dev/sda5 rootfstype=ext2 ro rootwait init=/init console=tty0 console=ttyS0 macbox}
+# A lower SCSI ID may get sda. Give this image its own APM root name.
+root_name="Linux root"
+cmdline=${CMDLINE:-}
+if [ -z "$cmdline" ]; then
+    root_name=Copland-$(python3 -c 'import secrets; print(secrets.token_hex(8))')
+    cmdline="root=PARTLABEL=$root_name rootfstype=ext2 ro rootwait init=/init console=tty0 console=ttyS0 macbox"
+fi
 if [ -n "${APPBASE:-}" ]; then
     [ -s "$APPBASE" ] && [ -f "$APPBASE" ] || { echo "make-hda: invalid APPBASE" >&2; exit 1; }
     case ${APPSET:-full} in full|minimal|network|printing) ;; *) echo "make-hda: invalid APPSET" >&2; exit 1;; esac
     root_mb=${ROOT_MB:-384}
     [ -n "${CMDLINE:-}" ] || cmdline="$cmdline desktop"
+fi
+if [ "${MAC_ON_DEMAND:-0}" = 1 ]; then
+    [ -n "${APPBASE:-}" ] && [ -z "${CMDLINE:-}" ] || {
+        echo "make-hda: MAC_ON_DEMAND needs APPBASE and the default command line" >&2; exit 1;
+    }
+    cmdline=${cmdline% macbox desktop}" desktop"
 fi
 if [ -n "${OTBASE:-}" ]; then
     [ -n "${APPBASE:-}" ] || { echo "make-hda: OTBASE requires APPBASE or APPSET=finder" >&2; exit 1; }
@@ -130,6 +145,9 @@ trap cleanup EXIT
 # ------------------------------------------------------------ ext2 root (sda5)
 # The initramfs contents, plus what changes when they live on a disk.
 cp "$initrd" "$work/initrd.gz"
+if [ "$root_name" != "Linux root" ]; then
+    touch "$work/relative-root"
+fi
 cp "$e2fsck" "$work/e2fsck"
 if [ -n "${APPBASE:-}" ]; then
     cp -c "$APPBASE" "$work/appbase.dsk" 2>/dev/null || cp "$APPBASE" "$work/appbase.dsk"
@@ -137,7 +155,7 @@ fi
 if [ -n "${OTBASE:-}" ]; then
     cp -c "$OTBASE" "$work/otbase.dsk" 2>/dev/null || cp "$OTBASE" "$work/otbase.dsk"
 fi
-docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
+docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
     -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
   mkdir /r && cd /r && gzip -dc /w/initrd.gz | cpio -idm --quiet
@@ -146,6 +164,19 @@ docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e APPSET="${APPSET:-full}" 
     install -D -m 0444 /w/appbase.dsk var/lib/macbox/appbase.dsk
     echo "#@set $APPSET" >> etc/macbox/apps/SimpleText
     if [ "$APPSET" = minimal ]; then sed -i "s/^ramsize .*/ramsize 2/" etc/macbox/apps/SimpleText; fi
+  fi
+  if [ "$MAC_ON_DEMAND" = 1 ]; then
+    # Avoid launching an installer helper just to check the boot flags.
+    sed -i "/macbox-local --prepare/d" etc/desk/session
+    touch etc/desk/low-overhead
+    # SimpleText is the only profile prepared by default. Keep the toggle
+    # in Snapshots usable and leave any explicit preference alone.
+    prefs=home/mac/.snapshot-preferences
+    if [ ! -e "$prefs/SimpleText" ]; then
+      install -d -o 501 -g 20 -m 0700 "$prefs"
+      echo 0 > "$prefs/SimpleText"
+      chown 501:20 "$prefs/SimpleText"
+    fi
   fi
   if [ -f /w/otbase.dsk ]; then
     install -D -m 0444 /w/otbase.dsk var/lib/macbox/otbase.dsk
@@ -157,10 +188,17 @@ docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e APPSET="${APPSET:-full}" 
     } > etc/macbox/apps/OpenTransport
   fi
   # macbox Mac disk = its own System 7.5.3 partition, never the boot volume
-  sed -i "s|^disk .*|disk /dev/sda6|" etc/macbox/prefs
+  if [ -f /w/relative-root ]; then
+    grep -q copland-mac init || { echo "Rebuild initramfs with scripts/build.sh" >&2; exit 1; }
+    # Inert until /init resolves the siblings of the mounted root.
+    sed -i "s|^disk .*|disk /dev/copland-mac|" etc/macbox/prefs
+    echo /dev/copland-boot > etc/macbox/bootvol
+  else
+    sed -i "s|^disk .*|disk /dev/sda6|" etc/macbox/prefs
+    echo /dev/sda3 > etc/macbox/bootvol
+  fi
   # The boot volume and the command line the booter should pass; rcS
   # compares /proc/cmdline with it (docs/accounts.md, "Boot volume")
-  echo /dev/sda3 > etc/macbox/bootvol
   printf "%s\n" "$CMDLINE" > etc/boot-cmdline
   chmod 0644 etc/macbox/bootvol etc/boot-cmdline
   [ "$ROOTSHELL" = 1 ] || rm -f etc/rootshell
@@ -235,6 +273,6 @@ mkdir -p "$(dirname "$out")"
 python3 scripts/hda-assemble.py --template "$template" --out "$out" \
     "Apple_HFS:MacOS:$work/boot-mac.hfs" \
     "Apple_HFS:Linux Boot:$work/boot.hfs" \
-    "Apple_UNIX_SVR2:Linux root:$work/rootfs.ext2" \
+    "Apple_UNIX_SVR2:$root_name:$work/rootfs.ext2" \
     "Linux_macbox:Mac:$work/mac.hfs"
 ls -l "$out"

@@ -495,6 +495,27 @@ in 60 s the server used 2 ticks (0.03%) and macbox 100 ticks (1.7%; the
 Mac's own idle cost). Polling the 512x384 Mac averaged 513 us over 1526
 polls, boot-time redraws included.
 
+**Quadra 610 test image, December 2026.** A repeat comparison used
+the preceding speaker-test disk and the new Network disk on QEMU q800
+with 48 MiB, 640×480×8, a 1024-byte framebuffer stride and
+`-icount shift=8,sleep=off`. Each ran `deskbench` for 12 guest seconds
+twice per mode, in the order idle, rows, full. The values below are
+the mean of the two per-run averages reported in `/run/desk/desk.log`.
+These are display polling costs, not total application or boot times.
+
+| Mode | Previous ms per poll | New ms per poll |
+|---|---:|---:|
+| Unchanged window | 14.87 | 8.76 |
+| Changing rows | 31.54 | 15.67 |
+| Full redraw | 176.76 | 85.54 |
+
+The native 68k path reads 16 bytes at once and writes the captured group
+after the first mismatch. This reduces framebuffer reads during scrolling.
+The server trims transparent cursor margins and the on-demand build
+omits window animations. The timing includes initial exposure. The
+new disk copied 411 rows even in the idle test, versus zero previously.
+The real Quadra's memory bus and caches can change these results.
+
 **Polling cost at 3.9 MIPS** (`deskbench`: a 512x384 polled window, 20 s
 each, the clock and Read Me open; server CPU from `deskstat`):
 
@@ -883,12 +904,12 @@ integration branch's version for the benchmark).
 ### Control Panels
 
 In Linux Finder, Apple menu > Control Panels lists only native settings
-for Linux TCP/IP, Displays, MacBox, Desktop Patterns and Sound. Linux TCP/IP
-shows the Linux eth0 configuration and lets administrators request a DHCP
-lease after confirmation.
+for Network, Displays, MacBox, Desktop Patterns and Sound. Network groups
+settings by device. Each Ethernet card has a separate tab. See
+[Networking](networking.md#network-control-panel) for details.
 
 Classic panels remain in the mounted System Folder > Control Panels.
-Opening MacTCP from Linux Finder routes to Linux TCP/IP. To configure
+Opening MacTCP from Linux Finder routes to Network. To configure
 the console Mac's private network, open MacTCP inside the Mac OS console.
 
 ### Displays
