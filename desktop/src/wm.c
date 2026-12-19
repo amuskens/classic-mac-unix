@@ -1120,6 +1120,13 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		 * hit testing and the switcher. Only preview the app splash. */
 		win->phase = WM_STARTING;
 		win->content = rect_make(0, 0, w, h);
+		if (flags & DESK_WF_PRELOAD) {
+			/* Allocate the same framebuffer for restore, but never activate,
+			 * preview or animate a maintenance job. */
+			win->phase = WM_PRELOADING;
+			wm_wins[wm_nwins++] = win;
+			return win;
+		}
 		Win *previous = starting();
 		wm_wins[wm_nwins++] = win;
 		animation = 0;
@@ -1271,7 +1278,7 @@ static void close_window(Win *w)
 
 void wm_shape(Win *w, const struct desk_shape *shape)
 {
-	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING) return;
+	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) return;
 	int preview = shape->h.type == DESK_PREVIEW;
 	if (preview && (w->phase != WM_STARTING || shape->count > 1 || shape->closing)) return;
 	Rect dirty = {0};
@@ -1600,6 +1607,7 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"Sound...", CMD_AUDIO, 1};
 	panels.items[panels.n++] = (MenuItem){"Users...", CMD_USERS, 1};
 	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Accessibility...", F_ACCESS, 1};
+	panels.items[panels.n++] = (MenuItem){"Snapshots...", CMD_SNAPSHOTS, 1};
 	int h = panels.n * ITEM_H + 2, y = parent.y0 - 1;
 	if (y + h >= wm_screen->h) y = wm_screen->h - h - 1;
 	panels.box = rect_make(parent.x1, y, width, h);

@@ -567,3 +567,34 @@ Remaining trust limits:
   changed by the user afterwards; files are then created through the
   directory descriptor, never by name.
 - A macbox started without snapshot options takes no lock on a frozen base.
+
+## Preparing desktop apps before first use
+
+On a writable disk installation, Control Panels → Snapshots lets each user
+select which private MacBoxes to prepare after login. SimpleText starts
+enabled. Apps routed to the shared Finder are skipped automatically.
+After 30 seconds without input the desktop checks one profile at a time,
+waiting for idle time between jobs. Preparation runs at low priority and
+doesn't show the Mac desktop or activate the app. A foreground launch of
+the same variant waits for the save to finish.
+
+Prepare Now also works on a temporary root. It uses the current desktop
+depth, memory and System configuration. The launcher checks available RAM,
+an 8 MiB disk reserve and an estimated 128 MiB cache budget per user.
+These limits apply to preparation, not normal launches. The idle queue
+retries a resource deferral once. A cache hit checks for the snapshot and
+its layers. Full compatibility checks still run at restore. Use Remove
+and confirm Remove All to clear an idle application's variants, then
+Prepare Now to rebuild. Keep apps with interactive setup off the idle list.
+
+To test a fresh disk with a frozen minimal base containing SimpleText,
+run the following after building the system. The serial root shell is
+for this disposable QEMU test only. Omit ROOTSHELL and CMDLINE for a
+normal installation.
+
+```sh
+APPBASE=out/tiny-verified.dsk APPSET=minimal ROOTSHELL=1 \
+  CMDLINE='console=ttyS0 logo.nologo vt.global_cursor_default=0 root=/dev/sda5 ro init=/init desktop macbox rootshell' \
+  scripts/make-hda.sh out/prep.hda
+python3 tools/appmacs/snapshot-preparation-test.py out/prep.hda
+```

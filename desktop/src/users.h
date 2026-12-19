@@ -349,7 +349,7 @@ static void end_session(void)
 	Win *console = NULL;
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (!w->cl || !(w->flags & DESK_WF_RAW)) continue;
+		if (!w->cl || !(w->flags & DESK_WF_RAW) || w->phase == WM_PRELOADING) continue;
 		if (w->phase != WM_HIDDEN || !(w->flags & WM_BOOT_MAC) || console) {
 			user_error("Quit open Mac apps and shut down visible Macs first.");
 			return;

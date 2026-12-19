@@ -677,6 +677,21 @@ int main(int argc, char **argv)
 	                 deskbuf, W, NULL, WK_CLIENT);
 	guest = malloc(W * H);
 	memset(guest, C_RED, W * H);
+	/* Maintenance snapshots need the exact desktop framebuffer but may
+	 * never raise a splash, take focus, or animate a pending launch. */
+	Win *front = wm_front();
+	uint8_t *idle = malloc(W * H);
+	memcpy(idle, pix, W * H);
+	app = wm_create(W, H, 0, 0, "Preload", DESK_WF_APP | DESK_WF_RAW | DESK_WF_POLL |
+	                DESK_WF_PREPARE | DESK_WF_PRELOAD, guest, W, NULL, WK_CLIENT);
+	shape = (struct desk_shape){.count = 1, .rects = {{20, 30, 100, 200}}};
+	wm_shape(app, &shape);
+	wm_select(app);
+	wm_redraw_all();
+	CHECK(app->phase == WM_PRELOADING && wm_front() == front && !memcmp(idle, pix, W * H),
+	      "preparation stays offscreen");
+	wm_destroy(app);
+	free(idle);
 	app = wm_create(W, H, 0, 0, "Empty", DESK_WF_APP | DESK_WF_RAW | DESK_WF_POLL,
 	                guest, W, NULL, WK_CLIENT);
 	/* A pending snapshot moves only its icon. The active desktop remains

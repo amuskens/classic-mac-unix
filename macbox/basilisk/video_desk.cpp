@@ -526,7 +526,10 @@ bool DeskVideoInit(bool classic)
 	nw.flags = (integrated ? DESK_WF_APP : 0) | DESK_WF_POLL | DESK_WF_RAW | (desk_close_shutdown ? 0 : DESK_WF_NOCLOSE);
 	if (desk_depth == 32) nw.flags |= DESK_WF_RGB32;
 	if (desk_depth == 16) nw.flags |= DESK_WF_RGB16;
-	if (integrated && snapshot_preparing_app()) nw.flags |= DESK_WF_PREPARE;
+	if (integrated && snapshot_preparing_app()) {
+		nw.flags |= DESK_WF_PREPARE;
+		if (getenv("MACBOX_PRELOAD")) nw.flags |= DESK_WF_PRELOAD;
+	}
 	if (fixed) nw.flags |= DESK_WF_RESTORE;
 	strcpy(nw.title, title);
 	struct desk_window win;

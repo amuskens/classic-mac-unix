@@ -40,6 +40,10 @@
 #   TEMPLATE  bootable device image to take the DDM + driver from
 #             (default ~/repo/macemu/MacOS81.hda; read only)
 #   ROOT_MB   ext2 root size (default 64)   BOOT_MB "Linux Boot" size (default 16)
+#   APPBASE   optional frozen HFS app image for desktop snapshots. Supply a
+#             mkappdisk.sh image with SimpleText. Defaults to a 384 MiB root
+#             and enables desktop when CMDLINE is not set.
+#   APPSET    full (default), minimal, network or printing, matching APPBASE
 #   CMDLINE   kernel command line (default below)
 #   RECORDED_CMDLINE  what /etc/boot-cmdline says the line should be (default
 #             CMDLINE). Tests only: a different value makes a disk whose
@@ -77,6 +81,12 @@ boot_mb=${BOOT_MB:-16}
 delay=${DELAY:-3}
 # "ro": /init checks the root with e2fsck before it mounts it read-write
 cmdline=${CMDLINE:-root=/dev/sda5 rootfstype=ext2 ro rootwait init=/init console=tty0 console=ttyS0 macbox}
+if [ -n "${APPBASE:-}" ]; then
+    [ -s "$APPBASE" ] && [ -f "$APPBASE" ] || { echo "make-hda: invalid APPBASE" >&2; exit 1; }
+    case ${APPSET:-full} in full|minimal|network|printing) ;; *) echo "make-hda: invalid APPSET" >&2; exit 1;; esac
+    root_mb=${ROOT_MB:-384}
+    [ -n "${CMDLINE:-}" ] || cmdline="$cmdline desktop"
+fi
 screen=${SCREEN:-640x480}
 e2fsck=${E2FSCK:-out/e2fsck/e2fsck}
 penguin=scripts/snow/penguin/Penguin-19.hqx
@@ -97,11 +107,19 @@ trap cleanup EXIT
 # The initramfs contents, plus what changes when they live on a disk.
 cp "$initrd" "$work/initrd.gz"
 cp "$e2fsck" "$work/e2fsck"
-docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e RAMSIZE="${RAMSIZE:-}" \
+if [ -n "${APPBASE:-}" ]; then
+    cp -c "$APPBASE" "$work/appbase.dsk" 2>/dev/null || cp "$APPBASE" "$work/appbase.dsk"
+fi
+docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
     -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
   mkdir /r && cd /r && gzip -dc /w/initrd.gz | cpio -idm --quiet
   mkdir -p proc sys dev tmp run mnt root var/log
+  if [ -f /w/appbase.dsk ]; then
+    install -D -m 0444 /w/appbase.dsk var/lib/macbox/appbase.dsk
+    echo "#@set $APPSET" >> etc/macbox/apps/SimpleText
+    if [ "$APPSET" = minimal ]; then sed -i "s/^ramsize .*/ramsize 2/" etc/macbox/apps/SimpleText; fi
+  fi
   # macbox Mac disk = its own System 7.5.3 partition, never the boot volume
   sed -i "s|^disk .*|disk /dev/sda6|" etc/macbox/prefs
   # The boot volume and the command line the booter should pass; rcS

@@ -18,7 +18,7 @@
 struct Client;
 
 enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX };
-enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN };
+enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN, WM_PRELOADING };
 #define WM_BOOT_MAC 0x400 /* internal only, never accepted from a client */
 
 typedef struct Win {
@@ -33,7 +33,7 @@ typedef struct Win {
 	size_t buf_size;
 	int space, shaded, zoomed, minimized;
 	Rect normal;
-	int phase;                    /* WM_VISIBLE, WM_STARTING, WM_CLOSING or WM_HIDDEN */
+	int phase;                    /* WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN or WM_PRELOADING */
 	int nrects;
 	Rect rects[DESK_RECTS];       /* mapped QuickDraw window bounds */
 	int flags;			/* DESK_WF_* */
@@ -52,7 +52,7 @@ typedef struct Win {
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
        CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_AUDIO,
-       CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
+       CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_APP = 200 /* + item: the Applications menu (plat_app) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */

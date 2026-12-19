@@ -681,7 +681,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	/* a raw window is a Mac's (also with the sandbox off, when no cgroup
 	 * says so): the clipboard's Mac rules apply to its client */
 	if (app)
-		flags |= DESK_WF_APP | (m->flags & (DESK_WF_PREPARE | DESK_WF_RESTORE));
+		flags |= DESK_WF_APP | (m->flags & (DESK_WF_PREPARE | DESK_WF_RESTORE | DESK_WF_PRELOAD));
 	flags |= format;
 	if (hide_boot_mac && !app && (flags & DESK_WF_RAW) && (flags & DESK_WF_NOCLOSE))
 		flags |= WM_BOOT_MAC;
@@ -929,7 +929,7 @@ static void client_message(int slot)
 	case DESK_SHAPE:
 		if (n == sizeof(struct desk_shape) && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_APP)) {
 			const struct desk_shape *shape = &m.shape;
-			if (shape->count > DESK_RECTS || w->phase == WM_CLOSING) break;
+			if (shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) break;
 			clip_quiet = 1;
 			wm_shape(w, shape);
 			clip_quiet = 0;
@@ -1283,7 +1283,7 @@ static int count_macs(char *names, size_t len)
 	if (len) names[0] = 0;
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (!w->cl || !(w->flags & DESK_WF_RAW))
+		if (!w->cl || !(w->flags & DESK_WF_RAW) || w->phase == WM_PRELOADING)
 			continue;
 		size_t k = strlen(names);
 		if (k + 4 < len)
@@ -1387,6 +1387,7 @@ void plat_command(int cmd)
 		break;
 	case CMD_DISPLAY: display_open(); break;
 	case CMD_AUDIO: sound_open(); break;
+	case CMD_SNAPSHOTS: spawn("desk snapshots"); break;
 	case CMD_BOX: box_open(sess_uid, NULL, session_admin()); break;
 	case CMD_TCPIP: {
 		tcp_open(session_admin());
@@ -1490,6 +1491,30 @@ void plat_app(const char *name)
 	char cmd[64];
 	snprintf(cmd, sizeof cmd, "desk-app %s", name);	/* (name: [A-Za-z0-9_-] only) */
 	spawn(cmd);
+}
+
+/* Queue each installed profile at most once per desktop session. User
+ * preference and resource checks run outside the compositor. Reset the
+ * idle deadline on real input, including between jobs. */
+static struct {
+	char apps[32][DESK_TITLE_LEN];
+	int next, count, retry;
+	pid_t child;
+	uint32_t idle;
+} preload;
+
+static void preload_tick(uint32_t now)
+{
+	if (preload.child || preload.next >= preload.count || users.page ||
+	    (int)(now - preload.idle) < 0) return;
+	preload.idle = now + 30000;
+	char *app = preload.apps[preload.next++];
+	char key[DESK_APP_LEN+2];
+	snprintf(key, sizeof key, "p-%.15s", app);
+	if (box_shared(sess_uid, key)) { preload.retry = 0; return; }
+	char *args[] = {"/usr/bin/desk", "snapshots", "--auto", app, NULL};
+	pid_t pid = spawn_argv(args);
+	if (pid > 0) preload.child = pid;
 }
 
 static void dump_stats(void)
@@ -1598,6 +1623,17 @@ int desk_server_main(int argc, char **argv)
 	if (session)
 		run_session(session);
 
+	if (session && sess_uid && access("/etc/macbox/ROM", R_OK) == 0) {
+		FILE *mounts = fopen("/proc/mounts", "re");
+		char line[512];
+		while (mounts && fgets(line, sizeof line, mounts))
+			if (!strncmp(line, "/dev/", 5) && strstr(line, " / ") && strstr(line, " rw,")) {
+				preload.count = plat_apps(preload.apps, 32);
+				preload.idle = now_ms() + 30000;
+				break;
+			}
+		if (mounts) fclose(mounts);
+	}
 	if (login) user_page(U_LOGIN);
 	else sound_init();
 	while (!quit_flag) {
@@ -1624,8 +1660,18 @@ int desk_server_main(int argc, char **argv)
 			child_flag = 0;
 			int status;
 			pid_t child;
-			while ((child = waitpid(-1, &status, WNOHANG)) > 0)
+			while ((child = waitpid(-1, &status, WNOHANG)) > 0) {
+				if (child == preload.child) {
+					int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+					VLOG("snapshot check %s exited %d", preload.apps[preload.next-1], rc);
+					preload.child = 0;
+					/* Retry a transient resource shortage once after another idle period. */
+					if (rc == 75 && !preload.retry) { preload.next--; preload.retry = 1; }
+					else preload.retry = 0;
+					preload.idle = now_ms() + 30000;
+				}
 				tcp_reaped(child, status);
+			}
 		}
 		if (dump_flag) {
 			dump_flag = 0;
@@ -1635,8 +1681,10 @@ int desk_server_main(int argc, char **argv)
 			if (pf[0].revents & POLLIN)
 				accept_client();
 			for (int i = 1; i < first_client; i++)
-				if (pf[i].revents & POLLIN)
+				if (pf[i].revents & POLLIN) {
+					preload.idle = now_ms() + 30000;
 					handle_input(pf[i].fd, input_monotonic[i - 1]);
+				}
 			for (int i = first_client; i < n; i++)
 				if (pf[i].revents & (POLLIN | POLLHUP | POLLERR)) {
 					int slot = slot_of[i - first_client];
@@ -1647,6 +1695,7 @@ int desk_server_main(int argc, char **argv)
 		now = now_ms();
 		wm_tick(now);
 		users_tick(now);
+		preload_tick(now);
 		tcp_tick(now);
 		sound_tick(now);
 		if (about_win && (int)(now - about_next) >= 0) {

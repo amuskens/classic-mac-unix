@@ -19,6 +19,7 @@ has run on real hardware yet.
 | User accounts: default user `mac`, root locked, `doas` with your own password; macbox drops root and runs as the user | on main | [accounts.md](accounts.md) |
 | Crash handling: bombs instead of process death, a supervisor that restarts the Mac with crash reports, a restart key (hold Control-Option-Command-Escape), a "not responding" box, Shut Down powers off | on main | [crash-handling.md](crash-handling.md) |
 | Snapshots: save a booted Mac and start clones from it in about 0.1-2 s, sharing unchanged memory | on main | [snapshots.md](snapshots.md) |
+| Prepare selected MacBoxes while idle on disk installations and manage cached variants | implemented | [Snapshots control panel](snapshots.md#preparing-desktop-apps-before-first-use) |
 | Linux Terminal in the Apple menu | on main | [linux-terminal.md](linux-terminal.md) |
 | Remote Toolbox: `macalert`, `macask`, `macdialog`, `macfile`, shared clipboard `maccopy`/`macpaste` | on main | [remote-toolbox.md](remote-toolbox.md) |
 | Native System 7-style Linux desktop (prototype; each Mac in its own window, a window menu) | on main | [desktop.md](desktop.md) |
