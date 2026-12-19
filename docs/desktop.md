@@ -225,7 +225,10 @@ Mac and ordinary `macbox-run` instances keep their full screens in windows.
   the first launch takes its snapshot the previous window keeps focus.
   A transient dock animates during boot, snapshot creation and restore.
   A cold app can publish a centered splash window with DESK_PREVIEW.
-  The preview accepts no input. Warm restores skip the original splash. The
+  The preview accepts no input. A local app or installer may enter a
+  modal dialog before its first idle event. Copland enables input for
+  the first centered window belonging to that local launch target.
+  Warm restores skip the original splash. The
   clone publishes its first shape once the startup app has a menu bar
   and reaches an idle point. A concurrent cold launch uses the same
   readiness check. When both WindowList and MenuList disappear, desk
