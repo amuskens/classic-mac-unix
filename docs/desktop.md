@@ -679,7 +679,11 @@ or label, and a switch for hidden Unix files. Label uses the
 `user.finder.label` extended attribute where supported and otherwise lasts
 for the open window. Finder hides Mac resource and metadata directories
 and transfers the matching `.rsrc` and `.finf` files with their data.
-Moves and Trash require the same filesystem. Existing destinations are
+Desktop drops move local files and copy across volumes. On writable mounted
+volumes Finder uses a per-user `.Trash-UID` directory at the mount root.
+Open the volume folder inside Trash to put items back or empty that volume.
+Empty Trash elsewhere clears local items only. Read-only disks support copying.
+Existing destinations are
 never replaced. Folder size in Get Info is the directory entry size.
 
 Double-click a shared `.txt` or `.text` file to request SimpleText through

@@ -96,7 +96,7 @@ static int resolve_app(char *p, MacInfo *mac)
 	struct stat st;
 	MacInfo info = {0};
 	int ok = strlen(target) < FIND_PATH && !lstat(target, &st) && S_ISREG(st.st_mode) &&
-	         (below(target, home) || below(target, PROFILES) || mac_volume(st.st_dev));
+	         (below(target, home) || below(target, NETWORK_DIR) || below(target, PROFILES) || mac_volume(st.st_dev));
 	if (ok) {
 		mac_info(target, &st, &info);
 		ok = application(target, &info);
@@ -259,6 +259,7 @@ static void scan(View *v)
 		add(v, "Users", "/home");
 		add(v, "System", "/usr");
 	}
+	if (!strcmp(v->path, trash)) mounted_trash(v);
 	if (!strcmp(v->path, APPS)) {
 		static const char *profiles[] = {PROFILES "/Photoshop", PROFILES "/SimpleText"};
 		for (unsigned j = 0; j < sizeof profiles / sizeof profiles[0]; j++)
@@ -916,26 +917,31 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 	if (path_of(v, i, p))
 		return -1;
 	int desktop_app = created && S_ISREG(i->st.st_mode) && application(p, &i->mac) &&
-	                  strcmp(v->path, trash) && !below(v->path, trash);
+	                  !is_bin(v->path) && !below(v->path, trash);
 	if (desktop_app) cmd = F_ALIAS;
-	if ((i->shortcut && !desktop_app) || reserved(p)) {
+	if ((i->shortcut && !desktop_app) || reserved(p) || is_bin(p)) {
 		errno = EPERM;
 		return -1;
 	}
-	if (cmd == F_PUTBACK)
-		return find_restore(p, trash);
+	if (cmd == F_PUTBACK) {
+		if (!is_bin(v->path)) { errno = EINVAL; return -1; }
+		return find_restore(p, v->path);
+	}
 
-	if (!strcmp(v->path, trash) && cmd == F_OPEN) {
+	if (is_bin(v->path) && cmd == F_OPEN) {
 		if (find_join(to, dir, i->name))
 			return -1;
-		return find_recover(p, trash, to);
+		return find_recover(p, v->path, to);
 	}
-	if (!strcmp(v->path, trash) || below(v->path, trash)) {
+	if (is_bin(v->path) || below(v->path, trash)) {
 		errno = EPERM;
 		return -1;
 	}
-	if (cmd == F_TRASH)
-		return find_trash(p, trash);
+	if (cmd == F_TRASH) {
+		if (mac_volume(i->st.st_dev)) { errno = EROFS; return -1; }
+		if (trash_for(p, to)) return -1;
+		return find_trash(p, to);
+	}
 	if (cmd == F_DUP || cmd == F_ALIAS) {
 		for (int n = 1; n < 100; n++) {
 			snprintf(leaf, sizeof leaf, "%.240s %s", i->name, cmd == F_DUP ? "copy" : "alias");
@@ -955,7 +961,9 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 		return -1;
 	if (!strcmp(p, to))
 		return 0;
-	return find_transfer(p, to, cmd == F_PASTE);
+	int result = find_transfer(p, to, cmd == F_PASTE);
+	if (!result && created && !*created) strcpy(created, i->name);
+	return result;
 }
 static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 {
@@ -967,7 +975,8 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 	for (int n = 0; n < v->count; n++)
 		if (v->items[n].selected) {
 			if (change(v, v->items + n, cmd, dir, x >= 0 ? created : NULL)) {
-				failure(v);
+				if (errno == EROFS) message(v, "This volume is read-only. Copy the item to a writable folder.");
+				else failure(v);
 				break;
 			}
 			if (cmd == F_RENAME)
@@ -975,7 +984,7 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 		}
 	refresh();
 	if (!*created) return;
-	/* Place the first alias under the pointer. Other selected applications
+	/* Place the first dropped item under the pointer. Other selected items
 	 * keep their automatic grid positions. */
 	Surface *s = &views->win->s;
 	for (int n = 0; n < views->count; n++) {
@@ -1011,7 +1020,7 @@ static void confirm_dialog(View *v)
 		return;
 	}
 	if (cmd == F_EMPTY) {
-		if (find_empty(trash))
+		if (find_empty(is_bin(v->path) ? v->path : trash))
 			failure(v);
 		refresh();
 		return;
@@ -1334,7 +1343,7 @@ static void action(View *v, int cmd)
 		message(v, "Choose a folder first.");
 		return;
 	}
-	if ((cmd == F_NEW || cmd == F_PASTE) && (!strcmp(v->path, trash) || below(v->path, trash))) {
+	if ((cmd == F_NEW || cmd == F_PASTE) && (is_bin(v->path) || below(v->path, trash))) {
 		message(v, "Use Move to Trash to discard an item.");
 		return;
 	}
@@ -1373,7 +1382,9 @@ static void action(View *v, int cmd)
 		       : cmd == F_RENAME ? "Rename to:"
 		       : cmd == F_FIND
 			   ? "Find a name in this folder:"
-			   : "Permanently erase everything in the Trash?\nYou cannot undo this action.");
+			   : is_bin(v->path) && strcmp(v->path, trash)
+			       ? "Empty Trash on this volume?\nYou cannot undo this action."
+			       : "Empty local Trash?\nYou cannot undo this action.");
 		strcpy(v->input, cmd == F_NEW ? "untitled folder" : cmd == F_RENAME ? i->name : "");
 		v->replace = 1;
 		break;
@@ -1678,7 +1689,7 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		}
 		if (!strcmp(path, v->path) || !strcmp(path, "/"))
 			return;
-		if (!strcmp(path, trash))
+		if (is_bin(path))
 			action(v, F_TRASH);
 		else if (below(path, trash))
 			message(v, "Drop items on the Trash icon.");

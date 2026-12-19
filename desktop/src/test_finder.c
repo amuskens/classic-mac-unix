@@ -166,6 +166,16 @@ int main(void)
 	assert(find_transfer(src, dst, 1) < 0 && errno == EINVAL);
 	assert(!find_join(dst, tmp, "second") && !find_transfer(src, dst, 1));
 	assert(!find_trash(dst, bin) && !find_empty(bin) && get("Read Me") == 1);
+	/* Restore only inside the mount, even if a remote .origins entry
+	 * references a directory which was replaced with a symlink. */
+	assert(!mkdir("mount", 0700) && !mkdir("mount/files", 0700));
+	assert(realpath("mount", dst) && !find_join(bin, dst, ".Trash-501"));
+	assert(!find_join(src, dst, "files/item") && !find_join(entry, bin, "item"));
+	put(src, 7);
+	assert(!find_trash(src, bin) && !rmdir("mount/files") && !symlink("..", "mount/files"));
+	assert(find_restore(entry, bin) < 0 && errno == EPERM && get(entry) == 7);
+	assert(!unlink("mount/files") && !mkdir("mount/files", 0700));
+	assert(!find_restore(entry, bin) && get(src) == 7);
 	assert(!chdir("/") && !find_empty(tmp) && !rmdir(tmp));
 	puts("test_finder: icons, SIZE, malformed resources, forks, collisions, copy, Trash, restore and symlink "
 	     "safety passed");

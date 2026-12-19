@@ -71,3 +71,73 @@ static int volumes_changed(void)
 	media = next;
 	return (poll(&p, 1, 0) > 0 && (p.revents & POLLPRI)) || changed;
 }
+
+/* Trash is a rename, never a copy followed by deletion of a host file.
+ * Keep remote and removable items on their original writable volume. */
+static void trash_leaf(char *leaf)
+{
+	snprintf(leaf, 40, ".Trash-%u", (unsigned)getuid());
+}
+
+static int trash_mount(const char *p)
+{
+	return below(p, NETWORK_DIR) || below(p, "/Volumes") || below(p, "/media") ||
+	       below(p, "/mnt") || below(p, home);
+}
+
+static int trash_for(const char *path, char *dest)
+{
+	struct stat st, local;
+	if (lstat(path, &st) || stat(trash, &local)) return -1;
+	if (st.st_dev == local.st_dev) {
+		strcpy(dest, trash);
+		return 0;
+	}
+	char root[FIND_PATH] = "", leaf[40];
+	FILE *f = setmntent("/proc/self/mounts", "r");
+	if (!f) return -1;
+	struct mntent m;
+	char buf[4096];
+	while (getmntent_r(f, &m, buf, sizeof buf)) {
+		const char *p = m.mnt_dir;
+		if (trash_mount(p) && strlen(p) > strlen(root) && strlen(p) < sizeof root && below(path, p))
+			strcpy(root, p);
+	}
+	endmntent(f);
+	if (!*root || stat(root, &local) || local.st_dev != st.st_dev) { errno = EXDEV; return -1; }
+	trash_leaf(leaf);
+	if (find_join(dest, root, leaf)) return -1;
+	if (!lstat(dest, &local) && (!S_ISDIR(local.st_mode) || local.st_uid != getuid() ||
+	                             local.st_dev != st.st_dev)) { errno = EPERM; return -1; }
+	return 0;
+}
+
+static void mounted_trash(View *v)
+{
+	FILE *f = setmntent("/proc/self/mounts", "r");
+	if (!f) return;
+	struct mntent m;
+	char buf[4096], leaf[40], dir[FIND_PATH];
+	trash_leaf(leaf);
+	while (getmntent_r(f, &m, buf, sizeof buf)) {
+		const char *p = m.mnt_dir;
+		if (!trash_mount(p)) continue;
+		struct stat st;
+		if (find_join(dir, p, leaf) || lstat(dir, &st) || !S_ISDIR(st.st_mode) ||
+		    st.st_uid != getuid()) continue;
+		int duplicate = 0;
+		for (int k = 0; k < v->count; k++)
+			if (v->items[k].st.st_dev == st.st_dev && v->items[k].st.st_ino == st.st_ino)
+				duplicate = 1;
+		if (!duplicate) volume_item(v, base(p), dir, B_NONE);
+	}
+	endmntent(f);
+}
+
+static int is_bin(const char *path)
+{
+	if (!strcmp(path, trash)) return 1;
+	char leaf[40], expected[FIND_PATH];
+	trash_leaf(leaf);
+	return !strcmp(base(path), leaf) && !trash_for(path, expected) && !strcmp(path, expected);
+}
