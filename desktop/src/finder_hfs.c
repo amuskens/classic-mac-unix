@@ -110,6 +110,31 @@ int mac_read(const MacFork *f, uint32_t pos, void *data, size_t len)
 	}
 	return 0;
 }
+/* One bounded pass over the closed disk. Resolve parents after the walk:
+ * catalog keys are ordered by parent, not by the full application path. */
+typedef struct {
+	uint32_t id, parent;
+	Byte name[32];
+} CatalogItem;
+static CatalogItem *folders, *apps;
+static unsigned nfolders, napps;
+
+static int inventory(const Byte *p, unsigned key, const Byte *r, unsigned n)
+{
+	if (r[0] != 1 && r[0] != 2) return 0;
+	if (key < 8 || !p[6] || p[6] > 31 || 7u + p[6] > key || n < (r[0] == 1 ? 32u : 14u)) return bad();
+	if (r[0] == 2 && memcmp(r + 4, "APPL", 4)) return 0;
+	if (be16(r + (r[0] == 1 ? 30 : 12)) & 0x4000) return 0;
+	if (memchr(p+7, 0, p[6]) || memchr(p+7, ':', p[6]) ||
+	    memchr(p+7, '\r', p[6]) || memchr(p+7, '\n', p[6])) return 0;
+	if (nfolders + napps >= 4096) return bad();
+	CatalogItem *a = r[0] == 1 ? folders + nfolders++ : apps + napps++;
+	a->id = r[0] == 1 ? be32(r + 6) : 0;
+	a->parent = be32(p+2);
+	memcpy(a->name, p+6, 1+p[6]);
+	return 0;
+}
+
 static int record(const Byte *p, unsigned n, int overflow)
 {
 	unsigned key = (p[0] + 2) & ~1;
@@ -132,6 +157,7 @@ static int record(const Byte *p, unsigned n, int overflow)
 		memcpy(extra[extras++].ext, r, 12);
 		return 0;
 	}
+	if (folders) return inventory(p, key, r, n-key);
 	if (component) {
 		if (key < 7 + component_len || be32(p+2) != parent || p[6] != component_len ||
 		    memcmp(p+7, component, component_len)) return 0;
@@ -319,6 +345,47 @@ static int install_disk(const char *key, Byte *mdb)
 	if (!bitmap || pread(delta, bitmap, len, 4096) != len) return bad();
 	disk = STDIN_FILENO;
 	return volume_header(mdb);
+}
+
+static int compare_id(const void *x, const void *y)
+{
+	uint32_t a = ((const CatalogItem *)x)->id, b = ((const CatalogItem *)y)->id;
+	return (a > b) - (a < b);
+}
+
+int mac_install_catalog(const char *key)
+{
+	Byte mdb[512];
+	if (!getuid() || strlen(key) != 16 || strspn(key, "0123456789abcdef") != 16 ||
+	    install_disk(key, mdb) || !mdb[36] || mdb[36] > 27 ||
+	    memchr(mdb+37, '\n', mdb[36]) || memchr(mdb+37, '\r', mdb[36])) return 1;
+	folders = calloc(4096, sizeof *folders);
+	apps = calloc(4096, sizeof *apps);
+	if (!folders || !apps || tree(mdb + 146, 4)) return 1;
+	qsort(folders, nfolders, sizeof *folders, compare_id);
+	for (unsigned i = 0; i < napps; i++) {
+		Byte path[256], utf8[768];
+		unsigned start = sizeof path;
+		const CatalogItem *a = apps+i;
+		for (int depth = 0; depth <= 12 && a && start > a->name[0]; depth++) {
+			start -= a->name[0];
+			memcpy(path + start, a->name + 1, a->name[0]);
+			path[--start] = ':';
+			if (a->parent == 2) {
+				if (start <= mdb[36]) break;
+				start -= mdb[36];
+				memcpy(path+start, mdb+37, mdb[36]);
+				size_t n = rtb_mac_to_utf8(path+start, sizeof path-start, utf8);
+				fwrite(utf8, 1, n, stdout);
+				putchar('\n');
+				break;
+			}
+			if (a->parent == be32(mdb+92)) break; /* blessed System Folder */
+			CatalogItem find = {.id = a->parent};
+			a = bsearch(&find, folders, nfolders, sizeof *folders, compare_id);
+		}
+	}
+	return fflush(stdout) || ferror(stdout);
 }
 
 /* Resolve each catalog key by parent CNID, so two applications with the

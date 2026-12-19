@@ -23,6 +23,7 @@ typedef struct {
 	Byte ext[12];
 } MacFork;
 int mac_launcher_resources(const MacFork *fork, int fd);
+int mac_install_catalog(const char *key);
 int mac_install_icons(const char *key);
 int mac_index(const char *dev, dev_t mounted);
 int mac_volume(dev_t dev);

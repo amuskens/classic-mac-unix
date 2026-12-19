@@ -261,7 +261,7 @@ static void scan(View *v)
 	}
 	if (!strcmp(v->path, trash)) mounted_trash(v);
 	if (!strcmp(v->path, APPS)) {
-		static const char *profiles[] = {PROFILES "/Photoshop", PROFILES "/SimpleText"};
+		static const char *profiles[] = {PROFILES "/Photoshop", PROFILES "/SimpleText", PROFILES "/OpenTransport"};
 		for (unsigned j = 0; j < sizeof profiles / sizeof profiles[0]; j++)
 			add(v, base(profiles[j]), profiles[j]);
 	}

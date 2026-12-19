@@ -114,3 +114,28 @@ and launches made directly inside the Mac may bypass it. The agent checks
 the running guest with Gestalt. An inconclusive probe leaves the decision
 to the app. A positive QuickTime probe does not verify individual codecs.
 The checks do not install extensions or change the historical results.
+
+## Compare a different Finder disk
+
+Use a separate result directory to keep the original screenshots and
+reuse the verified archive cache. Prepare the [compatibility disk](../../docs/system753.md#private-application-compatibility)
+and rebuild Copland first. An alternate initramfs can be supplied with
+`--initrd PATH`.
+
+```sh
+python3 tools/garden/garden.py test 5 15 18 32 34 38 41 47 58 62 67 70 72 74 75 82 83 91 \
+  --finder-disk out/finder-classic.dsk --output out/garden-classic
+python3 tools/garden/installer_test.py --finder-disk out/finder-classic.dsk
+```
+
+The installer test runs File Buddy 5.3.8 Easy Install in an isolated
+overlay, chooses Quit and checks the launcher and icon after shutdown.
+It does not reopen the Mac to trigger a second scan. A system error alert
+is itself a visible surface. Check the error column and screenshots even
+when a window is present.
+
+Explicitly selecting `exercise 5 74` also tests the Recording Settings OK
+button and T-Minus Ten's Install button on the classic profile. The latter
+installs the bundled extension only in the disposable guest. Review
+`probe-005/after.png` and `probe-074/after.png`. Neither click runs in
+the default exercise set. The test guest has no host microphone bridge.

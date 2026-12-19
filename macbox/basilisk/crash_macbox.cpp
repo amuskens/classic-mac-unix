@@ -289,6 +289,18 @@ static volatile int errbox_state;	// 0 no box, 1 being drawn, 2 waiting for a cl
 static uint32 errbox_traps, errbox_presses;
 static int64 errbox_ms;
 
+// System error alerts are drawn outside WindowList. Only expose a settled
+// alert, and only while the guest still reports an active error box.
+bool MacErrorBounds(int &left, int &top, int &right, int &bottom)
+{
+	if (errbox_state < 2 || !(ReadMacInt8(0xbff) & 0x80)) return false;
+	top = ReadMacInt16(0x3f8) & 0x7fff;
+	left = ReadMacInt16(0x3fa);
+	bottom = ReadMacInt16(0x3fc);
+	right = ReadMacInt16(0x3fe);
+	return bottom - top >= 2 * ERRBOX_BUTTON_BAND && right - left >= 100;
+}
+
 // A mouse button press (input thread): true if it is on the system error
 // box's button row while the box waits for a click. The pointer position
 // is the Mac's own (low memory Mouse, $830), which the press does not move.

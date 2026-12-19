@@ -39,6 +39,7 @@ int main(int argc, char **argv)
 		perror("Could not stage Mac application");
 		return 1;
 	}
+	if (!strcmp(name, "install-catalog")) return argc == 2 ? mac_install_catalog(argv[1]) : 1;
 	if (!strcmp(name, "install-icons")) return argc == 2 ? mac_install_icons(argv[1]) : 1;
 	if (!strcmp(name, "app-size")) return argc == 2 ? mac_app_size(argv[1]) : 1;
 	if (!strcmp(name, "box-settings") || !strcmp(name, "box-route")) return box_request(argc, argv);

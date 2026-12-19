@@ -122,6 +122,11 @@ fi
 # parses HFS and writes the launcher sidecars.
 if [ "$rc" = 0 ] || [ "$rc" = 80 ]; then
     export MACBOX_ICON_KEY="$key"
+    case "$mode" in
+        install|media|cd)
+            su -s /bin/sh "$user" -c 'exec /usr/bin/desk-local "$MACBOX_ICON_KEY" "" "" rescan' <"$base" ||
+                echo "macbox-local: final application scan failed" >&2;;
+    esac
     su -s /bin/sh "$user" -c 'exec /usr/bin/desk install-icons "$MACBOX_ICON_KEY"' <"$base" || :
 fi
 exit "$rc"
