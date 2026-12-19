@@ -52,7 +52,7 @@ try:
     d.sh("mv /run/desk/installer-501 /run/desk/removed-cache")
     assert d.wait_log("/run/desk/desk.log", "client Finder.*window .*Applications", 18, 1)
     d.screen("applications")
-    d.key("meta_l-o", .8)
+    d.click(152, 190, double=True)  # Newly revealed Navigator launcher
     assert d.wait_log("/run/desk/desk.log", "app Netscape Navigator.*: [1-9].*surfaces", 70, 1)
     d.screen("navigator")
 finally:
