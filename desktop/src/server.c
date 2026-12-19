@@ -964,6 +964,19 @@ static void client_message(int slot)
 			int shared = box_shared(sess_uid, m.box.key);
 			struct desk_hdr answer = {DESK_BOX_ROUTE, sizeof answer, shared};
 			if (shared) plat_command(CMD_MACOS);
+			else if (!strncmp(m.box.key, "p-", 2) && route_app_ok(m.box.key + 2) &&
+			         access("/etc/macbox/allow-duplicates", F_OK)) {
+				/* Both the Applications menu and Finder use desk-app. */
+				for (int i = 0; i < wm_nwins; i++) {
+					Win *w = wm_wins[i];
+					const char *title = w->title;
+					if (!w->phase && (w->flags & DESK_WF_RAW) &&
+					    !(w->flags & DESK_WF_NOCLOSE) && route_target(m.box.key + 2, &title, 1)) {
+						wm_select(w);
+						break;
+					}
+				}
+			}
 			send_msg(c, &answer, sizeof answer, -1);
 		}
 		break;

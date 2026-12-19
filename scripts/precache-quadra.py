@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Populate Quadra app caches on a fresh HDA and verify a separate boot."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+
+APPS = ("SimpleText", "OpenTransport")
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def boot(disk, cmdline, prepare, apps, test_hfs=None):
+    with tempfile.TemporaryDirectory() as d:
+        path = str(Path(d) / "serial")
+        drive = f"file={disk},format=raw,if=none,id=drive0"
+        if not prepare:
+            drive += ",snapshot=on"
+        extra = []
+        if test_hfs:
+            extra = ["-drive", f"file={test_hfs},format=raw,if=none,id=ext,snapshot=on",
+                     "-device", "scsi-hd,drive=ext,scsi-id=5"]
+        q = subprocess.Popen(["qemu-system-m68k", "-M", "q800", "-m", "48",
+                              "-kernel", str(ROOT / "out/vmlinux"), "-append", cmdline,
+                              "-display", "none", "-g", "640x480x8", "-monitor", "none",
+                              "-serial", f"unix:{path},server=on,wait=on",
+                              "-nic", "user,restrict=on,model=dp83932",
+                              "-drive", drive, "-device", "scsi-hd,drive=drive0,scsi-id=3", *extra])
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                for _ in range(150):
+                    if q.poll() is not None:
+                        raise RuntimeError("QEMU exited during boot")
+                    if os.path.exists(path):
+                        break
+                    time.sleep(.1)
+                s.connect(path)
+
+                def shell(command="", timeout=900):
+                    if command:
+                        s.sendall((command+"\n").encode())
+                    data = bytearray()
+                    end = time.monotonic()+timeout
+                    while b"mac@copland:~$" not in data:
+                        s.settimeout(max(.1, end-time.monotonic()))
+                        chunk = s.recv(8192)
+                        if not chunk:
+                            raise EOFError("guest disconnected")
+                        data.extend(chunk)
+                    return data.decode(errors="replace").replace("\r", "")
+
+                shell(timeout=420)
+                shell("stty -echo")
+                if test_hfs:
+                    result = shell('for f in /Volumes/SCSI/*/"System Folder/Photoshop"; do desk app-size "$f"; done')
+                    if "6:5" not in result.strip().splitlines():
+                        print(shell('grep " /Volumes/SCSI" /proc/mounts; id; ls -l /dev/loop*'))
+                        raise RuntimeError(f"external Photoshop SIZE resource missing: {result}")
+                    print("external HFS Photoshop SIZE 6:5", flush=True)
+                for app in apps:
+                    if prepare:
+                        r = shell(f"doas -n /usr/sbin/macbox-app {app} --prepare")
+                        if f"{app} Ready" not in r:
+                            print(shell(f"tail -25 /var/log/macbox-prepare-mac-{app}.log"))
+                            raise RuntimeError(r[-500:])
+                        print(app, "prepared", flush=True)
+                    else:
+                        log = f"/var/log/macbox-app-mac-{app}-1.log"
+                        shell(f"desk-app {app} >/tmp/launcher 2>&1 &")
+                        r = shell(f'f={log}; for i in $(seq 1 90); do grep -q "restore: first idle" $f 2>/dev/null && break; sleep 1; done; grep -E "cold boot|restore: first idle|restore: .*differ|startup phases" $f')
+                        if "cold boot" in r or "restore: first idle" not in r:
+                            raise RuntimeError(r[-600:])
+                        print(app, r.strip(), flush=True)
+                        r = shell(f"doas -n /usr/sbin/macbox-app {app}")
+                        if "already running or starting" not in r:
+                            raise RuntimeError(f"duplicate launch not blocked: {r[-300:]}")
+                        print(app, "duplicate blocked", flush=True)
+                shell("sync")
+        finally:
+            q.terminate()
+            q.wait(timeout=20)
+
+
+def prepare_image(src, dst, cmdline, apps, test_hfs=None):
+    # Boot a throwaway copy. Only carry over the prepared snapshot files,
+    # never guest logs, host keys, leases, user preferences or boot state.
+    with src.open("rb") as f:
+        f.seek(5*512)
+        sig, start, count, label = struct.unpack(">2s6xII32s", f.read(48))
+    if sig != b"PM" or label.rstrip(b"\0").decode() not in cmdline or start+count > src.stat().st_size//512:
+        raise ValueError("wrong HDA or boot command")
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        tmp = Path(tmp)
+        warm = tmp/"warm.hda"
+        clean = tmp/"clean.hda"
+        for path in (warm, clean):
+            if subprocess.call(["cp", "-c", src, path], stderr=subprocess.DEVNULL):
+                shutil.copyfile(src, path)
+        boot(warm, cmdline, True, apps)
+        for hda in (warm, clean):
+            with hda.open("rb") as f, hda.with_suffix(".ext2").open("wb") as target:
+                f.seek(start*512)
+                for pos in range(0, count, 2048):
+                    target.write(f.read(min(2048, count-pos)*512))
+        subprocess.run(["docker", "run", "--rm", "-e", "APPS="+" ".join(apps), "-v", f"{tmp}:/w", "apple-linux-build",
+                        "bash", "-ec", r"""
+set -eu
+mkdir /tmp/cache
+cd /tmp/cache
+cache=/var/lib/macbox/apps/mac/snap
+debugfs -R "rdump $cache ." /w/warm.ext2
+test -d snap
+if debugfs -R "stat $cache" /w/clean.ext2 2>&1 | grep -q 'Inode:'; then
+    echo 'Expected a fresh image without an existing cache' >&2
+    exit 1
+fi
+for dir in /var/lib/macbox/apps /var/lib/macbox/apps/mac "$cache"; do
+    echo "mkdir $dir"
+    echo "set_inode_field $dir mode 040755"
+done >commands
+for app in $APPS; do
+    files=(snap/$app-desk-8-ram[0-9]*/$app.msnap)
+    test "${#files[@]}" = 1
+    variant=$(basename "$(dirname "${files[0]}")")
+    [[ "$variant" =~ ^[A-Za-z0-9_-]+$ ]]
+    dir=$cache/$variant
+    echo "mkdir $dir" >>commands
+    for name in "$app.msnap" "$app.msnap.layer"; do
+        test -s "snap/$variant/$name"
+        echo "write snap/$variant/$name $dir/$name" >>commands
+    done
+    for entry in "$dir" "$dir/$app.msnap" "$dir/$app.msnap.layer"; do
+        if [ "$entry" = "$dir" ]; then mode=040700; else mode=0100600; fi
+        echo "set_inode_field $entry mode $mode"
+        echo "set_inode_field $entry uid 501"
+        echo "set_inode_field $entry gid 20"
+    done >>commands
+done
+debugfs -w -f commands /w/clean.ext2 >/dev/null
+e2fsck -fn /w/clean.ext2
+"""], check=True)
+        with clean.open("r+b") as f, (tmp/"clean.ext2").open("rb") as root:
+            if os.fstat(root.fileno()).st_size != count*512:
+                raise ValueError("root size changed")
+            f.seek(start*512)
+            shutil.copyfileobj(root, f)
+        boot(clean, cmdline, False, APPS, test_hfs)
+        if "Photoshop" in apps:
+            boot(clean, cmdline, False, ("Photoshop",))
+        os.link(clean, dst)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("source", type=Path)
+    p.add_argument("output", type=Path)
+    p.add_argument("--photoshop", action="store_true")
+    p.add_argument("--test-hfs", type=Path, help="attach a disposable Photoshop app disk on SCSI 5 for verification")
+    args = p.parse_args()
+    if args.output.exists():
+        p.error("output already exists")
+    lines = args.source.with_name("build.log").read_text(errors="replace").splitlines()
+    cmd = next(line[9:] for line in lines if line.startswith("cmdline: "))
+    prepare_image(args.source.resolve(), args.output.absolute(), cmd, APPS + (("Photoshop",) if args.photoshop else ()), args.test_hfs)

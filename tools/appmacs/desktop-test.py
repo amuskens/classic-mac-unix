@@ -275,6 +275,8 @@ try:
     serial().sendall(b"\n"); time.sleep(2)
     uid = sh("id -u mac").strip()
     note("== setup:\n" + sh(
+        # Exercise the optional multiple-launch mode in this isolation test.
+        "touch /etc/macbox/allow-duplicates; "
         # the test's profile: SimpleText's, with the base on sdb
         "sed 's#^disk .*#disk /dev/sdb#' /etc/macbox/apps/SimpleText > /tmp/p && cat /tmp/p > /etc/macbox/apps/SimpleText; "
         "grep '^disk' /etc/macbox/apps/SimpleText /etc/macbox/prefs; ls -l /etc/macbox/apps /run/desk; "

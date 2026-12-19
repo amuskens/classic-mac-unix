@@ -46,6 +46,8 @@
 #   APPSET    full (default), minimal, network or printing, matching APPBASE
 #             With clean disks, APPSET alone selects a matching base.
 #             Use finder for the network profile with Finder integration.
+#   PHOTOSHOP_MB  enable the Photoshop profile with this much guest RAM
+#             (requires APPBASE prepared with tools/appmacs/add-photoshop.py)
 #   OTBASE    optional second, Open Transport-enabled Finder disk alongside
 #             APPBASE. Adds an independent OpenTransport snapshot profile.
 #   MAC_ON_DEMAND 1: boot only the native desktop, start Mac OS on request
@@ -122,6 +124,11 @@ if [ "${MAC_ON_DEMAND:-0}" = 1 ]; then
     }
     cmdline=${cmdline% macbox desktop}" desktop"
 fi
+if [ -n "${PHOTOSHOP_MB:-}" ]; then
+    [[ -n ${APPBASE:-} && $PHOTOSHOP_MB =~ ^[1-9][0-9]?$ && $PHOTOSHOP_MB -ge 8 ]] || {
+        echo "make-hda: PHOTOSHOP_MB needs APPBASE and 8-99 MB" >&2; exit 1;
+    }
+fi
 if [ -n "${OTBASE:-}" ]; then
     [ -n "${APPBASE:-}" ] || { echo "make-hda: OTBASE requires APPBASE or APPSET=finder" >&2; exit 1; }
     [ -f "$OTBASE" ] && [ -s "$OTBASE" ] || { echo "make-hda: invalid OTBASE" >&2; exit 1; }
@@ -163,7 +170,7 @@ fi
 if [ -n "${OTBASE:-}" ]; then
     cp -c "$OTBASE" "$work/otbase.dsk" 2>/dev/null || cp "$OTBASE" "$work/otbase.dsk"
 fi
-docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
+docker run --rm -v "$work:/w" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
     -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
   mkdir /r && cd /r && gzip -dc /w/initrd.gz | cpio -idm --quiet
@@ -172,6 +179,12 @@ docker run --rm -v "$work:/w" -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_D
     install -D -m 0444 /w/appbase.dsk var/lib/macbox/appbase.dsk
     echo "#@set $APPSET" >> etc/macbox/apps/SimpleText
     if [ "$APPSET" = minimal ]; then sed -i "s/^ramsize .*/ramsize 2/" etc/macbox/apps/SimpleText; fi
+  fi
+  if [ -n "$PHOTOSHOP_MB" ]; then
+    sed -e "s/^startupapp .*/startupapp Photoshop/" -e "s/^ramsize .*/ramsize $PHOTOSHOP_MB/" \
+        -e "s/^#@creator .*/#@creator 8BIM/" -e "/^# /d" etc/macbox/apps/SimpleText > etc/macbox/apps/Photoshop
+    install -d -m 0700 var/lib/macbox-settings
+    echo "$PHOTOSHOP_MB 0 0" > var/lib/macbox-settings/501-p-Photoshop
   fi
   if [ "$MAC_ON_DEMAND" = 1 ]; then
     # Avoid launching an installer helper just to check the boot flags.

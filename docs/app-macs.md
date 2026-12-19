@@ -106,12 +106,17 @@ idle (desktop database, preferences), so the layer is small.
   `run/` (deltas and PRAM, deleted when the launch ends), `state/`. Deltas
   stay outside the snapshot folder (PR #4's rule). A folder that is a link
   or belongs to another uid is refused.
-- Each launch is its own sandbox instance (`app<UID>-APP-N`), up to 8
-  launches of the same application at once. A number is claimed with an
+- The launcher takes a per-user, per-profile lock before startup. Reopening
+  a running desktop app selects its window. A duplicate request during
+  startup exits without launching another Mac. Document requests can use
+  a running app's control FIFO. Retry if the first app is still starting.
+  Creating `/etc/macbox/allow-duplicates` as root enables the optional
+  eight-instance mode for isolation tests. Each launch has its own sandbox
+  (`app<UID>-APP-N`). A number is claimed with an
   atomic `mkdir` in root's `/run/macbox`; one launch at a time takes the
   snapshot of a variant (a noclobber lock file); pids are checked against
   `MACBOX_RUN` in the process environment before root signals them.
-- First launch: cold boot with `--snapshot-save --snapshot-when app:2
+- Without a prepared cache, the first launch starts a cold boot with `--snapshot-save --snapshot-when app:2
   --snapshot-exit`, then a clone of the new snapshot. Later launches clone
   it. A snapshot that this macbox cannot restore (new build, other ROM or
   base) is removed and taken again.
@@ -266,3 +271,32 @@ fits the boot blocks. It also moves the adjacent Plug-ins folder into
 the System Folder. The originals on the console volume remain intact.
 The demo uses a 48 MB app Mac for Photoshop. Its document share is
 the same as SimpleText's. See [Linux Finder](desktop.md#linux-finder).
+
+
+## Preparing the 48 MB Quadra test image
+
+Start with a frozen network app disk, an Open Transport disk and a local
+System 7 disk containing an installed copy of Photoshop 3. Use a private
+build directory. The source disks are left unchanged.
+
+```sh
+mkdir -m 700 out/quadra-test
+python3 tools/appmacs/add-photoshop.py images/system753.dsk classic.dsk out/quadra-test/apps.dsk
+MAC_ON_DEMAND=1 APPBASE=out/quadra-test/apps.dsk APPSET=network OTBASE=OpenTransport.dsk \
+  PHOTOSHOP_MB=18 scripts/make-hda.sh out/quadra-test/cold.hda >out/quadra-test/build.log 2>&1
+python3 scripts/precache-quadra.py --photoshop --test-hfs out/quadra-test/apps.dsk \
+  out/quadra-test/cold.hda out/quadra-test/HD30_512.hda
+```
+
+The cache builder uses the matching `out/vmlinux`, QEMU q800 with 48 MB
+and 640×480 indexed video, and the trusted boot arguments in the sibling
+build log. It copies only completed snapshots and layers from the disposable
+boot and checks the filesystem. Independent boots check restore and reject
+duplicate launches. The optional HFS test reads Photoshop's SIZE resource
+from a second SCSI disk. Without Photoshop, omit the copy step and both
+Photoshop options, and point APPBASE at the original network disk.
+
+The bundled mac account uses 8 MB each for SimpleText and the Open Transport
+Finder and an explicit 18 MB for Photoshop. Changing desktop depth or guest
+memory selects a different cache. A console Mac or an arbitrary imported
+application uses a separate launch path.

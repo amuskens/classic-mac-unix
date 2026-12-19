@@ -246,6 +246,17 @@ userdir "$top/$caller/run"; userdir "$top/$caller/state"
     die "/run/macbox is not root's folder; refusing"
 chmod 0755 /run/macbox
 
+# Serialize visible launches through startup, snapshot handoff and exit.
+# Preparation is a separate producer and must remain joinable.
+if [ -z "$prepare" ] && [ ! -e /etc/macbox/allow-duplicates ]; then
+    exec 8>"/run/macbox/app$uid-$app.lock"
+    if ! flock -n 8; then
+        [ -z "$opendoc" ] || die "$app is starting. Retry opening the document when it is ready."
+        echo "macbox-app: $app already running or starting"
+        exit 0
+    fi
+fi
+
 # Launch number: the first free one. /run/macbox/ID.claim (mkdir is atomic)
 # holds it until the launch has cleaned up; a claim whose launcher is gone
 # is stale.
@@ -464,7 +475,7 @@ launch() {
     if [ -n "$producer" ] && [ -f "/run/macbox/$producer.claim/preparing" ]; then
         echo "macbox-app: $id: waiting for $producer to prepare the snapshot"
         waited=0
-        while [ -e "$taking" ] && [ -f "/run/macbox/$producer.claim/preparing" ]; do
+        while [ "$(cat "$taking" 2>/dev/null)" = "$producer" ]; do
             [ "$waited" -lt 255 ] || break
             waited=$((waited + 1))
             owner=$(cat "/run/macbox/$producer.claim/pid" 2>/dev/null)

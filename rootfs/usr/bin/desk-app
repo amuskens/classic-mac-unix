@@ -69,7 +69,7 @@ out=$(doas -n /usr/sbin/macbox-app "$@" 2>&1)
 rc=$?
 if [ $rc = 0 ]; then
     case $out in
-    *"quit (or the Mac was shut down)"*|*": stopped"*|*"the Mac restarted"*) exit 0;;
+    *"already running or starting"*|*"quit (or the Mac was shut down)"*|*": stopped"*|*"the Mac restarted"*) exit 0;;
     esac
 fi
 # The note: desktext reads its file once, when it starts. A pipe instead of
