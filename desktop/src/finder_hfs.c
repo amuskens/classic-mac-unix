@@ -4,6 +4,10 @@
  * Never open the live console disk. All disk structures are big endian. */
 #define _GNU_SOURCE
 #include "finder_mac.h"
+#include "finder.h"
+#include "../../macbox/rtb_charset.h"
+#include <dirent.h>
+#include <sys/file.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -16,6 +20,15 @@
 #endif
 
 static int disk = -1;
+/* Only the short-lived install-icons process uses a private overlay.
+ * Its base disk is supplied read-only on stdin after dropping privileges. */
+static int delta = -1;
+static Byte *bitmap;
+static unsigned sectors, data_offset;
+/* Only used during an exact HFS path lookup. */
+static const Byte *component;
+static unsigned component_len, parent, folder_id;
+
 static dev_t device;
 static uint32_t block, first, blocks;
 static MacFork *files;
@@ -36,7 +49,21 @@ static int read_at(uint64_t at, void *buf, size_t len)
 {
 	if (at + len > INT32_MAX)
 		return bad();
-	return pread(disk, buf, len, (off_t)at) == (ssize_t)len ? 0 : bad();
+	if (delta < 0)
+		return pread(disk, buf, len, (off_t)at) == (ssize_t)len ? 0 : bad();
+	while (len) {
+		unsigned b = at / 512;
+		if (b >= sectors) return bad();
+		int dirty = bitmap[b >> 3] & (128 >> (b & 7));
+		size_t n = 512 - at % 512;
+		if (n > len) n = len;
+		if (pread(dirty ? delta : disk, buf, n, at + (dirty ? data_offset : 0)) != (ssize_t)n)
+			return bad();
+		buf = (Byte *)buf + n;
+		at += n;
+		len -= n;
+	}
+	return 0;
 }
 int mac_read(const MacFork *f, uint32_t pos, void *data, size_t len)
 {
@@ -105,6 +132,11 @@ static int record(const Byte *p, unsigned n, int overflow)
 		memcpy(extra[extras++].ext, r, 12);
 		return 0;
 	}
+	if (component) {
+		if (key < 7 + component_len || be32(p+2) != parent || p[6] != component_len ||
+		    memcmp(p+7, component, component_len)) return 0;
+		if (r[0] == 1 && n - key >= 10) folder_id = be32(r + 6);
+	}
 	if (r[0] != 2)
 		return 0;
 	if (n - key < 102 || count >= 32768)
@@ -147,10 +179,21 @@ static int tree(const Byte *mdb, unsigned id)
 			if (a < 14 || end <= a || end > 510 - 2 * records || record(b + a, end - a, id == 3))
 				return bad();
 		}
+		if (component && (folder_id || count)) break;
 		node = be32(b);
 	}
 	return 0;
 }
+static int volume_header(Byte *mdb)
+{
+	if (read_at(1024, mdb, 512) || be16(mdb) != 0x4244) return bad();
+	block = be32(mdb + 20);
+	first = 512 * be16(mdb + 28);
+	blocks = be16(mdb + 18);
+	if (!blocks || !block || block % 512 || block > (INT32_MAX - first) / blocks) return bad();
+	return tree(mdb + 130, 3);
+}
+
 int mac_index(const char *dev, dev_t mounted)
 {
 	if (disk != -1)
@@ -166,14 +209,7 @@ int mac_index(const char *dev, dev_t mounted)
 		goto fail;
 #endif
 	Byte b[512];
-	if (read_at(1024, b, 512) || be16(b) != 0x4244)
-		goto fail;
-	block = be32(b + 20);
-	first = 512 * be16(b + 28);
-	blocks = be16(b + 18);
-	if (!blocks || !block || block % 512 || block > (INT32_MAX - first) / blocks || tree(b + 130, 3) ||
-	    tree(b + 146, 4))
-		goto fail;
+	if (volume_header(b) || tree(b + 146, 4)) goto fail;
 	device = mounted;
 	return 0;
 fail:
@@ -259,4 +295,103 @@ int mac_export(const struct stat *st, int dir, const char *name)
 		close(d);
 	}
 	return bad();
+}
+
+/* Lock the completed installation. Never index a running Mac's writes.
+ * MBXDELT1 v2 stores a big-endian header and one bit per sector. */
+static int install_disk(const char *key, Byte *mdb)
+{
+	char path[128];
+	snprintf(path, sizeof path, "/var/lib/macbox/box%u-%s/disk/system.delta", (unsigned)getuid(), key);
+	delta = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	struct stat st;
+	Byte h[32];
+	if (delta < 0 || fstat(delta, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+	    flock(delta, LOCK_SH | LOCK_NB) || read(delta, h, sizeof h) != sizeof h ||
+	    memcmp(h, "MBXDELT1", 8) || be32(h+8) != 2 || be32(h+12) != 512 ||
+	    be32(h+20) != 4096 || be32(h+24)) return bad();
+	sectors = be32(h+16);
+	data_offset = be32(h+28);
+	unsigned len = (sectors + 7) / 8;
+	if (!sectors || sectors > INT32_MAX / 512 || data_offset != 4096 + ((len + 4095) & ~4095u) ||
+	    data_offset > INT32_MAX - sectors * 512) return bad();
+	bitmap = malloc(len);
+	if (!bitmap || pread(delta, bitmap, len, 4096) != len) return bad();
+	disk = STDIN_FILENO;
+	return volume_header(mdb);
+}
+
+/* Resolve each catalog key by parent CNID, so two applications with the
+ * same name in different folders never exchange their icons. */
+static const MacFork *installed_app(Byte *mdb, const char *path)
+{
+	Byte name[1024], check[768];
+	size_t n = rtb_utf8_to_mac((const Byte *)path, strlen(path), name);
+	if (!n || n > 255 || rtb_mac_to_utf8(name, n, check) != strlen(path) ||
+	    memcmp(path, check, strlen(path))) return NULL;
+	name[n] = 0;
+	char *rest = (char *)name, *vol = strsep(&rest, ":");
+	if (!rest || strlen(vol) != mdb[36] || memcmp(vol, mdb+37, mdb[36])) return NULL;
+	parent = 2;
+	for (unsigned depth = 0; rest && depth < 13; depth++) {
+		component = (Byte *)strsep(&rest, ":");
+		component_len = strlen((const char *)component);
+		count = folder_id = 0;
+		if (!component_len || component_len > 31 || tree(mdb + 146, 4)) return NULL;
+		if (!rest) return count == 1 && !memcmp(files->info, "APPL", 4) ? files : NULL;
+		if (!folder_id) return NULL;
+		parent = folder_id;
+	}
+	return NULL;
+}
+
+static int publish_side(const char *dir, const char *entry, const MacFork *f, int resource)
+{
+	if (mkdir(dir, 0700) && errno != EEXIST) return -1;
+	int d = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (d < 0) return -1;
+	char tmp[48];
+	snprintf(tmp, sizeof tmp, ".icon-%ld", (long)getpid());
+	int fd = openat(d, tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
+	int rc = -1;
+	if (fd >= 0) {
+		rc = resource ? mac_launcher_resources(f, fd) : (write(fd, f->info, 32) == 32 ? 0 : -1);
+		if (close(fd)) rc = -1;
+		if (!rc) rc = renameat(d, tmp, d, entry);
+		if (rc) unlinkat(d, tmp, 0);
+	}
+	close(d);
+	return rc;
+}
+
+int mac_install_icons(const char *key)
+{
+	if (!getuid() || strlen(key) != 16 || strspn(key, "0123456789abcdef") != 16 ||
+	    !getenv("HOME") || chdir(getenv("HOME")) || chdir("Mac/Applications")) return 1;
+	DIR *dir = opendir(".");
+	if (!dir) return 1;
+	Byte mdb[512];
+	int ready = 0;
+	struct dirent *e;
+	while ((e = readdir(dir))) {
+		const char *leaf = e->d_name, *suffix = strrchr(leaf, '.');
+		if (!suffix || strcmp(suffix, ".macapp") || !find_name_ok(leaf)) continue;
+		int fd = open(leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		if (fd < 0) continue;
+		char buf[1024];
+		struct stat st;
+		ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size < sizeof buf ?
+		            read(fd, buf, sizeof buf) : -1;
+		close(fd);
+		if (n < 19 || n >= sizeof buf || n != st.st_size || memcmp(buf, key, 16) ||
+		    buf[16] != '\n' || buf[n-1] != '\n' || memchr(buf, 0, n)) continue;
+		buf[n-1] = 0;
+		if (!ready && install_disk(key, mdb)) { perror("install disk"); break; }
+		ready = 1;
+		const MacFork *f = installed_app(mdb, buf+17);
+		if (!f || publish_side(".rsrc", leaf, f, 1) || publish_side(".finf", leaf, f, 0))
+			fprintf(stderr, "No launcher icon for %s\n", leaf);
+	}
+	closedir(dir);
+	return 0;
 }

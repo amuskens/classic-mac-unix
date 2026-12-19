@@ -113,7 +113,14 @@ launch "$@" || rc=$?
 if [ "$rc" = 1 ] && [ "${1:-}" = --restore-install ] &&
    grep -q '^macbox: restore:' "/var/log/macbox-$id.log" &&
    ! grep -q 'resuming at pc' "/var/log/macbox-$id.log"; then
-    launch
-else
-    exit "$rc"
+    rc=0
+    launch || rc=$?
 fi
+# Exit 80 is MACBOX_EXIT_SHUTDOWN. The disk lock is now released. Only the fixed,
+# read-only app base is opened as root. The desktop user reads the delta,
+# parses HFS and writes the launcher sidecars.
+if [ "$rc" = 0 ] || [ "$rc" = 80 ]; then
+    export MACBOX_ICON_KEY="$key"
+    su -s /bin/sh "$user" -c 'exec /usr/bin/desk install-icons "$MACBOX_ICON_KEY"' <"$base" || :
+fi
+exit "$rc"

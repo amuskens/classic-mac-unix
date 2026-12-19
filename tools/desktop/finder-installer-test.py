@@ -43,6 +43,8 @@ try:
     d.click(560, 420)  # Easy Install to the private System volume
     assert d.wait_for(lambda: "Navigator" in d.sh("cat /home/mac/Mac/Applications/*.macapp"), 50, 2)
     time.sleep(2)
+    # Finder switches during Easy Install should not withdraw the window.
+    assert "app Netscape 2.0 Installer: 0 surfaces" not in d.desk_log()
     d.screen("installed")
     d.click(565, 340)  # Quit
     time.sleep(1)
@@ -51,6 +53,10 @@ try:
     time.sleep(3)
     d.sh("mv /run/desk/installer-501 /run/desk/removed-cache")
     assert d.wait_log("/run/desk/desk.log", "client Finder.*window .*Applications", 18, 1)
+    sidecars = d.sh("cd /home/mac/Mac/Applications && "
+                    "test -s .rsrc/Netscape*.macapp && cat .rsrc/Netscape*.macapp | tr -d '\\000' | grep -q ICN# && "
+                    "test \"$(head -c4 .finf/Netscape*.macapp)\" = APPL && echo icon-ok")
+    assert "icon-ok" in sidecars, sidecars
     d.screen("applications")
     d.click(152, 190, double=True)  # Newly revealed Navigator launcher
     assert d.wait_log("/run/desk/desk.log", "app Netscape Navigator.*: [1-9].*surfaces", 70, 1)

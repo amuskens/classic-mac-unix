@@ -200,6 +200,7 @@ static void reveal_installed(void)
 		if (v->win && (v->drag >= 0 || v->dialog)) return;
 	View *folder;
 	if (locate_view(APPS, 0, 0, &folder)) return;
+	refresh_pins();
 	scan(folder);
 	for (int k = 0; k < folder->count; k++) {
 		if (strcmp(folder->items[k].name, entry)) continue;
