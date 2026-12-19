@@ -179,7 +179,7 @@ static bool target_front()
 	if (!target[0]) return appmac_in_front();
 	return ReadMacInt8(0x910) == target[0] && !memcmp(Mac2HostAddr(0x911), target + 1, target[0]);
 }
-static int app_ready;  // published by the Mac thread after an application idle
+static int app_ready;  // an application idle, a startup dialog or crash recovery
 
 // Read only bounded, individual values. QuickDraw may dispose a handle or
 // move a window while the input thread is sampling the Mac's RAM.
@@ -288,6 +288,13 @@ static void publish_shape()
 			}
 		}
 		if (!m.count && !last.count) return;
+		// Local apps can enter ModalDialog before their first idle
+		// trap. Give the validated target window input immediately.
+		// Profile snapshot producers still publish only a preview.
+		if (target[0] && m.count) {
+			__atomic_store_n(&app_ready, 1, __ATOMIC_RELEASE);
+			m.h.type = DESK_SHAPE;
+		}
 	}
 	// WindowList belongs to the current process. Background tasks may
 	// run for arbitrarily long periods while Word still owns the screen.

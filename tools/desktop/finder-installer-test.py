@@ -54,6 +54,13 @@ try:
     d.screen("applications")
     d.click(152, 190, double=True)  # Newly revealed Navigator launcher
     assert d.wait_log("/run/desk/desk.log", "app Netscape Navigator.*: [1-9].*surfaces", 70, 1)
-    d.screen("navigator")
+    time.sleep(2)
+    width, _, before = d.screen("navigator")
+    d.click(487, 354)  # Navigator itself asks about setup before entering its idle loop
+    time.sleep(9)
+    _, _, after = d.screen("aftersetup")
+    # Ignore the cursor and the animated Dock. The setup text and logo
+    # must leave the screen when the button accepts input.
+    assert before[230*width*3:300*width*3] != after[230*width*3:300*width*3], "Setup dialog ignored the click"
 finally:
     d.finish()
