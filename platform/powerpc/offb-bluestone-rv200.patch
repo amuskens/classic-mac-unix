@@ -1,0 +1,23 @@
+--- a/drivers/video/fbdev/offb.c
++++ b/drivers/video/fbdev/offb.c
+@@ -331,6 +331,20 @@
+ 		par->cmap_adr = offb_map_reg(dp, 2, 0, 0x1fff);
+ 		if (par->cmap_adr)
+ 			par->cmap_type = cmap_r128;
++	} else if (of_node_name_eq(dp, "ATY,BlueStone_A")) {
++		struct device_node *parent __free(device_node) = of_get_parent(dp);
++		u32 vendor, device;
++
++		/* RV200 exposes the palette on the PCI parent, not in VRAM. */
++		if (parent && !of_property_read_u32(parent, "vendor-id", &vendor) &&
++		    !of_property_read_u32(parent, "device-id", &device) &&
++		    vendor == 0x1002 && device == 0x5157) {
++			par->cmap_adr = offb_map_reg(parent, 2, 0, 0x1000);
++			if (par->cmap_adr) {
++				par->cmap_type = cmap_radeon;
++				pr_info("offb: BlueStone RV200 palette on PCI BAR2\n");
++			}
++		}
+ 	} else if (of_node_name_prefix(dp, "ATY,RageM3pA") ||
+ 		   of_node_name_prefix(dp, "ATY,RageM3p12A")) {
+ 		par->cmap_adr = offb_map_reg(dp, 2, 0, 0x1fff);
