@@ -137,6 +137,70 @@ static void test_partition(const char *dir)
 	}
 }
 
+static void drain_catalogs(void)
+{
+	for (int n = 0; mac_progress(); n++) {
+		assert(n < 5000);
+		usleep(1000);
+	}
+}
+
+static void test_catalogs(void)
+{
+	struct stat st;
+	put("busy", 1);
+	assert(!stat("busy", &st));
+	mac_queue("/dev/null", st.st_dev);
+	assert(mac_pending(st.st_dev));
+	assert(find_transfer("busy", "lost", 1) < 0 && errno == EAGAIN);
+	assert(access("lost", F_OK) && !unlink("busy"));
+	drain_catalogs();
+	assert(!mac_pending(st.st_dev) && !mac_volume(st.st_dev));
+#ifndef __linux__
+	/* The Linux reader deliberately refuses regular images. Build the
+	 * smallest useful catalog here with three out-of-order CNIDs. */
+	Byte image[7 * 512] = {0}, *mdb = image + 1024, *leaf = image + 6 * 512;
+	mdb[0] = 0x42; mdb[1] = 0x44;
+	mdb[19] = 4; mdb[22] = 2; mdb[29] = 4;
+	mdb[132] = 2; mdb[137] = 1;
+	mdb[148] = 4; mdb[151] = 1; mdb[153] = 2;
+	for (int i = 4; i <= 5; i++) {
+		image[i * 512 + 8] = 1;
+		image[i * 512 + 32] = 2;
+	}
+	image[5 * 512 + 27] = 1;
+	leaf[8] = 255; leaf[11] = 3;
+	const Byte ids[] = {71, 16, 50};
+	for (int i = 0; i <= 3; i++) {
+		unsigned off = 14 + i * 112;
+		leaf[510 - 2*i] = off >> 8;
+		leaf[511 - 2*i] = off;
+		if (i == 3) break;
+		leaf[off] = 7;
+		leaf[off + 8] = 2;
+		leaf[off + 8 + 23] = ids[i];
+		leaf[off + 8 + 39] = i + 1;
+	}
+	FILE *fp = fopen("catalog", "wb");
+	assert(fp && fwrite(image, 1, sizeof image, fp) == sizeof image && !fclose(fp));
+	assert(!mac_index("catalog", 101));
+	for (int i = 102; i <= 109; i++) {
+		mac_queue("catalog", i);
+		mac_queue("/dev/null", i);
+	}
+	assert(mac_progress() == 7 && !mac_pending(109));
+	assert(mac_index("catalog", 109) < 0);
+	assert(mac_volume(101) && mac_fork(71)->size == 1);
+	drain_catalogs();
+	for (int i = 101; i <= 108; i++) {
+		assert(mac_volume(i) && !mac_pending(i) && !mac_fork(49));
+		for (unsigned k = 0; k < sizeof ids; k++)
+			assert(mac_fork(ids[k]) && mac_fork(ids[k])->size == k + 1);
+	}
+	assert(!mac_volume(109) && !unlink("catalog"));
+#endif
+}
+
 int main(void)
 {
 	char tmp[] = "/tmp/deskfinder.XXXXXX";
@@ -146,6 +210,7 @@ int main(void)
 	assert(!find_join(src, tmp, "Read Me") && !find_join(dst, tmp, "Copy"));
 	assert(!find_join(bin, tmp, "Trash") && !find_join(entry, bin, "Read Me"));
 	assert(!mkdir(".rsrc", 0700) && !mkdir(".finf", 0700));
+	test_catalogs();
 	test_icon(tmp);
 	test_partition(tmp);
 	put(src, 1);

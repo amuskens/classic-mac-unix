@@ -9,7 +9,7 @@ CC       = m68k-linux-gnu-gcc
 OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = -m68030 -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
-LDFLAGS  = -m68030 -static
+LDFLAGS  = -m68030 -static -pthread
 SRCS     = main.c controls.c snapshots.c netmount.c afp.c boxsettings.c terminal.c patterns.c finder.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
@@ -70,7 +70,7 @@ $(OBJ)/test_route: src/test_route.c src/route.c $(HDRS)
 
 $(OBJ)/test_finder: src/test_finder.c src/finder_files.c src/finder_hfs.c src/finder_resources.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
-	$(HOSTCC) -O2 -Wall -o $@ src/test_finder.c src/finder_files.c src/finder_hfs.c src/finder_resources.c src/gfx.c
+	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_finder.c src/finder_files.c src/finder_hfs.c src/finder_resources.c src/gfx.c
 
 clean:
 	rm -rf $(OBJ) $(OUT)/desk $(CLIENTS:%=$(OUT)/%)

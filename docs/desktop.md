@@ -1176,8 +1176,18 @@ then the dialog should close. This worked in the 800×600 direct-color demo.
 
 The hardware desktop mounts classic HFS partitions through read-only loop
 devices when available. Local administrators can read the raw mounted loop
-device, including unused sectors in that partition. Finder indexes each
-catalog on first access, with separate file IDs and extents per volume.
+device, including unused sectors in that partition. After drawing the desktop, Finder starts one background reader for the
+mounted read-only HFS loops, working through them one at a time. Each
+completed catalog is sorted by file ID for binary lookups. The demo
+snapshot and command-line tools still index synchronously.
+
+Directories can open while the catalog is pending. Finder shows
+`Indexing...`, then applies Finder flags, sizes and types and fills in
+resource icons four items at a time while idle. File opens and copies
+should be retried after indexing finishes. Copies from a classic HFS
+loop with an unreadable catalog fail to avoid dropping resource forks.
+Directory enumeration and individual resource reads still use synchronous
+I/O.
 List sizes include both forks. Get Info shows the data and resource sizes
 separately. Copying an item exports its Finder info and resource fork to
 hidden `.finf` and `.rsrc` sidecars. Keep the sidecars with the data file.

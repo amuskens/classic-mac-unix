@@ -53,9 +53,12 @@ typedef struct {
 	char prompt[512], input[FIND_PATH];
 	int last, drag, x, y, hover, temporary, thumb;
 	unsigned when;
+	dev_t catalog_dev;
+	int waiting, next_icon;
 	struct timespec modified;
 } View;
 static View views[WINDOWS];
+static int catalog_delay;
 static DeskConn conn;
 static char home[FIND_PATH], trash[FIND_PATH], share[FIND_PATH], desktop[FIND_PATH];
 static int colors[8];
@@ -202,8 +205,10 @@ static int add(View *v, const char *name, const char *target)
 	char p[FIND_PATH];
 	if (path_of(v, i, p) || lstat(p, &i->st))
 		return 0;
-	if (mac_volume(i->st.st_dev) || below(p, PROFILES) || below(p, share) || below(p, APPS) ||
-	    below(p, home) || (v->sidecars && S_ISREG(i->st.st_mode))) {
+	/* External HFS views fetch metadata after the names are visible. */
+	if (!v->catalog_dev &&
+	    (mac_volume(i->st.st_dev) || below(p, PROFILES) || below(p, share) || below(p, APPS) ||
+	     below(p, home) || (v->sidecars && S_ISREG(i->st.st_mode)))) {
 		mac_info(p, &i->st, &i->mac);
 		if (i->mac.invisible && !v->hidden) {
 			free(i->mac.icon);
@@ -226,8 +231,48 @@ static void free_items(Item *items, int n)
 	free(items);
 }
 #include "finder_volumes.h"
+static void sort_items(View *v)
+{
+	order = v->mode;
+	categories_first = v->volume && (order == F_ICONS || order == F_SMALL);
+	if (v != views && v->count)
+		qsort(v->items, v->count, sizeof(Item), compare);
+}
+
+/* Apply in-memory Finder flags before sorting, without reading resources.
+ * Keep selection and placement attached to the original items. */
+static void catalog_info(View *v)
+{
+	v->waiting = 0;
+	if (!mac_volume(v->catalog_dev)) {
+		v->catalog_dev = 0;
+		return;
+	}
+	int n = 0;
+	for (int k = 0; k < v->count; k++) {
+		Item *i = v->items + k;
+		if (i->st.st_dev == v->catalog_dev && S_ISREG(i->st.st_mode)) {
+			const MacFork *f = mac_fork(i->st.st_ino);
+			if (f) {
+				if (!v->hidden && (be16(f->info + 8) & 0x4000)) {
+					free(i->mac.icon);
+					continue;
+				}
+				memcpy(i->mac.type, f->info, 4);
+				memcpy(i->mac.creator, f->info + 4, 4);
+				i->mac.size = f->size;
+			}
+		}
+		if (n != k) v->items[n] = *i;
+		n++;
+	}
+	v->count = n;
+}
+
 static void scan(View *v)
 {
+	v->catalog_dev = 0;
+	v->next_icon = v->waiting = 0;
 	v->mounts_dirty = 0;
 	DIR *d = opendir(v->path);
 	if (!d) {
@@ -245,7 +290,10 @@ static void scan(View *v)
 	v->last = v->drag = -1;
 	struct stat st;
 	if (!fstat(dirfd(d), &st)) {
-		mac_index_scsi(v->path, st.st_dev);
+		if (!strncmp(v->path, "/Volumes/SCSI/", 14)) {
+			v->waiting = mac_pending(st.st_dev);
+			if (v->waiting || mac_volume(st.st_dev)) v->catalog_dev = st.st_dev;
+		}
 		v->modified = st.st_mtim;
 	}
 	if (v == views) {
@@ -298,10 +346,9 @@ static void scan(View *v)
 			}
 		}
 	free_items(old, count);
-	order = v->mode;
-	categories_first = v->volume && (order == F_ICONS || order == F_SMALL);
-	if (v != views && v->count)
-		qsort(v->items, v->count, sizeof(Item), compare);
+	if (v->catalog_dev && !v->waiting) catalog_info(v);
+	if (v->catalog_dev || v == views || v->volume) catalog_delay = 10;
+	sort_items(v);
 }
 static void box(Surface *s, int x, int y, int w, int h, int color)
 {
@@ -514,6 +561,7 @@ static void draw_region(View *v, Rect dirty)
 		if (dirty.y0 < heading()-3) {
 			struct statvfs fs;
 			snprintf(text, sizeof text, "%d item%s", v->count, v->count == 1 ? "" : "s");
+			if (v->waiting) strcpy(text, "Indexing...");
 			int baseline = 16 + scaled(10) - 10;
 			int space = scaled(100) + 10;
 			field_text(s, 10, baseline, space - 16, text, C_BLACK);
@@ -657,6 +705,41 @@ static void draw(View *v)
 {
 	draw_region(v, rect_make(0, 0, v->win->s.w, v->win->s.h));
 }
+/* Only process metadata while idle. Never move an item during a drag or
+ * dialog. Bound cold resource reads and damage just the changed cells. */
+static int catalog_idle(void)
+{
+	int delay = mac_progress() ? 100 : 0;
+	for (View *v = views + 1; v < views + WINDOWS; v++) {
+		if (!v->win || !v->catalog_dev) continue;
+		if (v->dialog || v->drag >= 0 || v->thumb) {
+			if (v->waiting || v->next_icon < v->count) delay = 100;
+			continue;
+		}
+		if (v->waiting) {
+			if (mac_pending(v->catalog_dev)) continue;
+			catalog_info(v);
+			sort_items(v);
+			v->last = -1;
+			draw(v);
+			return 10;
+		}
+		if (v->next_icon >= v->count) continue;
+		Rect changed = {0};
+		for (int n = 0; n < 4 && v->next_icon < v->count; n++) {
+			int k = v->next_icon++;
+			Item *i = v->items + k;
+			char path[FIND_PATH];
+			if (i->st.st_dev != v->catalog_dev || i->mac.icon || path_of(v, i, path)) continue;
+			mac_info(path, &i->st, &i->mac);
+			if (i->mac.icon) changed = rect_union(changed, cell(v, k));
+		}
+		if (!rect_empty(changed)) draw_region(v, changed);
+		return 10;
+	}
+	return delay;
+}
+
 static View *lookup(unsigned id)
 {
 	for (View *v = views; v < views + WINDOWS; v++)
@@ -834,6 +917,10 @@ static void open_item(View *v, Item *i)
 		if (i->badge == B_NETWORK) { network_show(F_NETWORK); return; }
 		if (location(p, 0, i->badge == B_COMPUTER))
 			failure(v);
+		return;
+	}
+	if (mac_pending(st.st_dev) || v->waiting) {
+		message(v, "Reading the disk catalog. Try again shortly.");
 		return;
 	}
 	if (!S_ISREG(st.st_mode)) {
@@ -1916,13 +2003,22 @@ int desk_finder_main(void)
 	load_pins();
 	refresh_pins();
 	struct desk_event e;
+	catalog_delay = mac_progress() ? 100 : 0;
+	int idle_ms = 0;
 	for (;;) {
-		int rc = desk_next_event(&conn, &e, network.fd >= 0 ? 100 : 1500);
+		int timeout = catalog_delay ? catalog_delay : network.fd >= 0 ? 100 : 1500;
+		int rc = desk_next_event(&conn, &e, timeout);
 		if (network.fd >= 0) network_poll();
 		if (rc < 0)
 			break;
 		if (!rc) {
+			catalog_delay = catalog_idle();
+			/* Short icon timers must not starve or accelerate the usual
+			 * directory and mount checks during a long catalog scan. */
 			if (network.fd >= 0) continue;
+			idle_ms += timeout;
+			if (idle_ms < 1500) continue;
+			idle_ms = 0;
 			reveal_installed();
 			if (volumes_changed())
 				for (View *v = views; v < views + WINDOWS; v++)
@@ -1942,6 +2038,7 @@ int desk_finder_main(void)
 				}
 			continue;
 		}
+
 		if (sharing.view.win && e.h.win == sharing.view.win->id) {
 			sharing_event(e);
 			continue;

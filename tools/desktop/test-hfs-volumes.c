@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int main(int argc, char **argv)
 {
@@ -15,7 +16,13 @@ int main(int argc, char **argv)
 	assert(!mac_index(argv[1], 101));
 	const MacFork *text = mac_application("ttxt");
 	assert(text && text->size && !mac_application("8BIM"));
-	assert(!mac_index(argv[2], 102));
+	mac_queue(argv[2], 102);
+	for (int n = 0; mac_progress(); n++) {
+		assert(n < 10000);
+		assert(mac_volume(101) && mac_fork(text->id) == text);
+		usleep(1000);
+	}
+	assert(mac_volume(102));
 	const MacFork *photo = mac_application("8BIM");
 	assert(photo && photo->size);
 	for (int i = 0; i < 4; i++) {

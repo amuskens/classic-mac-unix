@@ -9,6 +9,8 @@
 #include <dirent.h>
 #include <sys/file.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,8 +22,8 @@
 #include <sys/ioctl.h>
 #endif
 
-static int disk = -1;
-static uint64_t volume_offset;
+static _Thread_local int disk = -1;
+static _Thread_local uint64_t volume_offset;
 /* Only the short-lived install-icons process uses a private overlay.
  * Its base disk is supplied read-only on stdin after dropping privileges. */
 static int delta = -1;
@@ -31,17 +33,17 @@ static unsigned sectors, data_offset;
 static const Byte *component;
 static unsigned component_len, parent, folder_id;
 
-static dev_t device;
-static uint32_t block, first, blocks;
-static MacFork *files;
-static unsigned count, cap;
+static _Thread_local dev_t device;
+static _Thread_local uint32_t block, first, blocks;
+static _Thread_local MacFork *files;
+static _Thread_local unsigned count, cap;
 typedef struct {
 	uint32_t id;
 	unsigned start;
 	Byte ext[12];
 } Extra;
-static Extra *extra;
-static unsigned extras;
+static _Thread_local Extra *extra;
+static _Thread_local unsigned extras;
 static int bad(void)
 {
 	errno = EIO;
@@ -223,9 +225,8 @@ static int volume_header(Byte *mdb)
 	return tree(mdb + 130, 3);
 }
 
-/* CNIDs are local to a volume. Finder is single threaded and uses the
- * selected index synchronously. Keep the index for each opened SCSI
- * volume, never scan unopened volumes during desktop startup. */
+/* CNIDs are local to a volume. Each reader has its own cursor and cache.
+ * Installation-only globals stay unused in the Finder process. */
 typedef struct {
 	dev_t dev;
 	int fd;
@@ -234,8 +235,8 @@ typedef struct {
 	MacFork *catalog;
 	Extra *overflow;
 } Volume;
-static Volume volumes[8];
-static unsigned nvolumes;
+static _Thread_local Volume volumes[8];
+static _Thread_local unsigned nvolumes;
 
 int mac_volume(dev_t dev)
 {
@@ -274,7 +275,12 @@ static int locate_volume(Byte *b)
 	}
 	return bad();
 }
-int mac_index(const char *dev, dev_t mounted)
+static int by_cnid(const void *a, const void *b)
+{
+	uint32_t x = ((const MacFork *)a)->id, y = ((const MacFork *)b)->id;
+	return (x > y) - (x < y);
+}
+static int build_catalog(const char *dev, dev_t mounted)
 {
 	if (mac_volume(mounted)) return 0;
 	if (nvolumes >= sizeof volumes / sizeof volumes[0]) return bad();
@@ -307,15 +313,106 @@ int mac_index(const char *dev, dev_t mounted)
 		mac_volume(previous);
 		return bad();
 	}
+	if (count > 1) qsort(files, count, sizeof *files, by_cnid);
 	device = mounted;
 	volumes[nvolumes++] = (Volume){device, disk, volume_offset, block, first, blocks,
 	                              count, extras, files, extra};
 	return 0;
 }
+/* Queue on the Finder thread. Only one reader runs at once to avoid
+ * interleaving seeks across targets on the same SCSI bus. The reader
+ * owns the descriptor and allocations until the main thread joins it. */
+typedef struct {
+	char path[64];
+	dev_t dev;
+} Request;
+static Request queue[8];
+static unsigned queued;
+static pthread_t reader;
+static int running;
+static atomic_int finished;
+static Volume result;
+
+int mac_pending(dev_t dev)
+{
+	for (unsigned i = 0; i < queued; i++)
+		if (queue[i].dev == dev) return 1;
+	return 0;
+}
+
+int mac_index(const char *dev, dev_t mounted)
+{
+	/* A synchronous caller cannot consume a slot promised to a worker. */
+	if (mac_volume(mounted)) return 0;
+	if (mac_pending(mounted) || nvolumes + queued >= sizeof volumes / sizeof volumes[0])
+		return bad();
+	return build_catalog(dev, mounted);
+}
+
+void mac_queue(const char *dev, dev_t mounted)
+{
+	if (mac_pending(mounted) || nvolumes + queued >= sizeof volumes / sizeof volumes[0] ||
+	    strlen(dev) >= sizeof queue[0].path) return;
+	for (unsigned i = 0; i < nvolumes; i++)
+		if (volumes[i].dev == mounted) return;
+	Request *q = queue + queued++;
+	strcpy(q->path, dev);
+	q->dev = mounted;
+}
+
+static void *read_catalog(void *arg)
+{
+	const Request *q = arg;
+	if (build_catalog(q->path, q->dev))
+		result.fd = -1;
+	else
+		result = volumes[0];
+	atomic_store_explicit(&finished, 1, memory_order_release);
+	return NULL;
+}
+
+static int start_reader(void)
+{
+	pthread_attr_t attr;
+	if (pthread_attr_init(&attr)) return -1;
+	/* Avoid reserving the default multi-megabyte stack on small Macs. */
+	int rc = pthread_attr_setstacksize(&attr, 64 * 1024);
+	if (!rc) rc = pthread_create(&reader, &attr, read_catalog, queue);
+	pthread_attr_destroy(&attr);
+	return rc;
+}
+
+/* Return the number of outstanding requests without waiting on the worker. */
+int mac_progress(void)
+{
+	if (!queued) return 0;
+	if (!running) {
+		atomic_store_explicit(&finished, 0, memory_order_relaxed);
+		if (!start_reader()) {
+			running = 1;
+			return queued;
+		}
+		/* Keep the desktop responsive under memory pressure. The copy
+		 * path refuses data-only exports from unindexed HFS loops. */
+		fprintf(stderr, "Finder: cannot start HFS reader for %s\n", queue->path);
+	} else {
+		if (!atomic_load_explicit(&finished, memory_order_acquire)) return queued;
+		pthread_join(reader, NULL);
+		running = 0;
+		if (result.fd >= 0)
+			volumes[nvolumes++] = result;
+		else
+			fprintf(stderr, "Finder: cannot index HFS on %s\n", queue->path);
+	}
+	--queued;
+	memmove(queue, queue + 1, queued * sizeof *queue);
+	return queued;
+}
+
 void mac_index_scsi(const char *path, dev_t mounted)
 {
 	#ifdef __linux__
-	if (strncmp(path, "/Volumes/SCSI/", 14) || mac_volume(mounted)) return;
+	if (strncmp(path, "/Volumes/SCSI/", 14) || mac_pending(mounted) || mac_volume(mounted)) return;
 	FILE *f = setmntent("/proc/self/mounts", "r");
 	if (!f) return;
 	struct mntent m;
@@ -335,9 +432,13 @@ void mac_index_scsi(const char *path, dev_t mounted)
 
 const MacFork *mac_fork(ino_t ino)
 {
-	for (unsigned k = 0; k < count; k++)
-		if (files[k].id == ino)
-			return files + k;
+	unsigned lo = 0, hi = count;
+	while (lo < hi) {
+		unsigned mid = lo + (hi - lo) / 2;
+		if (files[mid].id == ino) return files + mid;
+		if (files[mid].id < ino) lo = mid + 1;
+		else hi = mid;
+	}
 	return NULL;
 }
 const MacFork *mac_application(const char *creator)
