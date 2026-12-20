@@ -74,12 +74,12 @@ scrolling. Use QEMU for correctness and the Quadra for timing.
 
 ## Port milestones
 
-- **Now** — keep the Quadra usable and run shared routines on both CPUs.
-  The next build step is a separate Linux PPC desktop and root filesystem
-  with its own object cache. Retro68 builds classic guest programs.
-- **Desktop bring-up** — boot Linux on QEMU mac99 and check Finder,
-  Terminal, input and rendering. Validate Open Firmware boot, video, USB
-  and storage separately on the Quicksilver.
+- **Emulated desktop** — the [PowerPC build](powerpc.md) boots the shared
+  desktop on QEMU mac99 with its own Linux image and object cache. Keep
+  running the shared tests while optimizing for the Quadra. Retro68 builds
+  classic guest programs.
+- **Physical bring-up** — validate Open Firmware boot, video, USB and
+  storage separately on the Quicksilver.
 - **MacBox** — once the Quadra repeatedly boots, launches and restores
   SimpleText, recovers from a MacBox failure and shuts down cleanly, assess
   SheepShaver's native PPC path. Keep CPU state and snapshots specific to

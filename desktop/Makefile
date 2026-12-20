@@ -1,15 +1,17 @@
-# The native desktop (docs/desktop.md): one static m68k binary, "desk", with
+# The native desktop (docs/desktop.md): one static Linux binary, "desk", with
 # the clients as symlinks to it (busybox style: one copy of the program text
 # in memory however many clients run).
 # Built inside the apple-linux-build container (scripts/build-in-container.sh):
 #   make -C desktop OBJ=/work/desk-obj OUT=/src/out/rootfs-extra/usr/bin
 # Host test of the window manager (no Linux needed):
 #   make -C desktop test
-CC       = m68k-linux-gnu-gcc
+DESK_CROSS ?= m68k-linux-gnu-
+CPUFLAGS ?= -m68030
+CC       = $(DESK_CROSS)gcc
 OBJ     ?= obj
 OUT     ?= .
-CFLAGS   = -m68030 -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
-LDFLAGS  = -m68030 -static -pthread
+CFLAGS   = $(CPUFLAGS) -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
+LDFLAGS  = $(CPUFLAGS) -static -pthread
 SRCS     = main.c controls.c snapshots.c netmount.c afp.c boxsettings.c terminal.c patterns.c finder.c finder_types.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
@@ -25,7 +27,7 @@ portable:
 $(OUT)/desk: $(OBJS)
 	@mkdir -p $(OUT)
 	$(CC) $(LDFLAGS) -o $(OBJ)/desk.debug $(OBJS)
-	m68k-linux-gnu-strip -o $@ $(OBJ)/desk.debug
+	$(DESK_CROSS)strip -o $@ $(OBJ)/desk.debug
 	for c in $(CLIENTS); do ln -sf desk $(OUT)/$$c; done
 
 $(OBJ)/terminal.o $(OBJ)/finder.o $(OBJ)/deskc.o: ../tools/terminal/vt.h

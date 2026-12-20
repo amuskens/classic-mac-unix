@@ -1,0 +1,30 @@
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o mode=0620,gid=5 devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+hostname copland-ppc
+if grep -qw copland_live /proc/cmdline; then
+    echo "Copland PowerPC Live CD ($(uname -m)) - RAM only"
+    if grep -qw copland_text /proc/cmdline; then
+        echo "Diagnostic console. Type poweroff to shut down."
+        printf 'tty1::respawn:/bin/sh\n::ctrlaltdel:/sbin/reboot\n' > /etc/inittab
+        exec /sbin/init
+    fi
+else
+    echo "Copland PowerPC development system ($(uname -m))"
+fi
+# desk enumerates input once. USB probing can finish after /init.
+for attempt in $(seq 1 50); do
+    for event in /sys/class/input/event*/device; do
+        case "$(readlink -f "$event")" in
+            */usb*/*) grep -qs '[1-9a-f]' "$event/capabilities/rel" && break 2 ;;
+        esac
+    done
+    sleep 0.1
+done
+exec /sbin/init
