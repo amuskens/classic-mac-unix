@@ -39,6 +39,62 @@ interval. Neither run showed additional major faults for MacBox. There
 is no original-build comparison for this edit. Both modes use the Linux
 display driver and these results do not test direct hardware access.
 
+## MacBox Spaces on the 610
+
+The earlier fullscreen measurements above used the desktop at
+`1a1e50a`. With dedicated [MacBox Spaces](desktop.md#macbox-spaces),
+the same 18 MB Photoshop guest stayed alive through expansion, F9,
+switching to Space 1, returning to Photoshop and restoring integration.
+On that build the main thread changed from nice −2 to −10, then +15 offscreen,
+−10 on return and −2 in integrated mode. The CPU counters continued
+to advance in the background. The active guest still opened the File
+menu and the Linux SSH connection remained usable. Starting a fresh
+SSH connection with the Mac in front took 135 seconds from connection
+to public-key authentication in one test. Reuse an existing connection
+when timing guest work. The foreground priority is a scheduling weight,
+so no particular share or login latency is guaranteed. The current
+[Space policy](control-panels.md#cpu-priority) uses −2 in front to give
+the guest's input and timer threads more opportunity to run. The login
+time above describes the earlier policy.
+
+After returning to integrated mode, eight of eight File menu cycles
+completed. Median layout times were 205.5 ms to open and 143.5 ms to
+close, with only the four palettes open. This is one run. The earlier
+231 ms and 140 ms medians are close enough that further sampling would
+be needed to attribute a change to this build. Menu layout timestamps
+cannot time a direct comparison between these two presentation modes.
+
+### Space cursor comparison on the Quadra 610
+
+The test ran one Photoshop MacBox with a blank RGB document, using the
+same guest binary and snapshot for both desktop builds. Each row gives
+16 local RFB crosshair readbacks. Integrated mode ran first, followed by
+the Space shortcut in the same guest. All 64 crosshairs appeared within
+the two-second timeout.
+
+| Desktop | Mode | Median (ms) | Range (ms) |
+|---|---|---:|---:|
+| `200af4e` | Integrated | 131 | 73–237 |
+| `200af4e` | Space | 111.5 | 88–248 |
+| Updated desktop | Integrated | 118.5 | 78–153 |
+| Updated desktop | Space | 121.5 | 85–188 |
+
+The two updated medians are close. The largest observed delays fell in
+both modes, while the fullscreen median rose by 10 ms. One run per mode
+cannot establish a repeatable gain. The changes to scheduling, sparse
+display updates and menu repaint timing were tested together. These
+measurements do not cover a busy second MacBox, filter speed, physical
+mouse latency or a guest with exclusive access to hardware.
+In a dedicated Space, layout messages update the saved window bounds
+and display polling handles the visible changes separately.
+
+For integrated MacBoxes, palette updates and reactivation now repaint
+the app regions and menu instead of the full backing buffer. The host
+test's two-window palette change submitted 100,860 pixels on an
+800×600 indexed screen, down from 480,000. This measures repaint work,
+not elapsed time. Hidden MacBoxes keep their new palette and geometry
+without repainting the active desktop.
+
 ## What changed
 
 * Opening a menu or moving a palette repaints the changed window bounds.
@@ -95,7 +151,10 @@ pointer between (180,130) and (240,160). Each of the 16 measurements
 includes a local 15×15 pixel readback, repeated until the exact crosshair
 appears or two seconds elapse. A line starting with M gives elapsed
 milliseconds. An exclamation mark indicates a timeout. Control-Command-F
-toggles desktop-managed fullscreen. Both modes use shared RAM. Neither
+toggles desktop-managed fullscreen. To automate this from an integrated
+window, build the same helper with both `-DCANVAS` and `-DSPACE`. It
+presses Control–Command–F, waits three seconds before the first sample
+and toggles back when finished. Both modes use shared RAM. Neither
 measurement includes physical ADB input or SSH transport.
 
 Run `./invert` **only on a disposable flat black or white RGB document**.

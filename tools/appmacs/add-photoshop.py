@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from standard_fonts import prepare as prepare_fonts
 
 
 def add(source, base, output):
@@ -56,6 +57,7 @@ def add(source, base, output):
                 raise ValueError('missing Photoshop application')
         finally:
             run('humount')
+        prepare_fonts(image, Path(os.environ.get('FONT_SOURCE') or source))
         image.chmod(0o444)
         os.link(image, output)
 

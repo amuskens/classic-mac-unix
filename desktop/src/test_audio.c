@@ -17,15 +17,26 @@
 #define MAX_CLIENTS 2
 typedef struct Client {
 	pid_t pid;
+	int verified_mac;
 	struct desk_pcm pcm[3];
 	unsigned queued, next;
 } Client;
 static Client *clients[MAX_CLIENTS];
-static Win front;
+static Win front = {.id = 1, .flags = DESK_WF_RAW}, other = {.id = 2, .flags = DESK_WF_RAW};
+Win *wm_wins[MAX_WINDOWS] = {&front, &other};
+int wm_nwins = 2;
+static int fullscreen, overview;
 static Surface screen;
 static int damages;
 static Rect last_damage;
 Win *wm_front(void) { return &front; }
+int wm_fullscreen(const Win *w) { return w == &front && fullscreen; }
+int wm_audio_visible(Win *w)
+{
+	return !overview && !w->phase && !w->minimized && !w->shaded &&
+	       w->space == front.space && (!w->exclusive || wm_fullscreen(w));
+}
+Win *wm_active_mac(void) { return wm_audio_visible(&front) ? &front : NULL; }
 void wm_damage(Win *w, Rect r)
 {
 	assert(w == &front);
@@ -119,12 +130,105 @@ static void check_silence(int fd, uint8_t *block, int kind)
 	for (int i = 1; i < PACKET; i++) assert(block[i] == 128);
 }
 
+static void check_exclusive(int fd, Client *a, Client *b)
+{
+	struct desk_pcm song = {.frames = DESK_FRAMES}, beep = {.frames = 1, .samples = {225}};
+	uint8_t block[PACKET];
+	for (int i = 0; i < DESK_FRAMES; i++) song.samples[i] = i;
+	/* A standalone console without a dedicated Space retains the mixer. */
+	fullscreen = 1;
+	sound_packet(a, &beep);
+	sound_packet(b, &beep);
+	sound.next = 0;
+	sound_tick(now_ms());
+	assert(recv(fd, block, PACKET, MSG_DONTWAIT) == PACKET && block[1] == 255);
+	sound_packet(a, &beep);
+	sound_packet(b, &beep);
+	front.exclusive = 1;
+	sound_packet(a, &song);
+	sound_packet(b, &beep);
+	assert(a->queued == 1 && !b->queued);
+	sound.next = 0;
+	sound_tick(now_ms());
+	assert(recv(fd, block, PACKET, MSG_DONTWAIT) == PACKET);
+	assert(block[0] == 'P' && !memcmp(block + 1, song.samples, DESK_FRAMES));
+	for (int i = 0; i < 2; i++) {
+		sound.volume = i ? 33 : 65;
+		sound_packet(a, &song);
+		sound.next = 0;
+		sound_tick(now_ms());
+		assert(recv(fd, block, PACKET, MSG_DONTWAIT) == PACKET);
+		for (int k = 0; k < DESK_FRAMES; k++)
+			assert(block[k+1] == scaled(song.samples[k], sound.volume));
+	}
+	sound.volume = 100;
+	sound.mute = 1;
+	sound_packet(a, &beep);
+	sound.next = 0;
+	sound_tick(now_ms());
+	check_silence(fd, block, 'P');
+	sound.mute = 0;
+	sound_packet(a, &beep);
+	sound.next = 0;
+	sound_tick(now_ms());
+	assert(recv(fd, block, PACKET, MSG_DONTWAIT) == PACKET && block[1] == 225);
+	for (int i = 2; i < PACKET; i++) assert(block[i] == 128);
+
+	/* Capture still requires consent and focus. A Space loses both its
+	 * queued playback and pending microphone data on entering Overview. */
+	sound.input = INPUT_MIC;
+	sound.permission = -1;
+	check_input(a, 128);
+	assert(!sound.owner);
+	sound.permission = 1;
+	check_input(b, 128);
+	check_input(a, 128);
+	assert(sound.owner == a->pid);
+	sound.count = 1;
+	sound_packet(a, &song);
+	overview = 1;
+	fullscreen = 0;
+	sound.next = now_ms() + 10;
+	sound_tick(now_ms());
+	assert(!a->queued && !sound.count && !sound.owner && sound.permission == 1);
+	check_input(a, 128);
+	sound_packet(a, &song);
+	sound_packet(b, &beep);
+	assert(!a->queued && !b->queued && !sound.owner);
+	overview = 0;
+	fullscreen = 1;
+	sound_packet(a, &song);
+	sound_packet(a, &song);
+	assert(a->queued == 2);
+	fullscreen = front.exclusive = 0;
+	sound.input = INPUT_OFF;
+	sound.permission = 0;
+	sound_packet(b, &beep);
+	assert(!a->queued && b->queued == 1);
+	other.space = 1;
+	sound.next = 0;
+	sound_tick(now_ms());
+	assert(!b->queued && recv(fd, block, PACKET, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+	other.space = 0;
+	other.minimized = 1;
+	sound_packet(b, &beep);
+	assert(!b->queued);
+	other.minimized = 0;
+	sound_packet(b, &beep);
+	sound.next = 0;
+	sound_tick(now_ms());
+	assert(recv(fd, block, PACKET, MSG_DONTWAIT) == PACKET && block[1] == 225);
+	puts("PASS: dedicated Mac playback, volume, capture, hidden guests and queue handoff");
+}
+
 int main(void)
 {
 	int fd[2];
-	Client a = {.pid = 1}, b = {.pid = 2};
+	Client a = {.pid = 1, .verified_mac = 1}, b = {.pid = 2, .verified_mac = 1};
 	clients[0] = &a;
 	clients[1] = &b;
+	front.cl = &a;
+	other.cl = &b;
 	(void)sound_init;
 	(void)sound_open;
 	assert(!sound_timeout(now_ms(), 50));
@@ -142,7 +246,7 @@ int main(void)
 	assert(block[0] == 'P' && block[1] == 170 && !block[2] && block[3] == 255);
 	for (int i = 4; i < PACKET; i++) assert(block[i] == 128);
 
-	front.cl = &a;
+	check_exclusive(fd[1], &a, &b);
 	sound_event(&(struct desk_event){.kind = DESK_EV_MOUSE_DOWN, .x = 140, .y = 127});
 	assert(sound.input == INPUT_OFF);
 	sound_event(&(struct desk_event){.kind = DESK_EV_MOUSE_UP, .x = 140, .y = 127});
@@ -178,10 +282,14 @@ int main(void)
 	assert(!sound.owner && !sound.permission && sound.input == INPUT_OFF);
 	close(fd[1]);
 
+	front.cl = &a;
+	other.cl = &b;
 	assert(pipe(fd) == 0);
 	quadra_pcm = fd[1];
+	front.exclusive = fullscreen = 1;
 	sound.next = 0;
 	sound_packet(&a, &left);
+	sound_packet(&b, &right);
 	sound_tick(now_ms());
 	assert(read(fd[0], block, PACKET) == DESK_FRAMES);
 	assert(block[0] == 198 && block[1] == 0 && block[2] == 255);
@@ -198,6 +306,7 @@ int main(void)
 	close(fd[0]);
 	close(fd[1]);
 	quadra_pcm = -1;
+	front.exclusive = fullscreen = 0;
 	check_panel();
 	puts("PASS: audio mixing, clipping, consent and foreground capture");
 	return 0;

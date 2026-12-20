@@ -66,6 +66,7 @@ typedef struct Client {
 	int nwins;
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
 	int verified_mac, manage_nice, launch_nice, applied_nice, policy;
+	int was_front, was_exclusive;
 	uint32_t dropped;	/* events the client did not read in time */
 	struct desk_pcm pcm[3];
 	unsigned queued, next;
@@ -83,7 +84,9 @@ static Input inputs[MAX_INPUTS];
 static int ninputs;
 static struct pollfd mouse_fds[MAX_INPUTS];
 static int nmice;
-enum { DESKTOP_NICE = -3, POINTER_NICE = -8, POINTER_BURST_MS = 100 };
+enum {
+	DESKTOP_NICE = -3, POINTER_NICE = -8, POINTER_BURST_MS = 100
+};
 static int can_boost, boosted;
 static uint32_t boost_until;
 static struct { uint32_t samples, over17, over50, peak; } pointer_lag;
@@ -669,18 +672,23 @@ void plat_event(Win *w, struct desk_event *ev)
 	send_msg(w->cl, ev, sizeof *ev, -1);
 }
 
-/* Only the verified, root-launched MacBox executable gets focus-dependent
- * scheduling. Neither a client-provided PID nor a window title identifies
- * the task. Leave custom nice levels and snapshot preparation alone. */
-static void mac_priority_init(Client *c, int flags)
+/* Only a root-launched MacBox can request automatic fullscreen at
+ * creation or get focus-dependent scheduling. Use the socket peer,
+ * never a client-provided PID, name or window title. */
+static int mac_peer(const Client *c)
 {
-	if (c->uid || c->pid <= 1 || !(flags & DESK_WF_RAW) ||
-	    (flags & (DESK_WF_PREPARE | DESK_WF_PRELOAD))) return;
+	if (c->uid || c->pid <= 1) return 0;
 	char path[48];
 	struct stat expected, actual;
 	snprintf(path, sizeof path, "/proc/%d/exe", (int)c->pid);
-	if (stat("/usr/bin/macbox", &expected) || stat(path, &actual) ||
-	    actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino) return;
+	return !stat("/usr/bin/macbox", &expected) && !stat(path, &actual) &&
+	       actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino;
+}
+
+static void mac_priority_init(Client *c, int flags)
+{
+	if (!(flags & DESK_WF_RAW) || (flags & (DESK_WF_PREPARE | DESK_WF_PRELOAD)) ||
+	    !mac_peer(c)) return;
 	c->verified_mac = 1;
 	c->launch_nice = getpriority(PRIO_PROCESS, c->pid);
 	c->applied_nice = c->launch_nice;
@@ -789,9 +797,10 @@ static void mac_priority(Win *w, int value)
 	/* Linux applies PRIO_PROCESS to the main emulation thread. Do not
 	 * demote the input, audio and clock threads when a Mac loses focus. */
 	if (poll(&peer, 1, 0) == 0) {
-		if (!setpriority(PRIO_PROCESS, c->pid, value))
+		if (!setpriority(PRIO_PROCESS, c->pid, value)) {
 			c->applied_nice = value;
-		else if (errno != ESRCH)
+			VLOG("MacBox pid %d nice %d buttons %u", c->pid, value, w->ev_buttons);
+		} else if (errno != ESRCH)
 			LOG("MacBox pid %d cannot set nice %d: %s", c->pid, value, strerror(errno));
 	}
 	close(fd);
@@ -805,29 +814,36 @@ void box_priority_changed(void)
 
 static void update_mac_priority(void)
 {
-	static int prior, defaults;
+	static int defaults;
 	Win *front = wm_active_mac();
-	int id = front ? front->id : 0;
-	if (id == prior && !priority_dirty) return;
 	if (priority_dirty) defaults = box_priority(sess_uid, NULL);
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		Client *c = w->cl;
 		if (!c || !c->manage_nice || !(w->flags & DESK_WF_RAW)) continue;
+		/* A Space can be added without changing focus, or removed
+		 * while hidden. Cache the effective mode separately per Mac. */
+		int active = w == front;
+		int exclusive = w->exclusive;
+		if (!priority_dirty && c->was_front == active && c->was_exclusive == exclusive) continue;
+		c->was_front = active;
+		c->was_exclusive = exclusive;
 		/* Keep startup at launch nice until the first activation. Read
 		 * settings only then and on Save, never while switching apps. */
-		if (!c->policy && w != front) continue;
+		if (!c->policy && !active && !exclusive) continue;
 		if (!c->policy || priority_dirty) {
 			char instance[33];
 			int policy = mac_instance(c->pid, instance) ? box_priority(sess_uid, instance) : BOX_AUTO;
 			c->policy = policy ? policy : defaults;
 		}
-		w->favor_foreground = c->policy == BOX_FOREGROUND;
-		mac_priority(w, w == front ? (w->favor_foreground ? -2 : 2)
-		                           : (w->favor_foreground ? 15 : 10));
+		/* The guest's ADB and timer threads run independently of the
+		 * emulation thread. Keep the normal foreground gap to those
+		 * helpers even when Photoshop owns the entire screen. */
+		w->favor_foreground = exclusive || c->policy == BOX_FOREGROUND;
+		int value = w->favor_foreground ? (active ? -2 : 15) : (active ? 2 : 10);
+		mac_priority(w, value);
 	}
 	priority_dirty = 0;
-	prior = id;
 }
 
 static void log_mouse_queue(void)
@@ -972,6 +988,13 @@ static void new_window(Client *c, struct desk_new_window *m)
 		send_error(c, EPERM, "a Mac has one window");
 		return;
 	}
+	int dedicated = m->flags & DESK_WF_SPACE;
+	if (dedicated && (c->nwins ||
+	    (m->flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32 | DESK_WF_RESTORE)) !=
+	        (DESK_WF_SPACE | DESK_WF_RAW | DESK_WF_POLL) || !mac_peer(c))) {
+		send_error(c, EPERM, "only a full-system Mac may start in its own Space");
+		return;
+	}
 	int desktop = m->flags == (DESK_WF_FINDER | DESK_WF_DESKTOP | DESK_WF_NOCLOSE) &&
 	              w == screen.w && h == screen.h - MENUBAR_H;
 	if (desktop) {
@@ -984,7 +1007,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	int app = (m->flags & (DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW)) ==
 	          (DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW);
 	if (w < 16 || h < 16 || w > screen.w || h > screen.h ||
-	    (app ? (w > 1280 || h > 1024 || h < MENUBAR_H) : (!desktop && w * h > MAX_WIN_PIXELS))) {
+	    ((app || dedicated) ? (w > 1280 || h > 1024 || h < MENUBAR_H) : (!desktop && w * h > MAX_WIN_PIXELS))) {
 		send_error(c, EINVAL, "bad window size");
 		return;
 	}
@@ -1030,7 +1053,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	 * says so): the clipboard's Mac rules apply to its client */
 	if (app)
 		flags |= DESK_WF_APP | (m->flags & (DESK_WF_PREPARE | DESK_WF_RESTORE | DESK_WF_PRELOAD));
-	flags |= format;
+	flags |= format | dedicated;
 	if (hide_boot_mac && !app && (flags & DESK_WF_RAW) && (flags & DESK_WF_NOCLOSE))
 		flags |= WM_BOOT_MAC;
 	if (flags & DESK_WF_RAW)
@@ -1063,8 +1086,15 @@ static void new_window(Client *c, struct desk_new_window *m)
 	r.h_ = h;
 	r.stride = stride;
 	r.size = size;
-	send_msg(c, &r, sizeof r, fd);
+	int sent = send_msg(c, &r, sizeof r, fd);
 	close(fd);
+	/* desk_wait drops events before DESK_WINDOW. Send the initial guest
+	 * pointer and activation only after the mapping reply is queued. */
+	if (dedicated && !sent) {
+		clip_quiet = 1;
+		wm_launch_space(win);
+		clip_quiet = 0;
+	}
 	if (flags & DESK_WF_RAW)
 		LOG("client %s (pid %d): Mac window %d \"%s\" %dx%d at %d,%d%s", c->name, (int)c->pid, win->id,
 		    win->title, w, h, win->content.x0, win->content.y0, (flags & DESK_WF_NOCLOSE) ? "" : ", close box");
@@ -1330,7 +1360,7 @@ static void client_message(int slot)
 			if (shared) plat_command(CMD_MACOS);
 			else if (!strncmp(m.box.key, "p-", 2) && route_app_ok(m.box.key + 2) &&
 			         access("/etc/macbox/allow-duplicates", F_OK)) {
-				/* Both the Applications menu and Finder use desk-app. */
+				/* A desk-app request can reuse a running profile. */
 				for (int i = 0; i < wm_nwins; i++) {
 					Win *w = wm_wins[i];
 					const char *title = w->title;
@@ -1780,6 +1810,7 @@ void plat_command(int cmd)
 	case CMD_DISPLAY: display_open(); break;
 	case CMD_AUDIO: sound_open(); break;
 	case CMD_SNAPSHOTS: spawn("desk snapshots"); break;
+	case CMD_STARTUP_DISK: spawn("desk startup-disk"); break;
 	case CMD_BOX: box_open(sess_uid, NULL, session_admin()); break;
 	case CMD_REMOTE: remote_open(); break;
 	case CMD_TCPIP: {
@@ -1825,10 +1856,7 @@ void plat_command(int cmd)
 	}
 }
 
-/* The Applications menu (docs/app-macs.md, docs/desktop.md): the app Mac
- * profiles in /etc/macbox/apps, by the names macbox-app accepts (letters,
- * digits, - and _, at most 15 characters, not starting with -). desk-app and
- * macbox-app check the name again. */
+/* Installed app Mac profiles eligible for background preloading. */
 #define APPS_DIR "/etc/macbox/apps"
 
 static int name_cmp(const void *a, const void *b) { return strcmp(a, b); }
@@ -1846,7 +1874,7 @@ void plat_panel_open(const char *name)
 	wm_note("Control Panels", "Start Mac OS to open this panel.", 260, 62, -1, -1);
 }
 
-int plat_apps(char names[][DESK_TITLE_LEN], int max)
+static int preload_profiles(char names[][DESK_TITLE_LEN], int max)
 {
 	DIR *d = opendir(APPS_DIR);
 	int n = 0;
@@ -1866,24 +1894,6 @@ int plat_apps(char names[][DESK_TITLE_LEN], int max)
 		closedir(d);
 	qsort(names, n, DESK_TITLE_LEN, name_cmp);
 	return n;
-}
-
-/* Start NAME in a Mac of its own, in a window of this desktop: desk-app runs
- * as the session's user (spawn) and asks macbox-app through doas, as from a
- * shell (doas rule "permit nopass :staff ... macbox-app"). The desktop gives
- * nobody root for this; macbox-app checks the caller and the profile. */
-void plat_app(const char *name)
-{
-	if (!route_app_ok(name))
-		return;
-	if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
-		wm_note(name, "The application cannot start: macbox or the Mac ROM "
-			"(/etc/macbox/ROM) is missing.", 280, 60, -1, -1);
-		return;
-	}
-	char cmd[64];
-	snprintf(cmd, sizeof cmd, "desk-app %s", name);	/* (name: [A-Za-z0-9_-] only) */
-	spawn(cmd);
 }
 
 /* Queue each installed profile at most once per desktop session. User
@@ -2047,6 +2057,10 @@ int desk_server_main(int argc, char **argv)
 	if (!boot || fb_bpp < 8 || display.gray) set_palette(NULL);
 	input_init();
 	wm_effects = !getenv("DESK_NO_EFFECTS");
+	/* The 68k image suppresses regular effects for throughput. Three
+	 * perimeter-only updates still give the Space control visual feedback. */
+	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&
+	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
@@ -2059,7 +2073,7 @@ int desk_server_main(int argc, char **argv)
 		char line[512];
 		while (mounts && fgets(line, sizeof line, mounts))
 			if (!strncmp(line, "/dev/", 5) && strstr(line, " / ") && strstr(line, " rw,")) {
-				preload.count = plat_apps(preload.apps, 32);
+				preload.count = preload_profiles(preload.apps, 32);
 				preload.idle = now_ms() + 30000;
 				break;
 			}

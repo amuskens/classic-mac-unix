@@ -28,6 +28,10 @@ static void context_open(void)
 	if (f & FC_ITEM) {
 		context_add("Open", F_OPEN, f & FC_SINGLE);
 		context_add("Get Info", F_INFO, f & FC_SINGLE);
+		if ((f & (FC_BOOT | FC_SINGLE)) == (FC_BOOT | FC_SINGLE)) {
+			context_add("Boot in MacBox...", F_BOOT, 1);
+			context_add("Boot in Space...", F_BOOT_SPACE, 1);
+		}
 		if (f & FC_APP) context_add("Add to Dock", F_PIN, 1);
 		context_add("-", 0, 0);
 		context_add("Cut", F_CUT, f & FC_EDIT);

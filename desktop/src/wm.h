@@ -33,6 +33,8 @@ typedef struct Win {
 	int stride, bw, bh;
 	size_t buf_size;
 	int space, shaded, zoomed, minimized;
+	int exclusive, home_space; /* dedicated MacBox Space, and where to return */
+	int pan_y;                 /* hidden top rows of a windowed full-size Mac */
 	Rect normal;
 	int phase;                    /* WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN or WM_PRELOADING */
 	int nrects;
@@ -66,8 +68,8 @@ typedef struct Win {
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
        CMD_REMOTE, CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_AUDIO,
-       CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
-       CMD_APP = 200 /* + item: the Applications menu (plat_app) */ };
+       CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_STARTUP_DISK,
+       CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
 extern int wm_nwins;
@@ -84,6 +86,7 @@ void dock_emblem(uint8_t *pixels);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
 extern int wm_effects;
+extern int wm_space_outline; /* lightweight expansion on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
 int wm_fullscreen(const Win *w);
 void wm_init(Surface *screen);
@@ -91,6 +94,7 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds);
 void wm_startup(Surface *screen, uint32_t now, int painted);
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind);
+void wm_launch_space(Win *w); /* after replying to a verified DESK_WF_SPACE request */
 void wm_shape(Win *w, const struct desk_shape *shape);
 void wm_destroy(Win *w);
 void wm_select(Win *w);
@@ -101,6 +105,7 @@ void wm_move(Win *w, int x, int y);	/* content origin */
 Win *wm_find(int id);
 Win *wm_front(void);
 Win *wm_active_mac(void);
+int wm_audio_visible(Win *w);
 void wm_redraw_all(void);
 
 void wm_scroll(int lines, uint32_t now);
@@ -137,13 +142,9 @@ int plat_force_quit(const Win *w);
 void plat_command(int cmd);
 int plat_copy_text(const char *text, size_t n);
 const uint8_t *plat_paste_text(size_t *n);
-/* The Applications menu: fill NAMES with at most MAX application names
- * (app Mac profiles), return how many; start one */
 void wm_panel_item(const struct desk_apple_item *item);
 void wm_open_panel(const char *name);
 void plat_panel_open(const char *name);
-int plat_apps(char names[][DESK_TITLE_LEN], int max);
-void plat_app(const char *name);
 void plat_present(Rect r);
 int plat_startup_palette(const uint8_t (*rgb)[3]);
 uint32_t plat_now_us(void);

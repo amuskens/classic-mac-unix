@@ -269,6 +269,93 @@ static void drain_catalogs(void)
 	}
 }
 
+/* A raw volume and a two-part optical image. Require a byte-exact
+ * stream including both forks, and no bytes at all on refusal. */
+static void check_boot(const Byte *image, size_t size, const Byte *expected)
+{
+	FILE *fp = fopen("boot.dsk", "wb");
+	assert(fp && fwrite(image, 1, size, fp) == size && !fclose(fp));
+	FILE *out = tmpfile();
+	assert(out && mac_boot_source("boot.dsk", MAC_BOOT_DEVICE, out) && !ftell(out));
+	assert((mac_boot_source("boot.dsk", MAC_BOOT_SIZE, out) == 0) == (expected != NULL));
+	if (expected) {
+		rewind(out);
+		unsigned bytes;
+		assert(fscanf(out, "%u", &bytes) == 1 && bytes == 6144);
+		rewind(out);
+	} else assert(!ftell(out));
+	assert((mac_boot_source("boot.dsk", MAC_BOOT_SOURCE, out) == 0) == (expected != NULL));
+	assert(ftell(out) == (expected ? 6144 : 0));
+	if (expected) {
+		Byte b[6144];
+		rewind(out);
+		assert(fread(b, 1, sizeof b, out) == sizeof b && !memcmp(b, expected, sizeof b));
+	}
+	assert(!fclose(out));
+}
+
+static void test_boot(void)
+{
+	Byte image[6144] = {0}, *mdb = image + 1024, *leaf = image + 6 * 512;
+	memcpy(image, "LK", 2);
+	memcpy(image + 10, "\006System", 7);
+	memcpy(image + 26, "\006Finder", 7);
+	memcpy(mdb, "BD", 2);
+	mdb[19] = 5; mdb[22] = 2; mdb[29] = 4; mdb[95] = 19;
+	mdb[132] = 2; mdb[137] = 1;
+	mdb[148] = 4; mdb[151] = 1; mdb[153] = 2;
+	for (int k = 4; k <= 5; k++) {
+		image[k * 512 + 8] = 1;
+		image[k * 512 + 32] = 2;
+	}
+	image[5 * 512 + 27] = 1;
+	leaf[8] = 255; leaf[11] = 3;
+	leaf[511] = 14; leaf[509] = 100; leaf[507] = 232; leaf[504] = 1; leaf[505] = 108;
+	/* A folder called X, identified solely by the blessing. */
+	Byte *p = leaf + 14;
+	p[0] = 7; p[5] = 2; p[6] = 1; p[7] = 'X'; p[8] = 1; p[17] = 19;
+	for (int i = 0; i < 2; i++) {
+		p = leaf + 100 + 132 * i;
+		p[0] = 12; p[5] = 19; p[6] = 6;
+		memcpy(p + 7, i ? "System" : "Finder", 6);
+		Byte *r = p + 14;
+		r[0] = 2;
+		memcpy(r + 4, i ? "zsysMACS" : "FNDRMACS", 8);
+		r[23] = 60 + i; r[39] = 74; r[87] = 3 + i; r[89] = 1;
+		Byte *fork = image + (7 + i) * 512, *map = fork + 24;
+		fork[3] = 16; fork[7] = 24; fork[11] = 8; fork[15] = 50; fork[19] = 4;
+		map[25] = 28; map[37] = 10;
+		memcpy(map + 30, i ? "boot" : "CODE", 4);
+	}
+	check_boot(image, sizeof image, image);
+	Byte *bad[] = {image, image + 27, mdb, mdb + 95, leaf + 31, leaf + 105,
+	               leaf + 250, leaf + 152, image + 7 * 512 + 49, image + 8 * 512 + 49};
+	for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+		*bad[i] ^= 0x80;
+		check_boot(image, sizeof image, NULL);
+		*bad[i] ^= 0x80;
+	}
+	check_boot(image, sizeof image - 1024, NULL);
+	Byte apm[9 * 2048] = {0};
+	memcpy(apm, "ER", 2);
+	apm[2] = 8;
+	for (int i = 1; i <= 2; i++) {
+		Byte *part = apm + i * 2048;
+		memcpy(part, "PM", 2);
+		part[7] = 2; part[11] = 3 * i; part[15] = 3;
+		memcpy(part + 48, "Apple_HFS", 9);
+	}
+	memcpy(apm + 6144 * 2, image, sizeof image);
+	check_boot(apm, sizeof apm, image);
+	check_boot(apm, sizeof apm - 512, NULL);
+	memcpy(apm + 6144, image, sizeof image);
+	check_boot(apm, sizeof apm, NULL);
+	assert(!symlink("boot.dsk", "linked.dsk"));
+	assert(mac_boot_source("linked.dsk", MAC_BOOT_SOURCE, stdout));
+	assert(mac_boot_source(".", MAC_BOOT_DEVICE, stdout));
+	assert(!unlink("linked.dsk") && !unlink("boot.dsk"));
+}
+
 static void test_catalogs(void)
 {
 	struct stat st;
@@ -334,6 +421,7 @@ int main(void)
 	assert(!find_join(src, tmp, "Read Me") && !find_join(dst, tmp, "Copy"));
 	assert(!find_join(bin, tmp, "Trash") && !find_join(entry, bin, "Read Me"));
 	assert(!mkdir(".rsrc", 0700) && !mkdir(".finf", 0700));
+	test_boot();
 	test_catalogs();
 	test_icon(tmp);
 	test_partition(tmp);
@@ -368,7 +456,7 @@ int main(void)
 	assert(!unlink("mount/files") && !mkdir("mount/files", 0700));
 	assert(!find_restore(entry, bin) && get(src) == 7);
 	assert(!chdir("/") && !find_empty(tmp) && !rmdir(tmp));
-	puts("test_finder: associations, aliases, icons, SIZE, malformed resources, forks, staging, collisions, copy, Trash, restore and symlink "
+	puts("test_finder: HFS boot sources, associations, aliases, icons, SIZE, malformed resources, forks, staging, collisions, copy, Trash, restore and symlink "
 	     "safety passed");
 	return 0;
 }

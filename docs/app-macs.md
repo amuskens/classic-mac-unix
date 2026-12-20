@@ -1,6 +1,8 @@
 # App Macs: one application per Mac
 
 See [Clean System 7.5.3 disks](system753.md) for the Apple installer, disk profiles and QEMU checks.
+To start an entire system, see [Boot a whole Mac in a window or Space](boot-macbox.md).
+For hardware comparisons, see [MacBench 4.0 measurements](macbench4.md).
 
 An app Mac is a macbox that boots straight into one application instead of
 the Finder, runs it on a shared, frozen System disk through its own
@@ -134,14 +136,12 @@ idle (desktop database, preferences), so the layer is small.
   the application's document windows and dialogs, with its menus in the
   global bar ([desktop.md](desktop.md), section 5). A document's close box
   closes that document. Use File > Quit or Command-Q to end the launch.
-- The desktop's Applications menu lists the profiles in `/etc/macbox/apps`
-  and starts the chosen one with `desk-app APP`, as the session's user.
-  desk-app runs `doas -n /usr/sbin/macbox-app APP --fg` (the doas rule
-  for macbox-app; the desktop gives nobody root) and waits. If the launch
-  fails or ends other than by quitting or a restart, it shows
-  macbox-app's last lines in a note window. The name is checked three
-  times: by the desktop (it lists only names macbox-app accepts, of
-  regular root-owned files, no links), by desk-app and by macbox-app.
+- Finder's **Applications** folder includes the profiles from
+  `/etc/macbox/apps`. Double-click the profile or run `desk-app APP` in
+  Terminal as the desktop user. The launcher checks the name, runs
+  `doas -n /usr/sbin/macbox-app APP --fg` and waits. The privileged helper
+  checks the name and profile again. If the launch fails or ends
+  unexpectedly, the launcher shows the last log lines in a note window.
 
 ### Cooperative background suspension
 
@@ -236,20 +236,24 @@ From a built tree with QEMU, hfsutils, Retro68, the Quadra ROM and
 tools/appmacs/run-across-test.sh --interactive
 ```
 
-Wait for the Finder, open **Unix** and double-click **Read Me.txt**.
+Bring the Mac OS console forward. On a freshly built System disk, open
+**Apple Extras** in the classic Finder once so it registers SimpleText,
+then close the folder. Open **Unix** and double-click **Read Me.txt**.
 SimpleText starts in a separate Mac. Close the document with Command-W,
 bring the Finder forward and open it again. The same SimpleText Mac
-receives the document. Choose **Applications → SimpleText** for another
-instance. Drag a document by its title bar. File > New in the desktop
-bar opens another document. Use the rightmost menu to switch windows,
+receives the document. Drag the document by its title bar. Choose
+**File → New** in the desktop bar to open another document in the same
+Mac. Use the rightmost menu to switch windows,
 or Command-Tab if the host passes it through. Close QEMU to finish.
 This test session uses temporary overlays and a RAM filesystem. Copy out
 anything you want to keep before quitting.
 
 Run `tools/appmacs/run-across-test.sh` without arguments for the automated
 test. It checks the Finder launch, text copied from the opened file,
-reuse of a running Mac, refusal of a symbolic link, switching, clipboard
-handoff and whether the app base disk stayed unchanged. Results and
+reuse of a running Mac and refusal of a symbolic link. The switching test
+enables duplicate launches only in the disposable guest so it can check
+two SimpleText windows, clipboard handoff and the console Mac. The test
+also checks that the app base disk stayed unchanged. Results and
 screenshots go in `out/across-test/`.
 
 ### Routing a document
@@ -306,6 +310,35 @@ fits the boot blocks. It also moves the adjacent Plug-ins folder into
 the System Folder. The originals on the console volume remain intact.
 The demo uses a 48 MB app Mac for Photoshop. Its document share is
 the same as SimpleText's. See [Linux Finder](desktop.md#linux-finder).
+
+## Standard MacBox fonts
+
+The [System 7.5.3 builder](system753.md) installs nine font suitcases from
+your local Easy Install disk in the MacBox guests. They are Chicago,
+Courier, Geneva, Helvetica, Monaco, New York, Palatino, Symbol and Times.
+The physical Mac's startup disk stays minimal. Keep the System software,
+font files, derived disks and snapshots local.
+
+To check a frozen base before preparing snapshots, run
+`python3 tools/appmacs/standard_fonts.py out/system753/finder.dsk`.
+The audit checks each family and the TrueType resources referenced by its
+FOND, including regular, bold, italic and bold italic for Times. You can
+pass several HFS images. The audit works on disposable copies.
+
+When building from older disks, `compat753.sh` and `add-photoshop.py` fill
+missing families from their local donor. For HDA builds with `APPBASE`,
+`scripts/make-hda.sh` checks the private copies of the app, Open Transport
+and shared MacBox volumes. Its default font donor is `images/system753.dsk`.
+To choose a different donor, set `FONT_SOURCE` to an Easy Install disk
+before running the builders, for example
+`export FONT_SOURCE=out/install753/extras.dsk`. Existing suitcases are
+preserved. An invalid family stops the build. Use `FONT_SOURCE=none` for
+an intentional custom set when packaging an HDA.
+
+System 7 discovers the fonts at startup. After changing fonts, build a
+fresh image and prepare new snapshots and layers from it. Keep old bases
+with their original snapshots and private overlays. To check a restored
+session, open SimpleText's **Font** menu and select **Times**.
 
 
 ## Preparing the 48 MB Quadra test image

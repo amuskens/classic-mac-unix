@@ -1,0 +1,37 @@
+#!/bin/sh
+# Run as the desktop user. Only bytes or an S48volumes loop number cross doas.
+set -eu
+set -o pipefail
+umask 077
+fail() { echo "desk-boot: $*" >&2; exit 1; }
+display=window
+if [ "${1:-}" = --space ]; then display=space; shift; fi
+[ "$#" = 1 ] && [ -n "$1" ] || fail "Usage: desk-boot [--space] IMAGE_OR_SYSTEM_FOLDER"
+[ "$(id -u)" != 0 ] || fail "Run as the desktop user."
+path=${1%/}
+case "$path" in /*) ;; *) path="$PWD/$path";; esac
+[ ! -L "$path" ] && { [ -d "$path" ] || [ -f "$path" ]; } || fail "Select an image, HFS volume or System Folder."
+title=${path##*/}
+echo "Booting a temporary Mac. Startup disk changes will be discarded." >&2
+helper=/usr/sbin/macbox-boot
+source=$(stat -c '%d:%i' "$path")
+if [ -d "$path" ]; then
+    case "$path" in
+        /Volumes/SCSI/*)
+            # Volume and blessed folder are two ways to open the same disk.
+            source=volume-${source%:*}
+            if loop=$(desk boot-device "$path"); then
+                exec doas -n "$helper" "$display" "$title" loop "$loop" </dev/null
+            fi;;
+        *)
+            base=/var/lib/macbox/appbase.dsk
+            [ -r "$base" ] || fail "Folder boot needs a local System 7 app base for its boot blocks."
+            temp=$(mktemp -d "$HOME/.boot.XXXXXX")
+            trap 'rm -f "$temp/startup.dsk"; rmdir "$temp"' EXIT
+            macbox-folder "$path" "$base" "$temp/startup.dsk"
+            path=$temp/startup.dsk;;
+    esac
+fi
+key=$(printf '%s' "$source" | sha256sum | cut -c1-16)
+bytes=$(desk boot-size "$path")
+desk boot-source "$path" | doas -n "$helper" "$display" "$title" image "$bytes" "$key"

@@ -56,24 +56,7 @@ int plat_force_quit(const Win *w)
 }
 static int have_text;
 const uint8_t *plat_paste_text(size_t *n) { *n = have_text; return (const uint8_t *)"1"; }
-/* Normally two app Mac profiles. Use a longer list for small screens. */
-static char started_app[DESK_TITLE_LEN];
-static int napps_started, profiles = 2;
 void plat_panel_open(const char *name) {}
-int plat_apps(char names[][DESK_TITLE_LEN], int max)
-{
-	static const char *const apps[] = { "SimpleText", "TeachText" };
-	int n = 0;
-	for (; n < profiles && n < max; n++)
-		if (profiles == 2) snprintf(names[n], DESK_TITLE_LEN, "%s", apps[n]);
-		else snprintf(names[n], DESK_TITLE_LEN, "Profile%02d", n+1);
-	return n;
-}
-void plat_app(const char *name)
-{
-	snprintf(started_app, sizeof started_app, "%s", name);
-	napps_started++;
-}
 int plat_startup_palette(const uint8_t (*rgb)[3]) { return 0; }
 /* Model a framebuffer that sees only the rectangles actually presented. */
 static uint8_t visible[600][800];
@@ -206,6 +189,13 @@ static int all_pages(Win *w, uint32_t *map)
 	return w->buf_size >> DESK_DIRTY_SHIFT;
 }
 
+static int first_pages(Win *w, uint32_t *map)
+{
+	memset(map, 0, DESK_DIRTY_WORDS * sizeof *map);
+	map[0] = (1u << report_page) - 1;
+	return report_page;
+}
+
 static int racing_page_map(Win *w, uint32_t *map)
 {
 	memset(map, 0, 64*sizeof *map);
@@ -245,30 +235,74 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
 	wm_key(33,0,0,0,++t);
 	CHECK(wm_fullscreen(w) && !memcmp(scr.pix,w->buf,total), "fullscreen replaces overlays");
+	unsigned direct = w->direct_rows;
+	rows = w->poll_rows;
 	w->buf[0] = C_BLUE;
 	w->buf[4095] = C_BLUE;
 	report_page = 0;
+	submitted = 0;
 	wm_tick(++t);
-	CHECK(w->direct_rows == 6 && !memcmp(scr.pix,w->buf,total), "page zero includes corner and partial last row");
-	unsigned direct = w->direct_rows;
+	CHECK(w->direct_rows == direct && w->poll_rows == rows + 2 && submitted <= 6 * 96 &&
+	      !memcmp(scr.pix,w->buf,total), "sparse page zero updates only corner and partial last row");
 	w->buf[total-1] = C_BLUE;
 	report_page = spare-1;
 	w->next_poll = 0;
+	submitted = 0;
 	wm_tick(++t);
-	CHECK(w->direct_rows > direct && !memcmp(scr.pix,w->buf,total), "final partial page in bounds");
-	/* A custom 8-bit palette permits write-only presentation, provided
-	 * that each source index is translated before reaching the display. */
-	direct = w->direct_rows;
+	CHECK(w->direct_rows == direct && submitted <= 16 && !memcmp(scr.pix,w->buf,total),
+	      "final partial page in bounds");
+	/* A clean write to a tracked page must not report a full-width change. */
+	w->next_poll = 0;
+	submitted = 0;
+	wm_tick(++t);
+	CHECK(!w->poll_changed && !submitted, "identical sparse writes produce no screen damage");
+	/* A custom palette still translates each changed source index. */
 	wm_set_palette(w, C_RED, 1, desk_palette[C_GRAY5]);
 	CHECK(!w->lut_identity, "custom guest palette active");
 	w->buf[0] = w->buf[4095] = C_RED;
 	report_page = 0;
 	w->next_poll = 0;
 	wm_tick(++t);
-	CHECK(w->direct_rows == direct + 6 && scr.pix[0] == C_GRAY5 && scr.pix[4095] == C_GRAY5,
-	      "direct page copy translates guest colors");
+	CHECK(w->direct_rows == direct && scr.pix[0] == C_GRAY5 && scr.pix[4095] == C_GRAY5,
+	      "sparse page comparison translates guest colors");
 	wm_set_palette(w, C_RED, 1, desk_palette[C_RED]);
 	CHECK(w->lut_identity && !memcmp(scr.pix, w->buf, total), "restoring the default palette redraws pixels");
+	/* Two pixels of one row straddle a four-page input checkpoint. */
+	w->dirty_pages = first_pages;
+	report_page = 6;
+	w->buf[16383] = w->buf[16384] = C_BLUE;
+	w->next_poll = 0;
+	submitted = 0;
+	wm_tick(++t);
+	CHECK(w->direct_rows == direct && submitted <= 32 && !memcmp(scr.pix, w->buf, total),
+	      "sparse updates cover both halves of a split row");
+	printf("Fullscreen sparse update: %u pixels submitted across six pages\n", submitted);
+	/* A menu can open after the last input-triggered display poll. The
+	 * changed shape should shorten the wait but not consume the guest turn. */
+	struct desk_shape restore = { .count = 2, .rects = {
+		{0, 30, 180, 110}, {300, 450, 800, 600}
+	} };
+	struct desk_shape menu = { .count = 3, .rects = {{34, 20, 194, 170}} };
+	memcpy(menu.rects + 1, restore.rects, sizeof *restore.rects * 2);
+	report_page = 31;
+	uint32_t last = w->last_input;
+	w->next_poll = t + 300;
+	w->poll_earliest = t + 17;
+	w->buf[50*800+50] = C_GRAY5;
+	submitted = 0;
+	wm_shape(w, &menu);
+	CHECK(w->next_poll == t + 17 && w->last_input == last && !submitted,
+	      "fullscreen shape advances the poll without repainting twice");
+	wm_tick(t += 16);
+	CHECK(!submitted, "shape change preserves the guest turn");
+	wm_tick(++t);
+	CHECK(w->direct_rows == direct + 159 && !memcmp(scr.pix, w->buf, total),
+	      "menu-sized changes keep write-only transfers");
+	w->next_poll = t + 300;
+	wm_shape(w, &menu);
+	CHECK(w->next_poll == t + 300, "duplicate fullscreen layout leaves the poll unchanged");
+	wm_shape(w, &restore);
+	CHECK(w->next_poll == w->poll_earliest, "closing the menu also advances the poll");
 	/* A physical report arrives during a large scan. Collection has
 	 * already cleared the dirty bits, even for the as-yet unread end. */
 	w->dirty_pages = all_pages;
@@ -358,9 +392,6 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	struct desk_shape overlay = { .count = 2, .rects = {
 		{38, 40, 100, 110}, {20, 32, 500, 300}
 	} };
-	struct desk_shape restore = { .count = 2, .rects = {
-		{0, 30, 180, 110}, {300, 450, 800, 600}
-	} };
 	wm_shape(w, &overlay);
 	direct = w->direct_rows;
 	w->next_poll = 0;
@@ -444,27 +475,38 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	*clock = t;
 }
 
-static void test_paged_menu(const char *dir, int ax, Win *other, uint32_t *clock)
+static void test_paged_menu(const char *dir, uint32_t *clock)
 {
 	uint32_t t = *clock;
-	int w = scr.w, h = scr.h, started = napps_started;
-	profiles = 32;
+	int w = scr.w, h = scr.h;
 	scr.w = 640;
 	scr.h = 480;
 	wm_init(&scr);
-	int x = ax + 3, center = ax - 8 + (gfx_text_width("Profile01", 1) + 32) / 2;
+	/* Fill the real window switcher, in launch order. */
+	Win *windows[32];
+	uint8_t pixels[120*40] = {0};
+	int width = 0;
+	for (int i = 0; i < 32; i++) {
+		char title[16];
+		snprintf(title, sizeof title, "Window %02d", i+1);
+		int tw = gfx_text_width(title,1) + 32;
+		if (tw > width) width = tw;
+		windows[i] = wm_create(120,40,120,110,title,0,pixels,120,NULL,WK_CLIENT);
+	}
+	wm_select(windows[0]);
+	int x = scr.w - 16, center = scr.w - 2 - width + width/2;
 	move_to(x, 8, &t);
 	wm_button(0, 1, ++t);
 	/* 28 complete rows, with room for a border and shadow. */
 	int up = MENUBAR_H + 8, down = up + 27*16;
 	CHECK(visible[up][center] == C_GRAY3 && visible[down][center] == C_BLACK,
 	      "long menu has a disabled up arrow and a live down arrow");
-	shot(dir, "03c-paged-applications");
+	shot(dir, "03c-paged-switcher");
 	move_to(x, down, &t);
 	wm_button(0, 0, ++t);
-	CHECK(napps_started == started && visible[up][center] == C_BLACK && visible[down][center] == C_GRAY3,
-	      "releasing a page arrow advances without launching");
-	check_consistent("last Applications page");
+	CHECK(wm_front() == windows[0] && visible[up][center] == C_BLACK && visible[down][center] == C_GRAY3,
+	      "releasing a page arrow advances without switching");
+	check_consistent("last switcher page");
 	move_to(x, up, &t);
 	wm_button(0, 1, ++t);
 	wm_button(0, 0, ++t);
@@ -479,8 +521,7 @@ static void test_paged_menu(const char *dir, int ax, Win *other, uint32_t *clock
 		wm_tick(t += 42);
 	}
 	wm_effects = 0;
-	CHECK(napps_started == started+1 && !strcmp(started_app, "Profile32"),
-	      "Page Down and click select the last profile");
+	CHECK(wm_front() == windows[31], "Page Down and click select the last window");
 
 	/* Three pages. A timed turn followed by release must not skip the
 	 * middle page. The next click should select its first entry. */
@@ -496,7 +537,7 @@ static void test_paged_menu(const char *dir, int ax, Win *other, uint32_t *clock
 	move_to(x, up + 16, &t);
 	wm_button(0, 1, ++t);
 	wm_button(0, 0, ++t);
-	CHECK(napps_started == started+2 && !strcmp(started_app, "Profile12"),
+	CHECK(wm_front() == windows[11],
 	      "held arrow advances exactly one page before release");
 	for (int escape = 0; escape < 2; escape++) {
 		move_to(x, 8, &t);
@@ -506,11 +547,11 @@ static void test_paged_menu(const char *dir, int ax, Win *other, uint32_t *clock
 		wm_key(109, 1, 0, 0, ++t);
 		if (escape) wm_key(1, 1, 0, 0, ++t);
 		else {
-			move_to(scr.w - 6, 90, &t);
+			move_to(8, 90, &t);
 			wm_button(0, 1, ++t);
 			wm_button(0, 0, ++t);
 		}
-		CHECK(napps_started == started+2 && visible[4][ax-5] == C_WHITE,
+		CHECK(wm_front() == windows[11] && visible[2][scr.w-7] == C_WHITE,
 		      "dismissal closes the paged menu without a command");
 		check_consistent("paged menu dismissed");
 	}
@@ -519,10 +560,11 @@ static void test_paged_menu(const char *dir, int ax, Win *other, uint32_t *clock
 	move_to(x, 8, &t);
 	wm_button(0, 1, ++t);
 	wm_button(0, 0, ++t);
-	wm_select(other);
+	wm_select(windows[0]);
 	CHECK(visible[up][center] == background, "changing focus dismisses the previous application's menu");
 	wm_select(original);
-	profiles = 2;
+	for (int i = 31; i >= 0; i--) wm_destroy(windows[i]);
+	nev = 0;
 	scr.w = w;
 	scr.h = h;
 	wm_init(&scr);
@@ -674,6 +716,180 @@ static void test_force_quit(const char *dir, uint32_t *clock)
 	*clock = t;
 }
 
+static void press_at(int x, int y, uint32_t *t)
+{
+	move_to(x, y, t);
+	wm_button(0, 1, ++*t);
+	wm_button(0, 0, ++*t);
+}
+
+/* Start on an empty second desktop. Drive the public input paths, including
+ * the same close/return action while another desktop has keyboard focus. */
+static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t *timer)
+{
+	uint32_t t = *timer;
+	int mods = DESK_MOD_CTRL | DESK_MOD_META;
+	int raw = DESK_WF_RAW | DESK_WF_POLL;
+	int dedicated = raw | DESK_WF_SPACE;
+	CHECK(!wm_create(640,480,-1,-1,"App",dedicated|DESK_WF_APP,guest,800,NULL,WK_CLIENT) &&
+	      !wm_create(640,480,-1,-1,"Boot",dedicated|DESK_WF_NOCLOSE,guest,800,NULL,WK_CLIENT),
+	      "automatic launch cannot capture the app or boot console modes");
+	nev = 0;
+	Win *system = wm_create(800,600,-1,-1,"System",dedicated,guest,800,NULL,WK_CLIENT);
+	CHECK(system && system->exclusive && system->home_space == 1 && system->space == 4 &&
+	      wm_front() == desk && !nev, "reserve the Mac Space before the window reply");
+	wm_launch_space(system);
+	CHECK(wm_front() == system && wm_fullscreen(system) && !system->content.x0 && !system->content.y0 &&
+	      count_ev(system,DESK_EV_ACTIVATE,-1,-1) == 1 && count_ev(system,DESK_EV_MOUSE_MOVE,-1,-1) == 1,
+	      "a full-system Mac starts at desktop size after its buffer arrives");
+	wm_key(67,1,0,0,++t);
+	CHECK(!wm_fullscreen(system) && !wm_active_mac(), "Overview releases the new full-system Mac");
+	wm_key(1,1,0,0,++t);
+	CHECK(wm_fullscreen(system), "Escape returns to the new full-system Mac");
+	wm_key(33,1,0,mods,++t);
+	CHECK(!system->exclusive && system->space == 1 && !system->content.x0 &&
+	      system->content.y0 == MENUBAR_H+TITLE_H && system->stride == 800 && system->bh == 600,
+	      "return to Finder preserves screen memory and exposes the guest title bar");
+	check_consistent("windowed desktop-sized Mac");
+	int bottom = 599*800+49;
+	guest[bottom] = C_BLUE;
+	press_at(787,29,&t);
+	CHECK(system->pan_y == 40 && scr.pix[bottom] == C_BLUE, "title arrow reveals the last guest row");
+	check_consistent("panned desktop-sized Mac");
+	system->dirty_pages = page_map;
+	system->buf_size = ((800*600+4095)/4096)*4096;
+	report_page = bottom >> DESK_DIRTY_SHIFT;
+	system->next_poll = 0;
+	wm_tick(++t);
+	guest[bottom] = C_RED;
+	system->next_poll = 0;
+	wm_tick(++t);
+	CHECK(scr.pix[bottom] == C_RED, "last dirty page still updates the bottom edge");
+	move_to(49,530,&t);
+	CHECK(last_move_event.y == 530, "pointer stays over the panned guest pixel");
+	wm_key(104,1,0,DESK_MOD_CTRL,++t);
+	CHECK(!system->pan_y && last_move_event.y == 490 && !count_ev(system,DESK_EV_KEY,104,-1),
+	      "Control-Page Up restores the Mac menu and adjusts the stationary pointer");
+	wm_scroll(1,++t);
+	CHECK(system->pan_y == 40 && last_move_event.y == 530, "wheel reveals the lower edge");
+	wm_key(33,1,0,mods,++t);
+	CHECK(wm_fullscreen(system) && !system->pan_y, "expansion resets the window offset");
+	check_consistent("expanded after panning");
+	wm_destroy(system);
+	system = wm_create(640,480,-1,-1,"System",dedicated,guest,800,NULL,WK_CLIENT);
+	wm_launch_space(system);
+	wm_key(33,1,0,mods,++t);
+	CHECK(system->content.x0 == 80 && system->content.y0 == 80,
+	      "a smaller full-system Mac returns to a centered frame");
+	wm_destroy(system);
+	Win *mac = wm_create(320,210,140,130,"Mac OS",raw,guest,800,NULL,WK_CLIENT);
+	Rect saved = mac->content;
+	int x = saved.x0+28, y = saved.y0-11;
+	nev = 0;
+	move_to(x,y,&t);
+	wm_button(0,1,++t);
+	move_to(x+52,y,&t);
+	wm_button(0,0,++t);
+	CHECK(!mac->exclusive, "dragging out cancels the expand button");
+	wm_effects = 1;
+	press_at(x,y,&t);
+	wm_tick(++t);
+	wm_tick(t += 53);
+	CHECK(!mac->exclusive && !count_ev(mac,DESK_EV_MOUSE_DOWN,-1,-1), "outline expands without guest input");
+	shot(dir,"15-expand-outline");
+	wm_tick(t += 250);
+	wm_effects = 0;
+	CHECK(wm_fullscreen(mac) && mac->exclusive && mac->space == 4 && mac->home_space == 1,
+	      "expand creates a fifth Space for the console");
+	wm_button(0,1,++t);
+	wm_key(67,1,0,0,++t);
+	CHECK(!wm_active_mac() && !mac->button_down && !wm_fullscreen(mac) && mac->exclusive,
+	      "F9 releases a held drag but keeps its Space");
+	wm_button(0,0,++t);
+	CHECK(count_ev(mac,DESK_EV_MOUSE_UP,-1,-1) == 1, "balanced release on F9");
+	shot(dir,"16-mac-space");
+	wm_key(1,1,0,0,++t);
+	CHECK(wm_fullscreen(mac), "Escape returns to the same Space");
+	wm_key(3,1,0,DESK_MOD_CTRL,++t);
+	nev = 0;
+	wm_key(3,2,0,DESK_MOD_CTRL,++t);
+	CHECK(wm_front() == desk && mac->exclusive && !count_ev(desk,DESK_EV_KEY,3,2) &&
+	      !memcmp(&saved,&mac->content,sizeof saved), "hidden Mac stays dedicated and shortcuts do not leak");
+	submitted = 0;
+	wm_set_palette(mac,C_RED,1,desk_palette[C_BLUE]);
+	wm_damage(mac,rect_make(0,0,90,90));
+	CHECK(!submitted, "hidden Mac palette and damage produce no desktop work");
+	wm_key(6,1,0,DESK_MOD_CTRL,++t);
+	CHECK(wm_fullscreen(mac) && scr.pix[(mac->content.y0+20)*800+mac->content.x0+20] == C_BLUE,
+	      "Space 5 restores the current palette");
+	wm_key(44,1,0,DESK_MOD_CTRL|DESK_MOD_ALT,++t);
+	CHECK(!wm_fullscreen(mac) && !wm_active_mac(), "magnifier takes over exclusive Space");
+	wm_key(1,1,0,0,++t);
+	CHECK(wm_fullscreen(mac), "magnifier restores dedicated Mac");
+	wm_key(67,1,0,0,++t);
+	/* First miniature on page 2 at 800x600. */
+	press_at(215,15,&t);
+	wm_key(1,1,0,0,++t);
+	CHECK(!mac->exclusive && mac->space == 1 && wm_front() == mac &&
+	      !memcmp(&saved,&mac->content,sizeof saved), "x returns Mac to original desktop without quitting");
+	wm_space_outline = 1;
+	wm_key(33,1,0,mods,++t);
+	wm_tick(++t);
+	CHECK(!wm_fullscreen(mac), "low-overhead profile shows the outline before switching");
+	wm_tick(t += 65);
+	CHECK(wm_fullscreen(mac), "low-overhead expansion skips late frames");
+	wm_space_outline = 0;
+	wm_key(3,1,0,DESK_MOD_CTRL,++t);
+	Win *app = wm_create(800,600,0,0,"Paint",raw|DESK_WF_APP,guest,800,NULL,WK_CLIENT);
+	struct desk_shape shape = {.count=1,.rects={{30,40,120,165}}};
+	wm_shape(app,&shape);
+	int switcher = scr.w - 37 - gfx_text_width("Paint",1);
+	nev = 0;
+	press_at(switcher-112,9,&t);
+	CHECK(scr.pix[9*800+switcher-112] == C_RED && count_ev(app,DESK_EV_MOUSE_DOWN,-1,-1) == 1,
+	      "the old profile menu region belongs to the guest");
+	move_to(switcher+11,9,&t);
+	wm_button(0,1,++t);
+	CHECK(scr.pix[2*800+switcher+1] == C_BLACK, "the native switcher still opens");
+	wm_button(0,0,++t);
+	press_at(switcher-8,9,&t);
+	CHECK(count_ev(app,DESK_EV_MOUSE_DOWN,-1,-1) == 1,
+	      "the switcher and adjacent expand control send no guest clicks");
+	CHECK(wm_fullscreen(app) && app->space == 5 && mac->space == 4, "two dedicated Macs");
+	wm_destroy(mac);
+	CHECK(wm_fullscreen(app) && app->space == 4 && wm_front() == app, "background exit keeps active guest and renumbers Spaces");
+	wm_key(3,1,0,DESK_MOD_CTRL,++t);
+	submitted = 0;
+	shape.rects[0].right++;
+	wm_shape(app,&shape);
+	wm_set_palette(app,C_RED,1,desk_palette[C_BLUE]);
+	CHECK(!submitted, "background integrated guest only updates its state");
+	nev = 0;
+	wm_shape(app,&(struct desk_shape){.closing=1});
+	wm_destroy(app);
+	CHECK(wm_front() == desk && !count_ev(desk,DESK_EV_ACTIVATE,-1,-1),
+	      "closing a hidden guest preserves focus");
+
+	/* Add enough desktops to cross several pages, then use space 12. */
+	wm_key(67,1,0,0,++t);
+	for (int i = 0; i < 8; i++) press_at(782,58,&t);
+	press_at(660,50,&t);
+	Win *note = wm_create(160,80,40,80,"Note",0,guest,800,NULL,WK_CLIENT);
+	CHECK(note->space == 11, "can select a desktop past the numbered shortcuts");
+	wm_key(105,1,0,DESK_MOD_CTRL,++t);
+	CHECK(wm_front() == desk, "Control-Left selects previous Space");
+	wm_key(106,1,0,DESK_MOD_CTRL,++t);
+	CHECK(wm_front() == note, "Control-Right returns to Space 12");
+	wm_key(67,1,0,0,++t);
+	wm_key(104,1,0,0,++t);
+	press_at(215,15,&t);
+	CHECK(note->space == 10, "removing an empty desktop renumbers later Spaces");
+	wm_key(1,1,0,0,++t);
+	wm_destroy(note);
+	check_consistent("after creating and removing desktops");
+	*timer = t;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -693,6 +909,7 @@ int main(int argc, char **argv)
 	CHECK(pix[0] == C_BLACK, "startup timeout restores the menu bar");
 	shot(dir, "01-empty");
 	test_force_quit(dir, &t);
+	test_paged_menu(dir, &t);
 	WmMotion batch = {0};
 	submitted = 0;
 	wm_motion_report(&batch, -W, -H, ++t);
@@ -842,17 +1059,15 @@ int main(int argc, char **argv)
 	      ncommands ? commands[0] : -1);
 	check_consistent("after menu");
 
-	/* The raw Mac console retains its profile launcher after Special. */
+	/* A framed Mac ends its left-hand menus at Special. */
 	int ax = 10 + 13 + 12 + gfx_text_width("File", 1) + 16 + gfx_text_width("Special", 1) + 16;
 	move_to(ax + 10, 8, &t);
+	uint8_t before_menu[96];
+	memcpy(before_menu, &visible[30][ax], sizeof before_menu);
 	wm_button(0, 1, t += 16);
-	move_to(ax + 20, 20 + 16 + 8, &t);
-	shot(dir, "03b-applications");
+	CHECK(!memcmp(before_menu, &visible[30][ax], sizeof before_menu), "no launcher after Special");
 	wm_button(0, 0, t += 16);
-	CHECK(napps_started == 1 && !strcmp(started_app, "TeachText") && ncommands == 1,
-	      "Applications > TeachText started it (%d started, \"%s\", %d commands)", napps_started, started_app, ncommands);
-	check_consistent("after the Applications menu");
-	test_paged_menu(dir, ax, clock, &t);
+	check_consistent("after empty menu-bar click");
 	move_to(mac->content.x0 + 10, mac->content.y0 + 10, &t);
 	wm_scroll(1, ++t);
 	CHECK(!count_ev(mac, DESK_EV_SCROLL, -1, -1), "wheel input stays out of raw Mac windows");
@@ -1134,6 +1349,13 @@ int main(int argc, char **argv)
 	      "menu and separate guest windows painted and clipped");
 	CHECK(pix[40*W+780] != C_RED, "guest desktop is transparent");
 	check_consistent("app shown");
+	submitted = 0;
+	wm_set_palette(app, C_RED, 1, desk_palette[C_BLUE]);
+	printf("Integrated palette change: %u pixels submitted\n", submitted);
+	CHECK(submitted <= 180*80+500*150+W*20 && pix[60*W+48] == C_BLUE &&
+	      pix[8*W+120] == C_BLUE, "palette change only repaints the visible guest regions");
+	check_consistent("partial guest palette change");
+	wm_set_palette(app, C_RED, 1, desk_palette[C_RED]);
 	CHECK(wm_active_mac() == app, "restored app takes foreground priority");
 	check_layout_changes(app, &shape);
 	move_to(90, 62, &t);
@@ -1166,7 +1388,10 @@ int main(int argc, char **argv)
 	      "a surface moving under the pointer resyncs once");
 	wm_select(prior_front);
 	nev = 0;
+	submitted = 0;
 	wm_select(app);
+	CHECK(submitted < W*H/2, "reactivating the guest does not repaint its full backing buffer");
+	check_consistent("reactivating the guest");
 	CHECK(count_ev(app, DESK_EV_MOUSE_MOVE, -1, -1) == 1 &&
 	      last_move_event.x == 112 && last_move_event.y == 80,
 	      "focus restores the guest cursor without a click");
@@ -1282,6 +1507,16 @@ int main(int argc, char **argv)
 		CHECK(ncommands && commands[ncommands-1] == CMD_AUDIO, "native Sound remains accessible");
 	}
 	free(native_menu);
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 60, &t);
+	move_to(205, 60, &t);
+	move_to(245, 204, &t);
+	wm_button(0, 0, ++t);
+	CHECK(ncommands && commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk opens the native control panel");
+	wm_open_panel("Startup Disk");
+	CHECK(ncommands >= 2 && commands[ncommands-2] == CMD_STARTUP_DISK &&
+	      commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk name resolves without a guest");
 	wm_open_panel("MacTCP");
 	CHECK(commands[ncommands-1] == CMD_TCPIP, "direct MacTCP opens native TCP/IP");
 	wm_select(mac);
@@ -1749,7 +1984,10 @@ int main(int argc, char **argv)
 	uint8_t *empty_overview = malloc(W * H);
 	memcpy(empty_overview, pix, W * H);
 	wm_destroy(app);
-	CHECK(!memcmp(empty_overview, pix, W*H), "no stale card for a windowless Mac");
+	/* An empty Space gains a remove button in the rail when the last
+	 * process exits. Everything below the rail stays exactly the same. */
+	int rail = H/7+32;
+	CHECK(!memcmp(empty_overview+W*rail, pix+W*rail, W*(H-rail)), "no stale card for a windowless Mac");
 	wm_key(1, 1, 0, 0, ++t);
 	/* Isolate two Finder windows and one terminal on an otherwise empty
 	 * Space. F9 animates without allocating another screen buffer. */
@@ -1818,6 +2056,7 @@ int main(int argc, char **argv)
 	wm_effects = 0;
 	wm_destroy(term);
 	wm_destroy(home);
+	test_mac_spaces(dir, guest, desk, &t);
 	wm_key(2, 1, 0, DESK_MOD_CTRL, ++t);
 	wm_destroy(desk);
 	free(empty_overview);

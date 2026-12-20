@@ -1,4 +1,5 @@
 #!/bin/sh
+unset MACBOX_DESKTOP_SPACE
 # A private, persistent COW System disk per user and installation. Only
 # root-owned preferences and a fixed base are ever read with privilege.
 set -eu

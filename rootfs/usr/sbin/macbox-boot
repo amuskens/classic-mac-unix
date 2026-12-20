@@ -1,0 +1,72 @@
+#!/bin/sh
+# A full, temporary Mac. Never resolve a supplied pathname with privileges.
+set -eu
+set -o pipefail
+fail() { echo "macbox-boot: $*" >&2; exit 1; }
+user=${DOAS_USER:-}
+[ -n "$user" ] && [ "$(id -u)" = 0 ] || fail "use doas"
+uid=$(id -u "$user")
+[ "$uid" != 0 ] && [ -S /run/desk/socket ] && [ "$(stat -c %u /run/desk/socket)" = "$uid" ] || fail "not the desktop user"
+[ "$#" -ge 4 ] || fail "missing boot arguments"
+case "$1" in
+    window) unset MACBOX_DESKTOP_SPACE;;
+    space) export MACBOX_DESKTOP_SPACE=1;;
+    *) fail "invalid display";;
+esac
+export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_CLOSE=shutdown MACBOX_DESKTOP_SIZE=640x480
+title=$(printf '%s' "$2" | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-48)
+export MACBOX_DESKTOP_TITLE="MacBox - $title"
+case "$4" in ''|*[!0-9]*|0?*) fail "bad source";; esac
+case "$3" in
+    loop)
+        [ "$#" = 4 ] && [ "${#4}" -le 4 ] || fail "invalid loop"
+        base=/dev/loop$4
+        # Only the read-only slice created for the desktop. Never open
+        # a physical SCSI disk or an arbitrary path as root.
+        [ -b "$base" ] && [ ! -L "$base" ] && [ "$(cat "/sys/block/loop$4/ro")" = 1 ] &&
+            awk -v d="$base" '$1==d && $2 ~ /^\/Volumes\/SCSI\// && $3=="hfs" && $4 ~ /^ro(,|$)/ {ok=1} END{exit !ok}' /proc/self/mounts &&
+            su -s /bin/sh "$user" -c "test -r $base" || fail "HFS volume no longer available read-only"
+        key=$(printf '%s' "$base" | sha256sum | cut -c1-16);;
+    image)
+        [ "$#" = 5 ] && [ "${#4}" -le 9 ] && [ "$4" -ge 2048 ] && [ "$4" -le 838860800 ] &&
+            [ "$(($4 % 512))" = 0 ] || fail "Use a classic HFS image up to 800 MiB."
+        key=$5
+        case "$key" in *[!0-9a-f]*) fail "bad disk ID";; esac
+        [ "${#key}" = 16 ] || fail "bad disk ID";;
+    *) fail "invalid source";;
+esac
+cd /
+id=boot$uid-$key
+dir=/var/lib/macbox/$id
+mkdir -p "$dir"
+[ ! -L "$dir" ] && [ "$(stat -c %u "$dir")" = 0 ] || fail "unsafe state directory"
+chmod 0711 "$dir"
+exec 9>"$dir/lock"
+flock -n 9 || fail "This startup disk is already open."
+settings=$(/usr/bin/desk box-resolve "$uid" "i-$key" 0) || fail "invalid MacBox settings"
+export MACBOX_DESKTOP_DEPTH=${settings#* }
+if mkdir -m 700 "$dir/work" 2>/dev/null; then chown "$uid" "$dir/work"; fi
+[ ! -L "$dir/work" ] && [ -d "$dir/work" ] && [ "$(stat -c %u "$dir/work")" = "$uid" ] || fail "unsafe work directory"
+# The parent is root-owned. Only ever remove the known scratch files.
+cleanup() { rm -f "$dir/source.dsk" "$dir/work/startup.delta"; }
+cleanup
+trap cleanup EXIT
+need=16384
+if [ "$3" = image ]; then need=$((need + $4 / 1024)); fi
+[ "$(df -Pk "$dir" | awk 'END {print $4}')" -ge "$need" ] || fail "Not enough disk space for a private boot copy."
+if [ "$3" = image ]; then
+    base=$dir/source.dsk
+    umask 077
+    head -c "$(($4 + 1))" > "$base"
+    [ "$(stat -c %s "$base")" = "$4" ] || fail "Incomplete startup disk."
+    chmod 0400 "$base"
+    chown "$uid" "$base"
+fi
+# No main Mac, installer, snapshot, Unix share, terminal, or host path
+# supplied by the caller. Writes go only to this launch's sparse overlay.
+ulimit -s 512
+rc=0
+/usr/bin/macbox --config /etc/macbox/local --extfs "" --ramsize "${settings% *}" \
+    --disk "$base" --instance "$id" --user "$user" --overlay "$dir/work/startup.delta" \
+    </dev/null 9>&- 2>&1 | macbox-logcap "/var/log/macbox-$id.log" 9>&- || rc=$?
+case "$rc" in 0|80) exit 0;; *) fail "Boot failed. See /var/log/macbox-$id.log";; esac

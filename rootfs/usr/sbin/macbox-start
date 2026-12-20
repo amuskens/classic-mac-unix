@@ -1,4 +1,5 @@
 #!/bin/sh
+unset MACBOX_DESKTOP_SPACE
 # macbox-start [USER]: run USER's Mac desktop (macbox) on the console, as
 # root, in the foreground; docs/accounts.md. /etc/profile runs it through
 # doas at a login on tty1. macbox becomes USER once it has the devices.
