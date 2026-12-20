@@ -225,10 +225,9 @@ for measurements and the manual switch.
 the modes, the Mac chooses at startup and in the Monitors control panel). The
 window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,
 else the `screen win/W/H` pref, else 512x384, at most what fits under the menu
-bar. **Control–Command–F** toggles the focused Mac's entire screen,
-centred at its original resolution. Switching to a native window leaves
-this mode. The server keeps ownership of the framebuffer. A mode change
-inside Monitors still cannot resize a running MacBox window.
+bar. **Control–Command–F** toggles a dedicated [MacBox Space](#macbox-spaces).
+The server keeps ownership of the framebuffer. A mode change inside
+Monitors still cannot resize a running MacBox window.
 
 **Palette.** When the Mac sets its colour table (Basilisk's `set_palette`),
 macbox sends it as `DESK_PALETTE`. The server builds a 256-byte lookup table
@@ -1247,7 +1246,7 @@ restore it on its original Space. Click Trash at the far right to open it,
 or drag selected Finder items onto it to move them to Trash.
 
 Press F9 or click Window Overview in the Dock. The menu bar and Dock hide
-while windows spread into application groups. The top strip shows all
+while windows spread into application groups. The top strip starts with
 four Spaces. The larger previews below belong to the current Space and
 include minimized windows. Finder folders and Terminal windows each form
 a group. Other windows group by their displayed application name. A MacBox
@@ -1255,12 +1254,46 @@ and its palettes move as one unit. Closed and preloading apps stay hidden.
 
 - Click a preview to bring it forward, or cycle through previews with
   Tab and Shift-Tab and press Return. Escape or F9 returns to the desktop.
-- Drag a preview onto a Space to move it there while staying in Overview.
-  Click a Space to switch to it. Ctrl+1 through Ctrl+4 also select a Space.
-  Add Shift to take the front window along.
+- Click **+** to add a desktop. The strip shows the new desktop. Click its
+  preview to enter. The **×** removes an empty desktop. One ordinary
+  desktop always remains. The strip pages four Spaces at a time using
+  its arrows or Page Up and Page Down. Empty Spaces require no additional
+  screen buffers. The open window and MacBox memory limits still apply.
+- Drag a preview onto another ordinary desktop to move it there. Page
+  Up and Page Down also work during a drag. Ctrl+1 through Ctrl+9 select
+  the first nine Spaces. Add Shift to move the front window between
+  ordinary desktops. Ctrl+Left and Ctrl+Right switch to adjacent Spaces.
 
 Transitions use integer scaling and skip late frames. They share the Dock's
 thumbnail renderer and respect the desktop's DESK_NO_EFFECTS setting.
+
+### MacBox Spaces
+
+Click the small diagonal arrows next to the close box on a MacBox title
+bar. In an integrated app such as Photoshop, use the same control just
+left of Applications in the menu bar. This keeps the app's own controls
+intact. Control–Command–F works from either kind of MacBox.
+
+The window outline expands and the Mac gets a Space of its own. The
+entire Mac display is visible, including the Mac's menus and palettes.
+Smaller Mac screens remain centred at their original resolution. The
+low-overhead Quadra image uses three outline steps, with no full-screen
+scaling. Set DESK_NO_SPACE_OUTLINE alongside DESK_NO_EFFECTS to disable
+this exception.
+
+Press F9 to see the Spaces. Select a desktop to return to Linux or use
+Command–Tab to switch applications. The guest continues to run at
+[lower priority](control-panels.md#cpu-priority). Selecting its Space
+restores the same running guest. Press Control–Command–F again or click
+the **×** on its Space in Overview to return it to its original desktop.
+If that desktop was removed, another ordinary desktop takes its place.
+Quitting the guest removes its Space.
+
+Linux still provides input, disk volumes, networking, remote access and
+Force Quit. A dedicated Space changes scheduling and presentation without
+restarting the guest, remapping its video memory or restoring a snapshot.
+Use `python3 tools/desktop/macbox-space-test.py IMAGE_DIR` to exercise this
+on a disposable QEMU overlay of a prepared Quadra image with Photoshop.
 
 ## Installing classic applications
 

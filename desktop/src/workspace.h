@@ -1,6 +1,5 @@
 /* Included by wm.c. Finder owns the launch entries and resolves their
  * names. All thumbnail reads stay inside the server-sized client buffers. */
-#define SPACES 4
 #define PINS 12
 static struct desk_dock_item pinned[PINS];
 static int npins, overview, autohide = 1, reveal, hover = -1;
@@ -19,7 +18,7 @@ static Win *desktop_window(void)
 static int workspace_window(Win *w)
 {
 	return !w->phase && !(w->flags & DESK_WF_DESKTOP) &&
-	       (!(w->flags & DESK_WF_APP) || w->nrects);
+	       (!(w->flags & DESK_WF_APP) || w->nrects || w->exclusive);
 }
 
 static int dock_auto_hidden(void)

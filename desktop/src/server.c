@@ -66,6 +66,7 @@ typedef struct Client {
 	int nwins;
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
 	int verified_mac, manage_nice, launch_nice, applied_nice, policy;
+	int was_front, was_exclusive;
 	uint32_t dropped;	/* events the client did not read in time */
 	struct desk_pcm pcm[3];
 	unsigned queued, next;
@@ -83,8 +84,12 @@ static Input inputs[MAX_INPUTS];
 static int ninputs;
 static struct pollfd mouse_fds[MAX_INPUTS];
 static int nmice;
-enum { DESKTOP_NICE = -3, POINTER_NICE = -8, POINTER_BURST_MS = 100 };
-static int can_boost, boosted;
+enum {
+	DESKTOP_NICE = -3, POINTER_NICE = -8, POINTER_BURST_MS = 100,
+	/* Keep the input loop one level ahead, with the same mouse burst. */
+	SPACE_NICE = -10, SPACE_SHIFT = SPACE_NICE - 1 - DESKTOP_NICE
+};
+static int can_boost, boosted, space_shift;
 static uint32_t boost_until;
 static struct { uint32_t samples, over17, over50, peak; } pointer_lag;
 static int fb_fd = -1, tty_fd = -1;
@@ -345,7 +350,7 @@ static void mouse_priority(uint32_t now)
 	if (!can_boost) return;
 	boost_until = now + POINTER_BURST_MS;
 	if (boosted) return;
-	if (!setpriority(PRIO_PROCESS, 0, POINTER_NICE)) boosted = 1;
+	if (!setpriority(PRIO_PROCESS, 0, POINTER_NICE + space_shift)) boosted = 1;
 	else can_boost = 0;
 }
 
@@ -354,7 +359,7 @@ static int input_timeout(uint32_t now, int timeout)
 	if (!boosted) return timeout;
 	int left = (int32_t)(boost_until - now);
 	if (left > 0) return timeout < 0 || left < timeout ? left : timeout;
-	if (setpriority(PRIO_PROCESS, 0, DESKTOP_NICE) < 0) {
+	if (setpriority(PRIO_PROCESS, 0, DESKTOP_NICE + space_shift) < 0) {
 		LOG("cannot restore desktop priority: %s", strerror(errno));
 		can_boost = 0;
 	}
@@ -789,9 +794,10 @@ static void mac_priority(Win *w, int value)
 	/* Linux applies PRIO_PROCESS to the main emulation thread. Do not
 	 * demote the input, audio and clock threads when a Mac loses focus. */
 	if (poll(&peer, 1, 0) == 0) {
-		if (!setpriority(PRIO_PROCESS, c->pid, value))
+		if (!setpriority(PRIO_PROCESS, c->pid, value)) {
 			c->applied_nice = value;
-		else if (errno != ESRCH)
+			VLOG("MacBox pid %d nice %d buttons %u", c->pid, value, w->ev_buttons);
+		} else if (errno != ESRCH)
 			LOG("MacBox pid %d cannot set nice %d: %s", c->pid, value, strerror(errno));
 	}
 	close(fd);
@@ -805,29 +811,45 @@ void box_priority_changed(void)
 
 static void update_mac_priority(void)
 {
-	static int prior, defaults;
+	static int defaults;
 	Win *front = wm_active_mac();
-	int id = front ? front->id : 0;
-	if (id == prior && !priority_dirty) return;
+	/* Only raise a verified guest if the desktop can stay ahead of it.
+	 * Preserve a mouse burst across the switch and its original deadline. */
+	int shift = can_boost && front && front->exclusive && front->cl &&
+	            front->cl->manage_nice ? SPACE_SHIFT : 0;
+	if (shift != space_shift) {
+		int value = (boosted ? POINTER_NICE : DESKTOP_NICE) + shift;
+		if (setpriority(PRIO_PROCESS, 0, value) < 0) {
+			LOG("cannot set desktop Space priority: %s", strerror(errno));
+			can_boost = shift = 0;
+		}
+		space_shift = shift;
+	}
 	if (priority_dirty) defaults = box_priority(sess_uid, NULL);
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		Client *c = w->cl;
 		if (!c || !c->manage_nice || !(w->flags & DESK_WF_RAW)) continue;
+		/* A Space can be added without changing focus, or removed
+		 * while hidden. Cache the effective mode separately per Mac. */
+		int active = w == front;
+		int exclusive = active ? space_shift != 0 : w->exclusive;
+		if (!priority_dirty && c->was_front == active && c->was_exclusive == exclusive) continue;
+		c->was_front = active;
+		c->was_exclusive = exclusive;
 		/* Keep startup at launch nice until the first activation. Read
 		 * settings only then and on Save, never while switching apps. */
-		if (!c->policy && w != front) continue;
+		if (!c->policy && !active && !exclusive) continue;
 		if (!c->policy || priority_dirty) {
 			char instance[33];
 			int policy = mac_instance(c->pid, instance) ? box_priority(sess_uid, instance) : BOX_AUTO;
 			c->policy = policy ? policy : defaults;
 		}
-		w->favor_foreground = c->policy == BOX_FOREGROUND;
-		mac_priority(w, w == front ? (w->favor_foreground ? -2 : 2)
-		                           : (w->favor_foreground ? 15 : 10));
+		w->favor_foreground = exclusive || c->policy == BOX_FOREGROUND;
+		int value = w->favor_foreground ? (active ? -2 : 15) : (active ? 2 : 10);
+		mac_priority(w, active && exclusive ? SPACE_NICE : value);
 	}
 	priority_dirty = 0;
-	prior = id;
 }
 
 static void log_mouse_queue(void)
@@ -2047,6 +2069,10 @@ int desk_server_main(int argc, char **argv)
 	if (!boot || fb_bpp < 8 || display.gray) set_palette(NULL);
 	input_init();
 	wm_effects = !getenv("DESK_NO_EFFECTS");
+	/* The 68k image suppresses regular effects for throughput. Three
+	 * perimeter-only updates still give the Space control visual feedback. */
+	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&
+	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);

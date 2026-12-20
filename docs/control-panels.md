@@ -33,9 +33,15 @@ disk. A disposable QEMU overlay loses changes when discarded.
 * **Inherit** follows the system setting for this private app. Apps sharing
   the main Mac share its scheduler priority.
 
+A dedicated MacBox Space temporarily overrides the saved preference. On
+the standard desktop the active MacBox runs at nice −10. The desktop input
+loop stays ahead at −11 and briefly rises to −16 during mouse movement.
+Opening Mission Control or switching to another Space lowers the MacBox
+to +15. Returning the MacBox to windowed mode restores its saved preference.
+
 These settings change how Linux divides CPU time when several tasks need
-it. A busy MacBox can already use spare CPU time. Neither setting reserves a
-fixed percentage or suspends background work.
+it. A busy MacBox can use spare CPU time. No mode reserves a fixed percentage
+or suspends background work.
 
 ## Sharing the main Mac
 

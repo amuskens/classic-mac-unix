@@ -674,6 +674,117 @@ static void test_force_quit(const char *dir, uint32_t *clock)
 	*clock = t;
 }
 
+static void press_at(int x, int y, uint32_t *t)
+{
+	move_to(x, y, t);
+	wm_button(0, 1, ++*t);
+	wm_button(0, 0, ++*t);
+}
+
+/* Start on an empty second desktop. Drive the public input paths, including
+ * the same close/return action while another desktop has keyboard focus. */
+static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t *timer)
+{
+	uint32_t t = *timer;
+	int mods = DESK_MOD_CTRL | DESK_MOD_META;
+	int raw = DESK_WF_RAW | DESK_WF_POLL;
+	Win *mac = wm_create(320,210,140,130,"Mac OS",raw,guest,800,NULL,WK_CLIENT);
+	Rect saved = mac->content;
+	int x = saved.x0+28, y = saved.y0-11;
+	nev = 0;
+	move_to(x,y,&t);
+	wm_button(0,1,++t);
+	move_to(x+52,y,&t);
+	wm_button(0,0,++t);
+	CHECK(!mac->exclusive, "dragging out cancels the expand button");
+	wm_effects = 1;
+	press_at(x,y,&t);
+	wm_tick(++t);
+	wm_tick(t += 53);
+	CHECK(!mac->exclusive && !count_ev(mac,DESK_EV_MOUSE_DOWN,-1,-1), "outline expands without guest input");
+	shot(dir,"15-expand-outline");
+	wm_tick(t += 250);
+	wm_effects = 0;
+	CHECK(wm_fullscreen(mac) && mac->exclusive && mac->space == 4 && mac->home_space == 1,
+	      "expand creates a fifth Space for the console");
+	wm_button(0,1,++t);
+	wm_key(67,1,0,0,++t);
+	CHECK(!wm_active_mac() && !mac->button_down && !wm_fullscreen(mac) && mac->exclusive,
+	      "F9 releases a held drag but keeps its Space");
+	wm_button(0,0,++t);
+	CHECK(count_ev(mac,DESK_EV_MOUSE_UP,-1,-1) == 1, "balanced release on F9");
+	shot(dir,"16-mac-space");
+	wm_key(1,1,0,0,++t);
+	CHECK(wm_fullscreen(mac), "Escape returns to the same Space");
+	wm_key(3,1,0,DESK_MOD_CTRL,++t);
+	nev = 0;
+	wm_key(3,2,0,DESK_MOD_CTRL,++t);
+	CHECK(wm_front() == desk && mac->exclusive && !count_ev(desk,DESK_EV_KEY,3,2) &&
+	      !memcmp(&saved,&mac->content,sizeof saved), "hidden Mac stays dedicated and shortcuts do not leak");
+	submitted = 0;
+	wm_set_palette(mac,C_RED,1,desk_palette[C_BLUE]);
+	wm_damage(mac,rect_make(0,0,90,90));
+	CHECK(!submitted, "hidden Mac palette and damage produce no desktop work");
+	wm_key(6,1,0,DESK_MOD_CTRL,++t);
+	CHECK(wm_fullscreen(mac) && scr.pix[(mac->content.y0+20)*800+mac->content.x0+20] == C_BLUE,
+	      "Space 5 restores the current palette");
+	wm_key(44,1,0,DESK_MOD_CTRL|DESK_MOD_ALT,++t);
+	CHECK(!wm_fullscreen(mac) && !wm_active_mac(), "magnifier takes over exclusive Space");
+	wm_key(1,1,0,0,++t);
+	CHECK(wm_fullscreen(mac), "magnifier restores dedicated Mac");
+	wm_key(67,1,0,0,++t);
+	/* First miniature on page 2 at 800x600. */
+	press_at(215,15,&t);
+	wm_key(1,1,0,0,++t);
+	CHECK(!mac->exclusive && mac->space == 1 && wm_front() == mac &&
+	      !memcmp(&saved,&mac->content,sizeof saved), "x returns Mac to original desktop without quitting");
+	wm_space_outline = 1;
+	wm_key(33,1,0,mods,++t);
+	wm_tick(++t);
+	CHECK(!wm_fullscreen(mac), "low-overhead profile shows the outline before switching");
+	wm_tick(t += 65);
+	CHECK(wm_fullscreen(mac), "low-overhead expansion skips late frames");
+	wm_space_outline = 0;
+	wm_key(3,1,0,DESK_MOD_CTRL,++t);
+	Win *app = wm_create(800,600,0,0,"Paint",raw|DESK_WF_APP,guest,800,NULL,WK_CLIENT);
+	struct desk_shape shape = {.count=1,.rects={{30,40,120,165}}};
+	wm_shape(app,&shape);
+	wm_key(33,1,0,mods,++t);
+	CHECK(wm_fullscreen(app) && app->space == 5 && mac->space == 4, "two dedicated Macs");
+	wm_destroy(mac);
+	CHECK(wm_fullscreen(app) && app->space == 4 && wm_front() == app, "background exit keeps active guest and renumbers Spaces");
+	wm_key(3,1,0,DESK_MOD_CTRL,++t);
+	submitted = 0;
+	shape.rects[0].right++;
+	wm_shape(app,&shape);
+	wm_set_palette(app,C_RED,1,desk_palette[C_BLUE]);
+	CHECK(!submitted, "background integrated guest only updates its state");
+	nev = 0;
+	wm_shape(app,&(struct desk_shape){.closing=1});
+	wm_destroy(app);
+	CHECK(wm_front() == desk && !count_ev(desk,DESK_EV_ACTIVATE,-1,-1),
+	      "closing a hidden guest preserves focus");
+
+	/* Add enough desktops to cross several pages, then use space 12. */
+	wm_key(67,1,0,0,++t);
+	for (int i = 0; i < 8; i++) press_at(782,58,&t);
+	press_at(660,50,&t);
+	Win *note = wm_create(160,80,40,80,"Note",0,guest,800,NULL,WK_CLIENT);
+	CHECK(note->space == 11, "can select a desktop past the numbered shortcuts");
+	wm_key(105,1,0,DESK_MOD_CTRL,++t);
+	CHECK(wm_front() == desk, "Control-Left selects previous Space");
+	wm_key(106,1,0,DESK_MOD_CTRL,++t);
+	CHECK(wm_front() == note, "Control-Right returns to Space 12");
+	wm_key(67,1,0,0,++t);
+	wm_key(104,1,0,0,++t);
+	press_at(215,15,&t);
+	CHECK(note->space == 10, "removing an empty desktop renumbers later Spaces");
+	wm_key(1,1,0,0,++t);
+	wm_destroy(note);
+	check_consistent("after creating and removing desktops");
+	*timer = t;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -1134,6 +1245,13 @@ int main(int argc, char **argv)
 	      "menu and separate guest windows painted and clipped");
 	CHECK(pix[40*W+780] != C_RED, "guest desktop is transparent");
 	check_consistent("app shown");
+	submitted = 0;
+	wm_set_palette(app, C_RED, 1, desk_palette[C_BLUE]);
+	printf("Integrated palette change: %u pixels submitted\n", submitted);
+	CHECK(submitted <= 180*80+500*150+W*20 && pix[60*W+48] == C_BLUE &&
+	      pix[8*W+120] == C_BLUE, "palette change only repaints the visible guest regions");
+	check_consistent("partial guest palette change");
+	wm_set_palette(app, C_RED, 1, desk_palette[C_RED]);
 	CHECK(wm_active_mac() == app, "restored app takes foreground priority");
 	check_layout_changes(app, &shape);
 	move_to(90, 62, &t);
@@ -1166,7 +1284,10 @@ int main(int argc, char **argv)
 	      "a surface moving under the pointer resyncs once");
 	wm_select(prior_front);
 	nev = 0;
+	submitted = 0;
 	wm_select(app);
+	CHECK(submitted < W*H/2, "reactivating the guest does not repaint its full backing buffer");
+	check_consistent("reactivating the guest");
 	CHECK(count_ev(app, DESK_EV_MOUSE_MOVE, -1, -1) == 1 &&
 	      last_move_event.x == 112 && last_move_event.y == 80,
 	      "focus restores the guest cursor without a click");
@@ -1749,7 +1870,10 @@ int main(int argc, char **argv)
 	uint8_t *empty_overview = malloc(W * H);
 	memcpy(empty_overview, pix, W * H);
 	wm_destroy(app);
-	CHECK(!memcmp(empty_overview, pix, W*H), "no stale card for a windowless Mac");
+	/* An empty Space gains a remove button in the rail when the last
+	 * process exits. Everything below the rail stays exactly the same. */
+	int rail = H/7+32;
+	CHECK(!memcmp(empty_overview+W*rail, pix+W*rail, W*(H-rail)), "no stale card for a windowless Mac");
 	wm_key(1, 1, 0, 0, ++t);
 	/* Isolate two Finder windows and one terminal on an otherwise empty
 	 * Space. F9 animates without allocating another screen buffer. */
@@ -1818,6 +1942,7 @@ int main(int argc, char **argv)
 	wm_effects = 0;
 	wm_destroy(term);
 	wm_destroy(home);
+	test_mac_spaces(dir, guest, desk, &t);
 	wm_key(2, 1, 0, DESK_MOD_CTRL, ++t);
 	wm_destroy(desk);
 	free(empty_overview);

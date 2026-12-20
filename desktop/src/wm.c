@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include "wm.h"
 #include "controls.h"
@@ -299,7 +300,7 @@ static Rect appmenu_trect(void)
 
 /* -------------------------------------------------------------- state */
 
-enum { TR_NONE, TR_MENU, TR_DRAG, TR_CLOSE, TR_CONTENT, TR_DOCK };
+enum { TR_NONE, TR_MENU, TR_DRAG, TR_CLOSE, TR_CONTENT, TR_DOCK, TR_EXPAND };
 static int tracking = TR_NONE;
 static Win *track_win;
 static int content_button;
@@ -325,10 +326,11 @@ static int finder_capture(Win *old, Win *next)
 static int close_pressed;
 static void clamp_origin(Win *w, int *x, int *y);
 int wm_effects = 1;
+int wm_space_outline;
 enum { ZOOM_STEPS = 7, TRAIL = 3, FRAME_MS = 21, FLASH_MS = 42 };
 static struct {
 	Rect from, to;
-	int step, reveal_id;
+	int step, reveal_id, expand_id;
 	uint32_t next;
 } motion;
 static struct {
@@ -349,6 +351,7 @@ static struct {
 static void dock_track(uint32_t now);
 static void dock_dismiss(void);
 static void motion_finish(void);
+static void motion_begin(Rect from, Rect to, int reveal_id, int expand_id);
 static void motion_start(Rect from, Rect to, int reveal_id);
 static int ol_drawn;
 static Rect ol_rect;
@@ -369,6 +372,8 @@ static Win *fullscreen;
 static Rect saved_content;
 int wm_fullscreen(const Win *w) { return w && w == fullscreen; }
 static void leave_fullscreen(void);
+static void send_mouse(Win *w, int kind, int button, uint32_t now);
+static void clamp_pointer(int *px, int *py);
 static uint32_t startup_time;
 static int cur_drawn, cur_hidden;	/* hidden: over a raw (Mac) window */
 static Rect cur_rect;
@@ -418,7 +423,36 @@ static Rect close_box(Win *w)
 	return rect_make(f.x0 + 8, f.y0 + 4, 11, 11);
 }
 
-static int space;
+/* Empty Spaces cost no memory. The windows are the only records we need
+ * to renumber when removing a Space. Never strand a guest without a home. */
+static int space, space_count = 4;
+
+static Win *space_owner(int j)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->exclusive && wm_wins[i]->space == j) return wm_wins[i];
+	return NULL;
+}
+
+static int ordinary_space(void)
+{
+	Win *owner = space_owner(space);
+	return owner ? owner->home_space : space;
+}
+
+static int space_removable(int j)
+{
+	if (j < 0 || j >= space_count) return 0;
+	if (space_owner(j)) return 1;
+	int ordinary = space_count;
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if (w->exclusive) ordinary--;
+		if (w->space == j && !(w->flags & DESK_WF_DESKTOP) &&
+		    (w->phase == WM_VISIBLE || w->phase == WM_STARTING)) return 0;
+	}
+	return ordinary > 1;
+}
 static int here(Win *w) { return !w->minimized && (w->space == space || (w->flags & DESK_WF_DESKTOP)); }
 Win *wm_front(void)
 {
@@ -633,6 +667,34 @@ static int app_bar_end(Win *w)
 	return end < w->bw ? end : w->bw;
 }
 
+static int expandable(Win *w)
+{
+	return w && !w->phase && (w->flags & DESK_WF_RAW) && (w->flags & DESK_WF_POLL) &&
+	       w->bw <= wm_screen->w && w->bh <= wm_screen->h;
+}
+
+/* Seamless Macs own the pixels in every guest title bar. Give those
+ * Macs one control at the left edge of the host part of the menu bar. */
+static Rect expand_box(Win *w)
+{
+	if (w->flags & DESK_WF_APP) return rect_make(app_bar_end(w)+2, 4, 11, 11);
+	return rect_offset(close_box(w), closable(w) ? 16 : 0, 0);
+}
+
+static void draw_expand(Win *w)
+{
+	Rect b = expand_box(w);
+	int down = tracking == TR_EXPAND && track_win == w && close_pressed;
+	Surface *s = wm_screen;
+	uint8_t ink = down ? C_WHITE : C_BLACK;
+	gfx_fill(s, b, down ? C_BLACK : C_WHITE);
+	gfx_frame(s, b, C_BLACK);
+	for (int i = 0; i < 4; i++) {
+		gfx_hline(s, b.x0+2, b.x0+6-i, b.y1-3-i, ink);
+		gfx_hline(s, b.x1-6+i, b.x1-2, b.y0+2+i, ink);
+	}
+}
+
 static int app_contains(Win *w, int x, int y)
 {
 	if (w->phase) return 0;
@@ -718,6 +780,7 @@ static void draw_menubar(Rect clip)
 	if (end > 0) {
 		app_pixels(wm_front(), rect_isect(clip, rect_make(0, 0, end, MENUBAR_H)));
 		gfx_set_clip(s, clip);
+		if (expandable(wm_front())) draw_expand(wm_front());
 	}
 	for (int i = end > 0 ? APPSMENU : 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
@@ -737,7 +800,8 @@ static void draw_menubar(Rect clip)
 				}
 			}
 		} else if (m->title) {
-			gfx_text(s, m->trect.x0 + 8, 14, m->title, on ? C_WHITE : C_BLACK, 1);
+			gfx_text(s, m->trect.x0 + (end > 0 && i == APPSMENU ? 3 : 8),
+			         14, m->title, on ? C_WHITE : C_BLACK, 1);
 		} else {
 			static const char keys[] = "kabc";
 			uint8_t c[4] = { on ? C_WHITE : C_BLACK, C_FACE1, C_FACE2, C_FACE3 };
@@ -882,6 +946,10 @@ static void draw_window(Win *w, Rect clip)
 				gfx_frame(s, z, C_BLACK);
 				gfx_frame(s, rect_make(z.x0, z.y0, w->zoomed ? 8 : 6, w->zoomed ? 8 : 6), C_BLACK);
 			}
+			if (expandable(w)) {
+				gfx_fill(s, rect_inset(expand_box(w), -2), title);
+				draw_expand(w);
+			}
 			if (closable(w)) {
 				Rect cb = close_box(w);
 				gfx_fill(s, rect_inset(cb, -2), title);
@@ -895,7 +963,8 @@ static void draw_window(Win *w, Rect clip)
 				}
 			}
 		}
-		gfx_set_clip(s, rect_isect(clip, (Rect){f.x0 + 22, f.y0, f.x1 - ((w->flags & DESK_WF_ZOOM) && desktop_window() ? 38 : 22), f.y0 + TITLE_H}));
+		int left = expandable(w) && closable(w) ? 38 : 22;
+		gfx_set_clip(s, rect_isect(clip, (Rect){f.x0 + left, f.y0, f.x1 - ((w->flags & DESK_WF_ZOOM) && desktop_window() ? 38 : 22), f.y0 + TITLE_H}));
 		gfx_text(s, tx, f.y0 + 14, w->title, active ? C_BLACK : C_GRAY4, 1);
 	}
 	gfx_set_clip(s, clip);
@@ -1283,8 +1352,106 @@ static void leave_fullscreen(void)
 	fullscreen = NULL;
 	for (int i = 0; i < wm_nwins; i++)
 		wm_wins[i]->next_poll = 0;
+}
+
+/* Presentation is independent of ownership. F9 and private panels borrow
+ * the screen. The Mac keeps its Space and continues to run offscreen. */
+static void present_mac(Win *w)
+{
+	if (fullscreen || private_panel || overview || !expandable(w)) return;
+	saved_content = w->content;
+	fullscreen = w;
+	if (!(w->flags & DESK_WF_APP))
+		w->content = rect_make((wm_screen->w-w->bw)/2, (wm_screen->h-w->bh)/2, w->bw, w->bh);
+	hover = -1;
+	reveal = 0;
+	clamp_pointer(&wm_ptr_x, &wm_ptr_y);
+	if (w->flags & DESK_WF_APP) w->app_pointer = 0;
+	else send_mouse(w, DESK_EV_MOUSE_MOVE, 0, plat_now_ms());
+	w->next_poll = 0;
+}
+
+static void resume_space(void)
+{
+	Win *front = wm_front();
+	if (front && front->exclusive) present_mac(front);
+}
+
+static void expand_mac(Win *w)
+{
+	/* With no Finder there is no Space switcher. Keep the existing
+	 * full-screen toggle in that case. */
+	if (desktop_window() && !w->exclusive && space_count < INT_MAX) {
+		w->home_space = space;
+		w->exclusive = 1;
+		w->space = space = space_count++;
+	}
+	present_mac(w);
 	update_cursor_visibility();
 	wm_redraw_all();
+}
+
+/* Remove either an empty desktop or an exclusive Space. A live Mac
+ * returns to the desktop it came from. If that desktop was removed,
+ * substitute another ordinary Space. The guest process stays alive. */
+static void remove_space(int j)
+{
+	if (!space_removable(j)) return;
+	Win *owner = space_owner(j);
+	int dest;
+	if (owner) {
+		if (fullscreen == owner) leave_fullscreen();
+		dest = owner->home_space;
+		owner->space = dest;
+		owner->exclusive = 0;
+	} else {
+		dest = j - 1;
+		while (dest >= 0 && space_owner(dest)) dest--;
+		if (dest < 0) {
+			dest = j + 1;
+			while (space_owner(dest)) dest++;
+		}
+	}
+	if (space == j) space = dest;
+	if (space > j) space--;
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *a = wm_wins[i];
+		if (a->flags & DESK_WF_DESKTOP) a->space = 0;
+		else {
+			if (a->space == j) a->space = dest; /* hidden console or preload */
+			if (a->space > j) a->space--;
+		}
+		if (!a->exclusive) continue;
+		if (a->home_space == j) a->home_space = dest;
+		if (a->home_space > j) a->home_space--;
+	}
+	space_count--;
+	if (ov.destination == j) ov.destination = -1;
+	else if (ov.destination > j) ov.destination--;
+	ov.target = -1;
+	ov_reveal(ov.destination >= 0 ? ov.destination : space);
+}
+
+static void toggle_mac(Win *w)
+{
+	if (!expandable(w) || w->button_down || w != wm_front()) return;
+	release_input(w);
+	if (fullscreen) {
+		leave_fullscreen();
+		if (w->exclusive) remove_space(w->space);
+		appmenu_update();
+		update_cursor_visibility();
+		wm_redraw_all();
+		return;
+	}
+	w->shaded = 0;
+	Rect from = window_area(w);
+	if (rect_empty(from)) from = expand_box(w);
+	/* Widely separated palettes can already reach all four edges. */
+	if (from.x1-from.x0 >= wm_screen->w-12 && from.y1-from.y0 >= wm_screen->h-32)
+		from = rect_inset(from, wm_screen->h/8);
+	motion_begin(from, screen_rect(), 0, w->id);
+	if (!motion.expand_id) expand_mac(w);
 }
 
 /* Focus changes affect the title, not the backing pixels. */
@@ -1294,6 +1461,24 @@ static void paint_title(Win *w)
 	Rect r = win_frame(w);
 	r.y1 = w->content.y0;
 	paint(r);
+}
+
+static void app_visible(Region *vis, Win *w);
+
+/* An integrated Mac owns a screen-sized buffer. A palette change or
+ * refocus only exposes its windows and, when frontmost, its menu bar.
+ * The compositor still clips out windows in front and the Dock. */
+static void repaint_content(Win *w)
+{
+	if (!here(w) || w->phase || fullscreen) return;
+	if (!(w->flags & DESK_WF_APP)) {
+		paint(win_bounds(w));
+		return;
+	}
+	Region visible;
+	app_visible(&visible, w);
+	if (visible.overflow) paint(w->content);
+	else for (int i = 0; i < visible.n; i++) paint(visible.r[i]);
 }
 
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
@@ -1307,7 +1492,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		return NULL;
 	win->id = next_id++;
 	win->kind = kind;
-	win->space = space;
+	win->space = ordinary_space();
 	win->cl = cl;
 	snprintf(win->title, sizeof win->title, "%s", title ? title : "");
 	win->buf = buf;
@@ -1375,7 +1560,10 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		return win;
 	}
 	Win *old = wm_front();
+	int redraw = fullscreen != NULL;
+	if (fullscreen) release_input(fullscreen);
 	leave_fullscreen();
+	space = win->space;
 	memmove(wm_wins + 1, wm_wins, wm_nwins * sizeof wm_wins[0]);
 	wm_wins[0] = win;
 	wm_nwins++;
@@ -1400,6 +1588,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	}
 	if (motion.reveal_id != win->id) paint(win_bounds(win));
 	send_simple(win, DESK_EV_ACTIVATE);
+	if (redraw) wm_redraw_all();
 	update_cursor_visibility();
 	appmenu_update();
 	return win;
@@ -1407,7 +1596,11 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 
 void wm_destroy(Win *w)
 {
+	int was_front = w == wm_front();
+	int redraw = fullscreen == w || (w->exclusive && (was_front || overview));
+	if (motion.expand_id == w->id) { motion.expand_id = 0; motion_finish(); }
 	if (w == fullscreen) leave_fullscreen();
+	if (w->exclusive) remove_space(w->space);
 	if (context.id == w->id) context.id = 0;
 	if (popup.visible && popup.tile == -1 && popup.id == w->id) {
 		flash.left = 0;
@@ -1419,7 +1612,6 @@ void wm_destroy(Win *w)
 	if (i == wm_nwins)
 		return;
 	if (motion.reveal_id == w->id) motion_finish();
-	int was_front = (w == wm_front());
 	Rect closing = was_front ? window_area(w) : (Rect){0};
 	Rect b = win_bounds(w);
 	memmove(wm_wins + i, wm_wins + i + 1, (wm_nwins - i - 1) * sizeof wm_wins[0]);
@@ -1446,6 +1638,7 @@ void wm_destroy(Win *w)
 	free(w);
 	update_cursor_visibility();
 	appmenu_update();
+	if (redraw) wm_redraw_all();
 }
 
 void wm_select(Win *w)
@@ -1453,7 +1646,7 @@ void wm_select(Win *w)
 	Win *old = wm_front();
 	if (w->phase == WM_HIDDEN) {
 		w->phase = WM_VISIBLE;
-		w->space = space;
+		w->space = ordinary_space();
 	}
 	if (w->phase || w == old)
 		return;
@@ -1462,14 +1655,16 @@ void wm_select(Win *w)
 		;
 	if (i == wm_nwins)
 		return;
+	if (fullscreen) release_input(fullscreen);
+	int was_full = fullscreen != NULL;
 	leave_fullscreen();
 	if (w->minimized && w->space == space)
 		motion_start(icon_area(w), window_area(w), w->id);
 	w->minimized = 0;
-	int changed_space = !here(w);
+	int changed_space = !here(w) || (was_full && (w->flags & DESK_WF_DESKTOP));
 	if (changed_space || !(w->flags & DESK_WF_DESKTOP)) reveal = 0;
 	if (changed_space)
-		space = w->space;
+		space = (w->flags & DESK_WF_DESKTOP) ? ordinary_space() : w->space;
 	memmove(wm_wins + 1, wm_wins, i * sizeof wm_wins[0]);
 	wm_wins[0] = w;
 	/* Forget a background window's long deadline when it gains focus. */
@@ -1479,10 +1674,11 @@ void wm_select(Win *w)
 		send_simple(old, DESK_EV_DEACTIVATE);
 		paint_title(old);
 	}
-	if (changed_space)
+	resume_space();
+	if (changed_space || was_full || overview)
 		wm_redraw_all();
 	else
-		paint(win_bounds(w));
+		repaint_content(w);
 	send_simple(w, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
 	appmenu_update();
@@ -1498,6 +1694,8 @@ static void close_window(Win *w)
 	}
 	release_input(w);
 	send_simple(w, DESK_EV_DEACTIVATE);
+	if (w == fullscreen) leave_fullscreen();
+	if (w->exclusive) remove_space(w->space);
 	w->phase = WM_HIDDEN;
 	Win *next = wm_front();
 	if (next) send_simple(next, DESK_EV_ACTIVATE);
@@ -1539,8 +1737,14 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 	if (before) memcpy(prev, w->rects, before * sizeof *prev);
 	w->nrects = 0;
 	if (shape->closing) {
+		int was_front = w == wm_front();
+		if (motion.expand_id == w->id) { motion.expand_id = 0; motion_finish(); }
 		if (fullscreen == w) leave_fullscreen();
-		if (wm_front() == w) {
+		if (w->exclusive) {
+			remove_space(w->space);
+			if (was_front) wm_redraw_all();
+		}
+		if (was_front) {
 			motion_start(old, w->origin, 0);
 			release_input(w);
 			for (int k = 0; k < wm_nwins; k++)
@@ -1589,6 +1793,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 		}
 	}
 	if (fullscreen == w) return; /* Keep shapes current for restoring the desktop. */
+	if (!overview && !here(w) && !preview) return;
 	if (!preview && !w->phase && here(w) && w == wm_front() && !rect_empty(current) &&
 	    rect_empty(w->origin)) {
 		w->origin = icon_area(w);
@@ -1607,7 +1812,7 @@ void wm_damage(Win *w, Rect r)
 	if (rect_empty(r) || w->id == motion.reveal_id) return;
 	if (w == fullscreen) { full_paint(rect_offset(r,w->content.x0,w->content.y0)); return; }
 	if (overview) ov_damage(w);
-	else paint(rect_offset(r, w->content.x0, w->content.y0));
+	else if (here(w)) paint(rect_offset(r, w->content.x0, w->content.y0));
 }
 
 void wm_set_title(Win *w, const char *title)
@@ -1638,7 +1843,8 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 			w->lut_identity = 0;
 	if (fullscreen == w) full_paint(w->content);
 	else if (overview) ov_damage(w);
-	else if (!w->phase) paint(w->content);
+	else if (w->flags & DESK_WF_APP) repaint_content(w);
+	else if (here(w) && !w->phase && !w->shaded) paint(w->content);
 }
 
 static void clamp_origin(Win *w, int *x, int *y)
@@ -1659,7 +1865,8 @@ static void clamp_origin(Win *w, int *x, int *y)
 
 void wm_move(Win *w, int x, int y)
 {
-	if (fullscreen == w) leave_fullscreen();
+	if (w->exclusive) return;
+	if (fullscreen == w) { leave_fullscreen(); wm_redraw_all(); }
 	if (w->flags & (DESK_WF_APP | DESK_WF_DESKTOP)) return;
 	clamp_origin(w, &x, &y);
 	Rect old = win_bounds(w);
@@ -1800,7 +2007,7 @@ static void appmenu_update(void)
 	snprintf(appmenu_name, sizeof appmenu_name, "%s", t);
 	menus[WINMENU].trect = appmenu_trect();
 	int end = app_bar_end(f);
-	menus[APPSMENU].trect = end > 0 ? rect_make(end, 0, 100, MENUBAR_H - 1) : native_apps;
+	menus[APPSMENU].trect = end > 0 ? rect_make(end+15, 0, 91, MENUBAR_H - 1) : native_apps;
 	paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 }
 
@@ -2111,7 +2318,14 @@ static void motion_finish(void)
 	if (!motion.step) return;
 	outline_hide();
 	int id = motion.reveal_id;
-	motion.step = motion.reveal_id = 0;
+	int expand = motion.expand_id;
+	motion.step = motion.reveal_id = motion.expand_id = 0;
+	if (expand) {
+		Win *mac = wm_find(expand);
+		if (mac && mac == wm_front() && !overview && !private_panel && expandable(mac))
+			expand_mac(mac);
+		return;
+	}
 	Win *w = id ? wm_find(id) : NULL;
 	if (w) paint(win_bounds(w));
 	if (tracking == TR_CONTENT && spring_stage)
@@ -2127,6 +2341,7 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 	if (draw != force_draw) force_active = 0;
 	if (!draw) {
 		private_panel = 0;
+		resume_space();
 		wm_redraw_all();
 		update_cursor_visibility();
 		return;
@@ -2134,8 +2349,8 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 	int first = !private_panel;
 	if (first) {
 		motion_finish();
-		leave_fullscreen();
 		if (wm_front()) release_input(wm_front());
+		leave_fullscreen();
 		private_panel = 1;
 		update_cursor_visibility();
 	}
@@ -2152,13 +2367,20 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 
 static void motion_start(Rect from, Rect to, int reveal_id)
 {
+	motion_begin(from, to, reveal_id, 0);
+}
+
+static void motion_begin(Rect from, Rect to, int reveal_id, int expand_id)
+{
 	if (fullscreen) return;
-	if (private_panel || !wm_effects || startup || overview || tracking != TR_NONE ||
+	if (private_panel || (!wm_effects && !(expand_id && wm_space_outline)) ||
+	    startup || overview || tracking != TR_NONE ||
 	    rect_empty(from) || rect_empty(to)) return;
 	motion_finish();
 	motion.from = from;
 	motion.to = to;
 	motion.reveal_id = reveal_id;
+	motion.expand_id = expand_id;
 	motion.step = 1;
 	motion.next = 0;
 	outline_show(rect_union(from, to));
@@ -2274,11 +2496,13 @@ static void pointer_moved(uint32_t now)
 		}
 		break;
 	}
+	case TR_EXPAND:
 	case TR_CLOSE: {
-		int in = rect_contains(close_box(track_win), wm_ptr_x, wm_ptr_y);
+		Rect box = tracking == TR_EXPAND ? expand_box(track_win) : close_box(track_win);
+		int in = rect_contains(rect_inset(box, -2), wm_ptr_x, wm_ptr_y);
 		if (in != close_pressed) {
 			close_pressed = in;
-			paint(close_box(track_win));
+			paint(box);
 		}
 		break;
 	}
@@ -2441,12 +2665,14 @@ static void start_drag(Win *w, int resize)
 
 static void choose_space(int next, int move)
 {
+	if (next < 0 || next >= space_count) return;
 	Win *old = wm_front();
 	if (old) {
 		release_input(old);
-		if (move && !(old->flags & DESK_WF_DESKTOP))
+		if (move && !old->exclusive && !space_owner(next) && !(old->flags & DESK_WF_DESKTOP))
 			old->space = next;
 	}
+	leave_fullscreen();
 	space = next;
 	/* Selecting the shared desktop on an empty Space must not bury
 	 * the window that was active on the destination Space. */
@@ -2459,13 +2685,10 @@ static void choose_space(int next, int move)
 		}
 	}
 	Win *front = wm_front();
-	if (old != front) {
-		if (old)
-			send_simple(old, DESK_EV_DEACTIVATE);
-		if (front)
-			send_simple(front, DESK_EV_ACTIVATE);
-	}
+	if (old != front && old) send_simple(old, DESK_EV_DEACTIVATE);
 	overview = reveal = 0;
+	resume_space();
+	if (old != front && front) send_simple(front, DESK_EV_ACTIVATE);
 	appmenu_update();
 	update_cursor_visibility();
 	wm_redraw_all();
@@ -2474,8 +2697,10 @@ static void choose_space(int next, int move)
 static void ov_open(void)
 {
 	if (wm_front()) release_input(wm_front());
+	leave_fullscreen();
 	memset(&ov,0,sizeof ov);
 	ov.destination = ov.target = hover = -1;
+	ov_reveal(space);
 	overview = 1;
 	ov.direction = wm_effects ? 1 : 0;
 	ov.step = wm_effects ? 1 : OV_STEPS;
@@ -2498,6 +2723,7 @@ static void ov_finish(void)
 		wm_select(w);
 	}
 	overview = 0;
+	resume_space();
 	update_cursor_visibility();
 	wm_redraw_all();
 }
@@ -2543,6 +2769,25 @@ static void ov_button(int down)
 			wm_redraw_all();
 		}
 		int target = ov_space_at(x,y);
+		int action = ov_action_at(x,y);
+		if (action != OV_NONE) {
+			if (action == OV_ADD && space_count < INT_MAX) {
+				space_count++;
+				ov_reveal(space_count-1);
+			} else if (action == OV_REMOVE) {
+				Win *old = wm_front();
+				remove_space(target);
+				if (old != wm_front()) {
+					if (old) send_simple(old, DESK_EV_DEACTIVATE);
+					if (wm_front()) send_simple(wm_front(), DESK_EV_ACTIVATE);
+				}
+				appmenu_update();
+			} else if (action == OV_PREV || action == OV_NEXT)
+				ov_page_by(action == OV_PREV ? -1 : 1);
+			ov.target = ov_space_at(x,y);
+			wm_redraw_all();
+			return;
+		}
 		if (target >= 0) {
 			if (target != space) ov.destination = target;
 			ov_close(NULL);
@@ -2560,7 +2805,8 @@ static void ov_button(int down)
 		ov.pressed = 0;
 		if (!ov.dragging) { ov_close(w); return; }
 		int target = ov_space_at(x,y);
-		if (w && workspace_window(w) && target >= 0 && target != space) {
+		if (w && workspace_window(w) && !w->exclusive && target >= 0 &&
+		    !space_owner(target) && target != space) {
 			Win *old = wm_front();
 			w->space = target;
 			if (old == w) {
@@ -2578,6 +2824,11 @@ static void ov_button(int down)
 
 static void ov_key(int code, int mods)
 {
+	if (ov.direction >= 0 && (code == 104 || code == 109)) {
+		if (ov_page_by(code == 104 ? -1 : 1))
+			paint((Rect){0,0,wm_screen->w,ov_top()});
+		return;
+	}
 	if (ov.direction < 0 || ov.pressed) return;
 	if ((code == 28 || code == 96) && ov.focus) { /* Return or keypad Enter */
 		ov_close(wm_find(ov.focus));
@@ -2644,6 +2895,8 @@ static int workspace_click(int hit)
 static void minimize_window(Win *w)
 {
 	release_input(w);
+	if (fullscreen == w) leave_fullscreen();
+	if (w->exclusive) remove_space(w->space);
 	send_simple(w, DESK_EV_DEACTIVATE);
 	Rect from = window_area(w);
 	w->minimized = 1;
@@ -2749,6 +3002,7 @@ void wm_button(int button, int down, uint32_t now)
 		return;
 	}
 	if (startup || (tracking == TR_CONTENT && button != content_button)) return;
+	if (motion.expand_id && down) motion_finish();
 	if (fullscreen) {
 		if (!!down == !!fullscreen->button_down || (!down && button != content_button)) return;
 		content_button = button;
@@ -2798,6 +3052,15 @@ void wm_button(int button, int down, uint32_t now)
 			if (button == 1) dock_open();
 			return;
 		}
+		Win *front = wm_front();
+		if (!button && expandable(front) && (front->flags & DESK_WF_APP) &&
+		    rect_contains(rect_inset(expand_box(front), -2), wm_ptr_x, wm_ptr_y)) {
+			tracking = TR_EXPAND;
+			track_win = front;
+			close_pressed = 1;
+			paint(expand_box(front));
+			return;
+		}
 		if (wm_ptr_y < MENUBAR_H && wm_ptr_x >= app_bar_end(wm_front())) {
 			tracking = TR_MENU;
 			menu_track(now);
@@ -2818,6 +3081,7 @@ void wm_button(int button, int down, uint32_t now)
 		if (w != wm_front()) {
 			/* Activate before tracking title controls, resize or a Finder item. */
 			wm_select(w);
+			if (fullscreen) return;
 			if (!in_title && !(w->flags & DESK_WF_FINDER) &&
 			    !((w->flags & DESK_WF_GROW) && wm_ptr_x >= w->content.x1 - DESK_GROW_SIZE &&
 			      wm_ptr_y >= w->content.y1 - DESK_GROW_SIZE)) return;
@@ -2830,6 +3094,12 @@ void wm_button(int button, int down, uint32_t now)
 			} else if ((w->flags & DESK_WF_ZOOM) && rect_contains(rect_inset(zoom_box(w), -2), wm_ptr_x, wm_ptr_y)) {
 				title_id = 0;
 				zoom_window(w);
+			} else if (!button && expandable(w) && rect_contains(rect_inset(expand_box(w), -2), wm_ptr_x, wm_ptr_y)) {
+				title_id = 0;
+				tracking = TR_EXPAND;
+				track_win = w;
+				close_pressed = 1;
+				paint(expand_box(w));
 			} else if (closable(w) && rect_contains(rect_inset(close_box(w), -2), wm_ptr_x, wm_ptr_y)) {
 				tracking = TR_CLOSE;
 				track_win = w;
@@ -2932,6 +3202,13 @@ void wm_button(int button, int down, uint32_t now)
 		} else if (drag_moved)
 			wm_move(w, drag_outline.x0 + 1, drag_outline.y0 + TITLE_H);
 		break;
+	case TR_EXPAND:
+		if (close_pressed) {
+			close_pressed = 0;
+			paint(expand_box(w));
+			toggle_mac(w);
+		}
+		break;
 	case TR_CLOSE:
 		if (close_pressed) {
 			close_pressed = 0;
@@ -2966,6 +3243,8 @@ static void magnify(void)
 	if (y+h > wm_screen->h) y = wm_screen->h-h;
 	if (wm_front()) release_input(wm_front());
 	magnified = private_panel = 1;
+	/* Release full-screen input, keeping the exact image on screen to sample. */
+	leave_fullscreen();
 	screen_begin(screen_rect());
 	for (int j = 0; j < h; j++) {
 		uint8_t *row = sample + j*w;
@@ -3024,37 +3303,30 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	}
 	if (private_panel) return;
 	Win *w = wm_front();
-	/* Control-Command-F. Preserve the guest's original size and stride,
-	 * centering a smaller console instead of resampling on a 68030. */
+	/* Control-Command-F and the expand box share one transition. */
 	if (code == 33 && mods == (DESK_MOD_CTRL | DESK_MOD_META) && value &&
-	    !overview && tracking == TR_NONE && w && !w->shaded &&
-	    (w->flags & DESK_WF_RAW) && (w->flags & DESK_WF_POLL)) {
-		if (value != 1 || w->button_down) return;
-		if (fullscreen) leave_fullscreen();
-		else {
-			if (w->bw > wm_screen->w || w->bh > wm_screen->h) return;
-			saved_content = w->content;
-			fullscreen = w;
-			if (!(w->flags & DESK_WF_APP))
-				w->content = rect_make((wm_screen->w-w->bw)/2, (wm_screen->h-w->bh)/2, w->bw, w->bh);
-			hover = -1;
-			reveal = 0;
-			update_cursor_visibility();
-			wm_redraw_all();
-			wm_mouse_abs(wm_ptr_x,wm_ptr_y,now);
-			send_mouse(w, DESK_EV_MOUSE_MOVE, 0, now);
-			w->next_poll = 0;
-		}
+	    !overview && tracking == TR_NONE && expandable(w)) {
+		if (value == 1) toggle_mac(w);
 		return;
 	}
-	if (fullscreen && value == 1 && (magnifier_key || code == 67 ||
-	    (code == 50 && mods == DESK_MOD_META) || (code == 57 && (mods & DESK_MOD_META)) ||
-	    ((mods & DESK_MOD_CTRL) && code >= 2 && code < 2 + SPACES)))
-		leave_fullscreen();
-	/* Linux input codes F9, F12, Escape, Ctrl+1 through Ctrl+4. */
+	/* Keep global navigation under host control even in a MacBox. */
+	if (desktop_window() && tracking == TR_NONE && value) {
+		if (mods == DESK_MOD_CTRL && (code == 105 || code == 106)) {
+			int next = space + (code == 105 ? -1 : 1);
+			if (value == 1 && next >= 0 && next < space_count) choose_space(next, 0);
+			return;
+		}
+		if ((mods == DESK_MOD_CTRL || mods == (DESK_MOD_CTRL|DESK_MOD_SHIFT)) &&
+		    code >= 2 && code <= 10 && code-2 < space_count) {
+			if (value == 1) choose_space(code - 2, mods & DESK_MOD_SHIFT);
+			return;
+		}
+		if (code == 67 && value != 1) return;
+	}
 	if (desktop_window() && tracking == TR_NONE && value == 1) {
 		if (magnifier_key) { magnify(); return; }
 		if (code == 57 && (mods & DESK_MOD_META) && !overview) {
+			if (fullscreen && w->exclusive) choose_space(w->home_space,0);
 			struct desk_event e = {.kind = DESK_EV_MENU, .code = F_SEARCH};
 			plat_event(desktop_window(), &e);
 			return;
@@ -3070,10 +3342,6 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 		}
 		if (!overview && (code == 88 || (code == 32 && mods == (DESK_MOD_META | DESK_MOD_ALT)))) {
 			dock_toggle_hiding();
-			return;
-		}
-		if ((mods & DESK_MOD_CTRL) && code >= 2 && code < 2 + SPACES) {
-			choose_space(code - 2, mods & DESK_MOD_SHIFT);
 			return;
 		}
 	}
@@ -3586,10 +3854,11 @@ void wm_tick(uint32_t now)
 		else {
 			/* Skip missed frames on slow displays without blocking input. */
 			unsigned advance = 1 + (now - motion.next) / FRAME_MS;
-			if (motion.step + advance >= ZOOM_STEPS + TRAIL) motion_finish();
+			unsigned frames = advance * (motion.expand_id && !wm_effects ? 3 : 1);
+			if (motion.step + frames >= ZOOM_STEPS + TRAIL) motion_finish();
 			else {
 				outline_hide();
-				motion.step += advance;
+				motion.step += frames;
 				outline_show(rect_union(motion.from, motion.to));
 				motion.next += advance * FRAME_MS;
 			}

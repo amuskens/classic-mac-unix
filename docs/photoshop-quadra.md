@@ -39,6 +39,37 @@ interval. Neither run showed additional major faults for MacBox. There
 is no original-build comparison for this edit. Both modes use the Linux
 display driver and these results do not test direct hardware access.
 
+## MacBox Spaces on the 610
+
+The earlier fullscreen measurements above used the desktop at
+`1a1e50a`. With dedicated [MacBox Spaces](desktop.md#macbox-spaces),
+the same 18 MB Photoshop guest stayed alive through expansion, F9,
+switching to Space 1, returning to Photoshop and restoring integration.
+The main thread changed from nice −2 to −10, then +15 offscreen,
+−10 on return and −2 in integrated mode. The CPU counters continued
+to advance in the background. The active guest still opened the File
+menu and the Linux SSH connection remained usable. Starting a fresh
+SSH connection with the Mac in front took 135 seconds from connection
+to public-key authentication in one test. Reuse an existing connection
+when timing guest work. The foreground priority is a scheduling weight,
+so no particular share or login latency is guaranteed.
+
+After returning to integrated mode, eight of eight File menu cycles
+completed. Median layout times were 205.5 ms to open and 143.5 ms to
+close, with only the four palettes open. This is one run. The earlier
+231 ms and 140 ms medians are close enough that further sampling would
+be needed to attribute a change to this build. Menu layout timestamps
+cannot time a direct comparison between these two presentation modes.
+In a dedicated Space, layout messages update the saved window bounds
+and display polling handles the visible changes separately.
+
+For integrated MacBoxes, palette updates and reactivation now repaint
+the app regions and menu instead of the full backing buffer. The host
+test's two-window palette change submitted 100,860 pixels on an
+800×600 indexed screen, down from 480,000. This measures repaint work,
+not elapsed time. Hidden MacBoxes keep their new palette and geometry
+without repainting the active desktop.
+
 ## What changed
 
 * Opening a menu or moving a palette repaints the changed window bounds.

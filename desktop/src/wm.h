@@ -33,6 +33,7 @@ typedef struct Win {
 	int stride, bw, bh;
 	size_t buf_size;
 	int space, shaded, zoomed, minimized;
+	int exclusive, home_space; /* dedicated MacBox Space, and where to return */
 	Rect normal;
 	int phase;                    /* WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN or WM_PRELOADING */
 	int nrects;
@@ -84,6 +85,7 @@ void dock_emblem(uint8_t *pixels);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
 extern int wm_effects;
+extern int wm_space_outline; /* lightweight expansion on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
 int wm_fullscreen(const Win *w);
 void wm_init(Surface *screen);
