@@ -1797,6 +1797,19 @@ int main(int argc, char **argv)
 	wm_damage(app, rect_make(0, 0, W, H));
 	CHECK(memcmp(snapshot, pix, W * H), "visible windows update in Overview");
 	check_consistent("Overview card damage");
+	submitted = 0;
+	wm_damage(app, rect_make(105, 50, 20, 10));
+	CHECK(!submitted, "damage in a gap between guest windows skips Overview");
+	memcpy(snapshot, pix, W * H);
+	for (int y = 52; y < 62; y++) memset(guest + y * W + 36, C_RED, 12);
+	submitted = 0;
+	wm_damage(app, rect_make(36, 52, 12, 10));
+	printf("Overview: %u pixels for 12x10 guest damage\n", submitted);
+	CHECK(submitted && submitted <= 120 && memcmp(snapshot, pix, W * H),
+	      "small guest damage updates only matching preview pixels");
+	memcpy(snapshot, pix, W * H);
+	wm_damage(app, rect_make(0, 0, W, H));
+	CHECK(!memcmp(snapshot, pix, W * H), "partial preview refresh matches full resampling");
 	memset(guest, C_RED, W * H);
 	wm_key(1, 1, 0, 0, ++t);
 	for (int k = 0; k < 9; k++) wm_tick(t += 27);
@@ -2011,6 +2024,20 @@ int main(int argc, char **argv)
 	CHECK(memcmp(empty_overview,pix,W*H), "overview spreads windows apart");
 	CHECK(pix[19*W+15] != C_BLACK, "overview hides the menu bar separator");
 	shot(dir,"13-overview");
+	memcpy(empty_overview,pix,W*H);
+	/* A client may write its next frame before sending damage. */
+	uint8_t saved_pixel = guest[0];
+	guest[0] ^= 0xff;
+	wm_redraw_all();
+	CHECK(!memcmp(empty_overview,pix,W*H), "clean cards and miniatures reuse cached pixels");
+	guest[0] = saved_pixel;
+	submitted = 0;
+	wm_key(15, 1, 0, 0, ++t);
+	printf("Overview: %u pixels for keyboard focus\n",submitted);
+	CHECK(submitted && submitted < 10000, "keyboard focus repaints only the preview border");
+	check_consistent("overview focus ring");
+	move_to(1, 1, &t);
+	move_to(0, 0, &t);
 	int saved_bits = gfx_screen_bits;
 	scr.w = 512;
 	scr.h = 342;

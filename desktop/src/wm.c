@@ -1498,7 +1498,7 @@ static void toggle_mac(Win *w)
 /* Focus changes affect the title, not the backing pixels. */
 static void paint_title(Win *w)
 {
-	if (w->flags & (DESK_WF_DESKTOP | DESK_WF_APP)) return;
+	if (overview || (w->flags & (DESK_WF_DESKTOP | DESK_WF_APP))) return;
 	Rect r = win_frame(w);
 	r.y1 = w->content.y0;
 	paint(r);
@@ -1645,7 +1645,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 			outline_show(rect_union(motion.from, motion.to));
 		} else motion_start(win->origin, win_frame(win), win->id);
 	}
-	if (motion.reveal_id != win->id) paint(win_bounds(win));
+	if (!overview && motion.reveal_id != win->id) paint(win_bounds(win));
 	send_simple(win, DESK_EV_ACTIVATE);
 	if (redraw) wm_redraw_all();
 	update_cursor_visibility();
@@ -1671,7 +1671,8 @@ void wm_launch_space(Win *w)
 void wm_destroy(Win *w)
 {
 	int was_front = w == wm_front();
-	int redraw = fullscreen == w || (w->exclusive && (was_front || overview));
+	if (overview) ov_forget(w->id);
+	int redraw = fullscreen == w || (w->exclusive && was_front && !overview);
 	if (motion.expand_id == w->id) { motion.expand_id = 0; motion_finish(); }
 	if (w == fullscreen) leave_fullscreen();
 	if (w->exclusive) remove_space(w->space);
@@ -1703,7 +1704,7 @@ void wm_destroy(Win *w)
 		tracking = TR_NONE;
 		track_win = NULL;
 	}
-	paint(b);
+	if (!overview) paint(b);
 	if (was_front && wm_front()) {
 		paint_title(wm_front());
 		send_simple(wm_front(), DESK_EV_ACTIVATE);
@@ -1749,10 +1750,11 @@ void wm_select(Win *w)
 		paint_title(old);
 	}
 	resume_space();
-	if (changed_space || was_full || overview)
-		wm_redraw_all();
-	else
-		repaint_content(w);
+	/* appmenu_update redraws the regrouped overview once. */
+	if (!overview) {
+		if (changed_space || was_full) wm_redraw_all();
+		else repaint_content(w);
+	}
 	send_simple(w, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
 	appmenu_update();
@@ -1815,6 +1817,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) return;
 	int preview = shape->h.type == DESK_PREVIEW;
 	if (preview && (w->phase != WM_STARTING || shape->count > 1 || shape->closing)) return;
+	if (overview) ov_forget(w->id);
 	Rect old = window_area(w), current = {0};
 	Rect prev[DESK_RECTS];
 	int before = w->phase == WM_VISIBLE && !shape->closing ? w->nrects : 0;
@@ -1902,7 +1905,7 @@ void wm_damage(Win *w, Rect r)
 	if (startup && (w->flags & DESK_WF_DESKTOP) && !rect_empty(r)) desktop_ready = 1;
 	if (rect_empty(r) || w->id == motion.reveal_id) return;
 	if (w == fullscreen) { full_paint(rect_offset(r,w->content.x0,w->content.y0)); return; }
-	if (overview) ov_damage(w);
+	if (overview) ov_damage(w,r);
 	else if (here(w)) paint(rect_isect(w->content, rect_offset(r, w->content.x0, image_top(w))));
 }
 
@@ -1933,7 +1936,7 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 		if (w->lut[i] != i)
 			w->lut_identity = 0;
 	if (fullscreen == w) full_paint(w->content);
-	else if (overview) ov_damage(w);
+	else if (overview) ov_damage(w,rect_make(0,0,w->bw,w->bh));
 	else if (w->flags & DESK_WF_APP) repaint_content(w);
 	else if (here(w) && !w->phase && !w->shaded) paint(w->content);
 }
@@ -2071,7 +2074,7 @@ static void appmenu_update(void)
 		menu_close();
 		update_cursor_visibility();
 	}
-	if ((overview || desktop_window()) && wm_screen) {
+	if ((overview || desktop_window()) && wm_screen && !ov.finishing) {
 		dock_refresh_hover();
 		paint(overview ? screen_rect() : dock_area());
 	}
@@ -2095,7 +2098,7 @@ static void appmenu_update(void)
 		return;
 	snprintf(appmenu_name, sizeof appmenu_name, "%s", t);
 	menus[WINMENU].trect = appmenu_trect();
-	paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
+	if (!overview) paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 }
 
 /* Command-Tab: bring the next window of the Application menu's order to
@@ -2754,6 +2757,7 @@ static void choose_space(int next, int move)
 	}
 	Win *front = wm_front();
 	if (old != front && old) send_simple(old, DESK_EV_DEACTIVATE);
+	if (overview) ov_forget(0);
 	overview = reveal = 0;
 	resume_space();
 	if (old != front && front) send_simple(front, DESK_EV_ACTIVATE);
@@ -2788,8 +2792,11 @@ static void ov_finish(void)
 	}
 	if (w && workspace_window(w) && w->space == space) {
 		w->shaded = 0;
+		ov.finishing = 1;
 		wm_select(w);
+		ov.finishing = 0;
 	}
+	ov_forget(0);
 	overview = 0;
 	resume_space();
 	update_cursor_visibility();
@@ -2821,7 +2828,11 @@ static void ov_tick(uint32_t now)
 	if (ov.step >= OV_STEPS) {
 		ov.step = OV_STEPS;
 		ov.direction = 0;
-		ov_pointer();
+		/* The frame below already includes both hover highlights. */
+		Preview list[MAX_WINDOWS];
+		int n = ov_layout(list);
+		ov.focus = ov_hit(list,n,wm_ptr_x,wm_ptr_y);
+		ov.target = ov_space_at(wm_ptr_x,wm_ptr_y);
 	}
 	paint(screen_rect());
 }

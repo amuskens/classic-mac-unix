@@ -116,6 +116,7 @@ static void force_open(void)
 	tracking = TR_NONE;
 	track_win = NULL;
 	spring_stage = spring_trash = close_pressed = 0;
+	if (overview) ov_forget(0);
 	overview = 0;
 	memset(&fq, 0, sizeof fq);
 	int width = wm_screen->w < 390 ? wm_screen->w-10 : 380;
