@@ -1506,12 +1506,37 @@ static void close_window(Win *w)
 	wm_redraw_all();
 }
 
+/* MenuSelect prepends a menu to the guest window list. A palette move
+ * changes one entry in the middle. Skip the common prefix and suffix so
+ * neither operation repaints the entire document between the palettes.
+ * The changed spans include overlaps (the guest supplies their pixels).
+ * Normal polling still tracks drawing inside every stationary surface. */
+static void paint_shape_change(const Rect *prev, int before, const Win *w)
+{
+	int first = 0, after = w->nrects;
+	while (first < before && first < after &&
+	       !memcmp(prev + first, w->rects + first, sizeof *prev))
+		first++;
+	while (first < before && first < after &&
+	       !memcmp(prev + before - 1, w->rects + after - 1, sizeof *prev)) {
+		before--;
+		after--;
+	}
+	Rect old = {0}, current = {0};
+	for (int i = first; i < before; i++) old = rect_union(old, prev[i]);
+	for (int i = first; i < after; i++) current = rect_union(current, w->rects[i]);
+	paint_pair(old, current);
+}
+
 void wm_shape(Win *w, const struct desk_shape *shape)
 {
 	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) return;
 	int preview = shape->h.type == DESK_PREVIEW;
 	if (preview && (w->phase != WM_STARTING || shape->count > 1 || shape->closing)) return;
 	Rect old = window_area(w), current = {0};
+	Rect prev[DESK_RECTS];
+	int before = w->phase == WM_VISIBLE && !shape->closing ? w->nrects : 0;
+	if (before) memcpy(prev, w->rects, before * sizeof *prev);
 	w->nrects = 0;
 	if (shape->closing) {
 		if (fullscreen == w) leave_fullscreen();
@@ -1570,6 +1595,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 		motion_start(w->origin, current, w->id);
 	}
 	if (overview) wm_redraw_all();
+	else if (before) paint_shape_change(prev, before, w);
 	else paint_pair(old, current);
 	update_cursor_visibility();
 }
@@ -3126,6 +3152,35 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
  */
 #define POLL_BAND 8
 
+/* An indexed Mac can keep drawing underneath the native arrow at a
+ * palette edge. Refresh its saved background in place. Otherwise the
+ * arrow disappears from physical VRAM for the duration of a slow poll. */
+static int poll_cursor(Win *w, int y, int left, int end, Rect *changed)
+{
+	int row = y - cur_rect.y0;
+	const volatile uint8_t *src = w->buf + (y - w->content.y0) * w->stride;
+	uint8_t *dst = wm_screen->pix + y * wm_screen->stride;
+	int updated = 0;
+	for (int x = left; x < end; x++) {
+		int col = x - cur_rect.x0;
+		uint8_t pixel = src[x - w->content.x0];
+		if (!w->lut_identity) pixel = w->lut[pixel];
+		int opaque = arrow[row][col] != '.';
+		/* cursor_erase also restores transparent holes between runs. */
+		if (col >= cur_left[row] && col < cur_right[row])
+			cur_save[row * CURSOR_W + col] = pixel;
+		if (!opaque && dst[x] != pixel) {
+			dst[x] = pixel;
+			updated = 1;
+		}
+	}
+	if (updated) {
+		w->poll_rows++;
+		*changed = rect_union(*changed, (Rect){left, y, end, y+1});
+	}
+	return updated;
+}
+
 /* compare one row segment of the window with the screen; copy what differs */
 static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 {
@@ -3142,6 +3197,16 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 		*changed = rect_union(*changed, (Rect){ x0, y, x1, y + 1 });
 		return 1;
 	}
+	if (cur_drawn && y >= cur_rect.y0 && y < cur_rect.y1 &&
+	    x0 < cur_rect.x1 && x1 > cur_rect.x0) {
+		int left = x0 > cur_rect.x0 ? x0 : cur_rect.x0;
+		int end = x1 < cur_rect.x1 ? x1 : cur_rect.x1;
+		int updated = poll_cursor(w, y, left, end, changed);
+		/* Both remaining intervals are disjoint from the arrow. */
+		if (x0 < left) updated |= poll_row(w, y, x0, left, changed);
+		if (end < x1) updated |= poll_row(w, y, end, x1, changed);
+		return updated;
+	}
 	int n = x1 - x0;
 	const uint8_t *src = w->buf + (y - w->content.y0) * w->stride + (x0 - w->content.x0);
 	uint8_t *dst = s->pix + y * s->stride + x0;
@@ -3149,40 +3214,9 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 	/* src is the client's shared buffer, which the client (the Mac) writes
 	 * while we read it: every scan is bounded, each byte is read once, and
 	 * a row that changed back between the checks is simply "no change". */
-	const volatile uint8_t *vs = src;
 	if (w->lut_identity) {
 		if (!sync_row(src, dst, n, &first, &last)) return 0;
-	} else {
-		/* Read VRAM one longword at a time even with a custom palette.
-		 * White document backgrounds and repeating desktop tiles reuse
-		 * the same four translated pixels for most of a scanline. */
-		union { uint32_t word; uint8_t bytes[4]; } raw, mapped;
-		uint32_t previous = 0;
-		int i = 0;
-		for (; i + 4 <= n; i += 4) {
-			raw.word = *(const volatile u32_unaligned *)(src + i);
-			if (!i || raw.word != previous) {
-				previous = raw.word;
-				for (int j = 0; j < 4; j++)
-					mapped.bytes[j] = w->lut[raw.bytes[j]];
-			}
-			u32_unaligned *d = (u32_unaligned *)(dst + i);
-			if (*d == mapped.word) continue;
-			*d = mapped.word;
-			if (first < 0) first = i;
-			last = i + 3;
-		}
-		for (; i < n; i++) {
-			uint8_t v = w->lut[vs[i]];
-			if (v != dst[i]) {
-				if (first < 0) first = i;
-				last = i;
-				dst[i] = v;
-			}
-		}
-		if (first < 0)
-			return 0;
-	}
+	} else if (!sync_mapped_row(src, dst, n, w->lut, &first, &last)) return 0;
 	w->poll_rows++;
 	*changed = rect_union(*changed, (Rect){ x0 + first, y, x0 + last + 1, y + 1 });
 	return 1;
@@ -3222,7 +3256,7 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 	const uint32_t *bits = w->page_map;
 	int bytes = w->bh * w->stride;
 	int pages = (bytes + 4095) >> DESK_DIRTY_SHIFT;
-	int direct = wm_direct_fb && w->lut_identity && !(w->flags & (DESK_WF_RGB16|DESK_WF_RGB32))
+	int direct = wm_direct_fb && !(w->flags & (DESK_WF_RGB16|DESK_WF_RGB32))
 	             && (fullscreen || count >= (pages+3)/4);
 	int done = 0, copied = 0;
 	int i = w->resume_page;
@@ -3254,7 +3288,8 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 			if (rect_empty(r)) continue;
 			/* Avoid reading VRAM when a large part of the window was
 			 * rewritten. Never copy over the server's top-left corner. */
-			while (r.y0 < r.y1 && (!direct || (!fullscreen && r.y0 < 4))) {
+			int bulk = direct && !(cur_drawn && !rect_empty(rect_isect(cur_rect, r)));
+			while (r.y0 < r.y1 && (!bulk || (!fullscreen && r.y0 < 4))) {
 				poll_row(w, r.y0, r.x0, r.x1, changed);
 				r.y0++;
 			}
@@ -3283,6 +3318,31 @@ static int visible_pages(Win *w, uint32_t *bits)
 	return count;
 }
 
+/* All of an integrated app's rectangles sample the same QuickDraw
+ * buffer. A palette or menu over a document should not make us read
+ * the same video memory twice. Keep the original bounds for hit testing
+ * and layout changes. Bound fragmentation before clipping native UI. */
+static void app_visible(Region *vis, Win *w)
+{
+	region_set(vis, (Rect){0});
+	for (int k = 0; k < w->nrects; k++) {
+		Rect r = w->rects[k];
+		for (int i = 0; i < vis->n; i++)
+			if (!rect_empty(rect_isect(vis->r[i], r))) {
+				region_subtract(vis, r);
+				break;
+			}
+		if (vis->n >= DESK_RECTS) {
+			vis->n = w->nrects;
+			memcpy(vis->r, w->rects, vis->n * sizeof *vis->r);
+			break;
+		}
+		vis->r[vis->n++] = r;
+	}
+	int end = w == wm_front() ? app_bar_end(w) : 0;
+	if (end > 0) vis->r[vis->n++] = rect_make(0, 0, end, MENUBAR_H);
+}
+
 static void poll_window(Win *w, uint32_t now)
 {
 	static Region vis;
@@ -3290,8 +3350,7 @@ static void poll_window(Win *w, uint32_t now)
 		region_set(&vis,w->content);
 		goto ready;
 	} else if (w->flags & DESK_WF_APP) {
-		region_set(&vis, rect_make(0, 0, w == wm_front() ? app_bar_end(w) : 0, MENUBAR_H));
-		for (int k = 0; k < w->nrects; k++) vis.r[vis.n++] = w->rects[k];
+		app_visible(&vis, w);
 	} else {
 		region_set(&vis, rect_isect(w->content, screen_rect()));
 		region_subtract(&vis, (Rect){ 0, 0, wm_screen->w, MENUBAR_H });
@@ -3358,7 +3417,7 @@ ready:
 	 * may be nowhere near the native arrow. On direct video, erasing it
 	 * for the whole poll would make it blink over the exposed desktop. */
 	Rect under_cursor = {0};
-	if (cur_drawn)
+	if (cur_drawn && (!wm_direct_fb || (w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32))))
 		for (int k = 0; k < vis.n; k++)
 			if (!rect_empty(rect_isect(cur_rect, vis.r[k]))) {
 				under_cursor = cur_rect;

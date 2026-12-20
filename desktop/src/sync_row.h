@@ -11,7 +11,7 @@
  * Capture each shared word once so a concurrent writer cannot change
  * the value between comparison and copy. */
 typedef uint32_t u32_unaligned __attribute__((aligned(1), may_alias));
-static int sync_row(const uint8_t *src, uint8_t *dst, int n, int *first, int *last)
+static inline int sync_row(const uint8_t *src, uint8_t *dst, int n, int *first, int *last)
 {
 	const volatile u32_unaligned *p = (const volatile u32_unaligned *)src;
 	u32_unaligned *q = (u32_unaligned *)dst;
@@ -76,6 +76,44 @@ static int sync_row(const uint8_t *src, uint8_t *dst, int n, int *first, int *la
 		*last = i;
 	}
 	return *first >= 0;
+}
+
+/* Non-identity indexed palette. Four pixels share one framebuffer access.
+ * Reuse the translation of repeating words on flat backgrounds. For a
+ * known repaint (both bounds NULL), never read back the destination. */
+static inline int sync_mapped_row(const uint8_t *src, uint8_t *dst, int n,
+                                 const uint8_t *lut, int *first, int *last)
+{
+	union { uint32_t word; uint8_t bytes[4]; } raw, mapped;
+	uint32_t previous = 0;
+	int i = 0;
+	for (; i + 4 <= n; i += 4) {
+		raw.word = *(const volatile u32_unaligned *)(src + i);
+		if (!i || raw.word != previous) {
+			previous = raw.word;
+			mapped.bytes[0] = lut[raw.bytes[0]];
+			mapped.bytes[1] = lut[raw.bytes[1]];
+			mapped.bytes[2] = lut[raw.bytes[2]];
+			mapped.bytes[3] = lut[raw.bytes[3]];
+		}
+		u32_unaligned *d = (u32_unaligned *)(dst + i);
+		if (first) {
+			if (*d == mapped.word) continue;
+			if (*first < 0) *first = i;
+			*last = i + 3;
+		}
+		*d = mapped.word;
+	}
+	for (; i < n; i++) {
+		uint8_t v = lut[((const volatile uint8_t *)src)[i]];
+		if (first) {
+			if (v == dst[i]) continue;
+			if (*first < 0) *first = i;
+			*last = i;
+		}
+		dst[i] = v;
+	}
+	return !first || *first >= 0;
 }
 
 #endif
