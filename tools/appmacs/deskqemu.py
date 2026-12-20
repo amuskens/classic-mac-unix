@@ -148,14 +148,24 @@ class Desk:
         if os.path.exists(ppm): os.unlink(ppm)
         self.monitor(f"screendump {ppm}", 0.5)
         for _ in range(20):
-            if os.path.exists(ppm) and os.path.getsize(ppm) > 1000: break
+            # A busy guest can still be writing the frame when the monitor
+            # returns. Never compare a partial frame with a finished PNG.
+            if os.path.exists(ppm):
+                with open(ppm, "rb") as f:
+                    m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", f.read(80))
+                    if m:
+                        w, h = int(m.group(1)), int(m.group(2))
+                        if os.fstat(f.fileno()).st_size == m.end() + 3*w*h:
+                            f.seek(m.end())
+                            pixels = f.read()
+                            break
             time.sleep(0.2)
-        data = open(ppm, "rb").read()
+        else:
+            raise RuntimeError(f"QEMU did not finish writing {ppm}")
         if name:
             subprocess.run(["sips", "-s", "format", "png", ppm, "--out", f"{self.out}/{name}.png"], capture_output=True)
         os.unlink(ppm)
-        m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
-        return int(m.group(1)), int(m.group(2)), data[m.end():]
+        return w, h, pixels
 
     def key(self, k, wait=0.3):
         self.monitor(f"sendkey {k}", wait)

@@ -226,6 +226,26 @@ static int controls(UiControl *c)
 	return n;
 }
 
+static void wifi_field(Surface *s, int password)
+{
+	Rect box = password ? password_box : ssid_box;
+	uint8_t ink = can_edit() ? C_BLACK : C_GRAY4;
+	int focused = can_edit() && ui.focus == (password ? NET_KEY : NET_SSID);
+	gfx_text(s, 18, box.y0+16, password ? "Password" : "SSID", ink, 1);
+	gfx_frame(s, box, ink);
+	if (focused) gfx_frame(s, rect_inset(box,1), C_BLUE);
+	char mask[sizeof credentials.key];
+	const char *v = credentials.ssid;
+	if (password) {
+		size_t n = strlen(credentials.key);
+		memset(mask, '*', n);
+		mask[n] = 0;
+		v = mask;
+	}
+	int end = gfx_text(s, 104, box.y0+16, gfx_text_tail(v,282,0), ink, 0);
+	if (focused) gfx_vline(s, end+1, box.y0+5, box.y1-5, C_BLACK);
+}
+
 static void wifi_draw(Surface *s)
 {
 	char text[96];
@@ -235,27 +255,8 @@ static void wifi_draw(Surface *s)
 	gfx_set_clip(s, rect_make(148, 4, 250, 27));
 	gfx_text(s, 149, title_y, wifi.current.ssid[0] ? wifi.current.ssid : "Not connected", C_BLACK, 0);
 	gfx_set_clip(s, rect_make(0, 0, W, height));
-	uint8_t ink = can_edit() ? C_BLACK : C_GRAY4;
-	for (int i = 0; i < 2; i++) {
-		Rect box = i ? password_box : ssid_box;
-		int focused = can_edit() && ui.focus == (i ? NET_KEY : NET_SSID);
-		gfx_text(s, 18, box.y0 + 16, i ? "Password" : "SSID", ink, 1);
-		gfx_frame(s, box, ink);
-		if (focused)
-			gfx_frame(s, rect_inset(box, 1), C_BLUE);
-		const char *v = credentials.ssid;
-		if (i) {
-			size_t n = strlen(credentials.key);
-			memset(text, '*', n);
-			text[n] = 0;
-			v = text;
-		}
-		while (gfx_text_width(v, 0) > 282)
-			v++;
-		gfx_text(s, 104, box.y0 + 16, v, ink, 0);
-		if (focused)
-			gfx_vline(s, 105 + gfx_text_width(v, 0), box.y0 + 5, box.y1 - 5, C_BLACK);
-	}
+	wifi_field(s,0);
+	wifi_field(s,1);
 	const char *msg = !admin   ? "Administrator access required."
 			  : notice ? notice
 				   : wifi_message(wifi.state);
@@ -645,7 +646,25 @@ void tcp_event(Win *w, const struct desk_event *e)
 	body.y -= TABS;
 	int hit = ui_event(&ui, c, n, rect_make(0, 0, W, height - TABS), &body);
 	if (!hit) {
-		if (radio && e->kind == DESK_EV_KEY && wifi_key(e)) draw();
+		if (!radio || e->kind != DESK_EV_KEY) return;
+		int had_name = !!credentials.ssid[0], row = selected_ap;
+		int clear = credentials.key[0] || credentials.remember;
+		const char *old_notice = notice;
+		if (!wifi_key(e)) return;
+		int password = ui.focus == NET_KEY;
+		/* Editing the name can invalidate a selected network, its
+		 * password, the Save checkbox and the default Join button. */
+		if (old_notice != notice || (!password && (clear || row != selected_ap ||
+		    had_name != !!credentials.ssid[0]))) {
+			draw();
+		} else {
+			Surface field;
+			surface_init(&field, window->buf + TABS*W, W, height-TABS, W);
+			field.clip = password ? password_box : ssid_box;
+			gfx_fill(&field, field.clip, C_WHITE);
+			wifi_field(&field, password);
+			wm_damage(window, rect_offset(field.clip, 0, TABS));
+		}
 		return;
 	}
 	if (hit == NET_REFRESH)

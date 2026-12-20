@@ -154,8 +154,11 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		snapshot_emulop_depth--;
 		return;
 	}
-	if (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||	// .LinuxPTY, Remote Toolbox
-	    OpenDocEmulOp((uint16)opcode, r)) {					// _Launch patch
+	// All three MacBox extensions have opcodes above Basilisk's range.
+	// Keep the common timer, disk and interrupt path to a single dispatch.
+	if ((uint16)opcode >= M68K_EMUL_OP_MAX &&
+	    (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||
+	     OpenDocEmulOp((uint16)opcode, r))) {
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -168,13 +171,11 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 1)
 		SoundSignIn(r);
 	snapshot_emulop_depth--;
-	snapshot_emulop_done((uint16)opcode, r);	// macbox snapshot: idle safe point
-	// desktop window's close box (video_desk.cpp): at the same safe point
-	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0 && desk_window_mode)
-		DeskIdlePoint(r);
-	// documents across Macs (after the close box: it goes first)
-	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0)
-		OpenDocIdlePoint(r);
+	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0) {
+		snapshot_emulop_done((uint16)opcode, r);
+		if (desk_window_mode) DeskIdlePoint(r);
+		OpenDocIdlePoint(r);	// close requests have priority over documents
+	}
 }
 extern "C" void macbox_trigger_irq(void) { TriggerInterrupt(); }
 
@@ -403,8 +404,9 @@ static void *tick_func(void *arg)
 		// absolute: m68k is CONFIG_TIME_LOW_RES, where the kernel adds a
 		// whole jiffy (10 ms) to every relative sleep, which made the ticks
 		// late and bunched and cost the Mac a fifth of its Ticks.
+		int64 now;
 		for (;;) {
-			int64 now = mono_ns();
+			now = mono_ns();
 			int64 rem = next - now;
 			if (rem <= 0)
 				break;
@@ -418,9 +420,10 @@ static void *tick_func(void *arg)
 			struct timespec abs_ts = { (time_t)(until / 1000000000LL), (long)(until % 1000000000LL) };
 			clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL);
 			if (tick_thread_cancel)
-				break;
+				return NULL;
 		}
-		int64 now = mono_ns();
+		// The final clock read above reached the deadline. Confirm large
+		// jumps with a second sample only on the exceptional path.
 		if (now - next > 1000000000LL) {
 			// Far behind: either the host really stalled (resync) or this read
 			// is bogus. Read again; only a confirmed stall moves the schedule.

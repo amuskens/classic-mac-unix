@@ -56,8 +56,10 @@ static int read_strike(int fd, Strike *s, long offset, unsigned size)
 	}
 	return 1;
 }
+#include "rom_controls.h"
 static void load_fonts(void)
 {
+	rom_fonts = have_arrows = have_toggles = 0;
 	int fd = open("/etc/macbox/ROM", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return;
@@ -65,6 +67,7 @@ static void load_fonts(void)
 	rom_fonts = read(fd, id, 4) == 4 && !memcmp(id, "\xf1\xac\xad\x13", 4) &&
 		    read_strike(fd, &strikes[0], 0x7d130, 2150) &&
 		    read_strike(fd, &strikes[1], 0x7dbc0, 3124);
+	if (rom_fonts) { load_arrows(fd); load_toggles(); }
 	close(fd);
 }
 int gfx_rom_fonts(void) { return rom_fonts; }
@@ -122,13 +125,43 @@ void palette_init(void)
 	C_BAR = palette_nearest(0x66, 0x66, 0xcc);
 }
 
+static int color_distance(int i, int r, int g, int b)
+{
+	int dr = r - desk_palette[i][0], dg = g - desk_palette[i][1], db = b - desk_palette[i][2];
+	return 3 * dr * dr + 4 * dg * dg + 2 * db * db;
+}
+
 int palette_nearest(int r, int g, int b)
 {
-	int best = 0, bestd = 1 << 30;
-	for (int i = 0; i < 256; i++) {
-		int dr = r - desk_palette[i][0], dg = g - desk_palette[i][1], db = b - desk_palette[i][2];
-		int d = 3 * dr * dr + 4 * dg * dg + 2 * db * db;
-		if (d < bestd) { bestd = d; best = i; if (!d) break; }
+	if ((unsigned)(r | g | b) > 255) {
+		int best = 0, bestd = 1 << 30;
+		for (int i = 0; i < 256; i++) {
+			int d = color_distance(i, r, g, b);
+			if (d < bestd) { best = i; bestd = d; }
+		}
+		return best;
+	}
+	/* The distance separates by channel on the 6x6x6 cube. Round each
+	 * component independently. Black is at 255 instead of 215. */
+	int best = 215 - 36*((r+25)/51) - 6*((g+25)/51) - (b+25)/51;
+	if (best == 215) best = 255;
+	int bestd = color_distance(best, r, g, b);
+	if (!bestd) return best;
+
+	/* Each remaining ramp has one nearest shade. The gray axis uses
+	 * the weighted mean. Every third level already belongs to the cube
+	 * and cannot improve its result. Break ties in palette order. */
+	static const int8_t ramp[16] = {-1,9,8,-1,7,6,-1,5,4,-1,3,2,-1,1,0,-1};
+	const int levels[] = {(r+8)/17, (g+8)/17, (b+8)/17, (3*r+4*g+2*b+76)/153};
+	for (int k = 0; k < 4; k++) {
+		int offset = ramp[levels[k]];
+		if (offset < 0) continue;
+		int i = 215 + k*10 + offset;
+		int d = color_distance(i, r, g, b);
+		if (d < bestd || (d == bestd && i < best)) {
+			best = i;
+			bestd = d;
+		}
 	}
 	return best;
 }
@@ -231,12 +264,24 @@ void gfx_pattern(Surface *s, Rect r, const uint8_t pat[8], uint8_t fg, uint8_t b
 
 void gfx_hline(Surface *s, int x0, int x1, int y, uint8_t c)
 {
-	gfx_fill(s, (Rect){ x0, y, x1, y + 1 }, c);
+	if (y < s->clip.y0 || y >= s->clip.y1) return;
+	if (x0 < s->clip.x0) x0 = s->clip.x0;
+	if (x1 > s->clip.x1) x1 = s->clip.x1;
+	if (x0 >= x1) return;
+	uint8_t *p = s->pix + y * s->stride + x0;
+	if (x1 == x0+1) *p = c;
+	else memset(p, c, x1-x0);
 }
 
 void gfx_vline(Surface *s, int x, int y0, int y1, uint8_t c)
 {
-	gfx_fill(s, (Rect){ x, y0, x + 1, y1 }, c);
+	if (x < s->clip.x0 || x >= s->clip.x1) return;
+	if (y0 < s->clip.y0) y0 = s->clip.y0;
+	if (y1 > s->clip.y1) y1 = s->clip.y1;
+	if (y0 >= y1) return;
+	int offset = y0*s->stride + x;
+	for (int y = y0; y < y1; y++, offset += s->stride)
+		s->pix[offset] = c;
 }
 
 void gfx_grow_box(Surface *s)
@@ -345,16 +390,38 @@ static int utf8_tm(const char *s)
 	       (unsigned char)s[2] == 0xa2;
 }
 
+static inline int glyph_advance(const Strike *font, unsigned ch, int bold)
+{
+	const uint8_t *m = metric(font, ch);
+	return m ? m[1] : glyph(ch)[0] + 1 + !!bold;
+}
+
+const char *gfx_text_tail(const char *text, int width, int bold)
+{
+	const Strike *font = &strikes[!!bold];
+	const char *p = text + strlen(text);
+	while (p > text && width > 0) {
+		unsigned ch = (unsigned char)p[-1];
+		int tm = ch == 0xa2 && p - text >= 3 && utf8_tm(p - 3);
+		int w = glyph_advance(font, tm ? 0xaa : ch, bold);
+		if (w > width) break;
+		width -= w;
+		p -= tm ? 3 : 1;
+	}
+	return p;
+}
+
 int gfx_text_width_n(const char *str, int n, int bold)
 {
+	const Strike *font = &strikes[!!bold];
 	int w = 0;
 	for (int i = 0; i < n && str[i]; i++) {
-		int tm = n - i >= 3 && utf8_tm(str + i);
-		unsigned ch = tm ? 0xaa : (unsigned char)str[i];
-		const uint8_t *m = metric(&strikes[!!bold], ch);
-		w += m ? m[1] : glyph(ch)[0] + 1 + (bold ? 1 : 0);
-		if (tm)
+		unsigned ch = (unsigned char)str[i];
+		if (ch == 0xe2 && n - i >= 3 && utf8_tm(str + i)) {
+			ch = 0xaa;
 			i += 2;
+		}
+		w += glyph_advance(font, ch, bold);
 	}
 	return w;
 }
@@ -364,15 +431,26 @@ int gfx_text_width(const char *str, int bold)
 	return gfx_text_width_n(str, 1 << 30, bold);
 }
 
+/* BFFFO on the 68030/040 skips transparent pixels, including empty rows. */
+static inline void draw_bits(uint8_t *dst, unsigned bits, uint8_t ink)
+{
+	while (bits) {
+		unsigned i = __builtin_clz(bits);
+		dst[i] = ink;
+		bits &= 0x7fffffffu >> i;
+	}
+}
+
 int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bold, int scale)
 {
 	if (gfx_screen_bits == 1 && (c == C_GRAY5 || c == C_RED)) c = C_BLACK;
 	int top = y - FONT_ASCENT * scale;
 	for (; *str; str++) {
-		int tm = utf8_tm(str);
-		unsigned ch = tm ? 0xaa : (unsigned char)*str;
-		if (tm)
+		unsigned ch = (unsigned char)*str;
+		if (ch == 0xe2 && utf8_tm(str)) {
+			ch = 0xaa;
 			str += 2;
+		}
 		const Strike *font = &strikes[!!bold];
 		const uint8_t *m = metric(font, ch);
 		if (m) {
@@ -386,13 +464,20 @@ int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bo
 				Rect r = rect_isect(rect_make(left, base, end-first, font->rows), s->clip);
 				x += m[1];
 				if (rect_empty(r)) continue;
-				int start = first + r.x0 - left;
-				row += (r.y0 - base) * font->stride;
-				for (int py = r.y0; py < r.y1; py++, row += font->stride) {
-					uint8_t *dst = s->pix + py * s->stride + r.x0;
-					for (int bit = start; bit < start + r.x1 - r.x0; bit++)
-						if (row[bit / 8] & (128 >> (bit % 8)))
-							dst[bit-start] = c;
+				unsigned start = first + r.x0 - left;
+				unsigned mask = ~0u << (32 - (r.x1-r.x0));
+				row += (r.y0 - base) * font->stride + start/8;
+				int offset = r.y0*s->stride + r.x0;
+				for (int py = r.y0; py < r.y1; py++, row += font->stride, offset += s->stride) {
+					/* A glyph spans up to 16 bits starting at any bit offset.
+					 * The validated location table follows the final row, so
+					 * a four-byte read always stays inside the strike. */
+					uint32_t bits;
+					memcpy(&bits, row, sizeof bits);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+					bits = __builtin_bswap32(bits);
+#endif
+					draw_bits(s->pix+offset, (bits << (start & 7)) & mask, c);
 				}
 				continue;
 			}
@@ -416,17 +501,30 @@ int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bo
 			x += advance;
 			continue;
 		}
+		if (scale == 1) {
+			/* The widest fallback glyph is already eight bits before bold. */
+			int width = w + !!bold;
+			if (width > 8) width = 8;
+			Rect r = rect_isect(rect_make(x, top, width, FONT_ROWS), s->clip);
+			if (!rect_empty(r)) {
+				unsigned mask = ~0u << (32 - (r.x1-r.x0));
+				int offset = r.y0*s->stride + r.x0;
+				for (int py = r.y0; py < r.y1; py++, offset += s->stride) {
+					unsigned bits = g[1+py-top];
+					if (bold) bits |= bits >> 1;
+					draw_bits(s->pix+offset, (bits << (24+r.x0-x)) & mask, c);
+				}
+			}
+			x += advance;
+			continue;
+		}
 		for (int r = 0; r < FONT_ROWS; r++) {
 			unsigned bits = g[1 + r];
 			if (bold)
 				bits |= bits >> 1;
 			for (int b = 0; b < w + (bold ? 1 : 0); b++)
-				if (bits & (0x80 >> b)) {
-					if (scale == 1)
-						plot(s, x + b, top + r, c);
-					else
-						gfx_fill(s, rect_make(x + b * scale, top + r * scale, scale, scale), c);
-				}
+				if (bits & (0x80 >> b))
+					gfx_fill(s, rect_make(x + b * scale, top + r * scale, scale, scale), c);
 		}
 		x += advance;
 	}
@@ -520,10 +618,11 @@ static void button_face(Surface *s, Rect r, uint8_t ink, int grow)
 
 void gfx_button(Surface *s, Rect r, const char *label, unsigned flags)
 {
+	Rect clip = s->clip;
+	if (rect_empty(rect_isect(clip, flags & BUTTON_DEFAULT ? rect_inset(r, -4) : r))) return;
 	int dim = flags & BUTTON_DISABLED;
 	int down = !dim && (flags & BUTTON_DOWN);
 	uint8_t ink = dim && gfx_screen_bits > 1 ? C_GRAY4 : C_BLACK;
-	Rect clip = s->clip;
 	if (flags & BUTTON_DEFAULT) {
 		button_face(s, rect_inset(r, -4), ink, 4);
 		button_face(s, rect_inset(r, -1), C_WHITE, 1);
@@ -533,8 +632,10 @@ void gfx_button(Surface *s, Rect r, const char *label, unsigned flags)
 		button_face(s, rect_inset(r, 1), C_WHITE, 0);
 
 	/* The native system face uses the ROM strike when available. */
-	int system = gfx_text_width(label, 1) <= r.x1-r.x0-6;
-	int x = (r.x0+r.x1-gfx_text_width(label, system))/2;
+	int width = gfx_text_width(label, 1);
+	int system = width <= r.x1-r.x0-6;
+	if (!system) width = gfx_text_width(label, 0);
+	int x = (r.x0+r.x1-width)/2;
 	s->clip = rect_isect(clip, rect_inset(r, 2));
 	gfx_text(s, x, (r.y0+r.y1)/2+4, label, down ? C_WHITE : ink, system);
 	if (dim && gfx_screen_bits == 1) {

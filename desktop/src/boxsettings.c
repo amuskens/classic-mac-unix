@@ -81,8 +81,12 @@ static int save(const char *name, Options o)
 }
 static int host_mb(void)
 {
-	long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
-	return pages > 0 && size > 0 ? (long long)pages * size / 1048576 : 0;
+	static int mb;
+	if (!mb) {
+		long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+		if (pages > 0 && size > 0) mb = (long long)pages * size / 1048576;
+	}
+	return mb;
 }
 static int automatic(int mb, int profile)
 {
@@ -252,6 +256,13 @@ static const char *error;
 enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, RESET, CANCEL, SAVE };
 static UiState ui;
 static Options defaults;
+static void panel_defaults(void)
+{
+	/* A redraw, including every motion in the depth menu, should never
+	 * reopen the settings files. The panel refreshes on activation. */
+	defaults = personal ? load("defaults", 0) : (Options){0};
+	if (!defaults.depth) defaults.depth = personal ? current_depth() : auto_depth;
+}
 static const Rect memory_field = {240, 63, 289, 85};
 static int controls(UiControl *c)
 {
@@ -312,8 +323,6 @@ static void draw(void)
 	gfx_text(&s, 16, 110, "Color depth", ink, 1);
 	gfx_hline(&s, 16, W - 16, 128, C_GRAY3);
 	Options eff = resolve(edit, defaults, base, minimum, partition);
-	if (!personal && !edit.depth)
-		eff.depth = auto_depth;
 	if (edit.shared) {
 		gfx_text(&s, 16, 150, "Shares the main Mac's RAM, screen and files.", C_BLACK, 1);
 		gfx_text(&s, 16, 170, "Apps in this Mac can affect each other.", C_BLACK, 0);
@@ -364,11 +373,11 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	partition = req ? (Partition){req->preferred_mb, req->minimum_mb} : (Partition){0};
 	personal = req != NULL;
 	ui = (UiState){0};
-	defaults = personal ? load("defaults", 0) : (Options){0};
 	editable = personal || admin;
 	typing = 0;
 	error = NULL;
 	auto_depth = wm_rgb && host_mb() > 24 ? 32 : 8;
+	panel_defaults();
 	if (req) {
 		snprintf(file, sizeof file, "%u-%s", uid, req->key);
 		snprintf(label, sizeof label, "%s", req->name);
@@ -397,7 +406,7 @@ void box_event(Win *w, struct desk_event *e)
 	if (!panel || panel != w)
 		return;
 	if (e->kind == DESK_EV_ACTIVATE && personal) {
-		defaults = load("defaults", 0);
+		panel_defaults();
 		draw();
 		return;
 	}
@@ -407,7 +416,15 @@ void box_event(Win *w, struct desk_event *e)
 	}
 	UiControl c[9];
 	int n = controls(c);
+	UiState before = ui;
 	int hit = ui_event(&ui, c, n, rect_make(0,0,W,H), e);
+	if (hit < 0 && ui.popup && ui.popup == before.popup) {
+		Surface s;
+		surface_init(&s, panel->buf, W, H, W);
+		Rect dirty = ui_update_popup(&s, &before, &ui, c, n);
+		if (!rect_empty(dirty)) wm_damage(panel, dirty);
+		return;
+	}
 	if (hit == CANCEL || (!hit && e->kind == DESK_EV_KEY && e->value == 1 && e->ch == 27)) {
 		dismiss();
 		return;

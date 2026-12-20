@@ -339,7 +339,13 @@ int patterns_event(const struct desk_event *e)
 		return 0;
 	UiControl c[6];
 	int n = controls(c);
+	UiState before = ui;
 	int hit = ui_event(&ui, c, n, rect_make(0,0,W,H), e);
+	if (hit < 0 && ui.popup && ui.popup == before.popup) {
+		Rect dirty = ui_update_popup(&panel->s, &before, &ui, c, n);
+		if (!rect_empty(dirty)) desk_damage(panel, dirty);
+		return PATTERNS_HANDLED;
+	}
 	int cancel = e->kind == DESK_EV_CLOSE || hit == CANCEL, apply = hit == SAVE;
 	if (hit < 0 && !cancel) {
 		draw_panel();

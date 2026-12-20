@@ -107,6 +107,27 @@ static void menus(void)
 	assert(key(ESC) == 0);
 }
 
+static void popup_damage(void)
+{
+	static unsigned char ref[H*STRIDE], dst[H*STRIDE];
+	Surface full, live;
+	surface_init(&full, ref, W, H, STRIDE);
+	surface_init(&live, dst, W, H, STRIDE);
+	ui = (UiState){.focus=POP};
+	assert(key(SPACE) == -1);
+	ui_draw(&live,&ui,c,N);
+	int keys[] = {DOWN, PGDN, END, END, HOME};
+	for (int k = 0; k < 5; k++) {
+		UiState before = ui;
+		assert(key(keys[k]) == -1);
+		Rect dirty = ui_update_popup(&live,&before,&ui,c,N);
+		if (!k) assert(dirty.y1 - dirty.y0 == 40);
+		if (k == 3) assert(rect_empty(dirty));
+		ui_draw(&full,&ui,c,N);
+		assert(!memcmp(ref,dst,sizeof dst));
+	}
+}
+
 static void paint(int bits, int open)
 {
 	static unsigned char ref[H*STRIDE], dst[H*STRIDE];
@@ -138,9 +159,22 @@ static void paint(int bits, int open)
 
 int main(void)
 {
+	palette_init();
+	for (int i = 0; i < 256; i++) {
+		const uint8_t *rgb = desk_palette[i];
+		assert(palette_nearest(rgb[0],rgb[1],rgb[2]) == i);
+	}
+	const char *tm = "\342\204\242";
+	for (int bold = 0; bold <= 1; bold++) {
+		int w = gfx_text_width(tm,bold);
+		assert(!strcmp(gfx_text_tail("A\342\204\242",w,bold),tm));
+		assert(!*gfx_text_tail(tm,w-1,bold));
+		assert(!*gfx_text_tail("Overflow",0,bold));
+	}
 	tracking();
 	lists();
 	menus();
+	popup_damage();
 	paint(1,0); paint(1,1); paint(8,0); paint(8,1);
 	puts("Native controls passed.");
 	return 0;

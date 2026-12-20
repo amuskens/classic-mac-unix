@@ -829,6 +829,34 @@ families. File-specific and custom volume icons take priority. No System
 file artwork is stored in the repository. The native folder badges, CD,
 network and SCSI device drawings are indexed pixel art.
 
+### Control artwork on the Linux desktop
+
+The desktop reads the four 16×16 vertical scrollbar arrows (up and down,
+normal and pressed) from the Quadra ROM's `CDEF 1` resource. It checks
+the resource header and bitmap checksum before using them. The checkboxes
+and radio buttons use a different approach because `CDEF 0` draws them
+with QuickDraw. A small System 7 program calls the Toolbox Control Manager
+to draw all eight combinations of type, value and pressed state. Linux
+reuses the resulting 260-byte file. It handles input, focus, labels,
+menus and list scrolling itself. No MacBox needs to run for these controls
+to work. Missing artwork falls back to native drawing.
+
+To generate this optional file locally, first build with `scripts/build.sh`
+using your own `images/quadra.rom` and `images/system753.dsk`. Install
+Retro68, hfsutils and QEMU for m68k. Set `RETRO68` to the toolchain prefix
+if it differs from `$HOME/repo/toolchain/Retro68-build/toolchain`. Then run
+
+```sh
+tools/controls/build.sh
+SKIP_KERNEL=1 SKIP_MACBOX=1 scripts/build.sh
+python3 tools/desktop/controls-test.py
+```
+
+The capture uses a temporary System disk copy. The second build includes
+`out/rom-check/widgets.bin` in the initramfs at `/usr/share/desktop/widgets.bin`.
+Rebuild the disk image to include it on hardware. Regenerate the file when
+changing the source System disk or ROM. Keep generated artwork local.
+
 ## 11. Not done yet
 
 * **Keyboard shortcuts**: no Command-key equivalents in the desktop's own

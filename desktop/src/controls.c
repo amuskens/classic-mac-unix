@@ -94,6 +94,8 @@ static void draw_list(Surface *s, const UiControl *c, int part, int ink)
 			int y = i ? b.y1-ARROW : b.y0;
 			int down = part == (i ? LINE_DOWN : LINE_UP);
 			int dim = i ? l.top == l.max : !l.top;
+			/* Share the 16-pixel ROM button border with the list frame. */
+			if (gfx_scroll_arrow(s,b.x0,y-1,i,down,dim || !enabled(c))) continue;
 			gfx_fill(s, rect_make(b.x0+1, y, BAR-1, ARROW), down ? ink : C_WHITE);
 			gfx_hline(s, b.x0, b.x1, i ? y : y+ARROW-1, ink);
 			arrow(s, b.x0+8, y+7, i, down ? C_WHITE : dim ? C_GRAY3 : ink);
@@ -170,11 +172,29 @@ static void draw_menu(Surface *s, const UiControl *c, const UiState *u)
 		int ink = i == u->cursor ? C_WHITE : C_BLACK;
 		Rect row = {b.x0+1, y, b.x1-1, y+ROW};
 		s->clip = rect_isect(clip, row);
+		if (rect_empty(s->clip)) continue;
 		if (i == u->cursor) gfx_fill(s, row, C_BLACK);
 		if (i == c->value) tick(s, b.x0+5, y+10, ink);
 		gfx_text(s, b.x0+20, y+14, item(c,i), ink, 0);
 	}
 	s->clip = clip;
+}
+Rect ui_update_popup(Surface *s, const UiState *before, const UiState *u, const UiControl *a, int n)
+{
+	const UiControl *c = find(a,n,u->popup);
+	if (!c || c->kind != UI_POPUP || before->popup != u->popup) return (Rect){0};
+	Menu m = menu_layout(c,rect_make(0,0,s->w,s->h),u->top);
+	Rect dirty = rect_inset(m.box,1), clip = s->clip;
+	if (before->top == u->top) {
+		if (before->cursor == u->cursor) return (Rect){0};
+		int old = before->cursor - m.top, pos = u->cursor - m.top;
+		dirty.y0 += m.arrows + ROW * (old < pos ? old : pos);
+		dirty.y1 = m.box.y0 + 1 + m.arrows + ROW * (1 + (old > pos ? old : pos));
+	}
+	s->clip = dirty = rect_isect(clip,dirty);
+	if (!rect_empty(dirty)) draw_menu(s,c,u);
+	s->clip = clip;
+	return dirty;
 }
 void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 {
@@ -187,6 +207,7 @@ void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 		int x = r.x0+8, y = (r.y0+r.y1)/2;
 		const char *label = c->label ? c->label : "";
 		if (c->kind == UI_FIELD) continue;
+		if (rect_empty(rect_isect(clip,rect_inset(r, c->flags & UI_DEFAULT ? -6 : -2)))) continue;
 		if (c->kind == UI_BUTTON) {
 			gfx_button(s, r, label, (down ? BUTTON_DOWN : 0) | (dim ? BUTTON_DISABLED : 0) |
 			           (c->flags & UI_DEFAULT ? BUTTON_DEFAULT : 0));
@@ -201,15 +222,17 @@ void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 			gfx_text(s, x, y+4, item(c,c->value), ink, !!(c->flags & UI_BOLD));
 		} else {
 			s->clip = rect_isect(clip, r);
-			if (c->kind == UI_CHECK) {
-				Rect b = rect_make(x-7, y-7, 14, 14);
-				gfx_fill(s, b, down ? C_BLACK : C_WHITE);
-				gfx_frame(s, b, ink);
-				if (c->value) tick(s, x-5, y, down ? C_WHITE : ink);
-			} else {
-				gfx_disc(s, x, y, 6, down ? C_BLACK : C_WHITE);
-				gfx_circle(s, x, y, 6, ink);
-				if (c->value) gfx_disc(s, x, y, 3, down ? C_WHITE : ink);
+			if (!gfx_toggle(s,x-8,y-8,c->kind == UI_RADIO,c->value,down,ink)) {
+				if (c->kind == UI_CHECK) {
+					Rect b = rect_make(x-7, y-7, 14, 14);
+					gfx_fill(s, b, down ? C_BLACK : C_WHITE);
+					gfx_frame(s, b, ink);
+					if (c->value) tick(s, x-5, y, down ? C_WHITE : ink);
+				} else {
+					gfx_disc(s, x, y, 6, down ? C_BLACK : C_WHITE);
+					gfx_circle(s, x, y, 6, ink);
+					if (c->value) gfx_disc(s, x, y, 3, down ? C_WHITE : ink);
+				}
 			}
 			gfx_text(s, x+12, y+4, label, ink, !!(c->flags & UI_BOLD));
 		}

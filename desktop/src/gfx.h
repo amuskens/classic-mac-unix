@@ -55,6 +55,10 @@ extern uint8_t desk_palette[256][3];
 extern int gfx_screen_bits;
 void palette_init(void);
 int gfx_rom_fonts(void);
+/* Draw a 16x16 ROM arrow or locally captured Toolbox control.
+ * Return zero if its bitmap is unavailable, for native fallback. */
+int gfx_toggle(Surface *s, int x, int y, int radio, int checked, int pressed, int ink);
+int gfx_scroll_arrow(Surface *s, int x, int y, int down, int pressed, int dim);
 void gfx_fixed_cells(void);
 int palette_nearest(int r, int g, int b);
 /* Named colours, filled in by palette_init(). */
@@ -87,6 +91,8 @@ int gfx_text(Surface *s, int x, int y, const char *str, uint8_t c, int bold);
 int gfx_text_n(Surface *s, int x, int y, const char *str, int n, uint8_t c, int bold);
 int gfx_text_width(const char *str, int bold);
 int gfx_text_width_n(const char *str, int n, int bold);
+/* Longest suffix fitting width pixels. Preserves the UTF-8 trademark. */
+const char *gfx_text_tail(const char *text, int width, int bold);
 /* Text scaled by an integer factor (clock digits). */
 int gfx_text_scaled(Surface *s, int x, int y, const char *str, uint8_t c, int bold, int scale);
 

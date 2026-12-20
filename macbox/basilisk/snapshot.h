@@ -49,7 +49,7 @@ void *snapshot_scratch_addr(void);	// fixed address for ScratchMem when restorin
 bool snapshot_restoring(void);
 bool snapshot_restore_prepare(uint8 *scratch_base, uint32 scratch_size);	// after InitAll + prctl
 void snapshot_resume(void);			// never returns
-void snapshot_emulop_done(uint16 opcode, struct M68kRegisters *r);	// after every EMUL_OP
+void snapshot_emulop_done(uint16 opcode, struct M68kRegisters *r);	// after a top-level idle EMUL_OP
 
 // video_fbdev.cpp hooks: where to map the screen (restore), headless mode
 bool snapshot_headless(void);

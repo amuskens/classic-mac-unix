@@ -16,6 +16,18 @@ def check(msg, ok):
         raise AssertionError(msg)
 
 
+def bitmap(frame, x, y):
+    """Pack a native 16x16 monochrome control for comparison with its source."""
+    w, _, pixels = frame
+    result = bytearray()
+    for j in range(y, y + 16):
+        row = 0
+        for i in range(x, x + 16):
+            row = (row << 1) | (pixels[3*(j*w+i)] < 128)
+        result.extend(row.to_bytes(2, "big"))
+    return bytes(result)
+
+
 try:
     check("Boot", d.wait_for(lambda: "rcS: done" in d.log_text(), 240, 1))
     d.serial().sendall(b"\n")
@@ -23,7 +35,22 @@ try:
     d.ptr_home()
     d.sh("su mac -c 'desk box-settings p-SimpleText SimpleText 0 yes'")
     time.sleep(1)
-    d.screen("box")
+    frame = d.screen("box")
+    art = Path("out/rom-check/widgets.bin")
+    rom = Path("images/quadra.rom")
+    up = None
+    if rom.is_file():
+        with rom.open("rb") as f:
+            if f.read(4) == bytes.fromhex("f1acad13"):
+                f.seek(0x79458)
+                up = f.read(32)
+    widgets = art.read_bytes() if up and art.exists() else None
+    if widgets:
+        check("Toolbox radio button", bitmap(frame, 136, 98) == widgets[100:132])
+        d.ptr_to(180, 106)  # Hold the label so the pointer stays outside the artwork.
+        d.press()
+        check("Toolbox pressed radio button", bitmap(d.screen("radio-down"), 136, 98) == widgets[228:260])
+        d.release()
     d.click(270, 172)
     d.screen("depth")
     d.key("down")
@@ -58,7 +85,16 @@ try:
     d.key("tab")
     d.key("spc")
     time.sleep(1)
-    d.screen("checked")
+    frame = d.screen("checked")
+    if widgets:
+        check("Toolbox checked box", bitmap(frame, 126, 254) == widgets[36:68])
+        d.ptr_to(222, 262)
+        d.press()
+        check("Toolbox pressed checkbox", bitmap(d.screen("check-down"), 126, 254) == widgets[164:196])
+        d.ptr_to(222, 284)  # Release outside the box to cancel.
+        d.release()
+    if up:
+        check("ROM scrollbar arrow", bitmap(frame, 497, 143) == up)
     check("Scroll to last item and toggle", d.sh("cat /home/mac/.snapshot-preferences/Test9").strip() == "1")
     d.key("shift-tab")
     d.key("pgup")

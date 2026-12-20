@@ -36,6 +36,11 @@ def join(key, save=False):
     return d.sh("bluescsi-wifi status")
 
 
+def password_field(frame):
+    w, _, pix = frame
+    return b"".join(pix[3*(y*w+297):3*(y*w+390)] for y in range(284, 298))
+
+
 try:
     check("Boot", d.wait_for(lambda: "rcS: done" in d.log_text(), 300, 1))
     d.serial().sendall(b"\n")
@@ -89,13 +94,13 @@ try:
     d.screen("scan")
     d.click(273, 151)
     d.type("erase123")
+    field = password_field(d.screen("before-switch"))
+    check("Password field populated before switching tabs", field.count(0) > 3*14 and 255 in field)
     d.click(265, 89)
     d.click(485, 89)
     time.sleep(1)
-    w, h, pix = d.screen("returned")
     # Blank password field after changing tabs. No text or caret.
-    check("Clear password on tab switch", len(set(b"".join(
-        pix[3*(y*w+297):3*(y*w+390)] for y in range(284, 298)))) == 1)
+    check("Clear password on tab switch", password_field(d.screen("returned")) == b"\xff" * len(field))
     check("Bad key rejected", "Join failed" in join("badpass1"))
     d.screen("rejected")
     check("Panel join", "Orchard Lab" in join("test1234", save=True))

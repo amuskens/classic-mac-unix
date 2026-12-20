@@ -23,8 +23,15 @@ typedef struct Client {
 static Client *clients[MAX_CLIENTS];
 static Win front;
 static Surface screen;
+static int damages;
+static Rect last_damage;
 Win *wm_front(void) { return &front; }
-void wm_damage(Win *w, Rect r) {}
+void wm_damage(Win *w, Rect r)
+{
+	assert(w == &front);
+	last_damage = r;
+	damages++;
+}
 void wm_select(Win *w) {}
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, Client *cl, int kind) { return NULL; }
@@ -38,6 +45,78 @@ static void check_input(Client *c, int expected)
 	sound_packet(c, &p);
 	assert(p.frames == DESK_FRAMES);
 	for (int i = 0; i < p.frames; i++) assert(p.samples[i] == expected);
+}
+
+static void check_damage(Rect expected)
+{
+	static uint8_t before[SOUND_W * SOUND_H];
+	assert(damages == 1 && !memcmp(&last_damage, &expected, sizeof expected));
+	memcpy(before, front.buf, sizeof before);
+	sound_draw(1);
+	assert(!memcmp(before, front.buf, sizeof before));
+	damages = 0;
+}
+
+static void check_panel(void)
+{
+	static uint8_t panel[SOUND_W * SOUND_H];
+	palette_init();
+	sound_ui = (UiState){0};
+	sound.panel = &front;
+	front.buf = panel;
+	sound.input_peak = sound.output_peak = 0;
+	sound_draw(1);
+	Rect all = rect_make(0, 0, SOUND_W, SOUND_H);
+	check_damage(all);
+	for (int i = 0; i < 50; i++) sound_tick(2000 + i * 100);
+	assert(!damages);
+	sound.output_peak = 128;
+	sound_draw(0);
+	check_damage(rect_make(268, 40, 106, 11));
+	sound.output_peak = 111;
+	sound_draw(0);
+	assert(!damages); /* Still twelve bars. */
+	sound.output_peak = 110;
+	sound_draw(0);
+	check_damage(rect_make(367, 40, 7, 11));
+	sound.input_peak = 1;
+	sound_draw(0);
+	check_damage(rect_make(268, 147, 7, 11));
+	sound.input_peak = 0;
+	sound_draw(0);
+	check_damage(rect_make(268, 147, 7, 11));
+
+	sound_event(&(struct desk_event){.kind=DESK_EV_MOUSE_DOWN, .x=100, .y=45});
+	check_damage(rect_make(96, 37, 154, 17));
+	sound_event(&(struct desk_event){.kind=DESK_EV_MOUSE_MOVE, .x=245, .y=45});
+	check_damage(rect_make(96, 37, 154, 17));
+	sound_event(&(struct desk_event){.kind=DESK_EV_MOUSE_UP, .x=245, .y=45});
+	assert(!damages && !sound.drag && sound.volume == 100);
+	sound_event(&(struct desk_event){.kind=DESK_EV_MOUSE_DOWN, .x=100, .y=152});
+	check_damage(rect_make(96, 144, 154, 17));
+	sound_event(&(struct desk_event){.kind=DESK_EV_MOUSE_UP, .x=245, .y=152, .value=DESK_CANCEL});
+	assert(!damages && !sound.drag && sound.gain == 0);
+
+	sound.ready = 1;
+	sound.input = INPUT_MIC;
+	sound_draw(0);
+	check_damage(all);
+	sound.permission = -1;
+	sound_draw(0);
+	check_damage(all);
+	sound_disconnect(7000);
+	sound_draw(0);
+	check_damage(all);
+	sound_event(&(struct desk_event){.kind=DESK_EV_CLOSE});
+	assert(!sound.panel);
+	puts("PASS: idle Sound panel, meter and slider damage, device and permission redraw");
+}
+
+static void check_silence(int fd, uint8_t *block, int kind)
+{
+	assert(recv(fd, block, PACKET, MSG_DONTWAIT) == PACKET);
+	assert(block[0] == kind);
+	for (int i = 1; i < PACKET; i++) assert(block[i] == 128);
 }
 
 int main(void)
@@ -70,9 +149,15 @@ int main(void)
 	assert(sound.input == INPUT_MIC);
 	check_input(&a, 128);
 	assert(!sound.owner);
+	sound.next = 0;
+	sound_tick(now_ms());
+	check_silence(fd[1], block, 'A');
 	sound.permission = 1;
 	check_input(&a, 128);
 	assert(sound.owner == a.pid);
+	sound.next = 0;
+	sound_tick(now_ms());
+	check_silence(fd[1], block, 'M');
 	memset(sound.mic, 177, sizeof sound.mic);
 	sound.count = 2;
 	check_input(&b, 128);
@@ -81,6 +166,11 @@ int main(void)
 	front.shaded = 0;
 	check_input(&a, 177);
 	assert(sound.count == 1);
+	sound.gain = 200;
+	check_input(&a, 226);
+	assert(!sound.count);
+	sound.count = 1;
+	sound.gain = 100;
 	front.cl = &b;
 	check_input(&b, 128);
 	assert(!sound.count && sound.owner == b.pid);
@@ -107,6 +197,8 @@ int main(void)
 	for (int i = 0; i < DESK_FRAMES; i++) assert(block[i] == 128);
 	close(fd[0]);
 	close(fd[1]);
+	quadra_pcm = -1;
+	check_panel();
 	puts("PASS: audio mixing, clipping, consent and foreground capture");
 	return 0;
 }

@@ -173,6 +173,11 @@ if [ "${LINUX_APPS:-1}" = 1 ]; then
 fi
 # Optional extra binaries (e.g. macbox) built for m68k
 if [ -d "$OUT/rootfs-extra" ]; then rsync -a "$OUT/rootfs-extra/" "$ROOT/"; fi
+# Optional, locally generated System 7 control bitmaps. Keep these out
+# of the binary and the source tree, just like the user-supplied ROM.
+if [ -f "$SRC/images/quadra.rom" ] && [ -f "$OUT/rom-check/widgets.bin" ]; then
+    install -D -m 644 "$OUT/rom-check/widgets.bin" "$ROOT/usr/share/desktop/widgets.bin"
+fi
 # Owners and modes: root, except home folders; doas and passwd set-user-ID
 sh "$SRC/tools/accounts/rootfs-perms.sh" "$ROOT"
 cd "$ROOT"

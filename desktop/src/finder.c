@@ -457,6 +457,13 @@ static int hit(View *v, int x, int y)
 {
 	if (v != views && (y < heading() || y >= bottom(v)))
 		return -1;
+	/* Small icons and lists have fixed cells, even with a custom text size. */
+	if (v != views && v->mode != F_ICONS) {
+		int c = columns(v), width = (v->win->s.w - 16) / c;
+		if (x < 0 || x >= c * width) return -1;
+		int n = (v->scroll + (y - heading()) / rowheight(v)) * c + x / width;
+		return n >= 0 && n < v->count ? n : -1;
+	}
 	for (int k = v->count - 1; k >= 0; k--)
 		if (rect_contains(cell(v, k), x, y))
 			return k;
@@ -480,6 +487,17 @@ static void field_text(Surface *s, int x, int y, int width, const char *value, i
 	finder_label(s, x, y, label, fg);
 }
 static Rect panel(Surface *s) { return rect_make((s->w - 360) / 2, (s->h - 126) / 2, 360, 126); }
+static Rect draw_input(View *v)
+{
+	Surface *s = &v->win->s;
+	Rect r = panel(s);
+	Rect field = rect_make(r.x0 + 15, r.y0 + 40, 330, 24);
+	box(s, field.x0, field.y0, 330, 24, v->replace ? C_BLACK : C_WHITE);
+	const char *p = gfx_text_tail(v->input, 312, 0);
+	int end = gfx_text(s, r.x0 + 20, r.y0 + 56, p, v->replace ? C_WHITE : C_BLACK, 0);
+	if (!v->replace) gfx_vline(s, end + 1, r.y0 + 44, r.y0 + 60, C_BLACK);
+	return rect_isect(field, s->clip);
+}
 static void draw_region(View *v, Rect dirty)
 {
 	Surface *s = &v->win->s;
@@ -493,7 +511,7 @@ static void draw_region(View *v, Rect dirty)
 		patterns_paint(s);
 	} else {
 		gfx_fill(s, all, C_WHITE);
-		if (dirty.y0 < heading()) {
+		if (dirty.y0 < heading()-3) {
 			struct statvfs fs;
 			snprintf(text, sizeof text, "%d item%s", v->count, v->count == 1 ? "" : "s");
 			int baseline = 16 + scaled(10) - 10;
@@ -509,8 +527,8 @@ static void draw_region(View *v, Rect dirty)
 				field_text(s, space, baseline, w - space - 8, text, C_BLACK);
 			}
 			gfx_hline(s, 0, w, heading()-4, C_BLACK);
-			gfx_hline(s, 0, w, heading()-2, C_GRAY4);
 		}
+		gfx_hline(s, 0, w, heading()-2, C_GRAY4);
 		if (v->scroll > limit(v))
 			v->scroll = limit(v);
 		if (v->scroll < 0)
@@ -518,6 +536,8 @@ static void draw_region(View *v, Rect dirty)
 		box(s, w - 16, heading()-3, 16, h - heading()+3 - DESK_GROW_SIZE, C_GRAY2);
 		for (int k = 0; k < 2; k++) {
 			int y = k ? h - 16 - DESK_GROW_SIZE : heading()-3;
+			if (gfx_scroll_arrow(s, w - 16, y, k, 0, k ? v->scroll >= limit(v) : !v->scroll))
+				continue;
 			box(s, w - 16, y, 16, 16, C_WHITE);
 			for (int j = 0; j < 5; j++)
 				gfx_hline(s, w - 8 - j, w - 7 + j, y + (k ? 10 - j : 5 + j), C_BLACK);
@@ -535,7 +555,16 @@ static void draw_region(View *v, Rect dirty)
 		}
 		gfx_set_clip(s, rect_isect(dirty, rect_make(0, heading(), w - 16, bottom(v) - heading())));
 	}
-	for (int n = 0; n < v->count; n++) {
+	/* Skip off-screen rows without walking the directory. Free-position
+	 * icons still need their original order for overlapping cells. */
+	int first = 0, end = v->count;
+	if (v != views && v->mode != F_ICONS && !rect_empty(s->clip)) {
+		int c = columns(v), h = rowheight(v);
+		first = (v->scroll + (s->clip.y0 - heading()) / h) * c;
+		int past = (v->scroll + (s->clip.y1 - 1 - heading()) / h + 1) * c;
+		if (end > past) end = past;
+	}
+	for (int n = first; n < end; n++) {
 		Item *i = v->items + n;
 		Rect r = cell(v, n);
 		if (rect_empty(rect_isect(r, s->clip)))
@@ -612,15 +641,8 @@ static void draw_region(View *v, Rect dirty)
 			gfx_text(s, x + 15, yy, name, C_BLACK, 0);
 			yy += 18;
 		}
-		if (v->dialog != F_INFO && v->dialog != F_EMPTY && v->dialog != F_OPTIONS) {
-			box(s, x + 15, y + 40, 330, 24, v->replace ? C_BLACK : C_WHITE);
-			const char *p = v->input;
-			while (gfx_text_width(p, 0) > 312)
-				p++;
-			gfx_text(s, x + 20, y + 56, p, v->replace ? C_WHITE : C_BLACK, 0);
-			if (!v->replace)
-				gfx_vline(s, x + 21 + gfx_text_width(p, 0), y + 44, y + 60, C_BLACK);
-		}
+		if (v->dialog != F_INFO && v->dialog != F_EMPTY && v->dialog != F_OPTIONS)
+			draw_input(v);
 		if (v->dialog == F_INFO && v->box_info) {
 			gfx_button(s, rect_make(x + 15, y + 90, 114, 22), "MacBox...", 0);
 		}
@@ -1176,18 +1198,17 @@ static int next_match(int start, int step)
 	}
 	return -1;
 }
-static void draw_command(void)
+static void draw_command(int initial)
 {
 	View *v = &command;
 	Surface *s = &v->win->s;
 	Rect all = rect_make(0, 0, s->w, s->h);
-	gfx_fill(s, all, C_WHITE);
+	Rect dirty = initial ? all : rect_make(0,0,s->w,65);
+	gfx_fill(s, dirty, C_WHITE);
 	box(s, 12, 12, 376, 25, C_WHITE);
-	const char *p = v->input;
-	while (gfx_text_width(p, 0) > 360)
-		p++;
-	gfx_text(s, 18, 29, p, C_BLACK, 0);
-	gfx_vline(s, 19 + gfx_text_width(p, 0), 16, 33, C_BLACK);
+	const char *p = gfx_text_tail(v->input, 360, 0);
+	int end = gfx_text(s, 18, 29, p, C_BLACK, 0);
+	gfx_vline(s, end + 1, 16, 33, C_BLACK);
 	int search = v->dialog == F_SEARCH;
 	char name[256];
 	fit(name,
@@ -1196,11 +1217,13 @@ static void draw_command(void)
 		       : "Enter a folder path, such as / or ~/Documents",
 	    365);
 	gfx_text(s, 15, 57, name, C_BLACK, 1);
-	gfx_text(s, 15, 87, search ? "Up / Down to browse matches" : "Relative paths start in this folder",
-		 C_GRAY5, 0);
-	gfx_button(s, rect_make(252, 69, 67, 24), "Cancel", 0);
-	gfx_button(s, rect_make(326, 69, 62, 24), search ? "Open" : "Go", BUTTON_DEFAULT);
-	desk_damage(v->win, all);
+	if (initial) {
+		gfx_text(s, 15, 87, search ? "Up / Down to browse matches" : "Relative paths start in this folder",
+			 C_GRAY5, 0);
+		gfx_button(s, rect_make(252, 69, 67, 24), "Cancel", 0);
+		gfx_button(s, rect_make(326, 69, 62, 24), search ? "Open" : "Go", BUTTON_DEFAULT);
+	}
+	desk_damage(v->win, dirty);
 }
 static void show_command(View *from, int cmd)
 {
@@ -1218,7 +1241,7 @@ static void show_command(View *from, int cmd)
 		scan(v);
 	v->dialog = cmd;
 	match = 0;
-	draw_command();
+	draw_command(1);
 }
 static void command_event(struct desk_event e)
 {
@@ -1293,7 +1316,7 @@ static void command_event(struct desk_event e)
 		if (search)
 			match = next_match(-1, 1);
 	}
-	draw_command();
+	draw_command(0);
 }
 
 #include "finder_network.h"
@@ -1497,7 +1520,7 @@ static void action(View *v, int cmd)
 		break;
 	}
 }
-static void key(View *v, struct desk_event e)
+static void key(View *v, struct desk_event e, Rect *dirty)
 {
 	if (v->dialog) {
 		if (e.code == KEY_ESC)
@@ -1517,10 +1540,13 @@ static void key(View *v, struct desk_event e)
 				v->input[len] = e.ch;
 				v->input[len + 1] = 0;
 			}
-		}
+			/* The opaque field covers the previous text and caret. */
+			desk_damage(v->win, draw_input(v));
+			*dirty = (Rect){0};
+		} else *dirty = (Rect){0};
 		return;
 	}
-	if (size_key(e)) return;
+	if (size_key(e)) { *dirty = (Rect){0}; return; }
 	if (e.mods & DESK_MOD_META) {
 		if (e.value == 1 && e.mods & DESK_MOD_SHIFT) {
 			int cmd = e.code == KEY_DOT ? F_UNIX
@@ -1563,17 +1589,26 @@ static void key(View *v, struct desk_event e)
 			close_view(v);
 		else if (e.code <= KEY_MAX && cmds[e.code] && e.value == 1)
 			action(v, cmds[e.code]);
+		else *dirty = (Rect){0};
 		return;
 	}
 	if (e.code == KEY_ENTER)
 		action(v, F_RENAME);
-	else if (e.code == KEY_PAGEUP)
-		v->scroll -= page(v);
-	else if (e.code == KEY_PAGEDOWN)
-		v->scroll += page(v);
-	else if (e.code == KEY_ESC)
-		select_one(v, -1);
-	else if (e.code == KEY_UP || e.code == KEY_DOWN || e.code == KEY_LEFT || e.code == KEY_RIGHT) {
+	else if (e.code == KEY_PAGEUP || e.code == KEY_PAGEDOWN) {
+		if (v == views) { *dirty = (Rect){0}; return; }
+		int pos = v->scroll + (e.code == KEY_PAGEUP ? -page(v) : page(v));
+		if (pos < 0) pos = 0;
+		if (pos > limit(v)) pos = limit(v);
+		if (pos == v->scroll) *dirty = (Rect){0};
+		v->scroll = pos;
+	} else if (e.code == KEY_ESC) {
+		*dirty = (Rect){0};
+		for (int n = 0; n < v->count; n++)
+			if (v->items[n].selected) {
+				*dirty = rect_union(*dirty, cell(v,n));
+				v->items[n].selected = 0;
+			}
+	} else if (e.code == KEY_UP || e.code == KEY_DOWN || e.code == KEY_LEFT || e.code == KEY_RIGHT) {
 		Item *i = selected(v);
 		int c = v == views ? 1 : columns(v);
 		int n = i ? (int)(i - v->items) + (e.code == KEY_UP	? -c
@@ -1581,14 +1616,21 @@ static void key(View *v, struct desk_event e)
 						   : e.code == KEY_LEFT ? -1
 									: 1)
 			  : 0;
-		if (n >= 0 && n < v->count) {
-			select_one(v, n);
-			if (n / c < v->scroll)
-				v->scroll = n / c;
-			else if (n / c >= v->scroll + page(v))
-				v->scroll = n / c - page(v) + 1;
+		*dirty = (Rect){0};
+		if (n < 0 || n >= v->count) return;
+		int old = v->scroll;
+		if (v != views) {
+			if (n / c < v->scroll) v->scroll = n / c;
+			else if (n / c >= v->scroll + page(v)) v->scroll = n / c - page(v) + 1;
 		}
-	}
+		for (int j = 0; j < v->count; j++) {
+			if (v->items[j].selected != (j == n)) {
+				v->items[j].selected = j == n;
+				*dirty = rect_union(*dirty, cell(v, j));
+			}
+		}
+		if (old != v->scroll) *dirty = (Rect){0, heading()-3, v->win->s.w, v->win->s.h};
+	} else *dirty = (Rect){0};
 }
 #include "finder_dock.h"
 /* Only Finder knows whether the pointer is over a folder. The compositor
@@ -1932,11 +1974,13 @@ int desk_finder_main(void)
 		case DESK_EV_MENU:
 			action(v, e.code);
 			break;
-		case DESK_EV_KEY:
-			if (!e.value)
-				continue;
-			key(v, e);
-			break;
+		case DESK_EV_KEY: {
+			if (!e.value) continue;
+			Rect dirty = rect_make(0, 0, v->win->s.w, v->win->s.h);
+			key(v, e, &dirty);
+			if (v->win && !rect_empty(dirty)) draw_region(v, dirty);
+			continue;
+		}
 		case DESK_EV_MOUSE_MOVE:
 			if (v->thumb) {
 				int travel = v->win->s.h - heading()-45 - DESK_GROW_SIZE;
@@ -1945,7 +1989,10 @@ int desk_finder_main(void)
 				if (delta > travel) delta = travel;
 				if (travel > 0) {
 					int next = (delta*limit(v) + travel/2)/travel;
-					if (v->scroll != next) { v->scroll = next; draw(v); }
+					if (v->scroll != next) {
+						v->scroll = next;
+						draw_region(v, (Rect){0, heading()-3, v->win->s.w, v->win->s.h});
+					}
 				}
 			} else spring_move(v, e);
 			continue;

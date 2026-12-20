@@ -182,7 +182,7 @@ static void user_draw(Surface *s)
 		}
 		const char *label;
 		for (int i = 0; i < 4; i++) {
-			char *p = user_field(i, &label);
+			const char *p = user_field(i, &label);
 			if (!p) break;
 			int y = 55+i*29;
 			gfx_text(s, 16, y+15, label, C_BLACK, 1);
@@ -194,11 +194,11 @@ static void user_draw(Surface *s)
 				mask[strlen(p)] = 0;
 				p = mask;
 			}
-			while (gfx_text_width(p, 0) > 235) p++;
-			gfx_text(s, 150, y+15, p, C_BLACK, 0);
+			p = gfx_text_tail(p, 235, 0);
+			int end = gfx_text(s, 150, y+15, p, C_BLACK, 0);
 			if (i == users.field) {
 				gfx_frame(s, rect_inset(r, -2), C_BLACK);
-				gfx_vline(s, 151+gfx_text_width(p, 0), y+4, y+18, C_BLACK);
+				gfx_vline(s, end+1, y+4, y+18, C_BLACK);
 			}
 		}
 		if (page == U_LOCK || page == U_LOGIN || page == U_SWITCH) {

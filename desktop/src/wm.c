@@ -1036,6 +1036,22 @@ static void paint(Rect r)
 
 void wm_redraw_all(void) { paint(screen_rect()); }
 
+static int area(Rect r) { return (r.x1-r.x0) * (r.y1-r.y0); }
+
+/* A small move used to draw most of the window twice, directly into
+ * VRAM on 8-bit Macs. Combine nearby updates, but never pay to paint
+ * a wide gap after a large jump. Compare only the on-screen portions. */
+static void paint_pair(Rect a, Rect b)
+{
+	a = rect_isect(a, screen_rect());
+	b = rect_isect(b, screen_rect());
+	if (rect_empty(a)) { paint(b); return; }
+	if (rect_empty(b)) { paint(a); return; }
+	Rect both = rect_union(a, b);
+	if (area(both) <= area(a) + area(b)) paint(both);
+	else { paint(a); paint(b); }
+}
+
 /* ------------------------------------------------------------- windows */
 
 /* An uncapped emulator can run several guest seconds per host second.
@@ -1363,13 +1379,11 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) return;
 	int preview = shape->h.type == DESK_PREVIEW;
 	if (preview && (w->phase != WM_STARTING || shape->count > 1 || shape->closing)) return;
-	Rect dirty = {0};
-	for (int i = 0; i < w->nrects; i++)
-		dirty = rect_union(dirty, w->rects[i]);
+	Rect old = window_area(w), current = {0};
 	w->nrects = 0;
 	if (shape->closing) {
 		if (wm_front() == w) {
-			motion_start(dirty, w->origin, 0);
+			motion_start(old, w->origin, 0);
 			release_input(w);
 			for (int k = 0; k < wm_nwins; k++)
 				if (wm_wins[k] != w && !wm_wins[k]->phase && here(wm_wins[k])) {
@@ -1393,7 +1407,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 			Rect r = rect_isect(desk, (Rect){d->left, d->top, d->right, d->bottom});
 			if (rect_empty(r)) continue;
 			w->rects[w->nrects++] = r;
-			dirty = rect_union(dirty, r);
+			current = rect_union(current, r);
 		}
 		if (w->phase && !preview) {
 			w->phase = WM_VISIBLE;
@@ -1408,12 +1422,13 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 			} else wm_select(w);
 		}
 	}
-	if (!preview && !w->phase && here(w) && w == wm_front() && !rect_empty(window_area(w)) &&
+	if (!preview && !w->phase && here(w) && w == wm_front() && !rect_empty(current) &&
 	    rect_empty(w->origin)) {
 		w->origin = icon_area(w);
-		motion_start(w->origin, window_area(w), w->id);
+		motion_start(w->origin, current, w->id);
 	}
-	paint(overview ? screen_rect() : dirty);
+	if (overview) wm_redraw_all();
+	else paint_pair(old, current);
 	update_cursor_visibility();
 }
 
@@ -1478,8 +1493,7 @@ void wm_move(Win *w, int x, int y)
 	clamp_origin(w, &x, &y);
 	Rect old = win_bounds(w);
 	w->content = rect_make(x, y, w->bw, w->bh);
-	paint(old);
-	paint(win_bounds(w));
+	paint_pair(old, win_bounds(w));
 	update_cursor_visibility();
 }
 
@@ -1729,8 +1743,7 @@ static void set_menu_hit(Menu *m, int k, uint32_t now)
 	m->hit = k;
 	page.turned = 0;
 	page.due = now + PAGE_MS;
-	if (old != -1) paint(item_rect(m, old));
-	if (k != -1) paint(item_rect(m, k));
+	paint_pair(old == -1 ? (Rect){0} : item_rect(m, old), k == -1 ? (Rect){0} : item_rect(m, k));
 }
 
 static void menu_track(uint32_t now)
@@ -2031,6 +2044,18 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 	plat_event(w, &ev);
 }
 
+/* Changing the hover never reflows the Dock. At narrow pitches or
+ * on a bouncing launch tile even the icon keeps its size. */
+static Rect hover_damage(void)
+{
+	if (hover < 0) return (Rect){0};
+	Dock d;
+	dock_layout(&d);
+	if (hover >= d.n || d.pitch <= 34 || hover == d.launch) return d.tip;
+	Rect tile = rect_make(tile_center(&d, hover) - d.pitch/2, d.box.y0, d.pitch, 47);
+	return rect_union(tile, d.tip);
+}
+
 static void pointer_moved(uint32_t now)
 {
 	if (overview) { ov_pointer(); cursor_update(); return; }
@@ -2093,9 +2118,13 @@ static void pointer_moved(uint32_t now)
 		if (wm_ptr_y < wm_screen->h - 67)
 			reveal = 0;
 		int hit = dock_hit(wm_ptr_x, wm_ptr_y);
-		if (old_reveal != reveal || hit != hover) {
+		if (old_reveal != reveal) {
 			hover = hit;
 			paint(dock_area());
+		} else if (hit != hover) {
+			Rect old = hover_damage();
+			hover = hit;
+			paint_pair(old, hover_damage());
 		}
 		if (!overview && hit < 0 && f && !f->shaded && (f->flags & DESK_WF_RAW) &&
 		    rect_contains(f->content, wm_ptr_x, wm_ptr_y))

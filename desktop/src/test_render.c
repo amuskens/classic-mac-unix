@@ -433,6 +433,19 @@ int main(int argc, char **argv)
 	check_consistent("after drag");
 	shot(dir, "05-dragged");
 
+	/* A short move exposes two strips of background. The resting pointer
+	 * must survive repainting the overlap between the old and new titles. */
+	Rect at = note->content;
+	submitted = 0;
+	wm_move(note, at.x0 + 8, at.y0 + 4);
+	printf("window move: %u pixels submitted for an 8x4 offset\n", submitted);
+	CHECK(submitted <= (note->bw + 3 + 8) * (note->bh + TITLE_H + 2 + 4),
+	      "small move paints the overlap once");
+	CHECK(!memcmp(visible, scr.pix, sizeof visible), "small move presents all damage");
+	check_consistent("small move");
+	wm_move(note, at.x0, at.y0);
+	check_consistent("move back");
+
 	/* the Mac changes its palette: pixel values now mean other colours */
 	uint8_t rgb[256 * 3];
 	for (int i = 0; i < 256; i++) {
@@ -650,6 +663,16 @@ int main(int argc, char **argv)
 	wm_shape(app, &shape);
 	CHECK(pix[60*W+48] != C_RED && pix[599*W+799] != C_RED, "old window locations restored");
 	check_consistent("app moved");
+	move_to(300, 250, &t);
+	shape.rects[0] = (struct desk_rect){ 564, 392, 782, 502 };
+	submitted = 0;
+	wm_shape(app, &shape);
+	printf("MacBox move: %u pixels submitted for two distant positions\n", submitted);
+	CHECK(submitted <= 2 * 218 * 110, "moving a single MacBox window skips the gap");
+	CHECK(!memcmp(visible, scr.pix, sizeof visible), "MacBox move presents all damage");
+	check_consistent("MacBox move");
+	shape.rects[0] = (struct desk_rect){ 32, 100, 250, 210 };
+	wm_shape(app, &shape);
 	move_to(mac->content.x1 - 20, mac->content.y1 - 20, &t);
 	wm_button(0, 1, t += 16);
 	wm_button(0, 0, t += 16);
@@ -1029,22 +1052,37 @@ int main(int argc, char **argv)
 	/* Keep one-pixel details all the way to the last row of the large
 	 * icon. A transparent pixel in the pattern must show the Dock. */
 	move_to(20, 40, &t);
+	scr.w = 640;
+	scr.h = 480;
+	wm_redraw_all();
 	struct desk_dock_item pin = {.name = "Fine detail"};
 	memset(pin.mask, 255, sizeof pin.mask);
 	for (int k = 0; k < 32*32; k++)
 		pin.pixels[k] = (k & 1) ? C_WHITE : C_BLACK;
 	pin.mask[127] &= ~1;
 	wm_pin(&pin);
-	int border = W/2;
-	while (border > 0 && pix[(H-47)*W+border-1] == C_BLACK) border--;
+	int border = scr.w/2;
+	while (border > 0 && pix[(scr.h-47)*W+border-1] == C_BLACK) border--;
 	int px = border + 5 + 3*42 + 21 - 16;
-	uint8_t *row = pix + (H-8)*W + px;
+	uint8_t *row = pix + (scr.h-8)*W + px;
 	CHECK(row[0] == C_BLACK && row[1] == C_WHITE && row[30] == C_BLACK &&
 	      row[31] == C_GRAY2, "large Dock icon detail and mask");
-	move_to(px+16, H-20, &t);
+	submitted = 0;
+	move_to(px+16, scr.h-20, &t);
+	printf("Dock entry: %u pixels submitted\n", submitted);
+	CHECK(submitted < scr.w * 16, "pointer entry repaints only the hovered tile and label");
+	CHECK(!memcmp(visible, scr.pix, sizeof visible), "hover presents all damage");
 	CHECK(row[1] != C_WHITE && row[1] != C_BLACK, "smooth Dock enlargement");
 	check_dock_name(px+16, 3, pin.name);
 	check_consistent("hover enlarged Dock icon");
+	submitted = 0;
+	move_to(px+16-42, scr.h-20, &t);
+	printf("Dock crossing: %u pixels submitted\n", submitted);
+	CHECK(submitted < scr.w * 20, "crossing to the next tile repaints only two slots and labels");
+	CHECK(row[1] == C_WHITE, "crossing restores the old tile");
+	CHECK(!memcmp(visible, scr.pix, sizeof visible), "crossing presents all damage");
+	check_consistent("crossing Dock tiles");
+	move_to(px+16, scr.h-20, &t);
 	wm_pin(&(struct desk_dock_item){0});
 	strcpy(pin.name, "Updated");
 	wm_pin(&pin);
@@ -1052,6 +1090,9 @@ int main(int argc, char **argv)
 	move_to(20, 40, &t);
 	CHECK(row[1] == C_WHITE, "hover restores original Dock pixels");
 	wm_pin(&(struct desk_dock_item){0});
+	scr.w = W;
+	scr.h = H;
+	wm_redraw_all();
 	/* The Dock is centered. Finder is the leftmost tile, Trash the
 	 * rightmost. Measure the border so other running apps do not matter. */
 	int left = W/2;

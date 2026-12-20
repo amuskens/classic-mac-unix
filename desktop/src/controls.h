@@ -29,6 +29,9 @@ typedef struct {
  * UI_LIST has 20px rows and a 1px frame, r height = rows*20+2.
  * Draw after other panel contents so a popup may cover them. */
 void ui_draw(Surface *s, const UiState *ui, const UiControl *controls, int n);
+/* For a menu that stayed open over unchanged contents. Repaint only
+ * the affected rows and return the rectangle to present. */
+Rect ui_update_popup(Surface *s, const UiState *before, const UiState *ui, const UiControl *controls, int n);
 /* Pass full surface bounds (also for positioning popup menus).
  * Returns 0 if unhandled, -1 if consumed (redraw), or activated control ID.
  * ui->value is the new boolean or zero-based selection for a positive return.

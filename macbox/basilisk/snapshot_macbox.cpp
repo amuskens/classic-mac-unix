@@ -1451,26 +1451,32 @@ void snapshot_emulop_done(uint16 opcode, M68kRegisters *r)
 		}
 		return;
 	}
-	double now = mono_now();
+	// Restored Macs still service their control FIFO on every idle visit.
+	// Only automatic saves and the first status lines need elapsed time.
+	const bool first_restore = restored && !restored_logged;
+	const bool first_finder = !finder_logged && finder_in_front();
+	const bool first_app = opt_when == WHEN_APP && !app_logged && appmac_in_front();
+	const bool timing = opt_save && !auto_done;
+	const double now = timing || first_restore || first_finder || first_app ? mono_now() : 0;
 	static uint32 idle_points;
 	static double last_status;
 	idle_points++;
-	if (opt_save && !auto_done && now - last_status >= 10) {
+	if (timing && now - last_status >= 10) {
 		last_status = now;
 		printf("macbox: snapshot: waiting at %.1f s: %u idle points, front app \"%s\", sr %04x\n",
 		       now - t_start, idle_points, cur_app_name().c_str(), ReadMacInt16((uint32)r - 2));
 	}
-	if (restored && !restored_logged) {
+	if (first_restore) {
 		restored_logged = true;
 		printf("macbox: restore: first idle point %.3f s after start, front app \"%s\"\n",
 		       now - t_start, cur_app_name().c_str());
 	}
-	if (!finder_logged && finder_in_front()) {
+	if (first_finder) {
 		finder_logged = true;
 		finder_since = now;
 		printf("macbox: Finder idle %.3f s after start%s\n", now - t_start, restored ? " (restored)" : "");
 	}
-	if (opt_when == WHEN_APP && !app_logged && appmac_in_front()) {
+	if (first_app) {
 		app_logged = true;
 		app_since = now;
 		printf("macbox: startup application %s idle %.3f s after start%s\n", appmac_name(), now - t_start,

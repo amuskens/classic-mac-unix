@@ -64,10 +64,10 @@ static void network_draw(void)
 				mask[strlen(p)] = 0;
 				p = mask;
 			}
-			while (gfx_text_width(p, 0) > 302) p++;
-			gfx_text(s, 104, y+16, p, C_BLACK, 0);
+			p = gfx_text_tail(p, 302, 0);
+			int end = gfx_text(s, 104, y+16, p, C_BLACK, 0);
 			if (idle && network.field == i) {
-				int x = 105 + gfx_text_width(p, 0);
+				int x = end + 1;
 				gfx_vline(s, x, y+4, y+19, C_BLACK);
 				gfx_frame(s, rect_make(96, y-2, 321, 27), C_BLACK);
 			}
