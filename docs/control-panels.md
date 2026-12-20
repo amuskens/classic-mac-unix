@@ -3,7 +3,8 @@
 Use the top-left menu > Control Panels > MacBox to set memory, color
 depth and CPU priority. Administrators can save system defaults.
 Displays edits the same depth. Network shows host settings by interface.
-Mac OS panels change only the console Mac's System Folder.
+[Startup Disk](desktop.md#startup-disk) selects the physical Mac's SCSI
+disk at restart. Inside MacBox, classic panels affect only the guest.
 
 **Match desktop** is the initial color depth. It follows the active Linux
 display on each boot. Choose 256, Thousands or Millions in either panel
