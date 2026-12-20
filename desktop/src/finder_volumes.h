@@ -56,7 +56,12 @@ static void add_volumes(View *v)
 		int badge = remote ? B_SERVER : !strncmp(dev, "/dev/fd", 7) ? B_FLOPPY :
 		            optical || !strcmp(m.mnt_type, "iso9660") ? B_CD :
 		            (!strncmp(dev, "/dev/sd", 7) || below(p, "/Volumes/SCSI")) ? B_SCSI : B_DISK;
+		int before = v->count;
 		volume_item(v, !strcmp(p, MAC_VOLUME) ? "Classic Mac HD" : base(p), p, badge);
+		if (v->count > before && !strncmp(p, "/Volumes/SCSI/", 14) &&
+		    !strcmp(m.mnt_type, "hfs") && hasmntopt(&m, "ro") &&
+		    !strncmp(dev, "/dev/loop", 9))
+			mac_queue(dev, v->items[before].st.st_dev);
 	}
 	endmntent(f);
 	if (remaining & 1) volume_item(v, "CD-ROM", "/dev/sr0", B_CD);

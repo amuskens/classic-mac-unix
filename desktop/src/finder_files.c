@@ -10,6 +10,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/major.h>
+#include <sys/sysmacros.h>
+#include <sys/vfs.h>
+#endif
 
 static int error(int e)
 {
@@ -117,6 +122,7 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 		return error(ELOOP);
 	if (fstatat(src, from, &st, AT_SYMLINK_NOFOLLOW))
 		return -1;
+	if (mac_pending(st.st_dev)) return error(EAGAIN);
 	if (S_ISLNK(st.st_mode)) {
 		char link[FIND_PATH];
 		ssize_t n = readlinkat(src, from, link, sizeof link);
@@ -179,6 +185,17 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 		close(in);
 		return error(EINVAL);
 	}
+#ifdef __linux__
+	/* A failed, stale or over-capacity index must never downgrade a
+	 * classic HFS loop mount to a successful data-fork-only copy. */
+	if (major(st.st_dev) == LOOP_MAJOR && !mac_volume(st.st_dev)) {
+		struct statfs fs;
+		if (fstatfs(in, &fs) || fs.f_type == 0x4244 /* HFS_SUPER_MAGIC */) {
+			close(in);
+			return error(EIO);
+		}
+	}
+#endif
 	int out = openat(dst, to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600 | (st.st_mode & 0100));
 	if (out < 0) {
 		close(in);
@@ -248,6 +265,7 @@ int find_transfer(const char *src, const char *dst, int copy)
 		return error(EINVAL);
 	if (lstat(src, &st))
 		return -1;
+	if (mac_pending(st.st_dev)) return error(EAGAIN);
 	if (mac_volume(st.st_dev)) {
 		if (!copy)
 			return error(EROFS);

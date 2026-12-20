@@ -25,6 +25,9 @@ typedef struct {
 int mac_launcher_resources(const MacFork *fork, int fd);
 int mac_install_catalog(const char *key);
 int mac_install_icons(const char *key);
+void mac_queue(const char *dev, dev_t mounted);
+int mac_pending(dev_t dev);
+int mac_progress(void);
 void mac_index_scsi(const char *path, dev_t mounted);
 int mac_index(const char *dev, dev_t mounted);
 int mac_volume(dev_t dev);
