@@ -1,5 +1,7 @@
 # The native desktop: design and first prototype
 
+See [Quadra optimization and PowerPC portability](desktop-portability.md) for the C reference build and fast-path tests.
+
 A small, System 7-inspired desktop that Linux draws itself on the frame
 buffer. It has three jobs:
 
