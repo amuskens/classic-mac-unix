@@ -708,11 +708,15 @@ static void app_pixels(Win *w, Rect clip)
 }
 
 static const int corner_width[4] = {4, 2, 1, 1};
+static int platinum(void) { return gfx_platinum && gfx_screen_bits > 1; }
+
 static void draw_menubar(Rect clip)
 {
 	Surface *s = wm_screen;
 	gfx_set_clip(s, clip);
-	gfx_fill(s, (Rect){ 0, 0, s->w, MENUBAR_H - 1 }, C_WHITE);
+	Rect bar = { 0, 0, s->w, MENUBAR_H - 1 };
+	gfx_fill(s, bar, platinum() ? C_GRAY2 : C_WHITE);
+	if (platinum()) gfx_bevel(s, bar, 0);
 	gfx_hline(s, 0, s->w, MENUBAR_H - 1, C_BLACK);
 	int end = app_bar_end(wm_front());
 	if (end > 0) {
@@ -724,7 +728,7 @@ static void draw_menubar(Rect clip)
 		if (rect_empty(m->trect)) continue;
 		int on = (i == open_menu);
 		if (on)
-			gfx_fill(s, m->trect, C_BLACK);
+			gfx_fill(s, m->trect, platinum() ? C_HILITE : C_BLACK);
 		if (m->title == WINDOWS_MENU) {
 			uint8_t c[2] = { on ? C_WHITE : C_BLACK, on ? C_BLACK : C_WHITE };
 			gfx_picture(s, m->trect.x0 + 6, 4, winicon, WINICON_H, "kw", c);
@@ -784,7 +788,7 @@ static void draw_page_arrow(Menu *m, int k)
 {
 	Rect r = item_rect(m, k);
 	int enabled = can_page(m, k), on = enabled && m->hit == k;
-	if (on) gfx_fill(wm_screen, r, C_BLACK);
+	if (on) gfx_fill(wm_screen, r, platinum() ? C_HILITE : C_BLACK);
 	int x = (r.x0 + r.x1) / 2;
 	for (int i = 0; i < 6; i++)
 		gfx_hline(wm_screen, x-i, x+i+1, r.y0 + (k == PAGE_UP ? 5+i : 10-i),
@@ -797,7 +801,7 @@ static void draw_menu(Rect clip, Menu *m)
 {
 	Surface *s = wm_screen;
 	gfx_set_clip(s, clip);
-	gfx_fill(s, m->box, C_WHITE);
+	gfx_fill(s, m->box, platinum() ? C_GRAY2 : C_WHITE);
 	gfx_frame(s, m->box, C_BLACK);
 	gfx_set_clip(s, rect_isect(clip, rect_inset(m->box, 1)));
 	if (m->rows < m->n) {
@@ -815,7 +819,7 @@ static void draw_menu(Rect clip, Menu *m)
 		}
 		int on = (k == m->hit);
 		if (on)
-			gfx_fill(s, ir, C_BLACK);
+			gfx_fill(s, ir, platinum() ? C_HILITE : C_BLACK);
 		int left = ir.x0 + 14;
 		if (it->cmd == CMD_CONTROLS) {
 			for (int j = 0; j < 5; j++)
@@ -850,43 +854,50 @@ static void draw_shadow(Rect clip)
 	gfx_fill(wm_screen, clip, C_BLACK);
 }
 
+static void title_control(Surface *s, Rect r)
+{
+	gfx_fill(s, r, platinum() ? C_GRAY2 : C_WHITE);
+	gfx_frame(s, r, C_BLACK);
+	if (platinum()) gfx_bevel(s, rect_inset(r, 1), 0);
+}
+
 static void draw_window(Win *w, Rect clip)
 {
 	Surface *s = wm_screen;
 	Rect f = win_frame(w);
 	int active = (w == wm_front());
-	uint8_t title = gfx_screen_bits == 1 ? C_WHITE : C_TITLE_BG;
+	uint8_t title = gfx_screen_bits == 1 ? C_WHITE : platinum() ? C_GRAY2 : C_TITLE_BG;
 	gfx_set_clip(s, clip);
 	Rect tb = { f.x0 + 1, f.y0 + 1, f.x1 - 1, w->content.y0 - 1 };
 	if (!rect_empty(rect_isect(clip, (Rect){ f.x0, f.y0, f.x1, w->content.y0 }))) {
 		gfx_frame(s, f, C_BLACK);
 		gfx_hline(s, f.x0, f.x1, w->content.y0 - 1, C_BLACK);
-		gfx_fill(s, tb, active ? title : C_WHITE);
+		gfx_fill(s, tb, active ? title : platinum() ? C_GRAY1 : C_WHITE);
 		int tw = gfx_text_width(w->title, 1);
 		int tx = (f.x0 + f.x1 - tw) / 2;
 		if (active) {
-			for (int i = 0; i < 6; i++)
-				gfx_hline(s, tb.x0 + 1, tb.x1 - 1, f.y0 + 4 + 2 * i, gfx_screen_bits == 1 ? C_BLACK : C_TITLE_LINE);
+			for (int i = 0; i < 6; i++) {
+				int y = f.y0 + 4 + 2 * i;
+				if (platinum()) gfx_hline(s, tb.x0+2, tb.x1-2, y-1, C_WHITE);
+				gfx_hline(s, tb.x0+1, tb.x1-1, y, gfx_screen_bits == 1 ? C_BLACK : C_TITLE_LINE);
+			}
 			gfx_fill(s, (Rect){ tx - 7, tb.y0, tx + tw + 6, tb.y1 }, title);
 			if (w->flags & DESK_WF_ZOOM) {
 				if (desktop_window()) {
 					Rect m = minimize_box(w);
 					gfx_fill(s, rect_inset(m, -2), title);
-					gfx_fill(s, m, C_WHITE);
-					gfx_frame(s, m, C_BLACK);
+					title_control(s, m);
 					gfx_hline(s, m.x0 + 2, m.x1 - 2, m.y1 - 3, C_BLACK);
 				}
 				Rect z = zoom_box(w);
 				gfx_fill(s, rect_inset(z, -2), title);
-				gfx_fill(s, z, C_WHITE);
-				gfx_frame(s, z, C_BLACK);
+				title_control(s, z);
 				gfx_frame(s, rect_make(z.x0, z.y0, w->zoomed ? 8 : 6, w->zoomed ? 8 : 6), C_BLACK);
 			}
 			if (closable(w)) {
 				Rect cb = close_box(w);
 				gfx_fill(s, rect_inset(cb, -2), title);
-				gfx_fill(s, cb, C_WHITE);
-				gfx_frame(s, cb, C_BLACK);
+				title_control(s, cb);
 				if (tracking == TR_CLOSE && track_win == w && close_pressed) {
 					gfx_line(s, cb.x0 + 2, cb.y0 + 2, cb.x1 - 3, cb.y1 - 3, C_BLACK);
 					gfx_line(s, cb.x1 - 3, cb.y0 + 2, cb.x0 + 2, cb.y1 - 3, C_BLACK);
@@ -895,6 +906,7 @@ static void draw_window(Win *w, Rect clip)
 				}
 			}
 		}
+		if (platinum()) gfx_bevel(s, tb, 0);
 		gfx_set_clip(s, rect_isect(clip, (Rect){f.x0 + 22, f.y0, f.x1 - ((w->flags & DESK_WF_ZOOM) && desktop_window() ? 38 : 22), f.y0 + TITLE_H}));
 		gfx_text(s, tx, f.y0 + 14, w->title, active ? C_BLACK : C_GRAY4, 1);
 	}

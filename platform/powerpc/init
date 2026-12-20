@@ -1,5 +1,6 @@
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export DESK_PLATINUM=1
 mount -t devtmpfs devtmpfs /dev
 exec </dev/console >/dev/console 2>&1
 mount -t proc proc /proc
@@ -8,6 +9,15 @@ mkdir -p /dev/pts /dev/shm
 mount -t devpts -o mode=0620,gid=5 devpts /dev/pts
 mount -t tmpfs tmpfs /dev/shm
 hostname copland-ppc
+if [ -s /etc/remote/authorized_keys ]; then
+    ifconfig lo up
+    # Keep DHCP off the desktop startup path. Retry on unplugged cables.
+    (
+        until [ -e /sys/class/net/eth0 ]; do sleep 2; done
+        ifconfig eth0 up
+        exec udhcpc -f -i eth0 -s /etc/udhcpc.script
+    ) >/var/log/dhcp.log 2>&1 &
+fi
 if grep -qw copland_live /proc/cmdline; then
     echo "Copland PowerPC Live CD ($(uname -m)) - RAM only"
     if grep -qw copland_text /proc/cmdline; then

@@ -52,7 +52,8 @@ void region_subtract(Region *g, Rect r);	/* g -= r */
 
 /* Palette: 256 entries, index 0 = white, 255 = black (classic Mac order). */
 extern uint8_t desk_palette[256][3];
-extern int gfx_screen_bits;
+extern int gfx_screen_bits, gfx_platinum;
+void gfx_bevel(Surface *s, Rect r, int pressed);
 void palette_init(void);
 int gfx_rom_fonts(void);
 /* Draw a 16x16 ROM arrow or locally captured Toolbox control.

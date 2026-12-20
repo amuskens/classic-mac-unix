@@ -2,6 +2,7 @@
  * gfx.c - 8-bit indexed drawing, regions, palette, Desk Sans text.
  */
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include "gfx.h"
@@ -18,6 +19,7 @@
  * shown without any translation in the common case (docs/desktop.md).
  */
 int gfx_screen_bits = 8;
+int gfx_platinum;
 uint8_t desk_palette[256][3];
 uint8_t C_WHITE, C_BLACK, C_GRAY1, C_GRAY2, C_GRAY3, C_GRAY4, C_GRAY5,
 	C_DESK_BG, C_DESK_FG, C_TITLE_BG, C_TITLE_LINE, C_HILITE, C_BLUE, C_RED,
@@ -83,6 +85,8 @@ static const uint8_t *metric(const Strike *s, unsigned ch)
 void palette_init(void)
 {
 	load_fonts();
+	const char *theme = getenv("DESK_PLATINUM");
+	gfx_platinum = theme && !strcmp(theme, "1");
 	static const uint8_t cube[6] = { 0xff, 0xcc, 0x99, 0x66, 0x33, 0x00 };
 	static const uint8_t ramp[10] = { 0xee, 0xdd, 0xbb, 0xaa, 0x88, 0x77, 0x55, 0x44, 0x22, 0x11 };
 	int i = 0;
@@ -616,6 +620,18 @@ static void button_face(Surface *s, Rect r, uint8_t ink, int grow)
 	gfx_fill(s, r, ink);
 }
 
+/* One-pixel relief, using the existing indexed greys at every colour depth. */
+void gfx_bevel(Surface *s, Rect r, int pressed)
+{
+	if (rect_empty(r)) return;
+	int light = pressed ? C_GRAY4 : C_WHITE;
+	int dark = pressed ? C_WHITE : C_GRAY4;
+	gfx_hline(s, r.x0, r.x1, r.y0, light);
+	gfx_vline(s, r.x0, r.y0, r.y1, light);
+	gfx_hline(s, r.x0, r.x1, r.y1-1, dark);
+	gfx_vline(s, r.x1-1, r.y0, r.y1, dark);
+}
+
 void gfx_button(Surface *s, Rect r, const char *label, unsigned flags)
 {
 	Rect clip = s->clip;
@@ -628,7 +644,11 @@ void gfx_button(Surface *s, Rect r, const char *label, unsigned flags)
 		button_face(s, rect_inset(r, -1), C_WHITE, 1);
 	}
 	button_face(s, r, ink, 0);
-	if (!down)
+	if (gfx_platinum && gfx_screen_bits > 1 && !dim) {
+		button_face(s, rect_inset(r, 1), down ? C_GRAY5 : C_GRAY2, 0);
+		gfx_hline(s, r.x0+4, r.x1-4, r.y0+1, down ? C_GRAY4 : C_WHITE);
+		gfx_hline(s, r.x0+4, r.x1-4, r.y1-2, down ? C_GRAY2 : C_GRAY4);
+	} else if (!down)
 		button_face(s, rect_inset(r, 1), C_WHITE, 0);
 
 	/* The native system face uses the ROM strike when available. */
