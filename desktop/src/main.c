@@ -11,6 +11,7 @@
 #include "netshare.h"
 #include "finder_mac.h"
 #include "finder.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -33,10 +34,17 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(name, "snapshots")) return snapshots_main(argc, argv);
 	if (!strcmp(name, "netmount") && argc == 1) return netmount_main();
-	if (!strcmp(name, "stage-app")) {
+	if (!strcmp(name, "stage-app") || !strcmp(name, "stage-folder")) {
 		if (argc != 3) return 1;
-		if (!find_transfer(argv[1], argv[2], 1)) return 0;
-		perror("Could not stage Mac application");
+		if (!find_stage(argv[1], argv[2], !strcmp(name, "stage-folder"))) return 0;
+		if (errno == EFBIG && !strcmp(name, "stage-folder"))
+			fprintf(stderr, "The application and its files exceed the %d MiB staging limit.\n", FIND_STAGE_MIB);
+		else if (errno == E2BIG)
+			fprintf(stderr, "The application folder has more than %d items.\n", FIND_STAGE_ENTRIES);
+		else if (errno == ELOOP)
+			fprintf(stderr, "Cannot stage symbolic links or folders deeper than %d levels.\n", FIND_STAGE_DEPTH);
+		else
+			perror("Could not stage Mac file");
 		return 1;
 	}
 	if (!strcmp(name, "install-catalog")) return argc == 2 ? mac_install_catalog(argv[1]) : 1;

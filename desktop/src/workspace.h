@@ -3,7 +3,7 @@
 #define SPACES 4
 #define PINS 12
 static struct desk_dock_item pinned[PINS];
-static int npins, overview, autohide, reveal, hover = -1;
+static int npins, overview, autohide = 1, reveal, hover = -1;
 static void paint(Rect r);
 static void update_cursor_visibility(void);
 
@@ -14,9 +14,25 @@ static Win *desktop_window(void)
 			return wm_wins[i];
 	return NULL;
 }
+/* A Mac with several palettes owns one window. A snapshot being prepared
+ * or a Mac with no visible surfaces takes no desktop space. */
+static int workspace_window(Win *w)
+{
+	return !w->phase && !(w->flags & DESK_WF_DESKTOP) &&
+	       (!(w->flags & DESK_WF_APP) || w->nrects);
+}
+
+static int dock_auto_hidden(void)
+{
+	if (autohide)
+		for (int i = 0; i < wm_nwins; i++)
+			if (here(wm_wins[i]) && workspace_window(wm_wins[i])) return 1;
+	return 0;
+}
+
 static int show_dock(void)
 {
-	return desktop_window() && !overview && (!autohide || reveal || starting());
+	return !overview && !fullscreen && (reveal || !dock_auto_hidden()) && desktop_window();
 }
 static Rect dock_area(void) { return rect_make(0, wm_screen->h - 80, wm_screen->w, 80); }
 static int dock_hit(int x, int y);
@@ -25,6 +41,26 @@ static int dock_hit(int x, int y);
 static void dock_refresh_hover(void)
 {
 	hover = tracking == TR_NONE ? dock_hit(wm_ptr_x, wm_ptr_y) : -1;
+}
+
+static void dock_toggle_hiding(void)
+{
+	autohide = !autohide;
+	reveal = 0;
+	dock_refresh_hover();
+	paint(dock_area());
+	update_cursor_visibility();
+}
+
+/* Touching the bottom of an idle desktop must not leave the Dock
+ * revealed when a window subsequently opens under a stationary mouse. */
+static int dock_edge(int y)
+{
+	int old = reveal;
+	if (y < wm_screen->h - 67) reveal = 0;
+	else if (y == wm_screen->h - 1 && !reveal)
+		reveal = dock_auto_hidden() && desktop_window();
+	return old != reveal;
 }
 
 static unsigned pin_generation;

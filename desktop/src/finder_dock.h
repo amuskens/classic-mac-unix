@@ -78,8 +78,11 @@ static void refresh_pins(void)
 	for (int k = 0; k < manual; k++) {
 		Item item = {0};
 		strcpy(item.name, base(pins[k]));
-		if (!lstat(pins[k], &item.st) && S_ISREG(item.st.st_mode))
+		if (!lstat(pins[k], &item.st) && S_ISREG(item.st.st_mode)) {
+			mac_index_scsi(pins[k], item.st.st_dev);
 			mac_info(pins[k], &item.st, &item.mac);
+			item.app = application(pins[k], &item.mac);
+		}
 		send_pin(&item, DESK_DOCK_PIN);
 		free(item.mac.icon);
 	}
@@ -91,7 +94,7 @@ static void refresh_pins(void)
 		Item *i = menu.items + j;
 		char path[FIND_PATH];
 		if (path_of(&menu, i, path) || pinned_path(path)) continue;
-		if (!S_ISDIR(i->st.st_mode) && !application(path, &i->mac)) continue;
+		if (!S_ISDIR(i->st.st_mode) && !i->app) continue;
 		strcpy(pins[npins++], path);
 		send_pin(i, DESK_DOCK_ITEM);
 	}

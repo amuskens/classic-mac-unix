@@ -1,4 +1,5 @@
 #include "display.h"
+#include "wm.h"
 #include <string.h>
 
 /* Classic Macintosh 4-bit system palette in hardware index order. */
@@ -54,6 +55,22 @@ void display_init(Display *d, int bits, int gray, int reverse)
 				if (index) d->mono[p/4][i] |= 0x88 >> (p & 3);
 			}
 		}
+	}
+}
+
+/* Keep the tagged RGB plane intact for RFB and cursor restoration. Only
+ * the final hardware write uses RGB555. Palette entries are prepacked. */
+void display_present_rgb555(const Surface *src, const uint32_t *rgb, const uint32_t palette[256],
+                            uint8_t *dst, int stride, Rect r)
+{
+	r = rect_isect(r, rect_make(0, 0, src->w, src->h));
+	if (rect_empty(r)) return;
+	for (int y = r.y0; y < r.y1; y++) {
+		const uint8_t *s = src->pix + y * src->stride;
+		const uint32_t *row = rgb + y * src->w;
+		uint16_t *d = (uint16_t *)(dst + y * stride);
+		for (int x = r.x0; x < r.x1; x++)
+			d[x] = s[x] == WM_DIRECT && row[x] ? display_rgb555(row[x]) : palette[s[x]];
 	}
 }
 

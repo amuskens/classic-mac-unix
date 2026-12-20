@@ -2,6 +2,9 @@
  * have independent selection, scroll position and presentation. */
 #define _GNU_SOURCE
 #include "finder.h"
+#include "finder_types.h"
+#include "controls.h"
+#include "route.h"
 #include "patterns.h"
 #include "../../tools/terminal/vt.h"
 #include "clip.h"
@@ -37,14 +40,16 @@ typedef struct {
 	char name[256];
 	const char *shortcut;
 	char *owned;
-	int badge;
+	int badge, app;
 	struct stat st;
 	MacInfo mac;
 	int selected, label;
 	int placed, x, y; /* text size at placement, and position in icon view */
 } Item;
+typedef struct OpenWith OpenWith;
 typedef struct {
 	DeskWin *win;
+	OpenWith *open_with;
 	char path[FIND_PATH];
 	Item *items;
 	int count, capacity, mode, scroll, hidden, trash_index;
@@ -55,6 +60,7 @@ typedef struct {
 	unsigned when;
 	struct timespec modified;
 } View;
+static void free_open_with(View *v);
 static View views[WINDOWS];
 static DeskConn conn;
 static char home[FIND_PATH], trash[FIND_PATH], share[FIND_PATH], desktop[FIND_PATH];
@@ -95,8 +101,11 @@ static int resolve_app(char *p, MacInfo *mac)
 	if (!target) return 0;
 	struct stat st;
 	MacInfo info = {0};
-	int ok = strlen(target) < FIND_PATH && !lstat(target, &st) && S_ISREG(st.st_mode) &&
-	         (below(target, home) || below(target, NETWORK_DIR) || below(target, PROFILES) || mac_volume(st.st_dev));
+	int ok = strlen(target) < FIND_PATH && !lstat(target, &st) && S_ISREG(st.st_mode);
+	if (ok) {
+		mac_index_scsi(target, st.st_dev);
+		ok = below(target, home) || below(target, NETWORK_DIR) || below(target, PROFILES) || mac_volume(st.st_dev);
+	}
 	if (ok) {
 		mac_info(target, &st, &info);
 		ok = application(target, &info);
@@ -131,7 +140,7 @@ static const char *kind(const Item *i)
 {
 	if (S_ISLNK(i->st.st_mode))
 		return "Alias";
-	if (!memcmp(i->mac.type, "APPL", 4) || (S_ISREG(i->st.st_mode) && launcher(i->name)))
+	if (i->app)
 		return "Application";
 	if (!memcmp(i->mac.type, "cdev", 4))
 		return "Control Panel";
@@ -148,6 +157,9 @@ static const char *kind(const Item *i)
 		return "Disk";
 	if (S_ISDIR(i->st.st_mode))
 		return "Folder";
+	FindType type;
+	if (S_ISREG(i->st.st_mode) && find_type(&type, i->name, i->mac.type) && type.kind == FIND_MOVIE)
+		return "QuickTime movie";
 	return S_ISREG(i->st.st_mode) ? "Document" : "Unix object";
 }
 static Item *selected(View *v)
@@ -164,6 +176,7 @@ static void select_one(View *v, int k)
 }
 static void message(View *v, const char *s)
 {
+	free_open_with(v);
 	v->dialog = F_INFO;
 	v->box_info = 0;
 	snprintf(v->prompt, sizeof v->prompt, "%s", s);
@@ -213,7 +226,10 @@ static int add(View *v, const char *name, const char *target)
 	unsigned char label;
 	if (!target && lgetxattr(p, "user.finder.label", &label, 1) == 1 && label < 8)
 		i->label = label;
-	if (S_ISLNK(i->st.st_mode)) resolve_app(p, &i->mac);
+	/* A profile is a Linux file, often without any Mac metadata. Keep
+	 * the launch identity even when displaying a link under another name. */
+	i->app = S_ISLNK(i->st.st_mode) ? resolve_app(p, &i->mac) :
+	         S_ISREG(i->st.st_mode) && application(p, &i->mac);
 	v->count++;
 	return 0;
 }
@@ -263,9 +279,14 @@ static void scan(View *v)
 	}
 	if (!strcmp(v->path, trash)) mounted_trash(v);
 	if (!strcmp(v->path, APPS)) {
-		static const char *profiles[] = {PROFILES "/Photoshop", PROFILES "/SimpleText", PROFILES "/OpenTransport"};
-		for (unsigned j = 0; j < sizeof profiles / sizeof profiles[0]; j++)
-			add(v, base(profiles[j]), profiles[j]);
+		DIR *profiles = opendir(PROFILES);
+		struct dirent *entry;
+		while (profiles && (entry = readdir(profiles))) {
+			char path[FIND_PATH];
+			if (!route_app_ok(entry->d_name) || find_join(path, PROFILES, entry->d_name)) continue;
+			volume_item(v, entry->d_name, path, B_NONE);
+		}
+		if (profiles) closedir(profiles);
 	}
 	/* Avoid probing two absent sidecars for every binary in /usr/bin. */
 	v->sidecars = !fstatat(dirfd(d), ".finf", &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode);
@@ -329,7 +350,7 @@ static const int stock_ids[STOCK_COUNT] = {-16482, -3998, -3993, -3999, -4000, -
 static struct MacIcon *stock_icon(Item *i)
 {
 	if (i->mac.icon) return i->mac.icon;
-	if (!strcmp(kind(i), "Application")) return stock[APPLICATION_ICON];
+	if (i->app) return stock[APPLICATION_ICON];
 	if (i->badge == B_COMPUTER) return stock[COMPUTER_ICON];
 	if (i->badge == B_FLOPPY) return stock[FLOPPY_ICON];
 	if (i->badge == B_SERVER) return stock[SHARE_ICON];
@@ -339,13 +360,33 @@ static struct MacIcon *stock_icon(Item *i)
 	return stock[S_ISDIR(i->st.st_mode) ? FOLDER_ICON : DOCUMENT_ICON];
 }
 
+/* A native hand and pencil for systems built without a System suitcase. */
+static void native_application(Surface *s, int x, int y, int small)
+{
+	int u = small ? 1 : 2, mid = 8*u;
+	for (int row = 1; row < 2*mid; row++) {
+		int half = mid - 1 - abs(mid - row);
+		int left = x + mid - half - 1, right = x + mid + half - 1;
+		gfx_hline(s, left, right+1, y+row, C_BLACK);
+		if (half) gfx_hline(s, left+1, right, y+row, C_WHITE);
+	}
+	/* Cuff, hand and the pencil tip against the page. */
+	int paper = gfx_screen_bits == 1 ? C_WHITE : C_GRAY2;
+	box(s, x+9*u, y+8*u, 6*u, 5*u, paper);
+	box(s, x+14*u, y+9*u, 2*u, 5*u, C_BLACK);
+	box(s, x+6*u, y+9*u, 7*u, 2*u+1, gfx_screen_bits == 1 ? C_WHITE : C_FACE1);
+	gfx_line(s, x+5*u, y+10*u, x+6*u, y+9*u, C_BLACK);
+	gfx_line(s, x+5*u, y+10*u, x+6*u, y+11*u, C_BLACK);
+	gfx_line(s, x+8*u, y+10*u, x+10*u, y+8*u, C_BLACK);
+	gfx_line(s, x+9*u, y+10*u, x+11*u, y+8*u, paper);
+	gfx_line(s, x+10*u, y+10*u, x+11*u, y+9*u, C_BLACK);
+}
+
 static void paint_icon(Surface *s, Item *i, int x, int y, int small)
 {
-	if (!strcmp(kind(i), "Application")) {
-		int w = small ? 16 : 32;
-		box(s, x+1, y+1, w-2, w-2, C_WHITE);
-		gfx_hline(s, x+1, x+w-1, y+w/4, C_BLACK);
-		gfx_text(s, x+(w-gfx_text_width("A", 1))/2, y+w/2+5, "A", C_BLUE, 1);
+	if (i->app) {
+		native_application(s, x, y, small);
+		if (S_ISLNK(i->st.st_mode)) alias_badge(s, x, y, small);
 		return;
 	}
 	if (i->badge) { device_icon(s, i->badge, x, y, small); return; }
@@ -486,6 +527,7 @@ static void field_text(Surface *s, int x, int y, int width, const char *value, i
 	finder_fit(label, value, width);
 	finder_label(s, x, y, label, fg);
 }
+#include "finder_open.h"
 static Rect panel(Surface *s) { return rect_make((s->w - 360) / 2, (s->h - 126) / 2, 360, 126); }
 static Rect draw_input(View *v)
 {
@@ -614,7 +656,7 @@ static void draw_region(View *v, Rect dirty)
 	}
 	gfx_set_clip(s, all);
 	if (v->dialog) {
-		Rect r = panel(s);
+		Rect r = v->open_with ? open_panel(s) : panel(s);
 		int x = r.x0, y = r.y0;
 		gfx_fill(s, rect_offset(r, 2, 2), C_BLACK);
 		gfx_fill(s, r, C_WHITE);
@@ -649,7 +691,8 @@ static void draw_region(View *v, Rect dirty)
 		if (v->dialog != F_INFO) {
 			gfx_button(s, rect_make(x + 168, y + 90, 74, 22), "Cancel", 0);
 		}
-		gfx_button(s, rect_make(x + 264, y + 90, 74, 22), v->dialog == F_EMPTY ? "Empty" : "OK", BUTTON_DEFAULT);
+		if (v->open_with) draw_open_with(v, s, r);
+		else gfx_button(s, rect_make(x + 264, y + 90, 74, 22), v->dialog == F_EMPTY ? "Empty" : "OK", BUTTON_DEFAULT);
 	}
 	desk_damage(v->win, dirty);
 }
@@ -676,6 +719,7 @@ static void close_view(View *v)
 	request(v, DESK_DESTROY);
 	munmap(v->win->s.pix, v->win->size);
 	free(v->win);
+	free_open_with(v);
 	free_items(v->items, v->count);
 	*v = (View){0};
 }
@@ -772,21 +816,20 @@ static int box_path(View *v, Item *i, char *path)
 		return 1;
 	if (memcmp(i->mac.type, "APPL", 4))
 		return 0;
-	if (!mac_volume(i->st.st_dev) || below(path, share))
-		return 1;
+	if (!below(path, MAC_VOLUME)) return 1;
 	if (!memcmp(i->mac.creator, "8BIM", 4))
 		strcpy(path, PROFILES "/Photoshop");
 	else if (!memcmp(i->mac.creator, "ttxt", 4))
 		strcpy(path, PROFILES "/SimpleText");
-	else
-		return 0;
 	return 1;
 }
 
 static void info(View *v, Item *i)
 {
 	char stamp[64], path[FIND_PATH];
+	free_open_with(v);
 	v->box_info = box_path(v, i, path);
+	if (!v->box_info && !path_of(v, i, path)) prepare_open_with(v, path, i);
 	strftime(stamp, sizeof stamp, "%d %b %Y, %H:%M", localtime(&i->st.st_mtime));
 	v->dialog = F_INFO;
 	if (i->badge && S_ISBLK(i->st.st_mode)) {
@@ -805,7 +848,7 @@ static void info(View *v, Item *i)
 		 "%s\n%s, %lld bytes    Mode %04o    Owner %u\nModified %s\n%.126s", i->name, kind(i),
 		 (long long)i->st.st_size, i->st.st_mode & 07777, (unsigned)i->st.st_uid, stamp, v->path);
 }
-static void import_item(View *v, const char *action, const char *path)
+static void import_with(View *v, const char *action, const char *path, const char *handler)
 {
 	pid_t child = fork();
 	if (child < 0)
@@ -813,9 +856,55 @@ static void import_item(View *v, const char *action, const char *path)
 	if (!child) {
 		close(conn.fd);
 		signal(SIGCHLD, SIG_DFL);
-		execlp("desk-import", "desk-import", action, path, v->input, (char *)NULL);
+		execlp("desk-import", "desk-import", action, path, handler, (char *)NULL);
 		_exit(127);
 	}
+}
+
+static void import_item(View *v, const char *action, const char *path)
+{
+	import_with(v, action, path, NULL);
+}
+
+/* 0 keeps Finder's built-in fallback, 1 handled, 2 explicit text viewer. */
+static int open_document(View *v, const Item *i, const char *p)
+{
+	FindType type;
+	if (!document_type(p, i, &type)) return 0;
+	char id[264];
+	if (find_handler_read(home, &type, id)) {
+		message(v, "Open with settings could not be read.\nChoose an application in Get Info.");
+		return 1;
+	}
+	if (!strcmp(id, "viewer")) return 2;
+	if (!*id && type.kind == FIND_MOVIE) {
+		if (catalog_handlers(NULL, "", id)) { failure(v); return 1; }
+		if (!*id) {
+			message(v, "No QuickTime player in Applications.\nAdd MoviePlayer or QuickTime Player,\nor choose Open with in Get Info.");
+			return 1;
+		}
+	}
+	if (!*id && simple_text(&type, p)) strcpy(id, "profile/SimpleText");
+	if (!*id) return 0;
+	char target[FIND_PATH];
+	MacInfo m = {0};
+	int ok = handler_path(id, target, &m);
+	free(m.icon);
+	if (!ok) {
+		message(v, "The selected application is unavailable.\nReconnect its disk or change Open with\nin Get Info.");
+		return 1;
+	}
+	if (below(target, PROFILES) && below(p, share)) {
+		struct desk_open req = {.h = {DESK_OPEN, sizeof req, 0}};
+		if (strlen(p) >= sizeof req.path) {
+			message(v, "This document path is too long.");
+			return 1;
+		}
+		strcpy(req.app, base(target));
+		strcpy(req.path, p);
+		if (send(conn.fd, &req, sizeof req, MSG_NOSIGNAL) < 0) failure(v);
+	} else import_with(v, "document", p, target);
+	return 1;
 }
 
 static void open_item(View *v, Item *i)
@@ -850,17 +939,16 @@ static void open_item(View *v, Item *i)
 		/* Do not launch a stale target if the link changed since scan. */
 		free(i->mac.icon);
 		i->mac = (MacInfo){0};
-		resolve_app(p, &i->mac);
+		i->app = resolve_app(p, &i->mac);
 	}
 	/* ExtFS can finish writing sidecars after the data file appears. */
 	if (!mac_volume(st.st_dev) && !below(p, PROFILES) && !S_ISLNK(i->st.st_mode)) {
 		free(i->mac.icon);
 		i->mac = (MacInfo){0};
 		mac_info(p, &st, &i->mac);
+		i->app = application(p, &i->mac);
 	}
 	const char *ext = strrchr(p, '.');
-	int simple = below(p, share) && ext && (!strcasecmp(ext, ".txt") || !strcasecmp(ext, ".text")) &&
-		     !S_ISLNK(i->st.st_mode);
 	if (ext && (!strcasecmp(ext, ".hqx") || !strcasecmp(ext, ".bin") || !strcasecmp(ext, ".sit") ||
 		    !strcasecmp(ext, ".sitx") || !strcasecmp(ext, ".zip"))) {
 		import_item(v, "expand", p);
@@ -875,28 +963,17 @@ static void open_item(View *v, Item *i)
 		import_item(v, "shortcut", p);
 		return;
 	}
-	if (!below(p, PROFILES) && !mac_volume(st.st_dev) &&
-	    (!memcmp(i->mac.type, "APPL", 4) || !memcmp(i->mac.type, "adrp", 4) ||
-	     (ext && !strcasecmp(ext, ".sea")))) {
-		import_item(v, "app", p);
-		return;
-	}
 	const char *app = below(p, PROFILES) ? base(p) : NULL;
-	if (!app && (!memcmp(i->mac.type, "APPL", 4) || !memcmp(i->mac.type, "adrp", 4))) {
-		if (!memcmp(i->mac.creator, "8BIM", 4))
-			app = "Photoshop";
-		else if (!memcmp(i->mac.creator, "ttxt", 4))
-			app = "SimpleText";
+	if (!app && (!memcmp(i->mac.type, "APPL", 4) || !memcmp(i->mac.type, "adrp", 4) ||
+	             (ext && !strcasecmp(ext, ".sea")))) {
+		/* Only the built-in Classic Mac HD mirrors our prepared profiles.
+		 * External disks may carry a different version with its own data. */
+		if (below(p, MAC_VOLUME) && !memcmp(i->mac.creator, "8BIM", 4)) app = "Photoshop";
+		else if (below(p, MAC_VOLUME) && !memcmp(i->mac.creator, "ttxt", 4)) app = "SimpleText";
 		if (!app) {
-			if (mac_volume(st.st_dev) && !memcmp(i->mac.type, "APPL", 4)) {
-				char dest[FIND_PATH];
-				if (find_join(dest, APPS, base(p)) || find_transfer(p, dest, 1))
-					failure(v);
-				else
-					import_item(v, "app", dest);
-				return;
-			}
-			message(v, "The original application for this alias is unavailable.");
+			if (mac_volume(st.st_dev) && !memcmp(i->mac.type, "APPL", 4) && find_app_alias(APPS, p))
+				fprintf(stderr, "Finder: could not add application alias: %s\n", strerror(errno));
+			import_item(v, "app", p);
 			return;
 		}
 		char profile[FIND_PATH];
@@ -905,24 +982,13 @@ static void open_item(View *v, Item *i)
 			return;
 		}
 	}
-	if (!app && !st.st_size && (i->mac.size || below(p, share))) {
-		info(v, i);
-		return;
-	}
-	if (simple && !app) {
-		struct desk_open m = {.h = {DESK_OPEN, sizeof m, 0}, .app = "SimpleText"};
-		if (strlen(p) >= sizeof m.path) {
-			message(v, "This path is too long to open in SimpleText.");
+	if (!app) {
+		int result = open_document(v, i, p);
+		if (result == 1) return;
+		if (!result && ((!st.st_size && (i->mac.size || below(p, share))) || st.st_size > 1024*1024)) {
+			info(v, i);
 			return;
 		}
-		strcpy(m.path, p);
-		if (send(conn.fd, &m, sizeof m, MSG_NOSIGNAL) < 0)
-			failure(v);
-		return;
-	}
-	if (!app && st.st_size > 1024 * 1024) {
-		info(v, i);
-		return;
 	}
 	pid_t pid = fork();
 	if (pid < 0)
@@ -943,6 +1009,9 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 		return -1;
 	int desktop_app = created && S_ISREG(i->st.st_mode) && application(p, &i->mac) &&
 	                  !is_bin(v->path) && !below(v->path, trash);
+	if ((cmd == F_PASTE || cmd == F_OPEN) && !strcmp(dir, APPS) && !is_bin(v->path) &&
+	    strcmp(v->path, APPS) && S_ISREG(i->st.st_mode) && application(p, &i->mac))
+		return find_app_alias(APPS, p);
 	if (desktop_app) cmd = F_ALIAS;
 	if ((i->shortcut && !desktop_app) || reserved(p) || is_bin(p)) {
 		errno = EPERM;
@@ -1906,6 +1975,9 @@ int desk_finder_main(void)
 		return 1;
 	patterns_init(&conn, home);
 	mac_system_icons(stock_ids, stock, STOCK_COUNT);
+	if (!stock[APPLICATION_ICON])
+		stock[APPLICATION_ICON] = mac_stock_icon("/usr/share/desktop/application.rsrc",
+		                                         stock_ids[APPLICATION_ICON]);
 	if (stock[COMPUTER_ICON]) fprintf(stderr, "Finder: using System suitcase icons\n");
 	load_text_size();
 	if (open_folder(desktop, 1))
@@ -1942,6 +2014,9 @@ int desk_finder_main(void)
 				}
 			continue;
 		}
+		/* Treat keypad Enter as Return throughout Finder, including its
+		 * dialogs and panels. MacBox gets the distinct physical key. */
+		if (e.kind == DESK_EV_KEY && e.code == KEY_KPENTER) e.code = KEY_ENTER;
 		if (sharing.view.win && e.h.win == sharing.view.win->id) {
 			sharing_event(e);
 			continue;
@@ -1963,6 +2038,12 @@ int desk_finder_main(void)
 		View *v = lookup(e.h.win);
 		if (!v)
 			continue;
+		if (v->open_with && e.kind != DESK_EV_CLOSE && e.kind != DESK_EV_RESIZE) {
+			if (e.kind == DESK_EV_MOUSE_MOVE && !v->open_with->ui.pressed) continue;
+			open_event(v, &e);
+			draw(v);
+			continue;
+		}
 		switch (e.kind) {
 		case DESK_EV_RESIZE:
 			surface_init(&v->win->s, v->win->s.pix, e.x, e.y, v->win->s.stride);

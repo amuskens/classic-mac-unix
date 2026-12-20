@@ -39,6 +39,8 @@ export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_CLOSE=shutdown MACBOX_DESK
 export MACBOX_DESKTOP_TITLE="${2:-Installer}"
 mode=${3:-}
 ram=${4:-0}
+target=${6:-}
+recipient=${7:-$key}
 case "$ram" in *[!0-9]*|'') fail "bad memory size";; esac
 settings=$(/usr/bin/desk box-resolve "$uid" "i-$key" "$ram" "${5:-0:0}") || fail "invalid MacBox settings"
 ram=${settings% *}
@@ -72,8 +74,21 @@ case "$mode" in
             --snapshot-exit 9>&- 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
         echo "$settings" >"$warm/ready"
         exit 0;;
-    app) export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE";;
-    installed) export MACBOX_INSTALLED=1 MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE";;
+    app|installed)
+        if [ "$mode" = installed ]; then export MACBOX_INSTALLED=1; fi
+        export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE"
+        if [ -n "$target" ]; then
+            case "$recipient" in *[!0-9a-f]*|'') fail "bad application ID";; esac
+            [ "${#recipient}" = 16 ] || fail "bad application ID"
+            [ "${target##*:}" = "$MACBOX_DESKTOP_TITLE" ] || fail "bad application path"
+            # Only the guest resolves this Mac path. Keep the FIFO in a
+            # root-owned folder so the user cannot swap it for a symlink.
+            # Snapshot staging must be separate from the persistent delta.
+            export MACBOX_DESKTOP_TARGET_PATH="$target"
+            if mkdir -m 700 "$dir/launch" 2>/dev/null; then chown "$uid" "$dir/launch"; fi
+            [ ! -L "$dir/launch" ] && [ -d "$dir/launch" ] && [ "$(stat -c %u "$dir/launch")" = "$uid" ] || fail "unsafe launch directory"
+            set -- --snapshot-dir "$dir/launch" --snapshot-ctl "$dir/ctl-$mode-$recipient"
+        fi;;
     install)
         export MACBOX_INSTALLER=1 MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE"
         if [ ! -e "$dir/disk/system.delta" ] && [ -f "$warm/ready" ] &&

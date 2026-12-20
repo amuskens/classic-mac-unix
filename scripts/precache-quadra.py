@@ -15,6 +15,39 @@ APPS = ("SimpleText", "OpenTransport")
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_palette(snapshot):
+    """System 7 can save a grayscale palette even with an 8-bit screen."""
+    # Read only the monitor and screen metadata. The test boot below checks
+    # the complete snapshot with MacBox's own snapshot_format.cpp validator.
+    with open(snapshot, "rb") as f:
+        magic, version, offset, length = struct.unpack(">8sI20xQQ", f.read(48))
+        if (magic, version, offset) != (b"MBXSNAP2", 2, 4096) or length > 16 << 20:
+            raise ValueError(f"{snapshot}: invalid snapshot header")
+        f.seek(offset)
+        end = offset + length
+        screen = palette = None
+        while f.tell() + 8 <= end:
+            tag, size = struct.unpack(">4sI", f.read(8))
+            following = f.tell() + ((size + 3) & ~3)
+            if following > end:
+                raise ValueError(f"{snapshot}: invalid snapshot chunk {tag!r}")
+            if tag == b"VIDE" and size == 820:
+                # One monitor, slot, mode and frame base, then the active
+                # RGB table and luminance_mapping (video.cpp snapshot_io).
+                count, palette, gray = struct.unpack(">I9x768sB", f.read(782))
+                if count != 1:
+                    raise ValueError(f"{snapshot}: expected one monitor")
+            elif tag == b"SCRN" and size >= 28:
+                screen = struct.unpack(">8xIII", f.read(20))
+            f.seek(following)
+    if not screen or screen[2] != 8 or not palette:
+        raise ValueError(f"{snapshot}: missing 8-bit screen or palette")
+    colors = sum(r != g or g != b for r, g, b in struct.iter_unpack("BBB", palette))
+    if gray or not colors:
+        raise ValueError(f"{snapshot}: grayscale display (luminance mapping {gray}, {colors} color entries)")
+    print(f"{Path(snapshot).stem}: {screen[0]}x{screen[1]} 8-bit, {colors} non-gray palette entries")
+
+
 def boot(disk, cmdline, prepare, apps, test_hfs=None):
     with tempfile.TemporaryDirectory() as d:
         path = str(Path(d) / "serial")
@@ -116,7 +149,8 @@ def prepare_image(src, dst, cmdline, apps, test_hfs=None):
                     else:
                         target.write(block)
                 target.truncate(count*512)
-        subprocess.run(["docker", "run", "--rm", "-e", "APPS="+" ".join(apps), "-v", f"{tmp}:/w", "apple-linux-build",
+        subprocess.run(["docker", "run", "--rm", "-e", "APPS="+" ".join(apps), "-v", f"{tmp}:/w",
+                        "-v", f"{Path(__file__).resolve()}:/tmp/precache.py:ro", "apple-linux-build",
                         "bash", "-ec", r"""
 set -eu
 mkdir /tmp/cache
@@ -135,6 +169,7 @@ done >commands
 for app in $APPS; do
     files=(snap/$app-desk-8-ram[0-9]*/$app.msnap)
     test "${#files[@]}" = 1
+    PYTHONPATH=/tmp python3 -B -c 'import precache, sys; precache.check_palette(sys.argv[1])' "${files[0]}"
     variant=$(basename "$(dirname "${files[0]}")")
     [[ "$variant" =~ ^[A-Za-z0-9_-]+$ ]]
     dir=$cache/$variant

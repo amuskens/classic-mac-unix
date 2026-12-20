@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -29,7 +30,9 @@
 #include <linux/kd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
 #include <sys/stat.h>
@@ -62,6 +65,7 @@ typedef struct Client {
 	char name[32];
 	int nwins;
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
+	int verified_mac, manage_nice, launch_nice, applied_nice, policy;
 	uint32_t dropped;	/* events the client did not read in time */
 	struct desk_pcm pcm[3];
 	unsigned queued, next;
@@ -71,7 +75,18 @@ typedef struct Client {
 
 static Client *clients[MAX_CLIENTS];
 static int listen_fd = -1;
-static int input_fds[MAX_INPUTS], input_monotonic[MAX_INPUTS], ninputs;
+typedef struct {
+	int fd, monotonic;
+	int dx, dy; /* one evdev report can straddle two reads */
+} Input;
+static Input inputs[MAX_INPUTS];
+static int ninputs;
+static struct pollfd mouse_fds[MAX_INPUTS];
+static int nmice;
+enum { DESKTOP_NICE = -3, POINTER_NICE = -8, POINTER_BURST_MS = 100 };
+static int can_boost, boosted;
+static uint32_t boost_until;
+static struct { uint32_t samples, over17, over50, peak; } pointer_lag;
 static int fb_fd = -1, tty_fd = -1;
 static struct fb_var_screeninfo fb_var;
 static struct fb_fix_screeninfo fb_fix;
@@ -116,6 +131,8 @@ static uint32_t now_ms(void)
 	return ts.tv_sec * 1000u + ts.tv_nsec / 1000000;
 }
 
+uint32_t plat_now_ms(void) { return now_ms(); }
+
 uint32_t plat_now_us(void)
 {
 	struct timespec ts;
@@ -133,7 +150,7 @@ static void console_graphics(int on)
 		ioctl(tty_fd, KDSETMODE, on ? KD_GRAPHICS : KD_TEXT);
 }
 
-static unsigned mac_depth;
+static unsigned mac_depth, depth_override;
 static uint32_t colors[256];
 
 static int set_palette(const uint8_t (*brand)[3])
@@ -146,6 +163,7 @@ static int set_palette(const uint8_t (*brand)[3])
 		g[i] = rgb[1] * 0x0101;
 		b[i] = rgb[2] * 0x0101;
 		colors[i] = rgb[0] << 16 | rgb[1] << 8 | rgb[2];
+		if (fb_bpp == 16) colors[i] = display_rgb555(colors[i]);
 	}
 	struct fb_cmap cmap = { 0, count, r, g, b, NULL };
 	if (fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0) {
@@ -177,8 +195,16 @@ static int fb_init(const char *dev)
 	}
 	fb_bpp = fb_var.bits_per_pixel;
 	/* Quadra DAFB calls its padded xRGB framebuffer 24-bit. */
-	if (fb_bpp == 24 || fb_bpp == 32) {
-		if (fb_fix.line_length < fb_var.xres * 4) return -1;
+	if (fb_bpp == 16 || fb_bpp == 24 || fb_bpp == 32) {
+		if (fb_bpp == 16 && (fb_fix.visual != FB_VISUAL_TRUECOLOR ||
+		    fb_var.red.offset != 10 || fb_var.green.offset != 5 || fb_var.blue.offset != 0 ||
+		    fb_var.red.length != 5 || fb_var.green.length != 5 || fb_var.blue.length != 5 ||
+		    fb_var.red.msb_right || fb_var.green.msb_right || fb_var.blue.msb_right ||
+		    ((fb_fix.smem_start | fb_fix.line_length) & 1))) {
+			LOG("16-bit framebuffer requires aligned RGB555 pixels");
+			return -1;
+		}
+		if (fb_fix.line_length < fb_var.xres * (fb_bpp == 16 ? 2 : 4)) return -1;
 		wm_rgb = calloc((size_t)fb_var.xres * fb_var.yres, sizeof *wm_rgb);
 		if (!wm_rgb) return -1;
 	} else if (fb_bpp == 1 || fb_bpp == 2 || fb_bpp == 4 || fb_bpp == 8) {
@@ -222,6 +248,10 @@ void plat_present(Rect r)
 	remote_damage(r);
 	if (!shadow) return;
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+	if (fb_bpp == 16) {
+		display_present_rgb555(&screen, wm_rgb, colors, pix, fb_fix.line_length, r);
+		return;
+	}
 	if (wm_rgb) {
 		for (int y = r.y0; y < r.y1; y++) {
 			uint32_t *d = (uint32_t *)(pix + y * fb_fix.line_length);
@@ -268,12 +298,68 @@ static void input_init(void)
 			input_shared = 1;
 		}
 		LOG("input %s (%s)", path, name);
+		if (test_bit(ev, EV_REL))
+			mouse_fds[nmice++] = (struct pollfd){ fd, POLLIN, 0 };
 		/* Time clicks at the input device, even when a repaint delayed poll. */
 		int clock_id = CLOCK_MONOTONIC;
-		input_monotonic[ninputs] = ioctl(fd, EVIOCSCLOCKID, &clock_id) == 0;
-		input_fds[ninputs++] = fd;
+		inputs[ninputs++] = (Input){ .fd=fd, .monotonic=ioctl(fd, EVIOCSCLOCKID, &clock_id) == 0 };
 	}
 	closedir(d);
+}
+
+/* During painting only test readiness. Dispatching a button there could
+ * destroy the window whose pixels are still being copied. */
+int plat_mouse_pending(void)
+{
+	if (nmice && poll(mouse_fds, nmice, 0) > 0)
+		for (int i = 0; i < nmice; i++)
+			if (mouse_fds[i].revents & POLLIN) return 1;
+	return 0;
+}
+
+static void input_priority_init(void)
+{
+	if (sched_getscheduler(0) != SCHED_OTHER || getpriority(PRIO_PROCESS, 0) != 0) return;
+	/* A short fair-scheduler slice helps a newly awakened input loop run
+	 * ahead of a CPU-bound task. Never pass the boost to session apps. */
+#if defined(SCHED_FLAG_RESET_ON_FORK) && defined(SYS_sched_setattr)
+	struct sched_attr attr = {
+		.size = sizeof attr, .sched_policy = SCHED_OTHER,
+		.sched_flags = SCHED_FLAG_RESET_ON_FORK, .sched_nice = DESKTOP_NICE,
+		.sched_runtime = 200000
+	};
+	if (!sched_setattr(0, &attr, 0)) {
+		can_boost = 1;
+		return;
+	}
+#endif
+	struct sched_param normal = {0};
+	if (sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK, &normal) < 0 ||
+	    setpriority(PRIO_PROCESS, 0, DESKTOP_NICE) < 0)
+		LOG("desktop priority unchanged: %s", strerror(errno));
+	else can_boost = 1;
+}
+
+static void mouse_priority(uint32_t now)
+{
+	if (!can_boost) return;
+	boost_until = now + POINTER_BURST_MS;
+	if (boosted) return;
+	if (!setpriority(PRIO_PROCESS, 0, POINTER_NICE)) boosted = 1;
+	else can_boost = 0;
+}
+
+static int input_timeout(uint32_t now, int timeout)
+{
+	if (!boosted) return timeout;
+	int left = (int32_t)(boost_until - now);
+	if (left > 0) return timeout < 0 || left < timeout ? left : timeout;
+	if (setpriority(PRIO_PROCESS, 0, DESKTOP_NICE) < 0) {
+		LOG("cannot restore desktop priority: %s", strerror(errno));
+		can_boost = 0;
+	}
+	boosted = 0;
+	return timeout;
 }
 
 /* US layout, enough for text clients; raw (Mac) windows use the codes */
@@ -281,9 +367,30 @@ static int key_char(int code, int shift)
 {
 	static const char *lower = "\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
 	static const char *upper = "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
-	if (code < 0 || code > KEY_SPACE)
-		return 0;
-	return (unsigned char)(shift ? upper : lower)[code];
+	if (code >= 0 && code <= KEY_SPACE)
+		return (unsigned char)(shift ? upper : lower)[code];
+	/* ADB Clear is reported as Num Lock. The Apple keypad always types
+	 * digits, including with Shift held. Multiply is in the table above. */
+	switch (code) {
+	case KEY_KP0: return '0';
+	case KEY_KP1: return '1';
+	case KEY_KP2: return '2';
+	case KEY_KP3: return '3';
+	case KEY_KP4: return '4';
+	case KEY_KP5: return '5';
+	case KEY_KP6: return '6';
+	case KEY_KP7: return '7';
+	case KEY_KP8: return '8';
+	case KEY_KP9: return '9';
+	case KEY_KPPLUS: return '+';
+	case KEY_KPMINUS: return '-';
+	case KEY_KPSLASH: return '/';
+	case KEY_KPEQUAL: return '=';
+	case KEY_KPDOT: return '.';
+	case KEY_KPCOMMA: return ',';
+	case KEY_KPENTER: return '\n';
+	default: return 0;
+	}
 }
 
 static int users_active(void);
@@ -296,36 +403,45 @@ static void remote_damage(Rect r)
 	if (viewer >= 0) rf.dirty = rect_union(rf.dirty,r);
 }
 
-static void handle_input(int fd, int monotonic)
+static void handle_input(Input *in)
 {
-	static int dx, dy;
-	struct input_event ev[32];
-	ssize_t n = read(fd, ev, sizeof ev);
+	struct input_event ev[64];
+	ssize_t n = read(in->fd, ev, sizeof ev);
 	if (n <= 0)
 		return;
-	uint32_t now = now_ms();
+	WmMotion motion = {0};
+	uint32_t read_ms = now_ms(), now = read_ms;
 	for (int i = 0; i < (int)(n / sizeof ev[0]); i++) {
 		struct input_event *e = &ev[i];
-		if (monotonic)
+		if (in->monotonic)
 			now = e->input_event_sec * 1000u + e->input_event_usec / 1000;
-		if (e->type == EV_REL) {
-			if (e->code == REL_X) dx += e->value;
-			else if (e->code == REL_Y) dy += e->value;
-			else if (e->code == REL_WHEEL && e->value && !users_active()) {
-				if (dx || dy) wm_mouse_rel(dx, dy, now);
-				dx = dy = 0;
-				wm_scroll(e->value < -32 ? 32 : e->value > 32 ? -32 : -e->value, now);
+		if (e->type == EV_REL && e->code == REL_X) { in->dx += e->value; continue; }
+		if (e->type == EV_REL && e->code == REL_Y) { in->dy += e->value; continue; }
+		if (e->type == EV_SYN && e->code == SYN_DROPPED) {
+			in->dx = in->dy = 0;
+			continue;
+		}
+		int report = e->type == EV_SYN && e->code == SYN_REPORT;
+		int wheel = e->type == EV_REL && e->code == REL_WHEEL && e->value;
+		if (!report && !wheel && e->type != EV_KEY) continue;
+		if (in->dx || in->dy) {
+			mouse_priority(read_ms);
+			if (in->monotonic && (int32_t)(read_ms - now) >= 0) {
+				uint32_t lag = read_ms - now;
+				pointer_lag.samples++;
+				pointer_lag.over17 += lag >= 17;
+				pointer_lag.over50 += lag >= 50;
+				if (lag > pointer_lag.peak) pointer_lag.peak = lag;
 			}
-		} else if (e->type == EV_SYN) {
-			if (dx || dy)
-				wm_mouse_rel(dx, dy, now);
-			dx = dy = 0;
-		} else if (e->type == EV_KEY) {
+			wm_motion_report(&motion, in->dx, in->dy, now);
+			in->dx = in->dy = 0;
+		}
+		if (report) continue;
+		wm_motion_flush(&motion);
+		if (wheel) {
+			if (!users_active()) wm_scroll(e->value < -32 ? 32 : e->value > 32 ? -32 : -e->value, now);
+		} else {
 			if (e->code == BTN_LEFT || e->code == BTN_RIGHT || e->code == BTN_MIDDLE) {
-				if (dx || dy) {
-					wm_mouse_rel(dx, dy, now);
-					dx = dy = 0;
-				}
 				if (users_active()) {
 					if (e->code == BTN_LEFT && e->value == 1) user_input(BTN_LEFT, 0);
 					continue;
@@ -354,6 +470,7 @@ static void handle_input(int fd, int monotonic)
 			wm_key(e->code, e->value, ch, mods, now);
 		}
 	}
+	wm_motion_flush(&motion);
 }
 
 /* ------------------------------------------------------------- clients */
@@ -417,13 +534,14 @@ static void clip_offer(Win *w)
 /* The launcher chooses a snapshot cache before connecting to desk.
  * DESK_WELCOME and the snapshot geometry check remain authoritative. */
 static int session_admin(void);
-static void set_depth(unsigned depth)
+static void set_depth(unsigned override)
 {
-	mac_depth = depth;
+	depth_override = override;
+	mac_depth = override ? override : box_screen_depth();
 	if (strcmp(sock_path, DESK_SOCKET_DEFAULT)) return;
 	int fd = open("/run/desk/depth.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
 	if (fd < 0) { LOG("cannot record desktop depth: %s", strerror(errno)); return; }
-	int ok = dprintf(fd, "%u\n", depth) > 0;
+	int ok = dprintf(fd, "%u\n", mac_depth) > 0;
 	if (close(fd) || !ok || rename("/run/desk/depth.tmp", "/run/desk/depth"))
 		LOG("cannot publish desktop depth: %s", strerror(errno));
 }
@@ -431,15 +549,15 @@ static void set_depth(unsigned depth)
 static Win *display_win;
 static UiState display_ui;
 static int collect_pages(Win *w, uint32_t *bits);
-static UiControl depths[4];
+static UiControl depths[5];
 static void display_controls(void)
 {
-	static const char *labels[] = {"256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"};
+	static const char *labels[] = {"256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)", "Match desktop"};
 	int flags = session_admin() ? 0 : UI_DISABLED;
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < 4; i++)
 		depths[i] = (UiControl){.id=i+1, .kind=UI_RADIO, .group=1, .label=labels[i],
-			.r=rect_make(15, 30+i*22, 185, 20), .value=mac_depth == (8u << i), .flags=flags};
-	depths[3] = (UiControl){.id=4, .kind=UI_CHECK, .label="Use page tracking when available",
+			.r=rect_make(15, 27+i*20, 185, 20), .value=depth_override == (i == 3 ? 0 : 8u << i), .flags=flags};
+	depths[4] = (UiControl){.id=5, .kind=UI_CHECK, .label="Use page tracking when available",
 		.r=rect_make(15,166,280,20), .value=use_dirty_pages, .flags=flags};
 }
 static void display_draw(void)
@@ -451,15 +569,16 @@ static void display_draw(void)
 	gfx_fill(&s, bounds, C_WHITE);
 	gfx_text(&s, 14, 20, "MacBox color depth", C_BLACK, 1);
 	display_controls();
-	ui_draw(&s, &display_ui, depths, 4);
+	ui_draw(&s, &display_ui, depths, 5);
 	for (int i = 0; i < 6; i++)
 		for (int j = 0; j < 6; j++)
 			gfx_fill(&s, rect_make(226 + 10*i, 34 + 10*j, 10, 10), 36*j + i*6 + 2);
 	gfx_frame(&s, rect_make(225, 33, 62, 62), C_BLACK);
-	gfx_hline(&s, 12, 300, 106, C_GRAY3);
+	gfx_hline(&s, 12, 300, 110, C_GRAY3);
 	gfx_text(&s, 14, 126, "Applies when you start a Mac or app.", C_BLACK, 0);
 	char mode[48];
-	if (wm_rgb) strcpy(mode, "Desktop: millions of colors");
+	if (fb_bpp == 16) strcpy(mode, "Desktop: thousands of colors");
+	else if (wm_rgb) strcpy(mode, "Desktop: millions of colors");
 	else if (fb_bpp == 1) strcpy(mode, "Desktop: black and white");
 	else snprintf(mode, sizeof mode, "Desktop: %d %s", 1 << fb_bpp, display.gray ? "grays" : "colors");
 	gfx_text(&s, 14, 145, mode, C_GRAY5, 0);
@@ -496,20 +615,21 @@ void plat_event(Win *w, struct desk_event *ev)
 		if (w->kind == WK_DISPLAY) {
 			if (ev->kind == DESK_EV_CLOSE) display_win = NULL;
 			else if (w == display_win) {
-				int id = ui_event(&display_ui, depths, 4, rect_make(0,0,w->bw,w->bh), ev);
-				if (id == 4 && session_admin()) {
+				int id = ui_event(&display_ui, depths, 5, rect_make(0,0,w->bw,w->bh), ev);
+				if (id == 5 && session_admin()) {
 					use_dirty_pages = display_ui.value;
 					for (int i = 0; i < wm_nwins; i++) {
 						Win *a = wm_wins[i];
 						if (!(a->flags & DESK_WF_POLL) || !a->cl) continue;
 						a->dirty_pages = use_dirty_pages ? collect_pages : NULL;
+						a->resume_page = 0;
 						a->next_poll = a->next_audit = a->misses = 0;
 					}
 					LOG("MacBox page tracking %s", use_dirty_pages ? "requested" : "off");
 					display_draw();
 					wm_redraw_all();
-				} else if (id > 0 && id <= 3) {
-					unsigned d = 8u << (id-1);
+				} else if (id > 0 && id <= 4) {
+					unsigned d = id == 4 ? 0 : 8u << (id-1);
 					if (!session_admin() || box_set_depth(d))
 						wm_note("Displays", "Cannot save the system default. Check admin access and disk.", 300, 70, -1, -1);
 					else box_publish_depth(d);
@@ -549,8 +669,177 @@ void plat_event(Win *w, struct desk_event *ev)
 	send_msg(w->cl, ev, sizeof *ev, -1);
 }
 
+/* Only the verified, root-launched MacBox executable gets focus-dependent
+ * scheduling. Neither a client-provided PID nor a window title identifies
+ * the task. Leave custom nice levels and snapshot preparation alone. */
+static void mac_priority_init(Client *c, int flags)
+{
+	if (c->uid || c->pid <= 1 || !(flags & DESK_WF_RAW) ||
+	    (flags & (DESK_WF_PREPARE | DESK_WF_PRELOAD))) return;
+	char path[48];
+	struct stat expected, actual;
+	snprintf(path, sizeof path, "/proc/%d/exe", (int)c->pid);
+	if (stat("/usr/bin/macbox", &expected) || stat(path, &actual) ||
+	    actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino) return;
+	c->verified_mac = 1;
+	c->launch_nice = getpriority(PRIO_PROCESS, c->pid);
+	c->applied_nice = c->launch_nice;
+	c->manage_nice = c->launch_nice == 5 || c->launch_nice == 0;
+}
+
+int plat_app_pid(const Win *w)
+{
+	const Client *c = w->cl;
+	if (!c || c->pid <= 1 || c->pid == getpid()) return 0;
+	if (c->mac) return c->verified_mac ? c->pid : 0;
+	return sess_uid && c->uid == sess_uid ? c->pid : 0;
+}
+
+/* The launch key comes from the kernel's cgroup, never a window title. */
+static int mac_instance(pid_t pid, char id[33])
+{
+	char path[48], line[128];
+	snprintf(path, sizeof path, "/proc/%d/cgroup", (int)pid);
+	FILE *f = fopen(path, "r");
+	if (!f) return 0;
+	int found = 0;
+	while (fgets(line, sizeof line, f)) {
+		static const char prefix[] = "0::/macbox-";
+		if (strncmp(line, prefix, sizeof prefix - 1)) continue;
+		char *name = line + sizeof prefix - 1;
+		size_t len = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+		if (!len || len > 32 || name[len] != '\n') break;
+		name[len] = 0;
+		strcpy(id, name);
+		found = 1;
+		break;
+	}
+	fclose(f);
+	return found;
+}
+
+/* An app Mac normally reports SIGKILL as an unexpected exit (including
+ * out-of-memory kills). Mark only this launch's existing root-owned claim. */
+static int force_claim(pid_t pid)
+{
+	char path[96], id[33], prefix[24];
+	snprintf(prefix, sizeof prefix, "app%u-", sess_uid);
+	if (!mac_instance(pid, id) || strncmp(id, prefix, strlen(prefix))) return -1;
+	snprintf(path, sizeof path, "/run/macbox/%s.claim", id);
+	int dir = open(path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+	if (dir < 0) return -1;
+	int mark = openat(dir, "force-quit", O_CREAT | O_EXCL | O_CLOEXEC | O_WRONLY, 0600);
+	if (mark < 0) { close(dir); return -1; }
+	close(mark);
+	return dir;
+}
+
+/* A client can go away while the user is confirming. SO_PEERPIDFD
+ * references the original connecting task even if its PID was reused.
+ * No desktop protocol message can request this operation. */
+int plat_force_quit(const Win *w)
+{
+	int pid = plat_app_pid(w), fd;
+	socklen_t len = sizeof fd;
+	if (!pid || getsockopt(w->cl->fd, SOL_SOCKET, SO_PEERPIDFD, &fd, &len) < 0) return -1;
+	int mark = -1, rc = -1;
+	if (w->cl->verified_mac) {
+		mark = force_claim(pid);
+		rc = syscall(SYS_pidfd_send_signal, fd, SIGKILL, NULL, 0);
+	} else {
+		/* Do not lend the server's credentials to a native client that
+		 * has changed identity since connecting. */
+		pid_t child = fork();
+		if (!child) {
+			if (setgroups(0, NULL) || setresgid(sess_gid, sess_gid, sess_gid) ||
+			    setresuid(sess_uid, sess_uid, sess_uid)) _exit(1);
+			_exit(syscall(SYS_pidfd_send_signal, fd, SIGKILL, NULL, 0) ? 1 : 0);
+		}
+		if (child > 0) {
+			int status;
+			pid_t result;
+			do result = waitpid(child, &status, 0); while (result < 0 && errno == EINTR);
+			if (result == child && WIFEXITED(status) && !WEXITSTATUS(status)) rc = 0;
+		}
+	}
+	close(fd);
+	if (mark >= 0) {
+		if (rc) unlinkat(mark, "force-quit", 0);
+		close(mark);
+	}
+	if (!rc) LOG("force quit: %s (pid %d)", w->cl->name, pid);
+	else LOG("force quit failed for pid %d", pid);
+	return rc;
+}
+
+static void mac_priority(Win *w, int value)
+{
+	Client *c = w ? w->cl : NULL;
+	if (!c || !c->manage_nice || c->applied_nice == value) return;
+	/* Verify the original socket peer is still alive. A queued socket
+	 * event can outlive its sender. Older kernels keep the launch nice. */
+	int fd;
+	socklen_t len = sizeof fd;
+	if (getsockopt(c->fd, SOL_SOCKET, SO_PEERPIDFD, &fd, &len) < 0) {
+		LOG("MacBox pid %d kept launch priority: %s", c->pid, strerror(errno));
+		c->manage_nice = 0;
+		return;
+	}
+	struct pollfd peer = { fd, POLLIN, 0 };
+	/* Linux applies PRIO_PROCESS to the main emulation thread. Do not
+	 * demote the input, audio and clock threads when a Mac loses focus. */
+	if (poll(&peer, 1, 0) == 0) {
+		if (!setpriority(PRIO_PROCESS, c->pid, value))
+			c->applied_nice = value;
+		else if (errno != ESRCH)
+			LOG("MacBox pid %d cannot set nice %d: %s", c->pid, value, strerror(errno));
+	}
+	close(fd);
+}
+
+static int priority_dirty = 1;
+void box_priority_changed(void)
+{
+	priority_dirty = 1;
+}
+
+static void update_mac_priority(void)
+{
+	static int prior, defaults;
+	Win *front = wm_active_mac();
+	int id = front ? front->id : 0;
+	if (id == prior && !priority_dirty) return;
+	if (priority_dirty) defaults = box_priority(sess_uid, NULL);
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		Client *c = w->cl;
+		if (!c || !c->manage_nice || !(w->flags & DESK_WF_RAW)) continue;
+		/* Keep startup at launch nice until the first activation. Read
+		 * settings only then and on Save, never while switching apps. */
+		if (!c->policy && w != front) continue;
+		if (!c->policy || priority_dirty) {
+			char instance[33];
+			int policy = mac_instance(c->pid, instance) ? box_priority(sess_uid, instance) : BOX_AUTO;
+			c->policy = policy ? policy : defaults;
+		}
+		w->favor_foreground = c->policy == BOX_FOREGROUND;
+		mac_priority(w, w == front ? (w->favor_foreground ? -2 : 2)
+		                           : (w->favor_foreground ? 15 : 10));
+	}
+	priority_dirty = 0;
+	prior = id;
+}
+
+static void log_mouse_queue(void)
+{
+	LOG("  mouse queue: %u reports, %u >=17 ms, %u >=50 ms, max %u ms",
+	    pointer_lag.samples, pointer_lag.over17, pointer_lag.over50, pointer_lag.peak);
+}
+
 static void destroy_client_window(Win *w)
 {
+	if (w->cl && w->cl->manage_nice) mac_priority(w, w->cl->launch_nice);
+	if (w->polls && verbose) log_mouse_queue();
 	if (w->polls)
 		LOG("window \"%s\" closed: %u polls, %u us average, %u rows copied, %u page polls, %u clean, %u direct rows",
 		    w->title, w->polls, w->poll_us / w->polls, w->poll_rows, w->page_polls, w->clean_polls, w->direct_rows);
@@ -764,6 +1053,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	c->nwins++;
 	if (flags & DESK_WF_RAW)
 		c->mac = 1;
+	mac_priority_init(c, flags);
 	struct desk_window r;
 	memset(&r, 0, sizeof r);
 	r.h.type = DESK_WINDOW;
@@ -947,6 +1237,7 @@ static void client_message(int slot)
 			r.screen_h = screen.h;
 			r.depth = mac_depth;
 			r.screen_bits = fb_bpp;
+			r.screen_gray = display.gray;
 			r.menubar_h = MENUBAR_H;
 			send_msg(c, &r, sizeof r, -1);
 		}
@@ -1605,6 +1896,25 @@ static struct {
 	uint32_t idle;
 } preload;
 
+static void dispatch_input(const struct pollfd *pf)
+{
+	for (int i = 0; i < ninputs; i++)
+		if (pf[i].revents & POLLIN) {
+			preload.idle = now_ms() + 30000;
+			handle_input(&inputs[i]);
+		}
+}
+
+/* Bound the work ahead of a newly arrived report without calling the
+ * window manager recursively. Keep keyboard modifiers in device order. */
+static void input_checkpoint(struct pollfd *pf, uint32_t *last)
+{
+	uint32_t now = now_ms();
+	if (!nmice || now - *last < 4) return;
+	*last = now;
+	if (poll(pf, ninputs, 0) > 0) dispatch_input(pf);
+}
+
 static void preload_tick(uint32_t now)
 {
 	if (preload.child || preload.next >= preload.count || users.page ||
@@ -1622,6 +1932,7 @@ static void preload_tick(uint32_t now)
 static void dump_stats(void)
 {
 	LOG("stats: %d windows, pointer %d,%d, rss %ld K", wm_nwins, wm_ptr_x, wm_ptr_y, rss_kb(getpid()));
+	log_mouse_queue();
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		LOG("  window %d \"%s\" at %d,%d %dx%d%s%s polls %u avg %u us rows %u keys %u buttons %u moves %u"
@@ -1731,7 +2042,8 @@ int desk_server_main(int argc, char **argv)
 		plat_present(rect_make(0, 0, screen.w, screen.h));
 		return 0;
 	}
-	set_depth(box_depth(wm_rgb && sysconf(_SC_PHYS_PAGES) > 24 * 1024 * 1024 / sysconf(_SC_PAGESIZE) ? 32 : 8));
+	input_priority_init();
+	set_depth(box_depth());
 	if (!boot || fb_bpp < 8 || display.gray) set_palette(NULL);
 	input_init();
 	wm_effects = !getenv("DESK_NO_EFFECTS");
@@ -1757,11 +2069,12 @@ int desk_server_main(int argc, char **argv)
 	else sound_init();
 	remote_init();
 	while (!quit_flag) {
+		update_mac_priority();
 		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
 		for (int i = 0; i < ninputs; i++)
-			pf[n++] = (struct pollfd){ input_fds[i], POLLIN, 0 };
+			pf[n++] = (struct pollfd){ inputs[i].fd, POLLIN, 0 };
 		int first_client = n;
 		for (int i = 0; i < MAX_CLIENTS; i++)
 			if (clients[i]) {
@@ -1776,8 +2089,13 @@ int desk_server_main(int argc, char **argv)
 			if (timeout < 0 || t < timeout) timeout = t;
 		}
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
+		timeout = input_timeout(now, timeout);
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
+		/* Service physical events before reaping children, reading
+		 * /proc, encoding remote pixels or processing client redraws. */
+		uint32_t input_checked = now_ms();
+		if (r > 0) dispatch_input(pf + 1);
 		if (child_flag) {
 			child_flag = 0;
 			int status;
@@ -1806,24 +2124,24 @@ int desk_server_main(int argc, char **argv)
 			dump_stats();
 		}
 		if (r > 0) {
+			input_checkpoint(pf + 1, &input_checked);
 			if (pf[n].revents) remote_service(pf[n],now_ms());
 			if (pf[0].revents & POLLIN)
 				accept_client();
-			for (int i = 1; i < first_client; i++)
-				if (pf[i].revents & POLLIN) {
-					preload.idle = now_ms() + 30000;
-					handle_input(pf[i].fd, input_monotonic[i - 1]);
-				}
 			for (int i = first_client; i < n; i++)
 				if (pf[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+					input_checkpoint(pf + 1, &input_checked);
 					int slot = slot_of[i - first_client];
 					if (clients[slot])
 						client_message(slot);
 				}
 		}
+		input_checkpoint(pf + 1, &input_checked);
 		now = now_ms();
 		remote_started();
 		wm_tick(now);
+		input_checkpoint(pf + 1, &input_checked);
+		now = now_ms();
 		users_tick(now);
 		preload_tick(now);
 		tcp_tick(now);
@@ -1833,10 +2151,14 @@ int desk_server_main(int argc, char **argv)
 			about_next = now + 2000;
 		}
 	}
+	for (int i = 0; i < wm_nwins; i++) {
+		Client *c = wm_wins[i]->cl;
+		if (c && c->manage_nice) mac_priority(wm_wins[i], c->launch_nice);
+	}
 	remote_apply(0);
 	LOG("quitting");
 	for (int i = 0; i < ninputs; i++)
-		ioctl(input_fds[i], EVIOCGRAB, 0);
+		ioctl(inputs[i].fd, EVIOCGRAB, 0);
 	if (access("/run/desk/shutdown", F_OK) == 0)
 		shutdown_screen();
 	else

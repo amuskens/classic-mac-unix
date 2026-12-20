@@ -10,6 +10,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/openat2.h>
+#include <sys/syscall.h>
+#include <sys/vfs.h>
+#endif
 
 static int error(int e)
 {
@@ -109,14 +114,42 @@ static int write_all(int fd, const char *p, size_t n)
 	}
 	return 0;
 }
-/* O_EXCL at every leaf. Copy links as links and reject devices and pipes. */
-static int copy_item(int src, const char *from, int dst, const char *to, int depth)
+/* Staging is automatic. Limit the entire tree, including resource forks.
+ * The ordinary, user-requested Finder copy still copies links as links. */
+typedef struct {
+	dev_t dev;
+	uint64_t bytes;
+	unsigned entries;
+	int single;
+} Stage;
+
+/* Allow reaching a mounted volume by its absolute path. From the selected
+ * folder down, reject even bind mounts on the same filesystem on Linux. */
+static int stage_open(int dir, const char *name, int flags)
+{
+#ifdef __linux__
+	struct open_how how = {.flags = flags | O_CLOEXEC,
+	                       .resolve = RESOLVE_NO_SYMLINKS | (dir == AT_FDCWD ? 0 : RESOLVE_NO_XDEV)};
+	return syscall(SYS_openat2, dir, name, &how, sizeof how);
+#else
+	return openat(dir, name, flags | O_CLOEXEC | O_NOFOLLOW_ANY);
+#endif
+}
+
+static int copy_item(int src, const char *from, int dst, const char *to, int depth, Stage *stage)
 {
 	struct stat st;
-	if (depth > 48)
+	if (depth > (stage ? FIND_STAGE_DEPTH : 48))
 		return error(ELOOP);
 	if (fstatat(src, from, &st, AT_SYMLINK_NOFOLLOW))
 		return -1;
+	if (stage) {
+		if (st.st_dev != stage->dev) return error(EXDEV);
+		if (depth && !stage->entries) return error(E2BIG);
+		if (depth) stage->entries--;
+		if (S_ISLNK(st.st_mode)) return error(ELOOP);
+		if (stage->single && !S_ISREG(st.st_mode)) return error(EINVAL);
+	}
 	if (S_ISLNK(st.st_mode)) {
 		char link[FIND_PATH];
 		ssize_t n = readlinkat(src, from, link, sizeof link);
@@ -128,7 +161,8 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 		return symlinkat(link, dst, to);
 	}
 	if (S_ISDIR(st.st_mode)) {
-		int fd = openat(src, from, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+		int fd = stage ? stage_open(src, from, O_DIRECTORY | O_RDONLY)
+		               : openat(src, from, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
 		if (fd < 0)
 			return -1;
 		DIR *d = fdopendir(fd);
@@ -156,7 +190,7 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 				break;
 			}
 			if (!dots(e->d_name))
-				rc = copy_item(fd, e->d_name, out, e->d_name, depth + 1);
+				rc = copy_item(fd, e->d_name, out, e->d_name, depth + 1, stage);
 		}
 		int saved = errno;
 		closedir(d);
@@ -172,12 +206,29 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 	}
 	if (!S_ISREG(st.st_mode))
 		return error(EINVAL);
-	int in = openat(src, from, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	int in = stage ? stage_open(src, from, O_RDONLY | O_NONBLOCK)
+	               : openat(src, from, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	if (in < 0)
 		return -1;
 	if (fstat(in, &st) || !S_ISREG(st.st_mode)) {
 		close(in);
 		return error(EINVAL);
+	}
+	if (stage) {
+		uint64_t bytes = st.st_size;
+		if (mac_volume(st.st_dev)) {
+			const MacFork *fork = mac_fork(st.st_ino);
+			if (!fork) {
+				close(in);
+				return error(EIO);
+			}
+			bytes += (uint64_t)fork->size + sizeof fork->info;
+		}
+		if (bytes > stage->bytes) {
+			close(in);
+			return error(EFBIG);
+		}
+		stage->bytes -= bytes;
 	}
 	int out = openat(dst, to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600 | (st.st_mode & 0100));
 	if (out < 0) {
@@ -186,12 +237,22 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 	}
 	static char buf[16384];
 	int rc = 0;
+	off_t remaining = st.st_size;
 	for (;;) {
 		ssize_t n = read(in, buf, sizeof buf);
-		if (!n)
+		if (!n) {
+			if (stage && remaining) rc = error(EIO);
 			break;
+		}
 		if (n < 0 && errno == EINTR)
 			continue;
+		if (stage && n > 0) {
+			if (n > remaining) {
+				rc = error(EFBIG);
+				break;
+			}
+			remaining -= n;
+		}
 		if (n < 0 || write_all(out, buf, n)) {
 			rc = -1;
 			break;
@@ -219,6 +280,163 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 	errno = saved;
 	return rc;
 }
+
+/* desk stage-app takes a file destination. stage-folder takes a new
+ * directory destination and keeps the original leaf, even when only the
+ * selected file and its own sidecars are safe to copy. */
+static int stage_file(int src, const char *app, int dst, const char *name, Stage *stage)
+{
+	stage->single = 1;
+	if (copy_item(src, app, dst, name, 0, stage)) return -1;
+	if (mac_volume(stage->dev)) return 0; /* mac_export wrote both forks */
+	const char *side[] = {".finf", ".rsrc"};
+	int written[2] = {-1, -1}, rc = 0;
+	for (int k = 0; k < 2; k++) {
+		int in = stage_open(src, side[k], O_RDONLY | O_DIRECTORY);
+		if (in < 0) {
+			if (errno == ENOENT) continue;
+			rc = -1;
+			break;
+		}
+		struct stat st;
+		rc = fstatat(in, app, &st, AT_SYMLINK_NOFOLLOW);
+		if (rc && errno == ENOENT) {
+			close(in);
+			rc = 0;
+			continue;
+		}
+		if (!rc && mkdirat(dst, side[k], 0700) && errno != EEXIST) rc = -1;
+		if (!rc) {
+			int out = stage_open(dst, side[k], O_RDONLY | O_DIRECTORY);
+			rc = out < 0 ? -1 : copy_item(in, app, out, name, 0, stage);
+			if (!rc) written[k] = out;
+			else if (out >= 0) close(out);
+		}
+		close(in);
+		if (rc) break;
+	}
+	int saved = errno;
+	for (int k = 0; k < 2; k++)
+		if (written[k] >= 0) {
+			if (rc) unlinkat(written[k], name, 0);
+			close(written[k]);
+		}
+	if (rc) unlinkat(dst, name, 0);
+	errno = saved;
+	return rc;
+}
+
+static int stage_parent(const char *path, char *parent, const char **leaf)
+{
+	const char *slash = strrchr(path, '/');
+	if (path[0] != '/' || strlen(path) >= FIND_PATH || strstr(path, "//") ||
+	    strstr(path, "/./") || strstr(path, "/../") || !find_name_ok(slash + 1))
+		return error(EINVAL);
+	*leaf = slash + 1;
+	snprintf(parent, FIND_PATH, "%.*s", slash == path ? 1 : (int)(slash - path), path);
+	return stage_open(AT_FDCWD, parent, O_RDONLY | O_DIRECTORY);
+}
+
+/* A loose application on the Desktop, at a disk root, etc. gives no
+ * indication that the other contents belong to the application. */
+static int loose_app(const char *parent, int dir, dev_t dev)
+{
+	const char *home = getenv("HOME"), *base = strrchr(parent, '/') + 1;
+	if (!*base || (home && !strcmp(home, parent)) || strstr(parent, "/.") ||
+	    (!strncmp(parent, "/home/", 6) && !strchr(parent + 6, '/'))) return 1;
+	static const char *const roots[] = {"/etc", "/bin", "/sbin", "/lib", "/boot", "/dev",
+	                                    "/sys", "/proc", "/usr", "/var", "/run", "/root"};
+	for (unsigned i = 0; i < sizeof roots / sizeof *roots; i++) {
+		size_t len = strlen(roots[i]);
+		if (!strncmp(parent, roots[i], len) && (!parent[len] || parent[len] == '/')) return 1;
+	}
+	static const char *const broad[] = {"home", "tmp", "Volumes", "SCSI", "Desktop", "Desktop Folder",
+	                                    "Downloads", "Documents", "Applications", "Applications (Mac OS 9)",
+	                                    "System Folder", "Control Panels", "Extensions", "Library",
+	                                    "Utilities", "Movies", "Music", "Pictures", "Public", "Shared"};
+	for (unsigned i = 0; i < sizeof broad / sizeof *broad; i++)
+		if (!strcasecmp(base, broad[i])) return 1;
+	/* Crossing back to the parent of a mount is forbidden by NO_XDEV. */
+	int up = stage_open(dir, "..", O_RDONLY | O_DIRECTORY);
+	if (up < 0) return errno == EXDEV ? 1 : -1;
+	struct stat st;
+	int rc = fstat(up, &st);
+	close(up);
+	return rc ? -1 : st.st_dev != dev;
+}
+
+int find_stage(const char *app, const char *dst, int with_folder)
+{
+	char parent[FIND_PATH], target[FIND_PATH];
+	const char *leaf, *name;
+	int src = stage_parent(app, parent, &leaf);
+	if (src < 0) return -1;
+	int out = stage_parent(dst, target, &name), rc = -1;
+	struct stat s, d, file;
+	if (out < 0 || fstat(out, &d) || fstat(src, &s) || fstatat(src, leaf, &file, AT_SYMLINK_NOFOLLOW))
+		goto done;
+	if (!S_ISREG(file.st_mode) || s.st_dev != file.st_dev) {
+		errno = EINVAL;
+		goto done;
+	}
+	/* This runs in a new process. Finder's catalog is not inherited. */
+	if (!strncmp(app, MAC_VOLUME "/", sizeof MAC_VOLUME)) {
+		if (mac_index("/dev/sdc", s.st_dev)) goto done;
+	} else {
+		mac_index_scsi(app, s.st_dev);
+#ifdef __linux__
+		struct statfs fs;
+		if (fstatfs(src, &fs)) goto done;
+		if (fs.f_type == 0x4244 && !mac_volume(s.st_dev)) { /* Linux HFS */
+			errno = EIO;
+			goto done;
+		}
+#endif
+	}
+	/* Only automatic folder imports need a size cap. Single-file staging
+	 * also handles explicitly selected documents such as large movies. */
+	Stage stage = {.dev = s.st_dev, .entries = FIND_STAGE_ENTRIES,
+	               .bytes = with_folder ? FIND_STAGE_MIB * 1024 * 1024 : UINT64_MAX};
+	if (!with_folder) {
+		rc = stage_file(src, leaf, out, name, &stage);
+		goto done;
+	}
+	if (d.st_uid != getuid() || (d.st_mode & 077)) {
+		errno = EPERM;
+		goto done;
+	}
+	int loose = loose_app(parent, src, s.st_dev);
+	if (loose < 0) goto done;
+	if (loose) {
+		if (mkdirat(out, name, 0700)) goto done;
+	} else {
+		size_t len = strlen(parent);
+		if (!strncmp(parent, dst, len) && dst[len] == '/') {
+			errno = EINVAL;
+			goto done;
+		}
+		if (copy_item(src, ".", out, name, 0, &stage)) goto done;
+	}
+	int dir = stage_open(out, name, O_RDONLY | O_DIRECTORY);
+	if (dir >= 0) {
+		rc = loose ? stage_file(src, leaf, dir, leaf, &stage)
+		           : fstatat(dir, leaf, &file, AT_SYMLINK_NOFOLLOW);
+		if (!rc && !S_ISREG(file.st_mode)) rc = error(EINVAL);
+		close(dir);
+	}
+	if (rc) {
+		int saved = errno;
+		remove_item(out, name, d.st_dev, 0);
+		errno = saved;
+	}
+done:;
+	int saved = errno;
+	close(src);
+	if (out >= 0) close(out);
+	errno = saved;
+	return rc;
+}
+
 /* ExtFS stores Finder information and resource forks beside each item.
  * Move those first, undoing completed steps if the main transfer fails. */
 static int helper(char *out, const char *p, const char *kind, int create)
@@ -236,7 +454,7 @@ static int helper(char *out, const char *p, const char *kind, int create)
 }
 static int transfer_one(const char *a, const char *b, int copy)
 {
-	return copy ? copy_item(AT_FDCWD, a, AT_FDCWD, b, 0) : exclusive(a, b);
+	return copy ? copy_item(AT_FDCWD, a, AT_FDCWD, b, 0, NULL) : exclusive(a, b);
 }
 int find_transfer(const char *src, const char *dst, int copy)
 {
@@ -251,7 +469,7 @@ int find_transfer(const char *src, const char *dst, int copy)
 	if (mac_volume(st.st_dev)) {
 		if (!copy)
 			return error(EROFS);
-		return copy_item(AT_FDCWD, src, AT_FDCWD, dst, 0);
+		return copy_item(AT_FDCWD, src, AT_FDCWD, dst, 0, NULL);
 	}
 	if (!lstat(dst, &st))
 		return error(EEXIST);

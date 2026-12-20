@@ -18,7 +18,7 @@
 static Surface scr;
 static int events, closes, commands[16], ncommands;
 static Win *closed_win;
-static struct desk_event last_scroll;
+static struct desk_event last_scroll, last_move_event;
 /* the events of the multi-Mac part: who got what */
 static struct { Win *w; int kind, code, value; } evlog[512];
 static int nev;
@@ -37,6 +37,7 @@ void plat_event(Win *w, struct desk_event *ev)
 {
 	events++;
 	if (ev->kind == DESK_EV_SCROLL) last_scroll = *ev;
+	if (ev->kind == DESK_EV_MOUSE_MOVE) last_move_event = *ev;
 	if (nev < 512)
 		evlog[nev++] = (typeof(evlog[0])){ w, ev->kind, ev->code, ev->value };
 	if (ev->kind == DESK_EV_CLOSE) {
@@ -45,6 +46,14 @@ void plat_event(Win *w, struct desk_event *ev)
 	}
 }
 void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
+static int forced_id, force_count, force_error;
+int plat_app_pid(const Win *w) { return (int)(uintptr_t)w->cl; }
+int plat_force_quit(const Win *w)
+{
+	force_count++;
+	forced_id = w->id;
+	return force_error;
+}
 static int have_text;
 const uint8_t *plat_paste_text(size_t *n) { *n = have_text; return (const uint8_t *)"1"; }
 /* Normally two app Mac profiles. Use a longer list for small screens. */
@@ -78,6 +87,17 @@ void plat_present(Rect r)
 		memcpy(&visible[y][r.x0], scr.pix + y*scr.stride + r.x0, r.x1-r.x0);
 }
 static uint32_t fake_poll_clock;
+uint32_t plat_now_ms(void) { return 1000; }
+static int pending_mouse, check_cursor, cursor_samples, cursor_gaps;
+int plat_mouse_pending(void)
+{
+	if (check_cursor) {
+		cursor_samples++;
+		uint8_t *tip = scr.pix + wm_ptr_y*scr.stride + wm_ptr_x;
+		if (*tip != C_BLACK || tip[6*scr.stride+7] != C_WHITE) cursor_gaps++;
+	}
+	return pending_mouse;
+}
 uint32_t plat_now_us(void)
 {
 	if (fake_poll_clock) return fake_poll_clock += 70000;
@@ -144,6 +164,27 @@ static int page_map(Win *w, uint32_t *map)
 	return 1;
 }
 
+static int collections;
+static int all_pages(Win *w, uint32_t *map)
+{
+	memset(map, 0xff, DESK_DIRTY_WORDS * sizeof *map);
+	return w->buf_size >> DESK_DIRTY_SHIFT;
+}
+
+static int racing_page_map(Win *w, uint32_t *map)
+{
+	memset(map, 0, 64*sizeof *map);
+	if (++collections & 1) {
+		/* Guest paints a caret just after we read the page bits. */
+		for (int y = 55; y < 72; y++) w->buf[y*800+25] = collections == 1 ? C_BLUE : C_RED;
+		return 0;
+	}
+	/* A second, unsampled update occurs before the recheck. */
+	w->buf[39*800+78] = collections == 2 ? C_BLUE : C_RED;
+	map[0] = (1u<<7) | (15u<<10);
+	return 5;
+}
+
 static void check_acceleration(Win *w, uint32_t *clock)
 {
 	uint32_t t = *clock;
@@ -180,26 +221,98 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	w->next_poll = 0;
 	wm_tick(++t);
 	CHECK(w->direct_rows > direct && !memcmp(scr.pix,w->buf,total), "final partial page in bounds");
+	/* A physical report arrives during a large scan. Collection has
+	 * already cleared the dirty bits, even for the as-yet unread end. */
+	w->dirty_pages = all_pages;
+	w->buf[0] = w->buf[total-1] = C_GRAY3;
+	w->next_poll = 0;
+	unsigned started = w->polls;
+	uint32_t before = w->poll_us;
+	w->poll_cost = 200;
+	w->favor_foreground = 1;
+	w->last_input = t;
+	fake_poll_clock = 1;
+	pending_mouse = 1;
+	wm_tick(++t);
+	unsigned collected = w->page_polls;
+	CHECK(w->resume_page == 4 && !wm_timeout(t) && scr.pix[0] == C_GRAY3 &&
+	      scr.pix[total-1] == C_BLUE, "large refresh yields to mouse after one chunk");
+	wm_key(30, 1, 'a', 0, t-40);
+	wm_key(30, 0, 'a', 0, t-39);
+	CHECK(!wm_timeout(t), "typing does not delay a partial scan");
+	wm_tick(t += 70);
+	CHECK(w->resume_page == 8 && w->page_polls == collected, "continuous input still allows progress");
+	pending_mouse = 0;
+	w->dirty_pages = page_map;
+	report_page = spare;
+	wm_tick(t += 70);
+	fake_poll_clock = 0;
+	CHECK(!w->resume_page && w->page_polls == collected && !memcmp(scr.pix,w->buf,total),
+	      "resumed scan consumes all pending pages without collecting again");
 	CHECK(!memcmp(visible,scr.pix,total), "accelerated updates reach remote and packed screens");
+	CHECK(w->polls == started + 1 && w->poll_us - before == 210000 && w->poll_cost == 203,
+	      "three 70 ms slices are charged as one 210 ms poll");
+	CHECK(w->next_poll - t == 164 && w->poll_earliest - t == 120,
+	      "earlier slices count toward the interval and a large scan leaves 50 ms for the guest");
+	wm_key(30, 1, 'a', 0, t-40);
+	wm_key(30, 0, 'a', 0, t-39);
+	CHECK(w->next_poll == w->poll_earliest, "queued key respects the guest's turn");
+	wm_mouse_abs(700, 500, t+10);
+	CHECK(w->next_poll == w->poll_earliest, "continued motion preserves the guest's turn");
+	wm_tick(t += 119);
+	CHECK(w->polls == started + 1, "no early scan during guest turn");
+	wm_tick(++t);
+	CHECK(w->polls == started + 2 && w->page_polls == collected + 1, "scan resumes promptly after guest turn");
+	w->poll_us -= 210000;
+	w->favor_foreground = 0;
+	w->poll_cost = 0;
 	move_to(798,598,&t);
 	wm_button(0,1,++t);
+	nev = 0;
+	WmMotion drag = {0};
+	wm_motion_report(&drag, -10, -5, ++t);
+	wm_motion_report(&drag, -15, 5, ++t);
+	CHECK(!drag.pending && count_ev(w, DESK_EV_MOUSE_MOVE, -1, -1) == 2,
+	      "fullscreen preserves each drag report");
 	wm_button(1,0,++t);
 	CHECK(w->button_down, "wrong button cannot terminate a fullscreen gesture");
 	wm_button(0,0,++t);
 	CHECK(!w->button_down, "fullscreen button released");
 	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
 	wm_key(33,0,0,0,++t);
-	wm_direct_fb = 0;
 	CHECK(!wm_fullscreen(w), "fullscreen toggle restores the desktop");
 	check_consistent("fullscreen exit");
+	move_to(320, 97, &t);
+	w->dirty_pages = all_pages;
+	w->next_poll = 0;
+	check_cursor = 1;
+	wm_tick(++t);
+	check_cursor = 0;
+	CHECK(cursor_samples && !cursor_gaps, "arrow remains visible outside palettes during a full Mac scan");
+	wm_direct_fb = 0;
+	w->dirty_pages = page_map;
 	report_page = spare;
 	for (int i = 0; i < 15; i++) wm_tick(t += 400);
 	CHECK(w->poll_delay >= 200, "idle polling backs off");
+	report_page = 13;
+	w->buf[67*800+27] = C_BLUE;
+	wm_tick(t += 400);
+	CHECK(w->poll_changed && w->poll_delay >= 200, "an isolated caret blink leaves the idle interval intact");
+	w->buf[67*800+27] = C_RED;
+	wm_tick(t += 400);
+	CHECK(w->poll_changed && w->poll_delay < 200, "continuous small changes restore the animation rate");
+	w->favor_foreground = 1;
+	w->poll_cost = 80;
+	w->buf[67*800+27] = C_BLUE;
+	wm_tick(t += 400);
+	CHECK(w->poll_delay == 4 * w->poll_cost, "foreground mode limits passive display scans");
+	w->poll_cost = 0;
 	wm_key(30,1,'a',0,++t);
 	wm_key(30,0,'a',0,++t);
 	CHECK(w->next_poll - t <= 17, "keyboard input overrides idle timer");
 	wm_tick(t += 20);
 	CHECK(w->poll_delay <= 40, "short interactive interval");
+	w->favor_foreground = 0;
 	report_page = -2;
 	w->next_poll = 0;
 	wm_tick(++t);
@@ -208,11 +321,37 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	w->next_poll = 0;
 	wm_tick(++t);
 	CHECK(!w->dirty_pages, "sampling fallback after page tracking error");
+	/* A foreground consistency sample visits all four quarters before
+	 * advancing the sampled row. The last one includes the lower window. */
+	w->dirty_pages = page_map;
+	report_page = spare;
+	w->audit_slice = w->audit_phase = 0;
+	w->buf[480*800+520] = C_BLUE;
+	for (int i = 0; i < 4; i++) {
+		w->next_poll = 0;
+		w->next_audit = t;
+		wm_tick(++t);
+		CHECK(scr.pix[480*800+520] == (i == 3 ? C_BLUE : C_RED),
+		      "foreground audit covers the bottom on the fourth pass");
+	}
+	CHECK(w->audit_phase == 3 && !w->audit_slice && w->misses == 1, "audit advances after a complete sweep");
+	w->misses = 0;
+	w->dirty_pages = racing_page_map;
+	for (int i = 0; i < 2; i++) {
+		w->audit_slice = 0;
+		w->next_poll = 0;
+		w->next_audit = t;
+		wm_tick(++t);
+		CHECK(w->dirty_pages && !w->misses && collections == 2*(i+1) &&
+		      scr.pix[39*800+78] == (i ? C_RED : C_BLUE),
+		      "a racing writer keeps tracking and all late changes reach the screen");
+	}
 	/* An alias can write without changing the registered PTE. A second
 	 * independent discrepancy must disable the fast path. */
 	w->dirty_pages = page_map;
 	report_page = spare;
 	for (int i = 0; i < 2; i++) {
+		w->audit_slice = 0;
 		w->next_poll = 0;
 		w->next_audit = t;
 		for (int y = 55; y < 72; y++)
@@ -366,6 +505,95 @@ static void test_buttons(void)
 	gfx_screen_bits = bits;
 }
 
+static void test_force_quit(const char *dir, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	const int chord = DESK_MOD_ALT | DESK_MOD_META;
+	uint8_t buf[160*90];
+	memset(buf, C_WHITE, sizeof buf);
+	Win *console = wm_create(160, 90, 60, 75, "Mac OS", DESK_WF_RAW | DESK_WF_NOCLOSE,
+	                         buf, 160, (struct Client *)12, WK_CLIENT);
+	Win *folder = wm_create(160, 90, 100, 110, "Home", DESK_WF_FINDER,
+	                        buf, 160, (struct Client *)13, WK_CLIENT);
+	Win *dialog = wm_create(160, 90, 200, 190, "Dialog", 0, buf, 160, folder->cl, WK_CLIENT);
+	Win *worker = wm_create(160, 90, 0, 0, "Snapshot", DESK_WF_RAW | DESK_WF_APP | DESK_WF_PRELOAD,
+	                        buf, 160, (struct Client *)14, WK_CLIENT);
+	wm_key(1, 1, 0, chord, ++t);
+	wm_key(28, 1, 0, 0, ++t);
+	wm_key(28, 1, 0, 0, ++t);
+	CHECK(!force_count && count_ev(dialog, DESK_EV_KEY, 28, 1) == 1,
+	      "empty Force Quit protects Finder dialogs, console Mac and snapshot jobs");
+	wm_key(28, 0, 0, 0, ++t);
+	Win *editor = wm_create(160, 90, 271, 126, "Editor", 0, buf, 160, (struct Client *)15, WK_CLIENT);
+	Win *second = wm_create(160, 90, 320, 175, "Second Window", 0, buf, 160, editor->cl, WK_CLIENT);
+	Win *mac = wm_create(160, 90, 422, 250, "SimpleText", DESK_WF_RAW | DESK_WF_POLL,
+	                     buf, 160, (struct Client *)16, WK_CLIENT);
+	nev = 0;
+	wm_key(1, 1, 0, chord | DESK_MOD_CTRL, ++t);
+	wm_key(1, 0, 0, chord | DESK_MOD_CTRL, ++t);
+	CHECK(count_ev(mac, DESK_EV_KEY, 1, -1) == 2, "Mac restart chord passes through");
+	nev = 0;
+	wm_key(33, 1, 0, DESK_MOD_CTRL | DESK_MOD_META, ++t);
+	CHECK(wm_fullscreen(mac), "full screen for Force Quit");
+	wm_key(125, 1, 0, DESK_MOD_META, ++t);
+	wm_key(56, 1, 0, chord, ++t);
+	wm_key(1, 1, 0, chord, ++t);
+	wm_key(1, 2, 0, chord, ++t);
+	wm_key(1, 0, 0, chord, ++t);
+	wm_key(125, 0, 0, DESK_MOD_ALT, ++t);
+	wm_key(56, 0, 0, 0, ++t);
+	CHECK(!wm_fullscreen(mac) && !wm_active_mac() && !count_ev(mac, DESK_EV_KEY, 1, -1) &&
+	      count_ev(mac, DESK_EV_KEY, 125, 0) == 1 && count_ev(mac, DESK_EV_KEY, 56, 0) == 1,
+	      "Force Quit takes over raw input and releases guest modifiers");
+	shot(dir, "force-quit");
+	wm_key(28, 1, 0, 0, ++t);
+	wm_key(28, 2, 0, 0, ++t);
+	shot(dir, "force-quit-confirm");
+	wm_key(1, 1, 0, 0, ++t);
+	wm_key(1, 1, 0, 0, ++t);
+	CHECK(!force_count && wm_active_mac() == mac, "repeat cannot confirm and Escape cancels");
+	check_consistent("cancel Force Quit");
+	wm_key(1, 1, 0, chord, ++t);
+	wm_key(108, 1, 0, 0, ++t);
+	wm_key(108, 1, 0, 0, ++t);
+	wm_key(28, 1, 0, 0, ++t);
+	wm_key(28, 1, 0, 0, ++t);
+	CHECK(force_count == 1 && forced_id == second->id, "one entry per process, Down selects next app");
+	wm_key(1, 1, 0, chord, ++t);
+	wm_key(28, 1, 0, 0, ++t);
+	wm_destroy(mac);
+	mac = wm_create(160, 90, 422, 250, "SimpleText", DESK_WF_RAW | DESK_WF_POLL,
+	                buf, 160, (struct Client *)16, WK_CLIENT);
+	wm_key(28, 1, 0, 0, ++t);
+	CHECK(force_count == 1, "stale confirmation cannot kill a replacement peer");
+	wm_key(1, 1, 0, 0, ++t);
+	wm_key(1, 1, 0, chord, ++t);
+	move_to(510, 390, &t);
+	for (int k = 0; k < 2; k++) { wm_button(0, 1, ++t); wm_button(0, 0, ++t); }
+	CHECK(force_count == 1, "double-click cannot approve destructive action");
+	move_to(510, 365, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(force_count == 2 && forced_id == mac->id, "mouse confirmation targets the front Mac");
+	force_error = -1;
+	wm_key(1, 1, 0, chord, ++t);
+	wm_key(28, 1, 0, 0, ++t);
+	wm_key(28, 1, 0, 0, ++t);
+	CHECK(force_count == 3 && !wm_active_mac(), "failed signal keeps Force Quit open");
+	wm_key(1, 1, 0, 0, ++t);
+	CHECK(wm_active_mac() == mac, "Escape after signal failure returns to the application");
+	force_error = 0;
+	wm_destroy(mac);
+	wm_destroy(second);
+	wm_destroy(editor);
+	wm_destroy(worker);
+	wm_destroy(dialog);
+	wm_destroy(folder);
+	wm_destroy(console);
+	nev = 0;
+	*clock = t;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -384,6 +612,16 @@ int main(int argc, char **argv)
 	wm_tick(t += 6000);
 	CHECK(pix[0] == C_BLACK, "startup timeout restores the menu bar");
 	shot(dir, "01-empty");
+	test_force_quit(dir, &t);
+	WmMotion batch = {0};
+	submitted = 0;
+	wm_motion_report(&batch, -W, -H, ++t);
+	wm_motion_report(&batch, 32, 24, ++t);
+	CHECK(!submitted, "burst of hover events does not repaint intermediate positions");
+	wm_motion_flush(&batch);
+	CHECK(wm_ptr_x == 32 && wm_ptr_y == 24 && submitted <= 2*12*17,
+	      "one cursor repaint preserves edge reversal");
+	CHECK(!wm_active_mac(), "empty desktop has no foreground guest");
 
 	/* The black tip remains at the click position even at screen edges. */
 	for (int dark = 0; dark < 2; dark++) {
@@ -662,6 +900,24 @@ int main(int argc, char **argv)
 	Win *mac2 = wm_create(MW, MH, 40, 260, "second", DESK_WF_POLL | DESK_WF_RAW, b2, MW, NULL, WK_CLIENT);
 	Win *mac3 = wm_create(MW, MH, 200, 330, "third", DESK_WF_POLL | DESK_WF_RAW, b3, MW, NULL, WK_CLIENT);
 	CHECK(wm_front() == mac3, "the newest Mac is in front");
+	CHECK(wm_active_mac() == mac3, "framed Mac has foreground priority");
+	/* All three deadlines collide on a slow machine. Return to the input
+	 * loop after each long scan even if the front one stays busy. */
+	fake_poll_clock = 1;
+	mac->next_poll = mac2->next_poll = mac3->next_poll = 0;
+	unsigned initial = mac->polls;
+	wm_tick(t += 100);
+	CHECK(mac3->polls == 1 && !mac2->polls && mac->polls == initial && !wm_timeout(t),
+	      "one expensive foreground poll yields to input with no extra sleep");
+	move_to(mac3->content.x0 + 90, mac3->content.y0 + 42, &t);
+	CHECK(mac3->next_poll == mac3->poll_earliest && (int32_t)(mac3->next_poll-t) > 0,
+	      "queued motion leaves the guest a turn after a costly poll");
+	wm_tick(t += 100);
+	CHECK(mac2->polls == 1 && mac3->polls == 1 && !wm_timeout(t),
+	      "resume with first deferred Mac even when the front is due again");
+	wm_tick(t += 100);
+	CHECK(mac->polls == initial + 1, "rear Mac makes progress on the third pass");
+	fake_poll_clock = 0;
 	for (int i = 0; i < 3; i++) {
 		mac->next_poll = mac2->next_poll = mac3->next_poll = 0;
 		wm_tick(t += 100);
@@ -783,20 +1039,64 @@ int main(int argc, char **argv)
 	wm_shape(app, &preview);
 	CHECK(wm_front() == prior_front && pix[200*W+350] == C_RED && pix[8*W+120] != C_RED,
 	      "cold launch shows only splash without focus");
+	CHECK(wm_active_mac() != app, "a preview does not take foreground priority");
 	CHECK(wm_timeout(t) > 0 && wm_timeout(t) <= 500, "launch sleeps between animation frames");
 	check_consistent("starting app");
 	struct desk_shape shape = { .count = 2, .rects = {{-10, 30, 180, 110}, {300, 450, 900, 700}} };
+	move_to(90, 62, &t);
+	nev = 0;
 	wm_shape(app, &shape);
 	CHECK(wm_front() == app && app->nrects == 2, "ready app activates");
+	CHECK(count_ev(app, DESK_EV_MOUSE_MOVE, -1, -1) == 1 &&
+	      last_move_event.x == 90 && last_move_event.y == 62,
+	      "restore updates the guest cursor under a stationary pointer");
 	CHECK(pix[8*W+120] == C_RED && pix[60*W+48] == C_RED && pix[599*W+799] == C_RED,
 	      "menu and separate guest windows painted and clipped");
 	CHECK(pix[40*W+780] != C_RED, "guest desktop is transparent");
 	check_consistent("app shown");
+	CHECK(wm_active_mac() == app, "restored app takes foreground priority");
+	move_to(90, 62, &t);
+	nev = 0;
+	wm_motion_report(&batch, 8, 2, ++t);
+	wm_motion_report(&batch, 12, 3, ++t);
+	wm_motion_flush(&batch);
+	CHECK(count_ev(app, DESK_EV_MOUSE_MOVE, -1, -1) == 1 && wm_ptr_x == 110 && wm_ptr_y == 67,
+	      "one absolute guest motion per backlog");
+	move_to(180, 62, &t);
+	CHECK(last_move_event.x == W-1 && last_move_event.y == 0,
+	      "leaving a palette by one pixel hides the whole guest cursor");
+	uint32_t last_move = app->last_input;
+	move_to(320, 97, &t);
+	move_to(332, 105, &t);
+	CHECK(count_ev(app, DESK_EV_MOUSE_MOVE, -1, -1) == 2 && last_move == app->last_input,
+	      "one exit then no guest wakeups over exposed desktop");
+	move_to(112, 80, &t);
+	CHECK(count_ev(app, DESK_EV_MOUSE_MOVE, -1, -1) == 3, "guest motion resumes on entry");
+	nev = 0;
+	shape.rects[0].right = 100;
+	wm_shape(app, &shape);
+	CHECK(last_move_event.x == W-1 && last_move_event.y == 0,
+	      "moving a palette from under the pointer parks the guest cursor");
+	shape.rects[0].right = 180;
+	wm_shape(app, &shape);
+	wm_shape(app, &shape);
+	CHECK(count_ev(app, DESK_EV_MOUSE_MOVE, -1, -1) == 2 &&
+	      last_move_event.x == 112 && last_move_event.y == 80,
+	      "a surface moving under the pointer resyncs once");
+	wm_select(prior_front);
+	nev = 0;
+	wm_select(app);
+	CHECK(count_ev(app, DESK_EV_MOUSE_MOVE, -1, -1) == 1 &&
+	      last_move_event.x == 112 && last_move_event.y == 80,
+	      "focus restores the guest cursor without a click");
 	check_acceleration(app, &t);
 	nev = 0;
 	move_to(54, 8, &t);
 	wm_button(0, 1, t += 16);
-	move_to(55, 190, &t);
+	wm_motion_report(&batch, 1, 120, ++t);
+	wm_motion_report(&batch, 0, 62, ++t);
+	CHECK(!batch.pending && count_ev(app, DESK_EV_MOUSE_MOVE, -1, -1) == 3,
+	      "menu drag keeps all samples across transparent areas");
 	wm_button(0, 0, t += 16);
 	CHECK(count_ev(app, DESK_EV_MOUSE_DOWN, -1, -1) == 1 && count_ev(app, DESK_EV_MOUSE_UP, -1, -1) == 1,
 	      "global menu passes the entire gesture to the app");
@@ -1046,11 +1346,16 @@ int main(int argc, char **argv)
 		check_consistent("close");
 	}
 
-	/* A guest with no document windows still owns a menu. It should
-	 * produce exactly the same overview as a closed guest. */
-	deskbuf = calloc(W, H);
+	/* The Mac stays on Space 1. Start the Dock tests on an empty Space. */
+	deskbuf = malloc(W * H);
+	memset(deskbuf, C_WHITE, W * H);
 	desk = wm_create(W, H-20, 0, 20, "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER,
 	                 deskbuf, W, NULL, WK_CLIENT);
+	int dock_top = (H-47)*W + W/2;
+	move_to(20, 40, &t);
+	CHECK(pix[dock_top] != C_BLACK, "Mac window hides Dock by default");
+	wm_key(4, 1, 0, DESK_MOD_CTRL, ++t);
+	CHECK(wm_front() == desk && pix[dock_top] == C_BLACK, "empty Space shows Dock");
 	guest = malloc(W * H);
 	memset(guest, C_RED, W * H);
 	/* The second Finder mouse-down creates the folder before mouse-up. */
@@ -1080,9 +1385,16 @@ int main(int argc, char **argv)
 	}
 	free(first_frame);
 	CHECK(pix[150*W+150] == C_RED, "Finder reveals window after expanding outlines");
+	CHECK(pix[dock_top] == C_WHITE, "Finder window hides Dock");
+	move_to(folder->content.x1 - 12, folder->content.y0 - 10, &t);
+	wm_button(0, 1, t += 50);
+	wm_button(0, 0, t += 50);
+	CHECK(folder->zoomed && folder->content.y1 == H-2, "zoom uses the space behind Dock");
+	for (int k = 0; k < 10; k++) wm_tick(t += 21);
 	wm_destroy(folder);
 	for (int k = 0; k < 10; k++) wm_tick(t += 21);
 	check_consistent("desktop closing");
+	CHECK(pix[dock_top] == C_BLACK, "closing last Finder window shows Dock");
 	/* Maintenance snapshots need the exact desktop framebuffer but may
 	 * never raise a splash, take focus, or animate a pending launch. */
 	Win *front = wm_front();
@@ -1132,6 +1444,13 @@ int main(int argc, char **argv)
 	free(rest);
 	shape = (struct desk_shape){.count = 2, .rects = {{20, 30, 100, 200}, {140, 30, 200, 200}}};
 	wm_shape(app, &shape);
+	CHECK(pix[dock_top] == C_WHITE, "first guest window hides Dock");
+	shape.count = 0;
+	wm_shape(app, &shape);
+	CHECK(pix[dock_top] == C_BLACK, "windowless guest leaves Dock visible");
+	shape.count = 2;
+	wm_shape(app, &shape);
+	CHECK(pix[dock_top] == C_WHITE, "opening a document hides Dock without changing focus");
 	wm_key(50, 1, 0, DESK_MOD_META, ++t);
 	CHECK(app->minimized && wm_front() != app, "Command-M releases focus");
 	for (int j = 0; j < 10; j++) {
@@ -1139,6 +1458,7 @@ int main(int argc, char **argv)
 		if (j == 4) shot(dir, "10-minimizing");
 		check_consistent("minimize");
 	}
+	CHECK(pix[dock_top] == C_BLACK, "minimizing last window shows Dock");
 	/* Change every hidden guest pixel, including the gap between windows.
 	 * Neither the Dock nor Overview should sample those pixels. */
 	uint8_t *snapshot = malloc(W * H);
@@ -1191,6 +1511,9 @@ int main(int argc, char **argv)
 			check_consistent("restore");
 		}
 	}
+	CHECK(pix[dock_top] == C_WHITE, "restoring a guest hides Dock under stationary pointer");
+	wm_key(88, 1, 0, 0, ++t);
+	CHECK(pix[dock_top] == C_BLACK, "F12 keeps Dock visible with windows open");
 	/* Keep one-pixel details all the way to the last row of the large
 	 * icon. A transparent pixel in the pattern must show the Dock. */
 	move_to(20, 40, &t);
@@ -1261,6 +1584,20 @@ int main(int argc, char **argv)
 	for (int j = 0; j < 4; j++) wm_tick(t += 42);
 	CHECK(count_ev(desk, DESK_EV_DOCK, DESK_DOCK_TRASH, 0) == 1, "right-click then Open Trash");
 	check_consistent("after Dock commands");
+	/* The last command on Trash changes the hiding mode. Keep the
+	 * menu usable while the pointer moves off a temporarily shown Dock. */
+	for (int k = 0; k < 2; k++) {
+		move_to(W-left-26, H-1, &t);
+		wm_button(1, 1, ++t);
+		wm_button(1, 0, ++t);
+		move_to(W-left-26, H-58, &t);
+		wm_button(0, 1, ++t);
+		wm_button(0, 0, ++t);
+		for (int j = 0; j < 4; j++) wm_tick(t += 42);
+		move_to(20, 40, &t);
+		CHECK(pix[dock_top] == (k ? C_BLACK : C_WHITE), "Dock menu toggles visibility");
+		check_consistent("Dock menu changes hiding mode");
+	}
 	/* Only six rows fit above the Dock. Keep the final commands, with
 	 * arrows on the same rows throughout both pages. */
 	move_to(10, 40, &t);
@@ -1307,10 +1644,24 @@ int main(int argc, char **argv)
 	move_to(20, 40, &t);
 	wm_key(32, 1, 0, DESK_MOD_META | DESK_MOD_ALT, ++t);
 	check_consistent("auto-hide");
+	CHECK(pix[dock_top] == C_WHITE, "Command-Option-D enables automatic hiding");
 	move_to(W/2, H-1, &t);
 	check_consistent("edge reveal");
-	wm_key(88, 1, 0, 0, ++t);
+	CHECK(pix[dock_top] == C_BLACK, "bottom edge reveals Dock");
 	move_to(20, 40, &t);
+	CHECK(pix[dock_top] == C_WHITE, "leaving the Dock hides it");
+	move_to(W-50, 50, &t);
+	wm_button(0, 1, ++t);
+	move_to(W/2, H-3, &t);
+	CHECK(pix[dock_top] == C_WHITE, "desktop focus keeps Dock hidden with a window open");
+	move_to(W/2, H-1, &t);
+	CHECK(pix[dock_top] == C_BLACK, "two-pixel drag to bottom edge reveals Dock");
+	wm_key(1, 1, 0, 0, ++t);
+	wm_button(0, 0, ++t);
+	move_to(20, 40, &t);
+	wm_select(app);
+	/* A guest with no document windows still owns a menu. It should
+	 * produce exactly the same overview as a closed guest. */
 	wm_key(67, 1, 0, 0, ++t);
 	shape.count = 0;
 	wm_shape(app, &shape);

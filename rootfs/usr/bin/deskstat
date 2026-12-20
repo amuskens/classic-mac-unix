@@ -5,7 +5,81 @@
 #   deskstat        RSS and CPU ticks (1/100 s) per process
 #   deskstat -u     also ask the desktop server to log its window and
 #                   polling statistics to /run/desk/desk.log
+#   deskstat -s N   sample CPU use over N seconds. TID "-" includes all
+#                   threads. A change in niceness appears as old>new.
 opt=$1
+if [ "$opt" = -s ]; then
+    seconds=$2
+    case "$seconds" in ''|0*|*[!0-9]*) seconds= ;; esac
+    if [ "$#" != 2 ] || [ -z "$seconds" ]; then
+        echo "usage: deskstat -s SECONDS" >&2
+        exit 2
+    fi
+    # Enumerate before timing. Use one awk and a single sleep even with
+    # several MacBoxes on a slow CPU. Do not send signals or read cmdlines.
+    set --
+    for d in /proc/[0-9]*; do
+        read -r name 2>/dev/null < "$d/comm" || continue
+        case "$name" in
+            macbox) set -- "$@" "$d/stat" "$d"/task/[0-9]*/stat ;;
+            desk|deskfinder|deskclock|deskterm|desktext|deskbench|bluescsi-wifi)
+                set -- "$@" "$d/stat" ;;
+        esac
+    done
+    exec awk -v seconds="$seconds" '
+    function cpu(    line, a) {
+        if ((getline line < "/proc/stat") != 1) exit 1
+        close("/proc/stat")
+        # Guest and guest_nice are already included in user and nice.
+        split(line, a)
+        idle = a[5]; irq = a[7]; softirq = a[8]; iowait = a[6]
+        return a[2]+a[3]+a[4]+idle+iowait+irq+softirq+a[9]
+    }
+    function task(path,    line, ok) {
+        ok = (getline line < path)
+        close(path)
+        if (ok != 1) return 0
+        # Strip pid and (comm) together, since comm may contain spaces.
+        sub(/^[0-9]+ \(.*\) /, "", line)
+        return split(line, t) >= 20
+    }
+    BEGIN {
+        total0 = cpu()
+        idle0 = idle; irq0 = irq; soft0 = softirq; io0 = iowait
+        for (i=1; i<ARGC; i++) if (task(ARGV[i])) {
+            # Fields 12, 14, 15, 19, 22 of proc_pid_stat, minus pid and comm.
+            maj[i] = t[10]; u[i] = t[12]; s[i] = t[13]
+            nice[i] = t[17]; start[i] = t[20]
+        }
+        if (system("sleep " seconds)) exit 1
+        total = cpu() - total0
+        if (total <= 0) exit 1
+        # Collect every delta before printing anything over a slow SSH link.
+        for (i=1; i<ARGC; i++) if (i in start) {
+            if (!task(ARGV[i]) || start[i] != t[20]) continue
+            maj[i] = t[10]-maj[i]; u[i] = t[12]-u[i]; s[i] = t[13]-s[i]
+            pri[i] = nice[i] == t[17] ? t[17] : nice[i] ">" t[17]
+        }
+        printf "CPU %.0f ticks  idle %.1f%%  irq %.1f%%  softirq %.1f%%  iowait %.1f%%\n", total,
+            (idle-idle0)*100/total, (irq-irq0)*100/total, (softirq-soft0)*100/total, (iowait-io0)*100/total
+        printf "%5s %5s %-13s %7s %6s %6s %6s %6s\n", "PID", "TID", "NAME", "NICE", "USER", "SYS", "MAJFLT", "CPU%"
+        for (i=1; i<ARGC; i++) if (i in start) {
+            n = split(ARGV[i], part, "/")
+            pid = part[3]; tid = n == 6 ? part[5] : "-"
+            if (!(i in pri)) {
+                printf "%5s %5s exited\n", pid, tid
+                continue
+            }
+            if (tid == "-") {
+                path = "/proc/" pid "/comm"
+                if ((getline label < path) != 1) label = "?"
+                close(path)
+            } else label = pid == tid ? "  main" : "  helper"
+            printf "%5s %5s %-13s %7s %6d %6d %6d %6.1f\n", pid, tid, label, pri[i], u[i], s[i], maj[i], (u[i]+s[i])*100/total
+        }
+        exit
+    }' "$@"
+fi
 # RSS = ANON (private) + FILE (program text, shared by all desk processes)
 # + SHMEM (window buffers, shared between the server and a client)
 printf "%5s %-10s %6s %6s %6s %6s %6s %6s\n" PID NAME RSS_K ANON FILE SHMEM UTIME STIME
@@ -22,5 +96,5 @@ if [ "$opt" = -u ] && [ -n "$server" ]; then
     kill -USR1 $server
     sleep 1
     # the last stats block only
-    awk '/stats:/ { n = 0 } { l[n++] = $0 } END { for (i = 0; i < n; i++) print l[i] }' /run/desk/desk.log | grep -E 'stats:|  window |  client '
+    awk '/stats:/ { n = 0 } { l[n++] = $0 } END { for (i = 0; i < n; i++) print l[i] }' /run/desk/desk.log | grep -E 'stats:|  mouse queue:|  window |  client '
 fi

@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include "gfx.h"
 #include "deskproto.h"
+#include "deskdirty.h"
 
 #define COPLAND_CREDIT "(C) 2026 Anders Muskens"
 #define MENUBAR_H 20
@@ -42,16 +43,22 @@ typedef struct Win {
 	int lut_identity;
 	uint8_t keys[96];		/* evdev keys sent down to this window (bitmap) */
 	int button_down;
+	int app_pointer;       /* integrated Mac: 0 unknown, 1 tracking, -1 parked */
 	/* polling (DESK_WF_POLL) */
-	uint32_t next_poll, last_input;
+	uint32_t next_poll, last_input, poll_earliest;
 	uint32_t polls, poll_us, poll_rows;	/* totals, for About and the log */
 	int poll_changed;			/* the last poll copied something */
 	/* Optional collect-and-clear operation on the writer's shared mapping.
 	 * Nonnegative = page count, -1 = disable, -2 = retry next poll. */
 	int (*dirty_pages)(struct Win *, uint32_t *bits);
+	/* A page collection clears the kernel hints. Preserve the unread
+	 * suffix if mouse input interrupts a large copy. */
+	uint32_t page_map[DESK_DIRTY_WORDS], last_motion;
+	uint32_t partial_us;			/* time spent copying earlier slices */
+	uint16_t resume_page, resume_count;
 	uint32_t page_polls, clean_polls, direct_rows, next_audit;
 	uint16_t poll_cost, poll_delay;
-	uint8_t audit_phase, misses, quiet;
+	uint8_t audit_phase, audit_slice, misses, quiet, small_change, favor_foreground;
 	uint32_t ev_keys, ev_buttons, ev_moves;	/* events sent to the client (stats) */
 } Win;
 
@@ -93,10 +100,15 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb);
 void wm_move(Win *w, int x, int y);	/* content origin */
 Win *wm_find(int id);
 Win *wm_front(void);
+Win *wm_active_mac(void);
 void wm_redraw_all(void);
 
 void wm_scroll(int lines, uint32_t now);
-void wm_mouse_rel(int dx, int dy, uint32_t now);
+/* Batch only consecutive hover reports from one device read. Flush before
+ * any other input, and before returning to the desktop event loop. */
+typedef struct { int x, y, pending; uint32_t time; } WmMotion;
+void wm_motion_report(WmMotion *m, int dx, int dy, uint32_t now);
+void wm_motion_flush(WmMotion *m);
 void wm_mouse_abs(int x, int y, uint32_t now);
 void wm_context(Win *w, const struct desk_context *m);
 void wm_button(int button, int down, uint32_t now);
@@ -118,6 +130,10 @@ int wm_draw_text_block(Surface *s, int x, int y, int width, const char *text, ui
 
 /* provided by the platform */
 void plat_event(Win *w, struct desk_event *ev);
+/* Server-local hooks. Zero means the client is not a user application.
+ * The PID groups windows for display only. Signal the socket peer. */
+int plat_app_pid(const Win *w);
+int plat_force_quit(const Win *w);
 void plat_command(int cmd);
 int plat_copy_text(const char *text, size_t n);
 const uint8_t *plat_paste_text(size_t *n);
@@ -131,5 +147,7 @@ void plat_app(const char *name);
 void plat_present(Rect r);
 int plat_startup_palette(const uint8_t (*rgb)[3]);
 uint32_t plat_now_us(void);
+uint32_t plat_now_ms(void);
+int plat_mouse_pending(void);
 
 #endif

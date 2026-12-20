@@ -143,16 +143,18 @@ extern void SoundSignIn(M68kRegisters *);
 extern void SoundDefault(uint32);
 // desktop window (video_desk.cpp): the close box's Shut Down request
 extern void DeskIdlePoint(M68kRegisters *r);
+extern bool DeskStartColor(M68kRegisters *r);
+extern bool desk_color_pending;
 extern bool desk_window_mode;
 extern bool DeskCanNap(void);
 extern bool SoundActive(void);
 extern bool OpenDocPending(void);
 extern bool RtbBusy(void);
 extern bool NubusPassthroughActive(void);
-static bool nap_enabled;
+static bool nap_enabled, input_wait_enabled;
 // m68k normally aligns longs to two bytes. Linux futex words require four.
 alignas(4) static uint32 nap_waiting, nap_generation;
-static uint32 nap_count;
+static uint32 nap_count, foreground_waits;
 static void background_idle(M68kRegisters *r);
 // opening documents across Macs (opendoc_macbox.cpp): the _Launch patch's
 // EMUL_OP (0x71F0), and the idle point (install it; odoc in app Macs)
@@ -186,13 +188,26 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		SoundSignIn(r);
 	snapshot_emulop_depth--;
 	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0) {
+		if (desk_color_pending && DeskStartColor(r)) return;
 		snapshot_emulop_done((uint16)opcode, r);
 		if (desk_window_mode) DeskIdlePoint(r);
 		OpenDocIdlePoint(r);	// close requests have priority over documents
 		if (nap_enabled) background_idle(r);
 	}
 }
-extern "C" void macbox_trigger_irq(void) { TriggerInterrupt(); }
+
+// Called only by the two Mac-stack epilogues with a pending interrupt
+// and IPL restored to zero. A write of the unchanged SR lets the kernel
+// deliver it directly, avoiding a signal to our own thread on every idle
+// return. In virtual user mode that instruction would itself raise an
+// exception. Keep the signal path there and on kernels without F_PRIV.
+extern "C" void macbox_trigger_irq(void)
+{
+	if ((personality_flags & M68K_MACOS_F_PRIV) && EmulatedSR == 0x2000)
+		asm volatile ("andiw #0xffff,%%sr" ::: "cc", "memory");
+	else
+		TriggerInterrupt();
+}
 
 
 /*
@@ -398,6 +413,39 @@ void MacboxWakeOnInput(void)
 	syscall(__NR_futex, &nap_waiting, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
 
+// IdleTime runs with virtual interrupts masked. Leave VBL pending for
+// the trampoline instead of entering Linux's signal path just to return.
+// Check the generation again after publishing the wait to cover input
+// arriving between the idle test and the futex call.
+static void wait_for_input(uint32 gen, bool background)
+{
+	__atomic_store_n(&nap_waiting, 1, __ATOMIC_RELEASE);
+	if (gen == __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE) &&
+	    (!background || DeskCanNap()) &&
+	    !(__atomic_load_n(&InterruptFlags, __ATOMIC_RELAXED) & ~(INTFLAG_60HZ | INTFLAG_1HZ))) {
+		// __NR_futex takes the 32-bit kernel ABI timespec on m68k.
+		const int32 timeout[2] = {0, background ? 120000000 : 10000000};
+		int n = syscall(__NR_futex, &nap_waiting, FUTEX_WAIT_PRIVATE, 1, timeout, NULL, 0);
+		if (!n || errno == ETIMEDOUT) {
+			if (background) nap_count++;
+			else foreground_waits++;
+		} else if (errno != EAGAIN && errno != EINTR) {
+			nap_enabled = input_wait_enabled = false;
+			perror("macbox: disabling idle pauses");
+		}
+	}
+	__atomic_store_n(&nap_waiting, 0, __ATOMIC_RELEASE);
+}
+
+// Replace Basilisk's 10 ms select loop (which retries after input) with
+// the same timeout, interruptible by the desktop. Never add a second sleep.
+bool MacboxForegroundWait(void)
+{
+	if (!input_wait_enabled || snapshot_emulop_depth != 1 || SoundActive()) return false;
+	wait_for_input(__atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE), false);
+	return true;
+}
+
 // A bounded pause, only at task-level SynchIdleTime after an app restore.
 // The trampoline has already masked virtual interrupts until we return.
 // Its epilogue delivers any pending VBL. Do not stop input, the watchdog,
@@ -410,19 +458,7 @@ static void background_idle(M68kRegisters *r)
 		!(ReadMacInt16((uint32)r - 2) & 0x0700) && appmac_in_front() &&
 		!SoundActive() && !OpenDocPending() && !(ReadMacInt8(0xbff) & 0x80);
 	if (!idle.ready(eligible, ReadMacInt32(0x14c), gen, tick_heartbeat) || RtbBusy()) return;
-	__atomic_store_n(&nap_waiting, 1, __ATOMIC_RELEASE);
-	if (gen == __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE) && DeskCanNap() &&
-	    !(__atomic_load_n(&InterruptFlags, __ATOMIC_RELAXED) & ~(INTFLAG_60HZ | INTFLAG_1HZ))) {
-		// __NR_futex takes the 32-bit kernel ABI timespec on m68k.
-		const int32 timeout[2] = {0, 120000000};
-		int n = syscall(__NR_futex, &nap_waiting, FUTEX_WAIT_PRIVATE, 1, timeout, NULL, 0);
-		if (!n || errno == ETIMEDOUT) nap_count++;
-		else if (errno != EAGAIN && errno != EINTR) {
-			nap_enabled = false;
-			perror("macbox: disabling background pauses");
-		}
-	}
-	__atomic_store_n(&nap_waiting, 0, __ATOMIC_RELEASE);
+	wait_for_input(gen, true);
 }
 
 static void *tick_func(void *arg)
@@ -1193,8 +1229,9 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	write(2, "\n", 1);
-	if (nap_enabled) {
-		n = snprintf(buf, sizeof buf, "  background idle pauses %u\n", nap_count);
+	if (input_wait_enabled) {
+		n = snprintf(buf, sizeof buf, "  background idle pauses %u, foreground waits %u\n",
+		             nap_count, foreground_waits);
 		write(2, buf, n);
 	}
 	if (personality_flags) {
@@ -1594,14 +1631,15 @@ int main(int argc, char **argv)
 		memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 	}
 
-	// Only explicit standalone app clones. In particular, keep the Finder,
-	// networked Macs, serial ports and passed-through hardware at full rate.
+	// Use a wakeable 10 ms idle wait in restored, standalone desktop apps.
+	// Longer background pauses still require explicit profile opt-in.
 	const char *nap = getenv("MACBOX_APP_NAP");
 	const char *sa_name = PrefsFindString("seriala"), *sb_name = PrefsFindString("serialb");
-	nap_enabled = nap && !strcmp(nap, "1") && snapshot_restoring() && desk_window_mode &&
+	input_wait_enabled = snapshot_restoring() && desk_window_mode &&
 		appmac_name() && PrefsFindBool("idlewait") && PrefsFindBool("nolinuxterminal") &&
 		!PrefsFindString("ether") && !PrefsFindBool("udptunnel") && !NubusPassthroughActive() &&
 		(!sa_name || !strcmp(sa_name, "none")) && (!sb_name || !strcmp(sb_name, "none"));
+	nap_enabled = input_wait_enabled && nap && !strcmp(nap, "1");
 	if (nap_enabled) printf("macbox: background idle suspension enabled (120 ms limit)\n");
 
 	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,

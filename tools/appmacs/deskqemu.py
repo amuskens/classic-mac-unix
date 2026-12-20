@@ -11,7 +11,8 @@ import os, re, socket, subprocess, threading, time
 
 class Desk:
     def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
-                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None, audio_socket=None, ethernet=None, audio_wav=None):
+                 initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None, audio_socket=None, ethernet=None, audio_wav=None,
+                 icount=None):
         self.out = os.path.abspath(out)
         os.makedirs(self.out, exist_ok=True)
         self.sw, self.sh_ = (int(v) for v in geometry.split("x")[:2])
@@ -68,6 +69,7 @@ class Desk:
         self.qemu = subprocess.Popen(
             ["qemu-system-m68k", "-M", "q800,audiodev=asc" if audio else "q800", *audio, "-m", str(ram), "-kernel", kernel, *(["-initrd", initrd] if initrd else []),
              "-append", consoles + append, "-g", geometry,
+             *(["-icount", icount] if icount else []),
              "-chardev", f"socket,id=s0,path={self.ser_path},server=on,wait=off,logfile={self.out}/serial.log",
              "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", network] + drives +
             (["-name", title] if interactive else ["-display", "none"]),

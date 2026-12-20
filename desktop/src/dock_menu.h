@@ -73,7 +73,7 @@ static void dock_open(void)
 			         w->flags & DESK_WF_RAW ? "Shut Down MacBox" : "Close Window", D_CLOSE);
 	}
 	dock_add("-", 0);
-	dock_add(autohide ? "Turn Hiding Off" : "Turn Hiding On", D_HIDE);
+	dock_add(autohide ? "Keep Dock Visible" : "Hide Dock with Windows", D_HIDE);
 	if (i == 0 || i == 2) {
 		int flags = i ? DESK_WF_TERMINAL : DESK_WF_FINDER;
 		int first = 1;
@@ -122,11 +122,8 @@ static void dock_run(int cmd)
 	Win *w = d.items[tile].win;
 	if (cmd == D_OPEN) workspace_click(tile);
 	else if (cmd == D_NEW_TERM) plat_command(CMD_TERMINAL);
-	else if (cmd == D_HIDE) {
-		autohide = !autohide;
-		reveal = 0;
-		paint(dock_area());
-	} else if (cmd == D_CLOSE && w && closable(w)) close_window(w);
+	else if (cmd == D_HIDE) dock_toggle_hiding();
+	else if (cmd == D_CLOSE && w && closable(w)) close_window(w);
 	else if (cmd == D_MIN && w && !w->minimized) {
 		wm_select(w);
 		minimize_window(w);

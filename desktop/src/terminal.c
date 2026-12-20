@@ -220,6 +220,9 @@ static int key(struct desk_event e)
 	case KEY_KPENTER:
 		ch = '\r';
 		break;
+	case KEY_NUMLOCK: /* Apple keypad Clear requests a shell redraw. */
+		ch = '\f';
+		break;
 	default:
 		if (!ch)
 			return 1;

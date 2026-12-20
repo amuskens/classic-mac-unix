@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "wm.h"
+#include "controls.h"
 #include "deskdirty.h"
 
 Win *wm_wins[MAX_WINDOWS];
@@ -357,6 +358,9 @@ static void appmenu_update(void);
 
 /* cursor */
 static int startup, desktop_ready, private_panel, magnified;
+static int force_active;
+static void force_event(int kind, int code, int value, int mods);
+static void force_draw(Surface *s);
 /* Full-screen Macs retain the sealed client buffer. Only the server
  * accesses VRAM, so switching away, locking and remote viewing still work. */
 int wm_direct_fb;
@@ -1162,12 +1166,46 @@ static int startup_left(uint32_t now)
 	return elapsed < limit ? limit - elapsed : 0;
 }
 
+static int guest_cursor(Win *f);
+static void sync_app_pointer(Win *w, int inside)
+{
+	if (!w || !(w->flags & DESK_WF_APP) || !(w->flags & DESK_WF_RAW) ||
+	    w->phase || w->button_down || private_panel || overview ||
+	    w->app_pointer == (inside ? 1 : -1)) return;
+	/* A snapshot includes a QuickDraw cursor at the old coordinates.
+	 * On handoff send one absolute hover, even for a stationary mouse.
+	 * In an integrated window the right end of the bar belongs to Linux.
+	 * Park the entire 16x16 sprite under it instead of leaving a piece
+	 * visible just inside a palette. Never move a captured drag. */
+	int x = wm_ptr_x - w->content.x0, y = wm_ptr_y - w->content.y0;
+	if (!inside && w != fullscreen && w->bw - app_bar_end(w) >= 16) {
+		x = w->bw - 1;
+		y = 0;
+	}
+	if (x < 0) x = 0;
+	if (y < 0) y = 0;
+	if (x >= w->bw) x = w->bw - 1;
+	if (y >= w->bh) y = w->bh - 1;
+	uint32_t now = plat_now_ms();
+	struct desk_event ev = { .kind = DESK_EV_MOUSE_MOVE, .x = x, .y = y, .time_ms = now };
+	plat_event(w, &ev);
+	w->app_pointer = inside ? 1 : -1;
+	w->last_motion = w->last_input = now;
+	w->next_poll = 0;
+}
+
 static void send_simple(Win *w, int kind)
 {
 	struct desk_event ev;
 	memset(&ev, 0, sizeof ev);
 	ev.kind = kind;
+	if (kind == DESK_EV_DEACTIVATE && w->app_pointer == 1)
+		sync_app_pointer(w, 0);
 	plat_event(w, &ev);
+	if (kind == DESK_EV_ACTIVATE && (w->flags & DESK_WF_APP)) {
+		w->app_pointer = 0;
+		sync_app_pointer(w, guest_cursor(w));
+	}
 }
 
 static void release_input(Win *w)
@@ -1193,16 +1231,28 @@ static void release_input(Win *w)
 		ev.y = wm_ptr_y - w->content.y0;
 		plat_event(w, &ev);
 		w->button_down = 0;
+		if (w->flags & DESK_WF_APP) w->app_pointer = -1;
 	}
 }
 
-static void update_cursor_visibility(void)
+Win *wm_active_mac(void)
 {
-	Win *f = wm_front();
-	int hide = fullscreen || (!private_panel && f && !f->shaded && !workspace_overlay(wm_ptr_x, wm_ptr_y) && !launch_contains(wm_ptr_x, wm_ptr_y) &&
-		   (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
-		   ((f->flags & DESK_WF_APP) ? app_contains(f, wm_ptr_x, wm_ptr_y)
-					     : rect_contains(f->content, wm_ptr_x, wm_ptr_y)));
+	if (startup || private_panel || overview) return NULL;
+	Win *w = wm_front();
+	return w && !w->shaded && (w->flags & DESK_WF_RAW) ? w : NULL;
+}
+
+static int guest_cursor(Win *f)
+{
+	return fullscreen || (!private_panel && f && (f->flags & DESK_WF_RAW) && !f->shaded &&
+		(tracking == TR_NONE || tracking == TR_CONTENT) &&
+		!workspace_overlay(wm_ptr_x, wm_ptr_y) && !launch_contains(wm_ptr_x, wm_ptr_y) &&
+		((f->flags & DESK_WF_APP) ? app_contains(f, wm_ptr_x, wm_ptr_y)
+		                           : rect_contains(f->content, wm_ptr_x, wm_ptr_y)));
+}
+
+static void cursor_visibility(int hide)
+{
 	if (hide != cur_hidden) {
 		if (hide) {
 			Rect r = cur_rect;
@@ -1215,6 +1265,14 @@ static void update_cursor_visibility(void)
 			plat_present(cur_rect);
 		}
 	}
+}
+
+static void update_cursor_visibility(void)
+{
+	Win *front = wm_front();
+	int inside = guest_cursor(front);
+	if (tracking == TR_NONE) sync_app_pointer(front, inside);
+	cursor_visibility(inside);
 }
 
 static void leave_fullscreen(void)
@@ -1320,6 +1378,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	memmove(wm_wins + 1, wm_wins, wm_nwins * sizeof wm_wins[0]);
 	wm_wins[0] = win;
 	wm_nwins++;
+	if (!spring && !(flags & DESK_WF_DESKTOP)) reveal = 0;
 	if (old) {
 		if (!finder_capture(old, win)) release_input(old);
 		send_simple(old, DESK_EV_DEACTIVATE);
@@ -1407,6 +1466,7 @@ void wm_select(Win *w)
 		motion_start(icon_area(w), window_area(w), w->id);
 	w->minimized = 0;
 	int changed_space = !here(w);
+	if (changed_space || !(w->flags & DESK_WF_DESKTOP)) reveal = 0;
 	if (changed_space)
 		space = w->space;
 	memmove(wm_wins + 1, wm_wins, i * sizeof wm_wins[0]);
@@ -1483,6 +1543,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 		}
 		if (w->phase && !preview) {
 			w->phase = WM_VISIBLE;
+			if (here(w)) reveal = 0;
 			paint(dock_area());
 			Win *next = starting();
 			if (next && next->nrects) paint(next->rects[0]);
@@ -1492,6 +1553,13 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 				send_simple(w, DESK_EV_ACTIVATE);
 				appmenu_update();
 			} else wm_select(w);
+		} else if (autohide && !preview && here(w) &&
+		           rect_empty(old) != rect_empty(current)) {
+			/* The last Mac document can close while the guest stays
+			 * running. Its next window can appear without a focus change. */
+			reveal = 0;
+			dock_refresh_hover();
+			paint(dock_area());
 		}
 	}
 	if (fullscreen == w) return; /* Keep shapes current for restoring the desktop. */
@@ -2023,10 +2091,13 @@ static void motion_finish(void)
 		outline_show(rect_make(wm_ptr_x-16, wm_ptr_y-16, 32, 32));
 }
 
-/* A login or password dialog is server-owned. It covers the whole
- * display independently of client windows, polling and the Dock. */
+/* Server-owned modal panels suspend client painting and input. Only the
+ * Force Quit panel keeps the frozen desktop visible around it. */
 void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 {
+	/* A login panel taking over from Force Quit must cover the desktop. */
+	int cover = (!private_panel || force_active) && draw != force_draw;
+	if (draw != force_draw) force_active = 0;
 	if (!draw) {
 		private_panel = 0;
 		wm_redraw_all();
@@ -2041,10 +2112,10 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 		private_panel = 1;
 		update_cursor_visibility();
 	}
-	Rect dirty = first ? screen_rect() : bounds;
+	Rect dirty = cover ? screen_rect() : bounds;
 	screen_begin(dirty);
 	clear_direct(dirty);
-	if (first) gfx_pattern(wm_screen, screen_rect(), desk_pat, C_DESK_FG, C_DESK_BG);
+	if (cover) gfx_pattern(wm_screen, screen_rect(), desk_pat, C_DESK_FG, C_DESK_BG);
 	Surface panel;
 	surface_init(&panel, wm_screen->pix + bounds.y0*wm_screen->stride + bounds.x0,
 	             bounds.x1-bounds.x0, bounds.y1-bounds.y0, wm_screen->stride);
@@ -2076,8 +2147,25 @@ static void trash_highlight(int active)
 	paint(rect_make(tile_center(&d, d.n-1)-d.pitch/2, d.box.y0, d.pitch, 47));
 }
 
+/* Deliver input immediately. A queued event can predate the previous
+ * display scan, so keep its timestamp from erasing the guest's turn.
+ * A zero deadline already requests an immediate scan. */
+static void poll_after_input(Win *w, uint32_t now, int delay)
+{
+	w->last_input = now;
+	if (!w->next_poll) return;
+	uint32_t due = now + delay;
+	if (w->poll_earliest && (int32_t)(due - w->poll_earliest) < 0)
+		due = w->poll_earliest;
+	if ((int32_t)(due - w->next_poll) < 0) w->next_poll = due;
+}
+
 static void send_mouse(Win *w, int kind, int button, uint32_t now)
 {
+	/* A button event carries its own position. Don't follow a release
+	 * with a synthetic move before the Mac has processed the button. */
+	if (w->flags & DESK_WF_APP)
+		w->app_pointer = kind == DESK_EV_MOUSE_UP && !guest_cursor(w) ? -1 : 1;
 	struct desk_event ev;
 	memset(&ev, 0, sizeof ev);
 	ev.kind = kind;
@@ -2119,9 +2207,8 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 		}
 	}
 	ev.time_ms = now;
-	w->last_input = now;
-	if (w->next_poll && (int32_t)(w->next_poll - now) > 17)
-		w->next_poll = now + 17;
+	if (kind == DESK_EV_MOUSE_MOVE) w->last_motion = now;
+	poll_after_input(w, now, kind == DESK_EV_MOUSE_MOVE ? 10 : 17);
 	plat_event(w, &ev);
 }
 
@@ -2173,14 +2260,14 @@ static void pointer_moved(uint32_t now)
 			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
 		} else if (track_win->flags & DESK_WF_FINDER) {
 			if (motion.step && !spring_stage) break;
-			if (spring_stage && spring_stage < SPRING_DONE &&
+			/* The last pixel of a drag can reveal the drop targets even
+			 * when the pointer is inside the spring-open tolerance. */
+			int changed = dock_edge(wm_ptr_y);
+			if (!changed && spring_stage && spring_stage < SPRING_DONE &&
 			    abs(wm_ptr_x-spring_x) + abs(wm_ptr_y-spring_y) <= 4) break;
 			motion_finish();
 			outline_hide();
-			if (autohide && (wm_ptr_y == wm_screen->h - 1 || wm_ptr_y < wm_screen->h - 67)) {
-				int next = wm_ptr_y == wm_screen->h - 1;
-				if (reveal != next) { reveal = next; paint(dock_area()); }
-			}
+			if (changed) paint(dock_area());
 			if (spring_stage > 1)
 				send_mouse(track_win, DESK_EV_MOUSE_MOVE, DESK_DRAG_LEAVE, now);
 			spring_stage = 0;
@@ -2197,13 +2284,9 @@ static void pointer_moved(uint32_t now)
 		break;
 	default: {
 		Win *f = wm_front();
-		int old_reveal = reveal;
-		if (autohide && wm_ptr_y == wm_screen->h - 1)
-			reveal = 1;
-		if (wm_ptr_y < wm_screen->h - 67)
-			reveal = 0;
+		int changed = dock_edge(wm_ptr_y);
 		int hit = dock_hit(wm_ptr_x, wm_ptr_y);
-		if (old_reveal != reveal) {
+		if (changed) {
 			hover = hit;
 			paint(dock_area());
 		} else if (hit != hover) {
@@ -2211,19 +2294,23 @@ static void pointer_moved(uint32_t now)
 			hover = hit;
 			paint_pair(old, hover_damage());
 		}
-		if (!overview && hit < 0 && f && !f->shaded && (f->flags & DESK_WF_RAW) &&
-		    rect_contains(f->content, wm_ptr_x, wm_ptr_y))
+		int guest = guest_cursor(f);
+		if (guest)
 			send_mouse(f, DESK_EV_MOUSE_MOVE, 0, now);
-		break;
+		else if (f && f->app_pointer == 1)
+			sync_app_pointer(f, 0);
+		cursor_visibility(guest);
+		cursor_update();
+		return;
 	}
 	}
 	update_cursor_visibility();
 	cursor_update();
 }
 
-void wm_mouse_abs(int x, int y, uint32_t now)
+static void clamp_pointer(int *px, int *py)
 {
-	if (magnified) return;
+	int x = *px, y = *py;
 	if (x < 0) x = 0;
 	if (y < 0) y = 0;
 	if (x >= wm_screen->w) x = wm_screen->w - 1;
@@ -2235,17 +2322,46 @@ void wm_mouse_abs(int x, int y, uint32_t now)
 		if (x >= r.x1) x = r.x1-1;
 		if (y >= r.y1) y = r.y1-1;
 	}
+	*px = x;
+	*py = y;
+}
+
+void wm_mouse_abs(int x, int y, uint32_t now)
+{
+	if (magnified) return;
+	clamp_pointer(&x, &y);
 	if (x == wm_ptr_x && y == wm_ptr_y)
 		return;
 	wm_ptr_x = x;
 	wm_ptr_y = y;
-	if (private_panel) { cursor_update(); return; }
+	if (private_panel) {
+		cursor_update();
+		if (force_active) force_event(DESK_EV_MOUSE_MOVE, 0, 0, 0);
+		return;
+	}
 	pointer_moved(now);
 }
 
-void wm_mouse_rel(int dx, int dy, uint32_t now)
+void wm_motion_flush(WmMotion *m)
 {
-	wm_mouse_abs(wm_ptr_x + dx, wm_ptr_y + dy, now);
+	if (!m->pending) return;
+	m->pending = 0;
+	wm_mouse_abs(m->x, m->y, m->time);
+}
+
+void wm_motion_report(WmMotion *m, int dx, int dy, uint32_t now)
+{
+	/* Clamp each report, even when skipping intermediate redraws. A
+	 * reversal at the screen edge must immediately move away from it. */
+	m->x = (m->pending ? m->x : wm_ptr_x) + dx;
+	m->y = (m->pending ? m->y : wm_ptr_y) + dy;
+	clamp_pointer(&m->x, &m->y);
+	m->time = now;
+	m->pending = 1;
+	/* Never lose a drag sample, menu gesture or auto-hide transition. */
+	if (tracking != TR_NONE || overview || (fullscreen && fullscreen->button_down) ||
+	    (autohide && (m->y == wm_screen->h-1 || (reveal && m->y < wm_screen->h-67))))
+		wm_motion_flush(m);
 }
 
 static Win *window_at(int x, int y)
@@ -2265,6 +2381,7 @@ static Win *window_at(int x, int y)
 
 void wm_scroll(int lines, uint32_t now)
 {
+	if (force_active) { force_event(DESK_EV_SCROLL, 0, lines, 0); return; }
 	if (!lines || startup || private_panel || overview || tracking != TR_NONE || open_menu >= 0)
 		return;
 	Win *w = wm_front();
@@ -2349,7 +2466,7 @@ static void ov_finish(void)
 		choose_space(ov.destination,0);
 		return;
 	}
-	if (w && ov_visible(w) && w->space == space) {
+	if (w && workspace_window(w) && w->space == space) {
 		w->shaded = 0;
 		wm_select(w);
 	}
@@ -2416,7 +2533,7 @@ static void ov_button(int down)
 		ov.pressed = 0;
 		if (!ov.dragging) { ov_close(w); return; }
 		int target = ov_space_at(x,y);
-		if (w && ov_visible(w) && target >= 0 && target != space) {
+		if (w && workspace_window(w) && target >= 0 && target != space) {
 			Win *old = wm_front();
 			w->space = target;
 			if (old == w) {
@@ -2435,7 +2552,10 @@ static void ov_button(int down)
 static void ov_key(int code, int mods)
 {
 	if (ov.direction < 0 || ov.pressed) return;
-	if (code == 28 && ov.focus) { ov_close(wm_find(ov.focus)); return; }
+	if ((code == 28 || code == 96) && ov.focus) { /* Return or keypad Enter */
+		ov_close(wm_find(ov.focus));
+		return;
+	}
 	if (code != 15 && code != 105 && code != 106 && code != 103 && code != 108) return;
 	Preview list[MAX_WINDOWS];
 	int n = ov_layout(list);
@@ -2593,8 +2713,14 @@ static void flash_step(uint32_t now)
 	flash.next = now + FLASH_MS;
 }
 
+#include "force_quit.h"
+
 void wm_button(int button, int down, uint32_t now)
 {
+	if (force_active) {
+		if (!button) force_event(down ? DESK_EV_MOUSE_DOWN : DESK_EV_MOUSE_UP, 0, 0, 0);
+		return;
+	}
 	if (startup || (tracking == TR_CONTENT && button != content_button)) return;
 	if (fullscreen) {
 		if (!!down == !!fullscreen->button_down || (!down && button != content_button)) return;
@@ -2836,6 +2962,12 @@ static void magnify(void)
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	if (startup) return;
+	if (force_active) { force_event(DESK_EV_KEY, code, value, mods); return; }
+	/* Match exactly. Control-Option-Command-Escape is MacBox restart. */
+	if (!private_panel && value && code == 1 && mods == (DESK_MOD_ALT | DESK_MOD_META)) {
+		if (value == 1) force_open();
+		return;
+	}
 	if (tracking == TR_MENU && code == 1 && value) {
 		tracking = TR_NONE;
 		menu_close();
@@ -2910,11 +3042,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 			return;
 		}
 		if (!overview && (code == 88 || (code == 32 && mods == (DESK_MOD_META | DESK_MOD_ALT)))) {
-			autohide = !autohide;
-			reveal = 0;
-			hover = -1;
-			update_cursor_visibility();
-			paint(dock_area());
+			dock_toggle_hiding();
 			return;
 		}
 		if ((mods & DESK_MOD_CTRL) && code >= 2 && code < 2 + SPACES) {
@@ -2975,9 +3103,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	ev.ch = ch;
 	ev.mods = mods;
 	ev.time_ms = now;
-	w->last_input = now;
-	if (w->next_poll && (int32_t)(w->next_poll - now) > 17)
-		w->next_poll = now + 17;
+	poll_after_input(w, now, 17);
 	plat_event(w, &ev);
 }
 
@@ -3162,19 +3288,32 @@ static void poll_rect(Win *w, Rect r, int phase, Rect *changed)
 /* Pages can begin inside a scanline. Coalesce each run of written pages
  * before rounding out to whole rows. Only the already clipped visible
  * spans are safe to copy, including when a native menu covers a Mac. */
-static void sync_pages(Win *w, const Region *vis, const uint32_t *bits, int count, Rect *changed)
+static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 {
+	const uint32_t *bits = w->page_map;
 	int bytes = w->bh * w->stride;
 	int pages = (bytes + 4095) >> DESK_DIRTY_SHIFT;
 	int direct = wm_direct_fb && w->lut_identity && !(w->flags & (DESK_WF_RGB16|DESK_WF_RGB32))
 	             && (fullscreen || count >= (pages+3)/4);
-	int done = 0;
-	for (int i = 0; i < pages;) {
+	int done = 0, copied = 0;
+	int i = w->resume_page;
+	w->resume_page = 0;
+	while (i < pages) {
+		if (!(bits[i>>5] & (1u << (i&31)))) { i++; continue; }
+		/* Even a single VRAM copy can monopolize a slow Mac. Finish
+		 * the cursor save/restore and process events in the outer loop.
+		 * Recompute visibility on resume, since a click can move windows. */
+		if (copied >= 4) {
+			if (plat_mouse_pending()) {
+				w->resume_page = i;
+				w->resume_count = count;
+				return;
+			}
+			copied = 0;
+		}
 		int start = i;
-		if (bits) {
-			if (!(bits[i>>5] & (1u << (i&31)))) { i++; continue; }
-			do i++; while (i < pages && (bits[i>>5] & (1u << (i&31))));
-		} else i = pages; /* first successful collection: synchronize every row */
+		do i++; while (i < pages && i - start < 4 && (bits[i>>5] & (1u << (i&31))));
+		copied += i - start;
 		int first = (start << DESK_DIRTY_SHIFT) / w->stride;
 		int past = ((i << DESK_DIRTY_SHIFT) + w->stride-1) / w->stride;
 		if (first < done) first = done;
@@ -3199,6 +3338,20 @@ static void sync_pages(Win *w, const Region *vis, const uint32_t *bits, int coun
 			}
 		}
 	}
+}
+
+static int visible_pages(Win *w, uint32_t *bits)
+{
+	int count = w->dirty_pages(w, bits);
+	/* The ROM needs spare rows beyond the screen. These pages may
+	 * never be faulted in and are conservatively reported as dirty. */
+	if (count > 0) {
+		unsigned end = w->buf_size >> DESK_DIRTY_SHIFT;
+		unsigned visible = (w->bh * w->stride + 4095) >> DESK_DIRTY_SHIFT;
+		for (unsigned i = visible; i < end; i++)
+			count -= (bits[i>>5] >> (i&31)) & 1;
+	}
+	return count;
 }
 
 static void poll_window(Win *w, uint32_t now)
@@ -3246,49 +3399,70 @@ static void poll_window(Win *w, uint32_t now)
 ready:
 	if (vis.overflow || !vis.n) {
 		w->poll_changed = 0;
+		w->resume_page = 0;
 		return;
 	}
 	uint32_t t0 = plat_now_us();
 	Rect changed = { 0, 0, 0, 0 };
-	uint32_t bits[DESK_DIRTY_WORDS];
-	int count = w->dirty_pages ? w->dirty_pages(w, bits) : -1;
+	int resuming = w->resume_page != 0;
+	int count = resuming ? w->resume_count :
+	            w->dirty_pages ? visible_pages(w, w->page_map) : -1;
 	int first = !w->page_polls;
-	int audit = 0;
-	if (count >= 0) {
-		/* The ROM needs spare rows beyond the screen. These pages may
-		 * never be faulted in and are conservatively reported as dirty. */
-		if (count) {
-			unsigned end = w->buf_size >> DESK_DIRTY_SHIFT;
-			unsigned visible = (w->bh * w->stride + 4095) >> DESK_DIRTY_SHIFT;
-			for (unsigned i = visible; i < end; i++)
-				count -= (bits[i>>5] >> (i&31)) & 1;
-		}
+	int slices = 0;
+	if (count >= 0 && !w->resume_page) {
 		w->page_polls++;
 		if (!count) w->clean_polls++;
-		/* Spread one consistency sweep across eight probes. This also
-		 * catches writes through a different alias, e.g. a second process. */
+		/* Check a rotating sample for writes through a different alias,
+		 * e.g. a second process. Split a large foreground window into
+		 * quarters so a single audit won't hold up the pointer for an
+		 * entire screen scan. Dirty pages always update in full. */
 		if (first || count == (w->bh * w->stride + 4095) >> DESK_DIRTY_SHIFT)
 			w->next_audit = now + 300;
-		else if ((int32_t)(now - w->next_audit) >= 0) {
-			/* Quiet windows already poll only every 300 ms. Do not
-			 * turn every clean result back into a framebuffer scan. */
-			w->next_audit = now + (w->quiet >= 7 ? 1100 : 300);
-			audit = 1;
+		else if ((int32_t)(now - w->next_audit) >= 0 &&
+		         (!w->last_motion || now - w->last_motion >= 100 || now - w->next_audit >= 250)) {
+			slices = w == wm_front() && w->bh >= 320 ? 4 : 1;
+			w->next_audit = now + (w->quiet >= 7 ? 1100 : 300) / slices;
 		}
-		if (!count && !first && !audit) goto done;
+		if (!count && !first && !slices) goto done;
 	} else if (count == -1) w->dirty_pages = NULL;
-	screen_begin(w->content);
+	/* An integrated Mac owns a screen-sized buffer. Its visible palettes
+	 * may be nowhere near the native arrow. On direct video, erasing it
+	 * for the whole poll would make it blink over the exposed desktop. */
+	Rect under_cursor = {0};
+	if (cur_drawn)
+		for (int k = 0; k < vis.n; k++)
+			if (!rect_empty(rect_isect(cur_rect, vis.r[k]))) {
+				under_cursor = cur_rect;
+				break;
+			}
+	screen_begin(under_cursor);
 	if (count >= 0) {
-		if (count || first) sync_pages(w, &vis, first ? NULL : bits, count, &changed);
-		if (audit) {
+		if (first) memset(w->page_map, 0xff, sizeof w->page_map);
+		if (count || first || w->resume_page) sync_pages(w, &vis, count, &changed);
+		if (slices && !w->resume_page) {
 			uint32_t prior = w->poll_rows;
-			for (int k = 0; k < vis.n; k++)
-				poll_rect(w, vis.r[k], w->audit_phase, &changed);
-			w->audit_phase = (w->audit_phase+3) % POLL_BAND;
-			/* Allow a writer racing a single check. Repeated unexplained
-			 * changes are reason to use the independent scanner. */
-			if (!count && prior != w->poll_rows && ++w->misses >= 2)
-				w->dirty_pages = NULL;
+			Rect part = w->content;
+			if (slices == 4) {
+				part.y0 += w->bh * w->audit_slice / 4;
+				part.y1 = w->content.y0 + w->bh * (w->audit_slice+1) / 4;
+			}
+			for (int k = 0; k < vis.n; k++) {
+				Rect r = rect_isect(part, vis.r[k]);
+				if (!rect_empty(r)) poll_rect(w, r, w->audit_phase, &changed);
+			}
+			if (++w->audit_slice >= slices) {
+				w->audit_slice = 0;
+				w->audit_phase = (w->audit_phase+3) % POLL_BAND;
+			}
+			/* The writer can run between collection and this slow audit.
+			 * Recheck before counting a miss. Collection clears the bits
+			 * so consume all newly touched pages, even outside the sample. */
+			if (!count && prior != w->poll_rows) {
+				int late = visible_pages(w, w->page_map);
+				if (late > 0) sync_pages(w, &vis, late, &changed);
+				else if (late == -1 || (!late && ++w->misses >= 2))
+					w->dirty_pages = NULL;
+			}
 		}
 	} else {
 		int phase = (w->polls * 3) % POLL_BAND;
@@ -3297,8 +3471,13 @@ ready:
 	}
 	screen_end(changed);
 done:
-	w->poll_changed = !rect_empty(changed);
-	w->polls++;
+	/* An isolated blink in a quiet document shouldn't restart frequent
+	 * scans of the whole screen. Consecutive changes still count as
+	 * animation and input always shortens the deadline. */
+	w->small_change = !resuming && count >= 0 && !w->poll_changed &&
+		changed.x1-changed.x0 <= 32 && changed.y1-changed.y0 <= 32;
+	w->poll_changed = (resuming && w->poll_changed) || !rect_empty(changed);
+	if (!resuming) w->polls++;
 	w->poll_us += plat_now_us() - t0;
 }
 
@@ -3319,13 +3498,17 @@ static int poll_interval(Win *w, uint32_t now)
 	uint32_t idle = now - w->last_input;
 	/* Wake immediately on input. A typing burst stays responsive while
 	 * a blinking caret or a quiet document gradually backs off. */
-	if (w->poll_changed || idle < 180) w->quiet = 0;
+	if (idle < 180 || (w->poll_changed && (!w->small_change || idle < 850))) w->quiet = 0;
 	else if (w->quiet < 12) w->quiet++;
 	int delay = idle < 180 ? 25 : idle < 850 ? 40 :
 	            w->quiet < 3 ? 65 : w->quiet < 7 ? 110 : w->dirty_pages ? 300 : 200;
 	/* Limit sustained display work on slow buses, leaving extra time
 	 * for the client when there has been no recent interaction. */
 	int budget = w->poll_cost + (idle < 850 ? w->poll_cost/2 : w->poll_cost);
+	/* In foreground mode leave more CPU for the Mac during unattended
+	 * redraws. Input still wakes the window on the interactive schedule. */
+	if (w->favor_foreground && idle >= 850 && budget < 500)
+		budget = budget < 250 ? budget * 2 : 500;
 	return delay > budget ? delay : budget;
 }
 
@@ -3367,6 +3550,8 @@ int wm_timeout(uint32_t now)
 		if (d < t) t = d < 0 ? 0 : d;
 	}
 	if (starting() && frame_delay(now) < t) t = frame_delay(now);
+	/* An outline suspends polling until the next drag or animation event. */
+	if (tracking == TR_DRAG || motion.step) return t;
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		if (overview || (fullscreen && w != fullscreen) || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL))
@@ -3447,24 +3632,59 @@ void wm_tick(uint32_t now)
 		}
 		if (launch->nrects) paint(launch->rects[0]);
 	}
-	for (int i = 0; i < wm_nwins; i++) {
+	/* Don't compare against a drag outline, or charge a skipped poll
+	 * against a scan in progress. Leave outstanding deadlines intact. */
+	if (tracking == TR_DRAG || motion.step) return;
+	/* Return to poll() between expensive scans so a pointer report need
+	 * not wait for every visible Mac. An unserviced deadline stays due
+	 * (zero timeout). Resume at its window ID to avoid starving the back
+	 * of the list if the front Mac becomes due again in the meantime. */
+	static int resume_id;
+	int start = 0;
+	if (resume_id) {
+		for (int i = 0; i < wm_nwins; i++)
+			if (wm_wins[i]->id == resume_id) { start = i; break; }
+		resume_id = 0;
+	}
+	uint32_t spent_us = 0;
+	for (int k = 0, i = start; k < wm_nwins; k++, i++) {
+		if (i == wm_nwins) i = 0;
 		Win *w = wm_wins[i];
 		if (overview || (fullscreen && w != fullscreen) || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL) ||
 		    (w->next_poll && (int32_t)(w->next_poll - now) > 0))
 			continue;
-		/* not while the drag outline is on the screen: polling compares
-		 * with the screen and would copy over the outline */
+		if (spent_us >= 8000) {
+			resume_id = w->id;
+			break;
+		}
+		uint32_t partial = w->resume_page ? w->partial_us : 0;
 		uint32_t prior = w->poll_us;
-		if (tracking != TR_DRAG && !motion.step)
-			poll_window(w, now);
-		/* now precedes the scan. A costly redraw on slow VRAM can eat
-		 * the entire interval, starving the lower-priority MacBox.
-		 * Leave at least one 60 Hz tick after completing the poll. */
-		uint32_t cost_ms = (w->poll_us - prior + 999) / 1000;
+		poll_window(w, now);
+		uint32_t elapsed = w->poll_us - prior;
+		if (w->resume_page) {
+			w->partial_us = partial + elapsed;
+			w->next_poll = 0;
+			resume_id = w->id;
+			break;
+		}
+		/* Price the complete scan once. Earlier slices happened before
+		 * this tick, so subtract their time from the remaining delay. */
+		spent_us += elapsed;
+		uint32_t cost_ms = (partial + elapsed + 999) / 1000;
 		if (cost_ms > 500) cost_ms = 500;
 		w->poll_cost = (3 * w->poll_cost + cost_ms + 2) / 4;
 		uint32_t delay = poll_interval(w, now);
-		if (cost_ms + 17 > delay) delay = cost_ms + 17;
+		uint32_t prior_ms = partial / 1000;
+		delay = delay > prior_ms ? delay - prior_ms : 0;
+		/* Always leave a guest tick after the scan. On slow video,
+		 * preserve half the scan time for a favored Mac even during
+		 * continuous motion, capped at three ticks for responsiveness. */
+		uint32_t pause = 17;
+		if (w->favor_foreground && cost_ms > 34)
+			pause = cost_ms < 100 ? cost_ms / 2 : 50;
+		uint32_t earliest = (spent_us + 999) / 1000 + pause;
+		if (earliest > delay) delay = earliest;
+		w->poll_earliest = now + earliest;
 		w->poll_delay = delay;
 		w->next_poll = now + delay;
 	}

@@ -46,7 +46,7 @@ try:
     d.type("Project")
     d.key("ret")
     d.key("meta_l-d")
-    d.key("meta_l-m")
+    d.key("meta_l-l")
     check("Rename, Duplicate and Make Alias", files(
         "test ! -e Draft && test -d Project && test -d 'Project copy' && test -L 'Project alias'"))
     d.ptr_to(428, 184)
@@ -74,7 +74,7 @@ try:
     d.screen("folders")
     if apps:
         d.sh("sed -i 's#^disk .*#disk /dev/sdb#' /etc/macbox/apps/SimpleText")
-        d.click(119, 152, True)
+        d.click(232, 152, True)
         log = "/var/log/macbox-app-mac-SimpleText-1.log"
         pattern = "Unix:Read Me.txt sent to SimpleText .*result 0"
         check("Open shared document", d.wait_log(log, pattern, 120))
@@ -82,7 +82,7 @@ try:
         d.click(1090, 300)
         d.key("meta_l-shift-h")
         d.click(100, 168, True)
-        d.click(119, 152, True)
+        d.click(232, 152, True)
         check("Reuse running SimpleText", d.wait_log(log, pattern, 35, count=2))
 finally:
     d.finish()

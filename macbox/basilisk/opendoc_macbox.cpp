@@ -22,13 +22,15 @@
  *     not diverted). Without the agent, a desktop, a profile for the
  *     creator, or with MACBOX_OPEN_IN_APPS=off, nothing is diverted.
  *
- *  2. An app Mac (startupapp): "open REL" on its control FIFO, or
+ *  2. An app Mac (startupapp or a private Finder launch): "open REL"
+ *     on its control FIFO, or for a startupapp
  *     MACBOX_OPEN_DOC=REL at start (macbox-app), names a file in the shared
  *     folder by its path relative to the folder. macbox checks it (no link
  *     on the way, a plain file) and, at the next idle point with the
  *     application in front, sends the application an 'odoc' Apple event
  *     for it from Mac code (macbox_odoc_stub in asm_support.S), the way
- *     the close box sends Quit.
+ *     the close box sends Quit. Private launches also verify the
+ *     current process's executable FSSpec before sending the event.
  *
  *  Nothing here trusts the Mac: Mac code shares macbox's address space and
  *  can send the desktop anything macbox could. The desktop (route.c),
@@ -62,7 +64,8 @@ using std::vector;
 
 #include "macos_util.h"
 extern const char *appmac_name(void);
-extern bool appmac_in_front(void);
+extern bool DeskDocumentTargetFront(void);
+extern const char *DeskDocumentTarget(uint8 *path);
 extern bool desk_window_mode;
 // rtb_macbox.cpp: hand a diverted launch to the Mac agent
 extern bool RtbQueueOpenDocs(const uint8 *ae, uint32 len, uint32 refcon, uint16 vref, uint32 dir,
@@ -331,9 +334,11 @@ struct macbox_odoc_req {
 	uint16 pad;		// +6
 	uint32 runs;		// +8
 	uint8 path[256];	// +12 the document's full Mac path (Str255)
+	uint8 app[256];		// +268 the executable's Mac path for a private Finder launch
 } __attribute__((packed)) macbox_odoc_ae;
 }
 static deque<string> docs;		// Mac paths waiting (MacRoman)
+static const char *recipient;		// one application per control FIFO
 static uint32 odoc_runs_seen;
 static bool odoc_busy, env_done;
 static string odoc_shown;
@@ -408,10 +413,15 @@ static bool doc_path(const char *rel, string &mac, const char **why)
 }
 
 // "open REL" (control FIFO) or MACBOX_OPEN_DOC: queue a document for the
-// startup application
+// startup application or the private launch's explicit target
 void OpenDocQueue(const char *rel, const char *from)
 {
-	if (!appmac_name()) {
+	if (!recipient) {
+		recipient = appmac_name();
+		if (!recipient && desk_window_mode)
+			recipient = DeskDocumentTarget(macbox_odoc_ae.app);
+	}
+	if (!recipient) {
 		printf("macbox: open %s (%s): refused: not an app Mac\n", rel, from);
 		return;
 	}
@@ -426,7 +436,7 @@ void OpenDocQueue(const char *rel, const char *from)
 		return;
 	}
 	docs.push_back(mac);
-	printf("macbox: open (%s): %s, when %s is in front\n", from, rel, appmac_name());
+	printf("macbox: open (%s): %s, when %s is in front\n", from, rel, recipient);
 }
 
 // Every SynchIdleTime EMUL_OP at depth 0 (main_macbox.cpp): install the
@@ -438,7 +448,7 @@ void OpenDocIdlePoint(M68kRegisters *r)
 		odoc_runs_seen = macbox_odoc_ae.runs;
 		odoc_busy = false;
 		printf("macbox: open: 'odoc' for %s sent to %s (result %d)\n", odoc_shown.c_str(),
-		       appmac_name() ? appmac_name() : "?", macbox_odoc_ae.err);
+		       recipient ? recipient : "?", macbox_odoc_ae.err);
 	}
 	if (!HasMacStarted() || (uint32)r >= RAMSize)
 		return;
@@ -452,7 +462,7 @@ void OpenDocIdlePoint(M68kRegisters *r)
 		if (e && *e)
 			OpenDocQueue(e, "MACBOX_OPEN_DOC");
 	}
-	if (docs.empty() || odoc_busy || !appmac_in_front() || !ReadMacInt32(0xa1c))
+	if (docs.empty() || odoc_busy || !DeskDocumentTargetFront() || !ReadMacInt32(0xa1c))
 		return;
 	uint32 pc_addr = (uint32)r + 66;	// EmulOpTrampoline: d0-d7, a0-a7, sr, pc
 	if (ReadMacInt32(pc_addr) == (uint32)macbox_close_stub)

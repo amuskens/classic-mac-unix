@@ -16,7 +16,7 @@
 
 #define DIRNAME "/var/lib/macbox-settings"
 typedef struct {
-	int ram, depth, shared;
+	int ram, depth, shared, priority;
 } Options;
 static int valid_key(const char *s)
 {
@@ -44,7 +44,7 @@ static int directory(void)
 }
 static Options load(const char *name, int legacy)
 {
-	Options o = {.ram = legacy >= 4 && valid_ram(legacy) ? legacy : 0}, tmp;
+	Options o = {.ram = legacy >= 4 && valid_ram(legacy) ? legacy : 0}, tmp = {0};
 	int dir = directory();
 	if (dir < 0)
 		return o;
@@ -57,10 +57,13 @@ static Options load(const char *name, int legacy)
 		close(fd);
 		return o;
 	}
-	if (fscanf(f, "%d %d %d", &tmp.ram, &tmp.depth, &tmp.shared) == 3 &&
+	/* The original three numbers imply automatic or inherited priority. */
+	if (fscanf(f, "%d %d %d %d", &tmp.ram, &tmp.depth, &tmp.shared, &tmp.priority) >= 3 &&
 	    (!tmp.ram || valid_ram(tmp.ram)) && (!tmp.depth || valid_depth(tmp.depth)) &&
-	    (tmp.shared == 0 || tmp.shared == 1))
+	    (tmp.shared == 0 || tmp.shared == 1)) {
+		if (tmp.priority < BOX_AUTO || tmp.priority > BOX_FOREGROUND) tmp.priority = BOX_AUTO;
 		o = tmp;
+	}
 	fclose(f);
 	return o;
 }
@@ -70,7 +73,8 @@ static int save(const char *name, Options o)
 	if (dir < 0)
 		return -1;
 	int fd = openat(dir, "new", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-	int ok = fd >= 0 && dprintf(fd, "%d %d %d\n", o.ram, o.depth, o.shared) > 0 && !fsync(fd);
+	int ok = fd >= 0 && dprintf(fd, o.priority ? "%d %d %d %d\n" : "%d %d %d\n",
+	                            o.ram, o.depth, o.shared, o.priority) > 0 && !fsync(fd);
 	if (fd >= 0 && close(fd))
 		ok = 0;
 	if (ok)
@@ -89,6 +93,37 @@ static int host_mb(void)
 	}
 	return mb;
 }
+static int automatic_priority(void)
+{
+	int mb = host_mb();
+	return mb > 0 && mb <= 64 ? BOX_FOREGROUND : BOX_BALANCED;
+}
+
+/* A null instance resolves the system default. For a private MacBox,
+ * return only an explicit override for this user's exact launch key. */
+int box_priority(unsigned uid, const char *instance)
+{
+	if (!instance) {
+		int value = load("defaults", 0).priority;
+		return value ? value : automatic_priority();
+	}
+	char prefix[24], key[20], name[48];
+	int n = snprintf(prefix, sizeof prefix, "app%u-", uid);
+	if (!strncmp(instance, prefix, n)) {
+		const char *app = instance + n, *end = strrchr(app, '-');
+		if (!end || end - app > 15 || end[1] < '1' || end[1] > '9' || end[2])
+			return BOX_AUTO;
+		snprintf(key, sizeof key, "p-%.*s", (int)(end - app), app);
+	} else {
+		n = snprintf(prefix, sizeof prefix, "box%u-", uid);
+		if (strncmp(instance, prefix, n) || strlen(instance+n) != 16) return BOX_AUTO;
+		snprintf(key, sizeof key, "i-%.16s", instance+n);
+	}
+	if (!valid_key(key)) return BOX_AUTO;
+	snprintf(name, sizeof name, "%u-%s", uid, key);
+	return load(name, 0).priority;
+}
+
 static int automatic(int mb, int profile)
 {
 	if (mb <= 24)
@@ -144,10 +179,15 @@ static int current_depth(void)
 	}
 	return valid_depth(n) ? n : 8;
 }
-int box_depth(int fallback)
+/* MacBox exposes indexed, RGB555 and xRGB screens. Packed desktop modes
+ * use the indexed guest and DAFB's 24-bit mode uses a 32-bit pixel. */
+int box_screen_depth(void)
 {
-	int d = load("defaults", 0).depth;
-	return d ? d : fallback;
+	return gfx_screen_bits >= 24 ? 32 : gfx_screen_bits == 16 ? 16 : 8;
+}
+int box_depth(void)
+{
+	return load("defaults", 0).depth;
 }
 int box_set_depth(int depth)
 {
@@ -248,7 +288,6 @@ int box_request(int argc, char **argv)
 
 enum { W = 394, H = 262 };
 static Win *panel;
-static int auto_depth;
 static Options edit;
 static Partition partition;
 static int personal, editable, can_share, typing, base, minimum;
@@ -256,7 +295,7 @@ static char file[48], label[DESK_TITLE_LEN], digits[4];
 static char previous[sizeof digits];
 static int selected, undo, previous_typing;
 static const char *error;
-enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, RESET, CANCEL, SAVE };
+enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, PRIORITY, RESET, CANCEL, SAVE };
 static UiState ui;
 static Options defaults;
 static void panel_defaults(void)
@@ -264,7 +303,8 @@ static void panel_defaults(void)
 	/* A redraw, including every motion in the depth menu, should never
 	 * reopen the settings files. The panel refreshes on activation. */
 	defaults = personal ? load("defaults", 0) : (Options){0};
-	if (!defaults.depth) defaults.depth = personal ? current_depth() : auto_depth;
+	if (!defaults.depth) defaults.depth = box_screen_depth();
+	if (!defaults.priority) defaults.priority = automatic_priority();
 }
 static const Rect memory_field = {240, 63, 289, 85};
 static int memory_active(void)
@@ -342,8 +382,12 @@ static int memory_edit(const struct desk_event *e)
 static int controls(UiControl *c)
 {
 	static const char *const labels[][4] = {
-		{"Automatic", "256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"},
+		{"Match desktop", "256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"},
 		{"Inherit", "256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"}
+	};
+	static const char *const priorities[][3] = {
+		{"Automatic", "Balanced", "Favor foreground"},
+		{"Inherit", "Balanced", "Favor foreground"}
 	};
 	int n = 0, dim = editable ? 0 : UI_DISABLED;
 	if (personal) {
@@ -360,6 +404,8 @@ static int controls(UiControl *c)
 	c[n++] = (UiControl){DEPTH, UI_POPUP, rect_make(102,94,224,24),
 	                     .value=edit.depth == 32 ? 3 : edit.depth == 16 ? 2 : !!edit.depth,
 	                     .flags=off, .items=labels[personal], .count=4};
+	c[n++] = (UiControl){PRIORITY, UI_POPUP, rect_make(102,124,224,24),
+	                     .value=edit.priority, .flags=off, .items=priorities[personal], .count=3};
 	c[n++] = (UiControl){RESET, UI_BUTTON, rect_make(16,223,114,24),
 	                     personal ? "Use Defaults" : "Reset", .flags=dim};
 	c[n++] = (UiControl){CANCEL, UI_BUTTON, rect_make(198,223,78,24), "Cancel"};
@@ -373,7 +419,7 @@ static void draw(void)
 	gfx_fill(&s, rect_make(0, 0, W, H), C_WHITE);
 	char line[100];
 	gfx_set_clip(&s, rect_make(16, 0, W - 32, 26));
-	gfx_text(&s, 16, 19, personal ? label : "Defaults for new application MacBoxes", C_BLACK, 1);
+	gfx_text(&s, 16, 19, personal ? label : "MacBox defaults", C_BLACK, 1);
 	gfx_set_clip(&s, rect_make(0, 0, W, H));
 	if (!personal) {
 		snprintf(line, sizeof line, "Linux sees %d MB of physical memory.", host_mb());
@@ -382,7 +428,7 @@ static void draw(void)
 	gfx_hline(&s, 16, W - 16, 56, C_GRAY3);
 	int ink = edit.shared || !editable ? C_GRAY4 : C_BLACK;
 	gfx_text(&s, 16, 78, "Memory", ink, 1);
-	UiControl c[9];
+	UiControl c[SAVE];
 	int n = controls(c);
 	Rect r = memory_field;
 	int active = memory_active();
@@ -401,11 +447,12 @@ static void draw(void)
 	else if (active) gfx_vline(&s, end, 67, 81, C_BLACK);
 	gfx_text(&s, 296, 78, "MB", ink, 0);
 	gfx_text(&s, 16, 110, "Color depth", ink, 1);
-	gfx_hline(&s, 16, W - 16, 128, C_GRAY3);
+	gfx_text(&s, 16, 140, "CPU priority", ink, 1);
+	gfx_hline(&s, 16, W - 16, 154, C_GRAY3);
 	Options eff = resolve(edit, defaults, base, minimum, partition);
 	if (edit.shared) {
-		gfx_text(&s, 16, 150, "Shares the main Mac's RAM, screen and files.", C_BLACK, 1);
-		gfx_text(&s, 16, 170, "Apps in this Mac can affect each other.", C_BLACK, 0);
+		gfx_text(&s, 16, 172, "Shares the main Mac's RAM, screen and files.", C_BLACK, 1);
+		gfx_text(&s, 16, 189, "Apps in this Mac can affect each other.", C_BLACK, 0);
 	} else {
 		if (!eff.ram)
 			snprintf(line, sizeof line, "Minimum exceeds automatic memory budget.");
@@ -414,22 +461,24 @@ static void draw(void)
 				 eff.depth);
 		else
 			snprintf(line, sizeof line, "Next launch   %d MB, %d-bit color", eff.ram, eff.depth);
-		gfx_text(&s, 16, 150, line, C_BLACK, 1);
+		gfx_text(&s, 16, 172, line, C_BLACK, 1);
 		snprintf(line, sizeof line, "App partition: %d MB preferred, %d MB minimum",
 			 partition.preferred, partition.minimum);
-		gfx_text(&s, 16, 170,
+		gfx_text(&s, 16, 189,
 			 partition.minimum ? line :
 			 personal && !can_share ? "Installed shortcuts need their private disk."
 			 : minimum == 2		? "Experimental minimum of 2 MB for this system."
 						: "Enter 4 to 128 MB. Quit the app before relaunching.",
 			 C_BLACK, 0);
 	}
+	int priority = edit.priority ? edit.priority : defaults.priority;
 	const char *note = error		     ? error
 			   : !editable		     ? "Administrator access required."
 			   : edit.shared	     ? "Opens inside the Mac OS window."
 			   : eff.ram > host_mb() / 2 ? "Warning: this uses over half of Linux memory."
-						     : "Running Macs keep their current settings.";
-	gfx_text(&s, 16, 201, note, error ? C_RED : C_GRAY5, 0);
+			   : priority == BOX_FOREGROUND ? "Save to favor the front MacBox immediately."
+						     : "Save to apply balanced priority immediately.";
+	gfx_text(&s, 16, 210, note, error ? C_RED : C_GRAY5, 0);
 	ui_draw(&s, &ui, c, n);
 	wm_damage(panel, rect_make(0, 0, W, H));
 }
@@ -456,7 +505,6 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	editable = personal || admin;
 	typing = undo = selected = 0;
 	error = NULL;
-	auto_depth = wm_rgb && host_mb() > 24 ? 32 : 8;
 	panel_defaults();
 	if (req) {
 		snprintf(file, sizeof file, "%u-%s", uid, req->key);
@@ -494,7 +542,7 @@ void box_event(Win *w, struct desk_event *e)
 		panel = NULL;
 		return;
 	}
-	UiControl c[9];
+	UiControl c[SAVE];
 	int n = controls(c);
 	UiState before = ui;
 	int hit = ui_event(&ui, c, n, rect_make(0,0,W,H), e);
@@ -528,6 +576,7 @@ void box_event(Win *w, struct desk_event *e)
 		if (!edit.ram) { typing = 1; digits[0] = 0; }
 		break;
 	case DEPTH: edit.depth = ui.value ? 8 << (ui.value-1) : 0; break;
+	case PRIORITY: edit.priority = ui.value; break;
 	case RESET:
 		edit = (Options){0};
 		typing = 0;
@@ -540,7 +589,8 @@ void box_event(Win *w, struct desk_event *e)
 			error = "Cannot save settings. Check the system disk.";
 		else {
 			if (!personal)
-				box_publish_depth(edit.depth ? edit.depth : auto_depth);
+				box_publish_depth(edit.depth);
+			box_priority_changed();
 			dismiss();
 			return;
 		}

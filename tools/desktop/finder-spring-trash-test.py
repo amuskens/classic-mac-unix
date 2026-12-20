@@ -17,6 +17,8 @@ def hover(x, y, name):
     opened = d.desk_log().count('window ')
     d.ptr_to(88, 118)
     d.press()
+    if name == "dock":
+        d.ptr_to(x, d.sh_ - 1)
     d.ptr_to(x, y)
     time.sleep(1)
     d.screen(name)
@@ -42,7 +44,7 @@ try:
     time.sleep(.8)
     check("test ! -e Documents/sample && grep -q original .Trash/sample")
     # Restore the file through Finder, then try the Dock on the same drag source.
-    d.click(384, 304)
+    d.key("right")  # Select the only item regardless of the sprung window's position.
     d.key("meta_l-y", .8)
     check("test -f Documents/sample && test ! -e .Trash/sample")
     d.key("meta_l-w", .6)

@@ -183,18 +183,39 @@ those pages. Large updates and full-screen Macs can copy those spans
 straight to 8-bit video memory when the palettes match. Small updates
 usually compare against the current screen before copying.
 
-A rotating sample checks for missed changes. Two discrepancies on
-supposedly clean polls disable tracking for that window. The same row
-scanner handles unsupported kernels, ambiguous mappings and the
+A rotating sample checks for missed changes. If a clean poll turns up
+new pixels, the server collects the page bits again and copies any pages
+touched during the scan. Two unexplained discrepancies disable tracking
+for that window. For a foreground Mac at least 320 pixels high, each
+sample covers one quarter of the screen. The server checks tracked
+changes across the entire visible area on every poll. The row scanner
+also handles unsupported kernels, ambiguous mappings and the
 **Displays** panel's manual fallback. It samples one row per band of
 eight, rotating each poll. A differing row triggers a check of that band
 and its neighbours. Very thin changes can take up to eight row polls.
 
-**Refresh rate.** Input brings the next foreground check forward to
-within 17 ms when the server is available. The target interval starts
-at 25 ms during interaction and grows to 300 ms for a quiet tracked
-window (200 ms with the row scanner). A moving estimate of display cost
-slows expensive redraws and reserves at least one tick for other work.
+During mouse motion the optional rotating sample can wait up to 250 ms
+past its deadline. The server continues collecting reported changes.
+On a long tracked update, the server checks for a waiting physical mouse
+after copying groups of four pages. It saves the remaining page bits,
+restores the cursor and lets the event loop dispatch input. The next
+pass recomputes clipping before copying the rest, since a click can move
+or close a window.
+
+**Refresh rate.** Pointer motion requests a foreground check in 10 ms,
+clicks and keys in 17 ms. A scan already in progress can delay these
+requests. The target interval starts at 25 ms during interaction and
+grows to 300 ms for a quiet tracked window (200 ms with the row scanner).
+An isolated change up to 32 × 32 pixels, such as a blinking caret, can
+keep the quiet interval. Consecutive changes restore the active rate.
+When input interrupts a scan, the server counts all of its parts once.
+It resumes the remaining work immediately after handling input. On
+completion, it leaves at least 17 ms for the Mac to draw the next cursor.
+With **Favor foreground**, that interval grows to half the cost of a
+slow scan, up to 50 ms. Queued movement and keystrokes respect the
+same minimum. Neither delays input delivery to the application.
+Once scans have consumed 8 ms in a pass, the server checks for input
+before starting another window. It resumes at the first deferred window.
 Background windows have separate limits. See the [Phase 2 tests](phase2.md)
 for measurements and the manual switch.
 
@@ -217,11 +238,39 @@ window is in front, load its palette into the hardware CLUT and let the rest
 of the desktop be shown in the Mac's colours (the "palette flash" of
 PseudoColor visuals).
 
-**Input.** Key codes go to macbox as evdev codes and are mapped to ADB with
-the same table as in full-screen mode (`keymap_adb.h`). The pointer is
-absolute: macbox switches Basilisk to absolute mouse mode and the Mac's own
-cursor sits exactly under the desktop's pointer. Over the Mac's content the
-desktop hides its cursor, since the Mac draws one.
+**Keyboard.** The Apple Extended Keyboard keypad always types digits in
+native applications. Shift leaves its digits and operators unchanged.
+Finder accepts keypad Enter wherever it accepts Return. Clear sends
+Control-L in Terminal. It leaves the keypad in numeric mode.
+
+MacBox converts evdev codes back to ADB with the same table in windowed
+and full-screen modes (`keymap_adb.h`). Linux reports two Apple Enter
+codes as `KEY_KPENTER`. The reverse map uses Extended Keyboard Enter
+(`0x4c`) and preserves Return (`0x24`) and Clear (`0x47`) as distinct
+keys. Rebuild the app snapshots with the matching MacBox executable
+after a keymap change.
+
+**Pointer.** The pointer is absolute. Over the Mac's content the desktop hides its cursor, since the
+Mac draws one. An integrated Mac gets a pointer update when it activates
+or a palette moves under a stationary mouse. This replaces the cursor
+position stored in a snapshot. On exit the server parks the guest cursor
+under the native end of the menu bar if it covers at least 16 pixels.
+Further movement over Finder leaves the guest asleep until the pointer
+returns. Drags still reach the window that received the press. On direct
+video a palette refresh leaves the native arrow in place unless a
+visible part of the window intersects it.
+
+The server reads local input before client redraws and remote screen
+updates. Between stages of the event loop it rechecks the input devices
+when at least 4 ms have elapsed since the previous check. This interval
+is a scheduling target. A slow operation can still delay a report.
+It combines queued hover positions within a single device read,
+clamping each at the screen edges. Keys, clicks, scrolling and tracked
+gestures keep their order. As root, run `deskstat -u` to see the cumulative
+mouse report count, counts delayed at least 17 and 50 ms, and the maximum
+delay. A verbose server also records these figures when a polled window
+closes. They measure time from a monotonic evdev timestamp to the server
+read. They exclude remote motion, guest processing and display latency.
 
 ### App windows and the global menu bar
 
@@ -272,6 +321,46 @@ Mac is running, and name the Macs in their note.
 
 ### Several Macs
 
+The desktop uses ordinary Linux time sharing. Lower nice values receive
+more CPU time when several tasks are ready to run. The server requests
+nice −3 only if the kernel can reset that priority on fork. Physical
+motion temporarily raises the server to −8 and the event loop restores
+−3 after 100 ms without motion. On kernels that support it, the desktop
+requests a 200 µs fair scheduling slice to favor short wakeups. This
+doesn't set the timer frequency or reserve CPU time. Finder and other
+native programs retain normal priority. For a root-launched
+`/usr/bin/macbox` with the usual initial nice value (0 or +5), the server
+adjusts only the main emulation thread after first activation.
+**Balanced** uses +2 in front and +10 in the background. **Favor foreground**
+uses −2 and +15. The [MacBox panel](control-panels.md#cpu-priority) selects
+the default, with overrides for individual apps. Automatic favors the
+foreground on machines with up to 64 MB of detected memory. Settings are
+read on first activation and after Save. When the kernel supplies a
+matching MacBox cgroup the server can apply the per-app setting.
+It checks the executable and the socket peer, and leaves snapshot
+preparation alone. Interactive desktop profiles launch at normal priority
+so the input and timer threads can keep up with the pointer. Switching
+focus changes the main emulation thread's priority. Existing helpers
+keep their own priorities. A thread created later can inherit a boost
+already applied to its creator.
+
+Restored standalone app Macs with idle waiting enabled can wake from
+their short foreground wait on input. Active sound, networking, serial
+ports, the Linux terminal and NuBus passthrough exclude this optimization.
+The longer background sleep still requires a matching app profile. See
+the [test procedure](phase2.md#pointer-and-cpu-scheduling) for a comparison.
+
+Run `deskstat -s 18` to sample CPU use for about 18 seconds. The first
+line reports the actual interval in CPU ticks, including time spent
+idle, waiting for I/O and handling interrupts. A row with a dash in
+the TID column includes all threads in that process. The MacBox rows
+below it show the main thread and helpers separately. Do not add them
+to the process total. The NICE column reports a change between sample
+endpoints with an arrow. MAJFLT counts major page faults during the sample.
+When testing focus changes, collect a separate sample in each state.
+Nice values affect competition between runnable tasks. A low-priority
+MacBox can still use spare CPU while another app waits for input.
+
 `macbox-run NAME` gives the Mac a desktop window when the desktop runs for
 the instance's user: the socket `/run/desk/socket` belongs to that user, in
 root's `/run/desk`. It exports `MACBOX_DESKTOP`, `MACBOX_DESKTOP_TITLE=NAME`
@@ -294,6 +383,18 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   through this list and Command-Shift-Tab goes back. The desktop consumes
   the Tab and hands the clipboard to the Mac brought forward. A host OS
   may reserve these keys. The menu works in that case too.
+* **Force Quit.** Press **Option–Command–Escape** (Alt+Cmd+Esc) to open
+  Force Quit Applications, even from a full-screen MacBox. The desktop
+  selects the front application when possible. Choose a row with the
+  arrow keys or mouse. Press Return to review the choice and Return
+  again to confirm. Escape goes back one step. Identical titles show
+  their process IDs in parentheses.
+  Force Quit closes every window of the chosen native process or stops
+  the entire selected private MacBox. Unsaved changes are lost. Use
+  normal Quit whenever possible. Finder, the main Mac and snapshot
+  preparation jobs are protected. The separate
+  [Control–Option–Command–Escape restart shortcut](crash-handling.md)
+  still applies to the main Mac.
 * **Native menus.** Native windows follow the [File and Edit baseline](#native-file-and-edit-menus).
   Finder keeps its own menus and a MacBox handles its own Command keys.
   The Apple menu includes native commands and a Control Panels submenu.
@@ -415,6 +516,8 @@ Native clients receive the physical depth separately in `DESK_WELCOME`.
 | 2 bits | 4 grays |
 | 4 bits | 16 classic Mac colors or 16 grays |
 | 8 bits | 256 colors or 256 grays |
+| 16 bits | Thousands of colors on macfb RGB555 hardware |
+| 24 or 32 bits | Millions of colors in a 32-bit xRGB framebuffer |
 
 For 4- and 8-bit displays the server uses grayscale when fbdev reports it.
 Set `DESK_GRAYSCALE=1` in the server environment to request a gray ramp
@@ -702,7 +805,7 @@ does not by itself establish that a MacBox is using it.
 | Spring-loaded folders | Drag over a background Finder window to raise it. Hold over a folder or either Trash icon for about a second. The target highlights, flashes twice and opens. Keep dragging to browse deeper. Release to drop or press Escape to cancel. Temporary windows close when the drag ends, except for the destination. |
 | Move or copy | Drag between folders on the same filesystem to move, drag across filesystems or Option-drag to copy, Command-D to duplicate. Use Command-X to cut or Command-C to copy one or more items, then Command-V to paste. Cut leaves each original in place until pasted. |
 | Arrange icons | Drag to a free spot in icon view. Special > Clean Up resets positions. |
-| Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop to create an alias. The original stays in place. Command-L makes an alias in the current folder. |
+| Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop or into Applications to create an alias. The original stays in place. Command-L makes an alias in the current folder. |
 | Use an alias | Double-click the arrow-badged icon to launch its target. Moving the original can break the symbolic link. Sending the alias to Trash leaves the original intact. |
 | Discard or restore | Drag to Trash or Command-Backspace. Select an item in Trash and use File > Put Away (Command-Y), or drag it to another folder. |
 | Erase discarded files | Special > Empty Trash, then confirm. Escape cancels. |
@@ -732,10 +835,34 @@ Empty Trash elsewhere clears local items only. Read-only disks support copying.
 Existing destinations are
 never replaced. Folder size in Get Info is the directory entry size.
 
-Double-click a shared `.txt` or `.text` file to request SimpleText through
-the desktop's document router. This needs a configured app disk. Other
-small regular files open in the read-only text viewer, which displays the
-first 16 KiB. No Finder operation executes an arbitrary Linux file.
+#### Choosing the application for a document
+
+Select a document and press **Command-I**. Choose **Open with** and
+**Save** to change the default for all files of the indicated type.
+Choose **Automatic** to clear that choice. Escape or Cancel leaves the
+previous choice in effect. The menu includes the native read-only Text
+Viewer, installed Mac applications and application aliases in Applications.
+Some classic programs do not accept Open Documents Apple events.
+
+Finder stores choices in the user's `~/.finder-open` directory. A classic
+four-byte file type takes precedence over a filename extension. With no
+specific type, extensions match regardless of case. For example, `.mov`
+and `.qt` share the choice for `MooV`, including extensionless HFS movies.
+Files without either a type or an extension have no group to change.
+Archives, disk images and applications retain their own launch actions.
+
+* Automatic prefers MoviePlayer or QuickTime Player for movies. Install
+  the player or drag its application to Applications to register an alias.
+  The QuickTime system extension alone does not install a player. Finder
+  reports a missing player and lets you select another one in Get Info.
+* Shared text documents (`TEXT`, `.txt`, `.text`) normally use SimpleText.
+  Other small files open in Text Viewer, which shows the first 16 KiB.
+  Finder never executes a Linux file as a document handler.
+* Mac applications see files in **Mac** directly. A document from outside
+  this share is copied with its forks into **Mac > Imports**. An unchanged
+  source reopens its imported copy. Edits there stay local. Keep documents
+  you edit regularly in **Mac**. Use a private MacBox for a local application
+  that needs to receive documents by name.
 
 For a demo, run `tools/appmacs/run-across-test.sh --interactive` with the
 System 7 disk and ROM installed. The demo uses temporary overlays and a
@@ -777,6 +904,20 @@ Icons come from ICN#/ics# masks, 8-bit and 4-bit color data, custom
 folder icons, and BNDL/FREF associations. The reader skips compressed
 resources and uses a smaller, monochrome or generic icon when necessary.
 It copies the complete fork regardless of the formats it can display.
+
+Finder and the Dock use the System 7 generic application icon (the hand
+and pencil, resource −3996) for MacBox profiles, installed launchers and
+Mac applications without their own artwork. Finder aliases keep their
+arrow. Choosing an application to open a document leaves the document
+icon unchanged.
+
+The disk builder extracts this icon from the supplied System suitcase
+into `/usr/share/desktop/application.rsrc`. The 16- and 32-pixel masks
+and color variants are available without mounting a Mac volume at boot.
+When the artwork is unavailable Finder draws its own hand and pencil.
+Run `python3 tools/desktop/finder-app-icons-test.py out/app-icon/quadra`
+to check Finder, the Dock, an alias and a document on the prepared color
+image with the three built-in profiles.
 
 ## Native windows and Terminal
 
@@ -1010,9 +1151,17 @@ the console Mac's private network, open MacTCP inside the Mac OS console.
 
 ### Displays
 
-In Linux Finder choose the top-left menu, Control Panels, Displays. The system
-setting applies to the next windowed Mac or app you start. Existing boxes
-keep their original depth. The launcher separates 8-bit indexed, 16-bit
+In Linux Finder choose **Control Panels > Displays > Match desktop** to
+restore the default. New MacBoxes use 8-bit indexed color on a 256-color
+desktop, 16-bit RGB555 on a Thousands desktop and 32-bit xRGB on a Millions
+desktop. MacBoxes use 8-bit guest pixels on 1-, 2- and 4-bit displays.
+The compositor converts them to the screen's palette. RAM size does
+not change the depth. Existing boxes keep their original depth.
+
+An explicit system choice applies to new Macs and apps. A private
+application's **MacBox Settings** selection takes priority. Choose
+**Inherit** there to use the system setting again.
+The launcher separates 8-bit indexed, 16-bit
 RGB555 and 32-bit xRGB snapshots by depth, memory and component set.
 See [MacBox settings](control-panels.md) for per-app overrides.
 The server sends the depth in DESK_WELCOME. The Mac requests the corresponding
@@ -1022,14 +1171,19 @@ The interactive Finder demo boots QEMU at 800×600×24 (DAFB stores one
 32-bit word per pixel) and defaults to Millions. QEMU's 1152×870 mode
 supports up to 256 colors and defaults to indexed video. Choosing a higher
 depth there gives QuickDraw a direct-color screen. Linux maps the result
-to the hardware palette. The display setting resets at desktop startup.
+to the hardware palette. Saved choices persist on a writable Linux disk.
 
-The demo sets the System 7 Display Preferences color flag and screen
-rectangle on the temporary console and application images. Unmatched
-preferences can cause System 7 to choose 256 grays on an indexed screen.
-For a custom disk, see `scripts/mac-display-colors.py`.
+System 7 can select Grays when the window size differs from the display
+saved in its System Folder. On a color desktop MacBox checks the main
+QuickDraw device when Finder or the target app reaches idle. If needed,
+the guest Palette Manager selects Colors at the existing depth before
+snapshot preparation finishes. Later changes in Monitors are left alone
+for that session. For non-windowed images see `scripts/mac-display-colors.py`.
 
-After building, run `python3 tools/desktop/finder-color-test.py` for direct
+Run `python3 tools/desktop/macbox-depth-test.py` after building to exercise
+selection, snapshot restoration and the visible Mac menu colors. Pass
+`--hda out/desktop-color/quadra/HD30_512.hda` to also check a 24 MB guest.
+Run `python3 tools/desktop/finder-color-test.py` for direct
 color, the Displays panel and separate snapshot caches. Run
 `python3 tools/desktop/finder-hfs-test.py` for the indexed HFS workflow.
 Both tests require the local System 7 image with Photoshop 3.
@@ -1043,13 +1197,22 @@ addresses, login options, EtherTalk setup and limitations.
 
 ## Dock, Spaces and Window Overview
 
-The Dock stays visible across applications and Spaces. Click the folder with a
-magnifying glass to raise a Linux Finder folder in this Space, restore a
-minimized folder, or open Everything when none are open. Window Overview and
-Terminal follow Finder.
+By default the Dock is visible on an empty Space. Opening or restoring a
+window, including a Finder folder, hides it so windows can use the bottom
+of the screen. Closing or minimizing the last window brings it back. A
+MacBox with no visible windows leaves the Dock visible on an empty desktop.
 
-Drag an application or its Finder alias onto the Dock to pin it. With
-auto-hide enabled, drag to the bottom edge first. Dropping on Trash
+Move the pointer or drag an item to the bottom edge to reveal the Dock.
+Move up away from the Dock to hide it again. To keep it on screen, choose
+Keep Dock Visible from a Dock icon's menu. Choose Hide Dock with Windows
+to restore automatic hiding. Command-Option-D or F12 switches between
+these two modes for the current session.
+
+Click Finder to raise a folder in this Space, restore a minimized folder,
+or open Everything when none are open. Window Overview and Terminal follow
+Finder.
+
+Drag an application or its Finder alias onto the Dock to pin it. Dropping on Trash
 still moves the item to Trash. Finder stores the original application
 path in `~/.dock-pins` for this account. The application stays in place,
 and deleting a desktop alias leaves the pin intact. If the original
@@ -1061,8 +1224,9 @@ The Dock uses the 32×32 application resource and transparency mask.
 If the application supplies only small artwork, Finder falls back to it.
 Hover enlargement uses a cached, smoothed image on color displays with
 at least 8 bits per pixel. Icons shrink as the Dock fills. Hover for names and a larger icon when
-space permits. A black triangle marks a running app. During snapshot
-creation and restore the newest launching app bounces until it is ready.
+space permits. A black triangle marks a running app. When the Dock is
+visible during snapshot creation or restore, the newest launching app
+bounces until it is ready.
 
 Hold a Dock icon for 450 ms or right-click it for a menu. Drag to a
 command and release, or release over the icon and click a command.
@@ -1079,9 +1243,6 @@ button beside a native window's zoom box. A MacBox and its palettes
 minimize together. Click a thumbnail to the right of the divider to
 restore it on its original Space. Click Trash at the far right to open it,
 or drag selected Finder items onto it to move them to Trash.
-
-Command-Option-D or F12 toggles auto-hide. Move to the bottom edge to
-reveal the Dock. Launch feedback also reveals it temporarily.
 
 Press F9 or click Window Overview in the Dock. The menu bar and Dock hide
 while windows spread into application groups. The top strip shows all
@@ -1112,11 +1273,22 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   ZIP restores AppleDouble forks from __MACOSX entries. Supported StuffIt methods are stored,
   RLE and 13. For newer StuffIt and SITX, use the demo's host import with
   `unar` installed. Support depends on the archive and host decoder.
-* For drag installs, copy the folder to Mac or Mac > Applications. Keep the
-  hidden .rsrc and .finf directories with the data files. Placing an APPL
-  file directly in Applications adds a Dock launcher. A folder opens in
-  Finder. File > MacBox Settings controls RAM, depth and whether a shared
-  app opens in the main Finder Mac. Installed shortcuts use their private disk.
+* For a permanent local copy, copy the entire application folder to **Mac**,
+  then drag the application inside it to **Applications**. This creates an
+  alias. Pasting an application there also creates an alias. Opening an app
+  on a mounted HFS volume or HFS CD adds an alias back to the original.
+  Keep that disk mounted to use the alias. Finder preserves an existing
+  item of the same name. An executable copied by an older build needs to be
+  reopened from its original folder to recover access to its data.
+* MacBox stages a dedicated application folder outside **Mac** in a private
+  `Mac/Launch.*` folder for the session, including nested data, resource forks
+  and Finder information. It leaves the source untouched. Automatic staging
+  stops at 64 MiB, 2,048 entries or 16 levels and refuses symbolic links and
+  mount crossings. A loose app at a volume root or in a general folder such
+  as Downloads or Desktop brings only its own forks. Use a permanent local
+  copy for larger folders and for programs that write beside themselves.
+* File > MacBox Settings controls RAM, depth, CPU priority and whether a shared app opens
+  in the main Finder Mac. Installed shortcuts use their private disk.
 * Installers named Install, Setup (including longer names containing those
   words) and .sea files open as integrated windows on a private System 7
   disk. The hidden main Mac starts alongside Finder on systems with at

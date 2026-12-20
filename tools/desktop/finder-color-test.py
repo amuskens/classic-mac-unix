@@ -30,11 +30,8 @@ def photoshop(number, depth):
     check("Snapshot restored", d.wait_log(log, 'restore: first idle point .*"Photoshop"', 90))
     check("Separate snapshot cache", f"Photoshop-desk-{depth}-ram10/" in d.sh(f"grep 'from the snapshot' {log}"))
     time.sleep(2)
-    d.screen(f"ready-{depth}")
-    d.key("meta_l-alt-d")
-    width, _, pixels = d.screen(f"picker-{depth}")
-    d.key("meta_l-alt-d")
-    # The 800x600 Photoshop layout places the color picker along the bottom.
+    width, _, pixels = d.screen(f"ready-{depth}")
+    # The Dock should already be clear of the color picker along the bottom.
     ramp = pixels[3*(width*587 + 216):3*(width*587 + 410)]
     check("Color spectrum visible", len(set(zip(ramp[::3], ramp[1::3], ramp[2::3]))) > 50)
 
@@ -63,6 +60,8 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
         d.click(267, 132)
         d.screen("displays")
         check("Displays selects Thousands", d.sh("cat /run/desk/depth").strip() == "16")
+        # Keep the 32-bit instance open while testing a second display depth.
+        d.sh("touch /etc/macbox/allow-duplicates")
         photoshop(2, 16)
     finally:
         d.finish()

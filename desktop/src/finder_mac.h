@@ -33,6 +33,7 @@ const MacFork *mac_application(const char *creator);
 int mac_read(const MacFork *fork, uint32_t offset, void *data, size_t len);
 int mac_export(const struct stat *st, int dir, const char *name);
 void mac_system_icons(const int *ids, struct MacIcon **icons, size_t count);
+struct MacIcon *mac_stock_icon(const char *path, int id);
 int mac_app_size(const char *path);
 void mac_info(const char *path, const struct stat *st, MacInfo *info);
 #endif

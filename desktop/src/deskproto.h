@@ -184,6 +184,7 @@ struct desk_welcome {
 	uint16_t depth;		/* session depth for new Mac screens */
 	uint16_t menubar_h;
 	uint16_t screen_bits;	/* physical desktop, independent of Mac screen depth */
+	uint16_t screen_gray;	/* monochrome hardware or requested grayscale output */
 };
 
 struct desk_new_window {
