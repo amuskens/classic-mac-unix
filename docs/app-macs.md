@@ -2,6 +2,7 @@
 
 See [Clean System 7.5.3 disks](system753.md) for the Apple installer, disk profiles and QEMU checks.
 To start an entire system, see [Boot a whole Mac in a window or Space](boot-macbox.md).
+For hardware comparisons, see [MacBench 4.0 measurements](macbench4.md).
 
 An app Mac is a macbox that boots straight into one application instead of
 the Finder, runs it on a shared, frozen System disk through its own
