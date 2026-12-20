@@ -153,6 +153,41 @@ static void check_consistent(const char *what)
 
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
 
+/* Photoshop publishes a menu before its palettes and document. All of
+ * them are pixels of a single guest screen, even where they overlap. */
+static void check_layout_changes(Win *app, const struct desk_shape *restore)
+{
+	struct desk_shape layout = { .count = 4, .rects = {
+		{10, 40, 54, 300}, {520, 40, 634, 200}, {520, 220, 634, 300}, {30, 52, 598, 472}
+	} };
+	wm_shape(app, &layout);
+	struct desk_shape menu = { .count = 5, .rects = {{34, 18, 194, 240}} };
+	memcpy(menu.rects + 1, layout.rects, layout.count * sizeof *layout.rects);
+	/* Preserve the top 20 rows owned by the menu bar. */
+	for (int y = MENUBAR_H; y < 240; y++)
+		memset(app->buf + y * app->stride + 34, C_BLUE, 160);
+	submitted = 0;
+	wm_shape(app, &menu);
+	unsigned opened = submitted;
+	CHECK(opened == 160 * (240 - MENUBAR_H), "guest menu opens without repainting the document");
+	CHECK(!memcmp(visible, scr.pix, sizeof visible), "guest menu opening presents all damage");
+	check_consistent("guest menu opening");
+	for (int y = MENUBAR_H; y < 240; y++)
+		memset(app->buf + y * app->stride + 34, C_RED, 160);
+	submitted = 0;
+	wm_shape(app, &layout);
+	printf("MacBox menu: %u pixels on open, %u on close\n", opened, submitted);
+	CHECK(submitted == 160 * (240 - MENUBAR_H), "guest menu closes without repainting the document");
+	check_consistent("guest menu closing");
+	layout.rects[1] = (struct desk_rect){ 506, 42, 620, 202 };
+	submitted = 0;
+	wm_shape(app, &layout);
+	CHECK(submitted <= 128 * 162, "moving a single palette skips other surfaces");
+	check_consistent("palette over guest document");
+	wm_shape(app, restore);
+	check_consistent("restored guest layout");
+}
+
 /* Fake the PMMU results independently of the platform. A 4 KiB page
  * crosses scanlines at 800 pixels, including the first and last bytes. */
 static int report_page;
@@ -221,6 +256,19 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	w->next_poll = 0;
 	wm_tick(++t);
 	CHECK(w->direct_rows > direct && !memcmp(scr.pix,w->buf,total), "final partial page in bounds");
+	/* A custom 8-bit palette permits write-only presentation, provided
+	 * that each source index is translated before reaching the display. */
+	direct = w->direct_rows;
+	wm_set_palette(w, C_RED, 1, desk_palette[C_GRAY5]);
+	CHECK(!w->lut_identity, "custom guest palette active");
+	w->buf[0] = w->buf[4095] = C_RED;
+	report_page = 0;
+	w->next_poll = 0;
+	wm_tick(++t);
+	CHECK(w->direct_rows == direct + 6 && scr.pix[0] == C_GRAY5 && scr.pix[4095] == C_GRAY5,
+	      "direct page copy translates guest colors");
+	wm_set_palette(w, C_RED, 1, desk_palette[C_RED]);
+	CHECK(w->lut_identity && !memcmp(scr.pix, w->buf, total), "restoring the default palette redraws pixels");
 	/* A physical report arrives during a large scan. Collection has
 	 * already cleared the dirty bits, even for the as-yet unread end. */
 	w->dirty_pages = all_pages;
@@ -289,6 +337,38 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	wm_tick(++t);
 	check_cursor = 0;
 	CHECK(cursor_samples && !cursor_gaps, "arrow remains visible outside palettes during a full Mac scan");
+	/* One pixel left of a palette, the native arrow straddles both the
+	 * desktop and the Mac. Its rim must stay on screen throughout the
+	 * poll, and moving away must expose the newly drawn guest pixels. */
+	move_to(299, 480, &t);
+	for (int y = 480; y < 496; y++)
+		memset(w->buf + y*w->stride + 300, C_BLUE, 16);
+	cursor_samples = cursor_gaps = 0;
+	check_cursor = 1;
+	w->next_poll = 0;
+	wm_tick(++t);
+	check_cursor = 0;
+	CHECK(cursor_samples && !cursor_gaps, "native arrow remains visible across the palette edge");
+	check_consistent("palette edge under native arrow");
+	move_to(320, 97, &t);
+	CHECK(scr.pix[486*scr.stride + 306] == C_BLUE, "moving arrow reveals refreshed palette");
+	check_consistent("palette edge after native arrow moves");
+	/* A document behind a palette already contains the composited
+	 * QuickDraw pixels of both. It needs one scan of each visible row. */
+	struct desk_shape overlay = { .count = 2, .rects = {
+		{38, 40, 100, 110}, {20, 32, 500, 300}
+	} };
+	struct desk_shape restore = { .count = 2, .rects = {
+		{0, 30, 180, 110}, {300, 450, 800, 600}
+	} };
+	wm_shape(w, &overlay);
+	direct = w->direct_rows;
+	w->next_poll = 0;
+	wm_tick(++t);
+	CHECK(w->direct_rows - direct == 300 - 32 + MENUBAR_H - 4,
+	      "a floating palette adds no duplicate document rows");
+	check_consistent("palette over document after page sync");
+	wm_shape(w, &restore);
 	wm_direct_fb = 0;
 	w->dirty_pages = page_map;
 	report_page = spare;
@@ -1055,6 +1135,7 @@ int main(int argc, char **argv)
 	CHECK(pix[40*W+780] != C_RED, "guest desktop is transparent");
 	check_consistent("app shown");
 	CHECK(wm_active_mac() == app, "restored app takes foreground priority");
+	check_layout_changes(app, &shape);
 	move_to(90, 62, &t);
 	nev = 0;
 	wm_motion_report(&batch, 8, 2, ++t);

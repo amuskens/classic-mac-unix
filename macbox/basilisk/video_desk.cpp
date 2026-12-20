@@ -382,7 +382,10 @@ static void publish_shape()
 	// Only the target itself can confirm that its last window closed.
 	// Debounce short transitions while the Process Manager swaps globals.
 	static uint32 empty_since;
-	if (target[0] && !preview && !hiding_finder && !m.closing && !m.count && last.count) {
+	// Startup-app clones also switch low-memory globals while a background
+	// task runs. A transient empty WindowList must not erase the document
+	// and all its palettes. Genuine shutdown (closing) still goes through.
+	if (!preview && !hiding_finder && !m.closing && !m.count && last.count) {
 		if (!target_front()) {
 			empty_since = 0;
 			return;
@@ -507,14 +510,12 @@ dispatch:
 			break;
 		case DESK_EV_MOUSE_DOWN:
 			buttons |= 1u << (ev.code < 3 ? ev.code : 0);
-			ADBMouseMoved(ev.x, ev.y);
 			CrashKey(ev.code == 1 ? BTN_RIGHT : ev.code == 2 ? BTN_MIDDLE : BTN_LEFT, 1);
-			ADBMouseDown(ev.code < 3 ? ev.code : 0);
+			ADBMouseButtonAt(ev.x, ev.y, ev.code < 3 ? ev.code : 0, true);
 			break;
 		case DESK_EV_MOUSE_UP:
 			buttons &= ~(1u << (ev.code < 3 ? ev.code : 0));
-			ADBMouseMoved(ev.x, ev.y);
-			ADBMouseUp(ev.code < 3 ? ev.code : 0);
+			ADBMouseButtonAt(ev.x, ev.y, ev.code < 3 ? ev.code : 0, false);
 			break;
 		case DESK_EV_END_SESSION:
 		case DESK_EV_CLOSE: {

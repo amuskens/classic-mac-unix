@@ -236,7 +236,7 @@ void ADBOp(uint8 op, uint8 *data)
  *  Mouse was moved (x/y are absolute or relative, depending on ADBSetRelMouseMode())
  */
 
-void ADBMouseMoved(int x, int y)
+static void set_position(int x, int y)
 {
 	B2_lock_mutex(mouse_lock);
 	if (relative_mouse) {
@@ -245,9 +245,26 @@ void ADBMouseMoved(int x, int y)
 		mouse_x = x; mouse_y = y;
 	}
 	B2_unlock_mutex(mouse_lock);
+}
+
+void ADBMouseMoved(int x, int y)
+{
+	set_position(x, y);
 	SetInterruptFlag(INTFLAG_ADB);
 	TriggerInterrupt();
 }
+
+#ifdef MACBOX
+// A desktop button event already includes the position. ADBInterrupt
+// applies absolute motion before draining the button queue, so one IRQ
+// suffices. Keep separate packets for standalone and relative devices.
+void ADBMouseButtonAt(int x, int y, int button, bool down)
+{
+	set_position(x, y);
+	if (down) ADBMouseDown(button);
+	else ADBMouseUp(button);
+}
+#endif
 
 
 /*

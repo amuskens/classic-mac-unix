@@ -20,10 +20,12 @@
 #include "sysdeps.h"
 
 #include <signal.h>
+#include <asm/cachectl.h>
 #include <linux/futex.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include "background.h"
+#include "irq_mutex.h"
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -72,6 +74,7 @@ uint8 *ScratchMem;
 // CPU and FPU type, addressing mode
 int CPUType;
 bool CPUIs68060;
+static bool line_flush_040; // detect_cpu defaults to type 4 even if /proc is unavailable
 int FPUType;
 bool TwentyFourBitAddressing;
 
@@ -117,10 +120,11 @@ static int personality_flags_for_counters(void) { return personality_flags & M68
 char *vde_sock = NULL;
 
 static pthread_t emul_thread;
+static pid_t emul_pid;
 static pthread_t tick_thread;
 static volatile bool tick_thread_cancel = false;
 static bool tick_thread_active = false;
-static pthread_mutex_t intflag_lock = PTHREAD_MUTEX_INITIALIZER;
+static IrqMutex intflag_lock;
 static uint8 last_xpram[XPRAM_SIZE];
 bool tick_inhibit = false;			// set by emul_op.cpp while the Mac is resetting
 
@@ -160,6 +164,8 @@ static void background_idle(M68kRegisters *r);
 // EMUL_OP (0x71F0), and the idle point (install it; odoc in app Macs)
 extern bool OpenDocEmulOp(uint16 opcode, M68kRegisters *r);
 extern void OpenDocIdlePoint(M68kRegisters *r);
+extern void QdProbeIdlePoint(M68kRegisters *r);
+extern void QdProbeDump(void);
 extern void OpenDocPrepare(void);
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
@@ -192,6 +198,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		snapshot_emulop_done((uint16)opcode, r);
 		if (desk_window_mode) DeskIdlePoint(r);
 		OpenDocIdlePoint(r);	// close requests have priority over documents
+		QdProbeIdlePoint(r);
 		if (nap_enabled) background_idle(r);
 	}
 }
@@ -222,36 +229,56 @@ bool ChoiceAlert(const char *text, const char *pos, const char *neg)
 	return true;
 }
 
-struct B2_mutex { pthread_mutex_t m; };
-B2_mutex *B2_create_mutex(void) { B2_mutex *m = new B2_mutex; pthread_mutex_init(&m->m, NULL); return m; }
-void B2_lock_mutex(B2_mutex *m) { pthread_mutex_lock(&m->m); }
-void B2_unlock_mutex(B2_mutex *m) { pthread_mutex_unlock(&m->m); }
-void B2_delete_mutex(B2_mutex *m) { pthread_mutex_destroy(&m->m); delete m; }
+// ADB's mouse coordinate pair, shared with the desktop input thread.
+struct B2_mutex { IrqMutex m; };
+B2_mutex *B2_create_mutex(void) { return new B2_mutex; }
+void B2_lock_mutex(B2_mutex *m) { m->m.lock(); }
+void B2_unlock_mutex(B2_mutex *m) { m->m.unlock(); }
+void B2_delete_mutex(B2_mutex *m) { delete m; }
+
+// Mac BlockMove invokes this even for tiny moves. On 040 Linux the line
+// operation rounds both ends to the 16-byte hardware lines. Avoid evicting
+// a whole page of hot code and data for those moves. Other CPUs have
+// different cache operations. Keep page scope there and at boundaries.
+static bool flush_range(unsigned long addr, unsigned long size)
+{
+	int scope = line_flush_040 && size && size <= 128 &&
+	            (addr & 4095) + size <= 4096 ? FLUSH_SCOPE_LINE : FLUSH_SCOPE_PAGE;
+	// Use a raw syscall so the success path (and failures from signal
+	// context) need no thread-local errno access. On m68k even looking up
+	// errno can require another trip into the kernel.
+	register long d0 asm("d0") = __NR_cacheflush;
+	register unsigned long d1 asm("d1") = addr;
+	register long d2 asm("d2") = scope;
+	register long d3 asm("d3") = FLUSH_CACHE_BOTH;
+	register unsigned long d4 asm("d4") = size;
+	asm volatile("trap #0" : "+d"(d0) : "d"(d1), "d"(d2), "d"(d3), "d"(d4) : "cc", "memory");
+	return d0 == 0;
+}
 
 // FLUSH_SCOPE_ALL requires CAP_SYS_ADMIN, which we drop before entering
 // the ROM. Use FLUSH_SCOPE_PAGE on the actual mapping instead. Linux
 // validates that each requested range is within a single VMA.
 void FlushCodeCache(void *start, uint32 size)
 {
-	int saved = errno;
 	unsigned long addr = (unsigned long)start;
 	bool ok;
 	if (!start && !size) {
-		ok = syscall(__NR_cacheflush, 0UL, 2, 3, (unsigned long)RAMSize) == 0 &&
-		     syscall(__NR_cacheflush, (unsigned long)ROMBaseHost, 2, 3, (unsigned long)ROMSize) == 0;
+		ok = flush_range(0, RAMSize) && flush_range((unsigned long)ROMBaseHost, ROMSize);
 	} else if (addr < RAMSize && size > RAMSize - addr && size <= RAMSize - addr + ROMSize) {
-		ok = syscall(__NR_cacheflush, addr, 2, 3, RAMSize - addr) == 0 &&
-		     syscall(__NR_cacheflush, (unsigned long)ROMBaseHost, 2, 3, size - (RAMSize - addr)) == 0;
+		ok = flush_range(addr, RAMSize - addr) &&
+		     flush_range((unsigned long)ROMBaseHost, size - (RAMSize - addr));
 	} else {
-		ok = syscall(__NR_cacheflush, addr, 2, 3, (unsigned long)size) == 0;
+		ok = flush_range(addr, size);
 	}
 	static bool warned;
 	if (!ok && !warned) {
 		warned = true;
 		static const char msg[] = "macbox: executable cache range flush failed\n";
+		int saved = errno;
 		(void)write(2, msg, sizeof msg - 1);
+		errno = saved;
 	}
-	errno = saved;
 }
 
 // Sparsebundle disk images are not supported (would need tinyxml2)
@@ -273,23 +300,29 @@ bool PrefsEditor(void) { return true; }
 // interrupt itself as soon as an emulated SR change or RTE lowers the IPL.
 void SetInterruptFlag(uint32 flag)
 {
-	pthread_mutex_lock(&intflag_lock);
+	intflag_lock.lock();
 	InterruptFlags |= flag;
 	macbox_vcpu.pending = 1 << 1;
-	pthread_mutex_unlock(&intflag_lock);
+	intflag_lock.unlock();
 }
 
 void ClearInterruptFlag(uint32 flag)
 {
-	pthread_mutex_lock(&intflag_lock);
+	intflag_lock.lock();
 	InterruptFlags &= ~flag;
 	if (!InterruptFlags)
 		macbox_vcpu.pending = 0;
-	pthread_mutex_unlock(&intflag_lock);
+	intflag_lock.unlock();
 }
 
 void TriggerInterrupt(void)
 {
+	// The Mac runs on the process leader for its entire lifetime. Target
+	// that thread directly instead of making pthread_kill block/restore
+	// the helper's signal mask and look up its PID on every input and VBL.
+	// Keep the pthread path for early startup and other configurations.
+	pid_t pid = __atomic_load_n(&emul_pid, __ATOMIC_RELAXED);
+	if (pid && !syscall(__NR_tgkill, pid, pid, SIG_IRQ)) return;
 	pthread_kill(emul_thread, SIG_IRQ);
 }
 
@@ -532,11 +565,11 @@ static void *tick_func(void *arg)
 			continue;
 
 		tick_step = 2;
+		uint32 flags = INTFLAG_60HZ;
 		if (++tick_counter > 60) {
 			tick_counter = 0;
 			WriteMacInt32(0x20c, mac_time_base + (uint32)((good - base) / 1000000000LL));	// Time
-			SetInterruptFlag(INTFLAG_1HZ);
-			TriggerInterrupt();
+			flags |= INTFLAG_1HZ;
 			if (++second_counter >= 60) {
 				second_counter = 0;
 				tick_step = 3;
@@ -547,7 +580,7 @@ static void *tick_func(void *arg)
 			}
 		}
 		tick_step = 4;
-		SetInterruptFlag(INTFLAG_60HZ);
+		SetInterruptFlag(flags);
 		if (!__atomic_load_n(&nap_waiting, __ATOMIC_RELAXED)) TriggerInterrupt();
 		tick_step = 5;
 	}
@@ -694,7 +727,9 @@ static void trace_dump(void)
 
 static void sigirq_handler(int sig, siginfo_t *si, void *uc)
 {
-	if (EmulatedSR & 0x0700)	// Virtual interrupts masked
+	// The kernel may already have delivered this IRQ on a trap or IPL
+	// drop before the pending Linux signal reached the Mac thread.
+	if ((EmulatedSR & 0x0700) || !__atomic_load_n(&InterruptFlags, __ATOMIC_RELAXED))
 		return;
 	greg_t *g = GREGS(uc);
 	// Only when running on the Mac stack (Mac code, or macbox code called
@@ -1262,6 +1297,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	write(2, "\n", 1);
 	trace_dump();
 	prof_dump();
+	QdProbeDump();
 	last_t = now; last_a = stat_atrap; last_e = stat_emulop; last_p = stat_priv; last_i = stat_irq;
 	extern void NubusPassthroughReport(void);	// nubus_pt.cpp
 	NubusPassthroughReport();
@@ -1356,7 +1392,7 @@ static int detect_cpu(void)
 			if (strncmp(line, "CPU:", 4) == 0) {
 				if (strstr(line, "68020")) type = 2;
 				else if (strstr(line, "68030")) type = 3;
-				else if (strstr(line, "68040")) type = 4;
+				else if (strstr(line, "68040")) { type = 4; line_flush_040 = true; }
 				else if (strstr(line, "68060")) { type = 4; CPUIs68060 = true; }
 			}
 		}
@@ -1524,6 +1560,9 @@ int main(int argc, char **argv)
 	// Virtual supervisor mode, interrupts disabled
 	EmulatedSR = 0x2700;
 	emul_thread = pthread_self();
+	pid_t leader = getpid();
+	if (syscall(__NR_gettid) == leader)
+		__atomic_store_n(&emul_pid, leader, __ATOMIC_RELAXED);
 
 	// Signal stack (keeps handler frames off the Mac stack)
 	stack_t ss;
