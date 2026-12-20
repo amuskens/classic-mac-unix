@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+export CLASSIC_PPC="$PWD/ppc" CLASSIC_VIEWER="$PWD/viewer"
+exec sh ./classic 92

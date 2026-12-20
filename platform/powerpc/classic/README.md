@@ -74,3 +74,69 @@ The Mac volume was initialized with Drive Setup and formatted as HFS.
 The installer and updater come from aps-502-sit.bin with both Macintosh
 forks preserved. The snapshot opens before installation. Anything you
 install in the guest is lost on closing Classic or restarting Copland.
+
+## Quicksilver lab runs without another disc
+
+The 7450 build is experimental. Keep the CD launcher and the current guest
+as a fallback. Build from the repository root with the existing private
+g4-qbuild image, copland-ppc-work volume (Linux 6.18.68, QEMU 7.2.20,
+PowerPC sysroot, build-arm) and out/powerpc-lab media. Run separately
+from conventional kernel builds since both use the same source directory.
+
+    docker run --rm -v copland-ppc-work:/work -v "$PWD":/src \
+        g4-qbuild bash /src/scripts/build-g4-experimental.sh
+
+The script writes out/powerpc-lab/experimental. To stage the user-space
+build, set G4 to an SSH destination with the test key and verified host
+key configured. Run from the repository root.
+
+    cd out/powerpc-lab/experimental
+    tar czf - ppc viewer classic fast | ssh "$G4" \
+      'set -e; umask 077; d=$(mktemp -d /dev/shm/g4test.XXXXXX); cd "$d"; tar xzf -; echo "$d/fast"'
+
+Run the printed path in the G4 terminal after saving your work and closing
+Classic. Closing Classic discards guest changes. This starts a fresh 9.2.1
+session using the existing CD disk and firmware and the new binaries.
+The ordinary classic command continues to use the CD build. All staged
+files disappear on reboot. CLASSIC_PPC and CLASSIC_VIEWER accept absolute
+paths in the updated launcher.
+
+### Performance on the physical 800 MHz G4
+
+Same 128 MiB writable 9.2.1 test snapshot, QEMU 7.2.20, single-thread TCG
+with 16 MiB translation cache. The original guest was paused. One run per
+build, with normal guest timing.
+
+| MacBench 5 | CD | 7450 build |
+|---|---:|---:|
+| Processor | 58 | 72 |
+| Floating point | 20 | 28 |
+
+A separate Linux guest running identical PPC code in both builds took
+5.20 versus 3.65 seconds for dependent floating-point operations, 0.309
+versus 0.325 seconds for integer shifts and XOR and 1.661 versus 1.656
+seconds for frame conversion. These are medians after one warm-up and
+three timed runs. The mixed results warrant keeping the stock option.
+
+A 640×480 Finder replay at 10 Hz for four seconds used 239 versus 57
+combined desktop and viewer CPU ticks at 100 Hz. Mean time to the next
+RFB request rose from 27 to 51 ms. Both met all 40 sender deadlines.
+The indexed viewer saves CPU but this test does not establish lower input
+latency. There is no GPU acceleration on the current CD.
+
+### Native execution status
+
+The experimental kernel enables Book3S 32-bit KVM and kexec. The probe
+boots the kernel under an outer PowerPC emulator, creates a KVM vCPU,
+branches from the reset vector, multiplies 6 by 7 and checks a big-endian
+MMIO write of 42. A pass exercises the interface under emulation.
+Nested mac99 with OpenBIOS still stalls at guest address 0x100 before
+booting Linux. Investigate reset state and firmware mapping before
+trying Mac OS. Use a fresh cold boot for KVM testing and preserve the TCG
+snapshots. The current CD lacks /dev/kvm, kernel modules and kexec.
+The script leaves the boot kernel, ISO and default accelerator unchanged.
+
+The separate platform/powerpc/offb-bluestone-rv200.patch is a candidate
+for the inverted palette on the ATY,BlueStone_A display. It applies to
+Linux 6.18.68 with patch -p1 from the kernel tree. It has not been tested
+on hardware or enabled by the experimental build.
