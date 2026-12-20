@@ -77,17 +77,22 @@ indexed viewer and a separate original-video boot choice. The default is
 the Mac OS 9.2.1 snapshot. MacBench 5 on the physical G4 under optimized
 TCG scored 75 for Processor and 36 for Floating Point in one run.
 
-1. Keep the TCG control and optimized build comparable. Repeat MacBench
-   and the Finder timing test on the installed system when changing either.
-2. Run `kvm-smoke` as the desktop user on the physical G4. The reset-vector
-   test has passed in the sandbox with both kernels.
-3. Check OS 9 cold boot from read-only media, including firmware handoff,
-   interrupts, keyboard and display. Confirm the BlueStone colour correction
-   on the actual monitor. KVM has reached OpenBIOS in the nested test.
-4. Use the disposable installed disk to compare TCG and KVM, then repeat
-   the workload under native Mac OS 9 on the same Quicksilver. Report CPU,
-   floating point and display separately. The independent 68k MacBox and
-   Quadra results remain separate.
+The reset-vector and MMIO smoke test passed on the physical G4. The
+running OS 9 snapshot still uses TCG. The RV200 kept the console colors
+on the real monitor. The temporary OS 9 viewer worked with those colors,
+and the [desktop fallback](../platform/powerpc/classic/README.md#quicksilver-display-fallback)
+passed an 8-bit virtual boot and offscreen tests on the G4.
+
+1. Cold-boot the read-only 9.2.1 CD with KVM on the Quicksilver. Check
+   firmware handoff, interrupts, Finder, keyboard and mouse. Capture boot
+   progress if it stalls. Keep the TCG snapshot available for recovery.
+2. Repeat MacBench 5 and the Finder timing test on identical disposable
+   installed systems under KVM and optimized TCG. Repeat the workload
+   under native Mac OS 9 on the same G4. Report processor, floating point,
+   graphics and interaction times separately.
+3. Trace the RV200 palette writes and check which hardware palette the
+   active display uses. Verify the full Mac palette with a 256-index chart
+   and check the optional software fallback on the next physical boot.
 
 ### Hardware cards: where this can beat Classic
 

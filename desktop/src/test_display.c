@@ -62,6 +62,51 @@ static void check(int bits, int gray, int reverse)
 		assert(packed[0][0] == 0x1b);
 	}
 }
+static void check_console(void)
+{
+	ConsolePalette p;
+	display_console_init(&p);
+	Display d;
+	display_init(&d, 8, 0, 0);
+	assert(!d.console);
+	d.console = &p;
+	for (int phase = 0; phase < 64; phase++) {
+		const uint8_t *map = p.map[phase];
+		assert(map[C_WHITE] == 15 && map[C_BLACK] == 0);
+		assert(map[35] == 12 && map[185] == 10 && map[210] == 9);
+		assert(map[180] == 11 && map[30] == 13 && map[5] == 14);
+		for (int i = 0; i < 256; i++) {
+			const uint8_t *rgb = desk_palette[i];
+			if (rgb[0] == rgb[1] && rgb[0] == rgb[2])
+				assert(map[i] == (rgb[0] == 255 ? 15 : rgb[0]));
+			assert(map[i] != 255);
+		}
+	}
+	/* Half-intensity red produces a quarter of the primary's light. */
+	int red = palette_nearest(102, 0, 0), lit = 0;
+	for (int phase = 0; phase < 64; phase++) {
+		uint8_t value = p.map[phase][red];
+		assert(value == 0 || value == 4);
+		lit += value == 4;
+	}
+	assert(lit == 16);
+	/* Every index at every dither phase, clipped damage with padding. */
+	Surface s;
+	uint8_t pixels[8][19], out[8][23];
+	surface_init(&s, pixels[0], 17, 8, 19);
+	for (int i = 0; i < 256; i++) {
+		memset(pixels, i, sizeof pixels);
+		memset(out, 0x5a, sizeof out);
+		display_present(&d, &s, out[0], 23, rect_make(3, -1, 4, 12));
+		display_present(&d, &s, out[0], 23, rect_make(7, 0, 14, 8));
+		for (int y = 0; y < 8; y++)
+			for (int x = 0; x < 23; x++)
+				assert(out[y][x] == (x >= 3 && x < 17 ? p.map[y*8+(x&7)][i] : 0x5a));
+	}
+	display_init(&d, 8, 0, 0);
+	assert(!d.console);
+}
+
 static void check_rgb555(void)
 {
 	/* Every 16-bit Mac pixel survives the compositor's RGB expansion. */
@@ -131,6 +176,7 @@ int main(void)
 {
 	palette_init();
 	check_damage();
+	check_console();
 	check_rgb555();
 	check(1,1,0);
 	check(1,1,1);
@@ -139,5 +185,5 @@ int main(void)
 	check(4,0,0);
 	check(8,1,0);
 	check(8,0,0);
-	puts("display: packed pixels, palettes, RGB555 and damage OK");
+	puts("display: packed pixels, palettes, console dithering, RGB555 and damage OK");
 }

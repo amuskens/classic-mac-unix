@@ -24,10 +24,65 @@ static int nearest16(int r, int g, int b)
 	return best;
 }
 
+/* Some Power Macs keep the 16 console colors and a gray ramp
+ * from index 16 to 255. Only use this when explicitly requested. Keep the
+ * Mac palette in shared surfaces and translate at the last hardware copy. */
+static uint8_t console_gray(int v)
+{
+	/* Slot 15 is white on both the Quicksilver and OpenBIOS VGA.
+	 * The latter can leave slot 255 black. Keep shadows neutral. */
+	if (v == 255) return 15;
+	return v < 8 ? 0 : v < 16 ? 16 : v;
+}
+
+static uint8_t console_mix(const uint8_t rgb[3], unsigned phase)
+{
+	int hi = 0, lo = 0;
+	for (int k = 1; k < 3; k++) {
+		if (rgb[k] > rgb[hi]) hi = k;
+		if (rgb[k] < rgb[lo]) lo = k;
+	}
+	if (hi == lo) return console_gray(rgb[0]);
+
+	/* Approximate linear light by squaring. A primary accounts for the
+	 * strongest channel, a secondary for the next, then a neutral for
+	 * the common component. Console RGB bits are 4, 2, 1 plus bright 8. */
+	int mid = 3 - hi - lo;
+	int a = rgb[hi] * rgb[hi], b = rgb[mid] * rgb[mid], c = rgb[lo] * rgb[lo];
+	int bright = rgb[hi] > 204;
+	int base = bright ? 51*51 : 0;
+	int span = (bright ? 255*255 : 204*204) - base;
+	unsigned total = ((a - c) * 64 + span / 2) / span;
+	if (total > 64) total = 64;
+	unsigned first = ((a - b) * total + (a - c) / 2) / (a - c);
+	if (phase < first) return (4 >> hi) | (bright << 3);
+	if (phase < total) return (7 ^ (4 >> lo)) | (bright << 3);
+
+	/* Integer square root rounded to nearest, only during setup. */
+	int power = (c * 64 - base * (int)total) / (64 - (int)total);
+	int v = 0;
+	while (v < 255 && v * (v + 1) < power) v++;
+	return console_gray(v);
+}
+
+void display_console_init(ConsolePalette *p)
+{
+	static const uint8_t order[64] = {
+		 0,48,12,60, 3,51,15,63, 32,16,44,28,35,19,47,31,
+		 8,56, 4,52,11,59, 7,55, 40,24,36,20,43,27,39,23,
+		 2,50,14,62, 1,49,13,61, 34,18,46,30,33,17,45,29,
+		10,58, 6,54, 9,57, 5,53, 42,26,38,22,41,25,37,21
+	};
+	for (int i = 0; i < 256; i++)
+		for (int j = 0; j < 64; j++)
+			p->map[j][i] = console_mix(desk_palette[i], order[j]);
+}
+
 void display_init(Display *d, int bits, int gray, int reverse)
 {
 	static const uint8_t bayer[] = {0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5};
 	int last = (1 << bits) - 1;
+	d->console = NULL;
 	d->bits = bits;
 	d->gray = bits <= 2 || gray;
 	if (d->gray) {
@@ -81,6 +136,16 @@ void display_present(const Display *d, const Surface *src, uint8_t *dst, int str
 	r = rect_isect(r, rect_make(0, 0, src->w, src->h));
 	if (rect_empty(r)) return;
 	int bits = d->bits;
+	if (bits == 8 && d->console) {
+		for (int y = r.y0; y < r.y1; y++) {
+			const uint8_t *in = src->pix + y * src->stride;
+			uint8_t *out = dst + y * stride;
+			const uint8_t (*phase)[256] = d->console->map + (y & 7) * 8;
+			for (int x = r.x0; x < r.x1; x++)
+				out[x] = phase[x & 7][in[x]];
+		}
+		return;
+	}
 	if (bits == 8 && !d->gray) {
 		/* Native palette order. Leave padding and neighboring pixels alone. */
 		for (int y = r.y0; y < r.y1; y++)

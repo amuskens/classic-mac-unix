@@ -102,10 +102,36 @@ from KVM into TCG, so the two can be benchmarked separately.
 | Quadra | `classic 81` and `classic 753` |
 
 Both desktop-only choices load the MacBench archive. The default kernel
-includes the experimental ATY,BlueStone_A palette correction for the
-RV200. Select an original-video option to use the previous offb driver.
-This patch addresses the palette. The viewer performs the drawing on
-the CPU. Physical display colours still need checking on the G4.
+includes the experimental ATY,BlueStone_A palette patch for the RV200.
+Select an original-video option to use the previous offb driver.
+
+### Quicksilver display fallback
+
+On the 800 MHz Quicksilver the RV200 kernel reported the BAR2 mapping
+at 1920×1080, 8 bpp, with 2048 bytes per row. A photographed chart of
+the 256 indices still showed the 16 console colors followed by a gray
+ramp. Index 0 was black and 255 was white, so reversing the indices
+alone cannot recover the Mac colors. The reason the hardware kept this
+palette is still open.
+
+If the Photoshop folder has a black background, select **9.2.1 +
+Photoshop 5 (console palette fallback)** on a rebuilt CD. For another
+profile, add `copland_palette=console` to its GRUB `linux` line. The init
+script passes `DESK_CONSOLE_PALETTE=1` to the desktop. This option only
+affects indexed 8-bit color. It skips palette writes and translates
+changed pixels from a shadow buffer as the CPU copies them to the screen.
+The buffer costs about 2 MiB at 1920×1080. Text and grays stay neutral.
+Other colors use ordered dithering and are unsuitable for judging photo
+color. Omit the option for a display with a working Mac palette.
+
+For a local check, boot the RV200 kernel and the rebuilt `photo.gz` on
+QEMU mac99 with `-g 800x600x8` and the fallback entry's kernel arguments.
+Check the desktop, the OS 9 menu bar and the white Photoshop folder.
+The tested OpenBIOS VGA reports a fixed palette and leaves index 255
+black. The fallback uses white at index 15 on both systems. This checks
+the software path only. On the G4, the shared OS 9 preview was visually
+confirmed and the desktop conversion passed offscreen tests. A full
+physical boot with the new option remains to be checked.
 
 ### Test sequence on the Quicksilver
 
