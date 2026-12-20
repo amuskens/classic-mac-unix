@@ -86,6 +86,25 @@ static int transfer_files(FileSelection *s, const char *dir)
 	return failed ? -1 : 0;
 }
 
+/* Use names and file types for the menu. Leave the catalog and resource
+ * checks to a separate process. Older installations lack the launcher. */
+static int boot_candidate(const char *path, Item *i)
+{
+	if (access("/usr/bin/desk-boot", X_OK)) return 0;
+	if (S_ISREG(i->st.st_mode)) {
+		const char *ext = strrchr(i->name, '.');
+		return ext && (!strcasecmp(ext, ".img") || !strcasecmp(ext, ".dsk") ||
+		               !strcasecmp(ext, ".hda") || !strcasecmp(ext, ".hfs") ||
+		               !strcasecmp(ext, ".iso") || !strcasecmp(ext, ".toast"));
+	}
+	if (!S_ISDIR(i->st.st_mode)) return 0;
+	if (below(path, "/Volumes/SCSI") && i->st.st_ino == 2) return 1;
+	char file[FIND_PATH];
+	struct stat st;
+	return !find_join(file, path, "System") && !lstat(file, &st) && S_ISREG(st.st_mode) &&
+	       !find_join(file, path, "Finder") && !lstat(file, &st) && S_ISREG(st.st_mode);
+}
+
 static void finder_context(View *v, struct desk_event e, int hit_index)
 {
 	unsigned flags = e.code == 1 || (e.mods & DESK_MOD_CTRL) ? FC_NOW : 0;
@@ -114,8 +133,10 @@ static void finder_context(View *v, struct desk_event e, int hit_index)
 				if (file_clip.count) flags |= FC_PASTE;
 			}
 			char path[FIND_PATH];
-			if (!bin && !path_of(v, i, path) && S_ISREG(i->st.st_mode) && application(path, &i->mac))
-				flags |= FC_APP;
+			if (!bin && !path_of(v, i, path)) {
+				if (S_ISREG(i->st.st_mode) && application(path, &i->mac)) flags |= FC_APP;
+				else if (boot_candidate(path, i)) flags |= FC_BOOT;
+			}
 		}
 	}
 	struct desk_context m = {{DESK_CONTEXT, sizeof m, v->win->id}, e.time_ms, flags};

@@ -9,25 +9,24 @@ Boots `desktop macbox showmac rootshell` on a q800: the console Mac in a window
 (an overlay of out/appbase.dsk: System 7.5.3 with SimpleText in the System
 Folder). The desktop runs for user mac. Checks:
 
-  1. the desktop's Applications menu lists SimpleText (the profiles in
-     /etc/macbox/apps)
-  2. choosing it starts SimpleText in a Mac of its own, in a desktop window,
+  1. macbox-app --list includes the SimpleText profile
+  2. desk-app starts SimpleText in a Mac of its own, in a desktop window,
      as user mac (desk-app, doas, macbox-app): first launch = cold boot in a
      window, snapshot with its layer, then a clone in a new window
   3. Command-Q quits SimpleText: the Mac ends (exit 80) and its window
      closes; no error note
-  4. second launch from the menu: a clone of the window snapshot (no cold
-     boot), timed from the menu choice (desk's log) to SimpleText running
+  4. second launch: a clone of the window snapshot (no cold
+     boot), timed from the launcher request to SimpleText running
      (a guest loop polling macbox-app's log every 0.1 s)
   5. drag a document, use File > New from the global menu, close the new
      document, then quit without exposing the guest shutdown screen
-  6. crash isolation: two app Macs in windows (one from the menu, one
+  6. crash isolation: two app Macs in windows (one from desk-app, one
      started as root for mac with MACBOX_USR2_OPCODE, the crash injection
      of docs/crash-handling.md); SIGUSR2 to the second makes its next
      A-line trap an illegal instruction (a bomb). Only that launch ends,
      macbox-app reports its status, its window goes; the other app Mac and
      the console Mac keep running (same pids, screenshots). Then SIGABRT to
-     a clone launched from the menu (macbox itself dies): macbox-app reports
+     a clone launched by desk-app (macbox itself dies): macbox-app reports
      status 4, desk-app shows it in a note window
   7. a snapshot taken on another kind of screen is refused (prefs binding:
      display), and macbox-app takes a new one
@@ -229,18 +228,11 @@ def titled(t):
     """the windows of app T: titled T, or "T N" for its launch N > 1"""
     return [w for i, w in sorted(mac_windows().items()) if w[0] == t or re.fullmatch(re.escape(t) + r" [2-9]", w[0])]
 
-# The Applications menu: after Special in the desk's bar (10 + emblem + 12,
-# then each title + 16; Desk Sans), one item per profile, 16 rows each
-APPS_X, APPS_Y = 200, 10
-def choose_app(k=0):
-    ptr_to(APPS_X, APPS_Y); press(); time.sleep(1)
-    ptr_to(APPS_X + 10, 20 + 16 * k + 8); time.sleep(1)
-    img = screen("menu-open")
-    release(); time.sleep(0.5)
-    return img
-
-def uptime():
-    return float(sh("cut -d' ' -f1 /proc/uptime").strip() or 0)
+def launch_simpletext():
+    """Run Finder's launcher as the desktop user. Time it on the guest clock."""
+    stamp = sh("cut -d' ' -f1 /proc/uptime; "
+               "su mac -c 'exec desk-app SimpleText' >/tmp/simpletext-launch 2>&1 & true")
+    return float(stamp.strip())
 
 APP = "/usr/sbin/macbox-app"
 TOP = "/var/lib/macbox/apps/mac"
@@ -302,37 +294,38 @@ try:
     pid_console = sh("ps -o pid,args | grep '[/]usr/bin/macbox --config /etc/macbox/prefs' | awk '{ print $1; exit }'").strip() or "?"
     note(f"console Mac pid {pid_console}, window {CON}")
 
-    # ------------------------------------------------ 1. the menu
+    # ------------------------------------------------ 1. profile discovery
+    profiles = sh(f"su mac -c 'doas -n {APP} --list'")
+    step("the launcher lists the SimpleText profile", "SimpleText: SimpleText" in profiles.splitlines())
+
+    # ------------------------------------------------ 2. first launch
     # (each launch rewrites its log; remove it first, so that no wait below
     # reads the previous launch's lines)
     sh(f"rm -f {LOG1} {LOG2}")
-    img = choose_app(0)
-    # the open menu: "SimpleText" (the only profile) below the title
-    step("the Applications menu opens with an item (SimpleText)", dark(img, APPS_X - 40, APPS_X + 80, 22, 34) > 20)
-    t_choose = time.time()
+    t_request = time.time()
+    launch_simpletext()
     time.sleep(1)
     boot = screen("01-cold-start")
     step("the snapshot producer stays hidden and Finder remains visible",
          finder_in(boot, nx, ny, w) and "app SimpleText:" not in desk_log() and
          white(boot, 20, 390, 350, 600) < 0.7)
 
-    # ------------------------------------------------ 2. first launch from the menu
     ok = wait_log(LOG1, "snapshot taken|ended after", 600)
-    t_snap = time.time() - t_choose
+    t_snap = time.time() - t_request
     ok2 = wait_log(LOG1, "startup application SimpleText running", 300, count=2)
-    t_up = time.time() - t_choose
+    t_up = time.time() - t_request
     out = sh(f"grep -E '^macbox-app|boot blocks|startup application|snapshot|layer|restore|clone of|desktop window|REFUS' {LOG1}; "
              f"ps -o user,pid,args | grep -E 'desk-app|macbox-app|/usr/bin/macbox' | grep -v grep; "
              f"grep -E 'desk-app|Mac window|closed' /run/desk/desk.log")
-    note("== first launch from the menu:\n" + out)
-    step("the menu runs desk-app as mac, which starts macbox-app through doas",
-         re.search(r"started \"desk-app SimpleText\"", out) is not None and f"SimpleText for mac" in out
+    note("== first launch:\n" + out)
+    step("desk-app runs as mac and starts macbox-app through doas",
+         "SimpleText for mac" in out
          and re.search(r"\n\s*mac\s+\d+\s+.*desk-app SimpleText", "\n" + out) is not None)
     step("first launch: cold boot in a desktop window, snapshot with its layer, origin exits",
          ok and "in a window of the desktop" in out and "snapshot taken" in out and "exiting after the snapshot" in out
-         and re.search(r"desktop window \d+ \"SimpleText\"", out) is not None, f"{t_snap:.0f} s after the menu choice")
+         and re.search(r"desktop window \d+ \"SimpleText\"", out) is not None, f"{t_snap:.0f} s after launch request")
     step("first launch: the clone runs SimpleText in a new window", ok2 and "from the snapshot" in out
-         and f"clone of a snapshot: instance app{uid}-SimpleText-1" in out, f"{t_up:.0f} s after the menu choice")
+         and f"clone of a snapshot: instance app{uid}-SimpleText-1" in out, f"{t_up:.0f} s after launch request")
     W = titled("SimpleText")
     time.sleep(4)
     img = screen("02-first-launch")
@@ -359,18 +352,17 @@ try:
     # ------------------------------------------------ 4. second launch: a clone
     sh(f"rm -f {LOG1}")
     time_running(LOG1, 1)
-    choose_app(0)
+    t_request = launch_simpletext()
     ok = wait_for(lambda: sh("cat /tmp/t-run 2>/dev/null").strip(), 120, 1)
-    t_click = desk_time('started "desk-app SimpleText"')
     t_win = desk_time('Mac window .* "SimpleText"')
     t_run = float(ok) if ok else None
     out = sh(f"grep -E '^macbox-app|snapshot|restore|startup application|cold' {LOG1}")
     note("== second launch:\n" + out)
-    detail = (f"menu choice -> window {t_win - t_click:.2f} s, -> SimpleText running {t_run - t_click:.2f} s (guest uptime)"
-              if t_click and t_win and t_run else f"times: {t_click} {t_win} {t_run}")
+    detail = (f"launch request -> window {t_win - t_request:.2f} s, -> SimpleText running {t_run - t_request:.2f} s (guest uptime)"
+              if t_win and t_run else f"times: {t_request} {t_win} {t_run}")
     m = re.search(r"restore: resumed ([\d.]+) s after start", out)
     if m: detail += f"; macbox: resumed {m.group(1)} s after its start"
-    step("second launch from the menu is a clone of the window snapshot (no cold boot)",
+    step("second launch is a clone of the window snapshot (no cold boot)",
          ok and "cold boot" not in out and "from the snapshot" in out and "resumed" in out, detail)
     time.sleep(3)
     W = titled("SimpleText")
@@ -404,7 +396,7 @@ try:
 
     # ------------------------------------------------ 6. crash isolation
     sh(f"rm -f {LOG1} {LOG2}")
-    choose_app(0)
+    launch_simpletext()
     okA = wait_log(LOG1, "startup application SimpleText running", 120, every=2)
     sh(f"(DOAS_USER=mac MACBOX_USR2_OPCODE={a.opcode} {APP} SimpleText --fg > /tmp/crash.out 2>&1 &)")
     okB = wait_log(LOG2, "startup application SimpleText running", 300, every=2)
@@ -449,11 +441,11 @@ try:
         step("A still answers: Command-Q ends it", ok and not titled("SimpleText"))
 
     # macbox itself dies (SIGABRT, status 4: the "macbox dies" row of
-    # docs/crash-handling.md) in a launch from the menu: macbox-app reports
+    # docs/crash-handling.md) in a desk-app launch: macbox-app reports
     # the status, desk-app shows it in a note, the console Mac keeps running
     time.sleep(3)
     sh(f"rm -f {LOG1}")
-    choose_app(0)
+    launch_simpletext()
     ok = wait_log(LOG1, "startup application SimpleText running", 120, every=2)
     pc = sh(f"cat /run/macbox/app{uid}-SimpleText-1.pid").strip()
     sh(f"kill -ABRT {pc}")
@@ -482,11 +474,14 @@ try:
     ok = wait_log(LOG1, "startup application SimpleText running", 600, count=2)
     sh(f"DOAS_USER=mac {APP} --stop SimpleText")
     wait_log(LOG1, "ended after", 60)
-    note(sh(f"cd {TOP}/snap && cp SimpleText/SimpleText.msnap {desk_variant}/ && "
-            f"cp SimpleText/SimpleText.msnap.layer {desk_variant}/ && chown mac {desk_variant}/* && "
-            f"chmod 600 {desk_variant}/* && ls -ln SimpleText {desk_variant}"))
+    # Move the disposable pair together. BusyBox cp expands the sparse disk
+    # layer to 224 MB, which can fill the test guest's RAM filesystem.
+    staged = sh(f"cd {TOP}/snap && mv -f SimpleText/SimpleText.msnap SimpleText/SimpleText.msnap.layer "
+                f"{desk_variant}/ && echo staged")
+    if staged.strip() != "staged":
+        raise RuntimeError(f"could not stage the headless snapshot and layer: {staged}")
     sh(f"rm -f {LOG1}")
-    choose_app(0)
+    launch_simpletext()
     ok = wait_log(LOG1, "startup application SimpleText running", 600, count=2)
     out = sh(f"grep -E '^macbox-app|prefs differ|display=|snapshot taken' {LOG1}")
     note("== a headless snapshot in the window variant:\n" + out)
@@ -500,7 +495,7 @@ try:
 
     # ------------------------------------------------ 8. desk-app's error note
     # An application without a profile: macbox-app refuses it; desk-app (as
-    # mac, as the menu runs it) shows macbox-app's message in a note window
+    # mac, as Finder runs it) shows macbox-app's message in a note window
     # titled with the name, from a pipe (no temporary file), and ends when
     # the note is closed.
     sh("su -s /bin/sh -c 'desk-app NoSuchApp > /dev/null 2>&1 &' mac")

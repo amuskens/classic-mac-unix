@@ -77,6 +77,7 @@ enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_D
 #define DESK_WF_RGB16 0x40 /* raw Mac RGB555, native byte order */
 #define DESK_WF_RGB32 0x80 /* raw Mac xRGB8888 */
 #define DESK_WF_PRELOAD 0x4000 /* hidden snapshot worker */
+#define DESK_WF_SPACE 0x8000 /* verified full-system Mac starts in a new Space */
 #define DESK_WF_PREPARE 0x100
 #define DESK_WF_RESTORE 0x200
 #define DESK_WF_APP 0x08       /* app Mac, invisible until the first shape */

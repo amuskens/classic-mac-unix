@@ -59,6 +59,18 @@ static int load_map(Resources *r)
 	r->types = types;
 	return count;
 }
+
+/* Boot checks need both forks to contain readable, populated maps.
+ * The Mac itself checks version and hardware compatibility. */
+int mac_boot_resources(const MacFork *fork)
+{
+	Resources r = {.fork = fork, .size = fork->size, .fd = -1};
+	Byte end;
+	int ok = load_map(&r) && r.bytes >= 4 && !mac_read(fork, fork->size - 1, &end, 1);
+	free(r.map);
+	return ok;
+}
+
 static int fetch(Resources *r, const char *type, int id, Byte *out, unsigned cap)
 {
 	Byte *base = r->map + r->len;

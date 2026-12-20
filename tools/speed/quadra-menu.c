@@ -14,6 +14,8 @@
  * blank white RGB document with the rectangular marquee tool selected.
  * The small RFB readbacks add measurement overhead. Output is milliseconds
  * until a complete crosshair is observable, or ! for a timeout.
+ * Add -DSPACE when starting in integrated mode to toggle the Mac into
+ * its own Space, settle for three seconds, and return after the run.
  *
  * -DINVERT exercises Command-I on a disposable flat black or white RGB
  * document. It modifies the document. Four toggles, two sampled patches
@@ -85,13 +87,29 @@ static int sample(int x, int y, int color)
 }
 #endif
 
-#ifdef INVERT
+#if defined(INVERT) || defined(SPACE)
 static void key(unsigned short sym, int down)
 {
 	unsigned char msg[8] = {4, down, 0, 0, 0, 0, sym >> 8, sym};
 	exchange(0, msg, sizeof msg);
 }
+#endif
 
+#ifdef SPACE
+static void toggle_space(void)
+{
+	key(0xffe3, 1);
+	key(0xffeb, 1);
+	key('f', 1);
+	wait_ms(180);
+	key('f', 0);
+	key(0xffeb, 0);
+	key(0xffe3, 0);
+	wait_ms(3000);
+}
+#endif
+
+#ifdef INVERT
 static int patches(int color)
 {
 	return sample(380, 286, color) && sample(157, 154, color);
@@ -119,6 +137,9 @@ void _start(void)
 	if (b[0] != 2 || b[1] != 128 || b[2] != 1 || b[3] != 224 || b[23] != 7) stop(6);
 	exchange(1, b, 7);
 	for (int i = 0; i < 7; ++i) if (b[i] != "Copland"[i]) stop(6);
+#ifdef SPACE
+	toggle_space();
+#endif
 #ifdef CANVAS
 	ev[3] = 180;
 	ev[5] = 130;
@@ -173,6 +194,9 @@ void _start(void)
 		results[i][11] = '\n';
 	}
 	wait_ms(1600);
+#ifdef SPACE
+	toggle_space();
+#endif
 	fd = 1;
 	exchange(0, results, count * sizeof results[0]);
 	stop(0);

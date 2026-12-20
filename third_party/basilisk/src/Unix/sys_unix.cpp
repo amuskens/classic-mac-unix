@@ -507,11 +507,9 @@ static bool is_drive_mounted(const char *dev_name, char *mount_name)
 			line[len-1] = 0;
 
 			// Parse line
-			if (strncmp(line, dev_name, strlen(dev_name)) == 0) {
-				mount_name[0] = 0;
-				char *dummy;
-				sscanf(line, "%as %s", &dummy, mount_name);
-				free(dummy);
+			size_t n = strlen(dev_name);
+			if (strncmp(line, dev_name, n) == 0 && line[n] == ' ' &&
+			    sscanf(line + n, "%255s", mount_name) == 1) {
 				fclose(f);
 				return true;
 			}
@@ -574,13 +572,23 @@ void *Sys_open(const char *name, bool read_only, bool is_cdrom)
 
 	D(bug("Sys_open(%s, %s)\n", name, read_only ? "read-only" : "read/write"));
 
-	// Check if write access is allowed, set read-only flag if not
-	if (!read_only && access(name, W_OK))
+	// A registered copy-on-write disk opens its base O_RDONLY, including
+	// read-only HFS loops shared with Finder. Only the delta needs writes.
+	bool cow = false;
+#ifdef MACBOX
+	cow = overlay_read_only_base(name);
+#endif
+	if (!cow && !read_only && access(name, W_OK))
 		read_only = true;
 
 	// Print warning message and eventually unmount drive when this is an HFS volume mounted under Linux (double mounting will corrupt the volume)
 	char mount_name[256];
-	if (!is_file && !read_only && is_drive_mounted(name, mount_name)) {
+	if (!cow && !is_file && !read_only && is_drive_mounted(name, mount_name)) {
+#ifdef MACBOX
+		// The host owns the mount. Never unmount it for a guest.
+		fprintf(stderr, "macbox: refusing writable access to mounted device %s\n", name);
+		return NULL;
+#else
 		char str[512];
 		sprintf(str, GetString(STR_VOLUME_IS_MOUNTED_WARN), mount_name);
 		WarningAlert(str);
@@ -590,6 +598,7 @@ void *Sys_open(const char *name, bool read_only, bool is_cdrom)
 			WarningAlert(str);
 			return NULL;
 		}
+#endif
 	}
 
 	// Open file/device

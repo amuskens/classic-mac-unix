@@ -42,6 +42,7 @@ fi
 H hls -1 ':System Folder:' | grep -Fx 'Startup Items' >/dev/null || H hmkdir ':System Folder:Startup Items'
 H hls -1 : | grep -Fx 'MacBox Applications' >/dev/null || H hmkdir ':MacBox Applications'
 H humount
+python3 tools/appmacs/standard_fonts.py --install-from "${FONT_SOURCE:-$donor}" "$tmp/result.dsk"
 HFS_HOME="$tmp" scripts/install-mac-apps.sh "$tmp/result.dsk"
 chmod 0444 "$tmp/result.dsk"
 ln "$tmp/result.dsk" "$dest"

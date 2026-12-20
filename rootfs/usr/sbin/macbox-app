@@ -1,4 +1,5 @@
 #!/bin/sh
+unset MACBOX_DESKTOP_SPACE
 # macbox-app: start an application in a Mac of its own (docs/app-macs.md).
 # The Mac boots straight into the application, without the Finder, and ends
 # when the application quits.

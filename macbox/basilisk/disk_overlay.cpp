@@ -396,11 +396,22 @@ bool overlay_any(void)
 	return false;
 }
 
+static int pending_overlay(const char *path)
+{
+	for (size_t i = 0; i < regs.size(); i++)
+		if (!regs[i].path.empty() && !regs[i].opened && regs[i].path == path) return i;
+	return -1;
+}
+
+bool overlay_read_only_base(const char *path)
+{
+	int index = pending_overlay(path);
+	return index >= 0 && !regs[index].passthrough;
+}
+
 disk_generic::status disk_overlay_factory(const char *path, bool read_only, disk_generic **disk)
 {
-	int index = -1;
-	for (size_t i = 0; i < regs.size(); i++)
-		if (!regs[i].path.empty() && !regs[i].opened && regs[i].path == path) { index = i; break; }
+	int index = pending_overlay(path);
 	if (index < 0)
 		return disk_generic::DISK_UNKNOWN;
 	ov_reg &rg = regs[index];

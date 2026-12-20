@@ -16,6 +16,7 @@ static struct {
 	unsigned read, count;
 	unsigned phase, test_phase;
 	pid_t owner;
+	int exclusive_id;
 } sound = {.fd = -1, .volume = 65, .gain = 100};
 
 static void sound_init(void)
@@ -69,16 +70,46 @@ static int sound_wave(unsigned *phase)
 	return 128 + (abs((int)*phase - 11025) - 5512) / 100;
 }
 
+/* Check both when accepting a block and when playing it. The display
+ * can change hands between those two points. Retain only an ID across
+ * calls, since either the client or its window may disappear. */
+static Client *sound_exclusive(Win *active)
+{
+	int id = active && active->exclusive && wm_fullscreen(active) &&
+	         active->cl && active->cl->verified_mac ? active->id : 0;
+	if (id != sound.exclusive_id) {
+		sound.exclusive_id = id;
+		for (int j = 0; j < MAX_CLIENTS; j++)
+			if (clients[j]) clients[j]->queued = 0;
+		sound.owner = 0;
+		sound.count = 0;
+		/* Preserve framing if the bridge already received the header. */
+		if (sound.sent == PACKET) sound.sent = 0;
+		else if (sound.sent) memset(sound.tx + PACKET - sound.sent, 128, sound.sent);
+	}
+	return id ? active->cl : NULL;
+}
+
+static int sound_audible(Client *c)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->cl == c && wm_audio_visible(wm_wins[i])) return 1;
+	return 0;
+}
+
 static void sound_packet(Client *c, struct desk_pcm *p)
 {
-	if (p->frames && c->queued < 3) {
+	Win *front = wm_active_mac();
+	Client *exclusive = sound_exclusive(front);
+	if (p->frames && (exclusive ? c != exclusive : !sound_audible(c))) {
+		c->queued = 0;
+	} else if (p->frames && c->queued < 3) {
 		c->pcm[(c->next + c->queued) % 3] = *p;
 		c->queued++;
 		if ((int)(sound.next - now_ms()) > 17) sound.next = now_ms();
 	}
 	if (!p->capture) return;
-	Win *front = wm_front();
-	int allowed = front && front->cl == c && !front->phase && !front->shaded;
+	int allowed = front && front->cl == c;
 	uint32_t now = now_ms();
 	int mic = allowed && sound.input == INPUT_MIC && sound.ready && sound.permission == 1;
 	if (mic) {
@@ -262,8 +293,28 @@ static int sound_timeout(uint32_t now, int timeout)
 	return timeout < 0 || timeout > t ? t : timeout;
 }
 
+/* A dedicated Mac already produces the device format. No signed mixer
+ * buffer or meter scan is needed while the Sound panel is offscreen. */
+static void sound_direct(const struct desk_pcm *b)
+{
+	uint8_t *out = sound.tx + 1;
+	if (sound.volume == 100) memcpy(out, b->samples, b->frames);
+	else {
+		static uint8_t level[256];
+		static int volume = -1;
+		if (volume != sound.volume) {
+			volume = sound.volume;
+			for (int i = 0; i < 256; i++) level[i] = scaled(i, volume);
+		}
+		for (int i = 0; i < b->frames; i++) out[i] = level[b->samples[i]];
+	}
+	if (b->frames < DESK_FRAMES) memset(out + b->frames, 128, DESK_FRAMES - b->frames);
+}
+
 static void sound_tick(uint32_t now)
 {
+	Win *mac = wm_active_mac();
+	Client *exclusive = sound_exclusive(mac);
 	if (sound.next && (int)(now - sound.next) < 0) return;
 	sound_link(now);
 	int mix[DESK_FRAMES];
@@ -272,20 +323,25 @@ static void sound_tick(uint32_t now)
 		sound.test--;
 		for (int i = 0; i < DESK_FRAMES; i++) mix[i] = sound_wave(&sound.test_phase) - 128;
 	}
-	for (int j = 0; j < MAX_CLIENTS; j++) {
-		Client *c = clients[j];
+	const struct desk_pcm *direct = NULL;
+	for (int j = 0; j < (exclusive ? 1 : MAX_CLIENTS); j++) {
+		Client *c = exclusive ? exclusive : clients[j];
 		if (!c || !c->queued) continue;
+		if (!exclusive && !sound_audible(c)) { c->queued = 0; continue; }
 		struct desk_pcm *b = &c->pcm[c->next];
-		if (!active) memset(mix, 0, sizeof mix);
-		for (int i = 0; i < b->frames; i++) mix[i] += b->samples[i] - 128;
+		if (exclusive && !active) direct = b;
+		else {
+			if (!active) memset(mix, 0, sizeof mix);
+			for (int i = 0; i < b->frames; i++) mix[i] += b->samples[i] - 128;
+		}
 		c->queued--;
 		c->next = (c->next + 1) % 3;
 		active = 1;
 	}
 	Win *front = wm_front();
 	int authorize = sound.input == INPUT_MIC && sound.ready && !sound.permission;
-	int capture = sound.input == INPUT_MIC && sound.permission == 1 && front && front->cl &&
-		      front->cl->pid == sound.owner && (uint32_t)(now - sound.request) < 100;
+	int capture = sound.input == INPUT_MIC && sound.permission == 1 && mac && mac->cl &&
+		      mac->cl->pid == sound.owner && (uint32_t)(now - sound.request) < 100;
 	if (!capture) {
 		sound.owner = 0;
 		sound.count = 0;
@@ -293,6 +349,7 @@ static void sound_tick(uint32_t now)
 	if (!sound.sent && (active || capture || authorize || (sound.enabled && !sound.ready))) {
 		sound.tx[0] = capture ? 'M' : active ? 'P' : authorize ? 'A' : '?';
 		if (!active || sound.mute || !sound.volume) memset(sound.tx + 1, 128, DESK_FRAMES);
+		else if (direct) sound_direct(direct);
 		else for (int i = 0; i < DESK_FRAMES; i++) {
 			int sample = scaled(128 + mix[i], sound.volume);
 			sound.tx[i+1] = sample;

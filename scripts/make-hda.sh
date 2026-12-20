@@ -52,6 +52,9 @@
 #             (requires APPBASE prepared with tools/appmacs/add-photoshop.py)
 #   OTBASE    optional second, Open Transport-enabled Finder disk alongside
 #             APPBASE. Adds an independent OpenTransport snapshot profile.
+#   FONT_SOURCE  local System 7.5.3 disk with Easy Install fonts (default
+#             images/system753.dsk). Only needed to fill missing families in
+#             older app and console disks. Set to none for custom font sets.
 #   MAC_ON_DEMAND 1: boot only the native desktop, start Mac OS on request
 #             and opt the bundled mac account out of idle snapshot preparation.
 #             Requires APPBASE and the default CMDLINE.
@@ -152,6 +155,15 @@ H() { HOME=$hfshome "$@"; }
 cleanup() { H humount >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
+# Cached app disks may predate the font installation step in build753.sh.
+# Fill only private copies, before packaging or snapshotting. Never change
+# the inputs or the physical Mac's startup volume.
+prepare_fonts() {
+    [ -n "${APPBASE:-}" ] && [ "${FONT_SOURCE:-}" != none ] || return 0
+    chmod u+w "$1"
+    python3 tools/appmacs/standard_fonts.py --install-from "${FONT_SOURCE:-images/system753.dsk}" "$1"
+}
+
 # ------------------------------------------------------------ ext2 root (sda5)
 # The initramfs contents, plus what changes when they live on a disk.
 cp "$initrd" "$work/initrd.gz"
@@ -168,9 +180,11 @@ if [ -n "${REMOTE_KEY:-}" ]; then
 fi
 if [ -n "${APPBASE:-}" ]; then
     cp -c "$APPBASE" "$work/appbase.dsk" 2>/dev/null || cp "$APPBASE" "$work/appbase.dsk"
+    prepare_fonts "$work/appbase.dsk"
 fi
 if [ -n "${OTBASE:-}" ]; then
     cp -c "$OTBASE" "$work/otbase.dsk" 2>/dev/null || cp "$OTBASE" "$work/otbase.dsk"
+    prepare_fonts "$work/otbase.dsk"
 fi
 # Read the System artwork only from build copies. The boot copy is prepared
 # for Penguin later. Minimal Systems may supply only monochrome icons.
@@ -291,6 +305,7 @@ python3 scripts/mac-shutdown-warning.py "$work/boot-mac.hfs" --off
 # No Penguin prefs and no "Boot Linux" here: this volume never boots the real Mac.
 cp -c "$macvol" "$work/mac.hfs" 2>/dev/null || cp "$macvol" "$work/mac.hfs"
 chmod u+w "$work/mac.hfs"
+prepare_fonts "$work/mac.hfs"
 H hmount "$work/mac.hfs" >/dev/null
 sysf=$(H hls -1 ":" | grep '^System Folder' | head -1)
 H hdel ":$sysf:Preferences:Penguin Prefs" 2>/dev/null && echo "macbox volume: removed Penguin Prefs" || true

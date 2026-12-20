@@ -302,8 +302,9 @@ Mac and ordinary `macbox-run` instances keep their full screens in windows.
   the top 20 rows for the bar. Painting, polling and hit testing use the
   same visible areas. Transparent gaps expose the windows underneath.
 * **Menus and input.** The focused application draws its menus on the
-  left. Linux retains Applications and the switcher at the right. The
-  press, drag and release go to the app for the whole menu gesture.
+  left. Linux keeps the clock, expand button and application switcher
+  together at the right. The press, drag and release go to the app for
+  the whole guest menu gesture.
   QuickDraw handles window drags, resizing, document close boxes and
   save prompts. The app's windows move together in the desktop stacking
   order. Command-Tab switches between launches. Each launch has one
@@ -419,18 +420,10 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   Press Escape or repeat the shortcut to return. Apps keep running while
   the picture is frozen. This also covers menus and dialogs that use fixed
   fonts. It leaves Mac OS preferences and screen coordinates unchanged.
-* **Applications menu.** Finder uses Go > Applications. The Mac OS console
-  shows the profile launcher after Special. An integrated Mac app shows
-  it beside the switcher. There is one item per app Mac profile in
-  `/etc/macbox/apps` (docs/app-macs.md), read when the menu opens; "No
-  Applications" (disabled) when there are none. Only names that
-  `macbox-app` accepts are listed, of regular files (no links) that are
-  root's and that only root can write. Choosing one spawns `desk-app APP` as
-  the session's user, which runs `doas -n macbox-app APP --fg`: the
-  application starts in a Mac of its own, from a snapshot after the first
-  launch. Its windows disappear when the application quits. If the launch fails, desk-app shows macbox-app's last
-  lines in a note window. The desktop itself gives nobody root for this;
-  the doas rule for macbox-app is the same as from a shell.
+* **Launching apps.** Open Go > Applications in Finder, press
+  Command-Shift-A in Finder or choose a Dock icon. The switcher at the
+  right of the menu bar lists running windows. To start a prepared
+  [MacBox profile](app-macs.md) from Terminal, run `desk-app APP`.
 * **Opening documents.** Finder can open a shared file in another
   Mac through Linux Toolbox ([app-macs.md](app-macs.md), section 6).
 * **Close box on a framed Mac.** A click sends `EVENT CLOSE`; macbox (`video_desk.cpp`)
@@ -987,7 +980,7 @@ these menus in a disposable QEMU overlay.
 * Mac OS in a window (`desktop macbox`, or the menu), and each Mac of
   `macbox-run` in a window of its own, with a close box that shuts it down;
 * an Application menu and Command-Tab for switching between windows;
-* an Applications menu that starts app Macs in windows (`desk-app`);
+* MacBox launchers in Finder and the Dock, and `desk-app` in Terminal;
 * `deskstat`: memory and CPU per desktop process and macbox;
 * a host test of the window manager (`make -C desktop test`): scripted input,
   screenshots, and a check that incremental painting equals a full repaint.
@@ -1098,14 +1091,14 @@ The following measurements and screenshots predate Linux Finder.
   it: the desktop refuses); 70 KB `maccopy --desk` is refused (exit 65); a
   100 KB Mac copy empties the desktop's clipboard; Edit > Show Clipboard.
   10 of 10 pass.
-* `tools/appmacs/run-desktop-test.sh` (QEMU, `desktop macbox`, app Macs
-  from the Applications menu; docs/app-macs.md): the menu lists SimpleText;
-  desk-app runs as the user. The first launch takes its snapshot offscreen.
+* `tools/appmacs/run-desktop-test.sh` checks that the SimpleText profile
+  is installed and starts it using `desk-app` as the desktop user in QEMU.
+  The first launch takes its snapshot offscreen.
   The test drags a document, opens File > New over the desktop, closes one
   document, and quits. It also checks crash isolation, snapshot replacement
   and the error note for a refused launch.
-  `make -C desktop test` also opens the Applications menu and chooses an
-  item.
+  `make -C desktop test` also checks paging and selection in the
+  application switcher.
 
 The scripts drive the pointer with QEMU monitor `mouse_move` and
 `mouse_button` (relative moves; a large negative move first pins the
@@ -1269,10 +1262,13 @@ thumbnail renderer and respect the desktop's DESK_NO_EFFECTS setting.
 
 ### MacBox Spaces
 
+To boot a complete System Folder or an existing HFS disk directly into
+a Space, see [Boot a whole Mac](boot-macbox.md).
+
 Click the small diagonal arrows next to the close box on a MacBox title
-bar. In an integrated app such as Photoshop, use the same control just
-left of Applications in the menu bar. This keeps the app's own controls
-intact. Control–Command–F works from either kind of MacBox.
+bar. In an integrated app such as Photoshop, use the button immediately
+left of the application switcher at the right end of the menu bar.
+Control–Command–F works from either kind of MacBox.
 
 The window outline expands and the Mac gets a Space of its own. The
 entire Mac display is visible, including the Mac's menus and palettes.
@@ -1289,11 +1285,32 @@ the **×** on its Space in Overview to return it to its original desktop.
 If that desktop was removed, another ordinary desktop takes its place.
 Quitting the guest removes its Space.
 
+When a Mac booted directly into a Space returns to a window, the host
+menu and title bars can hide the bottom 40 rows of its original display.
+Click the arrow at the right of the title bar, scroll over the Mac or
+press Control–Page Down to reveal the bottom edge. Use Control–Page Up
+to restore the Mac menu. Expanding the window shows the entire display.
+
 Linux still provides input, disk volumes, networking, remote access and
 Force Quit. A dedicated Space changes scheduling and presentation without
 restarting the guest, remapping its video memory or restoring a snapshot.
 Use `python3 tools/desktop/macbox-space-test.py IMAGE_DIR` to exercise this
 on a disposable QEMU overlay of a prepared Quadra image with Photoshop.
+
+#### Sound in a MacBox Space
+
+The active full-screen MacBox in a dedicated Space is the only guest
+heard through the [Quadra speaker or QEMU bridge](control-panels.md#sound).
+Linux owns the device and applies the Sound panel's volume and mute
+settings. At 100% volume it can copy the guest's 22,050 Hz mono samples
+directly into the output block. Lower settings use a volume table.
+The Sound panel's test tone and microphone permissions still apply.
+
+Opening Overview suspends guest sound. The desktop discards queued audio
+when the dedicated guest takes or releases the display, so returning to
+Finder resumes the normal mix without replaying old blocks. The mixer
+accepts guests on the current desktop and skips hidden, minimized and
+shaded windows. Only the focused MacBox can receive microphone input.
 
 ## Installing classic applications
 

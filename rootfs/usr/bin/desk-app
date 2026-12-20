@@ -1,6 +1,6 @@
 #!/bin/sh
 # desk-app APP: start APP in a Mac of its own, in a window of the desktop
-# (the desktop's Applications menu; docs/app-macs.md, docs/desktop.md).
+# (Finder's Applications folder, see docs/app-macs.md and docs/desktop.md).
 # The desktop starts this as the session's user. macbox needs root to open
 # its devices and map page 0 before it becomes that user, so it goes
 # through macbox-app with doas, as from a shell (doas rule "permit nopass

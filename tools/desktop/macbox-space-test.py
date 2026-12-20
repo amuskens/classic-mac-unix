@@ -69,7 +69,7 @@ def run(d, expand_x):
     check(d, "Palettes over Finder", patch(integrated, 8, 52) != tools and
           patch(integrated, 135, 235) == wallpaper)
     d.key("ctrl-meta_l-f", 1)
-    full = state("dedicated", -10, 0)
+    full = state("dedicated", -2, 0)
     guest = patch(full, 135, 235)
     check(d, "Dedicated Space covers the wallpaper", guest != wallpaper)
     d.key("f9", 1)
@@ -81,14 +81,14 @@ def run(d, expand_x):
     desktop = state("desktop", 15, 0)
     check(d, "Space 1 has no Photoshop palettes", patch(desktop, 8, 52) == tools)
     d.key("ctrl-5", 1)
-    check(d, "Ctrl+5 restores the same guest display", patch(state("returned", -10, 0), 135, 235) == guest)
+    check(d, "Ctrl+5 restores the same guest display", patch(state("returned", -2, 0), 135, 235) == guest)
 
     # Exercise the native control as well. Overview starts on the page
     # containing Space 5. Show the previous four before choosing Space 1.
     d.key("ctrl-meta_l-f", 1)
     check(d, "Shortcut restores integration", patch(state("collapsed", -2, 0), 135, 235) == wallpaper)
     d.click(expand_x, 9)
-    check(d, "Menu-bar control expands Photoshop", patch(state("expanded", -10, 0), 135, 235) == guest)
+    check(d, "Menu-bar control expands Photoshop", patch(state("expanded", -2, 0), 135, 235) == guest)
     d.key("f9", 1)
     second = state("second-page", 15, 0)
     d.key("pgup", 1)
@@ -97,7 +97,7 @@ def run(d, expand_x):
     d.click(125, 42)
     check(d, "Overview selects Space 1", patch(state("selected", 15, 0), 8, 52) == tools)
     d.key("ctrl-5", 1)
-    state("resumed", -10, 0)
+    state("resumed", -2, 0)
 
     # The first click seen by the guest must be this real File menu press.
     d.ptr_to(48, 10)
@@ -108,8 +108,14 @@ def run(d, expand_x):
         d.screen("file")
     finally:
         d.release()
+    # Both active modes use nice -2. Take a trip through Overview for
+    # a fresh priority log line with the real guest button count.
+    d.key("f9", 1)
+    state("after-click", 15, 2)
+    d.key("esc", 1)
+    state("returned-after-click", -2, 2)
     d.key("ctrl-meta_l-f", 1)
-    state("reintegrated", -2, 2)
+    check(d, "Final shortcut restores integration", patch(state("reintegrated", -2, 2), 135, 235) == wallpaper)
     d.key("meta_l-q", 1)
     check(d, "Original guest quit normally", d.wait_log(LOG, "the Mac was shut down", 60, 1))
     check(d, "No dropped events", d.wait_log(DESK, rf"client Photoshop .*{pid}.*gone, 0 events dropped", 30, 1))
@@ -120,7 +126,7 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path, help="directory with build.log and HD30_512.hda")
     parser.add_argument("--out", default="out/macbox-space-test")
     parser.add_argument("--kernel", default="out/vmlinux")
-    parser.add_argument("--expand-x", default=388, type=int, help="integrated expansion control centre")
+    parser.add_argument("--expand-x", default=527, type=int, help="integrated expansion control centre")
     args = parser.parse_args()
     build = (args.folder / "build.log").read_text(errors="replace")
     cmdline = next(s[9:] for s in build.splitlines() if s.startswith("cmdline: "))

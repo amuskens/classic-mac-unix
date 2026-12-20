@@ -21,8 +21,12 @@ H hcopy -m ':System Folder:Extensions:ImageWriter' "$tmp/hfs/print.bin"
 H humount
 rm "$tmp/extras.dsk"
 tools/appmacs/mkappdisk.sh --set minimal "$src" "$tmp/system.dsk"
-# SimpleText is also the default app snapshot test, launched by startupapp.
+# Keep the physical startup volume minimal. All guest roles inherit the
+# Easy Install suitcases before any MacBox boots or saves a snapshot.
 cp "$tmp/system.dsk" "$tmp/minimal.dsk"
+python3 tools/appmacs/standard_fonts.py --install-from "$extras" "$tmp/minimal.dsk"
+cp "$tmp/minimal.dsk" "$tmp/console.dsk"
+# SimpleText is also the default app snapshot test, launched by startupapp.
 H hmount "$tmp/minimal.dsk"
 H hcopy -m "$tmp/hfs/text.bin" ':System Folder:SimpleText'
 H humount
@@ -37,7 +41,6 @@ for role in network printing; do
     H humount
 done
 # The console needs SimpleText at the existing shared-launch path.
-cp "$tmp/system.dsk" "$tmp/console.dsk"
 H hmount "$tmp/console.dsk"
 H hmkdir ':Apple Extras'
 H hcopy -m "$tmp/hfs/text.bin" ':Apple Extras:SimpleText'

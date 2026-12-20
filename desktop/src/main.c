@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 int snapshots_main(int argc, char **argv);
 int desk_term_main(void);
@@ -45,6 +46,16 @@ int main(int argc, char **argv)
 			fprintf(stderr, "Cannot stage symbolic links or folders deeper than %d levels.\n", FIND_STAGE_DEPTH);
 		else
 			perror("Could not stage Mac file");
+		return 1;
+	}
+	if (!strcmp(name, "boot-source") || !strcmp(name, "boot-size") || !strcmp(name, "boot-device")) {
+		if (argc != 2 || !getuid() || getuid() != geteuid()) return 1;
+		enum MacBoot mode = !strcmp(name, "boot-source") ? MAC_BOOT_SOURCE :
+		                    !strcmp(name, "boot-size") ? MAC_BOOT_SIZE : MAC_BOOT_DEVICE;
+		if (!mac_boot_source(argv[1], mode, stdout)) return 0;
+		if (mode != MAC_BOOT_DEVICE)
+			fprintf(stderr, "Cannot read a unique classic HFS startup volume. Select a bootable image, "
+			                "a read-only HFS volume or its blessed System Folder.\n");
 		return 1;
 	}
 	if (!strcmp(name, "install-catalog")) return argc == 2 ? mac_install_catalog(argv[1]) : 1;

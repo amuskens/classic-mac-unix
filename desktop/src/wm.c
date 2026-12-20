@@ -68,7 +68,6 @@ static const char *const arrow[] = {
 #define CURSOR_H 17
 
 static const char WINDOWS_MENU[] = "";
-static const char APPS_MENU[] = "Applications";
 static const uint8_t desk_pat[8] = { 0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00 };
 
 /* --------------------------------------------------------------- menus */
@@ -265,14 +264,10 @@ static Menu menus[] = {
 	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
 		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
 	{ "" }, { "" }, { "" }, /* space for Finder menus */
-	{ APPS_MENU, { { "No Applications", 0, 0 } }, 1 },	/* filled when it opens (apps_menu_fill) */
 	{ WINDOWS_MENU, { { 0 } }, 0 },	/* filled when it opens (windows_menu_fill) */
 };
 #define NMENUS (int)(sizeof menus / sizeof menus[0])
 #define WINMENU (NMENUS - 1)
-#define APPSMENU (NMENUS - 2)
-/* the application list: app Macs (docs/app-macs.md), from plat_apps */
-static char appmenu_label[MAX_ITEMS][DESK_TITLE_LEN];
 /* the window list's items: a copy of each title, and the window's id */
 static char winmenu_label[MAX_ITEMS][DESK_TITLE_LEN];
 static int winmenu_id[MAX_ITEMS], winmenu_front = -1;
@@ -289,6 +284,7 @@ static char appmenu_name[DESK_TITLE_LEN];
 static char clock_text[6];
 static uint32_t clock_next;
 #define CLOCK_WIDTH 48
+#define EXPAND_WIDTH 15 /* 11-pixel control with two pixels on each side */
 static int menus_x1;			/* right end of the left-hand menu titles */
 static Rect appmenu_trect(void)
 {
@@ -421,6 +417,21 @@ static Rect close_box(Win *w)
 {
 	Rect f = win_frame(w);
 	return rect_make(f.x0 + 8, f.y0 + 4, 11, 11);
+}
+
+/* A Mac started at desktop size can't resize its QuickDraw buffer on
+ * return. Keep both host bars fixed and page between the two edges. Only
+ * pan rows that are always clipped, even at the highest legal origin. */
+static int pan_range(Win *w)
+{
+	if (!w || !(w->flags & DESK_WF_SPACE) || w->exclusive || w->shaded || w == fullscreen) return 0;
+	int extra = MENUBAR_H + TITLE_H + w->bh - wm_screen->h;
+	return extra > 0 ? extra : 0;
+}
+
+static int image_top(Win *w)
+{
+	return w->content.y0 - w->pan_y;
 }
 
 /* Empty Spaces cost no memory. The windows are the only records we need
@@ -631,11 +642,11 @@ static void layout_menus(void)
 	for (int i = 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
 		/* Only show commands supplied by the active application. */
-		if ((i == APPSMENU && !raw) || (!finder && ((i == 2 && raw) || (i == 3 && !raw)))) {
+		if (!finder && ((i == 2 && raw) || (i == 3 && !raw))) {
 			m->trect = (Rect){0};
 			continue;
 		}
-		if (i < APPSMENU && m->title && !*m->title) { m->trect = (Rect){0}; continue; }
+		if (i < WINMENU && m->title && !*m->title) { m->trect = (Rect){0}; continue; }
 		if (m->title == WINDOWS_MENU) {
 			m->trect = appmenu_trect();
 		} else {
@@ -658,12 +669,12 @@ static void layout_menus(void)
 	}
 }
 
-/* Keep the Linux Applications menu and switcher at the right. The
- * active app supplies the left part of the bar in desktop coordinates. */
+/* An integrated Mac supplies the left part of the bar. The clock, expand
+ * button and switcher stay together at the right, even for narrow Macs. */
 static int app_bar_end(Win *w)
 {
 	if (!w || !(w->flags & DESK_WF_APP) || w->bh < MENUBAR_H) return 0;
-	int end = menus[WINMENU].trect.x0 - 106 - CLOCK_WIDTH;
+	int end = menus[WINMENU].trect.x0 - EXPAND_WIDTH - CLOCK_WIDTH;
 	return end < w->bw ? end : w->bw;
 }
 
@@ -673,11 +684,10 @@ static int expandable(Win *w)
 	       w->bw <= wm_screen->w && w->bh <= wm_screen->h;
 }
 
-/* Seamless Macs own the pixels in every guest title bar. Give those
- * Macs one control at the left edge of the host part of the menu bar. */
+/* Seamless Macs own the pixels in every guest title bar. */
 static Rect expand_box(Win *w)
 {
-	if (w->flags & DESK_WF_APP) return rect_make(app_bar_end(w)+2, 4, 11, 11);
+	if (w->flags & DESK_WF_APP) return rect_make(menus[WINMENU].trect.x0-EXPAND_WIDTH+2, 4, 11, 11);
 	return rect_offset(close_box(w), closable(w) ? 16 : 0, 0);
 }
 
@@ -735,7 +745,7 @@ static uint8_t indexed_color(uint32_t v)
 }
 static int direct_row(Win *w, int y, int x0, int x1)
 {
-	const uint8_t *row = w->buf + (y - w->content.y0) * w->stride;
+	const uint8_t *row = w->buf + (y - image_top(w)) * w->stride;
 	uint8_t *dst = wm_screen->pix + y * wm_screen->stride;
 	uint32_t *rgb = wm_rgb ? wm_rgb + y * wm_screen->w : NULL;
 	int changed = 0;
@@ -765,7 +775,7 @@ static void app_pixels(Win *w, Rect clip)
 		for (int y = clip.y0; y < clip.y1; y++) direct_row(w, y, clip.x0, clip.x1);
 		return;
 	}
-	gfx_blit(wm_screen, w->content.x0, w->content.y0, w->buf, w->stride, w->bw, w->bh,
+	gfx_blit(wm_screen, w->content.x0, image_top(w), w->buf, w->stride, w->bw, w->bh,
 	         w->lut_identity ? NULL : w->lut);
 }
 
@@ -782,7 +792,7 @@ static void draw_menubar(Rect clip)
 		gfx_set_clip(s, clip);
 		if (expandable(wm_front())) draw_expand(wm_front());
 	}
-	for (int i = end > 0 ? APPSMENU : 0; i < NMENUS; i++) {
+	for (int i = end > 0 ? WINMENU : 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
 		if (rect_empty(m->trect)) continue;
 		int on = (i == open_menu);
@@ -800,8 +810,7 @@ static void draw_menubar(Rect clip)
 				}
 			}
 		} else if (m->title) {
-			gfx_text(s, m->trect.x0 + (end > 0 && i == APPSMENU ? 3 : 8),
-			         14, m->title, on ? C_WHITE : C_BLACK, 1);
+			gfx_text(s, m->trect.x0 + 8, 14, m->title, on ? C_WHITE : C_BLACK, 1);
 		} else {
 			static const char keys[] = "kabc";
 			uint8_t c[4] = { on ? C_WHITE : C_BLACK, C_FACE1, C_FACE2, C_FACE3 };
@@ -823,8 +832,8 @@ static void draw_menubar(Rect clip)
 			break;
 		}
 	}
-	int cx = menus[WINMENU].trect.x0 - CLOCK_WIDTH;
-	if (cx >= menus[APPSMENU].trect.x1)
+	int cx = menus[WINMENU].trect.x0 - CLOCK_WIDTH - (end > 0 ? EXPAND_WIDTH : 0);
+	if (cx >= (end > 0 ? end : menus_x1))
 		gfx_text(s, cx + 5, 14, clock_text, C_BLACK, 1);
 	/* rounded top corners of the screen */
 	for (int y = 0; y < 4; y++) {
@@ -945,6 +954,13 @@ static void draw_window(Win *w, Rect clip)
 				gfx_fill(s, z, C_WHITE);
 				gfx_frame(s, z, C_BLACK);
 				gfx_frame(s, rect_make(z.x0, z.y0, w->zoomed ? 8 : 6, w->zoomed ? 8 : 6), C_BLACK);
+			} else if (pan_range(w)) {
+				Rect b = zoom_box(w);
+				gfx_fill(s, rect_inset(b, -2), title);
+				gfx_fill(s, b, C_WHITE);
+				gfx_frame(s, b, C_BLACK);
+				for (int i = 0; i < 4; i++)
+					gfx_hline(s, b.x0+5-i, b.x0+6+i, b.y0+(w->pan_y ? 3+i : 7-i), C_BLACK);
 			}
 			if (expandable(w)) {
 				gfx_fill(s, rect_inset(expand_box(w), -2), title);
@@ -1298,7 +1314,7 @@ static void release_input(Win *w)
 		ev.code = content_button;
 		if (!(w->flags & (DESK_WF_RAW | DESK_WF_FINDER))) ev.value = DESK_CANCEL;
 		ev.x = wm_ptr_x - w->content.x0;
-		ev.y = wm_ptr_y - w->content.y0;
+		ev.y = wm_ptr_y - image_top(w);
 		plat_event(w, &ev);
 		w->button_down = 0;
 		if (w->flags & DESK_WF_APP) w->app_pointer = -1;
@@ -1310,6 +1326,12 @@ Win *wm_active_mac(void)
 	if (startup || private_panel || overview) return NULL;
 	Win *w = wm_front();
 	return w && !w->shaded && (w->flags & DESK_WF_RAW) ? w : NULL;
+}
+
+int wm_audio_visible(Win *w)
+{
+	return !startup && !private_panel && !overview && (w->flags & DESK_WF_RAW) &&
+	       !w->phase && !w->shaded && here(w) && (!w->exclusive || w == fullscreen);
 }
 
 static int guest_cursor(Win *f)
@@ -1360,6 +1382,7 @@ static void present_mac(Win *w)
 {
 	if (fullscreen || private_panel || overview || !expandable(w)) return;
 	saved_content = w->content;
+	w->pan_y = 0;
 	fullscreen = w;
 	if (!(w->flags & DESK_WF_APP))
 		w->content = rect_make((wm_screen->w-w->bw)/2, (wm_screen->h-w->bh)/2, w->bw, w->bh);
@@ -1441,6 +1464,8 @@ static void toggle_mac(Win *w)
 		if (w->exclusive) remove_space(w->space);
 		appmenu_update();
 		update_cursor_visibility();
+		if ((w->flags & DESK_WF_SPACE) && guest_cursor(w))
+			send_mouse(w, DESK_EV_MOUSE_MOVE, 0, plat_now_ms());
 		wm_redraw_all();
 		return;
 	}
@@ -1486,6 +1511,9 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 {
 	if (wm_nwins >= MAX_WINDOWS)
 		return NULL;
+	if ((flags & DESK_WF_SPACE) && (!desktop_window() || space_count == INT_MAX ||
+	    (flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32)) != (DESK_WF_SPACE | DESK_WF_RAW | DESK_WF_POLL) ||
+	    w > wm_screen->w || h > wm_screen->h)) return NULL;
 	if (flags & DESK_WF_DESKTOP) n_panel = 0;
 	Win *win = calloc(1, sizeof *win);
 	if (!win)
@@ -1503,6 +1531,21 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	win->lut_identity = 1;
 	for (int i = 0; i < 256; i++)
 		win->lut[i] = i;
+	if (flags & DESK_WF_SPACE) {
+		/* Reserve a fresh Space without painting the guest on Finder or
+		 * stealing input while the client is waiting for its buffer.
+		 * Centre the return frame below the host menu bar. A screen-sized
+		 * guest retains its stride and keeps both menu bars reachable. */
+		x = (wm_screen->w - w) / 2;
+		y = (wm_screen->h - h + MENUBAR_H + TITLE_H) / 2;
+		clamp_origin(win, &x, &y);
+		win->content = rect_make(x, y, w, h);
+		win->home_space = win->space;
+		win->space = space_count++;
+		win->exclusive = 1;
+		wm_wins[wm_nwins++] = win;
+		return win;
+	}
 	if (flags & DESK_WF_APP) {
 		/* Keep the snapshot producer and boot screen out of focus,
 		 * hit testing and the switcher. Only preview the app splash. */
@@ -1592,6 +1635,21 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	update_cursor_visibility();
 	appmenu_update();
 	return win;
+}
+
+void wm_launch_space(Win *w)
+{
+	if (!w || !(w->flags & DESK_WF_SPACE) || !w->exclusive) return;
+	/* A slow boot can finish during a drag, login or session switch.
+	 * Keep that input with its owner. The new Mac remains available
+	 * through Overview and Command-Tab. */
+	if (tracking != TR_NONE || private_panel || overview || (fullscreen && fullscreen->button_down)) {
+		send_simple(w, DESK_EV_DEACTIVATE);
+		appmenu_update();
+		return;
+	}
+	motion_finish();
+	wm_select(w);
 }
 
 void wm_destroy(Win *w)
@@ -1726,6 +1784,16 @@ static void paint_shape_change(const Rect *prev, int before, const Win *w)
 	paint_pair(old, current);
 }
 
+/* A queued event can predate the previous display scan. Preserve the
+ * guest's turn, and never postpone an already due or partial scan. */
+static void advance_poll(Win *w, uint32_t due)
+{
+	if (!w->next_poll) return;
+	if (w->poll_earliest && (int32_t)(due - w->poll_earliest) < 0)
+		due = w->poll_earliest;
+	if ((int32_t)(due - w->next_poll) < 0) w->next_poll = due;
+}
+
 void wm_shape(Win *w, const struct desk_shape *shape)
 {
 	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) return;
@@ -1792,7 +1860,14 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 			paint(dock_area());
 		}
 	}
-	if (fullscreen == w) return; /* Keep shapes current for restoring the desktop. */
+	if (fullscreen == w) {
+		/* A menu can appear after the input-triggered poll. Keep shapes
+		 * current for restoring the desktop and let the next poll pick up
+		 * its pixels once, without restarting the physical input timer. */
+		if (before != w->nrects || (before && memcmp(prev, w->rects, before * sizeof *prev)))
+			advance_poll(w, plat_now_ms());
+		return;
+	}
 	if (!overview && !here(w) && !preview) return;
 	if (!preview && !w->phase && here(w) && w == wm_front() && !rect_empty(current) &&
 	    rect_empty(w->origin)) {
@@ -1812,7 +1887,7 @@ void wm_damage(Win *w, Rect r)
 	if (rect_empty(r) || w->id == motion.reveal_id) return;
 	if (w == fullscreen) { full_paint(rect_offset(r,w->content.x0,w->content.y0)); return; }
 	if (overview) ov_damage(w);
-	else if (here(w)) paint(rect_offset(r, w->content.x0, w->content.y0));
+	else if (here(w)) paint(rect_isect(w->content, rect_offset(r, w->content.x0, image_top(w))));
 }
 
 void wm_set_title(Win *w, const char *title)
@@ -1985,14 +2060,13 @@ static void appmenu_update(void)
 		paint(overview ? screen_rect() : dock_area());
 	}
 	int next = f && (f->flags & DESK_WF_FINDER);
-	int next_raw = f && (f->flags & DESK_WF_RAW);
+	int next_raw = f ? f->flags & (DESK_WF_RAW | DESK_WF_APP) : 0;
 	int changed = next != finder || next_raw != raw;
 	raw = next_raw;
 	const char *t = next ? "Finder" : f ? (f->title[0] ? f->title : "(untitled)") : "";
-	static Rect native_apps;
 	if (finder != next) {
 		finder = next;
-		for (int i = 0; i < APPSMENU - 1; i++) {
+		for (int i = 0; i < WINMENU - 1; i++) {
 			Menu tmp = menus[i + 1];
 			menus[i + 1] = alternate[i];
 			alternate[i] = tmp;
@@ -2001,13 +2075,10 @@ static void appmenu_update(void)
 	if (changed) {
 		if (!finder) menus[1].n = raw ? 1 : 3;
 		layout_menus();
-		native_apps = menus[APPSMENU].trect;
 	} else if (!strcmp(t, appmenu_name))
 		return;
 	snprintf(appmenu_name, sizeof appmenu_name, "%s", t);
 	menus[WINMENU].trect = appmenu_trect();
-	int end = app_bar_end(f);
-	menus[APPSMENU].trect = end > 0 ? rect_make(end+15, 0, 91, MENUBAR_H - 1) : native_apps;
 	paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 }
 
@@ -2029,30 +2100,6 @@ void wm_switch(int dir)
 	wm_select(order[(k + (dir < 0 ? n - 1 : 1)) % n]);
 }
 
-/* The Applications menu: one item per app Mac profile, each starting that
- * application in a Mac of its own (plat_app). Read when it opens. */
-static void apps_menu_fill(void)
-{
-	Menu *m = &menus[APPSMENU];
-	int n = plat_apps(appmenu_label, MAX_ITEMS);
-	if (n > MAX_ITEMS) n = MAX_ITEMS;
-	int bw = 0;
-	m->n = 0;
-	for (int k = 0; k < n; k++) {
-		appmenu_label[k][DESK_TITLE_LEN - 1] = 0;
-		m->items[m->n++] = (MenuItem){ appmenu_label[k], CMD_APP + k, 1 };
-	}
-	if (!m->n) {
-		snprintf(appmenu_label[0], DESK_TITLE_LEN, "No Applications");
-		m->items[m->n++] = (MenuItem){ appmenu_label[0], 0, 0 };
-	}
-	for (int k = 0; k < m->n; k++) {
-		int iw = gfx_text_width(m->items[k].label, 1);
-		if (iw > bw) bw = iw;
-	}
-	place_menu(m, m->trect.x0, MENUBAR_H - 1, bw + 32, wm_screen->h - 1);
-}
-
 static void menu_open(int i)
 {
 	if (open_menu == i)
@@ -2060,8 +2107,6 @@ static void menu_open(int i)
 	menu_close();
 	if (i == WINMENU)
 		windows_menu_fill();
-	if (i == APPSMENU)
-		apps_menu_fill();
 	open_menu = i;
 	menu_front_id = wm_front() ? wm_front()->id : 0;
 	Menu *m = &menus[i];
@@ -2130,7 +2175,7 @@ static void set_menu_hit(Menu *m, int k, uint32_t now)
 static void menu_track(uint32_t now)
 {
 	if (wm_ptr_y < MENUBAR_H) {
-		for (int i = app_bar_end(wm_front()) ? APPSMENU : 0; i < NMENUS; i++)
+		for (int i = app_bar_end(wm_front()) ? WINMENU : 0; i < NMENUS; i++)
 			if (wm_ptr_x >= menus[i].trect.x0 && wm_ptr_x < menus[i].trect.x1) {
 				menu_open(i);
 				break;
@@ -2396,17 +2441,10 @@ static void trash_highlight(int active)
 	paint(rect_make(tile_center(&d, d.n-1)-d.pitch/2, d.box.y0, d.pitch, 47));
 }
 
-/* Deliver input immediately. A queued event can predate the previous
- * display scan, so keep its timestamp from erasing the guest's turn.
- * A zero deadline already requests an immediate scan. */
 static void poll_after_input(Win *w, uint32_t now, int delay)
 {
 	w->last_input = now;
-	if (!w->next_poll) return;
-	uint32_t due = now + delay;
-	if (w->poll_earliest && (int32_t)(due - w->poll_earliest) < 0)
-		due = w->poll_earliest;
-	if ((int32_t)(due - w->next_poll) < 0) w->next_poll = due;
+	advance_poll(w, now + delay);
 }
 
 static void send_mouse(Win *w, int kind, int button, uint32_t now)
@@ -2418,7 +2456,7 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 	struct desk_event ev;
 	memset(&ev, 0, sizeof ev);
 	ev.kind = kind;
-	int x = wm_ptr_x - w->content.x0, y = wm_ptr_y - w->content.y0;
+	int x = wm_ptr_x - w->content.x0, y = wm_ptr_y - image_top(w);
 	if (w->flags & DESK_WF_RAW) {	/* a Mac wants its pointer inside its screen */
 		if (x < 0) x = 0;
 		if (y < 0) y = 0;
@@ -2630,6 +2668,15 @@ static Win *window_at(int x, int y)
 	return desktop;
 }
 
+static void pan_mac(Win *w, int down, uint32_t now)
+{
+	int offset = down ? pan_range(w) : 0;
+	if (w->pan_y == offset) return;
+	w->pan_y = offset;
+	if (guest_cursor(w)) send_mouse(w, DESK_EV_MOUSE_MOVE, 0, now);
+	paint(win_bounds(w));
+}
+
 void wm_scroll(int lines, uint32_t now)
 {
 	if (force_active) { force_event(DESK_EV_SCROLL, 0, lines, 0); return; }
@@ -2637,7 +2684,7 @@ void wm_scroll(int lines, uint32_t now)
 		return;
 	Win *w = wm_front();
 	int x = wm_ptr_x, y = wm_ptr_y;
-	if (!w || w->shaded || w->id == motion.reveal_id || (w->flags & DESK_WF_RAW) ||
+	if (!w || w->shaded || w->id == motion.reveal_id ||
 	    !rect_contains(w->content, x, y) || window_at(x, y) != w) return;
 	/* The Dock's margins and tooltip cover content too, even where
 	 * there is no clickable tile. */
@@ -2645,6 +2692,10 @@ void wm_scroll(int lines, uint32_t now)
 		Dock d;
 		dock_layout(&d);
 		if (rect_contains(d.box, x, y) || rect_contains(d.tip, x, y)) return;
+	}
+	if (w->flags & DESK_WF_RAW) {
+		if (pan_range(w)) pan_mac(w, lines > 0, now);
+		return;
 	}
 	struct desk_event ev = {.kind = DESK_EV_SCROLL, .value = lines,
 		.x = x - w->content.x0, .y = y - w->content.y0, .time_ms = now};
@@ -2965,8 +3016,6 @@ static void flash_finish(void)
 	} else if (cmd == CMD_CLOSE || cmd == CMD_QUIT) {
 		Win *f = wm_front();
 		if (f && closable(f)) close_window(f);
-	} else if (cmd >= CMD_APP && cmd < CMD_APP + MAX_ITEMS) {
-		plat_app(appmenu_label[cmd - CMD_APP]);
 	} else if (cmd >= CMD_WINDOW && cmd < CMD_WINDOW + MAX_ITEMS) {
 		Win *x = wm_find(winmenu_id[cmd - CMD_WINDOW]);	/* (it may have gone meanwhile) */
 		if (x) wm_select(x);
@@ -3094,6 +3143,9 @@ void wm_button(int button, int down, uint32_t now)
 			} else if ((w->flags & DESK_WF_ZOOM) && rect_contains(rect_inset(zoom_box(w), -2), wm_ptr_x, wm_ptr_y)) {
 				title_id = 0;
 				zoom_window(w);
+			} else if (!button && pan_range(w) && rect_contains(rect_inset(zoom_box(w), -2), wm_ptr_x, wm_ptr_y)) {
+				title_id = 0;
+				pan_mac(w, !w->pan_y, now);
 			} else if (!button && expandable(w) && rect_contains(rect_inset(expand_box(w), -2), wm_ptr_x, wm_ptr_y)) {
 				title_id = 0;
 				tracking = TR_EXPAND;
@@ -3311,6 +3363,10 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	}
 	/* Keep global navigation under host control even in a MacBox. */
 	if (desktop_window() && tracking == TR_NONE && value) {
+		if (!overview && mods == DESK_MOD_CTRL && (code == 104 || code == 109) && pan_range(w)) {
+			if (value == 1) pan_mac(w, code == 109, now);
+			return;
+		}
 		if (mods == DESK_MOD_CTRL && (code == 105 || code == 106)) {
 			int next = space + (code == 105 ? -1 : 1);
 			if (value == 1 && next >= 0 && next < space_count) choose_space(next, 0);
@@ -3426,7 +3482,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 static int poll_cursor(Win *w, int y, int left, int end, Rect *changed)
 {
 	int row = y - cur_rect.y0;
-	const volatile uint8_t *src = w->buf + (y - w->content.y0) * w->stride;
+	const volatile uint8_t *src = w->buf + (y - image_top(w)) * w->stride;
 	uint8_t *dst = wm_screen->pix + y * wm_screen->stride;
 	int updated = 0;
 	for (int x = left; x < end; x++) {
@@ -3476,7 +3532,7 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 		return updated;
 	}
 	int n = x1 - x0;
-	const uint8_t *src = w->buf + (y - w->content.y0) * w->stride + (x0 - w->content.x0);
+	const uint8_t *src = w->buf + (y - image_top(w)) * w->stride + (x0 - w->content.x0);
 	uint8_t *dst = s->pix + y * s->stride + x0;
 	int first = -1, last = -1;
 	/* src is the client's shared buffer, which the client (the Mac) writes
@@ -3526,6 +3582,11 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 	int pages = (bytes + 4095) >> DESK_DIRTY_SHIFT;
 	int direct = wm_direct_fb && !(w->flags & (DESK_WF_RGB16|DESK_WF_RGB32))
 	             && (fullscreen || count >= (pages+3)/4);
+	/* Erasing and redrawing a 16-row cursor at 640 pixels can touch
+	 * four pages at each position. Bound VRAM reads to that much work.
+	 * A first sync, menu or larger redraw keeps write-only transfers. */
+	int sparse = direct && fullscreen && w->page_polls > 1 &&
+	             count <= 8 && count < (pages+3)/4;
 	int done = 0, copied = 0;
 	int i = w->resume_page;
 	w->resume_page = 0;
@@ -3547,10 +3608,26 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 		copied += i - start;
 		int first = (start << DESK_DIRTY_SHIFT) / w->stride;
 		int past = ((i << DESK_DIRTY_SHIFT) + w->stride-1) / w->stride;
-		if (first < done) first = done;
 		if (past > w->bh) past = w->bh;
+		if (sparse) {
+			/* In fullscreen the entire indexed surface is visible. Read
+			 * only the dirty bytes, including both halves of a scanline
+			 * split at the four-page input checkpoint. */
+			int offset = first * w->stride;
+			for (int y = first; y < past; y++, offset += w->stride) {
+				int left = (start << DESK_DIRTY_SHIFT) - offset;
+				int right = (i << DESK_DIRTY_SHIFT) - offset;
+				if (left < 0) left = 0;
+				if (right > w->bw) right = w->bw;
+				if (left < right)
+					poll_row(w, y + image_top(w), w->content.x0 + left,
+					         w->content.x0 + right, changed);
+			}
+			continue;
+		}
+		if (first < done) first = done;
 		done = past;
-		Rect block = {w->content.x0,w->content.y0+first,w->content.x1,w->content.y0+past};
+		Rect block = {w->content.x0,image_top(w)+first,w->content.x1,image_top(w)+past};
 		for (int k = 0; k < vis->n; k++) {
 			Rect r = rect_isect(block, vis->r[k]);
 			if (rect_empty(r)) continue;

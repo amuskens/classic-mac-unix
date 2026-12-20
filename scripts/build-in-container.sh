@@ -103,6 +103,14 @@ for c in "$SRC"/macbox/*.c; do
     m68k-linux-gnu-gcc -m68030 -Os -static -Wall -fno-delete-null-pointer-checks -Wno-array-bounds -o "$OUT/rootfs-extra/usr/bin/$(basename "$c" .c)" "$c"
 done
 
+# Build a fresh classic HFS image for loose System Folders. libhfs only
+# runs in the unprivileged helper, never in the desktop server or MacBox.
+hfs_tar=$WORK/dl/hfsutils_3.2.6.orig.tar.gz
+fetch "https://deb.debian.org/debian/pool/main/h/hfsutils/hfsutils_3.2.6.orig.tar.gz" "$hfs_tar"
+echo "bc9d22d6d252b920ec9cdf18e00b7655a6189b3f34f42e58d5bb152957289840  $hfs_tar" | sha256sum -c -
+tar -C "$WORK" -xzf "$hfs_tar" hfsutils-3.2.6/libhfs
+bash "$SRC/macbox/folder/build.sh" "$WORK/hfsutils-3.2.6" "$OUT/rootfs-extra/usr/bin/macbox-folder"
+
 # macbox (Basilisk II core, native 68k): built in the volume, binary into rootfs
 if [ "${SKIP_MACBOX:-0}" != 1 ]; then
     make -C "$SRC/macbox/basilisk" OBJ="$WORK/macbox-obj" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"

@@ -2,6 +2,7 @@
 #define FINDER_MAC_H
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #define MAC_VOLUME "/Volumes/Macintosh HD"
 #define MAC_PANELS MAC_VOLUME "/System Folder/Control Panels"
@@ -23,6 +24,9 @@ typedef struct {
 	Byte ext[12];
 } MacFork;
 int mac_launcher_resources(const MacFork *fork, int fd);
+enum MacBoot { MAC_BOOT_SOURCE, MAC_BOOT_SIZE, MAC_BOOT_DEVICE };
+int mac_boot_source(const char *path, enum MacBoot mode, FILE *out);
+int mac_boot_resources(const MacFork *fork);
 int mac_install_catalog(const char *key);
 int mac_install_icons(const char *key);
 void mac_queue(const char *dev, dev_t mounted);
