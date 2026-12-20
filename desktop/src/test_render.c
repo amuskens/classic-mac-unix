@@ -15,6 +15,7 @@
 #include "wm.h"
 #include "finder.h"
 #include "mission.h"
+#include "dockprefs.h"
 #include "settings.h"
 
 static int preferences = -1;
@@ -40,6 +41,11 @@ static int count_ev(Win *w, int kind, int code, int value)
 
 void plat_event(Win *w, struct desk_event *ev)
 {
+	if (w->kind == WK_DOCK) {
+		dock_prefs_event(w,ev);
+		if (ev->kind == DESK_EV_CLOSE) wm_free_server_window(w);
+		return;
+	}
 	if (w->kind == WK_MISSION) {
 		mission_event(w,ev);
 		if (ev->kind == DESK_EV_CLOSE) wm_free_server_window(w);
@@ -796,6 +802,95 @@ static void test_mission_panel(const char *dir, uint32_t *clock)
 	close(preferences);
 	preferences = -1;
 	rmdir(path);
+	*clock = t;
+}
+
+static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
+{
+	char path[] = "/tmp/desk-dock-XXXXXX";
+	if (!mkdtemp(path)) { CHECK(0, "create Dock settings directory"); return; }
+	preferences = open(path,O_RDONLY|O_DIRECTORY);
+	uint32_t t = *clock;
+	int effects = wm_effects, W = scr.w, H = scr.h;
+	int top = (H-47)*W + W/2;
+	wm_effects = 0;
+	dock_prefs_init(501);
+	dock_prefs_open();
+	Win *panel = wm_front();
+	CHECK(panel->kind == WK_DOCK, "Dock preferences open");
+	int x = panel->content.x0, y = panel->content.y0;
+	press_at(x+25,y+64,&t);
+	move_to(20,40,&t);
+	shot(dir,"08d-dock-settings");
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "visibility changes wait for Save");
+	press_at(x+288,y+165,&t);
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "save overlap mode");
+	dock_prefs_init(502);
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "Dock preferences are per user");
+	dock_prefs_init(501);
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "reload overlap mode");
+	move_to(20,40,&t);
+	Win *w = wm_create(100,80,12,H-90,"Small",0,guest,W,NULL,WK_CLIENT);
+	CHECK(scr.pix[top] == C_BLACK, "window beside the Dock leaves it visible");
+	wm_move(w,W/2-50,H-47-81);
+	CHECK(scr.pix[top] == C_BLACK, "touching the Dock edge does not overlap");
+	wm_move(w,W/2-50,H-47-80);
+	CHECK(scr.pix[top+72] == C_WHITE, "one row of overlap hides Dock");
+	check_consistent("window enters Dock");
+	wm_move(w,W/2-50,H-90);
+	CHECK(scr.pix[top] == C_RED, "window occupies hidden Dock area");
+	move_to(W/2,H-1,&t);
+	CHECK(scr.pix[top] == C_BLACK, "edge reveal while overlapping");
+	move_to(20,40,&t);
+	CHECK(scr.pix[top] == C_RED, "overlap hides Dock after leaving edge");
+	wm_key(88,1,0,0,++t);
+	CHECK(scr.pix[top] == C_BLACK, "F12 keeps Dock visible over a window");
+	wm_key(88,1,0,0,++t);
+	CHECK(wm_dock_mode() == DOCK_OVERLAP && scr.pix[top] == C_RED, "F12 restores overlap mode");
+	wm_move(w,12,H-90);
+	CHECK(scr.pix[top] == C_BLACK, "moving beside Dock restores it");
+	check_consistent("window leaves Dock");
+	wm_move(w,W/2-50,H-90);
+	wm_key(50,1,0,DESK_MOD_META,++t);
+	CHECK(w->minimized && scr.pix[top] == C_BLACK, "minimized windows do not hide the Dock");
+	wm_select(w);
+	CHECK(!w->minimized && scr.pix[top] == C_RED, "restoring an overlapping window hides Dock");
+	wm_destroy(w);
+	w = wm_create(280,160,260,90,"Zoom",DESK_WF_GROW|DESK_WF_ZOOM,guest,W,NULL,WK_CLIENT);
+	press_at(w->content.x1-12,w->content.y0-10,&t);
+	CHECK(w->zoomed && scr.pix[top] == C_RED, "zoom into Dock area hides Dock");
+	press_at(w->content.x1-12,w->content.y0-10,&t);
+	CHECK(!w->zoomed && scr.pix[top] == C_BLACK, "restoring original size brings Dock back");
+	wm_destroy(w);
+	Win *app = wm_create(W,H,0,0,"Guest",DESK_WF_APP|DESK_WF_RAW,guest,W,NULL,WK_CLIENT);
+	struct desk_shape shape = {.count=2,.rects={{5,H-90,90,H},{W-90,H-90,W-5,H}}};
+	wm_shape(app,&shape);
+	CHECK(scr.pix[top] == C_BLACK, "Dock stays visible between guest windows");
+	shape.rects[0].right = W/2+20;
+	wm_shape(app,&shape);
+	CHECK(scr.pix[top] == C_RED, "moving guest surface hides Dock");
+	check_consistent("guest enters Dock");
+	shape.rects[0].right = 90;
+	wm_shape(app,&shape);
+	CHECK(scr.pix[top] == C_BLACK, "moving guest surface restores Dock");
+	check_consistent("guest leaves Dock");
+	dock_prefs_open();
+	press_at(x+24,y+88,&t);
+	wm_key(1,1,0,0,++t);
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "cancel Dock preference");
+	dock_prefs_open();
+	press_at(x+24,y+88,&t);
+	press_at(x+288,y+165,&t);
+	shape.rects[0].right = W/2+20;
+	wm_shape(app,&shape);
+	CHECK(wm_dock_mode() == DOCK_ALWAYS && scr.pix[top] == C_BLACK, "disable Dock hiding");
+	wm_destroy(app);
+	unlinkat(preferences,"501-dock",0);
+	close(preferences);
+	preferences = -1;
+	rmdir(path);
+	wm_set_dock_mode(DOCK_WINDOWS);
+	wm_effects = effects;
 	*clock = t;
 }
 
@@ -1603,6 +1698,13 @@ int main(int argc, char **argv)
 	wm_open_panel("Mission Control");
 	CHECK(commands[ncommands-1] == CMD_MISSION, "Mission Control opens by name");
 	test_mission_panel(dir,&t);
+	move_to(13,10,&t);
+	wm_button(0,1,++t);
+	move_to(70,60,&t);
+	move_to(205,60,&t);
+	move_to(245,236,&t);
+	wm_button(0,0,++t);
+	CHECK(ncommands && commands[ncommands-1] == CMD_DOCK, "Dock in Control Panels");
 	wm_open_panel("MacTCP");
 	CHECK(commands[ncommands-1] == CMD_TCPIP, "direct MacTCP opens native TCP/IP");
 	wm_select(mac);
@@ -1760,6 +1862,7 @@ int main(int argc, char **argv)
 	CHECK(wm_front() == desk && pix[dock_top] == C_BLACK, "empty Space shows Dock");
 	guest = malloc(W * H);
 	memset(guest, C_RED, W * H);
+	test_dock_modes(dir,guest,&t);
 	/* The second Finder mouse-down creates the folder before mouse-up. */
 	move_to(W-40, 52, &t);
 	wm_button(0, 1, ++t);

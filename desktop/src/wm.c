@@ -118,6 +118,10 @@ static int tcp_name(const char *s)
 
 void wm_open_panel(const char *name)
 {
+	if (!strcasecmp(name, "Dock")) {
+		plat_command(CMD_DOCK);
+		return;
+	}
 	if (!strcasecmp(name, "Mission Control")) {
 		plat_command(CMD_MISSION);
 		return;
@@ -1823,6 +1827,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 	int preview = shape->h.type == DESK_PREVIEW;
 	if (preview && (w->phase != WM_STARTING || shape->count > 1 || shape->closing)) return;
 	if (overview) ov_forget(w->id);
+	int dock_hidden = autohide == DOCK_OVERLAP && dock_auto_hidden();
 	Rect old = window_area(w), current = {0};
 	Rect prev[DESK_RECTS];
 	int before = w->phase == WM_VISIBLE && !shape->closing ? w->nrects : 0;
@@ -1875,7 +1880,9 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 				send_simple(w, DESK_EV_ACTIVATE);
 				appmenu_update();
 			} else wm_select(w);
-		} else if (autohide && !preview && here(w) &&
+		} else if (autohide == DOCK_OVERLAP && !preview && here(w)) {
+			dock_after_move(dock_hidden);
+		} else if (autohide == DOCK_WINDOWS && !preview && here(w) &&
 		           rect_empty(old) != rect_empty(current)) {
 			/* The last Mac document can close while the guest stays
 			 * running. Its next window can appear without a focus change. */
@@ -1968,8 +1975,10 @@ void wm_move(Win *w, int x, int y)
 	if (fullscreen == w) { leave_fullscreen(); wm_redraw_all(); }
 	if (w->flags & (DESK_WF_APP | DESK_WF_DESKTOP)) return;
 	clamp_origin(w, &x, &y);
+	int dock_hidden = autohide == DOCK_OVERLAP && dock_auto_hidden();
 	Rect old = win_bounds(w);
 	w->content = rect_make(x, y, w->bw, w->bh);
+	dock_after_move(dock_hidden);
 	paint_pair(old, win_bounds(w));
 	update_cursor_visibility();
 }
@@ -2168,6 +2177,7 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"Remote Access...", CMD_REMOTE, 1};
 	panels.items[panels.n++] = (MenuItem){"Startup Disk...", CMD_STARTUP_DISK, 1};
 	panels.items[panels.n++] = (MenuItem){"Mission Control...", CMD_MISSION, 1};
+	panels.items[panels.n++] = (MenuItem){"Dock...", CMD_DOCK, 1};
 	place_menu(&panels, parent.x1, parent.y0 - 1, width, wm_screen->h - 1);
 	submenu = 1;
 	paint(rect_inset(panels.box, -1));

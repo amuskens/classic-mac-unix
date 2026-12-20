@@ -1230,11 +1230,14 @@ window, including a Finder folder, hides it so windows can use the bottom
 of the screen. Closing or minimizing the last window brings it back. A
 MacBox with no visible windows leaves the Dock visible on an empty desktop.
 
+In [Control Panels > Dock](control-panels.md#dock), choose to hide the
+Dock only when a window overlaps it, keep it visible, or use the default
+behavior. Save stores the choice for your account.
+
 Move the pointer or drag an item to the bottom edge to reveal the Dock.
-Move up away from the Dock to hide it again. To keep it on screen, choose
-Keep Dock Visible from a Dock icon's menu. Choose Hide Dock with Windows
-to restore automatic hiding. Command-Option-D or F12 switches between
-these two modes for the current session.
+Move up away from the Dock to hide it again. A Dock icon's menu,
+Command-Option-D or F12 switches between always visible and the last
+hiding mode for the current session.
 
 Click Finder to raise a folder in this Space, restore a minimized folder,
 or open Everything when none are open. Window Overview and Terminal follow

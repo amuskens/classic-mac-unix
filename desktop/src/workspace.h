@@ -2,7 +2,10 @@
  * names. All thumbnail reads stay inside the server-sized client buffers. */
 #define PINS 12
 static struct desk_dock_item pinned[PINS];
-static int npins, overview, autohide = 1, reveal, hover = -1;
+static int npins, overview, reveal, hover = -1;
+static int autohide = DOCK_WINDOWS, last_hiding = DOCK_WINDOWS;
+static Rect dock_footprint;
+static int dock_screen_width;
 static void paint(Rect r);
 static void paint_pair(Rect a, Rect b);
 static void update_cursor_visibility(void);
@@ -22,13 +25,7 @@ static int workspace_window(Win *w)
 	       (!(w->flags & DESK_WF_APP) || w->nrects || w->exclusive);
 }
 
-static int dock_auto_hidden(void)
-{
-	if (autohide)
-		for (int i = 0; i < wm_nwins; i++)
-			if (here(wm_wins[i]) && workspace_window(wm_wins[i])) return 1;
-	return 0;
-}
+static int dock_auto_hidden(void);
 
 static int show_dock(void)
 {
@@ -40,16 +37,27 @@ static int dock_hit(int x, int y);
 /* A refresh can move a different tile under a stationary pointer. */
 static void dock_refresh_hover(void)
 {
+	dock_footprint = (Rect){0};
 	hover = tracking == TR_NONE ? dock_hit(wm_ptr_x, wm_ptr_y) : -1;
 }
 
-static void dock_toggle_hiding(void)
+int wm_dock_mode(void) { return autohide; }
+
+void wm_set_dock_mode(int mode)
 {
-	autohide = !autohide;
+	if (mode < DOCK_ALWAYS || mode > DOCK_OVERLAP) return;
+	autohide = mode;
+	if (mode != DOCK_ALWAYS) last_hiding = mode;
+	if (!wm_screen) return;
 	reveal = 0;
 	dock_refresh_hover();
 	paint(dock_area());
 	update_cursor_visibility();
+}
+
+static void dock_toggle_hiding(void)
+{
+	wm_set_dock_mode(autohide ? DOCK_ALWAYS : last_hiding);
 }
 
 /* Touching the bottom of an idle desktop must not leave the Dock
@@ -169,6 +177,48 @@ static void dock_layout(Dock *d)
 		}
 		d->tip = rect_make(x, d->box.y0 - gap - 18, tw, 18);
 	}
+}
+
+/* Use the resting Dock, never the transient label or bouncing icon.
+ * Its width changes with the tile list. Reuse it between list refreshes
+ * so polling a guest does not rebuild the switch order for every row. */
+static int dock_intersects(Rect r)
+{
+	if (r.y1 <= wm_screen->h-47) return 0;
+	if (rect_empty(dock_footprint) || dock_footprint.y1 != wm_screen->h ||
+	    dock_screen_width != wm_screen->w) {
+		Dock d;
+		dock_layout(&d);
+		dock_footprint = d.box;
+		dock_screen_width = wm_screen->w;
+	}
+	return !rect_empty(rect_isect(r,dock_footprint));
+}
+
+static int dock_auto_hidden(void)
+{
+	if (autohide == DOCK_ALWAYS) return 0;
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if (!here(w) || !workspace_window(w)) continue;
+		if (autohide == DOCK_WINDOWS) return 1;
+		if (w->flags & DESK_WF_APP) {
+			/* The gaps between separate Mac windows are desktop. */
+			for (int j = 0; j < w->nrects; j++)
+				if (dock_intersects(w->rects[j])) return 1;
+		} else if (dock_intersects(win_frame(w))) return 1;
+	}
+	return 0;
+}
+
+/* A partial window repaint cannot restore the rest of the Dock when
+ * a single edge crosses it. Repaint the strip only on a transition. */
+static void dock_after_move(int was_hidden)
+{
+	if (autohide != DOCK_OVERLAP || was_hidden == dock_auto_hidden()) return;
+	reveal = 0;
+	dock_refresh_hover();
+	paint(dock_area());
 }
 
 static int dock_hit(int x, int y)

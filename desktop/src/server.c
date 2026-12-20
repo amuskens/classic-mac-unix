@@ -49,6 +49,7 @@
 #include "tcpip.h"
 #include "boxsettings.h"
 #include "mission.h"
+#include "dockprefs.h"
 #include "clip.h"
 #include "route.h"
 
@@ -615,6 +616,10 @@ static void display_open(void)
 void plat_event(Win *w, struct desk_event *ev)
 {
 	if (!w->cl) {
+		if (w->kind == WK_DOCK) {
+			dock_prefs_event(w, ev);
+			if (ev->kind != DESK_EV_CLOSE) return;
+		}
 		if (w->kind == WK_MISSION) {
 			mission_event(w, ev);
 			if (ev->kind != DESK_EV_CLOSE) return;
@@ -1814,6 +1819,7 @@ void plat_command(int cmd)
 		break;
 	case CMD_DISPLAY: display_open(); break;
 	case CMD_MISSION: mission_open(); break;
+	case CMD_DOCK: dock_prefs_open(); break;
 	case CMD_AUDIO: sound_open(); break;
 	case CMD_SNAPSHOTS: spawn("desk snapshots"); break;
 	case CMD_STARTUP_DISK: spawn("desk startup-disk"); break;
@@ -2063,6 +2069,7 @@ int desk_server_main(int argc, char **argv)
 	if (!boot || fb_bpp < 8 || display.gray) set_palette(NULL);
 	input_init();
 	mission_init(sess_uid);
+	dock_prefs_init(sess_uid);
 	wm_effects = !getenv("DESK_NO_EFFECTS");
 	/* Keep lightweight Space and overview outlines on low-overhead images. */
 	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&
