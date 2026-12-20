@@ -67,8 +67,7 @@ Execute68kTrap:
 		lea	exectrapret,%a2		| a2 = return address
 		movew	%sp@(16),%d2		| d2 = trap word
 		movel	0x28:w,%sp@-		| A-line vector
-		addql	#8,%sp@			| +10: skip the dispatcher's own
-		addql	#2,%sp@			|      register save
+		addil	#10,%sp@		| skip the dispatcher's own register save
 		rts
 exectrapret:
 		movel	%a6,%sp@-
@@ -110,9 +109,10 @@ EmulOpTrampoline:
 
 		movel	%a0,%sp@-		| arg 2: M68kRegisters *
 		movel	%a0@(66),%a1		| saved PC
-		addql	#2,%a0@(66)		| skip EMUL_OP opcode
-		movew	%a1@,%sp@-		| arg 1: opcode (as int: low word)
-		clrw	%sp@-
+		moveq	#0,%d0
+		movew	%a1@+,%d0		| fetch opcode and advance PC together
+		movel	%a1,%a0@(66)		| no second read of the saved PC
+		movel	%d0,%sp@-		| arg 1: zero-extended opcode
 		jbsr	macbox_emulop
 		addql	#8,%sp
 

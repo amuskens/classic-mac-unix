@@ -2,6 +2,48 @@
 #define DESK_SYNC_ROW_H
 
 #include <stdint.h>
+#include <string.h>
+
+/* Copy a visible, disjoint rectangle without reading the framebuffer.
+ * The screen often has a 1024-byte stride for 640 visible pixels. Keep
+ * padding untouched and pay for setup once per rectangle. Use ordinary
+ * longword stores even on the 040, so video cards need no burst support. */
+static inline void copy_indexed_rows(const uint8_t *src, uint8_t *dst, int width,
+                                     int rows, int src_stride, int dst_stride)
+{
+	if (width <= 0 || rows <= 0) return;
+#if defined(__m68k__) && !defined(DESK_FORCE_C)
+	/* Eight postincrement moves and one DBRA per 32 bytes. Keep its
+	 * 16-bit count within range even for a non-screen surface. */
+	if (!(width & 31) && width <= 65536 * 32 &&
+	    !(((uintptr_t)src | (uintptr_t)dst | src_stride | dst_stride) & 3)) {
+		int blocks = (width >> 5) - 1;
+		for (;;) {
+			int count = blocks;
+			asm volatile(
+				"1: .rept 8\n"
+				"move.l (%[src])+,(%[dst])+\n"
+				".endr\n"
+				"dbra %[count],1b"
+				: [src] "+&a"(src), [dst] "+&a"(dst), [count] "+&d"(count)
+				: : "cc", "memory");
+			if (!--rows) return;
+			src += src_stride - width;
+			dst += dst_stride - width;
+		}
+	}
+#endif
+	if (width == src_stride && width == dst_stride) {
+		memcpy(dst, src, (size_t)width * rows);
+		return;
+	}
+	for (;;) {
+		memcpy(dst, src, width);
+		if (!--rows) return;
+		src += src_stride;
+		dst += dst_stride;
+	}
+}
 
 /* One visible indexed span, disjoint buffers, first = last = -1 on entry.
  * Damage is inclusive and rounded to changed 16-byte groups, then 4-byte
@@ -84,9 +126,65 @@ static inline int sync_row(const uint8_t *src, uint8_t *dst, int n, int *first, 
 static inline int sync_mapped_row(const uint8_t *src, uint8_t *dst, int n,
                                  const uint8_t *lut, int *first, int *last)
 {
+	int i = 0;
+#if defined(__m68k__) && !defined(DESK_FORCE_C)
+	/* Read each shared word once. D1 caches the last source word, D3
+	 * its translation. Replace the low byte of D0 through the zero-
+	 * extended D2 index and rotate four times to restore byte order.
+	 * The first word always goes through the lookup, including zero. */
+	if (n >= 4) {
+		const uint8_t *p = src;
+		uint8_t *q = dst;
+		int count = (n >> 2) - 1;
+#define MAP_WORD \
+		"moveq #0,%%d2\n" \
+		"move.l (%[p])+,%%d0\n bra.s 2f\n" \
+		"1: move.l (%[p])+,%%d0\n" \
+		"cmp.l %%d1,%%d0\n beq.s 3f\n" \
+		"2: move.l %%d0,%%d1\n" \
+		".rept 4\n" \
+		"move.b %%d0,%%d2\n" \
+		"move.b (%[lut],%%d2.w),%%d0\n" \
+		"ror.l #8,%%d0\n" \
+		".endr\n" \
+		"move.l %%d0,%%d3\n" \
+		"3: "
+		/* DBRA decrements only the low word. Carry into the high
+		 * word after it wraps, for spans over 65536 longwords. */
+#define NEXT_WORD \
+		"dbra %[count],1b\n clr.w %[count]\n subq.l #1,%[count]\n bpl.s 1b"
+		if (!first) {
+			asm volatile(MAP_WORD
+				"move.l %%d3,(%[q])+\n"
+				NEXT_WORD
+				: [p] "+&a"(p), [q] "+&a"(q), [count] "+&d"(count)
+				: [lut] "a"(lut)
+				: "d0", "d1", "d2", "d3", "cc", "memory");
+		} else {
+			uintptr_t lo = 0, hi = 0;
+			asm volatile(MAP_WORD
+				"cmp.l (%[q]),%%d3\n beq.s 4f\n"
+				"move.l %%d3,(%[q])\n"
+				"tst.l %[lo]\n bne.s 5f\n move.l %[q],%[lo]\n"
+				"5: move.l %[q],%[hi]\n"
+				"4: addq.l #4,%[q]\n"
+				NEXT_WORD
+				: [p] "+&a"(p), [q] "+&a"(q), [count] "+&d"(count),
+				  [lo] "+&d"(lo), [hi] "+&d"(hi)
+				: [lut] "a"(lut)
+				: "d0", "d1", "d2", "d3", "cc", "memory");
+			if (lo) {
+				*first = lo - (uintptr_t)dst;
+				*last = hi - (uintptr_t)dst + 3;
+			}
+		}
+#undef NEXT_WORD
+#undef MAP_WORD
+		i = n & ~3;
+	}
+#else
 	union { uint32_t word; uint8_t bytes[4]; } raw, mapped;
 	uint32_t previous = 0;
-	int i = 0;
 	for (; i + 4 <= n; i += 4) {
 		raw.word = *(const volatile u32_unaligned *)(src + i);
 		if (!i || raw.word != previous) {
@@ -104,6 +202,7 @@ static inline int sync_mapped_row(const uint8_t *src, uint8_t *dst, int n,
 		}
 		*d = mapped.word;
 	}
+#endif
 	for (; i < n; i++) {
 		uint8_t v = lut[((const volatile uint8_t *)src)[i]];
 		if (first) {

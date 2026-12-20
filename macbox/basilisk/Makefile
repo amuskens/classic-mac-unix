@@ -6,8 +6,9 @@ CC       = m68k-linux-gnu-gcc
 B        = ../../third_party/basilisk/src
 OBJ     ?= obj
 OUT     ?= .
-CPUFLAGS = -m68030
-CXXFLAGS = $(CPUFLAGS) -O2 -g -fno-omit-frame-pointer -fno-strict-aliasing -fno-delete-null-pointer-checks \
+CPUFLAGS ?= -m68030
+OPT      ?= -O2
+CXXFLAGS = $(CPUFLAGS) $(OPT) -g -fno-omit-frame-pointer -fno-strict-aliasing -fno-delete-null-pointer-checks \
            -Wno-narrowing -Wno-write-strings -DDATADIR=\"/etc/macbox\" -DMACBOX \
            -I. -I$(B)/Unix -I$(B)/include -I$(B)/native_cpu -I$(B)
 LDFLAGS  = $(CPUFLAGS) -static -pthread
@@ -57,7 +58,7 @@ $(OBJ)/ether_unix.o: CXXFLAGS += -I$(B)/slirp
 $(OBJ)/ether_unix.o: $(B)/slirp/libslirp.h $(B)/slirp/ctl.h
 $(OBJ)/slirp/%.o: $(B)/slirp/%.c config.h $(SLIRP_H)
 	@mkdir -p $(OBJ)/slirp
-	$(CC) $(CPUFLAGS) -O2 -g -fno-strict-aliasing -I. -I$(B)/slirp $(SLIRP_DEFS) -w -c $< -o $@
+	$(CC) $(CPUFLAGS) $(OPT) -g -fno-strict-aliasing -I. -I$(B)/slirp $(SLIRP_DEFS) -w -c $< -o $@
 $(OBJ)/%.o: %.cpp config.h keymap_adb.h macbox_exit.h font8x16.h
 	@mkdir -p $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -77,7 +78,7 @@ $(OBJ)/audio_macbox.o $(OBJ)/video_desk.o: ../../desktop/src/deskproto.h
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox
 $(OBJ)/pvsr_macbox.o: pvsr_sites.h
-$(OBJ)/main_macbox.o: background.h irq_mutex.h
+$(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h fpe_frame.h
 $(OBJ)/adb.o $(OBJ)/video_desk.o: $(B)/include/adb.h
 
 $(OBJ)/snapshot_macbox.o: snapshot_page.h

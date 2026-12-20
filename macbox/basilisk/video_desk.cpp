@@ -74,21 +74,22 @@ static pthread_t desk_thread;
 static volatile bool desk_cancel;
 static bool desk_thread_active;
 static int desk_background;  // written by the input thread, read at SynchIdleTime
+static int desk_input_held;
 
 // A background process can repeatedly request a subset of Mac events,
 // leaving the same event at the head of the queue. Let it sleep after
 // several unchanged idle visits. Never dequeue an event on its behalf.
 // Return true only if Basilisk should still do its own fixed delay.
-bool DeskIdleWait(uint32 head)
+bool DeskIdleWait(uint32 head, M68kRegisters *r)
 {
-	extern bool MacboxForegroundWait(void);
+	extern bool MacboxForegroundWait(M68kRegisters *);
 	static uint32 last_head;
 	static unsigned repeats;
 	const bool background = __atomic_load_n(&desk_background, __ATOMIC_RELAXED);
 	if (!head || !background || head != last_head) {
 		last_head = head;
 		repeats = 0;
-		return !head && (background || !MacboxForegroundWait());
+		return !head && (background || !MacboxForegroundWait(r));
 	}
 	if (++repeats < 4) return false;
 	repeats = 0;
@@ -418,11 +419,14 @@ static void *desk_input_func(void *arg)
 	extern bool CrashKey(int code, int value);
 	extern void MacboxWakeOnInput(void);
 	extern uint32 macbox_tick_count(void);
+	extern bool MacboxLongWait(void);
 	// events, and the clipboard (up to 64 KB)
 	static uint8 msg[DESK_CLIP_MSG_MAX + 4] __attribute__((aligned(4)));
 	vector<uint8> clip;
 	const bool shapes = integrated && !getenv("MACBOX_PRELOAD");
 	unsigned buttons = 0;
+	bool keys[KEY_MAX + 1] = {};
+	unsigned held = 0;
 	uint32 last_scan = 0;
 	unsigned moves = 0;
 	while (!desk_cancel) {
@@ -444,7 +448,11 @@ static void *desk_input_func(void *arg)
 		struct pollfd pf = { desk_fd, POLLIN, 0 };
 		// A focus or input event wakes poll immediately. Only the passive
 		// shape scan runs less often while the Mac is behind other windows.
-		if (poll(&pf, 1, shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100) <= 0) {
+		// The socket always triggers an immediate wake. Passive window
+		// scans can wait while the Mac thread itself is parked.
+		int interval = MacboxLongWait() ? 150 :
+			shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100;
+		if (poll(&pf, 1, interval) <= 0) {
 			moves = 0;
 			continue;
 		}
@@ -469,6 +477,7 @@ dispatch:
 		if (n >= (int)sizeof(struct desk_clip) && ((struct desk_hdr *)msg)->type == DESK_CLIP) {
 			if (desk_clip)
 				RtbDeskClipGive(msg, n);
+			MacboxWakeOnInput();
 			continue;
 		}
 		if (n == sizeof(desk_pcm) && ((desk_hdr *)msg)->type == DESK_PCM) {
@@ -497,7 +506,6 @@ dispatch:
 				n = 0;
 			}
 			ADBMouseMoved(ev.x, ev.y);
-			MacboxWakeOnInput();
 			if (n > 0) {
 				// Process the first non-motion record before polling again.
 				goto dispatch;
@@ -535,6 +543,10 @@ dispatch:
 			if (CrashKey(ev.code, ev.value))
 				break;		// macbox's own keys
 			if (ev.code <= KEY_MAX && desk_adb[ev.code] != 0xff) {
+				if ((ev.value == 1 || ev.value == 0) && keys[ev.code] != (ev.value != 0)) {
+					keys[ev.code] = ev.value != 0;
+					if (ev.value) ++held; else --held;
+				}
 				if (ev.value == 1) ADBKeyDown(desk_adb[ev.code]);
 				else if (ev.value == 0) ADBKeyUp(desk_adb[ev.code]);
 			}
@@ -544,6 +556,8 @@ dispatch:
 			break;
 		case DESK_EV_DEACTIVATE:
 			__atomic_store_n(&desk_background, 1, __ATOMIC_RELAXED);
+			memset(keys, 0, sizeof keys);
+			held = buttons = 0;
 			// the user left this Mac: what its front application copied
 			// goes to the desktop (rtb_macbox.cpp)
 			if (desk_clip)
@@ -552,7 +566,12 @@ dispatch:
 		}
 		// Queue the ADB interrupt or publish the focus/close state before
 		// waking a waiter, so it cannot go back to sleep ahead of input.
-		MacboxWakeOnInput();
+		__atomic_store_n(&desk_input_held, buttons || held, __ATOMIC_RELEASE);
+		// ADB posts already wake both waiters. Focus and close events
+		// have no ADB IRQ of their own.
+		if (ev.kind != DESK_EV_MOUSE_MOVE && ev.kind != DESK_EV_MOUSE_DOWN &&
+		    ev.kind != DESK_EV_MOUSE_UP && ev.kind != DESK_EV_KEY)
+			MacboxWakeOnInput();
 	}
 	return NULL;
 }
@@ -846,6 +865,14 @@ bool DeskCanNap(void)
 	return integrated && __atomic_load_n(&desk_background, __ATOMIC_RELAXED) &&
 	       __atomic_load_n(&app_ready, __ATOMIC_ACQUIRE) && !desk_cancel &&
 	       !desk_close_pending && !desk_close_stage;
+}
+
+bool DeskQuietTarget(void)
+{
+	return integrated && !installer && !desk_cancel && !desk_close_pending && !desk_close_stage &&
+	       !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) &&
+	       !__atomic_load_n(&desk_input_held, __ATOMIC_ACQUIRE) &&
+	       __atomic_load_n(&app_ready, __ATOMIC_ACQUIRE);
 }
 
 void DeskIdlePoint(M68kRegisters *r)

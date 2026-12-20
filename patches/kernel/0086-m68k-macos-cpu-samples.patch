@@ -1,0 +1,219 @@
+Subject: [PATCH] m68k: attribute MacBox timer samples and count 68040 FP exceptions
+
+For a thread with M68K_MACOS_F_STATS, expose counters in its proc
+status. MacBoxSamples classifies interrupted PCs on each Macintosh VIA
+timer tick. The assembly trap entry and 040 FPSP have their own bins.
+Other kernel code includes C fallback, kernel services and IRQs. User
+time includes guest and emulator code. Samples are statistical, not
+cycle counts. Only the counts are exposed, never addresses.
+
+MacBoxFP040 counts actual user entries to the 68040 FPSP F-line and
+unsupported data handlers, including vectors that turn into signals.
+Keep the FPSP arithmetic, stack frames and exception returns unchanged.
+No user memory access, timers, logging or allocation on the sample path.
+All counters reset at fork and exec. Subtract readings modulo 2^32.
+
+diff --git a/arch/m68k/fpsp040/skeleton.S b/arch/m68k/fpsp040/skeleton.S
+--- a/arch/m68k/fpsp040/skeleton.S
++++ b/arch/m68k/fpsp040/skeleton.S
+@@ -298,10 +298,32 @@
+ |	handle. E.g. an instruction with a co-processor ID that is not 1.
+ |
+ |
++	| Copland modification: count only user exceptions, keeping all
++	| user registers and the saved exception frame intact. These are
++	| vector entries, including F-lines later rejected by the FPSP.
++	.macro	macbox_fp_count field
++#if defined(CONFIG_M68K_MACOS_PERSONALITY) && defined(CONFIG_PROC_FS)
++	btst	#5,%sp@
++	jne	.Lfpsp_done_\@
++	moveml	%d0/%a0,%sp@-
++	movel	%sp,%d0
++	andl	#-THREAD_SIZE,%d0
++	movel	%d0,%a0
++	movel	%a0@,%a0
++	btst	#MACOS_F_STATS_BIT,%a0@(TASK_THREAD+THREAD_MACOS_FLAGS+3)
++	jeq	.Lfpsp_restore_\@
++	addql	#1,%a0@(TASK_THREAD+\field)
++.Lfpsp_restore_\@:
++	moveml	%sp@+,%d0/%a0
++.Lfpsp_done_\@:
++#endif
++	.endm
++
+ 	|xref	fpsp_fline
+ 	.global	real_fline
+ 	.global	fline
+ fline:
++	macbox_fp_count THREAD_MACOS_FLINE
+ 	jmp	fpsp_fline
+ real_fline:
+ 
+@@ -319,6 +341,7 @@
+ 	.global	real_unsupp
+ 	.global	unsupp
+ unsupp:
++	macbox_fp_count THREAD_MACOS_UNSUPP
+ 	jmp	fpsp_unsupp
+ real_unsupp:
+ 	link		%a6,#-LOCAL_SIZE
+@@ -499,6 +522,9 @@
+ 	dbf	%d0,morein
+ 	rts
+ 
++	| Last .text in fpsp040/Makefile. Used only for sample attribution.
++	.globl	macbox_fpsp_end
++macbox_fpsp_end:
+ 	.section .fixup,"ax"
+ 	.even
+ 1:
+diff --git a/arch/m68k/include/asm/processor.h b/arch/m68k/include/asm/processor.h
+--- a/arch/m68k/include/asm/processor.h
++++ b/arch/m68k/include/asm/processor.h
+@@ -152,6 +152,12 @@
+ 	unsigned long  macos_flags;	/* M68K_MACOS_F_*, 0 = off */
+ 	unsigned long  macos_trap_lo;	/* TRAP #n in [lo, hi) is the guest's */
+ 	unsigned long  macos_trap_hi;	/* 0: off (tested in system_call) */
++#ifdef CONFIG_PROC_FS
++	struct {
++		unsigned long user, mactrap, fpsp040, other;
++		unsigned long fline, unsupp;
++	} macos_profile;
++#endif
+ #endif
+ };
+ 
+diff --git a/arch/m68k/kernel/asm-offsets.c b/arch/m68k/kernel/asm-offsets.c
+--- a/arch/m68k/kernel/asm-offsets.c
++++ b/arch/m68k/kernel/asm-offsets.c
+@@ -42,6 +42,10 @@
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+ 	DEFINE(THREAD_MACOS_TRAPHI, offsetof(struct thread_struct, macos_trap_hi));
+ 	DEFINE(THREAD_MACOS_FLAGS, offsetof(struct thread_struct, macos_flags));
++#ifdef CONFIG_PROC_FS
++	DEFINE(THREAD_MACOS_FLINE, offsetof(struct thread_struct, macos_profile.fline));
++	DEFINE(THREAD_MACOS_UNSUPP, offsetof(struct thread_struct, macos_profile.unsupp));
++#endif
+ 	DEFINE(THREAD_MACOS_TRAPLO, offsetof(struct thread_struct, macos_trap_lo));
+ 	DEFINE(MACOS_VCPU_N_EMULOP, offsetof(struct m68k_macos_vcpu, n_emulop));
+ 	DEFINE(MACOS_VCPU_EMULOP, offsetof(struct m68k_macos_vcpu, emulop_entry));
+diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
+--- a/arch/m68k/kernel/macos.c
++++ b/arch/m68k/kernel/macos.c
+@@ -42,6 +42,8 @@
+ #include <linux/bitops.h>
+ #include <linux/errno.h>
+ #include <linux/prctl.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+ #include <linux/uaccess.h>
+@@ -55,6 +57,24 @@
+ 
+ #include "traps.h"
+ #include "macvideo.h"
++
++#ifdef CONFIG_PROC_FS
++/* Deltas are meaningful only within one thread lifetime. These counts
++ * are modulo 2^32, sampled independently, and accrue when STATS is on.
++ */
++void arch_proc_pid_thread_features(struct seq_file *m, struct task_struct *task)
++{
++	struct thread_struct *t = &task->thread;
++
++	if (!(READ_ONCE(t->macos_flags) & M68K_MACOS_F_STATS))
++		return;
++	seq_printf(m, "MacBoxSamples:\tuser %lu mactrap %lu fpsp040 %lu other_kernel %lu\n",
++		   READ_ONCE(t->macos_profile.user), READ_ONCE(t->macos_profile.mactrap),
++		   READ_ONCE(t->macos_profile.fpsp040), READ_ONCE(t->macos_profile.other));
++	seq_printf(m, "MacBoxFP040:\tfline %lu unsupp %lu\n",
++		   READ_ONCE(t->macos_profile.fline), READ_ONCE(t->macos_profile.unsupp));
++}
++#endif
+ 
+ #define SR_T1	M68K_MACOS_SR_T1
+ #define SR_T0	M68K_MACOS_SR_T0
+diff --git a/arch/m68k/kernel/process.c b/arch/m68k/kernel/process.c
+--- a/arch/m68k/kernel/process.c
++++ b/arch/m68k/kernel/process.c
+@@ -98,6 +98,9 @@
+ 	/* exec: the new image has not asked for the Mac personality */
+ 	current->thread.macos_vcpu = 0;
+ 	current->thread.macos_flags = 0;
++#ifdef CONFIG_PROC_FS
++	memset(&current->thread.macos_profile, 0, sizeof(current->thread.macos_profile));
++#endif
+ 	current->thread.macos_trap_lo = 0;
+ 	current->thread.macos_trap_hi = 0;
+ #endif
+@@ -168,6 +171,9 @@
+ 	p->thread.fc = USER_DATA;
+ 
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
++#ifdef CONFIG_PROC_FS
++	memset(&p->thread.macos_profile, 0, sizeof(p->thread.macos_profile));
++#endif
+ 	/*
+ 	 * fork() keeps the personality: the child has its own copy of the
+ 	 * vcpu block at the same address.  A thread sharing the address
+diff --git a/arch/m68k/mac/via.c b/arch/m68k/mac/via.c
+--- a/arch/m68k/mac/via.c
++++ b/arch/m68k/mac/via.c
+@@ -34,6 +34,10 @@
+ #include <linux/jiffies.h>
+ #include <linux/timer.h>
+ 
++#include <asm/irq_regs.h>
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++#include <asm/macos.h>
++#endif
+ #include <asm/macintosh.h>
+ #include <asm/macints.h>
+ #include <asm/mac_via.h>
+@@ -758,10 +762,45 @@
+ 
+ static u32 clk_total, clk_offset, clk_last;
+ 
++/* Sample once per VIA tick. Never copy a PC or touch user memory.
++ * ret_from_fork follows mactrap in entry.S. In fpsp040/Makefile the
++ * first routine is bindec and the last object is skeleton.o.
++ */
++static inline void via_macbox_sample(void)
++{
++#if defined(CONFIG_M68K_MACOS_PERSONALITY) && defined(CONFIG_PROC_FS)
++	extern char mactrap[], ret_from_fork[];
++#ifdef CONFIG_M68040
++	extern char bindec[], macbox_fpsp_end[];
++#endif
++	struct thread_struct *t = &current->thread;
++	struct pt_regs *regs;
++	unsigned long pc;
++
++	if (!(t->macos_flags & M68K_MACOS_F_STATS))
++		return;
++	regs = get_irq_regs();
++	if (!regs)
++		return;
++	pc = instruction_pointer(regs);
++	if (user_mode(regs))
++		t->macos_profile.user++;
++	else if (pc >= (unsigned long)mactrap && pc < (unsigned long)ret_from_fork)
++		t->macos_profile.mactrap++;
++#ifdef CONFIG_M68040
++	else if (pc >= (unsigned long)bindec && pc < (unsigned long)macbox_fpsp_end)
++		t->macos_profile.fpsp040++;
++#endif
++	else
++		t->macos_profile.other++;
++#endif
++}
++
+ static irqreturn_t via_timer_handler(int irq, void *dev_id)
+ {
+ 	clk_total += VIA_TIMER_CYCLES;
+ 	clk_offset = 0;
++	via_macbox_sample();
+ 	legacy_timer_tick(1);
+ 
+ 	return IRQ_HANDLED;

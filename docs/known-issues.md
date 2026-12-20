@@ -198,9 +198,12 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
   (`MACBOX_PERSONALITY=nostats`) the strict gate falls back to tick counts.
 - **LC II-speed networking**: at QEMU `-icount shift=7/8` MacTCP's
   OpenDriver(.IPP) never completes; not investigated (docs/networking.md).
-- **Mac Ticks under host load**: the tick thread runs at ~58-60/s, but the
-  Mac counts ~85% of the ticks when QEMU is starved (several QEMUs on one
-  host); coalesced 60 Hz interrupts are not replayed.
+- **Mac Ticks under host load**. Several timer periods may pass while a
+  level-1 interrupt is pending. MacBox advances Ticks for the elapsed
+  periods when it services the interrupt and runs callbacks once. This
+  preserves elapsed time without replaying missed frames. The diagnostic
+  setting `MACBOX_ELAPSED_TICKS=0` restores the old one-tick-per-service
+  behavior. Record the setting when comparing timed workloads.
 - **Real-Mac boot, Mac volumes**: Boot Linux does not FlushVol the Mac
   volumes before Penguin jumps into Linux; Mac OS cache contents not yet
   written are lost. In the QEMU real-ROM runs S50macbox found sda3 clean

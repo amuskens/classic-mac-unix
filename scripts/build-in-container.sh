@@ -11,6 +11,22 @@ JOBS=${JOBS:-$(nproc)}
 SRC=/src            # this repo (read-only mount)
 WORK=/work          # persistent build cache volume
 OUT=$SRC/out
+profile=${M68K_PROFILE:-portable}
+obj_suffix=
+native_flags=(-m68030 -Os)
+speed_flags=()
+case "$profile" in
+    portable) ;;
+    quadra)
+        # Keep the 040-only binaries out of the IIcx / SE/30 image. Kbuild
+        # tracks changes to .config, our two userspace Makefiles do not.
+        OUT=$OUT/quadra-speed
+        obj_suffix=-quadra
+        native_flags=(-m68040 -O2)
+        speed_flags=(CPUFLAGS=-m68040 OPT=-O3)
+        ;;
+    *) echo "M68K_PROFILE must be portable or quadra" >&2; exit 2 ;;
+esac
 mkdir -p "$WORK/dl" "$OUT"
 
 fetch() { # url dest
@@ -63,11 +79,24 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
     fi
     cd "$KDIR"
     KFRAG=$SRC/config/kernel.fragment
+    if [ "$profile" = quadra ]; then
+        # With only M68040 configured, arch/m68k selects -m68040 and
+        # compiles out 030 MMU paths. Keep LC040 software FP support.
+        sed -e 's/^CONFIG_M68030=y$/CONFIG_M68030=n/' \
+            -e 's/^CONFIG_CC_OPTIMIZE_FOR_SIZE=y$/CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y/' \
+            "$KFRAG" > "$WORK/kernel.fragment.quadra"
+        KFRAG=$WORK/kernel.fragment.quadra
+    fi
     if [ -n "${KERNEL_EXTRA:-}" ] && [ -f "$SRC/$KERNEL_EXTRA/fragment" ]; then
+        cat "$KFRAG" "$SRC/$KERNEL_EXTRA/fragment" > "$WORK/kernel.fragment.test"
         KFRAG=$WORK/kernel.fragment.test
-        cat "$SRC/config/kernel.fragment" "$SRC/$KERNEL_EXTRA/fragment" > "$KFRAG"
     fi
     make -s allnoconfig KCONFIG_ALLCONFIG="$KFRAG"
+    if [ "$profile" = quadra ]; then
+        grep -qx CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y .config
+        grep -qx CONFIG_M68040=y .config
+        if grep -qx CONFIG_M68030=y .config; then echo "Unexpected 030 kernel" >&2; exit 1; fi
+    fi
     # Report fragment options that did not stick (renamed/unavailable symbols).
     grep -E '^CONFIG_[A-Z0-9_]+=' "$KFRAG" | while IFS= read -r line; do
         sym=${line%%=*}; val=${line#*=}
@@ -93,14 +122,14 @@ fi
 source "$SRC/scripts/busybox-common.sh"
 
 # ---------------------------------------------------------------- macbox
-# Native m68k Linux programs from macbox/. -m68030 keeps them SE/30-safe.
+# Native m68k Linux programs from macbox/. The default stays SE/30-safe.
 mkdir -p "$OUT/rootfs-extra/usr/bin"
 for c in "$SRC"/macbox/*.c; do
     [ -e "$c" ] || continue
     # macbox.c is the from-scratch design skeleton; /usr/bin/macbox is the
     # Basilisk-based build below.
     [ "$(basename "$c")" = macbox.c ] && continue
-    m68k-linux-gnu-gcc -m68030 -Os -static -Wall -fno-delete-null-pointer-checks -Wno-array-bounds -o "$OUT/rootfs-extra/usr/bin/$(basename "$c" .c)" "$c"
+    m68k-linux-gnu-gcc "${native_flags[@]}" -static -Wall -fno-delete-null-pointer-checks -Wno-array-bounds -o "$OUT/rootfs-extra/usr/bin/$(basename "$c" .c)" "$c"
 done
 
 # Build a fresh classic HFS image for loose System Folders. libhfs only
@@ -113,12 +142,12 @@ bash "$SRC/macbox/folder/build.sh" "$WORK/hfsutils-3.2.6" "$OUT/rootfs-extra/usr
 
 # macbox (Basilisk II core, native 68k): built in the volume, binary into rootfs
 if [ "${SKIP_MACBOX:-0}" != 1 ]; then
-    make -C "$SRC/macbox/basilisk" OBJ="$WORK/macbox-obj" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
+    make -C "$SRC/macbox/basilisk" OBJ="$WORK/macbox-obj$obj_suffix" "${speed_flags[@]}" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
 fi
 # User accounts: doas and passwd, static musl, set-user-ID (docs/accounts.md)
 WORK=$WORK OUT=$OUT SRC=$SRC JOBS=$JOBS bash "$SRC/tools/accounts/build.sh"
 # native desktop (docs/desktop.md): one static binary, clients as symlinks
-make -C "$SRC/desktop" OBJ="$WORK/desk-obj" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
+make -C "$SRC/desktop" OBJ="$WORK/desk-obj$obj_suffix" "${speed_flags[@]}" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
 # Mac ROM (not in git): images/quadra.rom -> /etc/macbox/ROM
 if [ -f "$SRC/images/quadra.rom" ]; then
     mkdir -p "$OUT/rootfs-extra/etc/macbox"
@@ -163,8 +192,8 @@ fi
 if [ -d "$OUT/rootfs-extra" ]; then rsync -a "$OUT/rootfs-extra/" "$ROOT/"; fi
 # Optional, locally generated System 7 control bitmaps. Keep these out
 # of the binary and the source tree, just like the user-supplied ROM.
-if [ -f "$SRC/images/quadra.rom" ] && [ -f "$OUT/rom-check/widgets.bin" ]; then
-    install -D -m 644 "$OUT/rom-check/widgets.bin" "$ROOT/usr/share/desktop/widgets.bin"
+if [ -f "$SRC/images/quadra.rom" ] && [ -f "$SRC/out/rom-check/widgets.bin" ]; then
+    install -D -m 644 "$SRC/out/rom-check/widgets.bin" "$ROOT/usr/share/desktop/widgets.bin"
 fi
 # Owners and modes: root, except home folders; doas and passwd set-user-ID
 sh "$SRC/tools/accounts/rootfs-perms.sh" "$ROOT"

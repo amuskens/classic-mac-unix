@@ -1,0 +1,106 @@
+Subject: [PATCH] m68k: skip clean MacBox video PTE runs with DBNE
+
+After a clean PTE, walk the remaining clean run on Motorola MMUs in four
+instructions per descriptor. Bound the scan by the VMA and PMD.
+Only hardware-present PTEs with both used and modified bits clear
+qualify. Stop on the first exception and let the existing code
+handle nonresident pages, folio state, PTE changes and TLB flushing.
+Keep writer validation, locking and access checks unchanged.
+
+diff --git a/arch/m68k/kernel/macvideo.c b/arch/m68k/kernel/macvideo.c
+--- a/arch/m68k/kernel/macvideo.c
++++ b/arch/m68k/kernel/macvideo.c
+@@ -52,6 +52,43 @@
+ 	return file;
+ }
+ 
++/*
++ * Called under the PTE lock after seeing a clean descriptor. Return the
++ * number of additional clean, present entries up to the PMD or VMA end.
++ * Each read is a full aligned descriptor, as in Motorola ptep_get().
++ * Let the ordinary scan recheck the first nonmatch.
++ */
++static __always_inline unsigned int video_clean_run(const pte_t *first, unsigned long bytes)
++{
++#ifdef CONFIG_MMU_MOTOROLA
++	const pte_t *p = first + 1;
++	unsigned int pages = bytes >> PAGE_SHIFT;
++	unsigned int count;
++	unsigned long descriptor;
++
++	if (pages <= 1)
++		return 0;
++	count = pages - 2;	/* DBNE visits count + 1 subsequent PTEs */
++	static_assert(sizeof(pte_t) == 4 && PTRS_PER_PTE <= 65536);
++	/* DBNE decrements the low word only on a match. Its flags
++	 * distinguish exhaustion from a nonmatching last descriptor. */
++	asm volatile("1: movel %0@+,%2\n\t"
++		     "andil %3,%2\n\t"
++		     "cmpil %4,%2\n\t"
++		     "dbne %1,1b\n\t"
++		     "jeq 2f\n\t"
++		     "subql #4,%0\n"
++		     "2:"
++		     : "+a" (p), "+d" (count), "=&d" (descriptor)
++		     : "i" (_PAGE_PRESENT | _PAGE_DIRTY | _PAGE_ACCESSED),
++		       "i" (_PAGE_PRESENT)
++		     : "cc", "memory");
++	return p - (first + 1);
++#else
++	return 0;
++#endif
++}
++
+ /* Nonresident pages might have been modified before reclaim. Include them
+  * conservatively without faulting them in or touching the writer's memory. */
+ static int video_scan(struct vm_area_struct *vma, u32 *bits)
+@@ -66,7 +103,7 @@
+ 		pud_t *pud = pud_offset(p4d_offset(pgd, addr), addr);
+ 		pte_t *base = NULL;
+ 		spinlock_t *ptl = NULL;
+-		unsigned int j = 0;
++		pte_t *cursor;
+ 
+ 		/* Motorola MMU has folded upper levels and 64 PTEs per PMD. */
+ 		if (pud_present(*pud)) {
+@@ -75,9 +112,11 @@
+ 			if (pmd_present(*pmd))
+ 				base = pte_offset_map_lock(mm, pmd, addr, &ptl);
+ 		}
+-		for (; addr < next; addr += PAGE_SIZE, i++, j++) {
+-			if (base) {
+-				pte_t pte = ptep_get(base + j);
++		cursor = base;
++		for (; addr < next; addr += PAGE_SIZE, i++) {
++			if (cursor) {
++				pte_t *entry = cursor++;
++				pte_t pte = ptep_get(entry);
+ 
+ 				if (pte_present(pte)) {
+ 					struct page *page;
+@@ -88,8 +127,15 @@
+ 					 * U as well, then verify the pixels in userspace.
+ 					 * Preserve referenced and dirty folios. Never
+ 					 * write-protect or alter the VMA permissions. */
+-					if (!pte_dirty(pte) && !pte_young(pte))
++					if (!pte_dirty(pte) && !pte_young(pte)) {
++						unsigned int n;
++
++						n = video_clean_run(entry, next - addr);
++						cursor += n;
++						i += n;
++						addr += n << PAGE_SHIFT;
+ 						continue;
++					}
+ 					page = vm_normal_page(vma, addr, pte);
+ 					if (page) {
+ 						folio = page_folio(page);
+@@ -97,7 +143,7 @@
+ 							folio_mark_dirty(folio);
+ 						if (pte_young(pte))
+ 							folio_mark_accessed(folio);
+-						set_pte_at(mm, addr, base + j,
++						set_pte_at(mm, addr, entry,
+ 							   pte_mkold(pte_mkclean(pte)));
+ 					}
+ 				}

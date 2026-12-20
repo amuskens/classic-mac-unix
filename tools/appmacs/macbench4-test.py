@@ -42,6 +42,20 @@ class Results(unittest.TestCase):
                 sample.write_text(bad)
                 mb.read_result(sample)
 
+    def test_release_2(self):
+        for model in mb.MODELS_2:
+            row = result(model, 1.25, 0.75).replace("MacBench® 4.0", "MacBench™ v2.0")
+            (self.directory / model).write_bytes(row.encode("mac_roman"))
+        with self.assertRaises(ValueError):
+            mb.read_result(self.directory / "LC")
+        with self.assertRaises(ValueError):
+            mb.read_result(self.directory / "Quadra 630", release="2.0")
+        proc = subprocess.run([sys.executable, mb.__file__, "--release", "2.0",
+                               "--references", self.directory, self.directory / "LC"],
+                              check=True, capture_output=True, text=True)
+        self.assertIn("Quadra 610", proc.stdout)
+        self.assertEqual(proc.stdout.count("100.0% of 1.25"), len(mb.MODELS_2))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,8 @@
 #include <sys/stat.h>
 #include "background.h"
 #include "irq_mutex.h"
+#include "tick_clock.h"
+#include "fpe_frame.h"
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -125,6 +127,8 @@ static pthread_t tick_thread;
 static volatile bool tick_thread_cancel = false;
 static bool tick_thread_active = false;
 static IrqMutex intflag_lock;
+static PendingTicks pending_ticks;
+static volatile uint32 tick_catchup;
 static uint8 last_xpram[XPRAM_SIZE];
 bool tick_inhibit = false;			// set by emul_op.cpp while the Mac is resetting
 
@@ -151,14 +155,18 @@ extern bool DeskStartColor(M68kRegisters *r);
 extern bool desk_color_pending;
 extern bool desk_window_mode;
 extern bool DeskCanNap(void);
+extern bool DeskQuietTarget(void);
+extern bool DeskDocumentTargetFront(void);
+extern unsigned MacboxIdlePeriods(unsigned maximum, int32 period);
+void MacboxWakeOnInput(void);
 extern bool SoundActive(void);
 extern bool OpenDocPending(void);
 extern bool RtbBusy(void);
 extern bool NubusPassthroughActive(void);
-static bool nap_enabled, input_wait_enabled;
+static bool nap_enabled, input_wait_enabled, quiet_enabled;
 // m68k normally aligns longs to two bytes. Linux futex words require four.
 alignas(4) static uint32 nap_waiting, nap_generation;
-static uint32 nap_count, foreground_waits;
+static uint32 nap_count, foreground_waits, quiet_waits, idle_batches, idle_periods;
 static void background_idle(M68kRegisters *r);
 // opening documents across Macs (opendoc_macbox.cpp): the _Launch patch's
 // EMUL_OP (0x71F0), and the idle point (install it; odoc in app Macs)
@@ -170,6 +178,13 @@ extern void OpenDocPrepare(void);
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
 	snapshot_emulop_depth++;		// macbox snapshot: safe point only at depth 0
+	// BlockMove is common even for small QuickDraw transfers. Avoid
+	// setting up the general EmulOp frame for this one leaf operation.
+	if (opcode == M68K_EMUL_OP_BLOCK_MOVE) {
+		FlushCodeCache(Mac2HostAddr(r->a[0]), r->a[1]);
+		snapshot_emulop_depth--;
+		return;
+	}
 	if (opcode == 0x71f1) {
 		// 16 saved registers, SR, PC, then the SoundDispatch return PC.
 		if (r->d[0] == 0x05180014) SoundDefault((uint32)r + 70);
@@ -298,21 +313,46 @@ bool PrefsEditor(void) { return true; }
 // macbox_vcpu.pending mirrors InterruptFlags != 0 (a level-triggered
 // level-1 line): with the kernel personality, the kernel delivers the
 // interrupt itself as soon as an emulated SR change or RTE lowers the IPL.
-void SetInterruptFlag(uint32 flag)
+static inline void post_interrupt(uint32 flag, unsigned count)
 {
 	intflag_lock.lock();
+	// A restored IRQF contributes one saved VBL, never the time the
+	// snapshot spent on disk. Live posts during startup count separately.
+	if (flag & INTFLAG_60HZ) pending_ticks.post(count);
 	InterruptFlags |= flag;
 	macbox_vcpu.pending = 1 << 1;
 	intflag_lock.unlock();
 }
 
-void ClearInterruptFlag(uint32 flag)
+void SetInterruptFlag(uint32 flag)
 {
-	intflag_lock.lock();
+	post_interrupt(flag, 1);
+	if (flag & ~(INTFLAG_60HZ | INTFLAG_1HZ))
+		MacboxWakeOnInput();
+}
+
+static inline void clear_interrupt_locked(uint32 flag)
+{
 	InterruptFlags &= ~flag;
 	if (!InterruptFlags)
 		macbox_vcpu.pending = 0;
+}
+
+void ClearInterruptFlag(uint32 flag)
+{
+	intflag_lock.lock();
+	clear_interrupt_locked(flag);
 	intflag_lock.unlock();
+}
+
+uint32 MacboxTakeTicks(void)
+{
+	intflag_lock.lock();
+	uint32 n = pending_ticks.take();
+	clear_interrupt_locked(INTFLAG_60HZ);
+	intflag_lock.unlock();
+	if (n > 1) tick_catchup += n - 1;
+	return n;
 }
 
 void TriggerInterrupt(void)
@@ -322,7 +362,17 @@ void TriggerInterrupt(void)
 	// the helper's signal mask and look up its PID on every input and VBL.
 	// Keep the pthread path for early startup and other configurations.
 	pid_t pid = __atomic_load_n(&emul_pid, __ATOMIC_RELAXED);
-	if (pid && !syscall(__NR_tgkill, pid, pid, SIG_IRQ)) return;
+	if (pid) {
+		// Post first. As in the timer path, a masked IRQ is already
+		// pending for the trampoline or the next virtual IPL drop.
+		if (EmulatedSR & 0x0700) return;
+		register long d0 asm("d0") = __NR_tgkill;
+		register long d1 asm("d1") = pid;
+		register long d2 asm("d2") = pid;
+		register long d3 asm("d3") = SIG_IRQ;
+		asm volatile("trap #0" : "+d"(d0) : "d"(d1), "d"(d2), "d"(d3) : "cc", "memory");
+		if (!d0) return;
+	}
 	pthread_kill(emul_thread, SIG_IRQ);
 }
 
@@ -385,9 +435,10 @@ static volatile int tick_step;
 // 2^32 VIA cycles = 5482.7 s ahead (patches/kernel/0002); a sleep armed
 // from such a read parked this thread for 91 minutes and the Mac's Ticks
 // stopped. The kernel is fixed; this thread still never trusts one read:
-// no single sleep is longer than TICK_MAX_SLEEP_NS, a deadline more than
+// ordinary sleeps are capped at TICK_MAX_SLEEP_NS. A deadline more than
 // two periods away is dropped, and the watchdog below interrupts a sleep
-// that overstays anyway.
+// that overstays anyway. The cooperative futex also has an independent
+// timeout on the Mac thread that releases both waiters.
 static volatile uint32 tick_glitches;
 static volatile int32 tick_glitch_sec;	// size of the last implausible step
 static volatile uint32 tick_kicks;	// watchdog interruptions
@@ -398,9 +449,36 @@ static volatile uint32 tick_kicks;	// watchdog interruptions
 static inline int64 ts_ns(const struct timespec &t) { return (int64)t.tv_sec * 1000000000LL + t.tv_nsec; }
 static inline int64 mono_ns(void)
 {
+	// Normal monotonic uptime fits in one unsigned word. This gives
+	// the 040 one 32x32 -> 64 multiply and avoids a libc call.
+	int64 t64[2];
+	register long d0 asm("d0") = __NR_clock_gettime64;
+	register long d1 asm("d1") = CLOCK_MONOTONIC;
+	register long d2 asm("d2") = (long)t64;
+	asm volatile("trap #0" : "+d"(d0) : "d"(d1), "d"(d2) : "cc", "memory");
+	if (!d0 && (uint64)t64[0] <= UINT32_MAX)
+		return (uint64)(uint32)t64[0] * 1000000000U + (uint32)t64[1];
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return ts_ns(t);
+}
+
+// This thread shuts down via tick_thread_cancel and a watchdog signal,
+// never pthread_cancel. Avoid glibc's cancellation machinery and TLS
+// lookups for the 60 Hz sleep. An EINTR always rechecks the deadline.
+static inline void tick_sleep(TickDeadline &deadline, int64 until)
+{
+	deadline.set(until);
+	register long d0 asm("d0") = __NR_clock_nanosleep_time64;
+	register long d1 asm("d1") = CLOCK_MONOTONIC;
+	register long d2 asm("d2") = TIMER_ABSTIME;
+	register long d3 asm("d3") = (long)deadline.time64;
+	register long d4 asm("d4") = 0;
+	asm volatile("trap #0" : "+d"(d0) : "d"(d1), "d"(d2), "d"(d3), "d"(d4) : "cc", "memory");
+	if (d0 && d0 != -EINTR) {
+		struct timespec abs_ts = { (time_t)deadline.time64[0], (long)deadline.time64[1] };
+		clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL);
+	}
 }
 
 static void tick_kick_handler(int sig) {}	// only there to interrupt the sleep
@@ -436,6 +514,27 @@ void macbox_tick_watchdog(void)
 
 uint32 macbox_tick_count(void) { return tick_heartbeat; }
 
+// Linux/m68k syscall ABI. On this path the expected result is a timeout.
+// Return negative errno directly, avoiding a TLS lookup on every timeout.
+static inline long idle_futex(long op, uint32 value, const int64 *until = NULL)
+{
+	register long d0 asm("d0") = __NR_futex_time64;
+	register long d1 asm("d1") = (long)&nap_waiting;
+	register long d2 asm("d2") = op;
+	register long d3 asm("d3") = value;
+	register long d4 asm("d4") = (long)until;
+	register long d5 asm("d5") = 0;
+	register long a0 asm("a0") = FUTEX_BITSET_MATCH_ANY;
+	asm volatile("trap #0" : "+d"(d0) : "d"(d1), "d"(d2), "d"(d3),
+	             "d"(d4), "d"(d5), "a"(a0) : "cc", "memory");
+	return d0;
+}
+
+bool MacboxLongWait(void)
+{
+	return __atomic_load_n(&nap_waiting, __ATOMIC_ACQUIRE) > 1;
+}
+
 // Wake a suspended Mac on input, activation or close. Changing the word
 // before FUTEX_WAKE covers input arriving just before FUTEX_WAIT.
 void MacboxWakeOnInput(void)
@@ -443,39 +542,67 @@ void MacboxWakeOnInput(void)
 	__atomic_add_fetch(&nap_generation, 1, __ATOMIC_RELAXED);
 	if (!__atomic_load_n(&nap_waiting, __ATOMIC_ACQUIRE)) return;
 	__atomic_store_n(&nap_waiting, 0, __ATOMIC_RELEASE);
-	syscall(__NR_futex, &nap_waiting, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+	idle_futex(FUTEX_WAKE_PRIVATE, 2);
 }
 
 // IdleTime runs with virtual interrupts masked. Leave VBL pending for
 // the trampoline instead of entering Linux's signal path just to return.
 // Check the generation again after publishing the wait to cover input
 // arriving between the idle test and the futex call.
-static void wait_for_input(uint32 gen, bool background)
+static void wait_for_input(uint32 gen, bool background, unsigned periods = 1)
 {
-	__atomic_store_n(&nap_waiting, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&nap_waiting, periods, __ATOMIC_RELEASE);
 	if (gen == __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE) &&
 	    (!background || DeskCanNap()) &&
 	    !(__atomic_load_n(&InterruptFlags, __ATOMIC_RELAXED) & ~(INTFLAG_60HZ | INTFLAG_1HZ))) {
-		// __NR_futex takes the 32-bit kernel ABI timespec on m68k.
-		const int32 timeout[2] = {0, background ? 120000000 : 10000000};
-		int n = syscall(__NR_futex, &nap_waiting, FUTEX_WAIT_PRIVATE, 1, timeout, NULL, 0);
-		if (!n || errno == ETIMEDOUT) {
+		// For longer waits the tick thread normally wakes us after
+		// publishing the pending VBL. Keep an independent failsafe.
+		const int64 timeout[2] = {0, background ? 120000000 : periods > 1 ? 175000000 : 10000000};
+		long n = idle_futex(FUTEX_WAIT_PRIVATE, periods, timeout);
+		if (!n || n == -ETIMEDOUT) {
 			if (background) nap_count++;
 			else foreground_waits++;
-		} else if (errno != EAGAIN && errno != EINTR) {
-			nap_enabled = input_wait_enabled = false;
+			if (periods > 1) quiet_waits++;
+		} else if (n != -EAGAIN && n != -EINTR) {
+			quiet_enabled = nap_enabled = input_wait_enabled = false;
+			errno = -n;
 			perror("macbox: disabling idle pauses");
 		}
 	}
-	__atomic_store_n(&nap_waiting, 0, __ATOMIC_RELEASE);
+	if (periods == 1)
+		__atomic_store_n(&nap_waiting, 0, __ATOMIC_RELEASE);
+	else if (__atomic_exchange_n(&nap_waiting, 0, __ATOMIC_ACQ_REL) > 1)
+		idle_futex(FUTEX_WAKE_PRIVATE, 1);
 }
 
-// Replace Basilisk's 10 ms select loop (which retries after input) with
-// the same timeout, interruptible by the desktop. Never add a second sleep.
-bool MacboxForegroundWait(void)
+// A quiet foreground Mac still owns its event loop. Never delay a busy
+// task, an active audio stream, a drag, or a call at interrupt priority.
+bool MacboxForegroundWait(M68kRegisters *r)
 {
-	if (!input_wait_enabled || snapshot_emulop_depth != 1 || SoundActive()) return false;
-	wait_for_input(__atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE), false);
+	static ForegroundIdle idle;
+	if (!input_wait_enabled || snapshot_emulop_depth != 1) return false;
+	if (SoundActive()) {
+		idle.visits = 0;
+		return false;
+	}
+	uint32 gen = __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE);
+	unsigned periods = 1;
+	if (quiet_enabled) {
+		bool eligible = (uint32)r >= 2 && (uint32)r < RAMSize &&
+			!(ReadMacInt16((uint32)r - 2) & 0x0700) && DeskQuietTarget() &&
+			!OpenDocPending() && !(ReadMacInt8(0xbff) & 0x80);
+		// Brief Process Manager switches preserve the grace period.
+		// Only the target app can enter the extended foreground wait.
+		if (idle.ready(eligible, gen, tick_heartbeat) &&
+		    DeskDocumentTargetFront() && !RtbBusy()) {
+			// Reserve a period for an ordinary tick sleep that may
+			// have begun before we announced our wait.
+			unsigned budget = MacboxIdlePeriods(9, TICK_PERIOD_NS);
+			if (budget > 2) periods = budget - 1;
+		}
+	}
+	wait_for_input(gen, false, periods);
+	idle.resumed = tick_heartbeat;
 	return true;
 }
 
@@ -491,7 +618,7 @@ static void background_idle(M68kRegisters *r)
 		!(ReadMacInt16((uint32)r - 2) & 0x0700) && appmac_in_front() &&
 		!SoundActive() && !OpenDocPending() && !(ReadMacInt8(0xbff) & 0x80);
 	if (!idle.ready(eligible, ReadMacInt32(0x14c), gen, tick_heartbeat) || RtbBusy()) return;
-	wait_for_input(gen, true);
+	wait_for_input(gen, true, quiet_enabled ? 6 : 1);
 }
 
 static void *tick_func(void *arg)
@@ -513,11 +640,25 @@ static void *tick_func(void *arg)
 	// that passed the far-behind check below advance it.
 	uint32 mac_time_base = TimerDateTime();
 	int64 base = mono_ns(), next = base, good = base;
+	TickDeadline deadline;
+	int64 now = mono_ns();
 	int tick_counter = 0, second_counter = 0;
 	while (!tick_thread_cancel) {
 		tick_heartbeat++;
 		next += TICK_PERIOD_NS;
 		tick_step = 1;
+		// An idle waiter can share its sleep with this
+		// thread. The compare-and-sleep on the same futex as input
+		// closes the race between noticing idle and going to sleep.
+		uint32 batch = __atomic_load_n(&nap_waiting, __ATOMIC_ACQUIRE);
+		unsigned limit = 1;
+		if (batch > 1 && next > now && next - now <= 2 * TICK_PERIOD_NS) {
+			limit = batch < 61u - tick_counter ? batch : 61u - tick_counter;
+			deadline.set(next + (limit - 1) * TICK_PERIOD_NS);
+			idle_futex(FUTEX_WAIT_BITSET_PRIVATE, batch, deadline.time64);
+			if (tick_thread_cancel) return NULL;
+			now = mono_ns();
+		}
 		// Sleep until next, in steps of at most TICK_MAX_SLEEP_NS, re-reading
 		// the clock after every step (and after EINTR, e.g. a watchdog kick).
 		// A deadline more than two periods ahead cannot be right (the last
@@ -525,9 +666,11 @@ static void *tick_func(void *arg)
 		// absolute: m68k is CONFIG_TIME_LOW_RES, where the kernel adds a
 		// whole jiffy (10 ms) to every relative sleep, which made the ticks
 		// late and bunched and cost the Mac a fifth of its Ticks.
-		int64 now;
+		// The last wake already supplied a checked sample. Absolute sleeps
+		// remain correct if the work since then ran past the deadline.
+		// Refresh on backlog to avoid replaying a single late clock read.
+		if (now >= next && batch <= 1) now = mono_ns();
 		for (;;) {
-			now = mono_ns();
 			int64 rem = next - now;
 			if (rem <= 0)
 				break;
@@ -538,10 +681,10 @@ static void *tick_func(void *arg)
 				rem = TICK_PERIOD_NS;
 			}
 			int64 until = rem > TICK_MAX_SLEEP_NS ? now + TICK_MAX_SLEEP_NS : next;
-			struct timespec abs_ts = { (time_t)(until / 1000000000LL), (long)(until % 1000000000LL) };
-			clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL);
+			tick_sleep(deadline, until);
 			if (tick_thread_cancel)
 				return NULL;
+			now = mono_ns();
 		}
 		// The final clock read above reached the deadline. Confirm large
 		// jumps with a second sample only on the exceptional path.
@@ -565,8 +708,15 @@ static void *tick_func(void *arg)
 			continue;
 
 		tick_step = 2;
+		unsigned periods = tick_periods_due(now, next, TICK_PERIOD_NS, limit);
+		if (periods > 1) {
+			tick_heartbeat += periods - 1;
+			idle_batches++;
+			idle_periods += periods;
+		}
 		uint32 flags = INTFLAG_60HZ;
-		if (++tick_counter > 60) {
+		tick_counter += periods;
+		if (tick_counter > 60) {
 			tick_counter = 0;
 			WriteMacInt32(0x20c, mac_time_base + (uint32)((good - base) / 1000000000LL));	// Time
 			flags |= INTFLAG_1HZ;
@@ -580,8 +730,19 @@ static void *tick_func(void *arg)
 			}
 		}
 		tick_step = 4;
-		SetInterruptFlag(flags);
-		if (!__atomic_load_n(&nap_waiting, __ATOMIC_RELAXED)) TriggerInterrupt();
+		post_interrupt(flags, periods);
+		if (flags & INTFLAG_1HZ)
+			batch = __atomic_load_n(&nap_waiting, __ATOMIC_ACQUIRE);
+		if (batch > 1 && __atomic_compare_exchange_n(&nap_waiting, &batch, 0, false,
+		                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+			idle_futex(FUTEX_WAKE_PRIVATE, 1);
+			continue; // EmulOp's return delivers the pending interrupt
+		}
+		// Publish before testing IPL. The kernel, paravirtual SR patches
+		// and EmulOp trampoline all test pending after lowering the mask.
+		// A signal delivered while masked would immediately return.
+		if (!(EmulatedSR & 0x0700) && !__atomic_load_n(&nap_waiting, __ATOMIC_RELAXED))
+			TriggerInterrupt();
 		tick_step = 5;
 	}
 	return NULL;
@@ -650,6 +811,7 @@ static volatile uint32 trace_n;
 static bool break_enabled;
 static bool segv_stop;			// MACBOX_SEGV_STOP: spin instead of exiting after a SIGSEGV
 static bool bus_errors_to_mac = true;	// MACBOX_BUSERR=0: a SIGSEGV in Mac code ends macbox (old behaviour)
+static bool experimental_fp_vectors;	// MACBOX_FP_VECTORS=1: diagnostic only, see docs/quadra-speed.md
 static uint16 usr2_opcode;
 static volatile bool usr2_armed;
 static volatile bool sample_requested;	// SIGUSR2 from macbox_request_sample()
@@ -1119,7 +1281,7 @@ static bool mac_bus_error(greg_t *g, uint32 addr)
 	uint32 pc = g[R_PC];
 	uint32 handler = ReadMacInt32(0x08);
 	uint32 a7 = g[R_A7];
-	if (pc >= RAMSize + ROMSize || pc < 0x100 || (handler & 1) || handler < 0x100 ||
+	if (pc >= RAMSize + ROMSize || pc < 0x100 || pc == handler || (handler & 1) || handler < 0x100 ||
 	    handler >= RAMSize + ROMSize || a7 >= RAMSize || a7 < 0x1000 ||
 	    (ReadMacInt8(0xbff) & 0x80) || segv_stop || !bus_errors_to_mac)
 		return false;
@@ -1218,6 +1380,37 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 	_exit(MACBOX_EXIT_SEGV);
 }
 
+// SIGFPE also covers integer division, CHK and TRAPV. Never ignore a
+// fault or fake a result. Only the Mac's own handler can resume the app.
+static void sigfpe_handler(int, siginfo_t *si, void *context)
+{
+	ucontext_t *uc = (ucontext_t *)context;
+	uint32 pc = GREGS(uc)[R_PC], addr = (uint32)(uintptr_t)si->si_addr;
+	uint32 fv = uc->__glibc_reserved1[mac_format_slot];
+	uint16_t vector = 0;
+	static unsigned reports;
+	// Linux's 040 FPSP can consume FP exception state before SIGFPE.
+	// A format-0 frame alone cannot guarantee native FP recovery.
+	if (((fv >> 12) == 2 || experimental_fp_vectors) &&
+	    macbox_arithmetic_vector(si->si_code, fv) &&
+	    pc < RAMSize + ROMSize && !(ReadMacInt8(0xbff) & 0x80) &&
+	    macbox_arithmetic_frame(si->si_code, addr, uc, RAMSize + ROMSize, RAMSize,
+	                            EmulatedSR, ReadMacInt32(fv & 0xfff), vector)) {
+		EmulatedSR &= 0x3fff;    // clear trace bits during Mac exception handling
+		if (++reports > 4) return;
+	}
+	// No stdio or allocation from a signal handler.
+	char msg[] = "macbox: SIGFPE code=00000000 frame=00000000 pc=00000000 addr=00000000 Mac-vector=00000000\n";
+	char *p = msg;
+	for (uint32 v : {(uint32)si->si_code, fv, pc, addr, (uint32)vector}) {
+		while (*p++ != '=') {}
+		for (int shift = 28; shift >= 0; shift -= 4)
+			*p++ = "0123456789abcdef"[(v >> shift) & 15];
+	}
+	write(2, msg, sizeof msg - 1);
+	if (!vector) _exit(MACBOX_EXIT_EXCEPTION);
+}
+
 // SIGTRAP: TRAP #15 (the Linux/m68k breakpoint trap) executed by Mac code
 // on the SIGILL path goes to Mac vector 47, as on a real Mac; anything else
 // (e.g. a debugger's breakpoint in macbox itself) ends macbox with a report.
@@ -1264,7 +1457,13 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	write(2, "\n", 1);
+	n = snprintf(buf, sizeof buf, "  elapsed ticks %s, extra ticks delivered %u\n",
+	             pending_ticks.elapsed ? "on" : "off", tick_catchup);
+	write(2, buf, n);
 	if (input_wait_enabled) {
+		n = snprintf(buf, sizeof buf, "  idle batches %u, periods %u, quiet waits %u\n",
+		             idle_batches, idle_periods, quiet_waits);
+		write(2, buf, n);
 		n = snprintf(buf, sizeof buf, "  background idle pauses %u, foreground waits %u\n",
 		             nap_count, foreground_waits);
 		write(2, buf, n);
@@ -1438,6 +1637,8 @@ int main(int argc, char **argv)
 	if (getenv("MACBOX_TRACE"))
 		trace_buf = (trace_ent *)calloc(TRACE_MAX, sizeof(trace_ent));
 	segv_stop = getenv("MACBOX_SEGV_STOP") != NULL;
+	if (const char *b = getenv("MACBOX_FP_VECTORS"))
+		experimental_fp_vectors = strcmp(b, "1") == 0;
 	if (const char *b = getenv("MACBOX_BUSERR"))
 		bus_errors_to_mac = strcmp(b, "0") != 0;
 	if (getenv("MACBOX_PROFILE"))
@@ -1581,6 +1782,8 @@ int main(int argc, char **argv)
 	if (sigaction(SIGILL, &sa, NULL) < 0) { perror("macbox: sigaction SIGILL"); return 1; }
 	sa.sa_sigaction = sigtrap_handler;
 	if (sigaction(SIGTRAP, &sa, NULL) < 0) { perror("macbox: sigaction SIGTRAP"); return 1; }
+	sa.sa_sigaction = sigfpe_handler;
+	if (sigaction(SIGFPE, &sa, NULL) < 0) { perror("macbox: sigaction SIGFPE"); return 1; }
 
 	memset(&sa, 0, sizeof sa);
 	sigemptyset(&sa.sa_mask);
@@ -1670,15 +1873,24 @@ int main(int argc, char **argv)
 		memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 	}
 
-	// Use a wakeable 10 ms idle wait in restored, standalone desktop apps.
-	// Longer background pauses still require explicit profile opt-in.
+	// A local Finder-launched app may use slirp. Its receive thread
+	// wakes both sleepers before waiting for guest progress. Direct
+	// devices, installers, booting a desktop and preload stay out.
 	const char *nap = getenv("MACBOX_APP_NAP");
+	if (const char *b = getenv("MACBOX_ELAPSED_TICKS"))
+		pending_ticks.elapsed = strcmp(b, "0") != 0;
 	const char *sa_name = PrefsFindString("seriala"), *sb_name = PrefsFindString("serialb");
-	input_wait_enabled = snapshot_restoring() && desk_window_mode &&
-		appmac_name() && PrefsFindBool("idlewait") && PrefsFindBool("nolinuxterminal") &&
-		!PrefsFindString("ether") && !PrefsFindBool("udptunnel") && !NubusPassthroughActive() &&
+	const char *ether = PrefsFindString("ether");
+	bool restored = snapshot_restoring() && appmac_name() && !ether;
+	bool local_app = getenv("MACBOX_DESKTOP_TARGET_PATH") && (!ether || !strcmp(ether, "slirp"));
+	input_wait_enabled = desk_window_mode && (restored || local_app) &&
+		!getenv("MACBOX_PRELOAD") && !getenv("MACBOX_INSTALLER") && !snapshot_preparing_app() &&
+		PrefsFindBool("idlewait") && PrefsFindBool("nolinuxterminal") &&
+		!PrefsFindBool("udptunnel") && !NubusPassthroughActive() &&
 		(!sa_name || !strcmp(sa_name, "none")) && (!sb_name || !strcmp(sb_name, "none"));
-	nap_enabled = input_wait_enabled && nap && !strcmp(nap, "1");
+	const char *quiet = getenv("MACBOX_QUIET_IDLE");
+	quiet_enabled = input_wait_enabled && pending_ticks.elapsed && (!quiet || strcmp(quiet, "0"));
+	nap_enabled = restored && input_wait_enabled && nap && !strcmp(nap, "1");
 	if (nap_enabled) printf("macbox: background idle suspension enabled (120 ms limit)\n");
 
 	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,

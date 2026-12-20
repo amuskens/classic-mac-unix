@@ -2,6 +2,7 @@
 # Build kernel + initramfs in docker. Output lands in ./out.
 #   scripts/build.sh                 # everything
 #   SKIP_KERNEL=1 scripts/build.sh   # only userland/initramfs
+#   M68K_PROFILE=quadra scripts/build.sh  # 68040 only, out/quadra-speed
 set -euo pipefail
 cd "$(dirname "$0")/.."
 docker build -q -t apple-linux-build docker >/dev/null
@@ -11,6 +12,6 @@ VOL=${BUILD_VOLUME:-apple-linux-work}
 docker volume create "$VOL" >/dev/null
 docker run --rm \
     -e SKIP_KERNEL="${SKIP_KERNEL:-0}" -e SKIP_MACBOX="${SKIP_MACBOX:-0}" -e JOBS \
-    -e LINUX_APPS -e KERNEL_VERSION -e BUSYBOX_VERSION -e KERNEL_EXTRA \
+    -e LINUX_APPS -e KERNEL_VERSION -e BUSYBOX_VERSION -e KERNEL_EXTRA -e M68K_PROFILE \
     -v "$PWD":/src -v "$VOL":/work \
     apple-linux-build bash /src/scripts/build-in-container.sh

@@ -42,6 +42,7 @@ static void writer(int fd, int socket)
 {
 	volatile uint8_t *buf = NULL;
 	uint8_t *alias = MAP_FAILED;
+	unsigned int probe = 0;
 	assert(setuid(501) == 0);
 	for (;;) {
 		char command = receive(socket);
@@ -57,6 +58,10 @@ static void writer(int fd, int socket)
 			/* The server conservatively checks reads too. */
 			(void)buf[7*PAGE];
 			(void)buf[65*PAGE];
+			break;
+		case 'i':
+			assert(probe < PAGES);
+			(void)buf[probe++ * PAGE];
 			break;
 		case 's':
 			/* Refill a clean translation with a read before writing.
@@ -144,6 +149,16 @@ int main(void)
 		expect(0,0,0,0);
 	}
 	puts("PASS: direct writes, sparse read-modify-write, conservative reads and clean idle scans");
+	/* Patch 0089 skips clean prefixes up to the PMD or mapping end.
+	 * Put the only accessed PTE at every possible stop in turn. */
+	for (unsigned int i = 0; i < PAGES; i++) {
+		uint32_t expected[3] = { 0 };
+		step('i');
+		expected[i >> 5] = 1u << (i & 31);
+		expect(1, expected[0], expected[1], expected[2]);
+		expect(0, 0, 0, 0);
+	}
+	puts("PASS: every single-page position across a page-table boundary");
 	step('d');
 	expect(1,1u<<7,0,0);
 	step('a');

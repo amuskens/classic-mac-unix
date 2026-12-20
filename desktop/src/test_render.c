@@ -261,6 +261,22 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	wm_tick(++t);
 	CHECK(w->direct_rows == direct && w->poll_rows == rows + 2 && submitted <= 6 * 96 &&
 	      !memcmp(scr.pix,w->buf,total), "sparse page zero updates only corner and partial last row");
+	/* The rotating check can skip fully synchronized rows, but must
+	 * still inspect both sides of a page boundary inside a scanline.
+	 * Report one page and change the other one through an alias. */
+	for (int side = 0; side < 2; side++) {
+		w->buf[4095] ^= 1;
+		w->buf[4096] ^= 1;
+		report_page = side;
+		w->audit_slice = 0;
+		w->audit_phase = 5; /* row five spans bytes 4000 through 4799 */
+		w->last_motion = 0;
+		w->next_audit = t;
+		w->next_poll = 0;
+		wm_tick(++t);
+		CHECK(!memcmp(scr.pix, w->buf, total),
+		      "rotating audit covers the unreported half of a split row, page %d", side);
+	}
 	w->buf[total-1] = C_BLUE;
 	report_page = spare-1;
 	w->next_poll = 0;
@@ -973,6 +989,12 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	wm_effects = 0;
 	CHECK(wm_fullscreen(mac) && mac->exclusive && mac->space == 4 && mac->home_space == 1,
 	      "expand creates a fifth Space for the console");
+	t += 2000;
+	mac->next_poll = t + 300;
+	CHECK(wm_timeout(t) == 300, "a hidden clock doesn't wake a quiet Space");
+	wm_key(30, 1, 'a', 0, ++t);
+	wm_key(30, 0, 'a', 0, ++t);
+	CHECK(wm_timeout(t) <= 17, "keyboard input still advances the Space display check");
 	wm_button(0,1,++t);
 	wm_key(67,1,0,0,++t);
 	CHECK(!wm_active_mac() && !mac->button_down && !wm_fullscreen(mac) && mac->exclusive,

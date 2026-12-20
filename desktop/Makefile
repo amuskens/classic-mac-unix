@@ -7,10 +7,11 @@
 #   make -C desktop test
 DESK_CROSS ?= m68k-linux-gnu-
 CPUFLAGS ?= -m68030
+OPT      ?= -Os
 CC       = $(DESK_CROSS)gcc
 OBJ     ?= obj
 OUT     ?= .
-CFLAGS   = $(CPUFLAGS) -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
+CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = $(CPUFLAGS) -static -pthread
 SRCS     = main.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_types.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
 SRCS    += startup_disk.c startup_device.c startup_media.c

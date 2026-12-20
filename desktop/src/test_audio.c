@@ -287,14 +287,26 @@ int main(void)
 	assert(pipe(fd) == 0);
 	quadra_pcm = fd[1];
 	front.exclusive = fullscreen = 1;
+	/* Local silence has no timer. A packet from a hidden client leaves
+	 * it asleep, the first audible block must restart it immediately. */
+	sound.input_peak = sound.output_peak = 0;
 	sound.next = 0;
+	sound_tick(now_ms());
+	assert(sound_timeout(now_ms(), -1) == -1 && sound_timeout(now_ms(), 300) == 300);
+	sound_packet(&b, &right);
+	assert(sound_timeout(now_ms(), -1) == -1);
 	sound_packet(&a, &left);
+	assert(!sound_timeout(now_ms(), 300));
 	sound_packet(&b, &right);
 	sound_tick(now_ms());
+	assert(sound_timeout(now_ms(), 300) > 0 && sound_timeout(now_ms(), 300) <= 17);
 	assert(read(fd[0], block, PACKET) == DESK_FRAMES);
 	assert(block[0] == 198 && block[1] == 0 && block[2] == 255);
 	sound.next = 0;
+	sound_tick(now_ms());
+	assert(sound_timeout(now_ms(), -1) == -1);
 	sound.test = 1;
+	assert(!sound_timeout(now_ms(), 300));
 	sound_tick(now_ms());
 	assert(read(fd[0], block, PACKET) == DESK_FRAMES);
 	assert(block[0] != 128);

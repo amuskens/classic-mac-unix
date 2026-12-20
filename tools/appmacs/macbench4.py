@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare repeated MacBench 4.0 runs with the original Quadra results."""
+"""Compare repeated MacBench runs with benchmarks from the same release."""
 import argparse
 import math
 from pathlib import Path
@@ -8,6 +8,11 @@ from statistics import median
 
 TESTS = ("Processor", "Floating Point")
 MODELS = ("Quadra 900", "Quadra 630")
+MODELS_2 = ("LC", "IIci", "LC III", "LC 475", "Quadra 610")
+RELEASES = {
+    "4.0": ("MacBench® 4.0", "MacBench 4.0"),
+    "2.0": ("MacBench™ v2.0", "MacBench v2.0"),
+}
 
 
 def score(text):
@@ -20,7 +25,7 @@ def score(text):
     return value
 
 
-def read_result(path, model=None):
+def read_result(path, model=None, release="4.0"):
     # Original Results use MacRoman, tabs and CR. Allow UTF-8 exports too.
     raw = path.read_bytes()
     try:
@@ -36,8 +41,8 @@ def read_result(path, model=None):
         return [s.strip() for s in matches[0]]
 
     version = field("MacBench Version")
-    if version not in (["MacBench® 4.0"], ["MacBench 4.0"]):
-        raise ValueError(f"{path}: expected MacBench 4.0, got {' '.join(version)!r}")
+    if len(version) != 1 or version[0] not in RELEASES[release]:
+        raise ValueError(f"{path}: expected MacBench {release}, got {' '.join(version)!r}")
     if model and field("Model") != ["Macintosh " + model]:
         raise ValueError(f"{path}: expected the bundled {model} result")
     result = []
@@ -54,23 +59,26 @@ def read_result(path, model=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", choices=RELEASES, default="4.0",
+                        help="version used for every file and score (default 4.0)")
     parser.add_argument("--references", required=True, type=Path, metavar="DIR",
-                        help="MacBench 4.0 Results folder containing Quadra 900 and Quadra 630")
+                        help="original Results folder for the selected version")
     parser.add_argument("files", nargs="*", type=Path, help="saved Results files for one configuration")
     parser.add_argument("--scores", nargs=2, action="append", default=[], metavar=("CPU", "FPU"),
-                        help="one pair of displayed MacBench 4.0 scores, repeat for more runs")
+                        help="one pair of displayed scores, repeat for more runs")
     args = parser.parse_intermixed_args()
     if not args.files and not args.scores:
         parser.error("provide a Results file or --scores CPU FPU")
     try:
-        refs = [read_result(args.references / name, name) for name in MODELS]
-        runs = [read_result(path) for path in args.files]
+        models = MODELS_2 if args.release == "2.0" else MODELS
+        refs = [read_result(args.references / name, name, args.release) for name in models]
+        runs = [read_result(path, release=args.release) for path in args.files]
         runs.extend([score(cpu), score(fpu)] for cpu, fpu in args.scores)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
-    print(f"MacBench 4.0, n={len(runs)}. Percentages compare each median to the reference score.")
-    print(f"{'Test':<16}{'Median':>8}{'Min':>8}{'Max':>8}" + "".join(f"{m:>18}" for m in MODELS))
+    print(f"MacBench {args.release}, n={len(runs)}. Percentages compare each median to the reference score.")
+    print(f"{'Test':<16}{'Median':>8}{'Min':>8}{'Max':>8}" + "".join(f"{m:>18}" for m in models))
     for i, test in enumerate(TESTS):
         samples = [run[i] for run in runs]
         mid = median(samples)

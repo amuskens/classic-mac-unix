@@ -1353,6 +1353,12 @@ static void *receive_func(void *arg)
 			// returned. Wall time alone is not enough: on a slow single CPU
 			// the slirp thread can use it up while the Mac thread is still
 			// inside send().
+#ifdef MACBOX
+			// The gate waits for guest progress. Wake a quiet application
+			// before entering it, not just when the packet IRQ is posted.
+			extern void MacboxWakeOnInput(void);
+			MacboxWakeOnInput();
+#endif
 			rx_gate();
 			SetInterruptFlag(INTFLAG_ETHER);
 			TriggerInterrupt();

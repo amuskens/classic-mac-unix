@@ -9,7 +9,7 @@ enum { SOUND_W = 392, SOUND_H = 226, PACKET = 1 + DESK_FRAMES };
 enum { INPUT_OFF, INPUT_MIC, INPUT_TONE };
 static struct {
 	Win *panel;
-	int enabled, fd, ready, input, gain, volume, mute, test, drag;
+	int enabled, fd, ready, input, gain, volume, mute, test, drag, dormant;
 	int output_peak, input_peak, sent, received, permission;
 	uint32_t next, retry, refresh, request;
 	uint8_t tx[PACKET], rx[PACKET], mic[4][DESK_FRAMES];
@@ -106,7 +106,9 @@ static void sound_packet(Client *c, struct desk_pcm *p)
 	} else if (p->frames && c->queued < 3) {
 		c->pcm[(c->next + c->queued) % 3] = *p;
 		c->queued++;
-		if ((int)(sound.next - now_ms()) > 17) sound.next = now_ms();
+		uint32_t now = now_ms();
+		if (sound.dormant || (int)(sound.next - now) > 17) sound.next = now;
+		sound.dormant = 0;
 	}
 	if (!p->capture) return;
 	int allowed = front && front->cl == c;
@@ -288,6 +290,7 @@ static void sound_event(struct desk_event *e)
 
 static int sound_timeout(uint32_t now, int timeout)
 {
+	if (sound.dormant && !sound.panel && !sound.test) return timeout;
 	int t = (int)(sound.next - now);
 	if (!sound.next || t < 0) t = 0;
 	return timeout < 0 || timeout > t ? t : timeout;
@@ -313,6 +316,8 @@ static void sound_direct(const struct desk_pcm *b)
 
 static void sound_tick(uint32_t now)
 {
+	if (sound.dormant && !sound.panel && !sound.test) return;
+	sound.dormant = 0;
 	Win *mac = wm_active_mac();
 	Client *exclusive = sound_exclusive(mac);
 	if (sound.next && (int)(now - sound.next) < 0) return;
@@ -411,5 +416,11 @@ static void sound_tick(uint32_t now)
 		 * short delays instead of losing a whole block on each late poll. */
 		if ((int)(now - sound.next) >= (quadra_pcm >= 0 ? 50 : 0))
 			sound.next = now + 16;
+	} else if (!sound.enabled && sound.fd < 0 && !sound.panel &&
+	           !sound.input_peak && !sound.output_peak) {
+		/* Local playback has no bridge to check. The client socket will
+		 * wake poll for the next block and restart the sample clock. */
+		sound.dormant = 1;
+		sound.next = 0;
 	} else sound.next = now + (sound.panel || authorize ? 100 : 1000);
 }

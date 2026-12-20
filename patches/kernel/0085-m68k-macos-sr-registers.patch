@@ -1,0 +1,151 @@
+Subject: [PATCH] m68k: shorten guest RTE dispatch and keep register SR moves in assembly
+
+Check MOVE (SP)+,SR and RTE before reconstructing the live SR.
+Handle MOVE SR,D0..D5, MOVE D0..D5,SR and EORI
+in mactrap. Use the existing masked SR commit, IRQ checks and counter
+updates. D6/D7 and other addressing modes still take the C path.
+Use the 68020+ bitfield extractor for pending interrupt priority checks.
+Encode CPUSHA BC without changing the assembler target, keeping FPU
+instructions available for context switching in 040-only builds.
+
+diff --git a/arch/m68k/kernel/entry.S b/arch/m68k/kernel/entry.S
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -149,6 +149,12 @@
+ #define MF_SR	32			/* exception frame after the moveml */
+ #define MF_PC	34
+ #define MF_FV	38
++	.macro	mac_live_sr
++	movel	%d2,%d3
++	swap	%d3
++	andiw	#0xf700,%d3
++	moveb	%sp@(MF_SR+1),%d3	| d3.w = SR as the guest sees it
++	.endm
+ ENTRY(mactrap)
+ 	btst	#5,%sp@			| trapped in supervisor mode (BUG(),
+ 	jne	trap			| a kernel bug): trap_c, as without us
+@@ -181,10 +187,6 @@
+ 	moveal	%sp@(MF_PC),%a0
+ .Lmf2:	movesl	%a0@,%d0		| opcode : the word after it (a fault on
+ 					| the second word only costs the C path)
+-	movel	%d2,%d3
+-	swap	%d3
+-	andiw	#0xf700,%d3
+-	moveb	%sp@(MF_SR+1),%d3	| d3.w = SR as the guest sees it
+ 	movel	%usp,%a0		| a0 = guest A7
+ 	swap	%d0			| d0.w = opcode
+ 	cmpiw	#0x40e7,%d0		| MOVE SR,-(SP)
+@@ -192,13 +194,17 @@
+ 	moveq	#2,%d5			| d5 = instruction length
+ 	cmpiw	#0x46df,%d0		| MOVE (SP)+,SR
+ 	jeq	.Lmac_pop
++	cmpiw	#0x4e73,%d0		| RTE and POP need only the stacked SR
++	jeq	.Lmac_rte
++	mac_live_sr
+ 	moveq	#4,%d5
+ 	cmpiw	#0x007c,%d0		| ORI.W #imm,SR
+ 	jeq	.Lmac_ori
+ 	cmpiw	#0x027c,%d0		| ANDI.W #imm,SR
+ 	jeq	.Lmac_andi
+ 	cmpiw	#0x46fc,%d0		| MOVE #imm,SR
+-	jne	.Lmac_return_or_cache
++	jhi	.Lmac_cache		| MOVEC/CINV/CPUSH, skip Dn tests
++	jne	.Lmac_other_sr
+ 	swap	%d0
+ 	jra	.Lmac_setsr
+ .Lmac_ori:
+@@ -221,10 +227,8 @@
+ 	moveb	%d2,%d4			| C path, which takes the interrupt
+ 	andib	#0xfe,%d4
+ 	jeq	1f
+-	movew	%d0,%d3
+-	lsrw	#8,%d3
+-	andiw	#7,%d3
+-	addqw	#1,%d3
++	bfextu	%d0{#21:#3},%d3		| bits 10..8 = new virtual IPL
++	addql	#1,%d3
+ 	lsrl	%d3,%d4
+ 	jne	.Lmac_c_restore
+ 1:	movew	%d0,%d4
+@@ -236,6 +240,7 @@
+ 	addl	%d5,%sp@(MF_PC)
+ 	jra	.Lmac_count_priv
+ .Lmac_push:
++	mac_live_sr
+ .Lmf5:	movesw	%d3,%a0@-
+ .Lmf5n:	movel	%a0,%usp		| commit
+ 	addql	#2,%sp@(MF_PC)
+@@ -243,12 +248,33 @@
+ 	moveq	#MACOS_VCPU_N_PRIV,%d0
+ 	jra	.Lmac_count
+ 
++	| Only D0..D5 are in the scratch save area. The low word is
++	| at SP + 2 + 4*Dn. Bound the 16-bit index before either access.
++.Lmac_other_sr:
++	cmpiw	#0x0a7c,%d0		| EORI.W #imm,SR
++	jne	1f
++	swap	%d0
++	eorw	%d3,%d0
++	jra	.Lmac_setsr
++1:	movew	%d0,%d4
++	subiw	#0x40c0,%d4		| MOVE SR,Dn
++	cmpiw	#5,%d4
++	jls	.Lmac_sr_to_dn
++	subiw	#0x0600,%d4		| MOVE Dn,SR
++	cmpiw	#5,%d4
++	jhi	.Lmac_cache
++	movew	%sp@(2,%d4:w:4),%d0
++	moveq	#2,%d5
++	jra	.Lmac_setsr
++.Lmac_sr_to_dn:
++	movew	%d3,%sp@(2,%d4:w:4)
++	addql	#2,%sp@(MF_PC)
++	jra	.Lmac_count_priv
++
+ 	| RTE from a guest trap or interrupt. MOVES reads the frame at
+ 	| user privilege. Keep the candidate new A7 in a0 and the change
+ 	| to PC in d5 so the existing SR checks and commit work unchanged.
+-.Lmac_return_or_cache:
+-	cmpiw	#0x4e73,%d0
+-	jne	.Lmac_cache
++.Lmac_rte:
+ .Lmf18:	movesw	%a0@+,%d0		| saved SR
+ .Lmf19:	movesl	%a0@+,%d5		| saved PC
+ 	btst	#0,%d5
+@@ -287,9 +313,7 @@
+ 	tstl	m68k_is040or060
+ 	jeq	1f
+ 	nop
+-	.chip	68040
+-	cpusha	%bc
+-	.chip	68k
++	.word	0xf4f8			| cpusha %bc, preserve assembler FPU mode
+ 	jra	.Lmac_next
+ 1:	movec	%cacr,%d0
+ 	oriw	#8,%d0			| FLUSH_I
+@@ -316,11 +340,8 @@
+ 	moveb	%d2,%d4			| path, which takes it before the
+ 	andib	#0xfe,%d4		| first handler instruction
+ 	jeq	1f
+-	movel	%d2,%d3
+-	swap	%d3
+-	lsrw	#8,%d3
+-	andiw	#7,%d3
+-	addqw	#1,%d3
++	bfextu	%d2{#5:#3},%d3		| bits 26..24 = virtual IPL
++	addql	#1,%d3
+ 	lsrl	%d3,%d4
+ 	jne	.Lmac_c_restore
+ 1:
+@@ -330,10 +351,7 @@
+ 	jeq	.Lmac_c_restore
+ 	btst	#0,%d0
+ 	jne	.Lmac_c_restore
+-	movel	%d2,%d3
+-	swap	%d3
+-	andiw	#0xf700,%d3
+-	moveb	%sp@(MF_SR+1),%d3	| SR for the frame
++	mac_live_sr
+ 	movel	%usp,%a0
+ 	movew	#VEC_LINE10*4,%d4
+ .Lmf8:	movesw	%d4,%a0@-		| format $0, vector offset $28

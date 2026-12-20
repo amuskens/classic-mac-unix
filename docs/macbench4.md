@@ -4,6 +4,20 @@ Use the original Ziff-Davis MacBench 4.0 application and its matching
 Results folder. Keep the software, license and data on the test machines.
 The benchmark is not part of Copland or its disk builds.
 
+## Older reference Macs
+
+The same reader supports the original MacBench 2.0 Results files. Select
+`--release 2.0` for the LC, IIci, LC III, LC 475 and Quadra 610 references.
+It checks each file's model and release and rejects files from another
+release. Scores entered manually must come from the selected version.
+
+```sh
+python3 tools/appmacs/macbench4.py --release 2.0 --references "$results2" run1 run2
+```
+
+Report a terminated run as incomplete. Repeating the run with a different
+MacBench release gives a separate measurement with a different scale.
+
 ## Run a comparison
 
 1. Use a real Mac and record its CPU, FPU, memory, display mode, system

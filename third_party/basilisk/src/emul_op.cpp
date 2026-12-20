@@ -473,10 +473,16 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 			r->d[0] = 0;
 
 			if (InterruptFlags & INTFLAG_60HZ) {
+#ifdef MACBOX
+				// Claim all elapsed periods with the flag. Service the
+				// video, audio and VBL callbacks just once, as before.
+				extern uint32 MacboxTakeTicks(void);
+				uint32 elapsed = MacboxTakeTicks();
+#else
 				ClearInterruptFlag(INTFLAG_60HZ);
-
-				// Increment Ticks variable
-				WriteMacInt32(0x16a, ReadMacInt32(0x16a) + 1);
+				uint32 elapsed = 1;
+#endif
+				WriteMacInt32(0x16a, ReadMacInt32(0x16a) + elapsed);
 
 				if (HasMacStarted()) {
 
@@ -612,8 +618,8 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 		case M68K_EMUL_OP_IDLE_TIME:	// SynchIdleTime() patch
 			// Sleep if no events pending
 #ifdef MACBOX
-			extern bool DeskIdleWait(uint32 head);
-			if (DeskIdleWait(ReadMacInt32(0x14c)))
+			extern bool DeskIdleWait(uint32 head, M68kRegisters *r);
+			if (DeskIdleWait(ReadMacInt32(0x14c), r))
 #else
 			if (ReadMacInt32(0x14c) == 0)
 #endif

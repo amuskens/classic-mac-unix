@@ -573,16 +573,12 @@ void gfx_blit(Surface *s, int dx, int dy, const uint8_t *src, int sstride, int w
 	int n = r.x1 - r.x0;
 	const uint8_t *sp = src + (r.y0 - dy) * sstride + (r.x0 - dx);
 	uint8_t *dp = s->pix + r.y0 * s->stride + r.x0;
-	if (!lut && n == sstride && n == s->stride) {
-		memcpy(dp, sp, (size_t)n * (r.y1 - r.y0));
+	if (!lut) {
+		copy_indexed_rows(sp, dp, n, r.y1 - r.y0, sstride, s->stride);
 		return;
 	}
-	for (int y = r.y0; y < r.y1; y++, sp += sstride, dp += s->stride) {
-		if (!lut)
-			memcpy(dp, sp, n);
-		else
-			sync_mapped_row(sp, dp, n, lut, NULL, NULL);
-	}
+	for (int y = r.y0; y < r.y1; y++, sp += sstride, dp += s->stride)
+		sync_mapped_row(sp, dp, n, lut, NULL, NULL);
 }
 
 /* --------------------------------------------------------------- trig */

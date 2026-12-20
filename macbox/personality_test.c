@@ -74,6 +74,7 @@ struct m68k_macos_vcpu macos_vcpu __attribute__((aligned(4)));
 uint32_t vectors[256] __attribute__((aligned(4)));
 volatile uint32_t aline_count, irq_count, irq1_count, priv_count;
 volatile uint32_t last_pc, last_fv, priv_pc, irq_seen_progress, progress;
+volatile uint16_t last_sr, irq_fv, irq_sr;
 volatile uint32_t stop_flag;
 volatile uint32_t trap_count, trap_nr;
 static uint8_t user_stack[4096] __attribute__((aligned(4)));
@@ -82,6 +83,7 @@ static uint8_t user_stack[4096] __attribute__((aligned(4)));
 void mac_code_start(void), mac_code_end(void);
 void aline_rts(void), aline_rte(void), aline_super(void);
 void priv_handler(void), irq2_handler(void), irq1_handler(void);
+void irq_probe(void);
 long test_smode(void), test_irq(void), spin_until_stop(void);
 long test_irq_pop(void), test_irq_move(void), push_sr_on(uint32_t sp), aline_on(uint32_t sp);
 void aline_insn(void), smode_ori(void);
@@ -106,6 +108,7 @@ __asm__(
 "	.globl aline_rts\n"
 "aline_rts:\n"
 "	addql	#1,aline_count\n"
+"	movew	%sp@,last_sr\n"
 "	movel	%sp@(2),last_pc\n"
 "	clrl	last_fv\n"
 "	movew	%sp@(6),last_fv+2\n"
@@ -150,6 +153,14 @@ __asm__(
 "irq1_handler:\n"
 "	addql	#1,irq1_count\n"
 "	bclr	#1,macos_vcpu+3\n"
+"	rte\n"
+
+/* Record the IRQ level and pre-interrupt SR, then deassert all lines. */
+"	.globl irq_probe\n"
+"irq_probe:\n"
+"	movew	%sp@(6),irq_fv\n"
+"	movew	%sp@,irq_sr\n"
+"	clrw	macos_vcpu+2\n"
 "	rte\n"
 
 /* IRQ ordering: pending level 2 is set by the caller; IPL 7 -> 0 must take
@@ -743,7 +754,7 @@ static void fault_tests(void)
 
 	/* [.Lmf5] MOVE SR,-(SP) with A7 at the start of a writable page, the
 	 * page below unreadable; then A-line frames cut by the boundary:
-	 * format word [.Lmf8], PC [.Lmf9], SR [.Lmf10] on the bad page */
+	 * each of the two long stores starting in or spanning the bad page. */
 	munmap(pg, 8192);
 	pg = map2(PROT_READ, -1);
 	fault_resume = (uint32_t)push_sr_back;
@@ -752,13 +763,14 @@ static void fault_tests(void)
 	      "[mf5] MOVE SR,-(SP) across a page boundary: SIGILL, A7 kept");
 	expected_slow++;
 	{
-		static const int off[3] = { 0, 2, 6 };
-		static const char *what[3] = {
-			"[mf8] A-line frame, format word on a read-only page",
-			"[mf9] A-line frame, PC on a read-only page",
-			"[mf10] A-line frame, SR on a read-only page",
+		static const int off[4] = { 0, 2, 4, 6 };
+		static const char *what[4] = {
+			"[mf8] A-line frame, low PC and format read-only",
+			"[mf8] A-line frame, only format writable",
+			"[mf10] A-line frame, SR and high PC read-only",
+			"[mf10] A-line frame, only SR read-only",
 		};
-		for (int i = 0; i < 3; i++) {
+		for (int i = 0; i < 4; i++) {
 			uint32_t sp = (uint32_t)pg + 4096 + off[i];
 
 			fs = fault_sigills;
@@ -845,6 +857,95 @@ static void fault_tests(void)
 	check(macos_vcpu.sr == 0x2000, "vSR untouched by all of it");
 }
 
+/* Patch 0085 takes D0..D5 from mactrap's MOVEM save area. D6/D7 use
+ * the C path's switch stack. Exercise each slot with all IPL/CCR pairs.
+ * Change the destination before reading SR so a missing write is visible.
+ */
+static void test_sr_registers(void)
+{
+	uint32_t before = macos_vcpu.n_priv;
+	unsigned bad = 0;
+
+#define SR_PAIR(n) do { \
+	register uint32_t reg __asm__("d" #n) = 0xdec00000u | sr; \
+	uint16_t live; \
+	__asm__ volatile ("move.w %0,%%sr\n\t" \
+			  "move.w %%ccr,%1\n\t" \
+			  "move.l #0x5caaffff,%0\n\t" \
+			  "move.w %1,%%ccr\n\t" \
+			  "move.w %%sr,%0" \
+			  : "+d"(reg), "=&d"(live) :: "cc", "memory"); \
+	if (live != ccr || reg != (0x5caa0000u | sr) || macos_vcpu.sr != sys) \
+		bad |= 1u << (n); \
+} while (0)
+	for (unsigned sys = 0x2000; sys <= 0x2700; sys += 0x100) {
+		for (unsigned ccr = 0; ccr < 32; ccr++) {
+			uint32_t sr = sys | ccr;
+
+			SR_PAIR(0); SR_PAIR(1); SR_PAIR(2); SR_PAIR(3);
+			SR_PAIR(4); SR_PAIR(5); SR_PAIR(6); SR_PAIR(7);
+		}
+	}
+#undef SR_PAIR
+	if (bad)
+		printf("  failed data register mask $%02x\n", bad);
+	check(!bad, "D0..D7 SR moves preserve IPL, CCR and high word");
+	check(macos_vcpu.n_priv - before == 8 * 32 * 8 * 2,
+	      "D0..D7 SR moves counted exactly once");
+}
+
+/* Patch 0088 uses the hardware A-line frame and tests just the pending
+ * byte. Exercise all masks, including a shift by eight, multiple requests
+ * and stray bits outside levels 1..7. The highest unmasked level wins.
+ */
+static void test_irq_masks(void)
+{
+	struct m68k_macos_vcpu *v = &macos_vcpu;
+	uint32_t saved[7], before = v->n_ipl0, irqs = v->n_irq;
+	unsigned bad_a = 0, bad_sr = 0;
+
+	memcpy(saved, vectors + 25, sizeof saved);
+	for (unsigned i = 25; i <= 31; i++)
+		vectors[i] = (uint32_t)irq_probe;
+	vectors[10] = (uint32_t)aline_rts;
+	for (unsigned mask = 0; mask < 8; mask++) {
+		for (unsigned level = 0; level < 8; level++) {
+			uint16_t sys = SR_S | (mask << 8);
+			uint16_t ccr = (mask * 8 + level) & 31;
+			uint16_t sr = sys | ccr;
+			uint16_t pending = 0xff00 | ((2u << level) - 1);
+			uint16_t vector = level > mask ? (24 + level) * 4 : 0;
+			uint16_t live;
+
+			v->sr = sys;
+			v->pending = pending;
+			irq_fv = irq_sr = 0;
+			__asm__ volatile ("move.w %1,%%ccr\n\tjsr aline_insn\n\tmove.w %%ccr,%0"
+					  : "=d"(live) : "d"(ccr) : "cc", "memory");
+			if (last_sr != sr || last_pc != (uint32_t)aline_insn || last_fv != 0x28 ||
+			    live != ccr || v->sr != sys || irq_fv != vector ||
+			    irq_sr != (vector ? sr : 0) || v->pending != (vector ? 0 : pending))
+				bad_a++;
+
+			v->sr = 0x2700;
+			v->pending = pending;
+			irq_fv = irq_sr = 0;
+			__asm__ volatile ("move.w %1,%%sr\n\tmove.w %%ccr,%0"
+					  : "=d"(live) : "d"(sr) : "cc", "memory");
+			if (live != ccr || v->sr != sys || irq_fv != vector ||
+			    irq_sr != (vector ? sr : 0) || v->pending != (vector ? 0 : pending))
+				bad_sr++;
+		}
+	}
+	v->pending = 0;
+	v->sr = SR_S;
+	memcpy(vectors + 25, saved, sizeof saved);
+	check(!bad_a, "A-line frame, CCR and IRQ ordering at every IPL");
+	check(!bad_sr, "MOVE to SR delivers highest unmasked IRQ at every IPL");
+	check(v->n_irq - irqs == 56 && v->n_ipl0 - before == 8,
+	      "IRQ and entry IPL counters across all masks");
+}
+
 static void tests(void)
 {
 	struct m68k_macos_vcpu *v = &macos_vcpu;
@@ -891,6 +992,7 @@ static void tests(void)
 	mem = a;
 	check((a >> 16) == 0xffff, "MOVE SR,D6 leaves the upper word alone");
 	check((mem & 0xff00) == 0x2100, "MOVE SR,D6 (switch_stack register)");
+	test_sr_registers();
 	__asm__ volatile("move.w #0x2000,%%sr" ::: "cc", "memory");
 
 	printf("MOVE USP\n");
@@ -924,6 +1026,7 @@ static void tests(void)
 	}
 
 	printf("virtual interrupts\n");
+	test_irq_masks();
 	vectors[26] = (uint32_t)irq2_handler;
 	irq_count = 0;
 	v->pending = 1 << 2;

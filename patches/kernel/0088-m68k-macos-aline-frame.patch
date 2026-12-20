@@ -1,0 +1,116 @@
+Subject: [PATCH] m68k: shorten MacBox A-line frame and pending IRQ checks
+
+Copy the two longwords of a verified format-0 A-line frame, substituting
+the guest SR and CCR. This avoids an unaligned kernel PC read and one
+user MOVES store. Keep both stores and their successors in __ex_table,
+including the shared writeback/store site, before committing guest A7.
+
+Test the pending byte first. When nonzero, a byte shift by IPL + 1
+removes bit zero and masked levels together. Unmasked IRQ delivery and
+trace or stack switches still go to C. Keep the Linux work-pending check
+and all vCPU counters, including the original IPL.
+
+diff --git a/arch/m68k/kernel/entry.S b/arch/m68k/kernel/entry.S
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -167,9 +167,8 @@
+ 	btst	#MACOS_F_FASTASM_BIT,%d1
+ 	jeq	.Lmac_c_restore
+ 	moveal	%a0@(TASK_THREAD+THREAD_MACOS_VCPU),%a1
+-	moveb	%sp@(MF_SR),%d0		| real trace bits (ptrace): C path
+-	andib	#0xc0,%d0
+-	jne	.Lmac_c_restore
++	cmpib	#0x40,%sp@(MF_SR)	| either real trace bit: C path
++	jcc	.Lmac_c_restore
+ .Lmf1:	movesl	%a1@,%d2		| d2 = virtual SR : pending levels
+ 	movel	%d2,%d0			| virtual supervisor mode, no virtual
+ 	andil	#0xe0000000,%d0		| trace; else C path
+@@ -218,18 +217,16 @@
+ .Lmac_pop:
+ .Lmf3:	movesw	%a0@+,%d0
+ .Lmac_setsr:				| d0.w new SR, d5 PC delta, a0 new A7
+-	btst	#13,%d0			| S cleared (stack switch): C path
+-	jeq	.Lmac_c_restore
+-	movew	%d0,%d4			| virtual trace: C path
+-	andiw	#0xc000,%d4
+-	jne	.Lmac_c_restore
+-	moveq	#0,%d4			| a pending level above the new mask:
+-	moveb	%d2,%d4			| C path, which takes the interrupt
+-	andib	#0xfe,%d4
++	movew	%d0,%d4			| virtual trace or stack switch: C path
++	andiw	#0xe000,%d4
++	cmpiw	#0x2000,%d4
++	jne	.Lmac_c_restore
++	tstb	%d2			| common case: no pending level
+ 	jeq	1f
+ 	bfextu	%d0{#21:#3},%d3		| bits 10..8 = new virtual IPL
+-	addql	#1,%d3
+-	lsrl	%d3,%d4
++	addql	#1,%d3			| discard bit 0 and all masked levels
++	moveb	%d2,%d4
++	lsrb	%d3,%d4			| higher levels: C delivers the IRQ
+ 	jne	.Lmac_c_restore
+ 1:	movew	%d0,%d4
+ 	andiw	#0xf700,%d4
+@@ -336,13 +333,12 @@
+ .Lmac_aline:
+ 	btst	#MACOS_F_ALINE_BIT,%d1
+ 	jeq	.Lmac_c_restore
+-	moveq	#0,%d4			| a pending level above the mask: C
+-	moveb	%d2,%d4			| path, which takes it before the
+-	andib	#0xfe,%d4		| first handler instruction
++	tstb	%d2			| only the low byte holds IRQ levels
+ 	jeq	1f
+ 	bfextu	%d2{#5:#3},%d3		| bits 26..24 = virtual IPL
+ 	addql	#1,%d3
+-	lsrl	%d3,%d4
++	moveb	%d2,%d4
++	lsrb	%d3,%d4			| higher levels: C delivers the IRQ
+ 	jne	.Lmac_c_restore
+ 1:
+ .Lmf6:	movesl	%a1@(MACOS_VCPU_VBR),%a0
+@@ -351,13 +347,17 @@
+ 	jeq	.Lmac_c_restore
+ 	btst	#0,%d0
+ 	jne	.Lmac_c_restore
+-	mac_live_sr
++	| The hardware frame already has the guest layout and a verified
++	| format/vector of $0028. Merge the virtual SR into the upper
++	| byte. Keep the original IPL in d2 for the post-commit counter.
++	movel	%sp@(MF_SR),%d3		| hardware SR : PC high
++	andil	#0x001fffff,%d3		| CCR : PC high
++	andil	#0xf7000000,%d2		| virtual system bits
++	orl	%d2,%d3
++	movel	%sp@(MF_PC+2),%d4	| PC low : format and vector
+ 	movel	%usp,%a0
+-	movew	#VEC_LINE10*4,%d4
+-.Lmf8:	movesw	%d4,%a0@-		| format $0, vector offset $28
+-.Lmf8n:	movel	%sp@(MF_PC),%d4
+-.Lmf9:	movesl	%d4,%a0@-		| PC = the A-line word
+-.Lmf10:	movesw	%d3,%a0@-		| SR (also .Lmf9's next instruction)
++.Lmf8:	movesl	%d4,%a0@-
++.Lmf10:	movesl	%d3,%a0@-		| also the writeback fixup for .Lmf8
+ .Lmf10n: movel	%a0,%usp		| commit; the virtual SR is unchanged
+ 	movel	%d0,%sp@(MF_PC)		| (S already set, no trace)
+ 	moveq	#MACOS_VCPU_N_ALINE,%d0
+@@ -394,8 +394,7 @@
+ .Lmac_count:				| d0 = offset of the counter
+ 	btst	#MACOS_F_STATS_BIT,%d1
+ 	jeq	.Lmac_ret
+-	moveal	%a1,%a0
+-	addal	%d0,%a0
++	lea	%a1@(0,%d0:w),%a0	| kernel-selected constant offset
+ .Lmf11:	movesl	%a0@,%d3
+ 	addql	#1,%d3
+ .Lmf12:	movesl	%d3,%a0@
+@@ -433,9 +432,7 @@
+ 	.long	.Lmf6,.Lmac_c_restore
+ 	.long	.Lmf7,.Lmac_c_restore
+ 	.long	.Lmf8,.Lmac_c_restore
+-	.long	.Lmf8n,.Lmac_c_restore
+-	.long	.Lmf9,.Lmac_c_restore	| .Lmf9 is a store: its next
+-	.long	.Lmf10,.Lmac_c_restore	| instruction is .Lmf10
++	.long	.Lmf10,.Lmac_c_restore	| .Lmf8 writeback or .Lmf10 store
+ 	.long	.Lmf10n,.Lmac_c_restore
+ 	.long	.Lmf15,.Lmac_c_restore
+ 	.long	.Lmf16,.Lmac_c_restore

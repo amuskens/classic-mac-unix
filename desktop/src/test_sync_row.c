@@ -3,6 +3,25 @@
 #include <string.h>
 #include "sync_row.h"
 
+/* Full-screen blits and clipped rectangles. Verify untouched margins,
+ * differing row pitch, the 32-byte loop boundary and both alignments. */
+static int check_copy(int width, int s, int d, int src_stride, int dst_stride)
+{
+	enum { rows = 4 };
+	uint8_t src[1024 * rows + 16], dst[sizeof src], expected[sizeof src];
+	for (size_t i = 0; i < sizeof src; i++) src[i] = (uint8_t)(i * 37 + i / 256);
+	memset(dst, 0x55, sizeof dst);
+	memcpy(expected, dst, sizeof dst);
+	for (int y = 0; y < rows; y++)
+		for (int x = 0; x < width; x++)
+			expected[d + y*dst_stride + x] = src[s + y*src_stride + x];
+	copy_indexed_rows(src+s, dst+d, width, rows, src_stride, dst_stride);
+	if (!memcmp(expected, dst, sizeof dst)) return 0;
+	fprintf(stderr, "copy width %d at %d/%d stride %d/%d failed\n",
+	        width, s, d, src_stride, dst_stride);
+	return 1;
+}
+
 static int check(int n, int s, int d, int change, const uint8_t *lut)
 {
 	uint8_t src[1024 + 16], dst[sizeof src], expected[sizeof src];
@@ -41,12 +60,45 @@ static int check(int n, int s, int d, int change, const uint8_t *lut)
 	return 1;
 }
 
+/* Cross the DBRA wrap with a nonuniform repeated word, then exercise
+ * all source and destination indices and a three-byte tail. */
+static int check_long_mapped(void)
+{
+	enum { split = 65536 * 4, n = split + 259 };
+	static uint8_t src[n], dst[n], lut[256];
+	for (int i = 0; i < 256; i++) lut[i] = (uint8_t)(i * 73 + 129);
+	for (int i = 0; i < n; i++) src[i] = i < split ? (i & 3) * 85 : (uint8_t)i;
+	sync_mapped_row(src, dst, n, lut, NULL, NULL);
+	for (int i = 0; i < n; i++)
+		if (dst[i] != lut[src[i]]) return 1;
+	dst[split + 1] ^= 0x80;
+	dst[n - 1] ^= 0x80;
+	int first = -1, last = -1;
+	if (!sync_mapped_row(src, dst, n, lut, &first, &last) ||
+	    first != split || last != n - 1) return 1;
+	for (int i = 0; i < n; i++)
+		if (dst[i] != lut[src[i]]) return 1;
+	return 0;
+}
+
 int main(void)
 {
+	if (check_long_mapped()) {
+		fputs("long mapped row or damage bounds failed\n", stderr);
+		return 1;
+	}
 	uint8_t lut[256];
 	for (int i = 0; i < 256; i++) lut[i] = (i ^ 0x5d) & 127;
 	for (int s = 1; s <= 4; s++)
 		for (int d = 1; d <= 4; d++) {
+			if (check_copy(640, s, d, 641, 643)) return 1;
+			const int spans[] = {0, 1, 31, 32, 33, 64, 160, 639, 640, 800, 1024};
+			for (unsigned i = 0; i < sizeof spans / sizeof spans[0]; i++) {
+				int n = spans[i];
+				if (check_copy(n, s, d, n, n) || check_copy(n, s, d, n, 1024) ||
+				    check_copy(n, s, d, 1024, n) || check_copy(n, s, d, 1024, 1024))
+					return 1;
+			}
 			for (int n = 0; n <= 65; n++)
 				for (int change = -2; change < n; change++)
 					if (check(n, s, d, change, NULL) || check(n, s, d, change, lut)) return 1;

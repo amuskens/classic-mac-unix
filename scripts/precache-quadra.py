@@ -13,6 +13,7 @@ import time
 APPS = ("SimpleText", "OpenTransport")
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_KERNEL = ROOT / "out/vmlinux"
 
 
 def check_palette(snapshot):
@@ -48,7 +49,7 @@ def check_palette(snapshot):
     print(f"{Path(snapshot).stem}: {screen[0]}x{screen[1]} 8-bit, {colors} non-gray palette entries")
 
 
-def boot(disk, cmdline, prepare, apps, test_hfs=None):
+def boot(disk, cmdline, prepare, apps, test_hfs=None, *, kernel=DEFAULT_KERNEL):
     with tempfile.TemporaryDirectory() as d:
         path = str(Path(d) / "serial")
         drive = f"file={disk},format=raw,if=none,id=drive0"
@@ -59,7 +60,7 @@ def boot(disk, cmdline, prepare, apps, test_hfs=None):
             extra = ["-drive", f"file={test_hfs},format=raw,if=none,id=ext,snapshot=on",
                      "-device", "scsi-hd,drive=ext,scsi-id=5"]
         q = subprocess.Popen(["qemu-system-m68k", "-M", "q800", "-m", "48",
-                              "-kernel", str(ROOT / "out/vmlinux"), "-append", cmdline,
+                              "-kernel", str(kernel), "-append", cmdline,
                               "-display", "none", "-g", "640x480x8", "-monitor", "none",
                               "-serial", f"unix:{path},server=on,wait=on",
                               "-nic", "user,restrict=on,model=dp83932",
@@ -119,7 +120,7 @@ def boot(disk, cmdline, prepare, apps, test_hfs=None):
             q.wait(timeout=20)
 
 
-def prepare_image(src, dst, cmdline, apps, test_hfs=None):
+def prepare_image(src, dst, cmdline, apps, test_hfs=None, *, kernel=DEFAULT_KERNEL):
     # Boot a throwaway copy. Only carry over the prepared snapshot files,
     # never guest logs, host keys, leases, user preferences or boot state.
     with src.open("rb") as f:
@@ -134,7 +135,7 @@ def prepare_image(src, dst, cmdline, apps, test_hfs=None):
         for path in (warm, clean):
             if subprocess.call(["cp", "-c", src, path], stderr=subprocess.DEVNULL):
                 shutil.copyfile(src, path)
-        boot(warm, cmdline, True, apps)
+        boot(warm, cmdline, True, apps, kernel=kernel)
         zeros = bytes(65536)
         for hda in (warm, clean):
             with hda.open("rb") as f, hda.with_suffix(".ext2").open("wb") as target:
@@ -200,9 +201,9 @@ e2fsck -fn /w/clean.ext2
                     if block != original.read(len(block)):
                         f.seek(offset)
                         f.write(block)
-        boot(clean, cmdline, False, APPS, test_hfs)
+        boot(clean, cmdline, False, APPS, test_hfs, kernel=kernel)
         if "Photoshop" in apps:
-            boot(clean, cmdline, False, ("Photoshop",))
+            boot(clean, cmdline, False, ("Photoshop",), kernel=kernel)
         os.link(clean, dst)
 
 
@@ -211,10 +212,13 @@ if __name__ == "__main__":
     p.add_argument("source", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--photoshop", action="store_true")
+    p.add_argument("--kernel", type=Path, default=DEFAULT_KERNEL,
+                   help="kernel for cache preparation and verification (default out/vmlinux)")
     p.add_argument("--test-hfs", type=Path, help="attach a disposable Photoshop app disk on SCSI 5 for verification")
     args = p.parse_args()
     if args.output.exists():
         p.error("output already exists")
     lines = args.source.with_name("build.log").read_text(errors="replace").splitlines()
     cmd = next(line[9:] for line in lines if line.startswith("cmdline: "))
-    prepare_image(args.source.resolve(), args.output.absolute(), cmd, APPS + (("Photoshop",) if args.photoshop else ()), args.test_hfs)
+    prepare_image(args.source.resolve(), args.output.absolute(), cmd, APPS + (("Photoshop",) if args.photoshop else ()),
+                  args.test_hfs, kernel=args.kernel.resolve(strict=True))

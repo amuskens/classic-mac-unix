@@ -282,6 +282,7 @@ static time_t agent_last_poll;				// 0: never
 static bool agent_registered, agent_open_docs;
 static int listen_fd = -1;
 static int wake_pipe[2] = { -1, -1 };
+extern void MacboxWakeOnInput(void);
 static string sock_path;
 static string share_root;					// the extfs folder ("" if none)
 static pthread_t server_thread;
@@ -783,6 +784,7 @@ static bool queue_clip_sync_locked(int slot, uint32 cid, uint16 client_type)
 	end_frame(r->frame);
 	c.busy = true;
 	requests.push_back(r);
+	MacboxWakeOnInput();
 	return true;
 }
 
@@ -883,6 +885,7 @@ static void handle_frame_locked(int slot, const uint8 *buf, uint32 len)
 	}
 	c.busy = true;
 	requests.push_back(r);
+	MacboxWakeOnInput();
 }
 
 // The client's connection closed: its request is withdrawn

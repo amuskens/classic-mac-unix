@@ -1929,12 +1929,16 @@ static void dispatch_input(const struct pollfd *pf)
 
 /* Bound the work ahead of a newly arrived report without calling the
  * window manager recursively. Keep keyboard modifiers in device order. */
-static void input_checkpoint(struct pollfd *pf, uint32_t *last)
+static uint32_t input_checkpoint(struct pollfd *pf, uint32_t *last)
 {
 	uint32_t now = now_ms();
-	if (!nmice || now - *last < 4) return;
+	if (!nmice || now - *last < 4) return now;
 	*last = now;
-	if (poll(pf, ninputs, 0) > 0) dispatch_input(pf);
+	if (poll(pf, ninputs, 0) > 0) {
+		dispatch_input(pf);
+		return now_ms();
+	}
+	return now;
 }
 
 static void preload_tick(uint32_t now)
@@ -2163,12 +2167,11 @@ int desk_server_main(int argc, char **argv)
 						client_message(slot);
 				}
 		}
-		input_checkpoint(pf + 1, &input_checked);
-		now = now_ms();
+		/* Reuse the checkpoint's clock read unless it handled input. */
+		now = input_checkpoint(pf + 1, &input_checked);
 		remote_started();
 		wm_tick(now);
-		input_checkpoint(pf + 1, &input_checked);
-		now = now_ms();
+		now = input_checkpoint(pf + 1, &input_checked);
 		users_tick(now);
 		preload_tick(now);
 		tcp_tick(now);

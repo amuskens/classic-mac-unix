@@ -2,6 +2,25 @@
 #define MACBOX_BACKGROUND_H
 #include <stdint.h>
 
+// Only stretch an application's *own* repeated empty event waits. A long
+// gap measured from the end of our previous wait means it has been working.
+// Both counters wrap. Only the Mac thread owns this state.
+struct ForegroundIdle {
+	uint32_t generation = 0, since = 0, resumed = 0;
+	unsigned visits = 0;
+
+	bool ready(bool eligible, uint32_t gen, uint32_t tick)
+	{
+		if (!eligible || !visits || gen != generation || tick - resumed > 2) {
+			generation = gen;
+			since = tick;
+			visits = 0;
+		}
+		if (eligible && visits < 32) ++visits;
+		return visits == 32 && tick - since >= 120;
+	}
+};
+
 // State belongs to the emulation thread. Allow repeated *idle* visits only.
 // A new event, foreground work, long gap, or activity on the desktop resets
 // the grace period. A background app may deliberately leave an event at the

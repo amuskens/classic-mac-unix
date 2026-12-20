@@ -1412,11 +1412,25 @@ static void update_cursor_visibility(void)
 	cursor_visibility(inside);
 }
 
+static int update_menu_clock(uint32_t now)
+{
+	time_t stamp = time(NULL);
+	struct tm tm;
+	char label[6];
+	clock_next = now + 1000;
+	if (!localtime_r(&stamp, &tm) || !strftime(label, sizeof label, "%H:%M", &tm) ||
+	    !strcmp(label, clock_text)) return 0;
+	memcpy(clock_text, label, sizeof label);
+	return 1;
+}
+
 static void leave_fullscreen(void)
 {
 	if (!fullscreen) return;
 	fullscreen->content = saved_content;
 	fullscreen = NULL;
+	/* Refresh the hidden clock before the first desktop repaint. */
+	update_menu_clock(plat_now_ms());
 	for (int i = 0; i < wm_nwins; i++)
 		wm_wins[i]->next_poll = 0;
 }
@@ -3652,7 +3666,21 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 	return 1;
 }
 
-static void poll_rect(Win *w, Rect r, int phase, Rect *changed)
+/* The rotating audit runs after the reported pages have been copied.
+ * Don't read video RAM again for a row already covered in full. At
+ * most two pages can cover a row of up to 4096 bytes. Check both so
+ * we still detect a write via another alias on a split scanline. */
+static int row_synced(Win *w, int y)
+{
+	if (w->stride > (1 << DESK_DIRTY_SHIFT)) return 0;
+	unsigned offset = (y - image_top(w)) * w->stride;
+	unsigned a = offset >> DESK_DIRTY_SHIFT;
+	unsigned b = (offset + w->stride - 1) >> DESK_DIRTY_SHIFT;
+	return (w->page_map[a >> 5] & (1u << (a & 31))) &&
+	       (w->page_map[b >> 5] & (1u << (b & 31)));
+}
+
+static void poll_rect(Win *w, Rect r, int phase, int synced, Rect *changed)
 {
 	uint8_t dirty[1024 / POLL_BAND + 2];
 	int b0 = (r.y0 - w->content.y0) / POLL_BAND, b1 = (r.y1 - 1 - w->content.y0) / POLL_BAND;
@@ -3662,7 +3690,8 @@ static void poll_rect(Win *w, Rect r, int phase, Rect *changed)
 	memset(dirty, 0, b1 - b0 + 3);
 	for (int b = b0; b <= b1; b++) {
 		int y = w->content.y0 + b * POLL_BAND + phase;
-		if (y >= r.y0 && y < r.y1 && poll_row(w, y, r.x0, r.x1, changed))
+		if (y >= r.y0 && y < r.y1 && !(synced && row_synced(w, y)) &&
+		    poll_row(w, y, r.x0, r.x1, changed))
 			dirty[b - b0] = dirty[b - b0 + 1] = dirty[b - b0 + 2] = 1;	/* b-1, b, b+1 (shifted by one) */
 	}
 	for (int b = b0 - 1; b <= b1 + 1; b++) {
@@ -3674,7 +3703,8 @@ static void poll_rect(Win *w, Rect r, int phase, Rect *changed)
 		/* The sampling pass already synchronized this band's phase. */
 		int sampled = w->content.y0 + b * POLL_BAND + phase;
 		for (int y = y0; y < y1; y++)
-			if (y != sampled) poll_row(w, y, r.x0, r.x1, changed);
+			if (y != sampled && !(synced && row_synced(w, y)))
+				poll_row(w, y, r.x0, r.x1, changed);
 	}
 }
 
@@ -3697,7 +3727,12 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 	int i = w->resume_page;
 	w->resume_page = 0;
 	while (i < pages) {
-		if (!(bits[i>>5] & (1u << (i&31)))) { i++; continue; }
+		/* A cursor update usually touches only a few of the 75 pages
+		 * on a 640x480 screen. Skip the clean runs one word at a time. */
+		uint32_t pending = bits[i >> 5] >> (i & 31);
+		if (!pending) { i = (i | 31) + 1; continue; }
+		i += __builtin_ctz(pending);
+		if (i >= pages) break;
 		/* Even a single VRAM copy can monopolize a slow Mac. Finish
 		 * the cursor save/restore and process events in the outer loop.
 		 * Recompute visibility on resume, since a click can move windows. */
@@ -3887,7 +3922,7 @@ ready:
 			}
 			for (int k = 0; k < vis.n; k++) {
 				Rect r = rect_isect(part, vis.r[k]);
-				if (!rect_empty(r)) poll_rect(w, r, w->audit_phase, &changed);
+				if (!rect_empty(r)) poll_rect(w, r, w->audit_phase, count, &changed);
 			}
 			if (++w->audit_slice >= slices) {
 				w->audit_slice = 0;
@@ -3906,7 +3941,7 @@ ready:
 	} else {
 		int phase = (w->polls * 3) % POLL_BAND;
 		for (int k = 0; k < vis.n; k++)
-			poll_rect(w, vis.r[k], phase, &changed);
+			poll_rect(w, vis.r[k], phase, 0, &changed);
 	}
 	screen_end(changed);
 done:
@@ -3955,8 +3990,13 @@ int wm_timeout(uint32_t now)
 {
 	if (private_panel) return 250;
 	if (startup) return startup_left(now);
-	int t = (int)(clock_next - now);
-	if (!clock_next || t < 0) t = 0;
+	/* A Space covers the native menu clock and launch animation. Keep
+	 * the existing ceiling and all input and guest display deadlines. */
+	int t = 1000;
+	if (!fullscreen) {
+		t = (int)(clock_next - now);
+		if (!clock_next || t < 0) t = 0;
+	}
 	if (overview && ov.direction) {
 		int d = ov.next ? (int)(ov.next-now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
@@ -3990,8 +4030,8 @@ int wm_timeout(uint32_t now)
 	}
 	/* A hidden launch tile needs no timer wakeup. A visible splash still
 	 * needs its independent refresh even during the pause between hops. */
-	Win *launch = starting();
-	if (launch && !overview && !fullscreen && (launch->nrects || show_dock())) {
+	Win *launch = (fullscreen || overview) ? NULL : starting();
+	if (launch && (launch->nrects || show_dock())) {
 		int delay = frame_delay(now);
 		if (delay < t) t = delay;
 	}
@@ -4053,21 +4093,10 @@ void wm_tick(uint32_t now)
 			}
 		}
 	}
-	if (!clock_next || (int)(now - clock_next) >= 0) {
-		time_t stamp = time(NULL);
-		struct tm tm;
-		clock_next = now + 1000;
-		if (localtime_r(&stamp, &tm)) {
-			char label[6];
-			strftime(label, sizeof label, "%H:%M", &tm);
-			if (strcmp(label, clock_text)) {
-				memcpy(clock_text, label, sizeof label);
-				paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
-			}
-		}
-	}
-	Win *launch = starting();
-	if (launch && !overview && !fullscreen && !frame_delay(now)) {
+	if (!fullscreen && (!clock_next || (int)(now - clock_next) >= 0) && update_menu_clock(now))
+		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
+	Win *launch = (fullscreen || overview) ? NULL : starting();
+	if (launch && !frame_delay(now)) {
 		next_frame = now + launch_period();
 		if (++animation == sizeof bounce / sizeof bounce[0]) animation = 0;
 		if (bounce[animation].travel && show_dock()) {
