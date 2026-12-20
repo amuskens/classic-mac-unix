@@ -174,7 +174,16 @@ command.
 
 A Mac in a window of the native desktop (`MACBOX_DESKTOP`, docs/desktop.md)
 draws into the window's buffer, a shared mapping that the desktop gives it.
-That buffer goes into `SCRN` the same way (8 bpp). A clone asks the desktop
+The desktop buffer goes into `SCRN` with its row padding intact. When
+smaller, a row encoding uses bit 31 of the byte count as a flag. Each
+row starts with a byte of zero followed by the raw row, or a distance of
+1–16 rows to copy from earlier output. The parser checks references,
+dimensions and exact input length before restoring any device. The
+decoder writes straight into the new window. This reduces the amount of
+temporary memory and disk I/O needed for patterned or blank screens.
+Uncompressed snapshots still use the original pixel layout.
+
+A clone asks the desktop
 for a window of the snapshot's size and maps its buffer at the snapshot's
 address (`DeskVideoInit`, video_desk.cpp; reserved early as above). The
 palette comes back through `VIDE`, which sends it to the desktop. The prefs
@@ -267,6 +276,14 @@ checked only with `--restore-verify`, because reading the whole image would
 defeat demand paging and cost seconds on a 68030.
 
 ## 7. Memory
+
+At startup the read-only, root-owned `/etc/macbox/ROM` can be mapped
+privately from the filesystem. Only pages touched by ROM patches or
+guest writes become private. A restore replaces that mapping with the
+snapshot's exact patched ROM along with Mac RAM. Writable ROMs or files
+that fail the sharing checks use the anonymous copy. Administrators
+should replace installed ROMs atomically while all Macs are stopped.
+Set `MACBOX_SHARE_ROM=0` to force the anonymous copy.
 
 - Clones map the snapshot file `MAP_PRIVATE`: Mac pages never written by a
   clone are the page-cache pages of the snapshot file, shared by all clones.

@@ -34,6 +34,8 @@
 #             clean console when built, otherwise images/system753.dsk)
 #   BOOTVOL   bare HFS volume the real Mac boots from (clean system or MACVOL).
 #             Any System 7 volume that can run Penguin will do.
+#   BOOTLINUX optional Boot Linux MacBinary launcher (the IIcx build uses
+#             one that checks for 32-bit addressing before starting Penguin)
 #   ROOTSHELL 1: honour "rootshell" on the kernel command line (a root shell
 #             on the serial console, for tests). Default 0: the disk's root
 #             has no /etc/rootshell and autologin ignores the word.
@@ -137,7 +139,7 @@ fi
 screen=${SCREEN:-640x480}
 e2fsck=${E2FSCK:-out/e2fsck/e2fsck}
 penguin=scripts/snow/penguin/Penguin-19.hqx
-bootlinux=tools/bootlinux/BootLinux.bin
+bootlinux=${BOOTLINUX:-tools/bootlinux/BootLinux.bin}
 prefs_tpl=scripts/snow/penguin/Penguin-Prefs-753.macbin
 for f in "$kernel" "$initrd" "$macvol" "$bootvol" "$template" "$penguin" "$prefs_tpl" "$bootlinux" "$e2fsck"; do
     [ -f "$f" ] || { echo "make-hda: missing $f" >&2; exit 1; }

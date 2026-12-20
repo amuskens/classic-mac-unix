@@ -11,7 +11,9 @@ cd "$(dirname "$0")/../.."
 OUT=$1; shift
 mkdir -p "$OUT"
 [ -f out/trapload/sys-load.dsk ] || { echo "run tools/trapload/make-disk.sh first"; exit 1; }
-SHOW='if mbload '${TIMEOUT:-600}'; then sleep 3; fi; echo ==macbox.log; grep -v "^  [ad][0-7] " /var/log/macbox.log; for f in /var/log/macbox.prof.* /home/*/macbox.prof.*; do [ -f $f ] && { echo "==prof $f"; cat $f; }; done; echo "==e""nd"'
+# The serial login can beat the MacBox supervisor to the first process.
+READY='for i in 1 2 3 4 5; do macbox-pid >/dev/null && break; sleep 1; done'
+SHOW="$READY; "'if mbload '${TIMEOUT:-600}'; then sleep 3; fi; echo ==macbox.log; grep -v "^  [ad][0-7] " /var/log/macbox.log; for f in /var/log/macbox.prof.* /home/*/macbox.prof.*; do [ -f $f ] && { echo "==prof $f"; cat $f; }; done; echo "==e""nd"'
 # rootshell: mbload reads /proc/PID/mem of macbox, which runs as the login
 # user (not dumpable after the privilege drop): only root can read it
 python3 scripts/qemu-test.py --ram 128 --disk out/trapload/sys-load.dsk --append "macbox rootshell $*" \
@@ -20,4 +22,5 @@ python3 scripts/qemu-test.py --ram 128 --disk out/trapload/sys-load.dsk --append
     --at "1:$SHOW" --wait-for "==end" --wait-secs 3000 >/dev/null 2>&1 || true
 rm -f "$OUT/disk-overlay.qcow2"
 grep -a "^mbload" "$OUT/serial.log" || echo "no mbload result (see $OUT/serial.log)"
+grep -aq '^mbload: rounds:' "$OUT/serial.log" || exit 1
 grep -a "kernel personality (\|per second" "$OUT/serial.log" | tail -4

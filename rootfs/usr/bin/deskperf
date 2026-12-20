@@ -1,0 +1,20 @@
+#!/bin/sh
+# A short test for physical Macs. Run from the desktop user's shell.
+set -eu
+secs=${1:-12}
+case "$secs" in ''|*[!0-9]*|????*) echo "Usage: deskperf [3..120]" >&2; exit 2;; esac
+[ "$secs" -ge 3 ] && [ "$secs" -le 120 ] || { echo "Use 3 to 120 seconds per test." >&2; exit 2; }
+log=/run/desk/desk.log
+[ -r "$log" ] && [ -S /run/desk/socket ] || { echo "Start the desktop first." >&2; exit 1; }
+echo "Leave Bench in front for $secs seconds per test."
+awk '/^CPU:|^CPU[[:space:]]*:|^MMU:|^MMU[[:space:]]*:|^Model:|^Model[[:space:]]*:/{print}' /proc/cpuinfo /proc/hardware 2>/dev/null || true
+grep 'screen .* bpp,' "$log" | head -1
+deskstat
+for mode in idle rows full; do
+    echo "$mode"
+    start=$(wc -l < "$log")
+    deskbench "$mode" "$secs"
+    sleep 1
+    awk -v start="$start" 'NR > start && /window "Bench" closed:/ { print; found=1 }
+        END {if(!found) exit 1}' "$log" || { echo "No result. Keep the desktop running during the test." >&2; exit 1; }
+done

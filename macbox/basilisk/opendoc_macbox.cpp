@@ -337,6 +337,7 @@ static deque<string> docs;		// Mac paths waiting (MacRoman)
 static uint32 odoc_runs_seen;
 static bool odoc_busy, env_done;
 static string odoc_shown;
+bool OpenDocPending(void) { return odoc_busy || !docs.empty(); }
 
 // A path relative to the shared folder: a file there, reached without a
 // symbolic link. Builds the Mac path ("Unix:Folder:File"). false: refused,

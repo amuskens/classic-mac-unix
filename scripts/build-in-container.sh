@@ -136,7 +136,9 @@ make -C "$SRC/desktop" OBJ="$WORK/desk-obj" OUT="$OUT/rootfs-extra/usr/bin" -j"$
 # Mac ROM (not in git): images/quadra.rom -> /etc/macbox/ROM
 if [ -f "$SRC/images/quadra.rom" ]; then
     mkdir -p "$OUT/rootfs-extra/etc/macbox"
-    cp "$SRC/images/quadra.rom" "$OUT/rootfs-extra/etc/macbox/ROM"
+    # A root-owned, read-only ROM lets each Mac map the same pages and
+    # keep its patched bytes private.
+    install -m 0444 "$SRC/images/quadra.rom" "$OUT/rootfs-extra/etc/macbox/ROM"
 fi
 
 # --------------------------------------------------------------- e2fsck

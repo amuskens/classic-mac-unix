@@ -1904,12 +1904,26 @@ void RtbDeskClipGive(const uint8 *msg, size_t n)
  *  clipboard bookkeeping starts afresh (clip_valid false: it asks the Mac).
  */
 
-bool RtbSnapshotSave(SnapBuf &b)
+static bool toolbox_busy_locked()
 {
-	pthread_mutex_lock(&rtb_lock);
 	bool busy = !requests.empty() || !cancels.empty();
 	for (int i = 0; i < MAX_CLIENTS; i++)
 		if (clients[i].fd >= 0 && clients[i].busy) busy = true;
+	return busy;
+}
+
+bool RtbBusy(void)
+{
+	pthread_mutex_lock(&rtb_lock);
+	bool busy = toolbox_busy_locked();
+	pthread_mutex_unlock(&rtb_lock);
+	return busy;
+}
+
+bool RtbSnapshotSave(SnapBuf &b)
+{
+	pthread_mutex_lock(&rtb_lock);
+	bool busy = toolbox_busy_locked();
 	uint32 iid = next_iid;
 	bool reg = agent_registered;
 	pthread_mutex_unlock(&rtb_lock);

@@ -14,6 +14,7 @@
  */
 
 #include "snapshot_format.h"
+#include "snapshot_screen.h"
 
 #include <map>
 
@@ -237,6 +238,8 @@ static const char *check_screen(SnapReader &r, uint32_t ram_len)
 	uint32_t bits = bpp == 15 ? 16 : bpp;
 	if (bpr < (x * bits + 7) / 8)
 		return "SCRN: row length";
+	bool rows = len & SNAP_ROWS;
+	len &= ~SNAP_ROWS;
 	if (len != bpr * y)						// at most 16384 * 4096: no overflow
 		return "SCRN: pixel count";
 	uint32_t need = ((addr & 4095) + len + 4095) & ~4095u;
@@ -245,7 +248,7 @@ static const char *check_screen(SnapReader &r, uint32_t ram_len)
 	uint32_t base = addr & ~4095u;
 	if (base < ram_len || base > 0xf0000000u || map_len > 0xf0000000u - base)	// above Mac RAM+ROM, below the m68k task size
 		return "SCRN: address";
-	if (!r.skip(len) || !r.done())
+	if (!snapshot_screen_read(r, NULL, bpr, y, rows))
 		return "SCRN: pixels";
 	return NULL;
 }

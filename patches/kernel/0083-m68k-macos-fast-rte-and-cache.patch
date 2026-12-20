@@ -1,0 +1,106 @@
+Subject: [PATCH] m68k: handle common Mac RTE and cache instructions in mactrap
+
+Reuse the assembly SR commit for the guest's format 0 and 2 exception
+returns. All frame reads are user accesses, before any changes to USP,
+SR or PC. Stack switching, trace, interrupt delivery and malformed
+frames still go through mac_rte().
+
+Handle BlockMove's flush opcodes only with F_CACHE. Match flush_icache()
+on both CPUs, using only the kernel's cache mode. Accept MOVEC from
+CACR to D0/D1 by returning the virtual value in the saved register
+slot. Other registers stay on the C path. No new personality flags.
+
+diff --git a/arch/m68k/kernel/asm-offsets.c b/arch/m68k/kernel/asm-offsets.c
+--- a/arch/m68k/kernel/asm-offsets.c
++++ b/arch/m68k/kernel/asm-offsets.c
+@@ -57,1 +57,3 @@
+-	DEFINE(MACOS_F_FASTASM_BIT, ilog2(M68K_MACOS_F_FASTASM));
++	DEFINE(MACOS_F_CACHE_BIT, ilog2(M68K_MACOS_F_CACHE));
++	DEFINE(MACOS_CACR_VALUE, M68K_MACOS_CACR_VALUE);
++	DEFINE(MACOS_F_FASTASM_BIT, ilog2(M68K_MACOS_F_FASTASM));
+diff --git a/arch/m68k/kernel/entry.S b/arch/m68k/kernel/entry.S
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -200,2 +200,2 @@
+-	cmpiw	#0x46fc,%d0		| MOVE #imm,SR
+-	jne	.Lmac_c_restore
++	cmpiw	#0x46fc,%d0		| MOVE #imm,SR
++	jne	.Lmac_return_or_cache
+@@ -214,1 +214,1 @@
+-.Lmac_setsr:				| d0.w new SR, d5 length, a0 new A7
++.Lmac_setsr:				| d0.w new SR, d5 PC delta, a0 new A7
+@@ -244,1 +244,67 @@
+-	jra	.Lmac_count
++	jra	.Lmac_count
++
++	| RTE from a guest trap or interrupt. MOVES reads the frame at
++	| user privilege. Keep the candidate new A7 in a0 and the change
++	| to PC in d5 so the existing SR checks and commit work unchanged.
++.Lmac_return_or_cache:
++	cmpiw	#0x4e73,%d0
++	jne	.Lmac_cache
++.Lmf18:	movesw	%a0@+,%d0		| saved SR
++.Lmf19:	movesl	%a0@+,%d5		| saved PC
++	btst	#0,%d5
++	jne	.Lmac_c_restore
++.Lmf20:	movesw	%a0@+,%d4		| format and vector
++	andiw	#0xf000,%d4
++	jeq	1f
++	cmpiw	#0x2000,%d4
++	jne	.Lmac_c_restore
++	addql	#4,%a0			| format $2 instruction address
++1:	subl	%sp@(MF_PC),%d5
++	jra	.Lmac_setsr
++
++.Lmac_cache:
++	btst	#MACOS_F_CACHE_BIT,%d1
++	jeq	.Lmac_c_restore
++	cmpiw	#0x4e7b,%d0		| MOVEC Rn,CACR
++	jeq	.Lmac_cacr_write
++	cmpiw	#0x4e7a,%d0		| MOVEC CACR,Rn
++	jeq	.Lmac_cacr_read
++	movew	%d0,%d4
++	andiw	#0xff00,%d4
++	cmpiw	#0xf400,%d4		| CINV or CPUSH, nonzero scope
++	jne	.Lmac_c_restore
++	andiw	#0x0018,%d0
++	jeq	.Lmac_c_restore
++	moveq	#2,%d5
++	jra	.Lmac_flush
++.Lmac_cacr_write:
++	swap	%d0
++	andiw	#0x0fff,%d0
++	cmpiw	#2,%d0			| only CACR
++	jne	.Lmac_c_restore
++.Lmac_flush:
++	| Same as flush_icache(). Never install a guest CACR value.
++	tstl	m68k_is040or060
++	jeq	1f
++	nop
++	.chip	68040
++	cpusha	%bc
++	.chip	68k
++	jra	.Lmac_next
++1:	movec	%cacr,%d0
++	oriw	#8,%d0			| FLUSH_I
++	movec	%d0,%cacr
++.Lmac_next:
++	addl	%d5,%sp@(MF_PC)
++	jra	.Lmac_count_priv
++
++.Lmac_cacr_read:
++	swap	%d0
++	cmpiw	#0x0002,%d0
++	jne	1f
++	movel	#MACOS_CACR_VALUE,%sp@	| saved d0
++	jra	.Lmac_next
++1:	cmpiw	#0x1002,%d0
++	jne	.Lmac_c_restore
++	movel	#MACOS_CACR_VALUE,%sp@(4) | saved d1
++	jra	.Lmac_next
+@@ -346,1 +412,4 @@
+-	.long	.Lmf6,.Lmac_c_restore
++	.long	.Lmf18,.Lmac_c_restore
++	.long	.Lmf19,.Lmac_c_restore
++	.long	.Lmf20,.Lmac_c_restore
++	.long	.Lmf6,.Lmac_c_restore

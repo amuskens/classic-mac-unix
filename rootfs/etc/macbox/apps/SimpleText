@@ -1,4 +1,5 @@
 #@creator ttxt
+#@nap SimpleText
 # App Mac profile (docs/app-macs.md): SimpleText in a Mac of its own.
 #   doas /usr/sbin/macbox-app SimpleText     (the full path: doas matches it as typed)
 # macbox reads this file as root: keep it root's, and name only devices and

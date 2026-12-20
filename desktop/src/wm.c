@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "wm.h"
+#include "deskdirty.h"
 
 Win *wm_wins[MAX_WINDOWS];
 int wm_nwins;
@@ -326,6 +327,13 @@ static void appmenu_update(void);
 
 /* cursor */
 static int startup, desktop_ready, private_panel, magnified;
+/* Full-screen Macs retain the sealed client buffer. Only the server
+ * accesses VRAM, so switching away, locking and remote viewing still work. */
+int wm_direct_fb;
+static Win *fullscreen;
+static Rect saved_content;
+int wm_fullscreen(const Win *w) { return w && w == fullscreen; }
+static void leave_fullscreen(void);
 static uint32_t startup_time;
 static int cur_drawn, cur_hidden;	/* hidden: over a raw (Mac) window */
 static Rect cur_rect;
@@ -990,7 +998,7 @@ static void draw_piece(Piece *p, Rect clip)
 
 static void paint(Rect r)
 {
-	if (private_panel || startup) return;
+	if (private_panel || startup || fullscreen) return;
 	static Region rem;
 	static Piece pieces[DESK_RECTS * MAX_WINDOWS + 12];
 	r = rect_isect(r, screen_rect());
@@ -1034,7 +1042,25 @@ static void paint(Rect r)
 	screen_end(r);
 }
 
-void wm_redraw_all(void) { paint(screen_rect()); }
+static void full_paint(Rect r)
+{
+	r = rect_isect(r, screen_rect());
+	if (rect_empty(r)) return;
+	screen_begin(r);
+	clear_direct(r);
+	if (fullscreen->bw != wm_screen->w || fullscreen->bh != wm_screen->h)
+		gfx_fill(wm_screen, r, C_BLACK);
+	Rect clip = rect_isect(r, fullscreen->content);
+	if (!rect_empty(clip)) app_pixels(fullscreen, clip);
+	wm_screen->clip = screen_rect();
+	screen_end(r);
+}
+
+void wm_redraw_all(void)
+{
+	if (fullscreen) full_paint(screen_rect());
+	else paint(screen_rect());
+}
 
 static int area(Rect r) { return (r.x1-r.x0) * (r.y1-r.y0); }
 
@@ -1142,10 +1168,10 @@ static void release_input(Win *w)
 static void update_cursor_visibility(void)
 {
 	Win *f = wm_front();
-	int hide = !private_panel && f && !f->shaded && !workspace_overlay(wm_ptr_x, wm_ptr_y) && !launch_contains(wm_ptr_x, wm_ptr_y) &&
+	int hide = fullscreen || (!private_panel && f && !f->shaded && !workspace_overlay(wm_ptr_x, wm_ptr_y) && !launch_contains(wm_ptr_x, wm_ptr_y) &&
 		   (f->flags & DESK_WF_RAW) && (tracking == TR_NONE || tracking == TR_CONTENT) &&
 		   ((f->flags & DESK_WF_APP) ? app_contains(f, wm_ptr_x, wm_ptr_y)
-					     : rect_contains(f->content, wm_ptr_x, wm_ptr_y));
+					     : rect_contains(f->content, wm_ptr_x, wm_ptr_y)));
 	if (hide != cur_hidden) {
 		if (hide) {
 			Rect r = cur_rect;
@@ -1158,6 +1184,17 @@ static void update_cursor_visibility(void)
 			plat_present(cur_rect);
 		}
 	}
+}
+
+static void leave_fullscreen(void)
+{
+	if (!fullscreen) return;
+	fullscreen->content = saved_content;
+	fullscreen = NULL;
+	for (int i = 0; i < wm_nwins; i++)
+		wm_wins[i]->next_poll = 0;
+	update_cursor_visibility();
+	wm_redraw_all();
 }
 
 /* Focus changes affect the title, not the backing pixels. */
@@ -1248,6 +1285,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		return win;
 	}
 	Win *old = wm_front();
+	leave_fullscreen();
 	memmove(wm_wins + 1, wm_wins, wm_nwins * sizeof wm_wins[0]);
 	wm_wins[0] = win;
 	wm_nwins++;
@@ -1278,6 +1316,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 
 void wm_destroy(Win *w)
 {
+	if (w == fullscreen) leave_fullscreen();
 	if (context.id == w->id) context.id = 0;
 	if (popup.visible && popup.tile == -1 && popup.id == w->id) {
 		flash.left = 0;
@@ -1332,6 +1371,7 @@ void wm_select(Win *w)
 		;
 	if (i == wm_nwins)
 		return;
+	leave_fullscreen();
 	if (w->minimized && w->space == space)
 		motion_start(icon_area(w), window_area(w), w->id);
 	w->minimized = 0;
@@ -1382,6 +1422,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 	Rect old = window_area(w), current = {0};
 	w->nrects = 0;
 	if (shape->closing) {
+		if (fullscreen == w) leave_fullscreen();
 		if (wm_front() == w) {
 			motion_start(old, w->origin, 0);
 			release_input(w);
@@ -1422,6 +1463,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 			} else wm_select(w);
 		}
 	}
+	if (fullscreen == w) return; /* Keep shapes current for restoring the desktop. */
 	if (!preview && !w->phase && here(w) && w == wm_front() && !rect_empty(current) &&
 	    rect_empty(w->origin)) {
 		w->origin = icon_area(w);
@@ -1437,6 +1479,7 @@ void wm_damage(Win *w, Rect r)
 	r = rect_isect(r, rect_make(0, 0, w->bw, w->bh));
 	if (startup && (w->flags & DESK_WF_DESKTOP) && !rect_empty(r)) desktop_ready = 1;
 	if (rect_empty(r) || w->id == motion.reveal_id) return;
+	if (w == fullscreen) { full_paint(rect_offset(r,w->content.x0,w->content.y0)); return; }
 	if (overview) ov_damage(w);
 	else paint(rect_offset(r, w->content.x0, w->content.y0));
 }
@@ -1467,7 +1510,8 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 	for (int i = 0; i < 256; i++)
 		if (w->lut[i] != i)
 			w->lut_identity = 0;
-	if (overview) ov_damage(w);
+	if (fullscreen == w) full_paint(w->content);
+	else if (overview) ov_damage(w);
 	else if (!w->phase) paint(w->content);
 }
 
@@ -1489,6 +1533,7 @@ static void clamp_origin(Win *w, int *x, int *y)
 
 void wm_move(Win *w, int x, int y)
 {
+	if (fullscreen == w) leave_fullscreen();
 	if (w->flags & (DESK_WF_APP | DESK_WF_DESKTOP)) return;
 	clamp_origin(w, &x, &y);
 	Rect old = win_bounds(w);
@@ -1957,6 +2002,7 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 	int first = !private_panel;
 	if (first) {
 		motion_finish();
+		leave_fullscreen();
 		if (wm_front()) release_input(wm_front());
 		private_panel = 1;
 		update_cursor_visibility();
@@ -1974,6 +2020,7 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 
 static void motion_start(Rect from, Rect to, int reveal_id)
 {
+	if (fullscreen) return;
 	if (private_panel || !wm_effects || startup || overview || tracking != TR_NONE ||
 	    rect_empty(from) || rect_empty(to)) return;
 	motion_finish();
@@ -2039,8 +2086,8 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 	}
 	ev.time_ms = now;
 	w->last_input = now;
-	if (w->next_poll && (int32_t)(w->next_poll - now) > 30)
-		w->next_poll = now + 30;	/* show the Mac's reaction soon */
+	if (w->next_poll && (int32_t)(w->next_poll - now) > 17)
+		w->next_poll = now + 17;
 	plat_event(w, &ev);
 }
 
@@ -2058,6 +2105,10 @@ static Rect hover_damage(void)
 
 static void pointer_moved(uint32_t now)
 {
+	if (fullscreen) {
+		send_mouse(fullscreen, DESK_EV_MOUSE_MOVE, 0, now);
+		return;
+	}
 	if (overview) { ov_pointer(); cursor_update(); return; }
 	switch (tracking) {
 	case TR_DOCK: dock_track(now); break;
@@ -2143,6 +2194,13 @@ void wm_mouse_abs(int x, int y, uint32_t now)
 	if (y < 0) y = 0;
 	if (x >= wm_screen->w) x = wm_screen->w - 1;
 	if (y >= wm_screen->h) y = wm_screen->h - 1;
+	if (fullscreen) {
+		Rect r = fullscreen->content;
+		if (x < r.x0) x = r.x0;
+		if (y < r.y0) y = r.y0;
+		if (x >= r.x1) x = r.x1-1;
+		if (y >= r.y1) y = r.y1-1;
+	}
 	if (x == wm_ptr_x && y == wm_ptr_y)
 		return;
 	wm_ptr_x = x;
@@ -2502,6 +2560,13 @@ static void flash_step(uint32_t now)
 void wm_button(int button, int down, uint32_t now)
 {
 	if (startup || (tracking == TR_CONTENT && button != content_button)) return;
+	if (fullscreen) {
+		if (!!down == !!fullscreen->button_down || (!down && button != content_button)) return;
+		content_button = button;
+		fullscreen->button_down = down;
+		send_mouse(fullscreen, down ? DESK_EV_MOUSE_DOWN : DESK_EV_MOUSE_UP, button, now);
+		return;
+	}
 	page.held = down;
 	if (down) {
 		page.turned = 0;
@@ -2764,6 +2829,33 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	}
 	if (private_panel) return;
 	Win *w = wm_front();
+	/* Control-Command-F. Preserve the guest's original size and stride,
+	 * centering a smaller console instead of resampling on a 68030. */
+	if (code == 33 && mods == (DESK_MOD_CTRL | DESK_MOD_META) && value &&
+	    !overview && tracking == TR_NONE && w && !w->shaded &&
+	    (w->flags & DESK_WF_RAW) && (w->flags & DESK_WF_POLL)) {
+		if (value != 1 || w->button_down) return;
+		if (fullscreen) leave_fullscreen();
+		else {
+			if (w->bw > wm_screen->w || w->bh > wm_screen->h) return;
+			saved_content = w->content;
+			fullscreen = w;
+			if (!(w->flags & DESK_WF_APP))
+				w->content = rect_make((wm_screen->w-w->bw)/2, (wm_screen->h-w->bh)/2, w->bw, w->bh);
+			hover = -1;
+			reveal = 0;
+			update_cursor_visibility();
+			wm_redraw_all();
+			wm_mouse_abs(wm_ptr_x,wm_ptr_y,now);
+			send_mouse(w, DESK_EV_MOUSE_MOVE, 0, now);
+			w->next_poll = 0;
+		}
+		return;
+	}
+	if (fullscreen && value == 1 && (magnifier_key || code == 67 ||
+	    (code == 50 && mods == DESK_MOD_META) || (code == 57 && (mods & DESK_MOD_META)) ||
+	    ((mods & DESK_MOD_CTRL) && code >= 2 && code < 2 + SPACES)))
+		leave_fullscreen();
 	/* Linux input codes F9, F12, Escape, Ctrl+1 through Ctrl+4. */
 	if (desktop_window() && tracking == TR_NONE && value == 1) {
 		if (magnifier_key) { magnify(); return; }
@@ -2840,8 +2932,8 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 	ev.mods = mods;
 	ev.time_ms = now;
 	w->last_input = now;
-	if (w->next_poll && (int32_t)(w->next_poll - now) > 30)
-		w->next_poll = now + 30;
+	if (w->next_poll && (int32_t)(w->next_poll - now) > 17)
+		w->next_poll = now + 17;
 	plat_event(w, &ev);
 }
 
@@ -2940,7 +3032,7 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 {
 	/* The server paints the rounded corner over the guest menu bar.
 	 * Polling a guest after a Dock interaction must preserve that overlay. */
-	if ((unsigned)y < 4 && x0 < corner_width[y]) {
+	if (!fullscreen && (unsigned)y < 4 && x0 < corner_width[y]) {
 		x0 = corner_width[y];
 		if (x0 >= x1) return 0;
 	}
@@ -3023,10 +3115,55 @@ static void poll_rect(Win *w, Rect r, int phase, Rect *changed)
 	}
 }
 
-static void poll_window(Win *w)
+/* Pages can begin inside a scanline. Coalesce each run of written pages
+ * before rounding out to whole rows. Only the already clipped visible
+ * spans are safe to copy, including when a native menu covers a Mac. */
+static void sync_pages(Win *w, const Region *vis, const uint32_t *bits, int count, Rect *changed)
+{
+	int bytes = w->bh * w->stride;
+	int pages = (bytes + 4095) >> DESK_DIRTY_SHIFT;
+	int direct = wm_direct_fb && w->lut_identity && !(w->flags & (DESK_WF_RGB16|DESK_WF_RGB32))
+	             && (fullscreen || count >= (pages+3)/4);
+	int done = 0;
+	for (int i = 0; i < pages;) {
+		int start = i;
+		if (bits) {
+			if (!(bits[i>>5] & (1u << (i&31)))) { i++; continue; }
+			do i++; while (i < pages && (bits[i>>5] & (1u << (i&31))));
+		} else i = pages; /* first successful collection: synchronize every row */
+		int first = (start << DESK_DIRTY_SHIFT) / w->stride;
+		int past = ((i << DESK_DIRTY_SHIFT) + w->stride-1) / w->stride;
+		if (first < done) first = done;
+		if (past > w->bh) past = w->bh;
+		done = past;
+		Rect block = {w->content.x0,w->content.y0+first,w->content.x1,w->content.y0+past};
+		for (int k = 0; k < vis->n; k++) {
+			Rect r = rect_isect(block, vis->r[k]);
+			if (rect_empty(r)) continue;
+			/* Avoid reading VRAM when a large part of the window was
+			 * rewritten. Never copy over the server's top-left corner. */
+			while (r.y0 < r.y1 && (!direct || (!fullscreen && r.y0 < 4))) {
+				poll_row(w, r.y0, r.x0, r.x1, changed);
+				r.y0++;
+			}
+			if (r.y0 < r.y1) {
+				app_pixels(w,r);
+				wm_screen->clip = screen_rect();
+				w->poll_rows += r.y1-r.y0;
+				w->direct_rows += r.y1-r.y0;
+				*changed = rect_union(*changed,r);
+			}
+		}
+	}
+}
+
+static void poll_window(Win *w, uint32_t now)
 {
 	static Region vis;
-	if (w->flags & DESK_WF_APP) {
+	if (fullscreen) {
+		region_set(&vis,w->content);
+		goto ready;
+	} else if (w->flags & DESK_WF_APP) {
 		region_set(&vis, rect_make(0, 0, w == wm_front() ? app_bar_end(w) : 0, MENUBAR_H));
 		for (int k = 0; k < w->nrects; k++) vis.r[vis.n++] = w->rects[k];
 	} else {
@@ -3062,18 +3199,61 @@ static void poll_window(Win *w)
 		if (!rect_empty(d.tip))
 			region_subtract(&vis, d.tip);
 	}
+ready:
 	if (vis.overflow || !vis.n) {
 		w->poll_changed = 0;
 		return;
 	}
 	uint32_t t0 = plat_now_us();
 	Rect changed = { 0, 0, 0, 0 };
+	uint32_t bits[DESK_DIRTY_WORDS];
+	int count = w->dirty_pages ? w->dirty_pages(w, bits) : -1;
+	int first = !w->page_polls;
+	int audit = 0;
+	if (count >= 0) {
+		/* The ROM needs spare rows beyond the screen. These pages may
+		 * never be faulted in and are conservatively reported as dirty. */
+		if (count) {
+			unsigned end = w->buf_size >> DESK_DIRTY_SHIFT;
+			unsigned visible = (w->bh * w->stride + 4095) >> DESK_DIRTY_SHIFT;
+			for (unsigned i = visible; i < end; i++)
+				count -= (bits[i>>5] >> (i&31)) & 1;
+		}
+		w->page_polls++;
+		if (!count) w->clean_polls++;
+		/* Spread one consistency sweep across eight probes. This also
+		 * catches writes through a different alias, e.g. a second process. */
+		if (first || count == (w->bh * w->stride + 4095) >> DESK_DIRTY_SHIFT)
+			w->next_audit = now + 300;
+		else if ((int32_t)(now - w->next_audit) >= 0) {
+			/* Quiet windows already poll only every 300 ms. Do not
+			 * turn every clean result back into a framebuffer scan. */
+			w->next_audit = now + (w->quiet >= 7 ? 1100 : 300);
+			audit = 1;
+		}
+		if (!count && !first && !audit) goto done;
+	} else if (count == -1) w->dirty_pages = NULL;
 	screen_begin(w->content);
-	int phase = (w->polls * 3) % POLL_BAND;	/* 0 3 6 1 4 7 2 5: spread out */
-	for (int k = 0; k < vis.n; k++)
-		poll_rect(w, vis.r[k], phase, &changed);
-	w->poll_changed = !rect_empty(changed);
+	if (count >= 0) {
+		if (count || first) sync_pages(w, &vis, first ? NULL : bits, count, &changed);
+		if (audit) {
+			uint32_t prior = w->poll_rows;
+			for (int k = 0; k < vis.n; k++)
+				poll_rect(w, vis.r[k], w->audit_phase, &changed);
+			w->audit_phase = (w->audit_phase+3) % POLL_BAND;
+			/* Allow a writer racing a single check. Repeated unexplained
+			 * changes are reason to use the independent scanner. */
+			if (!count && prior != w->poll_rows && ++w->misses >= 2)
+				w->dirty_pages = NULL;
+		}
+	} else {
+		int phase = (w->polls * 3) % POLL_BAND;
+		for (int k = 0; k < vis.n; k++)
+			poll_rect(w, vis.r[k], phase, &changed);
+	}
 	screen_end(changed);
+done:
+	w->poll_changed = !rect_empty(changed);
 	w->polls++;
 	w->poll_us += plat_now_us() - t0;
 }
@@ -3093,7 +3273,16 @@ static int poll_interval(Win *w, uint32_t now)
 		return nbg > 2 ? t * nbg / 2 : t;
 	}
 	uint32_t idle = now - w->last_input;
-	return idle < 1000 ? 40 : (idle < 5000 || w->poll_changed) ? 100 : 200;
+	/* Wake immediately on input. A typing burst stays responsive while
+	 * a blinking caret or a quiet document gradually backs off. */
+	if (w->poll_changed || idle < 180) w->quiet = 0;
+	else if (w->quiet < 12) w->quiet++;
+	int delay = idle < 180 ? 25 : idle < 850 ? 40 :
+	            w->quiet < 3 ? 65 : w->quiet < 7 ? 110 : w->dirty_pages ? 300 : 200;
+	/* Limit sustained display work on slow buses, leaving extra time
+	 * for the client when there has been no recent interaction. */
+	int budget = w->poll_cost + (idle < 850 ? w->poll_cost/2 : w->poll_cost);
+	return delay > budget ? delay : budget;
 }
 
 int wm_timeout(uint32_t now)
@@ -3136,7 +3325,7 @@ int wm_timeout(uint32_t now)
 	if (starting() && frame_delay(now) < t) t = frame_delay(now);
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (overview || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL))
+		if (overview || (fullscreen && w != fullscreen) || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL))
 			continue;
 		int d = w->next_poll ? (int32_t)(w->next_poll - now) : 0;
 		if (d < 0) d = 0;
@@ -3216,20 +3405,23 @@ void wm_tick(uint32_t now)
 	}
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (overview || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL) ||
+		if (overview || (fullscreen && w != fullscreen) || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL) ||
 		    (w->next_poll && (int32_t)(w->next_poll - now) > 0))
 			continue;
 		/* not while the drag outline is on the screen: polling compares
 		 * with the screen and would copy over the outline */
 		uint32_t prior = w->poll_us;
 		if (tracking != TR_DRAG && !motion.step)
-			poll_window(w);
-		uint32_t delay = poll_interval(w, now);
+			poll_window(w, now);
 		/* now precedes the scan. A costly redraw on slow VRAM can eat
 		 * the entire interval, starving the lower-priority MacBox.
 		 * Leave at least one 60 Hz tick after completing the poll. */
 		uint32_t cost_ms = (w->poll_us - prior + 999) / 1000;
+		if (cost_ms > 500) cost_ms = 500;
+		w->poll_cost = (3 * w->poll_cost + cost_ms + 2) / 4;
+		uint32_t delay = poll_interval(w, now);
 		if (cost_ms + 17 > delay) delay = cost_ms + 17;
+		w->poll_delay = delay;
 		w->next_poll = now + delay;
 	}
 }

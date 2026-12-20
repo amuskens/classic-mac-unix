@@ -165,37 +165,38 @@ gets one mode at the selected depth whose frame buffer is that buffer, exactly a
 `/dev/fb0` in full-screen mode: QuickDraw draws straight into it and macbox
 does no per-frame work at all.
 
-**Finding what changed.** A Mac does not report damage. The server compares
-the visible part of the Mac's buffer with what is on the screen and copies
-the spans that differ; the screen itself is the previous frame, so this needs
-no shadow copy. Comparing every row costs about as much as copying the
-window, so each poll compares one row in every band of 8 (a different row
-each time, so every row is looked at within 8 polls) with a long-word loop;
-where a sample row differs, that band and its two neighbours are compared in
-full and copied. Anything 8 or more rows tall (a line of text, the cursor, a
-menu, a window) appears completely in the next poll; thinner changes within
-8 polls. Polls run 25 times a second for one second after input to the Mac
-(so the pointer and menus feel direct), 10 times a second for the next four
-seconds, then 5 times a second; once or twice a second for a Mac in the
-background ("Several Macs" below); never for parts covered by other windows or while a window is being dragged.
-Section 7 has the measured cost. Cheaper
-ways, for later:
+**Finding what changed.** QuickDraw writes directly to shared memory.
+On a patched kernel, the server asks for the client's 4 KiB pages with
+PMMU activity since the previous check. Both reads and writes count.
+The kernel checks the shared mapping and the client's identity. The
+server starts with a full refresh, then checks only visible parts of
+those pages. Large updates and full-screen Macs can copy those spans
+straight to 8-bit video memory when the palettes match. Small updates
+usually compare against the current screen before copying.
 
-* write-protect the buffer in macbox and catch the first write to each page
-  (Basilisk's "VOSF"); costs a fault per page per frame and fights with the
-  bus-error decoding in macbox's SIGSEGV handler;
-* read the PMMU's modified bits: the 68030 and 68040 set them in hardware.
-  A small kernel interface (soft-dirty for m68k, or an `madvise`-style
-  "collect and clear dirty bits for this range") would give exact damage at
-  page granularity for free. This is the preferred long-term route.
+A rotating sample checks for missed changes. Two discrepancies on
+supposedly clean polls disable tracking for that window. The same row
+scanner handles unsupported kernels, ambiguous mappings and the
+**Displays** panel's manual fallback. It samples one row per band of
+eight, rotating each poll. A differing row triggers a check of that band
+and its neighbours. Very thin changes can take up to eight row polls.
+
+**Refresh rate.** Input brings the next foreground check forward to
+within 17 ms when the server is available. The target interval starts
+at 25 ms during interaction and grows to 300 ms for a quiet tracked
+window (200 ms with the row scanner). A moving estimate of display cost
+slows expensive redraws and reserves at least one tick for other work.
+Background windows have separate limits. See the [Phase 2 tests](phase2.md)
+for measurements and the manual switch.
 
 **Screen size.** A Mac's screen size is fixed when it boots (Basilisk offers
 the modes, the Mac chooses at startup and in the Monitors control panel). The
 window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,
 else the `screen win/W/H` pref, else 512x384, at most what fits under the menu
-bar. Later: offer several sizes as Basilisk modes, so a switch in Monitors
-resizes the window; and a "zoom" that hands the whole screen to one Mac (the
-current full-screen mode) and back.
+bar. **Control–Command–F** toggles the focused Mac's entire screen,
+centred at its original resolution. Switching to a native window leaves
+this mode. The server keeps ownership of the framebuffer. A mode change
+inside Monitors still cannot resize a running MacBox window.
 
 **Palette.** When the Mac sets its colour table (Basilisk's `set_palette`),
 macbox sends it as `DESK_PALETTE`. The server builds a 256-byte lookup table
@@ -540,15 +541,9 @@ first version (polling stayed due during a drag, so the main loop spun with
 a zero timeout) used 8.9 s of CPU in a 35 s window; fixed, the same drag cost
 3 ticks.
 
-**LC II estimate.** At about 4 MIPS the desktop itself (menus, windows,
-clock) is cheap, and its memory (about 0.9 MB with two small clients, most
-of it static glibc that a musl or shared build would shrink) fits next to a
-4 MB Mac on a 10 MB machine with the root on disk. A Mac *in a window* is the
-expensive part: polling costs several per cent of the CPU even when the Mac
-does nothing, and tens of per cent while it redraws the whole window. On the
-LC II the Mac should therefore stay full screen (the default) until exact
-damage from the PMMU's dirty bits (section 5) replaces polling; on the
-Quadra 610 (about 3x faster) a Mac window is usable as it is.
+**LC II estimate.** The measurements above used older display paths.
+The cost of a window on a physical LC II and the effect of its video bus
+still need measurement. See [Phase 2](phase2.md) for the current builds.
 
 ## 8. Sessions and the account model
 
@@ -869,9 +864,8 @@ changing the source System disk or ROM. Keep generated artwork local.
 * **Per-user sessions**: the programs run as the session's user, but desk
   itself still runs as root; no fd hand-off yet (section 8).
 * **Mac palette in the hardware CLUT** while the Mac is in front (section 5).
-* **Damage from the PMMU's dirty bits** instead of polling (section 5).
 * **Reduced palettes** still need hardware tests on 2-bit and 4-bit video cards.
-* **Real hardware**: only QEMU's q800 (DAFB-like 800x600x8) was used.
+* **Real hardware** still needs testing with the new page tracker.
   The LC II's V8 at 512x384 has room for the desktop but not for a 512x384 Mac
   window plus title bar; there the Mac should take the whole screen (the
   current full-screen mode) or use a smaller window.
@@ -882,10 +876,8 @@ changing the source System disk or ROM. Keep generated artwork local.
    keyboard layouts.
 2. Sessions: login window, per-user `desk`, fd hand-off, privilege drop;
    `desk-macos` runs macbox as the user in its sandbox.
-3. Several Macs: one window per macbox (done); "zoom" a Mac to full screen
-   and back; Monitors-driven window sizes.
-4. Exact damage for Mac windows from PMMU dirty bits (kernel interface);
-   palette-in-front option.
+3. Support Monitors-driven window sizes alongside the full-screen toggle.
+4. Measure PMMU tracking on NuBus video and try a foreground palette option.
 5. Clipboard between Macs and Linux clients: done (section 5,
    "Clipboard"); left: Cut/Copy/Paste in desktop text clients, PICT to PNG.
 6. Toolbox-look widgets for Linux clients (buttons, scroll bars, text fields,

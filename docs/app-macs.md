@@ -143,6 +143,28 @@ idle (desktop database, preferences), so the layer is small.
   times: by the desktop (it lists only names macbox-app accepts, of
   regular root-owned files, no links), by desk-app and by macbox-app.
 
+### Cooperative background suspension
+
+The SimpleText profile opts in with `#@nap SimpleText`. The name must
+match `startupapp`, so a derived Photoshop profile keeps running at its
+normal rate. Only a restored desktop application can pause. The main Mac,
+Finder profiles, snapshot preparation, Macs with networking, serial ports,
+NuBus passthrough or terminal access are excluded.
+
+After 12 consecutive quiet idle visits in the background, the Mac can
+sleep for up to 120 ms at a time. A busy application that does not reach
+the idle hook continues to run. Active audio, pending documents, Toolbox
+requests and shutdown prevent a pause. The input thread wakes the Mac on
+activation, keyboard, mouse or close events. The watchdog and time-of-day
+clock continue running. Vertical blanks can coalesce, so a program that
+relies on 60 Hz ticks for background work should leave this option off.
+Set `MACBOX_BG_SLEEP=0` on the kernel command line to disable all profile
+pauses. The SIGUSR2 sample includes the number of background idle pauses.
+
+Run `python3 tools/appmacs/background-test.py` with a built kernel,
+initramfs and `out/appbase.dsk` to check a restored SimpleText Mac, switch
+it out and back, and copy text after waking.
+
 ## 4. Measurements
 
 QEMU q800, 256 MB, `tools/appmacs/run-test.sh` (21/21 passed on main after

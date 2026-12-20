@@ -41,6 +41,7 @@ using std::vector;
 
 #include "keymap_adb.h"
 #include "snapshot.h"
+#include "snapshot_screen.h"
 #include "user_macbox.h"
 
 static bool offscreen = false;
@@ -490,8 +491,7 @@ bool ScreenSnapshotSave(SnapBuf &b)
 		}
 		b.u32(Host2MacAddr(buf)); b.u32(map_len);
 		b.u32(w); b.u32(h); b.u32(bpr / w * 8); b.u32(bpr);
-		b.u32(bpr * h);
-		b.put(buf, bpr * h);
+		snapshot_screen_save(b, buf, bpr, h);
 		return true;
 	}
 	if (offscreen) {	// fbdevicefile none (a macbox-run Mac without a screen)
@@ -514,6 +514,8 @@ bool ScreenSnapshotRestore(SnapReader &r)
 	uint32 addr = r.u32(); r.u32();
 	uint32 x = r.u32(), y = r.u32(), depth = r.u32();
 	uint32 bpr = r.u32(), len = r.u32();
+	bool rows = len & SNAP_ROWS;
+	len &= ~SNAP_ROWS;
 	if (desk_mode) {	// DeskVideoInit made the window the snapshot's size, at its address
 		uint8 *buf; uint32 w, h, dbpr, map_len;
 		if (r.bad || !DeskScreen(&buf, &w, &h, &dbpr, &map_len) || addr != Host2MacAddr(buf) ||
@@ -521,8 +523,7 @@ bool ScreenSnapshotRestore(SnapReader &r)
 			fprintf(stderr, "macbox: restore: desktop window geometry or address differs from the snapshot's\n");
 			return false;
 		}
-		r.get(buf, len);
-		return r.done();
+		return snapshot_screen_read(r, buf, bpr, y, rows);
 	}
 	uint8 *screen = fb_base + (fb_fix.smem_start & 4095);
 	if (r.bad || addr != Host2MacAddr(screen) || x != fb_var.xres || y != fb_var.yres ||
@@ -530,8 +531,7 @@ bool ScreenSnapshotRestore(SnapReader &r)
 		fprintf(stderr, "macbox: restore: screen geometry or address differs from the snapshot's\n");
 		return false;
 	}
-	r.get(screen, len);
-	return r.done();
+	return snapshot_screen_read(r, screen, bpr, y, rows);
 }
 
 // Write the screen as a PPM (8-bit indexed with the Mac palette, or 16/32-bit

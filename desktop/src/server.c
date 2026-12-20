@@ -40,6 +40,7 @@
 #include <sys/types.h>
 
 #include "wm.h"
+#include "deskdirty.h"
 #include "controls.h"
 #include "display.h"
 #include "tcpip.h"
@@ -78,7 +79,7 @@ static uint8_t *fb_map, *shadow;
 static size_t fb_map_len;
 static int fb_bpp;
 static Surface screen;
-static int verbose, hide_boot_mac;
+static int verbose, hide_boot_mac, use_dirty_pages;
 static const char *sock_path = DESK_SOCKET_DEFAULT;
 static volatile sig_atomic_t quit_flag, dump_flag, child_flag;
 static Win *about_win;
@@ -200,6 +201,7 @@ static int fb_init(const char *dev)
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
 	if (fb_bpp == 8 && !display.gray) {
 		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
+		wm_direct_fb = 1;
 	} else {
 		/* Indexed shadow for desktop drawing and cursor save/restore. */
 		shadow = calloc(fb_var.xres, fb_var.yres);
@@ -428,7 +430,8 @@ static void set_depth(unsigned depth)
 
 static Win *display_win;
 static UiState display_ui;
-static UiControl depths[3];
+static int collect_pages(Win *w, uint32_t *bits);
+static UiControl depths[4];
 static void display_controls(void)
 {
 	static const char *labels[] = {"256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)"};
@@ -436,6 +439,8 @@ static void display_controls(void)
 	for (int i = 0; i < 3; i++)
 		depths[i] = (UiControl){.id=i+1, .kind=UI_RADIO, .group=1, .label=labels[i],
 			.r=rect_make(15, 30+i*22, 185, 20), .value=mac_depth == (8u << i), .flags=flags};
+	depths[3] = (UiControl){.id=4, .kind=UI_CHECK, .label="Use page tracking when available",
+		.r=rect_make(15,166,280,20), .value=use_dirty_pages, .flags=flags};
 }
 static void display_draw(void)
 {
@@ -446,7 +451,7 @@ static void display_draw(void)
 	gfx_fill(&s, bounds, C_WHITE);
 	gfx_text(&s, 14, 20, "MacBox color depth", C_BLACK, 1);
 	display_controls();
-	ui_draw(&s, &display_ui, depths, 3);
+	ui_draw(&s, &display_ui, depths, 4);
 	for (int i = 0; i < 6; i++)
 		for (int j = 0; j < 6; j++)
 			gfx_fill(&s, rect_make(226 + 10*i, 34 + 10*j, 10, 10), 36*j + i*6 + 2);
@@ -458,6 +463,9 @@ static void display_draw(void)
 	else if (fb_bpp == 1) strcpy(mode, "Desktop: black and white");
 	else snprintf(mode, sizeof mode, "Desktop: %d %s", 1 << fb_bpp, display.gray ? "grays" : "colors");
 	gfx_text(&s, 14, 145, mode, C_GRAY5, 0);
+	gfx_hline(&s, 12, 300, 157, C_GRAY3);
+	gfx_text(&s, 15, 202, "Clear to compare row scanning this session.", C_GRAY5, 0);
+	gfx_text(&s, 15, 223, "Control-Command-F for a full-screen Mac.", C_BLACK, 0);
 	wm_damage(w, bounds);
 }
 
@@ -470,7 +478,7 @@ void box_publish_depth(unsigned depth)
 static void display_open(void)
 {
 	if (display_win) { wm_select(display_win); return; }
-	enum { W = 312, H = 158 };
+	enum { W = 312, H = 236 };
 	uint8_t *buf = calloc(W, H);
 	if (!buf) return;
 	display_win = wm_create(W, H, (screen.w - W)/2, 70, "Displays", 0, buf, W, NULL, WK_DISPLAY);
@@ -488,8 +496,19 @@ void plat_event(Win *w, struct desk_event *ev)
 		if (w->kind == WK_DISPLAY) {
 			if (ev->kind == DESK_EV_CLOSE) display_win = NULL;
 			else if (w == display_win) {
-				int id = ui_event(&display_ui, depths, 3, rect_make(0,0,w->bw,w->bh), ev);
-				if (id > 0) {
+				int id = ui_event(&display_ui, depths, 4, rect_make(0,0,w->bw,w->bh), ev);
+				if (id == 4 && session_admin()) {
+					use_dirty_pages = display_ui.value;
+					for (int i = 0; i < wm_nwins; i++) {
+						Win *a = wm_wins[i];
+						if (!(a->flags & DESK_WF_POLL) || !a->cl) continue;
+						a->dirty_pages = use_dirty_pages ? collect_pages : NULL;
+						a->next_poll = a->next_audit = a->misses = 0;
+					}
+					LOG("MacBox page tracking %s", use_dirty_pages ? "requested" : "off");
+					display_draw();
+					wm_redraw_all();
+				} else if (id > 0 && id <= 3) {
 					unsigned d = 8u << (id-1);
 					if (!session_admin() || box_set_depth(d))
 						wm_note("Displays", "Cannot save the system default. Check admin access and disk.", 300, 70, -1, -1);
@@ -533,8 +552,8 @@ void plat_event(Win *w, struct desk_event *ev)
 static void destroy_client_window(Win *w)
 {
 	if (w->polls)
-		LOG("window \"%s\" closed: %u polls, %u us average, %u rows copied", w->title, w->polls,
-		    w->poll_us / w->polls, w->poll_rows);
+		LOG("window \"%s\" closed: %u polls, %u us average, %u rows copied, %u page polls, %u clean, %u direct rows",
+		    w->title, w->polls, w->poll_us / w->polls, w->poll_rows, w->page_polls, w->clean_polls, w->direct_rows);
 	uint8_t *buf = w->buf;
 	size_t size = w->buf_size;
 	if (w->cl)
@@ -638,6 +657,20 @@ static Win *client_win(Client *c, uint32_t id)
 	return (w && w->cl == c) ? w : NULL;
 }
 
+static int collect_pages(Win *w, uint32_t *bits)
+{
+	int n = desk_dirty_pages(w->cl->pid, w->buf, w->buf_size, bits);
+	if (n < 0) {
+		int e = errno;
+		/* The server creates the buffer before the client can map it. */
+		if (e == EAGAIN || (e == ENOENT && w->polls < 8)) return -2;
+		VLOG("window %d: using row sampling (%s)", w->id, strerror(e));
+		return -1;
+	}
+	if (!w->page_polls) VLOG("window %d: PMMU tracking enabled", w->id);
+	return n;
+}
+
 static void new_window(Client *c, struct desk_new_window *m)
 {
 	int w = m->w, h = m->h_;
@@ -727,6 +760,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	if (flags & WM_BOOT_MAC)
 		hide_boot_mac = 0;
 	win->buf_size = size;
+	if (use_dirty_pages && (flags & DESK_WF_POLL)) win->dirty_pages = collect_pages;
 	c->nwins++;
 	if (flags & DESK_WF_RAW)
 		c->mac = 1;
@@ -1564,10 +1598,12 @@ static void dump_stats(void)
 	LOG("stats: %d windows, pointer %d,%d, rss %ld K", wm_nwins, wm_ptr_x, wm_ptr_y, rss_kb(getpid()));
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		LOG("  window %d \"%s\" at %d,%d %dx%d%s%s polls %u avg %u us rows %u keys %u buttons %u moves %u",
+		LOG("  window %d \"%s\" at %d,%d %dx%d%s%s polls %u avg %u us rows %u keys %u buttons %u moves %u"
+		    " pages %u clean %u direct %u delay %u ms%s%s",
 		    w->id, w->title, w->content.x0, w->content.y0, w->bw, w->bh, w == wm_front() ? " front" : "",
 		    (w->flags & DESK_WF_POLL) ? " poll" : "", w->polls, w->polls ? w->poll_us / w->polls : 0,
-		    w->poll_rows, w->ev_keys, w->ev_buttons, w->ev_moves);
+		    w->poll_rows, w->ev_keys, w->ev_buttons, w->ev_moves, w->page_polls, w->clean_polls,
+		    w->direct_rows, w->poll_delay, w->dirty_pages ? " PMMU" : "", wm_fullscreen(w) ? " fullscreen" : "");
 	}
 	for (int i = 0; i < MAX_CLIENTS; i++)
 		if (clients[i])
@@ -1673,6 +1709,7 @@ int desk_server_main(int argc, char **argv)
 	if (!boot || fb_bpp < 8 || display.gray) set_palette(NULL);
 	input_init();
 	wm_effects = !getenv("DESK_NO_EFFECTS");
+	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));

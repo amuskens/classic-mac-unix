@@ -287,7 +287,7 @@ trap 'rm -rf -- "$claim"' EXIT
 # (macbox's MACBOX_ settings from the kernel command line first, as
 # macbox-run; never the desktop ones)
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
-unset MACBOX_PRELOAD MACBOX_DESKTOP MACBOX_DESKTOP_DEPTH MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
+unset MACBOX_APP_NAP MACBOX_PRELOAD MACBOX_DESKTOP MACBOX_DESKTOP_DEPTH MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
 desk=
 if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
    [ "$(stat -c %u /run/desk)" = 0 ] && [ "$(stat -c %u /run/desk/socket)" = "$uid" ]; then
@@ -444,6 +444,12 @@ fi
 clone() {
     # the document to open once the application is up (opendoc_macbox.cpp)
     [ -z "$opendoc" ] || export MACBOX_OPEN_DOC="$opendoc"
+    # Opt in by matching startup app. Profiles derived from another one
+    # (e.g. Photoshop from SimpleText) must never inherit its timing policy.
+    if [ -n "$desk" ] && [ "${MACBOX_BG_SLEEP:-1}" = 1 ] &&
+       grep -Fxq "#@nap $startapp" "$conf"; then
+        export MACBOX_APP_NAP=1
+    fi
     echo "macbox-app: $id: from the snapshot $snap"
     macbox_run $common --instance "app$uid" --restore "$snap" --snapshot-ctl "$ctl"
 }

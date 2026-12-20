@@ -1,0 +1,245 @@
+Subject: [PATCH] m68k: report PMMU changes to shared desktop windows
+
+Permit the privileged compositor to query only the single whole-file
+writer mapping of its own fixed-size, sealed shared memory window.
+Require ptrace access, with no producer address or page-frame numbers
+crossing the interface. Limit scans to 8 MiB. Preserve dirty folios and
+write permissions. Motorolas flush the user ATC on a switch of mm.
+
+Each result is a hint. Repaint on exposure and periodically check the
+pixels for writes not visible in these page tables.
+
+diff --git a/arch/m68k/kernel/Makefile b/arch/m68k/kernel/Makefile
+--- a/arch/m68k/kernel/Makefile
++++ b/arch/m68k/kernel/Makefile
+@@ -15,1 +15,2 @@
+-obj-$(CONFIG_M68K_MACOS_PERSONALITY) += macos.o
++obj-$(CONFIG_M68K_MACOS_PERSONALITY) += macos.o
++obj-$(CONFIG_M68K_MACOS_PERSONALITY) += macvideo.o
+diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
+--- a/arch/m68k/kernel/macos.c
++++ b/arch/m68k/kernel/macos.c
+@@ -56,1 +56,2 @@
+-#include "traps.h"
++#include "traps.h"
++#include "macvideo.h"
+@@ -660,1 +661,3 @@
+-		return t->macos_flags;
++		return t->macos_flags;
++	case PR_M68K_MACOS_DIRTY:
++		return m68k_macos_dirty(arg3, arg4, arg5);
+diff --git a/include/uapi/linux/prctl.h b/include/uapi/linux/prctl.h
+--- a/include/uapi/linux/prctl.h
++++ b/include/uapi/linux/prctl.h
+@@ -397,1 +397,6 @@
+-# define PR_M68K_MACOS_TRAPS		4	/* TRAP #n in [arg3, arg4) -> vbr[32+n] */
++# define PR_M68K_MACOS_TRAPS		4	/* TRAP #n in [arg3, arg4) -> vbr[32+n] */
++/* arg3: __u32[2] { writer pid, bytes (page multiple, <= 8 MiB) }
++ * arg4: local read-only shared mapping, arg5: output __u32[ceil(pages/32)]
++ * Bit i%32 of word i/32 includes page i. Returns number of set bits.
++ */
++# define PR_M68K_MACOS_DIRTY		5
+diff --git a/arch/m68k/kernel/macvideo.h b/arch/m68k/kernel/macvideo.h
+new file mode 100644
+--- /dev/null
++++ b/arch/m68k/kernel/macvideo.h
+@@ -0,0 +1,5 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef M68K_MACVIDEO_H
++#define M68K_MACVIDEO_H
++int m68k_macos_dirty(unsigned long request, unsigned long addr, unsigned long output);
++#endif
+diff --git a/arch/m68k/kernel/macvideo.c b/arch/m68k/kernel/macvideo.c
+new file mode 100644
+--- /dev/null
++++ b/arch/m68k/kernel/macvideo.c
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * m68k native desktop window updates. QuickDraw writes directly to a
++ * single shared shmem mapping. The server sees the same pages through its
++ * read-only mapping, but access and modified bits belong to the writer's PTEs.
++ * Return hints only, never PFNs, addresses or contents. The desktop must
++ * still repaint on exposure and periodically check for non-MMU writes.
++ */
++#include <linux/capability.h>
++#include <linux/mm.h>
++#include <linux/memfd.h>
++#include <linux/pid.h>
++#include <linux/ptrace.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/task.h>
++#include <linux/shmem_fs.h>
++#include <linux/swap.h>
++#include <linux/uaccess.h>
++#include <asm/tlbflush.h>
++
++#include "macvideo.h"
++
++#define VIDEO_WORDS 64
++
++static bool video_mapping(struct vm_area_struct *vma, unsigned long bytes,
++			  unsigned long flags)
++{
++	return vma && vma->vm_file && !vma->vm_pgoff &&
++		vma->vm_end - vma->vm_start == bytes &&
++		(vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE | VM_SPECIAL)) ==
++		(VM_SHARED | flags);
++}
++
++/* Pin only the file. Never hold two processes' mmap locks together. */
++static struct file *video_file(unsigned long addr, unsigned long bytes)
++{
++	const int required = F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK;
++	struct vm_area_struct *vma;
++	struct file *file = NULL;
++	int seals;
++
++	mmap_read_lock(current->mm);
++	vma = vma_lookup(current->mm, addr);
++	if (video_mapping(vma, bytes, VM_READ) && vma->vm_start == addr &&
++	    shmem_file(vma->vm_file)) {
++		seals = memfd_fcntl(vma->vm_file, F_GET_SEALS, 0);
++		if (seals >= 0 && (seals & required) == required &&
++		    i_size_read(file_inode(vma->vm_file)) == bytes)
++			file = get_file(vma->vm_file);
++	}
++	mmap_read_unlock(current->mm);
++	return file;
++}
++
++/* Nonresident pages might have been modified before reclaim. Include them
++ * conservatively without faulting them in or touching the writer's memory. */
++static int video_scan(struct vm_area_struct *vma, u32 *bits)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long addr = vma->vm_start, end = vma->vm_end;
++	unsigned int i = 0, changed = 0;
++
++	while (addr < end) {
++		unsigned long next = pmd_addr_end(addr, end);
++		pgd_t *pgd = pgd_offset(mm, addr);
++		pud_t *pud = pud_offset(p4d_offset(pgd, addr), addr);
++		pte_t *base = NULL;
++		spinlock_t *ptl = NULL;
++		unsigned int j = 0;
++
++		/* Motorola MMU has folded upper levels and 64 PTEs per PMD. */
++		if (pud_present(*pud)) {
++			pmd_t *pmd = pmd_offset(pud, addr);
++
++			if (pmd_present(*pmd))
++				base = pte_offset_map_lock(mm, pmd, addr, &ptl);
++		}
++		for (; addr < next; addr += PAGE_SIZE, i++, j++) {
++			if (base) {
++				pte_t pte = ptep_get(base + j);
++
++				if (pte_present(pte)) {
++					struct page *page;
++					struct folio *folio;
++
++					/* A translation loaded by a read may not set M
++					 * on a subsequent store in a software MMU. Check
++					 * U as well, then verify the pixels in userspace.
++					 * Preserve referenced and dirty folios. Never
++					 * write-protect or alter the VMA permissions. */
++					if (!pte_dirty(pte) && !pte_young(pte))
++						continue;
++					page = vm_normal_page(vma, addr, pte);
++					if (page) {
++						folio = page_folio(page);
++						if (pte_dirty(pte) && !folio_test_dirty(folio))
++							folio_mark_dirty(folio);
++						if (pte_young(pte))
++							folio_mark_accessed(folio);
++						set_pte_at(mm, addr, base + j,
++							   pte_mkold(pte_mkclean(pte)));
++					}
++				}
++			}
++			bits[i >> 5] |= 1U << (i & 31);
++			changed++;
++		}
++		if (base)
++			pte_unmap_unlock(base, ptl);
++	}
++	/* On UP Motorola m68k, switch_mm already flushes the user ATC on
++	 * every change of address space. The writer is never current here. */
++	if (changed)
++		flush_tlb_mm(mm);
++	return changed;
++}
++
++int m68k_macos_dirty(unsigned long request, unsigned long addr, unsigned long output)
++{
++	u32 req[2], bits[VIDEO_WORDS];
++	unsigned long bytes, nbytes;
++	struct vm_area_struct *vma, *writer = NULL;
++	struct task_struct *task;
++	struct file *file;
++	struct mm_struct *mm;
++	int ret = -ENOENT;
++
++	if (!capable(CAP_SYS_PTRACE))
++		return -EPERM;
++	if (copy_from_user(req, (void __user *)request, sizeof(req)))
++		return -EFAULT;
++	bytes = req[1];
++	if ((int)req[0] <= 0 || !bytes || !PAGE_ALIGNED(bytes) ||
++	    bytes > VIDEO_WORDS * 32UL * PAGE_SIZE || !PAGE_ALIGNED(addr))
++		return -EINVAL;
++	nbytes = DIV_ROUND_UP(bytes >> PAGE_SHIFT, 32) * sizeof(u32);
++	if (!access_ok((void __user *)output, nbytes))
++		return -EFAULT;
++	file = video_file(addr, bytes);
++	if (!file)
++		return -EINVAL;
++	task = find_get_task_by_vpid(req[0]);
++	if (!task) {
++		ret = -ESRCH;
++		goto out_file;
++	}
++	mm = mm_access(task, PTRACE_MODE_ATTACH_REALCREDS);
++	put_task_struct(task);
++	if (IS_ERR(mm)) {
++		ret = PTR_ERR(mm);
++		goto out_file;
++	}
++	if (mm == current->mm) {
++		ret = -EINVAL;
++		goto out_mm;
++	}
++	if (!mmap_read_trylock(mm)) {
++		ret = -EAGAIN;
++		goto out_mm;
++	}
++	/* Same open file description, not just the same inode. The client
++	 * received it via SCM_RIGHTS. Reject ambiguous and partial mappings. */
++	{
++		VMA_ITERATOR(vmi, mm, 0);
++
++		for_each_vma(vmi, vma) {
++			if (vma->vm_file != file || !(vma->vm_flags & VM_WRITE))
++				continue;
++			if (writer || !video_mapping(vma, bytes, VM_READ | VM_WRITE)) {
++				ret = -EINVAL;
++				goto unlock;
++			}
++			writer = vma;
++		}
++	}
++	if (writer) {
++		memset(bits, 0, nbytes);
++		ret = video_scan(writer, bits);
++	}
++unlock:
++	mmap_read_unlock(mm);
++out_mm:
++	mmput(mm);
++out_file:
++	fput(file);
++	if (ret >= 0 && copy_to_user((void __user *)output, bits, nbytes))
++		return -EFAULT;
++	return ret;
++}

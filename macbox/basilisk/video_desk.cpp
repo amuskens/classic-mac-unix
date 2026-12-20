@@ -6,8 +6,10 @@
  *  The Mac's frame buffer is a shared-memory buffer that the desktop server
  *  creates (a sealed memfd, passed over the socket). QuickDraw draws into it
  *  directly, exactly as it draws into /dev/fb0 in full-screen mode; the server
- *  polls it for changes (DESK_WF_POLL), so macbox does no extra work per
- *  frame. Palette changes go to the server, which translates the Mac's
+ *  polls it for changes (DESK_WF_POLL), optionally using the writer's
+ *  MMU used and modified bits. Keep one writable MAP_SHARED mapping of the whole fd
+ *  so the server can identify it without a per-frame MacBox request.
+ *  Palette changes go to the server, which translates the Mac's
  *  colours to the desktop palette. Input comes back over the socket: evdev
  *  key codes (mapped to ADB here, as in video_fbdev.cpp) and an absolute
  *  pointer position inside the window (Basilisk's absolute mouse mode).
@@ -384,6 +386,7 @@ static void *desk_input_func(void *arg)
 	pthread_sigmask(SIG_BLOCK, &set, NULL);
 	extern void CrashPoll(void);			// crash_macbox.cpp
 	extern bool CrashKey(int code, int value);
+	extern void MacboxWakeOnInput(void);
 	// events, and the clipboard (up to 64 KB)
 	static uint8 msg[DESK_CLIP_MSG_MAX + 4] __attribute__((aligned(4)));
 	vector<uint8> clip;
@@ -407,6 +410,8 @@ static void *desk_input_func(void *arg)
 		int n = recv(desk_fd, msg, sizeof msg, MSG_DONTWAIT);
 		if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 		if (n <= 0) {
+			__atomic_store_n(&desk_background, 0, __ATOMIC_RELAXED);
+			MacboxWakeOnInput();
 			printf("macbox: the desktop went away; the Mac keeps running without a screen\n");
 			// keep the tick thread's watchdog fed (the Ticks stall
 			// protection) until macbox is stopped
@@ -433,6 +438,7 @@ dispatch:
 		if (n < (int)sizeof ev || ((struct desk_hdr *)msg)->type != DESK_EVENT)
 			continue;
 		memcpy(&ev, msg, sizeof ev);
+		MacboxWakeOnInput();
 		// While the 68k is busy, several absolute motion events may have
 		// accumulated. Deliver the latest position with a single ADB IRQ.
 		// Never merge drag samples or cross a key/button/clipboard boundary.
@@ -736,6 +742,14 @@ static void close_setup(bool finder)
 		q.ttype = FOURCC('p','s','n',' '); q.tlen = 8;
 		q.front = 1;
 	}
+}
+
+// Only an idle, fully started app Mac can nap. Never delay a close request.
+bool DeskCanNap(void)
+{
+	return integrated && __atomic_load_n(&desk_background, __ATOMIC_RELAXED) &&
+	       __atomic_load_n(&app_ready, __ATOMIC_ACQUIRE) && !desk_cancel &&
+	       !desk_close_pending && !desk_close_stage;
 }
 
 void DeskIdlePoint(M68kRegisters *r)

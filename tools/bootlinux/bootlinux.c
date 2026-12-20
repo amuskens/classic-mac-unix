@@ -17,6 +17,9 @@
 #include <TextUtils.h>
 #include <Memory.h>
 #include <OSUtils.h>   /* NMInstall (Multiverse.h) */
+#ifdef REQUIRE_32BIT
+#include <Gestalt.h>
+#endif
 #include <string.h>
 
 static const unsigned char kVolume[] = "\012Linux Boot";
@@ -38,9 +41,11 @@ static void complain(const char *what, short err)
     do { num[n++] = hex[v % 10]; v /= 10; } while (v);
     len = strlen(what);
     memcpy(msg + 1, what, len);
-    msg[++len] = ' ';
-    if (err < 0) msg[++len] = '-';
-    for (i = n - 1; i >= 0; i--) msg[++len] = num[i];
+    if (err) {
+        msg[++len] = ' ';
+        if (err < 0) msg[++len] = '-';
+        for (i = n - 1; i >= 0; i--) msg[++len] = num[i];
+    }
     msg[0] = len;
     nm->qType = 8;                  /* nmType */
     nm->nmSound = (Handle)-1;      /* system beep */
@@ -64,6 +69,19 @@ int main(void)
         if (EqualString(name, kVolume, false, true)) {
             FSSpec spec;
             LaunchParamBlockRec lp;
+#ifdef REQUIRE_32BIT
+            /* In 24-bit mode Penguin may mistake NuBus mappings for
+             * memory on Macs with more than 8 MB installed. Stay in
+             * Finder so this very startup disk can be configured. */
+            long addressing = 0;
+            if (Gestalt(gestaltAddressingModeAttr, &addressing) != noErr ||
+                !(addressing & (1L << gestalt32BitAddressing))) {
+                complain("Copland needs 32-bit addressing. On a stock IIcx, "
+                         "install MODE32 7.5 on this startup disk. Turn on "
+                         "32-bit addressing in the Memory control panel and restart.", 0);
+                break;
+            }
+#endif
             OSErr err = FSMakeFSSpec(pb.volumeParam.ioVRefNum, 2 /* root folder */, kPenguin, &spec);
             if (err != noErr) {
                 complain("Boot Linux: no Penguin on the Linux Boot disk, error", err);

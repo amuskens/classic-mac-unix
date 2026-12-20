@@ -102,11 +102,20 @@ def prepare_image(src, dst, cmdline, apps, test_hfs=None):
             if subprocess.call(["cp", "-c", src, path], stderr=subprocess.DEVNULL):
                 shutil.copyfile(src, path)
         boot(warm, cmdline, True, apps)
+        zeros = bytes(65536)
         for hda in (warm, clean):
             with hda.open("rb") as f, hda.with_suffix(".ext2").open("wb") as target:
                 f.seek(start*512)
-                for pos in range(0, count, 2048):
-                    target.write(f.read(min(2048, count-pos)*512))
+                for pos in range(0, count*512, len(zeros)):
+                    size = min(len(zeros), count*512-pos)
+                    block = f.read(size)
+                    if len(block) != size:
+                        raise ValueError("short root partition")
+                    if block == zeros:
+                        target.seek(size, 1)
+                    else:
+                        target.write(block)
+                target.truncate(count*512)
         subprocess.run(["docker", "run", "--rm", "-e", "APPS="+" ".join(apps), "-v", f"{tmp}:/w", "apple-linux-build",
                         "bash", "-ec", r"""
 set -eu
@@ -147,8 +156,15 @@ e2fsck -fn /w/clean.ext2
         with clean.open("r+b") as f, (tmp/"clean.ext2").open("rb") as root:
             if os.fstat(root.fileno()).st_size != count*512:
                 raise ValueError("root size changed")
-            f.seek(start*512)
-            shutil.copyfileobj(root, f)
+            # Preserve the clone's shared extents. Only the snapshot
+            # files and filesystem metadata should have changed.
+            with src.open("rb") as original:
+                original.seek(start*512)
+                while block := root.read(65536):
+                    offset = original.tell()
+                    if block != original.read(len(block)):
+                        f.seek(offset)
+                        f.write(block)
         boot(clean, cmdline, False, APPS, test_hfs)
         if "Photoshop" in apps:
             boot(clean, cmdline, False, ("Photoshop",))

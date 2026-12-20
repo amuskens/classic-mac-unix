@@ -131,6 +131,98 @@ static void check_consistent(const char *what)
 
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
 
+/* Fake the PMMU results independently of the platform. A 4 KiB page
+ * crosses scanlines at 800 pixels, including the first and last bytes. */
+static int report_page;
+static int page_map(Win *w, uint32_t *map)
+{
+	if (report_page < 0) return report_page;
+	memset(map, 0, 64*sizeof *map);
+	map[report_page/32] = 1u << (report_page%32);
+	return 1;
+}
+
+static void check_acceleration(Win *w, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	unsigned total = w->bh*w->stride, spare = (total+4095)/4096;
+	w->buf_size = (spare+1)*4096;
+	w->dirty_pages = page_map;
+	report_page = spare;
+	w->next_poll = 0;
+	wm_tick(++t);
+	uint32_t rows = w->poll_rows;
+	w->next_poll = 0;
+	wm_tick(++t);
+	CHECK(w->clean_polls == 2 && rows == w->poll_rows, "spare pages do not trigger visible work");
+	w->buf[67*800+10] = C_BLUE;
+	w->buf[67*800+700] = C_GRAY1;
+	report_page = 13;
+	w->next_poll = 0;
+	wm_tick(++t);
+	CHECK(scr.pix[67*800+10] == C_BLUE && scr.pix[67*800+700] != C_GRAY1,
+	      "one pixel refreshed immediately within a clipped app shape");
+	check_consistent("page update");
+	wm_direct_fb = 1;
+	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
+	wm_key(33,0,0,0,++t);
+	CHECK(wm_fullscreen(w) && !memcmp(scr.pix,w->buf,total), "fullscreen replaces overlays");
+	w->buf[0] = C_BLUE;
+	w->buf[4095] = C_BLUE;
+	report_page = 0;
+	wm_tick(++t);
+	CHECK(w->direct_rows == 6 && !memcmp(scr.pix,w->buf,total), "page zero includes corner and partial last row");
+	unsigned direct = w->direct_rows;
+	w->buf[total-1] = C_BLUE;
+	report_page = spare-1;
+	w->next_poll = 0;
+	wm_tick(++t);
+	CHECK(w->direct_rows > direct && !memcmp(scr.pix,w->buf,total), "final partial page in bounds");
+	CHECK(!memcmp(visible,scr.pix,total), "accelerated updates reach remote and packed screens");
+	move_to(798,598,&t);
+	wm_button(0,1,++t);
+	wm_button(1,0,++t);
+	CHECK(w->button_down, "wrong button cannot terminate a fullscreen gesture");
+	wm_button(0,0,++t);
+	CHECK(!w->button_down, "fullscreen button released");
+	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
+	wm_key(33,0,0,0,++t);
+	wm_direct_fb = 0;
+	CHECK(!wm_fullscreen(w), "fullscreen toggle restores the desktop");
+	check_consistent("fullscreen exit");
+	report_page = spare;
+	for (int i = 0; i < 15; i++) wm_tick(t += 400);
+	CHECK(w->poll_delay >= 200, "idle polling backs off");
+	wm_key(30,1,'a',0,++t);
+	wm_key(30,0,'a',0,++t);
+	CHECK(w->next_poll - t <= 17, "keyboard input overrides idle timer");
+	wm_tick(t += 20);
+	CHECK(w->poll_delay <= 40, "short interactive interval");
+	report_page = -2;
+	w->next_poll = 0;
+	wm_tick(++t);
+	CHECK(w->dirty_pages != NULL, "retry a busy writer");
+	report_page = -1;
+	w->next_poll = 0;
+	wm_tick(++t);
+	CHECK(!w->dirty_pages, "sampling fallback after page tracking error");
+	/* An alias can write without changing the registered PTE. A second
+	 * independent discrepancy must disable the fast path. */
+	w->dirty_pages = page_map;
+	report_page = spare;
+	for (int i = 0; i < 2; i++) {
+		w->next_poll = 0;
+		w->next_audit = t;
+		for (int y = 55; y < 72; y++)
+			w->buf[y*800+25] = i ? C_RED : C_BLUE;
+		wm_tick(++t);
+	}
+	CHECK(!w->dirty_pages, "repeated misses fall back to sampling");
+	memset(w->buf,C_RED,total);
+	wm_redraw_all();
+	*clock = t;
+}
+
 static void test_paged_menu(const char *dir, int ax, Win *other, uint32_t *clock)
 {
 	uint32_t t = *clock;
@@ -470,6 +562,17 @@ int main(int argc, char **argv)
 	wm_button(0, 0, t += 16);
 	CHECK(events - before == 2, "Mac got down and up (%d events)", events - before);
 	check_consistent("after Mac click");
+	Rect saved = mac->content;
+	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
+	wm_key(33,0,0,0,++t);
+	CHECK(wm_fullscreen(mac) && pix[0] == C_BLACK &&
+	      mac->content.x0 == (W-MW)/2 && mac->content.y0 == (H-MH)/2, "center the small console");
+	move_to(0,0,&t);
+	CHECK(wm_ptr_x == mac->content.x0 && wm_ptr_y == mac->content.y0, "pointer stays inside console");
+	wm_select(note);
+	CHECK(!wm_fullscreen(mac) && !memcmp(&saved,&mac->content,sizeof saved), "switch restores original frame");
+	wm_select(mac);
+	check_consistent("fullscreen console released on switching");
 
 	/* close the clock with its close box: bring it forward, click the box */
 	move_to(clock->content.x0 + 60, clock->content.y0 - 10, &t);
@@ -651,6 +754,7 @@ int main(int argc, char **argv)
 	      "menu and separate guest windows painted and clipped");
 	CHECK(pix[40*W+780] != C_RED, "guest desktop is transparent");
 	check_consistent("app shown");
+	check_acceleration(app, &t);
 	nev = 0;
 	move_to(54, 8, &t);
 	wm_button(0, 1, t += 16);

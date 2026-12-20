@@ -1,13 +1,15 @@
 # Roadmap: status, decisions and open items
 
-Last updated 2026-12-18. This page collects what is built, the design
+Last updated 2026-12-20. This page collects what is built, the design
 decisions taken so far (with the reasons), and what is still open. Details
 live in the linked documents.
 
 ## 1. What is built
 
-Everything below runs in QEMU (`q800`, a Quadra 800 with a 68040). Nothing
-has run on real hardware yet.
+Most tests use QEMU (`q800`, a Quadra 800 with a 68040). The previous
+desktop build has run on a physical Quadra 610. The [Phase 2 performance
+builds](phase2.md) are ready for a hardware comparison on the Quadra 610
+and a first trial on the IIcx.
 
 | area | status | details |
 |---|---|---|

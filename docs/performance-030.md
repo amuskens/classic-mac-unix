@@ -454,40 +454,59 @@ m68k:68030`), and they run in every macbox test above.
   windows (logged); a snapshot taken after it holds the ROM as it is then.
 - Not yet done: `personality_test --asm` on real 68040 hardware (the Quadra
   610), which is where the next-instruction store faults happen.
-- Next steps, by expected payoff on a 68030:
-  1. RTE in the assembly path (the interrupt return, about 50 per second
-     idle, more under I/O).
-  2. MOVEC CACR / CPUSHA in the assembly path (BlockMove's cache flush:
-     29k per TrapLoad run, still on the C path).
-  3. The System's SR sites in RAM (12% of the SR traffic) via a
+- Patch 0083 adds fast RTE and cache operations. The timing tables above
+  predate this change. See the measurements below.
+- Remaining work on the 68030
+  1. The System's SR sites in RAM (12% of the SR traffic) via a
      CheckLoad-time patch with the same window checks, keyed on resource
      type/ID and byte patterns.
-  4. Virtual-user-mode traps (vS=0) and EMUL_OPs from them still take the
+  2. Virtual-user-mode traps (vS=0) and EMUL_OPs from them still take the
      C path; they are rare in the profile.
 
 Recipes:
 
 ```
-# per-trap costs (QEMU, 15.6 MIPS)
-python3 scripts/qemu-test.py --icount 6 -c "personality_test 2000" --out out/r/pt
+# per-trap costs in a temporary QEMU guest with the full initramfs
+python3 scripts/qemu-test.py --ram 64 --append rootshell --icount 6 -c "personality_test 2500" --out out/r/pt
+python3 tools/speed/check-mactrap-extable.py out/vmlinux
 # TrapLoad with a configuration (needs out/trapload/sys-load.dsk: tools/trapload/make-disk.sh)
 ICOUNT=6 tools/speed/trapload.sh out/r/all
 ICOUNT=6 KERNEL=out/base/vmlinux tools/speed/trapload.sh out/r/base MACBOX_PVSR=0
 # profile: every trap by site (SIGILL path), then
 ICOUNT=6 tools/speed/trapload.sh out/r/prof MACBOX_PROFILE=1
 python3 tools/speed/profile.py out/r/prof/serial.log --rom-base 02000000
-# 68030 (Snow SE/30): personality_test as init from an ext2 root on SCSI 1.
-# Make the rootfs as scripts/snow/make-rootfs-disk.sh does, plus a /pt.sh
-# that mounts /proc, runs "personality_test 300" and powers off; then
-NO_RAMDISK=1 CMDLINE="console=ttyS0,38400 root=/dev/sdb rootfstype=ext2 rootwait init=/pt.sh coherent_pool=32K" \
-  KERNEL=out/vmlinux.stripped scripts/snow/make-boot-disk.sh W/boot.hda
-scripts/snow/run-snow.py --snowdrive tools/snowdrive/target/linux/target/release/snowdrive \
-  --disk W/boot.hda --scsi 1:W/rootfs.img --ram-mb 8 --total-ms 150000 --every-ms 60000 \
-  --return-at 22000,26000,30000,34000,38000,42000 --outdir W/run
+# Snow SE/30, 8 MB, ext2 root on SCSI 1
+tools/speed/snow-traps.sh
 ```
 
-The Snow run takes about 15 minutes of wall time here (42 s of emulated
-Linux time after ~45 s of Mac OS + Penguin).
+## Returning from traps and flushing caches (patch 0083)
+
+With the assembly personality enabled, a virtual RTE from a format 0
+or 2 frame can use the existing SR checks and commit. All three frame
+loads use fault-protected MOVES instructions before any guest state is
+changed. Stack switches, trace, interrupt delivery and malformed frames
+still go through C. With cache emulation enabled, MOVEC reads of CACR
+into D0 or D1 return the virtual value. Writes and supported CINV and
+CPUSH requests use the kernel's instruction cache flush. The guest
+cannot set the hardware CACR. Set `MACBOX_KASM=0` to use the C path.
+
+The table gives emulated microseconds per instruction pair in the
+assembly run of the same `personality_test` binary before and after the
+kernel update. The baseline was a674a36. QEMU used a 64 MB q800 with
+`-icount 6` and 2,500 iterations. Snow used an 8 MB SE/30 with 200
+iterations. Set `SKIP_DIRTY=1` for the Snow baseline without patch 0084.
+
+| Emulator and CPU | Operation | Before | After |
+|---|---|---:|---:|
+| Snow 68030 | A-line + RTE | 300.0 | 123.8 |
+| Snow 68030 | CACR read + write | 427.7 | 113.1 |
+| QEMU 68040 | A-line + RTE | 20.8 | 9.6 |
+| QEMU 68040 | CACR read + write | 34.3 | 9.9 |
+
+Both emulators passed the assembly tests, including faulting frame
+loads, format 2 returns and an interrupt pending on return. QEMU also
+passed the C tests. These are isolated instruction costs. Measure app
+startup and display latency separately on the physical machines.
 
 ## Timing an application launch on a Quadra
 

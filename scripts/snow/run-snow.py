@@ -78,6 +78,7 @@ def main():
     ap.add_argument("--model", default="se30", choices=["se30", "iicx", "iix"])
     ap.add_argument("--rom", default=str(EM / "se30rom.rom"))
     ap.add_argument("--vrom", default=None, help="video ROM (default: SE/30's own for se30)")
+    ap.add_argument("--toby", action="store_true", help="use a Toby 342-0008 video card ROM for IIcx/IIx")
     ap.add_argument("--scsi", action="append", default=[],
                     help="extra SCSI disk ID:PATH (e.g. 1:rootfs.img -> /dev/sdb)")
     ap.add_argument("--ram-mb", type=int, default=8)
@@ -93,6 +94,8 @@ def main():
     ap.add_argument("--outdir", required=True)
     ap.add_argument("--dump-at-end", action="store_true", help="snowdrive dump (regs+history) at the end")
     a = ap.parse_args()
+    if a.toby and (not a.vrom or a.model == "se30"):
+        ap.error("--toby needs --model iicx or iix and --vrom FILE")
 
     out = Path(a.outdir)
     out.mkdir(parents=True, exist_ok=True)
@@ -110,6 +113,8 @@ def main():
             "--fifo", str(fifo), "--ack", str(ack)]
     if vrom:
         argv[1:1] = ["--vrom", vrom]
+    if a.toby:
+        argv.append("--toby")
     print(" ".join(argv))
     log = open(out / "snowdrive.log", "wb")
     env = dict(os.environ, RUST_LOG=os.environ.get("RUST_LOG", "warn"))
@@ -129,6 +134,13 @@ def main():
     every = a.every_ms or a.total_ms
     next_shot = every
     try:
+        # Snow opens the FIFO on a worker before creating the ack log on
+        # its main thread. Wait for the model and ROMs to finish loading.
+        started = time.monotonic()
+        while not ack.exists() or "started: " not in ack.read_text(errors="replace"):
+            if proc.poll() is not None or time.monotonic() - started > 60:
+                raise RuntimeError(f"Snow startup failed, see {out / 'snowdrive.log'}")
+            time.sleep(.1)
         while t < a.total_ms:
             next_shot = min(next_shot, a.total_ms)
             # Run every event due up to (and including) this shot, in order.

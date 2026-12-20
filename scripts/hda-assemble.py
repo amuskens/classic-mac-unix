@@ -80,14 +80,20 @@ for i in range(1, map_blocks + 1):
 
 with open(a.out, "wb") as o:
     o.write(head)
+    zeros = bytes(65536)
     for typ, name, img, start, cnt in layout:
         o.seek(start * BS)
         with open(img, "rb") as f:
             while True:
-                b = f.read(1 << 20)
+                b = f.read(len(zeros))
                 if not b:
                     break
-                o.write(b)
+                # The output was truncated above. Leave empty disk space
+                # sparse on the build host while preserving every LBA.
+                if b == zeros:
+                    o.seek(len(b), 1)
+                else:
+                    o.write(b)
     o.truncate(total * BS)
 for i, e in enumerate(new, 1):
     st, cnt = struct.unpack(">II", e[8:16])

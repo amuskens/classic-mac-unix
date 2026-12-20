@@ -90,6 +90,8 @@ long do_trap0(void), do_trap5(void);
 void emulop_entry(void), do_emulop(void), after_emulop(void), do_illegal(void);
 void pop_sr_on(uint32_t sp), emulop_on(uint32_t sp), ori_sr_try(void), call_page(uint32_t pc);
 void pop_sr_back(void), emulop_on_back(void), ori_sr_back(void), call_page_back(void);
+uint32_t rte_on(uint32_t sp);
+void rte_back(void);
 volatile uint32_t page_saved_sp;
 volatile uint32_t emulop_count, emulop_pc;
 
@@ -293,6 +295,16 @@ __asm__(
 "	movew	%sp@+,%sr\n"
 "	.globl pop_sr_back\n"
 "pop_sr_back:\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+"	.globl rte_on\n"
+"rte_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	rte\n"
+"	.globl rte_back\n"
+"rte_back:\n"
+"	movel	%sp,%d0\n"
 "	movel	%a1,%sp\n"
 "	rts\n"
 "	.globl emulop_on\n"
@@ -548,6 +560,16 @@ static void bench(const char *label, long n, unsigned long fast)
 	printf("SR save/mask/restore (3 insns): %ld   %.1f us each\n", n, t_cs / n * 1e6);
 	if (t_e >= 0)
 		printf("EMUL_OP ($7123):   %ld   %.1f us each\n", n, t_e / n * 1e6);
+
+	if (fast && macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+				(base_flags & ~M68K_MACOS_F_STATS) | M68K_MACOS_F_CACHE) == 0) {
+		/* Read and write the virtual CACR, as in a 68030 cache flush. */
+		t0 = now();
+		for (long i = 0; i < n; i++)
+			__asm__ volatile(".short 0x4e7a,0x0002,0x4e7b,0x0002" ::: "d0", "memory");
+		double t_cache = now() - t0 - t_loop;
+		printf("CACR read + write: %ld   %.1f us each\n", n, t_cache / n * 1e6);
+	}
 }
 
 static uint16_t get_sr(void)
@@ -750,6 +772,27 @@ static void fault_tests(void)
 	}
 	munmap(pg, 8192);
 
+	/* RTE must read the entire frame before committing A7 or SR. */
+	pg = map2(-1, PROT_NONE);
+	static const int sizes[] = {0, 2, 6};
+	static const char *names[] = {
+		"[mf18] RTE unreadable SR: SIGILL, A7 and SR kept",
+		"[mf19] RTE unreadable PC: SIGILL, A7 and SR kept",
+		"[mf20] RTE unreadable format: SIGILL, A7 and SR kept",
+	};
+	for (int i = 0; i < 3; i++) {
+		uint8_t *frame = pg + 4096 - sizes[i];
+		if (i) *(uint16_t *)frame = 0x2300;
+		if (i == 2) *(uint32_t *)(frame + 2) = (uint32_t)rte_back;
+		fs = fault_sigills;
+		fault_resume = (uint32_t)rte_back;
+		uint32_t sp = rte_on((uint32_t)frame);
+		check(fault_sigills == fs + 1 && fault_sp == (uint32_t)frame &&
+		      sp == fault_sp && macos_vcpu.sr == 0x2000, names[i]);
+		expected_slow++;
+	}
+	munmap(pg, 8192);
+
 	/* [.Lmf2] MOVE SR,-(SP) as the last word of a page, the next page
 	 * unmapped: the fast path's 4-byte opcode read faults, the C path
 	 * reads one word and pushes; then the next fetch is a SIGSEGV */
@@ -870,6 +913,15 @@ static void tests(void)
 			 : "=d"(r) :: "cc", "memory");
 	check(aline_count == 2 && r == 0x13, "handler returning with RTE (emulated)");
 	check(v->sr == 0x2000, "vSR unchanged by A-line + RTE");
+	{
+		uint16_t frame[6] = {0x231f, 0, 0, 0x2028, 0, 0};
+		uint32_t pc = (uint32_t)rte_back;
+		memcpy(frame + 1, &pc, sizeof pc);
+		uint32_t sp = rte_on((uint32_t)frame);
+		check(sp == (uint32_t)(frame + 6) && v->sr == 0x2300,
+		      "RTE format 2 restores SR and advances A7 by 12");
+		v->sr = 0x2000;
+	}
 
 	printf("virtual interrupts\n");
 	vectors[26] = (uint32_t)irq2_handler;
@@ -905,6 +957,16 @@ static void tests(void)
 	__asm__ volatile("andi.w #0xfdff,%%sr" ::: "cc", "memory");
 	check(irq_count == 3 && v->pending == 0 && (v->sr & SR_IPL) == 0,
 	      "IPL 2 -> 0: taken");
+	{
+		uint16_t frame[4] = {0x2000, 0, 0, 0x0028};
+		uint32_t pc = (uint32_t)rte_back;
+		memcpy(frame + 1, &pc, sizeof pc);
+		v->sr = 0x2700;
+		v->pending = 1 << 2;
+		uint32_t sp = rte_on((uint32_t)frame);
+		check(irq_count == 4 && !v->pending && sp == (uint32_t)(frame + 4) &&
+		      v->sr == 0x2000, "RTE lowering IPL delivers the unmasked IRQ");
+	}
 	__asm__ volatile("move.w #0x2000,%%sr" ::: "cc", "memory");
 
 	printf("virtual user mode\n");
@@ -974,6 +1036,11 @@ static void tests(void)
 			p0 = v->n_priv;
 			__asm__ volatile("moveq #0,%%d0\n\t.short 0x4e7b,0x0002" ::: "d0", "cc", "memory");
 			check(unexpected_sigill == u0 && v->n_priv == p0 + 1, "MOVEC D0,CACR emulated (cache flush)");
+			__asm__ volatile("move.w #0x15,%%ccr\n\t.short 0x4e7a,0x0002,0x4e7b,0x0002\n\t"
+					 "move.w %%ccr,%0\n\tmove.l %%d0,%1"
+					 : "=d"(r), "=d"(a) :: "d0", "cc", "memory");
+			check(a == 0x3111 && r == 0x15 && v->n_priv == p0 + 3,
+			      "CACR read/write preserves CCR and returns virtual CACR in D0");
 			{
 				uint32_t d1v;
 				p0 = v->n_priv;

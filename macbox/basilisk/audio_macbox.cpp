@@ -113,9 +113,11 @@ void SoundSignIn(M68kRegisters *saved)
 	fprintf(stderr, "macbox: Sound Input Manager registered .LinuxAudio\n");
 }
 
+bool SoundActive(void) { return read_pb || AudioStatus.num_sources > 0; }
+
 bool SoundSave(SnapBuf &b)
 {
-	if (read_pb || AudioStatus.num_sources > 0) {
+	if (SoundActive()) {
 		snapshot_refusal = "sound stream active";
 		return false;
 	}

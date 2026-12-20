@@ -45,6 +45,12 @@ typedef struct Win {
 	uint32_t next_poll, last_input;
 	uint32_t polls, poll_us, poll_rows;	/* totals, for About and the log */
 	int poll_changed;			/* the last poll copied something */
+	/* Optional collect-and-clear operation on the writer's shared mapping.
+	 * Nonnegative = page count, -1 = disable, -2 = retry next poll. */
+	int (*dirty_pages)(struct Win *, uint32_t *bits);
+	uint32_t page_polls, clean_polls, direct_rows, next_audit;
+	uint16_t poll_cost, poll_delay;
+	uint8_t audit_phase, misses, quiet;
 	uint32_t ev_keys, ev_buttons, ev_moves;	/* events sent to the client (stats) */
 } Win;
 
@@ -70,6 +76,8 @@ void dock_emblem(uint8_t *pixels);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
 extern int wm_effects;
+extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
+int wm_fullscreen(const Win *w);
 void wm_init(Surface *screen);
 void wm_private_panel(void (*draw)(Surface *), Rect bounds);
 void wm_startup(Surface *screen, uint32_t now, int painted);

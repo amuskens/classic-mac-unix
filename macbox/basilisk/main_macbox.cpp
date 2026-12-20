@@ -20,6 +20,10 @@
 #include "sysdeps.h"
 
 #include <signal.h>
+#include <linux/futex.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include "background.h"
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -140,6 +144,16 @@ extern void SoundDefault(uint32);
 // desktop window (video_desk.cpp): the close box's Shut Down request
 extern void DeskIdlePoint(M68kRegisters *r);
 extern bool desk_window_mode;
+extern bool DeskCanNap(void);
+extern bool SoundActive(void);
+extern bool OpenDocPending(void);
+extern bool RtbBusy(void);
+extern bool NubusPassthroughActive(void);
+static bool nap_enabled;
+// m68k normally aligns longs to two bytes. Linux futex words require four.
+alignas(4) static uint32 nap_waiting, nap_generation;
+static uint32 nap_count;
+static void background_idle(M68kRegisters *r);
 // opening documents across Macs (opendoc_macbox.cpp): the _Launch patch's
 // EMUL_OP (0x71F0), and the idle point (install it; odoc in app Macs)
 extern bool OpenDocEmulOp(uint16 opcode, M68kRegisters *r);
@@ -175,6 +189,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		snapshot_emulop_done((uint16)opcode, r);
 		if (desk_window_mode) DeskIdlePoint(r);
 		OpenDocIdlePoint(r);	// close requests have priority over documents
+		if (nap_enabled) background_idle(r);
 	}
 }
 extern "C" void macbox_trigger_irq(void) { TriggerInterrupt(); }
@@ -373,6 +388,43 @@ void macbox_tick_watchdog(void)
 
 uint32 macbox_tick_count(void) { return tick_heartbeat; }
 
+// Wake a suspended Mac on input, activation or close. Changing the word
+// before FUTEX_WAKE covers input arriving just before FUTEX_WAIT.
+void MacboxWakeOnInput(void)
+{
+	__atomic_add_fetch(&nap_generation, 1, __ATOMIC_RELAXED);
+	if (!__atomic_load_n(&nap_waiting, __ATOMIC_ACQUIRE)) return;
+	__atomic_store_n(&nap_waiting, 0, __ATOMIC_RELEASE);
+	syscall(__NR_futex, &nap_waiting, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+
+// A bounded pause, only at task-level SynchIdleTime after an app restore.
+// The trampoline has already masked virtual interrupts until we return.
+// Its epilogue delivers any pending VBL. Do not stop input, the watchdog,
+// the host clock or the control FIFO, and never park a busy Mac mid-task.
+static void background_idle(M68kRegisters *r)
+{
+	static BackgroundIdle idle = {};
+	uint32 gen = __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE);
+	bool eligible = DeskCanNap() && (uint32)r >= 2 && (uint32)r < RAMSize &&
+		!(ReadMacInt16((uint32)r - 2) & 0x0700) && appmac_in_front() &&
+		!SoundActive() && !OpenDocPending() && !(ReadMacInt8(0xbff) & 0x80);
+	if (!idle.ready(eligible, ReadMacInt32(0x14c), gen, tick_heartbeat) || RtbBusy()) return;
+	__atomic_store_n(&nap_waiting, 1, __ATOMIC_RELEASE);
+	if (gen == __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE) && DeskCanNap() &&
+	    !(__atomic_load_n(&InterruptFlags, __ATOMIC_RELAXED) & ~(INTFLAG_60HZ | INTFLAG_1HZ))) {
+		// __NR_futex takes the 32-bit kernel ABI timespec on m68k.
+		const int32 timeout[2] = {0, 120000000};
+		int n = syscall(__NR_futex, &nap_waiting, FUTEX_WAIT_PRIVATE, 1, timeout, NULL, 0);
+		if (!n || errno == ETIMEDOUT) nap_count++;
+		else if (errno != EAGAIN && errno != EINTR) {
+			nap_enabled = false;
+			perror("macbox: disabling background pauses");
+		}
+	}
+	__atomic_store_n(&nap_waiting, 0, __ATOMIC_RELEASE);
+}
+
 static void *tick_func(void *arg)
 {
 	// Never take the virtual-interrupt or sampler signals on this thread;
@@ -460,7 +512,7 @@ static void *tick_func(void *arg)
 		}
 		tick_step = 4;
 		SetInterruptFlag(INTFLAG_60HZ);
-		TriggerInterrupt();
+		if (!__atomic_load_n(&nap_waiting, __ATOMIC_RELAXED)) TriggerInterrupt();
 		tick_step = 5;
 	}
 	return NULL;
@@ -1141,6 +1193,10 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	write(2, "\n", 1);
+	if (nap_enabled) {
+		n = snprintf(buf, sizeof buf, "  background idle pauses %u\n", nap_count);
+		write(2, buf, n);
+	}
 	if (personality_flags) {
 		// Kernel fast path counters (zero without M68K_MACOS_F_STATS).
 		// The SIGILL counters above then only count what the kernel declined.
@@ -1364,9 +1420,34 @@ int main(int argc, char **argv)
 		fprintf(stderr, "macbox: ROM must be a 512K or 1M 32-bit clean ROM\n");
 		return 1;
 	}
-	lseek(rom_fd, 0, SEEK_SET);
-	if (read(rom_fd, ROMBaseHost, ROMSize) != (ssize_t)ROMSize) { perror("macbox: ROM read"); return 1; }
+	// The installed ROM is a read-only root file. Share its untouched pages
+	// with other Macs and the filesystem cache. PatchROM and PvsrInstall
+	// still write private pages. A restore replaces this entire mapping
+	// with the snapshot's patched ROM, exactly as with the private copy.
+	// Keep writable, linked, nonstandard and unlocked ROMs on the old path.
+	const char *share = getenv("MACBOX_SHARE_ROM");
+	struct stat rom_stat;
+	bool mapped = false;
+	if ((!share || strcmp(share, "0")) && rom_path && !strcmp(rom_path, "/etc/macbox/ROM") &&
+	    flock(rom_fd, LOCK_SH | LOCK_NB) == 0 && !fstat(rom_fd, &rom_stat) &&
+	    S_ISREG(rom_stat.st_mode) && !rom_stat.st_uid && !(rom_stat.st_mode & 0222) &&
+	    rom_stat.st_nlink == 1 && rom_stat.st_size == ROMSize) {
+		const int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+		mapped = mmap(ROMBaseHost, ROMSize, prot, MAP_PRIVATE | MAP_FIXED, rom_fd, 0) == ROMBaseHost;
+		// MAP_FIXED may already have removed the underlying anonymous
+		// range when a filesystem rejects an executable mapping.
+		if (!mapped && mmap(ROMBaseHost, ROMSize, prot, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS,
+		                    -1, 0) != ROMBaseHost) {
+			perror("macbox: remap ROM");
+			return 1;
+		}
+	}
+	if (!mapped && pread(rom_fd, ROMBaseHost, ROMSize, 0) != (ssize_t)ROMSize) {
+		perror("macbox: ROM read");
+		return 1;
+	}
 	close(rom_fd);
+	if (mapped) printf("macbox: private ROM patches over shared file pages\n");
 
 	CPUIs68060 = false;
 	CPUType = detect_cpu();
@@ -1512,6 +1593,16 @@ int main(int argc, char **argv)
 		}
 		memcpy(last_xpram, XPRAM, XPRAM_SIZE);
 	}
+
+	// Only explicit standalone app clones. In particular, keep the Finder,
+	// networked Macs, serial ports and passed-through hardware at full rate.
+	const char *nap = getenv("MACBOX_APP_NAP");
+	const char *sa_name = PrefsFindString("seriala"), *sb_name = PrefsFindString("serialb");
+	nap_enabled = nap && !strcmp(nap, "1") && snapshot_restoring() && desk_window_mode &&
+		appmac_name() && PrefsFindBool("idlewait") && PrefsFindBool("nolinuxterminal") &&
+		!PrefsFindString("ether") && !PrefsFindBool("udptunnel") && !NubusPassthroughActive() &&
+		(!sa_name || !strcmp(sa_name, "none")) && (!sb_name || !strcmp(sb_name, "none"));
+	if (nap_enabled) printf("macbox: background idle suspension enabled (120 ms limit)\n");
 
 	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,
 	// 8 MB of address space, too much on a 10 MB machine). Its sleep can be
