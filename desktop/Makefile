@@ -17,6 +17,11 @@ CLIENTS  = deskterm deskfinder deskclock desktext deskbench
 
 all: $(OUT)/desk
 
+# Separate objects AND binaries so switching modes never reuses a stale desk.
+.PHONY: portable
+portable:
+	$(MAKE) all OBJ="$(OBJ)/portable" OUT="$(OBJ)/portable/bin" CFLAGS="$(CFLAGS) -DDESK_FORCE_C"
+
 $(OUT)/desk: $(OBJS)
 	@mkdir -p $(OUT)
 	$(CC) $(LDFLAGS) -o $(OBJ)/desk.debug $(OBJS)
@@ -37,7 +42,23 @@ src/font_data.h: tools/mkfont.py
 	python3 tools/mkfont.py > $@
 
 HOSTCC  ?= cc
-test: $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls
+$(OBJ)/test_sync_row: src/test_sync_row.c src/sync_row.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ $<
+
+# Optional Linux user-mode checks. Keep cross tools out of normal host tests.
+.PHONY: test-sync-cross
+test-sync-cross:
+	@mkdir -p $(OBJ)
+	m68k-linux-gnu-gcc -m68030 -Os -static src/test_sync_row.c -o $(OBJ)/sync-68k
+	m68k-linux-gnu-gcc -m68030 -Os -static -DDESK_FORCE_C src/test_sync_row.c -o $(OBJ)/sync-68k-c
+	powerpc-linux-gnu-gcc -Os -static src/test_sync_row.c -o $(OBJ)/sync-ppc
+	qemu-m68k $(OBJ)/sync-68k
+	qemu-m68k $(OBJ)/sync-68k-c
+	qemu-ppc $(OBJ)/sync-ppc
+
+test: $(OBJ)/test_sync_row $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls
+	$(OBJ)/test_sync_row
 	$(OBJ)/test_controls
 	$(OBJ)/test_audio
 	$(OBJ)/test_display
