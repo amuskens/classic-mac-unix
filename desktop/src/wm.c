@@ -118,6 +118,10 @@ static int tcp_name(const char *s)
 
 void wm_open_panel(const char *name)
 {
+	if (!strcasecmp(name, "Startup Disk")) {
+		plat_command(CMD_STARTUP_DISK);
+		return;
+	}
 	for (int k = 0; k < n_panel; k++)
 		if (!strcmp(panel_names[k], name)) {
 			if (tcp_name(name)) plat_command(CMD_TCPIP);
@@ -2142,6 +2146,7 @@ static void show_panels(Rect parent)
 	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Accessibility...", F_ACCESS, 1};
 	panels.items[panels.n++] = (MenuItem){"Snapshots...", CMD_SNAPSHOTS, 1};
 	panels.items[panels.n++] = (MenuItem){"Remote Access...", CMD_REMOTE, 1};
+	panels.items[panels.n++] = (MenuItem){"Startup Disk...", CMD_STARTUP_DISK, 1};
 	place_menu(&panels, parent.x1, parent.y0 - 1, width, wm_screen->h - 1);
 	submenu = 1;
 	paint(rect_inset(panels.box, -1));

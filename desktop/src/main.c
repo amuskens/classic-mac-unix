@@ -9,6 +9,7 @@
  */
 #include "boxsettings.h"
 #include "netshare.h"
+#include "startup_disk.h"
 #include "finder_mac.h"
 #include "finder.h"
 #include <errno.h>
@@ -34,6 +35,8 @@ int main(int argc, char **argv)
 		argv++;
 	}
 	if (!strcmp(name, "snapshots")) return snapshots_main(argc, argv);
+	if (!strcmp(name, "startup-disk")) return startup_disk_main(argc, argv);
+	if (!strcmp(name, "startup-targets") && argc == 1) return startup_helper();
 	if (!strcmp(name, "netmount") && argc == 1) return netmount_main();
 	if (!strcmp(name, "stage-app") || !strcmp(name, "stage-folder")) {
 		if (argc != 3) return 1;

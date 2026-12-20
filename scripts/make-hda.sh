@@ -23,7 +23,7 @@
 # Boot chain: ROM -> driver -> Mac OS 7.5.3 (sda3) -> Finder launches the
 # Startup Items app "Boot Linux" (tools/bootlinux) -> it launches Penguin from
 # the "Linux Boot" volume -> Penguin reads its prefs from the System Folder,
-# loads Linux Boot:vmlinux and boots by Apple partition label -> rcS -> the tty1
+# loads its own vmlinux and boots by Apple partition label -> rcS -> the tty1
 # login runs macbox-start -> macbox, as the user, on /dev/sda6 (docs/disk-boot.md).
 #
 # Env:
@@ -266,7 +266,15 @@ docker run --rm -v "$work:/w" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DE
 
 # ------------------------------------------------------- "Linux Boot" HFS (sda4)
 dd if=/dev/zero of="$work/boot.hfs" bs=1048576 count="$boot_mb" 2>/dev/null
-H hformat -l "Linux Boot" "$work/boot.hfs" >/dev/null
+# Alias Manager may resolve an identically named "Linux Boot" on a
+# lower SCSI ID, even when the ROM chose the right System Folder.
+# The stock launcher recognizes the unique name. Keep the legacy name
+# for custom launchers that have their own volume lookup.
+boot_name="Linux Boot"
+if [ -z "${BOOTLINUX:-}" ] && [ "$root_name" != "Linux root" ]; then
+    boot_name="Linux Boot ${root_name#Copland-}"
+fi
+H hformat -l "$boot_name" "$work/boot.hfs" >/dev/null
 H hmount "$work/boot.hfs" >/dev/null
 H hcopy -b "$penguin" ":Penguin"
 H hcopy -r "$kernel" ":vmlinux"

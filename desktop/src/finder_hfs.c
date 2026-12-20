@@ -378,6 +378,20 @@ static int bootable(unsigned size, ino_t selected)
 	       !memcmp(finder->info, "FNDR", 4) && mac_boot_resources(system) && mac_boot_resources(finder);
 }
 
+/* Startup Disk runs this check after dropping privileges in a separate
+ * child. Only the read-only HFS partition descriptor is passed in. */
+int mac_boot_partition(int fd, unsigned length)
+{
+	if (disk >= 0 || fd < 0 || length > INT32_MAX) return 0;
+	disk = fd;
+	int valid = bootable(length, 0);
+	disk = -1;
+	free(extra);
+	extra = NULL;
+	extras = 0;
+	return valid;
+}
+
 /* The disk driver expects a bare volume or the first 512-byte APM HFS
  * entry. Export one bare slice, including boot blocks and both forks.
  * Files can have several partitions, but only one may be bootable.

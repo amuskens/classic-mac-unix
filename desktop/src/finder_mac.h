@@ -26,6 +26,7 @@ typedef struct {
 int mac_launcher_resources(const MacFork *fork, int fd);
 enum MacBoot { MAC_BOOT_SOURCE, MAC_BOOT_SIZE, MAC_BOOT_DEVICE };
 int mac_boot_source(const char *path, enum MacBoot mode, FILE *out);
+int mac_boot_partition(int fd, unsigned length);
 int mac_boot_resources(const MacFork *fork);
 int mac_install_catalog(const char *key);
 int mac_install_icons(const char *key);

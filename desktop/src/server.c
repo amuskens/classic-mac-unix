@@ -1810,6 +1810,7 @@ void plat_command(int cmd)
 	case CMD_DISPLAY: display_open(); break;
 	case CMD_AUDIO: sound_open(); break;
 	case CMD_SNAPSHOTS: spawn("desk snapshots"); break;
+	case CMD_STARTUP_DISK: spawn("desk startup-disk"); break;
 	case CMD_BOX: box_open(sess_uid, NULL, session_admin()); break;
 	case CMD_REMOTE: remote_open(); break;
 	case CMD_TCPIP: {

@@ -1110,7 +1110,7 @@ integration branch's version for the benchmark).
 
 In Linux Finder, Apple menu > Control Panels lists only native settings
 for Network, Displays, MacBox, Desktop Patterns, Sound, Users, Accessibility,
-Snapshots and [Remote Access](remote-access.md). Each has its own icon. Network groups
+Snapshots, [Remote Access](remote-access.md) and [Startup Disk](#startup-disk). Each has its own icon. Network groups
 settings by device. Each Ethernet card has a separate tab. See
 [Networking](networking.md#network-control-panel) for details.
 
@@ -1142,6 +1142,40 @@ building the desktop and initramfs.
 Classic panels remain in the mounted System Folder > Control Panels.
 Opening MacTCP from Linux Finder routes to Network. To configure
 the console Mac's private network, open MacTCP inside the Mac OS console.
+
+### Startup Disk
+
+On a physical Macintosh, log in as a local administrator and open **Apple >
+Control Panels > Startup Disk**. The disk labelled **Copland (this Mac)**
+contains the running system. **Saved** marks the SCSI target recorded in
+PRAM, which may be different. Select a disk, click **Set Startup Disk…**
+and confirm with **Save**. Cancel is the default in the confirmation.
+Choose **Special > Restart** in Finder when ready. The setting persists
+until changed. To come back from Mac OS, select the Copland disk in its
+Startup Disk control panel. [MacBox startup](boot-macbox.md) stays independent.
+
+The panel checks hard disks on one built-in Macintosh SCSI bus (IDs 0–6,
+LUN 0). It looks for a 512-byte Apple partition map with a Mac SCSI driver
+and one recognizable classic HFS startup volume. It checks the blessed
+System Folder, System and Finder forks. A valid disk still needs a System
+version and driver compatible with the Mac. Raw MacBox volumes, CDs,
+multiple bootable partitions on a target and HFS+ are outside this check.
+Refresh repeats the checks on devices Linux has already discovered.
+
+Install the matching kernel with `CONFIG_NVRAM=y` and the desktop image.
+Only the active administrator's helper opens `/dev/nvram`. It rechecks the
+target and old preference, writes the four-byte startup record at 0x78,
+and verifies the entire 256-byte PRAM. If verification fails it attempts
+to restore the old record. An invalid PRAM signature prevents writes.
+No boot blocks or System Folders are modified by this panel.
+
+For an offline 48 MB QEMU test, provide a Copland image beside its
+`build.log`, a second bootable SCSI image and a bare HFS disk. The test
+uses disposable overlays and a private PRAM file.
+
+```sh
+python3 tools/desktop/startup-disk-test.py path/to/HD30_512.hda other.hda bare.dsk
+```
 
 ### Displays
 

@@ -1507,6 +1507,16 @@ int main(int argc, char **argv)
 		CHECK(ncommands && commands[ncommands-1] == CMD_AUDIO, "native Sound remains accessible");
 	}
 	free(native_menu);
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 60, &t);
+	move_to(205, 60, &t);
+	move_to(245, 204, &t);
+	wm_button(0, 0, ++t);
+	CHECK(ncommands && commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk opens the native control panel");
+	wm_open_panel("Startup Disk");
+	CHECK(ncommands >= 2 && commands[ncommands-2] == CMD_STARTUP_DISK &&
+	      commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk name resolves without a guest");
 	wm_open_panel("MacTCP");
 	CHECK(commands[ncommands-1] == CMD_TCPIP, "direct MacTCP opens native TCP/IP");
 	wm_select(mac);
