@@ -151,6 +151,15 @@ C structs, no parsing. The pixels never travel through the socket.
   button-up for whatever it had sent down, so no key sticks in a Mac.
 * **Close box** sends `EVENT CLOSE`; the client decides (a document could
   ask to save). The server's own windows (About, notes) close directly.
+* **Native editing.** Call `desk_edit(window, mask)` after a change of focus,
+  selection or undo history. Use the `DESK_EDIT_*` bits from `deskproto.h`.
+  The helper sends a `DESK_EDIT` packet only when the mask changes. Each
+  window starts with no editing actions. Handle the advertised commands
+  as `DESK_EV_MENU` events and check that the selection is still valid.
+  The server owns the labels, keyboard equivalents and target window.
+  Clients can update only their own windows. The server checks for a
+  nonempty TEXT flavour before dispatching Paste. A client must validate
+  pasted input before replacing a selection.
 * **Slow clients.** Events are sent non-blocking; if a client's socket buffer
   is full the event is dropped and counted (`deskstat -u` shows it), so a hung
   client never blocks the desktop.
@@ -285,8 +294,8 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   through this list and Command-Shift-Tab goes back. The desktop consumes
   the Tab and hands the clipboard to the Mac brought forward. A host OS
   may reserve these keys. The menu works in that case too.
-* **Native menus.** Ordinary native windows have File > Quit (Command-Q).
-  Terminal adds Edit > Copy and Paste. Finder keeps its own menus.
+* **Native menus.** Native windows follow the [File and Edit baseline](#native-file-and-edit-menus).
+  Finder keeps its own menus and a MacBox handles its own Command keys.
   The Apple menu includes native commands and a Control Panels submenu.
   System Profiler lists ADB input devices and their Linux physical paths
   separately from other input devices.
@@ -791,11 +800,40 @@ including newlines with spaces. Press Return to submit it. Command-A
 selects the visible grid. Command-period sends an interrupt. Closing the
 window hangs up the PTY. Exiting the shell closes the window.
 
+### Native File and Edit menus
+
+| Menu | Command | Shortcut | Availability |
+|---|---|---|---|
+| File | Close Window | Command-W | The front window can close |
+| File | Quit | Command-Q | The front native utility can close |
+| Edit | Undo | Command-Z | A previous edit is available |
+| Edit | Cut | Command-X | Selected text can be removed and copied |
+| Edit | Copy | Command-C | Text is selected |
+| Edit | Paste | Command-V | The target accepts text and the clipboard contains text |
+| Edit | Clear | | Removes selected text without replacing the clipboard |
+| Edit | Select All | Command-A | The target supports selection |
+| Edit | Show Clipboard | | Opens the session clipboard viewer |
+
+Unavailable items stay in place and appear dimmed. A single-window utility
+receives the normal close request for both File commands. Quitting a
+control panel closes that panel. It leaves the desktop running.
+
+Read Me and other text viewers support dragging to select, Select All and
+Copy. Copy preserves source line breaks across soft wraps. Terminal selects
+the visible screen and accepts Paste as input. Control-C still interrupts
+the foreground process. The MacBox memory field supports all six editing
+actions, including one level of Undo. Select All marks the whole value.
+Invalid pastes leave the value intact. Password fields do not advertise
+clipboard commands.
+
+Run `python3 tools/desktop/native-menus.py out/phase2-menus/quadra`
+against a 640 × 480 HDA with its matching build log and kernel to exercise
+these menus in a disposable QEMU overlay.
+
 ## 10. What the prototype does
 
 * menu bar with an original emblem menu (About This Computer, Terminal, Clock,
-  Read Me, Mac OS), File (Close Window), Edit (Show Clipboard; Cut, Copy,
-  Paste disabled except for Terminal copy and paste),
+  Read Me, Mac OS), File and Edit for native windows,
   Special (Clean Up Windows, Restart, Shut Down); pull-down menus with
   highlight tracking and a blink on choice;
 * desktop pattern, overlapping windows with striped title bars, a close box,

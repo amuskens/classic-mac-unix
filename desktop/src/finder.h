@@ -51,7 +51,10 @@ enum {
 	F_PASTE_INTO,
 	F_PIN,
 	F_LABEL0,
-	F_LABEL7 = F_LABEL0 + 7
+	F_LABEL7 = F_LABEL0 + 7,
+	/* Additional native Edit commands. Keep existing wire codes stable. */
+	F_UNDO,
+	F_CLEAR
 };
 /* The client describes the selection, the server owns all menu labels and commands. */
 enum {

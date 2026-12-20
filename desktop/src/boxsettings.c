@@ -4,6 +4,7 @@
 #include "boxsettings.h"
 #include "controls.h"
 #include "deskc.h"
+#include "finder.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -252,6 +253,8 @@ static Options edit;
 static Partition partition;
 static int personal, editable, can_share, typing, base, minimum;
 static char file[48], label[DESK_TITLE_LEN], digits[4];
+static char previous[sizeof digits];
+static int selected, undo, previous_typing;
 static const char *error;
 enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, RESET, CANCEL, SAVE };
 static UiState ui;
@@ -264,6 +267,78 @@ static void panel_defaults(void)
 	if (!defaults.depth) defaults.depth = personal ? current_depth() : auto_depth;
 }
 static const Rect memory_field = {240, 63, 289, 85};
+static int memory_active(void)
+{
+	return editable && !edit.shared && ui.focus == MEMORY && !ui.popup && !ui.pressed;
+}
+
+/* The three-digit field has an end caret or a whole-value selection.
+ * Stage an edit before changing the value, including any pasted suffix. */
+static int memory_edit(const struct desk_event *e)
+{
+	if (!memory_active()) return 0;
+	char next[sizeof digits];
+	size_t len = selected ? 0 : strlen(digits);
+	memcpy(next, digits, len);
+	next[len] = 0;
+	if (e->kind == DESK_EV_MENU) {
+		switch (e->code) {
+		case F_ALL:
+			selected = !!digits[0];
+			return 1;
+		case F_UNDO:
+			if (!undo) return 0;
+			strcpy(digits, previous);
+			typing = previous_typing;
+			edit.ram = atoi(digits);
+			undo = selected = 0;
+			error = NULL;
+			return 1;
+		case F_CUT:
+		case F_COPY:
+		case F_CLEAR:
+			if (!selected) return 0;
+			if (e->code != F_CLEAR && plat_copy_text(digits, strlen(digits))) {
+				error = "Could not copy the memory value.";
+				return 1;
+			}
+			if (e->code == F_COPY) return 0;
+			break;
+		case F_PASTE: {
+			size_t n;
+			const uint8_t *text = plat_paste_text(&n);
+			if (!text || !n) return 0;
+			if (n < sizeof next - len) {
+				memcpy(next + len, text, n);
+				next[len + n] = 0;
+				if (strspn(next, "0123456789") == len + n &&
+				    valid_ram(atoi(next)) && atoi(next) >= minimum) break;
+			}
+			error = minimum == 2 ? "Paste a number from 2 to 128."
+					     : "Paste a number from 4 to 128.";
+			return 1;
+		}
+		default: return 0;
+		}
+	} else if (e->kind == DESK_EV_KEY && e->value &&
+		   !(e->mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META))) {
+		if (e->ch == 8 && digits[0]) {
+			if (len) next[len-1] = 0;
+		} else if (e->ch >= '0' && e->ch <= '9' && len < sizeof next - 1) {
+			next[len] = e->ch;
+			next[len+1] = 0;
+		} else return 0;
+	} else return 0;
+	strcpy(previous, digits);
+	previous_typing = typing;
+	undo = typing = 1;
+	selected = 0;
+	strcpy(digits, next);
+	edit.ram = atoi(digits);
+	error = NULL;
+	return 1;
+}
+
 static int controls(UiControl *c)
 {
 	static const char *const labels[][4] = {
@@ -310,15 +385,20 @@ static void draw(void)
 	UiControl c[9];
 	int n = controls(c);
 	Rect r = memory_field;
-	int active = ui.focus == MEMORY;
+	int active = memory_active();
+	if (!active) selected = 0;
 	gfx_frame(&s, r, active ? C_BLUE : ink);
 	if (active) gfx_frame(&s, rect_inset(r, 1), C_BLUE);
-	if (!typing)
-		snprintf(digits, sizeof digits, "%d", edit.ram);
-	if (edit.ram || typing)
-		gfx_text(&s, 248, 78, digits, ink, 1);
-	if (active)
-		gfx_vline(&s, 248 + (edit.ram || typing ? gfx_text_width(digits,1) : 0), 67, 81, C_BLACK);
+	if (!typing) {
+		if (edit.ram) snprintf(digits, sizeof digits, "%d", edit.ram);
+		else digits[0] = 0;
+	}
+	panel->edit_mask = active ? DESK_EDIT_PASTE | (undo ? DESK_EDIT_UNDO : 0) |
+		(digits[0] ? DESK_EDIT_ALL : 0) |
+		(selected ? DESK_EDIT_CUT | DESK_EDIT_COPY | DESK_EDIT_CLEAR : 0) : 0;
+	int end = gfx_text(&s, 248, 78, digits, ink, 1);
+	if (selected) gfx_invert(&s, (Rect){248, 66, end, 82});
+	else if (active) gfx_vline(&s, end, 67, 81, C_BLACK);
 	gfx_text(&s, 296, 78, "MB", ink, 0);
 	gfx_text(&s, 16, 110, "Color depth", ink, 1);
 	gfx_hline(&s, 16, W - 16, 128, C_GRAY3);
@@ -374,7 +454,7 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	personal = req != NULL;
 	ui = (UiState){0};
 	editable = personal || admin;
-	typing = 0;
+	typing = undo = selected = 0;
 	error = NULL;
 	auto_depth = wm_rgb && host_mb() > 24 ? 32 : 8;
 	panel_defaults();
@@ -429,20 +509,9 @@ void box_event(Win *w, struct desk_event *e)
 		dismiss();
 		return;
 	}
-	if (!hit) {
-		if (!editable || edit.shared || ui.focus != MEMORY || e->kind != DESK_EV_KEY || !e->value ||
-		    (e->mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META))) return;
-		int len = edit.ram || typing ? strlen(digits) : 0;
-		if (e->ch == 8 && len)
-			digits[len-1] = 0;
-		else if (e->ch >= '0' && e->ch <= '9' && len < 3) {
-			digits[len] = e->ch;
-			digits[len+1] = 0;
-		} else return;
-		typing = 1;
-		edit.ram = atoi(digits);
-		error = NULL;
-	}
+	if (!hit && !memory_edit(e)) return;
+	if (e->kind == DESK_EV_MOUSE_DOWN) selected = 0;
+	if (hit == SHARED || hit == AUTOMATIC || hit == RESET) undo = 0;
 	if (hit > 0) error = NULL;
 	switch (hit) {
 	case PRIVATE: edit.shared = 0; break;

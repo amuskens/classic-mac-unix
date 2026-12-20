@@ -2,7 +2,7 @@
  * clients.c - demo clients of the desktop protocol:
  *   deskclock            an analog clock with the date (integer trig, no FPU)
  *   desktext [-t TITLE] [-w W] [-h H] FILE
- *                        a window showing a text file (arrow keys scroll)
+ *                        read-only text viewer with selection and copying
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -13,7 +13,8 @@
 #include <unistd.h>
 #include <linux/input.h>
 #include "deskc.h"
-#include "wm.h"		/* wm_draw_text_block */
+#include "finder.h"
+#include "wm.h"
 
 int desk_clock_main(int argc, char **argv)
 {
@@ -83,6 +84,99 @@ int desk_clock_main(int argc, char **argv)
 	}
 }
 
+/* Keep selection in source bytes. Soft wraps never add line breaks to the
+ * clipboard, and only the visible rows need painting after a scroll. */
+static char text[16384];
+static uint16_t line[sizeof text]; /* start of each row and one end offset */
+static int rows;
+enum { TEXT_X = 10, TEXT_Y = 8 };
+
+static int text_char(int i)
+{
+	unsigned char c = text[i];
+	int n = c < 0xc2 || c > 0xf4 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+	for (int k = 1; k < n; k++)
+		if ((text[i+k] & 0xc0) != 0x80) return 1;
+	return n;
+}
+
+static void text_wrap(int width)
+{
+	int i = 0;
+	rows = 0;
+	while (text[i]) {
+		int start = i, space = -1, x = 0;
+		line[rows++] = start;
+		while (text[i] && text[i] != '\n') {
+			if (text[i] == ' ' && i > start && text[i-1] != ' ') space = i;
+			int n = text_char(i);
+			x += gfx_text_width_n(text+i, n, 0);
+			if (x > width && i > start) {
+				if (space >= 0) i = space;
+				break;
+			}
+			i += n;
+		}
+		while (text[i] == ' ') i++;
+		if (text[i] == '\n') i++;
+	}
+	line[rows] = i;
+}
+
+static int text_end(int r)
+{
+	int i = line[r+1];
+	if (text[i-1] == '\n') i--;
+	while (i > line[r] && text[i-1] == ' ') i--;
+	return i;
+}
+
+static int text_hit(int x, int y)
+{
+	if (y < TEXT_Y) return 0;
+	int r = (y - TEXT_Y) / FONT_HEIGHT;
+	if (r >= rows) return line[rows];
+	x -= TEXT_X;
+	int i = line[r], end = text_end(r);
+	while (i < end) {
+		int n = text_char(i), width = gfx_text_width_n(text+i, n, 0);
+		if (2*x < width) break;
+		x -= width;
+		i += n;
+	}
+	return i;
+}
+
+/* Painting a drag only inverts the span traversed since the last event.
+ * The short extension at the right marks a selected line break. */
+static Rect text_paint(Surface *s, int top, int a, int b, int redraw)
+{
+	Rect changed = {0};
+	int lo = a < b ? a : b, hi = a < b ? b : a;
+	for (int r = (top - TEXT_Y) / FONT_HEIGHT; r < rows; r++) {
+		int y = TEXT_Y + r * FONT_HEIGHT - top;
+		if (y >= s->h) break;
+		int start = line[r], end = text_end(r);
+		if (redraw) {
+			char saved = text[end];
+			text[end] = 0;
+			gfx_text(s, TEXT_X, y + FONT_ASCENT, text + start, C_BLACK, 0);
+			text[end] = saved;
+		}
+		if (lo >= hi || hi <= start || lo >= line[r+1]) continue;
+		int left = lo > start ? (lo < end ? lo : end) : start;
+		int right = hi < end ? hi : end;
+		int x = TEXT_X + gfx_text_width_n(text+start, left-start, 0);
+		int w = gfx_text_width_n(text+left, right-left, 0) + (hi > end && lo <= end ? 4 : 0);
+		Rect span = rect_isect(rect_make(x, y, w, FONT_HEIGHT), s->clip);
+		if (!rect_empty(span)) {
+			gfx_invert(s, span);
+			changed = rect_union(changed, span);
+		}
+	}
+	return changed;
+}
+
 static void text_scrollbar(Surface *s, int thumb, int enabled)
 {
 	int b = DESK_GROW_SIZE, x = s->w - b, h = s->h;
@@ -123,14 +217,13 @@ int desk_text_main(int argc, char **argv)
 	}
 	const char *path = argv[optind];
 	signal(SIGUSR1, SIG_IGN);
-	static char text[16384];
 	FILE *f = fopen(path, "r");
 	size_t n = f ? fread(text, 1, sizeof text - 1, f) : 0;
-	if (f)
+	if (f) {
 		fclose(f);
-	else
+		text[n] = 0;
+	} else
 		snprintf(text, sizeof text, "Cannot open %s.", path);
-	text[n ? n : strlen(text)] = 0;
 	if (!title) {
 		const char *b = strrchr(path, '/');
 		title = b ? b + 1 : path;
@@ -148,14 +241,15 @@ int desk_text_main(int argc, char **argv)
 	DeskWin *w = desk_window(&c, W, H, -1, -1, title, DESK_WF_ZOOM | DESK_WF_GROW);
 	if (!w) return 1;
 	Surface *s = &w->s;
-	int top = 0, drag = -1, used = 0, reflow = 1;
+	int top = 0, drag = -1, reflow = 1;
+	int anchor = 0, head = 0, selecting = 0, scroll = 0;
 	const int bar = DESK_GROW_SIZE;
 	for (;;) {
 		if (reflow) {
-			gfx_set_clip(s, rect_make(0, 0, 0, 0));
-			used = wm_draw_text_block(s, 10, 6, W - bar - 20, text, C_BLACK) + 12;
+			text_wrap(W - bar - 2*TEXT_X);
 			reflow = 0;
 		}
+		int used = TEXT_Y + rows*FONT_HEIGHT + FONT_ASCENT + 6;
 		int limit = used > H ? used - H : 0;
 		if (top > limit) top = limit;
 		if (top < 0) top = 0;
@@ -163,24 +257,66 @@ int desk_text_main(int argc, char **argv)
 		int thumb = bar + (limit ? (int)((long long)top * travel / limit) : 0);
 		gfx_set_clip(s, rect_make(0, 0, W, H));
 		gfx_fill(s, s->clip, C_WHITE);
-		wm_draw_text_block(s, 10, 6 - top, W - bar - 20, text, C_BLACK);
+		text_paint(s, top, anchor, head, 1);
 		text_scrollbar(s, thumb, limit > 0);
 		desk_damage(w, s->clip);
+		unsigned edit = rows ? DESK_EDIT_ALL : 0;
+		desk_edit(w, edit | (anchor != head ? DESK_EDIT_COPY : 0));
 		for (;;) {
 			struct desk_event ev;
-			int e = desk_next_event(&c, &ev, -1);
+			int e = desk_next_event(&c, &ev, scroll ? 90 : -1);
 			if (e < 0 || (e > 0 && ev.kind == DESK_EV_CLOSE)) return 0;
-			if (!e) continue;
+			if (!e) {
+				top += scroll * FONT_HEIGHT;
+				if (top <= 0) top = scroll = 0;
+				if (top >= limit) { top = limit; scroll = 0; }
+				head = scroll < 0 || !top ? text_hit(0, top) : text_hit(W, top+H-1);
+				break;
+			}
 			if (ev.kind == DESK_EV_RESIZE) {
 				W = ev.x;
 				H = ev.y;
 				surface_init(s, s->pix, W, H, s->stride);
 				reflow = 1;
 				drag = -1;
+				selecting = scroll = 0;
 				break;
 			}
-			if (ev.kind == DESK_EV_MOUSE_UP || ev.kind == DESK_EV_DEACTIVATE) drag = -1;
-			if (ev.kind == DESK_EV_MOUSE_DOWN && ev.x >= W - bar && limit) {
+			if (ev.kind == DESK_EV_DEACTIVATE || (ev.kind == DESK_EV_MOUSE_UP && ev.value == DESK_CANCEL)) {
+				drag = -1;
+				selecting = scroll = 0;
+				continue;
+			}
+			if (ev.kind == DESK_EV_MENU) {
+				if (ev.code == F_ALL) {
+					anchor = 0;
+					head = line[rows];
+					break;
+				}
+				if (ev.code == F_COPY && head != anchor)
+					desk_copy_text(w, text + (anchor < head ? anchor : head), abs(head-anchor));
+				continue;
+			}
+			if (ev.kind == DESK_EV_MOUSE_UP) drag = -1;
+			if (ev.kind == DESK_EV_MOUSE_DOWN && !ev.code && ev.x < W - bar) {
+				selecting = 1;
+				int old = anchor != head;
+				anchor = head = text_hit(ev.x, ev.y + top);
+				if (!old) continue;
+			} else if (selecting && (ev.kind == DESK_EV_MOUSE_MOVE || ev.kind == DESK_EV_MOUSE_UP)) {
+				if (ev.kind == DESK_EV_MOUSE_UP) selecting = 0;
+				scroll = !selecting ? 0 : ev.y < 0 && top ? -1 : ev.y >= H && top < limit ? 1 : 0;
+				int next = ev.y < 0 ? text_hit(0, top) :
+				           ev.y >= H ? text_hit(W, top+H-1) : text_hit(ev.x, ev.y + top);
+				if (next == head) continue;
+				Rect changed = text_paint(s, top, head, next, 0);
+				if (!rect_empty(changed)) desk_damage(w, changed);
+				if (head == anchor || next == anchor)
+					desk_edit(w, edit | (next != anchor ? DESK_EDIT_COPY : 0));
+				head = next;
+				continue;
+			} else if (ev.kind == DESK_EV_SCROLL) top += ev.value * FONT_HEIGHT;
+			else if (ev.kind == DESK_EV_MOUSE_DOWN && ev.x >= W - bar && limit) {
 				if (ev.y < bar) top -= FONT_HEIGHT;
 				else if (ev.y >= H - 2*bar) top += FONT_HEIGHT;
 				else if (ev.y < thumb) top -= H - FONT_HEIGHT;

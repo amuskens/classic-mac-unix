@@ -45,6 +45,8 @@ void plat_event(Win *w, struct desk_event *ev)
 	}
 }
 void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
+static int have_text;
+const uint8_t *plat_paste_text(size_t *n) { *n = have_text; return (const uint8_t *)"1"; }
 /* Normally two app Mac profiles. Use a longer list for small screens. */
 static char started_app[DESK_TITLE_LEN];
 static int napps_started, profiles = 2;
@@ -434,22 +436,58 @@ int main(int argc, char **argv)
 	      "switching focus cancels the press without activating the control");
 	wm_button(0, 0, ++t);
 	wm_select(clock);
-	/* Plain native windows have a working Quit command and no inherited
-	 * Edit, Special or profile menu. The mock client records CLOSE. */
-	int blank = 1;
+	/* All native windows share File and Edit, with per-window actions. */
+	int blank = 1, edit = 0;
 	for (int y = 3; y < 16; y++)
 		for (int x = 75; x < 340; x++)
-			if (pix[y * W + x] != C_WHITE) blank = 0;
-	CHECK(blank, "native menu bar is clear after File");
+			if (pix[y * W + x] != C_WHITE) {
+				if (x < 119) edit++;
+				else blank = 0;
+			}
+	CHECK(edit && blank, "native menu bar has File and Edit without Finder commands");
 	move_to(43, 9, &t);
 	wm_button(0, 1, ++t);
-	move_to(55, 28, &t);
+	move_to(55, 60, &t);
 	shot(dir, "02a-native-quit");
 	wm_button(0, 0, ++t);
 	CHECK(closes == 1 && closed_win == clock, "File > Quit closes the native window");
 	wm_key(16, 1, 'q', DESK_MOD_META, ++t);
 	wm_key(16, 0, 0, DESK_MOD_META, ++t);
 	CHECK(closes == 2 && closed_win == clock, "Command-Q closes the native window");
+	wm_key(17, 1, 'w', DESK_MOD_META, ++t);
+	wm_key(17, 0, 0, DESK_MOD_META, ++t);
+	CHECK(closes == 3 && closed_win == clock, "Command-W closes the native window");
+	nev = 0;
+	move_to(85, 9, &t); wm_button(0, 1, ++t);
+	move_to(100, 76, &t);
+	shot(dir, "02b-native-edit");
+	wm_button(0, 0, ++t);
+	wm_key(45, 1, 'x', DESK_MOD_META, ++t);
+	wm_key(45, 0, 0, 0, ++t);
+	CHECK(!count_ev(clock, DESK_EV_MENU, -1, -1) && !count_ev(clock, DESK_EV_KEY, 45, -1),
+	      "disabled native edits consume shortcuts and menu clicks");
+	clock->edit_mask = DESK_EDIT_ALL | DESK_EDIT_COPY | DESK_EDIT_PASTE;
+	move_to(85, 9, &t); wm_button(0, 1, ++t);
+	move_to(100, 76, &t); wm_button(0, 0, ++t);
+	CHECK(count_ev(clock, DESK_EV_MENU, F_COPY, -1) == 1, "native Edit > Copy follows the selection");
+	wm_key(47, 1, 'v', DESK_MOD_META, ++t);
+	CHECK(!count_ev(clock, DESK_EV_MENU, F_PASTE, -1), "empty text disables Paste");
+	have_text = 1;
+	wm_key(47, 1, 'v', DESK_MOD_META, ++t);
+	wm_key(47, 2, 'v', DESK_MOD_META, ++t);
+	wm_key(47, 0, 0, 0, ++t);
+	CHECK(count_ev(clock, DESK_EV_MENU, F_PASTE, -1) == 1, "paste once per Command-V press");
+	wm_key(30, 1, 'a', DESK_MOD_META, ++t);
+	CHECK(count_ev(clock, DESK_EV_MENU, F_ALL, -1) == 1, "Command-A delivered as Select All");
+	move_to(85, 9, &t); wm_button(0, 1, ++t);
+	move_to(100, 76, &t);
+	clock->edit_mask = 0;
+	wm_button(0, 0, ++t);
+	CHECK(count_ev(clock, DESK_EV_MENU, F_COPY, -1) == 1, "stale Copy rechecked at dispatch");
+	move_to(85, 9, &t); wm_button(0, 1, ++t);
+	move_to(100, 156, &t); wm_button(0, 0, ++t);
+	CHECK(ncommands && commands[ncommands-1] == CMD_SHOWCLIP, "Show Clipboard works without an editor");
+	have_text = ncommands = nev = 0;
 	closes = 0;
 	check_consistent("after native Quit");
 	int MW = 320, MH = 240;

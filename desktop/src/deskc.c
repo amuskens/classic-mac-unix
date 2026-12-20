@@ -12,6 +12,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "deskc.h"
+#include "clip.h"
+#include "../../tools/terminal/vt.h"
 
 /* events that arrive while waiting for a reply */
 #define QMAX 16
@@ -71,6 +73,53 @@ int desk_get_clip(DeskConn *c, void *buf, int size)
 	if (send(c->fd, &get, sizeof get, MSG_NOSIGNAL) < 0)
 		return -1;
 	return wait_reply(c, DESK_CLIP, buf, size, NULL);
+}
+
+void desk_edit(DeskWin *w, unsigned mask)
+{
+	if (w->edit_mask == mask) return;
+	struct desk_edit_state msg = {{DESK_EDIT, sizeof msg, w->id}, mask};
+	if (send(w->conn->fd, &msg, sizeof msg, MSG_NOSIGNAL) == sizeof msg)
+		w->edit_mask = mask;
+}
+
+int desk_copy_mac(DeskWin *w, const char *text, size_t n)
+{
+	struct desk_clip *m = clip_text_packet(text, n);
+	if (!m) return -1;
+	int ok = send(w->conn->fd, m, m->h.len, MSG_NOSIGNAL) == m->h.len;
+	free(m);
+	return ok ? 0 : -1;
+}
+
+/* Plain native text uses UTF-8 and LF. The classic TEXT flavour uses
+ * MacRoman and CR. Replace characters outside that repertoire once. */
+int desk_copy_text(DeskWin *w, const char *text, size_t n)
+{
+	if (!n) return -1;
+	char *mac = malloc(n);
+	if (!mac) return -1;
+	size_t used = 0;
+	for (size_t i = 0; i < n;) {
+		unsigned char ch = text[i++];
+		if (ch == '\r' && i < n && text[i] == '\n') i++;
+		if (ch < 128) {
+			mac[used++] = ch == '\n' ? '\r' : ch;
+			continue;
+		}
+		size_t start = i - 1;
+		while (i < n && ((unsigned char)text[i] & 0xc0) == 0x80) i++;
+		int k;
+		for (k = 128; k < 256; k++) {
+			char bytes[4];
+			size_t len = vt_utf8_encode(vt_macroman_to_unicode(k), bytes);
+			if (len == i - start && !memcmp(text + start, bytes, len)) break;
+		}
+		mac[used++] = k == 256 ? '?' : k;
+	}
+	int ret = desk_copy_mac(w, mac, used);
+	free(mac);
+	return ret;
 }
 
 int desk_connect(DeskConn *c, const char *name)

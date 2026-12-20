@@ -37,6 +37,7 @@ typedef struct Win {
 	int nrects;
 	Rect rects[DESK_RECTS];       /* mapped QuickDraw window bounds */
 	int flags;			/* DESK_WF_* */
+	unsigned edit_mask;		/* DESK_EDIT_* for this window's current focus */
 	uint8_t lut[256];		/* client palette index -> desktop palette index */
 	int lut_identity;
 	uint8_t keys[96];		/* evdev keys sent down to this window (bitmap) */
@@ -118,6 +119,8 @@ int wm_draw_text_block(Surface *s, int x, int y, int width, const char *text, ui
 /* provided by the platform */
 void plat_event(Win *w, struct desk_event *ev);
 void plat_command(int cmd);
+int plat_copy_text(const char *text, size_t n);
+const uint8_t *plat_paste_text(size_t *n);
 /* The Applications menu: fill NAMES with at most MAX application names
  * (app Mac profiles), return how many; start one */
 void wm_panel_item(const struct desk_apple_item *item);

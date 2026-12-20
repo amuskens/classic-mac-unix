@@ -130,7 +130,34 @@ void wm_panel_item(const struct desk_apple_item *item)
 		strcpy(panel_names[n_panel++], item->name);
 }
 
-static int finder, raw, terminal;
+static int finder, raw;
+/* One dispatch table for menu picks and Command keys (Linux input codes).
+ * Clear has no key equivalent. Delete belongs to the active editor. */
+static const struct { int cmd, key; unsigned flag; } edits[] = {
+	{ F_UNDO, 44, DESK_EDIT_UNDO }, { F_CUT, 45, DESK_EDIT_CUT },
+	{ F_COPY, 46, DESK_EDIT_COPY }, { F_PASTE, 47, DESK_EDIT_PASTE },
+	{ F_CLEAR, 0, DESK_EDIT_CLEAR }, { F_ALL, 30, DESK_EDIT_ALL }
+};
+#define NEDITS (int)(sizeof edits / sizeof edits[0])
+
+static int edit_enabled(Win *w, int cmd)
+{
+	if (!w || w->shaded || (w->flags & (DESK_WF_RAW | DESK_WF_FINDER))) return 0;
+	for (int i = 0; i < NEDITS; i++)
+		if (edits[i].cmd == cmd && (w->edit_mask & edits[i].flag)) {
+			size_t n;
+			return cmd != F_PASTE || (plat_paste_text(&n) && n);
+		}
+	return 0;
+}
+
+static void native_edit(Win *w, int cmd)
+{
+	if (edit_enabled(w, cmd)) {
+		struct desk_event ev = {.kind=DESK_EV_MENU, .code=cmd};
+		plat_event(w, &ev);
+	}
+}
 static Menu alternate[] = {
     {"File",
      {
@@ -227,8 +254,11 @@ static Menu menus[] = {
 		  { "Control Panels", CMD_CONTROLS, 1 }, { "-", 0, 0 },
 		  { "Terminal", CMD_TERMINAL, 1 }, { "Clock", CMD_CLOCK, 1 },
 		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 9 },
-	{ "File", { { "Quit", CMD_QUIT, 1 } }, 1 },
-	{ "Edit", { { "Copy", F_COPY, 1 }, { "Paste", F_PASTE, 1 } }, 2 },
+	{ "File", { { "Close Window", CMD_CLOSE, 1 }, { "-", 0, 0 }, { "Quit", CMD_QUIT, 1 } }, 3 },
+	{ "Edit", { { "Undo", F_UNDO, 0 }, { "-", 0, 0 },
+		    { "Cut", F_CUT, 0 }, { "Copy", F_COPY, 0 }, { "Paste", F_PASTE, 0 },
+		    { "Clear", F_CLEAR, 0 }, { "Select All", F_ALL, 0 },
+		    { "-", 0, 0 }, { "Show Clipboard", CMD_SHOWCLIP, 1 } }, 9 },
 	{ "Special", { { "Clean Up Windows", CMD_CLEANUP, 1 }, { "-", 0, 0 },
 		       { "Restart", CMD_RESTART, 1 }, { "Shut Down", CMD_SHUTDOWN, 1 } }, 4 },
 	{ "" }, { "" }, { "" }, /* space for Finder menus */
@@ -532,10 +562,11 @@ static const char *shortcut(int cmd)
 	    [F_NEW - F_NEW] = "N",	     [F_INFO - F_NEW] = "I",	   [F_OPEN - F_NEW] = "O",
 	    [F_DUP - F_NEW] = "D",	     [F_FIND - F_NEW] = "F",	   [F_COPY - F_NEW] = "C",
 	    [F_PASTE - F_NEW] = "V",	     [F_ALL - F_NEW] = "A",	   [F_REFRESH - F_NEW] = "R"};
-	if (finder && cmd == CMD_CLOSE) return "W";
+	if (!raw && cmd == CMD_CLOSE) return "W";
 	if (cmd == CMD_QUIT) return "Q";
+	if (cmd == F_UNDO) return "Z";
 	if (cmd == F_CUT) return "X";
-	return (finder || terminal) && cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
+	return cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
 }
 
 /* Keep a full row at each end of a long menu for the page arrows. The
@@ -561,7 +592,7 @@ static void layout_menus(void)
 	for (int i = 0; i < NMENUS; i++) {
 		Menu *m = &menus[i];
 		/* Only show commands supplied by the active application. */
-		if ((i == APPSMENU && !raw) || (!finder && ((i == 2 && !terminal) || (i == 3 && !raw)))) {
+		if ((i == APPSMENU && !raw) || (!finder && ((i == 2 && raw) || (i == 3 && !raw)))) {
 			m->trect = (Rect){0};
 			continue;
 		}
@@ -1653,10 +1684,8 @@ static void appmenu_update(void)
 	}
 	int next = f && (f->flags & DESK_WF_FINDER);
 	int next_raw = f && (f->flags & DESK_WF_RAW);
-	int next_terminal = f && (f->flags & DESK_WF_TERMINAL);
-	int changed = next != finder || next_raw != raw || next_terminal != terminal;
+	int changed = next != finder || next_raw != raw;
 	raw = next_raw;
-	terminal = next_terminal;
 	const char *t = next ? "Finder" : f ? (f->title[0] ? f->title : "(untitled)") : "";
 	static Rect native_apps;
 	if (finder != next) {
@@ -1668,9 +1697,7 @@ static void appmenu_update(void)
 		}
 	}
 	if (changed) {
-		if (!finder)
-			menus[1].items[0] = raw ? (MenuItem){"Close Window", CMD_CLOSE, 1}
-					       : (MenuItem){"Quit", CMD_QUIT, 1};
+		if (!finder) menus[1].n = raw ? 1 : 3;
 		layout_menus();
 		native_apps = menus[APPSMENU].trect;
 	} else if (!strcmp(t, appmenu_name))
@@ -1738,9 +1765,16 @@ static void menu_open(int i)
 	Menu *m = &menus[i];
 	m->hit = -1;
 	m->first = 0;
-	/* the File menu's item depends on the front window */
-	if (m->items[0].cmd == CMD_CLOSE || m->items[0].cmd == CMD_QUIT)
-		m->items[0].enabled = wm_front() && closable(wm_front());
+	Win *front = wm_front();
+	if (i == 1 || (i == 2 && !finder && !raw)) {
+		for (int k = 0; k < m->n; k++) {
+			MenuItem *item = &m->items[k];
+			if (item->cmd == CMD_CLOSE || item->cmd == CMD_QUIT)
+				item->enabled = front && closable(front);
+			else if (i == 2 && item->cmd != CMD_SHOWCLIP)
+				item->enabled = edit_enabled(front, item->cmd);
+		}
+	}
 	paint(m->trect);
 	Rect b = m->box;
 	b.x1++;
@@ -2522,10 +2556,12 @@ static void flash_finish(void)
 	}
 	menu_close();
 	if (menu_front_id != (wm_front() ? wm_front()->id : 0)) return;
-	if (cmd >= F_NEW && cmd <= F_LABEL7) {
+	if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
+		native_edit(wm_front(), cmd);
+	} else if (cmd >= F_NEW && cmd <= F_LABEL7) {
 		Win *f = (cmd == F_PATTERNS || cmd == F_ACCESS) ? desktop_window() : wm_front();
 		struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
-		if (f && (f->flags & (DESK_WF_FINDER | DESK_WF_TERMINAL))) plat_event(f, &ev);
+		if (f && (f->flags & DESK_WF_FINDER)) plat_event(f, &ev);
 	} else if (cmd == CMD_CLOSE || cmd == CMD_QUIT) {
 		Win *f = wm_front();
 		if (f && closable(f)) close_window(f);
@@ -2910,10 +2946,18 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 		if (value != 0 || !(w->keys[code / 8] & (1 << (code % 8))))
 			return;
 	}
-	/* Linux KEY_Q. Leave Finder and raw Mac keyboard handling alone. */
-	if (code == 16 && mods == DESK_MOD_META && !finder && !raw && value) {
-		if (value == 1 && tracking == TR_NONE && closable(w)) close_window(w);
-		return;
+	/* Native applications own the focused control. Consume unavailable
+	 * shortcuts too, so e.g. Command-X cannot insert an 'x' in a field. */
+	if (mods == DESK_MOD_META && !finder && !raw && value) {
+		if (code == 16 || code == 17) { /* Q, W */
+			if (value == 1 && tracking == TR_NONE && closable(w)) close_window(w);
+			return;
+		}
+		for (int i = 0; code && i < NEDITS; i++)
+			if (edits[i].key == code) {
+				if (value == 1 && tracking == TR_NONE) native_edit(w, edits[i].cmd);
+				return;
+			}
 	}
 	if (w->shaded) return;
 	if (value == 1)

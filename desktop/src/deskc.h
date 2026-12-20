@@ -18,9 +18,13 @@ typedef struct {
 	uint32_t id;
 	Surface s;		/* the shared buffer */
 	size_t size;
+	unsigned edit_mask;
 } DeskWin;
 
 int desk_get_clip(DeskConn *c, void *buf, int size);
+void desk_edit(DeskWin *w, unsigned mask);
+int desk_copy_mac(DeskWin *w, const char *text, size_t n);
+int desk_copy_text(DeskWin *w, const char *text, size_t n);
 int desk_connect(DeskConn *c, const char *name);	/* 0 or -1 */
 DeskWin *desk_window(DeskConn *c, int w, int h, int x, int y, const char *title, int flags);
 void desk_damage(DeskWin *w, Rect r);

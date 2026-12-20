@@ -791,6 +791,26 @@ static int client_front(Client *c)
 
 static void clip_window_update(void);
 
+/* Built-in controls share the session's clipboard. Only the focused
+ * control handles the command, and a failed Cut must leave its text. */
+int plat_copy_text(const char *text, size_t n)
+{
+	static ClipPeer peer;
+	struct desk_clip *m = clip_text_packet(text, n);
+	if (!m) return -1;
+	int err = clip_set(&peer, m, m->h.len, 1, now_ms());
+	free(m);
+	if (err) return -1;
+	clip_window_update();
+	return 0;
+}
+
+const uint8_t *plat_paste_text(size_t *n)
+{
+	*n = 0;
+	return clip_flavor(DESK_CLIP_TEXT, n);
+}
+
 static void clip_message_in(Client *c, const void *msg, size_t n)
 {
 	int err = clip_set(&c->clip, msg, n, client_front(c), now_ms());
@@ -892,6 +912,7 @@ static void client_message(int slot)
 		struct desk_shape shape;
 		struct desk_damage dmg;
 		struct desk_context context;
+		struct desk_edit_state edit;
 		struct desk_title title;
 		struct desk_palette pal;
 		struct desk_clip clip;
@@ -938,6 +959,11 @@ static void client_message(int slot)
 	case DESK_CONTEXT:
 		if (n == sizeof m.context && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_FINDER))
 			wm_context(w, &m.context);
+		break;
+	case DESK_EDIT:
+		if (n == sizeof m.edit && !c->mac && (w = client_win(c, m.h.win)) &&
+		    !(w->flags & (DESK_WF_FINDER | DESK_WF_RAW)))
+			w->edit_mask = m.edit.mask;
 		break;
 	case DESK_DAMAGE:
 		if (n >= (ssize_t)sizeof m.dmg && (w = client_win(c, m.h.win)))

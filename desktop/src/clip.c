@@ -21,8 +21,26 @@
  *   - the user's Linux programs (not in a Mac's box) read and set it freely.
  */
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include "clip.h"
+
+struct desk_clip *clip_text_packet(const char *text, size_t n)
+{
+	size_t header = sizeof(struct desk_clip) + sizeof(struct desk_flavor);
+	if (n > DESK_CLIP_MSG_MAX - header) { errno = EMSGSIZE; return NULL; }
+	size_t len = header + ((n + 3) & ~(size_t)3);
+	struct desk_clip *m = calloc(1, len);
+	if (!m) return NULL;
+	m->h.type = DESK_CLIP_SET;
+	m->h.len = len;
+	m->count = 1;
+	struct desk_flavor *f = (void *)(m + 1);
+	f->type = DESK_CLIP_TEXT;
+	f->len = n;
+	if (n) memcpy(f + 1, text, n);
+	return m;
+}
 
 static union {
 	struct desk_clip m;

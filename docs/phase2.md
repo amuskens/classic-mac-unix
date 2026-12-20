@@ -7,10 +7,14 @@ and check that ID 3 is free on the bus. Keep the previous image off
 the card as a fallback. Each output directory has a checksum file.
 Run `shasum -c HD30_512.hda.sha256` in that directory before copying.
 
+For the [native File and Edit menus](desktop.md#native-file-and-edit-menus)
+use the refreshed disks under `out/phase2-menus/`. The original comparison
+images remain in `out/phase2/` alongside the benchmark logs.
+
 | Local image | Setup |
 |---|---|
-| `out/phase2/quadra/HD30_512.hda` | 48 MB test configuration. Use 640 × 480 at 256 colours to match the prepared SimpleText, OpenTransport and Photoshop snapshots. The dedicated Quadra public key is installed. Wi-Fi credentials stay on BlueSCSI. |
-| `out/phase2/iicx/HD30_512.hda` | Start with 32 MB or more, a 68882 and a NuBus video card. A stock IIcx needs MODE32 7.5 on **Copland System** with 32-bit addressing enabled. MODE32 is not bundled. Follow the [IIcx setup steps](iicx-test.md). |
+| `out/phase2-menus/quadra/HD30_512.hda` | 48 MB test configuration. Use 640 × 480 at 256 colours to match the prepared SimpleText, OpenTransport and Photoshop snapshots. The dedicated Quadra public key is installed. Wi-Fi credentials stay on BlueSCSI. |
+| `out/phase2-menus/iicx/HD30_512.hda` | Start with 32 MB or more, a 68882 and a NuBus video card. A stock IIcx needs MODE32 7.5 on **Copland System** with 32-bit addressing enabled. MODE32 is not bundled. Follow the [IIcx setup steps](iicx-test.md). |
 
 The IIcx starts with a minimal SimpleText profile and no remote key.
 Allow its first launch to prepare a snapshot on the 68030. The 68040

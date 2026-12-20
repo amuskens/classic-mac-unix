@@ -13,7 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -58,6 +57,7 @@ static void draw(void)
 {
 	Surface *s = &win->s;
 	int lo = first < last ? first : last, hi = first > last ? first : last;
+	desk_edit(win, DESK_EDIT_ALL | DESK_EDIT_PASTE | (lo >= 0 ? DESK_EDIT_COPY : 0));
 	static int old;
 	int full = reset_surface || vt.full_redraw || vt.scroll_n || offset;
 	Rect changed = {0};
@@ -115,14 +115,13 @@ static void draw(void)
 }
 static void copy(void)
 {
-	if (first < 0)
-		return;
-	struct desk_clip *m = calloc(1, DESK_CLIP_MSG_MAX);
-	if (!m)
-		return;
-	struct desk_flavor *f = (void *)(m + 1);
-	char *text = (void *)(f + 1);
 	int lo = first < last ? first : last, hi = first > last ? first : last, n = 0;
+	if (lo < 0)
+		return;
+	/* Cells already contain Mac Roman. Allow one CR per row boundary. */
+	char *text = malloc(hi - lo + 1 + hi / vt.cols - lo / vt.cols);
+	if (!text)
+		return;
 	for (int i = lo; i <= hi; i++) {
 		text[n++] = cell(i % vt.cols, i / vt.cols).ch;
 		if (i == hi || i % vt.cols == vt.cols - 1) {
@@ -132,13 +131,8 @@ static void copy(void)
 				text[n++] = '\r';
 		}
 	}
-	m->count = 1;
-	f->type = DESK_CLIP_TEXT;
-	f->len = n;
-	m->h.type = DESK_CLIP_SET;
-	m->h.len = sizeof *m + sizeof *f + ((n + 3) & ~3);
-	send(win->conn->fd, m, m->h.len, MSG_NOSIGNAL);
-	free(m);
+	desk_copy_mac(win, text, n);
+	free(text);
 }
 static void paste(void)
 {
@@ -172,17 +166,7 @@ static int key(struct desk_event e)
 {
 	int ch = e.ch;
 	if (e.mods & DESK_MOD_META) {
-		if (e.code == KEY_W || e.code == KEY_Q)
-			return 0;
-		if (e.code == KEY_C)
-			copy();
-		if (e.code == KEY_V)
-			paste();
-		if (e.code == KEY_A) {
-			first = 0;
-			last = vt.rows * vt.cols - 1;
-			vt_mark_all(&vt);
-		}
+		/* The desktop routes standard File and Edit shortcuts as commands. */
 		if (e.code == KEY_DOT)
 			queue(NULL, "\003", 1);
 		return 1;
@@ -262,9 +246,14 @@ static int event(struct desk_event e)
 {
 	switch (e.kind) {
 	case DESK_EV_MENU:
-		if (e.code == F_COPY)
+		if (e.code == F_ALL) {
+			/* Select the current viewport, including when scrolled back. */
+			first = 0;
+			last = vt.rows * vt.cols - 1;
+			vt_mark_all(&vt);
+		} else if (e.code == F_COPY)
 			copy();
-		if (e.code == F_PASTE)
+		else if (e.code == F_PASTE)
 			paste();
 		break;
 	case DESK_EV_CLOSE:

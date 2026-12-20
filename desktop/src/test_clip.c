@@ -43,6 +43,23 @@ int main(void)
 	size_t n, len;
 	uint32_t now = 100000;
 
+	struct desk_clip *text = clip_text_packet("12\r", 3);
+	CHECK(text && text->count == 1 && text->h.type == DESK_CLIP_SET &&
+	      clip_check(text, text->h.len) == 0, "native text packet");
+	if (text) {
+		struct desk_flavor *flavor = (void *)(text + 1);
+		CHECK(flavor->type == DESK_CLIP_TEXT && flavor->len == 3 &&
+		      !memcmp(flavor + 1, "12\r", 4), "Mac text bytes and zero padding");
+		free(text);
+	}
+	size_t capacity = DESK_CLIP_MSG_MAX - sizeof(struct desk_clip) - sizeof(struct desk_flavor);
+	text = clip_text_packet((const char *)msg, capacity);
+	CHECK(text && text->h.len == DESK_CLIP_MSG_MAX && !clip_check(text, text->h.len),
+	      "largest native text message fits");
+	free(text);
+	CHECK(!clip_text_packet("", capacity + 1) && errno == EMSGSIZE, "oversize refused before copy");
+	CHECK(!clip_text_packet("", SIZE_MAX) && errno == EMSGSIZE, "overflowing size refused");
+
 	/* well-formed: TEXT + styl */
 	t[0] = DESK_CLIP_TEXT; l[0] = 5; t[1] = DESK_CLIP_STYL; l[1] = 22;
 	n = build(2, t, l);

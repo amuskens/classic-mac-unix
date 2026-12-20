@@ -51,6 +51,7 @@ enum {
 	DESK_PCM, /* a block of audio in either direction */
 	DESK_DOCK_PIN, /* user-added launcher, same payload as DESK_DOCK_ITEM */
 	DESK_CONTEXT, /* Finder selection for the current press */
+	DESK_EDIT, /* desk_edit_state: available actions for one native window */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -119,6 +120,17 @@ struct desk_hdr {
 struct desk_context {
 	struct desk_hdr h;
 	uint32_t time_ms, flags;
+};
+
+/* The window manager owns the labels, order and keyboard equivalents.
+ * A client advertises only the actions valid for its current selection. */
+enum {
+	DESK_EDIT_UNDO = 1, DESK_EDIT_CUT = 2, DESK_EDIT_COPY = 4,
+	DESK_EDIT_PASTE = 8, DESK_EDIT_CLEAR = 16, DESK_EDIT_ALL = 32
+};
+struct desk_edit_state {
+	struct desk_hdr h;
+	uint32_t mask;
 };
 
 /* Unsigned 8-bit mono at 22050 Hz. Capture is requested only during

@@ -23,7 +23,7 @@ $(OUT)/desk: $(OBJS)
 	m68k-linux-gnu-strip -o $@ $(OBJ)/desk.debug
 	for c in $(CLIENTS); do ln -sf desk $(OUT)/$$c; done
 
-$(OBJ)/terminal.o $(OBJ)/finder.o: ../tools/terminal/vt.h
+$(OBJ)/terminal.o $(OBJ)/finder.o $(OBJ)/deskc.o: ../tools/terminal/vt.h
 $(OBJ)/vt.o: ../tools/terminal/vt.c ../tools/terminal/vt.h
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@

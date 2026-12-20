@@ -29,6 +29,8 @@ typedef struct ClipPeer {
 /* Check a DESK_CLIP_SET message: 0, or EINVAL (malformed), EMSGSIZE (too
  * large), EPROTONOSUPPORT (a flavour type other than TEXT, styl, PICT). */
 int clip_check(const void *msg, size_t n);
+/* Build a TEXT packet from MacRoman bytes, with zero padding. Caller frees. */
+struct desk_clip *clip_text_packet(const char *text, size_t n);
 
 /* A client sets the clipboard. front: one of its windows is the front
  * window. 0, or EPERM (a Mac in the background, or in front without the
