@@ -2012,15 +2012,29 @@ int main(int argc, char **argv)
 	Win *home = wm_create(400, 240, 50, 80, "Home", finder_flags, guest, W, NULL, WK_CLIENT);
 	Win *docs = wm_create(400, 240, 80, 120, "Documents", finder_flags, guest, W, NULL, WK_CLIENT);
 	Win *term = wm_create(480, 250, 140, 180, "Terminal", DESK_WF_TERMINAL, guest, W, NULL, WK_CLIENT);
-	wm_effects = 1;
+	wm_space_outline = 1;
 	move_to(0, 0, &t);
 	wm_key(67, 1, 0, 0, ++t);
+	wm_tick(t += 27);
+	check_consistent("overlapping outline edges");
+	wm_key(1,1,0,0,++t);
+	wm_tick(t += 27);
+	check_consistent("reversing outline animation");
+	wm_tick(t += 27);
+	wm_space_outline = 0;
+	wm_effects = 1;
+	wm_key(67, 1, 0, 0, ++t);
 	memcpy(empty_overview,pix,W*H);
+	unsigned transition_pixels = 0;
 	for (int k = 0; k < 9; k++) {
 		CHECK(k >= 7 || wm_timeout(t) <= 26, "overview redraw scheduled");
+		submitted = 0;
 		wm_tick(t += 27);
+		transition_pixels += submitted;
 		check_consistent("overview animation");
 	}
+	printf("Overview: %u pixels for opening ticks\n", transition_pixels);
+	CHECK(transition_pixels < 5*W*H, "animation skips the unchanged background");
 	CHECK(memcmp(empty_overview,pix,W*H), "overview spreads windows apart");
 	CHECK(pix[19*W+15] != C_BLACK, "overview hides the menu bar separator");
 	shot(dir,"13-overview");
@@ -2082,7 +2096,50 @@ int main(int argc, char **argv)
 		check_consistent("expanding Space 2");
 	}
 	CHECK(wm_front() == term, "Space preview activates its front window");
+	/* Low-overhead F9 moves high-contrast outlines and draws content
+	 * only at rest. A forced repaint must reproduce every moving edge. */
 	wm_effects = 0;
+	wm_space_outline = 1;
+	move_to(0,0,&t);
+	wm_key(67,1,0,0,++t);
+	memcpy(empty_overview,pix,W*H);
+	submitted = 0;
+	wm_tick(t += 27);
+	printf("Overview: %u pixels for an outline tick\n", submitted);
+	CHECK(submitted && submitted < W*H/10 && memcmp(empty_overview,pix,W*H),
+	      "low-overhead overview advances just the box edges");
+	check_consistent("opening overview outlines");
+	wm_tick(t += 27);
+	check_consistent("second overview outline tick");
+	wm_tick(t += 27);
+	check_consistent("settled low-overhead overview");
+	move_to(W/2,H/2,&t);
+	wm_button(0,1,++t);
+	move_to(W/2+56,H/2,&t);
+	CHECK(pix[(H/2-24)*W+W/2+56] == C_BLACK &&
+	      pix[(H/2-23)*W+W/2+56] == C_WHITE, "drag preview uses contrasting outlines");
+	move_to(W/2+80,H/2+10,&t);
+	check_consistent("moving drag outline");
+	wm_button(0,0,++t);
+	wm_key(1,1,0,0,++t);
+	wm_tick(t += 27);
+	check_consistent("closing overview outline");
+	wm_tick(t += 27);
+	check_consistent("moving closing outline");
+	wm_tick(t += 27);
+	CHECK(pix[19*W+15] == C_BLACK, "outline transition restores desktop");
+	wm_key(67,1,0,0,++t);
+	wm_tick(t += 27);
+	wm_tick(t += 200);
+	press_at(110,60,&t);
+	wm_tick(t += 27);
+	check_consistent("expanding Space outline");
+	wm_tick(t += 27);
+	check_consistent("moving Space outline");
+	wm_tick(t += 27);
+	CHECK(wm_front() != term, "outline switches away from the terminal Space");
+	wm_key(3,1,0,DESK_MOD_CTRL,++t);
+	wm_space_outline = 0;
 	wm_destroy(term);
 	wm_destroy(home);
 	test_mac_spaces(dir, guest, desk, &t);

@@ -2774,8 +2774,8 @@ static void ov_open(void)
 	ov.destination = ov.target = hover = -1;
 	ov_reveal(space);
 	overview = 1;
-	ov.direction = wm_effects ? 1 : 0;
-	ov.step = wm_effects ? 1 : OV_STEPS;
+	ov.direction = wm_effects || wm_space_outline;
+	ov.step = ov.direction ? 1 : OV_STEPS;
 	update_cursor_visibility();
 	wm_redraw_all();
 }
@@ -2808,7 +2808,7 @@ static void ov_close(Win *w)
 	ov.select = w ? w->id : 0;
 	ov.pressed = ov.dragging = ov.focus = 0;
 	ov.target = -1;
-	if (wm_effects && ov.step > 1) {
+	if ((wm_effects || wm_space_outline) && ov.step > 1) {
 		ov.direction = -1;
 		ov.next = 0;
 	} else ov_finish();
@@ -2820,21 +2820,57 @@ static void ov_tick(uint32_t now)
 	unsigned late = ov.next ? (now-ov.next)/OV_MS : 0;
 	int advance = late >= OV_STEPS ? OV_STEPS : 1+(int)late;
 	ov.next = now + OV_MS;
-	ov.step += ov.direction*advance;
+	int previous = ov.step;
+	ov.step += ov.direction*advance*(wm_space_outline ? 3 : 1);
 	if (ov.step <= 0) {
 		ov_finish();
 		return;
 	}
+	/* On departure remove the labels, highlights and any drag outline.
+	 * An expanding Space replaces the whole field on its first frame. */
+	if (previous == OV_STEPS) {
+		paint(screen_rect());
+		return;
+	}
+	if (!rect_empty(space_box(ov.destination))) {
+		if (wm_space_outline) {
+			ov_paint_edges(ov_expansion(previous));
+			ov_paint_edges(ov_expansion(ov.step));
+		} else paint(ov_expansion(ov.step));
+		return;
+	}
+	Preview list[MAX_WINDOWS];
+	int n = ov_layout(list);
+	Rect damage = {0};
 	if (ov.step >= OV_STEPS) {
 		ov.step = OV_STEPS;
 		ov.direction = 0;
-		/* The frame below already includes both hover highlights. */
-		Preview list[MAX_WINDOWS];
-		int n = ov_layout(list);
 		ov.focus = ov_hit(list,n,wm_ptr_x,wm_ptr_y);
 		ov.target = ov_space_at(wm_ptr_x,wm_ptr_y);
+		if (ov.target >= 0) paint(rect_inset(space_box(ov.target),-3));
+		if (!n) damage = rect_make(wm_screen->w/2-76,(wm_screen->h+ov_top())/2-11,152,22);
 	}
-	paint(screen_rect());
+	/* Restore the old edges and draw the new ones from the same layout.
+	 * With many windows a single pass avoids hundreds of tiny presents. */
+	if (wm_space_outline && ov.step < OV_STEPS && n <= OV_EDGE_LIMIT) {
+		for (int i = 0; i < n; i++) ov.boxes[i] = ov_frame(list+i);
+		ov.nboxes = n;
+		for (int i = 0; i < n; i++) {
+			ov_paint_edges(ov_frame_at(list+i,previous));
+			ov_paint_edges(ov.boxes[i]);
+		}
+		ov.nboxes = 0;
+		return;
+	}
+	/* Cover both positions, including shadows and the final group labels.
+	 * The rest of the background and Space strip stay in place. */
+	for (int i = 0; i < n; i++) {
+		Rect a = ov_frame_at(list+i,previous), b = ov_frame(list+i);
+		damage = rect_union(damage,rect_inset(rect_union(a,b),-3));
+		if (ov.step == OV_STEPS && list[i].count)
+			damage = rect_union(damage,rect_inset(list[i].group,-1));
+	}
+	paint(damage);
 }
 
 static void ov_button(int down)

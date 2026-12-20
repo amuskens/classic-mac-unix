@@ -1291,8 +1291,11 @@ and its palettes move as one unit. Closed and preloading apps stay hidden.
   the first nine Spaces. Add Shift to move the front window between
   ordinary desktops. Ctrl+Left and Ctrl+Right switch to adjacent Spaces.
 
-Transitions use integer scaling and skip late frames. They share the Dock's
-thumbnail renderer and respect the desktop's DESK_NO_EFFECTS setting.
+Transitions use integer scaling and skip late frames. On the low-overhead
+Quadra image, F9, returning to a window, switching Spaces from the overview
+and dragging a preview use black-and-white outlines. Window images appear
+once the overview settles. Set DESK_NO_SPACE_OUTLINE alongside DESK_NO_EFFECTS
+to switch immediately without outlines.
 
 ### MacBox Spaces
 

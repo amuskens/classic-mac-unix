@@ -2057,8 +2057,7 @@ int desk_server_main(int argc, char **argv)
 	if (!boot || fb_bpp < 8 || display.gray) set_palette(NULL);
 	input_init();
 	wm_effects = !getenv("DESK_NO_EFFECTS");
-	/* The 68k image suppresses regular effects for throughput. Three
-	 * perimeter-only updates still give the Space control visual feedback. */
+	/* Keep lightweight Space and overview outlines on low-overhead images. */
 	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&
 	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;

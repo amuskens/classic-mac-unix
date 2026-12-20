@@ -86,7 +86,7 @@ void dock_emblem(uint8_t *pixels);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
 extern int wm_effects;
-extern int wm_space_outline; /* lightweight expansion on low-overhead images */
+extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
 int wm_fullscreen(const Win *w);
 void wm_init(Surface *screen);

@@ -1,10 +1,13 @@
 /* Included by workspace.h. Geometry is rebuilt from the live window list.
  * Keep IDs, never client pointers, between animation frames and drag events. */
-enum { OV_STEPS = 8, OV_MS = 26 };
+enum { OV_STEPS = 8, OV_MS = 26, OV_EDGE_LIMIT = 8 };
 static struct {
 	int step, direction, finishing, focus, pressed, x, y, dragging, target, select, destination;
 	uint32_t next;
 	Rect ghost;
+	/* Geometry shared by the edge repaints within one outline tick. */
+	Rect boxes[OV_EDGE_LIMIT];
+	int nboxes;
 } ov;
 
 typedef struct {
@@ -170,16 +173,51 @@ static int ov_hit(Preview *list, int n, int x, int y)
 	return 0;
 }
 
-static Rect ov_frame(Preview *p)
+static Rect ov_frame_at(Preview *p, int step)
 {
 	Rect b = p->box;
-	if (ov.step >= OV_STEPS) return b;
+	if (step >= OV_STEPS) return b;
 	Rect a = p->win->exclusive ? screen_rect() : window_area(p->win);
 	if (p->win->minimized && p->win->id != ov.select) a = rect_make((b.x0+b.x1)/2-12, wm_screen->h-30, 24, 20);
 	int full = OV_STEPS*OV_STEPS;
-	int t = full - (OV_STEPS-ov.step)*(OV_STEPS-ov.step);
+	int t = full - (OV_STEPS-step)*(OV_STEPS-step);
 	return (Rect){a.x0+(b.x0-a.x0)*t/full, a.y0+(b.y0-a.y0)*t/full,
 	              a.x1+(b.x1-a.x1)*t/full, a.y1+(b.y1-a.y1)*t/full};
+}
+
+static Rect ov_frame(Preview *p)
+{
+	return ov_frame_at(p,ov.step);
+}
+
+static Rect ov_expansion(int step)
+{
+	Rect a = rect_inset(space_box(ov.destination),2);
+	a.y1 -= 17;
+	int t = step*step, full = OV_STEPS*OV_STEPS;
+	int w = wm_screen->w, h = wm_screen->h;
+	return (Rect){a.x0*t/full, a.y0*t/full,
+	              w+(a.x1-w)*t/full, h+(a.y1-h)*t/full};
+}
+
+static void ov_outline(Surface *s, Rect b)
+{
+	if (rect_empty(b)) return;
+	gfx_frame(s,b,C_BLACK);
+	if (b.x1-b.x0 > 2 && b.y1-b.y0 > 2) gfx_frame(s,rect_inset(b,1),C_WHITE);
+}
+
+static void ov_paint_edges(Rect b)
+{
+	if (rect_empty(b)) return;
+	if (b.x1-b.x0 <= 4 || b.y1-b.y0 <= 4) {
+		paint(b);
+		return;
+	}
+	paint((Rect){b.x0,b.y0,b.x1,b.y0+2});
+	paint((Rect){b.x0,b.y1-2,b.x1,b.y1});
+	paint((Rect){b.x0,b.y0+2,b.x0+2,b.y1-2});
+	paint((Rect){b.x1-2,b.y0+2,b.x1,b.y1-2});
 }
 
 static void ov_label(Rect b, const char *title, int active)
@@ -462,17 +500,24 @@ static void draw_overview(Rect clip)
 	ov_rail(clip);
 	if (!rect_empty(space_box(ov.destination))) {
 		/* Expand the chosen miniature into its full desktop. */
-		Rect a = rect_inset(space_box(ov.destination),2);
-		a.y1 -= 17;
-		int t = ov.step*ov.step;
-		int full = OV_STEPS*OV_STEPS;
-		Rect map = {a.x0*t/full, a.y0*t/full,
-		            s->w+(a.x1-s->w)*t/full, s->h+(a.y1-s->h)*t/full};
+		Rect map = ov_expansion(ov.step);
+		if (wm_space_outline) {
+			ov_outline(s,map);
+			return;
+		}
 		ov_map(map,ov.destination,clip,OV_DIRECT);
 		gfx_frame(s,map,C_BLACK);
 		return;
 	}
+	if (ov.nboxes) {
+		for (int i = ov.nboxes-1; i >= 0; i--) ov_outline(s,ov.boxes[i]);
+		return;
+	}
 	int n = ov.step == OV_STEPS && clip.y1 <= ov_top() ? 0 : ov_layout(list);
+	if (wm_space_outline && ov.step < OV_STEPS) {
+		for (int i = n-1; i >= 0; i--) ov_outline(s,ov_frame(list+i));
+		return;
+	}
 	Preview *selected = NULL;
 	for (int i = n-1; i >= 0; i--) {
 		if (list[i].win->id == ov.select) selected = list+i;
@@ -487,6 +532,10 @@ static void draw_overview(Rect clip)
 	if (ov.dragging) {
 		Win *w = wm_find(ov.pressed);
 		if (w && workspace_window(w)) {
+			if (wm_space_outline) {
+				ov_outline(s,ov.ghost);
+				return;
+			}
 			gfx_fill(s,ov.ghost,C_WHITE);
 			gfx_frame(s,ov.ghost,C_BLACK);
 			ov_thumbnail(s,w,rect_inset(ov.ghost,2),OV_GHOST);
@@ -535,7 +584,7 @@ static void ov_damage(Win *w, Rect damage)
 		Rect box = w->exclusive ? map : rect_inset(ov_miniature(w,map),1);
 		paint(rect_isect(map,ov_project(src,box,damage)));
 	}
-	if (w->space != space) return;
+	if (w->space != space || (wm_space_outline && ov.step < OV_STEPS)) return;
 	Preview list[MAX_WINDOWS];
 	int n = ov_layout(list);
 	for (int i = 0; i < n; i++)
@@ -544,7 +593,7 @@ static void ov_damage(Win *w, Rect damage)
 			paint(ov_project(src,box,damage));
 			break;
 		}
-	if (ov.dragging && ov.pressed == w->id)
+	if (!wm_space_outline && ov.dragging && ov.pressed == w->id)
 		paint(ov_project(src,rect_inset(ov.ghost,2),damage));
 }
 
@@ -573,7 +622,10 @@ static void ov_pointer(void)
 	if (ov.dragging) {
 		Rect old = ov.ghost;
 		ov.ghost = rect_make(x-40,y-24,80,48);
-		paint_pair(old,ov.ghost);
+		if (wm_space_outline) {
+			ov_paint_edges(old);
+			ov_paint_edges(ov.ghost);
+		} else paint_pair(old,ov.ghost);
 	} else if (!ov.pressed) {
 		Preview list[MAX_WINDOWS];
 		int n = ov_layout(list);
