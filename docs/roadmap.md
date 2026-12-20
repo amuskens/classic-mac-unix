@@ -71,20 +71,23 @@ system folders stay case-sensitive); and an ext4 root with journaling
 
 ### PowerPC and Mac OS 9 on the Quicksilver
 
-The [PowerPC lab](../platform/powerpc/classic/README.md) runs 9.2.1 with
-QEMU TCG on the 800 MHz G4. The 68k MacBox and Quadra baseline remain
-independent. Work toward native performance in this order.
+The [G4 lab CD](../platform/powerpc/classic/README.md#g4-kvm-and-performance-cd)
+includes a Book3S KVM kernel, a 7450-tuned TCG recovery path, the AltiVec
+indexed viewer and a separate original-video boot choice. The default is
+the Mac OS 9.2.1 snapshot. MacBench 5 on the physical G4 under optimized
+TCG scored 75 for Processor and 36 for Floating Point in one run.
 
-1. Keep a reproducible TCG control and compare each accelerated path on
-   the same guest workload. The optional G4 floating-point build passes
-   the initial arithmetic comparison.
-2. Test the experimental Book3S KVM kernel on the physical machine. Run
-   the reset-vector check as the desktop user before launching an OS.
-3. Establish an OS 9 cold boot from read-only media. Check the firmware
-   handoff, interrupts, display and keyboard before using a writable disk.
-4. Run MacBench 5 and timed Finder interactions on the same Quicksilver
-   under KVM and on bare Mac OS 9. Report CPU, floating point and display
-   separately. Keep TCG as the recovery path.
+1. Keep the TCG control and optimized build comparable. Repeat MacBench
+   and the Finder timing test on the installed system when changing either.
+2. Run `kvm-smoke` as the desktop user on the physical G4. The reset-vector
+   test has passed in the sandbox with both kernels.
+3. Check OS 9 cold boot from read-only media, including firmware handoff,
+   interrupts, keyboard and display. Confirm the BlueStone colour correction
+   on the actual monitor. KVM has reached OpenBIOS in the nested test.
+4. Use the disposable installed disk to compare TCG and KVM, then repeat
+   the workload under native Mac OS 9 on the same Quicksilver. Report CPU,
+   floating point and display separately. The independent 68k MacBox and
+   Quadra results remain separate.
 
 ### Hardware cards: where this can beat Classic
 

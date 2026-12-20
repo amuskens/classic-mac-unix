@@ -30,10 +30,17 @@ static uint64_t input(unsigned i)
     "mtfsf 255,%2\n\t" instruction "\n\tmffs %1" \
     : "=&f"(r.d), "=&f"(fpscr.d) : "f"(control.d), "f"(a.d), "f"(b.d), "f"(c.d))
 
+/* Reuse the left operand as the destination and request CR1 updates.
+ * Capture CR1 immediately, before the next C expression can change it. */
+#define RECORD(instruction) __asm__ volatile( \
+    "mtfsf 255,%3\n\t" instruction "\n\tmfcr %2\n\tmffs %1" \
+    : "+f"(a.d), "=&f"(fpscr.d), "=r"(cr) \
+    : "f"(control.d), "f"(b.d), "f"(c.d) : "cr1")
+
 int main(void)
 {
     for (unsigned op = 0; op < 5; op++) {
-        uint64_t values = 0, flags = 0;
+        uint64_t values = 0, flags = 0, record = 0;
         for (unsigned i = 0; i < 8192; i++) {
             fp a = {.bits=input(i)}, b = {.bits=input(i+1)}, c = {.bits=input(i+2)};
             fp control = {.bits=i / 2048}, r, fpscr;
@@ -46,9 +53,24 @@ int main(void)
             }
             values = values * 31 + r.bits;
             flags = flags * 31 + (uint32_t)fpscr.bits;
+            /* Repeat with an overlapping destination and the record bit. */
+            unsigned cr;
+            switch (op) {
+            case 0: RECORD("fadd. %0,%0,%4"); break;
+            case 1: RECORD("fsub. %0,%0,%4"); break;
+            case 2: RECORD("fmul. %0,%0,%4"); break;
+            case 3: RECORD("fdiv. %0,%0,%4"); break;
+            default: RECORD("fmadd. %0,%0,%4,%5"); break;
+            }
+            if (r.bits != a.bits) {
+                printf("alias mismatch op=%u case=%u\n", op, i);
+                return 1;
+            }
+            record = record * 31 + ((cr >> 24) & 15);
         }
-        printf("RESULT %u %016llx %016llx\n", op,
-               (unsigned long long)values, (unsigned long long)flags);
+        printf("RESULT %u %016llx %016llx %016llx\n", op,
+               (unsigned long long)values, (unsigned long long)flags,
+               (unsigned long long)record);
     }
     fflush(stdout);
     if (getpid() == 1) reboot(RB_POWER_OFF);

@@ -10,10 +10,13 @@ scratch=$(mktemp -d)
 kernel=/work/linux-6.18.68
 qemu=/work/qemu-7.2.20
 cleanup() {
+    if [ -f "$scratch/helper" ]; then cp "$scratch/helper" "$qemu/target/ppc/helper.h"; fi
+    if [ -f "$scratch/fpimpl" ]; then cp "$scratch/fpimpl" "$qemu/target/ppc/translate/fp-impl.c.inc"; fi
+    if [ -f "$scratch/offb" ]; then cp "$scratch/offb" "$kernel/drivers/video/fbdev/offb.c"; fi
     if [ -f "$scratch/fpu" ]; then cp "$scratch/fpu" "$qemu/target/ppc/fpu_helper.c"; fi
     if [ -f "$scratch/book3s" ]; then cp "$scratch/book3s" "$kernel/arch/powerpc/kvm/book3s.c"; fi
     if [ -f "$scratch/config" ]; then cp "$scratch/config" "$kernel/.config"; fi
-    rm -f "$scratch"/{config,book3s,fpu}
+    rm -f "$scratch"/{config,book3s,fpu,helper,fpimpl,offb}
     rmdir "$scratch"
 }
 trap cleanup EXIT
@@ -48,14 +51,21 @@ if [ "${G4_FP:-0}" = 1 ]; then
     patch -d "$qemu" -p1 --batch --forward < "$src/g4-fp.patch"
     ninja -j"${JOBS:-6}" qemu-system-ppc
     powerpc-linux-gnu-strip -o "$out/ppcfp" qemu-system-ppc
-    install "$src/fastfp" "$out/"
+    cp "$qemu/target/ppc/helper.h" "$scratch/helper"
+    cp "$qemu/target/ppc/translate/fp-impl.c.inc" "$scratch/fpimpl"
+    patch -d "$qemu" -p1 --batch --forward < "$src/fusion.patch"
+    ninja -j"${JOBS:-6}" qemu-system-ppc
+    powerpc-linux-gnu-strip -o "$out/ppcfuse" qemu-system-ppc
+    install "$src/fastfp" "$src/fastfuse" "$out/"
     powerpc-linux-gnu-gcc -Wall -O2 -mcpu=7450 -static -s "$src/check-fp.c" -o "$out/check-fp"
 fi
-make -C /src/desktop -j"${JOBS:-6}" DESK_CROSS=powerpc-linux-gnu- CPUFLAGS=-mcpu=powerpc \
-    OBJ=/work/desktop-g4 OUT=/work/g4test-bin
+make -C /src/desktop -j"${JOBS:-6}" DESK_CROSS=powerpc-linux-gnu- CPUFLAGS=-mcpu=7450 OPT=-O3 \
+    OBJ=/work/desktop-7450 OUT=/work/g4test-bin
 powerpc-linux-gnu-gcc -Wall -O3 -mcpu=7450 -static -s -I/src/desktop/src \
-    "$src/viewer.c" /work/desktop-g4/{deskc,gfx,clip,vt}.o -o "$out/viewer"
-install "$src/fast" "$src/classic" "$out/"
+    "$src/viewer.c" /work/desktop-7450/{deskc,gfx,clip,vt}.o -o "$out/viewer"
+powerpc-linux-gnu-gcc -Wall -O3 -mcpu=7450 -static -s "$src/check-indexed.c" -o "$out/check-indexed"
+powerpc-linux-gnu-gcc -Wall -O2 -mcpu=7450 -static -s "$src/finder-time.c" -o "$out/finder-time"
+install "$src/fast" "$src/classic" "$src/classic-time" "$out/"
 cd /work/linux-6.18.68
 # Use a private config and restore the shared kernel configuration afterwards.
 cp .config "$scratch/config"
@@ -68,6 +78,11 @@ grep -qx CONFIG_KVM_BOOK3S_32=y .config
 make -s -j"${JOBS:-6}" vmlinux
 cp .config "$out/kernel.config"
 powerpc-linux-gnu-strip -o "$out/vmlinux" vmlinux
+# Keep the original display driver available on the same disc.
+cp drivers/video/fbdev/offb.c "$scratch/offb"
+patch -p1 --batch --forward < "$src/../offb-bluestone-rv200.patch"
+make -s -j"${JOBS:-6}" vmlinux
+powerpc-linux-gnu-strip -o "$out/vmlinux-rv200" vmlinux
 cd "$out"
 if [ "${G4_FP:-0}" = 1 ]; then
     install "$src/test-fp" "$out/"

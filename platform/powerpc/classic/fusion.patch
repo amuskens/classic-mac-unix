@@ -1,0 +1,163 @@
+--- a/target/ppc/fpu_helper.c
++++ b/target/ppc/fpu_helper.c
+@@ -568,3 +568,4 @@
+ /* fadd - fadd. */
+-float64 helper_fadd(CPUPPCState *env, float64 arg1, float64 arg2)
++static inline float64 do_g4_fadd(CPUPPCState *env, float64 arg1,
++                                     float64 arg2, uintptr_t ra)
+ {
+@@ -578,3 +579,3 @@
+     if (unlikely(flags & float_flag_invalid)) {
+-        float_invalid_op_addsub(env, flags, 1, GETPC());
++        float_invalid_op_addsub(env, flags, 1, ra);
+     }
+@@ -584,2 +585,7 @@
+-
++
++float64 helper_fadd(CPUPPCState *env, float64 arg1, float64 arg2)
++{
++    return do_g4_fadd(env, arg1, arg2, GETPC());
++}
++
+ /* fadds - fadds. */
+@@ -597,3 +603,4 @@
+ /* fsub - fsub. */
+-float64 helper_fsub(CPUPPCState *env, float64 arg1, float64 arg2)
++static inline float64 do_g4_fsub(CPUPPCState *env, float64 arg1,
++                                     float64 arg2, uintptr_t ra)
+ {
+@@ -607,3 +614,3 @@
+     if (unlikely(flags & float_flag_invalid)) {
+-        float_invalid_op_addsub(env, flags, 1, GETPC());
++        float_invalid_op_addsub(env, flags, 1, ra);
+     }
+@@ -613,2 +620,7 @@
+-
++
++float64 helper_fsub(CPUPPCState *env, float64 arg1, float64 arg2)
++{
++    return do_g4_fsub(env, arg1, arg2, GETPC());
++}
++
+ /* fsubs - fsubs. */
+@@ -636,3 +648,4 @@
+ /* fmul - fmul. */
+-float64 helper_fmul(CPUPPCState *env, float64 arg1, float64 arg2)
++static inline float64 do_g4_fmul(CPUPPCState *env, float64 arg1,
++                                     float64 arg2, uintptr_t ra)
+ {
+@@ -646,3 +659,3 @@
+     if (unlikely(flags & float_flag_invalid)) {
+-        float_invalid_op_mul(env, flags, 1, GETPC());
++        float_invalid_op_mul(env, flags, 1, ra);
+     }
+@@ -652,2 +665,7 @@
+-
++
++float64 helper_fmul(CPUPPCState *env, float64 arg1, float64 arg2)
++{
++    return do_g4_fmul(env, arg1, arg2, GETPC());
++}
++
+ /* fmuls - fmuls. */
+@@ -677,3 +695,4 @@
+ /* fdiv - fdiv. */
+-float64 helper_fdiv(CPUPPCState *env, float64 arg1, float64 arg2)
++static inline float64 do_g4_fdiv(CPUPPCState *env, float64 arg1,
++                                     float64 arg2, uintptr_t ra)
+ {
+@@ -687,6 +706,6 @@
+     if (unlikely(flags & float_flag_invalid)) {
+-        float_invalid_op_div(env, flags, 1, GETPC());
++        float_invalid_op_div(env, flags, 1, ra);
+     }
+     if (unlikely(flags & float_flag_divbyzero)) {
+-        float_zero_divide_excp(env, GETPC());
++        float_zero_divide_excp(env, ra);
+     }
+@@ -696,2 +715,7 @@
+-
++
++float64 helper_fdiv(CPUPPCState *env, float64 arg1, float64 arg2)
++{
++    return do_g4_fdiv(env, arg1, arg2, GETPC());
++}
++
+ /* fdivs - fdivs. */
+@@ -835,2 +859,29 @@
+ }
++
++/* One TCG call per scalar double instruction. Read all inputs before
++ * updating the destination, which can alias any source. Preserve the
++ * translated return PC for both immediate and deferred FP exceptions. */
++void helper_g4_arith(CPUPPCState *env, uint32_t insn)
++{
++    uintptr_t ra = GETPC();
++    unsigned rd = (insn >> 21) & 31;
++    float64 a = env->vsr[(insn >> 16) & 31].VsrD(0);
++    float64 b = env->vsr[(insn >> 11) & 31].VsrD(0);
++    float64 c = env->vsr[(insn >> 6) & 31].VsrD(0);
++    float64 r;
++
++    set_float_exception_flags(0, &env->fp_status);
++    switch ((insn >> 1) & 31) {
++    case 0x15: r = do_g4_fadd(env, a, b, ra); break;
++    case 0x14: r = do_g4_fsub(env, a, b, ra); break;
++    case 0x19: r = do_g4_fmul(env, a, c, ra); break;
++    case 0x12: r = do_g4_fdiv(env, a, b, ra); break;
++    case 0x1d: r = do_fmadd(env, a, c, b, 0, ra); break;
++    default: g_assert_not_reached();
++    }
++    env->vsr[rd].VsrD(0) = r;
++    env->vsr[rd].VsrD(1) = 0;
++    helper_compute_fprf_float64(env, r);
++    do_float_check_status(env, true, ra);
++}
+-
++
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -77,2 +77,3 @@
+-
++
++DEF_HELPER_2(g4_arith, void, env, i32)
+ DEF_HELPER_1(float_check_status, void, env)
+--- a/target/ppc/translate/fp-impl.c.inc
++++ b/target/ppc/translate/fp-impl.c.inc
+@@ -32,2 +32,17 @@
+-
++
++/* Only FPU-enabled scalar doubles use this path. Keep CR1 update
++ * in translated code so that deferred exceptions still precede it. */
++static bool gen_g4_arith(DisasContext *ctx, int major, int minor)
++{
++    if (major != 0x3f || (minor != 0x15 && minor != 0x14 && minor != 0x19 &&
++                          minor != 0x12 && minor != 0x1d)) {
++        return false;
++    }
++    gen_helper_g4_arith(cpu_env, tcg_constant_i32(ctx->opcode));
++    if (unlikely(Rc(ctx->opcode))) {
++        gen_set_cr1_from_fpscr(ctx);
++    }
++    return true;
++}
++
+ /***                       Floating-Point arithmetic                       ***/
+@@ -44,2 +59,5 @@
+     }                                                                         \
++    if (gen_g4_arith(ctx, op1, op2)) {                                        \
++        return;                                                               \
++    }                                                                         \
+     t0 = tcg_temp_new_i64();                                                  \
+@@ -80,2 +98,5 @@
+     }                                                                         \
++    if (gen_g4_arith(ctx, op1, op2)) {                                        \
++        return;                                                               \
++    }                                                                         \
+     t0 = tcg_temp_new_i64();                                                  \
+@@ -111,2 +132,5 @@
+         return;                                                               \
++    }                                                                         \
++    if (gen_g4_arith(ctx, op1, op2)) {                                        \
++        return;                                                               \
+     }                                                                         \

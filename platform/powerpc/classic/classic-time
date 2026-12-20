@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+    quick|kvm-hd|tcg-hd|control-hd) ;;
+    *) echo "Usage: classic-time quick|kvm-hd|tcg-hd|control-hd" >&2; exit 1 ;;
+esac
+export CLASSIC_VIEWER=/opt/classic/finder-time
+exec /usr/bin/classic "$1"
