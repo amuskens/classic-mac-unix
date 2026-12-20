@@ -2,6 +2,7 @@
  * numeric values before choosing a snapshot or opening an overlay. */
 #define _GNU_SOURCE
 #include "boxsettings.h"
+#include "settings.h"
 #include "controls.h"
 #include "deskc.h"
 #include "finder.h"
@@ -28,7 +29,7 @@ static int valid_key(const char *s)
 }
 static int valid_ram(int n) { return n >= 2 && n <= 128; }
 static int valid_depth(int n) { return n == 8 || n == 16 || n == 32; }
-static int directory(void)
+int settings_directory(void)
 {
 	if (mkdir("/var/lib", 0755) && errno != EEXIST)
 		return -1;
@@ -45,7 +46,7 @@ static int directory(void)
 static Options load(const char *name, int legacy)
 {
 	Options o = {.ram = legacy >= 4 && valid_ram(legacy) ? legacy : 0}, tmp = {0};
-	int dir = directory();
+	int dir = settings_directory();
 	if (dir < 0)
 		return o;
 	int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -69,20 +70,10 @@ static Options load(const char *name, int legacy)
 }
 static int save(const char *name, Options o)
 {
-	int dir = directory();
-	if (dir < 0)
-		return -1;
-	int fd = openat(dir, "new", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-	int ok = fd >= 0 && dprintf(fd, o.priority ? "%d %d %d %d\n" : "%d %d %d\n",
-	                            o.ram, o.depth, o.shared, o.priority) > 0 && !fsync(fd);
-	if (fd >= 0 && close(fd))
-		ok = 0;
-	if (ok)
-		ok = !renameat(dir, "new", dir, name);
-	if (!ok)
-		unlinkat(dir, "new", 0);
-	close(dir);
-	return ok ? 0 : -1;
+	char text[64];
+	snprintf(text, sizeof text, o.priority ? "%d %d %d %d\n" : "%d %d %d\n",
+	         o.ram, o.depth, o.shared, o.priority);
+	return settings_save(name, text);
 }
 static int host_mb(void)
 {

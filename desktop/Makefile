@@ -12,7 +12,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = $(CPUFLAGS) -Os -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = $(CPUFLAGS) -static -pthread
-SRCS     = main.c controls.c snapshots.c netmount.c afp.c boxsettings.c terminal.c patterns.c finder.c finder_types.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
+SRCS     = main.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_types.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
 SRCS    += startup_disk.c startup_device.c startup_media.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
@@ -83,9 +83,9 @@ $(OBJ)/test_audio: src/test_audio.c src/controls.c src/gfx.c $(HDRS)
 $(OBJ)/test_display: src/test_display.c src/display.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_display.c src/display.c src/gfx.c
-$(OBJ)/test_render: src/test_render.c src/wm.c src/controls.c src/gfx.c src/startup.c $(HDRS)
+$(OBJ)/test_render: src/test_render.c src/dockprefs.c src/mission.c src/wm.c src/controls.c src/gfx.c src/startup.c $(HDRS)
 	@mkdir -p $(OBJ)
-	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/wm.c src/controls.c src/gfx.c src/startup.c
+	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/dockprefs.c src/mission.c src/wm.c src/controls.c src/gfx.c src/startup.c
 $(OBJ)/test_race: src/test_race.c src/wm.c src/controls.c src/gfx.c src/startup.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_race.c src/wm.c src/controls.c src/gfx.c src/startup.c

@@ -6,7 +6,7 @@
  *     incremental painting did (no stale or missing damage);
  *   - polled windows pick up changes in their buffer and translate palettes.
  *
- *   cc -O2 -o test_render test_render.c wm.c gfx.c && ./test_render OUTDIR
+ *   make -C desktop test
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +14,12 @@
 #include <sys/time.h>
 #include "wm.h"
 #include "finder.h"
+#include "mission.h"
+#include "dockprefs.h"
+#include "settings.h"
+
+static int preferences = -1;
+int settings_directory(void) { return dup(preferences); }
 
 static Surface scr;
 static int events, closes, commands[16], ncommands;
@@ -35,6 +41,16 @@ static int count_ev(Win *w, int kind, int code, int value)
 
 void plat_event(Win *w, struct desk_event *ev)
 {
+	if (w->kind == WK_DOCK) {
+		dock_prefs_event(w,ev);
+		if (ev->kind == DESK_EV_CLOSE) wm_free_server_window(w);
+		return;
+	}
+	if (w->kind == WK_MISSION) {
+		mission_event(w,ev);
+		if (ev->kind == DESK_EV_CLOSE) wm_free_server_window(w);
+		return;
+	}
 	events++;
 	if (ev->kind == DESK_EV_SCROLL) last_scroll = *ev;
 	if (ev->kind == DESK_EV_MOUSE_MOVE) last_move_event = *ev;
@@ -60,12 +76,13 @@ void plat_panel_open(const char *name) {}
 int plat_startup_palette(const uint8_t (*rgb)[3]) { return 0; }
 /* Model a framebuffer that sees only the rectangles actually presented. */
 static uint8_t visible[600][800];
-static unsigned submitted;
+static unsigned submitted, dock_pixels;
 void plat_present(Rect r)
 {
 	r = rect_isect(r, rect_make(0, 0, scr.w, scr.h));
 	if (rect_empty(r)) return;
 	submitted += (r.x1-r.x0) * (r.y1-r.y0);
+	if (r.y1 > scr.h-80) dock_pixels += (r.x1-r.x0) * (r.y1-r.y0);
 	for (int y = r.y0; y < r.y1; y++)
 		memcpy(&visible[y][r.x0], scr.pix + y*scr.stride + r.x0, r.x1-r.x0);
 }
@@ -723,6 +740,159 @@ static void press_at(int x, int y, uint32_t *t)
 	move_to(x, y, t);
 	wm_button(0, 1, ++*t);
 	wm_button(0, 0, ++*t);
+}
+
+static void test_mission_panel(const char *dir, uint32_t *clock)
+{
+	char path[] = "/tmp/desk-mission-XXXXXX";
+	if (!mkdtemp(path)) { CHECK(0, "create settings directory"); return; }
+	preferences = open(path,O_RDONLY|O_DIRECTORY);
+	uint32_t t = *clock;
+	mission_init(501);
+	mission_open();
+	Win *panel = wm_front();
+	CHECK(panel && panel->kind == WK_MISSION, "Mission Control panel opens");
+	mission_open();
+	CHECK(wm_front() == panel, "reuse the open panel");
+	shot(dir,"08c-mission-control");
+	/* Tab through the popups and select boxes, fast and no cache. */
+	int keys[] = {15,57,108,108,28, 15,57,102,28, 15,57,102,28};
+	for (unsigned i = 0; i < sizeof keys/sizeof keys[0]; i++)
+		wm_key(keys[i],1,0,0,++t);
+	CHECK(wm_mission.style == MISSION_AUTO, "edits wait for Save");
+	int x = panel->content.x0, y = panel->content.y0;
+	press_at(x+280,y+196,&t);
+	CHECK(wm_front() != panel && wm_mission.style == MISSION_BOXES &&
+	      wm_mission.frame_ms == 16 && !wm_mission.cache_kib, "save Mission Control preferences");
+	mission_init(502);
+	CHECK(wm_mission.style == MISSION_AUTO && wm_mission.cache_kib == 512, "per-user defaults");
+	mission_init(501);
+	CHECK(wm_mission.style == MISSION_BOXES && wm_mission.frame_ms == 16 &&
+	      !wm_mission.cache_kib, "load saved preferences");
+	wm_key(67,1,0,0,++t);
+	wm_tick(++t);
+	submitted = 0;
+	wm_tick(t += 15);
+	CHECK(!submitted, "fast outline waits for the selected interval");
+	wm_tick(++t);
+	CHECK(submitted && submitted < scr.w*scr.h/2, "saved fast outline advances at 16 ms");
+	wm_tick(t += 16);
+	wm_key(1,1,0,0,++t);
+	wm_tick(++t);
+	wm_tick(t += 100);
+	mission_open();
+	press_at(x+56,y+196,&t);
+	wm_key(1,1,0,0,++t);
+	CHECK(wm_mission.style == MISSION_BOXES, "Escape cancels reset");
+	mission_open();
+	press_at(x+56,y+196,&t);
+	int fd = preferences;
+	preferences = -1;
+	press_at(x+280,y+196,&t);
+	CHECK(wm_front()->kind == WK_MISSION && wm_mission.style == MISSION_BOXES,
+	      "failed save preserves settings and keeps panel open");
+	preferences = fd;
+	press_at(x+280,y+196,&t);
+	mission_init(501);
+	CHECK(wm_mission.style == MISSION_AUTO && wm_mission.cache_kib == 512 &&
+	      wm_mission.frame_ms == 26, "restore defaults");
+	CHECK(!settings_save("501-mission","2 0 2048\n"), "write invalid speed");
+	mission_init(501);
+	CHECK(wm_mission.style == MISSION_AUTO && wm_mission.frame_ms == 26, "reject invalid settings");
+	unlinkat(preferences,"501-mission",0);
+	close(preferences);
+	preferences = -1;
+	rmdir(path);
+	*clock = t;
+}
+
+static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
+{
+	char path[] = "/tmp/desk-dock-XXXXXX";
+	if (!mkdtemp(path)) { CHECK(0, "create Dock settings directory"); return; }
+	preferences = open(path,O_RDONLY|O_DIRECTORY);
+	uint32_t t = *clock;
+	int effects = wm_effects, W = scr.w, H = scr.h;
+	int top = (H-47)*W + W/2;
+	wm_effects = 0;
+	dock_prefs_init(501);
+	dock_prefs_open();
+	Win *panel = wm_front();
+	CHECK(panel->kind == WK_DOCK, "Dock preferences open");
+	int x = panel->content.x0, y = panel->content.y0;
+	press_at(x+25,y+64,&t);
+	move_to(20,40,&t);
+	shot(dir,"08d-dock-settings");
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "visibility changes wait for Save");
+	press_at(x+288,y+165,&t);
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "save overlap mode");
+	dock_prefs_init(502);
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "Dock preferences are per user");
+	dock_prefs_init(501);
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "reload overlap mode");
+	move_to(20,40,&t);
+	Win *w = wm_create(100,80,12,H-90,"Small",0,guest,W,NULL,WK_CLIENT);
+	CHECK(scr.pix[top] == C_BLACK, "window beside the Dock leaves it visible");
+	wm_move(w,W/2-50,H-47-81);
+	CHECK(scr.pix[top] == C_BLACK, "touching the Dock edge does not overlap");
+	wm_move(w,W/2-50,H-47-80);
+	CHECK(scr.pix[top+72] == C_WHITE, "one row of overlap hides Dock");
+	check_consistent("window enters Dock");
+	wm_move(w,W/2-50,H-90);
+	CHECK(scr.pix[top] == C_RED, "window occupies hidden Dock area");
+	move_to(W/2,H-1,&t);
+	CHECK(scr.pix[top] == C_BLACK, "edge reveal while overlapping");
+	move_to(20,40,&t);
+	CHECK(scr.pix[top] == C_RED, "overlap hides Dock after leaving edge");
+	wm_key(88,1,0,0,++t);
+	CHECK(scr.pix[top] == C_BLACK, "F12 keeps Dock visible over a window");
+	wm_key(88,1,0,0,++t);
+	CHECK(wm_dock_mode() == DOCK_OVERLAP && scr.pix[top] == C_RED, "F12 restores overlap mode");
+	wm_move(w,12,H-90);
+	CHECK(scr.pix[top] == C_BLACK, "moving beside Dock restores it");
+	check_consistent("window leaves Dock");
+	wm_move(w,W/2-50,H-90);
+	wm_key(50,1,0,DESK_MOD_META,++t);
+	CHECK(w->minimized && scr.pix[top] == C_BLACK, "minimized windows do not hide the Dock");
+	wm_select(w);
+	CHECK(!w->minimized && scr.pix[top] == C_RED, "restoring an overlapping window hides Dock");
+	wm_destroy(w);
+	w = wm_create(280,160,260,90,"Zoom",DESK_WF_GROW|DESK_WF_ZOOM,guest,W,NULL,WK_CLIENT);
+	press_at(w->content.x1-12,w->content.y0-10,&t);
+	CHECK(w->zoomed && scr.pix[top] == C_RED, "zoom into Dock area hides Dock");
+	press_at(w->content.x1-12,w->content.y0-10,&t);
+	CHECK(!w->zoomed && scr.pix[top] == C_BLACK, "restoring original size brings Dock back");
+	wm_destroy(w);
+	Win *app = wm_create(W,H,0,0,"Guest",DESK_WF_APP|DESK_WF_RAW,guest,W,NULL,WK_CLIENT);
+	struct desk_shape shape = {.count=2,.rects={{5,H-90,90,H},{W-90,H-90,W-5,H}}};
+	wm_shape(app,&shape);
+	CHECK(scr.pix[top] == C_BLACK, "Dock stays visible between guest windows");
+	shape.rects[0].right = W/2+20;
+	wm_shape(app,&shape);
+	CHECK(scr.pix[top] == C_RED, "moving guest surface hides Dock");
+	check_consistent("guest enters Dock");
+	shape.rects[0].right = 90;
+	wm_shape(app,&shape);
+	CHECK(scr.pix[top] == C_BLACK, "moving guest surface restores Dock");
+	check_consistent("guest leaves Dock");
+	dock_prefs_open();
+	press_at(x+24,y+88,&t);
+	wm_key(1,1,0,0,++t);
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "cancel Dock preference");
+	dock_prefs_open();
+	press_at(x+24,y+88,&t);
+	press_at(x+288,y+165,&t);
+	shape.rects[0].right = W/2+20;
+	wm_shape(app,&shape);
+	CHECK(wm_dock_mode() == DOCK_ALWAYS && scr.pix[top] == C_BLACK, "disable Dock hiding");
+	wm_destroy(app);
+	unlinkat(preferences,"501-dock",0);
+	close(preferences);
+	preferences = -1;
+	rmdir(path);
+	wm_set_dock_mode(DOCK_WINDOWS);
+	wm_effects = effects;
+	*clock = t;
 }
 
 /* Start on an empty second desktop. Drive the public input paths, including
@@ -1519,6 +1689,23 @@ int main(int argc, char **argv)
 	wm_open_panel("Startup Disk");
 	CHECK(ncommands >= 2 && commands[ncommands-2] == CMD_STARTUP_DISK &&
 	      commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk name resolves without a guest");
+	move_to(13,10,&t);
+	wm_button(0,1,++t);
+	move_to(70,60,&t);
+	move_to(205,60,&t);
+	move_to(245,220,&t);
+	wm_button(0,0,++t);
+	CHECK(ncommands && commands[ncommands-1] == CMD_MISSION, "Mission Control in Control Panels");
+	wm_open_panel("Mission Control");
+	CHECK(commands[ncommands-1] == CMD_MISSION, "Mission Control opens by name");
+	test_mission_panel(dir,&t);
+	move_to(13,10,&t);
+	wm_button(0,1,++t);
+	move_to(70,60,&t);
+	move_to(205,60,&t);
+	move_to(245,236,&t);
+	wm_button(0,0,++t);
+	CHECK(ncommands && commands[ncommands-1] == CMD_DOCK, "Dock in Control Panels");
 	wm_open_panel("MacTCP");
 	CHECK(commands[ncommands-1] == CMD_TCPIP, "direct MacTCP opens native TCP/IP");
 	wm_select(mac);
@@ -1676,6 +1863,7 @@ int main(int argc, char **argv)
 	CHECK(wm_front() == desk && pix[dock_top] == C_BLACK, "empty Space shows Dock");
 	guest = malloc(W * H);
 	memset(guest, C_RED, W * H);
+	test_dock_modes(dir,guest,&t);
 	/* The second Finder mouse-down creates the folder before mouse-up. */
 	move_to(W-40, 52, &t);
 	wm_button(0, 1, ++t);
@@ -1734,8 +1922,14 @@ int main(int argc, char **argv)
 	 * usable and the application stays out of the switcher. */
 	uint8_t *rest = malloc(W * 80);
 	memcpy(rest, pix + W*(H-80), W*80);
+	unsigned cycle_pixels = 0;
 	for (int k = 0; k < 20; k++) {
+		dock_pixels = 0;
 		wm_tick(t += 100);
+		cycle_pixels += dock_pixels;
+		CHECK(k < 16 ? dock_pixels > 0 && dock_pixels <= 32*38 : dock_pixels == 0,
+		      "bounce frame %d submits %u pixels",k,dock_pixels);
+		CHECK(!memcmp(visible,pix,sizeof visible), "present all changed bounce pixels");
 		if (k == 4 || k == 12) {
 			/* The 32-pixel tile rests seven pixels above the screen edge. */
 			int top = 0;
@@ -1745,6 +1939,8 @@ int main(int argc, char **argv)
 		}
 		check_consistent("bounce");
 	}
+	printf("Dock bounce: %u pixels per cycle\n",cycle_pixels);
+	CHECK(cycle_pixels == 32*(16*32+2*(18+9)), "bounce repaints only the swept icon area");
 	CHECK(!memcmp(rest, pix + W*(H-80), W*80), "launch icon returns to baseline");
 	int right = W/2;
 	while (right < W && pix[(H-47)*W+right] == C_BLACK) right++;
@@ -1759,6 +1955,34 @@ int main(int argc, char **argv)
 	check_dock_name(right-26, 3, "Trash");
 	move_to(20, 40, &t);
 	check_consistent("leave Dock while launching");
+	/* Replace a launcher's artwork in the middle of a hop, then force
+	 * narrow tiles. An old mask or scale must not survive the refresh. */
+	struct desk_dock_item launch_pin = {.name="Empty"};
+	memset(launch_pin.mask,255,sizeof launch_pin.mask);
+	memset(launch_pin.pixels,C_BLUE,sizeof launch_pin.pixels);
+	wm_pin(&launch_pin);
+	int launch_x = 0;
+	while (launch_x < W && pix[(H-44)*W+launch_x] != C_BLUE) launch_x++;
+	CHECK(launch_x < W, "pinned artwork replaces the bouncing placeholder");
+	wm_pin(&(struct desk_dock_item){0});
+	memset(launch_pin.pixels,C_RED,sizeof launch_pin.pixels);
+	wm_pin(&launch_pin);
+	CHECK(launch_x < W && pix[(H-44)*W+launch_x] == C_RED, "pin refresh invalidates bounce cache");
+	scr.w = 512;
+	for (int i = 1; i < 12; i++) {
+		snprintf(launch_pin.name,sizeof launch_pin.name,"Pin %d",i);
+		wm_pin(&launch_pin);
+	}
+	wm_redraw_all();
+	for (int k = 0; k < 20; k++) {
+		dock_pixels = 0;
+		wm_tick(t += 100);
+		CHECK(dock_pixels < 32*32, "compressed bounce uses scaled bounds");
+		check_consistent("compressed bounce");
+	}
+	scr.w = W;
+	wm_pin(&(struct desk_dock_item){0});
+	wm_redraw_all();
 	free(rest);
 	shape = (struct desk_shape){.count = 2, .rects = {{20, 30, 100, 200}, {140, 30, 200, 200}}};
 	wm_shape(app, &shape);
@@ -1797,6 +2021,19 @@ int main(int argc, char **argv)
 	wm_damage(app, rect_make(0, 0, W, H));
 	CHECK(memcmp(snapshot, pix, W * H), "visible windows update in Overview");
 	check_consistent("Overview card damage");
+	submitted = 0;
+	wm_damage(app, rect_make(105, 50, 20, 10));
+	CHECK(!submitted, "damage in a gap between guest windows skips Overview");
+	memcpy(snapshot, pix, W * H);
+	for (int y = 52; y < 62; y++) memset(guest + y * W + 36, C_RED, 12);
+	submitted = 0;
+	wm_damage(app, rect_make(36, 52, 12, 10));
+	printf("Overview: %u pixels for 12x10 guest damage\n", submitted);
+	CHECK(submitted && submitted <= 120 && memcmp(snapshot, pix, W * H),
+	      "small guest damage updates only matching preview pixels");
+	memcpy(snapshot, pix, W * H);
+	wm_damage(app, rect_make(0, 0, W, H));
+	CHECK(!memcmp(snapshot, pix, W * H), "partial preview refresh matches full resampling");
 	memset(guest, C_RED, W * H);
 	wm_key(1, 1, 0, 0, ++t);
 	for (int k = 0; k < 9; k++) wm_tick(t += 27);
@@ -1999,18 +2236,56 @@ int main(int argc, char **argv)
 	Win *home = wm_create(400, 240, 50, 80, "Home", finder_flags, guest, W, NULL, WK_CLIENT);
 	Win *docs = wm_create(400, 240, 80, 120, "Documents", finder_flags, guest, W, NULL, WK_CLIENT);
 	Win *term = wm_create(480, 250, 140, 180, "Terminal", DESK_WF_TERMINAL, guest, W, NULL, WK_CLIENT);
-	wm_effects = 1;
+	wm_space_outline = 1;
 	move_to(0, 0, &t);
 	wm_key(67, 1, 0, 0, ++t);
+	wm_tick(t += 27);
+	check_consistent("overlapping outline edges");
+	wm_key(1,1,0,0,++t);
+	wm_tick(t += 27);
+	check_consistent("reversing outline animation");
+	wm_tick(t += 27);
+	wm_mission = (MissionSettings){MISSION_INSTANT,26,0};
+	wm_key(67,1,0,0,++t);
 	memcpy(empty_overview,pix,W*H);
+	guest[0] ^= 0xff;
+	wm_redraw_all();
+	CHECK(memcmp(empty_overview,pix,W*H), "cache off reads the latest client pixels");
+	guest[0] ^= 0xff;
+	wm_key(1,1,0,0,++t);
+	CHECK(pix[19*W+15] == C_BLACK, "instant mode overrides automatic outlines");
+	wm_mission = MISSION_DEFAULTS;
+	wm_space_outline = 0;
+	wm_effects = 1;
+	wm_key(67, 1, 0, 0, ++t);
+	memcpy(empty_overview,pix,W*H);
+	unsigned transition_pixels = 0;
 	for (int k = 0; k < 9; k++) {
 		CHECK(k >= 7 || wm_timeout(t) <= 26, "overview redraw scheduled");
+		submitted = 0;
 		wm_tick(t += 27);
+		transition_pixels += submitted;
 		check_consistent("overview animation");
 	}
+	printf("Overview: %u pixels for opening ticks\n", transition_pixels);
+	CHECK(transition_pixels < 5*W*H, "animation skips the unchanged background");
 	CHECK(memcmp(empty_overview,pix,W*H), "overview spreads windows apart");
 	CHECK(pix[19*W+15] != C_BLACK, "overview hides the menu bar separator");
 	shot(dir,"13-overview");
+	memcpy(empty_overview,pix,W*H);
+	/* A client may write its next frame before sending damage. */
+	uint8_t saved_pixel = guest[0];
+	guest[0] ^= 0xff;
+	wm_redraw_all();
+	CHECK(!memcmp(empty_overview,pix,W*H), "clean cards and miniatures reuse cached pixels");
+	guest[0] = saved_pixel;
+	submitted = 0;
+	wm_key(15, 1, 0, 0, ++t);
+	printf("Overview: %u pixels for keyboard focus\n",submitted);
+	CHECK(submitted && submitted < 10000, "keyboard focus repaints only the preview border");
+	check_consistent("overview focus ring");
+	move_to(1, 1, &t);
+	move_to(0, 0, &t);
 	int saved_bits = gfx_screen_bits;
 	scr.w = 512;
 	scr.h = 342;
@@ -2055,7 +2330,50 @@ int main(int argc, char **argv)
 		check_consistent("expanding Space 2");
 	}
 	CHECK(wm_front() == term, "Space preview activates its front window");
+	/* Low-overhead F9 moves high-contrast outlines and draws content
+	 * only at rest. A forced repaint must reproduce every moving edge. */
 	wm_effects = 0;
+	wm_space_outline = 1;
+	move_to(0,0,&t);
+	wm_key(67,1,0,0,++t);
+	memcpy(empty_overview,pix,W*H);
+	submitted = 0;
+	wm_tick(t += 27);
+	printf("Overview: %u pixels for an outline tick\n", submitted);
+	CHECK(submitted && submitted < W*H/10 && memcmp(empty_overview,pix,W*H),
+	      "low-overhead overview advances just the box edges");
+	check_consistent("opening overview outlines");
+	wm_tick(t += 27);
+	check_consistent("second overview outline tick");
+	wm_tick(t += 27);
+	check_consistent("settled low-overhead overview");
+	move_to(W/2,H/2,&t);
+	wm_button(0,1,++t);
+	move_to(W/2+56,H/2,&t);
+	CHECK(pix[(H/2-24)*W+W/2+56] == C_BLACK &&
+	      pix[(H/2-23)*W+W/2+56] == C_WHITE, "drag preview uses contrasting outlines");
+	move_to(W/2+80,H/2+10,&t);
+	check_consistent("moving drag outline");
+	wm_button(0,0,++t);
+	wm_key(1,1,0,0,++t);
+	wm_tick(t += 27);
+	check_consistent("closing overview outline");
+	wm_tick(t += 27);
+	check_consistent("moving closing outline");
+	wm_tick(t += 27);
+	CHECK(pix[19*W+15] == C_BLACK, "outline transition restores desktop");
+	wm_key(67,1,0,0,++t);
+	wm_tick(t += 27);
+	wm_tick(t += 200);
+	press_at(110,60,&t);
+	wm_tick(t += 27);
+	check_consistent("expanding Space outline");
+	wm_tick(t += 27);
+	check_consistent("moving Space outline");
+	wm_tick(t += 27);
+	CHECK(wm_front() != term, "outline switches away from the terminal Space");
+	wm_key(3,1,0,DESK_MOD_CTRL,++t);
+	wm_space_outline = 0;
 	wm_destroy(term);
 	wm_destroy(home);
 	test_mac_spaces(dir, guest, desk, &t);

@@ -1230,11 +1230,14 @@ window, including a Finder folder, hides it so windows can use the bottom
 of the screen. Closing or minimizing the last window brings it back. A
 MacBox with no visible windows leaves the Dock visible on an empty desktop.
 
+In [Control Panels > Dock](control-panels.md#dock), choose to hide the
+Dock only when a window overlaps it, keep it visible, or use the default
+behavior. Save stores the choice for your account.
+
 Move the pointer or drag an item to the bottom edge to reveal the Dock.
-Move up away from the Dock to hide it again. To keep it on screen, choose
-Keep Dock Visible from a Dock icon's menu. Choose Hide Dock with Windows
-to restore automatic hiding. Command-Option-D or F12 switches between
-these two modes for the current session.
+Move up away from the Dock to hide it again. A Dock icon's menu,
+Command-Option-D or F12 switches between always visible and the last
+hiding mode for the current session.
 
 Click Finder to raise a folder in this Space, restore a minimized folder,
 or open Everything when none are open. Window Overview and Terminal follow
@@ -1291,8 +1294,13 @@ and its palettes move as one unit. Closed and preloading apps stay hidden.
   the first nine Spaces. Add Shift to move the front window between
   ordinary desktops. Ctrl+Left and Ctrl+Right switch to adjacent Spaces.
 
-Transitions use integer scaling and skip late frames. They share the Dock's
-thumbnail renderer and respect the desktop's DESK_NO_EFFECTS setting.
+Use [Control Panels > Mission Control](control-panels.md#mission-control) to
+choose the animation, speed and preview cache limit. Transitions use integer
+scaling and skip late frames. In Automatic mode on the low-overhead
+Quadra image, F9, returning to a window, switching Spaces from the overview
+and dragging a preview use black-and-white outlines. Window images appear
+once the overview settles. Set DESK_NO_SPACE_OUTLINE alongside DESK_NO_EFFECTS
+to switch immediately without outlines.
 
 ### MacBox Spaces
 

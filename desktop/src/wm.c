@@ -118,6 +118,14 @@ static int tcp_name(const char *s)
 
 void wm_open_panel(const char *name)
 {
+	if (!strcasecmp(name, "Dock")) {
+		plat_command(CMD_DOCK);
+		return;
+	}
+	if (!strcasecmp(name, "Mission Control")) {
+		plat_command(CMD_MISSION);
+		return;
+	}
 	if (!strcasecmp(name, "Startup Disk")) {
 		plat_command(CMD_STARTUP_DISK);
 		return;
@@ -325,6 +333,7 @@ static int finder_capture(Win *old, Win *next)
 }
 static int close_pressed;
 static void clamp_origin(Win *w, int *x, int *y);
+MissionSettings wm_mission = MISSION_DEFAULTS;
 int wm_effects = 1;
 int wm_space_outline;
 enum { ZOOM_STEPS = 7, TRAIL = 3, FRAME_MS = 21, FLASH_MS = 42 };
@@ -1009,6 +1018,16 @@ static void draw_window(Win *w, Rect clip)
 }
 
 /* MacBox launch animation and optional application splash. */
+/* Two hops and a pause. Each entry supplies both the new height and
+ * the union of the old and new icon bounds, relative to its resting slot. */
+#define HOP(a,b) {b, (a) > (b) ? (a) : (b), (a) > (b) ? (a)-(b) : (b)-(a)}
+static const struct { uint8_t rise, upper, travel; } bounce[] = {
+	HOP(0,0), HOP(0,6), HOP(6,12), HOP(12,15), HOP(15,17), HOP(17,18),
+	HOP(18,17), HOP(17,15), HOP(15,12), HOP(12,6), HOP(6,0),
+	HOP(0,4), HOP(4,8), HOP(8,9), HOP(9,8), HOP(8,4), HOP(4,0),
+	HOP(0,0), HOP(0,0), HOP(0,0)
+};
+#undef HOP
 static unsigned animation;
 static uint32_t next_frame;
 static int launch_period(void) { return wm_effects ? 65 : 500; }
@@ -1056,7 +1075,7 @@ static Rect icon_area(Win *w)
 
 typedef struct { Rect r; int what; Win *w; } Piece;	/* what: 0 menu, 1 bar, 2 shadow, 3 window */
 
-static int layer_pieces(Piece *p, int max)
+static int layer_pieces(Piece *p, int max, Dock *dock)
 {
 	/* Overview owns the entire display, including the menu bar and clock. */
 	if (overview) {
@@ -1077,14 +1096,12 @@ static int layer_pieces(Piece *p, int max)
 		p[n++] = (Piece){ { b.x0 + 2, b.y1, b.x1, b.y1 + 1 }, 2, NULL };
 	}
 	p[n++] = (Piece){ { 0, 0, wm_screen->w, MENUBAR_H }, 1, NULL };
-	if (show_dock()) {
-		Dock d;
-		dock_layout(&d);
-		p[n++] = (Piece){d.box, 7, NULL};
-		if (!rect_empty(d.lift))
-			p[n++] = (Piece){d.lift, 7, NULL};
-		if (!rect_empty(d.tip))
-			p[n++] = (Piece){d.tip, 7, NULL};
+	if (dock) {
+		p[n++] = (Piece){dock->box, 7, NULL};
+		if (!rect_empty(dock->lift))
+			p[n++] = (Piece){dock->lift, 7, NULL};
+		if (!rect_empty(dock->tip))
+			p[n++] = (Piece){dock->tip, 7, NULL};
 	}
 	Win *launch = starting();
 	if (launch) {
@@ -1114,7 +1131,7 @@ static void clear_direct(Rect r)
 			memset(wm_rgb + y * wm_screen->w + r.x0, 0, (r.x1 - r.x0) * sizeof *wm_rgb);
 }
 
-static void draw_piece(Piece *p, Rect clip)
+static void draw_piece(Piece *p, Rect clip, Dock *dock)
 {
 	switch (p->what) {
 	case 0: draw_menu(clip, &menus[open_menu]); break;
@@ -1123,7 +1140,7 @@ static void draw_piece(Piece *p, Rect clip)
 		draw_overview(clip);
 		break;
 	case 7:
-		draw_dock(clip);
+		draw_dock(dock,clip);
 		break;
 	case 5: draw_menu(clip, &panels); break;
 	case 1: draw_menubar(clip); break;
@@ -1133,7 +1150,9 @@ static void draw_piece(Piece *p, Rect clip)
 	}
 }
 
-static void paint(Rect r)
+/* One layout serves every clipped piece of a paint, including the part
+ * of a bouncing icon that extends above the Dock. */
+static void paint_layers(Rect r, Dock *dock)
 {
 	if (private_panel || startup || fullscreen) return;
 	static Region rem;
@@ -1147,13 +1166,13 @@ static void paint(Rect r)
 	if (had_outline)
 		outline_hide();
 	clear_direct(r);
-	int n = layer_pieces(pieces, sizeof pieces / sizeof pieces[0]);
+	int n = layer_pieces(pieces, sizeof pieces / sizeof pieces[0], dock);
 	region_set(&rem, r);
 	for (int i = 0; i < n && rem.n; i++) {
 		for (int k = 0; k < rem.n; k++) {
 			Rect x = rect_isect(rem.r[k], pieces[i].r);
 			if (!rect_empty(x))
-				draw_piece(&pieces[i], x);
+				draw_piece(&pieces[i], x, dock);
 		}
 		region_subtract(&rem, pieces[i].r);
 		if (rem.overflow)
@@ -1167,7 +1186,7 @@ static void paint(Rect r)
 			Rect x = rect_isect(r, pieces[i].r);
 			if (!rect_empty(x)) clear_direct(x);
 			if (!rect_empty(x))
-				draw_piece(&pieces[i], x);
+				draw_piece(&pieces[i], x, dock);
 		}
 	} else {
 		for (int k = 0; k < rem.n; k++)
@@ -1177,6 +1196,16 @@ static void paint(Rect r)
 	if (had_outline)
 		outline_show(ol);
 	screen_end(r);
+}
+
+static void paint(Rect r)
+{
+	if (private_panel || startup || fullscreen) return;
+	if (!rect_empty(rect_isect(r,dock_area())) && show_dock()) {
+		Dock d;
+		dock_layout(&d);
+		paint_layers(r,&d);
+	} else paint_layers(r,NULL);
 }
 
 static void full_paint(Rect r)
@@ -1498,7 +1527,7 @@ static void toggle_mac(Win *w)
 /* Focus changes affect the title, not the backing pixels. */
 static void paint_title(Win *w)
 {
-	if (w->flags & (DESK_WF_DESKTOP | DESK_WF_APP)) return;
+	if (overview || (w->flags & (DESK_WF_DESKTOP | DESK_WF_APP))) return;
 	Rect r = win_frame(w);
 	r.y1 = w->content.y0;
 	paint(r);
@@ -1645,7 +1674,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 			outline_show(rect_union(motion.from, motion.to));
 		} else motion_start(win->origin, win_frame(win), win->id);
 	}
-	if (motion.reveal_id != win->id) paint(win_bounds(win));
+	if (!overview && motion.reveal_id != win->id) paint(win_bounds(win));
 	send_simple(win, DESK_EV_ACTIVATE);
 	if (redraw) wm_redraw_all();
 	update_cursor_visibility();
@@ -1671,7 +1700,8 @@ void wm_launch_space(Win *w)
 void wm_destroy(Win *w)
 {
 	int was_front = w == wm_front();
-	int redraw = fullscreen == w || (w->exclusive && (was_front || overview));
+	if (overview) ov_forget(w->id);
+	int redraw = fullscreen == w || (w->exclusive && was_front && !overview);
 	if (motion.expand_id == w->id) { motion.expand_id = 0; motion_finish(); }
 	if (w == fullscreen) leave_fullscreen();
 	if (w->exclusive) remove_space(w->space);
@@ -1703,7 +1733,7 @@ void wm_destroy(Win *w)
 		tracking = TR_NONE;
 		track_win = NULL;
 	}
-	paint(b);
+	if (!overview) paint(b);
 	if (was_front && wm_front()) {
 		paint_title(wm_front());
 		send_simple(wm_front(), DESK_EV_ACTIVATE);
@@ -1749,10 +1779,11 @@ void wm_select(Win *w)
 		paint_title(old);
 	}
 	resume_space();
-	if (changed_space || was_full || overview)
-		wm_redraw_all();
-	else
-		repaint_content(w);
+	/* appmenu_update redraws the regrouped overview once. */
+	if (!overview) {
+		if (changed_space || was_full) wm_redraw_all();
+		else repaint_content(w);
+	}
 	send_simple(w, DESK_EV_ACTIVATE);
 	update_cursor_visibility();
 	appmenu_update();
@@ -1815,6 +1846,8 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) return;
 	int preview = shape->h.type == DESK_PREVIEW;
 	if (preview && (w->phase != WM_STARTING || shape->count > 1 || shape->closing)) return;
+	if (overview) ov_forget(w->id);
+	int dock_hidden = autohide == DOCK_OVERLAP && dock_auto_hidden();
 	Rect old = window_area(w), current = {0};
 	Rect prev[DESK_RECTS];
 	int before = w->phase == WM_VISIBLE && !shape->closing ? w->nrects : 0;
@@ -1867,7 +1900,9 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 				send_simple(w, DESK_EV_ACTIVATE);
 				appmenu_update();
 			} else wm_select(w);
-		} else if (autohide && !preview && here(w) &&
+		} else if (autohide == DOCK_OVERLAP && !preview && here(w)) {
+			dock_after_move(dock_hidden);
+		} else if (autohide == DOCK_WINDOWS && !preview && here(w) &&
 		           rect_empty(old) != rect_empty(current)) {
 			/* The last Mac document can close while the guest stays
 			 * running. Its next window can appear without a focus change. */
@@ -1902,7 +1937,7 @@ void wm_damage(Win *w, Rect r)
 	if (startup && (w->flags & DESK_WF_DESKTOP) && !rect_empty(r)) desktop_ready = 1;
 	if (rect_empty(r) || w->id == motion.reveal_id) return;
 	if (w == fullscreen) { full_paint(rect_offset(r,w->content.x0,w->content.y0)); return; }
-	if (overview) ov_damage(w);
+	if (overview) ov_damage(w,r);
 	else if (here(w)) paint(rect_isect(w->content, rect_offset(r, w->content.x0, image_top(w))));
 }
 
@@ -1933,7 +1968,7 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 		if (w->lut[i] != i)
 			w->lut_identity = 0;
 	if (fullscreen == w) full_paint(w->content);
-	else if (overview) ov_damage(w);
+	else if (overview) ov_damage(w,rect_make(0,0,w->bw,w->bh));
 	else if (w->flags & DESK_WF_APP) repaint_content(w);
 	else if (here(w) && !w->phase && !w->shaded) paint(w->content);
 }
@@ -1960,8 +1995,10 @@ void wm_move(Win *w, int x, int y)
 	if (fullscreen == w) { leave_fullscreen(); wm_redraw_all(); }
 	if (w->flags & (DESK_WF_APP | DESK_WF_DESKTOP)) return;
 	clamp_origin(w, &x, &y);
+	int dock_hidden = autohide == DOCK_OVERLAP && dock_auto_hidden();
 	Rect old = win_bounds(w);
 	w->content = rect_make(x, y, w->bw, w->bh);
+	dock_after_move(dock_hidden);
 	paint_pair(old, win_bounds(w));
 	update_cursor_visibility();
 }
@@ -2071,7 +2108,7 @@ static void appmenu_update(void)
 		menu_close();
 		update_cursor_visibility();
 	}
-	if ((overview || desktop_window()) && wm_screen) {
+	if ((overview || desktop_window()) && wm_screen && !ov.finishing) {
 		dock_refresh_hover();
 		paint(overview ? screen_rect() : dock_area());
 	}
@@ -2095,7 +2132,7 @@ static void appmenu_update(void)
 		return;
 	snprintf(appmenu_name, sizeof appmenu_name, "%s", t);
 	menus[WINMENU].trect = appmenu_trect();
-	paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
+	if (!overview) paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 }
 
 /* Command-Tab: bring the next window of the Application menu's order to
@@ -2159,6 +2196,8 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"Snapshots...", CMD_SNAPSHOTS, 1};
 	panels.items[panels.n++] = (MenuItem){"Remote Access...", CMD_REMOTE, 1};
 	panels.items[panels.n++] = (MenuItem){"Startup Disk...", CMD_STARTUP_DISK, 1};
+	panels.items[panels.n++] = (MenuItem){"Mission Control...", CMD_MISSION, 1};
+	panels.items[panels.n++] = (MenuItem){"Dock...", CMD_DOCK, 1};
 	place_menu(&panels, parent.x1, parent.y0 - 1, width, wm_screen->h - 1);
 	submenu = 1;
 	paint(rect_inset(panels.box, -1));
@@ -2754,6 +2793,7 @@ static void choose_space(int next, int move)
 	}
 	Win *front = wm_front();
 	if (old != front && old) send_simple(old, DESK_EV_DEACTIVATE);
+	if (overview) ov_forget(0);
 	overview = reveal = 0;
 	resume_space();
 	if (old != front && front) send_simple(front, DESK_EV_ACTIVATE);
@@ -2770,8 +2810,14 @@ static void ov_open(void)
 	ov.destination = ov.target = hover = -1;
 	ov_reveal(space);
 	overview = 1;
-	ov.direction = wm_effects ? 1 : 0;
-	ov.step = wm_effects ? 1 : OV_STEPS;
+	/* Keep one configuration throughout the transition and drag. */
+	ov.style = wm_mission.style;
+	if (ov.style == MISSION_AUTO)
+		ov.style = wm_space_outline ? MISSION_BOXES : wm_effects ? MISSION_IMAGES : MISSION_INSTANT;
+	ov.frame_ms = wm_mission.frame_ms;
+	ov.budget = (size_t)wm_mission.cache_kib * 1024;
+	ov.direction = ov.style != MISSION_INSTANT;
+	ov.step = ov.direction ? 1 : OV_STEPS;
 	update_cursor_visibility();
 	wm_redraw_all();
 }
@@ -2788,8 +2834,11 @@ static void ov_finish(void)
 	}
 	if (w && workspace_window(w) && w->space == space) {
 		w->shaded = 0;
+		ov.finishing = 1;
 		wm_select(w);
+		ov.finishing = 0;
 	}
+	ov_forget(0);
 	overview = 0;
 	resume_space();
 	update_cursor_visibility();
@@ -2801,7 +2850,7 @@ static void ov_close(Win *w)
 	ov.select = w ? w->id : 0;
 	ov.pressed = ov.dragging = ov.focus = 0;
 	ov.target = -1;
-	if (wm_effects && ov.step > 1) {
+	if (ov.style != MISSION_INSTANT && ov.step > 1) {
 		ov.direction = -1;
 		ov.next = 0;
 	} else ov_finish();
@@ -2810,20 +2859,60 @@ static void ov_close(Win *w)
 static void ov_tick(uint32_t now)
 {
 	if (!overview || !ov.direction || (ov.next && (int32_t)(now-ov.next) < 0)) return;
-	unsigned late = ov.next ? (now-ov.next)/OV_MS : 0;
+	unsigned late = ov.next ? (now-ov.next)/ov.frame_ms : 0;
 	int advance = late >= OV_STEPS ? OV_STEPS : 1+(int)late;
-	ov.next = now + OV_MS;
-	ov.step += ov.direction*advance;
+	ov.next = now + ov.frame_ms;
+	int previous = ov.step;
+	ov.step += ov.direction*advance*(ov.style == MISSION_BOXES ? 3 : 1);
 	if (ov.step <= 0) {
 		ov_finish();
 		return;
 	}
+	/* On departure remove the labels, highlights and any drag outline.
+	 * An expanding Space replaces the whole field on its first frame. */
+	if (previous == OV_STEPS) {
+		paint(screen_rect());
+		return;
+	}
+	if (!rect_empty(space_box(ov.destination))) {
+		if (ov.style == MISSION_BOXES) {
+			ov_paint_edges(ov_expansion(previous));
+			ov_paint_edges(ov_expansion(ov.step));
+		} else paint(ov_expansion(ov.step));
+		return;
+	}
+	Preview list[MAX_WINDOWS];
+	int n = ov_layout(list);
+	Rect damage = {0};
 	if (ov.step >= OV_STEPS) {
 		ov.step = OV_STEPS;
 		ov.direction = 0;
-		ov_pointer();
+		ov.focus = ov_hit(list,n,wm_ptr_x,wm_ptr_y);
+		ov.target = ov_space_at(wm_ptr_x,wm_ptr_y);
+		if (ov.target >= 0) paint(rect_inset(space_box(ov.target),-3));
+		if (!n) damage = rect_make(wm_screen->w/2-76,(wm_screen->h+ov_top())/2-11,152,22);
 	}
-	paint(screen_rect());
+	/* Restore the old edges and draw the new ones from the same layout.
+	 * With many windows a single pass avoids hundreds of tiny presents. */
+	if (ov.style == MISSION_BOXES && ov.step < OV_STEPS && n <= OV_EDGE_LIMIT) {
+		for (int i = 0; i < n; i++) ov.boxes[i] = ov_frame(list+i);
+		ov.nboxes = n;
+		for (int i = 0; i < n; i++) {
+			ov_paint_edges(ov_frame_at(list+i,previous));
+			ov_paint_edges(ov.boxes[i]);
+		}
+		ov.nboxes = 0;
+		return;
+	}
+	/* Cover both positions, including shadows and the final group labels.
+	 * The rest of the background and Space strip stay in place. */
+	for (int i = 0; i < n; i++) {
+		Rect a = ov_frame_at(list+i,previous), b = ov_frame(list+i);
+		damage = rect_union(damage,rect_inset(rect_union(a,b),-3));
+		if (ov.step == OV_STEPS && list[i].count)
+			damage = rect_union(damage,rect_inset(list[i].group,-1));
+	}
+	paint(damage);
 }
 
 static void ov_button(int down)
@@ -3899,7 +3988,13 @@ int wm_timeout(uint32_t now)
 		int d = (int)(flash.next - now);
 		if (d < t) t = d < 0 ? 0 : d;
 	}
-	if (starting() && frame_delay(now) < t) t = frame_delay(now);
+	/* A hidden launch tile needs no timer wakeup. A visible splash still
+	 * needs its independent refresh even during the pause between hops. */
+	Win *launch = starting();
+	if (launch && !overview && !fullscreen && (launch->nrects || show_dock())) {
+		int delay = frame_delay(now);
+		if (delay < t) t = delay;
+	}
 	/* An outline suspends polling until the next drag or animation event. */
 	if (tracking == TR_DRAG || motion.step) return t;
 	for (int i = 0; i < wm_nwins; i++) {
@@ -3972,14 +4067,16 @@ void wm_tick(uint32_t now)
 		}
 	}
 	Win *launch = starting();
-	if (launch && !frame_delay(now)) {
+	if (launch && !overview && !fullscreen && !frame_delay(now)) {
 		next_frame = now + launch_period();
-		animation++;
-		if (show_dock()) {
+		if (++animation == sizeof bounce / sizeof bounce[0]) animation = 0;
+		if (bounce[animation].travel && show_dock()) {
 			Dock d;
 			dock_layout(&d);
-			int x = tile_center(&d, d.launch);
-			paint(rect_make(x - 16, d.box.y0 - 32, 32, 79));
+			int size = launch_size(&d);
+			int x = tile_center(&d,d.launch) - size/2;
+			int y = d.box.y1 - 7 - size - bounce[animation].upper;
+			if (size > 0) paint_layers(rect_make(x,y,size,size+bounce[animation].travel),&d);
 		}
 		if (launch->nrects) paint(launch->rects[0]);
 	}

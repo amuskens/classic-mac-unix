@@ -59,6 +59,39 @@ back. Quit individual apps normally. Shut down the main Mac to reclaim its
 memory. Installers and shortcuts to private disks need their own Mac.
 Direct `macbox-app` invocations always request a private launch.
 
+## Dock
+
+Open **Apple menu > Control Panels > Dock**, select a visibility option
+and click **Save**. The change applies immediately and is saved for your
+account.
+
+- **Hide when any window is open** is the default. The Dock returns when
+  you minimize or close the last window on the current Space.
+- **Hide only when a window overlaps the Dock** leaves the Dock visible
+  until a window covers part of it. Moving the window away reveals the
+  Dock again. Windows beside the Dock can still use the bottom edge.
+- **Always show the Dock** turns off automatic hiding on the desktop.
+  Fullscreen Macs and Mission Control still use the entire display.
+
+Move the pointer to the bottom edge to reveal a hidden Dock. Press **F12**
+or **Command-Option-D** to toggle between always visible and the last
+hiding mode for this session. These shortcuts leave the saved choice intact.
+
+## Mission Control
+
+Open **Apple menu > Control Panels > Mission Control**. Choose **Save**, then
+press **F9** to try the changes. Each user has separate settings. Choose
+**Defaults** and then **Save** to restore Automatic, Normal and 512 KB.
+
+- **Animation** determines how previews move. Automatic follows the desktop
+  profile. The low-overhead Quadra profile uses Bounding boxes. Choose
+  Window images for animated previews or Instant to skip transitions.
+- **Speed** offers Fast, Normal and Slow. Instant ignores speed.
+- **Preview cache** limits the RAM used for scaled window images while
+  Mission Control is open. Choose Off, 128 KB, 256 KB, 512 KB, 1 MB or
+  2 MB. Images that do not fit are drawn directly. Closing Mission Control
+  frees the cache.
+
 ## Sound
 
 ### Quadra speaker (experimental)

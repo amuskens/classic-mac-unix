@@ -18,7 +18,7 @@
 
 struct Client;
 
-enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX, WK_REMOTE };
+enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX, WK_REMOTE, WK_MISSION, WK_DOCK };
 enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN, WM_PRELOADING };
 #define WM_BOOT_MAC 0x400 /* internal only, never accepted from a client */
 
@@ -68,7 +68,7 @@ typedef struct Win {
 enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
        CMD_REMOTE, CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_AUDIO,
-       CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_STARTUP_DISK,
+       CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_STARTUP_DISK, CMD_MISSION, CMD_DOCK,
        CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
@@ -81,12 +81,21 @@ extern Surface *wm_screen;
 extern uint32_t *wm_rgb;
 extern int wm_ptr_x, wm_ptr_y;
 
+enum { DOCK_ALWAYS, DOCK_WINDOWS, DOCK_OVERLAP };
+int wm_dock_mode(void);
+void wm_set_dock_mode(int mode);
 void wm_pin(const struct desk_dock_item *item);
 void dock_emblem(uint8_t *pixels);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
+enum { MISSION_AUTO, MISSION_IMAGES, MISSION_BOXES, MISSION_INSTANT };
+typedef struct {
+	int style, frame_ms, cache_kib;
+} MissionSettings;
+#define MISSION_DEFAULTS ((MissionSettings){MISSION_AUTO, 26, 512})
+extern MissionSettings wm_mission;
 extern int wm_effects;
-extern int wm_space_outline; /* lightweight expansion on low-overhead images */
+extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
 int wm_fullscreen(const Win *w);
 void wm_init(Surface *screen);

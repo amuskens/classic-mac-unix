@@ -2,8 +2,12 @@
  * names. All thumbnail reads stay inside the server-sized client buffers. */
 #define PINS 12
 static struct desk_dock_item pinned[PINS];
-static int npins, overview, autohide = 1, reveal, hover = -1;
+static int npins, overview, reveal, hover = -1;
+static int autohide = DOCK_WINDOWS, last_hiding = DOCK_WINDOWS;
+static Rect dock_footprint;
+static int dock_screen_width;
 static void paint(Rect r);
+static void paint_pair(Rect a, Rect b);
 static void update_cursor_visibility(void);
 
 static Win *desktop_window(void)
@@ -21,13 +25,7 @@ static int workspace_window(Win *w)
 	       (!(w->flags & DESK_WF_APP) || w->nrects || w->exclusive);
 }
 
-static int dock_auto_hidden(void)
-{
-	if (autohide)
-		for (int i = 0; i < wm_nwins; i++)
-			if (here(wm_wins[i]) && workspace_window(wm_wins[i])) return 1;
-	return 0;
-}
+static int dock_auto_hidden(void);
 
 static int show_dock(void)
 {
@@ -39,16 +37,27 @@ static int dock_hit(int x, int y);
 /* A refresh can move a different tile under a stationary pointer. */
 static void dock_refresh_hover(void)
 {
+	dock_footprint = (Rect){0};
 	hover = tracking == TR_NONE ? dock_hit(wm_ptr_x, wm_ptr_y) : -1;
 }
 
-static void dock_toggle_hiding(void)
+int wm_dock_mode(void) { return autohide; }
+
+void wm_set_dock_mode(int mode)
 {
-	autohide = !autohide;
+	if (mode < DOCK_ALWAYS || mode > DOCK_OVERLAP) return;
+	autohide = mode;
+	if (mode != DOCK_ALWAYS) last_hiding = mode;
+	if (!wm_screen) return;
 	reveal = 0;
 	dock_refresh_hover();
 	paint(dock_area());
 	update_cursor_visibility();
+}
+
+static void dock_toggle_hiding(void)
+{
+	wm_set_dock_mode(autohide ? DOCK_ALWAYS : last_hiding);
 }
 
 /* Touching the bottom of an idle desktop must not leave the Dock
@@ -89,6 +98,11 @@ typedef struct {
 static int tile_center(const Dock *d, int i)
 {
 	return d->box.x0 + 5 + d->pitch * i + d->pitch / 2 + (i >= d->divider ? 8 : 0);
+}
+
+static int launch_size(const Dock *d)
+{
+	return d->pitch > 34 ? 32 : d->pitch - 2;
 }
 
 static void dock_layout(Dock *d)
@@ -145,11 +159,8 @@ static void dock_layout(Dock *d)
 	d->lift = (Rect){0};
 	d->rise = 0;
 	if (pending) {
-		/* Two parabolic hops, then a short pause. Only repaint this slot. */
-		static const uint8_t heights[] = {0, 6, 12, 15, 17, 18, 17, 15, 12, 6,
-						  0, 4, 8, 9, 8, 4, 0, 0, 0, 0};
-		d->rise = heights[animation % sizeof heights];
-		int size = d->pitch > 34 ? 32 : d->pitch - 2;
+		d->rise = bounce[animation].rise;
+		int size = launch_size(d);
 		int top = d->box.y1 - 7 - size - d->rise;
 		if (top < d->box.y0)
 			d->lift = rect_make(tile_center(d, d->launch) - size / 2, top, size, d->box.y0 - top);
@@ -170,6 +181,48 @@ static void dock_layout(Dock *d)
 	}
 }
 
+/* Use the resting Dock, never the transient label or bouncing icon.
+ * Its width changes with the tile list. Reuse it between list refreshes
+ * so polling a guest does not rebuild the switch order for every row. */
+static int dock_intersects(Rect r)
+{
+	if (r.y1 <= wm_screen->h-47) return 0;
+	if (rect_empty(dock_footprint) || dock_footprint.y1 != wm_screen->h ||
+	    dock_screen_width != wm_screen->w) {
+		Dock d;
+		dock_layout(&d);
+		dock_footprint = d.box;
+		dock_screen_width = wm_screen->w;
+	}
+	return !rect_empty(rect_isect(r,dock_footprint));
+}
+
+static int dock_auto_hidden(void)
+{
+	if (autohide == DOCK_ALWAYS) return 0;
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if (!here(w) || !workspace_window(w)) continue;
+		if (autohide == DOCK_WINDOWS) return 1;
+		if (w->flags & DESK_WF_APP) {
+			/* The gaps between separate Mac windows are desktop. */
+			for (int j = 0; j < w->nrects; j++)
+				if (dock_intersects(w->rects[j])) return 1;
+		} else if (dock_intersects(win_frame(w))) return 1;
+	}
+	return 0;
+}
+
+/* A partial window repaint cannot restore the rest of the Dock when
+ * a single edge crosses it. Repaint the strip only on a transition. */
+static void dock_after_move(int was_hidden)
+{
+	if (autohide != DOCK_OVERLAP || was_hidden == dock_auto_hidden()) return;
+	reveal = 0;
+	dock_refresh_hover();
+	paint(dock_area());
+}
+
 static int dock_hit(int x, int y)
 {
 	if (y < wm_screen->h - 47 || !show_dock())
@@ -186,16 +239,21 @@ static int dock_hit(int x, int y)
 
 static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip);
 
+enum { TILE_FINDER, TILE_OVERVIEW, TILE_TERM, TILE_APP, TILE_MINI, TILE_TRASH };
+static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg);
+
 /* Only the hovered tile can exceed 32 pixels. Cache one enlargement so
  * cursor repaints on a 68030 just copy rows. Blend after masking, using
  * the Dock background at transparent edges and integer pixel centers. */
-static const uint8_t *dock_zoom(int pin, const uint8_t *pixels, int size)
+static const uint8_t *dock_zoom(Tile *a, int size)
 {
 	static uint8_t zoom[40*40];
 	static int last_pin = -1, last_size;
 	static unsigned generation;
-	if (pin == last_pin && size == last_size && generation == pin_generation) return zoom;
-	last_pin = pin;
+	if (a->pin == last_pin && size == last_size && generation == pin_generation) return zoom;
+	uint8_t pixels[32*32];
+	tile_art(pixels,a,TILE_APP,C_GRAY2);
+	last_pin = a->pin;
 	last_size = size;
 	generation = pin_generation;
 	int coord[40];
@@ -225,8 +283,6 @@ static const uint8_t *dock_zoom(int pin, const uint8_t *pixels, int size)
 	}
 	return zoom;
 }
-
-enum { TILE_FINDER, TILE_OVERVIEW, TILE_TERM, TILE_APP, TILE_MINI, TILE_TRASH };
 
 /* The Dock and Window Overview share application artwork. */
 static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
@@ -306,37 +362,75 @@ static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
 	}
 }
 
-static void draw_dock(Rect clip)
+/* Only one launch bounces. Cache its masked, scaled pixels without
+ * retaining a pointer to a pending client or its title. */
+static const uint8_t *launch_art(Tile *a, uint8_t bg, int size)
 {
-	Dock d;
-	dock_layout(&d);
+	static uint8_t pixels[32*32];
+	static char title[DESK_TITLE_LEN];
+	static int last_pin, last_size, last_bg;
+	static unsigned generation;
+	if (size == last_size && last_bg == bg && last_pin == a->pin &&
+	    generation == pin_generation && !strcmp(title,a->name)) return pixels;
+	last_pin = a->pin;
+	last_size = size;
+	last_bg = bg;
+	generation = pin_generation;
+	snprintf(title,sizeof title,"%s",a->name);
+	tile_art(pixels,a,TILE_APP,bg);
+	if (size < 32) {
+		/* Downsampling in place reads at or ahead of the write index. */
+		uint8_t sample[32];
+		for (int i = 0; i < size; i++) sample[i] = i*32/size;
+		for (int y = 0; y < size; y++)
+			for (int x = 0; x < size; x++)
+				pixels[y*size+x] = pixels[sample[y]*32+sample[x]];
+	}
+	return pixels;
+}
+
+static void draw_dock(Dock *d, Rect clip)
+{
 	Surface *screen = wm_screen;
-	Rect r = d.box;
+	Rect r = d->box;
 	gfx_set_clip(screen, clip);
 	int mono = gfx_screen_bits == 1;
 	uint8_t bg = mono ? C_WHITE : C_GRAY2;
 	gfx_fill(screen, r, bg);
 	gfx_frame(screen, r, C_BLACK);
 	gfx_frame(screen, rect_inset(r, 1), C_WHITE);
-	int split = r.x0 + 9 + d.divider * d.pitch;
+	int split = r.x0 + 9 + d->divider * d->pitch;
 	gfx_vline(screen, split, r.y0 + 6, r.y1 - 6, mono ? C_BLACK : C_GRAY5);
 	gfx_vline(screen, split + 1, r.y0 + 6, r.y1 - 6, C_WHITE);
-	if (!rect_empty(d.tip)) {
-		gfx_fill(screen, d.tip, C_WHITE);
-		gfx_frame(screen, d.tip, C_BLACK);
-		gfx_text(screen, d.tip.x0 + 6, d.tip.y0 + 13, d.items[hover].name, C_BLACK, 1);
+	if (!rect_empty(rect_isect(clip,d->tip))) {
+		gfx_fill(screen, d->tip, C_WHITE);
+		gfx_frame(screen, d->tip, C_BLACK);
+		gfx_text(screen, d->tip.x0 + 6, d->tip.y0 + 13, d->items[hover].name, C_BLACK, 1);
 	}
-	for (int j = 0; j < d.n; j++) {
-		int center = tile_center(&d, j);
-		int size = d.pitch - 2;
-		if (size > 32 && (j != hover || j == d.launch)) size = 32;
+	for (int j = 0; j < d->n; j++) {
+		int center = tile_center(d, j);
+		int size = d->pitch - 2;
+		if (size > 32 && (j != hover || j == d->launch)) size = 32;
 		int left = center - size / 2, top = r.y1 - 7 - size;
-		if (j == d.launch) top -= d.rise;
-		if (rect_empty(rect_isect(clip, rect_make(left, r.y0 - d.rise, size, 47 + d.rise))))
+		if (j == d->launch) top -= d->rise;
+		if (left >= clip.x1) break;
+		if (left + size <= clip.x0) continue;
+		Tile *a = d->items + j;
+		if (a->win && j < d->divider && clip.y1 > r.y1-6)
+			for (int i = 0; i < 4; i++)
+				gfx_hline(screen, center - i, center + i + 1, r.y1 - 6 + i, C_BLACK);
+		Rect part = rect_isect(clip, rect_make(left, top, size, size));
+		if (rect_empty(part)) continue;
+		if (j == d->launch) {
+			gfx_blit(screen,left,top,launch_art(a,bg,size),size,size,size,NULL);
 			continue;
-		Tile *a = d.items + j;
+		}
+		if (a->pin >= 0 && size > 32 && gfx_screen_bits >= 8) {
+			gfx_blit(screen,left,top,dock_zoom(a,size),size,size,size,NULL);
+			continue;
+		}
 		uint8_t pixels[32 * 32];
-		int kind = j == d.n-1 ? TILE_TRASH : j >= d.divider ? TILE_MINI :
+		int kind = j == d->n-1 ? TILE_TRASH : j >= d->divider ? TILE_MINI :
 		           j == 0 ? TILE_FINDER : j == 1 ? TILE_OVERVIEW : j == 2 ? TILE_TERM : TILE_APP;
 		tile_art(pixels, a, kind, bg);
 		if (kind == TILE_TRASH && spring_trash) {
@@ -349,24 +443,14 @@ static void draw_dock(Rect clip)
 			gfx_fill(&bin, rect_make(3,2,26,4), C_BLACK);
 			gfx_fill(&bin, rect_make(12,0,8,2), C_BLACK);
 		}
-		Rect part = rect_isect(clip, rect_make(left, top, size, size));
-		if (!rect_empty(part) && a->pin >= 0 && size > 32 && size <= 40 && gfx_screen_bits >= 8) {
-			const uint8_t *zoom = dock_zoom(a->pin, pixels, size);
-			for (int v = part.y0; v < part.y1; v++)
-				memcpy(screen->pix + v*screen->stride + part.x0,
-				       zoom + (v-top)*size + (part.x0-left), part.x1-part.x0);
+		if (size == 32) {
+			gfx_blit(screen,left,top,pixels,32,32,32,NULL);
 		} else for (int v = part.y0; v < part.y1; v++) {
 			uint8_t *dst = screen->pix + v * screen->stride;
 			const uint8_t *row = pixels + (v - top) * 32 / size * 32;
-			if (size == 32 && part.x1 > part.x0)
-				memcpy(dst + part.x0, row + part.x0 - left, part.x1 - part.x0);
-			else
-				for (int u = part.x0; u < part.x1; u++)
-					dst[u] = row[(u - left) * 32 / size];
+			for (int u = part.x0; u < part.x1; u++)
+				dst[u] = row[(u - left) * 32 / size];
 		}
-		if (a->win && j < d.divider)
-			for (int i = 0; i < 4; i++)
-				gfx_hline(screen, center - i, center + i + 1, r.y1 - 6 + i, C_BLACK);
 	}
 }
 static int workspace_overlay(int x, int y)
@@ -381,42 +465,63 @@ static int workspace_overlay(int x, int y)
 /* Project each visible Mac window separately. The pixels between palettes,
  * menus and documents belong to the hidden guest desktop. Round both edges
  * up to match the floor used for nearest-neighbor sampling. */
-static void thumbnail_part(Surface *s, Win *w, Rect src, Rect dest, Rect visible, Rect clip)
+static Rect thumbnail_project(Rect src, Rect dest, Rect visible)
 {
 	int sw = src.x1 - src.x0, sh = src.y1 - src.y0;
 	int width = dest.x1 - dest.x0, height = dest.y1 - dest.y0;
-	Rect part = {
+	return (Rect){
 		dest.x0 + ((visible.x0 - src.x0) * width + sw-1) / sw,
 		dest.y0 + ((visible.y0 - src.y0) * height + sh-1) / sh,
 		dest.x0 + ((visible.x1 - src.x0) * width + sw-1) / sw,
 		dest.y0 + ((visible.y1 - src.y0) * height + sh-1) / sh
 	};
-	part = rect_isect(part, clip);
+}
+
+static void thumbnail_part(Surface *s, Win *w, Rect src, Rect dest, Rect visible, Rect clip)
+{
+	int sw = src.x1 - src.x0, sh = src.y1 - src.y0;
+	int width = dest.x1 - dest.x0, height = dest.y1 - dest.y0;
+	Rect part = rect_isect(thumbnail_project(src, dest, visible), clip);
 	if (rect_empty(part)) return;
+	/* Advance the nearest-neighbour sample with a remainder, avoiding
+	 * a divide per pixel on the 68030. Start at the clipped column. */
+	int start = (part.x0 - dest.x0) * sw;
+	int first = src.x0 + start / width, error = start % width;
+	int step = sw / width, rem = sw % width;
 	for (int y = part.y0; y < part.y1; y++) {
 		int v = src.y0 + (y - dest.y0) * sh / height;
 		const uint8_t *row = w->buf + v * w->stride;
+		int u = first, e = error;
 		for (int x = part.x0; x < part.x1; x++) {
-			int u = src.x0 + (x - dest.x0) * sw / width;
 			s->pix[y * s->stride + x] = w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)
 				? indexed_color(direct_pixel(w, row, u)) : w->lut[row[u]];
+			u += step;
+			e += rem;
+			if (e >= width) { e -= width; u++; }
 		}
 	}
 }
 
-static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip)
+static Rect thumbnail_fit(Rect src, Rect dest)
 {
 	int width = dest.x1 - dest.x0, height = dest.y1 - dest.y0;
-	if (!w->buf || width <= 0 || height <= 0) return;
-	int app = w->flags & DESK_WF_APP;
-	Rect src = app ? window_area(w) : rect_make(0, 0, w->bw, w->bh);
+	if (width <= 0 || height <= 0) return (Rect){0};
 	int sw = src.x1 - src.x0, sh = src.y1 - src.y0;
-	if (sw <= 0 || sh <= 0) return;
+	if (sw <= 0 || sh <= 0) return (Rect){0};
 	int fit_w = width, fit_h = height;
 	if (width * sh > height * sw) fit_w = height * sw / sh;
 	else fit_h = width * sh / sw;
-	if (!fit_w || !fit_h) return;
-	dest = rect_make(dest.x0 + (width-fit_w)/2, dest.y0 + (height-fit_h)/2, fit_w, fit_h);
+	if (!fit_w || !fit_h) return (Rect){0};
+	return rect_make(dest.x0 + (width-fit_w)/2, dest.y0 + (height-fit_h)/2, fit_w, fit_h);
+}
+
+static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip)
+{
+	if (!w->buf) return;
+	int app = w->flags & DESK_WF_APP;
+	Rect src = app ? window_area(w) : rect_make(0, 0, w->bw, w->bh);
+	dest = thumbnail_fit(src, dest);
+	if (rect_empty(dest)) return;
 	clip = rect_isect(s->clip, clip);
 	if (app) {
 		for (int i = 0; i < w->nrects; i++)

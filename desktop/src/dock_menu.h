@@ -81,7 +81,8 @@ static void dock_open(void)
 			         w->flags & DESK_WF_RAW ? "Shut Down MacBox" : "Close Window", D_CLOSE);
 	}
 	dock_add("-", 0);
-	dock_add(autohide ? "Keep Dock Visible" : "Hide Dock with Windows", D_HIDE);
+	dock_add(autohide ? "Keep Dock Visible" :
+	         last_hiding == DOCK_OVERLAP ? "Hide Dock on Overlap" : "Hide Dock with Windows", D_HIDE);
 	if (i == 0 || i == 2) {
 		int flags = i ? DESK_WF_TERMINAL : DESK_WF_FINDER;
 		int first = 1;
