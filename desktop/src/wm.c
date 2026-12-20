@@ -2198,21 +2198,28 @@ static void menu_open(int i)
 
 static void show_panels(Rect parent)
 {
-	int width = 180;
+	/* Keep the native list alphabetical even without Finder. */
+	static const MenuItem items[] = {
+		{"Accessibility...", F_ACCESS, 1},
+		{"Desktop Patterns...", F_PATTERNS, 1},
+		{"Displays", CMD_DISPLAY, 1},
+		{"Dock...", CMD_DOCK, 1},
+		{"MacBox...", CMD_BOX, 1},
+		{"Mission Control...", CMD_MISSION, 1},
+		{"Network", CMD_TCPIP, 1},
+		{"Remote Access...", CMD_REMOTE, 1},
+		{"Snapshots...", CMD_SNAPSHOTS, 1},
+		{"Sound...", CMD_AUDIO, 1},
+		{"Startup Disk...", CMD_STARTUP_DISK, 1},
+		{"Users...", CMD_USERS, 1},
+	};
+	int finder_running = desktop_window() != NULL;
 	panels.n = 0;
-	panels.items[panels.n++] = (MenuItem){"Network", CMD_TCPIP, 1};
-	panels.items[panels.n++] = (MenuItem){"Displays", CMD_DISPLAY, 1};
-	panels.items[panels.n++] = (MenuItem){"MacBox...", CMD_BOX, 1};
-	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Desktop Patterns...", F_PATTERNS, 1};
-	panels.items[panels.n++] = (MenuItem){"Sound...", CMD_AUDIO, 1};
-	panels.items[panels.n++] = (MenuItem){"Users...", CMD_USERS, 1};
-	if (desktop_window()) panels.items[panels.n++] = (MenuItem){"Accessibility...", F_ACCESS, 1};
-	panels.items[panels.n++] = (MenuItem){"Snapshots...", CMD_SNAPSHOTS, 1};
-	panels.items[panels.n++] = (MenuItem){"Remote Access...", CMD_REMOTE, 1};
-	panels.items[panels.n++] = (MenuItem){"Startup Disk...", CMD_STARTUP_DISK, 1};
-	panels.items[panels.n++] = (MenuItem){"Mission Control...", CMD_MISSION, 1};
-	panels.items[panels.n++] = (MenuItem){"Dock...", CMD_DOCK, 1};
-	place_menu(&panels, parent.x1, parent.y0 - 1, width, wm_screen->h - 1);
+	for (unsigned i = 0; i < sizeof items / sizeof items[0]; i++) {
+		if (!finder_running && (items[i].cmd == F_ACCESS || items[i].cmd == F_PATTERNS)) continue;
+		panels.items[panels.n++] = items[i];
+	}
+	place_menu(&panels, parent.x1, parent.y0 - 1, 180, wm_screen->h - 1);
 	submenu = 1;
 	paint(rect_inset(panels.box, -1));
 }

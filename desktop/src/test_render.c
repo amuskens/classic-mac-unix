@@ -622,6 +622,35 @@ static void check_dock_name(int center, int gap, const char *name)
 	}
 }
 
+/* Read the live submenu while Sound is selected. Its left edge depends
+ * on the menu font, so locate it from the top border. */
+static void check_panel_rows(void)
+{
+	static const char *const labels[] = {
+		"Accessibility...", "Desktop Patterns...", "Displays", "Dock...", "MacBox...",
+		"Mission Control...", "Network", "Remote Access...", "Snapshots...",
+		"Sound...", "Startup Disk...", "Users..."
+	};
+	int left = 245;
+	while (left && scr.pix[51*scr.stride+left-1] == C_BLACK) left--;
+	for (unsigned i = 0; i < sizeof labels / sizeof labels[0]; i++) {
+		uint8_t pixels[132*16];
+		Surface row;
+		surface_init(&row,pixels,132,16,132);
+		uint8_t *start = scr.pix + (52+i*16)*scr.stride + left+1;
+		memset(pixels,*start,sizeof pixels);
+		gfx_text(&row,0,12,labels[i],i == 9 ? C_WHITE : C_BLACK,1);
+		int ink = 0, match = 1;
+		for (int y = 0; y < 16; y++) {
+			uint8_t *line = start + y*scr.stride;
+			if (memcmp(line+26,pixels+y*132,132)) match = 0;
+			for (int x = 4; x < 20; x++) ink += line[x] != *start;
+		}
+		CHECK(match, "expected %s at panel row %u",labels[i],i+1);
+		CHECK(ink >= 60, "missing icon for %s",labels[i]);
+	}
+}
+
 static void test_buttons(void)
 {
 	uint8_t full[100*40], partial[100*40];
@@ -1691,11 +1720,18 @@ int main(int argc, char **argv)
 		wm_button(0, 1, ++t);
 		move_to(70, 60, &t);
 		move_to(205, 60, &t);
-		move_to(245, 124, &t);
+		move_to(330, 204, &t);
 		if (!pass) memcpy(native_menu, pix, W * H);
 		else {
 			CHECK(!memcmp(native_menu, pix, W * H), "guest panels stay out of the Apple menu");
+			check_panel_rows();
 			shot(dir, "08b-native-panels");
+			int depth = gfx_screen_bits;
+			gfx_screen_bits = 1;
+			wm_redraw_all();
+			check_panel_rows();
+			gfx_screen_bits = depth;
+			wm_redraw_all();
 		}
 		wm_button(0, 0, ++t);
 		CHECK(ncommands && commands[ncommands-1] == CMD_AUDIO, "native Sound remains accessible");
@@ -1705,7 +1741,7 @@ int main(int argc, char **argv)
 	wm_button(0, 1, ++t);
 	move_to(70, 60, &t);
 	move_to(205, 60, &t);
-	move_to(245, 204, &t);
+	move_to(245, 220, &t);
 	wm_button(0, 0, ++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk opens the native control panel");
 	wm_open_panel("Startup Disk");
@@ -1715,7 +1751,7 @@ int main(int argc, char **argv)
 	wm_button(0,1,++t);
 	move_to(70,60,&t);
 	move_to(205,60,&t);
-	move_to(245,220,&t);
+	move_to(245,140,&t);
 	wm_button(0,0,++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_MISSION, "Mission Control in Control Panels");
 	wm_open_panel("Mission Control");
@@ -1725,7 +1761,7 @@ int main(int argc, char **argv)
 	wm_button(0,1,++t);
 	move_to(70,60,&t);
 	move_to(205,60,&t);
-	move_to(245,236,&t);
+	move_to(245,108,&t);
 	wm_button(0,0,++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_DOCK, "Dock in Control Panels");
 	wm_open_panel("MacTCP");
