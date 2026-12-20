@@ -100,6 +100,11 @@ static int tile_center(const Dock *d, int i)
 	return d->box.x0 + 5 + d->pitch * i + d->pitch / 2 + (i >= d->divider ? 8 : 0);
 }
 
+static int launch_size(const Dock *d)
+{
+	return d->pitch > 34 ? 32 : d->pitch - 2;
+}
+
 static void dock_layout(Dock *d)
 {
 	Tile *list = d->items;
@@ -154,11 +159,8 @@ static void dock_layout(Dock *d)
 	d->lift = (Rect){0};
 	d->rise = 0;
 	if (pending) {
-		/* Two parabolic hops, then a short pause. Only repaint this slot. */
-		static const uint8_t heights[] = {0, 6, 12, 15, 17, 18, 17, 15, 12, 6,
-						  0, 4, 8, 9, 8, 4, 0, 0, 0, 0};
-		d->rise = heights[animation % sizeof heights];
-		int size = d->pitch > 34 ? 32 : d->pitch - 2;
+		d->rise = bounce[animation].rise;
+		int size = launch_size(d);
 		int top = d->box.y1 - 7 - size - d->rise;
 		if (top < d->box.y0)
 			d->lift = rect_make(tile_center(d, d->launch) - size / 2, top, size, d->box.y0 - top);
@@ -237,16 +239,21 @@ static int dock_hit(int x, int y)
 
 static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip);
 
+enum { TILE_FINDER, TILE_OVERVIEW, TILE_TERM, TILE_APP, TILE_MINI, TILE_TRASH };
+static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg);
+
 /* Only the hovered tile can exceed 32 pixels. Cache one enlargement so
  * cursor repaints on a 68030 just copy rows. Blend after masking, using
  * the Dock background at transparent edges and integer pixel centers. */
-static const uint8_t *dock_zoom(int pin, const uint8_t *pixels, int size)
+static const uint8_t *dock_zoom(Tile *a, int size)
 {
 	static uint8_t zoom[40*40];
 	static int last_pin = -1, last_size;
 	static unsigned generation;
-	if (pin == last_pin && size == last_size && generation == pin_generation) return zoom;
-	last_pin = pin;
+	if (a->pin == last_pin && size == last_size && generation == pin_generation) return zoom;
+	uint8_t pixels[32*32];
+	tile_art(pixels,a,TILE_APP,C_GRAY2);
+	last_pin = a->pin;
 	last_size = size;
 	generation = pin_generation;
 	int coord[40];
@@ -276,8 +283,6 @@ static const uint8_t *dock_zoom(int pin, const uint8_t *pixels, int size)
 	}
 	return zoom;
 }
-
-enum { TILE_FINDER, TILE_OVERVIEW, TILE_TERM, TILE_APP, TILE_MINI, TILE_TRASH };
 
 /* The Dock and Window Overview share application artwork. */
 static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
@@ -357,37 +362,75 @@ static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
 	}
 }
 
-static void draw_dock(Rect clip)
+/* Only one launch bounces. Cache its masked, scaled pixels without
+ * retaining a pointer to a pending client or its title. */
+static const uint8_t *launch_art(Tile *a, uint8_t bg, int size)
 {
-	Dock d;
-	dock_layout(&d);
+	static uint8_t pixels[32*32];
+	static char title[DESK_TITLE_LEN];
+	static int last_pin, last_size, last_bg;
+	static unsigned generation;
+	if (size == last_size && last_bg == bg && last_pin == a->pin &&
+	    generation == pin_generation && !strcmp(title,a->name)) return pixels;
+	last_pin = a->pin;
+	last_size = size;
+	last_bg = bg;
+	generation = pin_generation;
+	snprintf(title,sizeof title,"%s",a->name);
+	tile_art(pixels,a,TILE_APP,bg);
+	if (size < 32) {
+		/* Downsampling in place reads at or ahead of the write index. */
+		uint8_t sample[32];
+		for (int i = 0; i < size; i++) sample[i] = i*32/size;
+		for (int y = 0; y < size; y++)
+			for (int x = 0; x < size; x++)
+				pixels[y*size+x] = pixels[sample[y]*32+sample[x]];
+	}
+	return pixels;
+}
+
+static void draw_dock(Dock *d, Rect clip)
+{
 	Surface *screen = wm_screen;
-	Rect r = d.box;
+	Rect r = d->box;
 	gfx_set_clip(screen, clip);
 	int mono = gfx_screen_bits == 1;
 	uint8_t bg = mono ? C_WHITE : C_GRAY2;
 	gfx_fill(screen, r, bg);
 	gfx_frame(screen, r, C_BLACK);
 	gfx_frame(screen, rect_inset(r, 1), C_WHITE);
-	int split = r.x0 + 9 + d.divider * d.pitch;
+	int split = r.x0 + 9 + d->divider * d->pitch;
 	gfx_vline(screen, split, r.y0 + 6, r.y1 - 6, mono ? C_BLACK : C_GRAY5);
 	gfx_vline(screen, split + 1, r.y0 + 6, r.y1 - 6, C_WHITE);
-	if (!rect_empty(d.tip)) {
-		gfx_fill(screen, d.tip, C_WHITE);
-		gfx_frame(screen, d.tip, C_BLACK);
-		gfx_text(screen, d.tip.x0 + 6, d.tip.y0 + 13, d.items[hover].name, C_BLACK, 1);
+	if (!rect_empty(rect_isect(clip,d->tip))) {
+		gfx_fill(screen, d->tip, C_WHITE);
+		gfx_frame(screen, d->tip, C_BLACK);
+		gfx_text(screen, d->tip.x0 + 6, d->tip.y0 + 13, d->items[hover].name, C_BLACK, 1);
 	}
-	for (int j = 0; j < d.n; j++) {
-		int center = tile_center(&d, j);
-		int size = d.pitch - 2;
-		if (size > 32 && (j != hover || j == d.launch)) size = 32;
+	for (int j = 0; j < d->n; j++) {
+		int center = tile_center(d, j);
+		int size = d->pitch - 2;
+		if (size > 32 && (j != hover || j == d->launch)) size = 32;
 		int left = center - size / 2, top = r.y1 - 7 - size;
-		if (j == d.launch) top -= d.rise;
-		if (rect_empty(rect_isect(clip, rect_make(left, r.y0 - d.rise, size, 47 + d.rise))))
+		if (j == d->launch) top -= d->rise;
+		if (left >= clip.x1) break;
+		if (left + size <= clip.x0) continue;
+		Tile *a = d->items + j;
+		if (a->win && j < d->divider && clip.y1 > r.y1-6)
+			for (int i = 0; i < 4; i++)
+				gfx_hline(screen, center - i, center + i + 1, r.y1 - 6 + i, C_BLACK);
+		Rect part = rect_isect(clip, rect_make(left, top, size, size));
+		if (rect_empty(part)) continue;
+		if (j == d->launch) {
+			gfx_blit(screen,left,top,launch_art(a,bg,size),size,size,size,NULL);
 			continue;
-		Tile *a = d.items + j;
+		}
+		if (a->pin >= 0 && size > 32 && gfx_screen_bits >= 8) {
+			gfx_blit(screen,left,top,dock_zoom(a,size),size,size,size,NULL);
+			continue;
+		}
 		uint8_t pixels[32 * 32];
-		int kind = j == d.n-1 ? TILE_TRASH : j >= d.divider ? TILE_MINI :
+		int kind = j == d->n-1 ? TILE_TRASH : j >= d->divider ? TILE_MINI :
 		           j == 0 ? TILE_FINDER : j == 1 ? TILE_OVERVIEW : j == 2 ? TILE_TERM : TILE_APP;
 		tile_art(pixels, a, kind, bg);
 		if (kind == TILE_TRASH && spring_trash) {
@@ -400,24 +443,14 @@ static void draw_dock(Rect clip)
 			gfx_fill(&bin, rect_make(3,2,26,4), C_BLACK);
 			gfx_fill(&bin, rect_make(12,0,8,2), C_BLACK);
 		}
-		Rect part = rect_isect(clip, rect_make(left, top, size, size));
-		if (!rect_empty(part) && a->pin >= 0 && size > 32 && size <= 40 && gfx_screen_bits >= 8) {
-			const uint8_t *zoom = dock_zoom(a->pin, pixels, size);
-			for (int v = part.y0; v < part.y1; v++)
-				memcpy(screen->pix + v*screen->stride + part.x0,
-				       zoom + (v-top)*size + (part.x0-left), part.x1-part.x0);
+		if (size == 32) {
+			gfx_blit(screen,left,top,pixels,32,32,32,NULL);
 		} else for (int v = part.y0; v < part.y1; v++) {
 			uint8_t *dst = screen->pix + v * screen->stride;
 			const uint8_t *row = pixels + (v - top) * 32 / size * 32;
-			if (size == 32 && part.x1 > part.x0)
-				memcpy(dst + part.x0, row + part.x0 - left, part.x1 - part.x0);
-			else
-				for (int u = part.x0; u < part.x1; u++)
-					dst[u] = row[(u - left) * 32 / size];
+			for (int u = part.x0; u < part.x1; u++)
+				dst[u] = row[(u - left) * 32 / size];
 		}
-		if (a->win && j < d.divider)
-			for (int i = 0; i < 4; i++)
-				gfx_hline(screen, center - i, center + i + 1, r.y1 - 6 + i, C_BLACK);
 	}
 }
 static int workspace_overlay(int x, int y)

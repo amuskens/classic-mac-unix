@@ -1018,6 +1018,16 @@ static void draw_window(Win *w, Rect clip)
 }
 
 /* MacBox launch animation and optional application splash. */
+/* Two hops and a pause. Each entry supplies both the new height and
+ * the union of the old and new icon bounds, relative to its resting slot. */
+#define HOP(a,b) {b, (a) > (b) ? (a) : (b), (a) > (b) ? (a)-(b) : (b)-(a)}
+static const struct { uint8_t rise, upper, travel; } bounce[] = {
+	HOP(0,0), HOP(0,6), HOP(6,12), HOP(12,15), HOP(15,17), HOP(17,18),
+	HOP(18,17), HOP(17,15), HOP(15,12), HOP(12,6), HOP(6,0),
+	HOP(0,4), HOP(4,8), HOP(8,9), HOP(9,8), HOP(8,4), HOP(4,0),
+	HOP(0,0), HOP(0,0), HOP(0,0)
+};
+#undef HOP
 static unsigned animation;
 static uint32_t next_frame;
 static int launch_period(void) { return wm_effects ? 65 : 500; }
@@ -1065,7 +1075,7 @@ static Rect icon_area(Win *w)
 
 typedef struct { Rect r; int what; Win *w; } Piece;	/* what: 0 menu, 1 bar, 2 shadow, 3 window */
 
-static int layer_pieces(Piece *p, int max)
+static int layer_pieces(Piece *p, int max, Dock *dock)
 {
 	/* Overview owns the entire display, including the menu bar and clock. */
 	if (overview) {
@@ -1086,14 +1096,12 @@ static int layer_pieces(Piece *p, int max)
 		p[n++] = (Piece){ { b.x0 + 2, b.y1, b.x1, b.y1 + 1 }, 2, NULL };
 	}
 	p[n++] = (Piece){ { 0, 0, wm_screen->w, MENUBAR_H }, 1, NULL };
-	if (show_dock()) {
-		Dock d;
-		dock_layout(&d);
-		p[n++] = (Piece){d.box, 7, NULL};
-		if (!rect_empty(d.lift))
-			p[n++] = (Piece){d.lift, 7, NULL};
-		if (!rect_empty(d.tip))
-			p[n++] = (Piece){d.tip, 7, NULL};
+	if (dock) {
+		p[n++] = (Piece){dock->box, 7, NULL};
+		if (!rect_empty(dock->lift))
+			p[n++] = (Piece){dock->lift, 7, NULL};
+		if (!rect_empty(dock->tip))
+			p[n++] = (Piece){dock->tip, 7, NULL};
 	}
 	Win *launch = starting();
 	if (launch) {
@@ -1123,7 +1131,7 @@ static void clear_direct(Rect r)
 			memset(wm_rgb + y * wm_screen->w + r.x0, 0, (r.x1 - r.x0) * sizeof *wm_rgb);
 }
 
-static void draw_piece(Piece *p, Rect clip)
+static void draw_piece(Piece *p, Rect clip, Dock *dock)
 {
 	switch (p->what) {
 	case 0: draw_menu(clip, &menus[open_menu]); break;
@@ -1132,7 +1140,7 @@ static void draw_piece(Piece *p, Rect clip)
 		draw_overview(clip);
 		break;
 	case 7:
-		draw_dock(clip);
+		draw_dock(dock,clip);
 		break;
 	case 5: draw_menu(clip, &panels); break;
 	case 1: draw_menubar(clip); break;
@@ -1142,7 +1150,9 @@ static void draw_piece(Piece *p, Rect clip)
 	}
 }
 
-static void paint(Rect r)
+/* One layout serves every clipped piece of a paint, including the part
+ * of a bouncing icon that extends above the Dock. */
+static void paint_layers(Rect r, Dock *dock)
 {
 	if (private_panel || startup || fullscreen) return;
 	static Region rem;
@@ -1156,13 +1166,13 @@ static void paint(Rect r)
 	if (had_outline)
 		outline_hide();
 	clear_direct(r);
-	int n = layer_pieces(pieces, sizeof pieces / sizeof pieces[0]);
+	int n = layer_pieces(pieces, sizeof pieces / sizeof pieces[0], dock);
 	region_set(&rem, r);
 	for (int i = 0; i < n && rem.n; i++) {
 		for (int k = 0; k < rem.n; k++) {
 			Rect x = rect_isect(rem.r[k], pieces[i].r);
 			if (!rect_empty(x))
-				draw_piece(&pieces[i], x);
+				draw_piece(&pieces[i], x, dock);
 		}
 		region_subtract(&rem, pieces[i].r);
 		if (rem.overflow)
@@ -1176,7 +1186,7 @@ static void paint(Rect r)
 			Rect x = rect_isect(r, pieces[i].r);
 			if (!rect_empty(x)) clear_direct(x);
 			if (!rect_empty(x))
-				draw_piece(&pieces[i], x);
+				draw_piece(&pieces[i], x, dock);
 		}
 	} else {
 		for (int k = 0; k < rem.n; k++)
@@ -1186,6 +1196,16 @@ static void paint(Rect r)
 	if (had_outline)
 		outline_show(ol);
 	screen_end(r);
+}
+
+static void paint(Rect r)
+{
+	if (private_panel || startup || fullscreen) return;
+	if (!rect_empty(rect_isect(r,dock_area())) && show_dock()) {
+		Dock d;
+		dock_layout(&d);
+		paint_layers(r,&d);
+	} else paint_layers(r,NULL);
 }
 
 static void full_paint(Rect r)
@@ -3968,7 +3988,13 @@ int wm_timeout(uint32_t now)
 		int d = (int)(flash.next - now);
 		if (d < t) t = d < 0 ? 0 : d;
 	}
-	if (starting() && frame_delay(now) < t) t = frame_delay(now);
+	/* A hidden launch tile needs no timer wakeup. A visible splash still
+	 * needs its independent refresh even during the pause between hops. */
+	Win *launch = starting();
+	if (launch && !overview && !fullscreen && (launch->nrects || show_dock())) {
+		int delay = frame_delay(now);
+		if (delay < t) t = delay;
+	}
 	/* An outline suspends polling until the next drag or animation event. */
 	if (tracking == TR_DRAG || motion.step) return t;
 	for (int i = 0; i < wm_nwins; i++) {
@@ -4041,14 +4067,16 @@ void wm_tick(uint32_t now)
 		}
 	}
 	Win *launch = starting();
-	if (launch && !frame_delay(now)) {
+	if (launch && !overview && !fullscreen && !frame_delay(now)) {
 		next_frame = now + launch_period();
-		animation++;
-		if (show_dock()) {
+		if (++animation == sizeof bounce / sizeof bounce[0]) animation = 0;
+		if (bounce[animation].travel && show_dock()) {
 			Dock d;
 			dock_layout(&d);
-			int x = tile_center(&d, d.launch);
-			paint(rect_make(x - 16, d.box.y0 - 32, 32, 79));
+			int size = launch_size(&d);
+			int x = tile_center(&d,d.launch) - size/2;
+			int y = d.box.y1 - 7 - size - bounce[animation].upper;
+			if (size > 0) paint_layers(rect_make(x,y,size,size+bounce[animation].travel),&d);
 		}
 		if (launch->nrects) paint(launch->rects[0]);
 	}

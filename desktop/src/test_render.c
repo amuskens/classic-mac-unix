@@ -76,12 +76,13 @@ void plat_panel_open(const char *name) {}
 int plat_startup_palette(const uint8_t (*rgb)[3]) { return 0; }
 /* Model a framebuffer that sees only the rectangles actually presented. */
 static uint8_t visible[600][800];
-static unsigned submitted;
+static unsigned submitted, dock_pixels;
 void plat_present(Rect r)
 {
 	r = rect_isect(r, rect_make(0, 0, scr.w, scr.h));
 	if (rect_empty(r)) return;
 	submitted += (r.x1-r.x0) * (r.y1-r.y0);
+	if (r.y1 > scr.h-80) dock_pixels += (r.x1-r.x0) * (r.y1-r.y0);
 	for (int y = r.y0; y < r.y1; y++)
 		memcpy(&visible[y][r.x0], scr.pix + y*scr.stride + r.x0, r.x1-r.x0);
 }
@@ -1921,8 +1922,14 @@ int main(int argc, char **argv)
 	 * usable and the application stays out of the switcher. */
 	uint8_t *rest = malloc(W * 80);
 	memcpy(rest, pix + W*(H-80), W*80);
+	unsigned cycle_pixels = 0;
 	for (int k = 0; k < 20; k++) {
+		dock_pixels = 0;
 		wm_tick(t += 100);
+		cycle_pixels += dock_pixels;
+		CHECK(k < 16 ? dock_pixels > 0 && dock_pixels <= 32*38 : dock_pixels == 0,
+		      "bounce frame %d submits %u pixels",k,dock_pixels);
+		CHECK(!memcmp(visible,pix,sizeof visible), "present all changed bounce pixels");
 		if (k == 4 || k == 12) {
 			/* The 32-pixel tile rests seven pixels above the screen edge. */
 			int top = 0;
@@ -1932,6 +1939,8 @@ int main(int argc, char **argv)
 		}
 		check_consistent("bounce");
 	}
+	printf("Dock bounce: %u pixels per cycle\n",cycle_pixels);
+	CHECK(cycle_pixels == 32*(16*32+2*(18+9)), "bounce repaints only the swept icon area");
 	CHECK(!memcmp(rest, pix + W*(H-80), W*80), "launch icon returns to baseline");
 	int right = W/2;
 	while (right < W && pix[(H-47)*W+right] == C_BLACK) right++;
@@ -1946,6 +1955,34 @@ int main(int argc, char **argv)
 	check_dock_name(right-26, 3, "Trash");
 	move_to(20, 40, &t);
 	check_consistent("leave Dock while launching");
+	/* Replace a launcher's artwork in the middle of a hop, then force
+	 * narrow tiles. An old mask or scale must not survive the refresh. */
+	struct desk_dock_item launch_pin = {.name="Empty"};
+	memset(launch_pin.mask,255,sizeof launch_pin.mask);
+	memset(launch_pin.pixels,C_BLUE,sizeof launch_pin.pixels);
+	wm_pin(&launch_pin);
+	int launch_x = 0;
+	while (launch_x < W && pix[(H-44)*W+launch_x] != C_BLUE) launch_x++;
+	CHECK(launch_x < W, "pinned artwork replaces the bouncing placeholder");
+	wm_pin(&(struct desk_dock_item){0});
+	memset(launch_pin.pixels,C_RED,sizeof launch_pin.pixels);
+	wm_pin(&launch_pin);
+	CHECK(launch_x < W && pix[(H-44)*W+launch_x] == C_RED, "pin refresh invalidates bounce cache");
+	scr.w = 512;
+	for (int i = 1; i < 12; i++) {
+		snprintf(launch_pin.name,sizeof launch_pin.name,"Pin %d",i);
+		wm_pin(&launch_pin);
+	}
+	wm_redraw_all();
+	for (int k = 0; k < 20; k++) {
+		dock_pixels = 0;
+		wm_tick(t += 100);
+		CHECK(dock_pixels < 32*32, "compressed bounce uses scaled bounds");
+		check_consistent("compressed bounce");
+	}
+	scr.w = W;
+	wm_pin(&(struct desk_dock_item){0});
+	wm_redraw_all();
 	free(rest);
 	shape = (struct desk_shape){.count = 2, .rects = {{20, 30, 100, 200}, {140, 30, 200, 200}}};
 	wm_shape(app, &shape);
