@@ -2,12 +2,20 @@
 #define DESK_DISPLAY_H
 #include "gfx.h"
 
+/* Optional 8x8 dither for an 8-bit display stuck on the console palette. */
+typedef struct {
+	uint8_t map[64][256];
+} ConsolePalette;
+
+void display_console_init(ConsolePalette *p);
+
 /* Hardware palette is independent of the shared 8-bit drawing palette. */
 typedef struct {
 	int bits, gray;
 	uint8_t rgb[256][3];
 	uint8_t mono[4][256]; /* one byte of repeated ink per palette entry and row */
 	uint8_t map[16][256]; /* screen-anchored 4x4 phases */
+	const ConsolePalette *console;
 } Display;
 
 void display_init(Display *d, int bits, int gray, int reverse);

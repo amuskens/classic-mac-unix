@@ -160,6 +160,8 @@ static uint32_t colors[256];
 
 static int set_palette(const uint8_t (*brand)[3])
 {
+	/* Leave the console colors intact, including during the boot splash. */
+	if (display.console) return 0;
 	uint16_t r[256], g[256], b[256];
 	int count = brand ? 16 : fb_bpp <= 8 ? 1 << fb_bpp : 256;
 	for (int i = 0; i < count; i++) {
@@ -217,6 +219,14 @@ static int fb_init(const char *dev)
 		const char *gray = getenv("DESK_GRAYSCALE");
 		display_init(&display, fb_bpp, fb_var.grayscale == 1 || (gray && !strcmp(gray, "1")),
 			     fb_fix.visual == FB_VISUAL_MONO10);
+		const char *console = getenv("DESK_CONSOLE_PALETTE");
+		if (fb_bpp == 8 && !display.gray && console && !strcmp(console, "1")) {
+			ConsolePalette *p = malloc(sizeof *p);
+			if (!p) return -1;
+			display_console_init(p);
+			display.console = p;
+			LOG("using 8-bit console palette with software dithering");
+		}
 	} else {
 		LOG("%d bits per pixel: unsupported framebuffer format", fb_bpp);
 		return -1;
@@ -230,7 +240,7 @@ static int fb_init(const char *dev)
 		return -1;
 	}
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
-	if (fb_bpp == 8 && !display.gray) {
+	if (fb_bpp == 8 && !display.gray && !display.console) {
 		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
 		wm_direct_fb = 1;
 	} else {

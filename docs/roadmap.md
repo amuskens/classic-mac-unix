@@ -71,20 +71,28 @@ system folders stay case-sensitive); and an ext4 root with journaling
 
 ### PowerPC and Mac OS 9 on the Quicksilver
 
-The [PowerPC lab](../platform/powerpc/classic/README.md) runs 9.2.1 with
-QEMU TCG on the 800 MHz G4. The 68k MacBox and Quadra baseline remain
-independent. Work toward native performance in this order.
+The [G4 lab CD](../platform/powerpc/classic/README.md#g4-kvm-and-performance-cd)
+includes a Book3S KVM kernel, a 7450-tuned TCG recovery path, the AltiVec
+indexed viewer and a separate original-video boot choice. The default is
+the Mac OS 9.2.1 snapshot. MacBench 5 on the physical G4 under optimized
+TCG scored 75 for Processor and 36 for Floating Point in one run.
 
-1. Keep a reproducible TCG control and compare each accelerated path on
-   the same guest workload. The optional G4 floating-point build passes
-   the initial arithmetic comparison.
-2. Test the experimental Book3S KVM kernel on the physical machine. Run
-   the reset-vector check as the desktop user before launching an OS.
-3. Establish an OS 9 cold boot from read-only media. Check the firmware
-   handoff, interrupts, display and keyboard before using a writable disk.
-4. Run MacBench 5 and timed Finder interactions on the same Quicksilver
-   under KVM and on bare Mac OS 9. Report CPU, floating point and display
-   separately. Keep TCG as the recovery path.
+The reset-vector and MMIO smoke test passed on the physical G4. The
+running OS 9 snapshot still uses TCG. The RV200 kept the console colors
+on the real monitor. The temporary OS 9 viewer worked with those colors,
+and the [desktop fallback](../platform/powerpc/classic/README.md#quicksilver-display-fallback)
+passed an 8-bit virtual boot and offscreen tests on the G4.
+
+1. Cold-boot the read-only 9.2.1 CD with KVM on the Quicksilver. Check
+   firmware handoff, interrupts, Finder, keyboard and mouse. Capture boot
+   progress if it stalls. Keep the TCG snapshot available for recovery.
+2. Repeat MacBench 5 and the Finder timing test on identical disposable
+   installed systems under KVM and optimized TCG. Repeat the workload
+   under native Mac OS 9 on the same G4. Report processor, floating point,
+   graphics and interaction times separately.
+3. Trace the RV200 palette writes and check which hardware palette the
+   active display uses. Verify the full Mac palette with a 256-index chart
+   and check the optional software fallback on the next physical boot.
 
 ### Hardware cards: where this can beat Classic
 

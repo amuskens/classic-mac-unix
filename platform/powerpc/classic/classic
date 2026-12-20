@@ -2,7 +2,6 @@
 set -eu
 d=/opt/classic
 profile=${1:-92}
-accel=tcg,tb-size=16,thread=single
 if [ "$profile" = boot ]; then
     profile=92
     for arg in $(cat /proc/cmdline); do
@@ -11,59 +10,90 @@ if [ "$profile" = boot ]; then
         esac
     done
 fi
+missing() {
+    echo "Reboot and choose this system from the CD menu." >&2
+    exit 1
+}
+cpu=G4
+exe=$d/ppc
+accel=tcg,tb-size=16,thread=single
 case "$profile" in
-    kvm)
+    kvm|kvm-hd)
         if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
             echo "KVM requires the experimental kernel and copland_kvm=1." >&2
             exit 1
         fi
+        timeout 10 /usr/bin/kvm-smoke || {
+            echo "KVM probe failed. Use classic 92 or classic tcg-hd." >&2
+            exit 1
+        }
         title="Mac OS 9.2.1 (KVM)"
-        profile=92
+        cpu=host
         accel=kvm ;;
-    92) title="Mac OS 9.2.1" ;;
+    92|fast|quick|tcg-hd)
+        title="Mac OS 9.2.1"
+        if [ -x "$d/ppcfuse" ] || [ "$profile" = fast ]; then
+            exe=$d/ppcfuse
+            accel=tcg,tb-size=32,thread=single
+        fi ;;
+    control|control-hd) title="Mac OS 9.2.1 (TCG control)" ;;
     81) title="Mac OS 8.1" ;;
     753) title="System 7.5.3" ;;
     off) exit 0 ;;
-    *) echo "Usage: classic [92|81|753|kvm]"; exit 1 ;;
+    *) echo "Usage: classic [92|81|753|control|quick|kvm|kvm-hd|tcg-hd|control-hd]" >&2; exit 1 ;;
 esac
-if [ "$accel" = kvm ]; then
-    test -r "$d/cd92" || { echo "Missing Classic CD" >&2; exit 1; }
-elif [ ! -r "$d/$profile" ]; then
-    echo "Reboot and choose this system from the CD menu." >&2
-    exit 1
-fi
 umask 077
 dir=$(mktemp -d /dev/shm/classic.XXXXXX)
 cd "$dir"
+export TMPDIR="$dir"
 cleanup() {
     if [ -n "${pid:-}" ]; then
         kill "$pid" 2>/dev/null || :
         wait "$pid" || :
     fi
-    rm -f system.qcow2 display
+    rm -f system.qcow2 display quick.qcow2 quicktools.qcow2 cold.qcow2 tools.qcow2
     rmdir "$dir"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
-if [ "$accel" = kvm ]; then
-    # Cold boot from the read-only CD. Never resume TCG device or CPU state.
-    exe=${CLASSIC_PPC:-$d/ppc}
-    set -- -M mac99,via=pmu -cpu host -m 128 -g 640x480x32 -boot d \
-        -drive "file=$d/cd92,media=cdrom,format=qcow2,readonly=on"
-else
-    cp "$d/$profile" system.qcow2
-    chmod 600 system.qcow2
-    if [ "$profile" = 92 ]; then
-        exe=${CLASSIC_PPC:-$d/ppc}
-        set -- -M mac99,via=pmu -cpu G4 -m 128 -g 640x480x32 -drive file=system.qcow2,if=ide,format=qcow2 -boot d -drive "file=$d/cd92,media=cdrom,format=qcow2,readonly=on"
-    else
-        exe=$d/qemu
-        set -- -M q800 -m 96 -g 640x480x8 -kernel "$d/vmlinux" -initrd "$d/initramfs.cpio.gz" \
-            -append "console=ttyS0 rootshell nodhcp" -drive file=system.qcow2,if=none,id=macdisk,format=qcow2 \
-            -device scsi-hd,drive=macdisk,scsi-id=0
-    fi
-    set -- "$@" -loadvm ready
-fi
+exe=${CLASSIC_PPC:-$exe}
+set -- -M mac99,via=pmu -cpu "$cpu" -m 128 -g 640x480x32
+case "$profile" in
+    kvm)
+        test -r "$d/cd92" || missing
+        set -- "$@" -boot d -drive "file=$d/cd92,media=cdrom,format=qcow2,readonly=on" ;;
+    quick)
+        # Snapshot overlays refer to the read-only cold disks by relative path.
+        test -r "$d/quick.qcow2" && test -r "$d/quicktools.qcow2" || missing
+        ln -s "$d/cold.qcow2" cold.qcow2
+        ln -s "$d/tools.qcow2" tools.qcow2
+        cp "$d/quick.qcow2" "$d/quicktools.qcow2" .
+        chmod 600 quick.qcow2 quicktools.qcow2
+        set -- "$@" -boot c -drive file=quick.qcow2,if=ide,format=qcow2 \
+            -drive file=quicktools.qcow2,if=ide,index=2,format=qcow2 -loadvm finder ;;
+    *-hd)
+        test -r "$d/cold.qcow2" && test -r "$d/tools.qcow2" || missing
+        # Identical installed guest for KVM and TCG, with disposable writes.
+        set -- "$@" -boot c -drive "file=$d/cold.qcow2,if=ide,format=qcow2,snapshot=on" \
+            -drive "file=$d/tools.qcow2,if=ide,index=2,format=qcow2,snapshot=on" ;;
+    *)
+        case "$profile" in
+            81|753)
+                exe=$d/qemu
+                set -- -M q800 -m 96 -g 640x480x8 -kernel "$d/vmlinux" -initrd "$d/initramfs.cpio.gz" \
+                    -append "console=ttyS0 rootshell nodhcp" -drive file=system.qcow2,if=none,id=macdisk,format=qcow2 \
+                    -device scsi-hd,drive=macdisk,scsi-id=0 ;;
+            *)
+                profile=92
+                test -r "$d/cd92" || missing
+                set -- "$@" -drive file=system.qcow2,if=ide,format=qcow2 -boot d \
+                    -drive "file=$d/cd92,media=cdrom,format=qcow2,readonly=on" ;;
+        esac
+        test -r "$d/$profile" || missing
+        cp "$d/$profile" system.qcow2
+        chmod 600 system.qcow2
+        set -- "$@" -loadvm ready ;;
+esac
 "$d/lib/ld.so.1" --library-path "$d/lib" "$exe" -L "$d" -accel "$accel" \
     "$@" -nic none -display none -serial null -monitor none -vnc unix:display &
 pid=$!

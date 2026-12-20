@@ -9,6 +9,9 @@ mkdir -p /dev/pts /dev/shm
 mount -t devpts -o mode=0620,gid=5 devpts /dev/pts
 mount -t tmpfs tmpfs /dev/shm
 hostname copland-ppc
+if grep -qw 'copland_palette=console' /proc/cmdline; then
+    export DESK_CONSOLE_PALETTE=1
+fi
 # Only the explicit experimental boot grants the local desktop user KVM.
 if [ -c /dev/kvm ] && grep -qw 'copland_kvm=1' /proc/cmdline; then
     chown 501 /dev/kvm && chmod 600 /dev/kvm

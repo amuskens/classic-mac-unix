@@ -1,5 +1,9 @@
 # G4 private live CD
 
+For the current private build, see [G4 KVM and performance CD](#g4-kvm-and-performance-cd).
+
+## Earlier snapshot-only CD
+
 Use the snapshot ISO in out/powerpc-lab. Burn it as a disc image. Start the
 Quicksilver with C held down and allow time for GRUB to read the entire
 initramfs. The default opens Mac OS 9.2.1. The next two entries select
@@ -75,6 +79,140 @@ The installer and updater come from aps-502-sit.bin with both Macintosh
 forks preserved. The snapshot opens before installation. Anything you
 install in the guest is lost on closing Classic or restarting Copland.
 
+## G4 KVM and performance CD
+
+Run `scripts/make-g4-kvm-cd.sh` with the local g4-qbuild image, build volume,
+qemu-img and private inputs below. It builds and tests the two kernels
+and three RAM archives, then writes `out/powerpc-lab/copland-g4-kvm.iso`
+and its SHA-256 file. Only the selected archive enters RAM. Keep all media,
+ROMs, saved memory and credentials out of Git. The CD boots the Quicksilver
+with C held down. Give GRUB time to load the selected archive.
+
+The default is Mac OS 9.2.1 with the Photoshop 5 installer. It uses the
+7450-tuned TCG build, including the floating-point helpers and a 32 MiB
+translation cache. KVM is a separate cold boot choice. Its launcher runs
+the reset-vector and MMIO check before starting QEMU. If the check or
+the guest fails, the desktop stays available. There is no automatic switch
+from KVM into TCG, so the two can be benchmarked separately.
+
+| Loaded archive | Commands available after closing the guest |
+|---|---|
+| Photoshop | `classic 92` fast snapshot, `classic control` 16 MiB control, `classic kvm` read-only OS 9 CD |
+| MacBench | `classic quick` Finder snapshot, `classic kvm-hd`, `classic tcg-hd` and `classic control-hd` cold boots |
+| Quadra | `classic 81` and `classic 753` |
+
+Both desktop-only choices load the MacBench archive. The default kernel
+includes the experimental ATY,BlueStone_A palette patch for the RV200.
+Select an original-video option to use the previous offb driver.
+
+### Quicksilver display fallback
+
+On the 800 MHz Quicksilver the RV200 kernel reported the BAR2 mapping
+at 1920×1080, 8 bpp, with 2048 bytes per row. A photographed chart of
+the 256 indices still showed the 16 console colors followed by a gray
+ramp. Index 0 was black and 255 was white, so reversing the indices
+alone cannot recover the Mac colors. The reason the hardware kept this
+palette is still open.
+
+If the Photoshop folder has a black background, select **9.2.1 +
+Photoshop 5 (console palette fallback)** on a rebuilt CD. For another
+profile, add `copland_palette=console` to its GRUB `linux` line. The init
+script passes `DESK_CONSOLE_PALETTE=1` to the desktop. This option only
+affects indexed 8-bit color. It skips palette writes and translates
+changed pixels from a shadow buffer as the CPU copies them to the screen.
+The buffer costs about 2 MiB at 1920×1080. Text and grays stay neutral.
+Other colors use ordered dithering and are unsuitable for judging photo
+color. Omit the option for a display with a working Mac palette.
+
+For a local check, boot the RV200 kernel and the rebuilt `photo.gz` on
+QEMU mac99 with `-g 800x600x8` and the fallback entry's kernel arguments.
+Check the desktop, the OS 9 menu bar and the white Photoshop folder.
+The tested OpenBIOS VGA reports a fixed palette and leaves index 255
+black. The fallback uses white at index 15 on both systems. This checks
+the software path only. On the G4, the shared OS 9 preview was visually
+confirmed and the desktop conversion passed offscreen tests. A full
+physical boot with the new option remains to be checked.
+
+### Test sequence on the Quicksilver
+
+1. Boot the default once. Check colours, USB input and the OS 9 window.
+   Use `g4-info` to confirm the address and new SSH host key.
+2. Close Classic, run `kvm-smoke` as mac and look for `KVM PASS`. Then
+   run `classic kvm` and check OpenBIOS, OS 9 startup, keyboard and mouse.
+   This profile uses the locked CD. The kernel grants only the desktop
+   user access to /dev/kvm when `copland_kvm=1` is on the command line.
+3. For the installed system choose the MacBench desktop-only option.
+   Run one guest at a time. Both cold launchers use the same clean disks
+   with temporary writes. No KVM launch restores a saved CPU state.
+   Run Processor and Floating Point from MacBench 5 with the same settings
+   under both accelerators. Use `classic quick` to skip a long TCG boot.
+4. From a terminal with Classic closed, run `classic-time quick`,
+   `classic-time tcg-hd` or `classic-time kvm-hd` for a disposable,
+   headless Finder test. It sends fixed 90 ms keypresses, closes the
+   MacBench Tools window, selects the volume with M and opens it again.
+   It times four pairs using a known white area in the 640×480 RFB stream
+   before compositing. Detection depends on this exact saved desktop.
+   It reports a timeout if the window fails to change. These measurements
+   exclude physical scanout and have a 90 ms lower bound.
+5. A separate boot into native Mac OS 9 on the same G4 is needed for an
+   actual native comparison. Record the OS revision, display mode, cache
+   settings and extensions alongside the scores.
+
+### Private inputs
+
+Keep the existing `initramfs.cpio.gz`, `kernel.config`, `classic/` and
+`photoshop5/` under `out/powerpc-lab`. The additional inputs are in
+`experimental/cold/`. Export standalone copies of the installed OS 9.2.1
+and MacBench Tools disks with `qemu-img convert -c -O qcow2`. Name them
+`cold.qcow2` and `tools.qcow2`. Boot the copies once in QEMU 7.2.20 and
+shut down cleanly in Finder. Retain the original snapshot pair separately.
+
+Create the following overlays from inside that directory.
+
+    qemu-img create -f qcow2 -F qcow2 -b cold.qcow2 quick.qcow2
+    qemu-img create -f qcow2 -F qcow2 -b tools.qcow2 quicktools.qcow2
+    qemu-system-ppc -L ../../classic -M mac99,via=pmu -cpu G4 -m 128 \
+        -g 640x480x32 -boot c -nic none -serial null -monitor stdio \
+        -drive file=quick.qcow2,if=ide,format=qcow2 \
+        -drive file=quicktools.qcow2,if=ide,index=2,format=qcow2
+
+With MacBench Tools open at the upper left and no application running,
+issue `savevm finder`, check `info snapshots` and quit QEMU. The build
+checks the relative backing paths and snapshot names. The launcher copies
+only the overlays to the private session directory for a quick restore.
+Never change the clean base images after creating those overlays.
+
+### Measurements on the 800 MHz 7450
+
+Same 128 MiB MacBench 5 test guest. The original guest was paused.
+Single observations, with the control repeated at both cache sizes.
+
+| TCG build | Cache | Processor | Floating Point |
+|---|---:|---:|---:|
+| Original disc | 16 MiB | 58 | 20 |
+| 7450 hardware FP helpers | 16 MiB | 73 | 32 |
+| 7450 hardware FP helpers | 32 MiB | 73 | 33 |
+| Combined FP helper | 32 MiB | 75 | 36 |
+
+The larger cache reduced translation flushes from five to one for this
+workload. The combined helper performs the arithmetic and status work in
+one call per eligible instruction. Its results, FPSCR and CR1 checksums
+matched the control for 40,960 cases and their overlapping-destination
+record forms. The separate `check-indexed` program compared all 24-bit
+RGB colours against scalar C and checked short spans and guard bytes.
+
+The AltiVec viewer replayed a 640×480 Finder frame at 10 Hz for four
+seconds, two trials each in scalar/vector/vector/scalar order. At 100 Hz,
+combined desktop and viewer CPU time fell from 57 to 28 ticks. Mean time
+to the next request fell from 31.7 ms to 16.1 ms. Neither build missed a
+100 ms deadline. This measures a CPU display path, independently of OS 9.
+
+The quick snapshot reached the Tools window detector in 0.17 seconds
+after the RFB handshake on the physical G4. Close times were 1.664, 1.967,
+0.368 and 0.258 seconds. Open times were 2.379, 1.493, 1.563 and 1.400
+seconds. The TCG cold boot was still loading extensions after five minutes.
+KVM and native OS 9 performance on this hardware remain unmeasured.
+
 ## Quicksilver lab runs without another disc
 
 The 7450 build is experimental. Keep the CD launcher and the current guest
@@ -140,16 +278,17 @@ These are single observations. The dependent FMADD loop took a median
 2.835 seconds over three warm runs, down from 3.646. The separate integer
 and frame conversion loops took 0.309 and 1.658 seconds.
 
-Stage the two builds from out/powerpc-lab/experimental. Use portable
+Stage the three builds from out/powerpc-lab/experimental. Use portable
 ustar archives for BusyBox. Sparse tar extensions can change file names
 on this CD. The tar command below uses macOS bsdtar.
 
-    COPYFILE_DISABLE=1 tar --format ustar -czf - ppc ppcfp viewer classic fast fastfp \
+    COPYFILE_DISABLE=1 tar --format ustar -czf - ppc ppcfp ppcfuse viewer classic fast fastfp fastfuse \
         test-fp check-fp.gz vmlinux | ssh "$G4" \
         'set -e; umask 077; d=$(mktemp -d /dev/shm/g4test.XXXXXX); cd "$d"; tar xzf -; echo "$d"'
 
 In the printed directory, run `./test-fp` to compare builds, `./fastfp`
-for the new guest or `./fast` for the previous control. Run one guest at
+for the hardware helpers, `./fastfuse` for the combined helpers or `./fast`
+for the previous control. Run one guest at
 a time. The check boots a disposable Linux guest with each emulator and
 compares per-operation checksums of raw results and FPSCR. Each operation
 covers 8,192 cases across four rounding modes, including zeros, infinities,
@@ -175,13 +314,13 @@ and SSH configuration. The test boots the kernel and RAM archive with a
 temporary init that exercises early setup, skips networking and runs the
 probe as uid 501. It checks access to the emulator and guest media.
 
-For a future hardware test, boot the matching experimental vmlinux and
+For a standalone hardware test, boot the matching experimental vmlinux and
 live.gz with `console=ttyS0,38400 console=tty0 copland_live copland_kvm=1 classic=off`.
 Only this opt-in grants the desktop account access to /dev/kvm.
 Run `kvm-smoke`, then `classic kvm` for a cold boot from the read-only CD.
 It uses only KVM, requests the host CPU and skips saved TCG state.
 Use `classic 92` for the existing TCG snapshot. The experimental RAM
-archive contains the PPC profile only. The current physical CD cannot
+archive contains the PPC profile only. The earlier Photoshop-only CD cannot
 activate KVM or load a replacement kernel over SSH.
 
 The local nested KVM test progressed through OpenBIOS into Linux kernel
@@ -189,7 +328,7 @@ initialization. OS 9 remained at the firmware CD boot message across
 five captures. A working OS 9 desktop and KVM throughput on the physical
 G4 remain unverified.
 
-The separate platform/powerpc/offb-bluestone-rv200.patch is a candidate
-for the inverted palette on the ATY,BlueStone_A display. It applies to
-Linux 6.18.68 with patch -p1 from the kernel tree. It has not been tested
-on hardware or enabled by the experimental build.
+The CD build pairs the same kernel configuration with two offb variants.
+The nested check of the installed OS 9 disk launched KVM from the desktop
+and showed OpenBIOS. A separate instrumented run recorded increasing disk
+reads. No KVM OS 9 desktop result has yet been obtained.

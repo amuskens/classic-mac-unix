@@ -1,15 +1,15 @@
 #!/bin/sh
-# Run next to the two experimental binaries on the private G4 CD.
+# Run next to the experimental binaries on the private G4 CD.
 set -eu
 cd "$(dirname "$0")"
 d=/opt/classic
 umask 077
 tmp=$(mktemp -d /dev/shm/fp-check.XXXXXX)
-trap 'rm -f "$tmp/ppc" "$tmp/ppcfp" "$tmp/serial"; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/ppc" "$tmp/ppcfp" "$tmp/ppcfuse" "$tmp/serial"; rmdir "$tmp"' EXIT
 trap 'exit 1' INT TERM HUP
-for exe in ppc ppcfp; do
+for exe in ppc ppcfp ppcfuse; do
     timeout 240 "$d/lib/ld.so.1" --library-path "$d/lib" "./$exe" -L "$d" \
-        -accel tcg,tb-size=16,thread=single -M mac99,via=pmu -cpu G4 -m 128 \
+        -accel tcg,tb-size=32,thread=single -M mac99,via=pmu -cpu G4 -m 128 \
         -g 640x480x32 -kernel vmlinux -initrd check-fp.gz \
         -append "console=ttyS0,38400 video=offb:off" -nic none \
         -display none -serial stdio -monitor none >"$tmp/serial" 2>&1 || {
@@ -21,4 +21,5 @@ for exe in ppc ppcfp; do
     cat "$tmp/$exe"
 done
 cmp "$tmp/ppc" "$tmp/ppcfp"
+cmp "$tmp/ppc" "$tmp/ppcfuse"
 echo "Floating-point checksums match"
