@@ -29,7 +29,6 @@ static int test(void)
         0x90640000, /* stw r3,0(r4) */
         0x48000000  /* b . */
     };
-    ram[0x100/4] = 0x48001002; /* ba 0x1000 */
     memcpy(ram + 1024, code, sizeof code);
     __builtin___clear_cache((char *)ram, (char *)(ram + 1024) + sizeof code);
     struct kvm_userspace_memory_region slot = {
@@ -42,7 +41,8 @@ static int test(void)
     if (run == MAP_FAILED) return 1;
     struct kvm_regs regs;
     CHECK(ioctl(cpu, KVM_GET_REGS, &regs));
-    regs.pc = 0x100;
+    /* An empty pending mask must not redirect execution to reset (0x100). */
+    regs.pc = 0x1000;
     regs.msr = 0x1000; /* MSR_ME */
     CHECK(ioctl(cpu, KVM_SET_REGS, &regs));
     CHECK(ioctl(cpu, KVM_RUN, 0));

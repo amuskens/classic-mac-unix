@@ -124,17 +124,70 @@ RFB request rose from 27 to 51 ms. Both met all 40 sender deadlines.
 The indexed viewer saves CPU but this test does not establish lower input
 latency. There is no GPU acceleration on the current CD.
 
-### Native execution status
+### Optional hardware floating point under TCG
 
-The experimental kernel enables Book3S 32-bit KVM and kexec. The probe
-boots the kernel under an outer PowerPC emulator, creates a KVM vCPU,
-branches from the reset vector, multiplies 6 by 7 and checks a big-endian
-MMIO write of 42. A pass exercises the interface under emulation.
-Nested mac99 with OpenBIOS still stalls at guest address 0x100 before
-booting Linux. Investigate reset state and firmware mapping before
-trying Mac OS. Use a fresh cold boot for KVM testing and preserve the TCG
-snapshots. The current CD lacks /dev/kvm, kernel modules and kexec.
-The script leaves the boot kernel, ISO and default accelerator unchanged.
+Add `-e G4_FP=1` to the Docker build above. The additional ppcfp binary
+uses the 7450 for double-precision add, subtract, multiply, divide and
+fused multiply-add for normal operands in round-to-nearest-even mode.
+It saves and restores the host FPSCR, propagates inexact and falls back
+to QEMU for exceptional results, other rounding modes and special values.
+This still translates guest instructions. Keep the unmodified arithmetic
+implementation available.
+
+On the same Quicksilver, MacBench 5 scored 74 for Processor and 33 for
+Floating Point with ppcfp. The earlier tuned build scored 72 and 28.
+These are single observations. The dependent FMADD loop took a median
+2.835 seconds over three warm runs, down from 3.646. The separate integer
+and frame conversion loops took 0.309 and 1.658 seconds.
+
+Stage the two builds from out/powerpc-lab/experimental. Use portable
+ustar archives for BusyBox. Sparse tar extensions can change file names
+on this CD. The tar command below uses macOS bsdtar.
+
+    COPYFILE_DISABLE=1 tar --format ustar -czf - ppc ppcfp viewer classic fast fastfp \
+        test-fp check-fp.gz vmlinux | ssh "$G4" \
+        'set -e; umask 077; d=$(mktemp -d /dev/shm/g4test.XXXXXX); cd "$d"; tar xzf -; echo "$d"'
+
+In the printed directory, run `./test-fp` to compare builds, `./fastfp`
+for the new guest or `./fast` for the previous control. Run one guest at
+a time. The check boots a disposable Linux guest with each emulator and
+compares per-operation checksums of raw results and FPSCR. Each operation
+covers 8,192 cases across four rounding modes, including zeros, infinities,
+denormals and NaNs. Agreement with the control is a regression check.
+It does not prove complete floating-point conformance.
+
+### Experimental KVM boot
+
+Linux 6.18.68 called __ffs on an empty pending interrupt mask. On this
+32-bit build that could select priority zero and inject a system reset.
+The Book3S patch uses find_first_bit so the empty case returns the word
+size. The regression probe starts at 0x1000 with no trampoline at 0x100.
+It checks a guest multiply and an MMIO write of 42.
+
+After the experimental build, create and check the private RAM image.
+
+    docker run --rm -v copland-ppc-work:/work -v "$PWD":/src g4-qbuild \
+        bash -ec 'bash /src/scripts/pack-g4-experimental.sh; bash /src/scripts/test-g4-kvm.sh'
+
+This uses the existing private root and Classic 9.2.1 media. It leaves
+the ISO untouched. Keep live.gz private because it contains local media
+and SSH configuration. The test boots the kernel and RAM archive with a
+temporary init that exercises early setup, skips networking and runs the
+probe as uid 501. It checks access to the emulator and guest media.
+
+For a future hardware test, boot the matching experimental vmlinux and
+live.gz with `console=ttyS0,38400 console=tty0 copland_live copland_kvm=1 classic=off`.
+Only this opt-in grants the desktop account access to /dev/kvm.
+Run `kvm-smoke`, then `classic kvm` for a cold boot from the read-only CD.
+It uses only KVM, requests the host CPU and skips saved TCG state.
+Use `classic 92` for the existing TCG snapshot. The experimental RAM
+archive contains the PPC profile only. The current physical CD cannot
+activate KVM or load a replacement kernel over SSH.
+
+The local nested KVM test progressed through OpenBIOS into Linux kernel
+initialization. OS 9 remained at the firmware CD boot message across
+five captures. A working OS 9 desktop and KVM throughput on the physical
+G4 remain unverified.
 
 The separate platform/powerpc/offb-bluestone-rv200.patch is a candidate
 for the inverted palette on the ATY,BlueStone_A display. It applies to

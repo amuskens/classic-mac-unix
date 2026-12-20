@@ -9,6 +9,10 @@ mkdir -p /dev/pts /dev/shm
 mount -t devpts -o mode=0620,gid=5 devpts /dev/pts
 mount -t tmpfs tmpfs /dev/shm
 hostname copland-ppc
+# Only the explicit experimental boot grants the local desktop user KVM.
+if [ -c /dev/kvm ] && grep -qw 'copland_kvm=1' /proc/cmdline; then
+    chown 501 /dev/kvm && chmod 600 /dev/kvm
+fi
 if [ -s /etc/remote/authorized_keys ]; then
     ifconfig lo up
     # Keep DHCP off the desktop startup path. Retry on unplugged cables.

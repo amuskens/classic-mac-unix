@@ -1,0 +1,5 @@
+--- a/arch/powerpc/kvm/book3s.c
++++ b/arch/powerpc/kvm/book3s.c
+@@ -404 +404 @@
+-	priority = __ffs(*pending);
++	priority = find_first_bit(pending, BITS_PER_LONG);
