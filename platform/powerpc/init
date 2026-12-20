@@ -1,0 +1,17 @@
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o mode=0620,gid=5 devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+hostname copland-ppc
+echo "Copland PowerPC development system ($(uname -m))"
+# desk enumerates input once. USB probing can finish after /init.
+for attempt in $(seq 1 50); do
+    grep -qs "USB Mouse" /sys/class/input/event*/device/name && break
+    sleep 0.1
+done
+exec /sbin/init

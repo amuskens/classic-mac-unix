@@ -7,7 +7,11 @@ alongside the original Mac Finder. Linux
 provides memory protection between boxes, restart on crash, real networking
 (TCP/IP, TLS proxy, SSH, file sharing) and drivers.
 
-**Target hardware: the SE/30, the Mac II series and the Quadras** (a 68030
+The [PowerPC development build](docs/powerpc.md) boots the same Linux
+desktop on QEMU's mac99 G4. The intended physical target is the 800 MHz
+Power Mac G4 Quicksilver. MacBox is currently 68k-only.
+
+**68k target hardware: the SE/30, the Mac II series and the Quadras** (a 68030
 or 68040 with an MMU; the LC II is optional). See
 [docs/hardware-support.md](docs/hardware-support.md). Primary dev target:
 Quadra 800 (QEMU `q800`). Snow emulates the SE/30 and IIcx with a PMMU, for
