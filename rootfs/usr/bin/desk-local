@@ -1,11 +1,38 @@
 #!/bin/sh
-# Launch through the real System 7 Finder. The desktop user owns the
-# shortcuts. Neither these files nor their contents are read as root.
+# Launch through the real System 7 Finder. Only the desktop user reads
+# shortcut files or resolves document paths.
 set -eu
 umask 077
-key=$1 title=$2 target=${3:-} mode=${4:-app}
+key=$1 title=$2 target=${3:-} mode=${4:-app} doc=${6:-}
 case "$key" in *[!0-9a-f]*|'') exit 1;; esac
 [ "${#key}" = 16 ] || exit 1
+fail() { echo "desk-local: $*" >&2; exit 1; }
+# Only the desktop user handles the document. macbox checks the path
+# again from its open ExtFS directory before building an Apple event.
+if [ -n "$doc" ]; then
+    case "$mode" in app|installed) ;; *) fail "This item cannot open a document.";; esac
+    case "$target" in :*|*:) fail "Missing application path.";; *:*) ;; *) fail "Missing application path.";; esac
+    [ "${target##*:}" = "$title" ] || fail "Wrong application name."
+    case "$doc" in "$HOME"/Mac/*) rel=${doc#"$HOME"/Mac/};; *) fail "Move the document into the Mac folder.";; esac
+    # One FIFO command per line. Count raw MacRoman bytes, including
+    # the Unix: prefix in the Str255 passed to the Mac.
+    LC_ALL=C
+    case "$rel" in *[[:cntrl:]]*) fail "Invalid document name.";; esac
+    [ "${#rel}" -le 250 ] || fail "The Mac document path is too long."
+    [ ! -L "$HOME/Mac" ] || fail "The Mac folder cannot be a symbolic link."
+    p=$HOME/Mac rest=$rel depth=0
+    while :; do
+        leaf=${rest%%/*}
+        case "$leaf" in ''|.|..) fail "Invalid document path.";; esac
+        depth=$((depth+1))
+        [ "$depth" -le 32 ] && [ "${#leaf}" -le 31 ] || fail "The Mac document name or path is too long."
+        p=$p/$leaf
+        [ ! -L "$p" ] || fail "A document path cannot contain a symbolic link."
+        [ "$rest" = "$leaf" ] && break
+        rest=${rest#*/}
+    done
+    [ -f "$p" ] || fail "The document is unavailable."
+fi
 publish_apps() {
     # A minimal install may have no apps outside the System Folder.
     if [ -s "$temp/before" ]; then
@@ -59,6 +86,7 @@ fi
 if [ "$mode" = app ] && [ "${target%%:*}" = Unix ]; then
     route=$(desk box-route "i-$key")
     if [ "$route" = main ]; then
+        [ -z "$doc" ] || fail "Select a private MacBox in this application's settings to open documents with it."
         desk-main "$target"
         if [ "${DESK_STAGED:-}" = 1 ]; then
             while MACBOX_INSTANCE=main mactool ping >/dev/null 2>&1; do sleep 5; done
@@ -66,13 +94,18 @@ if [ "$mode" = app ] && [ "${target%%:*}" = Unix ]; then
         exit 0
     fi
 fi
-export MACBOX_INSTANCE=box$(id -u)-$key
+uid=$(id -u)
+export MACBOX_INSTANCE=box$uid-$key
+# Local APPL keys already identify the source, including staged apps.
+# Several installed apps may share one disk, each with a different path.
+recipient=$key
+if [ "$mode" = installed ]; then recipient=$(printf '%s' "$target" | sha256sum | cut -c1-16); fi
 if ! mactool ping >/dev/null 2>&1; then
     # Preserve the already-open image across the asynchronous launch.
     exec 3<&0
     ram=0
     if [ -f "$HOME/.macbox/$key.ram" ]; then read -r ram < "$HOME/.macbox/$key.ram"; fi
-    doas -n /usr/sbin/macbox-local "$key" "$title" "$mode" "$ram" "${5:-0:0}" <&3 &
+    doas -n /usr/sbin/macbox-local "$key" "$title" "$mode" "$ram" "${5:-0:0}" "$target" "$recipient" <&3 &
     pid=$!
     i=0
     until mactool ping >/dev/null 2>&1; do
@@ -97,7 +130,19 @@ if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
     fi
     cp "$baseline" "$temp/before"
 fi
-[ -z "$target" ] || mactool launch "$target"
+# A running copy already has its original executable (and possibly a
+# temporary folder) open. Never send its document to Finder.
+if [ -n "$target" ] && { [ -z "$doc" ] || [ -n "${pid:-}" ]; }; then
+    mactool launch "$target"
+fi
+if [ -n "$doc" ]; then
+    ctl=/var/lib/macbox/$MACBOX_INSTANCE/ctl-$mode-$recipient
+    # The parent is root-owned. A previous app on this disk may have
+    # left a FIFO with no reader. Don't block or use a different app.
+    [ -p "$ctl" ] && [ ! -L "$ctl" ] && [ "$(stat -c '%u:%a' "$ctl")" = "$uid:600" ] &&
+        timeout 2 sh -c 'printf "open %s\n" "$1" > "$2"' sh "$rel" "$ctl" ||
+        fail "Cannot reach $title. Close the other app on this MacBox and try again."
+fi
 if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
     # Compare with the pre-install inventory. Keep polling if the
     # installer installs several applications or takes time to finish.
@@ -117,7 +162,7 @@ if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
     fi
 fi
 # A staged executable can still be reading its resource fork after launch.
-if [ "${DESK_STAGED:-}" = 1 ]; then
+if [ "${DESK_STAGED:-}" = 1 ] && { [ -z "$doc" ] || [ -n "${pid:-}" ]; }; then
     if [ -n "${pid:-}" ]; then wait "$pid" || :
     else while mactool ping >/dev/null 2>&1; do sleep 5; done
     fi

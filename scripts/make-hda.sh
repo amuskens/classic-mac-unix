@@ -172,6 +172,11 @@ fi
 if [ -n "${OTBASE:-}" ]; then
     cp -c "$OTBASE" "$work/otbase.dsk" 2>/dev/null || cp "$OTBASE" "$work/otbase.dsk"
 fi
+# Read the System artwork only from build copies. The boot copy is prepared
+# for Penguin later. Minimal Systems may supply only monochrome icons.
+cp -c "$bootvol" "$work/boot-mac.hfs" 2>/dev/null || cp "$bootvol" "$work/boot-mac.hfs"
+python3 scripts/application-icon.py "$work/application.rsrc" \
+    "$work/otbase.dsk" "$work/appbase.dsk" "$work/boot-mac.hfs"
 docker run --rm -v "$work:/w" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
     -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
@@ -184,6 +189,7 @@ docker run --rm -v "$work:/w" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DE
   fi
   if [ -n "$PHOTOSHOP_MB" ]; then
     sed -e "s/^startupapp .*/startupapp Photoshop/" -e "s/^ramsize .*/ramsize $PHOTOSHOP_MB/" \
+        -e "s/^#@nap SimpleText$/#@nap Photoshop/" \
         -e "s/^#@creator .*/#@creator 8BIM/" -e "/^# /d" etc/macbox/apps/SimpleText > etc/macbox/apps/Photoshop
     install -d -m 0700 var/lib/macbox-settings
     echo "$PHOTOSHOP_MB 0 0" > var/lib/macbox-settings/501-p-Photoshop
@@ -236,6 +242,9 @@ docker run --rm -v "$work:/w" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DE
   fi
   mkdir -p usr/share/desktop
   install -m 644 /w/blue-ridge-*.idx usr/share/desktop/
+  if [ -f /w/application.rsrc ]; then
+    install -m 644 /w/application.rsrc usr/share/desktop/
+  fi
   install -m 755 /w/e2fsck sbin/e2fsck
   ln -sf /proc/mounts etc/mtab        # e2fsck checks whether / is mounted
   mke2fs -q -t ext2 -b 1024 -m 0 -L aux68root -d /r /w/rootfs.ext2 ${ROOT_MB}M
@@ -258,7 +267,6 @@ python3 scripts/penguin-setup.py --vol "$work/boot.hfs" --template "$prefs_tpl" 
     --prefs-out "$work/prefs.bin"
 
 # --------------------------------------- boot volume, System 7.5.3 (sda3)
-cp -c "$bootvol" "$work/boot-mac.hfs" 2>/dev/null || cp "$bootvol" "$work/boot-mac.hfs"
 chmod u+w "$work/boot-mac.hfs"
 H hmount "$work/boot-mac.hfs" >/dev/null
 sysf=$(H hls -1 ":" | grep '^System Folder' | head -1)

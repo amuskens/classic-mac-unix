@@ -1,16 +1,41 @@
 # MacBox settings
 
-Use the top-left menu > Control Panels > MacBox to set memory and color
-depth for new application Macs. Administrators can save system defaults.
+Use the top-left menu > Control Panels > MacBox to set memory, color
+depth and CPU priority. Administrators can save system defaults.
 Displays edits the same depth. Network shows host settings by interface.
 Mac OS panels change only the console Mac's System Folder.
 
+**Match desktop** is the initial color depth. It follows the active Linux
+display on each boot. Choose 256, Thousands or Millions in either panel
+to set a fixed default. For one private application use **Get Info >
+MacBox > Color depth**. **Inherit** follows the system setting and leaves
+the app's memory choice unchanged. See [Displays](desktop.md#displays)
+for the supported screen formats.
+
 Select an application in Linux Finder and choose File > MacBox Settings
 or Get Info > MacBox. Each setting can inherit its default independently.
-Use Defaults resets both and selects Private MacBox. Save and relaunch.
-Running Macs keep their settings. Settings live in `/var/lib/macbox-settings`
+Use Defaults resets all three and selects Private MacBox. Save applies
+CPU priority immediately. Relaunch for memory, color or sharing changes.
+Settings live in `/var/lib/macbox-settings`
 by user and profile or installation. They persist on a writable Linux
 disk. A disposable QEMU overlay loses changes when discarded.
+
+## CPU priority
+
+* **Automatic** favors the front MacBox when Linux reports up to 64 MB of
+  physical RAM, including on a 48 MB Quadra. Larger machines and machines
+  with an unknown memory size use Balanced.
+* **Balanced** gives the desktop and ordinary native tasks higher priority
+  than the active MacBox. Background Macs have lower priority again.
+* **Favor foreground** puts the active MacBox ahead of ordinary native
+  tasks while keeping the desktop input loop first. It also reduces
+  background emulation priority and the cost of unattended display scans.
+* **Inherit** follows the system setting for this private app. Apps sharing
+  the main Mac share its scheduler priority.
+
+These settings change how Linux divides CPU time when several tasks need
+it. A busy MacBox can already use spare CPU time. Neither setting reserves a
+fixed percentage or suspends background work.
 
 ## Sharing the main Mac
 
@@ -110,7 +135,8 @@ private installer disks, automatic sizing uses the profile or 48 MiB for
 imports, capped at 4 MiB through 24 MiB of physical RAM, 6 through 40,
 8 through 64 and 16 through 128. On machines with up to 24 MiB, the desktop
 defers console startup unless booted with `showmac`, gives the console
-4 MiB and defaults to 8-bit color.
+4 MiB and keeps the desktop's color depth. Choosing 256 colors explicitly
+reduces the guest framebuffer size on higher-depth displays.
 
 ## Component sets
 

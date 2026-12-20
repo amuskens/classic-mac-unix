@@ -37,7 +37,7 @@ try:
     d.screen("folder")
     d.click(114, 158, double=True)
     assert d.wait_log("/run/desk/desk.log", "Mac window .*Netscape 2.0 Installer", 60, 1)
-    assert "match" in d.sh("cd /home/mac && cmp Downloads/Browser/.rsrc/* Mac/Launch.*/.rsrc/* && echo match")
+    assert "match" in d.sh("cd /home/mac && cmp Downloads/Browser/.rsrc/* Mac/Launch.*/Browser/.rsrc/* && echo match")
     assert d.wait_log("/run/desk/desk.log", "app Netscape 2.0 Installer: [1-9].*surfaces", 45, 1)
     assert "seeded installer disk" in d.sh("grep seeded /var/log/macbox-box*.log")
     time.sleep(1)

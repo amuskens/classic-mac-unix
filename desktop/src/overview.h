@@ -13,12 +13,6 @@ typedef struct {
 	int count;
 } Preview;
 
-static int ov_visible(Win *w)
-{
-	return !w->phase && !(w->flags & DESK_WF_DESKTOP) &&
-	       (!(w->flags & DESK_WF_APP) || w->nrects);
-}
-
 static const char *ov_name(Win *w)
 {
 	if ((w->flags & DESK_WF_FINDER) && (w->flags & DESK_WF_ZOOM)) return "Finder";
@@ -65,7 +59,7 @@ static int ov_layout(Preview *out)
 	int groups = 0, n = 0;
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
-		if (!ov_visible(w) || w->space != space) continue;
+		if (!workspace_window(w) || w->space != space) continue;
 		int j = 0;
 		while (j < groups && strcmp(ov_name(heads[j]), ov_name(w))) j++;
 		if (j == groups) heads[groups++] = w;
@@ -75,7 +69,7 @@ static int ov_layout(Preview *out)
 		int start = n;
 		for (int j = 0; j < wm_nwins; j++) {
 			Win *w = wm_wins[j];
-			if (ov_visible(w) && w->space == space && !strcmp(ov_name(heads[g]), ov_name(w)))
+			if (workspace_window(w) && w->space == space && !strcmp(ov_name(heads[g]), ov_name(w)))
 				out[n++] = (Preview){.win = w};
 		}
 		Rect area = rect_inset(ov_cell(field, g, groups), 4);
@@ -164,7 +158,7 @@ static void ov_map(Rect map, int j, Rect clip)
 	gfx_set_clip(s, rect_isect(clip,map));
 	for (int i = wm_nwins-1; i >= 0; i--) {
 		Win *win = wm_wins[i];
-		if (!ov_visible(win) || win->space != j || win->minimized) continue;
+		if (!workspace_window(win) || win->space != j || win->minimized) continue;
 		Rect a = window_area(win);
 		Rect r = {map.x0+a.x0*w/s->w, map.y0+a.y0*h/s->h,
 		          map.x0+a.x1*w/s->w, map.y0+a.y1*h/s->h};
@@ -301,7 +295,7 @@ static void draw_overview(Rect clip)
 	}
 	if (ov.dragging) {
 		Win *w = wm_find(ov.pressed);
-		if (w && ov_visible(w)) {
+		if (w && workspace_window(w)) {
 			gfx_fill(s,ov.ghost,C_WHITE);
 			gfx_frame(s,ov.ghost,C_BLACK);
 			thumbnail(s,w,rect_inset(ov.ghost,2),clip);
@@ -316,7 +310,7 @@ static void ov_damage(Win *w)
 		paint((Rect){0,0,wm_screen->w,ov_top()});
 		return;
 	}
-	if (!ov_visible(w)) return;
+	if (!workspace_window(w)) return;
 	paint(space_box(w->space));
 	if (w->space != space) return;
 	Preview list[MAX_WINDOWS];

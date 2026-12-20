@@ -24,7 +24,8 @@ def check(expr):
 
 
 def menu(y):
-    d.ptr_to(417, 575)
+    # Show in Finder opens a folder, hiding the Dock before the next menu.
+    d.ptr_to(417, d.sh_ - 1)
     d.press()
     time.sleep(.75)
     d.ptr_to(417, y)
@@ -42,10 +43,11 @@ try:
           "echo APPLttxt12345678 >.finf/Alpha'")
     d.key('meta_l-shift-o', 1)
     drag(88, 117, 610, 190)
-    drag(610, 190, 400, 575)
+    # With Documents open, the drag must reach the bottom edge to reveal the Dock.
+    drag(610, 190, 400, d.sh_ - 1)
     check("test -f Documents/Alpha && test -L 'Desktop/Alpha alias' && "
           'test "$(cat .dock-pins)" = /home/mac/Documents/Alpha')
-    drag(88, 117, 400, 575)
+    drag(88, 117, 400, d.sh_ - 1)
     check('test "$(cat .dock-pins)" = /home/mac/Documents/Alpha')
     d.screen('pinned')
     check('kill $(pidof deskfinder)')
@@ -59,15 +61,17 @@ try:
     d.screen('revealed')
     menu(510)
     check('test ! -s .dock-pins && test -f Documents/Alpha')
-    d.key('f12')
-    drag(201, 117, 400, 599)
+    d.key('f12')  # Always visible, even without reaching the edge.
+    drag(201, 117, 400, 575)
     check('test "$(cat .dock-pins)" = /home/mac/Documents/Beta.macapp && test -f Documents/Beta.macapp')
-    d.key('f12')
-    drag(88, 117, 400, 575)
+    d.key('f12')  # Restore automatic hiding.
+    drag(88, 117, 400, d.sh_ - 1)
+    check('test "$(tail -n 1 .dock-pins)" = /home/mac/Documents/Alpha')
     if apps:
         d.sh("sed -i 's#^disk .*#disk /dev/sdb#' /etc/macbox/apps/SimpleText")
-        d.click(438, 575)
-        assert d.wait_log('/run/desk/desk.log', 'app SimpleText.*surfaces', 90)
+        # The real SimpleText profile follows both test pins, Beta and Alpha.
+        d.click(480, 575)
+        assert d.wait_log('/var/log/macbox-app-mac-SimpleText-1.log', 'sent first active window layout', 90)
         d.screen('launched')
 except Exception:
     d.screen('failure')

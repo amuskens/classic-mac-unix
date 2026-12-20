@@ -75,23 +75,31 @@ static void refresh_pins(void)
 	struct desk_dock_item reset = {.h = {DESK_DOCK_ITEM, sizeof reset, views->win->id}};
 	send(conn.fd, &reset, sizeof reset, MSG_NOSIGNAL);
 	npins = manual;
+	pins_waiting = 0;
 	for (int k = 0; k < manual; k++) {
 		Item item = {0};
 		strcpy(item.name, base(pins[k]));
-		if (!lstat(pins[k], &item.st) && S_ISREG(item.st.st_mode))
-			mac_info(pins[k], &item.st, &item.mac);
+		if (!lstat(pins[k], &item.st) && S_ISREG(item.st.st_mode)) {
+			if (mac_pending(item.st.st_dev)) pins_waiting = 1;
+			else {
+				mac_index_scsi(pins[k], item.st.st_dev);
+				mac_info(pins[k], &item.st, &item.mac);
+			}
+			item.app = application(pins[k], &item.mac);
+		}
 		send_pin(&item, DESK_DOCK_PIN);
 		free(item.mac.icon);
 	}
 	View menu = {.mode = F_NAME};
 	strcpy(menu.path, APPS);
 	scan(&menu);
+	if (menu.links_waiting) pins_waiting = 1;
 	pins_time = menu.modified;
 	for (int j = 0; j < menu.count && npins < MAX_PINS; j++) {
 		Item *i = menu.items + j;
 		char path[FIND_PATH];
 		if (path_of(&menu, i, path) || pinned_path(path)) continue;
-		if (!S_ISDIR(i->st.st_mode) && !application(path, &i->mac)) continue;
+		if (!S_ISDIR(i->st.st_mode) && !i->app) continue;
 		strcpy(pins[npins++], path);
 		send_pin(i, DESK_DOCK_ITEM);
 	}
@@ -106,7 +114,7 @@ static void pin_selection(View *v)
 		if (!i->selected) continue;
 		char path[FIND_PATH];
 		if (path_of(v, i, path)) { failure(v); break; }
-		int app = S_ISLNK(i->st.st_mode) ? resolve_app(path, &i->mac) :
+		int app = S_ISLNK(i->st.st_mode) ? resolve_app(path, &i->mac, NULL) :
 		          S_ISREG(i->st.st_mode) && application(path, &i->mac);
 		if (!app || below(path, trash) || strpbrk(path, "\r\n")) {
 			message(v, "Drag an application or its alias to the Dock.");

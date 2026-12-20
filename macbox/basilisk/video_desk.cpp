@@ -67,6 +67,7 @@ bool desk_window_mode;			// a desktop window is up (main_macbox.cpp)
 static uint8 *desk_buf;
 static size_t desk_size;
 static uint32 desk_depth;
+bool desk_color_pending;
 static uint32 desk_w, desk_h, desk_stride;
 static uint32 desk_win;
 static pthread_t desk_thread;
@@ -77,15 +78,17 @@ static int desk_background;  // written by the input thread, read at SynchIdleTi
 // A background process can repeatedly request a subset of Mac events,
 // leaving the same event at the head of the queue. Let it sleep after
 // several unchanged idle visits. Never dequeue an event on its behalf.
+// Return true only if Basilisk should still do its own fixed delay.
 bool DeskIdleWait(uint32 head)
 {
+	extern bool MacboxForegroundWait(void);
 	static uint32 last_head;
 	static unsigned repeats;
-	if (!head || !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ||
-	    head != last_head) {
+	const bool background = __atomic_load_n(&desk_background, __ATOMIC_RELAXED);
+	if (!head || !background || head != last_head) {
 		last_head = head;
 		repeats = 0;
-		return !head;
+		return !head && (background || !MacboxForegroundWait());
 	}
 	if (++repeats < 4) return false;
 	repeats = 0;
@@ -203,6 +206,30 @@ static bool target_front()
 {
 	if (!target[0]) return appmac_in_front();
 	return ReadMacInt8(0x910) == target[0] && !memcmp(Mac2HostAddr(0x911), target + 1, target[0]);
+}
+
+// Documents must wait for the exact target. Neither a startup helper nor
+// the Finder that launched it is an acceptable recipient.
+bool DeskDocumentTargetFront(void)
+{
+	return target_front();
+}
+
+// Only private app and installed launches have an executable path. The
+// event stub checks the current process's FSSpec against this Mac path.
+const char *DeskDocumentTarget(uint8 *path)
+{
+	const char *app = getenv("MACBOX_DESKTOP_TARGET_PATH");
+	if (!target[0] || !app || !*app || strlen(app) > 3 * 255)
+		return NULL;
+	uint8 buf[3 * 255];
+	size_t n = rtb_utf8_to_mac((const uint8 *)app, strlen(app), buf);
+	if (n > 255 || n <= target[0] || buf[n - target[0] - 1] != ':' ||
+	    memcmp(buf + n - target[0], target + 1, target[0]))
+		return NULL;
+	path[0] = n;
+	memcpy(path + 1, buf, n);
+	return getenv("MACBOX_DESKTOP_TARGET");
 }
 // An installed application can register a Startup Items helper that owns
 // the first dialog before the Finder launch event runs (Netscape Setup).
@@ -387,26 +414,38 @@ static void *desk_input_func(void *arg)
 	extern void CrashPoll(void);			// crash_macbox.cpp
 	extern bool CrashKey(int code, int value);
 	extern void MacboxWakeOnInput(void);
+	extern uint32 macbox_tick_count(void);
 	// events, and the clipboard (up to 64 KB)
 	static uint8 msg[DESK_CLIP_MSG_MAX + 4] __attribute__((aligned(4)));
 	vector<uint8> clip;
 	const bool shapes = integrated && !getenv("MACBOX_PRELOAD");
 	unsigned buttons = 0;
+	uint32 last_scan = 0;
+	unsigned moves = 0;
 	while (!desk_cancel) {
-		if (shapes) publish_shape();
-		if (macbox_tick_watchdog)
-			macbox_tick_watchdog();
-		CrashPoll();	// restart keys, hang watchdog (docs/crash-handling.md)
-		// what Mac applications copied goes to the desktop (which takes it
-		// only while this window is in front)
-		if (desk_clip && RtbDeskClipTake(clip) &&
-		    send(desk_fd, &clip[0], clip.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
-			printf("macbox: clipboard: could not send it to the desktop: %s\n", strerror(errno));
+		// During a motion burst, give ADB the next position without walking
+		// every Mac window or taking the clipboard lock on every sample.
+		// The count bound keeps watchdogs alive even if the tick stalls.
+		uint32 now = macbox_tick_count();
+		if (!moves || now != last_scan || moves >= 8) {
+			moves = 0;
+			last_scan = now;
+			if (shapes) publish_shape();
+			if (macbox_tick_watchdog)
+				macbox_tick_watchdog();
+			CrashPoll();
+			if (desk_clip && RtbDeskClipTake(clip) &&
+			    send(desk_fd, &clip[0], clip.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+				printf("macbox: clipboard: could not send it to the desktop: %s\n", strerror(errno));
+		}
 		struct pollfd pf = { desk_fd, POLLIN, 0 };
 		// A focus or input event wakes poll immediately. Only the passive
 		// shape scan runs less often while the Mac is behind other windows.
-		if (poll(&pf, 1, shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100) <= 0)
+		if (poll(&pf, 1, shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100) <= 0) {
+			moves = 0;
 			continue;
+		}
+		unsigned consecutive = moves;
 		int n = recv(desk_fd, msg, sizeof msg, MSG_DONTWAIT);
 		if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 		if (n <= 0) {
@@ -423,6 +462,7 @@ static void *desk_input_func(void *arg)
 			break;
 		}
 dispatch:
+		moves = 0;
 		if (n >= (int)sizeof(struct desk_clip) && ((struct desk_hdr *)msg)->type == DESK_CLIP) {
 			if (desk_clip)
 				RtbDeskClipGive(msg, n);
@@ -438,7 +478,7 @@ dispatch:
 		if (n < (int)sizeof ev || ((struct desk_hdr *)msg)->type != DESK_EVENT)
 			continue;
 		memcpy(&ev, msg, sizeof ev);
-		MacboxWakeOnInput();
+		if (ev.kind == DESK_EV_MOUSE_MOVE) moves = consecutive + 1;
 		// While the 68k is busy, several absolute motion events may have
 		// accumulated. Deliver the latest position with a single ADB IRQ.
 		// Never merge drag samples or cross a key/button/clipboard boundary.
@@ -454,6 +494,7 @@ dispatch:
 				n = 0;
 			}
 			ADBMouseMoved(ev.x, ev.y);
+			MacboxWakeOnInput();
 			if (n > 0) {
 				// Process the first non-motion record before polling again.
 				goto dispatch;
@@ -508,6 +549,9 @@ dispatch:
 				RtbDeskClipLeave();
 			break;
 		}
+		// Queue the ADB interrupt or publish the focus/close state before
+		// waking a waiter, so it cannot go back to sleep ahead of input.
+		MacboxWakeOnInput();
 	}
 	return NULL;
 }
@@ -571,7 +615,7 @@ bool DeskVideoInit(bool classic)
 	if (cm && *cm && !desk_close_shutdown)
 		fprintf(stderr, "macbox: MACBOX_DESKTOP_CLOSE=%s: unknown (only \"shutdown\"); no close box\n", cm);
 	snprintf(hello.name, sizeof hello.name, "%s", title);
-	struct desk_welcome wel;
+	struct desk_welcome wel = {};
 	if (send(desk_fd, &hello, sizeof hello, MSG_NOSIGNAL) < 0 ||
 	    desk_wait(DESK_WELCOME, &wel, sizeof wel, NULL) < 0) {
 		fprintf(stderr, "macbox: no answer from the desktop\n");
@@ -612,6 +656,7 @@ bool DeskVideoInit(bool classic)
 	const char *depth = getenv("MACBOX_DESKTOP_DEPTH");
 	if (depth && (!strcmp(depth, "8") || !strcmp(depth, "16") || !strcmp(depth, "32")))
 		desk_depth = atoi(depth);
+	desk_color_pending = !wel.screen_gray && wel.screen_bits >= 4;
 	bool fixed = snapshot_fb_fixed(fix_addr, fix_len, fix_x, fix_y, fix_bpp, fix_bpr);
 	if (fixed) {
 		if (fix_bpp != desk_depth || (fix_addr & 4095)) {
@@ -742,6 +787,50 @@ static void close_setup(bool finder)
 		q.ttype = FOURCC('p','s','n',' '); q.tlen = 8;
 		q.front = 1;
 	}
+}
+
+// System 7 falls back to Grays when no Display Preferences record matches
+// this window. Ask QuickDraw to rebuild its own device and palette once,
+// at task level before a snapshot can be taken. Leave later changes alone.
+extern "C" {
+void macbox_set_color(void);
+struct {
+	uint32 ret, device;
+	uint16 depth;
+	int16 result;
+	uint16 done;
+} macbox_color;
+}
+bool DeskStartColor(M68kRegisters *saved)
+{
+	if (macbox_color.ret) {
+		if (!macbox_color.done) return true; // no snapshots inside SetDepth
+		desk_color_pending = false;
+		printf("macbox: desktop color at %u bpp: SetDepth result %d\n", desk_depth, macbox_color.result);
+		return false;
+	}
+	// Startup extensions can visit idle before Display Manager has
+	// applied the final preferences. Wait for the shell or target app.
+	if (!HasMacStarted() || !ReadMacInt32(0xa1c) ||
+	    !ram_span((uint32)saved - 2, 72) || (ReadMacInt16((uint32)saved - 2) & 0x0700)) return false;
+	if (!target_front() && !(ReadMacInt8(0x910) == 6 && !memcmp(Mac2HostAddr(0x911), "Finder", 6)))
+		return false;
+	uint32 handle = ReadMacInt32(0x8a4); // MainDevice
+	uint32 device = handle_data(handle, 26);
+	if (!device) return false;
+	uint32 pixmap = handle_data(ReadMacInt32(device + 22), 34);
+	if (!pixmap) return false;
+	if (ReadMacInt32(pixmap) != Host2MacAddr(desk_buf) || ReadMacInt16(pixmap + 32) != desk_depth ||
+	    (ReadMacInt16(device + 20) & 1)) { // different monitor or already color
+		desk_color_pending = false;
+		return false;
+	}
+	uint32 pc = (uint32)saved + 66; // EmulOpTrampoline, as for the close box
+	macbox_color.ret = ReadMacInt32(pc);
+	macbox_color.device = handle;
+	macbox_color.depth = desk_depth;
+	WriteMacInt32(pc, (uint32)macbox_set_color);
+	return true;
 }
 
 // Only an idle, fully started app Mac can nap. Never delay a close request.

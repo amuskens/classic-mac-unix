@@ -12,4 +12,12 @@ typedef struct {
 
 void display_init(Display *d, int bits, int gray, int reverse);
 void display_present(const Display *d, const Surface *src, uint8_t *dst, int stride, Rect r);
+
+/* macfb's 16-bit layout is xRGB1555. Ignore the compositor tag. */
+static inline uint16_t display_rgb555(uint32_t rgb)
+{
+	return ((rgb >> 9) & 0x7c00) | ((rgb >> 6) & 0x03e0) | ((rgb >> 3) & 0x001f);
+}
+void display_present_rgb555(const Surface *src, const uint32_t *rgb, const uint32_t palette[256],
+                            uint8_t *dst, int stride, Rect r);
 #endif

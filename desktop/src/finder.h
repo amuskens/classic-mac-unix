@@ -62,8 +62,12 @@ enum {
 	FC_PASTE = 32, FC_TRASH = 64, FC_APP = 128, FC_NOW = 256, FC_VIEW = 512
 };
 #define FIND_PATH 1024
+#define FIND_STAGE_MIB 64
+#define FIND_STAGE_ENTRIES 2048
+#define FIND_STAGE_DEPTH 16
 int find_join(char *out, const char *dir, const char *leaf);
 int find_transfer(const char *src, const char *dst, int copy);
+int find_stage(const char *app, const char *dst, int with_folder);
 int find_trash(const char *src, const char *trash);
 int find_recover(const char *src, const char *trash, const char *target);
 int find_restore(const char *src, const char *trash);

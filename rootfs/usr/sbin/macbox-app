@@ -350,6 +350,11 @@ macbox_run() {
         # A first-run dialog or a failed snapshot must never leave a hidden
         # Mac running. BusyBox timeout execs the command at the same PID.
         timeout -k 10 240 nice -n 15 /usr/bin/macbox "$@" 9>&- &
+    elif [ -n "$desk" ]; then
+        # The desktop adjusts only the emulation thread on focus changes.
+        # Leave the input and timer threads at normal priority so the guest
+        # can draw its cursor even during a continuous burst of motion.
+        /usr/bin/macbox "$@" &
     else
         nice -n 5 /usr/bin/macbox "$@" &
     fi
@@ -518,7 +523,12 @@ launch() {
             fi
         fi
     fi
+    # Force Quit explicitly stopped this launch. Keep unexpected SIGKILL
+    # (including an out-of-memory kill) visible to the user.
     case $st in
+    137)
+        if [ -f "$claim/force-quit" ]; then echo "macbox-app: $id: stopped (Force Quit)"
+        else echo "macbox-app: $id: the Mac ended with status $st (see above)"; fi;;
     80) echo "macbox-app: $id: $startapp quit (or the Mac was shut down)";;
     0) echo "macbox-app: $id: the Mac restarted; not starting it again";;
     9) echo "macbox-app: $id: the sandbox refused to start the Mac (see above)";;

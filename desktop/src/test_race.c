@@ -13,13 +13,17 @@
 static Surface scr;
 void plat_event(Win *w, struct desk_event *ev) { (void)w; (void)ev; }
 void plat_command(int cmd) { (void)cmd; }
+int plat_app_pid(const Win *w) { (void)w; return 0; }
+int plat_force_quit(const Win *w) { (void)w; return -1; }
 const uint8_t *plat_paste_text(size_t *n) { *n = 0; return NULL; }
 void plat_panel_open(const char *name) {}
 int plat_apps(char names[][DESK_TITLE_LEN], int max) { (void)names; (void)max; return 0; }
 void plat_app(const char *name) { (void)name; }
 int plat_startup_palette(const uint8_t (*rgb)[3]) { return 0; }
 void plat_present(Rect r) { (void)r; }
+int plat_mouse_pending(void) { return 0; }
 uint32_t plat_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000000u + tv.tv_usec; }
+uint32_t plat_now_ms(void) { return plat_now_us()/1000; }
 static volatile uint8_t *row;
 static int rowlen;
 static volatile int stop;

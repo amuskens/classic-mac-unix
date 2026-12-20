@@ -53,6 +53,9 @@ One viewer can see the Copland desktop, including MacBox windows.
 The server sends raw changed rectangles on request. For slow links
 choose 8-bit true colour. 16- and 32-bit true colour are also supported.
 Use RFB 3.8 or 3.3, a US keyboard layout and Meta or Super for Command.
+Keypad keysyms retain their keypad identity in MacBox. The viewer's
+Num Lock key maps to Apple Clear. Keypad navigation keysyms type the
+corresponding digits, while dedicated navigation keys retain their actions.
 Clipboard transfer, audio and pre-desktop boot screens are outside this
 protocol. The view-only switch limits VNC input. It does not restrict
 what an authenticated shell can run.

@@ -16,6 +16,16 @@ def check(msg, ok):
         raise AssertionError(msg)
 
 
+def macbox_panel():
+    d.ptr_home()
+    d.ptr_to(15, 10)
+    d.press()
+    d.ptr_to(90, 60)
+    d.ptr_to(200, 60)
+    d.ptr_to(235, 92)
+    d.release()
+
+
 def bitmap(frame, x, y):
     """Pack a native 16x16 monochrome control for comparison with its source."""
     w, _, pixels = frame
@@ -73,8 +83,24 @@ try:
     d.key("right")
     d.screen("shared")
     d.click(270, 172)
+    d.click(270, 202)
     d.key("ret")
-    check("Radio navigation and disabled depth", d.sh("cat " + path).strip() == "12 8 1")
+    check("Shared Mac disables private depth and priority", d.sh("cat " + path).strip() == "12 8 1")
+
+    defaults = "/var/lib/macbox-settings/defaults"
+    macbox_panel()
+    d.click(270, 202)
+    d.key("home")
+    d.key("down")
+    d.key("ret")
+    d.screen("balanced")
+    d.click(450, 296)
+    check("System priority saves independently", d.sh("cat " + defaults).strip() == "0 0 0 1")
+    macbox_panel()
+    d.click(175, 296)
+    d.click(450, 296)
+    check("Reset restores automatic priority", d.sh("cat " + defaults).strip() == "0 0 0")
+    check("System reset preserves private settings", d.sh("cat " + path).strip() == "12 8 1")
 
     d.sh("cd /etc/macbox/apps && for i in 1 2 3 4 5 6 7 8 9; do cp SimpleText Test$i; done")
     d.sh("su mac -c 'desk snapshots' >/tmp/snaplog 2>&1 & true")

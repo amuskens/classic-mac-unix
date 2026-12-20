@@ -127,6 +127,27 @@ EmulOpTrampoline:
 		addql	#4,%sp			| skip saved a7
 		rtr				| pop CCR + PC
 
+/* Like macbox_close_stub below, run with the guest SR and stack restored.
+ * The Palette Manager may need interrupts while it reconfigures QuickDraw. */
+		.globl	macbox_set_color
+		.type	macbox_set_color,@function
+macbox_set_color:
+		lea	%sp@(-6),%sp
+		movew	%ccr,%sp@
+		movel	macbox_color,%sp@(2)
+		moveml	%d0-%d7/%a0-%a6,%sp@-
+		clrw	%sp@-			| OSErr
+		movel	macbox_color+4,%sp@-	| SetDepth(MainDevice, depth, 1, 1)
+		movew	macbox_color+8,%sp@-
+		movew	#1,%sp@-		| whichFlags: gdDevType
+		movew	#1,%sp@-		| flags: color
+		movew	#0x0a13,%d0
+		.word	0xaaa2			| _PaletteDispatch
+		movew	%sp@+,macbox_color+10
+		movew	#1,macbox_color+12
+		moveml	%sp@+,%d0-%d7/%a0-%a6
+		rtr
+
 /*
  *  macbox_close_stub: the close box of a desktop window asks Mac OS to shut
  *  down (video_desk.cpp, docs/desktop.md). DeskIdlePoint() sets the PC that
@@ -222,14 +243,14 @@ macbox_close_stub:
  *  macbox_odoc_stub: an app Mac opens a document (opendoc_macbox.cpp,
  *  docs/app-macs.md section 6). Entered like macbox_close_stub (the PC of
  *  an idle point's EMUL_OP is pointed here, the real one is kept in
- *  macbox_odoc_ae+0). Sends the front process (the application) an
+ *  macbox_odoc_ae+0). Sends the process owning this idle point an
  *  'aevt'/'odoc' Apple event whose direct object is a list with the FSSpec
  *  of the full Mac path at macbox_odoc_ae+12 (a Str255), with kAENoReply,
  *  and returns with every register and the CCR as they were. The result
  *  goes to macbox_odoc_ae+4, +8 counts the runs.
  *
  *  Frame: AEDescs list -32, reply -24, event -16, target -8; PSN -40;
- *  FSSpec (70 bytes) -112.
+ *  FSSpec (70 bytes) -112, process FSSpec -184, ProcessInfoRec -244.
  */
 		.globl	macbox_odoc_stub
 		.type	macbox_odoc_stub,@function
@@ -241,11 +262,59 @@ macbox_odoc_stub:
 		movel	%a0,%sp@(6)
 		movel	%sp@+,%a0
 		moveml	%d0-%d7/%a0-%a6,%sp@-
-		link	%a6,#-112
+		link	%a6,#-244
 		lea	%a6@(-32),%a0		| the four AEDescs: null
 		moveq	#7,%d0
 1:		clrl	%a0@+
 		dbra	%d0,1b
+		| CurApName identified the current process. The front process
+		| may already have changed during a switch.
+		clrw	%sp@-			| GetCurrentProcess(&psn)
+		pea	%a6@(-40)
+		movew	#0x37,%sp@-
+		.word	0xa88f			| _OSDispatch
+		movew	%sp@+,%d7
+		bnew	8f
+		tstb	macbox_odoc_ae+268
+		beqw	4f			| no Finder on a startupapp Mac
+		lea	%a6@(-244),%a0
+		moveq	#14,%d0
+3:		clrl	%a0@+
+		dbra	%d0,3b
+		movel	#60,%a6@(-244)		| processInfoLength
+		lea	%a6@(-184),%a0
+		movel	%a0,%a6@(-188)		| processAppSpec
+		clrw	%sp@-			| GetProcessInformation(&psn, &info)
+		pea	%a6@(-40)
+		pea	%a6@(-244)
+		movew	#0x3a,%sp@-
+		.word	0xa88f
+		movew	%sp@+,%d7
+		bnew	8f
+		movew	#-600,%d7		| procNotFound
+		cmpil	#0x4d414353,%a6@(-224)	| never deliver to Finder ('MACS')
+		beqw	8f
+		clrw	%sp@-			| FSMakeFSSpec(0, 0, app, &spec)
+		clrw	%sp@-
+		clrl	%sp@-
+		pea	macbox_odoc_ae+268
+		pea	%a6@(-112)
+		moveq	#1,%d0
+		.word	0xaa52
+		movew	%sp@+,%d7
+		bnew	8f
+		movew	#-600,%d7
+		moveq	#0,%d0
+		moveb	%a6@(-106),%d0		| FSSpec.name[0]
+		cmpiw	#63,%d0
+		bhiw	8f
+		addqw	#6,%d0			| vRefNum + parID + name (including length)
+		lea	%a6@(-112),%a0
+		lea	%a6@(-184),%a1
+3:		cmpmb	%a0@+,%a1@+
+		dbne	%d0,3b
+		bnew	8f
+4:
 		clrw	%sp@-			| FSMakeFSSpec(0, 0, path, &spec)
 		clrw	%sp@-
 		clrl	%sp@-
@@ -273,14 +342,6 @@ macbox_odoc_stub:
 		movel	%d0,%sp@-
 		movew	#0x0a08,%d0
 		.word	0xa816
-		movew	%sp@+,%d7
-		bnew	8f
-		clrw	%sp@-			| GetFrontProcess(&psn)
-		pea	%a6@(-40)
-		moveq	#-1,%d0
-		movel	%d0,%sp@-
-		movew	#0x39,%sp@-
-		.word	0xa88f			| _OSDispatch
 		movew	%sp@+,%d7
 		bnew	8f
 		clrw	%sp@-			| AECreateDesc(typeProcessSerialNumber, &psn, 8, &target)

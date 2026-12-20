@@ -210,6 +210,7 @@ static const ext2type e2t_translation[] = {
 	{".mpg", FOURCC('M','P','E','G'), FOURCC('T','V','O','D')},
 	{".mpeg", FOURCC('M','P','E','G'), FOURCC('T','V','O','D')},
 	{".mov", FOURCC('M','o','o','V'), FOURCC('T','V','O','D')},
+	{".qt", FOURCC('M','o','o','V'), FOURCC('T','V','O','D')},
 	{".fli", FOURCC('F','L','I',' '), FOURCC('T','V','O','D')},
 	{".avi", FOURCC('V','f','W',' '), FOURCC('T','V','O','D')},
 	{".qxd", FOURCC('X','D','O','C'), FOURCC('X','P','R','3')},
@@ -246,7 +247,10 @@ void get_finfo(const char *path, uint32 finfo, uint32 fxinfo, bool is_dir)
 			int ext_len = strlen(e2t_translation[i].ext);
 			if (path_len < ext_len)
 				continue;
-			if (!strcmp(path + path_len - ext_len, e2t_translation[i].ext)) {
+			const char *suffix = path + path_len - ext_len;
+			if (!strcmp(suffix, e2t_translation[i].ext) ||
+			    (e2t_translation[i].type == FOURCC('M','o','o','V') &&
+			     !strcasecmp(suffix, e2t_translation[i].ext))) {
 				WriteMacInt32(finfo + fdType, e2t_translation[i].type);
 				WriteMacInt32(finfo + fdCreator, e2t_translation[i].creator);
 				break;

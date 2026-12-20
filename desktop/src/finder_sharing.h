@@ -4,6 +4,7 @@ typedef struct {
 	char *path;
 	ino_t ino;
 	dev_t dev;
+	int application;
 } FileRef;
 typedef struct {
 	FileRef *files;
@@ -38,6 +39,7 @@ static int remember_files(View *v, FileSelection *out, int cut)
 		if (!f->path) goto fail;
 		f->ino = i->st.st_ino;
 		f->dev = i->st.st_dev;
+		f->application = S_ISREG(i->st.st_mode) && application(path, &i->mac);
 		next.count++;
 	}
 	clear_selection(out);
@@ -64,6 +66,11 @@ static int transfer_files(FileSelection *s, const char *dir)
 		char dest[FIND_PATH];
 		if (lstat(f->path, &st)) break;
 		if (st.st_dev != f->dev || st.st_ino != f->ino) { errno = ESTALE; break; }
+		if (!strcmp(dir, APPS) && f->application &&
+		    (!below(f->path, APPS) || strchr(f->path + strlen(APPS) + 1, '/'))) {
+			if (find_app_alias(APPS, f->path)) break;
+			continue;
+		}
 		if (find_join(dest, dir, base(f->path)) || find_transfer(f->path, dest, !s->cut)) break;
 	}
 	int failed = done < s->count, err = errno;

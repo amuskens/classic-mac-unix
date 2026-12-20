@@ -168,13 +168,35 @@ static struct MacIcon *family(Resources *r, int id)
 	}
 	return ic;
 }
+/* Disk builds can supply a small resource fork even without a mounted
+ * classic volume. Use the same masks and depth selection as the suitcase. */
+struct MacIcon *mac_stock_icon(const char *path, int id)
+{
+	Resources r = {.fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+	if (r.fd < 0) return NULL;
+	struct MacIcon *ic = NULL;
+	struct stat st;
+	if (!fstat(r.fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 8192) {
+		r.size = st.st_size;
+		if (load_map(&r)) ic = family(&r, id);
+		free(r.map);
+	}
+	close(r.fd);
+	return ic;
+}
+
 /* Read the supplied System suitcase once, sharing decoded families across
  * Finder windows. Missing resources leave the native drawing path intact. */
+static dev_t profile_device;
+static int have_profile_device;
 void mac_system_icons(const int *ids, struct MacIcon **icons, size_t count)
 {
 	struct stat st;
+	have_profile_device = 0;
 	if (lstat(MAC_VOLUME "/System Folder/System", &st) || !S_ISREG(st.st_mode) ||
 	    !mac_volume(st.st_dev)) return;
+	profile_device = st.st_dev;
+	have_profile_device = 1;
 	const MacFork *fork = mac_fork(st.st_ino);
 	if (!fork) return;
 	Resources r = {.fork = fork, .size = fork->size, .fd = -1};
@@ -276,10 +298,12 @@ void mac_info(const char *path, const struct stat *st, MacInfo *m)
 		return;
 	if (mac_volume(st->st_dev))
 		r.fork = mac_fork(st->st_ino);
-	else if (!strcmp(path, "/etc/macbox/apps/Photoshop"))
-		r.fork = mac_application("8BIM");
-	else if (!strcmp(path, "/etc/macbox/apps/SimpleText"))
-		r.fork = mac_application("ttxt");
+	else if (have_profile_device && !strncmp(path, "/etc/macbox/apps/", 17) && mac_volume(profile_device)) {
+		/* External HFS catalogs can contain unrelated versions of the
+		 * same programs. Only borrow profile art from the demo disk. */
+		if (!strcmp(path + 17, "Photoshop")) r.fork = mac_application("8BIM");
+		else if (!strcmp(path + 17, "SimpleText")) r.fork = mac_application("ttxt");
+	}
 	if (r.fork) {
 		memcpy(fi, r.fork->info, 32);
 		r.size = r.fork->size;

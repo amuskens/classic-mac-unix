@@ -1,6 +1,7 @@
 /* Exercise Finder's real filesystem operations in a private temporary home. */
 #include "finder.h"
 #include "finder_mac.h"
+#include "finder_types.h"
 #include "gfx.h"
 #include <assert.h>
 #include <errno.h>
@@ -23,6 +24,121 @@ static int get(const char *path)
 	int value = fgetc(file);
 	assert(!fclose(file));
 	return value;
+}
+
+static void test_associations(const char *home)
+{
+	FindType movie, other;
+	char id[264];
+	assert(find_type(&movie, "Clip", "MooV"));
+	assert(find_type(&other, "Clip.MOV", "????") && !strcmp(other.key, movie.key));
+	assert(find_type(&other, "test.Qt", "    ") && !strcmp(other.key, movie.key));
+	assert(find_type(&other, "test.mov", "TEXT") && strcmp(other.key, movie.key));
+	assert(find_type(&other, "test.WAV", "WAVE") && strcmp(other.key, movie.key));
+	assert(!find_type(&other, "no extension", "????"));
+	assert(!find_type(&other, ".MOV", "????"));
+	assert(find_type(&other, "read.Me", "????") && !strcmp(other.label, ".me"));
+	assert(find_movie_player("MoviePlayer", "abcd") && find_movie_player("QuickTime Player", "TVOD"));
+	assert(find_movie_player("Renamed", "TVOD") && !find_movie_player("SimpleText", "ttxt"));
+
+	assert(!find_handler_read(home, &movie, id) && !id[0]);
+	assert(!find_handler_write(home, &movie, "app/QuickTime Player.macapp"));
+	assert(!find_handler_read(home, &movie, id) && !strcmp(id, "app/QuickTime Player.macapp"));
+	assert(!find_handler_read(home, &other, id) && !id[0]);
+	assert(!find_handler_write(home, &other, "profile/SimpleText"));
+	assert(!find_handler_write(home, &other, "viewer"));
+	assert(find_type(&other, "file.ME", "????") && !find_handler_read(home, &other, id) && !strcmp(id, "viewer"));
+	assert(find_handler_write(home, &other, "app/../bin/sh") < 0);
+	assert(find_handler_write(home, &other, "profile/a/b") < 0);
+	assert(find_handler_write(home, &other, "app/foo\nbar") < 0);
+	assert(!find_handler_write(home, &other, "") && !find_handler_read(home, &other, id) && !id[0]);
+	assert(!symlink("/dev/null", ".finder-open/ext-6d65"));
+	assert(find_handler_read(home, &other, id) < 0);
+	assert(!find_handler_write(home, &other, "viewer"));
+	assert(!find_handler_read(home, &other, id) && !strcmp(id, "viewer"));
+
+	assert(!mkdir("Applications", 0700));
+	put("Applications/Game", 7);
+	assert(!find_app_alias("Applications", "/Volumes/CD/Game"));
+	assert(!find_app_alias("Applications", "/Volumes/CD/Game"));
+	assert(get("Applications/Game") == 7);
+	struct stat st;
+	assert(!lstat("Applications/Game (2)", &st) && S_ISLNK(st.st_mode));
+	assert(lstat("Applications/Game (3)", &st) < 0 && errno == ENOENT);
+	assert(!find_app_alias("Applications", "/Volumes/HD/Game"));
+	assert(!lstat("Applications/Game (3)", &st) && S_ISLNK(st.st_mode));
+}
+
+static void test_stage(void)
+{
+	/* Use the real path because /tmp itself is a symlink on macOS. */
+	char dir[FIND_PATH], src[FIND_PATH], dst[FIND_PATH], path[FIND_PATH];
+	assert(getcwd(dir, sizeof dir));
+	assert(!mkdir("Launch", 0700) && !mkdir("My Game", 0700));
+	assert(!mkdir("My Game/.finf", 0700) && !mkdir("My Game/.rsrc", 0700));
+	assert(!mkdir("My Game/Data", 0700) && !mkdir("My Game/Data/.rsrc", 0700));
+	put("My Game/Start", 1);
+	put("My Game/.finf/Start", 2);
+	put("My Game/.rsrc/Start", 3);
+	put("My Game/Levels", 4);
+	put("My Game/.finf/Levels", 5);
+	put("My Game/Data/Intro", 6);
+	put("My Game/Data/.rsrc/Intro", 7);
+	assert(!find_join(src, dir, "My Game/Start") && !find_join(dst, dir, "Launch/Game"));
+	assert(!find_stage(src, dst, 1));
+	assert(get("Launch/Game/Start") == 1 && get("Launch/Game/.finf/Start") == 2 &&
+	       get("Launch/Game/.rsrc/Start") == 3 && get("Launch/Game/Levels") == 4 &&
+	       get("Launch/Game/.finf/Levels") == 5 && get("Launch/Game/Data/Intro") == 6 &&
+	       get("Launch/Game/Data/.rsrc/Intro") == 7);
+	assert(find_stage(src, dst, 1) < 0 && errno == EEXIST && get("Launch/Game/Start") == 1);
+	assert(!find_join(path, dir, "My Game/recursive") && find_stage(src, path, 1) < 0);
+	assert(!find_empty("Launch"));
+
+	/* Preserve the old single-file operation, including a renamed destination. */
+	assert(!find_stage(src, dst, 0));
+	assert(get(dst) == 1 && get("Launch/.finf/Game") == 2 && get("Launch/.rsrc/Game") == 3 &&
+	       access("Launch/Levels", F_OK) < 0 && !find_empty("Launch"));
+
+	/* An unsafe or oversized sibling must abort and remove the whole copy. */
+	assert(!symlink("../..", "My Game/Data/link"));
+	assert(find_stage(src, dst, 1) < 0 && errno == ELOOP && access(dst, F_OK) < 0);
+	assert(!unlink("My Game/Data/link") && !mkfifo("My Game/Fifo", 0600));
+	assert(find_stage(src, dst, 1) < 0 && errno == EINVAL && access(dst, F_OK) < 0);
+	assert(!unlink("My Game/Fifo") && !symlink("My Game", "Alias"));
+	assert(!find_join(path, dir, "Alias/Start") && find_stage(path, dst, 1) < 0);
+	assert(!symlink("Launch", "Output") && !find_join(path, dir, "Output/Game"));
+	assert(find_stage(src, path, 1) < 0 && access(dst, F_OK) < 0);
+	put("My Game/Data/Huge", 0);
+	assert(!truncate("My Game/Data/Huge", FIND_STAGE_MIB * 1024 * 1024 + 1));
+	assert(find_stage(src, dst, 1) < 0 && errno == EFBIG && access(dst, F_OK) < 0);
+	assert(!unlink("My Game/Data/Huge") && get("My Game/Start") == 1);
+	strcpy(path, "My Game");
+	for (int k = 0; k <= FIND_STAGE_DEPTH; k++) {
+		strcat(path, "/D");
+		assert(!mkdir(path, 0700));
+	}
+	assert(find_stage(src, dst, 1) < 0 && errno == ELOOP && access(dst, F_OK) < 0);
+	assert(!find_empty("My Game/D"));
+	for (int k = 0; k < FIND_STAGE_ENTRIES; k++) {
+		snprintf(path, sizeof path, "My Game/D/%d", k);
+		assert(!link("My Game/Start", path));
+	}
+	assert(find_stage(src, dst, 1) < 0 && errno == E2BIG && access(dst, F_OK) < 0);
+	assert(!find_empty("My Game/D") && !rmdir("My Game/D"));
+
+	/* A loose application must not share the rest of the user's files. */
+	assert(!setenv("HOME", dir, 1) && !find_join(src, dir, "App"));
+	assert(!find_stage(src, dst, 1) && get("Launch/Game/App") == 0 &&
+	       access("Launch/Game/My Game", F_OK) < 0 && !find_empty("Launch"));
+	assert(!rename("My Game", "Downloads") && !find_join(src, dir, "Downloads/Start"));
+	assert(!find_stage(src, dst, 1));
+	assert(get("Launch/Game/Start") == 1 && get("Launch/Game/.finf/Start") == 2 &&
+	       get("Launch/Game/.rsrc/Start") == 3 && access("Launch/Game/Levels", F_OK) < 0 &&
+	       access("Launch/Game/.finf/Levels", F_OK) < 0 && access("Launch/Game/Data", F_OK) < 0);
+	assert(!find_empty("Launch") && !unlink("Downloads/.rsrc/Start"));
+	assert(!symlink("../Levels", "Downloads/.rsrc/Start"));
+	assert(find_stage(src, dst, 1) < 0 && access(dst, F_OK) < 0);
+	assert(find_stage(src, dst, 0) < 0 && access(dst, F_OK) < 0 && access("Launch/.finf/Game", F_OK) < 0);
 }
 
 /* One 16x16 monochrome resource with a single visible pixel. The
@@ -54,6 +170,11 @@ static void test_icon(const char *dir)
 			map[36] = 255;
 		f = fopen(".rsrc/App", "wb");
 		assert(f && fwrite(b, 1, sizeof b, f) == sizeof b && !fclose(f));
+		struct MacIcon *stock = mac_stock_icon(".rsrc/App", 128);
+		assert(!mac_stock_icon(".rsrc/App", -3996));
+		if (malformed) assert(!stock);
+		else assert(stock && stock->mask[0] == 192 && stock->smask[0] == 128);
+		free(stock);
 		MacInfo m = {0};
 		mac_info(path, &st, &m);
 		assert(!strcmp(m.type, "APPL") && !strcmp(m.creator, "TEST"));
@@ -92,6 +213,9 @@ static void test_icon(const char *dir)
 		mac_info(path, &st, &m);
 		assert(m.icon && m.icon->small[0] == (bits == 1 ? 255 : 12));
 		assert(m.icon->smask[0] == 128);
+		struct MacIcon *stock = mac_stock_icon(".rsrc/App", 128);
+		assert(stock && !memcmp(stock, m.icon, sizeof *stock));
+		free(stock);
 		free(m.icon);
 	}
 }
@@ -213,6 +337,8 @@ int main(void)
 	test_catalogs();
 	test_icon(tmp);
 	test_partition(tmp);
+	test_stage();
+	test_associations(tmp);
 	put(src, 1);
 	put(".rsrc/Read Me", 2);
 	put(".finf/Read Me", 3);
@@ -242,7 +368,7 @@ int main(void)
 	assert(!unlink("mount/files") && !mkdir("mount/files", 0700));
 	assert(!find_restore(entry, bin) && get(src) == 7);
 	assert(!chdir("/") && !find_empty(tmp) && !rmdir(tmp));
-	puts("test_finder: icons, SIZE, malformed resources, forks, collisions, copy, Trash, restore and symlink "
+	puts("test_finder: associations, aliases, icons, SIZE, malformed resources, forks, staging, collisions, copy, Trash, restore and symlink "
 	     "safety passed");
 	return 0;
 }

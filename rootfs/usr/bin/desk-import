@@ -1,10 +1,52 @@
 #!/bin/sh
-# Invoked as the desktop user, with a single absolute path. Display any
-# error in the desktop even when Finder has no controlling terminal.
+# Finder supplies absolute paths as the desktop user. The optional third
+# argument for a document is its already resolved application.
 set -eu
 umask 077
 run() {
     action=$1 file=$2 name=${2##*/}
+    doc=
+    if [ "$action" = document ]; then
+        # A running application may keep this file open after the sender
+        # returns. Retain the imported copy, including both forks, for edits.
+        doc=$file
+        [ -f "$doc" ] && [ ! -L "$doc" ] || exit 1
+        case "$doc" in
+            "$HOME"/Mac/*) ;;
+            *)
+                imports=$HOME/Mac/Imports
+                [ ! -L "$imports" ] && mkdir -p "$imports" || exit 1
+                # Reopening a large movie should not fill the HDA with
+                # identical copies. Keep edits to a previous import when
+                # a newer source revision appears on the external volume.
+                src=${doc%/*}
+                revision=$(stat -c '%d:%i:%s:%y:%z' "$doc")
+                for side in .finf .rsrc; do
+                    if [ -f "$src/$side/$name" ]; then
+                        revision="$revision:$side:$(stat -c '%i:%s:%y:%z' "$src/$side/$name")"
+                    fi
+                done
+                id=$(printf '%s\n%s' "$doc" "$revision" | sha256sum | cut -c1-16)
+                dest=$imports/Document.$id
+                if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+                    tmp=$(mktemp -d "$imports/.copy.XXXXXX")
+                    trap 'rm -rf "$tmp"' EXIT
+                    desk stage-app "$doc" "$tmp/$name"
+                    mv -Tn "$tmp" "$dest"
+                    if [ -d "$tmp" ]; then rm -rf "$tmp"; fi
+                    trap - EXIT
+                fi
+                [ -d "$dest" ] && [ ! -L "$dest" ] && [ -f "$dest/$name" ] &&
+                    [ ! -L "$dest/$name" ] || { echo "Check the imported copy in Mac > Imports."; exit 1; }
+                doc=$dest/$name;;
+        esac
+        file=$3 name=${3##*/}
+        case "$file" in
+            /etc/macbox/apps/*) desk-app --open "$name" "$doc" 1; return;;
+            *.[mM][aA][cC][aA][pP][pP]) action=shortcut;;
+            *) action=app;;
+        esac
+    fi
     case $action in
     settings)
         shareable=yes
@@ -39,7 +81,7 @@ run() {
         [ -f "$file" ] && [ ! -L "$file" ] || exit 1
         { read -r key; IFS= read -r path; } < "$file"
         [ -n "$path" ] || exit 1
-        desk-local "$key" "${path##*:}" "$path" installed
+        desk-local "$key" "${path##*:}" "$path" installed 0:0 "$doc"
         ;;
     cd) desk-local 00000000000000cd "CD-ROM" "" cd;;
     app|media)
@@ -48,21 +90,35 @@ run() {
             desk-local "$key" "$name" "" media < "$file"
             exit
         fi
-        # Only the Unix volume is exposed to the Mac. Stage just this file
-        # and its two forks as the session user, retaining the source key.
+        # Only the Unix volume is exposed to the Mac. Preserve the folder
+        # name and relative layout without moving the original or its alias.
         case "$file" in
             "$HOME"/Mac/*) ;;
             *)
                 [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+                folder=${file%/*}
+                folder=${folder##*/}
+                case "$folder" in ''|.*|*:*) folder=Files;; esac
+                [ "${#folder}" -le 31 ] || folder=Files
                 stage=$(mktemp -d "$HOME/Mac/Launch.XXXXXX")
-                leaf=$name
+                stage_id=$(stat -c '%d:%i' "$stage")
+                ready=
                 cleanup_stage() {
-                    rm -f "$stage/$leaf" "$stage/.finf/$leaf" "$stage/.rsrc/$leaf"
-                    rmdir "$stage/.finf" "$stage/.rsrc" "$stage" 2>/dev/null || :
+                    # Preserve any local saves made alongside the application.
+                    if [ "$(stat -c '%d:%i' "$stage" 2>/dev/null)" = "$stage_id" ]; then
+                        if [ -n "$ready" ] && changed=$(find "$stage" -newer "$ready" -print -quit) &&
+                           [ -z "$changed" ]; then
+                            rm -rf "$stage"
+                        else
+                            rmdir "$stage" 2>/dev/null || :
+                        fi
+                    fi
+                    if [ -n "$ready" ]; then rm -f "$ready"; fi
                 }
                 trap cleanup_stage EXIT
-                desk stage-app "$file" "$stage/$leaf"
-                file=$stage/$leaf
+                desk stage-folder "$file" "$stage/$folder"
+                ready=$(mktemp)
+                file=$stage/$folder/$name
                 export DESK_STAGED=1
                 ;;
         esac
@@ -72,8 +128,10 @@ run() {
         path=$(mactool utf8 "Unix:$(printf '%s' "$rel" | tr / :)")
         name=${path##*:}
         mode=app
-        case "$(printf '%s' "$name" | tr A-Z a-z)" in *install*|*setup*|*.sea) mode=install;; esac
-        desk-local "$key" "$name" "$path" "$mode" "$(desk app-size "$file")"
+        if [ -z "$doc" ]; then
+            case "$(printf '%s' "$name" | tr A-Z a-z)" in *install*|*setup*|*.sea) mode=install;; esac
+        fi
+        desk-local "$key" "$name" "$path" "$mode" "$(desk app-size "$file")" "$doc"
         ;;
     esac
 }

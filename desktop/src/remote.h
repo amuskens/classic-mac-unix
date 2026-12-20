@@ -77,11 +77,37 @@ static void remote_strip(void)
 }
 static int remote_code(unsigned sym)
 {
+	/* Keep keypad keysyms distinct even when the viewer reports the
+	 * navigation legends of a PC keypad with Num Lock off. */
+	static const uint8_t keypad[] = {
+		KEY_KP0, KEY_KP1, KEY_KP2, KEY_KP3, KEY_KP4,
+		KEY_KP5, KEY_KP6, KEY_KP7, KEY_KP8, KEY_KP9
+	};
+	if (sym >= 0xffb0 && sym <= 0xffb9) return keypad[sym - 0xffb0];
 	if (sym >= 32 && sym < 127)
 		for (int c = 1; c <= KEY_SPACE; c++)
 			if (key_char(c,0) == sym || key_char(c,1) == sym) return c;
 	if (sym >= 0xffbe && sym <= 0xffc7) return KEY_F1 + sym-0xffbe;
 	switch (sym) {
+	case 0xff0b: case 0xff7f: return KEY_NUMLOCK; /* Clear */
+	case 0xff8d: return KEY_KPENTER;
+	case 0xff95: return KEY_KP7;
+	case 0xff96: return KEY_KP4;
+	case 0xff97: return KEY_KP8;
+	case 0xff98: return KEY_KP6;
+	case 0xff99: return KEY_KP2;
+	case 0xff9a: return KEY_KP9;
+	case 0xff9b: return KEY_KP3;
+	case 0xff9c: return KEY_KP1;
+	case 0xff9d: return KEY_KP5;
+	case 0xff9e: return KEY_KP0;
+	case 0xff9f: case 0xffae: return KEY_KPDOT;
+	case 0xffaa: return KEY_KPASTERISK;
+	case 0xffab: return KEY_KPPLUS;
+	case 0xffac: return KEY_KPCOMMA;
+	case 0xffad: return KEY_KPMINUS;
+	case 0xffaf: return KEY_KPSLASH;
+	case 0xffbd: return KEY_KPEQUAL;
 	case 0xffc8: return KEY_F11;
 	case 0xffc9: return KEY_F12;
 	case 0xff08: return KEY_BACKSPACE;
