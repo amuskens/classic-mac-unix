@@ -118,6 +118,10 @@ static int tcp_name(const char *s)
 
 void wm_open_panel(const char *name)
 {
+	if (!strcasecmp(name, "Mission Control")) {
+		plat_command(CMD_MISSION);
+		return;
+	}
 	if (!strcasecmp(name, "Startup Disk")) {
 		plat_command(CMD_STARTUP_DISK);
 		return;
@@ -325,6 +329,7 @@ static int finder_capture(Win *old, Win *next)
 }
 static int close_pressed;
 static void clamp_origin(Win *w, int *x, int *y);
+MissionSettings wm_mission = MISSION_DEFAULTS;
 int wm_effects = 1;
 int wm_space_outline;
 enum { ZOOM_STEPS = 7, TRAIL = 3, FRAME_MS = 21, FLASH_MS = 42 };
@@ -2162,6 +2167,7 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"Snapshots...", CMD_SNAPSHOTS, 1};
 	panels.items[panels.n++] = (MenuItem){"Remote Access...", CMD_REMOTE, 1};
 	panels.items[panels.n++] = (MenuItem){"Startup Disk...", CMD_STARTUP_DISK, 1};
+	panels.items[panels.n++] = (MenuItem){"Mission Control...", CMD_MISSION, 1};
 	place_menu(&panels, parent.x1, parent.y0 - 1, width, wm_screen->h - 1);
 	submenu = 1;
 	paint(rect_inset(panels.box, -1));
@@ -2774,7 +2780,13 @@ static void ov_open(void)
 	ov.destination = ov.target = hover = -1;
 	ov_reveal(space);
 	overview = 1;
-	ov.direction = wm_effects || wm_space_outline;
+	/* Keep one configuration throughout the transition and drag. */
+	ov.style = wm_mission.style;
+	if (ov.style == MISSION_AUTO)
+		ov.style = wm_space_outline ? MISSION_BOXES : wm_effects ? MISSION_IMAGES : MISSION_INSTANT;
+	ov.frame_ms = wm_mission.frame_ms;
+	ov.budget = (size_t)wm_mission.cache_kib * 1024;
+	ov.direction = ov.style != MISSION_INSTANT;
 	ov.step = ov.direction ? 1 : OV_STEPS;
 	update_cursor_visibility();
 	wm_redraw_all();
@@ -2808,7 +2820,7 @@ static void ov_close(Win *w)
 	ov.select = w ? w->id : 0;
 	ov.pressed = ov.dragging = ov.focus = 0;
 	ov.target = -1;
-	if ((wm_effects || wm_space_outline) && ov.step > 1) {
+	if (ov.style != MISSION_INSTANT && ov.step > 1) {
 		ov.direction = -1;
 		ov.next = 0;
 	} else ov_finish();
@@ -2817,11 +2829,11 @@ static void ov_close(Win *w)
 static void ov_tick(uint32_t now)
 {
 	if (!overview || !ov.direction || (ov.next && (int32_t)(now-ov.next) < 0)) return;
-	unsigned late = ov.next ? (now-ov.next)/OV_MS : 0;
+	unsigned late = ov.next ? (now-ov.next)/ov.frame_ms : 0;
 	int advance = late >= OV_STEPS ? OV_STEPS : 1+(int)late;
-	ov.next = now + OV_MS;
+	ov.next = now + ov.frame_ms;
 	int previous = ov.step;
-	ov.step += ov.direction*advance*(wm_space_outline ? 3 : 1);
+	ov.step += ov.direction*advance*(ov.style == MISSION_BOXES ? 3 : 1);
 	if (ov.step <= 0) {
 		ov_finish();
 		return;
@@ -2833,7 +2845,7 @@ static void ov_tick(uint32_t now)
 		return;
 	}
 	if (!rect_empty(space_box(ov.destination))) {
-		if (wm_space_outline) {
+		if (ov.style == MISSION_BOXES) {
 			ov_paint_edges(ov_expansion(previous));
 			ov_paint_edges(ov_expansion(ov.step));
 		} else paint(ov_expansion(ov.step));
@@ -2852,7 +2864,7 @@ static void ov_tick(uint32_t now)
 	}
 	/* Restore the old edges and draw the new ones from the same layout.
 	 * With many windows a single pass avoids hundreds of tiny presents. */
-	if (wm_space_outline && ov.step < OV_STEPS && n <= OV_EDGE_LIMIT) {
+	if (ov.style == MISSION_BOXES && ov.step < OV_STEPS && n <= OV_EDGE_LIMIT) {
 		for (int i = 0; i < n; i++) ov.boxes[i] = ov_frame(list+i);
 		ov.nboxes = n;
 		for (int i = 0; i < n; i++) {

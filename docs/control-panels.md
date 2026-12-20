@@ -59,6 +59,21 @@ back. Quit individual apps normally. Shut down the main Mac to reclaim its
 memory. Installers and shortcuts to private disks need their own Mac.
 Direct `macbox-app` invocations always request a private launch.
 
+## Mission Control
+
+Open **Apple menu > Control Panels > Mission Control**. Choose **Save**, then
+press **F9** to try the changes. Each user has separate settings. Choose
+**Defaults** and then **Save** to restore Automatic, Normal and 512 KB.
+
+- **Animation** determines how previews move. Automatic follows the desktop
+  profile. The low-overhead Quadra profile uses Bounding boxes. Choose
+  Window images for animated previews or Instant to skip transitions.
+- **Speed** offers Fast, Normal and Slow. Instant ignores speed.
+- **Preview cache** limits the RAM used for scaled window images while
+  Mission Control is open. Choose Off, 128 KB, 256 KB, 512 KB, 1 MB or
+  2 MB. Images that do not fit are drawn directly. Closing Mission Control
+  frees the cache.
+
 ## Sound
 
 ### Quadra speaker (experimental)

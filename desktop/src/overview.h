@@ -1,7 +1,9 @@
 /* Included by workspace.h. Geometry is rebuilt from the live window list.
  * Keep IDs, never client pointers, between animation frames and drag events. */
-enum { OV_STEPS = 8, OV_MS = 26, OV_EDGE_LIMIT = 8 };
+enum { OV_STEPS = 8, OV_EDGE_LIMIT = 8 };
 static struct {
+	int style, frame_ms;
+	size_t budget;
 	int step, direction, finishing, focus, pressed, x, y, dragging, target, select, destination;
 	uint32_t next;
 	Rect ghost;
@@ -234,7 +236,7 @@ static void ov_label(Rect b, const char *title, int active)
 
 /* Keep only reusable, indexed images. The rail and the card can have
  * different scales. Transient animation sizes draw directly. */
-enum { OV_DIRECT, OV_CARD, OV_RAIL, OV_GHOST, OV_BUDGET = 512 * 1024 };
+enum { OV_DIRECT, OV_CARD, OV_RAIL, OV_GHOST };
 typedef struct {
 	int id, kind;
 	Surface image;
@@ -259,6 +261,7 @@ static void ov_forget(int id)
 
 static OvImage *ov_image(int id, int kind, int width, int height)
 {
+	if (!ov.budget) return NULL;
 	OvImage *slot = NULL;
 	for (unsigned i = 0; i < sizeof ov_images / sizeof ov_images[0]; i++) {
 		OvImage *e = &ov_images[i];
@@ -269,7 +272,7 @@ static OvImage *ov_image(int id, int kind, int width, int height)
 		slot = e;
 		break;
 	}
-	if (!slot || width > (OV_BUDGET - ov_bytes) / height) return NULL;
+	if (!slot || width > (ov.budget - ov_bytes) / height) return NULL;
 	size_t bytes = (size_t)width * height;
 	uint8_t *pixels = malloc(bytes);
 	if (!pixels) return NULL;
@@ -501,7 +504,7 @@ static void draw_overview(Rect clip)
 	if (!rect_empty(space_box(ov.destination))) {
 		/* Expand the chosen miniature into its full desktop. */
 		Rect map = ov_expansion(ov.step);
-		if (wm_space_outline) {
+		if (ov.style == MISSION_BOXES) {
 			ov_outline(s,map);
 			return;
 		}
@@ -514,7 +517,7 @@ static void draw_overview(Rect clip)
 		return;
 	}
 	int n = ov.step == OV_STEPS && clip.y1 <= ov_top() ? 0 : ov_layout(list);
-	if (wm_space_outline && ov.step < OV_STEPS) {
+	if (ov.style == MISSION_BOXES && ov.step < OV_STEPS) {
 		for (int i = n-1; i >= 0; i--) ov_outline(s,ov_frame(list+i));
 		return;
 	}
@@ -532,7 +535,7 @@ static void draw_overview(Rect clip)
 	if (ov.dragging) {
 		Win *w = wm_find(ov.pressed);
 		if (w && workspace_window(w)) {
-			if (wm_space_outline) {
+			if (ov.style == MISSION_BOXES) {
 				ov_outline(s,ov.ghost);
 				return;
 			}
@@ -584,7 +587,7 @@ static void ov_damage(Win *w, Rect damage)
 		Rect box = w->exclusive ? map : rect_inset(ov_miniature(w,map),1);
 		paint(rect_isect(map,ov_project(src,box,damage)));
 	}
-	if (w->space != space || (wm_space_outline && ov.step < OV_STEPS)) return;
+	if (w->space != space || (ov.style == MISSION_BOXES && ov.step < OV_STEPS)) return;
 	Preview list[MAX_WINDOWS];
 	int n = ov_layout(list);
 	for (int i = 0; i < n; i++)
@@ -593,7 +596,7 @@ static void ov_damage(Win *w, Rect damage)
 			paint(ov_project(src,box,damage));
 			break;
 		}
-	if (!wm_space_outline && ov.dragging && ov.pressed == w->id)
+	if (ov.style != MISSION_BOXES && ov.dragging && ov.pressed == w->id)
 		paint(ov_project(src,rect_inset(ov.ghost,2),damage));
 }
 
@@ -622,7 +625,7 @@ static void ov_pointer(void)
 	if (ov.dragging) {
 		Rect old = ov.ghost;
 		ov.ghost = rect_make(x-40,y-24,80,48);
-		if (wm_space_outline) {
+		if (ov.style == MISSION_BOXES) {
 			ov_paint_edges(old);
 			ov_paint_edges(ov.ghost);
 		} else paint_pair(old,ov.ghost);

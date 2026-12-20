@@ -6,7 +6,7 @@
  *     incremental painting did (no stale or missing damage);
  *   - polled windows pick up changes in their buffer and translate palettes.
  *
- *   cc -O2 -o test_render test_render.c wm.c gfx.c && ./test_render OUTDIR
+ *   make -C desktop test
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +14,11 @@
 #include <sys/time.h>
 #include "wm.h"
 #include "finder.h"
+#include "mission.h"
+#include "settings.h"
+
+static int preferences = -1;
+int settings_directory(void) { return dup(preferences); }
 
 static Surface scr;
 static int events, closes, commands[16], ncommands;
@@ -35,6 +40,11 @@ static int count_ev(Win *w, int kind, int code, int value)
 
 void plat_event(Win *w, struct desk_event *ev)
 {
+	if (w->kind == WK_MISSION) {
+		mission_event(w,ev);
+		if (ev->kind == DESK_EV_CLOSE) wm_free_server_window(w);
+		return;
+	}
 	events++;
 	if (ev->kind == DESK_EV_SCROLL) last_scroll = *ev;
 	if (ev->kind == DESK_EV_MOUSE_MOVE) last_move_event = *ev;
@@ -723,6 +733,70 @@ static void press_at(int x, int y, uint32_t *t)
 	move_to(x, y, t);
 	wm_button(0, 1, ++*t);
 	wm_button(0, 0, ++*t);
+}
+
+static void test_mission_panel(const char *dir, uint32_t *clock)
+{
+	char path[] = "/tmp/desk-mission-XXXXXX";
+	if (!mkdtemp(path)) { CHECK(0, "create settings directory"); return; }
+	preferences = open(path,O_RDONLY|O_DIRECTORY);
+	uint32_t t = *clock;
+	mission_init(501);
+	mission_open();
+	Win *panel = wm_front();
+	CHECK(panel && panel->kind == WK_MISSION, "Mission Control panel opens");
+	mission_open();
+	CHECK(wm_front() == panel, "reuse the open panel");
+	shot(dir,"08c-mission-control");
+	/* Tab through the popups and select boxes, fast and no cache. */
+	int keys[] = {15,57,108,108,28, 15,57,102,28, 15,57,102,28};
+	for (unsigned i = 0; i < sizeof keys/sizeof keys[0]; i++)
+		wm_key(keys[i],1,0,0,++t);
+	CHECK(wm_mission.style == MISSION_AUTO, "edits wait for Save");
+	int x = panel->content.x0, y = panel->content.y0;
+	press_at(x+280,y+196,&t);
+	CHECK(wm_front() != panel && wm_mission.style == MISSION_BOXES &&
+	      wm_mission.frame_ms == 16 && !wm_mission.cache_kib, "save Mission Control preferences");
+	mission_init(502);
+	CHECK(wm_mission.style == MISSION_AUTO && wm_mission.cache_kib == 512, "per-user defaults");
+	mission_init(501);
+	CHECK(wm_mission.style == MISSION_BOXES && wm_mission.frame_ms == 16 &&
+	      !wm_mission.cache_kib, "load saved preferences");
+	wm_key(67,1,0,0,++t);
+	wm_tick(++t);
+	submitted = 0;
+	wm_tick(t += 15);
+	CHECK(!submitted, "fast outline waits for the selected interval");
+	wm_tick(++t);
+	CHECK(submitted && submitted < scr.w*scr.h/2, "saved fast outline advances at 16 ms");
+	wm_tick(t += 16);
+	wm_key(1,1,0,0,++t);
+	wm_tick(++t);
+	wm_tick(t += 100);
+	mission_open();
+	press_at(x+56,y+196,&t);
+	wm_key(1,1,0,0,++t);
+	CHECK(wm_mission.style == MISSION_BOXES, "Escape cancels reset");
+	mission_open();
+	press_at(x+56,y+196,&t);
+	int fd = preferences;
+	preferences = -1;
+	press_at(x+280,y+196,&t);
+	CHECK(wm_front()->kind == WK_MISSION && wm_mission.style == MISSION_BOXES,
+	      "failed save preserves settings and keeps panel open");
+	preferences = fd;
+	press_at(x+280,y+196,&t);
+	mission_init(501);
+	CHECK(wm_mission.style == MISSION_AUTO && wm_mission.cache_kib == 512 &&
+	      wm_mission.frame_ms == 26, "restore defaults");
+	CHECK(!settings_save("501-mission","2 0 2048\n"), "write invalid speed");
+	mission_init(501);
+	CHECK(wm_mission.style == MISSION_AUTO && wm_mission.frame_ms == 26, "reject invalid settings");
+	unlinkat(preferences,"501-mission",0);
+	close(preferences);
+	preferences = -1;
+	rmdir(path);
+	*clock = t;
 }
 
 /* Start on an empty second desktop. Drive the public input paths, including
@@ -1519,6 +1593,16 @@ int main(int argc, char **argv)
 	wm_open_panel("Startup Disk");
 	CHECK(ncommands >= 2 && commands[ncommands-2] == CMD_STARTUP_DISK &&
 	      commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk name resolves without a guest");
+	move_to(13,10,&t);
+	wm_button(0,1,++t);
+	move_to(70,60,&t);
+	move_to(205,60,&t);
+	move_to(245,220,&t);
+	wm_button(0,0,++t);
+	CHECK(ncommands && commands[ncommands-1] == CMD_MISSION, "Mission Control in Control Panels");
+	wm_open_panel("Mission Control");
+	CHECK(commands[ncommands-1] == CMD_MISSION, "Mission Control opens by name");
+	test_mission_panel(dir,&t);
 	wm_open_panel("MacTCP");
 	CHECK(commands[ncommands-1] == CMD_TCPIP, "direct MacTCP opens native TCP/IP");
 	wm_select(mac);
@@ -2021,6 +2105,16 @@ int main(int argc, char **argv)
 	wm_tick(t += 27);
 	check_consistent("reversing outline animation");
 	wm_tick(t += 27);
+	wm_mission = (MissionSettings){MISSION_INSTANT,26,0};
+	wm_key(67,1,0,0,++t);
+	memcpy(empty_overview,pix,W*H);
+	guest[0] ^= 0xff;
+	wm_redraw_all();
+	CHECK(memcmp(empty_overview,pix,W*H), "cache off reads the latest client pixels");
+	guest[0] ^= 0xff;
+	wm_key(1,1,0,0,++t);
+	CHECK(pix[19*W+15] == C_BLACK, "instant mode overrides automatic outlines");
+	wm_mission = MISSION_DEFAULTS;
 	wm_space_outline = 0;
 	wm_effects = 1;
 	wm_key(67, 1, 0, 0, ++t);
