@@ -2,9 +2,11 @@
 # New World Power Mac optical image. GRUB loads the entire system into RAM.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+out=out/powerpc
+if [ "${G4_LAB:-0}" = 1 ]; then out=out/powerpc-lab; fi
 scripts/build-powerpc.sh
 docker build -q -t copland-ppc-cd -f docker/Dockerfile.powerpc-cd docker >/dev/null
-docker run --rm -v "$PWD/out/powerpc":/out \
+docker run --rm -v "$PWD/$out":/out \
     -v "$PWD/platform/powerpc/grub.cfg":/grub.cfg:ro copland-ppc-cd bash -ec '
     # Keep this development CD independent of the internal drives.
     if grep -Eq "^CONFIG_(ATA|SCSI|USB_STORAGE|BLK_DEV_NVME)=[ym]" /out/kernel.config; then

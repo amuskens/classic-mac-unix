@@ -1,0 +1,11 @@
+#!/bin/sh
+echo "Copland G4 test system"
+uname -a
+/sbin/ifconfig eth0 | head -2
+echo "Current SSH host key (changes on reboot)"
+if test -r /etc/remote/hostkey.pub; then
+    cat /etc/remote/hostkey.pub
+else
+    echo "Waiting for SSH host key"
+fi
+deskstat

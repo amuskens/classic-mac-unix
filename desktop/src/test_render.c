@@ -551,7 +551,7 @@ static void test_paged_menu(const char *dir, uint32_t *clock)
 			wm_button(0, 1, ++t);
 			wm_button(0, 0, ++t);
 		}
-		CHECK(wm_front() == windows[11] && visible[2][scr.w-7] == C_WHITE,
+		CHECK(wm_front() == windows[11] && visible[2][scr.w-7] == (gfx_platinum && gfx_screen_bits > 1 ? C_GRAY2 : C_WHITE),
 		      "dismissal closes the paged menu without a command");
 		check_consistent("paged menu dismissed");
 	}
@@ -614,7 +614,9 @@ static void test_buttons(void)
 					prev = x;
 				}
 			}
-			CHECK((full[2015] == C_BLACK) == ((flags & (BUTTON_DOWN|BUTTON_DISABLED)) == BUTTON_DOWN),
+			int raised = gfx_platinum && depth > 1 && !(flags & BUTTON_DISABLED);
+			int pressed = (flags & (BUTTON_DOWN|BUTTON_DISABLED)) == BUTTON_DOWN;
+			CHECK(full[2015] == (pressed ? (raised ? C_GRAY5 : C_BLACK) : (raised ? C_GRAY2 : C_WHITE)),
 			      "disabled button cannot press");
 			for (int i = 0; i < 100; i += 5) {
 				b.clip = rect_make(i, 0, 5, 40);
@@ -850,7 +852,7 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	      "the old profile menu region belongs to the guest");
 	move_to(switcher+11,9,&t);
 	wm_button(0,1,++t);
-	CHECK(scr.pix[2*800+switcher+1] == C_BLACK, "the native switcher still opens");
+	CHECK(scr.pix[2*800+switcher+1] == (gfx_platinum && gfx_screen_bits > 1 ? C_HILITE : C_BLACK), "the native switcher still opens");
 	wm_button(0,0,++t);
 	press_at(switcher-8,9,&t);
 	CHECK(count_ev(app,DESK_EV_MOUSE_DOWN,-1,-1) == 1,
@@ -975,7 +977,7 @@ int main(int argc, char **argv)
 	int blank = 1, edit = 0;
 	for (int y = 3; y < 16; y++)
 		for (int x = 75; x < 340; x++)
-			if (pix[y * W + x] != C_WHITE) {
+			if (pix[y * W + x] != (gfx_platinum && gfx_screen_bits > 1 ? C_GRAY2 : C_WHITE)) {
 				if (x < 119) edit++;
 				else blank = 0;
 			}

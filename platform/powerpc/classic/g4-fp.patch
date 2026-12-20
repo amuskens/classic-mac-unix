@@ -1,0 +1,82 @@
+--- a/target/ppc/fpu_helper.c
++++ b/target/ppc/fpu_helper.c
+@@ -526,2 +526,43 @@
+-
++
++
++/* G4 host fast path. Restore the host environment before any fallback.
++ * Restrict to finite normal doubles and round-to-nearest-even. */
++#if defined(__powerpc__) && !defined(__powerpc64__) && !defined(_SOFT_FLOAT)
++static inline bool g4_math(float_status *s, float64 a, float64 b, float64 c,
++                           int op, float64 *out)
++{
++    union { double d; uint64_t bits; } x = {.bits=a}, y = {.bits=b},
++        z = {.bits=c}, result, status;
++    double saved;
++    if (get_float_rounding_mode(s) != float_round_nearest_even ||
++        get_float_exception_flags(s) || !float64_is_normal(a) ||
++        !float64_is_normal(b) || (op == 4 && !float64_is_normal(c))) {
++        return false;
++    }
++#define G4_OP(insn) asm volatile(                 \
++        "mffs %0\n\tmtfsf 255,%3\n\t" insn        \
++        "\n\tmffs %1\n\tmtfsf 255,%0"             \
++        : "=&f"(saved), "=&f"(status.d), "=&f"(result.d) \
++        : "f"(0.0), "f"(x.d), "f"(y.d), "f"(z.d))
++    switch (op) {
++    case 0: G4_OP("fadd %2,%4,%5"); break;
++    case 1: G4_OP("fsub %2,%4,%5"); break;
++    case 2: G4_OP("fmul %2,%4,%5"); break;
++    case 3: G4_OP("fdiv %2,%4,%5"); break;
++    default: G4_OP("fmadd %2,%4,%5,%6"); break;
++    }
++#undef G4_OP
++    if (!float64_is_normal(result.bits) || (status.bits & 0x3c000000)) {
++        return false;
++    }
++    if (status.bits & 0x02000000) {
++        float_raise(float_flag_inexact, s);
++    }
++    *out = result.bits;
++    return true;
++}
++#else
++#define g4_math(s, a, b, c, op, out) false
++#endif
++
+ /* fadd - fadd. */
+@@ -529,2 +570,6 @@
+ {
++    float64 native;
++    if (g4_math(&env->fp_status, arg1, arg2, 0, 0, &native)) {
++        return native;
++    }
+     float64 ret = float64_add(arg1, arg2, &env->fp_status);
+@@ -554,2 +599,6 @@
+ {
++    float64 native;
++    if (g4_math(&env->fp_status, arg1, arg2, 0, 1, &native)) {
++        return native;
++    }
+     float64 ret = float64_sub(arg1, arg2, &env->fp_status);
+@@ -589,2 +638,6 @@
+ {
++    float64 native;
++    if (g4_math(&env->fp_status, arg1, arg2, 0, 2, &native)) {
++        return native;
++    }
+     float64 ret = float64_mul(arg1, arg2, &env->fp_status);
+@@ -626,2 +679,6 @@
+ {
++    float64 native;
++    if (g4_math(&env->fp_status, arg1, arg2, 0, 3, &native)) {
++        return native;
++    }
+     float64 ret = float64_div(arg1, arg2, &env->fp_status);
+@@ -766,2 +823,6 @@
+ {
++    float64 native;
++    if (!madd_flags && g4_math(&env->fp_status, a, b, c, 4, &native)) {
++        return native;
++    }
+     float64 ret = float64_muladd(a, b, c, madd_flags, &env->fp_status);

@@ -69,12 +69,22 @@ Finder and a "show Unix files" switch; case-insensitive user folders (Unix
 system folders stay case-sensitive); and an ext4 root with journaling
 (about +380 KB of kernel). See [filesystem.md](filesystem.md).
 
-### No PowerPC / Mac OS 8-9 version
+### PowerPC and Mac OS 9 on the Quicksilver
 
-Considered and dropped. Mac OS X's Classic environment already runs Mac OS 9
-as a process on a Unix kernel, and does it well. A Linux version would add
-little (older PCI Power Macs, a newer kernel) and would top out at Mac OS
-9.0.4. On 68k nothing comparable exists; A/UX stopped at System 7.0.1.
+The [PowerPC lab](../platform/powerpc/classic/README.md) runs 9.2.1 with
+QEMU TCG on the 800 MHz G4. The 68k MacBox and Quadra baseline remain
+independent. Work toward native performance in this order.
+
+1. Keep a reproducible TCG control and compare each accelerated path on
+   the same guest workload. The optional G4 floating-point build passes
+   the initial arithmetic comparison.
+2. Test the experimental Book3S KVM kernel on the physical machine. Run
+   the reset-vector check as the desktop user before launching an OS.
+3. Establish an OS 9 cold boot from read-only media. Check the firmware
+   handoff, interrupts, display and keyboard before using a writable disk.
+4. Run MacBench 5 and timed Finder interactions on the same Quicksilver
+   under KVM and on bare Mac OS 9. Report CPU, floating point and display
+   separately. Keep TCG as the recovery path.
 
 ### Hardware cards: where this can beat Classic
 

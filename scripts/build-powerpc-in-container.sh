@@ -7,6 +7,7 @@ JOBS=${JOBS:-$(nproc)}
 SRC=/src
 WORK=/work
 OUT=/src/out/powerpc
+if [ -d /access ]; then OUT=/src/out/powerpc-lab; fi
 mkdir -p "$OUT" "$WORK/dl"
 fetch() {
     if [ ! -s "$2" ]; then
@@ -40,6 +41,7 @@ cp "$SRC"/desktop/blue-ridge-*.idx "$ROOT/usr/share/desktop/"
 install -m 755 "$SRC/platform/powerpc/init" "$ROOT/init"
 cp "$SRC/platform/powerpc/inittab" "$ROOT/etc/"
 echo deskfinder > "$ROOT/etc/desk/session"
+if [ -d /access ]; then source "$SRC/scripts/powerpc-access.sh"; fi
 cd "$ROOT"
 find . -print0 | cpio --null -o -H newc | gzip -6 > "$OUT/initramfs.cpio.gz"
 file "$ROOT/bin/busybox" "$ROOT/usr/bin/desk" "$OUT/vmlinux"

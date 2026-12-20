@@ -75,3 +75,44 @@ QEMU mac99 is a development check. Physical optical boot, the graphics
 card's firmware framebuffer and USB input still need verification on the
 Quicksilver. Classic app execution, MacBox integration, audio and network
 services remain outside this build.
+
+## Private Ethernet test CD
+
+The PowerPC desktop selects Platinum-style menus, title bars and buttons
+through `DESK_PLATINUM=1`. Omit that variable to use the original theme.
+For a private build, use OpenSSL with SHA-256 crypt support, OpenSSH and
+the usual Docker build environment.
+
+```sh
+scripts/prepare-g4-access.sh
+G4_LAB=1 scripts/make-powerpc-cd.sh
+(cd out/powerpc-lab && shasum -a 256 -c copland-g4.iso.sha256)
+G4_LAB=1 scripts/run-powerpc.sh --cd
+```
+
+Only the opt-in build includes Dropbear, an SSH public key and local
+password hash. Keep the CD private. Files placed in `out/g4-access/apps/`
+also go into the guest's `~/Classic Apps/` folder. Only put test copies
+there. They use RAM and any changes disappear at shutdown. There is no
+PowerPC guest runtime on this CD.
+
+Connect the onboard Ethernet port to a trusted DHCP network. The desktop
+still starts automatically as `mac`. The console login and desktop lock
+use the password stored on the build Mac in `~/.ssh/copland_g4_test.password`.
+Physical access allows booting the unauthenticated diagnostic root shell.
+The local password is not an SSH credential. Screen sharing and remote
+input start off. SSH can be switched off in Control Panels > Remote Access.
+
+Run `g4-info` in the G4 Terminal. Note the IPv4 address and the public
+host key. Each RAM boot generates a fresh host key after the kernel has
+collected entropy. If it is pending, move the mouse and retry. Compare
+the displayed key with the key received by the client before trusting it.
+Use the address in place of HOST on the development Mac.
+
+```sh
+ssh -i ~/.ssh/copland_g4_test -o IdentitiesOnly=yes mac@HOST g4-info
+```
+
+QEMU uses an emulated RTL8139C+ and forwards 127.0.0.1 port 2224 to
+guest port 22. Physical hardware uses the Sun GEM driver. Its link and
+DHCP still need to be tested. The ordinary CD stays offline.
