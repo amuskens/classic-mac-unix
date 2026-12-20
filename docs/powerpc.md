@@ -45,9 +45,33 @@ The desktop enumerates input once. Startup waits briefly for the QEMU USB
 mouse, which enumerates after the keyboard. Use the launcher’s explicit
 USB devices. The emulated ADB mouse produced incorrect button reports.
 
-The physical target is the 800 MHz Power Mac G4 Quicksilver. This direct
-kernel boot does not test its Open Firmware boot path, graphics card, USB
-controller or IDE disk. The next hardware milestone is a removable boot
-test with a usable console and framebuffer. Do not write these files to
-the Mac's disk as a disk image. Classic app execution, MacBox integration,
-audio and network services remain outside this build.
+## Live CD for the Quicksilver 800 MHz
+
+Build and exercise the optical image with the following commands.
+
+```sh
+scripts/make-powerpc-cd.sh
+(cd out/powerpc && shasum -a 256 -c copland-g4.iso.sha256)
+scripts/run-powerpc.sh --cd
+```
+
+The CD launcher attaches only the ISO. Open Firmware loads GRUB from
+the blessed HFS+ tree. GRUB loads the kernel and initramfs before handing
+off to Linux. The build checks for an Apple partition map entry and BootX,
+and rejects kernels with ATA, SCSI, NVMe or USB storage support. The
+desktop runs from RAM. There is no installer and changes vanish at shutdown.
+
+1. Burn `out/powerpc/copland-g4.iso` as a disc image on a blank CD-R.
+   Verify the burn. A data CD containing the ISO file won't boot.
+2. Connect a wired USB keyboard and mouse directly to the G4. Insert
+   the disc and hold **C** while starting up. Release it at the GRUB menu.
+3. Let the six-second countdown start the desktop. Open Terminal and try
+   `uname -a`. Use the desktop shutdown command to finish.
+4. For troubleshooting, select the second menu entry for a local root
+   shell. Try `cat /proc/cpuinfo`, `cat /proc/fb`, `dmesg | tail` and
+   `poweroff`. Photograph boot messages if the machine stops.
+
+QEMU mac99 is a development check. Physical optical boot, the graphics
+card's firmware framebuffer and USB input still need verification on the
+Quicksilver. Classic app execution, MacBox integration, audio and network
+services remain outside this build.

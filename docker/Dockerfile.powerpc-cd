@@ -1,0 +1,8 @@
+FROM copland-ppc-build
+# Run host tools natively. Extract only GRUB's Open Firmware target modules.
+RUN dpkg --add-architecture ppc64el && apt-get update && \
+    apt-get install -y --no-install-recommends grub-common xorriso genisoimage && \
+    cd /tmp && apt-get download grub-ieee1275-bin:ppc64el && \
+    dpkg-deb -x grub-ieee1275-bin*.deb /tmp/grub && \
+    cp -a /tmp/grub/usr/lib/grub/powerpc-ieee1275 /usr/lib/grub/ && \
+    rm -rf /tmp/grub /tmp/grub-ieee1275-bin*.deb /var/lib/apt/lists/*

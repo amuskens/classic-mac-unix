@@ -62,3 +62,7 @@ CONFIG_USB_PCI=y
 CONFIG_HID_SUPPORT=y
 # The server checks /proc/<pid>/cgroup before accepting session clients.
 CONFIG_CGROUPS=y
+# Apple USB keyboards, including models that need HID quirks.
+CONFIG_NEW_LEDS=y
+CONFIG_LEDS_CLASS=y
+CONFIG_HID_APPLE=y
