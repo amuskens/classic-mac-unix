@@ -14,10 +14,10 @@ volume, verify the text in the new SimpleText Mac, then close the document
 and repeat to check delivery to that same running Mac.
 
 Switching (part "switch"):
-  1. two SimpleText launches from the Applications menu: windows
+  1. two SimpleText launches using desk-app in duplicate test mode: windows
      "SimpleText" and "SimpleText 2" (the application's name, then a number)
-  2. the menu bar's Application menu names the front window
-  3. choosing "Mac OS" in the Application menu brings the console Mac forward
+  2. the right-hand window switcher names the front window
+  3. choosing "Mac OS" in the switcher brings the console Mac forward
   4. Command-Tab steps through the Macs in the menu's order, the Tab never
      reaches a Mac; Command-Shift-Tab goes back
   5. clipboard handoff: maccopy --desk, then Command-Tab to SimpleText: the
@@ -38,6 +38,7 @@ ap.add_argument("--finder", action="store_true")
 ap.add_argument("--import", dest="downloads", action="append", default=[], metavar="FILE")
 ap.add_argument("--cdrom", metavar="IMAGE")
 ap.add_argument("--out", default="out/across-test")
+ap.add_argument("--initrd", default="out/initramfs.cpio.gz")
 ap.add_argument("--disk", default=system_disk("console", "out/across-console.dsk"))
 ap.add_argument("--base", help="prepared app disk (Finder needs a mkfinderbase image)")
 ap.add_argument("--parts", default="switch,open")
@@ -58,25 +59,21 @@ if not a.base and a.finder:
 if not a.base:
     a.base = system_disk("minimal", "out/appbase.dsk")
 d = Desk(a.out, [a.disk, a.base], geometry="800x600x24" if a.interactive and a.finder else "1152x870x8",
+         initrd=a.initrd,
          append="desktop macbox rootshell" + ("" if a.interactive else " showmac"),
          audio_socket=start_audio() if a.interactive else None,
          interactive=a.interactive, hfs=a.disk if a.finder else None, downloads=a.downloads, cdrom=a.cdrom)
 step, note, sh = d.step, d.note, d.sh
-APP = "/usr/sbin/macbox-app"
 LOG = "/var/log/macbox-app-mac-SimpleText-%d.log"
-APPS_X, APPS_Y = 200, 10		# the Applications menu's title (desktop-test.py)
 SW = d.sw
 
 
-def choose_app(k=0, integrated=False):
-    x = SW - 150 if integrated else APPS_X
-    d.ptr_to(x, APPS_Y); d.press(); time.sleep(1)
-    d.ptr_to(x + 10, 20 + 16 * k + 8); time.sleep(1)
-    d.release(); time.sleep(0.5)
+def launch_simpletext():
+    sh("su mac -c 'exec desk-app SimpleText' >/tmp/simpletext-launch 2>&1 & true")
 
 
-def app_menu(item=None, shot=None):
-    """Open the Application menu at the right end of the bar; choose ITEM
+def switch_menu(item=None, shot=None):
+    """Open the window switcher at the right end of the bar; choose ITEM
     (0-based row) or nothing"""
     d.ptr_to(SW - 14, 8); d.press(); time.sleep(1)
     if item is not None:
@@ -89,7 +86,7 @@ def app_menu(item=None, shot=None):
 
 
 def bar_left(img):
-    """left end of the Application menu's title (icon + name) in the bar"""
+    """left end of the window switcher's title (icon + name) in the bar"""
     # The switcher icon begins one pixel above the adjacent digital clock.
     return leftmost_dark(img, SW - 120, SW - 6, 4, 5)
 
@@ -127,12 +124,22 @@ try:
     sh(f"rm -f {LOG % 1} {LOG % 2}")
 
     if "open" in parts:
+        # build753.sh installs SimpleText offline. Let the classic Finder
+        # register it in the disposable Desktop database before opening a
+        # text file. Older console fixtures may already have it registered.
+        opened = sh("""su mac -c 'p=$(mactool catalog | grep ":Apple Extras:SimpleText$" | head -1); """
+                    """[ -n "$p" ] && mactool launch "${p%:*}" && echo opened'""")
+        if "opened" in opened.splitlines():
+            time.sleep(2)
+            d.key("meta_l-w", 1)
         # The console window has been moved. The log records initial positions.
         d.click(nx + w - 41, ny + 104, double=True)  # Unix
         time.sleep(3)
         d.screen("open-unix")
         def open_readme():
-            d.click(nx + 39, ny + 90, double=True)
+            # The Linux Finder creates Applications in the share. Read Me.txt
+            # is the second icon in this fresh Unix volume.
+            d.click(nx + 103, ny + 90, double=True)
         open_readme()
         ok1 = d.wait_log(LOG % 1, "Unix:Read Me.txt sent to SimpleText .*result 0", 120)
         step("Finder opens a shared document in a new SimpleText Mac",
@@ -164,12 +171,15 @@ try:
         d.key("meta_l-w", 1)
         d.key("meta_l-n", 2)
     else:
-        choose_app(0)
+        launch_simpletext()
         ok1 = d.wait_log(LOG % 1, "startup application SimpleText running", 300, count=2)
         time.sleep(3)
 
     if "switch" in parts:
-        choose_app(0, integrated=True)
+        # Only the automated switching test needs two copies. Leave the
+        # default single-instance policy in effect for Finder document opens.
+        sh("touch /etc/macbox/allow-duplicates")
+        launch_simpletext()
         ok2 = d.wait_log(LOG % 2, "startup application SimpleText running", 300)
         time.sleep(5)
         W1, W2 = d.window("SimpleText"), d.window("SimpleText 2")
@@ -177,14 +187,14 @@ try:
         step("two launches of SimpleText: windows \"SimpleText\" and \"SimpleText 2\"", ok1 and ok2 and W1 and W2)
         if not (W1 and W2): raise SystemExit
 
-        # ------------------------------------------ the Application menu's title
+        # ------------------------------------------ window switcher
         img = d.screen("s01-two-simpletexts")
         f1 = d.front(); l_st2 = bar_left(img)
-        img = app_menu(0, "s02-application-menu")	# "Mac OS": the first Mac opened
+        switch_menu(0, "s02-window-switcher")	# "Mac OS": the first Mac opened
         time.sleep(2)
         f2 = d.front(); img2 = d.screen("s03-console-front"); l_con = bar_left(img2)
         note(f"front {f1!r} -> {f2!r}; title starts at x={l_st2} (\"SimpleText 2\"), x={l_con} (\"Mac OS\")")
-        step("the Application menu lists the Macs: choosing its first item brings \"Mac OS\" forward",
+        step("choosing the first window in the switcher brings \"Mac OS\" forward",
              f1 == "SimpleText 2" and f2 == "Mac OS")
         step("the menu bar names the front Mac (the title is shorter for \"Mac OS\" than for \"SimpleText 2\")",
              l_st2 and l_con and l_con - l_st2 > 20, f"{l_con} - {l_st2}")

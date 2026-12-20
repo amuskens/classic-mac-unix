@@ -88,6 +88,9 @@ CONFIG_ADB_CUDA=y
 CONFIG_INPUT_ADBHID=y
 CONFIG_MAC_EMUMOUSEBTN=y
 
+# Classic Mac startup disk preference in PRAM via /dev/nvram.
+CONFIG_NVRAM=y
+
 # --- Storage: built-in SCSI controllers, Mac partition maps, HFS ---
 CONFIG_BLOCK=y
 CONFIG_BLK_DEV=y

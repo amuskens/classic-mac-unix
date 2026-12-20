@@ -48,6 +48,8 @@ run() {
         esac
     fi
     case $action in
+    boot) desk-boot "$file";;
+    boot-space) desk-boot --space "$file";;
     settings)
         shareable=yes
         case "$file" in

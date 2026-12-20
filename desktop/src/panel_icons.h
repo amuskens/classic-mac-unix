@@ -28,6 +28,17 @@ static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 		"  kpwwwwwwwpk ",
 		"  kpppppppppk ",
 		"   kkkkkkkkk  "};
+	static const char *const startup_disk[] = {
+		"              ",
+		"      kk      ",
+		"     kcck     ",
+		"    kcccck    ",
+		"   kkkcckkk   ",
+		"  kwpkcckpwk  ",
+		" kkkkkkkkkkkk ",
+		" kwrwwwwwwwpk ",
+		" kpppppppppgk ",
+		"  kkkkkkkkkk  "};
 	static const char *const mac[] = {
 		"              ",
 		"  kkkkkkkkkk  ",
@@ -109,6 +120,7 @@ static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 	switch (cmd) {
 	case CMD_TCPIP: rows = network; break;
 	case CMD_DISPLAY: rows = monitor; break;
+	case CMD_STARTUP_DISK: rows = startup_disk; break;
 	case CMD_BOX: rows = mac; break;
 	case F_PATTERNS: rows = pattern; break;
 	case CMD_AUDIO: rows = sound; break;

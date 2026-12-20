@@ -78,6 +78,13 @@ def sweep(d):
 
 
 def document(d):
+    # This patch of wallpaper lies under the document title and frame,
+    # clear of the File menu and the cursor. Don't check cursor ownership
+    # on Cmd-W until the original desktop pixels are actually back.
+    def title(frame):
+        return b"".join(frame[3*(640*y+300):3*(640*y+400)] for y in range(24, 39))
+
+    wallpaper = title(d.screen()[2])
     d.key("meta_l-n", 1)
     d.screen("new")
     d.key("ret", 1)
@@ -85,9 +92,16 @@ def document(d):
     def canvas(pixels):
         return b"".join(pixels[3*(640*y+90):3*(640*y+400)] for y in range(60, 300))
 
-    # A default blank RGB document can take several seconds to draw.
-    check(d, "Blank document ready", d.wait_for(
-        lambda: canvas(d.screen()[2]) == b"\xff"*(310*240*3), 45, 0.5))
+    # Photoshop clears the window to white *before* showing the
+    # checkerboard and composing the RGB image. The pointer is still on
+    # File. Wait for the busy watch to turn back into the guest arrow
+    # before starting the motion checks, especially with paced QEMU.
+    def ready():
+        frame = d.screen()[2]
+        return (title(frame) != wallpaper and canvas(frame) == b"\xff"*(310*240*3)
+                and arrows(frame) == [("guest", 48, 10)])
+
+    check(d, "Blank document ready", d.wait_for(ready, 45, 0.5))
     for label, x, y in (("canvas", 180, 130), ("canvas2", 240, 160), ("canvas3", 180, 130)):
         d.ptr_to(x, y)
         frame = d.screen(label)[2]
@@ -99,6 +113,8 @@ def document(d):
             expected[offset:offset+3] = b"\0"*3
         d.step(f"{label} crosshair at {x},{y}", canvas(frame) == expected and not arrows(frame))
     d.key("meta_l-w", 1)
+    check(d, "Document closed", d.wait_for(
+        lambda: title(d.screen()[2]) == wallpaper, 20, 0.5))
     d.step("Native arrow replaces crosshair after close",
            arrows(d.screen("closed")[2]) == [("native", 180, 130)])
 

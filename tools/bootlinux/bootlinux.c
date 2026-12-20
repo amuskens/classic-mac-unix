@@ -3,8 +3,10 @@
  * scripts/make-hda.sh.
  *
  * On a real Mac the startup volume ("MacOS") and the "Linux Boot" partition
- * (Penguin, kernel, initramfs) are both mounted: launch "Linux Boot:Penguin",
- * which reads its prefs from the System Folder and auto-boots Linux.
+ * (Penguin, kernel, initramfs) are both mounted. Launch Penguin on the
+ * same SCSI target as this System Folder, even with other HDAs attached.
+ * The volume's per-image suffix disambiguates the kernel and initrd aliases.
+ * Penguin reads its prefs from the System Folder and auto-boots Linux.
  * Inside macbox the same System Folder starts up, but macbox only has the
  * MacOS partition: "Linux Boot" is not mounted, so do nothing and quit
  * quietly (a Finder alias in Startup Items would stop the desktop with
@@ -24,6 +26,18 @@
 
 static const unsigned char kVolume[] = "\012Linux Boot";
 static const unsigned char kPenguin[] = "\007Penguin";
+
+static int bootVolume(const unsigned char *name)
+{
+    if (EqualString(name, kVolume, false, true))
+        return 1;   /* legacy and custom builds */
+    if (name[0] != 27 || memcmp(name+1, "Linux Boot ", 11))
+        return 0;
+    for (short i = 12; i <= 27; i++)
+        if (!strchr("0123456789abcdef", name[i]) || !name[i])
+            return 0;
+    return 1;
+}
 
 /* Tell the user through the Notification Manager (no UI of our own); the
  * record and text live in the system heap because this app quits at once. */
@@ -58,7 +72,18 @@ int main(void)
 {
     HParamBlockRec pb;
     Str255 name;
-    short i;
+    short i, driver;
+    int16_t volume;
+    int32_t folder;
+
+    if (FindFolder(-32768 /* kOnSystemDisk */, kSystemFolderType, false, &volume, &folder))
+        return 0;
+    memset(&pb, 0, sizeof pb);
+    pb.volumeParam.ioVRefNum = volume;
+    pb.volumeParam.ioNamePtr = name;
+    if (PBHGetVInfoSync(&pb) != noErr)
+        return 0;
+    driver = pb.volumeParam.ioVDRefNum;
 
     for (i = 1; ; i++) {
         memset(&pb, 0, sizeof pb);
@@ -66,7 +91,7 @@ int main(void)
         pb.volumeParam.ioVolIndex = i;
         if (PBHGetVInfoSync(&pb) != noErr)
             break;                              /* no more volumes */
-        if (EqualString(name, kVolume, false, true)) {
+        if (pb.volumeParam.ioVDRefNum == driver && bootVolume(name)) {
             FSSpec spec;
             LaunchParamBlockRec lp;
 #ifdef REQUIRE_32BIT

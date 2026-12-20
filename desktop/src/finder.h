@@ -54,12 +54,15 @@ enum {
 	F_LABEL7 = F_LABEL0 + 7,
 	/* Additional native Edit commands. Keep existing wire codes stable. */
 	F_UNDO,
-	F_CLEAR
+	F_CLEAR,
+	F_BOOT,
+	F_BOOT_SPACE
 };
 /* The client describes the selection, the server owns all menu labels and commands. */
 enum {
 	FC_ITEM = 1, FC_SINGLE = 2, FC_FOLDER = 4, FC_FILES = 8, FC_EDIT = 16,
-	FC_PASTE = 32, FC_TRASH = 64, FC_APP = 128, FC_NOW = 256, FC_VIEW = 512
+	FC_PASTE = 32, FC_TRASH = 64, FC_APP = 128, FC_NOW = 256, FC_VIEW = 512,
+	FC_BOOT = 1024
 };
 #define FIND_PATH 1024
 #define FIND_STAGE_MIB 64

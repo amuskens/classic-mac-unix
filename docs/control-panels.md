@@ -3,7 +3,8 @@
 Use the top-left menu > Control Panels > MacBox to set memory, color
 depth and CPU priority. Administrators can save system defaults.
 Displays edits the same depth. Network shows host settings by interface.
-Mac OS panels change only the console Mac's System Folder.
+[Startup Disk](desktop.md#startup-disk) selects the physical Mac's SCSI
+disk at restart. Inside MacBox, classic panels affect only the guest.
 
 **Match desktop** is the initial color depth. It follows the active Linux
 display on each boot. Choose 256, Thousands or Millions in either panel
@@ -33,9 +34,15 @@ disk. A disposable QEMU overlay loses changes when discarded.
 * **Inherit** follows the system setting for this private app. Apps sharing
   the main Mac share its scheduler priority.
 
+A dedicated MacBox Space temporarily uses **Favor foreground**. The active
+MacBox runs at nice −2. The desktop input loop stays ahead at −3 and
+briefly rises to −8 during mouse movement. Opening Mission Control or
+switching to another Space lowers the MacBox to +15. Returning the MacBox
+to windowed mode restores its saved preference.
+
 These settings change how Linux divides CPU time when several tasks need
-it. A busy MacBox can already use spare CPU time. Neither setting reserves a
-fixed percentage or suspends background work.
+it. A busy MacBox can use spare CPU time. No mode reserves a fixed percentage
+or suspends background work.
 
 ## Sharing the main Mac
 

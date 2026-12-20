@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include "gfx.h"
 #include "font_data.h"
+#include "sync_row.h"
 
 /* ------------------------------------------------------------ palette */
 
@@ -580,8 +581,7 @@ void gfx_blit(Surface *s, int dx, int dy, const uint8_t *src, int sstride, int w
 		if (!lut)
 			memcpy(dp, sp, n);
 		else
-			for (int i = 0; i < n; i++)
-				dp[i] = lut[sp[i]];
+			sync_mapped_row(sp, dp, n, lut, NULL, NULL);
 	}
 }
 

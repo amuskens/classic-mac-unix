@@ -593,6 +593,11 @@ static Rect draw_input(View *v)
 	if (!v->replace) gfx_vline(s, end + 1, r.y0 + 44, r.y0 + 60, C_BLACK);
 	return rect_isect(field, s->clip);
 }
+static int boot_dialog(int cmd) { return cmd == F_BOOT || cmd == F_BOOT_SPACE; }
+static int dialog_edits(int cmd)
+{
+	return cmd != F_INFO && cmd != F_EMPTY && cmd != F_OPTIONS && !boot_dialog(cmd);
+}
 static void draw_region(View *v, Rect dirty)
 {
 	Surface *s = &v->win->s;
@@ -737,7 +742,7 @@ static void draw_region(View *v, Rect dirty)
 			gfx_text(s, x + 15, yy, name, C_BLACK, 0);
 			yy += 18;
 		}
-		if (v->dialog != F_INFO && v->dialog != F_EMPTY && v->dialog != F_OPTIONS)
+		if (dialog_edits(v->dialog))
 			draw_input(v);
 		if (v->dialog == F_INFO && v->box_info) {
 			gfx_button(s, rect_make(x + 15, y + 90, 114, 22), "MacBox...", 0);
@@ -746,7 +751,8 @@ static void draw_region(View *v, Rect dirty)
 			gfx_button(s, rect_make(x + 168, y + 90, 74, 22), "Cancel", 0);
 		}
 		if (v->open_with) draw_open_with(v, s, r);
-		else gfx_button(s, rect_make(x + 264, y + 90, 74, 22), v->dialog == F_EMPTY ? "Empty" : "OK", BUTTON_DEFAULT);
+		else gfx_button(s, rect_make(x + 264, y + 90, 74, 22),
+		                boot_dialog(v->dialog) ? "Boot" : v->dialog == F_EMPTY ? "Empty" : "OK", BUTTON_DEFAULT);
 	}
 	desk_damage(v->win, dirty);
 }
@@ -1210,6 +1216,10 @@ static void confirm_dialog(View *v)
 {
 	int cmd = v->dialog;
 	v->dialog = 0;
+	if (boot_dialog(cmd)) {
+		import_item(v, cmd == F_BOOT_SPACE ? "boot-space" : "boot", v->input);
+		return;
+	}
 	if (cmd == F_INFO)
 		return;
 	if (cmd == F_OPTIONS) {
@@ -1591,6 +1601,14 @@ static void action(View *v, int cmd)
 		strcpy(v->input, cmd == F_NEW ? "untitled folder" : cmd == F_RENAME ? i->name : "");
 		v->replace = 1;
 		break;
+	case F_BOOT:
+	case F_BOOT_SPACE:
+		if (!i || path_of(v, i, v->input)) break;
+		v->dialog = cmd;
+		snprintf(v->prompt, sizeof v->prompt,
+		         "Boot in %s?\n%s\nThe original stays unchanged. Changes to\nthe startup disk are lost on shutdown.",
+		         cmd == F_BOOT_SPACE ? "a new Space" : "a MacBox window", i->name);
+		break;
 	case F_OPEN:
 		if (i)
 			open_item(v, i);
@@ -1704,7 +1722,7 @@ static void key(View *v, struct desk_event e, Rect *dirty)
 			v->dialog = 0;
 		else if (e.code == KEY_ENTER)
 			confirm_dialog(v);
-		else if (v->dialog != F_INFO && v->dialog != F_EMPTY && v->dialog != F_OPTIONS &&
+		else if (dialog_edits(v->dialog) &&
 			 (e.code == KEY_BACKSPACE || (e.ch >= 32 && e.ch < 127))) {
 			if (v->replace)
 				v->input[0] = 0;

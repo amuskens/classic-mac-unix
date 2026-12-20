@@ -12,7 +12,7 @@ import os, re, socket, subprocess, threading, time
 class Desk:
     def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
                  initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None, audio_socket=None, ethernet=None, audio_wav=None,
-                 icount=None):
+                 icount=None, pram=None):
         self.out = os.path.abspath(out)
         os.makedirs(self.out, exist_ok=True)
         self.sw, self.sh_ = (int(v) for v in geometry.split("x")[:2])
@@ -25,7 +25,16 @@ class Desk:
         self.report = open(f"{self.out}/report.txt", "w")
         self.ovls = []
         drives = []
+        if pram is not None:
+            if not isinstance(pram, bytes) or len(pram) != 256:
+                raise ValueError("expected 256 bytes of test PRAM")
+            self.pram = os.path.join(self.out, "test.pram")
+            with open(self.pram, "wb") as f:
+                f.write(pram)
+            drives += ["-drive", f"file={self.pram},format=raw,if=mtd"]
         for i, d in enumerate(disks):
+            if d is None:  # Leave a gap in the SCSI target numbers.
+                continue
             ovl = f"{self.out}/disk{i}-overlay.qcow2"
             subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(d), ovl],
                            check=True)

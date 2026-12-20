@@ -382,7 +382,10 @@ static void publish_shape()
 	// Only the target itself can confirm that its last window closed.
 	// Debounce short transitions while the Process Manager swaps globals.
 	static uint32 empty_since;
-	if (target[0] && !preview && !hiding_finder && !m.closing && !m.count && last.count) {
+	// Startup-app clones also switch low-memory globals while a background
+	// task runs. A transient empty WindowList must not erase the document
+	// and all its palettes. Genuine shutdown (closing) still goes through.
+	if (!preview && !hiding_finder && !m.closing && !m.count && last.count) {
 		if (!target_front()) {
 			empty_since = 0;
 			return;
@@ -507,14 +510,12 @@ dispatch:
 			break;
 		case DESK_EV_MOUSE_DOWN:
 			buttons |= 1u << (ev.code < 3 ? ev.code : 0);
-			ADBMouseMoved(ev.x, ev.y);
 			CrashKey(ev.code == 1 ? BTN_RIGHT : ev.code == 2 ? BTN_MIDDLE : BTN_LEFT, 1);
-			ADBMouseDown(ev.code < 3 ? ev.code : 0);
+			ADBMouseButtonAt(ev.x, ev.y, ev.code < 3 ? ev.code : 0, true);
 			break;
 		case DESK_EV_MOUSE_UP:
 			buttons &= ~(1u << (ev.code < 3 ? ev.code : 0));
-			ADBMouseMoved(ev.x, ev.y);
-			ADBMouseUp(ev.code < 3 ? ev.code : 0);
+			ADBMouseButtonAt(ev.x, ev.y, ev.code < 3 ? ev.code : 0, false);
 			break;
 		case DESK_EV_END_SESSION:
 		case DESK_EV_CLOSE: {
@@ -634,8 +635,13 @@ bool DeskVideoInit(bool classic)
 	if (name && *name && strlen(name) <= 255)
 		target[0] = rtb_utf8_to_mac((const uint8 *)name, strlen(name), target+1);
 	integrated = (target[0] || appmac_name()) && !(framed && !strcmp(framed, "1"));
+	// A user-launched system can request its own Space. The boot console,
+	// seamless app windows and hidden snapshot producers keep their modes.
+	const char *space = getenv("MACBOX_DESKTOP_SPACE");
+	bool dedicated = space && !strcmp(space, "1") && desk_close_shutdown &&
+		!integrated && !snapshot_preparing_app() && !getenv("MACBOX_PRELOAD");
 	int maxw = wel.screen_w - 4, maxh = wel.screen_h - wel.menubar_h - 24;
-	if (integrated) {
+	if (integrated || dedicated) {
 		// Global QuickDraw coordinates map directly onto the Linux desktop.
 		maxw = w = wel.screen_w > 1280 ? 1280 : wel.screen_w;
 		maxh = h = wel.screen_h > 1024 ? 1024 : wel.screen_h;
@@ -663,8 +669,8 @@ bool DeskVideoInit(bool classic)
 			fprintf(stderr, "macbox: restore: the snapshot's screen (%u bpp at 0x%08x) is not a desktop window's\n", fix_bpp, fix_addr);
 			return false;
 		}
-		if (integrated && (fix_x != (uint32)w || fix_y != (uint32)h)) {
-			fprintf(stderr, "macbox: restore: app screen size changed; need a new desktop snapshot\n");
+		if ((integrated || dedicated) && (fix_x != (uint32)w || fix_y != (uint32)h)) {
+			fprintf(stderr, "macbox: restore: screen size changed; need a new desktop snapshot\n");
 			return false;
 		}
 		if ((int)fix_x > maxw || (int)fix_y > maxh) {
@@ -685,6 +691,7 @@ bool DeskVideoInit(bool classic)
 	nw.w = w;
 	nw.h_ = h;
 	nw.flags = (integrated ? DESK_WF_APP : 0) | DESK_WF_POLL | DESK_WF_RAW | (desk_close_shutdown ? 0 : DESK_WF_NOCLOSE);
+	if (dedicated) nw.flags |= DESK_WF_SPACE;
 	if (desk_depth == 32) nw.flags |= DESK_WF_RGB32;
 	if (desk_depth == 16) nw.flags |= DESK_WF_RGB16;
 	// Finder profiles restore into framed windows. During hidden preparation

@@ -27,6 +27,9 @@ extern void ADBExit(void);
 extern void ADBOp(uint8 op, uint8 *data);
 
 extern void ADBMouseMoved(int x, int y);
+#ifdef MACBOX
+extern void ADBMouseButtonAt(int x, int y, int button, bool down);
+#endif
 extern void ADBMouseDown(int button);
 extern void ADBMouseUp(int button);
 extern bool ADBButtonBufferHasSpace(void);

@@ -26,20 +26,68 @@ static int ov_top(void)
 	return (h > 100 ? 100 : h < 54 ? 54 : h) + 32;
 }
 
+/* Keep four readable miniatures even at 512 x 342. Page by the whole
+ * strip so the targets stay put as spaces are added or removed. */
+enum { OV_SLOTS = 4 };
+enum { OV_NONE, OV_ADD, OV_REMOVE, OV_PREV, OV_NEXT };
+static int ov_page;
+
+static void ov_reveal(int j)
+{
+	if (j >= space_count) j = space_count - 1;
+	if (j < 0) j = 0;
+	int page = j / OV_SLOTS * OV_SLOTS;
+	if (page != ov_page) ov.target = -1;
+	ov_page = page;
+}
+
+static int ov_page_by(int delta)
+{
+	if (delta < 0 && ov_page) ov_reveal(ov_page - 1);
+	else if (delta > 0 && space_count - ov_page > OV_SLOTS) ov_reveal(ov_page + OV_SLOTS);
+	else return 0;
+	return 1;
+}
+
 static Rect space_box(int j)
 {
-	int pitch = (wm_screen->w - 12) / SPACES;
+	if (j < ov_page || j >= space_count || j - ov_page >= OV_SLOTS) return (Rect){0};
+	int pitch = (wm_screen->w - 116) / OV_SLOTS;
 	int max = ov_top() * 3 / 2;
 	if (pitch > max) pitch = max;
-	return rect_make((wm_screen->w - pitch*SPACES)/2 + pitch*j + 4,
+	return rect_make((wm_screen->w - pitch*OV_SLOTS)/2 + pitch*(j-ov_page) + 4,
 	                 6, pitch-8, ov_top()-12);
 }
 
 static int ov_space_at(int x, int y)
 {
-	for (int i = 0; i < SPACES; i++)
+	for (int i = ov_page; i < space_count && i-ov_page < OV_SLOTS; i++)
 		if (rect_contains(space_box(i), x, y)) return i;
 	return -1;
+}
+
+static Rect ov_control(int action)
+{
+	int x = action == OV_PREV ? 46 : wm_screen->w - (action == OV_NEXT ? 46 : 18);
+	return rect_make(x-11, ov_top()/2-11, 23, 23);
+}
+
+static Rect ov_remove_box(Rect b)
+{
+	return rect_make(b.x1-17, b.y0+2, 15, 15);
+}
+
+static int ov_action_at(int x, int y)
+{
+	if (rect_contains(ov_control(OV_ADD), x, y)) return OV_ADD;
+	if (space_count > OV_SLOTS) {
+		if (rect_contains(ov_control(OV_PREV), x, y)) return OV_PREV;
+		if (rect_contains(ov_control(OV_NEXT), x, y)) return OV_NEXT;
+	}
+	int j = ov_space_at(x,y);
+	if (j >= 0 && rect_contains(ov_remove_box(space_box(j)), x, y) && space_removable(j))
+		return OV_REMOVE;
+	return OV_NONE;
 }
 
 /* Choose rows to suit the screen, then centre the last incomplete row. */
@@ -83,8 +131,9 @@ static int ov_layout(Preview *out)
 			Rect cell = ov_cell(area, j-start, n-start);
 			Rect b = rect_inset(cell, cell.y1-cell.y0 < 24 ? 2 : 5);
 			Rect src = window_area(w);
-			int sw = w->flags & DESK_WF_APP ? src.x1-src.x0 : w->bw;
-			int sh = w->flags & DESK_WF_APP ? src.y1-src.y0 : w->bh;
+			int seamless = !w->exclusive && (w->flags & DESK_WF_APP);
+			int sw = seamless ? src.x1-src.x0 : w->bw;
+			int sh = seamless ? src.y1-src.y0 : w->bh;
 			int width = b.x1-b.x0, height = b.y1-b.y0;
 			/* Reserve the full-size title strip before fitting the content. */
 			int bar = width >= 56 && height >= 42 ? 17 : 0;
@@ -125,7 +174,7 @@ static Rect ov_frame(Preview *p)
 {
 	Rect b = p->box;
 	if (ov.step >= OV_STEPS) return b;
-	Rect a = window_area(p->win);
+	Rect a = p->win->exclusive ? screen_rect() : window_area(p->win);
 	if (p->win->minimized && p->win->id != ov.select) a = rect_make((b.x0+b.x1)/2-12, wm_screen->h-30, 24, 20);
 	int full = OV_STEPS*OV_STEPS;
 	int t = full - (OV_STEPS-ov.step)*(OV_STEPS-ov.step);
@@ -145,11 +194,32 @@ static void ov_label(Rect b, const char *title, int active)
 	gfx_text_n(s, x, (b.y0+b.y1)/2+5, title, n, active ? C_WHITE : C_BLACK, 1);
 }
 
-/* Both the Space maps and the large previews use thumbnail(), which
- * projects only the visible QuickDraw regions of a seamless MacBox. */
+/* A dedicated Space shows the entire Mac screen, including the guest
+ * desktop and menu bar. Ordinary Spaces only show exposed windows. */
+static void ov_thumbnail(Surface *s, Win *win, Rect map, Rect clip)
+{
+	if (!win->exclusive) {
+		thumbnail(s,win,map,clip);
+		return;
+	}
+	gfx_fill(s,map,C_BLACK);
+	Rect src = rect_make(0,0,win->bw,win->bh);
+	if (!win->buf || rect_empty(src) || rect_empty(map)) return;
+	int w = map.x1-map.x0, h = map.y1-map.y0;
+	if (w*win->bh > h*win->bw) w = h*win->bw/win->bh;
+	else h = w*win->bh/win->bw;
+	Rect dest = rect_make((map.x0+map.x1-w)/2, (map.y0+map.y1-h)/2, w, h);
+	thumbnail_part(s,win,src,dest,src,rect_isect(s->clip,clip));
+}
+
 static void ov_map(Rect map, int j, Rect clip)
 {
 	Surface *s = wm_screen;
+	Win *owner = space_owner(j);
+	if (owner) {
+		ov_thumbnail(s,owner,map,clip);
+		return;
+	}
 	int mono = gfx_screen_bits <= 4;
 	Win *desktop = desktop_window();
 	gfx_pattern(s, map, desk_pat, mono ? C_BLACK : C_DESK_FG, mono ? C_WHITE : C_DESK_BG);
@@ -169,6 +239,31 @@ static void ov_map(Rect map, int j, Rect clip)
 	gfx_set_clip(s,clip);
 }
 
+static void ov_controls(void)
+{
+	Surface *s = wm_screen;
+	Rect add = ov_control(OV_ADD);
+	int x = add.x0+11, y = add.y0+11;
+	gfx_button(s,add,"",0);
+	gfx_fill(s,rect_make(x-5,y-1,11,3),C_BLACK);
+	gfx_fill(s,rect_make(x-1,y-5,3,11),C_BLACK);
+	if (space_count <= OV_SLOTS) return;
+	for (int dir = -1; dir <= 1; dir += 2) {
+		Rect b = ov_control(dir < 0 ? OV_PREV : OV_NEXT);
+		int dim = dir < 0 ? !ov_page : space_count-ov_page <= OV_SLOTS;
+		gfx_button(s,b,"",dim ? BUTTON_DISABLED : 0);
+		for (int k = 0; k < 6; k++) {
+			int col = b.x0+11+dir*(3-k);
+			if (!dim || gfx_screen_bits > 1 || !(k&1))
+				gfx_vline(s,col,y-k,y+k+1,dim && gfx_screen_bits > 1 ? C_GRAY4 : C_BLACK);
+		}
+	}
+	char page[32];
+	snprintf(page,sizeof page,"%d/%d",1+ov_page/OV_SLOTS,1+(space_count-1)/OV_SLOTS);
+	int width = gfx_text_width(page,0);
+	if (width <= 52) gfx_text(s,(58-width)/2,y+29,page,C_BLACK,0);
+}
+
 static void ov_rail(Rect clip)
 {
 	Surface *s = wm_screen;
@@ -179,7 +274,8 @@ static void ov_rail(Rect clip)
 	gfx_hline(s, 0, s->w, rail.y0, C_WHITE);
 	gfx_hline(s, 0, s->w, rail.y1-2, C_GRAY4);
 	gfx_hline(s, 0, s->w, rail.y1-1, C_BLACK);
-	for (int j = 0; j < SPACES; j++) {
+	ov_controls();
+	for (int j = ov_page; j < space_count && j-ov_page < OV_SLOTS; j++) {
 		Rect b = space_box(j);
 		if (rect_empty(rect_isect(clip, rect_inset(b,-3)))) continue;
 		Rect map = rect_inset(b, 2);
@@ -189,9 +285,17 @@ static void ov_rail(Rect clip)
 		gfx_fill(s, b, (hot || j == space) ? C_BLACK : C_WHITE);
 		gfx_frame(s, b, C_BLACK);
 		ov_map(map,j,clip);
-		char label[] = "Space 1";
-		label[6] += j;
-		ov_label((Rect){b.x0,b.y1-18,b.x1,b.y1},label,j == space || hot);
+		char label[24];
+		Win *owner = space_owner(j);
+		if (!owner) snprintf(label,sizeof label,"Space %d",j+1);
+		ov_label((Rect){b.x0,b.y1-18,b.x1,b.y1},owner ? ov_name(owner) : label,j == space || hot);
+		if (space_removable(j)) {
+			Rect close = ov_remove_box(b);
+			gfx_fill(s,close,C_WHITE);
+			gfx_frame(s,close,C_BLACK);
+			gfx_line(s,close.x0+4,close.y0+4,close.x1-5,close.y1-5,C_BLACK);
+			gfx_line(s,close.x0+4,close.y1-5,close.x1-5,close.y0+4,C_BLACK);
+		}
 		if (hot || j == space) {
 			gfx_frame(s,rect_inset(b,-2), mono ? C_BLACK : C_HILITE);
 			gfx_frame(s,rect_inset(b,-1), mono ? C_WHITE : hot ? C_FACE1 : C_FACE2);
@@ -229,7 +333,7 @@ static void ov_preview(Preview *p, Rect clip)
 		gfx_hline(s,bar.x0,bar.x1,bar.y1,C_BLACK);
 		dest.y0 = bar.y1+1;
 	}
-	thumbnail(s,w,dest,clip);
+	ov_thumbnail(s,w,dest,clip);
 }
 
 static void ov_group(Preview *p, Rect clip)
@@ -270,7 +374,7 @@ static void draw_overview(Rect clip)
 	gfx_pattern(s,clip,desk_pat,gfx_screen_bits <= 4 ? C_WHITE : C_DESK_FG,
 	            gfx_screen_bits <= 4 ? C_BLACK : C_HILITE);
 	ov_rail(clip);
-	if (ov.destination >= 0) {
+	if (!rect_empty(space_box(ov.destination))) {
 		/* Expand the chosen miniature into its full desktop. */
 		Rect a = rect_inset(space_box(ov.destination),2);
 		a.y1 -= 17;
@@ -298,7 +402,7 @@ static void draw_overview(Rect clip)
 		if (w && workspace_window(w)) {
 			gfx_fill(s,ov.ghost,C_WHITE);
 			gfx_frame(s,ov.ghost,C_BLACK);
-			thumbnail(s,w,rect_inset(ov.ghost,2),clip);
+			ov_thumbnail(s,w,rect_inset(ov.ghost,2),clip);
 		}
 	}
 }
@@ -311,7 +415,8 @@ static void ov_damage(Win *w)
 		return;
 	}
 	if (!workspace_window(w)) return;
-	paint(space_box(w->space));
+	Rect map = space_box(w->space);
+	if (!rect_empty(map)) paint(map);
 	if (w->space != space) return;
 	Preview list[MAX_WINDOWS];
 	int n = ov_layout(list);
@@ -350,7 +455,7 @@ static void ov_pointer(void)
 	if (target != ov.target) {
 		int old = ov.target;
 		ov.target = target;
-		if (old >= 0) paint(rect_inset(space_box(old),-3));
+		if (!rect_empty(space_box(old))) paint(rect_inset(space_box(old),-3));
 		if (target >= 0) paint(rect_inset(space_box(target),-3));
 	}
 }

@@ -18,8 +18,10 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/fs.h>
+#include <linux/openat2.h>
 #include <mntent.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #endif
 
 static _Thread_local int disk = -1;
@@ -140,7 +142,44 @@ static int inventory(const Byte *p, unsigned key, const Byte *r, unsigned n)
 	return 0;
 }
 
-static int record(const Byte *p, unsigned n, int overflow)
+/* The boot block supplies two Str15 names, including on localized Macs.
+ * Match catalog children of the blessed folder, including hidden files. */
+typedef struct {
+	const Byte *names;
+	uint32_t blessed;
+	int folder;
+	MacFork fork[2];
+} Boot;
+
+static void file_fork(MacFork *f, const Byte *r)
+{
+	f->id = be32(r + 20);
+	f->size = be32(r + 36);
+	memcpy(f->info, r + 4, 16);
+	memcpy(f->info + 16, r + 56, 16);
+	memcpy(f->ext, r + 86, 12);
+}
+
+static int boot_record(Boot *boot, const Byte *p, unsigned key, const Byte *r, unsigned n)
+{
+	if (r[0] != 1 && r[0] != 2) return 0;
+	if (key < 8 || !p[6] || p[6] > 31 || 7u + p[6] > key) return bad();
+	if (r[0] == 1) {
+		if (n < 10) return bad();
+		if (be32(r + 6) == boot->blessed) boot->folder++;
+	} else if (be32(p + 2) == boot->blessed) {
+		for (unsigned i = 0; i < 2; i++) {
+			const Byte *name = boot->names + i * 16;
+			if (p[6] != *name || memcmp(p + 7, name + 1, *name)) continue;
+			MacFork *f = &boot->fork[i];
+			if (n < 102 || f->id || !be32(r + 20)) return bad();
+			file_fork(f, r);
+		}
+	}
+	return 0;
+}
+
+static int record(const Byte *p, unsigned n, int overflow, Boot *boot)
 {
 	unsigned key = (p[0] + 2) & ~1;
 	if (key >= n)
@@ -162,6 +201,7 @@ static int record(const Byte *p, unsigned n, int overflow)
 		memcpy(extra[extras++].ext, r, 12);
 		return 0;
 	}
+	if (boot) return boot_record(boot, p, key, r, n-key);
 	if (folders) return inventory(p, key, r, n-key);
 	if (component) {
 		if (key < 7 + component_len || be32(p+2) != parent || p[6] != component_len ||
@@ -180,15 +220,10 @@ static int record(const Byte *p, unsigned n, int overflow)
 		files = tmp;
 		cap = c;
 	}
-	MacFork *f = files + count++;
-	f->id = be32(r + 20);
-	f->size = be32(r + 36);
-	memcpy(f->info, r + 4, 16);
-	memcpy(f->info + 16, r + 56, 16);
-	memcpy(f->ext, r + 86, 12);
+	file_fork(files + count++, r);
 	return 0;
 }
-static int tree(const Byte *mdb, unsigned id)
+static int tree(const Byte *mdb, unsigned id, Boot *boot)
 {
 	MacFork f = {.id = id, .size = be32(mdb)};
 	memcpy(f.ext, mdb + 4, 12);
@@ -207,7 +242,7 @@ static int tree(const Byte *mdb, unsigned id)
 			return bad();
 		for (unsigned k = 0; k < records; k++) {
 			unsigned a = be16(b + 510 - 2 * k), end = be16(b + 508 - 2 * k);
-			if (a < 14 || end <= a || end > 510 - 2 * records || record(b + a, end - a, id == 3))
+			if (a < 14 || end <= a || end > 510 - 2 * records || record(b + a, end - a, id == 3, boot))
 				return bad();
 		}
 		if (component && (folder_id || count)) break;
@@ -215,14 +250,15 @@ static int tree(const Byte *mdb, unsigned id)
 	}
 	return 0;
 }
-static int volume_header(Byte *mdb)
+static int volume_header(Byte *mdb, unsigned length)
 {
 	if (read_at(1024, mdb, 512) || be16(mdb) != 0x4244) return bad();
 	block = be32(mdb + 20);
 	first = 512 * be16(mdb + 28);
 	blocks = be16(mdb + 18);
-	if (!blocks || !block || block % 512 || block > (INT32_MAX - first) / blocks) return bad();
-	return tree(mdb + 130, 3);
+	if (!blocks || !block || block % 512 || first > length || block > (length - first) / blocks)
+		return bad();
+	return tree(mdb + 130, 3, NULL);
 }
 
 /* CNIDs are local to a volume. Each reader has its own cursor and cache.
@@ -280,10 +316,8 @@ static int by_cnid(const void *a, const void *b)
 	uint32_t x = ((const MacFork *)a)->id, y = ((const MacFork *)b)->id;
 	return (x > y) - (x < y);
 }
-static int build_catalog(const char *dev, dev_t mounted)
+static int readonly_device(const char *dev, dev_t mounted)
 {
-	if (mac_volume(mounted)) return 0;
-	if (nvolumes >= sizeof volumes / sizeof volumes[0]) return bad();
 	int fd = open(dev, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0) return -1;
 #ifdef __linux__
@@ -295,6 +329,171 @@ static int build_catalog(const char *dev, dev_t mounted)
 		return bad();
 	}
 #endif
+	return fd;
+}
+
+/* desk boot-* runs in its own unprivileged process. A directory can only
+ * select a volume exposed by S48volumes. The mount and the opened loop
+ * must both be read-only and refer to the selected directory's device. */
+#ifdef __linux__
+static int boot_loop(const char *path, dev_t mounted, char number[11])
+{
+	FILE *f = setmntent("/proc/self/mounts", "r");
+	if (!f) return -1;
+	int fd = -1;
+	struct mntent m;
+	char buf[4096];
+	while (getmntent_r(f, &m, buf, sizeof buf)) {
+		if (strncmp(m.mnt_dir, "/Volumes/SCSI/", 14) || strcmp(m.mnt_type, "hfs") ||
+		    !hasmntopt(&m, "ro") || strncmp(m.mnt_fsname, "/dev/loop", 9)) continue;
+		size_t len = strlen(m.mnt_dir);
+		if (strncmp(path, m.mnt_dir, len) || (path[len] && path[len] != '/')) continue;
+		const char *digits = m.mnt_fsname + 9;
+		size_t n = strspn(digits, "0123456789");
+		if (!n || n > 10 || digits[n]) continue;
+		fd = readonly_device(m.mnt_fsname, mounted);
+		if (fd < 0) continue;
+		strcpy(number, digits);
+		break;
+	}
+	endmntent(f);
+	return fd;
+}
+#endif
+
+static int bootable(unsigned size, ino_t selected)
+{
+	Byte b[512], mdb[512];
+	if (size < 5 * 512 || read_at(0, b, sizeof b) || be16(b) != 0x4c4b ||
+	    !b[10] || b[10] > 15 || !b[26] || b[26] > 15 ||
+	    volume_header(mdb, size - 1024) || first < 3 * 512 ||
+	    be16(mdb + 124) == 0x482b || be16(mdb + 124) == 0x4858) return 0;
+	Boot boot = {.names = b + 10, .blessed = be32(mdb + 92)};
+	/* In Linux HFS the mount root has CNID 2. Accept no other folder
+	 * except the one blessed on this particular volume. */
+	if (boot.blessed < 16 || (selected && selected != 2 && selected != boot.blessed) ||
+	    tree(mdb + 146, 4, &boot) || boot.folder != 1) return 0;
+	const MacFork *system = boot.fork, *finder = boot.fork + 1;
+	return system->id != finder->id && !memcmp(system->info, "zsys", 4) &&
+	       !memcmp(finder->info, "FNDR", 4) && mac_boot_resources(system) && mac_boot_resources(finder);
+}
+
+/* Startup Disk runs this check after dropping privileges in a separate
+ * child. Only the read-only HFS partition descriptor is passed in. */
+int mac_boot_partition(int fd, unsigned length)
+{
+	if (disk >= 0 || fd < 0 || length > INT32_MAX) return 0;
+	disk = fd;
+	int valid = bootable(length, 0);
+	disk = -1;
+	free(extra);
+	extra = NULL;
+	extras = 0;
+	return valid;
+}
+
+/* The disk driver expects a bare volume or the first 512-byte APM HFS
+ * entry. Export one bare slice, including boot blocks and both forks.
+ * Files can have several partitions, but only one may be bootable.
+ * A mounted optical disc identifies its first HFS partition explicitly. */
+static unsigned boot_slice(unsigned size, ino_t selected)
+{
+	Byte b[512];
+	volume_offset = 0;
+	if (read_at(0, b, sizeof b)) return 0;
+	if (be16(b) == 0x4c4b) return bootable(size, selected) ? size : 0;
+	unsigned stride = be16(b + 2);
+	if (be16(b) != 0x4552 || (stride != 512 && stride != 2048)) return 0;
+	unsigned entries = 1, start = 0, length = 0;
+	for (unsigned i = 1; i <= entries; i++) {
+		if (read_at(i * stride, b, sizeof b) || be16(b) != 0x504d) return 0;
+		if (i == 1) entries = be32(b + 4);
+		if (!entries || entries > 256 || be32(b + 4) != entries) return 0;
+		if (memcmp(b + 48, "Apple_HFS", 10)) continue;
+		unsigned at = be32(b + 8), n = be32(b + 12);
+		if (at <= entries || at >= size / stride || !n || n > size / stride - at) return 0;
+		volume_offset = at * stride;
+		int valid = bootable(n * stride, selected);
+		free(extra);
+		extra = NULL;
+		extras = 0;
+		volume_offset = 0;
+		if (valid) {
+			if (length) return 0;
+			start = at * stride;
+			length = n * stride;
+		}
+		if (selected) break;
+	}
+	volume_offset = start;
+	return length;
+}
+
+int mac_boot_source(const char *path, enum MacBoot mode, FILE *out)
+{
+	struct stat st;
+	if (disk >= 0 || lstat(path, &st) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)))
+		return -1;
+	int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+#ifdef __linux__
+	struct open_how how = {.flags = flags, .resolve = RESOLVE_NO_SYMLINKS};
+	disk = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof how);
+#else
+	disk = open(path, flags | O_NOFOLLOW_ANY);
+#endif
+	if (disk < 0) return -1;
+	int rc = -1;
+	ino_t selected = 0;
+	uint64_t bytes;
+	char number[11] = "";
+	if (fstat(disk, &st)) goto done;
+	if (S_ISREG(st.st_mode)) {
+		if (mode == MAC_BOOT_DEVICE || flock(disk, LOCK_SH | LOCK_NB)) goto done;
+		bytes = st.st_size;
+	} else {
+#ifdef __linux__
+		if (!S_ISDIR(st.st_mode) || !st.st_ino) goto done;
+		selected = st.st_ino;
+		close(disk);
+		disk = boot_loop(path, st.st_dev, number);
+		if (disk < 0 || ioctl(disk, BLKGETSIZE64, &bytes)) goto done;
+#else
+		goto done;
+#endif
+	}
+	if (!bytes || bytes > INT32_MAX || bytes % 512) goto done;
+	unsigned length = boot_slice(bytes, selected);
+	if (!length) goto done;
+	if (mode == MAC_BOOT_DEVICE) {
+		if (!*number || volume_offset || fprintf(out, "%s\n", number) < 0) goto done;
+	} else if (mode == MAC_BOOT_SIZE) {
+		if (fprintf(out, "%u\n", length) < 0) goto done;
+	} else {
+		Byte buf[32768];
+		for (unsigned pos = 0; pos < length;) {
+			size_t n = length - pos;
+			if (n > sizeof buf) n = sizeof buf;
+			if (read_at(pos, buf, n) || fwrite(buf, 1, n, out) != n) goto done;
+			pos += n;
+		}
+	}
+	rc = fflush(out);
+done:
+	if (disk >= 0) close(disk);
+	disk = -1;
+	volume_offset = 0;
+	free(extra);
+	extra = NULL;
+	extras = 0;
+	return rc;
+}
+
+static int build_catalog(const char *dev, dev_t mounted)
+{
+	if (mac_volume(mounted)) return 0;
+	if (nvolumes >= sizeof volumes / sizeof volumes[0]) return bad();
+	int fd = readonly_device(dev, mounted);
+	if (fd < 0) return -1;
 	dev_t previous = device;
 	disk = fd;
 	volume_offset = 0;
@@ -302,7 +501,7 @@ static int build_catalog(const char *dev, dev_t mounted)
 	extra = NULL;
 	extras = count = cap = 0;
 	Byte b[512];
-	if (locate_volume(b) || volume_header(b) || tree(b + 146, 4)) {
+	if (locate_volume(b) || volume_header(b, INT32_MAX) || tree(b + 146, 4, NULL)) {
 		close(fd);
 		disk = -1;
 		free(files);
@@ -529,7 +728,7 @@ static int install_disk(const char *key, Byte *mdb)
 	bitmap = malloc(len);
 	if (!bitmap || pread(delta, bitmap, len, 4096) != len) return bad();
 	disk = STDIN_FILENO;
-	return volume_header(mdb);
+	return volume_header(mdb, sectors * 512);
 }
 
 static int compare_id(const void *x, const void *y)
@@ -546,7 +745,7 @@ int mac_install_catalog(const char *key)
 	    memchr(mdb+37, '\n', mdb[36]) || memchr(mdb+37, '\r', mdb[36])) return 1;
 	folders = calloc(4096, sizeof *folders);
 	apps = calloc(4096, sizeof *apps);
-	if (!folders || !apps || tree(mdb + 146, 4)) return 1;
+	if (!folders || !apps || tree(mdb + 146, 4, NULL)) return 1;
 	qsort(folders, nfolders, sizeof *folders, compare_id);
 	for (unsigned i = 0; i < napps; i++) {
 		Byte path[256], utf8[768];
@@ -589,7 +788,7 @@ static const MacFork *installed_app(Byte *mdb, const char *path)
 		component = (Byte *)strsep(&rest, ":");
 		component_len = strlen((const char *)component);
 		count = folder_id = 0;
-		if (!component_len || component_len > 31 || tree(mdb + 146, 4)) return NULL;
+		if (!component_len || component_len > 31 || tree(mdb + 146, 4, NULL)) return NULL;
 		if (!rest) return count == 1 && !memcmp(files->info, "APPL", 4) ? files : NULL;
 		if (!folder_id) return NULL;
 		parent = folder_id;

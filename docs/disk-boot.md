@@ -127,9 +127,16 @@ the real Mac.
   the real Mac it works; inside macbox the Finder stops at "The alias "Boot
   Linux" could not be opened, because the disk "Linux Boot", which contains
   the original item, could not be found." (`out/rom/run3/shot-0255s.png`).
-- Now: `tools/bootlinux` (Retro68, 15 KB, SIZE 64 KB) looks for a mounted
-  volume named "Linux Boot" and launches its `Penguin`; if there is none
-  (macbox) it quits silently. Errors are shown through the Notification
+- The current `tools/bootlinux` launcher looks for a mounted Linux Boot
+  volume with the same driver reference as the startup System Folder.
+  The stock build adds the root label's unique suffix to the HFS name so
+  Penguin's kernel and ramdisk aliases resolve on the selected disk even
+  with multiple Copland images connected. The partition map name remains
+  "Linux Boot". Legacy and custom launchers use the unsuffixed HFS name.
+  Avoid attaching two legacy disks or identical clones at once. The
+  [Startup Disk panel](desktop.md#startup-disk) selects the physical SCSI
+  target. Without a matching volume the launcher quits silently.
+  Errors are shown through the Notification
   Manager, e.g. "Boot Linux: could not start Penguin, error -108".
   `BootLinux.bin` is committed because the docker build has no Retro68;
   rebuild with `tools/bootlinux/build.sh`.

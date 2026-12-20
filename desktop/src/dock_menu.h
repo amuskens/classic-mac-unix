@@ -2,7 +2,7 @@
  * clients can exit and Finder can refresh its launchers between events. */
 enum { DOCK_HOLD_MS = 450, D_OPEN = -1, D_MIN = -2, D_CLOSE = -3,
        D_REVEAL = -4, D_NEW_TERM = -5, D_HIDE = -6, D_EMPTY = -7, D_UNPIN = -8,
-       D_SPACE = -10, D_WINDOW = -100 };
+       D_NEW_SPACE = -9, D_SPACE = -10, D_WINDOW = -100 };
 static char dock_titles[MAX_ITEMS][DESK_TITLE_LEN];
 
 static int dock_target(Dock *d)
@@ -54,8 +54,16 @@ static void dock_open(void)
 		dock_add("Downloads", F_DOWNLOADS);
 	} else if (i == 1) {
 		dock_add("Window Overview", D_OPEN);
-		static const char *names[] = {"Space 1", "Space 2", "Space 3", "Space 4"};
-		for (int j = 0; j < SPACES; j++) dock_add(names[j], D_SPACE - j);
+		dock_add("New Space", D_NEW_SPACE);
+		/* Keep the same quick destinations as Control-1 through 9.
+		 * Overview pages through all the other Spaces. */
+		for (int j = 0; j < space_count && j < 9; j++) {
+			Win *mac = space_owner(j);
+			char *name = dock_titles[m->n];
+			if (mac) snprintf(name, DESK_TITLE_LEN, "%d. %.*s", j+1, DESK_TITLE_LEN-4, mac->title);
+			else snprintf(name, DESK_TITLE_LEN, "Space %d", j+1);
+			dock_add(name, D_SPACE - j);
+		}
 	} else if (i == d.n - 1) {
 		dock_add("Open", D_OPEN);
 		dock_add("Empty Trash...", D_EMPTY);
@@ -121,6 +129,12 @@ static void dock_run(int cmd)
 	if (!valid) return;
 	Win *w = d.items[tile].win;
 	if (cmd == D_OPEN) workspace_click(tile);
+	else if (cmd == D_NEW_SPACE) {
+		if (space_count < INT_MAX) {
+			space_count++;
+			choose_space(space_count-1, 0);
+		}
+	}
 	else if (cmd == D_NEW_TERM) plat_command(CMD_TERMINAL);
 	else if (cmd == D_HIDE) dock_toggle_hiding();
 	else if (cmd == D_CLOSE && w && closable(w)) close_window(w);

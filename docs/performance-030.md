@@ -536,3 +536,6 @@ preferences. Allow the first application to reach idle before opening
 the next one. QEMU wall times depend on the host. Record the actual 610
 timings separately. The empty-page optimization can be checked against
 the original running sums with `tools/snapshot/test-page.cpp`.
+
+For physical Quadra 610 menu timings, RGB canvas tests and optional
+Toolbox counters, see [Photoshop on the 610](photoshop-quadra.md).
