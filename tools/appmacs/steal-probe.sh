@@ -5,8 +5,10 @@
 # be judged in the background:
 #
 #   sh steal-probe.sh [-l LOG] [-p PROBE] [-s SECONDS] [-f] [-n] [-a] [-d] [-F]
-#     -l LOG    append the report to LOG (default /var/log/steal-probe.log)
-#     -p PROBE  speedprobe to use (default: PATH, /var/tmp, then /tmp)
+#     -l LOG    append the report to LOG (default /var/log/steal-probe.log,
+#               or /var/tmp/steal-probe.log when /var/log is a tmpfs)
+#     -p PROBE  speedprobe to use (default: the first of PATH, /var/tmp
+#               and /tmp that has the -s option)
 #     -s SECONDS  length of the first sample, without the probe (default 10)
 #     -f        first run the whole speedprobe table (about a minute)
 #     -n        measure only; pause nothing (needs no root)
@@ -34,10 +36,11 @@
 # log. Nothing is printed while a test runs: a line sent over SSH would
 # itself restart fast Wi-Fi polling. A watchdog resumes whatever a test
 # paused, even if this script is killed. PIDs come from pidof. Nothing is
-# written to /tmp or /run, and /proc is read with shell builtins only.
+# written to /tmp or /run, the log's directory may not be a tmpfs, and
+# /proc is read with shell builtins only.
 
 if [ -z "$STEAL_PROBE_CHILD" ]; then
-	LOG=/var/log/steal-probe.log
+	LOG=
 	PROBE=
 	FULL=0
 	PAUSE=1
@@ -60,11 +63,46 @@ if [ -z "$STEAL_PROBE_CHILD" ]; then
 	done
 	case $SAMPLE in '' | *[!0-9]* | 0) echo "$0: bad -s value" >&2; exit 2 ;; esac
 	if [ -z "$PROBE" ]; then
-		PROBE=$(command -v speedprobe 2>/dev/null)
-		[ -n "$PROBE" ] || [ ! -x /var/tmp/speedprobe ] || PROBE=/var/tmp/speedprobe
+		# An installed speedprobe may predate -s. Prefer one that has
+		# it, and fall back to the first that runs at all.
+		for c in "$(command -v speedprobe 2>/dev/null)" /var/tmp/speedprobe /tmp/speedprobe; do
+			[ -n "$c" ] && [ -x "$c" ] || continue
+			[ -n "$PROBE" ] || PROBE=$c
+			case "$("$c" -h 2>&1)" in *"[-s]"*) PROBE=$c; break ;; esac
+		done
 		[ -n "$PROBE" ] || PROBE=/tmp/speedprobe
 	fi
 	[ -x "$PROBE" ] || { echo "$0: no speedprobe ($PROBE): give one with -p" >&2; exit 2; }
+	# The log, the lock beside it and an old speedprobe's file must not
+	# be in a tmpfs: kernels built before patches/kernel/0090 corrupt a
+	# tmpfs directory in which files are created and deleted
+	# (docs/known-issues.md). /var/log is one after a read-only-root boot.
+	fstype() { # FST: the type of the filesystem that holds directory $1
+		FST=
+		fbest=
+		while read -r fa fb fc fd; do
+			case $1/ in "${fb%/}"/*) [ ${#fb} -lt ${#fbest} ] || { fbest=$fb; FST=$fc; } ;; esac
+		done </proc/mounts
+	}
+	logdir() {
+		DIR=${LOG%/*}
+		[ "$DIR" != "$LOG" ] || DIR=.
+		[ -n "$DIR" ] || DIR=/
+		DIR=$(cd "$DIR" 2>/dev/null && pwd -P) || { echo "$0: no directory for $LOG" >&2; exit 2; }
+		LOG=${DIR%/}/${LOG##*/}
+		fstype "$DIR"
+	}
+	[ -n "$LOG" ] || { LOG=/var/log/steal-probe.log; logdir; case $FST in tmpfs | devtmpfs) LOG=/var/tmp/steal-probe.log ;; esac; }
+	logdir
+	case $FST in
+	tmpfs | devtmpfs)
+		if [ "${STEAL_PROBE_TMPFS:-0}" != 1 ]; then
+			echo "$0: $DIR is a tmpfs, which this script must not write to on a kernel without patch 0090." >&2
+			echo "$0: give a log on a disk with -l, such as -l /var/tmp/steal-probe.log, or set STEAL_PROBE_TMPFS=1 on a patched kernel." >&2
+			exit 2
+		fi
+		;;
+	esac
 	if [ $PAUSE = 1 ] && [ "$(id -u)" != 0 ]; then
 		echo "$0: pausing other processes needs root; use -n to measure only" >&2
 		exit 2
@@ -84,9 +122,8 @@ if [ "$FG" = 0 ]; then
 	trap '' HUP
 fi
 
-# The lock and the watchdog's marker sit beside the log, not in /tmp:
-# kernels built before patches/kernel/0090 corrupt a tmpfs directory in
-# which files are created and deleted (docs/known-issues.md).
+# The lock and the watchdog's marker sit beside the log, not in /tmp.
+# The start of this script refused a log in a tmpfs.
 LOCK=$LOG.lock
 DIR=${LOG%/*}
 [ "$DIR" != "$LOG" ] || DIR=.
@@ -105,33 +142,39 @@ mkdir "$LOCK" 2>/dev/null || {
 
 # Does this speedprobe have the steal-only test? Older ones run their
 # whole quick table and make a file, which is sent to the log's directory.
+OLDPROBE=
 case "$("$PROBE" -h 2>&1)" in
 *"[-s]"*) MODE=-s LIMIT=${STEAL_PROBE_LIMIT:-75} ;;
-*) MODE="-q -d $DIR" LIMIT=${STEAL_PROBE_LIMIT:-240} ;;
+*) MODE="-q -d $DIR" LIMIT=${STEAL_PROBE_LIMIT:-240} OLDPROBE=1 ;;
 esac
 
 # ------------------------------------------------------------ watchdog
 # A separate process that resumes $2 after $1 seconds unless it is told
-# to stand down first. It ignores hangups and outlives this script. Its
-# command line does not name this script, so "pkill -f steal-probe" or a
-# kill -9 of the script leaves it running.
+# to stand down first, with SIGUSR1. It ignores hangups and outlives this
+# script. Its command line names neither this script nor the lock (that
+# comes in the environment), so "pkill -f" with this script's name, or a
+# kill -9 of the script, leaves it running. If it is terminated all the
+# same, it resumes what was paused before it goes.
 arm() {
-	sh -c '
+	WD_LOCK=$LOCK sh -c '
 		trap "" HUP INT
 		sleep "$1" &
 		s=$!
-		trap "kill $s 2>/dev/null; exit 0" TERM
+		trap "kill $s 2>/dev/null; exit 0" USR1
+		trap "kill $s 2>/dev/null; why=\"was terminated\"" TERM
+		why="after $1 s"
 		wait $s
-		echo "@@ WATCHDOG after $1 s: resuming ${2:-nothing} and ending the probe"
+		echo "@@ WATCHDOG $why: resuming ${2:-nothing} and ending the probe"
 		[ -z "$2" ] || kill -CONT $2 2>/dev/null
-		: >"$3/fired"
-		p=$(pidof "$4") && kill -TERM $p 2>/dev/null
-	' watchdog "$1" "$2" "$LOCK" "${PROBE##*/}" &
+		: >"$WD_LOCK/fired"
+		p=$(pidof "$3") && kill -TERM $p 2>/dev/null
+		exit 0
+	' watchdog "$1" "$2" "${PROBE##*/}" &
 	WD=$!
 }
 disarm() {
 	[ -n "$WD" ] || return 0
-	kill -TERM "$WD" 2>/dev/null
+	kill -USR1 "$WD" 2>/dev/null
 	wait "$WD" 2>/dev/null
 	WD=
 }
@@ -297,6 +340,7 @@ say "uptime and idle seconds: $l"
 read -r l </proc/loadavg
 say "load: $l"
 say "probe: $PROBE $MODE"
+[ -z "$OLDPROBE" ] || say "WARNING: this speedprobe has no -s. Each test runs its whole quick table with the processes paused for up to $LIMIT s, and makes a file in $DIR. Copy a current speedprobe to /var/tmp or give one with -p."
 # A task in D state waits uninterruptibly. Several of them point at the
 # tmpfs fault of docs/known-issues.md, and nothing measured then is valid.
 for f in /proc/[0-9]*/stat; do

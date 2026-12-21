@@ -155,24 +155,46 @@ serial ports, NuBus passthrough or terminal access are excluded.
 
 An application launched from the Finder (`macbox-local`) has no profile
 to opt in with. It pauses by default, slirp networking included: a
-received packet wakes it. Without the pause an idle background Mac wakes
-50 times a second, and one such Mac took a third of a Quadra 610 away
-from a computing process
+received packet wakes it. One background Mac took a third of a Quadra
+610 away from a computing process
 ([measurements](quadra-speed.md#what-takes-time-from-a-computing-process)).
+From the code, an idle one returns from a 10 ms sleep about 50 times a
+second. That has not been measured.
 
 After 12 consecutive quiet idle visits in the background, the Mac can
 sleep for up to 120 ms at a time. With tick batching the pause covers at
 most six 60 Hz periods and ends before the next Time Manager deadline.
+A Mac started from the Finder also runs the Finder and the Linux Toolbox
+agent, and both reach the idle hook several times a second. Their
+visits count like the application's own and can pause the Mac. A visit
+by any other process does not pause it and does not restart the count.
 A busy application that does not reach
 the idle hook continues to run. Active audio, pending documents, Toolbox
 requests and shutdown prevent a pause. The input thread wakes the Mac on
 activation, keyboard, mouse or close events. The watchdog and time-of-day
-clock continue running. Vertical blanks can coalesce, and null events
-arrive about 8 times a second, so a program that relies on 60 Hz ticks
-or on frequent null events for background work should run without it.
-Set `MACBOX_BG_SLEEP=0` on the kernel command line to disable all
-pauses, those of Finder-launched applications included. In a MacBox's
-own environment `MACBOX_APP_NAP=0` does the same for that Mac.
+clock continue running.
+
+The pause cannot tell an idle application from one that works in short
+slices on null events. Such an application gets about 8 null events a
+second in place of 50 and should run without the pause. After a pause
+the VBL queue runs once for each period slept, so a task that counts
+vertical blanks keeps its rate, but it can run up to 100 ms late and
+several times in a row. Slot VBL tasks, the video and the audio
+callbacks still run once per pause.
+
+To turn the pause off:
+
+* For one Finder-launched application, as root add a line to
+  `/etc/macbox/nonap` with the application's name as the Finder shows
+  it, or its whole Mac path (`Disk:Folder:Name`). The line must match
+  exactly. It takes effect when the application is next opened, and its
+  log then lacks "background idle suspension enabled".
+* For a profile, leave out or remove its `#@nap` line.
+* For every Mac, set `MACBOX_BG_SLEEP=0` on the kernel command line.
+
+`MACBOX_APP_NAP=0` in the environment of `macbox` itself has the same
+effect for that process, but `macbox-local` and `macbox-app` replace the
+variable, so it is of use only when starting `macbox` by hand.
 The SIGUSR2 sample includes the number of background idle pauses.
 
 Run `python3 tools/appmacs/background-test.py` with a built kernel,

@@ -279,26 +279,36 @@ been measured directly.
 *Wi-Fi polling.* This Mac has two BlueSCSI boards with one
 `bluescsi-wifi` worker each (`/dev/sg2` and `/dev/sg4`). The
 investigation found that one of the two interfaces had no IPv4 address
-and sent nothing. Each idle poll is a complete SCSI READ. At about
-three ESP interrupts per command the two workers issued about 22
-commands a second, so one command cost about 9 ms. The 6-byte reply is
+and sent nothing. Each idle poll is a complete SCSI READ. Measured were
+63 ESP interrupts a second and the 20 points. Assuming three ESP
+interrupts per command, the two workers issued about 22 commands a
+second, and one command cost about 9 ms. The 6-byte reply is
 not what costs. The `mac_esp` driver selects the target through
 pseudo-DMA under the host lock, with all interrupts masked, the timer
 included, and waits there until the target has taken the command
 (`mac_esp_wait_for_empty_fifo()`). The BlueSCSI firmware on a Pico W
 writes its status LED through a blocking call to the Wi-Fi chip before
 it answers selection. How the 9 ms divides between selection, the short
-read and the interrupts has not been measured. The firmware ignores the
+read, the interrupts and the worker's own time in process context has
+not been measured. The share loop was preempted about 26 times a second
+with Wi-Fi running against 4 with it paused, and the extra system time
+(0.66 s) is about half of the time lost, so a good part may be the
+worker itself and not masked interrupts. The firmware ignores the
 length a READ asks for and removes a frame from its queue before
 sending it, so asking for the 6-byte header first is not possible.
 
 *Background Mac.* At every SynchIdleTime with an empty event queue, a
 background Mac sleeps in `Delay_usec(10000)`. Without high-resolution
-timers that sleep ends on a timer tick, so the Mac thread wakes 50
-times a second. Each wake runs the pending 60 Hz interrupt and one pass
-of the Mac's event loop. The longer background pause of
+timers that sleep ends on a timer tick, so the Mac thread should wake
+about 50 times a second. Each wake runs the pending 60 Hz interrupt and
+one pass of the Mac's event loop. The longer background pause of
 [app Macs](app-macs.md) was only available to profiles that opted in,
-never to an application launched from the Finder.
+never to an application launched from the Finder. The raw data hold no
+wake count for the Mac thread and do not show that Quill was at the
+idle hook. Every `ps` sample showed the Mac in state "RN", runnable,
+which a thread asleep for most of each 20 ms would not obviously do.
+This is not reconciled. The `steal-probe.sh -n -s 20` lines below give
+the thread's switches a second and its state.
 
 *Why nice +15 did not help.* `sched_clock()` in this kernel is the tick
 counter: 10 ms resolution (confirmed in the image's code). The scheduler
@@ -324,19 +334,29 @@ tests. Neither has run on a Mac. The expected figures are estimates.
    frames no longer restart 20 ms polling or cause a second read. An
    adapter without an IPv4 address is read once a second while another
    interface has one. With two boards that is about 5 commands a second
-   in place of 22. At the measured 0.9 points per command a second the
-   loop should get about 89% with no MacBox running.
+   in place of 22. At the estimated 0.9 points per command a second the
+   loop should get about 89% with no MacBox running. Both figures rest
+   on the assumption of three ESP interrupts per command. The interval
+   also follows the rate of broadcast frames, so that the board's
+   20-slot queue does not wrap unseen.
    `BLUESCSI_WIFI_FAST_POLL=1` in the daemon's environment restores
    the old polling.
 2. An application launched from the Finder now pauses in the background
    as opted-in profiles do: after 12 quiet idle visits it sleeps for up
    to six 60 Hz periods at a time, ending before the next Time Manager
-   deadline. The Mac should then pass through its event loop about 8
-   times a second in place of 50. How many of the 33 points that
-   returns depends on what the Mac does on each pass and is not known.
-   `MACBOX_APP_NAP=0` in a MacBox's environment restores the old
-   behaviour. `macbox-local` sets it for Finder-launched applications
-   when `MACBOX_BG_SLEEP=0` is on the kernel command line.
+   deadline. The Finder and the Linux Toolbox agent run beside every
+   such application and reach the idle hook too. Their visits count
+   and can pause the Mac. In the first version of this change they
+   restarted the 12-visit count about four times a second, and a host
+   model of that gave one pause a second at best. The Mac should now
+   pass through its event loop about 8 times a second in place of 50.
+   How many of the 33 points that returns depends on what the Mac does
+   on each pass and is not known. Confirm it with the "background idle
+   pauses" count in the SIGUSR2 sample before trusting any gain. The
+   VBL queue runs once for each period slept. A line in
+   `/etc/macbox/nonap` with the application's name restores the old
+   behaviour for that application, and `MACBOX_BG_SLEEP=0` on the
+   kernel command line for all ([app Macs](app-macs.md)).
 
 Not done:
 
@@ -380,13 +400,22 @@ The work runs detached and the terminal only follows the log
 (`/var/log/steal-probe.log`), because pausing Wi-Fi can drop the SSH
 session. Nothing is printed while a test runs: a line sent over SSH
 restarts fast Wi-Fi polling. A watchdog resumes whatever a test paused
-after 75 seconds, even if the script is killed. The script holds
+after 75 seconds, even if the script is killed, and at once if the
+watchdog itself is terminated. The script holds
 `/var/log/steal-probe.log.lock` while it runs. Remove a stale one with
 `rm -r`. It writes nothing to `/tmp` or `/run`
 ([known issues](known-issues.md#kernel-bug-in-tmpfs-directories-on-the-quadra-profile)).
+After a boot with a read-only root, `/var/log` is a tmpfs too. The
+log then goes to `/var/tmp/steal-probe.log`, and the script refuses a
+`-l` path in a tmpfs unless `STEAL_PROBE_TMPFS=1` says the kernel has
+patch 0090.
 A system built before `speedprobe -s` existed needs the static binary
 from `out/quadra-speed/rootfs-extra/usr/bin/` copied to `/var/tmp`.
-The script looks there too.
+The script takes the first of `PATH`, `/var/tmp` and `/tmp` that has
+`-s`, so the copy wins over an older `/usr/bin/speedprobe`. With only
+an old one it warns in the log: each test then runs the whole quick
+table, up to 240 seconds with the processes paused, and makes a file
+beside the log.
 
 ### Measuring idle load
 

@@ -39,13 +39,20 @@ if mkdir -m 700 "$dir/disk" 2>/dev/null; then chown "$uid" "$dir/disk"; fi
 export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_CLOSE=shutdown MACBOX_DESKTOP_SIZE=640x480
 # An application launched from the Finder pauses while it idles in the
 # background (docs/app-macs.md). MACBOX_BG_SLEEP=0 on the kernel command
-# line turns that off, as it does for profiles.
+# line turns that off, as it does for profiles. /etc/macbox/nonap turns
+# it off for the applications it lists, one per line, by the name the
+# Finder shows or by the whole Mac path ("Disk:Folder:Name").
 unset MACBOX_APP_NAP
 if tr '\0' '\n' </proc/1/environ | grep -qx 'MACBOX_BG_SLEEP=0'; then export MACBOX_APP_NAP=0; fi
 export MACBOX_DESKTOP_TITLE="${2:-Installer}"
 mode=${3:-}
 ram=${4:-0}
 target=${6:-}
+if [ -f /etc/macbox/nonap ]; then
+    for name in "$MACBOX_DESKTOP_TITLE" "$target"; do
+        if [ -n "$name" ] && grep -qxF -e "$name" /etc/macbox/nonap; then export MACBOX_APP_NAP=0; fi
+    done
+fi
 recipient=${7:-$key}
 case "$ram" in *[!0-9]*|'') fail "bad memory size";; esac
 settings=$(/usr/bin/desk box-resolve "$uid" "i-$key" "$ram" "${5:-0:0}") || fail "invalid MacBox settings"

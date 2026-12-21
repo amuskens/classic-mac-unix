@@ -482,12 +482,16 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 			if (InterruptFlags & INTFLAG_60HZ) {
 #ifdef MACBOX
 				// Claim all elapsed periods with the flag. Service the
-				// video, audio and VBL callbacks just once, as before.
+				// video and audio callbacks just once, as before. The
+				// VBL queue runs once more for each period of an idle
+				// pause, so that vblCount keeps counting sixtieths.
 				extern uint32 MacboxTakeTicks(void);
+				extern uint32 MacboxVBLServices(void);
 				uint32 elapsed = MacboxTakeTicks();
+				uint32 vbls = MacboxVBLServices();
 #else
 				ClearInterruptFlag(INTFLAG_60HZ);
-				uint32 elapsed = 1;
+				uint32 elapsed = 1, vbls = 1;
 #endif
 				WriteMacInt32(0x16a, ReadMacInt32(0x16a) + elapsed);
 
@@ -504,9 +508,11 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 
 					// Call DoVBLTask(0)
 					if (ROMVersion == ROM_VERSION_32) {
-						M68kRegisters r2;
-						r2.d[0] = 0;
-						Execute68kTrap(0xa072, &r2);
+						while (vbls--) {
+							M68kRegisters r2;
+							r2.d[0] = 0;
+							Execute68kTrap(0xa072, &r2);
+						}
 					}
 
 					r->d[0] = 1;			// Flag: 68k interrupt routine executes VBLTasks etc.

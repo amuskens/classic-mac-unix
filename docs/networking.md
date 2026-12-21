@@ -535,7 +535,7 @@ board's INI credentials or changes its INI file.
 
 The firmware has no interrupt, so the driver asks each adapter for
 received frames with a SCSI READ. On a Quadra 610 every one of those
-commands takes about 9 ms from whatever is running
+commands is estimated to take about 9 ms from whatever is running
 ([measurements](quadra-speed.md#what-takes-time-from-a-computing-process)).
 The driver therefore reads as seldom as traffic allows.
 
@@ -544,15 +544,27 @@ The driver therefore reads as seldom as traffic allows.
   at once.
 * Without either, the interval grows to 250 ms in about two seconds.
   The first packet to arrive after a silence waits up to that long.
+  Every other silent interval of 100 ms or more is 16 ms shorter.
 * Broadcast and multicast frames are passed on but do not restart fast
   reading. Four or more in one reply, or a reply that reached the
-  firmware's 3048-byte limit, halve the interval, so that the board's
-  19-frame queue does not fill.
+  firmware's 3048-byte limit, halve the interval.
+* The board's queue has 20 slots and holds 19 frames. The 20th frame
+  empties it, so a read returns the count modulo 20 and cannot show
+  that frames were lost. The driver therefore never waits longer than
+  the time in which 8 frames would arrive at the rate of the last read.
+  One to three frames after an interval of more than 100 ms may be the
+  remainder of a full queue: the driver reads again 40 ms later, at
+  most once in two seconds, to see the true rate. On a quiet LAN that
+  adds up to one read every two seconds.
+* What remains: 20 or more frames that arrive within one idle interval
+  are lost whole, frames for this adapter among them, and so are up to
+  100 frames at the start of steady broadcast traffic of 77 frames a
+  second or more.
 * An adapter whose interface has no IPv4 address is read once a second
   while `eth0` or another `bswifi` interface has one. It still answers
   a frame for its own address at once and takes over within about four
   seconds when the other interface loses its address. Its broadcast
-  frames are dropped by the board when more than 19 arrive in a second.
+  frames are dropped by the board when 20 or more arrive in a second.
 
 Set these in the daemon's environment, in `/etc/init.d/S15bluescsi` or
 when starting it by hand.

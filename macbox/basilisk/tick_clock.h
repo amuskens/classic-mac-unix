@@ -34,15 +34,32 @@ struct TickDeadline {
 // elapsed time. Count periods under the same lock as the 60 Hz flag.
 // Only the Mac thread takes them, once per actual VBL service.
 struct PendingTicks {
-	uint32_t periods = 0;
+	uint32_t periods = 0, slept = 0;
 	bool elapsed = true;
 
-	void post(uint32_t count = 1) { periods += count; }
+	// One post of several periods is an idle pause that the tick thread
+	// shared (main_macbox.cpp). Posts that pile up one by one behind a
+	// masked interrupt belong to a busy Mac.
+	void post(uint32_t count = 1)
+	{
+		periods += count;
+		if (count > 1) slept += count - 1;
+	}
 	uint32_t take()
 	{
 		uint32_t n = periods;
 		periods = 0;
 		return elapsed ? n : 1;
+	}
+	// How often to run the VBL queue for the periods just taken: once,
+	// plus once for every period slept through, so that a task counting
+	// vertical blanks keeps its rate across pauses. A busy Mac that fell
+	// behind gets one service, as before. Call before take().
+	uint32_t vbl_services()
+	{
+		uint32_t n = elapsed ? slept : 0;
+		slept = 0;
+		return 1 + (n < 8 ? n : 8);
 	}
 };
 

@@ -43,6 +43,7 @@ using std::vector;
 #include "keymap_adb.h"
 #include "snapshot.h"
 #include "video_shadow.h"
+#include "background.h"
 #include "../../desktop/src/deskproto.h"
 
 // main_macbox.cpp's tick-thread watchdog, where it exists (weak: this file
@@ -923,6 +924,13 @@ bool DeskSnapshotNative(void)
 	desk_native_again++;
 	desk_color_pending = true;
 	return true;
+}
+
+// Whose idle visit may pause a background Mac: the target's, and beside a
+// Finder-launched target the two processes that always run with it.
+bool DeskIdleContext(void)
+{
+	return target_front() || (target[0] && background_idle_helper(Mac2HostAddr(0x910)));
 }
 
 // Only an idle, fully started app Mac can nap. Never delay a close request.

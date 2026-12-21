@@ -2,25 +2,36 @@
 #define BLUESCSI_POLL_H
 /* When bluescsi-wifi next asks an adapter for received frames.
  *
- * Every poll is a whole SCSI command. On a Quadra 610 one costs whatever
- * is running about 9 ms, most of it with interrupts masked, so 22 idle
- * polls a second took 20% of the processor (docs/quadra-speed.md). The
+ * Every poll is a whole SCSI command. On a Quadra 610 idle polling by
+ * two workers (63 ESP interrupts a second, an estimated 22 commands) took
+ * about 20% of the processor from a computing process, roughly 9 ms a
+ * command. Where that time goes, selection with interrupts masked or the
+ * worker itself, has not been measured (docs/quadra-speed.md). The
  * firmware has no interrupt and no way to ask how much is waiting.
  *
  * Kept free of system calls for the host test tools/speed/wifi-poll-test.c. */
 
 /* The firmware ends a reply once it holds this many frame bytes and
  * clears the "more" flag of its last frame, even with frames left. Its
- * ring holds 19 frames. One more empties it. */
+ * ring has 20 slots and holds 19 frames. The 20th empties it, so a read
+ * returns the count modulo 20 and cannot show that the ring wrapped. */
 #define WIFI_REPLY_CAP 3048
 #define WIFI_POLL_FAST 20
 #define WIFI_POLL_BACKLOG 4
+#define WIFI_POLL_READ 10    /* what a read itself takes, about */
+#define WIFI_POLL_SAFE 8     /* frames an idle window may collect at the rate just seen */
+#define WIFI_POLL_CHECK 40   /* the short window that settles a suspected wrap */
+#define WIFI_POLL_CHECK_EVERY 2000
+#define WIFI_POLL_SKEW 16
 
 struct wifi_poll {
 	int idle_ms;    /* current interval between idle polls */
 	int idle_max;   /* its ceiling on the adapter that carries the network */
 	int standby_ms; /* its ceiling on a standby adapter, 0 to treat it like any other */
 	int old;        /* BLUESCSI_WIFI_FAST_POLL=1: the policy before this file */
+	int last_ms;    /* the wait before the read now reported, 0 if unknown */
+	int check_ms;   /* time since the last short window */
+	int odd;        /* every other silent window is a little shorter */
 };
 
 /* A read returned `frames` frames of `bytes` bytes in total. `unicast` is
@@ -38,6 +49,10 @@ static inline int wifi_poll_next(struct wifi_poll *p, int unicast, int frames, i
 	}
 	int max = standby && p->standby_ms > p->idle_max ? p->standby_ms : p->idle_max;
 	int full = bytes >= WIFI_REPLY_CAP;
+	/* These frames arrived in about `span` ms, unless the read followed
+	 * the last one at once and only fetched what that one left. */
+	int span = p->last_ms > 1 ? p->last_ms + WIFI_POLL_READ : 0;
+	if (p->check_ms < WIFI_POLL_CHECK_EVERY) p->check_ms += p->last_ms + WIFI_POLL_READ;
 	if (unicast) {
 		p->idle_ms = WIFI_POLL_FAST;
 	} else if (!standby && (full || frames >= WIFI_POLL_BACKLOG)) {
@@ -48,15 +63,37 @@ static inline int wifi_poll_next(struct wifi_poll *p, int unicast, int frames, i
 		p->idle_ms += p->idle_ms < 100 ? 10 : 25;
 	}
 	if (p->idle_ms > max) p->idle_ms = max;
+	/* Never wait so long that, at the rate just seen, the next window
+	 * could come near the 20 frames that empty the ring. */
+	if (!standby && frames && span) {
+		int safe = WIFI_POLL_SAFE * span / frames - WIFI_POLL_READ;
+		if (p->idle_ms > safe) p->idle_ms = safe;
+	}
 	if (p->idle_ms < WIFI_POLL_FAST) p->idle_ms = WIFI_POLL_FAST;
 	/* Nobody consumes a standby adapter's broadcasts. Leave the rest. */
-	return unicast || (full && !standby) ? 1 : p->idle_ms;
+	int wait = unicast || (full && !standby) ? 1 : p->idle_ms;
+	/* A few frames after a long window may be all that a wrapped ring
+	 * kept. One short window, in which it cannot wrap, shows the true
+	 * rate, and the rule above then shortens the interval. Rationed,
+	 * so that the odd broadcast on a quiet LAN costs little. */
+	if (!standby && frames && frames < WIFI_POLL_BACKLOG && span > 100 &&
+	    wait > WIFI_POLL_CHECK && p->check_ms >= WIFI_POLL_CHECK_EVERY) {
+		wait = WIFI_POLL_CHECK;
+		p->check_ms = 0;
+	}
+	/* A steady rate that fills the ring exactly once per window would
+	 * leave nothing to see, read after read. It cannot do that to
+	 * windows of two lengths. */
+	if (!standby && !frames && wait >= 100 && (p->odd ^= 1)) wait -= WIFI_POLL_SKEW;
+	p->last_ms = wait;
+	return wait;
 }
 
 /* A frame was sent: a reply is likely. Returns the latest next read. */
 static inline int wifi_poll_sent(struct wifi_poll *p)
 {
 	p->idle_ms = WIFI_POLL_FAST;
+	p->last_ms = 0; /* the caller reads sooner than was planned */
 	return 10;
 }
 #endif

@@ -1,6 +1,7 @@
 #ifndef MACBOX_BACKGROUND_H
 #define MACBOX_BACKGROUND_H
 #include <stdint.h>
+#include <string.h>
 
 // Only stretch an application's *own* repeated empty event waits. A long
 // gap measured from the end of our previous wait means it has been working.
@@ -24,7 +25,8 @@ struct ForegroundIdle {
 // State belongs to the emulation thread. Allow repeated *idle* visits only.
 // A new event, foreground work, long gap, or activity on the desktop resets
 // the grace period. A background app may deliberately leave an event at the
-// queue head while it asks for other events.
+// queue head while it asks for other events. Whose visit it is must stay
+// out of `eligible`: see background_idle_helper().
 struct BackgroundIdle {
 	uint32_t last_head, last_generation, last_tick;
 	unsigned quiet;
@@ -42,11 +44,24 @@ struct BackgroundIdle {
 	}
 };
 
+// A Mac started from the Finder runs the Finder and the Linux Toolbox
+// agent beside its application. Both reach the idle point several times a
+// second (the agent asks for an event every 15 ticks), so a grace period
+// that only the application's own visits kept alive would never complete.
+// `name` is CurApName, a Pascal string. A visit by any other process
+// neither pauses the Mac nor restarts the grace period.
+static inline bool background_idle_helper(const uint8_t *name)
+{
+	return (name[0] == 6 && !memcmp(name + 1, "Finder", 6)) ||
+	       (name[0] == 13 && !memcmp(name + 1, "Linux Toolbox", 13));
+}
+
 // Which Macs pause in the background (docs/app-macs.md). MACBOX_APP_NAP=0
 // turns the pause off for any Mac. A Mac started from a profile needs
 // MACBOX_APP_NAP=1, which macbox-app sets for a profile that opted in. An
-// application launched from the Finder has no profile to opt in with and
-// an idle one still wakes 50 times a second, so it pauses unless told not to.
+// application launched from the Finder has no profile to opt in with. From
+// the code an idle one returns from a 10 ms sleep about 50 times a second
+// (not measured, docs/quadra-speed.md), so it pauses unless told not to.
 static inline bool background_nap_wanted(bool profile_app, bool local_app, const char *setting)
 {
 	if (setting && setting[0] == '0' && !setting[1]) return false;
