@@ -102,7 +102,8 @@ static int check(int bits, int bytes, int width, int height, int pad)
 	if (verify(&m, shadow, sstride, dstbuf, dstlen, dstride, width, height, written)) return 1;
 
 	/* 3. One pixel changes in one row (first, middle and last pixel in turn);
-	 *    a change only in an odd width's padding bits is not a change */
+	 *    a change only in the row's padding bytes (beyond shadow_row_bytes)
+	 *    is not a change */
 	const int xs[] = {0, width / 2, width - 1};
 	for (int k = 0; k < 3; k++) {
 		int y = (k * 5 + width) % height, x = xs[k];
@@ -122,11 +123,39 @@ static int check(int bits, int bytes, int width, int height, int pad)
 		shadow[i] ^= 0xff;		/* row padding bytes */
 	if (shadow_update(&m, shadow, prev, sstride, dstbuf + GUARD, dstride, width, height, 0) != 0)
 		return fail("padding change reported", bits, bytes, width, 0, -1);
+	/*    The unused low bits of the last pixel byte (a width that does not
+	 *    fill it) are compared with the byte, so a change there may count
+	 *    as a changed row. It changes no pixel and writes none beyond the
+	 *    width. */
+	const int used = (width * bits) & 7;
+	if (used) {
+		int y = height - 1;
+		shadow[y * sstride + shadow_row_bytes(width, bits) - 1] ^= (uint8_t)(0xff >> used);
+		memset(dstbuf, POISON, dstlen);
+		memset(written, 0, sizeof written);
+		written[y] = 1;
+		if (shadow_update(&m, shadow, prev, sstride, dstbuf + GUARD, dstride, width, height, 0) > 1)
+			return fail("padding bits reported as several rows", bits, bytes, width, y, -1);
+		if (verify(&m, shadow, sstride, dstbuf, dstlen, dstride, width, height, written)) return 1;
+	}
 
 	/* 4. New colours and a forced pass (a palette change on a direct surface) */
 	for (int i = 0; i < n; i++) color[i] = ~color[i];
 	shadow_map_set(&m, bits, bytes, color, n);
 	memset(dstbuf, POISON, dstlen);
+	if (shadow_update(&m, shadow, prev, sstride, dstbuf + GUARD, dstride, width, height, 1) != height)
+		return fail("forced pass skipped rows", bits, bytes, width, -1, -1);
+	if (verify(&m, shadow, sstride, dstbuf, dstlen, dstride, width, height, NULL)) return 1;
+
+	/* 5. Somebody else drew on the surface and the shadow did not change
+	 *    (the Linux Terminal's question, ShadowHold in video_shadow.cpp):
+	 *    an ordinary pass finds nothing to do and leaves the foreign
+	 *    pixels, so the caller must force the next one */
+	memset(dstbuf + GUARD, POISON, (size_t)dstride * height);
+	memset(written, 0, sizeof written);
+	if (shadow_update(&m, shadow, prev, sstride, dstbuf + GUARD, dstride, width, height, 0) != 0)
+		return fail("unchanged screen reported rows", bits, bytes, width, -1, -1);
+	if (verify(&m, shadow, sstride, dstbuf, dstlen, dstride, width, height, written)) return 1;
 	if (shadow_update(&m, shadow, prev, sstride, dstbuf + GUARD, dstride, width, height, 1) != height)
 		return fail("forced pass skipped rows", bits, bytes, width, -1, -1);
 	return verify(&m, shadow, sstride, dstbuf, dstlen, dstride, width, height, NULL);
