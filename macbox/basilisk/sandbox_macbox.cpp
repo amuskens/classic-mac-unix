@@ -89,6 +89,7 @@ extern void RtbPrepare(void);		// rtb_macbox.cpp: the Remote Toolbox socket, mad
 extern int RtbListenFd(void);
 extern const char *RtbSocketPath(void);	// its path ("" if none)
 extern void VideoInputGrab(bool on);	// video_fbdev.cpp: macbox's exclusive hold on the keyboard and mouse
+extern void ShadowHold(bool on);	// video_shadow.cpp: no copying from a lower depth's shadow screen
 extern int snapshot_dir_fd(void);		// snapshot_macbox.cpp: -1 without snapshots
 extern int snapshot_stage_fd(void);		// this Mac's staging folder in it (-1: none)
 extern vector<int> &snapshot_used_dirs(void);	// folders of the snapshot files it uses
@@ -1724,11 +1725,13 @@ int SandboxPtyOpen(int rows, int cols, pid_t *pid, char *slave, size_t slave_len
 	pthread_mutex_lock(&pty_lock);
 	int fd = -1;
 	// The first shell: the helper asks on the screen and needs the keyboard
-	// that macbox holds exclusively (the Mac waits meanwhile)
+	// that macbox holds exclusively (the Mac waits meanwhile). At a lower
+	// screen depth macbox's own copying to the screen stops too: the helper
+	// saves what is under its box and puts it back.
 	bool ask = confirm_wanted && !pty_confirmed;
-	if (ask) VideoInputGrab(false);
+	if (ask) { ShadowHold(true); VideoInputGrab(false); }
 	bool got = send_with_fd(pty_req, m, -1) && recv_with_fd(pty_req, r, &fd) == sizeof r;
-	if (ask) VideoInputGrab(true);
+	if (ask) { VideoInputGrab(true); ShadowHold(false); }
 	if (got && r.result > 0 && fd >= 0) {
 		*pid = r.result;
 		strncpy(slave, r.slave, slave_len);

@@ -36,6 +36,8 @@ OBJS = $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(DUMMY:%=$(OBJ)/%.o) \
 LOCAL += user_macbox
 # Sandbox: namespaces, Landlock, seccomp, limits (docs/sandbox.md)
 LOCAL += sandbox_macbox
+# Screen depths below the surface's own (docs/desktop.md "Lower screen depths")
+LOCAL += video_shadow
 
 all: $(OUT)/macbox
 
@@ -74,6 +76,8 @@ $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(LOCAL:%=$(OBJ)/%.o): snapshot.h sn
 
 # desktop window mode (docs/desktop.md)
 $(OBJ)/audio_macbox.o $(OBJ)/video_desk.o: ../../desktop/src/deskproto.h
+$(OBJ)/video_shadow.o: video_shadow.h shadow_expand.h ../../desktop/src/sync_row.h
+$(OBJ)/video_desk.o $(OBJ)/video_fbdev.o: video_shadow.h
 
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox
