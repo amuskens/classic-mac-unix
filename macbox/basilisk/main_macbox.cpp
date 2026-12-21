@@ -28,6 +28,7 @@
 #include "irq_mutex.h"
 #include "tick_clock.h"
 #include "fpe_frame.h"
+#include "host_fpu.h"
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -37,6 +38,7 @@
 using std::string;
 
 #include "cpu_emulation.h"
+#include "macos_util.h"
 #include "main.h"
 #include "prefs.h"
 #include "prefs_editor.h"
@@ -189,6 +191,36 @@ extern void OpenDocPrepare(void);
 extern bool SfEmulOp(uint16 opcode, M68kRegisters *r);		// sf_macbox.cpp: native file dialogs
 extern void SfIdlePoint(M68kRegisters *r);
 extern void SfPrepare(void);
+/*
+ *  What the Mac's Gestalt says about the CPU and FPU, once, at the first
+ *  top-level idle point with the Menu Manager up (as QdProbeIdlePoint).
+ *  Logged when the Mac was told it has no FPU (host_fpu.h) or with
+ *  MACBOX_GESTALT_LOG=1, so a test or a log from a Duo shows that Mac OS
+ *  took the answer. Gestalt only reads; nothing else runs on other hosts.
+ */
+static void GestaltReportIdlePoint(M68kRegisters *r)
+{
+	static int state;	// 0 unchecked, 1 pending, 2 done
+	if (state == 0) {
+		const char *e = getenv("MACBOX_GESTALT_LOG");
+		state = (FPUType == 0 || (e && !strcmp(e, "1"))) ? 1 : 2;
+	}
+	if (state != 1 || !HasMacStarted() || (uint32)r < 2 || (uint32)r >= RAMSize ||
+	    (ReadMacInt16((uint32)r - 2) & 0x0700) || !ReadMacInt32(0xa1c))
+		return;
+	state = 2;	// Execute68kTrap may itself reenter the idle path
+	static const uint32 sel[] = {0x70726f63, 0x66707520, 0x6d6d7520};	// 'proc' 'fpu ' 'mmu '
+	int32 val[3];
+	for (int i = 0; i < 3; i++) {
+		M68kRegisters g = {};
+		g.d[0] = sel[i];
+		Execute68kTrap(0xa1ad, &g);	// _Gestalt: d0 selector -> a0 response, d0 OSErr
+		val[i] = (int16)g.d[0] ? -1 : (int32)g.a[0];
+	}
+	printf("macbox: Mac Gestalt: proc %d, fpu %d, mmu %d (FPU %s to the Mac)\n",
+	       (int)val[0], (int)val[1], (int)val[2], FPUType ? "given" : "not given");
+}
+
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
 	snapshot_emulop_depth++;		// macbox snapshot: safe point only at depth 0
@@ -232,6 +264,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		OpenDocIdlePoint(r);	// close requests have priority over documents
 		SfIdlePoint(r);
 		QdProbeIdlePoint(r);
+		GestaltReportIdlePoint(r);
 		if (nap_enabled) background_idle(r);
 	}
 }
@@ -1726,6 +1759,42 @@ static int detect_cpu(void)
 	return type;
 }
 
+/*
+ *  Does the Mac get an FPU (host_fpu.h, docs/duo-230.md "FPU")? As root and
+ *  before the snapshot checks: the answer is part of a snapshot's bindings
+ *  (snapshot_macbox.cpp, prefs_binding), and /etc/macbox and /proc are read
+ *  before the sandbox closes them.
+ */
+static const char *fpu_reason = "";
+static void host_fpu_prepare(void)
+{
+	int override = HOST_FPU_AUTO;
+	const char *e = getenv("MACBOX_FPU");
+	if (e) {
+		override = host_fpu_override(e);
+		if (override != HOST_FPU_AUTO) fpu_reason = " (MACBOX_FPU)";
+	} else {
+		int fd = open("/etc/macbox/fpu", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		struct stat st;
+		char word[64];
+		if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 022)) {
+			ssize_t n = read(fd, word, sizeof word - 1);
+			word[n > 0 ? n : 0] = 0;
+			override = host_fpu_override(word);
+			if (override != HOST_FPU_AUTO) fpu_reason = " (/etc/macbox/fpu)";
+		}
+		if (fd >= 0) close(fd);
+	}
+	int detected = HOST_FPU_UNKNOWN;
+	if (override == HOST_FPU_AUTO) {
+		FILE *f = fopen("/proc/cpuinfo", "r");
+		detected = host_fpu_from_cpuinfo(f);
+		if (f) fclose(f);
+		fpu_reason = detected == HOST_FPU_NONE ? " (the host has none)" : "";
+	}
+	FPUType = host_fpu_choose(override, detected);
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -1782,6 +1851,7 @@ int main(int argc, char **argv)
 	// descriptor (docs/sandbox.md, "Snapshots")
 	OpenDocPrepare();		// documents across Macs: the routes, read as root
 	SfPrepare();			// native file dialogs: the switch and the exceptions
+	host_fpu_prepare();		// FPUType: before the snapshot's bindings are checked
 	if (!snapshot_early_init())
 		return 1;
 	MacboxSandboxInit(argc, argv);	// namespaces, shell helper, Landlock (docs/sandbox.md)
@@ -1852,10 +1922,11 @@ int main(int argc, char **argv)
 
 	CPUIs68060 = false;
 	CPUType = detect_cpu();
-	FPUType = 1;	// 68882 on 030 targets, FPU (or kernel emulation) on 040
+	// FPUType: host_fpu_prepare (an FPU unless the host has none)
 	TwentyFourBitAddressing = false;
-	printf("macbox: RAM %u MB at 0x%08x, ROM %u KB at 0x%08x, CPU 680%d0\n",
-	       (unsigned)RAMSize >> 20, (unsigned)RAMBaseMac, (unsigned)ROMSize >> 10, (unsigned)ROMBaseMac, CPUType);
+	printf("macbox: RAM %u MB at 0x%08x, ROM %u KB at 0x%08x, CPU 680%d0, FPU %s%s\n",
+	       (unsigned)RAMSize >> 20, (unsigned)RAMBaseMac, (unsigned)ROMSize >> 10, (unsigned)ROMBaseMac, CPUType,
+	       FPUType ? "yes" : "no", fpu_reason);
 
 	const int64 init_rom = mono_ns();
 	if (!InitAll(NULL))

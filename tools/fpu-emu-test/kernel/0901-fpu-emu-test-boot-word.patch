@@ -1,0 +1,61 @@
+From: apple-linux <noreply@anthropic.com>
+Subject: [PATCH] TEST ONLY: m68k: math-emu: fpu_emu_test boot word for QEMU
+
+Never in patches/kernel/. QEMU's 68040 always has an FPU and its q800
+machine accepts no other CPU, so fpu_emu cannot be reached there. With
+"fpu_emu_test" on the command line the kernel treats the FPU as absent
+(the line F vector goes to fpu_emu, as on a 68030 without an FPU), and
+TRAP #13 goes to fpu_emu too. A TRAP stacks a format 0 frame whose PC is
+the next instruction, which fpu_emu (with patch 0111) takes as the
+instruction to emulate, so a test program can run any instruction
+through the emulator. Instructions without the TRAP still run on QEMU's
+FPU, and opcodes QEMU rejects reach fpu_emu through the line F vector.
+---
+--- a/arch/m68k/kernel/setup_mm.c
++++ b/arch/m68k/kernel/setup_mm.c
+@@ -69,6 +69,26 @@
+ 
+ int m68k_is040or060;
+ EXPORT_SYMBOL(m68k_is040or060);
++
++#ifdef CONFIG_M68KFPU_EMU
++/*
++ * TEST ONLY (apple-linux tools/fpu-emu-test): "fpu_emu_test" on the command
++ * line makes the kernel treat the FPU as absent, so the F-line vector goes
++ * to fpu_emu, and routes TRAP #13 to fpu_emu too: its format 0 frame's PC
++ * is the instruction after the TRAP, which fpu_emu then emulates. QEMU's
++ * 68040 has no FPU switch.
++ */
++int fpu_emu_test;
++static int __init fpu_emu_test_setup(char *s)
++{
++	pr_warn("fpu_emu_test: TEST ONLY: FPU treated as absent (was %#lx), TRAP #13 -> fpu_emu\n",
++		m68k_fputype);
++	m68k_fputype = 0;
++	fpu_emu_test = 1;
++	return 0;
++}
++early_param("fpu_emu_test", fpu_emu_test_setup);
++#endif
+ 
+ extern unsigned long availmem;
+ 
+--- a/arch/m68k/kernel/vectors.c
++++ b/arch/m68k/kernel/vectors.c
+@@ -37,6 +37,7 @@
+ asmlinkage void nmihandler(void);
+ #ifdef CONFIG_M68KFPU_EMU
+ asmlinkage void fpu_emu(void);
++extern int fpu_emu_test;
+ #endif
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+ asmlinkage void mactrap(void);
+@@ -110,6 +111,8 @@
+ #ifdef CONFIG_M68KFPU_EMU
+ 	if (FPU_IS_EMU)
+ 		vectors[VEC_LINE11] = fpu_emu;
++	if (FPU_IS_EMU && fpu_emu_test)		/* TEST ONLY */
++		vectors[VEC_TRAP13] = fpu_emu;
+ #endif
+ 
+ 	if (CPU_IS_040 && !FPU_IS_EMU) {
