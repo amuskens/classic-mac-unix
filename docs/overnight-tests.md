@@ -128,6 +128,12 @@ T8 repeats this cycle every `soak_period` seconds:
   for 30 s, then stop it.
 - Every sixth cycle, if memory allows and the machine has a console Mac
   (`COPLAND_CONSOLE_RAM` is not 0), run the console Mac for 60 s.
+- On a machine that can start no Mac (too little memory, as on the 12 MB
+  Duo, or no FPU), the cycle soaks the idle desktop instead. It passes
+  while desk runs and no new kernel line matches the list below, and
+  fails otherwise. The step then reads "N cycles, desktop only (no Mac:
+  reason)". Before this, such cycles were SKIP and the step still said
+  PASS without checking anything (found in Snow at 12 MB).
 
 Each cycle writes one line to `soak.tsv`:
 - launch time;
