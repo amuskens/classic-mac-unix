@@ -1845,6 +1845,27 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 	if (!result && created && !*created) snprintf(created, 256, "%.255s", name);
 	return result;
 }
+/* Place the first dropped item under the pointer. Other selected items
+ * keep their automatic grid positions. */
+static void place_dropped(int x, int y, const char *created)
+{
+	Surface *s = &views->win->s;
+	for (int n = 0; n < views->count; n++) {
+		Item *i = views->items + n;
+		if (i->shortcut || strcmp(i->name, created)) continue;
+		int w = scaled(96), h = icon_cell_h();
+		i->placed = text_size;
+		i->x = x - w/2;
+		i->y = y - 19;
+		if (i->x + w > s->w) i->x = s->w - w;
+		if (i->y + h > s->h) i->y = s->h - h;
+		if (i->x < 0) i->x = 0;
+		if (i->y < 0) i->y = 0;
+		select_one(views, n);
+		draw(views);
+		break;
+	}
+}
 #include "finder_jobs.h"
 static const char *undo_label(int cmd)
 {
@@ -1895,11 +1916,20 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 			}
 			if (conflicts_begin(v, cmd, dir, x, y)) return;
 		}
-		if (cmd == F_PASTE && big_selection(v, how)) {
-			start_job(v, cmd, dir, how, NULL);
+		/* Every copy runs in the background, with a progress window if it
+		 * takes more than a moment: 1 MB from a floppy takes half a minute. */
+		if (cmd == F_PASTE) {
+			start_job(v, cmd, dir, how, NULL, big_selection(v, how), x, y);
 			free(how);
 			return;
 		}
+	} else if (cmd == F_DUP) {
+		if (pend.active || job.pid) {
+			message(v, "Wait for the current copy to finish.");
+			return;
+		}
+		start_job(v, cmd, dir, NULL, NULL, big_selection(v, NULL), -1, -1);
+		return;
 	}
 	undo_start(undo_label(cmd));
 	if (run_selection(v, cmd, dir, x >= 0 ? created : NULL, how)) {
@@ -1909,25 +1939,7 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 	undo_stop();
 	free(how);
 	refresh();
-	if (!*created) return;
-	/* Place the first dropped item under the pointer. Other selected items
-	 * keep their automatic grid positions. */
-	Surface *s = &views->win->s;
-	for (int n = 0; n < views->count; n++) {
-		Item *i = views->items + n;
-		if (i->shortcut || strcmp(i->name, created)) continue;
-		int w = scaled(96), h = icon_cell_h();
-		i->placed = text_size;
-		i->x = x - w/2;
-		i->y = y - 19;
-		if (i->x + w > s->w) i->x = s->w - w;
-		if (i->y + h > s->h) i->y = s->h - h;
-		if (i->x < 0) i->x = 0;
-		if (i->y < 0) i->y = 0;
-		select_one(views, n);
-		draw(views);
-		break;
-	}
+	if (*created) place_dropped(x, y, created);
 }
 static void apply(View *v, int cmd, const char *dir) { apply_at(v, cmd, dir, -1, -1); }
 static void confirm_dialog(View *v)
