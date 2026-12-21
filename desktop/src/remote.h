@@ -361,16 +361,36 @@ static void remote_apply(int mode)
 	remote_mode = mode;
 	remote_draw();
 }
+/* The Remote Access mode this desktop wants, for remote-ssh-watch
+ * (docs/remote-access.md, "When desk is not running"): while desk runs,
+ * the watch follows this file, not /etc/remote/mode, so it never serves
+ * SSH that desk keeps off (another session user, an untrusted boot, a
+ * switch turned off whose /etc/remote/mode could not be written). In
+ * root's /run/desk, which S49desktop makes; no file outside a real boot. */
+#define REMOTE_POLICY "/run/desk/remote-mode"
+static void remote_policy(int mode)
+{
+	int fd = open(REMOTE_POLICY ".new", O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0644);
+	if (fd < 0) return;
+	char data[] = {'0'+(mode & 7),'\n'};
+	int ok = write(fd,data,2) == 2;
+	if (close(fd)) ok = 0;
+	if (!ok || rename(REMOTE_POLICY ".new",REMOTE_POLICY)) unlink(REMOTE_POLICY ".new");
+}
 static void remote_init(void)
 {
 	if (sess_uid != 501 || strcmp(sess_name,"mac") || access("/etc/remote/authorized_keys",R_OK) ||
-	    !access("/run/cmdline-untrusted",F_OK)) return;
+	    !access("/run/cmdline-untrusted",F_OK)) {
+		remote_policy(0);
+		return;
+	}
 	remote_available = 1;
 	FILE *f = fopen(REMOTE_MODE,"re");
-	if (!f) return;
-	int mode = fgetc(f)-'0';
-	fclose(f);
-	if (mode == 1 || mode == 3 || mode == 7) remote_apply(mode);
+	int mode = f ? fgetc(f)-'0' : 0;
+	if (f) fclose(f);
+	if (mode != 1 && mode != 3 && mode != 7) mode = 0;
+	remote_policy(mode);
+	if (mode) remote_apply(mode);
 }
 static void remote_open(void)
 {
@@ -398,6 +418,7 @@ static void remote_event(const struct desk_event *e)
 	int bit = 1 << (hit-1);
 	if (bit != 1 && !(remote_mode & (bit>>1))) return;
 	int mode = remote_mode & bit ? bit-1 : remote_mode|bit;
+	remote_policy(mode);
 	remote_apply(mode);
 	int fd = open(REMOTE_MODE ".new", O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
 	char data[] = {'0'+remote_mode,'\n'};

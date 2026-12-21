@@ -1,9 +1,30 @@
 #!/bin/sh
-# Foreground child of the desktop. Each writable test disk gets its own host key.
+# The SSH server for Remote Access (docs/remote-access.md).
+#   desk-ssh           desk's: a foreground child of the desktop, which
+#                      starts and stops it (pid in /run/desk/ssh.pid)
+#   desk-ssh PIDFILE   the fallback that remote-ssh-watch starts when desk
+#                      does not run SSH
+# Both run the same server with the same options. Each writable test disk
+# gets its own host key.
 set -eu
 umask 077
+pidfile=${1:-/run/desk/ssh.pid}
+# The fallback: its pid from the start (exec keeps it), so the watch and
+# desk's yield find it even while it waits for the lock or makes the key
+[ -z "${1:-}" ] || echo $$ > "$pidfile"
 cd /etc/remote
 test -s authorized_keys
+# One host key, even when desk and the fallback start at the same time
+# (systems without flock, such as an older PowerPC root, go without).
+if [ -d /run ] && command -v flock > /dev/null 2>&1; then
+    exec 9> /run/remote-ssh.lock
+    flock 9
+fi
+# desk manages SSH while it runs: the fallback server makes way first
+# (its open sessions stay). Under the lock, so a fallback that is making
+# the host key finishes first and is then stopped, not left to race desk's
+# server for port 22.
+[ -n "${1:-}" ] || [ ! -x /usr/sbin/remote-ssh-watch ] || /usr/sbin/remote-ssh-watch yield || :
 if [ ! -s hostkey ]; then
     rm -f hostkey.new hostkey.new.pub
     /usr/sbin/dropbearkey -t ed25519 -f hostkey.new >/dev/null
@@ -11,4 +32,5 @@ if [ ! -s hostkey ]; then
     mv hostkey.new.pub hostkey.pub
     chmod 644 hostkey.pub
 fi
-exec /usr/sbin/dropbear -F -w -G quadra-remote -D /etc/remote -r /etc/remote/hostkey -P /run/desk/ssh.pid -p 22
+exec 9>&-
+exec /usr/sbin/dropbear -F -w -G quadra-remote -D /etc/remote -r /etc/remote/hostkey -P "$pidfile" -p 22
