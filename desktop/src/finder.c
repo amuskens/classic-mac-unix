@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "finder.h"
 #include "finder_types.h"
+#include "findindex.h"
 #include "controls.h"
 #include "route.h"
 #include "patterns.h"
@@ -87,7 +88,8 @@ static int listing(View *v);
 static int expandable(View *v, const Item *i);
 static int opened_index(View *v, const char *rel);
 static const char *row_rel(const Item *i);
-static void search_start(View *v, const char *query);
+static void search_open(View *from);
+static int search_look_step(View *v, int code);
 static void recent_add(const char *target, int app);
 static void recent_update(void);
 static void recent_open(View *v, int32_t value);
@@ -1995,10 +1997,6 @@ static void confirm_dialog(View *v)
 		refresh();
 		return;
 	}
-	if (cmd == F_FIND) {
-		search_start(v, v->input);
-		return;
-	}
 	if (!find_name_ok(v->input) || !strcmp(v->input, ".Trash") || (!v->hidden && v->input[0] == '.')) {
 		message(v, "Please use a valid file name.");
 		return;
@@ -2040,6 +2038,13 @@ enum { DESTS = sizeof paths / sizeof paths[0] };
 _Static_assert(F_CLASSIC - F_HD + 3 == DESTS && DESTS == sizeof destinations / sizeof destinations[0],
 	       "Finder destinations");
 static View *go_from;	/* the window a Go command came from */
+/* Quick Search's top hits from the index (finder_search.h). */
+static FidxQuery quick_query;
+static int quick_count(void);
+static void quick_update(const char *text, const char *skip_dir);
+static void quick_name(int k, char *out);
+static void quick_hint(int k, char *out);
+static int quick_open(int k, char *why, size_t n);
 static int go(int index, const char *path)
 {
 	if (index == F_CLASSIC - F_HD) {
@@ -2140,13 +2145,25 @@ static void paste_path(View *v)
 done:
 	free(buf);
 }
-static const char *candidate(int k) { return k < DESTS ? destinations[k] : command.items[k - DESTS].name; }
+/* Destinations, then Applications, then the index's top hits. Names
+ * match on word prefixes as in the search window ("pho" finds Photoshop). */
+static const char *candidate(int k)
+{
+	static char hit[256];
+	if (k < DESTS) return destinations[k];
+	if (k < DESTS + command.count) return command.items[k - DESTS].name;
+	quick_name(k - DESTS - command.count, hit);
+	return hit;
+}
 static int next_match(int start, int step)
 {
-	int total = DESTS + command.count;
+	int total = DESTS + command.count + quick_count();
+	if (fidx_parse(&quick_query, command.input)) return total ? (start + total + step) % total : -1;
 	for (int n = 0; n < total; n++) {
 		start = (start + total + step) % total;
-		if (strcasestr(candidate(start), command.input))
+		if (start >= DESTS + command.count) return start;
+		const char *name = candidate(start);
+		if (fidx_match(&quick_query, name, strlen(name)))
 			return start;
 	}
 	return -1;
@@ -2170,9 +2187,16 @@ static void draw_command(int initial)
 		       : "Enter a folder path, such as / or ~/Documents",
 	    365);
 	gfx_text(s, 15, 57, name, C_BLACK, 1);
+	if (search || initial) {
+		char hint[300];
+		gfx_fill(s, rect_make(0, 72, 248, 22), C_WHITE);
+		if (search && match >= DESTS + command.count) quick_hint(match - DESTS - command.count, hint);
+		else snprintf(hint, sizeof hint, "%s", search ? "Up / Down to browse matches" : "Relative paths start in this folder");
+		fit(name, hint, 230);
+		gfx_text(s, 15, 87, name, C_GRAY5, 0);
+		dirty = initial ? all : rect_make(0, 0, s->w, 95);
+	}
 	if (initial) {
-		gfx_text(s, 15, 87, search ? "Up / Down to browse matches" : "Relative paths start in this folder",
-			 C_GRAY5, 0);
 		gfx_button(s, rect_make(252, 69, 67, 24), "Cancel", 0);
 		gfx_button(s, rect_make(326, 69, 62, 24), search ? "Open" : "Go", BUTTON_DEFAULT);
 	}
@@ -2220,7 +2244,11 @@ static void command_event(struct desk_event e)
 				return;
 			if (match < DESTS)
 				ok = go(match, home);
-			else {
+			else if (match >= DESTS + command.count) {
+				char why[160];
+				ok = quick_open(match - DESTS - command.count, why, sizeof why);
+				if (ok) snprintf(v->prompt, sizeof v->prompt, "%s", why);
+			} else {
 				v->dialog = 0;
 				open_item(v, v->items + match - DESTS);
 				if (!v->dialog)
@@ -2266,8 +2294,10 @@ static void command_event(struct desk_event e)
 			v->input[n + 1] = 0;
 		} else
 			return;
-		if (search)
+		if (search) {
+			quick_update(v->input, APPS);
 			match = next_match(-1, 1);
+		}
 	}
 	draw_command(0);
 }
@@ -2290,6 +2320,10 @@ static void action(View *v, int cmd)
 	char p[FIND_PATH];
 	if (cmd == F_SEARCH || cmd == F_GO) {
 		show_command(v, cmd);
+		return;
+	}
+	if (cmd == F_FIND) {
+		search_open(v);
 		return;
 	}
 	if (v->dialog)
@@ -2364,7 +2398,6 @@ static void action(View *v, int cmd)
 	case F_NEW:
 	case F_NEW_WITH:
 	case F_RENAME:
-	case F_FIND:
 	case F_EMPTY:
 		if ((cmd == F_RENAME || cmd == F_NEW_WITH) && !i)
 			return;
@@ -2372,9 +2405,7 @@ static void action(View *v, int cmd)
 		strcpy(v->prompt,
 		       cmd == F_NEW || cmd == F_NEW_WITH ? "Name of new folder:"
 		       : cmd == F_RENAME ? "Rename to:"
-		       : cmd == F_FIND
-			   ? "Find items named (this folder and below):"
-			   : is_bin(v->path) && strcmp(v->path, trash)
+		       : is_bin(v->path) && strcmp(v->path, trash)
 			       ? "Empty Trash on this volume?\nYou cannot undo this action."
 			       : "Empty local Trash?\nYou cannot undo this action.");
 		strcpy(v->input, cmd == F_NEW ? "untitled folder" : cmd == F_NEW_WITH ? "New Folder With Items"
@@ -2507,6 +2538,7 @@ static void action(View *v, int cmd)
 static void reveal(View *v, int n);
 static void choose(View *v, int n, Rect *dirty);
 #include "finder_modern.h"
+#include "finder_search.h"
 /* Scroll so row or cell n is visible. */
 static void reveal(View *v, int n)
 {
@@ -3170,12 +3202,14 @@ int desk_finder_main(void)
 	load_pins();
 	refresh_pins();
 	recent_update();
+	index_init();
 	struct desk_event e;
 	catalog_delay = mac_progress() ? 100 : 0;
 	int idle_ms = 0;
 	for (;;) {
 		int timeout = catalog_delay ? catalog_delay : network.fd >= 0 ? 100 : 1500;
-		if ((job.fd >= 0 || search_fd >= 0) && timeout > 100) timeout = 100;
+		if (job.fd >= 0 && timeout > 100) timeout = 100;
+		timeout = search_timeout(timeout);
 		int rc = desk_next_event(&conn, &e, timeout);
 		if (network.fd >= 0) network_poll();
 		if (job.fd >= 0) {
@@ -3183,9 +3217,11 @@ int desk_finder_main(void)
 			clock_gettime(CLOCK_MONOTONIC, &ts);
 			job_poll(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 		}
-		search_poll();
+		search_work();
 		if (rc < 0)
 			break;
+		if (rc == 2 || (!rc && timeout < 100 && !catalog_delay && network.fd < 0 && job.fd < 0))
+			continue;	/* search work only */
 		if (!rc) {
 			catalog_delay = catalog_idle();
 			/* Short icon timers must not starve or accelerate the usual
@@ -3240,6 +3276,7 @@ int desk_finder_main(void)
 			if (pattern == PATTERNS_CHANGED) draw(views);
 			continue;
 		}
+		if (search_event(e)) continue;
 		if (command.win && e.h.win == command.win->id) {
 			command_event(e);
 			continue;

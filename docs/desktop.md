@@ -831,7 +831,9 @@ S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
 ### Linux Finder
 
 The desktop session starts `deskfinder` under the login account. It owns
-the background, desktop icons and folder windows. The desktop server
+the background, desktop icons and folder windows. The session also starts
+`deskindex`, which keeps the file index behind Finder search at idle
+priority ([search](search.md)). The desktop server
 still draws the frames and menu bar. Click the background or a folder to
 bring back Finder's File, Edit, View, Label, Go and Special menus. Read Me is
 available from the top-left menu. With `desktop macbox`, the original System 7
@@ -870,7 +872,7 @@ on a one-bit display.
 | Everything, Applications, Home | Command-Shift-C, A or H |
 | Desktop, Documents, Downloads | Command-Shift-D, Command-Shift-O, Command-Option-L |
 | Go to Folder | Command-Shift-G accepts `/`, absolute paths, `~`, `~/Pictures` and relative paths. Paste with Command-V. |
-| Quick Search | Command-Space across the desktop. Type part of a destination or application name, choose with Up or Down and press Return. |
+| Quick Search | Command-Space across the desktop. Type part of a destination, application or file name, choose with Up or Down and press Return. After the destinations and Applications it lists the file index's top hits, applications first ([search](search.md)). |
 | Copy Pathname | Command-Option-C copies the selected item or current folder to the MacRoman text clipboard. |
 | Open in Terminal | Command-Shift-T starts a shell in the selected directory or the current folder. |
 | Icons or list | Command-1 or Command-2 |
@@ -916,7 +918,7 @@ Keyboard Shortcuts) lists them in a window.
 | New window, new folder | Command-N opens a Finder window. Command-Shift-N makes a folder and renames it. Command-Option-N makes a folder and moves the selection into it. |
 | Rename, close | Return renames. Command-W closes. Command-Option-W closes every Finder window. |
 | Quick Look | Space or Command-Y previews the selection: text, PPM/PGM and GIF pictures, and otherwise a large icon with the item's details. Arrow keys step through the folder; Space or Escape closes the preview. |
-| Inspect or find | Command-I with no selection inspects the folder. For files, Command-I shows size, modified time, Unix mode and owner. Command-F searches this folder and the folders inside it, or Home from the desktop, and lists matches as aliases in a Search window whose Where column names each enclosing folder. |
+| Inspect or find | Command-I with no selection inspects the folder. For files, Command-I shows size, modified time, Unix mode and owner. Command-F opens the Search window: results update as you type, from the index `deskindex` keeps of Home, the applications and local volumes. Choose This Mac, Home or the current folder, and filter by kind and date. Return opens a result, Command-R shows it in its folder, Space previews it. See [Finder search](search.md). |
 | Recents | Go > Recents (Command-Shift-F) lists the last 30 documents opened from Finder, newest first. |
 | Select items | Type the start of a name. Tab and Shift-Tab step alphabetically. Arrow keys move. Shift-click extends a range in list view, Command-click toggles, Command-A selects all, Escape clears. Drag across empty space for a selection rectangle. |
 | List view | Command-2. Click a column title to sort by it and click again to reverse. Click a folder's triangle, or press Right and Left (Command-Right, Command-Left), to show and hide what it contains. |
