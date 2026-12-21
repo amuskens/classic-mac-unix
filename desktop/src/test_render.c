@@ -1483,6 +1483,28 @@ static void test_dock_slide(uint8_t *guest, uint32_t *clock)
 	wm_effects = effects;
 	*clock = t;
 }
+/* Finder menu commands past the labels (New Finder Window, Back, Quick
+ * Look, ...) reach the Finder like the older ones. */
+static void test_finder_menu(uint8_t *guest, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int effects = wm_effects;
+	wm_effects = 0;
+	Win *w = wm_create(300, 200, 100, 100, "Home", DESK_WF_FINDER, guest, scr.w, NULL, WK_CLIENT);
+	for (int k = 0; k < 40; k++) wm_tick(t += 16);
+	int fx = 10 + 13 + 12 + 10;	/* the File title, after the Apple menu */
+	move_to(fx, 8, &t);
+	wm_button(0, 1, ++t);
+	move_to(fx + 20, 20 + 8, &t);	/* first item: New Finder Window */
+	nev = 0;
+	wm_button(0, 0, ++t);
+	for (int k = 0; k < 10; k++) wm_tick(t += 50);
+	CHECK(count_ev(w, DESK_EV_MENU, F_NEW_WINDOW, -1) == 1, "File > New Finder Window reaches the Finder (%d)",
+	      count_ev(w, DESK_EV_MENU, -1, -1));
+	wm_destroy(w);
+	wm_effects = effects;
+	*clock = t;
+}
 static void test_drag_image(const char *dir, uint8_t *guest, uint32_t *clock)
 {
 	uint32_t t = *clock;
@@ -2656,6 +2678,7 @@ int main(int argc, char **argv)
 	guest = malloc(W * H);
 	memset(guest, C_RED, W * H);
 	test_dock_modes(dir,guest,&t);
+	test_finder_menu(guest,&t);
 	test_drag_image(dir,guest,&t);
 	test_dock_slide(guest,&t);
 	/* The second Finder mouse-down creates the folder before mouse-up. */
