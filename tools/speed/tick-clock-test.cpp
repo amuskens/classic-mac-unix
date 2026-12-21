@@ -54,6 +54,28 @@ int main()
 	assert(!idle.ready(false, 5, idle.resumed+4));
 	assert(!idle.visits);
 
+	// A Finder-launched application pauses in the background unless it is
+	// told not to. A profile's Mac pauses only when its profile opted in.
+	assert(background_nap_wanted(false, true, nullptr));
+	assert(background_nap_wanted(false, true, "1"));
+	assert(!background_nap_wanted(false, true, "0"));
+	assert(!background_nap_wanted(true, false, nullptr));
+	assert(background_nap_wanted(true, false, "1"));
+	assert(!background_nap_wanted(true, false, "0"));
+	assert(!background_nap_wanted(false, false, "1"));
+	assert(background_nap_wanted(false, true, "")); // not a setting
+	assert(background_nap_wanted(false, true, "00"));
+	assert(!background_nap_wanted(true, false, "yes"));
+	// A pause ends before the next Time Manager deadline and leaves one
+	// period for a tick sleep that has already begun.
+	for (unsigned budget = 0; budget <= 9; ++budget) {
+		unsigned n = background_nap_periods(true, budget);
+		assert(n == (budget <= 2 ? 0 : budget >= 7 ? 6 : budget - 1));
+		assert(n < budget || !n);
+		// Without tick batching the pause is a flat 120 ms.
+		assert(background_nap_periods(false, budget) == (budget >= 7 ? 1 : 0));
+	}
+
 	for (bool elapsed : { true, false }) {
 		PendingTicks ticks;
 		ticks.elapsed = elapsed;

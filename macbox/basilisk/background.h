@@ -41,4 +41,28 @@ struct BackgroundIdle {
 		return quiet == 12;
 	}
 };
+
+// Which Macs pause in the background (docs/app-macs.md). MACBOX_APP_NAP=0
+// turns the pause off for any Mac. A Mac started from a profile needs
+// MACBOX_APP_NAP=1, which macbox-app sets for a profile that opted in. An
+// application launched from the Finder has no profile to opt in with and
+// an idle one still wakes 50 times a second, so it pauses unless told not to.
+static inline bool background_nap_wanted(bool profile_app, bool local_app, const char *setting)
+{
+	if (setting && setting[0] == '0' && !setting[1]) return false;
+	if (setting && setting[0] == '1' && !setting[1]) return profile_app || local_app;
+	return local_app;
+}
+
+// How many 60 Hz periods one background pause may cover, 0 for none on
+// this visit. `budget` counts the whole periods before the next Time
+// Manager deadline, seven at most. With tick batching a pause ends one
+// period early, for an ordinary tick sleep that may already have begun.
+// Without it a pause lasts up to 120 ms and needs all seven.
+static inline unsigned background_nap_periods(bool batching, unsigned budget)
+{
+	if (!batching) return budget >= 7;
+	if (budget <= 2) return 0;
+	return budget > 7 ? 6 : budget - 1;
+}
 #endif

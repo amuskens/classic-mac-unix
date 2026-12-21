@@ -611,7 +611,11 @@ bool MacboxForegroundWait(M68kRegisters *r)
 	return true;
 }
 
-// A bounded pause, only at task-level SynchIdleTime after an app restore.
+// A bounded pause, only at task-level SynchIdleTime of the application
+// this Mac was started for. Without it an idle background Mac returns
+// from Basilisk's fixed 10 ms sleep 50 times a second, and Linux cannot
+// hold a task that sleeps between timer ticks to its nice value
+// (docs/quadra-speed.md).
 // The trampoline has already masked virtual interrupts until we return.
 // Its epilogue delivers any pending VBL. Do not stop input, the watchdog,
 // the host clock or the control FIFO, and never park a busy Mac mid-task.
@@ -620,10 +624,12 @@ static void background_idle(M68kRegisters *r)
 	static BackgroundIdle idle = {};
 	uint32 gen = __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE);
 	bool eligible = DeskCanNap() && (uint32)r >= 2 && (uint32)r < RAMSize &&
-		!(ReadMacInt16((uint32)r - 2) & 0x0700) && appmac_in_front() &&
+		!(ReadMacInt16((uint32)r - 2) & 0x0700) && DeskDocumentTargetFront() &&
 		!SoundActive() && !OpenDocPending() && !(ReadMacInt8(0xbff) & 0x80);
 	if (!idle.ready(eligible, ReadMacInt32(0x14c), gen, tick_heartbeat) || RtbBusy()) return;
-	wait_for_input(gen, true, quiet_enabled ? 6 : 1);
+	// End before the next Time Manager deadline, as the foreground wait does.
+	unsigned periods = background_nap_periods(quiet_enabled, MacboxIdlePeriods(7, TICK_PERIOD_NS));
+	if (periods) wait_for_input(gen, true, periods);
 }
 
 static void *tick_func(void *arg)
@@ -1923,7 +1929,7 @@ int main(int argc, char **argv)
 		(!sa_name || !strcmp(sa_name, "none")) && (!sb_name || !strcmp(sb_name, "none"));
 	const char *quiet = getenv("MACBOX_QUIET_IDLE");
 	quiet_enabled = input_wait_enabled && pending_ticks.elapsed && (!quiet || strcmp(quiet, "0"));
-	nap_enabled = restored && input_wait_enabled && nap && !strcmp(nap, "1");
+	nap_enabled = input_wait_enabled && background_nap_wanted(restored, local_app, nap);
 	if (nap_enabled) printf("macbox: background idle suspension enabled (120 ms limit)\n");
 
 	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,
