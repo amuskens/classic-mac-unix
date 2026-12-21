@@ -1,0 +1,49 @@
+# Copyright and licences
+
+Copland OS is copyright © 2026 Anders Muskens, except for the parts by
+others listed below.
+
+Copland OS is free software. You can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the
+Free Software Foundation, either version 2 of the License or (at your
+option) any later version. The full text of version 2 is in
+[LICENSE](LICENSE).
+
+Copland OS is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
+Public License for more details.
+
+## Which licence covers what
+
+| part | licence | copyright |
+|---|---|---|
+| Everything not listed below | GPL version 2 or later (`GPL-2.0-or-later`) | Anders Muskens |
+| `patches/kernel/`, `tools/nubus-testcard/kernel/` (Linux kernel patches) | GPL version 2 only (`GPL-2.0-only`), as Linux | Anders Muskens |
+| `third_party/basilisk/` (Basilisk II) | GPL version 2 or later | Christian Bauer and the Basilisk II authors |
+| `macbox/macbox.c`, `macbox/basilisk/` | GPL version 2 or later | Anders Muskens; the parts ported from Basilisk II are by Christian Bauer and the Basilisk II authors, as each file says |
+| `macbox/basilisk/font8x16.h` (glyphs from Linux `lib/fonts/font_8x16.c`) | GPL version 2 only | the Linux kernel authors |
+| `desktop/src/finder_font_data.h` (derived from Liberation Sans) | SIL Open Font License 1.1 | see `rootfs/usr/share/licenses/finder-sans.txt` |
+| `docs/branding/` (the Copland OS name, emblem, wordmark and desktop pictures) | not under the GPL: see [TRADEMARKS.md](TRADEMARKS.md) | Anders Muskens |
+
+Because MacBox contains GPL version 2-only material, MacBox as built is
+distributed under GPL version 2. Do not add code under GPL version 3 only,
+or under any other licence that is incompatible with GPL version 2, to
+this repository.
+
+The build downloads Linux, BusyBox and other programs. They keep their
+own licences.
+
+## Contributions
+
+Contributions are accepted under the
+[Contributor Licence Agreement](CLA.md). Contributors keep the copyright
+in their work. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Apple software
+
+This repository contains no Apple ROMs or system software, and Copland
+OS is distributed without them. You install classic Mac OS from your own
+media. "Apple", "Macintosh", "Mac OS" and related names are trademarks of
+Apple Inc. Copland OS is an independent project, not affiliated with or
+endorsed by Apple.
