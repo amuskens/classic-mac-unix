@@ -72,14 +72,16 @@ COMPONENTS=minimal tools/appmacs/build753.sh "$D/clean.dsk" "$D/extras.dsk" out/
 
 The baseline set holds only files that run no code at startup. None has
 an INIT resource, so it asks for no System heap. The Finder loads
-Clipping Extension when it starts. The set takes about 0.5 MB of disk on
-a Finder disk and 26 KB on an application disk.
+Clipping Extension when it starts. The set adds about 0.4 MB of disk to
+a Finder disk and 26 KB to an application disk. Its files total 0.5 MB,
+but Monitors, Sound and Finder Help are already on a Finder disk and only
+move out of the disabled folders.
 An application Mac has no Finder to open a control panel, so it gets
 only the Chooser, which opens from the Apple menu of any application.
 
 The standard set loads at startup. QuickTime asks for 384 KB of System
 heap and AppleScript and Color Picker for 320 KB each (their `sysz`
-resources, an upper bound). It adds 1.5 MB of disk. Use it for a Finder
+resources, an upper bound). It adds about 1.8 MB of disk. Use it for a Finder
 disk that runs multimedia software, script applets or installers that
 need them. The application disks do not change.
 
@@ -123,7 +125,8 @@ place of `finder` for a disk that boots straight into one application.
 
 Two gaps remain in every set. No printer is chosen: ImageWriter on
 `printing.dsk` is only a driver file until someone selects it in the
-Chooser, and a clone forgets the choice when it ends. MacTCP on
+Chooser, and a clone forgets the choice when it ends. No other disk has
+a driver, so the Chooser there lists nothing. MacTCP on
 `network.dsk` and `finder.dsk` has Apple's factory settings unless the
 donor's copy was configured. See [Known issues](known-issues.md).
 

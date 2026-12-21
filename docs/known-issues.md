@@ -239,8 +239,10 @@ Open. Found by reading the built disks, not yet tried on a Mac.
   resource -8192 that names the current printer driver. Until someone
   picks a printer in the Chooser, an application that opens the Printing
   Manager gets an error. Survey application 084 (YOOZ) asked for exactly
-  this. `printing.dsk` holds the ImageWriter driver, and every guest disk
-  now has the Chooser, but an app Mac's clone discards the choice on exit.
+  this. Every guest disk now has the Chooser, but only `printing.dsk`
+  holds a driver (ImageWriter) for it to list. On the other disks the
+  Chooser shows nothing to choose, and an app Mac's clone discards a
+  choice made on `printing.dsk` on exit.
   A preset would have to be written into the base disk's System file
   before the first snapshot.
 - **MacTCP has factory settings.** `build753.sh` copies the control panel
@@ -256,9 +258,12 @@ Open. Found by reading the built disks, not yet tried on a Mac.
   control panel is now on the Finder disks, but the setting lives in
   parameter RAM, which a private Mac does not keep between launches.
 - **Minimal System file.** Compared with Easy Install, the Minimal System
-  file lacks the colour versions of the standard icons, six alert sounds
-  and the Ethernet card resources (`enet`, `ecfg`). Nothing else differs
-  by resource type. No application failure has been traced to this.
+  file lacks the colour versions of the standard icons (`cicn`, `icl4`,
+  `icl8`, `ics4`, `ics8`), six alert sounds and the Ethernet card
+  resources (`enet`, `ecfg`, `ecf2`). It also lacks a few resources in
+  types both files have: `ADBS` 7 and 1794, `KCAP` 14, 16 and 17, `card`
+  -4077, `vm  ` 42 and `STR#` -16512. No other resource is missing. No
+  application failure has been traced to this.
 
 ## Accounts (docs/accounts.md)
 
