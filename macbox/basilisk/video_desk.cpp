@@ -92,13 +92,19 @@ static int desk_input_held;
 bool DeskIdleWait(uint32 head, M68kRegisters *r)
 {
 	extern bool MacboxForegroundWait(M68kRegisters *);
+	extern bool MacboxSoundWait(M68kRegisters *);
+	extern bool SoundActive(void);
 	static uint32 last_head;
 	static unsigned repeats;
 	const bool background = __atomic_load_n(&desk_background, __ATOMIC_RELAXED);
 	if (!head || !background || head != last_head) {
 		last_head = head;
 		repeats = 0;
-		return !head && (background || !MacboxForegroundWait(r));
+		if (head) return false;
+		// A playing sound needs every 60 Hz interrupt, in front or behind:
+		// wait for the next tick instead of Basilisk's fixed 10 ms sleep.
+		if (SoundActive() && MacboxSoundWait(r)) return false;
+		return background || !MacboxForegroundWait(r);
 	}
 	if (++repeats < 4) return false;
 	repeats = 0;

@@ -9,7 +9,9 @@
 #include "prefs.h"
 #include "snapshot.h"
 #include "../../desktop/src/deskproto.h"
+#include "audio_pace.h"
 #include <time.h>
+#include <unistd.h>
 
 extern bool DeskPlayback(const desk_pcm &);
 extern int InstallSoundDriver(uint32 *);
@@ -40,7 +42,7 @@ static uint64 audio_ns()
 	return (uint64)t.tv_sec * 1000000000u + t.tv_nsec;
 }
 
-static void count_pull()
+static uint64 count_pull()
 {
 	const uint64 period = 1000000000u / 60;
 	uint64 now = audio_ns();
@@ -55,15 +57,31 @@ static void count_pull()
 		}
 	}
 	play.last_ns = now;
+	return now;
 }
 
+// Sound by the sample clock (audio_pace.h): at most PACE_MAX blocks per
+// interrupt. pace_enabled is read once in AudioInit.
+static const unsigned PACE_MAX = 3;
+static bool pace_enabled;
+static AudioPace pace;
+// main_macbox.cpp: waiting for the next tick while sound plays
+extern bool sound_wait_enabled;
+extern uint32 sound_wait_count, sound_wait_timeouts, sound_wait_ready;
+
 // Called from the SIGUSR2 sampler on the Mac thread: no locks needed.
+// "missed blocks" counts interrupts that came late; with pacing on, the
+// blocks are still produced afterwards ("paced extra") unless a stall
+// passed 50 ms ("debt dropped", in frames).
 int SoundReport(char *buf, int size)
 {
 	return snprintf(buf, size, "  sound: %s pulls %u late %u missed blocks %u (max gap %u us, last %u us)"
-		" empty %u partial %u sent %u refused %u\n",
+		" empty %u partial %u sent %u refused %u; pace %s extra %u skipped %u debt dropped %u;"
+		" sound wait %s waits %u timeouts %u ready %u\n",
 		AudioStatus.num_sources > 0 ? "playing" : "idle", play.pulls, play.late, play.missed,
-		play.max_gap_us, play.last_gap_us, play.empty, play.partial, play.sent, play.refused);
+		play.max_gap_us, play.last_gap_us, play.empty, play.partial, play.sent, play.refused,
+		pace_enabled ? "on" : "off", pace.extra, pace.skipped, pace.dropped,
+		sound_wait_enabled ? "on" : "off", sound_wait_count, sound_wait_timeouts, sound_wait_ready);
 }
 
 static bool in_ram(uint32 p, uint32 n)
@@ -80,6 +98,8 @@ void AudioInit()
 	audio_channel_counts.push_back(1);
 	audio_frames_per_block = DESK_FRAMES;
 	audio_open = getenv("MACBOX_DESKTOP") && !PrefsFindBool("nosound");
+	const char *p = getenv("MACBOX_AUDIO_PACE");
+	pace_enabled = (!p || strcmp(p, "0")) && access("/etc/macbox/no-audio-pace", F_OK) != 0;
 }
 void AudioExit() { audio_open = false; }
 void audio_enter_stream() {}
@@ -211,6 +231,43 @@ static void record_tick()
 	}
 }
 
+// One pull of the guest Sound Manager mixer into block. False when the
+// mixer is gone (the stream stopped during an earlier pull).
+static bool pull_block(desk_pcm &block)
+{
+	if (AudioStatus.num_sources <= 0 || !AudioStatus.mixer || !in_ram(audio_data, SIZEOF_adat))
+		return false;
+	M68kRegisters r = {};
+	r.a[0] = audio_data + adatStreamInfo;
+	r.a[1] = AudioStatus.mixer;
+	Execute68k(audio_data + adatGetSourceData, &r);
+	uint32 info = ReadMacInt32(audio_data + adatStreamInfo);
+	if (in_ram(info, scd_buffer + 4) && !muted && !speaker_muted) {
+		uint32 n = ReadMacInt32(info + scd_sampleCount), p = ReadMacInt32(info + scd_buffer);
+		if (n > DESK_FRAMES) n = DESK_FRAMES;
+		if (!n) play.empty++;
+		else if (n < DESK_FRAMES) play.partial++;
+		if (n && in_ram(p, n)) {
+			block.frames = n;
+			Mac2Host_memcpy(block.samples, p, n);
+			unsigned v = volume & 0xffff, s = speaker & 0xffff;
+			if (v > 256) v = 256;
+			if (s > 256) s = 256;
+			for (unsigned i = 0; i < n; i++)
+				block.samples[i] = 128 + ((int(block.samples[i]) - 128) * int(v*s) >> 16);
+		}
+	}
+	return true;
+}
+
+static void send_block(desk_pcm &block)
+{
+	if (!block.frames && !block.capture) return;
+	block.h = {DESK_PCM, sizeof block, 0};
+	if (DeskPlayback(block)) play.sent += block.frames != 0;
+	else play.refused += block.frames != 0;
+}
+
 void AudioInterrupt()
 {
 	if (!audio_open) return;
@@ -219,35 +276,23 @@ void AudioInterrupt()
 		record_tick();
 		block.capture = read_pb != 0;
 	}
-	if (AudioStatus.num_sources <= 0) play.last_ns = 0;
-	if (AudioStatus.num_sources > 0 && AudioStatus.mixer && in_ram(audio_data, SIZEOF_adat)) {
-		count_pull();
-		M68kRegisters r = {};
-		r.a[0] = audio_data + adatStreamInfo;
-		r.a[1] = AudioStatus.mixer;
-		Execute68k(audio_data + adatGetSourceData, &r);
-		uint32 info = ReadMacInt32(audio_data + adatStreamInfo);
-		if (in_ram(info, scd_buffer + 4) && !muted && !speaker_muted) {
-			uint32 n = ReadMacInt32(info + scd_sampleCount), p = ReadMacInt32(info + scd_buffer);
-			if (n > DESK_FRAMES) n = DESK_FRAMES;
-			if (!n) play.empty++;
-			else if (n < DESK_FRAMES) play.partial++;
-			if (n && in_ram(p, n)) {
-				block.frames = n;
-				Mac2Host_memcpy(block.samples, p, n);
-				unsigned v = volume & 0xffff, s = speaker & 0xffff;
-				if (v > 256) v = 256;
-				if (s > 256) s = 256;
-				for (unsigned i = 0; i < n; i++)
-					block.samples[i] = 128 + ((int(block.samples[i]) - 128) * int(v*s) >> 16);
-			}
-		}
+	bool playing = AudioStatus.num_sources > 0 && AudioStatus.mixer && in_ram(audio_data, SIZEOF_adat);
+	if (!playing) {
+		play.last_ns = 0;
+		pace.stop();
+		send_block(block);
+		return;
 	}
-	if (block.frames || block.capture) {
-		block.h = {DESK_PCM, sizeof block, 0};
-		if (DeskPlayback(block)) play.sent += block.frames != 0;
-		else play.refused += block.frames != 0;
+	uint64 now = count_pull();
+	// By the sample clock: the blocks owed since the last interrupt, at
+	// most PACE_MAX (50 ms). Off (MACBOX_AUDIO_PACE=0): one per interrupt.
+	unsigned blocks = pace_enabled ? pace.step(now, 22050, DESK_FRAMES, PACE_MAX) : 1;
+	for (unsigned i = 0; i < blocks; i++) {
+		if (i) block = desk_pcm();
+		if (!pull_block(block)) break;
+		send_block(block);
 	}
+	if (!blocks) send_block(block);	// a capture request still goes out
 }
 
 int16 SoundInOpen(uint32, uint32) { return audio_open ? noErr : -23; }

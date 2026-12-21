@@ -1,5 +1,6 @@
-# Host tests for the idle-wait, background-pause and Wi-Fi poll rules
-# (macbox/basilisk/tick_clock.h, background.h, macbox/bluescsi_poll.h).
+# Host tests for the idle-wait, background-pause, sound pacing and Wi-Fi
+# poll rules (macbox/basilisk/tick_clock.h, background.h, audio_pace.h,
+# macbox/bluescsi_poll.h).
 # make -C tools/speed test
 OBJ ?= ../../out/host-speed-tests
 
@@ -8,5 +9,7 @@ test:
 	@mkdir -p $(OBJ)
 	$(CXX) -std=c++11 -O2 -Wall tick-clock-test.cpp -o $(OBJ)/tick-clock-test
 	$(CC) -O2 -Wall wifi-poll-test.c -o $(OBJ)/wifi-poll-test
+	$(CXX) -std=c++11 -O2 -Wall audio-pace-test.cpp -o $(OBJ)/audio-pace-test
 	$(OBJ)/tick-clock-test
+	$(OBJ)/audio-pace-test
 	$(OBJ)/wifi-poll-test
