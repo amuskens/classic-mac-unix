@@ -239,13 +239,14 @@ static bool check_status(const char *path, bool want_nnp, char *why, size_t whyl
 // The user's saved XPRAM, keeping what InitAll() derived from the prefs
 // (boot drive, screen mode)
 bool snapshot_restoring(void);	// snapshot_macbox.cpp
+bool snapshot_restoring_in_place(void);
 
 static void load_user_xpram(void)
 {
 	// A clone (macbox --restore) keeps the snapshot's XPRAM, saved next to
 	// its delta (DELTA.xpram, docs/snapshots.md): the user's own file
 	// would overwrite it and every clone would share it.
-	if (snapshot_restoring()) {
+	if (snapshot_restoring() && !snapshot_restoring_in_place()) {
 		printf("macbox: XPRAM from the snapshot (kept in its clone's .xpram file)\n");
 		return;
 	}
@@ -265,6 +266,12 @@ static void load_user_xpram(void)
 	// itself is unchanged until the copy below, so it does not read
 	// xpram_name while it changes.
 	xpram_name = path;
+	// In place: the installation's own Mac resumes. The snapshot's XPRAM
+	// (read from this file when it was taken) stays; later changes go here.
+	if (snapshot_restoring_in_place()) {
+		printf("macbox: XPRAM from the snapshot, kept in %s\n", path.c_str());
+		return;
+	}
 	if (n == XPRAM_SIZE && saved[0x0c] == 0x4e && saved[0x0d] == 0x75 &&
 	    saved[0x0e] == 0x4d && saved[0x0f] == 0x63) {
 		memcpy(saved + 0x56, XPRAM + 0x56, 4);	// screen mode (VideoInit)
