@@ -24,7 +24,7 @@ page tables outside the window and a CPUSHL after every table write.
  - PTESTR on a TT hit sets MMUSR T; the physical address field is not
    to be trusted.  virt_to_phys_slow(), virt_to_phys_040() and the
    signal frame push now return logical = physical for a T hit.  This
-   is also what the MacBox window (0095) needs.
+   is also what the MacBox window (0102) needs.
  - Kernel NULL pointer accesses read RAM instead of faulting while the
    window is on; the boot line says so.
  - Never on 68020/030, 68060, other machines or several RAM chunks

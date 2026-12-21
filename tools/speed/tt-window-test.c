@@ -1,5 +1,5 @@
 /*
- * Function test of the MacBox TT window (patch 0095, /dev/macbox-tt) on a
+ * Function test of the MacBox TT window (patch 0102, /dev/macbox-tt) on a
  * kernel booted with macbox_tt=16M@BASE.  Root.  QEMU q800 implements the
  * 68040 TT registers, so the logic can be checked there; it has no ATC,
  * so nothing here is a timing.  Checks:

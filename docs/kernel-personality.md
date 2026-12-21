@@ -228,7 +228,7 @@ form and treats the 68040 PFLUSH/PTEST as no-ops; any other privileged
 instruction goes to the Mac's privilege-violation vector (the kernel's
 `si_code` is checked before the F-line test).
 
-**Precise pushes (`M68K_MACOS_F_KFLUSH`, 0x40, patch 0093, 68040 only).**
+**Precise pushes (`M68K_MACOS_F_KFLUSH`, 0x40, patch 0100, 68040 only).**
 `CPUSHA BC` writes back the whole data cache and empties both 4 KB caches.
 With `F_KFLUSH` (which needs `F_CACHE` and `F_EMULOP`, and is refused with
 `EINVAL` on anything but a 68040) the assembly fast path handles two more

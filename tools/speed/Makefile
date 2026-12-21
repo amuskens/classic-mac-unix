@@ -1,7 +1,7 @@
 # Host tests for the idle-wait, background-pause, sound pacing and Wi-Fi
 # poll rules (macbox/basilisk/tick_clock.h, background.h, audio_pace.h,
 # macbox/bluescsi_poll.h), speedprobe's ATC layout (macbox/speedprobe_atc.h)
-# and the range logic of the kernel's Mac cache push (patches/kernel/0093,
+# and the range logic of the kernel's Mac cache push (patches/kernel/0100,
 # kflush-test.c).
 # make -C tools/speed test
 OBJ ?= ../../out/host-speed-tests

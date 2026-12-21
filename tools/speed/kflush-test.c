@@ -1,6 +1,6 @@
 /*
  * Host test for the range logic of macos_flush_user_040()
- * (patches/kernel/0093-m68k-macos-precise-cache-flush.patch,
+ * (patches/kernel/0100-m68k-macos-precise-cache-flush.patch,
  * arch/m68k/kernel/sys_m68k.c): which lines or pages a Mac BlockMove
  * flush or a line/page CINV/CPUSH pushes under M68K_MACOS_F_KFLUSH.
  *

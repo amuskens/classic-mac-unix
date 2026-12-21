@@ -31,11 +31,11 @@ way.
 
 | # | Change | Where | Default | Off / on |
 |---|---|---|---|---|
-| 1 | ATC flush counters | patch 0091, `/proc/m68k_atc` | on (counting only) | none |
-| 2 | Flush small ATC ranges page by page | patch 0092 | on, 32 pages | `m68k_tlb_pages=0` |
-| 3 | BlockMove flush and line/page CINV/CPUSH done in the trap | patch 0093, macbox | on | `MACBOX_KFLUSH=0` |
-| 4 | Supervisor TT over the kernel's RAM, write-through | patch 0094 | off | `m68k_ktt=wt` |
-| 5 | User TT window for one MacBox, and a 30 MB application Mac to use it | patch 0095, macbox, desk `box-resolve`, speedprobe `-T` | off | `macbox_tt=16M@16M` (test mode `,nopte`); `MACBOX_TT=0` |
+| 1 | ATC flush counters | patch 0098, `/proc/m68k_atc` | on (counting only) | none |
+| 2 | Flush small ATC ranges page by page | patch 0099 | on, 32 pages | `m68k_tlb_pages=0` |
+| 3 | BlockMove flush and line/page CINV/CPUSH done in the trap | patch 0100, macbox | on | `MACBOX_KFLUSH=0` |
+| 4 | Supervisor TT over the kernel's RAM, write-through | patch 0101 | off | `m68k_ktt=wt` |
+| 5 | User TT window for one MacBox, and a 30 MB application Mac to use it | patch 0102, macbox, desk `box-resolve`, speedprobe `-T` | off | `macbox_tt=16M@16M` (test mode `,nopte`); `MACBOX_TT=0` |
 
 The Kconfig options `M68K_MAC_040_KERNEL_TT` and `M68K_MACBOX_TT` are on in
 `config/kernel.fragment`; without their boot parameters they do nothing.
@@ -53,7 +53,7 @@ macbox prints `kernel personality on (... flags 7f ...)` when
 off (MACBOX_TT=0)`. With `,nopte` the kernel adds `test mode nopte` to its
 boot line and `nopte` to its `window ... for pid` line.
 
-### 1. ATC flush counters (0091)
+### 1. ATC flush counters (0098)
 
 `/proc/m68k_atc` has one `name value` line per counter: `switch_mm`
 (process switches), `flush_mm`, `range_full`, `range_paged` and
@@ -69,7 +69,7 @@ a kernel range too large to flush page by page counts once, as
 On QEMU, an idle 7.5.3 MacBox made about 75 kernel line pushes a second
 (`kflush_line`), which were BlockMove flushes and system calls before.
 
-### 2. Ranged ATC flush (0092)
+### 2. Ranged ATC flush (0099)
 
 `flush_tlb_range()` on the 040 flushes a range of up to `m68k_tlb_pages`
 pages (default 32) with one `pflush (An)` per page, DFC = user data.
@@ -77,7 +77,7 @@ pages (default 32) with one `pflush (An)` per page, DFC = user data.
 interrupts off, which also removes global entries. Larger ranges keep
 `pflushan`/`pflusha`. Process switches still flush everything.
 
-### 3. Kernel cache pushes (0093)
+### 3. Kernel cache pushes (0100)
 
 New personality flag `M68K_MACOS_F_KFLUSH` (0x40). It needs `F_CACHE` and
 `F_EMULOP` and a 68040; otherwise `PR_M68K_MACOS_ENABLE` fails with
@@ -91,7 +91,7 @@ pages `CPUSHP BC` each, otherwise `CPUSHA BC`. `PTESTR` finds each
 physical page, and pages that are not resident are skipped. Details are in
 [kernel-personality.md](kernel-personality.md) section 2.7.
 
-### 4. Kernel TT window (0094)
+### 4. Kernel TT window (0101)
 
 With `m68k_ktt=wt`, on a 68040 Mac with one RAM chunk at physical 0,
 `paging_init()` pushes the data cache and loads ITT0/DTT0 with a
@@ -117,7 +117,7 @@ logical = physical: `virt_to_phys_slow()` in `cache.c`, `virt_to_phys_040`
 in `sys_m68k.c`, and the signal frame push in `signal.c`. Before, they
 would have used the undefined physical address field.
 
-### 5. MacBox TT window (0095)
+### 5. MacBox TT window (0102)
 
 A TT maps logical = physical in 16 MB blocks. Mac RAM starts at virtual 0
 in a MacBox and physical 0 to 16 MB holds the kernel, so the window can
@@ -248,7 +248,7 @@ Read in the 6.18.68 tree with our patches applied:
   kernel sits at physical 0 to about 5 MB.
 - The 040 kernel maps all RAM with 4 KB global pages.
 - ITT1/DTT1 map NuBus `0xf8000000` to `0xffffffff` (supervisor,
-  uncached). ITT0/DTT0 are unused after `mmu_engage`; patch 0094 logs if
+  uncached). ITT0/DTT0 are unused after `mmu_engage`; patch 0101 logs if
   it finds them set.
 - TT register bits: enable 0x8000, any mode 0x4000, supervisor 0x2000,
   user 0; cache mode in bits 6:5 (00 write-through, 01 copyback); base in

@@ -27,7 +27,7 @@ A push never loses data, so a translation that changes under the push
 only wastes it.  tools/speed/kflush-test.c checks a copy of the range
 logic on the host.
 
-The ATC counters (0091) gain kflush_line, kflush_page, kflush_all
+The ATC counters (0098) gain kflush_line, kflush_page, kflush_all
 and kflush_skip.
 
 ---

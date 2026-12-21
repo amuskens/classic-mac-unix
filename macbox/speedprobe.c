@@ -516,7 +516,7 @@ static double atc_time(int op, char *base, const struct atc_layout *l, unsigned 
 	return r.best / ((double)rounds * n);
 }
 
-/* -T: map the whole MacBox TT window (patches/kernel/0095) at its base.
+/* -T: map the whole MacBox TT window (patches/kernel/0102) at its base.
  * Returns the base, or NULL. The mapping cannot be split: unmap all 16 MB. */
 #define TT_SIZE (16ul << 20)
 static char *tt_map(void)

@@ -9,7 +9,7 @@ and subtract.
 
 Each full flush costs the next 64 + 64 accesses to new pages a table
 walk.  The counts show whether the ranged flush and the kernel cache
-push (0092, 0093) can matter during a benchmark, next to the Mac
+push (0099, 0100) can matter during a benchmark, next to the Mac
 personality's trap counters.
 
 Built only with CONFIG_M68040; on other CPUs the macros are empty.
@@ -47,7 +47,7 @@ index 0000000..c41da40
 +	u32 kernel_full;	/* flush_tlb_kernel_range done as pflusha */
 +	u32 kernel_paged;	/* flush_tlb_kernel_range page by page */
 +	u32 kernel_pages;	/* pages flushed one by one by those */
-+	u32 kflush_line;	/* Mac personality cache pushes (patch 0093): */
++	u32 kflush_line;	/* Mac personality cache pushes (patch 0100): */
 +	u32 kflush_page;	/*   line by line, page by page, */
 +	u32 kflush_all;		/*   or the whole cache */
 +	u32 kflush_skip;	/*   pages not resident, skipped */

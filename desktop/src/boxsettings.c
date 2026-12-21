@@ -227,7 +227,7 @@ static Options resolve(Options o, Options defaults, int base, int floor, Partiti
 		o.depth = defaults.depth ? defaults.depth : current_depth();
 	return o;
 }
-/* The MacBox TT window (patch 0095, docs/quadra-mmu.md): when the kernel
+/* The MacBox TT window (patch 0102, docs/quadra-mmu.md): when the kernel
  * reserved one at boot and no Mac holds it, the RAM size in MB that fills
  * it, else 0. Mac RAM starts at 0 and the window is logical = physical
  * at base..base+16 MB, so only a Mac larger than base reaches it; at

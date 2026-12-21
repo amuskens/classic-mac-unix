@@ -66,7 +66,7 @@ struct m68k_macos_vcpu {
 #define M68K_MACOS_F_CACHE	0x8
 #define M68K_MACOS_F_FASTASM	0x10	/* patches/kernel/0070 */
 #define M68K_MACOS_F_EMULOP	0x20	/* patches/kernel/0071 */
-#define M68K_MACOS_F_KFLUSH	0x40	/* patches/kernel/0093 */
+#define M68K_MACOS_F_KFLUSH	0x40	/* patches/kernel/0100 */
 
 #define SR_S	0x2000
 #define SR_IPL	0x0700
@@ -625,7 +625,7 @@ static void bench(const char *label, long n, unsigned long fast)
 	}
 }
 
-/* /proc/m68k_atc (patches/kernel/0091): one counter, or -1 */
+/* /proc/m68k_atc (patches/kernel/0098): one counter, or -1 */
 static long atc_counter(const char *name)
 {
 	FILE *f = fopen("/proc/m68k_atc", "r");
@@ -655,7 +655,7 @@ static int cpu_is_040(void)
 }
 
 /*
- * M68K_MACOS_F_KFLUSH (patch 0093): flag checks, BlockMove's $7130 and
+ * M68K_MACOS_F_KFLUSH (patch 0100): flag checks, BlockMove's $7130 and
  * line/page CINV/CPUSH pushed in the kernel, and a code-coherence loop
  * (patch code, push it with $7130, run it).  The coherence loop only
  * proves something on a real 68040; QEMU has no caches.
@@ -680,7 +680,7 @@ static void kflush_tests(struct m68k_macos_vcpu *v)
 		else if (!is040)
 			check(errno == EINVAL, "F_KFLUSH refused on a CPU other than the 68040");
 		else
-			printf("  (F_KFLUSH refused: %s; kernel without 0093, skipped)\n", strerror(errno));
+			printf("  (F_KFLUSH refused: %s; kernel without 0100, skipped)\n", strerror(errno));
 		return;
 	}
 	check(is040, "F_KFLUSH accepted only on a 68040");
@@ -1329,7 +1329,7 @@ static void tests(void)
 		      "frame format $0, vector offset $80, PC = next instruction");
 		check(getpid() == pid, "system calls from host code still work");
 		do_trap5();
-		check(trap_count == 2 && last_fv == 0x0094, "TRAP #5 -> vbr[37]");
+		check(trap_count == 2 && last_fv == 0x0101, "TRAP #5 -> vbr[37]");
 		check(v->n_trap >= 2, "kernel counter n_trap");
 		vectors[32] = 0;
 		expect_trap_sigill = 1;

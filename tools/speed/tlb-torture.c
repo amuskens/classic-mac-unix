@@ -1,5 +1,5 @@
 /*
- * ATC flush torture for patch 0092 (68040 ranged TLB flush): every change
+ * ATC flush torture for patch 0099 (68040 ranged TLB flush): every change
  * to a mapping must be seen at once, whether the kernel flushed one page
  * or the whole ATC.  Loops for N seconds (default 10) over:
  *  - mprotect(PROT_NONE) on 1..40 pages of a touched region: every page

@@ -73,7 +73,7 @@ uint8 *ROMBaseHost;
 uint32 ROMSize;
 uint8 *ScratchMem;
 
-// MacBox TT window (patches/kernel/0095, docs/quadra-mmu.md): on a 68040
+// MacBox TT window (patches/kernel/0102, docs/quadra-mmu.md): on a 68040
 // kernel booted with macbox_tt=16M@BASE, the top of Mac RAM, the ROM and
 // the PVSR trampolines live in a 16 MB block that the CPU maps with a
 // transparent translation register while this process runs: no ATC
@@ -124,7 +124,7 @@ uint32 InterruptFlags = 0;
 #define M68K_MACOS_F_CACHE		0x8
 #define M68K_MACOS_F_FASTASM	0x10	// patches/kernel/0070
 #define M68K_MACOS_F_EMULOP		0x20	// patches/kernel/0071
-#define M68K_MACOS_F_KFLUSH		0x40	// patches/kernel/0093 (68040)
+#define M68K_MACOS_F_KFLUSH		0x40	// patches/kernel/0100 (68040)
 static int personality_flags;		// 0: SIGILL path for everything
 static bool mac_traps_redirected = false;	// PR_M68K_MACOS_TRAPS is on (main thread)
 static int personality_flags_for_counters(void) { return personality_flags & M68K_MACOS_F_STATS; }
@@ -2008,7 +2008,7 @@ int main(int argc, char **argv)
 			// F_EMULOP (patches/kernel/0071, needs F_FASTASM): EMUL_OPs
 			// ($71xx) go straight to EmulOpEntry instead of a SIGILL.
 			// MACBOX_KEMULOP=0 keeps them on SIGILL.
-			// F_KFLUSH (patches/kernel/0093, 68040, needs F_EMULOP and
+			// F_KFLUSH (patches/kernel/0100, 68040, needs F_EMULOP and
 			// F_CACHE): BlockMove's flush and line/page CINV/CPUSH pushed
 			// in the trap, without a cacheflush() call. MACBOX_KFLUSH=0
 			// keeps the EmulOp and the system call.
@@ -2027,7 +2027,7 @@ int main(int argc, char **argv)
 			macbox_vcpu.emulop_entry = (uint32)EmulOpEntry;
 			int r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
 			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_KFLUSH)) {
-				fl &= ~M68K_MACOS_F_KFLUSH;	// kernel without 0093, or not a 68040
+				fl &= ~M68K_MACOS_F_KFLUSH;	// kernel without 0100, or not a 68040
 				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
 			}
 			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_EMULOP)) {

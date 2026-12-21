@@ -24,16 +24,16 @@ manual as "no"); `speedprobe -a` measures what a miss costs either way.
 | Case | Kernel command line | MacBox switch | What it turns on |
 |---|---|---|---|
 | base | `m68k_tlb_pages=0` | `MACBOX_KFLUSH=0` | nothing new (counters only) |
-| range | (no `m68k_tlb_pages`) | `MACBOX_KFLUSH=0` | 0092: small ATC ranges flushed page by page |
-| kflush | `m68k_tlb_pages=0` | `MACBOX_KFLUSH=1` (default) | 0093: BlockMove and line/page cache flushes in the trap |
-| ktt | `m68k_tlb_pages=0 m68k_ktt=wt` | `MACBOX_KFLUSH=0` | 0094: write-through supervisor TT over kernel RAM |
-| window | `m68k_tlb_pages=0 macbox_tt=16M@16M` | `MACBOX_KFLUSH=0`, `MACBOX_TT=1` against `MACBOX_TT=0` | 0095: user TT window over a 30 MB Mac's top 14 MB, ROM and PVSR |
-| all | `macbox_tt=16M@16M` | defaults | everything except `ktt` (0094 and 0095 both use ITT0/DTT0) |
+| range | (no `m68k_tlb_pages`) | `MACBOX_KFLUSH=0` | 0099: small ATC ranges flushed page by page |
+| kflush | `m68k_tlb_pages=0` | `MACBOX_KFLUSH=1` (default) | 0100: BlockMove and line/page cache flushes in the trap |
+| ktt | `m68k_tlb_pages=0 m68k_ktt=wt` | `MACBOX_KFLUSH=0` | 0101: write-through supervisor TT over kernel RAM |
+| window | `m68k_tlb_pages=0 macbox_tt=16M@16M` | `MACBOX_KFLUSH=0`, `MACBOX_TT=1` against `MACBOX_TT=0` | 0102: user TT window over a 30 MB Mac's top 14 MB, ROM and PVSR |
+| all | `macbox_tt=16M@16M` | defaults | everything except `ktt` (0101 and 0102 both use ITT0/DTT0) |
 | nopte | `macbox_tt=16M@16M,nopte` | defaults | proof that the TT is engaged; no timings |
 
 Kernel parameters go into Penguin's command line (`INSTALL.md` says
 how). When nobody can change Penguin's settings at the Mac, build one
-kernel per case with the parameters inside it instead: patch 0096 adds
+kernel per case with the parameters inside it instead: patch 0103 adds
 `CONFIG_BOOTPARAM_APPEND`, which appends `CONFIG_BOOTPARAM_STRING` to
 the line Penguin passes (the root device stays Penguin's) and logs
 `Built-in parameters appended: ...`. `tools/quadra-mmu-variants/CASE/fragment`
@@ -319,7 +319,7 @@ the measurement.
 ## 9. 68030 and the portable kernel
 
 Every patch must leave the 68030 machines (IIcx, SE/30, LC II) as they
-are. 0091 to 0093 and 0095 act only when `CPU_IS_040`; 0094 and 0095 are
+are. 0098 to 0100 and 0102 act only when `CPU_IS_040`; 0101 and 0102 are
 built only with `CONFIG_M68040` and do nothing without their parameter.
 Check that the portable profile builds
 (`BUILD_VOLUME=apple-linux-work-mmu scripts/build.sh`) and boots in QEMU
