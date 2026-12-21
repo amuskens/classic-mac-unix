@@ -61,6 +61,10 @@ typedef struct {
 	int count, capacity, mode, scroll, hidden, trash_index;
 	int dialog, replace, box_info, volume, bar, mounts_dirty, sidecars;
 	int new_mode, new_hidden, new_bar;
+	/* Ignore the icon positions an HFS volume's Finder stored. */
+	int free_layout, new_free_layout;
+	/* The widest Mac position here: narrower windows squeeze the layout. */
+	int spread, mac_layout;
 	char prompt[512], input[FIND_PATH];
 	int last, drag, x, y, hover, temporary, thumb;
 	unsigned when;
@@ -389,6 +393,80 @@ static void expand_rows(View *v)
 		free(tmp);
 	}
 }
+/* Show icons where the Mac Finder left them, unless View Options turn
+ * this off or the icon was moved here. The stored point is the top left
+ * of the 32-pixel icon in the window's contents; 0,0 means unplaced. */
+static int text_size;
+static int heading(View *v);
+static int scaled(int n);
+static int left(View *v);
+static int extra(void);
+static int mac_place(View *v, Item *i)
+{
+	int h, y;
+	if (v->free_layout || i->placed == text_size || i->st.st_dev != v->catalog_dev ||
+	    !mac_location(i->st.st_ino, &h, &y))
+		return 0;
+	if (h < 0) h = 0;
+	if (y < 0) y = 0;
+	if (h > 4000) h = 4000;
+	if (y > 4000) y = 4000;
+	/* The Mac grid is 64 by 52 pixels for Geneva 9 names; ours is 100
+	 * by 66. Spread the arrangement so that names keep clear. */
+	i->placed = text_size;
+	i->x = scaled(h * 3 / 2);
+	i->y = heading(v) + scaled(y * 5 / 4);
+	return 1;
+}
+static int icon_cell_h(void);
+static int icon_grow(int small);
+/* Put icons without a Mac position in the first free grid cells, as the
+ * Mac Finder does, so that they never cover placed ones. */
+static void mac_fill(View *v)
+{
+	int cw = scaled(96), ch = icon_cell_h(), pitch = scaled(100), rh = 66 + extra() + icon_grow(0);
+	int cols = (v->win->s.w - 16 - left(v)) / pitch;
+	if (cols * pitch <= v->spread) cols = v->spread / pitch + 1;
+	if (cols < 1) cols = 1;
+	int slot = 0;
+	for (int k = 0; k < v->count; k++) {
+		Item *i = v->items + k;
+		if (i->placed == text_size) continue;
+		for (;; slot++) {
+			Rect r = rect_make(slot % cols * pitch, heading(v) + slot / cols * rh, cw, ch);
+			int clear = 1;
+			for (int j = 0; j < v->count && clear; j++) {
+				Item *o = v->items + j;
+				if (o->placed == text_size && !rect_empty(rect_isect(r, rect_make(o->x, o->y, cw, ch))))
+					clear = 0;
+			}
+			if (clear) break;
+		}
+		i->placed = text_size;
+		i->x = slot % cols * pitch;
+		i->y = heading(v) + slot / cols * rh;
+		slot++;
+	}
+}
+/* The window width that shows every stored position of an HFS folder. */
+static int mac_width(const char *path)
+{
+	struct stat st;
+	if (strncmp(path, "/Volumes/", 9) || stat(path, &st) || !mac_volume(st.st_dev) || mac_pending(st.st_dev))
+		return 0;
+	DIR *d = opendir(path);
+	if (!d) return 0;
+	int far = -1, h, y;
+	struct dirent *e;
+	while ((e = readdir(d))) {
+		struct stat it;
+		if (*e->d_name == '.' || fstatat(dirfd(d), e->d_name, &it, AT_SYMLINK_NOFOLLOW) || it.st_dev != st.st_dev)
+			continue;
+		if (mac_location(it.st_ino, &h, &y) && h > far) far = h > 4000 ? 4000 : h;
+	}
+	closedir(d);
+	return far < 0 ? 0 : scaled(far * 3 / 2) + scaled(96) + 16 + 8;
+}
 /* Apply in-memory Finder flags before sorting, without reading resources.
  * Keep selection and placement attached to the original items. */
 static void catalog_info(View *v)
@@ -398,7 +476,7 @@ static void catalog_info(View *v)
 		v->catalog_dev = 0;
 		return;
 	}
-	int n = 0;
+	int n = 0, located = 0;
 	for (int k = 0; k < v->count; k++) {
 		Item *i = v->items + k;
 		if (i->st.st_dev == v->catalog_dev && S_ISREG(i->st.st_mode)) {
@@ -414,10 +492,18 @@ static void catalog_info(View *v)
 				i->app = application(i->name, &i->mac);
 			}
 		}
+		located |= mac_place(v, i);
 		if (n != k) v->items[n] = *i;
 		n++;
 	}
 	v->count = n;
+	/* Positions survive a rescan; so does the room they need. */
+	if (located) v->mac_layout = 1;
+	v->spread = 0;
+	if (!v->mac_layout || v->free_layout) return;
+	for (int k = 0; k < v->count; k++)
+		if (v->items[k].placed == text_size && v->items[k].x > v->spread) v->spread = v->items[k].x;
+	if (v->win) mac_fill(v);
 }
 
 static void scan(View *v)
@@ -441,7 +527,7 @@ static void scan(View *v)
 	v->last = v->drag = -1;
 	struct stat st;
 	if (!fstat(dirfd(d), &st)) {
-		if (!strncmp(v->path, "/Volumes/SCSI/", 14)) {
+		if (!strncmp(v->path, "/Volumes/SCSI/", 14) || !strcmp(v->path, MAC_VOLUME) || below(v->path, MAC_VOLUME)) {
 			v->waiting = mac_pending(st.st_dev);
 			if (v->waiting || mac_volume(st.st_dev)) v->catalog_dev = st.st_dev;
 		}
@@ -566,6 +652,12 @@ static void native_application(Surface *s, int x, int y, int small)
 	gfx_line(s, x+10*u, y+10*u, x+11*u, y+9*u, C_BLACK);
 }
 
+static int monochrome(const struct MacIcon *ic)
+{
+	for (int k = 0; k < 1024; k++)
+		if (ic->image[k] != 0 && ic->image[k] != 255) return 0;
+	return 1;
+}
 static void paint_icon(Surface *s, Item *i, int x, int y, int small)
 {
 	if (i->app) {
@@ -603,7 +695,7 @@ static void paint_icon(Surface *s, Item *i, int x, int y, int small)
 
 /* Native artwork never uses index 254. Preserve wallpaper in the
  * transparent area, including between parts of a device icon. */
-static void icon(Surface *s, Item *i, int x, int y, int small, int highlighted)
+static void icon_at(Surface *s, Item *i, int x, int y, int small, int highlighted)
 {
 	struct MacIcon *ic = stock_icon(i);
 	if (ic) {
@@ -641,6 +733,36 @@ static void icon(Surface *s, Item *i, int x, int y, int small, int highlighted)
 static int text_size = 2;
 static int scaled(int n) { return n * text_size / 2; }
 static int extra(void) { return scaled(14) - 14; }
+/* Icon views grow their icons with the Accessibility text size: 150%
+ * and 200% repeat source pixels, so the scaling costs no arithmetic
+ * beyond one division per row and column. */
+static int icon_px(int small) { return scaled(small ? 16 : 32); }
+static int icon_grow(int small) { return icon_px(small) - (small ? 16 : 32); }
+static void icon(Surface *s, Item *i, int x, int y, int small, int highlighted)
+{
+	int w = small ? 16 : 32, size = icon_px(small);
+	if (size == w) {
+		icon_at(s, i, x, y, small, highlighted);
+		return;
+	}
+	uint8_t pixels[32*32];
+	Surface tile;
+	memset(pixels, 254, w*w);
+	surface_init(&tile, pixels, w, w, w);
+	icon_at(&tile, i, 0, 0, small, highlighted);
+	Rect r = rect_isect(s->clip, rect_make(x, y, size, size));
+	for (int py = r.y0; py < r.y1; py++) {
+		const uint8_t *row = pixels + (py - y) * w / size * w;
+		uint8_t *out = s->pix + py * s->stride;
+		for (int px = r.x0; px < r.x1; px++) {
+			uint8_t c = row[(px - x) * w / size];
+			if (c != 254) out[px] = c;
+		}
+	}
+}
+/* Icon cells: the icon 3 pixels below the top, its name 2 below that. */
+static int icon_cell_h(void) { return 60 + extra() + icon_grow(0); }
+static int label_dy(int small) { return icon_px(small) + 2; }
 /* Window furniture, top to bottom: toolbar, System 7 information line,
  * list column titles, contents, path bar, status bar. The optional
  * sidebar sits left of everything below the toolbar. */
@@ -657,7 +779,11 @@ static int columns(View *v)
 	int n = (v->win->s.w - 16 - left(v)) / scaled(100);
 	return listing(v) || !n ? 1 : n;
 }
-static int rowheight(View *v) { return (v->mode == F_ICONS ? 66 : v->mode == F_SMALL ? 46 : 20) + extra(); }
+static int rowheight(View *v)
+{
+	if (v->mode == F_ICONS) return 66 + extra() + icon_grow(0);
+	return (v->mode == F_SMALL ? 46 + icon_grow(1) : 20) + extra();
+}
 static int bottom(View *v) { return v->win->s.h - status_h(v) - (v->bar ? 20 + extra() : 0); }
 static int page(View *v)
 {
@@ -667,15 +793,28 @@ static int page(View *v)
 static int limit(View *v)
 {
 	int c = columns(v), m = (v->count + c - 1) / c - page(v);
+	/* Placed icons can sit below the last grid row. */
+	if (v != views && v->mode == F_ICONS) {
+		int h = rowheight(v), end = 0;
+		for (int k = 0; k < v->count; k++)
+			if (v->items[k].placed == text_size && v->items[k].y + icon_cell_h() > end)
+				end = v->items[k].y + icon_cell_h();
+		int rows = (end - bottom(v) + h - 1) / h;
+		if (rows > m) m = rows;
+	}
 	return m > 0 ? m : 0;
 }
 static Rect cell(View *v, int n)
 {
 	Surface *s = &v->win->s;
 	Item *i = v->items + n;
-	int cw = scaled(96), ch = 60 + extra();
-	if (i->placed == text_size && v->mode == F_ICONS)
-		return rect_make(left(v) + i->x, i->y - (v == views ? 0 : v->scroll * rowheight(v)), cw, ch);
+	int cw = scaled(96), ch = icon_cell_h();
+	if (i->placed == text_size && v->mode == F_ICONS) {
+		int x = i->x, room = s->w - 16 - left(v) - cw;
+		/* A window narrower than the Mac's squeezes the arrangement. */
+		if (v != views && v->spread > room) x = room > 0 ? x * room / v->spread : 0;
+		return rect_make(left(v) + x, i->y - (v == views ? 0 : v->scroll * rowheight(v)), cw, ch);
+	}
 	if (v == views) {
 		if (v->items[n].shortcut == trash)
 			return rect_make(s->w - cw - 2, s->h - ch - 8, cw, ch);
@@ -688,6 +827,7 @@ static Rect cell(View *v, int n)
 	int c = columns(v), w = (s->w - 16 - left(v)) / c, h = rowheight(v);
 	return rect_make(left(v) + n % c * w, heading(v) + (n / c - v->scroll) * h, w, h);
 }
+static int item_parts(View *v, int n, Rect parts[2]);
 static int hit(View *v, int x, int y)
 {
 	if (v != views && (y < heading(v) || y >= bottom(v) || x < left(v)))
@@ -700,9 +840,14 @@ static int hit(View *v, int x, int y)
 		int n = (v->scroll + (y - heading(v)) / rowheight(v)) * c + x / width;
 		return n >= 0 && n < v->count ? n : -1;
 	}
-	for (int k = v->count - 1; k >= 0; k--)
-		if (rect_contains(cell(v, k), x, y))
-			return k;
+	/* Icons: only the picture and the name count, as in System 7. A
+	 * click elsewhere in the grid clears or starts a selection rectangle. */
+	for (int k = v->count - 1; k >= 0; k--) {
+		Rect parts[2];
+		int np = item_parts(v, k, parts);
+		for (int p = 0; p < np; p++)
+			if (rect_contains(parts[p], x, y)) return k;
+	}
 	return -1;
 }
 /* List columns: name, then size, kind and date as the width allows. */
@@ -731,6 +876,23 @@ static void fit(char *out, const char *name, int width)
 	}
 }
 #include "finder_font.h"
+/* What of item n can be clicked, selected by a rectangle or dragged: the
+ * icon and its name label in icon views, the whole row in a list. */
+static int item_parts(View *v, int n, Rect parts[2])
+{
+	Rect r = cell(v, n);
+	if (v != views && v->mode >= F_NAME) {
+		parts[0] = r;
+		return 1;
+	}
+	char label[256], name[256];
+	finder_fit(name, display_name(v->items + n, label), r.x1 - r.x0 - 9);
+	int len = finder_width(name);
+	int x = (r.x0 + r.x1) / 2, small = v != views && v->mode == F_SMALL, size = icon_px(small);
+	parts[0] = rect_make(x - size / 2, r.y0 + 3, size, size);
+	parts[1] = rect_make(x - len / 2 - 3, r.y0 + 3 + label_dy(small), len + 6, 16 + extra());
+	return 2;
+}
 static void field_text(Surface *s, int x, int y, int width, const char *value, int fg)
 {
 	char label[256];
@@ -1064,7 +1226,7 @@ static void draw_region(View *v, Rect dirty)
 			if (highlighted) gfx_fill(s, rect_make(r.x0, r.y0, 34 + indent, r.y1-r.y0), C_WHITE);
 			if (expandable(v, i))
 				triangle(s, r.x0 + 2 + indent, r.y0 + 6 + extra()/2, opened_index(v, row_rel(i)) >= 0, C_BLACK);
-			icon(s, i, r.x0 + 14 + indent, y - 1 + extra()/2, 1, highlighted);
+			icon_at(s, i, r.x0 + 14 + indent, y - 1 + extra()/2, 1, highlighted);
 			y += 11 + scaled(10) - 10;
 			int next = cols.size >= 0 ? cols.size : cols.kind >= 0 ? cols.kind : cols.date >= 0 ? cols.date : cols.end;
 			field_text(s, cols.name + indent, y, next - cols.name - indent - 8, shown, fg);
@@ -1085,10 +1247,10 @@ static void draw_region(View *v, Rect dirty)
 			}
 		} else {
 			int x = (r.x0 + r.x1) / 2, small = v != views && v->mode == F_SMALL;
-			icon(s, i, x - (small ? 8 : 16), y, small, highlighted);
+			icon(s, i, x - icon_px(small) / 2, y, small, highlighted);
 			finder_fit(name, shown, r.x1 - r.x0 - 9);
 			int len = finder_width(name);
-			y += small ? 18 : 34;
+			y += label_dy(small);
 			gfx_fill(s, rect_make(x - len / 2 - 3, y, len + 6, 16 + extra()), bg);
 			finder_label(s, x - len / 2, y + 12 + scaled(10) - 10, name, fg);
 		}
@@ -1119,7 +1281,10 @@ static void draw_region(View *v, Rect dirty)
 			gfx_text(s, x + 173, y + 74,
 				 v->new_hidden ? "[x] Show hidden files" : "[ ] Show hidden files", C_BLACK,
 				 0);
-			gfx_text(s, x + 15, y + 105, "This folder only", C_GRAY5, 0);
+			gfx_text(s, x + 220, y + 21, "This folder only", C_GRAY5, 0);
+			if (v->catalog_dev)
+				gfx_text(s, x + 15, y + 105,
+				         v->new_free_layout ? "[ ] Mac icon positions" : "[x] Mac icon positions", C_BLACK, 0);
 		}
 		snprintf(text, sizeof text, "%s", v->dialog == F_OPTIONS ? "" : v->prompt);
 		int yy = y + 23;
@@ -1288,6 +1453,9 @@ static int locate_view(const char *path, int background, int hd, View **result)
 		v->status = prefs.status;
 		v->sidebar = prefs.sidebar;
 		view_load(v);
+		/* Open wide enough for the icon positions a Mac Finder stored. */
+		int wide = v->free_layout ? 0 : mac_width(v->path);
+		if (wide > width) width = wide < conn.screen_w - 32 - 32 * (n - 1) ? wide : conn.screen_w - 32 - 32 * (n - 1);
 		if (v->sidebar && width + scaled(SIDEBAR_W) <= conn.screen_w - 32) width += scaled(SIDEBAR_W);
 	}
 	if (background)
@@ -1748,7 +1916,7 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 	for (int n = 0; n < views->count; n++) {
 		Item *i = views->items + n;
 		if (i->shortcut || strcmp(i->name, created)) continue;
-		int w = scaled(96), h = 60 + extra();
+		int w = scaled(96), h = icon_cell_h();
 		i->placed = text_size;
 		i->x = x - w/2;
 		i->y = y - 19;
@@ -1777,7 +1945,13 @@ static void confirm_dialog(View *v)
 			v->mode = v->new_mode;
 		v->hidden = v->new_hidden;
 		v->bar = v->new_bar;
+		if (v->free_layout != v->new_free_layout) {
+			v->free_layout = v->new_free_layout;
+			for (int k = 0; k < v->count; k++) v->items[k].placed = 0;
+			v->mac_layout = v->spread = 0;
+		}
 		v->scroll = 0;
+		view_save(v);
 		scan(v);
 		return;
 	}
@@ -2271,6 +2445,7 @@ static void action(View *v, int cmd)
 		v->new_mode = v->mode >= F_NAME ? F_NAME : v->mode;
 		v->new_hidden = v->hidden;
 		v->new_bar = v->bar;
+		v->new_free_layout = v->free_layout;
 		v->dialog = F_OPTIONS;
 		break;
 	case F_BAR:
@@ -2647,21 +2822,19 @@ static void drag_image(View *v, int pressed)
 		Item *i = v->items + k;
 		if (!i->selected) continue;
 		Rect r = cell(v, k), parts[2];
-		int np = 1;
 		if (v != views && r.y1 <= heading(v)) continue;
 		if (r.y0 >= v->win->s.h) continue;
-		char label[256], name[256];
-		finder_fit(name, display_name(i, label), r.x1 - r.x0 - 9);
-		int len = finder_width(name);
-		if (v != views && v->mode >= F_NAME) {
-			parts[0] = rect_make(5, r.y0 + 2 + extra()/2, 16, 16);
-			parts[1] = rect_make(24, r.y0, len + 6, r.y1 - r.y0);
-		} else {
-			int x = (r.x0 + r.x1) / 2, small = v != views && v->mode == F_SMALL, size = small ? 16 : 32;
-			parts[0] = rect_make(x - size / 2, r.y0 + 3, size, size);
-			parts[1] = rect_make(x - len / 2 - 3, r.y0 + 3 + (small ? 18 : 34), len + 6, 16 + extra());
+		int np = item_parts(v, k, parts);
+		if (np == 1) {
+			/* A list row drags as its icon and name. */
+			char label[256], name[256];
+			finder_fit(name, display_name(i, label), r.x1 - r.x0 - 9);
+			int indent = i->depth * 12;
+			parts[0] = rect_make(r.x0 + 14 + indent, r.y0 + 2 + extra()/2, 16, 16);
+			parts[1] = rect_make(r.x0 + 32 + indent, r.y0, finder_width(name) + 6, r.y1 - r.y0);
+			np = 2;
 		}
-		if (names) np = 2;
+		if (!names) np = 1;
 		for (int p = 0; p < np && m.count < DESK_DRAG_RECTS; p++) {
 			m.r[m.count][0] = parts[p].x0;
 			m.r[m.count][1] = parts[p].y0;
@@ -2723,10 +2896,12 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 					continue;
 				Rect r = rect_offset(cell(v, k), x - v->x, y - v->y);
 				if (r.x0 < 0 || r.y0 < (v == views ? 0 : heading(v)) ||
-				    r.x0 + scaled(96) > s->w - (v == views ? 0 : 16) || r.y0 + 60 + extra() > bottom(v))
+				    r.x0 + scaled(96) > s->w - (v == views ? 0 : 16) || r.y0 + icon_cell_h() > bottom(v))
 					continue;
 				item->placed = text_size;
-				item->x = r.x0;
+				item->x = r.x0 - left(v);
+				int room = s->w - 16 - left(v) - scaled(96);
+				if (v != views && v->spread > room && room > 0) item->x = item->x * v->spread / room;
 				item->y = r.y0 + (v == views ? 0 : v->scroll * rowheight(v));
 			}
 			v->last = -1;
@@ -2781,7 +2956,9 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 			}
 		}
 		if (y >= 90 && y < 112) {
-			if (v->dialog == F_INFO && v->box_info && x >= 15 && x < 129) {
+			if (v->dialog == F_OPTIONS && v->catalog_dev && x >= 15 && x < 160)
+				v->new_free_layout = !v->new_free_layout;
+			else if (v->dialog == F_INFO && v->box_info && x >= 15 && x < 129) {
 				v->dialog = 0;
 				action(v, F_MEMORY);
 			} else if (x >= 264 && x < 338)
@@ -2940,6 +3117,12 @@ int desk_finder_main(void)
 		return 1;
 	patterns_init(&conn, home);
 	mac_system_icons(stock_ids, stock, STOCK_COUNT);
+	/* System 7.5 keeps only black-and-white generic folders; on colour
+	 * screens draw our periwinkle System 7 folder instead. */
+	if (stock[FOLDER_ICON] && gfx_screen_bits > 1 && monochrome(stock[FOLDER_ICON])) {
+		free(stock[FOLDER_ICON]);
+		stock[FOLDER_ICON] = NULL;
+	}
 	if (!stock[APPLICATION_ICON])
 		stock[APPLICATION_ICON] = mac_stock_icon("/usr/share/desktop/application.rsrc",
 		                                         stock_ids[APPLICATION_ICON]);

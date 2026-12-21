@@ -5,14 +5,17 @@
 static void prefs_path(char *out) { find_join(out, home, ".finder-prefs"); }
 static void prefs_load(void)
 {
-	prefs.toolbar = conn.screen_w >= 600;
+	/* System 7 by default on 68k: no toolbar or sidebar, and each folder
+	 * opens in a window of its own. Preferences offer the modern style. */
 #ifdef __mc68000__
+	prefs.toolbar = 0;
 	prefs.sidebar = 0;
 #else
+	prefs.toolbar = conn.screen_w >= 600;
 	prefs.sidebar = conn.screen_w >= 800;
 #endif
 	prefs.status = 0;
-	prefs.spatial = 0;
+	prefs.spatial = 1;
 	prefs.folders_first = 0;
 	char path[FIND_PATH];
 	prefs_path(path);
@@ -56,6 +59,7 @@ static void view_load(View *v)
 		v->mode = view_mode(b[0]);
 		v->reverse = b[1] & 1;
 		v->bar = b[2] & 1;
+		v->free_layout = !!(b[2] & 2);
 		return;
 	}
 	char file[FIND_PATH], line[FIND_PATH + 32];
@@ -68,7 +72,8 @@ static void view_load(View *v)
 		if (sscanf(line, "%d %d %d %n", &mode, &rev, &bar, &at) == 3 && at && !strcmp(line + at, v->path)) {
 			v->mode = view_mode(mode);
 			v->reverse = !!rev;
-			v->bar = !!bar;
+			v->bar = bar & 1;
+			v->free_layout = !!(bar & 2);
 		}
 	}
 	fclose(f);
@@ -76,7 +81,7 @@ static void view_load(View *v)
 static void view_save(View *v)
 {
 	if (v == views || v->volume || !v->win) return;
-	unsigned char b[3] = {view_code(v->mode), v->reverse, v->bar};
+	unsigned char b[3] = {view_code(v->mode), v->reverse, v->bar | v->free_layout << 1};
 	if (!lsetxattr(v->path, "user.finder.view", b, sizeof b, 0)) return;
 	/* Rewrite the fallback list with this folder last, newest kept. */
 	char file[FIND_PATH], tmp[FIND_PATH + 8], line[FIND_PATH + 32];
@@ -110,10 +115,11 @@ static void view_save(View *v)
 	free(keep);
 }
 
-/* In a window with a toolbar, folders open in place (as in Mac OS X);
- * without one, each folder opens its own window (as in System 7).
- * Command-double-click always opens a new window. */
-static int browsing(View *v) { return v && v != views && v->toolbar && !prefs.spatial && !new_window; }
+/* Each folder opens its own window, as in System 7, unless Preferences
+ * choose "Open folders in the same window" (Mac OS X). Then Back and
+ * Forward work with or without a toolbar, and Command-double-click
+ * still opens a new window. */
+static int browsing(View *v) { return v && v != views && !prefs.spatial && !new_window; }
 
 static void clear_opened(View *v)
 {
@@ -154,6 +160,7 @@ static int navigate(View *v, const char *path, int hd, int record)
 	v->volume = hd;
 	v->mode = F_ICONS;
 	v->reverse = 0;
+	v->free_layout = v->mac_layout = v->spread = 0;
 	view_load(v);
 	v->scroll = 0;
 	v->hover = 0;

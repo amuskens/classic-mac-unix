@@ -59,18 +59,12 @@ static void toggle_row(View *v, int n, int all)
 
 /* The part of a cell that a rectangle must touch: icon and name in icon
  * views, the whole row in lists. */
+/* A selection rectangle takes an item when it touches its icon or name. */
 static Rect item_box(View *v, int n)
 {
-	Rect r = cell(v, n);
-	if (v != views && v->mode != F_ICONS) {
-		if (v->mode == F_SMALL) {
-			int x = (r.x0 + r.x1) / 2;
-			return rect_make(x - 30, r.y0 + 3, 60, 34 + extra());
-		}
-		return r;
-	}
-	int x = (r.x0 + r.x1) / 2;
-	return rect_make(x - 30, r.y0 + 3, 60, 50 + extra());
+	Rect parts[2];
+	int np = item_parts(v, n, parts);
+	return np == 2 ? rect_union(parts[0], parts[1]) : parts[0];
 }
 static Rect content_area(View *v)
 {
@@ -519,7 +513,7 @@ static void look_info(Surface *s, View *v, Item *i, Rect area)
 	Surface t;
 	memset(tile, C_WHITE, sizeof tile);
 	surface_init(&t, tile, 32, 32, 32);
-	icon(&t, i, 0, 0, 0, 0);
+	icon_at(&t, i, 0, 0, 0, 0);
 	int cx = (area.x0 + area.x1) / 2, top = area.y0 + 20;
 	for (int y = 0; y < 64; y++)
 		for (int x = 0; x < 64; x++) {
@@ -630,9 +624,9 @@ enum { P_TOOLBAR = 1, P_STATUS, P_SIDEBAR, P_SPATIAL, P_FOLDERS };
 static void prefs_controls(UiControl *c)
 {
 	static const char *labels[] = {"Show the toolbar in new windows", "Show the status bar in new windows",
-	                               "Show the sidebar in new windows", "Open each folder in a new window",
+	                               "Show the sidebar in new windows", "Open folders in the same window",
 	                               "Keep folders on top when sorting"};
-	int values[] = {prefs.toolbar, prefs.status, prefs.sidebar, prefs.spatial, prefs.folders_first};
+	int values[] = {prefs.toolbar, prefs.status, prefs.sidebar, !prefs.spatial, prefs.folders_first};
 	for (int k = 0; k < 5; k++)
 		c[k] = (UiControl){.id = k + 1, .kind = UI_CHECK, .r = rect_make(16, 34 + 24 * k, 300, 18),
 		                   .label = labels[k], .value = values[k]};
@@ -646,8 +640,8 @@ static void prefs_draw(void)
 	UiControl c[5];
 	prefs_controls(c);
 	ui_draw(s, &prefs_ui, c, 5);
-	gfx_text(s, 16, 168, "Without a toolbar, folders always open", C_GRAY5, 0);
-	gfx_text(s, 16, 184, "in new windows, as in System 7.", C_GRAY5, 0);
+	gfx_text(s, 16, 168, "Otherwise each folder opens a new", C_GRAY5, 0);
+	gfx_text(s, 16, 184, "window, as in System 7.", C_GRAY5, 0);
 	desk_damage(prefs_win.win, s->clip);
 }
 static void prefs_open(void)
@@ -668,7 +662,7 @@ static int prefs_event(struct desk_event e)
 		if (hit == P_TOOLBAR) prefs.toolbar = value;
 		else if (hit == P_STATUS) prefs.status = value;
 		else if (hit == P_SIDEBAR) prefs.sidebar = value;
-		else if (hit == P_SPATIAL) prefs.spatial = value;
+		else if (hit == P_SPATIAL) prefs.spatial = !value;
 		else if (hit == P_FOLDERS) {
 			prefs.folders_first = value;
 			for (View *v = views + 1; v < views + WINDOWS; v++)
