@@ -257,6 +257,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		SoundSignIn(r);
 	snapshot_emulop_depth--;
 	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0) {
+		appmac_idle();		// app Macs: the startup application is running
 		if (desk_color_pending && DeskStartColor(r)) return;
 		snapshot_emulop_done((uint16)opcode, r);
 		if (desk_window_mode) DeskIdlePoint(r);

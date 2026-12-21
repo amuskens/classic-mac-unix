@@ -1,0 +1,25 @@
+Move BlueSCSI's DaynaPORT (Wi-Fi) to polled I/O on NCR 5380 hosts.
+The IIcx and the PowerBook Duo reach it through mac_scsi, whose
+pseudo-DMA loses the tail of a short read (docs/duo-230.md, "BlueSCSI
+Wi-Fi"). The disk keeps pseudo-DMA. Same effect as
+scsi_mod.dev_flags=Dayna:SCSI/Link:0x4 without changing the shared
+kernel command line (docs/universal-image.md).
+
+--- a/drivers/scsi/scsi_devinfo.c
++++ b/drivers/scsi/scsi_devinfo.c
+@@ -150,6 +150,15 @@
+ 	{"COMPAQ", "MSA1000", NULL, BLIST_SPARSELUN | BLIST_NOSTARTONADD},
+ 	{"COMPAQ", "MSA1000 VOLUME", NULL, BLIST_SPARSELUN | BLIST_NOSTARTONADD},
+ 	{"COMPAQ", "HSV110", NULL, BLIST_REPORTLUN2 | BLIST_NOSTARTONADD},
++	/*
++	 * BlueSCSI's DaynaPORT emulation ends a read with the frames it has,
++	 * short of the requested length. mac_scsi's pseudo-DMA cannot count a
++	 * transfer that stops early and drops the tail, so receive fails on
++	 * NCR 5380 Macs (IIcx, Duo). "Borken" makes NCR5380 use polled I/O for
++	 * this device only; the disks on the same bus keep pseudo-DMA. Only
++	 * NCR5380.c reads the flag, so the Quadra's ESP is unaffected.
++	 */
++	{"Dayna", "SCSI/Link", NULL, BLIST_BORKEN},
+ 	{"DDN", "SAN DataDirector", "*", BLIST_SPARSELUN},
+ 	{"DEC", "HSG80", NULL, BLIST_REPORTLUN2 | BLIST_NOSTARTONADD},
+ 	{"DELL", "PV660F", NULL, BLIST_SPARSELUN},

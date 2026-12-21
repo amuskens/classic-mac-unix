@@ -6,6 +6,11 @@
 # frame parser with CAP_NET_RAW, a small broker with CAP_SETUID/CAP_SETGID.
 [ -x /usr/sbin/macpapd ] || exit 0
 grep -qw noappletalk /proc/cmdline && exit 0
+# Too little RAM for any Mac (S05machine, docs/universal-image.md)
+if grep -qx 'COPLAND_MAC_SERVICES=0' /run/copland/macbox.env 2>/dev/null; then
+    echo "  appletalk: not started: this Mac has too little RAM for a Mac"
+    exit 0
+fi
 # Interfaces made from now on (the taps) start with strict reverse-path
 # filtering. macbox also sets it on its own tap; this covers a tap made by
 # anything else.

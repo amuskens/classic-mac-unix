@@ -51,9 +51,20 @@ mkdir -p -m 0755 /run/desk/Network
         export DESK_HIDE_BOOT_MAC=1
     fi
     [ ! -e /etc/desk/low-overhead ] || export DESK_NO_EFFECTS=1
+    # Settings for this machine from S05machine (the Duo's 16 greys);
+    # only the names it may write, never sourced
+    for v in $(grep -x 'DESK_GRAYSCALE=1' /run/copland/desk.env 2>/dev/null); do export "$v"; done
+    # Small machines (S05machine: DESK_NO_INDEX=1) leave the Finder's
+    # indexer out; the session copy is root's, in root's /run/desk
+    session=/etc/desk/session
+    if grep -qx 'DESK_NO_INDEX=1' /run/copland/desk.env 2>/dev/null &&
+       grep -v '^[[:space:]]*deskindex\([[:space:]]\|$\)' /etc/desk/session > /run/desk/session.new &&
+       mv -f /run/desk/session.new /run/desk/session; then
+        session=/run/desk/session
+    fi
     splash=-b
     grep -qw nosplash /proc/cmdline && splash=
-    HOME=/root /usr/bin/desk $splash -v -u "$user" -s /etc/desk/session > /run/desk/desk.log 2>&1 < /dev/null
+    HOME=/root /usr/bin/desk $splash -v -u "$user" -s "$session" > /run/desk/desk.log 2>&1 < /dev/null
     rc=$?
     # Recover the console on a normal exit or crash, never during shutdown.
     [ ! -e /run/desk/shutdown ] || exit "$rc"

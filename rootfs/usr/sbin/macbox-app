@@ -126,7 +126,9 @@ case "$cmd" in
             die "quit $a before removing its snapshots"
         done
         for d in "$top/$caller/snap/$a" "$top/$caller/snap/$a-set-"* "$top/$caller/snap/$a-screen-set-"* "$top/$caller/snap/$a-screen" "$top/$caller/snap/$a-desk" \
-                 "$top/$caller/snap/$a-desk-16" "$top/$caller/snap/$a-desk-32" "$top/$caller/snap/$a-desk-"*"-ram"[0-9]*; do
+                 "$top/$caller/snap/$a-desk-16" "$top/$caller/snap/$a-desk-32" "$top/$caller/snap/$a-desk-"*"-ram"[0-9]* \
+                 "$top/$caller/snap/$a-030" "$top/$caller/snap/$a-screen-030" \
+                 "$top/$caller/snap/$a-ram"[0-9]* "$top/$caller/snap/$a-screen-ram"[0-9]*; do
             [ -d "$d" ] && [ ! -L "$d" ] || continue
             for f in "$d/$a.msnap" "$d/$a.msnap.layer" "$d/$a.msnap.layer".[0-9]; do
                 [ -e "$f" ] || [ -L "$f" ] || continue
@@ -278,6 +280,22 @@ echo $$ > "$claim/pid"
 # (a refusal from here on releases the number; launch() does it later)
 trap 'rm -rf -- "$claim"' EXIT
 
+# The universal image's small machines (S05machine: COPLAND_MACS_MAX=1, up
+# to 24 MB of MemTotal) have RAM for one Mac at a time: refuse a second
+# one rather than let the kernel's OOM killer pick a process.
+mmax=$(awk -F= '$1 == "COPLAND_MACS_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
+if [ "$mmax" = 1 ]; then
+    for f in /run/macbox/app*-*-[0-9].pid; do
+        [ -e "$f" ] || continue
+        i=${f##*/}; i=${i%.pid}; a=${i#app*-}; a=${a%-[0-9]}
+        [ "$i" != "$id" ] && pid_of "$i" > /dev/null &&
+            die "this Mac has RAM for one Mac at a time; quit $a first"
+    done
+    sp=$(cat /run/macbox/supervisor.pid 2>/dev/null)
+    [ -n "$sp" ] && grep -q macbox-supervise "/proc/$sp/cmdline" 2>/dev/null &&
+        die "this Mac has RAM for one Mac at a time; shut down the Mac OS desktop first"
+fi
+
 # Without --screen the Mac draws in memory (screenshots through its control
 # FIFO). When the native desktop runs for the caller (desk, as root, makes
 # /run/desk/socket the session user's; docs/desktop.md), the Mac gets a
@@ -314,12 +332,49 @@ elif [ -n "$screen" ]; then
 else
     display="--headless" variant=$app
 fi
+# The universal image caps each Mac's RAM on small machines (S05machine,
+# docs/universal-image.md). A capped launch keeps its own snapshots.
+acap=$(awk -F= '$1 == "COPLAND_APP_RAM_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
+case $acap in *[!0-9]*|0) acap=;; esac
+if [ -n "$acap" ]; then
+    if [ -n "$desk" ]; then
+        if [ "$ram" -gt "$acap" ]; then
+            ram=$acap
+            display="--ramsize $ram" variant=$app-desk-$MACBOX_DESKTOP_DEPTH-ram$ram
+        fi
+    else
+        pram=$(awk '$1 == "ramsize" { print ($2 > 1000 ? int($2 / 1048576) : $2); exit }' "$conf")
+        case $pram in ''|*[!0-9]*) pram=;; esac
+        if [ -z "$pram" ] || [ "$pram" -gt "$acap" ]; then
+            display="$display --ramsize $acap" variant=$variant-ram$acap
+        fi
+    fi
+    # Too little free memory for the Mac's RAM plus about 1.5 MB of macbox
+    # itself: refuse, instead of letting the OOM killer end desk or the
+    # Finder. A 12 MB machine (8 MB MemTotal) has about 2.3 MB free with
+    # the desktop up; a forced 2 MB Mac there killed deskfinder and
+    # macprintd in QEMU (docs/universal-image.md).
+    if [ -n "$desk" ]; then mram=$ram
+    elif [ -n "$pram" ] && [ "$pram" -le "$acap" ]; then mram=$pram
+    else mram=$acap; fi
+    avail=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)
+    if [ -n "$avail" ] && [ "$avail" -lt $((mram * 1024 + 1536)) ]; then
+        die "not enough free memory for a ${mram} MB Mac (${avail} KB available, $((mram * 1024 + 1536)) KB needed)"
+    fi
+fi
 # Separate snapshots even if several component sets use the same disk slot.
 setname=$(awk '$1 == "#@set" { print $2; exit }' "$conf")
 case "$setname" in
     ""|full) ;;
     minimal|printing|network) variant=$variant-set-$setname;;
     *) die "unknown component set $setname";;
+esac
+# A snapshot holds the CPU's state: a 68040 one cannot resume on a 68030
+# (docs/snapshots.md). A card that moves between a Quadra and a IIcx or a
+# Duo keeps one set per CPU instead of discarding and rebuilding each time.
+# 68040 names stay as they were.
+case $(awk '/^CPU:/ { print $2; exit }' /proc/cpuinfo) in
+    68030) variant=$variant-030;;
 esac
 [ -z "$prepare" ] || [ -n "$desk" ] || die "--prepare needs your desktop session"
 sd=$top/$caller/snap/$variant
