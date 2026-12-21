@@ -95,6 +95,7 @@ typedef struct {
 #define MISSION_DEFAULTS ((MissionSettings){MISSION_AUTO, 26, 512})
 extern MissionSettings wm_mission;
 extern int wm_effects;
+extern int wm_dock_slide;	/* animate automatic Dock hiding (default on) */
 extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
 int wm_fullscreen(const Win *w);

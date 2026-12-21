@@ -333,6 +333,7 @@ static int close_pressed;
 static void clamp_origin(Win *w, int *x, int *y);
 MissionSettings wm_mission = MISSION_DEFAULTS;
 int wm_effects = 1;
+int wm_dock_slide = 1;
 int wm_space_outline;
 enum { ZOOM_STEPS = 7, TRAIL = 3, FRAME_MS = 21, FLASH_MS = 42 };
 static struct {
@@ -370,6 +371,7 @@ static void appmenu_update(void);
 
 /* cursor */
 static int startup, desktop_ready, private_panel, magnified;
+static uint32_t event_now;	/* the clock of the latest input or tick */
 static int force_active;
 static void force_event(int kind, int code, int value, int mods);
 static void force_draw(Surface *s);
@@ -1036,7 +1038,8 @@ static const struct { uint8_t rise, upper, travel; } bounce[] = {
 };
 #undef HOP
 static unsigned animation;
-static uint32_t next_frame;
+static uint32_t next_frame, launch_t0;
+static int launch_id;	/* the launch whose bounce started at launch_t0 */
 static int launch_period(void) { return wm_effects ? 65 : 500; }
 static Win *starting(void)
 {
@@ -1629,6 +1632,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		Win *previous = starting();
 		wm_wins[wm_nwins++] = win;
 		animation = 0;
+		launch_id = 0;
 		dock_refresh_hover();
 		if (previous && previous->nrects) paint(previous->rects[0]);
 		paint(dock_area());
@@ -2817,6 +2821,7 @@ static void clamp_pointer(int *px, int *py)
 
 void wm_mouse_abs(int x, int y, uint32_t now)
 {
+	event_now = now;
 	if (magnified) return;
 	clamp_pointer(&x, &y);
 	if (x == wm_ptr_x && y == wm_ptr_y)
@@ -3296,6 +3301,7 @@ static void flash_step(uint32_t now)
 
 void wm_button(int button, int down, uint32_t now)
 {
+	event_now = now;
 	if (force_active) {
 		if (!button) force_event(down ? DESK_EV_MOUSE_DOWN : DESK_EV_MOUSE_UP, 0, 0, 0);
 		return;
@@ -3570,6 +3576,7 @@ static void magnify(void)
 
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
+	event_now = now;
 	if (startup) return;
 	if (mods != key_mods) {
 		key_mods = mods;
@@ -4145,6 +4152,7 @@ int wm_timeout(uint32_t now)
 		int d = motion.next ? (int)(motion.next - now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
 	}
+	if (sliding && t > 16) t = 16;
 	if (tracking == TR_CONTENT && spring_stage && spring_stage < SPRING_DONE) {
 		int d = (int)(spring_due - now);
 		if (d < t) t = d < 0 ? 0 : d;
@@ -4190,6 +4198,7 @@ int wm_timeout(uint32_t now)
 
 void wm_tick(uint32_t now)
 {
+	event_now = now;
 	if (private_panel) return;
 	if (startup) {
 		if (startup_left(now)) return;
@@ -4233,19 +4242,39 @@ void wm_tick(uint32_t now)
 			}
 		}
 	}
+	if (sliding) {
+		Dock d;
+		dock_layout(&d);
+		Rect before = d.box;
+		int done = slide_step(now);
+		/* Only the Dock's columns change: its old and new positions. */
+		Rect strip = rect_make(before.x0, wm_screen->h - DOCK_H, before.x1 - before.x0, DOCK_H);
+		if (overview || fullscreen) sliding = slide_hiding = dock_slide = 0;
+		else paint(done ? dock_area() : strip);
+	}
 	if (!fullscreen && (!clock_next || (int)(now - clock_next) >= 0) && update_menu_clock(now))
 		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 	Win *launch = (fullscreen || overview) ? NULL : starting();
 	if (launch && !frame_delay(now)) {
-		next_frame = now + launch_period();
-		if (++animation == sizeof bounce / sizeof bounce[0]) animation = 0;
-		if (bounce[animation].travel && show_dock()) {
+		/* Follow the clock, not the frame count: a late frame skips
+		 * ahead, so a busy machine bounces as often, only less smoothly. */
+		if (launch->id != launch_id) {
+			launch_id = launch->id;
+			launch_t0 = now - launch_period();
+		}
+		unsigned period = launch_period(), frames = (now - launch_t0) / period;
+		unsigned next = frames % (sizeof bounce / sizeof bounce[0]);
+		next_frame = launch_t0 + (frames + 1) * period;
+		int old = bounce[animation].rise, rise = bounce[next].rise;
+		animation = next;
+		if (old != rise && show_dock()) {
 			Dock d;
 			dock_layout(&d);
 			int size = launch_size(&d);
 			int x = tile_center(&d,d.launch) - size/2;
-			int y = d.box.y1 - 7 - size - bounce[animation].upper;
-			if (size > 0) paint_layers(rect_make(x,y,size,size+bounce[animation].travel),&d);
+			int high = old > rise ? old : rise, low = old > rise ? rise : old;
+			int y = d.box.y1 - 7 - size - high;
+			if (size > 0) paint_layers(rect_make(x,y,size,size+high-low),&d);
 		}
 		if (launch->nrects) paint(launch->rects[0]);
 	}

@@ -824,6 +824,46 @@ static void test_mission_panel(const char *dir, uint32_t *clock)
 /* Finder drag image: System 7 outlines of each icon and name follow the
  * pointer, a folder window that would receive the drop gets a frame, and
  * Option adds a copy badge. Everything comes off again on release. */
+/* With a window open the Dock hides. Touching the bottom edge slides it
+ * up over about 150 ms; moving away slides it down again. Each frame
+ * repaints only the Dock's own columns. */
+static void test_dock_slide(uint8_t *guest, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int W = scr.w, H = scr.h, effects = wm_effects, mode = wm_dock_mode();
+	uint8_t *pix = scr.pix;
+	wm_effects = 1;
+	wm_dock_slide = 1;
+	wm_set_dock_mode(DOCK_WINDOWS);
+	Win *w = wm_create(300, 200, 100, 100, "Slide", DESK_WF_FINDER, guest, W, NULL, WK_CLIENT);
+	move_to(W/2, H/2, &t);
+	for (int k = 0; k < 40; k++) wm_tick(t += 16);	/* let the window's zoom finish */
+	int top = (H-47)*W + W/2;
+	CHECK(pix[top] != C_BLACK, "Dock hidden with a window open");
+	move_to(10, H-1, &t);	/* away from the tiles: no magnified icon */
+	CHECK(pix[top] != C_BLACK, "the Dock starts below the screen");
+	unsigned most = 0;
+	int frames = 0;
+	for (int k = 0; k < 12 && pix[top] != C_BLACK; k++) {
+		submitted = 0;
+		wm_tick(t += 16);
+		if (submitted > most) most = submitted;
+		frames++;
+	}
+	CHECK(pix[top] == C_BLACK && frames >= 4 && frames <= 11, "Dock slides up in %d frames", frames);
+	CHECK(most <= (unsigned)W * 47, "slide frames repaint the Dock strip only (%u pixels)", most);
+	check_consistent("Dock revealed by sliding");
+	move_to(W/2, H/2, &t);
+	CHECK(pix[top] == C_BLACK, "hiding starts from the resting Dock");
+	for (int k = 0; k < 12; k++) wm_tick(t += 16);
+	CHECK(pix[top] != C_BLACK, "Dock slides away");
+	check_consistent("Dock hidden by sliding");
+	wm_destroy(w);
+	wm_set_dock_mode(mode);
+	wm_dock_slide = 0;
+	wm_effects = effects;
+	*clock = t;
+}
 static void test_drag_image(const char *dir, uint8_t *guest, uint32_t *clock)
 {
 	uint32_t t = *clock;
@@ -1148,6 +1188,7 @@ int main(int argc, char **argv)
 	surface_init(&scr, pix, W, H, W);
 	palette_init();
 	test_buttons();
+	wm_dock_slide = 0;	/* older checks expect instant hiding; see test_dock_slide */
 	uint32_t t = 1000;
 	wm_effects = 0;
 	wm_startup(&scr, t, 0);
@@ -1943,6 +1984,7 @@ int main(int argc, char **argv)
 	memset(guest, C_RED, W * H);
 	test_dock_modes(dir,guest,&t);
 	test_drag_image(dir,guest,&t);
+	test_dock_slide(guest,&t);
 	/* The second Finder mouse-down creates the folder before mouse-up. */
 	move_to(W-40, 52, &t);
 	wm_button(0, 1, ++t);
@@ -2002,9 +2044,10 @@ int main(int argc, char **argv)
 	uint8_t *rest = malloc(W * 80);
 	memcpy(rest, pix + W*(H-80), W*80);
 	unsigned cycle_pixels = 0;
+	/* Tick at the 65 ms launch period, as the main loop's deadline does. */
 	for (int k = 0; k < 20; k++) {
 		dock_pixels = 0;
-		wm_tick(t += 100);
+		wm_tick(t += 65);
 		cycle_pixels += dock_pixels;
 		CHECK(k < 16 ? dock_pixels > 0 && dock_pixels <= 32*38 : dock_pixels == 0,
 		      "bounce frame %d submits %u pixels",k,dock_pixels);
