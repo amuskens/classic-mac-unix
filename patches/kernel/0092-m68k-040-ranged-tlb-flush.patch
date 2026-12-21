@@ -1,0 +1,162 @@
+Subject: [PATCH] m68k: flush small 68040 ATC ranges page by page
+
+flush_tlb_range() emptied all user entries of the 68040 ATC (PFLUSHAN)
+whatever the range, and flush_tlb_kernel_range() emptied everything
+(PFLUSHA), global kernel entries included.  Each costs up to 128 table
+walks afterwards, about 35 cycles each on the Quadra 610.
+
+For a range of up to m68k_tlb_pages pages (default 32) use one
+PFLUSH (An) per page instead: with DFC = USER_DATA for the running
+mm, as flush_tlb_page() already does, and with DFC = SUPER_DATA,
+interrupts off, for a kernel range, as flush_tlb_kernel_page() does.
+PFLUSH (An) also removes global entries.  Larger ranges keep the
+full flush.
+
+"m68k_tlb_pages=0" on the command line restores the old behaviour, so
+one kernel can be measured both ways.  The boot log says which is in
+use.  68020/030, 68060, ColdFire and Sun-3 are unchanged.
+
+---
+diff --git a/arch/m68k/include/asm/tlbflush.h b/arch/m68k/include/asm/tlbflush.h
+index 97b984a..31150b7 100644
+--- a/arch/m68k/include/asm/tlbflush.h
++++ b/arch/m68k/include/asm/tlbflush.h
+@@ -93,10 +93,43 @@ static inline void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr
+ 	}
+ }
+ 
++#ifdef CONFIG_M68040
++/*
++ * On the 68040 a range of up to m68k_tlb_pages pages (boot parameter,
++ * default 32, 0 = always flush everything) is flushed page by page
++ * instead of emptying the whole ATC.  A full flush costs every later
++ * access a table walk until the 64 + 64 entries are loaded again.
++ */
++extern int m68k_tlb_pages;
++void __flush_tlb040_range(unsigned long start, unsigned long end);
++void __flush_tlb040_kernel_range(unsigned long start, unsigned long end);
++
++static inline bool __flush_tlb040_by_page(unsigned long start,
++					  unsigned long end)
++{
++	return CPU_IS_040 && m68k_tlb_pages &&
++	       end - start <= ((unsigned long)m68k_tlb_pages << PAGE_SHIFT);
++}
++#else
++static inline bool __flush_tlb040_by_page(unsigned long start,
++					  unsigned long end)
++{
++	return false;
++}
++static inline void __flush_tlb040_range(unsigned long start,
++					unsigned long end) { }
++static inline void __flush_tlb040_kernel_range(unsigned long start,
++					       unsigned long end) { }
++#endif
++
+ static inline void flush_tlb_range(struct vm_area_struct *vma,
+ 				   unsigned long start, unsigned long end)
+ {
+ 	if (vma->vm_mm == current->active_mm) {
++		if (__flush_tlb040_by_page(start, end)) {
++			__flush_tlb040_range(start, end);
++			return;
++		}
+ 		m68k_atc_count(range_full);
+ 		__flush_tlb();
+ 	}
+@@ -104,6 +137,10 @@ static inline void flush_tlb_range(struct vm_area_struct *vma,
+ 
+ static inline void flush_tlb_kernel_range(unsigned long start, unsigned long end)
+ {
++	if (__flush_tlb040_by_page(start, end)) {
++		__flush_tlb040_kernel_range(start, end);
++		return;
++	}
+ 	m68k_atc_count(kernel_full);
+ 	flush_tlb_all();
+ }
+diff --git a/arch/m68k/mm/motorola.c b/arch/m68k/mm/motorola.c
+index 62283bc..c33673a 100644
+--- a/arch/m68k/mm/motorola.c
++++ b/arch/m68k/mm/motorola.c
+@@ -70,6 +70,62 @@ static inline void cache_page(void *vaddr)
+ 	}
+ }
+ 
++#ifdef CONFIG_M68040
++/*
++ * flush_tlb_range() and flush_tlb_kernel_range() on the 68040: ranges of
++ * up to m68k_tlb_pages pages are flushed with one PFLUSH (An) per page
++ * rather than PFLUSHAN/PFLUSHA.  "m68k_tlb_pages=0" on the kernel command
++ * line restores the full flush of the unpatched kernel.
++ */
++int m68k_tlb_pages __read_mostly = 32;
++EXPORT_SYMBOL(m68k_tlb_pages);
++
++static int __init m68k_tlb_pages_setup(char *arg)
++{
++	int n;
++
++	if (!arg || kstrtoint(arg, 0, &n) || n < 0)
++		return -EINVAL;
++	m68k_tlb_pages = min(n, 1024);
++	return 0;
++}
++early_param("m68k_tlb_pages", m68k_tlb_pages_setup);
++
++/* User range of the running mm.  DFC is USER_DATA, as for flush_tlb_page(). */
++void __flush_tlb040_range(unsigned long start, unsigned long end)
++{
++	unsigned long addr;
++
++	m68k_atc_count(range_paged);
++	for (addr = start & PAGE_MASK; addr < end; addr += PAGE_SIZE) {
++		__flush_tlb040_one(addr);
++		m68k_atc_count(range_pages);
++	}
++}
++EXPORT_SYMBOL(__flush_tlb040_range);
++
++/*
++ * Kernel range: PFLUSH (An) with DFC = SUPER_DATA also removes global
++ * entries.  Interrupts stay off while DFC is not USER_DATA, so no
++ * handler runs a MOVES with the wrong function code.
++ */
++void __flush_tlb040_kernel_range(unsigned long start, unsigned long end)
++{
++	unsigned long addr, flags;
++
++	m68k_atc_count(kernel_paged);
++	local_irq_save(flags);
++	set_fc(SUPER_DATA);
++	for (addr = start & PAGE_MASK; addr < end; addr += PAGE_SIZE) {
++		__flush_tlb040_one(addr);
++		m68k_atc_count(kernel_pages);
++	}
++	set_fc(USER_DATA);
++	local_irq_restore(flags);
++}
++EXPORT_SYMBOL(__flush_tlb040_kernel_range);
++#endif
++
+ /*
+  * Motorola 680x0 user's manual recommends using uncached memory for address
+  * translation tables.
+@@ -497,6 +553,16 @@ void __init paging_init(void)
+ 
+ 	flush_tlb_all();
+ 
++#ifdef CONFIG_M68040
++	if (CPU_IS_040) {
++		if (m68k_tlb_pages)
++			pr_info("m68k: ATC range flush page by page up to %d pages\n",
++				m68k_tlb_pages);
++		else
++			pr_info("m68k: ATC range flush page by page off\n");
++	}
++#endif
++
+ 	early_memtest(min_addr, max_addr);
+ 
+ 	/*

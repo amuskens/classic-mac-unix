@@ -1,0 +1,499 @@
+Subject: [PATCH] m68k: add a transparent translation window for one MacBox
+
+A TT maps logical = physical in 16 MB blocks.  Mac RAM starts at
+virtual 0 in a MacBox and physical 0-16 MB holds the kernel, so the
+window cannot cover all of Mac RAM.  It covers the top: on System 7
+the application partitions and the Process Manager heap sit at the top
+of RAM and the ROM directly after it, so the running application, its
+data and the Toolbox ROM fall in the window.
+
+With "macbox_tt=16M@<base>" (base a nonzero multiple of 16 MB in RAM,
+clear of the kernel and the initrd) setup_arch() reserves that block.
+/dev/macbox-tt (root only) lets one process at a time mmap it,
+MAP_SHARED, at exactly <base>, all 16 MB.  While that mm runs,
+ITT0/DTT0 = base | enable | user mode | copyback (0x01008020 for 16 MB
+at 16 MB); switch_mm and activate_mm load it for the owner and clear
+it for every other mm.  No extra PFLUSH is needed: the page tables map
+the window to the same pages, so ATC entries agree with the TT.
+
+Safety:
+ - mmap zeroes the block and pushes the caches: no data or stale
+   instruction lines from a previous owner;
+ - the VMA cannot be split, moved or have its protection changed, so
+   the page tables always cover exactly what the TT maps;
+ - VM_DONTCOPY: fork does not inherit it; exec and exit close it, and
+   close clears the owner and the registers;
+ - it is a PFN mapping, so get_user_pages() fails on it: O_DIRECT,
+   shared futexes, ptrace peeks and /proc/PID/mem cannot reach the
+   window.  MacBox uses none of them on Mac RAM.  (vm_ops->access
+   would only be called with HAVE_IOREMAP_PROT, which m68k lacks.)
+ - only user-mode accesses match; the kernel's own view of the block
+   and supervisor accesses are unaffected.
+
+Dirty and accessed bits are not kept for these pages; nothing reads
+them for a PFN mapping, and MADV_DONTNEED is refused for one.  The
+16 MB is gone from the page allocator for the whole boot, which is
+why nothing is reserved without the parameter.  Only on a 68040 Mac.
+It uses ITT0/DTT0, so "m68k_ktt=wt" stays off when it is reserved.
+
+/proc/m68k_atc shows the base and whether the window is owned.
+tools/speed/tt-window-test.c checks the rules above.
+
+New option M68K_MACBOX_TT.
+
+---
+diff --git a/arch/m68k/Kconfig.cpu b/arch/m68k/Kconfig.cpu
+index d08f225..6c1b906 100644
+--- a/arch/m68k/Kconfig.cpu
++++ b/arch/m68k/Kconfig.cpu
+@@ -357,6 +357,19 @@ config M68K_MAC_040_KERNEL_TT
+ 	  with RAM in more than one chunk.  With the window on, kernel
+ 	  NULL pointer accesses read RAM instead of faulting.
+ 
++config M68K_MACBOX_TT
++	bool "Mac 68040: transparent translation window for one MacBox"
++	depends on MAC && M68040 && MMU_MOTOROLA
++	default y
++	help
++	  With "macbox_tt=16M@16M" on the command line, reserves 16 MB of
++	  RAM at boot and lets one process map it at the same address
++	  through /dev/macbox-tt.  While that process runs, ITT0/DTT0 map
++	  its accesses there without the address translation cache.
++	  MacBox puts the top of Mac RAM and the ROM in it.  Without the
++	  boot parameter nothing is reserved and nothing changes.  Only
++	  ever active on a 68040.
++
+ config M68K_MACOS_PERSONALITY
+ 	bool "Classic Mac OS process personality (A-line/SR fast path)"
+ 	depends on MMU_MOTOROLA
+diff --git a/arch/m68k/include/asm/macbox_tt.h b/arch/m68k/include/asm/macbox_tt.h
+new file mode 100644
+index 0000000..b1ee455
+--- /dev/null
++++ b/arch/m68k/include/asm/macbox_tt.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _M68K_MACBOX_TT_H
++#define _M68K_MACBOX_TT_H
++
++/*
++ * MacBox transparent translation window (arch/m68k/mac/macbox_tt.c):
++ * ITT0/DTT0 identity-map one 16 MB block of reserved RAM, user mode
++ * only, copyback, while the process that mapped /dev/macbox-tt runs.
++ */
++
++#include <linux/init.h>
++#include <linux/types.h>
++
++/* true when the window holds ITT0/DTT0 (the kernel TT window then stays off) */
++bool __init m68k_macbox_tt_wanted(void);
++
++#ifdef CONFIG_M68K_MACBOX_TT
++#include <linux/compiler.h>
++
++struct mm_struct;
++struct seq_file;
++
++extern struct mm_struct *macbox_tt_owner;
++extern unsigned long macbox_tt_value;
++
++void __init macbox_tt_reserve(unsigned long rd_addr, unsigned long rd_size);
++void macbox_tt_show(struct seq_file *m);
++
++/*
++ * Context switch to @next (switch_mm, activate_mm): the window is loaded
++ * for the owner's mm and cleared for every other one.  The owner's page
++ * tables map the window to the same physical pages, so ATC entries made
++ * either way agree and no extra PFLUSH is needed.
++ */
++static inline void macbox_tt_switch(struct mm_struct *next)
++{
++	if (unlikely(macbox_tt_owner)) {
++		unsigned long v = next == macbox_tt_owner ? macbox_tt_value : 0;
++
++		asm volatile (".chip 68040\n\t"
++			      "movec %0,%%itt0\n\t"
++			      "movec %0,%%dtt0\n\t"
++			      ".chip 68k"
++			      : : "d" (v));
++	}
++}
++#else
++static inline void macbox_tt_reserve(unsigned long rd_addr,
++				     unsigned long rd_size) { }
++static inline void macbox_tt_switch(struct mm_struct *next) { }
++#endif
++
++#endif /* _M68K_MACBOX_TT_H */
+diff --git a/arch/m68k/include/asm/mmu_context.h b/arch/m68k/include/asm/mmu_context.h
+index c678fea..78133c9 100644
+--- a/arch/m68k/include/asm/mmu_context.h
++++ b/arch/m68k/include/asm/mmu_context.h
+@@ -223,6 +223,7 @@ static inline void activate_mm(struct mm_struct *prev_mm,
+ #include <asm/page.h>
+ #include <asm/cacheflush.h>
+ #include <asm/atc_stats.h>
++#include <asm/macbox_tt.h>
+ 
+ #define init_new_context init_new_context
+ static inline int init_new_context(struct task_struct *tsk,
+@@ -267,6 +268,7 @@ static inline void switch_mm_0230(struct mm_struct *mm)
+ 
+ static inline void switch_mm_0460(struct mm_struct *mm)
+ {
++	macbox_tt_switch(mm);
+ 	m68k_atc_count(switch_mm);
+ 
+ 	asm volatile (".chip 68040");
+diff --git a/arch/m68k/kernel/setup_mm.c b/arch/m68k/kernel/setup_mm.c
+index c7e8de0..9507e68 100644
+--- a/arch/m68k/kernel/setup_mm.c
++++ b/arch/m68k/kernel/setup_mm.c
+@@ -49,6 +49,7 @@
+ #include <asm/macintosh.h>
+ #include <asm/natfeat.h>
+ #include <asm/config.h>
++#include <asm/macbox_tt.h>
+ 
+ #if !FPSTATESIZE || !NR_IRQS
+ #warning No CPU/platform type selected, your kernel will not work!
+@@ -330,6 +331,8 @@ void __init setup_arch(char **cmdline_p)
+ 	if (IS_ENABLED(CONFIG_BLK_DEV_INITRD) && m68k_ramdisk.size)
+ 		memblock_reserve(m68k_ramdisk.addr, m68k_ramdisk.size);
+ 
++	/* before anything is allocated; the initrd stays where it is */
++	macbox_tt_reserve(m68k_ramdisk.addr, m68k_ramdisk.size);
+ 	paging_init();
+ 
+ 	if (IS_ENABLED(CONFIG_BLK_DEV_INITRD) && m68k_ramdisk.size) {
+diff --git a/arch/m68k/mac/Makefile b/arch/m68k/mac/Makefile
+index 7003621..82a3b1a 100644
+--- a/arch/m68k/mac/Makefile
++++ b/arch/m68k/mac/Makefile
+@@ -6,3 +6,4 @@
+ obj-y		:= config.o macints.o iop.o via.o oss.o psc.o \
+ 			baboon.o macboing.o misc.o
+ obj-y += quadra_pcm.o
++obj-$(CONFIG_M68K_MACBOX_TT) += macbox_tt.o
+diff --git a/arch/m68k/mac/macbox_tt.c b/arch/m68k/mac/macbox_tt.c
+new file mode 100644
+index 0000000..db8ec4d
+--- /dev/null
++++ b/arch/m68k/mac/macbox_tt.c
+@@ -0,0 +1,282 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MacBox transparent translation window for 68040 Macs: /dev/macbox-tt
++ *
++ * Native Mac OS on a 68040 runs with transparent translation and never
++ * misses in the address translation cache (ATC).  A MacBox maps Mac RAM
++ * with 4 KB pages; the 64 data and 64 instruction ATC entries reach
++ * 256 KB each, and every process switch empties them.
++ *
++ * Booted with "macbox_tt=16M@<base>" (base a nonzero multiple of 16 MB,
++ * inside RAM, clear of the kernel and the initrd), the kernel reserves
++ * that block at boot.  One process at a time may mmap it, MAP_SHARED, at
++ * exactly <base>, all 16 MB.  While that process (any of its threads)
++ * runs, ITT0/DTT0 map user accesses to base..base+16 MB logical =
++ * physical, copyback, so they never take an ATC miss.  Every other
++ * process runs with ITT0/DTT0 clear (switch_mm, activate_mm).
++ *
++ * Rules that keep this safe:
++ *  - mmap zeroes the block, so a previous owner's data never leaks, and
++ *    pushes the caches, so no stale instruction line survives;
++ *  - the mapping cannot be split, moved or have its protection changed
++ *    (may_split, mremap and mprotect fail), so the page tables always
++ *    cover exactly what the TT maps;
++ *  - fork does not copy it (VM_DONTCOPY); exec and exit drop it, and
++ *    vm_ops->close clears the owner and the registers;
++ *  - it is a PFN mapping: get_user_pages() fails on it, so O_DIRECT,
++ *    shared futexes, ptrace peeks and /proc/PID/mem cannot reach the
++ *    window (they fail; nothing in MacBox uses them on Mac RAM).
++ *    vm_ops->access would help only with CONFIG_HAVE_IOREMAP_PROT,
++ *    which m68k lacks;
++ *  - dirty and accessed bits are not kept for the window (nothing reads
++ *    them for a PFN mapping), and MADV_DONTNEED is refused for one.
++ *
++ * Supervisor accesses, including the kernel's own view of this RAM, do
++ * not match a user-mode TT.  Uses ITT0/DTT0, so it excludes the kernel
++ * window "m68k_ktt=wt" (motorola.c), which then stays off.
++ */
++
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/memblock.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/sched.h>
++#include <linux/sched/mm.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++
++#include <asm/bootinfo.h>
++#include <asm/cacheflush.h>
++#include <asm/macbox_tt.h>
++#include <asm/setup.h>
++#include <asm/tlbflush.h>
++#include <asm/ttr040.h>
++
++struct mm_struct *macbox_tt_owner;
++unsigned long macbox_tt_value;
++
++static unsigned long tt_base, tt_size;	/* from macbox_tt= */
++static bool tt_reserved;
++/*
++ * The one VMA that owns the window.  close() acts only for it: a failed
++ * mremap() builds and closes a copy of the VMA, which must not release
++ * the window while the original still maps it.
++ */
++static struct vm_area_struct *tt_vma;
++static DEFINE_MUTEX(tt_lock);
++
++extern unsigned long availmem;		/* head.S: end of the kernel's memory */
++
++static int __init macbox_tt_setup(char *arg)
++{
++	unsigned long size, base;
++	char *p;
++
++	if (!arg)
++		return -EINVAL;
++	size = memparse(arg, &p);
++	if (*p != '@')
++		return -EINVAL;
++	base = memparse(p + 1, &p);
++	if (*p || size != SZ_16M || !base || (base & (SZ_16M - 1)))
++		return -EINVAL;
++	tt_base = base;
++	tt_size = size;
++	return 0;
++}
++early_param("macbox_tt", macbox_tt_setup);
++
++/* motorola.c: the kernel TT window stays off when ITT0/DTT0 are ours */
++bool __init m68k_macbox_tt_wanted(void)
++{
++	return tt_reserved;
++}
++
++static bool __init overlaps(unsigned long a, unsigned long alen,
++			    unsigned long b, unsigned long blen)
++{
++	return a < b + blen && b < a + alen;
++}
++
++/*
++ * setup_arch(), before paging_init() hands memory to memblock users.
++ * rd_addr/rd_size: the initrd (size 0 if none).
++ */
++void __init macbox_tt_reserve(unsigned long rd_addr, unsigned long rd_size)
++{
++	unsigned long kend;
++	int i;
++
++	if (!tt_size)
++		return;
++	if (!MACH_IS_MAC || !CPU_IS_040) {
++		pr_info("macbox_tt: not applicable (needs a 68040 Mac)\n");
++		return;
++	}
++	for (i = 0; i < m68k_num_memory; i++)
++		if (tt_base >= m68k_memory[i].addr &&
++		    tt_base + tt_size <= m68k_memory[i].addr + m68k_memory[i].size)
++			break;
++	if (i == m68k_num_memory) {
++		pr_info("macbox_tt: %#lx-%#lx is not in RAM, off\n",
++			tt_base, tt_base + tt_size - 1);
++		return;
++	}
++	/* head.S put the kernel at the start of the first chunk */
++	kend = m68k_memory[0].addr + (availmem - PAGE_OFFSET);
++	if (overlaps(tt_base, tt_size, m68k_memory[0].addr,
++		     kend - m68k_memory[0].addr)) {
++		pr_info("macbox_tt: %#lx overlaps the kernel (ends %#lx), off\n",
++			tt_base, kend);
++		return;
++	}
++	if (rd_size && overlaps(tt_base, tt_size, rd_addr, rd_size)) {
++		pr_info("macbox_tt: %#lx overlaps the initrd, off\n", tt_base);
++		return;
++	}
++	memblock_reserve(tt_base, tt_size);
++	tt_reserved = true;
++	pr_info("macbox_tt: %luM at %#lx reserved for one MacBox (TT %08lx)\n",
++		tt_size >> 20, tt_base,
++		TTR040_WINDOW(tt_base, tt_size) | TTR040_ENABLE |
++		TTR040_USERMODE | TTR040_CM_CB);
++}
++
++static void tt_load(unsigned long v)
++{
++	asm volatile (".chip 68040\n\t"
++		      "movec %0,%%itt0\n\t"
++		      "movec %0,%%dtt0\n\t"
++		      ".chip 68k"
++		      : : "d" (v) : "memory");
++}
++
++static void macbox_tt_vm_close(struct vm_area_struct *vma)
++{
++	struct mm_struct *mm = NULL;
++	unsigned long flags;
++
++	mutex_lock(&tt_lock);
++	if (tt_vma == vma) {
++		mm = macbox_tt_owner;
++		tt_vma = NULL;
++		local_irq_save(flags);
++		macbox_tt_owner = NULL;
++		macbox_tt_value = 0;
++		tt_load(0);	/* no-op unless the owner is running */
++		__flush_tlb();	/* (for emulators that cache TT hits) */
++		local_irq_restore(flags);
++	}
++	mutex_unlock(&tt_lock);
++	if (mm)
++		mmdrop(mm);
++}
++
++static int macbox_tt_may_split(struct vm_area_struct *vma, unsigned long addr)
++{
++	return -EINVAL;
++}
++
++static int macbox_tt_mremap(struct vm_area_struct *vma)
++{
++	return -EINVAL;
++}
++
++static int macbox_tt_mprotect(struct vm_area_struct *vma, unsigned long start,
++			      unsigned long end, unsigned long newflags)
++{
++	return -EINVAL;	/* the TT would ignore the new protection */
++}
++
++static const struct vm_operations_struct macbox_tt_vm_ops = {
++	.close		= macbox_tt_vm_close,
++	.may_split	= macbox_tt_may_split,
++	.mremap		= macbox_tt_mremap,
++	.mprotect	= macbox_tt_mprotect,
++};
++
++static int macbox_tt_open(struct inode *inode, struct file *file)
++{
++	if (!tt_reserved)
++		return -ENODEV;
++	if (READ_ONCE(macbox_tt_owner))
++		return -EBUSY;
++	return 0;
++}
++
++static int macbox_tt_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	unsigned long off, flags;
++	int err;
++
++	if (!(vma->vm_flags & VM_SHARED) || vma->vm_start != tt_base ||
++	    vma->vm_end - vma->vm_start != tt_size || vma->vm_pgoff)
++		return -EINVAL;
++
++	mutex_lock(&tt_lock);
++	err = -EBUSY;
++	if (tt_vma)
++		goto out;
++
++	/* never hand on a previous owner's data or instructions */
++	for (off = 0; off < tt_size; off += PAGE_SIZE) {
++		clear_page(phys_to_virt(tt_base + off));
++		if (!(off & (SZ_1M - 1)))
++			cond_resched();
++	}
++	__flush_cache_all();
++
++	/* the same physical pages as the TT, copyback (protection_map) */
++	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP);
++	err = remap_pfn_range(vma, vma->vm_start, tt_base >> PAGE_SHIFT,
++			      tt_size, vma->vm_page_prot);
++	if (err)
++		goto out;
++	vma->vm_ops = &macbox_tt_vm_ops;
++
++	mmgrab(vma->vm_mm);
++	tt_vma = vma;
++	local_irq_save(flags);
++	macbox_tt_value = TTR040_WINDOW(tt_base, tt_size) | TTR040_ENABLE |
++			  TTR040_USERMODE | TTR040_CM_CB;
++	macbox_tt_owner = vma->vm_mm;
++	if (current->active_mm == vma->vm_mm)
++		tt_load(macbox_tt_value);
++	local_irq_restore(flags);
++	pr_info("macbox_tt: window %#lx-%#lx for pid %d (%s)\n", tt_base,
++		tt_base + tt_size - 1, task_tgid_nr(current), current->comm);
++out:
++	mutex_unlock(&tt_lock);
++	return err;
++}
++
++void macbox_tt_show(struct seq_file *m)
++{
++	seq_printf(m, "macbox_tt_base %#lx\n", tt_reserved ? tt_base : 0);
++	seq_printf(m, "macbox_tt_owned %d\n", READ_ONCE(macbox_tt_owner) != NULL);
++}
++
++static const struct file_operations macbox_tt_fops = {
++	.owner		= THIS_MODULE,
++	.open		= macbox_tt_open,
++	.mmap		= macbox_tt_mmap,
++};
++
++static struct miscdevice macbox_tt_dev = {
++	.minor		= MISC_DYNAMIC_MINOR,
++	.name		= "macbox-tt",
++	.fops		= &macbox_tt_fops,
++	.mode		= 0600,	/* macbox opens it as root, like its RAM at 0 */
++};
++
++static int __init macbox_tt_init(void)
++{
++	if (!tt_reserved)
++		return 0;
++	return misc_register(&macbox_tt_dev);
++}
++device_initcall(macbox_tt_init);
+diff --git a/arch/m68k/mm/atc_stats.c b/arch/m68k/mm/atc_stats.c
+index 1128d9b..d74227e 100644
+--- a/arch/m68k/mm/atc_stats.c
++++ b/arch/m68k/mm/atc_stats.c
+@@ -14,6 +14,7 @@
+ #include <asm/atc_stats.h>
+ #include <asm/setup.h>
+ #include <asm/pgtable.h>
++#include <asm/macbox_tt.h>
+ 
+ struct m68k_atc_stats m68k_atc_stats;
+ 
+@@ -38,6 +39,9 @@ static int m68k_atc_show(struct seq_file *m, void *v)
+ 	seq_printf(m, "kflush_skip %u\n", s->kflush_skip);
+ #ifdef CONFIG_M68K_MAC_040_KERNEL_TT
+ 	seq_printf(m, "kernel_tt_end %#lx\n", m68k_ktt_end);
++#endif
++#ifdef CONFIG_M68K_MACBOX_TT
++	macbox_tt_show(m);
+ #endif
+ 	return 0;
+ }
+diff --git a/arch/m68k/mm/motorola.c b/arch/m68k/mm/motorola.c
+index 48a1609..6f14568 100644
+--- a/arch/m68k/mm/motorola.c
++++ b/arch/m68k/mm/motorola.c
+@@ -33,6 +33,7 @@
+ #endif
+ #include <asm/sections.h>
+ #include <asm/ttr040.h>
++#include <asm/macbox_tt.h>
+ 
+ #undef DEBUG
+ 
