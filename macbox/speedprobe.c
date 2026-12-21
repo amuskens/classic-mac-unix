@@ -21,6 +21,9 @@
  * makes every instruction fetch and load a bus read. Neither state can be
  * read from user mode, but both show clearly in these numbers.
  *
+ * A run of 1500 short loops shows the processor's own speed (the fastest
+ * run) apart from time taken by interrupts and other tasks (the rest).
+ *
  * Also timed: the cost of touching more pages than the 64-entry data ATC
  * holds, a 60 Hz signal, a system call, and the cacheflush calls MacBox
  * makes for BlockMove.
@@ -270,6 +273,97 @@ static void run_sieve(const char *where, char *flags)
 	fflush(stdout);
 }
 
+/* Interrupt counts by name, for the lines of /proc/interrupts. */
+struct irqs { int n; char name[12][24]; unsigned long count[12]; };
+
+static void read_irqs(struct irqs *q)
+{
+	FILE *f = fopen("/proc/interrupts", "r");
+	char buf[160], *p;
+
+	q->n = 0;
+	if (!f) return;
+	while (q->n < 12 && fgets(buf, sizeof buf, f)) {
+		unsigned long c;
+		int at = 0;
+
+		if (sscanf(buf, " %*[0-9A-Za-z]: %lu%n", &c, &at) < 1 || !at) continue;
+		buf[strcspn(buf, "\n")] = 0;
+		p = strrchr(buf, ' ');
+		if (!p || p < buf + at) continue;
+		snprintf(q->name[q->n], sizeof q->name[0], "%d %s", atoi(buf), p + 1);
+		q->count[q->n++] = c;
+	}
+	fclose(f);
+}
+
+/* Many short runs of the register loop. The usual run is the CPU's own
+ * speed with nothing else happening. Every slower run was interrupted:
+ * sort the lost time by how long each interruption was. A hardware
+ * interrupt is charged to whoever it interrupts, and to idle when nothing
+ * runs, so /proc/stat does not show this time. The base is the 5th
+ * percentile, not the fastest run: the VIA clock source can misread by a
+ * fraction of a millisecond. */
+static void steal(void)
+{
+	enum { RUNS = 2500, N = 16000 };
+	static const double edge[] = { 500e-6, 1e-3, 2e-3, 5e-3, 20e-3, 1e9 };
+	static const char *const name[] = {
+		"under 0.5 ms", "0.5 to 1 ms", "1 to 2 ms", "2 to 5 ms", "5 to 20 ms", "over 20 ms" };
+	static double t[RUNS], sorted[RUNS];
+	double lost[6] = { 0 }, base, start, wall;
+	unsigned count[6] = { 0 }, delayed = 0;
+	struct irqs before, after;
+	struct rusage a, b;
+	int i, k;
+
+	read_irqs(&before);
+	getrusage(RUSAGE_SELF, &a);
+	start = now();
+	for (i = 0; i < RUNS; i++) {
+		double t0 = now();
+
+		((kern_fn)k_reg)(N, NULL);
+		t[i] = now() - t0;
+	}
+	wall = now() - start;
+	getrusage(RUSAGE_SELF, &b);
+	read_irqs(&after);
+	memcpy(sorted, t, sizeof sorted);
+	qsort(sorted, RUNS, sizeof sorted[0], cmp_double);
+	base = sorted[RUNS / 20];
+	for (i = 0; i < RUNS; i++) {
+		double extra = t[i] - base;
+
+		if (extra < 0) extra = 0;
+		for (k = 0; extra >= edge[k]; k++)
+			;
+		count[k]++;
+		lost[k] += extra;
+		if (k > 0) delayed++;
+	}
+	printf("steal   %d runs of %d iterations in %.2f s\n", RUNS, N, wall);
+	printf("steal   usual run %.0f us: %.2f cycles an iteration (68040: 3.0); fastest %.0f us\n",
+	       base * 1e6, base * mhz * 1e6 / N, sorted[0] * 1e6);
+	printf("steal   the loop got %.1f%% of the time; %.1f%% went elsewhere\n",
+	       100 * RUNS * base / wall, 100 - 100 * RUNS * base / wall);
+	for (k = 0; k < 6; k++)
+		if (count[k])
+			printf("steal   %5u runs delayed %-13s %5.1f%% of the time\n", count[k], name[k],
+			       100 * lost[k] / wall);
+	printf("steal   %.0f runs a second were delayed 0.5 ms or more\n", delayed / wall);
+	printf("steal   Linux charged this process %.2f s user and %.2f s system for %.2f s of work\n",
+	       (b.ru_utime.tv_sec - a.ru_utime.tv_sec) + (b.ru_utime.tv_usec - a.ru_utime.tv_usec) * 1e-6,
+	       (b.ru_stime.tv_sec - a.ru_stime.tv_sec) + (b.ru_stime.tv_usec - a.ru_stime.tv_usec) * 1e-6,
+	       RUNS * base);
+	for (i = 0; i < after.n; i++)
+		for (k = 0; k < before.n; k++)
+			if (!strcmp(after.name[i], before.name[k]) && after.count[i] != before.count[k])
+				printf("steal   interrupt %-12s %6.1f a second\n", after.name[i],
+				       (after.count[i] - before.count[k]) / wall);
+	fflush(stdout);
+}
+
 static volatile unsigned long signals;
 static void on_alarm(int sig) { (void)sig; signals++; }
 
@@ -476,6 +570,7 @@ int main(int argc, char **argv)
 		run_set("shared", NULL, shared + 0x20000, NULL);
 	}
 
+	steal();
 	costs(file != MAP_FAILED ? file : shared != MAP_FAILED ? shared : NULL);
 	return 0;
 }

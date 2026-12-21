@@ -162,8 +162,11 @@ static int setup_tap(uint8_t *mac)
 	r.ifr_flags |= IFF_UP;
 	return ioctl(net, SIOCSIFFLAGS, &r);
 }
+/* Returns 1 if a frame was addressed to this adapter alone, 0 if there
+ * were none or only broadcast and multicast frames, -1 on a bad reply. */
 static int receive_frames(const uint8_t *p, int n)
 {
+	int unicast = 0;
 	/* 6-byte DaynaPort header per packet, length includes Ethernet FCS. */
 	for (;;) {
 		if (n < 6)
@@ -173,13 +176,14 @@ static int receive_frames(const uint8_t *p, int n)
 		p += 6;
 		n -= 6;
 		if (!size && !more)
-			return 0;
+			return unicast;
 		if (size < 18 || size > 1520 || size > (unsigned)n)
 			return -1;
+		if (!(p[0] & 1)) unicast = 1;
 		if (write(tap, p, size - 4) < 0 && errno != EAGAIN && errno != EIO)
 			return -1;
 		if (!more)
-			return 0;
+			return unicast;
 		p += size;
 		n -= size;
 	}
@@ -456,7 +460,10 @@ static int serve(const struct adapter *a)
 	// Give rcS's parallel eth0 DHCP attempt first choice of the default route.
 	dhcp_after = now() + (if_nametoindex("eth0") ? 12000 : 0);
 	int64_t refresh = 0, rx = 0;
-	int failures = 0, idle_ms = 20;
+	int failures = 0, idle_ms = 20, idle_max = 250;
+	/* BLUESCSI_WIFI_IDLE_MS=100 restores the older, faster idle polling. */
+	const char *limit = getenv("BLUESCSI_WIFI_IDLE_MS");
+	if (limit && atoi(limit) >= 20 && atoi(limit) <= 2000) idle_max = atoi(limit);
 	while (!stop) {
 		int status;
 		if (dhcp > 0 && waitpid(dhcp, &status, WNOHANG) == dhcp) {
@@ -487,16 +494,23 @@ static int serve(const struct adapter *a)
 			 * another maximum frame plus all possible packet headers. */
 			uint8_t data[6144] = {0};
 			int n = command(8, 0, 0xc0, data, sizeof data);
-			if (receive_frames(data, n) < 0) {
+			int ours = receive_frames(data, n);
+			if (ours < 0) {
 				if (failures < 6 && ++failures == 5)
 					fprintf(stderr, "BlueSCSI: %s repeated frame read errors, retrying\n", iface);
 				rx = now() + (failures >= 5 ? 2000 : 500);
 			} else {
 				failures = 0;
 				/* Yield the shared SCSI bus to disk and CD after an idle
-				 * period. Resume fast polling on either RX or TX. */
-				if (be16(data)) idle_ms = 20;
+				 * period. Every poll is a whole SCSI command, and on a
+				 * 68040 the interrupt work for one takes milliseconds
+				 * away from whatever is running (docs/quadra-speed.md).
+				 * Resume fast polling on TX or on a frame addressed to
+				 * us. Broadcast chatter is read out but must not keep
+				 * an idle Mac polling at full rate. */
+				if (ours) idle_ms = 20;
 				else if (idle_ms < 100) idle_ms += 10;
+				else if (idle_ms < idle_max) idle_ms += 25;
 				rx = now() + (be16(data) ? 1 : idle_ms);
 			}
 		}

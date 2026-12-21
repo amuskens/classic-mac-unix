@@ -177,11 +177,40 @@ way MacBox maps Mac RAM: `anon` (cold boot), `file` (a snapshot) and
 * Store loops at 2 or more, loads near 1: those pages are write-through.
 * Everything in one mapping several times slower: its pages are not
   cached at all.
-* `best` near 1.0 but `middle` much higher: other tasks and interrupts
-  took the time. The `share` line gives the split for a 2 second run.
+* The same ratio above 1.0 in every row, integer and memory alike:
+  the processor is fine and something is taking time away from the
+  loop. The `steal` lines say how much.
 
-The cycle counts come from the 68040 manual's timing tables. The FPU
-figure is approximate. Compare it with the `native` row first. Without
+The `steal` test runs the register loop 2,500 times for 2 ms each.
+Its usual run gives the processor's own speed. The delayed runs give
+the time taken by interrupts and other tasks, sorted by the length of
+each delay, with the interrupt rates over the same seconds. Linux
+charges a hardware interrupt to the process it interrupts, or to idle
+time when nothing is running. `/proc/stat`, `top` and `deskstat` do not
+show that time. Compare "charged" with "of work" to see how much of a
+process's user time was really interrupt handling.
+
+On a Quadra 610 with kernel #31, an idle desktop and BlueSCSI Wi-Fi up
+(21 December 2026), the usual run took 2.98 cycles in every mapping,
+so user code and Mac RAM run at full 68040 speed. The loop still got
+only 58 to 59% of the time in three runs. Linux charged it 7.6 s for
+4.9 s of work while `/proc/stat` reported 10% interrupt time. The timer
+interrupt (100 a second) was too short to see. About 83 runs a second
+were delayed, 22 of them by 5 to 20 ms, next to 63 SCSI interrupts a
+second from the Wi-Fi daemon polling the BlueSCSI. That attribution is
+by elimination: nothing else interrupts that often. To confirm it,
+stop the daemon from the console and run `speedprobe -q` again.
+
+`bluescsi-wifi` now backs off to one poll every 250 ms per adapter
+after about a second without traffic for this Mac, and broadcast frames
+no longer restart fast polling. A frame sent, or one received for this
+adapter's own address, returns it to 20 ms. Set
+`BLUESCSI_WIFI_IDLE_MS=100` in the daemon's environment for the older
+limit. This change has been compiled but not yet run on a Mac.
+
+The integer cycle counts come from the 68040 manual's timing tables.
+The FPU figure is a guess and reads about 2 on a healthy machine.
+Compare it with the `native` row, not with 1.0. Without
 root the anonymous mapping is at 1 MB, not at address 0. The address
 does not change how Linux maps the pages. The last lines price one
 60 Hz signal, a system call, the `cacheflush` calls MacBox makes after
