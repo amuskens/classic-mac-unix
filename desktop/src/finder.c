@@ -2653,6 +2653,9 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		}
 		return;
 	}
+	/* Presses on dialogs, the toolbar, column titles or scroll bars carry
+	 * nothing. A press on an item replaces this with its outlines. */
+	if (e.kind == DESK_EV_MOUSE_DOWN) drag_image(v, -1);
 	if (v->dialog) {
 		Rect r = panel(s);
 		x -= r.x0;
