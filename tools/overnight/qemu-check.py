@@ -86,6 +86,7 @@ def ssh(cmd, timeout=120):
                            "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR",
                            "mac@127.0.0.1", cmd], capture_output=True, text=True, timeout=timeout)
 
+fps = []
 try:
     boots = a.boots + (1 if a.kill_first else 0)
     for n in range(1, boots + 1):
@@ -137,6 +138,14 @@ try:
              (r.stdout + r.stderr).strip().replace("\n", " | ")[:300])
         r = ssh("cat /run/copland/machine /run/copland/macbox.env /etc/hostname /etc/copland/card /etc/copland/build")
         print(r.stdout)
+        # Provisioning runs once per card: a later boot must not repeat it
+        # or make a new host key
+        r = ssh("grep -c 'first boot of card' /var/lib/copland/s05.log; cat /var/lib/copland/hostkey.fp")
+        lines = r.stdout.split("\n")
+        fps.append(lines[1] if len(lines) > 1 else "")
+        step(f"boot {n}: provisioned once, same host key as boot 1",
+             r.returncode == 0 and lines[0].strip() == "1" and fps[-1] and fps[-1] == fps[0],
+             r.stdout.strip().replace("\n", " | "))
         q.terminate(); q.wait()
 finally:
     listener.kill()

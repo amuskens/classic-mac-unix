@@ -35,6 +35,13 @@ check "first boot clears Wi-Fi profiles" '[ ! -e /t/q/etc/bluescsi-wifi/0-0-4-0 
 check "first boot clears logs" '[ ! -e /t/q/var/log/old.log ]'
 check "provisioned marker" '[ -s /t/q/var/lib/copland/provisioned ]'
 check "machine.txt on disk" 'grep -q "^CLASS=q610" /t/q/var/lib/copland/machine.txt'
+check "provisioned marker is complete" 'grep -q "^card=a class=q610" /t/q/var/lib/copland/provisioned && [ ! -e /t/q/var/lib/copland/provisioned.new ]'
+# The card moves to a IIcx: the name S05 chose follows the Mac
+cp /t/q/proc/hardware /t/q/hw.q; sed -i 's/Quadra 610/IIcx/' /t/q/proc/hardware
+COPLAND_TEST_ROOT=/t/q sh /S05 > /dev/null 2>&1
+check "moved card: automatic hostname follows the Mac" '[ "$(cat /t/q/etc/hostname)" = iicx-a ]'
+check "moved card: not provisioned again" '[ "$(grep -c "first boot" /t/q/var/lib/copland/s05.log)" = 1 ]'
+cp /t/q/hw.q /t/q/proc/hardware
 echo again > /t/q/var/log/new.log; echo mine > /t/q/etc/hostname
 COPLAND_TEST_ROOT=/t/q sh /S05 > /dev/null 2>&1
 check "second boot keeps logs" '[ -e /t/q/var/log/new.log ]'

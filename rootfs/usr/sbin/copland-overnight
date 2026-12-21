@@ -193,7 +193,8 @@ BAD='Oops|BUG|WARNING|bad page|segfault|SCSI.*(error|timeout|reset)|Dayna|I/O er
 
 session_user() { sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null; }
 user=$(session_user)
-as_user() { su "$user" -c "$1"; }
+# Never as root: an empty or root session user means no user commands
+as_user() { [ -n "$user" ] && [ "$user" != root ] || return 1; su "$user" -c "$1"; }
 desk_up() { [ -S /run/desk/socket ] && pidof desk > /dev/null; }
 # The desktop server: the oldest process named desk (its clients fork from it)
 desk_pid() { pidof desk | tr ' ' '\n' | sort -n | head -1; }
@@ -297,7 +298,7 @@ app_launch() { # (background) one launch through desk-app, as the session user
 }
 apps_possible() {
     [ -n "$desk_ok" ] || { echo "no desktop"; return 1; }
-    [ -n "$user" ] || { echo "no session user"; return 1; }
+    [ -n "$user" ] && [ "$user" != root ] || { echo "no session user"; return 1; }
     [ -f /etc/macbox/ROM ] || { echo "no Mac ROM on this card"; return 1; }
     [ -f "/etc/macbox/apps/$app" ] || { echo "no profile $app"; return 1; }
     mem_ok || { echo "MemAvailable below ${appram} MB + 1.5 MB"; return 1; }

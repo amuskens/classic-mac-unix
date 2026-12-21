@@ -111,10 +111,14 @@ case $cmdline in *" copland.noprovision "*) note "copland.noprovision: skipping 
 
 # ------------------------------------------------------------- 2. hostname
 # Only when nobody chose one (Sharing control panel writes /etc/hostname).
-if [ ! -s $T/etc/hostname ]; then
-    name=$class-$card
-    [ "$class" = other ] && name=copland-$card
+# A name this script chose (recorded in $var/hostname.auto) follows the
+# card to another Mac; a name the owner chose stays.
+name=$class-$card
+[ "$class" = other ] && name=copland-$card
+cur=$(cat $T/etc/hostname 2>/dev/null)
+if [ -z "$cur" ] || { [ "$cur" = "$(cat "$var/hostname.auto" 2>/dev/null)" ] && [ "$cur" != "$name" ]; }; then
     echo "$name" > $T/etc/hostname.new && mv -f $T/etc/hostname.new $T/etc/hostname &&
+        echo "$name" > "$var/hostname.auto" &&
         { [ -n "$T" ] || hostname "$name"; } && note "hostname $name" || note "cannot set hostname"
 fi
 
@@ -129,7 +133,12 @@ if [ ! -e "$var/provisioned" ]; then
     if [ -e $T/etc/remote/hostkey ] && [ "$(cat $T/etc/remote/hostkey.card 2>/dev/null)" != "$card" ]; then
         rm -f $T/etc/remote/hostkey $T/etc/remote/hostkey.pub && note "removed a host key not made on this card"
     fi
-    date > "$var/provisioned" 2>/dev/null; echo "card=$card class=$class" >> "$var/provisioned"
+    # The marker only after the deletions are on the disk: the root is
+    # ext2 without a journal, and a power cut may keep any subset of
+    # unsynced changes. Without the marker the next boot does it again.
+    sync
+    { date; echo "card=$card class=$class"; } > "$var/provisioned.new" 2>/dev/null &&
+        sync && mv -f "$var/provisioned.new" "$var/provisioned"
     sync
 fi
 
@@ -138,29 +147,42 @@ fi
 # background at low priority, so SSH (desk-ssh, or whatever starts
 # dropbear) finds one ready. Its fingerprint goes to the consoles and to
 # /var/lib/copland/hostkey.fp so the owner can check it before trusting SSH.
+keyfp() { /usr/sbin/dropbearkey -y -f "$1" 2>/dev/null | grep -i fingerprint | head -1; }
+# A power cut soon after a key was made can leave a file of the right size
+# with blocks that never reached the disk. dropbear cannot load it, and
+# desk-ssh never replaces a non-empty key: SSH would stay off for good.
+# Reading the key back is cheap (no key generation); a bad one is moved
+# aside so a new one is made.
+if [ -z "$T" ] && [ -x /usr/sbin/dropbearkey ] && [ -s /etc/remote/hostkey ] && [ -z "$(keyfp /etc/remote/hostkey)" ]; then
+    mv -f /etc/remote/hostkey /etc/remote/hostkey.bad && rm -f /etc/remote/hostkey.pub "$var/hostkey.fp" &&
+        note "host key unreadable (power cut?): moved to /etc/remote/hostkey.bad, making a new one"
+fi
 if [ -z "$T" ] && [ -d /etc/remote ] && [ -x /usr/sbin/dropbearkey ] && [ ! -s /etc/remote/hostkey ]; then
     (
         cd /etc/remote || exit 0
         umask 077
         rm -f hostkey.s05 hostkey.s05.pub
-        nice -n 19 /usr/sbin/dropbearkey -t ed25519 -f hostkey.s05 > hostkey.s05.out 2>&1 || exit 0
+        nice -n 19 /usr/sbin/dropbearkey -t ed25519 -f hostkey.s05 > /dev/null 2>&1 || exit 0
+        # On the disk before it takes the name dropbear loads
+        sync
         # desk-ssh may have made one meanwhile; never replace it
         if [ ! -s hostkey ]; then
             mv hostkey.s05 hostkey
             [ -f hostkey.s05.pub ] && mv hostkey.s05.pub hostkey.pub
             echo "$card" > hostkey.card
+            chmod 644 hostkey.card hostkey.pub 2>/dev/null
         fi
         rm -f hostkey.s05 hostkey.s05.pub
-        chmod 644 hostkey.card 2>/dev/null
-        fp=$(grep -i 'fingerprint' hostkey.s05.out | head -1)
-        rm -f hostkey.s05.out
+        sync
+        # The fingerprint of the key that is in place, whoever made it
+        fp=$(keyfp hostkey)
         [ -n "$fp" ] || exit 0
         echo "$fp" > "$var/hostkey.fp" && chmod 0644 "$var/hostkey.fp"
         # every console, through the kernel log (opening /dev/ttyS0 can block)
         echo "<5>copland: SSH host key $fp" > /dev/kmsg 2>/dev/null
     ) < /dev/null > /dev/null 2>&1 &
 elif [ -z "$T" ] && [ -s /etc/remote/hostkey ] && [ ! -s "$var/hostkey.fp" ] && [ -x /usr/sbin/dropbearkey ]; then
-    /usr/sbin/dropbearkey -y -f /etc/remote/hostkey 2>/dev/null | grep -i fingerprint | head -1 > "$var/hostkey.fp"
+    keyfp /etc/remote/hostkey > "$var/hostkey.fp"
     chmod 0644 "$var/hostkey.fp" 2>/dev/null
 fi
 exit 0
