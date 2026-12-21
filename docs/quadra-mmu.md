@@ -1,7 +1,9 @@
 # Quadra 610: cutting the cost of address translation
 
-Status: built and tested for function on QEMU q800. Nothing here has been
-measured on a real Mac yet. Measurements go under `out/quadra-mmu/`, and
+Status: built and tested for function on QEMU q800, revised after three
+reviews. Nothing here has been measured on a real Mac yet. A deploy kit
+for the Quadra is built under `out/quadra-mmu/kit/` (not in git).
+Measurements go under `out/quadra-mmu/`, and
 the procedure is [the address translation test plan](quadra-mmu-test-plan.md).
 
 ## Why
@@ -33,7 +35,7 @@ way.
 | 2 | Flush small ATC ranges page by page | patch 0092 | on, 32 pages | `m68k_tlb_pages=0` |
 | 3 | BlockMove flush and line/page CINV/CPUSH done in the trap | patch 0093, macbox | on | `MACBOX_KFLUSH=0` |
 | 4 | Supervisor TT over the kernel's RAM, write-through | patch 0094 | off | `m68k_ktt=wt` |
-| 5 | User TT window for one MacBox | patch 0095, macbox, speedprobe `-T` | off | `macbox_tt=16M@16M`; `MACBOX_TT=0` |
+| 5 | User TT window for one MacBox, and a 30 MB application Mac to use it | patch 0095, macbox, desk `box-resolve`, speedprobe `-T` | off | `macbox_tt=16M@16M` (test mode `,nopte`); `MACBOX_TT=0` |
 
 The Kconfig options `M68K_MAC_040_KERNEL_TT` and `M68K_MACBOX_TT` are on in
 `config/kernel.fragment`; without their boot parameters they do nothing.
@@ -46,8 +48,10 @@ macbox_tt: 16M at 0x1000000 reserved for one MacBox (TT 01008020)
 ```
 
 macbox prints `kernel personality on (... flags 7f ...)` when
-`F_KFLUSH` (0x40) is on, and `TT window 0x1000000-0x1ffffff: ...` or
-`TT window not used: <reason>`.
+`F_KFLUSH` (0x40) is on (`3f` without), and `TT window
+0x1000000-0x1ffffff: ...`, `TT window not used: <reason>` or `TT window
+off (MACBOX_TT=0)`. With `,nopte` the kernel adds `test mode nopte` to its
+boot line and `nopte` to its `window ... for pid` line.
 
 ### 1. ATC flush counters (0091)
 
@@ -55,8 +59,10 @@ macbox prints `kernel personality on (... flags 7f ...)` when
 (process switches), `flush_mm`, `range_full`, `range_paged` and
 `range_pages`, `page`, `all`, `kernel_full`, `kernel_paged` and
 `kernel_pages`, and the kernel cache pushes `kflush_line`, `kflush_page`,
-`kflush_all` and `kflush_skip`. It also shows `kernel_tt_end` and
-`macbox_tt_base`/`macbox_tt_owned`. The counters are global, unlocked,
+`kflush_all` and `kflush_skip`. `all` counts only `flush_tlb_all()`;
+a kernel range too large to flush page by page counts once, as
+`kernel_full`. It also shows `kernel_tt_end` and
+`macbox_tt_base`/`macbox_tt_owned`/`macbox_tt_nopte`. The counters are global, unlocked,
 32 bits, and wrap: read the file twice and subtract. They exist only with
 `CONFIG_M68040`.
 
@@ -114,20 +120,33 @@ would have used the undefined physical address field.
 ### 5. MacBox TT window (0095)
 
 A TT maps logical = physical in 16 MB blocks. Mac RAM starts at virtual 0
-in a MacBox and physical 0 to 16 MB holds the kernel, so the window covers
-the top of Mac RAM, the ROM and the PVSR trampolines. On System 7 the
-application partitions and the Process Manager heap sit at the top of RAM
-and the ROM directly after it, so the running application and the Toolbox
-ROM fall in the window. Low memory and the system heap stay on pages.
+in a MacBox and physical 0 to 16 MB holds the kernel, so the window can
+only cover the part of Mac RAM above 16 MB, plus the ROM and the PVSR
+trampolines that follow it. **A Mac of 16 MB or less cannot use it at
+all.** Finder-launched application Macs on the Quadra normally get 6 to
+8 MB (Speedometer ran with 6 MB on 21 December), so the launcher now
+sizes the first one to fill the window (below).
+
+On System 7 the Process Manager places application partitions at the
+top of RAM, so the running application should then fall in the window.
+That is inferred from how System 7 lays out memory; the QEMU check in
+[Testing done](#testing-done) samples the Mac's PC and A7, and the Quadra
+test plan repeats that during Speedometer's CPU test. Low memory, the
+trap tables and the system heap stay on pages in every case.
 
 Kernel (`arch/m68k/mac/macbox_tt.c`):
 
 - `macbox_tt=16M@<base>` (base a nonzero multiple of 16 MB, in RAM, clear
   of the kernel and the initrd) reserves the block in `setup_arch()`.
-- `/dev/macbox-tt` (root only) lets one process at a time `mmap` it,
-  `MAP_SHARED`, at exactly the base, all 16 MB. A second `open` or `mmap`
-  while it is held gives `EBUSY`. `mmap` zeroes the block and pushes the
-  caches.
+- `/dev/macbox-tt` (mode 0600) lets one process at a time `mmap` it,
+  `MAP_SHARED`, read/write/execute, at exactly the base, all 16 MB. The
+  `mmap` also needs `CAP_SYS_RAWIO`, because the mode is checked only at
+  `open`. A mapping without `PROT_WRITE` or `PROT_EXEC` is refused: the
+  TT has no execute bit, and it must never grant more than the page
+  tables. A second `open` or `mmap` while it is held gives `EBUSY`.
+- The block is zeroed and the caches pushed when the window is released,
+  and before its first owner, so the next owner (or `/dev/mem`) never
+  sees the last Mac's RAM.
 - While that mm runs, ITT0/DTT0 = base | enable | user mode | copyback
   (`0x01008020` at 16 MB). `switch_mm`/`activate_mm` load it for the owner
   and clear it for every other mm. No extra `pflush`: the page tables map
@@ -135,26 +154,78 @@ Kernel (`arch/m68k/mac/macbox_tt.c`):
 - The VMA cannot be split, moved, grown or have its protection changed.
   `fork` does not copy it. Ownership belongs to that one VMA, so the
   temporary copy a refused `mremap` builds cannot release it.
-- It is a PFN mapping, so `get_user_pages()` fails on it: O_DIRECT, shared
-  futexes, ptrace peeks and `/proc/PID/mem` cannot reach the window.
-  MacBox uses none of them on Mac RAM. (`vm_ops->access` is only called
-  with `HAVE_IOREMAP_PROT`, which m68k lacks.)
+- It is a PFN mapping, so `get_user_pages()` fails on it: O_DIRECT,
+  shared futexes, ptrace peeks and `/proc/PID/mem` cannot reach the
+  window. MacBox uses none of them on Mac RAM. (`vm_ops->access` is only
+  called with `HAVE_IOREMAP_PROT`, which m68k lacks.)
 - Dirty and accessed bits are not kept for window pages; nothing uses them.
+- **Test mode `macbox_tt=16M@<base>,nopte`**: the mapping gets no page
+  table entries, so a user access that the TT does not catch raises
+  SIGBUS. A Mac that runs in the window under `nopte` proves the TT is
+  engaged, which neither QEMU nor the leak check can show otherwise. It
+  also relies on `PTESTR` reporting a TT hit (MMUSR T) for the kernel
+  cache pushes; if `kflush_skip` climbs under `nopte` on the Quadra, the
+  68040 does not, and the Mac may then crash on stale instructions. Use
+  it for that check only, not for timing.
 
 macbox (`main_macbox.cpp`, `pvsr_macbox.cpp`):
 
 - It opens the device before the sandbox, unless `MACBOX_TT=0` or a
   snapshot is being restored (the snapshot maps RAM itself). No device
-  means a kernel without the parameter: nothing is printed.
+  means a kernel without the parameter: nothing is printed. The sandbox's
+  other processes (`macbox-ns`, `macbox-init`, the Linux Terminal helper,
+  the seccomp probe) close the descriptor at once
+  (`MacboxSandboxMacOnlyFd`), and the Mac closes it after its `mmap`.
 - It uses the window only if `base < RAMSize` and
   `RAMSize + 1 MB + 64 KB <= base + 16 MB`, which is 16 < RAMSize <= 30 MB
   for the window at 16 MB. Then 0 to base is anonymous memory and the
   window holds the rest of RAM, the ROM (read with `pread`, not mapped
   from the file) and the PVSR area.
+- **Bus errors past the PVSR area.** The TT maps all 16 MB. Without the
+  window, a Mac access past the PVSR area faulted and became a bus error
+  in the Mac. With it, the rest of the window reads zeroes. A 30 MB Mac
+  leaves 0x1f10000 to 0x1ffffff (under 1 MB) that way; the startup line
+  names the range:
+  `TT window 0x1000000-0x1ffffff: Mac RAM 16-30 MB, ROM and PVSR without
+  ATC misses; 0x1f10000-0x1ffffff is zeroed memory, not a bus error`.
+  No program is known to depend on that bus error.
 - On `EBUSY`, a size that does not fit, or any failure, it keeps the old
   layout and logs one line. A second Mac therefore runs normally.
 - `cacheflush()` calls are split at the window's base, because the
   system call wants each range inside one mapping.
+
+Sizing (`desk box-resolve`, used by `macbox-local` and `macbox-app`):
+when `/proc/m68k_atc` shows a reserved window that no Mac holds, an
+application Mac on automatic size (no size set in MacBox Settings, no
+default size, a `SIZE` resource known) gets base + 14 MB: **30 MB** for
+the window at 16 MB. That fills the reserved block, which would
+otherwise sit unused, and leaves the smallest unmapped-to-zeroes gap.
+The installer's warm Mac and Macs given a size by hand are left alone;
+a size of 17 to 30 MB set by hand uses the window too. The first such
+Mac to start takes the window. A second one, started while the first
+runs, gets its normal size. `MACBOX_TT=0` does not change the size, so
+the comparison in the test plan is 30 MB against 30 MB.
+
+The lower 16 MB of such a Mac are ordinary anonymous pages, which Linux
+fills only where Mac OS writes. On the 48 MB Quadra with the window
+reserved, Linux has about 30 MB; the QEMU figure for the Mac's resident
+size is in [Testing done](#testing-done). Watch `/proc/meminfo` and the
+OOM killer on the Quadra.
+
+Switches for Finder-launched Macs: `doas` clears the environment, so
+`macbox-local` takes `MACBOX_TT` and `MACBOX_KFLUSH` (0 or 1) from the
+kernel command line (`/proc/1/environ`), and then from
+`/run/macbox-switches` if root owns it and nobody else may write it.
+That file changes them for the next launch without a reboot:
+
+```sh
+echo MACBOX_TT=0 | doas tee /run/macbox-switches        # window off
+printf 'MACBOX_TT=1\nMACBOX_KFLUSH=0\n' | doas tee /run/macbox-switches
+doas rm /run/macbox-switches                             # defaults
+```
+
+`macbox-app` reads the same file (it already passed every `MACBOX_`
+setting from the command line).
 
 `speedprobe -a -T` runs the ATC curves inside the window, and
 `speedprobe -L BASE -T` holds the window while a second
@@ -162,8 +233,7 @@ macbox (`main_macbox.cpp`, `pvsr_macbox.cpp`):
 sees it.
 
 On a 48 MB Quadra the block is gone from Linux for the whole boot. Run
-the benchmark with the desktop, the Finder and one 24 MB Mac only, and
-watch `/proc/meminfo` and the OOM killer.
+the benchmark with the desktop, the Finder and the one windowed Mac only.
 
 ## Facts this relies on
 
@@ -194,8 +264,9 @@ numbers are trusted:
 - The ATC has 16 sets of 4 ways.
 
 QEMU implements the TT registers, so QEMU checks the logic. It has no ATC
-and no caches, so it gives no timing, and it cannot show that a user TT
-is actually engaged (the page tables give the same result).
+and no caches, so it gives no timing. With page tables present it cannot
+show that a user TT is engaged (they give the same result); the `nopte`
+test mode can, on QEMU and on the Quadra.
 
 ## Not built
 
@@ -212,48 +283,95 @@ is actually engaged (the page tables give the same result).
 
 ## Testing done
 
+Nothing has run on a real Mac. QEMU q800 checks function only: it has
+no ATC and no caches, so no figure from it is a timing.
+
 Host (`make -C tools/speed test`): `kflush-test` checks the range logic
 of `macos_flush_user_040()` on 800,000 ranges, including empty, wrapping,
 non-resident and TT-hit cases.
 
 Build: the Quadra profile (`M68K_PROFILE=quadra`, 040 only) and the
-portable kernel (030 and 040) compile without warnings in the touched
-files. `tools/speed/check-mactrap-extable.py` passes (0 missing entries).
-The full patch set reverse-applies and applies in order.
+portable kernel (030 and 040) compile without warnings.
+`tools/speed/check-mactrap-extable.py` passes (0 missing entries).
 
-QEMU q800 (68040, function only; logs in `out/quadra-mmu/` of the
-worktree):
+QEMU q800, second round (after the review fixes; logs in `out/quadra-mmu/`
+of the worktree, `r2-*`, `r3-*`, `r4-*`):
 
 | Boot options | Checks |
 |---|---|
-| none | `personality_test` all pass, including the new F_KFLUSH section (flag rules, `$7130` in the kernel, CPUSHL/CPUSHP/CINVL through A0 to A7, 2000 rounds of patched code); `tlb-torture` 20 s pass; `speedprobe -L` pass |
-| `m68k_ktt=wt m68k_tlb_pages=0` | window `0003a000` on; ranged flush off (`range_paged` 0); `personality_test`, `tlb-torture` pass; Ethernet (DMA) works |
-| `m68k_ktt=wt`, 48 MB | `VmallocTotal` shows vmalloc starting at 64 MB |
-| `macbox_tt=16M@16M m68k_ktt=wt` | window reserved, kernel TT logged off; `tt-window-test` passes (EINVAL/EBUSY rules, refused mprotect/munmap/mremap, the fork child faults on the window, zeroed for the next owner, another process at the same addresses passes `-L`); `speedprobe -L -T` with a parallel `-L` both pass |
-| `macbox_tt=16M@16M`, System 7.5.3 | MacBox with 24 MB boots to the Finder with RAM 16 to 24 MB, ROM and PVSR in the window, flags 7f; ownership drops when it quits; a MacBox started while `speedprobe -T` holds the window logs `EBUSY` and uses the old layout; `MACBOX_TT=0 MACBOX_KFLUSH=0` gives the old layout and flags 3f |
+| none | `personality_test` all pass; `tlb-torture` 20 s pass; `range_paged` counts; an 8 MB Mac boots to the Finder with flags 7f, and `MACBOX_KFLUSH=0` gives flags 3f |
+| `m68k_tlb_pages=0` | ranged flush logged off, `range_paged` stays 0; `personality_test`, `tlb-torture` pass |
+| `m68k_ktt=wt` | `0003a000` window logged; `personality_test`, `tlb-torture` pass |
+| `macbox_tt=16M@16M` | `tt-window-test` passes all 25 checks (26 under `nopte`), including the new ones: no `PROT_WRITE` or `PROT_EXEC`, EINVAL; an open descriptor without `CAP_SYS_RAWIO`, EPERM; an owner killed by SIGKILL, and one that execs, release the window. `box-resolve` gives 30 MB while the window is free, 6 MB while it is held, 5 MB for the installer's key. System 7.5.3 with 30 MB boots to the Finder in the window; its Finder's A7 is 0x1dd4exx in all 20 samples (in the window; the PC samples were all in the host idle wait). The Mac's resident size is 2.9 MB of 38.5 MB mapped. No process holds `/dev/macbox-tt` while it runs. `speedprobe -L 1000000 -M 16` as another process passes (the Finder was idle, so this is a weak check). Ownership drops on quit; `MACBOX_TT=0` gives the old layout at 30 MB; `MACBOX_KFLUSH=0` gives flags 3f and no new `kflush_line` |
+| `macbox_tt=16M@16M,nopte` | `tt-window-test` passes, including "the owner reads and writes the window, so the TT is engaged"; System 7.5.3 with 30 MB boots to the Finder with no page table entries in the window, so QEMU serves it through the TT; `kflush_skip` stays 0, so QEMU's `PTESTR` reports TT hits |
+
+The first QEMU round of the `nopte` mode found a bug in it (the `mmap`
+returned EBUSY and left the window owned); it is fixed and the round
+above passed. It also showed that a Mac samples its boot stack at half of
+RAM (0xf0f9xx at 30 MB) until the Finder runs.
 
 Not tested: anything on a real Mac (the Quadra, the 68030 machines), any
-timing, snapshot save from a TT Mac and restore, two Macs both wanting the
-window, memory pressure on 48 MB, and the 68060.
+timing, snapshot save from a windowed Mac and restore, two Macs racing
+for the window, memory pressure on 48 MB, Speedometer itself (not on the
+QEMU disk), and the 68060.
 
 ## How to measure
 
-One kernel serves every case. Follow the
-[test plan](quadra-mmu-test-plan.md) for each:
+One kernel serves every case: the switches are boot parameters and
+MacBox environment settings. The [test plan](quadra-mmu-test-plan.md)
+gives the steps and the order; in short:
 
-1. Baseline: `m68k_tlb_pages=0`, no `m68k_ktt`, no `macbox_tt`,
+1. First, on the current switches, read `/proc/m68k_atc` and the Mac's
+   trap counters before and after Speedometer's CPU test. They say
+   whether ATC flushes, traps or BlockMove flushes are frequent enough to
+   matter at all (see the bound below).
+2. Baseline: `m68k_tlb_pages=0`, no `m68k_ktt`, no `macbox_tt`,
    `MACBOX_KFLUSH=0`.
-2. Then one at a time: the ranged flush (drop `m68k_tlb_pages=0`);
-   `MACBOX_KFLUSH` on; `m68k_ktt=wt`; and a reboot with
-   `macbox_tt=16M@16M` and a 24 MB Mac, `MACBOX_TT=1` against
-   `MACBOX_TT=0`.
+3. Then one at a time: the ranged flush (drop `m68k_tlb_pages=0`);
+   `MACBOX_KFLUSH` on; `m68k_ktt=wt`; and a boot with
+   `macbox_tt=16M@16M`, comparing a 30 MB Speedometer with
+   `MACBOX_TT=1` against the same 30 MB Mac with `MACBOX_TT=0` on the same
+   boot.
 
 Record Speedometer CPU and Graphics (target CPU 0.64 or more; a change of
 0.02 or less is noise), `speedprobe -a` (and `-T -a`), `/proc/m68k_atc`
 and the trap counters over the CPU test, the clock check, and the safety
 list. A rollback kernel stays installed.
 
-Together these plausibly recover 5 to 20% of CPU time, assuming a 35-cycle
-miss, 5 to 10 kernel ATC entries per trap, and the trap and BlockMove rates
-still being measured. They cannot recover time the Mac never gets: if 0.53
-barely moves with every switch on, the gap is in scheduling or timing.
+### What to expect
+
+An upper bound from rates already measured on the Quadra: 30 to 80
+process switches a second, each followed by at most 128 refills of about
+35 cycles (4,500 cycles), is 0.5 to 1.5% of a 24.3 MHz 68040. About 700
+traps a second at idle, each evicting 5 to 10 entries, is about 1% more.
+So ATC refills after switches and traps cost about 1 to 2.5%, and
+switches 2 to 4 can win back at most that much.
+
+More is possible only if Speedometer's CPU test touches more than
+256 KB at a time (then every access past the ATC's reach misses, and only
+the window helps), or if trap, switch or flush rates during the test are
+an order of magnitude above idle. Step 1 above and `speedprobe -a` show
+which. If neither holds, these changes will not take CPU from 0.53 to
+0.64, and the gap is in scheduling, timing or the Mac's clock. The 35
+cycles per miss is an assumption until `speedprobe -a` measures it.
+
+## Review findings
+
+Three reviews of the first version (kernel correctness, security and
+isolation, MacBox and expected effect) found these. All but one are
+fixed.
+
+| Finding | Outcome |
+|---|---|
+| The window could never serve the Speedometer Mac: app Macs get 6 to 8 MB and the window needs 17 to 30 MB | Fixed: `box-resolve` gives the first application Mac on automatic size 30 MB while the window is free (section 5) |
+| `MACBOX_TT` and `MACBOX_KFLUSH` did not reach Finder-launched Macs (doas clears the environment) | Fixed: `macbox-local` takes them from the command line and `/run/macbox-switches`; `macbox-app` reads the file too |
+| The plan did not control which Mac owns the window | Fixed in the test plan: launch order, 30 MB against 30 MB on one boot, record `macbox_tt_owned` and the TT line |
+| "The running application falls in the window" was stated as fact | Marked as inferred. On QEMU the idle Finder's stack sits in the window (A7 at 29.8 MB); the plan repeats the samples during Speedometer's CPU test |
+| The 5 to 20% estimate had no bound | Replaced by the bound above |
+| The test plan was stale (cases A/B/C, boot lines, the §4 row, the walker claim) | Rewritten for the five switches |
+| The leak check passes falsely if the Mac does not write; nothing proved the TT is engaged | `nopte` test mode added; the plan runs `-L` while the windowed Mac runs its CPU tests |
+| The `/dev/macbox-tt` descriptor leaked into `macbox-ns`, `macbox-init` and the pty helper; `mmap` checked no privilege | Fixed: those processes close it (`MacboxSandboxMacOnlyFd`); `mmap` needs `CAP_SYS_RAWIO` |
+| The TT ignored the mapping's protection | Fixed: only read/write/execute mappings are accepted |
+| Accesses past the PVSR area read zeroes instead of a bus error | Not changed: the TT cannot be narrower than 16 MB. Documented, the startup line names the range, and the 30 MB size keeps it under 1 MB |
+| The last owner's RAM stayed in the block until the next `mmap` | Fixed: zeroed at release |
+| `kernel_full` was also counted as `all` | Fixed: counted once |
