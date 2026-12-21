@@ -73,6 +73,7 @@ static int active_bits;				// under pass_lock; 0 = native
 static volatile int active_bits_now;		// the same, for readers without the lock
 static uint32 active_stride;
 static bool repaint;				// under pass_lock: write every row
+static bool held;				// under pass_lock: ShadowHold, the thread writes nothing
 static volatile int resting;			// the thread is on a long interval: ShadowPoke wakes it
 static volatile int poked;
 static shadow_map map;				// the thread's (and ShadowSwitch's, under pass_lock)
@@ -117,6 +118,28 @@ static void log_stats(void)		// pass_lock held, leaving a shadow depth
 	       (unsigned)(stats.busy_ns / stats.passes / 1000), 100.0 * stats.busy_ns / total);
 }
 
+// One pass: the Mac's new colours if there are any, then every changed row
+// (pass_lock held, a shadow depth). Returns the surface rows written.
+static int shadow_pass(void)
+{
+	if (surf.bpp != 8) {
+		uint8 rgb[sizeof pal_rgb];
+		pthread_mutex_lock(&pal_lock);
+		bool fresh = pal_new;
+		pal_new = false;
+		if (fresh) memcpy(rgb, pal_rgb, sizeof rgb);
+		pthread_mutex_unlock(&pal_lock);
+		if (fresh) {
+			load_colors(rgb);
+			repaint = true;
+		}
+	}
+	int rows = shadow_update(&map, shadow_buf, prev_buf, active_stride, surf.base, surf.stride,
+	                         surf.width, surf.height, repaint);
+	repaint = false;
+	return rows;
+}
+
 static void *shadow_func(void *arg)
 {
 	sigset_t set;
@@ -128,27 +151,15 @@ static void *shadow_func(void *arg)
 	int64 idle_ns = 0;			// grows while nothing changes
 	pthread_mutex_lock(&pass_lock);
 	while (!cancel) {
-		if (!active_bits) {		// native depth: nothing to do until a switch
+		// Native depth: nothing to do until a switch. Held: the screen is
+		// somebody else's until ShadowHold(false).
+		if (!active_bits || held) {
 			pthread_cond_wait(&pass_wake, &pass_lock);
 			idle_ns = 0;
 			continue;
 		}
 		int64 t0 = now_ns();
-		if (surf.bpp != 8) {
-			uint8 rgb[sizeof pal_rgb];
-			pthread_mutex_lock(&pal_lock);
-			bool fresh = pal_new;
-			pal_new = false;
-			if (fresh) memcpy(rgb, pal_rgb, sizeof rgb);
-			pthread_mutex_unlock(&pal_lock);
-			if (fresh) {
-				load_colors(rgb);
-				repaint = true;
-			}
-		}
-		int rows = shadow_update(&map, shadow_buf, prev_buf, active_stride, surf.base, surf.stride,
-		                         surf.width, surf.height, repaint);
-		repaint = false;
+		int rows = shadow_pass();
 		int64 ns = now_ns() - t0;
 		stats.passes++;
 		stats.busy_ns += ns;
@@ -312,6 +323,27 @@ void ShadowPoke(void)
 		pthread_cond_signal(&pass_wake);
 		pthread_mutex_unlock(&pass_lock);
 	}
+}
+
+// Another process draws on the real screen and puts back what was there
+// (the Linux Terminal's question, sandbox_macbox.cpp); the Mac thread is the
+// caller and waits meanwhile. on: bring the screen up to date, so that the
+// other process saves the Mac's current picture, and stop the thread. off:
+// write the whole screen again, whatever was left on it.
+void ShadowHold(bool on)
+{
+	if (!shadow_buf)
+		return;
+	pthread_mutex_lock(&pass_lock);
+	if (on && !held) {
+		if (active_bits) shadow_pass();
+		held = true;
+	} else if (!on && held) {
+		held = false;
+		repaint = true;
+		pthread_cond_signal(&pass_wake);
+	}
+	pthread_mutex_unlock(&pass_lock);
 }
 
 int ShadowDepth(void)

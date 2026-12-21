@@ -39,6 +39,11 @@ bool ShadowPalette(const uint8 *pal, int num);
 // A key or the mouse: the Mac is about to draw, look again soon (any thread)
 void ShadowPoke(void);
 
+// Around another process's drawing on the real screen (the Mac thread, which
+// waits in between): true brings the screen up to date and stops the copying,
+// false starts it again with the whole screen. Nothing at the native depth.
+void ShadowHold(bool on);
+
 // Bits per pixel of the shadow depth the Mac is in; 0 at the native depth
 int ShadowDepth(void);
 
