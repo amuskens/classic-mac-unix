@@ -56,6 +56,7 @@
 #include "printconf.h"
 #include "clip.h"
 #include "route.h"
+#include "launch_boost.h"
 
 static pid_t spawn_argv(char *const argv[]);
 
@@ -73,6 +74,7 @@ typedef struct Client {
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
 	int verified_mac, manage_nice, launch_nice, applied_nice, policy;
 	int was_front, was_exclusive;
+	LaunchBoost boost;	/* favoured while its app window starts (launch_boost.h) */
 	uint32_t dropped;	/* events the client did not read in time */
 	struct desk_pcm pcm[3];
 	unsigned queued, next;
@@ -844,15 +846,117 @@ void box_priority_changed(void)
 	priority_dirty = 1;
 }
 
+/* Launch boost counters, in the stats dump: boosts started, ended by the
+ * window being shown, by the time limit, by the window going away before
+ * it was shown, and by the off switch. */
+static struct { unsigned started, shown, timeout, gone, off; } launch_boosts;
+
+/* The off switch, looked at no more than once a second (it is read on
+ * every main-loop pass while a Mac launches), so it also ends a running
+ * boost. */
+static int launch_boost_enabled(uint32_t now)
+{
+	static int enabled;
+	static uint32_t checked;
+	static int known;
+	if (!known || now - checked >= 1000) {
+		enabled = !getenv("DESK_NO_LAUNCH_BOOST") && access("/etc/desk/no-launch-boost", F_OK) != 0;
+		checked = now;
+		known = 1;
+	}
+	return enabled;
+}
+
+/* At the end of a boost, return the Mac's helper threads that inherited
+ * the boost nice (created while it ran) to the launch nice; mac_priority
+ * handles the main thread. Checked against the original socket peer like
+ * mac_priority, so a reused PID is never touched. Returns the number of
+ * threads reniced. */
+static int launch_boost_reset_threads(Client *c)
+{
+	int fd, n = 0;
+	socklen_t len = sizeof fd;
+	if (getsockopt(c->fd, SOL_SOCKET, SO_PEERPIDFD, &fd, &len) < 0) return 0;
+	struct pollfd peer = { fd, POLLIN, 0 };
+	char path[40];
+	snprintf(path, sizeof path, "/proc/%d/task", (int)c->pid);
+	DIR *d = poll(&peer, 1, 0) == 0 ? opendir(path) : NULL;
+	if (d) {
+		struct dirent *e;
+		while ((e = readdir(d))) {
+			int tid = atoi(e->d_name);
+			if (tid <= 0 || tid == c->pid) continue;
+			errno = 0;
+			int cur = getpriority(PRIO_PROCESS, tid);
+			if (cur == -1 && errno) continue;
+			int want = launch_boost_thread_nice(cur, c->launch_nice);
+			if (want == cur) continue;
+			if (!setpriority(PRIO_PROCESS, tid, want)) n++;
+			else if (errno != ESRCH)
+				LOG("MacBox pid %d thread %d cannot set nice %d: %s", c->pid, tid, want, strerror(errno));
+		}
+		closedir(d);
+	}
+	close(fd);
+	return n;
+}
+
+/* From creation until the desktop shows it, an app Mac's emulation thread
+ * runs at LAUNCH_BOOST_NICE, in front or behind, and nothing else here
+ * changes its priority. Returns whether the Mac is boosted now. */
+static int launch_boost(Win *w, uint32_t now)
+{
+	Client *c = w->cl;
+	if (!(w->flags & DESK_WF_APP) || c->boost.state == BOOST_DONE) return 0;
+	int starting = w->phase == WM_STARTING;
+	int enabled = starting ? launch_boost_enabled(now) : 1, event;
+	int on = launch_boost_step(&c->boost, enabled, starting, now, &event);
+	if (event == BOOST_EV_START) {
+		launch_boosts.started++;
+		LOG("launch boost: MacBox pid %d \"%s\" nice %d until its window is shown (at most %d s)",
+		    c->pid, w->title, LAUNCH_BOOST_NICE, LAUNCH_BOOST_MS / 1000);
+	} else if (event != BOOST_EV_NONE) {
+		const char *why = "the off switch";
+		if (event == BOOST_EV_TIMEOUT) { launch_boosts.timeout++; why = "the time limit"; }
+		else if (event == BOOST_EV_OFF) launch_boosts.off++;
+		else if (w->phase == WM_VISIBLE) { launch_boosts.shown++; why = "window shown"; }
+		else { launch_boosts.gone++; why = "window not shown"; }
+		/* Back to the launch nice, then let the normal rules below
+		 * decide afresh as if focus had just changed. */
+		mac_priority(w, c->launch_nice);
+		int threads = launch_boost_reset_threads(c);
+		LOG("launch boost: MacBox pid %d \"%s\" ended after %u ms (%s), %d helper threads reset; "
+		    "%u started, %u shown, %u timed out",
+		    c->pid, w->title, now - c->boost.since, why, threads, launch_boosts.started,
+		    launch_boosts.shown, launch_boosts.timeout);
+		c->was_front = -1;
+	}
+	if (on) mac_priority(w, LAUNCH_BOOST_NICE);
+	return on;
+}
+
+/* For the poll timeout: when the next running boost times out. */
+static int launch_boost_timeout(uint32_t now, int timeout)
+{
+	for (int i = 0; i < wm_nwins; i++) {
+		Client *c = wm_wins[i]->cl;
+		int t = c && c->manage_nice ? launch_boost_wait(&c->boost, now) : -1;
+		if (t >= 0 && (timeout < 0 || t < timeout)) timeout = t;
+	}
+	return timeout;
+}
+
 static void update_mac_priority(void)
 {
 	static int defaults;
 	Win *front = wm_active_mac();
+	uint32_t now = now_ms();
 	if (priority_dirty) defaults = box_priority(sess_uid, NULL);
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		Client *c = w->cl;
 		if (!c || !c->manage_nice || !(w->flags & DESK_WF_RAW)) continue;
+		if (launch_boost(w, now)) continue;
 		/* A Space can be added without changing focus, or removed
 		 * while hidden. Cache the effective mode separately per Mac. */
 		int active = w == front;
@@ -887,6 +991,13 @@ static void log_mouse_queue(void)
 static void destroy_client_window(Win *w)
 {
 	if (w->cl && w->cl->manage_nice) mac_priority(w, w->cl->launch_nice);
+	if (w->cl && w->cl->boost.state == BOOST_ON) {
+		w->cl->boost.state = BOOST_DONE;
+		launch_boosts.gone++;
+		int threads = launch_boost_reset_threads(w->cl);
+		LOG("launch boost: MacBox pid %d \"%s\" ended after %u ms (window closed), %d helper threads reset",
+		    w->cl->pid, w->title, now_ms() - w->cl->boost.since, threads);
+	}
 	if (w->polls && verbose) log_mouse_queue();
 	if (w->polls)
 		LOG("window \"%s\" closed: %u polls, %u us average, %u rows copied, %u page polls, %u clean, %u direct rows",
@@ -2259,6 +2370,8 @@ static void dump_stats(void)
 		if (clients[i])
 			LOG("  client %s pid %d rss %ld K dropped %u", clients[i]->name, clients[i]->pid,
 			    rss_kb(clients[i]->pid), clients[i]->dropped);
+	LOG("  launch boosts: %u started, %u shown, %u timed out, %u closed unshown, %u switched off",
+	    launch_boosts.started, launch_boosts.shown, launch_boosts.timeout, launch_boosts.gone, launch_boosts.off);
 }
 
 /* ---------------------------------------------------------------- main */
@@ -2413,7 +2526,7 @@ int desk_server_main(int argc, char **argv)
 			if (timeout < 0 || t < timeout) timeout = t;
 		}
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
-		timeout = input_timeout(now, timeout);
+		timeout = input_timeout(now, launch_boost_timeout(now, timeout));
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
 		/* Service physical events before reaping children, reading
@@ -2476,7 +2589,9 @@ int desk_server_main(int argc, char **argv)
 	}
 	for (int i = 0; i < wm_nwins; i++) {
 		Client *c = wm_wins[i]->cl;
-		if (c && c->manage_nice) mac_priority(wm_wins[i], c->launch_nice);
+		if (!c || !c->manage_nice) continue;
+		mac_priority(wm_wins[i], c->launch_nice);
+		if (c->boost.state == BOOST_ON) launch_boost_reset_threads(c);
 	}
 	remote_apply(0);
 	LOG("quitting");

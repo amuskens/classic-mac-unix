@@ -677,25 +677,20 @@ void TimerInterrupt(void)
 
 
 #ifdef MACBOX
+#include "tick_clock.h"
 // Called only by the Mac thread at SynchIdleTime. Keep the next enabled
 // Time Manager task's deadline in its own clock domain. Choose whole
 // periods that end before it, without a 64-bit divide on this path.
 unsigned MacboxIdlePeriods(unsigned maximum, int32 period)
 {
-	TMDesc *first = NULL;
-	for (TMDesc *d = tmDescList; d; d = d->next)
-		if ((ReadMacInt16(d->task + qType) & 0x8000) &&
-		    (!first || timer_cmp_time(d->wakeup, first->wakeup) < 0))
-			first = d;
-	if (!first) return maximum;
 	tm_time_t now;
 	timer_current_time(now);
-	int64 sec = (int64)first->wakeup.tv_sec - now.tv_sec;
-	if (sec < 0) return 1;
-	if (sec > 1) return maximum;
-	int32 ns = (int32)sec * 1000000000 + first->wakeup.tv_nsec - now.tv_nsec;
-	while (maximum > 1 && ns < (int32)maximum * period) --maximum;
-	return maximum;
+	// Overdue tasks are left out (tick_clock.h, IdleDeadline).
+	IdleDeadline next;
+	for (TMDesc *d = tmDescList; d; d = d->next)
+		if (ReadMacInt16(d->task + qType) & 0x8000)
+			next.task((int64)d->wakeup.tv_sec - now.tv_sec, (int32)(d->wakeup.tv_nsec - now.tv_nsec));
+	return next.periods(maximum, period);
 }
 #endif
 

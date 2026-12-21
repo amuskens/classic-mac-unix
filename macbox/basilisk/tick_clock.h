@@ -34,15 +34,32 @@ struct TickDeadline {
 // elapsed time. Count periods under the same lock as the 60 Hz flag.
 // Only the Mac thread takes them, once per actual VBL service.
 struct PendingTicks {
-	uint32_t periods = 0;
+	uint32_t periods = 0, slept = 0;
 	bool elapsed = true;
 
-	void post(uint32_t count = 1) { periods += count; }
+	// One post of several periods is an idle pause that the tick thread
+	// shared (main_macbox.cpp). Posts that pile up one by one behind a
+	// masked interrupt belong to a busy Mac.
+	void post(uint32_t count = 1)
+	{
+		periods += count;
+		if (count > 1) slept += count - 1;
+	}
 	uint32_t take()
 	{
 		uint32_t n = periods;
 		periods = 0;
 		return elapsed ? n : 1;
+	}
+	// How often to run the VBL queue for the periods just taken: once,
+	// plus once for every period slept through, so that a task counting
+	// vertical blanks keeps its rate across pauses. A busy Mac that fell
+	// behind gets one service, as before. Call before take().
+	uint32_t vbl_services()
+	{
+		uint32_t n = elapsed ? slept : 0;
+		slept = 0;
+		return 1 + (n < 8 ? n : 8);
 	}
 };
 
@@ -58,4 +75,34 @@ static inline unsigned tick_periods_due(int64_t now, int64_t &next,
 	}
 	return count;
 }
+// How many whole 60 Hz periods an idle wait may cover before the next
+// Time Manager deadline (timer.cpp, MacboxIdlePeriods). Feed it each
+// active task's time to its wakeup, split as whole seconds and leftover
+// nanoseconds the way two timespecs subtract. A task that is already due
+// limits nothing: macbox uses PRECISE_TIMING_POSIX, so Basilisk's timer
+// thread fires Time Manager tasks through SetInterruptFlag(INTFLAG_TIMER),
+// which wakes any idle wait (MacboxWakeOnInput), and wait_for_input does
+// not sleep while that flag is pending. Why such a task sits overdue at
+// the idle point is not known (open in docs/quadra-speed.md). On the Quadra one task in every Finder-launched Mac was always
+// 30 to 520 ms overdue at the idle point, and counting it kept every
+// background pause and every foreground batch at zero
+// (docs/quadra-speed.md). No 64-bit multiply or divide on this path.
+struct IdleDeadline {
+	int32_t first = -1;	// ns to the earliest future deadline, -1 for none
+
+	void task(int64_t sec, int32_t nsec)
+	{
+		if (sec > 1) return;		// two seconds or more: limits nothing
+		if (sec < -1) return;		// long overdue
+		int32_t ns = (int32_t)sec * 1000000000 + nsec;	// within +-2e9
+		if (ns <= 0) return;		// due now or overdue
+		if (first < 0 || ns < first) first = ns;
+	}
+	unsigned periods(unsigned maximum, int32_t period) const
+	{
+		if (first < 0) return maximum;
+		while (maximum > 1 && first < (int32_t)maximum * period) --maximum;
+		return maximum;
+	}
+};
 #endif

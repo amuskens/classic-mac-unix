@@ -43,6 +43,7 @@ using std::vector;
 #include "keymap_adb.h"
 #include "snapshot.h"
 #include "video_shadow.h"
+#include "background.h"
 #include "../../desktop/src/deskproto.h"
 
 // main_macbox.cpp's tick-thread watchdog, where it exists (weak: this file
@@ -261,6 +262,10 @@ static bool setup_front()
 	       !memcmp(name, target + 1, len - 6);
 }
 static int app_ready;  // an application idle, a startup dialog or crash recovery
+// The desktop shows an app Mac's window at its first active layout. Until
+// then the Mac is still launching and never pauses in the background
+// (DeskCanNap): the launch must not be slower than with no pause at all.
+static int window_shown, shapes_on;
 
 // Read only bounded, individual values. QuickDraw may dispose a handle or
 // move a window while the input thread is sampling the Mac's RAM.
@@ -418,6 +423,7 @@ static void publish_shape()
 		if (!reported && m.h.type == DESK_SHAPE && m.count && !m.closing) {
 			printf("macbox: desktop: sent first active window layout (%u regions)\n", (unsigned)m.count);
 			reported = true;
+			__atomic_store_n(&window_shown, 1, __ATOMIC_RELEASE);
 		}
 		last = m;
 	}
@@ -439,6 +445,7 @@ static void *desk_input_func(void *arg)
 	static uint8 msg[DESK_CLIP_MSG_MAX + 4] __attribute__((aligned(4)));
 	vector<uint8> clip;
 	const bool shapes = integrated && !getenv("MACBOX_PRELOAD");
+	__atomic_store_n(&shapes_on, shapes, __ATOMIC_RELEASE);
 	unsigned buttons = 0;
 	bool keys[KEY_MAX + 1] = {};
 	unsigned held = 0;
@@ -925,12 +932,26 @@ bool DeskSnapshotNative(void)
 	return true;
 }
 
+// Whose idle visit may pause a background Mac: the target's, and beside a
+// Finder-launched target the two processes that always run with it.
+bool DeskIdleContext(void)
+{
+	return target_front() || (target[0] && background_idle_helper(Mac2HostAddr(0x910)));
+}
+
 // Only an idle, fully started app Mac can nap. Never delay a close request.
+// A Mac whose window the desktop has not shown yet is still launching: no
+// pause, unless no window comes for three minutes (an application with no
+// window of its own). Only the Mac thread calls this.
 bool DeskCanNap(void)
 {
-	return integrated && __atomic_load_n(&desk_background, __ATOMIC_RELAXED) &&
-	       __atomic_load_n(&app_ready, __ATOMIC_ACQUIRE) && !desk_cancel &&
-	       !desk_close_pending && !desk_close_stage;
+	if (!(integrated && __atomic_load_n(&desk_background, __ATOMIC_RELAXED) &&
+	      __atomic_load_n(&app_ready, __ATOMIC_ACQUIRE) && !desk_cancel &&
+	      !desk_close_pending && !desk_close_stage))
+		return false;
+	static LaunchNap launch;
+	return launch.allowed(__atomic_load_n(&shapes_on, __ATOMIC_ACQUIRE),
+	                      __atomic_load_n(&window_shown, __ATOMIC_ACQUIRE), ReadMacInt32(0x16a));
 }
 
 bool DeskQuietTarget(void)

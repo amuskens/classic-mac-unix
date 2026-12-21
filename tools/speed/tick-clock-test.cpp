@@ -2,6 +2,7 @@
 #include "../../macbox/basilisk/tick_clock.h"
 #include "../../macbox/basilisk/background.h"
 #include <cassert>
+#include <cstring>
 #include <initializer_list>
 
 static void check(TickDeadline &deadline, int64_t when)
@@ -53,6 +54,162 @@ int main()
 	assert(!idle.ready(true, 5, idle.resumed+3)); // work between idle calls
 	assert(!idle.ready(false, 5, idle.resumed+4));
 	assert(!idle.visits);
+
+	// A Mac started from the Finder: the application, the Finder and the
+	// Linux Toolbox agent all reach the idle point. About 50 visits a
+	// second, the agent's every 15 ticks and the Finder's every 60.
+	{
+		const uint8_t app[] = "\5Quill", finder[] = "\6Finder", agent[] = "\15Linux Toolbox",
+			other[] = "\6Helper", near[] = "\6finder";
+		assert(background_idle_helper(finder) && background_idle_helper(agent));
+		assert(!background_idle_helper(app) && !background_idle_helper(other));
+		assert(!background_idle_helper(near) && !background_idle_helper((const uint8_t *)"\5Linux Toolbox"));
+		// `strict` is the rule of before: only the application's own
+		// visits were eligible, so the others restarted the grace. A
+		// visit takes 1.2 ticks, or the 7 of a pause.
+		for (bool strict : { true, false }) {
+			BackgroundIdle bg = {};
+			unsigned pauses = 0, visits = 0, foreign = 0, slept = 0;
+			const uint32_t first = UINT32_MAX - 300;
+			uint32_t tick = first, agent_due = tick, finder_due = tick + 7;
+			for (; visits < 1000 && int32_t(tick) < 1200; ++visits) {
+				const uint8_t *who = app;
+				if (int32_t(tick - agent_due) >= 0) {
+					who = agent;
+					agent_due = tick + 15;
+				} else if (int32_t(tick - finder_due) >= 0) {
+					who = finder;
+					finder_due = tick + 60;
+				} else if (visits % 97 == 50) {
+					who = other;
+				}
+				bool context = who == app || (!strict && background_idle_helper(who));
+				bool pause = bg.ready(strict ? who == app : true, 0, 0, tick) && context;
+				if (pause && who == other) ++foreign;
+				if (pause) {
+					++pauses;
+					slept += 6;
+				}
+				tick += pause ? 7 : visits % 5 ? 1 : 2;
+			}
+			assert(!foreign);
+			// About 20 s. Before: one pause a second at best, an
+			// eighth of the time. Now: about six sevenths of it.
+			uint32_t ticks = tick - first;
+			if (strict) assert(slept * 6 < ticks);
+			else assert(pauses > visits * 9 / 10 && slept * 5 > ticks * 4);
+		}
+		// Input, a new event or work for more than 20 ticks still restart it.
+		BackgroundIdle bg = {};
+		assert(!bg.ready(false, 0, 0, 0));
+		for (uint32_t t = 1; t <= 12; ++t) assert(bg.ready(true, 0, 0, t) == (t == 12));
+		assert(!bg.ready(true, 0, 1, 13));
+		for (uint32_t t = 14; t <= 25; ++t) assert(bg.ready(true, 0, 1, t) == (t == 25));
+		assert(!bg.ready(true, 8, 1, 26));
+		assert(!bg.ready(true, 8, 1, 47));
+		assert(!bg.ready(false, 8, 1, 48));
+	}
+
+	// A Finder-launched application pauses in the background unless it is
+	// told not to. A profile's Mac pauses only when its profile opted in.
+	assert(background_nap_wanted(false, true, nullptr));
+	assert(background_nap_wanted(false, true, "1"));
+	assert(!background_nap_wanted(false, true, "0"));
+	assert(!background_nap_wanted(true, false, nullptr));
+	assert(background_nap_wanted(true, false, "1"));
+	assert(!background_nap_wanted(true, false, "0"));
+	assert(!background_nap_wanted(false, false, "1"));
+	assert(background_nap_wanted(false, true, "")); // not a setting
+	assert(background_nap_wanted(false, true, "00"));
+	assert(!background_nap_wanted(true, false, "yes"));
+	// A pause ends before the next Time Manager deadline and leaves one
+	// period for a tick sleep that has already begun.
+	for (unsigned budget = 0; budget <= 9; ++budget) {
+		unsigned n = background_nap_periods(true, budget);
+		assert(n == (budget <= 2 ? 0 : budget >= 7 ? 6 : budget - 1));
+		assert(n < budget || !n);
+		// Without tick batching the pause is a flat 120 ms.
+		assert(background_nap_periods(false, budget) == (budget >= 7 ? 1 : 0));
+	}
+
+	// A launching Mac (its window not shown yet) never pauses in the
+	// background, unless no window comes for three minutes.
+	{
+		LaunchNap n;
+		assert(n.allowed(false, false, 100) && !n.started);	// no layout: a preload
+		assert(n.allowed(true, true, 100) && !n.started);
+		assert(!n.allowed(true, false, 1000) && n.started);
+		assert(!n.allowed(true, false, 1000 + 180 * 60 - 1));
+		assert(n.allowed(true, false, 1000 + 180 * 60));
+		assert(n.allowed(true, true, 1001));
+		LaunchNap wrap;
+		assert(!wrap.allowed(true, false, 0xffffff00u));
+		assert(!wrap.allowed(true, false, 0x100u));
+		assert(wrap.allowed(true, false, 0xffffff00u + 180 * 60));
+		LaunchNap zero;
+		assert(!zero.allowed(true, false, 0) && zero.started);
+		assert(!zero.allowed(true, false, 180 * 60 - 1) && zero.allowed(true, false, 180 * 60));
+	}
+
+	// The next Time Manager deadline bounds an idle wait. A task that is
+	// already due limits nothing: it runs at the next 60 Hz service. The
+	// Quadra's Finder-launched Macs always had one 30 to 520 ms overdue,
+	// which held every pause at zero (docs/quadra-speed.md).
+	{
+		const int32_t P = 16625000;
+		IdleDeadline none;
+		assert(none.periods(7, P) == 7 && none.periods(9, P) == 9);
+		IdleDeadline overdue;
+		overdue.task(0, -39000000);
+		overdue.task(-1, 480000000);		// 520 ms late, as two timespecs subtract
+		overdue.task(0, 0);			// due now
+		overdue.task(-5, 0);			// long overdue
+		assert(overdue.periods(7, P) == 7);
+		assert(background_nap_periods(true, overdue.periods(7, P)) == 6);
+		// The earliest future deadline wins, overdue ones beside it or not.
+		IdleDeadline mixed;
+		mixed.task(0, -31000000);
+		mixed.task(0, 90000000);		// 90 ms: five whole periods
+		mixed.task(0, 200000000);
+		assert(mixed.periods(9, P) == 5);
+		assert(background_nap_periods(true, mixed.periods(7, P)) == 4);
+		// A deadline inside the next period still allows a single one.
+		IdleDeadline soon;
+		soon.task(0, 5000000);
+		assert(soon.periods(7, P) == 1 && background_nap_periods(true, soon.periods(7, P)) == 0);
+		// Across a second boundary, and far away.
+		IdleDeadline split;
+		split.task(1, -950000000);		// 50 ms
+		assert(split.periods(9, P) == 3);
+		IdleDeadline far;
+		far.task(2, 0);
+		far.task(INT64_C(1) << 40, 0);
+		assert(far.periods(9, P) == 9);
+		IdleDeadline second;
+		second.task(1, 999999999);		// just under 2 s
+		assert(second.periods(9, P) == 9);
+	}
+
+	// The VBL queue runs once for each period of an idle pause, and once
+	// for any number of ticks that piled up behind a busy Mac.
+	{
+		PendingTicks t;
+		t.post();
+		assert(t.vbl_services() == 1 && t.take() == 1);
+		t.post(6); // a shared pause
+		assert(t.vbl_services() == 6 && t.take() == 6);
+		for (int i = 0; i < 9; ++i) t.post(); // masked interrupts
+		assert(t.vbl_services() == 1 && t.take() == 9);
+		t.post(6);
+		t.post();
+		t.post(3);
+		assert(t.vbl_services() == 8 && t.take() == 10);
+		t.post(40); // never a long burst
+		assert(t.vbl_services() == 9 && t.vbl_services() == 1 && t.take() == 40);
+		t.elapsed = false; // MACBOX_ELAPSED_TICKS=0
+		t.post(6);
+		assert(t.vbl_services() == 1 && t.take() == 1);
+	}
 
 	for (bool elapsed : { true, false }) {
 		PendingTicks ticks;

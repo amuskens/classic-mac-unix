@@ -158,6 +158,101 @@ The generic weakness stays in the kernel: any clocksource whose
 forward jump. Upstream relies on clocksources being monotonic, which this
 one was not.
 
+## Kernel BUG in tmpfs directories on the Quadra profile
+
+Seen on a Quadra 610 at 17111 s of uptime (kernel 6.18.68 #31,
+`M68K_PROFILE=quadra`):
+
+    *** TRAP #7 ***   FORMAT=0
+    BAD KERNEL TRAP: 00000000
+    PC: [<003ec2dc>] 0x003ec2dc
+    Process sh (pid: 3712, ...)
+
+The shell was running a script that looped over `/proc/[0-9]*` and
+redirected `cat`, `grep` and `awk` output to files in `/tmp`. Afterwards
+every process that touched `/tmp` blocked in D state until the reboot.
+
+**Cause: the compiler.** Debian GCC 14.2.0-19 for m68k miscompiles
+`mas_wr_append()` in `lib/maple_tree.c` at `-O2`. The RTL pass
+`-ffold-mem-offsets`, new in GCC 14, folds an `addq #4` into the memory
+references that use the register and misses a memory-to-memory move.
+`wr_mas->pivots[end + 1] = mas->last` is stored to `pivots[end]`:
+
+    3f6460: movel %a3@(8),%a0@(0,%d1:l)    | #31: d1 is end * 4
+
+    3f6514: movel %d1,%d0                  | with patch 0090
+    3f6516: addql #4,%d0
+    3f651c: movel %a3@(8),%a0@(0,%d0:l)
+
+tmpfs and devtmpfs keep each directory's offsets in a maple tree
+(`simple_offset_add()`). Creating a file after deleting the newest one,
+in a directory whose leaf holds 14 or more entries, leaves an entry
+with a zero pivot and uses two slots. The leaf fills with such entries
+until a split finds a leaf where it expects a parent
+(`MAS_BUG_ON(p_type == maple_leaf_64)` in `mas_set_parent()`, inlined
+in `mas_split_final_node()`; that is PC 003ec2dc) or the create fails
+with "No space left on device". The trap kills the task inside the
+directory operation. The directory's lock is then presumably never
+released, which would explain the D-state tasks.
+
+It is not a fault in the maple tree, in this repository's kernel patches
+or in the hardware. The kernel source is correct, no patch touches
+`lib/`, `mm/` or `fs/libfs.c`, and the fault reproduces in QEMU. The
+portable `-Os` kernel is not miscompiled at this place. The Quadra
+profile exposed it by building the kernel with `-O2`.
+
+**Reproducer.** As root, on a tmpfs. On a kernel without the fix this
+kills the shell within the 12 passes and leaves the directory
+unusable until the reboot:
+
+```sh
+mkdir /tmp/u; cd /tmp/u
+for i in $(seq 1 40); do : > keep$i; done
+for i in $(seq 1 12); do : > tmp$i; rm tmp$i; : > new$i || break; done
+ls | wc -l        # 52 when the kernel is sound
+```
+
+**Fix.** `patches/kernel/0090-m68k-build-without-gcc-fold-mem-offsets.patch`
+adds `-fno-fold-mem-offsets` to every m68k kernel object. Checked on the
+build host:
+
+* The Quadra-profile kernel was rebuilt with the patch (#32). All 901
+  of its C objects were compiled with the flag, and the store in
+  `mas_wr_append()` is now the correct one shown above.
+* In QEMU q800 with 48 MB, kernel #31 hits the same TRAP #7 at PC
+  003ec2dc on the reproducer, 4.4 s after boot. Kernel #32 ends with 52
+  entries in `/tmp` and in `/run`, runs a 300,000-operation
+  create/delete test in one tmpfs directory, and logs no trap, warning
+  or BUG. The portable `-Os` kernel (#25, without the patch) also
+  passes the reproducer there.
+
+Not checked:
+
+* The patched kernel has not booted on a Mac.
+* The same pass also changes `splice_to_socket()` in `fs/splice.c` in
+  kernel #31 (a store lands 304 bytes below an on-stack array). In
+  kernel #32 the three stores are at consecutive offsets again. That
+  was found by comparing assembly and was not exercised. An earlier
+  comparison of every kernel object with and without the pass confirmed
+  these two places and cleared about 15 other differences by hand. The
+  rest were only screened by a script.
+* Userland is built by the same compiler with the pass on (musl,
+  BusyBox, MacBox, the desktop). It has not been compared. Consider
+  `-fno-fold-mem-offsets` there too.
+* The fault has not been reported to GCC or Debian. Small test cases
+  did not show it. The preprocessed `lib/maple_tree.c` does.
+
+Until a Mac runs a kernel with the patch: avoid scripts that create a
+file in `/tmp` or `/run` right after deleting the newest one (temporary
+files, `mktemp`, the file `speedprobe` maps unless it is given
+`-d /var/tmp` or `-s`). Reboot after a TRAP #7 or after "No space left
+on device" from a tmpfs that is not full.
+
+The same boot logged `mac_esp: PDMA timeout (sreg 02)` and SCSI aborts
+at 11695 to 11708 s. That is a separate, open problem: the driver's
+masked wait for the target ran its full course
+([Quadra speed](quadra-speed.md#what-takes-time-from-a-computing-process)).
+
 ## QEMU q800: SCSI reads over 128 KiB stall (root on disk)
 
 On QEMU 11.1.2 q800 a READ larger than 128 KiB (QEMU's scsi-disk buffer)
