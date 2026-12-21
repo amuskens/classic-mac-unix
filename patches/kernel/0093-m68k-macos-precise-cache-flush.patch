@@ -1,0 +1,274 @@
+Subject: [PATCH] m68k: push the Mac's BlockMove and line/page cache flushes in the trap
+
+A MacBox's BlockMove ends in EmulOp $7130 (A0 = start, A1 = length).
+With F_EMULOP that trap goes to macbox in user mode, which then makes a
+cacheflush() system call: two kernel entries, about 45 us for the
+system call alone.  A guest CPUSH or CINV with line or page scope
+became CPUSHA %bc, which writes back the whole data cache and empties
+both 4 KB caches.
+
+New personality flag M68K_MACOS_F_KFLUSH (0x40).  It needs F_CACHE and
+F_EMULOP and a 68040; elsewhere PR_M68K_MACOS_ENABLE fails with
+EINVAL, so macbox retries without it.  With the flag:
+
+ - EmulOp $7130 is handled in mactrap's fast path: the kernel pushes
+   the range and continues after the opcode (BlockMove's own
+   "moveq #0,d0; rts" follows).  It counts as n_emulop.
+ - CINV/CPUSH with line or page scope push the line or page that An
+   names.  A CINV of the data cache is still done as a push, so the
+   process can never discard dirty data.  Scope "all" and MOVEC to
+   CACR keep CPUSHA.
+
+Both call macos_flush_user_040() in sys_m68k.c, which is the C
+reference and the implementation: up to 8 lines, CPUSHL per line; up
+to 4 pages, CPUSHP per page; otherwise one CPUSHA.  PTESTR finds each
+physical page; pages that are not resident are skipped.  Always %bc.
+A push never loses data, so a translation that changes under the push
+only wastes it.  tools/speed/kflush-test.c checks a copy of the range
+logic on the host.
+
+The ATC counters (0091) gain kflush_line, kflush_page, kflush_all
+and kflush_skip.
+
+---
+diff --git a/arch/m68k/include/asm/cacheflush_mm.h b/arch/m68k/include/asm/cacheflush_mm.h
+index 9a71b01..4f0206a 100644
+--- a/arch/m68k/include/asm/cacheflush_mm.h
++++ b/arch/m68k/include/asm/cacheflush_mm.h
+@@ -285,4 +285,9 @@ static inline void copy_from_user_page(struct vm_area_struct *vma,
+ 	memcpy(dst, src, len);
+ }
+ 
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++/* M68K_MACOS_F_KFLUSH: push a user range from the Mac trap (sys_m68k.c) */
++asmlinkage void macos_flush_user_040(unsigned long start, unsigned long len);
++#endif
++
+ #endif /* _M68K_CACHEFLUSH_H */
+diff --git a/arch/m68k/include/uapi/asm/macos.h b/arch/m68k/include/uapi/asm/macos.h
+index 2738330..11140f1 100644
+--- a/arch/m68k/include/uapi/asm/macos.h
++++ b/arch/m68k/include/uapi/asm/macos.h
+@@ -84,7 +84,13 @@ struct m68k_macos_vcpu {
+ 					 * PR_M68K_MACOS_TRAPS range: push
+ 					 * the PC on the guest stack and jump
+ 					 * to vcpu.emulop_entry, no signal */
+-#define M68K_MACOS_F_ALL	0x3f
++#define M68K_MACOS_F_KFLUSH	0x40	/* 68040 only, needs F_CACHE and
++					 * F_EMULOP: BlockMove's flush ($7130)
++					 * and line/page CINV/CPUSH pushed
++					 * by the kernel for just the lines
++					 * or pages named, no signal or
++					 * cacheflush() call */
++#define M68K_MACOS_F_ALL	0x7f
+ 
+ /* virtual SR bits */
+ #define M68K_MACOS_SR_T1	0x8000
+diff --git a/arch/m68k/kernel/asm-offsets.c b/arch/m68k/kernel/asm-offsets.c
+index 5005eea..c387646 100644
+--- a/arch/m68k/kernel/asm-offsets.c
++++ b/arch/m68k/kernel/asm-offsets.c
+@@ -61,6 +61,7 @@ int main(void)
+ 	DEFINE(MACOS_F_CACHE_BIT, ilog2(M68K_MACOS_F_CACHE));
+ 	DEFINE(MACOS_CACR_VALUE, M68K_MACOS_CACR_VALUE);
+ 	DEFINE(MACOS_F_FASTASM_BIT, ilog2(M68K_MACOS_F_FASTASM));
++	DEFINE(MACOS_F_KFLUSH_BIT, ilog2(M68K_MACOS_F_KFLUSH));
+ #endif
+ 	DEFINE(THREAD_FPREG, offsetof(struct thread_struct, fp));
+ 	DEFINE(THREAD_FPCNTL, offsetof(struct thread_struct, fpcntl));
+diff --git a/arch/m68k/kernel/entry.S b/arch/m68k/kernel/entry.S
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -296,10 +296,55 @@
+ 	andiw	#0xff00,%d4
+ 	cmpiw	#0xf400,%d4		| CINV or CPUSH, nonzero scope
+ 	jne	.Lmac_c_restore
+-	andiw	#0x0018,%d0
++	movew	%d0,%d4
++	andiw	#0x0018,%d4
+ 	jeq	.Lmac_c_restore
+ 	moveq	#2,%d5
+-	jra	.Lmac_flush
++	cmpiw	#0x0018,%d4		| scope all, or no F_KFLUSH: CPUSHA
++	jeq	.Lmac_flush
++	btst	#MACOS_F_KFLUSH_BIT,%d1
++	jeq	.Lmac_flush
++	| F_KFLUSH, line or page scope: push the line or page that An
++	| names.  A CINV is pushed too, never invalidated (dirty data of
++	| the process must not be lost).  Lay the guest's A0-A7 out in
++	| order: A0/A1 from the scratch save, A2-A6 still live, USP.
++	movel	%usp,%a0
++	movel	%a0,%sp@-		| A7
++	moveml	%a2-%a6,%sp@-		| A2-A6
++	movel	%sp@(52),%sp@-		| A1: saved at 28, 24 bytes pushed
++	movel	%sp@(52),%sp@-		| A0: saved at 24, 28 bytes pushed
++	andiw	#7,%d0
++	movel	%sp@(0,%d0:w:4),%d3	| d3 = An
++	lea	%sp@(32),%sp
++	cmpiw	#0x0008,%d4
++	jne	1f
++	moveq	#-16,%d4		| line: 16 bytes
++	andl	%d4,%d3
++	moveq	#16,%d4
++	jra	2f
++1:	andl	#-4096,%d3		| page: PAGE_SIZE
++	movel	#4096,%d4
++2:	moveq	#MACOS_VCPU_N_PRIV,%d0
++	| fall through
++
++	| d3 start, d4 length, d5 PC delta, d0 counter offset.  Call
++	| macos_flush_user_040() in sys_m68k.c with %a2 = current, as
++	| for any C code; it touches no user memory and cannot fault.
++.Lmac_kflush:
++	movel	%d0,%sp@-
++	moveml	%d1/%a1-%a2,%sp@-	| flags, vcpu, guest A2
++	movel	%sp,%d0
++	andl	#-THREAD_SIZE,%d0
++	movel	%d0,%a2
++	movel	%a2@,%a2
++	movel	%d4,%sp@-
++	movel	%d3,%sp@-
++	jbsr	macos_flush_user_040
++	addql	#8,%sp
++	moveml	%sp@+,%d1/%a1-%a2
++	movel	%sp@+,%d0
++	addl	%d5,%sp@(MF_PC)
++	jra	.Lmac_count
+ .Lmac_cacr_write:
+ 	swap	%d0
+ 	andiw	#0x0fff,%d0
+@@ -377,7 +422,16 @@
+ 	jcc	.Lmac_c_restore
+ 	moveal	%d0,%a0
+ .Lmf15:	movesw	%a0@,%d3
+-	andiw	#0xff00,%d3
++	cmpiw	#0x7130,%d3		| BlockMove's cache flush (A0 start,
++	jne	1f			| A1 length): F_KFLUSH pushes just
++	btst	#MACOS_F_KFLUSH_BIT,%d1	| those lines or pages here
++	jeq	1f
++	movel	%sp@(24),%d3		| guest A0
++	movel	%sp@(28),%d4		| guest A1
++	moveq	#2,%d5
++	moveq	#MACOS_VCPU_N_EMULOP,%d0
++	jra	.Lmac_kflush
++1:	andiw	#0xff00,%d3
+ 	cmpiw	#0x7100,%d3
+ 	jne	.Lmac_c_restore
+ .Lmf16:	movesl	%a1@(MACOS_VCPU_EMULOP),%d4
+diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
+index 2bf37f8..45874d9 100644
+--- a/arch/m68k/kernel/macos.c
++++ b/arch/m68k/kernel/macos.c
+@@ -649,6 +649,11 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ 			return -EINVAL;
+ 		if ((arg4 & M68K_MACOS_F_CACHE) && !capable(CAP_SYS_ADMIN))
+ 			return -EPERM;	/* like cacheflush(FLUSH_SCOPE_ALL) */
++		/* precise pushes: 68040 cache instructions, from both paths */
++		if ((arg4 & M68K_MACOS_F_KFLUSH) &&
++		    (!CPU_IS_040 || !(arg4 & M68K_MACOS_F_CACHE) ||
++		     !(arg4 & M68K_MACOS_F_EMULOP)))
++			return -EINVAL;
+ 		if (!access_ok(uptr, sizeof(struct m68k_macos_vcpu)))
+ 			return -EFAULT;
+ 		/* the block must be readable and writable now */
+diff --git a/arch/m68k/kernel/sys_m68k.c b/arch/m68k/kernel/sys_m68k.c
+index 1af5e60..b4e019d 100644
+--- a/arch/m68k/kernel/sys_m68k.c
++++ b/arch/m68k/kernel/sys_m68k.c
+@@ -30,6 +30,7 @@
+ #include <asm/syscalls.h>
+ #include <asm/unistd.h>
+ #include <asm/cacheflush.h>
++#include <asm/atc_stats.h>
+ 
+ #ifdef CONFIG_MMU
+ 
+@@ -213,6 +214,88 @@ cache_flush_040 (unsigned long addr, int scope, int cache, unsigned long len)
+   return 0;
+ }
+ 
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++/*
++ * M68K_MACOS_F_KFLUSH (entry.S, mactrap): BlockMove's cache flush
++ * (EmulOp $7130, A0 = start, A1 = length) and a guest CINV/CPUSH with
++ * line or page scope come here straight from the trap, without a
++ * signal or a cacheflush() system call.  Only for the running Mac
++ * process on a 68040 (the flag is refused elsewhere).
++ *
++ * This C function is both the reference and the implementation; the
++ * host test tools/speed/kflush-test.c holds a copy of the range logic
++ * and must be kept in step with it.
++ *
++ *  - empty range: nothing;
++ *  - up to MACOS_KFLUSH_LINES lines: CPUSHL per 16-byte line;
++ *  - up to MACOS_KFLUSH_PAGES pages: CPUSHP per page;
++ *  - otherwise one CPUSHA.
++ *
++ * Always %bc: dirty data lines are written back (never discarded) and
++ * the instruction cache lines invalidated.  A push of a line that holds
++ * someone else's data only writes back what is already theirs, so a
++ * translation that changes under us costs nothing worse than a wasted
++ * push.  A page PTESTR reports as not resident is skipped: it has no
++ * lines in the cache.
++ */
++#define MACOS_KFLUSH_LINES	8	/* 128 bytes */
++#define MACOS_KFLUSH_PAGES	4
++
++asmlinkage void macos_flush_user_040(unsigned long start, unsigned long len)
++{
++	unsigned long last, addr, paddr = 0;
++
++	if (!len)
++		return;
++	last = start + len - 1;		/* inclusive: no wrap at the top */
++	if (last < start || len > MACOS_KFLUSH_PAGES * PAGE_SIZE)
++		goto all;
++
++	if ((last >> 4) - (start >> 4) < MACOS_KFLUSH_LINES) {
++		m68k_atc_count(kflush_line);
++		for (addr = start & ~15UL; ; addr += 16) {
++			if (addr == (start & ~15UL) || !(addr & ~PAGE_MASK)) {
++				paddr = virt_to_phys_040(addr);
++				if (!paddr)
++					m68k_atc_count(kflush_skip);
++			}
++			if (paddr)
++				__asm__ __volatile__ ("nop\n\t"
++						      ".chip 68040\n\t"
++						      "cpushl %%bc,(%0)\n\t"
++						      ".chip 68k"
++						      : : "a" (paddr | (addr & ~PAGE_MASK)));
++			if (addr >= (last & ~15UL))
++				return;
++		}
++	}
++
++	if ((last >> PAGE_SHIFT) - (start >> PAGE_SHIFT) < MACOS_KFLUSH_PAGES) {
++		m68k_atc_count(kflush_page);
++		for (addr = start & PAGE_MASK; ; addr += PAGE_SIZE) {
++			paddr = virt_to_phys_040(addr);
++			if (paddr)
++				__asm__ __volatile__ ("nop\n\t"
++						      ".chip 68040\n\t"
++						      "cpushp %%bc,(%0)\n\t"
++						      ".chip 68k"
++						      : : "a" (paddr));
++			else
++				m68k_atc_count(kflush_skip);
++			if (addr >= (last & PAGE_MASK))
++				return;
++		}
++	}
++
++all:
++	m68k_atc_count(kflush_all);
++	__asm__ __volatile__ ("nop\n\t"
++			      ".chip 68040\n\t"
++			      "cpusha %bc\n\t"
++			      ".chip 68k");
++}
++#endif
++
+ #define virt_to_phys_060(vaddr)				\
+ ({							\
+   unsigned long paddr;					\

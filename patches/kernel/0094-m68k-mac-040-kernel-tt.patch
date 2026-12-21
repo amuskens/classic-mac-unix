@@ -1,0 +1,303 @@
+Subject: [PATCH] m68k: map a 68040 Mac's kernel RAM with a write-through TT window
+
+Native Mac OS on a 68040 runs with transparent translation; Linux maps
+all of RAM for the kernel with 4 KB global pages.  Every kernel entry
+then loads 5 to 10 ATC entries (text, stack, task_struct, mm) and
+evicts the same number of the user's, which costs a table walk each
+(about 35 cycles) on the way in and again after the return.
+
+With "m68k_ktt=wt", on a 68040 Mac with one RAM chunk at physical 0,
+paging_init() loads ITT0/DTT0 with a supervisor-only window over
+0..RAM rounded up to a power of two (at least 16 MB), write-through:
+0x0003A000 for 48 MB.  User accesses, and the kernel's MOVES with a
+user function code, do not match.
+
+Write-through because page tables must stay write-through (the table
+walker writes U/M to memory) and a TT overrides the per-page cache
+mode.  That makes every kernel store a bus write, which may cost more
+than the misses saved, so the window is off unless asked for and one
+kernel can be measured both ways.  The copyback variant would need
+page tables outside the window and a CPUSHL after every table write.
+
+ - VMALLOC_START moves above the window (m68k_ktt_end, 0 when off),
+   so no vmalloc address falls inside it past the end of RAM.
+ - PTESTR on a TT hit sets MMUSR T; the physical address field is not
+   to be trusted.  virt_to_phys_slow(), virt_to_phys_040() and the
+   signal frame push now return logical = physical for a T hit.  This
+   is also what the MacBox window (0095) needs.
+ - Kernel NULL pointer accesses read RAM instead of faulting while the
+   window is on; the boot line says so.
+ - Never on 68020/030, 68060, other machines or several RAM chunks
+   (logged as not applicable), nor when macbox_tt= holds ITT0/DTT0.
+   The portable kernel only differs in this boot-time branch.
+
+New option M68K_MAC_040_KERNEL_TT.
+
+---
+diff --git a/arch/m68k/Kconfig.cpu b/arch/m68k/Kconfig.cpu
+index 5e82f58..d08f225 100644
+--- a/arch/m68k/Kconfig.cpu
++++ b/arch/m68k/Kconfig.cpu
+@@ -343,6 +343,20 @@ config M68KFPU_EMU
+ 	  sleep-deprived psychotic hacker types can say Y now, everyone else
+ 	  should probably wait a while.
+ 
++config M68K_MAC_040_KERNEL_TT
++	bool "Mac 68040: kernel RAM through a transparent translation window"
++	depends on MAC && M68040 && MMU_MOTOROLA
++	default y
++	help
++	  Lets the kernel map its own view of RAM (supervisor accesses to
++	  0..RAM rounded up to a power of two) with ITT0/DTT0 instead of
++	  4 KB pages, write-through, so kernel entries stop filling and
++	  evicting the 68040's address translation cache.  Built in, it
++	  does nothing unless the kernel is booted with "m68k_ktt=wt", and
++	  it never acts on a 68020/030 or 68060, on another machine, or
++	  with RAM in more than one chunk.  With the window on, kernel
++	  NULL pointer accesses read RAM instead of faulting.
++
+ config M68K_MACOS_PERSONALITY
+ 	bool "Classic Mac OS process personality (A-line/SR fast path)"
+ 	depends on MMU_MOTOROLA
+diff --git a/arch/m68k/include/asm/pgtable_mm.h b/arch/m68k/include/asm/pgtable_mm.h
+index bba64a9..6409b38 100644
+--- a/arch/m68k/include/asm/pgtable_mm.h
++++ b/arch/m68k/include/asm/pgtable_mm.h
+@@ -106,7 +106,18 @@ extern unsigned long m68k_vmalloc_end;
+  * area for the same reason. ;)
+  */
+ #define VMALLOC_OFFSET	(8*1024*1024)
++#ifdef CONFIG_M68K_MAC_040_KERNEL_TT
++/*
++ * The kernel TT window (m68k_ktt=wt, motorola.c) maps every supervisor
++ * access below m68k_ktt_end, which may lie past the end of RAM: keep
++ * vmalloc above it.  m68k_ktt_end is 0 while the window is off.
++ */
++extern unsigned long m68k_ktt_end;
++#define __VMALLOC_START_RAM (((unsigned long) high_memory + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET-1))
++#define VMALLOC_START (__VMALLOC_START_RAM > m68k_ktt_end ? __VMALLOC_START_RAM : m68k_ktt_end)
++#else
+ #define VMALLOC_START (((unsigned long) high_memory + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET-1))
++#endif
+ #define VMALLOC_END KMAP_START
+ #endif
+ 
+diff --git a/arch/m68k/include/asm/ttr040.h b/arch/m68k/include/asm/ttr040.h
+new file mode 100644
+index 0000000..10973fb
+--- /dev/null
++++ b/arch/m68k/include/asm/ttr040.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _M68K_TTR040_H
++#define _M68K_TTR040_H
++
++/*
++ * 68040 transparent translation registers ITT0/1 and DTT0/1 (the same
++ * bits head.S uses as TTR_*).  A match maps logical = physical, for
++ * 16 MB-aligned windows: base in bits 31-24, a mask of ignored base
++ * bits in 23-16.  Cache mode as in a page descriptor, bits 6-5.
++ */
++#define TTR040_ENABLE		0x8000
++#define TTR040_ANYMODE		0x4000
++#define TTR040_KERNELMODE	0x2000
++#define TTR040_USERMODE		0x0000
++#define TTR040_CM_WT		0x0000	/* cachable, write-through */
++#define TTR040_CM_CB		0x0020	/* cachable, copyback */
++
++/* base and size must be multiples of 16 MB, size a power of two */
++#define TTR040_WINDOW(base, size) \
++	(((base) & 0xff000000UL) | ((((size) >> 24) - 1) << 16))
++
++#endif /* _M68K_TTR040_H */
+diff --git a/arch/m68k/kernel/signal.c b/arch/m68k/kernel/signal.c
+index e628b85..875410e 100644
+--- a/arch/m68k/kernel/signal.c
++++ b/arch/m68k/kernel/signal.c
+@@ -132,6 +132,8 @@ static inline void push_cache (unsigned long vaddr)
+ 				      : "=r" (temp)
+ 				      : "a" (vaddr));
+ 
++		if (temp & MMU_T_040)	/* transparent translation */
++			temp = vaddr;
+ 		temp &= PAGE_MASK;
+ 		temp |= vaddr & ~PAGE_MASK;
+ 
+diff --git a/arch/m68k/kernel/sys_m68k.c b/arch/m68k/kernel/sys_m68k.c
+index b4e019d..bfee08e 100644
+--- a/arch/m68k/kernel/sys_m68k.c
++++ b/arch/m68k/kernel/sys_m68k.c
+@@ -61,7 +61,9 @@ asmlinkage long sys_mmap2(unsigned long addr, unsigned long len,
+ 			".chip 68k"					\
+ 			: "=r" (_mmusr)					\
+ 			: "a" (vaddr));					\
+-  _paddr = (_mmusr & MMU_R_040) ? (_mmusr & PAGE_MASK) : 0;		\
++  /* a transparent translation hit (T) maps logical = physical */	\
++  _paddr = (_mmusr & MMU_T_040) ? ((vaddr) & PAGE_MASK) :		\
++	   (_mmusr & MMU_R_040) ? (_mmusr & PAGE_MASK) : 0;		\
+   _paddr;								\
+ })
+ 
+diff --git a/arch/m68k/mm/atc_stats.c b/arch/m68k/mm/atc_stats.c
+index 921cbfa..1128d9b 100644
+--- a/arch/m68k/mm/atc_stats.c
++++ b/arch/m68k/mm/atc_stats.c
+@@ -13,6 +13,7 @@
+ 
+ #include <asm/atc_stats.h>
+ #include <asm/setup.h>
++#include <asm/pgtable.h>
+ 
+ struct m68k_atc_stats m68k_atc_stats;
+ 
+@@ -35,6 +36,9 @@ static int m68k_atc_show(struct seq_file *m, void *v)
+ 	seq_printf(m, "kflush_page %u\n", s->kflush_page);
+ 	seq_printf(m, "kflush_all %u\n", s->kflush_all);
+ 	seq_printf(m, "kflush_skip %u\n", s->kflush_skip);
++#ifdef CONFIG_M68K_MAC_040_KERNEL_TT
++	seq_printf(m, "kernel_tt_end %#lx\n", m68k_ktt_end);
++#endif
+ 	return 0;
+ }
+ 
+diff --git a/arch/m68k/mm/cache.c b/arch/m68k/mm/cache.c
+index dde978e..b486a93 100644
+--- a/arch/m68k/mm/cache.c
++++ b/arch/m68k/mm/cache.c
+@@ -46,6 +46,9 @@ static unsigned long virt_to_phys_slow(unsigned long vaddr)
+ 			      : "=r" (mmusr)
+ 			      : "a" (vaddr));
+ 
++		/* a transparent translation hit maps logical = physical */
++		if (mmusr & MMU_T_040)
++			return vaddr;
+ 		if (mmusr & MMU_R_040)
+ 			return (mmusr & PAGE_MASK) | (vaddr & ~PAGE_MASK);
+ 	} else {
+diff --git a/arch/m68k/mm/motorola.c b/arch/m68k/mm/motorola.c
+index c33673a..48a1609 100644
+--- a/arch/m68k/mm/motorola.c
++++ b/arch/m68k/mm/motorola.c
+@@ -20,6 +20,7 @@
+ #include <linux/init.h>
+ #include <linux/memblock.h>
+ #include <linux/gfp.h>
++#include <linux/sizes.h>
+ 
+ #include <asm/setup.h>
+ #include <linux/uaccess.h>
+@@ -31,6 +32,7 @@
+ #include <asm/atari_stram.h>
+ #endif
+ #include <asm/sections.h>
++#include <asm/ttr040.h>
+ 
+ #undef DEBUG
+ 
+@@ -126,6 +128,95 @@ void __flush_tlb040_kernel_range(unsigned long start, unsigned long end)
+ EXPORT_SYMBOL(__flush_tlb040_kernel_range);
+ #endif
+ 
++#ifdef CONFIG_M68K_MAC_040_KERNEL_TT
++/*
++ * Kernel TT window ("m68k_ktt=wt"): ITT0/DTT0 map supervisor accesses to
++ * 0..m68k_ktt_end (all RAM, rounded up to a power of two of at least
++ * 16 MB) logical = physical, write-through.  The kernel's own text,
++ * stack, task_struct and page cache then never use the ATC, and kernel
++ * entries stop evicting the user's entries.  User accesses, and the
++ * kernel's MOVES with a user function code, do not match.
++ *
++ * Write-through, because page tables must stay write-through (the
++ * table walker writes U and M to memory and does not look in the data
++ * cache) and a TT match overrides the per-page cache mode.
++ *
++ * Off by default: every kernel store becomes a bus write, which may cost
++ * more than the misses saved; measure both on one kernel.
++ */
++unsigned long m68k_ktt_end __ro_after_init;
++static bool m68k_ktt_wt __initdata;
++
++static int __init m68k_ktt_setup(char *arg)
++{
++	if (arg && !strcmp(arg, "wt"))
++		m68k_ktt_wt = true;
++	else if (arg && !strcmp(arg, "off"))
++		m68k_ktt_wt = false;
++	else
++		return -EINVAL;
++	return 0;
++}
++early_param("m68k_ktt", m68k_ktt_setup);
++
++/* overridden by the MacBox window (macbox_tt.c), which needs ITT0/DTT0 */
++bool __weak __init m68k_macbox_tt_wanted(void)
++{
++	return false;
++}
++
++static void __init m68k_ktt_init(void)
++{
++	unsigned long size, ttr, itt0, dtt0, flags;
++
++	if (!MACH_IS_MAC || !CPU_IS_040)
++		return;
++	if (!m68k_ktt_wt) {
++		pr_info("m68k: kernel TT window off\n");
++		return;
++	}
++	if (m68k_num_memory != 1 || m68k_memory[0].addr != 0 ||
++	    PAGE_OFFSET != 0 || m68k_memory[0].size > SZ_1G) {
++		pr_info("m68k: kernel TT window not applicable (RAM layout)\n");
++		return;
++	}
++	if (m68k_macbox_tt_wanted()) {
++		pr_info("m68k: kernel TT window off: ITT0/DTT0 go to macbox_tt\n");
++		return;
++	}
++
++	size = SZ_16M;
++	while (size < m68k_memory[0].size)
++		size <<= 1;
++	ttr = TTR040_WINDOW(0, size) | TTR040_ENABLE | TTR040_KERNELMODE |
++	      TTR040_CM_WT;
++
++	local_irq_save(flags);
++	asm volatile (".chip 68040\n\t"
++		      "movec %%itt0,%0\n\t"
++		      "movec %%dtt0,%1\n\t"
++		      ".chip 68k"
++		      : "=d" (itt0), "=d" (dtt0));
++	/* no dirty line may stay behind in what becomes write-through */
++	asm volatile ("nop\n\t"
++		      ".chip 68040\n\t"
++		      "cpusha %%dc\n\t"
++		      "movec %0,%%itt0\n\t"
++		      "movec %0,%%dtt0\n\t"
++		      "pflusha\n\t"
++		      "nop\n\t"
++		      ".chip 68k"
++		      : : "d" (ttr) : "memory");
++	local_irq_restore(flags);
++
++	m68k_ktt_end = size;
++	if (itt0 || dtt0)
++		pr_warn("m68k: ITT0/DTT0 were %08lx/%08lx, replaced\n", itt0, dtt0);
++	pr_info("m68k: kernel TT window 0-%luM write-through (%08lx); kernel NULL pointers read RAM\n",
++		size >> 20, ttr);
++}
++#endif
++
+ /*
+  * Motorola 680x0 user's manual recommends using uncached memory for address
+  * translation tables.
+@@ -563,6 +654,10 @@ void __init paging_init(void)
+ 	}
+ #endif
+ 
++#ifdef CONFIG_M68K_MAC_040_KERNEL_TT
++	m68k_ktt_init();
++#endif
++
+ 	early_memtest(min_addr, max_addr);
+ 
+ 	/*
