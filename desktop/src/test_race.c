@@ -17,6 +17,7 @@ int plat_app_pid(const Win *w) { (void)w; return 0; }
 int plat_force_quit(const Win *w) { (void)w; return -1; }
 const uint8_t *plat_paste_text(size_t *n) { *n = 0; return NULL; }
 void plat_panel_open(const char *name) {}
+int settings_directory(void) { return -1; }
 int plat_startup_palette(const uint8_t (*rgb)[3]) { return 0; }
 void plat_present(Rect r) { (void)r; }
 int plat_mouse_pending(void) { return 0; }

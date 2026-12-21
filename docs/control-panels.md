@@ -59,6 +59,54 @@ back. Quit individual apps normally. Shut down the main Mac to reclaim its
 memory. Installers and shortcuts to private disks need their own Mac.
 Direct `macbox-app` invocations always request a private launch.
 
+## Control Panels list
+
+Apple menu > Control Panels lists the native panels alphabetically, as a
+System Folder would. Desktop Patterns and Accessibility appear when the
+Finder desktop is running. Guest panels from a mounted System Folder stay
+out of this menu; opening one from the Linux Finder starts it in Mac OS.
+
+## System 7.5 panels
+
+Appearance, General Controls, Date & Time, Keyboard, Mouse, Labels and
+Views follow System 7.5's panels. Each has **Defaults**, **Cancel** and
+**Save**. Save applies the panel immediately for your account and leaves
+the other panels' settings alone. Escape cancels. Inside MacBox the guest's
+own panels still configure only Mac OS.
+
+| Panel | Settings | Applies to |
+|---|---|---|
+| Appearance | Highlight color (System 7.5 list, or Other in 20% steps), accent color, window style (Automatic, System 7, Platinum), scroll arrow placement, collapse by double-clicking the title bar | Selected list rows and text use the highlight color with black text. The accent colors the Platinum menu highlight, Mission Control focus and title-bar stripes. Automatic style follows `DESK_PLATINUM`. One-bit screens keep black and white. |
+| General Controls | Menu blinking (0-3), warn before emptying the Trash, protect System and Applications folders | Menu blinking applies to every native menu. The Trash and protection settings are published for Finder. |
+| Date & Time | Date, time, time zone, 24-hour clock, menu bar clock | Administrators can set the Linux clock and the RTC (stored in UTC). The time zone is a POSIX rule because the 68k root has no zoneinfo database; it applies to the desktop and programs it starts afterwards. The 12-hour clock omits AM/PM to fit the menu bar. |
+| Keyboard | Key repeat rate and delay until repeat | Sets the kernel repeat of every grabbed keyboard. Off drops repeats in the desktop. A MacBox's own Keyboard panel still controls repeat inside Mac OS. |
+| Mouse | Tracking speed (Very slow to Fastest; Normal is one pixel per count), double-click speed | Tracking scales pointer motion in the desktop, Macs included. Double-click speed scales the 450 ms title-bar and 500 ms Finder intervals; `DESK_DOUBLE_CLICK_MS` still overrides it. |
+| Labels | Color and name of each Finder label | The desktop's Label menu shows the names. Names cannot be empty. |
+| Views | Text size, icon arrangement and grid, list view columns, folder sizes, disk info | Published for Finder. |
+| Memory | Read-only: built-in memory, available, disk cache and swap from `/proc/meminfo` | Reopen to refresh. |
+
+The following System 7.5 settings are not offered: system font size (the
+desktop draws fixed bitmap fonts), insertion point blinking (native text
+fields do not blink) and seconds in the menu bar clock (they do not fit
+its width).
+
+### Storage and clients
+
+Settings live in `/var/lib/macbox-settings/UID-prefs`, written by the
+desktop: one `key=value` per line. Unknown keys are ignored and missing or
+out-of-range values take the default, so older and newer desktops can read
+the file. `label.1` to `label.7` hold the label names (at most 15 bytes).
+`desktop/src/prefs.h` names every key and its range.
+
+Clients never read the file. After `DESK_WELCOME` and after every Save the
+server sends `DESK_PREFS` (`struct desk_prefs` in `deskproto.h`): 64 small
+value slots, the seven label names and a mask of changed groups. `deskc.c`
+stores it in `desk_prefs` and recolours `C_SELECT`, `C_HILITE` and
+`C_TITLE_LINE`. A client that sets `desk_appearance_events` also receives a
+`DESK_EV_APPEARANCE` event (window 0, `code` = changed `DESK_PREFS_*`
+groups) and should repaint. Use `prefs_label_name()`, `prefs_label_rgb()`,
+`prefs_click_ms()` and the `P_*` slots instead of hard-coded values.
+
 ## Dock
 
 Open **Apple menu > Control Panels > Dock**, select a visibility option
