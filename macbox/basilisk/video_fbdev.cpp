@@ -43,6 +43,7 @@ using std::vector;
 #include "snapshot.h"
 #include "snapshot_screen.h"
 #include "user_macbox.h"
+#include "video_shadow.h"
 
 static bool offscreen = false;
 static uint8 *off_screen;
@@ -92,7 +93,13 @@ class fbdev_monitor_desc : public monitor_desc {
 public:
 	fbdev_monitor_desc(const vector<video_mode> &modes, video_depth depth, uint32 id)
 		: monitor_desc(modes, depth, id) {}
-	virtual void switch_to_current_mode(void) {}
+	// A depth below the screen's own draws into a shadow screen
+	// (video_shadow.cpp); the screen's depth draws into the frame buffer
+	virtual void switch_to_current_mode(void)
+	{
+		uint32 base = ShadowSwitch(get_current_mode());
+		if (base) set_mac_frame_base(base);
+	}
 	virtual void set_palette(uint8 *pal, int num);
 	virtual void set_gamma(uint8 *gamma, int num) {}
 };
@@ -134,6 +141,11 @@ static void warn_no_clut(const char *why)
 
 void fbdev_monitor_desc::set_palette(uint8 *pal, int num)
 {
+	// A shadow depth on a direct-colour screen converts its colours itself.
+	// On an 8-bit screen its 2, 4 or 16 colours are the first entries of
+	// the screen's palette, loaded below like any other.
+	if (ShadowPalette(pal, num))
+		return;
 	if (offscreen) {
 		if (num > 0) memcpy(off_pal, pal, (num > 256 ? 256 : num) * 3);
 		return;
@@ -280,6 +292,7 @@ static void *input_func(void *arg)
 			if (!(pfds[i].revents & POLLIN)) continue;
 			struct input_event ev[32];
 			ssize_t n = read(pfds[i].fd, ev, sizeof ev);
+			ShadowPoke();		// (nothing at the screen's own depth)
 			for (int j = 0; j < (int)(n / (ssize_t)sizeof ev[0]); j++) {
 				const struct input_event &e = ev[j];
 				if (e.type == EV_REL) {
@@ -374,6 +387,8 @@ bool VideoInit(bool classic)
 		vector<video_mode> modes;
 		modes.push_back(mode);
 		fb_fix.visual = FB_VISUAL_PSEUDOCOLOR;
+		shadow_surface surface = { off_screen, (uint32)OFF_W, (uint32)OFF_W, (uint32)OFF_H, 8 };
+		ShadowInit(surface, mode, modes, NULL);		// 1, 2 and 4 bpp
 		fbdev_monitor_desc *monitor = new fbdev_monitor_desc(modes, mode.depth, mode.resolution_id);
 		monitor->set_mac_frame_base(Host2MacAddr(off_screen));
 		VideoMonitors.push_back(monitor);
@@ -416,7 +431,7 @@ bool VideoInit(bool classic)
 	mode.bytes_per_row = fb_fix.line_length;
 	mode.user_data = 0;
 	vector<video_mode> modes;
-	modes.push_back(mode);
+	modes.push_back(mode);		// (the first mode: snapshots save its index)
 	printf("macbox: screen %dx%d, %d bpp, %d bytes/row, at 0x%08x (%.16s)\n",
 	       mode.x, mode.y, bpp, mode.bytes_per_row, (unsigned)Host2MacAddr(screen), fb_fix.id);
 	if (fb_fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR) {
@@ -424,6 +439,16 @@ bool VideoInit(bool classic)
 		warn_no_clut("has no Linux palette driver");
 	} else if (fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && strncmp(fb_fix.id, "Generic NuBus", 13) == 0)
 		warn_no_clut("probably has no Linux palette driver (kernel without patch 0040)");
+
+	// 1, 2 and 4 bpp (and 8 on a direct-colour screen) at the same size.
+	// Not on an 8-bit screen without a palette driver: black and white
+	// would come out as the card's colours 0 and 1. A screen that is
+	// itself below 8 bpp has only its own depth, as before.
+	if ((bpp == 8 && !fb_no_clut && fb_fix.visual == FB_VISUAL_PSEUDOCOLOR) ||
+	    bpp == 15 || bpp == 16 || bpp == 32) {
+		shadow_surface surface = { screen, fb_fix.line_length, fb_var.xres, fb_var.yres, fb_var.bits_per_pixel };
+		ShadowInit(surface, mode, modes, NULL);
+	}
 
 	fbdev_monitor_desc *monitor = new fbdev_monitor_desc(modes, mode.depth, mode.resolution_id);
 	monitor->set_mac_frame_base(Host2MacAddr(screen));
@@ -460,6 +485,7 @@ void VideoExit(void)
 		close(input_fds[i]);
 	}
 	input_fds.clear();
+	ShadowExit();		// before the screen is unmapped
 	if (offscreen) return;
 	if (!headless)
 		console_graphics(false);
@@ -481,8 +507,32 @@ void VideoRefresh(void) {}
 // A desktop window (video_desk.cpp): its buffer (width aligned to eight pixels)
 extern bool DeskScreen(uint8 **buf, uint32 *w, uint32 *h, uint32 *bpr, uint32 *map_len);
 
+// The video driver's state (VIDE chunk) after a restore must be the screen's
+// own mode at the screen's address. ScreenSnapshotSave only saves that, so
+// anything else is a damaged snapshot.
+static bool restored_mode_native(uint32 screen_addr, uint32 bpr)
+{
+	if (VideoMonitors.empty())
+		return false;
+	const video_mode &m = VideoMonitors[0]->get_current_mode();
+	if (VideoMonitors[0]->get_mac_frame_base() == screen_addr && m.bytes_per_row == bpr && !ShadowDepth())
+		return true;
+	fprintf(stderr, "macbox: restore: the snapshot's video mode is not the screen's own depth\n");
+	return false;
+}
+
 bool ScreenSnapshotSave(SnapBuf &b)
 {
+	// At a lower depth the Mac's screen address is the shadow screen's
+	// (video_shadow.cpp), which a clone could not put in the same place
+	// with the same pixels. The snapshot is retried at later idle points.
+	if (ShadowDepth()) {
+		static char why[96];
+		snprintf(why, sizeof why, "the Mac's screen is at %d bpp, below its own depth (set Monitors back to take a snapshot)",
+		         ShadowDepth());
+		snapshot_refusal = why;
+		return false;
+	}
 	if (desk_mode) {	// the screen is a desktop window's buffer: same layout
 		uint8 *buf; uint32 w, h, bpr, map_len;
 		if (!DeskScreen(&buf, &w, &h, &bpr, &map_len)) {
@@ -523,6 +573,8 @@ bool ScreenSnapshotRestore(SnapReader &r)
 			fprintf(stderr, "macbox: restore: desktop window geometry or address differs from the snapshot's\n");
 			return false;
 		}
+		if (!restored_mode_native(addr, bpr))
+			return false;
 		return snapshot_screen_read(r, buf, bpr, y, rows);
 	}
 	uint8 *screen = fb_base + (fb_fix.smem_start & 4095);
@@ -531,6 +583,8 @@ bool ScreenSnapshotRestore(SnapReader &r)
 		fprintf(stderr, "macbox: restore: screen geometry or address differs from the snapshot's\n");
 		return false;
 	}
+	if (!restored_mode_native(addr, bpr))
+		return false;
 	return snapshot_screen_read(r, screen, bpr, y, rows);
 }
 

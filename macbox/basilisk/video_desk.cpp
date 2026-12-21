@@ -42,6 +42,7 @@ using std::vector;
 
 #include "keymap_adb.h"
 #include "snapshot.h"
+#include "video_shadow.h"
 #include "../../desktop/src/deskproto.h"
 
 // main_macbox.cpp's tick-thread watchdog, where it exists (weak: this file
@@ -67,7 +68,9 @@ bool desk_window_mode;			// a desktop window is up (main_macbox.cpp)
 static uint8 *desk_buf;
 static size_t desk_size;
 static uint32 desk_depth;
-bool desk_color_pending;
+bool desk_color_pending;			// DeskStartColor has not looked yet (main_macbox.cpp)
+static bool desk_wants_color;		// a colour desktop: start in Colors, not Grays
+static bool desk_wants_native;		// start at the window's own depth
 static uint32 desk_w, desk_h, desk_stride;
 static uint32 desk_win;
 static pthread_t desk_thread;
@@ -169,13 +172,24 @@ class desk_monitor_desc : public monitor_desc {
 public:
 	desk_monitor_desc(const vector<video_mode> &modes, video_depth depth, uint32 id)
 		: monitor_desc(modes, depth, id) {}
-	virtual void switch_to_current_mode(void) {}
+	// A depth below the window's own draws into a shadow screen
+	// (video_shadow.cpp); the window's depth draws into the window
+	virtual void switch_to_current_mode(void)
+	{
+		uint32 base = ShadowSwitch(get_current_mode());
+		if (base) set_mac_frame_base(base);
+	}
 	virtual void set_palette(uint8 *pal, int num);
 	virtual void set_gamma(uint8 *gamma, int num) {}
 };
 
 void desk_monitor_desc::set_palette(uint8 *pal, int num)
 {
+	// A shadow depth in a 16- or 32-bit window converts its colours itself.
+	// In an 8-bit window its 2, 4 or 16 colours are the first entries of
+	// the window's palette, which the desktop translates as always.
+	if (ShadowPalette(pal, num))
+		return;
 	if (desk_depth != 8 || desk_fd < 0 || num <= 0)
 		return;
 	if (num > 256) num = 256;
@@ -490,6 +504,7 @@ dispatch:
 		if (n < (int)sizeof ev || ((struct desk_hdr *)msg)->type != DESK_EVENT)
 			continue;
 		memcpy(&ev, msg, sizeof ev);
+		ShadowPoke();		// (nothing at the window's own depth)
 		if (ev.kind == DESK_EV_MOUSE_MOVE) moves = consecutive + 1;
 		// While the 68k is busy, several absolute motion events may have
 		// accumulated. Deliver the latest position with a single ADB IRQ.
@@ -581,6 +596,11 @@ dispatch:
  *  Init/exit
  */
 
+static bool desk_in_background(void)
+{
+	return __atomic_load_n(&desk_background, __ATOMIC_RELAXED) != 0;
+}
+
 static bool parse_size(const char *s, int *w, int *h)
 {
 	if (!s) return false;
@@ -659,6 +679,12 @@ bool DeskVideoInit(bool classic)
 	const char *space = getenv("MACBOX_DESKTOP_SPACE");
 	bool dedicated = space && !strcmp(space, "1") && desk_close_shutdown &&
 		!integrated && !snapshot_preparing_app() && !getenv("MACBOX_PRELOAD");
+	// An app Mac and a Mac that is being prepared for a snapshot start at
+	// the window's own depth whatever depth their System Folder saved: no
+	// snapshot is taken at a lower one (ScreenSnapshotSave), and an app Mac
+	// has no Monitors control panel at hand to set it back. A Mac in a
+	// framed window starts at the depth the user chose in Monitors.
+	desk_wants_native = integrated || snapshot_preparing_app() || getenv("MACBOX_PRELOAD");
 	int maxw = wel.screen_w - 4, maxh = wel.screen_h - wel.menubar_h - 24;
 	if (integrated || dedicated) {
 		// Global QuickDraw coordinates map directly onto the Linux desktop.
@@ -681,7 +707,8 @@ bool DeskVideoInit(bool classic)
 	const char *depth = getenv("MACBOX_DESKTOP_DEPTH");
 	if (depth && (!strcmp(depth, "8") || !strcmp(depth, "16") || !strcmp(depth, "32")))
 		desk_depth = atoi(depth);
-	desk_color_pending = !wel.screen_gray && wel.screen_bits >= 4;
+	desk_wants_color = !wel.screen_gray && wel.screen_bits >= 4;
+	desk_color_pending = desk_wants_color || desk_wants_native;
 	bool fixed = snapshot_fb_fixed(fix_addr, fix_len, fix_x, fix_y, fix_bpp, fix_bpr);
 	if (fixed) {
 		if (fix_bpp != desk_depth || (fix_addr & 4095)) {
@@ -757,10 +784,13 @@ bool DeskVideoInit(bool classic)
 	mode.bytes_per_row = win.stride;
 	mode.user_data = 0;
 	vector<video_mode> modes;
-	modes.push_back(mode);
+	modes.push_back(mode);		// (the first mode: snapshots save its index)
 	printf("macbox: desktop window %d \"%s\", %dx%d, %u bpp, %d bytes/row, at 0x%08x%s\n",
 	       (int)desk_win, title, (int)mode.x, (int)mode.y, desk_depth, (int)mode.bytes_per_row, (unsigned)Host2MacAddr(desk_buf),
 	       desk_close_shutdown ? ", close box shuts the Mac down" : "");
+	// 1, 2 and 4 bpp (and 8 in a direct-colour window) at the same size
+	shadow_surface surface = { desk_buf, desk_stride, desk_w, desk_h, desk_depth };
+	ShadowInit(surface, mode, modes, desk_in_background);
 	desk_monitor_desc *monitor = new desk_monitor_desc(modes, mode.depth, mode.resolution_id);
 	monitor->set_mac_frame_base(Host2MacAddr(desk_buf));
 	VideoMonitors.push_back(monitor);
@@ -818,6 +848,8 @@ static void close_setup(bool finder)
 // System 7 falls back to Grays when no Display Preferences record matches
 // this window. Ask QuickDraw to rebuild its own device and palette once,
 // at task level before a snapshot can be taken. Leave later changes alone.
+// The same call brings an app Mac whose System Folder saved a lower depth
+// (video_shadow.cpp) back to the window's own.
 extern "C" {
 void macbox_set_color(void);
 struct {
@@ -825,6 +857,7 @@ struct {
 	uint16 depth;
 	int16 result;
 	uint16 done;
+	uint16 color;		// +14 SetDepth's flags: 1 Colors, 0 Grays
 } macbox_color;
 }
 bool DeskStartColor(M68kRegisters *saved)
@@ -832,7 +865,8 @@ bool DeskStartColor(M68kRegisters *saved)
 	if (macbox_color.ret) {
 		if (!macbox_color.done) return true; // no snapshots inside SetDepth
 		desk_color_pending = false;
-		printf("macbox: desktop color at %u bpp: SetDepth result %d\n", desk_depth, macbox_color.result);
+		printf("macbox: desktop %s at %u bpp: SetDepth result %d\n", macbox_color.color ? "color" : "grays",
+		       desk_depth, macbox_color.result);
 		return false;
 	}
 	// Startup extensions can visit idle before Display Manager has
@@ -846,11 +880,18 @@ bool DeskStartColor(M68kRegisters *saved)
 	if (!device) return false;
 	uint32 pixmap = handle_data(ReadMacInt32(device + 22), 34);
 	if (!pixmap) return false;
-	if (ReadMacInt32(pixmap) != Host2MacAddr(desk_buf) || ReadMacInt16(pixmap + 32) != desk_depth ||
-	    (ReadMacInt16(device + 20) & 1)) { // different monitor or already color
+	const uint32 base = ReadMacInt32(pixmap);
+	const uint16 bits = ReadMacInt16(pixmap + 32), color = ReadMacInt16(device + 20) & 1;
+	bool fix;
+	if (base == Host2MacAddr(desk_buf) && bits == desk_depth)
+		fix = desk_wants_color && !color;	// the window's depth, in Grays
+	else					// this monitor at a lower depth (its shadow screen)
+		fix = desk_wants_native && ShadowDepth() && bits == ShadowDepth() && base != Host2MacAddr(desk_buf);
+	if (!fix) { // different monitor, already color, or a depth the user chose
 		desk_color_pending = false;
 		return false;
 	}
+	macbox_color.color = desk_wants_color || color;
 	uint32 pc = (uint32)saved + 66; // EmulOpTrampoline, as for the close box
 	macbox_color.ret = ReadMacInt32(pc);
 	macbox_color.device = handle;
@@ -938,6 +979,7 @@ void DeskVideoExit(void)
 		pthread_join(desk_thread, NULL);
 		desk_thread_active = false;
 	}
+	ShadowExit();		// before the window's buffer goes
 	if (desk_fd >= 0)
 		close(desk_fd);	// the server removes the window
 	desk_fd = -1;

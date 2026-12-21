@@ -172,9 +172,10 @@ C structs, no parsing. The pixels never travel through the socket.
 `video_desk.cpp` instead of the fbdev backend (a 10-line hook in
 `video_fbdev.cpp`). macbox connects, asks for a `DESK_WF_POLL | DESK_WF_RAW |
 DESK_WF_NOCLOSE` window and maps the memfd it gets. Basilisk's video driver
-gets one mode at the selected depth whose frame buffer is that buffer, exactly as it gets
+gets a mode at the selected depth whose frame buffer is that buffer, exactly as it gets
 `/dev/fb0` in full-screen mode: QuickDraw draws straight into it and macbox
-does no per-frame work at all.
+does no per-frame work at all. The depths below it go through a shadow
+screen ([Lower screen depths](#lower-screen-depths)).
 
 **Finding what changed.** QuickDraw writes directly to shared memory.
 On a patched kernel, the server asks for the client's 4 KiB pages with
@@ -238,6 +239,70 @@ effect; the alternative, kept for later, is the X11 approach: when the Mac
 window is in front, load its palette into the hardware CLUT and let the rest
 of the desktop be shown in the Mac's colours (the "palette flash" of
 PseudoColor visuals).
+
+### Lower screen depths
+
+A real Quadra's built-in video has 1, 2, 4 and 8 bits per pixel. A Mac in
+MacBox used to have only the depth of its window or frame buffer, so
+Speedometer refused its Monochrome, 2-bit and 4-bit graphics tests and a
+program that insists on black and white or 16 colours could not switch.
+Both video drivers now also offer the indexed depths below their own at
+the same size.
+
+| Window or screen | Depths in Monitors |
+| --- | --- |
+| 8 bits (256 colours) | Black & White, 4, 16, 256 |
+| 16 bits (Thousands) | Black & White, 4, 16, 256, Thousands |
+| 32 bits (Millions) | Black & White, 4, 16, 256, Millions |
+
+An 8-bit screen does not get Thousands. A frame buffer that is itself
+below 8 bits, or an 8-bit one without a Linux palette driver
+(docs/cards.md), keeps its one depth.
+
+**How.** At the window's own depth nothing changed: QuickDraw draws into
+the window and no MacBox code runs. At a lower depth QuickDraw draws into
+a private shadow screen (`video_shadow.cpp`), allocated once when the Mac
+starts, and a thread copies the rows that changed into the window. In an
+8-bit window a shadow pixel becomes the same index number and the Mac's 2,
+4 or 16 colours are the first entries of the window's palette, sent as
+`DESK_PALETTE` like any other. In a 16- or 32-bit window MacBox converts
+through the Mac's colour table, and a palette change repaints the window.
+The server needs no change: it still sees 8-, 16- or 32-bit pixels. The
+full-screen Mac works the same way on `/dev/fb0`.
+
+**Cost.** The thread compares each row of the shadow with a copy
+(`sync_row`, the same loop the server polls windows with) and expands only
+the changed part of a changed row (`shadow_expand.h`, with a host test in
+`make -C desktop test`). After a pass it sleeps nine times as long as the
+pass took, so it uses at most a tenth of the processor, and it runs at most
+30 passes a second (`MACBOX_SHADOW_HZ=1`..`60` in MacBox's environment
+changes that; a low value keeps it out of a benchmark). While nothing
+changes the interval grows to 250 ms. A key or a mouse movement brings the
+full rate back at once. When the Mac leaves a lower depth MacBox logs what
+the thread did:
+
+```
+macbox: shadow screen at 1 bpp: 740 passes in 49.6 s (69 found changes, 5323 rows written), 647 us per pass, 1.0% of the time
+```
+
+(QEMU, a 512×384 window. Not measured on a Quadra yet.)
+
+**Mode numbers.** The window's own depth is depth mode `0x80`, as it was
+when it was the only mode, and the lower depths follow from `0x81`.
+Display Preferences written by earlier versions and by
+`scripts/mac-display-colors.py` name mode `0x80`, so existing disks start
+at the same depth as before. Monitors lists the depths in the usual order.
+
+**Starting depth.** A Mac in a framed window or on the full screen starts
+at the depth chosen in Monitors, once Mac OS has saved it (it does so at
+Restart or Shut Down). An app Mac and a Mac being prepared for a snapshot
+always start at the window's own depth: MacBox sets it back when the Finder
+or the application first reaches idle.
+
+**Snapshots.** No snapshot is taken at a lower depth. The Mac's screen
+address would be the shadow screen's. The log says `snapshot postponed:
+the Mac's screen is at 4 bpp, below its own depth` and the snapshot is
+taken once Monitors is back at the window's depth.
 
 **Keyboard.** The Apple Extended Keyboard keypad always types digits in
 native applications. Shift leaves its digits and operators unchanged.
