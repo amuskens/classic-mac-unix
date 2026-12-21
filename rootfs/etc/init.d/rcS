@@ -8,7 +8,8 @@ case " $(cat /proc/cmdline) " in
             /usr/bin/desk -B && export DESK_SPLASH_PAINTED=1
         fi;;
 esac
-hostname copland
+# The computer name from the Sharing control panel, else the default.
+hostname -F /etc/hostname 2>/dev/null || hostname copland
 echo
 echo "  Copland OS - booted on $(uname -m), kernel $(uname -r)"
 grep -E '^(CPU|MMU|FPU|Model|System Memory)' /proc/hardware 2>/dev/null | sed 's/^/  /'

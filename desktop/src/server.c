@@ -53,6 +53,7 @@
 #include "mission.h"
 #include "dockprefs.h"
 #include "panels.h"
+#include "printconf.h"
 #include "clip.h"
 #include "route.h"
 
@@ -259,13 +260,14 @@ static int fb_init(const char *dev)
 }
 
 static void remote_damage(Rect r);
+static int energy_level;
 void plat_present(Rect r)
 {
 	if (rect_empty(r))
 		return;
 	r = rect_isect(r, rect_make(0, 0, screen.w, screen.h));
 	remote_damage(r);
-	if (!shadow) return;
+	if (!shadow || energy_level == 2) return;
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
 	if (fb_bpp == 16) {
 		display_present_rgb555(&screen, wm_rgb, colors, pix, fb_fix.line_length, r);
@@ -1272,6 +1274,7 @@ static void client_message(int slot)
 		struct desk_pcm pcm;
 		struct desk_apple_item apple;
 		struct desk_dock_item dock;
+		struct desk_recent_item recent;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -1419,6 +1422,12 @@ static void client_message(int slot)
 		if (n == sizeof m.dock && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_DESKTOP)) {
 			m.dock.name[DESK_TITLE_LEN-1] = 0;
 			wm_pin(&m.dock);
+		}
+		break;
+	case DESK_RECENT_ITEM:
+		if (n == sizeof m.recent && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_DESKTOP)) {
+			m.recent.name[DESK_TITLE_LEN-1] = 0;
+			wm_recent_item(&m.recent);
 		}
 		break;
 	case DESK_PANEL_OPEN:
@@ -1855,6 +1864,204 @@ static int set_clock(time_t when)
 	return 0;
 }
 
+/* ------------------------------------------- Sharing and Printers hooks
+ * The panels validate, and these check again: the computer name and
+ * printers.conf change only for an administrator and only to text that
+ * parses. Work in the user's home runs in a child with the user's
+ * credentials, so links there cannot point the server elsewhere. */
+static int as_user(int (*fn)(void *), void *arg)
+{
+	if (!sess_uid) return fn(arg) ? 1 : 0;
+	gid_t groups[16];
+	int ng = user_groups(groups, 16);
+	pid_t pid = fork();
+	if (pid < 0) return -1;
+	if (!pid) {
+		if (setgroups(ng, groups) || setresgid(sess_gid, sess_gid, sess_gid) ||
+		    setresuid(sess_uid, sess_uid, sess_uid) || getuid() != sess_uid)
+			_exit(126);
+		_exit(fn(arg) ? 1 : 0);
+	}
+	int status;
+	pid_t r;
+	do r = waitpid(pid, &status, 0); while (r < 0 && errno == EINTR);
+	return r == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* Replace path with text: a new file beside it, then rename. */
+static int replace_file(int dir, const char *name, const char *text, size_t len, mode_t mode)
+{
+	char tmp[80];
+	snprintf(tmp, sizeof tmp, ".%s.new", name);
+	int fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+	int ok = fd >= 0 && !fchmod(fd, mode) && write(fd, text, len) == (ssize_t)len && !fsync(fd);
+	if (fd >= 0 && close(fd)) ok = 0;
+	if (ok) ok = !renameat(dir, tmp, dir, name);
+	if (!ok) unlinkat(dir, tmp, 0);
+	return ok ? 0 : -1;
+}
+
+static int set_hostname(const char *name)
+{
+	if (!session_admin() || !panels_hostname_ok(name)) return -1;
+	if (sethostname(name, strlen(name))) return -1;
+	char text[72];
+	int n = snprintf(text, sizeof text, "%s\n", name);
+	int dir = open("/etc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	int rc = dir >= 0 ? replace_file(dir, "hostname", text, n, 0644) : -1;
+	if (dir >= 0) close(dir);
+	LOG("computer name set to %s by uid %u%s", name, sess_uid, rc ? " (not saved in /etc/hostname)" : "");
+	return 0;
+}
+
+static int write_printers(const char *text)
+{
+	PrintConf c;
+	static char canonical[8192];
+	if (!session_admin() || printconf_parse(&c, text) || printconf_format(&c, canonical, sizeof canonical) < 0)
+		return -1;
+	if (mkdir("/etc/macprint", 0755) && errno != EEXIST) return -1;
+	int dir = open("/etc/macprint", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	struct stat st;
+	if (dir < 0 || fstat(dir, &st) || st.st_uid != 0 || (st.st_mode & 022)) {
+		if (dir >= 0) close(dir);
+		return -1;
+	}
+	int rc = replace_file(dir, "printers.conf", canonical, strlen(canonical), 0644);
+	close(dir);
+	LOG("printers.conf %s by uid %u", rc ? "could not be written" : "written", sess_uid);
+	return rc;
+}
+
+static struct { const char *name; char *text; int size, write, pipe; } user_io;
+static int user_file_child(void *arg)
+{
+	(void)arg;
+	int home = open(sess_home, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (home < 0) return 1;
+	if (user_io.write) return replace_file(home, user_io.name, user_io.text, user_io.size, 0600);
+	int fd = openat(home, user_io.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) return 1;
+	ssize_t n = read(fd, user_io.text, user_io.size);
+	close(fd);
+	return n < 0 || (user_io.pipe >= 0 && write(user_io.pipe, user_io.text, n) != n);
+}
+static int user_file(const char *name, char *text, int size, int write)
+{
+	if (!*sess_home || strchr(name, '/')) return -1;
+	user_io = (typeof(user_io)){name, text, size, write, -1};
+	if (write) return as_user(user_file_child, NULL) ? -1 : 0;
+	int p[2];
+	if (size > 4096 || pipe2(p, O_CLOEXEC)) return -1;
+	user_io.pipe = p[1];
+	int rc = as_user(user_file_child, NULL), n = -1;
+	close(p[1]);
+	if (!rc) {
+		/* Small enough to sit whole in the pipe. */
+		fcntl(p[0], F_SETFL, O_NONBLOCK);
+		n = read(p[0], text, size);
+	}
+	close(p[0]);
+	return n < 0 ? -1 : n;
+}
+
+static int mkdir_child(void *path)
+{
+	char p[PC_PATH];
+	snprintf(p, sizeof p, "%s", (const char *)path);
+	for (char *c = p + 1; ; c++)
+		if (*c == '/' || !*c) {
+			char end = *c;
+			*c = 0;
+			if (mkdir(p, 0700) && errno != EEXIST) return 1;
+			if (!end) return 0;
+			*c = '/';
+		}
+}
+static int user_mkdir(const char *path)
+{
+	return printconf_folder_ok(path) && !as_user(mkdir_child, (void *)path) ? 0 : -1;
+}
+
+/* macprintd reads the peer's uid from SO_PEERCRED, which records the
+ * credentials of the task that connects. The server makes the socket and
+ * a child with the user's credentials connects it. */
+static struct sockaddr_un print_addr = {.sun_family = AF_UNIX, .sun_path = MACPRINT_SOCKET};
+static int print_fd;
+static int connect_child(void *arg)
+{
+	(void)arg;
+	return connect(print_fd, (struct sockaddr *)&print_addr, sizeof print_addr) != 0;
+}
+static int print_connect(void)
+{
+	if (access(MACPRINT_SOCKET, F_OK)) return -1;
+	print_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (print_fd < 0) return -1;
+	struct timeval tv = {1, 0};
+	setsockopt(print_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	setsockopt(print_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+	if (as_user(connect_child, NULL)) {
+		close(print_fd);
+		return -1;
+	}
+	return print_fd;
+}
+
+static unsigned sharing_status(void)
+{
+	return (remote_available ? SHARE_REMOTE_INSTALLED : 0) | (remote_mode & (SSH_ON | SHARE_ON | INPUT_ON));
+}
+
+/* Energy Saver. Dimming uses a darker colour table; off uses a black
+ * table, FBIOBLANK or black pixels, and no presents until it ends. */
+static int energy_blank;
+static int energy_palette(int num, int den)
+{
+	if (fb_fix.visual != FB_VISUAL_PSEUDOCOLOR || display.console || wm_rgb) return 0;
+	uint16_t r[256], g[256], b[256];
+	int count = fb_bpp <= 8 ? 1 << fb_bpp : 256;
+	for (int i = 0; i < count; i++) {
+		const uint8_t *rgb = display.rgb[i];
+		r[i] = rgb[0] * num / den * 0x0101;
+		g[i] = rgb[1] * num / den * 0x0101;
+		b[i] = rgb[2] * num / den * 0x0101;
+	}
+	struct fb_cmap cmap = {0, count, r, g, b, NULL};
+	return !ioctl(fb_fd, FBIOPUTCMAP, &cmap);
+}
+void plat_energy(int level)
+{
+	if (level == 1) energy_palette(2, 5);
+	else if (level == 2) {
+		if (energy_palette(0, 1)) energy_blank = 0;
+		else if (!ioctl(fb_fd, FBIOBLANK, FB_BLANK_NORMAL)) energy_blank = 1;
+		else {
+			energy_blank = 0;
+			uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+			if (wm_rgb) memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
+			else if (shadow) {
+				/* One black row, read for every row of the screen. */
+				uint8_t *row = malloc(screen.w);
+				if (row) {
+					memset(row, C_BLACK, screen.w);
+					Surface black = screen;
+					black.pix = row;
+					black.stride = 0;
+					display_present(&display, &black, pix, fb_fix.line_length, rect_make(0, 0, screen.w, screen.h));
+					free(row);
+				}
+			}
+		}
+	} else {
+		if (energy_blank) ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
+		energy_blank = 0;
+		if (energy_level) set_palette(NULL);
+	}
+	energy_level = level;
+	LOG("energy saver: screen %s", level == 2 ? "off" : level ? "dimmed" : "on");
+}
+
 /* Apply what the server owns, then tell every client to repaint. */
 static void prefs_changed(unsigned groups)
 {
@@ -2155,7 +2362,9 @@ int desk_server_main(int argc, char **argv)
 	mission_init(sess_uid);
 	dock_prefs_init(sess_uid);
 	{
-		static const PanelHooks hooks = {session_admin, set_clock, prefs_changed};
+		static PanelHooks hooks = {session_admin, set_clock, prefs_changed, set_hostname, write_printers,
+					   user_file, user_mkdir, print_connect, sharing_status, sound_alert};
+		hooks.home = sess_home;
 		panels_init(sess_uid, &hooks);
 	}
 	wm_effects = !getenv("DESK_NO_EFFECTS");

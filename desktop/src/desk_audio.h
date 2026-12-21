@@ -3,9 +3,10 @@
  * identifies each fixed-size unsigned mono block on the host stream. */
 #include <fcntl.h>
 #include "controls.h"
+#include "panels.h"
 
 static int quadra_pcm = -1;
-enum { SOUND_W = 392, SOUND_H = 226, PACKET = 1 + DESK_FRAMES };
+enum { SOUND_W = 392, SOUND_H = 262, PACKET = 1 + DESK_FRAMES, SOUND_CONTROLS = 6 };
 enum { INPUT_OFF, INPUT_MIC, INPUT_TONE };
 static struct {
 	Win *panel;
@@ -15,9 +16,22 @@ static struct {
 	uint8_t tx[PACKET], rx[PACKET], mic[4][DESK_FRAMES];
 	unsigned read, count;
 	unsigned phase, test_phase;
+	int alert;		/* 1 + the alert sound playing, or 0 */
+	unsigned alert_pos;
 	pid_t owner;
 	int exclusive_id;
 } sound = {.fd = -1, .volume = 65, .gain = 100};
+
+/* The alert sound chosen in the Sound panel (prefs.h P_ALERT), mixed
+ * like the test tone into the next blocks. */
+static void sound_alert(int k)
+{
+	if (k < 0 || k >= PREFS_ALERTS) return;
+	sound.alert = k + 1;
+	sound.alert_pos = 0;
+	sound.dormant = 0;
+	sound.next = now_ms() - (quadra_pcm >= 0 ? 34 : 0);
+}
 
 static void sound_init(void)
 {
@@ -191,6 +205,9 @@ static void sound_controls(UiControl *controls)
 		controls[i+2] = (UiControl){.id=i+3, .kind=UI_RADIO, .group=1,
 			.r=rect_make(14+118*i,117,114,20), .label=labels[i], .value=i == sound.input,
 			.flags=i == INPUT_MIC && !sound.ready ? UI_DISABLED : 0};
+	int alert = desk_prefs.h.type ? desk_prefs.v[P_ALERT] : 0;
+	controls[5] = (UiControl){.id=6, .kind=UI_POPUP, .r=rect_make(139,182,160,24),
+		.items=prefs_alert_names, .count=PREFS_ALERTS, .value=alert < PREFS_ALERTS ? alert : 0};
 }
 static void sound_draw(int full)
 {
@@ -218,19 +235,22 @@ static void sound_draw(int full)
 		gfx_text(s, 15, y + 4, j ? "Input gain" : "Volume", C_BLACK, 0);
 		sound_levels(s, j, 1);
 	}
-	UiControl controls[5];
-	sound_controls(controls);
-	ui_draw(s, &sound_ui, controls, 5);
 	gfx_hline(s, 14, SOUND_W - 14, 92, C_BLACK);
 	gfx_text(s, 15, 111, "Sound input", C_BLACK, 1);
 	gfx_hline(s, 14, SOUND_W - 14, 173, C_BLACK);
+	gfx_text(s, 15, 199, "Alert sound", C_BLACK, 1);
+	gfx_hline(s, 14, SOUND_W - 14, 214, C_BLACK);
 	const char *status = sound.input == INPUT_OFF ? "Microphone off. Recordings will be silent." :
 		sound.input == INPUT_TONE ? "Test tone selected. No microphone is used." :
 		sound.permission < 0 ? "Microphone denied. Check host permissions." :
 		!sound.permission ? "Approve microphone access on the host Mac." :
 		"Microphone on for the front MacBox only.";
-	gfx_text(s, 15, 193, status, C_BLACK, 0);
-	gfx_text(s, 15, 213, "Mono, 22 kHz. Changes take effect immediately.", C_BLACK, 0);
+	gfx_text(s, 15, 232, status, C_BLACK, 0);
+	gfx_text(s, 15, 250, "Mono, 22 kHz. Changes take effect immediately.", C_BLACK, 0);
+	/* Last, so that the alert popup's menu covers the text below it. */
+	UiControl controls[SOUND_CONTROLS];
+	sound_controls(controls);
+	ui_draw(s, &sound_ui, controls, SOUND_CONTROLS);
 	wm_damage(w, s->clip);
 }
 
@@ -258,10 +278,15 @@ static void sound_event(struct desk_event *e)
 	if (e->kind == DESK_EV_DEACTIVATE ||
 	    (e->kind == DESK_EV_MOUSE_UP && e->value == DESK_CANCEL)) sound.drag = 0;
 	if (!sound.drag) {
-		UiControl controls[5];
+		UiControl controls[SOUND_CONTROLS];
 		sound_controls(controls);
-		int hit = ui_event(&sound_ui, controls, 5, rect_make(0,0,SOUND_W,SOUND_H), e);
+		int hit = ui_event(&sound_ui, controls, SOUND_CONTROLS, rect_make(0,0,SOUND_W,SOUND_H), e);
 		if (hit == 1) sound.mute = sound_ui.value;
+		else if (hit == 6) {
+			/* Saved at once, as the other Sound settings apply at once. */
+			panels_set_pref(P_ALERT, sound_ui.value);
+			sound_alert(sound_ui.value);
+		}
 		else if (hit == 2) {
 			sound.test = 24;
 			/* Prime the local queue with two extra blocks before sleeping. */
@@ -290,7 +315,7 @@ static void sound_event(struct desk_event *e)
 
 static int sound_timeout(uint32_t now, int timeout)
 {
-	if (sound.dormant && !sound.panel && !sound.test) return timeout;
+	if (sound.dormant && !sound.panel && !sound.test && !sound.alert) return timeout;
 	int t = (int)(sound.next - now);
 	if (!sound.next || t < 0) t = 0;
 	return timeout < 0 || timeout > t ? t : timeout;
@@ -316,17 +341,22 @@ static void sound_direct(const struct desk_pcm *b)
 
 static void sound_tick(uint32_t now)
 {
-	if (sound.dormant && !sound.panel && !sound.test) return;
+	if (sound.dormant && !sound.panel && !sound.test && !sound.alert) return;
 	sound.dormant = 0;
 	Win *mac = wm_active_mac();
 	Client *exclusive = sound_exclusive(mac);
 	if (sound.next && (int)(now - sound.next) < 0) return;
 	sound_link(now);
 	int mix[DESK_FRAMES];
-	int active = sound.test != 0;
+	int active = sound.test || sound.alert;
 	if (active) {
-		sound.test--;
-		for (int i = 0; i < DESK_FRAMES; i++) mix[i] = sound_wave(&sound.test_phase) - 128;
+		for (int i = 0; i < DESK_FRAMES; i++) mix[i] = sound.test ? sound_wave(&sound.test_phase) - 128 : 0;
+		if (sound.test) sound.test--;
+		for (int i = 0; sound.alert && i < DESK_FRAMES; i++) {
+			int v = prefs_alert_sample(sound.alert - 1, sound.alert_pos++);
+			if (v < 0) sound.alert = 0;
+			else mix[i] += v - 128;
+		}
 	}
 	const struct desk_pcm *direct = NULL;
 	for (int j = 0; j < (exclusive ? 1 : MAX_CLIENTS); j++) {

@@ -59,6 +59,17 @@ enum {
 	P_DISK_INFO,		/* 1: show disk information in window headers */
 	/* Energy Saver */
 	P_DIM,			/* prefs_dim_minutes[]; 0 = never */
+	P_BLANK,		/* prefs_blank_minutes[]; 0 = never: turn the display off */
+	/* Region */
+	P_DECIMAL,		/* prefs_decimals[]: decimal separator */
+	P_THOUSANDS,		/* prefs_thousands[]: digit group separator */
+	P_DATE_FORMAT,		/* prefs_date_names[] */
+	/* Apple Menu Options */
+	P_SUBMENUS,		/* 1: Recent Applications and Documents submenus */
+	P_RECENT_DOCS,		/* prefs_recent_counts[]: documents to remember */
+	P_RECENT_APPS,		/* prefs_recent_counts[]: applications to remember */
+	/* Sound */
+	P_ALERT,		/* prefs_alert_names[] */
 	P_COUNT
 };
 
@@ -79,7 +90,13 @@ extern const PrefColor prefs_accents[PREFS_ACCENTS];	/* menu and focus highlight
 extern const PrefColor prefs_label_colors[PREFS_LABEL_COLORS];
 extern const char *const prefs_zone_names[PREFS_ZONES];
 extern const char *const prefs_zone_tz[PREFS_ZONES];	/* POSIX TZ, NULL = system */
-extern const uint16_t prefs_repeat_ms[5], prefs_delay_ms[5], prefs_dim_minutes[6];
+extern const uint16_t prefs_repeat_ms[5], prefs_delay_ms[5], prefs_dim_minutes[6], prefs_blank_minutes[6];
+#define PREFS_DATE_FORMATS 6
+#define PREFS_ALERTS 5
+extern const char prefs_decimals[2], prefs_thousands[5];
+extern const char *const prefs_date_names[PREFS_DATE_FORMATS];	/* samples, for the Region panel */
+extern const uint8_t prefs_recent_counts[6];
+extern const char *const prefs_alert_names[PREFS_ALERTS];
 extern const char *const prefs_default_labels[DESK_LABELS];
 
 /* The live session copy. Servers fill it with prefs_parse(); clients get it
@@ -109,4 +126,16 @@ unsigned prefs_click_ms(unsigned normal);
 int prefs_accel(int delta, int *rem);
 /* Menu bar clock text ("" when the clock is off), at most 5 characters. */
 void prefs_clock_label(const struct tm *tm, char out[6]);
+/* Region: a date ("21 Dec 2026", "12/21/2026", ...), a time ("13:05",
+ * "1:05 PM", with seconds if asked) and whole numbers with the digit
+ * group separator ("1,234,567"). out is always terminated. */
+void prefs_format_date(const struct tm *tm, char *out, int size);
+void prefs_format_time(const struct tm *tm, int seconds, char *out, int size);
+void prefs_format_number(unsigned long long n, char *out, int size);
+char prefs_decimal(void);			/* '.' or ',' */
+/* Apple Menu Options: how many recent items of a kind to keep (0 = off). */
+int prefs_recent_limit(int apps);
+/* Sound: sample i (22,050 Hz, unsigned 8-bit) of alert sound k, or -1
+ * past its end. Integer only, no tables of samples. */
+int prefs_alert_sample(int k, unsigned i);
 #endif

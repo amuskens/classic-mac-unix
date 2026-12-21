@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <linux/input.h>
 #include "deskc.h"
+#include "prefs.h"
 #include "finder.h"
 #include "wm.h"
 
@@ -60,9 +61,10 @@ int desk_clock_main(int argc, char **argv)
 			 cy - icos60(tm.tm_sec) * (r - 6) / 1024, C_RED);
 		gfx_disc(s, cx, cy, 2, C_BLACK);
 		char line[32];
-		strftime(line, sizeof line, "%H:%M:%S", &tm);
+		/* Region and Date & Time: 12 or 24 hours, and the date format. */
+		prefs_format_time(&tm, 1, line, sizeof line);
 		gfx_text(s, (W - gfx_text_width(line, 1)) / 2, cy + r + 16, line, C_BLACK, 1);
-		strftime(line, sizeof line, "%a %d %b %Y", &tm);
+		prefs_format_date(&tm, line, sizeof line);
 		gfx_text(s, (W - gfx_text_width(line, 0)) / 2, cy + r + 30, line, C_GRAY5, 0);
 		desk_damage(w, rect_make(0, 0, W, H));
 		/* sleep to the next second, handling events meanwhile */

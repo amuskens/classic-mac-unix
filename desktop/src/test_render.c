@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "printconf.h"
 #include "wm.h"
 #include "finder.h"
 #include "mission.h"
@@ -80,6 +84,8 @@ static int have_text;
 const uint8_t *plat_paste_text(size_t *n) { *n = have_text; return (const uint8_t *)"1"; }
 void plat_panel_open(const char *name) {}
 int plat_startup_palette(const uint8_t (*rgb)[3]) { return 0; }
+static int energy_calls[3];
+void plat_energy(int level) { if (level >= 0 && level < 3) energy_calls[level]++; }
 /* Model a framebuffer that sees only the rectangles actually presented. */
 static uint8_t visible[600][800];
 static unsigned submitted, dock_pixels;
@@ -634,9 +640,9 @@ static void check_dock_name(int center, int gap, const char *name)
 static void check_panel_rows(void)
 {
 	static const char *const labels[] = {
-		"Accessibility...", "Desktop Patterns...", "Displays", "Dock...", "MacBox...",
-		"Mission Control...", "Network", "Remote Access...", "Snapshots...",
-		"Sound...", "Startup Disk...", "Users..."
+		"Accessibility...", "Apple Menu Options...", "Desktop Patterns...", "Displays", "Dock...",
+		"Energy Saver...", "MacBox...", "Mission Control...", "Network", "Printers...", "Region...",
+		"Remote Access...", "Sharing...", "Snapshots...", "Sound...", "Startup Disk...", "Users..."
 	};
 	int left = 245;
 	while (left && scr.pix[51*scr.stride+left-1] == C_BLACK) left--;
@@ -815,14 +821,382 @@ static void type_text(const char *text, uint32_t *t)
 	for (; *text; text++) wm_key(30, 1, *text, 0, ++*t);
 }
 
+/* Region: the formats, and the panel saving them with the shared clock. */
+static void test_region(const char *dir, uint32_t *clock, PanelHooks *hooks)
+{
+	uint32_t t = *clock;
+	struct tm tm = {.tm_year = 126, .tm_mon = 11, .tm_mday = 21, .tm_hour = 13, .tm_min = 5, .tm_sec = 7};
+	char text[40];
+	static const char *const dates[] = {"21 Dec 2026", "Dec 21, 2026", "2026-12-21", "12/21/2026",
+					    "21/12/2026", "21.12.2026"};
+	for (int i = 0; i < PREFS_DATE_FORMATS; i++) {
+		desk_prefs.v[P_DATE_FORMAT] = i;
+		prefs_format_date(&tm, text, sizeof text);
+		CHECK(!strcmp(text, dates[i]) && !strcmp(prefs_date_names[i], dates[i]), "date format %d: %s", i, text);
+	}
+	desk_prefs.v[P_DATE_FORMAT] = 0;
+	prefs_format_time(&tm, 1, text, sizeof text);
+	CHECK(!strcmp(text, "13:05:07"), "24-hour time with seconds");
+	desk_prefs.v[P_CLOCK24] = 0;
+	prefs_format_time(&tm, 0, text, sizeof text);
+	CHECK(!strcmp(text, "1:05 PM"), "12-hour time: %s", text);
+	tm.tm_hour = 0;
+	prefs_format_time(&tm, 0, text, sizeof text);
+	CHECK(!strcmp(text, "12:05 AM"), "12-hour midnight: %s", text);
+	desk_prefs.v[P_CLOCK24] = 1;
+	static const char *const groups[] = {"1,234,567", "1.234.567", "1 234 567", "1'234'567", "1234567"};
+	for (int i = 0; i < 5; i++) {
+		desk_prefs.v[P_THOUSANDS] = i;
+		prefs_format_number(1234567, text, sizeof text);
+		CHECK(!strcmp(text, groups[i]), "digit groups %d: %s", i, text);
+	}
+	prefs_format_number(999, text, sizeof text);
+	CHECK(!strcmp(text, "999"), "no separator below 1000");
+	desk_prefs.v[P_THOUSANDS] = 0;
+	desk_prefs.v[P_DECIMAL] = 1;
+	CHECK(prefs_decimal() == ',', "decimal comma");
+	desk_prefs.v[P_DECIMAL] = 0;
+
+	panels_open(PANEL_REGION);
+	Win *panel = wm_front();
+	CHECK(panel == panels_window(PANEL_REGION), "Region opens");
+	shot(dir, "08l-region");
+	int x = panel->content.x0, y = panel->content.y0;
+	int keys[] = {15, 57, 108, 108, 28};	/* Date format: 2026-12-21 */
+	for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) wm_key(keys[i], 1, 0, 0, ++t);
+	press_at(x + 30, y + 56, &t);		/* 24-hour clock off */
+	changed_groups = 0;
+	press_at(x + 360 - 55, y + 232 - 24, &t);
+	CHECK(!panels_window(PANEL_REGION) && desk_prefs.v[P_DATE_FORMAT] == 2 && !desk_prefs.v[P_CLOCK24] &&
+	      changed_groups == (DESK_PREFS_REGION | DESK_PREFS_CLOCK), "Region saves its formats and the clock");
+	panels_init(501, hooks);
+	CHECK(desk_prefs.v[P_DATE_FORMAT] == 2 && !desk_prefs.v[P_CLOCK24], "Region persists");
+	panels_set_pref(P_CLOCK24, 1);
+	panels_set_pref(P_DATE_FORMAT, 0);
+	*clock = t;
+}
+
+/* Energy Saver: dims, turns off, stays idle and wakes without the click. */
+static void test_energy(const char *dir, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	panels_open(PANEL_ENERGY);
+	Win *panel = wm_front();
+	CHECK(panel == panels_window(PANEL_ENERGY), "Energy Saver opens");
+	shot(dir, "08m-energy-saver");
+	int x = panel->content.x0, y = panel->content.y0;
+	int keys[] = {15, 57, 108, 28, 15, 57, 108, 28};	/* dim after 2, off after 5 minutes */
+	for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) wm_key(keys[i], 1, 0, 0, ++t);
+	press_at(x + 360 - 55, y + 220 - 24, &t);
+	CHECK(!panels_window(PANEL_ENERGY) && desk_prefs.v[P_DIM] == 1 && desk_prefs.v[P_BLANK] == 1,
+	      "Energy Saver saves");
+	/* plat_now_ms() is 1000 here: the timer restarted when it saved. */
+	int timeout = wm_timeout(1000);
+	CHECK(timeout >= 0 && timeout <= 120000, "the dim deadline bounds the timeout (%d)", timeout);
+	memset(energy_calls, 0, sizeof energy_calls);
+	wm_tick(1000 + 119999);
+	CHECK(!wm_energy_level(), "not dimmed early");
+	wm_tick(1000 + 120000);
+	CHECK(wm_energy_level() == 1 && energy_calls[1] == 1, "dimmed after 2 minutes");
+	timeout = wm_timeout(1000 + 120000);
+	CHECK(timeout > 0 && timeout <= 180000, "then the off deadline (%d)", timeout);
+	wm_tick(1000 + 300000);
+	CHECK(wm_energy_level() == 2 && energy_calls[2] == 1, "off after 5 minutes");
+	CHECK(wm_timeout(1000 + 300001) < 0, "no wakeups while the screen is off");
+	unsigned before = submitted;
+	wm_tick(1000 + 400000);
+	CHECK(submitted == before, "nothing is painted while the screen is off");
+	int n = ncommands, ev = nev;
+	wm_button(0, 1, ++t);
+	CHECK(!wm_energy_level() && energy_calls[0] == 1 && submitted > before, "a click wakes the screen");
+	wm_button(0, 0, ++t);
+	CHECK(ncommands == n && nev == ev, "the waking click does nothing else");
+	panels_set_pref(P_DIM, 0);
+	panels_set_pref(P_BLANK, 0);
+	wm_tick(1000 + 100000000);
+	CHECK(!wm_energy_level(), "Never turns it off");
+	*clock = t;
+}
+
+static Win *desktop_win(void)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->flags & DESK_WF_DESKTOP) return wm_wins[i];
+	return NULL;
+}
+
+/* Apple Menu Options and the Recent submenus in the Apple menu. */
+static void test_apple_menu(const char *dir, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	panels_open(PANEL_APPLE_MENU);
+	Win *panel = wm_front();
+	CHECK(panel == panels_window(PANEL_APPLE_MENU), "Apple Menu Options opens");
+	shot(dir, "08n-apple-menu-options");
+	wm_key(1, 1, 0, 0, ++t);
+	CHECK(!panels_window(PANEL_APPLE_MENU), "Apple Menu Options cancels");
+	CHECK(prefs_recent_limit(0) == 15 && prefs_recent_limit(1) == 15, "15 of each by default");
+	Win *desk = desktop_win();
+	CHECK(desk != NULL, "a desktop Finder for the recent items");
+	if (!desk) return;
+	wm_recent_item(&(struct desk_recent_item){.kind = DESK_RECENT_CLEAR, .generation = 7});
+	wm_recent_item(&(struct desk_recent_item){.kind = DESK_RECENT_APP, .generation = 7, .name = "SimpleText"});
+	wm_recent_item(&(struct desk_recent_item){.kind = DESK_RECENT_DOC, .generation = 7, .name = "Letter"});
+	wm_recent_item(&(struct desk_recent_item){.kind = DESK_RECENT_DOC, .generation = 7,
+		.name = "A very long document name that does not fit"});
+	wm_recent_item(&(struct desk_recent_item){.kind = DESK_RECENT_DOC, .generation = 6, .name = "Stale"});
+	/* Apple menu: About, -, Control Panels, Recent Applications, Recent Documents. */
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 92, &t);
+	move_to(205, 92, &t);
+	move_to(245, 108, &t);
+	shot(dir, "08o-recent-documents");
+	nev = 0;
+	wm_button(0, 0, ++t);
+	CHECK(count_ev(desk, DESK_EV_MENU, F_OPEN_RECENT, 7 << 16 | 0 << 8 | 1) == 1,
+	      "a recent document goes to the Finder by kind, index and generation");
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 76, &t);
+	move_to(205, 76, &t);
+	move_to(245, 76, &t);
+	nev = 0;
+	wm_button(0, 0, ++t);
+	CHECK(count_ev(desk, DESK_EV_MENU, F_OPEN_RECENT, 7 << 16 | 1 << 8 | 0) == 1, "a recent application");
+	/* Submenus off: the row below Control Panels is a separator. */
+	CHECK(!panels_set_pref(P_SUBMENUS, 0) && !desk_prefs.v[P_SUBMENUS], "turn submenus off");
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 76, &t);
+	move_to(205, 76, &t);
+	nev = 0;
+	int n = ncommands;
+	wm_button(0, 0, ++t);
+	CHECK(!count_ev(desk, DESK_EV_MENU, -1, -1) && ncommands == n, "no Recent submenus when they are off");
+	panels_set_pref(P_SUBMENUS, 1);
+	CHECK(panels_set_pref(P_RECENT_DOCS, 9) < 0, "values out of range are refused");
+	*clock = t;
+}
+
+static char hostname_set[64];
+static int test_set_hostname(const char *name) { snprintf(hostname_set, sizeof hostname_set, "%s", name); return 0; }
+static unsigned test_sharing_status(void) { return SHARE_REMOTE_INSTALLED | SHARE_SSH; }
+static int admin_flag = 1;
+static int test_admin_flag(void) { return admin_flag; }
+
+static void test_sharing(const char *dir, uint32_t *clock, PanelHooks *hooks)
+{
+	uint32_t t = *clock;
+	ncommands = 0;	/* (it keeps 16) */
+	hooks->set_hostname = test_set_hostname;
+	hooks->sharing = test_sharing_status;
+	hooks->admin = test_admin_flag;
+	panels_init(501, hooks);
+	panels_open(PANEL_SHARING);
+	Win *panel = wm_front();
+	CHECK(panel == panels_window(PANEL_SHARING), "Sharing opens");
+	int x = panel->content.x0, y = panel->content.y0;
+	press_at(x + 250, y + 24, &t);
+	for (int i = 0; i < 70; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("quadra_610.lan", &t);	/* '_' and '.' are not typed */
+	shot(dir, "08p-sharing");
+	press_at(x + 380 - 55, y + 262 - 24, &t);
+	CHECK(!panels_window(PANEL_SHARING) && !strcmp(hostname_set, "quadra610lan"), "set the computer name");
+	panels_open(PANEL_SHARING);
+	press_at(x + 250, y + 24, &t);
+	for (int i = 0; i < 70; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("-x", &t);
+	hostname_set[0] = 0;
+	press_at(x + 380 - 55, y + 262 - 24, &t);
+	CHECK(panels_window(PANEL_SHARING) && !hostname_set[0], "an invalid name keeps the panel open");
+	wm_key(1, 1, 0, 0, ++t);
+	CHECK(panels_hostname_ok("copland") && panels_hostname_ok("a-1") && !panels_hostname_ok("a-") &&
+	      !panels_hostname_ok("") && !panels_hostname_ok("a.b"), "host name rules");
+	/* Remote Access opens from Sharing. */
+	panels_open(PANEL_SHARING);
+	int n = ncommands;
+	press_at(x + 16 + 70, y + 172 + 12, &t);
+	CHECK(ncommands == n + 1 && commands[ncommands-1] == CMD_REMOTE, "Remote Access... from Sharing");
+	if (panels_window(PANEL_SHARING)) wm_key(1, 1, 0, 0, ++t);
+	*clock = t;
+}
+
+/* Printers: a temporary printers.conf, ~/.macprint in memory and a fake
+ * macprintd in a child process. */
+static char written_conf[8192], user_text[1024];
+static int conf_writes, mkdirs, connects, service_up;
+static int test_write_printers(const char *text)
+{
+	conf_writes++;
+	snprintf(written_conf, sizeof written_conf, "%s", text);
+	return 0;
+}
+static int test_user_file(const char *name, char *text, int size, int write)
+{
+	if (strcmp(name, ".macprint")) return -1;
+	if (write) { snprintf(user_text, sizeof user_text, "%.*s", size, text); return 0; }
+	int n = strlen(user_text);
+	if (n > size) n = size;
+	memcpy(text, user_text, n);
+	return n;
+}
+static int test_user_mkdir(const char *path) { (void)path; mkdirs++; return 0; }
+static void fake_macprintd(int fd)
+{
+	struct timeval tv = {2, 0};
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	uint8_t in[64], out[sizeof(MpHeader) + sizeof(MpItem)];
+	for (;;) {
+		ssize_t n = recv(fd, in, sizeof in, 0);
+		if (n < (ssize_t)sizeof(MpHeader)) _exit(0);
+		if (!memcmp(in, "LIST", 4)) {
+			for (int i = 0; i < 2; i++) {
+				MpItem item = {.id = 5 + i, .uid = 501, .state = i ? MP_WAITING : MP_PRINTING, .pages = 3};
+				snprintf(item.name, sizeof item.name, i ? "Budget" : "Letter to Anna");
+				strcpy(item.printer, i ? "Office" : "PDF");
+				MpHeader h = {{'I', 'T', 'E', 'M'}, sizeof item};
+				memcpy(out, &h, sizeof h);
+				memcpy(out + sizeof h, &item, sizeof item);
+				send(fd, out, sizeof out, 0);
+			}
+			MpHeader end = {{'E', 'N', 'D', ' '}, 0};
+			send(fd, &end, sizeof end, 0);
+		} else {
+			MpHeader ok = {{'O', 'K', ' ', ' '}, 0};
+			send(fd, &ok, sizeof ok, 0);
+		}
+	}
+}
+static int test_print_connect(void)
+{
+	connects++;
+	if (!service_up) return -1;
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return -1;
+	pid_t pid = fork();
+	if (!pid) { close(sv[0]); fake_macprintd(sv[1]); }
+	close(sv[1]);
+	struct timeval tv = {2, 0};
+	setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	return sv[0];
+}
+
+static void test_printers(const char *dir, uint32_t *clock, PanelHooks *hooks)
+{
+	uint32_t t = *clock;
+	char path[] = "/tmp/desk-printers-XXXXXX";
+	int fd = mkstemp(path);
+	if (fd < 0) { CHECK(0, "create printers.conf"); return; }
+	static const char conf[] =
+		"printer PDF   pdf      -\n"
+		"printer Office ipp     ipp://192.168.0.50/ipp/print\n"
+		"printer Laser  socket  192.168.0.51:9100\n"
+		"default Office\n"
+		"appletalk \"Linux Printer\" Office\n";
+	CHECK(write(fd, conf, sizeof conf - 1) == sizeof conf - 1, "write printers.conf");
+	close(fd);
+	hooks->printers_conf = path;
+	hooks->write_printers = test_write_printers;
+	hooks->user_file = test_user_file;
+	hooks->user_mkdir = test_user_mkdir;
+	hooks->print_connect = test_print_connect;
+	hooks->home = "/home/mac";
+	panels_init(501, hooks);
+	panels_open(PANEL_PRINTERS);
+	Win *panel = wm_front();
+	CHECK(panel == panels_window(PANEL_PRINTERS), "Printers opens");
+	CHECK(panel->content.y1 - panel->content.y0 <= 480 - 2 * 20 - 2, "Printers fits a 640x480 screen");
+	int x = panel->content.x0, y = panel->content.y0;
+	shot(dir, "08q-printers");
+	press_at(x + 100, y + 45 + 2*20 + 10, &t);	/* Laser */
+	press_at(x + 16 + 55, y + 154 + 12, &t);	/* Make Default */
+	press_at(x + 250, y + 198, &t);			/* AppleTalk name */
+	type_text("Laser Room", &t);
+	press_at(x + 100, y + 240, &t);			/* a new printer */
+	type_text("Lab2", &t);
+	press_at(x + 200, y + 272, &t);
+	type_text("ipp://10.0.2.2/ipp/print", &t);
+	press_at(x + 368, y + 240, &t);			/* Add */
+	shot(dir, "08r-printers-edited");
+	CHECK(!conf_writes, "edits wait for Save");
+	press_at(x + 420 - 55, y + 332 - 24, &t);
+	PrintConf c;
+	CHECK(!panels_window(PANEL_PRINTERS) && conf_writes == 1 && !printconf_parse(&c, written_conf) &&
+	      !strcmp(c.def, "Laser") && c.count == 4 && printconf_find(&c, "Lab2") == 3 &&
+	      !strcmp(printconf_appletalk(&c, "Laser"), "Laser Room") &&
+	      !strcmp(printconf_appletalk(&c, "Office"), "Linux Printer"), "save printers.conf");
+	/* A bad address is refused before Save. */
+	panels_open(PANEL_PRINTERS);
+	press_at(x + 100, y + 240, &t);
+	type_text("Bad", &t);
+	press_at(x + 200, y + 272, &t);
+	type_text("http://x", &t);
+	press_at(x + 368, y + 240, &t);
+	press_at(x + 420 - 55, y + 332 - 24, &t);
+	CHECK(!panels_window(PANEL_PRINTERS) && conf_writes == 1, "an unchanged list is not written");
+	/* Others see the list but cannot change it. */
+	admin_flag = 0;
+	panels_open(PANEL_PRINTERS);
+	press_at(x + 100, y + 45 + 2*20 + 10, &t);
+	press_at(x + 16 + 55, y + 154 + 12, &t);
+	shot(dir, "08s-printers-user");
+	press_at(x + 420 - 55, y + 332 - 24, &t);
+	CHECK(conf_writes == 1, "only administrators change printers");
+	admin_flag = 1;
+
+	/* PDF Printer page: the user's folder and the open choice. */
+	panels_open(PANEL_PRINTERS);
+	int keys[] = {15, 57, 108, 28};
+	for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) wm_key(keys[i], 1, 0, 0, ++t);
+	shot(dir, "08t-pdf-printer");
+	press_at(x + 200, y + 76, &t);
+	for (int i = 0; i < 60; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("/home/mac/PDFs", &t);
+	press_at(x + 24, y + 110, &t);
+	press_at(x + 420 - 55, y + 332 - 24, &t);
+	CHECK(!panels_window(PANEL_PRINTERS) && !strcmp(user_text, "pdf_folder /home/mac/PDFs\nopen_pdf 0\n") &&
+	      mkdirs == 1, "save ~/.macprint and make the folder");
+	panels_open(PANEL_PRINTERS);
+	for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) wm_key(keys[i], 1, 0, 0, ++t);
+	press_at(x + 200, y + 76, &t);
+	for (int i = 0; i < 60; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("PDFs", &t);
+	press_at(x + 420 - 55, y + 332 - 24, &t);
+	CHECK(panels_window(PANEL_PRINTERS) && !strcmp(user_text, "pdf_folder /home/mac/PDFs\nopen_pdf 0\n"),
+	      "a relative folder is refused");
+	wm_key(1, 1, 0, 0, ++t);
+
+	/* Print Queue: not running, then two jobs and Cancel. */
+	panels_open(PANEL_PRINTERS);
+	int queue[] = {15, 57, 108, 108, 28};
+	for (unsigned i = 0; i < sizeof queue / sizeof queue[0]; i++) wm_key(queue[i], 1, 0, 0, ++t);
+	CHECK(connects == 1, "the queue asks the service");
+	shot(dir, "08u-queue-not-running");
+	service_up = 1;
+	press_at(x + 16 + 45, y + 214 + 12, &t);	/* Refresh */
+	press_at(x + 100, y + 63 + 10, &t);		/* the first job */
+	shot(dir, "08v-queue");
+	press_at(x + 114 + 50, y + 214 + 12, &t);	/* Cancel Job */
+	CHECK(connects == 4, "Cancel Job sends CNCL, then lists again (%d)", connects);
+	wm_key(1, 1, 0, 0, ++t);
+	CHECK(!panels_window(PANEL_PRINTERS), "Printers closes");
+	service_up = 0;
+	while (waitpid(-1, NULL, 0) > 0) {}
+	unlink(path);
+	hooks->printers_conf = NULL;
+	*clock = t;
+}
+
 static void test_prefs_panels(const char *dir, uint32_t *clock)
 {
 	uint32_t t = *clock;
 	/* Control Panels: one alphabetical list of native panels. */
 	static const char *const order[] = {
-		"Accessibility", "Appearance", "Date & Time", "Desktop Patterns", "Displays", "Dock",
-		"General Controls", "Keyboard", "Labels", "MacBox", "Memory", "Mission Control", "Mouse",
-		"Network", "Remote Access", "Snapshots", "Sound", "Startup Disk", "Users", "Views"
+		"Accessibility", "Appearance", "Apple Menu Options", "Date & Time", "Desktop Patterns", "Displays",
+		"Dock", "Energy Saver", "General Controls", "Keyboard", "Labels", "MacBox", "Memory",
+		"Mission Control", "Mouse", "Network", "Printers", "Region", "Remote Access", "Sharing",
+		"Snapshots", "Sound", "Startup Disk", "Users", "Views"
 	};
 	int sorted = 1;
 	for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++)
@@ -985,6 +1359,11 @@ static void test_prefs_panels(const char *dir, uint32_t *clock)
 	press_at(panel->content.x0 + 60, panel->content.y0 + 288 - 24, &t);
 	press_at(panel->content.x0 + 360 - 55, panel->content.y0 + 288 - 24, &t);
 	CHECK(desk_prefs.v[P_HIGHLIGHT] == 0 && !strcmp(prefs_label_name(1), "Urgent"), "Appearance defaults");
+	test_region(dir, &t, &hooks);
+	test_energy(dir, &t);
+	test_apple_menu(dir, &t);
+	test_sharing(dir, &t, &hooks);
+	test_printers(dir, &t, &hooks);
 	unlinkat(preferences, "501-prefs", 0);
 	close(preferences);
 	preferences = -1;

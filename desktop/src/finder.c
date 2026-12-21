@@ -88,7 +88,10 @@ static int expandable(View *v, const Item *i);
 static int opened_index(View *v, const char *rel);
 static const char *row_rel(const Item *i);
 static void search_start(View *v, const char *query);
-static void recent_add(const char *target);
+static void recent_add(const char *target, int app);
+static void recent_update(void);
+static void recent_open(View *v, int32_t value);
+static void open_item(View *v, Item *i);
 /* Finder Preferences (Command-comma), saved per user. The sidebar is
  * optional and starts off on 68k Macs, where width is scarce. */
 static struct { int toolbar, status, sidebar, spatial, folders_first; } prefs;
@@ -929,7 +932,8 @@ static int expandable(View *v, const Item *i)
 {
 	return listing(v) && S_ISDIR(i->st.st_mode) && !i->shortcut && !i->badge && i->depth < 8 && !v->volume;
 }
-/* Integer human sizes: 999 bytes, 12 KB, 1.4 MB, 2.0 GB. */
+/* Integer human sizes: 999 bytes, 12 KB, 1.4 MB, 2.0 GB, with the
+ * decimal separator chosen in Region. */
 static void human(char *out, size_t n, unsigned long long bytes)
 {
 	static const char *unit[] = {"KB", "MB", "GB", "TB"};
@@ -938,7 +942,20 @@ static void human(char *out, size_t n, unsigned long long bytes)
 	unsigned long long tenths = bytes * 10 / 1024;
 	while (tenths >= 10240 && u < 3) { tenths /= 1024; u++; }
 	if (tenths >= 1000) snprintf(out, n, "%llu %s", tenths / 10, unit[u]);
-	else snprintf(out, n, "%llu.%llu %s", tenths / 10, tenths % 10, unit[u]);
+	else snprintf(out, n, "%llu%c%llu %s", tenths / 10, prefs_decimal(), tenths % 10, unit[u]);
+}
+/* Region's date, and its time for Get Info. */
+static void stamp_text(char *out, int size, time_t when, int with_time)
+{
+	struct tm tm;
+	if (!localtime_r(&when, &tm)) { snprintf(out, size, "?"); return; }
+	prefs_format_date(&tm, out, size);
+	if (!with_time) return;
+	int n = strlen(out);
+	if (n + 3 < size) {
+		strcpy(out + n, ", ");
+		prefs_format_time(&tm, 0, out + n + 2, size - n - 2);
+	}
 }
 static void dotted(Surface *s, Rect r)
 {
@@ -1242,7 +1259,7 @@ static void draw_region(View *v, Rect dirty)
 				field_text(s, cols.kind, y, scaled(85), k, fg);
 			}
 			if (cols.date >= 0) {
-				strftime(text, sizeof text, "%d %b %Y", localtime(&i->st.st_mtime));
+				stamp_text(text, sizeof text, i->st.st_mtime, 0);
 				field_text(s, cols.date, y, scaled(81), text, fg);
 			}
 		} else {
@@ -1524,7 +1541,7 @@ static void info(View *v, Item *i)
 	free_open_with(v);
 	v->box_info = box_path(v, i, path);
 	if (!v->box_info && !path_of(v, i, path)) prepare_open_with(v, path, i);
-	strftime(stamp, sizeof stamp, "%d %b %Y, %H:%M", localtime(&i->st.st_mtime));
+	stamp_text(stamp, sizeof stamp, i->st.st_mtime, 1);
 	v->dialog = F_INFO;
 	if (i->badge && S_ISBLK(i->st.st_mode)) {
 		snprintf(v->prompt, sizeof v->prompt, "%s\n%s, unmounted\n%.126s", i->name, kind(i), i->shortcut);
@@ -1695,7 +1712,7 @@ static void open_item(View *v, Item *i)
 		/* Remember the original, not an alias or a search result. */
 		char *real = realpath(p, NULL);
 		if (real) {
-			if (strlen(real) < FIND_PATH) recent_add(real);
+			if (strlen(real) < FIND_PATH) recent_add(real, i->app != 0);
 			free(real);
 		}
 	}
@@ -2403,7 +2420,7 @@ static void action(View *v, int cmd)
 				break;
 			}
 			char stamp[64];
-			strftime(stamp, sizeof stamp, "%d %b %Y, %H:%M", localtime(&st.st_mtime));
+			stamp_text(stamp, sizeof stamp, st.st_mtime, 1);
 			v->box_info = 0;
 			v->dialog = F_INFO;
 			snprintf(v->prompt, sizeof v->prompt,
@@ -3135,6 +3152,7 @@ int desk_finder_main(void)
 	}
 	load_pins();
 	refresh_pins();
+	recent_update();
 	struct desk_event e;
 	catalog_delay = mac_progress() ? 100 : 0;
 	int idle_ms = 0;
@@ -3183,6 +3201,7 @@ int desk_finder_main(void)
 		 * dialogs and panels. MacBox gets the distinct physical key. */
 		if (e.kind == DESK_EV_KEY && e.code == KEY_KPENTER) e.code = KEY_ENTER;
 		if (e.kind == DESK_EV_APPEARANCE) {
+			if (e.code & DESK_PREFS_APPLE_MENU) recent_update();
 			/* Highlight or label colours changed: repaint every window. */
 			label_colors();
 			for (View *a = views; a < views + WINDOWS; a++)
@@ -3226,7 +3245,8 @@ int desk_finder_main(void)
 			dock_event(v, e);
 			break;
 		case DESK_EV_MENU:
-			action(v, e.code);
+			if (e.code == F_OPEN_RECENT) recent_open(v, e.value);
+			else action(v, e.code);
 			break;
 		case DESK_EV_KEY: {
 			if (!e.value) continue;
