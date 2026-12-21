@@ -1,11 +1,66 @@
 # The System 7 installer app
 
-Status: design, 2026-12-21. Nothing in this document is built. Nothing in it
-was tested for this document: it rests on reading the repository, on sizes
-measured from files already in `out/`, and on a grep of the Retro68 headers.
+Status, 2026-12-21: **stage 1 is built and tested in two emulators; nothing
+else is built.** The app checks and reports; it installs nothing and cannot
+write to a SCSI disk. See [Status](#status) for what was run. The rest of the
+document is design: it rests on reading the repository, on sizes measured
+from files already in `out/`, and on a grep of the Retro68 headers.
 
 Decided by the owner and not reopened here: the installer is a System 7
 application that the user runs under their own Mac OS.
+
+## Status
+
+Built (`tools/installer`, `tools/installer/build.sh`, output
+`out/installer/CoplandInstaller.bin`, 69 KB MacBinary, creator `CpIn`):
+
+- Welcome, Check, Mac ROM and Disks screens in one window; Save Report, Save
+  ROM (Standard File, read back and compared), Choose File (classifies a ROM
+  file); unattended mode.
+- The rules in `core.c`, tested on the host by `test_core.c` (194 checks):
+  pre-flight levels, ROM classes, the sampled blank test, the Copland map, the
+  marker block and its rule, CRC-32.
+- `scsi.h` declares `SCSIGet`, `SCSISelect`, `SCSICmd`, `SCSIRead` and
+  `SCSIComplete` only. There is no SCSI write call in the program.
+
+Run, with files already on the development computer and nothing downloaded:
+
+| where | what was seen |
+|---|---|
+| Host | `test_core`: 194 checks, 0 failed |
+| QEMU q800, `images/quadra.rom`, System 7.5.3, 64 MB, 32-bit (`tools/installer/qemu-test.py`, unattended) | 68040, FPU, 32-bit on, 7.5.3, class A. `Mac ROM` written by the app is byte for byte `images/quadra.rom`. Seven SCSI IDs, one verdict each: startup disk in use; 600 MB blank eligible; 24 MB blank too small; bare HFS volume, PC partition table refused; a complete Copland disk "Reinstall or Remove only"; a marker disk "unfinished Copland installation". The five prepared images were not written (`qemu-img compare`, and no cluster allocated in their overlays) |
+| The same, driven by keys through the QEMU monitor | Welcome, Check, Mac ROM, Save ROM dialog, Disks, Save Report dialog. Both files were written where Standard File pointed, the ROM file equal to the ROM |
+| QEMU q800, 8 MB, zeroed PRAM (24-bit mode), by hand | Stop for 8 MB, Stop "turn on 32-Bit Addressing", Save ROM refused, SCSI scan works in 24-bit mode |
+| Snow SE/30, 8 MB, System 7.0.1, by hand with `scripts/snow/run-snow.py` | 68030, 68882, `'addr'` 0: Stop "install MODE32"; ROM 256 KB, `'romv'` `0178`, first long `97221136`: class D, no copy offered. ID 0 in use, 600 MB blank eligible, Copland disk recognised; both extra images unchanged afterwards (`cmp`) |
+
+What stage 1 settled, in emulators only:
+
+- Retro68's default is `-mcpu=68000` (from `gcc -Q --help=target`); the build
+  passes `-m68000` explicitly. The same binary ran on the emulated 68040 and
+  68030.
+- The hand-declared `_SCSIDispatch` selectors work through the Quadra ROM on
+  QEMU's ESP and through the SE/30 ROM on Snow's 5380, in 32-bit and 24-bit
+  mode, on System 7.0.1 and 7.5.3.
+- The `-(33 + ID)` rule matched: the startup disk at ID 0 had driver `-33` in
+  both emulators. On the development disk one driver owned four drive queue
+  entries, two of them for partitions with no volume (the Linux root and the
+  MacBox partition). So "in use" must be decided per driver, as the rule does.
+- Disks with no driver (blank, bare HFS, PC table, `ER` with zero drivers,
+  marker) were not mounted, got no "initialise?" dialog and were not written
+  by Mac OS during these boots.
+- Gestalt values seen: q800 `'proc'` 5, `'mmu '` 4, `'fpu '` 3, `'addr'` 7
+  (4 in 24-bit mode), `'mach'` 35; SE/30 `'proc'` 4, `'mmu '` 3, `'fpu '` 2,
+  `'addr'` 0, `'mach'` 9.
+
+Not run:
+
+- Any real hardware, any BlueSCSI, any third-party disk driver. The Quadra was
+  in use by other work.
+- Snow's IIcx model; the LC II (MAME); a 68000 or 68020 machine; System 6
+  (the "needs System 7" alert); System 7.1, 7.6, 8.x; class B and C ROMs.
+- Mouse clicks on the buttons, the scroll bar, Choose File and the About box.
+  The screens were driven by keys only. The Snow run is not scripted.
+- Anything from stage 2 on: no disk write, no Penguin, no Linux-side change.
 
 ## How to read the claims
 
@@ -356,9 +411,9 @@ The app is also the repair and uninstall tool. Run again, it reads
 
 Before anything else the app checks that `_Gestalt` exists (compare its trap
 address with `_Unimplemented`) and stops with a plain alert on System 6. The
-app itself must be 68000 code so that this alert can appear on any Mac. That
-Retro68's default output is plain 68000 code is [unverified]; no build script
-passes `-mcpu` [repo].
+app itself must be 68000 code so that this alert can appear on any Mac.
+Retro68's default is `-mcpu=68000` [measured], and the installer's build
+script passes `-m68000`. The alert itself has not been seen on System 6.
 
 Selectors are declared in Retro68's `Multiverse.h` lines 6464-6521
 [measured by grep]. The header declares few of the result constants, so the
@@ -1210,11 +1265,13 @@ For the owner:
 
 Technical unknowns that the stages resolve, collected from the text:
 
-- Retro68's default code runs on 68000, 68030 and 68040 alike (stage 1).
+- Retro68's default code runs on 68000, 68030 and 68040 alike (stage 1: seen
+  on emulated 68030 and 68040; no 68000 machine tried).
 - Hand-declared SCSI Manager traps under Retro68, on the 53C96 and the 5380
-  (stage 1 read, stage 2 write).
+  (stage 1: reads work in both emulators; hardware and writes open).
 - The `-(33 + ID)` driver numbering holds for the BlueSCSI and for
-  third-party drivers (stage 1).
+  third-party drivers (stage 1: holds for the two emulated disks; hardware
+  open).
 - A disk with `ER` and no driver is ignored by Mac OS and accepted by Linux
   (stages 1 and 2).
 - Gestalt values in the table, and what `'rom '` and `'romv'` return on each
