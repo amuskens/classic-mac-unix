@@ -1,8 +1,10 @@
 # The System 7 installer app
 
 Status, 2026-12-21: **stage 1 is built and tested in two emulators; nothing
-else is built.** The app checks and reports; it installs nothing and cannot
-write to a SCSI disk. See [Status](#status) for what was run. The rest of the
+else is built.** The app checks and reports; it installs nothing and sends
+no SCSI write command. Its only writes are files, through the File Manager:
+the ones the user names in a Save dialog, or two fixed files in unattended
+mode. See [Status](#status) for what was run. The rest of the
 document is design: it rests on reading the repository, on sizes measured
 from files already in `out/`, and on a grep of the Retro68 headers.
 
@@ -12,26 +14,38 @@ application that the user runs under their own Mac OS.
 ## Status
 
 Built (`tools/installer`, `tools/installer/build.sh`, output
-`out/installer/CoplandInstaller.bin`, 69 KB MacBinary, creator `CpIn`):
+`out/installer/CoplandInstaller.bin`, 70 KB MacBinary, creator `CpIn`):
 
 - Welcome, Check, Mac ROM and Disks screens in one window; Save Report, Save
   ROM (Standard File, read back and compared), Choose File (classifies a ROM
   file); unattended mode.
-- The rules in `core.c`, tested on the host by `test_core.c` (194 checks):
+- The rules in `core.c`, tested on the host by `test_core.c` (217 checks):
   pre-flight levels, ROM classes, the sampled blank test, the Copland map, the
   marker block and its rule, CRC-32.
 - `scsi.h` declares `SCSIGet`, `SCSISelect`, `SCSICmd`, `SCSIRead` and
   `SCSIComplete` only. There is no SCSI write call in the program.
+- Files are written under the name `Copland Installer Temp` in the target
+  folder and renamed when complete. In unattended mode `Copland Report` and
+  `Mac ROM` are replaced without asking.
+- The scan is refused while Virtual Memory is on; it names the ID being read
+  in the window title, stops on Command-period, and reports how long it took.
+  A disk that is too small is not read.
+- An ID is called empty only when the selection got no answer. Any other
+  failure is listed as "no clear answer ... Do not use this ID for a new
+  disk".
+- If the drive queue has an entry that is neither a floppy drive (driver
+  `-5`) nor numbered `-(33 + ID)`, no disk is offered or read.
 
 Run, with files already on the development computer and nothing downloaded:
 
 | where | what was seen |
 |---|---|
-| Host | `test_core`: 194 checks, 0 failed |
-| QEMU q800, `images/quadra.rom`, System 7.5.3, 64 MB, 32-bit (`tools/installer/qemu-test.py`, unattended) | 68040, FPU, 32-bit on, 7.5.3, class A. `Mac ROM` written by the app is byte for byte `images/quadra.rom`. Seven SCSI IDs, one verdict each: startup disk in use; 600 MB blank eligible; 24 MB blank too small; bare HFS volume, PC partition table refused; a complete Copland disk "Reinstall or Remove only"; a marker disk "unfinished Copland installation". The five prepared images were not written (`qemu-img compare`, and no cluster allocated in their overlays) |
-| The same, driven by keys through the QEMU monitor | Welcome, Check, Mac ROM, Save ROM dialog, Disks, Save Report dialog. Both files were written where Standard File pointed, the ROM file equal to the ROM |
-| QEMU q800, 8 MB, zeroed PRAM (24-bit mode), by hand | Stop for 8 MB, Stop "turn on 32-Bit Addressing", Save ROM refused, SCSI scan works in 24-bit mode |
-| Snow SE/30, 8 MB, System 7.0.1, by hand with `scripts/snow/run-snow.py` | 68030, 68882, `'addr'` 0: Stop "install MODE32"; ROM 256 KB, `'romv'` `0178`, first long `97221136`: class D, no copy offered. ID 0 in use, 600 MB blank eligible, Copland disk recognised; both extra images unchanged afterwards (`cmp`) |
+| Host | `test_core`: 217 checks, 0 failed; also clean with the address and undefined-behaviour sanitizers |
+| QEMU q800, `images/quadra.rom`, System 7.5.3, 64 MB, 32-bit (`tools/installer/qemu-test.py`, unattended) | 68040, FPU, 32-bit on, 7.5.3, class A. `Mac ROM` written by the app is byte for byte `images/quadra.rom`. Seven SCSI IDs, one verdict each: startup disk in use; 600 MB blank eligible; 24 MB blank too small; bare HFS volume, PC partition table refused; a complete Copland disk "Reinstall or Remove only"; a marker disk "unfinished Copland installation". The six prepared images were not written (`qemu-img compare`, and no cluster allocated in their overlays) |
+| The same, driven by keys through the QEMU monitor | Welcome, Check, Mac ROM, Save ROM dialog, Disks, scrolling with the Down key, Save Report dialog. Both files were written where Standard File pointed, the ROM file equal to the ROM |
+| Snow SE/30, 8 MB, System 7.0.1 (`tools/installer/snow-test.py`, unattended) | 68030, 68882, `'addr'` 0: Stop "install MODE32"; ROM 256 KB, `'romv'` `0178`, first long `97221136`: class D, no copy offered. ID 0 in use, 600 MB blank eligible, 24 MB blank too small, Copland disk recognised, IDs 3, 4 and 6 empty. Two floppy drives (driver `-5`) did not count as unmatched drives. The scan took 14 emulated seconds. The three images were unchanged afterwards (`cmp`) |
+| The same, driven by mouse clicks | Every button used was clicked: Check, Mac ROM, Choose File (the app's own empty data fork: "0 bytes. Too short to be a ROM."), Disks, Scan Again, Save Report, Quit; the About box from the Apple menu. The window title named the ID being read. Command-period stopped the second scan, and the saved report said so. No temporary file was left |
+| QEMU q800, 8 MB, zeroed PRAM (24-bit mode), by hand, **before** the review fixes | Stop for 8 MB, Stop "turn on 32-Bit Addressing", Save ROM refused, SCSI scan works in 24-bit mode. Not repeated with the current code |
 
 What stage 1 settled, in emulators only:
 
@@ -58,8 +72,22 @@ Not run:
   in use by other work.
 - Snow's IIcx model; the LC II (MAME); a 68000 or 68020 machine; System 6
   (the "needs System 7" alert); System 7.1, 7.6, 8.x; class B and C ROMs.
-- Mouse clicks on the buttons, the scroll bar, Choose File and the About box.
-  The screens were driven by keys only. The Snow run is not scripted.
+  That the binary runs on a 68000 rests on the compiler flag and on a search
+  of the disassembly for 68020 instructions, not on a run.
+- **Virtual Memory on.** The code refuses to scan then, and the host test
+  covers the rule, but the app has not run with Virtual Memory on. One
+  attempt was made: on Snow's SE/30, Virtual Memory was turned on in the
+  Memory control panel of System 7.0.1, and the next startup stopped at
+  "Welcome to Macintosh", before any application. QEMU was not tried. One
+  such run is required before the app is tried on real hardware.
+- The paths the emulators never produced: an ID with "no clear answer" (a
+  busy bus, a device that fails INQUIRY, a device that sends fewer than 36
+  bytes), a target that answers "no unit here", and a drive queue entry
+  that matches no SCSI ID (a RAM disk, a CD-ROM, a third-party driver).
+- The scroll bar with the mouse (scrolling was done with the Down key only),
+  Choose File on a real ROM file, a failed write (full or locked volume).
+- The scan time on real hardware. 14 seconds is Snow's emulated 5380 with
+  one 600 MB blank, one Copland disk and three empty IDs.
 - Anything from stage 2 on: no disk write, no Penguin, no Linux-side change.
 
 ## How to read the claims
@@ -656,18 +684,43 @@ The SCSI Manager is not in Retro68's headers: `SCSIGet`, `SCSISelect`,
 `SCSICmd`, `SCSIRead`, `SCSIWrite`, `SCSIComplete` and `SCSIStat` have no
 declarations [measured by grep]. The app declares the `_SCSIDispatch` selectors
 itself with `M68K_INLINE`, as `tools/toolbox/main.c:55` does for two other
-traps [repo]. That this compiles and works on the Quadra's 53C96 and on the
-5380 of the IIcx and SE/30 is [unverified]. The app uses the original SCSI
-Manager only (one bus). A Quadra 900 or 950 with two buses is out of scope.
+traps [repo]. Stage 1 showed the read calls compiling and working through
+the Quadra ROM on QEMU's ESP and through the SE/30 ROM on Snow's 5380
+[measured, see Status]; on the real chips, and for writes, it is still
+[unverified]. The app uses the original SCSI Manager only (one bus). A
+Quadra 900 or 950 with two buses is out of scope.
+
+**Not while Virtual Memory is on.** Between `SCSIGet` and `SCSIComplete` the
+app holds the bus, and its buffer, stack and code are ordinary application
+memory that nothing holds in RAM. With Virtual Memory on the backing store
+is on a SCSI disk, so a page fault in that window could not be served
+[memory: Inside Macintosh, not from a run]. The app therefore does not touch
+the bus when `'vm  '` bit 0 is set; the Disks screen and the report say
+"Turn off Virtual Memory ... to list the disks". Stage 2 keeps this rule for
+writes.
 
 For SCSI IDs 0 to 6:
 
-1. `INQUIRY`. No answer: the ID is empty and is not listed.
+1. `INQUIRY`, first for the 5-byte header and then for as many bytes as the
+   header announces, 36 at most, because a device that sends fewer bytes
+   than were asked for is an error to `SCSIRead`. Three outcomes:
+   - the selection gets no answer: the ID is empty. It is named in the line
+     "IDs where no device answered";
+   - anything else fails (the bus stays busy, the command or the data phase
+     fails, the device keeps answering CHECK CONDITION): the ID is listed as
+     "no clear answer", not eligible, with "Do not use this ID for a new
+     disk". It is never called empty;
+   - an answer: the device is listed. A target that answers "no unit here"
+     (peripheral qualifier not zero) is listed as not a hard disk.
 2. Keep only peripheral type 0 (direct access), not removable.
-3. `READ CAPACITY`; require 512-byte blocks.
+3. `READ CAPACITY`; require 512-byte blocks. A disk smaller than the root
+   needs is refused here and not read.
 4. `MODE SENSE` for the write-protect bit.
 5. Read blocks 0 to 2047 and the last 2048 blocks, plus 64 blocks at each of
-   32 evenly spaced places.
+   32 evenly spaced places, 64 KB per transfer. The window title names the
+   ID being read. Command-period, read from the keyboard state between
+   transfers, stops the scan; the disk being read and the IDs after it are
+   then listed as "not examined".
 
 ### Deciding eligibility
 
@@ -682,12 +735,24 @@ A disk is **eligible** only if all of these hold:
   on QEMU and for the driver of the Snow test disk, and showed that one driver
   can own several drive queue entries, including entries for partitions with
   no volume [measured, see Status]. That third-party drivers and the
-  BlueSCSI's images follow the convention is still [unverified]; the next
-  rule is the backstop.
+  BlueSCSI's images follow the convention is still [unverified]. The blank
+  test below is a backstop for the blank verdict only: a Copland or marker
+  disk is not blank, and Reinstall and Remove will write to one. So there is
+  a second test that does not rest on the numbering: **if the drive queue
+  has any entry that is neither a floppy drive (driver `-5`) nor numbered
+  `-(33 + ID)`, the app cannot tell which SCSI disks are unused, and it
+  offers none and reads none.** It names the drive and driver number, and
+  says it may be a RAM disk, a CD-ROM or a hard disk with an unknown driver.
+  This is deliberately too strict (a RAM disk blocks the install); it is to
+  be relaxed only with evidence from real machines, and Reinstall and Remove
+  in stage 2 must obey it as well.
 - **It is blank, or it is the installer's own.** *Blank* means every block
   read in step 5 is zero. A *Copland disk* means block 0 is `ER` with zero
-  drivers, the map has exactly the two entries above with a `Copland-` name,
-  and blocks 3 to 2047 are zero. A *marker disk* is defined under
+  drivers, the map has exactly the two entries above with a `Copland-` name
+  (both entries say the map has two entries; the root starts at block 2048,
+  has a length above zero and ends on the disk), and blocks 3 to 2047 are
+  zero. The root's length is not required to be exactly 480 MB while the
+  root size is an open question. A *marker disk* is defined under
   [The marker block](#the-marker-block).
 - It is a fixed disk with 512-byte blocks, is not write-protected and is at
   least as large as the root needs. If `MODE SENSE` gives no answer the
@@ -1136,8 +1201,8 @@ later confirm.
 Scope:
 
 - A new app, `tools/installer`, built with Retro68 like `tools/terminal`,
-  named "Copland Installer". Screens 1 and 2 only (Welcome, Check), plus the
-  ROM screen and a read-only disk list.
+  named "Copland Installer". Four screens: Welcome, Check, Mac ROM and a
+  read-only disk list.
 - All pre-flight checks in this document's table, with the Gestalt result
   constants defined in the app.
 - ROM classification (A to D) and "Save ROM" to a file the user names with
@@ -1165,8 +1230,8 @@ Scope:
 - Tests: `tools/installer/qemu-test.py` boots a throwaway copy of the
   developer's own System disk with the app in Startup Items, one disk per
   verdict, and checks the report, the saved ROM against `images/quadra.rom`
-  and that no extra disk was written; `scripts/snow/run-snow.py` for the
-  SE/30 class.
+  and that no extra disk was written; `tools/installer/snow-test.py` does
+  the same on Snow's SE/30 and adds a pass with mouse clicks.
 - Not in stage 1: any write to a SCSI disk, the root block list, Penguin, any
   Linux-side change, any System 7.5.3 handling, the live trial, packaging.
 
@@ -1262,6 +1327,13 @@ For the owner:
     settings document and the user has Penguin settings of their own, the
     trial needs a backup and a self-removing startup item. Is that acceptable,
     or should the trial simply be unavailable in that case?
+12. **Drives the installer cannot match to a SCSI ID.** A RAM disk, a
+    CD-ROM with a disc in it or a third-party disk driver now makes the app
+    offer no disk at all, because it can no longer show which disks are
+    unused. Safe, but it will turn some users away until they switch the RAM
+    disk off or eject the disc. Keep it this strict until the real machines
+    have been surveyed with the report, or let known harmless drivers pass
+    earlier?
 
 Technical unknowns that the stages resolve, collected from the text:
 
@@ -1271,7 +1343,11 @@ Technical unknowns that the stages resolve, collected from the text:
   (stage 1: reads work in both emulators; hardware and writes open).
 - The `-(33 + ID)` driver numbering holds for the BlueSCSI and for
   third-party drivers (stage 1: holds for the two emulated disks; hardware
-  open).
+  open). Until it is confirmed, an unmatched drive queue entry blocks every
+  disk.
+- A page fault while the app holds the SCSI bus cannot be served (from
+  memory; the app avoids the case by refusing to scan with Virtual Memory
+  on, and no run had it on).
 - A disk with `ER` and no driver is ignored by Mac OS and accepted by Linux
   (stages 1 and 2).
 - Gestalt values in the table, and what `'rom '` and `'romv'` return on each
