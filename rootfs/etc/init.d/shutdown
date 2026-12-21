@@ -7,6 +7,10 @@
 # Keep the graphical VT through the final sync and hardware power-off.
 # /run is tmpfs. The marker also covers shutdown from a serial shell.
 if [ -d /run/desk ]; then touch /run/desk/shutdown; fi
+# The SSH watch (docs/remote-access.md), or it would start a new server
+# (and perhaps write a host key to /) while everything stops. Open SSH
+# sessions end with the other processes.
+w=$(cat /run/remote-ssh-watch.pid 2>/dev/null) && kill -TERM "$w" 2>/dev/null
 # The supervisor first, or it would start a new Mac (docs/crash-handling.md):
 # on SIGTERM it stops macbox and does not restart it.
 sup=$(cat /run/macbox/supervisor.pid 2>/dev/null) && kill -TERM "$sup" 2>/dev/null && usleep 200000
