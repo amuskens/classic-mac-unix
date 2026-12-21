@@ -33,10 +33,11 @@
  * interrupts show up as a gap between the two. Needs no privileges and
  * does not touch the framebuffer.
  *
- * usage: speedprobe [-d DIR] [-m MHZ] [-r REPEATS] [-q]
+ * usage: speedprobe [-d DIR] [-m MHZ] [-r REPEATS] [-q] [-s]
  *   -d DIR  directory for the file mapping (default /tmp)
  *   -m MHZ  CPU clock, default from /proc/cpuinfo "Clocking"
  *   -q      quick: fewer repeats
+ *   -s      only the steal and share tests: about 12 s, and no file
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -367,10 +368,11 @@ static void steal(void)
 static volatile unsigned long signals;
 static void on_alarm(int sig) { (void)sig; signals++; }
 
+static void share(void);
+
 static void costs(char *map)
 {
 	struct itimerval it = { { 0, 16625 }, { 0, 16625 } }, off = { { 0, 0 }, { 0, 0 } };
-	struct rusage a, b;
 	double t0, quiet, noisy, t;
 	unsigned long got;
 	int i, n;
@@ -431,6 +433,15 @@ static void costs(char *map)
 		printf("        page flush plus 64 loads from that page: %.1f us\n", t * 1e6 / n);
 	}
 
+	share();
+}
+
+/* One uninterrupted two-second loop, as Linux accounts for it. */
+static void share(void)
+{
+	struct rusage a, b;
+	double t0, t;
+
 	getrusage(RUSAGE_SELF, &a);
 	t0 = now();
 	((kern_fn)k_reg)(16000000, NULL);
@@ -473,16 +484,17 @@ int main(int argc, char **argv)
 	const char *dir = "/tmp";
 	size_t klen = k_end - k_begin, maplen = 1 << 20;
 	char path[256], *anon, *file = MAP_FAILED, *shared = MAP_FAILED;
-	int set_mhz = 1, opt, fd;
+	int set_mhz = 1, steal_only = 0, opt, fd;
 
-	while ((opt = getopt(argc, argv, "d:m:r:q")) != -1) {
+	while ((opt = getopt(argc, argv, "d:m:r:qs")) != -1) {
 		switch (opt) {
 		case 'd': dir = optarg; break;
 		case 'm': mhz = atof(optarg); set_mhz = 0; break;
 		case 'r': repeats = atoi(optarg); break;
 		case 'q': repeats = 3; break;
+		case 's': steal_only = 1; break;
 		default:
-			fprintf(stderr, "usage: speedprobe [-d DIR] [-m MHZ] [-r REPEATS] [-q]\n");
+			fprintf(stderr, "usage: speedprobe [-d DIR] [-m MHZ] [-r REPEATS] [-q] [-s]\n");
 			return 2;
 		}
 	}
@@ -491,6 +503,11 @@ int main(int argc, char **argv)
 	if (mhz < 1) mhz = 25.0;
 
 	read_cpuinfo(set_mhz);
+	if (steal_only) {
+		steal();
+		share();
+		return 0;
+	}
 	printf("speedprobe: %.1f MHz assumed, %d repeats, kernels %u bytes\n", mhz, repeats,
 	       (unsigned)klen);
 	printf("%-7s %-22s %8s %8s %8s %7s\n", "where", "loop", "best", "middle", "68040", "ratio");
