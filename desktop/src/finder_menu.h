@@ -75,6 +75,18 @@ static void context_open(void)
 
 void wm_context(Win *w, const struct desk_context *m)
 {
+	/* A press on empty space draws a selection rectangle in Finder: no
+	 * drag outline or drop targets, just plain moves (as for the scroll
+	 * thumb). The reply can arrive after the pointer started moving. */
+	if ((m->flags & FC_MARQUEE) && tracking == TR_CONTENT && track_win == w && !finder_scroll) {
+		finder_scroll = 1;
+		outline_hide();
+		trash_highlight(0);
+		spring_stage = 0;
+		if (context.id == w->id && context.time == m->time_ms && !context.flags)
+			context.flags = m->flags & ~FC_MARQUEE;
+		return;
+	}
 	if (context.id != w->id || context.time != m->time_ms || context.flags) return;
 	context.flags = m->flags;
 	if (m->flags & FC_NOW) context_open();

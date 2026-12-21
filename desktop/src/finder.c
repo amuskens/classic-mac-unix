@@ -34,6 +34,8 @@ static char APPS[FIND_PATH], documents[FIND_PATH], downloads[FIND_PATH];
 static const char volume[] = "/";
 enum { B_NONE, B_COMPUTER, B_NETWORK, B_DISK, B_SCSI, B_CD, B_FLOPPY, B_SERVER };
 static const char everything[] = "Everything";
+/* Finder-only dialogs, never sent on the wire. */
+enum { D_CONFLICT = 1000 };
 static void network_show(int cmd);
 #define WINDOWS 8
 typedef struct {
@@ -45,6 +47,9 @@ typedef struct {
 	MacInfo mac;
 	int selected, label;
 	int placed, x, y; /* text size at placement, and position in icon view */
+	int was;	/* selection when a selection rectangle started */
+	int depth;	/* list view: levels below the window's folder */
+	char *rel;	/* path below the window's folder for nested rows, or NULL */
 } Item;
 typedef struct OpenWith OpenWith;
 typedef struct {
@@ -61,13 +66,33 @@ typedef struct {
 	dev_t catalog_dev;
 	int waiting, next_icon, links_waiting;
 	struct timespec modified;
+	/* Modern Finder state (docs/finder-spec.md section 3). */
+	FindHistory hist;
+	int toolbar, status, sidebar, reverse, anchor;
+	int marquee, mx, my;	/* selection rectangle from mx, my to x, y */
+	char typed[32];
+	unsigned typed_ms;
+	char **opened;		/* expanded list rows, relative paths */
+	int nopened;
+	int col_scroll;		/* column view: first visible column */
 } View;
 static void free_open_with(View *v);
 static View views[WINDOWS];
+static int listing(View *v);
+static int expandable(View *v, const Item *i);
+static int opened_index(View *v, const char *rel);
+static const char *row_rel(const Item *i);
+static void search_start(View *v, const char *query);
+static void recent_add(const char *target);
+/* Finder Preferences (Command-comma), saved per user. The sidebar is
+ * optional and starts off on 68k Macs, where width is scarce. */
+static struct { int toolbar, status, sidebar, spatial, folders_first; } prefs;
+
 static int catalog_delay, pins_waiting;
 static void refresh_pins(void);
 static DeskConn conn;
 static char home[FIND_PATH], trash[FIND_PATH], share[FIND_PATH], desktop[FIND_PATH];
+static char recents[FIND_PATH], searches[FIND_PATH];	/* ~/.recent, ~/.search */
 static int colors[8];
 static const char *labels[] = {"None", "Essential", "Hot",	 "In Progress",
 			       "Cool", "Personal",  "Project 1", "Project 2"};
@@ -78,6 +103,7 @@ static int below(const char *p, const char *dir)
 }
 static int path_of(View *v, Item *i, char *p)
 {
+	if (i->rel) return find_join(p, v->path, i->rel);
 	if (i->shortcut) {
 		strcpy(p, i->shortcut);
 		return 0;
@@ -191,12 +217,9 @@ static void message(View *v, const char *s)
 	v->input[0] = 0;
 }
 static void failure(View *v) { message(v, strerror(errno)); }
-static int order, categories_first;
-static int compare(const void *l, const void *r)
+static int order, categories_first, reverse_order, dirs_first;
+static int compare_items(const Item *a, const Item *b)
 {
-	const Item *a = l, *b = r;
-	if (categories_first && (a->badge >= B_DISK) != (b->badge >= B_DISK))
-		return (a->badge >= B_DISK) ? 1 : -1;
 	if (order == F_SIZE && a->st.st_size + a->mac.size != b->st.st_size + b->mac.size)
 		return a->st.st_size + a->mac.size > b->st.st_size + b->mac.size ? -1 : 1;
 	if (order == F_DATE && a->st.st_mtime != b->st.st_mtime)
@@ -205,8 +228,20 @@ static int compare(const void *l, const void *r)
 		return strcmp(kind(a), kind(b));
 	if (order == F_LABEL && a->label != b->label)
 		return a->label - b->label;
-	return strcasecmp(a->name, b->name);
+	return find_name_cmp(a->name, b->name);
 }
+static int compare(const void *l, const void *r)
+{
+	const Item *a = l, *b = r;
+	if (categories_first && (a->badge >= B_DISK) != (b->badge >= B_DISK))
+		return (a->badge >= B_DISK) ? 1 : -1;
+	if (dirs_first && !!S_ISDIR(a->st.st_mode) != !!S_ISDIR(b->st.st_mode))
+		return S_ISDIR(a->st.st_mode) ? -1 : 1;
+	int c = compare_items(a, b);
+	return reverse_order ? -c : c;
+}
+static const char *add_prefix;	/* parent of nested list rows being added */
+static int add_depth;
 static int add(View *v, const char *name, const char *target)
 {
 	if (v->count == v->capacity) {
@@ -218,11 +253,18 @@ static int add(View *v, const char *name, const char *target)
 		v->capacity = cap;
 	}
 	Item *i = v->items + v->count;
-	*i = (Item){.shortcut = target};
+	*i = (Item){.shortcut = target, .depth = add_depth};
 	snprintf(i->name, sizeof i->name, "%s", name);
+	if (add_prefix) {
+		char rel[FIND_PATH];
+		if (find_join(rel, add_prefix, name) || !(i->rel = strdup(rel)))
+			return 0;
+	}
 	char p[FIND_PATH];
-	if (path_of(v, i, p) || lstat(p, &i->st))
+	if (path_of(v, i, p) || lstat(p, &i->st)) {
+		free(i->rel);
 		return 0;
+	}
 	/* External HFS views fetch metadata after the names are visible. */
 	if (!v->catalog_dev &&
 	    (mac_volume(i->st.st_dev) || below(p, PROFILES) || below(p, share) || below(p, APPS) ||
@@ -230,6 +272,7 @@ static int add(View *v, const char *name, const char *target)
 		mac_info(p, &i->st, &i->mac);
 		if (i->mac.invisible && !v->hidden) {
 			free(i->mac.icon);
+			free(i->rel);
 			return 0;
 		}
 	}
@@ -248,18 +291,93 @@ static void free_items(Item *items, int n)
 	for (int k = 0; k < n; k++) {
 		free(items[k].mac.icon);
 		free(items[k].owned);
+		free(items[k].rel);
 	}
 	free(items);
 }
 #include "finder_volumes.h"
-static void sort_items(View *v)
+static void sort_range(View *v, int from, int to)
 {
 	order = v->mode;
 	categories_first = v->volume && (order == F_ICONS || order == F_SMALL);
-	if (v != views && v->count)
-		qsort(v->items, v->count, sizeof(Item), compare);
+	reverse_order = v->reverse && v != views;
+	dirs_first = prefs.folders_first && v != views;
+	if (v != views && to - from > 1)
+		qsort(v->items + from, to - from, sizeof(Item), compare);
 }
-
+/* Nested list rows stay under their folder: sort the top level as
+ * groups, keeping each group's rows (already sorted) together. */
+static void sort_items(View *v)
+{
+	int nested = 0;
+	for (int k = 0; k < v->count && !nested; k++) nested = v->items[k].depth > 0;
+	if (!nested) {
+		sort_range(v, 0, v->count);
+		return;
+	}
+	int *start = malloc((v->count + 1) * sizeof *start), groups = 0;
+	Item *out = malloc(v->count * sizeof(Item));
+	if (!start || !out) { free(start); free(out); return; }
+	for (int k = 0; k < v->count; k++)
+		if (!v->items[k].depth) start[groups++] = k;
+	start[groups] = v->count;
+	/* Insertion sort of group heads: the top level is usually short. */
+	int *ord = malloc(groups * sizeof *ord);
+	if (!ord) { free(start); free(out); return; }
+	sort_range(v, 0, 0);
+	for (int g = 0; g < groups; g++) {
+		int j = g;
+		while (j && compare(v->items + start[ord[j - 1]], v->items + start[g]) > 0) {
+			ord[j] = ord[j - 1];
+			j--;
+		}
+		ord[j] = g;
+	}
+	int n = 0;
+	for (int g = 0; g < groups; g++)
+		for (int k = start[ord[g]]; k < start[ord[g] + 1]; k++) out[n++] = v->items[k];
+	memcpy(v->items, out, n * sizeof(Item));
+	free(ord);
+	free(start);
+	free(out);
+}
+/* List view disclosure: insert the rows of each open folder after it,
+ * sorted among themselves. Depth is limited to 8 levels. */
+static void expand_rows(View *v)
+{
+	if (!listing(v) || !v->nopened) return;
+	for (int k = 0; k < v->count; k++) {
+		Item *i = v->items + k;
+		if (!expandable(v, i) || opened_index(v, row_rel(i)) < 0) continue;
+		char rel[FIND_PATH], path[FIND_PATH];
+		snprintf(rel, sizeof rel, "%s", row_rel(i));
+		if (find_join(path, v->path, rel)) continue;
+		DIR *d = opendir(path);
+		if (!d) continue;
+		int before = v->count, depth = i->depth + 1;
+		add_prefix = rel;
+		add_depth = depth;
+		struct dirent *e;
+		while ((e = readdir(d))) {
+			const char *name = e->d_name;
+			if ((!v->hidden && *name == '.') || !find_name_ok(name) || !strcmp(name, ".Trash")) continue;
+			if (add(v, name, NULL)) break;
+		}
+		add_prefix = NULL;
+		add_depth = 0;
+		closedir(d);
+		int added = v->count - before;
+		if (added <= 0) continue;
+		sort_range(v, before, v->count);
+		/* Rotate the new rows to just after their folder. */
+		Item *tmp = malloc(added * sizeof(Item));
+		if (!tmp) { v->count = before; continue; }
+		memcpy(tmp, v->items + before, added * sizeof(Item));
+		memmove(v->items + k + 1 + added, v->items + k + 1, (before - k - 1) * sizeof(Item));
+		memcpy(v->items + k + 1, tmp, added * sizeof(Item));
+		free(tmp);
+	}
+}
 /* Apply in-memory Finder flags before sorting, without reading resources.
  * Keep selection and placement attached to the original items. */
 static void catalog_info(View *v)
@@ -355,6 +473,8 @@ static void scan(View *v)
 		}
 	}
 	closedir(d);
+	sort_items(v);
+	expand_rows(v);
 	for (int n = 0; n < count; n++)
 		if (old[n].selected || old[n].label || old[n].placed) {
 			for (int k = 0; k < v->count; k++) {
@@ -375,7 +495,7 @@ static void scan(View *v)
 	free_items(old, count);
 	if (v->catalog_dev && !v->waiting) catalog_info(v);
 	if (v->catalog_dev || v == views || v->volume) catalog_delay = 10;
-	sort_items(v);
+	if (v->catalog_dev) sort_items(v);
 }
 static void box(Surface *s, int x, int y, int w, int h, int color)
 {
@@ -510,17 +630,27 @@ static void icon(Surface *s, Item *i, int x, int y, int small, int highlighted)
 static int text_size = 2;
 static int scaled(int n) { return n * text_size / 2; }
 static int extra(void) { return scaled(14) - 14; }
-static int heading(void) { return 26 + extra(); }
+/* Window furniture, top to bottom: toolbar, System 7 information line,
+ * list column titles, contents, path bar, status bar. The optional
+ * sidebar sits left of everything below the toolbar. */
+static int listing(View *v) { return v != views && v->mode >= F_NAME && v->mode <= F_LABEL; }
+static int toolbar_h(View *v) { return v && v != views && v->toolbar ? 28 : 0; }
+static int info_bottom(View *v) { return toolbar_h(v) + 26 + extra(); }
+static int colhead_h(View *v) { return listing(v) ? 16 + extra() / 2 : 0; }
+static int heading(View *v) { return info_bottom(v) + colhead_h(v); }
+static int status_h(View *v) { return v != views && v->status ? 18 + extra() / 2 : 0; }
+#define SIDEBAR_W 118
+static int left(View *v) { return v != views && v->sidebar && v->win && v->win->s.w >= 300 ? scaled(SIDEBAR_W) : 0; }
 static int columns(View *v)
 {
-	int n = (v->win->s.w - 16) / scaled(100);
-	return v->mode >= F_NAME || !n ? 1 : n;
+	int n = (v->win->s.w - 16 - left(v)) / scaled(100);
+	return listing(v) || !n ? 1 : n;
 }
 static int rowheight(View *v) { return (v->mode == F_ICONS ? 66 : v->mode == F_SMALL ? 46 : 20) + extra(); }
-static int bottom(View *v) { return v->win->s.h - (v->bar ? 20 + extra() : 0); }
+static int bottom(View *v) { return v->win->s.h - status_h(v) - (v->bar ? 20 + extra() : 0); }
 static int page(View *v)
 {
-	int n = (bottom(v) - heading()) / rowheight(v);
+	int n = (bottom(v) - heading(v)) / rowheight(v);
 	return n > 0 ? n : 1;
 }
 static int limit(View *v)
@@ -534,7 +664,7 @@ static Rect cell(View *v, int n)
 	Item *i = v->items + n;
 	int cw = scaled(96), ch = 60 + extra();
 	if (i->placed == text_size && v->mode == F_ICONS)
-		return rect_make(i->x, i->y - (v == views ? 0 : v->scroll * rowheight(v)), cw, ch);
+		return rect_make(left(v) + i->x, i->y - (v == views ? 0 : v->scroll * rowheight(v)), cw, ch);
 	if (v == views) {
 		if (v->items[n].shortcut == trash)
 			return rect_make(s->w - cw - 2, s->h - ch - 8, cw, ch);
@@ -544,24 +674,40 @@ static Rect cell(View *v, int n)
 		if (rows < 1) rows = 1;
 		return rect_make(s->w - (cw + 2) * (1 + n / rows), 10 + (ch + 4) * (n % rows), cw, ch);
 	}
-	int c = columns(v), w = (s->w - 16) / c, h = rowheight(v);
-	return rect_make(n % c * w, heading() + (n / c - v->scroll) * h, w, h);
+	int c = columns(v), w = (s->w - 16 - left(v)) / c, h = rowheight(v);
+	return rect_make(left(v) + n % c * w, heading(v) + (n / c - v->scroll) * h, w, h);
 }
 static int hit(View *v, int x, int y)
 {
-	if (v != views && (y < heading() || y >= bottom(v)))
+	if (v != views && (y < heading(v) || y >= bottom(v) || x < left(v)))
 		return -1;
 	/* Small icons and lists have fixed cells, even with a custom text size. */
 	if (v != views && v->mode != F_ICONS) {
-		int c = columns(v), width = (v->win->s.w - 16) / c;
+		int c = columns(v), width = (v->win->s.w - 16 - left(v)) / c;
+		x -= left(v);
 		if (x < 0 || x >= c * width) return -1;
-		int n = (v->scroll + (y - heading()) / rowheight(v)) * c + x / width;
+		int n = (v->scroll + (y - heading(v)) / rowheight(v)) * c + x / width;
 		return n >= 0 && n < v->count ? n : -1;
 	}
 	for (int k = v->count - 1; k >= 0; k--)
 		if (rect_contains(cell(v, k), x, y))
 			return k;
 	return -1;
+}
+/* List columns: name, then size, kind and date as the width allows. */
+typedef struct { int name, size, kind, date, end; } Cols;
+static Cols list_cols(View *v)
+{
+	int w = v->win->s.w, room = w - left(v);
+	int date = room >= scaled(420), type = room >= scaled(330), size = room >= scaled(260);
+	Cols c = {.name = left(v) + 34, .end = w - 16};
+	int x = w - 16 - scaled(85 * date + 89 * type + 60 * size);
+	c.size = size ? x : -1;
+	x += size ? scaled(60) : 0;
+	c.kind = type ? x : -1;
+	x += type ? scaled(89) : 0;
+	c.date = date ? x : -1;
+	return c;
 }
 static void fit(char *out, const char *name, int width)
 {
@@ -596,8 +742,229 @@ static Rect draw_input(View *v)
 static int boot_dialog(int cmd) { return cmd == F_BOOT || cmd == F_BOOT_SPACE; }
 static int dialog_edits(int cmd)
 {
-	return cmd != F_INFO && cmd != F_EMPTY && cmd != F_OPTIONS && !boot_dialog(cmd);
+	return cmd != F_INFO && cmd != F_EMPTY && cmd != F_OPTIONS && cmd != D_CONFLICT && !boot_dialog(cmd);
 }
+static void draw_conflict(View *v, Surface *s, Rect r);
+static const char *row_rel(const Item *i) { return i->rel ? i->rel : i->name; }
+static int opened_index(View *v, const char *rel)
+{
+	for (int k = 0; k < v->nopened; k++)
+		if (!strcmp(v->opened[k], rel)) return k;
+	return -1;
+}
+static int expandable(View *v, const Item *i)
+{
+	return listing(v) && S_ISDIR(i->st.st_mode) && !i->shortcut && !i->badge && i->depth < 8 && !v->volume;
+}
+/* Integer human sizes: 999 bytes, 12 KB, 1.4 MB, 2.0 GB. */
+static void human(char *out, size_t n, unsigned long long bytes)
+{
+	static const char *unit[] = {"KB", "MB", "GB", "TB"};
+	if (bytes < 1000) { snprintf(out, n, "%llu bytes", bytes); return; }
+	int u = 0;
+	unsigned long long tenths = bytes * 10 / 1024;
+	while (tenths >= 10240 && u < 3) { tenths /= 1024; u++; }
+	if (tenths >= 1000) snprintf(out, n, "%llu %s", tenths / 10, unit[u]);
+	else snprintf(out, n, "%llu.%llu %s", tenths / 10, tenths % 10, unit[u]);
+}
+static void dotted(Surface *s, Rect r)
+{
+	for (int x = r.x0; x < r.x1; x++) {
+		int c = (x & 1) ? C_WHITE : C_BLACK;
+		gfx_hline(s, x, x + 1, r.y0, c);
+		gfx_hline(s, x, x + 1, r.y1 - 1, c);
+	}
+	for (int y = r.y0; y < r.y1; y++) {
+		int c = (y & 1) ? C_WHITE : C_BLACK;
+		gfx_hline(s, r.x0, r.x0 + 1, y, c);
+		gfx_hline(s, r.x1 - 1, r.x1, y, c);
+	}
+}
+static Rect marquee_rect(View *v)
+{
+	return (Rect){v->mx < v->x ? v->mx : v->x, v->my < v->y ? v->my : v->y,
+	              (v->mx > v->x ? v->mx : v->x) + 1, (v->my > v->y ? v->my : v->y) + 1};
+}
+static void triangle(Surface *s, int x, int y, int down, int c)
+{
+	for (int k = 0; k < 4; k++) {
+		if (down) gfx_hline(s, x + k, x + 7 - k, y + 2 + k, c);
+		else gfx_vline(s, x + 2 + k, y + k, y + 7 - k, c);
+	}
+}
+
+/* Toolbar: Back, Forward, three view buttons, Action, and a search field. */
+enum { TB_NONE, TB_BACK, TB_FORWARD, TB_ICONS, TB_LIST, TB_COLUMNS, TB_ACTION, TB_SEARCH };
+static Rect tb_button(View *v, int part)
+{
+	/* Column view is not built yet: no button for it. */
+	static const int x[] = {0, 8, 31, 62, 85, -1, 116};
+	if (part == TB_COLUMNS) return (Rect){0};
+	if (part == TB_SEARCH) {
+		int w = v->win->s.w;
+		return w >= 330 ? rect_make(w - 150, 5, 140, 18) : (Rect){0};
+	}
+	return rect_make(x[part], 4, 22, 20);
+}
+static int tb_hit(View *v, int x, int y)
+{
+	if (y >= toolbar_h(v)) return TB_NONE;
+	for (int part = TB_BACK; part <= TB_SEARCH; part++)
+		if (rect_contains(tb_button(v, part), x, y)) return part;
+	return TB_NONE;
+}
+static void draw_toolbar(View *v, Surface *s)
+{
+	int w = s->w, tb = toolbar_h(v);
+	gfx_fill(s, rect_make(0, 0, w, tb), C_GRAY1);
+	gfx_hline(s, 0, w, 0, C_WHITE);
+	gfx_hline(s, 0, w, tb - 1, C_BLACK);
+	int mode = v->mode == F_COLUMNS ? TB_COLUMNS : listing(v) ? TB_LIST : TB_ICONS;
+	for (int part = TB_BACK; part <= TB_ACTION; part++) {
+		Rect r = tb_button(v, part);
+		if (rect_empty(r)) continue;
+		int on = part == mode;
+		gfx_bevel(s, r, on);
+		int ink = (part == TB_BACK && !v->hist.nback) || (part == TB_FORWARD && !v->hist.nfwd) ? C_GRAY4 : C_BLACK;
+		int cx = (r.x0 + r.x1) / 2, cy = (r.y0 + r.y1) / 2;
+		switch (part) {
+		case TB_BACK:
+		case TB_FORWARD:
+			for (int k = 0; k < 5; k++) {
+				int col = part == TB_BACK ? cx - 2 + k : cx + 2 - k;
+				gfx_vline(s, col, cy - k, cy + k + 1, ink);
+			}
+			break;
+		case TB_ICONS:
+			for (int k = 0; k < 4; k++) box(s, cx - 6 + (k & 1) * 7, cy - 6 + (k >> 1) * 7, 5, 5, C_WHITE);
+			break;
+		case TB_LIST:
+			for (int k = 0; k < 4; k++) {
+				gfx_hline(s, cx - 7, cx - 5, cy - 6 + 4 * k, C_BLACK);
+				gfx_hline(s, cx - 3, cx + 7, cy - 6 + 4 * k, C_BLACK);
+			}
+			break;
+		case TB_COLUMNS:
+			box(s, cx - 8, cy - 6, 16, 12, C_WHITE);
+			gfx_vline(s, cx - 3, cy - 6, cy + 6, C_BLACK);
+			gfx_vline(s, cx + 2, cy - 6, cy + 6, C_BLACK);
+			break;
+		case TB_ACTION:
+			gfx_circle(s, cx - 2, cy, 5, C_BLACK);
+			gfx_disc(s, cx - 2, cy, 2, C_BLACK);
+			for (int k = 0; k < 3; k++) gfx_hline(s, cx + 5 + k, cx + 10 - k, cy - 1 + k, C_BLACK);
+			break;
+		}
+	}
+	Rect f = tb_button(v, TB_SEARCH);
+	if (!rect_empty(f)) {
+		box(s, f.x0, f.y0, f.x1 - f.x0, f.y1 - f.y0, C_WHITE);
+		gfx_circle(s, f.x0 + 9, f.y0 + 8, 4, C_GRAY5);
+		gfx_line(s, f.x0 + 12, f.y0 + 11, f.x0 + 15, f.y0 + 14, C_GRAY5);
+		gfx_text(s, f.x0 + 21, f.y0 + 13, "Search", C_GRAY4, 0);
+	}
+}
+
+/* Favorites and Locations. Row 0 of each group is its title. */
+static const struct { const char *name; int cmd; } side_rows[] = {
+	{"Favorites", 0},  {"Applications", F_APPS}, {"Desktop", F_DESKTOP}, {"Documents", F_DOCS},
+	{"Downloads", F_DOWNLOADS}, {"Home", F_HOME}, {"Mac Share", F_SHARE},
+	{"Locations", 0},  {"Everything", F_HD}, {"Classic Mac HD", F_CLASSIC},
+	{"Network", F_NETWORK}, {"Trash", F_EMPTY},
+};
+#define SIDE_ROWS (int)(sizeof side_rows / sizeof side_rows[0])
+static const char *side_path(int cmd);
+static int side_row_h(void) { return 16 + extra() / 2; }
+static int side_hit(View *v, int x, int y)
+{
+	if (!left(v) || x >= left(v) || y < toolbar_h(v) + 4 || y >= bottom(v)) return -1;
+	int row = (y - toolbar_h(v) - 4) / side_row_h();
+	return row < SIDE_ROWS && side_rows[row].cmd ? row : -1;
+}
+static void draw_sidebar(View *v, Surface *s)
+{
+	int L = left(v), top = toolbar_h(v);
+	gfx_fill(s, rect_make(0, top, L, bottom(v) - top), gfx_screen_bits == 1 ? C_WHITE : C_GRAY1);
+	gfx_vline(s, L - 1, top, bottom(v), C_BLACK);
+	for (int k = 0; k < SIDE_ROWS; k++) {
+		int y = top + 4 + k * side_row_h();
+		if (y + side_row_h() > bottom(v)) break;
+		if (!side_rows[k].cmd) {
+			finder_label(s, 6, y + 12, side_rows[k].name, C_GRAY5);
+			continue;
+		}
+		const char *p = side_path(side_rows[k].cmd);
+		int here = p && !strcmp(p, v->path) && !(side_rows[k].cmd == F_HD) == !v->volume;
+		if (here) gfx_fill(s, rect_make(1, y, L - 3, side_row_h()), C_BLACK);
+		char name[256];
+		finder_fit(name, side_rows[k].name, L - 20);
+		finder_label(s, 14, y + 12, name, here ? C_WHITE : C_BLACK);
+	}
+}
+
+/* Search results and Recents are aliases: show where each original is. */
+static int results_view(View *v)
+{
+	return (*recents && !strcmp(v->path, recents)) || (*searches && below(v->path, searches));
+}
+static int link_folder(View *v, Item *i, char *out)
+{
+	char p[FIND_PATH], to[FIND_PATH];
+	if (path_of(v, i, p)) return 0;
+	ssize_t n = readlink(p, to, sizeof to - 1);
+	if (n <= 0) return 0;
+	to[n] = 0;
+	char *slash = strrchr(to, '/');
+	if (!slash) return 0;
+	*slash = 0;
+	snprintf(out, FIND_PATH, "%s", !*to ? "/" : !strcmp(to, home) ? "Home" : base(to));
+	return 1;
+}
+static void draw_header(View *v, Surface *s, Rect dirty)
+{
+	int w = s->w, L = left(v), ib = info_bottom(v);
+	char text[512];
+	if (toolbar_h(v) && dirty.y0 < toolbar_h(v)) draw_toolbar(v, s);
+	if (dirty.y0 < ib - 3) {
+		struct statvfs fs;
+		snprintf(text, sizeof text, "%d item%s", v->count, v->count == 1 ? "" : "s");
+		if (v->waiting) strcpy(text, "Indexing...");
+		int baseline = toolbar_h(v) + 16 + scaled(10) - 10;
+		int space = scaled(100) + 10;
+		field_text(s, L + 10, baseline, space - 16, text, C_BLACK);
+		if (!statvfs(v->path, &fs) && fs.f_blocks) {
+			snprintf(text, sizeof text, "%lluK in disk       %lluK available",
+				 (unsigned long long)(fs.f_blocks - fs.f_bfree) * fs.f_frsize / 1024,
+				 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
+			if (finder_width(text) > w - L - space - 8)
+				snprintf(text, sizeof text, "%lluK available",
+					 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
+			field_text(s, L + space, baseline, w - L - space - 8, text, C_BLACK);
+		}
+		gfx_hline(s, L, w, ib - 4, C_BLACK);
+	}
+	gfx_hline(s, L, w, ib - 2, C_GRAY4);
+	if (listing(v)) {
+		/* System 7 column titles: click to sort, again to reverse. */
+		Cols c = list_cols(v);
+		int y = ib + 11 + extra() / 2;
+		static const char *titles[] = {"Name", "Size", "Kind", "Date Modified"};
+		int xs[] = {c.name, c.size, c.kind, c.date};
+		int sorts[] = {F_NAME, F_SIZE, v->mode == F_LABEL ? F_LABEL : F_KIND, F_DATE};
+		for (int k = 0; k < 4; k++) {
+			if (xs[k] < 0) continue;
+			const char *t = k == 2 && v->mode == F_LABEL ? "Label" : k == 2 && results_view(v) ? "Where" : titles[k];
+			int on = v->mode == sorts[k];
+			int end = gfx_text(s, xs[k], y, t, on ? C_BLACK : C_GRAY5, on);
+			if (on) {
+				for (int j = 0; j < 3; j++)
+					gfx_hline(s, end + 4 + j, end + 9 - j, y - (v->reverse ? 2 + j : 6 - j), C_BLACK);
+			}
+		}
+		gfx_hline(s, L, w - 16, heading(v) - 1, C_GRAY4);
+	}
+}
+
 static void draw_region(View *v, Rect dirty)
 {
 	Surface *s = &v->win->s;
@@ -611,32 +978,14 @@ static void draw_region(View *v, Rect dirty)
 		patterns_paint(s);
 	} else {
 		gfx_fill(s, all, C_WHITE);
-		if (dirty.y0 < heading()-3) {
-			struct statvfs fs;
-			snprintf(text, sizeof text, "%d item%s", v->count, v->count == 1 ? "" : "s");
-			if (v->waiting) strcpy(text, "Indexing...");
-			int baseline = 16 + scaled(10) - 10;
-			int space = scaled(100) + 10;
-			field_text(s, 10, baseline, space - 16, text, C_BLACK);
-			if (!statvfs(v->path, &fs) && fs.f_blocks) {
-				snprintf(text, sizeof text, "%lluK in disk       %lluK available",
-					 (unsigned long long)(fs.f_blocks - fs.f_bfree) * fs.f_frsize / 1024,
-					 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
-				if (finder_width(text) > w - space - 8)
-					snprintf(text, sizeof text, "%lluK available",
-						 (unsigned long long)fs.f_bavail * fs.f_frsize / 1024);
-				field_text(s, space, baseline, w - space - 8, text, C_BLACK);
-			}
-			gfx_hline(s, 0, w, heading()-4, C_BLACK);
-		}
-		gfx_hline(s, 0, w, heading()-2, C_GRAY4);
+		draw_header(v, s, dirty);
 		if (v->scroll > limit(v))
 			v->scroll = limit(v);
 		if (v->scroll < 0)
 			v->scroll = 0;
-		box(s, w - 16, heading()-3, 16, h - heading()+3 - DESK_GROW_SIZE, C_GRAY2);
+		box(s, w - 16, heading(v)-3, 16, h - heading(v)+3 - DESK_GROW_SIZE, C_GRAY2);
 		for (int k = 0; k < 2; k++) {
-			int y = k ? h - 16 - DESK_GROW_SIZE : heading()-3;
+			int y = k ? h - 16 - DESK_GROW_SIZE : heading(v)-3;
 			if (gfx_scroll_arrow(s, w - 16, y, k, 0, k ? v->scroll >= limit(v) : !v->scroll))
 				continue;
 			box(s, w - 16, y, 16, 16, C_WHITE);
@@ -644,27 +993,48 @@ static void draw_region(View *v, Rect dirty)
 				gfx_hline(s, w - 8 - j, w - 7 + j, y + (k ? 10 - j : 5 + j), C_BLACK);
 		}
 		if (limit(v))
-			box(s, w - 16, heading()+13 + (h - heading()-45 - DESK_GROW_SIZE) * v->scroll / limit(v), 16, 16, C_WHITE);
+			box(s, w - 16, heading(v)+13 + (h - heading(v)-45 - DESK_GROW_SIZE) * v->scroll / limit(v), 16, 16, C_WHITE);
 		gfx_grow_box(s);
 		if (v->bar) {
+			int base = h - status_h(v);
 			gfx_hline(s, 0, w - 16, bottom(v), C_BLACK);
 			const char *path = v->volume ? everything : v->path;
 			while (*path && finder_width(path) > w - scaled(24) - 28)
 				path++;
-			finder_label(s, 7, h - 6 - extra()/4, "<", C_BLACK);
-			finder_label(s, scaled(24), h - 6 - extra()/4, path, C_BLACK);
+			finder_label(s, 7, base - 6 - extra()/4, "<", C_BLACK);
+			finder_label(s, scaled(24), base - 6 - extra()/4, path, C_BLACK);
 		}
-		gfx_set_clip(s, rect_isect(dirty, rect_make(0, heading(), w - 16, bottom(v) - heading())));
+		if (status_h(v)) {
+			int y = h - status_h(v), n = 0;
+			for (int k = 0; k < v->count; k++) n += v->items[k].selected;
+			struct statvfs fs;
+			char free_text[32] = "";
+			if (!statvfs(v->path, &fs) && fs.f_blocks)
+				human(free_text, sizeof free_text, (unsigned long long)fs.f_bavail * fs.f_frsize);
+			if (n) snprintf(text, sizeof text, "%d of %d selected", n, v->count);
+			else snprintf(text, sizeof text, "%d item%s", v->count, v->count == 1 ? "" : "s");
+			if (*free_text) snprintf(text + strlen(text), sizeof text - strlen(text), ", %s available", free_text);
+			gfx_fill(s, rect_make(0, y, w - 16, status_h(v)), C_GRAY1);
+			gfx_hline(s, 0, w - 16, y, C_BLACK);
+			finder_fit(name, text, w - 40);
+			int len = finder_width(name);
+			finder_label(s, (w - 16 - len) / 2, y + 13 + extra() / 4, name, C_BLACK);
+		}
+		if (left(v)) draw_sidebar(v, s);
+		gfx_set_clip(s, rect_isect(dirty, rect_make(left(v), heading(v), w - 16 - left(v), bottom(v) - heading(v))));
 	}
 	/* Skip off-screen rows without walking the directory. Free-position
 	 * icons still need their original order for overlapping cells. */
 	int first = 0, end = v->count;
 	if (v != views && v->mode != F_ICONS && !rect_empty(s->clip)) {
 		int c = columns(v), h = rowheight(v);
-		first = (v->scroll + (s->clip.y0 - heading()) / h) * c;
-		int past = (v->scroll + (s->clip.y1 - 1 - heading()) / h + 1) * c;
+		first = (v->scroll + (s->clip.y0 - heading(v)) / h) * c;
+		int past = (v->scroll + (s->clip.y1 - 1 - heading(v)) / h + 1) * c;
+		if (first < 0) first = 0;
 		if (end > past) end = past;
 	}
+	Cols cols = {0};
+	if (listing(v)) cols = list_cols(v);
 	for (int n = first; n < end; n++) {
 		Item *i = v->items + n;
 		Rect r = cell(v, n);
@@ -676,27 +1046,30 @@ static void draw_region(View *v, Rect dirty)
 		char label[256];
 		const char *shown = display_name(i, label);
 		int y = r.y0 + 3;
-		if (v != views && v->mode >= F_NAME) {
+		if (listing(v)) {
+			int indent = i->depth * 12;
 			gfx_fill(s, r, bg);
-			if (highlighted) gfx_fill(s, rect_make(0, r.y0, 24, r.y1-r.y0), C_WHITE);
-			icon(s, i, 5, y - 1 + extra()/2, 1, highlighted);
+			if (highlighted) gfx_fill(s, rect_make(r.x0, r.y0, 34 + indent, r.y1-r.y0), C_WHITE);
+			if (expandable(v, i))
+				triangle(s, r.x0 + 2 + indent, r.y0 + 6 + extra()/2, opened_index(v, row_rel(i)) >= 0, C_BLACK);
+			icon(s, i, r.x0 + 14 + indent, y - 1 + extra()/2, 1, highlighted);
 			y += 11 + scaled(10) - 10;
-			/* Keep names readable. Drop trailing columns as space runs out. */
-			int date = w >= scaled(420), type = w >= scaled(330), size = w >= scaled(260);
-			int x = w - 16 - scaled(85 * date + 89 * type + 60 * size);
-			field_text(s, 26, y, x - 34, shown, fg);
-			if (size) {
-				snprintf(text, sizeof text, "%ld K", (long)((i->st.st_size + i->mac.size + 1023) / 1024));
-				field_text(s, x, y, scaled(56), S_ISDIR(i->st.st_mode) ? "--" : text, fg);
-				x += scaled(60);
+			int next = cols.size >= 0 ? cols.size : cols.kind >= 0 ? cols.kind : cols.date >= 0 ? cols.date : cols.end;
+			field_text(s, cols.name + indent, y, next - cols.name - indent - 8, shown, fg);
+			if (cols.size >= 0) {
+				if (S_ISDIR(i->st.st_mode)) strcpy(text, "--");
+				else human(text, sizeof text, (unsigned long long)i->st.st_size + i->mac.size);
+				field_text(s, cols.size, y, scaled(56), text, fg);
 			}
-			if (type) {
-				field_text(s, x, y, scaled(85), v->mode == F_LABEL ? labels[i->label] : kind(i), fg);
-				x += scaled(89);
+			if (cols.kind >= 0) {
+				const char *k = v->mode == F_LABEL ? labels[i->label] : kind(i);
+				char where[FIND_PATH];
+				if (results_view(v) && S_ISLNK(i->st.st_mode) && link_folder(v, i, where)) k = where;
+				field_text(s, cols.kind, y, scaled(85), k, fg);
 			}
-			if (date) {
+			if (cols.date >= 0) {
 				strftime(text, sizeof text, "%d %b %Y", localtime(&i->st.st_mtime));
-				field_text(s, x, y, scaled(81), text, fg);
+				field_text(s, cols.date, y, scaled(81), text, fg);
 			}
 		} else {
 			int x = (r.x0 + r.x1) / 2, small = v != views && v->mode == F_SMALL;
@@ -713,6 +1086,7 @@ static void draw_region(View *v, Rect dirty)
 			gfx_frame(s, rect_inset(r, 3), C_BLACK);
 		}
 	}
+	if (v->marquee) dotted(s, marquee_rect(v));
 	gfx_set_clip(s, all);
 	if (v->dialog) {
 		Rect r = v->open_with ? open_panel(s) : panel(s);
@@ -742,18 +1116,23 @@ static void draw_region(View *v, Rect dirty)
 			gfx_text(s, x + 15, yy, name, C_BLACK, 0);
 			yy += 18;
 		}
-		if (dialog_edits(v->dialog))
-			draw_input(v);
-		if (v->dialog == F_INFO && v->box_info) {
-			gfx_button(s, rect_make(x + 15, y + 90, 114, 22), "MacBox...", 0);
+		if (v->dialog == D_CONFLICT) {
+			draw_conflict(v, s, r);
+		} else {
+			if (dialog_edits(v->dialog))
+				draw_input(v);
+			if (v->dialog == F_INFO && v->box_info) {
+				gfx_button(s, rect_make(x + 15, y + 90, 114, 22), "MacBox...", 0);
+			}
+			if (v->dialog != F_INFO) {
+				gfx_button(s, rect_make(x + 168, y + 90, 74, 22), "Cancel", 0);
+			}
+			if (v->open_with) draw_open_with(v, s, r);
+			else gfx_button(s, rect_make(x + 264, y + 90, 74, 22),
+			                boot_dialog(v->dialog) ? "Boot" : v->dialog == F_EMPTY ? "Empty" : "OK", BUTTON_DEFAULT);
 		}
-		if (v->dialog != F_INFO) {
-			gfx_button(s, rect_make(x + 168, y + 90, 74, 22), "Cancel", 0);
-		}
-		if (v->open_with) draw_open_with(v, s, r);
-		else gfx_button(s, rect_make(x + 264, y + 90, 74, 22),
-		                boot_dialog(v->dialog) ? "Boot" : v->dialog == F_EMPTY ? "Empty" : "OK", BUTTON_DEFAULT);
 	}
+	gfx_set_clip(s, all);
 	desk_damage(v->win, dirty);
 }
 static void draw(View *v)
@@ -823,9 +1202,34 @@ static void close_view(View *v)
 	free(v->win);
 	free_open_with(v);
 	free_items(v->items, v->count);
+	find_history_clear(&v->hist);
+	for (int k = 0; k < v->nopened; k++) free(v->opened[k]);
+	free(v->opened);
 	*v = (View){0};
 }
 #include "finder_access.h"
+static void title_of(View *v, char *title)
+{
+	const char *t = v->volume ? everything
+			: !strcmp(v->path, "/")	     ? "/"
+			: !strcmp(v->path, MAC_VOLUME)   ? "Classic Mac HD"
+			: !strcmp(v->path, "/home")	     ? "Users"
+			: !strcmp(v->path, "/usr")	     ? "System"
+			: !strcmp(v->path, "/usr/share") ? "Library"
+			: !strcmp(v->path, home)	     ? "Home"
+			: !strcmp(v->path, trash)	     ? "Trash"
+			: !strcmp(v->path, APPS)	     ? "Applications"
+			: !strcmp(v->path, recents)	     ? "Recents"
+							     : base(v->path);
+	if (*searches && below(v->path, searches)) {
+		snprintf(title, 256, "Search: %s", base(v->path));
+		return;
+	}
+	snprintf(title, 256, "%s", t);
+}
+static int new_window;	/* the next location() opens a window even if one shows the folder */
+static void view_load(View *v);
+static void view_save(View *v);
 static int locate_view(const char *path, int background, int hd, View **result)
 {
 	char *p = realpath(path, NULL);
@@ -838,7 +1242,7 @@ static int locate_view(const char *path, int background, int hd, View **result)
 	}
 	View *v = NULL;
 	for (View *a = views; a < views + WINDOWS; a++) {
-		if (a->win && a->volume == hd && (a == views) == background && !strcmp(a->path, p)) {
+		if (!new_window && a->win && a->volume == hd && (a == views) == background && !strcmp(a->path, p)) {
 			request(a, DESK_SELECT);
 			if (result) *result = a;
 			free(p);
@@ -864,17 +1268,16 @@ static int locate_view(const char *path, int background, int hd, View **result)
 	int width = conn.screen_w < 520 ? conn.screen_w - 32 : 470;
 	int height = conn.screen_h < 400 ? conn.screen_h - 100 : 292;
 	v->volume = hd;
-	const char *title = hd ? everything
-			    : !strcmp(v->path, "/")	     ? "/"
-			    : !strcmp(v->path, MAC_VOLUME)   ? "Classic Mac HD"
-			    : !strcmp(v->path, "/home")	     ? "Users"
-			    : !strcmp(v->path, "/usr")	     ? "System"
-			    : !strcmp(v->path, "/usr/share") ? "Library"
-			    : !strcmp(v->path, home)	     ? "Home"
-			    : !strcmp(v->path, trash)	     ? "Trash"
-			    : !strcmp(v->path, APPS)	     ? "Applications"
-							     : base(v->path);
+	char title[256];
+	title_of(v, title);
 	v->mode = F_ICONS;
+	if (!background) {
+		v->toolbar = prefs.toolbar;
+		v->status = prefs.status;
+		v->sidebar = prefs.sidebar;
+		view_load(v);
+		if (v->sidebar && width + scaled(SIDEBAR_W) <= conn.screen_w - 32) width += scaled(SIDEBAR_W);
+	}
 	if (background)
 		v->win = desk_window(&conn, conn.screen_w, conn.screen_h - conn.menubar_h, 0, conn.menubar_h,
 				     "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER | DESK_WF_NOCLOSE);
@@ -892,6 +1295,7 @@ static int locate_view(const char *path, int background, int hd, View **result)
 }
 static int location(const char *path, int background, int hd) { return locate_view(path, background, hd, NULL); }
 static int open_folder(const char *path, int background) { return location(path, background, 0); }
+#include "finder_nav.h"
 static void refresh(void)
 {
 	for (View *v = views; v < views + WINDOWS; v++)
@@ -1031,7 +1435,7 @@ static void open_item(View *v, Item *i)
 	}
 	if (S_ISDIR(st.st_mode)) {
 		if (i->badge == B_NETWORK) { network_show(F_NETWORK); return; }
-		if (location(p, 0, i->badge == B_COMPUTER))
+		if (go_to(v, p, i->badge == B_COMPUTER))
 			failure(v);
 		return;
 	}
@@ -1042,6 +1446,14 @@ static void open_item(View *v, Item *i)
 	if (!S_ISREG(st.st_mode)) {
 		info(v, i);
 		return;
+	}
+	{
+		/* Remember the original, not an alias or a search result. */
+		char *real = realpath(p, NULL);
+		if (real) {
+			if (strlen(real) < FIND_PATH) recent_add(real);
+			free(real);
+		}
 	}
 	if (!strcmp(v->path, MAC_PANELS) && strlen(i->name) <= 31) {
 		struct desk_apple_item request = {.h = {DESK_PANEL_OPEN, sizeof request, views[0].win->id}};
@@ -1116,11 +1528,20 @@ static void open_item(View *v, Item *i)
 		_exit(127);
 	}
 }
+#include "finder_undo.h"
+static const char *dest_leaf;	/* Keep Both: the free name for this item */
 static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 {
 	char p[FIND_PATH], to[FIND_PATH], leaf[256];
 	if (path_of(v, i, p))
 		return -1;
+	/* Nested list rows rename and duplicate beside themselves. */
+	char parent[FIND_PATH];
+	if (i->rel && (cmd == F_RENAME || cmd == F_DUP || cmd == F_ALIAS)) {
+		strcpy(parent, p);
+		*strrchr(parent, '/') = 0;
+		dir = parent;
+	}
 	int desktop_app = created && S_ISREG(i->st.st_mode) && application(p, &i->mac) &&
 	                  !is_bin(v->path) && !below(v->path, trash);
 	if ((cmd == F_PASTE || cmd == F_OPEN) && !strcmp(dir, APPS) && !is_bin(v->path) &&
@@ -1137,9 +1558,11 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 	}
 
 	if (is_bin(v->path) && cmd == F_OPEN) {
-		if (find_join(to, dir, i->name))
+		if (find_join(to, dir, dest_leaf ? dest_leaf : i->name))
 			return -1;
-		return find_recover(p, v->path, to);
+		int rc = find_recover(p, v->path, to);
+		if (!rc) record(FIND_UNDO_CREATE, NULL, to);
+		return rc;
 	}
 	if (is_bin(v->path) || below(v->path, trash)) {
 		errno = EPERM;
@@ -1148,7 +1571,9 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 	if (cmd == F_TRASH) {
 		if (mac_volume(i->st.st_dev)) { errno = EROFS; return -1; }
 		if (trash_for(p, to)) return -1;
-		return find_trash(p, to);
+		int rc = find_trash(p, to);
+		if (!rc) record(FIND_UNDO_TRASH, p, find_trashed);
+		return rc;
 	}
 	if (cmd == F_DUP || cmd == F_ALIAS) {
 		for (int n = 1; n < 100; n++) {
@@ -1158,6 +1583,7 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 			if (find_join(to, dir, leaf))
 				return -1;
 			int rc = cmd == F_DUP ? find_transfer(p, to, 1) : symlink(p, to);
+			if (!rc) record(FIND_UNDO_CREATE, NULL, to);
 			if (!rc && desktop_app && !*created) strcpy(created, leaf);
 			if (!rc || errno != EEXIST)
 				return rc;
@@ -1165,13 +1591,44 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 		errno = EEXIST;
 		return -1;
 	}
-	if (find_join(to, dir, cmd == F_RENAME ? v->input : i->name))
+	const char *name = cmd == F_RENAME ? v->input : dest_leaf ? dest_leaf : i->name;
+	if (find_join(to, dir, name))
 		return -1;
 	if (!strcmp(p, to))
 		return 0;
 	int result = find_transfer(p, to, cmd == F_PASTE);
-	if (!result && created && !*created) strcpy(created, i->name);
+	if (!result) record(cmd == F_PASTE ? FIND_UNDO_CREATE : FIND_UNDO_MOVE, p, to);
+	if (!result && created && !*created) snprintf(created, 256, "%.255s", name);
 	return result;
+}
+#include "finder_jobs.h"
+static const char *undo_label(int cmd)
+{
+	return cmd == F_OPEN ? "Move" : cmd == F_PASTE ? "Copy" : cmd == F_TRASH ? "Move to Trash" :
+	       cmd == F_DUP ? "Duplicate" : cmd == F_ALIAS ? "Make Alias" : cmd == F_RENAME ? "Rename" :
+	       "Put Away";
+}
+/* Do the per-item work. how (from the conflict dialog) may skip an item,
+ * trash what it would replace, or give it a free name. Returns 0, or -1
+ * with errno for the first failure. Also runs in a copy job's child. */
+static int run_selection(View *v, int cmd, const char *dir, char *created, const signed char *how)
+{
+	for (int n = 0; n < v->count; n++) {
+		if (!v->items[n].selected) continue;
+		char leaf[300];
+		dest_leaf = NULL;
+		if (how && how[n] == HOW_SKIP) continue;
+		if (how && how[n] == HOW_REPLACE && replace_existing(v, v->items + n, dir)) return -1;
+		if (how && how[n] == HOW_KEEP) {
+			if (find_free_name(dir, v->items[n].name, "copy", leaf)) return -1;
+			dest_leaf = leaf;
+		}
+		int rc = change(v, v->items + n, cmd, dir, created);
+		dest_leaf = NULL;
+		if (rc) return -1;
+		if (cmd == F_RENAME) break;
+	}
+	return 0;
 }
 static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 {
@@ -1180,16 +1637,33 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 		message(v, "Select an item first.");
 		return;
 	}
-	for (int n = 0; n < v->count; n++)
-		if (v->items[n].selected) {
-			if (change(v, v->items + n, cmd, dir, x >= 0 ? created : NULL)) {
-				if (errno == EROFS) message(v, "This volume is read-only. Copy the item to a writable folder.");
-				else failure(v);
-				break;
+	int moving = (cmd == F_OPEN || cmd == F_PASTE) && strcmp(dir, trash) && !below(dir, trash);
+	signed char *how = NULL;
+	if (moving) {
+		if (pend.ready) {
+			how = pend.how;
+			pend.how = NULL;
+			pend.ready = pend.active = 0;
+		} else {
+			if (pend.active || job.pid) {
+				message(v, "Wait for the current copy to finish.");
+				return;
 			}
-			if (cmd == F_RENAME)
-				break;
+			if (conflicts_begin(v, cmd, dir, x, y)) return;
 		}
+		if (cmd == F_PASTE && big_selection(v, how)) {
+			start_job(v, cmd, dir, how, NULL);
+			free(how);
+			return;
+		}
+	}
+	undo_start(undo_label(cmd));
+	if (run_selection(v, cmd, dir, x >= 0 ? created : NULL, how)) {
+		if (errno == EROFS) message(v, "This volume is read-only. Copy the item to a writable folder.");
+		else failure(v);
+	}
+	undo_stop();
+	free(how);
 	refresh();
 	if (!*created) return;
 	/* Place the first dropped item under the pointer. Other selected items
@@ -1238,13 +1712,7 @@ static void confirm_dialog(View *v)
 		return;
 	}
 	if (cmd == F_FIND) {
-		for (int n = 0; n < v->count; n++)
-			if (strcasestr(v->items[n].name, v->input)) {
-				select_one(v, n);
-				v->scroll = n / columns(v);
-				return;
-			}
-		message(v, "No matching item in this folder.");
+		search_start(v, v->input);
 		return;
 	}
 	if (!find_name_ok(v->input) || !strcmp(v->input, ".Trash") || (!v->hidden && v->input[0] == '.')) {
@@ -1260,6 +1728,14 @@ static void confirm_dialog(View *v)
 		failure(v);
 		return;
 	}
+	undo_start("New Folder");
+	record(FIND_UNDO_CREATE, NULL, p);
+	if (cmd == F_NEW_WITH) {
+		/* Move the selection in. Undo moves it back and trashes the folder. */
+		for (int n = 0; n < v->count; n++) v->items[n].selected &= !v->items[n].shortcut;
+		if (run_selection(v, F_OPEN, p, NULL, NULL)) failure(v);
+	}
+	undo_stop();
 	refresh();
 	for (int n = 0; n < v->count; n++)
 		if (!v->items[n].shortcut && !strcmp(v->items[n].name, v->input)) {
@@ -1279,6 +1755,7 @@ static const char *paths[] = {"/", APPS, home, desktop, documents, downloads, sh
 enum { DESTS = sizeof paths / sizeof paths[0] };
 _Static_assert(F_CLASSIC - F_HD + 3 == DESTS && DESTS == sizeof destinations / sizeof destinations[0],
 	       "Finder destinations");
+static View *go_from;	/* the window a Go command came from */
 static int go(int index, const char *path)
 {
 	if (index == F_CLASSIC - F_HD) {
@@ -1300,7 +1777,12 @@ static int go(int index, const char *path)
 		}
 		return pid < 0 ? -1 : 0;
 	}
-	return location(paths[index], 0, index == 0);
+	return go_to(go_from, paths[index], index == 0);
+}
+static const char *side_path(int cmd)
+{
+	if (cmd == F_EMPTY) return trash;
+	return cmd >= F_HD && cmd <= F_CLASSIC ? paths[cmd - F_HD] : NULL;
 }
 static void copy_path(View *v, const char *path)
 {
@@ -1506,10 +1988,14 @@ static void command_event(struct desk_event e)
 	draw_command(0);
 }
 
+static unsigned context_extra;	/* FC_MARQUEE for a press on empty space */
 #include "finder_network.h"
 #include "finder_sharing.h"
 static void pin_selection(View *v);
 
+static int sort_pick;	/* a column title was clicked: same column reverses */
+static void select_named(View *v, const char *name);
+static int modern_action(View *v, int cmd);
 static void action(View *v, int cmd)
 {
 	if (cmd == F_CONNECT || cmd == F_NETWORK) {
@@ -1525,10 +2011,13 @@ static void action(View *v, int cmd)
 	if (v->dialog)
 		return;
 	if (cmd >= F_HD && cmd <= F_CLASSIC) {
+		go_from = v;
 		if (go(cmd - F_HD, home))
 			failure(v);
+		go_from = NULL;
 		return;
 	}
+	if (modern_action(v, cmd)) return;
 	if (cmd == F_PATH || cmd == F_TERM) {
 		if (i && path_of(v, i, p)) {
 			failure(v);
@@ -1552,11 +2041,12 @@ static void action(View *v, int cmd)
 		return;
 	}
 	v->last = -1;
-	if (v->volume && (cmd == F_NEW || cmd == F_PASTE)) {
+	if (v->volume && (cmd == F_NEW || cmd == F_NEW_WITH || cmd == F_PASTE || cmd == F_MOVE_HERE)) {
 		message(v, "Choose a folder first.");
 		return;
 	}
-	if ((cmd == F_NEW || cmd == F_PASTE) && (is_bin(v->path) || below(v->path, trash))) {
+	if ((cmd == F_NEW || cmd == F_NEW_WITH || cmd == F_PASTE || cmd == F_MOVE_HERE) &&
+	    (is_bin(v->path) || below(v->path, trash))) {
 		message(v, "Use Move to Trash to discard an item.");
 		return;
 	}
@@ -1576,29 +2066,35 @@ static void action(View *v, int cmd)
 	}
 	if (cmd >= F_ICONS && cmd <= F_LABEL) {
 		if (v != views) {
+			/* Clicking the sorted column again reverses it. */
+			if (cmd == v->mode) v->reverse = sort_pick ? !v->reverse : v->reverse;
+			else v->reverse = 0;
 			v->mode = cmd;
 			v->scroll = 0;
 			scan(v);
+			view_save(v);
 		}
 		return;
 	}
 	switch (cmd) {
 	case F_NEW:
+	case F_NEW_WITH:
 	case F_RENAME:
 	case F_FIND:
 	case F_EMPTY:
-		if (cmd == F_RENAME && !i)
+		if ((cmd == F_RENAME || cmd == F_NEW_WITH) && !i)
 			return;
 		v->dialog = cmd;
 		strcpy(v->prompt,
-		       cmd == F_NEW	 ? "Name of new folder:"
+		       cmd == F_NEW || cmd == F_NEW_WITH ? "Name of new folder:"
 		       : cmd == F_RENAME ? "Rename to:"
 		       : cmd == F_FIND
-			   ? "Find a name in this folder:"
+			   ? "Find items named (this folder and below):"
 			   : is_bin(v->path) && strcmp(v->path, trash)
 			       ? "Empty Trash on this volume?\nYou cannot undo this action."
 			       : "Empty local Trash?\nYou cannot undo this action.");
-		strcpy(v->input, cmd == F_NEW ? "untitled folder" : cmd == F_RENAME ? i->name : "");
+		strcpy(v->input, cmd == F_NEW ? "untitled folder" : cmd == F_NEW_WITH ? "New Folder With Items"
+		                 : cmd == F_RENAME ? i->name : "");
 		v->replace = 1;
 		break;
 	case F_BOOT:
@@ -1618,15 +2114,27 @@ static void action(View *v, int cmd)
 			break;
 		if (!strcmp(v->path, APPS) || !strcmp(v->path, "/usr") || !strcmp(v->path, "/usr/share") ||
 		    !strcmp(v->path, "/home")) {
-			if (location("/", 0, 1))
+			if (go_to(v, "/", 1))
 				failure(v);
 			break;
 		}
 		strcpy(p, v->path);
 		*strrchr(p, '/') = 0;
 		if (!strcmp(p, NETWORK_DIR)) { network_show(F_NETWORK); break; }
-		if (open_folder(*p ? p : "/", 0))
-			failure(v);
+		{
+			/* Select the folder just left, as macOS does. */
+			char child[256];
+			snprintf(child, sizeof child, "%s", base(v->path));
+			View *to = NULL;
+			if (browsing(v)) {
+				if (navigate(v, *p ? p : "/", 0, 1)) { failure(v); break; }
+				to = v;
+			} else if (locate_view(*p ? p : "/", 0, 0, &to)) {
+				failure(v);
+				break;
+			}
+			select_named(to, child);
+		}
 		break;
 
 	case F_MEMORY:
@@ -1671,15 +2179,9 @@ static void action(View *v, int cmd)
 		break;
 	case F_PASTE_INTO:
 	case F_PASTE:
-		if (!file_clip.count) {
-			message(v, "Cut or copy a file or folder first.");
-			break;
-		}
+	case F_MOVE_HERE:
 		if (cmd == F_PASTE_INTO && (!i || !S_ISDIR(i->st.st_mode) || path_of(v, i, p))) break;
-		if (transfer_files(&file_clip, cmd == F_PASTE_INTO ? p : v->path)) {
-			if (errno == EXDEV) message(v, "Use Copy and Paste between different volumes.");
-			else failure(v);
-		}
+		paste_clip(v, cmd == F_PASTE_INTO ? p : v->path, cmd == F_MOVE_HERE);
 		break;
 	case F_ALL:
 		for (int n = 0; n < v->count; n++)
@@ -1696,8 +2198,10 @@ static void action(View *v, int cmd)
 		v->dialog = F_OPTIONS;
 		break;
 	case F_BAR:
-		if (v != views)
+		if (v != views) {
 			v->bar = !v->bar;
+			view_save(v);
+		}
 		break;
 	case F_UNIX:
 		v->hidden = !v->hidden;
@@ -1715,9 +2219,149 @@ static void action(View *v, int cmd)
 		break;
 	}
 }
+static void reveal(View *v, int n);
+static void choose(View *v, int n, Rect *dirty);
+#include "finder_modern.h"
+/* Scroll so row or cell n is visible. */
+static void reveal(View *v, int n)
+{
+	if (v == views || n < 0) return;
+	int c = columns(v);
+	if (v->mode == F_ICONS && v->items[n].placed == text_size) {
+		Rect r = cell(v, n);
+		int h = rowheight(v);
+		if (r.y0 < heading(v)) v->scroll += (r.y0 - heading(v) - h + 1) / h;
+		else if (r.y1 > bottom(v)) v->scroll += (r.y1 - bottom(v) + h - 1) / h;
+	} else if (n / c < v->scroll) v->scroll = n / c;
+	else if (n / c >= v->scroll + page(v)) v->scroll = n / c - page(v) + 1;
+	if (v->scroll > limit(v)) v->scroll = limit(v);
+	if (v->scroll < 0) v->scroll = 0;
+}
+static void choose(View *v, int n, Rect *dirty)
+{
+	if (n < 0 || n >= v->count) { *dirty = (Rect){0}; return; }
+	int old = v->scroll;
+	reveal(v, n);
+	*dirty = (Rect){0};
+	for (int j = 0; j < v->count; j++)
+		if (v->items[j].selected != (j == n)) {
+			v->items[j].selected = j == n;
+			*dirty = rect_union(*dirty, cell(v, j));
+		}
+	v->anchor = n;
+	if (old != v->scroll) *dirty = rect_make(0, 0, v->win->s.w, v->win->s.h);
+	look_follow(v);
+}
+static const char **item_names(View *v)
+{
+	const char **names = malloc((v->count + 1) * sizeof *names);
+	if (names)
+		for (int k = 0; k < v->count; k++) names[k] = v->items[k].name;
+	return names;
+}
+/* Typing selects the first name that starts with the typed letters.
+ * A pause of a second starts a new name, as in System 7 and macOS. */
+static void type_select(View *v, struct desk_event e, Rect *dirty)
+{
+	size_t n = strlen(v->typed);
+	if (e.time_ms - v->typed_ms > 1000) n = 0;
+	v->typed_ms = e.time_ms;
+	if (n + 1 >= sizeof v->typed) { *dirty = (Rect){0}; return; }
+	v->typed[n] = e.ch;
+	v->typed[n + 1] = 0;
+	const char **names = item_names(v);
+	if (!names) { *dirty = (Rect){0}; return; }
+	int pick = find_type_select(names, v->count, v->typed);
+	free(names);
+	choose(v, pick, dirty);
+}
+static void tab_select(View *v, int step, Rect *dirty)
+{
+	Item *i = selected(v);
+	const char **names = item_names(v);
+	if (!names) { *dirty = (Rect){0}; return; }
+	int pick = find_next_name(names, v->count, i ? (int)(i - v->items) : -1, step);
+	free(names);
+	choose(v, pick, dirty);
+}
+static void toggle_row(View *v, int n, int all);
+
+static int command_key(View *v, struct desk_event e)
+{
+	int shift = e.mods & DESK_MOD_SHIFT, alt = e.mods & DESK_MOD_ALT, c = e.code;
+	int bin = is_bin(v->path) || below(v->path, trash);
+	if (shift && alt && (c == KEY_BACKSPACE || c == KEY_DELETE)) return F_EMPTY_NOW;
+	if (shift) {
+		switch (c) {
+		case KEY_DOT: return F_UNIX;
+		case KEY_K: return F_NETWORK;
+		case KEY_G: return F_GO;
+		case KEY_H: return F_HOME;
+		case KEY_A: return F_APPS;
+		case KEY_D: return F_DESKTOP;
+		case KEY_O: return F_DOCS;
+		case KEY_T: return F_TERM;
+		case KEY_C: return F_HD;
+		case KEY_N: return F_NEW;
+		case KEY_F: return F_RECENTS;
+		case KEY_SLASH: return F_HELP;
+		case KEY_BACKSPACE:
+		case KEY_DELETE: return F_EMPTY;
+		}
+		return 0;
+	}
+	if (alt) {
+		switch (c) {
+		case KEY_P: return F_BAR;
+		case KEY_C: return F_PATH;
+		case KEY_L: return F_DOWNLOADS;
+		case KEY_N: return F_NEW_WITH;
+		case KEY_V: return F_MOVE_HERE;
+		case KEY_T: return F_TOOLBAR;
+		case KEY_S: return F_SIDEBAR;
+		case KEY_R: return F_REFRESH;
+		case KEY_Y: return F_LOOK;
+		}
+		return 0;
+	}
+	switch (c) {
+	case KEY_N: return F_NEW_WINDOW;
+	case KEY_O: case KEY_DOWN: return F_OPEN;
+	case KEY_UP: return F_PARENT;
+	case KEY_I: return F_INFO;
+	case KEY_D: return F_DUP;
+	case KEY_L: return F_ALIAS;
+	case KEY_R: return F_ORIGINAL;
+	case KEY_Y: return F_LOOK;
+	case KEY_F: return F_FIND;
+	case KEY_E: return F_EJECT;
+	case KEY_C: return F_COPY;
+	case KEY_X: return F_CUT;
+	case KEY_V: return F_PASTE;
+	case KEY_A: return F_ALL;
+	case KEY_Z: return F_UNDO;
+	case KEY_J: return F_OPTIONS;
+	case KEY_K: return F_CONNECT;
+	case KEY_1: return F_ICONS;
+	case KEY_2: return F_NAME;
+	case KEY_LEFTBRACE: return F_BACK;
+	case KEY_RIGHTBRACE: return F_FORWARD;
+	case KEY_SLASH: return F_STATUS;
+	case KEY_COMMA: return F_PREFS;
+	case KEY_BACKSPACE:
+	case KEY_DELETE: return bin ? F_PUTBACK : F_TRASH;
+	}
+	return 0;
+}
+
 static void key(View *v, struct desk_event e, Rect *dirty)
 {
 	if (v->dialog) {
+		if (v->dialog == D_CONFLICT) {
+			*dirty = (Rect){0};
+			conflict_key(v, e);
+			return;
+		}
 		if (e.code == KEY_ESC)
 			v->dialog = 0;
 		else if (e.code == KEY_ENTER)
@@ -1742,54 +2386,44 @@ static void key(View *v, struct desk_event e, Rect *dirty)
 		return;
 	}
 	if (size_key(e)) { *dirty = (Rect){0}; return; }
+	/* Any other key ends a typed name. */
+	if (!(e.ch > 32 && e.ch < 127) || (e.mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META))) v->typed[0] = 0;
 	if (e.mods & DESK_MOD_META) {
-		if (e.value == 1 && e.mods & DESK_MOD_SHIFT) {
-			int cmd = e.code == KEY_DOT ? F_UNIX
-				  : e.code == KEY_K ? F_NETWORK
-				  : e.code == KEY_G ? F_GO
-				  : e.code == KEY_H ? F_HOME
-				  : e.code == KEY_A ? F_APPS
-				  : e.code == KEY_D ? F_DESKTOP
-				  : e.code == KEY_O ? F_DOCS
-				  : e.code == KEY_T ? F_TERM
-				  : e.code == KEY_C ? F_HD
-						    : 0;
-			if (cmd) {
-				action(v, cmd);
-				return;
+		*dirty = (Rect){0};
+		if (e.value != 1) return;
+		if (e.code == KEY_W) {
+			if (e.mods & DESK_MOD_ALT) {
+				for (View *a = views + 1; a < views + WINDOWS; a++)
+					if (a->win) close_view(a);
+			} else close_view(v);
+			return;
+		}
+		/* Command-Right and Command-Left open and close list folders. */
+		if (listing(v) && (e.code == KEY_RIGHT || e.code == KEY_LEFT)) {
+			Item *i = selected(v);
+			if (i) {
+				int n = i - v->items, open = opened_index(v, row_rel(i)) >= 0;
+				if ((e.code == KEY_RIGHT) != open) toggle_row(v, n, e.mods & DESK_MOD_ALT);
 			}
-		}
-		if ((e.mods & DESK_MOD_ALT) && e.code == KEY_P) {
-			if (e.value == 1)
-				action(v, F_BAR);
 			return;
 		}
-		if (e.mods & DESK_MOD_ALT && e.code == KEY_C) {
-			if (e.value == 1)
-				action(v, F_PATH);
-			return;
+		int cmd = command_key(v, e);
+		if (cmd) {
+			if (cmd == F_OPEN && e.code == KEY_DOWN && (e.mods & DESK_MOD_ALT)) new_window = 1;
+			action(v, cmd);
+			new_window = 0;
+			*dirty = rect_make(0, 0, v->win ? v->win->s.w : 0, v->win ? v->win->s.h : 0);
 		}
-		if (e.mods & DESK_MOD_ALT && e.code == KEY_L) {
-			if (e.value == 1)
-				action(v, F_DOWNLOADS);
-			return;
-		}
-		static const int cmds[KEY_MAX + 1] = {
-		    [KEY_K] = F_CONNECT, [KEY_1] = F_ICONS,	 [KEY_2] = F_NAME, [KEY_J] = F_OPTIONS,	      [KEY_N] = F_NEW,
-		    [KEY_O] = F_OPEN,	 [KEY_I] = F_INFO, [KEY_D] = F_DUP,	      [KEY_L] = F_ALIAS, [KEY_DELETE] = F_TRASH,
-		    [KEY_Y] = F_PUTBACK, [KEY_F] = F_FIND, [KEY_BACKSPACE] = F_TRASH, [KEY_C] = F_COPY,
-		    [KEY_X] = F_CUT, [KEY_V] = F_PASTE,	 [KEY_A] = F_ALL,  [KEY_UP] = F_PARENT,	      [KEY_DOWN] = F_OPEN,
-		    [KEY_R] = F_REFRESH};
-		if (e.code == KEY_W)
-			close_view(v);
-		else if (e.code <= KEY_MAX && cmds[e.code] && e.value == 1)
-			action(v, cmds[e.code]);
-		else *dirty = (Rect){0};
 		return;
 	}
 	if (e.code == KEY_ENTER)
 		action(v, F_RENAME);
-	else if (e.code == KEY_PAGEUP || e.code == KEY_PAGEDOWN) {
+	else if (e.code == KEY_SPACE && !(e.mods & ~DESK_MOD_SHIFT)) {
+		*dirty = (Rect){0};
+		action(v, F_LOOK);
+	} else if (e.code == KEY_TAB) {
+		tab_select(v, e.mods & DESK_MOD_SHIFT ? -1 : 1, dirty);
+	} else if (e.code == KEY_PAGEUP || e.code == KEY_PAGEDOWN) {
 		if (v == views) { *dirty = (Rect){0}; return; }
 		int pos = v->scroll + (e.code == KEY_PAGEUP ? -page(v) : page(v));
 		if (pos < 0) pos = 0;
@@ -1803,6 +2437,20 @@ static void key(View *v, struct desk_event e, Rect *dirty)
 				*dirty = rect_union(*dirty, cell(v,n));
 				v->items[n].selected = 0;
 			}
+	} else if (listing(v) && (e.code == KEY_RIGHT || e.code == KEY_LEFT)) {
+		/* List view: Right opens a folder row, Left closes it or moves
+		 * to the enclosing row. Option applies to every level below. */
+		*dirty = (Rect){0};
+		Item *i = selected(v);
+		if (!i) return;
+		int n = i - v->items, open = opened_index(v, row_rel(i)) >= 0;
+		if (e.code == KEY_RIGHT && expandable(v, i) && !open) toggle_row(v, n, e.mods & DESK_MOD_ALT);
+		else if (e.code == KEY_LEFT && open) toggle_row(v, n, 0);
+		else if (e.code == KEY_LEFT && i->depth) {
+			int k = n;
+			while (k > 0 && v->items[k].depth >= i->depth) k--;
+			choose(v, k, dirty);
+		}
 	} else if (e.code == KEY_UP || e.code == KEY_DOWN || e.code == KEY_LEFT || e.code == KEY_RIGHT) {
 		Item *i = selected(v);
 		int c = v == views ? 1 : columns(v);
@@ -1813,18 +2461,9 @@ static void key(View *v, struct desk_event e, Rect *dirty)
 			  : 0;
 		*dirty = (Rect){0};
 		if (n < 0 || n >= v->count) return;
-		int old = v->scroll;
-		if (v != views) {
-			if (n / c < v->scroll) v->scroll = n / c;
-			else if (n / c >= v->scroll + page(v)) v->scroll = n / c - page(v) + 1;
-		}
-		for (int j = 0; j < v->count; j++) {
-			if (v->items[j].selected != (j == n)) {
-				v->items[j].selected = j == n;
-				*dirty = rect_union(*dirty, cell(v, j));
-			}
-		}
-		if (old != v->scroll) *dirty = (Rect){0, heading()-3, v->win->s.w, v->win->s.h};
+		choose(v, n, dirty);
+	} else if (e.ch > 32 && e.ch < 127 && !(e.mods & (DESK_MOD_CTRL | DESK_MOD_ALT))) {
+		type_select(v, e, dirty);
 	} else *dirty = (Rect){0};
 }
 #include "finder_dock.h"
@@ -1941,6 +2580,12 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 {
 	int x = e.x, y = e.y;
 	Surface *s = &v->win->s;
+	if (e.kind == DESK_EV_MOUSE_UP && v->marquee) {
+		*dirty = (Rect){0};
+		marquee_end(v);
+		v->last = v->drag = -1;
+		return;
+	}
 	if (e.kind == DESK_EV_MOUSE_UP) {
 		*dirty = (Rect){0};
 		v->thumb = 0;
@@ -1965,7 +2610,7 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		v->drag = -1;
 		if (!to || (to == v && abs(x - v->x) + abs(y - v->y) < 6))
 			return;
-		if (to->dialog || (!into_opened && to != views && (y < heading() || x >= to->win->s.w - 16)))
+		if (to->dialog || (!into_opened && to != views && (y < heading(v) || x >= to->win->s.w - 16)))
 			return;
 		*dirty = rect_make(0, 0, s->w, s->h);
 		v->last = -1;
@@ -1976,7 +2621,7 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 				if (!item->selected)
 					continue;
 				Rect r = rect_offset(cell(v, k), x - v->x, y - v->y);
-				if (r.x0 < 0 || r.y0 < (v == views ? 0 : heading()) ||
+				if (r.x0 < 0 || r.y0 < (v == views ? 0 : heading(v)) ||
 				    r.x0 + scaled(96) > s->w - (v == views ? 0 : 16) || r.y0 + 60 + extra() > bottom(v))
 					continue;
 				item->placed = text_size;
@@ -2012,6 +2657,11 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		Rect r = panel(s);
 		x -= r.x0;
 		y -= r.y0;
+		if (v->dialog == D_CONFLICT) {
+			*dirty = (Rect){0};
+			conflict_click(v, x, y);
+			return;
+		}
 		if (v->dialog == F_OPTIONS) {
 			if (y >= 30 && y < 52 && x >= 15 && x < 345)
 				v->new_mode = F_ICONS + (x - 15) / 110;
@@ -2033,7 +2683,8 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		}
 		return;
 	}
-	if (v->bar && y >= bottom(v) && x < s->w - 16) {
+	if (v != views && furniture_click(v, e, x, y, dirty)) return;
+	if (v->bar && y >= bottom(v) && y < s->h - status_h(v) && x < s->w - 16) {
 		if (x < scaled(23))
 			action(v, F_PARENT);
 		else
@@ -2041,21 +2692,21 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		return;
 	}
 	if (v != views && x >= s->w - 16) {
-		if (y < heading()+13)
+		if (y < heading(v)+13)
 			v->scroll--;
 		else if (y >= s->h - 16 - DESK_GROW_SIZE)
 			v->scroll++;
 		else {
-			int travel = s->h - heading()-45 - DESK_GROW_SIZE, max = limit(v);
+			int travel = s->h - heading(v)-45 - DESK_GROW_SIZE, max = limit(v);
 			if (travel > 0 && max) {
-				int thumb = heading()+13 + travel*v->scroll/max;
+				int thumb = heading(v)+13 + travel*v->scroll/max;
 				if (y >= thumb && y < thumb+16) v->thumb = y-thumb+1;
 				else v->scroll += y < thumb ? -page(v) : page(v);
 			}
 		}
 		return;
 	}
-	if (v != views && y < heading()) return;
+	if (v != views && y < heading(v)) return;
 	int n = hit(v, x, y);
 	int popup = e.code == 1 || (e.mods & DESK_MOD_CTRL);
 	/* A selection changes only the new and previously selected cells.
@@ -2065,23 +2716,62 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		for (int k = 0; k < v->count; k++)
 			if (v->items[k].selected) changed = rect_union(changed, cell(v, k));
 	if (n < 0) {
-		*dirty = changed;
-		select_one(v, -1);
+		/* Empty space starts a selection rectangle; Shift and Command
+		 * add to the selection. The server forwards plain moves. */
+		if (!popup) {
+			Rect cleared;
+			marquee_start(v, e, x, y, &cleared);
+			*dirty = rect_union(changed, cleared);
+			context_extra = FC_MARQUEE;
+		} else {
+			*dirty = changed;
+			select_one(v, -1);
+		}
 		v->last = -1;
 		drag_image(v, -1);
 		finder_context(v, e, n);
+		context_extra = 0;
 		return;
 	}
-	if (!popup && (e.mods & DESK_MOD_SHIFT))
-		v->items[n].selected ^= 1;
-	else if (!popup && v->last == n && e.time_ms - v->when < wm_click_ms(500)) {
+	/* The disclosure triangle opens a list folder; Option opens all levels. */
+	if (!popup && listing(v) && expandable(v, v->items + n)) {
+		int tx = x - cell(v, n).x0 - v->items[n].depth * 12;
+		if (tx >= 0 && tx < 13) {
+			*dirty = (Rect){0};
+			toggle_row(v, n, e.mods & DESK_MOD_ALT);
+			return;
+		}
+	}
+	if (!popup && v->last == n && e.time_ms - v->when < wm_click_ms(500)) {
 		v->last = -1;
 		int folder = S_ISDIR(v->items[n].st.st_mode);
+		/* Command-double-click opens a folder in a new window. */
+		if (e.mods & DESK_MOD_META) {
+			new_window = 1;
+			v->items[n].selected = 1;
+		}
 		open_item(v, v->items + n);
+		new_window = 0;
 		if (folder && !v->dialog) *dirty = (Rect){0};
 		return;
-	} else if (!v->items[n].selected)
+	} else if (!popup && (e.mods & DESK_MOD_META)) {
+		v->items[n].selected ^= 1;	/* Command-click toggles one item */
+		v->anchor = n;
+	} else if (!popup && (e.mods & DESK_MOD_SHIFT) && listing(v) && v->anchor >= 0 && v->anchor < v->count) {
+		/* Shift-click selects the rows from the last click. */
+		int a = v->anchor < n ? v->anchor : n, b = v->anchor < n ? n : v->anchor;
+		for (int k = a; k <= b; k++)
+			if (!v->items[k].selected) {
+				v->items[k].selected = 1;
+				changed = rect_union(changed, cell(v, k));
+			}
+	} else if (!popup && (e.mods & DESK_MOD_SHIFT))
+		v->items[n].selected ^= 1;
+	else if (!v->items[n].selected) {
 		select_one(v, n);
+		v->anchor = n;
+	} else v->anchor = n;
+	look_follow(v);
 	*dirty = rect_union(changed, cell(v, n));
 	if (v->items[n].selected) finder_context(v, e, n);
 	v->last = popup ? -1 : n;
@@ -2139,6 +2829,9 @@ int desk_finder_main(void)
 		colors[n] = palette_nearest(shades[n][0], shades[n][1], shades[n][2]);
 	if (desk_connect(&conn, "Finder"))
 		return 1;
+	prefs_load();
+	if (find_join(recents, home, ".recent") || find_join(searches, home, ".search"))
+		return 1;
 	patterns_init(&conn, home);
 	mac_system_icons(stock_ids, stock, STOCK_COUNT);
 	if (!stock[APPLICATION_ICON])
@@ -2158,8 +2851,15 @@ int desk_finder_main(void)
 	int idle_ms = 0;
 	for (;;) {
 		int timeout = catalog_delay ? catalog_delay : network.fd >= 0 ? 100 : 1500;
+		if ((job.fd >= 0 || search_fd >= 0) && timeout > 100) timeout = 100;
 		int rc = desk_next_event(&conn, &e, timeout);
 		if (network.fd >= 0) network_poll();
+		if (job.fd >= 0) {
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			job_poll(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+		}
+		search_poll();
 		if (rc < 0)
 			break;
 		if (!rc) {
@@ -2193,6 +2893,7 @@ int desk_finder_main(void)
 		/* Treat keypad Enter as Return throughout Finder, including its
 		 * dialogs and panels. MacBox gets the distinct physical key. */
 		if (e.kind == DESK_EV_KEY && e.code == KEY_KPENTER) e.code = KEY_ENTER;
+		if (job_event(e) || look_event(e) || prefs_event(e) || help_event(e)) continue;
 		if (sharing.view.win && e.h.win == sharing.view.win->id) {
 			sharing_event(e);
 			continue;
@@ -2240,18 +2941,19 @@ int desk_finder_main(void)
 		}
 		case DESK_EV_MOUSE_MOVE:
 			if (v->thumb) {
-				int travel = v->win->s.h - heading()-45 - DESK_GROW_SIZE;
-				int delta = e.y - heading()-13 - (v->thumb-1);
+				int travel = v->win->s.h - heading(v)-45 - DESK_GROW_SIZE;
+				int delta = e.y - heading(v)-13 - (v->thumb-1);
 				if (delta < 0) delta = 0;
 				if (delta > travel) delta = travel;
 				if (travel > 0) {
 					int next = (delta*limit(v) + travel/2)/travel;
 					if (v->scroll != next) {
 						v->scroll = next;
-						draw_region(v, (Rect){0, heading()-3, v->win->s.w, v->win->s.h});
+						draw_region(v, (Rect){0, heading(v)-3, v->win->s.w, v->win->s.h});
 					}
 				}
-			} else spring_move(v, e);
+			} else if (v->marquee) marquee_move(v, e);
+			else spring_move(v, e);
 			continue;
 		case DESK_EV_MOUSE_DOWN:
 		case DESK_EV_MOUSE_UP: {
