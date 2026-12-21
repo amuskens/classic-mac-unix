@@ -140,7 +140,7 @@ macbox_set_color:
 		movel	macbox_color+4,%sp@-	| SetDepth(MainDevice, depth, 1, 1)
 		movew	macbox_color+8,%sp@-
 		movew	#1,%sp@-		| whichFlags: gdDevType
-		movew	#1,%sp@-		| flags: color
+		movew	macbox_color+14,%sp@-	| flags: 1 color, 0 grays
 		movew	#0x0a13,%d0
 		.word	0xaaa2			| _PaletteDispatch
 		movew	%sp@+,macbox_color+10

@@ -1460,6 +1460,34 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	n = snprintf(buf, sizeof buf, "  elapsed ticks %s, extra ticks delivered %u\n",
 	             pending_ticks.elapsed ? "on" : "off", tick_catchup);
 	write(2, buf, n);
+	{
+		// The three host readings behind the Mac's clocks, for
+		// tools/appmacs/clock-probe.sh. Ticks follow the monotonic
+		// clock. Time Manager deadlines use the realtime clock, and
+		// the Microseconds trap counts from its first use.
+		struct timespec rt;
+		clock_gettime(CLOCK_REALTIME, &rt);
+		uint32 hi, lo;
+		Microseconds(hi, lo);
+		n = snprintf(buf, sizeof buf, "  host clocks: monotonic %llu ms realtime %llu ms microseconds %llu\n",
+		             (unsigned long long)(mono_ns() / 1000000),
+		             (unsigned long long)rt.tv_sec * 1000 + rt.tv_nsec / 1000000,
+		             (unsigned long long)hi << 32 | lo);
+		write(2, buf, n);
+		// The reading above is this handler's own call of the host
+		// function. What the guest gets depends on its trap table
+		// still holding MacBox's routine, so log the table entries
+		// of _Microseconds ($A093) and the Time Manager ($A058-5A),
+		// and how often the guest came through the EmulOp.
+		extern uint32 microseconds_calls, microseconds_last_hi, microseconds_last_lo;	// emul_op.cpp
+		n = snprintf(buf, sizeof buf, "  guest clock traps: microseconds %08x macbox %08x calls %u last %llu"
+		             " instime %08x rmvtime %08x primetime %08x rom %08x size %x\n",
+		             (unsigned)ReadMacInt32(0x400 + 4 * 0x93), (unsigned)MicrosecondsPatchAddr(), microseconds_calls,
+		             (unsigned long long)microseconds_last_hi << 32 | microseconds_last_lo,
+		             (unsigned)ReadMacInt32(0x400 + 4 * 0x58), (unsigned)ReadMacInt32(0x400 + 4 * 0x59),
+		             (unsigned)ReadMacInt32(0x400 + 4 * 0x5a), (unsigned)ROMBaseMac, (unsigned)ROMSize);
+		write(2, buf, n);
+	}
 	if (input_wait_enabled) {
 		n = snprintf(buf, sizeof buf, "  idle batches %u, periods %u, quiet waits %u\n",
 		             idle_batches, idle_periods, quiet_waits);

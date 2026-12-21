@@ -65,7 +65,10 @@ int palette_nearest(int r, int g, int b);
 /* Named colours, filled in by palette_init(). */
 extern uint8_t C_WHITE, C_BLACK, C_GRAY1, C_GRAY2, C_GRAY3, C_GRAY4, C_GRAY5,
 	C_DESK_BG, C_DESK_FG, C_TITLE_BG, C_TITLE_LINE, C_HILITE, C_BLUE, C_RED,
-	C_FACE1, C_FACE2, C_FACE3, C_BAR;
+	C_FACE1, C_FACE2, C_FACE3, C_BAR,
+	C_SELECT; /* Appearance highlight colour: selected text and list rows */
+/* Text on a C_SELECT background. */
+static inline uint8_t gfx_select_ink(void) { return C_SELECT == C_BLACK ? C_WHITE : C_BLACK; }
 
 void surface_init(Surface *s, uint8_t *pix, int w, int h, int stride);
 void gfx_set_clip(Surface *s, Rect r);	/* clipped to the surface bounds */

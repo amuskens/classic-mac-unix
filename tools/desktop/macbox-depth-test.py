@@ -64,11 +64,7 @@ def launch(d, depth, ram):
 def display_settings(d):
     # Apple > Control Panels > Displays on the 640x480 desktop.
     d.ptr_home()
-    d.ptr_to(15, 10)
-    d.press()
-    d.ptr_to(90, 60)
-    d.ptr_to(200, 60)
-    d.ptr_to(235, 76)
+    d.point_to_panel("Displays")
     d.release()
     d.click(200, 107)
     check(d, "Displays selects indexed color", d.sh("cat /run/desk/depth").strip() == "8")

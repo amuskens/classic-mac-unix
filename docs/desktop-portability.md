@@ -54,6 +54,8 @@ make -C desktop test-sync-cross OBJ=/tmp/desk-tests
 
 This runs the standalone row test under user-mode QEMU for m68k assembly,
 m68k forced C and PPC C. It exercises neither a PPC kernel nor G4 hardware.
+It also runs MacBox's shadow screen test (`test_shadow_expand.c`, the
+[lower screen depths](desktop.md#lower-screen-depths)) for m68k both ways.
 
 ## Compare two Quadra builds
 

@@ -37,6 +37,8 @@ void mac_index_scsi(const char *path, dev_t mounted);
 int mac_index(const char *dev, dev_t mounted);
 int mac_volume(dev_t dev);
 const MacFork *mac_fork(ino_t ino);
+/* The icon position the Mac Finder stored, in window coordinates. */
+int mac_location(ino_t ino, int *h, int *v);
 const MacFork *mac_application(const char *creator);
 int mac_read(const MacFork *fork, uint32_t offset, void *data, size_t len);
 int mac_export(const struct stat *st, int dir, const char *name);

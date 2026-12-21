@@ -13,6 +13,7 @@
 #include <sys/un.h>
 #include "deskc.h"
 #include "clip.h"
+#include "prefs.h"
 #include "../../tools/terminal/vt.h"
 
 /* events that arrive while waiting for a reply */
@@ -39,6 +40,25 @@ static int recv_msg(int fd, void *buf, int len, int *passed_fd)
 	return (int)n;
 }
 
+int desk_appearance_events;
+
+/* DESK_PREFS: keep the session copy, recolour, and tell an opted-in client. */
+static int take_prefs(const void *m, int n, struct desk_event *ev)
+{
+	if (n < (int)sizeof(struct desk_prefs)) return 0;
+	unsigned changed = ((const struct desk_prefs *)m)->changed;
+	memcpy(&desk_prefs, m, sizeof desk_prefs);
+	desk_prefs.h.type = DESK_PREFS;
+	prefs_apply_gfx();
+	if (!desk_appearance_events) return 0;
+	memset(ev, 0, sizeof *ev);
+	ev->h.type = DESK_EVENT;
+	ev->h.len = sizeof *ev;
+	ev->kind = DESK_EV_APPEARANCE;
+	ev->code = changed;
+	return 1;
+}
+
 /* Read messages until one of type want arrives; queue events meanwhile. */
 static int wait_reply(DeskConn *c, int want, void *buf, int len, int *passed_fd)
 {
@@ -52,6 +72,12 @@ static int wait_reply(DeskConn *c, int want, void *buf, int len, int *passed_fd)
 		if (h->type == DESK_EVENT && n >= (int)sizeof(struct desk_event)) {
 			if (qlen < QMAX)
 				memcpy(&queue[(qhead + qlen++) % QMAX], m, sizeof(struct desk_event));
+			continue;
+		}
+		if (h->type == DESK_PREFS) {
+			struct desk_event ev;
+			if (take_prefs(m, n, &ev) && qlen < QMAX) queue[(qhead + qlen++) % QMAX] = ev;
+			if (fd >= 0) close(fd);
 			continue;
 		}
 		if (h->type == want || h->type == DESK_ERROR) {
@@ -234,5 +260,7 @@ int desk_next_event(DeskConn *c, struct desk_event *ev, int timeout_ms)
 			memcpy(ev, m, sizeof *ev);
 			return 1;
 		}
+		if (((struct desk_hdr *)m)->type == DESK_PREFS && take_prefs(m, n, ev))
+			return 1;
 	}
 }

@@ -24,7 +24,7 @@ int gfx_platinum;
 uint8_t desk_palette[256][3];
 uint8_t C_WHITE, C_BLACK, C_GRAY1, C_GRAY2, C_GRAY3, C_GRAY4, C_GRAY5,
 	C_DESK_BG, C_DESK_FG, C_TITLE_BG, C_TITLE_LINE, C_HILITE, C_BLUE, C_RED,
-	C_FACE1, C_FACE2, C_FACE3, C_BAR;
+	C_FACE1, C_FACE2, C_FACE3, C_BAR, C_SELECT;
 
 /* The F1ACAD13 ROM contains packed Macintosh FONT strikes. Read a few
  * kilobytes once per native client. Never import font data into the build. */
@@ -128,6 +128,7 @@ void palette_init(void)
 	C_FACE2 = palette_nearest(0x66, 0x99, 0xcc);
 	C_FACE3 = palette_nearest(0x33, 0x66, 0x99);
 	C_BAR = palette_nearest(0x66, 0x66, 0xcc);
+	C_SELECT = C_BLACK;
 }
 
 static int color_distance(int i, int r, int g, int b)

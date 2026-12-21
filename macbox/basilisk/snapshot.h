@@ -21,11 +21,14 @@ struct M68kRegisters;
 
 // Why a save function refused (shown in the log; NULL = ok)
 extern const char *snapshot_refusal;
+// Set with snapshot_refusal: waiting will not help, give this snapshot up
+extern bool snapshot_refusal_final;
 bool snapshot_preparing_app(void);
 
 // Per-device save/restore (implemented next to each device's state).
 // Save returns false (and sets snapshot_refusal) if the device is not at a
-// state that can be saved; the snapshot is then retried at a later safe point.
+// state that can be saved; the snapshot is then retried at a later safe point
+// (unless snapshot_refusal_final is set as well).
 bool DiskSnapshotSave(SnapBuf &b);		bool DiskSnapshotRestore(SnapReader &r);
 bool SonySnapshotSave(SnapBuf &b);		bool SonySnapshotRestore(SnapReader &r);
 bool CDROMSnapshotSave(SnapBuf &b);		bool CDROMSnapshotRestore(SnapReader &r);

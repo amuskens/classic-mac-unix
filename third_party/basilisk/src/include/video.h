@@ -203,6 +203,9 @@ private:
 	// Find maximum supported depth for given resolution ID
 	video_depth max_depth_of_resolution(uint32 id) const;
 
+	// macbox: the highest Apple mode number in use
+	uint16 max_apple_mode(void) const;
+
 	// Get X/Y size of specified resolution
 	void get_size_of_resolution(uint32 id, uint32 &x, uint32 &y) const;
 
@@ -243,7 +246,7 @@ private:
 	// For compatibility reasons with older (pre-Display Manager) versions of
 	// MacOS, the Apple modes must start at 0x80 and be contiguous. Therefore
 	// we maintain an array to map the depth codes to the corresponding Apple
-	// mode.
+	// mode. (macbox: 0x80 is the default depth, see the constructor.)
 	uint16 apple_mode_for_depth[6];
 
 // The following functions are implemented by platform-specific code

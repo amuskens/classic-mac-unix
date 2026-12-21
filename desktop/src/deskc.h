@@ -21,6 +21,9 @@ typedef struct {
 	unsigned edit_mask;
 } DeskWin;
 
+/* deskc.c keeps desk_prefs (prefs.h) current and recolours gfx. Set this
+ * to also receive DESK_EV_APPEARANCE (h.win 0, code = changed groups). */
+extern int desk_appearance_events;
 int desk_get_clip(DeskConn *c, void *buf, int size);
 void desk_edit(DeskWin *w, unsigned mask);
 int desk_copy_mac(DeskWin *w, const char *text, size_t n);

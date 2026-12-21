@@ -62,6 +62,9 @@ int macbox_mac_resets;
  *  Execute EMUL_OP opcode (called by 68k emulator or Illegal Instruction trap handler)
  */
 
+// Guest calls of the Microseconds() replacement and the last value returned
+uint32 microseconds_calls, microseconds_last_hi, microseconds_last_lo;
+
 void EmulOp(uint16 opcode, M68kRegisters *r)
 {
 	D(bug("EmulOp %04x\n", opcode));
@@ -255,6 +258,10 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 
 		case M68K_EMUL_OP_MICROSECONDS: 	// Microseconds() replacement
 			Microseconds(r->a[0], r->d[0]);
+			// What the guest got, for the SIGUSR2 sample (docs/quadra-speed.md)
+			microseconds_calls++;
+			microseconds_last_hi = r->a[0];
+			microseconds_last_lo = r->d[0];
 			break;
 
 		case M68K_EMUL_OP_INSTALL_DRIVERS: {// Patch to install our own drivers during startup

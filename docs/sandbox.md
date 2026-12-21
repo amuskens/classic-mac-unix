@@ -475,7 +475,9 @@ program as the user. In a sandboxed Mac:
   asks before the first shell of each session. While still root it opened
   the frame buffer and the keyboards (close-on-exec, never passed to a
   shell). For the question macbox lets go of its exclusive hold on the
-  input devices (`EVIOCGRAB` off; the Mac waits meanwhile), the helper
+  input devices (`EVIOCGRAB` off; the Mac waits meanwhile) and, at a
+  lower screen depth, stops its own copying to the frame buffer
+  (docs/desktop.md "Lower screen depths"). The helper
   takes the hold, draws a box in the middle of the screen (the native
   desktop's bitmap font; redrawn every second in case Mac code draws over
   it) and waits for Return (allow: no more questions until the Mac quits)

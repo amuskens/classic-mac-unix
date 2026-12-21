@@ -50,6 +50,7 @@ extern bool PrintROMInfo;
 extern bool CheckROM(void);
 extern bool PatchROM(void);
 extern void InstallDrivers(uint32 pb);
+extern uint32 MicrosecondsPatchAddr(void);
 extern void InstallSERD(void);
 extern void PatchAfterStartup(void);
 

@@ -83,6 +83,7 @@ bool RtbSnapshotRestore(SnapReader &r);
 void PvsrSnapshotIdent(uint32 &active, uint32 &base, uint32 &used, uint32 &crc);
 
 const char *snapshot_refusal;
+bool snapshot_refusal_final;
 volatile int snapshot_emulop_depth;		// EMUL_OPs active (main_macbox.cpp)
 
 static const uint32 SCRATCH_SIZE = SNAP_SCRATCH_SIZE;
@@ -1297,6 +1298,7 @@ static uint64 new_snap_id(void)
 static bool take_snapshot(M68kRegisters *r, const std::string &name, bool exit_after)
 {
 	snapshot_refusal = NULL;
+	snapshot_refusal_final = false;
 	uint16 saved_sr = ReadMacInt16((uint32)r - 2);	// EmulOpTrampoline's saved virtual SR
 	if (saved_sr & 0x0700) { snapshot_refusal = "interrupts masked at the idle point"; return false; }
 	if (!HasMacStarted()) { snapshot_refusal = "Mac OS has not started"; return false; }
@@ -1502,6 +1504,12 @@ void snapshot_emulop_done(uint16 opcode, M68kRegisters *r)
 		} else if (snapshot_refusal && !strcmp(snapshot_refusal, "write failed")) {
 			// An I/O error does not go away by waiting: give up on this request
 			printf("macbox: snapshot to %s FAILED (see above); continuing without it\n", path.c_str());
+			pending_path.clear();
+			last_refusal = NULL;
+		} else if (snapshot_refusal_final) {
+			// (a lower screen depth that nobody will set back, video_fbdev.cpp)
+			printf("macbox: no snapshot to %s: %s; continuing without it\n", path.c_str(),
+			       snapshot_refusal ? snapshot_refusal : "?");
 			pending_path.clear();
 			last_refusal = NULL;
 		} else if (snapshot_refusal != last_refusal) {

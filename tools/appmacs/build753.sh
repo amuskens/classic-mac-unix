@@ -5,6 +5,10 @@ cd "$(dirname "$0")/../.."
 src=${1:?Usage: tools/appmacs/build753.sh MINIMAL.dsk EXTRAS.dsk [OUTPUT_DIRECTORY]}
 extras=${2:?Supply the Apple Easy Install disk with ImageWriter}
 dest=${3:-out/system753}
+# Apple components for the MacBox guests (docs/system753.md, "Component
+# sets"). COMPONENTS=minimal builds the bare roles of earlier releases.
+components=${COMPONENTS:-baseline}
+case "$components" in minimal|baseline|standard) ;; *) echo "COMPONENTS must be minimal, baseline or standard" >&2; exit 1;; esac
 [ ! -e "$dest" ] || { echo "Choose a fresh output directory to preserve $dest" >&2; exit 1; }
 mkdir -p "$(dirname "$dest")"
 tmp=$(mktemp -d "$dest.tmp.XXXXXX")
@@ -25,6 +29,8 @@ tools/appmacs/mkappdisk.sh --set minimal "$src" "$tmp/system.dsk"
 # Easy Install suitcases before any MacBox boots or saves a snapshot.
 cp "$tmp/system.dsk" "$tmp/minimal.dsk"
 python3 tools/appmacs/standard_fonts.py --install-from "$extras" "$tmp/minimal.dsk"
+# Every guest role inherits the application set. Finder roles add theirs below.
+tools/appmacs/components753.sh "$components" app "$extras" "$tmp/minimal.dsk"
 cp "$tmp/minimal.dsk" "$tmp/console.dsk"
 # SimpleText is also the default app snapshot test, launched by startupapp.
 H hmount "$tmp/minimal.dsk"
@@ -55,6 +61,7 @@ for role in console finder; do
     H hrename ':System Folder:Extensions (Disabled):ObjectSupportLib' ':System Folder:Extensions:ObjectSupportLib'
     H hcopy -m "$tmp/hfs/finder.bin" ':System Folder:Extensions:'
     H humount
+    tools/appmacs/components753.sh "$components" finder "$extras" "$tmp/$role.dsk"
     HFS_HOME="$tmp/hfs" scripts/install-mac-apps.sh "$tmp/$role.dsk"
     size=512x384
     if [ "$role" = finder ]; then size=800x600; fi
@@ -62,6 +69,7 @@ for role in console finder; do
 done
 rm -rf "$tmp/hfs"
 shasum -a 256 "$src" "$extras" >"$tmp/source.sha256"
+echo "$components" >"$tmp/components"
 chmod 0444 "$tmp"/*.dsk
 mv "$tmp" "$dest"
-echo "Prepared System 7.5.3 disks in $dest"
+echo "Prepared System 7.5.3 disks in $dest ($components components)"

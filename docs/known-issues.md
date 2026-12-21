@@ -231,6 +231,84 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
   docs/macbox-robustness.md used ad-hoc scripts that are not committed
   (the colour counter is: `scripts/count-colours.py`).
 
+## Lower screen depths (docs/desktop.md)
+
+Black & White, 4 and 16 colours (and 256 on a Thousands or Millions screen)
+go through a shadow screen that a thread copies to the real one.
+
+- Not measured on a Quadra. The thread limits itself to a tenth of the
+  processor, so a full-screen change at a lower depth can take several
+  passes to show. MacBox logs the cost when the Mac leaves the depth.
+  Speedometer's low-depth tests were not run; Monitors was.
+- The pointer moves at the thread's rate (at most 30 times a second), not
+  the screen's.
+- 256 colours on a Millions screen converts every pixel through the colour
+  table. Use a 256-colour desktop for programs that want 256 colours.
+- No snapshot is taken at a lower depth. An app Mac in a desktop window
+  is set back to its window's depth when it starts and again when its
+  snapshot is due, so its snapshot is not held up. This also undoes a
+  depth the application set itself before the snapshot (a game that asks
+  for 256 colours on a Thousands desktop); its clones start at the
+  window's depth.
+- An app Mac on the full screen (`--screen`) or without a screen
+  (`--headless`) is not set back. At a lower depth, saved in its System
+  Folder or set by the application, it gives the snapshot up and every
+  launch boots from cold.
+- Not offered: Thousands on a 256-colour screen, and any lower depth on a
+  frame buffer below 8 bits or on an 8-bit one without a palette driver
+  (known, or probable: "Generic NuBus" on a kernel without patch 0040).
+  A driver that reports a palette and refuses it only when it is loaded
+  still gets the lower depths, with the card's own colours.
+- Mode numbers are not in order of depth (the screen's own depth is 0x80).
+  Monitors and the Display Manager find depths by their size. A program
+  that sets mode 0x80 through the driver and expects black and white gets
+  the screen's own depth.
+- Tested under QEMU only. With Monitors in framed 256-colour and Millions
+  windows: each depth and back, a Restart with 16 colours saved, a
+  snapshot after returning to 256 colours and its clone. With a test
+  application that calls SetDepth (the app disks have no Monitors): an app
+  Mac's integrated window at 256 colours and Millions, and `--headless`.
+  On the full screen: Monitors, a start at 16 colours saved, and Linux's
+  question before a shell at that depth. Not exercised: a Thousands
+  window, a real frame buffer, an 8-bit frame buffer without a palette
+  driver, and the three corrections an application undoes.
+- While an app Mac changes depth, its window's area shows the Mac's
+  desktop pattern for a moment.
+
+## System components in the clean 7.5.3 disks (docs/system753.md)
+
+Open. Found by reading the built disks, not yet tried on a Mac.
+
+- **No printer is chosen.** Neither Apple System file has the `STR `
+  resource -8192 that names the current printer driver. Until someone
+  picks a printer in the Chooser, an application that opens the Printing
+  Manager gets an error. Survey application 084 (YOOZ) asked for exactly
+  this. Every guest disk now has the Chooser, but only `printing.dsk`
+  holds a driver (ImageWriter) for it to list. On the other disks the
+  Chooser shows nothing to choose, and an app Mac's clone discards a
+  choice made on `printing.dsk` on exit.
+  A preset would have to be written into the base disk's System file
+  before the first snapshot.
+- **MacTCP has factory settings.** `build753.sh` copies the control panel
+  from the Easy Install disk as Apple shipped it: no name server, and no
+  MacTCP DNR file. Survey applications 075 (NCSA Telnet, resolver
+  unavailable), 047 (MacCVSClient) and probably 091 (Fetch, error -98)
+  met this. MacTCP keeps its settings in the control panel file, so
+  choosing Ethernet and Server in MacTCP on the Easy Install disk before
+  running the builder should carry over. `compat753.sh` in `classic`
+  mode copies a configured MacTCP and MacTCP DNR from another donor.
+- **The Mac's location is not set.** Survey applications 024 (Eudora
+  Light) and 080 (Vremya) warned that Map has no location. The Map
+  control panel is now on the Finder disks, but the setting lives in
+  parameter RAM, which a private Mac does not keep between launches.
+- **Minimal System file.** Compared with Easy Install, the Minimal System
+  file lacks the colour versions of the standard icons (`cicn`, `icl4`,
+  `icl8`, `ics4`, `ics8`), six alert sounds and the Ethernet card
+  resources (`enet`, `ecfg`, `ecf2`). It also lacks a few resources in
+  types both files have: `ADBS` 7 and 1794, `KCAP` 14, 16 and 17, `card`
+  -4077, `vm  ` 42 and `STR#` -16512. No other resource is missing. No
+  application failure has been traced to this.
+
 ## Accounts (docs/accounts.md)
 
 - **Fixed in round 3: the Mac could change the kernel command line (hda

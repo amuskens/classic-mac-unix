@@ -107,13 +107,23 @@ monitor_desc::monitor_desc(const vector<video_mode> &available_modes, video_dept
 	// Assign the next slot ID on construction
 	slot_id = next_slot_id++;
 
-	// Initialize Apple mode list
+	// Initialize Apple mode list.
+	// macbox: the default depth (the screen's own) is always mode 0x80 and the
+	// other depths follow in order of depth. macbox used to offer only the
+	// screen's depth, so the Display Preferences on every existing disk (and
+	// the ones scripts/mac-display-colors.py writes) say "mode 0x80" for it;
+	// with the usual numbering by depth alone they would now select black and
+	// white. It also makes a saved mode mean the same depth whatever the
+	// screen's own depth is. Mac OS finds a depth by reading each mode's
+	// parameters and does not need the modes in order of depth.
 	uint16 mode = 0x80;
+	for (int depth = VDEPTH_1BIT; depth <= VDEPTH_32BIT; depth++)
+		apple_mode_for_depth[depth] = 0;
+	if (has_depth(default_depth))
+		apple_mode_for_depth[default_depth] = mode++;
 	for (int depth = VDEPTH_1BIT; depth <= VDEPTH_32BIT; depth++) {
-		if (has_depth(video_depth(depth)))
+		if (depth != default_depth && has_depth(video_depth(depth)))
 			apple_mode_for_depth[depth] = mode++;
-		else
-			apple_mode_for_depth[depth] = 0;
 	}
 
 	// Set default mode
@@ -197,6 +207,20 @@ video_depth monitor_desc::max_depth_of_resolution(uint32 id) const
 		if (i->depth > m)
 			m = i->depth;
 	}
+	return m;
+}
+
+
+/*
+ *  macbox: the highest Apple mode number in use (every resolution has all depths)
+ */
+
+uint16 monitor_desc::max_apple_mode(void) const
+{
+	uint16 m = 0x80;
+	for (int depth = VDEPTH_1BIT; depth <= VDEPTH_32BIT; depth++)
+		if (apple_mode_for_depth[depth] > m)
+			m = apple_mode_for_depth[depth];
 	return m;
 }
 
@@ -874,7 +898,10 @@ int16 monitor_desc::driver_status(uint16 code, uint32 param)
 			WriteMacInt32(param + csHorizontalPixels, x);
 			WriteMacInt32(param + csVerticalLines, y);
 			WriteMacInt32(param + csRefreshRate, 75 << 16);
-			WriteMacInt16(param + csMaxDepthMode, depth_to_apple_mode(max_depth_of_resolution(id)));
+			// macbox: the last mode number, which need not be the deepest
+			// mode's (see the constructor). The Display Manager asks for
+			// the parameters of each mode from 0x80 up to this one.
+			WriteMacInt16(param + csMaxDepthMode, max_apple_mode());
 			WriteMacInt32(param + csResolutionFlags, 0);
 			return noErr;
 		}

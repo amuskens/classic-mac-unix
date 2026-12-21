@@ -15,8 +15,10 @@ the Monitors control panel does not survive.
 
 This script reuses the disk's existing Basilisk 'scrn' entry (no allocation
 or catalog changes, the fork keeps its size): it sets the rectangle to the
-screen size, depth mode 0x80 (the only mode macbox's driver offers; the
-disk's own entry has 0x83, so it never matched), the colour flag and the
+screen size, depth mode 0x80 (the screen's own depth in macbox's driver,
+whatever that depth is; the lower depths it also offers are 0x81 and up,
+docs/desktop.md "Lower screen depths"; the disk's own entry has 0x83, so
+it never matched), the colour flag and the
 base address, and points 'dmpg' at it. The values are those Mac OS 7.5.3
 wrote after Monitors -> Colors at 800x600x8 under macbox. The entry keeps
 its resource ID: Mac OS used 11477 for 800x600, but the ID turned out not
@@ -43,7 +45,7 @@ ap.add_argument("--size", default="800x600", help="screen size WxH macbox will h
 ap.add_argument("--partition", type=int, help="partition map entry number (1-based) of the HFS volume")
 a = ap.parse_args()
 
-MODE_8BIT = 0x80            # Basilisk's driver: first (only) depth mode
+MODE_8BIT = 0x80            # macbox's driver: the screen's own depth
 FLAG_COLOR = 0x0001         # gdDevType
 
 write = a.colors or a.grays

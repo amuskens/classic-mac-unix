@@ -52,12 +52,14 @@ enum {
 	DESK_DOCK_PIN, /* user-added launcher, same payload as DESK_DOCK_ITEM */
 	DESK_CONTEXT, /* Finder selection for the current press */
 	DESK_EDIT, /* desk_edit_state: available actions for one native window */
+	DESK_DRAG_IMAGE, /* desk_drag_image: Finder outlines for the current press */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
 	DESK_ERROR,		/* desk_error */
 	DESK_EVENT,		/* desk_event */
 	DESK_CLIP,		/* desk_clip: the session clipboard */
+	DESK_PREFS,		/* desk_prefs: session preferences, after WELCOME and on every change */
 };
 
 /* window flags */
@@ -65,7 +67,8 @@ enum {
 #define DESK_GROW_SIZE 15
 /* Mouse move codes during a Finder drag, addressed to the captured source.
  * value is the same-connection destination id, x/y are relative to it. */
-enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_DRAG_OPEN };
+enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_DRAG_OPEN,
+       DESK_DRAG_SCROLL /* every 100 ms over a folder window: scroll if at an edge */ };
 #define DESK_WF_TERMINAL 0x1000 /* supports text clipboard menu commands */
 #define DESK_WF_ZOOM 0x800 /* indexed client accepts DESK_EV_RESIZE */
 #define DESK_WF_POLL	0x01	/* server polls the buffer for changes (no damage messages) */
@@ -86,7 +89,7 @@ enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_D
 #define DESK_DOCK_CONTEXT 1 /* value: reveal a pin or confirm emptying Trash */
 #define DESK_DOCK_UNPIN 2
 #define DESK_DROP_TRASH (-1)
-#define DESK_DROP_DOCK (-2)
+#define DESK_DROP_DOCK (-2) /* ch: 1 + the Finder pin under the pointer, or 0 */
 #define DESK_DROP_CONTEXT (-3)
 #define DESK_CANCEL (-4) /* synthetic mouse-up on focus loss */
 
@@ -104,6 +107,7 @@ enum {
 	DESK_EV_RESIZE, /* new content width and height in x and y */
 	DESK_EV_END_SESSION, /* ask the hidden console to perform a normal Mac shutdown */
 	DESK_EV_SCROLL, /* x/y in content coordinates, value = rows down */
+	DESK_EV_APPEARANCE, /* deskc.c received DESK_PREFS: repaint. code = DESK_PREFS_* changed groups */
 };
 
 /* modifier bits in desk_event.mods */
@@ -129,6 +133,18 @@ enum {
 	DESK_EDIT_UNDO = 1, DESK_EDIT_CUT = 2, DESK_EDIT_COPY = 4,
 	DESK_EDIT_PASTE = 8, DESK_EDIT_CLEAR = 16, DESK_EDIT_ALL = 32
 };
+/* The Finder describes what a drag from the current press would carry:
+ * icon and name rectangles in content coordinates, at most
+ * DESK_DRAG_RECTS. The server draws them as dotted outlines that follow
+ * the pointer (System 7). flags: DESK_DRAGF_* */
+#define DESK_DRAG_RECTS 12
+#define DESK_DRAGF_MORE 1 /* the selection had more items than rectangles */
+struct desk_drag_image {
+	struct desk_hdr h;
+	int16_t count, flags;
+	int16_t r[DESK_DRAG_RECTS][4]; /* x0, y0, x1, y1 */
+};
+
 struct desk_edit_state {
 	struct desk_hdr h;
 	uint32_t mask;
@@ -235,6 +251,27 @@ struct desk_event {
 	uint16_t ch;
 	uint16_t mods;
 	uint32_t time_ms;
+};
+
+/*
+ * Session preferences from the native Control Panels (prefs.h names the
+ * slots of v[]). Unknown trailing slots are zero; slots are never reused.
+ * label[] holds the seven Finder label names, NUL-terminated MacRoman.
+ */
+#define DESK_PREF_SLOTS 64
+#define DESK_LABELS 7
+#define DESK_LABEL_LEN 16
+enum {
+	DESK_PREFS_APPEARANCE = 1, DESK_PREFS_GENERAL = 2, DESK_PREFS_CLOCK = 4,
+	DESK_PREFS_KEYBOARD = 8, DESK_PREFS_MOUSE = 16, DESK_PREFS_LABELS = 32,
+	DESK_PREFS_VIEWS = 64, DESK_PREFS_ENERGY = 128
+};
+struct desk_prefs {
+	struct desk_hdr h;
+	uint16_t changed;	/* DESK_PREFS_* bits, all bits in the first message */
+	uint16_t reserved;
+	uint8_t v[DESK_PREF_SLOTS];
+	char label[DESK_LABELS][DESK_LABEL_LEN];
 };
 
 /*
