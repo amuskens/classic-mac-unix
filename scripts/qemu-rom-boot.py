@@ -8,6 +8,8 @@ the ROM boots Mac OS from the SCSI disk, as on a real Quadra 610/650/800.
 --scsi-id selects the boot target. Repeat --blank-id ID[:MB] for disposable
 blank extra hard disks (24 MB unless MB is given; sparse). Repeat
 --disk ID:IMAGE for extra hard disks with prepared contents (raw images).
+Relative paths (--hda, --disk, --rom, --out, --pram) are taken from the
+repository root, whatever directory the script is started in.
 The boot disk and every --disk image are attached through qcow2 overlays in
 --out (the images are never modified; with --keep-overlay the overlays
 stay as OUT/disk-overlay.qcow2 and OUT/diskID-overlay.qcow2).
@@ -52,15 +54,16 @@ try:
         blanks.append((int(i), int(mb) if mb else 24))
     for d in a.disk:
         i, _, image = d.partition(":")
-        extra.append((int(i), os.path.abspath(image)))
+        extra.append((int(i), image))
 except ValueError:
     ap.error("--blank-id takes ID[:MB], --disk takes ID:IMAGE")
 ids = [a.scsi_id] + [i for i, _ in blanks] + [i for i, _ in extra]
 if len(set(ids)) != len(ids) or not all(0 <= i <= 6 for i in ids):
     ap.error("SCSI IDs must be distinct and 0 to 6")
+os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+extra = [(i, os.path.abspath(p)) for i, p in extra]     # like --hda: from the repository root
 if not all(mb > 0 for _, mb in blanks) or not all(os.path.isfile(p) for _, p in extra):
     ap.error("--blank-id needs a size above 0, --disk an existing image")
-os.chdir(os.path.join(os.path.dirname(__file__), ".."))
 os.makedirs(a.out, exist_ok=True)
 mon = os.path.abspath(f"{a.out}/monitor.sock")
 if os.path.exists(mon): os.unlink(mon)

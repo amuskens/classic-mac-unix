@@ -284,6 +284,11 @@ int ci_preflight(const ci_facts *f, ci_check *out)
     return n;
 }
 
+int ci_scan_allowed(const ci_facts *f)
+{
+    return !((f->have & CI_HAVE_VM) && (f->vm & 1));
+}
+
 int ci_worst(const ci_check *c, int n)
 {
     int worst = CI_PASS, i;
@@ -421,8 +426,11 @@ static int pm_is(const uint8_t *b, const char *type)
     return b[0] == 'P' && b[1] == 'M' && strncmp((const char *)b + 48, type, 32) == 0;
 }
 
-/* Blocks 1 and 2 are exactly the two entries the installer writes. */
-static int copland_map(const uint8_t *b1, const uint8_t *b2, char *label)
+/* Blocks 1 and 2 are exactly the two entries the installer writes: a map of
+ * two entries, and a root that starts at CI_ROOT_START and ends on the disk.
+ * The root's length is not pinned to CI_ROOT_BLOCKS, because the size of the
+ * root is not final (docs/installer.md, open question 4). */
+static int copland_map(const uint8_t *b1, const uint8_t *b2, uint32_t blocks, char *label)
 {
     char name[33];
     if (!pm_is(b1, "Apple_partition_map") || !pm_is(b2, "Apple_UNIX_SVR2"))
@@ -432,6 +440,8 @@ static int copland_map(const uint8_t *b1, const uint8_t *b2, char *label)
     if (be32(b1 + 8) != 1 || be32(b1 + 12) != 63)
         return 0;
     if (be32(b2 + 8) != CI_ROOT_START || be32(b2 + 12) == 0)
+        return 0;
+    if (blocks < CI_ROOT_START || be32(b2 + 12) > blocks - CI_ROOT_START)
         return 0;
     memcpy(name, b2 + 16, 32);
     name[32] = 0;
@@ -499,6 +509,8 @@ static void describe(const ci_disk_in *in, ci_disk_out *out)
             snprintf(part, sizeof part, "in use by Mac OS (a driver is loaded for it)");
         REASON(CI_R_IN_USE, part)
     }
+    REASON(CI_R_USE_UNKNOWN, "Mac OS has a drive that the installer cannot match to a SCSI ID, "
+                             "so this disk may be in use")
     REASON(CI_R_NOT_DISK, "not a hard disk")
     REASON(CI_R_REMOVABLE, "removable media")
     REASON(CI_R_NO_CAPACITY, "it did not report its size")
@@ -541,14 +553,18 @@ void ci_classify_disk(const ci_disk_in *in, ci_read_fn read, void *ctx,
 
     memset(out, 0, sizeof *out);
     if (in->in_use || in->startup || in->app_volume) out->reasons |= CI_R_IN_USE;
+    else if (in->use_unknown) out->reasons |= CI_R_USE_UNKNOWN;
     if (in->ptype != 0) out->reasons |= CI_R_NOT_DISK;
     if (in->removable) out->reasons |= CI_R_REMOVABLE;
     if (!in->cap_ok || in->blocks == 0) out->reasons |= CI_R_NO_CAPACITY;
     else if (in->block_size != CI_BLOCK) out->reasons |= CI_R_BLOCK_SIZE;
     if (out->reasons)
         goto done;                      /* never read such a device */
-    if (in->blocks < 4 || bufblocks < 4) {
+    /* Nor one that is too small anyway: on a slow SCSI chip the head alone
+     * takes a while to read. */
+    if (in->blocks < CI_NEED_BLOCKS || bufblocks < 4) {
         out->reasons |= CI_R_TOO_SMALL;
+        if (in->wp_known && in->write_protected) out->reasons |= CI_R_WRITE_PROTECTED;
         goto done;
     }
 
@@ -596,7 +612,7 @@ void ci_classify_disk(const ci_disk_in *in, ci_read_fn read, void *ctx,
         }
     } else if (first[0] == 'E' && first[1] == 'R') {
         if (be16(first + 2) == CI_BLOCK && be16(first + 16) == 0 &&
-            copland_map(first + CI_BLOCK, first + 2 * CI_BLOCK, out->label) && nz3 == 0xFFFFFFFFUL)
+            copland_map(first + CI_BLOCK, first + 2 * CI_BLOCK, in->blocks, out->label) && nz3 == 0xFFFFFFFFUL)
             out->content = CI_C_COPLAND;
         else
             out->content = CI_C_APM;
@@ -607,7 +623,7 @@ void ci_classify_disk(const ci_disk_in *in, ci_read_fn read, void *ctx,
             out->content = CI_C_MARKER;
             strcpy(out->label, out->marker.label);
         } else if (nz3 == 0xFFFFFFFFUL &&
-                   copland_map(first + CI_BLOCK, first + 2 * CI_BLOCK, out->label) &&
+                   copland_map(first + CI_BLOCK, first + 2 * CI_BLOCK, in->blocks, out->label) &&
                    strcmp(out->label, out->marker.label) == 0) {
             out->content = CI_C_MARKER;
             out->marker_has_map = 1;
@@ -633,7 +649,6 @@ void ci_classify_disk(const ci_disk_in *in, ci_read_fn read, void *ctx,
     if (out->content != CI_C_BLANK && out->content != CI_C_COPLAND && out->content != CI_C_MARKER)
         out->reasons |= CI_R_CONTENT;
     if (in->wp_known && in->write_protected) out->reasons |= CI_R_WRITE_PROTECTED;
-    if (in->blocks < CI_NEED_BLOCKS) out->reasons |= CI_R_TOO_SMALL;
 
 done:
     if (out->reasons)

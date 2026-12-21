@@ -5,6 +5,10 @@
 # Emulator test: tools/installer/qemu-test.py.
 # The code is plain 68000 code (Retro68's default) so that the "needs
 # System 7" alert can appear on any Macintosh.
+# -Wno-array-bounds: the low-memory globals (LMGetROMBase, LMGetDrvQHdr) are
+# read at fixed addresses near zero, which GCC reports as out of bounds.
+# The output differs from build to build (MacBinary carries the time); the
+# binary is not committed.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 R=${RETRO68:-$HOME/repo/toolchain/Retro68-build/toolchain}

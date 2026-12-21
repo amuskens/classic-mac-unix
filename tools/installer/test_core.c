@@ -190,6 +190,10 @@ static void test_preflight(void)
     OK(find(c, n, "Memory")->level == CI_PASS && strstr(find(c, n, "Memory")->text, "3072 MB"));
 
     f = quadra(); f.vm = 1; n = ci_preflight(&f, c); OK(find(c, n, "Virtual memory")->level == CI_STOP);
+    OK(!ci_scan_allowed(&f));
+    f.vm = 0; OK(ci_scan_allowed(&f));
+    f.vm = 3; OK(!ci_scan_allowed(&f));
+    f.have &= ~CI_HAVE_VM; OK(ci_scan_allowed(&f));    /* no selector: no virtual memory */
     f = quadra(); f.have &= ~CI_HAVE_VM; f.vm = 1; n = ci_preflight(&f, c);
     OK(find(c, n, "Virtual memory")->level == CI_PASS);
 
@@ -288,11 +292,16 @@ static void test_disks(void)
     d.blocks = in.blocks = CI_NEED_BLOCKS - 1;
     run(&d, &in); OK(out.verdict == CI_V_NO && out.reasons == CI_R_TOO_SMALL);
 
-    /* the 24 MB blank of qemu-rom-boot.py */
+    /* a 24 MB blank: too small, and for that reason not read at all */
     memset(&d, 0, sizeof d); d.blocks = 24 * 2048; in = good(24 * 2048);
     run(&d, &in);
-    OK(out.verdict == CI_V_NO && out.reasons == CI_R_TOO_SMALL && out.content == CI_C_BLANK);
-    OK(strstr(out.text, "too small (24 MB, 481 MB needed)") != NULL);
+    OK(out.verdict == CI_V_NO && out.reasons == CI_R_TOO_SMALL && out.content == CI_C_UNREAD);
+    OK(d.reads == 0 && out.blocks_read == 0);
+    OK(!strcmp(out.text, "Not eligible: too small (24 MB, 481 MB needed)."));
+    memset(&d, 0, sizeof d); d.blocks = CI_NEED_BLOCKS - 1; in = good(CI_NEED_BLOCKS - 1);
+    run(&d, &in); OK(out.reasons == CI_R_TOO_SMALL && d.reads == 0);
+    memset(&d, 0, sizeof d); d.blocks = 2; in = good(2);
+    run(&d, &in); OK(out.reasons == CI_R_TOO_SMALL && d.reads == 0);
 
     /* one non-zero byte in the tail, in a spot, and between spots */
     memset(&d, 0, sizeof d); d.blocks = BIG; in = good(BIG);
@@ -363,6 +372,38 @@ static void test_disks(void)
     er(&d, 0); copland_map(&d, LABEL); blk(&d, 1000)[0] = 1;
     run(&d, &in); OK(out.verdict == CI_V_NO && out.content == CI_C_APM);
 
+    /* the map rule, field by field: a root that starts elsewhere, a map
+     * that claims three entries, a root that runs past the end of the disk,
+     * a root of no length; and a root shorter than CI_ROOT_BLOCKS, which
+     * is accepted (the size of the root is not final) */
+    memset(&d, 0, sizeof d); d.blocks = BIG;
+    er(&d, 0); copland_map(&d, LABEL);
+    pm(blk(&d, 2), 2, CI_ROOT_START + 8, CI_ROOT_BLOCKS, LABEL, "Apple_UNIX_SVR2");
+    run(&d, &in); OK(out.verdict == CI_V_NO && out.content == CI_C_APM);
+    copland_map(&d, LABEL);
+    run(&d, &in); OK(out.verdict == CI_V_REINSTALL);
+    pm(blk(&d, 1), 3, 1, 63, "Apple", "Apple_partition_map");
+    run(&d, &in); OK(out.verdict == CI_V_NO && out.content == CI_C_APM);
+    copland_map(&d, LABEL);
+    pm(blk(&d, 2), 3, CI_ROOT_START, CI_ROOT_BLOCKS, LABEL, "Apple_UNIX_SVR2");
+    run(&d, &in); OK(out.verdict == CI_V_NO && out.content == CI_C_APM);
+    copland_map(&d, LABEL);
+    pm(blk(&d, 2), 2, CI_ROOT_START, BIG - CI_ROOT_START + 1, LABEL, "Apple_UNIX_SVR2");
+    run(&d, &in); OK(out.verdict == CI_V_NO && out.content == CI_C_APM);
+    pm(blk(&d, 2), 2, CI_ROOT_START, BIG - CI_ROOT_START, LABEL, "Apple_UNIX_SVR2");
+    run(&d, &in); OK(out.verdict == CI_V_REINSTALL);
+    pm(blk(&d, 2), 2, CI_ROOT_START, 0, LABEL, "Apple_UNIX_SVR2");
+    run(&d, &in); OK(out.verdict == CI_V_NO && out.content == CI_C_APM);
+    pm(blk(&d, 2), 2, CI_ROOT_START, 0xFFFFFFFFUL, LABEL, "Apple_UNIX_SVR2");
+    run(&d, &in); OK(out.verdict == CI_V_NO && out.content == CI_C_APM);
+    pm(blk(&d, 2), 2, CI_ROOT_START, CI_ROOT_BLOCKS / 2, LABEL, "Apple_UNIX_SVR2");
+    run(&d, &in); OK(out.verdict == CI_V_REINSTALL);
+    /* a marker disk whose map has a root past the end is not the installer's own */
+    memset(&d, 0, sizeof d); d.blocks = BIG;
+    marker(&d, CI_MARK_INSTALLING, LABEL); copland_map(&d, LABEL);
+    pm(blk(&d, 2), 2, CI_ROOT_START, BIG, LABEL, "Apple_UNIX_SVR2");
+    run(&d, &in); OK(out.verdict == CI_V_NO && out.content == CI_C_DATA);
+
     /* Copland disk, write-protected */
     memset(&d, 0, sizeof d); d.blocks = BIG;
     er(&d, 0); copland_map(&d, LABEL);
@@ -423,6 +464,17 @@ static void test_disks(void)
     run(&d, &in); OK(d.reads == 0 && strstr(out.text, "a driver is loaded for it"));
     in = good(BIG); in.app_volume = 1; strcpy(in.volume, "Copland Install");
     run(&d, &in); OK(out.verdict == CI_V_NO && d.reads == 0 && strstr(out.text, "the installer's volume"));
+    /* Mac OS has a drive nobody could tie to a SCSI ID: no disk is read,
+     * not a blank one and not a Copland disk; "in use" itself wins */
+    memset(&d, 0, sizeof d); d.blocks = BIG; in = good(BIG); in.use_unknown = 1;
+    run(&d, &in);
+    OK(out.verdict == CI_V_NO && out.reasons == CI_R_USE_UNKNOWN && d.reads == 0);
+    OK(strstr(out.text, "cannot match to a SCSI ID") != NULL);
+    er(&d, 0); copland_map(&d, LABEL);
+    run(&d, &in); OK(out.verdict == CI_V_NO && out.reasons == CI_R_USE_UNKNOWN && d.reads == 0);
+    in.in_use = 1;
+    run(&d, &in); OK(out.reasons == CI_R_IN_USE && d.reads == 0);
+    memset(&d, 0, sizeof d); d.blocks = BIG;
     in = good(BIG); in.ptype = 5;
     run(&d, &in); OK(out.verdict == CI_V_NO && out.reasons == CI_R_NOT_DISK && d.reads == 0);
     in = good(BIG); in.removable = 1;
@@ -433,12 +485,16 @@ static void test_disks(void)
     run(&d, &in); OK(out.verdict == CI_V_NO && out.reasons == CI_R_BLOCK_SIZE && d.reads == 0);
 
     /* several reasons at once */
+    memset(&d, 0, sizeof d); d.blocks = BIG; in = good(BIG); in.write_protected = 1;
+    blk(&d, 0)[510] = 0x55; blk(&d, 0)[511] = 0xAA;
+    run(&d, &in);
+    OK(out.reasons == (CI_R_CONTENT | CI_R_WRITE_PROTECTED));
+    OK(!strcmp(out.text, "Not eligible: contains a PC partition table or boot sector; write-protected."));
     memset(&d, 0, sizeof d); d.blocks = 24 * 2048; in = good(24 * 2048); in.write_protected = 1;
     blk(&d, 0)[510] = 0x55; blk(&d, 0)[511] = 0xAA;
     run(&d, &in);
-    OK(out.reasons == (CI_R_CONTENT | CI_R_WRITE_PROTECTED | CI_R_TOO_SMALL));
-    OK(!strcmp(out.text, "Not eligible: contains a PC partition table or boot sector; "
-                         "write-protected; too small (24 MB, 481 MB needed)."));
+    OK(out.reasons == (CI_R_WRITE_PROTECTED | CI_R_TOO_SMALL) && d.reads == 0);
+    OK(!strcmp(out.text, "Not eligible: write-protected; too small (24 MB, 481 MB needed)."));
 
     /* read errors: in the head, and in a spot of a blank disk */
     memset(&d, 0, sizeof d); d.blocks = BIG; in = good(BIG); d.fail_at = 700;

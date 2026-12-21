@@ -7,8 +7,13 @@
 Needs the developer's own files, which the repository does not hold: a
 bootable Mac OS disk image with an Apple partition map whose first HFS
 partition has a System Folder (--base; never modified, an APFS/reflink or
-plain copy is edited), and the Quadra ROM (--rom). Also hfsutils, qemu-img
-and qemu-system-m68k. Build the app first (tools/installer/build.sh).
+plain copy is edited), and the Quadra ROM (--rom). The defaults are
+out/copland-753.hda and images/quadra.rom in this checkout; a git worktree
+has neither, so name them there. Also hfsutils, qemu-img and
+qemu-system-m68k. Build the app first (tools/installer/build.sh).
+
+--out is emptied first. The script refuses a directory that has files in it
+and was not made by an earlier run of this script.
 
 The copy gets the app in Startup Items (every other startup item is
 removed, so Linux is not booted) and the file "Copland Installer Auto" at
@@ -21,12 +26,13 @@ docs/installer.md. Checked afterwards:
   - the verdict printed for each SCSI ID;
   - the report file in the kept overlay equals what came over the serial port;
   - "Mac ROM" in the overlay is byte for byte the --rom file;
-  - none of the six extra disks was written (qemu-img compare with its base).
+  - none of the six extra disks was written (qemu-img compare with its base,
+    and no cluster allocated in its overlay).
 
 A second boot runs the app as a user would, with keys sent through the
 QEMU monitor at fixed times (Return = the rightmost button, 3 = the third
-button): Welcome, Check, Mac ROM, Save ROM in a Standard File dialog,
-Disks, Save Report. It checks the two files the dialogs wrote and keeps a
+button, Down = scroll): Welcome, Check, Mac ROM, Save ROM in a Standard
+File dialog, Disks, three lines down, Save Report. It checks the two files the dialogs wrote and keeps a
 screenshot of every screen in OUT/keys. Skip it with --no-keys.
 
 Prints PASS/FAIL per check; exit status 1 on any failure.
@@ -34,24 +40,33 @@ Prints PASS/FAIL per check; exit status 1 on any failure.
 import argparse, os, re, shutil, struct, subprocess, sys, zlib
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--base", default="out/copland-753.hda")
-ap.add_argument("--rom", default="images/quadra.rom")
-ap.add_argument("--out", default="out/installer/qemu")
-ap.add_argument("--app", default="out/installer/CoplandInstaller.bin")
+ap.add_argument("--base", help="default: out/copland-753.hda in this checkout")
+ap.add_argument("--rom", help="default: images/quadra.rom in this checkout")
+ap.add_argument("--out", help="default: out/installer/qemu in this checkout")
+ap.add_argument("--app", help="default: out/installer/CoplandInstaller.bin in this checkout")
 ap.add_argument("--total", type=float, default=600)
 ap.add_argument("--ram", type=int, default=64)
 ap.add_argument("--no-keys", action="store_true")
 ap.add_argument("--keys-at", type=float, default=60, help="seconds after start at which the app is assumed to be up")
 a = ap.parse_args()
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
-base, rom, app = (os.path.abspath(p) for p in (a.base, a.rom, a.app))
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
+def where(given, default):      # a given path: from the caller's directory; a default: from this checkout
+    return os.path.abspath(given) if given else os.path.join(ROOT, default)
+
+base, rom, app, OUT = (where(a.base, "out/copland-753.hda"), where(a.rom, "images/quadra.rom"),
+                       where(a.app, "out/installer/CoplandInstaller.bin"), where(a.out, "out/installer/qemu"))
 os.chdir(ROOT)
-OUT = os.path.abspath(a.out)
-for p in (base, rom, app):
+for p, option in ((base, "--base"), (rom, "--rom"), (app, "--app")):
     if not os.path.isfile(p):
-        sys.exit(f"missing {p}")
-shutil.rmtree(OUT, ignore_errors=True)
+        sys.exit(f"missing {p} (name one with {option})")
+STAMP = os.path.join(OUT, ".copland-installer-qemu-test")
+if os.path.lexists(OUT):
+    if not os.path.isdir(OUT) or (os.listdir(OUT) and not os.path.isfile(STAMP)):
+        sys.exit(f"{OUT} exists and was not made by this script; it will not be emptied. Name another --out.")
+    shutil.rmtree(OUT)
 os.makedirs(OUT)
+open(STAMP, "w").write("made by tools/installer/qemu-test.py; emptied at every run\n")
 env = dict(os.environ, HOME=OUT)        # hfsutils keeps its state in $HOME/.hcwd
 results = []
 
@@ -105,6 +120,7 @@ def copland_map(path):
 
 disks = {}
 disks[1] = image("blank")                       # eligible
+disks[2] = image("small", 24 * 1024 * 1024)     # blank, but too small
 disks[3] = image("hfs")                         # bare HFS volume, no partition map
 h("hformat", "-l", "Somebody's Data", disks[3]); h("humount")
 disks[4] = image("pc")                          # PC partition table
@@ -121,8 +137,7 @@ put(disks[6], 2048 + 2, bytes(56) + b"\x53\xEF")
 
 cmd = [sys.executable, "scripts/qemu-rom-boot.py", "--hda", sysdisk, "--rom", rom, "--ram", str(a.ram),
        "--out", f"{OUT}/run", "--pram", f"{OUT}/pram.img", "--pram32", "--keep-overlay",
-       "--wait-for", "COPLAND-INSTALLER-AUTO-DONE", "--after", "20", "--total", str(a.total), "--every", "30",
-       "--blank-id", "2"]                       # 24 MB blank: too small
+       "--wait-for", "COPLAND-INSTALLER-AUTO-DONE", "--after", "20", "--total", str(a.total), "--every", "30"]
 for i, path in sorted(disks.items()):
     cmd += ["--disk", f"{i}:{path}"]
 r = subprocess.run(cmd, capture_output=True)
@@ -152,7 +167,10 @@ has("ID 3: bare HFS volume", "Not eligible: contains a Macintosh volume.")
 has("ID 4: PC partition table", "Not eligible: contains a PC partition table or boot sector.")
 has("ID 5: Copland disk", f"Copland disk ({LABEL.decode()}). Reinstall or Remove only.")
 has("ID 6: interrupted installation", f"Eligible: unfinished Copland installation ({LABEL.decode()}).")
-has("every ID answered", "IDs with no device: none")
+has("every ID answered", "IDs where no device answered: none")
+has("no write command", "The installer sent no write command to any of them.")
+check("no ID without a clear answer, no drive without a SCSI ID",
+      "no clear answer" not in report and "cannot match to a SCSI ID" not in report)
 check("report-file-error=0", "COPLAND-INSTALLER-AUTO-DONE report-file-error=0" in serial)
 for i in range(7):
     check(f"ID {i} is listed once", len(re.findall(rf"^ID {i}  ", report, re.M)) == 1)
@@ -189,19 +207,22 @@ if not a.no_keys:
     h("humount")
     t = a.keys_at
     steps = [(0, None, "1-welcome"), (2, "ret", "2-check"), (12, "ret", "3-rom"), (22, "3", "4-save-rom-dialog"),
-             (32, "ret", "5-rom-saved"), (47, "ret", "6-disks"), (62, "3", "7-save-report-dialog"),
-             (72, "ret", "8-report-saved")]
+             (32, "ret", "5-rom-saved"), (47, "ret", "6-disks"),
+             (57, "down", None), (58, "down", None), (59, "down", None), (60, "down", "6-disks-scrolled"),
+             (70, "3", "7-save-report-dialog"), (80, "ret", "8-report-saved")]
     cmd = [sys.executable, "scripts/qemu-rom-boot.py", "--hda", keydisk, "--rom", rom, "--ram", str(a.ram),
            "--out", f"{OUT}/keys", "--pram", f"{OUT}/pram.img", "--pram32", "--keep-overlay",
-           "--total", str(t + 95), "--every", "0", "--blank-id", "2", "--disk", f"1:{disks[1]}",
-           "--disk", f"5:{disks[5]}"]
+           "--total", str(t + 105), "--every", "0"]
+    for i, path in sorted(disks.items()):       # all of them, so that the list is longer than the window
+        cmd += ["--disk", f"{i}:{path}"]
     for secs, key, name in steps:
         if key:
             cmd += ["--mon", f"{t + secs}:sendkey {key}"]
-        cmd += ["--mon", f"{t + secs + 8}:screendump {OUT}/keys/{name}.ppm"]
+        if name:
+            cmd += ["--mon", f"{t + secs + 8}:screendump {OUT}/keys/{name}.ppm"]
     r = subprocess.run(cmd, capture_output=True)
     open(f"{OUT}/qemu-rom-boot-keys.log", "wb").write(r.stdout + r.stderr)
-    for _, _, name in steps:
+    for name in (n for _, _, n in steps if n):
         subprocess.run(["sips", "-s", "format", "png", f"{OUT}/keys/{name}.ppm", "--out", f"{OUT}/keys/{name}.png"],
                        capture_output=True)
         if os.path.exists(f"{OUT}/keys/{name}.ppm"):
@@ -228,7 +249,7 @@ if not a.no_keys:
     check("that report has the checks, the ROM note and the disks",
           "Pass - Processor: 68040." in text and "compared the file with the ROM: identical." in text and
           "MB\n    Eligible: blank disk." in text and "(unattended)" not in text)
-    for i in (1, 5):
+    for i in sorted(disks):
         c = subprocess.run(["qemu-img", "compare", "-f", "raw", "-F", "qcow2", disks[i],
                             f"{OUT}/keys/disk{i}-overlay.qcow2"], capture_output=True, text=True)
         check(f"keys run: ID {i} was not written", c.returncode == 0, c.stdout.strip())

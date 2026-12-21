@@ -5,9 +5,14 @@
  *
  * This stage installs nothing. It sends only INQUIRY, READ CAPACITY, MODE
  * SENSE, REQUEST SENSE and READ(10) to SCSI devices; no write command is
- * declared anywhere in the program (scsi.h). The only files it writes are
- * the ones the user names in a Standard File dialog (the report, the ROM
- * copy), or, in unattended mode, "Copland Report" and "Mac ROM".
+ * declared anywhere in the program (scsi.h). It does write files, through
+ * the File Manager, to volumes Mac OS has mounted: the ones the user names
+ * in a Standard File dialog (the report, the ROM copy), each by way of a
+ * temporary file "Copland Installer Temp" in the same folder; and in
+ * unattended mode "Copland Report" and "Mac ROM", which it replaces without
+ * asking.
+ *
+ * The SCSI bus is not touched while Virtual Memory is on (ci_scan_allowed).
  *
  * Unattended mode, for emulator tests: if a file "Copland Installer Auto"
  * lies next to the application or at the top level of the application's
@@ -56,8 +61,12 @@ enum { kMsgAlert = 128 };
 enum { sWelcome, sCheck, sROM, sDisks, kScreens };
 enum { kButtons = 4, kWinW = 492, kWinH = 300, kBarH = 36, kBufBlocks = 128 };
 
+/* What one SCSI ID answered. Only kAbsent (the selection timed out) is
+ * reported as an ID with no device. */
+enum { kAbsent = 0, kPresent, kUnclear, kSkipped };
+
 typedef struct {
-    Boolean present;
+    short state;
     ci_disk_in in;
     ci_disk_out out;
     short drive, refnum;        /* drive queue entry, if in use */
@@ -67,7 +76,10 @@ static WindowPtr gWin;
 static TEHandle gTE;
 static ControlHandle gScroll, gButton[kButtons];
 static short gScreen, gScrollPos, gVisible;
-static Boolean gDone, gAuto, gScanned;
+static Boolean gDone, gAuto, gScanned, gStopped;
+static unsigned long gScanTicks; /* how long the last scan took */
+static short gReadingID;        /* the ID named in the window title, or -1 */
+static short gLooseDrives, gLooseDrive, gLooseDriver;  /* drive queue entries tied to no SCSI ID */
 static ci_facts gFacts;
 static ci_check gChecks[CI_MAX_CHECKS];
 static int gNChecks;
@@ -193,6 +205,8 @@ static Boolean In32Bit(void)
 
 /* ------------------------------------------------------------ SCSI, read only */
 
+/* kNoDevice: nothing answered the selection. kFailed: anything else that
+ * went wrong, including a busy bus; a device may well be there. */
 enum { kNoDevice = 1, kFailed = 2 };
 
 /* One transaction with a data-in phase of exactly len bytes (or none). */
@@ -236,16 +250,63 @@ static int Scsi(short id, const unsigned char *cdb, short cdblen, void *buf, lon
         r = ScsiOnce(id, cdb, cdblen, buf, len, &stat);
         if (r == kNoDevice) return r;
         if (r == 0 && (stat & 0x3E) == 0) return 0;     /* GOOD */
-        if (ScsiOnce(id, sense, 6, sbuf, 18, &sstat) == kNoDevice) return kNoDevice;
+        /* the device answered the first selection, so whatever happens
+         * to this one, it is not "no device" */
+        ScsiOnce(id, sense, 6, sbuf, 18, &sstat);
         r = kFailed;
     }
     return r;
+}
+
+/* INQUIRY in two steps, because a device may send fewer than 36 bytes and a
+ * short data phase is an error to SCSIRead: first the 5-byte header, then
+ * as much as the header says there is, 36 at most. b gets 36 bytes, zero
+ * where the device sent nothing. */
+static int Inquiry(short id, unsigned char *b)
+{
+    unsigned char cdb[6] = { 0x12, 0, 0, 0, 5, 0 };
+    unsigned char more[36];
+    long n;
+    int r;
+
+    memset(b, 0, 36);
+    r = Scsi(id, cdb, 6, b, 5);
+    if (r != 0) return r;
+    n = 5 + (long)b[4];
+    if (n > 36) n = 36;
+    if (n > 5) {
+        cdb[4] = (unsigned char)n;
+        memset(more, 0, sizeof more);
+        /* if this fails the header still stands: a device of a known type
+         * with no name */
+        if (Scsi(id, cdb, 6, more, n) == 0) memcpy(b, more, n);
+    }
+    return 0;
+}
+
+/* Command-period, read from the keyboard state: the event loop does not run
+ * during a scan. */
+static Boolean StopKey(void)
+{
+    unsigned char k[16];                /* a KeyMap */
+    GetKeys(k);
+    return (k[0x37 >> 3] & (1 << (0x37 & 7))) && (k[0x2F >> 3] & (1 << (0x2F & 7)));
 }
 
 static int ReadBlocks(void *ctx, uint32_t lba, uint32_t count, uint8_t *buf)
 {
     unsigned char cdb[10];
     short id = *(short *)ctx;
+
+    if (gStopped || StopKey()) { gStopped = true; return kFailed; }
+    if (gReadingID != id) {             /* say which disk is taking the time */
+        Str255 title;
+        char t[80];
+        gReadingID = id;
+        snprintf(t, sizeof t, "Reading the disk at SCSI ID %d (Command-period stops)", id);
+        PStr(title, t);
+        SetWTitle(gWin, title);
+    }
     memset(cdb, 0, sizeof cdb);
     cdb[0] = 0x28;                                      /* READ(10) */
     cdb[2] = lba >> 24; cdb[3] = lba >> 16; cdb[4] = lba >> 8; cdb[5] = lba;
@@ -265,7 +326,7 @@ static void Trim(char *out, const unsigned char *in, int n)
 
 /* Which drive queue entry and volume, if any, belong to the driver of this
  * SCSI ID. Apple's convention: the driver of ID n has reference number
- * -(33 + n). */
+ * -(33 + n). LooseDrives() covers the drivers that do not follow it. */
 static void FindUse(Disk *d)
 {
     DrvQPtr q;
@@ -293,29 +354,54 @@ static void FindUse(Disk *d)
     }
 }
 
+/* Drive queue entries that the -(33 + ID) rule ties to no SCSI ID, floppy
+ * drives (the .Sony driver, -5) apart: a RAM disk, a CD-ROM, or a hard disk
+ * whose driver numbers itself differently. While there is one, FindUse
+ * cannot show that a SCSI disk is unused, so no disk is offered or read. */
+static void LooseDrives(void)
+{
+    DrvQPtr q;
+    gLooseDrives = gLooseDrive = gLooseDriver = 0;
+    for (q = (DrvQPtr)LMGetDrvQHdr().qHead; q; q = (DrvQPtr)q->qLink) {
+        if (q->dQRefNum == -5) continue;
+        if (q->dQRefNum <= -33 && q->dQRefNum >= -39) continue;
+        if (!gLooseDrives++) { gLooseDrive = q->dQDrive; gLooseDriver = q->dQRefNum; }
+    }
+}
+
 static void ScanDisks(void)
 {
-    static const unsigned char inquiry[6] = { 0x12, 0, 0, 0, 36, 0 };
     static const unsigned char capacity[10] = { 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     static const unsigned char sense6[6] = { 0x1A, 0, 0x3F, 0, 4, 0 };   /* MODE SENSE, header only */
     unsigned char b[36];
     short id;
+    int r;
 
+    memset(gDisks, 0, sizeof gDisks);
+    gScanned = true;
+    gStopped = false;
+    if (!ci_scan_allowed(&gFacts)) return;              /* Virtual Memory is on */
     Watch();
+    gReadingID = -1;
+    gScanTicks = TickCount();
+    LooseDrives();
     for (id = 0; id < 7; id++) {
         Disk *d = &gDisks[id];
-        memset(d, 0, sizeof *d);
         d->in.scsi_id = id;
-        memset(b, 0, sizeof b);
-        if (Scsi(id, inquiry, 6, b, 36) != 0) continue;
-        if ((b[0] & 0xE0) == 0x60) continue;            /* no device at this LUN */
-        d->present = true;
-        d->in.ptype = b[0] & 0x1F;
+        if (gStopped || StopKey()) { gStopped = true; d->state = kSkipped; continue; }
+        r = Inquiry(id, b);
+        if (r == kNoDevice) continue;
+        if (r != 0) { d->state = kUnclear; continue; }
+        d->state = kPresent;
+        /* A target that answers "no unit here" (qualifier 3, type 1F) still
+         * occupies the ID: it is listed, as not a hard disk. */
+        d->in.ptype = (b[0] & 0xE0) ? 0x1F : (b[0] & 0x1F);
         d->in.removable = (b[1] & 0x80) != 0;
         Trim(d->in.vendor, b + 8, 8);
         Trim(d->in.product, b + 16, 16);
         Trim(d->in.revision, b + 32, 4);
         FindUse(d);
+        d->in.use_unknown = gLooseDrives != 0;
         if (d->in.ptype == 0) {
             if (Scsi(id, capacity, 10, b, 8) == 0) {
                 d->in.cap_ok = 1;
@@ -331,8 +417,10 @@ static void ScanDisks(void)
         }
         /* core.c does not call ReadBlocks for a disk Mac OS is using */
         ci_classify_disk(&d->in, ReadBlocks, &id, (uint8_t *)gBuf, kBufBlocks, &d->out);
+        if (gStopped) d->state = kSkipped;              /* its verdict is not to be trusted */
     }
-    gScanned = true;
+    gScanTicks = TickCount() - gScanTicks;
+    if (gReadingID >= 0) SetWTitle(gWin, (ConstStringPtr)"\pCopland Installer");
     InitCursor();
 }
 
@@ -346,7 +434,8 @@ static void TextWelcome(void)
             "This version of the installer only checks and reports. It tells you whether "
             "this Macintosh can run Copland, saves a copy of its ROM where Copland can use "
             "one, and lists the SCSI disks Copland could be installed on. It installs "
-            "nothing and writes to no SCSI disk.\r\r"
+            "nothing. It writes only the files you ask it to save, and sends no write "
+            "command to any SCSI disk.\r\r"
             "Nothing of Apple's comes with Copland: no ROM and no System software. Mac OS "
             "under Copland uses the ROM of your own Macintosh and your own System 7.5.3.\r\r"
             "Click Check to begin.\r");
@@ -392,24 +481,51 @@ static void TextDisks(void)
     short id, none = 0;
     Boolean any = false;
 
-    tprintf("SCSI disks. Nothing was written to any of them.\r\r");
-    for (id = 0; id < 7; id++) {
-        Disk *d = &gDisks[id];
-        if (!d->present) { none++; continue; }
-        ci_disk_title(&d->in, title, sizeof title);
-        tprintf("%s\r    %s\r", title, d->out.text);
-        if (d->out.verdict != CI_V_NO) any = true;
+    if (!ci_scan_allowed(&gFacts)) {
+        tprintf("The SCSI disks were not examined, because Virtual Memory is on. Turn off Virtual "
+                "Memory in the Memory control panel, restart, and run the installer again to list "
+                "the disks.\r");
+    } else {
+        tprintf("SCSI disks. The installer sent no write command to any of them.\r\r");
+        if (gStopped)
+            tprintf("The scan was stopped with Command-period. Scan Again starts it afresh.\r\r");
+        for (id = 0; id < 7; id++) {
+            Disk *d = &gDisks[id];
+            switch (d->state) {
+            case kAbsent:
+                none++;
+                break;
+            case kUnclear:
+                tprintf("ID %d  no clear answer\r    Not eligible: a device may be at this ID, but it could "
+                        "not be identified. Do not use this ID for a new disk.\r", id);
+                break;
+            case kSkipped:
+                tprintf("ID %d  not examined, because the scan was stopped\r", id);
+                break;
+            default:
+                ci_disk_title(&d->in, title, sizeof title);
+                tprintf("%s\r    %s\r", title, d->out.text);
+                if (d->out.verdict != CI_V_NO) any = true;
+            }
+        }
+        if (none == 7)
+            tprintf("No SCSI device answered.\r");
+        tprintf("\rIDs where no device answered:");
+        for (id = 0; id < 7; id++)
+            if (gDisks[id].state == kAbsent) tprintf(" %d", id);
+        tprintf("%s\r", none ? "" : " none");
+        tprintf("The scan took %lu seconds.\r", (gScanTicks + 30) / 60);
+        if (gLooseDrives)
+            tprintf("\rMac OS has %d drive%s that the installer cannot match to a SCSI ID (drive %d, "
+                    "driver %d). It might be a RAM disk, a CD-ROM, or a hard disk with a driver the "
+                    "installer does not know. Until it is gone, the installer cannot tell which SCSI "
+                    "disks are unused, so it offers none and reads none.\r",
+                    gLooseDrives, gLooseDrives == 1 ? "" : "s", gLooseDrive, gLooseDriver);
+        else if (!any && !gStopped)
+            tprintf("\rNo disk is eligible. Copland needs a second SCSI disk of at least %lu MB that is "
+                    "completely empty, for example a new blank image on a BlueSCSI.\r",
+                    (unsigned long)(CI_NEED_BLOCKS / 2048));
     }
-    if (none == 7)
-        tprintf("No SCSI device answered.\r");
-    tprintf("\rIDs with no device:");
-    for (id = 0; id < 7; id++)
-        if (!gDisks[id].present) tprintf(" %d", id);
-    tprintf("%s\r", none ? "" : " none");
-    if (!any)
-        tprintf("\rNo disk is eligible. Copland needs a second SCSI disk of at least %lu MB that is "
-                "completely empty, for example a new blank image on a BlueSCSI.\r",
-                (unsigned long)(CI_NEED_BLOCKS / 2048));
 
     /* evidence for the rule that ties Mac OS drives to SCSI IDs */
     tprintf("\rMac OS drives:\r");
@@ -473,20 +589,51 @@ static OSErr WriteAll(short ref, const void *p, long n)
     return err;
 }
 
+/* Files are written under a temporary name in the same folder and put in
+ * place only when they are complete, so a failure leaves neither a stray
+ * file nor a damaged older one. */
+static OSErr TempSpec(const FSSpec *spec, FSSpec *tmp)
+{
+    OSErr err = FSMakeFSSpec(spec->vRefNum, spec->parID, (ConstStringPtr)"\pCopland Installer Temp", tmp);
+    if (err == noErr) err = FSpDelete(tmp);             /* left by a crash */
+    else if (err == fnfErr) err = noErr;
+    return err;
+}
+
+/* Close ref (0 = not open). On success tmp replaces spec; otherwise tmp is
+ * deleted and whatever spec named before is untouched. */
+static OSErr Finish(OSErr err, short ref, FSSpec *tmp, FSSpec *spec)
+{
+    OSErr e;
+    if (ref) {
+        e = FSClose(ref);
+        if (err == noErr) err = e;
+    }
+    if (err == noErr) {
+        err = FSpDelete(spec);
+        if (err == fnfErr) err = noErr;
+    }
+    if (err == noErr) err = FSpRename(tmp, spec->name);
+    if (err != noErr) FSpDelete(tmp);
+    e = FlushVol(NULL, spec->vRefNum);
+    if (err == noErr) err = e;
+    return err;
+}
+
 static OSErr SaveText(FSSpec *spec)
 {
-    short ref;
+    FSSpec tmp;
+    short ref = 0;
     OSErr err;
 
-    FSpDelete(spec);
-    err = FSpCreate(spec, 'ttxt', 'TEXT', 0);
+    err = TempSpec(spec, &tmp);
     if (err != noErr) return err;
-    err = FSpOpenDF(spec, fsRdWrPerm, &ref);
+    err = FSpCreate(&tmp, 'ttxt', 'TEXT', 0);
     if (err != noErr) return err;
-    err = WriteAll(ref, gText, gLen);
-    FSClose(ref);
-    FlushVol(NULL, spec->vRefNum);
-    return err;
+    err = FSpOpenDF(&tmp, fsRdWrPerm, &ref);
+    if (err != noErr) ref = 0;
+    else err = WriteAll(ref, gText, gLen);
+    return Finish(err, ref, &tmp, spec);
 }
 
 /* Copy the ROM to a file, read the file back and compare it with the ROM. */
@@ -494,15 +641,18 @@ static OSErr SaveROM(FSSpec *spec)
 {
     Ptr rom = LMGetROMBase();
     long size = gFacts.rom_size, done, n;
-    short ref;
+    FSSpec tmp;
+    short ref = 0;
     OSErr err;
 
+    err = TempSpec(spec, &tmp);
+    if (err != noErr) return err;
+    err = FSpCreate(&tmp, kCreator, 'ROM ', 0);
+    if (err != noErr) return err;
     Watch();
-    FSpDelete(spec);
-    err = FSpCreate(spec, kCreator, 'ROM ', 0);
-    if (err == noErr) err = FSpOpenDF(spec, fsRdWrPerm, &ref);
-    if (err != noErr) { InitCursor(); return err; }
-    err = WriteAll(ref, rom, size);
+    err = FSpOpenDF(&tmp, fsRdWrPerm, &ref);
+    if (err != noErr) ref = 0;
+    else err = WriteAll(ref, rom, size);
     if (err == noErr) err = SetFPos(ref, fsFromStart, 0);
     for (done = 0; err == noErr && done < size; done += n) {
         n = size - done;
@@ -510,9 +660,7 @@ static OSErr SaveROM(FSSpec *spec)
         err = FSRead(ref, &n, gBuf);
         if (err == noErr && memcmp(gBuf, rom + done, n) != 0) err = dataVerErr;
     }
-    FSClose(ref);
-    if (err != noErr) FSpDelete(spec);
-    FlushVol(NULL, spec->vRefNum);
+    err = Finish(err, ref, &tmp, spec);
     InitCursor();
     return err;
 }
@@ -535,6 +683,7 @@ static void ChooseROMFile(void)
     char msg[400], name[64];
     long size = 0, n = 16;
     short ref;
+    OSErr err;
     char cls;
 
     StandardGetFile(NULL, -1, NULL, &reply);
@@ -545,9 +694,19 @@ static void ChooseROMFile(void)
         return;
     }
     memset(head, 0, sizeof head);
-    GetEOF(ref, &size);
-    if (FSRead(ref, &n, head) != noErr) size = 0;
+    err = GetEOF(ref, &size);
+    if (err == noErr && size >= 16) err = FSRead(ref, &n, head);
     FSClose(ref);
+    if (err != noErr) {
+        snprintf(msg, sizeof msg, "\"%s\" could not be read (error %d).", name, err);
+        Message(msg);
+        return;
+    }
+    if (size < 16) {
+        snprintf(msg, sizeof msg, "\"%s\": %ld bytes. Too short to be a ROM.", name, size);
+        Message(msg);
+        return;
+    }
     cls = ci_rom_file_class(head, size);
     snprintf(msg, sizeof msg, "\"%s\": %ld bytes, checksum %02X%02X%02X%02X. Class %c: %s",
              name, size, head[0], head[1], head[2], head[3], cls,
@@ -591,6 +750,7 @@ static void ViewRect(Rect *r)
 static void ScrollTo(short pos)
 {
     short max = GetControlMaximum(gScroll);
+    SetPort(gWin);
     if (pos > max) pos = max;
     if (pos < 0) pos = 0;
     if (pos != gScrollPos) {
@@ -833,7 +993,8 @@ static void RunAuto(void)
     FSSpec spec;
     OSErr err;
 
-    OpenDriver((ConstStringPtr)"\p.AOut", &gSerial);
+    if (OpenDriver((ConstStringPtr)"\p.AOut", &gSerial) != noErr)
+        gSerial = 0;                                    /* no report on the modem port then */
     ScanDisks();
     if (ci_rom_saveable(gRomClass) && In32Bit()) {
         err = FSMakeFSSpec(gAppVRef, gAutoDir, (ConstStringPtr)"\pMac ROM", &spec);

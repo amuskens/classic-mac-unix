@@ -59,6 +59,10 @@ int ci_preflight(const ci_facts *f, ci_check *out);
 int ci_worst(const ci_check *c, int n);
 const char *ci_level_name(int level);
 const char *ci_machine_name(int32_t mach);      /* NULL if unknown */
+/* May the SCSI bus be used directly? Not while Virtual Memory is on: the
+ * application's buffers are not held, and a page fault while the installer
+ * holds the bus could not be served from a SCSI disk. */
+int ci_scan_allowed(const ci_facts *f);
 
 /* limits, docs/installer.md "Pre-flight checks" */
 enum {
@@ -129,6 +133,8 @@ typedef struct {
     int wp_known;           /* MODE SENSE answered */
     int write_protected;
     int in_use;             /* a drive queue entry belongs to this ID's driver */
+    int use_unknown;        /* Mac OS has a drive that could not be tied to any
+                             * SCSI ID, so "not in use" cannot be shown for this disk */
     int startup;            /* it carries the startup volume */
     int app_volume;         /* it carries the volume the installer runs from */
     char volume[32];        /* a volume mounted from it, or "" */
@@ -136,7 +142,7 @@ typedef struct {
 
 /* what the sampled blocks hold */
 enum {
-    CI_C_UNREAD = 0,        /* not read (in use, not a disk, ...) */
+    CI_C_UNREAD = 0,        /* not read (in use, not a disk, too small, ...) */
     CI_C_BLANK,
     CI_C_COPLAND,           /* a complete Copland disk */
     CI_C_MARKER,            /* marker in block 0, rest of the head as the rule allows */
@@ -159,7 +165,8 @@ enum {
 enum {
     CI_R_IN_USE = 1 << 0, CI_R_NOT_DISK = 1 << 1, CI_R_REMOVABLE = 1 << 2,
     CI_R_NO_CAPACITY = 1 << 3, CI_R_BLOCK_SIZE = 1 << 4, CI_R_READ_ERROR = 1 << 5,
-    CI_R_CONTENT = 1 << 6, CI_R_WRITE_PROTECTED = 1 << 7, CI_R_TOO_SMALL = 1 << 8
+    CI_R_CONTENT = 1 << 6, CI_R_WRITE_PROTECTED = 1 << 7, CI_R_TOO_SMALL = 1 << 8,
+    CI_R_USE_UNKNOWN = 1 << 9
 };
 
 typedef struct {
@@ -179,8 +186,8 @@ typedef struct {
 int ci_sample_range(uint32_t blocks, int i, uint32_t *lba, uint32_t *count);
 
 /* Decide. buf is scratch of at least bufblocks * 512 bytes (bufblocks >= 4).
- * read is not called at all for a disk that is in use, is not a fixed
- * 512-byte disk, or gave no capacity. */
+ * read is not called at all for a disk that is or may be in use, is not a
+ * fixed 512-byte disk, gave no capacity, or is too small for Copland. */
 void ci_classify_disk(const ci_disk_in *in, ci_read_fn read, void *ctx,
                       uint8_t *buf, uint32_t bufblocks, ci_disk_out *out);
 
