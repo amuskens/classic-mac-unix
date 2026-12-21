@@ -227,6 +227,29 @@ static Options resolve(Options o, Options defaults, int base, int floor, Partiti
 		o.depth = defaults.depth ? defaults.depth : current_depth();
 	return o;
 }
+/* The MacBox TT window (patch 0095, docs/quadra-mmu.md): when the kernel
+ * reserved one at boot and no Mac holds it, the RAM size in MB that fills
+ * it, else 0. Mac RAM starts at 0 and the window is logical = physical
+ * at base..base+16 MB, so only a Mac larger than base reaches it; at
+ * base + 14 MB the ROM (1 MB) and the PVSR area (64 KB) still fit. Below
+ * base the Mac has ordinary pages, which it touches only where it writes. */
+static int tt_window_mb(void)
+{
+	FILE *f = fopen("/proc/m68k_atc", "r");
+	if (!f)
+		return 0;
+	unsigned long base = 0;
+	int owned = 1;
+	char line[96];
+	while (fgets(line, sizeof line, f)) {
+		sscanf(line, "macbox_tt_base %lx", &base);
+		sscanf(line, "macbox_tt_owned %d", &owned);
+	}
+	fclose(f);
+	if (!base || owned || base & 0xffffff || base > (100ul << 20))
+		return 0;
+	return (int)(base >> 20) + 14;
+}
 int box_shared(unsigned uid, const char *key)
 {
 	char file[48];
@@ -247,7 +270,15 @@ int box_resolve(int argc, char **argv)
 	if (app.ram < min_mb)
 		app.ram = 0;
 	Partition p = parse_size(argc == 5 ? argv[4] : NULL);
-	Options o = resolve(app, load("defaults", 0), mb, min_mb, p);
+	Options defaults = load("defaults", 0);
+	Options o = resolve(app, defaults, mb, min_mb, p);
+	/* An application Mac on automatic size takes the free TT window, so
+	 * its partition (at the top of RAM) runs without ATC misses. Not the
+	 * installer's warm Mac (key 0), not a Mac given a size by hand. */
+	int tt = tt_window_mb();
+	if (o.ram && tt && !app.ram && !defaults.ram && p.minimum > 0 && o.ram < tt &&
+	    strcmp(argv[2], "i-0000000000000000"))
+		o.ram = tt;
 	if (!o.ram) {
 		fprintf(stderr, "MacBox needs at least %d MB including System 7. Check MacBox Settings.\n",
 			p.minimum + (min_mb == 2 ? 1 : 4));

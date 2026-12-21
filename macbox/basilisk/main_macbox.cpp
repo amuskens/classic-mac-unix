@@ -1750,6 +1750,7 @@ int main(int argc, char **argv)
 		}
 	} else if (tt && !strcmp(tt, "0"))
 		printf("macbox: TT window off (MACBOX_TT=0)\n");
+	MacboxSandboxMacOnlyFd(tt_fd);	// macbox-ns, macbox-init and the pty helper close it
 	MacboxSandboxInit(argc, argv);	// namespaces, shell helper, Landlock (docs/sandbox.md)
 
 	// RAM size
@@ -1778,6 +1779,7 @@ int main(int argc, char **argv)
 		}
 		close(tt_fd);
 		tt_fd = -1;
+		MacboxSandboxMacOnlyFd(-1);
 	}
 	// Mac RAM + ROM at address 0, contiguous
 	void *mem = mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
@@ -1835,9 +1837,14 @@ int main(int argc, char **argv)
 	}
 	close(rom_fd);
 	if (mapped) printf("macbox: private ROM patches over shared file pages\n");
-	if (macbox_tt_size)
-		printf("macbox: TT window %#x-%#x: Mac RAM from %u MB, ROM and PVSR without ATC misses\n",
-		       macbox_tt_base, macbox_tt_base + macbox_tt_size - 1, macbox_tt_base >> 20);
+	if (macbox_tt_size) {
+		// The TT maps all 16 MB. Past the PVSR area an access reads
+		// zeroes where it was a bus error without the window.
+		const uint32 used = RAMSize + ROM_MAX_SIZE + 0x10000, end = macbox_tt_base + macbox_tt_size;
+		printf("macbox: TT window %#x-%#x: Mac RAM %u-%u MB, ROM and PVSR without ATC misses;"
+		       " %#x-%#x is zeroed memory, not a bus error\n",
+		       macbox_tt_base, end - 1, macbox_tt_base >> 20, RAMSize >> 20, used, end - 1);
+	}
 
 	CPUIs68060 = false;
 	CPUType = detect_cpu();
