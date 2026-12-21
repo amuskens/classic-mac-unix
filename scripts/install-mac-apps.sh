@@ -2,7 +2,8 @@
 # Install the apple-linux Mac applications into a Mac disk: Linux Terminal
 # into "System Folder:Apple Menu Items" (the Apple menu), the Remote
 # Toolbox agent Linux Toolbox into "System Folder:Startup Items" (starts
-# with the Mac, runs in the background), and the PDF Printer driver into
+# with the Mac, runs in the background) and the System Folder (a private
+# Mac's startup application instead of the Finder), and the PDF Printer driver into
 # "System Folder:Extensions" (the Chooser lists it). Builds them first if
 # needed (tools/terminal/build.sh, tools/toolbox/build.sh,
 # tools/pdfprinter/build.sh).
@@ -64,6 +65,12 @@ install_into() { # raw image
     H hattrib -t APPL -c LTBX "$TBX_DEST:Linux Toolbox"
     echo "installed Linux Toolbox in $img:"
     H hls -l "$TBX_DEST" | grep -i "linux toolbox"
+    # A second copy in the System Folder: a private Mac (macbox-local) can
+    # boot with it as the startup application instead of the Finder
+    # (docs/app-macs.md). The Finder never launches it from there.
+    H hdel ":System Folder:Linux Toolbox" 2>/dev/null || true
+    H hcopy -m "$TBX" ":System Folder:Linux Toolbox"
+    H hattrib -t APPL -c LTBX ":System Folder:Linux Toolbox"
     H hdel "$PDF_DEST:PDF Printer" 2>/dev/null || true
     H hcopy -m "$PDF" "$PDF_DEST:PDF Printer"
     H hattrib -t PRER -c CPDF "$PDF_DEST:PDF Printer"

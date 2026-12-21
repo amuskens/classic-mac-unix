@@ -1502,7 +1502,10 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   as Downloads or Desktop brings only its own forks. Use a permanent local
   copy for larger folders and for programs that write beside themselves.
 * File > MacBox Settings controls RAM, depth, CPU priority and whether a shared app opens
-  in the main Finder Mac. Installed shortcuts use their private disk.
+  in the main Finder Mac. Installed shortcuts use their private disk. A
+  private MacBox starts its application without the Finder. Check **Start
+  with the Finder** for an application that needs the Finder (see
+  [App Macs](app-macs.md#private-macs-without-the-finder)).
 * Installers named Install, Setup (including longer names containing those
   words) and .sea files open as integrated windows on a private System 7
   disk. The hidden main Mac starts alongside Finder on systems with at

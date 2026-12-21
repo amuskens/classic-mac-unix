@@ -227,6 +227,58 @@ the global File menu and overlapping documents.
   launches the application. If a local copy is already running, System 7
   may send it the event directly.
 
+## Private Macs without the Finder
+
+A private MacBox (`macbox-local`, started by `desk-local` for a local or
+installed application) used to boot the Finder, then ask the Linux Toolbox
+agent to have the Finder launch the application. Now it boots with the
+agent as its startup application:
+
+- `scripts/install-mac-apps.sh` puts a second copy of the agent in the
+  System Folder (the startup application must be there). The copy in
+  Startup Items is unchanged and still runs when the Finder starts.
+- `make-hda.sh` checks the app base with hfsutils and writes
+  `/var/lib/macbox/appbase.shell` only if its System Folder holds the
+  agent. `macbox-local` passes `--startupapp "Linux Toolbox"` for `app` and
+  `installed` launches with a target, only on that fixed base. Installers,
+  disk images and CDs keep the Finder. **Start with the Finder** in the
+  application's MacBox Settings keeps the Finder for that installation (a
+  fifth number, 1, in `/var/lib/macbox-settings/UID-i-KEY`, read with
+  `desk box-finder UID i-KEY`). Root's `/etc/macbox/local-finder` keeps it
+  for every launch. Use the setting for an application that sends Apple
+  events to the Finder or needs a control panel.
+- The agent sees that `FinderName` names its own process. It opens the
+  applications in Startup Items (aliases resolved, never itself), as the
+  Finder does, so setup helpers such as Netscape Setup still run.
+  `mactool launch` calls `LaunchApplication` directly instead of sending an
+  open event to the Finder.
+- Once the target has been launched, the agent quits as soon as no
+  foreground process other than itself is left, so a helper that the
+  application starts keeps the Mac running. macbox sees the startup
+  application quit and ends the Mac (exit 80, section 1). If nothing is
+  launched within two minutes, the agent quits as well. The agent may be in
+  front for less than a second, so macbox counts the startup application
+  as running once any process has a menu bar, not only when it saw the
+  startup application in front.
+- Documents (`open REL` on the control FIFO) go to the launch's target,
+  never to the startup application.
+- Without the Finder, Apple menu items and control panels cannot be opened
+  through the agent. The agent sends those to the Finder, and the request
+  fails.
+
+`tools/appmacs/local-shell-test.py` runs SimpleText through `macbox-local`
+on the desktop both ways. QEMU q800, 48 MB, `-icount 6` (time from
+instructions executed, not a real Mac), guest seconds from the start of
+`macbox-local`:
+
+| | without the Finder | with the Finder |
+|---|---:|---:|
+| the agent answers `mactool ping` | 11.0 s | 13.7 s |
+| SimpleText's window on the desktop | 13.0 s | 16.3 s |
+
+In both modes a document in `~/Mac` opens in SimpleText, and Command-Q ends
+SimpleText, the Mac and `macbox-local`.
+
 ## 6. Opening documents across Macs
 
 From a built tree with QEMU, hfsutils, Retro68, the Quadra ROM and

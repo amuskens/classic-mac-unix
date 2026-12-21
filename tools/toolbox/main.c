@@ -1289,6 +1289,122 @@ static Boolean LaunchBlocked(FSSpec *spec)
 	return true;
 }
 
+/* ---------------------------------------------- shell of a private Mac */
+
+/* A Finder-launched private Mac (macbox-local, docs/app-macs.md) can boot
+   with this agent as its startup application instead of the Finder: a
+   second copy of it in the System Folder, named in the boot blocks by
+   macbox's "startupapp". Then there is no Finder to send launches to.
+   The agent opens Startup Items as the Finder would, launches the
+   requested application itself and quits once no other foreground
+   application is left. macbox sees the startup application quit and ends
+   the Mac (appmac_macbox.cpp). */
+
+static Boolean gShell;		/* FinderName names this process */
+static Boolean gLaunched;	/* something was launched: quit when it is gone */
+static long gShellSince;
+static short gShellGone;
+
+static Boolean ShellCheck(void)
+{
+	ProcessSerialNumber me;
+	ProcessInfoRec info;
+	Str31 name;
+	const unsigned char *finder = (const unsigned char *)0x2E0;	/* FinderName */
+	memset(&info, 0, sizeof info);
+	info.processInfoLength = sizeof info;
+	info.processName = name;
+	if (GetCurrentProcess(&me) || GetProcessInformation(&me, &info)) return false;
+	return finder[0] && finder[0] <= 15 && EqualString(name, finder, false, true);
+}
+
+static OSErr LaunchDirect(FSSpec *spec, Boolean target)
+{
+	LaunchParamBlockRec lp;
+	Boolean folder = false, alias = false;
+	OSErr err = ResolveAliasFile(spec, true, &folder, &alias);
+	if (!err && folder) err = paramErr;
+	if (err) return err;
+	memset(&lp, 0, sizeof lp);
+	lp.launchBlockID = extendedBlock;
+	lp.launchEPBLength = extendedBlockLen;
+	lp.launchControlFlags = launchContinue | launchNoFileFlags;
+	lp.launchAppSpec = spec;
+	err = LaunchApplication(&lp);
+	if (!err && target) gLaunched = true;
+	return err;
+}
+
+/* The Finder opens every item of Startup Items after it starts. Only
+   applications (and aliases of them) are opened here, never ourselves.
+   They do not count as the launched application: a setup helper that
+   quits before the application is launched does not end the Mac. */
+static void ShellStartupItems(void)
+{
+	short vol;
+	long dir;
+	CInfoPBRec pb;
+	Str63 name;
+	short i;
+	if (FindFolder(-32768, kStartupFolderType, false, &vol, &dir)) return;
+	for (i = 1; i <= 64; i++) {
+		FSSpec spec;
+		memset(&pb, 0, sizeof pb);
+		pb.hFileInfo.ioNamePtr = name;
+		pb.hFileInfo.ioVRefNum = vol;
+		pb.hFileInfo.ioDirID = dir;
+		pb.hFileInfo.ioFDirIndex = i;
+		if (PBGetCatInfoSync(&pb)) break;
+		if (pb.hFileInfo.ioFlAttrib & 16) continue;		/* a folder */
+		if (pb.hFileInfo.ioFlFndrInfo.fdCreator == 'LTBX') continue;
+		if (FSMakeFSSpec(vol, dir, name, &spec)) continue;
+		if (pb.hFileInfo.ioFlFndrInfo.fdType != 'APPL') {
+			Boolean folder = false, alias = false;
+			FInfo fi;
+			if (!(pb.hFileInfo.ioFlFndrInfo.fdFlags & 0x8000) ||	/* kIsAlias */
+			    ResolveAliasFile(&spec, true, &folder, &alias) || folder ||
+			    FSpGetFInfo(&spec, &fi) || fi.fdType != 'APPL' || fi.fdCreator == 'LTBX') continue;
+		}
+		Log(LaunchDirect(&spec, false) ? "Startup item failed to launch" : "Startup item launched");
+	}
+}
+
+/* Any other process that is not background-only? */
+static Boolean ShellOthers(void)
+{
+	ProcessSerialNumber psn;
+	ProcessInfoRec info;
+	psn.highLongOfPSN = 0;
+	psn.lowLongOfPSN = kNoProcess;
+	while (GetNextProcess(&psn) == noErr) {
+		if (IsMe(&psn)) continue;
+		memset(&info, 0, sizeof info);
+		info.processInfoLength = sizeof info;
+		if (GetProcessInformation(&psn, &info) == noErr && !(info.processMode & modeOnlyBackground))
+			return true;
+	}
+	return false;
+}
+
+/* From the event loop: quit when the launched applications are gone, or
+   when nothing was asked of this Mac for two minutes */
+static void ShellCheckDone(void)
+{
+	if (!gShell || gDone) return;
+	if (!gLaunched) {
+		if (TickCount() - gShellSince > 120L * 60) {
+			Log("Shell: nothing launched in 2 minutes; quitting");
+			gDone = true;
+		}
+		return;
+	}
+	if (ShellOthers()) { gShellGone = 0; return; }
+	if (++gShellGone >= 2) {
+		Log("Shell: the application quit; quitting");
+		gDone = true;
+	}
+}
+
 static void Serve(long len)
 {
 	if (!ParseRequest(len)) return;
@@ -1340,6 +1456,12 @@ static void Serve(long len)
 			return;
 		}
 		if (launch && LaunchBlocked(&spec)) return;
+		if (launch && gShell) {
+			OSErr err = LaunchDirect(&spec, true);
+			Log(err ? "Shell: launch failed" : "Shell: application launched");
+			ReplySend(err ? RTB_E_MAC : RTB_OK);
+			return;
+		}
 		/* Let the Finder resolve aliases, folders and desk accessories.
 		 * OpenDeskAcc alone only works from an active application's menu. */
 		OSType finder = 'MACS';
@@ -1527,8 +1649,14 @@ int main(void)
 	DrvSimple(RTB_CS_REGISTER, NULL, 0);
 	Log("Linux Toolbox 1.0 started");
 
+	gShell = ShellCheck();
+	if (gShell) {
+		Log("Shell: startup application (no Finder)");
+		gShellSince = TickCount();
+		ShellStartupItems();
+	}
 	/* launched from Startup Items, we may be in front: give it to the Finder */
-	{
+	else {
 		ProcessSerialNumber front;
 		if (RtbGetFrontProcess(&front) == noErr && IsMe(&front)) HandToFinder();
 	}
@@ -1540,6 +1668,7 @@ int main(void)
 			DoEvent(&ev);
 		Poll();
 		OpenDocsCheck();
+		ShellCheckDone();
 	}
 	DrvSimple(RTB_CS_GOODBYE, NULL, 0);
 	return 0;
