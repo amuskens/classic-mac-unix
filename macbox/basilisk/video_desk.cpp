@@ -59,10 +59,11 @@ static bool desk_clip;
 
 static int desk_fd = -1;
 
-void DeskPlayback(const desk_pcm &block)
+// False when the block was not queued (no desktop, or its socket full).
+bool DeskPlayback(const desk_pcm &block)
 {
-	if (desk_fd >= 0)
-		send(desk_fd, &block, sizeof block, MSG_DONTWAIT | MSG_NOSIGNAL);
+	return desk_fd >= 0 &&
+		send(desk_fd, &block, sizeof block, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof block;
 }
 extern void DeskCapture(const desk_pcm &block);
 // sf_macbox.cpp: native Standard File answers from the desktop
@@ -91,13 +92,19 @@ static int desk_input_held;
 bool DeskIdleWait(uint32 head, M68kRegisters *r)
 {
 	extern bool MacboxForegroundWait(M68kRegisters *);
+	extern bool MacboxSoundWait(M68kRegisters *);
+	extern bool SoundActive(void);
 	static uint32 last_head;
 	static unsigned repeats;
 	const bool background = __atomic_load_n(&desk_background, __ATOMIC_RELAXED);
 	if (!head || !background || head != last_head) {
 		last_head = head;
 		repeats = 0;
-		return !head && (background || !MacboxForegroundWait(r));
+		if (head) return false;
+		// A playing sound needs every 60 Hz interrupt, in front or behind:
+		// wait for the next tick instead of Basilisk's fixed 10 ms sleep.
+		if (SoundActive() && MacboxSoundWait(r)) return false;
+		return background || !MacboxForegroundWait(r);
 	}
 	if (++repeats < 4) return false;
 	repeats = 0;

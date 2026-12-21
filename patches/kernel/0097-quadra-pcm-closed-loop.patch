@@ -1,0 +1,319 @@
+Subject: [PATCH] m68k/mac: feed quadra-pcm in a closed loop with a two-block lead
+
+The open-loop feed of patch 0082 moves RATE/HZ samples a jiffy and never
+makes up a shortfall. The ASC FIFO's lead swings between 0 and 6.7 ms,
+so a softirq run one jiffy late, or a desktop write that arrives one
+block late, plays as a gap.
+
+feed_mode 1 (the new default) keeps an estimate of what the FIFO holds:
+each run subtracts RATE * (jiffies elapsed) / HZ, so a late run is
+charged for its real lateness, then tops the FIFO up to lead_samples
+(768, 34.8 ms; clamped to 368..960, the FIFO holds 1024). The FIFO
+status register (0x804, clear-on-read; MAME asc.cpp: bit 0 below half,
+bit 1 full or empty) only corrects the estimate; pcm_irq now keeps what
+it reads for the timer. The status and the interrupt are unverified on
+a real EASC, so the feed never depends on them: a "full" reading raises
+the estimate no higher than the lead, and the counters show what the
+chip reports.
+
+Playback starts once two blocks are queued, or two jiffies after the
+first write, and writes the lead at once. When the queue runs dry the
+last sample is held to half the lead, so the FIFO never empties (which
+may click), and the chip is stopped only after 300 ms without data
+instead of 30 ms, so short gaps no longer reset the chip with a pop.
+Added latency: about 18 ms.
+
+feed_mode and lead_samples are writable by root in
+/sys/module/quadra_pcm/parameters/ and apply from the next start of
+playback; feed_mode 0 restores the 0082 feed exactly. New read-only
+counters: padded_samples, half_empty, empty_seen, full_seen.
+
+--- a/arch/m68k/mac/quadra_pcm.c
++++ b/arch/m68k/mac/quadra_pcm.c
+@@ -49,6 +49,47 @@
+ module_param_named(rejected, stat_rejected, uint, 0444);
+ module_param_named(max_queued, stat_max_queued, uint, 0444);
+ 
++/* Feed modes, in /sys/module/quadra_pcm/parameters/ (root may change
++ * them at run time; a change takes effect at the next start of
++ * playback). feed_mode 0 is the open-loop feed of patch 0082 (feed_open): one tick's worth
++ * of samples per run, a shortfall never made up. feed_mode 1 (default)
++ * keeps an estimate of what the ASC FIFO holds and tops it up to
++ * lead_samples on every run, so a late run or a late desktop write
++ * costs latency instead of a gap. lead_samples is clamped to
++ * LEAD_MIN..LEAD_MAX (17..44 ms at 22050 Hz); the FIFO holds 1024. */
++#define LEAD_MIN BLOCK
++#define LEAD_MAX 960
++#define FIFO_SIZE 1024
++static int feed_mode = 1;
++static unsigned int lead_samples = 768;
++module_param(feed_mode, int, 0644);
++module_param(lead_samples, uint, 0644);
++
++/* Closed-loop state. level: samples the ASC FIFO is estimated to hold
++ * after the last run; level_jiffies: when. The estimate falls by
++ * RATE / HZ a jiffy, by the jiffies actually elapsed, so a late
++ * softirq is charged for its real lateness. drain_fraction carries the
++ * remainder. irq_status collects the clear-on-read FIFO status read by
++ * pcm_irq so that feed() still sees it. */
++static bool closed_loop;
++static unsigned int level, drain_fraction;
++static unsigned long level_jiffies, first_write, pad_since;
++static u8 irq_status, last_sample = 0x80;
++
++/* More counters, closed loop only (read-only, wrap at 2^32).
++ * padded_samples: copies of the last sample written because the queue
++ * ran dry while the FIFO needed samples (a held level, not a click).
++ * half_empty: runs that found the FIFO had fallen below half (it was
++ * fed more than about 1.6 ms late); empty_seen: runs that found it had
++ * run empty. full_seen: runs that found it full after writing. The
++ * status register is from MAME's model and is unverified on a real
++ * EASC; nothing depends on it, it only corrects the estimate. */
++static unsigned int stat_padded, stat_half_empty, stat_empty, stat_full;
++module_param_named(padded_samples, stat_padded, uint, 0444);
++module_param_named(half_empty, stat_half_empty, uint, 0444);
++module_param_named(empty_seen, stat_empty, uint, 0444);
++module_param_named(full_seen, stat_full, uint, 0444);
++
+ static void stop_pcm(void)
+ {
+ 	if (playing) {
+@@ -58,24 +99,40 @@
+ 	}
+ }
+ 
+-static void feed(struct timer_list *timer)
++static void start_pcm(void)
+ {
+-	unsigned int i, n;
++	old_volume = asc[0x806];
++	asc[0x801] = 0;
++	asc[0x807] = 2;
++	asc[0x802] = 2;
++	asc[0x806] = 0xbc;
++	asc[0x801] = 1;
++	asc[0x803] = 0x80;
++	asc[0x803] = 0;
++	playing = true;
++	stat_starts++;
++}
++
++/* Mirror mono to both hardware channels. */
++static void put_samples(const u8 *buf, unsigned int n)
++{
++	unsigned int i;
++
++	for (i = 0; i < n; i++) {
++		asc[0] = buf[i];
++		asc[0x400] = buf[i];
++	}
++}
++
++static void feed_open(struct timer_list *timer)
++{
++	unsigned int n;
+ 	u8 buf[BLOCK];
+ 
+ 	if (!playing) {
+-		old_volume = asc[0x806];
+-		asc[0x801] = 0;
+-		asc[0x807] = 2;
+-		asc[0x802] = 2;
+-		asc[0x806] = 0xbc;
+-		asc[0x801] = 1;
+-		asc[0x803] = 0x80;
+-		asc[0x803] = 0;
+-		playing = true;
++		start_pcm();
+ 		fraction = 0;
+ 		n = BLOCK;
+-		stat_starts++;
+ 	} else {
+ 		fraction += RATE;
+ 		n = fraction / HZ;
+@@ -99,17 +156,157 @@
+ 		}
+ 	} else {
+ 		empty_ticks = 0;
+-		/* Mirror mono to both hardware channels. */
+ 		n = kfifo_out(&samples, buf, min_t(unsigned int, n, BLOCK));
+-		for (i = 0; i < n; i++) {
+-			asc[0] = buf[i];
+-			asc[0x400] = buf[i];
+-		}
++		put_samples(buf, n);
+ 	}
+-	/* Linux 6.18 rounds wheel deadlines up one tick. Rearm for
+-	 * the next tick, keeping the FIFO supplied at RATE per second. */
+ 	mod_timer(timer, jiffies);
++}
++
++/* Write up to want samples from the queue; returns how many. */
++static unsigned int write_queued(unsigned int want)
++{
++	unsigned int n, done = 0;
++	u8 buf[BLOCK];
++
++	while (done < want) {
++		n = kfifo_out(&samples, buf, min_t(unsigned int, want - done, BLOCK));
++		if (!n)
++			break;
++		put_samples(buf, n);
++		last_sample = buf[n - 1];
++		done += n;
++	}
++	return done;
++}
++
++static u8 take_status(void)
++{
++	unsigned long flags;
++	u8 status;
++
++	local_irq_save(flags);
++	status = asc[0x804] | irq_status;
++	irq_status = 0;
++	local_irq_restore(flags);
++	return status;
++}
++
++/* A half-empty flag read after writing still matters to the next run. */
++static void keep_status(u8 status)
++{
++	unsigned long flags;
++
++	local_irq_save(flags);
++	irq_status |= status;
++	local_irq_restore(flags);
+ }
++
++static void feed_closed(struct timer_list *timer)
++{
++	unsigned long now = jiffies, elapsed;
++	unsigned int lead = clamp_t(unsigned int, READ_ONCE(lead_samples), LEAD_MIN, LEAD_MAX);
++	unsigned int played, want, got, queued;
++	u8 status;
++
++	if (!playing) {
++		/* Prefill: start with two blocks queued, or two jiffies
++		 * after the first write, so the first block does not run
++		 * dry while the desktop's second one is on its way. */
++		if (kfifo_len(&samples) < 2 * BLOCK && time_before(now, first_write + 2)) {
++			mod_timer(timer, now);
++			return;
++		}
++		start_pcm();
++		(void)take_status();
++		level = 0;
++		drain_fraction = 0;
++		pad_since = 0;
++		last_sample = 0x80;
++	} else {
++		elapsed = now - level_jiffies;
++		if (elapsed > 1) {
++			stat_late++;
++			stat_lost += elapsed - 1;
++		}
++		if (elapsed > HZ)
++			elapsed = HZ;
++		drain_fraction += RATE * elapsed;
++		played = drain_fraction / HZ;
++		drain_fraction %= HZ;
++		level = level > played ? level - played : 0;
++		/* Correct the estimate from the FIFO status since the last
++		 * read: bit 0, it fell below half; bit 1 with bit 0, it ran
++		 * empty (MAME's asc.cpp). The level only falls between
++		 * runs, so it is at most what the status proves. */
++		status = take_status();
++		if ((status & 3) == 3) {
++			stat_empty++;
++			level = 0;
++		} else if ((status & 1) && level >= FIFO_SIZE / 2) {
++			stat_half_empty++;
++			level = FIFO_SIZE / 2 - 1;
++		}
++	}
++	level_jiffies = now;
++	stat_ticks++;
++	want = level < lead ? lead - level : 0;
++	queued = kfifo_len(&samples);
++	if (queued < want) {
++		stat_starved++;
++		stat_short += want - queued;
++	}
++	got = write_queued(want);
++	level += got;
++	if (queued) {
++		pad_since = 0;
++	} else if (!pad_since) {
++		pad_since = now | 1;
++	} else if (now - pad_since >= HZ * 3 / 10) {
++		/* 300 ms with nothing to play: the stream has ended. A
++		 * short gap no longer resets the chip (a pop) and restarts. */
++		stop_pcm();
++		return;
++	}
++	/* The queue ran dry: hold the last level so the FIFO never empties
++	 * (an empty FIFO may click), but only to half the lead, so a late
++	 * block adds as little delay as possible. */
++	if (level < lead / 2) {
++		unsigned int pad = lead / 2 - level, i;
++
++		for (i = 0; i < pad; i++) {
++			asc[0] = last_sample;
++			asc[0x400] = last_sample;
++		}
++		stat_padded += pad;
++		level += pad;
++	}
++	/* bit 1 without bit 0 right after writing: by MAME's model the
++	 * FIFO is full. That is unverified on a real EASC, so it only
++	 * raises the estimate to the lead (no write next run) and never
++	 * to the full FIFO, which would starve the feed for two jiffies
++	 * if the bit means something else. */
++	status = take_status();
++	if (status & 1)
++		keep_status(1);
++	if ((status & 3) == 2) {
++		stat_full++;
++		if (level < lead)
++			level = lead;
++	}
++	mod_timer(timer, now);
++}
++
++static void feed(struct timer_list *timer)
++{
++	if (!playing)
++		closed_loop = READ_ONCE(feed_mode) == 1;
++	/* Linux 6.18 rounds wheel deadlines up one tick. Each mode rearms
++	 * for the next tick with mod_timer(jiffies). */
++	if (closed_loop)
++		feed_closed(timer);
++	else
++		feed_open(timer);
++}
+ static DEFINE_TIMER(pump, feed);
+ 
+ static ssize_t pcm_write(struct file *file, const char __user *data,
+@@ -127,6 +324,8 @@
+ 		mutex_unlock(&writer);
+ 		return -EAGAIN;
+ 	}
++	if (!playing && !timer_pending(&pump))
++		first_write = jiffies;
+ 	kfifo_in(&samples, block, len);
+ 	stat_blocks++;
+ 	if (kfifo_len(&samples) > stat_max_queued)
+@@ -169,8 +368,9 @@
+ static irqreturn_t pcm_irq(int irq, void *data)
+ {
+ 	/* Acknowledge the ASC FIFO interrupt even when the timer is
+-	 * draining the last few samples. */
+-	(void)asc[0x804];
++	 * draining the last few samples. The read clears the status, so
++	 * keep it for feed()'s closed loop. */
++	irq_status |= asc[0x804];
+ 	return IRQ_HANDLED;
+ }
+ 

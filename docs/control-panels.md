@@ -35,10 +35,103 @@ disk. A disposable QEMU overlay loses changes when discarded.
   the main Mac share its scheduler priority.
 
 A dedicated MacBox Space temporarily uses **Favor foreground**. The active
-MacBox runs at nice −2. The desktop input loop stays ahead at −3 and
-briefly rises to −8 during mouse movement. Opening Mission Control or
-switching to another Space lowers the MacBox to +15. Returning the MacBox
-to windowed mode restores its saved preference.
+MacBox runs at nice −3 while its Space is shown (−2 with Favor foreground
+in a window). The desktop input loop stays ahead at −5 and briefly rises
+to −8 during mouse movement. Opening Mission Control or switching to
+another Space lowers the MacBox to +15. Returning the MacBox to windowed
+mode restores its saved preference.
+
+### Sound priority
+
+While a MacBox plays sound, the threads that carry it move up desk's
+ladder. The `macbox-tick` thread, which times the 60 Hz interrupt in
+which the Mac's Sound Manager mixes, goes one step above that Mac's
+emulation thread. It also gets a 0.3 ms scheduler slice: shorter than the
+kernel's 0.7 ms default, so it runs as soon as it wakes instead of
+waiting out a busy thread's slice (up to a 10 ms tick on the Quadra), but
+longer than desk's 0.2 ms, so it never cuts ahead of desk. The tick
+thread uses almost no CPU, so this changes how fast it runs, not how
+much. The emulation thread, where the mixer runs, goes one step up unless
+it is already on the active Mac's high rungs (Favor foreground, full
+screen); it keeps the default slice. Only the active Mac's tick thread is
+raised. A Mac behind keeps its tick thread at its launch value (0),
+where all of a Mac's helper threads run, and desk never lowers it. Blocks
+of pure silence do not count as playing. One second after the last
+sound, everything drops back. The steps make one ladder (nice values;
+lower runs first):
+
+| MacBox | silent | playing: emulation | playing: `macbox-tick` |
+|---|---|---|---|
+| desktop server (`desk`) | −5 (−8 during mouse movement) | | |
+| active, full screen in its own Space | −3 | −3 | −4 |
+| active, Favor foreground or a Space | −2 | −2 | −3 |
+| active, Balanced | +2 | +1 | −1 |
+| sshd, Wi-Fi, other Mac threads | 0 | | |
+| behind, Balanced | +10 | +9 | 0 (unchanged) |
+| behind, Favor foreground or a Space | +15 | +14 | 0 (unchanged) |
+
+A full-screen game that plays sound all the time is therefore the most
+favoured work on the machine after desk itself, and its sound thread is
+just under desk. Only one Mac is active. A Mac behind stays at least
+seven steps below the active Mac even while it plays, and its tick
+thread stays below the active Mac's raised tick thread, so its sound gets
+spare time but never time the front Mac needs. Nothing runs real-time, so
+sshd and the Wi-Fi helper at 0 keep their share. The table and its rules
+are in `desktop/src/mac_priority.h` and tested on the host
+(`make -C desktop test`).
+
+The ladder runs only while desk really holds −5. If desk could not set
+its own priority (started at another nice, or refused by the kernel), the
+ladder stays off, so no Mac can rank level with or above desk. To compare,
+create `/etc/desk/no-sound-priority` (or start desk with
+`DESK_NO_SOUND_PRIORITY` set). Within a second the sound steps, the tick
+slice and the full-screen step are off and the Macs return to the values
+before them. desk's own −5 returns to −3 only at desk's next start;
+removing the file again turns the ladder back on only if desk started
+without it. The SIGUSR1 stats line `sound priority:` shows desk's
+intended, starting and current nice, and counts sound rungs applied and
+dropped and Macs without a named tick thread (an older macbox).
+
+#### Review decisions
+
+Two reviews (correctness; security and CPU cost) checked this work before
+it ran on a Quadra. Fixed: the slice was 1 ms, longer than the default,
+so it delayed the sound threads instead of hurrying them; the tick thread
+sat level with its main thread and was lowered behind; the ladder could
+rank a Mac above desk when desk had not reached −5; the end of a launch
+boost could reset a raised tick thread; silent blocks held the rung; the
+counters counted rungs never applied; and a "FIFO full" reading in the
+Quadra driver (patch 0097) set the level estimate to the whole FIFO,
+which would starve the feed if the real EASC uses that bit differently,
+so it now raises the estimate only to the lead. Not changed, with reasons:
+
+- **The tick thread is found by its name.** Another process of the same
+  user can rename a thread of that Mac to `macbox-tick`, and a thread id
+  can be reused between the check and the change. Either way the thread
+  gets only that Mac's own rung, never real-time and never above desk;
+  the reuse needs a full PID wrap within microseconds; and the launch
+  boost already works the same way. Having macbox report the tid over the
+  desk socket would need a protocol change in both programs.
+- **MacBox treats an open sound channel as sound.** While a channel is
+  open, even silent, a Mac waits for every 60 Hz tick. Before this work it
+  slept a fixed 10 ms instead (about 50 wakeups a second); neither case
+  gets the long foreground wait. In QEMU, HyperCard 1.2.5 keeps a channel
+  open from launch: its `sound:` line read `pulls 7396 ... empty 7374
+  ... sent 0`. The mixer returns no frames rather than silent ones, so
+  nothing reaches desk and the ladder stays down; an empty pull now also
+  ends that interrupt's pulls. Waking 60 instead of 50 times a second in
+  that state was kept: telling a silent channel from a starting sound
+  would need the wait to guess.
+- **The Quadra driver pads for up to 300 ms after a stream ends.** That
+  is about 10 ms of CPU per sound end, only after sound. Stopping the pad
+  sooner would let the FIFO run empty, which may click on a real EASC; it
+  is kept until that is heard on the Quadra.
+- **desk's own nice moves from −3 to −5.** desk can take more CPU from a
+  front Mac while it composites. Speedometer is to be measured on the
+  Quadra with the ladder on and off (`/etc/desk/no-sound-priority`,
+  restart desk) before this is kept.
+- **The clock is read on every sound pull even with pacing off.** About
+  60 calls a second while sound plays, under 0.1% of the CPU.
 
 These settings change how Linux divides CPU time when several tasks need
 it. A busy MacBox can use spare CPU time. No mode reserves a fixed percentage
@@ -224,10 +317,75 @@ opened the device. It cannot confirm that the physical speaker works.
 
 The root desktop writes 368-byte blocks of unsigned mono audio at
 22,050 Hz to `/dev/quadra-pcm`. The driver mirrors samples to both
-channels, feeds the FIFOs on timer ticks and stops when the queue drains.
-Slow producers can cause gaps. This output path supports neither
-physical microphone capture nor direct Mac application register access.
-The `copland-audio` boot option selects the QEMU bridge instead.
+channels and feeds the FIFOs on timer ticks. This output path supports
+neither physical microphone capture nor direct Mac application register
+access. The `copland-audio` boot option selects the QEMU bridge instead.
+
+Each stage keeps sound going through short delays. Each has its own off
+switch for comparisons on the hardware:
+
+- **MacBox.** The Mac's Sound Manager is pulled from its 60 Hz
+  interrupt. While a sound plays, an idle Mac waits for the next tick
+  instead of sleeping a fixed 10 ms (about 20 ms on this kernel), which
+  let ticks merge and lost about ten blocks a second. Blocks follow the
+  sample clock (59.92 a second), not the tick (60.15). After a late
+  interrupt the owed blocks, at most three, are made at once; an empty
+  pull ends them, so a channel held open in silence (HyperCard keeps one)
+  costs one mixer call per interrupt.
+  `MACBOX_SOUND_WAIT=0` or `/etc/macbox/no-sound-wait` turns the wait
+  off. `MACBOX_AUDIO_PACE=0` or `/etc/macbox/no-audio-pace` returns to
+  one block per interrupt. Both are read when the Mac starts.
+- **Desktop.** After a pause the first block waits up to 20 ms for a
+  second, and both are written back to back. A block that is due is
+  mixed before the screen is composited as well as after.
+  `/etc/desk/no-sound-prefill` turns both off within a second.
+- **Driver.** The driver estimates how much the chip's FIFO holds, from
+  the time since the last run, and tops it up to `lead_samples` (768,
+  35 ms) on every timer run. A late run or a late block then costs
+  latency instead of a gap. Playback starts with two blocks queued.
+  When the queue runs dry, the last sample is held. The chip stops only
+  after 300 ms without sound, so short pauses do not pop. Total output
+  latency is about 50 to 70 ms. As root,
+  `echo 0 > /sys/module/quadra_pcm/parameters/feed_mode` restores the
+  older feed from the next start of playback. `lead_samples` takes
+  368 to 960.
+
+To find where choppy sound loses samples, play a sustained sound and
+read three sets of counters twice, a known time apart. All count from
+start and wrap at 2^32, so subtract the readings.
+
+- **MacBox** (`kill -USR2 PID`, the line `sound:` in
+  `/var/log/macbox.log`): `pulls` are 60 Hz interrupts while a source
+  plays. `late` counts interrupts more than 1.5 periods after the last,
+  `missed blocks` the periods they skipped, `max gap` the worst gap. With
+  pacing on, those blocks are still made afterwards: `pace extra` counts
+  blocks beyond one at an interrupt, `skipped` interrupts that owed none
+  (about one every 4.3 s), `debt dropped` frames forgiven after a stall
+  longer than 50 ms. `empty` and `partial` are pulls that produced no or
+  fewer than 368 frames. `sent` blocks reached the desktop socket,
+  `refused` did not. `sound wait` counts waits for the next tick,
+  `timeouts` waits that hit the 33 ms failsafe, and `ready` waits ended at
+  once by a pending interrupt.
+- **Desktop** (`kill -USR1 $(pidof desk)`, the line `sound:` in
+  `desk.log`): `mixed` guest blocks, `dropped (queue full)` blocks
+  arriving while a Mac already had three queued, `gaps` mixer ticks
+  without a block right after one with a block, `late ticks` more than
+  17 ms behind the sample clock (`max` the worst), `resyncs` clock resets
+  after 50 ms behind. `written` and `refused` are blocks the driver took
+  or refused with EAGAIN.
+- **Driver** (`grep . /sys/module/quadra_pcm/parameters/*`): `ticks`
+  timer runs while playing, `late_ticks` and `lost_jiffies` runs that
+  came more than one jiffy late, `starved_ticks` and `short_samples`
+  runs that found too few samples queued (each stream end counts once),
+  `rejected` full-queue writes, `max_queued` the deepest queue. With
+  `feed_mode` 1, `padded_samples` counts held samples written because
+  the queue ran dry, and `half_empty` and `empty_seen` count runs that
+  found the FIFO had fallen below half or run empty. `full_seen` counts
+  runs that found it full. Those three read the FIFO status register as
+  MAME models it, which is unverified on a real EASC.
+
+Late MacBox pulls with few desktop gaps point at the Mac thread,
+desktop late ticks at desk, and driver late ticks at the kernel timer.
 
 After building an HDA, run
 `python3 tools/desktop/quadra-sound-test.py PATH/HD30_512.hda` with
