@@ -347,6 +347,8 @@ static const struct { int code, delay; } spring_events[] = {
 };
 enum { SPRING_DONE = sizeof spring_events / sizeof spring_events[0] };
 static int spring_stage, spring_x, spring_y, spring_trash, finder_scroll;
+#define DRAG_SCROLL_MS 100
+static uint32_t drag_scroll_due;
 static uint32_t spring_due;
 /* A spring-loaded Finder window changes focus without ending the source
  * drag. All other focus changes still balance the old client's input. */
@@ -2764,8 +2766,13 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 		Dock d;
 		if (show_dock() && wm_ptr_y >= wm_screen->h - 47 &&
 		    (dock_layout(&d), rect_contains(d.box, wm_ptr_x, wm_ptr_y))) {
-			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6)
+			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6) {
 				ev.value = hit == d.n - 1 ? DESK_DROP_TRASH : DESK_DROP_DOCK;
+				/* Name the Finder's own pin under the pointer, so documents
+				 * dropped on it open with that application. */
+				if (ev.value == DESK_DROP_DOCK && hit >= 0 && hit < d.n && d.items[hit].pin >= 0)
+					ev.ch = d.items[hit].pin + 1;
+			}
 		} else if (target && target->cl == w->cl && rect_contains(target->content, wm_ptr_x, wm_ptr_y)) {
 			ev.value = target->id;
 			ev.x = wm_ptr_x - target->content.x0;
@@ -4288,6 +4295,10 @@ int wm_timeout(uint32_t now)
 		int d = (int)(spring_due - now);
 		if (d < t) t = d < 0 ? 0 : d;
 	}
+	if (tracking == TR_CONTENT && spring_stage && !finder_scroll && track_win && (track_win->flags & DESK_WF_FINDER)) {
+		int d = (int)(drag_scroll_due - now);
+		if (d < t) t = d < 0 ? 0 : d;
+	}
 	if (tracking == TR_CONTENT && context.id && context.flags) {
 		int d = (int)(context.time + DOCK_HOLD_MS - now);
 		if (d < t) t = d < 0 ? 0 : d;
@@ -4341,6 +4352,16 @@ void wm_tick(uint32_t now)
 	}
 	if (tracking == TR_CONTENT && context.id && context.flags &&
 	    (int)(now - context.time) >= DOCK_HOLD_MS) context_open();
+	/* Folder windows scroll while a drag is held at their edge. The
+	 * Finder decides from the position; the desktop only keeps time. */
+	if (tracking == TR_CONTENT && spring_stage && !finder_scroll && (track_win->flags & DESK_WF_FINDER) &&
+	    (int)(now - drag_scroll_due) >= 0) {
+		drag_scroll_due = now + DRAG_SCROLL_MS;
+		Win *t = window_at(wm_ptr_x, wm_ptr_y);
+		if (t && t->cl == track_win->cl && (t->flags & DESK_WF_FINDER) && !(t->flags & DESK_WF_DESKTOP) &&
+		    rect_contains(t->content, wm_ptr_x, wm_ptr_y))
+			send_mouse(track_win, DESK_EV_MOUSE_MOVE, DESK_DRAG_SCROLL, now);
+	}
 	if (tracking == TR_CONTENT && spring_stage && spring_stage < SPRING_DONE &&
 	    (int)(now - spring_due) >= 0) {
 		int event = spring_events[spring_stage].code;

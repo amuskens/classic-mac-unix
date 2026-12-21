@@ -9,6 +9,7 @@
 #include "../../tools/terminal/vt.h"
 #include "clip.h"
 #include "deskc.h"
+#include "prefs.h"
 #include "wm.h"
 #include "finder_mac.h"
 #include "netshare.h"
@@ -93,9 +94,19 @@ static void refresh_pins(void);
 static DeskConn conn;
 static char home[FIND_PATH], trash[FIND_PATH], share[FIND_PATH], desktop[FIND_PATH];
 static char recents[FIND_PATH], searches[FIND_PATH];	/* ~/.recent, ~/.search */
+/* Label backgrounds: the Labels panel's colours, halfway to white so
+ * black names stay readable. Entry 0 is unlabelled. */
 static int colors[8];
-static const char *labels[] = {"None", "Essential", "Hot",	 "In Progress",
-			       "Cool", "Personal",  "Project 1", "Project 2"};
+static void label_colors(void)
+{
+	colors[0] = palette_nearest(255, 255, 255);
+	for (int n = 1; n < 8; n++) {
+		uint8_t rgb[3];
+		prefs_label_rgb(n, rgb);
+		colors[n] = palette_nearest((rgb[0] + 255) / 2, (rgb[1] + 255) / 2, (rgb[2] + 255) / 2);
+	}
+}
+static const char *label_text(int n) { return n ? prefs_label_name(n) : "None"; }
 static const char *base(const char *p) { return strrchr(p, '/') + 1; }
 static int below(const char *p, const char *dir)
 {
@@ -895,10 +906,10 @@ static void draw_sidebar(View *v, Surface *s)
 		}
 		const char *p = side_path(side_rows[k].cmd);
 		int here = p && !strcmp(p, v->path) && !(side_rows[k].cmd == F_HD) == !v->volume;
-		if (here) gfx_fill(s, rect_make(1, y, L - 3, side_row_h()), C_BLACK);
+		if (here) gfx_fill(s, rect_make(1, y, L - 3, side_row_h()), C_SELECT);
 		char name[256];
 		finder_fit(name, side_rows[k].name, L - 20);
-		finder_label(s, 14, y + 12, name, here ? C_WHITE : C_BLACK);
+		finder_label(s, 14, y + 12, name, here ? gfx_select_ink() : C_BLACK);
 	}
 }
 
@@ -1041,7 +1052,8 @@ static void draw_region(View *v, Rect dirty)
 		if (rect_empty(rect_isect(r, s->clip)))
 			continue;
 		int highlighted = i->selected || v->hover == n+1;
-		int fg = highlighted ? C_WHITE : C_BLACK, bg = highlighted ? C_BLACK : colors[i->label];
+		/* Selections use the Appearance panel's highlight colour. */
+		int fg = highlighted ? gfx_select_ink() : C_BLACK, bg = highlighted ? C_SELECT : colors[i->label];
 		if (gfx_screen_bits == 1 && !highlighted) bg = C_WHITE;
 		char label[256];
 		const char *shown = display_name(i, label);
@@ -1062,7 +1074,7 @@ static void draw_region(View *v, Rect dirty)
 				field_text(s, cols.size, y, scaled(56), text, fg);
 			}
 			if (cols.kind >= 0) {
-				const char *k = v->mode == F_LABEL ? labels[i->label] : kind(i);
+				const char *k = v->mode == F_LABEL ? label_text(i->label) : kind(i);
 				char where[FIND_PATH];
 				if (results_view(v) && S_ISLNK(i->st.st_mode) && link_folder(v, i, where)) k = where;
 				field_text(s, cols.kind, y, scaled(85), k, fg);
@@ -1380,6 +1392,79 @@ static void import_item(View *v, const char *action, const char *path)
 	import_with(v, action, path, NULL);
 }
 
+/* Open the document at p with target: a MacBox profile, an installed
+ * launcher or a Mac program (as handler_path resolves them). */
+static void open_with_app(View *v, const char *p, const char *target)
+{
+	if (below(target, PROFILES) && below(p, share)) {
+		struct desk_open req = {.h = {DESK_OPEN, sizeof req, 0}};
+		if (strlen(p) >= sizeof req.path) {
+			message(v, "This document path is too long.");
+			return;
+		}
+		strcpy(req.app, base(target));
+		strcpy(req.path, p);
+		if (send(conn.fd, &req, sizeof req, MSG_NOSIGNAL) < 0) failure(v);
+	} else import_with(v, "document", p, target);
+}
+
+/* Whether path (aliases already followed) is an application that can
+ * open documents: a startup profile, a launcher or a Mac program. */
+static int app_path_ok(const char *path)
+{
+	struct stat st;
+	MacInfo m = {0};
+	if (lstat(path, &st)) return 0;
+	if (S_ISREG(st.st_mode) && !below(path, PROFILES)) mac_info(path, &st, &m);
+	int ok = below(path, PROFILES) ? document_profile(path, &st, m.creator)
+	                               : S_ISREG(st.st_mode) && (launcher(base(path)) || !memcmp(m.type, "APPL", 4));
+	free(m.icon);
+	return ok;
+}
+
+/* An application icon that can take dropped documents: its launchable
+ * path in target (aliases followed), or 0. */
+static int drop_app(View *to, Item *i, char *target)
+{
+	MacInfo m = {0};
+	if (!i->app || S_ISDIR(i->st.st_mode) || path_of(to, i, target)) return 0;
+	int ok = !S_ISLNK(i->st.st_mode) || resolve_app(target, &m, NULL);
+	free(m.icon);
+	return ok && app_path_ok(target);
+}
+
+static int selection_has_documents(View *v)
+{
+	for (int k = 0; k < v->count; k++) {
+		Item *i = v->items + k;
+		char p[FIND_PATH];
+		FindType type;
+		if (i->selected && !path_of(v, i, p) && S_ISREG(i->st.st_mode) && !application(p, &i->mac) &&
+		    document_type(p, i, &type)) return 1;
+	}
+	return 0;
+}
+
+/* Documents dropped on an application open with it; folders and other
+ * applications in the selection are left alone. */
+static void drop_on_app(View *v, const char *app)
+{
+	int opened = 0, skipped = 0;
+	for (int k = 0; k < v->count; k++) {
+		Item *i = v->items + k;
+		char p[FIND_PATH];
+		FindType type;
+		if (!i->selected) continue;
+		if (path_of(v, i, p) || !S_ISREG(i->st.st_mode) || application(p, &i->mac) || !document_type(p, i, &type)) {
+			skipped++;
+			continue;
+		}
+		open_with_app(v, p, app);
+		opened++;
+	}
+	if (!opened && skipped) message(v, "Only documents can be opened with an application.");
+}
+
 /* 0 keeps Finder's built-in fallback, 1 handled, 2 explicit text viewer. */
 static int open_document(View *v, const Item *i, const char *p)
 {
@@ -1408,16 +1493,7 @@ static int open_document(View *v, const Item *i, const char *p)
 		message(v, "The selected application is unavailable.\nReconnect its disk or change Open with\nin Get Info.");
 		return 1;
 	}
-	if (below(target, PROFILES) && below(p, share)) {
-		struct desk_open req = {.h = {DESK_OPEN, sizeof req, 0}};
-		if (strlen(p) >= sizeof req.path) {
-			message(v, "This document path is too long.");
-			return 1;
-		}
-		strcpy(req.app, base(target));
-		strcpy(req.path, p);
-		if (send(conn.fd, &req, sizeof req, MSG_NOSIGNAL) < 0) failure(v);
-	} else import_with(v, "document", p, target);
+	open_with_app(v, p, target);
 	return 1;
 }
 
@@ -2483,9 +2559,24 @@ static void spring_mark(View *to, int index)
 	}
 }
 
+/* Holding a drag in the 16 pixels at the top or bottom of a folder's
+ * items scrolls it a row at a time (DESK_DRAG_SCROLL every 100 ms). */
+static void drag_scroll(View *to, int y)
+{
+	if (!to || to == views || to->dialog) return;
+	int top = heading(to), end = bottom(to), was = to->scroll;
+	if (y >= top && y < top + 16 && to->scroll > 0) to->scroll--;
+	else if (y >= end - 16 && y < end && to->scroll < limit(to)) to->scroll++;
+	if (to->scroll != was) draw_region(to, (Rect){0, top - 3, to->win->s.w, to->win->s.h});
+}
+
 static void spring_move(View *from, struct desk_event e)
 {
 	if (from->drag < 0 || from->dialog) return;
+	if (e.code == DESK_DRAG_SCROLL) {
+		drag_scroll(lookup(e.value), e.y);
+		return;
+	}
 	sprung = NULL;
 	View *to = lookup(e.value);
 	int dock_bin = e.value == DESK_DROP_TRASH;
@@ -2505,6 +2596,12 @@ static void spring_move(View *from, struct desk_event e)
 		}
 		if (e.code == DESK_DRAG_RAISE && to != views) request(to, DESK_SELECT);
 		n = hit(to, e.x, e.y);
+		if (n >= 0 && !(from == to && to->items[n].selected) && to->items[n].app &&
+		    !S_ISDIR(to->items[n].st.st_mode)) {
+			/* An application takes documents: highlight, never spring open. */
+			spring_mark(to, e.code == DESK_DRAG_LEAVE ? -1 : n);
+			return;
+		}
 		if (n < 0 || !S_ISDIR(to->items[n].st.st_mode) || (from == to && to->items[n].selected) ||
 		    to->items[n].badge == B_NETWORK || path_of(to, to->items+n, path)) {
 			spring_mark(NULL, -1);
@@ -2603,7 +2700,11 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		if (e.value == DESK_DROP_DOCK || e.value == DESK_DROP_TRASH) {
 			v->drag = -1;
 			*dirty = rect_make(0, 0, s->w, s->h);
-			if (e.value == DESK_DROP_DOCK) pin_selection(v);
+			if (e.value == DESK_DROP_DOCK && selection_has_documents(v)) {
+				/* Documents on a pinned application open with it. */
+				if (e.ch && e.ch <= npins && app_path_ok(pins[e.ch - 1])) drop_on_app(v, pins[e.ch - 1]);
+				else message(v, "Drop documents on an application in the Dock.");
+			} else if (e.value == DESK_DROP_DOCK) pin_selection(v);
 			else action(v, F_TRASH);
 			return;
 		}
@@ -2632,6 +2733,10 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 			return;
 		}
 		char path[FIND_PATH];
+		if (n >= 0 && !(v == to && to->items[n].selected) && drop_app(to, to->items + n, path)) {
+			drop_on_app(v, path);
+			return;
+		}
 		strcpy(path, to->path);
 		if (n >= 0 && S_ISDIR(to->items[n].st.st_mode)) {
 			if (path_of(to, to->items + n, path)) {
@@ -2826,10 +2931,8 @@ int desk_finder_main(void)
 		fprintf(stderr, "Finder: cannot index HFS snapshot\n");
 	signal(SIGCHLD, SIG_IGN);
 	palette_init();
-	int shades[][3] = {{255, 255, 255}, {255, 130, 130}, {255, 184, 99},  {255, 244, 120},
-			   {136, 222, 140}, {130, 202, 255}, {191, 157, 254}, {200, 200, 200}};
-	for (int n = 0; n < 8; n++)
-		colors[n] = palette_nearest(shades[n][0], shades[n][1], shades[n][2]);
+	label_colors();
+	desk_appearance_events = 1;
 	if (desk_connect(&conn, "Finder"))
 		return 1;
 	prefs_load();
@@ -2896,6 +2999,13 @@ int desk_finder_main(void)
 		/* Treat keypad Enter as Return throughout Finder, including its
 		 * dialogs and panels. MacBox gets the distinct physical key. */
 		if (e.kind == DESK_EV_KEY && e.code == KEY_KPENTER) e.code = KEY_ENTER;
+		if (e.kind == DESK_EV_APPEARANCE) {
+			/* Highlight or label colours changed: repaint every window. */
+			label_colors();
+			for (View *a = views; a < views + WINDOWS; a++)
+				if (a->win) draw(a);
+			continue;
+		}
 		if (job_event(e) || look_event(e) || prefs_event(e) || help_event(e)) continue;
 		if (sharing.view.win && e.h.win == sharing.view.win->id) {
 			sharing_event(e);

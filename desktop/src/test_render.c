@@ -1093,6 +1093,11 @@ static void test_drag_image(const char *dir, uint8_t *guest, uint32_t *clock)
 	uint8_t frame = gfx_screen_bits > 1 && gfx_platinum ? C_HILITE : C_BLACK;
 	CHECK(pix[(b->content.y0+40)*W + b->content.x0] == frame &&
 	      pix[(b->content.y0+40)*W + b->content.x0+1] == frame, "target folder window is framed");
+	/* Held over a folder window: scroll ticks every 100 ms name it. */
+	nev = 0;
+	for (int k = 0; k < 4; k++) wm_tick(t += 100);
+	CHECK(count_ev(a, DESK_EV_MOUSE_MOVE, DESK_DRAG_SCROLL, (int)b->id) >= 3,
+	      "drag scroll ticks while held over a folder window (%d)", count_ev(a, DESK_EV_MOUSE_MOVE, DESK_DRAG_SCROLL, -1));
 	wm_key(56, 1, 0, DESK_MOD_ALT, ++t);
 	CHECK(pix[(qy+13)*W + qx+9] == C_BLACK && pix[(qy+18)*W + qx+14] == C_BLACK &&
 	      pix[(qy+15)*W + qx+11] == C_WHITE, "Option shows the copy badge");
