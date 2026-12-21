@@ -50,6 +50,7 @@ void snapshot_clone_instance(void);	// right after PrefsInit: a clone's own inst
 bool snapshot_early_init(void);		// after PrefsInit/SysInit, before RAM/scratch mmap and InitAll
 void *snapshot_scratch_addr(void);	// fixed address for ScratchMem when restoring, else NULL
 bool snapshot_restoring(void);
+bool snapshot_restoring_in_place(void);
 bool snapshot_restore_prepare(uint8 *scratch_base, uint32 scratch_size);	// after InitAll + prctl
 void snapshot_resume(void);			// never returns
 void snapshot_emulop_done(uint16 opcode, struct M68kRegisters *r);	// after a top-level idle EMUL_OP
@@ -71,8 +72,11 @@ bool overlay_all_layerable(void);	// every disk on a cold boot's delta (it becom
 bool overlay_write_layer(int index, int fd, uint64 snap_id, uint32 *blocks);
 void overlay_set_layer(int index, int fd);	// a clone's layer (before the disk opens)
 bool overlay_check_base(int index, const SnapBuf *save, SnapReader *check);	// identity of disk index
-void overlay_set_snapshot_id(uint64 id);
+void overlay_set_snapshot_id(uint64 id, bool in_place);
+bool overlay_stamp_deltas(uint64 snap_id);	// --snapshot-in-place: the deltas are the snapshot's disks
+bool snapshot_in_place(void);		// --snapshot-in-place or --restore-in-place
 void overlay_info(const char *delta);	// --overlay-info
+int overlay_copy(const char *src, const char *dst);	// --overlay-copy: exit status
 bool overlay_ident_fd(int fd, loff_t start, loff_t size, base_ident &id);	// identity of a medium
 
 // snapshot_macbox.cpp: files on behalf of the user macbox runs as

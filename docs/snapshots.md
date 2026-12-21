@@ -228,6 +228,21 @@ delta. Clones read their own delta, then the layer, then the base; DSKB
 records which disks need a layer, and a clone refuses a missing layer or
 one of another snapshot or base.
 
+In place (private Macs, [app-macs.md](app-macs.md#private-mac-snapshots)):
+`--snapshot-in-place` with `--overlay` and `--snapshot-exit` writes no
+layer. The cold boot's delta stays the snapshot's disk: at the snapshot
+macbox syncs each delta and writes the snapshot's id into its header (the
+`snapshot id` field) before the snapshot file exists, then exits. DSKB
+records kind 3 for such a disk. `--restore-in-place FILE --overlay DELTA`
+resumes on that same delta, which must still carry the id. The first
+write after the restore clears the id, and so does any other macbox that
+opens the delta, so a snapshot never resumes on a disk that changed after
+it. A user who edits the delta file directly can defeat this check, but
+the result runs only in that user's own sandbox. The restored Mac keeps the instance and the PRAM
+file of the installation, not a clone's. `--overlay-copy SRC DST` copies a
+delta to a new file, only its used blocks (BusyBox `cp` would fill in the
+holes of the sparse file), without the snapshot's id.
+
 The same layer gives persistent copy-on-write disks without snapshots:
 `--overlay DELTA` on a cold boot keeps the base untouched and reuses DELTA
 across runs (its header must match the base).
@@ -315,10 +330,17 @@ macbox [--config PREFS] [prefs options]
                             "snapshot-exit NAME", "screenshot NAME.ppm", "quit";
                             NAME is a file in the snapshot directory
   --restore FILE            start from a snapshot (needs --overlay)
+  --restore-install FILE    an installer's first start: seed the empty --overlay
+                            delta from the snapshot's layer
+  --snapshot-in-place       with --overlay and --snapshot-exit: no layer; the delta
+                            stays the snapshot's disk (marked with its id)
+  --restore-in-place FILE   resume on the --overlay delta that FILE was taken on
   --restore-verify          also check the RAM image checksum
   --overlay DELTA           copy-on-write overlay for the disk(s): disk 0 uses
                             DELTA, disk N uses DELTA.N; created if missing
   --headless                no frame buffer or input devices; screen in memory
+  --overlay-info DELTA      print a delta's header and block count, then exit
+  --overlay-copy SRC DST    copy a delta (used blocks only) to a new file, then exit
 ```
 
 A restored instance uses `DELTA.xpram` for its XPRAM file, so clones do not
