@@ -14,6 +14,12 @@
 // later). argv is overwritten for the extra processes' names.
 void MacboxSandboxInit(int argc, char **argv);
 
+// A privileged descriptor that only the Mac process may keep (the MacBox
+// TT window, /dev/macbox-tt): MacboxSandboxInit's other processes
+// (macbox-ns, macbox-init, the Linux Terminal's helper) close it at once.
+// Call before MacboxSandboxInit.
+void MacboxSandboxMacOnlyFd(int fd);
+
 // After MacboxDropPrivileges(): resource limits and the seccomp filter
 // (all threads). mac_end = first address above Mac RAM + ROM.
 void MacboxSandboxLock(uint32 mac_end);

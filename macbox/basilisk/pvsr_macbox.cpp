@@ -377,7 +377,12 @@ void PvsrInstall(void)
 		return;
 	}
 	uint32 at = ROMBaseMac + ROM_AREA_SIZE;
-	void *m = mmap((void *)(uintptr_t)at, PV_AREA_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+	// Inside the MacBox TT window (main_macbox.cpp) the memory is already
+	// there, zeroed by the kernel; a mapping of its own would fail.
+	extern uint32 macbox_tt_base, macbox_tt_size;
+	void *m = macbox_tt_size && at >= macbox_tt_base &&
+	          at + PV_AREA_SIZE <= macbox_tt_base + macbox_tt_size ? (void *)(uintptr_t)at :
+	          mmap((void *)(uintptr_t)at, PV_AREA_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
 	               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
 	if (m == MAP_FAILED || (uint32)(uintptr_t)m != at) {
 		fprintf(stderr, "macbox: paravirtual SR patches: cannot map %08x: %s\n", at, strerror(errno));
