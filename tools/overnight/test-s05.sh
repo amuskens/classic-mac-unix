@@ -1,0 +1,78 @@
+#!/bin/bash
+# Host test of rootfs/etc/init.d/S05machine under BusyBox (alpine) with
+# made-up /proc and /sys for each target Mac (docs/universal-image.md).
+#   tools/overnight/test-s05.sh
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+docker run --rm -i -v "$PWD/rootfs/etc/init.d/S05machine:/S05:ro" alpine sh -s <<'SH'
+set -u
+fails=0
+check() { if eval "$2"; then echo "PASS: $1"; else echo "FAIL: $1"; fails=$((fails + 1)); fi; }
+mk() { # dir model cpu fpu memMB bpp size card
+    d=$1; rm -rf "$d"; mkdir -p "$d/proc" "$d/sys/class/graphics/fb0" "$d/etc/copland" "$d/etc/bluescsi-wifi" "$d/var/log" "$d/run"
+    printf 'Model:\t\tApple Macintosh %s\nSystem Memory:\t%dK\n' "$2" $(($5 * 1024)) > "$d/proc/hardware"
+    printf 'CPU:\t\t%s\nMMU:\t\t%s\nFPU:\t\t%s\nClocking:\t25.0MHz\n' "$3" "$3" "$4" > "$d/proc/cpuinfo"
+    printf 'MemTotal:       %d kB\nMemFree:        1000 kB\n' $(($5 * 1024 - 900)) > "$d/proc/meminfo"
+    echo "root=PARTLABEL=Copland-0123456789abcdef rootfstype=ext2 ro rootwait init=/init console=tty0 console=ttyS0 desktop" > "$d/proc/cmdline"
+    echo "$7" | tr x , > "$d/sys/class/graphics/fb0/virtual_size"
+    echo "$6" > "$d/sys/class/graphics/fb0/bits_per_pixel"
+    echo "$8" > "$d/sys/class/graphics/fb0/name"
+    echo "card=$9" > "$d/etc/copland/card"
+    echo secret > "$d/etc/bluescsi-wifi/0-0-4-0"
+    echo old > "$d/var/log/old.log"
+}
+v() { awk -F= -v k="$2" '$1 == k { print $2; exit }' "$1"; }
+
+mk /t/q "Quadra 610" 68040 68040 68 8 640x480 DAFB a
+COPLAND_TEST_ROOT=/t/q sh /S05 > /t/q.out 2>&1
+check "q610 class" '[ "$(v /t/q/run/copland/machine CLASS)" = q610 ]'
+check "q610 cpu 040" '[ "$(v /t/q/run/copland/machine CPU)" = 040 ]'
+check "q610 no RAM caps" '[ -z "$(v /t/q/run/copland/macbox.env COPLAND_CONSOLE_RAM)" ] && [ -z "$(v /t/q/run/copland/macbox.env COPLAND_APP_RAM_MAX)" ]'
+check "q610 idle prepare allowed" '[ "$(v /t/q/run/copland/macbox.env COPLAND_IDLE_PREPARE)" = 1 ]'
+check "q610 no grey override" '[ ! -s /t/q/run/copland/desk.env ]'
+check "q610 hostname" '[ "$(cat /t/q/etc/hostname)" = q610-a ]'
+check "first boot clears Wi-Fi profiles" '[ ! -e /t/q/etc/bluescsi-wifi/0-0-4-0 ]'
+check "first boot clears logs" '[ ! -e /t/q/var/log/old.log ]'
+check "provisioned marker" '[ -s /t/q/var/lib/copland/provisioned ]'
+check "machine.txt on disk" 'grep -q "^CLASS=q610" /t/q/var/lib/copland/machine.txt'
+echo again > /t/q/var/log/new.log; echo mine > /t/q/etc/hostname
+COPLAND_TEST_ROOT=/t/q sh /S05 > /dev/null 2>&1
+check "second boot keeps logs" '[ -e /t/q/var/log/new.log ]'
+check "second boot keeps a chosen hostname" '[ "$(cat /t/q/etc/hostname)" = mine ]'
+
+mk /t/c "Centris 610" 68040 68040 20 8 640x480 DAFB b
+COPLAND_TEST_ROOT=/t/c sh /S05 > /dev/null 2>&1
+check "Centris 610 ROM counts as q610" '[ "$(v /t/c/run/copland/machine CLASS)" = q610 ]'
+check "20 MB: console Mac 4 MB, app Macs 2 MB" '[ "$(v /t/c/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/c/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ]'
+
+mk /t/i "IIcx" 68030 68882 32 8 640x480 "Toby" c
+COPLAND_TEST_ROOT=/t/i sh /S05 > /dev/null 2>&1
+check "iicx class, 030, FPU" '[ "$(v /t/i/run/copland/machine CLASS)" = iicx ] && [ "$(v /t/i/run/copland/machine CPU)" = 030 ] && [ "$(v /t/i/run/copland/machine FPU)" = yes ]'
+check "32 MB: console 6 MB, app Macs uncapped" '[ "$(v /t/i/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 6 ] && [ -z "$(v /t/i/run/copland/macbox.env COPLAND_APP_RAM_MAX)" ]'
+
+mk /t/d "PowerBook Duo 230" 68030 none 24 4 640x400 "GSC" d
+touch /t/d/etc/copland/keep-wifi
+COPLAND_TEST_ROOT=/t/d sh /S05 > /dev/null 2>&1
+check "duo class, no FPU" '[ "$(v /t/d/run/copland/machine CLASS)" = duo230 ] && [ "$(v /t/d/run/copland/machine FPU)" = no ]'
+check "duo 16 greys" 'grep -qx DESK_GRAYSCALE=1 /t/d/run/copland/desk.env'
+check "duo hostname" '[ "$(cat /t/d/etc/hostname)" = duo230-d ]'
+check "keep-wifi keeps profiles" '[ -e /t/d/etc/bluescsi-wifi/0-0-4-0 ]'
+
+mk /t/s "PowerBook Duo 230" 68030 none 8 1 640x400 "GSC" e
+COPLAND_TEST_ROOT=/t/s sh /S05 > /dev/null 2>&1
+check "8 MB: no console Mac" '[ "$(v /t/s/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ]'
+check "1-bit Duo: no grey override" '[ ! -s /t/s/run/copland/desk.env ]'
+
+mk /t/o "Quadra 800" 68040 68040 128 8 800x600 "DAFB" f
+echo "root=x copland.noprovision" > /t/o/proc/cmdline
+COPLAND_TEST_ROOT=/t/o sh /S05 > /dev/null 2>&1
+check "QEMU q800 is class other" '[ "$(v /t/o/run/copland/machine CLASS)" = other ]'
+check "noprovision: no hostname, no marker" '[ ! -e /t/o/etc/hostname ] && [ ! -e /t/o/var/lib/copland/provisioned ]'
+check "noprovision: Wi-Fi profiles kept" '[ -e /t/o/etc/bluescsi-wifi/0-0-4-0 ]'
+
+mk /t/r "IIcx" 68030 68882 20 8 640x480 "Toby" g
+chmod 0555 /t/r/var/lib 2>/dev/null; mkdir -p /t/r/var/lib; chmod 0555 /t/r/var/lib
+check "never fails the boot" 'COPLAND_TEST_ROOT=/t/r sh /S05 > /dev/null 2>&1'
+echo "failures: $fails"
+exit $fails
+SH

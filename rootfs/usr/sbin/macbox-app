@@ -126,7 +126,9 @@ case "$cmd" in
             die "quit $a before removing its snapshots"
         done
         for d in "$top/$caller/snap/$a" "$top/$caller/snap/$a-set-"* "$top/$caller/snap/$a-screen-set-"* "$top/$caller/snap/$a-screen" "$top/$caller/snap/$a-desk" \
-                 "$top/$caller/snap/$a-desk-16" "$top/$caller/snap/$a-desk-32" "$top/$caller/snap/$a-desk-"*"-ram"[0-9]*; do
+                 "$top/$caller/snap/$a-desk-16" "$top/$caller/snap/$a-desk-32" "$top/$caller/snap/$a-desk-"*"-ram"[0-9]* \
+                 "$top/$caller/snap/$a-030" "$top/$caller/snap/$a-screen-030" \
+                 "$top/$caller/snap/$a-ram"[0-9]* "$top/$caller/snap/$a-screen-ram"[0-9]*; do
             [ -d "$d" ] && [ ! -L "$d" ] || continue
             for f in "$d/$a.msnap" "$d/$a.msnap.layer" "$d/$a.msnap.layer".[0-9]; do
                 [ -e "$f" ] || [ -L "$f" ] || continue
@@ -314,12 +316,37 @@ elif [ -n "$screen" ]; then
 else
     display="--headless" variant=$app
 fi
+# The universal image caps each Mac's RAM on small machines (S05machine,
+# docs/universal-image.md). A capped launch keeps its own snapshots.
+acap=$(awk -F= '$1 == "COPLAND_APP_RAM_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
+case $acap in *[!0-9]*|0) acap=;; esac
+if [ -n "$acap" ]; then
+    if [ -n "$desk" ]; then
+        if [ "$ram" -gt "$acap" ]; then
+            ram=$acap
+            display="--ramsize $ram" variant=$app-desk-$MACBOX_DESKTOP_DEPTH-ram$ram
+        fi
+    else
+        pram=$(awk '$1 == "ramsize" { print ($2 > 1000 ? int($2 / 1048576) : $2); exit }' "$conf")
+        case $pram in ''|*[!0-9]*) pram=;; esac
+        if [ -z "$pram" ] || [ "$pram" -gt "$acap" ]; then
+            display="$display --ramsize $acap" variant=$variant-ram$acap
+        fi
+    fi
+fi
 # Separate snapshots even if several component sets use the same disk slot.
 setname=$(awk '$1 == "#@set" { print $2; exit }' "$conf")
 case "$setname" in
     ""|full) ;;
     minimal|printing|network) variant=$variant-set-$setname;;
     *) die "unknown component set $setname";;
+esac
+# A snapshot holds the CPU's state: a 68040 one cannot resume on a 68030
+# (docs/snapshots.md). A card that moves between a Quadra and a IIcx or a
+# Duo keeps one set per CPU instead of discarding and rebuilding each time.
+# 68040 names stay as they were.
+case $(awk '/^CPU:/ { print $2; exit }' /proc/cpuinfo) in
+    68030) variant=$variant-030;;
 esac
 [ -z "$prepare" ] || [ -n "$desk" ] || die "--prepare needs your desktop session"
 sd=$top/$caller/snap/$variant

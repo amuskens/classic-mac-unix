@@ -75,6 +75,8 @@ power key (IIcx, maybe Q610); a smart plug for the LC II.
 | `scripts/run-qemu.sh` | boots them on QEMU's Quadra 800 |
 | `scripts/make-hda.sh` | `out/HD00_512.hda`: bootable disk for real Macs / BlueSCSI (Mac OS 7.5.3 + Penguin + ext2 root), see docs/disk-boot.md |
 | `scripts/qemu-rom-boot.py` | boots a disk image on q800 with the real Quadra ROM |
+| `scripts/make-universal.sh` | one image for the Quadra 610, IIcx and PowerBook Duo 230, written once per SD card (`docs/universal-image.md`) |
+| `tools/overnight/` | unattended overnight tests on real Macs, a listener for their results, and their QEMU check (`docs/overnight-tests.md`) |
 | `tools/installer/` | Copland Installer, a System 7 app (Retro68): stage 1 checks and reports only (`docs/installer.md`; `build.sh`, host test `test_core.c`, emulator tests `qemu-test.py` and `snow-test.py`) |
 
 ```
