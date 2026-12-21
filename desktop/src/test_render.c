@@ -16,6 +16,7 @@
 #include "finder.h"
 #include "mission.h"
 #include "dockprefs.h"
+#include "panels.h"
 #include "settings.h"
 
 static int preferences = -1;
@@ -43,6 +44,11 @@ void plat_event(Win *w, struct desk_event *ev)
 {
 	if (w->kind == WK_DOCK) {
 		dock_prefs_event(w,ev);
+		if (ev->kind == DESK_EV_CLOSE) wm_free_server_window(w);
+		return;
+	}
+	if (w->kind == WK_PREFS) {
+		panels_event(w,ev);
 		if (ev->kind == DESK_EV_CLOSE) wm_free_server_window(w);
 		return;
 	}
@@ -106,19 +112,18 @@ uint32_t plat_now_us(void)
 	return tv.tv_sec * 1000000u + tv.tv_usec;
 }
 
-/* The Application menu's title: its icon and, left of the right end, the
- * front window's name; checked by the width of the dark pixels in the bar */
-static int menu_title_shows(const char *name)
+/* The Application menu's title is only an icon (System 7): dark pixels
+ * sit inside its 25-pixel title and none spill to the left. */
+static int menu_title_icon_only(void)
 {
-	int tw = gfx_text_width(name, 1);
-	int x0 = scr.w - 6 - (13 + 12) - tw - 6, n = 0, left = scr.w;
+	int x0 = scr.w - 31, n = 0, left = scr.w;
 	for (int y = 4; y < 16; y++)
-		for (int x = x0 - 3; x < scr.w - 6; x++)
+		for (int x = x0 - 8; x < scr.w - 6; x++)
 			if (scr.pix[y * scr.stride + x] == C_BLACK) {
 				n++;
 				if (x < left) left = x;
 			}
-	return n > 20 && left >= x0 - 2 && left <= x0 + 14;
+	return n > 20 && left >= x0;
 }
 
 static void shot(const char *dir, const char *name)
@@ -152,6 +157,8 @@ static void check_consistent(const char *what)
 }
 
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
+/* Rows of the Apple menu > Control Panels submenu opened at (205, 60). */
+static int panel_y(const char *name) { return 60 + 16 * wm_panel_row(name); }
 
 /* Photoshop publishes a menu before its palettes and document. All of
  * them are pixels of a single guest screen, even where they overlap. */
@@ -633,20 +640,29 @@ static void check_panel_rows(void)
 	};
 	int left = 245;
 	while (left && scr.pix[51*scr.stride+left-1] == C_BLACK) left--;
+	/* Rows follow the sorted list, which also holds the native panels. */
 	for (unsigned i = 0; i < sizeof labels / sizeof labels[0]; i++) {
+		char name[32];
+		snprintf(name, sizeof name, "%s", labels[i]);
+		char *dots = strstr(name, "...");
+		if (dots) *dots = 0;
+		int k = wm_panel_row(name);
+		CHECK(k >= 0, "%s is in Control Panels", labels[i]);
+		if (k < 0) continue;
 		uint8_t pixels[132*16];
 		Surface row;
 		surface_init(&row,pixels,132,16,132);
-		uint8_t *start = scr.pix + (52+i*16)*scr.stride + left+1;
+		uint8_t *start = scr.pix + (52+k*16)*scr.stride + left+1;
 		memset(pixels,*start,sizeof pixels);
-		gfx_text(&row,0,12,labels[i],i == 9 ? C_WHITE : C_BLACK,1);
+		gfx_text(&row,0,12,labels[i],!strcmp(name, "Sound") ? C_WHITE : C_BLACK,1);
 		int ink = 0, match = 1;
 		for (int y = 0; y < 16; y++) {
 			uint8_t *line = start + y*scr.stride;
-			if (memcmp(line+26,pixels+y*132,132)) match = 0;
+			/* (The pointer covers the right of the Sound and Startup Disk rows.) */
+			if (memcmp(line+26,pixels+y*132,48)) match = 0;
 			for (int x = 4; x < 20; x++) ink += line[x] != *start;
 		}
-		CHECK(match, "expected %s at panel row %u",labels[i],i+1);
+		CHECK(match, "expected %s at panel row %d",labels[i],k+1);
 		CHECK(ink >= 60, "missing icon for %s",labels[i]);
 	}
 }
@@ -787,6 +803,200 @@ static void press_at(int x, int y, uint32_t *t)
 	wm_button(0, 0, ++*t);
 }
 
+static int clock_sets;
+static time_t clock_set_to;
+static int test_admin(void) { return 1; }
+static int test_set_time(time_t when) { clock_sets++; clock_set_to = when; return 0; }
+static unsigned changed_groups;
+static void test_changed(unsigned groups) { changed_groups |= groups; }
+
+static void type_text(const char *text, uint32_t *t)
+{
+	for (; *text; text++) wm_key(30, 1, *text, 0, ++*t);
+}
+
+static void test_prefs_panels(const char *dir, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	/* Control Panels: one alphabetical list of native panels. */
+	static const char *const order[] = {
+		"Accessibility", "Appearance", "Date & Time", "Desktop Patterns", "Displays", "Dock",
+		"General Controls", "Keyboard", "Labels", "MacBox", "Memory", "Mission Control", "Mouse",
+		"Network", "Remote Access", "Snapshots", "Sound", "Startup Disk", "Users", "Views"
+	};
+	int sorted = 1;
+	for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++)
+		if (wm_panel_row(order[i]) != (int)i) {
+			printf("  %s is row %d, want %u\n", order[i], wm_panel_row(order[i]), i);
+			sorted = 0;
+		}
+	CHECK(sorted, "Control Panels are sorted by name");
+	CHECK(wm_panel_row("Color") < 0, "unknown panels have no row");
+
+	/* The text format round-trips and rejects bad values. */
+	struct desk_prefs a, b;
+	prefs_defaults(&a);
+	a.v[P_HIGHLIGHT] = 3;
+	a.v[P_ACCENT] = 2;
+	a.v[P_ZONE] = 7;
+	a.v[P_COL_VERSION] = 1;
+	strcpy(a.label[0], "Urgent");
+	char text[2048];
+	CHECK(prefs_format(&a, text, sizeof text) > 0, "format preferences");
+	prefs_defaults(&b);
+	prefs_parse(&b, text);
+	CHECK(!memcmp(a.v, b.v, sizeof a.v) && !memcmp(a.label, b.label, sizeof a.label), "preferences round-trip");
+	prefs_parse(&b, "highlight=99\naccent=x\nlabel.2=\nlabel.3= lead\nlabel.4=Way too long a label\nzone=3\nbogus=1");
+	CHECK(b.v[P_HIGHLIGHT] == 3 && b.v[P_ACCENT] == 2 && b.v[P_ZONE] == 3 &&
+	      !strcmp(b.label[1], "Hot") && !strcmp(b.label[2], "In Progress") && !strcmp(b.label[3], "Cool"),
+	      "invalid preference values are ignored");
+	CHECK(prefs_format(&a, text, 40) < 0, "short buffer is refused");
+	CHECK(prefs_diff(&a, &b) == DESK_PREFS_CLOCK, "diff names the changed groups");
+	strcpy(b.label[6], "Later");
+	CHECK(prefs_diff(&a, &b) == (DESK_PREFS_CLOCK | DESK_PREFS_LABELS), "label names are a group");
+
+	/* Appearance colours, including Other and one-bit screens. */
+	desk_prefs = a;
+	desk_prefs.v[P_HIGHLIGHT] = 1;	/* Blue */
+	desk_prefs.v[P_ACCENT] = 1;	/* Blue */
+	desk_prefs.v[P_STYLE] = 2;
+	prefs_apply_gfx();
+	CHECK(C_SELECT == palette_nearest(0xcc, 0xcc, 0xff) && gfx_select_ink() == C_BLACK,
+	      "highlight colour selects with black text");
+	CHECK(C_HILITE == palette_nearest(0x33, 0x66, 0x99) && gfx_platinum, "accent and Platinum style apply");
+	desk_prefs.v[P_HIGHLIGHT] = PREFS_HIGHLIGHTS - 1;
+	desk_prefs.v[P_OTHER_R] = 5; desk_prefs.v[P_OTHER_G] = 5; desk_prefs.v[P_OTHER_B] = 0;
+	prefs_apply_gfx();
+	CHECK(C_SELECT == palette_nearest(0xff, 0xff, 0x00), "Other highlight colour");
+	gfx_screen_bits = 1;
+	prefs_apply_gfx();
+	CHECK(C_SELECT == C_BLACK, "one-bit screens keep inverse highlight");
+	gfx_screen_bits = 8;
+	prefs_defaults(&desk_prefs);
+	prefs_apply_gfx();
+	CHECK(C_SELECT == C_BLACK && C_HILITE == palette_nearest(0x33, 0x33, 0x66) &&
+	      C_TITLE_LINE == palette_nearest(0x88, 0x88, 0x88) && !gfx_platinum, "defaults keep the standard look");
+
+	/* Clock, double-click and tracking helpers. */
+	struct tm tm = {.tm_hour = 13, .tm_min = 5};
+	char label[6];
+	prefs_clock_label(&tm, label);
+	CHECK(!strcmp(label, "13:05"), "24-hour clock");
+	desk_prefs.v[P_CLOCK24] = 0;
+	prefs_clock_label(&tm, label);
+	CHECK(!strcmp(label, "1:05"), "12-hour clock");
+	tm.tm_hour = 0;
+	prefs_clock_label(&tm, label);
+	CHECK(!strcmp(label, "12:05"), "12-hour midnight");
+	desk_prefs.v[P_CLOCK] = 0;
+	prefs_clock_label(&tm, label);
+	CHECK(!label[0], "clock off");
+	desk_prefs.v[P_DOUBLE_CLICK] = 2;
+	CHECK(prefs_click_ms(450) == 300 && wm_click_ms(450) == 300, "fast double-click");
+	int rem = 0;
+	CHECK(prefs_accel(5, &rem) == 5, "normal tracking is one to one");
+	desk_prefs.v[P_TRACKING] = 0;
+	int sum = 0;
+	for (int i = 0; i < 4; i++) sum += prefs_accel(1, &rem);
+	CHECK(sum == 2, "tablet tracking halves motion and keeps the remainder");
+	desk_prefs.v[P_TRACKING] = 6;
+	rem = 0;
+	CHECK(prefs_accel(-4, &rem) == -12 && prefs_accel(1, &rem) == 1, "fast tracking accelerates large moves");
+	prefs_defaults(&desk_prefs);
+
+	/* Panels save their own groups per user. */
+	char path[] = "/tmp/desk-prefs-XXXXXX";
+	if (!mkdtemp(path)) { CHECK(0, "create settings directory"); return; }
+	preferences = open(path, O_RDONLY | O_DIRECTORY);
+	PanelHooks hooks = {test_admin, test_set_time, test_changed};
+	panels_init(501, &hooks);
+	panels_open(PANEL_APPEARANCE);
+	Win *panel = wm_front();
+	CHECK(panel && panel->kind == WK_PREFS && panel == panels_window(PANEL_APPEARANCE), "Appearance opens");
+	shot(dir, "08d-appearance");
+	/* Highlight: Tab, open the popup, one down, choose. */
+	int keys[] = {15, 57, 108, 28};
+	for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) wm_key(keys[i], 1, 0, 0, ++t);
+	CHECK(desk_prefs.v[P_HIGHLIGHT] == 0, "edits wait for Save");
+	int x = panel->content.x0, y = panel->content.y0;
+	changed_groups = 0;
+	press_at(x + 360 - 55, y + 288 - 24, &t);
+	CHECK(wm_front() != panel && desk_prefs.v[P_HIGHLIGHT] == 1 && changed_groups == DESK_PREFS_APPEARANCE &&
+	      C_SELECT != C_BLACK, "save Appearance");
+	panels_init(502, &hooks);
+	CHECK(desk_prefs.v[P_HIGHLIGHT] == 0 && C_SELECT == C_BLACK, "per-user defaults");
+	panels_init(501, &hooks);
+	CHECK(desk_prefs.v[P_HIGHLIGHT] == 1, "load saved Appearance");
+
+	/* Labels: rename label 1 and keep the other groups. */
+	panels_open(PANEL_LABELS);
+	panel = wm_front();
+	x = panel->content.x0, y = panel->content.y0;
+	press_at(x + 200, y + 24, &t);
+	for (int i = 0; i < 12; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("Urgent", &t);
+	shot(dir, "08e-labels");
+	press_at(x + 360 - 55, y + 254 - 24, &t);
+	CHECK(!strcmp(prefs_label_name(1), "Urgent") && desk_prefs.v[P_HIGHLIGHT] == 1, "rename a label");
+	/* Empty names are refused. */
+	panels_open(PANEL_LABELS);
+	press_at(x + 200, y + 52, &t);
+	for (int i = 0; i < 12; i++) wm_key(14, 1, 8, 0, ++t);
+	press_at(x + 360 - 55, y + 254 - 24, &t);
+	CHECK(wm_front() == panels_window(PANEL_LABELS) && !strcmp(prefs_label_name(2), "Hot"),
+	      "an empty label name keeps the panel open");
+	wm_key(1, 1, 0, 0, ++t);
+	CHECK(!panels_window(PANEL_LABELS), "Escape cancels");
+
+	/* Date & Time sets the clock for administrators. */
+	panels_open(PANEL_DATETIME);
+	panel = wm_front();
+	x = panel->content.x0, y = panel->content.y0;
+	press_at(x + 200, y + 24, &t);
+	for (int i = 0; i < 12; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("2030-01-02", &t);
+	shot(dir, "08f-date-time");
+	clock_sets = 0;
+	press_at(x + 360 - 55, y + 236 - 24, &t);
+	struct tm set;
+	localtime_r(&clock_set_to, &set);
+	CHECK(clock_sets == 1 && set.tm_year == 130 && set.tm_mon == 0 && set.tm_mday == 2, "set the date");
+	panels_open(PANEL_DATETIME);
+	press_at(x + 200, y + 24, &t);
+	for (int i = 0; i < 5; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("x13-01", &t);
+	press_at(x + 360 - 55, y + 236 - 24, &t);
+	CHECK(clock_sets == 1 && panels_window(PANEL_DATETIME), "malformed dates keep the panel open");
+	wm_key(1, 1, 0, 0, ++t);
+
+	const char *names[] = {"08g-general", "08h-keyboard", "08i-mouse", "08j-views", "08k-memory"};
+	int which[] = {PANEL_GENERAL, PANEL_KEYBOARD, PANEL_MOUSE, PANEL_VIEWS, PANEL_MEMORY};
+	for (int i = 0; i < 5; i++) {
+		panels_open(which[i]);
+		CHECK(wm_front() == panels_window(which[i]), "panel opens");
+		shot(dir, names[i]);
+		wm_key(1, 1, 0, 0, ++t);
+		if (panels_window(which[i])) press_at(wm_front()->content.x1 - 55, wm_front()->content.y1 - 24, &t);
+		CHECK(!panels_window(which[i]), "panel closes");
+	}
+	/* Defaults restore every group of a panel. */
+	panels_open(PANEL_APPEARANCE);
+	panel = wm_front();
+	press_at(panel->content.x0 + 60, panel->content.y0 + 288 - 24, &t);
+	press_at(panel->content.x0 + 360 - 55, panel->content.y0 + 288 - 24, &t);
+	CHECK(desk_prefs.v[P_HIGHLIGHT] == 0 && !strcmp(prefs_label_name(1), "Urgent"), "Appearance defaults");
+	unlinkat(preferences, "501-prefs", 0);
+	close(preferences);
+	preferences = -1;
+	rmdir(path);
+	/* Leave the rest of the run with the built-in look. */
+	prefs_defaults(&desk_prefs);
+	prefs_apply_gfx();
+	memset(&desk_prefs, 0, sizeof desk_prefs);
+	wm_prefs_changed(~0u);
+	*clock = t;
+}
+
 static void test_mission_panel(const char *dir, uint32_t *clock)
 {
 	char path[] = "/tmp/desk-mission-XXXXXX";
@@ -851,6 +1061,126 @@ static void test_mission_panel(const char *dir, uint32_t *clock)
 	*clock = t;
 }
 
+/* Finder drag image: System 7 outlines of each icon and name follow the
+ * pointer, a folder window that would receive the drop gets a frame, and
+ * Option adds a copy badge. Everything comes off again on release. */
+/* With a window open the Dock hides. Touching the bottom edge slides it
+ * up over about 150 ms; moving away slides it down again. Each frame
+ * repaints only the Dock's own columns. */
+static void test_dock_slide(uint8_t *guest, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int W = scr.w, H = scr.h, effects = wm_effects, mode = wm_dock_mode();
+	uint8_t *pix = scr.pix;
+	wm_effects = 1;
+	wm_dock_slide = 1;
+	wm_set_dock_mode(DOCK_WINDOWS);
+	Win *w = wm_create(300, 200, 100, 100, "Slide", DESK_WF_FINDER, guest, W, NULL, WK_CLIENT);
+	move_to(W/2, H/2, &t);
+	for (int k = 0; k < 40; k++) wm_tick(t += 16);	/* let the window's zoom finish */
+	int top = (H-47)*W + W/2;
+	CHECK(pix[top] != C_BLACK, "Dock hidden with a window open");
+	move_to(10, H-1, &t);	/* away from the tiles: no magnified icon */
+	CHECK(pix[top] != C_BLACK, "the Dock starts below the screen");
+	unsigned most = 0;
+	int frames = 0;
+	for (int k = 0; k < 12 && pix[top] != C_BLACK; k++) {
+		submitted = 0;
+		wm_tick(t += 16);
+		if (submitted > most) most = submitted;
+		frames++;
+	}
+	CHECK(pix[top] == C_BLACK && frames >= 4 && frames <= 11, "Dock slides up in %d frames", frames);
+	CHECK(most <= (unsigned)W * 47, "slide frames repaint the Dock strip only (%u pixels)", most);
+	check_consistent("Dock revealed by sliding");
+	move_to(W/2, H/2, &t);
+	CHECK(pix[top] == C_BLACK, "hiding starts from the resting Dock");
+	for (int k = 0; k < 12; k++) wm_tick(t += 16);
+	CHECK(pix[top] != C_BLACK, "Dock slides away");
+	check_consistent("Dock hidden by sliding");
+	wm_destroy(w);
+	wm_set_dock_mode(mode);
+	wm_dock_slide = 0;
+	wm_effects = effects;
+	*clock = t;
+}
+static void test_drag_image(const char *dir, uint8_t *guest, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int W = scr.w, effects = wm_effects;
+	uint8_t *pix = scr.pix;
+	wm_effects = 1;
+	int flags = DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER;
+	Win *a = wm_create(300, 200, 40, 60, "Source", flags, guest, W, NULL, WK_CLIENT);
+	Win *b = wm_create(300, 200, 420, 300, "Target", flags, guest, W, NULL, WK_CLIENT);
+	wm_select(a);
+	int px = a->content.x0 + 50, py = a->content.y0 + 50;
+	move_to(px, py, &t);
+	wm_button(0, 1, ++t);
+	struct desk_drag_image m = {.count = 2, .r = {{34, 34, 66, 66}, {20, 70, 80, 86}}};
+	wm_drag_image(a, &m);
+	int qx = b->content.x0 + 100, qy = b->content.y0 + 100;
+	move_to(qx - 20, qy, &t);
+	move_to(qx, qy, &t);
+	int dx = qx - px, dy = qy - py;
+	int ox = a->content.x0 + 34 + dx + 10, oy = a->content.y0 + 34 + dy;
+	CHECK(pix[oy*W + ox] == (((ox+oy) & 1) ? C_WHITE : C_BLACK) &&
+	      pix[oy*W + ox+1] == (((ox+oy+1) & 1) ? C_WHITE : C_BLACK), "dotted icon outline follows the pointer");
+	int ny = a->content.y0 + 86 + dy - 1, nx = a->content.x0 + 40 + dx;
+	CHECK(pix[ny*W + nx] == (((nx+ny) & 1) ? C_WHITE : C_BLACK), "name outline follows the pointer");
+	uint8_t frame = gfx_screen_bits > 1 && gfx_platinum ? C_HILITE : C_BLACK;
+	CHECK(pix[(b->content.y0+40)*W + b->content.x0] == frame &&
+	      pix[(b->content.y0+40)*W + b->content.x0+1] == frame, "target folder window is framed");
+	/* Held over a folder window: scroll ticks every 100 ms name it. */
+	nev = 0;
+	for (int k = 0; k < 4; k++) wm_tick(t += 100);
+	CHECK(count_ev(a, DESK_EV_MOUSE_MOVE, DESK_DRAG_SCROLL, (int)b->id) >= 3,
+	      "drag scroll ticks while held over a folder window (%d)", count_ev(a, DESK_EV_MOUSE_MOVE, DESK_DRAG_SCROLL, -1));
+	wm_key(56, 1, 0, DESK_MOD_ALT, ++t);
+	CHECK(pix[(qy+13)*W + qx+9] == C_BLACK && pix[(qy+18)*W + qx+14] == C_BLACK &&
+	      pix[(qy+15)*W + qx+11] == C_WHITE, "Option shows the copy badge");
+	shot(dir, "17-file-drag");
+	wm_key(56, 0, 0, 0, ++t);
+	CHECK(pix[(qy+15)*W + qx+11] != C_WHITE || pix[(qy+18)*W + qx+14] != C_BLACK, "badge goes with Option");
+	move_to(b->content.x0 + 150, b->content.y0 + 150, &t);
+	wm_button(0, 0, ++t);
+	move_to(5, 5, &t);
+	check_consistent("drag image removed on release");
+	/* Released where nothing can take it (the menu bar): the outlines
+	 * zoom back to the source, then everything is restored. */
+	wm_select(a);
+	move_to(px, py, &t);
+	wm_button(0, 1, ++t);
+	wm_drag_image(a, &m);
+	move_to(px + 30, 30, &t);
+	move_to(px + 31, 5, &t);
+	submitted = 0;
+	wm_button(0, 0, ++t);
+	unsigned snap = 0;
+	for (int k = 0; k < 12; k++) {
+		submitted = 0;
+		wm_tick(t += 21);
+		snap += submitted;
+	}
+	CHECK(snap > 0, "refused drop zooms back (%u pixels)", snap);
+	move_to(5, 300, &t);
+	check_consistent("snap-back finished");
+	/* A press with nothing to carry (empty space, a marquee) draws nothing. */
+	wm_select(a);
+	move_to(px, py, &t);
+	wm_button(0, 1, ++t);
+	struct desk_drag_image none = {.count = 0};
+	wm_drag_image(a, &none);
+	move_to(px + 40, py + 40, &t);
+	move_to(px + 41, py + 41, &t);
+	wm_button(0, 0, ++t);
+	move_to(5, 5, &t);
+	check_consistent("empty drag image");
+	wm_destroy(b);
+	wm_destroy(a);
+	wm_effects = effects;
+	*clock = t;
+}
 static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 {
 	char path[] = "/tmp/desk-dock-XXXXXX";
@@ -1066,7 +1396,8 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	Win *app = wm_create(800,600,0,0,"Paint",raw|DESK_WF_APP,guest,800,NULL,WK_CLIENT);
 	struct desk_shape shape = {.count=1,.rects={{30,40,120,165}}};
 	wm_shape(app,&shape);
-	int switcher = scr.w - 37 - gfx_text_width("Paint",1);
+	int switcher = scr.w - 31;	/* icon-only Application menu */
+	shot(dir,"16b-app-menubar");
 	nev = 0;
 	press_at(switcher-112,9,&t);
 	CHECK(scr.pix[9*800+switcher-112] == C_RED && count_ev(app,DESK_EV_MOUSE_DOWN,-1,-1) == 1,
@@ -1121,6 +1452,7 @@ int main(int argc, char **argv)
 	surface_init(&scr, pix, W, H, W);
 	palette_init();
 	test_buttons();
+	wm_dock_slide = 0;	/* older checks expect instant hiding; see test_dock_slide */
 	uint32_t t = 1000;
 	wm_effects = 0;
 	wm_startup(&scr, t, 0);
@@ -1452,7 +1784,7 @@ int main(int argc, char **argv)
 	/* the Application menu: open it at the right end of the bar, choose
 	 * "second". Its order: the Macs (raw windows) in the order they opened,
 	 * a separator, then the other windows */
-	CHECK(menu_title_shows("third"), "the menu bar names the front window (\"third\")");
+	CHECK(menu_title_icon_only(), "the Application menu title is an icon");
 	Win *ord[MAX_WINDOWS];
 	int nm = 0, nord = wm_switch_order(ord, MAX_WINDOWS, &nm);
 	CHECK(nm == 3 && ord[0] == mac && ord[1] == mac2 && ord[2] == mac3 && nord == wm_nwins,
@@ -1471,7 +1803,7 @@ int main(int argc, char **argv)
 	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 0) == 1 && count_ev(mac2, DESK_EV_KEY, 30, 0) == 0,
 	      "the late key-up went nowhere");
 	check_consistent("after the window list");
-	CHECK(menu_title_shows("second"), "the menu bar names the new front window (\"second\")");
+	CHECK(menu_title_icon_only(), "the Application menu title stays an icon");
 	/* Command-Tab: the next in that order ("third"), Tab never reaches a
 	 * window; Command-Shift-Tab back; from the last Mac to the first other
 	 * window, and round */
@@ -1720,7 +2052,7 @@ int main(int argc, char **argv)
 		wm_button(0, 1, ++t);
 		move_to(70, 60, &t);
 		move_to(205, 60, &t);
-		move_to(330, 204, &t);
+		move_to(245, panel_y("Sound"), &t);
 		if (!pass) memcpy(native_menu, pix, W * H);
 		else {
 			CHECK(!memcmp(native_menu, pix, W * H), "guest panels stay out of the Apple menu");
@@ -1741,7 +2073,7 @@ int main(int argc, char **argv)
 	wm_button(0, 1, ++t);
 	move_to(70, 60, &t);
 	move_to(205, 60, &t);
-	move_to(245, 220, &t);
+	move_to(245, panel_y("Startup Disk"), &t);
 	wm_button(0, 0, ++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk opens the native control panel");
 	wm_open_panel("Startup Disk");
@@ -1751,17 +2083,18 @@ int main(int argc, char **argv)
 	wm_button(0,1,++t);
 	move_to(70,60,&t);
 	move_to(205,60,&t);
-	move_to(245,140,&t);
+	move_to(245,panel_y("Mission Control"),&t);
 	wm_button(0,0,++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_MISSION, "Mission Control in Control Panels");
 	wm_open_panel("Mission Control");
 	CHECK(commands[ncommands-1] == CMD_MISSION, "Mission Control opens by name");
 	test_mission_panel(dir,&t);
+	test_prefs_panels(dir,&t);
 	move_to(13,10,&t);
 	wm_button(0,1,++t);
 	move_to(70,60,&t);
 	move_to(205,60,&t);
-	move_to(245,108,&t);
+	move_to(245,panel_y("Dock"),&t);
 	wm_button(0,0,++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_DOCK, "Dock in Control Panels");
 	wm_open_panel("MacTCP");
@@ -1922,6 +2255,8 @@ int main(int argc, char **argv)
 	guest = malloc(W * H);
 	memset(guest, C_RED, W * H);
 	test_dock_modes(dir,guest,&t);
+	test_drag_image(dir,guest,&t);
+	test_dock_slide(guest,&t);
 	/* The second Finder mouse-down creates the folder before mouse-up. */
 	move_to(W-40, 52, &t);
 	wm_button(0, 1, ++t);
@@ -1981,9 +2316,10 @@ int main(int argc, char **argv)
 	uint8_t *rest = malloc(W * 80);
 	memcpy(rest, pix + W*(H-80), W*80);
 	unsigned cycle_pixels = 0;
+	/* Tick at the 65 ms launch period, as the main loop's deadline does. */
 	for (int k = 0; k < 20; k++) {
 		dock_pixels = 0;
-		wm_tick(t += 100);
+		wm_tick(t += 65);
 		cycle_pixels += dock_pixels;
 		CHECK(k < 16 ? dock_pixels > 0 && dock_pixels <= 32*38 : dock_pixels == 0,
 		      "bounce frame %d submits %u pixels",k,dock_pixels);
@@ -2315,6 +2651,19 @@ int main(int argc, char **argv)
 	wm_mission = MISSION_DEFAULTS;
 	wm_space_outline = 0;
 	wm_effects = 1;
+	/* Late frames skip ahead: the transition still ends after its length
+	 * (8 x 26 ms), and closing again returns to the desktop. */
+	wm_key(67, 1, 0, 0, ++t);
+	int late_ticks = 0;
+	while (wm_timeout(t) <= 26 && late_ticks < 20) {
+		wm_tick(t += 90);
+		late_ticks++;
+	}
+	CHECK(late_ticks <= 3, "late ticks finish the opening on time (%d ticks)", late_ticks);
+	check_consistent("overview after late frames");
+	wm_key(1, 1, 0, 0, ++t);
+	for (int k = 0; k < 20; k++) wm_tick(t += 30);
+	check_consistent("overview closed after late frames");
 	wm_key(67, 1, 0, 0, ++t);
 	memcpy(empty_overview,pix,W*H);
 	unsigned transition_pixels = 0;

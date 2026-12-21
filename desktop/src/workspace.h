@@ -27,9 +27,45 @@ static int workspace_window(Win *w)
 
 static int dock_auto_hidden(void);
 
+/* An automatically hidden Dock slides in from the bottom edge and back
+ * out (about 150 ms). dock_slide lowers it by that many pixels. */
+#define SLIDE_MS 150
+#define DOCK_H 47
+static int dock_slide, slide_hiding, sliding;
+static uint32_t slide_t0;
+
 static int show_dock(void)
 {
-	return !overview && !fullscreen && (reveal || !dock_auto_hidden()) && desktop_window();
+	return !overview && !fullscreen && (reveal || slide_hiding || !dock_auto_hidden()) && desktop_window();
+}
+
+static void slide_start(int hiding)
+{
+	if (!wm_effects || !wm_dock_slide || private_panel) {
+		sliding = slide_hiding = dock_slide = 0;
+		return;
+	}
+	/* Reverse from wherever a running slide has got to. */
+	int from = sliding ? dock_slide : hiding ? 0 : DOCK_H;
+	sliding = 1;
+	slide_hiding = hiding;
+	hover = -1;	/* no name label while moving */
+	/* Back-date the start so the distance left takes its share of the time. */
+	int done = hiding ? from : DOCK_H - from;
+	slide_t0 = event_now - SLIDE_MS * done / DOCK_H;
+	dock_slide = from;
+}
+
+/* Ease out: fast at first, settling at the end. Returns 1 when done. */
+static int slide_step(uint32_t now)
+{
+	int p = (int)(now - slide_t0) * 256 / SLIDE_MS;
+	if (p > 256 || p < 0) p = 256;
+	int eased = 256 - (256 - p) * (256 - p) / 256;
+	dock_slide = slide_hiding ? DOCK_H * eased / 256 : DOCK_H - DOCK_H * eased / 256;
+	if (p < 256) return 0;
+	sliding = slide_hiding = dock_slide = 0;
+	return 1;
 }
 static Rect dock_area(void) { return rect_make(0, wm_screen->h - 80, wm_screen->w, 80); }
 static int dock_hit(int x, int y);
@@ -50,6 +86,7 @@ void wm_set_dock_mode(int mode)
 	if (mode != DOCK_ALWAYS) last_hiding = mode;
 	if (!wm_screen) return;
 	reveal = 0;
+	sliding = slide_hiding = dock_slide = 0;
 	dock_refresh_hover();
 	paint(dock_area());
 	update_cursor_visibility();
@@ -68,6 +105,9 @@ static int dock_edge(int y)
 	if (y < wm_screen->h - 67) reveal = 0;
 	else if (y == wm_screen->h - 1 && !reveal)
 		reveal = dock_auto_hidden() && desktop_window();
+	/* Slide only when the Dock really appears or disappears. */
+	if (old != reveal && !overview && !fullscreen && desktop_window() && dock_auto_hidden())
+		slide_start(!reveal);
 	return old != reveal;
 }
 
@@ -154,7 +194,7 @@ static void dock_layout(Dock *d)
 	d->pitch = (wm_screen->w - 18) / n;
 	if (d->pitch > 42) d->pitch = 42;
 	int width = d->pitch * n + 18;
-	d->box = rect_make((wm_screen->w - width) / 2, wm_screen->h - 47, width, 47);
+	d->box = rect_make((wm_screen->w - width) / 2, wm_screen->h - 47 + dock_slide, width, 47);
 	d->tip = (Rect){0};
 	d->lift = (Rect){0};
 	d->rise = 0;
@@ -225,7 +265,7 @@ static void dock_after_move(int was_hidden)
 
 static int dock_hit(int x, int y)
 {
-	if (y < wm_screen->h - 47 || !show_dock())
+	if (y < wm_screen->h - 47 || !show_dock() || slide_hiding)
 		return -1;
 	Dock d;
 	dock_layout(&d);

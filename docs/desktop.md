@@ -105,8 +105,9 @@ than 256 rectangles), which has not occurred.
 * **Damage.** A client sends `DESK_DAMAGE` with a rectangle in its window;
   the server repaints that rectangle of the screen, which copies only the
   visible parts of the window.
-* **Moving windows** works as in System 7: a dotted outline follows the
-  pointer, and the window moves when the button is released (one repaint of
+* **Moving windows** works as in System 7.5: a gray (dotted) outline of the
+  window's outer frame follows the pointer, without a separate title bar
+  line, and the window moves when the button is released (one repaint of
   the old and new rectangles). Live dragging would repaint the window and what
   it uncovers 20-60 times a second, which a 68030 cannot do at 640x480. The
   outline saves the pixels under it and is taken off and put back by any
@@ -379,8 +380,9 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   the Mac that loses the front gets key-up and button-up for what it had
   down. The server counts the key, button and move events it sends to each
   window (`deskstat -u`).
-* **Application menu.** The right end of the bar names the front
-  window. The menu lists Macs first, then other windows, each group in
+* **Application menu.** The right end of the bar shows only an icon, as
+  in System 7, so 640-pixel screens keep room for application menus. The
+  menu checks the front window and lists Macs first, then other windows, each group in
   opening order. Choose a window to bring it forward. Command-Tab steps
   through this list and Command-Shift-Tab goes back. The desktop consumes
   the Tab and hands the clipboard to the Mac brought forward. A host OS
@@ -789,20 +791,33 @@ PCI requires Linux PCI sysfs support, absent on the current m68k build.
 NuBus uses `nubus-report`. A slot reserved for [experimental passthrough](nubus-passthrough.md)
 does not by itself establish that a MacBox is using it.
 
+Finder follows the modern Mac OS keyboard. Command-Shift-? (Help >
+Keyboard Shortcuts) lists them in a window.
+
 | Action | How |
 |---|---|
-| Open an item or its enclosing folder | Double-click or Command-O, Command-Up for the parent |
-| Make a folder, rename, close | Command-N, Return, Command-W |
-| Inspect or find | Command-I with no selection inspects the folder. For files, Command-I shows size, modified time, Unix mode and owner. Command-F selects a matching name in this folder. |
-| Select items | Arrow keys, Shift-click, Command-A for all, Escape to clear |
+| Open an item or its enclosing folder | Double-click or Command-O (Command-Down), Command-Up for the parent. A window with a toolbar browses in place. Command-double-click opens a new window. Without a toolbar, or with Open folders in new windows set in Preferences, each folder opens its own window as in System 7. |
+| Go back and forward | Command-[ and Command-], or the toolbar arrows. Each window keeps its own history. |
+| New window, new folder | Command-N opens a Finder window. Command-Shift-N makes a folder and renames it. Command-Option-N makes a folder and moves the selection into it. |
+| Rename, close | Return renames. Command-W closes. Command-Option-W closes every Finder window. |
+| Quick Look | Space or Command-Y previews the selection: text, PPM/PGM and GIF pictures, and otherwise a large icon with the item's details. Arrow keys step through the folder; Space or Escape closes the preview. |
+| Inspect or find | Command-I with no selection inspects the folder. For files, Command-I shows size, modified time, Unix mode and owner. Command-F searches this folder and the folders inside it, or Home from the desktop, and lists matches as aliases in a Search window whose Where column names each enclosing folder. |
+| Recents | Go > Recents (Command-Shift-F) lists the last 30 documents opened from Finder, newest first. |
+| Select items | Type the start of a name. Tab and Shift-Tab step alphabetically. Arrow keys move. Shift-click extends a range in list view, Command-click toggles, Command-A selects all, Escape clears. Drag across empty space for a selection rectangle. |
+| List view | Command-2. Click a column title to sort by it and click again to reverse. Click a folder's triangle, or press Right and Left (Command-Right, Command-Left), to show and hide what it contains. |
+| Window furniture | Command-Option-T shows or hides the toolbar, Command-Option-S the sidebar, Command-/ the status bar. Command-, opens Finder Preferences. Each folder remembers its view, sort order and path bar. |
 | Resize | Drag the overlapping squares in the lower-right corner of a folder, Terminal or text window. Drag the scroll thumb in a folder to browse its contents. |
 | Spring-loaded folders | Drag over a background Finder window to raise it. Hold over a folder or either Trash icon for about a second. The target highlights, flashes twice and opens. Keep dragging to browse deeper. Release to drop or press Escape to cancel. Temporary windows close when the drag ends, except for the destination. |
-| Move or copy | Drag between folders on the same filesystem to move, drag across filesystems or Option-drag to copy, Command-D to duplicate. Use Command-X to cut or Command-C to copy one or more items, then Command-V to paste. Cut leaves each original in place until pasted. |
+| Drag feedback | Dotted outlines of each selected icon and its name follow the pointer (up to six items with names, twelve icons without). A folder window that would receive the drop shows a frame inside its edge. Option shows a + badge (copy), Command-Option an arrow badge (alias). Releasing where nothing can take the items, such as over a Mac window or the menu bar, zooms the outlines back. |
+| Move or copy | Drag between folders on the same filesystem to move, drag across filesystems or Option-drag to copy, Command-D to duplicate. Use Command-X to cut or Command-C to copy, then Command-V to paste. Command-Option-V (Edit > Move Item Here) moves copied items instead. Cut leaves each original in place until pasted. Copies over 1 MB or 50 items run in the background in a Copy window with a Stop button. |
+| Name conflicts | When an item of the same name exists, Finder asks: Keep Both adds "copy" to the new name, Replace moves the existing item to Trash, Skip leaves it, Stop ends the operation. Apply to all answers for the rest. Pasting or Option-dragging an item beside itself keeps both without asking. |
+| Undo | Command-Z undoes the last move, copy, new folder, discard or replace (not a rename): copies and new folders go to Trash, moved and discarded items come back. |
 | Arrange icons | Drag to a free spot in icon view. Special > Clean Up resets positions. |
-| Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop or into Applications to create an alias. The original stays in place. Command-L makes an alias in the current folder. |
+| Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop or into Applications to create an alias. The original stays in place. Command-L makes an alias in the current folder. Command-R shows an alias's original. |
 | Use an alias | Double-click the arrow-badged icon to launch its target. Moving the original can break the symbolic link. Sending the alias to Trash leaves the original intact. |
-| Discard or restore | Drag to Trash or Command-Backspace. Select an item in Trash and use File > Put Away (Command-Y), or drag it to another folder. |
-| Erase discarded files | Special > Empty Trash, then confirm. Escape cancels. |
+| Discard or restore | Drag to Trash or Command-Delete. In Trash, Command-Delete (File > Put Away) puts the selection back, or drag it to another folder. |
+| Erase discarded files | Special > Empty Trash, then confirm, or Command-Shift-Delete. Escape cancels. |
+| Other keys | Command-Shift-. shows hidden Unix files, Command-E ejects a removable volume, Command-Option-R refreshes. |
 
 Hold the mouse still for 450 ms, Control-click or right-click to open
 a shortcut menu. Drag before the hold expires to move an icon. On an
@@ -818,7 +833,15 @@ such as AppleShare are excluded. Originals stay in place. Sharing does
 not start a file server or change access permissions on the originals.
 
 View offers large and small icons, lists sorted by name, size, kind, date
-or label, and a switch for hidden Unix files. Label uses the
+or label, and a switch for hidden Unix files. Names sort as Finder does on
+modern Mac OS: case is ignored and numbers compare by value, so Track 9
+comes before Track 10. Preferences can put folders first.
+The toolbar (back, forward, view buttons, the Action menu and a search
+field) is on by default on screens at least 600 pixels wide. The sidebar
+lists favourite folders and volumes; it is off by default on 68k Macs and
+on screens narrower than 800 pixels. Choices are kept in
+`~/.finder-prefs`, per-folder views in the `user.finder.view` extended
+attribute or `~/.finder-views`. Column view is not available yet. Label uses the
 `user.finder.label` extended attribute where supported and otherwise lasts
 for the open window. Finder hides Mac resource and metadata directories
 and transfers the matching `.rsrc` and `.finf` files with their data.
@@ -826,8 +849,8 @@ Desktop drops move local files and copy across volumes. On writable mounted
 volumes Finder uses a per-user `.Trash-UID` directory at the mount root.
 Open the volume folder inside Trash to put items back or empty that volume.
 Empty Trash elsewhere clears local items only. Read-only disks support copying.
-Existing destinations are
-never replaced. Folder size in Get Info is the directory entry size.
+An existing destination is replaced only when you choose Replace, which
+moves it to Trash first. Folder size in Get Info is the directory entry size.
 
 #### Choosing the application for a document
 
@@ -1235,6 +1258,10 @@ Dock only when a window overlaps it, keep it visible, or use the default
 behavior. Save stores the choice for your account.
 
 Move the pointer or drag an item to the bottom edge to reveal the Dock.
+With effects on, a hidden Dock slides up over about 150 ms and slides
+back down when the pointer leaves; each frame repaints only the Dock's
+columns. The launch bounce follows the clock, so a busy machine skips
+frames instead of slowing the hop.
 Move up away from the Dock to hide it again. A Dock icon's menu,
 Command-Option-D or F12 switches between always visible and the last
 hiding mode for the current session.
@@ -1276,7 +1303,12 @@ restore it on its original Space. Click Trash at the far right to open it,
 or drag selected Finder items onto it to move them to Trash.
 
 Press F9 or click Window Overview in the Dock. The menu bar and Dock hide
-while windows spread into application groups. The top strip starts with
+while windows spread into application groups. The transition eases in
+and out and its length comes from the Speed setting (eight frame
+periods). Window images draw up to 60 frames a second and take their
+position from the clock, so slow frames skip ahead. If the machine falls
+behind twice running, the transition draws fewer frames and then
+switches to outlines for the rest of that run. The top strip starts with
 four Spaces. The larger previews below belong to the current Space and
 include minimized windows. Finder folders and Terminal windows each form
 a group. Other windows group by their displayed application name. A MacBox
@@ -1308,8 +1340,9 @@ To boot a complete System Folder or an existing HFS disk directly into
 a Space, see [Boot a whole Mac](boot-macbox.md).
 
 Click the small diagonal arrows next to the close box on a MacBox title
-bar. In an integrated app such as Photoshop, use the button immediately
-left of the application switcher at the right end of the menu bar.
+bar. In an integrated app such as Photoshop, use the raised button with
+two arrows immediately left of the Application menu icon at the right
+end of the menu bar.
 Control–Command–F works from either kind of MacBox.
 
 The window outline expands and the Mac gets a Space of its own. The
