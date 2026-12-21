@@ -2,6 +2,7 @@
  * All SCSI transactions run here, never on the desktop input thread. */
 #define _GNU_SOURCE
 #include "bluescsi_wifi.h"
+#include "bluescsi_poll.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -163,10 +164,12 @@ static int setup_tap(uint8_t *mac)
 	return ioctl(net, SIOCSIFFLAGS, &r);
 }
 /* Returns 1 if a frame was addressed to this adapter alone, 0 if there
- * were none or only broadcast and multicast frames, -1 on a bad reply. */
-static int receive_frames(const uint8_t *p, int n)
+ * were none or only broadcast and multicast frames, -1 on a bad reply.
+ * Counts the frames passed on and their bytes. */
+static int receive_frames(const uint8_t *p, int n, int *frames, int *bytes)
 {
 	int unicast = 0;
+	*frames = *bytes = 0;
 	/* 6-byte DaynaPort header per packet, length includes Ethernet FCS. */
 	for (;;) {
 		if (n < 6)
@@ -180,6 +183,8 @@ static int receive_frames(const uint8_t *p, int n)
 		if (size < 18 || size > 1520 || size > (unsigned)n)
 			return -1;
 		if (!(p[0] & 1)) unicast = 1;
+		++*frames;
+		*bytes += size;
 		if (write(tap, p, size - 4) < 0 && errno != EAGAIN && errno != EIO)
 			return -1;
 		if (!more)
@@ -420,6 +425,27 @@ static void update(void)
 		lease_pending = 1;
 	}
 }
+/* Another interface carries the network and this one has no address:
+ * the same test that keeps lease() from asking for a second one. */
+static int standby(void)
+{
+	struct ifreq r = {0};
+	strcpy(r.ifr_name, iface);
+	if (!link_up || !ioctl(net, SIOCGIFADDR, &r)) return 0;
+	for (int i = -1; i < WIFI_MAX; i++) {
+		if (i < 0) strcpy(r.ifr_name, "eth0");
+		else snprintf(r.ifr_name, IFNAMSIZ, "bswifi%d", i);
+		if (strcmp(r.ifr_name, iface) && !ioctl(net, SIOCGIFADDR, &r)) return 1;
+	}
+	return 0;
+}
+static int setting(const char *name, int low, int high, int value)
+{
+	const char *s = getenv(name);
+	char *end;
+	long n = s ? strtol(s, &end, 10) : 0;
+	return s && *s && !*end && n >= low && n <= high ? (int)n : value;
+}
 static int serve(const struct adapter *a)
 {
 	device = a->fd;
@@ -460,10 +486,16 @@ static int serve(const struct adapter *a)
 	// Give rcS's parallel eth0 DHCP attempt first choice of the default route.
 	dhcp_after = now() + (if_nametoindex("eth0") ? 12000 : 0);
 	int64_t refresh = 0, rx = 0;
-	int failures = 0, idle_ms = 20, idle_max = 250;
-	/* BLUESCSI_WIFI_IDLE_MS=100 restores the older, faster idle polling. */
-	const char *limit = getenv("BLUESCSI_WIFI_IDLE_MS");
-	if (limit && atoi(limit) >= 20 && atoi(limit) <= 2000) idle_max = atoi(limit);
+	int failures = 0, waiting = 0;
+	/* bluescsi_poll.h and docs/networking.md describe these. With
+	 * BLUESCSI_WIFI_FAST_POLL=1 the adapter is polled as it was before. */
+	struct wifi_poll pace = {
+		.idle_ms = WIFI_POLL_FAST,
+		.idle_max = setting("BLUESCSI_WIFI_IDLE_MS", 20, 2000, 250),
+		.standby_ms = setting("BLUESCSI_WIFI_STANDBY_MS", 0, 10000, 1000),
+		.old = setting("BLUESCSI_WIFI_FAST_POLL", 0, 1, 0),
+	};
+	if (pace.old) fprintf(stderr, "BlueSCSI: %s polling at the old rate\n", iface);
 	while (!stop) {
 		int status;
 		if (dhcp > 0 && waitpid(dhcp, &status, WNOHANG) == dhcp) {
@@ -481,6 +513,13 @@ static int serve(const struct adapter *a)
 			if (state.from_firmware && state.saved[0] && !link_up &&
 			    now() >= recall_after && state.state == WIFI_IDLE) recall();
 			refresh = now() + (busy() ? 400 : 3000);
+			if (standby() != waiting) {
+				waiting = !waiting;
+				if (!pace.old && pace.standby_ms > pace.idle_max)
+					fprintf(stderr, "BlueSCSI: %s %s\n", iface, waiting ?
+					        "has no address while another interface has one: polling slowly" :
+					        "polling at the normal rate");
+			}
 		}
 		/* Linux activates the transmit queue asynchronously after carrier
 		 * comes up. Wait for linkwatch before injecting packets or DHCP. */
@@ -491,10 +530,14 @@ static int serve(const struct adapter *a)
 		if (now() >= rx) {
 			lease();
 			/* Firmware stops after crossing 3048 frame bytes. Allow
-			 * another maximum frame plus all possible packet headers. */
-			uint8_t data[6144] = {0};
+			 * another maximum frame plus all possible packet headers.
+			 * Only the bytes the command returned are read, so only
+			 * the first header needs clearing. */
+			static uint8_t data[6144];
+			int frames, bytes;
+			memset(data, 0, 6);
 			int n = command(8, 0, 0xc0, data, sizeof data);
-			int ours = receive_frames(data, n);
+			int ours = receive_frames(data, n, &frames, &bytes);
 			if (ours < 0) {
 				if (failures < 6 && ++failures == 5)
 					fprintf(stderr, "BlueSCSI: %s repeated frame read errors, retrying\n", iface);
@@ -502,20 +545,16 @@ static int serve(const struct adapter *a)
 			} else {
 				failures = 0;
 				/* Yield the shared SCSI bus to disk and CD after an idle
-				 * period. Every poll is a whole SCSI command, and on a
-				 * 68040 the interrupt work for one takes milliseconds
-				 * away from whatever is running (docs/quadra-speed.md).
-				 * Resume fast polling on TX or on a frame addressed to
-				 * us. Broadcast chatter is read out but must not keep
-				 * an idle Mac polling at full rate. */
-				if (ours) idle_ms = 20;
-				else if (idle_ms < 100) idle_ms += 10;
-				else if (idle_ms < idle_max) idle_ms += 25;
-				rx = now() + (be16(data) ? 1 : idle_ms);
+				 * period. Resume fast polling on TX or on a frame
+				 * addressed to us. An adapter that is asking for its
+				 * own address is not on standby. */
+				rx = now() + wifi_poll_next(&pace, ours, frames, bytes, waiting && dhcp <= 0);
 			}
 		}
 		struct pollfd p[2] = {{server, POLLIN, 0}, {tap, POLLIN, 0}};
-		int delay = rx - now();
+		/* A standby adapter reads once a second. Scan and join progress
+		 * and the link check must not wait for that. */
+		int delay = (rx < refresh ? rx : refresh) - now();
 		if (poll(p, 2, delay > 0 ? delay : 0) < 0) {
 			if (errno == EINTR)
 				continue;
@@ -535,8 +574,8 @@ static int serve(const struct adapter *a)
 				int failed = command(10, 0, 0, frame, bytes) != bytes;
 				if (failed && !tx_error) fprintf(stderr, "BlueSCSI: %s frame write failed\n", iface);
 				tx_error = failed;
-				idle_ms = 20;
-				if (rx > now() + 10) rx = now() + 10;
+				int soon = wifi_poll_sent(&pace);
+				if (rx > now() + soon) rx = now() + soon;
 			}
 		}
 	}
