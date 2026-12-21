@@ -95,7 +95,10 @@ typedef struct {
 	char name[64];
 	char printer[32];
 } MpItem;
-enum { MP_WAITING, MP_PRINTING, MP_DONE, MP_FAILED };
+/* ITEM states, as in print/macprint_proto.h (MP_STATE_*): the client is
+ * still sending, waiting in the queue, printing, failed (listed for ten
+ * minutes; CNCL removes it). */
+enum { MP_SENDING, MP_WAITING, MP_PRINTING, MP_FAILED };
 #define MP_JOBS 32
 const char *printconf_state(uint32_t state);
 /* Send LIST and collect the ITEM answers until END. The socket should
