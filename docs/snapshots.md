@@ -261,6 +261,8 @@ Refused at restore, with a message naming the difference:
   `getauxval(AT_PHDR)`), so any rebuild invalidates old snapshots;
 - CPU type (from /proc/cpuinfo: an 040 snapshot has 040 code paths and
   CPUFlag) and RAM size;
+- whether the Mac was told it has an FPU (`fpu_type`, from the host's
+  `/proc/cpuinfo` or `MACBOX_FPU`, `docs/duo-230.md` "FPU");
 - prefs that shape the machine: rom, ramsize, modelid, cpu, fpu, disk
   list, extfs, ether, nocdrom, nosound, seriala/b, udptunnel, bootdrive,
   bootdriver, idlewait; the floppy list through `FLPB` (paths and images,
