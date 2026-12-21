@@ -2379,6 +2379,19 @@ int main(int argc, char **argv)
 	wm_mission = MISSION_DEFAULTS;
 	wm_space_outline = 0;
 	wm_effects = 1;
+	/* Late frames skip ahead: the transition still ends after its length
+	 * (8 x 26 ms), and closing again returns to the desktop. */
+	wm_key(67, 1, 0, 0, ++t);
+	int late_ticks = 0;
+	while (wm_timeout(t) <= 26 && late_ticks < 20) {
+		wm_tick(t += 90);
+		late_ticks++;
+	}
+	CHECK(late_ticks <= 3, "late ticks finish the opening on time (%d ticks)", late_ticks);
+	check_consistent("overview after late frames");
+	wm_key(1, 1, 0, 0, ++t);
+	for (int k = 0; k < 20; k++) wm_tick(t += 30);
+	check_consistent("overview closed after late frames");
 	wm_key(67, 1, 0, 0, ++t);
 	memcpy(empty_overview,pix,W*H);
 	unsigned transition_pixels = 0;

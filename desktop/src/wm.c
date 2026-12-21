@@ -2966,7 +2966,10 @@ static void ov_open(void)
 	ov.frame_ms = wm_mission.frame_ms;
 	ov.budget = (size_t)wm_mission.cache_kib * 1024;
 	ov.direction = ov.style != MISSION_INSTANT;
-	ov.step = ov.direction ? 1 : OV_STEPS;
+	ov.step = ov.direction ? OV_UNIT : OV_STEPS;
+	/* Window images move at up to 60 frames a second when the machine
+	 * keeps up; the clock sets their position, the setting the length. */
+	ov.cadence = ov.style == MISSION_IMAGES && ov.frame_ms > OV_CADENCE ? OV_CADENCE : ov.frame_ms;
 	update_cursor_visibility();
 	wm_redraw_all();
 }
@@ -2999,7 +3002,7 @@ static void ov_close(Win *w)
 	ov.select = w ? w->id : 0;
 	ov.pressed = ov.dragging = ov.focus = 0;
 	ov.target = -1;
-	if (ov.style != MISSION_INSTANT && ov.step > 1) {
+	if (ov.style != MISSION_INSTANT && ov.step > OV_UNIT) {
 		ov.direction = -1;
 		ov.next = 0;
 	} else ov_finish();
@@ -3008,11 +3011,33 @@ static void ov_close(Win *w)
 static void ov_tick(uint32_t now)
 {
 	if (!overview || !ov.direction || (ov.next && (int32_t)(now-ov.next) < 0)) return;
-	unsigned late = ov.next ? (now-ov.next)/ov.frame_ms : 0;
-	int advance = late >= OV_STEPS ? OV_STEPS : 1+(int)late;
-	ov.next = now + ov.frame_ms;
 	int previous = ov.step;
-	ov.step += ov.direction*advance*(ov.style == MISSION_BOXES ? 3 : 1);
+	if (!ov.next) {
+		/* A new run (or a reversal) starts one frame in. */
+		ov.from = ov.step;
+		ov.t0 = now - ov.cadence;
+		ov.late = 0;
+	} else if ((int)(now - ov.next) > ov.cadence) {
+		/* Late twice running: draw fewer frames, then only outlines. */
+		if (++ov.late >= 2) {
+			ov.late = 0;
+			if (ov.cadence < ov.frame_ms) ov.cadence = ov.frame_ms;
+			else if (ov.style == MISSION_IMAGES) {
+				ov.style = MISSION_BOXES;
+				ov.from = ov.step;
+				ov.t0 = now;
+				ov.next = now + ov.cadence;
+				paint(screen_rect());
+				return;
+			}
+		}
+	} else ov.late = 0;
+	ov.next = now + ov.cadence;
+	/* Outlines are cheap to draw and finish three times sooner. */
+	int span = ov.frame_ms * (OV_STEPS / OV_UNIT) / (ov.style == MISSION_BOXES ? 3 : 1);
+	int moved = (int)(now - ov.t0) * OV_STEPS / (span > 0 ? span : 1);
+	ov.step = ov.from + ov.direction * (moved > OV_STEPS ? OV_STEPS : moved);
+	if (ov.step == previous) return;
 	if (ov.step <= 0) {
 		ov_finish();
 		return;

@@ -1,11 +1,14 @@
 /* Included by workspace.h. Geometry is rebuilt from the live window list.
  * Keep IDs, never client pointers, between animation frames and drag events. */
-enum { OV_STEPS = 8, OV_EDGE_LIMIT = 8 };
+/* Progress runs from 0 to OV_STEPS. The Speed setting's frame period
+ * times OV_STEPS/OV_UNIT is the length of the transition; frames come
+ * every cadence ms and take their position from the clock. */
+enum { OV_STEPS = 64, OV_UNIT = 8, OV_EDGE_LIMIT = 8, OV_CADENCE = 16 };
 static struct {
-	int style, frame_ms;
+	int style, frame_ms, cadence, late, from;
 	size_t budget;
 	int step, direction, finishing, focus, pressed, x, y, dragging, target, select, destination;
-	uint32_t next;
+	uint32_t next, t0;
 	Rect ghost;
 	/* Geometry shared by the edge repaints within one outline tick. */
 	Rect boxes[OV_EDGE_LIMIT];
@@ -175,14 +178,23 @@ static int ov_hit(Preview *list, int n, int x, int y)
 	return 0;
 }
 
+/* Smoothstep, 0..OV_EASE_FULL: gentle start and finish, fastest midway. */
+#define OV_EASE_FULL 4096
+static int ov_ease(int step)
+{
+	if (step <= 0) return 0;
+	if (step >= OV_STEPS) return OV_EASE_FULL;
+	int p = step * OV_EASE_FULL / OV_STEPS;
+	return p * p / OV_EASE_FULL * (3 * OV_EASE_FULL - 2 * p) / OV_EASE_FULL;
+}
+
 static Rect ov_frame_at(Preview *p, int step)
 {
 	Rect b = p->box;
 	if (step >= OV_STEPS) return b;
 	Rect a = p->win->exclusive ? screen_rect() : window_area(p->win);
 	if (p->win->minimized && p->win->id != ov.select) a = rect_make((b.x0+b.x1)/2-12, wm_screen->h-30, 24, 20);
-	int full = OV_STEPS*OV_STEPS;
-	int t = full - (OV_STEPS-step)*(OV_STEPS-step);
+	int full = OV_EASE_FULL, t = ov_ease(step);
 	return (Rect){a.x0+(b.x0-a.x0)*t/full, a.y0+(b.y0-a.y0)*t/full,
 	              a.x1+(b.x1-a.x1)*t/full, a.y1+(b.y1-a.y1)*t/full};
 }
@@ -196,7 +208,7 @@ static Rect ov_expansion(int step)
 {
 	Rect a = rect_inset(space_box(ov.destination),2);
 	a.y1 -= 17;
-	int t = step*step, full = OV_STEPS*OV_STEPS;
+	int t = ov_ease(step), full = OV_EASE_FULL;
 	int w = wm_screen->w, h = wm_screen->h;
 	return (Rect){a.x0*t/full, a.y0*t/full,
 	              w+(a.x1-w)*t/full, h+(a.y1-h)*t/full};
