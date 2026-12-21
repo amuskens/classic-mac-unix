@@ -16,11 +16,51 @@ settings only when REMOTE_KEY is set. The test image starts with all
 three controls on. Leave REMOTE_KEY unset for ordinary images.
 
 The desktop starts Dropbear for the original mac session on a trusted
-boot. The first boot generates a host key on the writable system disk.
+boot. If the desktop does not, `remote-ssh-watch` does (below, "When desk
+is not running"). The first boot generates a host key on the writable system disk.
 Keep booted disks private. Cloning a booted disk copies its host identity.
 Dropbear accepts public keys only, denies root login and restricts logins
 to the quadra-remote group. The public key file is root-managed. Host
 key generation can take time on a real 68k machine.
+
+## When desk is not running
+
+SSH does not depend on the desktop. `/etc/init.d/S50remote` starts
+`remote-ssh-watch` on a disk built with Remote Access (it exits at once on
+other disks). Every 10 seconds the watch checks three things. Is SSH wanted,
+by the same rule desk uses: Dropbear, `authorized_keys`, and mode 1, 3
+or 7 in `/etc/remote/mode`? Is anything listening on port 22? Is desk
+running? If SSH is wanted and nothing has listened for two checks in a row,
+it starts the same server through `desk-ssh` with its own pid file
+(`/run/remote-ssh.pid`):
+
+- desk did not start (no session user, an untrusted command line, a broken
+  binary, no `desktop` on the command line), crashed or exited: SSH is up
+  within about 20 seconds of S50remote, or of the server going away.
+- desk runs but has not started SSH 240 seconds after boot (a desk that
+  hangs on the way up): the watch starts it then.
+
+desk stays in charge while it runs. Whenever desk starts its own server
+(`desk-ssh` with no argument), the watch's server stops first
+(`remote-ssh-watch yield`) and desk's takes port 22. The watch never stops
+desk's server. When the switch in Remote Access is turned off, desk writes
+mode 0 and the watch stops its own server within 10 seconds. Open sessions
+stay, as they do when desk stops its server. Without desk, write the mode
+by hand: `echo 0 | doas tee /etc/remote/mode`.
+
+The watch also starts SSH on an untrusted boot (`/run/cmdline-untrusted`,
+docs/accounts.md, "Boot volume"), where desk does not run at all. The
+tripwire withholds what the person at the machine could use: automatic
+login, `rootshell` and the Mac. SSH gives nothing to that person. It
+admits only the holder of the test key, and that is how the owner can
+look at the boot and run `doas boot-cmdline accept` from away. On
+21 Dec 2026 a kernel swap left the Quadra's `/etc/boot-cmdline` one
+switch longer than its command line. desk did not start, so neither did
+SSH, and the machine stayed unreachable until someone was at it.
+
+`doas remote-ssh-watch status` shows the watch's server, port 22 and the
+mode. The log is `/run/remote-ssh.log`. The shutdown script stops the
+watch first.
 
 ## Connect
 
