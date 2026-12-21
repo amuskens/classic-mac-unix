@@ -434,17 +434,24 @@ bool VideoInit(bool classic)
 	modes.push_back(mode);		// (the first mode: snapshots save its index)
 	printf("macbox: screen %dx%d, %d bpp, %d bytes/row, at 0x%08x (%.16s)\n",
 	       mode.x, mode.y, bpp, mode.bytes_per_row, (unsigned)Host2MacAddr(screen), fb_fix.id);
+	// (palette loading is still tried on a card that only probably has none)
+	bool clut_doubtful = false;
 	if (fb_fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR) {
 		fb_no_clut = true;
 		warn_no_clut("has no Linux palette driver");
-	} else if (fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && strncmp(fb_fix.id, "Generic NuBus", 13) == 0)
+	} else if (fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && strncmp(fb_fix.id, "Generic NuBus", 13) == 0) {
+		clut_doubtful = true;
 		warn_no_clut("probably has no Linux palette driver (kernel without patch 0040)");
+	}
 
 	// 1, 2 and 4 bpp (and 8 on a direct-colour screen) at the same size.
-	// Not on an 8-bit screen without a palette driver: black and white
-	// would come out as the card's colours 0 and 1. A screen that is
-	// itself below 8 bpp has only its own depth, as before.
-	if ((bpp == 8 && !fb_no_clut && fb_fix.visual == FB_VISUAL_PSEUDOCOLOR) ||
+	// Not on an 8-bit screen without a palette driver, known or probable:
+	// black and white would come out as the card's colours 0 and 1. (A
+	// driver that says PSEUDOCOLOR and only refuses the palette when it is
+	// loaded is found too late for this: the Mac has its list of depths by
+	// then.) A screen that is itself below 8 bpp has only its own depth,
+	// as before.
+	if ((bpp == 8 && !fb_no_clut && !clut_doubtful && fb_fix.visual == FB_VISUAL_PSEUDOCOLOR) ||
 	    bpp == 15 || bpp == 16 || bpp == 32) {
 		shadow_surface surface = { screen, fb_fix.line_length, fb_var.xres, fb_var.yres, fb_var.bits_per_pixel };
 		ShadowInit(surface, mode, modes, NULL);
