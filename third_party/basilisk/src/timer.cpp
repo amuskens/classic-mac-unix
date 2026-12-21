@@ -683,13 +683,18 @@ void TimerInterrupt(void)
 unsigned MacboxIdlePeriods(unsigned maximum, int32 period)
 {
 	TMDesc *first = NULL;
+	tm_time_t now;
+	timer_current_time(now);
+	// An active task that is already overdue runs at the next 60 Hz
+	// service, whatever this wait does. Let it limit nothing: on the
+	// Quadra one task in every Finder-launched Mac was always 30 to 500 ms
+	// late at the idle point, which kept every background pause and every
+	// foreground batch at zero (docs/quadra-speed.md).
 	for (TMDesc *d = tmDescList; d; d = d->next)
-		if ((ReadMacInt16(d->task + qType) & 0x8000) &&
+		if ((ReadMacInt16(d->task + qType) & 0x8000) && timer_cmp_time(d->wakeup, now) > 0 &&
 		    (!first || timer_cmp_time(d->wakeup, first->wakeup) < 0))
 			first = d;
 	if (!first) return maximum;
-	tm_time_t now;
-	timer_current_time(now);
 	int64 sec = (int64)first->wakeup.tv_sec - now.tv_sec;
 	if (sec < 0) return 1;
 	if (sec > 1) return maximum;

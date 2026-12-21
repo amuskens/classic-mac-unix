@@ -358,6 +358,24 @@ tests. Neither has run on a Mac. The expected figures are estimates.
    behaviour for that application, and `MACBOX_BG_SLEEP=0` on the
    kernel command line for all ([app Macs](app-macs.md)).
 
+3. Measured on the Quadra on 21 December (integration build of main
+   8545634 with this branch): change 2 alone never paused. The SIGUSR2
+   sample of an idle Quill in the background read "background idle
+   pauses 0". A diagnostic build showed why: the 12-visit grace period
+   completed on every visit, but one active Time Manager task in the
+   Mac (routine at 000f41dc) was always 30 to 520 ms overdue at the idle
+   point, and `MacboxIdlePeriods()` answered 1 for any overdue task, so
+   the pause length came out as 0. The same answer kept a Quill in front
+   at one 10 ms period per wait ("idle batches 0"). An overdue task runs
+   at the next 60 Hz service whatever the wait does, so
+   `MacboxIdlePeriods()` now ignores it. With that build the background
+   Quill paused about 7 times a second, its Mac thread switched 17 to
+   22 times a second in place of 60, and the 2 ms loop got 71.6% of the
+   processor with the Quill idle behind the desktop (66.7% without the
+   change, 85.1% with no Mac), and 59.0% with the Quill idle in front
+   (55.2%). The rest of the cost is in the kernel: 60 to 75% of the Mac
+   thread's samples are outside the 68k code.
+
 Not done:
 
 * A `sched_clock()` read from the VIA timer would let nice values and
