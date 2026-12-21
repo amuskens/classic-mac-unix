@@ -513,6 +513,7 @@ void VideoRefresh(void) {}
 
 // A desktop window (video_desk.cpp): its buffer (width aligned to eight pixels)
 extern bool DeskScreen(uint8 **buf, uint32 *w, uint32 *h, uint32 *bpr, uint32 *map_len);
+extern bool DeskSnapshotNative(void);	// have the Mac set back to the window's depth
 
 // The video driver's state (VIDE chunk) after a restore must be the screen's
 // own mode at the screen's address. ScreenSnapshotSave only saves that, so
@@ -532,11 +533,19 @@ bool ScreenSnapshotSave(SnapBuf &b)
 {
 	// At a lower depth the Mac's screen address is the shadow screen's
 	// (video_shadow.cpp), which a clone could not put in the same place
-	// with the same pixels. The snapshot is retried at later idle points.
+	// with the same pixels. The snapshot is retried at later idle points,
+	// when Monitors is back at the screen's depth.
 	if (ShadowDepth()) {
+		// A Mac that only exists to take this snapshot (an app Mac's first
+		// start) has nobody to set Monitors back. In a desktop window
+		// macbox does it; on the full screen and --headless, or when the
+		// application lowers the depth again each time, the Mac goes on
+		// without the snapshot.
+		if (snapshot_preparing_app() && !(desk_mode && DeskSnapshotNative()))
+			snapshot_refusal_final = true;
 		static char why[96];
-		snprintf(why, sizeof why, "the Mac's screen is at %d bpp, below its own depth (set Monitors back to take a snapshot)",
-		         ShadowDepth());
+		snprintf(why, sizeof why, "the Mac's screen is at %d bpp, below its own depth%s", ShadowDepth(),
+		         snapshot_refusal_final ? "" : " (set Monitors back to take a snapshot)");
 		snapshot_refusal = why;
 		return false;
 	}

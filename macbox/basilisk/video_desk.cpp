@@ -71,6 +71,7 @@ static uint32 desk_depth;
 bool desk_color_pending;			// DeskStartColor has not looked yet (main_macbox.cpp)
 static bool desk_wants_color;		// a colour desktop: start in Colors, not Grays
 static bool desk_wants_native;		// start at the window's own depth
+static int desk_native_again;		// times a snapshot asked for it after the first look
 static uint32 desk_w, desk_h, desk_stride;
 static uint32 desk_win;
 static pthread_t desk_thread;
@@ -849,7 +850,8 @@ static void close_setup(bool finder)
 // this window. Ask QuickDraw to rebuild its own device and palette once,
 // at task level before a snapshot can be taken. Leave later changes alone.
 // The same call brings an app Mac whose System Folder saved a lower depth
-// (video_shadow.cpp) back to the window's own.
+// (video_shadow.cpp) back to the window's own, and again a Mac whose
+// snapshot is due at a lower depth (DeskSnapshotNative).
 extern "C" {
 void macbox_set_color(void);
 struct {
@@ -865,6 +867,8 @@ bool DeskStartColor(M68kRegisters *saved)
 	if (macbox_color.ret) {
 		if (!macbox_color.done) return true; // no snapshots inside SetDepth
 		desk_color_pending = false;
+		macbox_color.ret = 0;		// (DeskSnapshotNative may ask for another look)
+		macbox_color.done = 0;
 		printf("macbox: desktop %s at %u bpp: SetDepth result %d\n", macbox_color.color ? "color" : "grays",
 		       desk_depth, macbox_color.result);
 		return false;
@@ -897,6 +901,27 @@ bool DeskStartColor(M68kRegisters *saved)
 	macbox_color.device = handle;
 	macbox_color.depth = desk_depth;
 	WriteMacInt32(pc, (uint32)macbox_set_color);
+	return true;
+}
+
+// ScreenSnapshotSave (video_fbdev.cpp) refused a snapshot because the Mac is
+// at a lower depth. DeskStartColor looked once, when the Mac started; an
+// application that lowers the depth itself, at any time, comes after that.
+// A Mac that only exists to take its snapshot would wait for good, so it is
+// set back to the window's depth again at the next idle point, and the
+// snapshot is taken at the one after. False once that has been done three
+// times without the depth staying: the application insists, and the caller
+// gives the snapshot up.
+bool DeskSnapshotNative(void)
+{
+	if (!desk_wants_native || !snapshot_preparing_app())
+		return false;
+	if (desk_color_pending)
+		return true;
+	if (desk_native_again >= 3)
+		return false;
+	desk_native_again++;
+	desk_color_pending = true;
 	return true;
 }
 

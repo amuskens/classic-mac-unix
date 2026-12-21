@@ -55,7 +55,7 @@ events. Additional conditions, all checked:
 | `HasMacStarted()` (WLSC at $CFC) | the Mac finished booting |
 | every open ExtFS fork has a known CNID | open ExtFS files are Linux file descriptors kept in the FCB (`fcbCatPos`). The Finder keeps the volume's `Desktop` file open all the time, so these are saved as (FCB, CNID, fork, access mode) and reopened at restore |
 | no hot-plugged disk pending, no CD-ROM medium (the empty placeholder drive is fine), no active audio stream, no open serial port reading/writing, no UDP tunnel, no open `.LinuxPTY` session (terminal branch) | these devices keep host state that is not saved (section 4) |
-| the Mac is at the screen's own depth, not at a lower one chosen in Monitors | at a lower depth QuickDraw draws into MacBox's shadow screen and holds its address ([desktop.md](desktop.md#lower-screen-depths)) |
+| the Mac is at the screen's own depth, not at a lower one chosen in Monitors | at a lower depth QuickDraw draws into MacBox's shadow screen and holds its address ([desktop.md](desktop.md#lower-screen-depths)). With `--snapshot-exit` the snapshot does not wait for Monitors: in a desktop window MacBox sets the depth back, elsewhere the Mac goes on without the snapshot |
 | for the automatic trigger: `CurApName` ($910) is "Finder" | "at the Finder" |
 
 Why here and not at an arbitrary instruction:
