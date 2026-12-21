@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Mon, 21 Dec 2026 14:40:00 +0100
+Subject: [PATCH] m68k: mac: ignore non-RAM memory chunks and take mac_ram=
+
+Penguin finds RAM by walking the Mac OS MMU tables.  A Mac SE/30, II,
+IIx or IIcx runs Mac OS in 24-bit mode unless MODE32 is installed, and
+its tables then map only the low 8 MB as RAM, plus NuBus slot and I/O
+space at 0x00900000-0x00FFFFFF.  With more than 8 MB installed Penguin
+reports those windows as memory chunks at 0xF9000000, 0x50F00000 and so
+on; free_area_init() then tries to allocate a memory map for a node of
+about 4.4 GB and the kernel panics before the console comes up.
+
+RAM on a 68k Mac is always below 0x40000000, so drop chunks at or above
+it.  The RAM above 8 MB is still invisible to Penguin, so add
+"mac_ram=SIZE", which sets the size of the bank at physical 0 when it
+is larger than what Penguin found and no other chunk lies below SIZE.
+
+Tested in Snow (SE/30, 16 MB, System 7.5.3, Penguin 19): the three
+non-RAM chunks are dropped, "RAM at 0 set from 8192K to 16384K" and
+Linux reports 12020K/16384K available.  Penguin itself still limits this:
+it keeps only four chunks in its bootinfo struct, so the extra chunks
+overwrite the command line (empty in the kernel), and at 128 MB it stops
+with "Too many memory ranges".  The test used CONFIG_BOOTPARAM.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/m68k/mac/config.c | 50 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/arch/m68k/mac/config.c b/arch/m68k/mac/config.c
+--- a/arch/m68k/mac/config.c
++++ b/arch/m68k/mac/config.c
+@@ -118,6 +118,55 @@
+ 		break;
+ 	}
+ 	return unknown;
++}
++
++/*
++ * Penguin finds RAM by walking the Mac OS MMU tables.  Under a 24-bit
++ * Mac OS (SE/30, II, IIx and IIcx without MODE32) the tables map only the
++ * low 8 MB as RAM and map NuBus slot and I/O space into 0x00900000 to
++ * 0x00FFFFFF, which Penguin reports as memory chunks at 0xF9000000,
++ * 0x50F00000 and so on.  Linux then sizes its memory map for gigabytes
++ * and panics.  RAM on a 68k Mac is always below 0x40000000, so such
++ * chunks are dropped.  "mac_ram=SIZE" sets the size of the bank at
++ * physical 0, for RAM above 8 MB that a 24-bit Mac OS could not map.
++ */
++static unsigned long mac_ram_size __initdata;
++
++static int __init mac_ram_setup(char *arg)
++{
++	mac_ram_size = memparse(arg, NULL);
++	return 0;
++}
++early_param("mac_ram", mac_ram_setup);
++
++static void __init mac_check_memory(void)
++{
++	int i, n = 0;
++
++	for (i = 0; i < m68k_num_memory; i++) {
++		if (m68k_memory[i].addr >= 0x40000000) {
++			pr_info("Mac: memory chunk at 0x%08lx (%lu KiB) is not RAM, ignored\n",
++				m68k_memory[i].addr, m68k_memory[i].size >> 10);
++			continue;
++		}
++		m68k_memory[n++] = m68k_memory[i];
++	}
++	m68k_num_memory = n;
++	m68k_realnum_memory = n;
++
++	if (!mac_ram_size || !n || m68k_memory[0].addr != 0 ||
++	    mac_ram_size <= m68k_memory[0].size)
++		return;
++	for (i = 1; i < n; i++) {
++		if (m68k_memory[i].addr < mac_ram_size) {
++			pr_warn("Mac: mac_ram=%luK overlaps the chunk at 0x%08lx, ignored\n",
++				mac_ram_size >> 10, m68k_memory[i].addr);
++			return;
++		}
++	}
++	pr_info("Mac: RAM at 0 set from %luK to %luK (mac_ram=)\n",
++		m68k_memory[0].size >> 10, mac_ram_size >> 10);
++	m68k_memory[0].size = mac_ram_size;
+ }
+ 
+ void __init config_mac(void)
+@@ -141,6 +190,7 @@
+ 
+ 	mac_identify();
+ 	mac_report_hardware();
++	mac_check_memory();
+ 
+ 	/*
+ 	 * AFAIK only the IIci takes a cache card.  The IIfx has onboard

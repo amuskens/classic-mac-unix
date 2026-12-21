@@ -15,6 +15,10 @@
 #       entries filled since the last flush instead of memset'ing the whole
 #       2^20-entry table (Linux flushes on every fault and context switch).
 #   patches/snow_nat-no-dropped-bytes.patch  (from retro-writer) NAT fix.
+#   patches/snow_core-adb-mouse-button2.patch  ADB mouse register 0 bit 7
+#       (second button, inverted) reads 1 as on a real mouse. Snow left it
+#       0, which Linux's adbhid reports as BTN_MIDDLE held down: the
+#       desktop then ignored every left click in --se30-live sessions.
 #
 # The profiler patch is left out. Like build-profiler.sh, this copies the
 # Snow source into BUILD-DIR, patches it and overrides the git dependency on
@@ -48,6 +52,9 @@ fi
 # Upgrade cached builds as well as new copies.
 if ! grep -q 'Preserve ADB button edges' "$out/snow/core/src/mac/adb/mouse.rs"; then
     (cd "$out/snow" && patch -p1 < "$here/patches/snow_core-adb-clicks.patch")
+fi
+if ! grep -q 'Second button (inverted)' "$out/snow/core/src/mac/adb/mouse.rs"; then
+    (cd "$out/snow" && patch -p1 < "$here/patches/snow_core-adb-mouse-button2.patch")
 fi
 if ! grep -q 'BFEXTU must not read beyond' "$out/snow/core/src/cpu_m68k/cpu.rs"; then
     (cd "$out/snow" && patch -p1 < "$here/patches/snow_core-bfextu.patch")
