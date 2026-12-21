@@ -43,7 +43,7 @@ static void prefs_save(void)
  * allows, else a line in ~/.finder-views. Bytes: mode, reverse, path bar. */
 enum { VIEW_COLUMNS = 7, VIEW_LINES = 200 };
 static int view_code(int mode) { return mode == F_COLUMNS ? VIEW_COLUMNS : mode - F_ICONS; }
-static int view_mode(int code) { return code == VIEW_COLUMNS ? F_COLUMNS : code >= 0 && code <= F_LABEL - F_ICONS ? F_ICONS + code : F_ICONS; }
+static int view_mode(int code) { return code == VIEW_COLUMNS ? F_NAME : code >= 0 && code <= F_LABEL - F_ICONS ? F_ICONS + code : F_ICONS; }
 static void views_file(char *out) { find_join(out, home, ".finder-views"); }
 static void view_load(View *v)
 {

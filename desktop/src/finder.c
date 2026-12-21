@@ -797,7 +797,9 @@ static void triangle(Surface *s, int x, int y, int down, int c)
 enum { TB_NONE, TB_BACK, TB_FORWARD, TB_ICONS, TB_LIST, TB_COLUMNS, TB_ACTION, TB_SEARCH };
 static Rect tb_button(View *v, int part)
 {
-	static const int x[] = {0, 8, 31, 62, 85, 108, 139};
+	/* Column view is not built yet: no button for it. */
+	static const int x[] = {0, 8, 31, 62, 85, -1, 116};
+	if (part == TB_COLUMNS) return (Rect){0};
 	if (part == TB_SEARCH) {
 		int w = v->win->s.w;
 		return w >= 330 ? rect_make(w - 150, 5, 140, 18) : (Rect){0};
@@ -820,6 +822,7 @@ static void draw_toolbar(View *v, Surface *s)
 	int mode = v->mode == F_COLUMNS ? TB_COLUMNS : listing(v) ? TB_LIST : TB_ICONS;
 	for (int part = TB_BACK; part <= TB_ACTION; part++) {
 		Rect r = tb_button(v, part);
+		if (rect_empty(r)) continue;
 		int on = part == mode;
 		gfx_bevel(s, r, on);
 		int ink = (part == TB_BACK && !v->hist.nback) || (part == TB_FORWARD && !v->hist.nfwd) ? C_GRAY4 : C_BLACK;
@@ -899,6 +902,24 @@ static void draw_sidebar(View *v, Surface *s)
 	}
 }
 
+/* Search results and Recents are aliases: show where each original is. */
+static int results_view(View *v)
+{
+	return (*recents && !strcmp(v->path, recents)) || (*searches && below(v->path, searches));
+}
+static int link_folder(View *v, Item *i, char *out)
+{
+	char p[FIND_PATH], to[FIND_PATH];
+	if (path_of(v, i, p)) return 0;
+	ssize_t n = readlink(p, to, sizeof to - 1);
+	if (n <= 0) return 0;
+	to[n] = 0;
+	char *slash = strrchr(to, '/');
+	if (!slash) return 0;
+	*slash = 0;
+	snprintf(out, FIND_PATH, "%s", !*to ? "/" : !strcmp(to, home) ? "Home" : base(to));
+	return 1;
+}
 static void draw_header(View *v, Surface *s, Rect dirty)
 {
 	int w = s->w, L = left(v), ib = info_bottom(v);
@@ -932,7 +953,7 @@ static void draw_header(View *v, Surface *s, Rect dirty)
 		int sorts[] = {F_NAME, F_SIZE, v->mode == F_LABEL ? F_LABEL : F_KIND, F_DATE};
 		for (int k = 0; k < 4; k++) {
 			if (xs[k] < 0) continue;
-			const char *t = k == 2 && v->mode == F_LABEL ? "Label" : titles[k];
+			const char *t = k == 2 && v->mode == F_LABEL ? "Label" : k == 2 && results_view(v) ? "Where" : titles[k];
 			int on = v->mode == sorts[k];
 			int end = gfx_text(s, xs[k], y, t, on ? C_BLACK : C_GRAY5, on);
 			if (on) {
@@ -1040,8 +1061,12 @@ static void draw_region(View *v, Rect dirty)
 				else human(text, sizeof text, (unsigned long long)i->st.st_size + i->mac.size);
 				field_text(s, cols.size, y, scaled(56), text, fg);
 			}
-			if (cols.kind >= 0)
-				field_text(s, cols.kind, y, scaled(85), v->mode == F_LABEL ? labels[i->label] : kind(i), fg);
+			if (cols.kind >= 0) {
+				const char *k = v->mode == F_LABEL ? labels[i->label] : kind(i);
+				char where[FIND_PATH];
+				if (results_view(v) && S_ISLNK(i->st.st_mode) && link_folder(v, i, where)) k = where;
+				field_text(s, cols.kind, y, scaled(85), k, fg);
+			}
 			if (cols.date >= 0) {
 				strftime(text, sizeof text, "%d %b %Y", localtime(&i->st.st_mtime));
 				field_text(s, cols.date, y, scaled(81), text, fg);
@@ -2196,10 +2221,6 @@ static void action(View *v, int cmd)
 }
 static void reveal(View *v, int n);
 static void choose(View *v, int n, Rect *dirty);
-static void column_view(View *v)
-{
-	(void)v;
-}
 #include "finder_modern.h"
 /* Scroll so row or cell n is visible. */
 static void reveal(View *v, int n)
@@ -2323,7 +2344,6 @@ static int command_key(View *v, struct desk_event e)
 	case KEY_K: return F_CONNECT;
 	case KEY_1: return F_ICONS;
 	case KEY_2: return F_NAME;
-	case KEY_3: return F_COLUMNS;
 	case KEY_LEFTBRACE: return F_BACK;
 	case KEY_RIGHTBRACE: return F_FORWARD;
 	case KEY_SLASH: return F_STATUS;
@@ -2791,7 +2811,7 @@ int desk_finder_main(void)
 	int idle_ms = 0;
 	for (;;) {
 		int timeout = catalog_delay ? catalog_delay : network.fd >= 0 ? 100 : 1500;
-		if (job.fd >= 0 && timeout > 100) timeout = 100;
+		if ((job.fd >= 0 || search_fd >= 0) && timeout > 100) timeout = 100;
 		int rc = desk_next_event(&conn, &e, timeout);
 		if (network.fd >= 0) network_poll();
 		if (job.fd >= 0) {
@@ -2799,6 +2819,7 @@ int desk_finder_main(void)
 			clock_gettime(CLOCK_MONOTONIC, &ts);
 			job_poll(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 		}
+		search_poll();
 		if (rc < 0)
 			break;
 		if (!rc) {

@@ -215,6 +215,20 @@ static void search_walk(const char *dir, const char *query, const char *out, int
 	}
 	closedir(d);
 }
+static int search_fd = -1;
+static char search_dir[FIND_PATH];
+static void search_poll(void)
+{
+	char c;
+	if (search_fd < 0 || read(search_fd, &c, 1) != 0) return;
+	close(search_fd);
+	search_fd = -1;
+	for (View *v = views; v < views + WINDOWS; v++)
+		if (v->win && !strcmp(v->path, search_dir)) {
+			scan(v);
+			draw(v);
+		}
+}
 static void search_start(View *v, const char *query)
 {
 	if (!*query || strchr(query, '/') || !find_name_ok(query)) {
@@ -242,17 +256,32 @@ static void search_start(View *v, const char *query)
 		failure(v);
 		return;
 	}
+	/* The child's exit closes the pipe, telling search_poll to rescan:
+	 * directory times alone miss a search that ends within a second. */
+	int fd[2];
+	if (pipe(fd)) {
+		failure(v);
+		return;
+	}
 	pid_t pid = fork();
 	if (pid < 0) {
+		close(fd[0]);
+		close(fd[1]);
 		failure(v);
 		return;
 	}
 	if (!pid) {
 		close(conn.fd);
+		close(fd[0]);
 		int visited = 0;
 		search_walk(from, query, out, 0, &visited);
 		_exit(0);
 	}
+	close(fd[1]);
+	if (search_fd >= 0) close(search_fd);
+	search_fd = fd[0];
+	fcntl(search_fd, F_SETFL, O_NONBLOCK);
+	snprintf(search_dir, sizeof search_dir, "%s", out);
 	View *to = v;
 	if (browsing(v)) navigate(v, out, 0, 1);
 	else if (locate_view(out, 0, 0, &to)) failure(v);
@@ -802,11 +831,7 @@ static int modern_action(View *v, int cmd)
 	case F_FORWARD:
 		history_step(v, cmd == F_BACK ? -1 : 1);
 		return 1;
-	case F_COLUMNS:
-		if (v != views) {
-			column_view(v);
-			view_save(v);
-		}
+	case F_COLUMNS:	/* reserved for a column view */
 		return 1;
 	case F_EJECT:
 		eject(v, i);
@@ -860,7 +885,6 @@ static int furniture_click(View *v, struct desk_event e, int x, int y, Rect *dir
 		case TB_FORWARD: action(v, F_FORWARD); break;
 		case TB_ICONS: action(v, F_ICONS); break;
 		case TB_LIST: if (!listing(v)) action(v, F_NAME); break;
-		case TB_COLUMNS: action(v, F_COLUMNS); break;
 		case TB_SEARCH: action(v, F_FIND); break;
 		case TB_ACTION: {
 			/* The Action menu is the shortcut menu for the selection. */

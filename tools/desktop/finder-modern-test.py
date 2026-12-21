@@ -98,7 +98,38 @@ try:
     key("ret")
     snap("15-new-folder")
     assert "untitled folder" in mac("ls ~/Documents")
+    # A large copy runs in the background with a progress window.
+    mac("head -c 12000000 /dev/zero > ~/Documents/big.bin")
+    key("meta_l-bracket_left")
+    time.sleep(2)
+    d.type("big")
+    key("meta_l-c")
+    d.type("folder")
+    key("meta_l-o")
+    key("meta_l-v", 0.1)
+    snap("16-progress")
+    assert d.wait_for(lambda: "big.bin" in mac("ls ~/Documents/Folder"), 60, 2)
+    # Find by name below Documents: results are aliases.
+    key("meta_l-bracket_left")
+    time.sleep(1)
+    key("meta_l-f")
+    d.type("track")
+    key("ret")
+    time.sleep(3)
+    snap("17-search")
+    assert "Track 10" in mac("ls ~/.search/track")
+    # Recents remembers opened documents.
+    key("meta_l-shift-o")
+    time.sleep(1)
+    d.type("readme")
+    key("meta_l-o")
+    time.sleep(2)
+    key("meta_l-w")
+    key("meta_l-shift-f")
+    snap("18-recents")
+    assert "Readme.txt" in mac("ls ~/.recent")
     log = d.desk_log()
+    assert '"Copy"' in log, "progress window"
     for title in ("Documents", "Quick Look", "Finder Preferences", "Finder Keyboard Shortcuts"):
         assert f'"{title}"' in log, title
     d.note("PASS")
