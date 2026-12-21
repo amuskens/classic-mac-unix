@@ -515,6 +515,17 @@ depth-24-ram20, probe12, probe20):
   nothing to do with this branch's changes. Not investigated further.
 - 12 and 20 MB by hand over SSH: the free-memory refusal and the
   one-Mac-at-a-time refusals described above.
+- **Build 9134120** (all of this round's commits, card `q` in
+  out/universal-image/qemu4): at 128 MB, two boots of one card, 10 of
+  10, as before this round (out/universal-image/final-128). At 12 MB
+  without a network, 5 of 5 (final-12): `appletalk` and `macprint` "not
+  started: this Mac has too little RAM for a Mac", no indexer, desktop
+  up, `MemAvailable` 2.2 to 2.5 MB, app tests SKIP, a clean stop after
+  154 s, results read with `extract.sh`.
+- The owner's cards a, b and c were built again from 9134120 with
+  `tools/overnight/overnight.conf.example` and the test key, as before;
+  their checksums are in `out/universal-image/cards.txt` (the previous
+  set's in `cards-747e462.txt`).
 
 ## Not in this image
 
