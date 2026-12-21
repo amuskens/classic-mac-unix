@@ -1,0 +1,18 @@
+#!/bin/sh
+# The print service (docs/printing.md): macprintd takes print jobs from the
+# Macs (the PDF Printer, AppleTalk printers) and from the macprint command
+# on /run/macprint/socket, saves PDFs in the users' PDF folders and sends
+# jobs to network printers. It runs as root; converting pictures and
+# talking to printers run in confined children as nobody. Its log is
+# /var/log/macprint.log; /etc/init.d/shutdown stops it before / goes
+# read-only.
+[ -x /usr/bin/macprintd ] || exit 0
+[ -f /etc/macprint/printers.conf ] || echo "macprint: no /etc/macprint/printers.conf, only the PDF printer"
+# macprintd makes /run/macprint (0755) and /var/spool/macprint (0700)
+# itself and refuses them if they are not root's own folders
+mkdir -p -m 0755 /var/spool
+if /usr/bin/macprintd; then
+    echo "  macprint: print service on /run/macprint/socket"
+else
+    echo "  macprint: the print service did not start (see /var/log/macprint.log)"
+fi
