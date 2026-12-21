@@ -32,6 +32,16 @@ pids=$(macbox-pid) && {
     done
     kill -KILL $pids 2>/dev/null && usleep 200000
 }
+# The AppleTalk print server (S46appletalk, docs/appletalk.md): both of its
+# processes keep /var/log/macpapd.log open for writing. First: it hands
+# jobs to macprintd, which must not stop while one is still arriving
+pids=$(pidof macpapd) && {
+    echo "shutdown: stopping macpapd"
+    kill -TERM $pids 2>/dev/null
+    i=0
+    while [ $i -lt 30 ] && pidof macpapd > /dev/null; do usleep 100000; i=$((i + 1)); done
+    pids=$(pidof macpapd) && kill -KILL $pids 2>/dev/null
+}
 # The print service (docs/printing.md) keeps its log and the spool file of
 # a job that is still arriving open for writing
 pids=$(pidof macprintd) && {
@@ -40,15 +50,6 @@ pids=$(pidof macprintd) && {
     i=0
     while [ $i -lt 30 ] && pidof macprintd > /dev/null; do usleep 100000; i=$((i + 1)); done
     pids=$(pidof macprintd) && kill -KILL $pids 2>/dev/null
-}
-# The AppleTalk print server (S46appletalk, docs/appletalk.md): both of its
-# processes keep /var/log/macpapd.log open for writing
-pids=$(pidof macpapd) && {
-    echo "shutdown: stopping macpapd"
-    kill -TERM $pids 2>/dev/null
-    i=0
-    while [ $i -lt 30 ] && pidof macpapd > /dev/null; do usleep 100000; i=$((i + 1)); done
-    pids=$(pidof macpapd) && kill -KILL $pids 2>/dev/null
 }
 # The native desktop (docs/desktop.md): its programs, then the server
 # (which paints the shutdown screen on SIGTERM)
