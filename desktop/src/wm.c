@@ -1100,7 +1100,8 @@ static const struct { uint8_t rise, upper, travel; } bounce[] = {
 static unsigned animation;
 static uint32_t next_frame, launch_t0;
 static int launch_id;	/* the launch whose bounce started at launch_t0 */
-static int launch_period(void) { return wm_effects ? 65 : 500; }
+static unsigned launch_frames;	/* frames since the launch began, for the dialog's stripes */
+static int launch_period(void);
 static Win *starting(void)
 {
 	for (int i = wm_nwins - 1; i >= 0; i--)
@@ -1108,10 +1109,18 @@ static Win *starting(void)
 	return NULL;
 }
 
+/* With the Dock turned off, a launch shows the System 7-style progress
+ * dialog that came before the Dock (b13e373^), at the bottom centre. */
+static int launch_dialog(void);
+static Rect launch_rect(void)
+{
+	return rect_make((wm_screen->w - 304)/2, wm_screen->h - 84, 304, 68);
+}
 static int launch_contains(int x, int y)
 {
 	Win *w = starting();
-	return w && w->nrects && rect_contains(w->rects[0], x, y);
+	return w && ((w->nrects && rect_contains(w->rects[0], x, y)) ||
+	             (launch_dialog() && rect_contains(launch_rect(), x, y)));
 }
 
 static int frame_delay(uint32_t now)
@@ -1131,8 +1140,41 @@ static Rect window_area(Win *w)
 
 #include "workspace.h"
 
+static int launch_period(void) { return autohide == DOCK_OFF ? (wm_effects ? 100 : 500) : wm_effects ? 65 : 500; }
+static int launch_dialog(void) { return autohide == DOCK_OFF && !fullscreen && !overview; }
+
+static void draw_launch(Win *w, Rect clip)
+{
+	Surface *s = wm_screen;
+	Rect r = launch_rect();
+	int x = r.x0, y = r.y0;
+	gfx_set_clip(s, clip);
+	gfx_fill(s, r, C_BLACK);
+	gfx_fill(s, rect_inset(r, 1), C_WHITE);
+	gfx_frame(s, rect_inset(r, 3), C_GRAY4);
+	gfx_picture(s, x + 17, y + 15, emblem, EMBLEM_H, "kabc",
+		(uint8_t[]){C_BLACK, C_FACE1, C_FACE2, C_FACE3});
+	const char *stage = w->flags & DESK_WF_RESTORE ? "Restoring snapshot..." :
+		w->flags & DESK_WF_PREPARE ? "Preparing first launch snapshot..." : "Starting application...";
+	gfx_text(s, x + 42, y + 20, w->title, C_BLACK, 1);
+	gfx_text(s, x + 42, y + 37, stage, C_GRAY5, 0);
+	Rect bar = rect_make(x + 15, y + 45, 274, 11);
+	gfx_frame(s, bar, C_BLACK);
+	gfx_set_clip(s, rect_isect(clip, rect_inset(bar, 1)));
+	int ink = gfx_screen_bits == 1 ? C_BLACK : C_BLUE;
+	for (int i = -16; i < 288; i += 16)
+		for (int j = 1; j <= 9; j++) {
+			int left = bar.x0 + i + (launch_frames % 16) - j;
+			gfx_hline(s, left, left + 9, bar.y0 + j, ink);
+		}
+}
+
 static Rect icon_area(Win *w)
 {
+	/* Without a Dock, a minimized window goes to the Application menu,
+	 * which lists it. */
+	if (w->minimized && autohide == DOCK_OFF)
+		return menus[WINMENU].trect;
 	if (w->minimized && desktop_window()) {
 		Dock d;
 		dock_layout(&d);
@@ -1175,6 +1217,7 @@ static int layer_pieces(Piece *p, int max, Dock *dock)
 	}
 	Win *launch = starting();
 	if (launch) {
+		if (launch_dialog()) p[n++] = (Piece){ launch_rect(), 6, launch };
 		if (launch->nrects) p[n++] = (Piece){ launch->rects[0], 4, launch };
 	}
 	for (int i = 0; i < wm_nwins && n + 3 <= max; i++) {
@@ -1217,6 +1260,7 @@ static void draw_piece(Piece *p, Rect clip, Dock *dock)
 	case 2: draw_shadow(clip); break;
 	case 3: draw_window(p->w, clip); break;
 	case 4: app_pixels(p->w, clip); break;
+	case 6: draw_launch(p->w, clip); break;
 	}
 }
 
@@ -1754,9 +1798,11 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		wm_wins[wm_nwins++] = win;
 		animation = 0;
 		launch_id = 0;
+		launch_frames = 0;
 		dock_refresh_hover();
 		if (previous && previous->nrects) paint(previous->rects[0]);
 		paint(dock_area());
+		if (launch_dialog()) paint(launch_rect());
 		update_cursor_visibility();
 		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 		return win;
@@ -1870,6 +1916,9 @@ void wm_destroy(Win *w)
 	wm_nwins--;
 	if (w->phase == WM_STARTING) {
 		paint(dock_area());
+		if (autohide == DOCK_OFF) paint(launch_rect());
+		/* Clear "Opening ..." from the menu bar when a launch fails. */
+		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 		if (w->nrects) paint(w->rects[0]);
 		Win *next = starting();
 		if (next && next->nrects) paint(next->rects[0]);
@@ -2040,6 +2089,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 			w->phase = WM_VISIBLE;
 			if (here(w)) reveal = 0;
 			paint(dock_area());
+			if (autohide == DOCK_OFF) paint(launch_rect());
 			Win *next = starting();
 			if (next && next->nrects) paint(next->rects[0]);
 			if (!here(w))
@@ -4270,6 +4320,7 @@ static void poll_window(Win *w, uint32_t now)
 	Win *launch = starting();
 	if (launch) {
 		if (launch->nrects) region_subtract(&vis, launch->rects[0]);
+		if (launch_dialog()) region_subtract(&vis, launch_rect());
 	}
 	if (show_dock()) {
 		Dock d;
@@ -4454,7 +4505,7 @@ static int timeout(uint32_t now)
 	/* A hidden launch tile needs no timer wakeup. A visible splash still
 	 * needs its independent refresh even during the pause between hops. */
 	Win *launch = (fullscreen || overview) ? NULL : starting();
-	if (launch && (launch->nrects || show_dock())) {
+	if (launch && (launch->nrects || show_dock() || launch_dialog())) {
 		int delay = frame_delay(now);
 		if (delay < t) t = delay;
 	}
@@ -4555,6 +4606,10 @@ void wm_tick(uint32_t now)
 		next_frame = launch_t0 + (frames + 1) * period;
 		int old = bounce[animation].rise, rise = bounce[next].rise;
 		animation = next;
+		if (launch_frames != frames) {
+			launch_frames = frames;
+			if (launch_dialog()) paint(launch_rect());
+		}
 		if (old != rise && show_dock()) {
 			Dock d;
 			dock_layout(&d);

@@ -88,7 +88,8 @@ extern Surface *wm_screen;
 extern uint32_t *wm_rgb;
 extern int wm_ptr_x, wm_ptr_y;
 
-enum { DOCK_ALWAYS, DOCK_WINDOWS, DOCK_OVERLAP };
+/* DOCK_OFF: no Dock at all; launches show the progress dialog. */
+enum { DOCK_ALWAYS, DOCK_WINDOWS, DOCK_OVERLAP, DOCK_OFF };
 int wm_dock_mode(void);
 void wm_set_dock_mode(int mode);
 void wm_pin(const struct desk_dock_item *item);

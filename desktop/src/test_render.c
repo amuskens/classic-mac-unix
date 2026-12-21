@@ -1578,7 +1578,7 @@ static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 	move_to(20,40,&t);
 	shot(dir,"08d-dock-settings");
 	CHECK(wm_dock_mode() == DOCK_WINDOWS, "visibility changes wait for Save");
-	press_at(x+288,y+165,&t);
+	press_at(x+288,y+189,&t);
 	CHECK(wm_dock_mode() == DOCK_OVERLAP, "save overlap mode");
 	dock_prefs_init(502);
 	CHECK(wm_dock_mode() == DOCK_WINDOWS, "Dock preferences are per user");
@@ -1590,7 +1590,11 @@ static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 	wm_move(w,W/2-50,H-47-81);
 	CHECK(scr.pix[top] == C_BLACK, "touching the Dock edge does not overlap");
 	wm_move(w,W/2-50,H-47-80);
-	CHECK(scr.pix[top+72] == C_WHITE, "one row of overlap hides Dock");
+	CHECK(scr.pix[top] == C_BLACK, "one row of overlap leaves the Dock");
+	wm_move(w,W/2-50,H-47-80+14);
+	CHECK(scr.pix[top] == C_BLACK, "under a third of the Dock leaves it");
+	wm_move(w,W/2-50,H-47-80+16);
+	CHECK(scr.pix[top+72] == C_WHITE, "a third of the Dock's height hides it");
 	check_consistent("window enters Dock");
 	wm_move(w,W/2-50,H-90);
 	CHECK(scr.pix[top] == C_RED, "window occupies hidden Dock area");
@@ -1635,11 +1639,29 @@ static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 	CHECK(wm_dock_mode() == DOCK_OVERLAP, "cancel Dock preference");
 	dock_prefs_open();
 	press_at(x+24,y+88,&t);
-	press_at(x+288,y+165,&t);
+	press_at(x+288,y+189,&t);
 	shape.rects[0].right = W/2+20;
 	wm_shape(app,&shape);
 	CHECK(wm_dock_mode() == DOCK_ALWAYS && scr.pix[top] == C_BLACK, "disable Dock hiding");
 	wm_destroy(app);
+	/* Turning the Dock off: no Dock, F12 cannot bring it back, and a
+	 * launching Mac shows the progress dialog instead of a bounce. */
+	dock_prefs_open();
+	press_at(x+24,y+112,&t);
+	press_at(x+288,y+189,&t);
+	CHECK(wm_dock_mode() == DOCK_OFF && scr.pix[top] != C_BLACK, "turn the Dock off");
+	wm_key(88,1,0,0,++t);
+	CHECK(wm_dock_mode() == DOCK_OFF && scr.pix[top] != C_BLACK, "F12 leaves the Dock off");
+	Win *launch = wm_create(64,48,0,0,"Launching",DESK_WF_APP|DESK_WF_RAW,guest,W,NULL,WK_CLIENT);
+	int lx = (W-304)/2, ly = H-84;
+	CHECK(scr.pix[ly*W+lx] == C_BLACK && scr.pix[(ly+45)*W+lx+150] == C_BLACK,
+	      "launch progress dialog without a Dock");
+	shot(dir,"08e-dock-off-launch");
+	wm_destroy(launch);
+	CHECK(scr.pix[(ly+45)*W+lx+150] != C_BLACK, "dialog goes when the launch ends");
+	check_consistent("failed launch clears the dialog and menu bar");
+	dock_prefs_init(501);
+	CHECK(wm_dock_mode() == DOCK_OFF, "reload Dock off");
 	unlinkat(preferences,"501-dock",0);
 	close(preferences);
 	preferences = -1;

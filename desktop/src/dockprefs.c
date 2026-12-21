@@ -6,13 +6,14 @@
 #include "controls.h"
 #include "settings.h"
 
-enum { W = 350, H = 194 };
-enum { WINDOWS = 1, OVERLAP, ALWAYS, CANCEL, SAVE };
-static const int modes[] = {DOCK_WINDOWS, DOCK_OVERLAP, DOCK_ALWAYS};
+enum { W = 350, H = 218 };
+enum { WINDOWS = 1, OVERLAP, ALWAYS, OFF, CANCEL, SAVE };
+static const int modes[] = {DOCK_WINDOWS, DOCK_OVERLAP, DOCK_ALWAYS, DOCK_OFF};
 static const char *const labels[] = {
 	"Hide when any window is open",
 	"Hide only when a window overlaps the Dock",
-	"Always show the Dock"
+	"Always show the Dock",
+	"Turn off the Dock"
 };
 static Win *panel;
 static UiState ui;
@@ -30,7 +31,7 @@ void dock_prefs_init(unsigned uid)
 		if (fd >= 0) {
 			char text[3];
 			if (read(fd,text,sizeof text) == 2 && text[1] == '\n' &&
-			    text[0] >= '0'+DOCK_ALWAYS && text[0] <= '0'+DOCK_OVERLAP)
+			    text[0] >= '0'+DOCK_ALWAYS && text[0] <= '0'+DOCK_OFF)
 				mode = text[0]-'0';
 			close(fd);
 		}
@@ -40,11 +41,11 @@ void dock_prefs_init(unsigned uid)
 
 static void controls(UiControl *c)
 {
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < 4; i++)
 		c[i] = (UiControl){WINDOWS+i,UI_RADIO,rect_make(16,30+24*i,W-32,21),
 		                   labels[i],edit == modes[i],.group=1};
-	c[3] = (UiControl){CANCEL,UI_BUTTON,rect_make(166,156,78,24),"Cancel"};
-	c[4] = (UiControl){SAVE,UI_BUTTON,rect_make(256,156,78,24),"Save",.flags=UI_DEFAULT};
+	c[4] = (UiControl){CANCEL,UI_BUTTON,rect_make(166,180,78,24),"Cancel"};
+	c[5] = (UiControl){SAVE,UI_BUTTON,rect_make(256,180,78,24),"Save",.flags=UI_DEFAULT};
 }
 
 static void draw(void)
@@ -53,10 +54,12 @@ static void draw(void)
 	surface_init(&s,panel->buf,W,H,W);
 	gfx_fill(&s,s.clip,C_WHITE);
 	gfx_text(&s,16,20,"Dock visibility",C_BLACK,1);
-	gfx_hline(&s,16,W-16,108,C_GRAY3);
-	gfx_text(&s,16,126,edit == DOCK_ALWAYS ? "The Dock stays visible on the desktop." :
+	gfx_hline(&s,16,W-16,132,C_GRAY3);
+	gfx_text(&s,16,150,edit == DOCK_ALWAYS ? "The Dock stays visible on the desktop." :
+	         edit == DOCK_OFF ? "Open applications from the Finder or Apple menu." :
 	         "Move to the bottom edge to reveal the Dock.",C_BLACK,0);
-	gfx_text(&s,16,142,failed ? "Could not save. Check the disk and retry." :
+	gfx_text(&s,16,166,failed ? "Could not save. Check the disk and retry." :
+	         edit == DOCK_OFF ? "Windows use the whole screen; less to draw." :
 	         "F12 toggles hiding for this session.",C_BLACK,failed);
 	UiControl c[SAVE];
 	controls(c);
@@ -88,7 +91,7 @@ void dock_prefs_event(Win *w, const struct desk_event *event)
 	if (!hit && event->kind == DESK_EV_KEY && event->value == 1 && event->code == 1)
 		hit = CANCEL;
 	if (!hit) return;
-	if (hit >= WINDOWS && hit <= ALWAYS) {
+	if (hit >= WINDOWS && hit <= OFF) {
 		edit = modes[hit-WINDOWS];
 		failed = 0;
 	} else if (hit == SAVE || hit == CANCEL) {

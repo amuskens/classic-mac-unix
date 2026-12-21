@@ -179,14 +179,23 @@ account.
 - **Hide when any window is open** is the default. The Dock returns when
   you minimize or close the last window on the current Space.
 - **Hide only when a window overlaps the Dock** leaves the Dock visible
-  until a window covers part of it. Moving the window away reveals the
-  Dock again. Windows beside the Dock can still use the bottom edge.
+  until a window covers at least a third of its height. A window edge
+  that only grazes the Dock leaves it in place. Moving the window away
+  reveals the Dock again. Windows beside the Dock can still use the
+  bottom edge.
 - **Always show the Dock** turns off automatic hiding on the desktop.
   Fullscreen Macs and Mission Control still use the entire display.
+- **Turn off the Dock** removes it. Windows zoom to the full screen, and
+  the desktop does no Dock drawing or hit testing, which helps small
+  screens and slow Macs. A Mac that is starting shows the progress dialog
+  at the bottom of the screen instead of a bouncing Dock icon. Minimized
+  windows go to the Application menu at the right of the menu bar, which
+  lists them. Open applications from the Finder or the Apple menu.
 
 Move the pointer to the bottom edge to reveal a hidden Dock. Press **F12**
 or **Command-Option-D** to toggle between always visible and the last
-hiding mode for this session. These shortcuts leave the saved choice intact.
+hiding mode for this session. These shortcuts leave the saved choice
+intact, and do nothing while the Dock is turned off.
 
 ## Mission Control
 
