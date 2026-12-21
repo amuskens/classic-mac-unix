@@ -1115,7 +1115,14 @@ Terminal, can still do:
   folder) are still reachable. Mac code itself cannot make a Unix socket
   (`socket(AF_UNIX)` and datagram socket pairs are refused) and macbox's
   own Unix sockets are all connected stream or seqpacket ones, which
-  cannot `sendto()` an address.
+  cannot `sendto()` an address. The one exception is the PDF Printer's
+  (docs/pdf-printer.md): macbox makes four seqpacket sockets as the user
+  before the lock-down and connects them to the print service
+  `/run/macprint/socket` one after another as connections break. Until
+  they are used, Mac code could `connect()` them elsewhere, but a seqpacket
+  socket reaches only seqpacket listeners (the print service, which takes
+  the user from `SO_PEERCRED`, and the desktop's socket, which refuses a
+  box's second client).
 - **What `macfile` prints is checked by `mactool`**, not by macbox (Mac
   code controls macbox's side of the socket): a path in the shared folder,
   without links (docs/remote-toolbox.md). A Mac can still answer with any
