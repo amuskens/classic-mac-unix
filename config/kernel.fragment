@@ -60,6 +60,8 @@ CONFIG_INOTIFY_USER=y
 CONFIG_TTY=y
 CONFIG_VT=y
 CONFIG_VT_CONSOLE=y
+# Unicode to font mapping: accented letters and box drawing in UTF-8.
+CONFIG_CONSOLE_TRANSLATIONS=y
 CONFIG_UNIX98_PTYS=y
 CONFIG_SERIAL_PMACZILOG=y
 # Name the SCC ports ttyS0/ttyS1 (otherwise ttyPZ0)

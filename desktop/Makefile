@@ -14,7 +14,7 @@ OUT     ?= .
 CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = $(CPUFLAGS) -static -pthread
 SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
-SRCS    += startup_disk.c startup_device.c startup_media.c
+SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
 CLIENTS  = deskterm deskfinder deskclock desktext deskbench
