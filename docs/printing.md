@@ -87,7 +87,7 @@ Names with spaces are quoted. Kinds:
 
 `default NAME` is the default for PostScript and PDF jobs; PICT jobs with
 no printer go to the PDF printer. A PDF printer named `PDF` is always
-there, even without the file. `appletalk NAME PRINTER` is for papd
+there, even without the file. `appletalk NAME PRINTER` is for macpapd
 (part D); macprintd accepts the line and does nothing with it. The file is
 read again for every job, so changes take effect without a restart.
 

@@ -631,6 +631,13 @@ influence. Since the review:
   by Mac code; the tests read the state they check from `/proc` and the file
   system where they can, and treat log lines only as the Mac's own account.
 
+- **The AppleTalk tap** ([appletalk.md](appletalk.md)): macbox opens
+  `/dev/net/tun` and makes a non-persistent `atmacN` owned by the Mac's
+  user, with ARP off and `rp_filter=1`, after the Terminal helper is
+  forked (the shells never hold it) and before Landlock and seccomp. The
+  confined Mac only reads and writes that descriptor; it opens no file and
+  makes no socket for it.
+
 ### 2.9 Main's round 4 under the sandbox (supervisor, snapshots, NuBus)
 
 Merged from main after the second review; what changed for the sandbox:

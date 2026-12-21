@@ -126,7 +126,9 @@ place of `finder` for a disk that boots straight into one application.
 Two gaps remain in every set. No printer is chosen: ImageWriter on
 `printing.dsk` is only a driver file until someone selects it in the
 Chooser, and a clone forgets the choice when it ends. No other disk has
-a driver, so the Chooser there lists nothing. MacTCP on
+a driver, so the Chooser there lists nothing
+([appletalk753.sh](appletalk.md#setting-up-the-mac) adds AppleTalk and
+LaserWriter 8 to a staging copy from your own disks). MacTCP on
 `network.dsk` and `finder.dsk` has Apple's factory settings unless the
 donor's copy was configured. See [Known issues](known-issues.md).
 
