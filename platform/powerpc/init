@@ -25,6 +25,11 @@ if [ -s /etc/remote/authorized_keys ]; then
         exec udhcpc -f -i eth0 -s /etc/udhcpc.script
     ) >/var/log/dhcp.log 2>&1 &
 fi
+# Lab boots only: the lab key may log in as root on port 2222, to load a
+# test kernel with kexec. Passwords stay disabled there.
+if grep -qw 'copland_root=1' /proc/cmdline && [ -s /etc/remote/authorized_keys ]; then
+    dropbear -s -D /etc/remote -r /etc/remote/hostkey -p 2222 -P /dev/shm/root-ssh.pid
+fi
 if grep -qw copland_live /proc/cmdline; then
     echo "Copland PowerPC Live CD ($(uname -m)) - RAM only"
     if grep -qw copland_text /proc/cmdline; then

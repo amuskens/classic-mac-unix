@@ -1,0 +1,138 @@
+--- a/arch/powerpc/include/asm/kvm_book3s.h
++++ b/arch/powerpc/include/asm/kvm_book3s.h
+@@ -108,6 +108,7 @@
+ 	struct kvmppc_bat dbat[8];
+ 	u64 hid[6];
+ 	u64 gqr[8];
++	u32 thrm[3];
+ 	u64 sdr1;
+ 	u64 hior;
+ 	u64 msr_mask;
+--- a/arch/powerpc/kvm/book3s.c
++++ b/arch/powerpc/kvm/book3s.c
+@@ -115,6 +115,13 @@
+ 	if (is_kvmppc_hv_enabled(vcpu->kvm))
+ 		return false;
+ 
++	/*
++	 * The critical word lives in the magic page. A guest that never
++	 * mapped it cannot be in a critical section, whatever r1 holds.
++	 */
++	if (!vcpu->arch.magic_page_pa)
++		return false;
++
+ 	crit_raw = kvmppc_get_critical(vcpu);
+ 	crit_r1 = kvmppc_get_gpr(vcpu, 1);
+ 
+--- a/arch/powerpc/kvm/book3s_emulate.c
++++ b/arch/powerpc/kvm/book3s_emulate.c
+@@ -812,10 +812,12 @@
+ 		break;
+ #endif
+ #endif
+-	case SPRN_ICTC:
+ 	case SPRN_THRM1:
+ 	case SPRN_THRM2:
+ 	case SPRN_THRM3:
++		to_book3s(vcpu)->thrm[sprn - SPRN_THRM1] = spr_val;
++		break;
++	case SPRN_ICTC:
+ 	case SPRN_CTRLF:
+ 	case SPRN_CTRLT:
+ 	case SPRN_L2CR:
+@@ -982,7 +984,27 @@
+ #endif
+ 	case SPRN_THRM1:
+ 	case SPRN_THRM2:
++	{
++		/*
++		 * There is no sensor. Complete every comparison against a
++		 * fixed 40 degrees so a guest waiting for TIV carries on.
++		 */
++		u32 thrm = to_book3s(vcpu)->thrm[sprn - SPRN_THRM1];
++
++		if (thrm & THRM1_V) {
++			bool below = (thrm & THRM1_THRES(127)) < THRM1_THRES(40);
++
++			thrm &= ~THRM1_TIN;
++			thrm |= THRM1_TIV;
++			if (below == !(thrm & THRM1_TID))
++				thrm |= THRM1_TIN;
++		}
++		*spr_val = thrm;
++		break;
++	}
+ 	case SPRN_THRM3:
++		*spr_val = to_book3s(vcpu)->thrm[2];
++		break;
+ 	case SPRN_CTRLF:
+ 	case SPRN_CTRLT:
+ 	case SPRN_L2CR:
+@@ -1038,35 +1060,10 @@
+ 
+ ulong kvmppc_alignment_dar(struct kvm_vcpu *vcpu, unsigned int inst)
+ {
+-#ifdef CONFIG_PPC_BOOK3S_64
+ 	/*
+-	 * Linux's fix_alignment() assumes that DAR is valid, so can we
++	 * The host CPU recorded the address of the access. Linux's
++	 * fix_alignment() and the Mac OS nanokernel rely on it for every
++	 * instruction form, including lmw, stmw and the update forms.
+ 	 */
+ 	return vcpu->arch.fault_dar;
+-#else
+-	ulong dar = 0;
+-	ulong ra = get_ra(inst);
+-	ulong rb = get_rb(inst);
+-
+-	switch (get_op(inst)) {
+-	case OP_LFS:
+-	case OP_LFD:
+-	case OP_STFD:
+-	case OP_STFS:
+-		if (ra)
+-			dar = kvmppc_get_gpr(vcpu, ra);
+-		dar += (s32)((s16)inst);
+-		break;
+-	case 31:
+-		if (ra)
+-			dar = kvmppc_get_gpr(vcpu, ra);
+-		dar += kvmppc_get_gpr(vcpu, rb);
+-		break;
+-	default:
+-		printk(KERN_INFO "KVM: Unaligned instruction 0x%x\n", inst);
+-		break;
+-	}
+-
+-	return dar;
+-#endif
+ }
+--- a/arch/powerpc/kvm/emulate.c
++++ b/arch/powerpc/kvm/emulate.c
+@@ -90,10 +90,25 @@
+ 	case SPRN_TBWL: break;
+ 	case SPRN_TBWU: break;
+ 
+-	case SPRN_DEC:
++	case SPRN_DEC: {
++		bool edge = false;
++
++#ifdef CONFIG_PPC_BOOK3S_32
++		/*
++		 * Classic 32-bit CPUs raise the decrementer exception when
++		 * bit 0 goes from 0 to 1, also through mtdec. Mac OS 9 loads
++		 * a positive and then a negative value to ask for an
++		 * interrupt at once.
++		 */
++		edge = (s32)kvmppc_get_dec(vcpu, get_tb()) >= 0 &&
++		       (s32)spr_val < 0;
++#endif
+ 		vcpu->arch.dec = (u32) spr_val;
+ 		kvmppc_emulate_dec(vcpu);
++		if (edge)
++			kvmppc_core_queue_dec(vcpu);
+ 		break;
++	}
+ 
+ 	case SPRN_SPRG0:
+ 		kvmppc_set_sprg0(vcpu, spr_val);
