@@ -1837,8 +1837,13 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 		return rc;
 	}
 	if (cmd == F_DUP || cmd == F_ALIAS) {
+		/* Name an alias the way its original is shown: "Beta alias", not
+		 * "Beta.macapp alias". The link still resolves to the launcher. */
+		int stem = (int)strlen(i->name);
+		if (cmd == F_ALIAS && launcher(i->name)) stem -= 7;
+		if (stem > 240) stem = 240;
 		for (int n = 1; n < 100; n++) {
-			snprintf(leaf, sizeof leaf, "%.240s %s", i->name, cmd == F_DUP ? "copy" : "alias");
+			snprintf(leaf, sizeof leaf, "%.*s %s", stem, i->name, cmd == F_DUP ? "copy" : "alias");
 			if (n > 1)
 				snprintf(leaf + strlen(leaf), 6, " %d", n);
 			if (find_join(to, dir, leaf))
