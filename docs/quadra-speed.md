@@ -199,6 +199,18 @@ does not change how Linux maps the pages. The last lines price one
 60 Hz signal, a system call, the `cacheflush` calls MacBox makes after
 BlockMove, and a miss in the 64-entry data ATC.
 
+`speedprobe -a` measures the ATC alone, in about a minute: loads, stores
+and code spread one per 4 KB or 8 KB over 16 KB to 8 MB, each against a
+control that touches as many cache lines in a few pages. The difference
+is the cost of the translations, in ns and cycles per access, and the
+working set where it starts shows the ATC's reach. `-C` uses the C
+reference loops for loads and stores. `speedprobe -L ADDR` checks for
+20 s that memory mapped at ADDR is not changed by other tasks. With
+`-T`, both use the MacBox TT window instead of anonymous memory. The
+[address translation test plan](quadra-mmu-test-plan.md) uses all three.
+The kernel changes they measure, each with its own off switch, are in
+[Quadra 610: cutting the cost of address translation](quadra-mmu.md).
+
 ### What takes time from a computing process
 
 All figures in this section come from one Quadra 610 on 21 December

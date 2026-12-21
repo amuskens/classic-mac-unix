@@ -1,0 +1,205 @@
+Subject: [PATCH] m68k: count 68040 ATC flushes in /proc/m68k_atc
+
+Count every flush of the 68040 address translation cache: process
+switches (PFLUSHAN in switch_mm_0460), flush_tlb_mm, flush_tlb_range,
+flush_tlb_page, flush_tlb_all and flush_tlb_kernel_range, and (with
+the later patches) the Mac personality's cache pushes.  The counters
+are global, unlocked and 32 bits, and wrap; read /proc/m68k_atc twice
+and subtract.
+
+Each full flush costs the next 64 + 64 accesses to new pages a table
+walk.  The counts show whether the ranged flush and the kernel cache
+push (0099, 0100) can matter during a benchmark, next to the Mac
+personality's trap counters.
+
+Built only with CONFIG_M68040; on other CPUs the macros are empty.
+The cost is one addql per flush.
+
+---
+diff --git a/arch/m68k/include/asm/atc_stats.h b/arch/m68k/include/asm/atc_stats.h
+new file mode 100644
+index 0000000..c41da40
+--- /dev/null
++++ b/arch/m68k/include/asm/atc_stats.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _M68K_ATC_STATS_H
++#define _M68K_ATC_STATS_H
++
++/*
++ * 68040 address translation cache (ATC) flush counters, read in
++ * /proc/m68k_atc.  Global, unlocked and 32 bits: they wrap.  Read the
++ * file twice and subtract.  Only built with CONFIG_M68040; elsewhere
++ * m68k_atc_count() is empty.
++ */
++
++#ifdef CONFIG_M68040
++#include <linux/types.h>
++
++struct m68k_atc_stats {
++	u32 switch_mm;		/* switch_mm_0460: pflushan of user entries */
++	u32 flush_mm;		/* flush_tlb_mm on the running mm */
++	u32 range_full;		/* flush_tlb_range done as pflushan */
++	u32 range_paged;	/* flush_tlb_range done page by page */
++	u32 range_pages;	/* pages flushed one by one by those */
++	u32 page;		/* flush_tlb_page on the running mm */
++	u32 all;		/* flush_tlb_all: pflusha */
++	u32 kernel_full;	/* flush_tlb_kernel_range done as pflusha */
++	u32 kernel_paged;	/* flush_tlb_kernel_range page by page */
++	u32 kernel_pages;	/* pages flushed one by one by those */
++	u32 kflush_line;	/* Mac personality cache pushes (patch 0100): */
++	u32 kflush_page;	/*   line by line, page by page, */
++	u32 kflush_all;		/*   or the whole cache */
++	u32 kflush_skip;	/*   pages not resident, skipped */
++};
++
++extern struct m68k_atc_stats m68k_atc_stats;
++
++#define m68k_atc_count(field)	(m68k_atc_stats.field++)
++#define m68k_atc_add(field, n)	(m68k_atc_stats.field += (n))
++#else
++#define m68k_atc_count(field)	do { } while (0)
++#define m68k_atc_add(field, n)	do { } while (0)
++#endif
++
++#endif /* _M68K_ATC_STATS_H */
+diff --git a/arch/m68k/include/asm/mmu_context.h b/arch/m68k/include/asm/mmu_context.h
+index 141bbdf..c678fea 100644
+--- a/arch/m68k/include/asm/mmu_context.h
++++ b/arch/m68k/include/asm/mmu_context.h
+@@ -222,6 +222,7 @@ static inline void activate_mm(struct mm_struct *prev_mm,
+ #include <asm/setup.h>
+ #include <asm/page.h>
+ #include <asm/cacheflush.h>
++#include <asm/atc_stats.h>
+ 
+ #define init_new_context init_new_context
+ static inline int init_new_context(struct task_struct *tsk,
+@@ -266,6 +267,8 @@ static inline void switch_mm_0230(struct mm_struct *mm)
+ 
+ static inline void switch_mm_0460(struct mm_struct *mm)
+ {
++	m68k_atc_count(switch_mm);
++
+ 	asm volatile (".chip 68040");
+ 
+ 	/* flush address translation cache (user entries) */
+diff --git a/arch/m68k/include/asm/tlbflush.h b/arch/m68k/include/asm/tlbflush.h
+index 6d42e29..97b984a 100644
+--- a/arch/m68k/include/asm/tlbflush.h
++++ b/arch/m68k/include/asm/tlbflush.h
+@@ -7,6 +7,7 @@
+ 
+ #include <asm/current.h>
+ #include <asm/mcfmmu.h>
++#include <asm/atc_stats.h>
+ 
+ static inline void flush_tlb_kernel_page(void *addr)
+ {
+@@ -67,6 +68,7 @@ static inline void flush_tlb_all(void)
+ 	if (CPU_IS_COLDFIRE) {
+ 		mmu_write(MMUOR, MMUOR_CNL);
+ 	} else if (CPU_IS_040_OR_060) {
++		m68k_atc_count(all);
+ 		__asm__ __volatile__(".chip 68040\n\t"
+ 				     "pflusha\n\t"
+ 				     ".chip 68k");
+@@ -77,25 +79,32 @@ static inline void flush_tlb_all(void)
+ 
+ static inline void flush_tlb_mm(struct mm_struct *mm)
+ {
+-	if (mm == current->active_mm)
++	if (mm == current->active_mm) {
++		m68k_atc_count(flush_mm);
+ 		__flush_tlb();
++	}
+ }
+ 
+ static inline void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+ {
+-	if (vma->vm_mm == current->active_mm)
++	if (vma->vm_mm == current->active_mm) {
++		m68k_atc_count(page);
+ 		__flush_tlb_one(addr);
++	}
+ }
+ 
+ static inline void flush_tlb_range(struct vm_area_struct *vma,
+ 				   unsigned long start, unsigned long end)
+ {
+-	if (vma->vm_mm == current->active_mm)
++	if (vma->vm_mm == current->active_mm) {
++		m68k_atc_count(range_full);
+ 		__flush_tlb();
++	}
+ }
+ 
+ static inline void flush_tlb_kernel_range(unsigned long start, unsigned long end)
+ {
++	m68k_atc_count(kernel_full);
+ 	flush_tlb_all();
+ }
+ 
+diff --git a/arch/m68k/mm/Makefile b/arch/m68k/mm/Makefile
+index b3adb52..65bc9cd 100644
+--- a/arch/m68k/mm/Makefile
++++ b/arch/m68k/mm/Makefile
+@@ -10,3 +10,4 @@ obj-$(CONFIG_MMU_MOTOROLA)	+= kmap.o memory.o motorola.o hwtest.o
+ obj-$(CONFIG_MMU_SUN3)		+= sun3kmap.o sun3mmu.o hwtest.o
+ obj-$(CONFIG_MMU_COLDFIRE)	+= kmap.o memory.o mcfmmu.o
+ 
++obj-$(CONFIG_M68040)		+= atc_stats.o
+diff --git a/arch/m68k/mm/atc_stats.c b/arch/m68k/mm/atc_stats.c
+new file mode 100644
+index 0000000..921cbfa
+--- /dev/null
++++ b/arch/m68k/mm/atc_stats.c
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * 68040 ATC flush counters: /proc/m68k_atc
++ *
++ * One "name value" line per counter of struct m68k_atc_stats.  The
++ * counters only ever increase (and wrap at 32 bits); take two readings
++ * around a test and subtract.
++ */
++
++#include <linux/init.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++
++#include <asm/atc_stats.h>
++#include <asm/setup.h>
++
++struct m68k_atc_stats m68k_atc_stats;
++
++#ifdef CONFIG_PROC_FS
++static int m68k_atc_show(struct seq_file *m, void *v)
++{
++	const struct m68k_atc_stats *s = &m68k_atc_stats;
++
++	seq_printf(m, "switch_mm %u\n", s->switch_mm);
++	seq_printf(m, "flush_mm %u\n", s->flush_mm);
++	seq_printf(m, "range_full %u\n", s->range_full);
++	seq_printf(m, "range_paged %u\n", s->range_paged);
++	seq_printf(m, "range_pages %u\n", s->range_pages);
++	seq_printf(m, "page %u\n", s->page);
++	seq_printf(m, "all %u\n", s->all);
++	seq_printf(m, "kernel_full %u\n", s->kernel_full);
++	seq_printf(m, "kernel_paged %u\n", s->kernel_paged);
++	seq_printf(m, "kernel_pages %u\n", s->kernel_pages);
++	seq_printf(m, "kflush_line %u\n", s->kflush_line);
++	seq_printf(m, "kflush_page %u\n", s->kflush_page);
++	seq_printf(m, "kflush_all %u\n", s->kflush_all);
++	seq_printf(m, "kflush_skip %u\n", s->kflush_skip);
++	return 0;
++}
++
++static int __init m68k_atc_proc_init(void)
++{
++	if (CPU_IS_040)
++		proc_create_single("m68k_atc", 0444, NULL, m68k_atc_show);
++	return 0;
++}
++device_initcall(m68k_atc_proc_init);
++#endif

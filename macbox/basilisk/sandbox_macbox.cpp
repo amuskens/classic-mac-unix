@@ -415,6 +415,12 @@ static int prepare_user_dir(const char *path, uid_t uid, gid_t gid, string *why)
 
 static int share_fd = -1, state_fd = -1;	// prepared by MacboxSandboxInit
 static int shared_fd_for_rtb = -1;		// a copy of share_fd kept for the Remote Toolbox
+static int mac_only_fd = -1;			// MacboxSandboxMacOnlyFd: closed in the other processes
+void MacboxSandboxMacOnlyFd(int fd) { mac_only_fd = fd; }
+static void close_mac_only_fd(void)
+{
+	if (mac_only_fd >= 0) { close(mac_only_fd); mac_only_fd = -1; }
+}
 int SandboxShareFd(void) { return shared_fd_for_rtb; }
 
 // The pref paths of disks: none may go through a link, and a whole disk
@@ -903,6 +909,7 @@ static int detect_arg_shift(void)
 	fflush(stdout);
 	pid_t p = fork();
 	if (p == 0) {
+		close_mac_only_fd();
 		bpf_prog_builder b;
 		b.add(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
 		b.add(BPF_JMP | BPF_JEQ | BPF_K, __NR_getppid, 1, 0);
@@ -1622,6 +1629,7 @@ static void __attribute__((noreturn)) helper_main(int req, int evt)
 	// /run without other Macs' sockets.
 	in_helper = true;
 	if (shared_fd_for_rtb >= 0) { close(shared_fd_for_rtb); shared_fd_for_rtb = -1; }
+	close_mac_only_fd();
 	if (confirm_wanted) ask_open_devices();
 	if (geteuid() == 0 && !helper_private_run()) {
 		log_msg("terminal helper: the Linux Terminal is off");
@@ -1846,6 +1854,7 @@ static void minimal_filter(void)
 
 static void __attribute__((noreturn)) outer_main(int argc, char **argv, pid_t child)
 {
+	close_mac_only_fd();
 	set_proc_name(argc, argv, "macbox-ns");
 	forward_signals_to(child);
 	become_user();
@@ -1860,6 +1869,7 @@ static void __attribute__((noreturn)) outer_main(int argc, char **argv, pid_t ch
 
 static void __attribute__((noreturn)) init_main(int argc, char **argv, pid_t mac)
 {
+	close_mac_only_fd();
 	set_proc_name(argc, argv, "macbox-init");
 	forward_signals_to(mac);
 	become_user();
