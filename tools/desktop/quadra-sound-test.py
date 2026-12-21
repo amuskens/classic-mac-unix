@@ -23,12 +23,7 @@ try:
     assert "desk: desktop started" in d.log_text(), "Desktop unavailable, see serial.log"
     time.sleep(3)
     d.ptr_home()
-    d.ptr_to(15, 10)
-    d.press()
-    d.ptr_to(90, 59)
-    d.ptr_to(200, 59)
-    d.ptr_to(235, 59)
-    d.ptr_to(235, 123)
+    d.point_to_panel("Sound")
     d.release()
     time.sleep(1)
     d.screen("panel")

@@ -11,11 +11,7 @@ d = Desk("out/desktop-patterns", [], geometry="640x480x8", append="desktop roots
 
 
 def panel():
-    d.ptr_to(15, 10)
-    d.press()
-    d.ptr_to(75, 60)
-    d.ptr_to(195, 60)
-    d.ptr_to(200, 108)
+    d.point_to_panel("Desktop Patterns")
     d.screen("menu")
     d.release()
     time.sleep(.8)

@@ -90,11 +90,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNI
         log = "/var/log/macbox-app-mac-SimpleText-1.log"
         check("SimpleText snapshot restores", d.wait_log(log, "restore: first idle", 70, 1))
         d.click(710, 285)
-        d.ptr_to(13, 10)
-        d.press()
-        d.ptr_to(70, 60)
-        d.ptr_to(205, 60)
-        d.ptr_to(245, 124)
+        d.point_to_panel("Sound")
         d.release()
         time.sleep(.5)
         d.screen("sound")

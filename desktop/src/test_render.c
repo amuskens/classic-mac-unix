@@ -629,6 +629,44 @@ static void check_dock_name(int center, int gap, const char *name)
 	}
 }
 
+/* Read the live submenu while Sound is selected. Its left edge depends
+ * on the menu font, so locate it from the top border. */
+static void check_panel_rows(void)
+{
+	static const char *const labels[] = {
+		"Accessibility...", "Desktop Patterns...", "Displays", "Dock...", "MacBox...",
+		"Mission Control...", "Network", "Remote Access...", "Snapshots...",
+		"Sound...", "Startup Disk...", "Users..."
+	};
+	int left = 245;
+	while (left && scr.pix[51*scr.stride+left-1] == C_BLACK) left--;
+	/* Rows follow the sorted list, which also holds the native panels. */
+	for (unsigned i = 0; i < sizeof labels / sizeof labels[0]; i++) {
+		char name[32];
+		snprintf(name, sizeof name, "%s", labels[i]);
+		char *dots = strstr(name, "...");
+		if (dots) *dots = 0;
+		int k = wm_panel_row(name);
+		CHECK(k >= 0, "%s is in Control Panels", labels[i]);
+		if (k < 0) continue;
+		uint8_t pixels[132*16];
+		Surface row;
+		surface_init(&row,pixels,132,16,132);
+		uint8_t *start = scr.pix + (52+k*16)*scr.stride + left+1;
+		memset(pixels,*start,sizeof pixels);
+		gfx_text(&row,0,12,labels[i],!strcmp(name, "Sound") ? C_WHITE : C_BLACK,1);
+		int ink = 0, match = 1;
+		for (int y = 0; y < 16; y++) {
+			uint8_t *line = start + y*scr.stride;
+			/* (The pointer covers the right of the Sound and Startup Disk rows.) */
+			if (memcmp(line+26,pixels+y*132,48)) match = 0;
+			for (int x = 4; x < 20; x++) ink += line[x] != *start;
+		}
+		CHECK(match, "expected %s at panel row %d",labels[i],k+1);
+		CHECK(ink >= 60, "missing icon for %s",labels[i]);
+	}
+}
+
 static void test_buttons(void)
 {
 	uint8_t full[100*40], partial[100*40];
@@ -2018,7 +2056,14 @@ int main(int argc, char **argv)
 		if (!pass) memcpy(native_menu, pix, W * H);
 		else {
 			CHECK(!memcmp(native_menu, pix, W * H), "guest panels stay out of the Apple menu");
+			check_panel_rows();
 			shot(dir, "08b-native-panels");
+			int depth = gfx_screen_bits;
+			gfx_screen_bits = 1;
+			wm_redraw_all();
+			check_panel_rows();
+			gfx_screen_bits = depth;
+			wm_redraw_all();
 		}
 		wm_button(0, 0, ++t);
 		CHECK(ncommands && commands[ncommands-1] == CMD_AUDIO, "native Sound remains accessible");

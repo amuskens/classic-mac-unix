@@ -50,10 +50,7 @@ def exercise():
     d.serial().sendall(b'\n')
     time.sleep(2)
     d.ptr_home()
-    d.ptr_to(13, 10)
-    d.press()
-    for x, y in [(70, 60), (205, 60), (245, 140)]:
-        d.ptr_to(x, y)
+    d.point_to_panel("Users")
     d.release()
     time.sleep(.5)
     d.click(330, 402)

@@ -212,6 +212,18 @@ class Desk:
         time.sleep(0.5)
 
     # ------------------------------------------------------------ the desktop
+    def point_to_panel(self, name):
+        """Hold the Apple menu open over a native Finder panel until release()."""
+        panels = ("Accessibility", "Desktop Patterns", "Displays", "Dock", "MacBox",
+                  "Mission Control", "Network", "Remote Access", "Snapshots",
+                  "Sound", "Startup Disk", "Users")
+        row = panels.index(name)
+        self.ptr_to(15, 10)
+        self.press()
+        self.ptr_to(90, 60)
+        self.ptr_to(205, 60)
+        self.ptr_to(245, 60 + row * 16)
+
     def desk_log(self): return self.sh("cat /run/desk/desk.log")
 
     def windows(self):

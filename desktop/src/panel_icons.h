@@ -28,6 +28,28 @@ static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 		"  kpwwwwwwwpk ",
 		"  kpppppppppk ",
 		"   kkkkkkkkk  "};
+	static const char *const dock[] = {
+		"     kkkk     ",
+		"     krwk     ",
+		"     krrk     ",
+		"     kkkk     ",
+		" kkkk    kkkk ",
+		" kcwk    klwk ",
+		" kcck    kllk ",
+		"kkkkkkkkkkkkkk",
+		" kwppppppppdk ",
+		"  kkkkkkkkkk  "};
+	static const char *const mission[] = {
+		" kkkkkk kkkkk ",
+		" kwwwwk kwwwk ",
+		" kcccck klllk ",
+		" kcccck klllk ",
+		" kkkkkkkkkkkk ",
+		"    kwwwwk    ",
+		"    kkkkkk    ",
+		"    kwpppk    ",
+		"    kppprk    ",
+		"    kkkkkk    "};
 	static const char *const startup_disk[] = {
 		"              ",
 		"      kk      ",
@@ -120,6 +142,8 @@ static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 	switch (cmd) {
 	case CMD_TCPIP: rows = network; break;
 	case CMD_DISPLAY: rows = monitor; break;
+	case CMD_DOCK: rows = dock; break;
+	case CMD_MISSION: rows = mission; break;
 	case CMD_STARTUP_DISK: rows = startup_disk; break;
 	case CMD_BOX: rows = mac; break;
 	case F_PATTERNS: rows = pattern; break;
