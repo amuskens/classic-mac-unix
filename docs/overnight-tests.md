@@ -34,6 +34,14 @@ nothing about a real 68k Mac.
    - `reboot_duo=yes` allows reboot cycles on a Duo. Do not set it on the
      first night: restart on a Duo goes through the PMU and has no
      fallback.
+   - `fpu_less_apps=auto|yes|no` decides whether Macs start on a Mac
+     without an FPU (the Duo 230, docked in its MiniDock or not). `auto`,
+     the default, starts them only if the macbox binary has the
+     `MACBOX_FPU` setting of branch macbox/no-fpu-host, which tells Mac
+     OS there is no FPU. Otherwise the app tests and soak launches report
+     SKIP "no FPU, and this MacBox cannot hide the FPU from Mac OS".
+     `yes` starts them anyway (a Mac may then loop at 100% CPU on F-line
+     traps, [duo-230.md](duo-230.md), "FPU"); `no` never does.
 3. Build the cards:
    ```sh
    scripts/make-universal.sh --stamp 3 --overnight overnight.conf \
@@ -103,11 +111,11 @@ recorded and the next test runs.
 
 | | Test | PASS when | Notes |
 |---|---|---|---|
-| T0 | `identity` | always | writes `machine.txt` |
+| T0 | `identity` | always | writes `machine.txt`. Its line names the model, MemTotal, FPU and screen (`640x480x16 Generic_NuBus`); `summary.txt` repeats them. |
 | T1 | `boot` | always | Linux time only. Mac OS and Penguin are not visible from Linux. |
 | T2 | `desk` | the desk socket exists within 180 s and desk's pid is the same 30 s later | saves `deskstat`, or desk.log on a failure |
 | T3 | `ssh` | something listens on port 22 within 15 min and answers with an `SSH-2.0` banner | SKIP without dropbear. It sets `oom_score_adj=-1000` for dropbear and for itself. |
-| T4 | `app_cold`, `app_warm` | SimpleText in a desktop window reaches a snapshot or idle point (cold, 20 min), then, after a stop, `restore: first idle` (10 min). A Mac that ends first is a FAIL. | On a 68030 the first run makes that CPU's own snapshot. SKIP without the desktop, the ROM, the profile, or enough memory (profile RAM + 1.5 MB). Open dialog: SKIP for now. |
+| T4 | `app_cold`, `app_warm` | SimpleText in a desktop window reaches a snapshot or idle point (cold, 20 min), then, after a stop, `restore: first idle` (10 min). A Mac that ends first is a FAIL. | On a 68030 the first run makes that CPU's own snapshot. SKIP without the desktop, the ROM, the profile, enough memory (profile RAM + 1.5 MB; never on a 12 MB Duo), or an FPU (see `fpu_less_apps`). Open dialog: SKIP for now. |
 | | `speedometer` | never; SKIP | only if root owns `/etc/macbox/apps/Speedometer` and the owner's own copy is on the card. It launches it for 5 min and saves the log. A person reads the score. |
 | T5 | `idle` | always | `/proc/stat` shares over 20 s with nothing running, then with SimpleText in the background. The IIcx's timer cost shows as system and irq time. It runs `steal-probe.sh -n` if installed (measure only). |
 | T6 | `sound` | the starved and late tick counters do not rise | Quadra only (`/dev/quadra-pcm`). It plays a 10 s tone from `tonegen`, then another during a SimpleText launch. Without #67's counters: SKIP, "no counters". This is no substitute for listening. |
@@ -118,7 +126,8 @@ recorded and the next test runs.
 T8 repeats this cycle every `soak_period` seconds:
 - Start SimpleText from its snapshot, wait for the idle point, leave it
   for 30 s, then stop it.
-- Every sixth cycle, if memory allows, run the console Mac for 60 s.
+- Every sixth cycle, if memory allows and the machine has a console Mac
+  (`COPLAND_CONSOLE_RAM` is not 0), run the console Mac for 60 s.
 
 Each cycle writes one line to `soak.tsv`:
 - launch time;
@@ -198,3 +207,17 @@ quit counted as an `app_cold` PASS.
 
 QEMU only checks the scripts. It shows nothing about timings, Wi-Fi, or a
 68030.
+
+`--ram MB` and `--depth 1|2|4|8|24` match a Mac's RAM and screen depth
+(q800's DAFB has no 16-bit mode), and `--shots SECS` saves a PNG
+screenshot every SECS seconds. Runs of 2026-12-21 at the owner's sizes
+(12 MB, and 20 MB at 24 bits) and the Snow SE/30 run with macbox's quit
+fix (9 PASS, 0 FAIL, SimpleText snapshot and restore on a 68030) are in
+[universal-image.md](universal-image.md), "Checked in emulators".
+
+**Without Wi-Fi** the harness runs to its stop and keeps everything on
+the card: `wifi` reports SKIP "no network interface" on a Mac with no
+network device (Snow's SE/30, and the IIcx or Duo with a plain Pico
+BlueSCSI) or FAIL "no DHCP lease" on a Mac whose own Ethernet has no
+network (QEMU, the Quadra). Each failed push is one line in `push.log`
+and costs at most 20 s.
