@@ -421,8 +421,9 @@ tests. Neither has run on a Mac. The expected figures are estimates.
 
 6. Launch boost (the owner's experiment): from window creation until
    the desktop shows the window, `desk` runs the Mac's emulation thread
-   at nice -3 (desk's own nice; the first Quadra run used -6, above
-   desk, and was changed after review), in front or behind, and applies
+   at nice -3 (then desk's own nice, now one step below desk's -5; the
+   first Quadra run used -6, above desk, and was changed after review),
+   in front or behind, and applies
    none of its usual values
    (front -2 or +2, behind +10 or +15). Then the normal rules apply. A
    Mac that never shows a window loses it after 180 s.
@@ -575,6 +576,9 @@ periods. Vertical blank callbacks can run less often during this wait.
 The next Time Manager deadline limits the wait. Input, focus changes,
 Toolbox requests and network receives can wake the Mac early. Installers,
 direct device access and active sound stay out of these extended waits.
+While a sound plays, an idle Mac instead waits only until the next tick
+(`MacboxSoundWait`), so the Sound Manager is pulled on every 60 Hz
+interrupt; see [Sound](control-panels.md#quadra-speaker-experimental).
 Set `MACBOX_QUIET_IDLE=0` in the MacBox process environment at launch
 to check an app that depends on frequent vertical blank callbacks.
 

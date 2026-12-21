@@ -35,10 +35,43 @@ disk. A disposable QEMU overlay loses changes when discarded.
   the main Mac share its scheduler priority.
 
 A dedicated MacBox Space temporarily uses **Favor foreground**. The active
-MacBox runs at nice −2. The desktop input loop stays ahead at −3 and
-briefly rises to −8 during mouse movement. Opening Mission Control or
-switching to another Space lowers the MacBox to +15. Returning the MacBox
-to windowed mode restores its saved preference.
+MacBox runs at nice −3 while its Space is shown (−2 with Favor foreground
+in a window). The desktop input loop stays ahead at −5 and briefly rises
+to −8 during mouse movement. Opening Mission Control or switching to
+another Space lowers the MacBox to +15. Returning the MacBox to windowed
+mode restores its saved preference.
+
+### Sound priority
+
+While a MacBox plays sound, the threads that carry it go one step (one
+nice value) above that Mac's own priority: the emulation thread, where
+the Mac's Sound Manager mixes, and the `macbox-tick` thread that times
+it. Both also get a 1 ms scheduler slice, so they run soon after waking
+without taking a larger share. One second after the last sound block,
+they drop back. The steps make one ladder:
+
+| MacBox | silent | playing |
+|---|---|---|
+| desktop server (`desk`) | −5 | (−8 during mouse movement) |
+| active, full screen in its own Space | −3 | −4 |
+| active, Favor foreground | −2 | −3 |
+| active, Balanced | +2 | +1 |
+| behind, Balanced | +10 | +9 |
+| behind, Favor foreground or a Space | +15 | +14 |
+
+Only one Mac is active. A Mac behind stays at least seven steps below the
+active Mac even while it plays, so its sound gets spare time but never
+time the front Mac needs. Nothing runs real-time, so sshd and the Wi-Fi
+helper at 0 keep their share. The table and its rules are in
+`desktop/src/mac_priority.h` and tested on the host
+(`make -C desktop test`).
+
+To compare, create `/etc/desk/no-sound-priority` (or start desk with
+`DESK_NO_SOUND_PRIORITY` set). Within a second the sound steps, the
+short slice and the full-screen step are off and the Macs return to the
+values before them. desk's own −5 returns to −3 only at desk's next
+start. The SIGUSR1 stats line `sound priority:` counts raises and drops
+and Macs without a named tick thread (an older macbox).
 
 These settings change how Linux divides CPU time when several tasks need
 it. A busy MacBox can use spare CPU time. No mode reserves a fixed percentage
@@ -224,21 +257,53 @@ opened the device. It cannot confirm that the physical speaker works.
 
 The root desktop writes 368-byte blocks of unsigned mono audio at
 22,050 Hz to `/dev/quadra-pcm`. The driver mirrors samples to both
-channels, feeds the FIFOs on timer ticks and stops when the queue drains.
-Slow producers can cause gaps. This output path supports neither
-physical microphone capture nor direct Mac application register access.
-The `copland-audio` boot option selects the QEMU bridge instead.
+channels and feeds the FIFOs on timer ticks. This output path supports
+neither physical microphone capture nor direct Mac application register
+access. The `copland-audio` boot option selects the QEMU bridge instead.
+
+Each stage keeps sound going through short delays. Each has its own off
+switch for comparisons on the hardware:
+
+- **MacBox.** The Mac's Sound Manager is pulled from its 60 Hz
+  interrupt. While a sound plays, an idle Mac waits for the next tick
+  instead of sleeping a fixed 10 ms (about 20 ms on this kernel), which
+  let ticks merge and lost about ten blocks a second. Blocks follow the
+  sample clock (59.92 a second), not the tick (60.15). After a late
+  interrupt the owed blocks, at most three, are made at once.
+  `MACBOX_SOUND_WAIT=0` or `/etc/macbox/no-sound-wait` turns the wait
+  off. `MACBOX_AUDIO_PACE=0` or `/etc/macbox/no-audio-pace` returns to
+  one block per interrupt. Both are read when the Mac starts.
+- **Desktop.** After a pause the first block waits up to 20 ms for a
+  second, and both are written back to back. A block that is due is
+  mixed before the screen is composited as well as after.
+  `/etc/desk/no-sound-prefill` turns both off within a second.
+- **Driver.** The driver estimates how much the chip's FIFO holds, from
+  the time since the last run, and tops it up to `lead_samples` (768,
+  35 ms) on every timer run. A late run or a late block then costs
+  latency instead of a gap. Playback starts with two blocks queued.
+  When the queue runs dry, the last sample is held. The chip stops only
+  after 300 ms without sound, so short pauses do not pop. Total output
+  latency is about 50 to 70 ms. As root,
+  `echo 0 > /sys/module/quadra_pcm/parameters/feed_mode` restores the
+  older feed from the next start of playback. `lead_samples` takes
+  368 to 960.
 
 To find where choppy sound loses samples, play a sustained sound and
 read three sets of counters twice, a known time apart. All count from
 start and wrap at 2^32, so subtract the readings.
 
 - **MacBox** (`kill -USR2 PID`, the line `sound:` in
-  `/var/log/macbox.log`): `pulls` are 60 Hz Sound Manager pulls while a
-  source plays. `late` counts pulls more than 1.5 periods after the last,
-  `missed blocks` the periods they skipped, `max gap` the worst gap.
-  `empty` and `partial` are pulls that produced no or fewer than 368
-  frames. `sent` blocks reached the desktop socket, `refused` did not.
+  `/var/log/macbox.log`): `pulls` are 60 Hz interrupts while a source
+  plays. `late` counts interrupts more than 1.5 periods after the last,
+  `missed blocks` the periods they skipped, `max gap` the worst gap. With
+  pacing on, those blocks are still made afterwards: `pace extra` counts
+  blocks beyond one at an interrupt, `skipped` interrupts that owed none
+  (about one every 4.3 s), `debt dropped` frames forgiven after a stall
+  longer than 50 ms. `empty` and `partial` are pulls that produced no or
+  fewer than 368 frames. `sent` blocks reached the desktop socket,
+  `refused` did not. `sound wait` counts waits for the next tick,
+  `timeouts` waits that hit the 33 ms failsafe, and `ready` waits ended at
+  once by a pending interrupt.
 - **Desktop** (`kill -USR1 $(pidof desk)`, the line `sound:` in
   `desk.log`): `mixed` guest blocks, `dropped (queue full)` blocks
   arriving while a Mac already had three queued, `gaps` mixer ticks
@@ -250,7 +315,12 @@ start and wrap at 2^32, so subtract the readings.
   timer runs while playing, `late_ticks` and `lost_jiffies` runs that
   came more than one jiffy late, `starved_ticks` and `short_samples`
   runs that found too few samples queued (each stream end counts once),
-  `rejected` full-queue writes, `max_queued` the deepest queue.
+  `rejected` full-queue writes, `max_queued` the deepest queue. With
+  `feed_mode` 1, `padded_samples` counts held samples written because
+  the queue ran dry, and `half_empty` and `empty_seen` count runs that
+  found the FIFO had fallen below half or run empty. `full_seen` counts
+  runs that found it full. Those three read the FIFO status register as
+  MAME models it, which is unverified on a real EASC.
 
 Late MacBox pulls with few desktop gaps point at the Mac thread,
 desktop late ticks at desk, and driver late ticks at the kernel timer.
