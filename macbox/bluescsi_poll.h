@@ -96,4 +96,36 @@ static inline int wifi_poll_sent(struct wifi_poll *p)
 	p->last_ms = 0; /* the caller reads sooner than was planned */
 	return 10;
 }
+/* Which adapter carries the network. Automatic DHCP gives one interface
+ * an address (lease() in bluescsi-wifi.c), so the first adapter to ask
+ * keeps the network until it loses its link. bswifi0 is the one meant to
+ * carry it: the first adapter found, or the first associated one at
+ * probe time. A spare that joined sooner must not take its place. */
+#define WIFI_PRIMARY_GRACE 45000 /* ms bswifi0 gets to ask first */
+
+struct wifi_peers {
+	int primary;         /* this is bswifi0 */
+	int own_addr;        /* this interface has an IPv4 address */
+	int other_addr;      /* eth0 or another bswifi interface has one */
+	int primary_present; /* this is a spare and bswifi0 exists */
+	int primary_wait;    /* ms this spare has seen bswifi0 without an address */
+};
+
+/* Polled once a second: a spare without an address while another
+ * interface has one. bswifi0 is never slowed, so it finds its lease and
+ * stays reachable at once whatever the spares do. */
+static inline int wifi_standby(const struct wifi_peers *w, int link_up)
+{
+	return link_up && !w->primary && !w->own_addr && w->other_addr;
+}
+
+/* May this adapter ask for an automatic address now? Not while any
+ * interface has one, and a spare not until bswifi0 has been without one
+ * for the grace: at boot, while it joins and asks, and after it lost
+ * its link, in case it comes back. */
+static inline int wifi_may_lease(const struct wifi_peers *w)
+{
+	if (w->own_addr || w->other_addr) return 0;
+	return w->primary || !w->primary_present || w->primary_wait >= WIFI_PRIMARY_GRACE;
+}
 #endif

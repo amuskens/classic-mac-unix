@@ -3550,7 +3550,7 @@ static void flash_finish(void)
 	if (menu_front_id != (wm_front() ? wm_front()->id : 0)) return;
 	if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
 		native_edit(wm_front(), cmd);
-	} else if (cmd >= F_NEW && cmd <= F_LABEL7) {
+	} else if (cmd >= F_NEW && cmd <= F_EMPTY_NOW) {	/* every Finder command but F_OPEN_RECENT (below) */
 		Win *f = (cmd == F_PATTERNS || cmd == F_ACCESS) ? desktop_window() : wm_front();
 		struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
 		if (f && (f->flags & DESK_WF_FINDER)) plat_event(f, &ev);

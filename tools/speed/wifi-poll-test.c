@@ -35,6 +35,40 @@ static int chatter(struct wifi_poll *p, int rate, int standby, int secs, int gra
 	return lost;
 }
 
+/* Two adapters on one board, as on the Quadra 610: bswifi0 (the primary)
+ * and bswifi1 (a spare), with no eth0. Each joins the network from the
+ * board's INI at `join` ms, loses it at `drop` ms (0: never) and joins
+ * again at `rejoin` ms (0: never). A worker tries lease() at most every
+ * 3 s, DHCP takes 3 s, one runs at a time, and the lease script's address
+ * stays until the link drops (bluescsi-wifi.c). Steps of 100 ms. */
+struct worker { int join, drop, rejoin, link, addr, dhcp_end, dhcp_after, pending, seen, standby_ms, slowed_primary; };
+
+static void boot(struct worker *w, int secs)
+{
+	int lock = 0;
+	for (int t = 0; t < secs * 1000; t += 100) {
+		for (int i = 0; i < 2; i++) {
+			struct worker *a = &w[i], *o = &w[!i];
+			int link = t >= a->join && !(a->drop && t >= a->drop && !(a->rejoin && t >= a->rejoin));
+			if (link && !a->link) a->pending = 1;
+			if (!link && a->link) { a->addr = 0; if (a->dhcp_end) a->dhcp_end = 0, lock = 0; }
+			a->link = link;
+			if (a->dhcp_end && t >= a->dhcp_end) a->addr = 1, a->dhcp_end = 0, lock = 0;
+			/* The spare watches bswifi0 from its own process. */
+			if (i) a->seen = o->addr ? 0 : a->seen + 100;
+			struct wifi_peers p = {!i, a->addr, o->addr, i, i ? a->seen : 0};
+			if (wifi_standby(&p, a->link)) {
+				a->standby_ms += 100;
+				if (!i) a->slowed_primary = 1;
+			}
+			if (a->link && a->pending && t >= a->dhcp_after && !a->dhcp_end) {
+				a->dhcp_after = t + 3000;
+				if (!lock && wifi_may_lease(&p)) lock = 1, a->dhcp_end = t + 3000, a->pending = 0;
+			}
+		}
+	}
+}
+
 int main(void)
 {
 	const struct wifi_poll normal = {WIFI_POLL_FAST, 250, 1000, 0, 0, 0, 0};
@@ -135,6 +169,32 @@ int main(void)
 	assert(p.idle_ms == 100 && wifi_poll_next(&p, 0, 0, 0, 1) == 100);
 	assert(wifi_poll_next(&p, 0, 1, 64, 0) == 1 && p.idle_ms == 20);
 	assert(wifi_poll_next(&p, 0, 0, 0, 0) == 30);
+
+	/* The boot seen on the Quadra: the spare (SCSI ID 4) joins first and
+	 * must not take the address meant for bswifi0 (SCSI ID 2), and
+	 * bswifi0 must never be polled slowly while it waits for it. */
+	struct worker w[2] = {{.join = 15000}, {.join = 5000}};
+	boot(w, 120);
+	assert(!w[0].slowed_primary);
+	assert(w[0].addr && !w[1].addr);
+	assert(w[1].standby_ms > 60000); /* the idle spare still saves its reads */
+	/* The other order, as on a usual boot. */
+	struct worker same[2] = {{.join = 5000}, {.join = 6000}};
+	boot(same, 60);
+	assert(same[0].addr && !same[1].addr && !same[0].slowed_primary);
+	/* bswifi0 never joins: the spare takes over after the grace. */
+	struct worker alone[2] = {{.join = 1 << 30}, {.join = 5000}};
+	boot(alone, 120);
+	assert(alone[1].addr && !alone[0].addr);
+	/* bswifi0 loses the network for a few seconds: it keeps its address
+	 * role, the spare does not step in. */
+	struct worker blip[2] = {{.join = 5000, .drop = 60000, .rejoin = 70000}, {.join = 5000}};
+	boot(blip, 120);
+	assert(blip[0].addr && !blip[1].addr && !blip[0].slowed_primary);
+	/* bswifi0 loses it for good: the spare carries the network. */
+	struct worker lost[2] = {{.join = 5000, .drop = 60000}, {.join = 5000}};
+	boot(lost, 180);
+	assert(lost[1].addr && !lost[0].addr);
 
 	puts("BlueSCSI Wi-Fi poll policy passed.");
 	return 0;

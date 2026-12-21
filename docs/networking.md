@@ -518,7 +518,13 @@ separately. The scan reports password requirements. The INFO response
 alone cannot distinguish open and protected networks.
 
 Automatic DHCP runs one adapter at a time, skips when eth0 or any
-BlueSCSI adapter already has IPv4 and retries after failure. The
+BlueSCSI adapter already has IPv4 and retries after failure. With more
+than one adapter, `bswifi0` asks first: a spare does not ask until
+`bswifi0` has been without an address for 45 seconds, at boot and after
+`bswifi0` loses its link. A spare that joins its network sooner can no
+longer take the address and default route meant for `bswifi0`. `bswifi0`
+is the first adapter found, or the first one already associated when
+the daemon starts. The
 `nodhcp` option disables it. Manual Renew DHCP can change routing and DNS.
 
 **Save password** is off by default. When checked, a manually entered
@@ -560,11 +566,13 @@ The driver therefore reads as seldom as traffic allows.
   are lost whole, frames for this adapter among them, and so are up to
   100 frames at the start of steady broadcast traffic of 77 frames a
   second or more.
-* An adapter whose interface has no IPv4 address is read once a second
-  while `eth0` or another `bswifi` interface has one. It still answers
-  a frame for its own address at once and takes over within about four
-  seconds when the other interface loses its address. Its broadcast
-  frames are dropped by the board when 20 or more arrive in a second.
+* A spare adapter (`bswifi1` and up) whose interface has no IPv4
+  address is read once a second while `eth0` or another interface has
+  one. It still answers a frame for its own address at once and returns
+  to the normal rate within about four seconds when the other interface
+  loses its address. Its broadcast frames are dropped by the board when
+  20 or more arrive in a second. `bswifi0` is never read at this rate,
+  so it stays ready for its own lease whatever the spares do.
 
 Set these in the daemon's environment, in `/etc/init.d/S15bluescsi` or
 when starting it by hand.
@@ -572,7 +580,7 @@ when starting it by hand.
 | Variable | Effect |
 |---|---|
 | `BLUESCSI_WIFI_IDLE_MS=N` | Longest idle interval, 20 to 2000 ms (default 250) |
-| `BLUESCSI_WIFI_STANDBY_MS=N` | Interval for an adapter without an address, up to 10000 ms (default 1000); 0 treats it like any other |
+| `BLUESCSI_WIFI_STANDBY_MS=N` | Interval for a spare adapter without an address, up to 10000 ms (default 1000); 0 treats it like any other |
 | `BLUESCSI_WIFI_FAST_POLL=1` | The earlier polling: 100 ms at most, every received frame restarts 20 ms reading and is followed by a second read, no standby |
 
 `tools/speed/wifi-poll-test.c` checks the policy on the build host, and

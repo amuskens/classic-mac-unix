@@ -339,20 +339,41 @@ done:
 	close(fd);
 }
 static int lease_lock, automatic_address;
+static int64_t primary_had_address; /* when a spare last saw bswifi0 with one */
+/* What bluescsi_poll.h decides DHCP and standby from. */
+static void peers(struct wifi_peers *w)
+{
+	memset(w, 0, sizeof *w);
+	w->primary = slot == 0;
+	for (int i = -2; i < WIFI_MAX; i++) {
+		struct ifreq r = {0};
+		if (i == -2) strcpy(r.ifr_name, iface);
+		else if (i < 0) strcpy(r.ifr_name, "eth0");
+		else snprintf(r.ifr_name, IFNAMSIZ, "bswifi%d", i);
+		if (i >= 0 && !strcmp(r.ifr_name, iface)) continue;
+		int has = !ioctl(net, SIOCGIFADDR, &r);
+		if (i == -2) w->own_addr = has;
+		else w->other_addr |= has;
+		if (i == 0 && has) primary_had_address = now();
+	}
+	if (!w->primary && if_nametoindex("bswifi0")) {
+		w->primary_present = 1;
+		int64_t wait = now() - primary_had_address;
+		w->primary_wait = wait > WIFI_PRIMARY_GRACE ? WIFI_PRIMARY_GRACE : (int)wait;
+	}
+}
 static void lease(void)
 {
 	if (!auto_dhcp || !lease_pending || now() < dhcp_after || dhcp > 0) return;
 	dhcp_after = now() + 3000;
 	if (flock(lease_lock, LOCK_EX | LOCK_NB)) return;
-	/* The lease script writes the system default route and resolv.conf. */
-	for (int i = -1; i < WIFI_MAX; i++) {
-		struct ifreq r = {0};
-		if (i < 0) strcpy(r.ifr_name, "eth0");
-		else snprintf(r.ifr_name, IFNAMSIZ, "bswifi%d", i);
-		if (!ioctl(net, SIOCGIFADDR, &r)) {
-			flock(lease_lock, LOCK_UN);
-			return;
-		}
+	/* The lease script writes the system default route and resolv.conf,
+	 * so only one interface gets an address, bswifi0 first. */
+	struct wifi_peers w;
+	peers(&w);
+	if (!wifi_may_lease(&w)) {
+		flock(lease_lock, LOCK_UN);
+		return;
 	}
 	fprintf(stderr, "BlueSCSI: requesting DHCP on %s\n", iface);
 	dhcp = fork();
@@ -425,19 +446,13 @@ static void update(void)
 		lease_pending = 1;
 	}
 }
-/* Another interface carries the network and this one has no address:
- * the same test that keeps lease() from asking for a second one. */
+/* A spare without an address while another interface carries the
+ * network. bswifi0 is never on standby. */
 static int standby(void)
 {
-	struct ifreq r = {0};
-	strcpy(r.ifr_name, iface);
-	if (!link_up || !ioctl(net, SIOCGIFADDR, &r)) return 0;
-	for (int i = -1; i < WIFI_MAX; i++) {
-		if (i < 0) strcpy(r.ifr_name, "eth0");
-		else snprintf(r.ifr_name, IFNAMSIZ, "bswifi%d", i);
-		if (strcmp(r.ifr_name, iface) && !ioctl(net, SIOCGIFADDR, &r)) return 1;
-	}
-	return 0;
+	struct wifi_peers w;
+	peers(&w);
+	return wifi_standby(&w, link_up);
 }
 static int setting(const char *name, int low, int high, int value)
 {
@@ -459,6 +474,7 @@ static int serve(const struct adapter *a)
 	load_profile(&saved);
 	explicit_bzero(&saved, sizeof saved);
 	int64_t recall_after = now() + 12000;
+	primary_had_address = now(); /* a spare lets bswifi0 ask first */
 	lease_lock = open("/run/bluescsi-lease.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
 	if (lease_lock < 0) return 1;
 	uint8_t mac[6];
@@ -517,7 +533,7 @@ static int serve(const struct adapter *a)
 				waiting = !waiting;
 				if (!pace.old && pace.standby_ms > pace.idle_max)
 					fprintf(stderr, "BlueSCSI: %s %s\n", iface, waiting ?
-					        "has no address while another interface has one: polling slowly" :
+					        "is a spare without an address while another interface has one: polling slowly" :
 					        "polling at the normal rate");
 			}
 		}
