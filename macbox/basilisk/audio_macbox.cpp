@@ -291,6 +291,10 @@ void AudioInterrupt()
 		if (i) block = desk_pcm();
 		if (!pull_block(block)) break;
 		send_block(block);
+		// An empty pull: the mixer has nothing now (a channel held open
+		// in silence, as HyperCard does). More pulls this interrupt would
+		// only cost CPU.
+		if (!block.frames) break;
 	}
 	if (!blocks) send_block(block);	// a capture request still goes out
 }

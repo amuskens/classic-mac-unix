@@ -325,7 +325,9 @@ switch for comparisons on the hardware:
   instead of sleeping a fixed 10 ms (about 20 ms on this kernel), which
   let ticks merge and lost about ten blocks a second. Blocks follow the
   sample clock (59.92 a second), not the tick (60.15). After a late
-  interrupt the owed blocks, at most three, are made at once.
+  interrupt the owed blocks, at most three, are made at once; an empty
+  pull ends them, so a channel held open in silence (HyperCard keeps one)
+  costs one mixer call per interrupt.
   `MACBOX_SOUND_WAIT=0` or `/etc/macbox/no-sound-wait` turns the wait
   off. `MACBOX_AUDIO_PACE=0` or `/etc/macbox/no-audio-pace` returns to
   one block per interrupt. Both are read when the Mac starts.
