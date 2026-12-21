@@ -107,10 +107,12 @@ summary() {
         echo "started_uptime=$started now_uptime=$(upi)"
         awk -F'\t' '{ n[$3]++ } END { printf "PASS=%d FAIL=%d SKIP=%d\n", n["PASS"], n["FAIL"], n["SKIP"] }' steps.tsv
         awk -F'\t' '$3 == "FAIL" { print "FAIL " $2 ": " $4 }' steps.tsv
-        [ -f soak.tsv ] && awk -F'\t' 'NR > 1 { n++; if ($3 == "PASS") p++ } END { printf "soak cycles=%d pass=%d\n", n, p }' soak.tsv
-        [ -n "$prev_note" ] && echo "$prev_note"
-        [ -e STOPPED ] && cat STOPPED
-    } > summary.txt.new && mv -f summary.txt.new summary.txt
+        # "if", not "&&": the group's status is its last command's, and a
+        # false test there kept every summary before the stop from its name
+        if [ -f soak.tsv ]; then awk -F'\t' 'NR > 1 { n++; if ($3 == "PASS") p++ } END { printf "soak cycles=%d pass=%d\n", n, p }' soak.tsv; fi
+        if [ -n "$prev_note" ]; then echo "$prev_note"; fi
+        if [ -e STOPPED ]; then cat STOPPED; fi
+    } > summary.txt.new; mv -f summary.txt.new summary.txt
 }
 step() { # test result detail
     lowspace && { echo "$1" > .last; return 0; }
@@ -309,9 +311,12 @@ if want apps; then
     if why=$(apps_possible); then
         app_stop
         t0=$(ucs); app_launch
-        if wait_log 'snapshot taken|restore: first idle|ended after' 1200; then
-            t1=$(ucs)
-            how=$(grep -o -E 'snapshot taken|restore: first idle|ended after' "$applog" | head -1)
+        # "ended after" is macbox-app's line when the Mac exits: stop
+        # waiting then, but only a snapshot or an idle point is a pass
+        wait_log 'snapshot taken|restore: first idle|ended after' 1200
+        t1=$(ucs)
+        how=$(grep -o -E 'snapshot taken|restore: first idle' "$applog" 2>/dev/null | head -1)
+        if [ -n "$how" ]; then
             cp "$applog" app-cold.log
             step app_cold PASS "$how after $(( (t1 - t0) / 100 )) s"
             wait_log 'restore: first idle|startup application .* running' 300 1 && sleep 10
@@ -327,7 +332,11 @@ if want apps; then
             app_stop
         else
             cp "$applog" app-cold.log 2>/dev/null
-            step app_cold FAIL "no snapshot or idle point within 1200 s"
+            if grep -q 'ended after' "$applog" 2>/dev/null; then
+                step app_cold FAIL "the Mac ended after $(( (t1 - t0) / 100 )) s without a snapshot or idle point (app-cold.log)"
+            else
+                step app_cold FAIL "no snapshot or idle point within 1200 s"
+            fi
             app_stop
         fi
         step open_dialog SKIP "no automated Open dialog check yet"

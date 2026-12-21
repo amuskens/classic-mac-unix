@@ -15,6 +15,10 @@ forwards SSH to 127.0.0.1, and checks:
   - SSH as mac works with the key, and the results folder is readable by mac
 --kill-first SECS: kill the first boot after SECS (a power cut), then boot
 again and check that the second run reports the unclean end.
+--no-net: no network card at all. Nothing can be pushed and SSH cannot be
+reached, so it waits for the harness's "stop" line on the serial console,
+stops QEMU, and reads the results off the disk with extract.sh, as the
+owner would from an SD card.
 The disk is used through a qcow2 overlay; the image is never written.
 QEMU timings are not real-Mac measurements.
 """
@@ -37,6 +41,7 @@ ap.add_argument("--timeout", type=int, default=3600)
 ap.add_argument("--boots", type=int, default=1)
 ap.add_argument("--kill-first", type=int, default=0)
 ap.add_argument("--port", type=int, default=8765)
+ap.add_argument("--no-net", action="store_true")
 a = ap.parse_args()
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -73,7 +78,7 @@ def boot(n):
     return subprocess.Popen(
         ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-append", cmdline,
          "-display", "none", "-g", "640x480x8", "-serial", f"file:{log}",
-         "-nic", f"user,model=dp83932,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+         *(["-nic", "none"] if a.no_net else ["-nic", f"user,model=dp83932,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"]),
          "-drive", f"file={ovl},format=qcow2,if=none,id=d0", "-device", "scsi-hd,drive=d0,scsi-id=0"],
         stdin=subprocess.DEVNULL, stdout=open(os.path.join(a.out, f"qemu-{n}.out"), "wb"), stderr=subprocess.STDOUT), log
 
@@ -87,7 +92,52 @@ def ssh(cmd, timeout=120):
                            "mac@127.0.0.1", cmd], capture_output=True, text=True, timeout=timeout)
 
 fps = []
+
+def no_net_check():
+    """One boot without a network; the results come off the disk image."""
+    q, log = boot(1)
+    t0 = time.time()
+    while time.time() - t0 < a.timeout and q.poll() is None:
+        time.sleep(10)
+        txt = open(log, errors="replace").read() if os.path.exists(log) else ""
+        if "copland-overnight: stop " in txt:
+            time.sleep(15)     # the final sync and pushes that cannot go anywhere
+            break
+    txt = open(log, errors="replace").read() if os.path.exists(log) else ""
+    step("no network: harness reached its stop step", "copland-overnight: stop " in txt,
+         f"{int(time.time() - t0)} s")
+    q.terminate(); q.wait()
+    raw = os.path.join(a.out, "disk.raw")
+    subprocess.run(["qemu-img", "convert", "-O", "raw", ovl, raw], check=True)
+    ex = os.path.join(a.out, "from-disk")
+    shutil.rmtree(ex, ignore_errors=True)
+    r = subprocess.run([os.path.join(here, "extract.sh"), raw, ex], capture_output=True, text=True)
+    os.unlink(raw)
+    runs_on_disk = sorted(os.listdir(os.path.join(ex, "copland-test", card))) if os.path.isdir(os.path.join(ex, "copland-test", card)) else []
+    step("no network: extract.sh read the results off the disk", r.returncode == 0 and bool(runs_on_disk),
+         (r.stderr.strip()[-200:] or str(runs_on_disk)))
+    if not runs_on_disk:
+        return
+    rd = os.path.join(ex, "copland-test", card, [x for x in runs_on_disk if x[0].isdigit()][-1])
+    summary = open(os.path.join(rd, "summary.txt")).read() if os.path.exists(os.path.join(rd, "summary.txt")) else ""
+    print(summary)
+    steps = open(os.path.join(rd, "steps.tsv")).read() if os.path.exists(os.path.join(rd, "steps.tsv")) else ""
+    print(steps, end="")
+    step("no network: summary on the disk says STOPPED", "STOPPED" in summary)
+    # q800's on-board Ethernet stays as eth0 without a network behind it,
+    # as a BlueSCSI whose Wi-Fi never joins: FAIL "no DHCP lease"
+    step("no network: Wi-Fi reported without a lease, not a hang",
+         "\twifi\tSKIP\t" in steps or "\twifi\tFAIL\tinterface without an address" in steps)
+    # With push= set, every push fails quickly and is only logged
+    pl = os.path.join(rd, "push.log")
+    pushes = open(pl).read().count("push of") if os.path.exists(pl) else 0
+    step("no network: failed pushes were logged, none blocked a test", pushes > 0, f"{pushes} failed pushes")
+
 try:
+    if a.no_net:
+        no_net_check()
+        print(f"{sum(results)}/{len(results)} passed; serial log and results in {a.out}")
+        raise SystemExit(0 if all(results) else 1)
     boots = a.boots + (1 if a.kill_first else 0)
     for n in range(1, boots + 1):
         before = runs()
@@ -129,6 +179,10 @@ try:
         step(f"boot {n}: harness stopped cleanly within {int(time.time() - t0)} s", "STOPPED" in summary, new[-1])
         steps = open(os.path.join(rd, "steps.tsv")).read() if os.path.exists(os.path.join(rd, "steps.tsv")) else ""
         print(steps, end="")
+        # summary.txt is rewritten (and pushed) after every test, so a hang
+        # still leaves one: more than the final push must have arrived
+        sp = open(os.path.join(a.out, "listen.log")).read().count(f"/{new[-1]}/summary.txt ")
+        step(f"boot {n}: summary.txt pushed after each test, not only at the stop", sp > 2, f"{sp} pushes")
         fails = [l for l in steps.splitlines() if l.split("\t")[2:3] == ["FAIL"]]
         step(f"boot {n}: no failed steps", not fails, "; ".join(fails))
         if a.kill_first and n == 2:
