@@ -152,73 +152,9 @@ static int open_rsrc(const char *path, int flag)
  *  Get/set finder info for file/directory specified by full path
  */
 
-struct ext2type {
-	const char *ext;
-	uint32 type;
-	uint32 creator;
-};
-
-static const ext2type e2t_translation[] = {
-	{".Z", FOURCC('Z','I','V','M'), FOURCC('L','Z','I','V')},
-	{".gz", FOURCC('G','z','i','p'), FOURCC('G','z','i','p')},
-	{".hqx", FOURCC('T','E','X','T'), FOURCC('S','I','T','x')},
-	{".bin", FOURCC('T','E','X','T'), FOURCC('S','I','T','x')},
-	{".pdf", FOURCC('P','D','F',' '), FOURCC('C','A','R','O')},
-	{".ps", FOURCC('T','E','X','T'), FOURCC('t','t','x','t')},
-	{".sit", FOURCC('S','I','T','!'), FOURCC('S','I','T','x')},
-	{".tar", FOURCC('T','A','R','F'), FOURCC('T','A','R',' ')},
-	{".uu", FOURCC('T','E','X','T'), FOURCC('S','I','T','x')},
-	{".uue", FOURCC('T','E','X','T'), FOURCC('S','I','T','x')},
-	{".zip", FOURCC('Z','I','P',' '), FOURCC('Z','I','P',' ')},
-	{".8svx", FOURCC('8','S','V','X'), FOURCC('S','N','D','M')},
-	{".aifc", FOURCC('A','I','F','C'), FOURCC('T','V','O','D')},
-	{".aiff", FOURCC('A','I','F','F'), FOURCC('T','V','O','D')},
-	{".au", FOURCC('U','L','A','W'), FOURCC('T','V','O','D')},
-	{".mid", FOURCC('M','I','D','I'), FOURCC('T','V','O','D')},
-	{".midi", FOURCC('M','I','D','I'), FOURCC('T','V','O','D')},
-	{".mp2", FOURCC('M','P','G',' '), FOURCC('T','V','O','D')},
-	{".mp3", FOURCC('M','P','G',' '), FOURCC('T','V','O','D')},
-	{".wav", FOURCC('W','A','V','E'), FOURCC('T','V','O','D')},
-	{".bmp", FOURCC('B','M','P','f'), FOURCC('o','g','l','e')},
-	{".gif", FOURCC('G','I','F','f'), FOURCC('o','g','l','e')},
-	{".lbm", FOURCC('I','L','B','M'), FOURCC('G','K','O','N')},
-	{".ilbm", FOURCC('I','L','B','M'), FOURCC('G','K','O','N')},
-	{".jpg", FOURCC('J','P','E','G'), FOURCC('o','g','l','e')},
-	{".jpeg", FOURCC('J','P','E','G'), FOURCC('o','g','l','e')},
-	{".pict", FOURCC('P','I','C','T'), FOURCC('o','g','l','e')},
-	{".png", FOURCC('P','N','G','f'), FOURCC('o','g','l','e')},
-	{".sgi", FOURCC('.','S','G','I'), FOURCC('o','g','l','e')},
-	{".tga", FOURCC('T','P','I','C'), FOURCC('o','g','l','e')},
-	{".tif", FOURCC('T','I','F','F'), FOURCC('o','g','l','e')},
-	{".tiff", FOURCC('T','I','F','F'), FOURCC('o','g','l','e')},
-	{".htm", FOURCC('T','E','X','T'), FOURCC('M','O','S','S')},
-	{".html", FOURCC('T','E','X','T'), FOURCC('M','O','S','S')},
-	{".txt", FOURCC('T','E','X','T'), FOURCC('t','t','x','t')},
-	{".rtf", FOURCC('T','E','X','T'), FOURCC('M','S','W','D')},
-	{".c", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".C", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".cc", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".cpp", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".cxx", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".h", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".hh", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".hpp", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".hxx", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".s", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".S", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".i", FOURCC('T','E','X','T'), FOURCC('R','*','c','h')},
-	{".mpg", FOURCC('M','P','E','G'), FOURCC('T','V','O','D')},
-	{".mpeg", FOURCC('M','P','E','G'), FOURCC('T','V','O','D')},
-	{".mov", FOURCC('M','o','o','V'), FOURCC('T','V','O','D')},
-	{".qt", FOURCC('M','o','o','V'), FOURCC('T','V','O','D')},
-	{".fli", FOURCC('F','L','I',' '), FOURCC('T','V','O','D')},
-	{".avi", FOURCC('V','f','W',' '), FOURCC('T','V','O','D')},
-	{".qxd", FOURCC('X','D','O','C'), FOURCC('X','P','R','3')},
-	{".hfv", FOURCC('D','D','i','m'), FOURCC('d','d','s','k')},
-	{".dsk", FOURCC('D','D','i','m'), FOURCC('d','d','s','k')},
-	{".img", FOURCC('r','o','h','d'), FOURCC('d','d','s','k')},
-	{NULL, 0, 0}	// End marker
-};
+// The extension table is shared with the desktop's native Standard File
+// dialog, which must filter by type exactly as the Mac does
+#include "../../../../macbox/extfs_types.h"
 
 void get_finfo(const char *path, uint32 finfo, uint32 fxinfo, bool is_dir)
 {
@@ -242,19 +178,11 @@ void get_finfo(const char *path, uint32 finfo, uint32 fxinfo, bool is_dir)
 
 	// No Finder info file, translate file name extension to MacOS type/creator
 	if (!is_dir) {
-		int path_len = strlen(path);
-		for (int i=0; e2t_translation[i].ext; i++) {
-			int ext_len = strlen(e2t_translation[i].ext);
-			if (path_len < ext_len)
-				continue;
-			const char *suffix = path + path_len - ext_len;
-			if (!strcmp(suffix, e2t_translation[i].ext) ||
-			    (e2t_translation[i].type == FOURCC('M','o','o','V') &&
-			     !strcasecmp(suffix, e2t_translation[i].ext))) {
-				WriteMacInt32(finfo + fdType, e2t_translation[i].type);
-				WriteMacInt32(finfo + fdCreator, e2t_translation[i].creator);
-				break;
-			}
+		const extfs_ext_type *e = extfs_ext_lookup(path);
+		if (e) {
+			const uint8 *t = (const uint8 *)e->type, *c = (const uint8 *)e->creator;
+			WriteMacInt32(finfo + fdType, FOURCC(t[0], t[1], t[2], t[3]));
+			WriteMacInt32(finfo + fdCreator, FOURCC(c[0], c[1], c[2], c[3]));
 		}
 	}
 }

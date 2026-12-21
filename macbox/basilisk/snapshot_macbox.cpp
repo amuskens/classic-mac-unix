@@ -1440,6 +1440,14 @@ static void ctl_poll(M68kRegisters *r)
 	if (have >= (int)sizeof buf - 1) have = 0;
 }
 
+// The Mac has booted and its INITs have patched the traps: the Finder or
+// an app Mac's startup application has been in front, or this is a restored
+// snapshot (sf_macbox.cpp patches _Pack3 only after that)
+bool MacboxFinderSeen(void)
+{
+	return finder_logged || restored || app_logged || appmac_in_front();
+}
+
 void snapshot_emulop_done(uint16 opcode, M68kRegisters *r)
 {
 	if (opcode != M68K_EMUL_OP_IDLE_TIME || snapshot_emulop_depth != 0)

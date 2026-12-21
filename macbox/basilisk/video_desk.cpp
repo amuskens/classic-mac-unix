@@ -65,6 +65,9 @@ void DeskPlayback(const desk_pcm &block)
 		send(desk_fd, &block, sizeof block, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 extern void DeskCapture(const desk_pcm &block);
+// sf_macbox.cpp: native Standard File answers from the desktop
+extern void SfDeskAnswer(const struct desk_file_answer *a);
+extern void SfDeskGone(void);
 bool desk_window_mode;			// a desktop window is up (main_macbox.cpp)
 static uint8 *desk_buf;
 static size_t desk_size;
@@ -483,6 +486,7 @@ static void *desk_input_func(void *arg)
 		if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 		if (n <= 0) {
 			__atomic_store_n(&desk_background, 0, __ATOMIC_RELAXED);
+			SfDeskGone();		// a native file dialog cannot answer now
 			MacboxWakeOnInput();
 			printf("macbox: the desktop went away; the Mac keeps running without a screen\n");
 			// keep the tick thread's watchdog fed (the Ticks stall
@@ -499,6 +503,11 @@ dispatch:
 		if (n >= (int)sizeof(struct desk_clip) && ((struct desk_hdr *)msg)->type == DESK_CLIP) {
 			if (desk_clip)
 				RtbDeskClipGive(msg, n);
+			MacboxWakeOnInput();
+			continue;
+		}
+		if (n == sizeof(desk_file_answer) && ((desk_hdr *)msg)->type == DESK_FILE_ANSWER) {
+			SfDeskAnswer((const desk_file_answer *)msg);
 			MacboxWakeOnInput();
 			continue;
 		}
@@ -1016,6 +1025,34 @@ bool DeskOpenDoc(const char *app, const char *path)
 	strcpy(m.app, app);
 	strcpy(m.path, path);
 	return send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m;
+}
+
+/*
+ *  Native Standard File (sf_macbox.cpp, docs/native-file-dialogs.md): ask
+ *  the desktop for its Open or Save dialog over this Mac's window. The
+ *  answer comes back on the input thread (SfDeskAnswer).
+ */
+bool DeskFileAsk(struct desk_file_ask *m)
+{
+	if (desk_fd < 0 || !desk_thread_active || desk_cancel)
+		return false;
+	m->h.type = DESK_FILE_ASK;
+	m->h.len = sizeof *m;
+	m->h.win = desk_win;
+	return send(desk_fd, m, sizeof *m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof *m;
+}
+
+void DeskFileCancel(uint32 id)
+{
+	if (desk_fd < 0)
+		return;
+	struct desk_file_ask m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_FILE_CANCEL;
+	m.h.len = sizeof m;
+	m.h.win = desk_win;
+	m.id = id;
+	send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
 void DeskVideoExit(void)
