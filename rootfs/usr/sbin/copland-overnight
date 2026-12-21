@@ -332,8 +332,10 @@ apps_possible() {
     return 0
 }
 
+macs_ran=
 if want apps; then
     if why=$(apps_possible); then
+        macs_ran=1
         app_stop
         t0=$(ucs); app_launch
         # "ended after" is macbox-app's line when the Mac exits: stop
@@ -506,12 +508,13 @@ fi
 # ------------------------------------------------------------ T8 soak
 if want soak; then
     printf 'uptime\tcycle\tresult\tlaunch_ms\tmem_avail_kb\tslab_kb\tdesk_rss_kb\tdesk_pid\tdropbear_pid\toom_kills\tloadavg\tbad_dmesg\tnote\n' > soak.tsv
-    cycle=0 fails=0 desk_only=0 hour=$(( $(upi) / 3600 ))
+    cycle=0 fails=0 desk_only=0 soak_macs=$macs_ran hour=$(( $(upi) / 3600 ))
     soak_bad=$(dmesg 2>/dev/null | tail -n +$((dmesg_lines + 1)) | grep -v copland-overnight: | grep -c -E "$BAD")
     while ! stopping; do
         cycle=$((cycle + 1)); t_start=$(upi); note=
         res=SKIP ms=-
         if why=$(apps_possible); then
+            soak_macs=1
             t0=$(ucs); app_launch
             if wait_idle 900; then
                 t1=$(ucs); ms=$(( (t1 - t0) * 10 )); res=PASS
@@ -533,10 +536,15 @@ if want soak; then
         fi
         dmesg > .dm 2>/dev/null; bad=$(tail -n +$((dmesg_lines + 1)) .dm | grep -v copland-overnight: | grep -c -E "$BAD"); rm -f .dm
         dp=$(desk_pid)
-        # No Mac on this machine (a 12 MB Duo): the cycle is a soak of the
-        # idle desktop. It passes only while desk runs and dmesg has no new
-        # bad line, so a crashed desktop or an Oops is not reported as PASS.
-        if [ "$res" = SKIP ]; then
+        # A machine that has started Macs in this run and now cannot (of
+        # apps_possible's checks only MemAvailable changes during a run) is
+        # short of memory: that fails. On a machine that never could (a
+        # 12 MB Duo), the cycle is a soak of the idle desktop. It passes
+        # only while desk runs and dmesg has no new bad line, so a crashed
+        # desktop or an Oops is not reported as PASS.
+        if [ "$res" = SKIP ] && [ -n "$soak_macs" ]; then
+            res=FAIL note="no Mac possible any more ($why)"
+        elif [ "$res" = SKIP ]; then
             if [ -z "$dp" ]; then res=FAIL note="desktop only ($why): desk is not running"
             elif [ "$bad" -gt "$soak_bad" ]; then res=FAIL note="desktop only ($why): new bad dmesg lines"
             else res=PASS note="desktop only ($why)"; desk_only=$((desk_only + 1))

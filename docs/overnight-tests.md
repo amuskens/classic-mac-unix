@@ -134,6 +134,11 @@ T8 repeats this cycle every `soak_period` seconds:
   fails otherwise. The step then reads "N cycles, desktop only (no Mac:
   reason)". Before this, such cycles were SKIP and the step still said
   PASS without checking anything (found in Snow at 12 MB).
+- On a machine that did start a Mac in this run (T4 or an earlier
+  cycle), a cycle that can no longer start one fails with "no Mac
+  possible any more (reason)": of the checks, only free memory changes
+  during a run, so that is memory being lost. Before, such a cycle
+  counted as a desktop-only PASS on the IIcx too.
 
 Each cycle writes one line to `soak.tsv`:
 - launch time;

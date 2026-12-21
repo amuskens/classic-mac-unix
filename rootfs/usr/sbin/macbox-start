@@ -79,8 +79,12 @@ fi
 # COPLAND_MACS_MAX=1: one Mac at a time on this machine (macbox-app too)
 if [ "$(awk -F= '$1 == "COPLAND_MACS_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)" = 1 ]; then
     for f in /run/macbox/app*-*-[0-9].pid; do
-        p=$(cat "$f" 2>/dev/null) && [ -n "$p" ] && [ -d "/proc/$p" ] || continue
+        # That launch's process only if it still carries MACBOX_RUN=ID
+        # (macbox-run's rule): a Mac the OOM killer ended leaves its pid
+        # file, and a night of forks can reuse the pid
         i=${f##*/}; i=${i%.pid}; a=${i#app*-}; a=${a%-[0-9]}
+        p=$(cat "$f" 2>/dev/null) && case $p in ''|*[!0-9]*) false;; esac &&
+            tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "MACBOX_RUN=$i" || continue
         echo "macbox-start: this Mac has RAM for one Mac at a time; quit $a first" >&2
         exit 1
     done
