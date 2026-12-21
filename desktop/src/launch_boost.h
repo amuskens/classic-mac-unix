@@ -12,9 +12,11 @@
  * (test_launch_boost.c). */
 #include <stdint.h>
 
-/* -3 is desk's own nice (DESKTOP_NICE in server.c): a launching Mac is
- * favoured over every other Mac (front -2) but never ranks above the
- * desktop server that must handle its window and the cursor. */
+/* -3 favours a launching Mac over a Mac in front (-2) and never ranks
+ * above the desktop server that must handle its window and the cursor
+ * (desk runs at -5, or -3 with the sound ladder switched off; see
+ * mac_priority.h). A full-screen Mac (-3) and a Mac's sound (-4 at the
+ * top) can rank level with it or above it: the user is looking at them. */
 enum { LAUNCH_BOOST_NICE = -3, LAUNCH_BOOST_MS = 180000 };
 enum { BOOST_IDLE, BOOST_ON, BOOST_DONE };
 enum { BOOST_EV_NONE, BOOST_EV_START, BOOST_EV_SHOWN, BOOST_EV_TIMEOUT, BOOST_EV_OFF };

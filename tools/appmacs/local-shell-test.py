@@ -135,7 +135,8 @@ try:
         lg = d.sh(f"tail -6 {log}; cat /tmp/launch-{mode}; ls -l /var/lib/macbox/{instance}/disk")
         d.note(lg)
         d.step(f"{mode}: Command-Q ends SimpleText, the Mac and macbox-local", bool(ended) and
-               ("startup application Linux Toolbox quit" in lg if mode == "shell" else True))
+               ("Shell: shutting the Mac down" in d.sh(f"grep Shell: {log}") and
+                    "Linux Toolbox quit; shutting" not in lg if mode == "shell" else True))
         d.screen(f"{mode}-after-quit")
         if not ended:	# leave nothing running for the next mode
             d.note(d.sh(f"pkill -f 'macbox-local {key}'; pkill -f 'instance {instance}'; sleep 5; pgrep -fl macbox"))

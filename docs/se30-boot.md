@@ -175,6 +175,41 @@ tried: MODE32 7.5 (free from Apple/Connectix, not found as a plain download
 yet - discmaster blocks scripted downloads), or EMILE, or a Penguin
 "Use old RAM detection" setting.
 
+### 16 MB with mac_ram= (2026-12-21)
+
+`patches/kernel/0091` drops memory chunks at or above 0x40000000 and adds
+`mac_ram=SIZE` for the bank at physical 0. With it a 16 MB SE/30 in
+24-bit mode boots to the desktop with `Memory: 12020K/16384K available`.
+Penguin remains a limit: its bootinfo struct holds four memory chunks and
+the 24-bit MMU walk gives nine at 16 MB (18 at 32 MB), so the extra
+chunks overwrite the command line, which reaches the kernel empty
+(Penguin's Boot_Info debug output shows `BI_COMMAND_LINE =` and a chunk
+with address 0x12 and size 0). At 128 MB Penguin stops with "Too many
+memory ranges". The test kernel therefore carried the line itself
+(`KERNEL_EXTRA` fragment with `CONFIG_BOOTPARAM_STRING="root=/dev/sda5
+... desktop mac_ram=16M"`), and `make-hda.sh` got `RECORDED_CMDLINE` set
+to the same line so rcS trusts it (`CMDLINE_EXTRA` appends words to the
+default line when Penguin's line does survive).
+
+The desktop on 16 MB runs the native Finder, Terminal, Clock, Mission
+Control and a MacBox Mac (System 7.5.3, Quadra ROM, `--ramsize 4` after
+the supervisor's cut). Speedometer 4.02 (Quadra 605 = 1.0), one run each:
+
+| Run | CPU | Graphics | Disk | Math | PR |
+|---|---:|---:|---:|---:|---:|
+| Snow SE/30, System 7.0.1 native, 8 MB | 0.284 | 0.183 | 4.258 | 0.897 | 0.312 |
+| Speedometer's own "Mac SE/30" record | 0.27 | 0.25 | 0.57 | 0.97 | 0.31 |
+| Speedometer's own "Mac Classic" record | 0.06 | 0.04 | 0.47 | 0.14 | 0.07 |
+| MacBox on Snow SE/30, 16 MB | 0.019 | 0.009 | 0.160 | 0.198 | 0.018 |
+
+Clock and Terminal stayed open in other Spaces during the MacBox run.
+These are emulated-clock figures from Snow, not a real SE/30.
+
+Clicks in `--se30-live` sessions need
+`tools/snowdrive/patches/snow_core-adb-mouse-button2.patch`: Snow left
+bit 7 of ADB mouse register 0 clear, and Linux's adbhid reports that as
+the middle button held down, so the desktop ignored every click.
+
 ## IIcx
 
 Snow needs a video card ROM for the IIcx (`--vrom`: Macintosh Display Card

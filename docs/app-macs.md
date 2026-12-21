@@ -375,8 +375,9 @@ agent as its startup application:
 - `make-hda.sh` checks the app base with hfsutils and writes
   `/var/lib/macbox/appbase.shell` only if its System Folder holds the
   agent. `macbox-local` passes `--startupapp "Linux Toolbox"` for `app` and
-  `installed` launches with a target, only on that fixed base. Installers,
-  disk images and CDs keep the Finder. **Start with the Finder** in the
+  `installed` launches with a target and for installers (`install`), only
+  on that fixed base. Disk images and CDs keep the Finder, which shows
+  their contents. **Start with the Finder** in the
   application's MacBox Settings keeps the Finder for that installation (a
   fifth number, 1, in `/var/lib/macbox-settings/UID-i-KEY`, read with
   `desk box-finder UID i-KEY`). Root's `/etc/macbox/local-finder` keeps it
@@ -387,11 +388,16 @@ agent as its startup application:
   Finder does, so setup helpers such as Netscape Setup still run.
   `mactool launch` calls `LaunchApplication` directly instead of sending an
   open event to the Finder.
-- Once the target has been launched, the agent quits as soon as no
-  foreground process other than itself is left, so a helper that the
-  application starts keeps the Mac running. macbox sees the startup
-  application quit and ends the Mac (exit 80, section 1). If nothing is
-  launched within two minutes, the agent quits as well. The agent may be in
+- Once the target has been launched, the agent shuts the Mac down as soon
+  as no foreground process other than itself is left, so a helper that the
+  application starts keeps the Mac running. It flushes every volume, then
+  calls `ShutDwnPower`. The Process Manager sends each application, the
+  agent too, a quit event, and Mac OS writes and unmounts its volumes as
+  it does for the Finder's Shut Down. An installer's files and a saved
+  document are therefore complete on the disk before macbox ends (exit 80).
+  Without the quit event within 30 s, the agent quits. macbox then sees the
+  startup application quit and ends the Mac itself (section 1). If nothing
+  is launched within two minutes, the agent shuts down as well. The agent may be in
   front for less than a second, so macbox counts the startup application
   as running once any process has a menu bar, not only when it saw the
   startup application in front.
@@ -400,6 +406,34 @@ agent as its startup application:
 - Without the Finder, Apple menu items and control panels cannot be opened
   through the agent. The agent sends those to the Finder, and the request
   fails.
+- An installer needs no Finder either. The desktop never shows an
+  installer Mac's Finder: it closes the window 2 s after the Finder comes
+  back in front. Without the Finder, the Mac shuts down when the installer
+  and what it started have quit. A self-extracting archive (`.sea`) ends
+  its Mac in both modes once it has expanded. The installer snapshot made
+  at login (`macbox-local --prepare`) boots the agent too, so an install
+  resumes with the agent waiting. An installer that sends Apple events to
+  the Finder needs `/etc/macbox/local-finder`. The installation has no key
+  of its own before it is installed, so **Start with the Finder** cannot
+  apply to it.
+
+`tools/appmacs/installer-shell-test.py` installs Netscape Navigator 2.0
+from a local `Netscape2.0.hqx`, as `tools/desktop/finder-installer-test.py`
+does. It uses QEMU q800 with 64 MB, an 800×600 desktop in millions of
+colours, `-icount 6` and `/var/lib/macbox` on a disk image. Guest seconds
+from the double-click in the desktop Finder:
+
+| | without the Finder | with the Finder (`--finder`) |
+|---|---:|---:|
+| the installer's window (resumed from the login snapshot) | 10.2 s | 10.8 s |
+| Navigator's first launch (cold boot) | 16.5 s | 18.7 s |
+
+Before this change, a 64 MB Mac never made the login
+snapshot (`MemTotal` was 60964 KB, under the old 64 MB limit). The same
+installer window then took 17.2 s without the Finder. Without the Finder,
+the test also checks that the agent starts the installer and Navigator
+itself. Quitting the installer shuts the Mac down through Mac OS, and
+Navigator is published to `~/Mac/Applications`.
 
 `tools/appmacs/local-shell-test.py` runs SimpleText through `macbox-local`
 on the desktop both ways. QEMU q800, 48 MB, `-icount 6` (time from
@@ -413,6 +447,113 @@ instructions executed, not a real Mac), guest seconds from the start of
 
 In both modes a document in `~/Mac` opens in SimpleText, and Command-Q ends
 SimpleText, the Mac and `macbox-local`.
+
+## Private Mac snapshots
+
+A private Mac now usually resumes from a snapshot instead of booting.
+Its disk is persistent: every session ends with writes, so a snapshot
+taken once would soon be stale. Instead, when a session of an `app` or
+`installed` launch ends, `macbox-local` starts itself again in the
+background (`--warm`, in its own session). Not after an installation: the
+Mac's memory follows each application's partition (its `SIZE` resource),
+and which application of the installation starts next is unknown, so the
+first launch after an install boots cold:
+
+1. It copies the installation's disk (`disk/system.delta`) to
+   `disk/boot.delta` as the user, with `macbox --overlay-copy`, which
+   copies only the blocks in use. BusyBox `cp` would write out the whole
+   sparse file. It records the identity of `system.delta`: inode, size,
+   mtime and ctime.
+2. It boots that copy out of sight (`MACBOX_PRELOAD`, `nice 10`, at most
+   120 s) with the same settings, the same startup application and the
+   same instance. When the agent (or, with **Start with the Finder**, the
+   Finder) has been idle for 2 s, macbox takes an in-place snapshot
+   (`--snapshot-in-place`, [snapshots.md](snapshots.md#5-copy-on-write-disk-overlay-disk_overlaycpp))
+   to `warm/Boot.msnap` and exits. No layer is written: the copy stays the
+   snapshot's disk and carries its id in the header.
+3. It writes the root-owned `warm.ready` last: the settings, the Finder
+   choice, the identity of `system.delta` and that of `boot.delta`.
+
+The next launch reads and deletes `warm.ready`. If everything in it still
+holds, the launch renames `system.delta` to `prev.delta` and `boot.delta`
+to `system.delta`, and passes `--restore-in-place warm/Boot.msnap`. The
+Mac resumes where the agent was waiting, and `mactool launch` starts the
+application as before. Nothing is copied at launch. When the session ends,
+`prev.delta` and the snapshot are deleted and the next hidden boot starts.
+The swap is safe because `boot.delta` holds everything `system.delta` held
+plus the writes of the hidden boot.
+
+The snapshot is discarded, and the Mac boots as before, when:
+
+- the MacBox settings or the Finder choice changed, or `system.delta`
+  changed after it was copied;
+- a launch arrives while the hidden boot is still running. The launch
+  sends SIGTERM to the hidden boot's process group (`warm.pid`), then
+  SIGKILL after 10 s, and waits for `warm.lock`. The hidden boot's macbox
+  inherits that lock, so it is free only once that Mac has exited;
+- macbox refuses the snapshot (another macbox build, ROM, base disk,
+  prefs, a damaged file, a disk without the snapshot's id). Before any
+  Mac instruction runs, `macbox-local` puts `prev.delta` back and boots
+  cold, as it does for a stale installer snapshot;
+- the installation is opened as an installer, a disk image or a CD.
+
+macbox clears the id in the delta's header on the first write after the
+restore, and when any other Mac opens the delta. The ids keep a snapshot
+from resuming on a disk that changed after it. A session that only reads,
+such as opening a document without saving, leaves the disk exactly as the
+snapshot saw it.
+
+Costs and limits:
+
+- Only Macs with 64 MB or more (`MemTotal` of at least 56 MB; the kernel
+  keeps the rest). The hidden boot also needs half the Mac's RAM plus 8 MB
+  available (`MemAvailable`) and enough disk for the snapshot. macbox maps
+  the Mac's RAM as the Mac touches it: in QEMU, the hidden boot of an 8 MB
+  Mac lowered `MemAvailable` by 2.8 MB at most, against the 12 MB it
+  requires. The installer snapshot at login uses the same rule. It logs why it skipped to
+  `/var/log/macbox-box*-KEY-warm.log`.
+- A hidden boot after every session: CPU time at `nice 10`, usually while
+  the user is in another application.
+- Disk: a second copy of the installation's delta, plus the snapshot (a
+  sparse file: about the non-zero part of the Mac's RAM).
+- Root's `/etc/macbox/local-nosnapshot` turns this off.
+- The snapshot belongs to the installation, not to one application. The
+  agent waits for a launch by Mac path, so any application of the
+  installation can start from it. In shell mode the Startup Items have
+  already run when the snapshot is taken.
+- The hidden boot has not been measured on a real Mac. A Quadra boots
+  more slowly than QEMU at `-icount 6`, and the 120 s limit may need to
+  grow for the Finder.
+
+`tools/appmacs/local-snapshot-test.py` runs SimpleText through
+`macbox-local` on the desktop. QEMU q800, 64 MB, `-icount 6` (time from
+instructions executed, not a real Mac), guest seconds from the start of
+`macbox-local`:
+
+| | cold boot | resumed |
+|---|---:|---:|
+| without the Finder: the agent answers `mactool ping` | 11.1 s | 5.3 s |
+| without the Finder: SimpleText's window on the desktop | 13.1 s | 7.6 s |
+| with the Finder: the agent answers | 14.1 s | 5.3 s |
+| with the Finder: SimpleText's window | 16.5 s | 7.6 s |
+
+Of the 5.3 s, macbox spends 2.8 s starting up before it maps the
+snapshot. That part is the same for a cold boot. The hidden boot reached
+its snapshot about 10 s after it started. The snapshot of the 8 MB Mac is
+a 9.3 MB sparse file with 2.2 MB in use, and `boot.delta` used 124 KB.
+The test also checks the following:
+
+- a launch during the hidden boot stops it and boots cold (SimpleText's
+  window at 15.6 s: about 2.5 s is spent waiting for the hidden Mac to
+  exit);
+- a damaged snapshot is not resumed, and the old disk comes back;
+- changing **Start with the Finder** discards the snapshot, and the next
+  one is made with the Finder;
+- a cold boot clears the id that a resumed, read-only session left.
+
+The test mounts a 40 MB tmpfs on `/var/lib/macbox`, because the test root
+file system is too small for the hidden boot. On a hard disk install that
+folder is on the disk.
 
 ## 6. Opening documents across Macs
 

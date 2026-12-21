@@ -1,0 +1,20 @@
+--- a/core/src/mac/adb/mouse.rs
++++ b/core/src/mac/adb/mouse.rs
+@@ -14,6 +14,9 @@
+     pub struct AdbMouseReg0(pub u16): Debug, FromStorage, IntoStorage, DerefStorage {
+         /// Buffered relative X motion
+         pub x: i8 @ 0..=6,
++        /// Second button (inverted). Real one-button ADB mice send 1 here;
++        /// Linux's adbhid reports a 0 as BTN_MIDDLE held down.
++        pub btn2: bool @ 7,
+         /// Buffered relative Y motion
+         pub y: i8 @ 8..=14,
+         /// Primary button (inverted)
+@@ -118,6 +121,7 @@
+                     AdbDeviceResponse::from_iter(
+                         AdbMouseReg0::default()
+                             .with_btn(!self.button)
++                            .with_btn2(true)
+                             .with_x(motion_x)
+                             .with_y(motion_y)
+                             .to_be_bytes(),

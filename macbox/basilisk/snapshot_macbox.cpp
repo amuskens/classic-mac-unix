@@ -289,6 +289,7 @@ static bool opt_exit, opt_headless, opt_verify;
 static enum { WHEN_FINDER, WHEN_APP, WHEN_IDLE, WHEN_CTL } opt_when = WHEN_FINDER;
 static double opt_when_secs = 5;
 static bool install_restore;
+static bool opt_in_place;		// --snapshot-in-place or --restore-in-place (private Macs)
 static bool active;			// any snapshot option given
 
 void snapshot_parse_args(int argc, char **argv)
@@ -303,6 +304,8 @@ void snapshot_parse_args(int argc, char **argv)
 		else if (!strcmp(a, "--snapshot-dir")) val = &opt_dir;
 		else if (!strcmp(a, "--restore")) val = &opt_restore;
 		else if (!strcmp(a, "--restore-install")) { install_restore = true; val = &opt_restore; }
+		else if (!strcmp(a, "--restore-in-place")) { opt_in_place = true; val = &opt_restore; }
+		else if (!strcmp(a, "--snapshot-in-place")) { opt_in_place = true; argv[i] = NULL; continue; }
 		else if (!strcmp(a, "--overlay")) val = &opt_overlay;
 		else if (!strcmp(a, "--snapshot-when") && has) {
 			const char *w = argv[i + 1];
@@ -320,6 +323,8 @@ void snapshot_parse_args(int argc, char **argv)
 		else if (!strcmp(a, "--headless")) { opt_headless = true; argv[i] = NULL; continue; }
 		else if (!strcmp(a, "--restore-verify")) { opt_verify = true; argv[i] = NULL; continue; }
 		else if (!strcmp(a, "--overlay-info") && has) { overlay_info(argv[i + 1]); exit(0); }
+		else if (!strcmp(a, "--overlay-copy") && i + 2 < argc && argv[i + 1] && argv[i + 2])
+			exit(overlay_copy(argv[i + 1], argv[i + 2]));
 		if (val) {
 			if (!has) { fprintf(stderr, "macbox: %s needs an argument\n", a); exit(2); }
 			*val = argv[i + 1];
@@ -332,6 +337,8 @@ void snapshot_parse_args(int argc, char **argv)
 
 bool snapshot_headless(void) { return opt_headless; }
 bool snapshot_restoring(void) { return opt_restore != NULL; }
+bool snapshot_restoring_in_place(void) { return opt_restore && opt_in_place; }
+bool snapshot_in_place(void) { return opt_in_place; }
 
 
 /*
@@ -925,7 +932,9 @@ struct dir_file {
 // Toolbox socket are its own (docs/sandbox.md, "Snapshots")
 void snapshot_clone_instance(void)
 {
-	if (!opt_restore || !opt_overlay || install_restore)
+	// (an installation's first launch and an in-place restore are that
+	// installation's own Mac, not a clone beside it)
+	if (!opt_restore || !opt_overlay || install_restore || opt_in_place)
 		return;
 	const char *inst = PrefsFindString("instance");
 	std::string dir, base, name = inst && *inst ? inst : "main";
@@ -978,6 +987,16 @@ bool snapshot_early_init(void)
 		fprintf(stderr, "macbox: --snapshot-save cannot be combined with --restore (a snapshot of a clone is not supported)\n");
 		return false;
 	}
+	// In place: the snapshot's disks are the deltas of this cold boot, left
+	// as they are when the Mac exits at the snapshot (no layer is written)
+	if (opt_in_place && !opt_restore && (!opt_save || !opt_exit || !opt_overlay || opt_ctl)) {
+		fprintf(stderr, "macbox: --snapshot-in-place needs --snapshot-save, --snapshot-exit and --overlay (and no --snapshot-ctl)\n");
+		return false;
+	}
+	if (opt_in_place && opt_restore && install_restore) {
+		fprintf(stderr, "macbox: --restore-in-place and --restore-install exclude each other\n");
+		return false;
+	}
 	if (opt_when == WHEN_APP && !appmac_name()) {
 		fprintf(stderr, "macbox: --snapshot-when app needs the startupapp pref\n");
 		return false;
@@ -993,17 +1012,21 @@ bool snapshot_early_init(void)
 		// land there; VideoInit and main map over these reservations.
 		if (!reserve(fb_addr & ~4095, fb_len, "the screen") || !reserve(scratch_addr, SCRATCH_SIZE, "ScratchMem"))
 			return false;
-		overlay_set_snapshot_id(snap_hdr.snap_id);
+		overlay_set_snapshot_id(snap_hdr.snap_id, opt_in_place);
 		// Each clone keeps its PRAM next to its delta. Create it 0600 now
 		// (SaveXPRAM opens it later without O_NOFOLLOW and with mode 0666).
-		xpram_name = std::string(opt_overlay) + ".xpram";
-		std::string why;
-		int fd = snapshot_open_private(xpram_name.c_str(), false, why);
-		if (fd < 0) {
-			fprintf(stderr, "macbox: restore: PRAM file %s: %s\n", xpram_name.c_str(), why.c_str());
-			return false;
+		// In place, the Mac is its installation's own: its PRAM stays in
+		// the state folder (user_macbox.cpp).
+		if (!opt_in_place) {
+			xpram_name = std::string(opt_overlay) + ".xpram";
+			std::string why;
+			int fd = snapshot_open_private(xpram_name.c_str(), false, why);
+			if (fd < 0) {
+				fprintf(stderr, "macbox: restore: PRAM file %s: %s\n", xpram_name.c_str(), why.c_str());
+				return false;
+			}
+			close(fd);
 		}
-		close(fd);
 	}
 	// Disks: the overlay layer claims them when needed. Without any of
 	// these options nothing is registered and the disk path is unchanged.
@@ -1321,11 +1344,18 @@ static bool take_snapshot(M68kRegisters *r, const std::string &name, bool exit_a
 	// Every file this snapshot makes must be new: a Mac never replaces a file
 	// in the snapshot directory (open_stage). Checked now, before anything is
 	// written, so that the origin does not have to exit after the snapshot.
+	if (opt_in_place && (!layered || !exit_after)) {
+		snapshot_refusal = "an in-place snapshot needs every disk on a cold boot's delta and --snapshot-exit";
+		snapshot_refusal_final = true;
+		return false;
+	}
 	{
 		struct stat st;
 		std::vector<std::string> names(1, name);
 		for (int i = 0; PrefsFindString("disk", i); i++)
-			if (layered)
+			if (layered && opt_in_place)
+				;
+			else if (layered)
 				names.push_back(i == 0 ? name + ".layer" : name + ".layer." + std::to_string(i));
 			else if (!exit_after)
 				names.push_back(i == 0 ? name + ".origin.delta" : name + ".origin.delta." + std::to_string(i));
@@ -1343,8 +1373,15 @@ static bool take_snapshot(M68kRegisters *r, const std::string &name, bool exit_a
 		return false;
 	if (!overlay_sync_bases()) { snapshot_refusal = "disk sync failed"; return false; }
 	uint64 id = new_snap_id();
+	// In place: the deltas carry the snapshot's id before the snapshot
+	// exists. Nothing writes them again before the exit below.
+	if (opt_in_place && !overlay_stamp_deltas(id)) {
+		fprintf(stderr, "macbox: snapshot: cannot mark the disks for an in-place snapshot: %s\n", strerror(errno));
+		snapshot_refusal = "write failed";
+		return false;
+	}
 	// Layers first: a snapshot without its layers is refused by its clones
-	for (int i = 0; layered && PrefsFindString("disk", i); i++) {
+	for (int i = 0; layered && !opt_in_place && PrefsFindString("disk", i); i++) {
 		dir_file f;
 		std::string ln = i == 0 ? name + ".layer" : name + ".layer." + std::to_string(i);
 		uint32 blocks = 0;

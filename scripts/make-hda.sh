@@ -59,6 +59,8 @@
 #             and opt the bundled mac account out of idle snapshot preparation.
 #             Requires APPBASE and the default CMDLINE.
 #   CMDLINE   kernel command line (default below)
+#   CMDLINE_EXTRA  words to append to the command line, default or not
+#             (mac_ram=SIZE for 24-bit Macs with more than 8 MB)
 #   RECORDED_CMDLINE  what /etc/boot-cmdline says the line should be (default
 #             CMDLINE). Tests only: a different value makes a disk whose
 #             Penguin prefs look changed, to show rcS's check (docs/accounts.md)
@@ -129,6 +131,10 @@ if [ "${MAC_ON_DEMAND:-0}" = 1 ]; then
     }
     cmdline=${cmdline% macbox desktop}" desktop"
 fi
+# Words appended to whichever command line was chosen above, e.g.
+# CMDLINE_EXTRA=mac_ram=32M for an SE/30 or IIcx in 24-bit mode with more
+# than 8 MB (Penguin sees only 8 MB there; patches/kernel/0091).
+[ -n "${CMDLINE_EXTRA:-}" ] && cmdline="$cmdline $CMDLINE_EXTRA"
 if [ -n "${PHOTOSHOP_MB:-}" ]; then
     [[ -n ${APPBASE:-} && $PHOTOSHOP_MB =~ ^[1-9][0-9]?$ && $PHOTOSHOP_MB -ge 8 ]] || {
         echo "make-hda: PHOTOSHOP_MB needs APPBASE and 8-99 MB" >&2; exit 1;
