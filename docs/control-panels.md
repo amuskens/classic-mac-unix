@@ -113,11 +113,15 @@ so it now raises the estimate only to the lead. Not changed, with reasons:
   boost already works the same way. Having macbox report the tid over the
   desk socket would need a protocol change in both programs.
 - **MacBox treats an open sound channel as sound.** While a channel is
-  open (even silent), a Mac takes every 60 Hz interrupt instead of
-  merged ones. desk now ignores silent blocks for the ladder; whether the
-  guest mixer sends silent blocks at all is read on the Quadra from the
-  SIGUSR2 `sound:` line (`empty`, `pulls`, `sent`) with a game's channel
-  open and quiet.
+  open, even silent, a Mac waits for every 60 Hz tick. Before this work it
+  slept a fixed 10 ms instead (about 50 wakeups a second); neither case
+  gets the long foreground wait. In QEMU, HyperCard 1.2.5 keeps a channel
+  open from launch: its `sound:` line read `pulls 7396 ... empty 7374
+  ... sent 0`. The mixer returns no frames rather than silent ones, so
+  nothing reaches desk and the ladder stays down; an empty pull now also
+  ends that interrupt's pulls. Waking 60 instead of 50 times a second in
+  that state was kept: telling a silent channel from a starting sound
+  would need the wait to guess.
 - **The Quadra driver pads for up to 300 ms after a stream ends.** That
   is about 10 ms of CPU per sound end, only after sound. Stopping the pad
   sooner would let the FIFO run empty, which may click on a real EASC; it
