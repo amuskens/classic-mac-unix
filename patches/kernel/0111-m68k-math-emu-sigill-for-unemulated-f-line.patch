@@ -1,0 +1,181 @@
+From: apple-linux <noreply@anthropic.com>
+Subject: [PATCH] m68k: math-emu: send SIGILL for an F-line the emulator cannot run
+
+On a machine without an FPU (68030 PowerBook Duo 230, IIsi, LC II,
+68LC040) every line F exception goes to fpu_emu. When fp_scan could not
+emulate the instruction, fpu_emu returned to the program anyway ("send
+some signal to program here" was an empty placeholder):
+
+- fp_nonstd (first byte not 0xf2: FSAVE, FRESTORE, another coprocessor
+  id, a 68040 cache or MMU opcode) leaves the PC on the instruction, so
+  the program took the same trap again for ever, at 100% CPU, with no
+  signal and no log line.
+- fp_ill (FTRAPcc, FMOVE.P to memory, reserved opmodes) returned with
+  whatever %d0 held and the PC already moved past the first two words,
+  so the instruction was skipped without any effect or warning.
+
+fpu_emu now saves the instruction address in a new insn_pc word of
+struct fp_data before decoding, fp_ill returns -1 like fp_nonstd, and on
+failure fpemu_unimplemented() puts the PC back on the instruction and
+sends SIGILL with si_addr at it, as trap_c() does for VEC_LINE11 on a
+machine with an FPU (ILL_ILLOPC; ILL_PRVOPC for cpSAVE and cpRESTORE,
+which are privileged). It logs the opcode, rate limited. A kernel-mode
+F-line that cannot be emulated now oopses instead of looping.
+
+MacBox catches SIGILL from its Mac and, for an opcode it does not
+emulate, delivers the Mac's own line 1111 vector (or the privilege
+violation vector for ILL_PRVOPC), so classic Mac OS sees the exception
+an FPU-less Mac would raise instead of hanging.
+
+On a 68040 or 68060, fpu_emu took the instruction address from the
+format 4 frame's second PC field for every entry. A plain line F
+exception stacks a format 0 frame, whose PC is the instruction, so
+fpu_emu read a word past the frame and decoded garbage. QEMU's 68040
+stacks format 0 for every line F; a 68LC040 should for non-FPU F-line
+opcodes (from the manual, not checked on one). fpu_emu now copies that
+field only when the frame is not format 0.
+
+insn_pc lives at offset 136 of thread.fp, which struct fp_data already
+overlays onto fp, fpcntl and fpstate. Kernels built only for the
+emulator had exactly 136 bytes there; FPSTATESIZE grows from 28 to 32 for
+that configuration, and a static_assert checks the fit for all of them.
+---
+--- a/arch/m68k/math-emu/fp_entry.S
++++ b/arch/m68k/math-emu/fp_entry.S
+@@ -54,9 +54,18 @@
+         jeq	1f
+ #endif
+ #if defined(CPU_M68040_OR_M68060)
++	| Only the floating-point frames (format 4) carry the instruction
++	| address after the PC. A plain line F exception (format 0, as
++	| QEMU stacks for every one) has the instruction as its PC, and
++	| reading past the frame would decode garbage.
++	move.b	(FPS_PC+4,%sp),%d0
++	and.b	#0xf0,%d0
++	jeq	1f
+ 	move.l	(FPS_PC2,%sp),(FPS_PC,%sp)
+ #endif
+ 1:
++	| keep the instruction address: fp_scan moves the PC while decoding
++	move.l	(FPS_PC,%sp),(FPD_INSNPC,FPDATA)
+ 	| emulate the instruction
+ 	jsr	fp_scan
+ 
+@@ -73,8 +82,13 @@
+ 	tst.l	%d0
+ 	jeq	ret_from_exception
+ 
+-	| send some signal to program here
+-
++	| Not emulated (not a cpid 1 general instruction, or one the
++	| emulator does not implement). Returning would run the same
++	| F-line again for ever, so put the PC back on the instruction
++	| and signal the program, as trap_c() does with an FPU.
++	move.l	%sp,-(%sp)
++	jsr	fpemu_unimplemented
++	addq.l	#4,%sp
+ 	jra	ret_from_exception
+ 
+ 	| we jump here after an access error while trying to access
+--- a/arch/m68k/math-emu/fp_util.S
++++ b/arch/m68k/math-emu/fp_util.S
+@@ -57,6 +57,7 @@
+ 	| illegal instruction
+ fp_ill:
+ 	printf	,"fp_illegal\n"
++	moveq	#-1,%d0			| tell fpu_emu it was not emulated
+ 	rts
+ 	| completed instruction
+ fp_end:
+--- a/arch/m68k/include/asm/math-emu.h
++++ b/arch/m68k/include/asm/math-emu.h
+@@ -101,6 +101,7 @@
+ 	unsigned short prec;
+ 	unsigned short rnd;
+ 	struct fp_ext temp[2];
++	unsigned int insn_pc;	/* address of the instruction being emulated */
+ };
+ 
+ #ifdef FPU_EMU_DEBUG
+@@ -140,7 +141,8 @@
+ #define FPD_RND		(TASK_THREAD+THREAD_FPREG+110)
+ #define FPD_TEMPFP1	(TASK_THREAD+THREAD_FPREG+112)
+ #define FPD_TEMPFP2	(TASK_THREAD+THREAD_FPREG+124)
+-#define FPD_SIZEOF	(TASK_THREAD+THREAD_FPREG+136)
++#define FPD_INSNPC	(TASK_THREAD+THREAD_FPREG+136)
++#define FPD_SIZEOF	(TASK_THREAD+THREAD_FPREG+140)
+ 
+ /* offsets on the stack to access saved registers,
+  * these are only used during instruction decoding
+--- a/arch/m68k/include/asm/fpu.h
++++ b/arch/m68k/include/asm/fpu.h
+@@ -12,7 +12,7 @@
+ #elif defined(CONFIG_M68040)
+ #define FPSTATESIZE (100) /* busy frame: 4-byte header + 0x60 bytes */
+ #elif defined(CONFIG_M68KFPU_EMU)
+-#define FPSTATESIZE (28)
++#define FPSTATESIZE (32)	/* struct fp_data overlays fp, fpcntl, fpstate */
+ #elif defined(CONFIG_COLDFIRE) && defined(CONFIG_MMU)
+ #define FPSTATESIZE (16)
+ #elif defined(CONFIG_M68060)
+--- a/arch/m68k/kernel/traps.h
++++ b/arch/m68k/kernel/traps.h
+@@ -6,6 +6,7 @@
+ 
+ asmlinkage void buserr_c(struct frame *fp);
+ asmlinkage void fpemu_signal(int signal, int code, void *addr);
++asmlinkage void fpemu_unimplemented(struct pt_regs *regs);
+ asmlinkage void fpsp040_die(void);
+ asmlinkage void set_esp0(unsigned long ssp);
+ asmlinkage void trap_c(struct frame *fp);
+--- a/arch/m68k/kernel/traps.c
++++ b/arch/m68k/kernel/traps.c
+@@ -34,6 +34,9 @@
+ 
+ #include <asm/setup.h>
+ #include <asm/fpu.h>
++#ifdef CONFIG_M68KFPU_EMU
++#include <asm/math-emu.h>
++#endif
+ #include <linux/uaccess.h>
+ #include <asm/traps.h>
+ #include <asm/machdep.h>
+@@ -1158,5 +1161,38 @@
+ asmlinkage void fpemu_signal(int signal, int code, void *addr)
+ {
+ 	force_sig_fault(signal, code, addr);
++}
++
++static_assert(offsetof(struct thread_struct, fp) + sizeof(struct fp_data) <=
++	      offsetofend(struct thread_struct, fpstate));
++
++/*
++ * fpu_emu (math-emu/fp_entry.S) could not emulate the F-line instruction
++ * it was entered for: an opcode that is not a cpid 1 general instruction
++ * (FSAVE, FRESTORE, another coprocessor id, a 68040 cache or MMU opcode) or
++ * one the emulator leaves out (FTRAPcc, packed decimal stores, reserved
++ * opmodes). Before, fpu_emu returned with the PC still on the instruction
++ * and the program took the same trap for ever. Do what trap_c() does on a
++ * machine with an FPU: SIGILL at the instruction. A program that catches
++ * it (MacBox passes line F on to the Mac's own vector) sees the PC of the
++ * instruction, as from a real F-line exception.
++ */
++asmlinkage void fpemu_unimplemented(struct pt_regs *regs)
++{
++	unsigned long pc = ((struct fp_data *)current->thread.fp)->insn_pc;
++	unsigned short op = 0;
++	int code = ILL_ILLOPC;
++
++	regs->pc = pc;
++	if (regs->sr & PS_S) {
++		die_if_kernel("Kernel F-line not emulated", regs, 0);
++		return;
++	}
++	/* cpSAVE and cpRESTORE are privileged on any coprocessor id */
++	if (!get_user(op, (unsigned short __user *)pc) && (op & 0xf180) == 0xf100)
++		code = ILL_PRVOPC;
++	pr_info_ratelimited("%s[%d]: F-line %04x at %08lx not emulated, SIGILL\n",
++			    current->comm, task_pid_nr(current), op, pc);
++	force_sig_fault(SIGILL, code, (void __user *)pc);
+ }
+ #endif
