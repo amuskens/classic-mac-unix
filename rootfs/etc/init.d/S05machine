@@ -51,13 +51,20 @@ case $fpu in none*|'') hasfpu=no;; *) hasfpu=yes;; esac
 card=$(sed -n 's/^card=//p' $T/etc/copland/card 2>/dev/null | head -1)
 case $card in ''|*[!A-Za-z0-9_-]*) card=x;; esac
 
-# RAM caps (docs/universal-image.md, "MacBox sizing"). 0 = no console Mac;
-# an empty value = the profile's own size. Stable per machine because the
-# RAM size is part of a snapshot's binding.
-console_ram= app_ram= idle_prepare=0
+# RAM caps by MemTotal, which is about 3.5 to 4 MB less than the RAM
+# installed (docs/universal-image.md, "MacBox sizing"): a 12 MB Duo has
+# about 8 MB, a 20 MB IIcx about 16 MB. Console 0 = no console Mac; an
+# empty value = the profile's own size. Stable per machine because the RAM
+# size is part of a snapshot's binding. macs_max 1: one Mac at a time
+# (macbox-app and macbox-start refuse a second). desk_index 0: no Finder
+# indexer (Finder search walks the folders instead). mac_services 0: no
+# print service or AppleTalk printers, which only Macs use: at about 8 MB
+# a Mac does not fit anyway (QEMU: 2.1 MB available with the desktop up,
+# a 2 MB Mac needs about 3.5 MB), and every page helps the desktop.
+console_ram= app_ram= idle_prepare=0 macs_max= desk_index=1 mac_services=1
 if [ -z "$mem" ]; then :
-elif [ "$mem" -le 12 ]; then console_ram=0 app_ram=2
-elif [ "$mem" -le 24 ]; then console_ram=4 app_ram=2
+elif [ "$mem" -le 12 ]; then console_ram=0 app_ram=2 macs_max=1 desk_index=0 mac_services=0
+elif [ "$mem" -le 24 ]; then console_ram=4 app_ram=2 macs_max=1
 elif [ "$mem" -le 56 ]; then console_ram=6
 else idle_prepare=1
 fi
@@ -84,12 +91,16 @@ write_run() { # name: atomically replace $run/name with stdin
     echo "COPLAND_CONSOLE_RAM=$console_ram"
     echo "COPLAND_APP_RAM_MAX=$app_ram"
     echo "COPLAND_IDLE_PREPARE=$idle_prepare"
+    echo "COPLAND_MACS_MAX=$macs_max"
+    echo "COPLAND_MAC_SERVICES=$mac_services"
 } | write_run macbox.env || note "cannot write $run/macbox.env"
 # 16 greys on the Duo's GSC panel: macfb does not set the grayscale flag
 # for it, so the desktop would use the 16-colour palette (docs/duo-230.md,
 # "Screen"). Deeper or 1-bit screens do not need it.
+# DESK_NO_INDEX=1: S49desktop leaves deskindex out of the session.
 {
     case $class:$fbbpp in duo*:4|duo*:8) echo "DESK_GRAYSCALE=1";; esac
+    [ "$desk_index" = 1 ] || echo "DESK_NO_INDEX=1"
 } | write_run desk.env || note "cannot write $run/desk.env"
 echo "  machine: $class ($model), $cpu, FPU $hasfpu, ${mem} MB, screen ${fbsize:-none}x${fbbpp:-?}"
 

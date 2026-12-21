@@ -280,6 +280,8 @@ appram=$(awk '$1 == "ramsize" { print $2; exit }' "/etc/macbox/apps/$app" 2>/dev
 cap=$(awk -F= '$1 == "COPLAND_APP_RAM_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
 case $appram in ''|*[!0-9]*) appram=6;; esac
 case $cap in ''|*[!0-9]*) ;; *) [ "$appram" -gt "$cap" ] && appram=$cap;; esac
+# 0: no console Mac on this machine (S05machine)
+ccap=$(awk -F= '$1 == "COPLAND_CONSOLE_RAM" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
 mem_ok() { [ "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" -ge $((appram * 1024 + 1536)) ]; }
 wait_log() { # pattern seconds count: until the log has count matching lines
     j=0
@@ -500,7 +502,7 @@ if want soak; then
             fi
             app_stop
             # every 6th cycle: the console Mac for 60 s, if memory allows
-            if [ $((cycle % 6)) = 0 ] && [ "$res" = PASS ] && mem_ok; then
+            if [ $((cycle % 6)) = 0 ] && [ "$res" = PASS ] && [ "$ccap" != 0 ] && mem_ok; then
                 as_user "exec desk-macos" > /dev/null 2>&1 < /dev/null &
                 sleep 60
                 sup=$(cat /run/macbox/supervisor.pid 2>/dev/null) && kill -TERM "$sup" 2>/dev/null

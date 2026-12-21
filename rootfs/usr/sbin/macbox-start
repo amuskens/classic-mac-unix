@@ -75,7 +75,17 @@ case $ccap in *[!0-9]*) ccap=;; esac
 if [ "$ccap" = 0 ]; then
     echo "macbox-start: ${mem} MB is too little RAM for the Mac desktop on this machine" >&2
     exit 1
-elif [ -n "$ccap" ] && { [ -z "$ram" ] || [ "$ram" -gt "$ccap" ]; }; then
+fi
+# COPLAND_MACS_MAX=1: one Mac at a time on this machine (macbox-app too)
+if [ "$(awk -F= '$1 == "COPLAND_MACS_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)" = 1 ]; then
+    for f in /run/macbox/app*-*-[0-9].pid; do
+        p=$(cat "$f" 2>/dev/null) && [ -n "$p" ] && [ -d "/proc/$p" ] || continue
+        i=${f##*/}; i=${i%.pid}; a=${i#app*-}; a=${a%-[0-9]}
+        echo "macbox-start: this Mac has RAM for one Mac at a time; quit $a first" >&2
+        exit 1
+    done
+fi
+if [ -n "$ccap" ] && { [ -z "$ram" ] || [ "$ram" -gt "$ccap" ]; }; then
     ramarg="--ramsize $ccap"
     echo "macbox: ${mem} MB RAM, console Mac gets $ccap MB on this machine"
 elif [ "$mem" -le 24 ]; then

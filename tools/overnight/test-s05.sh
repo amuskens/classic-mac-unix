@@ -8,7 +8,7 @@ docker run --rm -i -v "$PWD/rootfs/etc/init.d/S05machine:/S05:ro" alpine sh -s <
 set -u
 fails=0
 check() { if eval "$2"; then echo "PASS: $1"; else echo "FAIL: $1"; fails=$((fails + 1)); fi; }
-mk() { # dir model cpu fpu memMB bpp size card
+mk() { # dir model cpu fpu memMB bpp size fbname card (memMB is MemTotal, less 900 KB)
     d=$1; rm -rf "$d"; mkdir -p "$d/proc" "$d/sys/class/graphics/fb0" "$d/etc/copland" "$d/etc/bluescsi-wifi" "$d/var/log" "$d/run"
     printf 'Model:\t\tApple Macintosh %s\nSystem Memory:\t%dK\n' "$2" $(($5 * 1024)) > "$d/proc/hardware"
     printf 'CPU:\t\t%s\nMMU:\t\t%s\nFPU:\t\t%s\nClocking:\t25.0MHz\n' "$3" "$3" "$4" > "$d/proc/cpuinfo"
@@ -30,6 +30,7 @@ check "q610 cpu 040" '[ "$(v /t/q/run/copland/machine CPU)" = 040 ]'
 check "q610 no RAM caps" '[ -z "$(v /t/q/run/copland/macbox.env COPLAND_CONSOLE_RAM)" ] && [ -z "$(v /t/q/run/copland/macbox.env COPLAND_APP_RAM_MAX)" ]'
 check "q610 idle prepare allowed" '[ "$(v /t/q/run/copland/macbox.env COPLAND_IDLE_PREPARE)" = 1 ]'
 check "q610 no grey override" '[ ! -s /t/q/run/copland/desk.env ]'
+check "q610 several Macs at once" '[ -z "$(v /t/q/run/copland/macbox.env COPLAND_MACS_MAX)" ]'
 check "q610 hostname" '[ "$(cat /t/q/etc/hostname)" = q610-a ]'
 check "first boot clears Wi-Fi profiles" '[ ! -e /t/q/etc/bluescsi-wifi/0-0-4-0 ]'
 check "first boot clears logs" '[ ! -e /t/q/var/log/old.log ]'
@@ -68,7 +69,20 @@ check "keep-wifi keeps profiles" '[ -e /t/d/etc/bluescsi-wifi/0-0-4-0 ]'
 mk /t/s "PowerBook Duo 230" 68030 none 8 1 640x400 "GSC" e
 COPLAND_TEST_ROOT=/t/s sh /S05 > /dev/null 2>&1
 check "8 MB: no console Mac" '[ "$(v /t/s/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ]'
-check "1-bit Duo: no grey override" '[ ! -s /t/s/run/copland/desk.env ]'
+check "1-bit Duo: no grey override" '! grep -q DESK_GRAYSCALE /t/s/run/copland/desk.env'
+
+# The owner's Macs (2026-12-21): a 12 MB Duo 230 has about 8 MB of
+# MemTotal, a 20 MB IIcx about 16 MB (3.5 to 4 MB go to the kernel)
+mk /t/d12 "PowerBook Duo 230" 68030 none 9 4 640x400 "GSC" h
+COPLAND_TEST_ROOT=/t/d12 sh /S05 > /dev/null 2>&1
+check "12 MB Duo: no console Mac, 2 MB app Macs, one at a time" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
+check "12 MB Duo: no Finder indexer" 'grep -qx DESK_NO_INDEX=1 /t/d12/run/copland/desk.env'
+check "12 MB Duo: no print service or AppleTalk printers" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 0 ]'
+mk /t/i20 "IIcx" 68030 68882 17 16 640x480 "Generic NuBus" m
+COPLAND_TEST_ROOT=/t/i20 sh /S05 > /dev/null 2>&1
+check "20 MB IIcx: console Mac 4 MB, app Macs 2 MB, one at a time" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
+check "20 MB IIcx: Finder indexer kept" '! grep -q DESK_NO_INDEX /t/i20/run/copland/desk.env'
+check "20 MB IIcx: print services kept" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 1 ]'
 
 mk /t/o "Quadra 800" 68040 68040 128 8 800x600 "DAFB" f
 echo "root=x copland.noprovision" > /t/o/proc/cmdline
