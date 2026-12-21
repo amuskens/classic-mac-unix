@@ -58,6 +58,7 @@ enum {
 	DESK_ERROR,		/* desk_error */
 	DESK_EVENT,		/* desk_event */
 	DESK_CLIP,		/* desk_clip: the session clipboard */
+	DESK_PREFS,		/* desk_prefs: session preferences, after WELCOME and on every change */
 };
 
 /* window flags */
@@ -104,6 +105,7 @@ enum {
 	DESK_EV_RESIZE, /* new content width and height in x and y */
 	DESK_EV_END_SESSION, /* ask the hidden console to perform a normal Mac shutdown */
 	DESK_EV_SCROLL, /* x/y in content coordinates, value = rows down */
+	DESK_EV_APPEARANCE, /* deskc.c received DESK_PREFS: repaint. code = DESK_PREFS_* changed groups */
 };
 
 /* modifier bits in desk_event.mods */
@@ -235,6 +237,27 @@ struct desk_event {
 	uint16_t ch;
 	uint16_t mods;
 	uint32_t time_ms;
+};
+
+/*
+ * Session preferences from the native Control Panels (prefs.h names the
+ * slots of v[]). Unknown trailing slots are zero; slots are never reused.
+ * label[] holds the seven Finder label names, NUL-terminated MacRoman.
+ */
+#define DESK_PREF_SLOTS 64
+#define DESK_LABELS 7
+#define DESK_LABEL_LEN 16
+enum {
+	DESK_PREFS_APPEARANCE = 1, DESK_PREFS_GENERAL = 2, DESK_PREFS_CLOCK = 4,
+	DESK_PREFS_KEYBOARD = 8, DESK_PREFS_MOUSE = 16, DESK_PREFS_LABELS = 32,
+	DESK_PREFS_VIEWS = 64, DESK_PREFS_ENERGY = 128
+};
+struct desk_prefs {
+	struct desk_hdr h;
+	uint16_t changed;	/* DESK_PREFS_* bits, all bits in the first message */
+	uint16_t reserved;
+	uint8_t v[DESK_PREF_SLOTS];
+	char label[DESK_LABELS][DESK_LABEL_LEN];
 };
 
 /*

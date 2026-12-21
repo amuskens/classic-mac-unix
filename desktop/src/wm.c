@@ -104,6 +104,7 @@ typedef struct {
 } Menu;
 
 #include "finder.h"
+#include "panels.h"
 /* Allow direct opens from the mounted System Folder without publishing
  * guest settings in the native Apple menu. */
 static char panel_names[MAX_ITEMS][32];
@@ -134,6 +135,12 @@ void wm_open_panel(const char *name)
 		if (!strcmp(panel_names[k], name)) {
 			if (tcp_name(name)) plat_command(CMD_TCPIP);
 			else plat_panel_open(name);
+			return;
+		}
+	/* Native panels without a guest namesake, such as Appearance. */
+	for (int k = 0; k < PANEL_COUNT; k++)
+		if (!strcasecmp(panels_names[k], name)) {
+			plat_command(CMD_PREFS + k);
 			return;
 		}
 }
@@ -1251,10 +1258,25 @@ static void paint_pair(Rect a, Rect b)
 unsigned wm_click_ms(unsigned normal)
 {
 	const char *s = getenv("DESK_DOUBLE_CLICK_MS");
-	if (!s) return normal;
+	if (!s) return prefs_click_ms(normal);
 	char *end;
 	long ms = strtol(s, &end, 10);
 	return !*end && ms >= 100 && ms <= 5000 ? (unsigned)ms : normal;
+}
+
+static int update_menu_clock(uint32_t now);
+void wm_prefs_changed(unsigned groups)
+{
+	if (groups & DESK_PREFS_LABELS)
+		for (int i = 0; i < (int)(sizeof menus / sizeof menus[0]); i++)
+			if (menus[i].title && !strcmp(menus[i].title, "Label"))
+				for (int k = 1; k <= DESK_LABELS && k < menus[i].n; k++)
+					menus[i].items[k].label = prefs_label_name(k);
+	if (groups & DESK_PREFS_CLOCK) clock_text[0] = 0, clock_next = 0;
+	if (wm_screen && (groups & (DESK_PREFS_APPEARANCE | DESK_PREFS_CLOCK | DESK_PREFS_LABELS))) {
+		if (groups & DESK_PREFS_CLOCK) update_menu_clock(plat_now_ms());
+		wm_redraw_all();
+	}
 }
 
 void wm_init(Surface *screen)
@@ -1418,8 +1440,9 @@ static int update_menu_clock(uint32_t now)
 	struct tm tm;
 	char label[6];
 	clock_next = now + 1000;
-	if (!localtime_r(&stamp, &tm) || !strftime(label, sizeof label, "%H:%M", &tm) ||
-	    !strcmp(label, clock_text)) return 0;
+	if (!localtime_r(&stamp, &tm)) return 0;
+	prefs_clock_label(&tm, label);
+	if (!strcmp(label, clock_text)) return 0;
 	memcpy(clock_text, label, sizeof label);
 	return 1;
 }
@@ -2196,10 +2219,20 @@ static void menu_open(int i)
 	paint(b);
 }
 
-static void show_panels(Rect parent)
+/* Control Panels read like a System Folder: sorted by name, case ignored. */
+static int panel_order(const void *a, const void *b)
 {
-	int width = 180;
+	return strcasecmp(((const MenuItem *)a)->label, ((const MenuItem *)b)->label);
+}
+
+static void build_panels(void)
+{
+	static char native[PANEL_COUNT][24];
 	panels.n = 0;
+	for (int k = 0; k < PANEL_COUNT; k++) {
+		snprintf(native[k], sizeof native[k], "%s...", panels_names[k]);
+		panels.items[panels.n++] = (MenuItem){native[k], CMD_PREFS + k, 1};
+	}
 	panels.items[panels.n++] = (MenuItem){"Network", CMD_TCPIP, 1};
 	panels.items[panels.n++] = (MenuItem){"Displays", CMD_DISPLAY, 1};
 	panels.items[panels.n++] = (MenuItem){"MacBox...", CMD_BOX, 1};
@@ -2212,6 +2245,24 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"Startup Disk...", CMD_STARTUP_DISK, 1};
 	panels.items[panels.n++] = (MenuItem){"Mission Control...", CMD_MISSION, 1};
 	panels.items[panels.n++] = (MenuItem){"Dock...", CMD_DOCK, 1};
+	qsort(panels.items, panels.n, sizeof panels.items[0], panel_order);
+}
+
+int wm_panel_row(const char *name)
+{
+	build_panels();
+	size_t n = strlen(name);
+	for (int k = 0; k < panels.n; k++)
+		if (!strncasecmp(panels.items[k].label, name, n) &&
+		    (!panels.items[k].label[n] || !strcmp(panels.items[k].label + n, "...")))
+			return k;
+	return -1;
+}
+
+static void show_panels(Rect parent)
+{
+	int width = 180;
+	build_panels();
 	place_menu(&panels, parent.x1, parent.y0 - 1, width, wm_screen->h - 1);
 	submenu = 1;
 	paint(rect_inset(panels.box, -1));
@@ -3108,6 +3159,12 @@ static void zoom_window(Win *w)
 #include "dock_menu.h"
 #include "finder_menu.h"
 
+/* General Controls: each blink is an off and an on phase. */
+static int menu_flashes(void)
+{
+	return desk_prefs.h.type ? 1 + 2 * desk_prefs.v[P_MENU_BLINKS] : 5;
+}
+
 static void flash_finish(void)
 {
 	if (!flash.left) return;
@@ -3277,7 +3334,7 @@ void wm_button(int button, int down, uint32_t now)
 				track_win = w;
 				close_pressed = 1;
 				paint(close_box(w));
-			} else if (twice) {
+			} else if (twice && (!desk_prefs.h.type || desk_prefs.v[P_SHADE])) {
 				title_id = 0;
 				release_input(w);
 				Rect from = win_frame(w);
@@ -3341,7 +3398,7 @@ void wm_button(int button, int down, uint32_t now)
 		} else {
 			flash.row = popup.menu.hit;
 			flash.cmd = popup.menu.items[flash.row].cmd;
-			flash.left = 5;
+			flash.left = menu_flashes();
 			if (wm_effects) flash_step(now);
 			else flash_finish();
 		}
@@ -3359,7 +3416,7 @@ void wm_button(int button, int down, uint32_t now)
 		flash.row = active->hit;
 		flash.cmd = active->items[flash.row].cmd;
 		flash.panel = active == &panels;
-		flash.left = 5;
+		flash.left = menu_flashes();
 		if (wm_effects && flash.cmd != CMD_CONTROLS) flash_step(now);
 		else flash_finish();
 		break;
