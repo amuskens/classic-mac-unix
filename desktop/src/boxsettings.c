@@ -232,9 +232,16 @@ static Options resolve(Options o, Options defaults, int base, int floor, Partiti
  * it, else 0. Mac RAM starts at 0 and the window is logical = physical
  * at base..base+16 MB, so only a Mac larger than base reaches it; at
  * base + 14 MB the ROM (1 MB) and the PVSR area (64 KB) still fit. Below
- * base the Mac has ordinary pages, which it touches only where it writes. */
+ * base the Mac has ordinary pages, which it touches only where it writes.
+ * MACBOX_TT=0 (exported by macbox-app and macbox-local from the kernel
+ * command line or /run/macbox-switches) means macbox will not use the
+ * window, so the Mac must get its ordinary size: with the window's 16 MB
+ * reserved, a window-sized Mac in ordinary pages cannot be mapped. */
 static int tt_window_mb(void)
 {
+	const char *sw = getenv("MACBOX_TT");
+	if (sw && !strcmp(sw, "0"))
+		return 0;
 	FILE *f = fopen("/proc/m68k_atc", "r");
 	if (!f)
 		return 0;

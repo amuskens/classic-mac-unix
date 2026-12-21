@@ -203,8 +203,11 @@ otherwise sit unused, and leaves the smallest unmapped-to-zeroes gap.
 The installer's warm Mac and Macs given a size by hand are left alone;
 a size of 17 to 30 MB set by hand uses the window too. The first such
 Mac to start takes the window. A second one, started while the first
-runs, gets its normal size. `MACBOX_TT=0` does not change the size, so
-the comparison in the test plan is 30 MB against 30 MB.
+runs, gets its normal size. With `MACBOX_TT=0` (which `macbox-app` and
+`macbox-local` export before they call `box-resolve`) the Mac gets its
+normal size too: a 30 MB Mac in ordinary pages cannot be mapped while
+the window's 16 MB stay reserved, so the comparison in the test plan is
+30 MB in the window against the usual 6 MB outside it.
 
 The lower 16 MB of such a Mac are ordinary anonymous pages, which Linux
 fills only where Mac OS writes. On the 48 MB Quadra with the window
@@ -330,8 +333,8 @@ gives the steps and the order; in short:
 3. Then one at a time: the ranged flush (drop `m68k_tlb_pages=0`);
    `MACBOX_KFLUSH` on; `m68k_ktt=wt`; and a boot with
    `macbox_tt=16M@16M`, comparing a 30 MB Speedometer with
-   `MACBOX_TT=1` against the same 30 MB Mac with `MACBOX_TT=0` on the same
-   boot.
+   `MACBOX_TT=1` against Speedometer at its usual size with `MACBOX_TT=0`
+   on the same boot.
 
 Record Speedometer CPU and Graphics (target CPU 0.64 or more; a change of
 0.02 or less is noise), `speedprobe -a` (and `-T -a`), `/proc/m68k_atc`

@@ -183,10 +183,15 @@ So:
 * Give Speedometer no size in MacBox Settings (automatic). Launch it
   first, before Quill or any other Mac.
 * Check its log: `RAM 30 MB at 0x00000000` and the `TT window` line
-  (or `TT window off (MACBOX_TT=0)` for the comparison run), and
-  `grep owned /proc/m68k_atc` shows 1 while it runs with the window.
-* Compare `MACBOX_TT=1` against `MACBOX_TT=0` on the same boot: both are
-  30 MB Macs, with the same free host memory.
+  (or `TT window off (MACBOX_TT=0)` and its usual 6 MB for the
+  comparison run), and `grep owned /proc/m68k_atc` shows 1 while it runs
+  with the window.
+* Compare `MACBOX_TT=1` against `MACBOX_TT=0` on the same boot. A 30 MB
+  Mac in ordinary pages cannot be mapped while the window's 16 MB stay
+  reserved (the kernel refuses the mmap), so with `MACBOX_TT=0`
+  `box-resolve` gives the usual automatic size: 30 MB in the window
+  against 6 MB outside it. Speedometer's CPU and Graphics tests do not
+  depend on the Mac's RAM size.
 * For the `base`, `range`, `kflush` and `ktt` cases there is no window,
   and Speedometer gets its usual 6 MB. To compare a case with `window`,
   use the `MACBOX_TT=0` run of the window boot as its base.
