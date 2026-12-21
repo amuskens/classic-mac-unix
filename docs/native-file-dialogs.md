@@ -29,7 +29,9 @@ All other calls run the Mac's own Standard File: `CustomGetFile`,
 application code (a filter or a hook). A call also falls back to the Mac's
 dialog whenever the desktop refuses: the Mac window is not in front, it is
 full screen, there is no shared folder, another dialog is open, or the
-desktop has gone away.
+desktop has gone away. The console Mac is hidden after boot until it is
+opened from the desktop (`showmac` on the kernel command line shows it), so
+until then its applications get their own dialogs.
 
 ### How a call goes
 
@@ -42,8 +44,13 @@ application ──_Pack3──▶ trampoline (system heap)
 ```
 
 * **macbox** (`macbox/basilisk/sf_macbox.cpp`) installs the trampoline at
-  the first idle point after boot, as `opendoc_macbox.cpp` does for
-  `_Launch`. The first EMUL_OP reads the call from the stack and sends
+  the first idle point after the Finder is up. It writes the Toolbox trap
+  table entry itself (`$0E00 + 4 × $1EA`) after checking that it still
+  holds `GetToolTrapAddress`'s value, as `audio_macbox.cpp` does. A
+  `SetToolTrapAddress` made from an idle point counts as the current
+  application's own patch, and the Process Manager swaps it out on the next
+  context switch. Every 5 seconds macbox checks that the patch is still in
+  place and logs if something replaced it. The first EMUL_OP reads the call from the stack and sends
   `DESK_FILE_ASK`: the kind, up to four types, the prompt and the default
   name, the application's name (for the title), and the start folder.
   The start folder is Standard File's own (`SFSaveDisk`, `CurDirStore`)
@@ -94,8 +101,9 @@ untrusted (`docs/sandbox.md`):
 * The folder the dialog may show is never taken from the request. The
   desktop reads it from `/run/macbox/UID/INSTANCE/toolbox.share`, which
   root wrote before any Mac code ran, and finds INSTANCE from the peer's
-  cgroup. The record must be root's regular file and not writable by
-  others.
+  cgroup (`0::/macbox-INSTANCE`). The record must be root's regular file
+  and not writable by others. A macbox started outside `macbox-start`'s
+  sandbox has no such cgroup and no record, so it keeps the Mac's dialogs.
 * Folders are read by a short-lived child that first becomes the session's
   user (groups, gid, uid). It opens the shared folder and then each name
   below it with `O_NOFOLLOW`. Root never follows a user's path.
@@ -112,6 +120,11 @@ untrusted (`docs/sandbox.md`):
   applications it lists. It is root's file, with one application name per
   line, as `CurApName` gives it. The Linux Toolbox agent is always on the
   list, because `macfile` asks for the Mac's dialog.
+
+Each call that keeps the Mac's dialog says why in `/var/log/macbox.log`
+(`native file dialogs: … the Mac's own dialog: REASON`). When the desktop
+refuses, its own reason is in `/run/desk/desk.log` (`native file dialog for
+… refused: REASON`).
 
 ### Limits of step 1
 
@@ -209,4 +222,5 @@ Installers need more than steps 1 to 3:
   `StandardGetFile`, `StandardPutFile`, `SFGetFile` (cancelled),
   `SFPutFile`, `StandardGetFile` with `'TEXT'`, and `CustomGetFile` (the
   Mac's own dialog). The test answers from the keyboard and checks each
-  reply and the files the application wrote.
+  reply and the files the application wrote. It boots with `showmac`, so
+  the console Mac's window is in front.

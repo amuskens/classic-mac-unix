@@ -3,7 +3,10 @@
  *  dialogs are the desktop's (docs/native-file-dialogs.md).
  *
  *  macbox patches _Pack3 (the Standard File Package) with a trampoline in
- *  the system heap, as opendoc_macbox.cpp does for _Launch. Its first
+ *  the system heap, once the Finder has first been in front (after boot).
+ *  It writes the Toolbox trap table entry itself, as audio_macbox.cpp does
+ *  for SoundDispatch: SetToolTrapAddress made at an idle point would be
+ *  the current application's private patch. Its first
  *  EMUL_OP looks at the call. Four calls without application code in them
  *  go to the desktop:
  *    StandardGetFile and StandardPutFile (System 7), and SFGetFile and
@@ -67,6 +70,7 @@ extern void DeskFileCancel(uint32 id);
 extern void MacboxWakeOnInput(void);
 extern bool ExtFSFileForHostPath(const char *rel, int16 *vref, uint32 *par_id, uint8 *name);
 extern bool ExtFSHostPathForDir(int16 vref, uint32 dir_id, char *rel, size_t size);
+extern const char *ExtFSLookupWhy(void);
 
 static const uint8 tramp_code[] = {
 	EMUL_OP_SF_BEGIN >> 8, EMUL_OP_SF_BEGIN & 0xff,	// +0
@@ -94,8 +98,12 @@ static const uint8 tramp_code[] = {
 	0, 0, 0, 0				// +62 orig
 };
 static const uint32 TRAMP_ORIG = 62;
+static const uint32 PACK3_ENTRY = 0x0e00 + 4 * 0x1ea;	// the Toolbox trap table's _Pack3
 
 static bool sf_on = true, patched;
+static uint32 tramp, seen;		// our trampoline; the last _Pack3 address seen
+static time_t next_check;
+extern bool MacboxFinderSeen(void);	// snapshot_macbox.cpp
 static vector<string> mac_dialog_apps;	// applications that keep the Mac's dialogs (MacRoman names)
 
 // The call being answered by the desktop (Mac thread only, but for the
@@ -186,13 +194,14 @@ static void install_patch(void)
 	r.d[0] = 0xa9ea;
 	Execute68kTrap(0xa746, &r);			// GetToolTrapAddress(_Pack3)
 	uint32 orig = r.a[0];
-	if (!orig) {
-		fprintf(stderr, "macbox: native file dialogs: no _Pack3; off\n");
+	if (!orig || ReadMacInt32(PACK3_ENTRY) != orig) {
+		fprintf(stderr, "macbox: native file dialogs: _Pack3 is not in the trap table at 0x%x; off\n", PACK3_ENTRY);
 		sf_on = false;
 		return;
 	}
 	if (orig < RAMSize - 2 && ReadMacInt16(orig) == EMUL_OP_SF_BEGIN) {
 		printf("macbox: native file dialogs: _Pack3 is patched already (a restored snapshot)\n");
+		tramp = seen = orig;
 		return;
 	}
 	memset(&r, 0, sizeof r);
@@ -207,10 +216,12 @@ static void install_patch(void)
 	Host2Mac_memcpy(t, tramp_code, sizeof tramp_code);
 	WriteMacInt32(t + TRAMP_ORIG, orig);
 	FlushCodeCache(Mac2HostAddr(t), sizeof tramp_code);
-	memset(&r, 0, sizeof r);
-	r.a[0] = t;
-	r.d[0] = 0xa9ea;
-	Execute68kTrap(0xa647, &r);			// SetToolTrapAddress(_Pack3)
+	// Into the Toolbox trap table itself: SetToolTrapAddress at an idle
+	// point would make it the current application's own patch, which the
+	// Process Manager takes out whenever another application runs (as
+	// audio_macbox.cpp found for SoundDispatch)
+	WriteMacInt32(PACK3_ENTRY, t);
+	tramp = seen = t;
 	printf("macbox: native file dialogs: _Pack3 patched (trampoline at 0x%08x, original 0x%08x)\n", t, orig);
 }
 
@@ -221,8 +232,24 @@ void SfIdlePoint(M68kRegisters *r)
 		return;
 	if (ReadMacInt16((uint32)r - 2) & 0x0700)
 		return;			// not at task level (EmulOpTrampoline's saved SR)
-	if (!patched && desk_window_mode)
+	// After boot: an INIT or the System may still set _Pack3 while the
+	// Mac starts, and one that sets it without calling the old one would
+	// drop the patch
+	if (!patched && desk_window_mode && MacboxFinderSeen())
 		install_patch();
+	if (patched && tramp && mono_secs() >= next_check) {
+		next_check = mono_secs() + 5;
+		M68kRegisters q;
+		memset(&q, 0, sizeof q);
+		q.d[0] = 0xa9ea;
+		Execute68kTrap(0xa746, &q);		// GetToolTrapAddress(_Pack3)
+		if (q.a[0] != seen) {
+			seen = q.a[0];
+			if (seen != tramp)
+				printf("macbox: native file dialogs: _Pack3 is now 0x%08x (another patch; ours at 0x%08x is %s)\n",
+				       seen, tramp, "called only if it calls through");
+		}
+	}
 	// The application stopped asking (force quit): close the dialog
 	if (call.active && mono_secs() - call.last_poll > 30) {
 		printf("macbox: native file dialogs: request %u abandoned by the application\n", call.id);
@@ -281,13 +308,18 @@ static void start_folder(char *rel, size_t size)
 		rel[0] = 0;
 }
 
+static const char *why_not;	// the last reason a plain call kept the Mac's dialog
+
 static bool begin(M68kRegisters *r)
 {
+	why_not = NULL;
 	if (!sf_on || !desk_window_mode)
 		return false;
 	uint32 sp = r->a[7];
-	if (!ram(sp, 32))
+	if (!ram(sp, 32)) {
+		why_not = "the stack is outside Mac RAM";
 		return false;
+	}
 	uint16 sel = ReadMacInt16(sp + 4);
 	uint32 a = sp + 6;			// the last argument (Pascal pushes left to right)
 	desk_file_ask m;
@@ -316,13 +348,24 @@ static bool begin(M68kRegisters *r)
 		m.kind = DESK_FILE_OPEN; pop = 2 + 26;
 		break;
 	default:
-		return false;	// the custom calls run the application's code: the Mac's
-	}
-	if (hook || filter || !ram(reply, 88) || !ram(sp, pop + 4))
+		// the custom calls run the application's code: the Mac's
+		why_not = sel == 7 || sel == 8 ? "a custom call (CustomGetFile or CustomPutFile)"
+		        : sel == 3 || sel == 4 ? "a custom call (SFPGetFile or SFPPutFile)" : NULL;
 		return false;
+	}
+	if (hook || filter) {
+		why_not = "the application passes a filter or a hook";
+		return false;
+	}
+	if (!ram(reply, 88) || !ram(sp, pop + 4)) {
+		why_not = "arguments outside Mac RAM";
+		return false;
+	}
 	if (m.kind == DESK_FILE_OPEN) {
-		if (ntypes > DESK_FILE_TYPES)
+		if (ntypes > DESK_FILE_TYPES) {
+			why_not = "more than four file types";
 			return false;
+		}
 		if (ntypes > 0) {		// (-1, and 0, show every file)
 			if (!ram(types, 4 * ntypes))
 				return false;
@@ -334,13 +377,17 @@ static bool begin(M68kRegisters *r)
 	if (!pstr(prompt, m.prompt, sizeof m.prompt) || !pstr(name, m.name, sizeof m.name) ||
 	    !pstr(0x910, m.app, sizeof m.app))
 		return false;
-	if (keeps_mac_dialog())
+	if (keeps_mac_dialog()) {
+		why_not = "listed in /etc/macbox/mac-file-dialogs";
 		return false;
+	}
 	// One at a time. One the application stopped asking about long ago
 	// (force quit) is given up.
 	if (call.active) {
-		if (mono_secs() - call.last_poll < 5)
+		if (mono_secs() - call.last_poll < 5) {
+			why_not = "another dialog is open";
 			return false;
+		}
 		DeskFileCancel(call.id);
 		call.active = false;
 	}
@@ -348,12 +395,18 @@ static bool begin(M68kRegisters *r)
 	bool gone = desk_gone;
 	answered = false;
 	pthread_mutex_unlock(&answer_lock);
-	if (gone)
+	if (gone) {
+		why_not = "the desktop went away";
 		return false;
+	}
 	start_folder(m.dir, sizeof m.dir);
 	m.id = next_id++;
-	if (!DeskFileAsk(&m))
+	if (!DeskFileAsk(&m)) {
+		why_not = "could not ask the desktop";
 		return false;
+	}
+	printf("macbox: native file dialogs: %s asks for %s (selector %u), request %u\n", m.app,
+	       m.kind == DESK_FILE_SAVE ? "Save" : "Open", sel, m.id);
 	call.active = true;
 	call.id = m.id;
 	call.selector = sel;
@@ -421,7 +474,7 @@ static bool fill_reply(const desk_file_answer &a)
 	uint32 parent, type = 0;
 	uint8 name[64];
 	if (!ExtFSFileForHostPath(a.path, &vref, &parent, name)) {
-		printf("macbox: native file dialogs: the Mac has no file for \"%s\"\n", a.path);
+		printf("macbox: native file dialogs: the Mac has no file for \"%s\" (%s)\n", a.path, ExtFSLookupWhy());
 		return false;
 	}
 	uint16 flags = 0;
@@ -479,6 +532,8 @@ static int poll_answer(M68kRegisters *r)
 	call.active = false;
 	if (gone || a.status == DESK_FILE_REFUSED) {
 		n_mac++;
+		printf("macbox: native file dialogs: request %u: the desktop %s; the Mac's own dialog\n", call.id,
+		       gone ? "went away" : "refused (its log says why)");
 		return SF_FALLBACK;
 	}
 	if (!fill_reply(a)) {
@@ -486,6 +541,8 @@ static int poll_answer(M68kRegisters *r)
 		return SF_FALLBACK;
 	}
 	n_native++;
+	printf("macbox: native file dialogs: request %u answered: %s\n", call.id,
+	       a.status == DESK_FILE_CANCELLED ? "cancelled" : a.path);
 	r->d[1] = call.pop;
 	return SF_DONE;
 }
@@ -494,7 +551,11 @@ bool SfEmulOp(uint16 opcode, M68kRegisters *r)
 {
 	if (opcode == EMUL_OP_SF_BEGIN) {
 		r->d[0] = begin(r) ? SF_WAIT : SF_ORIGINAL;
-		if (!r->d[0]) n_mac++;
+		if (!r->d[0]) {
+			n_mac++;
+			if (why_not)
+				printf("macbox: native file dialogs: the Mac's own dialog: %s\n", why_not);
+		}
 		return true;
 	}
 	if (opcode == EMUL_OP_SF_POLL) {

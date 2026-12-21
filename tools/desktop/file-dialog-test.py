@@ -34,7 +34,7 @@ subprocess.run(["humount"], env=env, check=True)
 shutil.rmtree(home)
 
 SHARE = "/home/mac/Mac"
-d = Desk(a.out, [disk], geometry=a.geometry, append="desktop macbox rootshell")
+d = Desk(a.out, [disk], geometry=a.geometry, append="desktop macbox showmac rootshell")
 failed = False
 
 
@@ -51,7 +51,7 @@ def dialogs(kind):
 
 
 def wait_dialog(kind, count, shot):
-    ok = d.wait_for(lambda: dialogs(kind) >= count, 240, 3)
+    ok = d.wait_for(lambda: dialogs(kind) >= count, 420 if count == 1 else 120, 3)
     time.sleep(1.5)		# drawn
     d.screen(shot)
     return ok
@@ -61,11 +61,18 @@ try:
     check("Linux boot", d.wait_for(lambda: "rcS: done" in d.log_text(), 300, 2))
     d.serial().sendall(b"\n")
     time.sleep(1)
-    # The shared folder: a text file and a picture; then the probe starts
+    # The shared folder: a text file and a picture
     d.sh(f"su mac -c 'mkdir -p {SHARE} && printf \"Dear Mac\\n\" > {SHARE}/Letter.txt && "
-         f"printf jpeg > {SHARE}/photo.jpg && touch {SHARE}/sfprobe.go'")
-    check("Mac desktop and SF Probe", wait_dialog("Open", 1, "1-open"), "first native Open dialog")
-    d.key("ret")				# Letter.txt is selected
+         f"printf jpeg > {SHARE}/photo.jpg'")
+    # showmac: the console Mac's window is shown and in front (a hidden Mac
+    # keeps its own dialogs, since nobody could see the desktop's)
+    check("Mac OS window", d.wait_log("/run/desk/desk.log", 'Mac window [0-9]+ "Mac OS"', 120, 2))
+    check("Mac OS booted", d.wait_log("/var/log/macbox.log", "Finder idle", 600, 5))
+    d.sh(f"su mac -c 'touch {SHARE}/sfprobe.go'")	# the probe starts
+    check("first native Open dialog", wait_dialog("Open", 1, "1-open"))
+    d.key("l")				# the shared folder's own folders come first
+    time.sleep(1)
+    d.key("ret")				# Letter.txt
     check("StandardPutFile asks the desktop", wait_dialog("Save", 1, "2-save"))
     d.key("ret")				# "Probe Out"
     check("SFGetFile asks the desktop", wait_dialog("Open", 2, "3-sfget"))
@@ -73,7 +80,9 @@ try:
     check("SFPutFile asks the desktop", wait_dialog("Save", 2, "4-sfput"))
     d.key("ret")				# "Old Style"
     check("StandardGetFile with a type list", wait_dialog("Open", 3, "5-text"))
-    d.key("ret")
+    d.key("l")
+    time.sleep(1)
+    d.key("ret")				# Letter.txt
     # 6: CustomGetFile: the Mac's own dialog, in the Mac's window
     time.sleep(8)
     d.screen("6-custom")
@@ -98,6 +107,7 @@ try:
           ["written by StandardPutFile", "written by SFPutFile"])
     d.note("== desk.log (file dialogs):\n" + d.sh("grep -i 'file dialog' /run/desk/desk.log"))
 finally:
+    d.note("== macbox (native file dialogs):\n" + d.sh("grep -h -e 'native file' -e _Pack3 /var/log/macbox.log 2>/dev/null | tail -20"))
     d.finish()
 print("FAILED" if failed else "PASSED")
 sys.exit(1 if failed else 0)
