@@ -353,7 +353,10 @@ tests. Neither has run on a Mac. The expected figures are estimates.
    How many of the 33 points that returns depends on what the Mac does
    on each pass and is not known. Confirm it with the "background idle
    pauses" count in the SIGUSR2 sample before trusting any gain. The
-   VBL queue runs once for each period slept. A line in
+   slot-0 VBL queue (cursor and SlotVInstall tasks) runs once for each
+   period slept, at most 9 times; the system VBL queue (VInstall tasks)
+   still runs once per pause. The cost of the extra runs is not
+   measured. A line in
    `/etc/macbox/nonap` with the application's name restores the old
    behaviour for that application, and `MACBOX_BG_SLEEP=0` on the
    kernel command line for all ([app Macs](app-macs.md)).
@@ -366,9 +369,13 @@ tests. Neither has run on a Mac. The expected figures are estimates.
    Mac (routine at 000f41dc) was always 30 to 520 ms overdue at the idle
    point, and `MacboxIdlePeriods()` answered 1 for any overdue task, so
    the pause length came out as 0. The same answer kept a Quill in front
-   at one 10 ms period per wait ("idle batches 0"). An overdue task runs
-   at the next 60 Hz service whatever the wait does, so
-   `MacboxIdlePeriods()` now ignores it. With that build the background
+   at one 10 ms period per wait ("idle batches 0"). Ignoring it is safe
+   because Basilisk's timer thread fires a due task through
+   `SetInterruptFlag(INTFLAG_TIMER)`, which wakes any idle wait, and
+   `wait_for_input` does not sleep while that flag is pending, so
+   `MacboxIdlePeriods()` now ignores overdue tasks. Why that task stays
+   overdue (up to 520 ms suggests a late timer thread) is not known and
+   is still open. With that build the background
    Quill paused about 7 times a second, its Mac thread switched 17 to
    22 times a second in place of 60, and the 2 ms loop got 71.6% of the
    processor with the Quill idle behind the desktop (66.7% without the
@@ -407,21 +414,26 @@ tests. Neither has run on a Mac. The expected figures are estimates.
 
 5. A launching Mac never pauses in the background now: the pause waits
    for the first active window layout that macbox sends the desktop, or
-   three minutes for an application that shows no window. Before, it
+   for an application that shows no window, three minutes counted from
+   the first time it is idle in the background (not from launch). Before, it
    could start once the application was idle, a moment before its
    window was shown. Not measured; its effect should be small.
 
 6. Launch boost (the owner's experiment): from window creation until
    the desktop shows the window, `desk` runs the Mac's emulation thread
-   at nice -6, in front or behind, and applies none of its usual values
+   at nice -3 (desk's own nice; the first Quadra run used -6, above
+   desk, and was changed after review), in front or behind, and applies
+   none of its usual values
    (front -2 or +2, behind +10 or +15). Then the normal rules apply. A
    Mac that never shows a window loses it after 180 s.
-   `/etc/desk/no-launch-boost` (read at each launch) or
+   `/etc/desk/no-launch-boost` (looked at about once a second, so it
+   also ends a running boost) or
    `DESK_NO_LAUNCH_BOOST=1` turns it off. `desk.log` records the start
    and the end of each boost with its length and reason; `kill -USR1`
    on `desk` adds counters to the log. When a boost ends, `desk` also
    returns helper threads the Mac created during it, which inherit
-   -6, to the launch nice: measured on the Quadra before that was
+   the boost nice, to the launch nice (only that rule is host-tested;
+   the `/proc` walk is checked on the hardware only): measured on the Quadra before that was
    added, one such thread of an idle front Speedometer stayed at -6
    and woke 25 times a second, and the compute loop's share with that
    Mac in front was 53.0% against 64.0% on the ORIGINAL build (one run

@@ -79,8 +79,11 @@ static inline unsigned tick_periods_due(int64_t now, int64_t &next,
 // Time Manager deadline (timer.cpp, MacboxIdlePeriods). Feed it each
 // active task's time to its wakeup, split as whole seconds and leftover
 // nanoseconds the way two timespecs subtract. A task that is already due
-// limits nothing: it runs at the next 60 Hz service whatever the wait
-// does. On the Quadra one task in every Finder-launched Mac was always
+// limits nothing: macbox uses PRECISE_TIMING_POSIX, so Basilisk's timer
+// thread fires Time Manager tasks through SetInterruptFlag(INTFLAG_TIMER),
+// which wakes any idle wait (MacboxWakeOnInput), and wait_for_input does
+// not sleep while that flag is pending. Why such a task sits overdue at
+// the idle point is not known (open in docs/quadra-speed.md). On the Quadra one task in every Finder-launched Mac was always
 // 30 to 520 ms overdue at the idle point, and counting it kept every
 // background pause and every foreground batch at zero
 // (docs/quadra-speed.md). No 64-bit multiply or divide on this path.

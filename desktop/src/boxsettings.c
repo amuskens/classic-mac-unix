@@ -7,6 +7,8 @@
 #include "deskc.h"
 #include "finder.h"
 #include <errno.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -291,8 +293,15 @@ int box_request(int argc, char **argv)
 	 * welcome, and may send other messages before the answer. A recv
 	 * into a header-sized buffer takes the start of a longer message,
 	 * which is enough to skip it. */
+	/* An older running desk drops a request it does not know without an
+	 * answer; never block desk-local's launch for good on that. */
+	struct timeval limit = {5, 0};
+	setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
 	struct desk_hdr reply;
+	int skipped = 0;
 	do {
+		if (++skipped > 64)
+			return 1;
 		if (recv(c.fd, &reply, sizeof reply, 0) != sizeof reply)
 			return 1;
 	} while (reply.type != DESK_BOX_ROUTE && reply.type != DESK_ERROR);

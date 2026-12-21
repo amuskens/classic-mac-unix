@@ -483,8 +483,11 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 #ifdef MACBOX
 				// Claim all elapsed periods with the flag. Service the
 				// video and audio callbacks just once, as before. The
-				// VBL queue runs once more for each period of an idle
-				// pause, so that vblCount keeps counting sixtieths.
+				// slot-0 VBL queue (DoVBLTask: cursor and SlotVInstall
+				// tasks) runs once more for each period of an idle
+				// pause, at most 9. The system VBL queue (VInstall
+				// tasks) still runs once per interrupt, from the ROM's
+				// 60 Hz handler after this returns.
 				extern uint32 MacboxTakeTicks(void);
 				extern uint32 MacboxVBLServices(void);
 				uint32 elapsed = MacboxTakeTicks();

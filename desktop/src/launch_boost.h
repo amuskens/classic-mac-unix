@@ -7,11 +7,15 @@
  * behind other windows. Once the window is shown, or LAUNCH_BOOST_MS
  * have passed for a Mac that never shows one, the normal foreground and
  * background rules apply again. /etc/desk/no-launch-boost or
- * DESK_NO_LAUNCH_BOOST turns it off. Pure state, tested on the host
+ * DESK_NO_LAUNCH_BOOST turns it off (looked at about once a second, so
+ * it also ends a running boost). Pure state, tested on the host
  * (test_launch_boost.c). */
 #include <stdint.h>
 
-enum { LAUNCH_BOOST_NICE = -6, LAUNCH_BOOST_MS = 180000 };
+/* -3 is desk's own nice (DESKTOP_NICE in server.c): a launching Mac is
+ * favoured over every other Mac (front -2) but never ranks above the
+ * desktop server that must handle its window and the cursor. */
+enum { LAUNCH_BOOST_NICE = -3, LAUNCH_BOOST_MS = 180000 };
 enum { BOOST_IDLE, BOOST_ON, BOOST_DONE };
 enum { BOOST_EV_NONE, BOOST_EV_START, BOOST_EV_SHOWN, BOOST_EV_TIMEOUT, BOOST_EV_OFF };
 
@@ -63,7 +67,8 @@ static inline int launch_boost_wait(const LaunchBoost *b, uint32_t now)
  * thread the Mac creates while its main thread is boosted inherits the
  * boost nice, and desk renices only the main thread, so without this the
  * helper kept nice LAUNCH_BOOST_NICE for the life of the Mac (measured on
- * the Quadra: an idle front Mac's 25-a-second helper stayed at -6). MacBox
+ * the Quadra with the boost then at -6: an idle front Mac's 25-a-second
+ * helper stayed at -6). MacBox
  * never sets a thread's nice itself, so a helper at exactly the boost
  * value inherited it and goes back to the launch nice; a helper at any
  * other value is left alone. */

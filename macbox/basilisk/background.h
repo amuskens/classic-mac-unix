@@ -84,7 +84,8 @@ static inline unsigned background_nap_periods(bool batching, unsigned budget)
 // A Mac whose window the desktop has not shown yet is still launching
 // and must not pause in the background, so that a launch is never slower
 // than without the pause. An application that shows no window of its own
-// may pause after three minutes. Macs without a window layout (preloads)
+// may pause three minutes after the first time it is idle in the
+// background (the count starts here, not at launch). Macs without a window layout (preloads)
 // are not held. `ticks` is the Mac's Ticks. Only the Mac thread uses it.
 struct LaunchNap {
 	bool started = false;

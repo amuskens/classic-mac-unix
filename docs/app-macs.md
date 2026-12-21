@@ -165,10 +165,11 @@ woke 17 to 22 times and paused about 7 times a second.
 The pause did not work at first: an active Time Manager task in every
 Finder-launched Mac was always overdue at the idle point, and an
 overdue task made the pause length 0. Overdue tasks no longer limit it
-(they run at the next 60 Hz service anyway;
+(the timer thread's interrupt for a due task wakes any idle wait;
 [quadra-speed.md](quadra-speed.md#what-takes-time-from-a-computing-process),
 change 3). A Mac does not pause until the desktop has shown its window,
-or for three minutes if it shows none, so a launch behind other windows
+or, if it shows none, for three minutes from the first time it is idle
+in the background, so a launch behind other windows
 is never slowed by it.
 
 After 12 consecutive quiet idle visits in the background, the Mac can
@@ -187,10 +188,11 @@ clock continue running.
 The pause cannot tell an idle application from one that works in short
 slices on null events. Such an application gets about 8 null events a
 second in place of 50 and should run without the pause. After a pause
-the VBL queue runs once for each period slept, so a task that counts
-vertical blanks keeps its rate, but it can run up to 100 ms late and
-several times in a row. Slot VBL tasks, the video and the audio
-callbacks still run once per pause.
+the slot-0 VBL queue (the cursor and SlotVInstall tasks) runs once for
+each period slept, at most 9 times, so such a task keeps its rate, but
+it can run up to 100 ms late and several times in a row. System VBL
+tasks (VInstall), the video and the audio callbacks still run once per
+pause.
 
 To turn the pause off:
 
@@ -210,19 +212,21 @@ The SIGUSR2 sample includes the number of background idle pauses.
 ### Launch boost
 
 From the moment an app Mac's window is created until the desktop shows
-it, `desk` runs the Mac's emulation thread at nice -6, whether the
+it, `desk` runs the Mac's emulation thread at nice -3, desk's own
+value (the first Quadra run used -6, above `desk`), whether the
 window is in front or not, and none of the usual front and background
 values apply. Once the window is shown the normal rules decide again;
 a Mac that never shows a window loses the boost after 180 s. This covers
 Finder-launched Macs and profile Macs alike. Create
-`/etc/desk/no-launch-boost` as root (read at each launch) or set
+`/etc/desk/no-launch-boost` as root (looked at about once a second; it
+also ends a boost that is running) or set
 `DESK_NO_LAUNCH_BOOST=1` for `desk` to turn it off. `desk.log` has one
 line when a boost starts and one when it ends, with its length and
 reason; `kill -USR1 $(pidof desk)` logs the counters.
 
-A thread the Mac creates while boosted inherits nice -6, and `desk`
-renices only the main thread, so when a boost ends `desk` also puts
-every helper thread still at -6 back to the Mac's launch nice (the end
+A thread the Mac creates while boosted inherits the boost nice, and
+`desk` renices only the main thread, so when a boost ends `desk` also
+puts every helper thread still at the boost nice back to the Mac's launch nice (the end
 line says how many). Without this, measured on the Quadra on 21
 December, one helper of an idle front Speedometer stayed at -6 for the
 life of the Mac, waking 25 times a second.

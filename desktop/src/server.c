@@ -851,9 +851,20 @@ void box_priority_changed(void)
  * it was shown, and by the off switch. */
 static struct { unsigned started, shown, timeout, gone, off; } launch_boosts;
 
-static int launch_boost_enabled(void)
+/* The off switch, looked at no more than once a second (it is read on
+ * every main-loop pass while a Mac launches), so it also ends a running
+ * boost. */
+static int launch_boost_enabled(uint32_t now)
 {
-	return !getenv("DESK_NO_LAUNCH_BOOST") && access("/etc/desk/no-launch-boost", F_OK) != 0;
+	static int enabled;
+	static uint32_t checked;
+	static int known;
+	if (!known || now - checked >= 1000) {
+		enabled = !getenv("DESK_NO_LAUNCH_BOOST") && access("/etc/desk/no-launch-boost", F_OK) != 0;
+		checked = now;
+		known = 1;
+	}
+	return enabled;
 }
 
 /* At the end of a boost, return the Mac's helper threads that inherited
@@ -897,8 +908,8 @@ static int launch_boost(Win *w, uint32_t now)
 {
 	Client *c = w->cl;
 	if (!(w->flags & DESK_WF_APP) || c->boost.state == BOOST_DONE) return 0;
-	int idle = c->boost.state == BOOST_IDLE, starting = w->phase == WM_STARTING;
-	int enabled = idle && starting ? launch_boost_enabled() : 1, event;
+	int starting = w->phase == WM_STARTING;
+	int enabled = starting ? launch_boost_enabled(now) : 1, event;
 	int on = launch_boost_step(&c->boost, enabled, starting, now, &event);
 	if (event == BOOST_EV_START) {
 		launch_boosts.started++;
