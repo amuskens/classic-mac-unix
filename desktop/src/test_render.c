@@ -901,6 +901,25 @@ static void test_drag_image(const char *dir, uint8_t *guest, uint32_t *clock)
 	wm_button(0, 0, ++t);
 	move_to(5, 5, &t);
 	check_consistent("drag image removed on release");
+	/* Released where nothing can take it (the menu bar): the outlines
+	 * zoom back to the source, then everything is restored. */
+	wm_select(a);
+	move_to(px, py, &t);
+	wm_button(0, 1, ++t);
+	wm_drag_image(a, &m);
+	move_to(px + 30, 30, &t);
+	move_to(px + 31, 5, &t);
+	submitted = 0;
+	wm_button(0, 0, ++t);
+	unsigned snap = 0;
+	for (int k = 0; k < 12; k++) {
+		submitted = 0;
+		wm_tick(t += 21);
+		snap += submitted;
+	}
+	CHECK(snap > 0, "refused drop zooms back (%u pixels)", snap);
+	move_to(5, 300, &t);
+	check_consistent("snap-back finished");
 	/* A press with nothing to carry (empty space, a marquee) draws nothing. */
 	wm_select(a);
 	move_to(px, py, &t);

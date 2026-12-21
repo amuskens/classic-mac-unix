@@ -2509,6 +2509,16 @@ void wm_drag_image(Win *w, const struct desk_drag_image *m)
 }
 
 static Win *window_at(int x, int y);
+/* Whether a Finder drag released here has somewhere to go: a window of
+ * the same Finder (the desktop included) or the Dock. */
+static int finder_drop_target(Win *src)
+{
+	if (show_dock() && dock_hit(wm_ptr_x, wm_ptr_y) >= 0) return 1;
+	Win *t = window_at(wm_ptr_x, wm_ptr_y);
+	return t && t->cl == src->cl && (t->flags & DESK_WF_FINDER) &&
+	       rect_contains(t->content, wm_ptr_x, wm_ptr_y);
+}
+
 static void finder_drag_outline(void)
 {
 	Win *src = track_win;
@@ -3550,14 +3560,25 @@ void wm_button(int button, int down, uint32_t now)
 			close_window(w);
 		}
 		break;
-	case TR_CONTENT:
+	case TR_CONTENT: {
+		Rect back = {0}, from = {0};
+		if (spring_stage && (w->flags & DESK_WF_FINDER) && drag_img.id == w->id && drag_img.count &&
+		    !finder_drop_target(w)) {
+			/* Nowhere to put it: the outlines zoom back to where they came from. */
+			for (int i = 0; i < drag_img.count; i++) {
+				back = rect_union(back, drag_img.r[i]);
+				from = rect_union(from, rect_offset(drag_img.r[i], wm_ptr_x - drag_dx, wm_ptr_y - drag_dy));
+			}
+		}
 		if (!motion.step) outline_hide();
 		context.released = 1;
 		w->button_down = 0;
 		send_mouse(w, DESK_EV_MOUSE_UP, button, now);
 		trash_highlight(0);
 		spring_stage = 0;
+		if (!rect_empty(back)) motion_start(from, back, 0);
 		break;
+	}
 	}
 	update_cursor_visibility();
 }
