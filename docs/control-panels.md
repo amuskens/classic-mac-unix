@@ -240,6 +240,10 @@ of that image, add `#@set minimal` and set `ramsize 2` for the experimental
 This budget includes the application. Test a real workload before relying
 on it. Other profiles and the system-wide setting start at 4 MB.
 
+These sets trim a disk you supply. The disks from `build753.sh` start
+from Apple's Minimal System and add components back. See
+[Component sets](system753.md#component-sets) for what each role holds.
+
 The default `full` keeps the source configuration. On the supplied disk
 `minimal` moves active extensions, control panels and startup items into
 disabled folders. `network` retains MacTCP, and `printing` retains ImageWriter.

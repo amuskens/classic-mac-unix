@@ -42,16 +42,93 @@ tools/appmacs/build753.sh "$D/clean.dsk" "$D/extras.dsk"
 | File | Active components |
 | --- | --- |
 | system.dsk | Apple minimal system, empty Extensions, Control Panels and Startup Items |
-| minimal.dsk | System plus SimpleText as a startup application |
+| minimal.dsk | System plus the standard fonts, Chooser and SimpleText as a startup application |
 | network.dsk | Minimal plus MacTCP |
 | printing.dsk | Minimal plus ImageWriter |
-| console.dsk | System plus SimpleText in Apple Extras and Finder integration |
-| finder.dsk | Network plus Finder integration for private installations |
+| console.dsk | System plus the standard fonts, SimpleText in Apple Extras, Finder integration and the baseline set |
+| finder.dsk | Network plus Finder integration and the baseline set for private installations |
 
 Finder integration includes Finder Scripting Extension and ObjectSupportLib
 for Apple events, Linux Toolbox in Startup Items and Linux Terminal in the
 Apple menu. The smaller application profiles omit these helpers. MacTCP
 and ImageWriter alone do not configure a network connection or printer.
+
+## Component sets
+
+Apple's Minimal System leaves out most of an ordinary System Folder, and
+the builder then disables the little that is left. `build753.sh` puts
+a small set back from your Easy Install disk. Choose the set with
+`COMPONENTS`. The physical startup disk `system.dsk` is always minimal.
+
+```sh
+COMPONENTS=minimal tools/appmacs/build753.sh "$D/clean.dsk" "$D/extras.dsk" out/system753-minimal
+```
+
+| Set | Application disks (minimal, network, printing) | Finder disks (console, finder) |
+| --- | --- | --- |
+| minimal | nothing added | nothing added |
+| baseline (default) | Chooser | Chooser, Calculator, Key Caps, Note Pad, Scrapbook. The Color, Labels, Map, Monitors, Numbers, Sound, Text and Views control panels. Clipping Extension and Finder Help |
+| standard | as baseline | baseline plus QuickTime, AppleScript with its scripting additions, and Color Picker |
+
+The baseline set holds only files that run no code at startup. None has
+an INIT resource, so it asks for no System heap. The Finder loads
+Clipping Extension when it starts. The set adds about 0.4 MB of disk to
+a Finder disk and 26 KB to an application disk. Its files total 0.5 MB,
+but Monitors, Sound and Finder Help are already on a Finder disk and only
+move out of the disabled folders.
+An application Mac has no Finder to open a control panel, so it gets
+only the Chooser, which opens from the Apple menu of any application.
+
+The standard set loads at startup. QuickTime asks for 384 KB of System
+heap and AppleScript and Color Picker for 320 KB each (their `sysz`
+resources, an upper bound). It adds about 1.8 MB of disk. Use it for a Finder
+disk that runs multimedia software, script applets or installers that
+need them. The application disks do not change.
+
+One QEMU q800 boot of each `console.dsk` to an idle Finder, with a 32 MB
+Mac and a snapshot three seconds later:
+
+| Set | Non-zero RAM in the snapshot | Change |
+| --- | ---: | ---: |
+| minimal | 2788 KB | |
+| baseline | 2844 KB | +56 KB |
+| standard | 2908 KB | +120 KB |
+
+Startup took 2.4 to 3.4 seconds in every case and varied more between
+two runs of one disk than between sets. Measure startup time on the
+target Mac before relying on it. These boots checked that the Finder
+came up and the Apple menu listed the new items. They did not open
+a control panel or play a QuickTime movie.
+
+Memory, General Controls, Date & Time, Keyboard and Mouse stay out of
+every set. Memory can turn on 24-bit addressing or virtual memory, which
+MacBox does not support. General Controls brings back the improper
+shutdown warning. Keyboard and mouse settings belong to the Linux
+desktop. Apple Guide, Foreign File Access, the CD-ROM driver, File
+Sharing, PC Exchange, Speech and Extensions Manager also stay out. They
+cost startup time and System heap and MacBox has no use for them.
+
+The builder records the set in the `components` file beside the disks.
+To add a set to an existing private Finder disk, work on a fresh copy.
+Never change a base that a Mac, snapshot or overlay already uses.
+
+```sh
+cp out/system753/finder.dsk out/finder-standard.dsk
+chmod u+w out/finder-standard.dsk
+tools/appmacs/components753.sh standard finder out/install753/extras.dsk out/finder-standard.dsk
+chmod 0444 out/finder-standard.dsk
+```
+
+An item that is already active stays as it is. An item in the matching
+disabled folder moves back. The rest comes from the donor. Use `app` in
+place of `finder` for a disk that boots straight into one application.
+
+Two gaps remain in every set. No printer is chosen: ImageWriter on
+`printing.dsk` is only a driver file until someone selects it in the
+Chooser, and a clone forgets the choice when it ends. No other disk has
+a driver, so the Chooser there lists nothing. MacTCP on
+`network.dsk` and `finder.dsk` has Apple's factory settings unless the
+donor's copy was configured. See [Known issues](known-issues.md).
 
 The app, desktop, low-memory, across-Mac and Finder snapshot tests pick
 these images when present. Explicit disk arguments still work. Without
@@ -111,7 +188,9 @@ tools/appmacs/compat753.sh out/system753/finder.dsk images/system753.dsk out/fin
 ```
 
 The default `classic` profile copies Appearance, Appearance Extension,
-QuickTime, MacTCP and MacTCP DNR. The donor can have Appearance and
+QuickTime, MacTCP and MacTCP DNR. For QuickTime alone, the
+[standard component set](#component-sets) takes it from the Easy Install
+disk and needs no other donor. The donor can have Appearance and
 QuickTime in the disabled folders. Use a donor configured for the intended
 network. To retain the Finder disk's MacTCP configuration and skip the
 resolver copy, append `media`. No source disk is mounted directly.
