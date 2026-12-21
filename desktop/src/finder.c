@@ -1899,6 +1899,44 @@ static void spring_finish(View *destination)
 	sprung = NULL;
 }
 
+/* Describe what dragging from this press would carry, so the desktop can
+ * draw System 7 outlines of the icons and names. Empty when nothing is. */
+static void drag_image(View *v, int pressed)
+{
+	struct desk_drag_image m = {.h = {DESK_DRAG_IMAGE, sizeof m, v->win->id}};
+	int selected = 0;
+	for (int k = 0; pressed >= 0 && k < v->count; k++) selected += v->items[k].selected;
+	int names = selected <= DESK_DRAG_RECTS / 2;
+	for (int k = 0; pressed >= 0 && k < v->count && m.count < DESK_DRAG_RECTS; k++) {
+		Item *i = v->items + k;
+		if (!i->selected) continue;
+		Rect r = cell(v, k), parts[2];
+		int np = 1;
+		if (r.y1 <= heading() && v != views) continue;
+		if (r.y0 >= v->win->s.h) continue;
+		char label[256], name[256];
+		finder_fit(name, display_name(i, label), r.x1 - r.x0 - 9);
+		int len = finder_width(name);
+		if (v != views && v->mode >= F_NAME) {
+			parts[0] = rect_make(5, r.y0 + 2 + extra()/2, 16, 16);
+			parts[1] = rect_make(24, r.y0, len + 6, r.y1 - r.y0);
+		} else {
+			int x = (r.x0 + r.x1) / 2, small = v != views && v->mode == F_SMALL, size = small ? 16 : 32;
+			parts[0] = rect_make(x - size / 2, r.y0 + 3, size, size);
+			parts[1] = rect_make(x - len / 2 - 3, r.y0 + 3 + (small ? 18 : 34), len + 6, 16 + extra());
+		}
+		if (names) np = 2;
+		for (int p = 0; p < np && m.count < DESK_DRAG_RECTS; p++) {
+			m.r[m.count][0] = parts[p].x0;
+			m.r[m.count][1] = parts[p].y0;
+			m.r[m.count][2] = parts[p].x1;
+			m.r[m.count][3] = parts[p].y1;
+			m.count++;
+		}
+	}
+	if (selected * (names ? 2 : 1) > m.count) m.flags |= DESK_DRAGF_MORE;
+	send(conn.fd, &m, sizeof m, MSG_NOSIGNAL);
+}
 static void mouse(View *v, struct desk_event e, Rect *dirty)
 {
 	int x = e.x, y = e.y;
@@ -2030,6 +2068,7 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		*dirty = changed;
 		select_one(v, -1);
 		v->last = -1;
+		drag_image(v, -1);
 		finder_context(v, e, n);
 		return;
 	}
@@ -2048,6 +2087,7 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 	v->last = popup ? -1 : n;
 	v->when = e.time_ms;
 	v->drag = popup ? -1 : n;
+	drag_image(v, popup ? -1 : n);
 	v->x = x;
 	v->y = y;
 }

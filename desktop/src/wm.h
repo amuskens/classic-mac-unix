@@ -95,6 +95,7 @@ typedef struct {
 #define MISSION_DEFAULTS ((MissionSettings){MISSION_AUTO, 26, 512})
 extern MissionSettings wm_mission;
 extern int wm_effects;
+extern int wm_dock_slide;	/* animate automatic Dock hiding (default on) */
 extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
 int wm_fullscreen(const Win *w);
@@ -125,6 +126,7 @@ void wm_motion_report(WmMotion *m, int dx, int dy, uint32_t now);
 void wm_motion_flush(WmMotion *m);
 void wm_mouse_abs(int x, int y, uint32_t now);
 void wm_context(Win *w, const struct desk_context *m);
+void wm_drag_image(Win *w, const struct desk_drag_image *m);
 void wm_button(int button, int down, uint32_t now);
 void wm_key(int code, int value, int ch, int mods, uint32_t now);
 #define WM_KEY_TAB 15		/* evdev KEY_TAB: Command-Tab switches windows */

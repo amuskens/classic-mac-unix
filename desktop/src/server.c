@@ -1252,6 +1252,7 @@ static void client_message(int slot)
 		struct desk_shape shape;
 		struct desk_damage dmg;
 		struct desk_context context;
+		struct desk_drag_image drag;
 		struct desk_edit_state edit;
 		struct desk_title title;
 		struct desk_palette pal;
@@ -1300,6 +1301,10 @@ static void client_message(int slot)
 	case DESK_CONTEXT:
 		if (n == sizeof m.context && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_FINDER))
 			wm_context(w, &m.context);
+		break;
+	case DESK_DRAG_IMAGE:
+		if (n == sizeof m.drag && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_FINDER))
+			wm_drag_image(w, &m.drag);
 		break;
 	case DESK_EDIT:
 		if (n == sizeof m.edit && !c->mac && (w = client_win(c, m.h.win)) &&

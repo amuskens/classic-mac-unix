@@ -106,19 +106,18 @@ uint32_t plat_now_us(void)
 	return tv.tv_sec * 1000000u + tv.tv_usec;
 }
 
-/* The Application menu's title: its icon and, left of the right end, the
- * front window's name; checked by the width of the dark pixels in the bar */
-static int menu_title_shows(const char *name)
+/* The Application menu's title is only an icon (System 7): dark pixels
+ * sit inside its 25-pixel title and none spill to the left. */
+static int menu_title_icon_only(void)
 {
-	int tw = gfx_text_width(name, 1);
-	int x0 = scr.w - 6 - (13 + 12) - tw - 6, n = 0, left = scr.w;
+	int x0 = scr.w - 31, n = 0, left = scr.w;
 	for (int y = 4; y < 16; y++)
-		for (int x = x0 - 3; x < scr.w - 6; x++)
+		for (int x = x0 - 8; x < scr.w - 6; x++)
 			if (scr.pix[y * scr.stride + x] == C_BLACK) {
 				n++;
 				if (x < left) left = x;
 			}
-	return n > 20 && left >= x0 - 2 && left <= x0 + 14;
+	return n > 20 && left >= x0;
 }
 
 static void shot(const char *dir, const char *name)
@@ -822,6 +821,121 @@ static void test_mission_panel(const char *dir, uint32_t *clock)
 	*clock = t;
 }
 
+/* Finder drag image: System 7 outlines of each icon and name follow the
+ * pointer, a folder window that would receive the drop gets a frame, and
+ * Option adds a copy badge. Everything comes off again on release. */
+/* With a window open the Dock hides. Touching the bottom edge slides it
+ * up over about 150 ms; moving away slides it down again. Each frame
+ * repaints only the Dock's own columns. */
+static void test_dock_slide(uint8_t *guest, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int W = scr.w, H = scr.h, effects = wm_effects, mode = wm_dock_mode();
+	uint8_t *pix = scr.pix;
+	wm_effects = 1;
+	wm_dock_slide = 1;
+	wm_set_dock_mode(DOCK_WINDOWS);
+	Win *w = wm_create(300, 200, 100, 100, "Slide", DESK_WF_FINDER, guest, W, NULL, WK_CLIENT);
+	move_to(W/2, H/2, &t);
+	for (int k = 0; k < 40; k++) wm_tick(t += 16);	/* let the window's zoom finish */
+	int top = (H-47)*W + W/2;
+	CHECK(pix[top] != C_BLACK, "Dock hidden with a window open");
+	move_to(10, H-1, &t);	/* away from the tiles: no magnified icon */
+	CHECK(pix[top] != C_BLACK, "the Dock starts below the screen");
+	unsigned most = 0;
+	int frames = 0;
+	for (int k = 0; k < 12 && pix[top] != C_BLACK; k++) {
+		submitted = 0;
+		wm_tick(t += 16);
+		if (submitted > most) most = submitted;
+		frames++;
+	}
+	CHECK(pix[top] == C_BLACK && frames >= 4 && frames <= 11, "Dock slides up in %d frames", frames);
+	CHECK(most <= (unsigned)W * 47, "slide frames repaint the Dock strip only (%u pixels)", most);
+	check_consistent("Dock revealed by sliding");
+	move_to(W/2, H/2, &t);
+	CHECK(pix[top] == C_BLACK, "hiding starts from the resting Dock");
+	for (int k = 0; k < 12; k++) wm_tick(t += 16);
+	CHECK(pix[top] != C_BLACK, "Dock slides away");
+	check_consistent("Dock hidden by sliding");
+	wm_destroy(w);
+	wm_set_dock_mode(mode);
+	wm_dock_slide = 0;
+	wm_effects = effects;
+	*clock = t;
+}
+static void test_drag_image(const char *dir, uint8_t *guest, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int W = scr.w, effects = wm_effects;
+	uint8_t *pix = scr.pix;
+	wm_effects = 1;
+	int flags = DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER;
+	Win *a = wm_create(300, 200, 40, 60, "Source", flags, guest, W, NULL, WK_CLIENT);
+	Win *b = wm_create(300, 200, 420, 300, "Target", flags, guest, W, NULL, WK_CLIENT);
+	wm_select(a);
+	int px = a->content.x0 + 50, py = a->content.y0 + 50;
+	move_to(px, py, &t);
+	wm_button(0, 1, ++t);
+	struct desk_drag_image m = {.count = 2, .r = {{34, 34, 66, 66}, {20, 70, 80, 86}}};
+	wm_drag_image(a, &m);
+	int qx = b->content.x0 + 100, qy = b->content.y0 + 100;
+	move_to(qx - 20, qy, &t);
+	move_to(qx, qy, &t);
+	int dx = qx - px, dy = qy - py;
+	int ox = a->content.x0 + 34 + dx + 10, oy = a->content.y0 + 34 + dy;
+	CHECK(pix[oy*W + ox] == (((ox+oy) & 1) ? C_WHITE : C_BLACK) &&
+	      pix[oy*W + ox+1] == (((ox+oy+1) & 1) ? C_WHITE : C_BLACK), "dotted icon outline follows the pointer");
+	int ny = a->content.y0 + 86 + dy - 1, nx = a->content.x0 + 40 + dx;
+	CHECK(pix[ny*W + nx] == (((nx+ny) & 1) ? C_WHITE : C_BLACK), "name outline follows the pointer");
+	uint8_t frame = gfx_screen_bits > 1 && gfx_platinum ? C_HILITE : C_BLACK;
+	CHECK(pix[(b->content.y0+40)*W + b->content.x0] == frame &&
+	      pix[(b->content.y0+40)*W + b->content.x0+1] == frame, "target folder window is framed");
+	wm_key(56, 1, 0, DESK_MOD_ALT, ++t);
+	CHECK(pix[(qy+13)*W + qx+9] == C_BLACK && pix[(qy+18)*W + qx+14] == C_BLACK &&
+	      pix[(qy+15)*W + qx+11] == C_WHITE, "Option shows the copy badge");
+	shot(dir, "17-file-drag");
+	wm_key(56, 0, 0, 0, ++t);
+	CHECK(pix[(qy+15)*W + qx+11] != C_WHITE || pix[(qy+18)*W + qx+14] != C_BLACK, "badge goes with Option");
+	move_to(b->content.x0 + 150, b->content.y0 + 150, &t);
+	wm_button(0, 0, ++t);
+	move_to(5, 5, &t);
+	check_consistent("drag image removed on release");
+	/* Released where nothing can take it (the menu bar): the outlines
+	 * zoom back to the source, then everything is restored. */
+	wm_select(a);
+	move_to(px, py, &t);
+	wm_button(0, 1, ++t);
+	wm_drag_image(a, &m);
+	move_to(px + 30, 30, &t);
+	move_to(px + 31, 5, &t);
+	submitted = 0;
+	wm_button(0, 0, ++t);
+	unsigned snap = 0;
+	for (int k = 0; k < 12; k++) {
+		submitted = 0;
+		wm_tick(t += 21);
+		snap += submitted;
+	}
+	CHECK(snap > 0, "refused drop zooms back (%u pixels)", snap);
+	move_to(5, 300, &t);
+	check_consistent("snap-back finished");
+	/* A press with nothing to carry (empty space, a marquee) draws nothing. */
+	wm_select(a);
+	move_to(px, py, &t);
+	wm_button(0, 1, ++t);
+	struct desk_drag_image none = {.count = 0};
+	wm_drag_image(a, &none);
+	move_to(px + 40, py + 40, &t);
+	move_to(px + 41, py + 41, &t);
+	wm_button(0, 0, ++t);
+	move_to(5, 5, &t);
+	check_consistent("empty drag image");
+	wm_destroy(b);
+	wm_destroy(a);
+	wm_effects = effects;
+	*clock = t;
+}
 static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 {
 	char path[] = "/tmp/desk-dock-XXXXXX";
@@ -1037,7 +1151,8 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	Win *app = wm_create(800,600,0,0,"Paint",raw|DESK_WF_APP,guest,800,NULL,WK_CLIENT);
 	struct desk_shape shape = {.count=1,.rects={{30,40,120,165}}};
 	wm_shape(app,&shape);
-	int switcher = scr.w - 37 - gfx_text_width("Paint",1);
+	int switcher = scr.w - 31;	/* icon-only Application menu */
+	shot(dir,"16b-app-menubar");
 	nev = 0;
 	press_at(switcher-112,9,&t);
 	CHECK(scr.pix[9*800+switcher-112] == C_RED && count_ev(app,DESK_EV_MOUSE_DOWN,-1,-1) == 1,
@@ -1092,6 +1207,7 @@ int main(int argc, char **argv)
 	surface_init(&scr, pix, W, H, W);
 	palette_init();
 	test_buttons();
+	wm_dock_slide = 0;	/* older checks expect instant hiding; see test_dock_slide */
 	uint32_t t = 1000;
 	wm_effects = 0;
 	wm_startup(&scr, t, 0);
@@ -1423,7 +1539,7 @@ int main(int argc, char **argv)
 	/* the Application menu: open it at the right end of the bar, choose
 	 * "second". Its order: the Macs (raw windows) in the order they opened,
 	 * a separator, then the other windows */
-	CHECK(menu_title_shows("third"), "the menu bar names the front window (\"third\")");
+	CHECK(menu_title_icon_only(), "the Application menu title is an icon");
 	Win *ord[MAX_WINDOWS];
 	int nm = 0, nord = wm_switch_order(ord, MAX_WINDOWS, &nm);
 	CHECK(nm == 3 && ord[0] == mac && ord[1] == mac2 && ord[2] == mac3 && nord == wm_nwins,
@@ -1442,7 +1558,7 @@ int main(int argc, char **argv)
 	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 0) == 1 && count_ev(mac2, DESK_EV_KEY, 30, 0) == 0,
 	      "the late key-up went nowhere");
 	check_consistent("after the window list");
-	CHECK(menu_title_shows("second"), "the menu bar names the new front window (\"second\")");
+	CHECK(menu_title_icon_only(), "the Application menu title stays an icon");
 	/* Command-Tab: the next in that order ("third"), Tab never reaches a
 	 * window; Command-Shift-Tab back; from the last Mac to the first other
 	 * window, and round */
@@ -1886,6 +2002,8 @@ int main(int argc, char **argv)
 	guest = malloc(W * H);
 	memset(guest, C_RED, W * H);
 	test_dock_modes(dir,guest,&t);
+	test_drag_image(dir,guest,&t);
+	test_dock_slide(guest,&t);
 	/* The second Finder mouse-down creates the folder before mouse-up. */
 	move_to(W-40, 52, &t);
 	wm_button(0, 1, ++t);
@@ -1945,9 +2063,10 @@ int main(int argc, char **argv)
 	uint8_t *rest = malloc(W * 80);
 	memcpy(rest, pix + W*(H-80), W*80);
 	unsigned cycle_pixels = 0;
+	/* Tick at the 65 ms launch period, as the main loop's deadline does. */
 	for (int k = 0; k < 20; k++) {
 		dock_pixels = 0;
-		wm_tick(t += 100);
+		wm_tick(t += 65);
 		cycle_pixels += dock_pixels;
 		CHECK(k < 16 ? dock_pixels > 0 && dock_pixels <= 32*38 : dock_pixels == 0,
 		      "bounce frame %d submits %u pixels",k,dock_pixels);
@@ -2279,6 +2398,19 @@ int main(int argc, char **argv)
 	wm_mission = MISSION_DEFAULTS;
 	wm_space_outline = 0;
 	wm_effects = 1;
+	/* Late frames skip ahead: the transition still ends after its length
+	 * (8 x 26 ms), and closing again returns to the desktop. */
+	wm_key(67, 1, 0, 0, ++t);
+	int late_ticks = 0;
+	while (wm_timeout(t) <= 26 && late_ticks < 20) {
+		wm_tick(t += 90);
+		late_ticks++;
+	}
+	CHECK(late_ticks <= 3, "late ticks finish the opening on time (%d ticks)", late_ticks);
+	check_consistent("overview after late frames");
+	wm_key(1, 1, 0, 0, ++t);
+	for (int k = 0; k < 20; k++) wm_tick(t += 30);
+	check_consistent("overview closed after late frames");
 	wm_key(67, 1, 0, 0, ++t);
 	memcpy(empty_overview,pix,W*H);
 	unsigned transition_pixels = 0;
