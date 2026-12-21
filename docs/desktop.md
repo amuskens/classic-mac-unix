@@ -257,7 +257,8 @@ the same size.
 
 An 8-bit screen does not get Thousands. A frame buffer that is itself
 below 8 bits, or an 8-bit one without a Linux palette driver
-(docs/cards.md), keeps its one depth.
+(docs/cards.md), keeps its one depth. So does a "Generic NuBus" card on a
+kernel without patch 0040, which probably has none.
 
 **How.** At the window's own depth nothing changed: QuickDraw draws into
 the window and no MacBox code runs. At a lower depth QuickDraw draws into
@@ -269,6 +270,11 @@ starts, and a thread copies the rows that changed into the window. In an
 through the Mac's colour table, and a palette change repaints the window.
 The server needs no change: it still sees 8-, 16- or 32-bit pixels. The
 full-screen Mac works the same way on `/dev/fb0`.
+
+On the full screen another process draws Linux's question before the first
+Linux Terminal shell (docs/sandbox.md 2.6) and puts back what was under it.
+MacBox copies the shadow screen once more before the question, stops the
+thread while it is up, and copies the whole screen again afterwards.
 
 **Cost.** The thread compares each row of the shadow with a copy
 (`sync_row`, the same loop the server polls windows with) and expands only
@@ -285,7 +291,10 @@ the thread did:
 macbox: shadow screen at 1 bpp: 740 passes in 49.6 s (69 found changes, 5323 rows written), 647 us per pass, 1.0% of the time
 ```
 
-(QEMU, a 512×384 window. Not measured on a Quadra yet.)
+(QEMU, a 512×384 window. Not measured on a Quadra yet.) A pass that
+writes every row of a Millions window took 0.7 to 2 ms at 512×384 and 2.6
+to 4.2 ms at 800×600, also under QEMU, with a test build that logged it
+(the guest's clock has 0.33 ms steps).
 
 **Mode numbers.** The window's own depth is depth mode `0x80`, as it was
 when it was the only mode, and the lower depths follow from `0x81`.
@@ -295,14 +304,27 @@ at the same depth as before. Monitors lists the depths in the usual order.
 
 **Starting depth.** A Mac in a framed window or on the full screen starts
 at the depth chosen in Monitors, once Mac OS has saved it (it does so at
-Restart or Shut Down). An app Mac and a Mac being prepared for a snapshot
-always start at the window's own depth: MacBox sets it back when the Finder
-or the application first reaches idle.
+Restart or Shut Down). An app Mac in a desktop window, and a Mac being
+prepared for a snapshot in one, start at the window's own depth: MacBox
+sets it back when the Finder or the application first reaches idle. It
+cannot tell a depth the System Folder saved from one the application set
+before that moment, so both are set back. An app Mac on the full screen or
+without a screen (`--headless`) is not set back.
 
 **Snapshots.** No snapshot is taken at a lower depth. The Mac's screen
 address would be the shadow screen's. The log says `snapshot postponed:
 the Mac's screen is at 4 bpp, below its own depth` and the snapshot is
 taken once Monitors is back at the window's depth.
+
+A Mac that exists only to take its snapshot (the first start of an app
+Mac) has nobody to set Monitors back, so it does not wait. In a desktop
+window MacBox sets the depth back again and takes the snapshot at the next
+idle point, also when the application lowered the depth after it started.
+On the full screen and with `--headless`, or after three such corrections
+that the application undid, the log says `no snapshot to ...: the Mac's
+screen is at 4 bpp, below its own depth; continuing without it`. The Mac
+then runs on as an ordinary app Mac, and the next launch boots from cold
+again.
 
 **Keyboard.** The Apple Extended Keyboard keypad always types digits in
 native applications. Shift leaves its digits and operators unchanged.

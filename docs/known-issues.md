@@ -244,17 +244,36 @@ go through a shadow screen that a thread copies to the real one.
   the screen's.
 - 256 colours on a Millions screen converts every pixel through the colour
   table. Use a 256-colour desktop for programs that want 256 colours.
-- No snapshot is taken at a lower depth. An app Mac is set back to its
-  window's depth when it starts, so its snapshot is not held up.
+- No snapshot is taken at a lower depth. An app Mac in a desktop window
+  is set back to its window's depth when it starts and again when its
+  snapshot is due, so its snapshot is not held up. This also undoes a
+  depth the application set itself before the snapshot (a game that asks
+  for 256 colours on a Thousands desktop); its clones start at the
+  window's depth.
+- An app Mac on the full screen (`--screen`) or without a screen
+  (`--headless`) is not set back. At a lower depth, saved in its System
+  Folder or set by the application, it gives the snapshot up and every
+  launch boots from cold.
 - Not offered: Thousands on a 256-colour screen, and any lower depth on a
-  frame buffer below 8 bits or on an 8-bit one without a palette driver.
+  frame buffer below 8 bits or on an 8-bit one without a palette driver
+  (known, or probable: "Generic NuBus" on a kernel without patch 0040).
+  A driver that reports a palette and refuses it only when it is loaded
+  still gets the lower depths, with the card's own colours.
 - Mode numbers are not in order of depth (the screen's own depth is 0x80).
   Monitors and the Display Manager find depths by their size. A program
   that sets mode 0x80 through the driver and expects black and white gets
   the screen's own depth.
-- A depth switch in an app Mac's integrated window was not exercised (the
-  app disks have no Monitors); framed windows, the full screen and
-  `--headless` were.
+- Tested under QEMU only. With Monitors in framed 256-colour and Millions
+  windows: each depth and back, a Restart with 16 colours saved, a
+  snapshot after returning to 256 colours and its clone. With a test
+  application that calls SetDepth (the app disks have no Monitors): an app
+  Mac's integrated window at 256 colours and Millions, and `--headless`.
+  On the full screen: Monitors, a start at 16 colours saved, and Linux's
+  question before a shell at that depth. Not exercised: a Thousands
+  window, a real frame buffer, an 8-bit frame buffer without a palette
+  driver, and the three corrections an application undoes.
+- While an app Mac changes depth, its window's area shows the Mac's
+  desktop pattern for a moment.
 
 ## Accounts (docs/accounts.md)
 
