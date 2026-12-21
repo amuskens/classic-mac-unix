@@ -175,6 +175,9 @@ extern void OpenDocIdlePoint(M68kRegisters *r);
 extern void QdProbeIdlePoint(M68kRegisters *r);
 extern void QdProbeDump(void);
 extern void OpenDocPrepare(void);
+extern bool SfEmulOp(uint16 opcode, M68kRegisters *r);		// sf_macbox.cpp: native file dialogs
+extern void SfIdlePoint(M68kRegisters *r);
+extern void SfPrepare(void);
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
 	snapshot_emulop_depth++;		// macbox snapshot: safe point only at depth 0
@@ -195,7 +198,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	// Keep the common timer, disk and interrupt path to a single dispatch.
 	if ((uint16)opcode >= M68K_EMUL_OP_MAX &&
 	    (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||
-	     OpenDocEmulOp((uint16)opcode, r))) {
+	     OpenDocEmulOp((uint16)opcode, r) || SfEmulOp((uint16)opcode, r))) {
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -213,6 +216,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		snapshot_emulop_done((uint16)opcode, r);
 		if (desk_window_mode) DeskIdlePoint(r);
 		OpenDocIdlePoint(r);	// close requests have priority over documents
+		SfIdlePoint(r);
 		QdProbeIdlePoint(r);
 		if (nap_enabled) background_idle(r);
 	}
@@ -1683,6 +1687,7 @@ int main(int argc, char **argv)
 	// /tmp, and Landlock then allows the snapshot directory by that
 	// descriptor (docs/sandbox.md, "Snapshots")
 	OpenDocPrepare();		// documents across Macs: the routes, read as root
+	SfPrepare();			// native file dialogs: the switch and the exceptions
 	if (!snapshot_early_init())
 		return 1;
 	MacboxSandboxInit(argc, argv);	// namespaces, shell helper, Landlock (docs/sandbox.md)

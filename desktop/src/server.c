@@ -54,9 +54,11 @@
 #include "dockprefs.h"
 #include "panels.h"
 #include "clip.h"
+#include "filedialog.h"
 #include "route.h"
 
 static pid_t spawn_argv(char *const argv[]);
+static int user_groups(gid_t *g, int max);
 
 #define MAX_CLIENTS 16
 #define MAX_INPUTS 8
@@ -673,6 +675,10 @@ void plat_event(Win *w, struct desk_event *ev)
 			box_event(w, ev);
 			if (ev->kind != DESK_EV_CLOSE) return;
 		}
+		if (w->kind == WK_FILE) {
+			fdlg_event(w, ev);
+			if (ev->kind != DESK_EV_CLOSE) return;
+		}
 		if (w->kind == WK_REMOTE) remote_event(ev);
 		if (w->kind == WK_TCPIP) tcp_event(w, ev);
 		if (ev->kind == DESK_EV_CLOSE) {
@@ -682,6 +688,17 @@ void plat_event(Win *w, struct desk_event *ev)
 				clip_win = NULL;
 			wm_free_server_window(w);
 		}
+		return;
+	}
+	/* A Mac waiting in a native Open or Save dialog gets no input: a click
+	 * or a key would wait in its event queue and act after the dialog.
+	 * Its dialog comes to the front instead. */
+	Win *file_dialog = fdlg_for_owner(w);
+	if (file_dialog && (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MOUSE_UP ||
+			    ev->kind == DESK_EV_MOUSE_MOVE || ev->kind == DESK_EV_KEY ||
+			    ev->kind == DESK_EV_SCROLL || ev->kind == DESK_EV_MENU)) {
+		if (ev->kind == DESK_EV_MOUSE_DOWN || (ev->kind == DESK_EV_KEY && ev->value == 1))
+			wm_select(file_dialog);
 		return;
 	}
 	if (ev->kind == DESK_EV_MOUSE_DOWN || ev->kind == DESK_EV_MOUSE_UP) ev->mods = mods | rf.mods;
@@ -884,6 +901,7 @@ static void log_mouse_queue(void)
 
 static void destroy_client_window(Win *w)
 {
+	fdlg_owner_gone(NULL, w);
 	if (w->cl && w->cl->manage_nice) mac_priority(w, w->cl->launch_nice);
 	if (w->polls && verbose) log_mouse_queue();
 	if (w->polls)
@@ -905,6 +923,7 @@ static void client_gone(int slot)
 	if (c->clip.sets || c->clip.refused)
 		LOG("client %s (pid %d): clipboard set %u times, refused %u times", c->name, c->pid,
 		    c->clip.sets, c->clip.refused);
+	fdlg_owner_gone(c, NULL);
 	clip_quiet = 1;
 	for (int i = wm_nwins - 1; i >= 0; i--)
 		if (wm_wins[i]->cl == c)
@@ -1251,6 +1270,107 @@ static void open_message_in(Client *c, const void *msg, size_t n)
 			}
 }
 
+/* ---------------------------------------------- native Standard File */
+
+/* The shared folder of the Mac in client C: the record macbox wrote as
+ * root before any Mac code ran (rtb_macbox.cpp, write_share_record),
+ * /run/macbox/UID/INSTANCE/toolbox.share, found by the cgroup the kernel
+ * reports for the socket's peer. Never anything the Mac says. */
+static int mac_share_root(Client *c, char *root, size_t size)
+{
+	char instance[33], path[96];
+	if (!mac_peer(c) || !mac_instance(c->pid, instance))
+		return -1;
+	unsigned uids[2] = { sess_uid, 0 };
+	for (int k = 0; k < (sess_uid ? 2 : 1); k++) {
+		snprintf(path, sizeof path, "/run/macbox/%u/%s/toolbox.share", uids[k], instance);
+		int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+		if (fd < 0)
+			continue;
+		struct stat st;
+		char buf[DESK_FILE_REL + 1];
+		ssize_t n = -1;
+		if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 022) &&
+		    st.st_size > 1 && st.st_size < (off_t)sizeof buf)
+			n = read(fd, buf, sizeof buf - 1);
+		close(fd);
+		if (n < 2 || buf[0] != '/' || buf[n - 1] != '\n')
+			continue;
+		buf[n - 1] = 0;
+		if (strchr(buf, '\n') || (size_t)n > size)
+			continue;
+		memcpy(root, buf, n);	/* n bytes, with the NUL, fit: checked above */
+		return 0;
+	}
+	return -1;
+}
+
+static void file_answer_to(Client *c, uint32_t id, int status, int replacing, uint32_t type, const char *rel)
+{
+	struct desk_file_answer a;
+	memset(&a, 0, sizeof a);
+	a.h.type = DESK_FILE_ANSWER;
+	a.h.len = sizeof a;
+	a.id = id;
+	a.status = status;
+	a.replacing = replacing;
+	a.type = type;
+	snprintf(a.path, sizeof a.path, "%s", rel);
+	send_msg(c, &a, sizeof a, -1);
+}
+
+void plat_file_answer(void *cookie, uint32_t id, int status, int replacing, uint32_t type, const char *rel)
+{
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i] == cookie) {
+			LOG("native file dialog for %s (pid %d), request %u: %s%s%s", clients[i]->name, clients[i]->pid, id,
+			    status == DESK_FILE_OK ? "\"" : status == DESK_FILE_CANCELLED ? "cancelled" : "refused",
+			    status == DESK_FILE_OK ? rel : "", status == DESK_FILE_OK ? "\"" : "");
+			file_answer_to(clients[i], id, status, replacing, type, rel);
+		}
+}
+
+/* In the child that reads a folder for the dialog */
+int plat_file_user(void)
+{
+	if (!sess_uid)
+		return 0;	/* the session is root's */
+	gid_t groups[16];
+	int ng = user_groups(groups, 16);
+	return setgroups(ng, groups) < 0 || setresgid(sess_gid, sess_gid, sess_gid) < 0 ||
+	       setresuid(sess_uid, sess_uid, sess_uid) < 0 || getuid() != sess_uid;
+}
+
+/* A Mac application calls Standard File (docs/native-file-dialogs.md).
+ * Refused, the Mac shows its own dialog: so refuse whenever in doubt. */
+static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
+{
+	Win *w = n == sizeof *m ? client_win(c, m->h.win) : NULL;
+	char root[DESK_FILE_REL];
+	const char *why = NULL;
+	if (!w)
+		why = "malformed";
+	else if (!(w->flags & DESK_WF_RAW) || !c->mac)
+		why = "not a Mac";
+	else if (!client_front(c))
+		why = "its window is not in front";
+	else if (wm_fullscreen(w) || w->exclusive)
+		why = "its window is full screen";
+	else if (mac_share_root(c, root, sizeof root) < 0)
+		why = "no shared folder record";
+	int err = why ? 0 : fdlg_open(m, root, w, c);
+	if (!why && !err)
+		LOG("native %s dialog for %s (pid %d), request %u", m->kind == DESK_FILE_SAVE ? "Save" : "Open",
+		    c->name, c->pid, m->id);
+	if (err)
+		why = err == EBUSY ? "busy" : err == ENOENT ? "the shared folder cannot be read" : "malformed";
+	if (why) {
+		LOG("native file dialog for %s (pid %d) refused: %s; the Mac shows its own", c->name, c->pid, why);
+		if (n == sizeof *m)
+			file_answer_to(c, m->id, DESK_FILE_REFUSED, 0, 0, "");
+	}
+}
+
 static void client_message(int slot)
 {
 	Client *c = clients[slot];
@@ -1272,6 +1392,7 @@ static void client_message(int slot)
 		struct desk_pcm pcm;
 		struct desk_apple_item apple;
 		struct desk_dock_item dock;
+		struct desk_file_ask file;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -1435,6 +1556,13 @@ static void client_message(int slot)
 		break;
 	case DESK_OPEN:
 		open_message_in(c, &m, n);
+		break;
+	case DESK_FILE_ASK:
+		file_ask(c, &m.file, n);
+		break;
+	case DESK_FILE_CANCEL:
+		if (n == sizeof m.file)
+			fdlg_cancel(c, m.file.id);
 		break;
 	}
 }

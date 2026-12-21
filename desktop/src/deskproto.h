@@ -53,6 +53,8 @@ enum {
 	DESK_CONTEXT, /* Finder selection for the current press */
 	DESK_EDIT, /* desk_edit_state: available actions for one native window */
 	DESK_DRAG_IMAGE, /* desk_drag_image: Finder outlines for the current press */
+	DESK_FILE_ASK,		/* desk_file_ask: a Mac application's Open or Save dialog (filedialog.c) */
+	DESK_FILE_CANCEL,	/* desk_file_ask (only h, id): the Mac gave up on that dialog */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -60,6 +62,7 @@ enum {
 	DESK_EVENT,		/* desk_event */
 	DESK_CLIP,		/* desk_clip: the session clipboard */
 	DESK_PREFS,		/* desk_prefs: session preferences, after WELCOME and on every change */
+	DESK_FILE_ANSWER,	/* desk_file_answer: the user's choice in a native Open or Save dialog */
 };
 
 /* window flags */
@@ -315,6 +318,51 @@ struct desk_open {
 	struct desk_hdr h;
 	char app[DESK_APP_LEN];	/* profile name: [A-Za-z0-9_-], at most 15, not starting with - */
 	char path[DESK_OPEN_PATH];	/* absolute Linux path, in the session user's home */
+};
+
+
+/*
+ * Native Standard File (docs/native-file-dialogs.md). A Mac application
+ * calls StandardGetFile, StandardPutFile, SFGetFile or SFPutFile; macbox
+ * asks the desktop instead of drawing the Mac dialog. The desktop shows its
+ * own dialog over the Mac's window (h.win), limited to the Mac's shared
+ * folder, which it reads from the record root wrote before the Mac started
+ * (/run/macbox/UID/INSTANCE/toolbox.share), never from this message. It
+ * reads folders as the session's user. The answer names a path relative to
+ * that folder; macbox turns it into the Mac's file reference.
+ *
+ * Strings are MacRoman, NUL-terminated. dir is a start folder relative to
+ * the shared folder (Linux names, '/' between them), or empty.
+ */
+#define DESK_FILE_TYPES	4
+#define DESK_FILE_REL	512	/* relative path bytes, with the NUL */
+enum { DESK_FILE_OPEN, DESK_FILE_SAVE };
+/* desk_file_answer.status */
+enum {
+	DESK_FILE_OK,		/* path names the chosen file */
+	DESK_FILE_CANCELLED,	/* the user cancelled: the application gets sfGood false */
+	DESK_FILE_REFUSED	/* no native dialog (no shared folder, busy, ...): use the Mac's */
+};
+
+struct desk_file_ask {
+	struct desk_hdr h;
+	uint32_t id;		/* macbox's, echoed in the answer */
+	uint16_t kind;		/* DESK_FILE_OPEN or DESK_FILE_SAVE */
+	uint16_t ntypes;	/* OPEN: 0 = every file, else types[0..ntypes-1] */
+	uint32_t types[DESK_FILE_TYPES];
+	char prompt[128];	/* SAVE: the prompt ("Save document as:") */
+	char name[32];		/* SAVE: the default name, at most 31 bytes */
+	char app[32];		/* the application's name, for the title */
+	char dir[DESK_FILE_REL];
+};
+
+struct desk_file_answer {
+	struct desk_hdr h;
+	uint32_t id;
+	uint16_t status;	/* DESK_FILE_* */
+	uint16_t replacing;	/* SAVE: the user agreed to replace an existing file */
+	uint32_t type;		/* OPEN: the file's Mac type, as the dialog saw it */
+	char path[DESK_FILE_REL];	/* relative to the shared folder, Linux names */
 };
 
 #endif

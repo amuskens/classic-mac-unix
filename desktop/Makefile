@@ -13,7 +13,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = $(CPUFLAGS) -static -pthread
-SRCS     = main.c prefs.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c
+SRCS     = main.c prefs.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c filedialog.c
 SRCS    += startup_disk.c startup_device.c startup_media.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
@@ -69,7 +69,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup
+test: $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_filedialog
 	$(OBJ)/test_sync_row
 	$(OBJ)/test_shadow_expand
 	$(OBJ)/test_startup
@@ -81,6 +81,7 @@ test: $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/
 	$(OBJ)/test_clip
 	$(OBJ)/test_route
 	$(OBJ)/test_finder
+	$(OBJ)/test_filedialog $(OBJ)/shots
 $(OBJ)/test_startup: src/test_startup.c src/startup_media.c src/startup_media.h src/startup_disk.h src/finder_mac.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_startup.c src/startup_media.c
@@ -99,6 +100,9 @@ $(OBJ)/test_render: src/test_render.c src/dockprefs.c src/mission.c src/panels.c
 $(OBJ)/test_race: src/test_race.c src/wm.c src/panels.c src/prefs.c src/controls.c src/gfx.c src/startup.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_race.c src/wm.c src/panels.c src/prefs.c src/controls.c src/gfx.c src/startup.c
+$(OBJ)/test_filedialog: src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/controls.c src/gfx.c src/startup.c ../macbox/extfs_types.h $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/controls.c src/gfx.c src/startup.c
 $(OBJ)/test_clip: src/test_clip.c src/clip.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_clip.c src/clip.c
