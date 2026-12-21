@@ -164,8 +164,9 @@ The design is in [docs/installer.md](docs/installer.md).
 
 Contributions are welcome, especially from people with these machines who
 want to try Copland OS, test it or work on it. Read
-[CLAUDE.md](CLAUDE.md) for how work is organised here: one branch per
-topic, pull requests against `main`.
+[CONTRIBUTING.md](CONTRIBUTING.md) first. Contributions are accepted
+under a [Contributor Licence Agreement](CLA.md); you keep the copyright
+in your work.
 
 If you would like to support the project in another way, you can
 [make a donation](https://andersmuskens.art/donate/). Old Macintosh
@@ -174,10 +175,15 @@ machines, cards and parts needed for testing.
 
 ## Licence
 
-Copland OS is free software under the GNU General Public License.
-Copyright © 2026 Anders Muskens. MacBox is derived from Basilisk II,
-which is licensed under the GPL version 2 or later. The kernel patches
-are under the GPL version 2, as Linux itself is.
+Copland OS is free software under the GNU General Public License,
+version 2 or later. Copyright © 2026 Anders Muskens. Parts by others
+(Basilisk II, a Linux font, a font derived from Liberation Sans) and the
+kernel patches (GPL version 2 only) are listed in
+[COPYRIGHT.md](COPYRIGHT.md). The full licence text is in
+[LICENSE](LICENSE).
+
+The Copland OS name and emblem are trademarks of Anders Muskens and are
+not covered by the GPL; see [TRADEMARKS.md](TRADEMARKS.md).
 
 Copland OS contains no Apple ROMs or system software, and none should
 be added to this repository. "Macintosh", "Mac OS" and related names are
