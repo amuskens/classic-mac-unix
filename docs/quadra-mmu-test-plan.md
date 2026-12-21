@@ -12,9 +12,13 @@ count, so the loss is not in plain instruction execution. Native Mac OS
 on a 68040 maps its memory through the transparent translation registers
 and never misses in the address translation cache (ATC). Under Linux each
 4 KB user page needs one of the 64 data and 64 instruction ATC entries.
-Linux maps the 040's page-table pages non-cacheable (`mmu_page_ctor()`
-in `arch/m68k/mm/motorola.c`), so a miss costs a table search of
-uncached reads. The candidate fixes are:
+Linux maps the 040's page-table pages write-through (`head.S` sets
+`m68k_pgtable_cachemode` to `_PAGE_CACHE040W`; `mmu_page_ctor()` calls
+`nocache_page()`, which means write-through there), and the table walker
+does not read through the data cache, so a miss costs a table search in
+memory. The candidate fixes are below. What was built, its boot switches
+and the tests (`tools/speed/tt-window-test.c`, `tools/speed/tlb-torture.c`,
+`speedprobe -T`) are in [Quadra address translation](quadra-mmu.md):
 
 * **A**: cacheable page-table pages on the 68040.
 * **B**: 8 KB pages on the 68040.

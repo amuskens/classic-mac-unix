@@ -205,8 +205,11 @@ control that touches as many cache lines in a few pages. The difference
 is the cost of the translations, in ns and cycles per access, and the
 working set where it starts shows the ATC's reach. `-C` uses the C
 reference loops for loads and stores. `speedprobe -L ADDR` checks for
-20 s that memory mapped at ADDR is not changed by other tasks. The
-[address translation test plan](quadra-mmu-test-plan.md) uses both.
+20 s that memory mapped at ADDR is not changed by other tasks. With
+`-T`, both use the MacBox TT window instead of anonymous memory. The
+[address translation test plan](quadra-mmu-test-plan.md) uses all three.
+The kernel changes they measure, each with its own off switch, are in
+[Quadra 610: cutting the cost of address translation](quadra-mmu.md).
 
 ### What takes time from a computing process
 

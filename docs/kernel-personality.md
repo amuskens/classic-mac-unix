@@ -228,6 +228,28 @@ form and treats the 68040 PFLUSH/PTEST as no-ops; any other privileged
 instruction goes to the Mac's privilege-violation vector (the kernel's
 `si_code` is checked before the F-line test).
 
+**Precise pushes (`M68K_MACOS_F_KFLUSH`, 0x40, patch 0093, 68040 only).**
+`CPUSHA BC` writes back the whole data cache and empties both 4 KB caches.
+With `F_KFLUSH` (which needs `F_CACHE` and `F_EMULOP`, and is refused with
+`EINVAL` on anything but a 68040) the assembly fast path handles two more
+cases without a signal or a `cacheflush()` system call:
+
+- BlockMove's flush, EmulOp `$7130` (A0 = start, A1 = length): the kernel
+  pushes the range and continues after the opcode; it counts as `n_emulop`.
+  Before, the EmulOp went to macbox, which then made a `cacheflush()` call
+  (about 45 us for the call alone on the Quadra 610).
+- `CINV`/`CPUSH` with line or page scope: the line or page that An names.
+  A `CINV` is pushed too, never invalidated. Scope "all" and `MOVEC Rn,CACR`
+  stay `CPUSHA BC`.
+
+Both call `macos_flush_user_040()` (`sys_m68k.c`): up to 8 lines, `CPUSHL BC`
+per line; up to 4 pages, `CPUSHP BC` per page; otherwise `CPUSHA BC`. `PTESTR`
+finds each physical page; pages that are not resident are skipped. A push
+never loses data, so it is safe even if a translation changes under it.
+macbox requests the flag unless `MACBOX_KFLUSH=0` and retries without it on
+`EINVAL`. Counters: `kflush_*` in `/proc/m68k_atc` ([quadra-mmu.md](quadra-mmu.md)).
+The range logic is tested on the host by `tools/speed/kflush-test.c`.
+
 ### 2.8 TRAP #n from guest code (`PR_M68K_MACOS_TRAPS`)
 
 Before this, `TRAP #0` executed by Mac code was a Linux system call with
