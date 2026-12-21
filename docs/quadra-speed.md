@@ -50,44 +50,109 @@ Use `MACBOX_ELAPSED_TICKS=0` only for comparisons with the older clock.
 
 A guest clock that runs fast lowers every score timed inside the Mac,
 and one that runs slow raises them. Check it before reading a benchmark.
-`tools/appmacs/clock-probe.sh` does this over SSH as the user who owns
-the MacBox. It sends `SIGUSR2` twice, 60 seconds apart by default, and
-reads the two samples from the MacBox log. It reads no pixels and sends
-no input. Copy it to `/tmp` and take `/tmp/bench.lock` first if others
-share the machine.
+`tools/appmacs/clock-probe.sh` does this over SSH. Run it as root or as
+a user in group `admin`, because MacBox logs are `0640 root:admin`. It
+sends `SIGUSR2` twice, 60 seconds apart by default, and reads the two
+samples from the MacBox log. It reads no pixels and sends no input. It
+signals only a process named `macbox`. Copy it to `/tmp` and take
+`/tmp/bench.lock` first if others share the machine.
 
 ```sh
 sh /tmp/clock-probe.sh            # the only MacBox running
 sh /tmp/clock-probe.sh -n 120 PID # a chosen one, for two minutes
+sh /tmp/clock-probe.sh -l /var/log/macbox-app-USER-APP-N.log PID
 ```
 
-It prints Mac Ticks and the tick thread's heartbeat per second of Linux
-uptime, each against the nominal 60.15, and the kernel's timer interrupt
-rate against 100. Ticks are credited only from periods the tick thread
-has counted, so Ticks can lag the heartbeat by a few counts and can
-never pass it. Run it once with the Mac idle and once during the timed
-test. A MacBox built after this section was written also logs its
-monotonic and realtime clocks and its Microseconds value in each sample.
-The probe then compares all three. Time Manager deadlines and the
-Microseconds trap both use the realtime clock, so stepping the date
-during a timed test would disturb them, while Ticks would carry on.
+The probe works out the log from the process's arguments. Give it with
+`-l` when it cannot, as for a snapshot clone of an app Mac sampled by a
+user other than root. `mbwatch`, `mbload` and the test tools send
+`SIGUSR2` too and do not take the lock. The probe refuses to report when
+it finds a sample it did not ask for, and when the log has reached the
+`macbox-logcap` limit.
+
+It prints Mac Ticks and the tick thread's heartbeat per second, each
+against the nominal 60.15, and the kernel's timer interrupt rate against
+100. Ticks are credited only from periods the tick thread has counted,
+so Ticks can lag the heartbeat by a few counts and can never pass it.
+Run it once with the Mac idle and once during the timed test.
+
+The verdict covers Ticks only. Three more lines cover what a timed test
+depends on, and each needs reading:
+
+* The CPU line gives the share of the interval the Mac thread ran, from
+  `/proc/PID/task/PID/stat` and `/proc/stat`. `Microseconds` and the
+  Time Manager return wall-clock time. A pass is charged for everything
+  that ran during it: another MacBox, the desktop, MacBox's own threads
+  and the kernel. A Mac thread with half the CPU reads twice the pass
+  time on a correct clock.
+* The `guest _Microseconds trap` line needs a MacBox built with this
+  change. It compares the guest's trap table entry for `$A093` with the
+  routine MacBox installed, and counts the guest's calls through that
+  routine. A replaced trap or a count of zero during a timed test means
+  the test is not reading MacBox's clock. The probe withholds an
+  agreeing verdict when the trap is replaced. The line also says whether
+  `InsTime`, `RmvTime` and `PrimeTime` still point into the ROM.
+* The kernel fast path line says whether A-line traps and EmulOps avoid
+  a signal. Each `Microseconds` call is one of each. Without the fast
+  paths a call costs about 6,600 instructions of signal handling, which
+  is roughly 0.3 to 0.5 ms on a 25 MHz 68LC040. The clock is read in the
+  middle of the call, so each timed pass includes one call's overhead.
+
+The `host clocks` line shows MacBox's monotonic and realtime clocks as
+the sample handler read them. Ticks follow the monotonic clock. Time
+Manager deadlines and `Microseconds` use the realtime clock, so stepping
+the date during a timed test disturbs them while Ticks carry on. The
+probe flags a difference between the two. The `microseconds` value in
+the sample is the handler's own call of the host function. It is the
+realtime clock less a constant and says nothing about the guest.
 
 The probe measures the guest against Linux. To check Linux against the
 world, read `/proc/uptime` twice over one SSH connection and compare
 with the client's own clock.
+
+#### What has been measured
 
 On the Quadra 610 with kernel #31 on 21 December 2026, an idle
 background MacBox advanced 3,620 Ticks and 3,617 heartbeats in 60.14
 seconds, which is 60.19 and 60.14 per second. Since its launch 93
 minutes earlier it had counted 337,294 heartbeats against about 337,400
 expected. Linux uptime advanced 97.13 seconds in 97.2 seconds by the
-client's clock. This run did not cover a Mac under benchmark load.
+client's clock.
+
+This shows that Ticks and the Linux clock were right on an idle MacBox.
+It does not show that the time Speedometer measures is right. That run
+used the earlier probe and a MacBox without the trap and call logging.
+It did not cover a Mac under benchmark load, read no CPU share and did
+not record the personality flags. A halved score is therefore still
+open to three explanations that a correct tick rate does not exclude.
 
 Speedometer 4.02 bounds each test by `TickCount` (120 ticks) and times
 each pass with the `Microseconds` trap when the trap is present, as it
 is under System 7.5. Otherwise it primes a Time Manager task and reads
-the time remaining on removal. MacBox answers `Microseconds` from the
-Linux realtime clock.
+the time remaining on removal. MacBox installs its own `Microseconds`
+once at startup and answers it from the Linux realtime clock. Whether
+System 7.5.3 or an extension replaces that trap later has not been
+observed.
+
+#### What to measure next on the Quadra
+
+Use a MacBox built with the trap logging. Run the probe with `-n 120`
+across one Speedometer test, with no other MacBox runnable. Stop any
+other with `kill -STOP` and continue it afterwards. Record these:
+
+1. The Mac thread's CPU share. Well under 100% means the pass times
+   include time the Mac did not run. Take `deskstat -s 60` or the
+   `MacBoxSamples` change over the same test to see who had the rest.
+2. The `guest _Microseconds trap` line. It must name MacBox's routine,
+   and the call count must rise during the test.
+3. The call rate. If Speedometer reads the clock twice per pass, twice
+   the reciprocal of the rate is the pass length. Compare it with the
+   overhead of one call. A fixed overhead would lower tests with short
+   passes more than tests with long ones, which does not fit a ratio
+   near 0.5 on every test, so expect this to be a small part.
+4. The kernel fast path line, and the `kernel personality` line from
+   the MacBox log at startup. If either fast path is off, repeat with
+   both on before comparing scores.
 
 ### Measuring idle load
 
