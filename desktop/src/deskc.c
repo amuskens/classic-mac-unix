@@ -234,6 +234,7 @@ void desk_set_title(DeskWin *w, const char *title)
 	send(w->conn->fd, &m, sizeof m, MSG_NOSIGNAL);
 }
 
+int desk_extra_fd[2] = { -1, -1 };
 int desk_next_event(DeskConn *c, struct desk_event *ev, int timeout_ms)
 {
 	if (qlen) {
@@ -243,12 +244,15 @@ int desk_next_event(DeskConn *c, struct desk_event *ev, int timeout_ms)
 		return 1;
 	}
 	for (;;) {
-		struct pollfd pf = { c->fd, POLLIN, 0 };
-		int r = poll(&pf, 1, timeout_ms);
+		struct pollfd pf[3] = { { c->fd, POLLIN, 0 }, { desk_extra_fd[0], POLLIN, 0 },
+		                        { desk_extra_fd[1], POLLIN, 0 } };
+		int r = poll(pf, 3, timeout_ms);
 		if (r < 0 && errno == EINTR)
 			continue;
 		if (r <= 0)
 			return r < 0 ? -1 : 0;
+		if (!pf[0].revents)
+			return 2;
 		char m[DESK_MAX_MSG];
 		int fd = -1;
 		int n = recv_msg(c->fd, m, sizeof m, &fd);
