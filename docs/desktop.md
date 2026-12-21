@@ -1369,8 +1369,12 @@ of the screen. Closing or minimizing the last window brings it back. A
 MacBox with no visible windows leaves the Dock visible on an empty desktop.
 
 In [Control Panels > Dock](control-panels.md#dock), choose to hide the
-Dock only when a window overlaps it, keep it visible, or use the default
-behavior. Save stores the choice for your account.
+Dock only when a window overlaps it, keep it visible, turn it off, or use
+the default behavior. Save stores the choice for your account. A window
+must cover a third of the Dock's height before it hides the Dock. With
+the Dock off, launches show the System 7-style progress dialog (the
+stage text and a moving barber-pole bar, redrawn every 100 ms) and
+minimize animates to the Application menu.
 
 Move the pointer or drag an item to the bottom edge to reveal the Dock.
 With effects on, a hidden Dock slides up over about 150 ms and slides

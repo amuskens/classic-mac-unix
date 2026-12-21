@@ -36,6 +36,7 @@ static uint32_t slide_t0;
 
 static int show_dock(void)
 {
+	if (autohide == DOCK_OFF) return 0;
 	return !overview && !fullscreen && (reveal || slide_hiding || !dock_auto_hidden()) && desktop_window();
 }
 
@@ -81,19 +82,24 @@ int wm_dock_mode(void) { return autohide; }
 
 void wm_set_dock_mode(int mode)
 {
-	if (mode < DOCK_ALWAYS || mode > DOCK_OVERLAP) return;
+	if (mode < DOCK_ALWAYS || mode > DOCK_OFF) return;
+	int was_off = autohide == DOCK_OFF;
 	autohide = mode;
-	if (mode != DOCK_ALWAYS) last_hiding = mode;
+	if (mode == DOCK_WINDOWS || mode == DOCK_OVERLAP) last_hiding = mode;
 	if (!wm_screen) return;
 	reveal = 0;
 	sliding = slide_hiding = dock_slide = 0;
 	dock_refresh_hover();
 	paint(dock_area());
+	/* A launch in progress moves between the Dock and the dialog. */
+	if (was_off != (mode == DOCK_OFF)) paint(launch_rect());
 	update_cursor_visibility();
 }
 
+/* F12 toggles hiding; it never brings back a Dock that is turned off. */
 static void dock_toggle_hiding(void)
 {
+	if (autohide == DOCK_OFF) return;
 	wm_set_dock_mode(autohide ? DOCK_ALWAYS : last_hiding);
 }
 
@@ -102,6 +108,7 @@ static void dock_toggle_hiding(void)
 static int dock_edge(int y)
 {
 	int old = reveal;
+	if (autohide == DOCK_OFF) return 0;
 	if (y < wm_screen->h - 67) reveal = 0;
 	else if (y == wm_screen->h - 1 && !reveal)
 		reveal = dock_auto_hidden() && desktop_window();
@@ -224,6 +231,8 @@ static void dock_layout(Dock *d)
 /* Use the resting Dock, never the transient label or bouncing icon.
  * Its width changes with the tile list. Reuse it between list refreshes
  * so polling a guest does not rebuild the switch order for every row. */
+/* A window hides the Dock only once it covers at least a third of the
+ * Dock's height: an edge that just grazes the top keeps it in view. */
 static int dock_intersects(Rect r)
 {
 	if (r.y1 <= wm_screen->h-47) return 0;
@@ -234,12 +243,15 @@ static int dock_intersects(Rect r)
 		dock_footprint = d.box;
 		dock_screen_width = wm_screen->w;
 	}
-	return !rect_empty(rect_isect(r,dock_footprint));
+	Rect in = rect_isect(r,dock_footprint);
+	int h = dock_footprint.y1 - dock_footprint.y0;
+	return !rect_empty(in) && (in.y1 - in.y0) * 3 >= h;
 }
 
 static int dock_auto_hidden(void)
 {
 	if (autohide == DOCK_ALWAYS) return 0;
+	if (autohide == DOCK_OFF) return 1;
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		if (!here(w) || !workspace_window(w)) continue;
