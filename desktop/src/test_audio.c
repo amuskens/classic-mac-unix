@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include "wm.h"
+#include "prefs.h"
 
 #ifndef SOCK_CLOEXEC
 #define SOCK_CLOEXEC 0
@@ -48,6 +49,8 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, Client *cl, int kind) { return NULL; }
 static uint32_t now_ms(void) { return 1000; }
 static int send_msg(Client *c, void *msg, int len, int fd) { return len; }
+static int alert_saved = -1;
+int panels_set_pref(int slot, int value) { if (slot == P_ALERT) alert_saved = value; return 0; }
 #include "desk_audio.h"
 
 static void check_input(Client *c, int expected)

@@ -53,6 +53,7 @@ enum {
 	DESK_CONTEXT, /* Finder selection for the current press */
 	DESK_EDIT, /* desk_edit_state: available actions for one native window */
 	DESK_DRAG_IMAGE, /* desk_drag_image: Finder outlines for the current press */
+	DESK_RECENT_ITEM, /* desk_recent_item: the desktop Finder's recent items, for the Apple menu */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -181,6 +182,16 @@ struct desk_apple_item {
 	uint8_t pixels[256], mask[32];
 };
 
+/* Apple Menu Options. A CLEAR starts a new list with its generation;
+ * items follow newest first. A pick comes back to the desktop Finder as
+ * DESK_EV_MENU F_OPEN_RECENT, value = generation << 16 | app << 8 | index. */
+enum { DESK_RECENT_DOC, DESK_RECENT_APP, DESK_RECENT_CLEAR = 0xffff };
+struct desk_recent_item {
+	struct desk_hdr h;
+	uint16_t kind, generation;
+	char name[DESK_TITLE_LEN];	/* the alias's name */
+};
+
 /* The Dock uses the large System 7 family, independently of menu icons. */
 struct desk_dock_item {
 	struct desk_hdr h;
@@ -264,7 +275,8 @@ struct desk_event {
 enum {
 	DESK_PREFS_APPEARANCE = 1, DESK_PREFS_GENERAL = 2, DESK_PREFS_CLOCK = 4,
 	DESK_PREFS_KEYBOARD = 8, DESK_PREFS_MOUSE = 16, DESK_PREFS_LABELS = 32,
-	DESK_PREFS_VIEWS = 64, DESK_PREFS_ENERGY = 128
+	DESK_PREFS_VIEWS = 64, DESK_PREFS_ENERGY = 128, DESK_PREFS_REGION = 256,
+	DESK_PREFS_APPLE_MENU = 512, DESK_PREFS_SOUND = 1024
 };
 struct desk_prefs {
 	struct desk_hdr h;

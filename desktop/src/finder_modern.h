@@ -134,19 +134,114 @@ static void marquee_end(View *v)
 /* ------------------------------------------------------- Recents */
 
 static int below_or_at(const char *p, const char *dir) { return !strcmp(p, dir) || below(p, dir); }
-/* ~/.recent holds aliases to the last 30 documents and applications,
- * like System 7.5's Recent Documents folder. */
-static void recent_add(const char *target)
+/* ~/.recent holds aliases to recently opened documents and applications,
+ * like System 7.5's Recent Documents and Recent Applications folders.
+ * ~/.recent/.apps names the aliases that are applications. Apple Menu
+ * Options sets how many of each to keep; the desktop shows them in the
+ * Apple menu's Recent submenus (DESK_RECENT_ITEM). */
+#define RECENTS 64
+typedef struct { char leaf[256]; time_t when; long nsec; int app; } Recent;
+static struct { char link[2][32][FIND_PATH]; int n[2]; uint16_t generation; } recent_menu;
+
+static int recent_newest(const void *a, const void *b)
+{
+	const Recent *x = a, *y = b;
+	if (x->when != y->when) return x->when < y->when ? 1 : -1;
+	return x->nsec < y->nsec ? 1 : x->nsec > y->nsec ? -1 : strcmp(x->leaf, y->leaf);
+}
+
+/* The aliases in ~/.recent, newest first, each marked from .apps. */
+static int recent_scan(Recent *list)
+{
+	char apps[4096] = "", path[FIND_PATH];
+	if (!find_join(path, recents, ".apps")) {
+		int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd >= 0) {
+			ssize_t n = read(fd, apps + 1, sizeof apps - 2);
+			apps[0] = '\n';
+			if (n > 0) apps[n + 1] = 0;
+			close(fd);
+		}
+	}
+	DIR *d = opendir(recents);
+	int count = 0;
+	struct dirent *e;
+	while (d && count < RECENTS && (e = readdir(d))) {
+		struct stat st;
+		if (*e->d_name == '.' || strlen(e->d_name) >= sizeof list->leaf || find_join(path, recents, e->d_name) ||
+		    lstat(path, &st) || !S_ISLNK(st.st_mode))
+			continue;
+		Recent *r = &list[count++];
+		strcpy(r->leaf, e->d_name);
+		r->when = st.st_mtime;
+		r->nsec = st.st_mtim.tv_nsec;
+		char line[260];
+		snprintf(line, sizeof line, "\n%s\n", e->d_name);
+		r->app = strstr(apps, line) != NULL;
+	}
+	if (d) closedir(d);
+	qsort(list, count, sizeof *list, recent_newest);
+	return count;
+}
+
+/* Keep the newest of each kind up to its limit, rewrite .apps and send
+ * the lists to the desktop. */
+static void recent_update(void)
+{
+	if (!*recents) return;
+	Recent list[RECENTS];
+	int count = recent_scan(list), kept[2] = {0, 0};
+	char apps[4096], path[FIND_PATH];
+	size_t used = 0;
+	recent_menu.n[0] = recent_menu.n[1] = 0;
+	recent_menu.generation++;
+	for (int i = 0; i < count; i++) {
+		Recent *r = &list[i];
+		if (find_join(path, recents, r->leaf)) continue;
+		if (kept[r->app] >= prefs_recent_limit(r->app)) {
+			unlink(path);
+			continue;
+		}
+		kept[r->app]++;
+		if (r->app && used + strlen(r->leaf) + 2 < sizeof apps)
+			used += snprintf(apps + used, sizeof apps - used, "%s\n", r->leaf);
+		if (recent_menu.n[r->app] < 32)
+			strcpy(recent_menu.link[r->app][recent_menu.n[r->app]++], path);
+	}
+	if (!find_join(path, recents, ".apps")) {
+		char tmp[FIND_PATH];
+		if (!find_join(tmp, recents, ".apps.new")) {
+			int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+			if (fd >= 0) {
+				int ok = write(fd, apps, used) == (ssize_t)used;
+				close(fd);
+				if (!ok || rename(tmp, path)) unlink(tmp);
+			}
+		}
+	}
+	if (!views->win) return;
+	struct desk_recent_item m = {.h = {DESK_RECENT_ITEM, sizeof m, views->win->id},
+				     .kind = DESK_RECENT_CLEAR, .generation = recent_menu.generation};
+	send(conn.fd, &m, sizeof m, MSG_NOSIGNAL);
+	for (int app = 1; app >= 0; app--)
+		for (int i = 0; i < recent_menu.n[app]; i++) {
+			m.kind = app ? DESK_RECENT_APP : DESK_RECENT_DOC;
+			snprintf(m.name, sizeof m.name, "%s", base(recent_menu.link[app][i]));
+			send(conn.fd, &m, sizeof m, MSG_NOSIGNAL);
+		}
+}
+
+static void recent_add(const char *target, int app)
 {
 	if (!*recents || below_or_at(target, recents) || below_or_at(target, searches)) return;
+	if (!prefs_recent_limit(app)) return;
 	mkdir(recents, 0700);
 	DIR *d = opendir(recents);
 	if (!d) return;
-	char oldest[FIND_PATH] = "", link[FIND_PATH], to[FIND_PATH];
-	time_t when = 0;
-	int count = 0;
+	char link[FIND_PATH], to[FIND_PATH], leaf[300];
 	struct dirent *e;
-	while ((e = readdir(d))) {
+	int found = 0;
+	while (!found && (e = readdir(d))) {
 		struct stat st;
 		if (*e->d_name == '.' || find_join(link, recents, e->d_name) || lstat(link, &st) || !S_ISLNK(st.st_mode))
 			continue;
@@ -157,24 +252,43 @@ static void recent_add(const char *target)
 				/* Opened again: move it to the front. */
 				struct timespec times[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}};
 				utimensat(AT_FDCWD, link, times, AT_SYMLINK_NOFOLLOW);
-				closedir(d);
-				return;
+				snprintf(leaf, sizeof leaf, "%s", e->d_name);
+				found = 1;
 			}
-		}
-		count++;
-		if (!*oldest || st.st_mtime < when) {
-			when = st.st_mtime;
-			strcpy(oldest, link);
 		}
 	}
 	closedir(d);
-	char leaf[300];
 	struct stat st;
-	snprintf(leaf, sizeof leaf, "%s", base(target));
-	if (find_join(link, recents, leaf) || (!lstat(link, &st) && find_free_name(recents, base(target), "alias", leaf)) ||
-	    find_join(link, recents, leaf) || symlink(target, link))
-		return;
-	if (count >= 30 && *oldest) unlink(oldest);
+	if (!found) {
+		snprintf(leaf, sizeof leaf, "%s", base(target));
+		if (find_join(link, recents, leaf) || (!lstat(link, &st) && find_free_name(recents, base(target), "alias", leaf)) ||
+		    find_join(link, recents, leaf) || symlink(target, link))
+			return;
+	}
+	/* Mark an application in .apps before recent_update() reads it. */
+	char path[FIND_PATH];
+	if (app && !find_join(path, recents, ".apps")) {
+		int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd >= 0) {
+			dprintf(fd, "%s\n", leaf);
+			close(fd);
+		}
+	}
+	recent_update();
+}
+
+/* Apple menu > Recent: open the alias as a Dock item is opened. */
+static void recent_open(View *v, int32_t value)
+{
+	int app = value >> 8 & 1, i = value & 0xff;
+	if ((uint16_t)(value >> 16) != recent_menu.generation || i >= recent_menu.n[app]) return;
+	const char *path = recent_menu.link[app][i];
+	Item item = {.shortcut = path};
+	snprintf(item.name, sizeof item.name, "%s", base(path));
+	if (lstat(path, &item.st) || stat(path, &item.st)) { message(v, "The item could not be found."); return; }
+	mac_info(path, &item.st, &item.mac);
+	open_item(v, &item);
+	free(item.mac.icon);
 }
 
 /* ------------------------------------------------------- Search */

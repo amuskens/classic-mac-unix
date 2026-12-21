@@ -110,7 +110,32 @@ typedef struct {
 static char panel_names[MAX_ITEMS][32];
 static int n_panel;
 static Menu panels;
-static int submenu;
+static int submenu, sub_cmd;	/* the submenu's parent: Control Panels or a Recent list */
+static int is_sub(int cmd) { return cmd == CMD_CONTROLS || cmd == CMD_RECENT_APPS || cmd == CMD_RECENT_DOCS; }
+
+/* Apple Menu Options: the Finder's recent items (kind 0 documents, 1
+ * applications). A pick goes back to the Finder by kind and index; the
+ * generation drops picks from a list that has changed meanwhile. */
+#define RECENT_ITEMS 30
+static struct { char name[2][RECENT_ITEMS][32]; int n[2]; uint16_t generation; } recent;
+void wm_recent_item(const struct desk_recent_item *m)
+{
+	if (m->kind == DESK_RECENT_CLEAR) {
+		recent.n[0] = recent.n[1] = 0;
+		recent.generation = m->generation;
+		return;
+	}
+	int k = m->kind == DESK_RECENT_APP;
+	if (m->generation != recent.generation || recent.n[k] >= RECENT_ITEMS) return;
+	char *out = recent.name[k][recent.n[k]++];
+	size_t n = strnlen(m->name, DESK_TITLE_LEN - 1);
+	if (n < 32) {
+		memcpy(out, m->name, n);
+		out[n] = 0;
+	} else
+		snprintf(out, 32, "%.28s...", m->name);
+	for (char *c = out; *c; c++) if ((unsigned char)*c < 32) *c = '?';
+}
 
 static int tcp_name(const char *s)
 {
@@ -951,11 +976,11 @@ static void draw_menu(Rect clip, Menu *m)
 		if (on)
 			gfx_fill(s, ir, platinum() ? C_HILITE : C_BLACK);
 		int left = ir.x0 + 14;
-		if (it->cmd == CMD_CONTROLS) {
+		if (is_sub(it->cmd)) {
 			for (int j = 0; j < 5; j++)
 				gfx_vline(s, ir.x1 - 11 + j, ir.y0 + 4 + j, ir.y0 + 13 - j, on ? C_WHITE : C_BLACK);
 		}
-		if (m == &panels) {
+		if (m == &panels && sub_cmd == CMD_CONTROLS) {
 			panel_icon(s, it->cmd, ir.x0 + 4, ir.y0, on);
 			left = ir.x0 + 26;
 		}
@@ -1304,9 +1329,53 @@ unsigned wm_click_ms(unsigned normal)
 	return !*end && ms >= 100 && ms <= 5000 ? (unsigned)ms : normal;
 }
 
+/* Energy Saver (docs/control-panels.md): after no input for the chosen
+ * time the platform dims the screen, then turns it off. While it is off
+ * nothing is painted or polled and wm_timeout() asks for no wakeup. */
+static struct { uint32_t input; int level, swallow_button, swallow_key; } energy;
+static uint32_t energy_after(int level)
+{
+	if (!desk_prefs.h.type) return 0;
+	int k = desk_prefs.v[level == 1 ? P_DIM : P_BLANK];
+	return (k < 6 ? (level == 1 ? prefs_dim_minutes : prefs_blank_minutes)[k] : 0) * 60000u;
+}
+/* ms until the next level is due (its number in *level), or -1. */
+static int energy_due(uint32_t now, int *level)
+{
+	uint32_t dim = energy_after(1), off = energy_after(2);
+	if (off && dim >= off) dim = 0;
+	int next = energy.level < 1 && dim ? 1 : energy.level < 2 && off ? 2 : 0;
+	if (!next) return -1;
+	*level = next;
+	int32_t d = (int32_t)(energy.input + (next == 1 ? dim : off) - now);
+	return d < 0 ? 0 : d;
+}
+static void energy_set(int level)
+{
+	if (level == energy.level) return;
+	int was = energy.level;
+	energy.level = level;
+	plat_energy(level);
+	if (level || !wm_screen) return;
+	/* Back on: show what was painted meanwhile and poll every Mac now. */
+	if (was == 2)
+		for (int i = 0; i < wm_nwins; i++) wm_wins[i]->next_poll = 0;
+	plat_present(screen_rect());
+}
+/* Any input restarts the timer. Returns 1 if the screen was off. */
+static int energy_wake(void)
+{
+	energy.input = plat_now_ms();
+	int was = energy.level;
+	if (was) energy_set(0);
+	return was == 2;
+}
+int wm_energy_level(void) { return energy.level; }
+
 static int update_menu_clock(uint32_t now);
 void wm_prefs_changed(unsigned groups)
 {
+	if (groups & DESK_PREFS_ENERGY) energy.input = plat_now_ms();
 	if (groups & DESK_PREFS_LABELS)
 		for (int i = 0; i < (int)(sizeof menus / sizeof menus[0]); i++)
 			if (menus[i].title && !strcmp(menus[i].title, "Label"))
@@ -1322,6 +1391,7 @@ void wm_prefs_changed(unsigned groups)
 void wm_init(Surface *screen)
 {
 	wm_screen = screen;
+	energy.input = plat_now_ms();
 	for (int y = 0; y < CURSOR_H; y++) {
 		int l = 0, r = CURSOR_W;
 		while (l < r && arrow[y][l] == '.') l++;
@@ -2231,6 +2301,7 @@ void wm_switch(int dir)
 	wm_select(order[(k + (dir < 0 ? n - 1 : 1)) % n]);
 }
 
+static void apple_menu(void);
 static void menu_open(int i)
 {
 	if (open_menu == i)
@@ -2238,6 +2309,11 @@ static void menu_open(int i)
 	menu_close();
 	if (i == WINMENU)
 		windows_menu_fill();
+	if (i == 0) {
+		/* Rebuild and measure it again: the Recent rows come and go. */
+		apple_menu();
+		layout_menus();
+	}
 	open_menu = i;
 	menu_front_id = wm_front() ? wm_front()->id : 0;
 	Menu *m = &menus[i];
@@ -2300,10 +2376,41 @@ int wm_panel_row(const char *name)
 	return -1;
 }
 
-static void show_panels(Rect parent)
+static void build_recent(int apps)
 {
-	int width = 180;
-	build_panels();
+	panels.n = 0;
+	for (int i = 0; i < recent.n[apps] && i < MAX_ITEMS; i++)
+		panels.items[panels.n++] = (MenuItem){recent.name[apps][i], CMD_RECENT + apps*32 + i, 1};
+}
+
+/* The Apple menu, rebuilt as it opens: Recent submenus follow Apple
+ * Menu Options. */
+static void apple_menu(void)
+{
+	static const MenuItem head[] = {
+		{"About This Computer...", CMD_ABOUT, 1}, {"-", 0, 0}, {"Control Panels", CMD_CONTROLS, 1}};
+	static const MenuItem tail[] = {
+		{"-", 0, 0}, {"Terminal", CMD_TERMINAL, 1}, {"Clock", CMD_CLOCK, 1}, {"Read Me", CMD_README, 1},
+		{"Mac OS", CMD_MACOS, 1}, {"System Profiler...", CMD_PROFILER, 1}};
+	Menu *m = &menus[0];
+	int n = 0;
+	for (unsigned i = 0; i < sizeof head / sizeof head[0]; i++) m->items[n++] = head[i];
+	if (!desk_prefs.h.type || desk_prefs.v[P_SUBMENUS]) {
+		if (prefs_recent_limit(1))
+			m->items[n++] = (MenuItem){"Recent Applications", CMD_RECENT_APPS, recent.n[1] > 0};
+		if (prefs_recent_limit(0))
+			m->items[n++] = (MenuItem){"Recent Documents", CMD_RECENT_DOCS, recent.n[0] > 0};
+	}
+	for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; i++) m->items[n++] = tail[i];
+	m->n = n;
+}
+
+static void show_panels(Rect parent, int cmd)
+{
+	int width = cmd == CMD_CONTROLS ? 180 : 220;
+	sub_cmd = cmd;
+	if (cmd == CMD_CONTROLS) build_panels();
+	else build_recent(cmd == CMD_RECENT_APPS);
 	place_menu(&panels, parent.x1, parent.y0 - 1, width, wm_screen->h - 1);
 	submenu = 1;
 	paint(rect_inset(panels.box, -1));
@@ -2354,7 +2461,7 @@ static void menu_track(uint32_t now)
 	if (k != m->hit) {
 		hide_panels();
 		set_menu_hit(m, k, now);
-		if (k >= 0 && m->items[k].cmd == CMD_CONTROLS) show_panels(item_rect(m, k));
+		if (k >= 0 && is_sub(m->items[k].cmd)) show_panels(item_rect(m, k), m->items[k].cmd);
 	}
 }
 
@@ -2918,6 +3025,7 @@ static void clamp_pointer(int *px, int *py)
 void wm_mouse_abs(int x, int y, uint32_t now)
 {
 	event_now = now;
+	energy_wake();
 	if (magnified) return;
 	clamp_pointer(&x, &y);
 	if (x == wm_ptr_x && y == wm_ptr_y)
@@ -2980,6 +3088,7 @@ static void pan_mac(Win *w, int down, uint32_t now)
 
 void wm_scroll(int lines, uint32_t now)
 {
+	if (energy_wake()) return;
 	if (force_active) { force_event(DESK_EV_SCROLL, 0, lines, 0); return; }
 	if (!lines || startup || private_panel || overview || tracking != TR_NONE || open_menu >= 0)
 		return;
@@ -3406,7 +3515,14 @@ static void flash_finish(void)
 			Win *x = wm_wins[i];
 			wm_move(x, 24 + 26 * (k % 8), MENUBAR_H + TITLE_H + 14 + 22 * (k % 8));
 		}
-	} else if (cmd != CMD_NONE && cmd != CMD_CONTROLS)
+	} else if (cmd >= CMD_RECENT && cmd < CMD_RECENT + 64) {
+		/* The desktop Finder opens it as the user. */
+		int apps = (cmd - CMD_RECENT) / 32, i = (cmd - CMD_RECENT) % 32;
+		Win *f = desktop_window();
+		struct desk_event ev = {.kind = DESK_EV_MENU, .code = F_OPEN_RECENT,
+					.value = (int32_t)recent.generation << 16 | apps << 8 | i};
+		if (f && (f->flags & DESK_WF_FINDER)) plat_event(f, &ev);
+	} else if (cmd != CMD_NONE && !is_sub(cmd))
 		plat_command(cmd);
 }
 
@@ -3429,6 +3545,9 @@ static void flash_step(uint32_t now)
 void wm_button(int button, int down, uint32_t now)
 {
 	event_now = now;
+	/* A click that wakes the screen does nothing else, nor its release. */
+	if (energy_wake() && down) { energy.swallow_button = 1 + button; return; }
+	if (!down && energy.swallow_button == 1 + button) { energy.swallow_button = 0; return; }
 	if (force_active) {
 		if (!button) force_event(down ? DESK_EV_MOUSE_DOWN : DESK_EV_MOUSE_UP, 0, 0, 0);
 		return;
@@ -3624,7 +3743,7 @@ void wm_button(int button, int down, uint32_t now)
 		flash.cmd = active->items[flash.row].cmd;
 		flash.panel = active == &panels;
 		flash.left = menu_flashes();
-		if (wm_effects && flash.cmd != CMD_CONTROLS) flash_step(now);
+		if (wm_effects && !is_sub(flash.cmd)) flash_step(now);
 		else flash_finish();
 		break;
 	}
@@ -3724,6 +3843,12 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 			outline_hide();
 			finder_drag_outline();
 		}
+	}
+	/* So does a key, with its repeats and release. */
+	if (energy_wake() && value) { energy.swallow_key = code; return; }
+	if (energy.swallow_key == code && code) {
+		if (!value) energy.swallow_key = 0;
+		return;
 	}
 	if (force_active) { force_event(DESK_EV_KEY, code, value, mods); return; }
 	/* Match exactly. Control-Option-Command-Escape is MacBox restart. */
@@ -4271,7 +4396,15 @@ static int poll_interval(Win *w, uint32_t now)
 	return delay > budget ? delay : budget;
 }
 
+static int timeout(uint32_t now);
 int wm_timeout(uint32_t now)
+{
+	int level, d = energy_due(now, &level);
+	if (energy.level == 2) return d;
+	int t = timeout(now);
+	return d >= 0 && (t < 0 || d < t) ? d : t;
+}
+static int timeout(uint32_t now)
 {
 	if (private_panel) return 250;
 	if (startup) return startup_left(now);
@@ -4341,6 +4474,9 @@ int wm_timeout(uint32_t now)
 void wm_tick(uint32_t now)
 {
 	event_now = now;
+	int level;
+	if (!energy_due(now, &level)) energy_set(level);
+	if (energy.level == 2) return;
 	if (private_panel) return;
 	if (startup) {
 		if (startup_left(now)) return;

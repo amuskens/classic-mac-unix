@@ -17,6 +17,9 @@ struct desk_prefs desk_prefs;
 #define L DESK_PREFS_LABELS
 #define V DESK_PREFS_VIEWS
 #define E DESK_PREFS_ENERGY
+#define R DESK_PREFS_REGION
+#define AM DESK_PREFS_APPLE_MENU
+#define S DESK_PREFS_SOUND
 const PrefInfo prefs_info[P_COUNT] = {
 	[P_HIGHLIGHT] = {"highlight", 0, PREFS_HIGHLIGHTS-1, A},
 	[P_OTHER_R] = {"highlight.red", 4, 5, A},
@@ -55,6 +58,14 @@ const PrefInfo prefs_info[P_COUNT] = {
 	[P_FOLDER_SIZES] = {"folder.sizes", 0, 1, V},
 	[P_DISK_INFO] = {"disk.info", 0, 1, V},
 	[P_DIM] = {"dim", 0, 5, E},
+	[P_BLANK] = {"display.off", 0, 5, E},
+	[P_DECIMAL] = {"decimal", 0, 1, R},
+	[P_THOUSANDS] = {"thousands", 0, 4, R},
+	[P_DATE_FORMAT] = {"date.format", 0, PREFS_DATE_FORMATS-1, R},
+	[P_SUBMENUS] = {"apple.submenus", 1, 1, AM},
+	[P_RECENT_DOCS] = {"recent.documents", 3, 5, AM},
+	[P_RECENT_APPS] = {"recent.applications", 3, 5, AM},
+	[P_ALERT] = {"alert", 0, PREFS_ALERTS-1, S},
 };
 #undef A
 #undef G
@@ -64,6 +75,9 @@ const PrefInfo prefs_info[P_COUNT] = {
 #undef L
 #undef V
 #undef E
+#undef R
+#undef AM
+#undef S
 
 /* System 7.5 Color: text highlight colours (black text on them). */
 const PrefColor prefs_highlights[PREFS_HIGHLIGHTS] = {
@@ -108,6 +122,15 @@ const char *const prefs_zone_tz[PREFS_ZONES] = {
 const uint16_t prefs_repeat_ms[5] = {250, 150, 90, 50, 33};
 const uint16_t prefs_delay_ms[5] = {0, 900, 600, 400, 250};
 const uint16_t prefs_dim_minutes[6] = {0, 2, 5, 10, 20, 60};
+const uint16_t prefs_blank_minutes[6] = {0, 5, 10, 20, 30, 60};
+const char prefs_decimals[2] = {'.', ','};
+const char prefs_thousands[5] = {',', '.', ' ', '\'', 0};
+const char *const prefs_date_names[PREFS_DATE_FORMATS] = {
+	"21 Dec 2026", "Dec 21, 2026", "2026-12-21", "12/21/2026", "21/12/2026", "21.12.2026"
+};
+/* System 7.5 remembered 10 of each; the Finder kept 30 in all before. */
+const uint8_t prefs_recent_counts[6] = {0, 5, 10, 15, 20, 30};
+const char *const prefs_alert_names[PREFS_ALERTS] = {"Simple Beep", "Chime", "Click", "Droplet", "Two Tone"};
 
 void prefs_defaults(struct desk_prefs *p)
 {
@@ -273,3 +296,87 @@ void prefs_clock_label(const struct tm *tm, char out[6])
 	memcpy(out, text + skip, 6 - skip);
 	out[5] = 0;
 }
+
+static int slot(int k)
+{
+	return desk_prefs.h.type && k < P_COUNT ? desk_prefs.v[k] : prefs_info[k].def;
+}
+
+void prefs_format_date(const struct tm *tm, char *out, int size)
+{
+	static const char months[12][4] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+					   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+	unsigned d = (unsigned)tm->tm_mday % 32, m = (unsigned)tm->tm_mon % 12, y = (unsigned)(tm->tm_year + 1900) % 10000;
+	switch (slot(P_DATE_FORMAT)) {
+	case 1: snprintf(out, size, "%s %u, %u", months[m], d, y); break;
+	case 2: snprintf(out, size, "%04u-%02u-%02u", y, m + 1, d); break;
+	case 3: snprintf(out, size, "%02u/%02u/%04u", m + 1, d, y); break;
+	case 4: snprintf(out, size, "%02u/%02u/%04u", d, m + 1, y); break;
+	case 5: snprintf(out, size, "%02u.%02u.%04u", d, m + 1, y); break;
+	default: snprintf(out, size, "%02u %s %u", d, months[m], y); break;
+	}
+}
+
+void prefs_format_time(const struct tm *tm, int seconds, char *out, int size)
+{
+	unsigned h = (unsigned)tm->tm_hour % 24, m = (unsigned)tm->tm_min % 60, s = (unsigned)tm->tm_sec % 61;
+	char sec[8] = "";
+	if (seconds) snprintf(sec, sizeof sec, ":%02u", s);
+	if (slot(P_CLOCK24)) snprintf(out, size, "%02u:%02u%s", h, m, sec);
+	else snprintf(out, size, "%u:%02u%s %s", h % 12 ? h % 12 : 12, m, sec, h < 12 ? "AM" : "PM");
+}
+
+void prefs_format_number(unsigned long long n, char *out, int size)
+{
+	char digits[24], text[40];
+	int len = snprintf(digits, sizeof digits, "%llu", n), k = 0;
+	char sep = prefs_thousands[slot(P_THOUSANDS) % 5];
+	for (int i = 0; i < len; i++) {
+		if (sep && i && (len - i) % 3 == 0) text[k++] = sep;
+		text[k++] = digits[i];
+	}
+	text[k] = 0;
+	snprintf(out, size, "%s", text);
+}
+
+char prefs_decimal(void) { return prefs_decimals[slot(P_DECIMAL) & 1]; }
+
+int prefs_recent_limit(int apps)
+{
+	int k = slot(apps ? P_RECENT_APPS : P_RECENT_DOCS);
+	return prefs_recent_counts[k < 6 ? k : 3];
+}
+
+/* Triangle and square waves at 22,050 Hz with a linear decay: cheap on a
+ * 68030 and recognisable on the Quadra speaker. */
+static int tri(unsigned i, unsigned hz, int amp)
+{
+	unsigned p = i * hz % 22050;			/* phase in 1/22050 cycles */
+	int t = (int)(p < 11025 ? p : 22050 - p) - 5512;	/* -5512..5513 */
+	return t * amp / 5513;
+}
+int prefs_alert_sample(int k, unsigned i)
+{
+	static const uint16_t length[PREFS_ALERTS] = {3300, 8800, 330, 3300, 6600};
+	if (k < 0 || k >= PREFS_ALERTS || i >= length[k]) return -1;
+	int left = length[k] - i, amp = 90 * left / length[k], v;
+	switch (k) {
+	case 1:	/* Chime: two notes, a fifth apart */
+		v = tri(i, i < 4400 ? 1047 : 1568, amp);
+		break;
+	case 2:	/* Click: a few cycles of a square wave */
+		v = (i / 11) & 1 ? amp : -amp;
+		break;
+	case 3:	/* Droplet: a falling pitch */
+		v = tri(i, 1800 - i * 1200 / 3300, amp);
+		break;
+	case 4:	/* Two Tone */
+		v = tri(i, i < 3300 ? 880 : 660, amp);
+		break;
+	default:	/* Simple Beep: a short square wave near 1 kHz */
+		v = (i * 1000 / 11025) & 1 ? amp / 2 : -amp / 2;
+		break;
+	}
+	return 128 + v;
+}
+_Static_assert(P_COUNT <= DESK_PREF_SLOTS, "desk_prefs has room for every slot");

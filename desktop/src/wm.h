@@ -69,8 +69,10 @@ enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
        CMD_REMOTE, CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_AUDIO,
        CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_STARTUP_DISK, CMD_MISSION, CMD_DOCK,
+       CMD_RECENT_APPS, CMD_RECENT_DOCS, /* Apple menu submenus */
        CMD_PREFS = 80 /* + PANEL_* (panels.h) */,
-       CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */ };
+       CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
+       CMD_RECENT = 300 /* + 32 * (1 for applications) + index (handled in wm.c) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
 extern int wm_nwins;
@@ -140,6 +142,7 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now);
 int wm_switch_order(Win **out, int max, int *nmacs);
 void wm_switch(int dir);		/* Command-Tab: +1 next, -1 previous */
 int wm_timeout(uint32_t now);		/* ms until wm_tick() is due, -1 = never */
+int wm_energy_level(void);		/* 0 on, 1 dimmed, 2 off */
 void wm_tick(uint32_t now);
 
 /* A server-owned window showing wrapped text. */
@@ -159,9 +162,14 @@ void plat_command(int cmd);
 int plat_copy_text(const char *text, size_t n);
 const uint8_t *plat_paste_text(size_t *n);
 void wm_panel_item(const struct desk_apple_item *item);
+/* DESK_RECENT_ITEM from the desktop Finder: the Recent submenus. */
+void wm_recent_item(const struct desk_recent_item *item);
 void wm_open_panel(const char *name);
 void plat_panel_open(const char *name);
 void plat_present(Rect r);
+/* Energy Saver: 0 normal, 1 dim, 2 off. The platform keeps the screen
+ * dark until it is called with 0, then wm presents the whole screen. */
+void plat_energy(int level);
 int plat_startup_palette(const uint8_t (*rgb)[3]);
 uint32_t plat_now_us(void);
 uint32_t plat_now_ms(void);
