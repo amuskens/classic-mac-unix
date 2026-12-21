@@ -86,6 +86,7 @@ using std::vector;
 
 extern int PtySpawnShell(int rows, int cols, pid_t *pid, char *slave, size_t slave_len);	// pty_macbox.cpp
 extern void RtbPrepare(void);		// rtb_macbox.cpp: the Remote Toolbox socket, made while root
+extern void NetMacboxPrepare(void);	// net_macbox.cpp: the AppleTalk tap, made while root
 extern int RtbListenFd(void);
 extern const char *RtbSocketPath(void);	// its path ("" if none)
 extern void VideoInputGrab(bool on);	// video_fbdev.cpp: macbox's exclusive hold on the keyboard and mouse
@@ -2125,6 +2126,11 @@ void MacboxSandboxInit(int argc, char **argv)
 	}
 	for (size_t i = 0; i < sd.size(); i++) close(sd[i]);
 	sd.clear();
+
+	// The AppleTalk tap (net_macbox.cpp): /dev/net/tun and the interface
+	// set-up need root, so before Landlock, and after the Terminal helper
+	// was forked, so the shells never hold it (docs/appletalk.md)
+	NetMacboxPrepare();
 
 	if (want_landlock) landlock_macbox();
 	if (share_fd >= 0) { close(share_fd); share_fd = -1; }

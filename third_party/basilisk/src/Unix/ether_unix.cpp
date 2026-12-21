@@ -66,6 +66,9 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <sched.h>			// macbox: sched_yield() in rx_gate()
+#ifdef MACBOX
+#include "atalk_frame.h"		// macbox: AppleTalk frames go to a tap (docs/appletalk.md)
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <signal.h>
@@ -199,6 +202,15 @@ static const uint32 rx_gate_tcp_max_usec = 200000;	// last resort for TCP segmen
 static const uint32 rx_gate_late_usec = 100000;	// transmit this long ago: relaxed
 volatile uint32 ether_stat_gate_wait, ether_stat_gate_timeout;	// sampler
 volatile uint32 ether_stat_gate_strict, ether_stat_gate_tcp;	// frames per class
+volatile uint32 ether_stat_at_tx, ether_stat_at_rx, ether_stat_at_drop;	// AppleTalk tap
+
+// macbox: the Mac's AppleTalk link (net_macbox.cpp), -1 if none
+#ifdef MACBOX
+extern int macbox_atalk_fd(void);
+#else
+static int macbox_atalk_fd(void) { return -1; }
+static int macbox_atalk_frame(const uint8 *, int) { return 0; }
+#endif
 
 static uint16 get16(const uint8 *p) { return (p[0] << 8) | p[1]; }
 
@@ -246,6 +258,19 @@ static void trace_frame(const char *dir, const uint8 *p, int len)
 			ADD("%s %d -> %d", proto == 6 ? "TCP" : "UDP", get16(ip + hl), get16(ip + hl + 2));
 		else
 			ADD("proto %d", proto);
+	} else if (macbox_atalk_frame(p, len) == 1 && avail >= 8 + 13) {
+		// DDP (long header): addresses, sockets and type
+		const uint8 *d = p + 22;
+		ADD("DDP %u.%u:%u -> %u.%u:%u type %u len %u", get16(d + 6), d[9], d[11], get16(d + 4), d[8], d[10],
+			d[12], get16(d) & 0x3ff);
+		if (d[12] == 3 && (get16(d) & 0x3ff) >= 13 + 8)
+			ADD(" ATP %s tid %u pap %u", (d[13] & 0xc0) == 0x40 ? "TReq" : (d[13] & 0xc0) == 0x80 ? "TResp" : "TRel",
+				get16(d + 15), d[18]);
+	} else if (macbox_atalk_frame(p, len) == 2 && avail >= 8 + 28) {
+		const uint8 *a = p + 22;
+		int fn = get16(a + 6);
+		ADD("AARP %s %u.%u -> %u.%u", fn == 1 ? "request" : fn == 2 ? "response" : fn == 3 ? "probe" : "?",
+			get16(a + 15), a[17], get16(a + 25), a[27]);
 	} else
 		ADD("type 0x%04x", type);
 #undef ADD
@@ -1019,11 +1044,22 @@ static int16 ether_do_write(uint32 arg)
 		// block the Mac thread.
 		if (net_trace)
 			trace_frame(in_ether_irq ? "tx (rx irq)" : "tx", packet, len);
+		// macbox: AppleTalk to its tap, everything else to slirp
+		// (docs/appletalk.md). macpapd answers as fast as slirp does, so
+		// the same receive gate bookkeeping applies.
+		int at_fd = macbox_atalk_fd();
+		bool atalk = at_fd >= 0 && macbox_atalk_frame(packet, len);
 		// Receive gate bookkeeping (receive_func()): the stamps are taken
 		// after send() returns, because on a single CPU the slirp thread
 		// can run (and answer) inside send().
 		tx_seq++;
-		ssize_t sent = send(slirp_input_fds[1], packet, len, MSG_DONTWAIT);
+		ssize_t sent = atalk ? write(at_fd, packet, len) : send(slirp_input_fds[1], packet, len, MSG_DONTWAIT);
+		if (atalk) {
+			if (sent == len)
+				ether_stat_at_tx++;
+			else
+				ether_stat_at_drop++;
+		}
 		last_tx_progress = macbox_mac_progress();
 		last_tx_irqs = macbox_mac_irqs();
 		last_tx_ticks = macbox_tick_count();
@@ -1141,6 +1177,12 @@ void *slirp_receive_func(void *arg)
 		FD_SET(in_fd, &rfds);
 		if (in_fd > nfds)
 			nfds = in_fd;
+		const int at_fd = macbox_atalk_fd();	// macbox: AppleTalk tap
+		if (at_fd >= 0) {
+			FD_SET(at_fd, &rfds);
+			if (at_fd > nfds)
+				nfds = at_fd;
+		}
 		if (timeout < 0)		// nothing pending: wake once a second at most
 			timeout = 1000000;
 		struct timeval tv;
@@ -1154,6 +1196,23 @@ void *slirp_receive_func(void *arg)
 		}
 		bool from_mac = n > 0 && FD_ISSET(in_fd, &rfds);
 		FD_CLR(in_fd, &rfds);
+		bool from_tap = at_fd >= 0 && n > 0 && FD_ISSET(at_fd, &rfds);
+		if (at_fd >= 0)
+			FD_CLR(at_fd, &rfds);
+
+		// macbox: AppleTalk frames from the tap join the Mac's receive
+		// queue (and its gate) like slirp's output. Only AppleTalk: the
+		// kernel may put other frames on the tap (none are expected).
+		if (from_tap) {
+			uint8 frame[1516];
+			ssize_t len;
+			for (int i = 0; i < 64 && (len = read(at_fd, frame, sizeof(frame))) > 0; i++) {
+				if (!macbox_atalk_frame(frame, len))
+					continue;
+				ether_stat_at_rx++;
+				slirp_output(frame, len);
+			}
+		}
 
 		// Sockets and TCP timers first (the fd sets are only valid for the
 		// sockets that existed at slirp_select_fill time) ...

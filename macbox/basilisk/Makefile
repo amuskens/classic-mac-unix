@@ -58,6 +58,8 @@ $(OBJ)/%.o: $(B)/dummy/%.cpp config.h
 # ether_unix.cpp includes libslirp.h and ctl.h; nothing else needs slirp/
 $(OBJ)/ether_unix.o: CXXFLAGS += -I$(B)/slirp
 $(OBJ)/ether_unix.o: $(B)/slirp/libslirp.h $(B)/slirp/ctl.h
+# AppleTalk frames to the atmacN tap (docs/appletalk.md)
+$(OBJ)/ether_unix.o $(OBJ)/net_macbox.o: atalk_frame.h
 $(OBJ)/slirp/%.o: $(B)/slirp/%.c config.h $(SLIRP_H)
 	@mkdir -p $(OBJ)/slirp
 	$(CC) $(CPUFLAGS) $(OPT) -g -fno-strict-aliasing -I. -I$(B)/slirp $(SLIRP_DEFS) -w -c $< -o $@
