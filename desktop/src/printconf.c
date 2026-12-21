@@ -351,7 +351,7 @@ int printconf_user_format(const PrintUser *u, char *out, int size)
 }
 
 /* ------------------------------------------------------- the protocol */
-static const char *const states[] = {"Waiting", "Printing", "Done", "Failed"};
+static const char *const states[] = {"Sending", "Waiting", "Printing", "Failed"};
 const char *printconf_state(uint32_t s) { return s < 4 ? states[s] : "Busy"; }
 
 static int put(int fd, const char *type, const void *body, uint32_t len)

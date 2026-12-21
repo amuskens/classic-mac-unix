@@ -168,7 +168,8 @@ static void test_protocol(void)
 	MpItem jobs[MP_JOBS];
 	int n = printconf_list(sv[0], jobs, MP_JOBS);
 	CHECK(n == 3 && jobs[0].id == 10 && !strcmp(jobs[0].name, "Job 0") && !strcmp(jobs[1].name, "Bad?name") &&
-	      !strcmp(printconf_state(jobs[1].state), "Printing") && jobs[2].pages == 4, "LIST collects ITEMs until END");
+	      !strcmp(printconf_state(jobs[1].state), "Waiting") &&
+	      !strcmp(printconf_state(jobs[2].state), "Printing") && jobs[2].pages == 4, "LIST collects ITEMs until END");
 	CHECK(printconf_list(sv[0], jobs, 2) == 2, "LIST keeps at most max jobs");
 	CHECK(printconf_cancel(sv[0], 11) == 0, "CNCL answered OK");
 	CHECK(printconf_cancel(sv[0], 12) < 0, "CNCL answered ERR");

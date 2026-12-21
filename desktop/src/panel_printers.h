@@ -243,7 +243,7 @@ static int printers_controls(Open *o, UiControl *c)
 		c[n++] = (UiControl){PR_REFRESH, UI_BUTTON, rect_make(16, 214, 90, 24), "Refresh"};
 		c[n++] = (UiControl){PR_CANCEL, UI_BUTTON, rect_make(114, 214, 100, 24), "Cancel Job",
 				     .flags = pr.running && pr.job >= 0 && pr.job < pr.njobs &&
-					      pr.jobs[pr.job].state < MP_DONE ? 0 : UI_DISABLED};
+					      pr.jobs[pr.job].state <= MP_FAILED ? 0 : UI_DISABLED};
 	}
 	return n;
 }
