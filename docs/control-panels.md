@@ -229,6 +229,32 @@ Slow producers can cause gaps. This output path supports neither
 physical microphone capture nor direct Mac application register access.
 The `copland-audio` boot option selects the QEMU bridge instead.
 
+To find where choppy sound loses samples, play a sustained sound and
+read three sets of counters twice, a known time apart. All count from
+start and wrap at 2^32, so subtract the readings.
+
+- **MacBox** (`kill -USR2 PID`, the line `sound:` in
+  `/var/log/macbox.log`): `pulls` are 60 Hz Sound Manager pulls while a
+  source plays. `late` counts pulls more than 1.5 periods after the last,
+  `missed blocks` the periods they skipped, `max gap` the worst gap.
+  `empty` and `partial` are pulls that produced no or fewer than 368
+  frames. `sent` blocks reached the desktop socket, `refused` did not.
+- **Desktop** (`kill -USR1 $(pidof desk)`, the line `sound:` in
+  `desk.log`): `mixed` guest blocks, `dropped (queue full)` blocks
+  arriving while a Mac already had three queued, `gaps` mixer ticks
+  without a block right after one with a block, `late ticks` more than
+  17 ms behind the sample clock (`max` the worst), `resyncs` clock resets
+  after 50 ms behind. `written` and `refused` are blocks the driver took
+  or refused with EAGAIN.
+- **Driver** (`grep . /sys/module/quadra_pcm/parameters/*`): `ticks`
+  timer runs while playing, `late_ticks` and `lost_jiffies` runs that
+  came more than one jiffy late, `starved_ticks` and `short_samples`
+  runs that found too few samples queued (each stream end counts once),
+  `rejected` full-queue writes, `max_queued` the deepest queue.
+
+Late MacBox pulls with few desktop gaps point at the Mac thread,
+desktop late ticks at desk, and driver late ticks at the kernel timer.
+
 After building an HDA, run
 `python3 tools/desktop/quadra-sound-test.py PATH/HD30_512.hda` with
 the matching `build.log` beside it and matching kernel in `out/vmlinux`.

@@ -318,6 +318,21 @@ int main(void)
 	sound_tick(now_ms());
 	assert(read(fd[0], block, PACKET) == DESK_FRAMES);
 	for (int i = 0; i < DESK_FRAMES; i++) assert(block[i] == 128);
+	/* SIGUSR1 counters: a fourth queued block is dropped, the device
+	 * takes one block a tick, and the first empty tick is one gap. */
+	unsigned full = sound.st.full, written = sound.st.written, gaps = sound.st.gaps;
+	sound.test = sound.mute = 0;
+	for (int i = 0; i < 4; i++) sound_packet(&a, &left);
+	assert(sound.st.full == full + 1 && a.queued == 3);
+	for (int i = 0; i < 3; i++) {
+		sound.next = 0;
+		sound_tick(now_ms());
+		assert(read(fd[0], block, PACKET) == DESK_FRAMES);
+	}
+	assert(sound.st.written == written + 3 && sound.st.gaps == gaps && sound.streaming);
+	sound.next = 0;
+	sound_tick(now_ms());
+	assert(sound.st.gaps == gaps + 1 && !sound.streaming);
 	close(fd[0]);
 	close(fd[1]);
 	quadra_pcm = -1;

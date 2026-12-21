@@ -2498,6 +2498,11 @@ static void dump_stats(void)
 		if (clients[i])
 			LOG("  client %s pid %d rss %ld K dropped %u", clients[i]->name, clients[i]->pid,
 			    rss_kb(clients[i]->pid), clients[i]->dropped);
+	LOG("  sound: %s, %u guest blocks mixed, %u dropped (queue full), %u gaps, %u late ticks"
+	    " (max %u ms), %u resyncs, device %u written %u refused",
+	    quadra_pcm >= 0 ? "Quadra speaker" : sound.fd >= 0 ? "QEMU bridge" : "no output",
+	    sound.st.mixed, sound.st.full, sound.st.gaps, sound.st.late, sound.st.max_late,
+	    sound.st.resync, sound.st.written, sound.st.refused);
 	LOG("  launch boosts: %u started, %u shown, %u timed out, %u closed unshown, %u switched off",
 	    launch_boosts.started, launch_boosts.shown, launch_boosts.timeout, launch_boosts.gone, launch_boosts.off);
 }

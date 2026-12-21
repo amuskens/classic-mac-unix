@@ -9,8 +9,9 @@
 #include "prefs.h"
 #include "snapshot.h"
 #include "../../desktop/src/deskproto.h"
+#include <time.h>
 
-extern void DeskPlayback(const desk_pcm &);
+extern bool DeskPlayback(const desk_pcm &);
 extern int InstallSoundDriver(uint32 *);
 static const uint32 rate = 22050u << 16;
 static uint32 volume = 0x01000100, speaker = 0x01000100;
@@ -21,6 +22,49 @@ static bool registered, attempted, paused;
 static const unsigned slots = 8;
 static desk_pcm input[slots];
 static unsigned head, tail;
+
+// Playback counters for the SIGUSR2 sample (SoundReport). Only the Mac
+// thread writes them. A stream is pulled once per 60 Hz interrupt, so a
+// gap between pulls longer than one period is a block the Sound Manager
+// never produced: the desktop and driver run dry however they schedule.
+static struct {
+	uint32 pulls, late, missed, empty, partial, sent, refused;
+	uint32 max_gap_us, last_gap_us;
+	uint64 last_ns;
+} play;
+
+static uint64 audio_ns()
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64)t.tv_sec * 1000000000u + t.tv_nsec;
+}
+
+static void count_pull()
+{
+	const uint64 period = 1000000000u / 60;
+	uint64 now = audio_ns();
+	play.pulls++;
+	if (play.last_ns) {
+		uint64 gap = now - play.last_ns;
+		play.last_gap_us = (uint32)(gap / 1000);
+		if (play.last_gap_us > play.max_gap_us) play.max_gap_us = play.last_gap_us;
+		if (gap > period * 3 / 2) {
+			play.late++;
+			play.missed += (uint32)((gap + period / 2) / period) - 1;
+		}
+	}
+	play.last_ns = now;
+}
+
+// Called from the SIGUSR2 sampler on the Mac thread: no locks needed.
+int SoundReport(char *buf, int size)
+{
+	return snprintf(buf, size, "  sound: %s pulls %u late %u missed blocks %u (max gap %u us, last %u us)"
+		" empty %u partial %u sent %u refused %u\n",
+		AudioStatus.num_sources > 0 ? "playing" : "idle", play.pulls, play.late, play.missed,
+		play.max_gap_us, play.last_gap_us, play.empty, play.partial, play.sent, play.refused);
+}
 
 static bool in_ram(uint32 p, uint32 n)
 {
@@ -175,7 +219,9 @@ void AudioInterrupt()
 		record_tick();
 		block.capture = read_pb != 0;
 	}
+	if (AudioStatus.num_sources <= 0) play.last_ns = 0;
 	if (AudioStatus.num_sources > 0 && AudioStatus.mixer && in_ram(audio_data, SIZEOF_adat)) {
+		count_pull();
 		M68kRegisters r = {};
 		r.a[0] = audio_data + adatStreamInfo;
 		r.a[1] = AudioStatus.mixer;
@@ -184,6 +230,8 @@ void AudioInterrupt()
 		if (in_ram(info, scd_buffer + 4) && !muted && !speaker_muted) {
 			uint32 n = ReadMacInt32(info + scd_sampleCount), p = ReadMacInt32(info + scd_buffer);
 			if (n > DESK_FRAMES) n = DESK_FRAMES;
+			if (!n) play.empty++;
+			else if (n < DESK_FRAMES) play.partial++;
 			if (n && in_ram(p, n)) {
 				block.frames = n;
 				Mac2Host_memcpy(block.samples, p, n);
@@ -197,7 +245,8 @@ void AudioInterrupt()
 	}
 	if (block.frames || block.capture) {
 		block.h = {DESK_PCM, sizeof block, 0};
-		DeskPlayback(block);
+		if (DeskPlayback(block)) play.sent += block.frames != 0;
+		else play.refused += block.frames != 0;
 	}
 }
 
