@@ -1329,7 +1329,7 @@ static void tests(void)
 		      "frame format $0, vector offset $80, PC = next instruction");
 		check(getpid() == pid, "system calls from host code still work");
 		do_trap5();
-		check(trap_count == 2 && last_fv == 0x0101, "TRAP #5 -> vbr[37]");
+		check(trap_count == 2 && last_fv == 0x0094, "TRAP #5 -> vbr[37]");
 		check(v->n_trap >= 2, "kernel counter n_trap");
 		vectors[32] = 0;
 		expect_trap_sigill = 1;
