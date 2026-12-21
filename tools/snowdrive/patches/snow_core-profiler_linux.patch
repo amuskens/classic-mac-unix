@@ -1,0 +1,186 @@
+diff -ruN -x scc.rs a/core/src/cpu_m68k/cpu.rs b/core/src/cpu_m68k/cpu.rs
+--- a/core/src/cpu_m68k/cpu.rs	2026-12-21 20:03:27
++++ b/core/src/cpu_m68k/cpu.rs	2026-12-21 20:07:10
+@@ -278,6 +278,26 @@
+     pub pc: Address,
+ }
+ 
++/// Event counters for snow-bench (patches/snow_core-cpu-stats.patch):
++/// exceptions taken by vector number (interrupts included, by their
++/// vector) and loads of the CPU root pointer (address space switches).
++#[derive(Clone, Debug, Default)]
++pub struct CpuStats {
++    pub exceptions: Vec<u64>,
++    pub crp_loads: u64,
++    pub pflushes: u64,
++}
++
++impl CpuStats {
++    #[inline(always)]
++    pub fn exception(&mut self, vector: Address) {
++        if self.exceptions.len() < 256 {
++            self.exceptions.resize(256, 0);
++        }
++        self.exceptions[((vector >> 2) & 0xFF) as usize] += 1;
++    }
++}
++
+ /// Motorola 680x0
+ #[derive(Serialize, Deserialize)]
+ pub struct CpuM68k<
+@@ -292,6 +312,10 @@
+     /// Exception occured this step
+     pub step_exception: bool,
+ 
++    /// Event counters (snow-bench)
++    #[serde(skip)]
++    pub stats: CpuStats,
++
+     /// Trace exception must be inhibited after this instruction
+     step_inhibit_trace: bool,
+ 
+@@ -415,6 +439,7 @@
+             prefetch: VecDeque::with_capacity(3),
+             step_ea_addr: None,
+             step_exception: false,
++            stats: CpuStats::default(),
+             step_inhibit_trace: false,
+             step_ea_load: None,
+             decode_cache: empty_decode_cache(),
+@@ -978,6 +1003,7 @@
+ 
+     /// Raises an IRQ to be executed next
+     fn raise_irq(&mut self, level: u8, vector: Address) -> Result<()> {
++        self.stats.exception(vector);
+         let start_cycles = self.cycles;
+         let saved_sr = self.regs.sr.sr();
+ 
+@@ -1056,6 +1082,7 @@
+         vector: Address,
+         details: Option<Group0Details>,
+     ) -> Result<()> {
++        self.stats.exception(vector);
+         let start_cycles = self.cycles;
+         let mut saved_sr = self.regs.sr.sr();
+ 
+diff -ruN -x scc.rs a/core/src/cpu_m68k/pmmu/ops.rs b/core/src/cpu_m68k/pmmu/ops.rs
+--- a/core/src/cpu_m68k/pmmu/ops.rs	2026-12-21 20:03:27
++++ b/core/src/cpu_m68k/pmmu/ops.rs	2026-12-21 20:04:51
+@@ -37,6 +37,7 @@
+             self.op_pload(instr, extword)
+         } else if extword & 0b1110_0011_0000_0000 == 0b0010_0000_0000_0000 {
+             // PFLUSH
++            self.stats.pflushes += 1;
+             self.pmmu_cache_invalidate();
+             Ok(())
+         } else if extword == 0b1010_0000_0000_0000 {
+@@ -272,6 +273,7 @@
+                 self.write_ea_sz::<8>(instr, instr.get_op2(), self.regs.pmmu.crp.0.to_be_bytes())?;
+             }
+             (0b011, false) => {
++                self.stats.crp_loads += 1;
+                 self.regs.pmmu.crp.0 =
+                     DoubleLong::from_be_bytes(self.read_ea_sz::<8>(instr, instr.get_op2())?);
+             }
+diff -ruN -x scc.rs a/core/src/emulator/mod.rs b/core/src/emulator/mod.rs
+--- a/core/src/emulator/mod.rs	2026-12-21 20:03:27
++++ b/core/src/emulator/mod.rs	2026-12-21 20:05:23
+@@ -19,7 +19,7 @@
+ use strum::IntoEnumIterator;
+ 
+ use crate::bus::{Address, Bus, InspectableBus};
+-use crate::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
++use crate::cpu_m68k::cpu::{CpuStats, HistoryEntry, SystrapHistoryEntry};
+ use crate::cpu_m68k::{CpuM68000, CpuM68020Fpu, CpuM68020Pmmu, CpuM68030Fpu};
+ use crate::debuggable::{Debuggable, DebuggableProperties};
+ #[cfg(feature = "savestates")]
+@@ -171,6 +171,7 @@
+         fn scsi(&self) -> &ScsiController { bus.scsi }
+         fn scc(&self) -> &Scc { bus.scc }
+         fn cpu_regs(&self) -> &RegisterFile { regs }
++        fn cpu_stats(&self) -> &CpuStats { stats }
+         fn ram(&self) -> &[u8] { bus.ram }
+         fn ram_dirty(&self) -> &BitSet { bus.ram_dirty }
+     }
+@@ -878,6 +879,18 @@
+         self.profiler.take().map(|p| p.samples)
+     }
+ 
++    /// Event counters since power-on (snow-bench): exceptions by vector,
++    /// CRP loads, PFLUSHes, and the cycle count they were read at.
++    pub fn cpu_stats(&self) -> (CpuStats, Ticks) {
++        (self.config.cpu_stats().clone(), self.config.cpu_cycles())
++    }
++
++    /// Queue bytes on an SCC channel's receiver at this point in emulated
++    /// time (snow-bench: commands to a guest shell without host timing).
++    pub fn serial_push(&mut self, ch: crate::mac::scc::SccCh, data: &[u8]) {
++        self.config.scc_mut().push_rx(ch, data);
++    }
++
+     /// A copy of guest RAM (for locating code the profile sampled).
+     pub fn ram_snapshot(&self) -> Vec<u8> {
+         self.config.ram().to_vec()
+@@ -899,8 +912,16 @@
+         p.next = now + j;
+         let regs = self.config.cpu_regs();
+         let (pc, sr, sp, a6) = (regs.pc, regs.sr.0, regs.read_a::<u32>(7), regs.a[6]);
++        // Linux view (snow-bench): the raw PC, the supervisor stack (in
++        // user mode the top of the current task's kernel stack) and the
++        // root pointer, which tells one address space from another.
++        let (isp, crp) = (regs.isp, regs.pmmu.crp.0 as u32);
+         let p = self.profiler.take().unwrap();
+-        let sample = profile::take_sample(&mut self.config, &p, now, pc, sr, sp, a6);
++        let mut sample = profile::take_sample(&mut self.config, &p, now, pc, sr, sp, a6);
++        sample.raw_pc = pc;
++        sample.isp = isp;
++        sample.crp = crp;
++        sample.task = profile::linux_task(self.config.ram(), isp);
+         let mut p = p;
+         p.samples.push(sample);
+         self.profiler = Some(p);
+diff -ruN -x scc.rs a/core/src/emulator/profile.rs b/core/src/emulator/profile.rs
+--- a/core/src/emulator/profile.rs	2026-12-21 20:03:27
++++ b/core/src/emulator/profile.rs	2026-12-21 20:03:44
+@@ -52,8 +52,22 @@
+     pub sp: Address,
+     pub a6: Address,
+     pub frames: Vec<ProfileFrame>,
++    /// Linux view (snow-bench): PC as the CPU had it (not canonicalised),
++    /// ISP, the low word of CRP (the page table root) and the task_struct
++    /// pointer from thread_info at the base of the 8 KB kernel stack.
++    pub raw_pc: Address,
++    pub isp: Address,
++    pub crp: u32,
++    pub task: u32,
+ }
+ 
++/// The `task` field of the m68k thread_info at the base of the kernel
++/// stack that `isp` is in (THREAD_SIZE 8 KB). Kernel virtual addresses
++/// are physical ones on a Mac with RAM at 0, so this reads RAM directly.
++pub fn linux_task(ram: &[u8], isp: Address) -> u32 {
++    ram_long(ram, isp.wrapping_sub(1) & !0x1FFF).unwrap_or(0)
++}
++
+ pub struct Profiler {
+     pub interval: Ticks,
+     pub next: Ticks,
+@@ -174,6 +188,11 @@
+ ) -> ProfileSample {
+     let macii = m.macii();
+     let mut frames = Vec::new();
++    // STACK-BYTES 0: no Mac OS stack walk at all (a Linux guest's low
++    // memory is not Mac OS's, so CurStackBase and the A6 chain mean nothing).
++    if p.stack_bytes == 0 {
++        return ProfileSample { cycles, pc: canon(macii, pc), sr, sp, a6, frames, raw_pc: pc, isp: 0, crp: 0, task: 0 };
++    }
+     let stack_base = ram_long(m.ram(), 0x908).map(|b| b & 0x00FF_FFFF).unwrap_or(0);
+     let sp_c = sp & 0x00FF_FFFF;
+     let mut end = sp_c.saturating_add(p.stack_bytes);
+@@ -241,5 +260,5 @@
+         link = next;
+         n += 1;
+     }
+-    ProfileSample { cycles, pc: canon(macii, pc), sr, sp, a6, frames }
++    ProfileSample { cycles, pc: canon(macii, pc), sr, sp, a6, frames, raw_pc: pc, isp: 0, crp: 0, task: 0 }
+ }
