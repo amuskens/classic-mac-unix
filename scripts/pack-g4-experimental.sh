@@ -28,6 +28,8 @@ cd "$root/common"
 install "$src/init" init
 install "$src/g4-info" "$src/classic/classic" usr/bin/
 install "$out/probe/init" usr/bin/kvm-smoke
+# Optional static kexec for loading test kernels over SSH on lab boots.
+if [ -x /work/kexec-ppc ]; then install /work/kexec-ppc usr/bin/kexec; fi
 install /work/g4test-bin/desk usr/bin/desk
 cp -r "$lab/classic"/{keymaps,lib} opt/classic/
 install "$out/viewer" opt/classic/
@@ -51,6 +53,8 @@ install "$out/ppcfuse" opt/classic/
 cp -a "$root/common" "$root/photo"
 cd "$root/photo"
 cp "$lab/photoshop5"/{92,cd92} opt/classic/
+# Optional machine state saved under KVM on the Quicksilver.
+if [ -s "$lab/photoshop5/92kvm" ]; then cp "$lab/photoshop5/92kvm" opt/classic/; fi
 pack photo
 
 cd "$root/common"

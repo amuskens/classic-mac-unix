@@ -14,9 +14,9 @@ cleanup() {
     if [ -f "$scratch/fpimpl" ]; then cp "$scratch/fpimpl" "$qemu/target/ppc/translate/fp-impl.c.inc"; fi
     if [ -f "$scratch/offb" ]; then cp "$scratch/offb" "$kernel/drivers/video/fbdev/offb.c"; fi
     if [ -f "$scratch/fpu" ]; then cp "$scratch/fpu" "$qemu/target/ppc/fpu_helper.c"; fi
-    if [ -f "$scratch/book3s" ]; then cp "$scratch/book3s" "$kernel/arch/powerpc/kvm/book3s.c"; fi
+    if [ -d "$scratch/kvm" ]; then cp -r "$scratch/kvm/." "$kernel/"; rm -r "$scratch/kvm"; fi
     if [ -f "$scratch/config" ]; then cp "$scratch/config" "$kernel/.config"; fi
-    rm -f "$scratch"/{config,book3s,fpu,helper,fpimpl,offb}
+    rm -f "$scratch"/{config,fpu,helper,fpimpl,offb}
     rmdir "$scratch"
 }
 trap cleanup EXIT
@@ -69,8 +69,11 @@ install "$src/fast" "$src/classic" "$src/classic-time" "$out/"
 cd /work/linux-6.18.68
 # Use a private config and restore the shared kernel configuration afterwards.
 cp .config "$scratch/config"
-cp arch/powerpc/kvm/book3s.c "$scratch/book3s"
+mkdir "$scratch/kvm"
+cp --parents arch/powerpc/include/asm/kvm_book3s.h \
+    arch/powerpc/kvm/{book3s,book3s_emulate,emulate}.c "$scratch/kvm/"
 patch -p1 --batch --forward < "$src/book3s-pending.patch"
+patch -p1 --batch --forward < "$src/kvm-classic-guest.patch"
 cp "$lab/kernel.config" .config
 scripts/config -e VIRTUALIZATION -e KVM_BOOK3S_32 -e KEXEC
 make -s olddefconfig
@@ -83,6 +86,16 @@ cp drivers/video/fbdev/offb.c "$scratch/offb"
 patch -p1 --batch --forward < "$src/../offb-bluestone-rv200.patch"
 make -s -j"${JOBS:-6}" vmlinux
 powerpc-linux-gnu-strip -o "$out/vmlinux-rv200" vmlinux
+# A third kernel adds the native ATI and NVIDIA drivers. offb stays as the
+# fallback for cards they do not claim.
+scripts/config -e FB_RADEON -e FB_RADEON_I2C -e FB_ATY128 -e FB_ATY -e FB_ATY_CT \
+    -e FB_NVIDIA -e FB_NVIDIA_I2C
+make -s olddefconfig
+for option in FB_RADEON FB_ATY128 FB_ATY FB_NVIDIA; do
+    grep -qx "CONFIG_$option=y" .config
+done
+make -s -j"${JOBS:-6}" vmlinux
+powerpc-linux-gnu-strip -o "$out/vmlinux-video" vmlinux
 cd "$out"
 if [ "${G4_FP:-0}" = 1 ]; then
     install "$src/test-fp" "$out/"

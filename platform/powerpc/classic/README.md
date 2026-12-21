@@ -88,16 +88,19 @@ and its SHA-256 file. Only the selected archive enters RAM. Keep all media,
 ROMs, saved memory and credentials out of Git. The CD boots the Quicksilver
 with C held down. Give GRUB time to load the selected archive.
 
-The default is Mac OS 9.2.1 with the Photoshop 5 installer. It uses the
-7450-tuned TCG build, including the floating-point helpers and a 32 MiB
-translation cache. KVM is a separate cold boot choice. Its launcher runs
-the reset-vector and MMIO check before starting QEMU. If the check or
-the guest fails, the desktop stays available. There is no automatic switch
-from KVM into TCG, so the two can be benchmarked separately.
+The default is Mac OS 9.2.1 with the Photoshop 5 installer under KVM.
+`classic kvm-92` runs the KVM check, then starts the same disks as the TCG
+session. Without a machine state saved under KVM it boots them cold, which
+takes about two and a half minutes. If the check fails it restores the TCG
+snapshot instead. The second menu entry starts that snapshot directly. It
+uses the 7450-tuned TCG build, including the floating-point helpers and a
+32 MiB translation cache. The `kvm` and `kvm-hd` test profiles never switch
+to TCG, so the two can be benchmarked separately. If their check or the
+guest fails, the desktop stays available.
 
 | Loaded archive | Commands available after closing the guest |
 |---|---|
-| Photoshop | `classic 92` fast snapshot, `classic control` 16 MiB control, `classic kvm` read-only OS 9 CD |
+| Photoshop | `classic kvm-92` KVM session, `classic 92` fast TCG snapshot, `classic control` 16 MiB control, `classic kvm` read-only OS 9 CD |
 | MacBench | `classic quick` Finder snapshot, `classic kvm-hd`, `classic tcg-hd` and `classic control-hd` cold boots |
 | Quadra | `classic 81` and `classic 753` |
 
@@ -133,17 +136,47 @@ the software path only. On the G4, the shared OS 9 preview was visually
 confirmed and the desktop conversion passed offscreen tests. A full
 physical boot with the new option remains to be checked.
 
+### Loading test kernels without another disc
+
+**KVM, lab root SSH on port 2222** adds `copland_root=1`. The init script
+then starts a second SSH server on port 2222 that accepts the lab key for
+root and refuses passwords. No other entry allows a root login. The RAM
+image carries a static kexec 2.0.31 when `/work/kexec-ppc` exists in the
+build volume. Build it from the kernel.org tarball (SHA-256 8a8f350d…22c31)
+with `--host=powerpc-linux-gnu LDFLAGS=-static` and
+`CFLAGS="-O2 -Wno-incompatible-pointer-types"`. Copy a kernel and a RAM
+archive to /dev/shm, then run `kexec -l vmlinux --initrd=archive.gz
+--command-line="$(cat /proc/cmdline)"` and `kexec -e`. This restarts Linux
+and ends any Classic session. kexec has not yet been tried on the
+Quicksilver. Mind the 768 MiB: the archive is held twice until the new
+kernel starts, so close Classic first and prefer the small live.gz.
+
+### Native video drivers
+
+**9.2.1 + Photoshop 5 (KVM, native video drivers)** boots a third kernel,
+`vmlinux-video`. It adds radeonfb, aty128fb, atyfb and nvidiafb to the
+same configuration, for the Rage, Rage 128, Radeon and GeForce cards that
+Apple fitted to AGP Power Macs. A native driver programs the card's own
+palette registers, so it may show the Mac colours where offb does not.
+offb remains for a card that none of them claims. This kernel has only
+booted on QEMU mac99, whose VGA uses offb. No native driver has run on
+a real card. It may choose another mode or leave the screen blank. SSH
+still works in that case. DRM and AGP remain disabled, so there is still
+no accelerated drawing. The **KVM, console palette fallback** entry
+combines the default session with the option described above.
+
 ### Test sequence on the Quicksilver
 
 1. Boot the default once. Check colours, USB input and the OS 9 window.
    Use `g4-info` to confirm the address and new SSH host key.
-2. Close Classic, run `kvm-smoke` as mac and look for `KVM PASS`. Then
-   run `classic kvm` and check OpenBIOS, OS 9 startup, keyboard and mouse.
+2. Close Classic, run `kvm-smoke` as mac and look for five `ok` lines
+   and `KVM PASS`. Then run `classic kvm-92` or `classic kvm` and check
+   OpenBIOS, OS 9 startup, keyboard and mouse.
    This profile uses the locked CD. The kernel grants only the desktop
    user access to /dev/kvm when `copland_kvm=1` is on the command line.
 3. For the installed system choose the MacBench desktop-only option.
    Run one guest at a time. Both cold launchers use the same clean disks
-   with temporary writes. No KVM launch restores a saved CPU state.
+   with temporary writes. The `kvm` and `kvm-hd` launches never restore a saved CPU state.
    Run Processor and Floating Point from MacBench 5 with the same settings
    under both accelerators. Use `classic quick` to skip a long TCG boot.
 4. From a terminal with Classic closed, run `classic-time quick`,
@@ -211,7 +244,8 @@ The quick snapshot reached the Tools window detector in 0.17 seconds
 after the RFB handshake on the physical G4. Close times were 1.664, 1.967,
 0.368 and 0.258 seconds. Open times were 2.379, 1.493, 1.563 and 1.400
 seconds. The TCG cold boot was still loading extensions after five minutes.
-KVM and native OS 9 performance on this hardware remain unmeasured.
+For KVM see [Mac OS 9 under KVM](#mac-os-9-under-kvm). Native OS 9
+performance on this hardware remains unmeasured.
 
 ## Quicksilver lab runs without another disc
 
@@ -301,7 +335,8 @@ Linux 6.18.68 called __ffs on an empty pending interrupt mask. On this
 32-bit build that could select priority zero and inject a system reset.
 The Book3S patch uses find_first_bit so the empty case returns the word
 size. The regression probe starts at 0x1000 with no trampoline at 0x100.
-It checks a guest multiply and an MMIO write of 42.
+It checks a guest multiply and an MMIO write of 42. Four more guests
+cover the faults listed under [Mac OS 9 under KVM](#mac-os-9-under-kvm).
 
 After the experimental build, create and check the private RAM image.
 
@@ -323,12 +358,71 @@ Use `classic 92` for the existing TCG snapshot. The experimental RAM
 archive contains the PPC profile only. The earlier Photoshop-only CD cannot
 activate KVM or load a replacement kernel over SSH.
 
-The local nested KVM test progressed through OpenBIOS into Linux kernel
-initialization. OS 9 remained at the firmware CD boot message across
-five captures. A working OS 9 desktop and KVM throughput on the physical
-G4 remain unverified.
+### Mac OS 9 under KVM
+
+Mac OS 9.2.1 reached the Finder under KVM on the physical Quicksilver and
+ran MacBench 5. Same 128 MiB test guest and disks as the TCG rows above,
+`-accel kvm -cpu host`, one run each, with the original guest paused.
+
+| MacBench 5 | Combined FP helper, TCG | KVM |
+|---|---:|---:|
+| Processor | 72 to 75 | 1028 |
+| Floating Point | 36 | 1517 |
+
+The kernel on the current disc cannot run that guest unaided. Four faults
+in Linux 6.18.68 Book3S PR stopped or corrupted it. `kvm-classic-guest.patch`
+corrects them and `kvm-smoke` has one small guest for each.
+
+* The nanokernel loads a positive and then a negative count into the
+  decrementer to interrupt at once. A real 7450 raises the exception when
+  the top bit goes from 0 to 1. KVM armed a timer for up to 129 seconds.
+  The guest sat in the idle task after the grey screen.
+* Reads of THRM1 and THRM2 returned zero. A loop that waits for a finished
+  temperature comparison never ended, with interrupts off, late in startup.
+  KVM now completes each comparison against a fixed 40 degrees.
+* KVM treats a supervisor whose r1 equals the critical word of the magic
+  page as being in a critical section and holds back interrupts. The word
+  is zero for a guest that never mapped the page. The idle task rotates
+  its registers, so r1 is often zero.
+* On an alignment interrupt the 32-bit host rebuilt DAR by hand for four
+  opcodes. Others, such as stmw and lfdu, got DAR 0. The nanokernel then
+  emulated the access at the wrong address and the Finder hung. KVM now
+  passes on the address the CPU recorded.
+
+The scores come from the unpatched kernel on the current disc. A private
+development build of QEMU rewrote the two decrementer sequences and the
+thermal loop in guest memory while it booted. It had no remedy for the
+alignment fault, which hung a later session. With the patched kernel
+`kvm-smoke` passes on an emulated G4. An emulated host completes the
+unaligned store without a fault, so that case only tests a real G4.
+On the Quicksilver with the current kernel `kvm-smoke` fails the four
+new cases, as expected. The patched kernel has not yet run on the
+Quicksilver. Boot the rebuilt disc and run `kvm-smoke` first.
+
+A machine state saved by QEMU under KVM restored in 12 seconds on the
+Quicksilver and the guest carried on. The launcher restores a state named
+`kvm` from `out/powerpc-lab/photoshop5/92kvm` when the build finds that
+file. Save it on the Quicksilver itself with the patched kernel, since
+the state records the host CPU. Start from a copy of `92` without its
+TCG state (`qemu-img convert -O qcow2 92 92kvm`). Boot it with every
+machine option that `classic kvm-92` passes, including `-nic none`, and
+add only a monitor. A state saved with other devices does not load. Open
+the Photoshop 5 folder and issue `savevm kvm`. Restore it once with the
+launcher before packing it, since a failed restore has no TCG fallback.
+A guest that idles in the Finder keeps one host CPU busy under KVM, as it
+does under TCG.
+
+A second cold boot scored 1010 on Processor. One run from a restored state
+scored 578 on Processor and 996 on Floating Point. That run also used a
+later development build of QEMU, which failed to cold-boot the same disk,
+so the cause is open. Run MacBench in a restored guest and compare it with
+a cold boot before a saved state goes on a disc.
+
+The nested test still cannot show an OS 9 desktop. Each firmware disk
+read leaves the emulated KVM guest, and OpenBIOS did not finish loading
+the system within ten minutes.
 
 The CD build pairs the same kernel configuration with two offb variants.
 The nested check of the installed OS 9 disk launched KVM from the desktop
 and showed OpenBIOS. A separate instrumented run recorded increasing disk
-reads. No KVM OS 9 desktop result has yet been obtained.
+reads.

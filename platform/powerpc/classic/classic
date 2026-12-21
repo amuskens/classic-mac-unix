@@ -14,19 +14,26 @@ missing() {
     echo "Reboot and choose this system from the CD menu." >&2
     exit 1
 }
+kvm_ready() {
+    if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+        echo "KVM requires the experimental kernel and copland_kvm=1." >&2
+        return 1
+    fi
+    timeout 20 /usr/bin/kvm-smoke || {
+        echo "KVM probe failed. Use classic 92 or classic tcg-hd." >&2
+        return 1
+    }
+}
 cpu=G4
 exe=$d/ppc
 accel=tcg,tb-size=16,thread=single
+# Only the everyday session falls back to TCG. The test profiles stop.
+if [ "$profile" = kvm-92 ] && ! kvm_ready; then
+    profile=92
+fi
 case "$profile" in
-    kvm|kvm-hd)
-        if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
-            echo "KVM requires the experimental kernel and copland_kvm=1." >&2
-            exit 1
-        fi
-        timeout 10 /usr/bin/kvm-smoke || {
-            echo "KVM probe failed. Use classic 92 or classic tcg-hd." >&2
-            exit 1
-        }
+    kvm|kvm-hd|kvm-92)
+        [ "$profile" = kvm-92 ] || kvm_ready || exit 1
         title="Mac OS 9.2.1 (KVM)"
         cpu=host
         accel=kvm ;;
@@ -40,7 +47,7 @@ case "$profile" in
     81) title="Mac OS 8.1" ;;
     753) title="System 7.5.3" ;;
     off) exit 0 ;;
-    *) echo "Usage: classic [92|81|753|control|quick|kvm|kvm-hd|tcg-hd|control-hd]" >&2; exit 1 ;;
+    *) echo "Usage: classic [92|81|753|control|quick|kvm|kvm-92|kvm-hd|tcg-hd|control-hd]" >&2; exit 1 ;;
 esac
 umask 077
 dir=$(mktemp -d /dev/shm/classic.XXXXXX)
@@ -77,6 +84,8 @@ case "$profile" in
         set -- "$@" -boot c -drive "file=$d/cold.qcow2,if=ide,format=qcow2,snapshot=on" \
             -drive "file=$d/tools.qcow2,if=ide,index=2,format=qcow2,snapshot=on" ;;
     *)
+        disk=$profile
+        state=ready
         case "$profile" in
             81|753)
                 exe=$d/qemu
@@ -84,15 +93,24 @@ case "$profile" in
                     -append "console=ttyS0 rootshell nodhcp" -drive file=system.qcow2,if=none,id=macdisk,format=qcow2 \
                     -device scsi-hd,drive=macdisk,scsi-id=0 ;;
             *)
-                profile=92
+                disk=92
+                if [ "$profile" = kvm-92 ]; then
+                    # TCG state cannot be restored under KVM. Without a
+                    # state saved on the Quicksilver, start the disks cold.
+                    state=
+                    if [ -r "$d/92kvm" ]; then
+                        disk=92kvm
+                        state=kvm
+                    fi
+                fi
                 test -r "$d/cd92" || missing
                 set -- "$@" -drive file=system.qcow2,if=ide,format=qcow2 -boot d \
                     -drive "file=$d/cd92,media=cdrom,format=qcow2,readonly=on" ;;
         esac
-        test -r "$d/$profile" || missing
-        cp "$d/$profile" system.qcow2
+        test -r "$d/$disk" || missing
+        cp "$d/$disk" system.qcow2
         chmod 600 system.qcow2
-        set -- "$@" -loadvm ready ;;
+        [ -z "$state" ] || set -- "$@" -loadvm "$state" ;;
 esac
 "$d/lib/ld.so.1" --library-path "$d/lib" "$exe" -L "$d" -accel "$accel" \
     "$@" -nic none -display none -serial null -monitor none -vnc unix:display &

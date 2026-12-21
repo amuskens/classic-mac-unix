@@ -8,6 +8,9 @@ src=platform/powerpc/classic
 for disk in "$base"/{photoshop5/92,classic/81,classic/753}; do
     qemu-img info "$disk" | grep -qw ready
 done
+if [ -s "$base/photoshop5/92kvm" ]; then
+    qemu-img info "$base/photoshop5/92kvm" | grep -qw kvm
+fi
 for disk in "$base"/{photoshop5/cd92,experimental/cold/{cold,tools}.qcow2}; do
     qemu-img check "$disk"
     qemu-img info --output=json "$disk" | python3 -c '
@@ -37,6 +40,7 @@ docker run --rm -v copland-ppc-work:/work -v "$PWD":/src g4-qbuild bash -ec '
     done
     bash /src/scripts/test-g4-kvm.sh bench vmlinux
     bash /src/scripts/test-g4-kvm.sh photo vmlinux
+    bash /src/scripts/test-g4-kvm.sh photo vmlinux-video
 '
 docker run --rm -v "$PWD/$base":/out \
     -v "$PWD/$src/kvm-grub.cfg":/grub.cfg:ro copland-ppc-cd bash -ec '
@@ -46,7 +50,7 @@ docker run --rm -v "$PWD/$base":/out \
     grub-script-check /grub.cfg
     cp /grub.cfg /tmp/cd/boot/grub/
     cd /out/experimental
-    cp vmlinux vmlinux-rv200 photo.gz bench.gz quadra.gz /tmp/cd/boot/
+    cp vmlinux vmlinux-rv200 vmlinux-video photo.gz bench.gz quadra.gz /tmp/cd/boot/
     while read -r cmd path rest; do
         case "$cmd" in linux|initrd) test -s "/tmp/cd$path" ;; esac
     done </grub.cfg
