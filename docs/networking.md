@@ -46,7 +46,8 @@ Screenshot of the Mac side: `out/net16/screen.png`. Full serial log:
 in `out/net16.result`. (`out/` is not in git.)
 
 Not tested: Open Transport (not on this disk), AppleTalk/EtherTalk (slirp
-only routes IP and ARP; AppleTalk frames would be dropped), the TCP/IP
+only routes IP and ARP; AppleTalk frames now go to a private tap instead,
+see [AppleTalk printing](appletalk.md)), the TCP/IP
 control-panel GUI, `redir` and real hardware. The start-up path where
 Linux gets its DHCP lease only after macbox has opened the network is
 tested now (see "Hardening" below).
