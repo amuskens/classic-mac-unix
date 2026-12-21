@@ -1,0 +1,96 @@
+Subject: [PATCH] m68k/mac: count quadra-pcm underruns, late ticks and refused writes
+
+Sound from MacBoxes is choppy on the Quadra 610 and nothing says where
+the gaps come from. Expose read-only counters for the driver in
+/sys/module/quadra_pcm/parameters/ so a hardware run can tell the cases
+apart: the timer running late (late_ticks, lost_jiffies), the desktop
+not keeping the queue filled (starved_ticks, short_samples), and the
+queue being full so the desktop drops a block (rejected, max_queued).
+
+feed() moves at most one tick of samples per run and never makes up a
+shortfall, so every starved or late tick takes lead out of the ASC
+FIFO for good. short_samples plus RATE/HZ * lost_jiffies is that loss.
+
+Counting only: no change to what is written to the ASC or when. The
+counters count from boot and wrap at 2^32; subtract two readings.
+
+--- a/arch/m68k/mac/quadra_pcm.c
++++ b/arch/m68k/mac/quadra_pcm.c
+@@ -7,6 +7,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/kfifo.h>
+ #include <linux/miscdevice.h>
++#include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/timer.h>
+ #include <asm/macintosh.h>
+@@ -23,6 +24,31 @@
+ static bool playing;
+ static u8 old_volume;
+ 
++/* Read-only counters for finding choppy sound on real hardware, in
++ * /sys/module/quadra_pcm/parameters/. They count from boot and wrap
++ * at 2^32. Only the timer and the single writer update them.
++ * ticks: timer runs while playing. late_ticks: runs that came more
++ * than one jiffy after the last, and lost_jiffies the jiffies those
++ * skipped; each feeds only one tick's samples, so the ASC FIFO loses
++ * lead. starved_ticks: runs that found fewer samples queued than the
++ * tick should play, and short_samples the shortfall (the drain at
++ * the end of each stream counts here too, once per start). rejected:
++ * writes refused with EAGAIN because the queue was full; the desktop
++ * drops that block. max_queued: the most samples ever queued. */
++static unsigned int stat_starts, stat_ticks, stat_late, stat_lost;
++static unsigned int stat_starved, stat_short, stat_blocks, stat_rejected;
++static unsigned int stat_max_queued;
++static unsigned long last_feed;
++module_param_named(starts, stat_starts, uint, 0444);
++module_param_named(ticks, stat_ticks, uint, 0444);
++module_param_named(late_ticks, stat_late, uint, 0444);
++module_param_named(lost_jiffies, stat_lost, uint, 0444);
++module_param_named(starved_ticks, stat_starved, uint, 0444);
++module_param_named(short_samples, stat_short, uint, 0444);
++module_param_named(blocks, stat_blocks, uint, 0444);
++module_param_named(rejected, stat_rejected, uint, 0444);
++module_param_named(max_queued, stat_max_queued, uint, 0444);
++
+ static void stop_pcm(void)
+ {
+ 	if (playing) {
+@@ -49,11 +75,22 @@
+ 		playing = true;
+ 		fraction = 0;
+ 		n = BLOCK;
++		stat_starts++;
+ 	} else {
+ 		fraction += RATE;
+ 		n = fraction / HZ;
+ 		fraction %= HZ;
++		if (jiffies - last_feed > 1) {
++			stat_late++;
++			stat_lost += jiffies - last_feed - 1;
++		}
+ 	}
++	last_feed = jiffies;
++	stat_ticks++;
++	if (kfifo_len(&samples) < min_t(unsigned int, n, BLOCK)) {
++		stat_starved++;
++		stat_short += min_t(unsigned int, n, BLOCK) - kfifo_len(&samples);
++	}
+ 	if (kfifo_is_empty(&samples)) {
+ 		/* Allow the last block to drain before disabling output. */
+ 		if (++empty_ticks >= 3) {
+@@ -86,10 +123,14 @@
+ 		return -EFAULT;
+ 	mutex_lock(&writer);
+ 	if (kfifo_avail(&samples) < len) {
++		stat_rejected++;
+ 		mutex_unlock(&writer);
+ 		return -EAGAIN;
+ 	}
+ 	kfifo_in(&samples, block, len);
++	stat_blocks++;
++	if (kfifo_len(&samples) > stat_max_queued)
++		stat_max_queued = kfifo_len(&samples);
+ 	/* On m68k (UP) a timer callback cannot race process context
+ 	 * between this check and scheduling an inactive timer. */
+ 	if (!timer_pending(&pump))

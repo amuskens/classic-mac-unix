@@ -1386,22 +1386,54 @@ static Boolean ShellOthers(void)
 	return false;
 }
 
-/* From the event loop: quit when the launched applications are gone, or
-   when nothing was asked of this Mac for two minutes */
+/* The Mac's work is done: shut it down as the Finder's Shut Down does, so
+   that System 7 writes and unmounts its volumes (an installer's files, a
+   saved document) before macbox ends. Flush them first in case the
+   shutdown does not finish. Called from an application, ShutDwnPower
+   returns: the Process Manager sends every application, this one too, a
+   quit event and shuts down once they have quit. Without that event in
+   30 seconds, just quit (macbox then ends the Mac, section 1 of
+   docs/app-macs.md). */
+static long gShutdownSince;
+
+static void ShellShutDown(void)
+{
+	short i;
+	for (i = 1; i <= 32; i++) {
+		HParamBlockRec pb;
+		memset(&pb, 0, sizeof pb);
+		pb.volumeParam.ioVolIndex = i;
+		if (PBHGetVInfoSync(&pb)) break;
+		FlushVol(NULL, pb.volumeParam.ioVRefNum);
+	}
+	Log("Shell: shutting the Mac down");
+	gShutdownSince = TickCount();
+	ShutDwnPower();
+}
+
+/* From the event loop: shut down when the launched applications are gone,
+   or when nothing was asked of this Mac for two minutes */
 static void ShellCheckDone(void)
 {
 	if (!gShell || gDone) return;
+	if (gShutdownSince) {
+		if (TickCount() - gShutdownSince > 30L * 60) {
+			Log("Shell: no quit event after the shutdown request; quitting");
+			gDone = true;
+		}
+		return;
+	}
 	if (!gLaunched) {
 		if (TickCount() - gShellSince > 120L * 60) {
-			Log("Shell: nothing launched in 2 minutes; quitting");
-			gDone = true;
+			Log("Shell: nothing launched in 2 minutes");
+			ShellShutDown();
 		}
 		return;
 	}
 	if (ShellOthers()) { gShellGone = 0; return; }
 	if (++gShellGone >= 2) {
-		Log("Shell: the application quit; quitting");
-		gDone = true;
+		Log("Shell: the application quit");
+		ShellShutDown();
 	}
 }
 

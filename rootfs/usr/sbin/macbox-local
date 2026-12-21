@@ -11,11 +11,20 @@ uid=$(id -u "$user")
 # Prepare a small installer partition (1 MiB plus system overhead) using
 # the desktop defaults. The snapshot lives only for this Linux boot.
 warm=/run/desk/installer-$uid
+# --warm: after an application's session, boot its private Mac again
+# out of sight and keep a snapshot of it for the next launch.
+warmrun=
+if [ "${1:-}" = --warm ]; then
+    warmrun=1
+    shift
+    case "${3:-}" in app|installed) ;; *) fail "nothing to prepare";; esac
+fi
 case "${3:-}" in prepare) fail "use --prepare";; esac
 if [ "${1:-}" = --prepare ]; then
     grep -qw macbox /proc/cmdline || exit 0
     [ ! -e /run/cmdline-untrusted ] || exit 0
-    awk '/^MemTotal:/ {exit !($2 >= 65536)}' /proc/meminfo || exit 0
+    # 64 MB or more: the kernel keeps a few MB (64 MB shows as about 61)
+    awk '/^MemTotal:/ {exit !($2 >= 57344)}' /proc/meminfo || exit 0
     set -- 0000000000000000 "Installer" prepare 0 1:1
 fi
 key=${1:-}
@@ -36,6 +45,38 @@ mkdir -p "$dir"
 chmod 0755 "$dir"
 if mkdir -m 700 "$dir/disk" 2>/dev/null; then chown "$uid" "$dir/disk"; fi
 [ ! -L "$dir/disk" ] && [ -d "$dir/disk" ] && [ "$(stat -c %u "$dir/disk")" = "$uid" ] || fail "unsafe disk directory"
+# Snapshots of private Macs (docs/app-macs.md, "Private Mac snapshots").
+# After a session, a hidden Mac boots on a copy of the installation's disk
+# (boot.delta) and exits at its ready point with an in-place snapshot
+# (warm/Boot.msnap). warm.ready records the disk it copied and the copy as
+# the snapshot left it. The next launch resumes there if both are
+# unchanged, swapping the copy in as system.delta; any other launch
+# discards them. Root only renames and deletes in the user's folders.
+fp() { stat -c '%F:%u:%h:%d:%i:%s:%y:%z' -- "$1" 2>/dev/null || echo none; }
+discard_warm() {
+    rm -f "$dir/warm.ready" "$dir/disk/boot.delta" "$dir/warm/Boot.msnap"
+}
+if [ -z "$warmrun" ] && [ "${3:-}" != prepare ]; then
+    # A launch stops this installation's hidden boot, if one runs
+    if [ -f "$dir/warm.pid" ] && ! flock -n "$dir/warm.lock" true; then
+        pg=$(cat "$dir/warm.pid")
+        case "$pg" in ''|*[!0-9]*) pg=;; *) kill -TERM -- "-$pg" 2>/dev/null || :;; esac
+        # (the lock goes when its macbox has exited, not only its shell)
+        n=0
+        while ! flock -n "$dir/warm.lock" true && [ "$n" -lt 20 ]; do
+            if [ "$n" = 10 ] && [ -n "$pg" ]; then kill -KILL -- "-$pg" 2>/dev/null || :; fi
+            sleep 1
+            n=$((n + 1))
+        done
+    fi
+    rm -f "$dir/warm.pid"
+    # A resumed session left its old disk behind; a crash between the two
+    # renames below left only that
+    if [ -e "$dir/disk/prev.delta" ] || [ -L "$dir/disk/prev.delta" ]; then
+        if [ -e "$dir/disk/system.delta" ] || [ -L "$dir/disk/system.delta" ]; then rm -f "$dir/disk/prev.delta"
+        else mv -fT "$dir/disk/prev.delta" "$dir/disk/system.delta"; fi
+    fi
+fi
 export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_CLOSE=shutdown MACBOX_DESKTOP_SIZE=640x480
 # An application launched from the Finder pauses while it idles in the
 # background (docs/app-macs.md). MACBOX_BG_SLEEP=0 on the kernel command
@@ -47,6 +88,7 @@ if tr '\0' '\n' </proc/1/environ | grep -qx 'MACBOX_BG_SLEEP=0'; then export MAC
 export MACBOX_DESKTOP_TITLE="${2:-Installer}"
 mode=${3:-}
 ram=${4:-0}
+ram_arg=$ram depth_arg=${5:-0:0}
 target=${6:-}
 if [ -f /etc/macbox/nonap ]; then
     for name in "$MACBOX_DESKTOP_TITLE" "$target"; do
@@ -65,31 +107,105 @@ hfs_medium() {
     [ "$(od -An -tx1 -N2 "$1" | tr -d ' ')" = 4552 ] ||
     [ "$(od -An -tx1 -N2 -j512 "$1" | tr -d ' ')" = 504d ]
 }
+# The hidden boot after a session (--warm). Runs in its own session
+# (setsid), so a launch can stop it; it writes warm.ready last.
+prepare_warm() {
+    # Read-only: macbox and its log inherit the lock (a launch waits until
+    # they are gone), and the sandbox gets no writable root file
+    : >>"$dir/warm.lock"
+    exec 9<"$dir/warm.lock"
+    flock -n 9 || exit 0
+    echo "$$" >"$dir/warm.pid"
+    trap 'rm -f "$dir/warm.pid"' EXIT
+    discard_warm
+    log=/var/log/macbox-$id-warm.log
+    skip() { echo "macbox-local: no snapshot: $*" | macbox-logcap "$log"; exit 0; }
+    delta=$dir/disk/system.delta
+    [ -f "$delta" ] && [ ! -L "$delta" ] && [ "$(stat -c %u "$delta")" = "$uid" ] || skip "no disk"
+    # What macbox takes while it boots (it maps the Mac's RAM as it is
+    # touched: an 8 MB Mac took 2.8 MB, docs/app-macs.md) with a wide margin
+    reserve=$((ram * 512 + 8192))
+    awk -v n="$reserve" '/^MemAvailable:/ {exit !($2 >= n)}' /proc/meminfo ||
+        skip "less than $reserve KB available ($(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) KB)"
+    need=$(( $(du -k "$delta" | awk '{print $1}') + ram * 1024 + 8192 ))
+    [ "$(df -Pk "$dir" | awk 'END {print $4}')" -ge "$need" ] || skip "less than $need KB of disk space"
+    if mkdir -m 700 "$dir/warm" 2>/dev/null; then chown "$uid" "$dir/warm"; fi
+    [ ! -L "$dir/warm" ] && [ -d "$dir/warm" ] && [ "$(stat -c %u "$dir/warm")" = "$uid" ] || fail "unsafe snapshot directory"
+    before=$(fp "$delta")
+    # As the user: the disk is theirs, and macbox copies only its used blocks
+    su -s /bin/sh "$user" -c 'exec nice -n 10 /usr/bin/macbox --overlay-copy "$0" "$1"' \
+        "$delta" "$dir/disk/boot.delta" >/dev/null || { rm -f "$dir/disk/boot.delta"; skip "copy failed"; }
+    [ "$(fp "$delta")" = "$before" ] || { discard_warm; skip "the disk changed"; }
+    unset MACBOX_DESKTOP_TARGET_PATH MACBOX_INSTALLED
+    export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE" MACBOX_PRELOAD=1
+    when=finder:2
+    if [ "$startup" = shell ]; then set -- --startupapp "Linux Toolbox"; when=app:2; else set --; fi
+    cd /
+    ulimit -s 512
+    set -o pipefail
+    timeout -k 5 120 nice -n 10 /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" \
+        --disk "$base" "$@" --instance "$id" --user "$user" --overlay "$dir/disk/boot.delta" \
+        --snapshot-dir "$dir/warm" --snapshot-save Boot.msnap --snapshot-when "$when" \
+        --snapshot-in-place --snapshot-exit 2>&1 | macbox-logcap "$log" || :
+    if grep -q '^macbox: snapshot [0-9a-f]* written' "$log" && [ -s "$dir/warm/Boot.msnap" ] &&
+       [ "$(fp "$delta")" = "$before" ]; then
+        echo "$warm_state $before $(fp "$dir/disk/boot.delta")" >"$dir/warm.ready.new"
+        mv -f "$dir/warm.ready.new" "$dir/warm.ready"
+    else
+        discard_warm
+    fi
+}
+# Without the Finder: the Linux Toolbox agent is the startup application,
+# launches the target and shuts the Mac down when it has quit
+# (docs/app-macs.md). Only on the fixed base whose System Folder holds the
+# agent (make-hda.sh writes appbase.shell). MacBox Settings' "Start with
+# the Finder" keeps the Finder for one installation, root's
+# /etc/macbox/local-finder for all. Disk images and CDs keep the Finder.
+shell_ok() {
+    shell=/var/lib/macbox/appbase.shell
+    [ "$base" = /var/lib/macbox/appbase.dsk ] && [ ! -e /etc/macbox/local-finder ] &&
+    [ -f "$shell" ] && [ ! -L "$shell" ] && [ "$(stat -c %u "$shell")" = 0 ] &&
+    [ "$(cat "$shell")" = "Linux Toolbox" ] &&
+    [ "$(/usr/bin/desk box-finder "$uid" "i-$key" 2>/dev/null)" = shell ]
+}
 set --
 case "$mode" in
     prepare)
         exec 9>"$warm/lock"
         flock -n 9 || exit 0
-        reserve=$((ram * 2048 + 24576))
+        # What macbox takes while it boots (it maps the Mac's RAM as it is
+        # touched: an 8 MB Mac took 2.8 MB, docs/app-macs.md) with a wide
+        # margin; the snapshot stays in /run (about the non-zero RAM)
+        reserve=$((ram * 512 + 8192))
         awk -v n="$reserve" '/^MemAvailable:/ {exit !($2 >= n)}' /proc/meminfo || exit 0
-        [ "$(df -Pk /run | awk 'END {print $4}')" -ge "$reserve" ] || exit 0
+        [ "$(df -Pk /run | awk 'END {print $4}')" -ge $((ram * 1024 + 4096)) ] || exit 0
         export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE" MACBOX_PRELOAD=1
+        startup=finder when=finder:2
+        if shell_ok; then set -- --startupapp "Linux Toolbox"; startup=shell when=app:2; fi
         if mkdir -m 700 "$warm/work" 2>/dev/null; then chown "$uid" "$warm/work"; fi
         [ ! -L "$warm/work" ] && [ -d "$warm/work" ] && [ "$(stat -c %u "$warm/work")" = "$uid" ] || fail "unsafe work directory"
-        rm -f "$warm/ready" "$warm/work/boot.delta"
+        rm -f "$warm/ready" "$warm/work/boot.delta" "$warm/disk/Install.msnap" "$warm/disk/Install.msnap.layer"
         trap 'rm -f "$warm/work/boot.delta"' EXIT
         cd /
         ulimit -s 512
         set -o pipefail
-        timeout -k 5 90 nice -n 10 /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" \
-            --disk "$base" --instance "$id" --user "$user" --overlay "$warm/work/boot.delta" \
-            --snapshot-dir "$warm/disk" --snapshot-save Finder.msnap --snapshot-when finder:2 \
+        timeout -k 5 120 nice -n 10 /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" \
+            --disk "$base" "$@" --instance "$id" --user "$user" --overlay "$warm/work/boot.delta" \
+            --snapshot-dir "$warm/disk" --snapshot-save Install.msnap --snapshot-when "$when" \
             --snapshot-exit 9>&- 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
-        echo "$settings" >"$warm/ready"
+        echo "$settings $startup" >"$warm/ready"
         exit 0;;
     app|installed)
         if [ "$mode" = installed ]; then export MACBOX_INSTALLED=1; fi
         export MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE"
+        startup=finder
+        if shell_ok; then startup=shell; fi
+        warm_state="$settings $startup"
+        if [ -n "$warmrun" ]; then
+            [ -n "$target" ] || fail "nothing to prepare"
+            prepare_warm
+            exit 0
+        fi
         if [ -n "$target" ]; then
             case "$recipient" in *[!0-9a-f]*|'') fail "bad application ID";; esac
             [ "${#recipient}" = 16 ] || fail "bad application ID"
@@ -101,26 +217,35 @@ case "$mode" in
             if mkdir -m 700 "$dir/launch" 2>/dev/null; then chown "$uid" "$dir/launch"; fi
             [ ! -L "$dir/launch" ] && [ -d "$dir/launch" ] && [ "$(stat -c %u "$dir/launch")" = "$uid" ] || fail "unsafe launch directory"
             set -- --snapshot-dir "$dir/launch" --snapshot-ctl "$dir/ctl-$mode-$recipient"
-            # Without the Finder: the Linux Toolbox agent is the startup
-            # application, launches the target and ends the Mac when it
-            # quits (docs/app-macs.md). Only on the fixed base whose System
-            # Folder holds the agent (make-hda.sh writes appbase.shell).
-            # MacBox Settings' "Start with the Finder" keeps the Finder for
-            # one installation, root's /etc/macbox/local-finder for all.
-            shell=/var/lib/macbox/appbase.shell
-            if [ "$base" = /var/lib/macbox/appbase.dsk ] && [ ! -e /etc/macbox/local-finder ] &&
-               [ -f "$shell" ] && [ ! -L "$shell" ] && [ "$(stat -c %u "$shell")" = 0 ] &&
-               [ "$(cat "$shell")" = "Linux Toolbox" ] &&
-               [ "$(/usr/bin/desk box-finder "$uid" "i-$key" 2>/dev/null)" = shell ]; then
-                set -- "$@" --startupapp "Linux Toolbox"
+            if [ "$startup" = shell ]; then set -- "$@" --startupapp "Linux Toolbox"; fi
+            # Resume the snapshot the last session's hidden boot left, if
+            # nothing has changed since (settings, Finder choice, disks)
+            ready=$dir/warm.ready
+            if [ -f "$ready" ] && [ ! -L "$ready" ] && [ "$(stat -c %u "$ready")" = 0 ]; then
+                want=$(cat "$ready")
+                rm -f "$ready"
+                if [ "$want" = "$warm_state $(fp "$dir/disk/system.delta") $(fp "$dir/disk/boot.delta")" ] &&
+                   [ -s "$dir/warm/Boot.msnap" ] && [ ! -L "$dir/warm/Boot.msnap" ] &&
+                   mv -fT "$dir/disk/system.delta" "$dir/disk/prev.delta"; then
+                    if mv -fT "$dir/disk/boot.delta" "$dir/disk/system.delta"; then
+                        set -- --restore-in-place "$dir/warm/Boot.msnap" "$@"
+                    else
+                        mv -fT "$dir/disk/prev.delta" "$dir/disk/system.delta"
+                    fi
+                fi
             fi
         fi;;
     install)
+        # An installer runs without the Finder as an application does: the
+        # desktop never shows an installer's Finder, and the agent shuts
+        # the Mac down once the installer (or what it started) has quit
         export MACBOX_INSTALLER=1 MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE"
+        startup=finder
+        if shell_ok; then set -- --startupapp "Linux Toolbox"; startup=shell; fi
         if [ ! -e "$dir/disk/system.delta" ] && [ -f "$warm/ready" ] &&
-           [ "$(cat "$warm/ready")" = "$settings" ] && [ -s "$warm/disk/Finder.msnap" ] &&
-           [ -s "$warm/disk/Finder.msnap.layer" ]; then
-            set -- --restore-install "$warm/disk/Finder.msnap"
+           [ "$(cat "$warm/ready")" = "$settings $startup" ] && [ -s "$warm/disk/Install.msnap" ] &&
+           [ -s "$warm/disk/Install.msnap.layer" ]; then
+            set -- --restore-install "$warm/disk/Install.msnap" "$@"
         fi;;
     media)
         # Input is already open under the session uid. Never resolve a
@@ -148,15 +273,28 @@ launch() {
     /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" --instance "$id" --user "$user" \
         --overlay "$dir/disk/system.delta" 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
 }
+restore=${1:-}
+case "$restore" in --restore-*) ;; *) restore=; discard_warm;; esac
 rc=0
 launch "$@" || rc=$?
 # Reject stale snapshots without deleting a user's installation or retrying
 # an installer that actually executed. Never replace a nonempty delta.
-if [ "$rc" = 1 ] && [ "${1:-}" = --restore-install ] &&
+# An in-place snapshot that did not resume gives its disk back.
+if [ "$rc" = 1 ] && [ -n "$restore" ] &&
    grep -q '^macbox: restore:' "/var/log/macbox-$id.log" &&
    ! grep -q 'resuming at pc' "/var/log/macbox-$id.log"; then
+    if [ "$restore" = --restore-in-place ]; then
+        rm -f "$dir/disk/system.delta"
+        mv -fT "$dir/disk/prev.delta" "$dir/disk/system.delta"
+        echo "macbox-local: snapshot not resumed; starting the Mac" >&2
+    fi
+    shift 2
     rc=0
-    launch || rc=$?
+    launch "$@" || rc=$?
+fi
+if [ "$restore" = --restore-in-place ]; then
+    rm -f "$dir/disk/prev.delta"
+    discard_warm
 fi
 # Exit 80 is MACBOX_EXIT_SHUTDOWN. The disk lock is now released. Only the fixed,
 # read-only app base is opened as root. The desktop user reads the delta,
@@ -169,5 +307,16 @@ if [ "$rc" = 0 ] || [ "$rc" = 80 ]; then
                 echo "macbox-local: final application scan failed" >&2;;
     esac
     su -s /bin/sh "$user" -c 'exec /usr/bin/desk install-icons "$MACBOX_ICON_KEY"' <"$base" || :
+    # Prepare the next launch of this application out of sight, on Macs
+    # with 64 MB or more (the kernel keeps a few MB: 64 MB shows as about
+    # 61 MB of MemTotal); /etc/macbox/local-nosnapshot turns this off
+    # (not after an installation: the Mac's memory follows each
+    # application's partition, and which application starts next is unknown)
+    if [ -n "$target" ] && { [ "$mode" = app ] || [ "$mode" = installed ]; } &&
+       [ ! -e /etc/macbox/local-nosnapshot ] && [ ! -e /run/cmdline-untrusted ] &&
+       awk '/^MemTotal:/ {exit !($2 >= 57344)}' /proc/meminfo; then
+        DOAS_USER=$user setsid /usr/sbin/macbox-local --warm "$key" "$MACBOX_DESKTOP_TITLE" "$mode" \
+            "$ram_arg" "$depth_arg" "$target" "$recipient" </dev/null >/dev/null 2>&1 &
+    fi
 fi
 exit "$rc"

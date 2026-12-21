@@ -1,0 +1,10 @@
+#!/bin/sh
+# SSH that does not depend on the desktop (docs/remote-access.md, "When
+# desk is not running"). Only on a disk built with Remote Access
+# (REMOTE_KEY): the watch starts the same server desk would when desk does
+# not run SSH, and leaves it to desk while desk does. It follows the
+# Remote Access switch in /etc/remote/mode.
+[ -x /usr/sbin/dropbear ] && [ -s /etc/remote/authorized_keys ] || exit 0
+[ -x /usr/sbin/remote-ssh-watch ] || exit 0
+( cd / && setsid /usr/sbin/remote-ssh-watch run < /dev/null > /dev/null 2>&1 & )
+echo "  remote: SSH watch started (log: /run/remote-ssh.log)"

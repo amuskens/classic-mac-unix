@@ -20,6 +20,13 @@
  *  snapshot (SNAPSHOT.layer, .layer.N for disk N). Its clones read a block
  *  from their own delta, else from the layer, else from the base.
  *
+ *  In place (private Macs, docs/app-macs.md): an origin that cold-boots on
+ *  a delta and exits at its snapshot (--snapshot-in-place) writes no
+ *  layer. It stamps the snapshot's id into the delta's header instead, and
+ *  --restore-in-place resumes on that same delta, which must still carry
+ *  the stamp. The first write after either clears the stamp, as does any
+ *  other open of the delta, so a snapshot never resumes on a changed disk.
+ *
  *  Delta file layout (a layer has the same layout):
  *    0       header (512 bytes, CRC32-protected)
  *    4096    bitmap: 1 bit per 512-byte block, 1 = block lives in the delta
@@ -67,8 +74,14 @@ struct ov_reg {
 static std::vector<ov_reg> regs;		// index = disk number in prefs order
 static uint64 cur_snap_id;
 static bool restoring_fresh;			// deltas must be empty (restore)
+static bool restoring_in_place;			// deltas must carry the snapshot's stamp
 
-void overlay_set_snapshot_id(uint64 id) { cur_snap_id = id; restoring_fresh = true; }
+void overlay_set_snapshot_id(uint64 id, bool in_place)
+{
+	cur_snap_id = id;
+	restoring_fresh = !in_place;
+	restoring_in_place = in_place;
+}
 
 static bool pread_full(int fd, void *buf, size_t len, loff_t off)
 {
@@ -112,6 +125,7 @@ struct disk_overlay : public disk_generic {
 	int layer_fd;			// read-only layer between the delta and the base, or -1
 	uint8 *layer_bitmap;
 	uint32 layer_blocks;
+	bool stamped = false;	// the header carries an in-place snapshot's id: clear it before a write
 
 	disk_overlay() : base_fd(-1), delta_fd(-1), base_rw(false), ro(false), base_start(0), sz(0),
 		bitmap(NULL), nblocks(0), bitmap_len(0), data_off(0), delta_blocks(0), frozen_id_valid(false),
@@ -173,6 +187,7 @@ struct disk_overlay : public disk_generic {
 		if (len == 0) return 0;
 		if (delta_fd < 0)
 			return pwrite_full(base_fd, buf, len, base_start + off) ? len : 0;
+		if (stamped && !unstamp()) return 0;
 		uint32 first = off / BS, last = (off + len - 1) / BS;
 		if ((off % BS) && !copy_up(first)) return 0;
 		// An unaligned write wholly inside one sector only needs one copy.
@@ -207,6 +222,15 @@ struct disk_overlay : public disk_generic {
 		h.base = id;
 		h.crc = snapshot_crc32(0, &h, sizeof h);
 		return pwrite_full(delta_fd, &h, sizeof h, 0);
+	}
+
+	// The delta no longer holds what its in-place snapshot saw: the stamp
+	// goes, durably, before the change it guards against
+	bool unstamp(void) {
+		if (!write_header(0, frozen_id) || fdatasync(delta_fd) < 0) return false;
+		stamped = false;
+		printf("macbox: overlay: first write to %s since its in-place snapshot; mark cleared\n", delta_path.c_str());
+		return true;
 	}
 
 	// Create or open the delta file; fresh = must not contain data yet
@@ -273,6 +297,23 @@ struct disk_overlay : public disk_generic {
 		}
 		if (fresh && h.snap_id != snap_id)
 			write_header(snap_id, id);
+		if (restoring_in_place) {
+			if (!snap_id || h.snap_id != snap_id) {
+				fprintf(stderr, "macbox: overlay: %s does not hold the disk of snapshot %016llx (it carries %016llx)\n",
+				        dpath.c_str(), (unsigned long long)snap_id, (unsigned long long)h.snap_id);
+				return false;
+			}
+			stamped = true;
+		} else if (!fresh && h.snap_id) {
+			// A cold boot on the disk of an in-place snapshot (or on a
+			// clone's delta): that snapshot can no longer resume on it
+			if (!write_header(0, id) || fdatasync(fd) < 0) {
+				fprintf(stderr, "macbox: overlay: cannot update %s: %s\n", dpath.c_str(), strerror(errno));
+				return false;
+			}
+			printf("macbox: overlay: %s carried the mark of snapshot %016llx; cleared\n", dpath.c_str(),
+			       (unsigned long long)h.snap_id);
+		}
 		printf("macbox: overlay: disk %d %s -> delta %s (%u of %u blocks in delta)\n",
 		       index, path.c_str(), dpath.c_str(), delta_blocks, nblocks);
 		return true;
@@ -510,6 +551,22 @@ bool overlay_write_layer(int index, int fd, uint64 snap_id, uint32 *blocks)
 	return d->write_layer(fd, snap_id);
 }
 
+// --snapshot-in-place: stamp every delta with the snapshot's id, durably,
+// before the snapshot file exists. The Mac exits right after; any later
+// write or open clears the stamp again.
+bool overlay_stamp_deltas(uint64 snap_id)
+{
+	for (size_t i = 0; i < regs.size(); i++) {
+		disk_overlay *d = regs[i].opened;
+		if (!d) continue;
+		if (d->delta_fd < 0 || fdatasync(d->delta_fd) < 0 || !d->write_header(snap_id, d->frozen_id) ||
+		    fdatasync(d->delta_fd) < 0)
+			return false;
+		d->stamped = true;
+	}
+	return true;
+}
+
 // Make the new installation delta independent of its temporary Finder
 // layer. The base and layer have already been verified. Publish the bits
 // only after copying all changed sectors, before the first guest instruction.
@@ -572,8 +629,9 @@ bool overlay_check_base(int index, const SnapBuf *save_c, SnapReader *check)
 		return false;
 	}
 	if (save) {
-		// 1: an overlay disk; 2: one whose delta becomes the snapshot's layer
-		save->u8(d == NULL ? 0 : d->delta_fd >= 0 ? 2 : 1);
+		// 1: an overlay disk; 2: one whose delta becomes the snapshot's
+		// layer; 3: one whose delta stays the snapshot's disk (in place)
+		save->u8(d == NULL ? 0 : d->delta_fd < 0 ? 1 : snapshot_in_place() ? 3 : 2);
 		save->str(d ? d->path.c_str() : "");
 		save->put(&id, sizeof id);
 		return true;
@@ -586,6 +644,11 @@ bool overlay_check_base(int index, const SnapBuf *save_c, SnapReader *check)
 	if (!had) return true;	// not an overlay disk at save time (cannot happen with --snapshot-save)
 	if (!d) {
 		fprintf(stderr, "macbox: restore: disk %d (%s) is not opened through an overlay\n", index, path.c_str());
+		return false;
+	}
+	if ((had == 3) != restoring_in_place || (had == 3 && d->delta_fd < 0)) {
+		fprintf(stderr, "macbox: restore: disk %d (%s): the snapshot %s in place, and this restore %s\n", index, path.c_str(),
+		        had == 3 ? "was taken" : "was not taken", restoring_in_place ? "is" : "is not");
 		return false;
 	}
 	if ((had == 2) != (d->layer_fd >= 0)) {
@@ -629,6 +692,53 @@ void overlay_info(const char *dpath)
 	close(fd);
 }
 
+
+// --overlay-copy SRC DST: copy a delta to a new file, keeping it sparse
+// (BusyBox cp writes every hole; a delta covers the whole disk). The copy
+// carries no snapshot stamp. Run as the delta's owner: neither path is
+// followed through a symbolic link and DST must not exist. Exit status.
+int overlay_copy(const char *src, const char *dst)
+{
+	int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (in < 0) { fprintf(stderr, "macbox: overlay copy: %s: %s\n", src, strerror(errno)); return 1; }
+	struct stat st;
+	delta_header h;
+	uint32 crc = 0;
+	bool ok = fstat(in, &st) == 0 && S_ISREG(st.st_mode) && pread_full(in, &h, sizeof h, 0);
+	if (ok) { crc = h.crc; h.crc = 0; }
+	if (!ok || memcmp(h.magic, DELTA_MAGIC, 8) || h.version != DELTA_VERSION || crc != snapshot_crc32(0, &h, sizeof h) ||
+	    h.block_size != BS || h.bitmap_off != 4096 || h.data_off < 4096 + ((uint64)h.nblocks + 7) / 8 ||
+	    (loff_t)h.data_off + (loff_t)h.nblocks * BS > st.st_size) {
+		fprintf(stderr, "macbox: overlay copy: %s is not a delta\n", src);
+		close(in);
+		return 1;
+	}
+	int out = open(dst, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (out < 0) { fprintf(stderr, "macbox: overlay copy: %s: %s\n", dst, strerror(errno)); close(in); return 1; }
+	disk_overlay d;			// (only its geometry, for copy_runs)
+	d.index = -1;
+	d.nblocks = h.nblocks;
+	d.bitmap_len = (h.nblocks + 7) / 8;
+	d.data_off = h.data_off;
+	uint8 *bm = (uint8 *)calloc(1, d.bitmap_len + 1);
+	uint32 n = 0;
+	h.snap_id = 0;
+	h.crc = snapshot_crc32(0, &h, sizeof h);
+	ok = bm && pread_full(in, bm, d.bitmap_len, 4096) && ftruncate64(out, st.st_size) == 0 &&
+	     pwrite_full(out, &h, sizeof h, 0) && d.copy_runs(in, out, bm) &&
+	     pwrite_full(out, bm, d.bitmap_len, 4096) && fdatasync(out) == 0;
+	for (uint32 i = 0; ok && i < d.bitmap_len; i++) n += __builtin_popcount(bm[i]);
+	free(bm);
+	close(in);
+	if (close(out) < 0) ok = false;
+	if (!ok) {
+		fprintf(stderr, "macbox: overlay copy to %s failed: %s\n", dst, strerror(errno));
+		unlink(dst);
+		return 1;
+	}
+	printf("macbox: overlay copy: %u blocks (%u KB) from %s to %s\n", n, n / 2, src, dst);
+	return 0;
+}
 
 // Identity of a medium: size, mtime (files), CRC32 of the first and last
 // 64 KB and of 32 blocks of 4 KB spread evenly over it (256 KB read in all).

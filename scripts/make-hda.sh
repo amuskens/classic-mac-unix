@@ -59,6 +59,8 @@
 #             and opt the bundled mac account out of idle snapshot preparation.
 #             Requires APPBASE and the default CMDLINE.
 #   CMDLINE   kernel command line (default below)
+#   CMDLINE_EXTRA  words to append to the command line, default or not
+#             (mac_ram=SIZE for 24-bit Macs with more than 8 MB)
 #   RECORDED_CMDLINE  what /etc/boot-cmdline says the line should be (default
 #             CMDLINE). Tests only: a different value makes a disk whose
 #             Penguin prefs look changed, to show rcS's check (docs/accounts.md)
@@ -83,7 +85,6 @@
 #             /etc/copland/overnight.conf (docs/overnight-tests.md)
 #   BOOT_UNIQUE 1: give "Linux Boot" its unique name also with a custom
 #             BOOTLINUX built from tools/bootlinux (which accepts both)
-#   CMDLINE_EXTRA words appended to the default command line (panic=60)
 #   SERIAL_CONSOLE 0: leave console=ttyS0 off the default command line
 #
 # Host requirements: bash, python3, docker with the apple-linux-build image
@@ -140,10 +141,13 @@ if [ "${MAC_ON_DEMAND:-0}" = 1 ]; then
 fi
 if [ -z "${CMDLINE:-}" ]; then
     [ "${SERIAL_CONSOLE:-1}" = 1 ] || cmdline=${cmdline/ console=ttyS0/}
-    if [ -n "${CMDLINE_EXTRA:-}" ]; then
-        [[ $CMDLINE_EXTRA =~ ^[A-Za-z0-9_.=,:\ -]+$ ]] || { echo "make-hda: invalid CMDLINE_EXTRA" >&2; exit 1; }
-        cmdline="$cmdline $CMDLINE_EXTRA"
-    fi
+fi
+# Words appended to whichever command line was chosen above, e.g.
+# CMDLINE_EXTRA=mac_ram=32M for an SE/30 or IIcx in 24-bit mode with more
+# than 8 MB (Penguin sees only 8 MB there; patches/kernel/0091), or panic=60.
+if [ -n "${CMDLINE_EXTRA:-}" ]; then
+    [[ $CMDLINE_EXTRA =~ ^[A-Za-z0-9_.=,:\ -]+$ ]] || { echo "make-hda: invalid CMDLINE_EXTRA" >&2; exit 1; }
+    cmdline="$cmdline $CMDLINE_EXTRA"
 fi
 if [ -n "${CARD:-}" ]; then
     [[ $CARD =~ ^[A-Za-z0-9_-]{1,16}$ ]] || { echo "make-hda: invalid CARD" >&2; exit 1; }

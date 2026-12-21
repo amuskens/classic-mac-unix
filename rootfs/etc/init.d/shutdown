@@ -7,6 +7,15 @@
 # Keep the graphical VT through the final sync and hardware power-off.
 # /run is tmpfs. The marker also covers shutdown from a serial shell.
 if [ -d /run/desk ]; then touch /run/desk/shutdown; fi
+# The SSH watch (docs/remote-access.md), or it would start a new server
+# (and perhaps write a host key to /) while everything stops: wait until it
+# has gone, then stop its server and wait for a host key being written.
+# Open SSH sessions end with the other processes.
+w=$(cat /run/remote-ssh-watch.pid 2>/dev/null) && kill -TERM "$w" 2>/dev/null && {
+    i=0
+    while [ -d /proc/$w ] && [ $i -lt 30 ]; do usleep 100000; i=$((i + 1)); done
+}
+[ ! -x /usr/sbin/remote-ssh-watch ] || /usr/sbin/remote-ssh-watch stop
 # The supervisor first, or it would start a new Mac (docs/crash-handling.md):
 # on SIGTERM it stops macbox and does not restart it.
 sup=$(cat /run/macbox/supervisor.pid 2>/dev/null) && kill -TERM "$sup" 2>/dev/null && usleep 200000
@@ -22,6 +31,16 @@ pids=$(macbox-pid) && {
         usleep 100000; i=$((i + 1))
     done
     kill -KILL $pids 2>/dev/null && usleep 200000
+}
+# The AppleTalk print server (S46appletalk, docs/appletalk.md): both of its
+# processes keep /var/log/macpapd.log open for writing. First: it hands
+# jobs to macprintd, which must not stop while one is still arriving
+pids=$(pidof macpapd) && {
+    echo "shutdown: stopping macpapd"
+    kill -TERM $pids 2>/dev/null
+    i=0
+    while [ $i -lt 30 ] && pidof macpapd > /dev/null; do usleep 100000; i=$((i + 1)); done
+    pids=$(pidof macpapd) && kill -KILL $pids 2>/dev/null
 }
 # The print service (docs/printing.md) keeps its log and the spool file of
 # a job that is still arriving open for writing
