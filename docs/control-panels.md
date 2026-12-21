@@ -43,35 +43,91 @@ mode restores its saved preference.
 
 ### Sound priority
 
-While a MacBox plays sound, the threads that carry it go one step (one
-nice value) above that Mac's own priority: the emulation thread, where
-the Mac's Sound Manager mixes, and the `macbox-tick` thread that times
-it. Both also get a 1 ms scheduler slice, so they run soon after waking
-without taking a larger share. One second after the last sound block,
-they drop back. The steps make one ladder:
+While a MacBox plays sound, the threads that carry it move up desk's
+ladder. The `macbox-tick` thread, which times the 60 Hz interrupt in
+which the Mac's Sound Manager mixes, goes one step above that Mac's
+emulation thread. It also gets a 0.3 ms scheduler slice: shorter than the
+kernel's 0.7 ms default, so it runs as soon as it wakes instead of
+waiting out a busy thread's slice (up to a 10 ms tick on the Quadra), but
+longer than desk's 0.2 ms, so it never cuts ahead of desk. The tick
+thread uses almost no CPU, so this changes how fast it runs, not how
+much. The emulation thread, where the mixer runs, goes one step up unless
+it is already on the active Mac's high rungs (Favor foreground, full
+screen); it keeps the default slice. Only the active Mac's tick thread is
+raised. A Mac behind keeps its tick thread at its launch value (0),
+where all of a Mac's helper threads run, and desk never lowers it. Blocks
+of pure silence do not count as playing. One second after the last
+sound, everything drops back. The steps make one ladder (nice values;
+lower runs first):
 
-| MacBox | silent | playing |
-|---|---|---|
-| desktop server (`desk`) | −5 | (−8 during mouse movement) |
-| active, full screen in its own Space | −3 | −4 |
-| active, Favor foreground | −2 | −3 |
-| active, Balanced | +2 | +1 |
-| behind, Balanced | +10 | +9 |
-| behind, Favor foreground or a Space | +15 | +14 |
+| MacBox | silent | playing: emulation | playing: `macbox-tick` |
+|---|---|---|---|
+| desktop server (`desk`) | −5 (−8 during mouse movement) | | |
+| active, full screen in its own Space | −3 | −3 | −4 |
+| active, Favor foreground or a Space | −2 | −2 | −3 |
+| active, Balanced | +2 | +1 | −1 |
+| sshd, Wi-Fi, other Mac threads | 0 | | |
+| behind, Balanced | +10 | +9 | 0 (unchanged) |
+| behind, Favor foreground or a Space | +15 | +14 | 0 (unchanged) |
 
-Only one Mac is active. A Mac behind stays at least seven steps below the
-active Mac even while it plays, so its sound gets spare time but never
-time the front Mac needs. Nothing runs real-time, so sshd and the Wi-Fi
-helper at 0 keep their share. The table and its rules are in
-`desktop/src/mac_priority.h` and tested on the host
+A full-screen game that plays sound all the time is therefore the most
+favoured work on the machine after desk itself, and its sound thread is
+just under desk. Only one Mac is active. A Mac behind stays at least
+seven steps below the active Mac even while it plays, and its tick
+thread stays below the active Mac's raised tick thread, so its sound gets
+spare time but never time the front Mac needs. Nothing runs real-time, so
+sshd and the Wi-Fi helper at 0 keep their share. The table and its rules
+are in `desktop/src/mac_priority.h` and tested on the host
 (`make -C desktop test`).
 
-To compare, create `/etc/desk/no-sound-priority` (or start desk with
-`DESK_NO_SOUND_PRIORITY` set). Within a second the sound steps, the
-short slice and the full-screen step are off and the Macs return to the
-values before them. desk's own −5 returns to −3 only at desk's next
-start. The SIGUSR1 stats line `sound priority:` counts raises and drops
-and Macs without a named tick thread (an older macbox).
+The ladder runs only while desk really holds −5. If desk could not set
+its own priority (started at another nice, or refused by the kernel), the
+ladder stays off, so no Mac can rank level with or above desk. To compare,
+create `/etc/desk/no-sound-priority` (or start desk with
+`DESK_NO_SOUND_PRIORITY` set). Within a second the sound steps, the tick
+slice and the full-screen step are off and the Macs return to the values
+before them. desk's own −5 returns to −3 only at desk's next start;
+removing the file again turns the ladder back on only if desk started
+without it. The SIGUSR1 stats line `sound priority:` shows desk's
+intended, starting and current nice, and counts sound rungs applied and
+dropped and Macs without a named tick thread (an older macbox).
+
+#### Review decisions
+
+Two reviews (correctness; security and CPU cost) checked this work before
+it ran on a Quadra. Fixed: the slice was 1 ms, longer than the default,
+so it delayed the sound threads instead of hurrying them; the tick thread
+sat level with its main thread and was lowered behind; the ladder could
+rank a Mac above desk when desk had not reached −5; the end of a launch
+boost could reset a raised tick thread; silent blocks held the rung; the
+counters counted rungs never applied; and a "FIFO full" reading in the
+Quadra driver (patch 0097) set the level estimate to the whole FIFO,
+which would starve the feed if the real EASC uses that bit differently,
+so it now raises the estimate only to the lead. Not changed, with reasons:
+
+- **The tick thread is found by its name.** Another process of the same
+  user can rename a thread of that Mac to `macbox-tick`, and a thread id
+  can be reused between the check and the change. Either way the thread
+  gets only that Mac's own rung, never real-time and never above desk;
+  the reuse needs a full PID wrap within microseconds; and the launch
+  boost already works the same way. Having macbox report the tid over the
+  desk socket would need a protocol change in both programs.
+- **MacBox treats an open sound channel as sound.** While a channel is
+  open (even silent), a Mac takes every 60 Hz interrupt instead of
+  merged ones. desk now ignores silent blocks for the ladder; whether the
+  guest mixer sends silent blocks at all is read on the Quadra from the
+  SIGUSR2 `sound:` line (`empty`, `pulls`, `sent`) with a game's channel
+  open and quiet.
+- **The Quadra driver pads for up to 300 ms after a stream ends.** That
+  is about 10 ms of CPU per sound end, only after sound. Stopping the pad
+  sooner would let the FIFO run empty, which may click on a real EASC; it
+  is kept until that is heard on the Quadra.
+- **desk's own nice moves from −3 to −5.** desk can take more CPU from a
+  front Mac while it composites. Speedometer is to be measured on the
+  Quadra with the ladder on and off (`/etc/desk/no-sound-priority`,
+  restart desk) before this is kept.
+- **The clock is read on every sound pull even with pacing off.** About
+  60 calls a second while sound plays, under 0.1% of the CPU.
 
 These settings change how Linux divides CPU time when several tasks need
 it. A busy MacBox can use spare CPU time. No mode reserves a fixed percentage

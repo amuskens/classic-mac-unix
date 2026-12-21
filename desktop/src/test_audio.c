@@ -287,6 +287,14 @@ static void check_prefill(Client *a, Client *b)
 	sound_tick(now_ms());
 	assert(pending(fd[0]) == 1 && !sound.prefill);
 
+	/* Blocks of exact silence still play but do not hold the rung. */
+	struct desk_pcm quiet = {.frames = 3, .samples = {128, 128, 128}};
+	a->sound_until = 0;
+	test_now += 17;
+	sound_packet(a, &quiet);
+	assert(a->queued == 1 && !a->sound_until);
+	a->queued = 0;
+
 	/* A hidden Mac's blocks are not played and raise nothing. */
 	other.minimized = 1;
 	b->sound_until = 0;

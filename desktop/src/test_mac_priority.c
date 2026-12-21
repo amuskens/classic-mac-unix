@@ -13,43 +13,62 @@ static MacRung rung(int active, int exclusive, int fullscreen, int foreground, i
 int main(void)
 {
 	/* The table in mac_priority.h. */
-	assert(rung(1, 1, 1, 0, 0, 1).main_nice == -3);
-	assert(rung(1, 1, 1, 0, 1, 1).main_nice == -4 && rung(1, 1, 1, 0, 1, 1).tick_nice == -4);
-	assert(rung(1, 0, 0, 1, 0, 1).main_nice == -2 && rung(1, 0, 0, 1, 1, 1).main_nice == -3);
-	assert(rung(1, 0, 0, 0, 0, 1).main_nice == 2 && rung(1, 0, 0, 0, 1, 1).main_nice == 1);
-	assert(rung(0, 0, 0, 0, 0, 1).main_nice == 10 && rung(0, 0, 0, 0, 1, 1).main_nice == 9);
-	assert(rung(0, 0, 0, 1, 0, 1).main_nice == 15 && rung(0, 1, 0, 0, 1, 1).main_nice == 14);
+	MacRung r;
+	assert(rung(1, 1, 1, 0, 0, 1).main_nice == -3 && !rung(1, 1, 1, 0, 0, 1).tick);
+	r = rung(1, 1, 1, 0, 1, 1);
+	assert(r.main_nice == -3 && r.tick && r.tick_nice == -4);
+	r = rung(1, 0, 0, 1, 1, 1);
+	assert(rung(1, 0, 0, 1, 0, 1).main_nice == -2 && r.main_nice == -2 && r.tick_nice == -3);
+	r = rung(1, 0, 0, 0, 1, 1);
+	assert(rung(1, 0, 0, 0, 0, 1).main_nice == 2 && r.main_nice == 1 && r.tick && r.tick_nice == -1);
+	r = rung(0, 0, 0, 0, 1, 1);
+	assert(rung(0, 0, 0, 0, 0, 1).main_nice == 10 && r.main_nice == 9 && r.sound && !r.tick);
+	r = rung(0, 1, 0, 0, 1, 1);
+	assert(rung(0, 0, 0, 1, 0, 1).main_nice == 15 && r.main_nice == 14 && !r.tick);
 	/* An active Mac in a Space that is not shown is not full-screen. */
 	assert(rung(1, 1, 0, 0, 0, 1).main_nice == -2);
 	assert(desk_nice(1) == -5 && desk_nice(0) == -3);
+	/* The tick slice makes the tick thread preempt default (0.7 ms)
+	 * tasks on waking, but not desk (0.2 ms). */
+	assert(MAC_TICK_SLICE_NS < 700000 && MAC_TICK_SLICE_NS > 200000);
 
 	/* The rules, over every state. */
 	for (int i = 0; i < 64; i++) {
 		int active = i & 1, exclusive = i >> 1 & 1, fullscreen = i >> 2 & 1;
 		int foreground = i >> 3 & 1, playing = i >> 4 & 1, ladder = i >> 5 & 1;
-		MacRung r = rung(active, exclusive, fullscreen, foreground, playing, ladder);
+		int favor = exclusive || foreground;
+		r = rung(active, exclusive, fullscreen, foreground, playing, ladder);
 		MacRung silent = rung(active, exclusive, fullscreen, foreground, 0, ladder);
 		/* Switched off: exactly the rules before the ladder. */
-		if (!ladder) {
-			int favor = exclusive || foreground;
-			assert(r.main_nice == (favor ? (active ? -2 : 15) : (active ? 2 : 10)) && !r.sound);
-		}
-		/* Sound is one step above the Mac's own rung, never more. */
+		if (!ladder)
+			assert(r.main_nice == (favor ? (active ? -2 : 15) : (active ? 2 : 10)) &&
+			       !r.sound && !r.tick);
+		assert(!silent.sound && !silent.tick);
+		/* Sound moves the main thread at most one step, never down. */
 		assert(r.sound == (ladder && playing));
-		assert(r.main_nice == silent.main_nice - (r.sound ? MAC_SOUND_STEP : 0));
-		if (r.sound) assert(r.tick_nice == r.main_nice);
-		/* desk ranks above every Mac rung. */
+		assert(r.main_nice <= silent.main_nice && r.main_nice >= silent.main_nice - MAC_SOUND_STEP);
+		/* The active Mac's tick thread is above its main thread and
+		 * above every Mac helper thread at 0; behind, it is untouched. */
+		assert(r.tick == (r.sound && active));
+		if (r.tick) assert(r.tick_nice < r.main_nice && r.tick_nice < 0);
+		/* desk ranks above every Mac thread. */
 		assert(desk_nice(ladder) < r.main_nice);
+		if (r.tick) assert(desk_nice(ladder) < r.tick_nice);
 		/* A Mac behind, even playing, ranks below any active Mac, even
-		 * a silent one with the Auto setting. */
+		 * a silent one with the Auto setting, and its tick thread (at
+		 * 0) below the active Mac's raised tick thread. */
 		if (!active)
 			for (int j = 0; j < 64; j += 2) {
 				MacRung a = rung(1, j >> 1 & 1, j >> 2 & 1, j >> 3 & 1, j >> 4 & 1, ladder);
 				assert(r.main_nice > a.main_nice);
+				if (a.tick) assert(a.tick_nice < 0);
 			}
 	}
-	/* One ladder: full-screen above front above behind, for the same setting. */
-	assert(rung(1, 1, 1, 0, 1, 1).main_nice < rung(1, 0, 0, 1, 1, 1).main_nice);
+	/* One ladder: full-screen above front above behind, silent and
+	 * playing, main and tick threads. */
+	assert(rung(1, 1, 1, 0, 0, 1).main_nice < rung(1, 0, 0, 1, 0, 1).main_nice);
+	assert(rung(1, 1, 1, 0, 1, 1).tick_nice < rung(1, 0, 0, 1, 1, 1).tick_nice);
+	assert(rung(1, 0, 0, 1, 1, 1).tick_nice < rung(1, 0, 0, 0, 1, 1).tick_nice);
 	assert(rung(1, 0, 0, 0, 1, 1).main_nice < rung(0, 0, 0, 0, 1, 1).main_nice);
 	/* The launch boost stays below desk with or without the ladder. */
 	assert(LAUNCH_BOOST_NICE > desk_nice(1) && LAUNCH_BOOST_NICE >= desk_nice(0));

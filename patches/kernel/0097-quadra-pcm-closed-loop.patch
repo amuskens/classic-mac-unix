@@ -11,8 +11,10 @@ charged for its real lateness, then tops the FIFO up to lead_samples
 (768, 34.8 ms; clamped to 368..960, the FIFO holds 1024). The FIFO
 status register (0x804, clear-on-read; MAME asc.cpp: bit 0 below half,
 bit 1 full or empty) only corrects the estimate; pcm_irq now keeps what
-it reads for the timer. Nothing depends on the status or the interrupt,
-which are unverified on a real EASC.
+it reads for the timer. The status and the interrupt are unverified on
+a real EASC, so the feed never depends on them: a "full" reading raises
+the estimate no higher than the lead, and the counters show what the
+chip reports.
 
 Playback starts once two blocks are queued, or two jiffies after the
 first write, and writes the lead at once. When the queue runs dry the
@@ -129,7 +131,7 @@ counters: padded_samples, half_empty, empty_seen, full_seen.
  	} else {
  		fraction += RATE;
  		n = fraction / HZ;
-@@ -99,17 +156,153 @@
+@@ -99,17 +156,157 @@
  		}
  	} else {
  		empty_ticks = 0;
@@ -264,14 +266,18 @@ counters: padded_samples, half_empty, empty_seen, full_seen.
 +		stat_padded += pad;
 +		level += pad;
 +	}
-+	/* bit 1 without bit 0 right after writing: the FIFO is full, so
-+	 * it holds more than estimated. */
++	/* bit 1 without bit 0 right after writing: by MAME's model the
++	 * FIFO is full. That is unverified on a real EASC, so it only
++	 * raises the estimate to the lead (no write next run) and never
++	 * to the full FIFO, which would starve the feed for two jiffies
++	 * if the bit means something else. */
 +	status = take_status();
 +	if (status & 1)
 +		keep_status(1);
 +	if ((status & 3) == 2) {
 +		stat_full++;
-+		level = FIFO_SIZE;
++		if (level < lead)
++			level = lead;
 +	}
 +	mod_timer(timer, now);
 +}
@@ -290,7 +296,7 @@ counters: padded_samples, half_empty, empty_seen, full_seen.
  static DEFINE_TIMER(pump, feed);
  
  static ssize_t pcm_write(struct file *file, const char __user *data,
-@@ -127,6 +320,8 @@
+@@ -127,6 +324,8 @@
  		mutex_unlock(&writer);
  		return -EAGAIN;
  	}
@@ -299,7 +305,7 @@ counters: padded_samples, half_empty, empty_seen, full_seen.
  	kfifo_in(&samples, block, len);
  	stat_blocks++;
  	if (kfifo_len(&samples) > stat_max_queued)
-@@ -169,8 +364,9 @@
+@@ -169,8 +368,9 @@
  static irqreturn_t pcm_irq(int irq, void *data)
  {
  	/* Acknowledge the ASC FIFO interrupt even when the timer is

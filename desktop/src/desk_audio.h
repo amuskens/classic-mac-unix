@@ -149,6 +149,17 @@ static int sound_audible(Client *c)
 	return 0;
 }
 
+/* Whether a block carries sound: the guest mixer may keep sending
+ * blocks of exact silence (128) while a game holds a channel open, and
+ * those must not hold the Mac's sound rung (mac_priority.h). */
+static int pcm_audible(const struct desk_pcm *p)
+{
+	unsigned n = p->frames < DESK_FRAMES ? p->frames : DESK_FRAMES;
+	for (unsigned i = 0; i < n; i++)
+		if (p->samples[i] != 128) return 1;
+	return 0;
+}
+
 static void sound_packet(Client *c, struct desk_pcm *p)
 {
 	Win *front = wm_active_mac();
@@ -157,13 +168,14 @@ static void sound_packet(Client *c, struct desk_pcm *p)
 		c->queued = 0;
 	} else if (p->frames && c->queued >= 3) {
 		sound.st.full++;
-		c->sound_until = mac_sound_until(now_ms());
+		if (pcm_audible(p)) c->sound_until = mac_sound_until(now_ms());
 	} else if (p->frames) {
 		c->pcm[(c->next + c->queued) % 3] = *p;
 		c->queued++;
 		uint32_t now = now_ms();
-		/* The Mac's sound rung (mac_priority.h) holds while it plays. */
-		c->sound_until = mac_sound_until(now);
+		/* The Mac's sound rung (mac_priority.h) holds while it plays
+		 * something other than silence. */
+		if (pcm_audible(p)) c->sound_until = mac_sound_until(now);
 		int idle = !sound.streaming && (uint32_t)(now - sound.last_mixed) >= SOUND_IDLE_MS;
 		if (quadra_pcm >= 0 && !sound.test && !sound.alert && sound_prefill_enabled(now) &&
 		    (sound.prefill || idle)) {
