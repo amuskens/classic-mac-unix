@@ -80,6 +80,7 @@ check "12 MB Duo: no console Mac, 2 MB app Macs, one at a time" '[ "$(v /t/d12/r
 check "12 MB Duo: no Finder indexer" 'grep -qx DESK_NO_INDEX=1 /t/d12/run/copland/desk.env'
 check "12 MB Duo: no print service or AppleTalk printers" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 0 ]'
 check "12 MB Duo: 16 greys on the GSC panel" 'grep -qx DESK_GRAYSCALE=1 /t/d12/run/copland/desk.env'
+check "12 MB Duo: screen recorded" '[ "$(v /t/d12/run/copland/machine FB)" = 640x400 ] && [ "$(v /t/d12/run/copland/machine FB_BPP)" = 4 ] && [ "$(v /t/d12/run/copland/machine FB_NAME)" = GSC ]'
 mk /t/dk "PowerBook Duo 230" 68030 none 9 8 640x480 "Generic NuBus" k
 COPLAND_TEST_ROOT=/t/dk sh /S05 > /dev/null 2>&1
 check "Duo on a MiniDock monitor: no grey override" '! grep -q DESK_GRAYSCALE /t/dk/run/copland/desk.env'
@@ -91,6 +92,10 @@ COPLAND_TEST_ROOT=/t/i20 sh /S05 > /dev/null 2>&1
 check "20 MB IIcx: console Mac 4 MB, app Macs 2 MB, one at a time" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
 check "20 MB IIcx: Finder indexer kept" '! grep -q DESK_NO_INDEX /t/i20/run/copland/desk.env'
 check "20 MB IIcx: print services kept" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 1 ]'
+check "20 MB IIcx: Thousands on the TrueColor 24 recorded" '[ "$(v /t/i20/run/copland/machine FB_BPP)" = 16 ] && [ "$(v /t/i20/run/copland/machine FB_NAME)" = Generic_NuBus ]'
+mk /t/i32 "IIcx" 68030 68882 17 32 640x480 "Generic NuBus" n
+COPLAND_TEST_ROOT=/t/i32 sh /S05 > /dev/null 2>&1
+check "20 MB IIcx: Millions recorded" '[ "$(v /t/i32/run/copland/machine FB_BPP)" = 32 ] && [ "$(v /t/i32/run/copland/machine FB)" = 640x480 ]'
 
 # copland-overnight's FPU gate, on its own (machine() as the harness has it)
 gate() { # FPU fpu_less_apps macbox-file

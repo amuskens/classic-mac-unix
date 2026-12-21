@@ -104,7 +104,7 @@ write_run() { # name: atomically replace $run/name with stdin
     case $class:$fbbpp:$fbname:$fbsize in duo*:4:GSC:640x400|duo*:8:GSC:640x400) echo "DESK_GRAYSCALE=1";; esac
     [ "$desk_index" = 1 ] || echo "DESK_NO_INDEX=1"
 } | write_run desk.env || note "cannot write $run/desk.env"
-echo "  machine: $class ($model), $cpu, FPU $hasfpu, ${mem} MB, screen ${fbsize:-none}x${fbbpp:-?}"
+echo "  machine: $class ($model), $cpu, FPU $hasfpu, ${mem} MB, screen ${fbsize:-none}x${fbbpp:-?} ${fbname:-}"
 
 # Everything below writes the disk; with a read-only root there is nothing to do.
 if ! touch "$var/.rw" 2>/dev/null; then

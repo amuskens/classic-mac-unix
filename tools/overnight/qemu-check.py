@@ -3,6 +3,7 @@
 
     python3 tools/overnight/qemu-check.py CARD.hda --key PRIVKEY [--out DIR]
         [--ram 128] [--timeout 3600] [--boots 1] [--kill-first SECS]
+        [--depth 8] [--shots SECS]
 
 Boots CARD.hda (built by scripts/make-universal.sh with --overnight and
 --remote-key) with out/vmlinux and the card's own command line, read from
@@ -19,6 +20,10 @@ again and check that the second run reports the unclean end.
 reached, so it waits for the harness's "stop" line on the serial console,
 stops QEMU, and reads the results off the disk with extract.sh, as the
 owner would from an SD card.
+--depth 1|2|4|8|24: the screen depth (q800's DAFB has no 16-bit mode; its
+24-bit mode is 32 bits per pixel in memory, as Millions on a NuBus card).
+--shots SECS: a PNG screenshot every SECS through QEMU's monitor, as
+OUT/shot-BOOT-SECS.png.
 The disk is used through a qcow2 overlay; the image is never written.
 QEMU timings are not real-Mac measurements.
 """
@@ -29,6 +34,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 ap = argparse.ArgumentParser()
@@ -42,6 +48,8 @@ ap.add_argument("--boots", type=int, default=1)
 ap.add_argument("--kill-first", type=int, default=0)
 ap.add_argument("--port", type=int, default=8765)
 ap.add_argument("--no-net", action="store_true")
+ap.add_argument("--depth", type=int, default=8, choices=[1, 2, 4, 8, 24])
+ap.add_argument("--shots", type=int, default=0)
 a = ap.parse_args()
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -73,14 +81,37 @@ if os.path.exists(ovl):
 subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.hda), ovl], check=True)
 ssh_port = 2200 + os.getpid() % 500
 
+def shooter(q, n, mon):
+    """A screenshot every --shots seconds while QEMU runs (HMP screendump)."""
+    t0 = time.time()
+    while q.poll() is None:
+        time.sleep(a.shots)
+        secs = int(time.time() - t0)
+        png = os.path.abspath(os.path.join(a.out, f"shot-{n}-{secs:05d}.png"))
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(10)
+            s.connect(mon)
+            s.recv(4096)
+            s.sendall(f"screendump {png} -f png\n".encode())
+            time.sleep(2)
+            s.close()
+        except OSError:
+            pass
+
 def boot(n):
     log = os.path.join(a.out, f"serial-{n}.log")
-    return subprocess.Popen(
+    mon = os.path.join("/tmp", f"qemu-check-{os.getpid()}-{n}.mon")
+    q = subprocess.Popen(
         ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-append", cmdline,
-         "-display", "none", "-g", "640x480x8", "-serial", f"file:{log}",
+         "-display", "none", "-g", f"640x480x{a.depth}", "-serial", f"file:{log}",
+         *(["-monitor", f"unix:{mon},server,nowait"] if a.shots else []),
          *(["-nic", "none"] if a.no_net else ["-nic", f"user,model=dp83932,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"]),
          "-drive", f"file={ovl},format=qcow2,if=none,id=d0", "-device", "scsi-hd,drive=d0,scsi-id=0"],
-        stdin=subprocess.DEVNULL, stdout=open(os.path.join(a.out, f"qemu-{n}.out"), "wb"), stderr=subprocess.STDOUT), log
+        stdin=subprocess.DEVNULL, stdout=open(os.path.join(a.out, f"qemu-{n}.out"), "wb"), stderr=subprocess.STDOUT)
+    if a.shots:
+        threading.Thread(target=shooter, args=(q, n, mon), daemon=True).start()
+    return q, log
 
 def runs():
     d = os.path.join(push_dir, card)

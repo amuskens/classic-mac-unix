@@ -107,7 +107,7 @@ push_file() { # file: best effort, never blocks a test for long
 summary() {
     {
         echo "card=$card run=$run class=$class"
-        echo "model=$(machine MODEL) cpu=$(machine CPU) fpu=$(machine FPU) mem=$(machine MEM_MB)MB"
+        echo "model=$(machine MODEL) cpu=$(machine CPU) fpu=$(machine FPU) mem=$(machine MEM_MB)MB screen=$(machine FB)x$(machine FB_BPP) $(machine FB_NAME)"
         echo "started_uptime=$started now_uptime=$(upi)"
         awk -F'\t' '{ n[$3]++ } END { printf "PASS=%d FAIL=%d SKIP=%d\n", n["PASS"], n["FAIL"], n["SKIP"] }' steps.tsv
         awk -F'\t' '$3 == "FAIL" { print "FAIL " $2 ": " $4 }' steps.tsv
@@ -227,7 +227,7 @@ if want identity; then
         echo "--- df"; df -k /
         echo "--- previous"; echo "${prev_note:-clean or first}"
     } > machine.txt 2>&1
-    step identity PASS "$(machine MODEL), $(machine MEM_MB) MB, card $card"
+    step identity PASS "$(machine MODEL), $(machine MEM_MB) MB, FPU $(machine FPU), screen $(machine FB)x$(machine FB_BPP) $(machine FB_NAME), card $card"
     [ -z "$ro" ] || step rootfs FAIL "root filesystem is read-only (see the boot messages: e2fsck); results only in RAM"
     push_file machine.txt
 fi
