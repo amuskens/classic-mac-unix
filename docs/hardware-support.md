@@ -21,8 +21,11 @@ Nothing has run on real hardware yet. "Emulated" means QEMU `q800`, Snow
 - **An FPU is expected.** The 68030 machines have a 68881/68882. On machines
   without one (68LC040 Quadras, a IIsi without the FPU card, the LC II) Linux
   programs that use floating point rely on the kernel's FPU emulation
-  (`CONFIG_M68KFPU_EMU`). That path is not tested yet. Mac OS uses its own
-  software floating point (SANE), so Mac programs are not affected.
+  (`CONFIG_M68KFPU_EMU`). That path is not tested yet. Mac programs are
+  affected too: MacBox tells its Mac that an FPU is present, so on these
+  hosts the Mac's FPU instructions also go to the kernel emulator, which
+  does not implement sine, cosine, tangent, log or exp. See "FPU" in
+  [duo-230.md](duo-230.md).
 - **RAM.** The kernel is about 3.3 MB today (3.7 MB with ext4). The full
   minimum has not been measured. Plan on 16 MB or more for one Mac, and 32 MB
   or more for several Macs or snapshots. The SE/30 and most of the II series
@@ -53,8 +56,9 @@ Duo 230 has been studied, and only from source: see [duo-230.md](duo-230.md)
 for what is expected to work and a first-boot checklist. Its figures in the
 table above are from memory and not checked against Apple documentation.
 The other Duos have the same kernel model entry and were not studied
-further. The PowerBook 140 to 180 use an older power manager type that the
-6.18 kernel's driver does not handle.
+further. The PowerBook 140, 145, 160, 165, 170 and 180 families (not the
+150) use an older power manager type that the 6.18 kernel's driver does
+not handle.
 
 ## Test machines
 
