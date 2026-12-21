@@ -708,6 +708,13 @@ static const uint8 adbop_patch[] = {	// Call ADBOp() completion procedure
 };
 
 
+// Mac address of the Microseconds() replacement that InstallDrivers() puts
+// in the OS trap table, to compare with what the table holds later
+uint32 MicrosecondsPatchAddr(void)
+{
+	return ROMBaseMac + microseconds_offset;
+}
+
 /*
  *  Install .Sony, disk and CD-ROM drivers
  */

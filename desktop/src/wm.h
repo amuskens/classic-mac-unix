@@ -18,7 +18,7 @@
 
 struct Client;
 
-enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX, WK_REMOTE, WK_MISSION, WK_DOCK };
+enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX, WK_REMOTE, WK_MISSION, WK_DOCK, WK_PREFS };
 enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN, WM_PRELOADING };
 #define WM_BOOT_MAC 0x400 /* internal only, never accepted from a client */
 
@@ -69,11 +69,16 @@ enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_CLOSE, CMD_CLEANUP, CMD_RESTART, CMD_SHUTDOWN, CMD_SHOWCLIP,
        CMD_REMOTE, CMD_PROFILER, CMD_DISPLAY, CMD_BOX, CMD_TCPIP, CMD_CONTROLS, CMD_QUIT, CMD_AUDIO,
        CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_STARTUP_DISK, CMD_MISSION, CMD_DOCK,
+       CMD_PREFS = 80 /* + PANEL_* (panels.h) */,
        CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
 extern int wm_nwins;
 unsigned wm_click_ms(unsigned normal);
+/* desk_prefs changed (DESK_PREFS_* groups): recolour and relabel chrome. */
+void wm_prefs_changed(unsigned groups);
+/* Row of a native Control Panels item (name without "..."), or -1. */
+int wm_panel_row(const char *name);
 extern Surface *wm_screen;
 /* A tagged direct pixel is covered by the cursor/outline when its
  * indexed companion changes from WM_DIRECT to black or white. */
@@ -95,6 +100,7 @@ typedef struct {
 #define MISSION_DEFAULTS ((MissionSettings){MISSION_AUTO, 26, 512})
 extern MissionSettings wm_mission;
 extern int wm_effects;
+extern int wm_dock_slide;	/* animate automatic Dock hiding (default on) */
 extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
 int wm_fullscreen(const Win *w);
@@ -125,6 +131,7 @@ void wm_motion_report(WmMotion *m, int dx, int dy, uint32_t now);
 void wm_motion_flush(WmMotion *m);
 void wm_mouse_abs(int x, int y, uint32_t now);
 void wm_context(Win *w, const struct desk_context *m);
+void wm_drag_image(Win *w, const struct desk_drag_image *m);
 void wm_button(int button, int down, uint32_t now);
 void wm_key(int code, int value, int ch, int mods, uint32_t now);
 #define WM_KEY_TAB 15		/* evdev KEY_TAB: Command-Tab switches windows */

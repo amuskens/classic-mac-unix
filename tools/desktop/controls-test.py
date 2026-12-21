@@ -18,11 +18,7 @@ def check(msg, ok):
 
 def macbox_panel():
     d.ptr_home()
-    d.ptr_to(15, 10)
-    d.press()
-    d.ptr_to(90, 60)
-    d.ptr_to(200, 60)
-    d.ptr_to(235, 92)
+    d.point_to_panel("MacBox")
     d.release()
 
 

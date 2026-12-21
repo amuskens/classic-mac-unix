@@ -275,6 +275,40 @@ go through a shadow screen that a thread copies to the real one.
 - While an app Mac changes depth, its window's area shows the Mac's
   desktop pattern for a moment.
 
+## System components in the clean 7.5.3 disks (docs/system753.md)
+
+Open. Found by reading the built disks, not yet tried on a Mac.
+
+- **No printer is chosen.** Neither Apple System file has the `STR `
+  resource -8192 that names the current printer driver. Until someone
+  picks a printer in the Chooser, an application that opens the Printing
+  Manager gets an error. Survey application 084 (YOOZ) asked for exactly
+  this. Every guest disk now has the Chooser, but only `printing.dsk`
+  holds a driver (ImageWriter) for it to list. On the other disks the
+  Chooser shows nothing to choose, and an app Mac's clone discards a
+  choice made on `printing.dsk` on exit.
+  A preset would have to be written into the base disk's System file
+  before the first snapshot.
+- **MacTCP has factory settings.** `build753.sh` copies the control panel
+  from the Easy Install disk as Apple shipped it: no name server, and no
+  MacTCP DNR file. Survey applications 075 (NCSA Telnet, resolver
+  unavailable), 047 (MacCVSClient) and probably 091 (Fetch, error -98)
+  met this. MacTCP keeps its settings in the control panel file, so
+  choosing Ethernet and Server in MacTCP on the Easy Install disk before
+  running the builder should carry over. `compat753.sh` in `classic`
+  mode copies a configured MacTCP and MacTCP DNR from another donor.
+- **The Mac's location is not set.** Survey applications 024 (Eudora
+  Light) and 080 (Vremya) warned that Map has no location. The Map
+  control panel is now on the Finder disks, but the setting lives in
+  parameter RAM, which a private Mac does not keep between launches.
+- **Minimal System file.** Compared with Easy Install, the Minimal System
+  file lacks the colour versions of the standard icons (`cicn`, `icl4`,
+  `icl8`, `ics4`, `ics8`), six alert sounds and the Ethernet card
+  resources (`enet`, `ecfg`, `ecf2`). It also lacks a few resources in
+  types both files have: `ADBS` 7 and 1794, `KCAP` 14, 16 and 17, `card`
+  -4077, `vm  ` 42 and `STR#` -16512. No other resource is missing. No
+  application failure has been traced to this.
+
 ## Accounts (docs/accounts.md)
 
 - **Fixed in round 3: the Mac could change the kernel command line (hda

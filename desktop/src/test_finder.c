@@ -412,6 +412,90 @@ static void test_catalogs(void)
 #endif
 }
 
+static int cancel_copy(long long bytes) { (void)bytes; return 1; }
+
+static void test_ops(const char *tmp)
+{
+	/* Natural, case-insensitive order. */
+	assert(find_name_cmp("Track 2", "track 10") < 0 && find_name_cmp("b", "A") > 0);
+	assert(find_name_cmp("File 007", "file 7") == 0 && find_name_cmp("x1y", "x1z") < 0);
+	assert(find_name_cmp("abc", "abcd") < 0 && find_name_cmp("10", "9") > 0);
+	/* Keep Both and Duplicate names keep a short extension. */
+	char leaf[300], dir[FIND_PATH], path[FIND_PATH];
+	assert(!find_join(dir, tmp, "names") && !mkdir(dir, 0700));
+	assert(!find_free_name(dir, "Report.txt", "copy", leaf) && !strcmp(leaf, "Report copy.txt"));
+	assert(!find_join(path, dir, leaf));
+	put(path, 1);
+	assert(!find_free_name(dir, "Report.txt", "copy", leaf) && !strcmp(leaf, "Report copy 2.txt"));
+	assert(!find_free_name(dir, "Folder", "copy", leaf) && !strcmp(leaf, "Folder copy"));
+	assert(!find_free_name(dir, ".profile", "copy", leaf) && !strcmp(leaf, ".profile copy"));
+	assert(!find_free_name(dir, "archive.backup-2024", "copy", leaf) && !strcmp(leaf, "archive.backup-2024 copy"));
+	/* Type-to-select and Tab follow name order, whatever the view order. */
+	const char *names[] = {"Zebra", "apple", "Banana", "apricot", "File 10", "File 9"};
+	assert(find_type_select(names, 6, "ap") == 1);
+	assert(find_type_select(names, 6, "APR") == 3);
+	assert(find_type_select(names, 6, "c") == 5);	/* next after "c": File 9 */
+	assert(find_type_select(names, 6, "zz") == 0);	/* past the end: the last name */
+	assert(find_next_name(names, 6, 1, 1) == 3 && find_next_name(names, 6, 3, 1) == 2);
+	assert(find_next_name(names, 6, 0, 1) == 1 && find_next_name(names, 6, 1, -1) == 0);
+	assert(find_next_name(names, 6, -1, 1) == 1 && find_next_name(names, 6, -1, -1) == 0);
+	assert(find_next_name(names, 6, 5, 1) == 4);
+	/* History: visiting clears Forward, steps move between lists. */
+	FindHistory h = {0};
+	char out[FIND_PATH];
+	assert(find_history_step(&h, -1, "/a", out) < 0);
+	assert(!find_history_visit(&h, "/a") && !find_history_visit(&h, "/b"));
+	assert(!find_history_step(&h, -1, "/c", out) && !strcmp(out, "/b"));
+	assert(!find_history_step(&h, -1, "/b", out) && !strcmp(out, "/a"));
+	assert(find_history_step(&h, -1, "/a", out) < 0);
+	assert(!find_history_step(&h, 1, "/a", out) && !strcmp(out, "/b"));
+	assert(h.nfwd == 1 && !find_history_visit(&h, "/b") && !h.nfwd);
+	for (int k = 0; k < FIND_HISTORY + 5; k++) {
+		char p[16];
+		snprintf(p, sizeof p, "/%d", k);
+		assert(!find_history_visit(&h, p));
+	}
+	assert(h.nback == FIND_HISTORY && !strcmp(h.back[0], "/5"));
+	find_history_clear(&h);
+	/* Undo reverses a move, a replace (trash + move) and a new folder. */
+	char a[FIND_PATH], b[FIND_PATH], bin[FIND_PATH], sub[FIND_PATH];
+	assert(!find_join(a, dir, "a") && !find_join(b, dir, "b") && !find_join(bin, dir, "Bin"));
+	assert(!find_join(sub, dir, "sub") && !mkdir(sub, 0700));
+	put(a, 5);
+	assert(!find_undo_label());
+	find_undo_begin("Move");
+	assert(!find_transfer(a, b, 0));
+	find_undo_add(FIND_UNDO_MOVE, a, b);
+	find_undo_end();
+	assert(!strcmp(find_undo_label(), "Move") && find_undo_count() == 1);
+	assert(!find_undo_run(bin) && get(a) == 5 && access(b, F_OK) && !find_undo_label());
+	put(b, 6);
+	find_undo_begin("Replace");
+	assert(!find_trash(b, bin) && access(b, F_OK));
+	find_undo_add(FIND_UNDO_TRASH, b, find_trashed);
+	assert(!find_transfer(a, b, 0));
+	find_undo_add(FIND_UNDO_MOVE, a, b);
+	find_undo_end();
+	assert(!find_undo_run(bin) && get(a) == 5 && get(b) == 6);
+	char made[FIND_PATH];
+	assert(!find_join(made, sub, "untitled folder") && !mkdir(made, 0700));
+	find_undo_begin("New Folder");
+	find_undo_add(FIND_UNDO_CREATE, NULL, made);
+	find_undo_end();
+	assert(!find_undo_run(bin) && access(made, F_OK));
+	assert(!find_join(path, bin, "untitled folder") && !access(path, F_OK));
+	/* An overflowing batch is forgotten, never partly undone. */
+	find_undo_begin("Big");
+	for (int k = 0; k <= FIND_UNDO_STEPS; k++) find_undo_add(FIND_UNDO_MOVE, a, b);
+	find_undo_end();
+	assert(!find_undo_label());
+	/* A cancelled copy removes its partial file. */
+	assert(!find_join(path, dir, "partial"));
+	find_progress = cancel_copy;
+	assert(find_transfer(a, path, 1) < 0 && errno == ECANCELED && access(path, F_OK));
+	find_progress = NULL;
+}
+
 int main(void)
 {
 	char tmp[] = "/tmp/deskfinder.XXXXXX";
@@ -427,6 +511,7 @@ int main(void)
 	test_partition(tmp);
 	test_stage();
 	test_associations(tmp);
+	test_ops(tmp);
 	put(src, 1);
 	put(".rsrc/Read Me", 2);
 	put(".finf/Read Me", 3);

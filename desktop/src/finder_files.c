@@ -18,6 +18,8 @@
 #include <sys/vfs.h>
 #endif
 
+char find_trashed[FIND_PATH];
+int (*find_progress)(long long bytes);
 static int error(int e)
 {
 	errno = e;
@@ -269,6 +271,10 @@ static int copy_item(int src, const char *from, int dst, const char *to, int dep
 		}
 		if (n < 0 || write_all(out, buf, n)) {
 			rc = -1;
+			break;
+		}
+		if (find_progress && find_progress(n)) {
+			rc = error(ECANCELED);
 			break;
 		}
 	}
@@ -550,8 +556,10 @@ int find_trash(const char *src, const char *trash)
 		int bad = write_all(fd, src, strlen(src));
 		if (close(fd))
 			bad = -1;
-		if (!bad && !find_transfer(src, dst, 0))
+		if (!bad && !find_transfer(src, dst, 0)) {
+			strcpy(find_trashed, dst);
 			return 0;
+		}
 		int saved = errno;
 		unlink(key);
 		if (saved != EEXIST)

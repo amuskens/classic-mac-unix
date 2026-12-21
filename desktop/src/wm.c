@@ -104,6 +104,7 @@ typedef struct {
 } Menu;
 
 #include "finder.h"
+#include "panels.h"
 /* Allow direct opens from the mounted System Folder without publishing
  * guest settings in the native Apple menu. */
 static char panel_names[MAX_ITEMS][32];
@@ -134,6 +135,12 @@ void wm_open_panel(const char *name)
 		if (!strcmp(panel_names[k], name)) {
 			if (tcp_name(name)) plat_command(CMD_TCPIP);
 			else plat_panel_open(name);
+			return;
+		}
+	/* Native panels without a guest namesake, such as Appearance. */
+	for (int k = 0; k < PANEL_COUNT; k++)
+		if (!strcasecmp(panels_names[k], name)) {
+			plat_command(CMD_PREFS + k);
 			return;
 		}
 }
@@ -175,48 +182,62 @@ static void native_edit(Win *w, int cmd)
 static Menu alternate[] = {
     {"File",
      {
+	 {"New Finder Window", F_NEW_WINDOW, 1},
 	 {"New Folder", F_NEW, 1},
+	 {"New Folder with Selection", F_NEW_WITH, 1},
 	 {"Open", F_OPEN, 1},
-	 {"Enclosing Folder", F_PARENT, 1},
 	 {"Close Window", CMD_CLOSE, 1},
 	 {"-", 0, 0},
 	 {"Get Info", F_INFO, 1},
 	 {"Rename...", F_RENAME, 1},
 	 {"Duplicate", F_DUP, 1},
 	 {"Make Alias", F_ALIAS, 1},
-	 {"Put Away", F_PUTBACK, 1},
+	 {"Show Original", F_ORIGINAL, 1},
+	 {"Quick Look", F_LOOK, 1},
+	 {"-", 0, 0},
 	 {"Find...", F_FIND, 1},
 	 {"Move to Trash", F_TRASH, 1},
+	 {"Put Away", F_PUTBACK, 1},
+	 {"Eject", F_EJECT, 1},
 	 {"MacBox Settings...", F_MEMORY, 1},
 	 {"Sharing...", F_SHARING, 1},
      },
-     14},
+     19},
     {"Edit",
      {
+	 {"Undo", F_UNDO, 1},
+	 {"-", 0, 0},
 	 {"Cut", F_CUT, 1},
 	 {"Copy", F_COPY, 1},
 	 {"Paste", F_PASTE, 1},
+	 {"Move Item Here", F_MOVE_HERE, 1},
 	 {"Select All", F_ALL, 1},
 	 {"Copy Pathname", F_PATH, 1},
 	 {"-", 0, 0},
 	 {"Show Clipboard", CMD_SHOWCLIP, 1},
+	 {"Finder Preferences...", F_PREFS, 1},
      },
-     7},
+     11},
     {"View",
      {
-	 {"by Icon", F_ICONS, 1},
-	 {"by Small Icon", F_SMALL, 1},
+	 {"as Icons", F_ICONS, 1},
+	 {"as Small Icons", F_SMALL, 1},
+	 {"as List", F_NAME, 1},
+	 {"-", 0, 0},
 	 {"by Name", F_NAME, 1},
 	 {"by Size", F_SIZE, 1},
 	 {"by Kind", F_KIND, 1},
 	 {"by Date", F_DATE, 1},
 	 {"by Label", F_LABEL, 1},
 	 {"-", 0, 0},
+	 {"Show / Hide Toolbar", F_TOOLBAR, 1},
+	 {"Show / Hide Sidebar", F_SIDEBAR, 1},
+	 {"Show / Hide Status Bar", F_STATUS, 1},
+	 {"Show / Hide Path Bar", F_BAR, 1},
 	 {"Show / Hide Unix Files", F_UNIX, 1},
-     {"Show / Hide Path Bar", F_BAR, 1},
-     {"Show View Options...", F_OPTIONS, 1},
+	 {"Show View Options...", F_OPTIONS, 1},
      },
-     11},
+     16},
     {"Label",
      {
 	 {"None", F_LABEL0 + 0, 1},
@@ -231,8 +252,12 @@ static Menu alternate[] = {
      8},
     {"Go",
      {
+	 {"Back", F_BACK, 1},
+	 {"Forward", F_FORWARD, 1},
 	 {"Enclosing Folder", F_PARENT, 1},
-     {"Everything", F_HD, 1},
+	 {"-", 0, 0},
+	 {"Recents", F_RECENTS, 1},
+	 {"Everything", F_HD, 1},
 	 {"Applications", F_APPS, 1},
 	 {"Home", F_HOME, 1},
 	 {"Desktop", F_DESKTOP, 1},
@@ -247,12 +272,13 @@ static Menu alternate[] = {
 	 {"Quick Search...", F_SEARCH, 1},
 	 {"Open in Terminal", F_TERM, 1},
      },
-     15},
+     19},
     {"Special",
      {
 	 {"Clean Up", F_CLEAN, 1},
 	 {"Empty Trash...", F_EMPTY, 1},
 	 {"Refresh", F_REFRESH, 1},
+	 {"Keyboard Shortcuts", F_HELP, 1},
 	 {"-", 0, 0},
 	 {"Lock Screen", CMD_LOCK, 1},
 	 {"Switch User...", CMD_SWITCH_USER, 1},
@@ -261,7 +287,7 @@ static Menu alternate[] = {
 	 {"Restart", CMD_RESTART, 1},
 	 {"Shut Down", CMD_SHUTDOWN, 1},
      },
-     10},
+     11},
 };
 static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
@@ -289,21 +315,19 @@ static struct { int held, turned; uint32_t due; } page;
 
 static int open_menu = -1, menu_front_id;
 
-/* The Application menu's title at the right end of the bar: the icon and
- * the name of the front window (System 7 shows the front application's
- * icon there). The name is cut to what fits right of the other menus. */
+/* The Application menu's title at the right end of the bar. As in
+ * System 7 it shows only an icon: the menu itself names the running
+ * applications and checks the front one, and 640-pixel screens need the
+ * width for the front application's own menus. */
 static char appmenu_name[DESK_TITLE_LEN];
 static char clock_text[6];
 static uint32_t clock_next;
 #define CLOCK_WIDTH 48
-#define EXPAND_WIDTH 15 /* 11-pixel control with two pixels on each side */
+#define EXPAND_WIDTH 19 /* 13-pixel menu bar control, shadow and margins */
 static int menus_x1;			/* right end of the left-hand menu titles */
 static Rect appmenu_trect(void)
 {
-	int tw = appmenu_name[0] ? gfx_text_width(appmenu_name, 1) + 6 : 0;
-	int room = wm_screen->w - 6 - (WINICON_W + 12) - (menus_x1 + 16 + CLOCK_WIDTH);
-	if (tw > room) tw = room > 0 ? room : 0;
-	return (Rect){ wm_screen->w - WINICON_W - 18 - tw, 0, wm_screen->w - 6, MENUBAR_H - 1 };
+	return (Rect){ wm_screen->w - WINICON_W - 18, 0, wm_screen->w - 6, MENUBAR_H - 1 };
 }
 
 /* -------------------------------------------------------------- state */
@@ -323,6 +347,8 @@ static const struct { int code, delay; } spring_events[] = {
 };
 enum { SPRING_DONE = sizeof spring_events / sizeof spring_events[0] };
 static int spring_stage, spring_x, spring_y, spring_trash, finder_scroll;
+#define DRAG_SCROLL_MS 100
+static uint32_t drag_scroll_due;
 static uint32_t spring_due;
 /* A spring-loaded Finder window changes focus without ending the source
  * drag. All other focus changes still balance the old client's input. */
@@ -335,6 +361,7 @@ static int close_pressed;
 static void clamp_origin(Win *w, int *x, int *y);
 MissionSettings wm_mission = MISSION_DEFAULTS;
 int wm_effects = 1;
+int wm_dock_slide = 1;
 int wm_space_outline;
 enum { ZOOM_STEPS = 7, TRAIL = 3, FRAME_MS = 21, FLASH_MS = 42 };
 static struct {
@@ -367,10 +394,12 @@ static Rect ol_rect;
 static int ol_drawn_any(Rect r);
 static void outline_hide(void);
 static void outline_show(Rect r);
+static void outline_redraw(void);
 static void appmenu_update(void);
 
 /* cursor */
 static int startup, desktop_ready, private_panel, magnified;
+static uint32_t event_now;	/* the clock of the latest input or tick */
 static int force_active;
 static void force_event(int kind, int code, int value, int mods);
 static void force_draw(Surface *s);
@@ -614,22 +643,29 @@ static void draw_desktop(Rect clip)
 /* Chicago includes the original Command key symbol. */
 static const char *shortcut(int cmd)
 {
-	static const char *keys[] = {
-	    [F_ALIAS - F_NEW] = "L", [F_PARENT - F_NEW] = "Up", [F_PUTBACK - F_NEW] = "Y",
-	    [F_TRASH - F_NEW] = "Delete", [F_HD - F_NEW] = "Shift+C",	     [F_HOME - F_NEW] = "Shift+H", [F_APPS - F_NEW] = "Shift+A",
-	    [F_DESKTOP - F_NEW] = "Shift+D", [F_DOCS - F_NEW] = "Shift+O", [F_DOWNLOADS - F_NEW] = "Opt+L",
-	    [F_NETWORK - F_NEW] = "Shift+K", [F_CONNECT - F_NEW] = "K",
-	    [F_GO - F_NEW] = "Shift+G",	     [F_SEARCH - F_NEW] = "Space", [F_PATH - F_NEW] = "Opt+C",
-	    [F_TERM - F_NEW] = "Shift+T",    [F_OPTIONS - F_NEW] = "J",	   [F_ICONS - F_NEW] = "1",
-	    [F_NAME - F_NEW] = "2",	     [F_BAR - F_NEW] = "Opt+P",	   [F_UNIX - F_NEW] = "Shift+.",
-	    [F_NEW - F_NEW] = "N",	     [F_INFO - F_NEW] = "I",	   [F_OPEN - F_NEW] = "O",
-	    [F_DUP - F_NEW] = "D",	     [F_FIND - F_NEW] = "F",	   [F_COPY - F_NEW] = "C",
-	    [F_PASTE - F_NEW] = "V",	     [F_ALL - F_NEW] = "A",	   [F_REFRESH - F_NEW] = "R"};
+	/* macOS Finder equivalents (docs/finder-spec.md section 3.2). */
+	static const struct { int cmd; const char *key; } keys[] = {
+	    {F_NEW_WINDOW, "N"},	{F_NEW, "Shift+N"},	   {F_NEW_WITH, "Opt+N"},  {F_OPEN, "O"},
+	    {F_INFO, "I"},		{F_DUP, "D"},		   {F_ALIAS, "L"},	   {F_ORIGINAL, "R"},
+	    {F_LOOK, "Y"},		{F_FIND, "F"},		   {F_TRASH, "Delete"},	   {F_EJECT, "E"},
+	    {F_COPY, "C"},		{F_PASTE, "V"},		   {F_MOVE_HERE, "Opt+V"}, {F_ALL, "A"},
+	    {F_PATH, "Opt+C"},		{F_PREFS, ","},		   {F_ICONS, "1"},	   {F_NAME, "2"},
+	    {F_TOOLBAR, "Opt+T"},	   {F_SIDEBAR, "Opt+S"},   {F_STATUS, "/"},
+	    {F_BAR, "Opt+P"},		{F_UNIX, "Shift+."},	   {F_OPTIONS, "J"},	   {F_BACK, "["},
+	    {F_FORWARD, "]"},		{F_PARENT, "Up"},	   {F_RECENTS, "Shift+F"}, {F_HD, "Shift+C"},
+	    {F_APPS, "Shift+A"},	{F_HOME, "Shift+H"},	   {F_DESKTOP, "Shift+D"}, {F_DOCS, "Shift+O"},
+	    {F_DOWNLOADS, "Opt+L"},	{F_NETWORK, "Shift+K"},	   {F_CONNECT, "K"},	   {F_GO, "Shift+G"},
+	    {F_SEARCH, "Space"},	{F_TERM, "Shift+T"},	   {F_EMPTY, "Shift+Del"}, {F_REFRESH, "Opt+R"},
+	    {F_HELP, "Shift+?"},
+	};
 	if (!raw && cmd == CMD_CLOSE) return "W";
 	if (cmd == CMD_QUIT) return "Q";
 	if (cmd == F_UNDO) return "Z";
 	if (cmd == F_CUT) return "X";
-	return cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
+	if (cmd == F_PUTBACK) return NULL;
+	for (unsigned k = 0; k < sizeof keys / sizeof keys[0]; k++)
+		if (keys[k].cmd == cmd) return keys[k].key;
+	return NULL;
 }
 
 /* Keep a full row at each end of a long menu for the page arrows. The
@@ -700,7 +736,7 @@ static int expandable(Win *w)
 /* Seamless Macs own the pixels in every guest title bar. */
 static Rect expand_box(Win *w)
 {
-	if (w->flags & DESK_WF_APP) return rect_make(menus[WINMENU].trect.x0-EXPAND_WIDTH+2, 4, 11, 11);
+	if (w->flags & DESK_WF_APP) return rect_make(menus[WINMENU].trect.x0-EXPAND_WIDTH+2, 3, 13, 13);
 	return rect_offset(close_box(w), closable(w) ? 16 : 0, 0);
 }
 
@@ -710,6 +746,22 @@ static void draw_expand(Win *w)
 	int down = tracking == TR_EXPAND && track_win == w && close_pressed;
 	Surface *s = wm_screen;
 	uint8_t ink = down ? C_WHITE : C_BLACK;
+	if (b.x1 - b.x0 > 11) {
+		/* Menu bar button: a raised box with arrows to opposite corners. */
+		Rect f = rect_make(b.x0, b.y0, 12, 12);
+		if (!down) {
+			gfx_hline(s, f.x0+1, f.x1+1, f.y1, C_BLACK);
+			gfx_fill(s, rect_make(f.x1, f.y0+1, 1, 12), C_BLACK);
+		} else f = rect_offset(f, 1, 1);
+		gfx_fill(s, f, down ? C_BLACK : C_WHITE);
+		gfx_frame(s, f, C_BLACK);
+		for (int i = 0; i < 4; i++) {
+			gfx_hline(s, f.x0+2, f.x0+6-i, f.y1-3-i, ink);
+			gfx_hline(s, f.x1-6+i, f.x1-2, f.y0+2+i, ink);
+		}
+		gfx_line(s, f.x0+3, f.y1-4, f.x1-4, f.y0+3, ink);	/* shaft */
+		return;
+	}
 	gfx_fill(s, b, down ? C_BLACK : C_WHITE);
 	gfx_frame(s, b, C_BLACK);
 	for (int i = 0; i < 4; i++) {
@@ -818,14 +870,6 @@ static void draw_menubar(Rect clip)
 		if (m->title == WINDOWS_MENU) {
 			uint8_t c[2] = { on ? C_WHITE : C_BLACK, on ? C_BLACK : C_WHITE };
 			gfx_picture(s, m->trect.x0 + 6, 4, winicon, WINICON_H, "kw", c);
-			if (appmenu_name[0]) {
-				Rect tr = rect_isect(clip, (Rect){ m->trect.x0 + WINICON_W + 10, 0, m->trect.x1 - 4, MENUBAR_H - 1 });
-				if (!rect_empty(tr)) {
-					gfx_set_clip(s, tr);
-					gfx_text(s, m->trect.x0 + WINICON_W + 12, 14, appmenu_name, on ? C_WHITE : C_BLACK, 1);
-					gfx_set_clip(s, clip);
-				}
-			}
 		} else if (m->title) {
 			gfx_text(s, m->trect.x0 + 8, 14, m->title, on ? C_WHITE : C_BLACK, 1);
 		} else {
@@ -1029,7 +1073,8 @@ static const struct { uint8_t rise, upper, travel; } bounce[] = {
 };
 #undef HOP
 static unsigned animation;
-static uint32_t next_frame;
+static uint32_t next_frame, launch_t0;
+static int launch_id;	/* the launch whose bounce started at launch_t0 */
 static int launch_period(void) { return wm_effects ? 65 : 500; }
 static Win *starting(void)
 {
@@ -1193,8 +1238,10 @@ static void paint_layers(Rect r, Dock *dock)
 			draw_desktop(rem.r[k]);
 	}
 	wm_screen->clip = screen_rect();
-	if (had_outline)
-		outline_show(ol);
+	if (had_outline) {
+		ol_rect = ol;
+		outline_redraw();
+	}
 	screen_end(r);
 }
 
@@ -1251,10 +1298,25 @@ static void paint_pair(Rect a, Rect b)
 unsigned wm_click_ms(unsigned normal)
 {
 	const char *s = getenv("DESK_DOUBLE_CLICK_MS");
-	if (!s) return normal;
+	if (!s) return prefs_click_ms(normal);
 	char *end;
 	long ms = strtol(s, &end, 10);
 	return !*end && ms >= 100 && ms <= 5000 ? (unsigned)ms : normal;
+}
+
+static int update_menu_clock(uint32_t now);
+void wm_prefs_changed(unsigned groups)
+{
+	if (groups & DESK_PREFS_LABELS)
+		for (int i = 0; i < (int)(sizeof menus / sizeof menus[0]); i++)
+			if (menus[i].title && !strcmp(menus[i].title, "Label"))
+				for (int k = 1; k <= DESK_LABELS && k < menus[i].n; k++)
+					menus[i].items[k].label = prefs_label_name(k);
+	if (groups & DESK_PREFS_CLOCK) clock_text[0] = 0, clock_next = 0;
+	if (wm_screen && (groups & (DESK_PREFS_APPEARANCE | DESK_PREFS_CLOCK | DESK_PREFS_LABELS))) {
+		if (groups & DESK_PREFS_CLOCK) update_menu_clock(plat_now_ms());
+		wm_redraw_all();
+	}
 }
 
 void wm_init(Surface *screen)
@@ -1418,8 +1480,9 @@ static int update_menu_clock(uint32_t now)
 	struct tm tm;
 	char label[6];
 	clock_next = now + 1000;
-	if (!localtime_r(&stamp, &tm) || !strftime(label, sizeof label, "%H:%M", &tm) ||
-	    !strcmp(label, clock_text)) return 0;
+	if (!localtime_r(&stamp, &tm)) return 0;
+	prefs_clock_label(&tm, label);
+	if (!strcmp(label, clock_text)) return 0;
 	memcpy(clock_text, label, sizeof label);
 	return 1;
 }
@@ -1620,6 +1683,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 		Win *previous = starting();
 		wm_wins[wm_nwins++] = win;
 		animation = 0;
+		launch_id = 0;
 		dock_refresh_hover();
 		if (previous && previous->nrects) paint(previous->rects[0]);
 		paint(dock_area());
@@ -2196,10 +2260,20 @@ static void menu_open(int i)
 	paint(b);
 }
 
-static void show_panels(Rect parent)
+/* Control Panels read like a System Folder: sorted by name, case ignored. */
+static int panel_order(const void *a, const void *b)
 {
-	int width = 180;
+	return strcasecmp(((const MenuItem *)a)->label, ((const MenuItem *)b)->label);
+}
+
+static void build_panels(void)
+{
+	static char native[PANEL_COUNT][24];
 	panels.n = 0;
+	for (int k = 0; k < PANEL_COUNT; k++) {
+		snprintf(native[k], sizeof native[k], "%s...", panels_names[k]);
+		panels.items[panels.n++] = (MenuItem){native[k], CMD_PREFS + k, 1};
+	}
 	panels.items[panels.n++] = (MenuItem){"Network", CMD_TCPIP, 1};
 	panels.items[panels.n++] = (MenuItem){"Displays", CMD_DISPLAY, 1};
 	panels.items[panels.n++] = (MenuItem){"MacBox...", CMD_BOX, 1};
@@ -2212,6 +2286,24 @@ static void show_panels(Rect parent)
 	panels.items[panels.n++] = (MenuItem){"Startup Disk...", CMD_STARTUP_DISK, 1};
 	panels.items[panels.n++] = (MenuItem){"Mission Control...", CMD_MISSION, 1};
 	panels.items[panels.n++] = (MenuItem){"Dock...", CMD_DOCK, 1};
+	qsort(panels.items, panels.n, sizeof panels.items[0], panel_order);
+}
+
+int wm_panel_row(const char *name)
+{
+	build_panels();
+	size_t n = strlen(name);
+	for (int k = 0; k < panels.n; k++)
+		if (!strncasecmp(panels.items[k].label, name, n) &&
+		    (!panels.items[k].label[n] || !strcmp(panels.items[k].label + n, "...")))
+			return k;
+	return -1;
+}
+
+static void show_panels(Rect parent)
+{
+	int width = 180;
+	build_panels();
 	place_menu(&panels, parent.x1, parent.y0 - 1, width, wm_screen->h - 1);
 	submenu = 1;
 	paint(rect_inset(panels.box, -1));
@@ -2321,34 +2413,35 @@ static Rect drag_rect_at(int x, int y)	/* x, y: pointer */
 static uint8_t *ol_save;
 static int ol_cap;
 
-static int outline_strips(Rect r, Rect *st)
+/* What the outline layer shows when no zoom is running: one dotted
+ * rectangle (ol_n == 0), or a Finder drag image: dotted icon and name
+ * outlines, a solid frame inside the target window and a badge. */
+enum { OK_DOT, OK_SOLID, OK_COPY, OK_ALIAS, OK_ZOOM };
+#define OL_MAX (DESK_DRAG_RECTS + 3)
+#define OL_STRIPS (4 * OL_MAX + 4 + 4 * TRAIL)
+static Rect ol_set[OL_MAX];
+static uint8_t ol_set_kind[OL_MAX];
+static int ol_n;
+
+static int frame_strips(Rect r, Rect *st, uint8_t *sk, int kind)
 {
+	/* System 7.5 DragGrayRgn: the structure outline only, no title bar line. */
 	Rect sr = screen_rect();
-	Rect all[5] = {
+	Rect all[4] = {
 		{ r.x0, r.y0, r.x1, r.y0 + 1 },
 		{ r.x0, r.y1 - 1, r.x1, r.y1 },
 		{ r.x0, r.y0 + 1, r.x0 + 1, r.y1 - 1 },
 		{ r.x1 - 1, r.y0 + 1, r.x1, r.y1 - 1 },
-		{ r.x0 + 1, r.y0 + TITLE_H - 1, r.x1 - 1, r.y0 + TITLE_H },
 	};
 	int n = 0;
-	for (int i = 0; i < (motion.step ? 4 : 5); i++) {
+	for (int i = 0; i < 4; i++) {
 		Rect x = rect_isect(all[i], sr);
-		if (!rect_empty(x))
+		if (!rect_empty(x)) {
+			sk[n] = kind;
 			st[n++] = x;
+		}
 	}
 	return n;
-}
-
-/* Solid contrasting edges for ZoomRects, including over true-color guests. */
-static uint8_t edge_color(uint8_t index, int x, int y)
-{
-	if (!motion.step) return ((x+y) & 1) ? C_WHITE : C_BLACK;
-	if (index == WM_DIRECT && wm_rgb) {
-		uint32_t rgb = wm_rgb[y * wm_screen->w + x];
-		if (rgb) return (rgb & 0x8000) ? C_BLACK : C_WHITE;
-	}
-	return desk_palette[index][1] >= 128 ? C_BLACK : C_WHITE;
 }
 
 static Rect motion_frame(int step)
@@ -2359,16 +2452,67 @@ static Rect motion_frame(int step)
 	              a.x1 + (b.x1-a.x1)*t/ZOOM_STEPS, a.y1 + (b.y1-a.y1)*t/ZOOM_STEPS};
 }
 
-static void outline_io(int restore)
+static int collect_strips(Rect *st, uint8_t *sk)
 {
-	screen_begin(ol_rect);
-	Rect st[5 * TRAIL];
-	int n = 0, k = 0;
+	int n = 0;
 	if (motion.step) {
 		for (int i = 0; i < TRAIL && motion.step > i; i++)
 			if (motion.step - i <= ZOOM_STEPS)
-				n += outline_strips(motion_frame(motion.step - i), st + n);
-	} else n = outline_strips(ol_rect, st);
+				n += frame_strips(motion_frame(motion.step - i), st + n, sk + n, OK_ZOOM);
+		return n;
+	}
+	if (!ol_n) return frame_strips(ol_rect, st, sk, OK_DOT);
+	for (int i = 0; i < ol_n; i++) {
+		int kind = ol_set_kind[i];
+		if (kind == OK_DOT) n += frame_strips(ol_set[i], st + n, sk + n, kind);
+		else if (kind == OK_SOLID) {
+			n += frame_strips(ol_set[i], st + n, sk + n, kind);
+			n += frame_strips(rect_inset(ol_set[i], 1), st + n, sk + n, kind);
+		} else {
+			Rect x = rect_isect(ol_set[i], screen_rect());
+			if (!rect_empty(x)) {
+				sk[n] = kind;
+				st[n++] = x;
+			}
+		}
+	}
+	return n;
+}
+
+/* 11x11 badges beside the pointer: copy (+) and alias (bent arrow). */
+static Rect ol_badge;
+static uint8_t badge_color(int kind, int x, int y)
+{
+	x -= ol_badge.x0;
+	y -= ol_badge.y0;
+	if (!x || !y || x == 10 || y == 10) return C_BLACK;
+	if (kind == OK_COPY)
+		return ((x == 5 && y >= 2 && y <= 8) || (y == 5 && x >= 2 && x <= 8)) ? C_BLACK : C_WHITE;
+	if ((x == 3 && y >= 5 && y <= 8) || (y == 5 && x >= 3 && x <= 7) ||
+	    (x == 7 && y >= 3 && y <= 6) || (y == 4 && (x == 6 || x == 8)) || (y == 3 && x == 7))
+		return C_BLACK;
+	return C_WHITE;
+}
+
+/* Solid contrasting edges for ZoomRects, including over true-color guests. */
+static uint8_t edge_color(uint8_t index, int x, int y, int kind)
+{
+	if (kind == OK_DOT) return ((x+y) & 1) ? C_WHITE : C_BLACK;
+	if (kind == OK_SOLID) return gfx_screen_bits > 1 && gfx_platinum ? C_HILITE : C_BLACK;
+	if (kind != OK_ZOOM) return badge_color(kind, x, y);
+	if (index == WM_DIRECT && wm_rgb) {
+		uint32_t rgb = wm_rgb[y * wm_screen->w + x];
+		if (rgb) return (rgb & 0x8000) ? C_BLACK : C_WHITE;
+	}
+	return desk_palette[index][1] >= 128 ? C_BLACK : C_WHITE;
+}
+
+static void outline_io(int restore)
+{
+	screen_begin(ol_rect);
+	Rect st[OL_STRIPS];
+	uint8_t sk[OL_STRIPS];
+	int n = collect_strips(st, sk), k = 0;
 	/* Edges can overlap. Undo the strips in reverse drawing order. */
 	if (restore)
 		for (int i = 0; i < n; i++)
@@ -2386,7 +2530,7 @@ static void outline_io(int restore)
 					*p = ol_save[pos];
 				else {
 					ol_save[pos] = *p;
-					*p = edge_color(*p, x, y);
+					*p = edge_color(*p, x, y, sk[i]);
 				}
 			}
 		if (!restore) k += size;
@@ -2400,10 +2544,13 @@ static void outline_io(int restore)
 	}
 }
 
-static void outline_show(Rect r)
+/* Draw the current outline state (again, after a repaint under it). */
+static void outline_redraw(void)
 {
-	int need = 2 * (r.x1 - r.x0) + 2 * (r.y1 - r.y0) + (r.x1 - r.x0);
-	if (motion.step) need *= TRAIL;
+	Rect st[OL_STRIPS];
+	uint8_t sk[OL_STRIPS];
+	int n = collect_strips(st, sk), need = 0;
+	for (int i = 0; i < n; i++) need += (st[i].x1 - st[i].x0) * (st[i].y1 - st[i].y0);
 	if (need > ol_cap) {
 		free(ol_save);
 		ol_save = malloc(need);
@@ -2411,8 +2558,84 @@ static void outline_show(Rect r)
 		if (!ol_save)
 			return;
 	}
-	ol_rect = r;
 	outline_io(0);
+}
+
+static void outline_show(Rect r)
+{
+	ol_n = 0;
+	ol_rect = r;
+	outline_redraw();
+}
+
+/* The selection a Finder press would drag, in screen coordinates at the
+ * time of the press. Older clients send nothing: a 32-pixel square. */
+static struct { int id, count; Rect r[DESK_DRAG_RECTS]; } drag_img;
+static int key_mods;
+
+void wm_drag_image(Win *w, const struct desk_drag_image *m)
+{
+	int n = m->count < 0 ? 0 : m->count > DESK_DRAG_RECTS ? DESK_DRAG_RECTS : m->count;
+	drag_img.id = w->id;
+	drag_img.count = 0;
+	for (int i = 0; i < n; i++) {
+		Rect r = { m->r[i][0], m->r[i][1], m->r[i][2], m->r[i][3] };
+		/* A drag image never exceeds the window it came from. */
+		r = rect_isect(r, rect_make(0, 0, w->bw, w->bh));
+		if (rect_empty(r)) continue;
+		drag_img.r[drag_img.count++] = rect_offset(r, w->content.x0, image_top(w));
+	}
+}
+
+static Win *window_at(int x, int y);
+/* Whether a Finder drag released here has somewhere to go: a window of
+ * the same Finder (the desktop included) or the Dock. */
+static int finder_drop_target(Win *src)
+{
+	if (show_dock() && dock_hit(wm_ptr_x, wm_ptr_y) >= 0) return 1;
+	Win *t = window_at(wm_ptr_x, wm_ptr_y);
+	return t && t->cl == src->cl && (t->flags & DESK_WF_FINDER) &&
+	       rect_contains(t->content, wm_ptr_x, wm_ptr_y);
+}
+
+static void finder_drag_outline(void)
+{
+	Win *src = track_win;
+	int dx = wm_ptr_x - drag_dx, dy = wm_ptr_y - drag_dy;
+	if (!src || drag_img.id != src->id) {
+		outline_show(rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32));
+		return;
+	}
+	if (!drag_img.count) return;	/* nothing to carry: a marquee or an empty press */
+	Rect all = {0};
+	ol_n = 0;
+	for (int i = 0; i < drag_img.count; i++) {
+		ol_set_kind[ol_n] = OK_DOT;
+		ol_set[ol_n] = rect_offset(drag_img.r[i], dx, dy);
+		all = rect_union(all, ol_set[ol_n++]);
+	}
+	/* Mac OS 8: a frame inside the folder window that would receive the drop. */
+	Win *t = window_at(wm_ptr_x, wm_ptr_y);
+	if (t && t != src && t->cl == src->cl && (t->flags & DESK_WF_FINDER) &&
+	    !(t->flags & DESK_WF_DESKTOP) && !t->shaded && rect_contains(t->content, wm_ptr_x, wm_ptr_y)) {
+		ol_set_kind[ol_n] = OK_SOLID;
+		ol_set[ol_n] = rect_make(t->content.x0, t->content.y0, t->content.x1 - t->content.x0 - 16,
+		                         t->content.y1 - t->content.y0);
+		all = rect_union(all, ol_set[ol_n++]);
+	}
+	/* Option copies, Command-Option makes an alias. */
+	if (key_mods & DESK_MOD_ALT) {
+		ol_badge = rect_make(wm_ptr_x + 9, wm_ptr_y + 13, 11, 11);
+		ol_set_kind[ol_n] = key_mods & DESK_MOD_META ? OK_ALIAS : OK_COPY;
+		ol_set[ol_n] = ol_badge;
+		all = rect_union(all, ol_set[ol_n++]);
+	}
+	ol_rect = rect_isect(all, screen_rect());
+	if (rect_empty(ol_rect)) {
+		ol_n = 0;
+		return;
+	}
+	outline_redraw();
 }
 
 static int ol_drawn_any(Rect r)
@@ -2444,7 +2667,7 @@ static void motion_finish(void)
 	Win *w = id ? wm_find(id) : NULL;
 	if (w) paint(win_bounds(w));
 	if (tracking == TR_CONTENT && spring_stage)
-		outline_show(rect_make(wm_ptr_x-16, wm_ptr_y-16, 32, 32));
+		finder_drag_outline();
 }
 
 /* Server-owned modal panels suspend client painting and input. Only the
@@ -2543,8 +2766,13 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 		Dock d;
 		if (show_dock() && wm_ptr_y >= wm_screen->h - 47 &&
 		    (dock_layout(&d), rect_contains(d.box, wm_ptr_x, wm_ptr_y))) {
-			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6)
+			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6) {
 				ev.value = hit == d.n - 1 ? DESK_DROP_TRASH : DESK_DROP_DOCK;
+				/* Name the Finder's own pin under the pointer, so documents
+				 * dropped on it open with that application. */
+				if (ev.value == DESK_DROP_DOCK && hit >= 0 && hit < d.n && d.items[hit].pin >= 0)
+					ev.ch = d.items[hit].pin + 1;
+			}
 		} else if (target && target->cl == w->cl && rect_contains(target->content, wm_ptr_x, wm_ptr_y)) {
 			ev.value = target->id;
 			ev.x = wm_ptr_x - target->content.x0;
@@ -2616,6 +2844,8 @@ static void pointer_moved(uint32_t now)
 	}
 	case TR_CONTENT:
 		if (finder_scroll) {
+			/* A selection rectangle that moves cancels the hold menu. */
+			if (context.id && abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6) context.id = 0;
 			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
 		} else if (track_win->flags & DESK_WF_FINDER) {
 			if (motion.step && !spring_stage) break;
@@ -2636,7 +2866,7 @@ static void pointer_moved(uint32_t now)
 				spring_y = wm_ptr_y;
 				spring_stage = 1;
 				spring_due = now + 90;
-				outline_show(rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32));
+				finder_drag_outline();
 			}
 		} else
 			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
@@ -2687,6 +2917,7 @@ static void clamp_pointer(int *px, int *py)
 
 void wm_mouse_abs(int x, int y, uint32_t now)
 {
+	event_now = now;
 	if (magnified) return;
 	clamp_pointer(&x, &y);
 	if (x == wm_ptr_x && y == wm_ptr_y)
@@ -2831,7 +3062,10 @@ static void ov_open(void)
 	ov.frame_ms = wm_mission.frame_ms;
 	ov.budget = (size_t)wm_mission.cache_kib * 1024;
 	ov.direction = ov.style != MISSION_INSTANT;
-	ov.step = ov.direction ? 1 : OV_STEPS;
+	ov.step = ov.direction ? OV_UNIT : OV_STEPS;
+	/* Window images move at up to 60 frames a second when the machine
+	 * keeps up; the clock sets their position, the setting the length. */
+	ov.cadence = ov.style == MISSION_IMAGES && ov.frame_ms > OV_CADENCE ? OV_CADENCE : ov.frame_ms;
 	update_cursor_visibility();
 	wm_redraw_all();
 }
@@ -2864,7 +3098,7 @@ static void ov_close(Win *w)
 	ov.select = w ? w->id : 0;
 	ov.pressed = ov.dragging = ov.focus = 0;
 	ov.target = -1;
-	if (ov.style != MISSION_INSTANT && ov.step > 1) {
+	if (ov.style != MISSION_INSTANT && ov.step > OV_UNIT) {
 		ov.direction = -1;
 		ov.next = 0;
 	} else ov_finish();
@@ -2873,11 +3107,33 @@ static void ov_close(Win *w)
 static void ov_tick(uint32_t now)
 {
 	if (!overview || !ov.direction || (ov.next && (int32_t)(now-ov.next) < 0)) return;
-	unsigned late = ov.next ? (now-ov.next)/ov.frame_ms : 0;
-	int advance = late >= OV_STEPS ? OV_STEPS : 1+(int)late;
-	ov.next = now + ov.frame_ms;
 	int previous = ov.step;
-	ov.step += ov.direction*advance*(ov.style == MISSION_BOXES ? 3 : 1);
+	if (!ov.next) {
+		/* A new run (or a reversal) starts one frame in. */
+		ov.from = ov.step;
+		ov.t0 = now - ov.cadence;
+		ov.late = 0;
+	} else if ((int)(now - ov.next) > ov.cadence) {
+		/* Late twice running: draw fewer frames, then only outlines. */
+		if (++ov.late >= 2) {
+			ov.late = 0;
+			if (ov.cadence < ov.frame_ms) ov.cadence = ov.frame_ms;
+			else if (ov.style == MISSION_IMAGES) {
+				ov.style = MISSION_BOXES;
+				ov.from = ov.step;
+				ov.t0 = now;
+				ov.next = now + ov.cadence;
+				paint(screen_rect());
+				return;
+			}
+		}
+	} else ov.late = 0;
+	ov.next = now + ov.cadence;
+	/* Outlines are cheap to draw and finish three times sooner. */
+	int span = ov.frame_ms * (OV_STEPS / OV_UNIT) / (ov.style == MISSION_BOXES ? 3 : 1);
+	int moved = (int)(now - ov.t0) * OV_STEPS / (span > 0 ? span : 1);
+	ov.step = ov.from + ov.direction * (moved > OV_STEPS ? OV_STEPS : moved);
+	if (ov.step == previous) return;
 	if (ov.step <= 0) {
 		ov_finish();
 		return;
@@ -3108,6 +3364,12 @@ static void zoom_window(Win *w)
 #include "dock_menu.h"
 #include "finder_menu.h"
 
+/* General Controls: each blink is an off and an on phase. */
+static int menu_flashes(void)
+{
+	return desk_prefs.h.type ? 1 + 2 * desk_prefs.v[P_MENU_BLINKS] : 5;
+}
+
 static void flash_finish(void)
 {
 	if (!flash.left) return;
@@ -3166,6 +3428,7 @@ static void flash_step(uint32_t now)
 
 void wm_button(int button, int down, uint32_t now)
 {
+	event_now = now;
 	if (force_active) {
 		if (!button) force_event(down ? DESK_EV_MOUSE_DOWN : DESK_EV_MOUSE_UP, 0, 0, 0);
 		return;
@@ -3277,7 +3540,7 @@ void wm_button(int button, int down, uint32_t now)
 				track_win = w;
 				close_pressed = 1;
 				paint(close_box(w));
-			} else if (twice) {
+			} else if (twice && (!desk_prefs.h.type || desk_prefs.v[P_SHADE])) {
 				title_id = 0;
 				release_input(w);
 				Rect from = win_frame(w);
@@ -3300,6 +3563,7 @@ void wm_button(int button, int down, uint32_t now)
 			drag_dx = wm_ptr_x;
 			drag_dy = wm_ptr_y;
 			track_win = w;
+			drag_img.id = 0;	/* until the Finder describes this press */
 			w->button_down = 1;
 			if ((w->flags & DESK_WF_FINDER) && (w->flags & (DESK_WF_DESKTOP | DESK_WF_ZOOM))) {
 				context.id = w->id;
@@ -3341,7 +3605,7 @@ void wm_button(int button, int down, uint32_t now)
 		} else {
 			flash.row = popup.menu.hit;
 			flash.cmd = popup.menu.items[flash.row].cmd;
-			flash.left = 5;
+			flash.left = menu_flashes();
 			if (wm_effects) flash_step(now);
 			else flash_finish();
 		}
@@ -3359,7 +3623,7 @@ void wm_button(int button, int down, uint32_t now)
 		flash.row = active->hit;
 		flash.cmd = active->items[flash.row].cmd;
 		flash.panel = active == &panels;
-		flash.left = 5;
+		flash.left = menu_flashes();
 		if (wm_effects && flash.cmd != CMD_CONTROLS) flash_step(now);
 		else flash_finish();
 		break;
@@ -3388,14 +3652,25 @@ void wm_button(int button, int down, uint32_t now)
 			close_window(w);
 		}
 		break;
-	case TR_CONTENT:
+	case TR_CONTENT: {
+		Rect back = {0}, from = {0};
+		if (spring_stage && (w->flags & DESK_WF_FINDER) && drag_img.id == w->id && drag_img.count &&
+		    !finder_drop_target(w)) {
+			/* Nowhere to put it: the outlines zoom back to where they came from. */
+			for (int i = 0; i < drag_img.count; i++) {
+				back = rect_union(back, drag_img.r[i]);
+				from = rect_union(from, rect_offset(drag_img.r[i], wm_ptr_x - drag_dx, wm_ptr_y - drag_dy));
+			}
+		}
 		if (!motion.step) outline_hide();
 		context.released = 1;
 		w->button_down = 0;
 		send_mouse(w, DESK_EV_MOUSE_UP, button, now);
 		trash_highlight(0);
 		spring_stage = 0;
+		if (!rect_empty(back)) motion_start(from, back, 0);
 		break;
+	}
 	}
 	update_cursor_visibility();
 }
@@ -3439,7 +3714,17 @@ static void magnify(void)
 
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
+	event_now = now;
 	if (startup) return;
+	if (mods != key_mods) {
+		key_mods = mods;
+		/* Option and Command change a Finder drag's badge at once. */
+		if (tracking == TR_CONTENT && spring_stage && ol_drawn && !motion.step &&
+		    (track_win->flags & DESK_WF_FINDER)) {
+			outline_hide();
+			finder_drag_outline();
+		}
+	}
 	if (force_active) { force_event(DESK_EV_KEY, code, value, mods); return; }
 	/* Match exactly. Control-Option-Command-Escape is MacBox restart. */
 	if (!private_panel && value && code == 1 && mods == (DESK_MOD_ALT | DESK_MOD_META)) {
@@ -4005,8 +4290,13 @@ int wm_timeout(uint32_t now)
 		int d = motion.next ? (int)(motion.next - now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
 	}
+	if (sliding && t > 16) t = 16;
 	if (tracking == TR_CONTENT && spring_stage && spring_stage < SPRING_DONE) {
 		int d = (int)(spring_due - now);
+		if (d < t) t = d < 0 ? 0 : d;
+	}
+	if (tracking == TR_CONTENT && spring_stage && !finder_scroll && track_win && (track_win->flags & DESK_WF_FINDER)) {
+		int d = (int)(drag_scroll_due - now);
 		if (d < t) t = d < 0 ? 0 : d;
 	}
 	if (tracking == TR_CONTENT && context.id && context.flags) {
@@ -4050,6 +4340,7 @@ int wm_timeout(uint32_t now)
 
 void wm_tick(uint32_t now)
 {
+	event_now = now;
 	if (private_panel) return;
 	if (startup) {
 		if (startup_left(now)) return;
@@ -4061,6 +4352,16 @@ void wm_tick(uint32_t now)
 	}
 	if (tracking == TR_CONTENT && context.id && context.flags &&
 	    (int)(now - context.time) >= DOCK_HOLD_MS) context_open();
+	/* Folder windows scroll while a drag is held at their edge. The
+	 * Finder decides from the position; the desktop only keeps time. */
+	if (tracking == TR_CONTENT && spring_stage && !finder_scroll && (track_win->flags & DESK_WF_FINDER) &&
+	    (int)(now - drag_scroll_due) >= 0) {
+		drag_scroll_due = now + DRAG_SCROLL_MS;
+		Win *t = window_at(wm_ptr_x, wm_ptr_y);
+		if (t && t->cl == track_win->cl && (t->flags & DESK_WF_FINDER) && !(t->flags & DESK_WF_DESKTOP) &&
+		    rect_contains(t->content, wm_ptr_x, wm_ptr_y))
+			send_mouse(track_win, DESK_EV_MOUSE_MOVE, DESK_DRAG_SCROLL, now);
+	}
 	if (tracking == TR_CONTENT && spring_stage && spring_stage < SPRING_DONE &&
 	    (int)(now - spring_due) >= 0) {
 		int event = spring_events[spring_stage].code;
@@ -4093,19 +4394,39 @@ void wm_tick(uint32_t now)
 			}
 		}
 	}
+	if (sliding) {
+		Dock d;
+		dock_layout(&d);
+		Rect before = d.box;
+		int done = slide_step(now);
+		/* Only the Dock's columns change: its old and new positions. */
+		Rect strip = rect_make(before.x0, wm_screen->h - DOCK_H, before.x1 - before.x0, DOCK_H);
+		if (overview || fullscreen) sliding = slide_hiding = dock_slide = 0;
+		else paint(done ? dock_area() : strip);
+	}
 	if (!fullscreen && (!clock_next || (int)(now - clock_next) >= 0) && update_menu_clock(now))
 		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
 	Win *launch = (fullscreen || overview) ? NULL : starting();
 	if (launch && !frame_delay(now)) {
-		next_frame = now + launch_period();
-		if (++animation == sizeof bounce / sizeof bounce[0]) animation = 0;
-		if (bounce[animation].travel && show_dock()) {
+		/* Follow the clock, not the frame count: a late frame skips
+		 * ahead, so a busy machine bounces as often, only less smoothly. */
+		if (launch->id != launch_id) {
+			launch_id = launch->id;
+			launch_t0 = now - launch_period();
+		}
+		unsigned period = launch_period(), frames = (now - launch_t0) / period;
+		unsigned next = frames % (sizeof bounce / sizeof bounce[0]);
+		next_frame = launch_t0 + (frames + 1) * period;
+		int old = bounce[animation].rise, rise = bounce[next].rise;
+		animation = next;
+		if (old != rise && show_dock()) {
 			Dock d;
 			dock_layout(&d);
 			int size = launch_size(&d);
 			int x = tile_center(&d,d.launch) - size/2;
-			int y = d.box.y1 - 7 - size - bounce[animation].upper;
-			if (size > 0) paint_layers(rect_make(x,y,size,size+bounce[animation].travel),&d);
+			int high = old > rise ? old : rise, low = old > rise ? rise : old;
+			int y = d.box.y1 - 7 - size - high;
+			if (size > 0) paint_layers(rect_make(x,y,size,size+high-low),&d);
 		}
 		if (launch->nrects) paint(launch->rects[0]);
 	}
