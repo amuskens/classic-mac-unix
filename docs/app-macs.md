@@ -375,8 +375,9 @@ agent as its startup application:
 - `make-hda.sh` checks the app base with hfsutils and writes
   `/var/lib/macbox/appbase.shell` only if its System Folder holds the
   agent. `macbox-local` passes `--startupapp "Linux Toolbox"` for `app` and
-  `installed` launches with a target, only on that fixed base. Installers,
-  disk images and CDs keep the Finder. **Start with the Finder** in the
+  `installed` launches with a target and for installers (`install`), only
+  on that fixed base. Disk images and CDs keep the Finder, which shows
+  their contents. **Start with the Finder** in the
   application's MacBox Settings keeps the Finder for that installation (a
   fifth number, 1, in `/var/lib/macbox-settings/UID-i-KEY`, read with
   `desk box-finder UID i-KEY`). Root's `/etc/macbox/local-finder` keeps it
@@ -387,11 +388,16 @@ agent as its startup application:
   Finder does, so setup helpers such as Netscape Setup still run.
   `mactool launch` calls `LaunchApplication` directly instead of sending an
   open event to the Finder.
-- Once the target has been launched, the agent quits as soon as no
-  foreground process other than itself is left, so a helper that the
-  application starts keeps the Mac running. macbox sees the startup
-  application quit and ends the Mac (exit 80, section 1). If nothing is
-  launched within two minutes, the agent quits as well. The agent may be in
+- Once the target has been launched, the agent shuts the Mac down as soon
+  as no foreground process other than itself is left, so a helper that the
+  application starts keeps the Mac running. It flushes every volume, then
+  calls `ShutDwnPower`. The Process Manager sends each application, the
+  agent too, a quit event, and Mac OS writes and unmounts its volumes as
+  it does for the Finder's Shut Down. An installer's files and a saved
+  document are therefore complete on the disk before macbox ends (exit 80).
+  Without the quit event within 30 s, the agent quits. macbox then sees the
+  startup application quit and ends the Mac itself (section 1). If nothing
+  is launched within two minutes, the agent shuts down as well. The agent may be in
   front for less than a second, so macbox counts the startup application
   as running once any process has a menu bar, not only when it saw the
   startup application in front.
@@ -400,6 +406,34 @@ agent as its startup application:
 - Without the Finder, Apple menu items and control panels cannot be opened
   through the agent. The agent sends those to the Finder, and the request
   fails.
+- An installer needs no Finder either. The desktop never shows an
+  installer Mac's Finder: it closes the window 2 s after the Finder comes
+  back in front. Without the Finder, the Mac shuts down when the installer
+  and what it started have quit. A self-extracting archive (`.sea`) ends
+  its Mac in both modes once it has expanded. The installer snapshot made
+  at login (`macbox-local --prepare`) boots the agent too, so an install
+  resumes with the agent waiting. An installer that sends Apple events to
+  the Finder needs `/etc/macbox/local-finder`. The installation has no key
+  of its own before it is installed, so **Start with the Finder** cannot
+  apply to it.
+
+`tools/appmacs/installer-shell-test.py` installs Netscape Navigator 2.0
+from a local `Netscape2.0.hqx`, as `tools/desktop/finder-installer-test.py`
+does. It uses QEMU q800 with 64 MB, an 800×600 desktop in millions of
+colours, `-icount 6` and `/var/lib/macbox` on a disk image. Guest seconds
+from the double-click in the desktop Finder:
+
+| | without the Finder | with the Finder (`--finder`) |
+|---|---:|---:|
+| the installer's window (resumed from the login snapshot) | 10.2 s | 10.8 s |
+| Navigator's first launch (cold boot) | 16.5 s | 18.7 s |
+
+Before this change, a 64 MB Mac never made the login
+snapshot (`MemTotal` was 60964 KB, under the old 64 MB limit). The same
+installer window then took 17.2 s without the Finder. Without the Finder,
+the test also checks that the agent starts the installer and Navigator
+itself. Quitting the installer shuts the Mac down through Mac OS, and
+Navigator is published to `~/Mac/Applications`.
 
 `tools/appmacs/local-shell-test.py` runs SimpleText through `macbox-local`
 on the desktop both ways. QEMU q800, 48 MB, `-icount 6` (time from
@@ -420,7 +454,10 @@ A private Mac now usually resumes from a snapshot instead of booting.
 Its disk is persistent: every session ends with writes, so a snapshot
 taken once would soon be stale. Instead, when a session of an `app` or
 `installed` launch ends, `macbox-local` starts itself again in the
-background (`--warm`, in its own session):
+background (`--warm`, in its own session). Not after an installation: the
+Mac's memory follows each application's partition (its `SIZE` resource),
+and which application of the installation starts next is unknown, so the
+first launch after an install boots cold:
 
 1. It copies the installation's disk (`disk/system.delta`) to
    `disk/boot.delta` as the user, with `macbox --overlay-copy`, which
@@ -469,8 +506,11 @@ snapshot saw it.
 Costs and limits:
 
 - Only Macs with 64 MB or more (`MemTotal` of at least 56 MB; the kernel
-  keeps the rest). The hidden boot also needs the Mac's RAM plus 16 MB
-  available and enough disk for the snapshot. It logs why it skipped to
+  keeps the rest). The hidden boot also needs half the Mac's RAM plus 8 MB
+  available (`MemAvailable`) and enough disk for the snapshot. macbox maps
+  the Mac's RAM as the Mac touches it: in QEMU, the hidden boot of an 8 MB
+  Mac lowered `MemAvailable` by 2.8 MB at most, against the 12 MB it
+  requires. The installer snapshot at login uses the same rule. It logs why it skipped to
   `/var/log/macbox-box*-KEY-warm.log`.
 - A hidden boot after every session: CPU time at `nice 10`, usually while
   the user is in another application.
