@@ -127,9 +127,12 @@ remain the discoverable reference.
   operation silently refuses.
 * **Progress window** (P1): copies/moves over 1 MB or 50 items run in a
   child process with a progress bar and Stop button; Finder stays responsive.
-* **Search** (P2): Cmd-F opens a search bar that finds recursively by name
-  from the current folder (or This Mac) in a background child, results as a
-  list view with a path column.
+* **Search** (P2, built): Cmd-F opens a Search window that finds by name
+  as you type, from an index kept by `deskindex` (Home, applications, local
+  volumes; inotify, idle priority). Scope bar (This Mac, Home, the current
+  folder), Kind and Date filters, Name/Kind/Date Modified/Where columns,
+  thousands of results, Command-R to reveal, Space for Quick Look. Without
+  an index a background child reads the folders. See [search.md](search.md).
 * **Get Info** (P2): multi-item Info window; editable name, label, comments
   (`user.finder.comment`), and owner/permission popups for admins.
 * **Recents** (P2): last 30 opened documents and apps (`~/.recent-items`),
@@ -246,7 +249,8 @@ Listed so you can pick; none are assumed approved.
 * **Help:** Balloon Help–style tooltips for toolbar and Dock (Help menu
   toggle).
 * **Find File** (System 7.5): a separate Find window with criteria
-  (name, size, kind, date modified) — combines with 3.5 Search.
+  (name, size, kind, date modified) — combines with 3.5 Search, which now
+  has kind and date filters; size is still to do.
 * **Burnable/ejectable media:** Eject for floppies and CD-ROMs from the
   Finder (Cmd-E), Special > Eject Disk.
 * **Stationery pads** and **Locked** checkbox in Get Info (map to the

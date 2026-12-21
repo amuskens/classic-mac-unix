@@ -1,3 +1,4 @@
 # Programs the desktop starts (one shell command per line). See docs/desktop.md.
 deskfinder
+deskindex
 doas -n /usr/sbin/macbox-local --prepare

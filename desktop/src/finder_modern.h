@@ -1,5 +1,5 @@
 /* Included by finder.c. Modern Finder commands: selection rectangle, list
- * disclosure, Quick Look, Recents, search, Eject, Show Original, Finder
+ * disclosure, Quick Look, Recents, Eject, Show Original, Finder
  * Preferences and the keyboard shortcut list (docs/finder-spec.md). */
 #include <sys/mount.h>
 
@@ -289,115 +289,6 @@ static void recent_open(View *v, int32_t value)
 	mac_info(path, &item.st, &item.mac);
 	open_item(v, &item);
 	free(item.mac.icon);
-}
-
-/* ------------------------------------------------------- Search */
-
-/* Find by name below a folder in a child process. Results are aliases in
- * ~/.search/NAME, which Finder shows as a list that fills in while the
- * search runs (the folder's mtime changes with each result). */
-static int search_found;
-static void search_walk(const char *dir, const char *query, const char *out, int depth, int *visited)
-{
-	if (depth > 12 || search_found >= 200 || ++*visited > 20000) return;
-	DIR *d = opendir(dir);
-	if (!d) return;
-	struct dirent *e;
-	while (search_found < 200 && (e = readdir(d))) {
-		const char *name = e->d_name;
-		char path[FIND_PATH];
-		if (*name == '.' || !find_name_ok(name) || find_join(path, dir, name)) continue;
-		if (below_or_at(path, searches) || below_or_at(path, recents) || below_or_at(path, trash) ||
-		    !strncmp(path, "/proc", 5) || !strncmp(path, "/sys", 4) || !strncmp(path, "/dev", 4))
-			continue;
-		if (strcasestr(name, query)) {
-			char leaf[300], link[FIND_PATH];
-			struct stat st;
-			snprintf(leaf, sizeof leaf, "%s", name);
-			if (!find_join(link, out, leaf) && !lstat(link, &st))
-				find_free_name(out, name, "alias", leaf);
-			if (!find_join(link, out, leaf) && !symlink(path, link)) search_found++;
-		}
-		struct stat st;
-		if (!lstat(path, &st) && S_ISDIR(st.st_mode)) search_walk(path, query, out, depth + 1, visited);
-	}
-	closedir(d);
-}
-static int search_fd = -1;
-static char search_dir[FIND_PATH];
-static void search_poll(void)
-{
-	char c;
-	if (search_fd < 0 || read(search_fd, &c, 1) != 0) return;
-	close(search_fd);
-	search_fd = -1;
-	for (View *v = views; v < views + WINDOWS; v++)
-		if (v->win && !strcmp(v->path, search_dir)) {
-			scan(v);
-			draw(v);
-		}
-}
-static void search_start(View *v, const char *query)
-{
-	if (!*query || strchr(query, '/') || !find_name_ok(query)) {
-		message(v, "Enter part of a name to find.");
-		return;
-	}
-	char out[FIND_PATH], from[FIND_PATH];
-	snprintf(from, sizeof from, "%s", v == views || v->volume ? home : v->path);
-	mkdir(searches, 0700);
-	if (find_join(out, searches, query)) {
-		failure(v);
-		return;
-	}
-	/* Start each search with an empty results folder. */
-	DIR *d = opendir(out);
-	if (d) {
-		struct dirent *e;
-		while ((e = readdir(d))) {
-			char link[FIND_PATH];
-			struct stat st;
-			if (!find_join(link, out, e->d_name) && !lstat(link, &st) && S_ISLNK(st.st_mode)) unlink(link);
-		}
-		closedir(d);
-	} else if (mkdir(out, 0700)) {
-		failure(v);
-		return;
-	}
-	/* The child's exit closes the pipe, telling search_poll to rescan:
-	 * directory times alone miss a search that ends within a second. */
-	int fd[2];
-	if (pipe(fd)) {
-		failure(v);
-		return;
-	}
-	pid_t pid = fork();
-	if (pid < 0) {
-		close(fd[0]);
-		close(fd[1]);
-		failure(v);
-		return;
-	}
-	if (!pid) {
-		close(conn.fd);
-		close(fd[0]);
-		int visited = 0;
-		search_walk(from, query, out, 0, &visited);
-		_exit(0);
-	}
-	close(fd[1]);
-	if (search_fd >= 0) close(search_fd);
-	search_fd = fd[0];
-	fcntl(search_fd, F_SETFL, O_NONBLOCK);
-	snprintf(search_dir, sizeof search_dir, "%s", out);
-	View *to = v;
-	if (browsing(v)) navigate(v, out, 0, 1);
-	else if (locate_view(out, 0, 0, &to)) failure(v);
-	if (to && to->win && !listing(to)) {
-		to->mode = F_NAME;
-		scan(to);
-		draw(to);
-	}
 }
 
 /* ---------------------------------------------------------- Quick Look */
@@ -712,8 +603,11 @@ static int look_event(struct desk_event e)
 		int meta = e.mods & DESK_MOD_META;
 		if (e.code == KEY_ESC || (e.code == KEY_SPACE && !meta) || (meta && (e.code == KEY_W || e.code == KEY_Y)))
 			look_close();
-		else if (look.src && look.src->win &&
-		         (e.code == KEY_UP || e.code == KEY_DOWN || e.code == KEY_LEFT || e.code == KEY_RIGHT)) {
+		else if ((e.code == KEY_UP || e.code == KEY_DOWN || e.code == KEY_LEFT || e.code == KEY_RIGHT) &&
+		         search_look_step(look.src, e.code)) {
+			/* the search window steps through its results */
+		} else if (look.src && look.src->win &&
+		           (e.code == KEY_UP || e.code == KEY_DOWN || e.code == KEY_LEFT || e.code == KEY_RIGHT)) {
 			/* Arrows step through the source window's items. */
 			View *v = look.src;
 			Item *i = selected(v);

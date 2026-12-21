@@ -33,7 +33,9 @@ DeskWin *desk_window(DeskConn *c, int w, int h, int x, int y, const char *title,
 void desk_damage(DeskWin *w, Rect r);
 void desk_set_title(DeskWin *w, const char *title);
 /* Wait up to timeout_ms (-1 forever) for an event. 1 = event, 0 = timeout,
- * -1 = the desktop went away. */
+ * -1 = the desktop went away, 2 = one of desk_extra_fd is readable
+ * (Finder's search: an index change or a search child's pipe; -1 unused). */
+extern int desk_extra_fd[2];
 int desk_next_event(DeskConn *c, struct desk_event *ev, int timeout_ms);
 
 #endif
