@@ -70,9 +70,9 @@ static int tt_flag(const char *name)
 /* a child maps the window, then ends by how: 0 SIGKILL, 1 exec */
 static int child_releases(int how, unsigned long base)
 {
-	int st, p[2];
+	int st, p[2], go[2];
 	char c;
-	if (pipe(p)) return 0;
+	if (pipe(p) || pipe(go)) return 0;
 	pid_t pid = fork();
 	if (pid == 0) {
 		int fd = open("/dev/macbox-tt", O_RDWR);	/* not CLOEXEC: exec must still release it */
@@ -80,13 +80,17 @@ static int child_releases(int how, unsigned long base)
 			mmap((void *)base, TT, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
 		c = w == (void *)base ? 'y' : 'n';
 		if (write(p[1], &c, 1) != 1) _exit(1);
-		if (how == 1) execl("/bin/sleep", "sleep", "5", (char *)NULL);
+		if (read(go[0], &c, 1) != 1) _exit(1);	/* after the parent saw it owned */
+		if (how == 1) { execlp("sleep", "sleep", "5", (char *)NULL); _exit(7); }
 		for (;;) pause();
 	}
 	close(p[1]);
 	if (read(p[0], &c, 1) != 1) c = 'n';
 	close(p[0]);
 	int owned_while = tt_flag("macbox_tt_owned");
+	if (write(go[1], "g", 1) != 1) owned_while = -1;
+	close(go[0]);
+	close(go[1]);
 	int owned_exec = 1;
 	if (how == 0)
 		kill(pid, SIGKILL);
