@@ -182,48 +182,62 @@ static void native_edit(Win *w, int cmd)
 static Menu alternate[] = {
     {"File",
      {
+	 {"New Finder Window", F_NEW_WINDOW, 1},
 	 {"New Folder", F_NEW, 1},
+	 {"New Folder with Selection", F_NEW_WITH, 1},
 	 {"Open", F_OPEN, 1},
-	 {"Enclosing Folder", F_PARENT, 1},
 	 {"Close Window", CMD_CLOSE, 1},
 	 {"-", 0, 0},
 	 {"Get Info", F_INFO, 1},
 	 {"Rename...", F_RENAME, 1},
 	 {"Duplicate", F_DUP, 1},
 	 {"Make Alias", F_ALIAS, 1},
-	 {"Put Away", F_PUTBACK, 1},
+	 {"Show Original", F_ORIGINAL, 1},
+	 {"Quick Look", F_LOOK, 1},
+	 {"-", 0, 0},
 	 {"Find...", F_FIND, 1},
 	 {"Move to Trash", F_TRASH, 1},
+	 {"Put Away", F_PUTBACK, 1},
+	 {"Eject", F_EJECT, 1},
 	 {"MacBox Settings...", F_MEMORY, 1},
 	 {"Sharing...", F_SHARING, 1},
      },
-     14},
+     19},
     {"Edit",
      {
+	 {"Undo", F_UNDO, 1},
+	 {"-", 0, 0},
 	 {"Cut", F_CUT, 1},
 	 {"Copy", F_COPY, 1},
 	 {"Paste", F_PASTE, 1},
+	 {"Move Item Here", F_MOVE_HERE, 1},
 	 {"Select All", F_ALL, 1},
 	 {"Copy Pathname", F_PATH, 1},
 	 {"-", 0, 0},
 	 {"Show Clipboard", CMD_SHOWCLIP, 1},
+	 {"Finder Preferences...", F_PREFS, 1},
      },
-     7},
+     11},
     {"View",
      {
-	 {"by Icon", F_ICONS, 1},
-	 {"by Small Icon", F_SMALL, 1},
+	 {"as Icons", F_ICONS, 1},
+	 {"as Small Icons", F_SMALL, 1},
+	 {"as List", F_NAME, 1},
+	 {"-", 0, 0},
 	 {"by Name", F_NAME, 1},
 	 {"by Size", F_SIZE, 1},
 	 {"by Kind", F_KIND, 1},
 	 {"by Date", F_DATE, 1},
 	 {"by Label", F_LABEL, 1},
 	 {"-", 0, 0},
+	 {"Show / Hide Toolbar", F_TOOLBAR, 1},
+	 {"Show / Hide Sidebar", F_SIDEBAR, 1},
+	 {"Show / Hide Status Bar", F_STATUS, 1},
+	 {"Show / Hide Path Bar", F_BAR, 1},
 	 {"Show / Hide Unix Files", F_UNIX, 1},
-     {"Show / Hide Path Bar", F_BAR, 1},
-     {"Show View Options...", F_OPTIONS, 1},
+	 {"Show View Options...", F_OPTIONS, 1},
      },
-     11},
+     16},
     {"Label",
      {
 	 {"None", F_LABEL0 + 0, 1},
@@ -238,8 +252,12 @@ static Menu alternate[] = {
      8},
     {"Go",
      {
+	 {"Back", F_BACK, 1},
+	 {"Forward", F_FORWARD, 1},
 	 {"Enclosing Folder", F_PARENT, 1},
-     {"Everything", F_HD, 1},
+	 {"-", 0, 0},
+	 {"Recents", F_RECENTS, 1},
+	 {"Everything", F_HD, 1},
 	 {"Applications", F_APPS, 1},
 	 {"Home", F_HOME, 1},
 	 {"Desktop", F_DESKTOP, 1},
@@ -254,12 +272,13 @@ static Menu alternate[] = {
 	 {"Quick Search...", F_SEARCH, 1},
 	 {"Open in Terminal", F_TERM, 1},
      },
-     15},
+     19},
     {"Special",
      {
 	 {"Clean Up", F_CLEAN, 1},
 	 {"Empty Trash...", F_EMPTY, 1},
 	 {"Refresh", F_REFRESH, 1},
+	 {"Keyboard Shortcuts", F_HELP, 1},
 	 {"-", 0, 0},
 	 {"Lock Screen", CMD_LOCK, 1},
 	 {"Switch User...", CMD_SWITCH_USER, 1},
@@ -268,7 +287,7 @@ static Menu alternate[] = {
 	 {"Restart", CMD_RESTART, 1},
 	 {"Shut Down", CMD_SHUTDOWN, 1},
      },
-     10},
+     11},
 };
 static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
@@ -328,6 +347,8 @@ static const struct { int code, delay; } spring_events[] = {
 };
 enum { SPRING_DONE = sizeof spring_events / sizeof spring_events[0] };
 static int spring_stage, spring_x, spring_y, spring_trash, finder_scroll;
+#define DRAG_SCROLL_MS 100
+static uint32_t drag_scroll_due;
 static uint32_t spring_due;
 /* A spring-loaded Finder window changes focus without ending the source
  * drag. All other focus changes still balance the old client's input. */
@@ -622,22 +643,29 @@ static void draw_desktop(Rect clip)
 /* Chicago includes the original Command key symbol. */
 static const char *shortcut(int cmd)
 {
-	static const char *keys[] = {
-	    [F_ALIAS - F_NEW] = "L", [F_PARENT - F_NEW] = "Up", [F_PUTBACK - F_NEW] = "Y",
-	    [F_TRASH - F_NEW] = "Delete", [F_HD - F_NEW] = "Shift+C",	     [F_HOME - F_NEW] = "Shift+H", [F_APPS - F_NEW] = "Shift+A",
-	    [F_DESKTOP - F_NEW] = "Shift+D", [F_DOCS - F_NEW] = "Shift+O", [F_DOWNLOADS - F_NEW] = "Opt+L",
-	    [F_NETWORK - F_NEW] = "Shift+K", [F_CONNECT - F_NEW] = "K",
-	    [F_GO - F_NEW] = "Shift+G",	     [F_SEARCH - F_NEW] = "Space", [F_PATH - F_NEW] = "Opt+C",
-	    [F_TERM - F_NEW] = "Shift+T",    [F_OPTIONS - F_NEW] = "J",	   [F_ICONS - F_NEW] = "1",
-	    [F_NAME - F_NEW] = "2",	     [F_BAR - F_NEW] = "Opt+P",	   [F_UNIX - F_NEW] = "Shift+.",
-	    [F_NEW - F_NEW] = "N",	     [F_INFO - F_NEW] = "I",	   [F_OPEN - F_NEW] = "O",
-	    [F_DUP - F_NEW] = "D",	     [F_FIND - F_NEW] = "F",	   [F_COPY - F_NEW] = "C",
-	    [F_PASTE - F_NEW] = "V",	     [F_ALL - F_NEW] = "A",	   [F_REFRESH - F_NEW] = "R"};
+	/* macOS Finder equivalents (docs/finder-spec.md section 3.2). */
+	static const struct { int cmd; const char *key; } keys[] = {
+	    {F_NEW_WINDOW, "N"},	{F_NEW, "Shift+N"},	   {F_NEW_WITH, "Opt+N"},  {F_OPEN, "O"},
+	    {F_INFO, "I"},		{F_DUP, "D"},		   {F_ALIAS, "L"},	   {F_ORIGINAL, "R"},
+	    {F_LOOK, "Y"},		{F_FIND, "F"},		   {F_TRASH, "Delete"},	   {F_EJECT, "E"},
+	    {F_COPY, "C"},		{F_PASTE, "V"},		   {F_MOVE_HERE, "Opt+V"}, {F_ALL, "A"},
+	    {F_PATH, "Opt+C"},		{F_PREFS, ","},		   {F_ICONS, "1"},	   {F_NAME, "2"},
+	    {F_TOOLBAR, "Opt+T"},	   {F_SIDEBAR, "Opt+S"},   {F_STATUS, "/"},
+	    {F_BAR, "Opt+P"},		{F_UNIX, "Shift+."},	   {F_OPTIONS, "J"},	   {F_BACK, "["},
+	    {F_FORWARD, "]"},		{F_PARENT, "Up"},	   {F_RECENTS, "Shift+F"}, {F_HD, "Shift+C"},
+	    {F_APPS, "Shift+A"},	{F_HOME, "Shift+H"},	   {F_DESKTOP, "Shift+D"}, {F_DOCS, "Shift+O"},
+	    {F_DOWNLOADS, "Opt+L"},	{F_NETWORK, "Shift+K"},	   {F_CONNECT, "K"},	   {F_GO, "Shift+G"},
+	    {F_SEARCH, "Space"},	{F_TERM, "Shift+T"},	   {F_EMPTY, "Shift+Del"}, {F_REFRESH, "Opt+R"},
+	    {F_HELP, "Shift+?"},
+	};
 	if (!raw && cmd == CMD_CLOSE) return "W";
 	if (cmd == CMD_QUIT) return "Q";
 	if (cmd == F_UNDO) return "Z";
 	if (cmd == F_CUT) return "X";
-	return cmd >= F_NEW && cmd <= F_OPTIONS ? keys[cmd - F_NEW] : NULL;
+	if (cmd == F_PUTBACK) return NULL;
+	for (unsigned k = 0; k < sizeof keys / sizeof keys[0]; k++)
+		if (keys[k].cmd == cmd) return keys[k].key;
+	return NULL;
 }
 
 /* Keep a full row at each end of a long menu for the page arrows. The
@@ -2738,8 +2766,13 @@ static void send_mouse(Win *w, int kind, int button, uint32_t now)
 		Dock d;
 		if (show_dock() && wm_ptr_y >= wm_screen->h - 47 &&
 		    (dock_layout(&d), rect_contains(d.box, wm_ptr_x, wm_ptr_y))) {
-			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6)
+			if (abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6) {
 				ev.value = hit == d.n - 1 ? DESK_DROP_TRASH : DESK_DROP_DOCK;
+				/* Name the Finder's own pin under the pointer, so documents
+				 * dropped on it open with that application. */
+				if (ev.value == DESK_DROP_DOCK && hit >= 0 && hit < d.n && d.items[hit].pin >= 0)
+					ev.ch = d.items[hit].pin + 1;
+			}
 		} else if (target && target->cl == w->cl && rect_contains(target->content, wm_ptr_x, wm_ptr_y)) {
 			ev.value = target->id;
 			ev.x = wm_ptr_x - target->content.x0;
@@ -2811,6 +2844,8 @@ static void pointer_moved(uint32_t now)
 	}
 	case TR_CONTENT:
 		if (finder_scroll) {
+			/* A selection rectangle that moves cancels the hold menu. */
+			if (context.id && abs(wm_ptr_x - drag_dx) + abs(wm_ptr_y - drag_dy) >= 6) context.id = 0;
 			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
 		} else if (track_win->flags & DESK_WF_FINDER) {
 			if (motion.step && !spring_stage) break;
@@ -4260,6 +4295,10 @@ int wm_timeout(uint32_t now)
 		int d = (int)(spring_due - now);
 		if (d < t) t = d < 0 ? 0 : d;
 	}
+	if (tracking == TR_CONTENT && spring_stage && !finder_scroll && track_win && (track_win->flags & DESK_WF_FINDER)) {
+		int d = (int)(drag_scroll_due - now);
+		if (d < t) t = d < 0 ? 0 : d;
+	}
 	if (tracking == TR_CONTENT && context.id && context.flags) {
 		int d = (int)(context.time + DOCK_HOLD_MS - now);
 		if (d < t) t = d < 0 ? 0 : d;
@@ -4313,6 +4352,16 @@ void wm_tick(uint32_t now)
 	}
 	if (tracking == TR_CONTENT && context.id && context.flags &&
 	    (int)(now - context.time) >= DOCK_HOLD_MS) context_open();
+	/* Folder windows scroll while a drag is held at their edge. The
+	 * Finder decides from the position; the desktop only keeps time. */
+	if (tracking == TR_CONTENT && spring_stage && !finder_scroll && (track_win->flags & DESK_WF_FINDER) &&
+	    (int)(now - drag_scroll_due) >= 0) {
+		drag_scroll_due = now + DRAG_SCROLL_MS;
+		Win *t = window_at(wm_ptr_x, wm_ptr_y);
+		if (t && t->cl == track_win->cl && (t->flags & DESK_WF_FINDER) && !(t->flags & DESK_WF_DESKTOP) &&
+		    rect_contains(t->content, wm_ptr_x, wm_ptr_y))
+			send_mouse(track_win, DESK_EV_MOUSE_MOVE, DESK_DRAG_SCROLL, now);
+	}
 	if (tracking == TR_CONTENT && spring_stage && spring_stage < SPRING_DONE &&
 	    (int)(now - spring_due) >= 0) {
 		int event = spring_events[spring_stage].code;

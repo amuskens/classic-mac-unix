@@ -46,6 +46,14 @@ typedef struct {
 } Extra;
 static _Thread_local Extra *extra;
 static _Thread_local unsigned extras;
+/* Where the Finder last placed each folder's icon. Files keep theirs in
+ * the Finder information of their own record. */
+typedef struct {
+	uint32_t id;
+	int16_t v, h;
+} Spot;
+static _Thread_local Spot *spots;
+static _Thread_local unsigned nspots, spotcap;
 static int bad(void)
 {
 	errno = EIO;
@@ -208,6 +216,20 @@ static int record(const Byte *p, unsigned n, int overflow, Boot *boot)
 		    memcmp(p+7, component, component_len)) return 0;
 		if (r[0] == 1 && n - key >= 10) folder_id = be32(r + 6);
 	}
+	/* The Trash and Desktop Folder (name-locked, at the root) and
+	 * invisible folders hold positions on the Mac's desktop instead. */
+	if (r[0] == 1 && !component && n - key >= 70 && !(be16(r + 30) & 0x4000) &&
+	    !(be32(p + 2) == 2 && (be16(r + 30) & 0x1000)) && (be16(r + 32) || be16(r + 34))) {
+		if (nspots == spotcap) {
+			if (nspots >= 32768) return 0;
+			unsigned c = spotcap ? spotcap * 2 : 64;
+			Spot *tmp = realloc(spots, c * sizeof *tmp);
+			if (!tmp) return -1;
+			spots = tmp;
+			spotcap = c;
+		}
+		spots[nspots++] = (Spot){be32(r + 6), (int16_t)be16(r + 32), (int16_t)be16(r + 34)};
+	}
 	if (r[0] != 2)
 		return 0;
 	if (n - key < 102 || count >= 32768)
@@ -267,9 +289,10 @@ typedef struct {
 	dev_t dev;
 	int fd;
 	uint64_t offset;
-	unsigned block_size, start, length, nfiles, nextra;
+	unsigned block_size, start, length, nfiles, nextra, nspots;
 	MacFork *catalog;
 	Extra *overflow;
+	Spot *spots;
 } Volume;
 static _Thread_local Volume volumes[8];
 static _Thread_local unsigned nvolumes;
@@ -290,6 +313,8 @@ int mac_volume(dev_t dev)
 		extras = v->nextra;
 		files = v->catalog;
 		extra = v->overflow;
+		spots = v->spots;
+		nspots = spotcap = v->nspots;
 		return 1;
 	}
 	return 0;
@@ -314,6 +339,11 @@ static int locate_volume(Byte *b)
 static int by_cnid(const void *a, const void *b)
 {
 	uint32_t x = ((const MacFork *)a)->id, y = ((const MacFork *)b)->id;
+	return (x > y) - (x < y);
+}
+static int by_spot(const void *a, const void *b)
+{
+	uint32_t x = ((const Spot *)a)->id, y = ((const Spot *)b)->id;
 	return (x > y) - (x < y);
 }
 static int readonly_device(const char *dev, dev_t mounted)
@@ -499,23 +529,27 @@ static int build_catalog(const char *dev, dev_t mounted)
 	volume_offset = 0;
 	files = NULL;
 	extra = NULL;
-	extras = count = cap = 0;
+	spots = NULL;
+	extras = count = cap = nspots = spotcap = 0;
 	Byte b[512];
 	if (locate_volume(b) || volume_header(b, INT32_MAX) || tree(b + 146, 4, NULL)) {
 		close(fd);
 		disk = -1;
 		free(files);
 		free(extra);
+		free(spots);
 		files = NULL;
 		extra = NULL;
-		extras = count = cap = 0;
+		spots = NULL;
+		extras = count = cap = nspots = spotcap = 0;
 		mac_volume(previous);
 		return bad();
 	}
 	if (count > 1) qsort(files, count, sizeof *files, by_cnid);
+	if (nspots > 1) qsort(spots, nspots, sizeof *spots, by_spot);
 	device = mounted;
 	volumes[nvolumes++] = (Volume){device, disk, volume_offset, block, first, blocks,
-	                              count, extras, files, extra};
+	                              count, extras, nspots, files, extra, spots};
 	return 0;
 }
 /* Queue on the Finder thread. Only one reader runs at once to avoid
@@ -639,6 +673,27 @@ const MacFork *mac_fork(ino_t ino)
 		else hi = mid;
 	}
 	return NULL;
+}
+int mac_location(ino_t ino, int *h, int *v)
+{
+	const MacFork *f = mac_fork(ino);
+	if (f) {
+		*v = (int16_t)be16(f->info + 10);
+		*h = (int16_t)be16(f->info + 12);
+		return !(be16(f->info + 8) & 0x4000) && (*v || *h);
+	}
+	unsigned lo = 0, hi = nspots;
+	while (lo < hi) {
+		unsigned mid = lo + (hi - lo) / 2;
+		if (spots[mid].id == ino) {
+			*v = spots[mid].v;
+			*h = spots[mid].h;
+			return 1;
+		}
+		if (spots[mid].id < ino) lo = mid + 1;
+		else hi = mid;
+	}
+	return 0;
 }
 const MacFork *mac_application(const char *creator)
 {

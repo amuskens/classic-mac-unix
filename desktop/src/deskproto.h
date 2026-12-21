@@ -67,7 +67,8 @@ enum {
 #define DESK_GROW_SIZE 15
 /* Mouse move codes during a Finder drag, addressed to the captured source.
  * value is the same-connection destination id, x/y are relative to it. */
-enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_DRAG_OPEN };
+enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_DRAG_OPEN,
+       DESK_DRAG_SCROLL /* every 100 ms over a folder window: scroll if at an edge */ };
 #define DESK_WF_TERMINAL 0x1000 /* supports text clipboard menu commands */
 #define DESK_WF_ZOOM 0x800 /* indexed client accepts DESK_EV_RESIZE */
 #define DESK_WF_POLL	0x01	/* server polls the buffer for changes (no damage messages) */
@@ -88,7 +89,7 @@ enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_D
 #define DESK_DOCK_CONTEXT 1 /* value: reveal a pin or confirm emptying Trash */
 #define DESK_DOCK_UNPIN 2
 #define DESK_DROP_TRASH (-1)
-#define DESK_DROP_DOCK (-2)
+#define DESK_DROP_DOCK (-2) /* ch: 1 + the Finder pin under the pointer, or 0 */
 #define DESK_DROP_CONTEXT (-3)
 #define DESK_CANCEL (-4) /* synthetic mouse-up on focus loss */
 

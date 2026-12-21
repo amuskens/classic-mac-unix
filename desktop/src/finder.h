@@ -56,13 +56,31 @@ enum {
 	F_UNDO,
 	F_CLEAR,
 	F_BOOT,
-	F_BOOT_SPACE
+	F_BOOT_SPACE,
+	/* Modern Finder commands (docs/finder-spec.md section 3). */
+	F_NEW_WINDOW,
+	F_NEW_WITH,	/* New Folder with Selection */
+	F_LOOK,		/* Quick Look */
+	F_BACK,
+	F_FORWARD,
+	F_COLUMNS,
+	F_EJECT,
+	F_ORIGINAL,	/* Show Original */
+	F_STATUS,	/* status bar */
+	F_TOOLBAR,
+	F_SIDEBAR,
+	F_PREFS,
+	F_HELP,		/* keyboard shortcuts */
+	F_MOVE_HERE,	/* paste copied items as a move */
+	F_RECENTS,
+	F_EMPTY_NOW	/* Empty Trash without asking */
 };
 /* The client describes the selection, the server owns all menu labels and commands. */
 enum {
 	FC_ITEM = 1, FC_SINGLE = 2, FC_FOLDER = 4, FC_FILES = 8, FC_EDIT = 16,
 	FC_PASTE = 32, FC_TRASH = 64, FC_APP = 128, FC_NOW = 256, FC_VIEW = 512,
-	FC_BOOT = 1024
+	FC_BOOT = 1024,
+	FC_MARQUEE = 2048 /* the press started a selection rectangle: forward plain moves */
 };
 #define FIND_PATH 1024
 #define FIND_STAGE_MIB 64
@@ -76,4 +94,35 @@ int find_recover(const char *src, const char *trash, const char *target);
 int find_restore(const char *src, const char *trash);
 int find_empty(const char *trash);
 int find_name_ok(const char *name);
+/* Path of the last item find_trash moved, for Undo. */
+extern char find_trashed[FIND_PATH];
+/* Called after every block a copy writes. Nonzero cancels (ECANCELED). */
+extern int (*find_progress)(long long bytes);
+
+/* finder_ops.c */
+int find_name_cmp(const char *a, const char *b);
+int find_free_name(const char *dir, const char *leaf, const char *suffix, char *out);
+int find_type_select(const char *const *names, int n, const char *prefix);
+int find_next_name(const char *const *names, int n, int current, int step);
+#define FIND_HISTORY 16
+typedef struct {
+	char *back[FIND_HISTORY], *fwd[FIND_HISTORY];
+	int nback, nfwd;
+} FindHistory;
+void find_history_clear(FindHistory *h);
+int find_history_visit(FindHistory *h, const char *current);
+int find_history_step(FindHistory *h, int dir, const char *current, char *out);
+enum { FIND_UNDO_MOVE, FIND_UNDO_CREATE, FIND_UNDO_TRASH };
+typedef struct {
+	int kind;
+	char *from, *to;
+} FindStep;
+#define FIND_UNDO_STEPS 256
+void find_undo_begin(const char *label);
+void find_undo_add(int kind, const char *from, const char *to);
+void find_undo_end(void);
+void find_undo_clear(void);
+const char *find_undo_label(void);
+int find_undo_count(void);
+int find_undo_run(const char *trash);
 #endif

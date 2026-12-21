@@ -51,7 +51,7 @@ fail:
 	return 0;
 }
 
-static int transfer_files(FileSelection *s, const char *dir)
+static int transfer_files_how(FileSelection *s, const char *dir, const signed char *how)
 {
 	if (!s->count) { errno = ENODATA; return -1; }
 	struct stat st;
@@ -63,7 +63,8 @@ static int transfer_files(FileSelection *s, const char *dir)
 	int done = 0;
 	for (; done < s->count; done++) {
 		FileRef *f = s->files + done;
-		char dest[FIND_PATH];
+		char dest[FIND_PATH], leaf[300], bin[FIND_PATH];
+		if (how && how[done] == HOW_SKIP) continue;
 		if (lstat(f->path, &st)) break;
 		if (st.st_dev != f->dev || st.st_ino != f->ino) { errno = ESTALE; break; }
 		if (!strcmp(dir, APPS) && f->application &&
@@ -71,7 +72,17 @@ static int transfer_files(FileSelection *s, const char *dir)
 			if (find_app_alias(APPS, f->path)) break;
 			continue;
 		}
-		if (find_join(dest, dir, base(f->path)) || find_transfer(f->path, dest, !s->cut)) break;
+		snprintf(leaf, sizeof leaf, "%s", base(f->path));
+		if (how && how[done] == HOW_KEEP && find_free_name(dir, base(f->path), "copy", leaf)) break;
+		if (find_join(dest, dir, leaf)) break;
+		if (how && how[done] == HOW_REPLACE) {
+			size_t n = strlen(dest);
+			if (!strncmp(f->path, dest, n) && f->path[n] == '/') { errno = EINVAL; break; }
+			if (trash_for(dest, bin) || find_trash(dest, bin)) break;
+			record(FIND_UNDO_TRASH, dest, find_trashed);
+		}
+		if (find_transfer(f->path, dest, !s->cut)) break;
+		record(s->cut ? FIND_UNDO_MOVE : FIND_UNDO_CREATE, f->path, dest);
 	}
 	int failed = done < s->count, err = errno;
 	/* On partial failure retain only the pending moves or shares for retry. */
@@ -81,9 +92,94 @@ static int transfer_files(FileSelection *s, const char *dir)
 		if (!s->count) clear_selection(s);
 		else memmove(s->files, s->files + done, s->count * sizeof(FileRef));
 	}
-	if (done) refresh();
+	/* A copy job's child must never draw into the shared window buffers. */
+	if (done && job_pipe < 0) refresh();
 	errno = err;
 	return failed ? -1 : 0;
+}
+static int transfer_files(FileSelection *s, const char *dir) { return transfer_files_how(s, dir, NULL); }
+
+/* The file clipboard for copy jobs and conflict questions. */
+static const char *file_clip_path(int k) { return k < file_clip.count ? file_clip.files[k].path : ""; }
+static int file_clip_count(void) { return file_clip.count; }
+static void total_clip(long long *bytes, int *items)
+{
+	for (int k = 0; k < file_clip.count; k++) total(file_clip.files[k].path, bytes, items, 0);
+}
+static int clip_transfer(const signed char *how, const char *dir) { return transfer_files_how(&file_clip, dir, how); }
+static void clip_report(View *v)
+{
+	if (errno == EXDEV) message(v, "Use Copy and Paste between different volumes.");
+	else failure(v);
+}
+static void clip_run(View *v, const char *dir, signed char *how)
+{
+	if (!file_clip.cut) {
+		long long bytes = 0;
+		int items = 0, big = 0;
+		for (int k = 0; k < file_clip.count && !big; k++)
+			if (!(how && how[k] == HOW_SKIP)) big = measure(file_clip.files[k].path, &bytes, &items, 0);
+		if (big) {
+			start_job(v, F_PASTE, dir, how, "clipboard");
+			return;
+		}
+	}
+	undo_start(file_clip.cut ? "Move" : "Copy");
+	if (transfer_files_how(&file_clip, dir, how)) clip_report(v);
+	undo_stop();
+}
+static void clip_resume(View *v)
+{
+	signed char *how = pend.how;
+	char dir[FIND_PATH];
+	snprintf(dir, sizeof dir, "%s", pend.dir);
+	pend.how = NULL;
+	pend.ready = pend.active = pend.clip = 0;
+	clip_run(v, dir, how);
+	free(how);
+}
+/* Paste, Paste Into Folder and Move Item Here (Command-Option-V). */
+static void paste_clip(View *v, const char *dir, int move)
+{
+	if (!file_clip.count) {
+		message(v, "Cut or copy a file or folder first.");
+		return;
+	}
+	if (pend.active || job.pid) {
+		message(v, "Wait for the current copy to finish.");
+		return;
+	}
+	if (move) file_clip.cut = 1;
+	signed char *how = calloc(file_clip.count, 1);
+	if (!how) { failure(v); return; }
+	int asks = 0;
+	for (int k = 0; k < file_clip.count; k++) {
+		char dst[FIND_PATH];
+		struct stat st;
+		const char *src = file_clip.files[k].path;
+		if (file_clip.files[k].application && !strcmp(dir, APPS)) continue;
+		if (find_join(dst, dir, base(src)) || lstat(dst, &st)) continue;
+		if (!strcmp(src, dst)) {
+			/* Pasting a copy beside its original makes "name copy". */
+			if (!file_clip.cut) how[k] = HOW_KEEP;
+			continue;
+		}
+		how[k] = HOW_ASK;
+		asks++;
+	}
+	if (!asks) {
+		clip_run(v, dir, how);
+		free(how);
+		return;
+	}
+	pend_clear();
+	pend.how = how;
+	pend.n = file_clip.count;
+	pend.active = pend.clip = 1;
+	pend.cmd = file_clip.cut ? F_OPEN : F_PASTE;
+	pend.v = v;
+	snprintf(pend.dir, sizeof pend.dir, "%s", dir);
+	conflict_next(v);
 }
 
 /* Use names and file types for the menu. Leave the catalog and resource
@@ -107,7 +203,7 @@ static int boot_candidate(const char *path, Item *i)
 
 static void finder_context(View *v, struct desk_event e, int hit_index)
 {
-	unsigned flags = e.code == 1 || (e.mods & DESK_MOD_CTRL) ? FC_NOW : 0;
+	unsigned flags = (e.code == 1 || (e.mods & DESK_MOD_CTRL) ? FC_NOW : 0) | context_extra;
 	int bin = is_bin(v->path) || below(v->path, trash);
 	if (bin) flags |= FC_TRASH;
 	if (v != views) flags |= FC_VIEW;
