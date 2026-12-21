@@ -192,6 +192,33 @@ For the desktop run `tools/appmacs/run-desktop-test.sh` (QEMU q800,
 timings in `out/appmacs-desktop/report.txt` and captures screenshots of
 the global File menu and overlapping documents.
 
+### What the Finder costs
+
+`tools/appmacs/finderless-test.py` boots the same System 7.5.3 disk
+(minimal set, 8 MB Mac, headless) two ways. With `startupapp SimpleText`,
+the Finder never starts. Without it, the Finder starts and launches
+SimpleText from Startup Items, the way a Finder-launched private Mac
+(`macbox-local`) gets to its application. Until the snapshot, macbox logs
+each change of `CurApName` ("current application ... at T s"). The figures
+below are QEMU q800 with `-icount 6`, three runs of each mode (min and max
+within 0.6 s). Guest time follows instructions executed, about 15.6 MIPS,
+so it does not depend on host load. It is not a measurement of a real Mac.
+
+| | startupapp | Finder, then SimpleText |
+|---|---:|---:|
+| SimpleText first runs (`CurApName`) | 7.7 s | 13.5 s (Finder idle at 7.7 s) |
+| non-zero Mac RAM at the snapshot, 2 s after the window | 2136 KB | 2719 KB |
+| macbox private memory (RssAnon) | 2056 kB | 2635 kB |
+| disk blocks written before the snapshot (layer) | 0 KB | 30 KB |
+
+Both Macs reach the same point of the boot by 7.7 s. The Finder then
+spends about 5.8 s, drawing the desktop and writing its desktop database,
+before it launches the startup item. The Finder also keeps about 580 KB of
+the Mac's RAM, and with it the Linux memory of every launch. It stays a
+background process and gets time about every 5 s. The screen-poll column in
+the report is coarse: the control FIFO is read only at idle points, and each
+screenshot takes the Mac's time.
+
 ## 5. Limits and open issues
 
 - Saving into ~/Mac (the "Unix" volume) works since ExtFS refuses to
