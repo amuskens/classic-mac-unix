@@ -48,6 +48,10 @@ These rules apply to every agent, including subagents.
   locally.
 - Run benchmarks on a real Mac one at a time. Two agents must not measure
   on the same machine at once.
+- New code is GPL version 2 or later. Do not copy in code under GPL
+  version 3 only or any licence incompatible with GPL version 2. Record
+  any outside code in [COPYRIGHT.md](COPYRIGHT.md) (see
+  [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Kernel changes go in `patches/` as numbered patches in the existing
   style. Keep the portable C reference beside any m68k assembly fast path
   (see [docs/desktop-portability.md](docs/desktop-portability.md)).
