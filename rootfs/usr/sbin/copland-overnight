@@ -506,7 +506,8 @@ fi
 # ------------------------------------------------------------ T8 soak
 if want soak; then
     printf 'uptime\tcycle\tresult\tlaunch_ms\tmem_avail_kb\tslab_kb\tdesk_rss_kb\tdesk_pid\tdropbear_pid\toom_kills\tloadavg\tbad_dmesg\tnote\n' > soak.tsv
-    cycle=0 fails=0 hour=$(( $(upi) / 3600 ))
+    cycle=0 fails=0 desk_only=0 hour=$(( $(upi) / 3600 ))
+    soak_bad=$(dmesg 2>/dev/null | tail -n +$((dmesg_lines + 1)) | grep -v copland-overnight: | grep -c -E "$BAD")
     while ! stopping; do
         cycle=$((cycle + 1)); t_start=$(upi); note=
         res=SKIP ms=-
@@ -530,9 +531,19 @@ if want soak; then
         else
             note=$why
         fi
-        [ "$res" = FAIL ] && fails=$((fails + 1)) || { [ "$res" = PASS ] && fails=0; }
         dmesg > .dm 2>/dev/null; bad=$(tail -n +$((dmesg_lines + 1)) .dm | grep -v copland-overnight: | grep -c -E "$BAD"); rm -f .dm
         dp=$(desk_pid)
+        # No Mac on this machine (a 12 MB Duo): the cycle is a soak of the
+        # idle desktop. It passes only while desk runs and dmesg has no new
+        # bad line, so a crashed desktop or an Oops is not reported as PASS.
+        if [ "$res" = SKIP ]; then
+            if [ -z "$dp" ]; then res=FAIL note="desktop only ($why): desk is not running"
+            elif [ "$bad" -gt "$soak_bad" ]; then res=FAIL note="desktop only ($why): new bad dmesg lines"
+            else res=PASS note="desktop only ($why)"; desk_only=$((desk_only + 1))
+            fi
+        fi
+        soak_bad=$bad
+        [ "$res" = FAIL ] && fails=$((fails + 1)) || { [ "$res" = PASS ] && fails=0; }
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(upi)" "$cycle" "$res" "$ms" \
             "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" "$(awk '/^Slab:/ { print $2 }' /proc/meminfo)" \
             "$(awk '/^VmRSS:/ { print $2 }' "/proc/$dp/status" 2>/dev/null)" "${dp:--}" "$(pidof dropbear | tr ' ' ,)" \
@@ -541,6 +552,7 @@ if want soak; then
         summary; sync; push_file soak.tsv; push_file summary.txt
         if [ $(( $(upi) / 3600 )) != "$hour" ]; then
             hour=$(( $(upi) / 3600 )); dmesg_new "h$hour"; push_file "dmesg-new-h$hour.txt"
+            soak_bad=0      # dmesg_new moved the start of "new" lines to now
         fi
         if [ "$fails" -ge 5 ]; then
             step soak FAIL "5 failed cycles in a row at cycle $cycle; no more launches"
@@ -551,7 +563,10 @@ if want soak; then
         # wait out the rest of the period
         while [ $(( $(upi) - t_start )) -lt "$soak_period" ] && ! stopping; do sleep 5; done
     done
-    [ "$fails" -ge 5 ] || step soak PASS "$cycle cycles"
+    if [ "$fails" -lt 5 ]; then
+        if [ "$desk_only" = "$cycle" ]; then step soak PASS "$cycle cycles, desktop only (no Mac: $why)"
+        else step soak PASS "$cycle cycles"; fi
+    fi
 fi
 
 # ------------------------------------------------------------ T9 stop
