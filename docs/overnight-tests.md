@@ -162,8 +162,9 @@ runs on the last boot only.
 - It never changes network settings, Remote Access, `authorized_keys` or
   the firewall.
 - It never kills dropbear or the session's desk. It never starts an SSH
-  server: if desk does not start, there is no SSH until test/integration-pm
-  merges.
+  server itself. Since main's #70 (merged into this branch at d6ddb79),
+  `remote-ssh-watch` starts dropbear when desk does not; the owner cards
+  of 2026-12-21 (d42b93a) predate it, so on them no desk means no SSH.
 - It never pauses Wi-Fi, never runs two benchmarks at once, and never
   powers the Mac off.
 - It never restarts a Duo unless `reboot_duo=yes`.

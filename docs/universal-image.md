@@ -322,9 +322,9 @@ emulates, so the same false quit was to be expected there.
 The owner has a Duo MiniDock, not a Duo Dock. Neither the Duo nor the
 MiniDock has an FPU, so this Duo never has one. MacBox still tells Mac OS
 there is an FPU, and a Mac on this Duo could loop on F-line traps at 100%
-CPU ([duo-230.md](duo-230.md), "FPU"). Until macbox/no-fpu-host (MacBox
-tells the Mac there is no FPU) and kernel/fpu-emu-sigill are in the
-image, the overnight harness starts no Mac on a Mac without an FPU and
+CPU ([duo-230.md](duo-230.md), "FPU"). Until macbox/no-fpu-host (#74,
+MacBox tells the Mac there is no FPU) and kernel/fpu-emu-sigill (#73)
+are in the image, the overnight harness starts no Mac on a Mac without an FPU and
 reports the app tests SKIP with the reason
 ([overnight-tests.md](overnight-tests.md), `fpu_less_apps`). With 12 MB
 there is no room for a Mac anyway, so on this Duo the nights test the
@@ -551,20 +551,26 @@ These items are in the design but not in this branch:
 
 ## Open pull requests the image gains when they merge
 
-The image is built from `origin/main`. It does not include these
-branches:
+Since d6ddb79 this branch contains main with #66 to #71 (private Macs
+resume from a snapshot, smooth sound and the Quadra's PCM counters, the
+SE/30 in Snow and `mac_ram=`, installers without the Finder, SSH that
+does not depend on desk, macpapd stopped at shutdown). The owner cards
+of 2026-12-21 were built earlier, from d42b93a, and have none of these.
+
+Still open:
 
 | PR | What the cards gain |
 |---|---|
-| #66 private Macs resume from a snapshot | faster private Macs. Their snapshots last for one boot, so a moved card is not affected. |
-| #67 smooth sound | the Quadra's PCM counters. The overnight sound test then reports starved and late ticks; without them it reports "no counters". |
-| #68 SE/30 in Snow | an emulator check of the 030 userland |
-| #69 installers without the Finder | installer Macs |
+| #73 kernel/fpu-emu-sigill | patch 0111: on a Mac without an FPU (the Duo), an F-line opcode the kernel's emulator cannot run gives SIGILL instead of looping for ever (K3) |
+| #74 macbox/no-fpu-host | MacBox tells Mac OS there is no FPU when the host has none. With it, `fpu_less_apps=auto` lets the harness start Macs on the Duo. Both #73 and #74 are needed for that. |
 | perf/quadra-mmu | 68040-only MMU work. It sits behind `CPU_IS_040` checks, so the shared kernel can carry it. Its boot words stay off the shared command line until the Quadra proves them. |
-| test/integration-pm (SSH outside desk) | SSH that does not depend on desk. Until then, if desk does not start there is no SSH. The overnight harness reports this but does not start an SSH server itself. |
 
-Patch numbers: this branch uses 0110. test/integration-pm uses 0091 to
-0103.
+Neither FPU pull request changes anything on the Quadra 610 or the IIcx
+except one cold boot of each Mac after #74 (snapshots then record the
+FPU answer), and on the 12 MB Duo there is no room for a Mac anyway, so
+the cards for the first night do not need them.
+
+Patch numbers: this branch uses 0110, #73 uses 0111.
 
 ## Facts needed from the owner
 
