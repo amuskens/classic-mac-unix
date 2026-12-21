@@ -2,8 +2,8 @@
 # AppleTalk printers for the Macs (docs/appletalk.md). Each macbox makes a
 # private tap, atmacN, for its EtherTalk frames; macpapd publishes the
 # "appletalk" printers of /etc/macprint/printers.conf on every one of them
-# and hands the jobs to macprintd. Starts as root, keeps only CAP_NET_RAW,
-# CAP_SETUID and CAP_SETGID, and runs as nobody.
+# and hands the jobs to macprintd. Starts as root and runs as nobody: the
+# frame parser with CAP_NET_RAW, a small broker with CAP_SETUID/CAP_SETGID.
 [ -x /usr/sbin/macpapd ] || exit 0
 grep -qw noappletalk /proc/cmdline && exit 0
 # Interfaces made from now on (the taps) start with strict reverse-path

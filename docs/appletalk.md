@@ -112,10 +112,15 @@ PostScript error, `%%[ Error: MESSAGE; OffendingCommand: spooler ]%%`,
 which LaserWriter 8 shows in its status window. A job cut short (the Mac
 closes or goes silent) is sent `ABRT`.
 
-**Privileges.** macpapd starts as root from `S46appletalk`, keeps only
-`CAP_NET_RAW` (packet sockets), `CAP_SETUID` and `CAP_SETGID` (to connect
-as the Mac's user), becomes `nobody`, and sets `no_new_privs`. A tap
-without an owner gets no print jobs. New and vanished taps are seen
+**Privileges.** macpapd starts as root from `S46appletalk`, becomes
+`nobody`, sets `no_new_privs` and splits into two processes. The one that
+parses the Macs' frames keeps only `CAP_NET_RAW` (packet sockets). A small
+broker keeps only `CAP_SETUID` and `CAP_SETGID`: for each job it is given
+a tap's name, reads the tap's owner from sysfs, connects to macprintd as
+that user and passes the socket back. Frames come from code running in a
+Mac, so a bug in the parser can at most submit jobs as a user whose Mac
+is running, never become root or another uid. A tap without an owner, or
+owned by root, gets no print jobs. New and vanished taps are seen
 through netlink link events; a tap that macpapd bound to while it was
 still down works once macbox brings it up.
 
@@ -167,9 +172,10 @@ Then, on the Mac:
   `--cap-add NET_ADMIN --device /dev/net/tun`): macpapd on a tap made the
   way macbox makes it, a fake Mac in Python and a fake macprintd. AARP,
   NBP for two printers, status, a query, a 26 KB print job that arrives
-  unchanged with `SO_PEERCRED` uid 1000, macpapd as `nobody` with only the
-  three capabilities, the link going away, and a tap that comes back down
-  and is brought up later. 14 of 14 pass.
+  unchanged with `SO_PEERCRED` uid 1000, the parser as `nobody` with only
+  `CAP_NET_RAW` and the broker with only `CAP_SETUID` and `CAP_SETGID`, the
+  link going away, and a tap that comes back down and is brought up later.
+  15 of 15 pass.
 - **QEMU** (Quadra 800, 128 MB, 7.5.3 Finder disk prepared with
   `appletalk753.sh`): the Mac's AARP probes and NBP lookups arrive on
   `atmac0`; after AppleTalk was made active and the Mac restarted, the

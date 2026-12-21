@@ -15,9 +15,13 @@
  *
  * -v logs connections and jobs, -v -v every ATP packet, -v -v -v its data.
  *
- * Root starts it (S46appletalk); it keeps only CAP_NET_RAW (a packet
- * socket per link) and CAP_SETUID/CAP_SETGID (to connect to macprintd as
- * the Mac's user) and runs as nobody.
+ * Root starts it (S46appletalk). It runs as nobody in two processes. The
+ * one that parses the Macs' frames keeps only CAP_NET_RAW (a packet socket
+ * per link). A small broker keeps CAP_SETUID/CAP_SETGID and nothing else:
+ * given a tap's name it reads the tap's owner from sysfs, refuses root,
+ * connects to macprintd as that user and passes the socket back. A bug in
+ * the frame parser therefore cannot become an arbitrary uid, only reach
+ * macprintd as a user whose Mac is running.
  *
  * (C) 2026 apple-linux project, GPL v2.
  */
@@ -258,6 +262,85 @@ static int mp_connect(uid_t uid, gid_t gid)
 
 static long read_num(const char *ifname, const char *attr);
 
+/* The broker (see the top of the file): -1 when not running as root, and
+ * then jobs connect directly as our own uid. */
+static int broker_fd = -1;
+
+static int send_fd(int s, int fd, int err)
+{
+	char c = (char)err;
+	struct iovec iov = { &c, 1 };
+	union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+	struct msghdr m;
+	memset(&m, 0, sizeof m);
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	if (fd >= 0) {
+		memset(&u, 0, sizeof u);
+		m.msg_control = u.buf;
+		m.msg_controllen = sizeof u.buf;
+		struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+		h->cmsg_level = SOL_SOCKET;
+		h->cmsg_type = SCM_RIGHTS;
+		h->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(h), &fd, sizeof fd);
+	}
+	return sendmsg(s, &m, MSG_NOSIGNAL) == 1 ? 0 : -1;
+}
+
+/* The broker's loop: one tap name in, one macprintd socket (or an errno) out. */
+static void broker(int s)
+{
+	char name[IFNAMSIZ + 1];
+	ssize_t n;
+	while ((n = recv(s, name, IFNAMSIZ, 0)) > 0) {
+		name[n] = 0;
+		int fd = -1, err = 0;
+		long uid = -1, gid = -1;
+		if (strlen(name) != (size_t)n || strncmp(name, prefix, strlen(prefix)) || strchr(name, '/') || name[0] == '.')
+			err = EINVAL;
+		else {
+			uid = read_num(name, "owner");
+			gid = read_num(name, "group");
+			if (uid <= 0 || gid < 0) err = EPERM;	/* no owner, or root */
+		}
+		if (!err) {
+			fd = mp_connect((uid_t)uid, (gid_t)gid);
+			if (fd < 0) err = errno ? errno : EIO;
+		}
+		if (send_fd(s, fd, err) < 0) break;
+		if (fd >= 0) close(fd);
+	}
+	_exit(0);
+}
+
+/* Ask the broker for a macprintd connection as the owner of tap name. */
+static int broker_connect(const char *name)
+{
+	if (send(broker_fd, name, strlen(name), MSG_NOSIGNAL) < 0) return -1;
+	char c = 0;
+	struct iovec iov = { &c, 1 };
+	union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+	struct msghdr m;
+	memset(&m, 0, sizeof m);
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	m.msg_control = u.buf;
+	m.msg_controllen = sizeof u.buf;
+	if (recvmsg(broker_fd, &m, MSG_CMSG_CLOEXEC) != 1) return -1;
+	struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+	if (c || !h || h->cmsg_type != SCM_RIGHTS) {
+		logf_("%s: no job: %s", name, strerror(c ? c : EIO));
+		return -1;
+	}
+	int fd;
+	memcpy(&fd, CMSG_DATA(h), sizeof fd);
+	struct timeval tv = { 30, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	return fd;
+}
+
 static void *job_open(void *ctx, const struct at_jobinfo *info)
 {
 	struct link *lk = ctx;
@@ -272,7 +355,7 @@ static void *job_open(void *ctx, const struct at_jobinfo *info)
 	}
 	struct job *j = calloc(1, sizeof *j);
 	if (!j) return NULL;
-	j->fd = mp_connect(lk->uid, lk->gid);
+	j->fd = broker_fd >= 0 ? broker_connect(lk->name) : mp_connect(lk->uid, lk->gid);
 	if (j->fd < 0) {
 		free(j);
 		return NULL;
@@ -495,18 +578,41 @@ static int drop_privileges(void)
 		logf_("cannot become nobody: %s", strerror(errno));
 		return -1;
 	}
+	my_uid = nob;
+	my_gid = nog;
+	prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
+	prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
+		logf_("socketpair: %s", strerror(errno));
+		return -1;
+	}
+	fflush(stdout);
+	pid_t pid = fork();
+	if (pid < 0) {
+		logf_("fork: %s", strerror(errno));
+		return -1;
+	}
 	struct cap_header_ h = { 0x20080522, 0 };
 	struct cap_data_ c[2];
 	memset(c, 0, sizeof c);
-	c[0].effective = c[0].permitted = (1u << CAP_NET_RAW_) | (1u << CAP_SETUID_) | (1u << CAP_SETGID_);
+	if (pid == 0) {
+		/* the broker: setuid and setgid only, and only its socket */
+		close(sv[0]);
+		prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
+		for (int fd = 3; fd < 1024; fd++) if (fd != sv[1]) close(fd);
+		c[0].effective = c[0].permitted = (1u << CAP_SETUID_) | (1u << CAP_SETGID_);
+		if (syscall(SYS_capset, &h, c) < 0) _exit(1);
+		signal(SIGHUP, SIG_IGN);
+		broker(sv[1]);
+	}
+	close(sv[1]);
+	broker_fd = sv[0];
+	c[0].effective = c[0].permitted = 1u << CAP_NET_RAW_;
 	if (syscall(SYS_capset, &h, c) < 0) {
 		logf_("capset: %s", strerror(errno));
 		return -1;
 	}
-	prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
-	prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-	my_uid = nob;
-	my_gid = nog;
 	return 0;
 }
 

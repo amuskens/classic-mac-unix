@@ -274,8 +274,14 @@ with open(os.path.join(OUT, "job.ps"), "wb") as f:
 st = open(f"/proc/{daemon.pid}/status").read()
 uid = [l for l in st.splitlines() if l.startswith("Uid:")][0].split()[1:]
 capeff = int([l for l in st.splitlines() if l.startswith("CapEff:")][0].split()[1], 16)
-check("macpapd runs as nobody with CAP_NET_RAW, CAP_SETUID, CAP_SETGID only",
-      uid == ["65534"] * 4 and capeff == (1 << 13) | (1 << 7) | (1 << 6), f"uid {uid} caps {capeff:#x}")
+check("macpapd's frame parser runs as nobody with CAP_NET_RAW only",
+      uid == ["65534"] * 4 and capeff == 1 << 13, f"uid {uid} caps {capeff:#x}")
+kids = open(f"/proc/{daemon.pid}/task/{daemon.pid}/children").read().split()
+bst = open(f"/proc/{kids[0]}/status").read() if kids else ""
+buid = [l for l in bst.splitlines() if l.startswith("Uid:")][0].split()[1:] if bst else []
+bcap = int([l for l in bst.splitlines() if l.startswith("CapEff:")][0].split()[1], 16) if bst else -1
+check("macpapd's broker runs as nobody with CAP_SETUID and CAP_SETGID only",
+      len(kids) == 1 and buid == ["65534"] * 4 and bcap == (1 << 7) | (1 << 6), f"children {kids} uid {buid} caps {bcap:#x}")
 
 # the Mac goes away: the link is dropped
 os.close(tap)
