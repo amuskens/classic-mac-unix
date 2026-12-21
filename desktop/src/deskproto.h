@@ -52,6 +52,7 @@ enum {
 	DESK_DOCK_PIN, /* user-added launcher, same payload as DESK_DOCK_ITEM */
 	DESK_CONTEXT, /* Finder selection for the current press */
 	DESK_EDIT, /* desk_edit_state: available actions for one native window */
+	DESK_DRAG_IMAGE, /* desk_drag_image: Finder outlines for the current press */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -129,6 +130,18 @@ enum {
 	DESK_EDIT_UNDO = 1, DESK_EDIT_CUT = 2, DESK_EDIT_COPY = 4,
 	DESK_EDIT_PASTE = 8, DESK_EDIT_CLEAR = 16, DESK_EDIT_ALL = 32
 };
+/* The Finder describes what a drag from the current press would carry:
+ * icon and name rectangles in content coordinates, at most
+ * DESK_DRAG_RECTS. The server draws them as dotted outlines that follow
+ * the pointer (System 7). flags: DESK_DRAGF_* */
+#define DESK_DRAG_RECTS 12
+#define DESK_DRAGF_MORE 1 /* the selection had more items than rectangles */
+struct desk_drag_image {
+	struct desk_hdr h;
+	int16_t count, flags;
+	int16_t r[DESK_DRAG_RECTS][4]; /* x0, y0, x1, y1 */
+};
+
 struct desk_edit_state {
 	struct desk_hdr h;
 	uint32_t mask;

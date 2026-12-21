@@ -365,6 +365,7 @@ static Rect ol_rect;
 static int ol_drawn_any(Rect r);
 static void outline_hide(void);
 static void outline_show(Rect r);
+static void outline_redraw(void);
 static void appmenu_update(void);
 
 /* cursor */
@@ -1199,8 +1200,10 @@ static void paint_layers(Rect r, Dock *dock)
 			draw_desktop(rem.r[k]);
 	}
 	wm_screen->clip = screen_rect();
-	if (had_outline)
-		outline_show(ol);
+	if (had_outline) {
+		ol_rect = ol;
+		outline_redraw();
+	}
 	screen_end(r);
 }
 
@@ -2327,10 +2330,20 @@ static Rect drag_rect_at(int x, int y)	/* x, y: pointer */
 static uint8_t *ol_save;
 static int ol_cap;
 
-static int outline_strips(Rect r, Rect *st)
+/* What the outline layer shows when no zoom is running: one dotted
+ * rectangle (ol_n == 0), or a Finder drag image: dotted icon and name
+ * outlines, a solid frame inside the target window and a badge. */
+enum { OK_DOT, OK_SOLID, OK_COPY, OK_ALIAS, OK_ZOOM };
+#define OL_MAX (DESK_DRAG_RECTS + 3)
+#define OL_STRIPS (4 * OL_MAX + 4 + 4 * TRAIL)
+static Rect ol_set[OL_MAX];
+static uint8_t ol_set_kind[OL_MAX];
+static int ol_n;
+
+static int frame_strips(Rect r, Rect *st, uint8_t *sk, int kind)
 {
-	Rect sr = screen_rect();
 	/* System 7.5 DragGrayRgn: the structure outline only, no title bar line. */
+	Rect sr = screen_rect();
 	Rect all[4] = {
 		{ r.x0, r.y0, r.x1, r.y0 + 1 },
 		{ r.x0, r.y1 - 1, r.x1, r.y1 },
@@ -2340,21 +2353,12 @@ static int outline_strips(Rect r, Rect *st)
 	int n = 0;
 	for (int i = 0; i < 4; i++) {
 		Rect x = rect_isect(all[i], sr);
-		if (!rect_empty(x))
+		if (!rect_empty(x)) {
+			sk[n] = kind;
 			st[n++] = x;
+		}
 	}
 	return n;
-}
-
-/* Solid contrasting edges for ZoomRects, including over true-color guests. */
-static uint8_t edge_color(uint8_t index, int x, int y)
-{
-	if (!motion.step) return ((x+y) & 1) ? C_WHITE : C_BLACK;
-	if (index == WM_DIRECT && wm_rgb) {
-		uint32_t rgb = wm_rgb[y * wm_screen->w + x];
-		if (rgb) return (rgb & 0x8000) ? C_BLACK : C_WHITE;
-	}
-	return desk_palette[index][1] >= 128 ? C_BLACK : C_WHITE;
 }
 
 static Rect motion_frame(int step)
@@ -2365,16 +2369,67 @@ static Rect motion_frame(int step)
 	              a.x1 + (b.x1-a.x1)*t/ZOOM_STEPS, a.y1 + (b.y1-a.y1)*t/ZOOM_STEPS};
 }
 
-static void outline_io(int restore)
+static int collect_strips(Rect *st, uint8_t *sk)
 {
-	screen_begin(ol_rect);
-	Rect st[4 * TRAIL];
-	int n = 0, k = 0;
+	int n = 0;
 	if (motion.step) {
 		for (int i = 0; i < TRAIL && motion.step > i; i++)
 			if (motion.step - i <= ZOOM_STEPS)
-				n += outline_strips(motion_frame(motion.step - i), st + n);
-	} else n = outline_strips(ol_rect, st);
+				n += frame_strips(motion_frame(motion.step - i), st + n, sk + n, OK_ZOOM);
+		return n;
+	}
+	if (!ol_n) return frame_strips(ol_rect, st, sk, OK_DOT);
+	for (int i = 0; i < ol_n; i++) {
+		int kind = ol_set_kind[i];
+		if (kind == OK_DOT) n += frame_strips(ol_set[i], st + n, sk + n, kind);
+		else if (kind == OK_SOLID) {
+			n += frame_strips(ol_set[i], st + n, sk + n, kind);
+			n += frame_strips(rect_inset(ol_set[i], 1), st + n, sk + n, kind);
+		} else {
+			Rect x = rect_isect(ol_set[i], screen_rect());
+			if (!rect_empty(x)) {
+				sk[n] = kind;
+				st[n++] = x;
+			}
+		}
+	}
+	return n;
+}
+
+/* 11x11 badges beside the pointer: copy (+) and alias (bent arrow). */
+static Rect ol_badge;
+static uint8_t badge_color(int kind, int x, int y)
+{
+	x -= ol_badge.x0;
+	y -= ol_badge.y0;
+	if (!x || !y || x == 10 || y == 10) return C_BLACK;
+	if (kind == OK_COPY)
+		return ((x == 5 && y >= 2 && y <= 8) || (y == 5 && x >= 2 && x <= 8)) ? C_BLACK : C_WHITE;
+	if ((x == 3 && y >= 5 && y <= 8) || (y == 5 && x >= 3 && x <= 7) ||
+	    (x == 7 && y >= 3 && y <= 6) || (y == 4 && (x == 6 || x == 8)) || (y == 3 && x == 7))
+		return C_BLACK;
+	return C_WHITE;
+}
+
+/* Solid contrasting edges for ZoomRects, including over true-color guests. */
+static uint8_t edge_color(uint8_t index, int x, int y, int kind)
+{
+	if (kind == OK_DOT) return ((x+y) & 1) ? C_WHITE : C_BLACK;
+	if (kind == OK_SOLID) return gfx_screen_bits > 1 && gfx_platinum ? C_HILITE : C_BLACK;
+	if (kind != OK_ZOOM) return badge_color(kind, x, y);
+	if (index == WM_DIRECT && wm_rgb) {
+		uint32_t rgb = wm_rgb[y * wm_screen->w + x];
+		if (rgb) return (rgb & 0x8000) ? C_BLACK : C_WHITE;
+	}
+	return desk_palette[index][1] >= 128 ? C_BLACK : C_WHITE;
+}
+
+static void outline_io(int restore)
+{
+	screen_begin(ol_rect);
+	Rect st[OL_STRIPS];
+	uint8_t sk[OL_STRIPS];
+	int n = collect_strips(st, sk), k = 0;
 	/* Edges can overlap. Undo the strips in reverse drawing order. */
 	if (restore)
 		for (int i = 0; i < n; i++)
@@ -2392,7 +2447,7 @@ static void outline_io(int restore)
 					*p = ol_save[pos];
 				else {
 					ol_save[pos] = *p;
-					*p = edge_color(*p, x, y);
+					*p = edge_color(*p, x, y, sk[i]);
 				}
 			}
 		if (!restore) k += size;
@@ -2406,10 +2461,13 @@ static void outline_io(int restore)
 	}
 }
 
-static void outline_show(Rect r)
+/* Draw the current outline state (again, after a repaint under it). */
+static void outline_redraw(void)
 {
-	int need = 2 * (r.x1 - r.x0) + 2 * (r.y1 - r.y0);
-	if (motion.step) need *= TRAIL;
+	Rect st[OL_STRIPS];
+	uint8_t sk[OL_STRIPS];
+	int n = collect_strips(st, sk), need = 0;
+	for (int i = 0; i < n; i++) need += (st[i].x1 - st[i].x0) * (st[i].y1 - st[i].y0);
 	if (need > ol_cap) {
 		free(ol_save);
 		ol_save = malloc(need);
@@ -2417,8 +2475,74 @@ static void outline_show(Rect r)
 		if (!ol_save)
 			return;
 	}
-	ol_rect = r;
 	outline_io(0);
+}
+
+static void outline_show(Rect r)
+{
+	ol_n = 0;
+	ol_rect = r;
+	outline_redraw();
+}
+
+/* The selection a Finder press would drag, in screen coordinates at the
+ * time of the press. Older clients send nothing: a 32-pixel square. */
+static struct { int id, count; Rect r[DESK_DRAG_RECTS]; } drag_img;
+static int key_mods;
+
+void wm_drag_image(Win *w, const struct desk_drag_image *m)
+{
+	int n = m->count < 0 ? 0 : m->count > DESK_DRAG_RECTS ? DESK_DRAG_RECTS : m->count;
+	drag_img.id = w->id;
+	drag_img.count = 0;
+	for (int i = 0; i < n; i++) {
+		Rect r = { m->r[i][0], m->r[i][1], m->r[i][2], m->r[i][3] };
+		/* A drag image never exceeds the window it came from. */
+		r = rect_isect(r, rect_make(0, 0, w->bw, w->bh));
+		if (rect_empty(r)) continue;
+		drag_img.r[drag_img.count++] = rect_offset(r, w->content.x0, image_top(w));
+	}
+}
+
+static Win *window_at(int x, int y);
+static void finder_drag_outline(void)
+{
+	Win *src = track_win;
+	int dx = wm_ptr_x - drag_dx, dy = wm_ptr_y - drag_dy;
+	if (!src || drag_img.id != src->id) {
+		outline_show(rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32));
+		return;
+	}
+	if (!drag_img.count) return;	/* nothing to carry: a marquee or an empty press */
+	Rect all = {0};
+	ol_n = 0;
+	for (int i = 0; i < drag_img.count; i++) {
+		ol_set_kind[ol_n] = OK_DOT;
+		ol_set[ol_n] = rect_offset(drag_img.r[i], dx, dy);
+		all = rect_union(all, ol_set[ol_n++]);
+	}
+	/* Mac OS 8: a frame inside the folder window that would receive the drop. */
+	Win *t = window_at(wm_ptr_x, wm_ptr_y);
+	if (t && t != src && t->cl == src->cl && (t->flags & DESK_WF_FINDER) &&
+	    !(t->flags & DESK_WF_DESKTOP) && !t->shaded && rect_contains(t->content, wm_ptr_x, wm_ptr_y)) {
+		ol_set_kind[ol_n] = OK_SOLID;
+		ol_set[ol_n] = rect_make(t->content.x0, t->content.y0, t->content.x1 - t->content.x0 - 16,
+		                         t->content.y1 - t->content.y0);
+		all = rect_union(all, ol_set[ol_n++]);
+	}
+	/* Option copies, Command-Option makes an alias. */
+	if (key_mods & DESK_MOD_ALT) {
+		ol_badge = rect_make(wm_ptr_x + 9, wm_ptr_y + 13, 11, 11);
+		ol_set_kind[ol_n] = key_mods & DESK_MOD_META ? OK_ALIAS : OK_COPY;
+		ol_set[ol_n] = ol_badge;
+		all = rect_union(all, ol_set[ol_n++]);
+	}
+	ol_rect = rect_isect(all, screen_rect());
+	if (rect_empty(ol_rect)) {
+		ol_n = 0;
+		return;
+	}
+	outline_redraw();
 }
 
 static int ol_drawn_any(Rect r)
@@ -2450,7 +2574,7 @@ static void motion_finish(void)
 	Win *w = id ? wm_find(id) : NULL;
 	if (w) paint(win_bounds(w));
 	if (tracking == TR_CONTENT && spring_stage)
-		outline_show(rect_make(wm_ptr_x-16, wm_ptr_y-16, 32, 32));
+		finder_drag_outline();
 }
 
 /* Server-owned modal panels suspend client painting and input. Only the
@@ -2642,7 +2766,7 @@ static void pointer_moved(uint32_t now)
 				spring_y = wm_ptr_y;
 				spring_stage = 1;
 				spring_due = now + 90;
-				outline_show(rect_make(wm_ptr_x - 16, wm_ptr_y - 16, 32, 32));
+				finder_drag_outline();
 			}
 		} else
 			send_mouse(track_win, DESK_EV_MOUSE_MOVE, 0, now);
@@ -3306,6 +3430,7 @@ void wm_button(int button, int down, uint32_t now)
 			drag_dx = wm_ptr_x;
 			drag_dy = wm_ptr_y;
 			track_win = w;
+			drag_img.id = 0;	/* until the Finder describes this press */
 			w->button_down = 1;
 			if ((w->flags & DESK_WF_FINDER) && (w->flags & (DESK_WF_DESKTOP | DESK_WF_ZOOM))) {
 				context.id = w->id;
@@ -3446,6 +3571,15 @@ static void magnify(void)
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	if (startup) return;
+	if (mods != key_mods) {
+		key_mods = mods;
+		/* Option and Command change a Finder drag's badge at once. */
+		if (tracking == TR_CONTENT && spring_stage && ol_drawn && !motion.step &&
+		    (track_win->flags & DESK_WF_FINDER)) {
+			outline_hide();
+			finder_drag_outline();
+		}
+	}
 	if (force_active) { force_event(DESK_EV_KEY, code, value, mods); return; }
 	/* Match exactly. Control-Option-Command-Escape is MacBox restart. */
 	if (!private_panel && value && code == 1 && mods == (DESK_MOD_ALT | DESK_MOD_META)) {

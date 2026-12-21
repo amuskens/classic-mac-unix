@@ -106,19 +106,18 @@ uint32_t plat_now_us(void)
 	return tv.tv_sec * 1000000u + tv.tv_usec;
 }
 
-/* The Application menu's title: its icon and, left of the right end, the
- * front window's name; checked by the width of the dark pixels in the bar */
-static int menu_title_shows(const char *name)
+/* The Application menu's title is only an icon (System 7): dark pixels
+ * sit inside its 25-pixel title and none spill to the left. */
+static int menu_title_icon_only(void)
 {
-	int tw = gfx_text_width(name, 1);
-	int x0 = scr.w - 6 - (13 + 12) - tw - 6, n = 0, left = scr.w;
+	int x0 = scr.w - 31, n = 0, left = scr.w;
 	for (int y = 4; y < 16; y++)
-		for (int x = x0 - 3; x < scr.w - 6; x++)
+		for (int x = x0 - 8; x < scr.w - 6; x++)
 			if (scr.pix[y * scr.stride + x] == C_BLACK) {
 				n++;
 				if (x < left) left = x;
 			}
-	return n > 20 && left >= x0 - 2 && left <= x0 + 14;
+	return n > 20 && left >= x0;
 }
 
 static void shot(const char *dir, const char *name)
@@ -822,6 +821,62 @@ static void test_mission_panel(const char *dir, uint32_t *clock)
 	*clock = t;
 }
 
+/* Finder drag image: System 7 outlines of each icon and name follow the
+ * pointer, a folder window that would receive the drop gets a frame, and
+ * Option adds a copy badge. Everything comes off again on release. */
+static void test_drag_image(const char *dir, uint8_t *guest, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int W = scr.w, effects = wm_effects;
+	uint8_t *pix = scr.pix;
+	wm_effects = 1;
+	int flags = DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER;
+	Win *a = wm_create(300, 200, 40, 60, "Source", flags, guest, W, NULL, WK_CLIENT);
+	Win *b = wm_create(300, 200, 420, 300, "Target", flags, guest, W, NULL, WK_CLIENT);
+	wm_select(a);
+	int px = a->content.x0 + 50, py = a->content.y0 + 50;
+	move_to(px, py, &t);
+	wm_button(0, 1, ++t);
+	struct desk_drag_image m = {.count = 2, .r = {{34, 34, 66, 66}, {20, 70, 80, 86}}};
+	wm_drag_image(a, &m);
+	int qx = b->content.x0 + 100, qy = b->content.y0 + 100;
+	move_to(qx - 20, qy, &t);
+	move_to(qx, qy, &t);
+	int dx = qx - px, dy = qy - py;
+	int ox = a->content.x0 + 34 + dx + 10, oy = a->content.y0 + 34 + dy;
+	CHECK(pix[oy*W + ox] == (((ox+oy) & 1) ? C_WHITE : C_BLACK) &&
+	      pix[oy*W + ox+1] == (((ox+oy+1) & 1) ? C_WHITE : C_BLACK), "dotted icon outline follows the pointer");
+	int ny = a->content.y0 + 86 + dy - 1, nx = a->content.x0 + 40 + dx;
+	CHECK(pix[ny*W + nx] == (((nx+ny) & 1) ? C_WHITE : C_BLACK), "name outline follows the pointer");
+	uint8_t frame = gfx_screen_bits > 1 && gfx_platinum ? C_HILITE : C_BLACK;
+	CHECK(pix[(b->content.y0+40)*W + b->content.x0] == frame &&
+	      pix[(b->content.y0+40)*W + b->content.x0+1] == frame, "target folder window is framed");
+	wm_key(56, 1, 0, DESK_MOD_ALT, ++t);
+	CHECK(pix[(qy+13)*W + qx+9] == C_BLACK && pix[(qy+18)*W + qx+14] == C_BLACK &&
+	      pix[(qy+15)*W + qx+11] == C_WHITE, "Option shows the copy badge");
+	shot(dir, "17-file-drag");
+	wm_key(56, 0, 0, 0, ++t);
+	CHECK(pix[(qy+15)*W + qx+11] != C_WHITE || pix[(qy+18)*W + qx+14] != C_BLACK, "badge goes with Option");
+	move_to(b->content.x0 + 150, b->content.y0 + 150, &t);
+	wm_button(0, 0, ++t);
+	move_to(5, 5, &t);
+	check_consistent("drag image removed on release");
+	/* A press with nothing to carry (empty space, a marquee) draws nothing. */
+	wm_select(a);
+	move_to(px, py, &t);
+	wm_button(0, 1, ++t);
+	struct desk_drag_image none = {.count = 0};
+	wm_drag_image(a, &none);
+	move_to(px + 40, py + 40, &t);
+	move_to(px + 41, py + 41, &t);
+	wm_button(0, 0, ++t);
+	move_to(5, 5, &t);
+	check_consistent("empty drag image");
+	wm_destroy(b);
+	wm_destroy(a);
+	wm_effects = effects;
+	*clock = t;
+}
 static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 {
 	char path[] = "/tmp/desk-dock-XXXXXX";
@@ -1424,7 +1479,7 @@ int main(int argc, char **argv)
 	/* the Application menu: open it at the right end of the bar, choose
 	 * "second". Its order: the Macs (raw windows) in the order they opened,
 	 * a separator, then the other windows */
-	CHECK(menu_title_shows("third"), "the menu bar names the front window (\"third\")");
+	CHECK(menu_title_icon_only(), "the Application menu title is an icon");
 	Win *ord[MAX_WINDOWS];
 	int nm = 0, nord = wm_switch_order(ord, MAX_WINDOWS, &nm);
 	CHECK(nm == 3 && ord[0] == mac && ord[1] == mac2 && ord[2] == mac3 && nord == wm_nwins,
@@ -1443,7 +1498,7 @@ int main(int argc, char **argv)
 	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 0) == 1 && count_ev(mac2, DESK_EV_KEY, 30, 0) == 0,
 	      "the late key-up went nowhere");
 	check_consistent("after the window list");
-	CHECK(menu_title_shows("second"), "the menu bar names the new front window (\"second\")");
+	CHECK(menu_title_icon_only(), "the Application menu title stays an icon");
 	/* Command-Tab: the next in that order ("third"), Tab never reaches a
 	 * window; Command-Shift-Tab back; from the last Mac to the first other
 	 * window, and round */
@@ -1887,6 +1942,7 @@ int main(int argc, char **argv)
 	guest = malloc(W * H);
 	memset(guest, C_RED, W * H);
 	test_dock_modes(dir,guest,&t);
+	test_drag_image(dir,guest,&t);
 	/* The second Finder mouse-down creates the folder before mouse-up. */
 	move_to(W-40, 52, &t);
 	wm_button(0, 1, ++t);
