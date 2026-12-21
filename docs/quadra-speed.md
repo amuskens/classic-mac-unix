@@ -188,25 +188,8 @@ each delay, with the interrupt rates over the same seconds. Linux
 charges a hardware interrupt to the process it interrupts, or to idle
 time when nothing is running. `/proc/stat`, `top` and `deskstat` do not
 show that time. Compare "charged" with "of work" to see how much of a
-process's user time was really interrupt handling.
-
-On a Quadra 610 with kernel #31, an idle desktop and BlueSCSI Wi-Fi up
-(21 December 2026), the usual run took 2.98 cycles in every mapping,
-so user code and Mac RAM run at full 68040 speed. The loop still got
-only 58 to 59% of the time in three runs. Linux charged it 7.6 s for
-4.9 s of work while `/proc/stat` reported 10% interrupt time. The timer
-interrupt (100 a second) was too short to see. About 83 runs a second
-were delayed, 22 of them by 5 to 20 ms, next to 63 SCSI interrupts a
-second from the Wi-Fi daemon polling the BlueSCSI. That attribution is
-by elimination: nothing else interrupts that often. To confirm it,
-stop the daemon from the console and run `speedprobe -q` again.
-
-`bluescsi-wifi` now backs off to one poll every 250 ms per adapter
-after about a second without traffic for this Mac, and broadcast frames
-no longer restart fast polling. A frame sent, or one received for this
-adapter's own address, returns it to 20 ms. Set
-`BLUESCSI_WIFI_IDLE_MS=100` in the daemon's environment for the older
-limit. This change has been compiled but not yet run on a Mac.
+process's user time went to something else. `speedprobe -s` runs only
+the steal and share tests. It takes about 12 seconds and makes no file.
 
 The integer cycle counts come from the 68040 manual's timing tables.
 The FPU figure is a guess and reads about 2 on a healthy machine.
@@ -216,24 +199,194 @@ does not change how Linux maps the pages. The last lines price one
 60 Hz signal, a system call, the `cacheflush` calls MacBox makes after
 BlockMove, and a miss in the 64-entry data ATC.
 
-`tools/appmacs/quadra-speed-probe.sh` runs on the Mac over SSH. It
-prints the machine state, runs `speedprobe`, then samples every running
-MacBox for 10 seconds: user and system time per thread, faults, context
-switches, the `MacBoxSamples` split and the interrupt rates. Start the
-benchmark in the Mac first, then run it while a test is computing.
+### What takes time from a computing process
+
+All figures in this section come from one Quadra 610 on 21 December
+2026: a 68040 at 24.3 MHz, 48 MB, kernel 6.18.68 #31 with a periodic
+100 Hz tick and clock source `via1`, an idle desktop, measured as root.
+The raw output is in `out/quadra-steal/` on the build machine
+(`nowifi.result`, `elim.result`, `floor.result`, `each.result`).
+
+#### Measured
+
+Speedometer in a MacBox scored every compute test at about half of a
+native Quadra. The guest clock was right. User code ran at the native
+cycle count: 2.98 cycles an iteration against 3.0, in every mapping.
+
+With one app Mac in the background, the steal test (4.90 s of work in
+2,500 runs of 1.96 ms) got only 58 to 61% of the time. Linux charged
+almost all of the wall time to the test itself: 6.93 s user and 0.75 s
+system for 4.90 s of work in 8.4 s.
+
+That Mac was `/usr/bin/macbox` running the application Quill. It had
+been launched from the Finder (`macbox-local ... app`) and restored from
+a snapshot, was integrated into the desktop, was not the front window
+and ran at nice +15. `ps` showed it runnable ("RN") in every sample. It
+had 19 to 24 minutes of CPU time after about 5 hours. The test was
+switched out involuntarily 70 to 80 times a second with that Mac
+running and about 30 times a second with it stopped.
+
+Each row below pauses the named processes with SIGSTOP. The Wi-Fi
+workers were running in all of them.
+
+| Paused, with the background Mac present | Share the loop got |
+|---|---:|
+| Nothing | 58.2% |
+| Desktop server (`desk`, nice −3) | 59.6% |
+| `deskfinder` | 61.6% |
+| The background app Mac | 74.8% |
+| All three | 73.6% |
+
+Pausing the two `bluescsi-wifi` workers with that Mac still running
+gave 61.2%, against 61.0% just before. ESP SCSI interrupts fell from 59
+a second to about zero.
+
+After a clean reboot, with no MacBox running:
+
+| State, no MacBox | Share | Runs delayed 5 to 20 ms | ESP interrupts a second | Involuntary switches in the 2 s loop |
+|---|---:|---:|---:|---:|
+| Desktop and Wi-Fi workers running | 73.9% | 121 | 63.5 | 67 |
+| Wi-Fi workers paused | 93.3% | 4 | 0 | 4 |
+| Wi-Fi workers, `desk` and `deskfinder` paused | 94.0% | 0 | 0 | 1 |
+
+In a later run with the same baseline (73.8%, 63.0 ESP interrupts a
+second), pausing the worker of one board gave 87.0% with 23.1
+interrupts a second left. Pausing the other gave 80.9% with 36.6 left.
+
+So there are two causes, and each needs its own fix.
+
+* The floor is about 94%. The timer and the remaining interrupts cost
+  about 6%.
+* BlueSCSI Wi-Fi polling alone takes the loop from about 94% to about
+  74%.
+* One background app Mac alone takes it from about 94% to about 61%.
+* Both together leave 58 to 61%. The two losses do not add up.
+
+The first test with the Wi-Fi workers paused was confounded by the
+background Mac. It showed 61.2% with the workers paused and 61.0% with
+them running, and it was read as clearing Wi-Fi polling. That reading
+was wrong. With the Mac out of the way, pausing the workers returned
+about 20 points. An earlier version of this page gave the 58 to 59%
+figure for "an idle desktop and BlueSCSI Wi-Fi up" and blamed Wi-Fi
+polling for all of it. The background Mac was running during those
+runs too.
+
+#### Explanations
+
+These come from reading the code and the kernel image. None of them has
+been measured directly.
+
+*Wi-Fi polling.* This Mac has two BlueSCSI boards with one
+`bluescsi-wifi` worker each (`/dev/sg2` and `/dev/sg4`). The
+investigation found that one of the two interfaces had no IPv4 address
+and sent nothing. Each idle poll is a complete SCSI READ. At about
+three ESP interrupts per command the two workers issued about 22
+commands a second, so one command cost about 9 ms. The 6-byte reply is
+not what costs. The `mac_esp` driver selects the target through
+pseudo-DMA under the host lock, with all interrupts masked, the timer
+included, and waits there until the target has taken the command
+(`mac_esp_wait_for_empty_fifo()`). The BlueSCSI firmware on a Pico W
+writes its status LED through a blocking call to the Wi-Fi chip before
+it answers selection. How the 9 ms divides between selection, the short
+read and the interrupts has not been measured. The firmware ignores the
+length a READ asks for and removes a frame from its queue before
+sending it, so asking for the 6-byte header first is not possible.
+
+*Background Mac.* At every SynchIdleTime with an empty event queue, a
+background Mac sleeps in `Delay_usec(10000)`. Without high-resolution
+timers that sleep ends on a timer tick, so the Mac thread wakes 50
+times a second. Each wake runs the pending 60 Hz interrupt and one pass
+of the Mac's event loop. The longer background pause of
+[app Macs](app-macs.md) was only available to profiles that opted in,
+never to an application launched from the Finder.
+
+*Why nice +15 did not help.* `sched_clock()` in this kernel is the tick
+counter: 10 ms resolution (confirmed in the image's code). The scheduler
+charges a task that wakes on a tick and sleeps before the next one
+nothing at all, so its nice value never limits it, and Linux charges
+its time to the task it displaced. That agrees with the 6.93 s charged
+to a test that did 4.90 s of work. How the scheduler then chooses
+between the two tasks was derived from `kernel/sched/fair.c` and has not
+been traced on the Mac. An earlier measurement on the same machine
+([phase 2](phase2.md)) points the same way: an idle Photoshop Mac in
+the background used 57.6% of the processor at nice +15, and 19.9% once
+its profile allowed background pauses.
+
+Why the two losses do not add up is not known.
+
+#### Changes
+
+Both are compiled for the 68040 and their decision logic passes host
+tests. Neither has run on a Mac. The expected figures are estimates.
+
+1. `bluescsi-wifi` polls less ([networking](networking.md#idle-polling)).
+   An idle adapter is read every 250 ms, not every 100 ms. Broadcast
+   frames no longer restart 20 ms polling or cause a second read. An
+   adapter without an IPv4 address is read once a second while another
+   interface has one. With two boards that is about 5 commands a second
+   in place of 22. At the measured 0.9 points per command a second the
+   loop should get about 89% with no MacBox running.
+   `BLUESCSI_WIFI_FAST_POLL=1` in the daemon's environment restores
+   the old polling.
+2. An application launched from the Finder now pauses in the background
+   as opted-in profiles do: after 12 quiet idle visits it sleeps for up
+   to six 60 Hz periods at a time, ending before the next Time Manager
+   deadline. The Mac should then pass through its event loop about 8
+   times a second in place of 50. How many of the 33 points that
+   returns depends on what the Mac does on each pass and is not known.
+   `MACBOX_APP_NAP=0` in a MacBox's environment restores the old
+   behaviour. `macbox-local` sets it for Finder-launched applications
+   when `MACBOX_BG_SLEEP=0` is on the kernel command line.
+
+Not done:
+
+* A `sched_clock()` read from the VIA timer would let nice values and
+  per-process CPU figures work for tasks that sleep between ticks. It
+  needs care around the timer interrupt and a hardware test.
+* `mac_esp` could select through the chip's FIFO
+  (`ESP_FLAG_USE_FIFO`, as `am53c974` does) and take an interrupt in
+  place of the masked wait. That changes selection for every device on
+  the bus, the startup disk included. It has not been compiled or
+  booted and is not in `patches/kernel`.
+* `DisableStatusLED=1` under `[SCSI]` in each board's `bluescsi.ini`
+  should remove the selection wait at its source. Not tried.
+
+#### Measuring it again
+
+`tools/appmacs/steal-probe.sh` repeats these tests on the Mac. Run it as
+root with the desktop idle and the Macs in question in the background.
 
 ```sh
-scp tools/appmacs/quadra-speed-probe.sh mac@quadra:/tmp/
-ssh mac@quadra 'sh /tmp/quadra-speed-probe.sh'         # everything
-ssh mac@quadra 'sh /tmp/quadra-speed-probe.sh -n -s 20' # MacBox sample only
+scp tools/appmacs/steal-probe.sh mac@quadra:/var/tmp/
+ssh mac@quadra
+doas sh /var/tmp/steal-probe.sh          # about 2 minutes with one background Mac
+doas sh /var/tmp/steal-probe.sh -n -s 20 # measure only, pause nothing
 ```
 
-If the Mac thread shows well under 80% user time during a compute test,
-the lost time is CPU share, not a slow processor. The script holds
-`/tmp/bench.lock` while it measures. Remove a stale lock by hand after
-a dropped connection. On a system built before `speedprobe` existed,
-copy the static binary from `out/quadra-speed/rootfs-extra/usr/bin/` to
-`/tmp/speedprobe`. The script looks there too.
+It prints the machine state, then what the machine and every MacBox
+thread do over ten seconds without the probe: switches a second, the
+time Linux charged, the `MacBoxSamples` split and the interrupt rates.
+About 50 voluntary switches a second on a background Mac thread is the
+10 ms sleep. About 17, two sleeps in each pause of about 120 ms, means
+the pause is working. Then it runs
+`speedprobe -s` with nothing paused, with the Wi-Fi workers paused,
+with each background MacBox paused in turn, with all of them paused,
+and with nothing paused again, and ends with one line per test. To see
+where a computing Mac application's time goes, start its work first and
+use `-n -s 20`: if the Mac thread is charged well under 80% during a
+compute test, the lost time is processor share, not a slow processor.
+
+The work runs detached and the terminal only follows the log
+(`/var/log/steal-probe.log`), because pausing Wi-Fi can drop the SSH
+session. Nothing is printed while a test runs: a line sent over SSH
+restarts fast Wi-Fi polling. A watchdog resumes whatever a test paused
+after 75 seconds, even if the script is killed. The script holds
+`/var/log/steal-probe.log.lock` while it runs. Remove a stale one with
+`rm -r`. It writes nothing to `/tmp` or `/run`
+([known issues](known-issues.md#kernel-bug-in-tmpfs-directories-on-the-quadra-profile)).
+A system built before `speedprobe -s` existed needs the static binary
+from `out/quadra-speed/rootfs-extra/usr/bin/` copied to `/var/tmp`.
+The script looks there too.
 
 ### Measuring idle load
 
