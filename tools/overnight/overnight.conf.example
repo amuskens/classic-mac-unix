@@ -1,0 +1,9 @@
+# Overnight tests (docs/overnight-tests.md), installed by
+#   scripts/make-universal.sh --overnight FILE
+# push=<listener's LAN address>:8765 sends results to tools/overnight/listen.py
+# as they come; without it they stay on each card's disk.
+hours=9
+stop_at=07:00
+soak_period=300
+reboot_cycles=0
+tests=identity,boot,desk,ssh,apps,idle,sound,wifi,soak

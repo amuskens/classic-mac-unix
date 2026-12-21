@@ -290,6 +290,11 @@ wait_log() { # pattern seconds count: until the log has count matching lines
     done
     return 1
 }
+# Until the Mac reaches its idle point or ends; true only for the idle point
+wait_idle() { # seconds
+    wait_log 'restore: first idle|snapshot taken|ended after' "$1"
+    grep -q -E 'restore: first idle|snapshot taken' "$applog" 2>/dev/null
+}
 app_stop() {
     as_user "doas -n /usr/sbin/macbox-app --stop $app" > /dev/null 2>&1
     j=0; while [ $j -lt 60 ] && [ -n "$(ls /run/macbox/app*-"$app"-[0-9].pid 2>/dev/null)" ]; do sleep 1; j=$((j + 1)); done
@@ -373,7 +378,7 @@ if want idle; then
         fi
         if apps_possible > /dev/null; then
             app_launch
-            if wait_log 'restore: first idle|snapshot taken' 900; then
+            if wait_idle 900; then
                 sleep 20; cpu_sample 20 "with-$app"
             else
                 echo "with-$app: no idle point, not sampled"
@@ -414,7 +419,7 @@ if want sound; then
                 app_stop; app_launch
                 timeout 30 sh -c 'tonegen 10 660 > /dev/quadra-pcm'; echo "tone during launch: exit $?"
                 c2=$(pcm_counters); echo "after tone during launch: $c2"
-                wait_log 'restore: first idle|snapshot taken' 900 > /dev/null; app_stop
+                wait_idle 900; app_stop
             else
                 c2=$c1
             fi
@@ -487,7 +492,7 @@ if want soak; then
         res=SKIP ms=-
         if why=$(apps_possible); then
             t0=$(ucs); app_launch
-            if wait_log 'restore: first idle|snapshot taken' 900; then
+            if wait_idle 900; then
                 t1=$(ucs); ms=$(( (t1 - t0) * 10 )); res=PASS
                 sleep 30
             else

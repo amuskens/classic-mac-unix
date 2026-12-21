@@ -6,8 +6,9 @@ them to a listener on another computer. It is built for the
 [universal image](universal-image.md) on the Quadra 610, the IIcx and the
 PowerBook Duo 230. It works on any Copland disk that has the files.
 
-Status 2026-12-21: checked in QEMU q800 only (results below). It has not
-run on a real Mac yet. QEMU timings say nothing about a real 68k Mac.
+Status 2026-12-21: checked in QEMU q800 and in Snow as a 16 MB SE/30
+(results below). It has not run on a real Mac yet. Emulator timings say
+nothing about a real 68k Mac.
 
 ## Owner's runbook
 
@@ -72,7 +73,7 @@ clock may read 1970. The folders belong to `root:admin` and have mode
 
 | File | Contents |
 |---|---|
-| `summary.txt` | totals, every FAIL, the soak count, the stop line. Rewritten after every test, so a hang still leaves one. |
+| `summary.txt` | totals, every FAIL, the soak count, the stop line. Rewritten (and pushed) after every test, so a hang still leaves one. |
 | `steps.tsv` | `uptime  test  PASS/FAIL/SKIP  detail`, one line per test |
 | `machine.txt` | S05machine's record, command line, `uname`, build id, checksums of desk and macbox, `/proc/hardware`, `/proc/cpuinfo`, SCSI devices, interfaces, memory |
 | `boot.tsv` | seconds after boot: `/init` started, S05 done, desk socket, harness start, SSH listening |
@@ -106,7 +107,7 @@ recorded and the next test runs.
 | T1 | `boot` | always | Linux time only. Mac OS and Penguin are not visible from Linux. |
 | T2 | `desk` | the desk socket exists within 180 s and desk's pid is the same 30 s later | saves `deskstat`, or desk.log on a failure |
 | T3 | `ssh` | something listens on port 22 within 15 min and answers with an `SSH-2.0` banner | SKIP without dropbear. It sets `oom_score_adj=-1000` for dropbear and for itself. |
-| T4 | `app_cold`, `app_warm` | SimpleText in a desktop window reaches a snapshot or idle point (cold, 20 min), then, after a stop, `restore: first idle` (10 min) | On a 68030 the first run makes that CPU's own snapshot. SKIP without the desktop, the ROM, the profile, or enough memory (profile RAM + 1.5 MB). Open dialog: SKIP for now. |
+| T4 | `app_cold`, `app_warm` | SimpleText in a desktop window reaches a snapshot or idle point (cold, 20 min), then, after a stop, `restore: first idle` (10 min). A Mac that ends first is a FAIL. | On a 68030 the first run makes that CPU's own snapshot. SKIP without the desktop, the ROM, the profile, or enough memory (profile RAM + 1.5 MB). Open dialog: SKIP for now. |
 | | `speedometer` | never; SKIP | only if root owns `/etc/macbox/apps/Speedometer` and the owner's own copy is on the card. It launches it for 5 min and saves the log. A person reads the score. |
 | T5 | `idle` | always | `/proc/stat` shares over 20 s with nothing running, then with SimpleText in the background. The IIcx's timer cost shows as system and irq time. It runs `steal-probe.sh -n` if installed (measure only). |
 | T6 | `sound` | the starved and late tick counters do not rise | Quadra only (`/dev/quadra-pcm`). It plays a 10 s tone from `tonegen`, then another during a SimpleText launch. Without #67's counters: SKIP, "no counters". This is no substitute for listening. |
@@ -185,6 +186,15 @@ QEMU q800 results of 2026-12-21, at 128 MB:
     the harness now writes its progress lines to the kernel log.
   - desk holds `/dev/quadra-pcm`, so the sound test now reports SKIP
     instead of a false result.
+
+Later runs on the same day (builds 7e52644 and 747e462, the same results on each): two boots of one card, 10 of
+10 checks, including "provisioned once, same host key" and summary.txt
+pushed after every test; and a `--no-net` run whose results were read
+off the disk with `extract.sh` (5 of 5). See
+[universal-image.md](universal-image.md), "Checked in emulators", for
+these and for the Snow SE/30 runs, which found the two harness bugs fixed
+on this branch: `summary.txt` was written only at the stop, and a Mac that
+quit counted as an `app_cold` PASS.
 
 QEMU only checks the scripts. It shows nothing about timings, Wi-Fi, or a
 68030.
