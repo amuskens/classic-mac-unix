@@ -46,6 +46,49 @@ Compare the change in Mac Ticks with the tick thread's heartbeat and
 with elapsed host time. Multiple 60 Hz periods may share one callback.
 Use `MACBOX_ELAPSED_TICKS=0` only for comparisons with the older clock.
 
+### Checking the guest clock
+
+A guest clock that runs fast lowers every score timed inside the Mac,
+and one that runs slow raises them. Check it before reading a benchmark.
+`tools/appmacs/clock-probe.sh` does this over SSH as the user who owns
+the MacBox. It sends `SIGUSR2` twice, 60 seconds apart by default, and
+reads the two samples from the MacBox log. It reads no pixels and sends
+no input. Copy it to `/tmp` and take `/tmp/bench.lock` first if others
+share the machine.
+
+```sh
+sh /tmp/clock-probe.sh            # the only MacBox running
+sh /tmp/clock-probe.sh -n 120 PID # a chosen one, for two minutes
+```
+
+It prints Mac Ticks and the tick thread's heartbeat per second of Linux
+uptime, each against the nominal 60.15, and the kernel's timer interrupt
+rate against 100. Ticks are credited only from periods the tick thread
+has counted, so Ticks can lag the heartbeat by a few counts and can
+never pass it. Run it once with the Mac idle and once during the timed
+test. A MacBox built after this section was written also logs its
+monotonic and realtime clocks and its Microseconds value in each sample.
+The probe then compares all three. Time Manager deadlines and the
+Microseconds trap both use the realtime clock, so stepping the date
+during a timed test would disturb them, while Ticks would carry on.
+
+The probe measures the guest against Linux. To check Linux against the
+world, read `/proc/uptime` twice over one SSH connection and compare
+with the client's own clock.
+
+On the Quadra 610 with kernel #31 on 21 December 2026, an idle
+background MacBox advanced 3,620 Ticks and 3,617 heartbeats in 60.14
+seconds, which is 60.19 and 60.14 per second. Since its launch 93
+minutes earlier it had counted 337,294 heartbeats against about 337,400
+expected. Linux uptime advanced 97.13 seconds in 97.2 seconds by the
+client's clock. This run did not cover a Mac under benchmark load.
+
+Speedometer 4.02 bounds each test by `TickCount` (120 ticks) and times
+each pass with the `Microseconds` trap when the trap is present, as it
+is under System 7.5. Otherwise it primes a Time Manager task and reads
+the time remaining on removal. MacBox answers `Microseconds` from the
+Linux realtime clock.
+
 ### Measuring idle load
 
 Let startup activity settle. Over SSH, run `deskstat -s 60` three times

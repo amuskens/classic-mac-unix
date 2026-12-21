@@ -1460,6 +1460,21 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	n = snprintf(buf, sizeof buf, "  elapsed ticks %s, extra ticks delivered %u\n",
 	             pending_ticks.elapsed ? "on" : "off", tick_catchup);
 	write(2, buf, n);
+	{
+		// The three host readings behind the Mac's clocks, for
+		// tools/appmacs/clock-probe.sh. Ticks follow the monotonic
+		// clock. Time Manager deadlines use the realtime clock, and
+		// the Microseconds trap counts from its first use.
+		struct timespec rt;
+		clock_gettime(CLOCK_REALTIME, &rt);
+		uint32 hi, lo;
+		Microseconds(hi, lo);
+		n = snprintf(buf, sizeof buf, "  host clocks: monotonic %llu ms realtime %llu ms microseconds %llu\n",
+		             (unsigned long long)(mono_ns() / 1000000),
+		             (unsigned long long)rt.tv_sec * 1000 + rt.tv_nsec / 1000000,
+		             (unsigned long long)hi << 32 | lo);
+		write(2, buf, n);
+	}
 	if (input_wait_enabled) {
 		n = snprintf(buf, sizeof buf, "  idle batches %u, periods %u, quiet waits %u\n",
 		             idle_batches, idle_periods, quiet_waits);
