@@ -87,6 +87,10 @@ CONFIG_ADB=y
 CONFIG_ADB_MACII=y
 CONFIG_ADB_IOP=y
 CONFIG_ADB_CUDA=y
+# PowerBook Duo 210-280 and PowerBook 190/5300 class (PMU "PB2"): keyboard,
+# trackball, clock, PRAM and power off (docs/duo-230.md). find_via_pmu()
+# accepts only MAC_ADB_PB2 models; on the Quadra and IIcx it does nothing.
+CONFIG_ADB_PMU=y
 CONFIG_INPUT_ADBHID=y
 CONFIG_MAC_EMUMOUSEBTN=y
 
