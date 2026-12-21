@@ -289,21 +289,19 @@ static struct { int held, turned; uint32_t due; } page;
 
 static int open_menu = -1, menu_front_id;
 
-/* The Application menu's title at the right end of the bar: the icon and
- * the name of the front window (System 7 shows the front application's
- * icon there). The name is cut to what fits right of the other menus. */
+/* The Application menu's title at the right end of the bar. As in
+ * System 7 it shows only an icon: the menu itself names the running
+ * applications and checks the front one, and 640-pixel screens need the
+ * width for the front application's own menus. */
 static char appmenu_name[DESK_TITLE_LEN];
 static char clock_text[6];
 static uint32_t clock_next;
 #define CLOCK_WIDTH 48
-#define EXPAND_WIDTH 15 /* 11-pixel control with two pixels on each side */
+#define EXPAND_WIDTH 19 /* 13-pixel menu bar control, shadow and margins */
 static int menus_x1;			/* right end of the left-hand menu titles */
 static Rect appmenu_trect(void)
 {
-	int tw = appmenu_name[0] ? gfx_text_width(appmenu_name, 1) + 6 : 0;
-	int room = wm_screen->w - 6 - (WINICON_W + 12) - (menus_x1 + 16 + CLOCK_WIDTH);
-	if (tw > room) tw = room > 0 ? room : 0;
-	return (Rect){ wm_screen->w - WINICON_W - 18 - tw, 0, wm_screen->w - 6, MENUBAR_H - 1 };
+	return (Rect){ wm_screen->w - WINICON_W - 18, 0, wm_screen->w - 6, MENUBAR_H - 1 };
 }
 
 /* -------------------------------------------------------------- state */
@@ -700,7 +698,7 @@ static int expandable(Win *w)
 /* Seamless Macs own the pixels in every guest title bar. */
 static Rect expand_box(Win *w)
 {
-	if (w->flags & DESK_WF_APP) return rect_make(menus[WINMENU].trect.x0-EXPAND_WIDTH+2, 4, 11, 11);
+	if (w->flags & DESK_WF_APP) return rect_make(menus[WINMENU].trect.x0-EXPAND_WIDTH+2, 3, 13, 13);
 	return rect_offset(close_box(w), closable(w) ? 16 : 0, 0);
 }
 
@@ -710,6 +708,22 @@ static void draw_expand(Win *w)
 	int down = tracking == TR_EXPAND && track_win == w && close_pressed;
 	Surface *s = wm_screen;
 	uint8_t ink = down ? C_WHITE : C_BLACK;
+	if (b.x1 - b.x0 > 11) {
+		/* Menu bar button: a raised box with arrows to opposite corners. */
+		Rect f = rect_make(b.x0, b.y0, 12, 12);
+		if (!down) {
+			gfx_hline(s, f.x0+1, f.x1+1, f.y1, C_BLACK);
+			gfx_fill(s, rect_make(f.x1, f.y0+1, 1, 12), C_BLACK);
+		} else f = rect_offset(f, 1, 1);
+		gfx_fill(s, f, down ? C_BLACK : C_WHITE);
+		gfx_frame(s, f, C_BLACK);
+		for (int i = 0; i < 4; i++) {
+			gfx_hline(s, f.x0+2, f.x0+6-i, f.y1-3-i, ink);
+			gfx_hline(s, f.x1-6+i, f.x1-2, f.y0+2+i, ink);
+		}
+		gfx_line(s, f.x0+3, f.y1-4, f.x1-4, f.y0+3, ink);	/* shaft */
+		return;
+	}
 	gfx_fill(s, b, down ? C_BLACK : C_WHITE);
 	gfx_frame(s, b, C_BLACK);
 	for (int i = 0; i < 4; i++) {
@@ -818,14 +832,6 @@ static void draw_menubar(Rect clip)
 		if (m->title == WINDOWS_MENU) {
 			uint8_t c[2] = { on ? C_WHITE : C_BLACK, on ? C_BLACK : C_WHITE };
 			gfx_picture(s, m->trect.x0 + 6, 4, winicon, WINICON_H, "kw", c);
-			if (appmenu_name[0]) {
-				Rect tr = rect_isect(clip, (Rect){ m->trect.x0 + WINICON_W + 10, 0, m->trect.x1 - 4, MENUBAR_H - 1 });
-				if (!rect_empty(tr)) {
-					gfx_set_clip(s, tr);
-					gfx_text(s, m->trect.x0 + WINICON_W + 12, 14, appmenu_name, on ? C_WHITE : C_BLACK, 1);
-					gfx_set_clip(s, clip);
-				}
-			}
 		} else if (m->title) {
 			gfx_text(s, m->trect.x0 + 8, 14, m->title, on ? C_WHITE : C_BLACK, 1);
 		} else {
@@ -2324,15 +2330,15 @@ static int ol_cap;
 static int outline_strips(Rect r, Rect *st)
 {
 	Rect sr = screen_rect();
-	Rect all[5] = {
+	/* System 7.5 DragGrayRgn: the structure outline only, no title bar line. */
+	Rect all[4] = {
 		{ r.x0, r.y0, r.x1, r.y0 + 1 },
 		{ r.x0, r.y1 - 1, r.x1, r.y1 },
 		{ r.x0, r.y0 + 1, r.x0 + 1, r.y1 - 1 },
 		{ r.x1 - 1, r.y0 + 1, r.x1, r.y1 - 1 },
-		{ r.x0 + 1, r.y0 + TITLE_H - 1, r.x1 - 1, r.y0 + TITLE_H },
 	};
 	int n = 0;
-	for (int i = 0; i < (motion.step ? 4 : 5); i++) {
+	for (int i = 0; i < 4; i++) {
 		Rect x = rect_isect(all[i], sr);
 		if (!rect_empty(x))
 			st[n++] = x;
@@ -2362,7 +2368,7 @@ static Rect motion_frame(int step)
 static void outline_io(int restore)
 {
 	screen_begin(ol_rect);
-	Rect st[5 * TRAIL];
+	Rect st[4 * TRAIL];
 	int n = 0, k = 0;
 	if (motion.step) {
 		for (int i = 0; i < TRAIL && motion.step > i; i++)
@@ -2402,7 +2408,7 @@ static void outline_io(int restore)
 
 static void outline_show(Rect r)
 {
-	int need = 2 * (r.x1 - r.x0) + 2 * (r.y1 - r.y0) + (r.x1 - r.x0);
+	int need = 2 * (r.x1 - r.x0) + 2 * (r.y1 - r.y0);
 	if (motion.step) need *= TRAIL;
 	if (need > ol_cap) {
 		free(ol_save);

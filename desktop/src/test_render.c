@@ -1037,7 +1037,8 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	Win *app = wm_create(800,600,0,0,"Paint",raw|DESK_WF_APP,guest,800,NULL,WK_CLIENT);
 	struct desk_shape shape = {.count=1,.rects={{30,40,120,165}}};
 	wm_shape(app,&shape);
-	int switcher = scr.w - 37 - gfx_text_width("Paint",1);
+	int switcher = scr.w - 31;	/* icon-only Application menu */
+	shot(dir,"16b-app-menubar");
 	nev = 0;
 	press_at(switcher-112,9,&t);
 	CHECK(scr.pix[9*800+switcher-112] == C_RED && count_ev(app,DESK_EV_MOUSE_DOWN,-1,-1) == 1,
