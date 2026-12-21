@@ -4,9 +4,13 @@
 #include <fcntl.h>
 #include "controls.h"
 #include "panels.h"
+#include "mac_priority.h"
 
 static int quadra_pcm = -1;
 enum { SOUND_W = 392, SOUND_H = 262, PACKET = 1 + DESK_FRAMES, SOUND_CONTROLS = 6 };
+/* A guest stream counts as starting after SOUND_IDLE_MS without a block
+ * (longer than the Quadra driver's lead, so its FIFO has drained). */
+enum { SOUND_PREFILL_MS = 20, SOUND_IDLE_MS = 50 };
 enum { INPUT_OFF, INPUT_MIC, INPUT_TONE };
 static struct {
 	Win *panel;
@@ -20,7 +24,41 @@ static struct {
 	unsigned alert_pos;
 	pid_t owner;
 	int exclusive_id;
+	int streaming;		/* the last tick mixed a guest block */
+	/* Prefill (sound_packet): after a pause the first guest block waits
+	 * up to SOUND_PREFILL_MS for a second, then both are written back to
+	 * back, so the Quadra driver starts with two blocks queued. prefill:
+	 * waiting; last_mixed: when a guest block was last played (ms). */
+	int prefill;
+	uint32_t last_mixed;
+	/* Counters for choppy playback, logged by SIGUSR1 (dump_stats).
+	 * full: guest blocks dropped because that client already had 3
+	 * queued. gaps: ticks with no guest block right after a tick
+	 * with one (each stream end counts once). late: ticks run more
+	 * than one block (17 ms) after the sample clock wanted them,
+	 * max_late the worst in ms, resync: clock reset after 50 ms
+	 * (Quadra) behind. written/refused: blocks the Quadra driver
+	 * took or refused with EAGAIN (refused blocks are lost). */
+	struct {
+		unsigned mixed, full, gaps, late, max_late, resync, written, refused;
+	} st;
 } sound = {.fd = -1, .volume = 65, .gain = 100};
+
+/* /etc/desk/no-sound-prefill restores the order and start of blocks from
+ * before the prefill: one block written as soon as it arrives, and the
+ * mixer run only after the window manager's work. Looked at once a
+ * second, like the launch boost's switch. */
+static int sound_prefill_enabled(uint32_t now)
+{
+	static int enabled, known;
+	static uint32_t checked;
+	if (!known || now - checked >= 1000) {
+		enabled = access("/etc/desk/no-sound-prefill", F_OK) != 0;
+		checked = now;
+		known = 1;
+	}
+	return enabled;
+}
 
 /* The alert sound chosen in the Sound panel (prefs.h P_ALERT), mixed
  * like the test tone into the next blocks. */
@@ -111,17 +149,46 @@ static int sound_audible(Client *c)
 	return 0;
 }
 
+/* Whether a block carries sound: the guest mixer may keep sending
+ * blocks of exact silence (128) while a game holds a channel open, and
+ * those must not hold the Mac's sound rung (mac_priority.h). */
+static int pcm_audible(const struct desk_pcm *p)
+{
+	unsigned n = p->frames < DESK_FRAMES ? p->frames : DESK_FRAMES;
+	for (unsigned i = 0; i < n; i++)
+		if (p->samples[i] != 128) return 1;
+	return 0;
+}
+
 static void sound_packet(Client *c, struct desk_pcm *p)
 {
 	Win *front = wm_active_mac();
 	Client *exclusive = sound_exclusive(front);
 	if (p->frames && (exclusive ? c != exclusive : !sound_audible(c))) {
 		c->queued = 0;
-	} else if (p->frames && c->queued < 3) {
+	} else if (p->frames && c->queued >= 3) {
+		sound.st.full++;
+		if (pcm_audible(p)) c->sound_until = mac_sound_until(now_ms());
+	} else if (p->frames) {
 		c->pcm[(c->next + c->queued) % 3] = *p;
 		c->queued++;
 		uint32_t now = now_ms();
-		if (sound.dormant || (int)(sound.next - now) > 17) sound.next = now;
+		/* The Mac's sound rung (mac_priority.h) holds while it plays
+		 * something other than silence. */
+		if (pcm_audible(p)) c->sound_until = mac_sound_until(now);
+		int idle = !sound.streaming && (uint32_t)(now - sound.last_mixed) >= SOUND_IDLE_MS;
+		if (quadra_pcm >= 0 && !sound.test && !sound.alert && sound_prefill_enabled(now) &&
+		    (sound.prefill || idle)) {
+			if (c->queued >= 2) {
+				/* Two blocks back to back: the sample clock is one
+				 * block behind, so the second is due at once. */
+				sound.prefill = 0;
+				sound.next = now - 17;
+			} else if (!sound.prefill) {
+				sound.prefill = 1;
+				sound.next = now + SOUND_PREFILL_MS;
+			}
+		} else if (sound.dormant || (int)(sound.next - now) > 17) sound.next = now;
 		sound.dormant = 0;
 	}
 	if (!p->capture) return;
@@ -339,6 +406,14 @@ static void sound_direct(const struct desk_pcm *b)
 	if (b->frames < DESK_FRAMES) memset(out + b->frames, 128, DESK_FRAMES - b->frames);
 }
 
+/* Whether a block is due now: run the mixer before compositing too, so a
+ * long repaint does not delay a block already due. */
+static int sound_due(uint32_t now)
+{
+	if (sound.dormant && !sound.panel && !sound.test && !sound.alert) return 0;
+	return sound.next && (int)(now - sound.next) >= 0 && sound_prefill_enabled(now);
+}
+
 static void sound_tick(uint32_t now)
 {
 	if (sound.dormant && !sound.panel && !sound.test && !sound.alert) return;
@@ -346,6 +421,11 @@ static void sound_tick(uint32_t now)
 	Win *mac = wm_active_mac();
 	Client *exclusive = sound_exclusive(mac);
 	if (sound.next && (int)(now - sound.next) < 0) return;
+	if (sound.next && sound.streaming) {
+		unsigned late = now - sound.next;
+		if (late > 17) sound.st.late++;
+		if (late > sound.st.max_late) sound.st.max_late = late;
+	}
 	sound_link(now);
 	int mix[DESK_FRAMES];
 	int active = sound.test || sound.alert;
@@ -359,6 +439,8 @@ static void sound_tick(uint32_t now)
 		}
 	}
 	const struct desk_pcm *direct = NULL;
+	int mixed = 0;
+	sound.prefill = 0;
 	for (int j = 0; j < (exclusive ? 1 : MAX_CLIENTS); j++) {
 		Client *c = exclusive ? exclusive : clients[j];
 		if (!c || !c->queued) continue;
@@ -372,7 +454,12 @@ static void sound_tick(uint32_t now)
 		c->queued--;
 		c->next = (c->next + 1) % 3;
 		active = 1;
+		sound.st.mixed++;
+		mixed = 1;
 	}
+	if (sound.streaming && !mixed) sound.st.gaps++;
+	sound.streaming = mixed;
+	if (mixed) sound.last_mixed = now;
 	Win *front = wm_front();
 	int authorize = sound.input == INPUT_MIC && sound.ready && !sound.permission;
 	int capture = sound.input == INPUT_MIC && sound.permission == 1 && mac && mac->cl &&
@@ -395,6 +482,8 @@ static void sound_tick(uint32_t now)
 			/* The local device accepts one complete block or EAGAIN.
 			 * Drop on congestion rather than stall input or queue stale audio. */
 			ssize_t n = write(quadra_pcm, sound.tx + 1, DESK_FRAMES);
+			if (n == DESK_FRAMES) sound.st.written++;
+			else if (n < 0 && errno == EAGAIN) sound.st.refused++;
 			if (n != DESK_FRAMES && !(n < 0 && (errno == EAGAIN || errno == EINTR))) {
 				close(quadra_pcm);
 				quadra_pcm = -1;
@@ -444,8 +533,10 @@ static void sound_tick(uint32_t now)
 		fraction %= 22050;
 		/* A 100 Hz kernel can wake late. Keep the sample clock through
 		 * short delays instead of losing a whole block on each late poll. */
-		if ((int)(now - sound.next) >= (quadra_pcm >= 0 ? 50 : 0))
+		if ((int)(now - sound.next) >= (quadra_pcm >= 0 ? 50 : 0)) {
+			if (quadra_pcm >= 0) sound.st.resync++;
 			sound.next = now + 16;
+		}
 	} else if (!sound.enabled && sound.fd < 0 && !sound.panel &&
 	           !sound.input_peak && !sound.output_peak) {
 		/* Local playback has no bridge to check. The client socket will

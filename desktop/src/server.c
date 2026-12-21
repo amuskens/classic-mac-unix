@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -58,6 +59,7 @@
 #include "filedialog.h"
 #include "route.h"
 #include "launch_boost.h"
+#include "mac_priority.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
@@ -75,7 +77,14 @@ typedef struct Client {
 	int nwins;
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
 	int verified_mac, manage_nice, launch_nice, applied_nice, policy;
-	int was_front, was_exclusive;
+	int was_front, was_exclusive, was_full, was_playing, on_sound_rung;
+	/* The sound rung (mac_priority.h): until when desk counts the Mac as
+	 * playing (ms, 0 none), and its tick thread: tid (0 not looked up,
+	 * -1 not found), the nice and slice desk gave it (tick_nice INT_MIN:
+	 * untouched, at the launch nice). */
+	uint32_t sound_until;
+	int tick_nice, tick_slice;
+	pid_t tick_tid;
 	LaunchBoost boost;	/* favoured while its app window starts (launch_boost.h) */
 	uint32_t dropped;	/* events the client did not read in time */
 	struct desk_pcm pcm[3];
@@ -96,8 +105,14 @@ static int ninputs;
 static struct pollfd mouse_fds[MAX_INPUTS];
 static int nmice;
 enum {
-	DESKTOP_NICE = -3, POINTER_NICE = -8, POINTER_BURST_MS = 100
+	POINTER_NICE = -8, POINTER_BURST_MS = 100
 };
+/* desk's own nice: DESK_NICE (-5) above the Mac ladder's top rung, or -3
+ * with /etc/desk/no-sound-priority at start (mac_priority.h). */
+static int desktop_nice = DESK_NICE_PLAIN;
+/* desk's nice as measured after input_priority_init: the ladder runs only
+ * if desk really holds DESK_NICE, so no Mac rung can reach desk's. */
+static int desk_held_nice;
 static int can_boost, boosted;
 static uint32_t boost_until;
 static struct { uint32_t samples, over17, over50, peak; } pointer_lag;
@@ -342,15 +357,33 @@ int plat_mouse_pending(void)
 	return 0;
 }
 
+static int sound_priority_switch(void)
+{
+	return !getenv("DESK_NO_SOUND_PRIORITY") && access("/etc/desk/no-sound-priority", F_OK) != 0;
+}
+
+static void input_priority_apply(void);
+
 static void input_priority_init(void)
 {
+	input_priority_apply();
+	errno = 0;
+	int nice = getpriority(PRIO_PROCESS, 0);
+	desk_held_nice = nice == -1 && errno ? 0 : nice;
+	if (desk_held_nice > DESK_NICE)
+		LOG("desktop at nice %d, not %d: the sound priority ladder stays off", desk_held_nice, DESK_NICE);
+}
+
+static void input_priority_apply(void)
+{
+	desktop_nice = desk_nice(sound_priority_switch());
 	if (sched_getscheduler(0) != SCHED_OTHER || getpriority(PRIO_PROCESS, 0) != 0) return;
 	/* A short fair-scheduler slice helps a newly awakened input loop run
 	 * ahead of a CPU-bound task. Never pass the boost to session apps. */
 #if defined(SCHED_FLAG_RESET_ON_FORK) && defined(SYS_sched_setattr)
 	struct sched_attr attr = {
 		.size = sizeof attr, .sched_policy = SCHED_OTHER,
-		.sched_flags = SCHED_FLAG_RESET_ON_FORK, .sched_nice = DESKTOP_NICE,
+		.sched_flags = SCHED_FLAG_RESET_ON_FORK, .sched_nice = desktop_nice,
 		.sched_runtime = 200000
 	};
 	if (!sched_setattr(0, &attr, 0)) {
@@ -360,7 +393,7 @@ static void input_priority_init(void)
 #endif
 	struct sched_param normal = {0};
 	if (sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK, &normal) < 0 ||
-	    setpriority(PRIO_PROCESS, 0, DESKTOP_NICE) < 0)
+	    setpriority(PRIO_PROCESS, 0, desktop_nice) < 0)
 		LOG("desktop priority unchanged: %s", strerror(errno));
 	else can_boost = 1;
 }
@@ -379,7 +412,7 @@ static int input_timeout(uint32_t now, int timeout)
 	if (!boosted) return timeout;
 	int left = (int32_t)(boost_until - now);
 	if (left > 0) return timeout < 0 || left < timeout ? left : timeout;
-	if (setpriority(PRIO_PROCESS, 0, DESKTOP_NICE) < 0) {
+	if (setpriority(PRIO_PROCESS, 0, desktop_nice) < 0) {
 		LOG("cannot restore desktop priority: %s", strerror(errno));
 		can_boost = 0;
 	}
@@ -741,6 +774,7 @@ static void mac_priority_init(Client *c, int flags)
 	if (!(flags & DESK_WF_RAW) || (flags & (DESK_WF_PREPARE | DESK_WF_PRELOAD)) ||
 	    !mac_peer(c)) return;
 	c->verified_mac = 1;
+	c->tick_nice = INT_MIN;
 	c->launch_nice = getpriority(PRIO_PROCESS, c->pid);
 	c->applied_nice = c->launch_nice;
 	c->manage_nice = c->launch_nice == 5 || c->launch_nice == 0;
@@ -831,6 +865,28 @@ int plat_force_quit(const Win *w)
 	return rc;
 }
 
+/* Nice and fair-scheduler slice of one Mac thread. slice: the tick
+ * thread's 0.3 ms EEVDF slice (MAC_TICK_SLICE_NS, shorter than the 0.7 ms
+ * default, so under PREEMPT_SHORT it preempts a running default task when
+ * it wakes, with no larger share of the CPU) with reset-on-fork, or 0 for
+ * the default slice. Returns 0 or -1 with errno. */
+static int mac_thread_attr(pid_t tid, int nice, int slice, int had_slice)
+{
+#if defined(SCHED_FLAG_RESET_ON_FORK) && defined(SYS_sched_setattr)
+	if (slice || had_slice) {
+		struct sched_attr attr = {
+			.size = sizeof attr, .sched_policy = SCHED_OTHER,
+			.sched_flags = slice ? SCHED_FLAG_RESET_ON_FORK : 0, .sched_nice = nice,
+			.sched_runtime = slice ? MAC_TICK_SLICE_NS : 0
+		};
+		if (!sched_setattr(tid, &attr, 0)) return 0;
+		if (errno == ESRCH) return -1;
+		/* An older kernel without the slice: the nice alone. */
+	}
+#endif
+	return setpriority(PRIO_PROCESS, tid, nice);
+}
+
 static void mac_priority(Win *w, int value)
 {
 	Client *c = w ? w->cl : NULL;
@@ -853,6 +909,79 @@ static void mac_priority(Win *w, int value)
 			VLOG("MacBox pid %d nice %d buttons %u", c->pid, value, w->ev_buttons);
 		} else if (errno != ESRCH)
 			LOG("MacBox pid %d cannot set nice %d: %s", c->pid, value, strerror(errno));
+	}
+	close(fd);
+}
+
+/* Sound rung counters, in the stats dump: rungs applied, dropped, and
+ * raises that found no macbox-tick thread (an older macbox). */
+static struct { unsigned raised, dropped, no_tick; } sound_rungs;
+
+static int read_comm(const char *path, char *comm, size_t size)
+{
+	FILE *f = fopen(path, "re");
+	if (!f) return 0;
+	int ok = fgets(comm, size, f) != NULL;
+	fclose(f);
+	if (ok) comm[strcspn(comm, "\n")] = 0;
+	return ok;
+}
+
+/* The Mac's tick thread, which macbox names macbox-tick. A name is no
+ * security boundary, but desk only looks among the threads of this
+ * verified Mac (the caller has checked the socket peer is alive) and only
+ * gives it the Mac's own sound rung. The cached tid is checked again on
+ * every use, so a thread that ended is never mistaken for another. */
+static pid_t mac_tick_tid(Client *c)
+{
+	char path[64], comm[20];
+	if (c->tick_tid > 0) {
+		snprintf(path, sizeof path, "/proc/%d/task/%d/comm", (int)c->pid, (int)c->tick_tid);
+		if (read_comm(path, comm, sizeof comm) && !strcmp(comm, "macbox-tick")) return c->tick_tid;
+		c->tick_tid = 0;
+	}
+	snprintf(path, sizeof path, "/proc/%d/task", (int)c->pid);
+	DIR *d = opendir(path);
+	if (!d) return 0;
+	struct dirent *e;
+	c->tick_tid = -1;
+	while ((e = readdir(d))) {
+		int tid = atoi(e->d_name);
+		if (tid <= 0 || tid == c->pid) continue;
+		snprintf(path, sizeof path, "/proc/%d/task/%d/comm", (int)c->pid, tid);
+		if (read_comm(path, comm, sizeof comm) && !strcmp(comm, "macbox-tick")) {
+			c->tick_tid = tid;
+			break;
+		}
+	}
+	closedir(d);
+	return c->tick_tid > 0 ? c->tick_tid : 0;
+}
+
+/* The active Mac's tick thread goes onto its sound rung (nice and short
+ * slice) and back to the launch nice and default slice when the sound
+ * stops or the Mac goes behind. Checked against the original socket peer
+ * like mac_priority. */
+static void sound_threads_priority(Client *c, const MacRung *r)
+{
+	int nice = r->tick ? r->tick_nice : c->launch_nice;
+	if (!r->tick && c->tick_nice == INT_MIN) return;
+	if (c->tick_nice == nice && c->tick_slice == r->tick) return;
+	int fd;
+	socklen_t len = sizeof fd;
+	if (getsockopt(c->fd, SOL_SOCKET, SO_PEERPIDFD, &fd, &len) < 0) return;
+	struct pollfd peer = { fd, POLLIN, 0 };
+	if (poll(&peer, 1, 0) == 0) {
+		pid_t tid = mac_tick_tid(c);
+		if (!tid) {
+			if (r->tick) sound_rungs.no_tick++;
+			c->tick_nice = INT_MIN;
+		} else if (!mac_thread_attr(tid, nice, r->tick, c->tick_slice)) {
+			c->tick_nice = r->tick ? nice : INT_MIN;
+			c->tick_slice = r->tick;
+		} else if (errno != ESRCH)
+			LOG("MacBox pid %d tick thread %d cannot set nice %d: %s", c->pid, (int)tid, nice,
+			    strerror(errno));
 	}
 	close(fd);
 }
@@ -903,6 +1032,9 @@ static int launch_boost_reset_threads(Client *c)
 		while ((e = readdir(d))) {
 			int tid = atoi(e->d_name);
 			if (tid <= 0 || tid == c->pid) continue;
+			/* A tick thread on its sound rung is desk's to manage
+			 * (sound_threads_priority), even at LAUNCH_BOOST_NICE. */
+			if (tid == c->tick_tid && c->tick_nice != INT_MIN) continue;
 			errno = 0;
 			int cur = getpriority(PRIO_PROCESS, tid);
 			if (cur == -1 && errno) continue;
@@ -963,11 +1095,47 @@ static int launch_boost_timeout(uint32_t now, int timeout)
 	return timeout;
 }
 
+/* The sound ladder's off switch, looked at no more than once a second
+ * like the launch boost's. Turning it off restores the Macs at once. */
+static int sound_priority_enabled(uint32_t now)
+{
+	static int enabled, known;
+	static uint32_t checked;
+	if (!known || now - checked >= 1000) {
+		enabled = sound_priority_switch();
+		checked = now;
+		known = 1;
+	}
+	return enabled;
+}
+
+/* For the poll timeout: when the next Mac's sound rung lapses, so it
+ * drops back without waiting for other activity. Clears lapsed ones. */
+static int sound_priority_timeout(uint32_t now, int timeout)
+{
+	for (int i = 0; i < MAX_CLIENTS; i++) {
+		Client *c = clients[i];
+		if (!c || !c->sound_until) continue;
+		if (!mac_sound_playing(c->sound_until, now)) {
+			/* Lapsed: update_mac_priority drops it on the next pass. */
+			c->sound_until = 0;
+			if (c->was_playing) timeout = 0;
+			continue;
+		}
+		int t = (int)(c->sound_until - now);
+		if (timeout < 0 || t < timeout) timeout = t;
+	}
+	return timeout;
+}
+
 static void update_mac_priority(void)
 {
-	static int defaults;
+	static int defaults, last_ladder = -1;
 	Win *front = wm_active_mac();
 	uint32_t now = now_ms();
+	int ladder = sound_priority_enabled(now) && desk_held_nice <= DESK_NICE;
+	int changed = ladder != last_ladder;
+	last_ladder = ladder;
 	if (priority_dirty) defaults = box_priority(sess_uid, NULL);
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
@@ -978,9 +1146,14 @@ static void update_mac_priority(void)
 		 * while hidden. Cache the effective mode separately per Mac. */
 		int active = w == front;
 		int exclusive = w->exclusive;
-		if (!priority_dirty && c->was_front == active && c->was_exclusive == exclusive) continue;
+		int full = ladder && active && exclusive && wm_fullscreen(w);
+		int playing = ladder && mac_sound_playing(c->sound_until, now);
+		if (!priority_dirty && !changed && c->was_front == active && c->was_exclusive == exclusive &&
+		    c->was_full == full && c->was_playing == playing) continue;
 		c->was_front = active;
 		c->was_exclusive = exclusive;
+		c->was_full = full;
+		c->was_playing = playing;
 		/* Keep startup at launch nice until the first activation. Read
 		 * settings only then and on Save, never while switching apps. */
 		if (!c->policy && !active && !exclusive) continue;
@@ -993,8 +1166,18 @@ static void update_mac_priority(void)
 		 * emulation thread. Keep the normal foreground gap to those
 		 * helpers even when Photoshop owns the entire screen. */
 		w->favor_foreground = exclusive || c->policy == BOX_FOREGROUND;
-		int value = w->favor_foreground ? (active ? -2 : 15) : (active ? 2 : 10);
-		mac_priority(w, value);
+		/* One ladder (mac_priority.h): full-screen, front, behind, and
+		 * the Mac's sound threads one step above its own rung. */
+		MacState state = {active, exclusive, full, w->favor_foreground, playing, ladder};
+		MacRung rung = mac_rung(&state);
+		/* The CPU-bound main thread keeps the default slice. */
+		mac_priority(w, rung.main_nice);
+		sound_threads_priority(c, &rung);
+		if (rung.sound != c->on_sound_rung) {
+			if (rung.sound) sound_rungs.raised++;
+			else sound_rungs.dropped++;
+			c->on_sound_rung = rung.sound;
+		}
 	}
 	priority_dirty = 0;
 }
@@ -1005,10 +1188,19 @@ static void log_mouse_queue(void)
 	    pointer_lag.samples, pointer_lag.over17, pointer_lag.over50, pointer_lag.peak);
 }
 
+static void sound_threads_reset(Client *c)
+{
+	static const MacRung silent = {0, 0, 0, 0};
+	if (c && c->manage_nice) sound_threads_priority(c, &silent);
+}
+
 static void destroy_client_window(Win *w)
 {
 	fdlg_owner_gone(NULL, w);
-	if (w->cl && w->cl->manage_nice) mac_priority(w, w->cl->launch_nice);
+	if (w->cl && w->cl->manage_nice) {
+		mac_priority(w, w->cl->launch_nice);
+		sound_threads_reset(w->cl);
+	}
 	if (w->cl && w->cl->boost.state == BOOST_ON) {
 		w->cl->boost.state = BOOST_DONE;
 		launch_boosts.gone++;
@@ -2498,6 +2690,18 @@ static void dump_stats(void)
 		if (clients[i])
 			LOG("  client %s pid %d rss %ld K dropped %u", clients[i]->name, clients[i]->pid,
 			    rss_kb(clients[i]->pid), clients[i]->dropped);
+	LOG("  sound: %s, %u guest blocks mixed, %u dropped (queue full), %u gaps, %u late ticks"
+	    " (max %u ms), %u resyncs, device %u written %u refused",
+	    quadra_pcm >= 0 ? "Quadra speaker" : sound.fd >= 0 ? "QEMU bridge" : "no output",
+	    sound.st.mixed, sound.st.full, sound.st.gaps, sound.st.late, sound.st.max_late,
+	    sound.st.resync, sound.st.written, sound.st.refused);
+	errno = 0;
+	int held = getpriority(PRIO_PROCESS, 0);
+	LOG("  sound priority: %s, desk nice %d (at start %d, now %d), %u raised, %u dropped,"
+	    " %u without a tick thread",
+	    sound_priority_enabled(now_ms()) && desk_held_nice <= DESK_NICE ? "on" : "off",
+	    desktop_nice, desk_held_nice, held == -1 && errno ? 0 : held, sound_rungs.raised,
+	    sound_rungs.dropped, sound_rungs.no_tick);
 	LOG("  launch boosts: %u started, %u shown, %u timed out, %u closed unshown, %u switched off",
 	    launch_boosts.started, launch_boosts.shown, launch_boosts.timeout, launch_boosts.gone, launch_boosts.off);
 }
@@ -2654,7 +2858,7 @@ int desk_server_main(int argc, char **argv)
 			if (timeout < 0 || t < timeout) timeout = t;
 		}
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
-		timeout = input_timeout(now, launch_boost_timeout(now, timeout));
+		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
 		/* Service physical events before reaping children, reading
@@ -2704,6 +2908,8 @@ int desk_server_main(int argc, char **argv)
 		/* Reuse the checkpoint's clock read unless it handled input. */
 		now = input_checkpoint(pf + 1, &input_checked);
 		remote_started();
+		/* A block already due goes out before compositing (desk_audio.h). */
+		if (sound_due(now)) sound_tick(now);
 		wm_tick(now);
 		now = input_checkpoint(pf + 1, &input_checked);
 		users_tick(now);
@@ -2719,6 +2925,7 @@ int desk_server_main(int argc, char **argv)
 		Client *c = wm_wins[i]->cl;
 		if (!c || !c->manage_nice) continue;
 		mac_priority(wm_wins[i], c->launch_nice);
+		sound_threads_reset(c);
 		if (c->boost.state == BOOST_ON) launch_boost_reset_threads(c);
 	}
 	remote_apply(0);

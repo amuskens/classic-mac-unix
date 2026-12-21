@@ -172,6 +172,11 @@ extern bool NubusPassthroughActive(void);
 static bool nap_enabled, input_wait_enabled, quiet_enabled;
 // m68k normally aligns longs to two bytes. Linux futex words require four.
 alignas(4) static uint32 nap_waiting, nap_generation;
+// MacboxSoundWait: 1 while the Mac thread waits for the next tick with
+// a sound playing. The counters are read by SoundReport (audio_macbox.cpp).
+alignas(4) static uint32 sound_waiting;
+bool sound_wait_enabled;
+uint32 sound_wait_count, sound_wait_timeouts, sound_wait_ready;
 static uint32 nap_count, foreground_waits, quiet_waits, idle_batches, idle_periods;
 static void background_idle(M68kRegisters *r);
 // opening documents across Macs (opendoc_macbox.cpp): the _Launch patch's
@@ -536,10 +541,10 @@ uint32 macbox_tick_count(void) { return tick_heartbeat; }
 
 // Linux/m68k syscall ABI. On this path the expected result is a timeout.
 // Return negative errno directly, avoiding a TLS lookup on every timeout.
-static inline long idle_futex(long op, uint32 value, const int64 *until = NULL)
+static inline long futex_on(uint32 *word, long op, uint32 value, const int64 *until = NULL)
 {
 	register long d0 asm("d0") = __NR_futex_time64;
-	register long d1 asm("d1") = (long)&nap_waiting;
+	register long d1 asm("d1") = (long)word;
 	register long d2 asm("d2") = op;
 	register long d3 asm("d3") = value;
 	register long d4 asm("d4") = (long)until;
@@ -548,6 +553,10 @@ static inline long idle_futex(long op, uint32 value, const int64 *until = NULL)
 	asm volatile("trap #0" : "+d"(d0) : "d"(d1), "d"(d2), "d"(d3),
 	             "d"(d4), "d"(d5), "a"(a0) : "cc", "memory");
 	return d0;
+}
+static inline long idle_futex(long op, uint32 value, const int64 *until = NULL)
+{
+	return futex_on(&nap_waiting, op, value, until);
 }
 
 bool MacboxLongWait(void)
@@ -560,9 +569,50 @@ bool MacboxLongWait(void)
 void MacboxWakeOnInput(void)
 {
 	__atomic_add_fetch(&nap_generation, 1, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&sound_waiting, __ATOMIC_ACQUIRE) &&
+	    __atomic_exchange_n(&sound_waiting, 0, __ATOMIC_ACQ_REL))
+		futex_on(&sound_waiting, FUTEX_WAKE_PRIVATE, 1);
 	if (!__atomic_load_n(&nap_waiting, __ATOMIC_ACQUIRE)) return;
 	__atomic_store_n(&nap_waiting, 0, __ATOMIC_RELEASE);
 	idle_futex(FUTEX_WAKE_PRIVATE, 2);
+}
+
+// While a sound plays, SynchIdleTime with no event pending used to take
+// Basilisk's fixed 10 ms sleep (about 20 ms with the 100 Hz kernel's
+// rounding), with the Mac's interrupts masked throughout: ticks merged
+// and the Sound Manager lost about ten blocks a second. Instead sleep
+// until the tick thread posts the next 60 Hz interrupt; the EmulOp's
+// return then delivers it. The deadline is absolute (no jiffy rounding)
+// and only a failsafe: two periods. Input wakes the wait as well.
+// Only at task level with the caller's interrupts enabled, where the
+// return can take the interrupt; elsewhere a pending tick would end every
+// wait at once. Returns false when not eligible or when the off switch is
+// set (MACBOX_SOUND_WAIT=0 or /etc/macbox/no-sound-wait): Basilisk then
+// sleeps as before.
+bool MacboxSoundWait(M68kRegisters *r)
+{
+	if (!sound_wait_enabled || snapshot_emulop_depth != 1 || (uint32)r < 2 ||
+	    (uint32)r >= RAMSize || (ReadMacInt16((uint32)r - 2) & 0x0700)) return false;
+	__atomic_store_n(&sound_waiting, 1, __ATOMIC_SEQ_CST);
+	// Paired with the tick thread's post-then-test: one of the two
+	// always sees the other's write.
+	if (__atomic_load_n(&InterruptFlags, __ATOMIC_SEQ_CST)) {
+		__atomic_store_n(&sound_waiting, 0, __ATOMIC_RELAXED);
+		sound_wait_ready++;
+		return true;
+	}
+	static TickDeadline deadline;	// the Mac thread's own
+	deadline.set(mono_ns() + 2 * TICK_PERIOD_NS);
+	long n = futex_on(&sound_waiting, FUTEX_WAIT_BITSET_PRIVATE, 1, deadline.time64);
+	__atomic_store_n(&sound_waiting, 0, __ATOMIC_RELEASE);
+	sound_wait_count++;
+	if (n == -ETIMEDOUT) sound_wait_timeouts++;
+	else if (n && n != -EAGAIN && n != -EINTR) {
+		sound_wait_enabled = false;
+		errno = -n;
+		perror("macbox: disabling the sound wait");
+	}
+	return true;
 }
 
 // IdleTime runs with virtual interrupts masked. Leave VBL pending for
@@ -665,6 +715,9 @@ static void *tick_func(void *arg)
 	sigemptyset(&set);
 	sigaddset(&set, SIG_TICK_KICK);
 	pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+	// desk finds this thread by name to raise it with the Mac's sound
+	// (desktop/src/mac_priority.h). PR_SET_NAME passes the sandbox.
+	prctl(PR_SET_NAME, "macbox-tick", 0, 0, 0);
 
 	// Mac clock: read the local time once here, then advance it with the
 	// monotonic clock, so this thread never calls localtime() (which would
@@ -769,6 +822,15 @@ static void *tick_func(void *arg)
 		                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
 			idle_futex(FUTEX_WAKE_PRIVATE, 1);
 			continue; // EmulOp's return delivers the pending interrupt
+		}
+		// A Mac playing sound waits in MacboxSoundWait for this post.
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		uint32 one = 1;
+		if (__atomic_load_n(&sound_waiting, __ATOMIC_RELAXED) &&
+		    __atomic_compare_exchange_n(&sound_waiting, &one, 0, false,
+		                                __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+			futex_on(&sound_waiting, FUTEX_WAKE_PRIVATE, 1);
+			continue; // as above
 		}
 		// Publish before testing IPL. The kernel, paravirtual SR patches
 		// and EmulOp trampoline all test pending after lowering the mask.
@@ -1563,6 +1625,9 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	extern int macbox_ether_stats(char *buf, int size);	// net_macbox.cpp
 	n = macbox_ether_stats(buf, sizeof buf);
 	write(2, buf, n);
+	extern int SoundReport(char *buf, int size);	// audio_macbox.cpp
+	n = SoundReport(buf, sizeof buf);
+	if (n > 0) write(2, buf, n < (int)sizeof buf ? n : (int)sizeof buf - 1);
 	for (int i = 0; i < 8; i++) {
 		n = snprintf(buf, sizeof buf, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
 		write(2, buf, n);
@@ -1953,6 +2018,11 @@ int main(int argc, char **argv)
 	quiet_enabled = input_wait_enabled && pending_ticks.elapsed && (!quiet || strcmp(quiet, "0"));
 	nap_enabled = input_wait_enabled && background_nap_wanted(restored, local_app, nap);
 	if (nap_enabled) printf("macbox: background idle suspension enabled (120 ms limit)\n");
+	// While a sound plays, wait for the next tick rather than 10 ms
+	// (MacboxSoundWait). Off: MACBOX_SOUND_WAIT=0 or /etc/macbox/no-sound-wait.
+	const char *sound_wait = getenv("MACBOX_SOUND_WAIT");
+	sound_wait_enabled = desk_window_mode && (!sound_wait || strcmp(sound_wait, "0")) &&
+		access("/etc/macbox/no-sound-wait", F_OK) != 0;
 
 	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,
 	// 8 MB of address space, too much on a 10 MB machine). Its sleep can be
