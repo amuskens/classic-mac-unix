@@ -146,6 +146,10 @@ extern void PtyInstallDriver(void);
 // Remote Toolbox (rtb_macbox.cpp): .LinuxToolbox driver, EMUL_OPs 0x71E8-0x71EC
 extern bool RtbEmulOp(uint16 opcode, M68kRegisters *r);
 extern void RtbInstallDriver(void);
+// PDF Printer bridge (print_macbox.cpp): .LinuxPrint driver, EMUL_OPs 0x71ED-0x71EE
+extern bool PrintEmulOp(uint16 opcode, M68kRegisters *r);
+extern void PrintInstallDriver(void);
+extern void PrintPrepare(void);
 extern void SoundInstallDriver(void);
 extern void SoundSignIn(M68kRegisters *);
 extern void SoundDefault(uint32);
@@ -195,7 +199,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	// Keep the common timer, disk and interrupt path to a single dispatch.
 	if ((uint16)opcode >= M68K_EMUL_OP_MAX &&
 	    (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||
-	     OpenDocEmulOp((uint16)opcode, r))) {
+	     PrintEmulOp((uint16)opcode, r) || OpenDocEmulOp((uint16)opcode, r))) {
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -203,6 +207,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	if ((uint16)opcode == M68K_EMUL_OP_INSTALL_DRIVERS) {
 		PtyInstallDriver();
 		RtbInstallDriver();				// Remote Toolbox
+		PrintInstallDriver();			// PDF Printer bridge
 		SoundInstallDriver();
 	}
 	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 1)
@@ -1946,6 +1951,9 @@ int main(int argc, char **argv)
 	// Everything that needs root is done: become the --user for good
 	// (before snapshot_resume: a snapshot's open files are reopened as the user)
 	MacboxDropPrivileges();
+	// The print service's sockets: as the user (macprintd reads the uid
+	// with SO_PEERCRED), before seccomp refuses socket(AF_UNIX)
+	PrintPrepare();
 	// rlimits, seccomp (docs/sandbox.md). With the kernel's TRAP redirection
 	// a TRAP #0 in Mac RAM/ROM never reaches the system-call entry, so the
 	// filter needs no instruction-pointer check (which would also turn off

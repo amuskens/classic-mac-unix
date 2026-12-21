@@ -1499,8 +1499,10 @@ bool RtbEmulOp(uint16 opcode, M68kRegisters *r)
 	return true;
 }
 
-// Called right after Basilisk's InstallDrivers (and .LinuxPTY's)
-static int InstallMacDriver(const uint8 *driver, unsigned size, const char *name, uint32 *address)
+// Called right after Basilisk's InstallDrivers (and .LinuxPTY's). Also used
+// by the .LinuxPrint driver (print_macbox.cpp); the DCE's flags are the
+// driver header's first word.
+int InstallMacDriver(const uint8 *driver, unsigned size, const char *name, uint32 *address)
 {
 	M68kRegisters r;
 	r.d[0] = size;
@@ -1533,7 +1535,7 @@ static int InstallMacDriver(const uint8 *driver, unsigned size, const char *name
 	Execute68kTrap(0xa029, &r);		// HLock()
 	uint32 dce = ReadMacInt32(r.a[0]);
 	WriteMacInt32(dce + dCtlDriver, drvr);
-	WriteMacInt16(dce + dCtlFlags, RtbDriverFlags);
+	WriteMacInt16(dce + dCtlFlags, (driver[0] << 8) | driver[1]);
 	if (address) *address = drvr;
 	fprintf(stderr, "macbox: %s driver installed, unit %d (refNum %d)\n", name, unit, ~unit);
 	return unit;
