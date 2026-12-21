@@ -105,8 +105,9 @@ than 256 rectangles), which has not occurred.
 * **Damage.** A client sends `DESK_DAMAGE` with a rectangle in its window;
   the server repaints that rectangle of the screen, which copies only the
   visible parts of the window.
-* **Moving windows** works as in System 7: a dotted outline follows the
-  pointer, and the window moves when the button is released (one repaint of
+* **Moving windows** works as in System 7.5: a gray (dotted) outline of the
+  window's outer frame follows the pointer, without a separate title bar
+  line, and the window moves when the button is released (one repaint of
   the old and new rectangles). Live dragging would repaint the window and what
   it uncovers 20-60 times a second, which a 68030 cannot do at 640x480. The
   outline saves the pixels under it and is taken off and put back by any
@@ -379,8 +380,9 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   the Mac that loses the front gets key-up and button-up for what it had
   down. The server counts the key, button and move events it sends to each
   window (`deskstat -u`).
-* **Application menu.** The right end of the bar names the front
-  window. The menu lists Macs first, then other windows, each group in
+* **Application menu.** The right end of the bar shows only an icon, as
+  in System 7, so 640-pixel screens keep room for application menus. The
+  menu checks the front window and lists Macs first, then other windows, each group in
   opening order. Choose a window to bring it forward. Command-Tab steps
   through this list and Command-Shift-Tab goes back. The desktop consumes
   the Tab and hands the clipboard to the Mac brought forward. A host OS
@@ -797,6 +799,7 @@ does not by itself establish that a MacBox is using it.
 | Select items | Arrow keys, Shift-click, Command-A for all, Escape to clear |
 | Resize | Drag the overlapping squares in the lower-right corner of a folder, Terminal or text window. Drag the scroll thumb in a folder to browse its contents. |
 | Spring-loaded folders | Drag over a background Finder window to raise it. Hold over a folder or either Trash icon for about a second. The target highlights, flashes twice and opens. Keep dragging to browse deeper. Release to drop or press Escape to cancel. Temporary windows close when the drag ends, except for the destination. |
+| Drag feedback | Dotted outlines of each selected icon and its name follow the pointer (up to six items with names, twelve icons without). A folder window that would receive the drop shows a frame inside its edge. Option shows a + badge (copy), Command-Option an arrow badge (alias). Releasing where nothing can take the items, such as over a Mac window or the menu bar, zooms the outlines back. |
 | Move or copy | Drag between folders on the same filesystem to move, drag across filesystems or Option-drag to copy, Command-D to duplicate. Use Command-X to cut or Command-C to copy one or more items, then Command-V to paste. Cut leaves each original in place until pasted. |
 | Arrange icons | Drag to a free spot in icon view. Special > Clean Up resets positions. |
 | Make an alias | Drag a Mac application, MacBox profile or installed `.macapp` launcher onto the desktop or into Applications to create an alias. The original stays in place. Command-L makes an alias in the current folder. |
@@ -1235,6 +1238,10 @@ Dock only when a window overlaps it, keep it visible, or use the default
 behavior. Save stores the choice for your account.
 
 Move the pointer or drag an item to the bottom edge to reveal the Dock.
+With effects on, a hidden Dock slides up over about 150 ms and slides
+back down when the pointer leaves; each frame repaints only the Dock's
+columns. The launch bounce follows the clock, so a busy machine skips
+frames instead of slowing the hop.
 Move up away from the Dock to hide it again. A Dock icon's menu,
 Command-Option-D or F12 switches between always visible and the last
 hiding mode for the current session.
@@ -1276,7 +1283,12 @@ restore it on its original Space. Click Trash at the far right to open it,
 or drag selected Finder items onto it to move them to Trash.
 
 Press F9 or click Window Overview in the Dock. The menu bar and Dock hide
-while windows spread into application groups. The top strip starts with
+while windows spread into application groups. The transition eases in
+and out and its length comes from the Speed setting (eight frame
+periods). Window images draw up to 60 frames a second and take their
+position from the clock, so slow frames skip ahead. If the machine falls
+behind twice running, the transition draws fewer frames and then
+switches to outlines for the rest of that run. The top strip starts with
 four Spaces. The larger previews below belong to the current Space and
 include minimized windows. Finder folders and Terminal windows each form
 a group. Other windows group by their displayed application name. A MacBox
@@ -1308,8 +1320,9 @@ To boot a complete System Folder or an existing HFS disk directly into
 a Space, see [Boot a whole Mac](boot-macbox.md).
 
 Click the small diagonal arrows next to the close box on a MacBox title
-bar. In an integrated app such as Photoshop, use the button immediately
-left of the application switcher at the right end of the menu bar.
+bar. In an integrated app such as Photoshop, use the raised button with
+two arrows immediately left of the Application menu icon at the right
+end of the menu bar.
 Control–Command–F works from either kind of MacBox.
 
 The window outline expands and the Mac gets a Space of its own. The
