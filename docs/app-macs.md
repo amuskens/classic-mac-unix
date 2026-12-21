@@ -64,9 +64,19 @@ Measured in QEMU (System 7.5.3, Quadra ROM):
   happen while it runs.
 - macbox checks these once a second from the 1 Hz interrupt
   (`appmac_second`). After it has seen the application running (front,
-  with a menu bar), two samples in a row with both lists NIL end macbox as
-  a Mac Shut Down: exit status 80 (`MACBOX_EXIT_SHUTDOWN`), which
-  macbox-app reports as "SimpleText quit".
+  with a menu bar, and at an idle point of its event loop), two samples in
+  a row with both lists NIL end macbox as a Mac Shut Down: exit status 80
+  (`MACBOX_EXIT_SHUTDOWN`), which macbox-app reports as "SimpleText quit".
+- Both lists are also NIL while the Process Manager starts the
+  application, until it calls `InitMenus` and opens its first window. On
+  a 16 MHz 68030 (Snow, SE/30) that gap lasted seconds, and a menu bar
+  alone, from stale low memory before the System set it, had already
+  counted as "running": every cold launch of a 2 MB SimpleText Mac ended
+  as "quit" before its snapshot. So "running" now waits for the first idle
+  point (`appmac_idle`, from the `SynchIdleTime` patch). Before it, a quit
+  needs 120 samples in a row, so an application that dies while starting
+  still ends the Mac. With `idlewait` off there are no idle points and the
+  menu bar alone counts, as before.
 
 ## 2. Snapshot of the running application
 

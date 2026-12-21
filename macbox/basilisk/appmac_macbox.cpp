@@ -20,6 +20,18 @@
  *  these: after the application has been seen running, two samples in a row
  *  with both NIL end the Mac like a Shut Down (MACBOX_EXIT_SHUTDOWN).
  *
+ *  "Running" means an application with a menu bar has reached its event
+ *  loop (an idle point, SynchIdleTime). Both lists are also NIL while the
+ *  Process Manager starts the application, until it calls InitMenus and
+ *  opens its first window; on a 16 MHz 68030 that takes seconds, and the
+ *  low-memory globals can hold stale values before the System has set them
+ *  (Snow, SE/30: "running" was logged before the boot blocks were read).
+ *  Taking a menu bar alone as "running" ended a 2 MB SimpleText Mac as
+ *  quit during its launch, every time. Until the first idle point, a quit
+ *  needs LAUNCH_QUIT_SECS samples in a row, so an application that dies
+ *  before its event loop still ends the Mac, only later. Without idlewait
+ *  there are no idle points, and the menu bar alone counts, as before.
+ *
  *  GPL v2, like the Basilisk II code it is linked with.
  */
 
@@ -96,10 +108,25 @@ void appmac_disk_read(void *buf, loff_t pos, size_t length)
 	memcpy(b + 0x1a, app_name, app_name[0] + 1);
 }
 
+// An application with a menu bar reached its event loop (main_macbox.cpp,
+// after each top-level idle EMUL_OP)
+static bool idle_seen;
+
+void appmac_idle(void)
+{
+	if (!idle_seen && app_name[0] && ReadMacInt32(0xa1c) && ReadMacInt8(0x910))
+		idle_seen = true;
+}
+
+// A launch that has not reached its event loop yet: so many seconds of no
+// menu bar and no window end the Mac (the Process Manager's "press Restart
+// or Shut Down" screen after an application that died while starting)
+#define LAUNCH_QUIT_SECS 120
+
 // Once a second, from the 1 Hz interrupt (Mac thread, inside an EMUL_OP)
 void appmac_second(void)
 {
-	static bool seen;
+	static bool seen, launched;
 	static int gone;
 	app_init();
 	if (!app_name[0]) return;
@@ -111,13 +138,29 @@ void appmac_second(void)
 		// have one: it is the first process). A shell that launches its
 		// application at once, such as the Linux Toolbox agent of a private
 		// Mac, may be in front for less than one of these samples.
-		if (menus && (front || ReadMacInt8(0x910))) {
+		bool menu_bar = menus && (front || ReadMacInt8(0x910));
+		if (menu_bar && (idle_seen || !PrefsFindBool("idlewait"))) {
 			seen = true;
+			gone = 0;
 			struct timespec t;
 			clock_gettime(CLOCK_MONOTONIC, &t);
 			printf("macbox: startup application %s running (%.1f s after start)\n",
 			       appmac_name(), t.tv_sec + t.tv_nsec / 1e9 - t_start);
+			return;
 		}
+		if (menu_bar)
+			launched = true;
+		// Still starting: only a long absence counts as a quit
+		if (launched && front && !menus && !windows) {
+			if (++gone >= LAUNCH_QUIT_SECS) {
+				printf("macbox: startup application %s quit before its event loop "
+				       "(%d s without a menu bar or window); shutting the Mac down\n",
+				       appmac_name(), gone);
+				fflush(stdout);
+				MacboxQuit(MACBOX_EXIT_SHUTDOWN);
+			}
+		} else
+			gone = 0;
 		return;
 	}
 	if (front && !menus && !windows) {

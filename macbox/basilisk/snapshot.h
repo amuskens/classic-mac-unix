@@ -86,5 +86,6 @@ int snapshot_open_private(const char *path, bool create_new, std::string &why);
 // appmac_macbox.cpp (docs/app-macs.md)
 const char *appmac_name(void);		// the startupapp pref, or NULL
 bool appmac_in_front(void);		// CurApName is the startup application
+void appmac_idle(void);			// at each top-level idle point
 
 #endif
