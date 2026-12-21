@@ -75,4 +75,31 @@ static inline unsigned tick_periods_due(int64_t now, int64_t &next,
 	}
 	return count;
 }
+// How many whole 60 Hz periods an idle wait may cover before the next
+// Time Manager deadline (timer.cpp, MacboxIdlePeriods). Feed it each
+// active task's time to its wakeup, split as whole seconds and leftover
+// nanoseconds the way two timespecs subtract. A task that is already due
+// limits nothing: it runs at the next 60 Hz service whatever the wait
+// does. On the Quadra one task in every Finder-launched Mac was always
+// 30 to 520 ms overdue at the idle point, and counting it kept every
+// background pause and every foreground batch at zero
+// (docs/quadra-speed.md). No 64-bit multiply or divide on this path.
+struct IdleDeadline {
+	int32_t first = -1;	// ns to the earliest future deadline, -1 for none
+
+	void task(int64_t sec, int32_t nsec)
+	{
+		if (sec > 1) return;		// two seconds or more: limits nothing
+		if (sec < -1) return;		// long overdue
+		int32_t ns = (int32_t)sec * 1000000000 + nsec;	// within +-2e9
+		if (ns <= 0) return;		// due now or overdue
+		if (first < 0 || ns < first) first = ns;
+	}
+	unsigned periods(unsigned maximum, int32_t period) const
+	{
+		if (first < 0) return maximum;
+		while (maximum > 1 && first < (int32_t)maximum * period) --maximum;
+		return maximum;
+	}
+};
 #endif

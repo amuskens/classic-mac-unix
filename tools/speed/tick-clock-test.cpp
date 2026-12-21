@@ -132,6 +132,45 @@ int main()
 		assert(background_nap_periods(false, budget) == (budget >= 7 ? 1 : 0));
 	}
 
+	// The next Time Manager deadline bounds an idle wait. A task that is
+	// already due limits nothing: it runs at the next 60 Hz service. The
+	// Quadra's Finder-launched Macs always had one 30 to 520 ms overdue,
+	// which held every pause at zero (docs/quadra-speed.md).
+	{
+		const int32_t P = 16625000;
+		IdleDeadline none;
+		assert(none.periods(7, P) == 7 && none.periods(9, P) == 9);
+		IdleDeadline overdue;
+		overdue.task(0, -39000000);
+		overdue.task(-1, 480000000);		// 520 ms late, as two timespecs subtract
+		overdue.task(0, 0);			// due now
+		overdue.task(-5, 0);			// long overdue
+		assert(overdue.periods(7, P) == 7);
+		assert(background_nap_periods(true, overdue.periods(7, P)) == 6);
+		// The earliest future deadline wins, overdue ones beside it or not.
+		IdleDeadline mixed;
+		mixed.task(0, -31000000);
+		mixed.task(0, 90000000);		// 90 ms: five whole periods
+		mixed.task(0, 200000000);
+		assert(mixed.periods(9, P) == 5);
+		assert(background_nap_periods(true, mixed.periods(7, P)) == 4);
+		// A deadline inside the next period still allows a single one.
+		IdleDeadline soon;
+		soon.task(0, 5000000);
+		assert(soon.periods(7, P) == 1 && background_nap_periods(true, soon.periods(7, P)) == 0);
+		// Across a second boundary, and far away.
+		IdleDeadline split;
+		split.task(1, -950000000);		// 50 ms
+		assert(split.periods(9, P) == 3);
+		IdleDeadline far;
+		far.task(2, 0);
+		far.task(INT64_C(1) << 40, 0);
+		assert(far.periods(9, P) == 9);
+		IdleDeadline second;
+		second.task(1, 999999999);		// just under 2 s
+		assert(second.periods(9, P) == 9);
+	}
+
 	// The VBL queue runs once for each period of an idle pause, and once
 	// for any number of ticks that piled up behind a busy Mac.
 	{
