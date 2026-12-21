@@ -96,10 +96,12 @@ write_run() { # name: atomically replace $run/name with stdin
 } | write_run macbox.env || note "cannot write $run/macbox.env"
 # 16 greys on the Duo's GSC panel: macfb does not set the grayscale flag
 # for it, so the desktop would use the 16-colour palette (docs/duo-230.md,
-# "Screen"). Deeper or 1-bit screens do not need it.
+# "Screen"). Deeper or 1-bit screens do not need it, and neither does a
+# monitor on a MiniDock: macfb names any Duo 230 screen outside NuBus slot
+# space "GSC", so the panel is told apart by its 640x400 size.
 # DESK_NO_INDEX=1: S49desktop leaves deskindex out of the session.
 {
-    case $class:$fbbpp in duo*:4|duo*:8) echo "DESK_GRAYSCALE=1";; esac
+    case $class:$fbbpp:$fbname:$fbsize in duo*:4:GSC:640x400|duo*:8:GSC:640x400) echo "DESK_GRAYSCALE=1";; esac
     [ "$desk_index" = 1 ] || echo "DESK_NO_INDEX=1"
 } | write_run desk.env || note "cannot write $run/desk.env"
 echo "  machine: $class ($model), $cpu, FPU $hasfpu, ${mem} MB, screen ${fbsize:-none}x${fbbpp:-?}"

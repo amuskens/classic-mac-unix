@@ -4,7 +4,8 @@
 #   tools/overnight/test-s05.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-docker run --rm -i -v "$PWD/rootfs/etc/init.d/S05machine:/S05:ro" alpine sh -s <<'SH'
+docker run --rm -i -v "$PWD/rootfs/etc/init.d/S05machine:/S05:ro" \
+    -v "$PWD/rootfs/usr/sbin/copland-overnight:/overnight:ro" alpine sh -s <<'SH'
 set -u
 fails=0
 check() { if eval "$2"; then echo "PASS: $1"; else echo "FAIL: $1"; fails=$((fails + 1)); fi; }
@@ -78,11 +79,33 @@ COPLAND_TEST_ROOT=/t/d12 sh /S05 > /dev/null 2>&1
 check "12 MB Duo: no console Mac, 2 MB app Macs, one at a time" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
 check "12 MB Duo: no Finder indexer" 'grep -qx DESK_NO_INDEX=1 /t/d12/run/copland/desk.env'
 check "12 MB Duo: no print service or AppleTalk printers" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 0 ]'
+check "12 MB Duo: 16 greys on the GSC panel" 'grep -qx DESK_GRAYSCALE=1 /t/d12/run/copland/desk.env'
+mk /t/dk "PowerBook Duo 230" 68030 none 9 8 640x480 "Generic NuBus" k
+COPLAND_TEST_ROOT=/t/dk sh /S05 > /dev/null 2>&1
+check "Duo on a MiniDock monitor: no grey override" '! grep -q DESK_GRAYSCALE /t/dk/run/copland/desk.env'
+mk /t/dg "PowerBook Duo 230" 68030 none 9 8 640x480 "GSC" l
+COPLAND_TEST_ROOT=/t/dg sh /S05 > /dev/null 2>&1
+check "Duo, MiniDock monitor that macfb calls GSC: no grey override" '! grep -q DESK_GRAYSCALE /t/dg/run/copland/desk.env'
 mk /t/i20 "IIcx" 68030 68882 17 16 640x480 "Generic NuBus" m
 COPLAND_TEST_ROOT=/t/i20 sh /S05 > /dev/null 2>&1
 check "20 MB IIcx: console Mac 4 MB, app Macs 2 MB, one at a time" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
 check "20 MB IIcx: Finder indexer kept" '! grep -q DESK_NO_INDEX /t/i20/run/copland/desk.env'
 check "20 MB IIcx: print services kept" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 1 ]'
+
+# copland-overnight's FPU gate, on its own (machine() as the harness has it)
+gate() { # FPU fpu_less_apps macbox-file
+    printf 'FPU=%s\n' "$1" > /t/machine
+    sed -n '/^fpu_ok=1 fpu_why=/,/^fi$/p' /overnight | sed 's#/usr/bin/macbox#'"$3"'#' > /t/gate.sh
+    ( machine() { awk -F= -v k="$1" '$1 == k { print $2; exit }' /t/machine; }
+      fpu_less_apps=$2; . /t/gate.sh; [ -n "$fpu_ok" ] )
+}
+echo "plain macbox" > /t/mb-old; echo "x MACBOX_FPU y" > /t/mb-new
+check "gate: FPU present runs Macs" 'gate yes auto /t/mb-old'
+check "gate: no FPU, old MacBox: no Macs" '! gate no auto /t/mb-old'
+check "gate: no FPU, MacBox with MACBOX_FPU: Macs" 'gate no auto /t/mb-new'
+check "gate: no FPU, fpu_less_apps=yes: Macs" 'gate no yes /t/mb-old'
+check "gate: no FPU, fpu_less_apps=no: no Macs" '! gate no no /t/mb-new'
+check "gate: the harness has the gate" 'grep -q "^fpu_ok=1 fpu_why=" /overnight'
 
 mk /t/o "Quadra 800" 68040 68040 128 8 800x600 "DAFB" f
 echo "root=x copland.noprovision" > /t/o/proc/cmdline

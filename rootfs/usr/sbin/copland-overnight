@@ -57,6 +57,10 @@ soak_cycles=$(num "$(cget soak_cycles 0)" 0)
 reboot_duo=$(cget reboot_duo no)
 tests=$(cget tests identity,boot,desk,ssh,apps,idle,sound,wifi,soak)
 app=$(cget app SimpleText)
+# Macs on a Mac without an FPU (the Duo 230, docked in a MiniDock or not):
+# auto = only with a MacBox that hides the FPU from Mac OS when the host
+# has none (macbox/no-fpu-host, which reads MACBOX_FPU); yes = always; no = never
+fpu_less_apps=$(cget fpu_less_apps auto)
 case $push in *[!A-Za-z0-9.:-]*) push=;; esac
 case $stop_at in [0-2][0-9]:[0-5][0-9]) ;; *) stop_at=;; esac
 case $app in ''|-*|*[!A-Za-z0-9_-]*) app=SimpleText;; esac
@@ -305,7 +309,21 @@ app_launch() { # (background) one launch through desk-app, as the session user
     rm -f "$applog"
     as_user "exec desk-app $app" > /dev/null 2>&1 < /dev/null &
 }
+# Can this image's MacBox run a Mac here? On a Mac without an FPU, the
+# Mac OS in MacBox still believes it has one and can loop on F-line traps
+# at 100% CPU (docs/duo-230.md, "FPU"). Decided once: the grep reads all
+# of macbox, seconds on a 68030.
+fpu_ok=1 fpu_why=
+if [ "$(machine FPU)" = no ]; then
+    case $fpu_less_apps in
+        yes) ;;
+        no) fpu_ok= fpu_why="no FPU (fpu_less_apps=no)";;
+        *) grep -q MACBOX_FPU /usr/bin/macbox 2>/dev/null ||
+               fpu_ok= fpu_why="no FPU, and this MacBox cannot hide the FPU from Mac OS (needs macbox/no-fpu-host; fpu_less_apps=yes runs it anyway)";;
+    esac
+fi
 apps_possible() {
+    [ -n "$fpu_ok" ] || { echo "$fpu_why"; return 1; }
     [ -n "$desk_ok" ] || { echo "no desktop"; return 1; }
     [ -n "$user" ] && [ "$user" != root ] || { echo "no session user"; return 1; }
     [ -f /etc/macbox/ROM ] || { echo "no Mac ROM on this card"; return 1; }
