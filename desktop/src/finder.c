@@ -2551,7 +2551,7 @@ static void drag_image(View *v, int pressed)
 		if (!i->selected) continue;
 		Rect r = cell(v, k), parts[2];
 		int np = 1;
-		if (r.y1 <= heading() && v != views) continue;
+		if (v != views && r.y1 <= heading(v)) continue;
 		if (r.y0 >= v->win->s.h) continue;
 		char label[256], name[256];
 		finder_fit(name, display_name(i, label), r.x1 - r.x0 - 9);
