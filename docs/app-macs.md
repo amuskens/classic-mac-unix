@@ -414,6 +414,107 @@ instructions executed, not a real Mac), guest seconds from the start of
 In both modes a document in `~/Mac` opens in SimpleText, and Command-Q ends
 SimpleText, the Mac and `macbox-local`.
 
+## Private Mac snapshots
+
+A private Mac now usually resumes from a snapshot instead of booting.
+Its disk is persistent: every session ends with writes, so a snapshot
+taken once would soon be stale. Instead, when a session of an `app` or
+`installed` launch ends, `macbox-local` starts itself again in the
+background (`--warm`, in its own session):
+
+1. It copies the installation's disk (`disk/system.delta`) to
+   `disk/boot.delta` as the user, with `macbox --overlay-copy`, which
+   copies only the blocks in use. BusyBox `cp` would write out the whole
+   sparse file. It records the identity of `system.delta`: inode, size,
+   mtime and ctime.
+2. It boots that copy out of sight (`MACBOX_PRELOAD`, `nice 10`, at most
+   120 s) with the same settings, the same startup application and the
+   same instance. When the agent (or, with **Start with the Finder**, the
+   Finder) has been idle for 2 s, macbox takes an in-place snapshot
+   (`--snapshot-in-place`, [snapshots.md](snapshots.md#5-copy-on-write-disk-overlay-disk_overlaycpp))
+   to `warm/Boot.msnap` and exits. No layer is written: the copy stays the
+   snapshot's disk and carries its id in the header.
+3. It writes the root-owned `warm.ready` last: the settings, the Finder
+   choice, the identity of `system.delta` and that of `boot.delta`.
+
+The next launch reads and deletes `warm.ready`. If everything in it still
+holds, the launch renames `system.delta` to `prev.delta` and `boot.delta`
+to `system.delta`, and passes `--restore-in-place warm/Boot.msnap`. The
+Mac resumes where the agent was waiting, and `mactool launch` starts the
+application as before. Nothing is copied at launch. When the session ends,
+`prev.delta` and the snapshot are deleted and the next hidden boot starts.
+The swap is safe because `boot.delta` holds everything `system.delta` held
+plus the writes of the hidden boot.
+
+The snapshot is discarded, and the Mac boots as before, when:
+
+- the MacBox settings or the Finder choice changed, or `system.delta`
+  changed after it was copied;
+- a launch arrives while the hidden boot is still running. The launch
+  sends SIGTERM to the hidden boot's process group (`warm.pid`), then
+  SIGKILL after 10 s, and waits for `warm.lock`. The hidden boot's macbox
+  inherits that lock, so it is free only once that Mac has exited;
+- macbox refuses the snapshot (another macbox build, ROM, base disk,
+  prefs, a damaged file, a disk without the snapshot's id). Before any
+  Mac instruction runs, `macbox-local` puts `prev.delta` back and boots
+  cold, as it does for a stale installer snapshot;
+- the installation is opened as an installer, a disk image or a CD.
+
+macbox clears the id in the delta's header on the first write after the
+restore, and when any other Mac opens the delta. The ids keep a snapshot
+from resuming on a disk that changed after it. A session that only reads,
+such as opening a document without saving, leaves the disk exactly as the
+snapshot saw it.
+
+Costs and limits:
+
+- Only Macs with 64 MB or more (`MemTotal` of at least 56 MB; the kernel
+  keeps the rest). The hidden boot also needs the Mac's RAM plus 16 MB
+  available and enough disk for the snapshot. It logs why it skipped to
+  `/var/log/macbox-box*-KEY-warm.log`.
+- A hidden boot after every session: CPU time at `nice 10`, usually while
+  the user is in another application.
+- Disk: a second copy of the installation's delta, plus the snapshot (a
+  sparse file: about the non-zero part of the Mac's RAM).
+- Root's `/etc/macbox/local-nosnapshot` turns this off.
+- The snapshot belongs to the installation, not to one application. The
+  agent waits for a launch by Mac path, so any application of the
+  installation can start from it. In shell mode the Startup Items have
+  already run when the snapshot is taken.
+- The hidden boot has not been measured on a real Mac. A Quadra boots
+  more slowly than QEMU at `-icount 6`, and the 120 s limit may need to
+  grow for the Finder.
+
+`tools/appmacs/local-snapshot-test.py` runs SimpleText through
+`macbox-local` on the desktop. QEMU q800, 64 MB, `-icount 6` (time from
+instructions executed, not a real Mac), guest seconds from the start of
+`macbox-local`:
+
+| | cold boot | resumed |
+|---|---:|---:|
+| without the Finder: the agent answers `mactool ping` | 11.1 s | 5.3 s |
+| without the Finder: SimpleText's window on the desktop | 13.1 s | 7.6 s |
+| with the Finder: the agent answers | 14.1 s | 5.3 s |
+| with the Finder: SimpleText's window | 16.5 s | 7.6 s |
+
+Of the 5.3 s, macbox spends 2.8 s starting up before it maps the
+snapshot. That part is the same for a cold boot. The hidden boot reached
+its snapshot about 10 s after it started. The snapshot of the 8 MB Mac is
+a 9.3 MB sparse file with 2.2 MB in use, and `boot.delta` used 124 KB.
+The test also checks the following:
+
+- a launch during the hidden boot stops it and boots cold (SimpleText's
+  window at 15.6 s: about 2.5 s is spent waiting for the hidden Mac to
+  exit);
+- a damaged snapshot is not resumed, and the old disk comes back;
+- changing **Start with the Finder** discards the snapshot, and the next
+  one is made with the Finder;
+- a cold boot clears the id that a resumed, read-only session left.
+
+The test mounts a 40 MB tmpfs on `/var/lib/macbox`, because the test root
+file system is too small for the hidden boot. On a hard disk install that
+folder is on the disk.
+
 ## 6. Opening documents across Macs
 
 From a built tree with QEMU, hfsutils, Retro68, the Quadra ROM and
