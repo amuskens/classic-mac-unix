@@ -1,0 +1,163 @@
+Subject: [PATCH] sched: keep no PELT load averages on a uniprocessor kernel
+
+Since 6.17 the scheduler builds its SMP code on every kernel ("sched/smp:
+Make SMP unconditional"), so a !CONFIG_SMP kernel now keeps per-entity
+load tracking (PELT): every enqueue, dequeue, tick and put_prev decays
+and sums the load, runnable and utilization averages with 64-bit
+arithmetic.  On one CPU with no cpufreq governor, no uclamp, no group
+scheduling and no energy model nothing reads them: load balancing finds
+no sched domain and returns at once, and select_task_rq is not called
+for a task that may run on one CPU only.  Before 6.17 a UP kernel did not
+build PELT at all.
+
+On a 68030 this is expensive.  In Snow's SE/30 model with Speedometer
+running in MacBox, decay_load ran 1,534 times and __update_load_avg_se
+468 times a second, and the PELT functions took about 10% of all cycles.
+
+On a !CONFIG_SMP kernel, return early from update_load_avg(),
+sync_entity_load_avg(), the rt, dl and hw averages,
+update_rq_clock_pelt() and the util_est updates.  The averages then stay
+at their initial values.
+
+"sched_pelt=on" on the command line keeps them as before (a boot-time
+switch: it is read once at early_param time and never changes).  On an
+SMP kernel sched_pelt_off() is the constant false and the code is
+unchanged.
+
+Measured in Snow (SE/30, mac_ram=16M, Speedometer 4.02 CPU test in
+MacBox, with 0112): scheduler share 27% -> 17% of cycles; CPU score
+0.040 -> 0.055 visible, 0.060 -> 0.072 minimised.
+---
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -2305,6 +2305,20 @@
+ #define sched_feat(x) (sysctl_sched_features & (1UL << __SCHED_FEAT_##x))
+ 
+ #endif /* !CONFIG_JUMP_LABEL */
++
++/*
++ * Per-entity load tracking (PELT) on a uniprocessor kernel.  Since 6.17
++ * the SMP scheduler code is built on every kernel, but with one CPU, no
++ * cpufreq governor, no uclamp and no group scheduling nothing reads the
++ * load and utilization averages.  They are not kept unless the kernel
++ * is booted with "sched_pelt=on".  An SMP kernel always keeps them.
++ */
++#ifdef CONFIG_SMP
++static __always_inline bool sched_pelt_off(void) { return false; }
++#else
++extern bool sched_up_pelt;
++static __always_inline bool sched_pelt_off(void) { return !sched_up_pelt; }
++#endif
+ 
+ extern struct static_key_false sched_numa_balancing;
+ extern struct static_key_false sched_schedstats;
+--- a/kernel/sched/pelt.h
++++ b/kernel/sched/pelt.h
+@@ -99,6 +99,8 @@
+  */
+ static inline void update_rq_clock_pelt(struct rq *rq, s64 delta)
+ {
++	if (sched_pelt_off())
++		return;
+ 	if (unlikely(is_idle_task(rq->curr))) {
+ 		_update_idle_rq_clock_pelt(rq);
+ 		return;
+--- a/kernel/sched/pelt.c
++++ b/kernel/sched/pelt.c
+@@ -343,9 +343,25 @@
+  *   load_avg and runnable_avg are not supported and meaningless.
+  *
+  */
++
++#ifndef CONFIG_SMP
++bool sched_up_pelt __ro_after_init;
++
++static int __init sched_pelt_setup(char *str)
++{
++	if (kstrtobool(str, &sched_up_pelt))
++		return -EINVAL;
++	pr_info("sched: PELT load tracking %s on this uniprocessor kernel\n",
++		sched_up_pelt ? "on" : "off");
++	return 0;
++}
++early_param("sched_pelt", sched_pelt_setup);
++#endif
+ 
+ int update_rt_rq_load_avg(u64 now, struct rq *rq, int running)
+ {
++	if (sched_pelt_off())
++		return 0;
+ 	if (___update_load_sum(now, &rq->avg_rt,
+ 				running,
+ 				running,
+@@ -372,6 +388,8 @@
+ 
+ int update_dl_rq_load_avg(u64 now, struct rq *rq, int running)
+ {
++	if (sched_pelt_off())
++		return 0;
+ 	if (___update_load_sum(now, &rq->avg_dl,
+ 				running,
+ 				running,
+@@ -403,6 +421,8 @@
+ 
+ int update_hw_load_avg(u64 now, struct rq *rq, u64 capacity)
+ {
++	if (sched_pelt_off())
++		return 0;
+ 	if (___update_load_sum(now, &rq->avg_hw,
+ 			       capacity,
+ 			       capacity,
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -4905,9 +4905,13 @@
+ /* Update task and its cfs_rq load average */
+ static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ {
+-	u64 now = cfs_rq_clock_pelt(cfs_rq);
++	u64 now;
+ 	int decayed;
+ 
++	if (sched_pelt_off())
++		return;
++	now = cfs_rq_clock_pelt(cfs_rq);
++
+ 	/*
+ 	 * Track task load average for carrying it to new CPU after migrated, and
+ 	 * track group sched_entity load average for task_h_load calculation in migration
+@@ -4954,6 +4958,8 @@
+ 	struct cfs_rq *cfs_rq = cfs_rq_of(se);
+ 	u64 last_update_time;
+ 
++	if (sched_pelt_off())
++		return;
+ 	last_update_time = cfs_rq_last_update_time(cfs_rq);
+ 	__update_load_avg_blocked_se(last_update_time, se);
+ }
+@@ -5020,7 +5026,7 @@
+ {
+ 	unsigned int enqueued;
+ 
+-	if (!sched_feat(UTIL_EST))
++	if (!sched_feat(UTIL_EST) || sched_pelt_off())
+ 		return;
+ 
+ 	/* Update root cfs_rq's estimated utilization */
+@@ -5036,7 +5042,7 @@
+ {
+ 	unsigned int enqueued;
+ 
+-	if (!sched_feat(UTIL_EST))
++	if (!sched_feat(UTIL_EST) || sched_pelt_off())
+ 		return;
+ 
+ 	/* Update root cfs_rq's estimated utilization */
+@@ -5055,7 +5061,7 @@
+ {
+ 	unsigned int ewma, dequeued, last_ewma_diff;
+ 
+-	if (!sched_feat(UTIL_EST))
++	if (!sched_feat(UTIL_EST) || sched_pelt_off())
+ 		return;
+ 
+ 	/*
