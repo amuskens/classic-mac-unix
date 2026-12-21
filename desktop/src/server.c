@@ -2678,7 +2678,11 @@ int desk_server_main(int argc, char **argv)
 				if (child == ssh_pid) {
 					ssh_pid = 0;
 					remote_apply(0);
-					remote_error = "SSH stopped. Check the desktop log.";
+					/* remote-ssh-watch starts its own server while the
+					 * switch is still on (the policy file says so) */
+					remote_error = access("/usr/sbin/remote-ssh-watch",X_OK) ?
+						"SSH stopped. Check the desktop log." :
+						"SSH stopped. The backup server takes over.";
 					remote_draw();
 				}
 				tcp_reaped(child, status);
