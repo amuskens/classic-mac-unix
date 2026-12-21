@@ -1543,10 +1543,12 @@ a read-only CD. See [Networking](networking.md) for a browser example.
 * Installers named Install, Setup (including longer names containing those
   words) and .sea files open as integrated windows on a private System 7
   disk. The hidden main Mac starts alongside Finder on systems with at
-  least 25 MiB visible to Linux. With at least 64 MiB visible and enough
-  free space in /run, desktop login also prepares a temporary, per-user
-  Finder snapshot for small installers (1 MiB application partition plus
-  System overhead). Only fresh installs with matching memory and depth
+  least 25 MiB visible to Linux. On a Mac with 64 MB or more (56 MiB
+  visible) and enough free memory and space in /run, desktop login also
+  prepares a temporary, per-user snapshot for small installers (1 MiB
+  application partition plus System overhead). The snapshot holds the
+  Linux Toolbox agent waiting to start the installer, without the Finder
+  ([App Macs](app-macs.md#private-macs-without-the-finder)). Only fresh installs with matching memory and depth
   can reuse it. They copy changed disk sectors into their own overlay
   before resuming so installed applications survive cache removal.
   Existing installation disks use their own boot state. For CD-ROM,

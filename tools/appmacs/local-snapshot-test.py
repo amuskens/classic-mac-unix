@@ -99,6 +99,10 @@ def quit_app(tag):
     ended = not running()
     d.note(d.sh(f"tail -4 {log}; ls -la {sdir} {sdir}/disk {sdir}/warm 2>&1"))
     d.step(f"{tag}: Command-Q ends the Mac and macbox-local", ended)
+    lg = d.sh(f"grep -E 'Shell:|Linux Toolbox quit' {log}")
+    if "Shell:" in lg:
+        d.step(f"{tag}: Mac OS shut down (the agent's ShutDwnPower), not ended by macbox",
+               "Shell: shutting the Mac down" in lg and "Linux Toolbox quit; shutting" not in lg, lg.strip()[-200:])
     if not ended:
         d.note(d.sh(f"pkill -f 'macbox-local {key}'; pkill -f 'instance {instance}'; sleep 5; pgrep -fl macbox"))
 
@@ -134,14 +138,24 @@ try:
 
     # 1. Cold launch, then the hidden boot
     cold, _ = launch("cold")
+    # MemAvailable through the hidden boot: what it really takes (its reserve)
+    d.sh("(while sleep 0.5; do printf '%s %s\\n' $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) "
+         "$(pgrep -f snapshot-in-place >/dev/null && echo W || echo -); done > /tmp/memavail) & echo $! > /tmp/memavail.pid")
     quit_app("cold")
     d.step("cold: a hidden boot starts after the session",
            d.wait_for(lambda: "yes" in d.sh(f"test -e {sdir}/warm.pid -o -e {sdir}/warm.ready && echo yes"), 30, 1))
     wait_ready("cold")
+    # Lowest while the hidden boot's macbox runs, against just before it
+    # (the session's Mac has gone) and just after it
+    mem = d.sh("kill $(cat /tmp/memavail.pid); awk '$2 == \"W\" {if (!n++ ) before = prev; if (!low || $1 < low) low = $1} "
+               "$2 == \"-\" {prev = $1; if (n) after = $1} END {print before, low, after, n}' /tmp/memavail").split()
+    d.note("MemAvailable before, lowest during and after the hidden boot (KB), samples: " + " ".join(mem))
     before = info(f"{sdir}/disk/system.delta")
     d.note("system.delta: " + before + "\nboot.delta: " + info(f"{sdir}/disk/boot.delta"))
 
-    # 2. Resume
+    # 2. Resume, more than two minutes after the snapshot: the agent's
+    # "nothing launched" limit must not count the time in between
+    time.sleep(150)
     warm, lg = launch("resumed")
     d.step("resumed: macbox-local resumed the in-place snapshot",
            "resuming at pc" in lg and "snapshot not resumed" not in lg)
