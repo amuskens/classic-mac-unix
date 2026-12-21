@@ -5,8 +5,14 @@ the ROM boots Mac OS from the SCSI disk, as on a real Quadra 610/650/800.
   scripts/qemu-rom-boot.py --hda out/HD00_512.hda --out out/rom1 --every 20 --total 900 \
       [--ram 128] [--pram out/pram.img] [--wait-for TEXT] [--at SECS:CMD] [--mon SECS:CMD]
 
---scsi-id selects the boot target. Repeat --blank-id for disposable extra hard disks.
-The disk is attached through a qcow2 overlay in --out (never modified).
+--scsi-id selects the boot target. Repeat --blank-id ID[:MB] for disposable
+blank extra hard disks (24 MB unless MB is given; sparse). Repeat
+--disk ID:IMAGE for extra hard disks with prepared contents (raw images).
+Relative paths (--hda, --disk, --rom, --out, --pram) are taken from the
+repository root, whatever directory the script is started in.
+The boot disk and every --disk image are attached through qcow2 overlays in
+--out (the images are never modified; with --keep-overlay the overlays
+stay as OUT/disk-overlay.qcow2 and OUT/diskID-overlay.qcow2).
 Serial port A/B (whichever Linux calls ttyS0 on q800) goes to OUT/serial.log.
 Screenshots every --every seconds (OUT/shot-NNNs.png) and at the end.
 --wait-for: stop early (after a final screenshot plus --after seconds) once
@@ -25,7 +31,8 @@ import argparse, os, socket, subprocess, sys, tempfile, time
 ap = argparse.ArgumentParser()
 ap.add_argument("--hda", required=True)
 ap.add_argument("--scsi-id", type=int, choices=range(7), default=0)
-ap.add_argument("--blank-id", type=int, choices=range(7), action="append", default=[])
+ap.add_argument("--blank-id", action="append", default=[], metavar="ID[:MB]")
+ap.add_argument("--disk", action="append", default=[], metavar="ID:IMAGE")
 ap.add_argument("--rom", default="images/quadra.rom")
 ap.add_argument("--ram", type=int, default=128)
 ap.add_argument("--out", default="out/rom-boot")
@@ -40,9 +47,23 @@ ap.add_argument("--pram32", action="store_true", help="--pram FILE: valid PRAM w
 ap.add_argument("--graphic", default="800x600x8")
 ap.add_argument("--keep-overlay", action="store_true", help="keep OUT/disk-overlay.qcow2 (the disk after this run)")
 a = ap.parse_args()
-if len(set([a.scsi_id] + a.blank_id)) != 1 + len(a.blank_id):
-    ap.error("SCSI IDs must be distinct")
-os.chdir(os.path.join(os.path.dirname(__file__), ".."))
+blanks, extra = [], []
+try:
+    for b in a.blank_id:
+        i, _, mb = b.partition(":")
+        blanks.append((int(i), int(mb) if mb else 24))
+    for d in a.disk:
+        i, _, image = d.partition(":")
+        extra.append((int(i), image))
+except ValueError:
+    ap.error("--blank-id takes ID[:MB], --disk takes ID:IMAGE")
+ids = [a.scsi_id] + [i for i, _ in blanks] + [i for i, _ in extra]
+if len(set(ids)) != len(ids) or not all(0 <= i <= 6 for i in ids):
+    ap.error("SCSI IDs must be distinct and 0 to 6")
+os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+extra = [(i, os.path.abspath(p)) for i, p in extra]     # like --hda: from the repository root
+if not all(mb > 0 for _, mb in blanks) or not all(os.path.isfile(p) for _, p in extra):
+    ap.error("--blank-id needs a size above 0, --disk an existing image")
 os.makedirs(a.out, exist_ok=True)
 mon = os.path.abspath(f"{a.out}/monitor.sock")
 if os.path.exists(mon): os.unlink(mon)
@@ -56,14 +77,22 @@ args = ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-bios", a.rom,
         "-monitor", f"unix:{mon},server,nowait",
         "-nic", "user,model=dp83932",
         "-drive", f"file={ovl},format=qcow2,if=none,id=hd0", "-device", f"scsi-hd,drive=hd0,scsi-id={a.scsi_id}"]
-if a.blank_id:
+if blanks:
     scratch = tempfile.TemporaryDirectory(dir=a.out)
-    for target in a.blank_id:
+    for target, mb in blanks:
         path = os.path.join(scratch.name, f"blank{target}.raw")
         with open(path, "xb") as disk:
-            disk.truncate(24 * 1024 * 1024)
+            disk.truncate(mb * 1024 * 1024)
         args += ["-drive", f"file={path},format=raw,if=none,id=blank{target}",
                  "-device", f"scsi-hd,drive=blank{target},scsi-id={target}"]
+extra_ovl = []
+for target, image in extra:
+    path = os.path.abspath(f"{a.out}/disk{target}-overlay.qcow2")
+    if os.path.exists(path): os.unlink(path)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", image, path], check=True)
+    extra_ovl.append(path)
+    args += ["-drive", f"file={path},format=qcow2,if=none,id=extra{target}",
+             "-device", f"scsi-hd,drive=extra{target},scsi-id={target}"]
 # PRAM the Quadra ROM (F1ACAD13) writes under QEMU q800 on a first boot
 # ("NuMc" validity bytes at 0x0C), with byte 0x8A = 0x45 (32-bit addressing)
 PRAM32 = bytes.fromhex(
@@ -168,6 +197,7 @@ except OSError: pass
 try: qemu.wait(10)
 except subprocess.TimeoutExpired: qemu.kill()
 if not a.keep_overlay:
-    os.unlink(ovl)
+    for path in [ovl] + extra_ovl:
+        os.unlink(path)
 print(f"\n*** {time.time() - t0:.0f}s; log {a.out}/serial.log; final screenshot {a.out}/final.png")
 sys.exit(0 if (not a.wait_for or seen_at is not None) else 1)
