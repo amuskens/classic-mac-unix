@@ -287,8 +287,16 @@ int box_request(int argc, char **argv)
 		return 1;
 	if (!route)
 		return 0;
+	/* The desktop sends its preferences (DESK_PREFS) right after the
+	 * welcome, and may send other messages before the answer. A recv
+	 * into a header-sized buffer takes the start of a longer message,
+	 * which is enough to skip it. */
 	struct desk_hdr reply;
-	if (recv(c.fd, &reply, sizeof reply, 0) != sizeof reply || reply.type != DESK_BOX_ROUTE)
+	do {
+		if (recv(c.fd, &reply, sizeof reply, 0) != sizeof reply)
+			return 1;
+	} while (reply.type != DESK_BOX_ROUTE && reply.type != DESK_ERROR);
+	if (reply.type != DESK_BOX_ROUTE)
 		return 1;
 	puts(reply.win ? "main" : "private");
 	return 0;
