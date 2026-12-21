@@ -376,6 +376,106 @@ tests. Neither has run on a Mac. The expected figures are estimates.
    (55.2%). The rest of the cost is in the kernel: 60 to 75% of the Mac
    thread's samples are outside the 68k code.
 
+   Measured with the same builds, the 2 ms loop's share in each state
+   (ORIGINAL is the Quadra's Dec 20 userland, A is main 8545634, B is A
+   with this branch, D3 is B with change 3; all with the new
+   `bluescsi-wifi`):
+
+   | State | ORIGINAL | A | B | D3 |
+   |---|---:|---:|---:|---:|
+   | No Mac | 86.0% | 85.1% | 85.5% | |
+   | Idle Speedometer in front | 64.0% | 62.9% | | |
+   | Idle Quill in front | | 55.1% | 55.2% | 59.0% |
+   | Idle Quill in background | 68.1% | 69.2% | 66.7% | 71.6% |
+
+   With D3 an idle background Quill still costs about 13 points and an
+   idle front one about 26, against targets of 5 and 10. Measured wakes
+   a second on D3: Mac thread 17 to 22 behind, 75 to 83 in front (B);
+   input thread about 42 in front (35 ms poll) and 11 to 15 behind; tick
+   thread 53 to 103. Why the tick thread wakes more than 60 times a
+   second was not found. Cutting these wakes is the next step; none of
+   it is done.
+
+4. A bug in main, found on the Quadra the same day and fixed here:
+   every application opened from the Finder in a private MacBox ended
+   with "Could not open NAME." before any Mac started. `desk-local` runs
+   `desk box-route` under `set -e`, and box-route took the
+   `DESK_PREFS` message that the desktop now sends every client after
+   `DESK_WELCOME` for its answer and failed (measured: rc 1 with main's
+   desk, rc 0 "private" with the fix). It now skips messages until
+   `DESK_BOX_ROUTE` or `DESK_ERROR`.
+
+5. A launching Mac never pauses in the background now: the pause waits
+   for the first active window layout that macbox sends the desktop, or
+   three minutes for an application that shows no window. Before, it
+   could start once the application was idle, a moment before its
+   window was shown. Not measured; its effect should be small.
+
+6. Launch boost (the owner's experiment): from window creation until
+   the desktop shows the window, `desk` runs the Mac's emulation thread
+   at nice -6, in front or behind, and applies none of its usual values
+   (front -2 or +2, behind +10 or +15). Then the normal rules apply. A
+   Mac that never shows a window loses it after 180 s.
+   `/etc/desk/no-launch-boost` (read at each launch) or
+   `DESK_NO_LAUNCH_BOOST=1` turns it off. `desk.log` records the start
+   and the end of each boost with its length and reason; `kill -USR1`
+   on `desk` adds counters to the log. Not measured yet. Because the
+   kernel charges no time to a task that sleeps between ticks, a nice
+   value only matters while the booting Mac computes for whole ticks,
+   which a System 7 boot mostly does; that is an expectation, not a
+   measurement. A test by hand earlier that night reniced the Mac 44 s
+   too late and showed nothing.
+
+#### Launch time
+
+Measured on 21 December, from the `desk-import` command to the app
+window in `desk.log` (details in [app Macs](app-macs.md#4-measurements)):
+
+* Every Finder-launched app Mac boots System 7.5.3 in full: "Finder
+  idle" comes 20 to 22 s after macbox starts when it is alone, on every
+  build (ORIGINAL, A, B, D3), 27 to 36 s with another Mac open and
+  about 58 to 61 s when two start together. These Macs never save or
+  use a snapshot.
+* Before that, staging an application from `/Volumes/SCSI` takes 3 to
+  19 s (Quill, 1.3 MB; varies run to run), and from `/home` 3 to 5 s.
+  The `doas` to `macbox-local` to `macbox-ns` to `macbox-init` chain adds
+  3 to 9 s.
+* A clean launch of Speedometer alone showed its window 33.5 to 36.6 s
+  after the command on ORIGINAL and 34.8 s on the final integration
+  build. Quill took 35 to 64 s alone.
+* The stuck window from the experimental build did not reproduce in 14
+  launches on ORIGINAL nor in 8 on A, B and D3.
+
+What would help most, in order (inferred): start app Macs from a
+snapshot or without the Finder (main's Finderless start, which needs
+`/var/lib/macbox/appbase.shell` from a rebuilt HDA; PR #56 measured
+about 5.8 s of Finder work per launch in QEMU, not on the Quadra), then
+stage applications from the SCSI volume without copying.
+
+#### Speedometer 4.02
+
+Run in a MacBox on the Quadra, Quadra 605 = 1.0. The Centris 610
+figures are Speedometer's own built-in "Mac Centris 610" record
+(Analysis, Comparison), a 20 MHz 68LC040 without FPU. All measured.
+
+| Run | CPU | Graphics | Disk | Math | Overall |
+|---|---:|---:|---:|---:|---:|
+| Centris 610 (built-in record) | 0.80 | 0.66 | 0.77 | 3.50 | 0.80 |
+| ORIGINAL, alone | 0.530 | not run | 2.076 | 9.408 | not given |
+| ORIGINAL, idle Quill behind | 0.443 | not run | 1.663 | 7.220 | not given |
+| A, alone | 0.523 | 0.557 | 1.981 | 9.341 | 0.707 (88%) |
+| D3, alone | 0.528 | 0.565 | 2.039 | 9.147 | 0.716 (90%) |
+
+On ORIGINAL Speedometer refuses the monochrome and grayscale tests (one
+screen depth), so it gives no Graphics or overall rating. Builds from
+main offer 1, 2, 4 and 8 bits: A scored 0.528, 0.564, 0.578 and 0.558
+there, D3 0.528, 0.559, 0.578 and 0.561. 16 bits is not offered. The
+overall rating meets the 80% target; CPU is only 65 to 66% of the
+Centris on every build and is not explained (user code runs at full
+speed per cycle; about 15% of the processor goes elsewhere with no Mac
+open). A run of D3 with an idle Quill behind gave CPU 0.417 and no Disk
+result, so no valid overall rating.
+
 Not done:
 
 * A `sched_clock()` read from the VIA timer would let nice values and

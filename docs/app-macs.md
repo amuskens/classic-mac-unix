@@ -158,8 +158,18 @@ to opt in with. It pauses by default, slirp networking included: a
 received packet wakes it. One background Mac took a third of a Quadra
 610 away from a computing process
 ([measurements](quadra-speed.md#what-takes-time-from-a-computing-process)).
-From the code, an idle one returns from a 10 ms sleep about 50 times a
-second. That has not been measured.
+Measured on the Quadra without the pause, an idle background Quill's
+Mac thread woke 58 to 60 times a second. With the pause working it
+woke 17 to 22 times and paused about 7 times a second.
+
+The pause did not work at first: an active Time Manager task in every
+Finder-launched Mac was always overdue at the idle point, and an
+overdue task made the pause length 0. Overdue tasks no longer limit it
+(they run at the next 60 Hz service anyway;
+[quadra-speed.md](quadra-speed.md#what-takes-time-from-a-computing-process),
+change 3). A Mac does not pause until the desktop has shown its window,
+or for three minutes if it shows none, so a launch behind other windows
+is never slowed by it.
 
 After 12 consecutive quiet idle visits in the background, the Mac can
 sleep for up to 120 ms at a time. With tick batching the pause covers at
@@ -197,6 +207,20 @@ effect for that process, but `macbox-local` and `macbox-app` replace the
 variable, so it is of use only when starting `macbox` by hand.
 The SIGUSR2 sample includes the number of background idle pauses.
 
+### Launch boost
+
+From the moment an app Mac's window is created until the desktop shows
+it, `desk` runs the Mac's emulation thread at nice -6, whether the
+window is in front or not, and none of the usual front and background
+values apply. Once the window is shown the normal rules decide again;
+a Mac that never shows a window loses the boost after 180 s. This covers
+Finder-launched Macs and profile Macs alike. Create
+`/etc/desk/no-launch-boost` as root (read at each launch) or set
+`DESK_NO_LAUNCH_BOOST=1` for `desk` to turn it off. `desk.log` has one
+line when a boost starts and one when it ends, with its length and
+reason; `kill -USR1 $(pidof desk)` logs the counters. Whether it shortens
+launches on the Quadra has not been measured yet.
+
 Run `python3 tools/appmacs/background-test.py` with a built kernel,
 initramfs and `out/appbase.dsk` to check a restored SimpleText Mac, switch
 it out and back, and copy text after waking.
@@ -225,6 +249,37 @@ For the desktop run `tools/appmacs/run-desktop-test.sh` (QEMU q800,
 512 MB, 1152x870, `desktop macbox`). It records the snapshot and clone
 timings in `out/appmacs-desktop/report.txt` and captures screenshots of
 the global File menu and overlapping documents.
+
+### Launch times on the Quadra 610
+
+Measured on 21 December 2026 on the Quadra 610 (68040, 48 MB, kernel
+#31), seconds from `desk-import app PATH` (what the Finder runs) to the
+app window in `/run/desk/desk.log`, on the Dec 20 userland. "Finder
+idle" is wall time, in brackets after macbox started.
+
+| Run | Staging done | macbox start | Finder idle | Window shown |
+|---|---:|---:|---:|---:|
+| Quill, cold cache | 15.4 to 18.0 | 20.3 to 23.4 | 55.4 to 57.6 (34 to 36) | 62.6 to 63.8 |
+| Quill, warm | 5.6 to 17.6 | 8.7 to 21.4 | 29.3 to 45.2 (20.5 to 28.7) | 35.5 to 52.4 |
+| Speedometer alone | 2.8 to 3.5 | 5.8 to 6.6 | 26.7 to 27.8 (20.4 to 21.7) | 33.5 to 36.6 |
+| Speedometer, idle Quill behind | 4.6 | 8.6 | 37.0 (28.7) | 45.7 |
+| Two started together, each | 5.7 to 7.8 | 11.9 to 15.2 | 69.5 to 75.7 (57.9 to 61.4) | 88.2 to 90.5 |
+
+* Every Finder-launched Mac boots System 7.5.3 in full; these Macs are
+  given a snapshot folder for document routing but never save a
+  snapshot. The boot is the largest part of every launch.
+* Staging an application from `/Volumes/SCSI` (desk reads that HFS disk
+  itself and copies the application's folder into `~/Mac/Launch.*`)
+  took 3 to 19 s for Quill's 1.3 MB, and varied widely.
+* The integration build of main with the fixes above launched
+  Speedometer alone in 34.8 s, as before. No build showed the stuck
+  window seen once with the experimental build (22 launches).
+* While a Mac starts, repeated double-clicks queue launch requests and
+  "Could not open" notes; a request sent to a Mac that is already
+  running is queued, and its Finder opens the application again after
+  it quits.
+* Main's Finderless start (below) was not active on the Quadra: it
+  needs `/var/lib/macbox/appbase.shell`, which only a rebuilt HDA has.
 
 ### What the Finder costs
 
