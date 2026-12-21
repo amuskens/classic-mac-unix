@@ -267,6 +267,9 @@ void prefs_clock_label(const struct tm *tm, char out[6])
 	if (desk_prefs.h.type && !desk_prefs.v[P_CLOCK]) { out[0] = 0; return; }
 	int h = tm->tm_hour;
 	if (desk_prefs.h.type && !desk_prefs.v[P_CLOCK24]) h = h % 12 ? h % 12 : 12;
-	snprintf(out, 6, "%02d:%02d", h % 100, tm->tm_min % 60);
-	if (desk_prefs.h.type && !desk_prefs.v[P_CLOCK24] && out[0] == '0') memmove(out, out + 1, 5);
+	char text[16];
+	snprintf(text, sizeof text, "%02u:%02u", (unsigned)h % 24, (unsigned)tm->tm_min % 60);
+	int skip = desk_prefs.h.type && !desk_prefs.v[P_CLOCK24] && text[0] == '0';
+	memcpy(out, text + skip, 6 - skip);
+	out[5] = 0;
 }

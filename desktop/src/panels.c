@@ -128,7 +128,7 @@ typedef struct {
 	Win *win;
 	UiState ui;
 	struct desk_prefs edit;
-	char date[12], time[10], date0[12], time0[10];
+	char date[16], time[16], date0[16], time0[16];
 	const char *note;
 } Open;
 static Open open_panels[PANEL_COUNT];
@@ -311,9 +311,10 @@ static void clock_text(Open *o)
 	time_t now = time(NULL);
 	struct tm tm;
 	if (!localtime_r(&now, &tm)) memset(&tm, 0, sizeof tm);
-	snprintf(o->date, sizeof o->date, "%04d-%02d-%02d", (tm.tm_year + 1900) % 10000,
-	         (tm.tm_mon + 1) % 100, tm.tm_mday % 100);
-	snprintf(o->time, sizeof o->time, "%02d:%02d:%02d", tm.tm_hour % 100, tm.tm_min % 100, tm.tm_sec % 100);
+	snprintf(o->date, sizeof o->date, "%04u-%02u-%02u", (unsigned)(tm.tm_year + 1900) % 10000,
+	         (unsigned)(tm.tm_mon + 1) % 13, (unsigned)tm.tm_mday % 32);
+	snprintf(o->time, sizeof o->time, "%02u:%02u:%02u", (unsigned)tm.tm_hour % 24,
+	         (unsigned)tm.tm_min % 60, (unsigned)tm.tm_sec % 61);
 	memcpy(o->date0, o->date, sizeof o->date);
 	memcpy(o->time0, o->time, sizeof o->time);
 }
@@ -361,6 +362,9 @@ static int save(int k)
 		prefs_apply_gfx();
 		wm_prefs_changed(changed);
 		if (hooks.changed) hooks.changed(changed);
+		/* Other open panels show samples and colours: repaint them. */
+		for (int j = 0; j < PANEL_COUNT; j++)
+			if (j != k && open_panels[j].win) draw(j);
 	}
 	return 0;
 }
@@ -412,7 +416,6 @@ void panels_event(Win *w, const struct desk_event *e)
 	Open *o = &open_panels[k];
 	const Panel *p = &panels[k];
 	if (e->kind == DESK_EV_CLOSE) { o->win = NULL; return; }
-	if (e->kind == DESK_EV_APPEARANCE) { draw(k); return; }
 	UiControl c[MAX_CONTROLS];
 	int n = controls(k, c);
 	UiState before = o->ui;
