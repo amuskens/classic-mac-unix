@@ -182,7 +182,7 @@ class Desk:
         self.monitor(f"sendkey {k}", wait)
 
     def type(self, text):
-        names = {" ": "spc", ".": "dot", ",": "comma", "-": "minus", "/": "slash"}
+        names = {" ": "spc", ".": "dot", ",": "comma", "-": "minus", "/": "slash", ":": "shift-semicolon"}
         for ch in text:
             if ch.isupper(): self.key(f"shift-{ch.lower()}", 0.15)
             else: self.key(names.get(ch, ch), 0.15)
@@ -214,9 +214,13 @@ class Desk:
     # ------------------------------------------------------------ the desktop
     def point_to_panel(self, name):
         """Hold the Apple menu open over a native Finder panel until release()."""
-        panels = ("Accessibility", "Desktop Patterns", "Displays", "Dock", "MacBox",
-                  "Mission Control", "Network", "Remote Access", "Snapshots",
-                  "Sound", "Startup Disk", "Users")
+        # The whole alphabetical list, native panels included, as wm.c
+        # build_panels() sorts it with the Finder desktop running.
+        panels = ("Accessibility", "Appearance", "Apple Menu Options", "Date & Time",
+                  "Desktop Patterns", "Displays", "Dock", "Energy Saver", "General Controls",
+                  "Keyboard", "Labels", "MacBox", "Memory", "Mission Control", "Mouse",
+                  "Network", "Printers", "Region", "Remote Access", "Sharing", "Snapshots",
+                  "Sound", "Startup Disk", "Users", "Views")
         row = panels.index(name)
         self.ptr_to(15, 10)
         self.press()

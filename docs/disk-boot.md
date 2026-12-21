@@ -362,7 +362,7 @@ Path for the minimum-spec machines (not tested on hardware):
 | `scripts/hda-assemble.py` | partition map + driver from a template, partitions in order |
 | `scripts/penguin-setup.py` | Penguin prefs with generated aliases (and optionally a Finder alias file) |
 | `tools/bootlinux/` | Startup Items launcher (source, Retro68 build script, built MacBinary) |
-| `scripts/qemu-rom-boot.py` | QEMU q800 boot from a disk with the real ROM: screenshots, serial log, PRAM file, serial commands |
+| `scripts/qemu-rom-boot.py` | QEMU q800 boot from a disk with the real ROM: screenshots, serial log, PRAM file, serial commands; extra disks with `--blank-id ID[:MB]` (blank) and `--disk ID:IMAGE` (prepared image through an overlay) |
 | `scripts/qemu-test.py --initrd none` | `-kernel` boot without an initramfs (root on `--disk`) |
 
 ## Known gaps

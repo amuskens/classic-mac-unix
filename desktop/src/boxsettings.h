@@ -6,6 +6,7 @@ int box_priority(unsigned uid, const char *instance);
 void box_priority_changed(void);
 int box_request(int argc, char **argv);
 int box_resolve(int argc, char **argv);
+int box_finder(int argc, char **argv);
 int box_screen_depth(void);
 int box_depth(void);
 int box_set_depth(int depth);

@@ -18,6 +18,7 @@ and a first trial on the IIcx.
 | 68030 speed-ups: per-trap cost on a 68030 cut about 4x (A-line 205 → 54 µs, macbox's own emulator calls 3,540 → 50 µs) | on main | [performance-030.md](performance-030.md) |
 | Booting from a BlueSCSI `.hda`: Mac OS → Penguin → Linux (ext2 root) → macbox | on main | [disk-boot.md](disk-boot.md) |
 | Networking inside the Mac (MacTCP over slirp) | on main | [networking.md](networking.md) |
+| AppleTalk printing: "Linux Printer" in the Mac's Chooser over a private EtherTalk link, jobs to `macprintd` | branch `macbox/appletalk-print` | [appletalk.md](appletalk.md) |
 | User accounts: default user `mac`, root locked, `doas` with your own password; macbox drops root and runs as the user | on main | [accounts.md](accounts.md) |
 | Crash handling: bombs instead of process death, a supervisor that restarts the Mac with crash reports, a restart key (hold Control-Option-Command-Escape), a "not responding" box, Shut Down powers off | on main | [crash-handling.md](crash-handling.md) |
 | Snapshots: save a booted Mac and start clones from it in about 0.1-2 s, sharing unchanged memory | on main | [snapshots.md](snapshots.md) |

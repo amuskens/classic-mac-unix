@@ -1,13 +1,17 @@
 /* Native control panels in the System 7.5 set: Appearance, General
- * Controls, Date & Time, Keyboard, Mouse, Labels, Views and Memory.
+ * Controls, Date & Time, Keyboard, Mouse, Labels, Views, Memory, Energy
+ * Saver, Region, Apple Menu Options, Sharing and Printers.
  * Each panel is a table of fields bound to desk_prefs slots. Save merges
- * only the panel's own groups, writes UID-prefs and applies the change. */
+ * only the panel's own groups, writes UID-prefs and applies the change.
+ * Sharing and Printers add their own controls (panel_printers.h). */
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "panels.h"
 #include "controls.h"
 #include "settings.h"
+#include "printconf.h"
 
 enum { FK_POPUP, FK_CHECK, FK_TEXT, FK_RULE, FK_LABEL, FK_DATE, FK_TIME };
 typedef struct {
@@ -18,6 +22,17 @@ typedef struct {
 	uint8_t count;
 	int8_t if_slot, if_value;	/* show only when v[if_slot] == if_value (if_slot >= 0) */
 } Field;
+typedef struct Open Open;
+/* Panels with controls of their own. Their control IDs start at CUSTOM. */
+typedef struct {
+	void (*open)(Open *o);
+	int (*controls)(Open *o, UiControl *c);	/* appends, returns the count */
+	void (*draw)(Open *o, Surface *s);
+	void (*hit)(Open *o, int id, int value);
+	int (*key)(Open *o, int id, const struct desk_event *e);	/* 1 if consumed */
+	int (*save)(Open *o);			/* 0, or -1 with o->note set */
+	void (*close)(Open *o);
+} Custom;
 typedef struct {
 	const char *title;
 	int w, h;
@@ -25,6 +40,7 @@ typedef struct {
 	const Field *fields;
 	int n;
 	void (*extra)(Surface *s, const struct desk_prefs *edit);
+	const Custom *custom;
 } Panel;
 
 #define NONE -1, 0
@@ -45,6 +61,12 @@ static const char *const clicks[] = {"Slow", "Standard", "Fast"};
 static const char *const sizes[] = {"Small", "Standard", "Large"};
 static const char *const arrange[] = {"Don't stay arranged", "Always snap to grid"};
 static const char *const grids[] = {"Straight grid", "Staggered grid"};
+static const char *const dims[] = {"Never", "2 minutes", "5 minutes", "10 minutes", "20 minutes", "1 hour"};
+static const char *const blanks[] = {"Never", "5 minutes", "10 minutes", "20 minutes", "30 minutes", "1 hour"};
+static const char *const decimals[] = {"Period (1.5)", "Comma (1,5)"};
+static const char *const thousands[] = {"Comma (1,000)", "Period (1.000)", "Space (1 000)",
+					"Apostrophe (1'000)", "None (1000)"};
+static const char *const recent_counts[] = {"Off", "5", "10", "15", "20", "30"};
 
 static const Field appearance[] = {
 	{FK_POPUP, P_HIGHLIGHT, 150, 12, 194, "Highlight color", highlight_names, PREFS_HIGHLIGHTS, NONE},
@@ -102,11 +124,36 @@ static const Field views[] = {
 	{FK_CHECK, P_FOLDER_SIZES, 16, 216, 328, "Calculate folder sizes", NULL, 0, NONE},
 	{FK_CHECK, P_DISK_INFO, 16, 240, 328, "Show disk info in header", NULL, 0, NONE},
 };
+static const Field energy[] = {
+	{FK_POPUP, P_DIM, 180, 12, 164, "Dim the screen after", dims, COUNT(dims), NONE},
+	{FK_POPUP, P_BLANK, 180, 44, 164, "Turn the screen off after", blanks, COUNT(blanks), NONE},
+	{FK_RULE, 0, 16, 80, 328, NULL, NULL, 0, NONE},
+	{FK_TEXT, 0, 16, 100, 0, "Any key or the mouse wakes the screen. A click", NULL, 0, NONE},
+	{FK_TEXT, 0, 16, 116, 0, "or key that wakes it does nothing else.", NULL, 0, NONE},
+	{FK_TEXT, 0, 16, 136, 0, "Mac windows are not refreshed while it is off.", NULL, 0, NONE},
+	{FK_TEXT, 0, 16, 152, 0, "Screens without a colour table only turn off.", NULL, 0, NONE},
+};
+static const Field region[] = {
+	{FK_POPUP, P_DATE_FORMAT, 150, 12, 194, "Date format", prefs_date_names, PREFS_DATE_FORMATS, NONE},
+	{FK_CHECK, P_CLOCK24, 16, 46, 328, "24-hour clock", NULL, 0, NONE},
+	{FK_POPUP, P_DECIMAL, 150, 76, 194, "Decimal separator", decimals, COUNT(decimals), NONE},
+	{FK_POPUP, P_THOUSANDS, 150, 108, 194, "Thousands", thousands, COUNT(thousands), NONE},
+	{FK_RULE, 0, 16, 142, 328, NULL, NULL, 0, NONE},
+};
+static const Field apple_menu[] = {
+	{FK_CHECK, P_SUBMENUS, 16, 12, 328, "Show Recent Items submenus", NULL, 0, NONE},
+	{FK_TEXT, 0, 16, 56, 0, "Remember recently used items:", NULL, 0, NONE},
+	{FK_POPUP, P_RECENT_DOCS, 150, 64, 100, "Documents", recent_counts, COUNT(recent_counts), NONE},
+	{FK_POPUP, P_RECENT_APPS, 150, 96, 100, "Applications", recent_counts, COUNT(recent_counts), NONE},
+	{FK_TEXT, 0, 16, 144, 0, "The Finder keeps them in the Recents folder.", NULL, 0, NONE},
+};
 
 static void appearance_sample(Surface *s, const struct desk_prefs *e);
+static void region_sample(Surface *s, const struct desk_prefs *e);
 static void datetime_note(Surface *s, const struct desk_prefs *e);
 static void memory_info(Surface *s, const struct desk_prefs *e);
 
+extern const Custom sharing_panel, printers_panel;
 #define TABLE(f) f, COUNT(f)
 static const Panel panels[PANEL_COUNT] = {
 	[PANEL_APPEARANCE] = {"Appearance", 360, 288, DESK_PREFS_APPEARANCE, TABLE(appearance), appearance_sample},
@@ -117,23 +164,32 @@ static const Panel panels[PANEL_COUNT] = {
 	[PANEL_LABELS] = {"Labels", 360, 254, DESK_PREFS_LABELS, TABLE(labels), NULL},
 	[PANEL_VIEWS] = {"Views", 360, 312, DESK_PREFS_VIEWS, TABLE(views), NULL},
 	[PANEL_MEMORY] = {"Memory", 300, 172, 0, NULL, 0, memory_info},
+	[PANEL_ENERGY] = {"Energy Saver", 360, 220, DESK_PREFS_ENERGY, TABLE(energy), NULL},
+	[PANEL_REGION] = {"Region", 360, 232, DESK_PREFS_REGION, TABLE(region), region_sample},
+	[PANEL_APPLE_MENU] = {"Apple Menu Options", 360, 210, DESK_PREFS_APPLE_MENU, TABLE(apple_menu), NULL},
+	[PANEL_SHARING] = {"Sharing", 380, 262, 0, NULL, 0, NULL, &sharing_panel},
+	[PANEL_PRINTERS] = {"Printers", 420, 332, 0, NULL, 0, NULL, &printers_panel},
 };
 const char *const panels_names[PANEL_COUNT] = {
-	"Appearance", "General Controls", "Date & Time", "Keyboard", "Mouse", "Labels", "Views", "Memory"
+	"Appearance", "General Controls", "Date & Time", "Keyboard", "Mouse", "Labels", "Views", "Memory",
+	"Energy Saver", "Region", "Apple Menu Options", "Sharing", "Printers"
 };
 
 /* ------------------------------------------------------------- state */
-enum { DEFAULTS = 100, CANCEL, SAVE, MAX_CONTROLS = 32 };
-typedef struct {
+enum { DEFAULTS = 100, CANCEL, SAVE, CUSTOM = 200, MAX_CONTROLS = 48 };
+struct Open {
 	Win *win;
 	UiState ui;
 	struct desk_prefs edit;
 	char date[16], time[16], date0[16], time0[16];
 	const char *note;
-} Open;
+	int k;
+};
 static Open open_panels[PANEL_COUNT];
 static PanelHooks hooks;
 static char file[40];
+static int admin(void) { return hooks.admin && hooks.admin(); }
+static void draw(int k);
 
 static int shown(const Field *f, const struct desk_prefs *e)
 {
@@ -161,8 +217,12 @@ static int controls(int k, UiControl *c)
 		else if (f->kind == FK_LABEL || f->kind == FK_DATE || f->kind == FK_TIME)
 			c[n++] = (UiControl){i+1, UI_FIELD, r, .flags=editable(f) ? 0 : UI_DISABLED};
 	}
+	if (p->custom) n += p->custom->controls(o, c + n);
 	int y = buttons_y(p);
-	if (p->groups) {
+	if (p->custom) {
+		c[n++] = (UiControl){CANCEL, UI_BUTTON, rect_make(p->w-184, y, 78, 24), "Cancel"};
+		c[n++] = (UiControl){SAVE, UI_BUTTON, rect_make(p->w-94, y, 78, 24), "Save", .flags=UI_DEFAULT};
+	} else if (p->groups) {
 		c[n++] = (UiControl){DEFAULTS, UI_BUTTON, rect_make(16, y, 90, 24), "Defaults"};
 		c[n++] = (UiControl){CANCEL, UI_BUTTON, rect_make(p->w-184, y, 78, 24), "Cancel"};
 		c[n++] = (UiControl){SAVE, UI_BUTTON, rect_make(p->w-94, y, 78, 24), "Save", .flags=UI_DEFAULT};
@@ -212,6 +272,7 @@ static void draw(int k)
 		}
 	}
 	if (p->extra) p->extra(&s, &o->edit);
+	if (p->custom) p->custom->draw(o, &s);
 	if (o->note) gfx_text(&s, 16, buttons_y(p) - 10, o->note, C_BLACK, 1);
 	UiControl c[MAX_CONTROLS];
 	int n = controls(k, c);
@@ -243,6 +304,27 @@ static void datetime_note(Surface *s, const struct desk_prefs *e)
 	int admin = hooks.admin && hooks.admin();
 	gfx_text(s, 16, 186, admin ? "Save sets the Linux clock and the RTC." :
 	         "An administrator can set the date and time.", C_BLACK, 0);
+}
+
+/* The formats as they will look, using the panel's unsaved choices. */
+static void region_sample(Surface *s, const struct desk_prefs *e)
+{
+	struct desk_prefs saved = desk_prefs;
+	desk_prefs = *e;
+	desk_prefs.h.type = DESK_PREFS;
+	time_t now = time(NULL);
+	struct tm tm;
+	if (!localtime_r(&now, &tm)) memset(&tm, 0, sizeof tm);
+	char date[32], clock[24], number[32], line[96];
+	prefs_format_date(&tm, date, sizeof date);
+	prefs_format_time(&tm, 0, clock, sizeof clock);
+	prefs_format_number(1234567, number, sizeof number);
+	desk_prefs = saved;
+	gfx_text(s, 16, 162, "Sample", C_BLACK, 1);
+	snprintf(line, sizeof line, "%s   %s", date, clock);
+	gfx_text(s, 80, 162, line, C_BLACK, 0);
+	snprintf(line, sizeof line, "%s%c89", number, prefs_decimals[e->v[P_DECIMAL] & 1]);
+	gfx_text(s, 80, 180, line, C_BLACK, 0);
 }
 
 static long meminfo(const char *text, const char *key)
@@ -338,6 +420,7 @@ static int set_clock(Open *o)
 	return 1;
 }
 
+static int commit(const struct desk_prefs *next_in, int k);
 static int save(int k)
 {
 	const Panel *p = &panels[k];
@@ -349,13 +432,36 @@ static int save(int k)
 			return -1;
 		}
 	}
+	if (p->custom && p->custom->save(o)) return -1;
 	struct desk_prefs next = desk_prefs;
 	prefs_merge(&next, &o->edit, p->groups);
-	char text[2048];
-	if (prefs_format(&next, text, sizeof text) < 0 || settings_save(file, text)) {
+	/* A setting shown in two panels (the 24-hour clock in Date & Time
+	 * and Region) is saved by either. */
+	for (int i = 0; i < p->n; i++)
+		if (p->fields[i].kind == FK_POPUP || p->fields[i].kind == FK_CHECK)
+			next.v[p->fields[i].slot] = o->edit.v[p->fields[i].slot];
+	if (commit(&next, k)) {
 		o->note = "Could not save. Check the disk and retry.";
 		return -1;
 	}
+	return 0;
+}
+
+int panels_set_pref(int slot, int value)
+{
+	if (slot < 0 || slot >= P_COUNT || value < 0 || value > prefs_info[slot].max) return -1;
+	struct desk_prefs next = desk_prefs;
+	next.v[slot] = value;
+	return commit(&next, -1);
+}
+
+/* Write UID-prefs and apply what changed. k is the saving panel or -1. */
+static int commit(const struct desk_prefs *next_in, int k)
+{
+	struct desk_prefs next = *next_in;
+	char text[2048];
+	if (prefs_format(&next, text, sizeof text) < 0 || settings_save(file, text))
+		return -1;
 	unsigned changed = prefs_diff(&desk_prefs, &next);
 	desk_prefs = next;
 	if (changed) {
@@ -368,6 +474,45 @@ static int save(int k)
 	}
 	return 0;
 }
+
+int panels_hostname_ok(const char *name)
+{
+	size_t n = strlen(name);
+	if (!n || n > 63 || name[0] == '-' || name[n-1] == '-') return 0;
+	for (size_t i = 0; i < n; i++)
+		if (!((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= 'A' && name[i] <= 'Z') ||
+		      (name[i] >= '0' && name[i] <= '9') || name[i] == '-'))
+			return 0;
+	return 1;
+}
+
+/* A text field of a custom panel: printable ASCII up to size - 1. */
+static int edit_text(char *v, size_t size, const struct desk_event *e, const char *reject)
+{
+	if (e->value == 0) return 0;
+	size_t n = strlen(v);
+	if (e->ch == 8) {
+		if (n) v[n-1] = 0;
+		return 1;
+	}
+	if (e->ch < 32 || e->ch >= 127) return 0;
+	if (n + 1 < size && !strchr(reject, e->ch)) {
+		v[n] = e->ch;
+		v[n+1] = 0;
+	}
+	return 1;
+}
+static void field_box(Surface *s, Open *o, int id, Rect box, const char *text, int enabled)
+{
+	int focus = enabled && o->ui.focus == id;
+	uint8_t ink = enabled ? C_BLACK : C_GRAY4;
+	gfx_frame(s, box, ink);
+	if (focus) gfx_frame(s, rect_inset(box, 1), C_BLUE);
+	int end = gfx_text(s, box.x0 + 6, box.y0 + 17, gfx_text_tail(text, box.x1 - box.x0 - 14, 0), ink, 0);
+	if (focus) gfx_vline(s, end + 1, box.y0 + 5, box.y0 + 19, C_BLACK);
+}
+
+#include "panel_printers.h"
 
 /* ------------------------------------------------------------ windows */
 Win *panels_window(int k) { return k >= 0 && k < PANEL_COUNT ? open_panels[k].win : NULL; }
@@ -386,8 +531,17 @@ void panels_open(int k)
 	o->ui = (UiState){0};
 	o->edit = desk_prefs;
 	o->note = NULL;
+	o->k = k;
 	clock_text(o);
+	if (p->custom) p->custom->open(o);
 	draw(k);
+}
+
+static void close_panel(Open *o)
+{
+	const Panel *p = &panels[o->k];
+	if (p->custom && p->custom->close) p->custom->close(o);
+	o->win = NULL;
 }
 
 static int field_key(Open *o, const Field *f, const struct desk_event *e)
@@ -415,11 +569,16 @@ void panels_event(Win *w, const struct desk_event *e)
 	if (k == PANEL_COUNT) return;
 	Open *o = &open_panels[k];
 	const Panel *p = &panels[k];
-	if (e->kind == DESK_EV_CLOSE) { o->win = NULL; return; }
+	if (e->kind == DESK_EV_CLOSE) { close_panel(o); return; }
 	UiControl c[MAX_CONTROLS];
 	int n = controls(k, c);
 	UiState before = o->ui;
 	int hit = ui_event(&o->ui, c, n, rect_make(0, 0, p->w, p->h), e);
+	if (!hit && e->kind == DESK_EV_KEY && o->ui.focus >= CUSTOM && p->custom && p->custom->key(o, o->ui.focus, e)) {
+		o->note = NULL;
+		draw(k);
+		return;
+	}
 	if (!hit && e->kind == DESK_EV_KEY && o->ui.focus > 0 && o->ui.focus <= p->n &&
 	    field_key(o, &p->fields[o->ui.focus-1], e)) {
 		/* Label names must not be empty: the Finder shows them in menus. */
@@ -437,7 +596,10 @@ void panels_event(Win *w, const struct desk_event *e)
 		return;
 	}
 	if (hit > 0) o->note = NULL;
-	if (hit > 0 && hit <= p->n) {
+	if (hit >= CUSTOM && p->custom) {
+		p->custom->hit(o, hit, o->ui.value);
+		if (!o->win) return;	/* it closed itself */
+	} else if (hit > 0 && hit <= p->n) {
 		const Field *f = &p->fields[hit-1];
 		if (f->kind == FK_POPUP || f->kind == FK_CHECK) o->edit.v[f->slot] = o->ui.value;
 	} else if (hit == DEFAULTS) {
@@ -445,7 +607,7 @@ void panels_event(Win *w, const struct desk_event *e)
 		prefs_defaults(&d);
 		prefs_merge(&o->edit, &d, p->groups);
 	} else if (hit == SAVE || hit == CANCEL) {
-		if (hit == SAVE && p->groups) {
+		if (hit == SAVE && (p->groups || p->custom)) {
 			for (int i = 0; i < DESK_LABELS; i++)
 				if (!o->edit.label[i][0]) {
 					o->note = "Every label needs a name.";
@@ -454,7 +616,7 @@ void panels_event(Win *w, const struct desk_event *e)
 				}
 			if (save(k)) { draw(k); return; }
 		}
-		o->win = NULL;
+		close_panel(o);
 		wm_free_server_window(w);
 		return;
 	}

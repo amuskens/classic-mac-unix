@@ -106,7 +106,12 @@ void appmac_second(void)
 	bool front = appmac_in_front();
 	uint32 menus = ReadMacInt32(0xa1c), windows = ReadMacInt32(0x9d6);
 	if (!seen) {
-		if (front && menus) {
+		// Running: the startup application has a menu bar, or something
+		// has one (only the startup application, or what it launched, can
+		// have one: it is the first process). A shell that launches its
+		// application at once, such as the Linux Toolbox agent of a private
+		// Mac, may be in front for less than one of these samples.
+		if (menus && (front || ReadMacInt8(0x910))) {
 			seen = true;
 			struct timespec t;
 			clock_gettime(CLOCK_MONOTONIC, &t);

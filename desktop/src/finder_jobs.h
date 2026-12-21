@@ -245,7 +245,20 @@ static struct {
 	int ukind;
 	char ufrom[FIND_PATH];
 	unsigned last_draw;
+	/* The window opens after half a second, so quick copies do not
+	 * flash one; a copy known to be big shows it at once. */
+	unsigned show_at;
+	/* A drop on the desktop places its first item where it landed. */
+	int x, y;
+	char created[256];
 } job = {.fd = -1};
+static void place_dropped(int x, int y, const char *created);
+static unsigned job_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 static volatile sig_atomic_t job_cancel;
 static long long job_sent;
 static void job_term(int sig) { (void)sig; job_cancel = 1; }
@@ -279,12 +292,18 @@ static void draw_job(void)
 	gfx_button(s, rect_make(s->w - 85, 52, 70, 22), "Stop", 0);
 	desk_damage(job.win.win, s->clip);
 }
+static void job_show(void)
+{
+	job.win.win = desk_window(&conn, 340, 84, -1, -1, "Copy", 0);
+	if (job.win.win) draw_job();
+}
 static void job_stop(void)
 {
 	if (job.pid > 0) kill(job.pid, SIGTERM);
 }
 /* Run the copy in a child. It reports T(otal), P(rogress), U(ndo), E(rror). */
-static void start_job(View *v, int cmd, const char *dir, const signed char *how, const char *what)
+static void start_job(View *v, int cmd, const char *dir, const signed char *how, const char *what, int big, int x,
+                      int y)
 {
 	int fds[2];
 	if (pipe(fds)) {
@@ -315,7 +334,9 @@ static void start_job(View *v, int cmd, const char *dir, const signed char *how,
 			}
 		dprintf(job_pipe, "T%lld %d\n", bytes, items);
 		find_progress = job_report;
-		int rc = what ? clip_transfer(how, dir) : run_selection(v, cmd, dir, NULL, how);
+		char created[256] = "";
+		int rc = what ? clip_transfer(how, dir) : run_selection(v, cmd, dir, x >= 0 ? created : NULL, how);
+		if (*created) dprintf(job_pipe, "C%s\n", created);
 		if (rc) dprintf(job_pipe, "E%d\n", job_cancel ? ECANCELED : errno);
 		_exit(0);
 	}
@@ -329,14 +350,20 @@ static void start_job(View *v, int cmd, const char *dir, const signed char *how,
 	job.clip = !!what;
 	job.used = 0;
 	job.ustep = -1;
+	job.x = x;
+	job.y = y;
+	job.created[0] = 0;
 	int n = 0;
 	if (what) n = file_clip_count();
 	else
 		for (int k = 0; k < v->count; k++) n += v->items[k].selected;
-	snprintf(job.title, sizeof job.title, "Copying %d item%s to \"%s\"", n, n == 1 ? "" : "s", base(dir));
-	find_undo_begin("Copy");
-	job.win.win = desk_window(&conn, 340, 84, -1, -1, "Copy", 0);
-	if (job.win.win) draw_job();
+	if (cmd == F_DUP)
+		snprintf(job.title, sizeof job.title, "Duplicating %d item%s", n, n == 1 ? "" : "s");
+	else
+		snprintf(job.title, sizeof job.title, "Copying %d item%s to \"%s\"", n, n == 1 ? "" : "s", base(dir));
+	find_undo_begin(cmd == F_DUP ? "Duplicate" : "Copy");
+	job.show_at = job_now() + (big ? 0 : 500);
+	if (big) job_show();
 }
 static void job_line(char *line)
 {
@@ -355,6 +382,7 @@ static void job_line(char *line)
 	case 'P': job.done = atoll(line + 1); break;
 	case 'E': job.err = atoi(line + 1); break;
 	case 'U': job.ukind = atoi(line + 1); job.ustep = 0; break;
+	case 'C': snprintf(job.created, sizeof job.created, "%s", line + 1); break;
 	}
 }
 static void job_finish(void)
@@ -372,6 +400,7 @@ static void job_finish(void)
 		failure(v);
 		draw(v);
 	}
+	if (*job.created && job.x >= 0) place_dropped(job.x, job.y, job.created);
 }
 /* Called from the event loop: read what the child said. */
 static void job_poll(unsigned now)
@@ -397,6 +426,7 @@ static void job_poll(unsigned now)
 		memmove(job.buf, start, job.used);
 		if (job.used == sizeof job.buf - 1) job.used = 0;	/* overlong line: drop it */
 	}
+	if (!job.win.win && (int)(now - job.show_at) >= 0) job_show();
 	if (job.win.win && now - job.last_draw >= 200) {
 		job.last_draw = now;
 		draw_job();

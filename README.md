@@ -43,6 +43,12 @@ The current [BlueSCSI boot process](docs/disk-boot.md) already needs a Mac OS
 volume to start Penguin and load Linux. Setup on a blank disk will therefore
 need a separate way to start the installer before the first Linux boot.
 
+The design for that is [docs/installer.md](docs/installer.md): a System 7
+application that the user runs under their own Mac OS. Its first stage exists
+(`tools/installer`): it checks the Macintosh, saves the ROM where MacBox can
+use it and lists the SCSI disks Copland could be installed on. It installs
+nothing yet.
+
 ## Test hardware
 
 | machine | CPU / FPU | RAM max | video | network | soft power | emulator stand-in | what it tests |
@@ -69,6 +75,7 @@ power key (IIcx, maybe Q610); a smart plug for the LC II.
 | `scripts/run-qemu.sh` | boots them on QEMU's Quadra 800 |
 | `scripts/make-hda.sh` | `out/HD00_512.hda`: bootable disk for real Macs / BlueSCSI (Mac OS 7.5.3 + Penguin + ext2 root), see docs/disk-boot.md |
 | `scripts/qemu-rom-boot.py` | boots a disk image on q800 with the real Quadra ROM |
+| `tools/installer/` | Copland Installer, a System 7 app (Retro68): stage 1 checks and reports only (`docs/installer.md`; `build.sh`, host test `test_core.c`, emulator tests `qemu-test.py` and `snow-test.py`) |
 
 ```
 scripts/build.sh                       # first build takes ~15-20 min (kernel)

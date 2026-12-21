@@ -39,7 +39,7 @@ try:
     check('test -f Documents/Alpha && test -f Documents/.finf/Alpha && '
           'test -f Documents/Beta.macapp && test ! -e Documents/Note && test -f Desktop/Note')
     for leaf, target in [('Alpha alias', 'Alpha'), ('Alpha alias 2', 'Alpha'),
-                         ('Beta.macapp alias', 'Beta.macapp')]:
+                         ('Beta alias', 'Beta.macapp')]:
         check(f"""test "$(readlink 'Desktop/{leaf}')" = "/home/mac/Documents/{target}" """)
     d.click(610, 215)
     d.key('meta_l-backspace', .7)

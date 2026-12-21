@@ -18,6 +18,7 @@
 #define DIRNAME "/var/lib/macbox-settings"
 typedef struct {
 	int ram, depth, shared, priority;
+	int finder;	/* a private MacBox boots the Finder (docs/app-macs.md) */
 } Options;
 static int valid_key(const char *s)
 {
@@ -59,10 +60,11 @@ static Options load(const char *name, int legacy)
 		return o;
 	}
 	/* The original three numbers imply automatic or inherited priority. */
-	if (fscanf(f, "%d %d %d %d", &tmp.ram, &tmp.depth, &tmp.shared, &tmp.priority) >= 3 &&
+	if (fscanf(f, "%d %d %d %d %d", &tmp.ram, &tmp.depth, &tmp.shared, &tmp.priority, &tmp.finder) >= 3 &&
 	    (!tmp.ram || valid_ram(tmp.ram)) && (!tmp.depth || valid_depth(tmp.depth)) &&
 	    (tmp.shared == 0 || tmp.shared == 1)) {
 		if (tmp.priority < BOX_AUTO || tmp.priority > BOX_FOREGROUND) tmp.priority = BOX_AUTO;
+		if (tmp.finder != 1) tmp.finder = 0;
 		o = tmp;
 	}
 	fclose(f);
@@ -71,8 +73,12 @@ static Options load(const char *name, int legacy)
 static int save(const char *name, Options o)
 {
 	char text[64];
-	snprintf(text, sizeof text, o.priority ? "%d %d %d %d\n" : "%d %d %d\n",
-	         o.ram, o.depth, o.shared, o.priority);
+	/* Older launchers read three or four numbers: add fields only when set */
+	if (o.finder)
+		snprintf(text, sizeof text, "%d %d %d %d 1\n", o.ram, o.depth, o.shared, o.priority);
+	else
+		snprintf(text, sizeof text, o.priority ? "%d %d %d %d\n" : "%d %d %d\n",
+		         o.ram, o.depth, o.shared, o.priority);
 	return settings_save(name, text);
 }
 static int host_mb(void)
@@ -248,6 +254,17 @@ int box_resolve(int argc, char **argv)
 	printf("%d %d\n", o.ram, o.depth);
 	return 0;
 }
+/* desk box-finder UID KEY (root, macbox-local): "finder" when this
+ * private MacBox should boot the Finder, else "shell" */
+int box_finder(int argc, char **argv)
+{
+	if (argc != 3 || getuid() || strncmp(argv[2], "i-", 2) || !valid_key(argv[2]))
+		return 1;
+	char file[48];
+	snprintf(file, sizeof file, "%u-%s", (unsigned)strtoul(argv[1], NULL, 10), argv[2]);
+	puts(load(file, 0).finder ? "finder" : "shell");
+	return 0;
+}
 int box_request(int argc, char **argv)
 {
 	int route = !strcmp(argv[0], "box-route");
@@ -277,16 +294,17 @@ int box_request(int argc, char **argv)
 	return 0;
 }
 
-enum { W = 394, H = 262 };
+enum { W = 394, H0 = 262, FINDER_ROW = 28 };
+static int H = H0;	/* + FINDER_ROW for a private installation */
 static Win *panel;
 static Options edit;
 static Partition partition;
-static int personal, editable, can_share, typing, base, minimum;
+static int personal, editable, can_share, typing, base, minimum, finder_row;
 static char file[48], label[DESK_TITLE_LEN], digits[4];
 static char previous[sizeof digits];
 static int selected, undo, previous_typing;
 static const char *error;
-enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, PRIORITY, RESET, CANCEL, SAVE };
+enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, PRIORITY, FINDER, RESET, CANCEL, SAVE };
 static UiState ui;
 static Options defaults;
 static void panel_defaults(void)
@@ -397,10 +415,14 @@ static int controls(UiControl *c)
 	                     .flags=off, .items=labels[personal], .count=4};
 	c[n++] = (UiControl){PRIORITY, UI_POPUP, rect_make(102,124,224,24),
 	                     .value=edit.priority, .flags=off, .items=priorities[personal], .count=3};
-	c[n++] = (UiControl){RESET, UI_BUTTON, rect_make(16,223,114,24),
+	int dy = finder_row ? FINDER_ROW : 0;
+	if (finder_row)
+		c[n++] = (UiControl){FINDER, UI_CHECK, rect_make(102,154,240,20), "Start with the Finder",
+		                     edit.finder, off};
+	c[n++] = (UiControl){RESET, UI_BUTTON, rect_make(16,223+dy,114,24),
 	                     personal ? "Use Defaults" : "Reset", .flags=dim};
-	c[n++] = (UiControl){CANCEL, UI_BUTTON, rect_make(198,223,78,24), "Cancel"};
-	c[n++] = (UiControl){SAVE, UI_BUTTON, rect_make(292,223,84,24), "Save", .flags=dim | UI_DEFAULT};
+	c[n++] = (UiControl){CANCEL, UI_BUTTON, rect_make(198,223+dy,78,24), "Cancel"};
+	c[n++] = (UiControl){SAVE, UI_BUTTON, rect_make(292,223+dy,84,24), "Save", .flags=dim | UI_DEFAULT};
 	return n;
 }
 static void draw(void)
@@ -439,11 +461,14 @@ static void draw(void)
 	gfx_text(&s, 296, 78, "MB", ink, 0);
 	gfx_text(&s, 16, 110, "Color depth", ink, 1);
 	gfx_text(&s, 16, 140, "CPU priority", ink, 1);
-	gfx_hline(&s, 16, W - 16, 154, C_GRAY3);
+	int dy = finder_row ? FINDER_ROW : 0;
+	if (finder_row)
+		gfx_text(&s, 16, 168, "System", ink, 1);
+	gfx_hline(&s, 16, W - 16, 154 + dy, C_GRAY3);
 	Options eff = resolve(edit, defaults, base, minimum, partition);
 	if (edit.shared) {
-		gfx_text(&s, 16, 172, "Shares the main Mac's RAM, screen and files.", C_BLACK, 1);
-		gfx_text(&s, 16, 189, "Apps in this Mac can affect each other.", C_BLACK, 0);
+		gfx_text(&s, 16, 172 + dy, "Shares the main Mac's RAM, screen and files.", C_BLACK, 1);
+		gfx_text(&s, 16, 189 + dy, "Apps in this Mac can affect each other.", C_BLACK, 0);
 	} else {
 		if (!eff.ram)
 			snprintf(line, sizeof line, "Minimum exceeds automatic memory budget.");
@@ -452,10 +477,10 @@ static void draw(void)
 				 eff.depth);
 		else
 			snprintf(line, sizeof line, "Next launch   %d MB, %d-bit color", eff.ram, eff.depth);
-		gfx_text(&s, 16, 172, line, C_BLACK, 1);
+		gfx_text(&s, 16, 172 + dy, line, C_BLACK, 1);
 		snprintf(line, sizeof line, "App partition: %d MB preferred, %d MB minimum",
 			 partition.preferred, partition.minimum);
-		gfx_text(&s, 16, 189,
+		gfx_text(&s, 16, 189 + dy,
 			 partition.minimum ? line :
 			 personal && !can_share ? "Installed shortcuts need their private disk."
 			 : minimum == 2		? "Experimental minimum of 2 MB for this system."
@@ -466,10 +491,11 @@ static void draw(void)
 	const char *note = error		     ? error
 			   : !editable		     ? "Administrator access required."
 			   : edit.shared	     ? "Opens inside the Mac OS window."
+			   : edit.finder	     ? "The Finder starts first: slower, uses more memory."
 			   : eff.ram > host_mb() / 2 ? "Warning: this uses over half of Linux memory."
 			   : priority == BOX_FOREGROUND ? "Save to favor the front MacBox immediately."
 						     : "Save to apply balanced priority immediately.";
-	gfx_text(&s, 16, 210, note, error ? C_RED : C_GRAY5, 0);
+	gfx_text(&s, 16, 210 + dy, note, error ? C_RED : C_GRAY5, 0);
 	ui_draw(&s, &ui, c, n);
 	wm_damage(panel, rect_make(0, 0, W, H));
 }
@@ -481,6 +507,10 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 		wm_select(panel);
 		return;
 	}
+	/* Installed applications and local copies (i- keys) run in a private
+	 * Mac that can start without the Finder; let the user keep it */
+	finder_row = req && req->key[0] == 'i';
+	H = H0 + (finder_row ? FINDER_ROW : 0);
 	uint8_t *buf = calloc(W, H);
 	if (!buf)
 		return;
@@ -568,6 +598,7 @@ void box_event(Win *w, struct desk_event *e)
 		break;
 	case DEPTH: edit.depth = ui.value ? 8 << (ui.value-1) : 0; break;
 	case PRIORITY: edit.priority = ui.value; break;
+	case FINDER: edit.finder = ui.value; break;
 	case RESET:
 		edit = (Options){0};
 		typing = 0;

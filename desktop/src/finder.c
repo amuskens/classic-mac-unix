@@ -88,7 +88,10 @@ static int expandable(View *v, const Item *i);
 static int opened_index(View *v, const char *rel);
 static const char *row_rel(const Item *i);
 static void search_start(View *v, const char *query);
-static void recent_add(const char *target);
+static void recent_add(const char *target, int app);
+static void recent_update(void);
+static void recent_open(View *v, int32_t value);
+static void open_item(View *v, Item *i);
 /* Finder Preferences (Command-comma), saved per user. The sidebar is
  * optional and starts off on 68k Macs, where width is scarce. */
 static struct { int toolbar, status, sidebar, spatial, folders_first; } prefs;
@@ -929,7 +932,8 @@ static int expandable(View *v, const Item *i)
 {
 	return listing(v) && S_ISDIR(i->st.st_mode) && !i->shortcut && !i->badge && i->depth < 8 && !v->volume;
 }
-/* Integer human sizes: 999 bytes, 12 KB, 1.4 MB, 2.0 GB. */
+/* Integer human sizes: 999 bytes, 12 KB, 1.4 MB, 2.0 GB, with the
+ * decimal separator chosen in Region. */
 static void human(char *out, size_t n, unsigned long long bytes)
 {
 	static const char *unit[] = {"KB", "MB", "GB", "TB"};
@@ -938,7 +942,20 @@ static void human(char *out, size_t n, unsigned long long bytes)
 	unsigned long long tenths = bytes * 10 / 1024;
 	while (tenths >= 10240 && u < 3) { tenths /= 1024; u++; }
 	if (tenths >= 1000) snprintf(out, n, "%llu %s", tenths / 10, unit[u]);
-	else snprintf(out, n, "%llu.%llu %s", tenths / 10, tenths % 10, unit[u]);
+	else snprintf(out, n, "%llu%c%llu %s", tenths / 10, prefs_decimal(), tenths % 10, unit[u]);
+}
+/* Region's date, and its time for Get Info. */
+static void stamp_text(char *out, int size, time_t when, int with_time)
+{
+	struct tm tm;
+	if (!localtime_r(&when, &tm)) { snprintf(out, size, "?"); return; }
+	prefs_format_date(&tm, out, size);
+	if (!with_time) return;
+	int n = strlen(out);
+	if (n + 3 < size) {
+		strcpy(out + n, ", ");
+		prefs_format_time(&tm, 0, out + n + 2, size - n - 2);
+	}
 }
 static void dotted(Surface *s, Rect r)
 {
@@ -1242,7 +1259,7 @@ static void draw_region(View *v, Rect dirty)
 				field_text(s, cols.kind, y, scaled(85), k, fg);
 			}
 			if (cols.date >= 0) {
-				strftime(text, sizeof text, "%d %b %Y", localtime(&i->st.st_mtime));
+				stamp_text(text, sizeof text, i->st.st_mtime, 0);
 				field_text(s, cols.date, y, scaled(81), text, fg);
 			}
 		} else {
@@ -1524,7 +1541,7 @@ static void info(View *v, Item *i)
 	free_open_with(v);
 	v->box_info = box_path(v, i, path);
 	if (!v->box_info && !path_of(v, i, path)) prepare_open_with(v, path, i);
-	strftime(stamp, sizeof stamp, "%d %b %Y, %H:%M", localtime(&i->st.st_mtime));
+	stamp_text(stamp, sizeof stamp, i->st.st_mtime, 1);
 	v->dialog = F_INFO;
 	if (i->badge && S_ISBLK(i->st.st_mode)) {
 		snprintf(v->prompt, sizeof v->prompt, "%s\n%s, unmounted\n%.126s", i->name, kind(i), i->shortcut);
@@ -1695,7 +1712,7 @@ static void open_item(View *v, Item *i)
 		/* Remember the original, not an alias or a search result. */
 		char *real = realpath(p, NULL);
 		if (real) {
-			if (strlen(real) < FIND_PATH) recent_add(real);
+			if (strlen(real) < FIND_PATH) recent_add(real, i->app != 0);
 			free(real);
 		}
 	}
@@ -1820,8 +1837,13 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 		return rc;
 	}
 	if (cmd == F_DUP || cmd == F_ALIAS) {
+		/* Name an alias the way its original is shown: "Beta alias", not
+		 * "Beta.macapp alias". The link still resolves to the launcher. */
+		int stem = (int)strlen(i->name);
+		if (cmd == F_ALIAS && launcher(i->name)) stem -= 7;
+		if (stem > 240) stem = 240;
 		for (int n = 1; n < 100; n++) {
-			snprintf(leaf, sizeof leaf, "%.240s %s", i->name, cmd == F_DUP ? "copy" : "alias");
+			snprintf(leaf, sizeof leaf, "%.*s %s", stem, i->name, cmd == F_DUP ? "copy" : "alias");
 			if (n > 1)
 				snprintf(leaf + strlen(leaf), 6, " %d", n);
 			if (find_join(to, dir, leaf))
@@ -1844,6 +1866,27 @@ static int change(View *v, Item *i, int cmd, const char *dir, char *created)
 	if (!result) record(cmd == F_PASTE ? FIND_UNDO_CREATE : FIND_UNDO_MOVE, p, to);
 	if (!result && created && !*created) snprintf(created, 256, "%.255s", name);
 	return result;
+}
+/* Place the first dropped item under the pointer. Other selected items
+ * keep their automatic grid positions. */
+static void place_dropped(int x, int y, const char *created)
+{
+	Surface *s = &views->win->s;
+	for (int n = 0; n < views->count; n++) {
+		Item *i = views->items + n;
+		if (i->shortcut || strcmp(i->name, created)) continue;
+		int w = scaled(96), h = icon_cell_h();
+		i->placed = text_size;
+		i->x = x - w/2;
+		i->y = y - 19;
+		if (i->x + w > s->w) i->x = s->w - w;
+		if (i->y + h > s->h) i->y = s->h - h;
+		if (i->x < 0) i->x = 0;
+		if (i->y < 0) i->y = 0;
+		select_one(views, n);
+		draw(views);
+		break;
+	}
 }
 #include "finder_jobs.h"
 static const char *undo_label(int cmd)
@@ -1895,11 +1938,20 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 			}
 			if (conflicts_begin(v, cmd, dir, x, y)) return;
 		}
-		if (cmd == F_PASTE && big_selection(v, how)) {
-			start_job(v, cmd, dir, how, NULL);
+		/* Every copy runs in the background, with a progress window if it
+		 * takes more than a moment: 1 MB from a floppy takes half a minute. */
+		if (cmd == F_PASTE) {
+			start_job(v, cmd, dir, how, NULL, big_selection(v, how), x, y);
 			free(how);
 			return;
 		}
+	} else if (cmd == F_DUP) {
+		if (pend.active || job.pid) {
+			message(v, "Wait for the current copy to finish.");
+			return;
+		}
+		start_job(v, cmd, dir, NULL, NULL, big_selection(v, NULL), -1, -1);
+		return;
 	}
 	undo_start(undo_label(cmd));
 	if (run_selection(v, cmd, dir, x >= 0 ? created : NULL, how)) {
@@ -1909,25 +1961,7 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 	undo_stop();
 	free(how);
 	refresh();
-	if (!*created) return;
-	/* Place the first dropped item under the pointer. Other selected items
-	 * keep their automatic grid positions. */
-	Surface *s = &views->win->s;
-	for (int n = 0; n < views->count; n++) {
-		Item *i = views->items + n;
-		if (i->shortcut || strcmp(i->name, created)) continue;
-		int w = scaled(96), h = icon_cell_h();
-		i->placed = text_size;
-		i->x = x - w/2;
-		i->y = y - 19;
-		if (i->x + w > s->w) i->x = s->w - w;
-		if (i->y + h > s->h) i->y = s->h - h;
-		if (i->x < 0) i->x = 0;
-		if (i->y < 0) i->y = 0;
-		select_one(views, n);
-		draw(views);
-		break;
-	}
+	if (*created) place_dropped(x, y, created);
 }
 static void apply(View *v, int cmd, const char *dir) { apply_at(v, cmd, dir, -1, -1); }
 static void confirm_dialog(View *v)
@@ -2403,7 +2437,7 @@ static void action(View *v, int cmd)
 				break;
 			}
 			char stamp[64];
-			strftime(stamp, sizeof stamp, "%d %b %Y, %H:%M", localtime(&st.st_mtime));
+			stamp_text(stamp, sizeof stamp, st.st_mtime, 1);
 			v->box_info = 0;
 			v->dialog = F_INFO;
 			snprintf(v->prompt, sizeof v->prompt,
@@ -3135,6 +3169,7 @@ int desk_finder_main(void)
 	}
 	load_pins();
 	refresh_pins();
+	recent_update();
 	struct desk_event e;
 	catalog_delay = mac_progress() ? 100 : 0;
 	int idle_ms = 0;
@@ -3183,6 +3218,7 @@ int desk_finder_main(void)
 		 * dialogs and panels. MacBox gets the distinct physical key. */
 		if (e.kind == DESK_EV_KEY && e.code == KEY_KPENTER) e.code = KEY_ENTER;
 		if (e.kind == DESK_EV_APPEARANCE) {
+			if (e.code & DESK_PREFS_APPLE_MENU) recent_update();
 			/* Highlight or label colours changed: repaint every window. */
 			label_colors();
 			for (View *a = views; a < views + WINDOWS; a++)
@@ -3226,7 +3262,8 @@ int desk_finder_main(void)
 			dock_event(v, e);
 			break;
 		case DESK_EV_MENU:
-			action(v, e.code);
+			if (e.code == F_OPEN_RECENT) recent_open(v, e.value);
+			else action(v, e.code);
 			break;
 		case DESK_EV_KEY: {
 			if (!e.value) continue;

@@ -1,4 +1,10 @@
 #!/bin/sh
+# The text console in Monaco 9 from the Mac ROM, black on white ("nomacfont"
+# keeps the kernel's font and colours; docs/desktop.md, "Text console").
+case " $(cat /proc/cmdline) " in
+    *" nomacfont "*) ;;
+    *) [ -x /usr/bin/desk ] && /usr/bin/desk console-font;;
+esac
 # Paint before starting services. Keep recovery and text logins visible.
 unset DESK_SPLASH_PAINTED
 case " $(cat /proc/cmdline) " in
@@ -8,7 +14,8 @@ case " $(cat /proc/cmdline) " in
             /usr/bin/desk -B && export DESK_SPLASH_PAINTED=1
         fi;;
 esac
-hostname copland
+# The computer name from the Sharing control panel, else the default.
+hostname -F /etc/hostname 2>/dev/null || hostname copland
 echo
 echo "  Copland OS - booted on $(uname -m), kernel $(uname -r)"
 grep -E '^(CPU|MMU|FPU|Model|System Memory)' /proc/hardware 2>/dev/null | sed 's/^/  /'

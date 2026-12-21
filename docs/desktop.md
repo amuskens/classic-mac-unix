@@ -34,6 +34,34 @@ fallback after the window manager starts. About This Computer uses the same
 emblem in the desktop palette. For a diagnostic boot use
 `console=tty0 console=ttyS0 desktop nosplash`.
 
+### Text console
+
+The first thing rcS does is `desk console-font`. It gives the Linux text
+console on tty1 the Mac's own fixed-width font and black text on white.
+
+* **Font.** With the F1ACAD13 Quadra ROM at `/etc/macbox/ROM`, Monaco 9 is
+  read from the ROM and loaded with `KDFONTOP`. The glyphs are 6 by 11 pixels,
+  which gives 106 by 43 characters on a 640 by 480 screen instead of 80 by 30.
+  The glyphs go in CP437 order, so the kernel's default Unicode map finds
+  them. Accented letters come from Monaco. Box drawing, shades and block
+  characters are drawn by `desktop/src/consolefont.c`, because Monaco lacks
+  them. No font data is part of the build. Without a supported ROM the kernel
+  font stays. Kernel messages from before rcS use the kernel font until the
+  switch, then the whole screen is redrawn in Monaco.
+* **Colours.** At 4 bits per pixel and up, the console palette of tty1 gets
+  white for entry 0, the background, and black for entry 7, the text. The
+  bright colours are darkened so they stay readable on white. Text already on
+  the screen changes with the palette. Explicit black text (`ESC [30m`) is
+  white and is not visible on the default background. At 1 and 2 bits per
+  pixel fbcon ignores the palette, so the screen is shown in reverse video
+  instead. A terminal reset (`reset`, `ESC c`) restores the kernel's colours
+  until the next boot.
+* `nomacfont` on the kernel command line keeps the kernel font and colours.
+
+This needs `CONFIG_CONSOLE_TRANSLATIONS` (config/kernel.fragment). Without
+it the console took each Unicode character below 256 as a glyph number and
+dropped the rest, so é showed as Θ and box drawing showed nothing.
+
 ## 1. Constraints
 
 The design is set by the smallest machine, the **LC II**: a 68030 at 16 MHz,
@@ -1343,8 +1371,12 @@ of the screen. Closing or minimizing the last window brings it back. A
 MacBox with no visible windows leaves the Dock visible on an empty desktop.
 
 In [Control Panels > Dock](control-panels.md#dock), choose to hide the
-Dock only when a window overlaps it, keep it visible, or use the default
-behavior. Save stores the choice for your account.
+Dock only when a window overlaps it, keep it visible, turn it off, or use
+the default behavior. Save stores the choice for your account. A window
+must cover a third of the Dock's height before it hides the Dock. With
+the Dock off, launches show the System 7-style progress dialog (the
+stage text and a moving barber-pole bar, redrawn every 100 ms) and
+minimize animates to the Application menu.
 
 Move the pointer or drag an item to the bottom edge to reveal the Dock.
 With effects on, a hidden Dock slides up over about 150 ms and slides
@@ -1504,7 +1536,10 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   as Downloads or Desktop brings only its own forks. Use a permanent local
   copy for larger folders and for programs that write beside themselves.
 * File > MacBox Settings controls RAM, depth, CPU priority and whether a shared app opens
-  in the main Finder Mac. Installed shortcuts use their private disk.
+  in the main Finder Mac. Installed shortcuts use their private disk. A
+  private MacBox starts its application without the Finder. Check **Start
+  with the Finder** for an application that needs the Finder (see
+  [App Macs](app-macs.md#private-macs-without-the-finder)).
 * Installers named Install, Setup (including longer names containing those
   words) and .sea files open as integrated windows on a private System 7
   disk. The hidden main Mac starts alongside Finder on systems with at

@@ -1471,6 +1471,18 @@ void snapshot_emulop_done(uint16 opcode, M68kRegisters *r)
 	static uint32 idle_points;
 	static double last_status;
 	idle_points++;
+	// Until the snapshot: each change of the current application (CurApName,
+	// the process running at this idle point) with its time, so a Mac that
+	// starts its application through the Finder can be timed as precisely
+	// as a startupapp Mac (tools/appmacs/finderless-test.py)
+	if (timing) {
+		static std::string last_front;
+		std::string front = cur_app_name();
+		if (front != last_front) {
+			last_front = front;
+			printf("macbox: current application \"%s\" at %.3f s\n", front.c_str(), now - t_start);
+		}
+	}
 	if (timing && now - last_status >= 10) {
 		last_status = now;
 		printf("macbox: snapshot: waiting at %.1f s: %u idle points, front app \"%s\", sr %04x\n",

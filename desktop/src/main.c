@@ -6,6 +6,7 @@
  *   deskclock  clock client      (also: desk clock)
  *   desktext   text window       (also: desk text FILE)
  *   deskbench  polling benchmark (also: desk bench MODE SECONDS)
+ *   desk console-font  Monaco 9 from the ROM, black on white, for tty1
  */
 #include "boxsettings.h"
 #include "netshare.h"
@@ -24,6 +25,7 @@ int desk_server_main(int argc, char **argv);
 int desk_clock_main(int argc, char **argv);
 int desk_text_main(int argc, char **argv);
 int desk_bench_main(int argc, char **argv);
+int console_font_main(int argc, char **argv);
 
 int main(int argc, char **argv)
 {
@@ -34,6 +36,7 @@ int main(int argc, char **argv)
 		argc--;
 		argv++;
 	}
+	if (!strcmp(name, "console-font")) return console_font_main(argc, argv);
 	if (!strcmp(name, "snapshots")) return snapshots_main(argc, argv);
 	if (!strcmp(name, "startup-disk")) return startup_disk_main(argc, argv);
 	if (!strcmp(name, "startup-targets") && argc == 1) return startup_helper();
@@ -66,6 +69,7 @@ int main(int argc, char **argv)
 	if (!strcmp(name, "app-size")) return argc == 2 ? mac_app_size(argv[1]) : 1;
 	if (!strcmp(name, "box-settings") || !strcmp(name, "box-route")) return box_request(argc, argv);
 	if (!strcmp(name, "box-resolve")) return box_resolve(argc, argv);
+	if (!strcmp(name, "box-finder")) return box_finder(argc, argv);
 	if (!strcmp(name, "deskterm") || !strcmp(name, "terminal"))
 		return desk_term_main();
 	if (!strcmp(name, "deskfinder") || !strcmp(name, "finder"))

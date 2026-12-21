@@ -89,6 +89,19 @@ case "$mode" in
             if mkdir -m 700 "$dir/launch" 2>/dev/null; then chown "$uid" "$dir/launch"; fi
             [ ! -L "$dir/launch" ] && [ -d "$dir/launch" ] && [ "$(stat -c %u "$dir/launch")" = "$uid" ] || fail "unsafe launch directory"
             set -- --snapshot-dir "$dir/launch" --snapshot-ctl "$dir/ctl-$mode-$recipient"
+            # Without the Finder: the Linux Toolbox agent is the startup
+            # application, launches the target and ends the Mac when it
+            # quits (docs/app-macs.md). Only on the fixed base whose System
+            # Folder holds the agent (make-hda.sh writes appbase.shell).
+            # MacBox Settings' "Start with the Finder" keeps the Finder for
+            # one installation, root's /etc/macbox/local-finder for all.
+            shell=/var/lib/macbox/appbase.shell
+            if [ "$base" = /var/lib/macbox/appbase.dsk ] && [ ! -e /etc/macbox/local-finder ] &&
+               [ -f "$shell" ] && [ ! -L "$shell" ] && [ "$(stat -c %u "$shell")" = 0 ] &&
+               [ "$(cat "$shell")" = "Linux Toolbox" ] &&
+               [ "$(/usr/bin/desk box-finder "$uid" "i-$key" 2>/dev/null)" = shell ]; then
+                set -- "$@" --startupapp "Linux Toolbox"
+            fi
         fi;;
     install)
         export MACBOX_INSTALLER=1 MACBOX_DESKTOP_TARGET="$MACBOX_DESKTOP_TITLE"

@@ -120,7 +120,7 @@ static void clip_run(View *v, const char *dir, signed char *how)
 		for (int k = 0; k < file_clip.count && !big; k++)
 			if (!(how && how[k] == HOW_SKIP)) big = measure(file_clip.files[k].path, &bytes, &items, 0);
 		if (big) {
-			start_job(v, F_PASTE, dir, how, "clipboard");
+			start_job(v, F_PASTE, dir, how, "clipboard", 0, -1, -1);
 			return;
 		}
 	}

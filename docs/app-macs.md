@@ -192,6 +192,33 @@ For the desktop run `tools/appmacs/run-desktop-test.sh` (QEMU q800,
 timings in `out/appmacs-desktop/report.txt` and captures screenshots of
 the global File menu and overlapping documents.
 
+### What the Finder costs
+
+`tools/appmacs/finderless-test.py` boots the same System 7.5.3 disk
+(minimal set, 8 MB Mac, headless) two ways. With `startupapp SimpleText`,
+the Finder never starts. Without it, the Finder starts and launches
+SimpleText from Startup Items, the way a Finder-launched private Mac
+(`macbox-local`) gets to its application. Until the snapshot, macbox logs
+each change of `CurApName` ("current application ... at T s"). The figures
+below are QEMU q800 with `-icount 6`, three runs of each mode (min and max
+within 0.6 s). Guest time follows instructions executed, about 15.6 MIPS,
+so it does not depend on host load. It is not a measurement of a real Mac.
+
+| | startupapp | Finder, then SimpleText |
+|---|---:|---:|
+| SimpleText first runs (`CurApName`) | 7.7 s | 13.5 s (Finder idle at 7.7 s) |
+| non-zero Mac RAM at the snapshot, 2 s after the window | 2136 KB | 2719 KB |
+| macbox private memory (RssAnon) | 2056 kB | 2635 kB |
+| disk blocks written before the snapshot (layer) | 0 KB | 30 KB |
+
+Both Macs reach the same point of the boot by 7.7 s. The Finder then
+spends about 5.8 s, drawing the desktop and writing its desktop database,
+before it launches the startup item. The Finder also keeps about 580 KB of
+the Mac's RAM, and with it the Linux memory of every launch. It stays a
+background process and gets time about every 5 s. The screen-poll column in
+the report is coarse: the control FIFO is read only at idle points, and each
+screenshot takes the Mac's time.
+
 ## 5. Limits and open issues
 
 - Saving into ~/Mac (the "Unix" volume) works since ExtFS refuses to
@@ -226,6 +253,58 @@ the global File menu and overlapping documents.
 - One application per profile. The Finder can route a document when it
   launches the application. If a local copy is already running, System 7
   may send it the event directly.
+
+## Private Macs without the Finder
+
+A private MacBox (`macbox-local`, started by `desk-local` for a local or
+installed application) used to boot the Finder, then ask the Linux Toolbox
+agent to have the Finder launch the application. Now it boots with the
+agent as its startup application:
+
+- `scripts/install-mac-apps.sh` puts a second copy of the agent in the
+  System Folder (the startup application must be there). The copy in
+  Startup Items is unchanged and still runs when the Finder starts.
+- `make-hda.sh` checks the app base with hfsutils and writes
+  `/var/lib/macbox/appbase.shell` only if its System Folder holds the
+  agent. `macbox-local` passes `--startupapp "Linux Toolbox"` for `app` and
+  `installed` launches with a target, only on that fixed base. Installers,
+  disk images and CDs keep the Finder. **Start with the Finder** in the
+  application's MacBox Settings keeps the Finder for that installation (a
+  fifth number, 1, in `/var/lib/macbox-settings/UID-i-KEY`, read with
+  `desk box-finder UID i-KEY`). Root's `/etc/macbox/local-finder` keeps it
+  for every launch. Use the setting for an application that sends Apple
+  events to the Finder or needs a control panel.
+- The agent sees that `FinderName` names its own process. It opens the
+  applications in Startup Items (aliases resolved, never itself), as the
+  Finder does, so setup helpers such as Netscape Setup still run.
+  `mactool launch` calls `LaunchApplication` directly instead of sending an
+  open event to the Finder.
+- Once the target has been launched, the agent quits as soon as no
+  foreground process other than itself is left, so a helper that the
+  application starts keeps the Mac running. macbox sees the startup
+  application quit and ends the Mac (exit 80, section 1). If nothing is
+  launched within two minutes, the agent quits as well. The agent may be in
+  front for less than a second, so macbox counts the startup application
+  as running once any process has a menu bar, not only when it saw the
+  startup application in front.
+- Documents (`open REL` on the control FIFO) go to the launch's target,
+  never to the startup application.
+- Without the Finder, Apple menu items and control panels cannot be opened
+  through the agent. The agent sends those to the Finder, and the request
+  fails.
+
+`tools/appmacs/local-shell-test.py` runs SimpleText through `macbox-local`
+on the desktop both ways. QEMU q800, 48 MB, `-icount 6` (time from
+instructions executed, not a real Mac), guest seconds from the start of
+`macbox-local`:
+
+| | without the Finder | with the Finder |
+|---|---:|---:|
+| the agent answers `mactool ping` | 11.0 s | 13.7 s |
+| SimpleText's window on the desktop | 13.0 s | 16.3 s |
+
+In both modes a document in `~/Mac` opens in SimpleText, and Command-Q ends
+SimpleText, the Mac and `macbox-local`.
 
 ## 6. Opening documents across Macs
 

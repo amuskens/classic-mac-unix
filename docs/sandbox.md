@@ -631,6 +631,13 @@ influence. Since the review:
   by Mac code; the tests read the state they check from `/proc` and the file
   system where they can, and treat log lines only as the Mac's own account.
 
+- **The AppleTalk tap** ([appletalk.md](appletalk.md)): macbox opens
+  `/dev/net/tun` and makes a non-persistent `atmacN` owned by the Mac's
+  user, with ARP off and `rp_filter=1`, after the Terminal helper is
+  forked (the shells never hold it) and before Landlock and seccomp. The
+  confined Mac only reads and writes that descriptor; it opens no file and
+  makes no socket for it.
+
 ### 2.9 Main's round 4 under the sandbox (supervisor, snapshots, NuBus)
 
 Merged from main after the second review; what changed for the sandbox:
@@ -1115,7 +1122,14 @@ Terminal, can still do:
   folder) are still reachable. Mac code itself cannot make a Unix socket
   (`socket(AF_UNIX)` and datagram socket pairs are refused) and macbox's
   own Unix sockets are all connected stream or seqpacket ones, which
-  cannot `sendto()` an address.
+  cannot `sendto()` an address. The one exception is the PDF Printer's
+  (docs/pdf-printer.md): macbox makes four seqpacket sockets as the user
+  before the lock-down and connects them to the print service
+  `/run/macprint/socket` one after another as connections break. Until
+  they are used, Mac code could `connect()` them elsewhere, but a seqpacket
+  socket reaches only seqpacket listeners (the print service, which takes
+  the user from `SO_PEERCRED`, and the desktop's socket, which refuses a
+  box's second client).
 - **What `macfile` prints is checked by `mactool`**, not by macbox (Mac
   code controls macbox's side of the socket): a path in the shared folder,
   without links (docs/remote-toolbox.md). A Mac can still answer with any

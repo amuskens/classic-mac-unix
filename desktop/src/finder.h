@@ -73,7 +73,8 @@ enum {
 	F_HELP,		/* keyboard shortcuts */
 	F_MOVE_HERE,	/* paste copied items as a move */
 	F_RECENTS,
-	F_EMPTY_NOW	/* Empty Trash without asking */
+	F_EMPTY_NOW,	/* Empty Trash without asking */
+	F_OPEN_RECENT	/* from the Apple menu: value names the item (deskproto.h) */
 };
 /* The client describes the selection, the server owns all menu labels and commands. */
 enum {

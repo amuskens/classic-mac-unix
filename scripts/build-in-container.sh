@@ -146,8 +146,12 @@ if [ "${SKIP_MACBOX:-0}" != 1 ]; then
 fi
 # User accounts: doas and passwd, static musl, set-user-ID (docs/accounts.md)
 WORK=$WORK OUT=$OUT SRC=$SRC JOBS=$JOBS bash "$SRC/tools/accounts/build.sh"
+# AppleTalk printers for the Macs (docs/appletalk.md): static musl, so after accounts
+WORK=$WORK OUT=$OUT SRC=$SRC M68K_PROFILE=$profile bash "$SRC/appletalk/build.sh"
 # native desktop (docs/desktop.md): one static binary, clients as symlinks
 make -C "$SRC/desktop" OBJ="$WORK/desk-obj$obj_suffix" "${speed_flags[@]}" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
+# print service (docs/printing.md): macprintd, and macprint as a link to it
+make -C "$SRC/print" OBJ="$WORK/print-obj$obj_suffix" "${speed_flags[@]}" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
 # Mac ROM (not in git): images/quadra.rom -> /etc/macbox/ROM
 if [ -f "$SRC/images/quadra.rom" ]; then
     mkdir -p "$OUT/rootfs-extra/etc/macbox"

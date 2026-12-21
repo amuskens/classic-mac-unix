@@ -138,6 +138,61 @@ static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 		"   k   kcaack ",
 		"   kkkkkcaack ",
 		"       kkkkkk "};
+	static const char *const energy[] = {
+		"     kkkk     ",
+		"    kyyyyk    ",
+		"   kyywyyyk   ",
+		"   kywyyyyk   ",
+		"   kyyyyyyk   ",
+		"    kyyyyk    ",
+		"     kddk     ",
+		"     kggk     ",
+		"     kddk     ",
+		"      kk      "};
+	static const char *const region[] = {
+		"    kkkkkk    ",
+		"  kkooeeookk  ",
+		" koeeeeeooook ",
+		" kooeeeeooeek ",
+		"koooooeeoeeeok",
+		"kooooooooeeeok",
+		" kooooooooeek ",
+		" kooooeoooook ",
+		"  kkoeeoookk  ",
+		"    kkkkkk    "};
+	static const char *const apple_menu[] = {
+		" kkkkkkkkkkkk ",
+		" kwwewwwwwwwk ",
+		" kwrrrwwwwwwk ",
+		" kwrrrwwwwwwk ",
+		" kkkkkkkkkkkk ",
+		" kwddddddwwwk ",
+		" kwwwwwwwwwwk ",
+		" kwdddddddwwk ",
+		" kwwwwwwwwwwk ",
+		" kkkkkkkkkkkk "};
+	static const char *const sharing[] = {
+		" kkkk         ",
+		"kllllkkkkkkk  ",
+		"klllllllllllk ",
+		"kwwwwwwwwwwwk ",
+		"kwlllllllllwk ",
+		"kwlllllllllwk ",
+		"kkkkkkkkkkkkk ",
+		"      k       ",
+		"  kkkkkkkkk   ",
+		"  k       k   "};
+	static const char *const printers[] = {
+		"    kkkkkk    ",
+		"    kwwwwk    ",
+		"    kwddwk    ",
+		" kkkkkkkkkkkk ",
+		" kppppppppppk ",
+		" kppppppppeek ",
+		" kkkkkkkkkkkk ",
+		"  kwwwwwwwwk  ",
+		"  kwddddddwk  ",
+		"  kkkkkkkkkk  "};
 	const char *const *rows;
 	switch (cmd) {
 	case CMD_TCPIP: rows = network; break;
@@ -152,6 +207,11 @@ static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 	case F_ACCESS: rows = access; break;
 	case CMD_SNAPSHOTS: rows = snapshots; break;
 	case CMD_REMOTE: rows = remote; break;
+	case CMD_PREFS + PANEL_ENERGY: rows = energy; break;
+	case CMD_PREFS + PANEL_REGION: rows = region; break;
+	case CMD_PREFS + PANEL_APPLE_MENU: rows = apple_menu; break;
+	case CMD_PREFS + PANEL_SHARING: rows = sharing; break;
+	case CMD_PREFS + PANEL_PRINTERS: rows = printers; break;
 	default: return;
 	}
 
@@ -160,13 +220,14 @@ static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 	int mono = gfx_screen_bits == 1;
 	uint8_t ink = on ? C_WHITE : C_BLACK;
 	uint8_t paper = on ? C_BLACK : C_WHITE;
-	/* Classic Mac palette indices for the lavender and aqua ramps. */
-	const uint8_t color[] = {C_BLACK, C_GRAY5, C_GRAY3, 43, 42, 84, 127, 171, 72, 123, C_RED};
-	const uint8_t bw[] = {ink, ink, paper, paper, paper, ink, ink, ink, paper, ink, ink};
+	/* Classic Mac palette indices for the lavender and aqua ramps, then
+	 * yellow, green and blue for Energy Saver, Region and Printers. */
+	const uint8_t color[] = {C_BLACK, C_GRAY5, C_GRAY3, 43, 42, 84, 127, 171, 72, 123, C_RED, 5, 160, 163};
+	const uint8_t bw[] = {ink, ink, paper, paper, paper, ink, ink, ink, paper, ink, ink, paper, ink, paper};
 	const uint8_t *colors = mono ? bw : color;
 	gfx_fill(s, rect_make(x, y, 16, 16), ink);
 	gfx_fill(s, rect_make(x + 1, y + 1, 14, 14), mono ? paper : C_GRAY2);
-	gfx_picture(s, x + 1, y + 1, rows, cmd == CMD_TCPIP ? 14 : 10, "kdgpwlmbcar", colors);
+	gfx_picture(s, x + 1, y + 1, rows, cmd == CMD_TCPIP ? 14 : 10, "kdgpwlmbcaryeo", colors);
 	if (cmd != CMD_TCPIP) {
 		static const char *const slider[] = {"       k      ", " ddddd kddddd ", "      kk      "};
 		gfx_picture(s, x + 1, y + 12, slider, 3, "kd", colors);

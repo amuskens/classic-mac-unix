@@ -21,6 +21,7 @@ const uint8_t *plat_paste_text(size_t *n) { *n = 0; return NULL; }
 void plat_panel_open(const char *name) { (void)name; }
 int settings_directory(void) { return -1; }
 int plat_startup_palette(const uint8_t (*rgb)[3]) { (void)rgb; return 0; }
+void plat_energy(int level) { (void)level; }
 void plat_present(Rect r) { (void)r; }
 int plat_mouse_pending(void) { return 0; }
 uint32_t plat_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000000u + tv.tv_usec; }
