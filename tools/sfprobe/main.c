@@ -1,0 +1,154 @@
+/*
+ * SF Probe - a test application for native Standard File
+ * (docs/native-file-dialogs.md, tools/desktop/file-dialog-test.py).
+ * Retro68, 68k, System 7.
+ *
+ * When "sfprobe.go" appears at the top of the shared folder, it makes six
+ * Standard File calls in a row and writes what each
+ * returned to "sfprobe.log" at the top of the shared folder (the ExtFS
+ * volume), one line per call, so the test can read them from Linux:
+ *   1 StandardGetFile, every file          (native)
+ *   2 StandardPutFile "Probe Out"          (native; writes the file)
+ *   3 SFGetFile, every file                (native)
+ *   4 SFPutFile "Old Style"                (native; writes through the WD)
+ *   5 StandardGetFile, 'TEXT' only         (native)
+ *   6 CustomGetFile                        (the Mac's own dialog)
+ * then quits.
+ */
+#include <Quickdraw.h>
+#include <Windows.h>
+#include <Menus.h>
+#include <Fonts.h>
+#include <Dialogs.h>
+#include <Events.h>
+#include <Files.h>
+#include <StandardFile.h>
+#include <TextEdit.h>
+#include <string.h>
+#include <stdio.h>
+
+enum { kExtFSID = 0x6261 };	/* Basilisk's ExtFS, the "Unix" volume */
+static short gVol;
+
+static short ExtFSVolume(void)
+{
+	HParamBlockRec pb;
+	short i;
+	for (i = 1; i < 64; i++) {
+		memset(&pb, 0, sizeof pb);
+		pb.volumeParam.ioVolIndex = i;
+		if (PBHGetVInfoSync(&pb) != noErr) break;
+		if (pb.volumeParam.ioVFSID == kExtFSID) return pb.volumeParam.ioVRefNum;
+	}
+	return 0;
+}
+
+static void Log(const char *line)
+{
+	FSSpec fs;
+	short ref;
+	long n = strlen(line);
+	if (!gVol) return;
+	FSMakeFSSpec(gVol, 2, "\psfprobe.log", &fs);
+	FSpCreate(&fs, 'ttxt', 'TEXT', 0);
+	if (FSpOpenDF(&fs, fsRdWrPerm, &ref) != noErr) return;
+	SetFPos(ref, fsFromLEOF, 0);
+	FSWrite(ref, &n, line);
+	n = 1;
+	FSWrite(ref, &n, "\n");
+	FSClose(ref);
+}
+
+static void Name(char *out, const unsigned char *p)
+{
+	memcpy(out, p + 1, p[0]);
+	out[p[0]] = 0;
+}
+
+static void Type(char *out, OSType t)
+{
+	out[0] = t >> 24; out[1] = t >> 16; out[2] = t >> 8; out[3] = t; out[4] = 0;
+	if (!t) strcpy(out, "0000");
+}
+
+static void LogStd(const char *what, const StandardFileReply *r)
+{
+	char line[200], name[64], type[5];
+	Name(name, r->sfFile.name);
+	Type(type, r->sfType);
+	sprintf(line, "%s good=%d replacing=%d unix=%d dir=%ld name=%s type=%s",
+	        what, r->sfGood ? 1 : 0, r->sfReplacing ? 1 : 0, r->sfFile.vRefNum == gVol,
+	        (long)r->sfFile.parID, r->sfGood ? name : "-", r->sfGood ? type : "-");
+	Log(line);
+}
+
+static void Write(short ref, const char *text)
+{
+	long n = strlen(text);
+	FSWrite(ref, &n, text);
+	FSClose(ref);
+}
+
+int main(void)
+{
+	StandardFileReply r;
+	SFReply old;
+	SFTypeList text = { 'TEXT' };
+	Point where = { 80, 80 };
+	char line[200], name[64], type[5];
+	short ref;
+	EventRecord ev;
+	int i;
+
+	InitGraf(&qd.thePort);
+	InitFonts();
+	InitWindows();
+	InitMenus();
+	TEInit();
+	InitDialogs(NULL);
+	InitCursor();
+	/* Wait (up to 10 minutes) until the test has made its files and
+	   says go: "sfprobe.go" at the top of the shared folder */
+	for (i = 0; i < 1200; i++) {
+		FSSpec go;
+		gVol = ExtFSVolume();
+		if (gVol && FSMakeFSSpec(gVol, 2, "\psfprobe.go", &go) == noErr) break;
+		WaitNextEvent(everyEvent, &ev, 30, NULL);
+	}
+	Log("start");
+
+	StandardGetFile(NULL, -1, NULL, &r);
+	LogStd("1 StandardGetFile", &r);
+
+	StandardPutFile("\pSave as:", "\pProbe Out", &r);
+	LogStd("2 StandardPutFile", &r);
+	if (r.sfGood) {
+		if (r.sfReplacing) FSpDelete(&r.sfFile);
+		FSpCreate(&r.sfFile, 'ttxt', 'TEXT', 0);
+		if (FSpOpenDF(&r.sfFile, fsRdWrPerm, &ref) == noErr) Write(ref, "written by StandardPutFile\n");
+	}
+
+	SFGetFile(where, NULL, NULL, -1, NULL, NULL, &old);
+	Name(name, old.fName);
+	Type(type, old.fType);
+	sprintf(line, "3 SFGetFile good=%d name=%s type=%s", old.good ? 1 : 0, old.good ? name : "-", old.good ? type : "-");
+	Log(line);
+
+	SFPutFile(where, "\pSave as:", "\pOld Style", NULL, &old);
+	Name(name, old.fName);
+	sprintf(line, "4 SFPutFile good=%d name=%s", old.good ? 1 : 0, old.good ? name : "-");
+	Log(line);
+	if (old.good) {
+		Create(old.fName, old.vRefNum, 'ttxt', 'TEXT');
+		if (FSOpen(old.fName, old.vRefNum, &ref) == noErr) Write(ref, "written by SFPutFile\n");
+	}
+
+	StandardGetFile(NULL, 1, text, &r);
+	LogStd("5 StandardGetFile TEXT", &r);
+
+	CustomGetFile(NULL, -1, NULL, &r, sfGetDialogID, where, NULL, NULL, NULL, NULL, NULL);
+	LogStd("6 CustomGetFile", &r);
+
+	Log("done");
+	return 0;
+}
