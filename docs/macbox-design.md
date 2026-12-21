@@ -122,7 +122,10 @@ Notes:
     (`Unix/main_unix.cpp:1609-1620`) and pops it the same way. The real FP
     registers never leave the FPU (Linux saves them per process), and the
     Process Manager saves them itself with user-mode FMOVEM. Risk: code that
-    parses an 882 frame.
+    parses an 882 frame. On a host without an FPU (PowerBook Duo, 68LC040;
+    `/proc/cpuinfo` says `FPU: none`) the Mac is told it has none, as
+    Basilisk does with `fpu false` (`macbox/basilisk/host_fpu.h`,
+    `docs/duo-230.md` "FPU"); `MACBOX_FPU=on|off` overrides.
   * Model: `productKind` is set from `-M` (`rom_patches.cpp:1034-1036`).
     Default 5 (IIci), which suits an 030 host. A Quadra-class host could say
     14 (Quadra 900).
