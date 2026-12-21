@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * speedprobe_atc.h - what a miss in the 68040's address translation
  * cache (ATC) costs a user program, and how much memory the ATC covers.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Host and cross test of speedprobe's ATC layout and data loops
  * (macbox/speedprobe_atc.h).

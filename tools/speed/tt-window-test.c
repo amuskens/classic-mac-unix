@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Function test of the MacBox TT window (patch 0102, /dev/macbox-tt) on a
  * kernel booted with macbox_tt=16M@BASE.  Root.  QEMU q800 implements the

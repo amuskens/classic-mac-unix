@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Host test for the range logic of macos_flush_user_040()
  * (patches/kernel/0100-m68k-macos-precise-cache-flush.patch,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * ATC flush torture for patch 0099 (68040 ranged TLB flush): every change
  * to a mapping must be seen at once, whether the kernel flushed one page
