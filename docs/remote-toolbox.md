@@ -7,6 +7,9 @@ to the Linux program. Linux and Mac OS also share one clipboard. This is what
 A/UX's "CommandShell + Toolbox" and Mac OS X's `osascript -e 'display dialog'`
 / `pbcopy` / `pbpaste` give a Unix user.
 
+The other direction, Mac applications using the desktop's Open and Save
+dialogs, is docs/native-file-dialogs.md.
+
 Phase 1 (this document, implemented) is a set of shell tools. Phase 2
 (design only, at the end) is Linux programs that own Mac windows.
 

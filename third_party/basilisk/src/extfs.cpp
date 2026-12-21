@@ -261,6 +261,109 @@ static FSItem *find_fsitem(const char *name, FSItem *parent)
 }
 
 /*
+ *  macbox: native Standard File (macbox/basilisk/sf_macbox.cpp,
+ *  docs/native-file-dialogs.md). The desktop's dialog answers with a Linux
+ *  path relative to the root; these find the Mac's file for it, through
+ *  the same FSItems the Mac's own catalog calls use.
+ */
+
+static int16 extfs_vrefnum;		// the mounted volume, 0 if none
+
+// The Mac file for REL (Linux names, '/' between them): the volume, the
+// parent folder's ID and the leaf's Mac name (a Str63). Folders are found by
+// ID, whatever their names; the leaf must be a whole Mac name (at most 31
+// bytes, no ':') that no other item in its folder shares, because the Mac
+// finds the file by it.
+// The mounted volume's refnum. fs_mount_vol records it, but a Mac restored
+// from a snapshot mounted it before the snapshot was taken: then it is
+// found in the VCB queue by ExtFS's file system ID.
+static int16 extfs_vref(void)
+{
+	if (extfs_vrefnum)
+		return extfs_vrefnum;
+	uint32 vcb = ReadMacInt32(0x356 + 2);	// VCBQHdr.qHead
+	for (int n = 0; vcb && n < 64; n++, vcb = ReadMacInt32(vcb)) {
+		if (vcb >= RAMSize - vcbVRefNum - 2)
+			break;
+		if ((int16)ReadMacInt16(vcb + vcbFSID) == MY_FSID)
+			return extfs_vrefnum = (int16)ReadMacInt16(vcb + vcbVRefNum);
+	}
+	return 0;
+}
+
+static const char *lookup_why = "";
+const char *ExtFSLookupWhy(void) { return lookup_why; }
+
+bool ExtFSFileForHostPath(const char *rel, int16 *vref, uint32 *par_id, uint8 *name)
+{
+	lookup_why = !ready ? "no ExtFS volume" : !extfs_vref() ? "the ExtFS volume is not mounted"
+	           : !first_fs_item ? "no ExtFS items" : "a bad name";
+	if (!ready || !extfs_vref() || !first_fs_item)
+		return false;
+	FSItem *dir = find_fsitem_by_id(ROOT_ID);
+	char comp[256];
+	for (const char *p = rel; dir; ) {
+		size_t n = strcspn(p, "/");
+		if (n == 0 || n > 255)
+			return false;
+		memcpy(comp, p, n);
+		comp[n] = 0;
+		if (!strcmp(comp, ".") || !strcmp(comp, ".."))
+			return false;
+		if (p[n] == 0) {
+			const char *g = host_encoding_to_macroman(comp);
+			size_t len = strlen(g);
+			if (len == 0 || len > 31 || strchr(g, ':')) {
+				lookup_why = "a name the Mac cannot use";
+				return false;
+			}
+			FSItem *leaf = find_fsitem(comp, dir);
+			for (FSItem *q = first_fs_item; q; q = q->next)
+				if (q != leaf && q->parent == dir && !strcmp(q->guest_name, leaf->guest_name)) {
+					lookup_why = "another name cut to the same 31 bytes";
+					return false;
+				}
+			*vref = extfs_vrefnum;
+			*par_id = dir->id;
+			name[0] = len;
+			memcpy(name + 1, g, len);
+			return true;
+		}
+		dir = find_fsitem(comp, dir);
+		p += n + 1;
+	}
+	return false;
+}
+
+// REL (Linux names relative to the root) of the folder DIR_ID on volume
+// VREF, if that is ours and the folder is known
+bool ExtFSHostPathForDir(int16 vref, uint32 dir_id, char *rel, size_t size)
+{
+	if (!ready || !extfs_vref() || vref != extfs_vrefnum || size == 0)
+		return false;
+	const char *names[33];
+	int depth = 0;
+	FSItem *p = find_fsitem_by_id(dir_id);
+	while (p && p->id != ROOT_ID) {
+		if (depth == 32 || p->id == ROOT_PARENT_ID)
+			return false;
+		names[depth++] = p->name;
+		p = p->parent;
+	}
+	if (!p)
+		return false;
+	size_t used = 0;
+	rel[0] = 0;
+	while (depth-- > 0) {
+		int n = snprintf(rel + used, size - used, "%s%s", used ? "/" : "", names[depth]);
+		if (n < 0 || (size_t)n >= size - used)
+			return false;
+		used += n;
+	}
+	return true;
+}
+
+/*
  *  Find FSItem for given guest_name and parent, construct new FSItem if not found
  */
 
@@ -1117,6 +1220,7 @@ static int16 fs_volume_mount(uint32 pb)
 
 	// Return volume RefNum
 	WriteMacInt16(pb + ioVRefNum, vRefNum);
+	extfs_vrefnum = vRefNum;
 	return noErr;
 }
 
@@ -1131,6 +1235,7 @@ static int16 fs_unmount_vol(uint32 vcb)
 	r.a[0] = vcb;
 	Execute68k(fs_data + fsDisposeVCB, &r);
 	D(bug("  UTDisposeVCB() returned %d\n", r.d[0]));
+	extfs_vrefnum = 0;
 	return (int16)r.d[0];
 }
 

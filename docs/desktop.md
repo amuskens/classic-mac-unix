@@ -1193,6 +1193,8 @@ changing the source System disk or ROM. Keep generated artwork local.
    "Clipboard"); left: Cut/Copy/Paste in desktop text clients, PICT to PNG.
 6. Toolbox-look widgets for Linux clients (buttons, scroll bars, text fields,
    standard file dialogs) in the client library. Finder currently draws its own controls.
+   Mac applications' plain Open and Save dialogs are already the desktop's
+   own (docs/native-file-dialogs.md).
 
 ## 13. Tests and evidence
 
