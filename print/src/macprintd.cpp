@@ -19,6 +19,7 @@
 #include "sandbox.h"
 #include "util.h"
 
+#include <grp.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -682,6 +683,13 @@ bool rename_unique(int dirfd, const char* tmp, const char* base, char* final, si
 // PDF printer: the file goes into the user's PDF folder
 bool save_pdf(const Job* j, const PwEnt* pw, int data_fd, unsigned long size, char* msg, size_t msgsz)
 {
+    // (The forked worker: drop root's other groups too, so only the
+    // user's own rights reach the PDF folder.)
+    gid_t only = pw->gid;
+    if (geteuid() == 0 && setgroups(1, &only)) {
+        snprintf(msg, msgsz, "cannot take the user's rights");
+        return false;
+    }
     setfsgid(pw->gid);
     setfsuid(pw->uid);
     if (geteuid() == 0 && ((unsigned)setfsuid((uid_t)-1) != pw->uid || (unsigned)setfsgid((gid_t)-1) != pw->gid)) {
