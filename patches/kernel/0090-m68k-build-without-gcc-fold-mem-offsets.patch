@@ -1,0 +1,33 @@
+Subject: [PATCH] m68k: build without GCC's fold-mem-offsets pass
+
+GCC 14 added the RTL pass -ffold-mem-offsets, on from -O1 and at -Os.
+It folds "reg += constant" into the memory references that use the
+register. On m68k it misses a use in a memory-to-memory move, which
+then addresses the wrong location.
+
+With Debian GCC 14.2.0-19 at -O2 (the Quadra profile) this miscompiles
+mas_wr_append() in lib/maple_tree.c: "pivots[end + 1] = mas->last" is
+stored to pivots[end]. Every tmpfs and devtmpfs directory keeps its
+offsets in a maple tree, so creating a file after deleting the newest
+one in a directory with 14 or more entries leaves a zero pivot behind.
+The leaf fills with such entries until a split hits the BUG in
+mas_set_parent() (TRAP #7 in mas_split_final_node) or the create fails
+with ENOSPC. The same pass moves a store in splice_to_socket() 304
+bytes below its on-stack bio_vec array.
+
+The kernel source is correct. Turn the pass off for every object.
+
+diff --git a/arch/m68k/Makefile b/arch/m68k/Makefile
+--- a/arch/m68k/Makefile
++++ b/arch/m68k/Makefile
+@@ -63,6 +63,10 @@ KBUILD_CFLAGS += $(cpuflags-y)
+ 
+ KBUILD_CFLAGS += -pipe -ffreestanding
+ 
++# GCC 14's fold-mem-offsets pass generates wrong code on m68k: a
++# memory-to-memory move keeps the offset that was folded away.
++KBUILD_CFLAGS += $(call cc-option,-fno-fold-mem-offsets)
++
+ ifdef CONFIG_MMU
+ KBUILD_CFLAGS += -ffixed-a2
+ else
