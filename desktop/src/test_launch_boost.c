@@ -46,8 +46,8 @@ int main(void)
 	assert(launch_boost_thread_nice(5, 0) == 5);
 	assert(launch_boost_thread_nice(-2, 0) == -2);
 
-	/* Boosted further than any normal value desk gives a Mac (front -2),
-	 * but never above desk itself (DESKTOP_NICE -3). */
+	/* Boosted further than a Mac in front (-2), but never above desk
+	 * itself (-5, or -3 with the sound ladder off: mac_priority.h). */
 	assert(LAUNCH_BOOST_NICE < -2);
 	assert(LAUNCH_BOOST_NICE >= -3);
 	puts("launch boost: ok");

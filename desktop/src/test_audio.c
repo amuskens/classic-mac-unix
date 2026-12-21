@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 typedef struct Client {
 	pid_t pid;
 	int verified_mac;
+	uint32_t sound_until;
 	struct desk_pcm pcm[3];
 	unsigned queued, next;
 } Client;
@@ -47,7 +49,8 @@ void wm_damage(Win *w, Rect r)
 void wm_select(Win *w) {}
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, Client *cl, int kind) { return NULL; }
-static uint32_t now_ms(void) { return 1000; }
+static uint32_t test_now = 1000;
+static uint32_t now_ms(void) { return test_now; }
 static int send_msg(Client *c, void *msg, int len, int fd) { return len; }
 static int alert_saved = -1;
 int panels_set_pref(int slot, int value) { if (slot == P_ALERT) alert_saved = value; return 0; }
@@ -224,6 +227,78 @@ static void check_exclusive(int fd, Client *a, Client *b)
 	puts("PASS: dedicated Mac playback, volume, capture, hidden guests and queue handoff");
 }
 
+static int pending(int fd)
+{
+	uint8_t block[DESK_FRAMES];
+	int n = 0;
+	while (read(fd, block, sizeof block) == DESK_FRAMES) n++;
+	return n;
+}
+
+/* Prefill for the Quadra driver, the early mixer run and the sound rung. */
+static void check_prefill(Client *a, Client *b)
+{
+	int fd[2];
+	struct desk_pcm left = {.frames = 3, .samples = {198, 0, 255}};
+	assert(pipe(fd) == 0 && fcntl(fd[0], F_SETFL, O_NONBLOCK) == 0);
+	quadra_pcm = fd[1];
+	sound.test = sound.alert = sound.mute = 0;
+	a->queued = b->queued = 0;
+	sound.next = 0;
+	sound_tick(now_ms());	/* nothing queued: the stream is idle */
+	assert(!sound.streaming);
+
+	/* After a pause the first block waits for a second... */
+	test_now += 1000;
+	a->sound_until = 0;
+	sound_packet(a, &left);
+	assert(sound.prefill && a->queued == 1);
+	assert(mac_sound_playing(a->sound_until, test_now) &&
+	       !mac_sound_playing(a->sound_until, test_now + MAC_SOUND_HOLD_MS));
+	assert(sound_timeout(now_ms(), -1) == SOUND_PREFILL_MS && !sound_due(now_ms()));
+	sound_tick(now_ms());
+	assert(!pending(fd[0]) && a->queued == 1);
+	/* ...then both go out back to back. */
+	test_now += 5;
+	sound_packet(a, &left);
+	assert(!sound.prefill && sound_due(now_ms()));
+	sound_tick(now_ms());
+	assert(sound_due(now_ms()));
+	sound_tick(now_ms());
+	assert(pending(fd[0]) == 2 && !a->queued && !sound_due(now_ms()));
+	/* In a running stream a block goes out on the clock as before. */
+	test_now += 17;
+	sound_packet(a, &left);
+	assert(!sound.prefill && sound_due(now_ms()));
+	sound_tick(now_ms());
+	assert(pending(fd[0]) == 1);
+
+	/* No second block within SOUND_PREFILL_MS: the first plays alone. */
+	test_now += 17;
+	sound_tick(now_ms());	/* a gap ends the stream */
+	assert(!sound.streaming);
+	test_now += 1000;
+	sound_packet(a, &left);
+	assert(sound.prefill);
+	test_now += SOUND_PREFILL_MS - 1;
+	assert(!sound_due(now_ms()));
+	test_now += 1;
+	assert(sound_due(now_ms()));
+	sound_tick(now_ms());
+	assert(pending(fd[0]) == 1 && !sound.prefill);
+
+	/* A hidden Mac's blocks are not played and raise nothing. */
+	other.minimized = 1;
+	b->sound_until = 0;
+	sound_packet(b, &left);
+	assert(!b->queued && !b->sound_until);
+	other.minimized = 0;
+	close(fd[0]);
+	close(fd[1]);
+	quadra_pcm = -1;
+	puts("PASS: prefill, early mixer run and sound hold");
+}
+
 int main(void)
 {
 	int fd[2];
@@ -337,6 +412,7 @@ int main(void)
 	close(fd[1]);
 	quadra_pcm = -1;
 	front.exclusive = fullscreen = 0;
+	check_prefill(&a, &b);
 	check_panel();
 	puts("PASS: audio mixing, clipping, consent and foreground capture");
 	return 0;

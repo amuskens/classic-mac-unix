@@ -69,7 +69,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_filedialog
+test: $(OBJ)/test_printconf $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog
 	$(OBJ)/test_printconf
 	$(OBJ)/test_sync_row
 	$(OBJ)/test_shadow_expand
@@ -83,6 +83,7 @@ test: $(OBJ)/test_printconf $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ
 	$(OBJ)/test_route
 	$(OBJ)/test_finder
 	$(OBJ)/test_launch_boost
+	$(OBJ)/test_mac_priority
 	$(OBJ)/test_filedialog $(OBJ)/shots
 $(OBJ)/test_startup: src/test_startup.c src/startup_media.c src/startup_media.h src/startup_disk.h src/finder_mac.h
 	@mkdir -p $(OBJ)
@@ -114,6 +115,9 @@ $(OBJ)/test_clip: src/test_clip.c src/clip.c $(HDRS)
 $(OBJ)/test_launch_boost: src/test_launch_boost.c src/launch_boost.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_launch_boost.c
+$(OBJ)/test_mac_priority: src/test_mac_priority.c src/mac_priority.h src/launch_boost.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_mac_priority.c
 $(OBJ)/test_route: src/test_route.c src/route.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_route.c src/route.c

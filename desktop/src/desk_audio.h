@@ -4,9 +4,13 @@
 #include <fcntl.h>
 #include "controls.h"
 #include "panels.h"
+#include "mac_priority.h"
 
 static int quadra_pcm = -1;
 enum { SOUND_W = 392, SOUND_H = 262, PACKET = 1 + DESK_FRAMES, SOUND_CONTROLS = 6 };
+/* A guest stream counts as starting after SOUND_IDLE_MS without a block
+ * (longer than the Quadra driver's lead, so its FIFO has drained). */
+enum { SOUND_PREFILL_MS = 20, SOUND_IDLE_MS = 50 };
 enum { INPUT_OFF, INPUT_MIC, INPUT_TONE };
 static struct {
 	Win *panel;
@@ -21,6 +25,12 @@ static struct {
 	pid_t owner;
 	int exclusive_id;
 	int streaming;		/* the last tick mixed a guest block */
+	/* Prefill (sound_packet): after a pause the first guest block waits
+	 * up to SOUND_PREFILL_MS for a second, then both are written back to
+	 * back, so the Quadra driver starts with two blocks queued. prefill:
+	 * waiting; last_mixed: when a guest block was last played (ms). */
+	int prefill;
+	uint32_t last_mixed;
 	/* Counters for choppy playback, logged by SIGUSR1 (dump_stats).
 	 * full: guest blocks dropped because that client already had 3
 	 * queued. gaps: ticks with no guest block right after a tick
@@ -33,6 +43,22 @@ static struct {
 		unsigned mixed, full, gaps, late, max_late, resync, written, refused;
 	} st;
 } sound = {.fd = -1, .volume = 65, .gain = 100};
+
+/* /etc/desk/no-sound-prefill restores the order and start of blocks from
+ * before the prefill: one block written as soon as it arrives, and the
+ * mixer run only after the window manager's work. Looked at once a
+ * second, like the launch boost's switch. */
+static int sound_prefill_enabled(uint32_t now)
+{
+	static int enabled, known;
+	static uint32_t checked;
+	if (!known || now - checked >= 1000) {
+		enabled = access("/etc/desk/no-sound-prefill", F_OK) != 0;
+		checked = now;
+		known = 1;
+	}
+	return enabled;
+}
 
 /* The alert sound chosen in the Sound panel (prefs.h P_ALERT), mixed
  * like the test tone into the next blocks. */
@@ -131,11 +157,26 @@ static void sound_packet(Client *c, struct desk_pcm *p)
 		c->queued = 0;
 	} else if (p->frames && c->queued >= 3) {
 		sound.st.full++;
+		c->sound_until = mac_sound_until(now_ms());
 	} else if (p->frames) {
 		c->pcm[(c->next + c->queued) % 3] = *p;
 		c->queued++;
 		uint32_t now = now_ms();
-		if (sound.dormant || (int)(sound.next - now) > 17) sound.next = now;
+		/* The Mac's sound rung (mac_priority.h) holds while it plays. */
+		c->sound_until = mac_sound_until(now);
+		int idle = !sound.streaming && (uint32_t)(now - sound.last_mixed) >= SOUND_IDLE_MS;
+		if (quadra_pcm >= 0 && !sound.test && !sound.alert && sound_prefill_enabled(now) &&
+		    (sound.prefill || idle)) {
+			if (c->queued >= 2) {
+				/* Two blocks back to back: the sample clock is one
+				 * block behind, so the second is due at once. */
+				sound.prefill = 0;
+				sound.next = now - 17;
+			} else if (!sound.prefill) {
+				sound.prefill = 1;
+				sound.next = now + SOUND_PREFILL_MS;
+			}
+		} else if (sound.dormant || (int)(sound.next - now) > 17) sound.next = now;
 		sound.dormant = 0;
 	}
 	if (!p->capture) return;
@@ -353,6 +394,14 @@ static void sound_direct(const struct desk_pcm *b)
 	if (b->frames < DESK_FRAMES) memset(out + b->frames, 128, DESK_FRAMES - b->frames);
 }
 
+/* Whether a block is due now: run the mixer before compositing too, so a
+ * long repaint does not delay a block already due. */
+static int sound_due(uint32_t now)
+{
+	if (sound.dormant && !sound.panel && !sound.test && !sound.alert) return 0;
+	return sound.next && (int)(now - sound.next) >= 0 && sound_prefill_enabled(now);
+}
+
 static void sound_tick(uint32_t now)
 {
 	if (sound.dormant && !sound.panel && !sound.test && !sound.alert) return;
@@ -379,6 +428,7 @@ static void sound_tick(uint32_t now)
 	}
 	const struct desk_pcm *direct = NULL;
 	int mixed = 0;
+	sound.prefill = 0;
 	for (int j = 0; j < (exclusive ? 1 : MAX_CLIENTS); j++) {
 		Client *c = exclusive ? exclusive : clients[j];
 		if (!c || !c->queued) continue;
@@ -397,6 +447,7 @@ static void sound_tick(uint32_t now)
 	}
 	if (sound.streaming && !mixed) sound.st.gaps++;
 	sound.streaming = mixed;
+	if (mixed) sound.last_mixed = now;
 	Win *front = wm_front();
 	int authorize = sound.input == INPUT_MIC && sound.ready && !sound.permission;
 	int capture = sound.input == INPUT_MIC && sound.permission == 1 && mac && mac->cl &&
