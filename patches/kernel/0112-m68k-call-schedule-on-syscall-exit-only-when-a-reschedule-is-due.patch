@@ -46,10 +46,11 @@ score 0.026 -> 0.040 with the window visible, 0.047 -> 0.060 minimised.
  
 --- a/arch/m68k/kernel/setup_mm.c
 +++ b/arch/m68k/kernel/setup_mm.c
-@@ -51,6 +51,31 @@
+@@ -50,6 +50,32 @@
+ #include <asm/natfeat.h>
  #include <asm/config.h>
  #include <asm/macbox_tt.h>
- 
++
 +/*
 + * Read by syscall_exit_work in entry.S.  Non-zero: call schedule() after
 + * every system call that has exit work, as before (a seccomp-filtered
@@ -68,13 +69,13 @@ score 0.026 -> 0.040 with the window visible, 0.047 -> 0.060 minimised.
 +		m68k_sysexit_sched_always = 0;
 +	else
 +		return -EINVAL;
-+	pr_info("m68k: schedule() on system call exit: %s\n",
-+		m68k_sysexit_sched_always ? "always (old behaviour)" :
++	pr_info("m68k: m68k_sysexit_sched=%s: schedule() on system call exit %s\n",
++		m68k_sysexit_sched_always ? "always" : "resched",
++		m68k_sysexit_sched_always ? "with any exit work (old behaviour)" :
 +		"only when a reschedule is due");
 +	return 0;
 +}
 +early_param("m68k_sysexit_sched", m68k_sysexit_sched_setup);
-+
+ 
  #if !FPSTATESIZE || !NR_IRQS
  #warning No CPU/platform type selected, your kernel will not work!
- #warning Are you building an allnoconfig kernel?

@@ -76,8 +76,8 @@ MacBox, with 0112): scheduler share 27% -> 17% of cycles; CPU score
 +{
 +	if (kstrtobool(str, &sched_up_pelt))
 +		return -EINVAL;
-+	pr_info("sched: PELT load tracking %s on this uniprocessor kernel\n",
-+		sched_up_pelt ? "on" : "off");
++	pr_info("sched: sched_pelt=%s: %s PELT load averages on this uniprocessor kernel\n",
++		sched_up_pelt ? "on" : "off", sched_up_pelt ? "keeping" : "no");
 +	return 0;
 +}
 +early_param("sched_pelt", sched_pelt_setup);
