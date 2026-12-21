@@ -1,6 +1,7 @@
 # Host tests for the idle-wait, background-pause and Wi-Fi poll rules
 # (macbox/basilisk/tick_clock.h, background.h, macbox/bluescsi_poll.h)
-# and speedprobe's ATC layout (macbox/speedprobe_atc.h).
+# speedprobe's ATC layout (macbox/speedprobe_atc.h) and the range logic of
+# the kernel's Mac cache push (patches/kernel/0093, kflush-test.c).
 # make -C tools/speed test
 OBJ ?= ../../out/host-speed-tests
 
@@ -10,6 +11,8 @@ test:
 	$(CXX) -std=c++11 -O2 -Wall tick-clock-test.cpp -o $(OBJ)/tick-clock-test
 	$(CC) -O2 -Wall wifi-poll-test.c -o $(OBJ)/wifi-poll-test
 	$(CC) -O2 -Wall atc-walk-test.c -o $(OBJ)/atc-walk-test
+	$(CC) -O2 -Wall kflush-test.c -o $(OBJ)/kflush-test
 	$(OBJ)/tick-clock-test
 	$(OBJ)/wifi-poll-test
 	$(OBJ)/atc-walk-test
+	$(OBJ)/kflush-test
