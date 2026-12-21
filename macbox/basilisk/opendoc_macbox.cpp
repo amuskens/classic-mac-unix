@@ -417,9 +417,13 @@ static bool doc_path(const char *rel, string &mac, const char **why)
 void OpenDocQueue(const char *rel, const char *from)
 {
 	if (!recipient) {
-		recipient = appmac_name();
-		if (!recipient && desk_window_mode)
-			recipient = DeskDocumentTarget(macbox_odoc_ae.app);
+		// A private launch names its application, also when the Linux
+		// Toolbox agent is its startup application instead of the Finder
+		// (macbox-local): documents never go to the agent
+		if (getenv("MACBOX_DESKTOP_TARGET_PATH"))
+			recipient = desk_window_mode ? DeskDocumentTarget(macbox_odoc_ae.app) : NULL;
+		else
+			recipient = appmac_name();
 	}
 	if (!recipient) {
 		printf("macbox: open %s (%s): refused: not an app Mac\n", rel, from);

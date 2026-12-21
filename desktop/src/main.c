@@ -69,6 +69,7 @@ int main(int argc, char **argv)
 	if (!strcmp(name, "app-size")) return argc == 2 ? mac_app_size(argv[1]) : 1;
 	if (!strcmp(name, "box-settings") || !strcmp(name, "box-route")) return box_request(argc, argv);
 	if (!strcmp(name, "box-resolve")) return box_resolve(argc, argv);
+	if (!strcmp(name, "box-finder")) return box_finder(argc, argv);
 	if (!strcmp(name, "deskterm") || !strcmp(name, "terminal"))
 		return desk_term_main();
 	if (!strcmp(name, "deskfinder") || !strcmp(name, "finder"))

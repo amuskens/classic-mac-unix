@@ -181,6 +181,18 @@ fi
 if [ -n "${APPBASE:-}" ]; then
     cp -c "$APPBASE" "$work/appbase.dsk" 2>/dev/null || cp "$APPBASE" "$work/appbase.dsk"
     prepare_fonts "$work/appbase.dsk"
+    # Private Macs (macbox-local) start without the Finder only when the
+    # base has the Linux Toolbox agent in its System Folder: a startup
+    # application that is not there stops the boot (docs/app-macs.md).
+    rm -f "$work/appbase.shell"
+    hfs_home=$(mktemp -d)
+    if HOME=$hfs_home hmount "$work/appbase.dsk" >/dev/null 2>&1; then
+        if HOME=$hfs_home hls -l ":System Folder" 2>/dev/null | grep -Eq '^f +APPL/LTBX .* Linux Toolbox$'; then
+            echo "Linux Toolbox" > "$work/appbase.shell"
+        fi
+        HOME=$hfs_home humount >/dev/null 2>&1 || true
+    fi
+    rm -rf "$hfs_home"
 fi
 if [ -n "${OTBASE:-}" ]; then
     cp -c "$OTBASE" "$work/otbase.dsk" 2>/dev/null || cp "$OTBASE" "$work/otbase.dsk"
@@ -198,6 +210,7 @@ docker run --rm -v "$work:/w" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DE
   mkdir -p proc sys dev tmp run mnt root var/log
   if [ -f /w/appbase.dsk ]; then
     install -D -m 0444 /w/appbase.dsk var/lib/macbox/appbase.dsk
+    if [ -f /w/appbase.shell ]; then install -m 0444 /w/appbase.shell var/lib/macbox/appbase.shell; fi
     echo "#@set $APPSET" >> etc/macbox/apps/SimpleText
     if [ "$APPSET" = minimal ]; then sed -i "s/^ramsize .*/ramsize 2/" etc/macbox/apps/SimpleText; fi
   fi
