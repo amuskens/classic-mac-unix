@@ -3,7 +3,8 @@
  * kernel booted with macbox_tt=16M@BASE.  Root.  QEMU q800 implements the
  * 68040 TT registers, so the logic can be checked there; it has no ATC,
  * so nothing here is a timing.  Checks:
- *  - mmap at another address, a partial length or MAP_PRIVATE: EINVAL;
+ *  - mmap at another address, a partial length, MAP_PRIVATE or without
+ *    write or execute permission: EINVAL; without CAP_SYS_RAWIO: EPERM;
  *  - mmap at BASE, 16 MB, MAP_SHARED: works, reads zero, keeps writes;
  *  - a second open or mmap while it is owned: EBUSY;
  *  - mprotect, partial munmap and mremap of the window: refused;
@@ -12,7 +13,10 @@
  *  - /proc/PID/mem of the owner cannot read the window (a PFN mapping;
  *    m68k has no HAVE_IOREMAP_PROT for vm_ops->access): an error, no oops;
  *  - an unrelated process at BASE sees its own memory, not the window;
- *  - after munmap the window can be mapped again, and it is zeroed.
+ *  - after munmap the window can be mapped again, and it is zeroed;
+ *  - an owner killed by SIGKILL, or one that execs, releases it;
+ *  - with macbox_tt=16M@BASE,nopte (no page table entries) the owner's
+ *    reads and writes work only through the TT: proof that it is engaged.
  * usage: tt-window-test
  */
 #define _GNU_SOURCE
@@ -49,6 +53,54 @@ static unsigned long tt_base(void)
 	return base;
 }
 
+static int tt_flag(const char *name)
+{
+	int v = -1, n;
+	char line[96], fmt[64];
+	FILE *f = fopen("/proc/m68k_atc", "r");
+
+	snprintf(fmt, sizeof fmt, "%s %%d", name);
+	while (f && fgets(line, sizeof line, f))
+		if (sscanf(line, fmt, &n) == 1)
+			v = n;
+	if (f) fclose(f);
+	return v;
+}
+
+/* a child maps the window, then ends by how: 0 SIGKILL, 1 exec */
+static int child_releases(int how, unsigned long base)
+{
+	int st, p[2];
+	char c;
+	if (pipe(p)) return 0;
+	pid_t pid = fork();
+	if (pid == 0) {
+		int fd = open("/dev/macbox-tt", O_RDWR);	/* not CLOEXEC: exec must still release it */
+		void *w = fd < 0 ? MAP_FAILED :
+			mmap((void *)base, TT, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+		c = w == (void *)base ? 'y' : 'n';
+		if (write(p[1], &c, 1) != 1) _exit(1);
+		if (how == 1) execl("/bin/sleep", "sleep", "5", (char *)NULL);
+		for (;;) pause();
+	}
+	close(p[1]);
+	if (read(p[0], &c, 1) != 1) c = 'n';
+	close(p[0]);
+	int owned_while = tt_flag("macbox_tt_owned");
+	int owned_exec = 1;
+	if (how == 0)
+		kill(pid, SIGKILL);
+	else	/* while sleep runs: released once exec replaced the mm */
+		for (int k = 0; k < 40 && (owned_exec = tt_flag("macbox_tt_owned")) != 0; k++)
+			usleep(100000);
+	if (how == 1)
+		kill(pid, SIGKILL);
+	waitpid(pid, &st, 0);
+	if (how == 1)
+		return c == 'y' && owned_while == 1 && owned_exec == 0;
+	return c == 'y' && owned_while == 1 && tt_flag("macbox_tt_owned") == 0;
+}
+
 static void *map(int fd, unsigned long at, size_t len, int flags)
 {
 	return mmap((void *)at, len, PROT_READ | PROT_WRITE | PROT_EXEC, flags | MAP_FIXED_NOREPLACE, fd, 0);
@@ -72,9 +124,29 @@ int main(void)
 	check(map(fd, base + TT, TT, MAP_SHARED) == MAP_FAILED && errno == EINVAL, "mmap elsewhere: EINVAL");
 	check(map(fd, base, TT / 2, MAP_SHARED) == MAP_FAILED && errno == EINVAL, "mmap 8 MB: EINVAL");
 	check(map(fd, base, TT, MAP_PRIVATE) == MAP_FAILED && errno == EINVAL, "mmap MAP_PRIVATE: EINVAL");
+	check(mmap((void *)base, TT, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0) == MAP_FAILED &&
+	      errno == EINVAL, "mmap without PROT_EXEC: EINVAL");
+	check(mmap((void *)base, TT, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0) == MAP_FAILED &&
+	      errno == EINVAL, "mmap without PROT_WRITE: EINVAL");
+	/* the device's mode is checked at open only; mmap checks the caller */
+	pid = fork();
+	if (pid == 0) {
+		if (setresuid(65534, 65534, 65534)) _exit(2);
+		_exit(map(fd, base, TT, MAP_SHARED) == MAP_FAILED && errno == EPERM ? 0 : 1);
+	}
+	waitpid(pid, &st, 0);
+	check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "mmap without CAP_SYS_RAWIO (an open fd, uid 65534): EPERM");
 	w = map(fd, base, TT, MAP_SHARED);
 	check(w == (void *)base, "mmap at the base, 16 MB, shared");
 	if (w != (void *)base) return 1;
+	if (tt_flag("macbox_tt_nopte") == 1) {
+		/* no page table entries: without the TT the next access is SIGBUS */
+		w[0] = 0x12345678;
+		w[TT / 4 - 1] = w[0] ^ 1;
+		check(w[0] == 0x12345678 && w[TT / 4 - 1] == 0x12345679,
+		      "nopte: the owner reads and writes the window, so the TT is engaged");
+		w[0] = w[TT / 4 - 1] = 0;
+	}
 	{
 		unsigned long nz = 0;
 		for (size_t i = 0; i < TT / 4; i += 1024)
@@ -149,6 +221,8 @@ int main(void)
 		munmap(w, TT);
 	}
 	close(fd);
+	check(child_releases(0, base), "an owner killed by SIGKILL releases the window");
+	check(child_releases(1, base), "an owner that execs releases the window");
 	printf("tt-window-test: %s\n", failures ? "FAILED" : "passed");
 	return failures != 0;
 }
