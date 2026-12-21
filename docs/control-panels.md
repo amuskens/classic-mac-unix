@@ -107,6 +107,69 @@ stores it in `desk_prefs` and recolours `C_SELECT`, `C_HILITE` and
 groups) and should repaint. Use `prefs_label_name()`, `prefs_label_rgb()`,
 `prefs_click_ms()` and the `P_*` slots instead of hard-coded values.
 
+## Printers, Sharing and other panels
+
+These panels follow the same **Cancel** and **Save** pattern. Escape
+cancels. Settings go to the same `UID-prefs` file unless a row says
+otherwise.
+
+| Panel | Settings | Applies to |
+|---|---|---|
+| Energy Saver | Dim the screen after Never, 2, 5, 10, 20 or 60 minutes. Turn it off after Never, 5, 10, 20, 30 or 60 minutes (`dim`, `display.off`) | Any key or pointer movement restarts the timer. The click or key that wakes the screen does nothing else. Dimming darkens an 8-bit colour table. Off blacks it, or uses `FBIOBLANK` on screens without one (black pixels if that also fails). While the screen is off the desktop draws nothing, schedules no wake-ups and does not poll Mac windows, so idle costs nothing. A dim time at or after the off time is skipped. |
+| Region | Date format (six styles such as `21 Dec 2026` or `2026-12-21`), 24-hour clock, decimal separator, digit grouping (`date.format`, `clock24`, `decimal`, `thousands`) | The desktop Clock and Finder's modified dates and sizes. The 24-hour clock is the same setting as in Date & Time. A sample shows the unsaved choices. The menu bar clock keeps its fixed width. |
+| Apple Menu Options | Submenus on or off. Recent documents and applications: 0, 5, 10, 15, 20 or 30 each (`apple.submenus`, `recent.documents`, `recent.applications`) | With submenus on, the Apple menu shows **Recent Applications** and **Recent Documents** under Control Panels. A count of 0 hides its submenu. Finder records opened items as aliases in `~/.recent`, lists the applications among them in `~/.recent/.apps` and keeps only as many as the counts allow. It sends the lists to the desktop, which opens a pick through Finder. |
+| Sharing | Computer name. Read-only service list: Remote login (SSH), Screen sharing, AppleTalk printers | Administrators set the name: 1 to 63 letters, digits and hyphens, with no hyphen at either end. The desktop calls `sethostname` and writes `/etc/hostname`, which `rcS` reads at boot. **Remote Access...** and **Printers...** open those panels. |
+| Printers | The **Show** menu picks Printers, PDF Printer or Print Queue | See below. |
+
+Sound also has an **Alert sound** menu: Simple Beep, Chime, Click,
+Droplet or Two Tone (`alert`). The sounds are generated with integer
+arithmetic at 22,050 Hz and play as you choose them. Desktop alerts do not
+play them yet.
+
+### Printers
+
+**Printers** lists `/etc/macprint/printers.conf` (see
+[the printing spec](printing-spec.md)) with a dot beside the default.
+Administrators can make another printer the default, remove one (the PDF
+printer stays) and set the AppleTalk name that the Chooser shows. They can
+also add a network printer by name, kind (IPP, Socket or LPD) and address:
+
+* IPP: `ipp://host[:port][/path]` or `ipps://...`
+* Socket: `host:port`
+* LPD: `lpd://host[:port]/queue`
+
+Names and addresses are checked as you add them and again by the desktop
+before it writes the file. Host names may use only letters, digits, dots
+and hyphens. AppleTalk names are at most 32 characters without
+`: @ = ~ " \ #`. If the file does not parse, the list is read-only and
+the panel names the bad line. Other users can see the list but not
+change it.
+
+**PDF Printer** sets the folder for your PDFs (an absolute path, default
+`~/Documents/Printed`) and whether to open each PDF when it is done. It
+is saved as `~/.macprint` (`pdf_folder PATH`, `open_pdf 0|1`). Lines the
+panel does not know are kept. Save creates the folder if it changed.
+
+**Print Queue** asks `macprintd` on `/run/macprint/socket` for its jobs
+when the page opens and when you click **Refresh**. It shows **Print
+service not running** when the socket is missing. **Cancel Job** sends
+`CNCL` for the selected job. The service decides whose jobs you may
+cancel by the connection's credentials.
+
+### Privileged changes
+
+The desktop server runs as root, as for Date & Time. It accepts the
+computer name and `printers.conf` only from a session whose user is
+root or in group `admin` (80). It validates them again itself and writes
+`printers.conf` in canonical form to a temporary file before renaming it.
+`/etc/macprint` must be root-owned and not writable by group or others.
+Files in your home folder, and the connection to `macprintd`, are made
+by a child process running as you.
+
+The pure parser and checks are in `desktop/src/printconf.c`, tested by
+`make -C desktop test` (`test_printconf`). `test_render` covers the panels.
+`tools/desktop/control-panels-test.py` runs them under QEMU.
+
 ## Dock
 
 Open **Apple menu > Control Panels > Dock**, select a visibility option
