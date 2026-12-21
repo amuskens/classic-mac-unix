@@ -75,7 +75,15 @@ favoured work on the machine after desk itself, and its sound thread is
 just under desk. Only one Mac is active. A Mac behind stays at least
 seven steps below the active Mac even while it plays, and its tick
 thread stays below the active Mac's raised tick thread, so its sound gets
-spare time but never time the front Mac needs. Nothing runs real-time, so
+spare time but never time the front Mac needs.
+
+With MacBox's tick signal, which is on unless `/etc/macbox/no-tick-signal`
+exists ([Quadra speed](quadra-speed.md#the-tick-signal)), the 60 Hz
+interrupt no longer passes through `macbox-tick`: a kernel timer
+interrupts the emulation thread itself, and `macbox-tick` wakes once a
+second. Raising it then changes nothing, and the emulation thread's own
+step decides how soon a tick is taken. desk still raises it, for a Mac
+with the switch set. Nothing runs real-time, so
 sshd and the Wi-Fi helper at 0 keep their share. The table and its rules
 are in `desktop/src/mac_priority.h` and tested on the host
 (`make -C desktop test`).
@@ -333,7 +341,9 @@ switch for comparisons on the hardware:
   pull ends them, so a channel held open in silence (HyperCard keeps one)
   costs one mixer call per interrupt.
   `MACBOX_SOUND_WAIT=0` or `/etc/macbox/no-sound-wait` turns the wait
-  off. `MACBOX_AUDIO_PACE=0` or `/etc/macbox/no-audio-pace` returns to
+  off. With the tick signal the tick's own signal ends the wait; with
+  `/etc/macbox/no-tick-signal` the tick thread wakes it, as before.
+  `MACBOX_AUDIO_PACE=0` or `/etc/macbox/no-audio-pace` returns to
   one block per interrupt. Both are read when the Mac starts.
 - **Desktop.** After a pause the first block waits up to 20 ms for a
   second, and both are written back to back. A block that is due is
