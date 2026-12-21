@@ -154,6 +154,58 @@ other with `kill -STOP` and continue it afterwards. Record these:
    the MacBox log at startup. If either fast path is off, repeat with
    both on before comparing scores.
 
+### Checking that user code runs at full speed
+
+`speedprobe` (`macbox/speedprobe.c`, installed as `/usr/bin/speedprobe`)
+runs four small loops with known 68040 cycle counts and prints the
+cycles each iteration took. It needs no privileges and never touches
+the framebuffer. It takes about a minute.
+
+```sh
+speedprobe              # or: speedprobe -d /var/tmp for a file on disk
+```
+
+The register loop is the kernel's own delay loop: 3 cycles. `BogoMips`
+near 16.6 on a 25 MHz 68040 shows the kernel runs it at full speed.
+A `native` register loop near 3.0 shows that plain Linux user code does
+too. The other rows repeat the loops from copies in mappings made the
+way MacBox maps Mac RAM: `anon` (cold boot), `file` (a snapshot) and
+`shared` (a window buffer). Read the `ratio` column.
+
+* Near 1.0 everywhere: the 68040 runs user code and Mac RAM at full
+  speed. Look at CPU share and the guest clock instead.
+* Store loops at 2 or more, loads near 1: those pages are write-through.
+* Everything in one mapping several times slower: its pages are not
+  cached at all.
+* `best` near 1.0 but `middle` much higher: other tasks and interrupts
+  took the time. The `share` line gives the split for a 2 second run.
+
+The cycle counts come from the 68040 manual's timing tables. The FPU
+figure is approximate. Compare it with the `native` row first. Without
+root the anonymous mapping is at 1 MB, not at address 0. The address
+does not change how Linux maps the pages. The last lines price one
+60 Hz signal, a system call, the `cacheflush` calls MacBox makes after
+BlockMove, and a miss in the 64-entry data ATC.
+
+`tools/appmacs/quadra-speed-probe.sh` runs on the Mac over SSH. It
+prints the machine state, runs `speedprobe`, then samples every running
+MacBox for 10 seconds: user and system time per thread, faults, context
+switches, the `MacBoxSamples` split and the interrupt rates. Start the
+benchmark in the Mac first, then run it while a test is computing.
+
+```sh
+scp tools/appmacs/quadra-speed-probe.sh mac@quadra:/tmp/
+ssh mac@quadra 'sh /tmp/quadra-speed-probe.sh'         # everything
+ssh mac@quadra 'sh /tmp/quadra-speed-probe.sh -n -s 20' # MacBox sample only
+```
+
+If the Mac thread shows well under 80% user time during a compute test,
+the lost time is CPU share, not a slow processor. The script holds
+`/tmp/bench.lock` while it measures. Remove a stale lock by hand after
+a dropped connection. On a system built before `speedprobe` existed,
+copy the static binary from `out/quadra-speed/rootfs-extra/usr/bin/` to
+`/tmp/speedprobe`. The script looks there too.
+
 ### Measuring idle load
 
 Let startup activity settle. Over SSH, run `deskstat -s 60` three times
