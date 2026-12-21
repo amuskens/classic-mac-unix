@@ -47,8 +47,8 @@
  * interrupts show up as a gap between the two. Needs no privileges and
  * does not touch the framebuffer.
  *
- * usage: speedprobe [-d DIR] [-m MHZ] [-r REPEATS] [-q] [-s] [-a [-C] [-M MB]]
- *                   [-L ADDR [-M MB]]
+ * usage: speedprobe [-d DIR] [-m MHZ] [-r REPEATS] [-q] [-s] [-a [-C] [-M MB] [-T]]
+ *                   [-L ADDR [-M MB] [-T]]
  *   -d DIR  directory for the file mapping (default /tmp)
  *   -m MHZ  CPU clock, default from /proc/cpuinfo "Clocking"
  *   -q      quick: fewer repeats
@@ -57,6 +57,13 @@
  *   -C      with -a: the C reference loops for loads and stores
  *   -M MB   with -a: largest working set, 1 to 8 (default 8); with -L: size
  *   -L ADDR only the leak check at ADDR (hex), about 20 s
+ *   -T      with -a or -L: use the MacBox TT window (/dev/macbox-tt, root,
+ *           a kernel booted with macbox_tt=16M@BASE) instead of
+ *           anonymous memory.  -a -T shows the ATC curves inside the
+ *           window (no knee expected).  -L BASE -T holds the window and
+ *           checks it while a second "speedprobe -L BASE" (without -T)
+ *           checks that its own memory at the same addresses never sees
+ *           the window: both must pass.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -509,7 +516,41 @@ static double atc_time(int op, char *base, const struct atc_layout *l, unsigned 
 	return r.best / ((double)rounds * n);
 }
 
-static int atc_curves(int use_c, int max_mb)
+/* -T: map the whole MacBox TT window (patches/kernel/0095) at its base.
+ * Returns the base, or NULL. The mapping cannot be split: unmap all 16 MB. */
+#define TT_SIZE (16ul << 20)
+static char *tt_map(void)
+{
+	unsigned long base = 0x1000000, v;
+	char line[96], *p;
+	FILE *f = fopen("/proc/m68k_atc", "r");
+	int fd;
+
+	if (f) {
+		while (fgets(line, sizeof line, f))
+			if (sscanf(line, "macbox_tt_base %lx", &v) == 1 && v)
+				base = v;
+		fclose(f);
+	}
+	fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		printf("tt      /dev/macbox-tt: %s (boot with macbox_tt=16M@16M, run as root)\n",
+		       strerror(errno));
+		return NULL;
+	}
+	p = mmap((void *)base, TT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+		 MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+	close(fd);
+	if (p == MAP_FAILED || (unsigned long)p != base) {
+		printf("tt      cannot map the window at %#lx: %s\n", base,
+		       p == MAP_FAILED ? strerror(errno) : "kernel chose another address");
+		return NULL;
+	}
+	printf("tt      MacBox TT window mapped at %#lx, 16 MB\n", base);
+	return p;
+}
+
+static int atc_curves(int use_c, int max_mb, int tt)
 {
 	static const unsigned long strides[2] = { 4096, 8192 };
 	const unsigned long total = 100000;	/* accesses a run */
@@ -519,7 +560,10 @@ static int atc_curves(int use_c, int max_mb)
 	char *mem;
 	int op, s;
 
-	mem = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (tt && !(mem = tt_map()))
+		return 1;
+	if (!tt)
+		mem = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (mem == MAP_FAILED) {
 		printf("atc     cannot map %lu KB: %s\n", (unsigned long)(len >> 10), strerror(errno));
 		return 1;
@@ -527,8 +571,9 @@ static int atc_curves(int use_c, int max_mb)
 	/* Real pages, not the shared zero page: the cache is physically
 	 * tagged, and every page of the region must have its own lines. */
 	memset(mem, 0x5a, len);
-	printf("atc     %lu KB mapped at %p like Mac RAM (private, anonymous, rwx); page size %ld; "
+	printf("atc     %lu KB mapped at %p %s; page size %ld; "
 	       "%s loops; %d repeats, best kept\n", (unsigned long)(len >> 10), (void *)mem,
+	       tt ? "in the MacBox TT window (shared, rwx)" : "like Mac RAM (private, anonymous, rwx)",
 	       sysconf(_SC_PAGESIZE), use_c || !ATC_HAVE_ASM ? "C reference" : "m68k", repeats);
 	printf("atc     %-6s %6s %7s %6s %9s %9s %9s %8s %8s\n", "op", "stride", "ws_KB", "places",
 	       "spread_ns", "dense_ns", "miss_ns", "dense_cy", "miss_cy");
@@ -595,21 +640,33 @@ static int atc_curves(int use_c, int max_mb)
 	       "atc     (8K strides use only half of the 16 ATC sets); with 8 KB pages, 512 KB at\n"
 	       "atc     both; with a transparent translation window over the region, no knee.\n"
 	       "atc     checksum %lx\n", check);
-	munmap(mem, len);
+	munmap(mem, tt ? TT_SIZE : len);
 	return 0;
 }
 
 /* -L: map len bytes at addr, and check that what we write is what we
  * read back after other tasks ran. Returns 0 when nothing leaked. */
-static int leak_check(unsigned long addr, int mb)
+static int leak_check(unsigned long addr, int mb, int tt)
 {
 	size_t len = (size_t)mb << 20, words = len / 4, i;
 	uint32_t *p, salt = (uint32_t)getpid() * 2654435761u, bad = 0, gen;
 	double end;
 	unsigned passes = 0;
 
-	p = mmap((void *)addr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-		 -1, 0);
+	if (tt) {
+		char *w = tt_map();
+
+		if (!w)
+			return 2;
+		if (addr < (unsigned long)w || addr + len > (unsigned long)w + TT_SIZE) {
+			printf("leak    %d MB at %#lx is not inside the window at %p\n", mb, addr, (void *)w);
+			munmap(w, TT_SIZE);
+			return 2;
+		}
+		p = (uint32_t *)addr;
+	} else
+		p = mmap((void *)addr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+			 -1, 0);
 	if (p == MAP_FAILED || (unsigned long)p != addr) {
 		printf("leak    cannot map %d MB at %#lx: %s\n", mb, addr,
 		       p == MAP_FAILED ? strerror(errno) : "kernel chose another address");
@@ -631,9 +688,12 @@ static int leak_check(unsigned long addr, int mb)
 				bad++;
 			}
 	}
-	printf("leak    %d MB at %#lx, %u passes in 20 s: %lu words changed under us: %s\n", mb, addr,
-	       passes, (unsigned long)bad, bad ? "FAILED" : "passed");
-	munmap(p, len);
+	printf("leak    %d MB at %#lx%s, %u passes in 20 s: %lu words changed under us: %s\n", mb, addr,
+	       tt ? " in the TT window" : "", passes, (unsigned long)bad, bad ? "FAILED" : "passed");
+	if (tt)
+		munmap((void *)(addr & ~(TT_SIZE - 1)), TT_SIZE);
+	else
+		munmap(p, len);
 	return bad ? 1 : 0;
 }
 
@@ -665,11 +725,11 @@ int main(int argc, char **argv)
 	const char *dir = "/tmp";
 	size_t klen = k_end - k_begin, maplen = 1 << 20;
 	char path[256], *anon, *file = MAP_FAILED, *shared = MAP_FAILED;
-	int set_mhz = 1, steal_only = 0, atc_only = 0, use_c = 0, max_mb = 0, opt, fd;
+	int set_mhz = 1, steal_only = 0, atc_only = 0, use_c = 0, max_mb = 0, tt = 0, opt, fd;
 	unsigned long leak_at = 0;
 	int leak = 0;
 
-	while ((opt = getopt(argc, argv, "d:m:r:qsaCM:L:")) != -1) {
+	while ((opt = getopt(argc, argv, "d:m:r:qsaCM:L:T")) != -1) {
 		switch (opt) {
 		case 'd': dir = optarg; break;
 		case 'm': mhz = atof(optarg); set_mhz = 0; break;
@@ -680,9 +740,10 @@ int main(int argc, char **argv)
 		case 'C': use_c = 1; break;
 		case 'M': max_mb = atoi(optarg); break;
 		case 'L': leak_at = strtoul(optarg, NULL, 16); leak = 1; break;
+		case 'T': tt = 1; break;
 		default:
 			fprintf(stderr, "usage: speedprobe [-d DIR] [-m MHZ] [-r REPEATS] [-q] [-s] "
-				"[-a [-C] [-M MB]] [-L ADDR [-M MB]]\n");
+				"[-a [-C] [-M MB] [-T]] [-L ADDR [-M MB] [-T]]\n");
 			return 2;
 		}
 	}
@@ -690,7 +751,7 @@ int main(int argc, char **argv)
 	if (repeats > 32) repeats = 32;
 	if (mhz < 1) mhz = 25.0;
 	if (leak)
-		return leak_check(leak_at, max_mb > 0 ? max_mb : 8);
+		return leak_check(leak_at, max_mb > 0 ? max_mb : 8, tt);
 	if (max_mb < 1) max_mb = 8;
 	if (max_mb > 8) max_mb = 8;
 
@@ -701,7 +762,7 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (atc_only)
-		return atc_curves(use_c, max_mb);
+		return atc_curves(use_c, max_mb, tt);
 	printf("speedprobe: %.1f MHz assumed, %d repeats, kernels %u bytes\n", mhz, repeats,
 	       (unsigned)klen);
 	printf("%-7s %-22s %8s %8s %8s %7s\n", "where", "loop", "best", "middle", "68040", "ratio");

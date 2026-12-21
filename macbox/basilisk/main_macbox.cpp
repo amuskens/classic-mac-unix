@@ -73,6 +73,15 @@ uint8 *ROMBaseHost;
 uint32 ROMSize;
 uint8 *ScratchMem;
 
+// MacBox TT window (patches/kernel/0095, docs/quadra-mmu.md): on a 68040
+// kernel booted with macbox_tt=16M@BASE, the top of Mac RAM, the ROM and
+// the PVSR trampolines live in a 16 MB block that the CPU maps with a
+// transparent translation register while this process runs: no ATC
+// misses there. Zero when not in use. pvsr_macbox.cpp reads these.
+uint32 macbox_tt_base, macbox_tt_size;
+static int tt_fd = -1;
+static uint32 tt_want_base = 0x1000000;
+
 // CPU and FPU type, addressing mode
 int CPUType;
 bool CPUIs68060;
@@ -115,6 +124,7 @@ uint32 InterruptFlags = 0;
 #define M68K_MACOS_F_CACHE		0x8
 #define M68K_MACOS_F_FASTASM	0x10	// patches/kernel/0070
 #define M68K_MACOS_F_EMULOP		0x20	// patches/kernel/0071
+#define M68K_MACOS_F_KFLUSH		0x40	// patches/kernel/0093 (68040)
 static int personality_flags;		// 0: SIGILL path for everything
 static bool mac_traps_redirected = false;	// PR_M68K_MACOS_TRAPS is on (main thread)
 static int personality_flags_for_counters(void) { return personality_flags & M68K_MACOS_F_STATS; }
@@ -269,6 +279,11 @@ void B2_delete_mutex(B2_mutex *m) { delete m; }
 // different cache operations. Keep page scope there and at boundaries.
 static bool flush_range(unsigned long addr, unsigned long size)
 {
+	// cacheflush() wants each range inside one mapping: Mac RAM below the
+	// TT window and the window itself are two.
+	if (macbox_tt_size && addr < macbox_tt_base && size > macbox_tt_base - addr)
+		return flush_range(addr, macbox_tt_base - addr) &&
+		       flush_range(macbox_tt_base, size - (macbox_tt_base - addr));
 	int scope = line_flush_040 && size && size <= 128 &&
 	            (addr & 4095) + size <= 4096 ? FLUSH_SCOPE_LINE : FLUSH_SCOPE_PAGE;
 	// Use a raw syscall so the success path (and failures from signal
@@ -1718,6 +1733,23 @@ int main(int argc, char **argv)
 	SfPrepare();			// native file dialogs: the switch and the exceptions
 	if (!snapshot_early_init())
 		return 1;
+	// MacBox TT window: open the device before Landlock and the
+	// namespaces. Not on a restore (the snapshot maps RAM itself), not
+	// with MACBOX_TT=0. No device (kernel without macbox_tt=): silent.
+	if (const char *tt = getenv("MACBOX_TT"); (!tt || strcmp(tt, "0")) && !snapshot_restoring()) {
+		tt_fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);
+		if (tt_fd < 0 && errno != ENOENT && errno != ENODEV && errno != ENXIO)
+			printf("macbox: TT window not used: /dev/macbox-tt: %s\n", strerror(errno));
+		if (FILE *f = tt_fd >= 0 ? fopen("/proc/m68k_atc", "r") : NULL) {
+			char line[96];
+			unsigned long v;
+			while (fgets(line, sizeof line, f))
+				if (sscanf(line, "macbox_tt_base %lx", &v) == 1 && v)
+					tt_want_base = v;
+			fclose(f);
+		}
+	} else if (tt && !strcmp(tt, "0"))
+		printf("macbox: TT window off (MACBOX_TT=0)\n");
 	MacboxSandboxInit(argc, argv);	// namespaces, shell helper, Landlock (docs/sandbox.md)
 
 	// RAM size
@@ -1727,9 +1759,29 @@ int main(int argc, char **argv)
 	if (RAMSize < 1024 * 1024) RAMSize = 1024 * 1024;
 
 	const int64 init_config = mono_ns();
+	// MacBox TT window: Mac RAM above the window's base, the ROM and the
+	// PVSR area (64 KB after the 1 MB ROM area) must fit in its 16 MB:
+	// 16 < RAMSize <= 30 MB for the window at 16 MB. Below the base,
+	// ordinary pages.
+	if (tt_fd >= 0) {
+		const uint32 tt_size = 16 << 20, pv_area = 0x10000;
+		if (tt_want_base >= RAMSize || RAMSize + ROM_MAX_SIZE + pv_area > tt_want_base + tt_size)
+			printf("macbox: TT window not used: needs %u < RAM <= %u MB (RAM %u MB)\n",
+			       tt_want_base >> 20, (tt_want_base + tt_size - ROM_MAX_SIZE - pv_area) >> 20,
+			       RAMSize >> 20);
+		else if (mmap((void *)tt_want_base, tt_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+		              MAP_SHARED | MAP_FIXED, tt_fd, 0) != (void *)tt_want_base)
+			printf("macbox: TT window not used: %s\n", strerror(errno));
+		else {
+			macbox_tt_base = tt_want_base;
+			macbox_tt_size = tt_size;
+		}
+		close(tt_fd);
+		tt_fd = -1;
+	}
 	// Mac RAM + ROM at address 0, contiguous
-	void *mem = mmap((void *)0, RAMSize + ROM_MAX_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
-	                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	void *mem = mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
+	                 PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	if (mem == MAP_FAILED) {
 		fprintf(stderr, "macbox: cannot map %u KB at address 0: %s\n"
 		        "  (needs root: below vm.mmap_min_addr only CAP_SYS_RAWIO may map)\n", (unsigned)(RAMSize + ROM_MAX_SIZE) >> 10, strerror(errno));
@@ -1763,7 +1815,7 @@ int main(int argc, char **argv)
 	const char *share = getenv("MACBOX_SHARE_ROM");
 	struct stat rom_stat;
 	bool mapped = false;
-	if ((!share || strcmp(share, "0")) && rom_path && !strcmp(rom_path, "/etc/macbox/ROM") &&
+	if (!macbox_tt_size && (!share || strcmp(share, "0")) && rom_path && !strcmp(rom_path, "/etc/macbox/ROM") &&
 	    flock(rom_fd, LOCK_SH | LOCK_NB) == 0 && !fstat(rom_fd, &rom_stat) &&
 	    S_ISREG(rom_stat.st_mode) && !rom_stat.st_uid && !(rom_stat.st_mode & 0222) &&
 	    rom_stat.st_nlink == 1 && rom_stat.st_size == ROMSize) {
@@ -1783,6 +1835,9 @@ int main(int argc, char **argv)
 	}
 	close(rom_fd);
 	if (mapped) printf("macbox: private ROM patches over shared file pages\n");
+	if (macbox_tt_size)
+		printf("macbox: TT window %#x-%#x: Mac RAM from %u MB, ROM and PVSR without ATC misses\n",
+		       macbox_tt_base, macbox_tt_base + macbox_tt_size - 1, macbox_tt_base >> 20);
 
 	CPUIs68060 = false;
 	CPUType = detect_cpu();
@@ -1881,16 +1936,28 @@ int main(int argc, char **argv)
 			// F_EMULOP (patches/kernel/0071, needs F_FASTASM): EMUL_OPs
 			// ($71xx) go straight to EmulOpEntry instead of a SIGILL.
 			// MACBOX_KEMULOP=0 keeps them on SIGILL.
+			// F_KFLUSH (patches/kernel/0093, 68040, needs F_EMULOP and
+			// F_CACHE): BlockMove's flush and line/page CINV/CPUSH pushed
+			// in the trap, without a cacheflush() call. MACBOX_KFLUSH=0
+			// keeps the EmulOp and the system call.
 			const char *ka = getenv("MACBOX_KASM"), *ke = getenv("MACBOX_KEMULOP");
+			const char *kf = getenv("MACBOX_KFLUSH");
 			if (!ka || strcmp(ka, "0") != 0) {
 				fl |= M68K_MACOS_F_FASTASM;
-				if (!ke || strcmp(ke, "0") != 0)
+				if (!ke || strcmp(ke, "0") != 0) {
 					fl |= M68K_MACOS_F_EMULOP;
+					if (!kf || strcmp(kf, "0") != 0)
+						fl |= M68K_MACOS_F_KFLUSH;
+				}
 			}
 			macbox_vcpu.vbr = 0;		// Mac vectors at address 0
 			macbox_vcpu.alt_sp = 0;
 			macbox_vcpu.emulop_entry = (uint32)EmulOpEntry;
 			int r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_KFLUSH)) {
+				fl &= ~M68K_MACOS_F_KFLUSH;	// kernel without 0093, or not a 68040
+				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			}
 			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_EMULOP)) {
 				fl &= ~M68K_MACOS_F_EMULOP;	// kernel without 0071
 				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
@@ -1900,7 +1967,7 @@ int main(int argc, char **argv)
 				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
 			}
 			if (r < 0 && errno == EPERM) {
-				fl &= ~M68K_MACOS_F_CACHE;
+				fl &= ~(M68K_MACOS_F_CACHE | M68K_MACOS_F_KFLUSH);
 				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
 			}
 			if (r == 0) {

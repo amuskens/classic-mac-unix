@@ -14,7 +14,8 @@
  *    delivery from a SIGALRM handler (the userspace half of the design),
  *    fork inheritance, exec clearing, DISABLE.  Cache instructions
  *    (M68K_MACOS_F_CACHE), TRAP #n from the guest range (PR_M68K_MACOS_TRAPS),
- *    and the SIGILL fallbacks for an unusable vector table.
+ *    the kernel's BlockMove flush and line/page pushes (M68K_MACOS_F_KFLUSH,
+ *    68040, root), and the SIGILL fallbacks for an unusable vector table.
  * 4. Fast-path timings, printed in trapbench's format.
  *
  * Exit status: 0 all passed, 1 a check failed, 3 kernel lacks the prctl.
@@ -65,6 +66,7 @@ struct m68k_macos_vcpu {
 #define M68K_MACOS_F_CACHE	0x8
 #define M68K_MACOS_F_FASTASM	0x10	/* patches/kernel/0070 */
 #define M68K_MACOS_F_EMULOP	0x20	/* patches/kernel/0071 */
+#define M68K_MACOS_F_KFLUSH	0x40	/* patches/kernel/0093 */
 
 #define SR_S	0x2000
 #define SR_IPL	0x0700
@@ -96,6 +98,7 @@ uint32_t rte_on(uint32_t sp);
 void rte_back(void);
 volatile uint32_t page_saved_sp;
 volatile uint32_t emulop_count, emulop_pc;
+long kflush_call(uint32_t start, uint32_t len), kflush_lines(uint32_t addr);
 
 __asm__(
 "	.text\n"
@@ -291,6 +294,45 @@ __asm__(
 "	.short	0x7123\n"
 "	.globl after_emulop\n"
 "after_emulop:\n"
+"	rts\n"
+/* BlockMove's tail as patched by Basilisk: A0 start, A1 length, $7130.
+ * F_KFLUSH: the kernel pushes the range and continues after it; returns
+ * 1 + 2 + 3 (D0 kept, A0 and A1 kept). */
+"	.globl kflush_call\n"
+"kflush_call:\n"
+"	movel	%sp@(4),%a0\n"
+"	movel	%sp@(8),%a1\n"
+"	moveq	#1,%d0\n"
+"	.short	0x7130\n"
+"	cmpl	%sp@(4),%a0\n"
+"	jne	1f\n"
+"	cmpl	%sp@(8),%a1\n"
+"	jne	1f\n"
+"	addql	#5,%d0\n"
+"1:	rts\n"
+/* Line and page pushes through every address register: CPUSHL BC,(A0)..(A6),
+ * (A7); CPUSHP BC,(A0),(A6); CINVL DC,(A0),(A3).  12 privilege traps.
+ * Returns A0 + ... + A6, which must be 7 * addr. */
+"	.globl kflush_lines\n"
+"kflush_lines:\n"
+"	moveml	%a2-%a6,%sp@-\n"
+"	movel	%sp@(24),%a0\n"
+"	movel	%a0,%a1\n"
+"	movel	%a0,%a2\n"
+"	movel	%a0,%a3\n"
+"	movel	%a0,%a4\n"
+"	movel	%a0,%a5\n"
+"	movel	%a0,%a6\n"
+"	.short	0xf4e8,0xf4e9,0xf4ea,0xf4eb,0xf4ec,0xf4ed,0xf4ee,0xf4ef\n"
+"	.short	0xf4f0,0xf4f6,0xf448,0xf44b\n"
+"	movel	%a0,%d0\n"
+"	addl	%a1,%d0\n"
+"	addl	%a2,%d0\n"
+"	addl	%a3,%d0\n"
+"	addl	%a4,%d0\n"
+"	addl	%a5,%d0\n"
+"	addl	%a6,%d0\n"
+"	moveml	%sp@+,%a2-%a6\n"
 "	rts\n"
 "	.globl do_illegal\n"
 "do_illegal:\n"
@@ -581,6 +623,107 @@ static void bench(const char *label, long n, unsigned long fast)
 		double t_cache = now() - t0 - t_loop;
 		printf("CACR read + write: %ld   %.1f us each\n", n, t_cache / n * 1e6);
 	}
+}
+
+/* /proc/m68k_atc (patches/kernel/0091): one counter, or -1 */
+static long atc_counter(const char *name)
+{
+	FILE *f = fopen("/proc/m68k_atc", "r");
+	char line[96], key[48];
+	long v, r = -1;
+
+	while (f && fgets(line, sizeof line, f))
+		if (sscanf(line, "%47s %li", key, &v) == 2 && !strcmp(key, name))
+			r = v;
+	if (f)
+		fclose(f);
+	return r;
+}
+
+static int cpu_is_040(void)
+{
+	char line[128];
+	int r = 0;
+	FILE *f = fopen("/proc/cpuinfo", "r");
+
+	while (f && fgets(line, sizeof line, f))
+		if (!strncmp(line, "CPU:", 4) && strstr(line, "68040"))
+			r = 1;
+	if (f)
+		fclose(f);
+	return r;
+}
+
+/*
+ * M68K_MACOS_F_KFLUSH (patch 0093): flag checks, BlockMove's $7130 and
+ * line/page CINV/CPUSH pushed in the kernel, and a code-coherence loop
+ * (patch code, push it with $7130, run it).  The coherence loop only
+ * proves something on a real 68040; QEMU has no caches.
+ */
+static void kflush_tests(struct m68k_macos_vcpu *v)
+{
+	unsigned long fl = base_flags | M68K_MACOS_F_CACHE | M68K_MACOS_F_EMULOP;
+	unsigned long u0 = unexpected_sigill;
+	uint32_t e0, p0;
+	long l0, r;
+	int bad = 0, is040 = cpu_is_040();
+	uint16_t *code;
+
+	printf("kernel cache pushes (M68K_MACOS_F_KFLUSH)\n");
+	check(macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			  base_flags | M68K_MACOS_F_EMULOP | M68K_MACOS_F_KFLUSH) == -1 &&
+	      (errno == EINVAL || errno == EPERM), "F_KFLUSH without F_CACHE refused");
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			fl | M68K_MACOS_F_KFLUSH) != 0) {
+		if (errno == EPERM)
+			printf("  (F_KFLUSH needs F_CACHE: CAP_SYS_ADMIN; skipped)\n");
+		else if (!is040)
+			check(errno == EINVAL, "F_KFLUSH refused on a CPU other than the 68040");
+		else
+			printf("  (F_KFLUSH refused: %s; kernel without 0093, skipped)\n", strerror(errno));
+		return;
+	}
+	check(is040, "F_KFLUSH accepted only on a 68040");
+	check(macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			  (fl & ~M68K_MACOS_F_EMULOP) | M68K_MACOS_F_KFLUSH) == -1 && errno == EINVAL,
+	      "F_KFLUSH without F_EMULOP refused");
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl | M68K_MACOS_F_KFLUSH);
+	v->emulop_entry = (uint32_t)emulop_entry;
+
+	e0 = v->n_emulop;
+	emulop_count = 0;
+	l0 = atc_counter("kflush_line");
+	r = kflush_call((uint32_t)user_stack, 64);
+	check(r == 6 && emulop_count == 0 && v->n_emulop == e0 + 1 && unexpected_sigill == u0,
+	      "$7130: pushed in the kernel, no emulop_entry, D0/A0/A1 kept");
+	if (l0 >= 0)
+		check(atc_counter("kflush_line") == l0 + 1, "/proc/m68k_atc kflush_line counted it");
+	r = kflush_call((uint32_t)user_stack, 0);
+	r += kflush_call(0xfffffff0u, 0x100);		/* wraps: CPUSHA */
+	r += kflush_call(0x10, 8192);			/* page 0 not mapped: skipped */
+	r += kflush_call((uint32_t)user_stack, 1 << 20);
+	check(r == 24 && emulop_count == 0, "$7130 with empty, wrapping, unmapped and large ranges");
+
+	p0 = v->n_priv;
+	r = kflush_lines((uint32_t)user_stack + 100);
+	check(r == 7 * ((long)(uint32_t)user_stack + 100) && v->n_priv == p0 + 12 &&
+	      unexpected_sigill == u0, "CPUSHL/CPUSHP/CINVL through A0-A7: emulated, registers kept");
+
+	/* code coherence: rewrite "moveq #k,d0; rts", push with $7130, run */
+	code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (code != MAP_FAILED) {
+		for (int k = 0; k < 2000; k++) {
+			int at = (k * 6) % 2040;
+			code[at] = 0x7000 | (k & 0x7f);
+			code[at + 1] = 0x4e75;
+			kflush_call((uint32_t)&code[at], 4);
+			if (((long (*)(void))(void *)&code[at])() != (k & 0x7f))
+				bad++;
+		}
+		check(!bad, "patched code runs after the $7130 push (2000 rounds)");
+		munmap(code, 4096);
+	}
+	unexpected_sigill = u0;
 }
 
 static uint16_t get_sr(void)
@@ -1225,6 +1368,7 @@ static void tests(void)
 				unexpected_sigill = u0;
 				macos_prctl(PR_M68K_MACOS_TRAPS, (unsigned long)mac_code_start,
 					    (unsigned long)mac_code_end);
+				kflush_tests(v);
 				macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
 			}
 		}
