@@ -47,7 +47,9 @@ try:
     d.ptr_home()
     d.ptr_to(266, 10)
     d.press()
-    d.ptr_to(266, 172)
+    # Finder's Special menu (desktop/src/wm.c): Shut Down is item 10 of 11,
+    # each item ITEM_H = 16 high below the 20-pixel menu bar.
+    d.ptr_to(266, 20 + 10 * 16 + 8)
     d.release()
     assert d.wait_for(lambda: "Sent SIGTERM" in d.log_text(), 20, .05)
     check_screen("waiting")
