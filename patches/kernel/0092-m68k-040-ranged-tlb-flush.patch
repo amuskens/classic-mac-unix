@@ -18,7 +18,7 @@ use.  68020/030, 68060, ColdFire and Sun-3 are unchanged.
 
 ---
 diff --git a/arch/m68k/include/asm/tlbflush.h b/arch/m68k/include/asm/tlbflush.h
-index 97b984a..31150b7 100644
+index 97b984a..8024e00 100644
 --- a/arch/m68k/include/asm/tlbflush.h
 +++ b/arch/m68k/include/asm/tlbflush.h
 @@ -93,10 +93,43 @@ static inline void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr
@@ -65,7 +65,7 @@ index 97b984a..31150b7 100644
  		m68k_atc_count(range_full);
  		__flush_tlb();
  	}
-@@ -104,6 +137,10 @@ static inline void flush_tlb_range(struct vm_area_struct *vma,
+@@ -104,8 +137,17 @@ static inline void flush_tlb_range(struct vm_area_struct *vma,
  
  static inline void flush_tlb_kernel_range(unsigned long start, unsigned long end)
  {
@@ -74,8 +74,16 @@ index 97b984a..31150b7 100644
 +		return;
 +	}
  	m68k_atc_count(kernel_full);
- 	flush_tlb_all();
+-	flush_tlb_all();
++	if (CPU_IS_040_OR_060)	/* counted once, as kernel_full, not also as all */
++		__asm__ __volatile__(".chip 68040\n\t"
++				     "pflusha\n\t"
++				     ".chip 68k");
++	else
++		flush_tlb_all();
  }
+ 
+ #else
 diff --git a/arch/m68k/mm/motorola.c b/arch/m68k/mm/motorola.c
 index 62283bc..c33673a 100644
 --- a/arch/m68k/mm/motorola.c

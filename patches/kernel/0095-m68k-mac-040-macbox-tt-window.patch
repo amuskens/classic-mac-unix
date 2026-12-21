@@ -2,23 +2,29 @@ Subject: [PATCH] m68k: add a transparent translation window for one MacBox
 
 A TT maps logical = physical in 16 MB blocks.  Mac RAM starts at
 virtual 0 in a MacBox and physical 0-16 MB holds the kernel, so the
-window cannot cover all of Mac RAM.  It covers the top: on System 7
-the application partitions and the Process Manager heap sit at the top
-of RAM and the ROM directly after it, so the running application, its
-data and the Toolbox ROM fall in the window.
+window cannot cover all of Mac RAM.  It covers the top of a Mac of
+more than 16 MB, the ROM and the PVSR area.  On System 7 the Process
+Manager places application partitions at the top of RAM, so the running
+application should fall in the window too; that is inferred from how
+System 7 lays out memory, not yet measured.  A Mac of 16 MB or less
+cannot use it.
 
 With "macbox_tt=16M@<base>" (base a nonzero multiple of 16 MB in RAM,
 clear of the kernel and the initrd) setup_arch() reserves that block.
-/dev/macbox-tt (root only) lets one process at a time mmap it,
-MAP_SHARED, at exactly <base>, all 16 MB.  While that mm runs,
+/dev/macbox-tt (root only, and the mmap needs CAP_SYS_RAWIO) lets one
+process at a time mmap it, MAP_SHARED, read/write/execute, at exactly
+<base>, all 16 MB.  While that mm runs,
 ITT0/DTT0 = base | enable | user mode | copyback (0x01008020 for 16 MB
 at 16 MB); switch_mm and activate_mm load it for the owner and clear
 it for every other mm.  No extra PFLUSH is needed: the page tables map
 the window to the same pages, so ATC entries agree with the TT.
 
 Safety:
- - mmap zeroes the block and pushes the caches: no data or stale
-   instruction lines from a previous owner;
+ - the block is zeroed and the caches pushed when the window is
+   released and before its first owner: no data or stale instruction
+   lines from a previous owner, and no Mac RAM left for /dev/mem;
+ - only a read/write/execute mapping is accepted, so the TT, which has
+   no execute bit, never grants more than the page tables say;
  - the VMA cannot be split, moved or have its protection changed, so
    the page tables always cover exactly what the TT maps;
  - VM_DONTCOPY: fork does not inherit it; exec and exit close it, and
@@ -35,6 +41,14 @@ them for a PFN mapping, and MADV_DONTNEED is refused for one.  The
 16 MB is gone from the page allocator for the whole boot, which is
 why nothing is reserved without the parameter.  Only on a 68040 Mac.
 It uses ITT0/DTT0, so "m68k_ktt=wt" stays off when it is reserved.
+
+Test mode "macbox_tt=16M@<base>,nopte" leaves the mapping without page
+table entries: a user access the TT does not catch raises SIGBUS, which
+shows whether the TT is really engaged.
+
+Every user address in the window maps memory, also past the end of a
+Mac's RAM, ROM and PVSR area; such an access used to fault (a bus
+error in the Mac) and now reads zeroes.
 
 /proc/m68k_atc shows the base and whether the window is owned.
 tools/speed/tt-window-test.c checks the rules above.
@@ -177,10 +191,10 @@ index 7003621..82a3b1a 100644
 +obj-$(CONFIG_M68K_MACBOX_TT) += macbox_tt.o
 diff --git a/arch/m68k/mac/macbox_tt.c b/arch/m68k/mac/macbox_tt.c
 new file mode 100644
-index 0000000..db8ec4d
+index 0000000..83fb505
 --- /dev/null
 +++ b/arch/m68k/mac/macbox_tt.c
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,326 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacBox transparent translation window for 68040 Macs: /dev/macbox-tt
@@ -192,15 +206,19 @@ index 0000000..db8ec4d
 + *
 + * Booted with "macbox_tt=16M@<base>" (base a nonzero multiple of 16 MB,
 + * inside RAM, clear of the kernel and the initrd), the kernel reserves
-+ * that block at boot.  One process at a time may mmap it, MAP_SHARED, at
-+ * exactly <base>, all 16 MB.  While that process (any of its threads)
++ * that block at boot.  One process at a time, with CAP_SYS_RAWIO, may
++ * mmap it, MAP_SHARED, read/write/execute, at exactly <base>, all 16 MB.  While that process (any of its threads)
 + * runs, ITT0/DTT0 map user accesses to base..base+16 MB logical =
 + * physical, copyback, so they never take an ATC miss.  Every other
 + * process runs with ITT0/DTT0 clear (switch_mm, activate_mm).
 + *
 + * Rules that keep this safe:
-+ *  - mmap zeroes the block, so a previous owner's data never leaks, and
-+ *    pushes the caches, so no stale instruction line survives;
++ *  - the block is zeroed when the window is released (and before the
++ *    first owner), so a previous owner's data never leaks, and the
++ *    caches are pushed, so no stale instruction line survives;
++ *  - only a read/write/execute mapping is accepted: the TT has no
++ *    execute bit and MacBox needs all three, so the page tables and the
++ *    TT always grant the same access;
 + *  - the mapping cannot be split, moved or have its protection changed
 + *    (may_split, mremap and mprotect fail), so the page tables always
 + *    cover exactly what the TT maps;
@@ -214,11 +232,17 @@ index 0000000..db8ec4d
 + *  - dirty and accessed bits are not kept for the window (nothing reads
 + *    them for a PFN mapping), and MADV_DONTNEED is refused for one.
 + *
++ * "macbox_tt=16M@<base>,nopte" is a test mode: the mapping gets no page
++ * table entries, so any user access to the window that the TT does not
++ * catch raises SIGBUS.  A program that runs in the window without a
++ * fault proves the TT is engaged (QEMU cannot show it otherwise).
++ *
 + * Supervisor accesses, including the kernel's own view of this RAM, do
 + * not match a user-mode TT.  Uses ITT0/DTT0, so it excludes the kernel
 + * window "m68k_ktt=wt" (motorola.c), which then stays off.
 + */
 +
++#include <linux/capability.h>
 +#include <linux/fs.h>
 +#include <linux/init.h>
 +#include <linux/memblock.h>
@@ -244,6 +268,8 @@ index 0000000..db8ec4d
 +
 +static unsigned long tt_base, tt_size;	/* from macbox_tt= */
 +static bool tt_reserved;
++static bool tt_nopte;		/* ",nopte": test mode, no page table entries */
++static bool tt_clean;		/* the block holds only zeroes */
 +/*
 + * The one VMA that owns the window.  close() acts only for it: a failed
 + * mremap() builds and closes a copy of the VMA, which must not release
@@ -265,6 +291,10 @@ index 0000000..db8ec4d
 +	if (*p != '@')
 +		return -EINVAL;
 +	base = memparse(p + 1, &p);
++	if (!strcmp(p, ",nopte")) {
++		tt_nopte = true;
++		p += 6;
++	}
 +	if (*p || size != SZ_16M || !base || (base & (SZ_16M - 1)))
 +		return -EINVAL;
 +	tt_base = base;
@@ -323,10 +353,11 @@ index 0000000..db8ec4d
 +	}
 +	memblock_reserve(tt_base, tt_size);
 +	tt_reserved = true;
-+	pr_info("macbox_tt: %luM at %#lx reserved for one MacBox (TT %08lx)\n",
++	pr_info("macbox_tt: %luM at %#lx reserved for one MacBox (TT %08lx)%s\n",
 +		tt_size >> 20, tt_base,
 +		TTR040_WINDOW(tt_base, tt_size) | TTR040_ENABLE |
-+		TTR040_USERMODE | TTR040_CM_CB);
++		TTR040_USERMODE | TTR040_CM_CB,
++		tt_nopte ? ", test mode nopte" : "");
 +}
 +
 +static void tt_load(unsigned long v)
@@ -336,6 +367,20 @@ index 0000000..db8ec4d
 +		      "movec %0,%%dtt0\n\t"
 +		      ".chip 68k"
 +		      : : "d" (v) : "memory");
++}
++
++/* zero the block through the kernel's mapping, then push the caches */
++static void tt_zero(void)
++{
++	unsigned long off;
++
++	for (off = 0; off < tt_size; off += PAGE_SIZE) {
++		clear_page(phys_to_virt(tt_base + off));
++		if (!(off & (SZ_1M - 1)))
++			cond_resched();
++	}
++	__flush_cache_all();
++	tt_clean = true;
 +}
 +
 +static void macbox_tt_vm_close(struct vm_area_struct *vma)
@@ -353,6 +398,8 @@ index 0000000..db8ec4d
 +		tt_load(0);	/* no-op unless the owner is running */
 +		__flush_tlb();	/* (for emulators that cache TT hits) */
 +		local_irq_restore(flags);
++		/* the Mac's RAM must not stay readable through /dev/mem */
++		tt_zero();
 +	}
 +	mutex_unlock(&tt_lock);
 +	if (mm)
@@ -393,10 +440,16 @@ index 0000000..db8ec4d
 +
 +static int macbox_tt_mmap(struct file *file, struct vm_area_struct *vma)
 +{
-+	unsigned long off, flags;
++	const vm_flags_t rwx = VM_READ | VM_WRITE | VM_EXEC;
++	unsigned long flags;
 +	int err;
 +
-+	if (!(vma->vm_flags & VM_SHARED) || vma->vm_start != tt_base ||
++	/* the mode bits are checked only at open: check the caller too */
++	if (!capable(CAP_SYS_RAWIO))
++		return -EPERM;
++	/* the TT grants read, write and execute: so must the page tables */
++	if (!(vma->vm_flags & VM_SHARED) || (vma->vm_flags & rwx) != rwx ||
++	    vma->vm_start != tt_base ||
 +	    vma->vm_end - vma->vm_start != tt_size || vma->vm_pgoff)
 +		return -EINVAL;
 +
@@ -406,19 +459,22 @@ index 0000000..db8ec4d
 +		goto out;
 +
 +	/* never hand on a previous owner's data or instructions */
-+	for (off = 0; off < tt_size; off += PAGE_SIZE) {
-+		clear_page(phys_to_virt(tt_base + off));
-+		if (!(off & (SZ_1M - 1)))
-+			cond_resched();
-+	}
-+	__flush_cache_all();
++	if (!tt_clean)
++		tt_zero();
 +
-+	/* the same physical pages as the TT, copyback (protection_map) */
 +	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP);
-+	err = remap_pfn_range(vma, vma->vm_start, tt_base >> PAGE_SHIFT,
-+			      tt_size, vma->vm_page_prot);
-+	if (err)
-+		goto out;
++	if (tt_nopte) {
++		/* test mode: only the TT reaches the block; else SIGBUS */
++		vm_flags_set(vma, VM_IO | VM_PFNMAP);
++		err = 0;
++	} else {
++		/* the same physical pages as the TT, copyback (protection_map) */
++		err = remap_pfn_range(vma, vma->vm_start, tt_base >> PAGE_SHIFT,
++				      tt_size, vma->vm_page_prot);
++		if (err)
++			goto out;
++	}
++	tt_clean = false;
 +	vma->vm_ops = &macbox_tt_vm_ops;
 +
 +	mmgrab(vma->vm_mm);
@@ -430,8 +486,9 @@ index 0000000..db8ec4d
 +	if (current->active_mm == vma->vm_mm)
 +		tt_load(macbox_tt_value);
 +	local_irq_restore(flags);
-+	pr_info("macbox_tt: window %#lx-%#lx for pid %d (%s)\n", tt_base,
-+		tt_base + tt_size - 1, task_tgid_nr(current), current->comm);
++	pr_info("macbox_tt: window %#lx-%#lx for pid %d (%s)%s\n", tt_base,
++		tt_base + tt_size - 1, task_tgid_nr(current), current->comm,
++		tt_nopte ? ", nopte" : "");
 +out:
 +	mutex_unlock(&tt_lock);
 +	return err;
@@ -441,6 +498,7 @@ index 0000000..db8ec4d
 +{
 +	seq_printf(m, "macbox_tt_base %#lx\n", tt_reserved ? tt_base : 0);
 +	seq_printf(m, "macbox_tt_owned %d\n", READ_ONCE(macbox_tt_owner) != NULL);
++	seq_printf(m, "macbox_tt_nopte %d\n", tt_nopte);
 +}
 +
 +static const struct file_operations macbox_tt_fops = {
