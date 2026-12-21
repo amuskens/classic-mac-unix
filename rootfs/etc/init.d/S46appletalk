@@ -1,0 +1,14 @@
+#!/bin/sh
+# AppleTalk printers for the Macs (docs/appletalk.md). Each macbox makes a
+# private tap, atmacN, for its EtherTalk frames; macpapd publishes the
+# "appletalk" printers of /etc/macprint/printers.conf on every one of them
+# and hands the jobs to macprintd. Starts as root, keeps only CAP_NET_RAW,
+# CAP_SETUID and CAP_SETGID, and runs as nobody.
+[ -x /usr/sbin/macpapd ] || exit 0
+grep -qw noappletalk /proc/cmdline && exit 0
+# Interfaces made from now on (the taps) start with strict reverse-path
+# filtering. macbox also sets it on its own tap; this covers a tap made by
+# anything else.
+[ -w /proc/sys/net/ipv4/conf/default/rp_filter ] && echo 1 > /proc/sys/net/ipv4/conf/default/rp_filter
+/usr/sbin/macpapd </dev/null >>/var/log/macpapd.log 2>&1 &
+echo $! > /run/macpapd.pid
