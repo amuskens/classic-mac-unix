@@ -38,6 +38,14 @@ int main(void)
 	assert(!launch_boost_step(&shown, 1, 0, 1, &ev) && ev == BOOST_EV_NONE && shown.state == BOOST_DONE);
 	assert(!launch_boost_step(&shown, 1, 1, 2, &ev));
 
+	/* Helper threads created during a boost inherit its nice; at the end
+	 * they go back to the launch nice. Others keep theirs. */
+	assert(launch_boost_thread_nice(LAUNCH_BOOST_NICE, 0) == 0);
+	assert(launch_boost_thread_nice(LAUNCH_BOOST_NICE, 5) == 5);
+	assert(launch_boost_thread_nice(0, 5) == 0);
+	assert(launch_boost_thread_nice(5, 0) == 5);
+	assert(launch_boost_thread_nice(-2, 0) == -2);
+
 	/* Boosted further than any normal value desk gives a Mac. */
 	assert(LAUNCH_BOOST_NICE < -2);
 	puts("launch boost: ok");

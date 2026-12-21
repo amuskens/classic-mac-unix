@@ -58,4 +58,17 @@ static inline int launch_boost_wait(const LaunchBoost *b, uint32_t now)
 	uint32_t used = now - b->since;
 	return used >= LAUNCH_BOOST_MS ? 0 : (int)(LAUNCH_BOOST_MS - used);
 }
+
+/* When a boost ends: the nice a helper thread of the Mac should get. A
+ * thread the Mac creates while its main thread is boosted inherits the
+ * boost nice, and desk renices only the main thread, so without this the
+ * helper kept nice LAUNCH_BOOST_NICE for the life of the Mac (measured on
+ * the Quadra: an idle front Mac's 25-a-second helper stayed at -6). MacBox
+ * never sets a thread's nice itself, so a helper at exactly the boost
+ * value inherited it and goes back to the launch nice; a helper at any
+ * other value is left alone. */
+static inline int launch_boost_thread_nice(int current, int launch_nice)
+{
+	return current == LAUNCH_BOOST_NICE ? launch_nice : current;
+}
 #endif

@@ -856,6 +856,40 @@ static int launch_boost_enabled(void)
 	return !getenv("DESK_NO_LAUNCH_BOOST") && access("/etc/desk/no-launch-boost", F_OK) != 0;
 }
 
+/* At the end of a boost, return the Mac's helper threads that inherited
+ * the boost nice (created while it ran) to the launch nice; mac_priority
+ * handles the main thread. Checked against the original socket peer like
+ * mac_priority, so a reused PID is never touched. Returns the number of
+ * threads reniced. */
+static int launch_boost_reset_threads(Client *c)
+{
+	int fd, n = 0;
+	socklen_t len = sizeof fd;
+	if (getsockopt(c->fd, SOL_SOCKET, SO_PEERPIDFD, &fd, &len) < 0) return 0;
+	struct pollfd peer = { fd, POLLIN, 0 };
+	char path[40];
+	snprintf(path, sizeof path, "/proc/%d/task", (int)c->pid);
+	DIR *d = poll(&peer, 1, 0) == 0 ? opendir(path) : NULL;
+	if (d) {
+		struct dirent *e;
+		while ((e = readdir(d))) {
+			int tid = atoi(e->d_name);
+			if (tid <= 0 || tid == c->pid) continue;
+			errno = 0;
+			int cur = getpriority(PRIO_PROCESS, tid);
+			if (cur == -1 && errno) continue;
+			int want = launch_boost_thread_nice(cur, c->launch_nice);
+			if (want == cur) continue;
+			if (!setpriority(PRIO_PROCESS, tid, want)) n++;
+			else if (errno != ESRCH)
+				LOG("MacBox pid %d thread %d cannot set nice %d: %s", c->pid, tid, want, strerror(errno));
+		}
+		closedir(d);
+	}
+	close(fd);
+	return n;
+}
+
 /* From creation until the desktop shows it, an app Mac's emulation thread
  * runs at LAUNCH_BOOST_NICE, in front or behind, and nothing else here
  * changes its priority. Returns whether the Mac is boosted now. */
@@ -876,12 +910,14 @@ static int launch_boost(Win *w, uint32_t now)
 		else if (event == BOOST_EV_OFF) launch_boosts.off++;
 		else if (w->phase == WM_VISIBLE) { launch_boosts.shown++; why = "window shown"; }
 		else { launch_boosts.gone++; why = "window not shown"; }
-		LOG("launch boost: MacBox pid %d \"%s\" ended after %u ms (%s); %u started, %u shown, %u timed out",
-		    c->pid, w->title, now - c->boost.since, why, launch_boosts.started, launch_boosts.shown,
-		    launch_boosts.timeout);
 		/* Back to the launch nice, then let the normal rules below
 		 * decide afresh as if focus had just changed. */
 		mac_priority(w, c->launch_nice);
+		int threads = launch_boost_reset_threads(c);
+		LOG("launch boost: MacBox pid %d \"%s\" ended after %u ms (%s), %d helper threads reset; "
+		    "%u started, %u shown, %u timed out",
+		    c->pid, w->title, now - c->boost.since, why, threads, launch_boosts.started,
+		    launch_boosts.shown, launch_boosts.timeout);
 		c->was_front = -1;
 	}
 	if (on) mac_priority(w, LAUNCH_BOOST_NICE);
@@ -947,8 +983,9 @@ static void destroy_client_window(Win *w)
 	if (w->cl && w->cl->boost.state == BOOST_ON) {
 		w->cl->boost.state = BOOST_DONE;
 		launch_boosts.gone++;
-		LOG("launch boost: MacBox pid %d \"%s\" ended after %u ms (window closed)",
-		    w->cl->pid, w->title, now_ms() - w->cl->boost.since);
+		int threads = launch_boost_reset_threads(w->cl);
+		LOG("launch boost: MacBox pid %d \"%s\" ended after %u ms (window closed), %d helper threads reset",
+		    w->cl->pid, w->title, now_ms() - w->cl->boost.since, threads);
 	}
 	if (w->polls && verbose) log_mouse_queue();
 	if (w->polls)
@@ -2541,7 +2578,9 @@ int desk_server_main(int argc, char **argv)
 	}
 	for (int i = 0; i < wm_nwins; i++) {
 		Client *c = wm_wins[i]->cl;
-		if (c && c->manage_nice) mac_priority(wm_wins[i], c->launch_nice);
+		if (!c || !c->manage_nice) continue;
+		mac_priority(wm_wins[i], c->launch_nice);
+		if (c->boost.state == BOOST_ON) launch_boost_reset_threads(c);
 	}
 	remote_apply(0);
 	LOG("quitting");
