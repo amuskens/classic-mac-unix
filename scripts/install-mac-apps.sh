@@ -1,9 +1,11 @@
 #!/bin/bash
 # Install the apple-linux Mac applications into a Mac disk: Linux Terminal
-# into "System Folder:Apple Menu Items" (the Apple menu), and the Remote
+# into "System Folder:Apple Menu Items" (the Apple menu), the Remote
 # Toolbox agent Linux Toolbox into "System Folder:Startup Items" (starts
-# with the Mac, runs in the background). Builds them first if needed
-# (tools/terminal/build.sh, tools/toolbox/build.sh).
+# with the Mac, runs in the background), and the PDF Printer driver into
+# "System Folder:Extensions" (the Chooser lists it). Builds them first if
+# needed (tools/terminal/build.sh, tools/toolbox/build.sh,
+# tools/pdfprinter/build.sh).
 #
 #   scripts/install-mac-apps.sh                 # into the run-desktop.sh overlay
 #                                               # (out/desktop-overlay.qcow2), keeping
@@ -25,11 +27,23 @@ DEST=":System Folder:Apple Menu Items"
 # Remote Toolbox agent (docs/remote-toolbox.md)
 TBX=out/toolbox/LinuxToolbox.bin
 TBX_DEST=":System Folder:Startup Items"
+# PDF Printer, a Chooser printer driver (docs/pdf-printer.md)
+PDF=out/pdfprinter/PDFPrinter.bin
+PDF_DEST=":System Folder:Extensions"
 
 [ -f "$APP" ] && [ "$APP" -nt tools/terminal/main.c ] && [ "$APP" -nt tools/terminal/vt.c ] ||
     tools/terminal/build.sh >/dev/null
 [ -f "$TBX" ] && [ "$TBX" -nt tools/toolbox/main.c ] && [ "$TBX" -nt macbox/rtb_proto.h ] ||
     NO_TEST=1 tools/toolbox/build.sh >/dev/null
+pdf_fresh() {
+    local f
+    [ -f "$PDF" ] || return 1
+    for f in tools/pdfprinter/*.c tools/pdfprinter/*.h tools/pdfprinter/*.S tools/pdfprinter/*.r \
+             tools/pdfprinter/*.py macbox/print_proto.h; do
+        [ "$PDF" -nt "$f" ] || return 1
+    done
+}
+pdf_fresh || NO_TEST=1 tools/pdfprinter/build.sh >/dev/null
 
 H() { HOME=${HFS_HOME:-$HOME} "$@"; }
 install_into() { # raw image
@@ -50,6 +64,11 @@ install_into() { # raw image
     H hattrib -t APPL -c LTBX "$TBX_DEST:Linux Toolbox"
     echo "installed Linux Toolbox in $img:"
     H hls -l "$TBX_DEST" | grep -i "linux toolbox"
+    H hdel "$PDF_DEST:PDF Printer" 2>/dev/null || true
+    H hcopy -m "$PDF" "$PDF_DEST:PDF Printer"
+    H hattrib -t PRER -c CPDF "$PDF_DEST:PDF Printer"
+    echo "installed PDF Printer in $img:"
+    H hls -l "$PDF_DEST" | grep -i "pdf printer"
     H humount >/dev/null
     trap - RETURN
 }
