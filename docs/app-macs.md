@@ -317,7 +317,9 @@ The [System 7.5.3 builder](system753.md) installs nine font suitcases from
 your local Easy Install disk in the MacBox guests. They are Chicago,
 Courier, Geneva, Helvetica, Monaco, New York, Palatino, Symbol and Times.
 The physical Mac's startup disk stays minimal. Keep the System software,
-font files, derived disks and snapshots local.
+font files, derived disks and snapshots local. The same builder adds the
+[baseline component set](system753.md#component-sets): the Chooser on
+every guest disk, and desk accessories and control panels on Finder disks.
 
 To check a frozen base before preparing snapshots, run
 `python3 tools/appmacs/standard_fonts.py out/system753/finder.dsk`.
