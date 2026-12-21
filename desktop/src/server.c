@@ -28,6 +28,8 @@
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <linux/kd.h>
+#include <linux/rtc.h>
+#include <sys/time.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -50,6 +52,7 @@
 #include "boxsettings.h"
 #include "mission.h"
 #include "dockprefs.h"
+#include "panels.h"
 #include "clip.h"
 #include "route.h"
 
@@ -81,6 +84,7 @@ static int listen_fd = -1;
 typedef struct {
 	int fd, monotonic;
 	int dx, dy; /* one evdev report can straddle two reads */
+	int rem_x, rem_y; /* Mouse panel: fractional tracking */
 } Input;
 static Input inputs[MAX_INPUTS];
 static int ninputs;
@@ -448,7 +452,7 @@ static void handle_input(Input *in)
 				pointer_lag.over50 += lag >= 50;
 				if (lag > pointer_lag.peak) pointer_lag.peak = lag;
 			}
-			wm_motion_report(&motion, in->dx, in->dy, now);
+			wm_motion_report(&motion, prefs_accel(in->dx, &in->rem_x), prefs_accel(in->dy, &in->rem_y), now);
 			in->dx = in->dy = 0;
 		}
 		if (report) continue;
@@ -476,6 +480,8 @@ static void handle_input(Input *in)
 			if (bit) {
 				if (e->value) mods |= bit; else mods &= ~bit;
 			}
+			/* Keyboard panel: Delay until repeat Off. */
+			if (e->value == 2 && !desk_prefs.v[P_REPEAT_DELAY] && desk_prefs.h.type) continue;
 			int ch = e->value ? key_char(e->code, mods & DESK_MOD_SHIFT) : 0;
 			if (users_active()) {
 				if (!input_shared && (e->value == 1 || (e->value == 2 && e->code == KEY_BACKSPACE)))
@@ -632,6 +638,10 @@ void plat_event(Win *w, struct desk_event *ev)
 		}
 		if (w->kind == WK_MISSION) {
 			mission_event(w, ev);
+			if (ev->kind != DESK_EV_CLOSE) return;
+		}
+		if (w->kind == WK_PREFS) {
+			panels_event(w, ev);
 			if (ev->kind != DESK_EV_CLOSE) return;
 		}
 		if (w->kind == WK_AUDIO) sound_event(ev);
@@ -1291,6 +1301,11 @@ static void client_message(int slot)
 			r.screen_gray = display.gray;
 			r.menubar_h = MENUBAR_H;
 			send_msg(c, &r, sizeof r, -1);
+			if (desk_prefs.h.type) {
+				struct desk_prefs p = desk_prefs;
+				p.changed = 0xffff;
+				send_msg(c, &p, sizeof p, -1);
+			}
 		}
 		VLOG("client %s (pid %d) connected", c->name, c->pid);
 		break;
@@ -1819,6 +1834,55 @@ static int session_admin(void)
 #include "users.h"
 static int users_active(void) { return users.page != 0; }
 
+/* Date & Time (administrators): the Linux clock, then the RTC in UTC. */
+static int set_clock(time_t when)
+{
+	struct timeval tv = {when, 0};
+	if (settimeofday(&tv, NULL)) return -1;
+	int fd = open("/dev/rtc0", O_WRONLY | O_CLOEXEC);
+	if (fd < 0) fd = open("/dev/rtc", O_WRONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		struct tm tm;
+		struct rtc_time rt = {0};
+		if (gmtime_r(&when, &tm)) {
+			rt.tm_sec = tm.tm_sec; rt.tm_min = tm.tm_min; rt.tm_hour = tm.tm_hour;
+			rt.tm_mday = tm.tm_mday; rt.tm_mon = tm.tm_mon; rt.tm_year = tm.tm_year;
+			if (ioctl(fd, RTC_SET_TIME, &rt)) LOG("warning: cannot set the RTC");
+		}
+		close(fd);
+	}
+	LOG("clock set by uid %u", sess_uid);
+	return 0;
+}
+
+/* Apply what the server owns, then tell every client to repaint. */
+static void prefs_changed(unsigned groups)
+{
+	if (groups & DESK_PREFS_KEYBOARD) {
+		int delay = prefs_delay_ms[desk_prefs.v[P_REPEAT_DELAY]];
+		unsigned rep[2] = {delay ? delay : 250, prefs_repeat_ms[desk_prefs.v[P_REPEAT_RATE]]};
+		for (int i = 0; i < ninputs; i++) ioctl(inputs[i].fd, EVIOCSREP, rep);
+	}
+	if (groups & DESK_PREFS_CLOCK) {
+		static char *system_tz;
+		static int saved;
+		if (!saved) {
+			const char *tz = getenv("TZ");
+			system_tz = tz ? strdup(tz) : NULL;
+			saved = 1;
+		}
+		const char *tz = prefs_zone_tz[desk_prefs.v[P_ZONE]];
+		if (!tz) tz = system_tz;
+		if (tz) setenv("TZ", tz, 1);
+		else unsetenv("TZ");
+		tzset();
+	}
+	struct desk_prefs p = desk_prefs;
+	p.changed = groups;
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i]) send_msg(clients[i], &p, sizeof p, -1);
+}
+
 void plat_command(int cmd)
 {
 	VLOG("menu command %d", cmd);
@@ -1835,6 +1899,7 @@ void plat_command(int cmd)
 	case CMD_DISPLAY: display_open(); break;
 	case CMD_MISSION: mission_open(); break;
 	case CMD_DOCK: dock_prefs_open(); break;
+	case CMD_PREFS ... CMD_PREFS + PANEL_COUNT - 1: panels_open(cmd - CMD_PREFS); break;
 	case CMD_AUDIO: sound_open(); break;
 	case CMD_SNAPSHOTS: spawn("desk snapshots"); break;
 	case CMD_STARTUP_DISK: spawn("desk startup-disk"); break;
@@ -2089,6 +2154,10 @@ int desk_server_main(int argc, char **argv)
 	input_init();
 	mission_init(sess_uid);
 	dock_prefs_init(sess_uid);
+	{
+		static const PanelHooks hooks = {session_admin, set_clock, prefs_changed};
+		panels_init(sess_uid, &hooks);
+	}
 	wm_effects = !getenv("DESK_NO_EFFECTS");
 	/* Keep lightweight Space and overview outlines on low-overhead images. */
 	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&

@@ -114,9 +114,12 @@ static void draw_list(Surface *s, const UiControl *c, int part, int ink)
 		Rect row = rect_make(r.x0+1, r.y0+1+j*ROW, r.x1-r.x0-2, ROW);
 		s->clip = rect_isect(clip, row);
 		if (rect_empty(s->clip)) continue;
-		if (sel) gfx_fill(s, row, ink);
+		/* Enabled rows use the Appearance highlight colour. */
+		int hilite = ink == C_BLACK ? C_SELECT : ink;
+		if (sel) gfx_fill(s, row, hilite);
 		if (c->row) c->row(s, row, i, sel);
-		else gfx_text(s, row.x0+6, row.y0+14, item(c,i), sel ? C_WHITE : ink, !!(c->flags & UI_BOLD));
+		else gfx_text(s, row.x0+6, row.y0+14, item(c,i),
+		              sel ? (hilite == ink ? C_WHITE : gfx_select_ink()) : ink, !!(c->flags & UI_BOLD));
 	}
 	s->clip = clip;
 }

@@ -16,6 +16,7 @@
 #include "finder.h"
 #include "mission.h"
 #include "dockprefs.h"
+#include "panels.h"
 #include "settings.h"
 
 static int preferences = -1;
@@ -43,6 +44,11 @@ void plat_event(Win *w, struct desk_event *ev)
 {
 	if (w->kind == WK_DOCK) {
 		dock_prefs_event(w,ev);
+		if (ev->kind == DESK_EV_CLOSE) wm_free_server_window(w);
+		return;
+	}
+	if (w->kind == WK_PREFS) {
+		panels_event(w,ev);
 		if (ev->kind == DESK_EV_CLOSE) wm_free_server_window(w);
 		return;
 	}
@@ -151,6 +157,8 @@ static void check_consistent(const char *what)
 }
 
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
+/* Rows of the Apple menu > Control Panels submenu opened at (205, 60). */
+static int panel_y(const char *name) { return 60 + 16 * wm_panel_row(name); }
 
 /* Photoshop publishes a menu before its palettes and document. All of
  * them are pixels of a single guest screen, even where they overlap. */
@@ -755,6 +763,200 @@ static void press_at(int x, int y, uint32_t *t)
 	move_to(x, y, t);
 	wm_button(0, 1, ++*t);
 	wm_button(0, 0, ++*t);
+}
+
+static int clock_sets;
+static time_t clock_set_to;
+static int test_admin(void) { return 1; }
+static int test_set_time(time_t when) { clock_sets++; clock_set_to = when; return 0; }
+static unsigned changed_groups;
+static void test_changed(unsigned groups) { changed_groups |= groups; }
+
+static void type_text(const char *text, uint32_t *t)
+{
+	for (; *text; text++) wm_key(30, 1, *text, 0, ++*t);
+}
+
+static void test_prefs_panels(const char *dir, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	/* Control Panels: one alphabetical list of native panels. */
+	static const char *const order[] = {
+		"Accessibility", "Appearance", "Date & Time", "Desktop Patterns", "Displays", "Dock",
+		"General Controls", "Keyboard", "Labels", "MacBox", "Memory", "Mission Control", "Mouse",
+		"Network", "Remote Access", "Snapshots", "Sound", "Startup Disk", "Users", "Views"
+	};
+	int sorted = 1;
+	for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++)
+		if (wm_panel_row(order[i]) != (int)i) {
+			printf("  %s is row %d, want %u\n", order[i], wm_panel_row(order[i]), i);
+			sorted = 0;
+		}
+	CHECK(sorted, "Control Panels are sorted by name");
+	CHECK(wm_panel_row("Color") < 0, "unknown panels have no row");
+
+	/* The text format round-trips and rejects bad values. */
+	struct desk_prefs a, b;
+	prefs_defaults(&a);
+	a.v[P_HIGHLIGHT] = 3;
+	a.v[P_ACCENT] = 2;
+	a.v[P_ZONE] = 7;
+	a.v[P_COL_VERSION] = 1;
+	strcpy(a.label[0], "Urgent");
+	char text[2048];
+	CHECK(prefs_format(&a, text, sizeof text) > 0, "format preferences");
+	prefs_defaults(&b);
+	prefs_parse(&b, text);
+	CHECK(!memcmp(a.v, b.v, sizeof a.v) && !memcmp(a.label, b.label, sizeof a.label), "preferences round-trip");
+	prefs_parse(&b, "highlight=99\naccent=x\nlabel.2=\nlabel.3= lead\nlabel.4=Way too long a label\nzone=3\nbogus=1");
+	CHECK(b.v[P_HIGHLIGHT] == 3 && b.v[P_ACCENT] == 2 && b.v[P_ZONE] == 3 &&
+	      !strcmp(b.label[1], "Hot") && !strcmp(b.label[2], "In Progress") && !strcmp(b.label[3], "Cool"),
+	      "invalid preference values are ignored");
+	CHECK(prefs_format(&a, text, 40) < 0, "short buffer is refused");
+	CHECK(prefs_diff(&a, &b) == DESK_PREFS_CLOCK, "diff names the changed groups");
+	strcpy(b.label[6], "Later");
+	CHECK(prefs_diff(&a, &b) == (DESK_PREFS_CLOCK | DESK_PREFS_LABELS), "label names are a group");
+
+	/* Appearance colours, including Other and one-bit screens. */
+	desk_prefs = a;
+	desk_prefs.v[P_HIGHLIGHT] = 1;	/* Blue */
+	desk_prefs.v[P_ACCENT] = 1;	/* Blue */
+	desk_prefs.v[P_STYLE] = 2;
+	prefs_apply_gfx();
+	CHECK(C_SELECT == palette_nearest(0xcc, 0xcc, 0xff) && gfx_select_ink() == C_BLACK,
+	      "highlight colour selects with black text");
+	CHECK(C_HILITE == palette_nearest(0x33, 0x66, 0x99) && gfx_platinum, "accent and Platinum style apply");
+	desk_prefs.v[P_HIGHLIGHT] = PREFS_HIGHLIGHTS - 1;
+	desk_prefs.v[P_OTHER_R] = 5; desk_prefs.v[P_OTHER_G] = 5; desk_prefs.v[P_OTHER_B] = 0;
+	prefs_apply_gfx();
+	CHECK(C_SELECT == palette_nearest(0xff, 0xff, 0x00), "Other highlight colour");
+	gfx_screen_bits = 1;
+	prefs_apply_gfx();
+	CHECK(C_SELECT == C_BLACK, "one-bit screens keep inverse highlight");
+	gfx_screen_bits = 8;
+	prefs_defaults(&desk_prefs);
+	prefs_apply_gfx();
+	CHECK(C_SELECT == C_BLACK && C_HILITE == palette_nearest(0x33, 0x33, 0x66) &&
+	      C_TITLE_LINE == palette_nearest(0x88, 0x88, 0x88) && !gfx_platinum, "defaults keep the standard look");
+
+	/* Clock, double-click and tracking helpers. */
+	struct tm tm = {.tm_hour = 13, .tm_min = 5};
+	char label[6];
+	prefs_clock_label(&tm, label);
+	CHECK(!strcmp(label, "13:05"), "24-hour clock");
+	desk_prefs.v[P_CLOCK24] = 0;
+	prefs_clock_label(&tm, label);
+	CHECK(!strcmp(label, "1:05"), "12-hour clock");
+	tm.tm_hour = 0;
+	prefs_clock_label(&tm, label);
+	CHECK(!strcmp(label, "12:05"), "12-hour midnight");
+	desk_prefs.v[P_CLOCK] = 0;
+	prefs_clock_label(&tm, label);
+	CHECK(!label[0], "clock off");
+	desk_prefs.v[P_DOUBLE_CLICK] = 2;
+	CHECK(prefs_click_ms(450) == 300 && wm_click_ms(450) == 300, "fast double-click");
+	int rem = 0;
+	CHECK(prefs_accel(5, &rem) == 5, "normal tracking is one to one");
+	desk_prefs.v[P_TRACKING] = 0;
+	int sum = 0;
+	for (int i = 0; i < 4; i++) sum += prefs_accel(1, &rem);
+	CHECK(sum == 2, "tablet tracking halves motion and keeps the remainder");
+	desk_prefs.v[P_TRACKING] = 6;
+	rem = 0;
+	CHECK(prefs_accel(-4, &rem) == -12 && prefs_accel(1, &rem) == 1, "fast tracking accelerates large moves");
+	prefs_defaults(&desk_prefs);
+
+	/* Panels save their own groups per user. */
+	char path[] = "/tmp/desk-prefs-XXXXXX";
+	if (!mkdtemp(path)) { CHECK(0, "create settings directory"); return; }
+	preferences = open(path, O_RDONLY | O_DIRECTORY);
+	PanelHooks hooks = {test_admin, test_set_time, test_changed};
+	panels_init(501, &hooks);
+	panels_open(PANEL_APPEARANCE);
+	Win *panel = wm_front();
+	CHECK(panel && panel->kind == WK_PREFS && panel == panels_window(PANEL_APPEARANCE), "Appearance opens");
+	shot(dir, "08d-appearance");
+	/* Highlight: Tab, open the popup, one down, choose. */
+	int keys[] = {15, 57, 108, 28};
+	for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) wm_key(keys[i], 1, 0, 0, ++t);
+	CHECK(desk_prefs.v[P_HIGHLIGHT] == 0, "edits wait for Save");
+	int x = panel->content.x0, y = panel->content.y0;
+	changed_groups = 0;
+	press_at(x + 360 - 55, y + 288 - 24, &t);
+	CHECK(wm_front() != panel && desk_prefs.v[P_HIGHLIGHT] == 1 && changed_groups == DESK_PREFS_APPEARANCE &&
+	      C_SELECT != C_BLACK, "save Appearance");
+	panels_init(502, &hooks);
+	CHECK(desk_prefs.v[P_HIGHLIGHT] == 0 && C_SELECT == C_BLACK, "per-user defaults");
+	panels_init(501, &hooks);
+	CHECK(desk_prefs.v[P_HIGHLIGHT] == 1, "load saved Appearance");
+
+	/* Labels: rename label 1 and keep the other groups. */
+	panels_open(PANEL_LABELS);
+	panel = wm_front();
+	x = panel->content.x0, y = panel->content.y0;
+	press_at(x + 200, y + 24, &t);
+	for (int i = 0; i < 12; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("Urgent", &t);
+	shot(dir, "08e-labels");
+	press_at(x + 360 - 55, y + 254 - 24, &t);
+	CHECK(!strcmp(prefs_label_name(1), "Urgent") && desk_prefs.v[P_HIGHLIGHT] == 1, "rename a label");
+	/* Empty names are refused. */
+	panels_open(PANEL_LABELS);
+	press_at(x + 200, y + 52, &t);
+	for (int i = 0; i < 12; i++) wm_key(14, 1, 8, 0, ++t);
+	press_at(x + 360 - 55, y + 254 - 24, &t);
+	CHECK(wm_front() == panels_window(PANEL_LABELS) && !strcmp(prefs_label_name(2), "Hot"),
+	      "an empty label name keeps the panel open");
+	wm_key(1, 1, 0, 0, ++t);
+	CHECK(!panels_window(PANEL_LABELS), "Escape cancels");
+
+	/* Date & Time sets the clock for administrators. */
+	panels_open(PANEL_DATETIME);
+	panel = wm_front();
+	x = panel->content.x0, y = panel->content.y0;
+	press_at(x + 200, y + 24, &t);
+	for (int i = 0; i < 12; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("2030-01-02", &t);
+	shot(dir, "08f-date-time");
+	clock_sets = 0;
+	press_at(x + 360 - 55, y + 236 - 24, &t);
+	struct tm set;
+	localtime_r(&clock_set_to, &set);
+	CHECK(clock_sets == 1 && set.tm_year == 130 && set.tm_mon == 0 && set.tm_mday == 2, "set the date");
+	panels_open(PANEL_DATETIME);
+	press_at(x + 200, y + 24, &t);
+	for (int i = 0; i < 5; i++) wm_key(14, 1, 8, 0, ++t);
+	type_text("x13-01", &t);
+	press_at(x + 360 - 55, y + 236 - 24, &t);
+	CHECK(clock_sets == 1 && panels_window(PANEL_DATETIME), "malformed dates keep the panel open");
+	wm_key(1, 1, 0, 0, ++t);
+
+	const char *names[] = {"08g-general", "08h-keyboard", "08i-mouse", "08j-views", "08k-memory"};
+	int which[] = {PANEL_GENERAL, PANEL_KEYBOARD, PANEL_MOUSE, PANEL_VIEWS, PANEL_MEMORY};
+	for (int i = 0; i < 5; i++) {
+		panels_open(which[i]);
+		CHECK(wm_front() == panels_window(which[i]), "panel opens");
+		shot(dir, names[i]);
+		wm_key(1, 1, 0, 0, ++t);
+		if (panels_window(which[i])) press_at(wm_front()->content.x1 - 55, wm_front()->content.y1 - 24, &t);
+		CHECK(!panels_window(which[i]), "panel closes");
+	}
+	/* Defaults restore every group of a panel. */
+	panels_open(PANEL_APPEARANCE);
+	panel = wm_front();
+	press_at(panel->content.x0 + 60, panel->content.y0 + 288 - 24, &t);
+	press_at(panel->content.x0 + 360 - 55, panel->content.y0 + 288 - 24, &t);
+	CHECK(desk_prefs.v[P_HIGHLIGHT] == 0 && !strcmp(prefs_label_name(1), "Urgent"), "Appearance defaults");
+	unlinkat(preferences, "501-prefs", 0);
+	close(preferences);
+	preferences = -1;
+	rmdir(path);
+	/* Leave the rest of the run with the built-in look. */
+	prefs_defaults(&desk_prefs);
+	prefs_apply_gfx();
+	memset(&desk_prefs, 0, sizeof desk_prefs);
+	wm_prefs_changed(~0u);
+	*clock = t;
 }
 
 static void test_mission_panel(const char *dir, uint32_t *clock)
@@ -1807,7 +2009,7 @@ int main(int argc, char **argv)
 		wm_button(0, 1, ++t);
 		move_to(70, 60, &t);
 		move_to(205, 60, &t);
-		move_to(245, 124, &t);
+		move_to(245, panel_y("Sound"), &t);
 		if (!pass) memcpy(native_menu, pix, W * H);
 		else {
 			CHECK(!memcmp(native_menu, pix, W * H), "guest panels stay out of the Apple menu");
@@ -1821,7 +2023,7 @@ int main(int argc, char **argv)
 	wm_button(0, 1, ++t);
 	move_to(70, 60, &t);
 	move_to(205, 60, &t);
-	move_to(245, 204, &t);
+	move_to(245, panel_y("Startup Disk"), &t);
 	wm_button(0, 0, ++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk opens the native control panel");
 	wm_open_panel("Startup Disk");
@@ -1831,17 +2033,18 @@ int main(int argc, char **argv)
 	wm_button(0,1,++t);
 	move_to(70,60,&t);
 	move_to(205,60,&t);
-	move_to(245,220,&t);
+	move_to(245,panel_y("Mission Control"),&t);
 	wm_button(0,0,++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_MISSION, "Mission Control in Control Panels");
 	wm_open_panel("Mission Control");
 	CHECK(commands[ncommands-1] == CMD_MISSION, "Mission Control opens by name");
 	test_mission_panel(dir,&t);
+	test_prefs_panels(dir,&t);
 	move_to(13,10,&t);
 	wm_button(0,1,++t);
 	move_to(70,60,&t);
 	move_to(205,60,&t);
-	move_to(245,236,&t);
+	move_to(245,panel_y("Dock"),&t);
 	wm_button(0,0,++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_DOCK, "Dock in Control Panels");
 	wm_open_panel("MacTCP");
