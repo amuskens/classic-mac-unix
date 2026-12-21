@@ -64,6 +64,7 @@ extern "C" volatile vcpu_head macbox_vcpu;
 extern uint32 InterruptFlags;
 extern uint8 *ScratchMem;
 extern int CPUType;
+extern int FPUType;		// host_fpu.h, main_macbox.cpp
 extern std::string xpram_name;		// xpram_unix.cpp
 extern tm_time_t host_clock;		// timer_unix.cpp: Microseconds() base
 extern SERDPort *the_serd_port[2];	// serial.cpp
@@ -249,6 +250,11 @@ static std::string prefs_binding(void)
 			s += line;
 		}
 	}
+	// What the Mac was told about the FPU (host_fpu.h): a Mac that booted
+	// with one saves and uses FPU state, one without takes SANE's software
+	// paths, so neither restores into the other kind of host
+	snprintf(line, sizeof line, "fpu_type=%d\n", FPUType);
+	s += line;
 	// Where the screen is (VideoInit's order): it decides the mouse mode
 	// (absolute in a desktop window, relative elsewhere) and where the
 	// frame buffer comes from, so a snapshot only restores into the same

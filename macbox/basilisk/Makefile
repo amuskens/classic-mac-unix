@@ -84,8 +84,17 @@ $(OBJ)/video_desk.o $(OBJ)/video_fbdev.o: video_shadow.h
 
 clean:
 	rm -rf $(OBJ) $(OUT)/macbox
+
+# Host tests: plain C pieces built with the host's compiler (HOSTCC)
+HOSTCC ?= cc
+host-test: $(OBJ)/test_host_fpu
+	$(OBJ)/test_host_fpu
+$(OBJ)/test_host_fpu: test_host_fpu.c host_fpu.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_host_fpu.c
+.PHONY: host-test
 $(OBJ)/pvsr_macbox.o: pvsr_sites.h
-$(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h fpe_frame.h
+$(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h fpe_frame.h host_fpu.h
 $(OBJ)/adb.o $(OBJ)/video_desk.o: $(B)/include/adb.h
 
 $(OBJ)/snapshot_macbox.o: snapshot_page.h
