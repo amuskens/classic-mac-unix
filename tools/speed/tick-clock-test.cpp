@@ -132,6 +132,25 @@ int main()
 		assert(background_nap_periods(false, budget) == (budget >= 7 ? 1 : 0));
 	}
 
+	// A launching Mac (its window not shown yet) never pauses in the
+	// background, unless no window comes for three minutes.
+	{
+		LaunchNap n;
+		assert(n.allowed(false, false, 100) && !n.started);	// no layout: a preload
+		assert(n.allowed(true, true, 100) && !n.started);
+		assert(!n.allowed(true, false, 1000) && n.started);
+		assert(!n.allowed(true, false, 1000 + 180 * 60 - 1));
+		assert(n.allowed(true, false, 1000 + 180 * 60));
+		assert(n.allowed(true, true, 1001));
+		LaunchNap wrap;
+		assert(!wrap.allowed(true, false, 0xffffff00u));
+		assert(!wrap.allowed(true, false, 0x100u));
+		assert(wrap.allowed(true, false, 0xffffff00u + 180 * 60));
+		LaunchNap zero;
+		assert(!zero.allowed(true, false, 0) && zero.started);
+		assert(!zero.allowed(true, false, 180 * 60 - 1) && zero.allowed(true, false, 180 * 60));
+	}
+
 	// The next Time Manager deadline bounds an idle wait. A task that is
 	// already due limits nothing: it runs at the next 60 Hz service. The
 	// Quadra's Finder-launched Macs always had one 30 to 520 ms overdue,
