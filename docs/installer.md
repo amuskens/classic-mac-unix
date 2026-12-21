@@ -34,7 +34,10 @@ A sentence with no mark is a design decision of this document, not a fact.
    user's care.
 5. Every step can be interrupted (power loss, crash, Cancel) and the app can
    be run again to finish or undo it.
-6. "Try without installing" starts Linux and writes to no disk.
+6. "Try without installing" starts Linux, writes to no SCSI disk through
+   Linux or the SCSI Manager, and leaves at most one settings file of a few
+   KB on the startup volume. The Try screen names that file and the app
+   deletes it the next time it runs.
 
 ## Non-goals
 
@@ -58,7 +61,7 @@ One HFS volume, "Copland Install", of about 20 to 25 MB.
 | `Copland Installer` | under 300 KB (estimate) | new, `tools/installer`, built with Retro68 | the app this document describes |
 | `Penguin` | 142 KB resource fork [measured] | third party, `scripts/snow/penguin/Penguin-19.hqx` | GPL boot loader; its licence text must ship with it |
 | `vmlinux` | 3,881,468 bytes today [measured, `out/vmlinux.stripped`] | our build | type `BINA`, creator `PNGN` as today [repo] |
-| `Copland Root` | about 14 to 16 MB (estimate, see below) | new build step | the Linux root as a block list |
+| `Copland Root` | about 15 MB (estimate, see below) | new build step | the Linux root as a block list |
 | `Copland Live` | 3 to 4 MB (estimate) | new build step | small initramfs for the live trial; from stage 5 |
 | `Read Me`, licences | small | ours | |
 
@@ -109,16 +112,35 @@ build makes one ext2 image at a fixed filesystem size, and a new host tool
   blocks, number of runs, CRC-32 of the header;
 - runs: start block, block count, CRC-32 of the data, then the data.
 
-The tool stores every block that the ext2 block bitmaps mark as in use
-(including inode tables that are all zero) and no free block. The app writes
-exactly those runs. Free blocks keep whatever the disk had, which ext2 allows.
+Runs are of two types. A **data run** is as above. A **zero run** has a start
+block and a count and no data: the app writes zeros from a buffer and reads
+them back. The tool covers every block that the ext2 block bitmaps mark as in
+use and no free block; an in-use block that is all zero goes into a zero run.
+The app writes exactly those runs. Free blocks keep whatever the disk had,
+which ext2 allows.
+
+The zero runs are needed because inode tables are large. The existing 384 MB
+development root (`out/copland-753.hda`, partition 5, made by the same
+`mke2fs -t ext2 -b 1024 -m 0` call) has 98,304 inodes of 256 bytes, 2,048 per
+8,192-block group: 25.2 MB of inode tables [measured from its superblock].
+Scaled to 491,520 blocks that is 60 groups and about 30.7 MB, nearly all of it
+zero. Stored as data, the file would be about 45 MB.
 
 Sizes. Without the ROM and the Apple disks the contents are about 13 MB
 (12.3 MB unpacked initramfs minus the 1 MB ROM, plus `e2fsck` 1.2 MB and
 wallpapers 0.76 MB) [measured sizes, arithmetic not confirmed by a build].
-Filesystem metadata for a few hundred MB adds roughly 1 to 3 MB (estimate).
-No compression in the first version: a 68030 would spend minutes inflating,
-and the file fits the delivery budget without it.
+With zero runs the file is those 13 MB plus the non-zero metadata, about
+15 MB (estimate). The zeros still have to be written to the disk: about 31 MB
+on top of the data, on a first install as on a reinstall, because the app
+cannot know that a blank-by-sample disk is zero everywhere.
+
+The installer's `mke2fs` call should also ask for fewer inodes. `-N 32768`
+would cut the tables to about 8 MB; the root today uses a few thousand inodes
+and each role disk or snapshot is one file. `-I 128` would halve them again
+but gives up timestamps after 2038, so it is not proposed. The inode count and
+the block list format are fixed only after a real build has been measured
+(stage 2). No compression in the first version: a 68030 would spend minutes
+inflating, and the file fits the delivery budget without it.
 
 The filesystem size is fixed at package build time, because the root has no
 resize tool (only `e2fsck` is added [repo: `make-hda.sh:262`]) and ext2 cannot
@@ -152,14 +174,15 @@ Copland:
   vmlinux
   Copland Prefs        Penguin settings for the installed system
   Mac ROM              only if a usable ROM was saved or chosen
-  install.conf         text: what was installed where (see below)
-  Copland Live         only while a trial is being started
+  install.conf         text: the completed installation (see below)
+  install.pending      text: an installation in progress; absent otherwise
 ```
 
 Optionally an alias to `Start Copland` in `System Folder:Startup Items`. That
-is the only thing the installer puts inside the System Folder, unless Penguin
-cannot be driven by a private settings file (see
-[Starting Penguin](#starting-penguin)).
+is the only thing an installation puts inside the System Folder, unless
+Penguin cannot be driven by a private settings file (see
+[Starting Penguin](#starting-penguin)). The live trial's one file is described
+under [The live trial](#the-live-trial).
 
 On the target disk, written through the SCSI Manager:
 
@@ -176,13 +199,53 @@ Partition map entries, fields as `hda-assemble.py:60-67` writes them [repo]:
 2. `Apple_UNIX_SVR2`, name `Copland-<16 hex digits>`, status `0x37`, start
    2048, length = filesystem size.
 
+While the installer is working on a disk, and after "Remove Copland", block 0
+holds a **marker** instead of the driver descriptor (next section).
+
 The name is the root label. The kernel finds the root with
 `root=PARTLABEL=Copland-<hex>`, which works because
 `patches/kernel/0081-mac-partition-labels.patch` copies the map name into the
 partition's label [repo]. The 16 hex digits are generated by the app at
 install time from the clock, `TickCount` and the microsecond timer.
 
-Consequences:
+### The marker block
+
+The installer's first write to a target is a marker in block 0, and block 0
+becomes the `ER` descriptor only as the last write. The marker is what ties a
+half-written or released disk to the installer; SCSI ID, size and `INQUIRY`
+strings are not identity (on a BlueSCSI every fixed image reports the same
+strings and the ID comes from the file name [repo:
+`bluescsi/src/BlueSCSI_config.h:105, 123-127`, read only]).
+
+```
+offset size
+  0     8   "CoplMark"
+  8     2   version, 1
+ 10     2   state: 1 = installing, 2 = released
+ 12    32   the root label, NUL padded
+ 44     8   nonce, random per attempt, also in install.pending
+ 52     4   CRC-32 of bytes 0 to 51
+ 56   456   zero
+```
+
+All fields big-endian. The block does not start with `ER`, so Mac OS and
+Linux treat the disk as they treat a blank one [memory].
+
+A **marker disk** is the installer's own in every state. The app accepts a
+disk as a marker disk only if block 0 parses (magic, version, state, label
+form, CRC, zero tail) **and** blocks 1 to 2047 are either all zero or hold
+exactly the Copland map for the marker's label in blocks 1 and 2 with blocks 3
+to 2047 zero. The second condition is what stops a later user of the disk from
+being overwritten: a filesystem or partition table made on the bare disk
+without touching block 0 still writes somewhere in the first megabyte (ext2
+and HFS at byte 1024, a partition map at block 1, and so on), and then the
+disk is "contains data" again. What lies beyond block 2047 is not examined on
+a marker disk; it is the old or half-written root.
+
+`tools/installer/core.c` implements the marker and this rule, and
+`tools/installer/test_core.c` tests it on the host.
+
+Consequences of the layout:
 
 - **Mac OS never sees this disk.** With no driver in block 0 the ROM loads
   nothing for it at startup, so it has no drive-queue entry, no volume and no
@@ -202,16 +265,36 @@ Consequences:
   `macbox-start:16` requires `/dev/sda` [repo]. A file-backed console Mac is
   [unverified].
 - **`/etc/macbox/bootvol` must name the user's real startup volume**, so
-  MacBox keeps refusing it [repo: `macbox-start:40-45`]. First boot sets it
-  from `install.conf`.
+  MacBox keeps refusing it [repo: `macbox-start:40-45`]. Device names are not
+  stable across boots: `/init` already binds the paths per boot "so a later
+  boot can have a different SCSI order" [repo: `rootfs/init:67-76`], and
+  `macbox-start` compares by device path only. So the volume is **resolved at
+  every boot**, never stored: an early script scans the HFS partitions for the
+  creation date in `copland.vol`, and binds the result over
+  `/etc/macbox/bootvol`, as `/init` does today. If more than one volume has
+  that creation date (copied BlueSCSI images do), the one holding
+  `Copland:install.conf` with the booted label is taken; if that does not
+  decide it, all matches are protected. MacBox's check must then accept a list.
 - **`S48volumes` will mount the user's Mac volume read-only** under
-  `/Volumes/SCSI` [repo: lines 53-89]. That is what first boot needs for
-  source 1, and it is read-only, so it is kept.
+  `/Volumes/SCSI` [repo: lines 53-89]. It is read-only, so it is kept. Today
+  it exits unless `/etc/macbox/bootvol` exists and the root is `sd[a-z]5`
+  [repo: lines 3 and 7]; both gates change. First boot does not depend on this
+  mount: `copland-setup` finds and reads the volume itself, before
+  `S48volumes` runs (see [First Linux boot](#first-linux-boot)).
 
 ### install.conf
 
 Plain text, `key=value`, written by the app and read by the first-boot
-service through the read-only mount of the Mac volume.
+service, read-only, from the Mac volume.
+
+`install.conf` always describes the last **completed** installation, or does
+not exist. An attempt in progress is recorded in `install.pending`, which has
+the same keys plus `nonce` and `state=writing`. The completed record is
+replaced only when the new installation is whole: the app writes
+`install.new`, flushes, deletes `install.conf` and renames `install.new`. A
+reader that finds no `install.conf` but an `install.new` uses that. So a
+second install that aborts, or loses power, never costs the record of a
+working one.
 
 ```
 version=1
@@ -229,7 +312,10 @@ system_source=startup  (or: disk, download, later)
 system_version=0x0753
 machine=53 cpu=5 fpu=3 ram_kb=40960
 installer_version=...
-state=complete         (written last; see Failure and recovery)
+startup_alias=1        (the Startup Items alias exists or is to be restored)
+penguin_fallback=0     (1: System Folder:Preferences:Penguin Prefs was written)
+penguin_backup=0       (1: the user's own Penguin Prefs was saved first)
+state=complete
 ```
 
 The kernel command line carries only the root label and the volume's creation
@@ -281,7 +367,7 @@ Macintosh and must be checked on the test machines.
 
 | check | selector | reading | result |
 |---|---|---|---|
-| CPU | `gestaltProcessorType` `'proc'` | 1 = 68000, 2 = 68010, 3 = 68020, 4 = 68030, 5 = 68040 | 4 or 5: pass. 3: pass only if the MMU check passes. Less: stop |
+| CPU | `gestaltProcessorType` `'proc'` | 1 = 68000, 2 = 68010, 3 = 68020, 4 = 68030, 5 = 68040 | 4 or 5: pass. 3 or less: stop, "Copland needs a 68030 or 68040". The kernel is built with `CONFIG_M68030` and `CONFIG_M68040` only (`# CONFIG_M68020 is not set` in `out/kernel.config`) and userland with `-m68030` [repo: `config/kernel.fragment:5-11`, `scripts/build-in-container.sh:16`], so a Mac II with a 68851 cannot run it. A 68020 build is not planned |
 | MMU | `gestaltMMUType` `'mmu '` | 0 none, 1 AMU, 2 68851, 3 68030, 4 68040 | 2, 3, 4: pass. 0 or 1: stop ("Linux needs a memory management unit") |
 | FPU | `gestaltFPUType` `'fpu '` | 0 none, 1 68881, 2 68882, 3 68040 built in | 0: warning. Linux then relies on kernel FPU emulation, which is untested [repo: `docs/hardware-support.md`] |
 | RAM | `gestaltPhysicalRAMSize` `'ram '` | bytes | under 16 MB: stop for Install, with "Install Anyway" behind the Option key. 16 to under 32 MB: warning (one Mac, no snapshots). 32 MB up: pass |
@@ -295,6 +381,7 @@ Macintosh and must be checked on the test machines.
 | Free disk | `PBHGetVInfoSync` on the chosen Mac volume | free bytes | less than kernel + Penguin + ROM + 1 MB (about 7 MB): stop, offer another volume |
 | Free memory for Penguin | `TempFreeMem()` | bytes | less than Penguin's 2 MB minimum partition plus the kernel [measured: SIZE resource 6 MB preferred, 2 MB minimum]: warning with "quit other applications or start with extensions off" |
 | Target disk | SCSI scan | see Target disk | none eligible: Install is disabled, Try stays available |
+| Other applications | `GetNextProcess` | every process except the Finder and the installer | before any Penguin launch: stop until they are quit (see [Starting Penguin](#starting-penguin)) |
 
 The RAM thresholds come from `docs/hardware-support.md` ("16 MB or more for
 one Mac, 32 MB or more for several Macs or snapshots") and from the measured
@@ -429,6 +516,19 @@ Unknowns:
 
 - Whether Apple's server still serves these files. Not checked, by rule; this
   document's author made no network request.
+- **The clock and certificates.** A Mac with a dead clock battery starts in
+  1904 or 1956 and Linux takes its time from that clock; nothing in the root
+  sets the time (a grep of `rootfs/etc` and `docs/` for `ntpd`, `rdate` and
+  `hwclock` finds nothing). A TLS client that validates Apple's certificate
+  would then reject it as not yet valid, and validation also needs a CA bundle
+  in the root. Decision: **the download does not validate the certificate.**
+  The integrity check is the SHA-256 of every segment against the list that
+  ships in the root; a segment that fails is discarded. TLS is used only
+  because the server requires it. Nothing secret is sent, and what a network
+  attacker can do is limited to making the download fail. The Setup window
+  still says when the clock is clearly wrong (before 2024), because file dates
+  will be wrong too, and offers to set it; that is not a condition for the
+  download.
 - Whether the root has an HTTPS client. `curl` appears only in the build
   container [repo: `docker/Dockerfile:9`]; no TLS client in the target root
   was found. Adding one costs space and, on a 68030, time. An SSH handshake on
@@ -518,32 +618,52 @@ For SCSI IDs 0 to 6:
 
 A disk is **eligible** only if all of these hold:
 
-- **Mac OS is not using it.** No entry in the drive queue (`GetDrvQHdr`)
-  belongs to a driver whose reference number is `-(33 + ID)`, the SCSI
-  driver numbering convention [memory], and the device is not the one the
-  startup volume or the app's own volume lives on (found from the volume's
-  `ioVDRefNum`, as `bootlinux.c:79-86` does [repo]). That third-party drivers
-  and the BlueSCSI's images follow the convention is [unverified]; the next
+- **Mac OS is not using it.** No entry in the drive queue belongs to a driver
+  whose reference number is `-(33 + ID)`, the SCSI driver numbering
+  convention [memory], no mounted volume has that driver, and the device is
+  not the one the startup volume or the app's own volume lives on (found from
+  the volume's `ioVDRefNum`, as `bootlinux.c:79-86` does [repo]). Such a disk
+  is not read at all. Stage 1 showed the convention holding for Apple's driver
+  on QEMU and for the driver of the Snow test disk, and showed that one driver
+  can own several drive queue entries, including entries for partitions with
+  no volume [measured, see Status]. That third-party drivers and the
+  BlueSCSI's images follow the convention is still [unverified]; the next
   rule is the backstop.
-- **It is blank**, or it is a Copland disk. Blank means every block read in
-  step 5 is zero. A Copland disk means block 0 is `ER` with zero drivers and
-  the map has exactly the two entries above with a `Copland-` name.
-- It is not write-protected and is at least as large as the root needs.
+- **It is blank, or it is the installer's own.** *Blank* means every block
+  read in step 5 is zero. A *Copland disk* means block 0 is `ER` with zero
+  drivers, the map has exactly the two entries above with a `Copland-` name,
+  and blocks 3 to 2047 are zero. A *marker disk* is defined under
+  [The marker block](#the-marker-block).
+- It is a fixed disk with 512-byte blocks, is not write-protected and is at
+  least as large as the root needs. If `MODE SENSE` gives no answer the
+  write-protect state is unknown and does not block; a protected disk then
+  fails at the marker write, before anything else.
+
+Blank is a sampled property: about 3 MB of the disk is read, not all of it.
+A disk with data only between the samples and nothing in its first or last
+megabyte would pass. No filesystem or partition scheme known to the author
+looks like that, and reading a whole disk on a 5380 machine takes too long to
+do for every ID on every scan.
 
 Everything else is listed greyed, with the reason in plain words: "in use by
-Mac OS (volume Macintosh HD)", "contains a Macintosh partition map", "contains
-a PC partition table", "contains data", "too small (240 MB, 481 MB needed)",
-"write-protected".
+Mac OS (startup volume Macintosh HD)", "contains a Macintosh partition map",
+"contains a PC partition table or boot sector", "contains a Macintosh volume",
+"contains a Linux filesystem", "contains data (block N)", "too small (240 MB,
+481 MB needed)", "write-protected". Several reasons are shown together.
 
 **There is no override.** A disk with anything on it cannot be chosen. A user
 who wants to reuse one erases it with their own disk tool first. This is the
 main protection against a wrong choice: the installer can only ever write to a
-disk that was empty or that it wrote itself.
+disk that was empty or that it wrote itself. Its own disks it can always take
+back: a Copland disk through Reinstall or Remove, a marker disk through
+Install.
 
-A Copland disk is eligible for "Reinstall" only, behind its own confirmation
-that names the label and says the Linux system and all user files on it will
-be erased. If `install.conf` names a different label, the dialog says the disk
-belongs to another installation.
+A Copland disk is eligible for "Reinstall" and "Remove" only, behind its own
+confirmation that names the label and says the Linux system and all user files
+on it will be erased. If `install.conf` names a different label, the dialog
+says the disk belongs to another installation. A marker disk is offered for
+Install like a blank one, with its label and state shown ("unfinished Copland
+installation", "released by Remove Copland").
 
 ### Confirming
 
@@ -553,26 +673,45 @@ default button. Return and Enter cancel.
 
 ### Writing
 
-Order matters; the disk is not a valid Copland disk until the last write.
+Order matters. The disk carries the marker from the first write to the last,
+and is a valid Copland disk only after the last.
 
-1. Write `install.conf` on the Mac volume with `state=writing`, the new label
-   and the target's ID, size and `INQUIRY` strings. `FlushVol`.
+1. On the Mac volume: remove the Startup Items alias if there is one, so that
+   no startup tries to boot a disk that is about to change. Write
+   `install.pending` with `state=writing`, the new label, a new nonce and the
+   target's ID and size (hints for the wording only). `FlushVol`.
+   `install.conf` of an earlier installation is left alone.
 2. Re-run the eligibility checks on the chosen ID. Any difference from what
-   the user confirmed aborts with nothing written.
-3. On a reinstall: zero blocks 0 to 63 first. The old system is now gone and
-   the disk reads as "contains data" to any other tool, and as "interrupted
-   Copland install" to this app, because `install.conf` says so.
-4. Write the runs of `Copland Root` at block 2048 + offset, in chunks of at
-   most 64 KB. After each run, read it back and compare its CRC-32 with the
-   one in the file. A mismatch retries once, then aborts.
-5. Write the partition map, blocks 1 to 63. Read back and compare.
-6. Write block 0. Read back and compare. The disk is now valid.
-7. Copy `Penguin`, `vmlinux` and `Start Copland` into the `Copland` folder;
+   the user confirmed aborts with nothing written to the target.
+3. Write the marker (state installing, new label, nonce) to block 0 and read
+   it back. This is the first write to the target. On a Copland disk it
+   replaces the `ER` block, so the old system is gone from this point; on a
+   write-protected disk it fails here.
+4. Zero blocks 1 to 63 if they are not zero (reinstall, or a marker disk that
+   still had its map). Read back.
+5. Write the runs of `Copland Root` at block 2048 + offset, in chunks of at
+   most 64 KB: data runs from the file, zero runs from a zeroed buffer. After
+   each run, read it back and compare its CRC-32 with the one in the file
+   (zero runs: compare with zero). A mismatch retries once, then aborts.
+6. Write the partition map, blocks 1 to 63. Read back and compare.
+7. Write the `ER` block over the marker in block 0. Read back and compare.
+   One block, so the change from "marker disk" to "Copland disk" is a single
+   write.
+8. Copy `Penguin`, `vmlinux` and `Start Copland` into the `Copland` folder;
    save the ROM if chosen; write `Copland Prefs` (next section).
-8. Rewrite `install.conf` with `state=complete`. `FlushVol`.
+9. Write `install.new` with `state=complete`, `FlushVol`, delete
+   `install.conf`, rename `install.new` to `install.conf`, delete
+   `install.pending`, restore or create the Startup Items alias if the user
+   wants one. `FlushVol`.
 
-Time: about 16 MB written and read back. On the Quadra that should be a
-minute or two, on a 5380 machine several [unverified].
+A power loss or a Stop at any point leaves one of the states in
+[Failure and recovery](#failure-and-recovery), and none of them needs
+anything but the marker on the disk to be recognised.
+
+Time: about 15 MB of data plus about 31 MB of zeros (8 MB with fewer inodes),
+written and read back, so roughly 90 MB of transfer. Estimated two to four
+minutes on the Quadra and ten or more on a 5380 machine [unverified; no
+transfer rate through the SCSI Manager has been measured].
 
 The 128 KiB transfer cap that `/init` applies is a QEMU-only workaround on the
 Linux side [repo: `docs/known-issues.md`]; the 64 KB chunk keeps the Mac side
@@ -597,9 +736,13 @@ unattended this way, which record holds that option (`Pb01` bit 31 is a
 guess), and whether launch parameters work on 7.0 and 7.1 or an `odoc` event
 must be sent after launch, are all [unverified].
 
-Fallback if that fails: write `System Folder:Preferences:Penguin Prefs`, after
-saving an existing one as `Penguin Prefs (before Copland)`. Uninstall puts it
-back.
+Fallback if that fails: write `System Folder:Preferences:Penguin Prefs`. An
+existing file is first saved as `Penguin Prefs (before Copland)`, **only if no
+file of that name exists yet**: on a re-run, Reinstall, Repair or Finish the
+existing `Penguin Prefs` is Copland's own and must not replace the user's
+saved one. `install.conf` records `penguin_fallback=1` and whether a backup
+was taken (`penguin_backup`). Uninstall restores the backup if there is one
+and otherwise deletes the file it wrote.
 
 Command line for the installed system:
 
@@ -613,19 +756,68 @@ root and no Mac OS disk yet. The first-boot service enables MacBox when the
 pieces exist. This matches today's `MAC_ON_DEMAND` builds, which have
 `desktop` without `macbox` [repo: `docs/disk-boot.md:380-392`].
 
-`Start Copland` must call `FlushVol` on every mounted volume before it
-launches Penguin. Boot Linux does not, and unwritten Mac OS cache contents are
-lost [repo: `docs/known-issues.md:207-210`]. Penguin does not unmount Mac
-volumes either, so the startup volume is left marked dirty
-[repo: `docs/disk-boot.md:148-150`]; Mac OS checks it at its next startup.
-The app says so on the Done screen.
+**One launch routine.** Every start of Penguin goes through the same code,
+shared by `Start Copland`, "Start Copland Now" on the Done screen and the live
+trial:
+
+1. **Check that there is something to boot** (not for the trial). Read
+   `install.conf`; require `state=complete` and no `install.pending`; scan the
+   SCSI bus for a Copland disk with that label (read commands only). If any of
+   this fails, stay in Mac OS and say why in a notification: "Copland was not
+   started: its disk (Copland-...) was not found", or "an installation is not
+   finished; open Copland Installer". Without this, a missing BlueSCSI image
+   or an interrupted reinstall leaves the Mac waiting in Linux at every
+   startup, because the command line has `rootwait` and waits without limit,
+   and every such attempt leaves the startup volume dirty. Step 1 of Writing
+   removes the alias for the same reason; this check covers a removed image
+   and a moved SD card.
+2. **Check for other applications.** List the running processes
+   (`GetNextProcess`). If anything but the Finder and the launcher itself is
+   running, do not launch: at startup `Start Copland` waits and tries again
+   (other startup items may still be opening); when started by the user, the
+   app lists the applications and asks the user to quit them. Penguin jumps
+   into Linux without quitting anything, and `FlushVol` does not save a
+   document that exists only in another application's memory.
+3. **`FlushVol` on every mounted volume.** Boot Linux does not, and unwritten
+   Mac OS cache contents are lost [repo: `docs/known-issues.md:207-210`].
+4. Launch Penguin.
+
+Penguin does not unmount Mac volumes, so the startup volume is left marked
+dirty [repo: `docs/disk-boot.md:148-150`]; Mac OS checks it at its next
+startup. The app says so on the Done and Try screens.
+
+Holding Shift while the Finder starts skips Startup Items, and Cancel during
+Penguin's delay returns to the Finder [repo: `docs/disk-boot.md`]. The Read Me
+says so.
 
 ## The live trial
 
-"Try Without Installing" starts Linux with a root that lives only in RAM. No
-disk is written by the app except one small settings file in the `Copland`
-folder (or none, if the app runs from a writable volume and the document
-route works). Linux mounts nothing read-write.
+"Try Without Installing" starts Linux with a root that lives only in RAM.
+Linux mounts nothing read-write and the app sends no SCSI write.
+
+Nothing is copied to the user's disk. Penguin's kernel and RAM disk settings
+are aliases, and the app points them at `vmlinux` and `Copland Live` **on the
+package volume**, read-only CD or not (`penguin-setup.py` already builds
+aliases to files on another volume [repo]). The one thing that must be
+written is Penguin's settings file itself, a few KB, because the package
+volume may be read-only:
+
+- With the document route (see [Starting Penguin](#starting-penguin)) it is
+  `Copland Trial Prefs` in `System Folder:Preferences`. The Try screen says
+  "This writes one small file, Copland Trial Prefs, to your Preferences
+  folder", checks that the volume has 64 KB free, and the app deletes the
+  file the next time it is launched. No `Copland` folder is created.
+- With the fallback route Penguin reads only `Penguin Prefs`. If the user has
+  none, the app writes one and deletes it at its next launch, as above. If the
+  user has one, the trial must not lose it: the app saves it as `Penguin Prefs
+  (before Copland)` (only if no such file exists), and puts a copy of `Start
+  Copland` named `Copland Cleanup` in Startup Items, which at the next Mac OS
+  start puts the user's file back and deletes itself. The Try screen lists
+  both files before the user agrees. Whether this case is worth having at all
+  depends on the document route failing; see the unknowns.
+
+The launch goes through the one launch routine above, so other applications
+must be quit and volumes are flushed.
 
 The current initramfs cannot be used. It is 6.1 MB packed and 12.3 MB
 unpacked, both in RAM during unpacking next to a 3.9 MB kernel: about 22 MB
@@ -664,16 +856,21 @@ and shares its work with the HFS-file route. It is listed there.
 ## First Linux boot
 
 Today nothing in `rcS` is first-boot-only [repo]. The installer adds one
-service, `copland-setup`, started from `rcS` before the desktop and continuing
-in the background after it. It is a state machine with its state in
+service, `copland-setup`, in two parts. The early part is an init script that
+runs **before `S48volumes`** (`S47copland-setup`): it finds the user's Mac
+volume itself, by scanning HFS partitions for the creation date in
+`copland.vol`, reads `Copland:install.conf` from the raw partition with libhfs
+(read-only, no kernel mount), and binds the boot-volume guard (steps 1 to 3).
+It does not rely on `S48volumes`, whose gates depend on what step 3 produces.
+The rest starts with the desktop and continues in the background. It is a state machine with its state in
 `/var/lib/copland/setup.state`; every step is idempotent and writes its output
 under a temporary name before renaming it.
 
 | step | what | needs |
 |---|---|---|
 | 1 | Write `/etc/boot-cmdline` from `/proc/cmdline` (once) | |
-| 2 | Find the HFS volume whose creation date matches `copland.vol`, read `Copland:install.conf` | read-only access to the Mac volume |
-| 3 | Set `/etc/macbox/bootvol` to that volume's device | |
+| 2 | Find the HFS volume whose creation date matches `copland.vol`, read `Copland:install.conf` (every boot) | read-only access to the raw partition |
+| 3 | Bind that volume's device over `/etc/macbox/bootvol` (every boot, never stored; all candidates if ambiguous) | |
 | 4 | Install the ROM as `/etc/macbox/ROM` (0444, root) | `Mac ROM` present |
 | 5 | Generate `widgets.bin` from the ROM and `application.rsrc` from the System file | the generators running on the target; today they run in the build container [repo]. [unverified] |
 | 6 | Obtain System 7.5.3: copy the startup folder, or stage an install disk, or download | source chosen; network for source 3 |
@@ -782,22 +979,30 @@ mentioned above.
 
 ## Failure and recovery
 
-The app decides what to offer from two things: `install.conf` on the Mac
-volume and what it reads from the target disk.
+The app decides what to offer from what it reads on the target disk, and from
+`install.conf` and `install.pending` on the Mac volume. The disk decides
+whether it may be written; the files only choose the wording and carry the
+ROM and source choices.
 
-| what happened | what is on disk | what the app offers when run again |
-|---|---|---|
-| Cancel or power loss before step 3 or 4 of writing | `state=writing`; target still blank (or still the old Copland disk) | "An installation was started and did not write anything. Install?" |
-| Power loss while writing the root (step 4) | `state=writing`; target has data, no valid map | The target matches the ID, size and `INQUIRY` strings recorded in `install.conf`, and block 0 is zero: "Continue the interrupted installation" rewrites everything from step 3. This is the one case where a non-blank, non-Copland disk is written, and only when the record matches |
-| Power loss between map and block 0 (steps 5 to 6) | as above | as above |
-| Power loss after block 0, before `state=complete` | valid Copland disk, `state=writing` | "Finish": verify the root's runs by CRC, redo steps 7 and 8 |
-| `install.conf` lost, Copland disk present | valid Copland disk | "Repair": rebuild the `Copland` folder and settings for the label found on the disk. The ROM and source screens are shown again |
-| Target disk missing or its SCSI ID changed | `state=complete` | The app finds the label on another ID and updates `install.conf`. Nothing else depends on the ID: the kernel finds the root by label |
-| Mac volume renamed, or `Copland` folder moved | settings hold stale aliases | "Repair" rewrites `Copland Prefs`. Aliases match on creation date and folder IDs, so a rename alone should survive [repo: `docs/se30-boot.md:32-36`] |
-| Root damaged (Linux power loss) | | `/init` runs `e2fsck -p` at every boot and reboots if it changed anything [repo: `rootfs/init`]. If that is not enough: Reinstall, which erases the Linux side |
-| First-boot setup interrupted | `setup.state` | The service resumes at the interrupted step. Partial outputs have temporary names and are deleted |
-| Download interrupted | some segments verified | Resume with the missing segments |
-| Apple's Installer aborted in the MacBox | blank or partial "Copland System" | The step is repeated on a fresh target volume |
+| what happened | Mac volume | target disk | what the app offers when run again |
+|---|---|---|---|
+| Cancel or power loss before the marker (steps 1, 2) | `install.pending` | blank, or still the old Copland disk | "An installation was started and did not write anything." Install or Reinstall as before; the alias is restored if the old system is intact |
+| Power loss after the marker, while zeroing the map or writing the root (steps 3 to 5) | `install.pending` | marker disk, state installing | "Continue the installation" if label and nonce match `install.pending`; it restarts at step 4. If they do not match or there is no `install.pending`: "unfinished Copland installation (label)", offered for a fresh Install. Either way the disk is written only because it is a marker disk |
+| `install.pending` says writing, but the disk at that ID has no marker | `install.pending` | anything | Nothing was written to this disk by the attempt. It is judged like any disk: eligible only if blank. ID, size and `INQUIRY` strings are never used to allow a write |
+| Power loss between map and block 0 (steps 6, 7) | `install.pending` | marker disk with the Copland map | as the marker row |
+| Power loss after block 0, before the files (steps 8, 9) | `install.pending` | Copland disk, label as pending | "Finish": verify the root's runs by CRC, redo steps 8 and 9 |
+| Power loss inside step 9 | `install.new`, maybe no `install.conf` | Copland disk | `install.new` is used as the record; the rename and the alias are completed |
+| A second install to another disk aborted | `install.conf` of the first, `install.pending` of the second | first: Copland disk | The first installation still starts and can still be removed; the pending attempt is offered for continuing or discarding |
+| `install.conf` lost (folder dragged to the Trash), Copland disk present | nothing | Copland disk | "Repair": rebuild the `Copland` folder and settings for the label found on the disk. The ROM and source screens are shown again. Or Remove |
+| Records lost, marker disk present | nothing | marker disk | Offered for Install with its label shown. The app can always take a marker disk back |
+| `state=complete`, but no Copland disk with that label on the bus | `install.conf` | missing, blank, or marker | `Start Copland` stays in Mac OS and says so. The app says "the Copland disk was not found" and offers to install again, or to forget the installation (delete the folder contents except `Mac ROM`) |
+| Power loss during Remove | `install.conf`, or nothing | marker disk, state released, map still present or gone | The app finishes the removal: the disk is a marker disk in either case |
+| Target disk's SCSI ID changed | `state=complete` | Copland disk at another ID | Nothing depends on the ID: the kernel and `Start Copland` find the root by label. The app updates the hint |
+| Mac volume renamed, or `Copland` folder moved | settings hold stale aliases | | "Repair" rewrites `Copland Prefs`. Aliases match on creation date and folder IDs, so a rename alone should survive [repo: `docs/se30-boot.md:32-36`] |
+| Root damaged (Linux power loss) | | | `/init` runs `e2fsck -p` at every boot and reboots if it changed anything [repo: `rootfs/init`]. If that is not enough: Reinstall, which erases the Linux side |
+| First-boot setup interrupted | | `setup.state` | The service resumes at the interrupted step. Partial outputs have temporary names and are deleted |
+| Download interrupted | | some segments verified | Resume with the missing segments |
+| Apple's Installer aborted in the MacBox | | blank or partial "Copland System" | The step is repeated on a fresh target volume |
 
 Reinstall erases user files on the Linux disk. Until `/Users` is a separate
 filesystem (not planned here) there is no upgrade that keeps them. See open
@@ -806,16 +1011,33 @@ question 6.
 **Uninstall** ("Remove Copland"):
 
 1. Remove the Startup Items alias.
-2. Restore `Penguin Prefs (before Copland)` if the fallback was used.
-3. Ask whether to erase the Linux disk. If yes, and only if the disk carries
-   the label in `install.conf`: zero blocks 0 to 2047 and the first 2 MB of
-   the root. The disk is then blank by the app's own definition.
+2. If `penguin_fallback=1`: restore `Penguin Prefs (before Copland)` if
+   `penguin_backup=1`, otherwise delete the `Penguin Prefs` the installer
+   wrote.
+3. Ask whether to release the Linux disk. If yes, and only if the disk is a
+   Copland disk or a marker disk:
+   1. write a marker with state released and the disk's label to block 0, and
+      read it back (one write: the disk stops being bootable here);
+   2. zero blocks 1 to 2047;
+   3. zero the first 2 MB of the root, so that no tool finds an ext2
+      superblock at the old place.
+
+   The disk is now a marker disk in state released. It is **not** blank by the
+   sampled definition, because the old root's data is still spread over it,
+   and it does not need to be: the app accepts a marker disk for a new
+   install, and any other use of the disk overwrites the marker or the first
+   megabyte. A power loss between the three writes leaves a marker disk too.
+   An optional "Erase Completely" then zeros every block from 1 to the end and
+   block 0 last, which makes the disk blank for other tools; it takes as long
+   as writing the whole disk.
 4. Ask whether to keep `Mac ROM` (it is the user's and is slow to recreate on
    a class D machine). Delete the rest of the `Copland` folder.
 
 Nothing else on the Mac volume was ever changed, so nothing else is undone.
 The user can also uninstall by hand: drag the folder to the Trash and delete
-the BlueSCSI image.
+the BlueSCSI image. If they trash the folder and keep the image, the app still
+recognises the disk (Repair or Remove), because nothing it needs for that is
+in the folder.
 
 ## What must be tested where
 
@@ -830,16 +1052,18 @@ tests wait for the machines to be free.
 | Hand-declared SCSI traps: INQUIRY, capacity, read | `--blank-id` | `--scsi ID:image` | 53C96, BlueSCSI | 5380, BlueSCSI | |
 | Drive-queue exclusion: startup disk never eligible | yes | yes | with internal disk and BlueSCSI together | yes | |
 | Blank disk is invisible to Mac OS; no initialise prompt | yes | yes | yes | yes | |
-| Non-blank disks are refused (HFS, PC, ext2, random) | prepared images | prepared images | one real case | | |
-| Write, read-back, map, block 0; Linux mounts the root by label | needs a blank disk larger than the script's fixed 24 MB [repo: `qemu-rom-boot.py:64`] | yes | yes | yes | |
-| Interrupted install at each step, then re-run | kill QEMU, keep the overlay | | pull power once | | |
+| Non-blank disks are refused (HFS, PC, ext2, random); marker and Copland disks are recognised | prepared images (`--disk ID:IMAGE`) | prepared images | one real case | | |
+| Marker, write, read-back, map, block 0; Linux mounts the root by label | `--blank-id ID:MB` | yes | yes | yes | |
+| Interrupted install at each step, then re-run; a marker disk with a foreign filesystem made on it is refused | kill QEMU, keep the overlay | | pull power once | | |
+| `Start Copland` stays in Mac OS when the disk is missing or an install is pending | detach the disk | | remove the image once | | |
+| Other applications running: launch refused | yes | yes | | | |
 | Penguin started with a private settings file | yes | yes, System 7.1 if available | yes | yes | |
 | `FlushVol` before Penguin; volume state after return to Mac OS | yes | yes | yes | yes | |
 | First boot: ROM, source 1, role disks, first snapshot | yes (QEMU's Mac OS disk must be the developer's own 7.5.3) | no usable ROM: the alone state | times on a 68040 | with a Quadra ROM file: times on a 68030 | |
 | Sources 2 and 3: Installer in MacBox with a non-7.5.3 host | with a host System the developer owns | | once | | |
 | Download: resume and checksum failure | against a local HTTP server with the cached segments, never Apple's | | owner decides when | | |
 | Live trial; RAM threshold | `-m` 16, 24, 32, 64 | 8, 16, 32 MB | yes | yes | expected to refuse |
-| Uninstall leaves the Mac volume as before | compare volume listings | | yes | | |
+| Uninstall leaves the Mac volume as before; Remove then Install on the same disk; power loss during Remove | compare volume listings; kill QEMU | | yes | | |
 
 QEMU's SCSI Manager path is the real ROM driving an emulated chip. Whether it
 behaves like hardware for raw writes to a driverless disk is [unverified], so
@@ -865,16 +1089,29 @@ Scope:
   Standard File, read back and compared. "Choose ROM File" validates a file
   and reports its class.
 - SCSI scan with hand-declared SCSI Manager traps, **read commands only**:
-  `INQUIRY`, `READ CAPACITY`, `MODE SENSE`, `READ`. The app lists every ID
+  `INQUIRY`, `READ CAPACITY`, `MODE SENSE`, `REQUEST SENSE`, `READ`. The app lists every ID
   with the eligibility verdict and reason this document defines. The app
   contains no SCSI write command at all in this stage.
+- The marker block and the Copland map are **recognised** (read), so the
+  verdicts for the installer's own disks can be tested before anything can
+  write them.
 - "Save Report": the Check table, the ROM class and the disk list as a text
   file.
-- Tests: `scripts/qemu-rom-boot.py` with the app in Startup Items of a
-  throwaway overlay of the developer's own System disk, with `--blank-id` for
-  a blank disk and prepared non-blank images; `scripts/snow/run-snow.py` for
-  the SE/30 and IIcx classes. The saved ROM is compared with
-  `images/quadra.rom` on the host.
+- **Unattended mode** for emulator tests: a file `Copland Installer Auto` next
+  to the app or at the top level of its volume makes it run every check and
+  the scan at launch, write `Copland Report` and `Mac ROM` into that file's
+  folder, send the report to the modem port, and stay open.
+- The rules (pre-flight, ROM class, eligibility, marker, CRC-32) are plain C
+  in `tools/installer/core.c` with a host unit test.
+- `scripts/qemu-rom-boot.py` gains `--blank-id ID[:MB]` (a size) and
+  `--disk ID:IMAGE` (prepared images through overlays). Without them the
+  script could attach only 24 MB blanks and no prepared disk, so neither
+  "eligible" nor any content verdict could be reached.
+- Tests: `tools/installer/qemu-test.py` boots a throwaway copy of the
+  developer's own System disk with the app in Startup Items, one disk per
+  verdict, and checks the report, the saved ROM against `images/quadra.rom`
+  and that no extra disk was written; `scripts/snow/run-snow.py` for the
+  SE/30 class.
 - Not in stage 1: any write to a SCSI disk, the root block list, Penguin, any
   Linux-side change, any System 7.5.3 handling, the live trial, packaging.
 
@@ -886,12 +1123,15 @@ real machines later.
 
 ### Stage 2: install Linux on the second disk
 
-`scripts/root-blocklist.py` and an Apple-free root build; `/init` and
-`S48volumes` find the root by label alone; the app's Target, Confirm and
-Install screens with the write order above; `Start Copland` with `FlushVol`;
-Penguin settings made with `NewAlias`; recovery cases. Result: Linux and the
-native desktop start from the second disk, with no Mac OS. A size option for
-blank disks in `qemu-rom-boot.py`.
+`scripts/root-blocklist.py` (data and zero runs) and an Apple-free root
+build, with the inode count chosen from a measured build; `/init` and
+`S48volumes` find the root by label alone; the SCSI write calls, used only
+behind the eligibility rules and the marker; the app's Target, Confirm and
+Install screens with the write order above; `install.pending` and the rename;
+`Start Copland` with the one launch routine (disk check, other applications,
+`FlushVol`); Penguin settings made with `NewAlias`; every recovery row.
+Result: Linux and the native desktop start from the second disk, with no Mac
+OS.
 
 ### Stage 3: first boot with source 1
 
@@ -913,7 +1153,9 @@ against a local server.
 ### Stage 6: packaging and removal
 
 The CD image build without Apple's driver, Read Me and licences, "Remove
-Copland", the archive form.
+Copland" with the released marker and "Erase Completely", the archive form.
+Tested: Remove then Install on the same disk, and a power loss in each step
+of Remove.
 
 ### Later
 
@@ -948,17 +1190,23 @@ For the owner:
    get a separate `/Users` partition from the start, which the ext4 move
    (`docs/filesystem.md`) will also touch?
 7. **No override for non-blank disks.** The user must blank a disk with their
-   own tools before the installer will touch it. Is that strictness wanted,
-   or should there be an expert path?
+   own tools before the installer will touch it; the installer's own disks
+   (Copland and marker disks) it can always take back. Is that strictness
+   wanted, or should there be an expert path?
 8. **HTTPS client.** Source 3 needs TLS in the root. Is the added size and
    the slow handshake on a 68030 acceptable, or should source 3 be Quadra-only
    or dropped in favour of "download on another computer, use source 2"?
 9. **Delivery as a CD image.** A mountable hard-disk image would need a disk
    driver, and the only one in the repo is Apple's. Is CD image plus archive
    enough?
-10. **Startup.** Should "Start at Every Startup" be on by default, and should
-    `Start Copland` show a few seconds of "hold the mouse button to stay in
-    Mac OS"?
+10. **Startup.** `Start Copland` now refuses to start Linux when the disk is
+    missing or an installation is pending. Beyond that: should "Start at
+    Every Startup" be on by default, and should `Start Copland` show a few
+    seconds of "hold the mouse button to stay in Mac OS"?
+11. **The trial under the Penguin fallback.** If Penguin cannot be driven by a
+    settings document and the user has Penguin settings of their own, the
+    trial needs a backup and a self-removing startup item. Is that acceptable,
+    or should the trial simply be unavailable in that case?
 
 Technical unknowns that the stages resolve, collected from the text:
 
@@ -974,7 +1222,11 @@ Technical unknowns that the stages resolve, collected from the text:
 - Penguin boots unattended from a settings document; which record holds
   "Auto Boot On Prefs File Open" (stage 2).
 - What Penguin's `boot_flushvol` flushes (stage 2).
-- Real size of an Apple-free root and its block list (stage 2).
+- Real size of an Apple-free root and its block list, the inode count, and
+  the transfer rate through the SCSI Manager on each machine (stage 2).
+- A block 0 that is neither zero nor `ER` (the marker) is ignored by Mac OS at
+  startup and by the Linux partition scan (stage 2).
+- `GetNextProcess` at startup: which processes are normal there (stage 2).
 - Desktop behaviour without `widgets.bin` and `application.rsrc`; generating
   them on the target (stages 2 and 3).
 - File-backed console Mac (stage 3).
