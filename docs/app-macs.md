@@ -218,8 +218,23 @@ Finder-launched Macs and profile Macs alike. Create
 `/etc/desk/no-launch-boost` as root (read at each launch) or set
 `DESK_NO_LAUNCH_BOOST=1` for `desk` to turn it off. `desk.log` has one
 line when a boost starts and one when it ends, with its length and
-reason; `kill -USR1 $(pidof desk)` logs the counters. Whether it shortens
-launches on the Quadra has not been measured yet.
+reason; `kill -USR1 $(pidof desk)` logs the counters.
+
+A thread the Mac creates while boosted inherits nice -6, and `desk`
+renices only the main thread, so when a boost ends `desk` also puts
+every helper thread still at -6 back to the Mac's launch nice (the end
+line says how many). Without this, measured on the Quadra on 21
+December, one helper of an idle front Speedometer stayed at -6 for the
+life of the Mac, waking 25 times a second.
+
+Measured once on the Quadra (21 December, before that thread fix):
+desk.log logged the start and "ended after 42471 ms (window shown)",
+the main thread sat at -6 meanwhile, and the window was shown and came
+to the front. That launch was slower than the ORIGINAL build's (window
+72.4 s after `desk-import` against 33.5 to 36.6 s), but the snapshot
+checks desk runs after a restart were booting Macs at the same time, so
+it says nothing about the boost. Whether it shortens a launch has not
+been measured yet.
 
 Run `python3 tools/appmacs/background-test.py` with a built kernel,
 initramfs and `out/appbase.dsk` to check a restored SimpleText Mac, switch

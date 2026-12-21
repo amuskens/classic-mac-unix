@@ -419,7 +419,17 @@ tests. Neither has run on a Mac. The expected figures are estimates.
    `/etc/desk/no-launch-boost` (read at each launch) or
    `DESK_NO_LAUNCH_BOOST=1` turns it off. `desk.log` records the start
    and the end of each boost with its length and reason; `kill -USR1`
-   on `desk` adds counters to the log. Not measured yet. Because the
+   on `desk` adds counters to the log. When a boost ends, `desk` also
+   returns helper threads the Mac created during it, which inherit
+   -6, to the launch nice: measured on the Quadra before that was
+   added, one such thread of an idle front Speedometer stayed at -6
+   and woke 25 times a second, and the compute loop's share with that
+   Mac in front was 53.0% against 64.0% on the ORIGINAL build (one run
+   each; how much of the gap that thread caused is not measured).
+   On that run the boost started and ended as designed ("ended after
+   42471 ms (window shown)") and the window came to the front; its
+   launch time is not valid because desk's post-restart snapshot
+   checks were booting at the same time. Launch gain not measured yet. Because the
    kernel charges no time to a task that sleeps between ticks, a nice
    value only matters while the booting Mac computes for whole ticks,
    which a System 7 boot mostly does; that is an expectation, not a
