@@ -1,0 +1,190 @@
+# Overnight tests on real Macs
+
+`copland-overnight` runs a fixed list of tests on a Mac without anyone
+watching. Each Mac keeps its results on its own disk and can also send
+them to a listener on another computer. It is built for the
+[universal image](universal-image.md) on the Quadra 610, the IIcx and the
+PowerBook Duo 230. It works on any Copland disk that has the files.
+
+Status 2026-12-21: checked in QEMU q800 only (results below). It has not
+run on a real Mac yet. QEMU timings say nothing about a real 68k Mac.
+
+## Owner's runbook
+
+1. On the computer that collects results (optional):
+   ```sh
+   python3 tools/overnight/listen.py --bind <its LAN address>
+   ```
+   Files arrive in `out/overnight/<card>/<run>/`. Every minute the listener
+   prints how long ago each card last sent a heartbeat. Anything over
+   5 minutes is marked `STALE`.
+2. Write a configuration, for example `overnight.conf`:
+   ```
+   hours=9                 # stop this many hours after boot
+   stop_at=07:00           # or at this time, if the Mac's clock is set (year >= 2026)
+   push=192.168.1.20:8765  # the listener; leave it out to keep results on the disk only
+   soak_period=300         # seconds per soak cycle
+   reboot_cycles=0         # restart after the first tests, this many times (Quadra, IIcx)
+   tests=identity,boot,desk,ssh,apps,idle,sound,wifi,soak
+   ```
+   Other keys:
+   - `soak_cycles=N` ends the soak after N cycles.
+   - `app=NAME` sets the app Mac profile to use (default `SimpleText`).
+   - `reboot_duo=yes` allows reboot cycles on a Duo. Do not set it on the
+     first night: restart on a Duo goes through the PMU and has no
+     fallback.
+3. Build the cards:
+   ```sh
+   scripts/make-universal.sh --stamp 3 --overnight overnight.conf \
+       --remote-key ~/.ssh/copland_quadra_test.pub
+   ```
+   For the first Duo night, also see [duo-230.md](duo-230.md). Keep a
+   second Duo card built from a kernel without `CONFIG_ADB_PMU`. Then a
+   hang in the PMU can be told apart from other failures.
+4. Copy each card's image to its SD card ([universal-image.md](universal-image.md)),
+   boot the Macs and leave them. The tests start about a minute after
+   the desktop appears. The serial port shows one line per test.
+5. To stop early, run `doas copland-overnight --stop` on the Mac (SSH or
+   Terminal), or `doas touch /var/lib/copland-test/stop`. The current test
+   finishes first.
+6. In the morning:
+   - With a listener, everything is in `out/overnight/` already.
+   - Over SSH, results are readable by `mac` without doas:
+     `ssh mac@<host> tar -C /var/lib/copland-test -cf - . > card-a.tar`
+     (Dropbear here has no scp).
+   - With no network, take the SD card out and run
+     `tools/overnight/extract.sh HD00_512.hda`.
+
+The harness starts only if all of these hold:
+- `/etc/copland/overnight.conf` exists;
+- the file belongs to root and has mode 0600 or 0644;
+- the kernel command line is the one recorded for the disk.
+
+`make-universal.sh --overnight` installs the file. Default images do not
+have it.
+
+## Results
+
+Results go in `/var/lib/copland-test/<card>/<NNN>-<class>/`. `NNN` is a
+boot counter kept in `/var/lib/copland-test/bootseq`, because the Duo's
+clock may read 1970. The folders belong to `root:admin` and have mode
+2750.
+
+| File | Contents |
+|---|---|
+| `summary.txt` | totals, every FAIL, the soak count, the stop line. Rewritten after every test, so a hang still leaves one. |
+| `steps.tsv` | `uptime  test  PASS/FAIL/SKIP  detail`, one line per test |
+| `machine.txt` | S05machine's record, command line, `uname`, build id, checksums of desk and macbox, `/proc/hardware`, `/proc/cpuinfo`, SCSI devices, interfaces, memory |
+| `boot.tsv` | seconds after boot: `/init` started, S05 done, desk socket, harness start, SSH listening |
+| `soak.tsv` | one line per soak cycle (see T8) |
+| `idle.txt`, `sound.txt`, `wifi.txt` | raw output of T5 to T7 |
+| `app-cold.log`, `app-warm.log` | macbox-app's logs from T4 |
+| `dmesg-boot.txt`, `dmesg-new-h<N>.txt`, `dmesg-final.txt` | the kernel log at the start, new lines each hour, and at the end |
+| `heartbeat` | uptime and last step, memory, load; rewritten every 60 s |
+| `previous.txt` | written if the previous run of this card has no `STOPPED` line, meaning a hang or a power cut |
+| `STOPPED` | why the run ended: deadline, stop file, all tests done, signal, or reboot cycle |
+
+After every file write the harness runs `sync`. If less than 20 MB is free
+on the root, it stops writing results but keeps the heartbeat going.
+
+The root is ext2, which has no journal, and the harness writes to it all
+night. After a power cut, `/init` runs `e2fsck -p`. If that cannot repair
+the root, the root stays read-only (see `rootfs/init`). The harness then
+writes to `/run/copland-test` in RAM, records a `rootfs` FAIL, and goes on.
+Results then arrive only by push or SSH. Someone must run
+`e2fsck /dev/sda5` on the console before the card can record to disk
+again.
+
+## Tests
+
+The tests run in this order. Each has its own time limit. A failure is
+recorded and the next test runs.
+
+| | Test | PASS when | Notes |
+|---|---|---|---|
+| T0 | `identity` | always | writes `machine.txt` |
+| T1 | `boot` | always | Linux time only. Mac OS and Penguin are not visible from Linux. |
+| T2 | `desk` | the desk socket exists within 180 s and desk's pid is the same 30 s later | saves `deskstat`, or desk.log on a failure |
+| T3 | `ssh` | something listens on port 22 within 15 min and answers with an `SSH-2.0` banner | SKIP without dropbear. It sets `oom_score_adj=-1000` for dropbear and for itself. |
+| T4 | `app_cold`, `app_warm` | SimpleText in a desktop window reaches a snapshot or idle point (cold, 20 min), then, after a stop, `restore: first idle` (10 min) | On a 68030 the first run makes that CPU's own snapshot. SKIP without the desktop, the ROM, the profile, or enough memory (profile RAM + 1.5 MB). Open dialog: SKIP for now. |
+| | `speedometer` | never; SKIP | only if root owns `/etc/macbox/apps/Speedometer` and the owner's own copy is on the card. It launches it for 5 min and saves the log. A person reads the score. |
+| T5 | `idle` | always | `/proc/stat` shares over 20 s with nothing running, then with SimpleText in the background. The IIcx's timer cost shows as system and irq time. It runs `steal-probe.sh -n` if installed (measure only). |
+| T6 | `sound` | the starved and late tick counters do not rise | Quadra only (`/dev/quadra-pcm`). It plays a 10 s tone from `tonegen`, then another during a SimpleText launch. Without #67's counters: SKIP, "no counters". This is no substitute for listening. |
+| T7 | `wifi` | an interface has an address | ping to the gateway; DaynaPORT lines from dmesg and the daemon log. With a listener, receive (2 MB) and send (1 MB) in KB/s. On the IIcx and the Duo this tests patch 0110. |
+| T8 | `soak` | the loop ends without 5 failures in a row | see below |
+| T9 | `stop` | always | final dmesg, the `STOPPED` line, a last push. The Mac stays on, idle and reachable. |
+
+T8 repeats this cycle every `soak_period` seconds:
+- Start SimpleText from its snapshot, wait for the idle point, leave it
+  for 30 s, then stop it.
+- Every sixth cycle, if memory allows, run the console Mac for 60 s.
+
+Each cycle writes one line to `soak.tsv`:
+- launch time;
+- MemAvailable and Slab;
+- desk's resident size and pid (a changed pid means desk restarted);
+- dropbear's pid;
+- the count of OOM kills;
+- the load average;
+- the number of new kernel lines that match
+  `Oops|BUG|WARNING|bad page|segfault|SCSI error/timeout/reset|Dayna|I/O error|oom`.
+
+After five failed cycles in a row the harness stops starting Macs. It
+keeps the heartbeat going until the stop time.
+
+With `reboot_cycles=N` the harness restarts the Mac after T7, if no test
+has failed, up to N times. The boot counter keeps the runs apart. The soak
+runs on the last boot only.
+
+## What it never does
+
+- It never changes network settings, Remote Access, `authorized_keys` or
+  the firewall.
+- It never kills dropbear or the session's desk. It never starts an SSH
+  server: if desk does not start, there is no SSH until test/integration-pm
+  merges.
+- It never pauses Wi-Fi, never runs two benchmarks at once, and never
+  powers the Mac off.
+- It never restarts a Duo unless `reboot_duo=yes`.
+- It writes only to `/var/lib/copland-test`, `/tmp`, and the logs and
+  snapshot caches of the tools it runs.
+
+No watchdog is built into the kernel, so software cannot catch a kernel
+hang. Two things show one: the heartbeat's age on the listener, and the
+`previous.txt` line on the next boot.
+
+## Checking it in QEMU
+
+```sh
+scripts/make-universal.sh --cards q --overnight CONF --remote-key KEY.pub --out out/universal-image/qemu
+python3 tools/overnight/qemu-check.py out/universal-image/qemu/card-q/HD00_512.hda --key KEY
+```
+
+The QEMU check does the following:
+- boots the card on QEMU q800 with its own command line;
+- runs the listener;
+- waits for the `STOPPED` line;
+- lists every failed step;
+- logs in over SSH and reads the results as `mac`.
+
+`--kill-first SECS` cuts the power on the first boot and checks that the
+second boot reports it. QEMU's "Quadra 800" is class `other`.
+`tools/overnight/test-s05.sh` covers the three real classes.
+
+QEMU q800 results of 2026-12-21, at 128 MB:
+- **Clean run.** All tests reached a result: 10 PASS and 2 SKIP. The SKIPs
+  were the Open dialog check, and sound, because desk holds
+  `/dev/quadra-pcm`. The two soak cycles passed, and the run stopped
+  cleanly 235 s after boot. The pushes arrived, and SSH as `mac` read the
+  results without doas.
+- **Power cut 60 s into a run.** The next boot's `e2fsck -p` repaired the
+  root and restarted. The run after that reported the unclean end in
+  `previous.txt` and passed again.
+- **First version's bugs.** Earlier runs found two problems, both fixed:
+  - Opening `/dev/ttyS0` blocked the harness. It waits for a carrier, so
+    the harness now writes its progress lines to the kernel log.
+  - desk holds `/dev/quadra-pcm`, so the sound test now reports SKIP
+    instead of a false result.
+
+QEMU only checks the scripts. It shows nothing about timings, Wi-Fi, or a
+68030.

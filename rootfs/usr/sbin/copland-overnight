@@ -1,0 +1,525 @@
+#!/bin/sh
+# copland-overnight: unattended tests on a real Mac (docs/overnight-tests.md).
+#
+#   copland-overnight            run (S95overnight starts it at boot)
+#   copland-overnight --stop     ask a running harness to stop (as root)
+#   copland-overnight --status   print the newest run's summary
+#
+# Runs only with /etc/copland/overnight.conf (root's, 0600 or 0644) and a
+# trusted kernel command line. Writes only under /var/lib/copland-test,
+# plus the logs and snapshot caches of the tools it runs. Never changes the
+# network, Remote Access, keys or the firewall, never kills dropbear or the
+# session's desk, never pauses Wi-Fi, never runs two benchmarks at once,
+# and never powers the Mac off. It reboots only when the configuration asks
+# for reboot cycles, and never on a Duo unless the configuration says so.
+umask 027
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+conf=/etc/copland/overnight.conf
+base=/var/lib/copland-test
+self=/run/copland/overnight.pid
+
+up() { cut -d' ' -f1 /proc/uptime; }
+upi() { cut -d. -f1 /proc/uptime; }
+# centiseconds since boot, for intervals
+ucs() { awk '{ split($1, a, "."); print a[1] * 100 + substr(a[2] "00", 1, 2) }' /proc/uptime; }
+
+case ${1:-} in
+--stop)
+    [ "$(id -u)" = 0 ] || { echo "copland-overnight: run it with doas" >&2; exit 1; }
+    : > "$base/stop" && echo "copland-overnight: asked to stop (the current step finishes first)"
+    exit 0;;
+--status)
+    last=$(ls -d "$base"/*/[0-9][0-9][0-9]-* 2>/dev/null | sort -t/ -k6 | tail -1)
+    [ -n "$last" ] || { echo "no runs"; exit 0; }
+    echo "$last"; cat "$last/summary.txt" 2>/dev/null; cat "$last/heartbeat" 2>/dev/null
+    exit 0;;
+'') ;;
+*) echo "usage: copland-overnight [--stop|--status]" >&2; exit 2;;
+esac
+[ "$(id -u)" = 0 ] || { echo "copland-overnight: must run as root" >&2; exit 1; }
+
+# ------------------------------------------------------------ configuration
+[ -f "$conf" ] && [ ! -L "$conf" ] || exit 0
+[ "$(stat -c %u "$conf")" = 0 ] || { echo "copland-overnight: $conf is not root's" >&2; exit 1; }
+case $(stat -c %a "$conf") in 600|644) ;; *) echo "copland-overnight: $conf must be 0600 or 0644" >&2; exit 1;; esac
+[ ! -e /run/cmdline-untrusted ] || { echo "copland-overnight: untrusted command line; not running" >&2; exit 1; }
+cget() { # key default: value from the conf, comments and spaces dropped
+    v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^#[:space:]]*\).*/\1/p" "$conf" | tail -1)
+    echo "${v:-$2}"
+}
+num() { case $1 in ''|*[!0-9]*) echo "$2";; *) echo "$1";; esac; }
+hours=$(num "$(cget hours 9)" 9)
+stop_at=$(cget stop_at '')
+push=$(cget push '')
+soak_period=$(num "$(cget soak_period 300)" 300)
+reboot_cycles=$(num "$(cget reboot_cycles 0)" 0)
+soak_cycles=$(num "$(cget soak_cycles 0)" 0)
+reboot_duo=$(cget reboot_duo no)
+tests=$(cget tests identity,boot,desk,ssh,apps,idle,sound,wifi,soak)
+app=$(cget app SimpleText)
+case $push in *[!A-Za-z0-9.:-]*) push=;; esac
+case $stop_at in [0-2][0-9]:[0-5][0-9]) ;; *) stop_at=;; esac
+case $app in ''|-*|*[!A-Za-z0-9_-]*) app=SimpleText;; esac
+[ "$soak_period" -ge 30 ] || soak_period=30
+
+# One harness at a time
+mkdir -p -m 0755 /run/copland
+exec 9> /run/copland/overnight.lock
+flock -n 9 || { echo "copland-overnight: already running" >&2; exit 1; }
+echo $$ > "$self"
+echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
+
+# ------------------------------------------------------------ results folder
+machine() { awk -F= -v k="$1" '$1 == k { print $2; exit }' /run/copland/machine 2>/dev/null; }
+class=$(machine CLASS); class=${class:-other}
+card=$(machine CARD); card=${card:-x}
+# A root that e2fsck could not repair stays read-only (rootfs/init): keep
+# the results in RAM then, so a listener or SSH still gets them
+ro=
+if ! { mkdir -p "$base" && touch "$base/.rw"; } 2>/dev/null; then
+    base=/run/copland-test ro=1
+fi
+rm -f "$base/.rw"
+mkdir -p "$base" && chown 0:80 "$base" && chmod 2750 "$base"
+mkdir -p "$base/$card" && chown 0:80 "$base/$card" && chmod 2750 "$base/$card"
+seq=$(num "$(cat "$base/bootseq" 2>/dev/null)" 0)
+# The previous run of this card: did it stop cleanly?
+prev=$(ls -d "$base/$card"/[0-9][0-9][0-9]-* 2>/dev/null | sort | tail -1)
+seq=$((seq + 1)); echo "$seq" > "$base/bootseq"
+run=$(printf '%03d-%s' "$seq" "$class")
+dir=$base/$card/$run
+mkdir -p "$dir" && chown 0:80 "$dir" && chmod 2750 "$dir"
+cd "$dir" || exit 1
+: > steps.tsv
+started=$(upi)
+
+lowspace() { [ "$(df -k / | awk 'NR == 2 { print $4 }')" -lt 20480 ]; }
+synced() { sync; }
+push_file() { # file: best effort, never blocks a test for long
+    [ -n "$push" ] && [ -f "$1" ] || return 0
+    timeout 20 wget -q -O /dev/null --post-file "$1" "http://$push/$card/$run/${1##*/}" 2>/dev/null ||
+        echo "$(up) push of ${1##*/} failed" >> push.log
+}
+summary() {
+    {
+        echo "card=$card run=$run class=$class"
+        echo "model=$(machine MODEL) cpu=$(machine CPU) fpu=$(machine FPU) mem=$(machine MEM_MB)MB"
+        echo "started_uptime=$started now_uptime=$(upi)"
+        awk -F'\t' '{ n[$3]++ } END { printf "PASS=%d FAIL=%d SKIP=%d\n", n["PASS"], n["FAIL"], n["SKIP"] }' steps.tsv
+        awk -F'\t' '$3 == "FAIL" { print "FAIL " $2 ": " $4 }' steps.tsv
+        [ -f soak.tsv ] && awk -F'\t' 'NR > 1 { n++; if ($3 == "PASS") p++ } END { printf "soak cycles=%d pass=%d\n", n, p }' soak.tsv
+        [ -n "$prev_note" ] && echo "$prev_note"
+        [ -e STOPPED ] && cat STOPPED
+    } > summary.txt.new && mv -f summary.txt.new summary.txt
+}
+step() { # test result detail
+    lowspace && { echo "$1" > .last; return 0; }
+    printf '%s\t%s\t%s\t%s\n' "$(up)" "$1" "$2" "$3" >> steps.tsv
+    echo "$1 $2" > .last
+    # The kernel log reaches every console and never blocks; opening
+    # /dev/ttyS0 itself can wait for ever for a carrier
+    echo "<5>copland-overnight: $1 $2 $3" > /dev/kmsg 2>/dev/null
+    summary; synced
+    push_file steps.tsv; push_file summary.txt
+}
+want() { case ",$tests," in *",$1,"*) return 0;; esac; return 1; }
+stopping() {
+    [ -e "$base/stop" ] && return 0
+    [ "$(upi)" -ge "$deadline" ] && return 0
+    return 1
+}
+
+prev_note=
+if [ -n "$prev" ] && [ ! -e "$prev/STOPPED" ]; then
+    prev_note="previous run ${prev##*/} ended without a clean stop at heartbeat $(head -1 "$prev/heartbeat" 2>/dev/null || echo none)"
+    echo "$prev_note" > previous.txt
+fi
+
+# Stop time: hours after boot; stop_at only when the clock looks set (the
+# Duo's may say 1970)
+deadline=$((started + hours * 3600))
+if [ -n "$stop_at" ] && [ "$(date +%Y)" -ge 2026 ]; then
+    nowm=$(( $(date +%H | sed 's/^0//') * 60 + $(date +%M | sed 's/^0//') ))
+    h=${stop_at%:*} m=${stop_at#*:}
+    atm=$(( ${h#0} * 60 + ${m#0} ))
+    left=$(( (atm - nowm + 1440) % 1440 * 60 ))
+    [ $((started + left)) -lt "$deadline" ] && deadline=$((started + left))
+fi
+rm -f "$base/stop"
+
+# ------------------------------------------------------------ heartbeat
+(
+    exec 9>&-
+    while [ -d "$dir" ] && [ ! -e "$dir/STOPPED" ] && kill -0 $$ 2>/dev/null; do
+        {
+            echo "$(up) $(cat "$dir/.last" 2>/dev/null)"
+            awk '/^(MemAvailable|Slab):/ { printf "%s %s kB\n", $1, $2 }' /proc/meminfo
+            cat /proc/loadavg
+        } > "$dir/heartbeat.new" && mv -f "$dir/heartbeat.new" "$dir/heartbeat"
+        sync
+        push_file "$dir/heartbeat"
+        sleep 60
+    done
+) &
+hbpid=$!
+
+finish() {
+    dmesg > dmesg-final.txt 2>/dev/null
+    echo "STOPPED at uptime $(up): $1" > STOPPED
+    step stop PASS "$1"
+    for f in machine.txt boot.tsv soak.tsv idle.txt sound.txt wifi.txt dmesg-final.txt previous.txt; do push_file "$f"; done
+    kill "$hbpid" 2>/dev/null
+    rm -f "$self"
+    sync
+    exit 0
+}
+trap 'finish "signal"' TERM INT
+
+# Remember dmesg so later hours only keep new lines
+dmesg > dmesg-boot.txt 2>/dev/null
+dmesg_lines=$(wc -l < dmesg-boot.txt)
+dmesg_new() { # tag: new kernel lines since the last call
+    dmesg > .dmesg 2>/dev/null
+    n=$(wc -l < .dmesg)
+    if [ "$n" -gt "$dmesg_lines" ]; then
+        tail -n $((n - dmesg_lines)) .dmesg > "dmesg-new-$1.txt"
+    elif [ "$n" -lt "$dmesg_lines" ]; then
+        cp .dmesg "dmesg-new-$1.txt"     # ring buffer wrapped
+    fi
+    dmesg_lines=$n
+    rm -f .dmesg
+}
+BAD='Oops|BUG|WARNING|bad page|segfault|SCSI.*(error|timeout|reset)|Dayna|I/O error|Out of memory|oom-kill'
+
+session_user() { sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null; }
+user=$(session_user)
+as_user() { su "$user" -c "$1"; }
+desk_up() { [ -S /run/desk/socket ] && pidof desk > /dev/null; }
+# The desktop server: the oldest process named desk (its clients fork from it)
+desk_pid() { pidof desk | tr ' ' '\n' | sort -n | head -1; }
+port22() { awk 'NR > 1 && $2 ~ /:0016$/ && $4 == "0A" { f = 1 } END { exit !f }' /proc/net/tcp 2>/dev/null; }
+# boot-relative time of a file's mtime (the clock may be wrong, but it is steady within a boot)
+mark() { [ -e "$1" ] || { echo -; return; }; echo $(( $(stat -c %Y "$1") - $(date +%s) + $(upi) )); }
+
+# ------------------------------------------------------------ T0 identity
+if want identity; then
+    {
+        cat /var/lib/copland/machine.txt 2>/dev/null || cat /run/copland/machine
+        echo "UNAME=$(uname -a)"
+        echo "BUILD=$(cat /etc/copland/build 2>/dev/null)"
+        for b in /usr/bin/desk /usr/bin/macbox; do echo "CKSUM $b $(cksum < "$b" 2>/dev/null)"; done
+        echo "--- /proc/hardware"; cat /proc/hardware 2>/dev/null
+        echo "--- /proc/cpuinfo"; cat /proc/cpuinfo
+        echo "--- SCSI"
+        for d in /sys/bus/scsi/devices/*:*:*:*; do
+            [ -e "$d/vendor" ] || continue
+            echo "${d##*/} $(cat "$d/vendor") $(cat "$d/model") type $(cat "$d/type" 2>/dev/null)"
+        done
+        echo "--- network"; ifconfig -a 2>/dev/null | grep -E '^[a-z]|inet addr'
+        echo "--- free"; free -k
+        echo "--- df"; df -k /
+        echo "--- previous"; echo "${prev_note:-clean or first}"
+    } > machine.txt 2>&1
+    step identity PASS "$(machine MODEL), $(machine MEM_MB) MB, card $card"
+    [ -z "$ro" ] || step rootfs FAIL "root filesystem is read-only (see the boot messages: e2fsck); results only in RAM"
+    push_file machine.txt
+fi
+
+# ------------------------------------------------------------ T1 boot timings
+if want boot; then
+    {
+        printf 'mark\tuptime_s\n'
+        printf 'init\t%s\n' "$(sed -n 's/^\[ *\([0-9.]*\)\] Run \/init.*/\1/p' dmesg-boot.txt | head -1)"
+        printf 's05\t%s\n' "$(mark /run/copland/machine)"
+        printf 'desk_socket\t%s\n' "$(mark /run/desk/socket)"
+        printf 'harness\t%s\n' "$started"
+    } > boot.tsv
+    step boot PASS "init at $(awk -F'\t' '$1 == "init" { print $2 }' boot.tsv) s, harness at ${started} s"
+fi
+
+# ------------------------------------------------------------ T2 desk
+desk_ok=
+if want desk; then
+    i=0; while ! desk_up && [ $i -lt 180 ]; do sleep 1; i=$((i + 1)); done
+    if desk_up; then
+        p1=$(desk_pid); sleep 30; p2=$(desk_pid)
+        deskstat > deskstat.txt 2>&1
+        if [ "$p1" = "$p2" ] && desk_up; then desk_ok=1; step desk PASS "desk pid $p2, socket at $(mark /run/desk/socket) s"
+        else step desk FAIL "desk restarted or exited ($p1 -> $p2)"; fi
+    else
+        cp /run/desk/desk.log desk-log.txt 2>/dev/null
+        step desk FAIL "no desktop after 180 s (desk.log saved)"
+    fi
+fi
+
+# ------------------------------------------------------------ T3 SSH
+if want ssh; then
+    if [ ! -x /usr/sbin/dropbear ]; then
+        step ssh SKIP "no dropbear on this image (built without REMOTE_KEY)"
+    else
+        # Ed25519 host key generation takes minutes on a 68030
+        i=0; while ! port22 && [ $i -lt 900 ]; do sleep 2; i=$((i + 2)); done
+        if port22; then
+            banner=$(echo | timeout 10 nc 127.0.0.1 22 2>/dev/null | head -c 64 | tr -cd 'A-Za-z0-9._ -')
+            for p in $(pidof dropbear); do echo -1000 > "/proc/$p/oom_score_adj" 2>/dev/null; done
+            printf 'ssh_listening\t%s\n' "$(upi)" >> boot.tsv
+            case $banner in SSH-2.0*) step ssh PASS "$banner; $(cat /var/lib/copland/hostkey.fp 2>/dev/null)";;
+                *) step ssh FAIL "port 22 open, no SSH banner";; esac
+        else
+            step ssh FAIL "nothing listens on port 22 after 15 min (dropbear: $(pidof dropbear || echo none))"
+        fi
+    fi
+fi
+
+# ------------------------------------------------------------ app Macs
+applog=/var/log/macbox-app-$user-$app-1.log
+appram=$(awk '$1 == "ramsize" { print $2; exit }' "/etc/macbox/apps/$app" 2>/dev/null)
+cap=$(awk -F= '$1 == "COPLAND_APP_RAM_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
+case $appram in ''|*[!0-9]*) appram=6;; esac
+case $cap in ''|*[!0-9]*) ;; *) [ "$appram" -gt "$cap" ] && appram=$cap;; esac
+mem_ok() { [ "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" -ge $((appram * 1024 + 1536)) ]; }
+wait_log() { # pattern seconds count: until the log has count matching lines
+    j=0
+    while [ $j -lt "$2" ]; do
+        k=$(grep -c -E "$1" "$applog" 2>/dev/null)
+        [ "${k:-0}" -ge "${3:-1}" ] && return 0
+        sleep 1; j=$((j + 1))
+    done
+    return 1
+}
+app_stop() {
+    as_user "doas -n /usr/sbin/macbox-app --stop $app" > /dev/null 2>&1
+    j=0; while [ $j -lt 60 ] && [ -n "$(ls /run/macbox/app*-"$app"-[0-9].pid 2>/dev/null)" ]; do sleep 1; j=$((j + 1)); done
+}
+app_launch() { # (background) one launch through desk-app, as the session user
+    rm -f "$applog"
+    as_user "exec desk-app $app" > /dev/null 2>&1 < /dev/null &
+}
+apps_possible() {
+    [ -n "$desk_ok" ] || { echo "no desktop"; return 1; }
+    [ -n "$user" ] || { echo "no session user"; return 1; }
+    [ -f /etc/macbox/ROM ] || { echo "no Mac ROM on this card"; return 1; }
+    [ -f "/etc/macbox/apps/$app" ] || { echo "no profile $app"; return 1; }
+    mem_ok || { echo "MemAvailable below ${appram} MB + 1.5 MB"; return 1; }
+    return 0
+}
+
+if want apps; then
+    if why=$(apps_possible); then
+        app_stop
+        t0=$(ucs); app_launch
+        if wait_log 'snapshot taken|restore: first idle|ended after' 1200; then
+            t1=$(ucs)
+            how=$(grep -o -E 'snapshot taken|restore: first idle|ended after' "$applog" | head -1)
+            cp "$applog" app-cold.log
+            step app_cold PASS "$how after $(( (t1 - t0) / 100 )) s"
+            wait_log 'restore: first idle|startup application .* running' 300 1 && sleep 10
+            app_stop
+            t0=$(ucs); app_launch
+            if wait_log 'restore: first idle' 600; then
+                t1=$(ucs); cp "$applog" app-warm.log
+                step app_warm PASS "restore: first idle after $(( (t1 - t0) / 100 )) s"
+            else
+                cp "$applog" app-warm.log 2>/dev/null
+                step app_warm FAIL "no 'restore: first idle' within 600 s"
+            fi
+            app_stop
+        else
+            cp "$applog" app-cold.log 2>/dev/null
+            step app_cold FAIL "no snapshot or idle point within 1200 s"
+            app_stop
+        fi
+        step open_dialog SKIP "no automated Open dialog check yet"
+    else
+        step app_cold SKIP "$why"
+    fi
+    # Speedometer only from the owner's own copy and profile; scored by a person
+    if [ -f /etc/macbox/apps/Speedometer ] && [ "$(stat -c %u /etc/macbox/apps/Speedometer)" = 0 ] && apps_possible > /dev/null; then
+        rm -f "/var/log/macbox-app-$user-Speedometer-1.log"
+        as_user "exec desk-app Speedometer" > /dev/null 2>&1 < /dev/null &
+        sleep 300
+        cp "/var/log/macbox-app-$user-Speedometer-1.log" speedometer.log 2>/dev/null
+        step speedometer SKIP "launched for 5 min; scoring needs a person (log saved)"
+        as_user "doas -n /usr/sbin/macbox-app --stop Speedometer" > /dev/null 2>&1
+    fi
+fi
+
+# ------------------------------------------------------------ T5 idle cost
+cpu_sample() { # seconds label: share of user/system/irq/idle from /proc/stat
+    a=$(head -1 /proc/stat); sleep "$1"; b=$(head -1 /proc/stat)
+    echo "$a
+$b" | awk -v l="$2" '
+        NR == 1 { for (i = 2; i <= 9; i++) x[i] = $i }
+        NR == 2 { for (i = 2; i <= 9; i++) { d[i] = $i - x[i]; t += d[i] }
+                  if (t == 0) t = 1
+                  printf "%s user %.1f%% nice %.1f%% system %.1f%% idle %.1f%% iowait %.1f%% irq %.1f%% softirq %.1f%%\n",
+                         l, 100*d[2]/t, 100*d[3]/t, 100*d[4]/t, 100*d[5]/t, 100*d[6]/t, 100*d[7]/t, 100*d[8]/t }'
+}
+if want idle; then
+    {
+        cpu_sample 20 idle
+        if [ -x /usr/sbin/steal-probe.sh ] || [ -x /usr/bin/steal-probe.sh ]; then
+            steal-probe.sh -n -s 20 -o "$dir/steal-probe.log" 2>&1 | tail -20
+        fi
+        if apps_possible > /dev/null; then
+            app_launch
+            if wait_log 'restore: first idle|snapshot taken' 900; then
+                sleep 20; cpu_sample 20 "with-$app"
+            else
+                echo "with-$app: no idle point, not sampled"
+            fi
+            app_stop
+        fi
+        grep -E '^(Clocking|BogoMips)' /proc/cpuinfo
+    } > idle.txt 2>&1
+    step idle PASS "$(head -1 idle.txt)"
+    push_file idle.txt
+fi
+
+# ------------------------------------------------------------ T6 sound
+pcm_counters() {
+    for c in starts ticks late_ticks lost_jiffies starved_ticks short_samples max_queued; do
+        f=/sys/module/quadra_pcm/parameters/$c
+        [ -r "$f" ] && printf '%s=%s ' "$c" "$(cat "$f")"
+    done
+    echo
+}
+pcm_delta() { # before after name
+    b=$(echo "$1" | tr ' ' '\n' | sed -n "s/^$3=//p"); a=$(echo "$2" | tr ' ' '\n' | sed -n "s/^$3=//p")
+    [ -n "$a" ] && [ -n "$b" ] && echo $((a - b))
+}
+if want sound; then
+    if [ ! -c /dev/quadra-pcm ]; then
+        step sound SKIP "no device /dev/quadra-pcm on this machine"
+    elif [ ! -x /usr/bin/tonegen ]; then
+        step sound SKIP "no tonegen"
+    else
+        played=
+        {
+            c0=$(pcm_counters); echo "before: $c0"
+            # One writer at a time: desk keeps the device open while it runs
+            timeout 30 sh -c 'tonegen 10 440 > /dev/quadra-pcm' && played=1; echo "tone: exit $?"
+            c1=$(pcm_counters); echo "after tone: $c1"
+            if apps_possible > /dev/null; then
+                app_stop; app_launch
+                timeout 30 sh -c 'tonegen 10 660 > /dev/quadra-pcm'; echo "tone during launch: exit $?"
+                c2=$(pcm_counters); echo "after tone during launch: $c2"
+                wait_log 'restore: first idle|snapshot taken' 900 > /dev/null; app_stop
+            else
+                c2=$c1
+            fi
+        } > sound.txt 2>&1
+        if [ -z "$played" ]; then
+            step sound SKIP "could not open /dev/quadra-pcm (desk holds it while it runs); counters: $c0"
+        elif [ -z "$(echo "$c0" | tr -d ' ')" ]; then
+            step sound SKIP "tone played; no quadra_pcm counters in this kernel (PR #67)"
+        else
+            s=$(pcm_delta "$c0" "$c2" starved_ticks); l=$(pcm_delta "$c0" "$c2" late_ticks)
+            if [ "${s:-0}" = 0 ] && [ "${l:-0}" = 0 ]; then step sound PASS "starved 0, late 0"
+            else step sound FAIL "starved_ticks +${s:-?}, late_ticks +${l:-?}"; fi
+        fi
+        push_file sound.txt
+    fi
+fi
+
+# ------------------------------------------------------------ T7 Wi-Fi
+if want wifi; then
+    {
+        for i in bswifi0 bswifi1 eth0; do
+            ifconfig "$i" > /dev/null 2>&1 || continue
+            echo "$i: $(ifconfig "$i" | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')"
+        done
+        gw=$(route -n 2>/dev/null | awk '$1 == "0.0.0.0" { print $2; exit }')
+        echo "gateway: ${gw:-none}"
+        [ -n "$gw" ] && ping -c 20 -W 2 "$gw" 2>&1 | tail -3
+        echo "--- dmesg"; dmesg | grep -i -E 'dayna|bluescsi|slow handshake' | tail -20
+        echo "--- daemon"; tail -20 /var/log/bluescsi-wifi.log 2>/dev/null
+        if [ -n "$push" ]; then
+            t0=$(ucs)
+            if timeout 300 wget -q -O /dev/null "http://$push/blob/2M"; then
+                t1=$(ucs); echo "receive: 2048 KB in $(( t1 - t0 )) cs = $(( 2048 * 100 / (t1 - t0 + 1) )) KB/s"
+            else echo "receive: failed"; fi
+            dd if=/dev/zero of=/tmp/overnight-1M bs=1024 count=1024 2> /dev/null
+            t0=$(ucs)
+            if timeout 300 wget -q -O /dev/null --post-file /tmp/overnight-1M "http://$push/sink"; then
+                t1=$(ucs); echo "send: 1024 KB in $(( t1 - t0 )) cs = $(( 1024 * 100 / (t1 - t0 + 1) )) KB/s"
+            else echo "send: failed"; fi
+            rm -f /tmp/overnight-1M
+        fi
+    } > wifi.txt 2>&1
+    addr=$(grep -E '^(bswifi|eth)[0-9]: [0-9]' wifi.txt | head -1)
+    if [ -n "$addr" ]; then step wifi PASS "$addr; $(grep -E '^(receive|send):' wifi.txt | tr '\n' ' ')"
+    elif grep -q -E '^(bswifi|eth)[0-9]:' wifi.txt; then step wifi FAIL "interface without an address (no DHCP lease)"
+    else step wifi SKIP "no network interface"; fi
+    push_file wifi.txt
+fi
+
+# ------------------------------------------------------------ reboot cycles
+if [ "$reboot_cycles" -gt 0 ]; then
+    done_cycles=$(num "$(cat "$base/$card/reboots" 2>/dev/null)" 0)
+    case $class in duo*) [ "$reboot_duo" = yes ] || reboot_cycles=0;; esac
+    if [ "$done_cycles" -lt "$reboot_cycles" ] && ! grep -q FAIL steps.tsv && ! stopping; then
+        echo $((done_cycles + 1)) > "$base/$card/reboots"
+        echo "STOPPED at uptime $(up): reboot cycle $((done_cycles + 1)) of $reboot_cycles" > STOPPED
+        step reboot PASS "cycle $((done_cycles + 1)) of $reboot_cycles"
+        sync; kill "$hbpid" 2>/dev/null
+        reboot
+        exit 0
+    fi
+fi
+
+# ------------------------------------------------------------ T8 soak
+if want soak; then
+    printf 'uptime\tcycle\tresult\tlaunch_ms\tmem_avail_kb\tslab_kb\tdesk_rss_kb\tdesk_pid\tdropbear_pid\toom_kills\tloadavg\tbad_dmesg\tnote\n' > soak.tsv
+    cycle=0 fails=0 hour=$(( $(upi) / 3600 ))
+    while ! stopping; do
+        cycle=$((cycle + 1)); t_start=$(upi); note=
+        res=SKIP ms=-
+        if why=$(apps_possible); then
+            t0=$(ucs); app_launch
+            if wait_log 'restore: first idle|snapshot taken' 900; then
+                t1=$(ucs); ms=$(( (t1 - t0) * 10 )); res=PASS
+                sleep 30
+            else
+                res=FAIL note="no idle point"; cp "$applog" "soak-fail-$cycle.log" 2>/dev/null
+            fi
+            app_stop
+            # every 6th cycle: the console Mac for 60 s, if memory allows
+            if [ $((cycle % 6)) = 0 ] && [ "$res" = PASS ] && mem_ok; then
+                as_user "exec desk-macos" > /dev/null 2>&1 < /dev/null &
+                sleep 60
+                sup=$(cat /run/macbox/supervisor.pid 2>/dev/null) && kill -TERM "$sup" 2>/dev/null
+                note="console Mac 60 s"
+                sleep 10
+            fi
+        else
+            note=$why
+        fi
+        [ "$res" = FAIL ] && fails=$((fails + 1)) || { [ "$res" = PASS ] && fails=0; }
+        dmesg > .dm 2>/dev/null; bad=$(tail -n +$((dmesg_lines + 1)) .dm | grep -v copland-overnight: | grep -c -E "$BAD"); rm -f .dm
+        dp=$(desk_pid)
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(upi)" "$cycle" "$res" "$ms" \
+            "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" "$(awk '/^Slab:/ { print $2 }' /proc/meminfo)" \
+            "$(awk '/^VmRSS:/ { print $2 }' "/proc/$dp/status" 2>/dev/null)" "${dp:--}" "$(pidof dropbear | tr ' ' ,)" \
+            "$(awk '/^oom_kill / { print $2; f = 1 } END { if (!f) print "-" }' /proc/vmstat)" "$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' /)" "$bad" "$note" >> soak.tsv
+        echo "soak $cycle $res" > .last
+        summary; sync; push_file soak.tsv; push_file summary.txt
+        if [ $(( $(upi) / 3600 )) != "$hour" ]; then
+            hour=$(( $(upi) / 3600 )); dmesg_new "h$hour"; push_file "dmesg-new-h$hour.txt"
+        fi
+        if [ "$fails" -ge 5 ]; then
+            step soak FAIL "5 failed cycles in a row at cycle $cycle; no more launches"
+            while ! stopping; do sleep 60; done
+            break
+        fi
+        [ "$soak_cycles" = 0 ] || [ "$cycle" -lt "$soak_cycles" ] || break
+        # wait out the rest of the period
+        while [ $(( $(upi) - t_start )) -lt "$soak_period" ] && ! stopping; do sleep 5; done
+    done
+    [ "$fails" -ge 5 ] || step soak PASS "$cycle cycles"
+fi
+
+# ------------------------------------------------------------ T9 stop
+if [ -e "$base/stop" ]; then finish "stop file"
+elif [ "$(upi)" -ge "$deadline" ]; then finish "deadline"
+else finish "all tests done"; fi
