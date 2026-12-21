@@ -14,9 +14,12 @@ test -s authorized_keys
 # desk manages SSH while it runs: the fallback server makes way first
 # (its open sessions stay).
 [ -n "${1:-}" ] || [ ! -x /usr/sbin/remote-ssh-watch ] || /usr/sbin/remote-ssh-watch yield || :
-# One host key, even when desk and the fallback start at the same time.
-exec 9> /run/remote-ssh.lock
-flock 9
+# One host key, even when desk and the fallback start at the same time
+# (systems without flock, such as an older PowerPC root, go without).
+if [ -d /run ] && command -v flock > /dev/null 2>&1; then
+    exec 9> /run/remote-ssh.lock
+    flock 9
+fi
 if [ ! -s hostkey ]; then
     rm -f hostkey.new hostkey.new.pub
     /usr/sbin/dropbearkey -t ed25519 -f hostkey.new >/dev/null
