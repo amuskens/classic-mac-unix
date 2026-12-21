@@ -1,5 +1,5 @@
 #!/bin/sh
-# remote-ssh-watch run | yield | status
+# remote-ssh-watch run | yield | stop | status
 #
 # SSH without the desktop (docs/remote-access.md, "When desk is not
 # running"). desk starts and stops Dropbear for Remote Access. If desk does
@@ -8,29 +8,55 @@
 # reachable, so the machine can still be reached and repaired.
 #
 #   run     the watch, started by /etc/init.d/S50remote. Every POLL seconds:
-#           SSH wanted (dropbear, authorized_keys and /etc/remote/mode 1, 3
-#           or 7, the same rule as desk) and nothing listens on port 22 for
-#           two checks running, then it starts desk-ssh with its own pid
-#           file. While desk runs, desk owns SSH: the watch steps in only
-#           GRACE seconds after boot, if desk has still not started it. When
-#           the mode no longer asks for SSH, it stops its own server.
+#           SSH wanted and nothing listens on port 22 for two checks
+#           running, then it starts desk-ssh with its own pid file. While
+#           desk runs, desk owns SSH: the watch follows the mode desk wants
+#           (/run/desk/remote-mode, which is 0 for a session user other than
+#           mac or an untrusted boot) and steps in only GRACE seconds after
+#           boot, if desk has still not started SSH. Without desk it follows
+#           desk's own rule: a key, /etc/remote/mode 1, 3 or 7, and no
+#           session user other than mac. When SSH is no longer wanted it
+#           stops its own server. After FAILS starts in a row that never
+#           listened it tries only every BACKOFF seconds.
 #   yield   stop the watch's server and wait for it to go. desk-ssh runs it
 #           before desk's own server starts, so desk always takes over.
+#   stop    for shutdown: yield, and wait for a host key being made.
 #   status  what is running.
 #
 # The watch never stops desk's server. Stopping a server leaves its open
 # sessions running, as turning SSH off in the control panel does.
 PIDF=/run/remote-ssh.pid
 LOG=/run/remote-ssh.log
+POLICY=/run/desk/remote-mode
 GRACE=${REMOTE_SSH_GRACE:-240}
 POLL=${REMOTE_SSH_POLL:-10}
+FAILS=3
+BACKOFF=300
 SSHD=/usr/sbin/dropbear
 
 say() { echo "$(date '+%H:%M:%S') $*" >> $LOG; }
-# the same rule as desk's remote_init: a key and mode 1 (SSH), 3 or 7
+# The mode desk wants, while desk runs: from root's /run/desk only
+desk_mode() {
+    pidof desk > /dev/null || return 1
+    [ -f $POLICY ] && [ ! -L $POLICY ] && [ ! -L /run/desk ] || return 1
+    [ "$(stat -c %u $POLICY)" = 0 ] && [ "$(stat -c %u /run/desk)" = 0 ] || return 1
+    m=; { read -r m < $POLICY; } 2>/dev/null
+    echo "$m"
+}
+# desk's remote_init: SSH only for the mac session (uid 501). With no
+# session user desk does not start, and the watch serves mac's key.
+session_ok() {
+    u=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
+    [ -z "$u" ] || [ "$u" = mac ] || return 1
+    grep -q '^mac:[^:]*:501:' /etc/passwd
+}
+# SSH wanted: a key and mode 1 (SSH), 3 or 7, as desk decides
 wanted() {
     [ -x $SSHD ] && [ -s /etc/remote/authorized_keys ] || return 1
-    m=; { read -r m < /etc/remote/mode; } 2>/dev/null
+    if ! m=$(desk_mode); then
+        session_ok || return 1
+        m=; { read -r m < /etc/remote/mode; } 2>/dev/null
+    fi
     case $m in 1|3|7) return 0;; esac
     return 1
 }
@@ -38,11 +64,17 @@ wanted() {
 listening() {
     grep -qE '^ *[0-9]+: [0-9A-F]+:0016 [0-9A-F]+:[0-9A-F]+ 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null
 }
-# the watch's own server, if it still runs: its pid
+# The watch's own server, if it still runs: its pid. desk-ssh writes its
+# own pid to the file before anything else and execs dropbear (same pid),
+# so the file is there from the start. The pid must still be desk-ssh or
+# dropbear started with that pid file, never a reused pid (a session of
+# desk's server, say).
 mine() {
     p=; { read -r p < $PIDF; } 2>/dev/null || return 1
+    case $p in ''|*[!0-9]*) return 1;; esac
     c=; { read -r c < /proc/$p/comm; } 2>/dev/null || return 1
-    [ "$c" = dropbear ] && echo "$p"
+    case $c in dropbear|desk-ssh) ;; *) return 1;; esac
+    grep -qF "$PIDF" /proc/$p/cmdline 2>/dev/null && echo "$p"
 }
 stop_mine() {
     p=$(mine) || { rm -f $PIDF; return 0; }
@@ -58,26 +90,31 @@ case ${1:-} in
 yield)
     stop_mine "desk starts its own"
     exit 0;;
+stop)
+    stop_mine "shutdown"
+    i=0
+    while pidof dropbearkey > /dev/null && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
+    exit 0;;
 status)
     if p=$(mine); then echo "fallback server: $p"; else echo "fallback server: none"; fi
     listening && echo "port 22: listening" || echo "port 22: not listening"
     if wanted; then echo "mode: SSH on"; else echo "mode: SSH off or not set up"; fi
     exit 0;;
 run) ;;
-*) echo "usage: remote-ssh-watch run|yield|status" >&2; exit 2;;
+*) echo "usage: remote-ssh-watch run|yield|stop|status" >&2; exit 2;;
 esac
 
 [ "$(id -u)" = 0 ] || { echo "remote-ssh-watch: run as root" >&2; exit 1; }
 echo $$ > /run/remote-ssh-watch.pid
 trap 'rm -f /run/remote-ssh-watch.pid; exit 0' TERM INT
 say "watch started (poll ${POLL}s, desk grace ${GRACE}s after boot)"
-quiet=0
+quiet=0 fails=0 last=0
 while :; do
     if ! wanted; then
-        quiet=0
+        quiet=0 fails=0
         mine > /dev/null && stop_mine "Remote Access has SSH off"
     elif listening; then
-        quiet=0
+        quiet=0 fails=0
     # a host key being made (desk-ssh on a first boot): wait for it
     elif pidof dropbearkey > /dev/null; then
         quiet=0
@@ -85,13 +122,17 @@ while :; do
         quiet=1
     elif pidof desk > /dev/null && [ "$(uptime_s)" -lt "$GRACE" ]; then
         :
+    elif [ $fails -ge $FAILS ] && [ $(($(uptime_s) - last)) -lt $BACKOFF ]; then
+        :
     else
         quiet=0
         mine > /dev/null && stop_mine "it does not listen"
         if pidof desk > /dev/null; then why="desk runs but has not started SSH"; else why="desk is not running"; fi
         # its own session and parent (init), so the watch is not its parent
         ( setsid /usr/sbin/desk-ssh $PIDF < /dev/null >> $LOG 2>&1 & )
+        fails=$((fails + 1)) last=$(uptime_s)
         say "started the fallback server: $why"
+        [ $fails -lt $FAILS ] || say "no server listened after $fails starts: trying every ${BACKOFF}s"
     fi
     sleep "$POLL" &
     wait $!

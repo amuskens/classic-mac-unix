@@ -9,17 +9,22 @@
 set -eu
 umask 077
 pidfile=${1:-/run/desk/ssh.pid}
+# The fallback: its pid from the start (exec keeps it), so the watch and
+# desk's yield find it even while it waits for the lock or makes the key
+[ -z "${1:-}" ] || echo $$ > "$pidfile"
 cd /etc/remote
 test -s authorized_keys
-# desk manages SSH while it runs: the fallback server makes way first
-# (its open sessions stay).
-[ -n "${1:-}" ] || [ ! -x /usr/sbin/remote-ssh-watch ] || /usr/sbin/remote-ssh-watch yield || :
 # One host key, even when desk and the fallback start at the same time
 # (systems without flock, such as an older PowerPC root, go without).
 if [ -d /run ] && command -v flock > /dev/null 2>&1; then
     exec 9> /run/remote-ssh.lock
     flock 9
 fi
+# desk manages SSH while it runs: the fallback server makes way first
+# (its open sessions stay). Under the lock, so a fallback that is making
+# the host key finishes first and is then stopped, not left to race desk's
+# server for port 22.
+[ -n "${1:-}" ] || [ ! -x /usr/sbin/remote-ssh-watch ] || /usr/sbin/remote-ssh-watch yield || :
 if [ ! -s hostkey ]; then
     rm -f hostkey.new hostkey.new.pub
     /usr/sbin/dropbearkey -t ed25519 -f hostkey.new >/dev/null

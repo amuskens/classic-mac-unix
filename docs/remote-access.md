@@ -27,26 +27,44 @@ key generation can take time on a real 68k machine.
 
 SSH does not depend on the desktop. `/etc/init.d/S50remote` starts
 `remote-ssh-watch` on a disk built with Remote Access (it exits at once on
-other disks). Every 10 seconds the watch checks three things. Is SSH wanted,
-by the same rule desk uses: Dropbear, `authorized_keys`, and mode 1, 3
-or 7 in `/etc/remote/mode`? Is anything listening on port 22? Is desk
-running? If SSH is wanted and nothing has listened for two checks in a row,
-it starts the same server through `desk-ssh` with its own pid file
+other disks). Every 10 seconds the watch checks three things. Is SSH
+wanted? Is anything listening on port 22? Is desk running? If SSH is
+wanted and nothing has listened for two checks in a row, it starts the
+same server through `desk-ssh` with its own pid file
 (`/run/remote-ssh.pid`):
 
 - desk did not start (no session user, an untrusted command line, a broken
   binary, no `desktop` on the command line), crashed or exited: SSH is up
   within about 20 seconds of S50remote, or of the server going away.
 - desk runs but has not started SSH 240 seconds after boot (a desk that
-  hangs on the way up): the watch starts it then.
+  hangs on the way up, or desk's server exited on its own): the watch
+  starts it then. Remote Access then says "SSH stopped. The backup server
+  takes over."
+
+Whether SSH is wanted follows desk:
+
+- While desk runs, the watch follows the mode desk wants, which desk
+  writes to `/run/desk/remote-mode` when it starts and whenever a switch
+  in Remote Access changes. That is 0 when desk keeps SSH off: a session
+  user other than `mac` (uid 501), an untrusted boot, no key. A switch
+  turned off holds even when `/etc/remote/mode` could not be written
+  ("Change applies until restart only").
+- Without desk, desk's own rule: Dropbear, `authorized_keys`, mode 1, 3
+  or 7 in `/etc/remote/mode`, and `/etc/autologin` naming `mac` or
+  nobody. A disk whose session user is someone else gets no SSH from the
+  watch.
 
 desk stays in charge while it runs. Whenever desk starts its own server
-(`desk-ssh` with no argument), the watch's server stops first
-(`remote-ssh-watch yield`) and desk's takes port 22. The watch never stops
-desk's server. When the switch in Remote Access is turned off, desk writes
-mode 0 and the watch stops its own server within 10 seconds. Open sessions
+(`desk-ssh` with no argument), it takes the host key lock and then stops
+the watch's server (`remote-ssh-watch yield`), so desk's takes port 22
+even when the watch's was still making the key. The watch never stops
+desk's server: the fallback writes its own pid to its pid file before
+anything else, and the watch stops only that pid while it is still that
+`desk-ssh` or `dropbear`. When the switch in Remote Access is turned
+off, the watch stops its own server within 10 seconds. Open sessions
 stay, as they do when desk stops its server. Without desk, write the mode
-by hand: `echo 0 | doas tee /etc/remote/mode`.
+by hand: `echo 0 | doas tee /etc/remote/mode`. If three starts in a row
+never listen, the watch tries only every 5 minutes.
 
 The watch also starts SSH on an untrusted boot (`/run/cmdline-untrusted`,
 docs/accounts.md, "Boot volume"), where desk does not run at all. The
@@ -60,7 +78,8 @@ SSH, and the machine stayed unreachable until someone was at it.
 
 `doas remote-ssh-watch status` shows the watch's server, port 22 and the
 mode. The log is `/run/remote-ssh.log`. The shutdown script stops the
-watch first.
+watch first, waits for it to go, then stops its server and waits for a
+host key being written (`remote-ssh-watch stop`).
 
 ## Connect
 
