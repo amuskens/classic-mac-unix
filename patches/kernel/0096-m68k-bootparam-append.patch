@@ -1,0 +1,68 @@
+Subject: [PATCH] m68k: optionally append the built-in parameters to the boot loader's line
+
+CONFIG_BOOTPARAM replaces the command line from the bootinfo with
+CONFIG_BOOTPARAM_STRING.  On a Mac booted by Penguin the line carries
+the root device (root=PARTLABEL=...), so a kernel that has to bring its
+own switches, without anybody changing Penguin's settings at the Mac,
+would have to repeat the whole line and break on any other disk.
+
+CONFIG_BOOTPARAM_APPEND (default n) appends the string after the boot
+loader's line instead, separated by one space, and logs it.  Early
+parameters are parsed in order, so the built-in ones win over the same
+ones from the boot loader.  If the two do not fit in CL_SIZE (256) the
+built-in string is dropped with a warning rather than cut in the
+middle.  With no line from the boot loader the string is used alone, as
+before.  /proc/cmdline shows the combined line.
+
+Used for the Quadra address translation test kernels (switch variants
+of one build: docs/quadra-mmu-test-plan.md).  Off in normal builds.
+---
+--- a/arch/m68k/Kconfig.debug
++++ b/arch/m68k/Kconfig.debug
+@@ -8,6 +8,16 @@
+ 	default "console=ttyS0,19200"
+ 	depends on BOOTPARAM
+ 
++config BOOTPARAM_APPEND
++	bool "Append the compiled-in parameters to the boot loader's"
++	depends on BOOTPARAM && MMU
++	help
++	  Add BOOTPARAM_STRING after the command line the boot loader passed
++	  (Penguin, ABME, Amiboot) instead of replacing it.  Early
++	  parameters later on the line win, so the built-in ones override
++	  the boot loader's.  Lets a kernel carry its own switches when the
++	  boot loader's settings cannot be changed.  Say N.
++
+ config EARLY_PRINTK
+ 	bool "Early printk"
+ 	depends on MMU_MOTOROLA
+--- a/arch/m68k/kernel/setup_mm.c
++++ b/arch/m68k/kernel/setup_mm.c
+@@ -242,7 +242,26 @@
+ 
+ 	setup_initial_init_mm((void *)PAGE_OFFSET, _etext, _edata, _end);
+ 
+-#if defined(CONFIG_BOOTPARAM)
++#if defined(CONFIG_BOOTPARAM_APPEND)
++	if (m68k_command_line[0]) {
++		size_t len = strlen(m68k_command_line);
++
++		if (len + 1 + strlen(CONFIG_BOOTPARAM_STRING) < CL_SIZE) {
++			m68k_command_line[len] = ' ';
++			strscpy(m68k_command_line + len + 1,
++				CONFIG_BOOTPARAM_STRING, CL_SIZE - len - 1);
++			pr_info("Built-in parameters appended: %s\n",
++				CONFIG_BOOTPARAM_STRING);
++		} else {
++			pr_warn("Built-in parameters NOT appended (line too long): %s\n",
++				CONFIG_BOOTPARAM_STRING);
++		}
++	} else {
++		strscpy(m68k_command_line, CONFIG_BOOTPARAM_STRING, CL_SIZE);
++		pr_info("Built-in parameters used (no boot loader line): %s\n",
++			CONFIG_BOOTPARAM_STRING);
++	}
++#elif defined(CONFIG_BOOTPARAM)
+ 	strscpy(m68k_command_line, CONFIG_BOOTPARAM_STRING, CL_SIZE);
+ #endif /* CONFIG_BOOTPARAM */
+ 	process_uboot_commandline(&m68k_command_line[0], CL_SIZE);

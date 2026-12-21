@@ -32,7 +32,24 @@ manual as "no"); `speedprobe -a` measures what a miss costs either way.
 | nopte | `macbox_tt=16M@16M,nopte` | defaults | proof that the TT is engaged; no timings |
 
 Kernel parameters go into Penguin's command line (`INSTALL.md` says
-how). The MacBox switches go into `/run/macbox-switches` and apply to the
+how). When nobody can change Penguin's settings at the Mac, build one
+kernel per case with the parameters inside it instead: patch 0096 adds
+`CONFIG_BOOTPARAM_APPEND`, which appends `CONFIG_BOOTPARAM_STRING` to
+the line Penguin passes (the root device stays Penguin's) and logs
+`Built-in parameters appended: ...`. `tools/quadra-mmu-variants/CASE/fragment`
+holds the options for each case:
+
+```sh
+M68K_PROFILE=quadra KERNEL_EXTRA=tools/quadra-mmu-variants/window scripts/build.sh
+# -> out/quadra-speed/vmlinux-test (unstripped)
+```
+
+Write the stripped kernel over the contents of `vmlinux` on "Linux Boot"
+(same file, so Penguin's alias still finds it) and set
+`/etc/boot-cmdline` to Penguin's line plus the case's parameters, or rcS
+treats the boot as untrusted (no autologin, no Mac). `range` carries
+`m68k_tlb_pages=32`, the default, only so its boot line names it;
+`ktt-range` is `m68k_ktt=wt` without `m68k_tlb_pages=0`. The MacBox switches go into `/run/macbox-switches` and apply to the
 next Mac launched, without a reboot:
 
 ```sh
