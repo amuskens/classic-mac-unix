@@ -86,7 +86,13 @@ as `scripts/build.sh` does.
    - command line
      `root=/dev/sda5 ... macbox desktop showmac rootshell mac_ram=16M`;
    - the Mac volume is the clean console disk with Speedometer 4.02 in
-     Startup Items.
+     Startup Items;
+   - the Mac applications on it (Linux Toolbox, Linux Terminal, PDF
+     Printer) are the tree's: the tree's `scripts/install-mac-apps.sh`
+     builds them from the tree's sources (Retro68) and installs them
+     before `make-hda.sh` runs with `MAC_APPS=0`. Its output is in
+     `mac-apps.log`. Before this, the disk got this checkout's builds, so
+     a variant that changed the agent was measured with the old agent.
 
    Linux gets about 12.4 MB and the Mac 4 MB (macbox-start's cut for 24 MB
    or less).

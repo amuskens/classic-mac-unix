@@ -192,16 +192,32 @@ rm -f /s/ROM /s/initramfs.in.gz
     shutil.rmtree(stage, ignore_errors=True)
     # 4. The disk: scripts/make-hda.sh of THIS checkout (the bench's
     #    layout) with the tree's kernel and userland.
+    #    The Mac volume gets the tree's Mac applications (Linux Toolbox,
+    #    Linux Terminal, PDF Printer), built from the tree's sources by the
+    #    tree's scripts/install-mac-apps.sh. make-hda.sh would otherwise
+    #    install this checkout's builds, so a variant that changes the
+    #    agent would run with the bench checkout's agent.
     clean = Path(os.environ.get("COPLAND_SYSTEM753", MAIN_CHECKOUT / "out/system753"))
+    macvol = work / "macvol.tmp"
+    sh(["cp", "-c", str(speedometer_volume()), str(macvol)])
+    os.chmod(macvol, 0o644)
+    hfs_home = work / "hfs-home"
+    hfs_home.mkdir(exist_ok=True)
+    with open(work / "mac-apps.log", "w") as al:
+        sh([str(tree / "scripts/install-mac-apps.sh"), str(macvol)], cwd=tree,
+           env=dict(env, HFS_HOME=str(hfs_home)), stdout=al, stderr=subprocess.STDOUT)
     henv = dict(env, KERNEL=str(work / "vmlinux.stripped"), INITRD=str(work / "initramfs.cpio.gz"),
-                MACVOL=str(speedometer_volume()), BOOTVOL=str(clean / "system.dsk"), CMDLINE=CMDLINE,
-                ROOTSHELL="1")
+                MACVOL=str(macvol), BOOTVOL=str(clean / "system.dsk"), CMDLINE=CMDLINE,
+                ROOTSHELL="1", MAC_APPS="0")
     e2fsck = tree / "out/e2fsck/e2fsck"
     if e2fsck.exists():
         henv["E2FSCK"] = str(e2fsck)
+    (ROOT / "out").mkdir(exist_ok=True)  # make-hda.sh's scratch folder goes there
     with open(work / "make-hda.log", "w") as hl:
         sh(["scripts/make-hda.sh", str(work / "disk.hda")], cwd=ROOT, env=henv, stdout=hl,
            stderr=subprocess.STDOUT)
+    macvol.unlink()
+    shutil.rmtree(hfs_home, ignore_errors=True)
     git = lambda *c: subprocess.run(["git", "-C", str(tree), *c], capture_output=True, text=True).stdout.strip()
     meta = {"variant": a.variant, "tree": str(tree), "tree_head": git("rev-parse", "HEAD"),
             "tree_branch": git("rev-parse", "--abbrev-ref", "HEAD"),
