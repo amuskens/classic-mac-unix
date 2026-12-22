@@ -602,7 +602,8 @@ static int direct_fb_ok(void)
 	if (fb_bpp == 8)
 		return !(fb_fix.smem_start & 4095) && wm_direct_fb && !display.gray &&
 		       fb_fix.visual == FB_VISUAL_PSEUDOCOLOR;
-	return fb_bpp == 1 && fb_fix.visual == FB_VISUAL_MONO10;
+	/* The Mac's 1 bits are black: MONO01 (MONO10 is the reverse) */
+	return fb_bpp == 1 && fb_fix.visual == FB_VISUAL_MONO01;
 }
 
 int plat_direct_capable(const Win *w)
