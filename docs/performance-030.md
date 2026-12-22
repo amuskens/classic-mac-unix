@@ -633,29 +633,34 @@ Quadra runs at 60 Hz, which is why patch 0161 is needed.
 ### Snow figures
 
 Snow SE/30, 16 MB, Speedometer 4.02 CPU test, n=1, model time (not a
-real Mac). All images built with `tools/speed/snow-bench.py`; 100 Hz is
-main at 9cb26cb (variant `o2-main`), the 60 Hz columns are this branch
-before and after the tick signal fix below (`hz60`, `hz60b`):
+real Mac). Snow here models the Mac II ADB transceiver as the hardware
+behaves (no input, no interrupt; the `perf/snow-adb-faithful` snowdrive).
+Snow's stock model raised about 300 ADB interrupts a second at idle, so
+figures from before that change do not compare with these. Images built
+with `tools/speed/snow-bench.py` and scored over Speedometer's own window
+(`perf/snow-ledger`): main at 9cb26cb, this branch with `M68K_HZ=100`
+(the off switch: main's kernel plus the macbox change below), and this
+branch at 60 Hz:
 
-| | 100 Hz (main) | 60 Hz | 60 Hz, paced Ticks |
+| | main, 100 Hz | branch, `M68K_HZ=100` | branch, 60 Hz |
 |---|---|---|---|
-| CPU score, window visible | 0.146 | 0.169 | **0.166** (+14%) |
-| CPU score, window minimised | 0.154 | 0.166 | **0.164** (+6%) |
-| VIA timer interrupts/s (visible) | 100.6 | 60.4 | 60.4 |
-| clocksource reads/s (visible) | 807 | 676 | |
-| context switches/s (visible) | 49.1 | 41.0 | 39.1 |
-| timekeeping, clock, timers (% of cycles, visible) | 10.7 | 8.0 | 7.3 |
-| scheduler (% of cycles, visible) | 7.0 | 5.3 | 5.3 |
-| Mac code in RAM (% of cycles, visible) | 33.3 | 36.8 | 37.0 |
+| CPU score, window visible | 0.174 | 0.172 | **0.192** (+10%) |
+| CPU score, window minimised | 0.174 | 0.180 | **0.183** (+5%) |
+| VIA timer interrupts/s (visible) | 100.7 | 100.7 | 60.4 |
+| context switches/s (visible) | 52.8 | 52.6 | 41.9 |
+| timekeeping, clock, timers (% of cycles, visible) | 10.4 | 10.5 | 7.4 |
+| scheduler (% of cycles, visible) | 5.8 | 6.3 | 4.3 |
+| interrupts and softirq (% of cycles, visible) | 2.1 | 2.4 | 1.5 |
+| Mac code in RAM (% of cycles, visible) | 60.1 | 59.5 | 66.8 |
 
-The gain is five to ten times the noise between images (about ±0.002).
-The first 60 Hz image ran the Mac's Ticks 0.25% slow, which flatters its
-score by 0.0004; the rest of the 0.003 between the two 60 Hz images is
-image noise (the same Mac-code share). Desk-to-Mac switches fell from 13
-to 9 a second with the window visible, probably because desk's polls and
-the Mac's ticks now fall on the same 16.7 ms grid. The minimised windows
-of the 60 Hz runs start at the minimise (step 0, 30 s) and main's at step
-3, so only their scores compare.
+With the window visible the two 100 Hz images agree within 0.002 and
+60 Hz gains 0.018 to 0.020. The minimised scores move more between runs
+because the bench minimises the window 2.5 s before the test and the
+scored window can begin while desk is still animating it: desk took 7.8%
+of the 60 Hz run's minimised window and 1.3% to 4.2% of the others, so
+the minimised gain is understated rather than flattered. Context
+switches fell by a fifth with the window visible, probably because desk's
+polls and the Mac's ticks now fall on the same 16.7 ms grid.
 
 ### Audit
 
@@ -678,3 +683,28 @@ of the 60 Hz runs start at the minimise (step 0, 30 s) and main's at step
 
 ### Tests
 
+QEMU q800, 32 MB, `mac_ram=16M`, run in the background QoS class
+(function only; QEMU timings are not a real Mac's):
+
+| check | main / `M68K_HZ=100` | 60 Hz |
+|---|---|---|
+| timer interrupts per second of guest uptime | 100.01, 99.99 | 60.00 |
+| `clock-probe.sh`, Mac Ticks over 60 s | 60.14 a second (100.0%) | 60.12 a second (99.9%; the probe's samples fall on jiffies, so ±2 Ticks is its resolution at 60 Hz) |
+| ping to the slirp gateway, 20 packets, avg / max | 3.7 / 22 ms, 5.4 / 62 ms | 3.3 / 25 ms, 4.3 / 31 ms |
+| `quadra_pcm` `lead_samples` | 768 | 960 |
+
+The guest's clock against the host's could not be measured: starved of
+CPU, QEMU's VIA timer drops whole periods and both kernels' uptime fell
+70% to 85% behind the host. The timer rate per guest second is exact.
+
+In every QEMU run, at 100 Hz as well as at 60, the OOM killer ended
+macbox once or twice in the first 70 s. It is not the tick: the zone's
+watermark boost after a fragmenting allocation is one pageblock, 4 MB on
+m68k, and `min_wmark_pages()` includes it, so with 17 MB of 28 MB
+unevictable the allocator fails with 3.5 MB free until kswapd clears the
+boost. That needs its own change (for example
+`vm.watermark_boost_factor=0` on Macs).
+
+Host tests: `make -C tools/speed test` (with `tick-clock-test`: an hour
+of 16.667 ms expiries pays 216,541 periods) and `make -C desktop test`.
+Nothing here has run on a real Mac.
