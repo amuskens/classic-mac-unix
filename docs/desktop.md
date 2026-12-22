@@ -1084,6 +1084,18 @@ Mac applications without their own artwork. Finder aliases keep their
 arrow. Choosing an application to open a document leaves the document
 icon unchanged.
 
+A profile's application lives on the frozen app base, which Linux does
+not mount outside the `finder-hfs` demo. The disk builder therefore runs
+`scripts/profile-icons.py` on APPBASE and installs each profile's Finder
+information and icon family as `/etc/macbox/apps/.finf/NAME` and
+`.rsrc/NAME`, the same sidecars an installed launcher gets. Finder and the
+Dock show SimpleText's and Photoshop's own icons from them. A profile
+without a startup application, such as OpenTransport, keeps the generic
+icon. Like the Finder itself, the script skips compressed resources:
+System 7.5's SimpleText keeps only its small black-and-white icon
+uncompressed, so it appears enlarged from 16 pixels. Run
+`python3 tools/desktop/profile-icons-test.py` for the host check.
+
 The disk builder extracts this icon from the supplied System suitcase
 into `/usr/share/desktop/application.rsrc`. The 16- and 32-pixel masks
 and color variants are available without mounting a Mac volume at boot.

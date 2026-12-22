@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Verify the prepared Quadra's generic application icons in a disposable overlay.
+"""Verify the prepared Quadra's application icons in a disposable overlay.
 
 Run from the repository root. Read the System artwork from the guest itself.
+Profiles with .finf/.rsrc sidecars (scripts/profile-icons.py) show their
+own icon. The others show the generic application icon.
 --baseline reproduces the old document icons on an image without that artwork.
 """
 import argparse
@@ -59,7 +61,13 @@ def run(d, baseline):
     check(d, "Normal console user", d.sh("id -un").strip() == "mac")
     plain = d.sh("cd /etc/macbox/apps && for p in *; do test -f \"$p\" && "
                  "test ! -e .rsrc/\"$p\" && test ! -e .finf/\"$p\" && echo \"$p\"; done")
-    check(d, "Three built-in profiles without sidecars", plain.splitlines() == profiles)
+    own = d.sh("cd /etc/macbox/apps && for p in *; do test -f \"$p\" && "
+               "test -s .rsrc/\"$p\" && test -s .finf/\"$p\" && echo \"$p\"; done").splitlines()
+    plain = plain.splitlines()
+    check(d, "Three built-in profiles, each plain or with both sidecars",
+          sorted(plain + own) == profiles)
+    if baseline:
+        check(d, "No profile sidecars on the old image", not own)
     check(d, "Plain document and Photoshop alias",
           d.sh("touch ~/Documents/Note && ln -s /etc/macbox/apps/Photoshop ~/Documents/Link "
                "&& echo ok").strip() == "ok")
@@ -86,8 +94,15 @@ def run(d, baseline):
         dock = [rgb or dock_gray for rgb in resource]
         check(d, "Note differs from generic application", note != expected)
     for j, profile in enumerate(profiles):
-        check(d, f"Applications artwork for {profile}", tile(apps, 72 + 113*j, 101) == expected)
-        actual = tile(apps, 300 + 42*j, 441)
+        icon, actual = tile(apps, 72 + 113*j, 101), tile(apps, 300 + 42*j, 441)
+        if profile in own:
+            check(d, f"Own Applications artwork for {profile}",
+                  icon != expected and icon != note and len(set(icon)) > 2)
+            check(d, f"Own Dock artwork for {profile}", actual != dock and len(set(actual)) > 2)
+            check(d, f"Own list artwork for {profile}",
+                  tile(listing, 37, 100 + 20*j, 16) != [rgb or white for rgb in small])
+            continue
+        check(d, f"Applications artwork for {profile}", icon == expected)
         if baseline:
             check(d, f"Old document icon in Dock for {profile}",
                   [white if rgb == dock_gray else rgb for rgb in actual] == note)
@@ -96,9 +111,10 @@ def run(d, baseline):
             check(d, f"List artwork for {profile}",
                   tile(listing, 37, 100 + 20*j, 16) == [rgb or white for rgb in small])
     # Only the bottom-left 10x10 pixels may change for the alias arrow.
+    target = tile(apps, 72 + 113*profiles.index("Photoshop"), 101)
     check(d, "Photoshop alias retains target artwork and adds a badge",
-          alias != expected and all(a == b or (k // 32 >= 22 and k % 32 < 10)
-                                    for k, (a, b) in enumerate(zip(alias, expected))))
+          alias != target and all(a == b or (k // 32 >= 22 and k % 32 < 10)
+                                  for k, (a, b) in enumerate(zip(alias, target))))
 
 
 if __name__ == "__main__":
