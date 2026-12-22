@@ -675,6 +675,10 @@ static int choose(Dlg *d)
 				d->error = "A folder has that name. Choose another name.";
 				return 0;
 			}
+			/* The file's own spelling: on a case-sensitive folder
+			 * "letter.txt" would be a second file beside
+			 * "Letter.txt", not the one the user agreed to replace */
+			snprintf(d->name, sizeof d->name, "%s", d->entries[i].name);
 			d->confirm = 1;
 			d->ui = (UiState){0};
 			return 0;

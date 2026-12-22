@@ -295,7 +295,7 @@ int main(int argc, char **argv)
 	enter();			/* a folder has that name */
 	assert(got.n == 4 && dlg());
 	key(8, 14); key(8, 14); key(8, 14); key(8, 14);
-	typing("Letter.txt");
+	typing("LETTER.txt");		/* the answer has the file's own spelling */
 	enter();
 	enter();			/* Replace is the default */
 	assert(got.n == 5 && got.replacing && !strcmp(got.rel, "Letter.txt"));
