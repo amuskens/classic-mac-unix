@@ -442,6 +442,8 @@ m68k:68030`), and they run in every macbox test above.
 | `MACBOX_PERSONALITY=0` / `nomacpers` | on | everything by SIGILL, as before |
 | `MACBOX_FAST_TP=0` | on | macbox's threads read their thread pointer with `get_thread_area` again (fast_tp.h) |
 | `seccomp.fast_cache=0` (kernel) | on | sandboxed system calls take the full seccomp entry path again (patch 0113) |
+| `m68k_sysexit_sched=always` (kernel) | off | `schedule()` after every system call with exit work, as before patch 0112 ([sched-overhead.md](sched-overhead.md)) |
+| `sched_pelt=on` (kernel) | off | keep PELT load averages, as before patch 0114 |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
