@@ -16,6 +16,8 @@ CPU=${CPU:-7450_v2.1}
 PLUGIN=${PLUGIN:-$D/privprof.dylib}
 mkdir -p "$WORK"
 : "${BASE:?set BASE to the guest disk image}"
+case $BASE in /*) ;; *) BASE=$PWD/$BASE;; esac
+case ${BASE2:-/} in /*) ;; *) BASE2=$PWD/$BASE2;; esac
 rm -f "$WORK/sys-ov.qcow2"
 qemu-img create -q -f qcow2 -b "$BASE" -F "$(qemu-img info --output=json "$BASE" | sed -n 's/.*"format": "\([a-z0-9]*\)".*/\1/p' | head -1)" "$WORK/sys-ov.qcow2"
 DRIVES="-drive file=$WORK/sys-ov.qcow2,if=ide,format=qcow2"

@@ -25,7 +25,8 @@
  *   siteiv=<s>     seconds between site dumps (default 30)
  *   tbprof=on|off  count supervisor TB executions per start PC (default on)
  *   rdtb=on|off    read the guest timebase into each .tot line (default off;
- *                  the register read returned all ones on QEMU 11.1.2)
+ *                  makes every privileged-insn callback request register
+ *                  access, which is slower)
  *   thrm=on|off    emulate THRM1-3 (default on)
  *   align=on|off   count misaligned accesses (default off; slows the guest)
  *   check=on|off   read MSR in every callback and compare with the
@@ -125,6 +126,11 @@ static uint32_t rd32(struct qemu_plugin_register *r)
     g_byte_array_set_size(rbuf, 0);
     int n = qemu_plugin_read_register(r, rbuf);
     if (n <= 0 && rbuf->len == 0) {
+        static bool warned;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "privprof: register read failed (callback without register access?)\n");
+        }
         return 0xffffffff;
     }
     uint32_t v = 0;
@@ -617,7 +623,7 @@ static void tb_trans2(struct qemu_plugin_tb *tb, void *ud0)
             continue;
         }
         qemu_plugin_register_vcpu_insn_exec_cb(
-            in, priv_cb, check ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS,
+            in, priv_cb, (check || rdtb) ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS,
             s);
     }
 }

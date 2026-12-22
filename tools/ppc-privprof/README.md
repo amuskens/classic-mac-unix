@@ -57,7 +57,7 @@ Output, for `out=PREFIX`:
 | `tbprof=on\|off` | on | Supervisor translation block profile |
 | `thrm=on\|off` | on | Emulate THRM1-3 |
 | `align=on\|off` | off | Misalignment counts |
-| `rdtb=on\|off` | off | Add the guest timebase to each `.tot` line (the register read returned all ones on QEMU 11.1.2) |
+| `rdtb=on\|off` | off | Add the guest timebase to each `.tot` line (needs register access in every privileged-instruction callback, so it is slower; an earlier version read all ones because those callbacks had no register access) |
 | `check=on\|off` | off | Compare translation-time mode with MSR in every callback (slow) |
 
 ## Build and run
@@ -119,8 +119,8 @@ cost of serialising segment or BAT writes, cache, TLB and hash-table
 misses, and anything about a real 7450's exception latency. TCG does not
 trap `dcbz` on cache-inhibited memory or on alignment, and has no PR magic
 page (0xfffff000 is ROM under TCG), so patches that use it cannot be
-tested here. One run found 91% of benchmark exits to be SPRG/SRR/MSR
-moves under TCG, while the real G4 showed 2.4 times as many emulated
+tested here. One run found 91% of the benchmark's supervisor privileged
+instructions (each would be an exit under PR) to be SPRG/SRR/MSR moves under TCG, while the real G4 showed 2.4 times as many emulated
 exits per second as TCG predicted; counts per exception held, rates per
 second did not.
 

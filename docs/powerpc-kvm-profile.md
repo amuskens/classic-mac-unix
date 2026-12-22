@@ -14,9 +14,11 @@ Each figure is marked as measured on the G4, measured under TCG, or
 estimated. Treat every estimated score as a hypothesis, because it rests
 on a native MacBench score that has never been measured on this machine.
 
-Two changes that follow from this round are in their own branches and not
-described here as done: the desktop `dcbz` fix (`desktop/ppc-vram-fill`)
-and the KVM exit patch (`powerpc/kvm-pr-fewer-exits`).
+Two changes that follow from this round are planned as separate work and
+are not described here as done: the desktop `dcbz` fix (planned in
+`desktop/ppc-vram-fill`) and a KVM exit patch (planned in
+`powerpc/kvm-pr-fewer-exits`). Neither has been merged when this page was
+written.
 
 ## What was measured
 
@@ -65,7 +67,7 @@ Guest exceptions per second by vector (TCG):
 
 The supervisor 0x700 events pair one to one with the idle `sc` at
 nanokernel address 0xf2412c, and their source attribution is uncertain.
-A dash means the vector was not among those the profile listed. There was no 0x300, 0x400 or 0x600 in steady state. The `twui` traps
+A dash means the vector was not among those the profile listed. There was no 0x300 or 0x400 in steady state, and TCG raises no 0x600 (alignment). The idle Finder also took about 33 external interrupts (0x500) per second, which the table omits. The `twui` traps
 come from 0x6806e8c0 and 0x6806e8c4, the 68k emulator's call into the
 nanokernel.
 
@@ -186,7 +188,7 @@ below are after independent review, and are estimates.
    is inferred. 1 day; hypercall 2-3 days.
 5. **Light exits for what item 1 cannot remove.** (a) A real-mode fast
    path in the exit trampoline for SPRG, SRR and `mfmsr`: alone 1400-1800
-   (+15-28%), nearly redundant after item 1, and the fallback if no safe
+   (the synthesis gave +15-28%, which does not match these scores against today's 1028 (+36-75%); the base of that percentage is unclear), nearly redundant after item 1, and the fallback if no safe
    magic page address exists; 3-5 days, high risk. (b) A sequence patch of
    the nanokernel's `ori rX,16; mtmsr; isync; lwz r27,0(r10); mtmsr;
    isync` DR window (0xf13300-0xf13314) into one trapping operation, about
@@ -213,7 +215,7 @@ below are after independent review, and are estimates.
    desktop fills VRAM with white, 64,800 traps and about 65-160 ms per
    full-screen fill, from glibc `memset` using `dcbz` on cache-inhibited
    VRAM emulated in `align.c:349-353`. A framebuffer-aware fill at one
-   choke point fixes it (15 to 30 lines); that fix is in
+   choke point fixes it (15 to 30 lines); that fix is planned in
    `desktop/ppc-vram-fill`. Also: cap viewer FramebufferUpdateRequest and
    send none while hidden; a shared-memory display backend (5-15 ms per
    full frame); build flags `-mcpu=750 -mtune=7450 -O2` with an AltiVec
@@ -235,7 +237,7 @@ Not worth doing: a sid-map thrash fix (about 0%), MMIO and interrupt exits
 OpenBIOS PIO (5 to 12 s per cold boot only), and a timebase-jump theory for
 the 578 run, which does not fit a steady slowdown.
 
-The KVM exit patch for items 2 and 3 is in `powerpc/kvm-pr-fewer-exits`.
+A KVM exit patch is planned in `powerpc/kvm-pr-fewer-exits`; which of these items it covers is not decided.
 
 ## How far toward 80 to 90% of native
 
