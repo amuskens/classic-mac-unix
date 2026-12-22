@@ -150,8 +150,11 @@ The run goes through these steps:
    highest Mac code share in steps 0 to 14. The test starts in the first
    step that reaches half of it. That step is partly the dialog closing
    and, in a minimised test, desk's minimise animation, so the window
-   starts one step later. The window ends at the first of two steps in a
-   row below half, searched from two steps after the start. On the 030 at
+   starts one step later. The window ends after the last two steps in a
+   row at half or above. It is not the first drop below half: a slow test
+   (score about 0.02, out/snow-bench/host-quiet) dips for several steps in
+   the middle or runs in bursts, and the first drop would keep only 5 of
+   its 40 steps. A single busy step in the idle tail does not count. On the 030 at
    2 s steps that gives steps 4-8 minimised and steps 3-7 visible (10 s of
    a 12 s test). A visible test also ends at the step before the result
    is on screen, if that comes first. QuickDraw (Graphics) tests use the

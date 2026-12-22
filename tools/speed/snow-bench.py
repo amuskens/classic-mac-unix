@@ -1223,9 +1223,12 @@ def cpu_step_window(tl, horizon=15):
     (the test starts within them on every machine measured). The test
     starts in the first step at REF/2 or above; that step is part dialog
     close or (minimised test) desk's minimise animation, so the window
-    starts one step later. It ends at the first of two steps in a row
-    below REF/2, searched from two steps after the start: after it,
-    Speedometer draws the scores and waits.
+    starts one step later. It ends after the last pair of steps in a row
+    at REF/2 or above: after it, Speedometer draws the scores and waits.
+    A slow test (a busy share near 0.1, a score near 0.02) can dip below
+    half for several steps in the middle (out/snow-bench/host-quiet), so
+    the end is not the first drop; a single busy step in the idle tail
+    does not count either. Without such a pair, the end is the first drop.
 
     An earlier rule took REF as the median of steps 4-14. When the test is
     busy for only 6 of them the median lands on a transition step, and
@@ -1238,9 +1241,9 @@ def cpu_step_window(tl, horizon=15):
     half = 0.5 * ref
     rise = next(i for i, v in enumerate(tl) if v >= half)
     first = min(rise + 1, len(tl) - 1)
-    end = next((i for i in range(first + 2, len(tl) - 1)
-                if tl[i] < half and tl[i + 1] < half), None)
-    return first, end
+    pairs = [j for j in range(max(first, 1), len(tl)) if tl[j] >= half and tl[j - 1] >= half]
+    end = pairs[-1] + 1 if pairs else next((i for i in range(first + 1, len(tl)) if tl[i] < half), len(tl))
+    return first, (end if end < len(tl) else None)
 
 
 def analyse_test(work, d, res, a):

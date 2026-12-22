@@ -87,6 +87,24 @@ SLOW = [0.01, 0.02, 0.0, 0.04, 0.02, 0.03] + [0.1, 0.1, 0.09, 0.11, 0.12, 0.09] 
 f, e = sb.cpu_step_window(SLOW)
 check((f, e) == (7, 42), f"slow test: steps 7-41, {(f, e)}")
 
+# Slow, noisy tests (out/snow-bench/host-quiet, scores 0.014-0.023): the
+# share dips below half for several steps in the middle of the test, or
+# comes in bursts. The window must run to the last busy steps, not stop at
+# the first dip (the first-drop rule gave steps 7-11 of a test that runs to
+# step 45). A lone busy step in the idle tail does not extend it.
+DIPS = [0.01, 0.02, 0.02, 0.03, 0.01, 0.02, 0.06, 0.11, 0.10, 0.09, 0.10, 0.05, 0.05, 0.05, 0.06, 0.05,
+        0.05, 0.04, 0.08, 0.07, 0.09, 0.10, 0.09, 0.10, 0.10, 0.09, 0.10, 0.08, 0.11, 0.10, 0.09, 0.12,
+        0.09, 0.08, 0.10, 0.08, 0.07, 0.09, 0.09, 0.09, 0.10, 0.08, 0.10, 0.09, 0.09, 0.06, 0.01, 0.02,
+        0.01, 0.01, 0.01, 0.01, 0.01]  # sshwatch-b60, visible
+check(sb.cpu_step_window(DIPS) == (7, 46), f"slow test with a long dip: steps 7-45, {sb.cpu_step_window(DIPS)}")
+BURSTS = [0.01, 0.01, 0.01, 0.01, 0.03, 0.02, 0.01, 0.0, 0.0, 0.0, 0.02, 0.06, 0.16, 0.16, 0.17, 0.12,
+          0.0, 0.0, 0.0, 0.0, 0.0, 0.11, 0.15, 0.18, 0.17, 0.15, 0.04, 0.0, 0.0, 0.0, 0.0, 0.01, 0.15,
+          0.18, 0.15, 0.16, 0.14, 0.0, 0.0, 0.0, 0.0, 0.01, 0.05, 0.17, 0.17, 0.17, 0.16, 0.13, 0.0,
+          0.0, 0.0, 0.0]  # sshwatch, minimised: the test runs in bursts
+check(sb.cpu_step_window(BURSTS) == (13, 48), f"test in bursts: steps 13-47, {sb.cpu_step_window(BURSTS)}")
+TAIL = START3[:11] + [0.05, 0.06, 0.3, 0.05, 0.06] + IDLE  # one busy step in the idle tail
+check(sb.cpu_step_window(TAIL) == (4, 9), f"a lone busy step in the tail: steps 4-8, {sb.cpu_step_window(TAIL)}")
+
 # The two visible starts seen in comb-xlt (old rule: step 2 or 3).
 XLT2 = [0.04, 0.06, 0.21, 0.34, 0.34, 0.31, 0.33, 0.33, 0.30, 0.33, 0.35, 0.32, 0.13, 0.05, 0.05, 0.13, 0.04]
 XLT3 = [0.03, 0.06, 0.07, 0.31, 0.33, 0.34, 0.31, 0.33, 0.35, 0.33, 0.34, 0.34, 0.28, 0.04, 0.06, 0.14, 0.03]
