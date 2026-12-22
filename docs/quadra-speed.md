@@ -19,6 +19,10 @@ python3 scripts/precache-quadra.py --kernel "$d/vmlinux" \
     "$d/cold.hda" "$d/HD30_512.hda"
 ```
 
+Patches 0112 and 0114 cut the scheduler's cost under MacBox on both
+profiles; [scheduler overhead](sched-overhead.md) has the figures, their
+switches and a one-session Quadra test plan.
+
 Changing the desktop and MacBox over SSH tests only userland. Booting
 the new HDA also tests the 040 kernel, including the assembly fast paths
 for moving the status register to and from D0 through D5.
