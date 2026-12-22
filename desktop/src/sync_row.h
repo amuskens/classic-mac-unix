@@ -45,6 +45,38 @@ static inline void copy_indexed_rows(const uint8_t *src, uint8_t *dst, int width
 	}
 }
 
+/* Fill n bytes of cache-inhibited memory (a PowerPC frame buffer) with
+ * c, using byte stores up to a word boundary, then aligned word stores,
+ * then bytes. glibc's PowerPC memset clears 32-byte runs of zero with
+ * dcbz, which takes an alignment trap on cache-inhibited pages; this
+ * never issues dcbz. The barrier stops the compiler from turning the
+ * loop back into a call to memset. Plain C, for every CPU, so the host
+ * and user-mode QEMU tests run it; only PowerPC selects it (gfx.h). */
+static inline void fill_uncached(uint8_t *dst, uint8_t c, size_t n)
+{
+	typedef uint32_t u32_alias __attribute__((may_alias));
+	while (n && ((uintptr_t)dst & 3)) {
+		*dst++ = c;
+		n--;
+		__asm__ volatile("" : : "r"(dst) : "memory");
+	}
+	uint32_t v = c * 0x01010101u;
+	u32_alias *q = (u32_alias *)dst;
+	for (; n >= 32; n -= 32, q += 8) {
+		q[0] = v; q[1] = v; q[2] = v; q[3] = v;
+		q[4] = v; q[5] = v; q[6] = v; q[7] = v;
+		__asm__ volatile("" : : "r"(q) : "memory");
+	}
+	for (; n >= 4; n -= 4) {
+		*q++ = v;
+		__asm__ volatile("" : : "r"(q) : "memory");
+	}
+	for (dst = (uint8_t *)q; n; n--) {
+		*dst++ = c;
+		__asm__ volatile("" : : "r"(dst) : "memory");
+	}
+}
+
 /* One visible indexed span, disjoint buffers, first = last = -1 on entry.
  * Damage is inclusive and rounded to changed 16-byte groups, then 4-byte
  * words and individual trailing bytes. See docs/desktop-portability.md. */

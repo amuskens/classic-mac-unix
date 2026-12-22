@@ -83,10 +83,19 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
         # With only M68040 configured, arch/m68k selects -m68040 and
         # compiles out 030 MMU paths. Keep LC040 software FP support.
         sed -e 's/^CONFIG_M68030=y$/CONFIG_M68030=n/' \
+            -e 's/^CONFIG_HZ=.*$/CONFIG_HZ=100/' \
             -e 's/^CONFIG_CC_OPTIMIZE_FOR_SIZE=y$/CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y/' \
             -e '/^CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE=/d' \
             "$KFRAG" > "$WORK/kernel.fragment.quadra"
         KFRAG=$WORK/kernel.fragment.quadra
+    fi
+    # M68K_HZ=N: the kernel's tick rate instead of the profile's (portable
+    # 60, quadra 100; docs/performance-030.md "A 60 Hz kernel tick").
+    if [ -n "${M68K_HZ:-}" ]; then
+        case "$M68K_HZ" in *[!0-9]*) echo "M68K_HZ must be a number" >&2; exit 2 ;; esac
+        sed -e '/^CONFIG_HZ=/d' "$KFRAG" > "$WORK/kernel.fragment.hz"
+        echo "CONFIG_HZ=$M68K_HZ" >> "$WORK/kernel.fragment.hz"
+        KFRAG=$WORK/kernel.fragment.hz
     fi
     if [ -n "${KERNEL_EXTRA:-}" ] && [ -f "$SRC/$KERNEL_EXTRA/fragment" ]; then
         cat "$KFRAG" "$SRC/$KERNEL_EXTRA/fragment" > "$WORK/kernel.fragment.test"

@@ -23,6 +23,13 @@
 #       (second button, inverted) reads 1 as on a real mouse. Snow left it
 #       0, which Linux's adbhid reports as BTN_MIDDLE held down: the
 #       desktop then ignored every left click in --se30-live sessions.
+#   patches/snow_core-adb-transceiver.patch  The Mac II ADB transceiver
+#       (SE/30, II family) as the real one behaves: it autopolls the last
+#       Talk R0 device by itself and interrupts the host only when a device
+#       has data or asserts SRQ. Snow clocked a byte into the VIA shift
+#       register every 3 ms in shift-in mode, about 300 ADB interrupts a
+#       second at idle. SNOW_ADB_MODEL=legacy at run time restores that
+#       (docs/snow-bench.md).
 #
 # PROFILER=1 adds patches/snow_core-profiler.patch,
 # patches/snow_core-profiler_linux.patch and patches/snow_core-pc-count.patch
@@ -75,6 +82,9 @@ if ! grep -q 'snow_core-scc-rx-ip' "$out/snow/core/src/mac/scc.rs"; then
 fi
 if ! grep -q 'BFEXTU must not read beyond' "$out/snow/core/src/cpu_m68k/cpu.rs"; then
     (cd "$out/snow" && patch -p1 < "$here/patches/snow_core-bfextu.patch")
+fi
+if ! grep -q 'snow_core-adb-transceiver' "$out/snow/core/src/mac/via.rs"; then
+    (cd "$out/snow" && patch -p1 < "$here/patches/snow_core-adb-transceiver.patch")
 fi
 features=()
 if [ "$PROFILER" = 1 ]; then

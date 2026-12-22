@@ -1,0 +1,26 @@
+Subject: [PATCH] m68k: mac: quadra-pcm keeps a longer lead below 100 Hz
+
+The closed-loop feed of patch 0097 tops the ASC FIFO up to lead_samples
+(768 by default, 35 ms at 22050 Hz) on every timer tick.  The next run
+comes a jiffy later.  At HZ=100 a jiffy drains 220 samples and a run may
+come 25 ms late before the FIFO runs dry.  At HZ=60 a jiffy drains 368,
+which leaves only 18 ms.
+
+Below 100 Hz, start with LEAD_MAX (960 samples, 43.5 ms; the FIFO holds
+1024): 27 ms of slack, about what 100 Hz has today.  The latency of the
+sound rises by 9 ms.  lead_samples stays a writable module parameter.
+---
+--- a/arch/m68k/mac/quadra_pcm.c
++++ b/arch/m68k/mac/quadra_pcm.c
+@@ -61,7 +61,10 @@
+ #define LEAD_MAX 960
+ #define FIFO_SIZE 1024
+ static int feed_mode = 1;
+-static unsigned int lead_samples = 768;
++/* A run tops the FIFO up to the lead; the next run comes a jiffy later.
++ * At HZ=100 768 samples leave 25 ms for a late run. A jiffy at HZ=60
++ * drains 368 samples, so take LEAD_MAX there: 27 ms of slack. */
++static unsigned int lead_samples = HZ < 100 ? LEAD_MAX : 768;
+ module_param(feed_mode, int, 0644);
+ module_param(lead_samples, uint, 0644);
+ 

@@ -1,0 +1,111 @@
+Subject: [PATCH] timekeeping: accumulate a single tick without the doubling loop
+
+__timekeeping_advance() works out a shift for logarithmic_accumulation()
+on every call: two ilog2()s of 64-bit values, a call to
+ntp_tick_length() for maxshift, then a loop whose body shifts 64-bit
+values by a variable count.  That is for NO_HZ, which may have many
+ticks to catch up on.  A periodic tick, and a NO_HZ tick that was not
+late, has exactly one cycle_interval to accumulate, and then the loop
+makes one logarithmic_accumulation() with shift 0 (a shift of 1
+accumulates nothing while offset < 2 * cycle_interval).
+
+Make that call directly when offset - cycle_interval < cycle_interval,
+with logarithmic_accumulation() inlined so the constant shift folds
+away.  The result is the same as before; only the work to get there is
+less.  An offset below one interval (TK_ADV_FREQ) wraps around to a
+large value, takes the loop, and the loop does nothing, as before.
+
+On a 32-bit CPU the 64-bit arithmetic is the cost of this function.  On
+a 68030 (Snow's SE/30 model, HZ=100, periodic tick) it took about 2.7%
+of all cycles; see docs/performance-030.md for the figures with this
+patch.
+
+timekeeping_tick_fastpath=0 on the command line, or 0 in
+/sys/module/kernel/parameters/timekeeping_tick_fastpath, sends every
+tick through the loop again.
+
+---
+diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -2289,8 +2289,8 @@
+  *
+  * Returns the unconsumed cycles.
+  */
+-static u64 logarithmic_accumulation(struct timekeeper *tk, u64 offset,
+-				    u32 shift, unsigned int *clock_set)
++static __always_inline u64 logarithmic_accumulation(struct timekeeper *tk, u64 offset,
++						    u32 shift, unsigned int *clock_set)
+ {
+ 	u64 interval = tk->cycle_interval << shift;
+ 	u64 snsec_per_sec;
+@@ -2322,6 +2322,15 @@
+ 
+ 	return offset;
+ }
++
++/*
++ * timekeeping_tick_fastpath=0 on the command line (or 0 written to
++ * /sys/module/kernel/parameters/timekeeping_tick_fastpath) sends every
++ * tick through the doubling loop again.  The result is the same either
++ * way; the switch is there to measure the difference.
++ */
++static bool tk_tick_fastpath __read_mostly = true;
++core_param(timekeeping_tick_fastpath, tk_tick_fastpath, bool, 0644);
+ 
+ /*
+  * timekeeping_advance - Updates the timekeeper to the current time and
+@@ -2348,22 +2357,38 @@
+ 		return false;
+ 
+ 	/*
+-	 * With NO_HZ we may have to accumulate many cycle_intervals
+-	 * (think "ticks") worth of time at once. To do this efficiently,
+-	 * we calculate the largest doubling multiple of cycle_intervals
+-	 * that is smaller than the offset.  We then accumulate that
+-	 * chunk in one go, and then try to consume the next smaller
+-	 * doubled multiple.
++	 * A periodic tick, or a NO_HZ tick that was not late, has exactly
++	 * one cycle_interval to accumulate.  The loop below would make one
++	 * logarithmic_accumulation() with shift 0 for it (a shift of 1
++	 * accumulates nothing while offset < 2 * cycle_interval).  Make
++	 * that call directly: with the shift a constant, the 64-bit shifts
++	 * by a variable count, the ilog2()s and the ntp_tick_length() call
++	 * for maxshift drop out, which matters on a 32-bit CPU.  An offset
++	 * below one interval (TK_ADV_FREQ) wraps to a large value and takes
++	 * the loop, which then does nothing, as before.
+ 	 */
+-	shift = ilog2(offset) - ilog2(tk->cycle_interval);
+-	shift = max(0, shift);
+-	/* Bound shift to one less than what overflows tick_length */
+-	maxshift = (64 - (ilog2(ntp_tick_length(tk->id)) + 1)) - 1;
+-	shift = min(shift, maxshift);
+-	while (offset >= tk->cycle_interval) {
+-		offset = logarithmic_accumulation(tk, offset, shift, &clock_set);
+-		if (offset < tk->cycle_interval<<shift)
+-			shift--;
++	if (likely(tk_tick_fastpath &&
++		   offset - tk->cycle_interval < tk->cycle_interval)) {
++		offset = logarithmic_accumulation(tk, offset, 0, &clock_set);
++	} else {
++		/*
++		 * With NO_HZ we may have to accumulate many cycle_intervals
++		 * (think "ticks") worth of time at once. To do this
++		 * efficiently, we calculate the largest doubling multiple of
++		 * cycle_intervals that is smaller than the offset.  We then
++		 * accumulate that chunk in one go, and then try to consume
++		 * the next smaller doubled multiple.
++		 */
++		shift = ilog2(offset) - ilog2(tk->cycle_interval);
++		shift = max(0, shift);
++		/* Bound shift to one less than what overflows tick_length */
++		maxshift = (64 - (ilog2(ntp_tick_length(tk->id)) + 1)) - 1;
++		shift = min(shift, maxshift);
++		while (offset >= tk->cycle_interval) {
++			offset = logarithmic_accumulation(tk, offset, shift, &clock_set);
++			if (offset < tk->cycle_interval<<shift)
++				shift--;
++		}
+ 	}
+ 
+ 	/* Adjust the multiplier to correct NTP error */

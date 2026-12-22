@@ -285,6 +285,8 @@ static int fb_init(const char *dev)
 		LOG("fb mmap: %s", strerror(errno));
 		return -1;
 	}
+	/* PowerPC maps it cache-inhibited: fills there avoid dcbz (gfx.h) */
+	gfx_set_uncached(fb_map, fb_map_len);
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
 	if (fb_bpp == 8 && !display.gray && !display.console) {
 		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
@@ -2806,7 +2808,7 @@ void plat_energy(int level)
 		else {
 			energy_blank = 0;
 			uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
-			if (wm_rgb) memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
+			if (wm_rgb) gfx_memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
 			else if (shadow) {
 				/* One black row, read for every row of the screen. */
 				uint8_t *row = malloc(screen.w);

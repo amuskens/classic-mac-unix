@@ -76,7 +76,7 @@ it finds a sample it did not ask for, and when the log has reached the
 
 It prints Mac Ticks and the tick thread's heartbeat per second, each
 against the nominal 60.15, and the kernel's timer interrupt rate against
-100. Ticks are credited only from periods the tick thread has counted
+its tick rate (100, or 60 for the portable kernel). Ticks are credited only from periods the tick thread has counted
 (with the [tick signal](#the-tick-signal), the periods its handler has
 counted), so Ticks can lag the heartbeat by a few counts and can never
 pass it.
