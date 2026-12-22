@@ -16,6 +16,13 @@
  * link in the share cannot lead the dialog anywhere else, and it lists no
  * symbolic links or devices. The answer is a path relative to the shared
  * folder that the user picked; macbox finds the Mac's file from it.
+ *
+ * History: the dialog remembers, for each Mac and application, the folder
+ * and the file of the last choice, and keeps that in the user's home
+ * (plat_file_history). The next dialog of that application starts there
+ * with the file selected, unless the Mac names a start folder of its own.
+ * Without either it starts at the top of the shared folder, the part of
+ * the user's home the Mac can reach.
  */
 #define _GNU_SOURCE
 #include "filedialog.h"
@@ -60,6 +67,7 @@ typedef struct Dlg {
 	char root[DESK_FILE_REL];
 	char rel[DESK_FILE_REL];	/* the folder shown, relative to root */
 	char prompt[128], name[32];
+	char app[32];		/* the application's name: the history's key */
 	Entry entries[MAX_ENTRIES];
 	const char *names[MAX_ENTRIES];
 	int count, first, selected;
@@ -124,6 +132,125 @@ int fdlg_rel_ok(const char *rel)
 static uint32_t be32(const unsigned char *p)
 {
 	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* ------------------------------------------------------------ history
+ * One line for each Mac and application, the newest first:
+ *   ROOT <tab> APPLICATION <tab> FOLDER <tab> NAME <newline>
+ * ROOT is the Mac's shared folder, FOLDER is relative to it (empty: the
+ * top) and NAME is the file chosen there. The text is the user's own file,
+ * so nothing in it is believed: a folder must pass fdlg_rel_ok and is
+ * opened like any other, and a name only selects a row that is listed. */
+
+#define HIST_LINES 16
+#define HIST_TEXT 4096		/* the whole file, at most */
+
+static char hist[HIST_TEXT + 1];
+static int hist_loaded;
+
+static void hist_load(void)
+{
+	if (hist_loaded)
+		return;
+	hist_loaded = 1;
+	int n = plat_file_history(hist, HIST_TEXT, 0);
+	hist[n > 0 && n <= HIST_TEXT ? n : 0] = 0;
+	n = strlen(hist);
+	while (n > 0 && hist[n - 1] != '\n')
+		n--;		/* whole lines only */
+	hist[n] = 0;
+}
+
+/* The fields of the line at P. Returns the next line, NULL at the end.
+ * len[0] is 0 for a line that is not one of ours. */
+static const char *hist_next(const char *p, const char *f[4], size_t len[4])
+{
+	const char *end = strchr(p, '\n');
+	if (!end)
+		return NULL;
+	int i;
+	for (i = 0; i < 4; i++) {
+		const char *t = i < 3 ? memchr(p, '\t', end - p) : end;
+		if (!t)
+			break;
+		f[i] = p;
+		len[i] = t - p;
+		p = t + 1;
+	}
+	if (i < 4)
+		len[0] = 0;
+	return end + 1;
+}
+
+static int hist_is(const char *const f[4], const size_t len[4], const char *root, const char *app)
+{
+	return len[0] && len[0] == strlen(root) && !memcmp(f[0], root, len[0]) &&
+	       len[1] == strlen(app) && !memcmp(f[1], app, len[1]);
+}
+
+/* The last choice of APP in the Mac that shares ROOT: its folder in REL
+ * (DESK_FILE_REL bytes) and its name in NAME (256 bytes). 0 if none. */
+static int hist_find(const char *root, const char *app, char *rel, char *name)
+{
+	const char *f[4];
+	size_t len[4];
+	hist_load();
+	for (const char *p = hist; (p = hist_next(p, f, len)) != NULL; ) {
+		if (!hist_is(f, len, root, app))
+			continue;
+		if (len[2] >= DESK_FILE_REL || len[3] > 255)
+			return 0;
+		memcpy(rel, f[2], len[2]);
+		rel[len[2]] = 0;
+		memcpy(name, f[3], len[3]);
+		name[len[3]] = 0;
+		return fdlg_rel_ok(rel);
+	}
+	return 0;
+}
+
+/* No tabs, newlines or other control characters: it fits on a line */
+static int hist_plain(const char *s)
+{
+	for (; *s; s++)
+		if ((unsigned char)*s < 0x20 || *s == 0x7f)
+			return 0;
+	return 1;
+}
+
+/* APP chose NAME in the folder REL of the Mac that shares ROOT */
+static void hist_record(const char *root, const char *app, const char *rel, const char *name)
+{
+	static char next[HIST_TEXT + 1];
+	const char *f[4];
+	size_t len[4];
+	hist_load();
+	if (!hist_plain(root) || !hist_plain(app) || !hist_plain(rel) || !hist_plain(name))
+		return;
+	int n = snprintf(next, sizeof next, "%s\t%s\t%s\t%s\n", root, app, rel, name);
+	if (n <= 0 || n > HIST_TEXT)
+		return;
+	if (!strncmp(hist, next, n))
+		return;		/* the same as last time: nothing to write */
+	int lines = 1;
+	for (const char *p = hist, *q; (q = hist_next(p, f, len)) != NULL; p = q) {
+		if (!len[0] || hist_is(f, len, root, app))
+			continue;
+		if (lines == HIST_LINES || n + (q - p) > HIST_TEXT)
+			break;	/* the oldest are dropped */
+		memcpy(next + n, p, q - p);
+		n += q - p;
+		lines++;
+	}
+	next[n] = 0;
+	memcpy(hist, next, n + 1);
+	plat_file_history(hist, n, 1);
+}
+
+void fdlg_history_forget(void)
+{
+	hist_loaded = 0;
+	hist[0] = 0;
 }
 
 /* ------------------------------------------------- reading a folder */
@@ -475,6 +602,10 @@ static void draw(Dlg *d)
 
 static void finish(Dlg *d, int status, int replacing, uint32_t type, const char *rel)
 {
+	if (status == DESK_FILE_OK) {
+		const char *name = strrchr(rel, '/');
+		hist_record(d->root, d->app, d->rel, name ? name + 1 : rel);
+	}
 	plat_file_answer(d->cookie, d->id, status, replacing, type, rel);
 	Win *owner = d->owner, *w = d->win;
 	for (int i = 0; i < FDLG_MAX; i++)
@@ -700,13 +831,25 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 		if (d->name[0] && !fdlg_mac_name_ok(d->name))
 			d->name[0] = 0;
 	}
+	snprintf(d->app, sizeof d->app, "%s", ask->app);
 	d->last_click_row = -1;
-	if (!fdlg_rel_ok(ask->dir) || load(d, ask->dir) < 0) {
-		if (load(d, "") < 0) {
-			free(d);
-			return ENOENT;
-		}
+	/* Where to start: the folder the Mac names (Standard File's own, when
+	 * the application or an earlier dialog of this session set it), else
+	 * where this application last chose a file, else the top */
+	char last_rel[DESK_FILE_REL], last_name[256];
+	int known = hist_find(d->root, d->app, last_rel, last_name);
+	if (!(ask->dir[0] && fdlg_rel_ok(ask->dir) && load(d, ask->dir) == 0) &&
+	    !(known && last_rel[0] && load(d, last_rel) == 0) && load(d, "") < 0) {
+		free(d);
+		return ENOENT;
 	}
+	/* Open starts on the file chosen last, if it is still here */
+	for (int i = 0; known && d->kind == DESK_FILE_OPEN && !strcmp(d->rel, last_rel) && i < d->count; i++)
+		if (d->entries[i].usable && !strcmp(d->entries[i].name, last_name)) {
+			d->selected = i;
+			d->first = i >= LIST_ROWS_OPEN ? i - LIST_ROWS_OPEN / 2 : 0;
+			break;
+		}
 	d->W = 350;
 	d->H = ask->kind == DESK_FILE_SAVE ? 250 : 216;
 	uint8_t *buf = calloc(d->W, d->H);

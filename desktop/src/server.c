@@ -63,6 +63,7 @@
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
+static int user_file(const char *name, char *text, int size, int write);
 
 #define MAX_CLIENTS 16
 #define MAX_INPUTS 8
@@ -1829,6 +1830,13 @@ void plat_file_answer(void *cookie, uint32_t id, int status, int replacing, uint
 			    status == DESK_FILE_OK ? rel : "", status == DESK_FILE_OK ? "\"" : "");
 			file_answer_to(clients[i], id, status, replacing, type, rel);
 		}
+}
+
+/* Each application's last choice, kept in the user's home and read and
+ * written there as the user (user_file) */
+int plat_file_history(char *text, int size, int write)
+{
+	return user_file(".desk-file-history", text, size, write);
 }
 
 /* In the child that reads a folder for the dialog */

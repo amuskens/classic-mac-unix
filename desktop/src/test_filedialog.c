@@ -50,6 +50,28 @@ void plat_file_answer(void *cookie, uint32_t id, int status, int replacing, uint
 static int deny_user;
 int plat_file_user(void) { return deny_user; }
 
+/* The history file in the user's home */
+static char saved[4097];
+static int saved_len = -1, saves;
+int plat_file_history(char *text, int size, int write)
+{
+	if (!write) {
+		if (saved_len < 0 || saved_len > size) return -1;
+		memcpy(text, saved, saved_len);
+		return saved_len;
+	}
+	assert(size >= 0 && size <= 4096);
+	memcpy(saved, text, size);
+	saved[saved_len = size] = 0;
+	saves++;
+	return 0;
+}
+static void history(const char *text)
+{
+	saved_len = snprintf(saved, sizeof saved, "%s", text);
+	fdlg_history_forget();
+}
+
 static char root[256];
 static Win *mac;
 static int cookie;
@@ -219,6 +241,7 @@ int main(int argc, char **argv)
 	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("Inside.txt"));
 	key(27, 1);
 	assert(got.n == 3 && got.status == DESK_FILE_CANCELLED && !dlg());
+	history("");			/* (no earlier choice to fall back on) */
 	a = ask(DESK_FILE_OPEN, "linkdir");
 	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
 		"A folder name longer than thirty-one bytes,-colon:name.txt,Docs,Letter.txt,notes,photo.jpg"));
@@ -296,6 +319,104 @@ int main(int argc, char **argv)
 	fdlg_event(w, &close);
 	assert(got.n == 7 && got.status == DESK_FILE_CANCELLED && !dlg());
 	wm_free_server_window(w);	/* as the server does after DESK_EV_CLOSE */
+
+	/* History. The choices above were recorded: SimpleText's last was
+	 * Docs/New.txt, so its next dialog starts in Docs with that file
+	 * selected, and Return opens it. */
+	snprintf(p, sizeof p, "%s\tSimpleText\tDocs\tNew.txt\n", root);
+	assert(!strcmp(saved, p));
+	put("Docs/New.txt", "saved");
+	a = ask(DESK_FILE_OPEN, "");
+	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("Inside.txt,New.txt"));
+	if (argc > 1) shot(argv[1], "filedialog-history");
+	enter();
+	assert(got.n == 8 && !strcmp(got.rel, "Docs/New.txt"));
+	int before = saves;
+	/* another application has no history: the top of the shared folder */
+	a = ask(DESK_FILE_OPEN, "");
+	snprintf(a.app, sizeof a.app, "TeachText");
+	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
+		"A folder name longer than thirty-one bytes,-colon:name.txt,Docs,Letter.txt,notes,photo.jpg"));
+	typing("p");
+	enter();
+	assert(got.n == 9 && !strcmp(got.rel, "photo.jpg"));
+	/* the same choice again writes nothing; a new one is the first line */
+	assert(saves == before + 1);
+	snprintf(q, sizeof q, "%s\tTeachText\t\tphoto.jpg\n%s", root, p);
+	assert(!strcmp(saved, q));
+	/* a choice at the top is remembered too: photo.jpg is selected there */
+	a = ask(DESK_FILE_OPEN, "");
+	snprintf(a.app, sizeof a.app, "TeachText");
+	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	enter();
+	assert(got.n == 10 && !strcmp(got.rel, "photo.jpg") && saves == before + 1);
+	/* the Mac's own start folder comes before the history */
+	a = ask(DESK_FILE_OPEN, "A folder name longer than thirty-one bytes");
+	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing(""));
+	key(27, 1);
+	/* Save starts in the remembered folder and keeps the application's name */
+	a = ask(DESK_FILE_SAVE, "");
+	snprintf(a.name, sizeof a.name, "Copy.txt");
+	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("-Inside.txt,-New.txt"));
+	enter();
+	assert(got.n == 12 && !strcmp(got.rel, "Docs/Copy.txt"));
+	/* a cancelled dialog records nothing */
+	before = saves;
+	a = ask(DESK_FILE_OPEN, "");
+	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	key(27, 1);
+	assert(saves == before);
+	/* another Mac (another shared folder) does not see this one's history */
+	snprintf(p, sizeof p, "%s/Docs", root);
+	a = ask(DESK_FILE_OPEN, "");
+	assert(fdlg_open(&a, p, mac, &cookie) == 0 && listing("Inside.txt,New.txt"));
+	key(27, 1);
+	/* The file is the user's: a folder that is gone, a path out of the
+	 * shared folder, a link, a file that is gone and lines that are not
+	 * ours all start at the top or select nothing */
+	const char *bad[] = { "Gone\tx", "../..\tpasswd", "linkdir\tInside.txt", "Docs/Inside.txt\tx", "/etc\tpasswd" };
+	for (int i = 0; i < 5; i++) {
+		snprintf(q, sizeof q, "junk\n\t\t\n%s\tSimpleText\t%s\n", root, bad[i]);
+		history(q);
+		a = ask(DESK_FILE_OPEN, "");
+		assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
+			"A folder name longer than thirty-one bytes,-colon:name.txt,Docs,Letter.txt,notes,photo.jpg"));
+		key(27, 1);
+	}
+	snprintf(q, sizeof q, "%s\tSimpleText\tDocs\tGone.txt\n%s\tSimpleText\tDocs", root, root);
+	history(q);			/* the last line is cut short: ignored */
+	a = ask(DESK_FILE_OPEN, "");
+	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("Inside.txt,New.txt"));
+	enter();			/* the first file, as without a history */
+	assert(!strcmp(got.rel, "Docs/Inside.txt"));
+	/* a folder whose name does not fit on a line is not recorded */
+	folder("Docs/tab\tdir");
+	put("Docs/tab\tdir/In.txt", "x");
+	before = saves;
+	a = ask(DESK_FILE_OPEN, "");
+	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	typing("t");
+	enter();
+	enter();
+	assert(!strcmp(got.rel, "Docs/tab\tdir/In.txt") && saves == before);
+	/* only the newest 16 applications are kept, and never over 4096 bytes */
+	for (int i = 0; i < 20; i++) {
+		a = ask(DESK_FILE_OPEN, "");
+		snprintf(a.app, sizeof a.app, "App %d", i);
+		assert(fdlg_open(&a, root, mac, &cookie) == 0);
+		typing("l");
+		enter();
+	}
+	int lines = 0;
+	for (const char *c = saved; *c; c++) lines += *c == '\n';
+	assert(lines == 16 && strstr(saved, "\tApp 19\t\tLetter.txt\n") && strstr(saved, "\tApp 4\t") &&
+	       !strstr(saved, "\tApp 3\t") && !strstr(saved, "SimpleText"));
+	/* no file at all, and one that cannot be written: the dialog works */
+	saved_len = -1;
+	fdlg_history_forget();
+	a = ask(DESK_FILE_OPEN, "");
+	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	key(27, 1);
 
 	snprintf(p, sizeof p, "rm -rf %s", root);
 	system(p);

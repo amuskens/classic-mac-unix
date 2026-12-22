@@ -24,7 +24,8 @@
  *  record is filled in as Standard File would: sfGood, sfReplacing, the
  *  FSSpec and type for the System 7 calls, a working directory for the old
  *  ones; SFSaveDisk and CurDirStore remember the folder for the next
- *  dialog. A refusal, or a path the Mac cannot use, falls back to the
+ *  dialog. The desktop keeps each application's last choice as well, so a
+ *  newly started application begins there and not in its own folder. A refusal, or a path the Mac cannot use, falls back to the
  *  Mac's own dialog for this call: the stack is untouched until the end.
  *
  *  The trampoline (system heap, so a snapshot keeps it with the trap table):
@@ -297,13 +298,41 @@ static bool keeps_mac_dialog(void)
 	return false;
 }
 
+// The folder the running application's file is in (_GetFCBInfo on
+// CurApRefNum). False if the Mac does not say.
+static bool app_folder(int16 *vref, uint32 *dir)
+{
+	static uint8 fcb[128] __attribute__((aligned(4)));
+	memset(fcb, 0, sizeof fcb);
+	uint32 p = Host2MacAddr(fcb);
+	WriteMacInt16(p + 24, ReadMacInt16(0x900));	// ioRefNum: CurApRefNum
+	WriteMacInt16(p + 28, 0);			// ioFCBIndx: by reference number
+	M68kRegisters r;
+	memset(&r, 0, sizeof r);
+	r.a[0] = p;
+	r.d[0] = 8;
+	Execute68kTrap(0xa260, &r);			// _GetFCBInfo
+	if ((int16)r.d[0])
+		return false;
+	*vref = ReadMacInt16(p + 52);			// ioFCBVRefNum
+	*dir = ReadMacInt32(p + 58);			// ioFCBParID
+	return true;
+}
+
 // The start folder: Standard File's own (SFSaveDisk, CurDirStore) if it
-// is in the shared folder
+// is in the shared folder. A new application's is the folder it was
+// started from, which is no choice of the user's: then none is named, and
+// the desktop starts where this application last chose a file, or at the
+// top of the shared folder.
 static void start_folder(char *rel, size_t size)
 {
 	rel[0] = 0;
 	int16 vref = -(int16)ReadMacInt16(0x214);	// SFSaveDisk
 	uint32 dir = ReadMacInt32(0x398);		// CurDirStore
+	int16 app_vref;
+	uint32 app_dir;
+	if (app_folder(&app_vref, &app_dir) && app_vref == vref && app_dir == dir)
+		return;
 	if (!ExtFSHostPathForDir(vref, dir, rel, size))
 		rel[0] = 0;
 }

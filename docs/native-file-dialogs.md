@@ -54,7 +54,8 @@ application ──_Pack3──▶ trampoline (system heap)
   `DESK_FILE_ASK`: the kind, up to four types, the prompt and the default
   name, the application's name (for the title), and the start folder.
   The start folder is Standard File's own (`SFSaveDisk`, `CurDirStore`)
-  when it is in the shared folder.
+  when it is in the shared folder and is not just the folder the
+  application was started from (see "Where a dialog starts").
 * While the dialog is up, the trampoline calls `WaitNextEvent` with an
   empty event mask, so other applications keep running as they do under
   the Mac's own modal dialog. Nothing is popped from the stack until the
@@ -75,6 +76,43 @@ application ──_Pack3──▶ trampoline (system heap)
 
   It then sets `SFSaveDisk` and `CurDirStore`, so the next dialog starts in
   the same folder. Cancel gives `sfGood` false.
+
+### Where a dialog starts, and its history
+
+The desktop remembers each application's last choice: the folder, and the
+file opened or saved there. A dialog starts in the first of these that can
+be opened:
+
+1. The folder the Mac names, Standard File's own (`SFSaveDisk`,
+   `CurDirStore`). That is where the last dialog of this session ended,
+   the Mac's own dialogs included, or a folder the application set itself
+   (many set a document's folder before Save As). macbox names none when
+   it is the folder the application's own file is in (`_GetFCBInfo` on
+   `CurApRefNum`): a newly started application has that one, and the user
+   did not choose it.
+2. The folder of this application's last choice, from the history.
+3. The top of the shared folder, `~/Mac`: the part of the user's home
+   folder that the Mac can reach.
+
+When an Open dialog starts in the folder of the last choice, that file is
+selected, so Return opens it again. Save keeps the name the application
+gives.
+
+The history is `~/.desk-file-history` (0600), a text file with one line for
+each Mac and application, the newest first:
+
+```
+SHARED FOLDER <tab> APPLICATION <tab> FOLDER <tab> NAME
+```
+
+FOLDER is relative to the shared folder (empty for the top). The key is
+the shared folder and the application's name as `CurApName` gives it, so
+two Macs with different shared folders keep separate histories. The file
+holds at most 16 lines and 4096 bytes; the oldest lines go first. A choice
+whose folder or name has a tab or another control character is not
+recorded. The file is written when a dialog answers with a file, and only
+if the choice differs from the last one. Deleting it forgets everything;
+the desktop reads it once per session.
 
 ### What the dialog shows
 
@@ -111,6 +149,15 @@ untrusted (`docs/sandbox.md`):
   no empty names, at most 32 levels). A bad one, or one that cannot be
   opened, starts at the shared folder.
 * At most one dialog per Mac and four in all. Each Mac waits for its own.
+* The history is the user's file, so nothing in it is believed either. A
+  child with the user's credentials reads and writes it in the home
+  folder (`user_file`), without following a link. Its folder must be a
+  clean relative path and is opened below the shared folder like any
+  other; its name only selects a row the dialog lists anyway. The Mac
+  never sees the history: it only decides what the desktop draws. The
+  application's name in the key comes from the Mac, so one application
+  can start where another in the same Mac left off by taking its name,
+  which shows it nothing the dialog would not show it anyway.
 
 ### Turning it off
 
@@ -213,14 +260,21 @@ Installers need more than steps 1 to 3:
   extension types, refused links and pipes, the start folder (including a
   link and `../..`), type-select and double clicks, Save with Replace, a
   folder of the same name, bad default names, the close box, malformed
-  requests and a listing child that cannot become the user. It writes
-  `filedialog-open`, `-save` and `-replace` screenshots to the shots
-  folder.
+  requests and a listing child that cannot become the user. For the
+  history it checks the start folder and the selected file, that the
+  Mac's own start folder comes first, separate histories per application
+  and per Mac, what is written and when, the 16-line limit, and history
+  files that name a missing folder, a link, a path out of the shared
+  folder or nothing sensible. It writes `filedialog-open`, `-save`,
+  `-replace` and `-history` screenshots to the shots folder.
 * `tools/desktop/file-dialog-test.py` is the end-to-end test in QEMU. It
   needs `scripts/build.sh` and `tools/sfprobe/build.sh` first. SF Probe
   (`tools/sfprobe`) runs from Startup Items and makes six calls:
   `StandardGetFile`, `StandardPutFile`, `SFGetFile` (cancelled),
   `SFPutFile`, `StandardGetFile` with `'TEXT'`, and `CustomGetFile` (the
   Mac's own dialog). The test answers from the keyboard and checks each
-  reply and the files the application wrote. It boots with `showmac`, so
+  reply and the files the application wrote. The fifth call is answered
+  with Return alone, which opens the file saved by the fourth because the
+  history selects it, and the test reads `~/.desk-file-history` at the
+  end. It boots with `showmac`, so
   the console Mac's window is in front.

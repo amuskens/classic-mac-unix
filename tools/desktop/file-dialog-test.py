@@ -4,7 +4,8 @@ Boots the integrated desktop with a copy of the System 7.5.3 disk that has
 SF Probe (tools/sfprobe) in Startup Items. The probe makes six Standard File
 calls; the test answers each from the keyboard and checks what the
 application got back (the probe's log in the shared folder), what it wrote,
-and that the custom call kept the Mac's own dialog.
+that the custom call kept the Mac's own dialog, and that the last choice is
+remembered: selected in the next dialog and written to the user's history.
 
 From the repo root, after scripts/build.sh and tools/sfprobe/build.sh:
   python3 tools/desktop/file-dialog-test.py [--base images/system753.dsk]
@@ -80,9 +81,7 @@ try:
     check("SFPutFile asks the desktop", wait_dialog("Save", 2, "4-sfput"))
     d.key("ret")				# "Old Style"
     check("StandardGetFile with a type list", wait_dialog("Open", 3, "5-text"))
-    d.key("l")
-    time.sleep(1)
-    d.key("ret")				# Letter.txt
+    d.key("ret")				# "Old Style": the last choice is selected
     # 6: CustomGetFile: the Mac's own dialog, in the Mac's window
     time.sleep(8)
     d.screen("6-custom")
@@ -99,12 +98,20 @@ try:
           lines.get("2", ""))
     check("3 SFGetFile: cancelled", lines.get("3", "") == "3 SFGetFile good=0 name=- type=-", lines.get("3", ""))
     check("4 SFPutFile: Old Style", lines.get("4", "") == "4 SFPutFile good=1 name=Old Style", lines.get("4", ""))
-    check("5 StandardGetFile TEXT: Letter.txt", "good=1" in lines.get("5", "") and "name=Letter.txt type=TEXT" in lines.get("5", ""),
-          lines.get("5", ""))
+    check("5 StandardGetFile TEXT: Old Style, selected from the history",
+          "good=1" in lines.get("5", "") and "name=Old Style type=TEXT" in lines.get("5", ""), lines.get("5", ""))
     check("6 CustomGetFile: cancelled in the Mac's dialog", "6 CustomGetFile good=0" in lines.get("6", ""), lines.get("6", ""))
     check("the files the application wrote",
           d.sh(f"cat '{SHARE}/Probe Out' '{SHARE}/Old Style'").strip().splitlines() ==
           ["written by StandardPutFile", "written by SFPutFile"])
+    # The history: the user's own file in the home folder, one line for
+    # this Mac and application with its last choice
+    hist = d.sh("stat -c '%a %U' /home/mac/.desk-file-history; cat /home/mac/.desk-file-history")
+    d.note("== .desk-file-history:\n" + hist)
+    hl = hist.splitlines()
+    check("the history is the user's file (600 mac)", hl[:1] == ["600 mac"], hl[0] if hl else "")
+    check("the history holds the last choice",
+          len(hl) == 2 and hl[1].split("\t") == [SHARE, "SF Probe", "", "Old Style"], repr(hl[1:]))
     d.note("== desk.log (file dialogs):\n" + d.sh("grep -i 'file dialog' /run/desk/desk.log"))
 finally:
     d.note("== macbox (native file dialogs):\n" + d.sh("grep -h -e 'native file' -e _Pack3 /var/log/macbox.log 2>/dev/null | tail -20"))

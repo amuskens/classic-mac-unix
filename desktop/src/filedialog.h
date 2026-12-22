@@ -5,7 +5,9 @@
  * macbox sends DESK_FILE_ASK when a Mac application calls Standard File;
  * the server checks who asked and which folder that Mac shares, then calls
  * fdlg_open. The dialog answers through plat_file_answer exactly once,
- * unless fdlg_cancel or fdlg_owner_gone closes it first.
+ * unless fdlg_cancel or fdlg_owner_gone closes it first. It remembers each
+ * application's last choice (plat_file_history) and starts the next dialog
+ * there.
  */
 #ifndef DESK_FILEDIALOG_H
 #define DESK_FILEDIALOG_H
@@ -42,6 +44,13 @@ int fdlg_entries(const Win *owner, const char **names, int *usable, int max);
 
 /* Provided by the platform (server.c, or a test). */
 void plat_file_answer(void *cookie, uint32_t id, int status, int replacing, uint32_t type, const char *rel);
+/* The history of choices, a small text file in the session user's home.
+ * WRITE 0: read it into TEXT (SIZE bytes, at most 4096); the count, or -1
+ * if there is none. WRITE 1: replace it with the SIZE bytes of TEXT; 0 or
+ * -1. The platform does this with the user's credentials, not root's. */
+int plat_file_history(char *text, int size, int write);
+/* Read the history again at the next dialog (another user's session, tests). */
+void fdlg_history_forget(void);
 /* In the child that reads a folder: become the session's user. 0 on
  * success; the child exits without reading anything otherwise. */
 int plat_file_user(void);
