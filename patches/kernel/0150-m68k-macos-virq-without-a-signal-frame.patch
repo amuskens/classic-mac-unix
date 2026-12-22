@@ -188,7 +188,7 @@ index 45874d9..59ea434 100644
 +	/* from a system call: EINTR/restart and held-signal pauses */
 +	if (regs->orig_d0 >= 0 || regs->format != 0 || regs->stkadj ||
 +	    (regs->sr & (PS_S | SR_T1 | SR_T0)) ||
-+	    test_thread_flag(TIF_DELAYED_TRACE) || !vcpu)
++	    test_thread_flag(TIF_DELAYED_TRACE) || current->ptrace || !vcpu)
 +		goto fallback;
 +	timer = ksig->info.si_code == SI_TIMER;
 +

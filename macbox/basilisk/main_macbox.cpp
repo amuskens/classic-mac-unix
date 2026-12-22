@@ -180,6 +180,15 @@ static volatile uint32 tick_catchup;
 static uint8 last_xpram[XPRAM_SIZE];
 bool tick_inhibit = false;			// set by emul_op.cpp while the Mac is resetting
 
+// emul_op.cpp, on the Mac thread, around the Mac's reset. While it is set
+// sigirq_handler counts the tick but raises no flag, which the kernel's
+// virq does not know about: inhibit sends every SIG_IRQ to the handler.
+void MacboxTickInhibit(bool on)
+{
+	tick_inhibit = on;
+	__atomic_store_n(&macbox_virq.inhibit, on ? 1u : 0u, __ATOMIC_RELAXED);
+}
+
 static void sigill_handler(int sig, siginfo_t *si, void *uc);
 static void sigirq_handler(int sig, siginfo_t *si, void *uc);
 extern "C" void EmulOpTrampoline(void);
@@ -2450,7 +2459,7 @@ int main(int argc, char **argv)
 			macbox_virq.wake = (uint32)&sound_waiting;
 			macbox_virq.stack_limit = RAMBaseMac + RAMSize;
 			macbox_virq.max_periods = TickSignalCount(0, false).cap;
-			macbox_virq.inhibit = 0;
+			macbox_virq.inhibit = tick_inhibit;
 			virq_on = prctl(PR_M68K_MACOS, PR_M68K_MACOS_VIRQ, (unsigned long)&macbox_virq,
 			                SIG_IRQ, 0) == 0;
 			if (virq_on)
