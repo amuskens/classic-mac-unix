@@ -629,19 +629,31 @@ vT1CH does not clear the timer interrupt flag. The pool also mixes in the
 interrupted PC and credits one bit per 64 interrupts, so the quality
 needed is low. `mac_entropy=clock` turns it off.
 
-| image | visible | minimised | VIA clock reads/s (visible) |
-|---|---|---|---|
-| main 2771dbc | 0.149 | 0.154 | 803 |
-| + 0140 | 0.150 | 0.155 | 410 |
-| + 0140, `noirqdebug` on the command line | 0.154 | 0.158 | 399 |
+| image | visible | minimised | VIA clock reads/s (visible) | `mac_read_clk` (visible) |
+|---|---|---|---|---|
+| main 2771dbc | 0.149 | 0.154 | 803 | 1.13 % |
+| + 0140 | 0.150 | 0.155 | 410 | 0.77 % |
+| + 0140, `mac_entropy=clock` | 0.151 | 0.154 | 810 | 1.26 % |
+| main, `noirqdebug` | 0.151 | 0.156 | 810 | 1.14 % |
+| + 0140, `noirqdebug` | 0.154 | 0.158 | 399 | 0.67 % |
 
-0140 removes half the clock reads and 0.4 % of the cycles; the score
-moves by its resolution (+0.001). `noirqdebug` skips `note_interrupt()`,
-the spurious interrupt detector, for every interrupt (0.7 % of the
-cycles in the profile). The +2.7 % it showed is more than that profile
-share, so treat it as one n=1 run until it is repeated; it also turns off
-the "nobody cared" protection against a stuck interrupt line, so it is
-not on by default.
+0140 halves the clock reads and saves about 0.4 % of the cycles. That
+is below what the score resolves: the same 0140 kernel with the switch
+off scored 0.151, so images that differ only in their command line
+already move the score by ±0.002. The off switch works (810 reads a
+second again).
+
+`noirqdebug` skips `note_interrupt()`, the spurious interrupt detector,
+for every interrupt (0.7-0.8 % of the cycles). With 0140 the two
+together scored +0.005 visible and +0.004 minimised over main, about
+3 %, more than their profile shares add up to; read it as a gain of
+1-3 % until more images are measured. `noirqdebug` also turns off the
+"nobody cared" protection against a stuck interrupt line, so it is not
+on by default.
+
+Score divided by the Mac RAM code share stays at 0.43-0.51 in every
+image (0.445 main, 0.448 with 0140, visible), so no image has a broken
+clock.
 
 Why the tick itself is expensive: `__timekeeping_advance` is about 880
 instructions of straight-line code with 64-bit arithmetic (no libgcc
