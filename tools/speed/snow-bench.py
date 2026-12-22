@@ -261,8 +261,19 @@ def home_and_move(x, y):
     return out
 
 
+DY = 0	# --dy: a Mac in its own Space puts Speedometer's windows higher
+
+
+SCORE_DY = 0	# --score-dy: the score window moves less than the dialogs
+
+
+def sy(box, dy=None):
+    dy = DY if dy is None else dy
+    return tuple(v + dy if i % 2 else v for i, v in enumerate(box))
+
+
 def click_at(x, y):
-    return home_and_move(x, y) + ["down", "wait 120", "up", "wait 300"]
+    return home_and_move(x, y + DY) + ["down", "wait 120", "up", "wait 300"]
 
 
 def start_snow(d, disk):
@@ -340,6 +351,7 @@ BOXES = {"CPU": (194, 152), "Graphics": (194, 172), "Disk": (194, 193), "Math": 
 
 def checked(im, name):
     x, y = BOXES[name]
+    y += DY
     return dark_fraction(im, (x - 3, y - 3, x + 4, y + 4)) > 0.15
 
 
@@ -347,14 +359,18 @@ def checked(im, name):
 # window (MacBox window where desk puts it on the 512x342 screen)
 DONE_BOX = (205, 120, 345, 142)
 CPU_BOX = (150, 224, 200, 240)
+# Each test's score field (--test). The result keeps the key "cpu" for
+# whichever test ran; result.json's "test_kind" names it.
+SCORE_BOXES = {"CPU": CPU_BOX, "Graphics": (150, 244, 200, 260)}
+SCORE_TEST = "CPU"
 
 
 def done_score(png):
     """(CPU score, the readings it came from) once "The tests are done!"
     shows, else None. The score is read at three scales; the majority wins."""
-    if "tests are done" not in ocr_text(png, DONE_BOX, 4, 7):
+    if "tests are done" not in ocr_text(png, sy(DONE_BOX), 4, 7):
         return None
-    reads = [ocr_text(png, CPU_BOX, sc, 7).strip() for sc in (2, 3, 5)]
+    reads = [ocr_text(png, sy(SCORE_BOXES[SCORE_TEST], SCORE_DY), sc, 7).strip() for sc in (2, 3, 5)]
     vals = [float(r.replace(",", ".")) for r in reads if re.fullmatch(r"[0-9][.,][0-9]{3}", r)]
     if not vals:
         return None, reads
@@ -564,12 +580,15 @@ class Bench:
             png = self.shot("boot")
             im = gray(png)
             text = ocr_text(png)
+            if DY:	# the dithered Space desktop spoils whole-screen OCR
+                text += ocr_text(png, (190, 25, 470, 245))
             if re.search(r"Physical|Nominal CPU", text):
                 seen_info = True
-                drv.send(*click_at(199, 72), "wait 8000")
+                # In a Space the window sits at the top: its close box at 201,31
+                drv.send(*click_at(*((199, 72) if not DY else (201, 31 - DY))), "wait 8000")
             elif re.search(r"regist", text, re.I):
                 drv.send(*click_at(311, 297), "wait 20000")
-            elif solid_fraction(im, (140, 130, 380, 280)) > 0.10:
+            elif solid_fraction(im, sy((140, 130, 380, 280))) > self.a.splash_solid:
                 drv.send(*click_at(250, 200), "wait 20000")
             elif seen_info and re.search(r"Tests\s+Analysis", text):
                 self.say(f"Speedometer ready at {drv.clock() / CPU_HZ:.0f} s (model)")
@@ -597,22 +616,22 @@ class Bench:
         desktop): a mostly white box where the desktop is half black."""
         drv = self.drv
         drv.send("key 15 cmd", "wait 15000")
-        box = (145, 120, 365, 275)
-        for attempt in range(4):
+        box = sy((145, 120, 365, 275))
+        for attempt in range(12):
             png = self.stable_shot("dialog", folder, box)
             im = gray(png)
             if dark_fraction(im, box) > 0.2:
                 raise RuntimeError(f"no Performance Rating dialog ({png})")
-            todo = [n for n in ("Graphics", "Disk", "Math") if checked(im, n)]
-            if not checked(im, "CPU"):
-                todo.append("CPU")
+            todo = [n for n in BOXES if n != SCORE_TEST and checked(im, n)]
+            if not checked(im, SCORE_TEST):
+                todo.append(SCORE_TEST)
             if not todo:
                 return png
             for n in todo:
                 drv.send(*click_at(*BOXES[n]))
             # park the pointer off the check boxes (it would look like a mark)
             drv.send(*home_and_move(430, 290), "wait 3000")
-        raise RuntimeError(f"could not set the dialog to CPU only ({png})")
+        raise RuntimeError(f"could not set the dialog to {SCORE_TEST} only ({png})")
 
     def chunked(self, folder, seconds, stop_when=None):
         """Run SECONDS of model time in steps of --chunk-ms, with counts
@@ -677,7 +696,8 @@ class Bench:
                 f.unlink()
         res["cpu"] = score
         res["cpu_ocr"] = reads
-        self.say(f"{tag}: CPU {score}")
+        res["test_kind"] = SCORE_TEST
+        self.say(f"{tag}: {SCORE_TEST} {score}")
         drv.send("key 36", "wait 5000")                          # OK
         return res
 
@@ -863,6 +883,18 @@ def mac_share_timeline(samples, tasks, t0, step):
     return [b[i][0] / b[i][1] if b[i][1] else 0.0 for i in range(n)]
 
 
+def thread_share_timeline(samples, tasks, t0, step, comm="macbox"):
+    """Share of samples (user and kernel) in thread COMM per STEP cycles."""
+    b = collections.defaultdict(lambda: [0, 0])
+    for cyc, pc, sr, crp, t in samples:
+        i = (cyc - t0) // step
+        b[i][1] += 1
+        if tasks.comm(t) == comm:
+            b[i][0] += 1
+    n = max(b) + 1 if b else 0
+    return [b[i][0] / b[i][1] if b[i][1] else 0.0 for i in range(n)]
+
+
 def count_analysis(folder, steps, watch, tasks, secs, sysnames, smap):
     """Sum the count files of STEPS (count-K covers step K-1 to K) into
     events by label and key."""
@@ -965,6 +997,19 @@ def analyse_test(work, d, res, a):
     prof_end = next((i for i in range(max(15, first), len(tl) - 1)
                      if ref and tl[i] < 0.5 * ref and tl[i + 1] < 0.5 * ref), None)
     screen_end = res["end_step"]
+    if res.get("test_kind", "CPU") != "CPU":
+        # QuickDraw tests run mostly in the ROM and in the kernel: Mac RAM
+        # code is no guide. The window is the whole test after the first
+        # step (the dialog closes), to the step before the result shows,
+        # or (minimised) until the macbox thread stops being busy.
+        tl = thread_share_timeline(allsamp, tasks, t0, step)
+        res["macbox_thread_share_by_step"] = [round(v, 3) for v in tl]
+        ref = statistics.median(tl[1:15]) if len(tl) > 15 else 0
+        first = 1
+        prof_end = next((i for i in range(15, len(tl) - 1)
+                         if ref and tl[i] < 0.5 * ref and tl[i + 1] < 0.5 * ref), None)
+        if screen_end:
+            screen_end -= 1
     last = min(x for x in (prof_end, screen_end, len(tl) or None) if x)
     how = "Mac code share (profile)" if last == prof_end else "result on screen"
     ta, tb = t0 + first * step, t0 + last * step
@@ -1137,6 +1182,14 @@ def main():
         p.add_argument("--min-wait-s", type=int, default=100, help="model seconds a minimised test gets")
         p.add_argument("--keep-disk", action="store_true")
         p.add_argument("--keep-ram", action="store_true", help="keep the profiles' RAM dumps (16 MB each)")
+        p.add_argument("--dy", type=int, default=0,
+                       help="move every click and screen box by DY pixels (a Mac in its own Space: -34)")
+        p.add_argument("--score-dy", type=int, default=None,
+                       help="move the score fields by this instead of --dy (a Space: -13)")
+        p.add_argument("--splash-solid", type=float, default=0.10,
+                       help="share of solid 2x2 blocks that marks Speedometer's splash (a Mac in a Space dithers it: 0.04)")
+        p.add_argument("--test", choices=sorted(SCORE_BOXES), default="CPU",
+                       help="Speedometer test to run (default CPU); its score is stored as \"cpu\"")
 
     for name in ("build", "run", "all"):
         p = sub.add_parser(name)
@@ -1158,6 +1211,11 @@ def main():
     if a.cmd in ("run", "all"):
         a.visible = a.n if a.visible is None else a.visible
         a.minimised = a.n if a.minimised is None else a.minimised
+    global SCORE_TEST, DY, SCORE_DY
+    SCORE_TEST = getattr(a, "test", "CPU")
+    DY = getattr(a, "dy", 0)
+    SCORE_DY = getattr(a, "score_dy", None)
+    SCORE_DY = DY if SCORE_DY is None else SCORE_DY
     OUT.mkdir(parents=True, exist_ok=True)
     if a.cmd in ("build", "all"):
         cmd_build(a)
