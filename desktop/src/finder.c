@@ -3145,6 +3145,52 @@ static void panel_items(void)
 	}
 	free_items(menu.items, menu.count);
 }
+/* What the Finder looks at when nothing happens: an application just
+ * installed, volumes mounted or media inserted, and changes to the
+ * Applications folder and the open folders. */
+static void idle_checks(void)
+{
+	struct stat st;
+	reveal_installed();
+	if (volumes_changed())
+		for (View *v = views; v < views + WINDOWS; v++)
+			if (v->win && (v == views || v->volume)) v->mounts_dirty = 1;
+	if (!stat(APPS, &st) && (st.st_mtim.tv_sec != pins_time.tv_sec ||
+				 st.st_mtim.tv_nsec != pins_time.tv_nsec))
+		refresh_pins();
+	for (View *v = views; v < views + WINDOWS; v++)
+		if (v->win && !v->dialog && v->drag < 0) {
+			if (v->mounts_dirty ||
+			    (!stat(v->path, &st) && (st.st_mtim.tv_sec != v->modified.tv_sec ||
+			     st.st_mtim.tv_nsec != v->modified.tv_nsec))) {
+				scan(v);
+				draw(v);
+			}
+		}
+}
+
+/* desk's quiet hint (server.c, update_quiet_hint): while a Mac is the
+ * active window, the idle checks run every FINDER_QUIET_MS instead of
+ * every 1.5 s. Each costs about 11 ms on a 16 MHz 68030, where a Mac
+ * computing in front gained about 8% without them. The first event that
+ * arrives once the hint has gone runs them at once. DESK_FINDER_QUIET_MS
+ * (1500 to 60000) sets the interval; 1500 ignores the hint. */
+#define FINDER_IDLE_MS 1500
+static int finder_quiet_ms(void)
+{
+	static int ms = -1;
+	if (ms < 0) {
+		const char *s = getenv("DESK_FINDER_QUIET_MS");
+		long n = s ? strtol(s, NULL, 10) : 6000;
+		ms = n >= FINDER_IDLE_MS && n <= 60000 ? (int)n : 6000;
+	}
+	return ms;
+}
+static int finder_quiet(void)
+{
+	return finder_quiet_ms() > FINDER_IDLE_MS && access("/run/desk/quiet", F_OK) == 0;
+}
+
 int desk_finder_main(void)
 {
 	const char *user = getenv("HOME");
@@ -3205,9 +3251,10 @@ int desk_finder_main(void)
 	index_init();
 	struct desk_event e;
 	catalog_delay = mac_progress() ? 100 : 0;
-	int idle_ms = 0;
+	int idle_ms = 0, quiet = 0;
 	for (;;) {
-		int timeout = catalog_delay ? catalog_delay : network.fd >= 0 ? 100 : 1500;
+		int idle = quiet ? finder_quiet_ms() : FINDER_IDLE_MS;
+		int timeout = catalog_delay ? catalog_delay : network.fd >= 0 ? 100 : idle;
 		if (job.fd >= 0 && timeout > 100) timeout = 100;
 		timeout = search_timeout(timeout);
 		int rc = desk_next_event(&conn, &e, timeout);
@@ -3220,6 +3267,12 @@ int desk_finder_main(void)
 		search_work();
 		if (rc < 0)
 			break;
+		/* Back from a Mac: catch up on what the quiet interval let wait. */
+		if (rc > 0 && quiet && !finder_quiet()) {
+			quiet = 0;
+			idle_ms = 0;
+			idle_checks();
+		}
 		if (rc == 2 || (!rc && timeout < 100 && !catalog_delay && network.fd < 0 && job.fd < 0))
 			continue;	/* search work only */
 		if (!rc) {
@@ -3228,25 +3281,10 @@ int desk_finder_main(void)
 			 * directory and mount checks during a long catalog scan. */
 			if (network.fd >= 0) continue;
 			idle_ms += timeout;
-			if (idle_ms < 1500) continue;
+			if (idle_ms < idle) continue;
 			idle_ms = 0;
-			reveal_installed();
-			if (volumes_changed())
-				for (View *v = views; v < views + WINDOWS; v++)
-					if (v->win && (v == views || v->volume)) v->mounts_dirty = 1;
-			if (!stat(APPS, &st) && (st.st_mtim.tv_sec != pins_time.tv_sec ||
-						 st.st_mtim.tv_nsec != pins_time.tv_nsec))
-				refresh_pins();
-			for (View *v = views; v < views + WINDOWS; v++)
-				if (v->win && !v->dialog && v->drag < 0) {
-					struct stat st;
-					if (v->mounts_dirty ||
-					    (!stat(v->path, &st) && (st.st_mtim.tv_sec != v->modified.tv_sec ||
-					     st.st_mtim.tv_nsec != v->modified.tv_nsec))) {
-						scan(v);
-						draw(v);
-					}
-				}
+			idle_checks();
+			quiet = finder_quiet();
 			continue;
 		}
 
