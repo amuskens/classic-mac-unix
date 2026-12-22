@@ -89,6 +89,27 @@ static inline int wifi_poll_next(struct wifi_poll *p, int unicast, int frames, i
 	return wait;
 }
 
+/* desk's quiet hint (/run/desk/quiet, docs/quadra-speed.md "Quiet
+ * host"): while a Mac is the active window, idle reads come at most every
+ * `quiet_ms` instead of the normal ceiling, and a standby adapter reads
+ * every WIFI_QUIET_STANDBY ms. On the Quadra the reads took about 7% of a
+ * computing Mac. Everything that shortens the interval still does: a
+ * frame for this Mac or one sent, a backlog, and the rate rule that keeps
+ * the ring from wrapping. So a ping or an SSH keystroke waits at most one
+ * quiet window, and then the adapter is fast again. `base_idle` and
+ * `base_standby` are the ceilings without the hint; quiet_ms 0 ignores
+ * it. Leaving quiet mode brings the interval back down at once. */
+#define WIFI_QUIET_STANDBY 5000
+static inline void wifi_poll_quiet(struct wifi_poll *p, int quiet, int quiet_ms,
+                                   int base_idle, int base_standby)
+{
+	int on = quiet && quiet_ms > base_idle && !p->old;
+	p->idle_max = on ? quiet_ms : base_idle;
+	p->standby_ms = on && base_standby && base_standby < WIFI_QUIET_STANDBY ?
+		WIFI_QUIET_STANDBY : base_standby;
+	if (p->idle_ms > p->idle_max) p->idle_ms = p->idle_max;
+}
+
 /* A frame was sent: a reply is likely. Returns the latest next read. */
 static inline int wifi_poll_sent(struct wifi_poll *p)
 {
