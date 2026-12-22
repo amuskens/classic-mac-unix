@@ -43,6 +43,7 @@
 #include <stdio.h>
 
 #include "../../macbox/rtb_proto.h"
+#include "front.h"
 
 #ifndef suspendResumeMessage
 #define suspendResumeMessage 0x01
@@ -296,8 +297,7 @@ static Boolean CheckAbort(void)
 
 /* ---------------------------------------------- front and back */
 
-static ProcessSerialNumber gPrevFront;
-static Boolean gHavePrev;
+static FrontState gFront;		/* front.h: who gets the front back */
 
 static Boolean IsMe(ProcessSerialNumber *psn)
 {
@@ -308,18 +308,42 @@ static Boolean IsMe(ProcessSerialNumber *psn)
 	return same;
 }
 
+static void HandToFinder(void);
+
+/* Give the front to the application remembered in gFront (front.h) or,
+   if it has quit, to the Finder */
+static void GiveFrontBack(void)
+{
+	ProcessSerialNumber psn;
+	psn.highLongOfPSN = gFront.prev_hi;
+	psn.lowLongOfPSN = gFront.prev_lo;
+	if (SetFrontProcess(&psn) != noErr)
+		HandToFinder();
+}
+
+/* A suspend or resume event: track whether we are in front, and give the
+   front back if our switch came through after GoBack (front.h) */
+static void FrontEvent(const EventRecord *ev)
+{
+	if (front_event(&gFront, (ev->message & resumeFlag) != 0))
+		GiveFrontBack();
+	gInFront = gFront.in_front;
+}
+
 /* Come to the front for a dialog. The application that was in front is
    remembered once per batch of requests and gets the front back after. */
 static void ComeForward(void)
 {
 	ProcessSerialNumber front, me;
 	long start, until;
-	Boolean resumed = false;
-	if (!gHavePrev && RtbGetFrontProcess(&front) == noErr && !IsMe(&front)) {
-		gPrevFront = front;
-		gHavePrev = true;
-	}
-	if (gInFront && RtbGetFrontProcess(&front) == noErr && IsMe(&front)) return;
+	Boolean is_me = false;
+	if (RtbGetFrontProcess(&front) == noErr)
+		is_me = IsMe(&front);
+	else
+		front.highLongOfPSN = front.lowLongOfPSN = 0;
+	gFront.in_front = gInFront;
+	if (!front_come(&gFront, is_me, front.highLongOfPSN, front.lowLongOfPSN))
+		return;
 	GetCurrentProcess(&me);
 	SetFrontProcess(&me);
 	/* wait for our resume event: only then is it safe to put up a modal
@@ -327,30 +351,30 @@ static void ComeForward(void)
 	   suspend event (and exported its private scrap: ClipSync must read
 	   the scrap after that). GetFrontProcess names us before the switch is
 	   done, so it is not enough. Without a resume event (we were in front
-	   already) go on after 1 s. */
+	   already) go on after 1 s. A busy application can hold the switch off
+	   for longer than the 3 s limit: GoBack then leaves it pending (front.h). */
 	start = TickCount();
 	until = start + 180;
 	while (TickCount() < until) {
 		EventRecord ev;
 		if (WaitNextEvent(everyEvent, &ev, 1, NULL)) {
-			if (ev.what == osEvt && ((ev.message >> 24) & 0xFF) == suspendResumeMessage) {
-				gInFront = (ev.message & resumeFlag) != 0;
-				if (gInFront) resumed = true;
-			} else if (ev.what == kHighLevelEvent)
+			if (ev.what == osEvt && ((ev.message >> 24) & 0xFF) == suspendResumeMessage)
+				FrontEvent(&ev);
+			else if (ev.what == kHighLevelEvent)
 				AEProcessAppleEvent(&ev);
 		}
-		if (RtbGetFrontProcess(&front) == noErr && IsMe(&front) && (resumed || TickCount() - start > 60)) break;
+		if (RtbGetFrontProcess(&front) == noErr && IsMe(&front) &&
+		    (gFront.resumed || TickCount() - start > 60)) break;
 	}
+	front_come_done(&gFront);
 	gInFront = true;
 }
 
 static void GoBack(void)
 {
-	if (gHavePrev) {
-		SetFrontProcess(&gPrevFront);
-		gInFront = false;
-	}
-	gHavePrev = false;
+	if (front_go_back(&gFront))
+		GiveFrontBack();
+	gInFront = gFront.in_front;
 }
 
 static void HandToFinder(void)
@@ -1608,7 +1632,7 @@ static void DoEvent(EventRecord *ev)
 		break;
 	case osEvt:
 		if (((ev->message >> 24) & 0xFF) == suspendResumeMessage)
-			gInFront = (ev->message & resumeFlag) != 0;
+			FrontEvent(ev);
 		break;
 	case kHighLevelEvent:
 		AEProcessAppleEvent(ev);

@@ -19,6 +19,10 @@ python3 scripts/precache-quadra.py --kernel "$d/vmlinux" \
     "$d/cold.hda" "$d/HD30_512.hda"
 ```
 
+Patches 0112 and 0114 cut the scheduler's cost under MacBox on both
+profiles; [scheduler overhead](sched-overhead.md) has the figures, their
+switches and a one-session Quadra test plan.
+
 Changing the desktop and MacBox over SSH tests only userland. Booting
 the new HDA also tests the 040 kernel, including the assembly fast paths
 for moving the status register to and from D0 through D5.
@@ -72,8 +76,10 @@ it finds a sample it did not ask for, and when the log has reached the
 
 It prints Mac Ticks and the tick thread's heartbeat per second, each
 against the nominal 60.15, and the kernel's timer interrupt rate against
-100. Ticks are credited only from periods the tick thread has counted,
-so Ticks can lag the heartbeat by a few counts and can never pass it.
+100. Ticks are credited only from periods the tick thread has counted
+(with the [tick signal](#the-tick-signal), the periods its handler has
+counted), so Ticks can lag the heartbeat by a few counts and can never
+pass it.
 Run it once with the Mac idle and once during the timed test.
 
 The verdict covers Ticks only. Three more lines cover what a timed test
@@ -461,6 +467,83 @@ tests. Neither has run on a Mac. The expected figures are estimates.
    measurement. A test by hand earlier that night reniced the Mac 44 s
    too late and showed nothing.
 
+#### The tick signal
+
+The 60 Hz interrupt used to come from MacBox's tick thread
+(`macbox-tick`). It woke every period, posted the interrupt and sent
+the Mac thread a `tgkill`. Snow's SE/30 model profiled each wake at
+about 67,000 clocks (4.3 ms) during Speedometer's CPU test:
+
+| Item | Clocks per wake |
+|---|---:|
+| Scheduler: waking it, and a switch in and out (PELT and EEVDF 64-bit arithmetic) | about 28,000 |
+| A slab allocated and freed for the `tgkill`'s signal, and memset | about 11,000 |
+| Timekeeping | 6,000 |
+| Interrupts that landed in the thread | 4,700 |
+| System calls and seccomp (`clock_gettime64`, `clock_nanosleep_time64`, `tgkill`) | 4,300 |
+| Sending the signal | 4,000 |
+| User code | 1,800 |
+
+That was 23.8% of the 68030, against 9% for the Mac's own code. It was
+also the "tick thread 53 to 103 wakes a second" in the Quadra figures
+above.
+
+Now a POSIX timer on `CLOCK_MONOTONIC` sends `SIG_IRQ` straight to the
+Mac thread every 16.625 ms (60.15 Hz), and the signal handler posts the
+interrupt. The timer's signal is allocated once, and the thread it
+interrupts is usually the one running, so no switch is needed. The tick
+thread wakes once a second, for the Mac's `Time`, the 1 Hz interrupt
+and the XPRAM save.
+
+- **Ticks.** The kernel counts the periods a late or held signal stands
+  for (`si_overrun`), and the Mac is paid one tick for each. No clock is
+  read per tick. A stall of more than a second is not paid, as the tick
+  thread's resync never paid it.
+- **Idle pauses.** A pause of several periods (quiet foreground,
+  background) holds `SIG_IRQ` back and sleeps to its own absolute
+  deadline. Otherwise each tick would end it. Input still ends it at
+  once. On waking, the one pending signal pays every period that passed,
+  as slept periods, so the VBL queue keeps its rate.
+- **Sound.** The tick's signal ends `MacboxSoundWait` itself: the
+  handler clears the wait word, and the signal interrupts a wait in
+  progress. desk still raises `macbox-tick` for a playing Mac, which now
+  changes nothing ([Sound priority](control-panels.md#sound-priority)).
+- **Interrupt flags.** The handler sets `INTFLAG_60HZ` without the
+  interrupt lock, because the thread it interrupts may hold that lock.
+  Every change of `InterruptFlags` is therefore one atomic operation.
+- **Off switch.** `/etc/macbox/no-tick-signal` or
+  `MACBOX_TICK_SIGNAL=0`, read when a Mac starts, restores the tick
+  thread's 60 Hz loop. So does a failed `timer_create`. The SIGUSR2
+  sample shows `tick signal on: signals N, periods in overruns N,
+  dropped N` when the signal is on.
+
+Measured in Snow's SE/30 model (68030 at 15.67 MHz, 16 MB, Speedometer
+4.02 CPU test, model time, `tools/speed/snow-bench.py` on main
+6382d3e's disk with only macbox replaced). These are model figures, not
+measurements of a real SE/30:
+
+| | main | tick signal | tick signal off |
+|---|---:|---:|---:|
+| CPU, window visible | 0.026 | 0.076 | 0.026 |
+| CPU, minimised | 0.047 | 0.107 | 0.047 |
+| `macbox-tick` thread, visible | 23.8% | 0.4% | 23.6% |
+| Mac code share, visible | 9.0% | 25.9% | 9.2% |
+| Context switches a second, visible | 147 | 60 | 147 |
+| Scheduler share of all cycles, visible | 34.1% | 19.7% | 34.0% |
+
+The off column is the new macbox with the switch file: it gives main's
+figures. Score × test length stays the same (1.92 for main and 1.90
+with the signal, visible), so the Mac's clock is right and the score is
+not a clock error.
+
+On the Quadra this should matter less, because the 68040 runs the same
+kernel paths about 5.7 times faster (an A-line trap: 54 µs in the model
+against 9.5 µs measured on the Quadra). By that ratio a tick wake costs
+about 0.75 ms there, about 4.2% of the processor, and the signal about
+0.5%. That predicts Speedometer CPU rising from about 0.54 to 0.57 or
+0.58, and the fall in switches could add a little. This is arithmetic,
+not a measurement.
+
 #### Launch time
 
 Measured on 21 December, from the `desk-import` command to the app
@@ -569,6 +652,74 @@ The script takes the first of `PATH`, `/var/tmp` and `/tmp` that has
 an old one it warns in the log: each test then runs the whole quick
 table, up to 240 seconds with the processes paused, and makes a file
 beside the log.
+
+### Quiet host
+
+The Linux services that wake on a timer while a Mac computes. Each wake
+costs 4 to 11 ms on a 16 MHz 68030, most of it in the scheduler. The
+measurements are from the Snow SE/30 model (16 MB, branch
+`perf/snow-bench`, model-clock timing), not from a real Mac. The
+one-session plan for the Quadra is in
+[quiet-host-test-plan.md](quiet-host-test-plan.md).
+
+| What | Before | Now | Off switch |
+|---|---|---|---|
+| `remote-ssh-watch` (disks with Remote Access) | every 10 s: `pidof`, `stat`, `grep`, subshells | parked while desk's server listens; builtins only ([remote access](remote-access.md#cost)) | `/etc/remote/no-park`, `REMOTE_SSH_PARK=0` |
+| `macprintd` | every second | only for a deadline ([printing](printing.md#the-service)) | `/etc/macprint/tick`, `macprintd -t` |
+| desk's quiet hint | none | `/run/desk/quiet` while a Mac is the active window | `/etc/desk/no-quiet-hint`, `DESK_NO_QUIET_HINT` |
+| Finder idle checks | every 1.5 s | every 6 s under the hint, at once after it | `DESK_FINDER_QUIET_MS=1500` |
+| BlueSCSI Wi-Fi idle reads | 250 ms ceiling, 1 s on standby | 1 s and 5 s under the hint ([networking](networking.md#idle-polling)) | `BLUESCSI_WIFI_QUIET_MS=0` |
+
+Speedometer 4.02 CPU in a MacBox on the Snow SE/30 (2 runs each; `main`
+is f97e6df; Mac code is the share of all cycles spent in the Mac's RAM,
+the finer measure, since one step of the score is 2 to 4%):
+
+| Snow, image | main visible | now visible | main minimised | now minimised |
+|---|---|---|---|---|
+| stock Snow | 0.0265 (Mac code 8.9%) | 0.029 (10.2%) | 0.046 (15.5%) | 0.0465 (16.4%) |
+| ADB-quiet Snow | 0.044 (14.9%) | 0.0465 (16.3%) | 0.068 (23.2%) | 0.0685 (23.3%) |
+| stock Snow, Remote Access on (mode 7) | 0.0195 | 0.0305 | did not finish in the bench's window | 0.029 (see below) |
+
+With a Mac in front the score rises 6 to 9% (Mac code +10 to 15%): the
+Finder drops from 2.7 to 3.1% of the processor to 0.8 to 0.9%, and
+`macprintd` from 0.5% to nothing. Minimised the gain is 1% (only
+`macprintd`). On a disk with Remote Access the parked watch is worth
++56% visible. Its minimised figure is held down by a `dropbearkey`
+process at nice 19 that takes 17% of the processor for the whole run on
+both images: `S05machine`'s fingerprint check, which spends its time in
+the kernel's entropy code (`fast_mix`), presumably waiting for the
+random pool on an emulated SE/30 with almost no input. That is older
+than these changes and was not looked into further.
+
+What else wakes, and was left alone:
+
+* The ADB interrupt fires 271 times a second in Snow even with no input.
+  That is Snow's VIA model, which shifts the ADB register every 3 ms
+  forever. The Quadra 610, with the same Mac II ADB and `via-macii`
+  driver, takes 2.4 ADB interrupts a second when idle
+  (`/proc/interrupts`). Nothing to change in Copland. A Snow patch that
+  stops the idle shifting (`SNOW_ADB_IDLE_QUIET=1`) raises every Snow
+  result and is shown above where measured; two of seven boots with it
+  stuck at Speedometer's Hardware Information window.
+* `noirqdebug` gained 4 to 6% only because of that ADB storm; at the
+  real rate of about 100 interrupts a second it is worth about 0.2%.
+* Kernel threads (kworker, ksoftirqd) take under 0.2%. `deskindex` was
+  idle (0.05%). Dropbear blocks while idle.
+* desk itself looks at `/etc/desk/no-sound-priority` once a second, and
+  BusyBox and the Finder make a `get_thread_area` system call for every
+  thread-local access (46 a second from the Finder). Other changes deal
+  with those.
+* With the Mac minimised the Finder's desktop is the active window, so
+  there is no hint and the Finder still checks every 1.5 s.
+
+On the Quadra the same work costs about 1/3.5 of the time (native
+Speedometer CPU 0.97 against 0.28 on the SE/30) and the ADB storm does
+not exist. The arithmetic estimate, not a measurement: Finder about
++0.9%, macprintd +0.15%, the SSH watch +1.2 to 1.9% (6 forks and execs
+of 10 to 20 ms each per 10 s), and Wi-Fi +4 to 6% (from about 5 to
+about 1.2 commands a second at about 0.9 points each). Together about
++6 to 9%: MacBox CPU from 0.54 to about 0.57 to 0.59, 72 to 74% of the
+Centris 610.
 
 ### Measuring idle load
 

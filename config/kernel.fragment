@@ -16,6 +16,9 @@ CONFIG_ADVANCED=n
 
 # --- Core ---
 CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+# Scheduler and timekeeping at -O2 all the same (patch 0115): +74 KB, about
+# +20% MacBox CPU score on a 68030. Set =n to build them -Os as well.
+CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE=y
 CONFIG_MULTIUSER=y
 CONFIG_SYSVIPC=y
 CONFIG_POSIX_TIMERS=y

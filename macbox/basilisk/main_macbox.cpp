@@ -29,6 +29,8 @@
 #include "tick_clock.h"
 #include "fpe_frame.h"
 #include "host_fpu.h"
+#include "fast_tp.h"
+#include "desk_busy.h"
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -140,6 +142,13 @@ static volatile bool tick_thread_cancel = false;
 static bool tick_thread_active = false;
 static IrqMutex intflag_lock;
 static PendingTicks pending_ticks;
+// The tick signal (tick_signal_start): periods its handler counted, for
+// MacboxTakeTicks to fold in. The handler runs on the Mac thread, which
+// may hold intflag_lock when it is interrupted, so it never takes it.
+alignas(4) static uint32 signal_periods, signal_slept;
+static bool tick_signal;				// the POSIX timer drives the 60 Hz tick
+static volatile bool tick_signal_pause;	// Mac thread: SIG_IRQ held for a pause
+static uint32 tick_signals, tick_signal_overruns, tick_signal_dropped;
 static uint32 vbl_services = 1; // Mac thread only
 static volatile uint32 tick_catchup;
 static uint8 last_xpram[XPRAM_SIZE];
@@ -175,6 +184,9 @@ extern bool DeskCanNap(void);
 extern bool DeskQuietTarget(void);
 extern bool DeskDocumentTargetFront(void);
 extern bool DeskIdleContext(void);
+extern void DeskBusy(void);
+extern void DeskIdleAgain(void);
+static void note_idle_point(void);
 extern unsigned MacboxIdlePeriods(unsigned maximum, int32 period);
 void MacboxWakeOnInput(void);
 extern bool SoundActive(void);
@@ -267,6 +279,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		SoundSignIn(r);
 	snapshot_emulop_depth--;
 	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0) {
+		note_idle_point();
 		appmac_idle();		// app Macs: the startup application is running
 		if (desk_color_pending && DeskStartColor(r)) return;
 		snapshot_emulop_done((uint16)opcode, r);
@@ -379,13 +392,16 @@ bool PrefsEditor(void) { return true; }
 // macbox_vcpu.pending mirrors InterruptFlags != 0 (a level-triggered
 // level-1 line): with the kernel personality, the kernel delivers the
 // interrupt itself as soon as an emulated SR change or RTE lowers the IPL.
+// The tick signal's handler sets INTFLAG_60HZ without the lock, so every
+// change of InterruptFlags is one atomic operation: a read-modify-write
+// interrupted by the handler would otherwise drop its bit.
 static inline void post_interrupt(uint32 flag, unsigned count)
 {
 	intflag_lock.lock();
 	// A restored IRQF contributes one saved VBL, never the time the
 	// snapshot spent on disk. Live posts during startup count separately.
 	if (flag & INTFLAG_60HZ) pending_ticks.post(count);
-	InterruptFlags |= flag;
+	__atomic_or_fetch(&InterruptFlags, flag, __ATOMIC_RELAXED);
 	macbox_vcpu.pending = 1 << 1;
 	intflag_lock.unlock();
 }
@@ -399,9 +415,12 @@ void SetInterruptFlag(uint32 flag)
 
 static inline void clear_interrupt_locked(uint32 flag)
 {
-	InterruptFlags &= ~flag;
-	if (!InterruptFlags)
+	if (!__atomic_and_fetch(&InterruptFlags, ~flag, __ATOMIC_RELAXED)) {
 		macbox_vcpu.pending = 0;
+		// The tick signal may have posted between the two stores
+		if (__atomic_load_n(&InterruptFlags, __ATOMIC_RELAXED))
+			macbox_vcpu.pending = 1 << 1;
+	}
 }
 
 void ClearInterruptFlag(uint32 flag)
@@ -414,9 +433,18 @@ void ClearInterruptFlag(uint32 flag)
 uint32 MacboxTakeTicks(void)
 {
 	intflag_lock.lock();
+	if (tick_signal)
+		pending_ticks.fold(__atomic_exchange_n(&signal_periods, 0, __ATOMIC_RELAXED),
+		                   __atomic_exchange_n(&signal_slept, 0, __ATOMIC_RELAXED));
 	vbl_services = pending_ticks.vbl_services();
 	uint32 n = pending_ticks.take();
 	clear_interrupt_locked(INTFLAG_60HZ);
+	// A period the handler counted after the fold above: keep the
+	// line up for it (the handler and this run on the same thread)
+	if (tick_signal && __atomic_load_n(&signal_periods, __ATOMIC_RELAXED)) {
+		__atomic_or_fetch(&InterruptFlags, INTFLAG_60HZ, __ATOMIC_RELAXED);
+		macbox_vcpu.pending = 1 << 1;
+	}
 	intflag_lock.unlock();
 	if (n > 1) tick_catchup += n - 1;
 	return n;
@@ -452,6 +480,19 @@ void TriggerInterrupt(void)
 
 void TriggerNMI(void) {}
 
+// SIG_IRQ on the Mac thread only (raw call: no errno on success). Linux
+// keeps one pending timer signal and counts the expirations it stands for.
+static inline void mac_irq_signal(bool hold)
+{
+	uint32 set[2] = { 1u << (SIG_IRQ - 1), 0 };
+	register long d0 asm("d0") = __NR_rt_sigprocmask;
+	register long d1 asm("d1") = hold ? SIG_BLOCK : SIG_UNBLOCK;
+	register long d2 asm("d2") = (long)set;
+	register long d3 asm("d3") = 0;
+	register long d4 asm("d4") = sizeof set;
+	asm volatile("trap #0" : "+d"(d0) : "d"(d1), "d"(d2), "d"(d3), "d"(d4) : "cc", "memory");
+}
+
 
 /*
  *  Quit
@@ -475,6 +516,8 @@ void MacboxQuit(int status)
 	// thread does not stop (ExitAll joins them)
 	signal(SIGALRM, quit_alarm);
 	alarm(10);
+	// No more ticks while the devices close (the Mac thread quits)
+	if (tick_signal) mac_irq_signal(true);
 	pthread_mutex_lock(&tick_thread_lock);
 	if (tick_thread_active) {
 		tick_thread_cancel = true;
@@ -588,6 +631,16 @@ void macbox_tick_watchdog(void)
 
 uint32 macbox_tick_count(void) { return tick_heartbeat; }
 
+// Quiet front Mac (DESK_BUSY): the tick count at the last task-level idle
+// point. The tick thread tells desk the Mac is busy after DESK_BUSY_TICKS
+// ticks without one, unless the Mac thread is in an idle wait (desk_busy.h).
+static uint32 idle_heartbeat;
+static void note_idle_point(void)
+{
+	__atomic_store_n(&idle_heartbeat, desk_idle_stamp(tick_heartbeat), __ATOMIC_RELAXED);
+	DeskIdleAgain();
+}
+
 // Linux/m68k syscall ABI. On this path the expected result is a timeout.
 // Return negative errno directly, avoiding a TLS lookup on every timeout.
 static inline long futex_on(uint32 *word, long op, uint32 value, const int64 *until = NULL)
@@ -637,7 +690,9 @@ void MacboxWakeOnInput(void)
 // return can take the interrupt; elsewhere a pending tick would end every
 // wait at once. Returns false when not eligible or when the off switch is
 // set (MACBOX_SOUND_WAIT=0 or /etc/macbox/no-sound-wait): Basilisk then
-// sleeps as before.
+// sleeps as before. With the tick signal the tick ends the wait itself:
+// its handler clears sound_waiting (so a futex call not yet made returns
+// at once) and the signal interrupts one in progress with EINTR.
 bool MacboxSoundWait(M68kRegisters *r)
 {
 	if (!sound_wait_enabled || snapshot_emulop_depth != 1 || (uint32)r < 2 ||
@@ -668,16 +723,31 @@ bool MacboxSoundWait(M68kRegisters *r)
 // the trampoline instead of entering Linux's signal path just to return.
 // Check the generation again after publishing the wait to cover input
 // arriving between the idle test and the futex call.
+// With the tick signal a pause holds SIG_IRQ back, or every tick would
+// end it: a pause of several periods sleeps to its own absolute deadline,
+// and the one pending timer signal then pays every period that passed
+// (si_overrun), as slept periods. Input still ends the pause through the
+// futex. A one-period foreground wait leaves the signal on: the next tick
+// ends it, where the tick thread left it to its 10 ms timeout.
 static void wait_for_input(uint32 gen, bool background, unsigned periods = 1)
 {
+	const bool hold = tick_signal && (background || periods > 1);
+	if (hold) mac_irq_signal(true);
 	__atomic_store_n(&nap_waiting, periods, __ATOMIC_RELEASE);
 	if (gen == __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE) &&
 	    (!background || DeskCanNap()) &&
 	    !(__atomic_load_n(&InterruptFlags, __ATOMIC_RELAXED) & ~(INTFLAG_60HZ | INTFLAG_1HZ))) {
-		// For longer waits the tick thread normally wakes us after
-		// publishing the pending VBL. Keep an independent failsafe.
-		const int64 timeout[2] = {0, background ? 120000000 : periods > 1 ? 175000000 : 10000000};
-		long n = idle_futex(FUTEX_WAIT_PRIVATE, periods, timeout);
+		long n;
+		if (hold && periods > 1) {
+			static TickDeadline deadline;	// the Mac thread's own
+			deadline.set(mono_ns() + (int64)periods * TICK_PERIOD_NS);
+			n = idle_futex(FUTEX_WAIT_BITSET_PRIVATE, periods, deadline.time64);
+		} else {
+			// For longer waits the tick thread normally wakes us after
+			// publishing the pending VBL. Keep an independent failsafe.
+			const int64 timeout[2] = {0, background ? 120000000 : periods > 1 ? 175000000 : 10000000};
+			n = idle_futex(FUTEX_WAIT_PRIVATE, periods, timeout);
+		}
 		if (!n || n == -ETIMEDOUT) {
 			if (background) nap_count++;
 			else foreground_waits++;
@@ -688,10 +758,16 @@ static void wait_for_input(uint32 gen, bool background, unsigned periods = 1)
 			perror("macbox: disabling idle pauses");
 		}
 	}
-	if (periods == 1)
+	if (periods == 1 || tick_signal)
 		__atomic_store_n(&nap_waiting, 0, __ATOMIC_RELEASE);
 	else if (__atomic_exchange_n(&nap_waiting, 0, __ATOMIC_ACQ_REL) > 1)
 		idle_futex(FUTEX_WAKE_PRIVATE, 1);
+	if (hold) {
+		// The pending timer signal is taken inside this call
+		tick_signal_pause = periods > 1;
+		mac_irq_signal(false);
+		tick_signal_pause = false;
+	}
 }
 
 // A quiet foreground Mac still owns its event loop. Never delay a busy
@@ -752,6 +828,132 @@ static void background_idle(M68kRegisters *r)
 	if (periods) wait_for_input(gen, true, periods);
 }
 
+/*
+ *  The tick signal: a POSIX timer sends SIG_IRQ to the Mac thread every
+ *  period, and its handler (tick_signal_post) posts the 60 Hz interrupt.
+ *  The tick thread woke 60 times a second to do that, and each wake cost
+ *  two context switches, a slab allocation for its tgkill's signal and
+ *  three system calls: about 67,000 clocks, 23.8% of a 68030 in Snow's
+ *  SE/30 model during Speedometer (docs/quadra-speed.md, "The tick
+ *  signal"). A timer's signal is allocated once, and the thread it
+ *  interrupts is usually the one running. The tick thread then wakes once
+ *  a second, for the Mac's Time, the 1 Hz interrupt and XPRAM.
+ *  Off: MACBOX_TICK_SIGNAL=0 or /etc/macbox/no-tick-signal, read at start.
+ */
+static timer_t tick_timer;
+
+static bool tick_signal_start(void)
+{
+	pid_t tid = __atomic_load_n(&emul_pid, __ATOMIC_RELAXED);
+	if (!tid) return false;		// the Mac is not on the process leader
+	struct sigevent sev;
+	memset(&sev, 0, sizeof sev);
+	sev.sigev_notify = SIGEV_THREAD_ID;
+	sev.sigev_signo = SIG_IRQ;
+	sev._sigev_un._tid = tid;
+	struct itimerspec its;
+	its.it_interval.tv_sec = 0;
+	its.it_interval.tv_nsec = TICK_PERIOD_NS;
+	its.it_value = its.it_interval;
+	if (timer_create(CLOCK_MONOTONIC, &sev, &tick_timer) < 0) {
+		perror("macbox: tick signal: timer_create");
+		return false;
+	}
+	if (timer_settime(tick_timer, 0, &its, NULL) < 0) {
+		perror("macbox: tick signal: timer_settime");
+		timer_delete(tick_timer);
+		return false;
+	}
+	return true;
+}
+
+// From sigirq_handler, on the Mac thread. Never blocks: the Mac thread
+// may hold intflag_lock where the signal interrupted it.
+static inline void tick_signal_post(int overrun)
+{
+	TickSignalCount c(overrun, tick_signal_pause);
+	tick_signals++;
+	tick_signal_overruns += c.periods - 1;
+	tick_signal_dropped += c.dropped;
+	tick_heartbeat += c.periods;
+	if (tick_inhibit) return;
+	__atomic_add_fetch(&signal_periods, c.periods, __ATOMIC_RELAXED);
+	if (c.slept) {
+		__atomic_add_fetch(&signal_slept, c.slept, __ATOMIC_RELAXED);
+		idle_batches++;			// as the tick thread counted a shared pause
+		idle_periods += c.periods;
+	}
+	__atomic_or_fetch(&InterruptFlags, INTFLAG_60HZ, __ATOMIC_RELAXED);
+	macbox_vcpu.pending = 1 << 1;
+	// MacboxSoundWait: a futex call not yet made then returns at once
+	if (__atomic_load_n(&sound_waiting, __ATOMIC_RELAXED))
+		__atomic_store_n(&sound_waiting, 0, __ATOMIC_RELEASE);
+}
+
+// The tick thread with the tick signal: the once-a-second work. The clock
+// checks are the 60 Hz loop's, at one second: a sleep never ends more than
+// two seconds after the last read, and a large jump is read twice.
+static void tick_seconds(TickDeadline &deadline, uint32 mac_time_base, int64 base)
+{
+	const int64 second = 1000000000LL;
+	int64 next = base, good = base;
+	int second_counter = 0;
+	while (!tick_thread_cancel) {
+		next += second;
+		tick_step = 1;
+		int64 now = mono_ns();
+		for (;;) {
+			int64 rem = next - now;
+			if (rem <= 0)
+				break;
+			if (rem > 2 * second) {
+				tick_glitches++;
+				tick_glitch_sec = (int32)(rem / second);
+				next = now + second;
+			}
+			tick_sleep(deadline, next);
+			if (tick_thread_cancel)
+				return;
+			now = mono_ns();
+		}
+		if (now - next > second) {
+			// as in tick_func: only a confirmed stall moves the schedule
+			int64 chk = mono_ns();
+			if (chk - next > second && chk - now <= second && chk >= now)
+				next = now = chk;
+			else {
+				tick_glitches++;
+				tick_glitch_sec = (int32)((now - chk) / second);
+				now = chk;
+				if (now < next || now - next > second)
+					next = now;
+			}
+		}
+		if (now > good)
+			good = now;
+		if (tick_inhibit)
+			continue;
+		tick_step = 2;
+		WriteMacInt32(0x20c, mac_time_base + (uint32)((good - base) / second));	// Time
+		// Quiet front Mac (desk_busy.h): with the tick signal this is the
+		// tick thread's only wake, so desk hears of a busy Mac 0.5 to 1.5 s
+		// after its last idle point instead of 0.5 s
+		if (desk_busy_due(tick_heartbeat, __atomic_load_n(&idle_heartbeat, __ATOMIC_RELAXED),
+		                  __atomic_load_n(&nap_waiting, __ATOMIC_RELAXED) != 0))
+			DeskBusy();
+		post_interrupt(INTFLAG_1HZ, 0);		// taken with the next tick
+		if (++second_counter >= 60) {
+			second_counter = 0;
+			tick_step = 3;
+			if (memcmp(last_xpram, XPRAM, XPRAM_SIZE)) {
+				memcpy(last_xpram, XPRAM, XPRAM_SIZE);
+				SaveXPRAM();
+			}
+		}
+		tick_step = 5;
+	}
+}
+
 static void *tick_func(void *arg)
 {
 	// Never take the virtual-interrupt or sampler signals on this thread;
@@ -777,6 +979,10 @@ static void *tick_func(void *arg)
 	TickDeadline deadline;
 	int64 now = mono_ns();
 	int tick_counter = 0, second_counter = 0;
+	if (tick_signal) {
+		tick_seconds(deadline, mac_time_base, base);
+		return NULL;
+	}
 	while (!tick_thread_cancel) {
 		tick_heartbeat++;
 		next += TICK_PERIOD_NS;
@@ -863,6 +1069,9 @@ static void *tick_func(void *arg)
 				}
 			}
 		}
+		if (desk_busy_due(tick_heartbeat, __atomic_load_n(&idle_heartbeat, __ATOMIC_RELAXED),
+		                  __atomic_load_n(&nap_waiting, __ATOMIC_RELAXED) != 0))
+			DeskBusy();
 		tick_step = 4;
 		post_interrupt(flags, periods);
 		if (flags & INTFLAG_1HZ)
@@ -1032,6 +1241,8 @@ static void trace_dump(void)
 
 static void sigirq_handler(int sig, siginfo_t *si, void *uc)
 {
+	if (si->si_code == SI_TIMER && tick_signal)
+		tick_signal_post(si->si_overrun);
 	// The kernel may already have delivered this IRQ on a trap or IPL
 	// drop before the pending Linux signal reached the Mac thread.
 	if ((EmulatedSR & 0x0700) || !__atomic_load_n(&InterruptFlags, __ATOMIC_RELAXED))
@@ -1603,6 +1814,11 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 	n = snprintf(buf, sizeof buf, "  elapsed ticks %s, extra ticks delivered %u\n",
 	             pending_ticks.elapsed ? "on" : "off", tick_catchup);
 	write(2, buf, n);
+	if (tick_signal) {
+		n = snprintf(buf, sizeof buf, "  tick signal on: signals %u, periods in overruns %u, dropped %u\n",
+		             tick_signals, tick_signal_overruns, tick_signal_dropped);
+		write(2, buf, n);
+	}
 	{
 		// The three host readings behind the Mac's clocks, for
 		// tools/appmacs/clock-probe.sh. Ticks follow the monotonic
@@ -1815,6 +2031,8 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	printf("macbox: classic Mac OS on native 68k, based on Basilisk II %d.%d\n",
 	       VERSION_MAJOR, VERSION_MINOR);
+	// TLS reads without get_thread_area, before any thread starts (fast_tp.h)
+	macbox_fast_tp_init();
 
 	extern string UserPrefsPath;	// prefs_unix.cpp
 	for (int i = 1; i < argc; i++) {
@@ -1927,6 +2145,7 @@ int main(int argc, char **argv)
 	}
 	RAMBaseHost = (uint8 *)0;
 	ROMBaseHost = RAMBaseHost + RAMSize;
+	macbox_fast_tp_add("Mac RAM", RAMBaseHost, RAMSize);	// the Mac's stacks
 	RAMBaseMac = 0;
 	ROMBaseMac = RAMSize;
 
@@ -2031,6 +2250,7 @@ int main(int argc, char **argv)
 	ss.ss_size = SIG_STACK_SIZE;
 	ss.ss_flags = 0;
 	if (!ss.ss_sp || sigaltstack(&ss, NULL) < 0) { perror("macbox: sigaltstack"); return 1; }
+	macbox_fast_tp_add("signal stack", ss.ss_sp, ss.ss_size);
 
 	struct sigaction sa;
 	memset(&sa, 0, sizeof sa);
@@ -2170,9 +2390,22 @@ int main(int argc, char **argv)
 	sound_wait_enabled = desk_window_mode && (!sound_wait || strcmp(sound_wait, "0")) &&
 		access("/etc/macbox/no-sound-wait", F_OK) != 0;
 
+	// The tick signal (tick_signal_start), before the tick thread reads
+	// tick_signal. Off: MACBOX_TICK_SIGNAL=0 or /etc/macbox/no-tick-signal
+	// (access() only: Landlock already hides the folder from open()).
+	// Without a timer the tick thread keeps its 60 Hz loop.
+	{
+		const char *ts = getenv("MACBOX_TICK_SIGNAL");
+		if ((ts && !strcmp(ts, "0")) || access("/etc/macbox/no-tick-signal", F_OK) == 0)
+			printf("macbox: tick signal off; the tick thread times the 60 Hz interrupt\n");
+		else
+			tick_signal = tick_signal_start();
+	}
+
 	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,
 	// 8 MB of address space, too much on a 10 MB machine). Its sleep can be
 	// interrupted by the watchdog (macbox_tick_watchdog) with SIG_TICK_KICK.
+	// With the tick signal it wakes once a second (tick_seconds).
 	{
 		struct sigaction ka;
 		memset(&ka, 0, sizeof ka);

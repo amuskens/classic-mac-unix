@@ -362,6 +362,14 @@ static int sound_priority_switch(void)
 	return !getenv("DESK_NO_SOUND_PRIORITY") && access("/etc/desk/no-sound-priority", F_OK) != 0;
 }
 
+/* Quiet front Mac (wm.c). Read at startup and again, at most once a
+ * second, when a Mac reports that it is busy, so a test can turn it off
+ * and on between two runs without restarting desk. */
+static int quiet_front_switch(void)
+{
+	return !getenv("DESK_NO_QUIET_FRONT") && access("/etc/desk/no-quiet-front", F_OK) != 0;
+}
+
 static void input_priority_apply(void);
 
 static void input_priority_init(void)
@@ -1182,6 +1190,36 @@ static void update_mac_priority(void)
 	priority_dirty = 0;
 }
 
+/* The quiet hint (docs/quadra-speed.md, "Quiet host"): a file "quiet"
+ * beside desk's socket, /run/desk/quiet, exists while a Mac is the active
+ * window, the one the person is using. Services that poll read it and
+ * poll less: the Finder looks for new volumes and changed folders every
+ * 6 s instead of 1.5 s, and bluescsi-wifi waits up to 1 s between idle
+ * reads instead of 0.25 s. desk only writes it, on a change of the front
+ * window. Off with /etc/desk/no-quiet-hint or DESK_NO_QUIET_HINT
+ * (looked at when desk starts); then the file is never there. */
+static char quiet_hint_path[sizeof ((struct sockaddr_un *)0)->sun_path];
+static void update_quiet_hint(int quitting)
+{
+	static int enabled = -1, shown;
+	if (enabled < 0) {
+		enabled = !getenv("DESK_NO_QUIET_HINT") && access("/etc/desk/no-quiet-hint", F_OK) != 0;
+		const char *slash = strrchr(sock_path, '/');
+		int len = slash ? (int)(slash - sock_path) : 0;
+		if (!slash || len + 7 > (int)sizeof quiet_hint_path) enabled = 0;
+		else snprintf(quiet_hint_path, sizeof quiet_hint_path, "%.*s/quiet", len, sock_path);
+		if (quiet_hint_path[0]) unlink(quiet_hint_path);
+		LOG("quiet hint %s", enabled ? quiet_hint_path : "off");
+	}
+	int on = enabled && !quitting && wm_active_mac() != NULL;
+	if (on == shown) return;
+	shown = on;
+	if (on) {
+		int fd = open(quiet_hint_path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
+		if (fd >= 0) close(fd);
+	} else unlink(quiet_hint_path);
+}
+
 static void log_mouse_queue(void)
 {
 	LOG("  mouse queue: %u reports, %u >=17 ms, %u >=50 ms, max %u ms",
@@ -1699,6 +1737,7 @@ static void client_message(int slot)
 		struct desk_dock_item dock;
 		struct desk_recent_item recent;
 		struct desk_file_ask file;
+		struct desk_busy busy;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -1875,6 +1914,18 @@ static void client_message(int slot)
 	case DESK_FILE_CANCEL:
 		if (n == sizeof m.file)
 			fdlg_cancel(c, m.file.id);
+		break;
+	case DESK_BUSY:
+		if (n == sizeof m.busy && c->mac && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_POLL)) {
+			static uint32_t checked;
+			uint32_t now = now_ms();
+			if (m.busy.busy && now - checked >= 1000) {
+				wm_quiet_front = quiet_front_switch();
+				checked = now;
+			}
+			wm_mac_busy(w, m.busy.busy != 0, now);
+			VLOG("mac %s: %s", w->title, m.busy.busy ? "busy" : "idle again");
+		}
 		break;
 	}
 }
@@ -2817,6 +2868,7 @@ int desk_server_main(int argc, char **argv)
 	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&
 	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
+	wm_quiet_front = quiet_front_switch();
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
@@ -2839,6 +2891,7 @@ int desk_server_main(int argc, char **argv)
 	remote_init();
 	while (!quit_flag) {
 		update_mac_priority();
+		update_quiet_hint(0);
 		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
@@ -2882,6 +2935,7 @@ int desk_server_main(int argc, char **argv)
 				if (child == ssh_pid) {
 					ssh_pid = 0;
 					remote_apply(0);
+					remote_wake_watch();
 					/* remote-ssh-watch starts its own server while the
 					 * switch is still on (the policy file says so) */
 					remote_error = access("/usr/sbin/remote-ssh-watch",X_OK) ?
@@ -2933,6 +2987,7 @@ int desk_server_main(int argc, char **argv)
 		if (c->boost.state == BOOST_ON) launch_boost_reset_threads(c);
 	}
 	remote_apply(0);
+	update_quiet_hint(1);
 	LOG("quitting");
 	for (int i = 0; i < ninputs; i++)
 		ioctl(inputs[i].fd, EVIOCGRAB, 0);
