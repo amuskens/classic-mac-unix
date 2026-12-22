@@ -1,0 +1,59 @@
+Subject: [PATCH] build the scheduler and timekeeping with -O2 in a -Os kernel
+
+The portable (68030) kernel is built -Os to stay small on 8 MB Macs.  At
+-Os the 64-bit shifts in the scheduler and timekeeping become libgcc
+calls (__ashldi3/__lshrdi3, 2,016 calls a second with Speedometer in
+MacBox on an SE/30), and many small helpers stay out of line.
+
+New option CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE (default n, depends on
+CC_OPTIMIZE_FOR_SIZE) adds -O2 to kernel/sched and kernel/time only.
+The kernel grows by about 74 KB.  The 68040-only Quadra profile already
+builds the whole kernel -O2 and does not see the option.
+
+Measured in Snow (SE/30, mac_ram=16M, Speedometer 4.02 CPU test in
+MacBox, with 0112 and 0114): CPU score 0.055 -> 0.066 visible, 0.072 ->
+0.085 minimised.
+---
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1556,6 +1556,20 @@
+ 	  in a smaller kernel.
+ 
+ endchoice
++
++config CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE
++	bool "Build the scheduler and timekeeping with -O2 in a -Os kernel"
++	depends on CC_OPTIMIZE_FOR_SIZE
++	help
++	  The scheduler (kernel/sched) and timekeeping (kernel/time) run on
++	  every context switch, timer tick and clock read.  At -Os, 64-bit
++	  shifts become library calls and small helpers stay out of line,
++	  which on a slow CPU such as a 68030 costs more than the bytes
++	  saved.  Say Y to build these two directories with -O2 and the rest
++	  of the kernel with -Os.  This makes the kernel about 75 KB larger
++	  on m68k.
++
++	  If unsure, say N.
+ 
+ config HAVE_LD_DEAD_CODE_DATA_ELIMINATION
+ 	bool
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -37,3 +37,7 @@
+ obj-y += fair.o
+ obj-y += build_policy.o
+ obj-y += build_utility.o
++
++# Hot on every switch, tick and clock read: -O2 even in a -Os kernel
++# (64-bit shifts inline instead of libgcc calls).  See init/Kconfig.
++ccflags-$(CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE) += -O2
+--- a/kernel/time/Makefile
++++ b/kernel/time/Makefile
+@@ -32,3 +32,7 @@
+ obj-$(CONFIG_TIME_NS)				+= namespace.o namespace_vdso.o
+ obj-$(CONFIG_TEST_CLOCKSOURCE_WATCHDOG)		+= clocksource-wdtest.o
+ obj-$(CONFIG_TIME_KUNIT_TEST)			+= time_test.o
++
++# Hot on every switch, tick and clock read: -O2 even in a -Os kernel
++# (64-bit shifts inline instead of libgcc calls).  See init/Kconfig.
++ccflags-$(CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE) += -O2

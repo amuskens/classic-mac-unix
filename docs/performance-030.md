@@ -440,6 +440,8 @@ m68k:68030`), and they run in every macbox test above.
 | `MACBOX_PVSR_FAKEPTR=<ROM offset>` | off | test hook: the after-startup scan acts as if it had found a pointer there |
 | `MACBOX_PROFILE=1` | off | per-site trap histogram on SIGUSR2 (forces the SIGILL path) |
 | `MACBOX_PERSONALITY=0` / `nomacpers` | on | everything by SIGILL, as before |
+| `m68k_sysexit_sched=always` (kernel) | off | `schedule()` after every system call with exit work, as before patch 0112 ([sched-overhead.md](sched-overhead.md)) |
+| `sched_pelt=on` (kernel) | off | keep PELT load averages, as before patch 0114 |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
