@@ -205,6 +205,22 @@ plus `TIF_NOTIFY_RESUME`) is possible later, but it needs a "running Mac code"
 flag in the block, because the macbox's own C code must not be interrupted by
 Mac IRQs.
 
+**The kernel tick and the Mac's 60.15 Hz.** m68k has no high-resolution
+timers, so the macbox's 60.15 Hz timer (the tick signal's POSIX timer, or
+the tick thread's absolute sleep) fires at the first kernel tick after its
+deadline. At HZ=100 that is 0 to 10 ms late. The portable kernel ticks at
+60 Hz (patch 0160, [performance-030.md](performance-030.md#a-60-hz-kernel-tick)):
+the Mac's interrupt then comes once per kernel tick, up to 16.7 ms late, and
+because 60.00 is not 60.15, about every 6.6 s two periods fall into one
+tick. The signal then carries `si_overrun` 1 (the tick thread sees two
+periods due) and the Mac's Ticks are credited with both
+(`PendingTicks`, `tick_clock.h`), so Ticks keep 60.15 a second. Ticks
+must keep coming from the clock this way: counting kernel ticks, or one
+Mac interrupt per kernel tick, would run the Mac's clock 0.25% slow. The
+same holds for a kernel-side source (virtual IRQ from the tick
+interrupt): it has to count Mac periods from the VIA clock, not from
+jiffies.
+
 ### 2.7 Cache instructions (`M68K_MACOS_F_CACHE`)
 
 The 68040 ROM flushes the caches with `CPUSHA` after every `BlockMove` (and the

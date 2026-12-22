@@ -444,6 +444,7 @@ m68k:68030`), and they run in every macbox test above.
 | `seccomp_cache_first=0` (kernel) | 2 | sandboxed system calls take the full seccomp entry path again (patch 0124; `1` keeps only the C check; at run time in `/sys/module/kernel/parameters/seccomp_cache_first`) |
 | `m68k_sysexit_sched=always` (kernel) | off | `schedule()` after every system call with exit work, as before patch 0112 ([sched-overhead.md](sched-overhead.md)) |
 | `sched_pelt=on` (kernel) | off | keep PELT load averages, as before patch 0114 |
+| `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
@@ -602,3 +603,73 @@ trap and argument rules, stacked filters, and arguments and bad numbers
 through the short path. In QEMU (q800, `-icount 6`, kernel with 0112) a filtered `getpid`
 cost 25.9 us with the cache test off and 11.0 us with it on, against
 7.3 us without a filter. These are QEMU timings, not a real Mac's.
+
+## A 60 Hz kernel tick
+
+The portable kernel (`scripts/build.sh`, the one for the SE/30, IIcx and
+IIci) ticks at 60 Hz instead of 100 Hz. m68k gave `CONFIG_HZ` no prompt;
+patch 0160 gives it one on the Mac (50 to 1000). The tick is VIA 1 timer
+1: 783360 / 60 = 13056 VIA cycles, exact (100 Hz truncates 7833.6), well
+inside the 16-bit latch; a `static_assert` in `via.c` checks the latch
+for any HZ. `mac_read_clk()` reads only the counter's high byte, at most
+`0x32` at 60 Hz, so its wrap inference is unchanged, and wall time comes
+from the VIA count, not from jiffies.
+
+Each tick costs the 16 MHz 68030 a VIA interrupt, a clocksource read and
+about 7,000 cycles of timekeeping, plus the scheduler tick and the timer
+wheel. 60 Hz removes 40% of them. Sleeps, poll timeouts and time slices
+round to 16.7 ms instead of 10 ms.
+
+| switch | effect |
+|---|---|
+| `M68K_HZ=100 scripts/build.sh` | the portable kernel at 100 Hz again (any rate from 50 to 1000) |
+| `M68K_PROFILE=quadra` | 100 Hz unless `M68K_HZ` says otherwise |
+
+The Quadra profile stays at 100 Hz: on the 68040 the tick is about 6 times
+cheaper and the audit below found 60 Hz costs there (sound lead, input
+latency) that the 030 figures do not pay for yet. A portable kernel on a
+Quadra runs at 60 Hz, which is why patch 0161 is needed.
+
+### Snow figures
+
+Snow SE/30, 16 MB, Speedometer 4.02 CPU test, n=1, model time (not a
+real Mac). Both images built with `tools/speed/snow-bench.py` from the
+same tree apart from the tick (main 9cb26cb, variant `o2-main`):
+
+| | 100 Hz (main) | 60 Hz |
+|---|---|---|
+| CPU score, window visible | 0.146 | **0.169** (+16%) |
+| CPU score, window minimised | 0.154 | **0.166** (+8%) |
+| VIA timer interrupts/s (visible) | 100.6 | 60.4 |
+| clocksource reads/s (visible) | 807 | 676 |
+| context switches/s (visible) | 49.1 | 41.0 (desk to Mac 13.0 to 8.8) |
+| timekeeping, clock, timers (% of cycles, visible) | 10.7 | 8.0 |
+| scheduler (% of cycles, visible) | 7.0 | 5.3 |
+| Mac code in RAM (% of cycles, visible) | 33.3 | 36.8 |
+
+The difference is ten times the noise between images (about ±0.002).
+The visible test gains more than the tick alone, because desk's polls and
+the Mac's input wakes now fall on the same 16.7 ms grid, which cut the
+desk/Mac switches by a third.
+
+### Audit
+
+| code | HZ use | at 60 Hz |
+|---|---|---|
+| `via.c` clocksource and tick | `783360 / HZ` | exact period; the NuBus stuck-line poll runs every 16.7 ms |
+| `via-macii` (ADB), `adb.c` | none, or `msleep` at probe | unchanged |
+| `mac_esp`, `esp_scsi`, `sonic` | timeouts in whole seconds of `HZ` | unchanged |
+| `NCR5380` (`mac_scsi`, SE/30 and IIcx) | busy poll of about 5 ms, then sleeps of one jiffy | a target slower than the busy poll waits in 16.7 ms steps instead of 10 ms; the calibration window is 267 ms instead of 256 ms, so the busy poll is 4% longer. BlueSCSI answers inside the busy poll |
+| `macboing` (console bell) | `rate / HZ` samples a jiffy | 370 a jiffy, below the 1024-sample FIFO |
+| `quadra_pcm` (0082, 0096, 0097; Quadra 610/800 only) | `RATE / HZ` a jiffy, lead 768 | a jiffy drains 368 samples, so the 768 lead leaves 18 ms for a late run instead of 25 ms. Patch 0161 makes the lead 960 below 100 Hz (27 ms; the FIFO holds 1024). The sound is 9 ms later |
+| macbox tick thread | absolute `clock_nanosleep`, `tick_periods_due()` on `CLOCK_MONOTONIC` | wakes on the first jiffy after the deadline; periods come from the clock |
+| macbox tick signal | POSIX timer, 16.625 ms, `si_overrun` | the timer fires on a jiffy; about every 6.6 s two periods fall in one jiffy and the signal carries overrun 1. Ticks stay at 60.15 a second ([kernel-personality.md](kernel-personality.md#26-virtual-interrupts)) |
+| `MacboxSoundWait`, `wait_for_input` | futex deadlines (2 periods, 10 ms) as failsafes | they round up to the next jiffy; the tick ends the wait first |
+| `AudioPace`, `audio_macbox.cpp` | nanoseconds | unchanged |
+| desk poll timeouts (16 ms slide, 21 ms zoom frames, the menu clock) | absolute `poll()` deadlines | a 16 ms frame wakes after 16 to 33 ms instead of 16 to 26 ms; the animations step by elapsed time |
+| scheduler | tick preemption, `sched_clock` from jiffies on m68k | a CPU-bound thread runs up to 16.7 ms before the tick preempts it (wakeup preemption is unchanged); run time is accounted in 16.7 ms steps |
+| `/proc/uptime`, `times()`, `/proc/PID/stat` | `USER_HZ` 100 | unchanged |
+| `clock-probe.sh` | compared the timer rate with 100 | compares it with 60 or 100, whichever the rate is near |
+
+### Tests
+
