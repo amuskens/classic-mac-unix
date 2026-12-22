@@ -155,4 +155,5 @@ key has (`mount_granted_places` in `server.c`).
   file beside it; the test checks the Mac's `Volumes` folder from inside
   its namespace (the home's folders, no dot folder, no loose file), that
   nothing was mounted before Allow, that `~/Mac/Volumes` is empty outside,
-  and root's record.
+  root's record, and that the Mac has the place again after it restarts.
+  It passed (36 checks) on the q800 with System 7.5.3.
