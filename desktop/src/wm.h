@@ -42,6 +42,7 @@ typedef struct Win {
 	int flags;			/* DESK_WF_* */
 	unsigned edit_mask;		/* DESK_EDIT_* for this window's current focus */
 	uint8_t lut[256];		/* client palette index -> desktop palette index */
+	uint8_t guest_rgb[256][3];	/* the client's own colours (valid when !lut_identity) */
 	int lut_identity;
 	uint8_t keys[96];		/* evdev keys sent down to this window (bitmap) */
 	int button_down;
@@ -66,6 +67,7 @@ typedef struct Win {
 	 * under its screen. direct_fd is the server's end of the pipe the
 	 * client closes once it draws into its own buffer again. */
 	int direct, direct_fd, direct_refused;
+	int direct_clut;		/* the hardware CLUT holds guest_rgb while direct */
 	uint32_t direct_grants, direct_revokes;
 } Win;
 

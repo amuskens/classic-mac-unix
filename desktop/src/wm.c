@@ -438,6 +438,7 @@ int wm_fullscreen(const Win *w) { return w && w == fullscreen; }
  * (always the full-screen one), and when wm.c last drew on the screen. */
 static Win *direct_win;
 static uint32_t direct_quiet;
+static Win *direct_repaint;	/* shows raw guest indices: translate it again */
 int wm_direct_on = 1;
 static void direct_end(void);
 static void leave_fullscreen(void);
@@ -1778,6 +1779,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	win->lut_identity = 1;
 	for (int i = 0; i < 256; i++)
 		win->lut[i] = i;
+	memcpy(win->guest_rgb, desk_palette, sizeof win->guest_rgb);
 	win->direct_fd = -1;
 	if (flags & DESK_WF_SPACE) {
 		/* Reserve a fresh Space without painting the guest on Finder or
@@ -1909,6 +1911,7 @@ void wm_destroy(Win *w)
 	if (overview) ov_forget(w->id);
 	int redraw = fullscreen == w || (w->exclusive && was_front && !overview);
 	if (direct_win == w) direct_end();
+	if (direct_repaint == w) direct_repaint = NULL;
 	if (motion.expand_id == w->id) { motion.expand_id = 0; motion_finish(); }
 	if (w == fullscreen) leave_fullscreen();
 	if (w->exclusive) remove_space(w->space);
@@ -2166,6 +2169,13 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb)
 	if (count > 256 - first)
 		count = 256 - first;
 	int changed = 0;
+	/* A Mac drawing directly shows its exact colours (the hardware CLUT
+	 * holds them): any change, even one the desktop palette would not
+	 * see, takes the screen back so the next offer loads the new ones. */
+	if (memcmp(w->guest_rgb[first], rgb, 3 * count)) {
+		memcpy(w->guest_rgb[first], rgb, 3 * count);
+		if (w->direct) direct_end();
+	}
 	for (int i = 0; i < count; i++) {
 		uint8_t v = palette_nearest(rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]);
 		if (v != w->lut[first + i]) {
@@ -4499,6 +4509,13 @@ static void direct_end(void)
 		w->dirty_pages = NULL;
 	memset(w->page_map, 0, sizeof w->page_map);
 	w->next_poll = 0;
+	/* The screen holds the Mac's own indices, shown through its CLUT,
+	 * which plat_direct_revoke has just replaced: repaint it through the
+	 * translation table, outside whatever drawing called us. */
+	if (w->direct_clut) {
+		w->direct_clut = 0;
+		direct_repaint = w;
+	}
 }
 
 void wm_direct_stop(void)
@@ -4609,6 +4626,12 @@ static int timeout(uint32_t now)
 void wm_tick(uint32_t now)
 {
 	event_now = now;
+	if (direct_repaint) {
+		Win *w = direct_repaint;
+		direct_repaint = NULL;
+		if (w == fullscreen && !overview) full_paint(w->content);
+		else wm_redraw_all();
+	}
 	int level;
 	if (!energy_due(now, &level)) energy_set(level);
 	if (energy.level == 2) return;

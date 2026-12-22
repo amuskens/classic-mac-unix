@@ -459,9 +459,35 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	w->next_poll = 0;
 	wm_tick(t += 1200);
 	CHECK(direct_offers == 3 && w->direct, "a Mac whose screen changed is asked again");
+	/* A Mac with its own colours (gamma, a custom CLUT) draws its own
+	 * indices through its own CLUT; on revoke the desktop translates the
+	 * window again. Any colour change takes the screen back, even one
+	 * the desktop's palette cannot show. */
+	wm_set_palette(w, C_RED, 1, desk_palette[C_GRAY5]);
+	CHECK(direct_revokes == 3 && !w->direct && !w->lut_identity, "a palette change takes the screen back");
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 4 && w->direct, "a Mac with its own colours is offered the frame buffer");
+	w->direct_clut = 1;		/* as the server does once the Mac draws */
+	w->buf[5*800+5] = C_RED;
+	scr.pix[5*800+5] = C_RED;	/* the Mac's own index, on the screen */
+	wm_direct_stop();
+	CHECK(direct_revokes == 4 && !w->direct && !w->direct_clut, "revoked");
+	wm_tick(++t);
+	CHECK(scr.pix[5*800+5] == C_GRAY5, "after revoke the window is shown through the table again");
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 5 && w->direct, "offered again");
+	wm_set_palette(w, C_RED, 1, (const uint8_t[]){ 0x55, 0x55, 0x56 });
+	CHECK(direct_revokes == 5 && !w->direct && w->lut[C_RED] == C_GRAY5, "a colour the table cannot see takes the screen back");
+	wm_set_palette(w, C_RED, 1, desk_palette[C_RED]);
+	w->buf[5*800+5] = shown;
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 6 && w->direct, "offered again with the standard colours");
 	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
 	wm_key(33,0,0,0,++t);
-	CHECK(direct_revokes == 3 && !w->direct && !wm_fullscreen(w), "leaving full screen takes the screen back");
+	CHECK(direct_revokes == 6 && !w->direct && !wm_fullscreen(w), "leaving full screen takes the screen back");
 	direct_capable = 0;
 	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
 	wm_key(33,0,0,0,++t);

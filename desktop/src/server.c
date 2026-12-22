@@ -204,6 +204,23 @@ static int set_palette(const uint8_t (*brand)[3])
 	return 1;
 }
 
+/* A Mac drawing straight into an 8-bit frame buffer: its own colours. */
+static int put_cmap(const uint8_t (*rgb)[3])
+{
+	uint16_t r[256], g[256], b[256];
+	for (int i = 0; i < 256; i++) {
+		r[i] = rgb[i][0] * 0x0101;
+		g[i] = rgb[i][1] * 0x0101;
+		b[i] = rgb[i][2] * 0x0101;
+	}
+	struct fb_cmap cmap = { 0, 256, r, g, b, NULL };
+	if (ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0) {
+		LOG("direct drawing: FBIOPUTCMAP: %s", strerror(errno));
+		return 0;
+	}
+	return 1;
+}
+
 /* The splash owns the display until the first desktop repaint. Fixed
  * palettes and packed displays use the normal conversion path throughout. */
 int plat_startup_palette(const uint8_t (*rgb)[3])
@@ -584,7 +601,7 @@ int plat_direct_capable(const Win *w)
 	const Client *c = w->cl;
 	return direct_fb_ok() && c && c->mac && c->fd >= 0 && viewer < 0 && !energy_level &&
 	       w->bw == screen.w && w->bh == screen.h &&
-	       (fb_bpp != 8 || (w->lut_identity && w->stride == (int)fb_fix.line_length));
+	       (fb_bpp != 8 || w->stride == (int)fb_fix.line_length);
 }
 
 int plat_direct_offer(Win *w)
@@ -663,6 +680,11 @@ void plat_direct_revoke(Win *w)
 	}
 	if (!done)
 		LOG("direct drawing: window %d did not give the screen back within 300 ms", w->id);
+	else if (w->direct_revokes <= 3)
+		LOG("direct drawing: window %d gave the screen back in %u ms", w->id,
+		    (unsigned)(plat_now_ms() - t0));
+	if (w->direct_clut)
+		set_palette(NULL);	/* wm.c repaints the window through its table */
 	close(w->direct_fd);
 	w->direct_fd = -1;
 }
@@ -1872,6 +1894,10 @@ static void client_message(int slot)
 			if (!m.direct.on && m.direct.reason != DESK_DIRECT_CHANGED)
 				LOG("direct drawing: %s (pid %d) declined (%s)", c->name, (int)c->pid,
 				    m.direct.reason == DESK_DIRECT_FORMAT ? "its screen has another format" : "failed");
+			/* The Mac now draws its own indices: show them in its own
+			 * colours, as a real Mac would (8-bit, translated palette). */
+			if (m.direct.on && w->direct && fb_bpp == 8 && !w->lut_identity && !w->direct_clut)
+				w->direct_clut = put_cmap(w->guest_rgb);
 			wm_direct_state(w, m.direct.on, m.direct.reason);
 		}
 		break;
