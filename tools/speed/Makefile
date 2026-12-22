@@ -2,8 +2,9 @@
 # poll rules (macbox/basilisk/tick_clock.h, background.h, audio_pace.h,
 # macbox/bluescsi_poll.h), speedprobe's ATC layout (macbox/speedprobe_atc.h)
 # the range logic of the kernel's Mac cache push (patches/kernel/0100,
-# kflush-test.c) and the kernel's virq rule against macbox's SIG_IRQ
-# handler (patches/kernel/0150, virq-test.c).
+# kflush-test.c), the kernel's virq rule against macbox's SIG_IRQ
+# handler (patches/kernel/0150, virq-test.c), and snow-bench's scored
+# window and cycle ledger (ledger-test.py).
 # make -C tools/speed test
 OBJ ?= ../../out/host-speed-tests
 
@@ -22,3 +23,4 @@ test:
 	$(OBJ)/atc-walk-test
 	$(OBJ)/kflush-test
 	$(OBJ)/virq-test
+	python3 ledger-test.py

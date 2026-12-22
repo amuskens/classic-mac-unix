@@ -31,7 +31,7 @@
          };
          emu.status_update()?;
  
-@@ -889,6 +894,28 @@
+@@ -889,6 +894,31 @@
      /// time (snow-bench: commands to a guest shell without host timing).
      pub fn serial_push(&mut self, ch: crate::mac::scc::SccCh, data: &[u8]) {
          self.config.scc_mut().push_rx(ch, data);
@@ -43,11 +43,11 @@
 +        self.pccount = Some(Box::new(pccount::PcCounter::new(watches, now)));
 +    }
 +
-+    /// Stop counting: ((address, key) -> count, start cycle, end cycle).
++    /// Stop counting: ((address, key) -> arrivals, start cycle, end cycle).
 +    #[allow(clippy::type_complexity)]
 +    pub fn pccount_stop(
 +        &mut self,
-+    ) -> Option<(std::collections::HashMap<(Address, [u32; 3]), u64>, Ticks, Ticks)> {
++    ) -> Option<(std::collections::HashMap<(Address, [u32; 3]), pccount::Hit>, Ticks, Ticks)> {
 +        let now = self.config.cpu_cycles();
 +        self.pccount.take().map(|c| (c.counts, c.start, now))
 +    }
@@ -55,12 +55,15 @@
 +    #[inline(always)]
 +    fn pccount_check(&mut self) {
 +        if let Some(c) = self.pccount.as_mut() {
-+            c.check(self.config.cpu_regs(), self.config.ram());
++            let regs = self.config.cpu_regs();
++            if c.arrived(regs) {
++                c.hit(regs, self.config.ram(), self.config.cpu_cycles());
++            }
 +        }
      }
  
      /// A copy of guest RAM (for locating code the profile sampled).
-@@ -1483,6 +1510,9 @@
+@@ -1483,6 +1513,9 @@
                  if self.profiler.is_some() {
                      self.profile_check();
                  }
@@ -72,7 +75,7 @@
                  // Only poll if RX is enabled and no character is available (ready for new packet)
 --- /dev/null
 +++ b/core/src/emulator/pccount.rs
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,152 @@
 +//! Exact event counts for a Linux guest (apple-linux snow-bench,
 +//! patches/snow_core-pc-count.patch).
 +//!
@@ -83,6 +86,11 @@
 +//! whether the CPU is in supervisor mode at a watched address; that is a
 +//! bit test in a bitmap, so a run with counting on costs little more than
 +//! one without.
++//!
++//! Each key also keeps the CPU cycle of its first and its last arrival
++//! (pccount v2), so that a runner can place a rare event exactly in time:
++//! snow-bench cuts the scored window of a Speedometer test from the first
++//! to the last _Microseconds emulator trap.
 +//!
 +//! An address counts once per arrival: the PC has to change to it. The
 +//! CPU takes an interrupt at the end of the step that reached the
@@ -98,10 +106,10 @@
 +/// What a hit is counted under (up to three per watch).
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub enum KeyField {
-+    D0,
-+    D1,
-+    A0,
-+    A1,
++    /// Data register d0-d7
++    D(u8),
++    /// Address register a0-a6
++    A(u8),
 +    /// The current task_struct (thread_info.task at the base of the 8 KB
 +    /// kernel stack)
 +    Task,
@@ -112,11 +120,16 @@
 +
 +impl KeyField {
 +    pub fn parse(s: &str) -> Option<Self> {
++        let reg = |p: &str, max: u8| s.strip_prefix(p).and_then(|n| n.parse::<u8>().ok()).filter(|n| *n <= max);
++        if s.len() == 2 {
++            if let Some(n) = reg("d", 7) {
++                return Some(Self::D(n));
++            }
++            if let Some(n) = reg("a", 6) {
++                return Some(Self::A(n));
++            }
++        }
 +        Some(match s {
-+            "d0" => Self::D0,
-+            "d1" => Self::D1,
-+            "a0" => Self::A0,
-+            "a1" => Self::A1,
 +            "task" => Self::Task,
 +            "arg1" => Self::Arg(1),
 +            "arg2" => Self::Arg(2),
@@ -131,10 +144,18 @@
 +/// megabytes of RAM).
 +const LIMIT: Address = 0x0100_0000;
 +
++/// One key's arrivals: how many, and the CPU cycles of the first and last.
++#[derive(Clone, Copy, Debug)]
++pub struct Hit {
++    pub n: u64,
++    pub first: u64,
++    pub last: u64,
++}
++
 +pub struct PcCounter {
 +    bitmap: Vec<u64>,
 +    watches: HashMap<Address, Vec<KeyField>>,
-+    pub counts: HashMap<(Address, [u32; 3]), u64>,
++    pub counts: HashMap<(Address, [u32; 3]), Hit>,
 +    last_pc: Address,
 +    pub start: u64,
 +}
@@ -169,25 +190,26 @@
 +        }
 +    }
 +
++    /// After an instruction: did the CPU just arrive, in supervisor mode,
++    /// at a watched address? (The caller then calls `hit` with the cycle
++    /// count, which is read only for the rare arrival.)
 +    #[inline(always)]
-+    pub fn check(&mut self, regs: &RegisterFile, ram: &[u8]) {
++    pub fn arrived(&mut self, regs: &RegisterFile) -> bool {
 +        let pc = regs.pc;
 +        if pc == self.last_pc {
-+            return;
++            return false;
 +        }
 +        self.last_pc = pc;
 +        if pc >= LIMIT || regs.sr.0 & 0x2000 == 0 {
-+            return;
++            return false;
 +        }
 +        let i = (pc >> 1) as usize;
-+        if self.bitmap[i / 64] & (1 << (i % 64)) == 0 {
-+            return;
-+        }
-+        self.hit(pc, regs, ram);
++        self.bitmap[i / 64] & (1 << (i % 64)) != 0
 +    }
 +
 +    #[cold]
-+    fn hit(&mut self, pc: Address, regs: &RegisterFile, ram: &[u8]) {
++    pub fn hit(&mut self, regs: &RegisterFile, ram: &[u8], cycles: u64) {
++        let pc = regs.pc;
 +        let Some(fields) = self.watches.get(&pc) else {
 +            return;
 +        };
@@ -195,14 +217,14 @@
 +        let mut key = [0u32; 3];
 +        for (k, f) in key.iter_mut().zip(fields.iter()) {
 +            *k = match f {
-+                KeyField::D0 => regs.d[0],
-+                KeyField::D1 => regs.d[1],
-+                KeyField::A0 => regs.a[0],
-+                KeyField::A1 => regs.a[1],
++                KeyField::D(n) => regs.d[usize::from(*n)],
++                KeyField::A(n) => regs.a[usize::from(*n)],
 +                KeyField::Task => ram_long(ram, regs.isp.wrapping_sub(1) & !0x1FFF),
 +                KeyField::Arg(n) => ram_long(ram, sp.wrapping_add(4 * u32::from(*n))),
 +            };
 +        }
-+        *self.counts.entry((pc, key)).or_insert(0) += 1;
++        let h = self.counts.entry((pc, key)).or_insert(Hit { n: 0, first: cycles, last: cycles });
++        h.n += 1;
++        h.last = cycles;
 +    }
 +}
