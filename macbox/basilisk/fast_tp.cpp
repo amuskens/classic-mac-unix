@@ -99,6 +99,10 @@ bool macbox_fast_tp_init(void)
 		off_reason = "MACBOX_FAST_TP=0";
 		return false;
 	}
+	if (access("/etc/macbox/no-fast-tp", F_OK) == 0) {
+		off_reason = "/etc/macbox/no-fast-tp";
+		return false;
+	}
 	uint32_t here = (uint32_t)(uintptr_t)__builtin_frame_address(0);
 	uint32_t lo, hi, below;
 	if (!stack_mapping(here, lo, hi, below)) {
