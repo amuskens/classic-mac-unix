@@ -14,11 +14,10 @@ Each figure is marked as measured on the G4, measured under TCG, or
 estimated. Treat every estimated score as a hypothesis, because it rests
 on a native MacBench score that has never been measured on this machine.
 
-Two changes that follow from this round are planned as separate work and
-are not described here as done: the desktop `dcbz` fix (planned in
-`desktop/ppc-vram-fill`) and a KVM exit patch (planned in
-`powerpc/kvm-pr-fewer-exits`). Neither has been merged when this page was
-written.
+Two changes followed from this round. The desktop `dcbz` fix merged in
+pull request #106 (QEMU counts only; its time saving on the G4 is not
+measured). A KVM exit patch for items 2 to 4 below is in
+`powerpc/kvm-pr-fewer-exits` and has been tested only in nested QEMU.
 
 ## What was measured
 
@@ -215,8 +214,7 @@ below are after independent review, and are estimates.
    desktop fills VRAM with white, 64,800 traps and about 65-160 ms per
    full-screen fill, from glibc `memset` using `dcbz` on cache-inhibited
    VRAM emulated in `align.c:349-353`. A framebuffer-aware fill at one
-   choke point fixes it (15 to 30 lines); that fix is planned in
-   `desktop/ppc-vram-fill`. Also: cap viewer FramebufferUpdateRequest and
+   choke point fixes it; pull request #106 does this. Also: cap viewer FramebufferUpdateRequest and
    send none while hidden; a shared-memory display backend (5-15 ms per
    full frame); build flags `-mcpu=750 -mtune=7450 -O2` with an AltiVec
    unit chosen through HWCAP, small gain.
@@ -237,7 +235,9 @@ Not worth doing: a sid-map thrash fix (about 0%), MMIO and interrupt exits
 OpenBIOS PIO (5 to 12 s per cold boot only), and a timebase-jump theory for
 the 578 run, which does not fit a steady slowdown.
 
-A KVM exit patch is planned in `powerpc/kvm-pr-fewer-exits`; which of these items it covers is not decided.
+The branch `powerpc/kvm-pr-fewer-exits` works on items 2 to 4: it keeps
+shadow segments across mode changes, narrows the flush after BAT writes and
+skips the non-volatile register reload after emulation.
 
 ## How far toward 80 to 90% of native
 
