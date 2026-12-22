@@ -236,6 +236,12 @@ dialog all the same, and that code is **not run**:
 
 ## Step 3 (planned): customised dialogs, by proxy
 
+The direction the owner set (2026-12-22): macbox reads the application's
+resource fork and builds its custom dialogs from the `DLOG` and `DITL`
+resources ahead of time, so the desktop can show the application's own
+items (Photoshop's Format menu) in its dialog. The list of tried
+applications above is the stopgap until then.
+
 The custom calls name a `DLOG`/`DITL` in the application. The first items
 are Standard File's own; the rest are the application's (a format menu, a
 "Save a copy" box, an Options button). The desktop can draw those items
