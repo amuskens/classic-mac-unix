@@ -796,9 +796,16 @@ static void draw(Dlg *d)
 {
 	Surface s;
 	surface_init(&s, d->win->buf, d->W, d->H, d->W);
+	UiControl c[12];
+	if (d->kind == DESK_FILE_PLACE) {
+		/* the question alone: the window is the alert box */
+		draw_alert(&s, d);
+		ui_draw(&s, &d->ui, c, alert_controls(d, c));
+		wm_damage(d->win, whole(d));
+		return;
+	}
 	box_border(&s, whole(d));
 	int save = d->kind == DESK_FILE_SAVE;
-	UiControl c[12];
 	int n = base_controls(d, c);
 	UiState quiet = {0};
 	const UiState *ui = d->confirm ? &quiet : &d->ui;
@@ -865,7 +872,7 @@ static int home_focus(const Dlg *d)
 static void finish(Dlg *d, int status, int replacing, uint32_t type, const char *rel)
 {
 	char full[DESK_FILE_REL] = "", dir[DESK_FILE_REL];
-	if (status == DESK_FILE_OK) {
+	if (status == DESK_FILE_OK && d->kind != DESK_FILE_PLACE) {
 		const char *name = strrchr(rel, '/');
 		/* (choose() checked that both fit) */
 		if (mac_rel(d, d->place, rel, full) && mac_rel(d, d->place, d->rel, dir))
@@ -1079,7 +1086,9 @@ void fdlg_event(Win *w, struct desk_event *e)
 	int key = e->kind == DESK_EV_KEY && e->value;
 	int cmd = key && (e->mods & DESK_MOD_META);
 	if (key && (e->ch == 27 || (e->ch == '.' && cmd))) {
-		if (d->confirm) {
+		if (d->kind == DESK_FILE_PLACE)
+			finish(d, DESK_FILE_CANCELLED, 0, 0, "");
+		else if (d->confirm) {
 			d->confirm = 0;
 			d->ui = (UiState){ .focus = home_focus(d) };
 			draw(d);
@@ -1174,11 +1183,21 @@ void fdlg_event(Win *w, struct desk_event *e)
 		if (choose(d, 0)) return;
 		break;
 	case ALLOW:
+		if (d->kind == DESK_FILE_PLACE) {
+			/* mounted before the answer: the Mac lists it at once */
+			int err = plat_file_grant(d->cookie, d->places[d->place].name);
+			finish(d, err ? DESK_FILE_CANCELLED : DESK_FILE_OK, 0, 0, "");
+			return;
+		}
 		d->confirm = 0;
 		d->ui = (UiState){ .focus = home_focus(d) };
 		if (choose(d, 1)) return;
 		break;
 	case DENY:
+		if (d->kind == DESK_FILE_PLACE) {
+			finish(d, DESK_FILE_CANCELLED, 0, 0, "");
+			return;
+		}
 		d->confirm = 0;
 		d->ui = (UiState){ .focus = home_focus(d) };
 		break;
@@ -1220,7 +1239,7 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 		if (!text_ok(places[i].name, sizeof places[i].name) || !text_ok(places[i].path, sizeof places[i].path) ||
 		    !fdlg_mac_name_ok(places[i].name) || places[i].path[0] != '/')
 			return EINVAL;
-	if (ask->kind != DESK_FILE_OPEN && ask->kind != DESK_FILE_SAVE)
+	if (ask->kind != DESK_FILE_OPEN && ask->kind != DESK_FILE_SAVE && ask->kind != DESK_FILE_PLACE)
 		return EINVAL;
 	if (ask->ntypes > DESK_FILE_TYPES || !text_ok(ask->prompt, sizeof ask->prompt) ||
 	    !text_ok(ask->name, sizeof ask->name) || !text_ok(ask->app, sizeof ask->app) ||
@@ -1258,6 +1277,42 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 		memcpy(d->places, places, nplaces * sizeof places[0]);
 	d->place = -1;
 	snprintf(d->who, sizeof d->who, "%s", who && *who ? who : "this Mac");
+	if (ask->kind == DESK_FILE_PLACE) {
+		/* The Mac looked into a place it does not have: only the
+		 * question. A place it has already is mounted and answered. */
+		int at = -1;
+		for (int i = 0; i < nplaces; i++)
+			if (!strcmp(places[i].name, ask->name)) at = i;
+		if (at < 0) {
+			free(d);
+			return ENOENT;
+		}
+		if (places[at].granted) {
+			int err = plat_file_grant(cookie, places[at].name);
+			plat_file_answer(cookie, ask->id, err ? DESK_FILE_CANCELLED : DESK_FILE_OK, 0, 0, "");
+			free(d);
+			return 0;
+		}
+		d->place = at;
+		d->confirm = ASK_ALLOW;
+		d->W = 330;
+		d->H = 122;
+		uint8_t *q = calloc(d->W, d->H);
+		int qx = owner->content.x0 + (owner->content.x1 - owner->content.x0 - d->W) / 2;
+		int qy = owner->content.y0 + (owner->content.y1 - owner->content.y0 - d->H) / 3;
+		if (qx + d->W > wm_screen->w - 4) qx = wm_screen->w - 4 - d->W;
+		if (qx < 4) qx = 4;
+		if (qy < MENUBAR_H + 2) qy = MENUBAR_H + 2;
+		if (q) d->win = wm_create(d->W, d->H, qx, qy, "Allow", DESK_WF_NOCLOSE, q, d->W, NULL, WK_FILE);
+		if (!d->win) {
+			free(q);
+			free(d);
+			return q ? EBUSY : ENOMEM;
+		}
+		dialogs[slot] = d;
+		draw(d);
+		return 0;
+	}
 	/* the shared folder is not shown again inside Home */
 	for (int i = 0; i < nplaces; i++) {
 		size_t hl = strlen(places[i].path);

@@ -1857,23 +1857,29 @@ static int mac_grant_key(Client *c, char key[GRANT_KEY], char *root, size_t size
 	       grants_key(sess_uid, instance, key) && mac_share_root(c, root, size) == 0;
 }
 
-/* When a Mac connects: the places it was granted before */
+/* When a Mac connects, and again whenever it asks for a dialog (a disk
+ * may have come since): the places it was granted before are mounted, and
+ * the others are offered as closed folders, which bring the question when
+ * the Mac looks into one. */
 static void mount_granted_places(Client *c)
 {
 	char key[GRANT_KEY], root[DESK_FILE_REL];
 	Place places[PLACE_MAX];
-	if (c->places_mounted || !sess_uid)
+	if (!sess_uid || !mac_grant_key(c, key, root, sizeof root))
 		return;
+	int first = !c->places_mounted;
 	c->places_mounted = 1;
-	if (!mac_grant_key(c, key, root, sizeof root))
-		return;
 	int n = places_list(sess_home, places, PLACE_MAX);
 	for (int i = 0; i < n; i++)
 		if (grants_has(sess_uid, key, places[i].id)) {
+			if (!first)
+				continue;	/* (a dialog mounts what is new when a file is chosen) */
 			int err = grants_mount(c->pid, root, &places[i]);
 			LOG("places: \"%s\" for %s (pid %d, %s): %s", places[i].name, c->name, c->pid, key,
 			    err ? "could not be mounted" : "mounted");
-		}
+		} else if (grants_offer(c->pid, root, &places[i]) && first)
+			LOG("places: \"%s\" could not be offered to %s (pid %d, %s)", places[i].name, c->name,
+			    c->pid, key);
 }
 
 /* The places the dialog offers the Mac of C, and how the question names it */
@@ -1962,9 +1968,13 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 		why = "no shared folder record";
 	FilePlace places[FDLG_PLACES];
 	char who[40] = "";
+	if (!why && c->verified_mac)
+		mount_granted_places(c);
 	int nplaces = why ? 0 : file_places(c, places, who, sizeof who);
 	int err = why ? 0 : fdlg_open(m, root, w, c, places, nplaces, who);
-	if (!why && !err)
+	if (!why && !err && m->kind == DESK_FILE_PLACE)
+		LOG("places: %s (pid %d) looks into \"%.31s\", request %u", c->name, c->pid, m->name, m->id);
+	else if (!why && !err)
 		LOG("native %s dialog for %s (pid %d), request %u", m->kind == DESK_FILE_SAVE ? "Save" : "Open",
 		    c->name, c->pid, m->id);
 	if (err)

@@ -395,6 +395,9 @@ static void mount_child(pid_t pid, const char *share, const Place *p, const char
 	fstat(vol, &vs);
 	if (mkdirat(vol, p->name, 0755) < 0 && errno != EEXIST)
 		_exit(15);
+	/* (it may be the closed folder of grants_offer) */
+	if (p->home && fchmodat(vol, p->name, 0755, 0) < 0)
+		_exit(15);
 	if (!p->home) {
 		if (is_mount_point(vol, p->name, vs.st_dev))
 			_exit(0);	/* there already */
@@ -480,6 +483,31 @@ int grants_unmount(pid_t pid, const char *share, const Place *p)
 	return run_child(pid, share, p, NULL, 1);
 }
 
+int grants_offer(pid_t pid, const char *share, const Place *p)
+{
+	if (pid <= 1 || !share || share[0] != '/' || !name_ok(p->name))
+		return -1;
+	pid_t c = fork();
+	if (c < 0)
+		return -1;
+	if (c == 0) {
+		char ns[48];
+		snprintf(ns, sizeof ns, "/proc/%d/ns/mnt", (int)pid);
+		int nsfd = open(ns, O_RDONLY | O_CLOEXEC);
+		if (nsfd < 0 || setns(nsfd, CLONE_NEWNS) < 0)
+			_exit(13);
+		int vol = volumes_folder(share);
+		if (vol < 0)
+			_exit(14);
+		/* root's and closed: the Mac sees a folder it cannot list */
+		_exit(mkdirat(vol, p->name, 0700) < 0 && errno != EEXIST ? 15 : 0);
+	}
+	int st = 0;
+	pid_t r;
+	do r = waitpid(c, &st, 0); while (r < 0 && errno == EINTR);
+	return r == c && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
 #else	/* a host test build: nothing to mount */
 
 int grants_mount(pid_t pid, const char *share, const Place *p)
@@ -489,6 +517,12 @@ int grants_mount(pid_t pid, const char *share, const Place *p)
 }
 
 int grants_unmount(pid_t pid, const char *share, const Place *p)
+{
+	(void)pid; (void)share; (void)p;
+	return -1;
+}
+
+int grants_offer(pid_t pid, const char *share, const Place *p)
 {
 	(void)pid; (void)share; (void)p;
 	return -1;

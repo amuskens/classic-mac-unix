@@ -557,6 +557,35 @@ int main(int argc, char **argv)
 	enter();
 	assert(got.n == answers + 5 && dlg());
 	key(27, 1);
+	/* The Mac looks into a place by itself (its own dialog, the Finder):
+	 * only the question. Don't Allow and Esc answer no; Allow mounts
+	 * first and answers yes; a place it has is mounted without asking. */
+	pl[0].granted = 0;
+	a = ask(DESK_FILE_PLACE, "");
+	snprintf(a.name, sizeof a.name, "Home");
+	int g0 = grants, n0 = got.n;
+	assert(OPEN_PLACES(a, share) == 0 && dlg() && fdlg_entries(mac, NULL, NULL, 0) == 0);
+	if (argc > 1) shot(argv[1], "filedialog-place");
+	key(27, 1);
+	assert(got.n == n0 + 1 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg());
+	assert(OPEN_PLACES(a, share) == 0);
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 330 - 196 + 20, .y = 122 - 32 + 10 });
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 330 - 196 + 20, .y = 122 - 32 + 10 });
+	assert(got.n == n0 + 2 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg());
+	assert(OPEN_PLACES(a, share) == 0);
+	grant_fails = 1;
+	enter();
+	assert(got.n == n0 + 3 && got.status == DESK_FILE_CANCELLED && grants == g0 + 1 && !dlg());
+	grant_fails = 0;
+	assert(OPEN_PLACES(a, share) == 0);
+	enter();
+	assert(got.n == n0 + 4 && got.status == DESK_FILE_OK && grants == g0 + 2 && !strcmp(granted, "Home") && !dlg());
+	snprintf(a.name, sizeof a.name, "CD");		/* granted already */
+	assert(OPEN_PLACES(a, share) == 0 && !dlg() && got.n == n0 + 5 && got.status == DESK_FILE_OK &&
+	       grants == g0 + 3 && !strcmp(granted, "CD"));
+	snprintf(a.name, sizeof a.name, "Nowhere");
+	assert(OPEN_PLACES(a, share) == ENOENT && !dlg() && got.n == n0 + 5);
+	pl[0].granted = 1;
 	/* the Desktop (Command-D): the shared folder as the Mac names it, and
 	 * the places; a place is opened like a folder */
 	history("");

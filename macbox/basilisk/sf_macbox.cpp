@@ -168,9 +168,19 @@ void SfPrepare(void)
 /*
  *  The desktop's answer (input thread)
  */
+static bool pstr(uint32 a, char *out, size_t max);
+static uint32 place_id;		// the request SfPlaceAsk waits for, or 0
+static int place_status = -1;
+static vector<string> places_asked;	// each place is asked about once in a run
+
 void SfDeskAnswer(const desk_file_answer *a)
 {
 	pthread_mutex_lock(&answer_lock);
+	if (place_id && a->id == place_id) {
+		place_status = a->status;
+		pthread_mutex_unlock(&answer_lock);
+		return;
+	}
 	answer = *a;
 	answer.path[sizeof answer.path - 1] = 0;
 	answered = true;
@@ -182,6 +192,58 @@ void SfDeskGone(void)
 	pthread_mutex_lock(&answer_lock);
 	desk_gone = true;
 	pthread_mutex_unlock(&answer_lock);
+}
+
+/*
+ *  The Mac lists a place it has not been given (extfs.cpp, Mac thread).
+ *  The desktop asks the user and mounts the place before it answers. The
+ *  Mac stands still meanwhile: this is inside a File Manager call, where
+ *  nothing else of the Mac's can run. True if the place is there now.
+ *  A place is asked about once in a run, so that a refusal is not asked
+ *  again by every program that looks.
+ */
+bool SfPlaceAsk(const char *name)
+{
+	if (!sf_on || !desk_window_mode || strlen(name) > 31)
+		return false;
+	for (size_t i = 0; i < places_asked.size(); i++)
+		if (places_asked[i] == name)
+			return false;
+	desk_file_ask m;
+	memset(&m, 0, sizeof m);
+	m.kind = DESK_FILE_PLACE;
+	m.id = next_id++;
+	strcpy(m.name, name);
+	pstr(0x910, m.app, sizeof m.app);
+	pthread_mutex_lock(&answer_lock);
+	bool gone = desk_gone;
+	place_id = m.id;
+	place_status = -1;
+	pthread_mutex_unlock(&answer_lock);
+	int status = -1;
+	if (!gone && DeskFileAsk(&m)) {
+		printf("macbox: places: the Mac looks into \"%s\"; asking the desktop (request %u)\n", name, m.id);
+		time_t until = mono_secs() + 120;
+		while (status < 0 && mono_secs() < until) {
+			struct timespec t = { 0, 50 * 1000 * 1000 };
+			nanosleep(&t, NULL);
+			pthread_mutex_lock(&answer_lock);
+			status = place_status;
+			if (desk_gone) until = 0;
+			pthread_mutex_unlock(&answer_lock);
+		}
+		if (status < 0)
+			DeskFileCancel(m.id);
+		printf("macbox: places: \"%s\" %s\n", name, status == DESK_FILE_OK ? "allowed" :
+		       status < 0 ? "not answered" : "not allowed");
+	}
+	pthread_mutex_lock(&answer_lock);
+	place_id = 0;
+	pthread_mutex_unlock(&answer_lock);
+	// (a refusal by the desktop, as for a Mac that is not in front, is no answer of the user's)
+	if (status == DESK_FILE_CANCELLED && places_asked.size() < 64)
+		places_asked.push_back(name);
+	return status == DESK_FILE_OK;
 }
 
 /*

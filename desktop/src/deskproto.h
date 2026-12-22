@@ -399,7 +399,11 @@ struct desk_open {
  */
 #define DESK_FILE_TYPES	4
 #define DESK_FILE_REL	512	/* relative path bytes, with the NUL */
-enum { DESK_FILE_OPEN, DESK_FILE_SAVE };
+enum { DESK_FILE_OPEN, DESK_FILE_SAVE,
+       /* The Mac looks into a place it has not been given, named in
+	* `name` (docs/volume-grants.md). The desktop asks the user; the
+	* answer is DESK_FILE_OK once the place is mounted. */
+       DESK_FILE_PLACE };
 /* desk_file_answer.status */
 enum {
 	DESK_FILE_OK,		/* path names the chosen file */

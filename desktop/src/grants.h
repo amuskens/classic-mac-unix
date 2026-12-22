@@ -36,5 +36,10 @@ int grants_set(unsigned uid, const char *key, const char *place_id, int on);
  * 0, or what failed. Only for a Mac in a mount namespace of its own. */
 int grants_mount(pid_t pid, const char *share, const Place *p);
 int grants_unmount(pid_t pid, const char *share, const Place *p);
+/* Offer P to that Mac without giving it: a folder of root's in Volumes
+ * with P's name that the Mac cannot list. When the Mac tries, macbox asks
+ * the desktop (DESK_FILE_PLACE), and grants_mount opens it. 0, or what
+ * failed. */
+int grants_offer(pid_t pid, const char *share, const Place *p);
 
 #endif

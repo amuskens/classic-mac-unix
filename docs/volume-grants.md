@@ -24,6 +24,12 @@ What is not built yet is listed under "Limits and next steps".
   Mac's own dialogs and its Finder too.
 * The grant is remembered. That Mac has the place again whenever it
   starts, and is not asked again.
+* Applications with their own Open and Save dialogs (Photoshop), and the
+  Mac's Finder, get the same question another way. Every place the Mac
+  does not have is a folder in `Unix:Volumes` all the same. The first time
+  anything on the Mac opens one, the desktop asks. After Allow the folder
+  shows what is in the place, without a restart and without leaving the
+  Mac's dialog.
 
 ## How it works
 
@@ -86,6 +92,35 @@ Granting "Home" mounts each visible folder of the home under
 A link in a granted folder that points out of it leads nowhere for the
 Mac: the target is not under any allowed folder.
 
+### A place the Mac does not have yet
+
+When a Mac connects, and again each time it asks for a dialog (a disk may
+have come since), the desktop makes a folder in the Mac's `Volumes` for
+each place it has not been given: root's, mode 0700 (`grants_offer`). The
+Mac sees a folder there and cannot list it.
+
+ExtFS notices. When the Mac asks for an item by index in a folder
+directly in `Volumes` and Linux says `EACCES`, macbox asks the desktop
+(`DESK_FILE_ASK` with kind `DESK_FILE_PLACE`, `SfPlaceAsk` in
+`sf_macbox.cpp`) and waits for the answer inside that File Manager call.
+The desktop shows the question over the Mac's window, mounts the place if
+the user allows it, and answers. ExtFS then opens the folder again.
+
+* The Mac stands still while the question is up (at most two minutes,
+  then the answer is no). It is inside a File Manager call, where nothing
+  else of the Mac's can run. The question is the desktop's own window, so
+  the user can answer it.
+* Counting a folder's items, which the Finder does for every folder it
+  shows, does not ask. Only listing does.
+* **Don't Allow** holds until the Mac next starts, so that a refusal is
+  not asked again by every program that looks. The desktop's own dialog
+  can still grant the place.
+* A request while the Mac's window is not in front, or while another
+  dialog is over it, is refused without a question and may be made again.
+* The request names only the folder. The desktop looks the name up in
+  its own list of places, so a Mac cannot ask for anything that list does
+  not hold, and the text of the question is the desktop's.
+
 ### The record
 
 `/var/lib/macbox-settings/UID-grants` (root's, 0600), one line per grant:
@@ -127,10 +162,14 @@ key has (`mount_granted_places` in `server.c`).
 * **Folders, not volumes.** ExtFS shows one volume, so a granted place is
   a folder on the Unix volume. Separate volume icons on the Mac's desktop
   need more than one ExtFS volume.
-* **Only the desktop's dialog can grant.** Applications with customised
-  dialogs keep the Mac's own (step 3 in native-file-dialogs.md). They see
-  the places the Mac already has, under `Volumes`, and cannot ask for
-  another.
+* **Customised dialogs keep the Mac's look.** Applications with their
+  own dialog items keep the Mac's dialog (step 3 in
+  native-file-dialogs.md). There a place is reached through
+  `Unix:Volumes`, and the question comes when it is opened.
+* **Any program on the Mac can bring the question**, not only a dialog
+  the user opened: the Finder when a folder window of `Volumes` is opened
+  in list view with a place expanded, or a search. The question names
+  the Mac, not the program.
 * **Only what Linux has mounted.** A disk that belongs to a Mac as its own
   HFS disk is not shared this way. HFS volumes that Linux mounts
   (`/Volumes/SCSI/...`) are read-only and show data forks only.
@@ -146,7 +185,8 @@ key has (`mount_granted_places` in `server.c`).
 ## Tests
 
 * `make -C desktop test`: `test_grants` (keys, the record, a record others
-  could write) and `test_filedialog` (what Home shows, the question, Don't
+  could write) and `test_filedialog` (what Home shows, the question, the
+  question by itself when the Mac looks into a place, Don't
   Allow, a place that cannot be mounted, the Mac's path in the answer and
   the history, Save at the top of Home and on a read-only disk, malformed
   places).
@@ -157,4 +197,11 @@ key has (`mount_granted_places` in `server.c`).
   its namespace (the home's folders, no dot folder, no loose file), that
   nothing was mounted before Allow, that `~/Mac/Volumes` is empty outside,
   root's record, and that the Mac has the place again after it restarts.
-  It passed (30 checks) on the q800 with System 7.5.3.
+  For a place the Mac does not have, it checks the closed folder, then
+  has SF Probe list a disk mounted after the Mac started
+  (`PBGetCatInfo` by index in `Volumes:Stick`): the question comes, and
+  after Allow that same call returns the first file. It passed (33
+  checks) on the q800 with System 7.5.3.
+* By hand in QEMU: Photoshop 3.0.4 in an app Mac, in its own Open dialog,
+  Desktop, Unix, Volumes, Home: the question, Allow, then
+  `~/Pictures/Hills.jpg` opened.

@@ -73,6 +73,8 @@ try:
     # it, and things in the home that the Mac must never get
     d.sh("su mac -c 'mkdir -p /home/mac/Documents /home/mac/.private && printf paper > /home/mac/Documents/Paper.txt && "
          "printf secret > /home/mac/.private/key && printf loose > /home/mac/loose.txt'")
+    # a disk that comes after the Mac started
+    d.sh("mkdir -p /mnt/Stick && mount -t tmpfs none /mnt/Stick && printf song > /mnt/Stick/Song.txt")
     d.sh(f"su mac -c 'touch {SHARE}/sfprobe.places {SHARE}/sfprobe.go'")	# the probe starts
     check("first native Open dialog", wait_dialog("Open", 1, "1-open"))
     d.key("l")				# the shared folder's own folders come first
@@ -94,7 +96,9 @@ try:
     # 7: a file in the home. Command-D shows the Desktop, which lists the
     # shared folder ("Unix") and the other places: H, Return goes to Home.
     box = "nsenter -t $(macbox-pid | head -1) -m ls -A"
-    before = d.sh(f"{box} {SHARE}/Volumes")
+    before = d.sh(f"{box} {SHARE}/Volumes/Home")
+    closed = d.sh(f"nsenter -t $(macbox-pid | head -1) -m stat -c '%a %U' {SHARE}/Volumes/Home").strip()
+    check("a place not given yet is a closed folder of root's", closed == "700 root", closed)
     check("StandardGetFile for a file in the home", wait_dialog("Open", 4, "7-open"))
     d.key("meta_l-d"); time.sleep(1)
     d.screen("7-desktop")
@@ -108,6 +112,13 @@ try:
     d.key("ret")				# Allow
     check("StandardPutFile into the home", wait_dialog("Save", 3, "8-save"))
     d.key("ret")				# "Home Out", in Documents (Standard File's folder)
+    # 9: the Mac lists a disk it does not have: the question, by itself
+    asked = d.wait_log("/run/desk/desk.log", 'looks into "Stick"', 120, 2)
+    time.sleep(1.5)
+    d.screen("9-allow")
+    check("listing a place the Mac does not have brings the question", asked and
+          "Song.txt" not in d.sh(f"{box} {SHARE}/Volumes/Stick"))
+    d.key("ret")				# Allow
     done = d.wait_for(lambda: "done" in d.sh(f"cat {SHARE}/sfprobe.log"), 120, 3)
     log = d.sh(f"cat {SHARE}/sfprobe.log")
     d.note("== sfprobe.log:\n" + log)
@@ -134,6 +145,8 @@ try:
     check("the history is the user's file (600 mac)", hl[:1] == ["600 mac"], hl[0] if hl else "")
     check("the history holds the last choice",
           len(hl) == 2 and hl[1].split("\t") == [SHARE, "SF Probe", "Volumes/Home/Documents", "Home Out"], repr(hl[1:]))
+    nine = [l for l in log.splitlines() if l.startswith("9 list")]
+    check("9 the Mac's listing went on in the allowed place", nine == ["9 list err=0 name=Song.txt"], repr(nine))
     # The granted place
     check("7 StandardGetFile: Paper.txt in the home",
           "good=1" in lines.get("7", "") and "name=Paper.txt" in lines.get("7", ""), lines.get("7", ""))
@@ -151,7 +164,8 @@ try:
           "Documents" in names and ".private" not in names and "loose.txt" not in names and "Mac" not in names, inside)
     check("outside the Mac, the Volumes folder stays empty", d.sh(f"ls -A {SHARE}/Volumes").strip() == "")
     rec = d.sh("stat -c '%a %U' /var/lib/macbox-settings/501-grants; cat /var/lib/macbox-settings/501-grants")
-    check("the grant is in root's record", rec.split("\n")[:2] == ["600 root", "main\thome"], rec)
+    check("the grants are in root's record", rec.split("\n")[0] == "600 root" and
+          sorted(rec.strip().split("\n")[1:]) == ["main\t/mnt/Stick", "main\thome"], rec)
     # The Mac starts again: it has the place from the start, unasked
     d.sh(f"rm -f {SHARE}/sfprobe.go {SHARE}/sfprobe.places; macbox-restart")
     again = d.wait_log("/run/desk/desk.log", 'places: "Home" for .* mounted', 300, 5)

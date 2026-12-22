@@ -180,6 +180,34 @@ int main(void)
 				sprintf(line, "8 write create=%d open=%d", c, e);
 				Log(line);
 			}
+
+			/* 9: looking into a place the Mac does not have, as the
+			   Mac's own dialogs and the Finder do: the desktop asks
+			   the user inside this call */
+			{
+				CInfoPBRec cb;
+				Str63 nm;
+				char cname[64];
+				memset(&cb, 0, sizeof cb);
+				memcpy(nm, "\p:Volumes:Stick", 16);
+				cb.dirInfo.ioNamePtr = nm;
+				cb.dirInfo.ioVRefNum = gVol;
+				cb.dirInfo.ioDrDirID = 2;
+				e = PBGetCatInfoSync(&cb);
+				if (e == noErr) {
+					long dir = cb.dirInfo.ioDrDirID;
+					memset(&cb, 0, sizeof cb);
+					nm[0] = 0;
+					cb.hFileInfo.ioNamePtr = nm;
+					cb.hFileInfo.ioVRefNum = gVol;
+					cb.hFileInfo.ioDirID = dir;
+					cb.hFileInfo.ioFDirIndex = 1;
+					e = PBGetCatInfoSync(&cb);
+				}
+				Name(cname, nm);
+				sprintf(line, "9 list err=%d name=%s", e, e ? "-" : cname);
+				Log(line);
+			}
 		}
 	}
 
