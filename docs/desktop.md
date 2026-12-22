@@ -1534,14 +1534,14 @@ back in N ms`). macbox logs `direct drawing on`.
 Speedometer 4.02 Graphics, visible, in Snow (SE/30 model, 1-bit, 16 MB,
 model time; the console Mac booted into its own Space):
 
-| Build | Graphics | Test length | desk share |
-|---|---:|---:|---:|
-| main | 0.014 | 260–263 s | 23.7% |
-| this branch, switch off | 0.014 | 260 s | 23.6% |
-| this branch | **0.026** | **172 s** | 10.6% |
+| Build | Graphics | Test length | desk share | CPU |
+|---|---:|---:|---:|---:|
+| main | 0.014 | 263–270 s | 23.7% | 0.030 |
+| this branch, switch off | 0.014 | 260–264 s | 23.6% | 0.031 |
+| this branch | **0.025** | **186 s** | 13.4% | 0.032 |
 
-The figures are n=2 for each build; Snow is deterministic, so the two
-runs of a build agree. In an integrated window, where direct drawing
+Each figure is n=2 per build. Snow is deterministic, so the two runs of a
+build agree. In an integrated window, where direct drawing
 never applies, Graphics was 0.008 against main's 0.009, and CPU was
 0.025/0.026 (visible) and 0.046 (minimised) against 0.026/0.047. The
 check boxes in Speedometer's Performance Rating dialog sometimes needed
@@ -1551,7 +1551,8 @@ known yet.
 In QEMU q800 (8-bit DAFB at `0xf9001000`, `-icount shift=8`), a SimpleText
 app Mac got the frame buffer in its Space and drew in the right colours.
 It gave the screen back for F9 in 204–258 ms of guest time and got it
-again afterwards. Its window still updated after it went back to the
+again afterwards. In one of four runs, the second revoke went past
+desk's 300 ms limit. Its window still updated after it went back to the
 desktop. On the 68040 the frame buffer mapping is uncached, so the
 Quadra's gain is still to be measured.
 
