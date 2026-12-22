@@ -25,25 +25,26 @@ touched: only the delivery is.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- arch/m68k/include/asm/processor.h  |   8 ++
- arch/m68k/include/uapi/asm/macos.h |  50 ++++++++
- arch/m68k/kernel/macos.c           | 190 +++++++++++++++++++++++++++++
+ arch/m68k/include/asm/processor.h  |   9 +++
+ arch/m68k/include/uapi/asm/macos.h |  62 ++++++++++
+ arch/m68k/kernel/macos.c           | 218 +++++++++++++++++++++++++++++
  arch/m68k/kernel/process.c         |   2 +
  arch/m68k/kernel/signal.c          |   6 +
  include/uapi/linux/prctl.h         |   2 +
- 6 files changed, 258 insertions(+)
+ 6 files changed, 299 insertions(+)
 
 diff --git a/arch/m68k/include/asm/processor.h b/arch/m68k/include/asm/processor.h
 index 0467199..ed8cc9f 100644
 --- a/arch/m68k/include/asm/processor.h
 +++ b/arch/m68k/include/asm/processor.h
-@@ -152,6 +152,11 @@ struct thread_struct {
+@@ -152,6 +152,12 @@ struct thread_struct {
  	unsigned long  macos_flags;	/* M68K_MACOS_F_*, 0 = off */
  	unsigned long  macos_trap_lo;	/* TRAP #n in [lo, hi) is the guest's */
  	unsigned long  macos_trap_hi;	/* 0: off (tested in system_call) */
 +	struct {			/* PR_M68K_MACOS_VIRQ */
 +		unsigned long block;	/* user struct m68k_macos_virq *, 0: off */
 +		unsigned long intflags, timer_bits, wake, stack_limit;
++		unsigned long pace_period, pace_interval;
 +		unsigned short sig, max_periods;
 +	} macos_virq;
  #ifdef CONFIG_PROC_FS
@@ -63,7 +64,7 @@ diff --git a/arch/m68k/include/uapi/asm/macos.h b/arch/m68k/include/uapi/asm/mac
 index 11140f1..6672aaf 100644
 --- a/arch/m68k/include/uapi/asm/macos.h
 +++ b/arch/m68k/include/uapi/asm/macos.h
-@@ -67,6 +67,56 @@ struct m68k_macos_vcpu {
+@@ -67,6 +67,67 @@ struct m68k_macos_vcpu {
  	__u32	emulop_entry;	/* user address: where an emulator trap goes */
  };
  
@@ -87,8 +88,8 @@ index 11140f1..6672aaf 100644
 + *
 + * the kernel does what the handler would do instead of building a signal
 + * frame: for a timer signal (si_code SI_TIMER) it adds the periods the
-+ * signal stands for to the counters below, ORs timer_bits into the flags
-+ * word, sets vcpu.pending to level 1 and clears the wake word; then it
++ * signal stands for (paced, see pace_period) to the counters below, ORs
++ * timer_bits into the flags word, sets vcpu.pending to level 1 and clears the wake word; then it
 + * pushes the level-1 autovector frame {SR, PC, $0064} at A7 - 8, sets the
 + * virtual SR to S | IPL 1 and continues at vbr[25].  Otherwise, and when a
 + * read or the frame push faults, the signal goes to the handler as before.
@@ -115,6 +116,17 @@ index 11140f1..6672aaf 100644
 +	/* statistics */
 +	__u32	n_virq;		/* signals taken as a virtual interrupt */
 +	__u32	n_fallback;	/* signals left to the handler */
++	/*
++	 * Pacing, for a timer whose interval the kernel rounded up to a
++	 * jiffy (16.667 ms at HZ=60 against a 16.626 ms Mac period): each
++	 * expiry adds pace_interval ns to pace_rest and every pace_period ns
++	 * in it is one period.  pace_rest is shared with the handler, which
++	 * paces the same way.  pace_period 0 or equal to pace_interval: one
++	 * period an expiry.
++	 */
++	__u32	pace_period;	/* configuration: ns of one period */
++	__u32	pace_interval;	/* configuration: ns of one expiry */
++	__u32	pace_rest;	/* read and written on every timer signal */
 +};
 +
  /* what MOVEC CACR,Rn reads under M68K_MACOS_F_CACHE */
@@ -133,7 +145,7 @@ index 45874d9..59ea434 100644
  
  #include <asm/cacheflush.h>
  #include <asm/macos.h>
-@@ -634,6 +636,191 @@ asmlinkage int mac_syscall_c(struct pt_regs *regs)
+@@ -634,6 +636,219 @@ asmlinkage int mac_syscall_c(struct pt_regs *regs)
  	return 1;
  }
  
@@ -178,7 +190,7 @@ index 45874d9..59ea434 100644
 +	struct m68k_macos_vcpu __user *vcpu = (void __user *)t->macos_vcpu;
 +	u32 w, inhibit, flags, vbr, handler, wake = 0;
 +	u32 c_periods = 0, c_heart = 0, c_signals = 0, c_over = 0, c_drop = 0;
-+	u32 periods = 0, dropped = 0;
++	u32 periods = 0, dropped = 0, rest = 0;
 +	unsigned long usp, sp;
 +	u16 vsr;
 +	bool timer;
@@ -212,6 +224,23 @@ index 45874d9..59ea434 100644
 +			periods = t->macos_virq.max_periods;
 +		}
 +		flags |= t->macos_virq.timer_bits;
++		if (t->macos_virq.pace_period) {
++			const u32 per = t->macos_virq.pace_period;
++			const u32 ival = t->macos_virq.pace_interval;
++			u32 i, n = 0;
++
++			if (get_user(rest, &v->pace_rest) || rest >= per)
++				goto fallback;
++			/* ival <= 16 * per < 2^31 (mac_virq_ctl): no overflow */
++			for (i = 0; i < periods; i++) {
++				rest += ival;
++				while (rest >= per) {
++					rest -= per;
++					n++;
++				}
++			}
++			periods = n;
++		}
 +		if (get_user(c_periods, &v->periods) ||
 +		    get_user(c_heart, &v->heartbeat) ||
 +		    get_user(c_signals, &v->signals) ||
@@ -264,6 +293,8 @@ index 45874d9..59ea434 100644
 +		    put_user(c_drop + dropped, &v->dropped) ||
 +		    put_user(c_heart + periods, &v->heartbeat) ||
 +		    put_user(c_periods + periods, &v->periods) ||
++		    (t->macos_virq.pace_period &&
++		     put_user(rest, &v->pace_rest)) ||
 +		    put_user(((u32)vsr << 16) | (1 << 1), (u32 __user *)&vcpu->sr) ||
 +		    (wake && put_user(0, (u32 __user *)t->macos_virq.wake)))
 +			goto segv;
@@ -305,6 +336,13 @@ index 45874d9..59ea434 100644
 +	if ((cfg.intflags & 3) || !cfg.intflags || (cfg.wake & 3) ||
 +	    !cfg.max_periods || cfg.max_periods > 0xffff)
 +		return -EINVAL;
++	/* pacing: 0 < period <= interval <= 16 * period < 2^31, or none */
++	if (cfg.pace_period == cfg.pace_interval)
++		cfg.pace_period = cfg.pace_interval = 0;
++	else if (!cfg.pace_period || cfg.pace_interval < cfg.pace_period ||
++		 cfg.pace_interval >= 0x80000000u ||
++		 cfg.pace_interval / cfg.pace_period > 16)
++		return -EINVAL;
 +	/* the block and the words it names must be writable now */
 +	if (put_user(cfg.inhibit, &v->inhibit) ||
 +	    get_user(cfg.inhibit, (u32 __user *)cfg.intflags) ||
@@ -317,6 +355,8 @@ index 45874d9..59ea434 100644
 +	t->macos_virq.wake = cfg.wake;
 +	t->macos_virq.stack_limit = cfg.stack_limit;
 +	t->macos_virq.max_periods = cfg.max_periods;
++	t->macos_virq.pace_period = cfg.pace_period;
++	t->macos_virq.pace_interval = cfg.pace_interval;
 +	t->macos_virq.sig = arg4;
 +	t->macos_virq.block = arg3;
 +	return 0;
@@ -325,7 +365,7 @@ index 45874d9..59ea434 100644
  int m68k_macos_prctl(unsigned long op, unsigned long arg3,
  		     unsigned long arg4, unsigned long arg5)
  {
-@@ -670,6 +857,7 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+@@ -670,6 +885,7 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
  		t->macos_flags = 0;
  		t->macos_trap_lo = 0;
  		t->macos_trap_hi = 0;
@@ -333,7 +373,7 @@ index 45874d9..59ea434 100644
  		return 0;
  	case PR_M68K_MACOS_TRAPS:
  		/* [arg3, arg4): guest code; arg3 == arg4 == 0 turns it off */
-@@ -686,6 +874,8 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+@@ -686,6 +902,8 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
  		return t->macos_flags;
  	case PR_M68K_MACOS_DIRTY:
  		return m68k_macos_dirty(arg3, arg4, arg5);

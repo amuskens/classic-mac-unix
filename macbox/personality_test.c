@@ -57,6 +57,7 @@ struct m68k_macos_virq {
 	uint32_t inhibit;
 	uint32_t periods, heartbeat, signals, overruns, dropped;
 	uint32_t n_virq, n_fallback;
+	uint32_t pace_period, pace_interval, pace_rest;
 };
 
 struct m68k_macos_vcpu {
@@ -662,6 +663,18 @@ static void virq_handler(int sig, siginfo_t *si, void *uc_)
 			d = n - virq_blk.max_periods;
 			n = virq_blk.max_periods;
 		}
+		if (virq_blk.pace_period && virq_blk.pace_interval != virq_blk.pace_period) {
+			uint32_t i, k = 0;
+
+			for (i = 0; i < n; i++) {
+				virq_blk.pace_rest += virq_blk.pace_interval;
+				while (virq_blk.pace_rest >= virq_blk.pace_period) {
+					virq_blk.pace_rest -= virq_blk.pace_period;
+					k++;
+				}
+			}
+			n = k;
+		}
 		virq_blk.signals++;
 		virq_blk.overruns += n - 1;
 		virq_blk.dropped += d;
@@ -721,6 +734,19 @@ static void virq_tests(void)
 	      errno == EINVAL, "VIRQ rejects a misaligned flags word");
 	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGKILL) == -1 &&
 	      errno == EINVAL, "VIRQ rejects SIGKILL");
+	virq_blk.intflags = (uint32_t)&virq_intflags;
+	virq_blk.pace_period = 1000;
+	virq_blk.pace_interval = 999;
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGUSR1) == -1 &&
+	      errno == EINVAL, "VIRQ rejects a pacing interval below the period");
+	virq_blk.pace_interval = 17000;
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGUSR1) == -1 &&
+	      errno == EINVAL, "VIRQ rejects a pacing interval over 16 periods");
+	virq_blk.pace_period = 0;
+	virq_blk.pace_interval = 1500;
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGUSR1) == -1 &&
+	      errno == EINVAL, "VIRQ rejects a pacing interval without a period");
+	virq_blk.pace_interval = 0;
 
 	memset(&ss, 0, sizeof ss);
 	ss.ss_sp = virq_sigstack;
@@ -944,6 +970,42 @@ static void virq_tests(void)
 	its.it_interval.tv_nsec = 16625000;
 	its.it_value = its.it_interval;
 	timer_settime(tm, 0, &its, NULL);
+
+	/* 4e. pacing (a 60 Hz kernel's 16.667 ms expiries, here 1.5 periods
+	 * each): both paths pace with the shared remainder, so the periods
+	 * are 1.5 times the expiries, to within the remainder */
+	virq_blk.pace_period = 1000;
+	virq_blk.pace_interval = 1500;
+	virq_blk.pace_rest = 0;
+	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ (pacing 1.5 periods an expiry)");
+	{
+		uint32_t s0 = virq_blk.signals, per0 = virq_blk.periods;
+		uint32_t exp, per;
+
+		irqv_count = irqv_bad_ipl = 0;
+		irqv_target = 30;
+		stop_flag = 0;
+		virq_handler_calls = virq_handler_irqs = virq_handler_stop = 0;
+		n0 = virq_blk.n_virq;
+		h0 = virq_blk.heartbeat;
+		spin_virq();
+		v->sr = 0x2700;
+		/* expiries = signals + the expiries their overruns stood for;
+		 * overruns counts periods - 1 after pacing, so count from the
+		 * periods instead: 2 * periods + rest/500 == 3 * expiries */
+		per = virq_blk.periods - per0;
+		exp = (2 * per + virq_blk.pace_rest / 500) / 3;
+		printf("  pacing: %u signals, %u periods, rest %u; kernel %u, handler %lu\n",
+		       virq_blk.signals - s0, per, virq_blk.pace_rest, virq_blk.n_virq - n0,
+		       virq_handler_calls);
+		check(virq_blk.n_virq - n0 > 20, "pacing: the kernel took the interrupts");
+		check(virq_blk.pace_rest < 1000 && 2 * per + virq_blk.pace_rest / 500 == 3 * exp &&
+		      exp >= virq_blk.signals - s0 && per > virq_blk.signals - s0,
+		      "pacing: 1.5 periods an expiry, remainder kept");
+		check(virq_blk.heartbeat - h0 == per && irqv_bad_ipl == 0,
+		      "pacing: heartbeat follows the periods; frames only at IPL 0");
+	}
+	virq_blk.pace_period = virq_blk.pace_interval = virq_blk.pace_rest = 0;
 
 	/* 5. off: everything on the handler again */
 	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ (back to the flags global)");

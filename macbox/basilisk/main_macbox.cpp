@@ -137,6 +137,8 @@ struct macbox_virq_t {
 	uint32 heartbeat;		// tick_heartbeat
 	uint32 signals, overruns, dropped;	// tick_signals, ..._overruns, ..._dropped
 	uint32 n_virq, n_fallback;	// kernel: taken without the handler, left to it
+	uint32 pace_period, pace_interval;	// tick_interval's (60 Hz kernel)
+	uint32 pace_rest;		// tick_interval.rest, kept here for both paths
 };
 alignas(4) static macbox_virq_t macbox_virq;
 static bool virq_on;			// registered with the kernel
@@ -919,7 +921,10 @@ static bool tick_signal_start(void)
 static inline void tick_signal_post(int overrun)
 {
 	TickSignalCount c(overrun, tick_signal_pause);
+	// the kernel's virq paces with the same remainder (macbox_virq)
+	tick_interval.rest = macbox_virq.pace_rest;
 	c.pace(tick_interval);
+	macbox_virq.pace_rest = tick_interval.rest;
 	tick_signals++;
 	tick_signal_overruns += c.periods - 1;
 	tick_signal_dropped += c.dropped;
@@ -2472,6 +2477,10 @@ int main(int argc, char **argv)
 			macbox_virq.wake = (uint32)&sound_waiting;
 			macbox_virq.stack_limit = RAMBaseMac + RAMSize;
 			macbox_virq.max_periods = TickSignalCount(0, false).cap;
+			if (tick_signal) {	// a 60 Hz kernel's rounded interval
+				macbox_virq.pace_period = tick_interval.period;
+				macbox_virq.pace_interval = tick_interval.interval;
+			}
 			macbox_virq.inhibit = tick_inhibit;
 			virq_on = prctl(PR_M68K_MACOS, PR_M68K_MACOS_VIRQ, (unsigned long)&macbox_virq,
 			                SIG_IRQ, 0) == 0;
