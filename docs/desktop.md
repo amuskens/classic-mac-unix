@@ -1082,9 +1082,10 @@ resources and uses a smaller, monochrome or generic icon when necessary.
 It copies the complete fork regardless of the formats it can display.
 
 Finder and the Dock use the System 7 generic application icon (the hand
-and pencil, resource −3996) for MacBox profiles, installed launchers and
-Mac applications without their own artwork. Finder aliases keep their
-arrow. Choosing an application to open a document leaves the document
+and pencil, resource −3996) for any MacBox profile, installed launcher or
+Mac application that has no artwork of its own. Profiles get their
+application's artwork from the disk builder (below). Finder aliases keep
+their arrow. Choosing an application to open a document leaves the document
 icon unchanged.
 
 The disk builder extracts this icon from the supplied System suitcase
@@ -1094,6 +1095,29 @@ When the artwork is unavailable Finder draws its own hand and pencil.
 Run `python3 tools/desktop/finder-app-icons-test.py out/app-icon/quadra`
 to check Finder, the Dock, an alias and a document on the prepared color
 image with the three built-in profiles.
+
+A profile's application lives on the frozen app base, which Linux does
+not mount outside the `finder-hfs` demo. The disk builder therefore runs
+`scripts/profile-icons.py` on APPBASE, which saves the Finder information
+and icon family of every application in the base's System Folder. Each
+profile whose `disk` is the app base then gets those of its `startupapp`
+as `/etc/macbox/apps/.finf/PROFILE` and `.rsrc/PROFILE`, the same
+sidecars an installed launcher gets. Finder and the Dock show the
+application's own icon from them, for SimpleText, Photoshop, Speedometer
+or any other profile. A profile without a startup application, such as
+OpenTransport, or whose startup application is not on the base, keeps
+the generic icon. Like the Finder itself, the script skips compressed
+resources: System 7.5's SimpleText keeps only its small black-and-white
+icon uncompressed, so it appears enlarged from 16 pixels. Run
+`python3 tools/desktop/profile-icons-test.py` for the host check.
+
+Because such a profile has Finder information, Get Info shows it in the
+Mac form: type and creator (APPL / ttxt for SimpleText), version and the
+resource size of its sidecar. The first size there is labelled Profile:
+it is the size of the profile's text, not of the application. Finder
+search (`deskindex`) reads the type from the sidecar, so these profiles
+are indexed as Applications, while a profile without sidecars, such as
+OpenTransport, is indexed as a Document.
 
 ## Native windows and Terminal
 

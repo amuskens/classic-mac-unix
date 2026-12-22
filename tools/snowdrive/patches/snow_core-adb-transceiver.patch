@@ -1,0 +1,376 @@
+diff --git a/core/src/mac/adb/transceiver.rs b/core/src/mac/adb/transceiver.rs
+index 27a3fd7..4e27611 100644
+--- a/core/src/mac/adb/transceiver.rs
++++ b/core/src/mac/adb/transceiver.rs
+@@ -46,6 +46,39 @@ pub struct AdbTransceiver {
+ 
+     /// Command data being clocked in
+     cmd: Vec<u8>,
++
++    /// snow_core-adb-transceiver: the old model (shift a byte every 3 ms
++    /// whatever the bus state), kept for SNOW_ADB_MODEL=legacy. The model
++    /// below is the Mac II transceiver: it autopolls by itself and
++    /// interrupts the host only when it has something to deliver.
++    #[serde(default)]
++    legacy: bool,
++
++    /// Command byte the transceiver repeats while Idle: the last command,
++    /// if it was a Talk Register 0 (none after any other command).
++    #[serde(default)]
++    autopoll_cmd: Option<u8>,
++
++    /// Address of the device in the current Talk (explicit or autopoll).
++    /// It is the active device, so it does not count for SRQ.
++    #[serde(default)]
++    talk_addr: Option<u8>,
++
++    /// /CTLR_IRQ as latched by the transceiver in Idle: asserted with the
++    /// first byte of an autopoll packet (the command byte).
++    #[serde(default)]
++    idle_int: bool,
++
++    /// An autopoll reply has been fetched from the device and not yet read
++    /// out by the host.
++    #[serde(default)]
++    autopoll_pending: bool,
++
++    /// The host began a command while an autopoll reply was pending: the
++    /// command is dropped and /CTLR_IRQ is asserted in the Command state,
++    /// which tells the host to read the reply instead (it resends later).
++    #[serde(default)]
++    cmd_aborted: bool,
+ }
+ 
+ impl AdbTransceiver {
+@@ -62,7 +95,89 @@ impl AdbTransceiver {
+         self.devices.push(Box::new(device));
+     }
+ 
++    /// Selects the old model (SNOW_ADB_MODEL=legacy).
++    pub fn set_legacy(&mut self, legacy: bool) {
++        self.legacy = legacy;
++    }
++
++    pub fn is_legacy(&self) -> bool {
++        self.legacy
++    }
++
++    pub fn is_idle(&self) -> bool {
++        self.state == AdbBusState::Idle
++    }
++
++    /// The host has asked for the next byte of a Talk reply (Data states).
++    pub fn is_data(&self) -> bool {
++        matches!(self.state, AdbBusState::Data1 | AdbBusState::Data2)
++    }
++
++    /// One autopoll by the transceiver, in Idle. Returns the byte to clock
++    /// into the VIA shift register (and so interrupt the host), or None if
++    /// the transceiver stays quiet.
++    ///
++    /// A real Mac II transceiver repeats the last Talk R0 by itself while
++    /// Idle. If that device answers, it clocks in the command byte with
++    /// /CTLR_IRQ asserted, and the data follow in Even/Odd. If it does not
++    /// answer, the host hears nothing - unless another device asserted SRQ
++    /// during the poll: then it clocks in the command byte with /CTLR_IRQ,
++    /// signals a timeout in the first Even byte and SRQ in the first Odd
++    /// byte, and the host polls the other devices itself.
++    pub fn autopoll(&mut self) -> Option<u8> {
++        if self.legacy || self.state != AdbBusState::Idle || self.autopoll_pending {
++            return None;
++        }
++        if !self.cmd.is_empty() {
++            return None;
++        }
++        let poll_addr = self.autopoll_cmd.map(|c| c >> 4);
++        if let (Some(cmd), Some(addr)) = (self.autopoll_cmd, poll_addr)
++            && let Some(device) = self
++                .devices
++                .iter_mut()
++                .find(|d| d.get_address() == addr && d.get_srq())
++        {
++            let response = device.talk(0);
++            if !response.is_empty() {
++                self.response = response;
++                self.talk_addr = Some(addr);
++                self.idle_int = true;
++                self.autopoll_pending = true;
++                return Some(cmd);
++            }
++        }
++        if self
++            .devices
++            .iter()
++            .any(|d| Some(d.get_address()) != poll_addr && d.get_srq())
++        {
++            // No reply from the polled device, SRQ from another one
++            self.response.clear();
++            self.talk_addr = poll_addr;
++            self.idle_int = true;
++            self.autopoll_pending = true;
++            return Some(self.autopoll_cmd.unwrap_or(0xFF));
++        }
++        None
++    }
++
+     pub fn get_int(&self) -> bool {
++        if !self.legacy {
++            // Real transceiver /CTLR_IRQ:
++            //  Command: an autopoll reply is waiting (host command dropped).
++            //  Even (Data1): no more data (timeout on the first byte, end of
++            //    packet after the last).
++            //  Odd (Data2): SRQ from a device other than the active one.
++            //  Idle: latched with the first byte of an autopoll packet.
++            return match self.state {
++                AdbBusState::Command => self.cmd_aborted,
++                AdbBusState::Data1 => self.cmd.is_empty() && self.response.is_empty(),
++                AdbBusState::Data2 => self.other_device_has_srq(),
++                AdbBusState::Idle => self.idle_int,
++            };
++        }
++
+         // The INT line has a different meaning in each phase.
+         // In Data1, it signals that the command response has ended or that the
+         // device did not respond (e.g. a keyboard Talk with no events pending).
+@@ -82,6 +197,13 @@ impl AdbTransceiver {
+         self.devices.iter().any(|d| d.get_srq())
+     }
+ 
++    /// A device other than the one in the current Talk has asserted SRQ
++    fn other_device_has_srq(&self) -> bool {
++        self.devices
++            .iter()
++            .any(|d| Some(d.get_address()) != self.talk_addr && d.get_srq())
++    }
++
+     pub fn io(&mut self, st0: bool, st1: bool) -> Option<u8> {
+         let newstate = AdbBusState::from_io(st0, st1);
+ 
+@@ -91,8 +213,46 @@ impl AdbTransceiver {
+         }
+ 
+         // Bus state has changed
++        let oldstate = self.state;
+         self.state = newstate;
+ 
++        if !self.legacy {
++            self.idle_int = false;
++            match newstate {
++                AdbBusState::Idle => {
++                    // Transaction over: a Listen's data are complete now.
++                    if !self.cmd.is_empty() && !self.cmd_aborted {
++                        self.process_cmd(true);
++                    }
++                    self.cmd.clear();
++                    self.cmd_aborted = false;
++                    self.autopoll_pending = false;
++                    return None;
++                }
++                AdbBusState::Command => {
++                    if oldstate == AdbBusState::Idle
++                        && self.autopoll_pending
++                        && !self.response.is_empty()
++                    {
++                        // The host started a command over an autopoll
++                        // reply it has not read: keep the reply, drop the
++                        // command, and say so with /CTLR_IRQ.
++                        self.cmd_aborted = true;
++                        self.cmd.clear();
++                        return None;
++                    }
++                    self.cmd_aborted = false;
++                    self.autopoll_pending = false;
++                }
++                AdbBusState::Data1 | AdbBusState::Data2 => {
++                    if self.cmd_aborted {
++                        // Reading out the pending autopoll reply
++                        return Some(self.response.pop_at(0).unwrap_or(0));
++                    }
++                }
++            }
++        }
++
+         match self.state {
+             AdbBusState::Idle => None,
+             AdbBusState::Command => {
+@@ -120,6 +280,10 @@ impl AdbTransceiver {
+     }
+ 
+     pub fn data_in(&mut self, data: u8) {
++        if self.cmd_aborted {
++            // Command dropped for a pending autopoll reply
++            return;
++        }
+         if self.state == AdbBusState::Command && self.cmd.is_empty() {
+             // New command, clear response buffer
+             self.response.clear();
+@@ -137,6 +301,11 @@ impl AdbTransceiver {
+ 
+         self.response.clear();
+ 
++        // The transceiver repeats the last command while Idle if it was a
++        // Talk Register 0.
++        self.autopoll_cmd = (cmd == 0b11 && reg == 0).then_some(self.cmd[0]);
++        self.talk_addr = (cmd == 0b11).then_some(address);
++
+         if cmd == 0 {
+             // Reset (broadcast)
+             for dev in &mut self.devices {
+@@ -193,6 +362,11 @@ impl Debuggable for AdbTransceiver {
+             dbgprop_string!("Response", hex::encode(&self.response)),
+             dbgprop_bool!("Interrupt/status line", self.get_int()),
+             dbgprop_bool!("Global SRQ", self.device_has_srq()),
++            dbgprop_bool!("Legacy model", self.legacy),
++            dbgprop_string!(
++                "Autopoll command",
++                self.autopoll_cmd.map(|c| format!("{c:02X}")).unwrap_or_default()
++            ),
+         ];
+ 
+         for d in &self.devices {
+diff --git a/core/src/mac/via.rs b/core/src/mac/via.rs
+index 127bc39..0a9291e 100644
+--- a/core/src/mac/via.rs
++++ b/core/src/mac/via.rs
+@@ -18,6 +18,18 @@ const ONESEC_TICKS: Ticks = 783360;
+ 
+ const SHIFT_DELAY: Ticks = ONESEC_TICKS * 3 / 1000;
+ 
++/// snow_core-adb-transceiver: interval of the Mac II ADB transceiver's own
++/// autopoll while Idle (about 11 ms, as Egret/Cuda's default autopoll
++/// rate; one Talk R0 with no reply takes about 2 ms on the bus).
++const ADB_AUTOPOLL_PERIOD: Ticks = ONESEC_TICKS * 11 / 1000;
++
++/// SNOW_ADB_MODEL=legacy selects Snow's original ADB timing: the VIA shift
++/// register clocks in a byte every 3 ms in shift-in mode, whatever the bus
++/// state, so Linux takes ~300 ADB interrupts a second with no input.
++fn adb_legacy_from_env() -> bool {
++    std::env::var("SNOW_ADB_MODEL").is_ok_and(|v| v == "legacy")
++}
++
+ const ACR_SHIFT_OUT: u8 = 0b111;
+ const ACR_SHIFT_IN: u8 = 0b011;
+ 
+@@ -239,6 +251,10 @@ pub struct Via {
+     kbdshift_out: u8,
+     kbdshift_out_time: Ticks,
+ 
++    /// Time to the ADB transceiver's next autopoll (real model, Idle)
++    #[serde(default)]
++    adb_poll_time: Ticks,
++
+     t1_enable: bool,
+ 
+     /// T1 output state is separate from the actual PB7 output
+@@ -287,12 +303,22 @@ impl Via {
+             kbdshift_in_time: 0,
+             kbdshift_out: 0,
+             kbdshift_out_time: 0,
++            adb_poll_time: 0,
+ 
+             keyboard: PlusKeyboard::default(),
+             rtc: Rtc::default(),
+-            adb: AdbTransceiver::default(),
++            adb: {
++                let mut adb = AdbTransceiver::default();
++                adb.set_legacy(adb_legacy_from_env());
++                adb
++            },
+         }
+     }
++
++    /// The real ADB transceiver model is in use (ADB model, not legacy)
++    fn adb_real(&self) -> bool {
++        self.model.has_adb() && !self.adb.is_legacy()
++    }
+ }
+ 
+ impl BusMember<Address> for Via {
+@@ -454,10 +480,27 @@ impl BusMember<Address> for Via {
+                 );
+                 self.b_in.set_rtcdata(rtcin);
+ 
+-                if self.model.has_adb()
+-                    && let Some(b) = self.adb.io(self.b_out.adb_st0(), self.b_out.adb_st1())
+-                {
+-                    self.kbdshift_in = b;
++                if self.model.has_adb() {
++                    let was_idle = self.adb.is_idle();
++                    let byte = self.adb.io(self.b_out.adb_st0(), self.b_out.adb_st1());
++                    if let Some(b) = byte {
++                        self.kbdshift_in = b;
++                    }
++                    if self.adb_real() {
++                        if byte.is_some()
++                            && self.adb.is_data()
++                            && self.acr.kbd() == ACR_SHIFT_IN
++                        {
++                            // The transceiver clocks the next reply byte in
++                            self.kbdshift_in_time = SHIFT_DELAY;
++                        } else if self.adb.is_idle() && !was_idle {
++                            // Back to Idle: no byte pending; autopoll resumes
++                            if self.acr.kbd() == ACR_SHIFT_IN {
++                                self.kbdshift_in_time = 0;
++                            }
++                            self.adb_poll_time = ADB_AUTOPOLL_PERIOD;
++                        }
++                    }
+                 }
+ 
+                 Some(())
+@@ -478,7 +521,12 @@ impl BusMember<Address> for Via {
+                     self.kbdshift_out_time = 0;
+                 }
+                 if newacr.kbd() == ACR_SHIFT_IN {
+-                    self.kbdshift_in_time = SHIFT_DELAY;
++                    // Real ADB transceiver: it clocks a byte in only when it
++                    // has one (a reply byte in Even/Odd); in Idle and Command
++                    // the shift register waits.
++                    if !self.adb_real() || self.adb.is_data() {
++                        self.kbdshift_in_time = SHIFT_DELAY;
++                    }
+                 } else if newacr.kbd() == ACR_SHIFT_OUT {
+                     self.kbdshift_out = self.sr;
+                     self.kbdshift_out_time = SHIFT_DELAY;
+@@ -582,7 +630,32 @@ impl Tickable for Via {
+                 self.sr = self.kbdshift_in;
+                 self.ifr.set_kbdready(true);
+                 self.kbdshift_in = self.sr;
+-                self.kbdshift_in_time = SHIFT_DELAY;
++                if !self.adb_real() {
++                    // Legacy: free-running, a byte every SHIFT_DELAY
++                    self.kbdshift_in_time = SHIFT_DELAY;
++                }
++            }
++        }
++
++        // ADB transceiver autopoll (real model): in Idle, with the shift
++        // register on input and no transfer under way, poll every
++        // ADB_AUTOPOLL_PERIOD and interrupt only if there is something to
++        // deliver.
++        if self.adb_real()
++            && self.adb.is_idle()
++            && self.acr.kbd() == ACR_SHIFT_IN
++            && self.kbdshift_in_time == 0
++            && self.kbdshift_out_time == 0
++        {
++            if self.adb_poll_time > ticks {
++                self.adb_poll_time -= ticks;
++            } else {
++                self.adb_poll_time = ADB_AUTOPOLL_PERIOD;
++                if let Some(b) = self.adb.autopoll() {
++                    self.sr = b;
++                    self.kbdshift_in = b;
++                    self.ifr.set_kbdready(true);
++                }
+             }
+         }
+ 
+@@ -636,6 +709,7 @@ impl Debuggable for Via {
+                     dbgprop_udec!("Input timer", self.kbdshift_in_time),
+                     dbgprop_byte_bin!("Output", self.kbdshift_out),
+                     dbgprop_udec!("Output timer", self.kbdshift_out_time),
++                    dbgprop_udec!("ADB autopoll timer", self.adb_poll_time),
+                 ]
+             ),
+             dbgprop_udec!("One second timer", self.onesec),

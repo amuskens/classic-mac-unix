@@ -1551,10 +1551,14 @@ static void info(View *v, Item *i)
 		return;
 	}
 	if (i->mac.type[0] || i->mac.size) {
+		/* A profile's data is its text settings, not the application's. */
+		char where[FIND_PATH];
+		int profile = !path_of(v, i, where) && below(where, PROFILES);
 		snprintf(
 		    v->prompt, sizeof v->prompt,
-		    "%s\n%.4s / %.4s    %s %s\nData %lld bytes    Resources %u bytes\n%d resources    %s",
-		    i->name, i->mac.type, i->mac.creator, kind(i), i->mac.version, (long long)i->st.st_size,
+		    "%s\n%.4s / %.4s    %s %s\n%s %lld bytes    Resources %u bytes\n%d resources    %s",
+		    i->name, i->mac.type, i->mac.creator, kind(i), i->mac.version,
+		    profile ? "Profile" : "Data", (long long)i->st.st_size,
 		    (unsigned)i->mac.size, i->mac.resources, stamp);
 		return;
 	}
