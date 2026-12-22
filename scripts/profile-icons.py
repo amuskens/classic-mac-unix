@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Export each app profile's own icon from the frozen app base as Finder sidecars.
 
-    scripts/profile-icons.py OUT APPBASE NAME...
+    scripts/profile-icons.py OUT APPBASE [NAME...]
 
-For each NAME, read ":System Folder:NAME" (a profile's startupapp) from the
-bare HFS volume APPBASE and write OUT/.finf/NAME (its 32 bytes of Finder
-information) and OUT/.rsrc/NAME (a small resource fork with only its icon
-family, 'vers' 1 and 'SIZE' -1). The disk builder installs both beside the
-profile in /etc/macbox/apps, where Finder and the Dock read them without a
-mounted Mac volume (docs/desktop.md). The selection follows
+For each NAME, or for every application in the System Folder when no NAME
+is given, read ":System Folder:NAME" from the bare HFS volume APPBASE and
+write OUT/.finf/NAME (its 32 bytes of Finder information) and
+OUT/.rsrc/NAME (a small resource fork with only its icon family, 'vers' 1
+and 'SIZE' -1). NAME is the application, as a profile's startupapp line
+names it. The disk builder installs both beside each profile that starts
+it, as /etc/macbox/apps/.finf/PROFILE and .rsrc/PROFILE, where Finder and
+the Dock read them without a mounted Mac volume (docs/desktop.md). The selection follows
 mac_launcher_resources in desktop/src/finder_resources.c, which makes the
 same sidecars for installed .macapp launchers. A missing application or
 one without artwork is skipped: Finder then draws the generic icon.
@@ -93,15 +95,37 @@ def finder_info(header):
     return header[65:73] + struct.pack(">H", flags) + bytes(22)
 
 
-def export(out, disk, names):
+def usable(name):
+    """A name that is safe as a file name beside the profiles. hfsutils
+    takes Mac Roman names, so other names are left to the generic icon."""
+    return bool(name) and "/" not in name and ":" not in name and not name.startswith(".") \
+        and name.isascii() and name.isprintable()
+
+
+def applications(env):
+    """Names of the applications in the mounted volume's System Folder."""
+    def listing(flag):
+        return subprocess.run(["hls", flag, ":System Folder"], env=env, check=True,
+                              capture_output=True).stdout.decode("mac_roman").split("\n")[:-1]
+    # hls -l starts each line with "f  TYPE/CRTR"; -1 lists the same names
+    # in the same order, without the columns that make names hard to split.
+    longs, names = listing("-l"), listing("-1")
+    if len(longs) != len(names):
+        return []
+    return [name for line, name in zip(longs, names)
+            if line[:1] == "f" and line[3:8] == "APPL/" and usable(name)]
+
+
+def export(out, disk, names=None):
+    """Write sidecars for NAMES, or for every application when NAMES is None."""
     written = []
     with tempfile.TemporaryDirectory() as home:
         env = dict(os.environ, HOME=home, LC_ALL="C")
         subprocess.run(["hmount", str(disk)], env=env, check=True, stdout=subprocess.DEVNULL)
         try:
-            for name in names:
-                if not name or "/" in name or ":" in name or name.startswith("."):
-                    raise ValueError(f"bad profile name {name!r}")
+            for name in applications(env) if names is None else names:
+                if not usable(name):
+                    raise ValueError(f"bad application name {name!r}")
                 binary = Path(home) / "app.bin"
                 copy = subprocess.run(["hcopy", "-m", f":System Folder:{name}", str(binary)],
                                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -130,5 +154,5 @@ def export(out, disk, names):
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         sys.exit(__doc__)
-    done = export(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:])
+    done = export(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:] or None)
     print("profile-icons: " + (", ".join(done) if done else "none"))

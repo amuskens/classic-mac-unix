@@ -232,11 +232,12 @@ cp -c "$bootvol" "$work/boot-mac.hfs" 2>/dev/null || cp "$bootvol" "$work/boot-m
 python3 scripts/application-icon.py "$work/application.rsrc" \
     "$work/otbase.dsk" "$work/appbase.dsk" "$work/boot-mac.hfs"
 # Profiles start their application from the frozen base, which Linux does
-# not mount. Save each one's own icon as Finder sidecars for the profile.
+# not mount. Save the icon of every application in its System Folder as
+# Finder sidecars. The docker step gives each profile those of its
+# startupapp.
 rm -rf "$work/profile-icons"
 if [ -n "${APPBASE:-}" ]; then
-    python3 scripts/profile-icons.py "$work/profile-icons" "$work/appbase.dsk" \
-        SimpleText ${PHOTOSHOP_MB:+Photoshop}
+    python3 scripts/profile-icons.py "$work/profile-icons" "$work/appbase.dsk"
 fi
 docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
     -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
@@ -256,11 +257,15 @@ docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e
     install -d -m 0700 var/lib/macbox-settings
     echo "$PHOTOSHOP_MB 0 0" > var/lib/macbox-settings/501-p-Photoshop
   fi
-  for info in /w/profile-icons/.finf/*; do
-    name=${info##*/}
-    [ -f "$info" ] && [ -f "/w/profile-icons/.rsrc/$name" ] && [ -f "etc/macbox/apps/$name" ] || continue
-    install -D -m 0644 "$info" "etc/macbox/apps/.finf/$name"
-    install -D -m 0644 "/w/profile-icons/.rsrc/$name" "etc/macbox/apps/.rsrc/$name"
+  # A profile on the app base shows the icon of the application it starts.
+  for profile in etc/macbox/apps/*; do
+    [ -f "$profile" ] || continue
+    grep -qx "disk /var/lib/macbox/appbase.dsk" "$profile" || continue
+    app=$(sed -n "s/^startupapp[[:space:]]\{1,\}//p" "$profile" | head -n 1)
+    case $app in ""|.*|*/*) continue ;; esac
+    [ -f "/w/profile-icons/.finf/$app" ] && [ -f "/w/profile-icons/.rsrc/$app" ] || continue
+    install -D -m 0644 "/w/profile-icons/.finf/$app" "etc/macbox/apps/.finf/${profile##*/}"
+    install -D -m 0644 "/w/profile-icons/.rsrc/$app" "etc/macbox/apps/.rsrc/${profile##*/}"
   done
   if [ "$MAC_ON_DEMAND" = 1 ]; then
     # Avoid launching an installer helper just to check the boot flags.

@@ -4,7 +4,9 @@
 Run from the repository root. Needs hfsutils, like scripts/make-hda.sh.
 Builds a small HFS volume with made-up applications, runs
 scripts/profile-icons.py on it and checks the sidecars Finder reads beside
-/etc/macbox/apps/NAME. Also checks that the disk builder installs them.
+/etc/macbox/apps/NAME. Then runs the disk builder's install loop from
+scripts/make-hda.sh on made-up profiles: each gets the icon of its
+startupapp, whatever the profile is called.
 """
 import os
 from pathlib import Path
@@ -56,6 +58,8 @@ editor = rsrc["build_rsrc"](
     [(b"ICN#", 128, None, 0x21, packed), (b"icl8", 128, None, 0x21, packed),
      (b"ics#", 128, None, 0x20, b"\x33" * 32 + b"\xff" * 32)])
 blank = rsrc["build_rsrc"]([(b"CODE", 0, None, 0, bytes(64))])
+# A third application that no profile name in the scripts mentions.
+speedo = rsrc["build_rsrc"](family(128, 0x44))
 
 with tempfile.TemporaryDirectory() as work:
     work = Path(work)
@@ -71,7 +75,8 @@ with tempfile.TemporaryDirectory() as work:
     for name, kind, creator, fork in (("Painter", b"APPL", b"8BIM", painter),
                                       ("Editor", b"APPL", b"ttxt", editor),
                                       ("Blank", b"APPL", b"BLNK", blank),
-                                      ("Notes", b"TEXT", b"ttxt", painter)):
+                                      ("Notes", b"TEXT", b"ttxt", painter),
+                                      ("Speedometer", b"APPL", b"sPd3", speedo)):
         binary = work / (name + ".bin")
         binary.write_bytes(rsrc["macbinary"](name.encode(), kind, creator, 0x2000, b"", fork))
         run("hcopy", "-m", str(binary), f":System Folder:{name}")
@@ -96,8 +101,39 @@ with tempfile.TemporaryDirectory() as work:
     check("compressed artwork skipped, plain ics# kept",
           sorted(found) == [(b"ics#", 128)])
 
-script = (root / "scripts/make-hda.sh").read_text()
-check("the disk builder makes profile sidecars", "scripts/profile-icons.py" in script)
-check("and installs them beside the profiles",
-      'etc/macbox/apps/.finf/$name' in script and 'etc/macbox/apps/.rsrc/$name' in script)
+    every = work / "every"
+    done = icons["export"](every, disk)
+    check("without names, every application with artwork",
+          sorted(done) == ["Editor", "Painter", "Speedometer"])
+
+    # The install loop from the docker step, run here on made-up profiles.
+    script = (root / "scripts/make-hda.sh").read_text()
+    start = script.index("  # A profile on the app base")
+    loop = script[start:script.index("  done\n", start) + 7].replace("/w/profile-icons", str(every))
+    check("the disk builder makes sidecars for every application",
+          'scripts/profile-icons.py "$work/profile-icons" "$work/appbase.dsk"\n' in script)
+    apps = work / "r/etc/macbox/apps"
+    apps.mkdir(parents=True)
+    base = "disk /var/lib/macbox/appbase.dsk\nramsize 8\n"
+    for name, text in (("SimpleText", base + "startupapp Editor\n"),
+                       ("Photoshop", "#@creator 8BIM\n" + base + "startupapp Painter\n"),
+                       ("Speedometer", base + "startupapp Speedometer\n"),
+                       ("Gone", base + "startupapp Missing\n"),
+                       ("Plain", base + "startupapp Blank\n"),
+                       ("Elsewhere", "disk /var/lib/macbox/otbase.dsk\nstartupapp Speedometer\n"),
+                       ("OpenTransport", "#@finder\ndisk /var/lib/macbox/otbase.dsk\n")):
+        (apps / name).write_text(text)
+    # GNU install -D, which the build container has and macOS lacks.
+    shim = 'install() { mkdir -p "$(dirname "$5")" && cp "$4" "$5" && chmod "$3" "$5"; }\n'
+    subprocess.run(["sh", "-ec", shim + loop], cwd=work / "r", check=True)
+    check("each profile on the base gets its startupapp's sidecars",
+          sorted(os.listdir(apps / ".finf")) == sorted(os.listdir(apps / ".rsrc")) ==
+          ["Photoshop", "SimpleText", "Speedometer"])
+    check("named by profile, taken from the application",
+          (apps / ".rsrc/Photoshop").read_bytes() == (every / ".rsrc/Painter").read_bytes() and
+          (apps / ".finf/Speedometer").read_bytes()[:8] == b"APPLsPd3")
+    check("a profile whose startupapp is not on the base stays generic",
+          not (apps / ".finf/Gone").exists() and not (apps / ".finf/Plain").exists())
+    check("profiles on another disk stay generic",
+          not (apps / ".finf/Elsewhere").exists() and not (apps / ".finf/OpenTransport").exists())
 raise SystemExit(1 if failures else 0)
