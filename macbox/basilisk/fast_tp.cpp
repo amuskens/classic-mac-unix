@@ -26,7 +26,7 @@ static uint32_t read_tp_syscall(void)
 }
 
 // Take a free slot for [lo, hi) of the calling thread (owner: any
-// non-zero tag). The slot opens with its hi word, after the rest.
+// non-zero tag), and open it (fast_tp_slot_open: lo last).
 static int slot_add(uint32_t lo, uint32_t hi, uint32_t tp, uint32_t owner)
 {
 	if (!tp || lo >= hi)
@@ -36,20 +36,16 @@ static int slot_add(uint32_t lo, uint32_t hi, uint32_t tp, uint32_t owner)
 		if (!__atomic_compare_exchange_n(&macbox_fast_tp[i].owner, &free_owner, owner, false,
 		                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
 			continue;
-		__atomic_store_n(&macbox_fast_tp[i].tp, tp, __ATOMIC_SEQ_CST);
-		__atomic_store_n(&macbox_fast_tp[i].lo, lo, __ATOMIC_SEQ_CST);
-		__atomic_store_n(&macbox_fast_tp[i].hi, hi, __ATOMIC_SEQ_CST);
+		fast_tp_slot_open(&macbox_fast_tp[i], lo, hi, tp);
 		return i;
 	}
 	return -1;
 }
 
-// Close a slot (hi first) and give it back.
+// Close a slot (fast_tp_slot_close: lo first) and give it back.
 static void slot_clear(int i)
 {
-	__atomic_store_n(&macbox_fast_tp[i].hi, 0, __ATOMIC_SEQ_CST);
-	__atomic_store_n(&macbox_fast_tp[i].lo, 0, __ATOMIC_SEQ_CST);
-	__atomic_store_n(&macbox_fast_tp[i].tp, 0, __ATOMIC_SEQ_CST);
+	fast_tp_slot_close(&macbox_fast_tp[i]);
 	__atomic_store_n(&macbox_fast_tp[i].owner, 0, __ATOMIC_SEQ_CST);
 }
 
@@ -111,6 +107,10 @@ bool macbox_fast_tp_init(void)
 	}
 	uint32_t tp = read_tp_syscall();
 	uint32_t main_lo = lo - below > FAST_TP_BELOW ? lo - FAST_TP_BELOW : below;
+	// Every slot empty (lo FAST_TP_EMPTY_LO) before any can open: no
+	// other thread runs yet.
+	for (int i = 0; i < FAST_TP_SLOTS; i++)
+		fast_tp_slot_close(&macbox_fast_tp[i]);
 	macbox_fast_tp[0].owner = tp;
 	if (slot_add(main_lo, hi, tp, tp) < 0) {
 		memset(macbox_fast_tp, 0, sizeof macbox_fast_tp);
@@ -141,9 +141,7 @@ void macbox_fast_tp_add(const char *what, void *start, size_t size)
 	uint32_t lo = (uint32_t)(uintptr_t)start, hi = lo + (uint32_t)size;
 	bool mac_ram = !strcmp(what, "Mac RAM") && !macbox_fast_tp[0].hi;
 	if (mac_ram) {
-		__atomic_store_n(&macbox_fast_tp[0].tp, main_tp, __ATOMIC_SEQ_CST);
-		__atomic_store_n(&macbox_fast_tp[0].lo, lo, __ATOMIC_SEQ_CST);
-		__atomic_store_n(&macbox_fast_tp[0].hi, hi, __ATOMIC_SEQ_CST);
+		fast_tp_slot_open(&macbox_fast_tp[0], lo, hi, main_tp);
 	} else if (slot_add(lo, hi, main_tp, main_tp) < 0) {
 		printf("macbox: no thread-pointer slot for the %s\n", what);
 		return;
