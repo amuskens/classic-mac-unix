@@ -444,6 +444,7 @@ m68k:68030`), and they run in every macbox test above.
 | `seccomp_cache_first=0` (kernel) | 2 | sandboxed system calls take the full seccomp entry path again (patch 0124; `1` keeps only the C check; at run time in `/sys/module/kernel/parameters/seccomp_cache_first`) |
 | `m68k_sysexit_sched=always` (kernel) | off | `schedule()` after every system call with exit work, as before patch 0112 ([sched-overhead.md](sched-overhead.md)) |
 | `sched_pelt=on` (kernel) | off | keep PELT load averages, as before patch 0114 |
+| `mac_entropy=clock` (kernel) | off | interrupt entropy from a full clocksource read again, as before patch 0140 |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
@@ -602,3 +603,71 @@ trap and argument rules, stacked filters, and arguments and bad numbers
 through the short path. In QEMU (q800, `-icount 6`, kernel with 0112) a filtered `getpid`
 cost 25.9 us with the cache test off and 11.0 us with it on, against
 7.3 us without a filter. These are QEMU timings, not a real Mac's.
+
+## Timekeeping on the 68030 (patch 0140)
+
+Snow SE/30, 16 MB, Speedometer 4.02 CPU test, `tools/speed/snow-bench.py`
+with n=1 (model time, so the score repeats to about ±0.001). Main 2771dbc
+spends about 10.7 % of all cycles (window visible) in timekeeping:
+
+| function | share | calls/s | cycles per call |
+|---|---|---|---|
+| `__timekeeping_advance` | 2.8 % | 100 (the tick) | about 4300 |
+| `timekeeping_update_from_shadow` | 1.65 % | 100 | about 2600 |
+| `mac_read_clk` | 1.13 % | 803 | about 220 (14 us) |
+| `ktime_get_update_offsets_now` | 0.6 % | 100 | |
+
+Who reads the clock 800 times a second: interrupts. The Macs set no
+`mach_random_get_entropy`, so `random_get_entropy()` falls back to a
+clocksource read, and `add_interrupt_randomness()` calls it for every
+interrupt. That is about 400 of the 800 reads. The rest are the tick
+(`update_wall_time` and `hrtimer_run_queues`, 100 each) and system calls
+(`clock_gettime`, `clock_nanosleep`, poll timeouts: about 200). The
+scheduler does not read the VIA: m68k has no `sched_clock`, so
+`update_rq_clock` uses the jiffies-based default.
+
+Patch 0140 gives the entropy pool jiffies and the timer 1 counter high
+byte: one VIA access with interrupts on, and no wrap or monotonic checks.
+vT1CH does not clear the timer interrupt flag. The pool also mixes in the
+interrupted PC and credits one bit per 64 interrupts, so the quality
+needed is low. `mac_entropy=clock` turns it off.
+
+| image | visible | minimised | VIA clock reads/s (visible) | `mac_read_clk` (visible) |
+|---|---|---|---|---|
+| main 2771dbc | 0.149 | 0.154 | 803 | 1.13 % |
+| + 0140 | 0.150 | 0.155 | 410 | 0.77 % |
+| + 0140, `mac_entropy=clock` | 0.151 | 0.154 | 810 | 1.26 % |
+| main, `noirqdebug` | 0.151 | 0.156 | 810 | 1.14 % |
+| + 0140, `noirqdebug` | 0.154 | 0.158 | 399 | 0.67 % |
+
+0140 halves the clock reads and saves about 0.4 % of the cycles. That
+is below what the score resolves: the same 0140 kernel with the switch
+off scored 0.151, so images that differ only in their command line
+already move the score by ±0.002. The off switch works (810 reads a
+second again).
+
+`noirqdebug` skips `note_interrupt()`, the spurious interrupt detector,
+for every interrupt (0.7-0.8 % of the cycles). With 0140 the two
+together scored +0.005 visible and +0.004 minimised over main, about
+3 %, more than their profile shares add up to; read it as a gain of
+1-3 % until more images are measured. `noirqdebug` also turns off the
+"nobody cared" protection against a stuck interrupt line, so it is not
+on by default.
+
+Score divided by the Mac RAM code share stays at 0.43-0.51 in every
+image (0.445 main, 0.448 with 0140, visible), so no image has a broken
+clock.
+
+Why the tick itself is expensive: `__timekeeping_advance` is about 880
+instructions of straight-line code with 64-bit arithmetic (no libgcc
+calls on the common path: 9 helper calls a second), and
+`timekeeping_update_from_shadow` copies the whole timekeeper and both
+fast timekeepers. On the SE/30 the code does not fit the 68030's 256-byte
+instruction cache, so it runs at memory speed: about 6900 cycles, 0.44
+ms, per tick. Lowering HZ below 100 would halve that but would quantise
+macbox's 60 Hz timer (hrtimers run from the tick without high-resolution
+timers), so it was not tried.
+
+Not tested on a real SE/30 or IIcx. QEMU q800 (6.18 kernel with 0140):
+`date` matched the host's UTC, `/proc/uptime` advanced 19.97 s in 20 s of
+host time, `/dev/urandom` reads and `crng init done`.
