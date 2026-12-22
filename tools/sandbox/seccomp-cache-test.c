@@ -1,14 +1,14 @@
 /*
  * seccomp-cache-test: checks the seccomp action-cache fast paths of
- * patches/kernel/0113 (and works on any kernel). Run as any user:
+ * patches/kernel/0124 (and works on any kernel). Run as any user:
  *
  *   seccomp-cache-test [ITERATIONS]
  *
  * The child processes install filters with rules the action cache can
  * hold (always allow), rules it cannot (errno, trap, rules on
  * arguments) and stacked filters, and check every result. The fast path
- * is on when /sys/module/seccomp/parameters/fast_cache reads Y; root can
- * write N there to compare. The timing loop is a cached system call
+ * is on when /sys/module/kernel/parameters/seccomp_cache_first reads 2;
+ * root can write 1 or 0 there to compare. The timing loop is a cached system call
  * with and without a filter (in QEMU a timing is no real Mac's).
  */
 #define _GNU_SOURCE
@@ -186,7 +186,7 @@ int main(int argc, char **argv)
 {
 	int iterations = argc > 1 ? atoi(argv[1]) : 20000;
 	char state[8] = "?";
-	FILE *f = fopen("/sys/module/seccomp/parameters/fast_cache", "r");
+	FILE *f = fopen("/sys/module/kernel/parameters/seccomp_cache_first", "r");
 	if (f) {
 		if (!fgets(state, sizeof state, f))
 			strcpy(state, "?");
@@ -194,7 +194,7 @@ int main(int argc, char **argv)
 		fclose(f);
 	}
 	arg_shift = detect_arg_shift();
-	printf("seccomp fast_cache: %s, arguments from args[%d]\n", state, arg_shift);
+	printf("seccomp_cache_first: %s, arguments from args[%d]\n", state, arg_shift);
 	if (arg_shift > 1) {
 		printf("FAIL: cannot tell where the arguments are (%d)\n", arg_shift);
 		return 1;

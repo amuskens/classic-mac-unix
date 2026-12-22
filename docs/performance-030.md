@@ -441,7 +441,7 @@ m68k:68030`), and they run in every macbox test above.
 | `MACBOX_PROFILE=1` | off | per-site trap histogram on SIGUSR2 (forces the SIGILL path) |
 | `MACBOX_PERSONALITY=0` / `nomacpers` | on | everything by SIGILL, as before |
 | `MACBOX_FAST_TP=0` | on | macbox's threads read their thread pointer with `get_thread_area` again (fast_tp.h) |
-| `seccomp.fast_cache=0` (kernel) | on | sandboxed system calls take the full seccomp entry path again (patch 0113) |
+| `seccomp_cache_first=0` (kernel) | 2 | sandboxed system calls take the full seccomp entry path again (patch 0124; `1` keeps only the C check; at run time in `/sys/module/kernel/parameters/seccomp_cache_first`) |
 | `m68k_sysexit_sched=always` (kernel) | off | `schedule()` after every system call with exit work, as before patch 0112 ([sched-overhead.md](sched-overhead.md)) |
 | `sched_pelt=on` (kernel) | off | keep PELT load averages, as before patch 0114 |
 
@@ -544,7 +544,7 @@ the original running sums with `tools/snapshot/test-page.cpp`.
 For physical Quadra 610 menu timings, RGB canvas tests and optional
 Toolbox counters, see [Photoshop on the 610](photoshop-quadra.md).
 
-## System calls under the sandbox (patch 0113, fast thread pointer)
+## System calls under the sandbox (patch 0124, fast thread pointer)
 
 Every thread of a sandboxed macbox runs under a seccomp filter
 (sandbox.md 2.3). On the Snow SE/30 bench (docs/snow-bench.md, 68030 at
@@ -552,16 +552,19 @@ Every thread of a sandboxed macbox runs under a seccomp filter
 about 440 system calls a second, 320 of them through the filter. Three
 changes make them cheaper or fewer:
 
-1. **Kernel patch 0112** (a separate branch, needed first): the m68k
+1. **Kernel patch 0112**: the m68k
    system-call exit path called `schedule()` after every system call of a
    seccomp task. Fixing it took `__schedule` from 427 to about 150 calls a
    second.
-2. **Kernel patch 0113**: `system_call` asks the filter's action cache
-   first (`seccomp_entry_cached_allow()`). A cached allow runs the system
-   call at once; anything else takes the old path, which now also tests
-   the cache before filling in `seccomp_data`. With it on, the bench
+2. **Kernel patch 0124** (cache first): `system_call` asks the filter's
+   action cache first (`seccomp_cache_allows()`). A cached allow runs the
+   system call at once; anything else takes the old path, which now also
+   tests the cache before filling in `seccomp_data`. With it on, the bench
    counted no call of `__seccomp_filter` at all. Off switch:
-   `seccomp.fast_cache=0`.
+   `seccomp_cache_first=0` (sandbox.md section 5, "Cache first"). The
+   figures below were measured with patch 0113, an earlier version of the
+   same change (switch `seccomp.fast_cache`) that 0124 replaced; both test
+   the same cache bitmap at the same two places.
 3. **macbox's thread pointer** (`macbox/basilisk/fast_tp.h`): m68k glibc
    reads the thread pointer with the system call `get_thread_area`, for
    errno, malloc, mutex owners and poll's cancellation state. macbox
@@ -584,17 +587,17 @@ resolution is 0.001):
 | + 0112 + 0113 + fast thread pointer (Mac thread only) | 0.042-0.043 | 0.068-0.070 | 58-61 | 440 |
 | + 0112 + 0113 + fast thread pointer (all threads) | 0.0423 | 0.0687 | 3-13 | 388 |
 
-- 0113 gains 6 % with the window visible and 8 % minimised over 0112
+- 0113 (now 0124) gains 6 % with the window visible and 8 % minimised over 0112
   alone, measured in one image with the switches on and off.
 - The fast thread pointer removes 50 system calls a second. That is
   about 0.5 % of the 68030's cycles, below the score's resolution.
 - On the Quadra 610 the same kernel work is about 5.7 times cheaper
   (an A-line trap costs 54 us on the Snow 68030 and 9.5 us on the
-  Quadra), so expect about 1 % from 0113 there and a few tenths of a
+  Quadra), so expect about 1 % from 0124 there and a few tenths of a
   percent from the thread pointer. This is arithmetic, not a
   measurement; 0112 is worth about 1.3 % more by the same arithmetic.
 
-`tools/sandbox/seccomp-cache-test` checks 0113: cached allows, errno,
+`tools/sandbox/seccomp-cache-test` checked 0113 and now reads 0124's switch: cached allows, errno,
 trap and argument rules, stacked filters, and arguments and bad numbers
 through the short path. In QEMU (q800, `-icount 6`, kernel with 0112) a filtered `getpid`
 cost 25.9 us with the cache test off and 11.0 us with it on, against
