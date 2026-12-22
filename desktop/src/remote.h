@@ -368,6 +368,46 @@ static void remote_apply(int mode)
  * switch turned off whose /etc/remote/mode could not be written). In
  * root's /run/desk, which S49desktop makes; no file outside a real boot. */
 #define REMOTE_POLICY "/run/desk/remote-mode"
+/* remote-ssh-watch does no periodic work while desk's server listens
+ * (it parks in one long sleep): wake it when that may have changed, so it
+ * follows the new mode or takes over at once. As `remote-ssh-watch wake`
+ * does: leave the wake file, then stop the watch's own sleep, only a
+ * "sleep" whose parent is the watch's pid. */
+static long remote_read_pid(const char *path)
+{
+	char buf[24];
+	int fd = open(path, O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+	if (fd < 0) return 0;
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n <= 0) return 0;
+	buf[n] = 0;
+	char *end;
+	long pid = strtol(buf, &end, 10);
+	return pid > 1 && (!*end || *end == '\n') ? pid : 0;
+}
+static void remote_wake_watch(void)
+{
+	long watch = remote_read_pid("/run/remote-ssh-watch.pid");
+	if (!watch) return;
+	int fd = open("/run/remote-ssh-watch.wake", O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
+	if (fd >= 0) close(fd);
+	long nap = remote_read_pid("/run/remote-ssh-watch.nap");
+	if (!nap) return;
+	char path[48], buf[128];
+	snprintf(path, sizeof path, "/proc/%ld/stat", nap);
+	fd = open(path, O_RDONLY|O_CLOEXEC);
+	if (fd < 0) return;
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n <= 0) return;
+	buf[n] = 0;
+	long parent;
+	char state;
+	if (strncmp(buf + strcspn(buf, " "), " (sleep) ", 9) ||
+	    sscanf(buf + strcspn(buf, " ") + 9, "%c %ld", &state, &parent) != 2 || parent != watch) return;
+	kill((pid_t)nap, SIGTERM);
+}
 static void remote_policy(int mode)
 {
 	int fd = open(REMOTE_POLICY ".new", O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0644);
@@ -376,6 +416,7 @@ static void remote_policy(int mode)
 	int ok = write(fd,data,2) == 2;
 	if (close(fd)) ok = 0;
 	if (!ok || rename(REMOTE_POLICY ".new",REMOTE_POLICY)) unlink(REMOTE_POLICY ".new");
+	remote_wake_watch();
 }
 static void remote_init(void)
 {

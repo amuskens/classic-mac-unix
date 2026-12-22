@@ -66,6 +66,30 @@ stay, as they do when desk stops its server. Without desk, write the mode
 by hand: `echo 0 | doas tee /etc/remote/mode`. If three starts in a row
 never listen, the watch tries only every 5 minutes.
 
+### Cost
+
+While desk runs and its own server listens on port 22, the watch does
+no periodic work. It parks in one `sleep` of up to 10 minutes. desk
+wakes it when its server exits and whenever it writes a new mode, and
+`S49desktop` wakes it when desk exits (`remote-ssh-watch wake`). A wake
+leaves `/run/remote-ssh-watch.wake` and stops the watch's own `sleep`
+(its pid is in `/run/remote-ssh-watch.nap`), never a signal to the
+watch itself: after a trapped signal, BusyBox 1.38 ash's `read` builtin
+spins. The watch then checks at once and goes back to every 10
+seconds, so it takes over as quickly as before. Its checks use shell
+builtins only, with no `pidof`, `stat`, `grep` or `$(...)` subshell:
+it finds desk through `/proc/PID/comm` (owned by root) and port 22 by
+reading `/proc/net/tcp` line by line. Do not use `read -t` as a sleep
+in it: on this BusyBox it wakes about 8 times a second.
+
+On a 16 MB SE/30 (the Snow model, branch `perf/snow-bench`) the old watch
+took about 1.4 s of processor time per 10 s check, mostly fork, exec
+and exit under memory pressure. That halved Speedometer's CPU score in
+a Mac (0.026 to 0.014 with the window visible). `REMOTE_SSH_PARK=0` in
+the watch's environment or the file `/etc/remote/no-park` makes it
+check every 10 seconds throughout, as before (with the cheaper
+checks). The log says "parked" when it parks.
+
 The watch also starts SSH on an untrusted boot (`/run/cmdline-untrusted`,
 docs/accounts.md, "Boot volume"), where desk does not run at all. The
 tripwire withholds what the person at the machine could use: automatic

@@ -163,6 +163,45 @@ int main(void)
 	quiet_reads(&p, 30000, 0);
 	assert(p.idle_ms == 100);
 
+	/* desk's quiet hint: idle reads every second at most, a standby
+	 * adapter every 5 s; a frame for this Mac is fast at once. */
+	p = normal;
+	wifi_poll_quiet(&p, 1, 1000, 250, 1000);
+	assert(p.idle_max == 1000 && p.standby_ms == WIFI_QUIET_STANDBY);
+	quiet_reads(&p, 60000, 0);
+	assert(p.idle_ms == 1000 && quiet_reads(&p, 10000, 0) <= 11);
+	assert(wifi_poll_next(&p, 1, 1, 64, 0) == 1 && p.idle_ms == 20);
+	quiet_reads(&p, 600000, 1); /* it climbs 25 ms a read */
+	assert(p.idle_ms == WIFI_QUIET_STANDBY);
+	/* Broadcast chatter while quiet: the ring rule still holds. */
+	for (int rate = 1; rate <= 200; rate++) {
+		p = normal;
+		wifi_poll_quiet(&p, 1, 1000, 250, 1000);
+		assert(chatter(&p, rate, 0, 60, 0, &reads) == 0);
+		if (rate <= 2) assert(reads <= 22);
+		p = normal;
+		wifi_poll_quiet(&p, 1, 1000, 250, 1000);
+		p.idle_ms = p.last_ms = p.idle_max;
+		p.check_ms = WIFI_POLL_CHECK_EVERY;
+		/* Chatter that starts after a quiet 1 s window can wrap the
+		 * ring for longer before the short window sees it: from
+		 * about 60 broadcasts a second, up to 500 frames (2.5 s of
+		 * them), once. Normal polling loses at most 100. */
+		assert(chatter(&p, rate, 0, 60, 0, &reads) <= 500);
+	}
+	/* The hint goes: the normal ceilings, the interval down at once. */
+	wifi_poll_quiet(&p, 0, 1000, 250, 1000);
+	assert(p.idle_max == 250 && p.standby_ms == 1000 && p.idle_ms <= 250);
+	/* BLUESCSI_WIFI_QUIET_MS=0, or a ceiling already above it: no change. */
+	p = normal;
+	wifi_poll_quiet(&p, 1, 0, 250, 1000);
+	assert(p.idle_max == 250 && p.standby_ms == 1000);
+	wifi_poll_quiet(&p, 1, 1000, 2000, 0);
+	assert(p.idle_max == 2000 && p.standby_ms == 0);
+	p = old;
+	wifi_poll_quiet(&p, 1, 1000, 250, 1000);
+	assert(p.idle_max == 250);
+
 	/* BLUESCSI_WIFI_FAST_POLL=1: the earlier policy exactly. */
 	p = old;
 	for (int i = 0; i < 30; i++) wifi_poll_next(&p, 0, 0, 0, 1);
