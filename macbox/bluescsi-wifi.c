@@ -512,6 +512,11 @@ static int serve(const struct adapter *a)
 		.old = setting("BLUESCSI_WIFI_FAST_POLL", 0, 1, 0),
 	};
 	if (pace.old) fprintf(stderr, "BlueSCSI: %s polling at the old rate\n", iface);
+	/* desk's quiet hint (bluescsi_poll.h): looked at with the link, every
+	 * 3 s. BLUESCSI_WIFI_QUIET_MS=0 ignores it. */
+	const int base_idle = pace.idle_max, base_standby = pace.standby_ms;
+	const int quiet_ms = setting("BLUESCSI_WIFI_QUIET_MS", 0, 5000, 1000);
+	int quiet = 0;
 	while (!stop) {
 		int status;
 		if (dhcp > 0 && waitpid(dhcp, &status, WNOHANG) == dhcp) {
@@ -529,6 +534,16 @@ static int serve(const struct adapter *a)
 			if (state.from_firmware && state.saved[0] && !link_up &&
 			    now() >= recall_after && state.state == WIFI_IDLE) recall();
 			refresh = now() + (busy() ? 400 : 3000);
+			int q = quiet_ms && access("/run/desk/quiet", F_OK) == 0;
+			if (q != quiet) {
+				quiet = q;
+				wifi_poll_quiet(&pace, quiet, quiet_ms, base_idle, base_standby);
+				if (pace.idle_max != base_idle)
+					fprintf(stderr, "BlueSCSI: %s a Mac is in front: idle reads every %d ms at most\n",
+					        iface, pace.idle_max);
+				else if (!pace.old && quiet_ms > base_idle && !quiet)
+					fprintf(stderr, "BlueSCSI: %s idle reads every %d ms at most\n", iface, base_idle);
+			}
 			if (standby() != waiting) {
 				waiting = !waiting;
 				if (!pace.old && pace.standby_ms > pace.idle_max)

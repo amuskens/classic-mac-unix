@@ -84,6 +84,7 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
         # compiles out 030 MMU paths. Keep LC040 software FP support.
         sed -e 's/^CONFIG_M68030=y$/CONFIG_M68030=n/' \
             -e 's/^CONFIG_CC_OPTIMIZE_FOR_SIZE=y$/CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y/' \
+            -e '/^CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE=/d' \
             "$KFRAG" > "$WORK/kernel.fragment.quadra"
         KFRAG=$WORK/kernel.fragment.quadra
     fi

@@ -56,6 +56,7 @@ enum {
 	DESK_RECENT_ITEM, /* desk_recent_item: the desktop Finder's recent items, for the Apple menu */
 	DESK_FILE_ASK,		/* desk_file_ask: a Mac application's Open or Save dialog (filedialog.c) */
 	DESK_FILE_CANCEL,	/* desk_file_ask (only h, id): the Mac gave up on that dialog */
+	DESK_BUSY,		/* desk_busy: a polled Mac is busy (no idle point for 500 ms) or idle again */
 	DESK_DIRECT_STATE,	/* desk_direct: the client's direct drawing state (see DESK_DIRECT) */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
@@ -175,6 +176,15 @@ struct desk_shape {
 	struct desk_hdr h;
 	uint16_t count, closing;
 	struct desk_rect rects[DESK_RECTS];
+};
+
+/* Sent only when the state changes. busy = 1: Mac OS has not reached an
+ * idle point (SynchIdleTime) for half a second; 0: it has again. desk may
+ * then poll a front window that has no input less often (wm.c, "quiet
+ * front Mac"). */
+struct desk_busy {
+	struct desk_hdr h;
+	uint32_t busy;
 };
 
 struct desk_hello {

@@ -471,9 +471,12 @@ Open. Found by reading the built disks, not yet tried on a Mac.
   matches the executable). Use `macbox-pid`. The `mb*` tools, shutdown and
   the tests do.
 - **seccomp costs about 2 % idle CPU and 12 % boot time** on an emulated
-  68040 (sandbox.md section 5): every system call takes the slow entry
-  path, and m68k glibc makes one for each thread-pointer read.
-  `sandbox all -seccomp` turns just that layer off.
+  68040 (sandbox.md section 5, measured before patches 0113/0124): every system
+  call took the slow entry path, and m68k glibc makes one for each
+  thread-pointer read. Patch 0124 gives cached system calls a short entry
+  path, and macbox reads its threads' pointers without a system call
+  (performance-030.md, "System calls under the sandbox"). Other programs
+  still make the call. `sandbox all -seccomp` turns just that layer off.
 - **`ls /` fails in a sandboxed Linux Terminal** (no Landlock rule on `/`,
   which would cover the whole tree); `ls /bin`, `/etc`, `/usr` work.
 - **The Mac's share moved to `~/Mac`, its XPRAM to

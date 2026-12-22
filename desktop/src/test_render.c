@@ -2262,6 +2262,59 @@ int main(int argc, char **argv)
 	mac->poll_us -= 70000;
 	check_consistent("mixed and repeating palette indices");
 
+	/* ---- quiet front Mac: busy, no input for 2 s, small changes */
+	mac->last_input = t - 3000;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "an idle Mac keeps its usual polls");
+	wm_mac_busy(mac, 1, t);
+	mac->next_poll = 0;
+	gfx_fill(&ms, rect_make(10, 200, 40, 4), C_RED);
+	wm_tick(t += 100);
+	CHECK(mac->quiet_front && mac->next_poll - t >= 1000 && mac->next_poll - t <= 2000,
+	      "a busy front Mac with no input is polled once or twice a second (%u)", mac->next_poll - t);
+	check_consistent("quiet front poll");
+	uint32_t audit = mac->next_audit;
+	CHECK((int32_t)(audit - t) <= 5000, "the audit is not lost in quiet polls");
+	/* the Mac's next idle point brings the next poll forward */
+	wm_mac_busy(mac, 0, t);
+	CHECK(mac->next_poll == mac->poll_earliest && (int32_t)(mac->next_poll - t) < 100,
+	      "an idle Mac is polled again at once (%d)", (int)(mac->next_poll - t));
+	wm_mac_busy(mac, 1, t);
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(mac->quiet_front, "busy again");
+	/* input ends quiet polling at once */
+	move_to(mac->content.x0 + 30, mac->content.y0 + 30, &t);
+	CHECK(!mac->next_poll || (int32_t)(mac->next_poll - t) <= 17, "pointer motion overrides a quiet poll");
+	wm_tick(t += 20);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "recent input polls at the usual rate");
+	/* animation: two polls in a row that change much of the window */
+	mac->last_input = t - 3000;
+	for (int i = 0; i < 3; i++) {
+		gfx_fill(&ms, rect_make(0, 0, MW, MH), i & 1 ? C_GRAY2 : C_GRAY4);
+		mac->next_poll = 0;
+		wm_tick(t += 100);
+	}
+	CHECK(mac->big_changes == 2 && !mac->quiet_front && mac->next_poll - t < 1000,
+	      "a busy Mac that animates keeps its usual polls");
+	check_consistent("animation in a busy Mac");
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(mac->quiet_front, "quiet again once the animation stops");
+	/* the switch (/etc/desk/no-quiet-front) */
+	wm_quiet_front = 0;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "no-quiet-front keeps the usual polls");
+	wm_quiet_front = 1;
+	wm_mac_busy(mac, 0, t);
+	mac->last_input = t;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+
 	/* ---- several Macs: two more polled raw windows with close boxes */
 	uint8_t *b2 = calloc(MW, MH), *b3 = calloc(MW, MH);
 	memset(b2, C_GRAY2, MW * MH);

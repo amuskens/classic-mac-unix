@@ -16,6 +16,8 @@ p.add_argument("--out", default="out/idle")
 p.add_argument("--icount", default="5")
 p.add_argument("--baseline", action="store_true")
 p.add_argument("--seconds", type=int, default=20)
+p.add_argument("--no-tick-signal", action="store_true",
+               help="start the Mac with /etc/macbox/no-tick-signal (the tick thread's 60 Hz loop)")
 args = p.parse_args()
 with args.disk.open("rb") as f:
     f.seek(1024)
@@ -34,7 +36,9 @@ d = Desk(args.out, [str(args.disk)] * 2, initrd=str(args.build / "initramfs.cpio
 try:
     assert d.wait_for(lambda: "rcS: done" in d.log_text(), 240, 1)
     d.serial().sendall(b"\n")
-    assert d.wait_for(lambda: "root@copland:" in d.log_text(), 45, 1)
+    assert d.wait_for(lambda: re.search(r"root@copland[-\w]*:", d.log_text()), 45, 1)
+    if args.no_tick_signal:
+        d.sh("touch /etc/macbox/no-tick-signal")
     d.sh("sed -i 's|^base=/var/lib/macbox/appbase.dsk|base=/dev/sdb|' /usr/sbin/macbox-local; "
          f"""su mac -c 'doas -n /usr/sbin/macbox-local {key} SimpleText app 14 0:0 "{target}" {key}' """
          ">/tmp/launch-test 2>&1 & true")
@@ -51,7 +55,7 @@ try:
     cmd = f"pid={pid}; sleep 5; kill -USR2 $pid; sleep 1; {sample}; "
     cmd += f"sleep {args.seconds}; {sample}; kill -USR2 $pid; sleep 1"
     result = d.sh(cmd, 150)
-    result += d.sh(f"grep -E 'sample pc|traps total|kernel personality|elapsed ticks|idle pauses|idle batches' {log} | tail -12")
+    result += d.sh(f"grep -E 'sample pc|traps total|kernel personality|elapsed ticks|idle pauses|idle batches|tick signal' {log} | tail -14")
     d.note(result)
     d.screen("idle")
     stats = re.findall(r"^cpu +(.*)$", result, re.M)

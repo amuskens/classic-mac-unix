@@ -431,6 +431,7 @@ static void force_draw(Surface *s);
 /* Full-screen Macs retain the sealed client buffer. Only the server
  * accesses VRAM, so switching away, locking and remote viewing still work. */
 int wm_direct_fb;
+int wm_quiet_front = 1;
 static Win *fullscreen;
 static Rect saved_content;
 int wm_fullscreen(const Win *w) { return w && w == fullscreen; }
@@ -2052,6 +2053,14 @@ static void advance_poll(Win *w, uint32_t due)
 	if (w->poll_earliest && (int32_t)(due - w->poll_earliest) < 0)
 		due = w->poll_earliest;
 	if ((int32_t)(due - w->next_poll) < 0) w->next_poll = due;
+}
+
+/* A Mac that reaches an idle point again has usually just finished: show
+ * its result at once instead of at the end of a quiet interval. */
+void wm_mac_busy(Win *w, int busy, uint32_t now)
+{
+	w->mac_busy = busy;
+	if (!busy && w->quiet_front) advance_poll(w, now);
 }
 
 void wm_shape(Win *w, const struct desk_shape *shape)
@@ -4379,7 +4388,9 @@ ready:
 		else if ((int32_t)(now - w->next_audit) >= 0 &&
 		         (!w->last_motion || now - w->last_motion >= 100 || now - w->next_audit >= 250)) {
 			slices = w == wm_front() && w->bh >= 320 ? 4 : 1;
-			w->next_audit = now + (w->quiet >= 7 ? 1100 : 300) / slices;
+			/* A quiet interval is long already: an audit costs more
+			 * than the poll itself on a slow machine. */
+			w->next_audit = now + (w->quiet_front ? 5000 : w->quiet >= 7 ? 1100 : 300) / slices;
 		}
 		if (!count && !first && !slices) goto done;
 	} else if (count == -1) w->dirty_pages = NULL;
@@ -4440,6 +4451,13 @@ done:
 	w->small_change = !resuming && count >= 0 && !w->poll_changed &&
 		changed.x1-changed.x0 <= 32 && changed.y1-changed.y0 <= 32;
 	w->poll_changed = (resuming && w->poll_changed) || !rect_empty(changed);
+	/* Video or animation changes much of the window in poll after poll;
+	 * a busy Mac's progress bar or counter does not. */
+	if (!w->resume_page) {
+		long area = (long)(changed.x1 - changed.x0) * (changed.y1 - changed.y0);
+		if (area * 4 < (long)w->bw * w->bh) w->big_changes = 0;
+		else if (w->big_changes < 2) w->big_changes++;
+	}
 	if (!resuming) w->polls++;
 	w->poll_us += plat_now_us() - t0;
 }
@@ -4447,6 +4465,7 @@ done:
 static int poll_interval(Win *w, uint32_t now)
 {
 	if (w != wm_front()) {
+		w->quiet_front = 0;
 		/* In the background: twice a second while it changes, once a
 		 * second when its last poll found nothing; with more than two
 		 * polled windows behind the front one their polls are spread out
@@ -4459,6 +4478,19 @@ static int poll_interval(Win *w, uint32_t now)
 		return nbg > 2 ? t * nbg / 2 : t;
 	}
 	uint32_t idle = now - w->last_input;
+	/* Quiet front Mac: Mac OS has not reached an idle point for half a
+	 * second (DESK_BUSY) and nobody has touched the window for 2 s, so
+	 * the Mac computes and its window changes little. On a slow machine
+	 * a poll costs as much CPU time as the budget below gives it, so desk
+	 * took a fixed fifth of an SE/30 (docs/desktop.md). Poll once or
+	 * twice a second, then, at about 4% of the time; input, the Mac's
+	 * next idle point and a large change end it at once. */
+	w->quiet_front = wm_quiet_front && w->mac_busy && idle >= 2000 && !w->button_down &&
+	                 w->big_changes < 2;
+	if (w->quiet_front) {
+		int t = 25 * w->poll_cost;
+		return t < 1000 ? 1000 : t > 2000 ? 2000 : t;
+	}
 	/* Wake immediately on input. A typing burst stays responsive while
 	 * a blinking caret or a quiet document gradually backs off. */
 	if (idle < 180 || (w->poll_changed && (!w->small_change || idle < 850))) w->quiet = 0;

@@ -1,0 +1,20 @@
+--- a/core/src/mac/scc.rs	2026-12-21 20:03:27
++++ b/core/src/mac/scc.rs	2026-12-21 20:17:40
+@@ -479,10 +479,15 @@
+             (3, SccCh::A) => *RdReg3::default()
+                 .with_b_ext_status_ip(self.ch[1].ext_ip)
+                 .with_b_tx_ip(self.ch[1].tx_ip)
+-                .with_b_rx_ip(self.ch[1].rx_ip)
++                // apple-linux: only while a character is waiting. rx_ip is
++                // latched by push_rx and cleared only by "int on next Rx
++                // char", which Linux's pmac_zilog never issues: with it
++                // latched, every TX interrupt read an empty receiver and
++                // handed the tty a NUL (snow_core-scc-rx-ip.patch).
++                .with_b_rx_ip(self.ch[1].rx_ip && self.has_rx_available(1))
+                 .with_a_ext_status_ip(self.ch[0].ext_ip)
+                 .with_a_tx_ip(self.ch[0].tx_ip)
+-                .with_a_rx_ip(self.ch[0].rx_ip),
++                .with_a_rx_ip(self.ch[0].rx_ip && self.has_rx_available(0)),
+             (10, _) => {
+                 // Misc. status bits
+                 0
