@@ -55,6 +55,8 @@ void region_subtract(Region *g, Rect r);	/* g -= r */
 /* Palette: 256 entries, index 0 = white, 255 = black (classic Mac order). */
 extern uint8_t desk_palette[256][3];
 extern int gfx_screen_bits, gfx_platinum;
+/* The screen shows grays only (deskc.c sets it from DESK_WELCOME). */
+extern int gfx_screen_gray;
 void gfx_bevel(Surface *s, Rect r, int pressed);
 void palette_init(void);
 int gfx_rom_fonts(void);

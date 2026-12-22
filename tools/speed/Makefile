@@ -4,7 +4,7 @@
 # the range logic of the kernel's Mac cache push (patches/kernel/0100,
 # kflush-test.c), the kernel's virq rule against macbox's SIG_IRQ
 # handler (patches/kernel/0150, virq-test.c), and snow-bench's scored
-# window and cycle ledger (ledger-test.py).
+# window and cycle ledger (ledger-test.py) and step window (window-test.py).
 # make -C tools/speed test
 OBJ ?= ../../out/host-speed-tests
 
@@ -24,3 +24,4 @@ test:
 	$(OBJ)/kflush-test
 	$(OBJ)/virq-test
 	python3 ledger-test.py
+	python3 window-test.py
