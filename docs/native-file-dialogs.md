@@ -4,7 +4,10 @@ When a classic Mac application in a desktop window asks for an Open or Save
 dialog, the desktop shows its own dialog over the Mac's window instead of
 the Mac's. It looks like System 7's Standard File on purpose. The user picks
 a file in the Mac's shared folder (`~/Mac`), and the application gets the
-same reply it would have got from the Mac's dialog.
+same reply it would have got from the Mac's dialog. The dialog also offers
+the home folder and other mounted volumes; choosing a file there gives the
+Mac that place, after one question
+([volume-grants.md](volume-grants.md)).
 
 This page covers what is built (step 1) and the plan for the rest: every
 volume (step 2), dialogs that applications customise (step 3) and
@@ -175,10 +178,11 @@ refuses, its own reason is in `/run/desk/desk.log` (`native file dialog for
 
 ### Limits of step 1
 
-* Only the shared folder. Through the native dialog, a Mac application
-  cannot open or save a file on the Mac's own HFS disks. Until step 4 lists
-  those disks, an application that must work there belongs on the
-  `mac-file-dialogs` list.
+* The shared folder, and the places the user grants
+  ([volume-grants.md](volume-grants.md)). Through the native dialog, a Mac
+  application cannot open or save a file on the Mac's own HFS disks. Until
+  step 4 lists those disks, an application that must work there belongs on
+  the `mac-file-dialogs` list.
 * No New Folder button, no Desktop button, no Eject.
 * Names are shown as bytes: ExtFS does not convert names between UTF-8 and
   Mac Roman yet (`docs/filesystem.md`, item 5). Both sides will need the
@@ -187,6 +191,11 @@ refuses, its own reason is in `/run/desk/desk.log` (`native file dialog for
   extends go through the custom calls, so they keep the Mac's dialog.
 
 ## Step 2 (planned): every volume, through AppleShare
+
+The home folder and volumes Linux has mounted no longer wait for this:
+they are mounted into the Mac on a grant
+([volume-grants.md](volume-grants.md)). AppleShare remains the plan for
+showing them as volumes of their own on the Mac's desktop.
 
 The shared folder is all the Mac can reach today, because its sandbox
 cannot be widened while it runs (Landlock only narrows). AppleTalk support

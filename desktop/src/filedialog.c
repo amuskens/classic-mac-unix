@@ -49,7 +49,8 @@
 #define LIST_ROWS_SAVE 7
 #define ROW 20
 
-enum { POPUP = 1, LIST, FIELD, OK, CANCEL, REPLACE, KEEP };
+enum { POPUP = 1, LIST, FIELD, OK, CANCEL, REPLACE, KEEP, ALLOW, DENY };
+enum { ASK_REPLACE = 1, ASK_ALLOW };	/* Dlg.confirm */
 
 typedef struct {
 	const char *name;	/* in pool */
@@ -64,20 +65,30 @@ typedef struct Dlg {
 	int kind;		/* DESK_FILE_OPEN / DESK_FILE_SAVE */
 	int ntypes;
 	uint32_t types[DESK_FILE_TYPES];
-	char root[DESK_FILE_REL];
-	char rel[DESK_FILE_REL];	/* the folder shown, relative to root */
+	char root[DESK_FILE_REL];	/* the Mac's shared folder */
+	/* Other places the user can grant this Mac (grants.c): the home's
+	 * folders, other volumes. The Mac sees a granted one in the shared
+	 * folder as Volumes/NAME. */
+	FilePlace places[FDLG_PLACES];
+	int nplaces;
+	int place;		/* the place shown: -1 the shared folder */
+	char skip[256];		/* a folder of Home not shown there: the shared folder itself */
+	char who[40];		/* whom a grant is for, in the question */
+	char rel[DESK_FILE_REL];	/* the folder shown, relative to the place */
 	char prompt[128], name[32];
 	char app[32];		/* the application's name: the history's key */
 	Entry entries[MAX_ENTRIES];
 	const char *names[MAX_ENTRIES];
 	int count, first, selected;
 	char pool[POOL];
-	const char *crumbs[MAX_DEPTH + 1];	/* the folder menu: this folder first */
+	/* the folder menu: this folder first, up to its place, then the
+	 * other places (roots[] says which: -1 the shared folder) */
+	const char *crumbs[MAX_DEPTH + 2 + FDLG_PLACES];
 	char crumb_pool[DESK_FILE_REL + MAX_DEPTH + 8];
-	int ncrumbs;
+	int ncrumbs, nroots, roots[FDLG_PLACES + 1];
 	UiState ui;
 	int whole;		/* the name field's text is selected (typing replaces it) */
-	int confirm;		/* asking whether to replace the file called name */
+	int confirm;		/* ASK_REPLACE the file called name, ASK_ALLOW the place */
 	const char *error;
 	uint32_t last_click_ms;
 	int last_click_row;
@@ -358,10 +369,49 @@ static int by_name(const void *a, const void *b)
 	return strcasecmp(((const Entry *)a)->name, ((const Entry *)b)->name);
 }
 
-/* Read the folder REL into the dialog. 0, or -1 (it cannot be read:
- * gone, not the user's, a link). */
-static int load(Dlg *d, const char *rel)
+static const char *place_root(const Dlg *d, int place)
 {
+	return place < 0 ? d->root : d->places[place].path;
+}
+
+static const char *base_name(const char *path)
+{
+	const char *base = strrchr(path, '/');
+	return base && base[1] ? base + 1 : path;
+}
+
+/* What the Mac calls the folder or file REL of PLACE: a path relative to
+ * its shared folder, where a granted place is Volumes/NAME. 0 if too long. */
+static int mac_rel(const Dlg *d, int place, const char *rel, char *out)
+{
+	int n = place < 0 ? snprintf(out, DESK_FILE_REL, "%s", rel)
+			  : snprintf(out, DESK_FILE_REL, "Volumes/%s%s%s", d->places[place].name, *rel ? "/" : "", rel);
+	return n >= 0 && n < DESK_FILE_REL;
+}
+
+/* The other way: the place of the Mac's path FULL, and the rest in *REL.
+ * -2 if it names a place this dialog does not offer. */
+static int place_of(const Dlg *d, const char *full, const char **rel)
+{
+	*rel = full;
+	if (strncmp(full, "Volumes/", 8))
+		return strcmp(full, "Volumes") ? -1 : -2;
+	const char *name = full + 8;
+	size_t n = strcspn(name, "/");
+	for (int i = 0; i < d->nplaces; i++)
+		if (strlen(d->places[i].name) == n && !memcmp(d->places[i].name, name, n)) {
+			*rel = name[n] ? name + n + 1 : "";
+			return i;
+		}
+	return -2;
+}
+
+/* Read the folder REL of PLACE into the dialog. 0, or -1 (it cannot be
+ * read: gone, not the user's, a link). */
+static int load(Dlg *d, int place, const char *rel)
+{
+	if (place < -1 || place >= d->nplaces)
+		return -1;
 	int p[2];
 	if (pipe(p) < 0)
 		return -1;
@@ -376,7 +426,7 @@ static int load(Dlg *d, const char *rel)
 		signal(SIGPIPE, SIG_DFL);
 		if (plat_file_user())
 			_exit(1);
-		list_child(p[1], d->root, rel);
+		list_child(p[1], place_root(d, place), rel);
 	}
 	close(p[1]);
 	static unsigned char buf[POOL + 8 * MAX_ENTRIES];
@@ -427,6 +477,15 @@ static int load(Dlg *d, const char *rel)
 		off += 6 + n;
 		if (!component_ok(e->name, n))
 			continue;
+		/* The top of the shared folder: not the folder the places
+		 * are mounted in (empty out here). The top of Home: only
+		 * the folders the Mac is given, never the loose files, the
+		 * shared folder again or a name the Mac cannot show. */
+		if (place < 0 && !*rel && !strcmp(e->name, "Volumes"))
+			continue;
+		if (place >= 0 && d->places[place].home && !*rel &&
+		    (!e->folder || !fdlg_mac_name_ok(e->name) || !strcmp(e->name, d->skip)))
+			continue;
 		/* A folder is entered by its ID, whatever its name; a file is
 		 * found by its name, which must not be cut short or hold ':' */
 		e->usable = e->folder || fdlg_mac_name_ok(e->name);
@@ -439,6 +498,7 @@ static int load(Dlg *d, const char *rel)
 	for (int i = 0; i < d->count; i++)
 		d->names[i] = d->entries[i].name;
 	snprintf(d->rel, sizeof d->rel, "%s", rel);
+	d->place = place;
 	d->first = 0;
 	d->selected = -1;
 	/* Open starts on the first item it can open, as Standard File does */
@@ -457,10 +517,22 @@ static int load(Dlg *d, const char *rel)
 		cp += end - start + 1;
 		end = start > d->rel ? start - 1 : start;
 	}
-	const char *base = strrchr(d->root, '/');
-	base = base && base[1] ? base + 1 : d->root;
-	snprintf(cp, d->crumb_pool + sizeof d->crumb_pool - cp, "%s", base);
+	snprintf(cp, d->crumb_pool + sizeof d->crumb_pool - cp, "%s",
+		 place < 0 ? base_name(d->root) : d->places[place].name);
 	d->crumbs[d->ncrumbs++] = cp;
+	cp += strlen(cp) + 1;
+	/* then the other places */
+	d->nroots = 0;
+	for (int i = -1; i < d->nplaces; i++) {
+		if (i == place)
+			continue;
+		if (i < 0) {
+			snprintf(cp, d->crumb_pool + sizeof d->crumb_pool - cp, "%s", base_name(d->root));
+			d->crumbs[d->ncrumbs + d->nroots] = cp;
+		} else
+			d->crumbs[d->ncrumbs + d->nroots] = d->places[i].name;
+		d->roots[d->nroots++] = i;
+	}
 	return 0;
 }
 
@@ -517,10 +589,24 @@ static int opens_folder(const Dlg *d)
 	       (d->kind == DESK_FILE_OPEN || d->ui.focus == LIST);
 }
 
+/* Why nothing can be saved in the folder shown, or NULL */
+static const char *no_save(const Dlg *d)
+{
+	if (d->kind != DESK_FILE_SAVE || d->place < 0)
+		return NULL;
+	if (d->places[d->place].readonly)
+		return "This disk cannot be changed.";
+	if (d->places[d->place].home && !d->rel[0])
+		return "Open a folder to save in it.";
+	return NULL;
+}
+
 static int ok_enabled(const Dlg *d)
 {
 	if (opens_folder(d))
 		return 1;
+	if (no_save(d))
+		return 0;
 	if (d->kind == DESK_FILE_SAVE)
 		return fdlg_mac_name_ok(d->name);
 	return d->selected >= 0 && d->selected < d->count && d->entries[d->selected].usable;
@@ -529,6 +615,12 @@ static int ok_enabled(const Dlg *d)
 static int controls(Dlg *d, UiControl *c)
 {
 	int n = 0;
+	if (d->confirm == ASK_ALLOW) {
+		c[n++] = (UiControl){DENY, UI_BUTTON, rect_make(d->W - 206, d->H - 36, 102, 24), "Don't Allow"};
+		c[n++] = (UiControl){ALLOW, UI_BUTTON, rect_make(d->W - 94, d->H - 36, 82, 24), "Allow",
+				     .flags = UI_DEFAULT};
+		return n;
+	}
 	if (d->confirm) {
 		c[n++] = (UiControl){KEEP, UI_BUTTON, rect_make(d->W - 186, d->H - 36, 82, 24), "Cancel"};
 		c[n++] = (UiControl){REPLACE, UI_BUTTON, rect_make(d->W - 94, d->H - 36, 82, 24), "Replace",
@@ -537,7 +629,7 @@ static int controls(Dlg *d, UiControl *c)
 	}
 	Rect l = list_rect(d);
 	c[n++] = (UiControl){POPUP, UI_POPUP, rect_make(12, 10, 236, 22), .value = 0,
-			     .items = d->crumbs, .count = d->ncrumbs};
+			     .items = d->crumbs, .count = d->ncrumbs + d->nroots};
 	c[n++] = (UiControl){LIST, UI_LIST, l, .value = d->selected, .items = d->names,
 			     .count = d->count, .first = &d->first, .row = paint_row};
 	if (d->kind == DESK_FILE_SAVE)
@@ -558,7 +650,24 @@ static void draw(Dlg *d)
 	gfx_fill(&s, rect_make(0, 0, d->W, d->H), C_WHITE);
 	UiControl c[8];
 	int n = controls(d, c);
-	if (d->confirm) {
+	if (d->confirm == ASK_ALLOW) {
+		const FilePlace *pl = &d->places[d->place];
+		char line[120];
+		snprintf(line, sizeof line, "Allow %s to use \"%s\"?", d->who, pl->name);
+		gfx_set_clip(&s, rect_make(64, 12, d->W - 76, 30));
+		gfx_text(&s, 64, 34, line, C_BLACK, 1);
+		gfx_set_clip(&s, rect_make(0, 0, d->W, d->H));
+		wm_draw_text_block(&s, 64, 44, d->W - 80,
+				   pl->readonly ? "It can then open the files on that disk, until you take this back."
+				   : pl->home ? "It can then open and change the files in your home folders, until you take this back."
+				   : "It can then open and change the files on that disk, until you take this back.",
+				   C_BLACK);
+		/* the caution sign */
+		for (int i = 0; i < 26; i++)
+			gfx_hline(&s, 32 - i / 2, 32 + i / 2 + 1, 18 + i, C_BLACK);
+		gfx_fill(&s, rect_make(31, 25, 2, 10), C_WHITE);
+		gfx_fill(&s, rect_make(31, 38, 2, 2), C_WHITE);
+	} else if (d->confirm) {
 		char line[80];
 		snprintf(line, sizeof line, "\"%s\" already exists.", d->name);
 		gfx_text(&s, 64, 34, line, C_BLACK, 1);
@@ -584,6 +693,8 @@ static void draw(Dlg *d)
 			gfx_set_clip(&s, rect_make(0, 0, d->W, d->H));
 		}
 		const char *note = d->error;
+		if (!note && !opens_folder(d))
+			note = no_save(d);
 		if (!note && !d->count)
 			note = d->kind == DESK_FILE_OPEN && d->ntypes ? "No documents of this kind here." : "This folder is empty.";
 		if (note) {
@@ -600,13 +711,17 @@ static void draw(Dlg *d)
 
 /* ------------------------------------------------------------ actions */
 
+/* REL: the file chosen, relative to the place shown */
 static void finish(Dlg *d, int status, int replacing, uint32_t type, const char *rel)
 {
+	char full[DESK_FILE_REL] = "", dir[DESK_FILE_REL];
 	if (status == DESK_FILE_OK) {
 		const char *name = strrchr(rel, '/');
-		hist_record(d->root, d->app, d->rel, name ? name + 1 : rel);
+		/* (choose() checked that both fit) */
+		if (mac_rel(d, d->place, rel, full) && mac_rel(d, d->place, d->rel, dir))
+			hist_record(d->root, d->app, dir, name ? name + 1 : rel);
 	}
-	plat_file_answer(d->cookie, d->id, status, replacing, type, rel);
+	plat_file_answer(d->cookie, d->id, status, replacing, type, full);
 	Win *owner = d->owner, *w = d->win;
 	for (int i = 0; i < FDLG_MAX; i++)
 		if (dialogs[i] == d) dialogs[i] = NULL;
@@ -624,7 +739,7 @@ static int join(char *out, const char *rel, const char *name)
 static void enter(Dlg *d, const char *name)
 {
 	char rel[DESK_FILE_REL];
-	if (!join(rel, d->rel, name) || load(d, rel) < 0) {
+	if (!join(rel, d->rel, name) || load(d, d->place, rel) < 0) {
 		d->error = "That folder cannot be opened.";
 		return;
 	}
@@ -642,16 +757,38 @@ static void up_to(Dlg *d, int levels)
 		if (slash) *slash = 0;
 		else *rel = 0;
 	}
-	if (load(d, rel) < 0 && load(d, "") < 0)
+	if (load(d, d->place, rel) < 0 && load(d, d->place, "") < 0 && load(d, -1, "") < 0)
 		d->error = "The shared folder cannot be read.";
 	else
 		d->error = NULL;
 }
 
-/* The default button. 1 if the dialog answered (d is gone). */
-static int choose(Dlg *d)
+/* Before a file in another place is answered: the Mac must have the
+ * place. Asks the user the first time (0: the question is up, or it could
+ * not be given); otherwise the platform mounts what is new in it. */
+static int place_ready(Dlg *d, int allowed)
 {
-	char rel[DESK_FILE_REL];
+	if (d->place < 0)
+		return 1;
+	FilePlace *pl = &d->places[d->place];
+	if (!pl->granted && !allowed) {
+		d->confirm = ASK_ALLOW;
+		d->ui = (UiState){0};
+		return 0;
+	}
+	if (plat_file_grant(d->cookie, pl->name) != 0) {
+		d->error = "That place could not be given to the Mac.";
+		return 0;
+	}
+	pl->granted = 1;
+	return 1;
+}
+
+/* The default button. ALLOWED: the user has just said the Mac may have
+ * the place. 1 if the dialog answered (d is gone). */
+static int choose(Dlg *d, int allowed)
+{
+	char rel[DESK_FILE_REL], full[DESK_FILE_REL];
 	if (opens_folder(d)) {
 		enter(d, d->entries[d->selected].name);
 		return 0;
@@ -660,15 +797,22 @@ static int choose(Dlg *d)
 		if (d->selected < 0 || d->selected >= d->count)
 			return 0;
 		const Entry *e = &d->entries[d->selected];
-		if (!e->usable || !join(rel, d->rel, e->name))
+		if (!e->usable || !join(rel, d->rel, e->name) || !mac_rel(d, d->place, rel, full))
 			return 0;
-		finish(d, DESK_FILE_OK, 0, e->type, rel);
+		uint32_t type = e->type;
+		if (!place_ready(d, allowed))
+			return 0;
+		finish(d, DESK_FILE_OK, 0, type, rel);
 		return 1;
 	}
-	if (!fdlg_mac_name_ok(d->name) || !join(rel, d->rel, d->name)) {
+	if (no_save(d))
+		return 0;
+	if (!fdlg_mac_name_ok(d->name) || !join(rel, d->rel, d->name) || !mac_rel(d, d->place, rel, full)) {
 		d->error = "Use a name of 1 to 31 characters without a colon.";
 		return 0;
 	}
+	if (!place_ready(d, allowed))
+		return 0;
 	for (int i = 0; i < d->count; i++)
 		if (!strcasecmp(d->entries[i].name, d->name)) {
 			if (d->entries[i].folder) {
@@ -679,7 +823,7 @@ static int choose(Dlg *d)
 			 * "letter.txt" would be a second file beside
 			 * "Letter.txt", not the one the user agreed to replace */
 			snprintf(d->name, sizeof d->name, "%s", d->entries[i].name);
-			d->confirm = 1;
+			d->confirm = ASK_REPLACE;
 			d->ui = (UiState){0};
 			return 0;
 		}
@@ -727,7 +871,7 @@ void fdlg_event(Win *w, struct desk_event *e)
 	if (key && (e->ch == 27 || (e->ch == '.' && (e->mods & DESK_MOD_META)))) {
 		if (d->confirm) {
 			d->confirm = 0;
-			d->ui = (UiState){ .focus = FIELD };
+			d->ui = (UiState){ .focus = d->kind == DESK_FILE_SAVE ? FIELD : LIST };
 			draw(d);
 		} else
 			finish(d, DESK_FILE_CANCELLED, 0, 0, "");
@@ -746,8 +890,18 @@ void fdlg_event(Win *w, struct desk_event *e)
 	case -1:
 		break;
 	case POPUP:
-		if (d->ui.value > 0)
+		if (d->ui.value >= d->ncrumbs && d->ui.value < d->ncrumbs + d->nroots) {
+			/* another place, from its top */
+			if (load(d, d->roots[d->ui.value - d->ncrumbs], "") < 0)
+				d->error = "That place cannot be opened.";
+			else
+				d->error = NULL;
+		} else if (d->ui.value > 0)
 			up_to(d, d->ui.value);
+		else
+			break;
+		/* in the new folder, keys go to the list or the name again */
+		d->ui.focus = d->kind == DESK_FILE_SAVE ? FIELD : LIST;
 		break;
 	case LIST: {
 		int row = d->ui.value;
@@ -765,12 +919,21 @@ void fdlg_event(Win *w, struct desk_event *e)
 		d->error = NULL;
 		if (twice || (key && e->kind == DESK_EV_KEY && (e->code == 28 || e->code == 96))) {
 			d->last_click_row = -1;
-			if (choose(d)) return;
+			if (choose(d, 0)) return;
 		}
 		break;
 	}
 	case OK:
-		if (choose(d)) return;
+		if (choose(d, 0)) return;
+		break;
+	case ALLOW:
+		d->confirm = 0;
+		d->ui = (UiState){ .focus = d->kind == DESK_FILE_SAVE ? FIELD : LIST };
+		if (choose(d, 1)) return;
+		break;
+	case DENY:
+		d->confirm = 0;
+		d->ui = (UiState){ .focus = d->kind == DESK_FILE_SAVE ? FIELD : LIST };
 		break;
 	case CANCEL:
 		finish(d, DESK_FILE_CANCELLED, 0, 0, "");
@@ -799,10 +962,17 @@ static int text_ok(const char *s, size_t cap)
 	return memchr(s, 0, cap) != NULL;
 }
 
-int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, void *cookie)
+int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, void *cookie,
+	      const FilePlace *places, int nplaces, const char *who)
 {
 	if (!owner || !root || root[0] != '/' || strlen(root) >= DESK_FILE_REL)
 		return EINVAL;
+	if (nplaces < 0 || nplaces > FDLG_PLACES || (nplaces && !places))
+		return EINVAL;
+	for (int i = 0; i < nplaces; i++)
+		if (!text_ok(places[i].name, sizeof places[i].name) || !text_ok(places[i].path, sizeof places[i].path) ||
+		    !fdlg_mac_name_ok(places[i].name) || places[i].path[0] != '/')
+			return EINVAL;
 	if (ask->kind != DESK_FILE_OPEN && ask->kind != DESK_FILE_SAVE)
 		return EINVAL;
 	if (ask->ntypes > DESK_FILE_TYPES || !text_ok(ask->prompt, sizeof ask->prompt) ||
@@ -836,19 +1006,34 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 			d->name[0] = 0;
 	}
 	snprintf(d->app, sizeof d->app, "%s", ask->app);
+	d->nplaces = nplaces;
+	if (nplaces)
+		memcpy(d->places, places, nplaces * sizeof places[0]);
+	d->place = -1;
+	snprintf(d->who, sizeof d->who, "%s", who && *who ? who : "this Mac");
+	/* the shared folder is not shown again inside Home */
+	for (int i = 0; i < nplaces; i++) {
+		size_t hl = strlen(places[i].path);
+		if (places[i].home && !strncmp(root, places[i].path, hl) && root[hl] == '/' && !strchr(root + hl + 1, '/'))
+			snprintf(d->skip, sizeof d->skip, "%s", root + hl + 1);
+	}
 	d->last_click_row = -1;
 	/* Where to start: the folder the Mac names (Standard File's own, when
 	 * the application or an earlier dialog of this session set it), else
 	 * where this application last chose a file, else the top */
-	char last_rel[DESK_FILE_REL], last_name[256];
-	int known = hist_find(d->root, d->app, last_rel, last_name);
-	if (!(ask->dir[0] && fdlg_rel_ok(ask->dir) && load(d, ask->dir) == 0) &&
-	    !(known && last_rel[0] && load(d, last_rel) == 0) && load(d, "") < 0) {
+	char last_rel[DESK_FILE_REL], last_name[256], shown[DESK_FILE_REL];
+	const char *in;
+	int known = hist_find(d->root, d->app, last_rel, last_name), at;
+	if (!(ask->dir[0] && fdlg_rel_ok(ask->dir) && (at = place_of(d, ask->dir, &in)) >= -1 && load(d, at, in) == 0) &&
+	    !(known && last_rel[0] && (at = place_of(d, last_rel, &in)) >= -1 && load(d, at, in) == 0) &&
+	    load(d, -1, "") < 0) {
 		free(d);
 		return ENOENT;
 	}
 	/* Open starts on the file chosen last, if it is still here */
-	for (int i = 0; known && d->kind == DESK_FILE_OPEN && !strcmp(d->rel, last_rel) && i < d->count; i++)
+	if (!mac_rel(d, d->place, d->rel, shown))
+		known = 0;
+	for (int i = 0; known && d->kind == DESK_FILE_OPEN && !strcmp(shown, last_rel) && i < d->count; i++)
 		if (d->entries[i].usable && !strcmp(d->entries[i].name, last_name)) {
 			d->selected = i;
 			d->first = i >= LIST_ROWS_OPEN ? i - LIST_ROWS_OPEN / 2 : 0;

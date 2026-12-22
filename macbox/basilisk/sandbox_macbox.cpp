@@ -1932,6 +1932,65 @@ static bool setup_namespaces(int argc, char **argv)
 
 
 /*
+ *  The Volumes folder (docs/volume-grants.md): a folder in the share that,
+ *  in this Mac's mount namespace, is an empty tmpfs of root's. The desktop
+ *  mounts the places the user grants this Mac under it, from outside; the
+ *  Landlock rule for the share covers them. The Mac cannot make names in
+ *  it (root's, 0755) and cannot mount or unmount (no privileges, Landlock,
+ *  seccomp). Only with a mount namespace of our own: outside one the
+ *  folder stays the user's plain, empty folder and nothing is granted.
+ */
+static void setup_volumes(const char *share, uid_t uid, gid_t gid)
+{
+	if (share_fd < 0 || !share)
+		return;
+	// share_fd was opened before the namespace was ours: a mount needs
+	// the folder as this namespace has it. The same folder, without links.
+	int here = open_nolinks(share, O_PATH | O_DIRECTORY);
+	struct stat a, b;
+	if (here < 0 || fstat(here, &a) < 0 || fstat(share_fd, &b) < 0 || a.st_dev != b.st_dev || a.st_ino != b.st_ino) {
+		log_msg("volumes: the share cannot be opened again in the box; no places can be granted to this Mac");
+		if (here >= 0) close(here);
+		return;
+	}
+	bool made = mkdirat(here, "Volumes", 0755) == 0;
+	int fd = openat(here, "Volumes", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	close(here);
+	struct stat st;
+	if (fd < 0 || fstat(fd, &st) < 0) {
+		log_msg("volumes: %s in the share: %s; no places can be granted to this Mac", "Volumes", strerror(errno));
+		if (fd >= 0) close(fd);
+		return;
+	}
+	if (made && st.st_uid != uid)
+		fchown(fd, uid, gid);
+	else if (st.st_uid != uid) {
+		log_msg("volumes: Volumes in the share is not the user's; no places can be granted to this Mac");
+		close(fd);
+		return;
+	}
+	// what the user keeps there would be hidden under the mount
+	int count = 0;
+	int dfd = dup(fd);
+	DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
+	if (d) {
+		while (struct dirent *e = readdir(d))
+			if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) count++;
+		closedir(d);
+	} else if (dfd >= 0)
+		close(dfd);
+	char at[40];
+	snprintf(at, sizeof at, "/proc/self/fd/%d", fd);
+	if (!d || count)
+		log_msg("volumes: Volumes in the share is not empty; no places can be granted to this Mac");
+	else if (mount("volumes", at, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=64k,nr_inodes=256,mode=0755,uid=0,gid=0") < 0)
+		log_msg("volumes: mounting the Volumes folder: %s; no places can be granted to this Mac", strerror(errno));
+	else
+		log_msg("volumes: the desktop can mount granted places in the share's Volumes folder");
+	close(fd);
+}
+
+/*
  *  pids cgroup
  */
 
@@ -2090,6 +2149,7 @@ void MacboxSandboxInit(int argc, char **argv)
 	}
 	if (want_pids && root) setup_pids_cgroup();
 	if (want_ns && root && !setup_namespaces(argc, argv)) want_ns = false;
+	if (want_ns && root) setup_volumes(PrefsFindString("extfs"), tu, tg);
 
 	// The Remote Toolbox socket (rtb_macbox.cpp), while still root and
 	// before Landlock: macbox itself never gets rights in /run/macbox

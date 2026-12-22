@@ -13,6 +13,9 @@
  *   4 SFPutFile "Old Style"                (native; writes through the WD)
  *   5 StandardGetFile, 'TEXT' only         (native)
  *   6 CustomGetFile                        (the Mac's own dialog)
+ * and, if "sfprobe.places" is at the top of the shared folder too:
+ *   7 StandardGetFile, every file          (native; reads the file's start)
+ *   8 StandardPutFile "Home Out"           (native; writes the file)
  * then quits.
  */
 #include <Quickdraw.h>
@@ -148,6 +151,37 @@ int main(void)
 
 	CustomGetFile(NULL, -1, NULL, &r, sfGetDialogID, where, NULL, NULL, NULL, NULL, NULL);
 	LogStd("6 CustomGetFile", &r);
+
+	/* 7, 8: only when the test asks ("sfprobe.places"): a file in a place
+	   the desktop grants (docs/volume-grants.md), read and written */
+	{
+		FSSpec more;
+		if (FSMakeFSSpec(gVol, 2, "\psfprobe.places", &more) == noErr) {
+			char data[16];
+			long n = 5;
+			OSErr e;
+			StandardGetFile(NULL, -1, NULL, &r);
+			LogStd("7 StandardGetFile", &r);
+			memset(data, 0, sizeof data);
+			e = r.sfGood ? FSpOpenDF(&r.sfFile, fsRdPerm, &ref) : -1;
+			if (e == noErr) {
+				e = FSRead(ref, &n, data);
+				FSClose(ref);
+			}
+			sprintf(line, "7 read err=%d data=%s", e, data);
+			Log(line);
+
+			StandardPutFile("\pSave as:", "\pHome Out", &r);
+			LogStd("8 StandardPutFile", &r);
+			if (r.sfGood) {
+				OSErr c = FSpCreate(&r.sfFile, 'ttxt', 'TEXT', 0);
+				e = FSpOpenDF(&r.sfFile, fsRdWrPerm, &ref);
+				if (e == noErr) Write(ref, "written into a granted place\n");
+				sprintf(line, "8 write create=%d open=%d", c, e);
+				Log(line);
+			}
+		}
+	}
 
 	Log("done");
 	return 0;

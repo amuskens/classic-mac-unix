@@ -72,6 +72,17 @@ static void history(const char *text)
 	fdlg_history_forget();
 }
 
+/* Granting a place: what the dialog asked for, and whether it works */
+static char granted[64];
+static int grants, grant_fails;
+int plat_file_grant(void *cookie, const char *name)
+{
+	(void)cookie;
+	grants++;
+	snprintf(granted, sizeof granted, "%s", name);
+	return grant_fails ? -1 : 0;
+}
+
 static char root[256];
 static Win *mac;
 static int cookie;
@@ -208,10 +219,10 @@ int main(int argc, char **argv)
 	/* Open, every file: folders and plain files, nothing hidden, no links
 	 * or pipes, long or colon names shown but not choosable */
 	struct desk_file_ask a = ask(DESK_FILE_OPEN, "");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0 && dlg());
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && dlg());
 	assert(listing("-A file name longer than thirty-one bytes.txt,A folder name longer than thirty-one bytes,"
 		       "-colon:name.txt,Docs,Letter.txt,notes,photo.jpg"));
-	assert(fdlg_open(&a, root, mac, &cookie) == EBUSY);	/* one per Mac */
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == EBUSY);	/* one per Mac */
 	if (argc > 1) shot(argv[1], "filedialog-open");
 	/* a first letter selects (the list's own keys), Return opens */
 	typing("l");
@@ -223,7 +234,7 @@ int main(int argc, char **argv)
 	a = ask(DESK_FILE_OPEN, "");
 	a.ntypes = 1;
 	a.types[0] = 0x54455854;	/* 'TEXT' */
-	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 	assert(listing("-A file name longer than thirty-one bytes.txt,A folder name longer than thirty-one bytes,"
 		       "-colon:name.txt,Docs,Letter.txt,notes"));
 	/* a dimmed name cannot be chosen */
@@ -238,43 +249,43 @@ int main(int argc, char **argv)
 
 	/* the start folder: a real folder, then a link to it (refused: the root) */
 	a = ask(DESK_FILE_OPEN, "Docs");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("Inside.txt"));
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && listing("Inside.txt"));
 	key(27, 1);
 	assert(got.n == 3 && got.status == DESK_FILE_CANCELLED && !dlg());
 	history("");			/* (no earlier choice to fall back on) */
 	a = ask(DESK_FILE_OPEN, "linkdir");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
 		"A folder name longer than thirty-one bytes,-colon:name.txt,Docs,Letter.txt,notes,photo.jpg"));
 	fdlg_cancel(&cookie, 77);
 	assert(got.n == 3 && !dlg());	/* macbox gave up: no answer */
 	a = ask(DESK_FILE_OPEN, "../..");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
 		"A folder name longer than thirty-one bytes,-colon:name.txt,Docs,Letter.txt,notes,photo.jpg"));
 	fdlg_owner_gone(&cookie, NULL);
 	assert(!dlg());
 
 	/* malformed requests */
 	a = ask(7, "");
-	assert(fdlg_open(&a, root, mac, &cookie) == EINVAL);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == EINVAL);
 	a = ask(DESK_FILE_OPEN, "");
 	a.ntypes = 5;
-	assert(fdlg_open(&a, root, mac, &cookie) == EINVAL);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == EINVAL);
 	a = ask(DESK_FILE_OPEN, "");
 	memset(a.app, 'x', sizeof a.app);
-	assert(fdlg_open(&a, root, mac, &cookie) == EINVAL);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == EINVAL);
 	a = ask(DESK_FILE_OPEN, "");
-	assert(fdlg_open(&a, "relative", mac, &cookie) == EINVAL);
+	assert(fdlg_open(&a, "relative", mac, &cookie, NULL, 0, NULL) == EINVAL);
 	snprintf(p, sizeof p, "%s/nowhere", root);
-	assert(fdlg_open(&a, p, mac, &cookie) == ENOENT);
+	assert(fdlg_open(&a, p, mac, &cookie, NULL, 0, NULL) == ENOENT);
 	deny_user = 1;			/* the child could not become the user */
-	assert(fdlg_open(&a, root, mac, &cookie) == ENOENT && !dlg());
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == ENOENT && !dlg());
 	deny_user = 0;
 
 	/* Save: the default name is replaced by typing; files are dimmed */
 	a = ask(DESK_FILE_SAVE, "");
 	snprintf(a.prompt, sizeof a.prompt, "Save this document as:");
 	snprintf(a.name, sizeof a.name, "Untitled 1");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 	assert(listing("-A file name longer than thirty-one bytes.txt,A folder name longer than thirty-one bytes,"
 		       "-colon:name.txt,Docs,-Letter.txt,-notes,-photo.jpg"));
 	if (argc > 1) shot(argv[1], "filedialog-save");
@@ -285,7 +296,7 @@ int main(int argc, char **argv)
 	/* Save over an existing file: asked first */
 	a = ask(DESK_FILE_SAVE, "");
 	snprintf(a.name, sizeof a.name, "letter.TXT");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 	enter();
 	assert(got.n == 4 && dlg());
 	if (argc > 1) shot(argv[1], "filedialog-replace");
@@ -303,14 +314,14 @@ int main(int argc, char **argv)
 	/* Save into a folder: start there */
 	a = ask(DESK_FILE_SAVE, "Docs");
 	snprintf(a.name, sizeof a.name, "New.txt");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 	enter();
 	assert(got.n == 6 && !strcmp(got.rel, "Docs/New.txt"));
 
 	/* a default name the Mac could not use starts empty: Save is dimmed */
 	a = ask(DESK_FILE_SAVE, "");
 	snprintf(a.name, sizeof a.name, "bad:name");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 	enter();
 	assert(got.n == 6 && dlg());
 	/* the close box cancels */
@@ -327,7 +338,7 @@ int main(int argc, char **argv)
 	assert(!strcmp(saved, p));
 	put("Docs/New.txt", "saved");
 	a = ask(DESK_FILE_OPEN, "");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("Inside.txt,New.txt"));
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && listing("Inside.txt,New.txt"));
 	if (argc > 1) shot(argv[1], "filedialog-history");
 	enter();
 	assert(got.n == 8 && !strcmp(got.rel, "Docs/New.txt"));
@@ -335,7 +346,7 @@ int main(int argc, char **argv)
 	/* another application has no history: the top of the shared folder */
 	a = ask(DESK_FILE_OPEN, "");
 	snprintf(a.app, sizeof a.app, "TeachText");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
 		"A folder name longer than thirty-one bytes,-colon:name.txt,Docs,Letter.txt,notes,photo.jpg"));
 	typing("p");
 	enter();
@@ -347,29 +358,29 @@ int main(int argc, char **argv)
 	/* a choice at the top is remembered too: photo.jpg is selected there */
 	a = ask(DESK_FILE_OPEN, "");
 	snprintf(a.app, sizeof a.app, "TeachText");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 	enter();
 	assert(got.n == 10 && !strcmp(got.rel, "photo.jpg") && saves == before + 1);
 	/* the Mac's own start folder comes before the history */
 	a = ask(DESK_FILE_OPEN, "A folder name longer than thirty-one bytes");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing(""));
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && listing(""));
 	key(27, 1);
 	/* Save starts in the remembered folder and keeps the application's name */
 	a = ask(DESK_FILE_SAVE, "");
 	snprintf(a.name, sizeof a.name, "Copy.txt");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("-Inside.txt,-New.txt"));
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && listing("-Inside.txt,-New.txt"));
 	enter();
 	assert(got.n == 12 && !strcmp(got.rel, "Docs/Copy.txt"));
 	/* a cancelled dialog records nothing */
 	before = saves;
 	a = ask(DESK_FILE_OPEN, "");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 	key(27, 1);
 	assert(saves == before);
 	/* another Mac (another shared folder) does not see this one's history */
 	snprintf(p, sizeof p, "%s/Docs", root);
 	a = ask(DESK_FILE_OPEN, "");
-	assert(fdlg_open(&a, p, mac, &cookie) == 0 && listing("Inside.txt,New.txt"));
+	assert(fdlg_open(&a, p, mac, &cookie, NULL, 0, NULL) == 0 && listing("Inside.txt,New.txt"));
 	key(27, 1);
 	/* The file is the user's: a folder that is gone, a path out of the
 	 * shared folder, a link, a file that is gone and lines that are not
@@ -379,14 +390,14 @@ int main(int argc, char **argv)
 		snprintf(q, sizeof q, "junk\n\t\t\n%s\tSimpleText\t%s\n", root, bad[i]);
 		history(q);
 		a = ask(DESK_FILE_OPEN, "");
-		assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
+		assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
 			"A folder name longer than thirty-one bytes,-colon:name.txt,Docs,Letter.txt,notes,photo.jpg"));
 		key(27, 1);
 	}
 	snprintf(q, sizeof q, "%s\tSimpleText\tDocs\tGone.txt\n%s\tSimpleText\tDocs", root, root);
 	history(q);			/* the last line is cut short: ignored */
 	a = ask(DESK_FILE_OPEN, "");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0 && listing("Inside.txt,New.txt"));
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && listing("Inside.txt,New.txt"));
 	enter();			/* the first file, as without a history */
 	assert(!strcmp(got.rel, "Docs/Inside.txt"));
 	/* a folder whose name does not fit on a line is not recorded */
@@ -394,7 +405,7 @@ int main(int argc, char **argv)
 	put("Docs/tab\tdir/In.txt", "x");
 	before = saves;
 	a = ask(DESK_FILE_OPEN, "");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 	typing("t");
 	enter();
 	enter();
@@ -403,7 +414,7 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 20; i++) {
 		a = ask(DESK_FILE_OPEN, "");
 		snprintf(a.app, sizeof a.app, "App %d", i);
-		assert(fdlg_open(&a, root, mac, &cookie) == 0);
+		assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 		typing("l");
 		enter();
 	}
@@ -415,8 +426,115 @@ int main(int argc, char **argv)
 	saved_len = -1;
 	fdlg_history_forget();
 	a = ask(DESK_FILE_OPEN, "");
-	assert(fdlg_open(&a, root, mac, &cookie) == 0);
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 	key(27, 1);
+
+	/* ---- Other places (docs/volume-grants.md): the home's folders and a
+	 * read-only disk. The Mac sees a granted place as Volumes/NAME. */
+	history("");
+	char home[300], cd[300];
+	snprintf(home, sizeof home, "%s/home", root);
+	snprintf(cd, sizeof cd, "%s/cd", root);
+	folder("home"); folder("home/Documents"); folder("home/Pictures"); folder("home/.ssh"); folder("home/Mac");
+	folder("home/A folder name longer than thirty-one bytes");
+	put("home/Documents/Paper.txt", "paper");
+	put("home/.ssh/id", "secret");
+	put("home/loose.txt", "loose");
+	put("home/Mac/Shared.txt", "shared");
+	folder("cd"); put("cd/Track.txt", "track");
+	folder("Volumes");		/* where macbox mounts them: empty out here */
+	char share[300];
+	snprintf(share, sizeof share, "%s/home/Mac", root);
+	FilePlace pl[2];
+	memset(pl, 0, sizeof pl);
+	snprintf(pl[0].name, sizeof pl[0].name, "Home");
+	snprintf(pl[0].path, sizeof pl[0].path, "%s", home);
+	pl[0].home = 1;
+	snprintf(pl[1].name, sizeof pl[1].name, "CD");
+	snprintf(pl[1].path, sizeof pl[1].path, "%s", cd);
+	pl[1].readonly = pl[1].granted = 1;
+#define OPEN_PLACES(a, sh) fdlg_open(&(a), sh, mac, &cookie, pl, 2, "Photoshop")
+	/* the top of the shared folder does not show Volumes */
+	a = ask(DESK_FILE_OPEN, "");
+	assert(OPEN_PLACES(a, root) == 0 && listing("-A file name longer than thirty-one bytes.txt,"
+		"A folder name longer than thirty-one bytes,cd,-colon:name.txt,Docs,home,Letter.txt,notes,photo.jpg"));
+	key(27, 1);
+	/* the top of Home: its folders only. No dot folders, no loose files,
+	 * no name the Mac cannot show, and not the shared folder again */
+	a = ask(DESK_FILE_OPEN, "Volumes/Home");
+	assert(OPEN_PLACES(a, share) == 0 && listing("Documents,Pictures"));
+	/* a file there: the first time the user is asked, and Esc goes back */
+	int answers = got.n;
+	typing("d"); enter();
+	assert(listing("Paper.txt"));
+	enter();
+	assert(got.n == answers && grants == 0 && dlg());
+	if (argc > 1) shot(argv[1], "filedialog-allow");
+	key(27, 1);
+	assert(got.n == answers && grants == 0 && dlg());
+	/* Don't Allow: no grant, no answer */
+	enter();
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 350 - 206 + 20, .y = 216 - 36 + 10 });
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 350 - 206 + 20, .y = 216 - 36 + 10 });
+	assert(got.n == answers && grants == 0 && dlg());
+	/* Allow, but the place cannot be mounted: no answer */
+	grant_fails = 1;
+	enter(); enter();
+	assert(got.n == answers && grants == 1 && dlg());
+	grant_fails = 0;
+	/* Allow (the default button): granted, and answered by the Mac's path */
+	enter(); enter();
+	assert(got.n == answers + 1 && grants == 2 && !strcmp(granted, "Home") &&
+	       !strcmp(got.rel, "Volumes/Home/Documents/Paper.txt") && !dlg());
+	snprintf(p, sizeof p, "%s\tSimpleText\tVolumes/Home/Documents\tPaper.txt\n", share);
+	assert(!strcmp(saved, p));
+	/* next time: there again from the history, the file selected, and no
+	 * question (the platform is still told, to mount what is new) */
+	pl[0].granted = 1;
+	a = ask(DESK_FILE_OPEN, "");
+	assert(OPEN_PLACES(a, share) == 0 && listing("Paper.txt"));
+	enter();
+	assert(got.n == answers + 2 && grants == 3 && !strcmp(got.rel, "Volumes/Home/Documents/Paper.txt"));
+	/* Save: not at the top of Home, which is not a folder of the user's */
+	a = ask(DESK_FILE_SAVE, "Volumes/Home");
+	snprintf(a.name, sizeof a.name, "New");
+	assert(OPEN_PLACES(a, share) == 0 && listing("Documents,Pictures"));
+	enter();
+	assert(got.n == answers + 2 && dlg());
+	key(27, 1);
+	a = ask(DESK_FILE_SAVE, "Volumes/Home/Pictures");
+	snprintf(a.name, sizeof a.name, "New");
+	assert(OPEN_PLACES(a, share) == 0);
+	enter();
+	assert(got.n == answers + 4 && !strcmp(got.rel, "Volumes/Home/Pictures/New") && !strcmp(granted, "Home"));
+	/* a read-only disk: opened without a question (granted), never saved to */
+	a = ask(DESK_FILE_OPEN, "Volumes/CD");
+	assert(OPEN_PLACES(a, share) == 0 && listing("Track.txt"));
+	enter();
+	assert(got.n == answers + 5 && !strcmp(got.rel, "Volumes/CD/Track.txt") && !strcmp(granted, "CD"));
+	a = ask(DESK_FILE_SAVE, "Volumes/CD");
+	snprintf(a.name, sizeof a.name, "New");
+	assert(OPEN_PLACES(a, share) == 0);
+	enter();
+	assert(got.n == answers + 5 && dlg());
+	key(27, 1);
+	/* a place this dialog does not offer, or the Volumes folder itself:
+	 * the shared folder (with no earlier choice to fall back on) */
+	history("");
+	a = ask(DESK_FILE_OPEN, "Volumes/Nowhere/x");
+	assert(OPEN_PLACES(a, share) == 0 && listing("Shared.txt"));
+	key(27, 1);
+	a = ask(DESK_FILE_OPEN, "Volumes");
+	assert(OPEN_PLACES(a, share) == 0 && listing("Shared.txt"));
+	key(27, 1);
+	/* malformed places */
+	snprintf(pl[1].name, sizeof pl[1].name, "a/b");
+	a = ask(DESK_FILE_OPEN, "");
+	assert(OPEN_PLACES(a, share) == EINVAL);
+	snprintf(pl[1].name, sizeof pl[1].name, "CD");
+	snprintf(pl[1].path, sizeof pl[1].path, "relative");
+	assert(OPEN_PLACES(a, share) == EINVAL);
+	assert(fdlg_open(&a, share, mac, &cookie, pl, 9, "x") == EINVAL);
 
 	snprintf(p, sizeof p, "rm -rf %s", root);
 	system(p);

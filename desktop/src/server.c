@@ -57,6 +57,7 @@
 #include "printconf.h"
 #include "clip.h"
 #include "filedialog.h"
+#include "grants.h"
 #include "route.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
@@ -64,6 +65,8 @@
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
 static int user_file(const char *name, char *text, int size, int write);
+struct Client;
+static void mount_granted_places(struct Client *c);
 
 #define MAX_CLIENTS 16
 #define MAX_INPUTS 8
@@ -92,6 +95,7 @@ typedef struct Client {
 	unsigned queued, next;
 	ClipPeer clip;		/* the session clipboard's view of it (clip.c) */
 	RoutePeer route;	/* its requests to open documents in app Macs (route.c) */
+	int places_mounted;	/* its granted places were mounted when it connected (grants.c) */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -1627,6 +1631,8 @@ static void new_window(Client *c, struct desk_new_window *m)
 	if (flags & DESK_WF_RAW)
 		c->mac = 1;
 	mac_priority_init(c, flags);
+	if (c->verified_mac)
+		mount_granted_places(c);
 	struct desk_window r;
 	memset(&r, 0, sizeof r);
 	r.h.type = DESK_WINDOW;
@@ -1839,6 +1845,93 @@ int plat_file_history(char *text, int size, int write)
 	return user_file(".desk-file-history", text, size, write);
 }
 
+/* ------------------------------------------------ granted places (grants.c)
+ * What a Mac may use beyond its shared folder: the user's home folders
+ * and other volumes, mounted into its Volumes folder from out here. */
+
+/* The Mac of client C: its record key and its shared folder */
+static int mac_grant_key(Client *c, char key[GRANT_KEY], char *root, size_t size)
+{
+	char instance[33];
+	return c->verified_mac && mac_peer(c) && mac_instance(c->pid, instance) &&
+	       grants_key(sess_uid, instance, key) && mac_share_root(c, root, size) == 0;
+}
+
+/* When a Mac connects: the places it was granted before */
+static void mount_granted_places(Client *c)
+{
+	char key[GRANT_KEY], root[DESK_FILE_REL];
+	Place places[PLACE_MAX];
+	if (c->places_mounted || !sess_uid)
+		return;
+	c->places_mounted = 1;
+	if (!mac_grant_key(c, key, root, sizeof root))
+		return;
+	int n = places_list(sess_home, places, PLACE_MAX);
+	for (int i = 0; i < n; i++)
+		if (grants_has(sess_uid, key, places[i].id)) {
+			int err = grants_mount(c->pid, root, &places[i]);
+			LOG("places: \"%s\" for %s (pid %d, %s): %s", places[i].name, c->name, c->pid, key,
+			    err ? "could not be mounted" : "mounted");
+		}
+}
+
+/* The places the dialog offers the Mac of C, and how the question names it */
+static int file_places(Client *c, FilePlace *out, char *who, size_t who_size)
+{
+	char key[GRANT_KEY], root[DESK_FILE_REL];
+	Place places[PLACE_MAX];
+	if (!sess_uid || !mac_grant_key(c, key, root, sizeof root))
+		return 0;
+	/* an application in its own Mac by its profile's name; any other Mac
+	 * by its window's, since a grant covers every application in it */
+	if (!strncmp(key, "p-", 2))
+		snprintf(who, who_size, "%s", key + 2);
+	else
+		snprintf(who, who_size, "%.30s", c->name[0] ? c->name : "this Mac");
+	int n = places_list(sess_home, places, FDLG_PLACES < PLACE_MAX ? FDLG_PLACES : PLACE_MAX);
+	for (int i = 0; i < n; i++) {
+		memset(&out[i], 0, sizeof out[i]);
+		snprintf(out[i].name, sizeof out[i].name, "%s", places[i].name);
+		snprintf(out[i].path, sizeof out[i].path, "%s", places[i].path);
+		out[i].home = places[i].home;
+		out[i].readonly = places[i].readonly;
+		out[i].granted = grants_has(sess_uid, key, places[i].id);
+	}
+	return n;
+}
+
+/* The user chose a file in the place NAME in the dialog of this client:
+ * that is the grant. Mount it (again: Home may have new folders) and
+ * record it. */
+int plat_file_grant(void *cookie, const char *name)
+{
+	Client *c = NULL;
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i] == cookie) c = clients[i];
+	char key[GRANT_KEY], root[DESK_FILE_REL];
+	Place places[PLACE_MAX];
+	if (!c || !sess_uid || !mac_grant_key(c, key, root, sizeof root))
+		return -1;
+	int n = places_list(sess_home, places, PLACE_MAX);
+	for (int i = 0; i < n; i++) {
+		if (strcmp(places[i].name, name))
+			continue;
+		int had = grants_has(sess_uid, key, places[i].id);
+		int err = grants_mount(c->pid, root, &places[i]);
+		if (err) {
+			LOG("places: \"%s\" for %s (pid %d, %s) could not be mounted (%d)", name, c->name, c->pid, key, err);
+			return -1;
+		}
+		if (!had) {
+			LOG("places: the user allowed %s (pid %d, %s) to use \"%s\"%s", c->name, c->pid, key, name,
+			    grants_set(sess_uid, key, places[i].id, 1) ? " (not recorded: for this run only)" : "");
+		}
+		return 0;
+	}
+	return -1;
+}
+
 /* In the child that reads a folder for the dialog */
 int plat_file_user(void)
 {
@@ -1867,7 +1960,10 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 		why = "its window is full screen";
 	else if (mac_share_root(c, root, sizeof root) < 0)
 		why = "no shared folder record";
-	int err = why ? 0 : fdlg_open(m, root, w, c);
+	FilePlace places[FDLG_PLACES];
+	char who[40] = "";
+	int nplaces = why ? 0 : file_places(c, places, who, sizeof who);
+	int err = why ? 0 : fdlg_open(m, root, w, c, places, nplaces, who);
 	if (!why && !err)
 		LOG("native %s dialog for %s (pid %d), request %u", m->kind == DESK_FILE_SAVE ? "Save" : "Open",
 		    c->name, c->pid, m->id);
