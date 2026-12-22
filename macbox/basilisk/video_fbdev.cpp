@@ -502,7 +502,10 @@ void VideoExit(void)
 }
 
 void VideoQuitFullScreen(void) { if (!offscreen && !desk_mode && !headless) console_graphics(false); }
-void VideoInterrupt(void) {}
+// Direct drawing in a desktop window (video_desk.cpp), applied by the Mac
+// thread between two instructions of Mac code
+extern void DeskDirectPoll(void);
+void VideoInterrupt(void) { if (desk_mode) DeskDirectPoll(); }
 void VideoRefresh(void) {}
 
 

@@ -1530,9 +1530,82 @@ to restore the Mac menu. Expanding the window shows the entire display.
 
 Linux still provides input, disk volumes, networking, remote access and
 Force Quit. A dedicated Space changes scheduling and presentation without
-restarting the guest, remapping its video memory or restoring a snapshot.
+restarting the guest or restoring a snapshot. It remaps the guest's video
+memory only for direct drawing (below).
 Use `python3 tools/desktop/macbox-space-test.py IMAGE_DIR` to exercise this
 on a disposable QEMU overlay of a prepared Quadra image with Photoshop.
+
+#### Direct drawing
+
+A Mac in a dedicated Space can draw straight into the frame buffer. Its
+screen must have exactly the frame buffer's format: 8 bits on an 8-bit
+PSEUDOCOLOR display with the window buffer at the frame buffer's stride,
+or 1 bit on a MONO01 display such as the SE/30's. Once desk has drawn
+nothing of its own for a second, it sends macbox the frame buffer
+descriptor (`DESK_DIRECT`, [deskproto.h](../desktop/src/deskproto.h)).
+
+1. In the Mac thread, at its next 60 Hz interrupt, macbox maps the frame
+   buffer over the Mac's screen with `MAP_FIXED` and copies the picture
+   there ([direct_swap.h](../macbox/basilisk/direct_swap.h)).
+2. desk stops polling and copying that window.
+3. Before desk draws anything itself (F9, a menu, Command-Tab, the
+   magnifier, leaving the Space, a palette change, a remote viewer), it
+   sends OFF and waits up to 300 ms for macbox to put the window buffer
+   back. macbox restores the whole memfd as one mapping, so PMMU page
+   tracking keeps working. At a shadow depth it restores the anonymous
+   shadow screen instead.
+
+Some frame buffers start part-way into a page; the SE/30's starts at
+`0xfe008040`. A 1-bit shadow screen then starts at the same offset in its
+own page (`DESK_WINDOW` `fb_page_offset`). An 8-bit frame buffer must be
+page-aligned.
+
+The Mac's 8-bit colours are gamma-corrected and never match the desktop
+palette, so while the Mac draws directly, desk loads the Mac's own colours
+into the CLUT. On revoke it puts its own palette back and repaints the
+window through its translation table.
+
+Direct drawing is off by default. Turn it on with `/etc/desk/direct-fb`
+or `DESK_DIRECT_FB=1`; `/etc/desk/no-direct-fb` or `DESK_NO_DIRECT_FB=1`
+turns it off even then. desk reads them when it starts.
+
+It is opt-in because it gives a sandboxed Mac more than its own window.
+desk passes macbox the frame buffer descriptor, and a mapping cannot be
+taken back from another process. macbox closes the descriptor and maps
+its window again on revoke, but a compromised macbox could keep the
+mapping and draw over desk (look-alike dialogs, [sandbox.md](sandbox.md)
+section 3) or reload the CLUT through the frame buffer ioctls that the
+seccomp filter already allows. desk only logs a Mac that does not give
+the screen back within 300 ms. Making it safe by default needs a way to
+revoke the mapping, for example a kernel helper that zaps the Mac's PTEs
+for the frame buffer. The first three offers and revokes are logged
+in `/run/desk/desk.log` (`direct drawing offered ...`, `gave the screen
+back in N ms`). macbox logs `direct drawing on`.
+
+Speedometer 4.02 Graphics, visible, in Snow (SE/30 model, 1-bit, 16 MB,
+model time; the console Mac booted into its own Space):
+
+| Build | Graphics | Test length | desk share | CPU |
+|---|---:|---:|---:|---:|
+| main | 0.014 | 263–270 s | 23.7% | 0.030 |
+| this branch, switch off | 0.014 | 260–264 s | 23.6% | 0.031 |
+| this branch | **0.025** | **186 s** | 13.4% | 0.032 |
+
+Each figure is n=2 per build. Snow is deterministic, so the two runs of a
+build agree. In an integrated window, where direct drawing
+never applies, Graphics was 0.008 against main's 0.009, and CPU was
+0.025/0.026 (visible) and 0.046 (minimised) against 0.026/0.047. The
+check boxes in Speedometer's Performance Rating dialog sometimes needed
+more than one click in the Space with direct drawing; the cause is not
+known yet.
+
+In QEMU q800 (8-bit DAFB at `0xf9001000`, `-icount shift=8`), a SimpleText
+app Mac got the frame buffer in its Space and drew in the right colours.
+It gave the screen back for F9 in 204–258 ms of guest time and got it
+again afterwards. In one of four runs, the second revoke went past
+desk's 300 ms limit. Its window still updated after it went back to the
+desktop. On the 68040 the frame buffer mapping is uncached, so the
+Quadra's gain is still to be measured.
 
 #### Sound in a MacBox Space
 

@@ -23,6 +23,9 @@ int settings_directory(void) { return -1; }
 int plat_startup_palette(const uint8_t (*rgb)[3]) { (void)rgb; return 0; }
 void plat_energy(int level) { (void)level; }
 void plat_present(Rect r) { (void)r; }
+int plat_direct_capable(const Win *w) { (void)w; return 0; }
+int plat_direct_offer(Win *w) { (void)w; return -1; }
+void plat_direct_revoke(Win *w) { (void)w; }
 int plat_mouse_pending(void) { return 0; }
 uint32_t plat_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000000u + tv.tv_usec; }
 uint32_t plat_now_ms(void) { return plat_now_us() / 1000; }

@@ -202,8 +202,9 @@ static void *shadow_func(void *arg)
 }
 
 bool ShadowInit(const shadow_surface &s, const video_mode &native, vector<video_mode> &modes,
-                bool (*background)(void))
+                bool (*background)(void), unsigned page_offset)
 {
+	page_offset &= 4095 & ~3u;	// (long words stay aligned)
 	if ((s.bpp != 8 && s.bpp != 16 && s.bpp != 32) || !s.width || !s.height || shadow_buf)
 		return false;
 	// 16- and 32-bit pixels are stored as whole words
@@ -213,7 +214,8 @@ bool ShadowInit(const shadow_surface &s, const video_mode &native, vector<video_
 	size_t len = (size_t)shadow_stride(s.width, top) * s.height;
 	size_t map_len = (len + SLACK + 4095) & ~(size_t)4095;
 	// One mapping for the life of the Mac: Mac OS keeps the address
-	uint8 *p = (uint8 *)mmap(NULL, 2 * map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	const size_t total = 2 * map_len + 4096;	// (room for page_offset)
+	uint8 *p = (uint8 *)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (p == MAP_FAILED) {
 		perror("macbox: lower screen depths: no memory for the shadow screen");
 		return false;
@@ -238,12 +240,12 @@ bool ShadowInit(const shadow_surface &s, const video_mode &native, vector<video_
 	thread_active = pthread_create(&thread, &attr, shadow_func, NULL) == 0;
 	pthread_attr_destroy(&attr);
 	if (!thread_active) {
-		munmap(p, 2 * map_len);
+		munmap(p, total);
 		pthread_cond_destroy(&pass_wake);
 		return false;
 	}
-	shadow_buf = p;
-	prev_buf = p + map_len;
+	shadow_buf = p + page_offset;
+	prev_buf = p + map_len + 4096;
 	shadow_len = len;
 
 	for (int bits = 1; bits <= top; bits *= 2) {

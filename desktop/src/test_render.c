@@ -98,6 +98,12 @@ void plat_present(Rect r)
 	for (int y = r.y0; y < r.y1; y++)
 		memcpy(&visible[y][r.x0], scr.pix + y*scr.stride + r.x0, r.x1-r.x0);
 }
+/* Direct drawing (docs/desktop.md): count the platform's offers and
+ * revocations; the window must not be polled in between. */
+static int direct_capable, direct_offers, direct_revokes;
+int plat_direct_capable(const Win *w) { (void)w; return direct_capable; }
+int plat_direct_offer(Win *w) { direct_offers++; w->direct_fd = 99; return 0; }
+void plat_direct_revoke(Win *w) { direct_revokes++; w->direct_fd = -1; }
 static uint32_t fake_poll_clock;
 uint32_t plat_now_ms(void) { return 1000; }
 static int pending_mouse, check_cursor, cursor_samples, cursor_gaps;
@@ -406,6 +412,96 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	CHECK(w->button_down, "wrong button cannot terminate a fullscreen gesture");
 	wm_button(0,0,++t);
 	CHECK(!w->button_down, "fullscreen button released");
+	/* Direct drawing: once the desktop has drawn nothing for a second,
+	 * the full-screen Mac gets the frame buffer and is not polled. */
+	direct_capable = 1;
+	w->next_poll = 0;
+	wm_tick(t += 10);
+	CHECK(!direct_offers, "no direct drawing right after the desktop drew");
+	/* The Mac itself keeps drawing (a caret, a benchmark): copying that
+	 * is not desktop drawing and does not hold the offer off. */
+	uint8_t shown = scr.pix[5*800+5];
+	rows = w->poll_rows;
+	for (int k = 0; k < 3 && !direct_offers; k++) {
+		w->buf[5*800+5] ^= 1;
+		report_page = 0;
+		w->next_poll = 0;
+		wm_tick(t += 500);
+	}
+	CHECK(w->poll_rows > rows && scr.pix[5*800+5] != shown, "the Mac's drawing is copied while it is not direct");
+	w->buf[5*800+5] = shown;
+	report_page = 0;
+	w->next_poll = 0;
+	wm_tick(t += 500);
+	CHECK(direct_offers == 1 && w->direct, "a full-screen Mac that only draws itself is offered the frame buffer");
+	rows = w->poll_rows;
+	shown = scr.pix[5*800+5];
+	w->buf[5*800+5] = shown ^ 1;
+	report_page = 0;
+	w->next_poll = 0;
+	wm_tick(t += 600);
+	CHECK(w->poll_rows == rows && scr.pix[5*800+5] == shown, "a directly drawing Mac is not copied");
+	wm_redraw_all();
+	CHECK(direct_revokes == 1 && !w->direct && w->direct_fd < 0, "drawing on the screen takes it back first");
+	w->buf[5*800+5] = shown;
+	w->next_poll = 0;
+	wm_tick(t += 10);
+	CHECK(direct_offers == 1, "no new offer while the desktop is still drawing");
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 2 && w->direct, "offered again after a quiet second");
+	wm_direct_state(w, 0, DESK_DIRECT_FORMAT);
+	CHECK(direct_revokes == 2 && !w->direct && w->direct_refused, "a declined offer ends direct drawing");
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 2, "a Mac that declined is not asked again");
+	wm_direct_state(w, 0, DESK_DIRECT_CHANGED);
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 3 && w->direct, "a Mac whose screen changed is asked again");
+	/* A Mac with its own colours (gamma, a custom CLUT) draws its own
+	 * indices through its own CLUT; on revoke the desktop translates the
+	 * window again. Any colour change takes the screen back, even one
+	 * the desktop's palette cannot show. */
+	wm_set_palette(w, C_RED, 1, desk_palette[C_GRAY5]);
+	CHECK(direct_revokes == 3 && !w->direct && !w->lut_identity, "a palette change takes the screen back");
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 4 && w->direct, "a Mac with its own colours is offered the frame buffer");
+	w->direct_clut = 1;		/* as the server does once the Mac draws */
+	w->buf[5*800+5] = C_RED;
+	scr.pix[5*800+5] = C_RED;	/* the Mac's own index, on the screen */
+	wm_direct_stop();
+	CHECK(direct_revokes == 4 && !w->direct && !w->direct_clut, "revoked");
+	wm_tick(++t);
+	CHECK(scr.pix[5*800+5] == C_GRAY5, "after revoke the window is shown through the table again");
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 5 && w->direct, "offered again");
+	wm_set_palette(w, C_RED, 1, (const uint8_t[]){ 0x55, 0x55, 0x56 });
+	CHECK(direct_revokes == 5 && !w->direct && w->lut[C_RED] == C_GRAY5, "a colour the table cannot see takes the screen back");
+	wm_set_palette(w, C_RED, 1, desk_palette[C_RED]);
+	w->buf[5*800+5] = shown;
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 6 && w->direct, "offered again with the standard colours");
+	/* The switch (/etc/desk/direct-fb or DESK_DIRECT_FB; no-direct-fb wins). */
+	wm_direct_on = 0;
+	wm_direct_stop();
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 6 && !w->direct && direct_revokes == 6, "switched off: no offer");
+	wm_direct_on = 1;
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 7 && w->direct, "switched on again: offered");
+	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
+	wm_key(33,0,0,0,++t);
+	CHECK(direct_revokes == 7 && !w->direct && !wm_fullscreen(w), "leaving full screen takes the screen back");
+	direct_capable = 0;
+	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
+	wm_key(33,0,0,0,++t);
+	CHECK(wm_fullscreen(w) && !w->direct, "full screen again, copying");
 	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
 	wm_key(33,0,0,0,++t);
 	CHECK(!wm_fullscreen(w), "fullscreen toggle restores the desktop");
