@@ -340,13 +340,24 @@ reference and the fallback:
 What it then does, in the handler's order:
 
 1. For a timer signal (`si_code == SI_TIMER`): `n = min(1 + si_overrun,
-   max_periods)`, and `signals += 1`, `overruns += n - 1`, `dropped +=` the
+   max_periods)` expiries, paced into periods (below), and `signals += 1`, `overruns += n - 1`, `dropped +=` the
    rest, `heartbeat += n`, `periods += n` in the block (macbox's own
    `tick_signals`, `tick_heartbeat`, `signal_periods`, ... now live in it);
    `*intflags |= timer_bits`; `vcpu.pending = 1 << 1`; the wake word
    (macbox's `sound_waiting`) is set to 0 if it was not.
 2. The frame at A7 - 8 with SR = live CCR | `vcpu.sr`, `vcpu.sr |= S | IPL 1`,
    PC = the vector.
+
+Pacing. A 60 Hz kernel (the portable 68030 build, "A 60 Hz kernel tick" in
+[performance-030.md](performance-030.md)) runs the timer at its jiffy,
+16.667 ms, not the Mac's 16.625 ms period, and macbox pays each expiry with
+the periods it covers (`TickInterval`, `tick_clock.h`). macbox puts the
+period and the interval in `pace_period` and `pace_interval`, and the
+remainder in `pace_rest`, which the handler and the kernel both carry, so
+the Mac's Ticks run at 60.15 a second whichever path takes the signal. Equal
+values (or 0) mean one period an expiry (HZ=100); `PR_M68K_MACOS_VIRQ`
+refuses an interval below the period or above 16 periods, and a remainder
+not below the period sends the signal to the handler.
 
 The OR into the flags word is done with preemption and page faults off,
 because macbox's other threads OR their bits into the same word. A fault on
@@ -371,8 +382,10 @@ handler. The registration is per thread, cleared by DISABLE, exec and
 `CLONE_VM`, and must happen before macbox locks its seccomp filter.
 
 Tests: `tools/speed/virq-test.c` (host: the kernel's rule against the
-handler's over 165,888 combinations of IPL, S, A7, flags, timer and overrun,
-system call, frame format, trace, vector and inhibit; the kernel either
+handler's over 995,328 combinations of IPL, S, A7, flags, timer and overrun,
+system call, frame format, trace, vector, inhibit, wake, pacing (none, the
+60 Hz kernel's, 1.5 periods an expiry) and remainder, plus 100 s of 60 Hz
+expiries giving 6015 periods; the kernel either
 leaves the state untouched or ends in the handler's state);
 `personality_test` "virtual interrupts without a signal" (a busy loop gets
 60 periods/s from the kernel; at IPL 1 none arrive and every signal goes to
@@ -380,7 +393,9 @@ the handler; A7 outside the limit and a system call in progress go to the
 handler; `inhibit` sends every signal to the handler; with A7 in a
 `PROT_NONE` page the frame push faults and nothing is committed; a signal
 from another process with a bit in a shared flags word is taken without a
-period; the wake word is cleared; off restores the handler).
+period; with pacing at 1.5 periods an expiry both paths keep the shared
+remainder; bad pacing is refused; the wake word is cleared; off restores the
+handler).
 
 ## 3. 68030 and 68040 details
 
