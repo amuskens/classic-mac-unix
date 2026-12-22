@@ -444,6 +444,7 @@ m68k:68030`), and they run in every macbox test above.
 | `seccomp_cache_first=0` (kernel) | 2 | sandboxed system calls take the full seccomp entry path again (patch 0124; `1` keeps only the C check; at run time in `/sys/module/kernel/parameters/seccomp_cache_first`) |
 | `m68k_sysexit_sched=always` (kernel) | off | `schedule()` after every system call with exit work, as before patch 0112 ([sched-overhead.md](sched-overhead.md)) |
 | `sched_pelt=on` (kernel) | off | keep PELT load averages, as before patch 0114 |
+| `MACBOX_VIRQ=0` / `/etc/macbox/no-virq` / `nomacvirq` | on | the Mac's interrupt signal always runs macbox's handler, as before patch 0150 |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
@@ -602,3 +603,62 @@ trap and argument rules, stacked filters, and arguments and bad numbers
 through the short path. In QEMU (q800, `-icount 6`, kernel with 0112) a filtered `getpid`
 cost 25.9 us with the cache test off and 11.0 us with it on, against
 7.3 us without a filter. These are QEMU timings, not a real Mac's.
+
+## The Mac's interrupts without a signal frame (patch 0150)
+
+The Mac's 60 Hz interrupt reaches the Mac thread as `SIG_IRQ`, a POSIX
+timer signal, and the Time Manager, input and sound threads tgkill the same
+signal. Its handler does little (count the periods, raise the flags, push the
+level-1 frame), but on the 68030 the signal around it costs more: the FPU
+save, a 684-byte frame, the trampoline, `rt_sigreturn` and the FPU restore,
+about 57 times a second during Speedometer.
+
+Patch 0150 adds `PR_M68K_MACOS_VIRQ` (kernel-personality.md section 2.9).
+macbox registers the handler's counters, `InterruptFlags` and `SIG_IRQ`.
+When the kernel is about to deliver that signal on the return from an
+interrupt, and the virtual IPL is 0 and A7 is on the Mac stack, it does the
+handler's work itself with user accesses and consumes the signal. A system
+call in progress, a raised IPL, A7 off the Mac stack or any fault leave the
+signal to the handler, which stays the reference. The timer, its overruns,
+waking a sleeping Mac thread and the holds for idle pauses are unchanged.
+Off: `MACBOX_VIRQ=0`, `/etc/macbox/no-virq` or the boot word `nomacvirq`.
+
+Snow SE/30 bench (docs/snow-bench.md: 16 MB, `mac_ram=16M`, Speedometer
+4.02 CPU, one visible and one minimised test per image, model time; about
+±0.002 between images):
+
+| image | visible | minimised | system calls/s (vis / min) | Mac code, compute window (vis / min) |
+|---|---:|---:|---:|---:|
+| main 9cb26cb (`o2-main`) | 0.146 | 0.154 | 216 / 269 | 52-58% / 56-57% |
+| + 0150, virq on (`virq-1`) | **0.169** | **0.172** | 160 / 228 | 62% / 60-63% |
+| + 0150, `nomacvirq` (`virq-1-off`) | OFFVIS | OFFMIN | OFFSC | |
+
+- The visible test ended at 20 s of model time instead of 22 s. The level-1
+  EMUL_OP rate, which follows the Mac's 60 Hz interrupt, is unchanged (55.8
+  and 56.3 per second), and `get_signal` still runs 57 times a second: the
+  interrupts arrive as before, only without the frame. The 56 system calls a
+  second that went away are the `rt_sigreturn` calls.
+- In the compute window (steps 3-7) the kernel's copies fell from 3.5-4.7%
+  to 1.5-2.0% of the cycles and the signal entry and exit from 2.2-3.4% to
+  0.7-1.1%. The Mac's share rose by about 6 points, and the score by more
+  than that (+16% visible, +12% minimised): the 68030's 256-byte caches
+  no longer refill after each signal frame. That last part is a reading of
+  the figures, not a measurement.
+- The post-test idle of the minimised Mac is unchanged (32-36% of the
+  cycles from step 10 on, against 30-35% on main).
+
+Function checks: `personality_test` passes its virq cases on the C and the
+assembly path in QEMU q800 (68040): a busy loop at IPL 0 got 60 interrupts
+from the kernel in 1.006 s (59.7 periods a second) and none from the
+handler; at IPL 1 all 12 signals went to the handler and the posted
+interrupt came once at the drop; with A7 outside the limit and inside
+`nanosleep` the handler took every signal. `tools/speed/virq-test.c` checks
+the kernel's rule against the handler's on the host. In a QEMU desktop the
+idle Mac sleeps most of the time, so the handler kept most signals (41 of
+900 by the kernel), as designed.
+
+Not measured: a real SE/30, IIcx or Quadra; the Quadra's gain should be
+smaller (its signal is about 5.7 times cheaper and its caches are 4 KB).
+The Time Manager thread still wakes about 9 times a second to tgkill the
+Mac thread; only the delivery of that signal is cheaper now. A kernel-side
+Time Manager deadline would remove those wakes too.
