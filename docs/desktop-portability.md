@@ -53,8 +53,9 @@ make -C desktop test-sync-cross OBJ=/tmp/desk-tests
 ```
 
 This runs the standalone row test under user-mode QEMU for m68k assembly,
-m68k forced C and PPC C, plus the PowerPC frame buffer fill. It exercises
-neither a PPC kernel nor G4 hardware.
+m68k forced C and PPC C, plus the PowerPC frame buffer fill and its
+routing (`test_gfx_memset`). It exercises neither a PPC kernel nor G4
+hardware.
 It also runs MacBox's shadow screen test (`test_shadow_expand.c`, the
 [lower screen depths](desktop.md#lower-screen-depths)) for m68k both ways.
 
@@ -74,13 +75,19 @@ which writes aligned words and never uses `dcbz`. Every other fill still
 calls `memset`. On m68k `gfx_memset` is `memset`, and the desk binary is
 byte for byte the same.
 
+`test_gfx_memset` checks that choice: `make -C desktop test` compiles
+the PowerPC branch on the host, and `make test-sync-cross` runs it as a
+PowerPC binary.
+
 Copies into the frame buffer (`copy_indexed_rows`, the cursor) use
 `memcpy`. In glibc 2.41, `memcpy` and `memmove` copy words and contain no
 `dcbz`. To check a build, disassemble `desk.debug` with
-`powerpc-linux-gnu-objdump -d`: every `dcbz` should be inside `memset`. In QEMU, desk issued about 30,000 `dcbz` into
-1024 × 768 × 8 VRAM during boot and five Apple menu opens, and none after
-this change. TCG does not trap these instructions, so the cost per trap
-has to be measured on the G4.
+`powerpc-linux-gnu-objdump -d`. Every `dcbz` should be in `memset`,
+including its local `got_label` tail, which objdump lists as a separate
+symbol. In QEMU, desk issued about 30,000 `dcbz` into 1024 × 768 × 8 VRAM
+during boot and five Apple menu opens, and none after this change. TCG
+does not trap these instructions, so the cost per trap has to be measured
+on the G4.
 
 ## Compare two Quadra builds
 

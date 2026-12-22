@@ -76,8 +76,10 @@ static inline uint8_t gfx_select_ink(void) { return C_SELECT == C_BLACK ? C_WHIT
  * cache-inhibited, and glibc's memset clears zero runs with dcbz, which
  * traps there once per 32 bytes. The server registers the frame buffer's
  * mapping with gfx_set_uncached; fills inside it use word stores
- * (fill_uncached in sync_row.h). Elsewhere this is memset. */
-#if defined(__powerpc__)
+ * (fill_uncached in sync_row.h). Elsewhere this is memset.
+ * DESK_TEST_UNCACHED compiles the PowerPC choice on the host for
+ * test_gfx_memset; no desk build defines it. */
+#if defined(__powerpc__) || defined(DESK_TEST_UNCACHED)
 extern uint8_t *gfx_uncached, *gfx_uncached_end;
 void gfx_fill_uncached(uint8_t *p, uint8_t c, size_t n);
 static inline void gfx_set_uncached(uint8_t *p, size_t n) { gfx_uncached = p; gfx_uncached_end = p + n; }
