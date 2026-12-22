@@ -29,6 +29,7 @@
 #include "tick_clock.h"
 #include "fpe_frame.h"
 #include "host_fpu.h"
+#include "fast_tp.h"
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -1815,6 +1816,8 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	printf("macbox: classic Mac OS on native 68k, based on Basilisk II %d.%d\n",
 	       VERSION_MAJOR, VERSION_MINOR);
+	// TLS reads without get_thread_area, before any thread starts (fast_tp.h)
+	macbox_fast_tp_init();
 
 	extern string UserPrefsPath;	// prefs_unix.cpp
 	for (int i = 1; i < argc; i++) {
@@ -1927,6 +1930,7 @@ int main(int argc, char **argv)
 	}
 	RAMBaseHost = (uint8 *)0;
 	ROMBaseHost = RAMBaseHost + RAMSize;
+	macbox_fast_tp_add("Mac RAM", RAMBaseHost, RAMSize);	// the Mac's stacks
 	RAMBaseMac = 0;
 	ROMBaseMac = RAMSize;
 
@@ -2031,6 +2035,7 @@ int main(int argc, char **argv)
 	ss.ss_size = SIG_STACK_SIZE;
 	ss.ss_flags = 0;
 	if (!ss.ss_sp || sigaltstack(&ss, NULL) < 0) { perror("macbox: sigaltstack"); return 1; }
+	macbox_fast_tp_add("signal stack", ss.ss_sp, ss.ss_size);
 
 	struct sigaction sa;
 	memset(&sa, 0, sizeof sa);
