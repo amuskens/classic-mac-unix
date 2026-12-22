@@ -297,186 +297,100 @@ static struct {
 	View view;
 	View *src;
 	char path[FIND_PATH];
-	uint8_t *lut;		/* 12-bit RGB to palette, filled on demand */
-	uint8_t *known;
 } look;
 
-static int look_color(int r, int g, int b)
+/*
+ * Pictures (and whatever else Preview shows) are drawn by Preview's code
+ * in a child process: the file is untrusted and a large one takes a 68030
+ * seconds. The child sends a status byte and then the pixels of the
+ * area. Until they arrive the window shows the item's icon and details.
+ */
+static struct {
+	pid_t pid;
+	int fd, w, h;
+	size_t got;
+	uint8_t *buf;
+} look_job = { .fd = -1 };
+
+static void look_job_stop(void)
 {
-	if (!look.lut) {
-		look.lut = malloc(4096);
-		look.known = calloc(512, 1);
-		if (!look.lut || !look.known) return palette_nearest(r, g, b);
+	if (look_job.fd >= 0) {
+		close(look_job.fd);
+		desk_extra_fd[2] = look_job.fd = -1;
+		/* SIGCHLD is ignored: nothing to wait for. */
+		if (look_job.pid > 0) kill(look_job.pid, SIGKILL);
 	}
-	int key = (r >> 4) << 8 | (g >> 4) << 4 | (b >> 4);
-	if (!(look.known[key >> 3] & (1 << (key & 7)))) {
-		look.lut[key] = palette_nearest((r & 0xf0) | 8, (g & 0xf0) | 8, (b & 0xf0) | 8);
-		look.known[key >> 3] |= 1 << (key & 7);
-	}
-	return look.lut[key];
-}
-static void look_fit(int w, int h, Rect area, Rect *out)
-{
-	int aw = area.x1 - area.x0, ah = area.y1 - area.y0, dw = w, dh = h;
-	if (dw > aw) { dh = dh * aw / dw; dw = aw; }
-	if (dh > ah) { dw = dw * ah / dh; dh = ah; }
-	if (dw < 1) dw = 1;
-	if (dh < 1) dh = 1;
-	*out = rect_make(area.x0 + (aw - dw) / 2, area.y0 + (ah - dh) / 2, dw, dh);
-}
-static int ppm_number(FILE *f)
-{
-	int c, n = 0;
-	do {
-		c = getc(f);
-		if (c == '#') while (c != '\n' && c != EOF) c = getc(f);
-	} while (c == ' ' || c == '\t' || c == '\r' || c == '\n');
-	if (c < '0' || c > '9') return -1;
-	while (c >= '0' && c <= '9') {
-		if (n > 100000) return -1;
-		n = n * 10 + c - '0';
-		c = getc(f);
-	}
-	return n;
-}
-/* Binary PPM and PGM, streamed one source row at a time. */
-static int look_ppm(Surface *s, FILE *f, Rect area)
-{
-	int kind = getc(f) == 'P' ? getc(f) : 0;
-	if (kind != '6' && kind != '5') return 0;
-	int w = ppm_number(f), h = ppm_number(f), max = ppm_number(f);
-	if (w <= 0 || h <= 0 || max != 255) return 0;
-	int bpp = kind == '6' ? 3 : 1;
-	uint8_t *row = malloc((size_t)w * bpp);
-	if (!row) return 0;
-	Rect d;
-	look_fit(w, h, area, &d);
-	int have = -1;
-	for (int y = d.y0; y < d.y1; y++) {
-		int sy = (y - d.y0) * h / (d.y1 - d.y0);
-		while (have < sy) {
-			if (fread(row, bpp, w, f) != (size_t)w) { free(row); return 1; }
-			have++;
-		}
-		uint8_t *dst = s->pix + y * s->stride;
-		for (int x = d.x0; x < d.x1; x++) {
-			const uint8_t *p = row + (size_t)((x - d.x0) * w / (d.x1 - d.x0)) * bpp;
-			dst[x] = bpp == 3 ? look_color(p[0], p[1], p[2]) : look_color(p[0], p[0], p[0]);
-		}
-	}
-	free(row);
-	return 1;
+	look_job.pid = 0;
+	free(look_job.buf);
+	look_job.buf = NULL;
+	look_job.got = 0;
 }
 
-/* GIF (87a and 89a): the first image, LZW-decoded into indices. */
-typedef struct { FILE *f; int left, bits, nbits; } GifBits;
-static int gif_code(GifBits *g, int size)
+static void look_job_start(const char *path, const char *type, int w, int h)
 {
-	while (g->nbits < size) {
-		if (!g->left) {
-			int n = getc(g->f);
-			if (n <= 0) return -1;
-			g->left = n;
-		}
-		int c = getc(g->f);
-		if (c == EOF) return -1;
-		g->left--;
-		g->bits |= c << g->nbits;
-		g->nbits += 8;
+	look_job_stop();
+	int fd[2];
+	if (w < 1 || h < 1 || !(look_job.buf = malloc((size_t)w * h + 1))) return;
+	if (pipe2(fd, O_CLOEXEC)) { look_job_stop(); return; }
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(fd[0]);
+		close(fd[1]);
+		look_job_stop();
+		return;
 	}
-	int code = g->bits & ((1 << size) - 1);
-	g->bits >>= size;
-	g->nbits -= size;
-	return code;
+	if (!pid) {
+		close(fd[0]);
+		close(conn.fd);
+		signal(SIGALRM, SIG_DFL);
+		signal(SIGPIPE, SIG_DFL);
+		alarm(120);	/* a file made to take forever */
+		if (nice(5)) {}
+		uint8_t *pix = look_job.buf;
+		Surface s;
+		surface_init(&s, pix + 1, w, h, w);
+		gfx_fill(&s, s.clip, C_WHITE);
+		pix[0] = preview_render(path, type, &s, s.clip) > 0;
+		size_t n = pix[0] ? (size_t)w * h + 1 : 1, at = 0;
+		while (at < n) {
+			ssize_t k = write(fd[1], pix + at, n - at);
+			if (k <= 0) break;
+			at += k;
+		}
+		_exit(0);
+	}
+	close(fd[1]);
+	fcntl(fd[0], F_SETFL, O_NONBLOCK);
+	look_job.pid = pid;
+	look_job.fd = fd[0];
+	look_job.w = w;
+	look_job.h = h;
+	desk_extra_fd[2] = fd[0];
 }
-static int look_gif(Surface *s, FILE *f, Rect area)
+
+/* Called whenever the event loop wakes: take what the child has sent. */
+static void look_work(void)
 {
-	uint8_t hdr[13], pal[768];
-	if (fread(hdr, 1, 13, f) != 13 || memcmp(hdr, "GIF8", 4)) return 0;
-	int colors = hdr[10] & 0x80 ? 2 << (hdr[10] & 7) : 0;
-	if (colors && fread(pal, 3, colors, f) != (size_t)colors) return 0;
-	int c;
-	while ((c = getc(f)) == '!') {	/* skip extensions */
-		getc(f);
-		int n;
-		while ((n = getc(f)) > 0) fseek(f, n, SEEK_CUR);
+	if (look_job.fd < 0) return;
+	size_t want = (size_t)look_job.w * look_job.h + 1;
+	while (look_job.got < want) {
+		ssize_t k = read(look_job.fd, look_job.buf + look_job.got, want - look_job.got);
+		if (k > 0) look_job.got += k;
+		else if (k < 0 && (errno == EAGAIN || errno == EINTR)) return;
+		else break;
 	}
-	if (c != ',') return 0;
-	uint8_t id[9];
-	if (fread(id, 1, 9, f) != 9) return 0;
-	int w = id[4] | id[5] << 8, h = id[6] | id[7] << 8, interlaced = id[8] & 0x40;
-	if (id[8] & 0x80) {
-		colors = 2 << (id[8] & 7);
-		if (fread(pal, 3, colors, f) != (size_t)colors) return 0;
+	Surface *s = look.view.win ? &look.view.win->s : NULL;
+	if (s && look_job.got == want && look_job.buf[0] && s->w == look_job.w + 16 && s->h == look_job.h + 16) {
+		Rect all = rect_make(0, 0, s->w, s->h);
+		gfx_set_clip(s, all);
+		gfx_fill(s, all, C_WHITE);
+		gfx_blit(s, 8, 8, look_job.buf + 1, look_job.w, look_job.w, look_job.h, NULL);
+		desk_damage(look.view.win, all);
 	}
-	if (!colors || w <= 0 || h <= 0 || (long)w * h > 1024L * 768) return 0;
-	int min = getc(f);
-	if (min < 2 || min > 8) return 0;
-	uint8_t *pix = calloc((size_t)w * h, 1);
-	uint16_t *prefix = malloc(4096 * sizeof *prefix);
-	uint8_t *suffix = malloc(4096), *stack = malloc(4097);
-	if (!pix || !prefix || !suffix || !stack) goto out;
-	GifBits g = {f, 0, 0, 0};
-	int clear = 1 << min, end = clear + 1, next = clear + 2, size = min + 1, old = -1, first = 0;
-	long at = 0, total = (long)w * h;
-	for (int k = 0; k < clear; k++) { prefix[k] = 0xffff; suffix[k] = k; }
-	while (at < total) {
-		int code = gif_code(&g, size);
-		if (code < 0 || code == end) break;
-		if (code == clear) { next = clear + 2; size = min + 1; old = -1; continue; }
-		int in = code, sp = 0;
-		if (old < 0) {
-			if (code >= clear) break;
-			pix[at++] = first = code;
-			old = code;
-			continue;
-		}
-		if (code >= next) {
-			if (code > next) break;
-			stack[sp++] = first;
-			code = old;
-		}
-		while (code >= clear && sp < 4096) {
-			stack[sp++] = suffix[code];
-			code = prefix[code];
-		}
-		stack[sp++] = first = suffix[code];
-		while (sp && at < total) pix[at++] = stack[--sp];
-		if (next < 4096) {
-			prefix[next] = old;
-			suffix[next] = first;
-			next++;
-			if (next == 1 << size && size < 12) size++;
-		}
-		old = in;
-	}
-	/* Interlaced rows arrive in passes of 8, 8, 4 and 2. */
-	int *rows = interlaced ? malloc(h * sizeof *rows) : NULL;
-	if (rows) {
-		int k = 0;
-		static const int start[] = {0, 4, 2, 1}, step[] = {8, 8, 4, 2};
-		for (int p = 0; p < 4; p++)
-			for (int y = start[p]; y < h; y += step[p]) rows[y] = k++;
-	}
-	uint8_t map[256];
-	for (int k = 0; k < colors; k++) map[k] = look_color(pal[3 * k], pal[3 * k + 1], pal[3 * k + 2]);
-	Rect d;
-	look_fit(w, h, area, &d);
-	for (int y = d.y0; y < d.y1; y++) {
-		int sy = (y - d.y0) * h / (d.y1 - d.y0);
-		if (rows) sy = rows[sy];
-		const uint8_t *src = pix + (size_t)sy * w;
-		uint8_t *dst = s->pix + y * s->stride;
-		for (int x = d.x0; x < d.x1; x++) dst[x] = map[src[(x - d.x0) * w / (d.x1 - d.x0)] % colors];
-	}
-	free(rows);
-out:
-	free(pix);
-	free(prefix);
-	free(suffix);
-	free(stack);
-	return 1;
+	look_job.pid = 0;	/* it has finished: do not signal a stranger */
+	look_job_stop();
 }
+
 /* Plain text: the first lines that fit, tabs as spaces. */
 static int look_text(Surface *s, FILE *f, Rect area, int force)
 {
@@ -546,6 +460,7 @@ static void look_draw(void)
 	Item *i = v && v->win ? selected(v) : NULL;
 	Surface *s = &look.view.win->s;
 	Rect all = rect_make(0, 0, s->w, s->h), area = rect_inset(all, 8);
+	look_job_stop();
 	gfx_set_clip(s, all);
 	gfx_fill(s, all, C_WHITE);
 	if (i && !path_of(v, i, look.path)) {
@@ -555,14 +470,16 @@ static void look_draw(void)
 		int done = 0;
 		struct stat st;
 		if (S_ISREG(i->st.st_mode) && !stat(look.path, &st) && S_ISREG(st.st_mode)) {
+			if (preview_file_kind(look.path, i->mac.type)) {
+				/* The details now, the picture when the child has it. */
+				look_info(s, v, i, area);
+				desk_damage(look.view.win, all);
+				look_job_start(look.path, i->mac.type, area.x1 - area.x0, area.y1 - area.y0);
+				return;
+			}
 			FILE *f = fopen(look.path, "rb");
 			if (f) {
-				done = look_ppm(s, f, area);
-				if (!done) { rewind(f); done = look_gif(s, f, area); }
-				if (!done) {
-					rewind(f);
-					done = look_text(s, f, area, !memcmp(i->mac.type, "TEXT", 4));
-				}
+				done = look_text(s, f, area, !memcmp(i->mac.type, "TEXT", 4));
 				fclose(f);
 			}
 		}
@@ -572,6 +489,7 @@ static void look_draw(void)
 }
 static void look_close(void)
 {
+	look_job_stop();
 	if (look.view.win) close_view(&look.view);
 	look.src = NULL;
 }
