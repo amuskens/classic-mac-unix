@@ -418,12 +418,24 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	w->next_poll = 0;
 	wm_tick(t += 10);
 	CHECK(!direct_offers, "no direct drawing right after the desktop drew");
-	t += 1500;
-	w->next_poll = 0;
-	wm_tick(t);
-	CHECK(direct_offers == 1 && w->direct, "a quiet full-screen Mac is offered the frame buffer");
-	rows = w->poll_rows;
+	/* The Mac itself keeps drawing (a caret, a benchmark): copying that
+	 * is not desktop drawing and does not hold the offer off. */
 	uint8_t shown = scr.pix[5*800+5];
+	rows = w->poll_rows;
+	for (int k = 0; k < 3 && !direct_offers; k++) {
+		w->buf[5*800+5] ^= 1;
+		report_page = 0;
+		w->next_poll = 0;
+		wm_tick(t += 500);
+	}
+	CHECK(w->poll_rows > rows && scr.pix[5*800+5] != shown, "the Mac's drawing is copied while it is not direct");
+	w->buf[5*800+5] = shown;
+	report_page = 0;
+	w->next_poll = 0;
+	wm_tick(t += 500);
+	CHECK(direct_offers == 1 && w->direct, "a full-screen Mac that only draws itself is offered the frame buffer");
+	rows = w->poll_rows;
+	shown = scr.pix[5*800+5];
 	w->buf[5*800+5] = shown ^ 1;
 	report_page = 0;
 	w->next_poll = 0;

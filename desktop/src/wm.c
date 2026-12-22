@@ -4383,7 +4383,12 @@ ready:
 				under_cursor = cur_rect;
 				break;
 			}
+	/* Copying the Mac's own drawing is not desktop drawing: it must not
+	 * hold off direct drawing, or a Mac that draws all the time (a
+	 * blinking caret, a benchmark) would never get the frame buffer. */
+	uint32_t quiet = direct_quiet;
 	screen_begin(under_cursor);
+	direct_quiet = quiet;
 	if (count >= 0) {
 		if (first) memset(w->page_map, 0xff, sizeof w->page_map);
 		if (count || first || w->resume_page) sync_pages(w, &vis, count, &changed);
