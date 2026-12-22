@@ -68,7 +68,31 @@ ulimit -s 512
 mem=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)
 ram=$(awk '$1 == "ramsize" { print ($2 > 1000 ? int($2 / 1048576) : $2); exit }' /etc/macbox/prefs)
 ramarg=
-if [ "$mem" -le 24 ]; then
+# The universal image's caps for this machine (S05machine, docs/universal-image.md):
+# COPLAND_CONSOLE_RAM=0 means this Mac has too little RAM for a console Mac.
+ccap=$(awk -F= '$1 == "COPLAND_CONSOLE_RAM" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
+case $ccap in *[!0-9]*) ccap=;; esac
+if [ "$ccap" = 0 ]; then
+    echo "macbox-start: ${mem} MB is too little RAM for the Mac desktop on this machine" >&2
+    exit 1
+fi
+# COPLAND_MACS_MAX=1: one Mac at a time on this machine (macbox-app too)
+if [ "$(awk -F= '$1 == "COPLAND_MACS_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)" = 1 ]; then
+    for f in /run/macbox/app*-*-[0-9].pid; do
+        # That launch's process only if it still carries MACBOX_RUN=ID
+        # (macbox-run's rule): a Mac the OOM killer ended leaves its pid
+        # file, and a night of forks can reuse the pid
+        i=${f##*/}; i=${i%.pid}; a=${i#app*-}; a=${a%-[0-9]}
+        p=$(cat "$f" 2>/dev/null) && case $p in ''|*[!0-9]*) false;; esac &&
+            tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "MACBOX_RUN=$i" || continue
+        echo "macbox-start: this Mac has RAM for one Mac at a time; quit $a first" >&2
+        exit 1
+    done
+fi
+if [ -n "$ccap" ] && { [ -z "$ram" ] || [ "$ram" -gt "$ccap" ]; }; then
+    ramarg="--ramsize $ccap"
+    echo "macbox: ${mem} MB RAM, console Mac gets $ccap MB on this machine"
+elif [ "$mem" -le 24 ]; then
     ramarg="--ramsize 4"
     echo "macbox: low-memory host, console Mac gets 4 MB"
 elif [ -n "$ram" ] && [ "$ram" -gt $((mem / 2)) ]; then

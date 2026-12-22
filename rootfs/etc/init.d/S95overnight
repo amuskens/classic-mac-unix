@@ -1,0 +1,12 @@
+#!/bin/sh
+# Unattended overnight tests (docs/overnight-tests.md). Only on a card that
+# make-universal.sh --stamp ... --overnight CONF prepared: never in a
+# default image. The boot never waits for it.
+conf=/etc/copland/overnight.conf
+[ -f "$conf" ] && [ ! -L "$conf" ] && [ -x /usr/sbin/copland-overnight ] || exit 0
+[ "$(stat -c %u "$conf")" = 0 ] || { echo "  overnight: $conf is not root's; not starting"; exit 0; }
+case $(stat -c %a "$conf") in 600|644) ;; *) echo "  overnight: $conf mode must be 0600 or 0644"; exit 0;; esac
+[ ! -e /run/cmdline-untrusted ] || { echo "  overnight: untrusted command line; not starting"; exit 0; }
+mkdir -p -m 0755 /run/copland
+setsid /usr/sbin/copland-overnight < /dev/null > /run/copland/overnight.log 2>&1 &
+echo "  overnight: tests started (results in /var/lib/copland-test; stop: doas copland-overnight --stop)"

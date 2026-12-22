@@ -20,11 +20,19 @@ itself in the background and writes its log to `/var/log/macprint.log`
 stops it before `/` goes read-only.
 
 ```
-macprintd [-f] [-T] [-S socket] [-d spool] [-c printers.conf]
+macprintd [-f] [-t] [-T] [-S socket] [-d spool] [-c printers.conf]
           [-p passwd] [-l logfile] [-B spool-MB]
 ```
 
-`-f` stays in the foreground, `-T` is the test mode (runs without root, for
+With nothing to print, `macprintd` sleeps until a client connects or a
+child exits. It wakes on a timer only for a deadline: a client that
+has been silent in the middle of a job for 10 minutes, a failed job
+that leaves the list after 10 minutes, or a queued job whose worker
+could not start (every second). It used to wake every second, which
+cost about 0.5% of a 16 MHz 68030. `-t`, or the file
+`/etc/macprint/tick` for the boot script, wakes it every second again.
+
+`-f` stays in the foreground, `-t` wakes every second, `-T` is the test mode (runs without root, for
 the host tests: no setfsuid, no nobody), `-S -d -c -p -l` change the paths
 (default `/run/macprint/socket`, `/var/spool/macprint`,
 `/etc/macprint/printers.conf`, `/etc/passwd`, `/var/log/macprint.log`), and

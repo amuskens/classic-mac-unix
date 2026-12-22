@@ -45,6 +45,13 @@ struct PendingTicks {
 		periods += count;
 		if (count > 1) slept += count - 1;
 	}
+	// Periods counted by the tick signal's handler (TickSignalCount),
+	// which never takes the lock: `slept` of them were a pause.
+	void fold(uint32_t count, uint32_t slept_count)
+	{
+		periods += count;
+		slept += slept_count;
+	}
 	uint32_t take()
 	{
 		uint32_t n = periods;
@@ -60,6 +67,29 @@ struct PendingTicks {
 		uint32_t n = elapsed ? slept : 0;
 		slept = 0;
 		return 1 + (n < 8 ? n : 8);
+	}
+};
+
+// The tick signal (main_macbox.cpp): a POSIX timer on CLOCK_MONOTONIC
+// sends SIG_IRQ straight to the Mac thread every period. The kernel counts
+// the expirations a late or blocked signal stood for (si_overrun), so the
+// Mac's Ticks follow the clock without a clock read. A stall of more than
+// a second is not paid, as the tick thread's resync never paid it.
+// `pause` is true when the Mac thread held the signal back for an idle
+// pause of several periods: those periods count as slept, so the VBL
+// queue keeps its rate (PendingTicks::vbl_services).
+struct TickSignalCount {
+	uint32_t periods, slept, dropped;
+
+	TickSignalCount(int overrun, bool pause, uint32_t cap = 60)
+	{
+		periods = 1 + (overrun > 0 ? (uint32_t)overrun : 0);
+		dropped = 0;
+		if (periods > cap) {
+			dropped = periods - cap;
+			periods = cap;
+		}
+		slept = pause ? periods - 1 : 0;
 	}
 };
 

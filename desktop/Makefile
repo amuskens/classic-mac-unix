@@ -69,8 +69,9 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_findindex
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_findindex
 	$(OBJ)/test_printconf
+	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
 	$(OBJ)/test_shadow_expand
 	$(OBJ)/test_startup
@@ -101,6 +102,9 @@ $(OBJ)/test_display: src/test_display.c src/display.c src/gfx.c $(HDRS)
 $(OBJ)/test_printconf: src/test_printconf.c src/printconf.c src/printconf.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_printconf.c src/printconf.c
+$(OBJ)/test_direct: src/test_direct.c ../macbox/basilisk/direct_swap.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_direct.c
 $(OBJ)/test_render: src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c

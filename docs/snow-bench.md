@@ -32,6 +32,10 @@ tools/speed/snow-bench.py run main -n 3
 # compare two variants; analyse stored runs again after a change to the analysis
 tools/speed/snow-bench.py report main quiet-desk
 tools/speed/snow-bench.py reanalyse main
+
+# where the cycles of one scored pass go; the change from one variant to another
+tools/speed/ledger.py main --plan
+tools/speed/ledger.py main quiet-desk --plan
 ```
 
 If this Mac's Docker is down or short of disk, add
@@ -76,13 +80,23 @@ as `scripts/build.sh` does.
    - it adds the Quadra ROM as `/etc/macbox/ROM`;
    - it sets `nosound true` in every MacBox profile (with sound on, Snow's
      audio stalls Speedometer after "The tests are done!");
+   - on a tree whose `S05machine` gives machines of 12 MB or less no console
+     Mac (main since #72), it lowers that cap to 11 MB in the bench's
+     initramfs only. The 16 MB SE/30 has 12.1 MB of MemTotal, so without this
+     Speedometer never opens. The build prints a line when it does this;
    - it writes `System.map`, the m68k `syscall.tbl` and the symbols of
      macbox and desk.
 4. It makes the disk with this checkout's `scripts/make-hda.sh`:
    - command line
      `root=/dev/sda5 ... macbox desktop showmac rootshell mac_ram=16M`;
    - the Mac volume is the clean console disk with Speedometer 4.02 in
-     Startup Items.
+     Startup Items;
+   - the Mac applications on it (Linux Toolbox, Linux Terminal, PDF
+     Printer) are the tree's: the tree's `scripts/install-mac-apps.sh`
+     builds them from the tree's sources (Retro68) and installs them
+     before `make-hda.sh` runs with `MAC_APPS=0`. Its output is in
+     `mac-apps.log`. Before this, the disk got this checkout's builds, so
+     a variant that changed the agent was measured with the old agent.
 
    Linux gets about 12.4 MB and the Mac 4 MB (macbox-start's cut for 24 MB
    or less).
@@ -136,6 +150,107 @@ The run goes through these steps:
    steps. Before that window, Speedometer closes its dialog and desk
    minimises the window. After it, the scores are drawn, and the screen shows
    the result only some seconds later.
+4. **Scored window.** Inside the step window, the analysis cuts the part
+   that Speedometer times (next section). The profile figures in
+   `result.json` cover the scored window. The counts and the CPU counters
+   come in steps, so they keep the step window.
+
+## Scored window
+
+Speedometer times its CPU test with `_Microseconds`. In MacBox that trap
+reaches the emulator trap `$7127` (`M68K_EMUL_OP_MICROSECONDS`,
+`third_party/basilisk/src/emul_op.cpp`) through MacBox's ROM patch, and
+kernel patch 0071 takes it in `mactrap`'s assembly path. At the
+instruction `andiw #$ff00,%d3` there, d3 holds the opcode and d0 the address
+it was executed at. snow-bench finds that instruction by its bytes in
+`vmlinux` and watches it, keyed by d3, d0 and thread.
+
+- **Exact window:** from the first to the last `$7127` within 4 s of the step
+  window. This needs a snowdrive built with pccount v2 (the current
+  `patches/snow_core-pc-count.patch`). v2 keeps the CPU cycle of each key's
+  first and last arrival, and takes any register (d0-d7, a0-a6) as a key
+  field. snow-bench detects v2 in the binary. With an older binary it does
+  not watch d3, because the old binary would refuse the field and stop the
+  run.
+- **Hot-code proxy** (older runs, or no `$7127` seen): the CPU test runs in
+  Speedometer's own code. One 1 KB page of Mac RAM holds about 96% of the
+  Mac's samples while the test runs, and 30-40 times fewer per second before
+  and after it. The window is the densest stretch of 50 ms bins of that
+  page's samples, from its first sample to its last, and is good to about
+  50 ms. Over the 126 stored passes, the Mac code in this window comes to
+  99-105 Mcycles per pass (mean 102.1, standard deviation 0.9%). The native
+  pass from the score (window × score / 0.281) comes to 102.6 Mcycles on
+  average.
+- `result.json` records the window under `scored_window`: method, cycles,
+  seconds, and for the exact window the number of calls per count file.
+  `measured.profile_window` and `measured.profile_seconds` say which window
+  the profile used.
+
+The step window of a minimised test was 24 s for a 12 s test. Shares taken
+over it are diluted by the dialog, minimising and the event loop after the
+test, including 12% idle that is not in the scored part.
+
+## Cycle ledger
+
+`tools/speed/ledger.py VARIANT [OTHER]` reads the stored runs (and writes
+nothing). For each test it cuts the scored window and sorts its profile
+samples into lines:
+- Mac code (RAM), Mac ROM, macbox PVSR and other user, macbox host code
+  (C/C++);
+- kernel time by snow-bench's categories, in every thread;
+- desk and deskfinder user code, other threads' user code, and idle.
+
+Each test is one pass. A line's Mcycles per pass is its share × the
+window's cycles. The ledger prints the mean per window state, and with
+OTHER the change per line. Other options:
+- `--plan` groups the lines as in the native-95 plan's budget table;
+- `--tests` lists every pass;
+- `--json` gives the machine-readable form;
+- `--window steps` uses the old step window;
+- `VARIANT/run-3,run-4` takes only those runs.
+
+Native comes from the score: Speedometer's score is inversely proportional
+to the pass time, so a native pass takes window × score / native score
+cycles of the same model. The default native score is 0.281 (System 7.5.3
+in Snow's SE/30, out/se30cmp/REPORT.md); `--native-score` or `--native
+VARIANT` (a run in this format) replaces it. The ledger prints "Mac code ×
+native": the Mac code cycles per pass against the native pass. A value near
+1.00 means that the Mac's own code runs at native speed per cycle and that
+the whole gap is the other lines.
+
+Lines driven by time, such as the tick, timekeeping and the ADB interrupts,
+cost a fixed share of each second. Their Mcycles per pass therefore shrink
+when a change shortens the pass. Compare their % columns.
+
+`python3 tools/speed/ledger-test.py` tests the window and the ledger on a
+synthetic run.
+
+### 68030 budget, scored window (stored runs, 2026-12-22)
+
+`comb` (overhead-combined c3f94bb, 33 visible and 33 minimised passes), %
+of the scored window's cycles:
+
+| Line | visible | minimised |
+|---|---:|---:|
+| Mac code (the work) | 53.3 | 54.0 |
+| Timekeeping, clock, timers | 10.8 | 10.6 |
+| Interrupts, softirq | 10.4 | 10.4 |
+| Scheduler | 5.9 | 6.0 |
+| Other kernel (syscalls, poll, mm, libgcc, rest) | 7.5 | 7.7 |
+| memset / memcpy / copy_*_user | 3.9 | 4.0 |
+| Exception entry/exit, signals | 3.4 | 3.4 |
+| macbox host code (C/C++) | 2.2 | 2.2 |
+| desk, deskfinder (user) | 2.1 | 1.1 |
+| mactrap (Mac trap fast path) | 0.7 | 0.7 |
+| idle | 0.0 | 0.0 |
+| scored window | 12.2 s, 191 Mcycles | 12.0 s, 189 Mcycles |
+| CPU score; score / Mac share | 0.151; 0.283 | 0.153; 0.283 |
+
+Score / Mac share is 0.281-0.283 against native 0.281: in Snow, the Mac's
+code runs at native speed per cycle, and each point of the other lines is a
+point of "% of native". The ADB-quiet image (`comb-aq`) cuts interrupts from
+10.4% to 2.4-2.6%. Mac code rises to 60.5-61.4%, and the score to 0.1765
+visible and 0.1705 minimised.
 
 ## Output
 
@@ -156,7 +271,8 @@ For each test, `result.json` holds these fields:
 | key | what |
 |---|---|
 | `cpu`, `cpu_ocr` | Speedometer's CPU score (Quadra 605 = 1.0) and its three readings |
-| `measured` | the window: seconds, steps, how the end was found, key-to-end seconds |
+| `measured` | the step window: seconds, steps, how the end was found, key-to-end seconds; `profile_window` and `profile_seconds` |
+| `scored_window` | the scored window the profile covers: method (exact `_Microseconds` calls or the hot-code proxy), start and end cycles, seconds |
 | `profile.by_process` | the share of all cycles per process. Threads that share an address space (the CRP of their user-mode samples) are one process, named after its busiest thread. |
 | `profile.by_thread`, `by_thread_and_mode` | per thread (task comm), in user and kernel mode |
 | `profile.kernel_categories` | kernel time by purpose: scheduler, timekeeping, interrupts, syscall entry and seccomp, Mac trap fast path, and so on. These are the categories of out/se30cmp/REPORT.md. |
@@ -173,7 +289,7 @@ For each test, `result.json` holds these fields:
 loop. After every instruction it checks a bitmap: is the CPU in supervisor
 mode at a watched address? If so, it counts that arrival under a key that
 can include:
-- a register (d0, d1, a0, a1);
+- a register (d0, d1, a0, a1; with pccount v2 any of d0-d7 and a0-a6);
 - the current task (thread_info at the base of the 8 KB kernel stack);
 - a stack argument at function entry (m68k Linux passes arguments on the
   stack).
@@ -196,9 +312,14 @@ skipped. The list includes:
   and so on): interrupts by source;
 - softirqs, signals sent by number and target, futex, poll and select, page
   faults, seccomp;
-- the Mac trap entry `mactrap`;
+- the Mac trap entry `mactrap`, and (pccount v2) its emulator-trap opcode
+  test, keyed by opcode, address and thread;
 - hot scheduler helpers (`update_curr`, `decay_load`, `update_load_avg`,
   `update_rq_clock`), memcpy and memset, and the libgcc 64-bit helpers.
+
+With pccount v2, `count stop` writes `H ADDR COUNT KEY KEY KEY FIRST LAST`:
+the last two fields are the decimal CPU cycles of the key's first and last
+arrival. Readers that take only the first six fields still work.
 
 An arrival in the same step in which the CPU takes an interrupt is missed:
 the CPU stacks the interrupt at the end of that step. This affects a few
@@ -326,16 +447,23 @@ Docker had stopped when its disk filled.
   window or the Dock needs new coordinates (`BOXES`, `click_at` calls in
   `Bench.test`). The bench stops with an error rather than measure the wrong
   thing.
-- **Steady state only.** The window leaves out Speedometer's set-up and
-  score drawing. `measured.key_to_end_seconds` gives the whole time from
-  Return to the end.
+- **Scored part only.** The profile covers the scored window, which leaves
+  out Speedometer's set-up and score drawing. `measured.key_to_end_seconds`
+  gives the whole time from Return to the end.
 - **Step resolution.** Counts and counters have a resolution of
-  `--chunk-ms`, 2 s by default. Profile shares are good to about one
-  percentage point over a window of 40 s or more.
+  `--chunk-ms`, 2 s by default, and cover the step window. Over a 12 s
+  scored window (about 9,400 samples), a profile share is good to about half
+  a percentage point.
+- **The exact window is not yet tested in a run.** The pccount v2 patch and
+  the `$7127` watch were written while Snow runs were not allowed, so no
+  snowdrive was built with them. Until a run has used them, every stored
+  window is the hot-code proxy.
 - **`call_timer_fn` is inlined** in this kernel, so timer callbacks are not
   broken down by function.
 - **`mactrap` counts only the slow entries.** It counts the trap entries that
   reach it. The assembly fast path handles most A-line and SR traps before
   that point, so use `model_counters.exceptions` for trap rates.
 - **The bench changes the image.** It sets `nosound true`. Sound on costs
-  more, and with it Speedometer stalls in Snow.
+  more, and with it Speedometer stalls in Snow. It also lowers S05machine's
+  console-Mac cap from 12 to 11 MB, so the bench machine runs one console Mac
+  with 4 MB, which a real 16 MB SE/30 on main would not.

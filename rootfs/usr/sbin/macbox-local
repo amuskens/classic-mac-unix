@@ -85,6 +85,17 @@ export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_CLOSE=shutdown MACBOX_DESK
 # Finder shows or by the whole Mac path ("Disk:Folder:Name").
 unset MACBOX_APP_NAP
 if tr '\0' '\n' </proc/1/environ | grep -qx 'MACBOX_BG_SLEEP=0'; then export MACBOX_APP_NAP=0; fi
+# Address translation switches (docs/quadra-mmu.md): MACBOX_TT and
+# MACBOX_KFLUSH (0 or 1) from the kernel command line, then from
+# /run/macbox-switches, which root may write between runs without a reboot.
+for v in $(tr '\0' '\n' </proc/1/environ | grep -E '^MACBOX_(TT|KFLUSH)=[01]$' || :); do export "$v"; done
+if [ -f /run/macbox-switches ] && [ ! -L /run/macbox-switches ] &&
+   [ "$(stat -c %u /run/macbox-switches)" = 0 ]; then
+    case "$(stat -c %A /run/macbox-switches)" in
+        ?????w????|????????w?) ;;
+        *) for v in $(grep -E '^MACBOX_(TT|KFLUSH)=[01]$' /run/macbox-switches || :); do export "$v"; done;;
+    esac
+fi
 export MACBOX_DESKTOP_TITLE="${2:-Installer}"
 mode=${3:-}
 ram=${4:-0}

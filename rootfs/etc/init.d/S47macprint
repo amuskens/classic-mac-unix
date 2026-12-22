@@ -7,11 +7,20 @@
 # /var/log/macprint.log; /etc/init.d/shutdown stops it before / goes
 # read-only.
 [ -x /usr/bin/macprintd ] || exit 0
+# Too little RAM for any Mac (S05machine, docs/universal-image.md)
+if grep -qx 'COPLAND_MAC_SERVICES=0' /run/copland/macbox.env 2>/dev/null; then
+    echo "  macprint: not started: this Mac has too little RAM for a Mac"
+    exit 0
+fi
 [ -f /etc/macprint/printers.conf ] || echo "macprint: no /etc/macprint/printers.conf, only the PDF printer"
 # macprintd makes /run/macprint (0755) and /var/spool/macprint (0700)
 # itself and refuses them if they are not root's own folders
 mkdir -p -m 0755 /var/spool
-if /usr/bin/macprintd; then
+# macprintd sleeps until it has work; /etc/macprint/tick makes it wake
+# every second, as it did before (docs/printing.md)
+tick=
+[ ! -e /etc/macprint/tick ] || tick=-t
+if /usr/bin/macprintd $tick; then
     echo "  macprint: print service on /run/macprint/socket"
 else
     echo "  macprint: the print service did not start (see /var/log/macprint.log)"

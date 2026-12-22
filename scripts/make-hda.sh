@@ -78,6 +78,14 @@
 #   REMOTE_KEY  optional Ed25519 public key for mac (run scripts/build-remote.sh first)
 #   E2FSCK    static m68k e2fsck for the root (default out/e2fsck/e2fsck,
 #             built by scripts/build.sh); /init runs "e2fsck -p" on it
+#   CARD      universal image (scripts/make-universal.sh): this card's id,
+#             written to /etc/copland/card (S05machine names the Mac after it)
+#   BUILD_ID  written to /etc/copland/build, the same on every card of a build
+#   OVERNIGHT overnight test configuration, installed as root's 0600
+#             /etc/copland/overnight.conf (docs/overnight-tests.md)
+#   BOOT_UNIQUE 1: give "Linux Boot" its unique name also with a custom
+#             BOOTLINUX built from tools/bootlinux (which accepts both)
+#   SERIAL_CONSOLE 0: leave console=ttyS0 off the default command line
 #
 # Host requirements: bash, python3, docker with the apple-linux-build image
 # (scripts/build.sh builds it; mke2fs runs in it), hfsutils (hformat, hmount,
@@ -131,10 +139,22 @@ if [ "${MAC_ON_DEMAND:-0}" = 1 ]; then
     }
     cmdline=${cmdline% macbox desktop}" desktop"
 fi
+if [ -z "${CMDLINE:-}" ]; then
+    [ "${SERIAL_CONSOLE:-1}" = 1 ] || cmdline=${cmdline/ console=ttyS0/}
+fi
 # Words appended to whichever command line was chosen above, e.g.
 # CMDLINE_EXTRA=mac_ram=32M for an SE/30 or IIcx in 24-bit mode with more
-# than 8 MB (Penguin sees only 8 MB there; patches/kernel/0091).
-[ -n "${CMDLINE_EXTRA:-}" ] && cmdline="$cmdline $CMDLINE_EXTRA"
+# than 8 MB (Penguin sees only 8 MB there; patches/kernel/0091), or panic=60.
+if [ -n "${CMDLINE_EXTRA:-}" ]; then
+    [[ $CMDLINE_EXTRA =~ ^[A-Za-z0-9_.=,:\ -]+$ ]] || { echo "make-hda: invalid CMDLINE_EXTRA" >&2; exit 1; }
+    cmdline="$cmdline $CMDLINE_EXTRA"
+fi
+if [ -n "${CARD:-}" ]; then
+    [[ $CARD =~ ^[A-Za-z0-9_-]{1,16}$ ]] || { echo "make-hda: invalid CARD" >&2; exit 1; }
+fi
+if [ -n "${OVERNIGHT:-}" ]; then
+    [ -f "$OVERNIGHT" ] || { echo "make-hda: no $OVERNIGHT" >&2; exit 1; }
+fi
 if [ -n "${PHOTOSHOP_MB:-}" ]; then
     [[ -n ${APPBASE:-} && $PHOTOSHOP_MB =~ ^[1-9][0-9]?$ && $PHOTOSHOP_MB -ge 8 ]] || {
         echo "make-hda: PHOTOSHOP_MB needs APPBASE and 8-99 MB" >&2; exit 1;
@@ -145,6 +165,7 @@ if [ -n "${OTBASE:-}" ]; then
     [ -f "$OTBASE" ] && [ -s "$OTBASE" ] || { echo "make-hda: invalid OTBASE" >&2; exit 1; }
     root_mb=${ROOT_MB:-$((root_mb + ($(wc -c < "$OTBASE") + 1048575) / 1048576 + 32))}
 fi
+echo "make-hda: command line: $cmdline"
 screen=${SCREEN:-640x480}
 e2fsck=${E2FSCK:-out/e2fsck/e2fsck}
 penguin=scripts/snow/penguin/Penguin-19.hqx
@@ -178,6 +199,7 @@ if [ "$root_name" != "Linux root" ]; then
 fi
 cp "$e2fsck" "$work/e2fsck"
 cp desktop/blue-ridge-{640,800}.idx "$work/"
+[ -z "${OVERNIGHT:-}" ] || cp "$OVERNIGHT" "$work/overnight.conf"
 if [ -n "${REMOTE_KEY:-}" ]; then
     ssh-keygen -lf "$REMOTE_KEY" >/dev/null
     awk 'NR != 1 || $1 != "ssh-ed25519" || $2 !~ /^[A-Za-z0-9+\/=]+$/ {exit 1}
@@ -209,7 +231,7 @@ fi
 cp -c "$bootvol" "$work/boot-mac.hfs" 2>/dev/null || cp "$bootvol" "$work/boot-mac.hfs"
 python3 scripts/application-icon.py "$work/application.rsrc" \
     "$work/otbase.dsk" "$work/appbase.dsk" "$work/boot-mac.hfs"
-docker run --rm -v "$work:/w" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
+docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
     -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
   mkdir /r && cd /r && gzip -dc /w/initrd.gz | cpio -idm --quiet
@@ -266,6 +288,16 @@ docker run --rm -v "$work:/w" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DE
   [ "$ROOTSHELL" = 1 ] || rm -f etc/rootshell
   [ -n "$RAMSIZE" ] && sed -i "s|^ramsize .*|ramsize $RAMSIZE|" etc/macbox/prefs
   printf "/dev/root\t/\text2\trw,noatime\t0 1\n" > etc/fstab
+  if [ -n "$CARD" ]; then
+    install -d -m 0755 etc/copland
+    printf "card=%s\n" "$CARD" > etc/copland/card
+    printf "%s\n" "$BUILD_ID" > etc/copland/build
+    chmod 0644 etc/copland/card etc/copland/build
+  fi
+  if [ -f /w/overnight.conf ]; then
+    install -d -m 0755 etc/copland
+    install -m 0600 -o 0 -g 0 /w/overnight.conf etc/copland/overnight.conf
+  fi
   if [ -f /w/authorized_keys ]; then
     install -m 755 /w/dropbearmulti usr/sbin/dropbear
     ln -s dropbear usr/sbin/dropbearkey
@@ -290,7 +322,7 @@ dd if=/dev/zero of="$work/boot.hfs" bs=1048576 count="$boot_mb" 2>/dev/null
 # The stock launcher recognizes the unique name. Keep the legacy name
 # for custom launchers that have their own volume lookup.
 boot_name="Linux Boot"
-if [ -z "${BOOTLINUX:-}" ] && [ "$root_name" != "Linux root" ]; then
+if { [ -z "${BOOTLINUX:-}" ] || [ "${BOOT_UNIQUE:-0}" = 1 ]; } && [ "$root_name" != "Linux root" ]; then
     boot_name="Linux Boot ${root_name#Copland-}"
 fi
 H hformat -l "$boot_name" "$work/boot.hfs" >/dev/null

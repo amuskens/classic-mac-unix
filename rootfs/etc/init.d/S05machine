@@ -1,0 +1,201 @@
+#!/bin/sh
+# Find out which Mac this disk booted on and adapt to it (docs/universal-image.md).
+#
+# One universal image boots the Quadra 610, the IIcx and the PowerBook Duo
+# 230. Nothing here is cached across boots: a card moved to another Mac is
+# detected again. Every boot writes
+#   /run/copland/machine      KEY=value: class, model, CPU, FPU, RAM, screen
+#   /run/copland/macbox.env   MacBox RAM caps for this machine (macbox-start,
+#                             macbox-app read it with awk, never source it)
+#   /run/copland/desk.env     desktop settings (S49desktop reads it)
+#   /var/lib/copland/machine.txt   the same record, kept on the disk
+# The first boot of a card (no /var/lib/copland/provisioned) also clears
+# what a card must not carry from its build or a previous machine.
+#
+# Never stops the boot and never turns a service off: every step's error
+# goes to /var/lib/copland/s05.log. "copland.noprovision" on the kernel
+# command line keeps only the detection (step 1).
+#
+# COPLAND_TEST_ROOT=DIR: read and write every path below DIR instead of /,
+# and leave the hostname alone (tools/overnight/test-s05.sh, on the build
+# host). Anyone who can set it at boot already controls the command line.
+umask 022
+T=${COPLAND_TEST_ROOT:-}
+run=$T/run/copland
+var=$T/var/lib/copland
+mkdir -p -m 0755 "$run" 2>/dev/null
+mkdir -p -m 0755 "$var" 2>/dev/null
+log=$var/s05.log
+[ -w "$var" ] || log=$run/s05.log
+note() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$log" 2>/dev/null; }
+cmdline=" $(cat $T/proc/cmdline) "
+
+# ------------------------------------------------------------- 1. detect
+model=$(sed -n 's/^Model:[[:space:]]*//p' $T/proc/hardware 2>/dev/null | head -1)
+cpu=$(awk '/^CPU:/ {print $2; exit}' $T/proc/cpuinfo 2>/dev/null)
+fpu=$(awk -F'\t+' '/^FPU:/ {print $2; exit}' $T/proc/cpuinfo 2>/dev/null)
+mmu=$(awk '/^MMU:/ {print $2; exit}' $T/proc/cpuinfo 2>/dev/null)
+mem=$(awk '/^MemTotal:/ {print int($2 / 1024); exit}' $T/proc/meminfo)
+fbsize=$(cat $T/sys/class/graphics/fb0/virtual_size 2>/dev/null | tr , x)
+fbbpp=$(cat $T/sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)
+fbname=$(cat $T/sys/class/graphics/fb0/name 2>/dev/null)
+case $model in
+    *"Quadra 610"*|*"Centris 610"*) class=q610;;
+    *IIcx*)                         class=iicx;;
+    *"PowerBook Duo 230"*)          class=duo230;;
+    *"PowerBook Duo"*)              class=duo;;
+    *)                              class=other;;
+esac
+case $cpu in 68030) cpuclass=030;; 68040) cpuclass=040;; *) cpuclass=unknown;; esac
+case $fpu in none*|'') hasfpu=no;; *) hasfpu=yes;; esac
+card=$(sed -n 's/^card=//p' $T/etc/copland/card 2>/dev/null | head -1)
+case $card in ''|*[!A-Za-z0-9_-]*) card=x;; esac
+
+# RAM caps by MemTotal, which is about 3.5 to 4 MB less than the RAM
+# installed (docs/universal-image.md, "MacBox sizing"): a 12 MB Duo has
+# about 8 MB, a 20 MB IIcx about 16 MB. Console 0 = no console Mac; an
+# empty value = the profile's own size. Stable per machine because the RAM
+# size is part of a snapshot's binding. macs_max 1: one Mac at a time
+# (macbox-app and macbox-start refuse a second). desk_index 0: no Finder
+# indexer (Finder search walks the folders instead). mac_services 0: no
+# print service or AppleTalk printers, which only Macs use: at about 8 MB
+# a Mac does not fit anyway (QEMU: 2.1 MB available with the desktop up,
+# a 2 MB Mac needs about 3.5 MB), and every page helps the desktop.
+console_ram= app_ram= idle_prepare=0 macs_max= desk_index=1 mac_services=1
+if [ -z "$mem" ]; then :
+elif [ "$mem" -le 12 ]; then console_ram=0 app_ram=2 macs_max=1 desk_index=0 mac_services=0
+elif [ "$mem" -le 24 ]; then console_ram=4 app_ram=2 macs_max=1
+elif [ "$mem" -le 56 ]; then console_ram=6
+else idle_prepare=1
+fi
+
+write_run() { # name: atomically replace $run/name with stdin
+    cat > "$run/.$1.new" && mv -f "$run/.$1.new" "$run/$1"
+}
+{
+    echo "CLASS=$class"
+    echo "MODEL=$(printf %s "$model" | tr -c 'A-Za-z0-9 ./_-' '_')"
+    echo "CPU=$cpuclass"
+    echo "MMU=$mmu"
+    echo "FPU=$hasfpu"
+    echo "FPU_TYPE=$(printf %s "$fpu" | tr -c 'A-Za-z0-9()_' '_')"
+    echo "MEM_MB=$mem"
+    echo "FB=$fbsize"
+    echo "FB_BPP=$fbbpp"
+    echo "FB_NAME=$(printf %s "$fbname" | tr -c 'A-Za-z0-9_' '_')"
+    echo "CARD=$card"
+} | write_run machine || note "cannot write $run/machine"
+{
+    echo "COPLAND_CLASS=$class"
+    echo "COPLAND_CPU=$cpuclass"
+    echo "COPLAND_CONSOLE_RAM=$console_ram"
+    echo "COPLAND_APP_RAM_MAX=$app_ram"
+    echo "COPLAND_IDLE_PREPARE=$idle_prepare"
+    echo "COPLAND_MACS_MAX=$macs_max"
+    echo "COPLAND_MAC_SERVICES=$mac_services"
+} | write_run macbox.env || note "cannot write $run/macbox.env"
+# 16 greys on the Duo's GSC panel: macfb does not set the grayscale flag
+# for it, so the desktop would use the 16-colour palette (docs/duo-230.md,
+# "Screen"). Deeper or 1-bit screens do not need it, and neither does a
+# monitor on a MiniDock: macfb names any Duo 230 screen outside NuBus slot
+# space "GSC", so the panel is told apart by its 640x400 size.
+# DESK_NO_INDEX=1: S49desktop leaves deskindex out of the session.
+{
+    case $class:$fbbpp:$fbname:$fbsize in duo*:4:GSC:640x400|duo*:8:GSC:640x400) echo "DESK_GRAYSCALE=1";; esac
+    [ "$desk_index" = 1 ] || echo "DESK_NO_INDEX=1"
+} | write_run desk.env || note "cannot write $run/desk.env"
+echo "  machine: $class ($model), $cpu, FPU $hasfpu, ${mem} MB, screen ${fbsize:-none}x${fbbpp:-?} ${fbname:-}"
+
+# Everything below writes the disk; with a read-only root there is nothing to do.
+if ! touch "$var/.rw" 2>/dev/null; then
+    note "root is read-only: detection only"
+    exit 0
+fi
+rm -f "$var/.rw"
+{
+    cat "$run/machine"
+    echo "KERNEL=$(uname -r)"
+    echo "CMDLINE=$(cat $T/proc/cmdline)"
+    echo "ROM_CKSUM=$(cksum < $T/etc/macbox/ROM 2>/dev/null | awk '{print $1 "/" $2}')"
+} > "$var/machine.txt.new" 2>/dev/null && mv -f "$var/machine.txt.new" "$var/machine.txt" ||
+    note "cannot write machine.txt"
+
+case $cmdline in *" copland.noprovision "*) note "copland.noprovision: skipping provisioning"; exit 0;; esac
+
+# ------------------------------------------------------------- 2. hostname
+# Only when nobody chose one (Sharing control panel writes /etc/hostname).
+# A name this script chose (recorded in $var/hostname.auto) follows the
+# card to another Mac; a name the owner chose stays.
+name=$class-$card
+[ "$class" = other ] && name=copland-$card
+cur=$(cat $T/etc/hostname 2>/dev/null)
+if [ -z "$cur" ] || { [ "$cur" = "$(cat "$var/hostname.auto" 2>/dev/null)" ] && [ "$cur" != "$name" ]; }; then
+    echo "$name" > $T/etc/hostname.new && mv -f $T/etc/hostname.new $T/etc/hostname &&
+        echo "$name" > "$var/hostname.auto" &&
+        { [ -n "$T" ] || hostname "$name"; } && note "hostname $name" || note "cannot set hostname"
+fi
+
+# ------------------------------------------------------ 3. first boot only
+if [ ! -e "$var/provisioned" ]; then
+    note "first boot of card $card on $class"
+    # Saved Wi-Fi networks and logs from wherever the image was made
+    # (/etc/copland/keep-wifi: the owner put profiles there on purpose)
+    [ -e $T/etc/copland/keep-wifi ] || rm -f $T/etc/bluescsi-wifi/* 2>/dev/null
+    find $T/var/log -maxdepth 1 -type f -exec rm -f {} + 2>/dev/null
+    # A host key copied with the image would be shared by every card
+    if [ -e $T/etc/remote/hostkey ] && [ "$(cat $T/etc/remote/hostkey.card 2>/dev/null)" != "$card" ]; then
+        rm -f $T/etc/remote/hostkey $T/etc/remote/hostkey.pub && note "removed a host key not made on this card"
+    fi
+    # The marker only after the deletions are on the disk: the root is
+    # ext2 without a journal, and a power cut may keep any subset of
+    # unsynced changes. Without the marker the next boot does it again.
+    sync
+    { date; echo "card=$card class=$class"; } > "$var/provisioned.new" 2>/dev/null &&
+        sync && mv -f "$var/provisioned.new" "$var/provisioned"
+    sync
+fi
+
+# ---------------------------------------------- 4. SSH host key, in advance
+# Ed25519 key generation is slow on a 68030. Make the key in the
+# background at low priority, so SSH (desk-ssh, or whatever starts
+# dropbear) finds one ready. Its fingerprint goes to the consoles and to
+# /var/lib/copland/hostkey.fp so the owner can check it before trusting SSH.
+keyfp() { /usr/sbin/dropbearkey -y -f "$1" 2>/dev/null | grep -i fingerprint | head -1; }
+# A power cut soon after a key was made can leave a file of the right size
+# with blocks that never reached the disk. dropbear cannot load it, and
+# desk-ssh never replaces a non-empty key: SSH would stay off for good.
+# Reading the key back is cheap (no key generation); a bad one is moved
+# aside so a new one is made.
+if [ -z "$T" ] && [ -x /usr/sbin/dropbearkey ] && [ -s /etc/remote/hostkey ] && [ -z "$(keyfp /etc/remote/hostkey)" ]; then
+    mv -f /etc/remote/hostkey /etc/remote/hostkey.bad && rm -f /etc/remote/hostkey.pub "$var/hostkey.fp" &&
+        note "host key unreadable (power cut?): moved to /etc/remote/hostkey.bad, making a new one"
+fi
+if [ -z "$T" ] && [ -d /etc/remote ] && [ -x /usr/sbin/dropbearkey ] && [ ! -s /etc/remote/hostkey ]; then
+    (
+        cd /etc/remote || exit 0
+        umask 077
+        rm -f hostkey.s05 hostkey.s05.pub
+        nice -n 19 /usr/sbin/dropbearkey -t ed25519 -f hostkey.s05 > /dev/null 2>&1 || exit 0
+        # On the disk before it takes the name dropbear loads
+        sync
+        # desk-ssh may have made one meanwhile; never replace it
+        if [ ! -s hostkey ]; then
+            mv hostkey.s05 hostkey
+            [ -f hostkey.s05.pub ] && mv hostkey.s05.pub hostkey.pub
+            echo "$card" > hostkey.card
+            chmod 644 hostkey.card hostkey.pub 2>/dev/null
+        fi
+        rm -f hostkey.s05 hostkey.s05.pub
+        sync
+        # The fingerprint of the key that is in place, whoever made it
+        fp=$(keyfp hostkey)
+        [ -n "$fp" ] || exit 0
+        echo "$fp" > "$var/hostkey.fp" && chmod 0644 "$var/hostkey.fp"
+        # every console, through the kernel log (opening /dev/ttyS0 can block)
+        echo "<5>copland: SSH host key $fp" > /dev/kmsg 2>/dev/null
+    ) < /dev/null > /dev/null 2>&1 &
+elif [ -z "$T" ] && [ -s /etc/remote/hostkey ] && [ ! -s "$var/hostkey.fp" ] && [ -x /usr/sbin/dropbearkey ]; then
+    keyfp /etc/remote/hostkey > "$var/hostkey.fp"
+    chmod 0644 "$var/hostkey.fp" 2>/dev/null
+fi
+exit 0

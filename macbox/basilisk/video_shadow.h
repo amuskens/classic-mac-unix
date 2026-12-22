@@ -23,8 +23,10 @@ struct shadow_surface {
 // thread. background (may be NULL): true while nobody is looking, for a
 // slower refresh. Returns false, leaving modes alone, if the surface cannot
 // take lower depths; the Mac then has its one mode as before.
+// page_offset: where in its page the shadow screen starts (< 4096), to
+// match a frame buffer the Mac may later draw into directly.
 bool ShadowInit(const shadow_surface &s, const video_mode &native, vector<video_mode> &modes,
-                bool (*background)(void));
+                bool (*background)(void), unsigned page_offset = 0);
 
 // monitor_desc::switch_to_current_mode(): start or stop the shadow for this
 // mode. Returns the Mac frame base (the shadow, or the surface at native);

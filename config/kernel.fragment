@@ -16,6 +16,9 @@ CONFIG_ADVANCED=n
 
 # --- Core ---
 CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+# Scheduler and timekeeping at -O2 all the same (patch 0115): +74 KB, about
+# +20% MacBox CPU score on a 68030. Set =n to build them -Os as well.
+CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE=y
 CONFIG_MULTIUSER=y
 CONFIG_SYSVIPC=y
 CONFIG_POSIX_TIMERS=y
@@ -87,6 +90,10 @@ CONFIG_ADB=y
 CONFIG_ADB_MACII=y
 CONFIG_ADB_IOP=y
 CONFIG_ADB_CUDA=y
+# PowerBook Duo 210-280 and PowerBook 190/5300 class (PMU "PB2"): keyboard,
+# trackball, clock, PRAM and power off (docs/duo-230.md). find_via_pmu()
+# accepts only MAC_ADB_PB2 models; on the Quadra and IIcx it does nothing.
+CONFIG_ADB_PMU=y
 CONFIG_INPUT_ADBHID=y
 CONFIG_MAC_EMUMOUSEBTN=y
 
@@ -145,6 +152,11 @@ CONFIG_FUSE_FS=y
 
 # --- macbox: A-line/SR fast path (patches/kernel/, docs/kernel-personality.md) ---
 CONFIG_M68K_MACOS_PERSONALITY=y
+# 68040 Macs: kernel TT window (boot with m68k_ktt=wt) and the MacBox TT
+# window (boot with macbox_tt=16M@16M); both do nothing without the
+# parameter (patches 0101, 0102, docs/quadra-mmu.md)
+CONFIG_M68K_MAC_040_KERNEL_TT=y
+CONFIG_M68K_MACBOX_TT=y
 
 # --- Memory cuts for 10 MB machines (LC II: 68030, no FPU, 10 MB) ---
 # Smaller kernel hash tables and allocator; see docs/disk-boot.md for numbers.
