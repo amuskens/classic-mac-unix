@@ -162,10 +162,15 @@ key has (`mount_granted_places` in `server.c`).
 * **Folders, not volumes.** ExtFS shows one volume, so a granted place is
   a folder on the Unix volume. Separate volume icons on the Mac's desktop
   need more than one ExtFS volume.
-* **Customised dialogs keep the Mac's look.** Applications with their
-  own dialog items keep the Mac's dialog (step 3 in
-  native-file-dialogs.md). There a place is reached through
-  `Unix:Volumes`, and the question comes when it is opened.
+* **Customised dialogs keep the Mac's look**, but for the applications
+  on the tried list (Photoshop; see native-file-dialogs.md). In the
+  Mac's dialog a place is reached through `Unix:Volumes`, and the
+  question comes when it is opened.
+* **A move into or out of a place is a copy.** A place is another Linux
+  mount inside the one Mac volume. When the Mac moves a file across it
+  (Photoshop saves to `Temporary Items` and moves the result), ExtFS
+  copies the file and removes the original. A folder is not moved across
+  (the Mac gets an error), and a large file takes as long as a copy.
 * **Any program on the Mac can bring the question**, not only a dialog
   the user opened: the Finder when a folder window of `Volumes` is opened
   in list view with a place expanded, or a search. The question names

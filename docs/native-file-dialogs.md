@@ -214,6 +214,26 @@ volumes. `afpd` would check Linux permissions outside the Mac's sandbox.
   and `afpd` on the same 25 MHz 68030. Keep ExtFS for `~/Mac` and measure
   AFP on the IIcx and LC II before moving anything else to it.
 
+## Customised dialogs of applications that were tried
+
+`CustomGetFile` and `CustomPutFile`, and plain calls with a file filter
+or a dialog hook, keep the Mac's dialog, because the application's code
+runs in it. For an application on a short list they go to the desktop's
+dialog all the same, and that code is **not run**:
+
+* The list is by creator. Built in: `8BIM`, Adobe Photoshop (3.0.4
+  tried). More go in `/etc/macbox/native-custom-dialogs` (root's file,
+  four characters at the start of each line). macbox finds the running
+  application's creator from the file `CurApRefNum` has open.
+* What is lost is whatever the application added to the dialog. In
+  Photoshop's Open that is Find, Show All Files and the format line: the
+  desktop lists every file, and Photoshop works out the format when it
+  opens one. In Save As it is the **Format menu**: the file is saved in
+  the format Photoshop proposes (Photoshop 3.0 for a new document).
+  Save a Copy and the other formats need step 3.
+* An application whose hook does more than that (a "Select Folder"
+  button in an installer) must stay off the list.
+
 ## Step 3 (planned): customised dialogs, by proxy
 
 The custom calls name a `DLOG`/`DITL` in the application. The first items
