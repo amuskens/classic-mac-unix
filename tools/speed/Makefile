@@ -2,7 +2,8 @@
 # poll rules (macbox/basilisk/tick_clock.h, background.h, audio_pace.h,
 # macbox/bluescsi_poll.h), speedprobe's ATC layout (macbox/speedprobe_atc.h)
 # and the range logic of the kernel's Mac cache push (patches/kernel/0100,
-# kflush-test.c).
+# kflush-test.c), and snow-bench's scored window and cycle ledger
+# (ledger-test.py).
 # make -C tools/speed test
 OBJ ?= ../../out/host-speed-tests
 
@@ -19,3 +20,4 @@ test:
 	$(OBJ)/wifi-poll-test
 	$(OBJ)/atc-walk-test
 	$(OBJ)/kflush-test
+	python3 ledger-test.py
