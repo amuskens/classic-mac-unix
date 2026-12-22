@@ -399,6 +399,37 @@ On the Quicksilver with the current kernel `kvm-smoke` fails the four
 new cases, as expected. The patched kernel has not yet run on the
 Quicksilver. Boot the rebuilt disc and run `kvm-smoke` first.
 
+`kvm-pr-fewer-exits.patch` goes on top and removes exits that need no
+work from the host.
+
+* KVM cleared all 16 shadow segment registers whenever the guest changed
+  MSR PR, IR or DR, which the nanokernel does on every exception and rfi.
+  Each segment touched afterwards cost an exit. KVM now keeps one set for
+  each of the eight modes and swaps them. A guest mtsr or mtsrin drops
+  that segment from every set, and a flush of the VSID pool drops them
+  all. A guest with the magic page still starts each mode empty.
+* Every BAT write flushed all shadow pages and segments. KVM now ignores
+  a write of the same value and flushes only pages in the old and new
+  block.
+* After an emulated rfi, mtmsr, mtspr, mtsr or tlbie, or an mfspr into
+  r0 to r13, KVM no longer reloads r14 to r31. This saves loads, not
+  exits.
+
+`kvm-smoke` checks values read through the page table and BATs while it
+switches modes, writes segment registers in one mode and uses them in
+another, and rewrites BATs as the nanokernel does. It prints KVM exit
+counters per loop iteration. Nested on Homebrew QEMU 11.1.2 (`-M
+mac99,via=pmu -cpu G4`), all cases passed with and without the patch:
+
+| Exits per iteration | Without | With |
+|---|---:|---:|
+| Mode switches: all / storage faults | 10.1 / 4 | 6.1 / 0 |
+| Segment register in another mode: all / storage faults | 6.1 / 2 | 5.1 / 1 |
+| BAT rewrites: all / storage / instruction faults | 51.7 / 18 / 21 | 16.2 / 4 / 0 |
+
+Exit counts carry over to the G4; nested timings do not. The patch has
+not yet run on the Quicksilver, so its effect on MacBench is unmeasured.
+
 A machine state saved by QEMU under KVM restored in 12 seconds on the
 Quicksilver and the guest carried on. The launcher restores a state named
 `kvm` from `out/powerpc-lab/photoshop5/92kvm` when the build finds that

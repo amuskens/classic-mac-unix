@@ -1,0 +1,318 @@
+--- a/arch/powerpc/include/asm/kvm_book3s.h
++++ b/arch/powerpc/include/asm/kvm_book3s.h
+@@ -116,6 +116,8 @@
+ #ifdef CONFIG_PPC_BOOK3S_32
+ 	u32 vsid_pool[VSID_POOL_SIZE];
+ 	u32 vsid_next;
++	/* Shadow segment registers of each PR/IR/DR mode not running now */
++	u32 sr_cache[8][16];
+ #else
+ 	u64 proto_vsid_first;
+ 	u64 proto_vsid_max;
+@@ -147,6 +149,8 @@
+ extern void kvmppc_mmu_pte_flush(struct kvm_vcpu *vcpu, ulong ea, ulong ea_mask);
+ extern void kvmppc_mmu_pte_vflush(struct kvm_vcpu *vcpu, u64 vp, u64 vp_mask);
+ extern void kvmppc_mmu_pte_pflush(struct kvm_vcpu *vcpu, ulong pa_start, ulong pa_end);
++extern void kvmppc_mmu_pte_flush_range(struct kvm_vcpu *vcpu, ulong ea_first,
++				       ulong ea_last);
+ extern void kvmppc_set_msr(struct kvm_vcpu *vcpu, u64 new_msr);
+ extern void kvmppc_mmu_book3s_64_init(struct kvm_vcpu *vcpu);
+ extern void kvmppc_mmu_book3s_32_init(struct kvm_vcpu *vcpu);
+@@ -157,6 +161,13 @@
+ extern int kvmppc_mmu_map_segment(struct kvm_vcpu *vcpu, ulong eaddr);
+ extern void kvmppc_mmu_flush_segment(struct kvm_vcpu *vcpu, ulong eaddr, ulong seg_size);
+ extern void kvmppc_mmu_flush_segments(struct kvm_vcpu *vcpu);
++#ifdef CONFIG_PPC_BOOK3S_32
++extern void kvmppc_mmu_forget_segment(struct kvm_vcpu *vcpu, int esid);
++extern void kvmppc_mmu_switch_segments(struct kvm_vcpu *vcpu, ulong old_msr,
++				       ulong new_msr);
++#else
++static inline void kvmppc_mmu_forget_segment(struct kvm_vcpu *vcpu, int esid) {}
++#endif
+ extern int kvmppc_book3s_hv_page_fault(struct kvm_vcpu *vcpu,
+ 			unsigned long addr, unsigned long status);
+ extern long kvmppc_hv_find_lock_hpte(struct kvm *kvm, gva_t eaddr,
+--- a/arch/powerpc/kvm/book3s.h
++++ b/arch/powerpc/kvm/book3s.h
+@@ -21,6 +21,7 @@
+ 					int sprn, ulong spr_val);
+ extern int kvmppc_core_emulate_mfspr_pr(struct kvm_vcpu *vcpu,
+ 					int sprn, ulong *spr_val);
++extern bool kvmppc_inst_may_write_nvgpr_pr(struct kvm_vcpu *vcpu, u32 inst);
+ extern int kvmppc_book3s_init_pr(void);
+ void kvmppc_book3s_exit_pr(void);
+ extern int kvmppc_handle_exit_pr(struct kvm_vcpu *vcpu, unsigned int exit_nr);
+--- a/arch/powerpc/kvm/book3s_32_mmu.c
++++ b/arch/powerpc/kvm/book3s_32_mmu.c
+@@ -332,6 +332,7 @@
+ 					ulong value)
+ {
+ 	kvmppc_set_sr(vcpu, srnum, value);
++	kvmppc_mmu_forget_segment(vcpu, srnum);
+ 	kvmppc_mmu_map_segment(vcpu, srnum << SID_SHIFT);
+ }
+ 
+--- a/arch/powerpc/kvm/book3s_32_mmu_host.c
++++ b/arch/powerpc/kvm/book3s_32_mmu_host.c
+@@ -140,6 +140,7 @@
+ 	bool primary = false;
+ 	bool evict = false;
+ 	struct hpte_cache *pte;
++	struct kvmppc_book3s_shadow_vcpu *svcpu;
+ 	int r = 0;
+ 	bool writable;
+ 
+@@ -163,6 +164,16 @@
+ 	BUG_ON(!map);
+ 
+ 	vsid = map->host_vsid;
++
++	/*
++	 * Point the segment at the VSID we map under. It can still hold a
++	 * host VSID that the sid map gave up when another key took its
++	 * slot, and then the guest would fault on this page forever.
++	 */
++	svcpu = svcpu_get(vcpu);
++	svcpu->sr[eaddr >> SID_SHIFT] = vsid | SR_KP;
++	svcpu_put(svcpu);
++
+ 	vpn = (vsid << (SID_SHIFT - VPN_SHIFT)) |
+ 		((eaddr & ~ESID_MASK) >> VPN_SHIFT);
+ next_pteg:
+@@ -333,14 +344,65 @@
+ {
+ 	int i;
+ 	struct kvmppc_book3s_shadow_vcpu *svcpu = svcpu_get(vcpu);
++	struct kvmppc_vcpu_book3s *vcpu3s = to_book3s(vcpu);
+ 
+ 	dprintk_sr("MMU: flushing all segments (%d)\n", ARRAY_SIZE(svcpu->sr));
+ 	for (i = 0; i < ARRAY_SIZE(svcpu->sr); i++)
+ 		svcpu->sr[i] = SR_INVALID;
++
++	/* The VSIDs may be handed out again, so forget the other modes too. */
++	memset32(&vcpu3s->sr_cache[0][0], SR_INVALID,
++		 sizeof(vcpu3s->sr_cache) / sizeof(u32));
+ 
+ 	svcpu_put(svcpu);
+ }
+ 
++/* The index of a guest mode in sr_cache: PR, IR and DR as three bits. */
++static int kvmppc_sr_mode(ulong msr)
++{
++	return (msr & MSR_PR ? 4 : 0) | (msr & MSR_IR ? 2 : 0) |
++	       (msr & MSR_DR ? 1 : 0);
++}
++
++/*
++ * The guest wrote segment register esid. Drop what the modes that are not
++ * running cached for it. The running mode remaps it in mtsrin.
++ */
++void kvmppc_mmu_forget_segment(struct kvm_vcpu *vcpu, int esid)
++{
++	struct kvmppc_vcpu_book3s *vcpu3s = to_book3s(vcpu);
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(vcpu3s->sr_cache); i++)
++		vcpu3s->sr_cache[i][esid] = SR_INVALID;
++}
++
++/*
++ * The guest changed MSR PR, IR or DR. Each mode looks up its segments
++ * under its own keys (see esid_to_vsid), so the shadow segments of the mode
++ * being left stay valid for when the guest comes back to it. Keep them and
++ * bring back those of the new mode, instead of refaulting every segment
++ * after each exception and rfi.
++ *
++ * A cached segment stays right because a key keeps its host VSID until the
++ * VSID pool is flushed (kvmppc_mmu_flush_segments forgets every mode), the
++ * guest segment registers only change through mtsrin (which forgets that
++ * segment in every mode) and BATs do not take part in the key.
++ */
++void kvmppc_mmu_switch_segments(struct kvm_vcpu *vcpu, ulong old_msr,
++				ulong new_msr)
++{
++	struct kvmppc_book3s_shadow_vcpu *svcpu = svcpu_get(vcpu);
++	struct kvmppc_vcpu_book3s *vcpu3s = to_book3s(vcpu);
++
++	memcpy(vcpu3s->sr_cache[kvmppc_sr_mode(old_msr)], svcpu->sr,
++	       sizeof(svcpu->sr));
++	memcpy(svcpu->sr, vcpu3s->sr_cache[kvmppc_sr_mode(new_msr)],
++	       sizeof(svcpu->sr));
++
++	svcpu_put(svcpu);
++}
++
+ void kvmppc_mmu_destroy_pr(struct kvm_vcpu *vcpu)
+ {
+ 	int i;
+@@ -373,6 +435,9 @@
+ 
+ 	vcpu3s->vsid_next = 0;
+ 
++	/* Start every mode with empty segments, not host VSID 0. */
++	kvmppc_mmu_flush_segments(vcpu);
++
+ 	/* Remember where the HTAB is */
+ 	asm ( "mfsdr1 %0" : "=r"(sdr1) );
+ 	htabmask = ((sdr1 & 0x1FF) << 16) | 0xFFC0;
+--- a/arch/powerpc/kvm/book3s_emulate.c
++++ b/arch/powerpc/kvm/book3s_emulate.c
+@@ -648,6 +648,19 @@
+ 		bat->pp = val & 3;
+ 		bat->raw = (bat->raw & 0x00000000ffffffffULL) | ((u64)val << 32);
+ 	}
++}
++
++/*
++ * Drop the shadow mappings a BAT translates or covers, so that pages it
++ * now claims stop using the page table and pages it gave up stop using it.
++ * A BAT that matches in neither privilege state covers nothing.
++ */
++static void kvmppc_flush_bat(struct kvm_vcpu *vcpu, const struct kvmppc_bat *bat)
++{
++	u32 first = bat->bepi & bat->bepi_mask;
++
++	if (bat->vs || bat->vp)
++		kvmppc_mmu_pte_flush_range(vcpu, first, first | ~bat->bepi_mask);
+ }
+ 
+ static struct kvmppc_bat *kvmppc_find_bat(struct kvm_vcpu *vcpu, int sprn)
+@@ -700,12 +713,20 @@
+ 	case SPRN_DBAT4U ... SPRN_DBAT7L:
+ 	{
+ 		struct kvmppc_bat *bat = kvmppc_find_bat(vcpu, sprn);
++		struct kvmppc_bat old = *bat;
+ 
+ 		kvmppc_set_bat(vcpu, bat, !(sprn % 2), (u32)spr_val);
+-		/* BAT writes happen so rarely that we're ok to flush
+-		 * everything here */
+-		kvmppc_mmu_pte_flush(vcpu, 0, 0);
+-		kvmppc_mmu_flush_segments(vcpu);
++		if (bat->raw == old.raw)
++			break;
++		/*
++		 * Only shadow mappings inside the old or the new block can
++		 * change. Segments are looked up without the BATs, so they
++		 * stay.
++		 */
++		kvmppc_flush_bat(vcpu, &old);
++		if (bat->bepi != old.bepi || bat->bepi_mask != old.bepi_mask ||
++		    (!old.vs && !old.vp))
++			kvmppc_flush_bat(vcpu, bat);
+ 		break;
+ 	}
+ 	case SPRN_HID0:
+@@ -1056,6 +1077,49 @@
+ u32 kvmppc_alignment_dsisr(struct kvm_vcpu *vcpu, unsigned int inst)
+ {
+ 	return make_dsisr(inst);
++}
++
++/*
++ * A lightweight return to the guest keeps r14-r31 in the host registers,
++ * which still hold the guest values from the exit. Say whether the
++ * instruction just emulated may have written one of them, so that they
++ * have to be reloaded from the vcpu.
++ */
++bool kvmppc_inst_may_write_nvgpr_pr(struct kvm_vcpu *vcpu, u32 inst)
++{
++	if (!IS_ENABLED(CONFIG_PPC_BOOK3S_32) ||
++	    (vcpu->arch.hflags & BOOK3S_HFLAG_PAIRED_SINGLE))
++		return true;
++
++	switch (get_op(inst)) {
++	case 19:
++		switch (get_xop(inst)) {
++		case OP_19_XOP_RFI:
++			return false;
++		}
++		break;
++	case 31:
++		switch (get_xop(inst)) {
++		case OP_31_XOP_MFMSR:
++		case OP_31_XOP_MFSR:
++		case OP_31_XOP_MFSRIN:
++		case OP_31_XOP_MFSPR:
++			return get_rt(inst) >= 14;
++		case OP_31_XOP_MTMSR:
++		case OP_31_XOP_MTSR:
++		case OP_31_XOP_MTSRIN:
++		case OP_31_XOP_MTSPR:
++		case OP_31_XOP_TLBIE:
++		case OP_31_XOP_TLBSYNC:
++		case OP_31_XOP_EIOIO:
++		case OP_31_XOP_DCBA:
++		case OP_31_XOP_DCBZ:
++			return false;
++		}
++		break;
++	}
++
++	return true;
+ }
+ 
+ ulong kvmppc_alignment_dar(struct kvm_vcpu *vcpu, unsigned int inst)
+--- a/arch/powerpc/kvm/book3s_mmu_hpte.c
++++ b/arch/powerpc/kvm/book3s_mmu_hpte.c
+@@ -311,6 +311,29 @@
+ 	rcu_read_unlock();
+ }
+ 
++/* Flush the shadow mappings of guest effective addresses ea_first..ea_last. */
++void kvmppc_mmu_pte_flush_range(struct kvm_vcpu *vcpu, ulong ea_first,
++				ulong ea_last)
++{
++	struct kvmppc_vcpu_book3s *vcpu3s = to_book3s(vcpu);
++	struct hpte_cache *pte;
++	int i;
++
++	trace_kvm_book3s_mmu_flush("r", vcpu, ea_first, ea_last);
++
++	rcu_read_lock();
++
++	for (i = 0; i < HPTEG_HASH_NUM_VPTE_LONG; i++) {
++		struct hlist_head *list = &vcpu3s->hpte_hash_vpte_long[i];
++
++		hlist_for_each_entry_rcu(pte, list, list_vpte_long)
++			if (pte->pte.eaddr - ea_first <= ea_last - ea_first)
++				invalidate_pte(vcpu, pte);
++	}
++
++	rcu_read_unlock();
++}
++
+ struct hpte_cache *kvmppc_mmu_hpte_cache_next(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvmppc_vcpu_book3s *vcpu3s = to_book3s(vcpu);
+--- a/arch/powerpc/kvm/book3s_pr.c
++++ b/arch/powerpc/kvm/book3s_pr.c
+@@ -508,6 +508,17 @@
+ 
+ 	if ((kvmppc_get_msr(vcpu) & (MSR_PR|MSR_IR|MSR_DR)) !=
+ 		   (old_msr & (MSR_PR|MSR_IR|MSR_DR))) {
++#ifdef CONFIG_PPC_BOOK3S_32
++		/*
++		 * Keep the segments of the old mode for when the guest
++		 * returns to it. A guest with the magic page can write its
++		 * segment registers without an exit, so it starts empty.
++		 */
++		if (!vcpu->arch.magic_page_pa)
++			kvmppc_mmu_switch_segments(vcpu, old_msr,
++						   kvmppc_get_msr(vcpu));
++		else
++#endif
+ 		kvmppc_mmu_flush_segments(vcpu);
+ 		kvmppc_mmu_map_segment(vcpu, kvmppc_get_pc(vcpu));
+ 
+@@ -1107,7 +1118,10 @@
+ 	er = kvmppc_emulate_instruction(vcpu);
+ 	switch (er) {
+ 	case EMULATE_DONE:
+-		r = RESUME_GUEST_NV;
++		if (kvmppc_inst_may_write_nvgpr_pr(vcpu, ppc_inst_val(last_inst)))
++			r = RESUME_GUEST_NV;
++		else
++			r = RESUME_GUEST;
+ 		break;
+ 	case EMULATE_AGAIN:
+ 		r = RESUME_GUEST;
