@@ -6,8 +6,9 @@ document that Preview can read when no application has been chosen for
 that kind of file, and Quick Look uses the same code to show the file in
 its floating window.
 
-This page covers what is built (pictures, and the text of word processor
-documents) and the plan for the rest: PDF.
+This page covers what is built (pictures, the text of word processor
+documents, and PDF pages with their text in the desktop's font) and what
+is still to do.
 
 ## Using it
 
@@ -39,6 +40,18 @@ selection, and use **Edit > Select All** and **Copy** (Command-A,
 Command-C) to take it to another application. The toolbar says "Text
 only" as a reminder that fonts, pictures and page layout are not shown.
 Quick Look shows the start of the text on a sheet.
+
+A PDF opens a page at a time, fitted to the window. **<** and **>**,
+the Left and Right arrows, and Page Up and Page Down at the top or the
+end of a page turn the pages. Zooming draws the page again at the new
+size, so it stays sharp; the window says "Drawing page..." while it
+does. Lines, shapes and pictures are drawn as the file has them. Text is
+drawn in the desktop's own font, each word stretched into the place and
+size the file gives it: the page looks right and can be read, but not in
+its typefaces. Words whose letters the file does not identify show as
+gray bars. The toolbar says "Not all is shown" when a page has something
+Preview left out (a blend of colours, or a picture in a format it cannot
+read, which shows as a pale gray box). Text cannot be selected yet.
 
 To use Preview for a kind of file that opens elsewhere, or to stop using
 it, select a document, press Command-I and choose under **Open with**
@@ -88,6 +101,32 @@ accent (Dvořák becomes Dvorák), and anything else outside it shows as
 wrong. Without the Mac's ROM fonts the desktop font is ASCII only, and
 accented letters are shown without their accents.
 
+### PDF
+
+Recognised by `%PDF-` near the start of the file.
+
+| part | what is read |
+|---|---|
+| file structure | cross-reference tables and streams, object streams, updates appended to a file, files for both old and new readers; a file whose table is wrong or missing is searched for its objects |
+| filters | Flate and LZW with PNG and TIFF predictors, ASCII85, ASCIIHex, RunLength; several in a row |
+| pages | the page tree with inherited boxes and resources, the crop box, rotation |
+| paths | lines, curves and rectangles, filled (both rules) and stroked, with smoothed edges; clipping to the box of the clip path |
+| colour | gray, RGB and CMYK, ICC-based and calibrated spaces by their number of components, indexed images, a tint for separations; fill opacity |
+| images | 1 to 16 bits; JPEG (`DCTDecode`) through the JPEG decoder; stencil masks, soft masks, inline images; any placement, including turned and mirrored |
+| text | all text operators; fonts of one-byte codes with their encoding and `Differences`, fonts of two-byte codes with a `ToUnicode` map; widths from the file, or built in for Helvetica, Times and Courier |
+| forms | form XObjects, nested |
+
+Left out: encrypted files (a message says so, also for the many that
+need no password); the outlines of embedded fonts, so every font is
+shown as the desktop's; italics; text in fonts that give no way to tell
+their letters (gray bars); axial, radial and mesh shadings and tiling
+patterns (a pattern fill is mid gray); JPEG 2000, JBIG2 and fax images
+(pale gray boxes); clip paths that are not rectangles (their box is
+used); dashes and line joins (lines are solid with square ends);
+blend modes and transparency groups; annotations, form fields and
+links; selecting and copying text. Widths of the bold and italic
+standard fonts are taken from the regular ones.
+
 ## How it works
 
 | piece | where |
@@ -97,8 +136,10 @@ accented letters are shown without their accents.
 | storing, reducing and drawing pictures | `desktop/src/pic.c`, `pic.h` |
 | decoders | `pic_png.c`, `pic_jpeg.c`, `pic_formats.c`, `inflate.c`, `lzw.c` |
 | the text of documents: RTF, OLE and Word, zip and XML | `desktop/src/doc.c`, `doc.h` |
+| PDF: objects, tables, filters, page tree | `desktop/src/pdf.c`, `pdf.h` |
+| PDF: drawing a page (paths, images, text, fonts) | `desktop/src/pdf_page.c` |
 | Finder: which files open in Preview, Quick Look's child process | `finder.c` (`open_item`), `finder_open.h`, `finder_modern.h` |
-| tests | `src/test_pic.c`, `src/test_preview.c`, `src/test_doc.c`, `tests/pics/` (made by `tools/mkpics.py`), `tests/docs/` (made by `tools/mkdocs.sh`), `tools/desktop/preview-test.py` |
+| tests | `src/test_pic.c`, `src/test_preview.c`, `src/test_doc.c`, `tests/pics/` (made by `tools/mkpics.py`), `tests/docs/` (made by `tools/mkdocs.sh`), `src/test_pdf.c`, `tests/pdfs/` (made by `tools/mkpdfs.py`), `tools/desktop/preview-test.py` |
 
 **Memory.** The file is mapped, not read, so its pages can be dropped
 again. A decoder hands rows to a sink that stores one byte a pixel for a
@@ -128,6 +169,23 @@ the width or the text size lays it out again and keeps the line at the
 top in view. Scrolling moves pixels as for pictures. Quick Look reads at
 most 6000 characters and 512 KiB of XML.
 
+**PDF.** Objects are not copied out of the file. An object is a pointer
+into the mapped file (or into an unpacked object stream), and a
+dictionary is searched in place each time an entry is wanted, so a large
+file costs its table of object positions (12 bytes an object) and the
+object streams that were needed. A page is drawn into a stored picture
+(RGB565, or one byte a pixel on a gray screen) at the size it is shown,
+and the picture viewer scrolls and dithers it like any other. If that
+size does not fit the memory allowance the page is drawn smaller and
+shown enlarged. Paths are filled a pixel row at a time from four sample
+rows, with the exact share of each pixel a span covers across. Images go
+through the same sink as picture files, so a scan much larger than the
+window is reduced as it is read and never held whole; a JPEG is reduced
+in its inverse transform. Text is collected a word at a time, drawn with
+the desktop font into a small bitmap, and that bitmap is placed with the
+text matrix like a one-bit image, four samples a pixel. Numbers are
+16.16 fixed point in page units and 24.8 in pixels.
+
 **Drawing.** Colour pictures are dithered to the palette's 6×6×6 cube and
 gray ones to its sixteen grays with an 8×8 ordered matrix fixed to the
 picture. On a gray or black-and-white screen everything is drawn in grays
@@ -141,8 +199,8 @@ drawn from a reduced copy so that it is averaged, not sampled.
 the end of the file and stops at the first thing it cannot use.
 `make -C desktop test-preview-asan` runs the tests with the address and
 undefined-behaviour sanitizers; `test_pic` decodes 300 damaged variants
-of each of its 39 pictures and `test_doc` reads 400 of each of 11
-documents. Preview runs as the session's user in its own
+of each of its 39 pictures, `test_doc` reads 400 of each of 11
+documents, and `test_pdf` opens and draws 400 of each of 6 PDFs. Preview runs as the session's user in its own
 process. Quick Look does not decode in Finder: it forks a child that
 draws into a buffer and writes it to a pipe, with a two-minute limit, so
 a file that crashes or stalls a decoder leaves Finder showing the icon
@@ -153,9 +211,9 @@ No floating point is used (the LC II and Duo 230 have no FPU).
 ## Tests
 
 ```sh
-make -C desktop test                      # includes test_pic, test_preview and test_doc
-make -C desktop test-preview-asan         # the same three with sanitizers
-python3 tools/desktop/preview-test.py     # QEMU q800, 640x480x8: Quick Look, open, zoom, turn, close, a .docx
+make -C desktop test                      # includes test_pic, test_preview, test_doc and test_pdf
+make -C desktop test-preview-asan         # the same four with sanitizers
+python3 tools/desktop/preview-test.py     # QEMU q800, 640x480x8: Quick Look, open, zoom, turn, close, a .docx, PDFs
 ```
 
 The QEMU test needs `out/vmlinux`, `out/initramfs.cpio.gz`,
@@ -173,19 +231,25 @@ no Word 6 or 95 file at all, has been tried yet.
 Not measured yet: decoding times on a real 68030 or 68040. QEMU says
 nothing about them.
 
+The test PDFs are written object by object by `tools/mkpdfs.py`, one
+small file for each way of storing things, and `test_pdf` checks pixels
+at known places. While writing the renderer its output was compared with
+poppler's `pdftoppm` for those files and for PDFs that came with macOS
+and other installed applications, and 300 of those were drawn without a
+crash or a hang (150 under the sanitizers). None of those files are in
+the repository.
+
 ## Plan
 
 1. **Pictures** (built).
 2. **Word processor documents** (built, text only). Still to do: italic
    and bold from the style tables of `.doc` and `.odt`, space between
    paragraphs, Word for Macintosh 5.1 files, other code pages.
-3. **PDF**: an integer-only renderer for the common subset: cross-reference
-   tables and streams, Flate, LZW, ASCII and run-length filters, DCT images
-   through the JPEG decoder, paths, images and text. Text is drawn first
-   with the desktop's fonts at the positions and widths the PDF gives
-   (which is all that can be done for the 14 standard fonts that
-   `macprintd` writes without embedding them), then with embedded TrueType
-   and Type 1C outlines. Encrypted files, JBIG2 and JPEG 2000 are left out.
+3. **PDF** (built: structure, paths, images, text in the desktop's
+   font). Still to do, most useful first: the outlines of embedded
+   TrueType and Type 1C fonts, so that pages look like themselves;
+   selecting and copying text; standard encryption with an empty
+   password; shadings; clip paths of any shape; fax and JBIG2 scans.
 4. Later: copy a picture to the clipboard as PICT; print through
    `macprintd`; PICT drawing commands; a seccomp filter for Quick Look's
    child and for Preview once the file and the desktop socket are open;

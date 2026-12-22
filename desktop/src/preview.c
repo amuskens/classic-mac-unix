@@ -28,7 +28,11 @@ int preview_kind(const uint8_t *d, size_t n, const char *name, const char *macty
 {
 	int pic = pic_sniff(d, n, name, mactype), doc = pic ? 0 : doc_sniff(d, n, name, mactype);
 	if (sub) *sub = pic ? pic : doc;
-	return pic ? PV_PICTURE : doc ? PV_TEXT : PV_NONE;
+	if (pic || doc) return pic ? PV_PICTURE : PV_TEXT;
+	/* A PDF may have a few bytes before its header. */
+	for (size_t i = 0; i + 5 <= n && i < 512; i++)
+		if (d[i] == '%' && !memcmp(d + i, "%PDF-", 5)) return PV_PDF;
+	return PV_NONE;
 }
 
 int preview_file_kind(const char *path, const char *mactype)
@@ -50,7 +54,8 @@ const char *preview_kind_name(const char *path, const char *mactype)
 	ssize_t n = read(fd, head, sizeof head);
 	close(fd);
 	if (n <= 0) return "";
-	return preview_kind(head, n, path, mactype, &sub) == PV_TEXT ? doc_kind_name(sub) : pic_kind_name(sub);
+	int kind = preview_kind(head, n, path, mactype, &sub);
+	return kind == PV_PDF ? "PDF document" : kind == PV_TEXT ? doc_kind_name(sub) : pic_kind_name(sub);
 }
 
 /* Maps a whole file to read. NULL if it cannot be, or is empty. */
@@ -81,12 +86,33 @@ void pv_init(Preview *p, const uint8_t *data, size_t size, const char *name, con
 	p->kind = data ? preview_kind(data, size, name, mactype, &p->sub) : PV_NONE;
 	if (!data) snprintf(p->message, sizeof p->message, "The file could not be opened.");
 	else if (!p->kind) snprintf(p->message, sizeof p->message, "Preview cannot show this kind of file.");
+	if (p->kind == PV_PDF) {
+		const char *err = NULL;
+		p->pdf = pdf_open(data, size, budget, &err);
+		if (!p->pdf) snprintf(p->message, sizeof p->message, "%s", err ? err : "The PDF document cannot be opened.");
+		else p->pages = pdf_pages(p->pdf);
+	}
+}
+
+static int fit_zoom(const Preview *p);
+static int pdf_fit(const Preview *p) { return fit_zoom(p); }
+
+/* A PDF page's size at 100%: a pixel a point. */
+static int pdf_size(Preview *p)
+{
+	if (!p->pdf) return -1;
+	if (pdf_page_size(p->pdf, p->page, &p->full_w, &p->full_h)) {
+		snprintf(p->message, sizeof p->message, "Page %d cannot be shown.", p->page + 1);
+		return -1;
+	}
+	return 0;
 }
 
 int pv_probe(Preview *p)
 {
 	/* A document's size is its text's, which only reading it tells. */
 	if (p->kind == PV_TEXT) return 0;
+	if (p->kind == PV_PDF) return pdf_size(p);
 	if (p->kind != PV_PICTURE) return -1;
 	PicSink s = { .probe = 1 };
 	if (pic_decode(p->sub, p->data, p->size, p->page, &s)) {
@@ -116,6 +142,28 @@ int pv_load(Preview *p)
 		p->anchor = p->head = 0;
 		return 0;
 	}
+	if (p->kind == PV_PDF) {
+		/* Draw the page at the size it is shown, so that it is sharp
+		 * at any zoom; smaller if that would not fit the memory. */
+		const char *err = NULL;
+		int gray = gfx_screen_gray, w, h;
+		if (pdf_size(p)) return -1;
+		if (p->fit && p->w) p->zoom = pdf_fit(p);
+		w = (int)((long long)p->full_w * p->zoom / PV_ZOOM_ONE);
+		h = (int)((long long)p->full_h * p->zoom / PV_ZOOM_ONE);
+		while ((long long)w * h * (gray ? 1 : 2) > p->budget || w > PIC_MAX_SIDE || h > PIC_MAX_SIDE) {
+			w = w * 7 / 8;
+			h = h * 7 / 8;
+		}
+		if (pdf_render(p->pdf, p->page, w < 1 ? 1 : w, h < 1 ? 1 : h, gray, &p->pic, &err, &p->skipped)) {
+			snprintf(p->message, sizeof p->message, "%s", err ? err : "The page cannot be shown.");
+			return -1;
+		}
+		p->message[0] = 0;
+		p->drawn_zoom = p->zoom;
+		p->drawn_turn = p->turn;
+		return 0;
+	}
 	if (p->kind != PV_PICTURE) return -1;
 	PicSink s = { .max_bytes = p->budget };
 	if (pic_decode(p->sub, p->data, p->size, p->page, &s)) {
@@ -139,6 +187,18 @@ void pv_free(Preview *p)
 	free(p->line);
 	p->line = NULL;
 	p->lines = p->line_cap = 0;
+}
+
+void pv_close(Preview *p)
+{
+	pv_free(p);
+	pdf_close(p->pdf);
+	p->pdf = NULL;
+}
+
+int pv_stale(const Preview *p)
+{
+	return p->kind == PV_PDF && p->pic.px && p->zoom != p->drawn_zoom;
 }
 
 static int loaded(const Preview *p)
@@ -548,8 +608,11 @@ static void draw_toolbar(const Preview *p, Surface *s)
 		int tw = gfx_text_width(text, 0);
 		if (x + tw < p->w - 6) gfx_text(s, p->w - 6 - tw, 17, text, gfx_screen_bits == 1 ? C_BLACK : C_GRAY5, 0);
 	} else if (p->pic.px) {
-		snprintf(text, sizeof text, "%d x %d  %d%%%s", p->full_w, p->full_h, (p->zoom * 100 + PV_ZOOM_ONE / 2) / PV_ZOOM_ONE,
-			 p->partial ? "  damaged" : "");
+		if (p->kind == PV_PDF)
+			snprintf(text, sizeof text, "%s%d%%", p->skipped ? "Not all is shown  " : "", (p->zoom * 100 + PV_ZOOM_ONE / 2) / PV_ZOOM_ONE);
+		else
+			snprintf(text, sizeof text, "%d x %d  %d%%%s", p->full_w, p->full_h, (p->zoom * 100 + PV_ZOOM_ONE / 2) / PV_ZOOM_ONE,
+				 p->partial ? "  damaged" : "");
 		int tw = gfx_text_width(text, 0);
 		if (x + tw < p->w - 6) gfx_text(s, p->w - 6 - tw, 17, text, gfx_screen_bits == 1 ? C_BLACK : C_GRAY5, 0);
 	}
@@ -919,6 +982,22 @@ int preview_render(const char *path, const char *mactype, Surface *s, Rect area)
 			gfx_set_clip(s, old);
 		}
 		pv_free(&v);
+	} else if (kind == PV_PDF) {
+		const char *err;
+		Pdf *pdf = pdf_open(d, size, 2L << 20, &err);
+		int w, h, dw, dh;
+		Pic page;
+		if (pdf && !pdf_page_size(pdf, 0, &w, &h)) {
+			pic_fit(w, h, aw, ah, &dw, &dh);
+			if (!pdf_render(pdf, 0, dw, dh, gfx_screen_gray, &page, &err, NULL)) {
+				Rect at = rect_make(area.x0 + (aw - dw) / 2, area.y0 + (ah - dh) / 2, dw, dh);
+				pic_draw(s, &page, at.x0, at.y0, dw, dh, 0, area);
+				gfx_frame(s, at, gfx_screen_bits == 1 ? C_BLACK : C_GRAY4);
+				pic_free(&page);
+				done = 1;
+			}
+		}
+		pdf_close(pdf);
 	} else if (kind == PV_PICTURE) {
 		PicSink sink = { .max_bytes = (long)aw * ah * 8, .want_w = aw, .want_h = ah };
 		if (!pic_decode(sub, d, size, 0, &sink)) {

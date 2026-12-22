@@ -1,7 +1,7 @@
 """Preview and Quick Look (docs/preview.md) in disposable QEMU at 640x480:
 Quick Look shows a picture through Preview's decoders, opening a picture
 that has no application starts Preview, and its zoom, turn and close keys;
-then the same for the text of a .docx.
+then the same for the text of a .docx and for a PDF.
 
   python3 tools/desktop/preview-test.py [OUT]
 
@@ -192,6 +192,40 @@ try:
     snap("15-letter-larger", 2)
     key("meta_l-w")
     assert d.wait_for(lambda: "deskpreview" not in d.sh("ps | grep deskpreview | grep -v grep"), 15, 1), "Preview stayed"
+
+    # A PDF: Quick Look shows the first page, Preview every page.
+    pdfs = Path(__file__).resolve().parents[2] / "desktop/tests/pdfs"
+    put("Pages.pdf", (pdfs / "filters.pdf").read_bytes())
+    put("Words.pdf", (pdfs / "text.pdf").read_bytes())
+    key("meta_l-shift-o")
+    key("meta_l-alt-r")
+    time.sleep(2)
+    d.type("pages")
+    key("spc")
+    shot = snap("16-pdf-look", 3)
+    assert count(shot, RED) > 20000, count(shot, RED)
+    key("spc")
+    key("meta_l-o")
+    assert d.wait_for(lambda: preview_window("Pages.pdf"), 30, 1), "no Preview window for the PDF"
+    shot = snap("17-pdf", 2)
+    assert count(shot, RED) > 200 * 120 * .8, count(shot, RED)
+    key("pgdn")		# the page fits, so this turns it
+    shot = snap("18-pdf-page-2", 2)
+    assert count(shot, GREEN) > 200 * 120 * .8 and count(shot, RED) < 100, (count(shot, GREEN), count(shot, RED))
+    key("meta_l-equal")
+    key("meta_l-equal")	# 200%: drawn again at twice the size, filling the window
+    shot = snap("19-pdf-200", 3)
+    assert count(shot, GREEN) > 28000, count(shot, GREEN)
+    key("meta_l-w")
+    key("meta_l-shift-o")
+    d.type("words")
+    key("meta_l-o")
+    assert d.wait_for(lambda: preview_window("Words.pdf"), 30, 1), "no Preview window for the second PDF"
+    key("meta_l-equal")
+    snap("20-pdf-words", 3)
+    key("meta_l-w")
+    assert d.wait_for(lambda: "deskpreview" not in d.sh("ps | grep deskpreview | grep -v grep"), 15, 1), "Preview stayed"
+    assert "deskfinder" in d.sh("ps | grep deskfinder | grep -v grep")
     d.note("PASS")
 finally:
     d.finish()

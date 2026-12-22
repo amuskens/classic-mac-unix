@@ -39,6 +39,11 @@ const char *doc_kind_name(int kind);
 int doc_load(int kind, const uint8_t *d, size_t n, long max_text, long max_work, Doc *out);
 void doc_free(Doc *doc);
 
+/* A Unicode character as the nearest thing MacRoman has: its byte, '\n',
+ * '\t', or 0 for a character that leaves no mark. */
+int doc_macroman(uint32_t c);
+/* A Windows-1252 byte as Unicode. */
+unsigned doc_cp1252(int b);
 /* A MacRoman byte as plain ASCII, for the font without the Mac's letters. */
 int doc_ascii(int ch);
 

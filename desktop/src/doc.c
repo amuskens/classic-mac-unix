@@ -95,44 +95,48 @@ static void put_cell(Doc *doc, int row)
 	}
 }
 
-/* One Unicode character, as the nearest thing MacRoman has. */
-static void put_char(Doc *doc, uint32_t c)
+/* A Unicode character as the nearest thing MacRoman has: its byte, '\n',
+ * '\t', or 0 for a character that leaves no mark. */
+int doc_macroman(uint32_t c)
 {
 	/* Latin Extended-A without its accents. */
 	static const char latin_a[129] =
 		"AaAaAaCcCcCcCcDd" "DdEeEeEeEeEeGgGg" "GgGgHhHhIiIiIiIi" "IiIiJjKkkLlLlLlL"
 		"lLlNnNnNnnNnOoOo" "OoOoRrRrRrSsSsSs" "SsTtTtTtUuUuUuUu" "UuUuWwYyYZzZzZzs";
-	if (c == '\n' || c == '\t') {
-		put(doc, c);
-		return;
-	}
-	if (c < 32 || c == 127) return;
-	if (c < 127) {
-		put(doc, c);
-		return;
-	}
-	if (c < 0xa0) return;
+	if (c == '\n' || c == '\t') return c;
+	if (c < 32 || c == 127) return 0;
+	if (c < 127) return c;
+	if (c < 0xa0) return 0;
 	for (int i = 0; i < 128; i++)
-		if (macroman[i] == c) {
-			put(doc, 128 + i);
-			return;
-		}
-	if (c >= 0x100 && c < 0x180) put(doc, latin_a[c - 0x100]);
-	else if (c == 0xad || (c >= 0x200b && c <= 0x200f) || c == 0x2060 || c == 0xfeff || (c >= 0x300 && c < 0x370)) return;
-	else if ((c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x3000) put(doc, ' ');
-	else if ((c >= 0x2010 && c <= 0x2012) || c == 0x2212) put(doc, '-');
-	else if (c == 0x2015) put(doc, 0xd1);
-	else if (c == 0x2028 || c == 0x2029) put(doc, '\n');
-	else if (c == 0x2032) put(doc, '\'');
-	else if (c == 0x2033) put(doc, '"');
-	else if (c == 0xd7) put(doc, 'x');
-	else if (c == 0xdd) put(doc, 'Y');
-	else if (c == 0xfd) put(doc, 'y');
-	else if (c == 0xd0) put(doc, 'D');
-	else if (c == 0xf0) put(doc, 'd');
-	else if (c == 0xa6) put(doc, '|');
-	else if (c == 0x25cf || c == 0x25a0 || c == 0x25aa || c == 0x2023 || c == 0x2043 || c == 0xf0b7 || c == 0xf0a7) put(doc, 0xa5);
-	else put(doc, '?');
+		if (macroman[i] == c) return 128 + i;
+	if (c >= 0x100 && c < 0x180) return latin_a[c - 0x100];
+	if (c == 0xad || (c >= 0x200b && c <= 0x200f) || c == 0x2060 || c == 0xfeff || (c >= 0x300 && c < 0x370)) return 0;
+	if ((c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x3000) return ' ';
+	if ((c >= 0x2010 && c <= 0x2012) || c == 0x2212) return '-';
+	if (c == 0x2015) return 0xd1;
+	if (c == 0x2028 || c == 0x2029) return '\n';
+	if (c == 0x2032) return '\'';
+	if (c == 0x2033) return '"';
+	if (c == 0xd7) return 'x';
+	if (c == 0xdd) return 'Y';
+	if (c == 0xfd) return 'y';
+	if (c == 0xd0) return 'D';
+	if (c == 0xf0) return 'd';
+	if (c == 0xa6) return '|';
+	if (c == 0x25cf || c == 0x25a0 || c == 0x25aa || c == 0x2023 || c == 0x2043 || c == 0xf0b7 || c == 0xf0a7) return 0xa5;
+	return '?';
+}
+
+unsigned doc_cp1252(int b)
+{
+	b &= 255;
+	return b >= 0x80 && b < 0xa0 ? cp1252[b - 0x80] : (unsigned)b;
+}
+
+static void put_char(Doc *doc, uint32_t c)
+{
+	int m = doc_macroman(c);
+	if (m) put(doc, m);
 }
 
 static void put_1252(Doc *doc, int b)

@@ -11,10 +11,11 @@
 #include "deskproto.h"
 #include "gfx.h"
 #include "doc.h"
+#include "pdf.h"
 #include "pic.h"
 
 /* What Preview makes of a file: 0, or one of these. */
-enum { PV_NONE, PV_PICTURE, PV_TEXT };
+enum { PV_NONE, PV_PICTURE, PV_TEXT, PV_PDF };
 
 /* From the first bytes (600 are enough), the name and the Mac type (four
  * bytes or NULL). *sub gets the picture format (PIC_*) or the document
@@ -55,6 +56,9 @@ typedef struct {
 	int partial;
 	char message[160];	/* shown in place of the page */
 	long budget;		/* bytes of memory for the stored picture */
+	/* a PDF (PV_PDF): pic is the page drawn for one zoom */
+	Pdf *pdf;
+	int drawn_zoom, drawn_turn, skipped;
 	/* a document's text (PV_TEXT), in lines as wide as the window */
 	Doc doc;
 	uint32_t *line;		/* where each starts in doc.text; bit 31: in bold */
@@ -78,7 +82,10 @@ void pv_init(Preview *p, const uint8_t *data, size_t size, const char *name, con
 int pv_probe(Preview *p);
 /* Decode page p->page. 0 or -1 with the message set. */
 int pv_load(Preview *p);
-void pv_free(Preview *p);
+void pv_free(Preview *p);		/* what pv_load made */
+void pv_close(Preview *p);		/* everything */
+/* The page was drawn for another zoom: pv_load would sharpen it. */
+int pv_stale(const Preview *p);
 /* The window contents that show the page whole, within max_w x max_h. */
 void pv_best_size(const Preview *p, int max_w, int max_h, int *w, int *h);
 void pv_resize(Preview *p, int w, int h);

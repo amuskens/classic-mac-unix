@@ -66,7 +66,8 @@ int desk_preview_main(int argc, char **argv)
 		if (reload) {
 			/* A large picture takes a 68030 seconds: say so first. */
 			pv_free(&p);
-			snprintf(p.message, sizeof p.message, "Opening \"%.100s\"...", leaf);
+			if (p.kind == PV_PDF && p.pages > 1) snprintf(p.message, sizeof p.message, "Drawing page %d...", p.page + 1);
+			else snprintf(p.message, sizeof p.message, "Opening \"%.100s\"...", leaf);
 			pv_draw(&p, s);
 			desk_damage(win, rect_make(0, 0, p.w, p.h));
 			pv_load(&p);
@@ -84,6 +85,7 @@ int desk_preview_main(int argc, char **argv)
 			if (ev.kind == DESK_EV_RESIZE) {
 				surface_init(s, s->pix, ev.x, ev.y, s->stride);
 				pv_resize(&p, ev.x, ev.y);
+				reload |= pv_stale(&p);
 				break;
 			}
 			if (ev.kind == DESK_EV_APPEARANCE) {
@@ -104,7 +106,8 @@ int desk_preview_main(int argc, char **argv)
 			}
 			Rect damage;
 			int flags = pv_event(&p, s, &ev, &damage);
-			if (flags & PV_RELOAD) reload = 1;
+			/* A PDF page is drawn again for each zoom. */
+			if (flags & PV_RELOAD || pv_stale(&p)) reload = 1;
 			if (!(flags & PV_REDRAW)) continue;
 			if (rect_empty(damage) || reload) break;
 			desk_damage(win, damage);
