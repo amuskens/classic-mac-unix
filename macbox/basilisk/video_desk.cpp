@@ -1062,6 +1062,50 @@ void DeskFileCancel(uint32 id)
 	send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
+/*
+ *  Quiet front Mac (desktop/src/wm.c, DESK_BUSY): the tick thread says when
+ *  Mac OS has not reached an idle point for half a second, the Mac thread
+ *  when it reaches one again. Only changes are sent. The lock keeps the
+ *  two messages in the order of the state they report; the tick thread
+ *  only tries it, so it never waits for the Mac thread.
+ */
+static pthread_mutex_t desk_busy_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32 desk_busy_sent;
+
+static void desk_busy_send(uint32 busy)
+{
+	struct desk_busy m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_BUSY;
+	m.h.len = sizeof m;
+	m.h.win = desk_win;
+	m.busy = busy;
+	if (send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m)
+		desk_busy_sent = busy;
+}
+
+// Tick thread, at most once a tick.
+void DeskBusy(void)
+{
+	if (desk_fd < 0 || !desk_window_mode || __atomic_load_n(&desk_busy_sent, __ATOMIC_RELAXED) ||
+	    pthread_mutex_trylock(&desk_busy_lock))
+		return;
+	if (!desk_busy_sent)
+		desk_busy_send(1);
+	pthread_mutex_unlock(&desk_busy_lock);
+}
+
+// Mac thread, at every idle point: one load unless desk was told busy.
+void DeskIdleAgain(void)
+{
+	if (!__atomic_load_n(&desk_busy_sent, __ATOMIC_RELAXED))
+		return;
+	pthread_mutex_lock(&desk_busy_lock);
+	if (desk_busy_sent && desk_fd >= 0)
+		desk_busy_send(0);
+	pthread_mutex_unlock(&desk_busy_lock);
+}
+
 void DeskVideoExit(void)
 {
 	if (desk_thread_active) {

@@ -362,6 +362,14 @@ static int sound_priority_switch(void)
 	return !getenv("DESK_NO_SOUND_PRIORITY") && access("/etc/desk/no-sound-priority", F_OK) != 0;
 }
 
+/* Quiet front Mac (wm.c). Read at startup and again, at most once a
+ * second, when a Mac reports that it is busy, so a test can turn it off
+ * and on between two runs without restarting desk. */
+static int quiet_front_switch(void)
+{
+	return !getenv("DESK_NO_QUIET_FRONT") && access("/etc/desk/no-quiet-front", F_OK) != 0;
+}
+
 static void input_priority_apply(void);
 
 static void input_priority_init(void)
@@ -1729,6 +1737,7 @@ static void client_message(int slot)
 		struct desk_dock_item dock;
 		struct desk_recent_item recent;
 		struct desk_file_ask file;
+		struct desk_busy busy;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -1905,6 +1914,18 @@ static void client_message(int slot)
 	case DESK_FILE_CANCEL:
 		if (n == sizeof m.file)
 			fdlg_cancel(c, m.file.id);
+		break;
+	case DESK_BUSY:
+		if (n == sizeof m.busy && c->mac && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_POLL)) {
+			static uint32_t checked;
+			uint32_t now = now_ms();
+			if (m.busy.busy && now - checked >= 1000) {
+				wm_quiet_front = quiet_front_switch();
+				checked = now;
+			}
+			wm_mac_busy(w, m.busy.busy != 0, now);
+			VLOG("mac %s: %s", w->title, m.busy.busy ? "busy" : "idle again");
+		}
 		break;
 	}
 }
@@ -2847,6 +2868,7 @@ int desk_server_main(int argc, char **argv)
 	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&
 	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
+	wm_quiet_front = quiet_front_switch();
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));

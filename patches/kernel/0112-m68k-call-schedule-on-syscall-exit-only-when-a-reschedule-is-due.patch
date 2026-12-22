@@ -1,0 +1,81 @@
+Subject: [PATCH] m68k: call schedule() on system call exit only when a reschedule is due
+
+syscall_exit_work is entered when any bit of the low word of the thread
+flags is set.  It handles the trace bits and the signal and notify bits
+and otherwise jumps to schedule(), assuming that the bit left is
+TIF_NEED_RESCHED.  TIF_SECCOMP (bit 13) is in the same word, so a task
+with a seccomp filter calls schedule() after every system call, whether
+a reschedule is due or not.  Each such call updates the run-queue clock,
+the current entity and the EEVDF tree for nothing.  This is an upstream
+bug, not specific to the Mac.
+
+MacBox runs under a seccomp filter.  In Snow's SE/30 model (68030 at
+16 MHz) with Speedometer running in MacBox, __schedule() ran 428 times a
+second for 147 real context switches, and the scheduler took 34% of all
+cycles.
+
+Go to resume_userspace instead.  It checks the low byte again, calls
+schedule() only for TIF_NEED_RESCHED and do_notify_resume() for the
+signal and notify bits, as ret_from_exception does.  The same code runs
+on the 68030 and the 68040.
+
+"m68k_sysexit_sched=always" on the command line restores the old
+behaviour (one tstb on the exit-work path only), so one kernel can be
+measured both ways.  "m68k_sysexit_sched=resched" is the default.
+
+Measured in Snow (SE/30, mac_ram=16M, Speedometer 4.02 CPU test in
+MacBox): __schedule 428/s -> 153/s for the same 147 switches/s; CPU
+score 0.026 -> 0.040 with the window visible, 0.047 -> 0.060 minimised.
+---
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -644,6 +644,14 @@
+ 	jmi	do_delayed_trace
+ 	lslw	#8,%d0
+ 	jne	do_signal_return
++	| Only TIF_NEED_RESCHED (bit 7) or a bit that needs no exit work,
++	| such as TIF_SECCOMP (bit 13), is left.  resume_userspace checks
++	| the low byte again and calls schedule() only when a reschedule is
++	| due.  Calling schedule() here ran it after every system call of a
++	| task with a seccomp filter.  "m68k_sysexit_sched=always" on the
++	| command line restores that, to measure the difference.
++	tstb	m68k_sysexit_sched_always
++	jeq	resume_userspace
+ 	pea	resume_userspace
+ 	jra	schedule
+ 
+--- a/arch/m68k/kernel/setup_mm.c
++++ b/arch/m68k/kernel/setup_mm.c
+@@ -50,6 +50,32 @@
+ #include <asm/natfeat.h>
+ #include <asm/config.h>
+ #include <asm/macbox_tt.h>
++
++/*
++ * Read by syscall_exit_work in entry.S.  Non-zero: call schedule() after
++ * every system call that has exit work, as before (a seccomp-filtered
++ * task then calls it after every system call).  Zero (the default):
++ * only when TIF_NEED_RESCHED is set.
++ */
++unsigned char m68k_sysexit_sched_always __read_mostly;
++
++static int __init m68k_sysexit_sched_setup(char *str)
++{
++	if (!str)
++		return -EINVAL;
++	if (!strcmp(str, "always"))
++		m68k_sysexit_sched_always = 1;
++	else if (!strcmp(str, "resched"))
++		m68k_sysexit_sched_always = 0;
++	else
++		return -EINVAL;
++	pr_info("m68k: m68k_sysexit_sched=%s: schedule() on system call exit %s\n",
++		m68k_sysexit_sched_always ? "always" : "resched",
++		m68k_sysexit_sched_always ? "with any exit work (old behaviour)" :
++		"only when a reschedule is due");
++	return 0;
++}
++early_param("m68k_sysexit_sched", m68k_sysexit_sched_setup);
+ 
+ #if !FPSTATESIZE || !NR_IRQS
+ #warning No CPU/platform type selected, your kernel will not work!

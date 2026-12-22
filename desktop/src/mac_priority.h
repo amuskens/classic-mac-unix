@@ -16,6 +16,11 @@
  *   changes how fast it wakes, not its share. Behind, the tick thread stays
  *   at its launch nice (0 or +5), where the Mac's
  *   other helper threads run. desk never lowers it.
+ *   With macbox's tick signal (on unless /etc/macbox/no-tick-signal),
+ *   a POSIX timer interrupts the main thread itself and macbox-tick
+ *   wakes once a second, so raising it changes nothing: the main
+ *   thread's rung below decides how soon a tick is taken. It is still
+ *   raised, for a macbox with the switch set.
  * - The main thread, where the mixer runs, goes one step up, except for
  *   the active Mac on the Foreground and full-screen rungs: it is already
  *   high there and stays put, so the rungs stay in order and desk stays on
