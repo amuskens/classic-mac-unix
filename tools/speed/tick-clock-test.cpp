@@ -2,6 +2,7 @@
 #include "../../macbox/basilisk/tick_clock.h"
 #include "../../macbox/basilisk/background.h"
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
@@ -209,6 +210,54 @@ int main()
 		t.elapsed = false; // MACBOX_ELAPSED_TICKS=0
 		t.post(6);
 		assert(t.vbl_services() == 1 && t.take() == 1);
+	}
+
+	// The tick signal: one signal pays its expiry and the overruns. Only
+	// a held pause counts them as slept; a busy Mac that took the
+	// signal late gets one VBL service, as with ticks posted one by one.
+	{
+		TickSignalCount on_time(0, false), late(4, false), pause(5, true), short_pause(0, true);
+		assert(on_time.periods == 1 && !on_time.slept && !on_time.dropped);
+		assert(late.periods == 5 && !late.slept);
+		assert(pause.periods == 6 && pause.slept == 5);
+		assert(short_pause.periods == 1 && !short_pause.slept);
+		TickSignalCount bad(-3, false);	// never fewer than the expiry itself
+		assert(bad.periods == 1);
+		// More than a second behind (a stopped process): a second is paid
+		TickSignalCount stall(3600 * 60, true);
+		assert(stall.periods == 60 && stall.slept == 59 && stall.dropped == 3600 * 60 + 1 - 60);
+
+		PendingTicks t;
+		t.fold(on_time.periods, on_time.slept);
+		assert(t.vbl_services() == 1 && t.take() == 1);
+		t.fold(late.periods, late.slept);
+		t.fold(on_time.periods, on_time.slept);
+		assert(t.vbl_services() == 1 && t.take() == 6);
+		t.fold(pause.periods, pause.slept);	// as the shared pause, post(6)
+		assert(t.vbl_services() == 6 && t.take() == 6);
+		t.post();			// a restored interrupt beside a signal
+		t.fold(0, 0);
+		assert(t.vbl_services() == 1 && t.take() == 1);
+	}
+
+	// Ticks follow the clock: whatever pattern the signals arrive in,
+	// the Mac is paid one period per expiry the kernel counted.
+	{
+		PendingTicks t;
+		uint32_t ticks = 0, expiries = 0;
+		srand(7);
+		for (int i = 0; i < 100000; ++i) {
+			int overrun = rand() % 9 == 0 ? rand() % 7 : 0;
+			TickSignalCount c(overrun, rand() % 5 == 0);
+			expiries += 1 + overrun;
+			t.fold(c.periods, c.slept);
+			if (rand() % 3 == 0) {
+				t.vbl_services();
+				ticks += t.take();
+			}
+		}
+		ticks += t.take();
+		assert(ticks == expiries);
 	}
 
 	for (bool elapsed : { true, false }) {

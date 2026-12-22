@@ -107,6 +107,20 @@ In a Mac's Linux Terminal both variables name that Mac. macbox reads
   gives the front back (the application imports it with its resume event).
   The menu bar flickers once. If the agent is busy with a dialog for more
   than 2 s, or not running, macbox answers from its own copy.
+* **Taking the front.** `SetFrontProcess` in System 7 only asks for a
+  switch. The switch happens when the front application next calls
+  `WaitNextEvent` or `GetNextEvent`, and an application in a long
+  computation (Speedometer's CPU test, for example) may not do that for many
+  seconds. The agent waits 3 s at most for its resume event and then reads
+  the scrap anyway, so its "give the front back" could reach the Process
+  Manager while its own switch was still pending. Asking for the process
+  that is already in front does nothing, so the late switch still happened
+  and left the agent in front: the menu bar showed only its File menu and
+  keys meant for the user's application went to it. The agent now remembers
+  that it has given the front back. If its resume arrives after that, it
+  gives the front back again at once (`tools/toolbox/front.h`). A suspend
+  event before then, meaning the user picked another application, cancels
+  that. `test_front.c` checks this against a model of the Process Manager.
 * Line ends and characters are converted (CR <-> LF, MacRoman <-> UTF-8;
   MacRoman 0xDB is the currency sign of System 7's fonts, U+20AC is accepted
   for it).
@@ -275,7 +289,8 @@ output buffer; a pipe wakes the server thread to send it.
 
 ## Tests
 
-`tools/toolbox/build.sh` runs the charset unit test on the host.
+`tools/toolbox/build.sh` runs the charset unit test and the front-switch
+test (`test_front.c`) on the host.
 `tools/toolbox/qemu-test.py --disk DISK` boots QEMU into the Mac desktop and
 runs the end-to-end checks (ping, selftest, alert by keyboard and by mouse
 click, macask with typed é and curly quotes, macdialog, macfile open/save,

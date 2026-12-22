@@ -1,0 +1,3 @@
+CONFIG_BOOTPARAM=y
+CONFIG_BOOTPARAM_STRING="m68k_sysexit_sched=always sched_pelt=on"
+CONFIG_BOOTPARAM_APPEND=y

@@ -7,7 +7,9 @@
  * The Mac thread stores the tick count at each task-level idle point with
  * its low bit set, so that 0 means "no idle point yet" (start-up is not a
  * busy Mac); the stored value can be one ahead of the count. The tick
- * thread calls desk_busy_due() once a tick.
+ * thread calls desk_busy_due() once a tick, or once a second when the tick
+ * signal drives the 60 Hz interrupt (main_macbox.cpp, tick_seconds): desk
+ * then hears of a busy Mac 30 to 90 ticks after its last idle point.
  */
 #ifndef DESK_BUSY_H
 #define DESK_BUSY_H
