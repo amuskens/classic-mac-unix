@@ -144,16 +144,24 @@ The run goes through these steps:
       (and "Restore" if desk shows its menu) and reads the result.
    6. The score is the majority of three OCR readings of the CPU field,
       taken at different scales.
-3. **Measured window.** The analysis uses the test's steady state: from the
-   first step where Mac code reaches half its running share (the median of
-   steps 5 to 15) to the step before Mac code stays below half for two
-   steps. Before that window, Speedometer closes its dialog and desk
-   minimises the window. After it, the scores are drawn, and the screen shows
-   the result only some seconds later.
+3. **Measured window (step window).** For a CPU test, visible or
+   minimised, the analysis takes the steps in which Speedometer's test
+   runs (`cpu_step_window` in `snow-bench.py`). The busy share is the
+   highest Mac code share in steps 0 to 14. The test starts in the first
+   step that reaches half of it. That step is partly the dialog closing
+   and, in a minimised test, desk's minimise animation, so the window
+   starts one step later. The window ends at the first of two steps in a
+   row below half, searched from two steps after the start. On the 030 at
+   2 s steps that gives steps 4-8 minimised and steps 3-7 visible (10 s of
+   a 12 s test). A visible test also ends at the step before the result
+   is on screen, if that comes first. QuickDraw (Graphics) tests use the
+   macbox thread's share instead (see the code).
 4. **Scored window.** Inside the step window, the analysis cuts the part
    that Speedometer times (next section). The profile figures in
    `result.json` cover the scored window. The counts and the CPU counters
-   come in steps, so they keep the step window.
+   come in steps, so they keep the step window, and so do the `derived`
+   figures: they put counts and profile shares together, so they take the
+   profile over the step window too.
 
 ## Scored window
 
@@ -186,9 +194,17 @@ it was executed at. snow-bench finds that instruction by its bytes in
   `measured.profile_window` and `measured.profile_seconds` say which window
   the profile used.
 
-The step window of a minimised test was 24 s for a 12 s test. Shares taken
-over it are diluted by the dialog, minimising and the event loop after the
-test, including 12% idle that is not in the scored part.
+The step window used to be found from the median Mac code share of steps
+4-14. A minimised test on the 030 is busy in only 6 of those steps, so the
+median fell on a transition step, and whether step 1 (the minimise
+animation) cleared half of it was jitter. Minimised windows started at
+step 1 (28 s) or step 3 (24 s), and they never ended before step 15.
+Shares over those windows were diluted by the dialog, the minimise
+animation and the event loop after the test, including 12% idle, and desk
+read about 8% or about 2% by chance (out/pr92-min/ANALYSIS.md). Visible
+tests of 15 steps or fewer started at step 0 by accident of the rule.
+Results stored before the change can be brought to the current rule with
+`reanalyse`, on a copy if the old figures must be kept.
 
 ## Cycle ledger
 
@@ -223,7 +239,8 @@ cost a fixed share of each second. Their Mcycles per pass therefore shrink
 when a change shortens the pass. Compare their % columns.
 
 `python3 tools/speed/ledger-test.py` tests the window and the ledger on a
-synthetic run.
+synthetic run. `python3 tools/speed/window-test.py` tests the step window on
+synthetic timelines shaped like the stored 030 runs.
 
 ### 68030 budget, scored window (stored runs, 2026-12-22)
 
@@ -279,7 +296,7 @@ For each test, `result.json` holds these fields:
 | `profile.user_regions` | user time by region: Mac RAM code, Mac ROM, PVSR trampolines, MacBox host code, desk |
 | `profile.kernel_functions`, `kernel_functions_by_thread`, `user_functions` | the top functions |
 | `events` | exact counts per label (below): total, per second, `by_key` (for example by syscall and thread), `by_function` |
-| `derived` | `__schedule` calls/s, context switches/s, calls per switch, wakeups/s, syscalls/s, ticks/s, ktime_get calls/s, scheduler cycles per switch and per `__schedule` call, Mac RAM code share |
+| `derived` | over the step window: `__schedule` calls/s, context switches/s, calls per switch, wakeups/s, syscalls/s, ticks/s, ktime_get calls/s, scheduler cycles per switch and per `__schedule` call, Mac RAM code share |
 | `model_counters` | from Snow's CPU: exceptions by vector (A-line, privilege violation, EMUL_OP, TRAP #0, interrupts by autovector, bus errors) and CRP loads per second |
 | `mac_code_share_by_step` | the timeline the window was found from |
 

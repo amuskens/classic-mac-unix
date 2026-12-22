@@ -1180,7 +1180,8 @@ def count_analysis(folder, steps, watch, tasks, secs, sysnames, smap):
 
 
 def derived(ev, prof, secs):
-    """The figures the scheduler question needs, from counts and profile."""
+    """The figures the scheduler question needs, from counts and profile.
+    EV, PROF and SECS all cover the step window."""
     g = lambda k: ev.get(k, {}).get("total", 0)
     sw, calls = g("context switch"), g("__schedule")
     d = {"__schedule_calls_per_s": round(calls / secs, 1),
@@ -1191,9 +1192,7 @@ def derived(ev, prof, secs):
          "timer_ticks_per_s": round(g("timer tick") / secs, 1),
          "ktime_get_calls_per_s": round(sum(g(k) for k in ("ktime_get", "ktime_get_ts64", "ktime_get_real_ts64")) / secs, 1)}
     if prof:
-        # The profile may cover a shorter (scored) window than the counts:
-        # scheduler cycles per second of the one over events per second of
-        # the other.
+        # PROF must cover the same window as EV and SECS (the step window).
         sched = prof["kernel_categories"].get("scheduler", {}).get("pct", 0)
         cycles = secs * CPU_HZ * sched / 100
         d["scheduler_pct"] = sched
@@ -1215,6 +1214,35 @@ def stats_delta(a, b):
     return out
 
 
+def cpu_step_window(tl, horizon=15):
+    """The step window of a CPU test from its Mac code share per step TL:
+    (first, end), the steps first..end-1; END is None if the share never
+    drops for good. Steps are --chunk-ms long and step 0 starts at the key.
+
+    REF is the busy share: the highest share in the first HORIZON steps
+    (the test starts within them on every machine measured). The test
+    starts in the first step at REF/2 or above; that step is part dialog
+    close or (minimised test) desk's minimise animation, so the window
+    starts one step later. It ends at the first of two steps in a row
+    below REF/2, searched from two steps after the start: after it,
+    Speedometer draws the scores and waits.
+
+    An earlier rule took REF as the median of steps 4-14. When the test is
+    busy for only 6 of them the median lands on a transition step, and
+    whether step 1 (the minimise animation) cleared half of it was jitter:
+    some minimised windows started at step 1 and some at step 3. It also
+    never ended before step 15, which added the idle steps after the test."""
+    ref = max(tl[:horizon], default=0)
+    if ref < 0.02:
+        return 0, None
+    half = 0.5 * ref
+    rise = next(i for i, v in enumerate(tl) if v >= half)
+    first = min(rise + 1, len(tl) - 1)
+    end = next((i for i in range(first + 2, len(tl) - 1)
+                if tl[i] < half and tl[i + 1] < half), None)
+    return first, end
+
+
 def analyse_test(work, d, res, a):
     smap = SymMap(work / "System.map")
     folder = d / res["test"]
@@ -1226,19 +1254,10 @@ def analyse_test(work, d, res, a):
     allsamp = read_profile(prof, t0, t0 + 10 ** 13) if prof.exists() else []
     tl = mac_share_timeline(allsamp, tasks, t0, step)
     res["mac_code_share_by_step"] = [round(v, 3) for v in tl]
-    # The measured window is the test's steady state: from the first step
-    # in which Mac code reaches half its running share (median of steps
-    # 5-15) to the step before it first drops below half for two steps in
-    # a row. Before it, Speedometer closes the dialog and (minimised test)
-    # desk minimises the window; after it, the scores are drawn. A visible
-    # test also has its screen, which shows the result some seconds later:
-    # the earlier end is used.
-    ref = statistics.median(tl[4:15]) if len(tl) > 15 else 0
-    first = next((i for i, v in enumerate(tl) if ref and v >= 0.5 * ref), 0)
-    prof_end = next((i for i in range(max(15, first), len(tl) - 1)
-                     if ref and tl[i] < 0.5 * ref and tl[i + 1] < 0.5 * ref), None)
     screen_end = res["end_step"]
-    if res.get("test_kind", "CPU") != "CPU":
+    if res.get("test_kind", "CPU") == "CPU":
+        first, prof_end = cpu_step_window(tl)
+    else:
         # QuickDraw tests run mostly in the ROM and in the kernel: Mac RAM
         # code is no guide. The window is the whole test after the first
         # step (the dialog closes), to the step before the result shows,
@@ -1251,7 +1270,7 @@ def analyse_test(work, d, res, a):
                          if ref and tl[i] < 0.5 * ref and tl[i + 1] < 0.5 * ref), None)
         if screen_end:
             screen_end -= 1
-    last = min(x for x in (prof_end, screen_end, len(tl) or None) if x)
+    last = max(min(x for x in (prof_end, screen_end, len(tl) or None) if x), first + 1)
     how = "Mac code share (profile)" if last == prof_end else "result on screen"
     ta, tb = t0 + first * step, t0 + last * step
     # The scored window inside it: exact (the first to the last _Microseconds
@@ -1276,7 +1295,11 @@ def analyse_test(work, d, res, a):
     res["profile"] = p
     ev = count_analysis(folder, range(first + 1, last + 1), watch, tasks, secs, syscall_names(work), smap)
     res["events"] = ev
-    res["derived"] = derived(ev, p, secs)
+    # derived() puts counts and profile shares together, so it takes both
+    # over the step window (the counts cannot be cut finer than a step).
+    pstep = p if (pa, pb) == (ta, tb) else profile_analysis(
+        [x for x in allsamp if ta <= x[0] < tb], smap, tasks, secs, umaps)
+    res["derived"] = derived(ev, pstep, secs)
     # every task this test saw, by name, so that it can be analysed again
     # without the 16 MB RAM dump
     for x in allsamp:
