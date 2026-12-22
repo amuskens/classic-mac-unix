@@ -485,9 +485,19 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	w->next_poll = 0;
 	wm_tick(t += 1200);
 	CHECK(direct_offers == 6 && w->direct, "offered again with the standard colours");
+	/* The switch (/etc/desk/no-direct-fb, DESK_NO_DIRECT_FB). */
+	wm_direct_on = 0;
+	wm_direct_stop();
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 6 && !w->direct && direct_revokes == 6, "switched off: no offer");
+	wm_direct_on = 1;
+	w->next_poll = 0;
+	wm_tick(t += 1200);
+	CHECK(direct_offers == 7 && w->direct, "switched on again: offered");
 	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
 	wm_key(33,0,0,0,++t);
-	CHECK(direct_revokes == 6 && !w->direct && !wm_fullscreen(w), "leaving full screen takes the screen back");
+	CHECK(direct_revokes == 7 && !w->direct && !wm_fullscreen(w), "leaving full screen takes the screen back");
 	direct_capable = 0;
 	wm_key(33,1,0,DESK_MOD_CTRL|DESK_MOD_META,++t);
 	wm_key(33,0,0,0,++t);
