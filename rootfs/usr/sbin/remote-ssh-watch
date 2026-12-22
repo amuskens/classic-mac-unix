@@ -1,5 +1,5 @@
 #!/bin/sh
-# remote-ssh-watch run | yield | stop | status
+# remote-ssh-watch run | yield | stop | wake | status
 #
 # SSH without the desktop (docs/remote-access.md, "When desk is not
 # running"). desk starts and stops Dropbear for Remote Access. If desk does
@@ -18,9 +18,22 @@
 #           session user other than mac. When SSH is no longer wanted it
 #           stops its own server. After FAILS starts in a row that never
 #           listened it tries only every BACKOFF seconds.
+#           While desk owns SSH and port 22 listens, the watch does no
+#           periodic work: it parks for PARK seconds (default 600) and
+#           desk, or S49desktop when desk exits, wakes it at once with
+#           "wake". The checks use shell builtins only, no fork
+#           or exec: on a 16 MB 68030 the old ones (pidof, stat, grep, a
+#           subshell each) cost a seventh of the processor at 10 s
+#           (docs/remote-access.md, "Cost"). REMOTE_SSH_PARK=0 or
+#           /etc/remote/no-park polls every POLL seconds throughout.
 #   yield   stop the watch's server and wait for it to go. desk-ssh runs it
 #           before desk's own server starts, so desk always takes over.
 #   stop    for shutdown: yield, and wait for a host key being made.
+#   wake    end a parked wait now (desk's server stopped or its mode
+#           changed, or desk exited): it leaves the file WAKEF and stops
+#           the watch's own sleep (NAPF), never another process. Not a
+#           signal to the watch: after a trapped signal BusyBox ash's
+#           read builtin spins (1.38), and the checks read files.
 #   status  what is running.
 #
 # The watch never stops desk's server. Stopping a server leaves its open
@@ -30,30 +43,57 @@ LOG=/run/remote-ssh.log
 POLICY=/run/desk/remote-mode
 GRACE=${REMOTE_SSH_GRACE:-240}
 POLL=${REMOTE_SSH_POLL:-10}
+PARK=${REMOTE_SSH_PARK:-600}
+[ ! -e /etc/remote/no-park ] || PARK=0
+WATCHPID=/run/remote-ssh-watch.pid
+WAKEF=/run/remote-ssh-watch.wake
+NAPF=/run/remote-ssh-watch.nap
 FAILS=3
 BACKOFF=300
 SSHD=/usr/sbin/dropbear
 
 say() { echo "$(date '+%H:%M:%S') $*" >> $LOG; }
-# The mode desk wants, while desk runs: from root's /run/desk only
+# desk's pid, or 1 when desk does not run. Builtins only: the pid seen
+# last if it is still root's desk, else a scan of /proc (as pidof does).
+desk_running() {
+    c=
+    [ -z "$deskpid" ] || { read -r c < /proc/$deskpid/comm; } 2>/dev/null
+    if [ "$c" != desk ] || [ ! -O /proc/$deskpid ]; then
+        deskpid=
+        for d in /proc/[0-9]*; do
+            c=; { read -r c < $d/comm; } 2>/dev/null
+            [ "$c" = desk ] && [ -O $d ] && { deskpid=${d#/proc/}; break; }
+        done
+    fi
+    [ -n "$deskpid" ]
+}
+# The mode desk wants, while desk runs, in $m: from root's /run/desk only
 desk_mode() {
-    pidof desk > /dev/null || return 1
+    desk_running || return 1
     [ -f $POLICY ] && [ ! -L $POLICY ] && [ ! -L /run/desk ] || return 1
-    [ "$(stat -c %u $POLICY)" = 0 ] && [ "$(stat -c %u /run/desk)" = 0 ] || return 1
+    [ -O $POLICY ] && [ -O /run/desk ] || return 1
     m=; { read -r m < $POLICY; } 2>/dev/null
-    echo "$m"
+    return 0
 }
 # desk's remote_init: SSH only for the mac session (uid 501). With no
 # session user desk does not start, and the watch serves mac's key.
+# Builtins first; sed (as S49desktop reads the name) only for a line with
+# other characters in it.
 session_ok() {
-    u=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
+    u=; { read -r u < /etc/autologin; } 2>/dev/null
+    case $u in
+    *[!a-z0-9_-]*) u=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null);;
+    esac
     [ -z "$u" ] || [ "$u" = mac ] || return 1
-    grep -q '^mac:[^:]*:501:' /etc/passwd
+    while IFS=: read -r n _ i _; do
+        [ "$n" = mac ] && [ "$i" = 501 ] && return 0
+    done < /etc/passwd
+    return 1
 }
 # SSH wanted: a key and mode 1 (SSH), 3 or 7, as desk decides
 wanted() {
     [ -x $SSHD ] && [ -s /etc/remote/authorized_keys ] || return 1
-    if ! m=$(desk_mode); then
+    if ! desk_mode; then
         session_ok || return 1
         m=; { read -r m < /etc/remote/mode; } 2>/dev/null
     fi
@@ -62,7 +102,12 @@ wanted() {
 }
 # anything listening on TCP port 22 (desk's server or the watch's)
 listening() {
-    grep -qE '^ *[0-9]+: [0-9A-F]+:0016 [0-9A-F]+:[0-9A-F]+ 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+    for f in /proc/net/tcp /proc/net/tcp6; do
+        while read -r _ la _ st _; do
+            case "$la $st" in *:0016\ 0A) return 0;; esac
+        done < $f
+    done 2>/dev/null
+    return 1
 }
 # The watch's own server, if it still runs: its pid. desk-ssh writes its
 # own pid to the file before anything else and execs dropbear (same pid),
@@ -87,6 +132,15 @@ stop_mine() {
 uptime_s() { u=; read -r u _ < /proc/uptime; echo "${u%%.*}"; }
 
 case ${1:-} in
+wake)
+    [ -e $WATCHPID ] || exit 0
+    : > $WAKEF
+    p=; { read -r p < $WATCHPID; } 2>/dev/null
+    n=; { read -r n < $NAPF; } 2>/dev/null
+    case "$p $n" in *[!0-9\ ]*|' '*|*' ') exit 0;; esac
+    c= pp=; { read -r _ c _ pp _ < /proc/$n/stat; } 2>/dev/null
+    [ "$c" = "(sleep)" ] && [ "$pp" = "$p" ] && kill "$n" 2>/dev/null
+    exit 0;;
 yield)
     stop_mine "desk starts its own"
     exit 0;;
@@ -101,39 +155,60 @@ status)
     if wanted; then echo "mode: SSH on"; else echo "mode: SSH off or not set up"; fi
     exit 0;;
 run) ;;
-*) echo "usage: remote-ssh-watch run|yield|stop|status" >&2; exit 2;;
+*) echo "usage: remote-ssh-watch run|yield|stop|wake|status" >&2; exit 2;;
 esac
 
 [ "$(id -u)" = 0 ] || { echo "remote-ssh-watch: run as root" >&2; exit 1; }
-echo $$ > /run/remote-ssh-watch.pid
-trap 'rm -f /run/remote-ssh-watch.pid; exit 0' TERM INT
-say "watch started (poll ${POLL}s, desk grace ${GRACE}s after boot)"
-quiet=0 fails=0 last=0
+echo $$ > $WATCHPID
+nap=
+trap 'rm -f $WATCHPID $NAPF $WAKEF; [ -z "$nap" ] || kill "$nap" 2>/dev/null; exit 0' TERM INT
+trap '' HUP
+say "watch started (poll ${POLL}s, desk grace ${GRACE}s after boot, park ${PARK}s)"
+quiet=0 fails=0 last=0 deskpid= parked=0
 while :; do
+    up=0
+    [ ! -e $WAKEF ] || rm -f $WAKEF
     if ! wanted; then
         quiet=0 fails=0
         mine > /dev/null && stop_mine "Remote Access has SSH off"
     elif listening; then
-        quiet=0 fails=0
+        quiet=0 fails=0 up=1
     # a host key being made (desk-ssh on a first boot): wait for it
     elif pidof dropbearkey > /dev/null; then
         quiet=0
     elif [ $quiet -lt 1 ]; then
         quiet=1
-    elif pidof desk > /dev/null && [ "$(uptime_s)" -lt "$GRACE" ]; then
+    elif desk_running && [ "$(uptime_s)" -lt "$GRACE" ]; then
         :
     elif [ $fails -ge $FAILS ] && [ $(($(uptime_s) - last)) -lt $BACKOFF ]; then
         :
     else
         quiet=0
         mine > /dev/null && stop_mine "it does not listen"
-        if pidof desk > /dev/null; then why="desk runs but has not started SSH"; else why="desk is not running"; fi
+        if desk_running; then why="desk runs but has not started SSH"; else why="desk is not running"; fi
         # its own session and parent (init), so the watch is not its parent
         ( setsid /usr/sbin/desk-ssh $PIDF < /dev/null >> $LOG 2>&1 & )
         fails=$((fails + 1)) last=$(uptime_s)
         say "started the fallback server: $why"
         [ $fails -lt $FAILS ] || say "no server listened after $fails starts: trying every ${BACKOFF}s"
     fi
-    sleep "$POLL" &
-    wait $!
+    # desk owns SSH and it listens (desk_mode just found desk, and the
+    # listener is not the watch's own): nothing to do until desk wakes us
+    t=$POLL
+    if [ $up = 1 ] && [ "$PARK" -gt 0 ] && [ -n "$deskpid" ] &&
+       { [ ! -e $PIDF ] || ! mine > /dev/null; }; then
+        t=$PARK
+        [ $parked = 1 ] || say "desk serves SSH: parked until desk wakes the watch"
+        parked=1
+    elif [ $parked = 1 ]; then
+        parked=0
+        say "polling every ${POLL}s"
+    fi
+    # wake: kills this sleep, or leaves WAKEF if it came during the checks
+    sleep "$t" &
+    nap=$!
+    echo $nap > $NAPF
+    [ ! -e $WAKEF ] || kill $nap 2>/dev/null
+    wait $nap
+    nap=
 done

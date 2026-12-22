@@ -69,6 +69,9 @@ mkdir -p -m 0755 /run/desk/Network
     # Recover the console on a normal exit or crash, never during shutdown.
     [ ! -e /run/desk/shutdown ] || exit "$rc"
     /usr/bin/desk -R
+    # The SSH watch parks while desk serves SSH: SSH without desk now
+    # (after desk -R, which the watch would take for desk)
+    [ ! -x /usr/sbin/remote-ssh-watch ] || /usr/sbin/remote-ssh-watch wake
     echo "desk exited with status $rc (log: /run/desk/desk.log)" > /dev/console
 ) &
 # Wait (up to 10 s) for the socket so that the console login's Mac finds it at once.
