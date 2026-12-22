@@ -695,6 +695,18 @@ void plat_direct_revoke(Win *w)
 		    (unsigned)(plat_now_ms() - t0));
 	if (w->direct_clut)
 		set_palette(NULL);	/* wm.c repaints the window through its table */
+	/* A 1-bit screen: until the Mac's window catches up, the desktop's
+	 * own copy of the screen is older than what the Mac drew. Read the
+	 * frame buffer back, so that anything presented meanwhile is current. */
+	if (fb_bpp == 1 && shadow && fb_map) {
+		const uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+		for (int y = 0; y < screen.h; y++) {
+			const uint8_t *row = pix + (size_t)y * fb_fix.line_length;
+			uint8_t *d = shadow + (size_t)y * screen.w;
+			for (int x = 0; x < screen.w; x++)
+				d[x] = row[x >> 3] & (0x80 >> (x & 7)) ? C_BLACK : C_WHITE;
+		}
+	}
 	close(w->direct_fd);
 	w->direct_fd = -1;
 }
