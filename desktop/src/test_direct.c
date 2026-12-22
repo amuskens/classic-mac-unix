@@ -52,9 +52,14 @@ int main(void)
 	CHECK(!direct_format_ok(&q, 4, 1024, 640, 480, page), "another depth");
 	CHECK(!direct_format_ok(&q, 8, 1024, 640, 480, (void *)(uintptr_t)0x10010), "unaligned screen");
 	q.offset = 0xe00;
-	CHECK(!direct_format_ok(&q, 8, 1024, 640, 480, page), "unaligned frame buffer");
+	CHECK(!direct_format_ok(&q, 8, 1024, 640, 480, page), "frame buffer inside its page, screen at the page start");
 	q.offset = 0; q.bpp = 1; q.stride = 64; q.w = 512; q.h = 342;
-	CHECK(direct_format_ok(&q, 1, 64, 512, 342, page), "SE/30 1-bit screen");
+	CHECK(direct_format_ok(&q, 1, 64, 512, 342, page), "1-bit screen");
+	q.offset = 0x40;		/* the SE/30's frame buffer starts 0x40 into its page */
+	CHECK(!direct_format_ok(&q, 1, 64, 512, 342, page), "SE/30: a screen at the page start does not match");
+	CHECK(direct_format_ok(&q, 1, 64, 512, 342, (void *)(uintptr_t)0x10040), "SE/30: a screen 0x40 into its page matches");
+	q.offset = 0x1040;
+	CHECK(!direct_format_ok(&q, 1, 64, 512, 342, (void *)(uintptr_t)0x10040), "an offset past the first page is refused");
 
 	/* Swapping: the screen keeps its picture across file -> other file ->
 	 * anonymous memory, and the rest of the mapping is untouched. */
@@ -66,7 +71,7 @@ int main(void)
 	for (size_t i = 0; i < copy; i++) base[i] = (uint8_t)(i * 7);
 	base[4 * 4096] = 0x55;
 	uint8_t *tmp = malloc(copy);
-	CHECK(direct_remap(base, len, copy, fbf, 0, tmp) == 0, "frame buffer mapped under the screen");
+	CHECK(direct_remap(base, len, 0, copy, fbf, 0, tmp) == 0, "frame buffer mapped under the screen");
 	int same = 1;
 	for (size_t i = 0; i < copy; i++) same &= base[i] == (uint8_t)(i * 7);
 	CHECK(same, "the picture moved to the frame buffer");
@@ -75,11 +80,21 @@ int main(void)
 	CHECK(base[4 * 4096] == 0x55, "the rest of the window is untouched");
 	base[0] = 0x99;			/* the Mac draws directly */
 	CHECK(pread(win, &probe, 1, 0) == 1 && probe == 0, "drawing reaches the frame buffer only");
-	CHECK(direct_remap(base, whole, copy, win, 0, tmp) == 0 && base[0] == 0x99 &&
+	CHECK(direct_remap(base, whole, 0, copy, win, 0, tmp) == 0 && base[0] == 0x99 &&
 	      pread(win, &probe, 1, 0) == 1 && probe == 0x99, "back in the window with the latest picture");
-	CHECK(direct_remap(base, len, copy, -1, 0, NULL) == 0 && base[0] == 0x99 && base[copy-1] == (uint8_t)((copy-1)*7),
+	CHECK(direct_remap(base, len, 0, copy, -1, 0, NULL) == 0 && base[0] == 0x99 && base[copy-1] == (uint8_t)((copy-1)*7),
 	      "anonymous memory (a shadow screen) keeps the picture too");
-	CHECK(direct_remap(base + 1, len, copy, -1, 0, NULL) < 0, "unaligned base refused");
+	CHECK(direct_remap(base + 1, len, 0, copy, -1, 0, NULL) < 0, "unaligned base refused");
+	CHECK(direct_remap(base, len, 4096, len - 4095, -1, 0, NULL) < 0, "a screen past the mapping is refused");
+	/* A screen 0x40 into its page (SE/30): those bytes move, no others. */
+	for (size_t i = 0; i < copy; i++) base[0x40 + i] = (uint8_t)(i * 3);
+	base[0x3f] = 0xaa;
+	CHECK(direct_remap(base, len, 0x40, copy, fbf, 0, tmp) == 0, "frame buffer mapped under a screen inside its page");
+	same = 1;
+	for (size_t i = 0; i < copy; i++) same &= base[0x40 + i] == (uint8_t)(i * 3);
+	CHECK(same && pread(fbf, &probe, 1, 0x40 + 5) == 1 && probe == 15, "the picture lands 0x40 into the frame buffer");
+	CHECK(base[0x3f] != 0xaa, "the bytes before the screen are the frame buffer's");
+	CHECK(direct_remap(base, len, 0x40, copy, -1, 0, tmp) == 0 && base[0x40 + 5] == 15, "and back to anonymous memory");
 	munmap(base, whole);
 	free(tmp);
 	close(win);

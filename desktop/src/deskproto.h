@@ -235,6 +235,11 @@ struct desk_window {
 	uint16_t w, h_;
 	uint32_t stride;	/* bytes per row of the buffer */
 	uint32_t size;		/* bytes to mmap */
+	/* Where pixel 0,0 of a 1-bit frame buffer lies in its page (the
+	 * SE/30's is at 0x40): a client that keeps a shadow screen puts its
+	 * own there, so that it can draw directly. 0 otherwise. */
+	uint16_t fb_page_offset;
+	uint16_t reserved;
 };
 
 struct desk_error {
@@ -265,8 +270,8 @@ struct desk_palette {
  * full-screen Mac the frame buffer itself: DESK_DIRECT with on = 1 carries
  * two descriptors, the frame buffer and the write end of a pipe. If the
  * client's current screen has exactly this format (bpp, stride, w, h_,
- * pixel 0,0 at the start of the descriptor's page at offset), it maps the
- * frame buffer over its screen, copies its picture there and keeps the
+ * and pixel 0,0 at byte offset in its page, as in the frame buffer's
+ * mapping from 0), it maps the frame buffer over its screen, copies its picture there and keeps the
  * pipe open. Otherwise it closes the pipe at once and answers
  * DESK_DIRECT_STATE with on = 0 and reason DESK_DIRECT_FORMAT.
  *
@@ -286,7 +291,7 @@ struct desk_direct {
 	uint16_t bpp;		/* bits per pixel: 1 or 8 */
 	uint32_t stride;	/* bytes per row */
 	uint16_t w, h_;		/* pixels */
-	uint32_t offset;	/* page-aligned mmap offset of pixel 0,0 */
+	uint32_t offset;	/* pixel 0,0 in the mapping's first page (< 4096) */
 	uint32_t serial;	/* the server's; the state message echoes it */
 	uint16_t reason;	/* DESK_DIRECT_STATE: DESK_DIRECT_* */
 	uint16_t reserved;

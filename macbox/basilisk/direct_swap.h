@@ -28,17 +28,18 @@
 
 /* Replace LEN bytes (a multiple of the page size) at BASE, a page-aligned
  * part of an existing mapping, with FD at OFFSET (shared), or with
- * anonymous private memory if FD < 0. The first COPY bytes keep their
- * contents. Returns 0, or -1 with the old mapping and contents intact.
- * TMP, if given, holds at least COPY bytes. */
-static inline int direct_remap(uint8_t *base, size_t len, size_t copy, int fd, long offset, uint8_t *tmp)
+ * anonymous private memory if FD < 0. The COPY bytes from BASE + SKIP
+ * (the screen) keep their contents. Returns 0, or -1 with the old mapping
+ * and contents intact. TMP, if given, holds at least COPY bytes. */
+static inline int direct_remap(uint8_t *base, size_t len, size_t skip, size_t copy, int fd, long offset,
+			       uint8_t *tmp)
 {
-	if (!base || !len || ((uintptr_t)base | len) & 4095 || copy > len)
+	if (!base || !len || ((uintptr_t)base | len) & 4095 || skip + copy > len)
 		return -1;
 	uint8_t *saved = tmp ? tmp : (uint8_t *)malloc(copy ? copy : 1);
 	if (!saved)
 		return -1;
-	memcpy(saved, base, copy);
+	memcpy(saved, base + skip, copy);
 	void *p = fd >= 0 ? mmap(base, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, offset)
 	                  : mmap(base, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	int ok = p == (void *)base;
@@ -46,7 +47,7 @@ static inline int direct_remap(uint8_t *base, size_t len, size_t copy, int fd, l
 	 * caller's fallback (the window buffer or anonymous memory) gets the
 	 * picture back either way. */
 	if (ok)
-		memcpy(base, saved, copy);
+		memcpy(base + skip, saved, copy);
 	if (!tmp)
 		free(saved);
 	return ok ? 0 : -1;
@@ -91,7 +92,7 @@ static inline int direct_format_ok(const direct_request *q, uint32_t bpp, uint32
 				   uint32_t w, uint32_t h, const void *base)
 {
 	return q->bpp == bpp && q->stride == stride && q->w == w && q->h == h &&
-	       !(q->offset & 4095) && !((uintptr_t)base & 4095) && (bpp == 1 || bpp == 8);
+	       q->offset < 4096 && ((uintptr_t)base & 4095) == q->offset && (bpp == 1 || bpp == 8);
 }
 
 #endif

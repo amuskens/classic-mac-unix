@@ -587,12 +587,21 @@ static int send_msg(Client *c, void *msg, int len, int fd)
  * draws on itself, with the Mac's colours the desktop's (identity
  * palette). 1 bit: black is 1, as on the Mac. The pixels must start on a
  * page: a Mac keeps its screen's address. */
+/* A 1-bit screen may start inside its page: the client's shadow screen
+ * starts at the same place in its own (DESK_WINDOW fb_page_offset). The
+ * 8-bit window buffer is the memfd's pages, so there it must be 0. */
+static unsigned direct_page_offset(void)
+{
+	return fb_fd >= 0 && fb_bpp == 1 ? fb_fix.smem_start & 4095 : 0;
+}
+
 static int direct_fb_ok(void)
 {
-	if (fb_fd < 0 || (fb_fix.smem_start & 4095) || display.console)
+	if (fb_fd < 0 || display.console)
 		return 0;
 	if (fb_bpp == 8)
-		return wm_direct_fb && !display.gray && fb_fix.visual == FB_VISUAL_PSEUDOCOLOR;
+		return !(fb_fix.smem_start & 4095) && wm_direct_fb && !display.gray &&
+		       fb_fix.visual == FB_VISUAL_PSEUDOCOLOR;
 	return fb_bpp == 1 && fb_fix.visual == FB_VISUAL_MONO10;
 }
 
@@ -621,7 +630,7 @@ int plat_direct_offer(Win *w)
 	m.stride = fb_fix.line_length;
 	m.w = screen.w;
 	m.h_ = screen.h;
-	m.offset = 0;
+	m.offset = direct_page_offset();
 	m.serial = ++serial;
 	int fds[2] = { fb_fd, p[1] };
 	struct iovec iov = { &m, sizeof m };
@@ -1575,6 +1584,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	r.h_ = h;
 	r.stride = stride;
 	r.size = size;
+	r.fb_page_offset = direct_page_offset();
 	int sent = send_msg(c, &r, sizeof r, fd);
 	close(fd);
 	/* desk_wait drops events before DESK_WINDOW. Send the initial guest

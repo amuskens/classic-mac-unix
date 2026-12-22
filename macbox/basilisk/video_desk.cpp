@@ -241,8 +241,8 @@ static direct_request direct_req = { DIRECT_NONE, -1, -1 };	// under direct_lock
 static volatile int direct_pending;		// direct_req.want != DIRECT_NONE
 // The Mac thread's state
 static bool direct_on;
-static uint8 *direct_base;			// the Mac's screen, now the frame buffer's pages
-static size_t direct_len, direct_copy;
+static uint8 *direct_base;			// the page of the Mac's screen, now the frame buffer's
+static size_t direct_len, direct_skip, direct_copy;	// (the screen starts direct_skip into it)
 static bool direct_shadow;			// direct_base is the shadow screen (else desk_buf)
 static int direct_fb = -1, direct_ack = -1;
 static uint8 *direct_tmp;
@@ -352,15 +352,15 @@ static void direct_off(void)
 	// The window: map the whole buffer again, so that it is one mapping
 	// of the memfd as before (the desktop's page tracking needs that)
 	const size_t whole = (desk_size + 4095) & ~(size_t)4095;
-	int r = direct_shadow ? direct_remap(direct_base, direct_len, direct_copy, -1, 0, direct_tmp)
-	                      : direct_remap(direct_base, whole, direct_copy, desk_memfd, 0, direct_tmp);
+	int r = direct_shadow ? direct_remap(direct_base, direct_len, direct_skip, direct_copy, -1, 0, direct_tmp)
+	                      : direct_remap(direct_base, whole, 0, direct_copy, desk_memfd, 0, direct_tmp);
 	if (r < 0) {
 		// The frame buffer may be gone from under the Mac: put memory
 		// there whatever it takes, with the picture saved in direct_tmp
 		void *p = direct_shadow
 			? mmap(direct_base, direct_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
 			: mmap(direct_base, whole, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, desk_memfd, 0);
-		if (p == (void *)direct_base) memcpy(direct_base, direct_tmp, direct_copy);
+		if (p == (void *)direct_base) memcpy(direct_base + direct_skip, direct_tmp, direct_copy);
 		printf("macbox: direct drawing: could not put the screen back (%s)\n", strerror(errno));
 	}
 	if (direct_shadow) ShadowHold(false);	// repaint the window from the shadow screen
@@ -384,7 +384,9 @@ static void direct_on_apply(direct_request &q)
 		direct_state(0, DESK_DIRECT_FORMAT, q.serial);
 		return;
 	}
-	size_t copy = (size_t)bpr * h, len = (copy + 4095) & ~(size_t)4095;
+	// (a 1-bit screen may start inside its page, as the frame buffer does)
+	size_t skip = q.offset, copy = (size_t)bpr * h, len = (skip + copy + 4095) & ~(size_t)4095;
+	uint8 *page = base - skip;
 	if (direct_tmp_len < copy) {
 		free(direct_tmp);
 		direct_tmp = (uint8 *)malloc(copy);
@@ -397,12 +399,12 @@ static void direct_on_apply(direct_request &q)
 		return;
 	}
 	if (shadow) ShadowHold(true);	// the shadow screen is now the display
-	if (direct_remap(base, len, copy, q.fb_fd, q.offset, direct_tmp) < 0) {
+	if (direct_remap(page, len, skip, copy, q.fb_fd, 0, direct_tmp) < 0) {
 		int e = errno;
 		void *p = shadow
-			? mmap(base, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
-			: mmap(base, (desk_size + 4095) & ~(size_t)4095, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, desk_memfd, 0);
-		if (p == (void *)base) memcpy(base, direct_tmp, copy);
+			? mmap(page, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+			: mmap(page, (desk_size + 4095) & ~(size_t)4095, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, desk_memfd, 0);
+		if (p == (void *)page) memcpy(base, direct_tmp, copy);
 		if (shadow) ShadowHold(false);
 		close(q.fb_fd);
 		close(q.ack_fd);
@@ -411,8 +413,9 @@ static void direct_on_apply(direct_request &q)
 		return;
 	}
 	direct_on = true;
-	direct_base = base;
+	direct_base = page;
 	direct_len = len;
+	direct_skip = skip;
 	direct_copy = copy;
 	direct_shadow = shadow;
 	direct_fb = q.fb_fd;
@@ -1030,6 +1033,7 @@ bool DeskVideoInit(bool classic)
 		nw.flags |= DESK_WF_FBSTRIDE;
 	strcpy(nw.title, title);
 	struct desk_window win;
+	memset(&win, 0, sizeof win);	// (an older desk sends no fb_page_offset)
 	int fd = -1;
 	if (send(desk_fd, &nw, sizeof nw, MSG_NOSIGNAL) < 0 ||
 	    desk_wait(DESK_WINDOW, &win, sizeof win, &fd) < 0 || fd < 0) {
@@ -1072,7 +1076,7 @@ bool DeskVideoInit(bool classic)
 	       desk_close_shutdown ? ", close box shuts the Mac down" : "");
 	// 1, 2 and 4 bpp (and 8 in a direct-colour window) at the same size
 	shadow_surface surface = { desk_buf, desk_stride, desk_w, desk_h, desk_depth };
-	ShadowInit(surface, mode, modes, desk_in_background);
+	ShadowInit(surface, mode, modes, desk_in_background, win.fb_page_offset);
 	desk_monitor_desc *monitor = new desk_monitor_desc(modes, mode.depth, mode.resolution_id);
 	monitor->set_mac_frame_base(Host2MacAddr(desk_buf));
 	VideoMonitors.push_back(monitor);
