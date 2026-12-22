@@ -61,6 +61,10 @@ typedef struct Win {
 	uint32_t page_polls, clean_polls, direct_rows, next_audit;
 	uint16_t poll_cost, poll_delay;
 	uint8_t audit_phase, audit_slice, misses, quiet, small_change, favor_foreground;
+	/* Quiet front Mac (wm.c): the Mac said it is busy (DESK_BUSY), the
+	 * last complete polls that changed a quarter of the window or more,
+	 * and whether the current interval is a quiet one. */
+	uint8_t mac_busy, big_changes, quiet_front;
 	uint32_t ev_keys, ev_buttons, ev_moves;	/* events sent to the client (stats) */
 } Win;
 
@@ -106,6 +110,9 @@ extern int wm_effects;
 extern int wm_dock_slide;	/* animate automatic Dock hiding (default on) */
 extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
+extern int wm_quiet_front; /* poll a busy front Mac with no input less often (default on) */
+/* DESK_BUSY from the Mac that owns W. */
+void wm_mac_busy(Win *w, int busy, uint32_t now);
 int wm_fullscreen(const Win *w);
 void wm_init(Surface *screen);
 void wm_private_panel(void (*draw)(Surface *), Rect bounds);

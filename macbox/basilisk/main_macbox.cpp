@@ -30,6 +30,7 @@
 #include "fpe_frame.h"
 #include "host_fpu.h"
 #include "fast_tp.h"
+#include "desk_busy.h"
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -183,6 +184,9 @@ extern bool DeskCanNap(void);
 extern bool DeskQuietTarget(void);
 extern bool DeskDocumentTargetFront(void);
 extern bool DeskIdleContext(void);
+extern void DeskBusy(void);
+extern void DeskIdleAgain(void);
+static void note_idle_point(void);
 extern unsigned MacboxIdlePeriods(unsigned maximum, int32 period);
 void MacboxWakeOnInput(void);
 extern bool SoundActive(void);
@@ -275,6 +279,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		SoundSignIn(r);
 	snapshot_emulop_depth--;
 	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0) {
+		note_idle_point();
 		appmac_idle();		// app Macs: the startup application is running
 		if (desk_color_pending && DeskStartColor(r)) return;
 		snapshot_emulop_done((uint16)opcode, r);
@@ -625,6 +630,16 @@ void macbox_tick_watchdog(void)
 }
 
 uint32 macbox_tick_count(void) { return tick_heartbeat; }
+
+// Quiet front Mac (DESK_BUSY): the tick count at the last task-level idle
+// point. The tick thread tells desk the Mac is busy after DESK_BUSY_TICKS
+// ticks without one, unless the Mac thread is in an idle wait (desk_busy.h).
+static uint32 idle_heartbeat;
+static void note_idle_point(void)
+{
+	__atomic_store_n(&idle_heartbeat, desk_idle_stamp(tick_heartbeat), __ATOMIC_RELAXED);
+	DeskIdleAgain();
+}
 
 // Linux/m68k syscall ABI. On this path the expected result is a timeout.
 // Return negative errno directly, avoiding a TLS lookup on every timeout.
@@ -1048,6 +1063,9 @@ static void *tick_func(void *arg)
 				}
 			}
 		}
+		if (desk_busy_due(tick_heartbeat, __atomic_load_n(&idle_heartbeat, __ATOMIC_RELAXED),
+		                  __atomic_load_n(&nap_waiting, __ATOMIC_RELAXED) != 0))
+			DeskBusy();
 		tick_step = 4;
 		post_interrupt(flags, periods);
 		if (flags & INTFLAG_1HZ)

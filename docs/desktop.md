@@ -251,6 +251,45 @@ before starting another window. It resumes at the first deferred window.
 Background windows have separate limits. See the [Phase 2 tests](phase2.md)
 for measurements and the manual switch.
 
+**Quiet front Mac.** The interval is never shorter than a budget of 1.5 to
+2 times the window's poll cost. So on a slow machine desk takes a fixed
+share of the CPU, whatever a poll costs. On the Snow SE/30 model it was
+about 20% while Speedometer ran in a visible window, and Mac code got 9%
+(`out/snow-bench/quiet-front/`). A faster or cheaper poll only means more
+polls in the same share. macbox therefore tells desk when Mac OS is
+computing: its tick thread sends `DESK_BUSY` 1 once the Mac has not
+reached a task-level idle point (the SynchIdleTime EMUL_OP) for 30 ticks
+(half a second), and the Mac thread sends 0 at the next idle point.
+Only changes are sent. Start-up, before the first idle point, and the
+idle waits do not count as busy. While the front Mac is busy, has had no
+input for 2 s, and no mouse button is down, desk polls it every 25 poll
+costs, kept between 1 and 2 s. It runs the rotating audit every 5 s
+instead of every 300 ms. Several things return it to the usual schedule
+at once:
+- input (motion asks for a poll in 10 ms as before);
+- the Mac's next idle point, so a finished computation shows at once;
+- two complete polls in a row that each change a quarter of the window
+  or more (video or animation in a loop that never idles).
+
+A progress bar or counter in a busy Mac is updated once or twice a
+second.
+
+On the Snow SE/30 model (16 MB, CPU-only Speedometer 4.02, three tests
+each, `out/snow-bench/quiet-front-impl/`), the CPU score with the window
+visible went from 0.026 on main (0.025 with the switch off) to 0.038 to
+0.039, +47%. desk's share went from 20.6% to 6.1%, and Mac code from 8.9%
+to 13.2% of the cycles. Minimised, the score stayed at 0.046 to 0.047.
+These figures are emulated time, not a measurement of a real SE/30. On
+the Quadra the earlier runs put desk at about 15 polls a second during a
+visible CPU test; the expected gain there is 6 to 9%, not measured yet
+([test plan](quiet-front-test-plan.md)).
+
+To turn this off, create `/etc/desk/no-quiet-front` or start desk
+with `DESK_NO_QUIET_FRONT` set. desk reads the file at start and again, at
+most once a second, when a Mac reports that it is busy, so the switch
+applies from the next busy Mac without a restart. With `-v`, desk logs each
+report (`mac TITLE: busy` and `idle again`).
+
 **Screen size.** A Mac's screen size is fixed when it boots (Basilisk offers
 the modes, the Mac chooses at startup and in the Monitors control panel). The
 window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,
