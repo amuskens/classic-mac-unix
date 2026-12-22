@@ -36,6 +36,15 @@ in /sys/module/kernel/parameters/seccomp_cache_first:
   2  both (the default)
   1  only the C check in __seccomp_filter() (the trace entry path stays)
   0  the old behaviour
+
+Measured in Snow (SE/30 model, mac_ram=16M, Speedometer 4.02 CPU test in
+MacBox, two builds each): __seccomp_filter calls 290-330/s -> 0, the
+system call entry and seccomp share of all cycles 3.0-3.3% -> 1.5%,
+memset/memcpy -1.3 points; CPU score 0.0265 -> 0.032 visible, 0.047 ->
+0.055 minimised; with 0112, 0.040 -> 0.043 and 0.0645 -> 0.0675.  QEMU
+q800 with -icount shift=0, 68040 kernel: a filtered getpid() costs 490
+instructions more than an unfiltered one before, 350 after (180 and 60
+with 0112).
 ---
 diff --git a/arch/m68k/kernel/entry.S b/arch/m68k/kernel/entry.S
 --- a/arch/m68k/kernel/entry.S

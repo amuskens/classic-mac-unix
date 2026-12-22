@@ -279,8 +279,9 @@ The filter (`build_filter`) is installed after the drop to the user with
 3. a binary search over the sorted allowlist (~150 numbers: 8-9
    comparisons, not 150), leaves jump to per-call blocks. Plain entries
    end in `ALLOW` without looking at arguments, so the kernel's cache
-   allows them without running the filter at all; only the calls with
-   argument checks (below) and refused calls run it.
+   allows them without running the filter at all (and, with patch 0124,
+   without m68k's slow trace entry path or a `seccomp_data`); only the
+   calls with argument checks (below) and refused calls run it.
 4. argument checks:
    - `socket`: `AF_INET` only (slirp)
    - `socketpair`: `AF_UNIX` with `SOCK_STREAM` or `SOCK_SEQPACKET` only
@@ -1062,6 +1063,72 @@ cacheable): 7.5 s more boot and 6 % idle CPU. With the cache it is 3.9 s
 and about 2.3 % of an emulated 68040. On an LC II (68030, 16 MHz) that is
 the price of the seccomp layer; `sandbox all -seccomp` keeps the rest.
 
+**Cache first (patch 0124).** Even with every frequent call cached, the
+kernel filled a 64-byte `seccomp_data` (memset, the six arguments,
+64-bit stores) in `__seccomp_filter()` before it looked at the cache, and
+m68k's `system_call` sent every call of a filtered task through
+`do_trace_entry` (switch stack, `syscall_trace_enter`). Patch 0124 asks
+the action cache with the number first: `seccomp_cache_allows()` in
+`kernel/seccomp.c` (the C version, also used by `__seccomp_filter()`
+before it fills `seccomp_data`), called from `system_call` before
+`do_trace_entry`. A call the cache allows goes straight to the call table.
+Everything else, including a traced task, takes the old path. The
+decisions are the same: the bitmap is the one `seccomp_run_filters()`
+reads, and on m68k (no compat ABI) the number is its whole key. The exit
+path does not change (0112 on `kernel/m68k-sched-overhead` removes the
+spurious `schedule()` there).
+
+Switch: `seccomp_cache_first=N` on the command line, or at run time in
+`/sys/module/kernel/parameters/seccomp_cache_first` (it applies to the
+next system call): 2 both (default), 1 only the C check, 0 the old path.
+`tools/seccomp-cache-test` calls every system call number from -1 to 520
+under a test filter at levels 0, 1 and 2. The filter has plain allows, an
+argument check, ERRNO, TRAP, LOG and KILL_PROCESS rules, and a second
+stacked filter. The test checks each outcome against the rule table and
+across levels (`run.sh` in QEMU; `run.sh --host` checks the program
+itself on any Linux).
+
+Measured in Snow's SE/30 model (68030, 16 MHz, `mac_ram=16M`), Speedometer
+4.02 CPU, 2 tests per window state. The figures are not from a real Mac.
+macbox, macbox-tick and macprintd make about 305 filtered calls a second:
+`clock_gettime64`, `clock_nanosleep_time64`, `get_thread_area`, `tgkill`,
+`rt_sigreturn` and `poll`, all plain allows. With 0124 all of them take
+the fast path: `__seccomp_filter` calls go from 290 to 330 a second to 0.
+
+| kernel | CPU visible | CPU minimised | entry + seccomp, % of cycles | Mac RAM code, % of cycles |
+|---|---|---|---|---|
+| main (two builds) | 0.0265, 0.0265 | 0.047, 0.046 | 3.0 / 3.3 | 9.0 / 15.8 |
+| main, `entry.S` shifted by 52 or 50 bytes (layout controls) | 0.026, 0.0255 | 0.047, 0.046 | | |
+| main + 0124 (two builds) | 0.0325, 0.032 | 0.055, 0.055 | 1.5 / 1.5 | 11.2 / 18.6 |
+| main + 0124, `seccomp_cache_first=0` | 0.025 | 0.0415 | 3.3 / 3.7 | 8.4 / 14.3 |
+| main + 0112 | 0.040 | 0.0645 | 3.7 / 3.8 | 13.9 / 21.8 |
+| main + 0112 + 0124 | 0.043 | 0.0675 | 1.6 / 1.6 | 14.9 / 23.2 |
+
+0124 frees about 2.9 % of all cycles: the entry path (−1.5 points) and
+memset/memcpy (−1.3 points), about 1,500 model cycles per filtered call.
+Speedometer's CPU score rises by 17 to 21 % on main and by 5 to 8 % with
+0112. The Mac gets only 9 to 23 % of the cycles in this model, so a small
+saving is a large share of its time. Graphics (one visible test each)
+frees the same 2.5 % of cycles, but the score changed by at most one
+reading step (0.009 → 0.010; 0.012 both with 0112), which this model
+cannot resolve. In QEMU's q800 with `-icount shift=0` (counts, not times),
+a filtered `getpid()` on the 68040 kernel costs 490 instructions more than
+an unfiltered one on main and 350 with 0124. With 0112 the figures are 180
+and 60. On the Quadra the expected gain is about 1 to 2 % of CPU: 300 to
+500 calls a second at 15 to 25 µs saved each. The Quadra plan is in
+`out/next-four/seccomp/QUADRA-TEST.md`.
+
+Open point: the switch-off row is below main (−6 % visible, −12 %
+minimised), more than its extra instructions per call can cost (a
+compare, a load and two branches, about 45 cycles). In that run the Mac
+itself behaves differently: about 10 % more timer signals delivered, fewer
+Mac traps and a longer test. Two main builds with `entry.S` shifted by
+unreachable `nop`s (52 and 50 bytes) scored 0.026 / 0.047 and
+0.0255 / 0.046. So layout alone moves main by at most one reading step,
+and the cause of the rest is not known. The decisions at level 0 are the
+old ones (`seccomp-cache-test`). The Quadra plan compares level 0 with the
+working kernel as well as with level 2.
+
 ### 5.4 After the third review (R1, R2, the question, snapshots)
 
 QEMU q800, kernel and userland built from this tree (`out/build.log`).
@@ -1178,9 +1245,11 @@ Terminal, can still do:
 - **Links already in the share** are followed by the user's own programs
   (not by macbox, not by the Remote Toolbox): `~/Mac` is written by the
   Mac, and the user should treat it like a download folder.
-- **The seccomp cost** (section 5) is the one layer with a price; a
-  `get_thread_area`-free thread pointer on m68k (a kernel helper page, as
-  ARM has) would remove most of it, for every program, sandboxed or not.
+- **The seccomp cost** (section 5) is the one layer with a price. Patch
+  0124 (cache first) removes about half of it, the slow entry path, for
+  calls the cache allows. A `get_thread_area`-free thread pointer on m68k
+  (a kernel helper page, as ARM has) would remove most of the rest, for
+  every program, sandboxed or not.
 - **m68k `syscall_get_arguments()` bug** (known-issues.md): worked around
   at run time; worth an upstream patch.
 - **XPRAM in an old `~/.macbox`** is not carried over to
