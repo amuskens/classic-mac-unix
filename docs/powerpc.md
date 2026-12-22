@@ -44,6 +44,9 @@ even without MacBox so Finder can connect without bypassing the check.
 The desktop enumerates input once. Startup waits briefly for the QEMU USB
 mouse, which enumerates after the keyboard. Use the launcher’s explicit
 USB devices. The emulated ADB mouse produced incorrect button reports.
+At 8 bits per pixel the desktop draws in the cache-inhibited frame buffer.
+Its fills there avoid `dcbz`, which traps on a G4 (see
+[frame buffer fills](desktop-portability.md#frame-buffer-fills-on-powerpc)).
 
 ## Live CD for the Quicksilver 800 MHz
 

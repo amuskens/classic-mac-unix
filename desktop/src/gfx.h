@@ -8,7 +8,9 @@
 #ifndef DESK_GFX_H
 #define DESK_GFX_H
 
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef struct { int x0, y0, x1, y1; } Rect;	/* half-open: x0 <= x < x1 */
 
@@ -69,6 +71,25 @@ extern uint8_t C_WHITE, C_BLACK, C_GRAY1, C_GRAY2, C_GRAY3, C_GRAY4, C_GRAY5,
 	C_SELECT; /* Appearance highlight colour: selected text and list rows */
 /* Text on a C_SELECT background. */
 static inline uint8_t gfx_select_ink(void) { return C_SELECT == C_BLACK ? C_WHITE : C_BLACK; }
+
+/* Fill n pixel bytes with c. On PowerPC the frame buffer is mapped
+ * cache-inhibited, and glibc's memset clears zero runs with dcbz, which
+ * traps there once per 32 bytes. The server registers the frame buffer's
+ * mapping with gfx_set_uncached; fills inside it use word stores
+ * (fill_uncached in sync_row.h). Elsewhere this is memset. */
+#if defined(__powerpc__)
+extern uint8_t *gfx_uncached, *gfx_uncached_end;
+void gfx_fill_uncached(uint8_t *p, uint8_t c, size_t n);
+static inline void gfx_set_uncached(uint8_t *p, size_t n) { gfx_uncached = p; gfx_uncached_end = p + n; }
+static inline void gfx_memset(uint8_t *p, uint8_t c, size_t n)
+{
+	if (p >= gfx_uncached && p < gfx_uncached_end) gfx_fill_uncached(p, c, n);
+	else memset(p, c, n);
+}
+#else
+static inline void gfx_set_uncached(uint8_t *p, size_t n) { (void)p; (void)n; }
+static inline void gfx_memset(uint8_t *p, uint8_t c, size_t n) { memset(p, c, n); }
+#endif
 
 void surface_init(Surface *s, uint8_t *pix, int w, int h, int stride);
 void gfx_set_clip(Surface *s, Rect r);	/* clipped to the surface bounds */
