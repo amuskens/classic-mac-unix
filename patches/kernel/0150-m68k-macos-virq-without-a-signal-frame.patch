@@ -1,0 +1,396 @@
+From f235fd80d153f9beddc3be72efb1aa462b618979 Mon Sep 17 00:00:00 2001
+From: Anders Muskens <amuskens@me.com>
+Date: Tue, 22 Dec 2026 15:41:03 +0100
+Subject: [PATCH] m68k: Mac personality: take the Mac's interrupt signal
+ without a signal frame
+
+macbox drives the Mac's 60 Hz interrupt with a POSIX timer signal to the
+Mac thread, and its other interrupt sources tgkill the same signal. The
+handler counts the timer periods, raises the interrupt flags and, at
+virtual IPL 0 with A7 on the Mac stack, pushes the level-1 autovector
+frame and continues at the Mac's handler. On a 16 MHz 68030 the signal
+frame around that work (FPU save, a 684-byte frame, the handler's
+trampoline, sigreturn and FPU restore) costs more than the work.
+
+PR_M68K_MACOS_VIRQ registers a block with the handler's counters, the
+address of the interrupt flags word and the signal number. do_signal()
+then hands that signal to m68k_macos_virq() once get_signal() has
+dequeued it. Where the handler's work can be done exactly, the kernel
+does it with user accesses only and consumes the signal; otherwise (a
+system call is returning, the virtual IPL is raised, A7 is outside the
+Mac stack, a read or the frame push faults, the task is traced) the
+signal reaches the handler as before. The timer, its overrun counting,
+waking a sleeping thread and blocking the signal for a pause are not
+touched: only the delivery is.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/m68k/include/asm/processor.h  |   8 ++
+ arch/m68k/include/uapi/asm/macos.h |  50 ++++++++
+ arch/m68k/kernel/macos.c           | 190 +++++++++++++++++++++++++++++
+ arch/m68k/kernel/process.c         |   2 +
+ arch/m68k/kernel/signal.c          |   6 +
+ include/uapi/linux/prctl.h         |   2 +
+ 6 files changed, 258 insertions(+)
+
+diff --git a/arch/m68k/include/asm/processor.h b/arch/m68k/include/asm/processor.h
+index 0467199..ed8cc9f 100644
+--- a/arch/m68k/include/asm/processor.h
++++ b/arch/m68k/include/asm/processor.h
+@@ -152,6 +152,11 @@ struct thread_struct {
+ 	unsigned long  macos_flags;	/* M68K_MACOS_F_*, 0 = off */
+ 	unsigned long  macos_trap_lo;	/* TRAP #n in [lo, hi) is the guest's */
+ 	unsigned long  macos_trap_hi;	/* 0: off (tested in system_call) */
++	struct {			/* PR_M68K_MACOS_VIRQ */
++		unsigned long block;	/* user struct m68k_macos_virq *, 0: off */
++		unsigned long intflags, timer_bits, wake, stack_limit;
++		unsigned short sig, max_periods;
++	} macos_virq;
+ #ifdef CONFIG_PROC_FS
+ 	struct {
+ 		unsigned long user, mactrap, fpsp040, other;
+@@ -165,6 +170,9 @@ struct thread_struct {
+ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ 		     unsigned long arg4, unsigned long arg5);
+ #define M68K_MACOS_CTL(op, a3, a4, a5)	m68k_macos_prctl(op, a3, a4, a5)
++struct ksignal;
++struct pt_regs;
++bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs);
+ #endif
+ 
+ #define INIT_THREAD  {							\
+diff --git a/arch/m68k/include/uapi/asm/macos.h b/arch/m68k/include/uapi/asm/macos.h
+index 11140f1..6672aaf 100644
+--- a/arch/m68k/include/uapi/asm/macos.h
++++ b/arch/m68k/include/uapi/asm/macos.h
+@@ -67,6 +67,56 @@ struct m68k_macos_vcpu {
+ 	__u32	emulop_entry;	/* user address: where an emulator trap goes */
+ };
+ 
++/*
++ * Virtual interrupts without a signal handler:
++ *
++ *	prctl(PR_M68K_MACOS, PR_M68K_MACOS_VIRQ, &virq, signo, 0);
++ *	prctl(PR_M68K_MACOS, PR_M68K_MACOS_VIRQ, 0, 0, 0);	(off)
++ *
++ * Needs the personality (PR_M68K_MACOS_ENABLE) on the calling thread.  The
++ * process keeps its handler for signo; it stays the reference and the
++ * fallback.  When signo is about to be delivered to this thread on the
++ * return from an interrupt or exception (never from a system call), and:
++ *
++ *  - the real SR is user mode without trace, the frame is format $0,
++ *  - virq.inhibit is 0,
++ *  - the virtual SR has S set, T1/T0 clear and IPL 0,
++ *  - 8 <= A7 < virq.stack_limit,
++ *  - the interrupt flags word (after a timer signal's timer_bits) is not 0,
++ *  - vbr[25] (vector offset $64) is a nonzero even address,
++ *
++ * the kernel does what the handler would do instead of building a signal
++ * frame: for a timer signal (si_code SI_TIMER) it adds the periods the
++ * signal stands for to the counters below, ORs timer_bits into the flags
++ * word, sets vcpu.pending to level 1 and clears the wake word; then it
++ * pushes the level-1 autovector frame {SR, PC, $0064} at A7 - 8, sets the
++ * virtual SR to S | IPL 1 and continues at vbr[25].  Otherwise, and when a
++ * read or the frame push faults, the signal goes to the handler as before.
++ * A fault on a write after the frame is pushed is SIGSEGV.
++ */
++struct m68k_macos_virq {
++	/* configuration, copied by PR_M68K_MACOS_VIRQ */
++	__u32	intflags;	/* user address of the 32-bit interrupt flags
++				 * word (4-byte aligned) */
++	__u32	timer_bits;	/* ORed into it for each timer signal */
++	__u32	wake;		/* user address of a 32-bit word set to 0 by
++				 * a timer signal if it is not 0; 0: none */
++	__u32	stack_limit;	/* frames only while A7 < stack_limit */
++	__u32	max_periods;	/* cap on the periods of one timer signal */
++	/* read on every signal */
++	__u32	inhibit;	/* nonzero: every signal goes to the handler */
++	/* for each timer signal taken here (the handler keeps the same
++	 * counts for the signals it gets) */
++	__u32	periods;	/* += n = min(1 + si_overrun, max_periods) */
++	__u32	heartbeat;	/* += n */
++	__u32	signals;	/* += 1 */
++	__u32	overruns;	/* += n - 1 */
++	__u32	dropped;	/* += what max_periods cut off */
++	/* statistics */
++	__u32	n_virq;		/* signals taken as a virtual interrupt */
++	__u32	n_fallback;	/* signals left to the handler */
++};
++
+ /* what MOVEC CACR,Rn reads under M68K_MACOS_F_CACHE */
+ #define M68K_MACOS_CACR_VALUE	0x3111
+ 
+diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
+index 45874d9..d032384 100644
+--- a/arch/m68k/kernel/macos.c
++++ b/arch/m68k/kernel/macos.c
+@@ -48,6 +48,8 @@
+ #include <linux/sched/signal.h>
+ #include <linux/uaccess.h>
+ #include <linux/capability.h>
++#include <linux/signal.h>
++#include <linux/preempt.h>
+ 
+ #include <asm/cacheflush.h>
+ #include <asm/macos.h>
+@@ -634,6 +636,191 @@ asmlinkage int mac_syscall_c(struct pt_regs *regs)
+ 	return 1;
+ }
+ 
++/*
++ * Virtual interrupts without a signal handler (PR_M68K_MACOS_VIRQ).
++ *
++ * macbox's 60 Hz tick is a POSIX timer signal to the Mac thread, and its
++ * other interrupt sources tgkill the same signal.  The signal's handler
++ * (sigirq_handler) counts the timer periods, raises the interrupt flags
++ * and, at virtual IPL 0 with A7 on the Mac stack, pushes the level-1
++ * autovector frame and continues at the Mac's handler.  On a 68030 the
++ * signal frame around that (FPU save, 684-byte frame, sigreturn, FPU
++ * restore) costs more than the work.
++ *
++ * Called from do_signal() once get_signal() has dequeued the registered
++ * signal.  Where the handler's work can be done here, exactly, it is done
++ * here and the signal is consumed; in every other case (a system call is
++ * returning, so EINTR and restart rules apply; the virtual IPL is raised;
++ * A7 is not on the Mac stack; a fault; a traced task) it returns false
++ * and the handler runs as before.  The timer, the pending-signal and
++ * overrun bookkeeping, the wake-up of a sleeping thread and the holds
++ * that block the signal are all unchanged: only the delivery is.
++ *
++ * The rules are the handler's (macbox/basilisk/main_macbox.cpp):
++ *	timer signal: periods = min(1 + overrun, max), counters += ...,
++ *		*intflags |= timer_bits, vcpu.pending = level 1, wake = 0
++ *	if IPL == 0 && *intflags && A7 < stack_limit:
++ *		push {SR = CCR | vcpu.sr, PC, $0064} at A7 - 8,
++ *		vcpu.sr |= S | IPL 1, PC = vbr[$64 / 4]
++ * plus the checks the handler does not need: S set and no virtual trace
++ * (Mac OS always runs with S), real SR not traced, frame format $0.
++ */
++static void mac_virq_count(struct m68k_macos_virq __user *v, bool virq)
++{
++	mac_count(virq ? &v->n_virq : &v->n_fallback);
++}
++
++bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
++{
++	struct thread_struct *t = &current->thread;
++	struct m68k_macos_virq __user *v = (void __user *)t->macos_virq.block;
++	struct m68k_macos_vcpu __user *vcpu = (void __user *)t->macos_vcpu;
++	u32 w, inhibit, flags, vbr, handler, wake = 0;
++	u32 c_periods, c_heart, c_signals, c_over, c_drop;
++	u32 periods = 0, dropped = 0;
++	unsigned long usp, sp;
++	u16 vsr;
++	bool timer;
++
++	if (ksig->sig != t->macos_virq.sig)
++		return false;
++	/* from a system call: EINTR/restart and held-signal pauses */
++	if (regs->orig_d0 >= 0 || regs->format != 0 || regs->stkadj ||
++	    (regs->sr & (PS_S | SR_T1 | SR_T0)) ||
++	    test_thread_flag(TIF_DELAYED_TRACE) || !vcpu)
++		goto fallback;
++	timer = ksig->info.si_code == SI_TIMER;
++
++	if (get_user(inhibit, &v->inhibit) || inhibit ||
++	    get_user(w, (u32 __user *)&vcpu->sr))
++		goto fallback;
++	vsr = w >> 16;
++	if ((vsr & (SR_IPL | SR_T1 | SR_T0)) || !(vsr & SR_S))
++		goto fallback;
++	usp = rdusp();
++	if (usp < 8 || usp >= t->macos_virq.stack_limit)
++		goto fallback;
++	if (get_user(flags, (u32 __user *)t->macos_virq.intflags))
++		goto fallback;
++	if (timer) {
++		int over = ksig->info.si_overrun;
++
++		periods = 1 + (over > 0 ? (u32)over : 0);
++		if (periods > t->macos_virq.max_periods) {
++			dropped = periods - t->macos_virq.max_periods;
++			periods = t->macos_virq.max_periods;
++		}
++		flags |= t->macos_virq.timer_bits;
++		if (get_user(c_periods, &v->periods) ||
++		    get_user(c_heart, &v->heartbeat) ||
++		    get_user(c_signals, &v->signals) ||
++		    get_user(c_over, &v->overruns) ||
++		    get_user(c_drop, &v->dropped) ||
++		    (t->macos_virq.wake &&
++		     get_user(wake, (u32 __user *)t->macos_virq.wake)))
++			goto fallback;
++	}
++	if (!flags)
++		goto fallback;
++	if (get_user(vbr, &vcpu->vbr) ||
++	    get_user(handler, (u32 __user *)(vbr + 0x64)) ||
++	    !handler || (handler & 1))
++		goto fallback;
++
++	/* the frame, below A7: nothing is committed if this faults */
++	sp = usp - 8;
++	if (put_user((u16)((regs->sr & 0xff) | vsr), (u16 __user *)sp) ||
++	    put_user((u32)regs->pc, (u32 __user *)(sp + 2)) ||
++	    put_user((u16)0x0064, (u16 __user *)(sp + 6)))
++		goto fallback;
++
++	/*
++	 * Raise the flags.  Other threads OR their bits into the same word
++	 * (macbox's post_interrupt), so the read-modify-write must not be
++	 * preempted; it cannot sleep either, and a fault here still commits
++	 * nothing.
++	 */
++	if (timer) {
++		u32 __user *fp = (u32 __user *)t->macos_virq.intflags;
++		int err;
++
++		preempt_disable();
++		pagefault_disable();
++		err = __get_user(flags, fp);
++		if (!err)
++			err = __put_user(flags | t->macos_virq.timer_bits, fp);
++		pagefault_enable();
++		preempt_enable();
++		if (err)
++			goto fallback;
++	}
++
++	/* commit: the handler's state first, then the registers */
++	vsr |= SR_S | 0x0100;
++	if (timer) {
++		if (put_user(c_signals + 1, &v->signals) ||
++		    put_user(c_over + periods - 1, &v->overruns) ||
++		    put_user(c_drop + dropped, &v->dropped) ||
++		    put_user(c_heart + periods, &v->heartbeat) ||
++		    put_user(c_periods + periods, &v->periods) ||
++		    put_user(((u32)vsr << 16) | (1 << 1), (u32 __user *)&vcpu->sr) ||
++		    (wake && put_user(0, (u32 __user *)t->macos_virq.wake)))
++			goto segv;
++	} else if (put_user(vsr, &vcpu->sr)) {
++		goto segv;
++	}
++	wrusp(sp);
++	regs->pc = handler;
++	mac_virq_count(v, true);
++	return true;
++
++segv:
++	force_sig_fault(SIGSEGV, SEGV_ACCERR, v);
++	return true;
++fallback:
++	mac_virq_count(v, false);
++	return false;
++}
++
++static int mac_virq_ctl(struct thread_struct *t, unsigned long arg3,
++			unsigned long arg4, unsigned long arg5)
++{
++	struct m68k_macos_virq __user *v = (void __user *)arg3;
++	struct m68k_macos_virq cfg;
++
++	if (arg5 || !t->macos_flags)
++		return -EINVAL;
++	if (!arg3) {
++		if (arg4)
++			return -EINVAL;
++		t->macos_virq.block = 0;
++		return 0;
++	}
++	if ((arg3 & 3) || !arg4 || arg4 >= _NSIG ||
++	    arg4 == SIGKILL || arg4 == SIGSTOP)
++		return -EINVAL;
++	if (copy_from_user(&cfg, v, sizeof(cfg)))
++		return -EFAULT;
++	if ((cfg.intflags & 3) || !cfg.intflags || (cfg.wake & 3) ||
++	    !cfg.max_periods || cfg.max_periods > 0xffff)
++		return -EINVAL;
++	/* the block and the words it names must be writable now */
++	if (put_user(cfg.inhibit, &v->inhibit) ||
++	    get_user(cfg.inhibit, (u32 __user *)cfg.intflags) ||
++	    put_user(cfg.inhibit, (u32 __user *)cfg.intflags) ||
++	    (cfg.wake && (get_user(cfg.inhibit, (u32 __user *)cfg.wake) ||
++			  put_user(cfg.inhibit, (u32 __user *)cfg.wake))))
++		return -EFAULT;
++	t->macos_virq.intflags = cfg.intflags;
++	t->macos_virq.timer_bits = cfg.timer_bits;
++	t->macos_virq.wake = cfg.wake;
++	t->macos_virq.stack_limit = cfg.stack_limit;
++	t->macos_virq.max_periods = cfg.max_periods;
++	t->macos_virq.sig = arg4;
++	t->macos_virq.block = arg3;
++	return 0;
++}
++
+ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ 		     unsigned long arg4, unsigned long arg5)
+ {
+@@ -670,6 +857,7 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ 		t->macos_flags = 0;
+ 		t->macos_trap_lo = 0;
+ 		t->macos_trap_hi = 0;
++		t->macos_virq.block = 0;
+ 		return 0;
+ 	case PR_M68K_MACOS_TRAPS:
+ 		/* [arg3, arg4): guest code; arg3 == arg4 == 0 turns it off */
+@@ -686,6 +874,8 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ 		return t->macos_flags;
+ 	case PR_M68K_MACOS_DIRTY:
+ 		return m68k_macos_dirty(arg3, arg4, arg5);
++	case PR_M68K_MACOS_VIRQ:
++		return mac_virq_ctl(t, arg3, arg4, arg5);
+ 	}
+ 	return -EINVAL;
+ }
+diff --git a/arch/m68k/kernel/process.c b/arch/m68k/kernel/process.c
+index 58e7055..129406c 100644
+--- a/arch/m68k/kernel/process.c
++++ b/arch/m68k/kernel/process.c
+@@ -103,6 +103,7 @@ void flush_thread(void)
+ #endif
+ 	current->thread.macos_trap_lo = 0;
+ 	current->thread.macos_trap_hi = 0;
++	current->thread.macos_virq.block = 0;
+ #endif
+ #ifdef CONFIG_FPU
+ 	if (!FPU_IS_EMU) {
+@@ -184,6 +185,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 		p->thread.macos_flags = 0;
+ 		p->thread.macos_trap_lo = 0;
+ 		p->thread.macos_trap_hi = 0;
++		p->thread.macos_virq.block = 0;
+ 	}
+ #endif
+ 
+diff --git a/arch/m68k/kernel/signal.c b/arch/m68k/kernel/signal.c
+index 875410e..e490976 100644
+--- a/arch/m68k/kernel/signal.c
++++ b/arch/m68k/kernel/signal.c
+@@ -1099,6 +1099,12 @@ static void do_signal(struct pt_regs *regs)
+ 	current->thread.esp0 = (unsigned long) regs;
+ 
+ 	if (get_signal(&ksig)) {
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++		/* a Mac interrupt taken without the handler (macos.c) */
++		if (unlikely(current->thread.macos_virq.block) &&
++		    m68k_macos_virq(&ksig, regs))
++			return;
++#endif
+ 		/* Whee!  Actually deliver the signal.  */
+ 		handle_signal(&ksig, regs);
+ 		return;
+diff --git a/include/uapi/linux/prctl.h b/include/uapi/linux/prctl.h
+index 511540c..e1d153f 100644
+--- a/include/uapi/linux/prctl.h
++++ b/include/uapi/linux/prctl.h
+@@ -400,5 +400,7 @@ struct prctl_mm_map {
+  * Bit i%32 of word i/32 includes page i. Returns number of set bits.
+  */
+ # define PR_M68K_MACOS_DIRTY		5
++/* arg3: struct m68k_macos_virq * (0: off), arg4: signal number */
++# define PR_M68K_MACOS_VIRQ		6
+ 
+ #endif /* _LINUX_PRCTL_H */
+-- 
+2.56.1
+
