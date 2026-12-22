@@ -337,7 +337,79 @@ reports "Rx pending" only while a character waits; Snow latched it, and every
 TX interrupt then made Linux read a NUL. The bench sends no serial input, so
 the patch does not affect its figures.
 
+## ADB model
+
+`patches/snow_core-adb-transceiver.patch` (in both builds of
+`build-linux.sh`) makes Snow's ADB transceiver on VIA1 behave like the
+real Mac II one (SE/30, II family, and the Quadra 610's Linux driver path).
+
+- **Before:** Snow clocked a byte into the VIA shift register every 3 ms
+  while the shift register was set to input, whatever the bus state. Linux's
+  `via-macii` driver leaves it on input when the bus is idle. So the guest
+  took 270 to 300 ADB interrupts a second with no input. On the cycle ledger
+  that is about 8 points of every 68030 pass. A real Quadra takes about 2.4
+  a second (out/se30cmp/REPORT.md).
+- **Now:** the transceiver interrupts only when it has something to deliver.
+  - **Reply bytes:** it clocks one byte in each time the host moves to Even
+    or Odd to ask for the next byte of a reply.
+  - **Idle:** it repeats the last Talk Register 0 by itself every 11 ms of
+    model time. If that device has data, it clocks in the command byte with
+    /CTLR_IRQ asserted, then sends the data in Even and Odd. If another
+    device asserts SRQ instead, it reports a timeout in Even and SRQ in
+    Odd, and Linux polls that device itself. With no input, nothing happens.
+  - **SRQ** never counts the device that is talking.
+  - **Dropped command:** if the host starts a command while an autopoll
+    reply is still unread, the command is dropped and /CTLR_IRQ is asserted
+    in the Command state. Linux reads the reply and sends the command again.
+
+  This is the protocol that Linux's driver implements after the 2020
+  /CTLR_IRQ fixes, which were taken from Mac OS on real hardware. The 11 ms
+  interval is an assumption, Egret's and Cuda's default autopoll rate. It
+  sets only how long input takes to arrive.
+- **The old model:** `SNOW_ADB_MODEL=legacy` in snowdrive's environment
+  restores Snow's old behaviour exactly. `snow-bench.py run` passes its
+  environment on to snowdrive:
+  `SNOW_ADB_MODEL=legacy tools/speed/snow-bench.py run VARIANT`.
+
+**Baselines from before and after this patch cannot be compared.** The
+old figures include the ADB interrupts, so every figure from before
+2026-12-22 does, including the main baseline below and out/se30cmp. To
+compare an old variant with a new one, either rebuild snowdrive and run
+both again, or run the new one with `SNOW_ADB_MODEL=legacy`. The
+keyboard, mouse, clicks and Cmd-key shortcuts the bench uses all work
+with the new model. That covers Return at Penguin's warning, the
+Speedometer dialogs, Cmd-R, Cmd-M and the Dock click.
+
+Re-baseline from 2026-12-22, n = 1 per window state, made with PR #95's
+snow-bench and ledger (scored window exact, from `_Microseconds`):
+
+| image | ADB model | CPU visible | CPU minimised | ADB interrupts/s in the test | interrupts and softirq, % of the pass (vis / min) | Mac code % (vis / min) |
+|---|---|---:|---:|---:|---:|---:|
+| main 9cb26cb | legacy | 0.149 | 0.154 | 302 / 300 | 10.4 / 10.2 | 51.8 / 53.1 |
+| main 9cb26cb | real | **0.174** | **0.174** | 0.6 / 0.2 | 2.1 / 2.3 | 60.1 / 60.0 |
+| comb (c3f94bb) | real | **0.174** | **0.180** | 0.6 / 0 | 2.2 / 2.7 | 59.7 / 62.1 |
+
+- **Idle:** with no input, the real model takes no ADB interrupts at all.
+  In main's minimised test, 49 steps of 2 s each had none. Legacy took
+  about 600 in every step.
+- **Input:** the 24 interrupts in the first step of that test come from
+  five key events (Return up, then Cmd-M), so about 4 to 5 per key event.
+- **Reproducing old baselines:** legacy reproduces the old figures, ADB
+  interrupts included. The old `o2-main` run read 0.146 visible, but its
+  screen shows 0.148: the OCR misread it.
+- **Minimised test:** with the real model, Speedometer's pass starts about
+  1 s earlier, before desk has finished minimising (Cmd-M at 2.5 s). The
+  minimised window therefore includes about 3 Mcycles of desk. That is why
+  main's minimised score equals its visible score.
+
+Raw data: out/snow-adb/ in the main checkout (NOTES.md, bench/, ledger-*.md).
+
 ## Baseline: main 6382d3e (2026-12-21)
+
+This baseline was made with Snow's old ADB model, so its 271 ADB
+interrupts a second are a Snow artefact (see "ADB model" above). Do not
+compare it with runs on a snowdrive built with
+`snow_core-adb-transceiver.patch` unless they set `SNOW_ADB_MODEL=legacy`.
 
 Variant `main`, built from main 6382d3e, run 1. There were 3 visible and 3
 minimised tests, all in one boot. The results are identical from test to
