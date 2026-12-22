@@ -242,9 +242,9 @@ int main(int argc, char **argv)
 	enter();
 	assert(got.n == 1);
 	/* into Docs by double click (row 4), then the file in it */
-	dbl(60, 41 + 3 * 20 + 8);
+	dbl(60, 37 + 3 * 16 + 8);
 	assert(listing("Inside.txt"));
-	dbl(60, 41 + 8);
+	dbl(60, 37 + 8);
 	assert(got.n == 2 && !strcmp(got.rel, "Docs/Inside.txt"));
 
 	/* the start folder: a real folder, then a link to it (refused: the root) */
@@ -303,13 +303,50 @@ int main(int argc, char **argv)
 	key(27, 1);			/* Esc: back to the name */
 	assert(got.n == 4 && dlg());
 	typing("Docs");
-	enter();			/* a folder has that name */
+	enter();			/* a folder has that name: an alert, and OK */
 	assert(got.n == 4 && dlg());
+	enter();
 	key(8, 14); key(8, 14); key(8, 14); key(8, 14);
 	typing("LETTER.txt");		/* the answer has the file's own spelling */
 	enter();
-	enter();			/* Replace is the default */
+	enter();			/* Cancel is the default, as on the Mac */
+	assert(got.n == 4 && dlg());
+	enter();
+	/* Replace: 300 x 98 in the middle of 358 x 202, the button 86 from its right */
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 329 - 86 + 20, .y = 150 - 32 + 10 });
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 329 - 86 + 20, .y = 150 - 32 + 10 });
 	assert(got.n == 5 && got.replacing && !strcmp(got.rel, "Letter.txt"));
+
+	/* New Folder (Command-N): named, made, and the dialog is in it */
+	a = ask(DESK_FILE_SAVE, "");
+	snprintf(a.name, sizeof a.name, "Inside");
+	assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
+	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 1, .ch = 'n', .code = 49, .mods = DESK_MOD_META });
+	if (argc > 1) shot(argv[1], "filedialog-newfolder");
+	typing("Fresh");
+	enter();
+	assert(listing("") && dlg());
+	snprintf(p, sizeof p, "%s/Fresh", root);
+	struct stat fst;
+	assert(stat(p, &fst) == 0 && S_ISDIR(fst.st_mode));
+	/* the same name again: an alert, and nothing changes */
+	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 1, .ch = 'n', .code = 49, .mods = DESK_MOD_META });
+	typing("Sub/");
+	enter();
+	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 1, .code = 103, .mods = DESK_MOD_META });
+	assert(listing("Sub"));
+	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 1, .ch = 'n', .code = 49, .mods = DESK_MOD_META });
+	typing("Sub");
+	enter();
+	assert(listing("Sub") && dlg());
+	enter();			/* (the alert) */
+	enter();
+	assert(got.n == 6 && !strcmp(got.rel, "Fresh/Inside"));
+	char sub[400];
+	snprintf(sub, sizeof sub, "%s/Sub", p);
+	assert(rmdir(sub) == 0 && rmdir(p) == 0);
+	got.n = 5;			/* (the cases below count on from the Replace) */
+	history("");
 
 	/* Save into a folder: start there */
 	a = ask(DESK_FILE_SAVE, "Docs");
@@ -474,13 +511,15 @@ int main(int argc, char **argv)
 	assert(got.n == answers && grants == 0 && dlg());
 	/* Don't Allow: no grant, no answer */
 	enter();
-	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 350 - 206 + 20, .y = 216 - 36 + 10 });
-	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 350 - 206 + 20, .y = 216 - 36 + 10 });
+	/* (the alert: 330 x 122 in the middle of 358 x 180) */
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 344 - 196 + 20, .y = 151 - 32 + 10 });
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 344 - 196 + 20, .y = 151 - 32 + 10 });
 	assert(got.n == answers && grants == 0 && dlg());
 	/* Allow, but the place cannot be mounted: no answer */
 	grant_fails = 1;
 	enter(); enter();
 	assert(got.n == answers && grants == 1 && dlg());
+	enter();			/* (the alert that says so) */
 	grant_fails = 0;
 	/* Allow (the default button): granted, and answered by the Mac's path */
 	enter(); enter();
@@ -518,6 +557,37 @@ int main(int argc, char **argv)
 	enter();
 	assert(got.n == answers + 5 && dlg());
 	key(27, 1);
+	/* the Desktop (Command-D): the shared folder as the Mac names it, and
+	 * the places; a place is opened like a folder */
+	history("");
+	a = ask(DESK_FILE_OPEN, "");
+	assert(OPEN_PLACES(a, share) == 0 && listing("Shared.txt"));
+	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 1, .ch = 'd', .code = 32, .mods = DESK_MOD_META });
+	assert(listing("Unix,Home,CD"));
+	if (argc > 1) shot(argv[1], "filedialog-desktop");
+	typing("c"); enter();
+	assert(listing("Track.txt"));
+	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 1, .code = 103, .mods = DESK_MOD_META });
+	assert(listing("Unix,Home,CD"));	/* Command-Up from a place's top */
+	enter();
+	assert(listing("Shared.txt"));
+	key(27, 1);
+	/* nothing is saved on the Desktop itself */
+	a = ask(DESK_FILE_SAVE, "");
+	snprintf(a.name, sizeof a.name, "New");
+	assert(OPEN_PLACES(a, share) == 0);
+	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 1, .ch = 'd', .code = 32, .mods = DESK_MOD_META });
+	int stay = got.n;
+	typing("x");			/* (to the list now: no name is typed) */
+	key(9, 15);			/* Tab: back to the name */
+	enter();
+	assert(got.n == stay && dlg());
+	/* into Unix from the list, Tab to the name: saved as first named */
+	key(9, 15); typing("u"); enter();
+	assert(listing("-Shared.txt"));
+	enter();
+	assert(got.n == stay + 1 && !strcmp(got.rel, "New"));
+	history("");
 	/* a place this dialog does not offer, or the Volumes folder itself:
 	 * the shared folder (with no earlier choice to fall back on) */
 	history("");

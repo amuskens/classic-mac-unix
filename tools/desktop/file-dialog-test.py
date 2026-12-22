@@ -91,14 +91,14 @@ try:
     d.screen("6-custom")
     check("CustomGetFile keeps the Mac's dialog", dialogs("Open") == 3)
     d.key("meta_l-dot")			# Cancel in the Mac's dialog
-    # 7: a file in the home. The folder menu (Shift-Tab, Space) lists the
-    # other places after the shared folder: Down, Return goes to Home.
+    # 7: a file in the home. Command-D shows the Desktop, which lists the
+    # shared folder ("Unix") and the other places: H, Return goes to Home.
     box = "nsenter -t $(macbox-pid | head -1) -m ls -A"
     before = d.sh(f"{box} {SHARE}/Volumes")
     check("StandardGetFile for a file in the home", wait_dialog("Open", 4, "7-open"))
-    d.key("shift-tab"); d.key("spc"); time.sleep(1)
-    d.screen("7-menu")
-    d.key("down"); d.key("ret"); time.sleep(2)
+    d.key("meta_l-d"); time.sleep(1)
+    d.screen("7-desktop")
+    d.key("h"); time.sleep(1); d.key("ret"); time.sleep(2)
     d.screen("7-home")
     d.key("d"); time.sleep(1); d.key("ret"); time.sleep(2)	# into Documents
     d.key("ret"); time.sleep(2)		# Paper.txt: the question

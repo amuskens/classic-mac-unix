@@ -12,8 +12,9 @@ What is not built yet is listed under "Limits and next steps".
 
 ## What the user sees
 
-* The folder menu of the desktop's Open and Save dialog lists the other
-  places after the shared folder: **Home**, and each volume Linux has
+* The **Desktop** button of the desktop's Open and Save dialog (or the
+  last line of its folder menu, or Command-D) lists the places a file can
+  be in: **Unix** (the shared folder), **Home**, and each volume Linux has
   mounted under `/Volumes`, `/media` or `/mnt`.
 * The user can look around in any of them. Choosing a file in a place the
   Mac does not have yet brings one question, drawn by the desktop:

@@ -64,10 +64,9 @@ application ──_Pack3──▶ trampoline (system heap)
   the Mac's own modal dialog. Nothing is popped from the stack until the
   answer is in, so any refusal can still jump to the original `_Pack3`.
 * **The desktop** (`desktop/src/filedialog.c`) shows a server window over
-  the Mac's window. It has a folder menu (this folder up to the shared
-  folder), a list, a name field for Save, the buttons, and a "Replace?"
-  question. The Mac window gets no mouse or key input meanwhile: a click on
-  it brings the dialog to the front.
+  the Mac's window, laid out as System 7's own dialog is (see "How the
+  dialog looks"). The Mac window gets no mouse or key input meanwhile: a
+  click on it brings the dialog to the front.
 * **The answer** is a path relative to the shared folder. ExtFS finds the
   Mac's file for it through its own item table (`ExtFSFileForHostPath` in
   `extfs.cpp`), so the reply carries the same folder ID and name that the
@@ -262,20 +261,55 @@ Installers need more than steps 1 to 3:
   their own patch (it is not Standard File) and are out of scope until a
   test shows they matter.
 
+## How the dialog looks
+
+The dialog is meant to pass for System 7's. Its size and the rectangles of
+its items are those of Standard File's `DLOG`/`DITL` -6042 (Open, 344 by
+166) and -6043 (Save, 344 by 188), as Inside Macintosh: Files lists them:
+
+* A modal dialog box: the double border, no title bar, no close box, and
+  it does not move. It sits over the Mac's window where the Mac would
+  centre it. The window manager treats a `WK_FILE` window this way.
+* The folder menu is centred over the list and as wide as its name. It
+  runs from this folder up to the volume and ends with **Desktop**.
+* The list has 16-pixel rows with small icons, a scroll bar that stays
+  when everything fits, and a black bar for the selection.
+* On the right are the volume's name, **Eject** (always dimmed: nothing
+  here can be ejected), **Desktop**, **New** with a folder (Save only),
+  the grey line, **Cancel** and the default button.
+* The shared folder is called **Unix**, the name of its volume on the
+  Mac's desktop. The Desktop level lists Unix and the other places
+  ([volume-grants.md](volume-grants.md)).
+* Questions are alert boxes over the dialog: "Replace existing "NAME"?"
+  with **Cancel** as the default button, as on the Mac, the Allow
+  question, the new folder's name, and anything that went wrong.
+* Keys: Return, Esc and Command-period as before, Tab between the list
+  and the name, Command-D for the Desktop, Command-Up for the folder
+  above, Command-N for a new folder.
+
+New Folder makes the folder in a child process that has become the user,
+below the folder shown, without following a link.
+
+What differs from the Mac's dialog: the icons are drawn by the desktop
+(no application or document icons from the desktop database), aliases and
+stationery are not shown as such, and Eject never does anything. Text is
+in the desktop's system font, which is the ROM's Chicago on a Mac.
+
 ## Tests
 
 * `make -C desktop test` runs `test_filedialog` on the host (macOS or
   Linux). It checks what the dialogs list and dim, the `.finf` and
   extension types, refused links and pipes, the start folder (including a
   link and `../..`), type-select and double clicks, Save with Replace, a
-  folder of the same name, bad default names, the close box, malformed
+  folder of the same name, New Folder, the Desktop level, bad default names, the close event, malformed
   requests and a listing child that cannot become the user. For the
   history it checks the start folder and the selected file, that the
   Mac's own start folder comes first, separate histories per application
   and per Mac, what is written and when, the 16-line limit, and history
   files that name a missing folder, a link, a path out of the shared
   folder or nothing sensible. It writes `filedialog-open`, `-save`,
-  `-replace` and `-history` screenshots to the shots folder.
+  `-replace`, `-newfolder`, `-desktop`, `-allow` and `-history` screenshots
+  to the shots folder.
 * `tools/desktop/file-dialog-test.py` is the end-to-end test in QEMU. It
   needs `scripts/build.sh` and `tools/sfprobe/build.sh` first. SF Probe
   (`tools/sfprobe`) runs from Startup Items and makes six calls:
