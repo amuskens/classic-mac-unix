@@ -110,22 +110,34 @@ MacBox, with 0112): scheduler share 27% -> 17% of cycles; CPU score
  			       capacity,
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
-@@ -4905,9 +4905,13 @@
- /* Update task and its cfs_rq load average */
- static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
- {
--	u64 now = cfs_rq_clock_pelt(cfs_rq);
-+	u64 now;
- 	int decayed;
+@@ -4903,7 +4903,7 @@
+ #define DO_DETACH	0x8
  
+ /* Update task and its cfs_rq load average */
+-static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
++static inline void update_load_avg_tracked(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ {
+ 	u64 now = cfs_rq_clock_pelt(cfs_rq);
+ 	int decayed;
+@@ -4946,6 +4946,17 @@
+ }
+ 
+ /*
++ * Inline, so that a uniprocessor kernel without PELT (sched_pelt_off())
++ * pays a test at each call site instead of a call.
++ */
++static __always_inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
++{
 +	if (sched_pelt_off())
 +		return;
-+	now = cfs_rq_clock_pelt(cfs_rq);
++	update_load_avg_tracked(cfs_rq, se, flags);
++}
 +
- 	/*
- 	 * Track task load average for carrying it to new CPU after migrated, and
- 	 * track group sched_entity load average for task_h_load calculation in migration
-@@ -4954,6 +4958,8 @@
++/*
+  * Synchronize entity load avg of dequeued entity without locking
+  * the previous rq.
+  */
+@@ -4954,6 +4965,8 @@
  	struct cfs_rq *cfs_rq = cfs_rq_of(se);
  	u64 last_update_time;
  
@@ -134,7 +146,7 @@ MacBox, with 0112): scheduler share 27% -> 17% of cycles; CPU score
  	last_update_time = cfs_rq_last_update_time(cfs_rq);
  	__update_load_avg_blocked_se(last_update_time, se);
  }
-@@ -5020,7 +5026,7 @@
+@@ -5020,7 +5033,7 @@
  {
  	unsigned int enqueued;
  
@@ -143,7 +155,7 @@ MacBox, with 0112): scheduler share 27% -> 17% of cycles; CPU score
  		return;
  
  	/* Update root cfs_rq's estimated utilization */
-@@ -5036,7 +5042,7 @@
+@@ -5036,7 +5049,7 @@
  {
  	unsigned int enqueued;
  
@@ -152,7 +164,7 @@ MacBox, with 0112): scheduler share 27% -> 17% of cycles; CPU score
  		return;
  
  	/* Update root cfs_rq's estimated utilization */
-@@ -5055,7 +5061,7 @@
+@@ -5055,7 +5068,7 @@
  {
  	unsigned int ewma, dequeued, last_ewma_diff;
  
