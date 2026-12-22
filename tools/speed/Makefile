@@ -3,7 +3,7 @@
 # macbox/bluescsi_poll.h), speedprobe's ATC layout (macbox/speedprobe_atc.h)
 # and the range logic of the kernel's Mac cache push (patches/kernel/0100,
 # kflush-test.c), and snow-bench's scored window and cycle ledger
-# (ledger-test.py).
+# (ledger-test.py) and step window (window-test.py).
 # make -C tools/speed test
 OBJ ?= ../../out/host-speed-tests
 
@@ -21,3 +21,4 @@ test:
 	$(OBJ)/atc-walk-test
 	$(OBJ)/kflush-test
 	python3 ledger-test.py
+	python3 window-test.py
