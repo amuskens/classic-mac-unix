@@ -1,6 +1,7 @@
 """Preview and Quick Look (docs/preview.md) in disposable QEMU at 640x480:
 Quick Look shows a picture through Preview's decoders, opening a picture
-that has no application starts Preview, and its zoom, turn and close keys.
+that has no application starts Preview, and its zoom, turn and close keys;
+then the same for the text of a .docx.
 
   python3 tools/desktop/preview-test.py [OUT]
 
@@ -161,6 +162,36 @@ try:
     snap("11-broken-open", 2)
     key("meta_l-w")
     assert "deskfinder" in d.sh("ps | grep deskfinder | grep -v grep")
+
+    # A word processor document: Quick Look and Preview show its text.
+    put("Letter.docx", (Path(__file__).resolve().parents[2] / "desktop/tests/docs/sample.textutil.docx").read_bytes())
+    key("meta_l-shift-o")
+    key("meta_l-alt-r")
+    time.sleep(2)
+    d.type("letter")
+    key("spc")
+    snap("12-letter-look", 3)
+    key("spc")
+    key("meta_l-o")
+    assert d.wait_for(lambda: preview_window("Letter.docx"), 30, 1), "no Preview window for the document"
+    win = preview_window("Letter.docx")
+    shot = snap("13-letter", 2)
+
+    def black(shot):
+        w, h, px = shot
+        return sum(1 for y in range(win[4] + 26, win[4] + win[2] - 15) for x in range(win[3], win[3] + win[1] - 15)
+                   if px[(y * w + x) * 3:(y * w + x) * 3 + 3] == bytes((0, 0, 0)))
+
+    words = black(shot)
+    assert words > 3000, words
+    key("meta_l-a")		# Select All: the text is now white on black
+    shot = snap("14-letter-selected", 2)
+    assert black(shot) > words * 3, (words, black(shot))
+    key("meta_l-c")
+    key("meta_l-equal")
+    snap("15-letter-larger", 2)
+    key("meta_l-w")
+    assert d.wait_for(lambda: "deskpreview" not in d.sh("ps | grep deskpreview | grep -v grep"), 15, 1), "Preview stayed"
     d.note("PASS")
 finally:
     d.finish()

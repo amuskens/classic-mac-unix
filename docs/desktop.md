@@ -956,7 +956,7 @@ Keyboard Shortcuts) lists them in a window.
 | Go back and forward | Command-[ and Command-], or the toolbar arrows. Each window keeps its own history. |
 | New window, new folder | Command-N opens a Finder window. Command-Shift-N makes a folder and renames it. Command-Option-N makes a folder and moves the selection into it. |
 | Rename, close | Return renames. Command-W closes. Command-Option-W closes every Finder window. |
-| Quick Look | Space or Command-Y previews the selection: text, the pictures [Preview](preview.md) reads (PNG, JPEG, GIF, BMP, TIFF, PICT and others), and otherwise a large icon with the item's details. A picture is read in a child process and replaces the details when it is ready. Arrow keys step through the folder; Space or Escape closes the preview. |
+| Quick Look | Space or Command-Y previews the selection: text, the pictures [Preview](preview.md) reads (PNG, JPEG, GIF, BMP, TIFF, PICT and others), the text of RTF, Word and OpenDocument files, and otherwise a large icon with the item's details. A picture or document is read in a child process and replaces the details when it is ready. Arrow keys step through the folder; Space or Escape closes the preview. |
 | Inspect or find | Command-I with no selection inspects the folder. For files, Command-I shows size, modified time, Unix mode and owner. Command-F opens the Search window: results update as you type, from the index `deskindex` keeps of Home, the applications and local volumes. Choose This Mac, Home or the current folder, and filter by kind and date. Return opens a result, Command-R shows it in its folder, Space previews it. See [Finder search](search.md). |
 | Recents | Go > Recents (Command-Shift-F) lists the last 30 documents opened from Finder, newest first. |
 | Select items | Type the start of a name. Tab and Shift-Tab step alphabetically. Arrow keys move. Shift-click extends a range in list view, Command-click toggles, Command-A selects all, Escape clears. Drag across empty space for a selection rectangle. |
@@ -1030,8 +1030,8 @@ Archives, disk images and applications retain their own launch actions.
   The QuickTime system extension alone does not install a player. Finder
   reports a missing player and lets you select another one in Get Info.
 * Shared text documents (`TEXT`, `.txt`, `.text`) normally use SimpleText.
-  Pictures that [Preview](preview.md) can read open in Preview, whatever
-  their size. Other small files open in Text Viewer, which shows the
+  Pictures and word processor documents that [Preview](preview.md) can
+  read open in Preview, whatever their size. Other small files open in Text Viewer, which shows the
   first 16 KiB.
   Finder never executes a Linux file as a document handler.
 * Mac applications see files in **Mac** directly. A document from outside
@@ -1158,7 +1158,7 @@ these menus in a disposable QEMU overlay.
 * About This Computer: kernel, CPU, memory, and one bar per program with its
   resident size (like About This Macintosh), refreshed every 2 s;
 * clients: an analog clock (`deskclock`), a text viewer (`desktext`), a
-  picture viewer ([Preview](preview.md), `deskpreview`), a
+  picture and document viewer ([Preview](preview.md), `deskpreview`), a
   polling benchmark (`deskbench`);
 * Mac OS in a window (`desktop macbox`, or the menu), and each Mac of
   `macbox-run` in a window of its own, with a close box that shuts it down;

@@ -6,8 +6,8 @@ document that Preview can read when no application has been chosen for
 that kind of file, and Quick Look uses the same code to show the file in
 its floating window.
 
-This page covers what is built (step 1, pictures) and the plan for the
-rest: word processor documents (step 2) and PDF (step 3).
+This page covers what is built (pictures, and the text of word processor
+documents) and the plan for the rest: PDF.
 
 ## Using it
 
@@ -29,6 +29,16 @@ appear at once and the picture replaces them when it has been read.
 Zoom steps run from 6% to 800%. While **Fit** is on, the picture follows
 the window when you resize or zoom it, and is never enlarged past 100%.
 The toolbar shows the file's size in pixels and the zoom.
+
+A word processor document opens the same way, as text only: its
+paragraphs in the desktop's font, wrapped to the window, with bold kept
+where the file marks it. **+** and **-** (Command-=, Command--) switch the
+text between normal, double and triple size, and **100%** (Command-0)
+returns to normal. Drag to select text, Shift-click to extend the
+selection, and use **Edit > Select All** and **Copy** (Command-A,
+Command-C) to take it to another application. The toolbar says "Text
+only" as a reminder that fonts, pictures and page layout are not shown.
+Quick Look shows the start of the text on a sheet.
 
 To use Preview for a kind of file that opens elsewhere, or to stop using
 it, select a document, press Command-I and choose under **Open with**
@@ -57,6 +67,27 @@ QuickTime-compressed PICT images; animation; colour profiles and gamma.
 A damaged file shows the rows that could be read, and the toolbar says
 "damaged".
 
+### Documents
+
+| format | recognised by | what is read |
+|---|---|---|
+| RTF | `{\rtf` at the start | text, paragraphs, tabs, table cells, bold, `\'hh` in Windows-1252 or the Mac character set, `\u` Unicode, field results, list markers |
+| Word `.doc` | an OLE compound file named `.doc` or `.dot`, or with Mac type `W8BN` or `W6BN` | the main text of Word 97 to 2003 through the piece table (so fast-saved files too), 8-bit and 16-bit; field results; table cells as tabs. Word 6 and 95 files in the same container are read as 8-bit Windows-1252. |
+| Word `.docx` | a zip archive named `.docx`, `.docm` or `.dotx` | `word/document.xml`: text, tabs, line breaks, table rows, bold runs, headings and titles in bold |
+| OpenDocument `.odt` | a zip archive whose first member names the type, or named `.odt` | `content.xml`: text, tabs, line breaks, table rows, headings in bold |
+
+Left out of every format: fonts, sizes, italics, colours, alignment,
+pictures, headers, footers, footnotes, comments and page breaks. Bold in
+`.doc` and `.odt` is not read (it lives in separate style tables), apart
+from `.odt` headings. Password-protected Word files give a message. Word
+for Macintosh 5.1 and earlier, WordPerfect, ClarisWorks and Pages files
+are not read. Characters are converted to MacRoman, which is what the
+desktop's fonts hold: a letter with an accent MacRoman lacks loses the
+accent (Dvořák becomes Dvorák), and anything else outside it shows as
+`?`. RTF text in a non-Western code page or font character set comes out
+wrong. Without the Mac's ROM fonts the desktop font is ASCII only, and
+accented letters are shown without their accents.
+
 ## How it works
 
 | piece | where |
@@ -65,8 +96,9 @@ A damaged file shows the rows that could be read, and the toolbar says
 | the viewer: layout, zoom, scrolling, toolbar; `preview_render` for Quick Look | `desktop/src/preview.c`, `preview.h` |
 | storing, reducing and drawing pictures | `desktop/src/pic.c`, `pic.h` |
 | decoders | `pic_png.c`, `pic_jpeg.c`, `pic_formats.c`, `inflate.c`, `lzw.c` |
+| the text of documents: RTF, OLE and Word, zip and XML | `desktop/src/doc.c`, `doc.h` |
 | Finder: which files open in Preview, Quick Look's child process | `finder.c` (`open_item`), `finder_open.h`, `finder_modern.h` |
-| tests | `src/test_pic.c`, `src/test_preview.c`, `tests/pics/` (made by `tools/mkpics.py`), `tools/desktop/preview-test.py` |
+| tests | `src/test_pic.c`, `src/test_preview.c`, `src/test_doc.c`, `tests/pics/` (made by `tools/mkpics.py`), `tests/docs/` (made by `tools/mkdocs.sh`), `tools/desktop/preview-test.py` |
 
 **Memory.** The file is mapped, not read, so its pages can be dropped
 again. A decoder hands rows to a sink that stores one byte a pixel for a
@@ -84,6 +116,18 @@ and GIF, run-length BMP and PICT have to be held whole while they are
 read (for progressive JPEG three bytes a pixel at 4:2:0); Preview refuses
 with a message when that is more than two to three times its allowance.
 
+**Documents.** A reader turns the file into one run of MacRoman text with
+line ends, tabs and two marker bytes that switch bold. Preview allows the
+text a quarter of its memory allowance and the unpacked XML of a `.docx`
+or `.odt` the whole allowance (the XML is freed once the text is out); a
+document that needs more is cut short and the toolbar says so. A `.doc`
+is read in place from the mapped file, following the sector chains, so a
+large file with pictures costs only its text. The view breaks the text
+into lines for the window's width and keeps four bytes a line; changing
+the width or the text size lays it out again and keeps the line at the
+top in view. Scrolling moves pixels as for pictures. Quick Look reads at
+most 6000 characters and 512 KiB of XML.
+
 **Drawing.** Colour pictures are dithered to the palette's 6×6×6 cube and
 gray ones to its sixteen grays with an 8×8 ordered matrix fixed to the
 picture. On a gray or black-and-white screen everything is drawn in grays
@@ -97,7 +141,8 @@ drawn from a reduced copy so that it is averaged, not sampled.
 the end of the file and stops at the first thing it cannot use.
 `make -C desktop test-preview-asan` runs the tests with the address and
 undefined-behaviour sanitizers; `test_pic` decodes 300 damaged variants
-of each of its 39 pictures. Preview runs as the session's user in its own
+of each of its 39 pictures and `test_doc` reads 400 of each of 11
+documents. Preview runs as the session's user in its own
 process. Quick Look does not decode in Finder: it forks a child that
 draws into a buffer and writes it to a pipe, with a two-minute limit, so
 a file that crashes or stalls a decoder leaves Finder showing the icon
@@ -108,14 +153,22 @@ No floating point is used (the LC II and Duo 230 have no FPU).
 ## Tests
 
 ```sh
-make -C desktop test                      # includes test_pic and test_preview
-make -C desktop test-preview-asan         # the same two with sanitizers
-python3 tools/desktop/preview-test.py     # QEMU q800, 640x480x8: Quick Look, open, zoom, turn, close
+make -C desktop test                      # includes test_pic, test_preview and test_doc
+make -C desktop test-preview-asan         # the same three with sanitizers
+python3 tools/desktop/preview-test.py     # QEMU q800, 640x480x8: Quick Look, open, zoom, turn, close, a .docx
 ```
 
 The QEMU test needs `out/vmlinux`, `out/initramfs.cpio.gz`,
 `out/appbase.dsk` and Pillow. It checks the screen by counting pixels of
 four flat colours.
+
+The test documents come from two writers that share no code, macOS
+`textutil` and pandoc (`sh desktop/tools/mkdocs.sh desktop/tests/docs`
+makes them again). Neither writes 8-bit Word text, small OLE streams or
+the Word 6 layout, so `tools/mkdocs_word.py` builds two files for those
+by hand. They check the reader against the format as this code
+understands it, not against Word: no file written by Microsoft Word, and
+no Word 6 or 95 file at all, has been tried yet.
 
 Not measured yet: decoding times on a real 68030 or 68040. QEMU says
 nothing about them.
@@ -123,11 +176,9 @@ nothing about them.
 ## Plan
 
 1. **Pictures** (built).
-2. **Word processor documents**: the text of RTF, Word `.doc` (the OLE
-   compound file of Word 97 and later), `.docx` and OpenDocument `.odt`
-   (zip, Deflate and XML), with paragraphs, headings and bold, reflowed to
-   the window like Text Viewer, with Select All and Copy. No pictures,
-   tables as tabbed rows, no page layout.
+2. **Word processor documents** (built, text only). Still to do: italic
+   and bold from the style tables of `.doc` and `.odt`, space between
+   paragraphs, Word for Macintosh 5.1 files, other code pages.
 3. **PDF**: an integer-only renderer for the common subset: cross-reference
    tables and streams, Flate, LZW, ASCII and run-length filters, DCT images
    through the JPEG decoder, paths, images and text. Text is drawn first

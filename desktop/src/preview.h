@@ -10,13 +10,15 @@
 #include <stdint.h>
 #include "deskproto.h"
 #include "gfx.h"
+#include "doc.h"
 #include "pic.h"
 
 /* What Preview makes of a file: 0, or one of these. */
-enum { PV_NONE, PV_PICTURE };
+enum { PV_NONE, PV_PICTURE, PV_TEXT };
 
 /* From the first bytes (600 are enough), the name and the Mac type (four
- * bytes or NULL). *sub gets the picture format (PIC_*). */
+ * bytes or NULL). *sub gets the picture format (PIC_*) or the document
+ * format (DOC_*). */
 int preview_kind(const uint8_t *d, size_t n, const char *name, const char *mactype, int *sub);
 /* The same for a file. Reads only its start. */
 int preview_file_kind(const char *path, const char *mactype);
@@ -53,12 +55,19 @@ typedef struct {
 	int partial;
 	char message[160];	/* shown in place of the page */
 	long budget;		/* bytes of memory for the stored picture */
+	/* a document's text (PV_TEXT), in lines as wide as the window */
+	Doc doc;
+	uint32_t *line;		/* where each starts in doc.text; bit 31: in bold */
+	int lines, line_cap;
+	int scale;		/* text size: 1 to 3 */
+	uint8_t width[2][256];	/* of each character, plain and bold */
+	size_t anchor, head;	/* the selection, from where it began */
 	/* the view */
 	int w, h;		/* window contents */
 	int zoom, fit, turn;
 	int sx, sy;		/* scroll position, in zoomed pixels */
 	int pressed;		/* toolbar button held, or 0 */
-	int grab, grab_x, grab_y;	/* 1 panning, 2 and 3 a scroll box */
+	int grab, grab_x, grab_y;	/* 1 panning, 2 and 3 a scroll box, 4 selecting */
 } Preview;
 
 /* What an event asks of the caller. */
@@ -77,5 +86,10 @@ void pv_draw(Preview *p, Surface *s);
 /* Returns PV_* flags. A scroll may already have drawn into s; *damage is
  * then what to present (empty: draw everything if PV_REDRAW is set). */
 int pv_event(Preview *p, Surface *s, const struct desk_event *e, Rect *damage);
+/* Edit menu: the DESK_EDIT_* that apply now. */
+unsigned pv_edit(const Preview *p);
+void pv_select_all(Preview *p);
+/* The selected text as the clipboard wants it (MacRoman, CR), to free. */
+char *pv_copy(const Preview *p, size_t *n);
 
 #endif

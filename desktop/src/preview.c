@@ -1,7 +1,8 @@
 /*
  * preview.c - Preview (preview.h, docs/preview.md): a window that shows a
- * picture with zooming, turning and scrolling, and the same rendering for
- * Finder's Quick Look. The application around it is preview_app.c.
+ * picture with zooming, turning and scrolling, or the text of a document,
+ * and the same rendering for Finder's Quick Look. The application around
+ * it is preview_app.c.
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -25,9 +26,9 @@ enum {
 
 int preview_kind(const uint8_t *d, size_t n, const char *name, const char *mactype, int *sub)
 {
-	int pic = pic_sniff(d, n, name, mactype);
-	if (sub) *sub = pic;
-	return pic ? PV_PICTURE : PV_NONE;
+	int pic = pic_sniff(d, n, name, mactype), doc = pic ? 0 : doc_sniff(d, n, name, mactype);
+	if (sub) *sub = pic ? pic : doc;
+	return pic ? PV_PICTURE : doc ? PV_TEXT : PV_NONE;
 }
 
 int preview_file_kind(const char *path, const char *mactype)
@@ -48,8 +49,8 @@ const char *preview_kind_name(const char *path, const char *mactype)
 	if (fd < 0) return "";
 	ssize_t n = read(fd, head, sizeof head);
 	close(fd);
-	if (n > 0) preview_kind(head, n, path, mactype, &sub);
-	return pic_kind_name(sub);
+	if (n <= 0) return "";
+	return preview_kind(head, n, path, mactype, &sub) == PV_TEXT ? doc_kind_name(sub) : pic_kind_name(sub);
 }
 
 /* Maps a whole file to read. NULL if it cannot be, or is empty. */
@@ -76,6 +77,7 @@ void pv_init(Preview *p, const uint8_t *data, size_t size, const char *name, con
 	p->pages = 1;
 	p->fit = 1;
 	p->zoom = PV_ZOOM_ONE;
+	p->scale = 1;
 	p->kind = data ? preview_kind(data, size, name, mactype, &p->sub) : PV_NONE;
 	if (!data) snprintf(p->message, sizeof p->message, "The file could not be opened.");
 	else if (!p->kind) snprintf(p->message, sizeof p->message, "Preview cannot show this kind of file.");
@@ -83,6 +85,8 @@ void pv_init(Preview *p, const uint8_t *data, size_t size, const char *name, con
 
 int pv_probe(Preview *p)
 {
+	/* A document's size is its text's, which only reading it tells. */
+	if (p->kind == PV_TEXT) return 0;
 	if (p->kind != PV_PICTURE) return -1;
 	PicSink s = { .probe = 1 };
 	if (pic_decode(p->sub, p->data, p->size, p->page, &s)) {
@@ -98,9 +102,20 @@ int pv_probe(Preview *p)
 
 int pv_load(Preview *p)
 {
-	pic_free(&p->pic);
-	pic_free(&p->small);
+	pv_free(p);
 	p->small_k = p->partial = 0;
+	if (p->kind == PV_TEXT) {
+		if (doc_load(p->sub, p->data, p->size, p->budget / 4, p->budget, &p->doc)) {
+			snprintf(p->message, sizeof p->message, "%s", p->doc.err ? p->doc.err : "The document cannot be shown.");
+			return -1;
+		}
+		p->message[0] = 0;
+		p->partial = p->doc.partial;
+		p->fit = p->turn = 0;
+		p->zoom = PV_ZOOM_ONE;
+		p->anchor = p->head = 0;
+		return 0;
+	}
 	if (p->kind != PV_PICTURE) return -1;
 	PicSink s = { .max_bytes = p->budget };
 	if (pic_decode(p->sub, p->data, p->size, p->page, &s)) {
@@ -120,6 +135,15 @@ void pv_free(Preview *p)
 {
 	pic_free(&p->pic);
 	pic_free(&p->small);
+	doc_free(&p->doc);
+	free(p->line);
+	p->line = NULL;
+	p->lines = p->line_cap = 0;
+}
+
+static int loaded(const Preview *p)
+{
+	return p->pic.px || p->doc.text;
 }
 
 /* ------------------------------------------------------------ geometry */
@@ -209,11 +233,246 @@ static void zoom_step(Preview *p, int dir)
 	set_zoom(p, z, 0);
 }
 
+/* ----------------------------------------------------- a document's text */
+
+enum { TEXT_MARGIN = 10, TEXT_TAB = 36 };
+
+static int line_height(const Preview *p)
+{
+	return (FONT_HEIGHT + 2) * p->scale;
+}
+
+static size_t line_start(const Preview *p, int i)
+{
+	return p->line[i] & 0x7fffffff;
+}
+
+/* The line that holds an offset into the text. */
+static int line_of(const Preview *p, size_t at)
+{
+	int lo = 0, hi = p->lines - 1;
+	while (lo < hi) {
+		int mid = (lo + hi + 1) / 2;
+		if (line_start(p, mid) <= at) lo = mid;
+		else hi = mid - 1;
+	}
+	return lo;
+}
+
+/* Where a character that starts at x ends, before scaling. */
+static int advance(const Preview *p, int x, unsigned c, int bold)
+{
+	return c == '\t' ? (x / TEXT_TAB + 1) * TEXT_TAB : x + p->width[bold][c];
+}
+
+static int add_line(Preview *p, size_t start, int bold)
+{
+	if (p->lines + 2 > p->line_cap) {
+		int cap = p->line_cap ? p->line_cap * 2 : 256;
+		uint32_t *line = realloc(p->line, cap * sizeof *line);
+		if (!line) return -1;
+		p->line = line;
+		p->line_cap = cap;
+	}
+	p->line[p->lines++] = (uint32_t)start | (uint32_t)bold << 31;
+	p->line[p->lines] = p->doc.n;
+	return 0;
+}
+
+/* Break the text into lines of at most `width` pixels, at blanks where
+ * there are any. */
+static void layout(Preview *p, int width)
+{
+	const unsigned char *t = (const unsigned char *)p->doc.text;
+	size_t n = p->doc.n, start = 0, brk = 0;
+	int limit = width / p->scale, rom = gfx_rom_fonts(), bold = 0, brk_bold = 0, x = 0;
+	if (limit < 40) limit = 40;
+	for (int b = 0; b < 2; b++)
+		for (int c = 0; c < 256; c++) {
+			char ch = rom ? c : doc_ascii(c);
+			int w = c < 32 ? 0 : gfx_text_width_n(&ch, 1, b);
+			p->width[b][c] = w > 255 ? 255 : w;
+		}
+	p->lines = 0;
+	if (add_line(p, 0, 0)) return;
+	for (size_t i = 0; i < n; i++) {
+		unsigned c = t[i];
+		if (c == DOC_BOLD_ON || c == DOC_BOLD_OFF) {
+			bold = c == DOC_BOLD_ON;
+			continue;
+		}
+		if (c == '\n') {
+			if (add_line(p, i + 1, bold)) return;
+			start = i + 1;
+			x = 0;
+			brk = 0;
+			continue;
+		}
+		int nx = advance(p, x, c, bold);
+		if (nx > limit && c != ' ' && i > start) {
+			if (brk > start) {
+				i = brk;
+				bold = brk_bold;
+			}
+			if (add_line(p, i, bold)) return;
+			start = i--;
+			x = 0;
+			brk = 0;
+			continue;
+		}
+		x = nx;
+		if (c == ' ' || c == '\t' || c == '-') {
+			brk = i + 1;
+			brk_bold = bold;
+		}
+	}
+}
+
+/* Lay the text out for the window, keeping the line at the top in view.
+ * was: the height of a line in the layout there is now. */
+static void text_layout(Preview *p, int was)
+{
+	Rect a = content(p);
+	int row = (p->sy + was / 2) / was;
+	size_t top = p->lines ? line_start(p, row < p->lines ? row : p->lines - 1) : 0;
+	layout(p, a.x1 - a.x0 - 2 * TEXT_MARGIN);
+	p->full_w = a.x1 - a.x0 > 1 ? a.x1 - a.x0 : 1;
+	p->full_h = p->lines * line_height(p) + 2 * TEXT_MARGIN;
+	p->zoom = PV_ZOOM_ONE;
+	p->fit = p->turn = 0;
+	p->sx = 0;
+	p->sy = top && p->lines ? line_of(p, top) * line_height(p) : 0;
+}
+
+/* Where an offset is in line i, before scaling. */
+static int text_x(const Preview *p, int i, size_t to)
+{
+	const unsigned char *t = (const unsigned char *)p->doc.text;
+	int bold = p->line[i] >> 31, x = 0;
+	for (size_t k = line_start(p, i), end = line_start(p, i + 1); k < end && k < to; k++) {
+		if (t[k] == DOC_BOLD_ON || t[k] == DOC_BOLD_OFF) bold = t[k] == DOC_BOLD_ON;
+		else if (t[k] == '\n') break;
+		else x = advance(p, x, t[k], bold);
+	}
+	return x;
+}
+
+static void draw_line(const Preview *p, Surface *s, int i, int left, int top)
+{
+	const unsigned char *t = (const unsigned char *)p->doc.text;
+	size_t start = line_start(p, i), end = line_start(p, i + 1);
+	int bold = p->line[i] >> 31, x = 0, from = 0, len = 0, sc = p->scale, rom = gfx_rom_fonts();
+	char buf[96];
+	for (size_t k = start; k <= end; k++) {
+		unsigned c = k < end ? t[k] : '\n';
+		if (c < 32 || len == sizeof buf - 1) {
+			if (len) {
+				buf[len] = 0;
+				gfx_text_scaled(s, left + from * sc, top + (FONT_ASCENT + 1) * sc, buf, C_BLACK, bold, sc);
+				len = 0;
+			}
+			if (c == '\n') break;
+			if (c == DOC_BOLD_ON || c == DOC_BOLD_OFF) bold = c == DOC_BOLD_ON;
+			if (c < 32) {
+				x = advance(p, x, c, bold);
+				continue;
+			}
+		}
+		if (!len) from = x;
+		buf[len++] = rom ? c : doc_ascii(c);
+		x += p->width[bold][c];
+	}
+	size_t a = p->anchor < p->head ? p->anchor : p->head, b = p->anchor < p->head ? p->head : p->anchor;
+	if (a < start) a = start;
+	if (b > end) b = end;
+	if (p->anchor == p->head || a >= b) return;
+	/* A selected line end shows as a little more than the text. */
+	int x0 = text_x(p, i, a), x1 = text_x(p, i, b) + (b == end && t[end - 1] == '\n' ? 4 : 0);
+	gfx_invert(s, rect_make(left + x0 * sc, top, (x1 - x0) * sc, line_height(p)));
+}
+
+/* The text in area a, scrolled by sy. Draws what lies in clip. */
+static void draw_text(const Preview *p, Surface *s, Rect a, int sy, Rect clip)
+{
+	int lh = line_height(p), top = a.y0 - sy + TEXT_MARGIN;
+	gfx_set_clip(s, clip);
+	gfx_fill(s, clip, C_WHITE);
+	int first = clip.y0 > top ? (clip.y0 - top) / lh : 0, last = clip.y1 > top ? (clip.y1 - 1 - top) / lh : -1;
+	if (last >= p->lines) last = p->lines - 1;
+	for (int i = first; i <= last; i++) draw_line(p, s, i, a.x0 + TEXT_MARGIN, top + i * lh);
+}
+
+/* The offset in the text under a point of the window. */
+static size_t text_hit(const Preview *p, int x, int y)
+{
+	const unsigned char *t = (const unsigned char *)p->doc.text;
+	Rect a = content(p);
+	int row = y - a.y0 + p->sy - TEXT_MARGIN, i = row < 0 ? 0 : row / line_height(p);
+	if (!p->lines) return 0;
+	if (i >= p->lines) return p->doc.n;
+	int want = x - a.x0 - TEXT_MARGIN, bold = p->line[i] >> 31, at = 0;
+	size_t k = line_start(p, i), end = line_start(p, i + 1);
+	want = want < 0 ? -1 : want / p->scale;
+	for (; k < end; k++) {
+		if (t[k] == DOC_BOLD_ON || t[k] == DOC_BOLD_OFF) {
+			bold = t[k] == DOC_BOLD_ON;
+			continue;
+		}
+		if (t[k] == '\n') break;
+		int next = advance(p, at, t[k], bold);
+		if (want < (at + next + 1) / 2) break;
+		at = next;
+	}
+	return k;
+}
+
+/* Move the end of the selection and draw the lines that changed. */
+static void select_to(Preview *p, Surface *s, size_t head, Rect *damage)
+{
+	Rect a = content(p);
+	size_t old = p->head;
+	p->head = head;
+	if (old == head) return;
+	int lh = line_height(p), i0 = line_of(p, old < head ? old : head), i1 = line_of(p, old < head ? head : old);
+	Rect r = rect_isect(a, rect_make(a.x0, a.y0 - p->sy + TEXT_MARGIN + i0 * lh, a.x1 - a.x0, (i1 - i0 + 1) * lh));
+	if (rect_empty(r)) return;
+	draw_text(p, s, a, p->sy, r);
+	*damage = rect_empty(*damage) ? r : rect_make(0, PV_TOOLBAR_H, p->w, p->h - PV_TOOLBAR_H);
+}
+
+unsigned pv_edit(const Preview *p)
+{
+	return p->doc.text ? DESK_EDIT_ALL | (p->anchor != p->head ? DESK_EDIT_COPY : 0) : 0;
+}
+
+void pv_select_all(Preview *p)
+{
+	if (!p->doc.text) return;
+	p->anchor = 0;
+	p->head = p->doc.n;
+}
+
+char *pv_copy(const Preview *p, size_t *n)
+{
+	size_t a = p->anchor < p->head ? p->anchor : p->head, b = p->anchor < p->head ? p->head : p->anchor, used = 0;
+	if (!p->doc.text || a == b) return NULL;
+	char *out = malloc(b - a);
+	if (!out) return NULL;
+	for (size_t i = a; i < b; i++) {
+		char c = p->doc.text[i];
+		if (c == DOC_BOLD_ON || c == DOC_BOLD_OFF) continue;
+		out[used++] = c == '\n' ? '\r' : c;
+	}
+	*n = used;
+	return out;
+}
+
 void pv_resize(Preview *p, int w, int h)
 {
 	p->w = w;
 	p->h = h;
-	if (p->fit) p->zoom = fit_zoom(p);
+	if (p->doc.text) text_layout(p, line_height(p));
+	else if (p->fit) p->zoom = fit_zoom(p);
 	clamp_scroll(p);
 }
 
@@ -221,6 +480,12 @@ void pv_best_size(const Preview *p, int max_w, int max_h, int *w, int *h)
 {
 	int fw, fh;
 	turned(p, &fw, &fh);
+	if (p->kind == PV_TEXT) {
+		/* A column that reads well, as tall as the screen allows. */
+		*w = max_w < 500 ? max_w : 500;
+		*h = max_h < 150 ? 150 : max_h;
+		return;
+	}
 	if (fw < 1 || fh < 1) {
 		fw = 320;
 		fh = 120;
@@ -250,7 +515,8 @@ static Rect button(const Preview *p, int id)
 
 static int enabled(const Preview *p, int id)
 {
-	if (!p->pic.px) return 0;
+	if (!loaded(p)) return 0;
+	if (p->doc.text) return id == B_OUT ? p->scale > 1 : id == B_IN ? p->scale < 3 : id == B_ONE ? p->scale != 1 : 0;
 	if (id == B_PREV) return p->page > 0;
 	if (id == B_NEXT) return p->page + 1 < p->pages;
 	if (id == B_FIT) return !p->fit;
@@ -277,7 +543,11 @@ static void draw_toolbar(const Preview *p, Surface *s)
 		snprintf(text, sizeof text, "Page %d of %d", p->page + 1, p->pages);
 		if (x + gfx_text_width(text, 0) < p->w - 4) x = gfx_text(s, x, 17, text, C_BLACK, 0) + 12;
 	}
-	if (p->pic.px) {
+	if (p->doc.text) {
+		snprintf(text, sizeof text, "Text only%s  %d%%", p->partial ? ", cut short" : "", p->scale * 100);
+		int tw = gfx_text_width(text, 0);
+		if (x + tw < p->w - 6) gfx_text(s, p->w - 6 - tw, 17, text, gfx_screen_bits == 1 ? C_BLACK : C_GRAY5, 0);
+	} else if (p->pic.px) {
 		snprintf(text, sizeof text, "%d x %d  %d%%%s", p->full_w, p->full_h, (p->zoom * 100 + PV_ZOOM_ONE / 2) / PV_ZOOM_ONE,
 			 p->partial ? "  damaged" : "");
 		int tw = gfx_text_width(text, 0);
@@ -306,6 +576,10 @@ static void draw_content(Preview *p, Surface *s, Rect clip)
 	Rect a = content(p);
 	clip = rect_isect(a, clip);
 	if (rect_empty(clip)) return;
+	if (p->doc.text) {
+		draw_text(p, s, a, p->sy, clip);
+		return;
+	}
 	gfx_set_clip(s, clip);
 	if (!p->pic.px) {
 		gfx_fill(s, clip, C_WHITE);
@@ -436,7 +710,7 @@ static int scroll_to(Preview *p, Surface *s, int nx, int ny, Rect *damage)
 	int aw = a.x1 - a.x0, ah = a.y1 - a.y0;
 	shown(p, &dw, &dh);
 	*damage = rect_make(0, PV_TOOLBAR_H, p->w, p->h - PV_TOOLBAR_H);
-	if (!p->pic.px || abs(dx) >= aw || abs(dy) >= ah || (dx && dw < aw) || (dy && dh < ah)) {
+	if (!loaded(p) || abs(dx) >= aw || abs(dy) >= ah || (dx && dw < aw) || (dy && dh < ah)) {
 		draw_content(p, s, a);
 	} else {
 		int n = aw - abs(dx), from = a.x0 + (dx > 0 ? dx : 0), to = a.x0 + (dx < 0 ? -dx : 0);
@@ -460,6 +734,13 @@ static int scroll_to(Preview *p, Surface *s, int nx, int ny, Rect *damage)
 static int act(Preview *p, int id)
 {
 	if (!enabled(p, id)) return 0;
+	if (p->doc.text) {
+		int was = line_height(p);
+		p->scale = id == B_ONE ? 1 : id == B_IN ? p->scale + 1 : p->scale - 1;
+		text_layout(p, was);
+		clamp_scroll(p);
+		return PV_REDRAW;
+	}
 	switch (id) {
 	case B_OUT: zoom_step(p, -1); break;
 	case B_IN: zoom_step(p, 1); break;
@@ -516,6 +797,18 @@ int pv_event(Preview *p, Surface *s, const struct desk_event *e, Rect *damage)
 		Bar v = bar_of(p, 1), h = bar_of(p, 0);
 		if (rect_contains(v.r, e->x, e->y)) return bar_press(p, s, &v, e->y - v.r.y0, damage);
 		if (rect_contains(h.r, e->x, e->y)) return bar_press(p, s, &h, e->x - h.r.x0, damage);
+		if (rect_contains(a, e->x, e->y) && p->doc.text) {
+			/* Select text. Shift extends what is selected. */
+			size_t at = text_hit(p, e->x, e->y), old = p->anchor != p->head;
+			p->grab = 4;
+			if (!(e->mods & DESK_MOD_SHIFT)) p->anchor = p->head = at;
+			else p->head = at;
+			if (old || p->anchor != p->head) {
+				draw_content(p, s, a);
+				*damage = a;
+			}
+			return rect_empty(*damage) ? 0 : PV_REDRAW;
+		}
 		if (rect_contains(a, e->x, e->y)) {
 			p->grab = 1;
 			p->grab_x = e->x + p->sx;
@@ -525,6 +818,13 @@ int pv_event(Preview *p, Surface *s, const struct desk_event *e, Rect *damage)
 	}
 	case DESK_EV_MOUSE_MOVE:
 		if (p->grab == 1) return scroll_to(p, s, p->grab_x - e->x, p->grab_y - e->y, damage) ? PV_REDRAW : 0;
+		if (p->grab == 4) {
+			/* Past the top or the bottom, the text follows. */
+			int y = e->y < a.y0 ? a.y0 : e->y >= a.y1 ? a.y1 - 1 : e->y;
+			if (y != e->y) scroll_to(p, s, 0, p->sy + (e->y < a.y0 ? -1 : 1) * line_height(p), damage);
+			select_to(p, s, text_hit(p, e->x, y), damage);
+			return rect_empty(*damage) ? 0 : PV_REDRAW;
+		}
 		if (p->grab) {
 			Bar b = bar_of(p, p->grab == 2);
 			int t = bar_travel(&b), at = (b.vertical ? e->y - b.r.y0 : e->x - b.r.x0) - p->grab_x - PV_BAR;
@@ -602,7 +902,24 @@ int preview_render(const char *path, const char *mactype, Surface *s, Rect area)
 	if (!d) return 0;
 	const char *leaf = strrchr(path, '/');
 	int sub, done = 0, aw = area.x1 - area.x0, ah = area.y1 - area.y0;
-	if (preview_kind(d, size, leaf ? leaf + 1 : path, mactype, &sub) == PV_PICTURE) {
+	int kind = preview_kind(d, size, leaf ? leaf + 1 : path, mactype, &sub);
+	if (kind == PV_TEXT) {
+		/* The start of the text on a sheet of paper. */
+		Preview v;
+		memset(&v, 0, sizeof v);
+		v.scale = 1;
+		if (!doc_load(sub, d, size, 6000, 512L << 10, &v.doc)) {
+			Rect old = s->clip, page = rect_make(area.x0 + (aw > 420 ? (aw - 420) / 2 : 0), area.y0, aw > 420 ? 420 : aw, ah);
+			layout(&v, page.x1 - page.x0 - 2 * TEXT_MARGIN);
+			if (v.lines) {
+				draw_text(&v, s, page, 0, rect_isect(page, old));
+				gfx_frame(s, page, gfx_screen_bits == 1 ? C_BLACK : C_GRAY4);
+				done = 1;
+			}
+			gfx_set_clip(s, old);
+		}
+		pv_free(&v);
+	} else if (kind == PV_PICTURE) {
 		PicSink sink = { .max_bytes = (long)aw * ah * 8, .want_w = aw, .want_h = ah };
 		if (!pic_decode(sub, d, size, 0, &sink)) {
 			Pic *p = &sink.pic;

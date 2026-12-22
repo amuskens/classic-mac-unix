@@ -10,6 +10,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "deskc.h"
+#include "finder.h"
 #include "preview.h"
 #include "wm.h"
 
@@ -58,6 +59,7 @@ int desk_preview_main(int argc, char **argv)
 	if (!win) return 1;
 	Surface *s = &win->s;
 	pv_resize(&p, w, h);
+	unsigned edit = 0;
 	desk_edit(win, 0);
 	int reload = p.kind != PV_NONE && !p.message[0];
 	for (;;) {
@@ -75,6 +77,8 @@ int desk_preview_main(int argc, char **argv)
 		desk_damage(win, rect_make(0, 0, p.w, p.h));
 		for (;;) {
 			struct desk_event ev;
+			/* The Edit menu follows the selection. */
+			if (pv_edit(&p) != edit) desk_edit(win, edit = pv_edit(&p));
 			int e = desk_next_event(&c, &ev, -1);
 			if (e < 0 || (e > 0 && ev.kind == DESK_EV_CLOSE)) return 0;
 			if (ev.kind == DESK_EV_RESIZE) {
@@ -82,7 +86,22 @@ int desk_preview_main(int argc, char **argv)
 				pv_resize(&p, ev.x, ev.y);
 				break;
 			}
-			if (ev.kind == DESK_EV_APPEARANCE) break;
+			if (ev.kind == DESK_EV_APPEARANCE) {
+				/* The font may have changed, and the lines with it. */
+				pv_resize(&p, p.w, p.h);
+				break;
+			}
+			if (ev.kind == DESK_EV_MENU) {
+				if (ev.code == F_ALL) {
+					pv_select_all(&p);
+					break;
+				}
+				size_t n;
+				char *text = ev.code == F_COPY ? pv_copy(&p, &n) : NULL;
+				if (text) desk_copy_mac(win, text, n);
+				free(text);
+				continue;
+			}
 			Rect damage;
 			int flags = pv_event(&p, s, &ev, &damage);
 			if (flags & PV_RELOAD) reload = 1;
