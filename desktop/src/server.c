@@ -1184,16 +1184,42 @@ static void update_mac_priority(void)
 
 /* The quiet hint (docs/quadra-speed.md, "Quiet host"): a file "quiet"
  * beside desk's socket, /run/desk/quiet, exists while a Mac is the active
- * window, the one the person is using. Services that poll read it and
- * poll less: the Finder looks for new volumes and changed folders every
- * 6 s instead of 1.5 s, and bluescsi-wifi waits up to 1 s between idle
- * reads instead of 0.25 s. desk only writes it, on a change of the front
- * window. Off with /etc/desk/no-quiet-hint or DESK_NO_QUIET_HINT
- * (looked at when desk starts); then the file is never there. */
+ * window, the one the person is using, or computes with only the desktop
+ * in front (quiet_hint.h has the rules and why). Services that poll read
+ * it and poll less: the Finder looks for new volumes and changed folders
+ * every 6 s instead of 1.5 s, and bluescsi-wifi waits up to 1 s between
+ * idle reads instead of 0.25 s. Off with /etc/desk/no-quiet-hint or
+ * DESK_NO_QUIET_HINT (looked at when desk starts); then the file is never
+ * there. DESK_QUIET_HOLD_MS (0 to 10000, default 3000) is how long it
+ * outlasts its reason; 0, or /etc/desk/quiet-hint-front-only, gives the
+ * first version: an active Mac only, cleared at once. */
+#include "quiet_hint.h"
 static char quiet_hint_path[sizeof ((struct sockaddr_un *)0)->sun_path];
+static struct quiet_hint quiet_hint;
+static int quiet_hold_ms, quiet_background;
+static enum quiet_front quiet_front_kind(int *any_mac)
+{
+	*any_mac = 0;
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if ((w->flags & DESK_WF_RAW) && w->phase != WM_PRELOADING && w->phase != WM_CLOSING)
+			*any_mac = 1;
+	}
+	if (wm_active_mac()) return QF_MAC;
+	Win *f = wm_front();
+	if (!f || (f->flags & DESK_WF_DESKTOP)) return QF_NONE;
+	return (f->flags & DESK_WF_RAW) ? QF_MAC_IDLE : QF_OTHER;
+}
+static void write_quiet_hint(void)
+{
+	int fd = open(quiet_hint_path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
+	if (fd >= 0) close(fd);
+	else LOG("quiet hint %s: %s", quiet_hint_path, strerror(errno));
+}
 static void update_quiet_hint(int quitting)
 {
-	static int enabled = -1, shown;
+	static int enabled = -1;
+	static enum quiet_reason last = QR_OFF;
 	if (enabled < 0) {
 		enabled = !getenv("DESK_NO_QUIET_HINT") && access("/etc/desk/no-quiet-hint", F_OK) != 0;
 		const char *slash = strrchr(sock_path, '/');
@@ -1201,15 +1227,37 @@ static void update_quiet_hint(int quitting)
 		if (!slash || len + 7 > (int)sizeof quiet_hint_path) enabled = 0;
 		else snprintf(quiet_hint_path, sizeof quiet_hint_path, "%.*s/quiet", len, sock_path);
 		if (quiet_hint_path[0]) unlink(quiet_hint_path);
-		LOG("quiet hint %s", enabled ? quiet_hint_path : "off");
+		const char *s = getenv("DESK_QUIET_HOLD_MS");
+		long hold = s ? strtol(s, NULL, 10) : 3000;
+		quiet_hold_ms = hold >= 0 && hold <= 10000 ? (int)hold : 3000;
+		if (access("/etc/desk/quiet-hint-front-only", F_OK) == 0) quiet_hold_ms = 0;
+		quiet_background = quiet_hold_ms > 0;
+		LOG("quiet hint %s, hold %d ms%s", enabled ? quiet_hint_path : "off", quiet_hold_ms,
+		    quiet_background ? ", also for a Mac behind the desktop" : "");
 	}
-	int on = enabled && !quitting && wm_active_mac() != NULL;
-	if (on == shown) return;
-	shown = on;
-	if (on) {
-		int fd = open(quiet_hint_path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
-		if (fd >= 0) close(fd);
-	} else unlink(quiet_hint_path);
+	uint32_t now = now_ms();
+	int any_mac;
+	enum quiet_reason r = QR_OFF;
+	if (enabled && !quitting) {
+		enum quiet_front front = quiet_front_kind(&any_mac);
+		r = quiet_hint_reason(front, any_mac, quiet_background);
+	}
+	int on = enabled && !quitting && quiet_hint_want(&quiet_hint, r, now, quiet_hold_ms);
+	/* Log what changes it, so a bench run shows when and why. */
+	if (on != quiet_hint.shown || (on && r != last && r != QR_HOLD))
+		LOG("quiet hint %s (%s)", on ? "on" : "off",
+		    r == QR_FRONT ? "a Mac is active" : r == QR_BACKGROUND ? "a Mac behind the desktop" :
+		    r == QR_HOLD ? (on ? "held" : "hold ended") : quitting ? "quitting" : "another window or no Mac");
+	last = r;
+	if (on != quiet_hint.shown) {
+		quiet_hint.shown = on;
+		quiet_hint.checked = now;
+		if (on) write_quiet_hint();
+		else unlink(quiet_hint_path);
+	} else if (quiet_hint_recheck(&quiet_hint, now) && access(quiet_hint_path, F_OK)) {
+		LOG("quiet hint: %s was removed, made again", quiet_hint_path);
+		write_quiet_hint();
+	}
 }
 
 static void log_mouse_queue(void)
@@ -2890,6 +2938,7 @@ int desk_server_main(int argc, char **argv)
 		}
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
+		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
 		/* Service physical events before reaping children, reading
