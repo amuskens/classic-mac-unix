@@ -58,6 +58,7 @@ struct Opts {
     const char* log = "/var/log/macprint.log";
     bool foreground = false;
     bool test = false;              // -T: may run as an ordinary user
+    bool tick = false;              // -t: wake every second, as before
     unsigned long spool_budget = 192ul << 20;
 } opt;
 
@@ -885,6 +886,32 @@ void reap()
     }
 }
 
+// How long poll() may sleep: until the first client or failed job runs
+// out its time, or for ever. SIGCHLD and SIGTERM still wake it through
+// sig_pipe. It woke once a second before, which on a 16 MHz 68030 cost
+// about 0.5% of the processor with nothing to print. -1 for ever.
+int poll_timeout(time_t now)
+{
+    if (opt.tick) return 1000;
+    long wait = -1;
+    for (int i = 0; i < nclients; i++)
+        if (clients[i].job >= 0 || clients[i].failed) {
+            long t = (long)(clients[i].last + IDLE_TIMEOUT - now) + 1;
+            if (wait < 0 || t < wait) wait = t;
+        }
+    for (int i = 0; i < MAX_JOBS; i++) {
+        // a worker that could not start (fork or pipe failed): retry
+        if (jobs[i].used && jobs[i].state == MP_STATE_QUEUED) return 1000;
+        if (jobs[i].used && jobs[i].state == MP_STATE_FAILED) {
+            long t = (long)(jobs[i].ended + FAILED_KEEP - now) + 1;
+            if (wait < 0 || t < wait) wait = t;
+        }
+    }
+    if (wait < 0) return -1;
+    if (wait < 1) wait = 1;
+    return wait > 3600 ? 3600000 : (int)(wait * 1000);
+}
+
 // ---------------------------------------------------------------- set-up
 
 void on_signal(int sig)
@@ -920,7 +947,7 @@ void clean_spool()
 int usage()
 {
     fprintf(stderr,
-            "usage: macprintd [-f] [-T] [-S socket] [-d spool] [-c printers.conf]\n"
+            "usage: macprintd [-f] [-t] [-T] [-S socket] [-d spool] [-c printers.conf]\n"
             "                 [-p passwd] [-l logfile] [-B spool-MB]\n");
     return 2;
 }
@@ -930,9 +957,10 @@ int usage()
 int macprintd_main(int argc, char** argv)
 {
     int c;
-    while ((c = getopt(argc, argv, "fTS:d:c:p:l:B:")) != -1) {
+    while ((c = getopt(argc, argv, "ftTS:d:c:p:l:B:")) != -1) {
         switch (c) {
         case 'f': opt.foreground = true; break;
+        case 't': opt.tick = true; break;
         case 'T': opt.test = true; break;
         case 'S': opt.sock = optarg; break;
         case 'd': opt.spool = optarg; break;
@@ -1015,7 +1043,7 @@ int macprintd_main(int argc, char** argv)
         pfd[0].fd = listen_fd; pfd[0].events = POLLIN;
         pfd[1].fd = sig_pipe[0]; pfd[1].events = POLLIN;
         for (int i = 0; i < nclients; i++) { pfd[2 + i].fd = clients[i].fd; pfd[2 + i].events = POLLIN; }
-        int n = poll(pfd, 2 + nclients, 1000);
+        int n = poll(pfd, 2 + nclients, poll_timeout(time(0)));
         if (n < 0 && errno != EINTR) break;
         if (n > 0 && (pfd[1].revents & POLLIN)) {
             char t[64];

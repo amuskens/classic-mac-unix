@@ -16,7 +16,11 @@ fi
 # macprintd makes /run/macprint (0755) and /var/spool/macprint (0700)
 # itself and refuses them if they are not root's own folders
 mkdir -p -m 0755 /var/spool
-if /usr/bin/macprintd; then
+# macprintd sleeps until it has work; /etc/macprint/tick makes it wake
+# every second, as it did before (docs/printing.md)
+tick=
+[ ! -e /etc/macprint/tick ] || tick=-t
+if /usr/bin/macprintd $tick; then
     echo "  macprint: print service on /run/macprint/socket"
 else
     echo "  macprint: the print service did not start (see /var/log/macprint.log)"
