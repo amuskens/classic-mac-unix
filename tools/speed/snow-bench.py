@@ -163,6 +163,14 @@ for f in etc/macbox/prefs etc/macbox/local etc/macbox/apps/* etc/macbox/instance
     [ -f "$f" ] && sed -i 's/^nosound .*/nosound true/' "$f"
 done
 grep -q '^nosound true' etc/macbox/prefs
+# Since #72, S05machine gives a machine of 12 MB or less no console Mac,
+# and the 16 MB SE/30 has 12.1 MB of MemTotal. Lower that cap to 11 MB
+# in the bench's initramfs only, so that Speedometer still opens.
+m=etc/init.d/S05machine
+if [ -f "$m" ] && grep -q '"$mem" -le 12 ]' "$m"; then
+    sed -i 's/"$mem" -le 12 ]/"$mem" -le 11 ]/' "$m"
+    echo "bench: S05machine console-Mac cap lowered to 11 MB"
+fi
 find . | cpio -o -H newc --quiet | gzip -9 > /s/initramfs.cpio.gz
 m68k-linux-gnu-strip -o /s/vmlinux.stripped /s/vmlinux
 m68k-linux-gnu-nm -n /s/vmlinux > /s/System.map
