@@ -20,6 +20,7 @@
  * shown without any translation in the common case (docs/desktop.md).
  */
 int gfx_screen_bits = 8;
+int gfx_screen_gray;
 int gfx_platinum;
 uint8_t desk_palette[256][3];
 uint8_t C_WHITE, C_BLACK, C_GRAY1, C_GRAY2, C_GRAY3, C_GRAY4, C_GRAY5,
