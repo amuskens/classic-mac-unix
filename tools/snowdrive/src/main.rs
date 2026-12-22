@@ -63,10 +63,12 @@
 //!                                         arrival of the CPU in supervisor mode at the
 //!                                         addresses FILE lists, one per line:
 //!                                         `ADDR [FIELD[,FIELD[,FIELD]]]` (hex address;
-//!                                         fields d0 d1 a0 a1 task arg1..arg4 make the key
+//!                                         fields d0..d7 a0..a6 task arg1..arg4 make the key
 //!                                         a hit is counted under: a register, the current
 //!                                         Linux task, or a stack argument at entry)
-//!   count stop PATH                       write `H ADDR COUNT KEY...` lines (hex) to PATH
+//!   count stop PATH                       write `H ADDR COUNT KEY KEY KEY FIRST LAST` lines
+//!                                         to PATH (hex, then the decimal CPU cycles of the
+//!                                         key's first and last arrival: pccount v2)
 //!   serial a|b TEXT                       (profiler build) queue TEXT and a newline on
 //!                                         that SCC channel's receiver now, in emulated
 //!                                         time: a command for a guest shell whose
@@ -538,7 +540,9 @@ fn count_start(emulator: &mut Emulator, path: &PathBuf) -> Result<()> {
         let mut fields = vec![];
         if let Some(f) = w.next() {
             for name in f.split(',').filter(|n| !n.is_empty() && *n != "-") {
-                fields.push(KeyField::parse(name).with_context(|| format!("count: unknown field {name}"))?);
+                fields.push(KeyField::parse(name).with_context(|| {
+                    format!("count: unknown field {name} (pccount v2: d0-d7 a0-a6 task arg1-arg4)")
+                })?);
             }
         }
         if fields.len() > 3 {
@@ -554,11 +558,11 @@ fn count_start(emulator: &mut Emulator, path: &PathBuf) -> Result<()> {
 fn count_stop(emulator: &mut Emulator, path: &PathBuf) -> Result<()> {
     let (counts, start, end) = emulator.pccount_stop().context("count stop: no count running")?;
     let mut rows: Vec<_> = counts.into_iter().collect();
-    rows.sort();
+    rows.sort_by_key(|(k, _)| *k);
     let mut f = BufWriter::new(File::create(path)?);
     writeln!(f, "# cycles {start} {end}")?;
-    for ((addr, key), n) in rows {
-        writeln!(f, "H {addr:X} {n} {:X} {:X} {:X}", key[0], key[1], key[2])?;
+    for ((addr, key), h) in rows {
+        writeln!(f, "H {addr:X} {} {:X} {:X} {:X} {} {}", h.n, key[0], key[1], key[2], h.first, h.last)?;
     }
     f.flush()?;
     Ok(())

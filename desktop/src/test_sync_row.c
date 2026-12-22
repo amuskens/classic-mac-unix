@@ -22,6 +22,20 @@ static int check_copy(int width, int s, int d, int src_stride, int dst_stride)
 	return 1;
 }
 
+/* The frame buffer fill: every start alignment, the 32-byte loop, the
+ * word and byte tails, both guard regions, and zero (memset's dcbz case). */
+static int check_fill(int n, int d, uint8_t c)
+{
+	uint8_t dst[1024 + 16], expected[sizeof dst];
+	memset(dst, 0x55, sizeof dst);
+	memcpy(expected, dst, sizeof dst);
+	for (int i = 0; i < n; i++) expected[d + i] = c;
+	fill_uncached(dst + d, c, n);
+	if (!memcmp(expected, dst, sizeof dst)) return 0;
+	fprintf(stderr, "fill_uncached n=%d at %d value %d failed\n", n, d, c);
+	return 1;
+}
+
 static int check(int n, int s, int d, int change, const uint8_t *lut)
 {
 	uint8_t src[1024 + 16], dst[sizeof src], expected[sizeof src];
@@ -91,6 +105,8 @@ int main(void)
 	for (int i = 0; i < 256; i++) lut[i] = (i ^ 0x5d) & 127;
 	for (int s = 1; s <= 4; s++)
 		for (int d = 1; d <= 4; d++) {
+			for (int n = 0; n <= 1000; n += n < 80 ? 1 : 37)
+				if (check_fill(n, d + s * 4, 0) || check_fill(n, d + s * 4, 0xa7)) return 1;
 			if (check_copy(640, s, d, 641, 643)) return 1;
 			const int spans[] = {0, 1, 31, 32, 33, 64, 160, 639, 640, 800, 1024};
 			for (unsigned i = 0; i < sizeof spans / sizeof spans[0]; i++) {
@@ -109,6 +125,6 @@ int main(void)
 				    check(n, s, d, -2, lut) || check(n, s, d, n - 1, lut)) return 1;
 			}
 		}
-	puts("sync_row pixels and damage bounds passed");
+	puts("sync_row pixels, damage bounds and frame buffer fill passed");
 	return 0;
 }

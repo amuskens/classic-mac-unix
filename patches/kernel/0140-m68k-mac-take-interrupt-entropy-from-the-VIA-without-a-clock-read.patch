@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Tue, 22 Dec 2026 09:30:00 +0100
+Subject: [PATCH] m68k: mac: take interrupt entropy from the VIA without a
+ clock read
+
+The Macs set no mach_random_get_entropy, so random_get_entropy() falls
+back to random_get_entropy_fallback(), which reads the clocksource.
+add_interrupt_randomness() calls it for every interrupt: on an SE/30
+running MacBox that is about 800 a second (the 100 Hz timer, ADB and
+the chained VIA dispatch), and it made up all but about 200 of the 800
+mac_read_clk() calls a second.  Each read turns interrupts off, makes
+two slow VIA accesses and runs the wrap and monotonic checks.
+
+Give the mixer jiffies and the timer 1 counter high byte instead: one
+VIA access, no interrupt masking.  vT1CH does not clear the timer
+interrupt flag (vT1CL would).  The mixer already mixes in the
+interrupted PC and only credits one bit per 64 interrupts.
+
+"mac_entropy=clock" restores the clocksource read.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/m68k/mac/via.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/arch/m68k/mac/via.c b/arch/m68k/mac/via.c
+--- a/arch/m68k/mac/via.c
++++ b/arch/m68k/mac/via.c
+@@ -761,7 +761,35 @@
+ };
+ 
+ static u32 clk_total, clk_offset, clk_last;
++
++/*
++ * Entropy for add_interrupt_randomness() and friends.  Without
++ * mach_random_get_entropy, random_get_entropy() falls back to reading the
++ * clocksource, so every interrupt (about 800 a second on an SE/30 running
++ * MacBox: the 100 Hz timer, ADB and the chained VIA dispatch) paid for a
++ * full mac_read_clk(): interrupts off, two slow VIA accesses and the wrap
++ * and monotonic checks.  The mixer only wants a value that varies; it
++ * already mixes in the interrupted PC.  One read of the counter high byte
++ * (it never touches the timer interrupt flag, unlike vT1CL) and jiffies
++ * are enough and cost one VIA access.
++ *
++ * "mac_entropy=clock" on the command line restores the clocksource read.
++ */
++static bool mac_entropy_clock;
++
++static int __init mac_entropy_setup(char *str)
++{
++	if (str && !strcmp(str, "clock"))
++		mac_entropy_clock = true;
++	return 0;
++}
++early_param("mac_entropy", mac_entropy_setup);
+ 
++static unsigned long mac_random_get_entropy(void)
++{
++	return (jiffies << 8) ^ via1[vT1CH];
++}
++
+ /* Sample once per VIA tick. Never copy a PC or touch user memory.
+  * ret_from_fork follows mactrap in entry.S. In fpsp040/Makefile the
+  * first routine is bindec and the last object is skeleton.o.
+@@ -819,6 +847,8 @@
+ 	via1[vACR] |= 0x40;
+ 
+ 	clocksource_register_hz(&mac_clk, VIA_CLOCK_FREQ);
++	if (!mac_entropy_clock)
++		mach_random_get_entropy = mac_random_get_entropy;
+ }
+ 
+ static u64 mac_read_clk(struct clocksource *cs)
+-- 
+2.56.1

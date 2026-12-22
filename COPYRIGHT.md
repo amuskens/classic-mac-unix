@@ -24,6 +24,7 @@ Public License for more details.
 | `macbox/macbox.c`, `macbox/basilisk/` | GPL version 2 or later | Anders Muskens; the parts ported from Basilisk II are by Christian Bauer and the Basilisk II authors, as each file says |
 | `macbox/basilisk/font8x16.h` (glyphs from Linux `lib/fonts/font_8x16.c`) | GPL version 2 only | the Linux kernel authors |
 | `tools/speed/kflush-test.c` (a copy of `macos_flush_user_040()` from `patches/kernel/0100`) | GPL version 2 only (`GPL-2.0-only`), as the patch | Anders Muskens |
+| `tools/snowdrive/patches/` (patches to the Snow emulator) | the context lines are Snow's code, under the MIT licence; the changes are GPL version 2 or later | Thomas W. (Snow); Anders Muskens (the changes) |
 | `desktop/src/finder_font_data.h` (derived from Liberation Sans) | SIL Open Font License 1.1 | see `rootfs/usr/share/licenses/finder-sans.txt` |
 | `docs/branding/` (the Copland OS name, emblem, wordmark and desktop pictures) | not under the GPL: see [TRADEMARKS.md](TRADEMARKS.md) | Anders Muskens |
 
