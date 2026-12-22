@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <utime.h>
 
 #include "sysdeps.h"
@@ -300,6 +301,61 @@ bool extfs_remove(const char *path)
  *  returns false on error (and sets errno)
  */
 
+/*
+ *  macbox: a place the user granted is another Linux mount inside the one
+ *  Mac volume (docs/volume-grants.md), and the Mac moves files across it
+ *  as within any volume: an application saves to "Temporary Items" and
+ *  moves the result to where the user chose. rename() answers EXDEV
+ *  there. A regular file is then copied and the original removed; a
+ *  folder is not moved (EXDEV stays).
+ */
+static int move_file(const char *old_path, const char *new_path)
+{
+	if (rename(old_path, new_path) == 0)
+		return 0;
+	if (errno != EXDEV)
+		return -1;
+	int in = open(old_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	struct stat st;
+	if (in < 0 || fstat(in, &st) < 0 || !S_ISREG(st.st_mode)) {
+		if (in >= 0) close(in);
+		errno = EXDEV;
+		return -1;
+	}
+	int out = open(new_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, st.st_mode & 0777);
+	if (out < 0) {
+		int e = errno;
+		close(in);
+		errno = e;
+		return -1;
+	}
+	static char buf[32768];
+	ssize_t n;
+	int err = 0;
+	while (!err && (n = read(in, buf, sizeof buf)) != 0) {
+		if (n < 0) {
+			if (errno == EINTR) continue;
+			err = errno;
+			break;
+		}
+		for (ssize_t done = 0; done < n && !err; ) {
+			ssize_t w = write(out, buf + done, n - done);
+			if (w < 0 && errno != EINTR) err = errno;
+			else if (w > 0) done += w;
+		}
+	}
+	close(in);
+	if (close(out) < 0 && !err)
+		err = errno;
+	if (err) {
+		unlink(new_path);
+		errno = err;
+		return -1;
+	}
+	unlink(old_path);
+	return 0;
+}
+
 bool extfs_rename(const char *old_path, const char *new_path)
 {
 	// Rename helpers first, don't complain if this fails
@@ -307,14 +363,14 @@ bool extfs_rename(const char *old_path, const char *new_path)
 	make_helper_path(old_path, old_helper_path, ".finf/", false);
 	make_helper_path(new_path, new_helper_path, ".finf/", false);
 	create_helper_dir(new_path, ".finf/");
-	rename(old_helper_path, new_helper_path);
+	move_file(old_helper_path, new_helper_path);
 	make_helper_path(old_path, old_helper_path, ".rsrc/", false);
 	make_helper_path(new_path, new_helper_path, ".rsrc/", false);
 	create_helper_dir(new_path, ".rsrc/");
-	rename(old_helper_path, new_helper_path);
+	move_file(old_helper_path, new_helper_path);
 
 	// Now rename file
-	return rename(old_path, new_path) == 0;
+	return move_file(old_path, new_path) == 0;
 }
 
 

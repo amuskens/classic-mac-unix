@@ -223,6 +223,38 @@ int main()
 		assert(short_pause.periods == 1 && !short_pause.slept);
 		TickSignalCount bad(-3, false);	// never fewer than the expiry itself
 		assert(bad.periods == 1);
+
+		// A 60 Hz kernel runs the timer at its jiffy (16.667 ms), longer
+		// than the period: an hour of expiries pays an hour of periods.
+		TickInterval hz60, hz100;
+		hz60.init(16625000, 16666667);
+		hz100.init(16625000, 10000000);
+		assert(hz60.rounded() && hz60.interval == 16666667 && !hz100.rounded());
+		assert(hz100.periods(1) == 1 && hz100.periods(7) == 7);
+		uint64_t paid = 0;
+		for (int i = 0; i < 60 * 3600; ++i) {
+			TickSignalCount c(0, false);
+			c.pace(hz60);
+			assert(c.periods == 1 || c.periods == 2);
+			paid += c.periods;
+		}
+		// 3600 s / 16.625 ms = 216541.35: the remainder carries over
+		assert(paid == 216541);
+		// Overruns and a held pause are paced the same way
+		TickInterval iv;
+		iv.init(16625000, 16666667);
+		TickSignalCount held(59, true);		// 60 expiries, the cap
+		held.pace(iv);
+		assert(held.periods == 60 && held.slept == 59);
+		for (int i = 0; i < 338; ++i)		// 398 expiries so far
+			assert(iv.periods(1) == 1);
+		TickSignalCount crossing(1, false);	// the 399th crosses a period
+		crossing.pace(iv);
+		assert(crossing.periods == 3 && crossing.slept == 0);
+		TickSignalCount one(0, true);		// a pause that took one expiry
+		iv.init(16625000, 16666667);
+		one.pace(iv);
+		assert(one.periods == 1 && one.slept == 0);
 		// More than a second behind (a stopped process): a second is paid
 		TickSignalCount stall(3600 * 60, true);
 		assert(stall.periods == 60 && stall.slept == 59 && stall.dropped == 3600 * 60 + 1 - 60);
