@@ -1,4 +1,4 @@
-From f235fd80d153f9beddc3be72efb1aa462b618979 Mon Sep 17 00:00:00 2001
+From 44333f82a04cb0e039d1c33d3b4b1baa3b616c25 Mon Sep 17 00:00:00 2001
 From: Anders Muskens <amuskens@me.com>
 Date: Tue, 22 Dec 2026 15:41:03 +0100
 Subject: [PATCH] m68k: Mac personality: take the Mac's interrupt signal
@@ -121,7 +121,7 @@ index 11140f1..6672aaf 100644
  #define M68K_MACOS_CACR_VALUE	0x3111
  
 diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
-index 45874d9..d032384 100644
+index 45874d9..59ea434 100644
 --- a/arch/m68k/kernel/macos.c
 +++ b/arch/m68k/kernel/macos.c
 @@ -48,6 +48,8 @@
@@ -177,7 +177,7 @@ index 45874d9..d032384 100644
 +	struct m68k_macos_virq __user *v = (void __user *)t->macos_virq.block;
 +	struct m68k_macos_vcpu __user *vcpu = (void __user *)t->macos_vcpu;
 +	u32 w, inhibit, flags, vbr, handler, wake = 0;
-+	u32 c_periods, c_heart, c_signals, c_over, c_drop;
++	u32 c_periods = 0, c_heart = 0, c_signals = 0, c_over = 0, c_drop = 0;
 +	u32 periods = 0, dropped = 0;
 +	unsigned long usp, sp;
 +	u16 vsr;
