@@ -4505,8 +4505,8 @@ static void direct_end(void)
 	 * would copy it all over whatever is drawn now. Elsewhere the client
 	 * repaints its window from its shadow screen and the poll brings the
 	 * desktop's own copy of the screen up to date. */
-	if (wm_direct_fb && w->dirty_pages && visible_pages(w, w->page_map) < 0)
-		w->dirty_pages = NULL;
+	if (wm_direct_fb && w->dirty_pages && visible_pages(w, w->page_map) == -1)
+		w->dirty_pages = NULL;	/* (-2, busy: the next poll asks again) */
 	memset(w->page_map, 0, sizeof w->page_map);
 	w->next_poll = 0;
 	/* The screen holds the Mac's own indices, shown through its CLUT,
