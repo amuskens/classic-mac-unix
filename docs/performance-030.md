@@ -444,6 +444,7 @@ m68k:68030`), and they run in every macbox test above.
 | `seccomp_cache_first=0` (kernel) | 2 | sandboxed system calls take the full seccomp entry path again (patch 0124; `1` keeps only the C check; at run time in `/sys/module/kernel/parameters/seccomp_cache_first`) |
 | `m68k_sysexit_sched=always` (kernel) | off | `schedule()` after every system call with exit work, as before patch 0112 ([sched-overhead.md](sched-overhead.md)) |
 | `sched_pelt=on` (kernel) | off | keep PELT load averages, as before patch 0114 |
+| `mac_irqdebug` (kernel) | off | the VIA1 timer and ADB interrupts go through `note_interrupt()` again, as before patch 0141 |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
@@ -602,3 +603,41 @@ trap and argument rules, stacked filters, and arguments and bad numbers
 through the short path. In QEMU (q800, `-icount 6`, kernel with 0112) a filtered `getpid`
 cost 25.9 us with the cache test off and 11.0 us with it on, against
 7.3 us without a filter. These are QEMU timings, not a real Mac's.
+
+## Interrupt and tick overhead (patch 0141)
+
+Every interrupt that goes through `handle_simple_irq()` ends in
+`note_interrupt()`, the detector for stuck and unhandled interrupt lines. In
+Snow's SE/30 model that was 0.7-0.8 % of all cycles. Patch 0141 asks for
+`IRQF_NO_DEBUG` on the two busy on-board VIA1 sources, the timer and the ADB
+shift register. Every other source keeps the detector: NuBus, SCSI, SCC and
+the rest of VIA1 and VIA2. `noirqdebug` would turn it off for all of them.
+6.18's `__setup_irq()` honoured `IRQF_NO_DEBUG` only together with
+`IRQF_PERCPU`, so the patch also makes it work for any interrupt. Without
+that change, the flag alone changed nothing (image o2-irq below).
+`mac_irqdebug` on the command line turns the change off.
+
+Snow SE/30, 16 MB, snow-bench n=1, model time. These are not real-Mac figures:
+
+| image | visible | minimised | `note_interrupt` % (vis / min) |
+|---|---|---|---|
+| main 9cb26cb | 0.146 | 0.154 | 0.71 / 0.77 |
+| main, `noirqdebug` | 0.152 | 0.156 | - |
+| flag only (no effect), two builds | 0.150 / 0.150 | 0.153 / 0.154 | 0.72-0.79 |
+| + 0141 | 0.151 | 0.156 | - |
+
+Builds with the same behaviour differ by up to 0.004 on the visible score, so
+the score alone cannot show a gain this small. The profile shows it:
+`note_interrupt()` is gone, about 0.75 % of the cycles.
+
+**ADB interrupts in Snow.** About 300 of the 400 VIA1 interrupts a second in
+Snow come from the ADB shift register while the bus is idle. Snow 1.5.0
+(`core/src/mac/via.rs`) shifts again every 3 ms for as long as the shift
+register is in shift-in mode. via-macii leaves it in that mode when idle, and
+each of these interrupts takes the idle "bus timeout" branch and does nothing.
+On a real SE/30 the ADB transceiver clocks the shift register only when it
+moves a byte, so these interrupts very likely do not happen there. This has
+not been checked on a real SE/30. The whole interrupt path for them (about
+3-4 % of the cycles in Snow) is the model's cost, not Linux's. On real
+hardware 0141 saves the timer's share only, about a quarter of the figure
+above.
