@@ -1,0 +1,221 @@
+From: apple-linux <noreply@anthropic.com>
+Subject: [PATCH] seccomp, m68k: test the action cache before filling in seccomp_data
+
+Every system call of a task under a seccomp filter goes through
+__seccomp_filter(), which fills in a struct seccomp_data (a 64-byte
+clear, the six arguments as 64-bit values, the instruction pointer)
+before seccomp_run_filters() looks at the action cache. For a system
+call that the cache allows, the data is never read.
+
+On m68k the entry code reaches __secure_computing() only through
+do_trace_entry: SAVE_SWITCH_STACK, syscall_trace_enter(), the mode
+switch, then the above.
+
+MacBox runs classic Mac OS under a seccomp filter whose ordinary rules
+are all cached. On the Snow SE/30 model (68030, 15.67 MHz) this path
+cost about 1,500 clocks per filtered system call, 3% of all cycles at
+320 filtered calls a second; a profile of __seccomp_filter had every
+sample in populate_seccomp_data() and the bitmap test, none in the BPF
+interpreter. Turning the filter off gained 5% on Speedometer.
+
+Two changes:
+
+- kernel/seccomp.c: seccomp_cache_check_allow() takes the number and
+  the arch instead of a seccomp_data, and __seccomp_filter() tests it
+  before populate_seccomp_data(). A hit returns 0, as the
+  SECCOMP_RET_ALLOW case did: nothing else happens for it.
+- A new seccomp_entry_cached_allow(nr) for entry code with a slow
+  tracing path. m68k's system_call calls it when TIF_SECCOMP is the
+  only entry work (TIF_SYSCALL_TRACE is tested first); on a hit the
+  system call runs at once. A miss, strict mode or a suspended
+  seccomp (checkpoint/restore) takes do_trace_entry as before.
+
+seccomp.fast_cache=0 on the command line, or 0 written to
+/sys/module/seccomp/parameters/fast_cache, turns both tests off.
+
+--- a/include/linux/seccomp.h
++++ b/include/linux/seccomp.h
+@@ -74,6 +74,7 @@
+ 
+ #ifdef CONFIG_SECCOMP_FILTER
+ extern void seccomp_filter_release(struct task_struct *tsk);
++asmlinkage int seccomp_entry_cached_allow(int this_syscall);
+ extern void get_seccomp_filter(struct task_struct *tsk);
+ #else  /* CONFIG_SECCOMP_FILTER */
+ static inline void seccomp_filter_release(struct task_struct *tsk)
+--- a/kernel/seccomp.c
++++ b/kernel/seccomp.c
+@@ -175,7 +175,7 @@
+ struct action_cache { };
+ 
+ static inline bool seccomp_cache_check_allow(const struct seccomp_filter *sfilter,
+-					     const struct seccomp_data *sd)
++					     int syscall_nr, u32 arch)
+ {
+ 	return false;
+ }
+@@ -360,27 +360,29 @@
+ /**
+  * seccomp_cache_check_allow - lookup seccomp cache
+  * @sfilter: The seccomp filter
+- * @sd: The seccomp data to lookup the cache with
++ * @syscall_nr: The system call number
++ * @arch: The system call's AUDIT_ARCH_*, as in seccomp_data
+  *
+- * Returns true if the seccomp_data is cached and allowed.
++ * Returns true if the system call is cached and allowed. The cache only
++ * holds system calls that every filter allows whatever their arguments
++ * and instruction pointer, so the number and the arch are enough.
+  */
+ static inline bool seccomp_cache_check_allow(const struct seccomp_filter *sfilter,
+-					     const struct seccomp_data *sd)
++					     int syscall_nr, u32 arch)
+ {
+-	int syscall_nr = sd->nr;
+ 	const struct action_cache *cache = &sfilter->cache;
+ 
+ #ifndef SECCOMP_ARCH_COMPAT
+-	/* A native-only architecture doesn't need to check sd->arch. */
++	/* A native-only architecture doesn't need to check the arch. */
+ 	return seccomp_cache_check_allow_bitmap(cache->allow_native,
+ 						SECCOMP_ARCH_NATIVE_NR,
+ 						syscall_nr);
+ #else
+-	if (likely(sd->arch == SECCOMP_ARCH_NATIVE))
++	if (likely(arch == SECCOMP_ARCH_NATIVE))
+ 		return seccomp_cache_check_allow_bitmap(cache->allow_native,
+ 							SECCOMP_ARCH_NATIVE_NR,
+ 							syscall_nr);
+-	if (likely(sd->arch == SECCOMP_ARCH_COMPAT))
++	if (likely(arch == SECCOMP_ARCH_COMPAT))
+ 		return seccomp_cache_check_allow_bitmap(cache->allow_compat,
+ 							SECCOMP_ARCH_COMPAT_NR,
+ 							syscall_nr);
+@@ -413,7 +415,7 @@
+ 	if (WARN_ON(f == NULL))
+ 		return SECCOMP_RET_KILL_PROCESS;
+ 
+-	if (seccomp_cache_check_allow(f, sd))
++	if (seccomp_cache_check_allow(f, sd->nr, sd->arch))
+ 		return SECCOMP_RET_ALLOW;
+ 
+ 	/*
+@@ -1255,7 +1257,32 @@
+ 				 err, ret);
+ 	return -1;
+ }
++
++/*
++ * seccomp.fast_cache=0 on the command line (or 0 in
++ * /sys/module/seccomp/parameters/fast_cache) turns off the cache tests
++ * below that run before the seccomp_data is filled in. Filters then see
++ * every system call by the full path again, as before.
++ */
++static bool seccomp_fast_cache __read_mostly = true;
++module_param_named(fast_cache, seccomp_fast_cache, bool, 0644);
++
++/*
++ * True when the current task's filters allow @this_syscall whatever its
++ * arguments, per the action cache. A hit has exactly the effect of
++ * seccomp_run_filters() returning SECCOMP_RET_ALLOW: none.
++ */
++static inline bool seccomp_cached_allow_current(int this_syscall)
++{
++	struct seccomp_filter *f;
+ 
++	if (!READ_ONCE(seccomp_fast_cache))
++		return false;
++	f = READ_ONCE(current->seccomp.filter);
++	return f && seccomp_cache_check_allow(f, this_syscall,
++					      syscall_get_arch(current));
++}
++
+ static int __seccomp_filter(int this_syscall, const bool recheck_after_trace)
+ {
+ 	u32 filter_ret, action;
+@@ -1269,6 +1296,14 @@
+ 	 */
+ 	smp_rmb();
+ 
++	/*
++	 * Most system calls of a sandboxed program hit the action cache.
++	 * Test it before populate_seccomp_data(), whose copies of the
++	 * arguments cost more than the test on a slow machine.
++	 */
++	if (seccomp_cached_allow_current(this_syscall))
++		return 0;
++
+ 	populate_seccomp_data(&sd);
+ 
+ 	filter_ret = seccomp_run_filters(&sd, &match);
+@@ -1384,6 +1419,30 @@
+ 	return -1;
+ }
+ #endif
++
++/**
++ * seccomp_entry_cached_allow - system call entry test without the full path
++ * @this_syscall: the system call number
++ *
++ * For architecture entry code that reaches __secure_computing() only
++ * through its slow tracing path (m68k saves the switch stack and calls
++ * syscall_trace_enter()). When the only syscall work is seccomp, the
++ * entry code may call this first: a non-zero return means the task is
++ * in filter mode and its filters allow @this_syscall whatever its
++ * arguments, so the system call can run at once. Zero means take the
++ * usual path, which decides everything again.
++ */
++asmlinkage int seccomp_entry_cached_allow(int this_syscall)
++{
++	if (current->seccomp.mode != SECCOMP_MODE_FILTER)
++		return 0;
++	if (IS_ENABLED(CONFIG_CHECKPOINT_RESTORE) &&
++	    unlikely(current->ptrace & PT_SUSPEND_SECCOMP))
++		return 0;
++	/* As in __seccomp_filter(): see the mode before the filter. */
++	smp_rmb();
++	return seccomp_cached_allow_current(this_syscall);
++}
+ 
+ int __secure_computing(void)
+ {
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -528,6 +528,25 @@
+ 	movel	#-ENOSYS,%sp@(PT_OFF_D0)
+ 	jra	ret_from_syscall
+ 
++#ifdef CONFIG_SECCOMP_FILTER
++	| Only TIF_SECCOMP of the entry work is set (TIF_SYSCALL_TRACE was
++	| tested first). A system call that the filters' action cache
++	| allows runs at once, without the switch stack and
++	| syscall_trace_enter(); anything else takes do_trace_entry.
++	| The C call keeps %d2-%d7/%a2-%a6 and the pt_regs above it, which
++	| hold the system call's arguments.
++do_seccomp_entry:
++	movel	%d0,%sp@-
++	jbsr	seccomp_entry_cached_allow
++	addql	#4,%sp
++	tstl	%d0
++	jeq	do_trace_entry
++	movel	%sp@(PT_OFF_ORIG_D0),%d0
++	cmpl	#NR_syscalls,%d0
++	jcs	syscall
++	jra	badsys
++#endif
++
+ do_trace_exit:
+ 	subql	#4,%sp
+ 	SAVE_SWITCH_STACK
+@@ -556,7 +575,11 @@
+ 	jmi	do_trace_entry
+ 	| seccomp filter active?
+ 	btst	#5,%a1@(TINFO_FLAGS+2)
++#ifdef CONFIG_SECCOMP_FILTER
++	jne	do_seccomp_entry
++#else
+ 	bnes	do_trace_entry
++#endif
+ 	cmpl	#NR_syscalls,%d0
+ 	jcc	badsys
+ syscall:

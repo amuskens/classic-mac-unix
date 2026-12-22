@@ -781,6 +781,20 @@ Run-time cost of the hooks when nothing is sandboxed: Landlock and seccomp
 check a per-task pointer (`NULL` for every process outside a box);
 `DEFAULT_MMAP_MIN_ADDR` stays 4096 and `LEGACY_TIOCSTI` stays off.
 
+Run-time cost inside a box: every system call of a sandboxed thread has
+TIF_SECCOMP set. Two kernel patches keep that cheap on m68k:
+
+- **0112** (its own branch): the system-call exit path no longer calls
+  `schedule()` after every system call of a seccomp task.
+- **0113**: a system call that the filter's action cache allows (all of
+  macbox's plain rules, see 2.3) runs straight from `system_call`,
+  without the switch stack, `syscall_trace_enter()` or filling in
+  `seccomp_data`. `seccomp.fast_cache=0` on the command line (or `N` in
+  `/sys/module/seccomp/parameters/fast_cache`) turns it off.
+  `tools/sandbox/seccomp-cache-test` checks it: cached allows, errno,
+  trap and argument rules, stacked filters, bad numbers. Measurements are
+  in performance-030.md, "System calls under the sandbox".
+
 ## 5. Test results
 
 All in QEMU (q800, 6.18.68 with this fragment), the userland of this
@@ -1178,9 +1192,12 @@ Terminal, can still do:
 - **Links already in the share** are followed by the user's own programs
   (not by macbox, not by the Remote Toolbox): `~/Mac` is written by the
   Mac, and the user should treat it like a download folder.
-- **The seccomp cost** (section 5) is the one layer with a price; a
-  `get_thread_area`-free thread pointer on m68k (a kernel helper page, as
-  ARM has) would remove most of it, for every program, sandboxed or not.
+- **The seccomp cost** (section 5) is the one layer with a price. Patch
+  0113 takes most of the entry cost away for cached system calls, and
+  macbox no longer calls `get_thread_area` for its threads' TLS reads
+  (`macbox/basilisk/fast_tp.h`). Other programs (desk, deskfinder) still
+  do; a kernel helper page for the thread pointer, as ARM has, would fix
+  it for every program.
 - **m68k `syscall_get_arguments()` bug** (known-issues.md): worked around
   at run time; worth an upstream patch.
 - **XPRAM in an old `~/.macbox`** is not carried over to
