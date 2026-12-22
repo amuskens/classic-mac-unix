@@ -96,18 +96,22 @@ clean:
 
 # Host tests: plain C pieces built with the host's compiler (HOSTCC)
 HOSTCC ?= cc
-host-test: $(OBJ)/test_host_fpu $(OBJ)/test_fast_tp
+host-test: $(OBJ)/test_host_fpu $(OBJ)/test_fast_tp $(OBJ)/test_desk_busy
 	$(OBJ)/test_host_fpu
 	$(OBJ)/test_fast_tp
+	$(OBJ)/test_desk_busy
 $(OBJ)/test_fast_tp: test_fast_tp.c fast_tp.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_fast_tp.c
+$(OBJ)/test_desk_busy: test_desk_busy.c desk_busy.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_desk_busy.c
 $(OBJ)/test_host_fpu: test_host_fpu.c host_fpu.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_host_fpu.c
 .PHONY: host-test
 $(OBJ)/pvsr_macbox.o: pvsr_sites.h
-$(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h fpe_frame.h host_fpu.h
+$(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h fpe_frame.h host_fpu.h desk_busy.h
 $(OBJ)/adb.o $(OBJ)/video_desk.o: $(B)/include/adb.h
 
 $(OBJ)/snapshot_macbox.o: snapshot_page.h
