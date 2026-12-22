@@ -209,17 +209,20 @@ Mac IRQs.
 timers, so the macbox's 60.15 Hz timer (the tick signal's POSIX timer, or
 the tick thread's absolute sleep) fires at the first kernel tick after its
 deadline. At HZ=100 that is 0 to 10 ms late. The portable kernel ticks at
-60 Hz (patch 0160, [performance-030.md](performance-030.md#a-60-hz-kernel-tick)):
-the Mac's interrupt then comes once per kernel tick, up to 16.7 ms late, and
-because 60.00 is not 60.15, about every 6.6 s two periods fall into one
-tick. The signal then carries `si_overrun` 1 (the tick thread sees two
-periods due) and the Mac's Ticks are credited with both
-(`PendingTicks`, `tick_clock.h`), so Ticks keep 60.15 a second. Ticks
-must keep coming from the clock this way: counting kernel ticks, or one
-Mac interrupt per kernel tick, would run the Mac's clock 0.25% slow. The
-same holds for a kernel-side source (virtual IRQ from the tick
-interrupt): it has to count Mac periods from the VIA clock, not from
-jiffies.
+60 Hz (patch 0160, [performance-030.md](performance-030.md#a-60-hz-kernel-tick)),
+and there the Mac's interrupt comes once per kernel tick, up to 16.7 ms
+late. Linux also raises a periodic timer's interval to the clock's
+resolution (`hrtimer_forward`), here one jiffy: the tick signal's 16.625 ms
+timer runs every 16.667 ms, and paying one Mac period per expiry ran the
+Mac's Ticks at 60.00 a second (measured in QEMU: 60.01). macbox therefore
+arms the timer at the interval the kernel will run (`clock_getres`) and
+pays each expiry with the Mac periods it covers, carrying the remainder
+(`TickInterval`, `tick_clock.h`): one expiry in about 400 pays two. Ticks
+must keep coming from the clock this way; counting kernel ticks would run
+the Mac's clock 0.25% slow. The same holds for a kernel-side source (a
+virtual IRQ from the tick interrupt): it has to count Mac periods from the
+VIA clock, not from jiffies. The tick thread (`MACBOX_TICK_SIGNAL=0`)
+sleeps to absolute deadlines one period apart and was never affected.
 
 ### 2.7 Cache instructions (`M68K_MACOS_F_CACHE`)
 

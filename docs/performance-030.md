@@ -633,24 +633,29 @@ Quadra runs at 60 Hz, which is why patch 0161 is needed.
 ### Snow figures
 
 Snow SE/30, 16 MB, Speedometer 4.02 CPU test, n=1, model time (not a
-real Mac). Both images built with `tools/speed/snow-bench.py` from the
-same tree apart from the tick (main 9cb26cb, variant `o2-main`):
+real Mac). All images built with `tools/speed/snow-bench.py`; 100 Hz is
+main at 9cb26cb (variant `o2-main`), the 60 Hz columns are this branch
+before and after the tick signal fix below (`hz60`, `hz60b`):
 
-| | 100 Hz (main) | 60 Hz |
-|---|---|---|
-| CPU score, window visible | 0.146 | **0.169** (+16%) |
-| CPU score, window minimised | 0.154 | **0.166** (+8%) |
-| VIA timer interrupts/s (visible) | 100.6 | 60.4 |
-| clocksource reads/s (visible) | 807 | 676 |
-| context switches/s (visible) | 49.1 | 41.0 (desk to Mac 13.0 to 8.8) |
-| timekeeping, clock, timers (% of cycles, visible) | 10.7 | 8.0 |
-| scheduler (% of cycles, visible) | 7.0 | 5.3 |
-| Mac code in RAM (% of cycles, visible) | 33.3 | 36.8 |
+| | 100 Hz (main) | 60 Hz | 60 Hz, paced Ticks |
+|---|---|---|---|
+| CPU score, window visible | 0.146 | 0.169 | **0.166** (+14%) |
+| CPU score, window minimised | 0.154 | 0.166 | **0.164** (+6%) |
+| VIA timer interrupts/s (visible) | 100.6 | 60.4 | 60.4 |
+| clocksource reads/s (visible) | 807 | 676 | |
+| context switches/s (visible) | 49.1 | 41.0 | 39.1 |
+| timekeeping, clock, timers (% of cycles, visible) | 10.7 | 8.0 | 7.3 |
+| scheduler (% of cycles, visible) | 7.0 | 5.3 | 5.3 |
+| Mac code in RAM (% of cycles, visible) | 33.3 | 36.8 | 37.0 |
 
-The difference is ten times the noise between images (about ±0.002).
-The visible test gains more than the tick alone, because desk's polls and
-the Mac's input wakes now fall on the same 16.7 ms grid, which cut the
-desk/Mac switches by a third.
+The gain is five to ten times the noise between images (about ±0.002).
+The first 60 Hz image ran the Mac's Ticks 0.25% slow, which flatters its
+score by 0.0004; the rest of the 0.003 between the two 60 Hz images is
+image noise (the same Mac-code share). Desk-to-Mac switches fell from 13
+to 9 a second with the window visible, probably because desk's polls and
+the Mac's ticks now fall on the same 16.7 ms grid. The minimised windows
+of the 60 Hz runs start at the minimise (step 0, 30 s) and main's at step
+3, so only their scores compare.
 
 ### Audit
 
@@ -663,7 +668,7 @@ desk/Mac switches by a third.
 | `macboing` (console bell) | `rate / HZ` samples a jiffy | 370 a jiffy, below the 1024-sample FIFO |
 | `quadra_pcm` (0082, 0096, 0097; Quadra 610/800 only) | `RATE / HZ` a jiffy, lead 768 | a jiffy drains 368 samples, so the 768 lead leaves 18 ms for a late run instead of 25 ms. Patch 0161 makes the lead 960 below 100 Hz (27 ms; the FIFO holds 1024). The sound is 9 ms later |
 | macbox tick thread | absolute `clock_nanosleep`, `tick_periods_due()` on `CLOCK_MONOTONIC` | wakes on the first jiffy after the deadline; periods come from the clock |
-| macbox tick signal | POSIX timer, 16.625 ms, `si_overrun` | the timer fires on a jiffy; about every 6.6 s two periods fall in one jiffy and the signal carries overrun 1. Ticks stay at 60.15 a second ([kernel-personality.md](kernel-personality.md#26-virtual-interrupts)) |
+| macbox tick signal | POSIX timer, 16.625 ms, `si_overrun` | **was wrong:** Linux raises a periodic interval to the resolution, one 16.667 ms jiffy, and Ticks ran at 60.01 a second in QEMU. macbox now arms the timer at the kernel's resolution and pays each expiry with the periods it covers (`TickInterval` in `tick_clock.h`, host test in `tools/speed/tick-clock-test.cpp`; [kernel-personality.md](kernel-personality.md#26-virtual-interrupts)) |
 | `MacboxSoundWait`, `wait_for_input` | futex deadlines (2 periods, 10 ms) as failsafes | they round up to the next jiffy; the tick ends the wait first |
 | `AudioPace`, `audio_macbox.cpp` | nanoseconds | unchanged |
 | desk poll timeouts (16 ms slide, 21 ms zoom frames, the menu clock) | absolute `poll()` deadlines | a 16 ms frame wakes after 16 to 33 ms instead of 16 to 26 ms; the animations step by elapsed time |
