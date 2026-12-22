@@ -1,0 +1,141 @@
+# Preview: showing documents that have no application
+
+Preview is a native desktop application (`deskpreview`, part of the `desk`
+binary) that shows a file without changing it. Finder starts it for a
+document that Preview can read when no application has been chosen for
+that kind of file, and Quick Look uses the same code to show the file in
+its floating window.
+
+This page covers what is built (step 1, pictures) and the plan for the
+rest: word processor documents (step 2) and PDF (step 3).
+
+## Using it
+
+Double-click a picture in Finder, or select it and press Command-O. The
+window opens at the picture's own size, or fitted to the screen when it is
+larger. Select a file and press Space for Quick Look: the icon and details
+appear at once and the picture replaces them when it has been read.
+
+| action | keys | toolbar |
+|---|---|---|
+| zoom in, zoom out | Command-=, Command-- (also + and -) | **+**, **-** |
+| actual size | Command-0 | **100%** |
+| fit the window | Command-9 | **Fit** |
+| turn a quarter right, left | Command-R, Command-L | **Turn** |
+| scroll | arrow keys, Page Up, Page Down, Space, Home, End, the wheel, or drag the picture | scroll bars |
+| next, previous picture of a multi-page TIFF | Right, Left (when there is nothing to scroll sideways), Page Down at the end | **<**, **>** |
+| close | Command-W | close box |
+
+Zoom steps run from 6% to 800%. While **Fit** is on, the picture follows
+the window when you resize or zoom it, and is never enlarged past 100%.
+The toolbar shows the file's size in pixels and the zoom.
+
+To use Preview for a kind of file that opens elsewhere, or to stop using
+it, select a document, press Command-I and choose under **Open with**
+([desktop.md](desktop.md#choosing-the-application-for-a-document)).
+**Automatic** uses Preview for every file it can read, except shared
+`TEXT` documents (SimpleText) and movies. Plain text still opens in Text
+Viewer.
+
+## Formats
+
+| format | recognised by | what is shown |
+|---|---|---|
+| PNG | signature | every colour type and depth, palette and alpha (over white), Adam7 interlacing |
+| JPEG | signature | baseline, extended sequential and progressive; gray, YCbCr, RGB, Adobe CMYK and YCCK; the EXIF orientation |
+| GIF | signature | the first picture, interlaced or not; the transparent colour as white |
+| BMP | signature | 1 to 32 bits, RLE4, RLE8 and bit-field masks, either row order |
+| PBM, PGM, PPM | signature | plain and raw, up to 16 bits |
+| TIFF | signature | strips: uncompressed, PackBits, LZW and Deflate with the horizontal predictor; bilevel, gray, palette, RGB and CMYK; 1 to 16 bits; every picture in the file as a page |
+| PICT | Mac type `PICT`, or the version opcode after the 512-byte header | the bitmaps and pixel maps of version 1 and 2 pictures (1 to 32 bits), placed in the picture's frame. Screen shots are of this kind. |
+| MacPaint | Mac type `PNTG`, or `.pntg`, `.mac`, `.pnt` | the 576 × 720 page |
+
+Not shown yet: JPEG with arithmetic coding, lossless JPEG and 12-bit
+samples; tiled, fax-compressed and JPEG-compressed TIFF; the lines, shapes
+and text of a PICT (a picture made only of those gives a message) and
+QuickTime-compressed PICT images; animation; colour profiles and gamma.
+A damaged file shows the rows that could be read, and the toolbar says
+"damaged".
+
+## How it works
+
+| piece | where |
+|---|---|
+| the application: window, events | `desktop/src/preview_app.c` |
+| the viewer: layout, zoom, scrolling, toolbar; `preview_render` for Quick Look | `desktop/src/preview.c`, `preview.h` |
+| storing, reducing and drawing pictures | `desktop/src/pic.c`, `pic.h` |
+| decoders | `pic_png.c`, `pic_jpeg.c`, `pic_formats.c`, `inflate.c`, `lzw.c` |
+| Finder: which files open in Preview, Quick Look's child process | `finder.c` (`open_item`), `finder_open.h`, `finder_modern.h` |
+| tests | `src/test_pic.c`, `src/test_preview.c`, `tests/pics/` (made by `tools/mkpics.py`), `tools/desktop/preview-test.py` |
+
+**Memory.** The file is mapped, not read, so its pages can be dropped
+again. A decoder hands rows to a sink that stores one byte a pixel for a
+gray picture and two (RGB565) otherwise: the desktop shows at most 256
+colours, so nothing visible is lost. Preview allows the stored picture a
+quarter of the memory that is free when it starts (`MemAvailable`),
+between 512 KiB and 8 MiB. A picture that needs more is reduced by a whole
+factor as it arrives, by averaging; the toolbar still shows the file's own
+size, and 100% then shows the reduced pixels enlarged. Quick Look reduces
+to the size of its window. A baseline JPEG is decoded a band of blocks at
+a time. When it is to be reduced by 2, 4 or 8 the inverse transform
+produces 4×4, 2×2 or single samples a block from the low coefficients,
+which also takes a fraction of the time. Progressive JPEG, interlaced PNG
+and GIF, run-length BMP and PICT have to be held whole while they are
+read (for progressive JPEG three bytes a pixel at 4:2:0); Preview refuses
+with a message when that is more than two to three times its allowance.
+
+**Drawing.** Colour pictures are dithered to the palette's 6×6×6 cube and
+gray ones to its sixteen grays with an 8×8 ordered matrix fixed to the
+picture. On a gray or black-and-white screen everything is drawn in grays
+(four levels at 2 bits) and the server turns those into what the screen
+has. Because the pattern does not depend on the scroll position, scrolling
+moves the pixels already in the window and draws only the strip that
+comes into view. Shown at less than half its stored size, the picture is
+drawn from a reduced copy so that it is averaged, not sampled.
+
+**Untrusted files.** Every decoder checks each length and offset against
+the end of the file and stops at the first thing it cannot use.
+`make -C desktop test-preview-asan` runs the tests with the address and
+undefined-behaviour sanitizers; `test_pic` decodes 300 damaged variants
+of each of its 39 pictures. Preview runs as the session's user in its own
+process. Quick Look does not decode in Finder: it forks a child that
+draws into a buffer and writes it to a pipe, with a two-minute limit, so
+a file that crashes or stalls a decoder leaves Finder showing the icon
+and details. Neither process is confined further yet (see below).
+
+No floating point is used (the LC II and Duo 230 have no FPU).
+
+## Tests
+
+```sh
+make -C desktop test                      # includes test_pic and test_preview
+make -C desktop test-preview-asan         # the same two with sanitizers
+python3 tools/desktop/preview-test.py     # QEMU q800, 640x480x8: Quick Look, open, zoom, turn, close
+```
+
+The QEMU test needs `out/vmlinux`, `out/initramfs.cpio.gz`,
+`out/appbase.dsk` and Pillow. It checks the screen by counting pixels of
+four flat colours.
+
+Not measured yet: decoding times on a real 68030 or 68040. QEMU says
+nothing about them.
+
+## Plan
+
+1. **Pictures** (built).
+2. **Word processor documents**: the text of RTF, Word `.doc` (the OLE
+   compound file of Word 97 and later), `.docx` and OpenDocument `.odt`
+   (zip, Deflate and XML), with paragraphs, headings and bold, reflowed to
+   the window like Text Viewer, with Select All and Copy. No pictures,
+   tables as tabbed rows, no page layout.
+3. **PDF**: an integer-only renderer for the common subset: cross-reference
+   tables and streams, Flate, LZW, ASCII and run-length filters, DCT images
+   through the JPEG decoder, paths, images and text. Text is drawn first
+   with the desktop's fonts at the positions and widths the PDF gives
+   (which is all that can be done for the 14 standard fonts that
+   `macprintd` writes without embedding them), then with embedded TrueType
+   and Type 1C outlines. Encrypted files, JBIG2 and JPEG 2000 are left out.
+4. Later: copy a picture to the clipboard as PICT; print through
+   `macprintd`; PICT drawing commands; a seccomp filter for Quick Look's
+   child and for Preview once the file and the desktop socket are open;
+   stepping through the pictures of a folder.

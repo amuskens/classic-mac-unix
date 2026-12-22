@@ -643,6 +643,8 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 				c->rw = ((j->w * c->h + j->hmax - 1) / j->hmax + 7) / 8;
 				c->rh = ((j->h * c->v + j->vmax - 1) / j->vmax + 7) / 8;
 			}
+			s->pic.turn = j->turn;
+			if (pic_size(s, j->w, j->h)) goto done;
 			if (j->transform < 0)
 				j->transform = j->ncomp == 3 && j->comp[0].id == 'R' && j->comp[1].id == 'G' && j->comp[2].id == 'B' ? 0 : 1;
 		} else if ((m >= 0xc3 && m <= 0xcf) && m != 0xc8 && m != 0xcc) {

@@ -19,9 +19,21 @@ void pic_fit(int w, int h, int aw, int ah, int *dw, int *dh)
 	*dh = th < 1 ? 1 : (int)th;
 }
 
+int pic_size(PicSink *s, int w, int h)
+{
+	s->pic.full_w = w;
+	s->pic.full_h = h;
+	return s->probe;
+}
+
 int pic_begin(PicSink *s, int w, int h, int gray, int dct)
 {
 	Pic *p = &s->pic;
+	if (s->probe) {
+		if (w > 0 && h > 0 && w <= PIC_MAX_SIDE && h <= PIC_MAX_SIDE) pic_size(s, w, h);
+		p->gray = gray;
+		return 0;
+	}
 	if (p->px || w < 1 || h < 1 || w > PIC_MAX_SIDE || h > PIC_MAX_SIDE) {
 		if (!s->err) s->err = "The picture's size is not valid.";
 		return 0;
@@ -336,6 +348,7 @@ int pic_decode(int kind, const uint8_t *d, size_t n, int page, PicSink *s)
 	case PIC_PICT: rc = pict_decode(d, n, s); break;
 	case PIC_PAINT: rc = paint_decode(d, n, s); break;
 	}
+	if (s->probe) return s->pic.full_w > 0 ? 0 : -1;
 	if (s->pic.px && s->n > 1) flush(s);
 	free(s->acc);
 	s->acc = NULL;

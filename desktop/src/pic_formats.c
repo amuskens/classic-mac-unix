@@ -929,6 +929,7 @@ int pict_decode(const uint8_t *d, size_t n, PicSink *s)
 	cv.w = cv.frame.r - cv.frame.l;
 	cv.h = cv.frame.b - cv.frame.t;
 	if (cv.w < 1 || cv.h < 1) return -1;
+	if (pic_size(s, cv.w, cv.h)) return 0;
 	if (!(cv.px = (uint16_t *)hold(s, (size_t)cv.w * cv.h * 2))) return -1;
 	memset(cv.px, 0xff, (size_t)cv.w * cv.h * 2);
 	int rc = 0;

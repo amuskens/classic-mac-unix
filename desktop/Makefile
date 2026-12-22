@@ -15,9 +15,12 @@ CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-c
 LDFLAGS  = $(CPUFLAGS) -static -pthread
 SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c filedialog.c
 SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c
+# Preview and the picture decoders it shares with Quick Look (docs/preview.md)
+PREVIEW  = preview.c pic.c pic_png.c pic_jpeg.c pic_formats.c inflate.c lzw.c
+SRCS    += $(PREVIEW) preview_app.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
-CLIENTS  = deskterm deskfinder deskclock desktext deskbench deskindex
+CLIENTS  = deskterm deskfinder deskclock desktext deskbench deskindex deskpreview
 
 all: $(OUT)/desk
 
@@ -69,7 +72,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_findindex
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview
 	$(OBJ)/test_printconf
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
@@ -87,6 +90,22 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_mac_priority
 	$(OBJ)/test_filedialog $(OBJ)/shots
 	$(OBJ)/test_findindex
+	$(OBJ)/test_pic tests/pics $(OBJ)/shots
+	$(OBJ)/test_preview tests/pics $(OBJ)/shots
+$(OBJ)/test_pic: src/test_pic.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ src/test_pic.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+$(OBJ)/test_preview: src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c
+# The same two with the sanitizers: the decoders read untrusted files.
+.PHONY: test-preview-asan
+test-preview-asan:
+	@mkdir -p $(OBJ)/shots
+	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_pic_asan src/test_pic.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_preview_asan src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c
+	$(OBJ)/test_pic_asan tests/pics $(OBJ)/shots
+	$(OBJ)/test_preview_asan tests/pics $(OBJ)/shots
 $(OBJ)/test_startup: src/test_startup.c src/startup_media.c src/startup_media.h src/startup_disk.h src/finder_mac.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_startup.c src/startup_media.c

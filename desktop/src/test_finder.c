@@ -56,6 +56,10 @@ static void test_associations(const char *home)
 	assert(find_handler_read(home, &other, id) < 0);
 	assert(!find_handler_write(home, &other, "viewer"));
 	assert(!find_handler_read(home, &other, id) && !strcmp(id, "viewer"));
+	/* Preview is the other built-in handler. */
+	assert(!find_handler_write(home, &other, "preview"));
+	assert(!find_handler_read(home, &other, id) && !strcmp(id, "preview"));
+	assert(find_handler_write(home, &other, "previewer") && errno == EINVAL);
 
 	assert(!mkdir("Applications", 0700));
 	put("Applications/Game", 7);

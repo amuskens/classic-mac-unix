@@ -32,6 +32,7 @@ typedef struct {
 	/* Set before decoding. */
 	long max_bytes;		/* memory for the stored picture */
 	int want_w, want_h;	/* 0, or the area it will be fitted into */
+	int probe;		/* only the size is wanted (pic.full_w, full_h, turn) */
 	/* The result. err is a sentence for the user, or NULL. */
 	Pic pic;
 	const char *err;
@@ -66,6 +67,9 @@ void pic_fit(int w, int h, int aw, int ah, int *dw, int *dh);
  * reduced by 2, 4 or 8 (JPEG). Returns that divisor (1 otherwise); rows
  * are then (w + divisor - 1) / divisor wide. 0 = refused, s->err is set. */
 int pic_begin(PicSink *s, int w, int h, int gray, int dct);
+/* The size, for decoders that know it long before pic_begin. Nonzero:
+ * stop, nothing more is wanted. */
+int pic_size(PicSink *s, int w, int h);
 /* One row, gray bytes or R, G, B bytes. Rows come in order, top to bottom
  * or bottom to top. */
 void pic_row(PicSink *s, int y, const uint8_t *row);

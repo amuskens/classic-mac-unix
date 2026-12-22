@@ -14,6 +14,7 @@
 #include "wm.h"
 #include "finder_mac.h"
 #include "netshare.h"
+#include "preview.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1652,7 +1653,8 @@ static void drop_on_app(View *v, const char *app)
 	if (!opened && skipped) message(v, "Only documents can be opened with an application.");
 }
 
-/* 0 keeps Finder's built-in fallback, 1 handled, 2 explicit text viewer. */
+/* 0 keeps Finder's built-in fallback, 1 handled, 2 explicit text viewer,
+ * 3 explicit Preview. */
 static int open_document(View *v, const Item *i, const char *p)
 {
 	FindType type;
@@ -1663,6 +1665,7 @@ static int open_document(View *v, const Item *i, const char *p)
 		return 1;
 	}
 	if (!strcmp(id, "viewer")) return 2;
+	if (!strcmp(id, "preview")) return 3;
 	if (!*id && type.kind == FIND_MOVIE) {
 		if (catalog_handlers(NULL, "", id)) { failure(v); return 1; }
 		if (!*id) {
@@ -1771,10 +1774,13 @@ static void open_item(View *v, Item *i)
 			return;
 		}
 	}
+	int preview = 0;
 	if (!app) {
 		int result = open_document(v, i, p);
 		if (result == 1) return;
-		if (!result && ((!st.st_size && (i->mac.size || below(p, share))) || st.st_size > 1024*1024)) {
+		/* With no application chosen, Preview shows what it can read. */
+		preview = result == 3 || (!result && preview_file_kind(p, i->mac.type));
+		if (!result && !preview && ((!st.st_size && (i->mac.size || below(p, share))) || st.st_size > 1024*1024)) {
 			info(v, i);
 			return;
 		}
@@ -1786,7 +1792,12 @@ static void open_item(View *v, Item *i)
 		close(conn.fd);
 		if (app)
 			execlp("desk-app", "desk-app", app, (char *)NULL);
-		else
+		else if (preview) {
+			char type[5] = { 0 };
+			memcpy(type, i->mac.type, 4);
+			if (strlen(type) == 4) execlp("deskpreview", "deskpreview", "-T", type, p, (char *)NULL);
+			else execlp("deskpreview", "deskpreview", p, (char *)NULL);
+		} else
 			execlp("desktext", "desktext", "-t", i->name, p, (char *)NULL);
 		_exit(127);
 	}
@@ -3265,6 +3276,7 @@ int desk_finder_main(void)
 			job_poll(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 		}
 		search_work();
+		look_work();
 		if (rc < 0)
 			break;
 		/* Back from a Mac: catch up on what the quiet interval let wait. */
