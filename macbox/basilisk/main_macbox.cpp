@@ -841,11 +841,22 @@ static void background_idle(M68kRegisters *r)
  *  Off: MACBOX_TICK_SIGNAL=0 or /etc/macbox/no-tick-signal, read at start.
  */
 static timer_t tick_timer;
+static TickInterval tick_interval;	// the timer's interval, as the kernel runs it
 
 static bool tick_signal_start(void)
 {
 	pid_t tid = __atomic_load_n(&emul_pid, __ATOMIC_RELAXED);
 	if (!tid) return false;		// the Mac is not on the process leader
+	// A 60 Hz kernel's jiffy (16.667 ms) is longer than the period: the
+	// kernel would run the timer at the jiffy, so arm it at that and pay
+	// the periods each expiry covers (tick_clock.h, TickInterval).
+	struct timespec res;
+	if (clock_getres(CLOCK_MONOTONIC, &res) < 0 || res.tv_sec)
+		res.tv_nsec = 0;
+	tick_interval.init(TICK_PERIOD_NS, (uint32)res.tv_nsec);
+	if (tick_interval.rounded())
+		fprintf(stderr, "macbox: tick signal every %u ns (the kernel's resolution); "
+			"Ticks paced at %lld ns\n", tick_interval.interval, TICK_PERIOD_NS);
 	struct sigevent sev;
 	memset(&sev, 0, sizeof sev);
 	sev.sigev_notify = SIGEV_THREAD_ID;
@@ -853,8 +864,9 @@ static bool tick_signal_start(void)
 	sev._sigev_un._tid = tid;
 	struct itimerspec its;
 	its.it_interval.tv_sec = 0;
-	its.it_interval.tv_nsec = TICK_PERIOD_NS;
-	its.it_value = its.it_interval;
+	its.it_interval.tv_nsec = tick_interval.interval;
+	its.it_value.tv_sec = 0;
+	its.it_value.tv_nsec = TICK_PERIOD_NS;
 	if (timer_create(CLOCK_MONOTONIC, &sev, &tick_timer) < 0) {
 		perror("macbox: tick signal: timer_create");
 		return false;
@@ -872,6 +884,7 @@ static bool tick_signal_start(void)
 static inline void tick_signal_post(int overrun)
 {
 	TickSignalCount c(overrun, tick_signal_pause);
+	c.pace(tick_interval);
 	tick_signals++;
 	tick_signal_overruns += c.periods - 1;
 	tick_signal_dropped += c.dropped;

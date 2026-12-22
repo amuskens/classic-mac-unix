@@ -1,0 +1,54 @@
+Subject: [PATCH] m68k: mac: let a Mac kernel choose its timer frequency
+
+CONFIG_HZ on m68k has no prompt: every Mac kernel ticks at 100 Hz.  On
+a 16 MHz 68030 (SE/30, IIcx, IIci) each tick costs a VIA 1 interrupt,
+a clocksource read and about 7,000 cycles of timekeeping
+(__timekeeping_advance and timekeeping_update_from_shadow), about 4%
+of the CPU at 100 Hz before the scheduler tick and the timer wheel.
+
+Give HZ a prompt when MAC is set, with a range of 50 to 1000.  60 Hz
+is the natural choice for a Mac: 783360 / 60 = 13056 VIA cycles,
+exact, where 100 Hz truncates 7833.6 to 7833.  The 16-bit latch holds
+any HZ from 12 up; a static_assert in via.c keeps it that way.
+
+mac_read_clk() is unchanged: it reads only the counter's high byte,
+whose largest value at 60 Hz is 0x32, so the 0xFF wrap inference works
+as before, and clk_total advances by the exact period per interrupt.
+
+Without a prompt the default stays 100, so nothing changes until a
+config asks for another rate.
+---
+--- a/arch/m68k/Kconfig
++++ b/arch/m68k/Kconfig
+@@ -72,9 +72,18 @@
+ 	def_bool y
+ 
+ config HZ
+-	int
++	int "Timer frequency" if MAC
++	range 50 1000 if MAC
+ 	default 1000 if CLEOPATRA
+ 	default 100
++	help
++	  The rate of the periodic timer tick, in Hz.  On a Macintosh the
++	  tick is VIA 1 timer 1 (783360 Hz / HZ, at most 65535 cycles).
++	  60 gives a tick of exactly 13056 VIA cycles and 40% fewer timer
++	  interrupts and timekeeping updates than 100, which a 16 MHz
++	  68030 notices.  Sleeps, poll timeouts and time slices are rounded
++	  to 16.7 ms instead of 10 ms.  Other platforms built into the same
++	  kernel tick at the same rate.  If unsure, say 100.
+ 
+ config PGTABLE_LEVELS
+ 	default 2 if SUN3 || COLDFIRE
+--- a/arch/m68k/mac/via.c
++++ b/arch/m68k/mac/via.c
+@@ -747,6 +747,9 @@
+ #define VIA_TIMER_CYCLES   (VIA_CLOCK_FREQ / HZ) /* clock cycles per jiffy */
+ 
+ #define VIA_TC             (VIA_TIMER_CYCLES - 2) /* including 0 and -1 */
++
++/* The 16-bit latch: HZ >= 12. At HZ=60 the period is exactly 13056. */
++static_assert(VIA_TC > 0 && VIA_TC <= 0xFFFF);
+ #define VIA_TC_LOW         (VIA_TC & 0xFF)
+ #define VIA_TC_HIGH        (VIA_TC >> 8)
+ 
