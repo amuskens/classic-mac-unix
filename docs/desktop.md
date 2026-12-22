@@ -1526,8 +1526,20 @@ palette, so while the Mac draws directly, desk loads the Mac's own colours
 into the CLUT. On revoke it puts its own palette back and repaints the
 window through its translation table.
 
-Turn it off with `/etc/desk/no-direct-fb` or `DESK_NO_DIRECT_FB=1`. desk
-reads both when it starts. The first three offers and revokes are logged
+Direct drawing is off by default. Turn it on with `/etc/desk/direct-fb`
+or `DESK_DIRECT_FB=1`; `/etc/desk/no-direct-fb` or `DESK_NO_DIRECT_FB=1`
+turns it off even then. desk reads them when it starts.
+
+It is opt-in because it gives a sandboxed Mac more than its own window.
+desk passes macbox the frame buffer descriptor, and a mapping cannot be
+taken back from another process. macbox closes the descriptor and maps
+its window again on revoke, but a compromised macbox could keep the
+mapping and draw over desk (look-alike dialogs, [sandbox.md](sandbox.md)
+section 3) or reload the CLUT through the frame buffer ioctls that the
+seccomp filter already allows. desk only logs a Mac that does not give
+the screen back within 300 ms. Making it safe by default needs a way to
+revoke the mapping, for example a kernel helper that zaps the Mac's PTEs
+for the frame buffer. The first three offers and revokes are logged
 in `/run/desk/desk.log` (`direct drawing offered ...`, `gave the screen
 back in N ms`). macbox logs `direct drawing on`.
 

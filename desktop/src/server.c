@@ -2988,7 +2988,11 @@ int desk_server_main(int argc, char **argv)
 	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&
 	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
-	wm_direct_on = !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
+	/* Direct drawing hands a Mac the frame buffer descriptor, which desk
+	 * cannot take back from a Mac that misbehaves: opt in only
+	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */
+	wm_direct_on = (getenv("DESK_DIRECT_FB") || access("/etc/desk/direct-fb", F_OK) == 0) &&
+	               !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));

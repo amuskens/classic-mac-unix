@@ -485,7 +485,7 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	w->next_poll = 0;
 	wm_tick(t += 1200);
 	CHECK(direct_offers == 6 && w->direct, "offered again with the standard colours");
-	/* The switch (/etc/desk/no-direct-fb, DESK_NO_DIRECT_FB). */
+	/* The switch (/etc/desk/direct-fb or DESK_DIRECT_FB; no-direct-fb wins). */
 	wm_direct_on = 0;
 	wm_direct_stop();
 	w->next_poll = 0;

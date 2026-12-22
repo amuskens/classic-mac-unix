@@ -188,7 +188,7 @@ void wm_direct_state(Win *w, int on, int reason);
 /* Take the screen back from a directly drawing window, if there is one,
  * before drawing on the screen without wm.c (the platform's own repaint). */
 void wm_direct_stop(void);
-extern int wm_direct_on;	/* direct drawing allowed (/etc/desk/no-direct-fb) */
+extern int wm_direct_on;	/* direct drawing allowed (/etc/desk/direct-fb, off by default) */
 /* Energy Saver: 0 normal, 1 dim, 2 off. The platform keeps the screen
  * dark until it is called with 0, then wm presents the whole screen. */
 void plat_energy(int level);
