@@ -1,0 +1,46 @@
+Subject: [PATCH] mm: mac: do not boost the watermarks by a 4 MB pageblock
+
+When an allocation falls back to a pageblock of another migrate type,
+boost_watermark() raises zone->watermark_boost by one pageblock, capped
+at max(pageblock_nr_pages, high watermark * watermark_boost_factor).
+m68k has no huge pages, so pageblock_order is PAGE_BLOCK_MAX_ORDER = 10:
+a pageblock is 1024 pages, 4 MB.  The cap can never be below one
+pageblock, so the first fallback adds the whole 4 MB.
+
+min_wmark_pages() includes the boost.  On a 32 MB Mac (28 MB managed)
+the min watermark goes from 576 kB to 4672 kB.  With a Mac's RAM
+locked (16 MB of the zone unevictable) and no swap, kswapd has nothing
+to reclaim to clear the boost, and the next order-0 allocation that
+misses the boosted watermark finds no progress and calls the OOM
+killer with 3.2-3.8 MB free.  In QEMU q800 at 32 MB with mac_ram=16M
+MacBox was killed once or twice in every run.
+
+The boost exists to have kswapd reclaim and kcompactd compact ahead of
+fragmentation.  These kernels build without CONFIG_COMPACTION, and
+boost_watermark() already skips zones smaller than four pageblocks
+(16 MB), so 8-16 MB Macs never boost.  Only 20 MB and larger Macs
+boost, and there a 4 MB reserve costs the Mac more than the grouping
+gains.
+
+Default watermark_boost_factor to 0 on Mac kernels.  The pageblock
+size, MAX_PAGE_ORDER and grouping by mobility are unchanged.  Off
+switch: sysctl.vm.watermark_boost_factor=15000 on the command line, or
+the same value in /proc/sys/vm/watermark_boost_factor at run time.
+---
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -304,7 +304,13 @@
+ 
+ int min_free_kbytes = 1024;
+ int user_min_free_kbytes = -1;
+-static int watermark_boost_factor __read_mostly = 15000;
++/*
++ * A Mac kernel has a 4 MB pageblock (no huge pages) and no compaction:
++ * one fallback would raise the min watermark by 4 MB, and with the Mac's
++ * RAM locked kswapd cannot clear it.  sysctl.vm.watermark_boost_factor=15000
++ * restores the boost.
++ */
++static int watermark_boost_factor __read_mostly = IS_ENABLED(CONFIG_MAC) ? 0 : 15000;
+ static int watermark_scale_factor = 10;
+ int defrag_mode;
+ 
