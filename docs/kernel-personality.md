@@ -310,7 +310,8 @@ reference and the fallback:
 |---|---|
 | no system call is returning (`orig_d0 < 0`) | EINTR and restart rules, and the pause that holds `SIG_IRQ` (`wait_for_input`), stay the handler's |
 | real SR user mode, no trace; frame format $0, no `stkadj` | a bus error frame, ptrace |
-| `virq.inhibit` is 0 | |
+| `virq.inhibit` is 0 (macbox sets it while `tick_inhibit` holds the tick during the Mac's reset) | the handler counts the tick without raising a flag |
+| the task is not ptraced | a debugger sees the handler's signal frame |
 | virtual SR: S set, T clear, **IPL 0** | at IPL 1-7 the handler only posts; the kernel takes the pending level at the next IPL drop (section 2.6) |
 | `8 <= A7 < virq.stack_limit` (macbox: `RAMSize`) | A7 on the signal stack or the host stack |
 | the flags word, after a timer signal's bits, is not 0 | |
@@ -357,7 +358,10 @@ leaves the state untouched or ends in the handler's state);
 `personality_test` "virtual interrupts without a signal" (a busy loop gets
 60 periods/s from the kernel; at IPL 1 none arrive and every signal goes to
 the handler; A7 outside the limit and a system call in progress go to the
-handler; off restores the handler).
+handler; `inhibit` sends every signal to the handler; with A7 in a
+`PROT_NONE` page the frame push faults and nothing is committed; a signal
+from another process with a bit in a shared flags word is taken without a
+period; the wake word is cleared; off restores the handler).
 
 ## 3. 68030 and 68040 details
 
