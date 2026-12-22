@@ -252,6 +252,9 @@ static void remote_service(struct pollfd p, uint32_t now)
 		if (p.fd != remote_listener || !(p.revents & POLLIN)) return;
 		viewer = accept4(remote_listener,NULL,NULL,SOCK_NONBLOCK|SOCK_CLOEXEC);
 		if (viewer < 0) return;
+		/* The viewer sees the desktop's copy of the screen: no Mac may
+		 * draw past it (direct drawing, docs/desktop.md) */
+		wm_direct_stop();
 		memcpy(rf.out,"RFB 003.008\n",12);
 		rf.size = 12;
 		rf.dirty = rect_make(0,0,screen.w,screen.h);

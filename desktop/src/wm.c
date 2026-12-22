@@ -434,6 +434,12 @@ int wm_direct_fb;
 static Win *fullscreen;
 static Rect saved_content;
 int wm_fullscreen(const Win *w) { return w && w == fullscreen; }
+/* Direct drawing: the window that draws straight into the frame buffer
+ * (always the full-screen one), and when wm.c last drew on the screen. */
+static Win *direct_win;
+static uint32_t direct_quiet;
+int wm_direct_on = 1;
+static void direct_end(void);
 static void leave_fullscreen(void);
 static void send_mouse(Win *w, int kind, int button, uint32_t now);
 static void clamp_pointer(int *px, int *py);
@@ -594,6 +600,9 @@ static void cursor_draw(void)
  * way and put back afterwards, and the platform is told what changed. */
 static void screen_begin(Rect r)
 {
+	/* Nothing is drawn over a Mac that owns the frame buffer. */
+	if (direct_win) direct_end();
+	direct_quiet = event_now;
 	if (screen_nest++ == 0)
 		cur_need_redraw = 0;
 	if (cur_drawn && !rect_empty(rect_isect(r, cur_rect))) {
@@ -1397,6 +1406,7 @@ static int energy_due(uint32_t now, int *level)
 static void energy_set(int level)
 {
 	if (level == energy.level) return;
+	if (direct_win) direct_end();
 	int was = energy.level;
 	energy.level = level;
 	plat_energy(level);
@@ -1604,6 +1614,7 @@ static int update_menu_clock(uint32_t now)
 static void leave_fullscreen(void)
 {
 	if (!fullscreen) return;
+	if (direct_win) direct_end();
 	fullscreen->content = saved_content;
 	fullscreen = NULL;
 	/* Refresh the hidden clock before the first desktop repaint. */
@@ -1767,6 +1778,7 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	win->lut_identity = 1;
 	for (int i = 0; i < 256; i++)
 		win->lut[i] = i;
+	win->direct_fd = -1;
 	if (flags & DESK_WF_SPACE) {
 		/* Reserve a fresh Space without painting the guest on Finder or
 		 * stealing input while the client is waiting for its buffer.
@@ -1896,6 +1908,7 @@ void wm_destroy(Win *w)
 	int was_front = w == wm_front();
 	if (overview) ov_forget(w->id);
 	int redraw = fullscreen == w || (w->exclusive && was_front && !overview);
+	if (direct_win == w) direct_end();
 	if (motion.expand_id == w->id) { motion.expand_id = 0; motion_finish(); }
 	if (w == fullscreen) leave_fullscreen();
 	if (w->exclusive) remove_space(w->space);
@@ -4447,6 +4460,72 @@ static int poll_interval(Win *w, uint32_t now)
 	return delay > budget ? delay : budget;
 }
 
+/* ------------------------------------------------------ direct drawing */
+
+/* A full-screen Mac whose screen has the frame buffer's format can draw
+ * into the frame buffer itself, with no copying (docs/desktop.md "Direct
+ * drawing"). Offer it once wm.c has drawn nothing for a second; anything
+ * wm.c draws takes the screen back first (screen_begin). */
+static int direct_ready(Win *w, uint32_t now)
+{
+	return wm_direct_on && w == fullscreen && (w->flags & DESK_WF_RAW) &&
+	       !(w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) && !w->direct_refused &&
+	       w->bw == wm_screen->w && w->bh == wm_screen->h && !w->content.x0 && !w->content.y0 &&
+	       !overview && !private_panel && !startup && !magnified && open_menu < 0 &&
+	       !popup.visible && tracking == TR_NONE && !motion.step && !energy.level &&
+	       w->polls > 0 && !w->resume_page && !screen_nest && !w->phase && !w->shaded &&
+	       (int32_t)(now - direct_quiet) >= 1000 && plat_direct_capable(w);
+}
+
+static void direct_end(void)
+{
+	Win *w = direct_win;
+	if (!w) return;
+	direct_win = NULL;
+	w->direct = 0;
+	w->direct_revokes++;
+	plat_direct_revoke(w);
+	/* On an 8-bit screen the buffer now holds exactly what is on the
+	 * screen: drop the page bits from copying it back, or the next poll
+	 * would copy it all over whatever is drawn now. Elsewhere the client
+	 * repaints its window from its shadow screen and the poll brings the
+	 * desktop's own copy of the screen up to date. */
+	if (wm_direct_fb && w->dirty_pages && visible_pages(w, w->page_map) < 0)
+		w->dirty_pages = NULL;
+	memset(w->page_map, 0, sizeof w->page_map);
+	w->next_poll = 0;
+}
+
+void wm_direct_stop(void)
+{
+	if (direct_win) direct_end();
+}
+
+void wm_direct_state(Win *w, int on, int reason)
+{
+	if (on) return;
+	/* The client could not take it (another depth, no memory), or it
+	 * stopped by itself (a depth switch: it may fit now). */
+	if (direct_win == w) direct_end();
+	w->direct_refused = reason != DESK_DIRECT_CHANGED;
+}
+
+/* A full-screen window becomes eligible: offer it the frame buffer.
+ * Returns whether the window draws directly (do not poll it). */
+static int direct_tick(Win *w, uint32_t now)
+{
+	if (direct_win) return direct_win == w;
+	if (!direct_ready(w, now)) return 0;
+	if (plat_direct_offer(w) < 0) {
+		w->direct_refused = 1;
+		return 0;
+	}
+	direct_win = w;
+	w->direct = 1;
+	w->direct_grants++;
+	return 1;
+}
+
 static int timeout(uint32_t now);
 int wm_timeout(uint32_t now)
 {
@@ -4642,6 +4721,11 @@ void wm_tick(uint32_t now)
 		if (overview || (fullscreen && w != fullscreen) || w->shaded || !here(w) || w->phase || !(w->flags & DESK_WF_POLL) ||
 		    (w->next_poll && (int32_t)(w->next_poll - now) > 0))
 			continue;
+		/* The Mac draws on the screen itself: nothing to copy. */
+		if (w == fullscreen && direct_tick(w, now)) {
+			w->next_poll = now + 500;
+			continue;
+		}
 		if (spent_us >= 8000) {
 			resume_id = w->id;
 			break;

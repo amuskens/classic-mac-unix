@@ -56,6 +56,7 @@ enum {
 	DESK_RECENT_ITEM, /* desk_recent_item: the desktop Finder's recent items, for the Apple menu */
 	DESK_FILE_ASK,		/* desk_file_ask: a Mac application's Open or Save dialog (filedialog.c) */
 	DESK_FILE_CANCEL,	/* desk_file_ask (only h, id): the Mac gave up on that dialog */
+	DESK_DIRECT_STATE,	/* desk_direct: the client's direct drawing state (see DESK_DIRECT) */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -64,6 +65,7 @@ enum {
 	DESK_CLIP,		/* desk_clip: the session clipboard */
 	DESK_PREFS,		/* desk_prefs: session preferences, after WELCOME and on every change */
 	DESK_FILE_ANSWER,	/* desk_file_answer: the user's choice in a native Open or Save dialog */
+	DESK_DIRECT,		/* desk_direct (+ two fds when on): draw straight into the frame buffer, or stop */
 };
 
 /* window flags */
@@ -88,6 +90,8 @@ enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_D
 #define DESK_WF_PREPARE 0x100
 #define DESK_WF_RESTORE 0x200
 #define DESK_WF_APP 0x08       /* app Mac, invisible until the first shape */
+#define DESK_WF_FBSTRIDE 0x10000 /* request only: a screen-sized 8-bit raw window gets the
+				  * frame buffer's stride, so that it can draw there directly */
 
 #define DESK_DOCK_TRASH 0xffff
 #define DESK_DOCK_CONTEXT 1 /* value: reveal a pin or confirm emptying Trash */
@@ -254,6 +258,38 @@ struct desk_palette {
 	struct desk_hdr h;
 	uint16_t first, count;	/* entries first .. first+count-1 */
 	uint8_t rgb[256 * 3];
+};
+
+/*
+ * Direct drawing (docs/desktop.md, "Direct drawing"). The server offers a
+ * full-screen Mac the frame buffer itself: DESK_DIRECT with on = 1 carries
+ * two descriptors, the frame buffer and the write end of a pipe. If the
+ * client's current screen has exactly this format (bpp, stride, w, h_,
+ * pixel 0,0 at the start of the descriptor's page at offset), it maps the
+ * frame buffer over its screen, copies its picture there and keeps the
+ * pipe open. Otherwise it closes the pipe at once and answers
+ * DESK_DIRECT_STATE with on = 0 and reason DESK_DIRECT_FORMAT.
+ *
+ * DESK_DIRECT with on = 0 (no descriptors) takes the screen back: the
+ * client copies the picture into its window buffer (or shadow screen),
+ * maps that again, and only then closes the pipe. The server waits for
+ * the pipe to close before it draws on the screen again.
+ *
+ * The client also sends DESK_DIRECT_STATE with on = 0 and reason
+ * DESK_DIRECT_CHANGED when its screen format changes (a depth switch),
+ * after it has stopped drawing directly: the server may offer again.
+ */
+enum { DESK_DIRECT_OK, DESK_DIRECT_FORMAT, DESK_DIRECT_CHANGED, DESK_DIRECT_FAILED };
+struct desk_direct {
+	struct desk_hdr h;
+	uint16_t on;
+	uint16_t bpp;		/* bits per pixel: 1 or 8 */
+	uint32_t stride;	/* bytes per row */
+	uint16_t w, h_;		/* pixels */
+	uint32_t offset;	/* page-aligned mmap offset of pixel 0,0 */
+	uint32_t serial;	/* the server's; the state message echoes it */
+	uint16_t reason;	/* DESK_DIRECT_STATE: DESK_DIRECT_* */
+	uint16_t reserved;
 };
 
 struct desk_event {

@@ -287,6 +287,8 @@ void plat_present(Rect r)
 	r = rect_isect(r, rect_make(0, 0, screen.w, screen.h));
 	remote_damage(r);
 	if (!shadow || energy_level == 2) return;
+	/* (wm.c takes the screen back before it draws; this catches the rest) */
+	wm_direct_stop();
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
 	if (fb_bpp == 16) {
 		display_present_rgb555(&screen, wm_rgb, colors, pix, fb_fix.line_length, r);
@@ -558,6 +560,111 @@ static int send_msg(Client *c, void *msg, int len, int fd)
 		return -1;
 	}
 	return 0;
+}
+
+/* ------------------------------------------------------ direct drawing */
+
+/* docs/desktop.md "Direct drawing": the frame buffer goes to a full-screen
+ * Mac whose screen has exactly its format, so QuickDraw draws on the
+ * display with no copying. 8 bits: the indexed frame buffer the desktop
+ * draws on itself, with the Mac's colours the desktop's (identity
+ * palette). 1 bit: black is 1, as on the Mac. The pixels must start on a
+ * page: a Mac keeps its screen's address. */
+static int direct_fb_ok(void)
+{
+	if (fb_fd < 0 || (fb_fix.smem_start & 4095) || display.console)
+		return 0;
+	if (fb_bpp == 8)
+		return wm_direct_fb && !display.gray && fb_fix.visual == FB_VISUAL_PSEUDOCOLOR;
+	return fb_bpp == 1 && fb_fix.visual == FB_VISUAL_MONO10;
+}
+
+int plat_direct_capable(const Win *w)
+{
+	const Client *c = w->cl;
+	return direct_fb_ok() && c && c->mac && c->fd >= 0 && viewer < 0 && !energy_level &&
+	       w->bw == screen.w && w->bh == screen.h &&
+	       (fb_bpp != 8 || (w->lut_identity && w->stride == (int)fb_fix.line_length));
+}
+
+int plat_direct_offer(Win *w)
+{
+	static uint32_t serial;
+	Client *c = w->cl;
+	int p[2];
+	if (!c || pipe2(p, O_CLOEXEC) < 0)
+		return -1;
+	struct desk_direct m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_DIRECT;
+	m.h.len = sizeof m;
+	m.h.win = w->id;
+	m.on = 1;
+	m.bpp = fb_bpp;
+	m.stride = fb_fix.line_length;
+	m.w = screen.w;
+	m.h_ = screen.h;
+	m.offset = 0;
+	m.serial = ++serial;
+	int fds[2] = { fb_fd, p[1] };
+	struct iovec iov = { &m, sizeof m };
+	struct msghdr mh = { 0 };
+	char cbuf[CMSG_SPACE(sizeof fds)];
+	memset(cbuf, 0, sizeof cbuf);
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	mh.msg_control = cbuf;
+	mh.msg_controllen = sizeof cbuf;
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+	cm->cmsg_level = SOL_SOCKET;
+	cm->cmsg_type = SCM_RIGHTS;
+	cm->cmsg_len = CMSG_LEN(sizeof fds);
+	memcpy(CMSG_DATA(cm), fds, sizeof fds);
+	int ok = sendmsg(c->fd, &mh, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof m;
+	close(p[1]);
+	if (!ok) {
+		close(p[0]);
+		return -1;
+	}
+	w->direct_fd = p[0];
+	if (w->direct_grants < 3)
+		LOG("direct drawing offered to %s (pid %d): %d bpp, %u bytes/row",
+		    c->name, (int)c->pid, fb_bpp, fb_fix.line_length);
+	return 0;
+}
+
+/* The client closes the pipe once it draws into its own buffer again (or
+ * dies). Wait at most 300 ms: a Mac thread that is stopped cannot answer,
+ * and the desktop must not hang on it. */
+void plat_direct_revoke(Win *w)
+{
+	if (w->direct_fd < 0) return;
+	Client *c = w->cl;
+	if (c && c->fd >= 0) {
+		struct desk_direct m;
+		memset(&m, 0, sizeof m);
+		m.h.type = DESK_DIRECT;
+		m.h.len = sizeof m;
+		m.h.win = w->id;
+		send_msg(c, &m, sizeof m, -1);
+	}
+	uint32_t t0 = plat_now_ms();
+	int done = 0;
+	for (;;) {
+		int left = 300 - (int)(plat_now_ms() - t0);
+		if (left <= 0) break;
+		struct pollfd pf = { w->direct_fd, POLLIN, 0 };
+		int r = poll(&pf, 1, left);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) break;
+		char b[16];
+		ssize_t n = read(w->direct_fd, b, sizeof b);
+		if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) { done = 1; break; }
+	}
+	if (!done)
+		LOG("direct drawing: window %d did not give the screen back within 300 ms", w->id);
+	close(w->direct_fd);
+	w->direct_fd = -1;
 }
 
 static void send_error(Client *c, int code, const char *msg)
@@ -1344,7 +1451,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	}
 	int dedicated = m->flags & DESK_WF_SPACE;
 	if (dedicated && (c->nwins ||
-	    (m->flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32 | DESK_WF_RESTORE)) !=
+	    (m->flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32 | DESK_WF_RESTORE | DESK_WF_FBSTRIDE)) !=
 	        (DESK_WF_SPACE | DESK_WF_RAW | DESK_WF_POLL) || !mac_peer(c))) {
 		send_error(c, EPERM, "only a full-system Mac may start in its own Space");
 		return;
@@ -1383,6 +1490,12 @@ static void new_window(Client *c, struct desk_new_window *m)
 	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER) ||
 	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL);
 	int stride = ((zoom ? screen.w : w) * bytes + 3) & ~3;
+	/* A screen-sized Mac may later draw straight into the frame buffer
+	 * (direct drawing): give it the frame buffer's rows. */
+	if ((m->flags & (DESK_WF_FBSTRIDE | DESK_WF_RAW)) == (DESK_WF_FBSTRIDE | DESK_WF_RAW) && !zoom &&
+	    bytes == 1 && w == screen.w && h == screen.h && wm_direct_on && direct_fb_ok() && fb_bpp == 8 &&
+	    (int)fb_fix.line_length > stride && fb_fix.line_length <= 4096)
+		stride = fb_fix.line_length;
 	/* a few spare rows: a Mac's ROM writes just past the last row while it
 	 * sets up the screen (Basilisk also allocates its frame buffers with
 	 * two extra rows) */
@@ -1699,6 +1812,7 @@ static void client_message(int slot)
 		struct desk_dock_item dock;
 		struct desk_recent_item recent;
 		struct desk_file_ask file;
+		struct desk_direct direct;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -1752,6 +1866,14 @@ static void client_message(int slot)
 		if (n == sizeof m.edit && !c->mac && (w = client_win(c, m.h.win)) &&
 		    !(w->flags & (DESK_WF_FINDER | DESK_WF_RAW)))
 			w->edit_mask = m.edit.mask;
+		break;
+	case DESK_DIRECT_STATE:
+		if (n == sizeof m.direct && c->mac && (w = client_win(c, m.h.win))) {
+			if (!m.direct.on && m.direct.reason != DESK_DIRECT_CHANGED)
+				LOG("direct drawing: %s (pid %d) declined (%s)", c->name, (int)c->pid,
+				    m.direct.reason == DESK_DIRECT_FORMAT ? "its screen has another format" : "failed");
+			wm_direct_state(w, m.direct.on, m.direct.reason);
+		}
 		break;
 	case DESK_DAMAGE:
 		if (n >= (ssize_t)sizeof m.dmg && (w = client_win(c, m.h.win)))
@@ -2817,6 +2939,7 @@ int desk_server_main(int argc, char **argv)
 	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&
 	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
+	wm_direct_on = !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
