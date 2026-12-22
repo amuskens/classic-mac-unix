@@ -312,7 +312,10 @@ static void DeskDirectPost(const desk_direct *m)
 	in.bpp = m->bpp; in.stride = m->stride; in.w = m->w; in.h = m->h_;
 	in.offset = m->offset; in.serial = m->serial;
 	if (in.want == DIRECT_WANT_ON && (in.fb_fd < 0 || in.ack_fd < 0)) {
+		// Say so: the server counts an offer as taken until it hears
+		// otherwise, and would stop copying the window meanwhile
 		desk_drop_fds();
+		direct_state(0, DESK_DIRECT_FAILED, in.serial);
 		return;
 	}
 	input_fds[0] = input_fds[1] = -1;	// (now the request's)
