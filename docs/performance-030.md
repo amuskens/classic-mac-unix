@@ -446,6 +446,7 @@ m68k:68030`), and they run in every macbox test above.
 | `sched_pelt=on` (kernel) | off | keep PELT load averages, as before patch 0114 |
 | `mac_entropy=clock` (kernel) | off | interrupt entropy from a full clocksource read again, as before patch 0140 |
 | `mac_irqdebug` (kernel) | off | the VIA1 timer and ADB interrupts go through `note_interrupt()` again, as before patch 0141 |
+| `timekeeping_tick_fastpath=0` (kernel) | on | every tick takes the NO_HZ doubling loop in `__timekeeping_advance()` again, as before patch 0142 (also at run time in `/sys/module/kernel/parameters/timekeeping_tick_fastpath`) |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
@@ -712,3 +713,39 @@ hardware 0141 saves the timer's share only, about a quarter of the figure
 above. Snow's ADB model now behaves like the real transceiver and is quiet at
 idle (see the ADB model section in [snow-bench.md](snow-bench.md)); the figures
 here were measured with the old model.
+
+## The timekeeping tick (patch 0142)
+
+The tick's `__timekeeping_advance()` took about 2.7 % of all cycles in
+Snow's SE/30 model: about 4300 cycles per tick at HZ=100. Most of it was
+64-bit arithmetic for the NO_HZ catch-up loop: two `ilog2()`s, a call to
+`ntp_tick_length()`, and shifts by a variable count. A periodic tick always
+has exactly one interval to accumulate. Patch 0142 accumulates that one
+interval directly, with `logarithmic_accumulation()` inlined at shift 0. The
+result is the same as the loop's: the loop would make the same single call.
+`timekeeping_tick_fastpath=0` turns it off.
+
+Snow SE/30, 16 MB, snow-bench n=1, model time. These are not real-Mac
+figures. Both rows use the same build; only the command line differs:
+
+| image | visible | minimised | `__timekeeping_advance` % (vis / min) | timekeeping category % vis |
+|---|---|---|---|---|
+| + 0142, `timekeeping_tick_fastpath=0` | 0.146 | 0.154 | 2.82 / 2.86 | 10.90 |
+| + 0142 | 0.151 | 0.157 | 1.41 / 1.56 | 9.68 |
+
+Main 9cb26cb scores 0.146 / 0.154, with 2.68 / 2.77 % in this function.
+`timekeeping_update_from_shadow()` (about 1.5 %) is unchanged. Most of its
+cost is the copies of the timekeeper and the two fast timekeepers. Copying
+fewer fields would mean reordering `struct timekeeper` or making the restore
+path partial, so this patch does not do it.
+
+Clock check in QEMU q800, the same bench images:
+
+| kernel | `/proc/uptime` over 40.04 s of host time | `date -u` vs host |
+|---|---|---|
+| + 0142 | +40.03 s | within 1 s |
+| `timekeeping_tick_fastpath=0` | +40.02 s | within 1 s |
+
+The ratio of the visible score to the Mac's share of the code stays within
+the spread of other images: 0.450 with the patch, against 0.436-0.439
+without. A clock that ran fast or slow would move this ratio.
