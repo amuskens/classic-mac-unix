@@ -177,13 +177,17 @@ static void check_layout(const WebLayout *l, const WebDoc *d, int width, const c
 		int end = i + 1 < l->n_lines ? (int)l->lines[i + 1].first : l->n_frags;
 		if (ln->y < y || ln->h <= 0 || (int)ln->first >= end) bad++;
 		y = ln->y + ln->h;
-		int x = -1000;
+		int x = -1000, row = 0;
+		/* a table's row: its cells' lines are side by side */
+		if (end > (int)ln->first)
+			for (uint32_t j = 0; j < l->frags[ln->first].item; j++)
+				row += d->items[j].kind == WI_TABLE ? 1 : d->items[j].kind == WI_TABLE_END ? -1 : 0;
 		for (int k = (int)ln->first; k < end; k++) {
 			const WebFrag *f = &l->frags[k];
 			const WebItem *it = &d->items[f->item];
 			if (f->y < ln->y || f->y + f->h > ln->y + ln->h || f->w < 0) bad++;
 			if (it->kind == WI_MARK) continue;
-			if (f->x < x || f->x < WEB_MARGIN || f->x + f->w > width) bad++;
+			if ((f->x < x && !row) || f->x < WEB_MARGIN || f->x + f->w > width) bad++;
 			x = f->x + f->w;
 			if ((it->kind == WI_TEXT) && (f->text < it->text || f->text + f->len > it->text + it->len)) bad++;
 		}
@@ -297,6 +301,74 @@ static const WebItem *item_with(const WebDoc *d, const char *text)
 			if (!memcmp(d->pool + it->text + k, text, n)) return it;
 	}
 	return NULL;
+}
+
+/* The fragment that starts the text item holding `text`, or NULL. */
+static const WebFrag *frag_with(const WebLayout *l, const WebDoc *d, const char *text)
+{
+	const WebItem *it = item_with(d, text);
+	if (!it) return NULL;
+	for (int i = 0; i < l->n_frags; i++)
+		if (&d->items[l->frags[i].item] == it) return &l->frags[i];
+	return NULL;
+}
+
+/* Tables in columns: spans, widths, wrapping in a cell, nesting, and
+ * tables too wide to set or broken. */
+static void test_tables(const char *pages)
+{
+	size_t n;
+	char *body = slurp(pages, "table.html", &n);
+	WebDoc d;
+	WebLayout l = { 0 };
+	web_parse(&d, "http://example.test/t.html", "text/html", body, n, 1 << 20, NULL);
+	web_layout(&l, &d, 560);
+	check_layout(&l, &d, 560, "table.html");
+	const WebFrag *name = frag_with(&l, &d, "Name"), *guns = frag_with(&l, &d, "Guns"), *notes = frag_with(&l, &d, "Notes");
+	const WebFrag *vic = frag_with(&l, &d, "Victory"), *gun = frag_with(&l, &d, "104"), *flag = frag_with(&l, &d, "Flagship");
+	const WebFrag *both = frag_with(&l, &d, "Both"), *after = frag_with(&l, &d, "Text after");
+	CHECK(name && guns && notes && vic && gun && flag && both && after, "the table's cells are set");
+	if (name && guns && notes && vic && gun && flag && both && after) {
+		CHECK(name->y == guns->y && guns->y == notes->y && name->x < guns->x && guns->x < notes->x, "a row in columns");
+		CHECK(flag->x > guns->x + guns->w && flag->x <= notes->x && flag->y > notes->y, "a cell under its column's head");
+		CHECK(gun->x + gun->w > guns->x + guns->w - 2, "a cell set to the right");
+		CHECK(vic->y > flag->y, "a short cell in the middle of a tall row");
+		CHECK(both->x == vic->x, "a spanning cell");
+		CHECK(after->y > both->y + both->h && after->x == WEB_MARGIN, "text after the table");
+	}
+	const WebFrag *side = frag_with(&l, &d, "Side"), *main = frag_with(&l, &d, "The main"), *inner = frag_with(&l, &d, "inner"),
+		      *tab = frag_with(&l, &d, "cells"), *end = frag_with(&l, &d, "no end");
+	CHECK(side && main && inner && tab && end, "a page laid out with tables");
+	if (side && main && inner && tab && end) {
+		CHECK(side->y <= main->y && main->x >= side->x + 110, "the side column: %d %d", side->x, main->x);
+		CHECK(inner->x >= main->x && inner->y > main->y && tab->y == inner->y && tab->x > inner->x, "a table in a cell");
+		CHECK(end->y > inner->y, "a table without its end");
+	}
+	/* too narrow for the columns: the cells follow each other */
+	web_layout(&l, &d, 104);
+	check_layout(&l, &d, 104, "table.html");
+	web_layout_free(&l);
+	web_doc_free(&d);
+	free(body);
+
+	/* deep, wide and broken tables */
+	char *page = malloc(200000);
+	int k = 0;
+	for (int i = 0; i < 40; i++) k += sprintf(page + k, "<table border><tr><td>%d<td>", i);
+	k += sprintf(page + k, "<tr>");
+	for (int i = 0; i < 100; i++) k += sprintf(page + k, "<td colspan=%d>w%d", i % 3 ? 1 : 70, i);
+	for (int i = 0; i < 300; i++) k += sprintf(page + k, "<tr><td>row %d<td width=9999>x</table>", i);
+	for (int i = 0; i < 3000; i++) k += sprintf(page + k, "<tr>");
+	k += sprintf(page + k, "<table><caption>only a caption</caption></table><table></table><td>lost cell");
+	web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+	int widths[] = { 640, 300, 104 };
+	for (int i = 0; i < 3; i++) {
+		web_layout(&l, &d, widths[i]);
+		check_layout(&l, &d, widths[i], "deep tables");
+	}
+	web_layout_free(&l);
+	web_doc_free(&d);
+	free(page);
 }
 
 /* Style sheets: what they hide, how text looks, @media, var(), and sheets
@@ -648,6 +720,7 @@ int main(int argc, char **argv)
 	test_urls();
 	test_parse(argv[1]);
 	test_css(argv[1]);
+	test_tables(argv[1]);
 	test_garbage(argv[1]);
 	test_view(argv[1], argv[2]);
 	if (failures) {

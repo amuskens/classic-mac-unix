@@ -50,7 +50,15 @@ int web_url_same_page(const char *a, const char *b);
 
 /* ------------------------------------------------ the page (web_html.c) */
 
-enum { WI_TEXT, WI_BREAK, WI_RULE, WI_IMAGE, WI_CONTROL, WI_MARK, WI_GAP };
+enum {
+	WI_TEXT, WI_BREAK, WI_RULE, WI_IMAGE, WI_CONTROL, WI_MARK, WI_GAP,
+	/* A table's frame: what lies between a WI_CELL and the next WI_CELL,
+	 * WI_ROW or WI_TABLE_END of the same table is one cell. WI_TABLE:
+	 * ref is the width the page asks for (pixels, or minus a percentage),
+	 * space the padding of its cells. WI_CELL: ref is how many columns
+	 * it spans, len the width it asks for. */
+	WI_TABLE, WI_ROW, WI_CELL, WI_TABLE_END
+};
 enum {
 	WS_BOLD = 1, WS_ITALIC = 2, WS_UNDER = 4, WS_STRIKE = 8,
 	WS_PRE = 16,	/* text: fixed cells, kept as written. A break: one the page asked for (<br>) */
