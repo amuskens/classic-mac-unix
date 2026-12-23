@@ -26,7 +26,7 @@ umask 022
 mkdir -p "$root/common"/{usr/bin,opt/classic,etc/desk}
 cd "$root/common"
 install "$src/init" init
-install "$src/g4-info" "$src/classic/classic" usr/bin/
+install "$src/g4-info" "$src/pci-report" "$src/classic/classic" usr/bin/
 install "$out/probe/init" usr/bin/kvm-smoke
 # Optional static kexec for loading test kernels over SSH on lab boots.
 if [ -x /work/kexec-ppc ]; then install /work/kexec-ppc usr/bin/kexec; fi

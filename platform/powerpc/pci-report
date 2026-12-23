@@ -1,0 +1,149 @@
+#!/bin/sh
+# pci-report: list the PCI cards Linux found and what each would need for
+# passthrough to a Mac OS guest (docs/pci-passthrough.md).
+#
+#   pci-report            every PCI device
+#   pci-report BUS:DEV.F  one device, e.g. 0001:10:13.0
+#
+# Read-only: it reads sysfs and never touches a card's registers or ROM.
+# Capabilities (MSI, power management) lie past the first 64 bytes of config
+# space, which only root can read.
+#
+# PCI_REPORT_ROOT: a fake /sys and /proc for tests.
+R=${PCI_REPORT_ROOT:-}
+D=$R/sys/bus/pci/devices
+case "${1:-}" in
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+esac
+want=${1:-}
+
+# The config space as "xx xx xx ...", then little-endian fields from it.
+load() { set -- $(od -An -v -tx1 "$1/config" 2>/dev/null); cfg="$*"; len=$#; }
+byte() { echo "$cfg" | cut -d' ' -f$(($1 + 1)); }
+word() { echo "$(byte $(($1 + 1)))$(byte "$1")"; }
+flag() { [ $((0x$1 & $2)) -ne 0 ] && printf ' %s' "$3"; }
+
+caps() {
+    if [ $((0x$(word 6) & 0x10)) -eq 0 ]; then
+        echo "  capabilities: none, so no MSI: legacy interrupt only"
+        return
+    fi
+    if [ "$len" -le 64 ]; then
+        echo "  capabilities: present, but run this as root to read them"
+        return
+    fi
+    p=$((0x$(byte 52) & 0xfc)) n=0 list= msi=no
+    while [ $p -ge 64 ] && [ $p -lt $((len - 1)) ] && [ $n -lt 48 ]; do
+        id=$(byte $p)
+        case "$id" in
+            01) name=power ;;
+            02) name=AGP ;;
+            05) name=MSI msi=yes ;;
+            07) name=PCI-X ;;
+            09) name=vendor ;;
+            10) name=PCIe ;;
+            11) name=MSI-X msi=yes ;;
+            *) name=0x$id ;;
+        esac
+        list="$list $name@$(printf %02x $p)"
+        p=$((0x$(byte $((p + 1))) & 0xfc)) n=$((n + 1))
+    done
+    echo "  capabilities:$list (MSI: $msi)"
+}
+
+bars() {
+    i=0 mem=no io=no
+    while read -r start end flags; do
+        if [ $i -gt 6 ]; then break; fi
+        if [ $((flags)) -ne 0 ] && [ $((end)) -gt 0 ]; then
+            size=$((end - start + 1))
+            if [ $i -eq 6 ]; then
+                kind="expansion ROM"
+            elif [ $((flags & 0x100)) -ne 0 ]; then
+                kind="I/O" io=yes
+            else
+                kind=memory mem=yes
+                [ $((flags & 0x100000)) -ne 0 ] && kind="$kind 64-bit"
+                [ $((flags & 0x2000)) -ne 0 ] && kind="$kind prefetchable"
+            fi
+            [ $((flags & 0x20000000)) -ne 0 ] && kind="$kind, NOT ASSIGNED"
+            [ $i -eq 6 ] && label=ROM || label=BAR$i
+            printf '  %s: %s at 0x%x, %d bytes\n' "$label" "$kind" $((start)) $size
+        fi
+        i=$((i + 1))
+    done < "$1/resource"
+    [ $mem$io = nono ] && echo "  no memory or I/O regions"
+}
+
+report() {
+    d=$1 slot=${1##*/}
+    load "$d"
+    echo
+    if [ "$len" -lt 64 ]; then
+        echo "$slot: config space not readable"
+        return
+    fi
+    class=$(byte 11)$(byte 10)$(byte 9)
+    header=$((0x$(byte 14) & 0x7f))
+    drv=
+    [ -e "$d/driver" ] && drv=$(readlink "$d/driver") && drv=${drv##*/}
+    echo "$slot: $(word 0):$(word 2) class $class revision $(byte 8)"
+    if [ $header -eq 0 ]; then
+        echo "  subsystem: $(word 44):$(word 46)"
+    fi
+    echo "  driver: ${drv:-none}"
+    if [ $header -ne 0 ]; then
+        echo "  bridge (header type $header)"
+        return
+    fi
+    c=$(word 4) s=$(word 6)
+    echo "  command $c:$(flag $c 1 io)$(flag $c 2 memory)$(flag $c 4 bus-master)$(flag $c 1024 intx-off)"
+    echo "  status $s:$(flag $s 0x20 66MHz)$(flag $s 0x1000 target-abort)$(flag $s 0x2000 master-abort)$(flag $s 0x8000 parity-error)"
+    # A slave-only card commonly leaves these at zero. Not proof either way.
+    echo "  latency timer $((0x$(byte 13))), min grant $((0x$(byte 62))), max latency $((0x$(byte 63)))"
+    bars "$d"
+    pin=$((0x$(byte 61)))
+    irq=$(cat "$d/irq" 2>/dev/null)
+    if [ $pin -eq 0 ]; then
+        echo "  interrupt: none"
+    else
+        shared=
+        for o in "$D"/*; do
+            [ "$o" = "$d" ] && continue
+            [ "${irq:-0}" != 0 ] && [ "$(cat "$o/irq" 2>/dev/null)" = "$irq" ] && shared="$shared ${o##*/}"
+        done
+        echo "  interrupt: pin $pin, Linux irq ${irq:-?}${shared:+, SHARED with$shared}"
+    fi
+    caps
+    # Apple's own devices are onboard, and class 06 is a host bridge. Any
+    # other device without a driver is probably the card to pass through.
+    if [ -z "$drv" ] && [ "$(word 0)" != 106b ] && [ "$(byte 11)" != 06 ]; then
+        echo "  >> no Linux driver: candidate for passthrough"
+    fi
+    echo "  config:"
+    echo "$cfg" | tr ' ' '\n' | awk '
+        NR % 16 == 1 { printf "%s    %02x:", (NR > 1 ? "\n" : ""), NR - 1 }
+        { printf " %s", $1 }
+        END { print "" }'
+}
+
+if [ ! -d "$D" ]; then
+    echo "pci-report: $D not found (no PCI in this kernel?)" >&2
+    exit 1
+fi
+if [ -n "$want" ] && [ ! -d "$D/$want" ]; then
+    echo "pci-report: no device $want" >&2
+    exit 1
+fi
+echo "PCI report, kernel $(uname -r)"
+sed -n 's/^\(machine\|motherboard\|detected as\|cpu\)[[:space:]]*:/\1:/p' "$R/proc/cpuinfo" 2>/dev/null
+if [ -n "$want" ]; then
+    report "$D/$want"
+else
+    for dev in "$D"/*; do
+        [ -d "$dev" ] && report "$dev"
+    done
+fi
+echo
+echo "=== interrupts ==="
+cat "$R/proc/interrupts" 2>/dev/null

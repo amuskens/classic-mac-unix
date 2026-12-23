@@ -104,6 +104,9 @@ handed to one Mac so that the card's own Mac OS driver runs the real hardware
 audio cards and video capture cards. Cards that copy data straight into memory
 (DMA) need more work, because Mac memory inside macbox is virtual.
 
+The first PCI card to try is a Digi 001 in the G4, given to Mac OS 9 under
+KVM ([pci-passthrough.md](pci-passthrough.md)). It is at the planning stage.
+
 ## 3. Next step: one app per Mac
 
 Goal: each Mac program runs in its own macbox, so Linux schedules them
