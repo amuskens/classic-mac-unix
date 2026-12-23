@@ -100,7 +100,7 @@ static const char *cookie_jar(void)
 	return path;
 }
 
-int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max)
+int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies)
 {
 	memset(f, 0, sizeof *f);
 	f->pid = f->fd = -1;
@@ -123,7 +123,8 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 		close(out[1]);
 		return fail(f, "The network helper could not be started.");
 	}
-	const char *jar = cookie_jar();
+	/* without the jar the helper sends no cookies and keeps none */
+	const char *jar = cookies ? cookie_jar() : NULL;
 	pid_t pid = fork();
 	if (pid < 0) {
 		close(out[0]);

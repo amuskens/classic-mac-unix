@@ -101,6 +101,33 @@ static void save_bookmarks(void)
 	rename(tmp, path);
 }
 
+/* ~/.config/expedition/prefs: a name and a value on each line. Today
+ * there is one, "pictures off" or "pictures on". */
+static void load_prefs(void)
+{
+	char path[512], buf[1024];
+	if (config_path(path, sizeof path, "prefs")) return;
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	size_t n = fread(buf, 1, sizeof buf, f);
+	fclose(f);
+	web_set_prefs(&web, buf, n);
+}
+
+static void save_prefs(void)
+{
+	char path[512], tmp[540], buf[256];
+	size_t n = web_prefs(&web, buf, sizeof buf);
+	if (config_path(path, sizeof path, "prefs")) return;
+	snprintf(tmp, sizeof tmp, "%s.new", path);
+	FILE *f = fopen(tmp, "w");
+	if (!f || fwrite(buf, 1, n, f) != n || fclose(f)) {
+		if (f) unlink(tmp);
+		return;	/* the choice still holds until Expedition quits */
+	}
+	rename(tmp, path);
+}
+
 /* The page in view, into ~/Downloads under a name not yet taken there. */
 static void save_page(void)
 {
@@ -186,7 +213,7 @@ static int start_page(void)
 {
 	stop_fetch();
 	want_images = 0;
-	if (web_fetch_start(&fetch, web.req.url, web.req.post, NULL, (size_t)web.budget / 2)) return web_failed(&web, web.req.url, fetch.error);
+	if (web_fetch_start(&fetch, web.req.url, web.req.post, NULL, (size_t)web.budget / 2, 1)) return web_failed(&web, web.req.url, fetch.error);
 	what = PAGE;
 	if (fetch.done) return deliver();	/* a file: it is all here */
 	desk_extra_fd[0] = fetch.fd;
@@ -194,7 +221,9 @@ static int start_page(void)
 }
 
 /* The next style sheet or picture of the page, if no fetch is under way.
- * A file is read at once: then on to the next. */
+ * A file is read at once: then on to the next. Only those of the page's
+ * own site are fetched with its cookies: another site learns that the
+ * picture was asked for, but not by whom it has seen before. */
 static int start_image(void)
 {
 	char url[WEB_URL_MAX];
@@ -203,7 +232,7 @@ static int start_image(void)
 		/* Style sheets before pictures: they may hide some. */
 		if ((image = web_next_sheet(&web, url, sizeof url)) >= 0) {
 			gen = web.gen;
-			if (web_fetch_start(&fetch, url, NULL, "text/css,*/*;q=0.1", (size_t)web.budget / 8)) {
+			if (web_fetch_start(&fetch, url, NULL, "text/css,*/*;q=0.1", (size_t)web.budget / 8, web_wants_cookies(&web, url))) {
 				flags |= web_sheet(&web, image, NULL, 0);
 				continue;
 			}
@@ -223,7 +252,8 @@ static int start_image(void)
 			web_set_status(&web, "");
 			return flags | WEB_REDRAW;
 		}
-		if (web_fetch_start(&fetch, url, NULL, "image/png,image/jpeg,image/gif,image/bmp;q=0.8,*/*;q=0.1", (size_t)web.budget / 4)) {
+		if (web_fetch_start(&fetch, url, NULL, "image/png,image/jpeg,image/gif,image/bmp;q=0.8,*/*;q=0.1", (size_t)web.budget / 4,
+				    web_wants_cookies(&web, url))) {
 			web_image(&web, image, NULL, 0);
 			continue;
 		}
@@ -268,6 +298,7 @@ int desk_web_main(int argc, char **argv)
 	Surface *s = &win->s;
 	web_init(&web, memory_budget());
 	load_bookmarks();
+	load_prefs();
 	web_resize(&web, w, h);
 	int flags = WEB_REDRAW | WEB_TITLE;
 	if (argc > 1) flags |= web_open(&web, argv[1]);
@@ -276,14 +307,15 @@ int desk_web_main(int argc, char **argv)
 	Rect damage = rect_make(0, 0, 0, 0);
 	for (;;) {
 		/* Each answer may ask for more: a redirection, the next picture. */
-		while (flags & (WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS)) {
+		while (flags & (WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS | WEB_PREFS)) {
 			int now = flags;
-			flags &= ~(WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS);
+			flags &= ~(WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS | WEB_PREFS);
 			if (now & WEB_SAVE) {
 				save_page();
 				flags |= WEB_REDRAW;
 			}
 			if (now & WEB_BOOKMARKS) save_bookmarks();
+			if (now & WEB_PREFS) save_prefs();
 			if (now & WEB_STOP) {
 				int page = what == PAGE;
 				stop_fetch();

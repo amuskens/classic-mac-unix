@@ -58,7 +58,7 @@ static const char *image_label(const WebDoc *d, const WebItem *it)
 {
 	const WebImage *im = &d->images[it->ref];
 	const char *alt = web_str(d, im->alt);
-	return alt[0] ? alt : it->link >= 0 ? "Picture" : "";
+	return alt[0] ? alt : it->link >= 0 || im->state == WIMG_OFF ? "Picture" : "";
 }
 
 static void image_box(const WebLayout *l, const WebDoc *d, const WebItem *it, int max_w, int *w, int *h)
