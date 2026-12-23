@@ -29,11 +29,12 @@ static long memory_budget(void)
 	return bytes < (512L << 10) ? 512L << 10 : bytes > (6L << 20) ? 6L << 20 : bytes;
 }
 
-enum { IDLE, PAGE, IMAGE };
+enum { IDLE, PAGE, IMAGE, SHEET };
 
 static Web web;
 static WebFetch fetch;
 static int what = IDLE, image, want_images;
+static unsigned gen;	/* the document a picture or sheet is fetched for */
 static DeskWin *win;
 
 static void paste(void)
@@ -76,8 +77,12 @@ static int deliver(void)
 	int status = fetch.status, partial = fetch.truncated;
 	char *body = why[0] ? NULL : web_fetch_take(&fetch, &n);
 	web_fetch_stop(&fetch);
-	if (was == IMAGE) {
-		web_image(&web, image, status < 400 ? (const uint8_t *)body : NULL, n);
+	if (was == IMAGE || was == SHEET) {
+		/* the page may have changed meanwhile (Back to a page in hand) */
+		if (gen == web.gen) {
+			if (was == IMAGE) web_image(&web, image, status < 400 ? (const uint8_t *)body : NULL, n);
+			else flags |= web_sheet(&web, image, status < 400 ? body : NULL, n);
+		}
 		free(body);
 		return flags;
 	}
@@ -100,28 +105,50 @@ static int start_page(void)
 	return 0;
 }
 
-/* The next picture of the page, if no fetch is under way. */
+/* The next style sheet or picture of the page, if no fetch is under way.
+ * A file is read at once: then on to the next. */
 static int start_image(void)
 {
 	char url[WEB_URL_MAX];
+	int flags = 0;
 	while (what == IDLE && want_images) {
+		/* Style sheets before pictures: they may hide some. */
+		if ((image = web_next_sheet(&web, url, sizeof url)) >= 0) {
+			gen = web.gen;
+			if (web_fetch_start(&fetch, url, NULL, "text/css,*/*;q=0.1", (size_t)web.budget / 8)) {
+				flags |= web_sheet(&web, image, NULL, 0);
+				continue;
+			}
+			what = SHEET;
+			if (fetch.done) {
+				flags |= deliver();
+				continue;
+			}
+			desk_extra_fd[0] = fetch.fd;
+			web_set_status(&web, "Fetching the style sheets...");
+			return flags | WEB_REDRAW;
+		}
 		image = web_next_image(&web, url, sizeof url);
+		gen = web.gen;
 		if (image < 0) {
 			want_images = 0;
 			web_set_status(&web, "");
-			return WEB_REDRAW;
+			return flags | WEB_REDRAW;
 		}
 		if (web_fetch_start(&fetch, url, NULL, "image/png,image/jpeg,image/gif,image/bmp;q=0.8,*/*;q=0.1", (size_t)web.budget / 4)) {
 			web_image(&web, image, NULL, 0);
 			continue;
 		}
 		what = IMAGE;
-		if (fetch.done) return deliver();
+		if (fetch.done) {
+			flags |= deliver();
+			continue;
+		}
 		desk_extra_fd[0] = fetch.fd;
 		web_set_status(&web, "Fetching pictures...");
-		return WEB_REDRAW;
+		return flags | WEB_REDRAW;
 	}
-	return 0;
+	return flags;
 }
 
 /* What the helper is doing, for the status line. Returns 1 if it changed. */

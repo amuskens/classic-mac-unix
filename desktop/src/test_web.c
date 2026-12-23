@@ -196,7 +196,7 @@ static void test_parse(const char *pages)
 	size_t n;
 	char *body = slurp(pages, "basic.html", &n);
 	WebDoc d;
-	web_parse(&d, "http://example.test/dir/page.html", "text/html; charset=utf-8", body, n, 1 << 20);
+	web_parse(&d, "http://example.test/dir/page.html", "text/html; charset=utf-8", body, n, 1 << 20, NULL);
 	const char *t = all_text(&d);
 	CHECK(d.kind == 1 && !d.partial, "kind %d", d.kind);
 	CHECK(!strcmp(d.title, "A test page"), "title \"%s\"", d.title);
@@ -253,20 +253,20 @@ static void test_parse(const char *pages)
 	free(body);
 
 	body = slurp(pages, "latin1.html", &n);
-	web_parse(&d, "http://example.test/", "text/html", body, n, 1 << 20);
+	web_parse(&d, "http://example.test/", "text/html", body, n, 1 << 20, NULL);
 	CHECK(strstr(all_text(&d), "caf\x8e \xd2quoted\xd3"), "Latin-1 from <meta>: %s", all_text(&d));
 	web_doc_free(&d);
-	web_parse(&d, "http://example.test/", "text/html; charset=utf-8", body, n, 1 << 20);
+	web_parse(&d, "http://example.test/", "text/html; charset=utf-8", body, n, 1 << 20, NULL);
 	CHECK(strstr(all_text(&d), "caf\x8e"), "a stray Latin-1 byte in UTF-8");
 	web_doc_free(&d);
 	free(body);
 
 	/* Other kinds of reply. */
 	static const char plain[] = "a < b\n\tand &amp; so on\n";
-	web_parse(&d, "http://example.test/a.txt", "text/plain", plain, sizeof plain - 1, 1 << 20);
+	web_parse(&d, "http://example.test/a.txt", "text/plain", plain, sizeof plain - 1, 1 << 20, NULL);
 	CHECK(d.kind == 2 && strstr(all_text(&d), "a < b|        and &amp; so on|"), "plain text: %s", all_text(&d));
 	web_doc_free(&d);
-	web_parse(&d, "http://example.test/a.zip", "application/zip", "PK\3\4\0\0", 6, 1 << 20);
+	web_parse(&d, "http://example.test/a.zip", "application/zip", "PK\3\4\0\0", 6, 1 << 20, NULL);
 	CHECK(d.kind == 0 && strstr(all_text(&d), "cannot show"), "a file that is no page");
 	web_doc_free(&d);
 	CHECK(web_content_kind(NULL, "<!DOCTYPE html><p>x", 19, "file:///a") == 1, "a file sniffed as HTML");
@@ -277,7 +277,7 @@ static void test_parse(const char *pages)
 	size_t big_n = 0, cap = 400000;
 	char *big = malloc(cap);
 	while (big_n + 64 < cap) big_n += (size_t)snprintf(big + big_n, cap - big_n, "<p>Paragraph <a href=x%zu>%zu</a></p>\n", big_n, big_n);
-	web_parse(&d, "http://example.test/", "text/html", big, big_n, 64 << 10);
+	web_parse(&d, "http://example.test/", "text/html", big, big_n, 64 << 10, NULL);
 	const WebItem *end = &d.items[d.n_items - 1];
 	CHECK(d.partial && d.used <= (64 << 10) + 2048 && end->kind == WI_TEXT && end->len > 20 &&
 	      !strncmp(d.pool + end->text, "[The rest of this page was left out", 35), "memory limit: partial %d, %ld bytes", d.partial, d.used);
@@ -286,6 +286,130 @@ static void test_parse(const char *pages)
 }
 
 /* Any bytes at all must leave a document that can be set and drawn. */
+/* The first text item that holds `text`, or NULL. */
+static const WebItem *item_with(const WebDoc *d, const char *text)
+{
+	size_t n = strlen(text);
+	for (int i = 0; i < d->n_items; i++) {
+		const WebItem *it = &d->items[i];
+		if (it->kind != WI_TEXT) continue;
+		for (uint32_t k = 0; k + n <= it->len; k++)
+			if (!memcmp(d->pool + it->text + k, text, n)) return it;
+	}
+	return NULL;
+}
+
+/* Style sheets: what they hide, how text looks, @media, var(), and sheets
+ * fetched for a page and kept for the next. */
+static void test_css(const char *pages)
+{
+	size_t n;
+	char *body = slurp(pages, "style.html", &n);
+	WebStyles ws = { .width = 600, .max = 1 << 20 };
+	WebDoc d;
+	web_parse(&d, "http://example.test/s.html", "text/html", body, n, 1 << 20, &ws);
+	const char *t = all_text(&d);
+	static const char *const hidden[] = { "gone by", "screen reader", "hidden note", "advert", "narrow only", "lost",
+					      "inline hidden" };
+	for (unsigned i = 0; i < sizeof hidden / sizeof hidden[0]; i++) CHECK(!strstr(t, hidden[i]), "\"%s\" hidden: %s", hidden[i], t);
+	static const char *const shown[] = { "Seen text", "kept note", "real link", "wide only", "screen words", "Old green" };
+	for (unsigned i = 0; i < sizeof shown / sizeof shown[0]; i++) CHECK(strstr(t, shown[i]), "\"%s\" shown: %s", shown[i], t);
+	CHECK(d.sheets == 1 && !d.n_need, "%d sheets, %d to fetch", d.sheets, d.n_need);
+	CHECK(d.bg == C_WHITE, "the page is white");
+
+	/* The menu: no marks, no breaks, the second item in capitals. */
+	const WebItem *a = item_with(&d, "Alpha"), *g = item_with(&d, "Gamma");
+	CHECK(a && g && item_with(&d, "BETA"), "the menu's items: %s", t);
+	for (const WebItem *it = a; a && g && it < g; it++)
+		CHECK(it->kind != WI_MARK && it->kind != WI_BREAK, "an inline list keeps to its line");
+
+	const WebItem *it = item_with(&d, "Card title");
+	CHECK(it && it->style & WS_BOLD && desk_palette[it->ink][0] > 150 && desk_palette[it->ink][1] < 60, "child selector and var(): bold red");
+	it = item_with(&d, "Not a card title");
+	CHECK(it && !(it->style & WS_BOLD) && it->ink == C_BLACK, "the same class outside the card is plain");
+	it = item_with(&d, "deep");
+	CHECK(it && it->style & WS_ITALIC, "descendant selector");
+	it = item_with(&d, "Centred after");
+	CHECK(it && it->style & WS_CENTER, "h2 + p is centred");
+	it = item_with(&d, "Not centred");
+	CHECK(it && !(it->style & WS_CENTER), "the next paragraph is not");
+	it = item_with(&d, "Large words");
+	CHECK(it && it->style & WS_BIG, "2em is large");
+	it = item_with(&d, "Pale words");
+	CHECK(it && it->ink == C_BLACK, "text as pale as the page is shown in black");
+	it = item_with(&d, "Dark words");
+	CHECK(it && it->style & WS_BG && web_lum(it->bg) < 40 && web_lum(it->ink) > 200, "white on black");
+	it = item_with(&d, "inline red");
+	CHECK(it && it->style & WS_BOLD && desk_palette[it->ink][0] > 200 && desk_palette[it->ink][2] < 60, "a style attribute");
+	it = item_with(&d, "plain link");
+	CHECK(it && it->link >= 0 && it->style & WS_NOUNDER, "a link without its line");
+	it = item_with(&d, "real link");
+	CHECK(it && it->ink == C_BLUE && !(it->style & WS_NOUNDER), "an ordinary link");
+	it = item_with(&d, "right words");
+	CHECK(it && it->style & WS_RIGHT, "text-align: right");
+	it = item_with(&d, "Old green");
+	CHECK(it && it->style & WS_BIG && desk_palette[it->ink][1] > 100 && desk_palette[it->ink][0] < 60, "<font color size>");
+	WebLayout l = { 0 };
+	web_layout(&l, &d, 400);
+	check_layout(&l, &d, 400, "style.html");
+	web_layout_free(&l);
+	web_doc_free(&d);
+
+	/* A narrow window takes the other @media rules. */
+	ws.width = 300;
+	web_parse(&d, "http://example.test/s.html", "text/html", body, n, 1 << 20, &ws);
+	t = all_text(&d);
+	CHECK(strstr(t, "narrow only") && !strstr(t, "wide only"), "@media by width: %s", t);
+	web_doc_free(&d);
+	free(body);
+
+	/* A sheet the page names is asked for, kept, and used. */
+	static const char page[] = "<link rel=stylesheet href=\"/site.css\"><link rel=stylesheet media=print href=p.css>"
+				   "<link rel=\"alternate stylesheet\" href=alt.css><p class=x>styled</p><p class=y>gone</p>";
+	static const char sheet[] = "@import url(\"more.css\");\n.x { color: #0000ff; font-weight: 700 }";
+	static const char more[] = ".y { display: none }";
+	ws.width = 600;
+	web_parse(&d, "http://example.test/dir/a.html", "text/html", page, sizeof page - 1, 1 << 20, &ws);
+	CHECK(d.n_need == 1 && !strcmp(web_str(&d, d.need[0]), "http://example.test/site.css"), "%d sheets to fetch", d.n_need);
+	web_doc_free(&d);
+	web_styles_add(&ws, "http://example.test/site.css", sheet, sizeof sheet - 1);
+	web_parse(&d, "http://example.test/dir/a.html", "text/html", page, sizeof page - 1, 1 << 20, &ws);
+	CHECK(d.n_need == 1 && !strcmp(web_str(&d, d.need[0]), "http://example.test/more.css"), "the import is wanted next");
+	it = item_with(&d, "styled");
+	CHECK(it && it->style & WS_BOLD, "the fetched sheet is used");
+	web_doc_free(&d);
+	web_styles_add(&ws, "http://example.test/more.css", more, sizeof more - 1);
+	web_parse(&d, "http://example.test/dir/a.html", "text/html", page, sizeof page - 1, 1 << 20, &ws);
+	CHECK(!d.n_need && !strstr(all_text(&d), "gone") && d.sheets == 2, "the import is used: %s", all_text(&d));
+	web_doc_free(&d);
+	/* One that could not be had is not asked for again. */
+	static const char page2[] = "<link rel=stylesheet href=missing.css><p>text</p>";
+	web_styles_add(&ws, "http://example.test/dir/missing.css", NULL, 0);
+	web_parse(&d, "http://example.test/dir/b.html", "text/html", page2, sizeof page2 - 1, 1 << 20, &ws);
+	CHECK(!d.n_need, "a failed sheet is remembered");
+	web_doc_free(&d);
+	/* A page from the network does not get the computer's files. */
+	static const char page3[] = "<link rel=stylesheet href=\"file:///etc/x.css\"><p>text</p>";
+	web_parse(&d, "http://example.test/", "text/html", page3, sizeof page3 - 1, 1 << 20, &ws);
+	CHECK(!d.n_need, "no file: sheets for a page from the network");
+	web_doc_free(&d);
+	web_styles_free(&ws);
+
+	/* Damaged sheets of any bytes at all. */
+	srand(7);
+	for (int round = 0; round < 300; round++) {
+		char junk[600];
+		static const char bits[] = "{}();:,.#[]=\"'*>+~@ \n/!-_azAZ09%\\";
+		int m = rand() % (int)sizeof junk;
+		for (int i = 0; i < m; i++) junk[i] = round & 1 ? bits[rand() % (int)(sizeof bits - 1)] : (char)rand();
+		char html[800];
+		int hn = snprintf(html, sizeof html, "<style>%.*s</style><p class=a id=b style=\"%.*s\">x</p>", m, junk, m > 80 ? 80 : m, junk);
+		WebStyles w2 = { .width = 500 };
+		web_parse(&d, "http://example.test/", "text/html", html, (size_t)(hn < (int)sizeof html ? hn : (int)sizeof html - 1), 1 << 20, &w2);
+		web_doc_free(&d);
+	}
+}
+
 static void test_garbage(const char *pages)
 {
 	static const char *const names[] = { "basic.html", "broken.html" };
@@ -301,7 +425,7 @@ static void test_garbage(const char *pages)
 		for (size_t cut = 0; cut <= n; cut += cut < 200 ? 1 : 37) {
 			char *part = malloc(cut + 1);
 			memcpy(part, body, cut);
-			web_parse(&d, "http://example.test/", "text/html", part, cut, 1 << 20);
+			web_parse(&d, "http://example.test/", "text/html", part, cut, 1 << 20, NULL);
 			web_layout(&l, &d, 300);
 			check_layout(&l, &d, 300, "a page cut short");
 			web_layout_draw(&l, &d, &s, 0, 0, rect_make(0, 0, 300, 200), &m);
@@ -317,7 +441,7 @@ static void test_garbage(const char *pages)
 				seed = seed * 1103515245 + 12345;
 				mut[at] = (char)("<>&\"'=/ \0\xff#;-!a"[(seed >> 8) % 16]);
 			}
-			web_parse(&d, "http://example.test/", round & 1 ? "text/html" : NULL, mut, n, round & 2 ? 20000 : 1 << 20);
+			web_parse(&d, "http://example.test/", round & 1 ? "text/html" : NULL, mut, n, round & 2 ? 20000 : 1 << 20, NULL);
 			web_layout(&l, &d, 60 + round);
 			check_layout(&l, &d, 60 + round > 104 ? 60 + round : 104, "a damaged page");
 			web_layout_draw(&l, &d, &s, 0, -(round * 7), rect_make(0, 0, 300, 200), &m);
@@ -523,6 +647,7 @@ int main(int argc, char **argv)
 	CHECK(!web_html_selfcheck(), "the tag table is out of order at entry %d", web_html_selfcheck());
 	test_urls();
 	test_parse(argv[1]);
+	test_css(argv[1]);
 	test_garbage(argv[1]);
 	test_view(argv[1], argv[2]);
 	if (failures) {

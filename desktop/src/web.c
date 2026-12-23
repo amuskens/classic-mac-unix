@@ -273,9 +273,14 @@ static void set_doc(Web *w, const char *url, const char *type, const char *body,
 	web_doc_free(&w->doc);
 	w->pic_bytes = 0;
 	w->img_next = 0;
+	w->sheet_next = 0;
+	w->restyles = 0;
+	w->gen++;
+	w->styles.page++;
+	w->styles.width = w->w - WEB_BAR;
 	snprintf(w->url, sizeof w->url, "%s", url);
 	snprintf(w->addr, sizeof w->addr, "%s", url);
-	web_parse(&w->doc, url, type, body, n, w->budget / 2);
+	web_parse(&w->doc, url, type, body, n, w->budget / 2, &w->styles);
 	if (w->doc.kind == 3 && w->doc.n_images == 1) {
 		decode_image(w, 0, (const uint8_t *)body, n);
 		w->img_next = 1;
@@ -475,9 +480,62 @@ static int hist_go(Web *w, int at)
 	return was | WEB_REDRAW | WEB_TITLE | WEB_IMAGES;
 }
 
+/* The page again, now that its style sheets are at hand. Fields keep
+ * what was typed in them, and the window its place. */
+static void restyle(Web *w)
+{
+	WebEntry *e = w->hist_at >= 0 && w->hist_at < w->hist_n ? &w->hist[w->hist_at] : NULL;
+	if (!e || !e->body || !e->url || strcmp(e->url, w->url)) return;
+	int nc = w->doc.n_controls;
+	WebControl *keep = nc ? malloc((size_t)nc * sizeof *keep) : NULL;
+	if (keep) {
+		memcpy(keep, w->doc.controls, (size_t)nc * sizeof *keep);
+		for (int i = 0; i < nc; i++) w->doc.controls[i].edit = NULL;
+	}
+	web_doc_free(&w->doc);
+	w->pic_bytes = 0;
+	w->img_next = 0;
+	w->sheet_next = 0;
+	w->gen++;
+	web_parse(&w->doc, e->url, e->type, e->body, e->n, w->budget / 2, &w->styles);
+	int same = keep && w->doc.n_controls == nc;
+	for (int i = 0; same && i < nc; i++) same = w->doc.controls[i].type == keep[i].type;
+	for (int i = 0; keep && i < nc; i++) {
+		if (same) {
+			WebControl *c = &w->doc.controls[i];
+			if (c->edit && keep[i].edit) memcpy(c->edit, keep[i].edit, WEB_FIELD_MAX);
+			c->checked = keep[i].checked;
+			c->opt_sel = keep[i].opt_sel;
+		}
+		free(keep[i].edit);
+	}
+	free(keep);
+	if (!same) w->focus = 0;
+	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
+	clamp_scroll(w);
+	/* A sheet that imports others: a few more rounds at most. */
+	if (++w->restyles >= 3) w->doc.n_need = 0;
+}
+
+int web_next_sheet(Web *w, char *url, size_t size)
+{
+	if (w->loading || w->sheet_next >= w->doc.n_need) return -1;
+	snprintf(url, size, "%s", web_str(&w->doc, w->doc.need[w->sheet_next]));
+	return w->sheet_next++;
+}
+
+int web_sheet(Web *w, int sheet, const char *data, size_t n)
+{
+	if (sheet < 0 || sheet >= w->doc.n_need) return 0;
+	web_styles_add(&w->styles, web_str(&w->doc, w->doc.need[sheet]), data, n);
+	if (w->sheet_next < w->doc.n_need) return 0;
+	restyle(w);
+	return WEB_REDRAW | WEB_IMAGES;
+}
+
 int web_next_image(Web *w, char *url, size_t size)
 {
-	if (!w->show_images || w->loading) return -1;
+	if (!w->show_images || w->loading || w->sheet_next < w->doc.n_need) return -1;
 	int page = web_url_scheme(w->url);
 	for (; w->img_next < w->doc.n_images; w->img_next++) {
 		WebImage *im = &w->doc.images[w->img_next];
@@ -509,6 +567,7 @@ void web_init(Web *w, long budget)
 {
 	memset(w, 0, sizeof *w);
 	w->budget = budget < (256L << 10) ? 256L << 10 : budget;
+	w->styles.max = w->budget / 4;
 	w->show_images = 1;
 	w->hist_at = -1;
 	w->req.at = -1;
@@ -524,6 +583,7 @@ void web_close(Web *w)
 	free(w->req.post);
 	web_doc_free(&w->doc);
 	web_layout_free(&w->lay);
+	web_styles_free(&w->styles);
 	memset(w, 0, sizeof *w);
 }
 

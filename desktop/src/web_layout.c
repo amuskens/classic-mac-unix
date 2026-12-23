@@ -132,7 +132,7 @@ typedef struct {
 	int first;		/* the first fragment of the line in hand */
 	int content;		/* its fragments other than list marks */
 	int pending;		/* blank pixels owed before the next line */
-	int center;
+	int align;		/* 0 left, 1 centred, 2 to the right */
 	int word, word_x;	/* the fragment where the unbroken word at the end of the line began, or -1 */
 	int gap_x;		/* where the last gap between table cells ended */
 } Lay;
@@ -173,7 +173,7 @@ static void end_line(Lay *L, int upto)
 			if (f->h - f->asc > desc) desc = f->h - f->asc;
 			if (f->x + f->w > used) used = f->x + f->w;
 		}
-		int shift = L->center && used < L->right ? (L->right - used) / 2 : 0;
+		int shift = !L->align || used >= L->right ? 0 : L->align == 1 ? (L->right - used) / 2 : L->right - used;
 		for (int i = L->first; i < upto; i++) {
 			l->frags[i].y = L->y + asc - l->frags[i].asc;
 			l->frags[i].x += (int16_t)shift;
@@ -209,7 +209,7 @@ static void begin(Lay *L, const WebItem *it)
 	if (L->left > L->right - MIN_LINE) L->left = L->right - MIN_LINE;
 	if (L->left < WEB_MARGIN) L->left = WEB_MARGIN;
 	L->x = L->left;
-	L->center = it->style & WS_CENTER;
+	L->align = it->style & WS_CENTER ? 1 : it->style & WS_RIGHT ? 2 : 0;
 	if (L->y > WEB_MARGIN) L->y += L->pending;
 	L->pending = 0;
 }
@@ -452,6 +452,19 @@ int web_layout_item_at(const WebLayout *l, int y)
 /* ------------------------------------------------------------ drawing */
 
 static uint8_t link_ink(void) { return gfx_screen_bits == 1 ? C_BLACK : C_BLUE; }
+
+/* On a screen of one bit, text is black on light and white on dark. */
+static uint8_t page_ink(const WebDoc *d)
+{
+	if (gfx_screen_bits == 1) return web_lum(d->bg) < 128 ? C_BLACK : C_WHITE;
+	return d->bg;
+}
+
+static uint8_t item_ink(const WebDoc *d, const WebItem *it)
+{
+	if (gfx_screen_bits == 1) return web_lum(it->style & WS_BG ? it->bg : d->bg) < 128 ? C_WHITE : C_BLACK;
+	return it->ink;
+}
 static uint8_t soft_ink(void) { return gfx_screen_bits == 1 ? C_BLACK : C_GRAY4; }
 
 /* Slanted type: the text is set upright aside and copied row by row,
@@ -618,9 +631,11 @@ static void draw_frag(const WebLayout *l, const WebDoc *d, Surface *s, const Web
 	case WI_TEXT: case WI_MARK: {
 		if (f->text + f->len > d->pool_n) return;
 		int sc = scale_of(it->style), base = y + f->asc;
-		uint8_t ink = it->link >= 0 ? link_ink() : C_BLACK;
+		uint8_t ink = item_ink(d, it);
+		if (it->style & WS_BG && (gfx_screen_bits > 1 || (web_lum(it->bg) < 128) != (web_lum(d->bg) < 128)))
+			gfx_fill(s, r, gfx_screen_bits == 1 ? (web_lum(it->bg) < 128 ? C_BLACK : C_WHITE) : it->bg);
 		draw_text(l, s, x, base, (const unsigned char *)d->pool + f->text, (int)f->len, it->style, ink);
-		if (it->kind == WI_TEXT && (it->link >= 0 || it->style & WS_UNDER))
+		if (it->kind == WI_TEXT && ((it->link >= 0 && !(it->style & WS_NOUNDER)) || it->style & WS_UNDER))
 			gfx_fill(s, rect_make(x, base + sc, f->w, sc), ink);
 		if (it->style & WS_STRIKE) gfx_fill(s, rect_make(x, base - 3 * sc, f->w, sc), ink);
 		break;
@@ -656,7 +671,7 @@ void web_layout_draw(const WebLayout *l, const WebDoc *d, Surface *s, int ox, in
 {
 	gfx_set_clip(s, clip);
 	clip = s->clip;
-	gfx_fill(s, clip, C_WHITE);
+	gfx_fill(s, clip, page_ink(d));
 	if (rect_empty(clip)) return;
 	for (int i = line_at(l, clip.y0 - oy); i < l->n_lines && l->lines[i].y < clip.y1 - oy; i++)
 		for (int k = (int)l->lines[i].first; k < line_end(l, i); k++) {
