@@ -446,7 +446,7 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
   docs/macbox-robustness.md used ad-hoc scripts that are not committed
   (the colour counter is: `scripts/count-colours.py`).
 
-## Fixed: the unattended display share cost a visible 1-bit Mac about 3%
+## Fixed: a poll's bounding rectangle cost a visible 1-bit Mac about 3%
 
 Measured in Snow (SE/30, 1-bit screen), not on a real Mac. On `main`
 e1a64d8 the visible Speedometer CPU score was 0.213, 0.206, 0.208, 0.211,
@@ -469,7 +469,12 @@ one such poll, 0.2 to 0.7 s on the SE/30, fell inside Speedometer's 6 to
 A poll now presents each part it changed on its own (docs/desktop.md,
 "Changed rectangles"). With that change the score was 0.215, 0.219 and
 0.213 (mean 0.216), desk took 2.8 to 3.9% instead of 3.6 to 7.1%, and
-`display_present` 0.03 to 0.06%. The share itself is unchanged. The
+`display_present` 0.03 to 0.06%. The share itself is unchanged, and it
+was not shown to cost anything by itself: with it switched off (debug
+image with serial logging) the score was 0.210, 0.209 and 0.212, against
+0.210, 0.207 and 0.209 for the same image with it on, a difference well
+under Snow's noise. The gain of about 0.006 is below the ~0.015 noise of
+one run; the direction held in every run. The
 write-only copy was never involved: it needs `wm_direct_fb`, which a
 1-bit screen does not have.
 
