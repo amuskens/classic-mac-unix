@@ -17,12 +17,12 @@ or run `deskweb [ADDRESS]` or `deskweb FILE` from Terminal. Double-click a
 **Command-I > Open with** can send web pages elsewhere instead, such as
 Text Viewer for the HTML source). A classic Mac `TEXT` file with such a
 name opens as text, like any other `TEXT` file. A file opened from Finder
-or named after `deskweb` is the one file outside its own folder that
-Expedition can read in that window, with the files beside it where
-[Local files](#local-files) says so. Type an address or some words in the
-address field and press Return. A name without `http://` is tried over
-HTTPS first and then over plain HTTP. Words that are not an address are
-searched for.
+or named after `deskweb` is the one file outside its own folders and
+`/usr/share/doc` that Expedition can read in that window, with the files
+beside it where [Local files](#local-files) says so. Type an address or
+some words in the address field and press Return. A name without `http://`
+is tried over HTTPS first and then over plain HTTP. Words that are not an
+address are searched for.
 
 | action | keys | toolbar |
 |---|---|---|
@@ -595,6 +595,13 @@ creator and resource fork there are out of its reach. Such folders inside
 `~/Downloads/Expedition` would be within it: they come to be only if a
 Mac or Finder writes Mac files into that folder.
 
+One window is the exception, by the user's choice: an Expedition that was
+started with a file in `~/Documents`, `~/Downloads`, `~/Desktop`,
+`~/Public` or a folder within one of them (a double-click in Finder, or
+`deskweb FILE`) can read the folder that file is in and all below it for
+its run, hidden folders and the `.finf` and `.rsrc` folders included
+([Local files](#local-files)). It can write none of it.
+
 The starter may read the files in `/etc` rather than three of them: a rule
 belongs to the file that is there when it is made, and `/etc/resolv.conf`
 may only be written once the network is up. Each helper makes its own
@@ -824,9 +831,12 @@ If a page takes over `deskweb` it can:
 - use memory up to its limit and all the processor time it is given, and
   fill the disk through `~/Downloads/Expedition`.
 
-It cannot read the cookie jar, `~/Documents`, the rest of `~/Downloads`,
-`~/.ssh`, the rest of `~/.config`, dot files in the home folder, `/etc`
-or another user's files; cannot write outside its two folders; cannot
+It cannot read the cookie jar, `~/.ssh`, the rest of `~/.config`, dot
+files in the home folder, `/etc` or another user's files, nor
+`~/Documents` or the rest of `~/Downloads`, unless the user started that
+window with a file there, which lets it read the folder that file is in
+and all below it ([Local files](#local-files)); cannot write outside its
+two folders; cannot
 start a program, signal or trace a process, or make a socket; cannot
 read the clipboard from the background, nor set it there later than five
 seconds after the user left its window (and not over a newer copy);
@@ -942,7 +952,11 @@ part, the page's colours, and pages of which the view would show nothing
 together with the rest: finding, Select All and copying, a field typed in
 while the window's width crosses an `@media` width, a `file:` link, the
 source and the way back, saving, bookmarks and their remove links, and
-pictures off through another width. It writes pictures of the window to
+pictures off through another width. Then the order the application
+starts in: the home page is made with the window, before the bookmarks
+are read and before a failed confinement is known, and must be made
+again with both (in its place in history, and not while a page named on
+the command line is on its way). It writes pictures of the window to
 `desktop/obj/shots`.
 
 The redirect rule of the helper is not in these tests: the helper needs
@@ -989,7 +1003,9 @@ reaches with `EXPEDITION_LOCAL=1`). Then it opens a file named on the
 command line in a folder of the user's (with the file beside it), one
 given by its whole path as Finder gives it, with a `#`, a blank and a
 `%` in its name, one in `/tmp` (without the file beside it), and is
-refused the cookie jar named the same way. Then reading, with three
+refused the cookie jar named the same way. Started with nothing, its
+first home page must list the bookmark kept before (the test saves that
+page and reads the file). Then reading, with three
 names for the host computer in the guest's `/etc/hosts` that make two
 sites of it, and a cookie of each in the jar: a page whose pictures and
 style sheet are sent on to the same host, to another host of the page's

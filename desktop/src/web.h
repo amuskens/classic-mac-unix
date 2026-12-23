@@ -396,6 +396,11 @@ const char *web_status(const Web *w);
  * the address asked for; where the server sends the fetch on to another
  * host it is asked again (WEB_COOKIES_HOST). */
 int web_wants_cookies(const Web *w, const char *url);
+/* web_init made the home page before the application could read the
+ * bookmarks or set web_home_notice (it confines itself in between). Make
+ * it again where it stands, if it is the page in view and no other page
+ * is on its way. Flags as from web_open, 0 if nothing was done. */
+int web_home_again(Web *w);
 /* The page shown, to be saved after WEB_SAVE, and a file name for it; or
  * NULL with the reason in the status line. */
 const char *web_saved(Web *w, size_t *n, char *name, size_t size);

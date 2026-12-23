@@ -2642,6 +2642,48 @@ static void test_together(const char *pics)
 	web_close(&web);
 }
 
+/* The order the application starts in (web_app.c): the window and its home
+ * page first, then the confinement, and only then the bookmarks and the
+ * reason Expedition is not confined, if there is one. */
+static void test_start_order(void)
+{
+	web_init(&web, 2 << 20);
+	web_resize(&web, 620, 440);
+	CHECK(!strcmp(web.url, "about:home") && link_named("http://first.test/") < 0, "the home page before the bookmarks are read");
+	web_set_bookmarks(&web, "http://first.test/\tFirst site\n", 30);
+	web_home_notice = "Expedition is not confined: no Landlock.";
+	int flags = web_home_again(&web);
+	CHECK(flags & WEB_REDRAW && !(flags & WEB_GO), "the home page is made again: %x", flags);
+	CHECK(!strcmp(web.url, "about:home") && web.hist_n == 1 && web.hist_at == 0 && !web.loading,
+	      "in its place in history: %d entries, at %d", web.hist_n, web.hist_at);
+	CHECK(link_named("http://first.test/") >= 0 && strstr(all_text(&web.doc), "First site"),
+	      "the first home page lists the bookmarks that were read after it was made");
+	CHECK(strstr(all_text(&web.doc), "is not confined: no Landlock"), "and says why Expedition is not confined");
+	web_home_notice = NULL;
+	/* scrolled, it stays where it is (in a window too low for the page) */
+	web_resize(&web, 300, 120);
+	web.sy = 40;
+	web_home_again(&web);
+	CHECK(web.sy == 40 && web.hist_n == 1 && !strstr(all_text(&web.doc), "not confined"), "made again where it was scrolled to: %d", web.sy);
+	web.sy = 0;
+	web_resize(&web, 620, 440);
+
+	/* An address or a file on the command line is being opened: that
+	 * request stands, and Back makes the home page with the bookmarks. */
+	flags = web_open(&web, "http://asked.test/");
+	CHECK(flags & WEB_GO && web.loading, "an address asked for at the start");
+	web_set_bookmarks(&web, "http://second.test/\tSecond\n", 27);
+	flags = web_home_again(&web);
+	CHECK(!flags && web.loading && !strcmp(web.req.url, "http://asked.test/") && web.req.at < 0,
+	      "the page on its way is left alone: %x %s", flags, web.req.url);
+	web_page(&web, "http://asked.test/", "text/html", strdup("<p>asked"), 8, 0);
+	CHECK(!strcmp(web.url, "http://asked.test/") && web.hist_n == 2, "it arrives as the second entry: %d", web.hist_n);
+	CHECK(!web_home_again(&web) && !strcmp(web.url, "http://asked.test/"), "another page in view is not replaced by the home page");
+	key(26, DESK_MOD_META);	/* Command-[ */
+	CHECK(!strcmp(web.url, "about:home") && link_named("http://second.test/") >= 0, "Back shows the home page with the bookmarks: %s", web.url);
+	web_close(&web);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3) return 2;
@@ -2664,6 +2706,7 @@ int main(int argc, char **argv)
 	test_select_edges();
 	test_files_edges();
 	test_together(argv[2]);
+	test_start_order();
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;
