@@ -1477,11 +1477,51 @@ static void destroy_client_window(Win *w)
 		    w->title, w->polls, w->poll_us / w->polls, w->poll_rows, w->page_polls, w->clean_polls, w->direct_rows);
 	uint8_t *buf = w->buf;
 	size_t size = w->buf_size;
+	void *sync = (void *)w->wm_sync;
+	if (w->holds)
+		LOG("window \"%s\": %u polls held for a window move or close, %u of them past %d ms",
+		    w->title, w->holds, w->holds_capped, WM_HOLD_MS);
+	if (w->poll_races)
+		LOG("window \"%s\": %u polls overlapped the start of a window call", w->title, w->poll_races);
 	if (w->cl)
 		w->cl->nwins--;
 	wm_destroy(w);
 	if (buf)
 		munmap(buf, size);
+	if (sync)
+		munmap(sync, 4096);
+}
+
+/* An app Mac's sync page (deskproto.h, struct desk_wm_sync): one sealed
+ * page, read-only here, written by macbox */
+static void sync_page(Client *c, Win *w)
+{
+	if (w->wm_sync) {
+		send_error(c, EBUSY, "the window has its sync page");
+		return;
+	}
+	int fd = memfd_create("desk-sync", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0 || ftruncate(fd, 4096) < 0 ||
+	    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+		send_error(c, errno, "memfd");
+		if (fd >= 0) close(fd);
+		return;
+	}
+	void *p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		send_error(c, errno, "mmap");
+		close(fd);
+		return;
+	}
+	struct desk_hdr r = { DESK_SYNC, sizeof r, w->id };
+	if (send_msg(c, &r, sizeof r, fd)) {
+		munmap(p, 4096);
+		close(fd);
+		return;
+	}
+	close(fd);
+	w->wm_sync = p;
+	VLOG("app %s: sync page", w->title);
 }
 
 static void client_gone(int slot)
@@ -2212,6 +2252,10 @@ static void client_message(int slot)
 			send_msg(c, (void *)cm, len, -1);
 		}
 		break;
+	case DESK_SYNC_WANT:
+		if (n == sizeof m.h && c->mac && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_APP))
+			sync_page(c, w);
+		break;
 	case DESK_CLIP_WANT:
 		c->clip.want = 1;
 		break;
@@ -2219,6 +2263,7 @@ static void client_message(int slot)
 	case DESK_SHAPE:
 		if (n == sizeof(struct desk_shape) && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_APP)) {
 			const struct desk_shape *shape = &m.shape;
+			w->shape_serial = shape->serial;	/* (also one not used: no hold for it) */
 			if (shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) break;
 			clip_quiet = 1;
 			wm_shape(w, shape);
