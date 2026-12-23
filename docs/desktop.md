@@ -774,8 +774,39 @@ side in `rtb_macbox.cpp` (`RtbDeskClip*`) and `video_desk.cpp`.
   **Edit > Show Clipboard** opens a window with the clipboard's text (the
   desktop's font is ASCII: other characters show as `?`), updated when the
   clipboard changes. Only clients with clipboard commands show them.
+* **A restricted client** (below) sets the clipboard under the Mac's
+  rule, and only one `TEXT` flavour (anything else gets
+  `EPROTONOSUPPORT`). It reads it with `CLIP_GET` only while its window is
+  in front and the user has pressed a key or a mouse button there since
+  it came to the front; otherwise it gets `EPERM`. It is not sent the
+  clipboard on activation.
 * `MACBOX_DESKTOP_CLIPBOARD=off` in macbox's environment keeps a Mac out
   of the shared clipboard.
+
+### Restricted clients
+
+The desktop runs as root and takes every client of the session's user at
+its word. A program that reads what strangers send can give most of that
+up: `DESK_RESTRICT` (a bare header; `desk_restrict()` in `deskc.c`) holds
+for the rest of the connection and cannot be taken back. Expedition sends
+it before it opens its window ([expedition.md](expedition.md),
+"Confinement"). The rules are in `desktop/src/restrict.h` (host test
+`test_clip.c`). After it the connection may:
+
+* open one window in its lifetime, with a frame and a title bar and only
+  the flags `ZOOM`, `GROW` and `TERMINAL`. So it has no raw input, no
+  polled buffer, no shape (an app Mac's frameless rectangles), no desktop
+  or Finder role, no Space of its own, and no second window that comes to
+  the front by itself;
+* send `DAMAGE`, `TITLE`, `EDIT` and `DESTROY` for that window;
+* use the clipboard as above.
+
+Every other message gets `ERROR` with `EPERM` and is logged (the first
+five, then every 100th): `OPEN`, `SELECT`, `SHAPE`, `PREVIEW`, `PALETTE`,
+`BOX_SETTINGS`, `BOX_ROUTE`, the panel, Dock and recent-item messages, the
+file dialog messages, `SYNC_WANT`, `DIRECT_STATE`, a second `HELLO`, and
+any type added later. The check is made on the message's type before
+anything else of it is read.
 
 ## 6. Monochrome and reduced palettes
 

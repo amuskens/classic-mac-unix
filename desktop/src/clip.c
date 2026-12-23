@@ -18,7 +18,15 @@
  *     over a newer one);
  *   - every client: at most CLIP_RATE sets a second, DESK_CLIP_MSG_MAX
  *     bytes, the flavour types TEXT, styl and PICT, each once;
- *   - the user's Linux programs (not in a Mac's box) read and set it freely.
+ *   - a client that restricted its connection (DESK_RESTRICT, restrict.h:
+ *     Expedition, which a web page may have taken over) sets it under the
+ *     Mac's rule, and only as plain text, so that nothing it puts there is
+ *     parsed as a picture or as styles by whoever pastes next; and it reads
+ *     it (DESK_CLIP_GET) only while its window is in front and the user has
+ *     pressed a key or a button there, which Command-V is. It is never
+ *     shown what the user copies while it is in the background;
+ *   - the user's other Linux programs (not in a Mac's box) read and set it
+ *     freely.
  */
 #include <errno.h>
 #include <stdlib.h>
@@ -82,9 +90,16 @@ int clip_check(const void *msg, size_t n)
 int clip_set(ClipPeer *p, const void *msg, size_t n, int front, uint32_t now)
 {
 	int err = clip_check(msg, n);
-	if (!err && p->is_mac && !(front && p->used) &&
+	if (!err && (p->is_mac || p->confined) && !(front && p->used) &&
 	    !(p->deactivated && (uint32_t)(now - p->deact_ms) < CLIP_GRACE_MS && p->deact_gen == gen))
 		err = EPERM;
+	if (!err && p->confined) {
+		const struct desk_clip *m = msg;
+		struct desk_flavor f = { 0, 0 };
+		if (m->count) memcpy(&f, (const uint8_t *)msg + sizeof *m, sizeof f);
+		if (m->count != 1 || f.type != DESK_CLIP_TEXT)
+			err = EPROTONOSUPPORT;
+	}
 	if (!err) {
 		if (p->rate_n == 0 || (uint32_t)(now - p->rate_ms) >= 1000) {
 			p->rate_ms = now;
@@ -116,9 +131,10 @@ int clip_set(ClipPeer *p, const void *msg, size_t n, int front, uint32_t now)
 	return 0;
 }
 
-int clip_may_read(const ClipPeer *p)
+int clip_may_read(const ClipPeer *p, int front)
 {
-	return !p->is_mac;
+	if (p->is_mac) return 0;
+	return !p->confined || (front && p->used);
 }
 
 int clip_activate(ClipPeer *p)
