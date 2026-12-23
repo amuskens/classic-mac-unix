@@ -45,7 +45,7 @@ static const char home_page[] =
 	"sheets give. It runs no scripts, so pages that are built by a script stay empty.</p>"
 	"<p><b>Keys:</b> Command-L address, Command-R reload, Command-[ back, Command-] forward, "
 	"Command-F find, Command-G find again, Command-D bookmark the page, Command-B bookmarks, "
-	"Command-U the page's source, Command-S save in Downloads. "
+	"Command-U the page's source, Command-S save in Downloads/Expedition. "
 	"Space and the arrows scroll, Esc stops. Drag across text to select it.</p>";
 
 /* ------------------------------------------------------------ geometry */
@@ -617,6 +617,8 @@ static int bookmark(Web *w)
 	return WEB_REDRAW | WEB_BOOKMARKS;
 }
 
+const char *web_home_notice;
+
 /* Expedition's own pages: about:home (the home page with the bookmarks),
  * about:bookmarks, about:blank. */
 static int show(Web *w, const char *url, const char *type, char *body, size_t n, int keep);
@@ -643,6 +645,16 @@ static int about(Web *w, const char *url)
 	}
 	page_start(&b);
 	page_add(&b, "%s", home_top);
+	if (web_home_notice) {
+		/* why Expedition is not confined, or has no network */
+		size_t size = strlen(web_home_notice) * 5 + 16;
+		char *notice = malloc(size);
+		if (notice) {
+			html_text(notice, size, web_home_notice);
+			page_add(&b, "<p><b>%s</b></p>", notice);
+			free(notice);
+		}
+	}
 	if (*web_bookmarks(w)) {
 		page_add(&b, "<h3>Bookmarks</h3>");
 		mark_list(w, &b, 0);
@@ -730,6 +742,13 @@ static int go(Web *w, const char *url, char *post, int at, int guessed)
 	snprintf(text, sizeof text, "Opening %.150s", url);
 	web_set_status(w, text);
 	return was | WEB_GO | WEB_REDRAW;
+}
+
+int web_home_again(Web *w)
+{
+	if (w->loading || strcmp(w->url, WEB_HOME) || w->hist_at < 0 || w->hist_at >= w->hist_n) return 0;
+	w->hist[w->hist_at].sy = w->sy;
+	return go(w, WEB_HOME, NULL, w->hist_at, 0);
 }
 
 int web_open(Web *w, const char *typed)

@@ -64,6 +64,8 @@ enum {
 	DESK_FILE_LAYOUT,	/* desk_file_layout: an application's customised dialog, before its
 				 * DESK_FILE_ASK (same id) and again whenever its items change */
 	DESK_SYNC_WANT,		/* desk_hdr: an app Mac asks for its window's sync page (DESK_SYNC) */
+	DESK_RESTRICT,		/* desk_hdr: from now on this connection has one plain window and the
+				 * clipboard, and nothing else (rules: restrict.h). There is no way back. */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */

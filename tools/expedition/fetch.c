@@ -8,16 +8,35 @@
  * standard output in the form web_fetch.c describes. With -p the body of
  * a POST is read from standard input (so that what a form holds is not on
  * a command line for others to read).
+ *
+ * This is the program that talks to servers nobody vouches for, with a
+ * TLS library and an HTTP library in it. Before it looks at its arguments
+ * it confines itself (confine_self below; docs/expedition.md,
+ * "Confinement"): what it is given after that, by a server or by an
+ * Expedition that a page has taken over, can make it fetch any address
+ * that is not this computer's own and rewrite its cookie jar, and no more.
+ *
+ *   expedition-fetch --confine-test [landlock|seccomp]
+ *
+ * applies that confinement and tries what must fail and what must work.
  */
+#define _GNU_SOURCE
 #include <curl/curl.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include "confine.h"
+#include "web_local.h"
 
 static CURL *curl;
 static int head_sent, secure;
 static char host[256];
+static int local_refused;	/* an address on this computer was asked for */
 
 static int out(const char *p, size_t n)
 {
@@ -85,6 +104,33 @@ static int on_ready(void *user, char *ip, char *local, int port, int lport)
 	return CURL_PREREQFUNC_OK;
 }
 
+/*
+ * Every socket libcurl connects, for the address itself and for each
+ * redirection: none to this computer or its own link (web_local.h),
+ * whatever name led there. The socket is not even made, so a page learns
+ * nothing about which ports are open here. EXPEDITION_LOCAL=1 in the
+ * environment Expedition was started with allows them, for someone who
+ * serves pages on this computer; a page cannot set it.
+ * (The resolver's own sockets do not come by here: the name server may
+ * well be local.)
+ */
+static curl_socket_t on_socket(void *user, curlsocktype purpose, struct curl_sockaddr *a)
+{
+	const char *allow = getenv("EXPEDITION_LOCAL");
+	int local = 1;
+	(void)user;
+	(void)purpose;
+	if (a->family == AF_INET && a->addrlen >= sizeof(struct sockaddr_in))
+		local = web_local_address(4, (const unsigned char *)&((struct sockaddr_in *)(void *)&a->addr)->sin_addr);
+	else if (a->family == AF_INET6 && a->addrlen >= sizeof(struct sockaddr_in6))
+		local = web_local_address(16, (const unsigned char *)&((struct sockaddr_in6 *)(void *)&a->addr)->sin6_addr);
+	if (local && !(allow && !strcmp(allow, "1"))) {
+		local_refused = 1;
+		return CURL_SOCKET_BAD;
+	}
+	return socket(a->family, a->socktype | SOCK_CLOEXEC, a->protocol);
+}
+
 static void set_host(const char *url)
 {
 	const char *p = strstr(url, "://");
@@ -101,6 +147,14 @@ static void set_host(const char *url)
 static void fail(CURLcode code, const char *detail)
 {
 	char why[600];
+	if (local_refused && code == CURLE_COULDNT_CONNECT) {
+		snprintf(why, sizeof why, "%s is an address of this computer itself, and Expedition opens none of those: a page "
+			 "could otherwise reach programs that listen only to this computer. Starting Expedition with "
+			 "EXPEDITION_LOCAL=1 allows them.", host);
+		line("error", why);
+		out("\n", 1);
+		return;
+	}
 	switch (code) {
 	case CURLE_COULDNT_RESOLVE_HOST:
 		snprintf(why, sizeof why, "No server named %s could be found. Check the address and the network.", host);
@@ -131,6 +185,257 @@ static void fail(CURLcode code, const char *detail)
 	out("\n", 1);
 }
 
+/* ------------------------------------------------------- confinement */
+
+#ifdef CONFINE_BUILT
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/ptrace.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include "web_policy.h"
+#include "confine_test.h"
+
+static const ConfineCall helper_calls[] = { POLICY_HELPER };
+
+/*
+ * Landlock: the certificates, the resolver's two files and the kernel's
+ * random numbers may be read; files may be read, written, made, replaced
+ * and removed in the cookie jar's folder; nothing may be run; no TCP port
+ * may be bound; no signal reaches a process outside. The rules are made
+ * before the arguments are looked at and do not depend on them: a jar
+ * named with -j somewhere else is simply not readable or writable.
+ * seccomp: the calls in web_policy.h.
+ */
+static int confine_self(int layers)
+{
+	if (confine_check(layers)) return -1;
+	if (layers & CONFINE_LANDLOCK) {
+		ConfineRules rules;
+		const char *home = getenv("HOME");
+		if (confine_rules(&rules, 1)) return -1;
+		/* root's files: /etc/resolv.conf may be a link */
+		confine_allow(&rules, -1, WEB_CA_FILE, CONFINE_READ_FILE, 1);
+		confine_allow(&rules, -1, "/etc/resolv.conf", CONFINE_READ_FILE, 1);
+		confine_allow(&rules, -1, "/etc/hosts", CONFINE_READ_FILE, 1);
+		confine_allow(&rules, -1, "/dev/urandom", CONFINE_READ_FILE, 1);
+		/* the user's: never through a link */
+		int dir = home && home[0] == '/' ? open(home, O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;
+		if (dir >= 0) {
+			confine_allow(&rules, dir, WEB_COOKIE_DIR, CONFINE_READ_FILE | CONFINE_WRITE_FILE | CONFINE_MAKE_REG |
+				      CONFINE_REMOVE_FILE | CONFINE_TRUNCATE, 0);
+			close(dir);
+		}
+		if (confine_restrict(&rules)) return -1;
+	}
+	if ((layers & CONFINE_SECCOMP) && confine_calls(helper_calls, sizeof helper_calls / sizeof helper_calls[0], "expedition-fetch"))
+		return -1;
+	return 0;
+}
+
+extern char **environ;
+
+static int confine_test_child(int layers, const char *home, pid_t parent)
+{
+	int landlock = layers & CONFINE_LANDLOCK, seccomp = layers & CONFINE_SECCOMP;
+	char path[600], other[600];
+	int abi = confine_landlock_abi();
+	long t0 = now_ms();
+	if (confine_self(layers)) {
+		say("FAIL: the helper could not confine itself: %s", confine_why);
+		return 1;
+	}
+	say("INFO: the helper confined itself in %ld ms (the kernel's Landlock is version %d)", now_ms() - t0, abi);
+	if (landlock) {
+		snprintf(path, sizeof path, "%s/.confine-test-new", home);
+		refused(put_file(path, "x", O_CREAT | O_EXCL, 0600), "making a new dot file in the home folder");
+		snprintf(path, sizeof path, "%s/.confine-test-rc", home);
+		refused(put_file(path, "x", O_APPEND, 0), "writing to a dot file in the home folder (as ~/.profile is)");
+		refused(get_file(path), "reading a dot file in the home folder");
+		snprintf(path, sizeof path, "%s/.profile", home);
+		if (!access(path, F_OK)) refused(open(path, O_WRONLY | O_APPEND), "opening ~/.profile itself for writing");
+		snprintf(path, sizeof path, "%s/.ssh/confine-test", home);
+		refused(get_file(path), "reading a file in ~/.ssh");
+		refused(get_file("/etc/shadow"), "reading /etc/shadow");
+		refused(get_file("/etc/passwd"), "reading /etc/passwd");
+		snprintf(path, sizeof path, "%s/Documents/confine-test.txt", home);
+		refused(get_file(path), "reading a file in ~/Documents");
+		snprintf(path, sizeof path, "%s/Downloads/confine-test.html", home);
+		refused(put_file(path, "x", O_CREAT | O_EXCL, 0644), "making a file in ~/Downloads");
+		snprintf(path, sizeof path, "%s/.config/expedition/confine-test", home);
+		refused(put_file(path, "x", O_CREAT | O_EXCL, 0644), "making a file beside the bookmarks");
+	}
+	refused(kill(parent, 0), "a signal to the process that started this one");
+	refused(kill(1, 0), "kill(1, 0)");
+	refused(ptrace(PTRACE_SEIZE, parent, 0, 0), "ptrace of the process that started this one");
+	snprintf(path, sizeof path, "%s/" WEB_COOKIE_DIR "/confine-test-link", home);
+	refused(symlink("/etc/passwd", path), "making a symbolic link beside the cookie jar");
+	snprintf(path, sizeof path, "%s/" WEB_COOKIE_DIR "/confine-test-folder", home);
+	refused(mkdir(path, 0700), "making a folder beside the cookie jar");
+	if (seccomp) {
+		long args[3] = { AF_INET, SOCK_DGRAM, 0 };
+		refused(socket(AF_UNIX, SOCK_STREAM, 0), "socket(AF_UNIX)");
+		refused(syscall(SYS_socketcall, 1 /* socket */, args), "a socket through the socketcall multiplexer");
+		long pid = syscall(SYS_fork);
+		if (!pid) _exit(0);
+		refused(pid, "fork");
+		snprintf(path, sizeof path, "%s/" WEB_COOKIE_DIR "/confine-test-program", home);
+		int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0755);
+		refused(fd, "making an executable file beside the cookie jar");
+		if (fd >= 0) close(fd), unlink(path);
+		refused(chmod(path, 0777), "chmod");
+		/* fcntl: a descriptor's flags, and not who is signalled about it */
+		allowed(fcntl(1, F_GETFL), "fcntl(F_GETFL)");
+		refused(fcntl(1, F_SETOWN, parent), "fcntl(F_SETOWN), which names a process to be signalled");
+		refused(fcntl(1, F_SETSIG, 9), "fcntl(F_SETSIG), which names the signal");
+	}
+	/* (were it to work, the shell's exit status 97 tells the parent) */
+	char *sh[] = { "sh", "-c", "exit 97", NULL };
+	refused(execve("/bin/sh", sh, environ), "execve of /bin/sh");
+
+	/* What a fetch needs. Nothing listens on port 1 of this computer:
+	 * "refused" by that port is the answer of a connection that was let
+	 * through. */
+	struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(1), .sin_addr = { htonl(INADDR_LOOPBACK) } };
+	struct sockaddr_in any = { .sin_family = AF_INET, .sin_addr = { htonl(INADDR_LOOPBACK) } };
+	int s = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
+	allowed(s, "socket(AF_INET) for TCP");
+	allowed(u, "socket(AF_INET) for UDP");
+	if (landlock) refused(bind(s, (struct sockaddr *)&any, sizeof any), "binding a TCP port");
+	if (seccomp) refused(listen(s, 1), "listen");
+	allowed(connect(s, (struct sockaddr *)&to, sizeof to) && errno != ECONNREFUSED ? -1 : 0, "connecting by TCP (to a port nobody listens on)");
+	allowed(bind(u, (struct sockaddr *)&any, sizeof any), "binding a UDP port, as the resolver does");
+	close(s);
+	close(u);
+	if (access(WEB_CA_FILE, F_OK) && errno == ENOENT) say("SKIP: there is no " WEB_CA_FILE);
+	else allowed(get_file(WEB_CA_FILE) > 0 ? 0 : -1, "reading the certificates");
+	if (access("/etc/resolv.conf", F_OK) && errno == ENOENT) say("SKIP: there is no /etc/resolv.conf");
+	else allowed(get_file("/etc/resolv.conf"), "reading /etc/resolv.conf");
+	/* as libcurl writes the jar: a new file that takes the old one's place */
+	snprintf(path, sizeof path, "%s/" WEB_COOKIE_DIR "/confine-test.tmp", home);
+	snprintf(other, sizeof other, "%s/" WEB_COOKIE_DIR "/confine-test", home);
+	allowed(put_file(path, "x", O_CREAT | O_EXCL, 0600) || rename(path, other) ? -1 : 0, "writing a new cookie jar and putting it in the old one's place");
+	allowed(get_file(other) == 1 ? 0 : -1, "reading it back");
+	if (seccomp) say("INFO: %d system calls were refused in all (the tests above ask for some)", confine_refused());
+	return test_bad;
+}
+
+/* This program itself, run as Expedition runs it, for an address on this
+ * computer where nothing listens: what it answers must hold expect. */
+static void test_address(const char *self, const char *local, const char *expect, const char *what)
+{
+	char reply[1200];
+	int fds[2], status = 0;
+	size_t n = 0;
+	if (pipe(fds)) {
+		say("FAIL: no pipe for the test");
+		test_bad++;
+		return;
+	}
+	pid_t pid = fork();
+	if (!pid) {
+		if (local) setenv("EXPEDITION_LOCAL", local, 1);
+		else unsetenv("EXPEDITION_LOCAL");
+		dup2(fds[1], 1);
+		close(fds[0]);
+		close(fds[1]);
+		execl("/proc/self/exe", self, "http://127.0.0.1:1/", (char *)NULL);
+		_exit(127);
+	}
+	close(fds[1]);
+	for (ssize_t r; n < sizeof reply - 1 && (r = read(fds[0], reply + n, sizeof reply - 1 - n)) > 0; n += (size_t)r) ;
+	close(fds[0]);
+	reply[n] = 0;
+	if (pid > 0) waitpid(pid, &status, 0);
+	char *error = strstr(reply, "error ");
+	if (error) error[strcspn(error, "\n")] = 0;
+	if (error && strstr(error, expect)) say("PASS: %s: %s", what, error + 6);
+	else say("FAIL: %s: it answered \"%.300s\"", what, error ? error : reply), test_bad++;
+}
+
+static int confine_test(int argc, char **argv)
+{
+	const char *home = getenv("HOME"), *off = getenv("EXPEDITION_NOSANDBOX");
+	int layers = CONFINE_ALL, status = 0;
+	char path[600];
+	if (argc > 2 && !strcmp(argv[2], "landlock")) layers = CONFINE_LANDLOCK;
+	else if (argc > 2 && !strcmp(argv[2], "seccomp")) layers = CONFINE_SECCOMP;
+	else if (argc > 2) {
+		say("usage: expedition-fetch --confine-test [landlock|seccomp]");
+		return 2;
+	}
+	if ((off && !strcmp(off, "1")) || !home || home[0] != '/' || strlen(home) > 400) {
+		say("FAIL: %s", home ? "EXPEDITION_NOSANDBOX is set: there is nothing to test" : "there is no home folder");
+		return 1;
+	}
+	say("The confinement of Expedition's network helper, %s",
+	    layers == CONFINE_ALL ? "both layers" : layers == CONFINE_LANDLOCK ? "Landlock alone" : "seccomp alone");
+	/* What the tests reach for: made here, outside, and removed after. */
+	static const char *const folders[] = { ".ssh", "Documents", "Downloads", ".config", ".config/expedition", WEB_COOKIE_DIR };
+	static const char *const files[] = { ".confine-test-rc", ".ssh/confine-test", "Documents/confine-test.txt", WEB_COOKIE_DIR "/confine-test" };
+	int made[6];
+	for (int i = 0; i < 6; i++) {
+		snprintf(path, sizeof path, "%s/%s", home, folders[i]);
+		made[i] = !mkdir(path, i < 3 && i != 0 ? 0755 : 0700);
+	}
+	for (int i = 0; i < 4; i++) {
+		snprintf(path, sizeof path, "%s/%s", home, files[i]);
+		if (put_file(path, "secret", O_CREAT | O_TRUNC, 0600)) {
+			say("FAIL: the test's own file %s could not be made (%s)", path, strerror(errno));
+			return 1;
+		}
+	}
+	pid_t self = getpid(), pid = fork();
+	if (!pid) {
+		int bad = confine_test_child(layers, home, self);
+		_exit(bad > 90 ? 90 : bad);
+	}
+	int bad = pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status);
+	if (pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 97) say("FAIL: the confined helper ran /bin/sh");
+	else if (pid > 0 && !WIFEXITED(status)) say("FAIL: the confined helper ended on signal %d", WTERMSIG(status));
+	/* The helper whole, confined as it confines itself: no page reaches
+	 * this computer's own addresses, and the user's switch lets it. */
+	if (layers == CONFINE_ALL) {
+		test_address(argv[0], NULL, "this computer itself", "an address on this computer is refused");
+		test_address(argv[0], "1", "did not answer", "with EXPEDITION_LOCAL=1 it is tried");
+		bad |= test_bad != 0;
+	}
+	for (int i = 0; i < 4; i++) {
+		snprintf(path, sizeof path, "%s/%s", home, files[i]);
+		unlink(path);
+	}
+	snprintf(path, sizeof path, "%s/.confine-test-new", home);
+	unlink(path);
+	snprintf(path, sizeof path, "%s/.config/expedition/confine-test", home);
+	unlink(path);
+	snprintf(path, sizeof path, "%s/Downloads/confine-test.html", home);
+	unlink(path);
+	for (int i = 5; i >= 0; i--) {
+		snprintf(path, sizeof path, "%s/%s", home, folders[i]);
+		if (made[i]) rmdir(path);
+	}
+	say(bad ? "RESULT: FAILED" : "RESULT: all passed");
+	return bad;
+}
+
+#else /* another kind of computer: there is nothing to apply */
+
+static int confine_self(int layers)
+{
+	return confine_check(layers);
+}
+
+static int confine_test(int argc, char **argv)
+{
+	(void)argc;
+	(void)argv;
+	printf("FAIL: this build of the helper has no confinement to test\n");
+	return 1;
+}
+
+#endif
+
 int main(int argc, char **argv)
 {
 	const char *accept = "text/html,application/xhtml+xml,text/plain;q=0.9,image/png,image/jpeg,image/gif,*/*;q=0.5";
@@ -138,6 +443,19 @@ int main(int argc, char **argv)
 	int post = 0, opt;
 	char errbuf[CURL_ERROR_SIZE] = "", header[400], *body = NULL;
 	size_t body_n = 0;
+	const char *unconfined = getenv("EXPEDITION_NOSANDBOX");
+	if (argc > 1 && !strcmp(argv[1], "--confine-test")) return confine_test(argc, argv);
+	/* First of all, and for good. If it cannot be done nothing is
+	 * fetched, unless the user asked for that with EXPEDITION_NOSANDBOX=1
+	 * (which an Expedition that confines itself never passes on: its
+	 * starter keeps the environment it began with). */
+	if (!(unconfined && !strcmp(unconfined, "1")) && confine_self(CONFINE_ALL)) {
+		snprintf(header, sizeof header, "The part of Expedition that reaches the network could not confine itself (%s), "
+			 "so it fetched nothing. EXPEDITION_NOSANDBOX=1 runs it unconfined.", confine_why);
+		line("error", header);
+		out("\n", 1);
+		return 1;
+	}
 	while ((opt = getopt(argc, argv, "a:j:p")) != -1) {
 		if (opt == 'a') accept = optarg;
 		else if (opt == 'j') jar = optarg;
@@ -194,6 +512,7 @@ int main(int argc, char **argv)
 	curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, on_debug);
 	curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
 	curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, on_ready);
+	curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, on_socket);
 	if (jar) {
 		curl_easy_setopt(curl, CURLOPT_COOKIEFILE, jar);
 		curl_easy_setopt(curl, CURLOPT_COOKIEJAR, jar);

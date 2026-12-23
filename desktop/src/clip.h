@@ -15,6 +15,7 @@
 
 typedef struct ClipPeer {
 	int is_mac;		/* a Mac: never reads; sets only while in front */
+	int confined;		/* sent DESK_RESTRICT: reads and sets only while in front and used */
 	int want;		/* sent DESK_CLIP_WANT */
 	uint32_t got_gen;	/* the generation it has (it set it, or was sent it) */
 	int used;		/* the user pressed a key or button in its front window */
@@ -33,13 +34,16 @@ int clip_check(const void *msg, size_t n);
 struct desk_clip *clip_text_packet(const char *text, size_t n);
 
 /* A client sets the clipboard. front: one of its windows is the front
- * window. 0, or EPERM (a Mac in the background, or in front without the
- * user's key or click since it came there), EBUSY (rate), or what
- * clip_check says. On success the clipboard's generation goes up. */
+ * window. 0, or EPERM (a Mac or a confined client in the background, or in
+ * front without the user's key or click since it came there), EBUSY
+ * (rate), EPROTONOSUPPORT (a confined client with more than plain text),
+ * or what clip_check says. On success the clipboard's generation goes up. */
 int clip_set(ClipPeer *p, const void *msg, size_t n, int front, uint32_t now_ms);
 
-/* May this client read the clipboard (DESK_CLIP_GET)? Macs may not. */
-int clip_may_read(const ClipPeer *p);
+/* May this client read the clipboard (DESK_CLIP_GET)? Macs may not. A
+ * confined client may while one of its windows is in front and the user
+ * has pressed a key or a button there since it came to the front. */
+int clip_may_read(const ClipPeer *p, int front);
 
 /* Its window came to the front by the user's action: should it be sent the
  * clipboard now? (it asked for it, does not have this generation, and the

@@ -791,8 +791,51 @@ side in `rtb_macbox.cpp` (`RtbDeskClip*`) and `video_desk.cpp`.
   **Edit > Show Clipboard** opens a window with the clipboard's text (the
   desktop's font is ASCII: other characters show as `?`), updated when the
   clipboard changes. Only clients with clipboard commands show them.
+* **A restricted client** (below) sets the clipboard under the Mac's
+  rule, and only one `TEXT` flavour (anything else gets
+  `EPROTONOSUPPORT`). It reads it with `CLIP_GET` only while its window is
+  in front and the user has pressed a key or a mouse button there since
+  it came to the front; otherwise it gets `EPERM`. It is not sent the
+  clipboard on activation.
 * `MACBOX_DESKTOP_CLIPBOARD=off` in macbox's environment keeps a Mac out
   of the shared clipboard.
+
+### Restricted clients
+
+The desktop runs as root and takes every client of the session's user at
+its word. A program that reads what strangers send can give most of that
+up: `DESK_RESTRICT` (a bare header; `desk_restrict()` in `deskc.c`) holds
+for the rest of the connection and cannot be taken back. Expedition sends
+it before it opens its window ([expedition.md](expedition.md),
+"Confinement"). The rules are in `desktop/src/restrict.h` (host test
+`test_clip.c`). After it the connection may:
+
+* open one window in its lifetime, with a frame and a title bar and only
+  the flags `ZOOM`, `GROW`, `TERMINAL` and `BROWSER` (the last two say
+  which Dock tile the window belongs to). So it has no raw input, no
+  polled buffer, no shape (an app Mac's frameless rectangles), no desktop
+  or Finder role, no Space of its own, and no second window that comes to
+  the front by itself;
+* send `DAMAGE`, `TITLE`, `EDIT` and `DESTROY` for that window;
+* use the clipboard as above.
+
+Every other message gets `ERROR` with `EPERM` and is logged: `OPEN`,
+`SELECT`, `SHAPE`, `PREVIEW`, `PALETTE`, `BOX_SETTINGS`, `BOX_ROUTE`, the
+panel, Dock and recent-item messages, the file dialog messages,
+`SYNC_WANT`, `DIRECT_STATE`, a second `HELLO`, and any type added later.
+The check is made on the message's type before anything else of it is
+read.
+
+A restricted client's own code sends none of these, so one that does has
+been taken over. After eight refused messages (`DESK_RESTRICT_REFUSALS`;
+a window it may not have counts too) the desktop answers the last one,
+closes the connection and removes the window, and logs that once. The log
+is in `/run`, which is memory, and without this a client could fill it.
+The clipboard's refusals do not count: they depend on timing (the window
+had just lost the front, too many sets in a second) and can meet a client
+that does nothing wrong. Of those the desktop logs the first five and
+then the 100th, the 1000th and so on, at most thirteen lines for one
+connection.
 
 ## 6. Monochrome and reduced palettes
 
@@ -1173,7 +1216,10 @@ Archives, disk images and applications retain their own launch actions.
   Pictures, word processor documents and PDFs that [Preview](preview.md)
   can read open in Preview, whatever their size. Web pages (`.html` and
   `.htm` files with no Mac type) open in [Expedition](expedition.md),
-  whatever their size; their kind is HTML document. A Mac `TEXT` file stays
+  whatever their size; their kind is HTML document. Expedition is confined
+  and reads that file and, in most places, the folder it is in, but no
+  hidden file and nothing from the Trash
+  ([expedition.md](expedition.md), "Local files"). A Mac `TEXT` file stays
   text whatever its name: a page saved on a classic Mac is usually MacRoman
   with CR line ends, which Expedition does not read, so it opens like other
   `TEXT` files. Other small files open in Text Viewer, which shows the

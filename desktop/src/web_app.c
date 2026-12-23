@@ -6,16 +6,17 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <sys/stat.h>
 #include "clip.h"
 #include "deskc.h"
 #include "web.h"
+#include "web_confine.h"
 #include "wm.h"
 
 /* A quarter of what is free, so that a Mac started next still fits. */
@@ -60,15 +61,31 @@ static void paste(void)
 	free(buf);
 }
 
-/* ~/.config/expedition/NAME, making the folders only the user can read. */
+/* The folders Expedition writes in, made at the start: once it is confined
+ * it can make files in them and no folders anywhere. ~/.config/expedition
+ * only the user can read. */
+static void make_folders(void)
+{
+	char path[480];
+	const char *home = getenv("HOME");
+	if (!home || home[0] != '/' || strlen(home) > 400) return;
+	snprintf(path, sizeof path, "%s/.config", home);
+	mkdir(path, 0700);
+	snprintf(path, sizeof path, "%s/.config/expedition", home);
+	mkdir(path, 0700);
+	snprintf(path, sizeof path, "%s/Downloads", home);
+	mkdir(path, 0755);
+	/* A folder of its own there: the one place of the user's it can read
+	 * and write, so that it reaches no download of another program. */
+	snprintf(path, sizeof path, "%s/" WEB_SAVE_DIR, home);
+	mkdir(path, 0755);
+}
+
+/* ~/.config/expedition/NAME */
 static int config_path(char *path, size_t size, const char *name)
 {
 	const char *home = getenv("HOME");
 	if (!home || home[0] != '/' || strlen(home) > 400) return -1;
-	snprintf(path, size, "%s/.config", home);
-	mkdir(path, 0700);
-	snprintf(path, size, "%s/.config/expedition", home);
-	if (mkdir(path, 0700) && errno != EEXIST) return -1;
 	snprintf(path, size, "%s/.config/expedition/%s", home, name);
 	return 0;
 }
@@ -78,9 +95,13 @@ static int config_path(char *path, size_t size, const char *name)
 static int bookmarks_part;
 enum { BOOKMARKS_MAX = 256 << 10 };
 
+/* Not read, and not written over, when Expedition should be confined and
+ * is not: a page that took over an earlier run could have written the
+ * file. */
 static void load_bookmarks(void)
 {
 	char path[512];
+	if (web_confine_state() == WEB_CONFINE_FAILED) return;
 	if (config_path(path, sizeof path, "bookmarks")) return;
 	FILE *f = fopen(path, "r");
 	if (!f) return;
@@ -107,6 +128,10 @@ static void load_bookmarks(void)
 static void save_bookmarks(void)
 {
 	char path[512], tmp[540];
+	if (web_confine_state() == WEB_CONFINE_FAILED) {
+		web_set_status(&web, "Bookmarks are neither read nor kept while Expedition is not confined.");
+		return;
+	}
 	if (bookmarks_part) {
 		web_set_status(&web, "The bookmarks file is too large to be written again: the change lasts until Expedition quits.");
 		return;
@@ -123,7 +148,8 @@ static void save_bookmarks(void)
 	rename(tmp, path);
 }
 
-/* The page in view, into ~/Downloads under a name not yet taken there. */
+/* The page in view, into Expedition's folder in ~/Downloads under a name
+ * not yet taken there. */
 static void save_page(void)
 {
 	char name[96], dir[480], path[640], text[sizeof web.status];
@@ -135,8 +161,7 @@ static void save_page(void)
 		web_set_status(&web, "There is no home folder to save in.");
 		return;
 	}
-	snprintf(dir, sizeof dir, "%s/Downloads", home);
-	mkdir(dir, 0755);
+	snprintf(dir, sizeof dir, "%s/" WEB_SAVE_DIR, home);
 	const char *dot = strrchr(name, '.');
 	int stem = dot && dot != name ? (int)(dot - name) : (int)strlen(name);
 	int fd = -1;
@@ -147,7 +172,7 @@ static void save_page(void)
 		if (fd < 0 && errno != EEXIST) break;
 	}
 	if (fd < 0) {
-		snprintf(text, sizeof text, "Could not save in Downloads: %s.", strerror(errno));
+		snprintf(text, sizeof text, "Could not save in Downloads/Expedition: %s.", strerror(errno));
 		web_set_status(&web, text);
 		return;
 	}
@@ -162,7 +187,7 @@ static void save_page(void)
 		web_set_status(&web, "Could not save: the disk may be full.");
 		return;
 	}
-	snprintf(text, sizeof text, "Saved in Downloads as \"%.100s\".", strrchr(path, '/') + 1);
+	snprintf(text, sizeof text, "Saved in Downloads/Expedition as \"%.100s\".", strrchr(path, '/') + 1);
 	web_set_status(&web, text);
 }
 
@@ -274,12 +299,38 @@ static int progress(void)
 	return 1;
 }
 
+/* A file named on the command line, as an address: a name that is not an
+ * address but is a file here, wherever the program was started. Finder
+ * opens web pages so. It is that file, whatever its name would mean in an
+ * address (a '?', a '#', a '%'): web_url_file escapes them. */
+static const char *named_file(const char *arg, char *url, size_t size)
+{
+	char real[PATH_MAX];
+	struct stat st;
+	if (strstr(arg, "://") || !strncmp(arg, "about:", 6) || !strncmp(arg, "view-source:", 12)) return arg;
+	if (stat(arg, &st) || !S_ISREG(st.st_mode) || !realpath(arg, real) || web_url_file(real, url, size)) return arg;
+	return url;
+}
+
 int desk_web_main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "--confine-test")) return web_confine_test(argc, argv);
 	signal(SIGUSR1, SIG_IGN);
 	signal(SIGPIPE, SIG_IGN);
+	/* Confinement, part one (web_confine.c): the terminal it was started
+	 * from is let go, and the process that will start the network helper
+	 * is made, while this one has nothing for it to inherit. */
+	web_confine_descriptors();
+	make_folders();
+	web_fetch_init();
+	web_confine_start(web_fetch_helper(), web_fetch_jar());
+	web_home_notice = web_confine_notice();
 	DeskConn c;
 	if (desk_connect(&c, WEB_NAME) < 0) return 1;
+	/* The desktop is root and does much for its clients. This one gives
+	 * up all of that but one window and the clipboard while it is in
+	 * front (restrict.h), before it opens the window. */
+	if (desk_restrict(&c) < 0) return 1;
 	palette_init();
 	desk_appearance_events = 1;
 	int w = c.screen_w - 16, h = c.screen_h - c.menubar_h - TITLE_H - 50;
@@ -289,21 +340,32 @@ int desk_web_main(int argc, char **argv)
 	if (!win) return 1;
 	Surface *s = &win->s;
 	web_init(&web, memory_budget());
-	load_bookmarks();
 	web_resize(&web, w, h);
 	int flags = WEB_REDRAW | WEB_TITLE;
+	char first[WEB_URL_MAX], path[WEB_URL_MAX];
+	const char *file = NULL;
 	if (argc > 1) {
-		/* A file named on the command line (Finder opens web pages so)
-		 * is that file, whatever its name would mean in an address. */
-		char url[WEB_URL_MAX];
-		const char *addr = argv[1];
-		struct stat st;
-		char *real = !strstr(argv[1], "://") && !stat(argv[1], &st) && S_ISREG(st.st_mode) ?
-		             realpath(argv[1], NULL) : NULL;
-		if (real && !web_url_file(real, url, sizeof url)) addr = url;
-		free(real);
-		flags |= web_open(&web, addr);
+		const char *address = named_file(argv[1], first, sizeof first);
+		flags |= web_open(&web, address);
+		/* The file as it was named, links and all: web_confine() decides
+		 * from that how much of its folder may be read. */
+		if (address == first) file = argv[1];
+		else if ((flags & WEB_GO) && web_url_scheme(web.req.url) == WEB_FILE && !web_file_path(web.req.url, path, sizeof path)) file = path;
 	}
+	/* Part two, before anything is read that this program may have
+	 * written when it last ran or that a server sends: this process. From
+	 * here on it has the folders it was left and the two sockets it holds.
+	 * The bookmarks come after: a page that took an earlier Expedition
+	 * over could have written that file. */
+	int unconfined = web_confine(file, web.budget) != WEB_CONFINED && web_confine_notice();
+	if (unconfined) web_home_notice = web_confine_notice();
+	load_bookmarks();
+	/* web_init made the home page before either of these was known: the
+	 * one in view is made again, so that the first home page lists the
+	 * bookmarks and says why Expedition is not confined. Not while the
+	 * page asked for on the command line is on its way. */
+	flags |= web_home_again(&web);
+	if (unconfined && !(flags & WEB_GO)) web_set_status(&web, "Expedition is not confined: see the home page.");
 	unsigned edit = ~0u;
 	char title[DESK_TITLE_LEN] = "";
 	Rect damage = rect_make(0, 0, 0, 0);

@@ -59,6 +59,7 @@
 #include "filedialog.h"
 #include "grants.h"
 #include "route.h"
+#include "restrict.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
 
@@ -80,6 +81,9 @@ typedef struct Client {
 	char name[32];
 	int nwins;
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
+	int restricted;		/* sent DESK_RESTRICT (restrict.h): for good */
+	int opened;		/* windows it has ever opened */
+	unsigned restrict_refused;
 	int verified_mac, manage_nice, launch_nice, applied_nice, policy;
 	int was_front, was_exclusive, was_full, was_playing, on_sound_rung;
 	/* The sound rung (mac_priority.h): until when desk counts the Mac as
@@ -1636,6 +1640,31 @@ static int collect_pages(Win *w, uint32_t *bits)
 	return n;
 }
 
+/* A restricted connection asked for what it gave up (restrict.h). Its own
+ * code never does, so after a few the connection is closed: every refusal
+ * is a line in the log, and the log is kept in memory. The caller looks
+ * at restrict_spent() once it is done with the message. */
+static void restrict_refuse(Client *c, unsigned type, const char *why)
+{
+	c->restrict_refused++;
+	LOG("refused message %u from %s (pid %d), which restricted its connection: %s (%u refused)",
+	    type, c->name, (int)c->pid, why, c->restrict_refused);
+	send_error(c, EPERM, "restricted");
+}
+
+/* Has the restricted client in this slot been refused once too often? Then
+ * it is gone when this returns 1, its window with it. */
+static int restrict_spent(int slot)
+{
+	Client *c = clients[slot];
+	if (!c->restricted || !desk_restrict_drop(c->restrict_refused))
+		return 0;
+	LOG("closed the connection of %s (pid %d): it restricted itself and then sent %u messages it may not send",
+	    c->name, (int)c->pid, c->restrict_refused);
+	client_gone(slot);
+	return 1;
+}
+
 static void new_window(Client *c, struct desk_new_window *m)
 {
 	int w = m->w, h = m->h_;
@@ -1646,6 +1675,14 @@ static void new_window(Client *c, struct desk_new_window *m)
 	 * another window (with several Macs on the desktop, sandbox.md 3) */
 	if (c->mac) {
 		send_error(c, EPERM, "a Mac has one window");
+		return;
+	}
+	/* A client that restricted itself (Expedition, which a page may have
+	 * taken over) has one framed window for as long as it is connected:
+	 * no frameless or raw window, and no second one that comes to the
+	 * front by itself and takes the keys meant for another window. */
+	if (c->restricted && !desk_restrict_window(m->flags, c->opened)) {
+		restrict_refuse(c, DESK_NEW_WINDOW, c->opened ? "it has had its one window" : "not a window it may have");
 		return;
 	}
 	int dedicated = m->flags & DESK_WF_SPACE;
@@ -1736,6 +1773,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	win->buf_size = size;
 	if (use_dirty_pages && (flags & DESK_WF_POLL)) win->dirty_pages = collect_pages;
 	c->nwins++;
+	c->opened++;
 	if (flags & DESK_WF_RAW)
 		c->mac = 1;
 	mac_priority_init(c, flags);
@@ -1800,12 +1838,13 @@ static void clip_message_in(Client *c, const void *msg, size_t n)
 {
 	int err = clip_set(&c->clip, msg, n, client_front(c), now_ms());
 	if (err) {
-		/* log the first refusals of each client, then every 100th */
-		if (c->clip.refused <= 5 || c->clip.refused % 100 == 0)
+		/* log the first refusals of each client, then every 100th; of a
+		 * restricted one, which a page may drive, ever fewer */
+		if (c->clip.confined ? desk_restrict_logs(c->clip.refused) : c->clip.refused <= 5 || c->clip.refused % 100 == 0)
 			LOG("refused the clipboard from %s (pid %d%s): %s (%u refused)", c->name, c->pid,
-			    c->clip.is_mac ? ", a Mac" : "",
+			    c->clip.is_mac ? ", a Mac" : c->clip.confined ? ", restricted" : "",
 			    err == EPERM ? "its window is not in front" : err == EBUSY ? "too often" :
-			    err == EMSGSIZE ? "too large" : err == EPROTONOSUPPORT ? "unknown type" : "malformed",
+			    err == EMSGSIZE ? "too large" : err == EPROTONOSUPPORT ? "a type it may not set" : "malformed",
 			    c->clip.refused);
 		send_error(c, err, "clipboard refused");
 		return;
@@ -2198,8 +2237,21 @@ static void client_message(int slot)
 	}
 	if (n < (ssize_t)sizeof m.h || m.h.len != n)
 		return;
+	/* Before anything of the message is looked at: this process is root. */
+	if (c->restricted && !desk_restrict_may(m.h.type)) {
+		restrict_refuse(c, m.h.type, "not a message it may send");
+		restrict_spent(slot);
+		return;
+	}
 	Win *w;
 	switch (m.h.type) {
+	case DESK_RESTRICT:
+		if (n == sizeof m.h && !c->restricted) {
+			c->restricted = c->clip.confined = 1;
+			c->clip.want = 0;
+			LOG("client %s (pid %d) restricted its connection", c->name, (int)c->pid);
+		}
+		break;
 	case DESK_HELLO:
 		if (n < (ssize_t)sizeof m.hello)
 			break;
@@ -2243,6 +2295,9 @@ static void client_message(int slot)
 	case DESK_NEW_WINDOW:
 		if (n >= (ssize_t)sizeof m.nw)
 			new_window(c, &m.nw);
+		/* (a window it may not have counts as well) */
+		if (restrict_spent(slot))
+			return;
 		break;
 	case DESK_CONTEXT:
 		if (n == sizeof m.context && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_FINDER))
@@ -2302,7 +2357,13 @@ static void client_message(int slot)
 		clip_message_in(c, &m, n);
 		break;
 	case DESK_CLIP_GET:
-		if (!clip_may_read(&c->clip)) {
+		if (c->clip.confined && !clip_may_read(&c->clip, client_front(c))) {
+			if (desk_restrict_logs(++c->clip.refused))
+				LOG("refused to show the clipboard to %s (pid %d), which restricted its connection: its "
+				    "window is not in front, or the user has not used it (%u refused)", c->name, c->pid,
+				    c->clip.refused);
+			send_error(c, EPERM, "the clipboard is read from the front window");
+		} else if (!clip_may_read(&c->clip, client_front(c))) {
 			LOG("refused to show the clipboard to %s (pid %d): a Mac reads it only when "
 			    "its window comes to the front", c->name, c->pid);
 			send_error(c, EPERM, "a Mac may not read the clipboard");
