@@ -418,7 +418,7 @@ static void pin_hot(void)
 }
 
 /* What a change of the front window read back from the disk: a way to see
- * whether the pin holds the right pages. With desk -v, DESK_PIN_TRACE or
+ * whether the pin holds the right pages. With DESK_PIN_TRACE or
  * /etc/desk/pin-trace, desk notes which pages of its own program file
  * are in memory (mincore(); the answer is the same for every process
  * that runs the file, so the Finder's misses show too) when a key or the
@@ -427,7 +427,8 @@ static void pin_hot(void)
  * since the last note, as offsets into the file's image and page counts.
  * mincore() looks every page up in the page cache: a note or a report
  * of the 380 pages costs 0.15 to 0.3 s on a 16 MHz 68030, which is why
- * this is a diagnostic and not the way desk chooses what to lock. A miss brings its neighbours along (the kernel reads up to 32
+ * this is a diagnostic with a switch of its own (the session starts
+ * desk with -v) and not the way desk chooses what to lock. A miss brings its neighbours along (the kernel reads up to 32
  * pages around it), so one line is one miss or a few. */
 extern char __executable_start[], _edata[];
 static struct {
@@ -3394,7 +3395,7 @@ int desk_server_main(int argc, char **argv)
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	pin_hot();
-	pin_trace.on = verbose || getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
+	pin_trace.on = getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
 	if (session)
 		run_session(session);

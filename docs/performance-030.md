@@ -1009,8 +1009,8 @@ What changed (all in desk, each with its own switch,
 
 `/etc/desk/no-zoom-pacing`, `/etc/desk/no-present-runs` and
 `/etc/desk/no-pin` (or `DESK_NO_ZOOM_PACING`, `DESK_NO_PRESENT_RUNS`,
-`DESK_NO_PIN`) turn the parts off one by one. `/etc/desk/pin-trace`,
-`DESK_PIN_TRACE` or `desk -v` logs which pages of the program came back
+`DESK_NO_PIN`) turn the parts off one by one. `/etc/desk/pin-trace` or
+`DESK_PIN_TRACE` logs which pages of the program came back
 from the disk after each change of the front window.
 
 @@RESULTS@@
