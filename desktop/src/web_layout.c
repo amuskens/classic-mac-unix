@@ -421,7 +421,7 @@ static void place(Lay *L, int i, int end)
 enum { MAX_COLS = 64, CELL_GAP = 6, MAX_NEST = 6 };
 
 typedef struct {
-	int item;		/* its WI_CELL, or -1 for a row without cells */
+	int item;		/* its WI_CELL, or the WI_ROW for what a row holds outside its cells */
 	int first, end;		/* what it holds */
 	int row, col, span;
 	int mn, mx;		/* the narrowest it can be, and its width on unbroken lines */
@@ -493,15 +493,30 @@ static int grid(const WebDoc *d, int ti, int limit, Grid *g)
 	memset(g, 0, sizeof *g);
 	g->end = table_end(d, ti, limit);
 	g->first_row = g->end;
-	int col = 0;
-	for (int j = ti + 1; j < g->end; j++) {
-		int k = d->items[j].kind;
+	/* open: the row's WI_ROW while it has no cell yet; has: something to
+	 * show came since. Text right in a row (<tr>text</tr>) is in no cell
+	 * of the page's: it gets one of its own, standing on the WI_ROW. */
+	int col = 0, open = -1, has = 0;
+	for (int j = ti + 1; j <= g->end; j++) {
+		int k = j < g->end ? d->items[j].kind : WI_ROW;
 		if (k == WI_TABLE) {
+			has = 1;
 			j = table_end(d, j, g->end);
 			continue;
 		}
-		if (k != WI_ROW && k != WI_CELL) continue;
+		if (k != WI_ROW && k != WI_CELL) {
+			if (k != WI_GAP && k != WI_BREAK) has = 1;
+			continue;
+		}
+		if (open >= 0 && has) {
+			if (!more_cells(g)) goto fail;
+			g->c[g->n++] = (Cell){ .item = open, .first = open + 1, .end = -1, .row = g->rows - 1, .col = col, .span = 1 };
+			if (++col > g->cols) g->cols = col;
+		}
 		close_cell(d, g, j);
+		if (j == g->end) break;
+		open = k == WI_ROW ? j : -1;
+		has = 0;
 		if (k == WI_ROW || !g->rows) {
 			if (!more_rows(g)) goto fail;
 			if (g->first_row == g->end) g->first_row = j;
@@ -515,7 +530,6 @@ static int grid(const WebDoc *d, int ti, int limit, Grid *g)
 		col += span;
 		if (col > g->cols) g->cols = col;
 	}
-	close_cell(d, g, g->end);
 	if (!g->n || g->cols > MAX_COLS) goto fail;
 	for (int i = 0; i < g->n; i++)
 		if (g->c[i].col + g->c[i].span > g->cols) g->c[i].span = g->cols - g->c[i].col;

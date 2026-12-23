@@ -463,6 +463,22 @@ static void test_table_limits(void)
 	}
 	web_doc_free(&d);
 
+	/* text right in a row, outside any cell, is set in the table too */
+	k = 0;
+	PUT("<table border><tr><td>first cell</td><td>second cell</td></tr><tr>stray text</tr>"
+	    "<tr>before <td>beside</td></tr><tr></tr><tr><table><tr><td>inner</table></tr></table><p>After the stray");
+	web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+	web_layout(&l, &d, 600);
+	check_layout(&l, &d, 600, "a row without cells");
+	{
+		const WebFrag *a = frag_with(&l, &d, "first cell"), *st = frag_with(&l, &d, "stray text"), *bf = frag_with(&l, &d, "before"),
+			      *bs = frag_with(&l, &d, "beside"), *in = frag_with(&l, &d, "inner"), *af = frag_with(&l, &d, "After the stray");
+		CHECK(a && st && st->y > a->y, "text in a row without cells is set under the row before");
+		CHECK(st && bf && bs && bf->y > st->y && bs->y == bf->y && bs->x > bf->x, "text before a row's first cell stands beside it");
+		CHECK(bs && in && af && in->y > bs->y && af->y > in->y, "a table right in a row, and what follows");
+	}
+	web_doc_free(&d);
+
 	/* more rows than a grid once held */
 	k = 0;
 	PUT("<table>");
