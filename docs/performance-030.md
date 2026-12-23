@@ -448,6 +448,7 @@ m68k:68030`), and they run in every macbox test above.
 | `mac_irqdebug` (kernel) | off | the VIA1 timer and ADB interrupts go through `note_interrupt()` again, as before patch 0141 |
 | `timekeeping_tick_fastpath=0` (kernel) | on | every tick takes the NO_HZ doubling loop in `__timekeeping_advance()` again, as before patch 0142 (also at run time in `/sys/module/kernel/parameters/timekeeping_tick_fastpath`) |
 | `MACBOX_VIRQ=0` / `/etc/macbox/no-virq` / `nomacvirq` | on | the Mac's interrupt signal always runs macbox's handler, as before patch 0150 |
+| `MACBOX_TIMER_BOUND=0` / `/etc/macbox/no-timer-bound` / `nomactimerbound` | on | the Time Manager's 60 Hz handler reads the clock on every interrupt with an active task again (see "The Time Manager's clock read" below) |
 | `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
@@ -580,7 +581,8 @@ changes make them cheaper or fewer:
    (wrapped at link time). Off switch: `MACBOX_FAST_TP=0`.
 
 `TimerInterrupt` also reads the clock only when a Time Manager task is
-active. Under Speedometer one always is, so it changes nothing there.
+active. Under Speedometer one always is, so it changes nothing there
+("The Time Manager's clock read" below removes most of those reads).
 
 Results, CPU score in model time (two or three runs each; the score's
 resolution is 0.001):
@@ -953,3 +955,68 @@ smaller (its signal is about 5.7 times cheaper and its caches are 4 KB).
 The Time Manager thread still wakes about 9 times a second to tgkill the
 Mac thread; only the delivery of that signal is cheaper now. A kernel-side
 Time Manager deadline would remove those wakes too.
+
+## The Time Manager's clock read
+
+macbox has no Time Manager thread: `TimerInterrupt` (timer.cpp) runs from the
+Mac's 60 Hz interrupt and fires every active task whose wakeup the realtime
+clock has reached. It read that clock, a system call on m68k, at every
+interrupt with an active task: 56 times a second under Speedometer, where one
+task is always active (round 3 plan, C3).
+
+Now the handler keeps an upper bound on the clock
+(`macbox/basilisk/timer_bound.h`, `TimerClockBound`) and reads the clock only
+when the earliest wakeup is not past the bound:
+
+- Every clock read that timer.cpp makes on the Mac thread sets the bound to
+  that reading plus 4 periods (66.5 ms): the handler's own read, `PrimeTime`,
+  `RmvTime` and the idle point (`MacboxIdlePeriods`).
+- Every 60 Hz interrupt adds the periods it claimed (`MacboxTakeTicks`, the
+  same count that advances Ticks), 16.625 ms each.
+- macbox pays a period only for an expiry of the tick timer that has
+  happened. So n periods after a reading R the clock is below
+  R + (n + 1) periods + 2 timer intervals: one interval for the expiry that
+  was running at R, one for an expiry the handler has not claimed yet. The
+  interval is the period, or the 16.667 ms jiffy of the 60 Hz kernel. That is
+  3 periods and 0.1 ms; the fourth is margin for a late signal on a 100 Hz
+  kernel and for the realtime clock running fast against the monotonic one.
+- While the earliest wakeup of an active task is at or past the bound, no
+  task can be due, and the handler returns without the system call. The
+  clock is read at about 4 to 6 interrupts before each firing, not at every
+  one.
+
+The bound holds only while every period is counted and the Mac thread runs
+its handler soon after the tick. It does not hold when:
+
+- periods are dropped after a stall of more than a second
+  (`TickSignalCount`), or not counted while the Mac resets;
+- the realtime clock is set forward;
+- the Mac thread is kept off the CPU for more than about 50 ms between a
+  tick and its handler.
+
+For those cases the handler reads the clock at least at every 30th call
+whatever the bound says, and after any claim of 32 periods or more. **A task
+then fires fewer than 30 interrupts late (half a second of a running Mac).
+In every other case it fires at the same interrupt as before.** With
+`MACBOX_ELAPSED_TICKS=0` the periods are not counted, so the bound is off.
+A reset and a snapshot restore forget the bound.
+
+Ticks, `_Microseconds`, the wakeup times and the remaining time that
+`RmvTime` returns are computed as before; only the handler's decision to
+read the clock changed.
+
+Off: `MACBOX_TIMER_BOUND=0`, `/etc/macbox/no-timer-bound` or the boot word
+`nomactimerbound`. The SIGUSR2 sample prints the handler's counters:
+`time manager: clock bound on, interrupts with a task N, clock reads N,
+skipped N, tasks fired N`.
+
+Host test: `tools/speed/timer-bound-test.cpp` (in `make -C tools/speed
+test`). It checks the arithmetic, then runs the bound against a model of the
+tick signal (timer intervals of 16.625, 16.667 and 20 ms, idle pauses of up
+to 9 periods, a handler up to one interval late, the realtime clock 0.05%
+fast, tasks of 20 ms to 10 s) and compares each firing with a handler that
+reads the clock every time: never late. With the clock set forward, periods
+dropped or the handler 150 ms late, a task is late by fewer than 30 calls.
+With a margin of 1 period instead of 4 the test fails.
+
+RESULTS_PLACEHOLDER
