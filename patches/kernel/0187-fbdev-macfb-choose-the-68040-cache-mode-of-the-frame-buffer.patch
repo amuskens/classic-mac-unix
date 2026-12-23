@@ -1,0 +1,175 @@
+Subject: [PATCH] fbdev: macfb: choose the 68040 cache mode of the frame buffer
+
+Linux maps every frame buffer for user space on a 68040 cache-inhibited
+and serialized (pgprot_framebuffer(), asm/video.h).  Each access is
+then its own bus cycle and the 040 waits for every store to finish
+before the next instruction.  The desktop server copies a Mac's window
+into video memory with a comparing copy that reads each longword of
+the screen before it writes it, and Mac OS drawing straight into the
+screen (a direct-drawing Space, the console Mac) reads it too (XOR,
+pattern modes, CopyBits from the screen).  Whether the bus mode, not
+the copying, is what makes visible graphics slow on a Quadra can only
+be measured by booting one kernel in each mode.
+
+"m68k_fbcache=" sets the 68040 cache mode of user mappings of macfb's
+video memory (the Quadra's DAFB, and QEMU q800's frame buffer):
+
+  ser     cache-inhibited, serialized: what every kernel did before,
+          and the default.
+  nonser  cache-inhibited, not serialized (_PAGE_NOCACHE, 0x60), as
+          Amiga Zorro III frame buffers are mapped: a store need not
+          finish before the next instruction runs.
+  wt      cachable, write-through (_PAGE_CACHE040W): reads may hit the
+          data cache, every store still goes to video memory.
+
+Copyback is never offered, because the CRTC reads memory, not the
+cache.  The 040's caches are physically tagged, so desk's mapping and
+every Mac's mapping of the same video memory see each other's stores
+in every mode.  The kernel's own mapping (ioremap, used by fbcon and
+the panic and poweroff messages) stays uncached: its stores do not
+update the data cache, so with wt a line a process has cached can stay
+stale until that process rewrites it.  desk repaints the whole screen
+when it gets the VT back, so this only matters if something draws on
+the console while desk owns the screen.
+
+Only offsets inside smem are affected; mmio, and anything past the
+video memory, go through fb_io_mmap() as before.  On a 68020/030 the
+parameter is ignored with a boot line.  The kernel prints
+"macfb: frame buffer mapped <serialized|non-serialized|write-through>
+for user space" on a 68040.
+
+The generic pgprot_modify() keeps only a serialized no-cache mode
+when mmap() completes or mprotect() rebuilds vm_page_prot from the VMA
+flags, so vm_page_prot of a nonser or wt mapping would fall back to
+copyback (the PTEs mmap installed are right, but mprotect() would
+rewrite them).  m68k now has its own pgprot_modify() that also keeps a
+non-default 68040 cache mode.  No other user mapping has one: every
+entry of protection_map is copyback on a 68040, and dma and /dev/mem
+mappings are serialized, which the generic rule already kept.
+
+---
+diff --git a/arch/m68k/include/asm/pgtable_mm.h b/arch/m68k/include/asm/pgtable_mm.h
+--- a/arch/m68k/include/asm/pgtable_mm.h
++++ b/arch/m68k/include/asm/pgtable_mm.h
+@@ -179,6 +179,27 @@
+ 	    ? (__pgprot((pgprot_val(prot) & _CACHEMASK040) | _PAGE_NOCACHE_S))	\
+ 	    : (prot)))
+ 
++/*
++ * mmap and mprotect rebuild vm_page_prot from the VMA flags and keep only
++ * a serialized no-cache mode (pgprot_modify() in linux/pgtable.h).  On a
++ * 68040/060 also keep the non-serialized and write-through modes a driver
++ * chose (macfb, m68k_fbcache=), so that mprotect() never turns such a
++ * mapping into copyback.  User pages are otherwise always copyback.
++ */
++#ifdef CONFIG_MMU_MOTOROLA
++#define pgprot_modify pgprot_modify
++static inline pgprot_t pgprot_modify(pgprot_t oldprot, pgprot_t newprot)
++{
++	if (pgprot_val(oldprot) == pgprot_val(pgprot_noncached(oldprot)))
++		return pgprot_noncached(newprot);
++	if ((MMU_IS_040 || MMU_IS_060) &&
++	    (pgprot_val(oldprot) & ~_CACHEMASK040) != _PAGE_CACHE040)
++		return __pgprot((pgprot_val(newprot) & _CACHEMASK040) |
++				(pgprot_val(oldprot) & ~_CACHEMASK040));
++	return newprot;
++}
++#endif
++
+ pgprot_t pgprot_dmacoherent(pgprot_t prot);
+ #define pgprot_dmacoherent(prot)	pgprot_dmacoherent(prot)
+ 
+diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
+--- a/drivers/video/fbdev/macfb.c
++++ b/drivers/video/fbdev/macfb.c
+@@ -35,6 +35,7 @@
+ #include <asm/setup.h>
+ #include <asm/macintosh.h>
+ #include <asm/io.h>
++#include <asm/pgtable.h>
+ 
+ /* Common DAC base address for the LC, RBV, Valkyrie, and IIvx */
+ #define DAC_BASE 0x50f24000
+@@ -564,11 +565,69 @@
+ 		info->fbops->fb_imageblit(info, &glyph);
+ 	}
+ #endif
++}
++
++/*
++ * The 68040 cache mode of user mappings of video memory (smem only).
++ * m68k_fbcache=ser is what pgprot_framebuffer() gives every frame
++ * buffer: cache-inhibited and serialized, so every access is its own
++ * bus cycle and waits for the ones before it.  nonser keeps the cache
++ * out but lets the 040 run on past a write, as Amiga Zorro III frame
++ * buffers are mapped.  wt caches reads and writes through: the 040's
++ * caches are physically tagged, so desk's and every Mac's mapping of
++ * the same video memory see one another's stores, but the kernel's
++ * own mapping (fbcon, the panic and poweroff messages) is uncached
++ * and its stores leave any line a process holds stale until that
++ * process rewrites it (desk repaints on a VT switch).  Copyback is
++ * never offered: the CRTC reads memory, not the cache.  On a 68020 or
++ * 68030 the parameter is ignored.
++ */
++static int macfb_user_cache = -1;	/* -1: serialized, as before */
++static const char *macfb_user_cache_name = "serialized";
++
++static int __init macfb_fbcache_setup(char *str)
++{
++	if (!strcmp(str, "ser")) {
++		macfb_user_cache = -1;
++		macfb_user_cache_name = "serialized";
++	} else if (!strcmp(str, "nonser")) {
++		macfb_user_cache = _PAGE_NOCACHE;
++		macfb_user_cache_name = "non-serialized";
++	} else if (!strcmp(str, "wt")) {
++		macfb_user_cache = _PAGE_CACHE040W;
++		macfb_user_cache_name = "write-through";
++	} else {
++		pr_warn("macfb: m68k_fbcache=%s unknown (ser, nonser, wt); serialized\n",
++			str);
++		macfb_user_cache = -1;
++		macfb_user_cache_name = "serialized";
++	}
++	return 1;
++}
++__setup("m68k_fbcache=", macfb_fbcache_setup);
++
++static int macfb_mmap(struct fb_info *info, struct vm_area_struct *vma)
++{
++	unsigned long start = info->fix.smem_start;
++	u32 len = info->fix.smem_len;
++	unsigned long mmio_pgoff = PAGE_ALIGN((start & ~PAGE_MASK) + len) >> PAGE_SHIFT;
++
++	/* mmio, or anything past the video memory, stays serialized. */
++	if (macfb_user_cache < 0 || !CPU_IS_040_OR_060 ||
++	    vma->vm_pgoff >= mmio_pgoff)
++		return fb_io_mmap(info, vma);
++
++	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
++	pgprot_val(vma->vm_page_prot) &= _CACHEMASK040;
++	pgprot_val(vma->vm_page_prot) |= macfb_user_cache;
++	return vm_iomap_memory(vma, start, len);
+ }
+ 
+ static const struct fb_ops macfb_ops = {
+ 	.owner		= THIS_MODULE,
+-	FB_DEFAULT_IOMEM_OPS,
++	__FB_DEFAULT_IOMEM_OPS_RDWR,
++	__FB_DEFAULT_IOMEM_OPS_DRAW,
++	.fb_mmap	= macfb_mmap,
+ 	.fb_setcolreg	= macfb_setcolreg,
+ 	.fb_setcmap	= macfb_setcmap,
+ };
+@@ -993,6 +1052,11 @@
+ 		goto fail_dealloc;
+ 
+ 	fb_info(&fb_info, "%s frame buffer device\n", fb_info.fix.id);
++	if (CPU_IS_040_OR_060)
++		pr_info("macfb: frame buffer mapped %s for user space\n",
++			macfb_user_cache_name);
++	else if (macfb_user_cache >= 0)
++		pr_info("macfb: m68k_fbcache ignored: not a 68040; frame buffer mapped serialized for user space\n");
+ 
+ 	return 0;
+ 
