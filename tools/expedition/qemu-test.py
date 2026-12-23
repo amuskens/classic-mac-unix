@@ -356,10 +356,16 @@ try:
          # A jar where the confined deskweb could have left one: it must not become the jar.
          f"printf \"10.0.2.2\\tFALSE\\t/\\tFALSE\\t0\\tplanted\\tjar\\n\" > ~/.config/expedition/cookies'")
     before = len(seen)
-    d.sh(f"su {user} -c 'deskweb http://10.0.2.2:{plain}/page.html >/dev/null 2>{err} &'")
+    # (with two descriptors more than it should be given: a file open for
+    # reading and one for writing)
+    d.sh(f"su {user} -c 'deskweb http://10.0.2.2:{plain}/page.html >/dev/null 2>{err} 7</etc/passwd 9>/tmp/expedition.leak &'")
     got = d.wait_for(lambda: any(path == "/pic.png" for _, path, _ in seen[before:]), 120, 1)
     d.step("started with an address, it fetches the page and its picture", got, str(seen[before:]))
     time.sleep(4)
+    held = d.sh("for p in $(pidof deskweb); do echo pid $p; ls -l /proc/$p/fd; done")
+    d.note(held)
+    d.step("descriptors left open by the program that started it are closed",
+           held.count("pid ") == 2 and "passwd" not in held and "expedition.leak" not in held)
     d.key("meta_l-d")
     time.sleep(2)
     marks = d.sh(f"cat {home}/.config/expedition/bookmarks")

@@ -38,6 +38,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include "clip.h"
 #include "confine.h"
 #include "deskc.h"
@@ -46,6 +49,24 @@
 
 static int state = WEB_UNCONFINED;
 static char notice[420];
+
+/* Whatever else the program that started this one left open: a file of
+ * Finder's, which starts Expedition for a page that is double-clicked, a
+ * descriptor a shell was told to pass on. Today's launchers leave none,
+ * but nothing of Expedition's is open yet, so all above standard error
+ * are closed and it does not depend on them: what a page took over would
+ * hold such a descriptor with whatever rights it was opened with, which
+ * neither Landlock nor the filter takes back. */
+void web_confine_inherited(void)
+{
+#if defined(__linux__) && defined(SYS_close_range)
+	if (!syscall(SYS_close_range, 3u, ~0u, 0u)) return;
+#endif
+	long max = sysconf(_SC_OPEN_MAX);
+	if (max < 256) max = 256;
+	if (max > 65536) max = 65536;
+	for (int fd = 3; fd < max; fd++) close(fd);
+}
 
 /* Standard input, output and error, before anything else: a program
  * started from Terminal holds the terminal on all three, open for reading
@@ -59,6 +80,7 @@ void web_confine_descriptors(void)
 {
 	const char *debug = getenv("EXPEDITION_DEBUG");
 	int keep = debug && !strcmp(debug, "1");
+	web_confine_inherited();
 	int null = open("/dev/null", O_RDWR);
 	for (int fd = 0; fd < 3 && null >= 0; fd++) {
 		int how = fcntl(fd, F_GETFL);

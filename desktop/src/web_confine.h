@@ -21,8 +21,11 @@ enum {
 
 /* Before all else: standard input is closed off, and standard output and
  * error too if they are a terminal or can be read (EXPEDITION_DEBUG=1
- * keeps those two). */
+ * keeps those two). Every other descriptor the program that started this
+ * one left open is closed (web_confine_inherited). */
 void web_confine_descriptors(void);
+/* Closes every descriptor above standard error. */
+void web_confine_inherited(void);
 /* First thing, before the desktop is reached: decides which of the three
  * it will be and starts the process that starts the network helper, which
  * must not inherit a window or a connection. helper and jar are
@@ -37,7 +40,8 @@ int web_confine_start(const char *helper, const char *jar);
 int web_confine(const char *file, long memory);
 /* What of a file named on the command line may be read for this run:
  * nothing (not a file, or a hidden one: any part of its real path begins
- * with a dot), the file alone, or the file and the others in its folder.
+ * with a dot), the file alone, or the file and its folder with all that
+ * is in and below it.
  * real, of PATH_MAX bytes, gets its path with every link resolved. */
 enum { WEB_FILE_NONE, WEB_FILE_ALONE, WEB_FILE_FOLDER };
 int web_confine_file_scope(const char *file, char *real);

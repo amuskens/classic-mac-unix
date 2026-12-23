@@ -255,8 +255,12 @@ Before any of this `deskweb` lets go of the terminal it may have been
 started from. Standard input becomes `/dev/null`. Standard output and
 error do too if they are a terminal or can be read; a file or a pipe that
 can only be written is kept, and `EXPEDITION_DEBUG=1` keeps whatever they
-were. The starter's input and output are `/dev/null`, and each helper gets
-`/dev/null` or the form's body as input and the reply's pipe as output.
+were. Every other descriptor that the program which started it left open
+is closed (Finder starts Expedition for a page that is double-clicked,
+and a shell can be told to pass files on): a descriptor keeps the rights
+it was opened with, whatever Landlock refuses later. The starter's input
+and output are `/dev/null`, and each helper gets `/dev/null` or the
+form's body as input and the reply's pipe as output.
 
 ### The desktop's connection
 
@@ -652,9 +656,11 @@ arguments at either place (the m68k kernel shifts them by one), every
 number from 0 to 599, masks and error answers. It also checks which
 addresses the helper refuses, and, in a home folder made for the test,
 how much `deskweb FILE` opens for files in the home folder, in a folder
-of it, in hidden and shared folders, and behind links. `test_clip` checks
-the clipboard's rules for a restricted connection and the list of
-messages such a connection may send.
+of it, in hidden and shared folders, and behind links, and that the
+descriptors a launcher left open are closed. `test_clip` checks the
+clipboard's rules for a restricted connection, the list of messages and
+window flags such a connection may send, and after how many refused
+messages it is closed.
 
 `python3 tools/expedition/qemu-test.py [--online]` boots the desktop on a
 QEMU Quadra 800. It checks that the kernel has Landlock and seccomp, runs

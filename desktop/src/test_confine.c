@@ -16,6 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include "confine.h"
 #include "web_confine.h"
 #include "web_local.h"
@@ -216,11 +217,39 @@ static void test_scope(void)
 	if (strstr(base, "/test_confine.") && system(path)) CHECK("removing the test's folder", 0);
 }
 
+/* What the program that started Expedition left open is closed at the
+ * start: tried in a child, which holds a file, a pipe and two descriptors
+ * with high numbers, as a careless launcher might leave them. */
+static void test_inherited(void)
+{
+	fflush(stdout);
+	pid_t pid = fork();
+	if (!pid) {
+		int p[2], file = open("/dev/null", O_RDWR);
+		if (file < 0 || pipe(p) || dup2(file, 40) != 40 || dup2(p[1], 200) != 200) _exit(2);
+		int std = fcntl(0, F_GETFD) != -1 && fcntl(1, F_GETFD) != -1 && fcntl(2, F_GETFD) != -1;
+		web_confine_inherited();
+		int left = 0;
+		for (int fd = 3; fd < 256; fd++) left += fcntl(fd, F_GETFD) != -1;
+		if (left) _exit(3);
+		/* standard input, output and error are not its business */
+		if (std && (fcntl(0, F_GETFD) == -1 || fcntl(1, F_GETFD) == -1 || fcntl(2, F_GETFD) == -1)) _exit(4);
+		_exit(0);
+	}
+	int status = -1;
+	CHECK("a child for the test", pid > 0 && waitpid(pid, &status, 0) == pid);
+	CHECK("the descriptors for the test", !(WIFEXITED(status) && WEXITSTATUS(status) == 2));
+	CHECK("every inherited descriptor above standard error is closed", !(WIFEXITED(status) && WEXITSTATUS(status) == 3));
+	CHECK("standard input, output and error stay open", !(WIFEXITED(status) && WEXITSTATUS(status) == 4));
+	CHECK("the child ended as it should", WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
 	ConfineInsn f[256];
 	test_local();
 	test_scope();
+	test_inherited();
 	for (int big = 0; big < 2; big++)
 		for (int shift = 0; shift < 2; shift++) {
 			int arg0 = 16 + 8 * shift + (big ? 4 : 0);
