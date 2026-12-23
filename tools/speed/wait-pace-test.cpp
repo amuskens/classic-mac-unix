@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host test of macbox/basilisk/wait_pace.h: when a foreground Mac may
-// sleep at its idle point, and where an idle wait must end.
+// Host test of macbox/basilisk/wait_pace.h: when a foreground or
+// background Mac may sleep at its idle point, when a background Mac may
+// start its pause, and where an idle wait must end.
 // make -C tools/speed test
 #include "../../macbox/basilisk/wait_pace.h"
 #include <cassert>
 #include <cstdio>
 
-static const int64_t P = 16625000;	// TICK_PERIOD_NS
+static const int64_t P = MAC_TICK_PERIOD_NS;	// TICK_PERIOD_NS
 static const int64_t MS = 1000000;
 
 // A Mac thread at its idle point. `work` is what it does between leaving
@@ -35,98 +36,146 @@ struct Mac {
 	}
 };
 
+// A Mac behind the desktop, as DeskIdleWait and background_idle drive
+// BackgroundPace: begin() on every visit, visit() with no event, the
+// sleep (idle_wait) then woke(); at the end of the visit the pause asks
+// can_nap() once, and when its own rule (12 quiet visits) is met, again
+// just before it waits up to six periods.
+struct BgMac {
+	BackgroundPace bg;
+	int64_t now = 1000 * MS;
+	uint32_t calls = 0;
+	unsigned slept = 0, skipped = 0, naps = 0, quiet = 0;
+	// DeskDirectPoll calls nap_over at the first VBL after a nap: at
+	// once (the pause's pending VBL), or with input ending the nap, up to
+	// a period later, if the Mac is still running by then.
+	int64_t vbl_delay = 0;
+
+	bool visit(int64_t work, bool clock = false, int64_t sleep = P)
+	{
+		if (bg.napped && work >= vbl_delay) bg.nap_over(now + vbl_delay);
+		now += work;
+		if (clock) calls++;
+		bg.begin();
+		bool skip = bg.visit(now, calls, P);
+		if (skip) {
+			skipped++;
+		} else {
+			slept++;
+			now += sleep;
+			bg.woke(now);
+		}
+		// background_idle: eligible needs DeskCanNap
+		if (bg.can_nap(true)) {
+			if (quiet < 12) quiet++;
+		} else {
+			quiet = 0;
+		}
+		if (quiet == 12 && bg.can_nap(true)) {
+			naps++;
+			now += 6 * P;
+		}
+		return skip;
+	}
+};
+
 int main()
 {
-	// An idle Mac returns within a millisecond or a few: it sleeps on
-	// every visit, from the first one on.
+	// Background: an idle Mac sleeps on every visit and still naps after
+	// every 12 quiet visits; no nap is held.
 	{
-		Mac m;
+		BgMac m;
 		for (int i = 0; i < 600; i++)
-			assert(m.visit(1 * MS + (i % 5) * MS) == ForegroundPace::SLEEP);
+			assert(!m.visit(1 * MS + (i % 5) * MS));
+		assert(m.slept == 600 && m.naps >= 40);
+		assert(m.bg.naps_held == 0 && m.bg.skip_busy == 0 && m.bg.skip_timing == 0);
 	}
-	// A slow idle loop (an SE/30) that takes most of a period between
-	// wakes still sleeps every time: it never computes a whole period.
+	// Background: a slow idle loop (an SE/30, 15 ms a pass) still sleeps
+	// every time and naps.
 	{
-		Mac m;
+		BgMac m;
 		for (int i = 0; i < 600; i++)
-			assert(m.visit(15 * MS) == ForegroundPace::SLEEP);
+			assert(!m.visit(15 * MS));
+		assert(m.naps >= 40 && m.bg.naps_held == 0);
 	}
-	// A Mac computing for more than a period between visits never
-	// sleeps; when it is idle again, it sleeps from its second quick
-	// visit on.
+	// Background: a computing Mac never sleeps and never naps; each
+	// skipped visit holds its nap. Idle again, it sleeps from its second
+	// quick visit on and naps again 12 quiet visits later.
 	{
-		Mac m;
+		BgMac m;
 		m.visit(1 * MS);
 		for (int i = 0; i < 100; i++)
-			assert(m.visit(40 * MS) == ForegroundPace::SKIP_BUSY);
-		assert(m.visit(1 * MS) == ForegroundPace::SKIP_BUSY);
-		assert(m.visit(1 * MS) == ForegroundPace::SLEEP);
-		assert(m.visit(1 * MS) == ForegroundPace::SLEEP);
+			assert(m.visit(40 * MS));
+		assert(m.slept == 1 && m.naps == 0);
+		assert(m.bg.skip_busy == 100 && m.bg.naps_held == 100);
+		assert(m.visit(1 * MS));
+		assert(!m.visit(1 * MS));
+		assert(!m.visit(1 * MS));
+		unsigned naps = m.naps;
+		for (int i = 0; i < 12; i++)
+			m.visit(1 * MS);
+		assert(m.naps > naps);
 	}
-	// Work in chunks under a period: the first chunk after a sleep may
-	// sleep, the accumulated work then exceeds a period and it does not.
+	// Background: the hold lasts only for the visit that skipped.
 	{
-		Mac m;
-		m.visit(1 * MS);
-		assert(m.visit(10 * MS) == ForegroundPace::SLEEP);
-		assert(m.visit(10 * MS) == ForegroundPace::SLEEP);	// slept before: 10 ms only
-		// without a sleep in between the chunks add up
-		ForegroundPace p;
-		int64_t t = 1000 * MS;
-		p.visit(t, 0, P);
-		p.left(t);
-		t += 10 * MS;
-		assert(p.visit(t, 0, P) == ForegroundPace::SLEEP);
-		// a skip for another reason (a clock read) keeps the 10 ms
-		p.left(t);
-		t += 10 * MS;
-		assert(p.visit(t, 1, P) == ForegroundPace::SKIP_TIMING);
-		p.left(t);
-		t += 10 * MS;
-		assert(p.visit(t, 1, P) == ForegroundPace::SKIP_BUSY);
+		BackgroundPace b;
+		b.begin();
+		b.visit(1000 * MS, 0, P);
+		b.woke(1001 * MS);
+		b.begin();
+		assert(b.visit(1100 * MS, 0, P));	// 99 ms of work
+		assert(!b.can_nap(true) && !b.can_nap(true) && b.naps_held == 1);
+		assert(!b.can_nap(false) && b.naps_held == 1);	// not allowed anyway: not counted
+		b.begin();
+		assert(b.can_nap(true));
 	}
-	// Speedometer: a pass that reads _Microseconds and comes to the idle
-	// point never sleeps, short or long.
+	// Background: Speedometer behind the desktop, reading _Microseconds
+	// on each pass, never sleeps; after the test two quick visits settle.
 	{
-		Mac m;
+		BgMac m;
 		m.visit(1 * MS);
 		for (int i = 0; i < 200; i++)
-			assert(m.visit((i % 3 ? 9 : 30) * MS, true) != ForegroundPace::SLEEP);
-		assert(m.slept == 1);
-		// The test ends: idle again after two quick visits.
-		assert(m.visit(1 * MS) == ForegroundPace::SKIP_BUSY);
-		assert(m.visit(1 * MS) == ForegroundPace::SLEEP);
+			assert(m.visit((i % 3 ? 9 : 30) * MS, true));
+		assert(m.slept == 1 && m.naps == 0 && m.bg.skip_timing == 200 && m.bg.naps_held == 200);
+		assert(m.visit(1 * MS));
+		assert(!m.visit(1 * MS));
 	}
-	// A clock read in a long pass followed by a quick visit without one:
-	// the stretch was longer than a period, so no sleep yet.
+	// Background: an idle application reading the clock on every null
+	// event sleeps again after IDLE_CLOCK_POLLS quick visits.
 	{
-		Mac m;
+		BgMac m;
 		m.visit(1 * MS);
-		assert(m.visit(5 * MS, true) == ForegroundPace::SKIP_TIMING);
-		assert(m.visit(20 * MS) == ForegroundPace::SKIP_BUSY);
-		assert(m.visit(1 * MS) == ForegroundPace::SKIP_BUSY);
-		assert(m.visit(1 * MS) == ForegroundPace::SLEEP);
-	}
-	// An idle application that reads the clock on every null event: after
-	// IDLE_CLOCK_POLLS quick visits it sleeps on every visit again.
-	{
-		Mac m;
-		m.visit(1 * MS);
-		unsigned skips = 0;
 		for (int i = 0; i < 600; i++)
-			if (m.visit(2 * MS, true) != ForegroundPace::SLEEP) skips++;
-			else assert(m.pace.clock_idle);
-		assert(skips <= ForegroundPace::IDLE_CLOCK_POLLS + ForegroundPace::SETTLE_VISITS);
-		assert(m.slept >= 590);
-		// a long pass with a clock read ends that: it is timing again
-		assert(m.visit(30 * MS, true) == ForegroundPace::SKIP_TIMING);
+			m.visit(2 * MS, true);
+		assert(m.skipped <= IdlePace::IDLE_CLOCK_POLLS + IdlePace::SETTLE_VISITS);
+		assert(m.slept >= 590 && m.naps >= 40);
 	}
-	// Clock steps backwards or a first visit: no gap.
+	// Background: a nap is not taken for work. The pause's VBL marks
+	// where the Mac resumed: a Mac that computes after a nap skips at
+	// once and its nap is held.
 	{
-		ForegroundPace p;
-		assert(p.visit(5 * MS, 0, P) == ForegroundPace::SLEEP);
-		p.left(100 * MS);
-		assert(p.visit(50 * MS, 0, P) == ForegroundPace::SLEEP);
+		BgMac m;
+		while (!m.naps)
+			assert(!m.visit(1 * MS));
+		for (int i = 0; i < 50; i++)
+			assert(!m.visit(1 * MS));	// idle between naps: sleeps
+		unsigned naps = m.naps;
+		assert(m.visit(40 * MS));
+		assert(m.visit(40 * MS) && m.naps == naps && m.bg.naps_held == 2);
+	}
+	// Input ends a nap with no VBL pending: the next VBL comes up to a
+	// period later. A visit before it counts no gap; work longer than
+	// that is still seen at the first visit, less the period.
+	{
+		BgMac m;
+		m.vbl_delay = P;
+		while (!m.naps)
+			assert(!m.visit(1 * MS));
+		for (int i = 0; i < 50; i++)
+			assert(!m.visit(1 * MS));	// no VBL before the visit: no gap
+		unsigned naps = m.naps;
+		assert(m.visit(40 * MS));	// 40 ms, seen as 23 ms
+		assert(m.visit(40 * MS) && m.naps == naps);
 	}
 
 	// Tick deadlines: origin + k * period, strictly after now.

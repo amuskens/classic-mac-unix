@@ -2,7 +2,8 @@
 /*
  * wait_pace.h - when a foreground Mac may sleep at its idle point, and
  * how long any idle wait may last (main_macbox.cpp, MacboxForegroundWait
- * and wait_for_input). Plain C++ for the host test
+ * and wait_for_input), and the same rule for a Mac behind the desktop
+ * (BackgroundPace, video_desk.cpp DeskIdleWait). Plain C++ for the host test
  * (tools/speed/wait-pace-test.cpp).
  *
  * Speedometer and other benchmarks time their passes with _Microseconds,
@@ -73,6 +74,76 @@ struct ForegroundPace {
 	// The Mac thread leaves the idle point: after a skip, `now` is the
 	// visit's own reading; after a wait, a reading taken on waking.
 	void left(int64_t now) { resumed = now; }
+};
+
+// The same rule for a Mac behind the desktop (minimised or deactivated):
+// video_desk.cpp, DeskIdleWait. The name says what it paces; the rule is
+// the foreground's.
+typedef ForegroundPace IdlePace;
+
+// The Mac's 60.15 Hz period, 16.625 ms (main_macbox.cpp has the same
+// value as TICK_PERIOD_NS).
+static const int64_t MAC_TICK_PERIOD_NS = 16625000;
+
+// A background Mac that is computing or timing (IdlePace says skip) does
+// not sleep at its idle point, and the background pause (main_macbox.cpp,
+// background_idle) does not start at the end of that visit: DeskCanNap
+// asks can_nap(), which holds the nap.
+//
+// When a visit sleeps, the caller sleeps itself and reports the clock on
+// waking (woke). A nap that may follow the visit ends elsewhere: the
+// caller reports the clock at the first 60 Hz interrupt after it
+// (nap_over), which the pause delivers as it ends. If no interrupt came
+// before the next visit (input ended the nap at once), that visit counts
+// no gap, as a first visit does, so that a nap is never taken for work.
+struct BackgroundPace {
+	IdlePace pace;
+	bool hold = false;	// this visit skipped: no nap at its end
+	bool napped = false;	// a nap may have followed the last visit
+	unsigned asks = 0;	// can_nap() calls this visit
+	uint32_t skip_busy = 0, skip_timing = 0, naps_held = 0;
+
+	// Every visit to the idle point, with an event or not.
+	void begin()
+	{
+		hold = false;
+		asks = 0;
+	}
+	// A visit with no event. True: skip (no sleep, no nap).
+	bool visit(int64_t now, uint32_t calls, int64_t period)
+	{
+		if (napped) {
+			pace.left(0);
+			napped = false;
+		}
+		IdlePace::Verdict v = pace.visit(now, calls, period);
+		if (v == IdlePace::SLEEP) return false;
+		if (v == IdlePace::SKIP_BUSY) skip_busy++;
+		else skip_timing++;
+		hold = true;
+		pace.left(now);
+		return true;
+	}
+	void woke(int64_t now) { pace.left(now); }
+	void nap_over(int64_t now)
+	{
+		if (!napped) return;
+		pace.left(now);
+		napped = false;
+	}
+	// DeskCanNap: `allowed` is the nap rule's own answer. The pause asks
+	// once to decide and again just before it waits; a second yes means
+	// a nap is about to start.
+	bool can_nap(bool allowed)
+	{
+		if (!allowed) return false;
+		if (hold) {
+			if (!asks++) naps_held++;
+			return false;
+		}
+		if (++asks >= 2) napped = true;
+		return true;
+	}
 };
 
 // The tick deadlines on CLOCK_MONOTONIC: origin + k * period, k >= 1.
