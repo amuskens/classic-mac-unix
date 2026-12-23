@@ -3,8 +3,9 @@
  *
  * One pass over the HTML makes the flat list of items that web_layout.c
  * sets in lines. Elements are followed only as far as they change what
- * the text looks like: there is no tree. Scripts and style sheets are
- * skipped. The input is untrusted and may be any bytes at all.
+ * the text looks like: there is no tree. Style sheets are gathered first
+ * (web_css.c says how each element looks); scripts are skipped. The input
+ * is untrusted and may be any bytes at all.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -14,6 +15,7 @@
 #include <strings.h>
 #include "doc.h"
 #include "web.h"
+#include "web_css.h"
 
 /* ------------------------------------------------------------ memory */
 
@@ -222,12 +224,12 @@ static int put_utf8(char *out, uint32_t c)
 /* --------------------------------------------------------------- tags */
 
 enum {
-	T_NONE, T_A, T_ADDRESS, T_AREA, T_ARTICLE, T_ASIDE, T_B, T_BASE, T_BLOCKQUOTE, T_BODY, T_BR, T_BUTTON,
+	T_NONE, T_A, T_ADDRESS, T_AREA, T_ARTICLE, T_ASIDE, T_B, T_BASE, T_BIG, T_BLOCKQUOTE, T_BODY, T_BR, T_BUTTON,
 	T_CAPTION, T_CENTER, T_CITE, T_COL, T_DD, T_DEL, T_DETAILS, T_DFN, T_DIR, T_DIV, T_DL, T_DT, T_EM,
-	T_EMBED, T_FIELDSET, T_FIGCAPTION, T_FIGURE, T_FOOTER, T_FORM, T_FRAME, T_H1, T_H2, T_H3, T_H4, T_H5,
+	T_EMBED, T_FIELDSET, T_FIGCAPTION, T_FIGURE, T_FONT, T_FOOTER, T_FORM, T_FRAME, T_H1, T_H2, T_H3, T_H4, T_H5,
 	T_H6, T_HEAD, T_HEADER, T_HR, T_HTML, T_I, T_IFRAME, T_IMG, T_INPUT, T_INS, T_LEGEND, T_LI, T_LINK,
 	T_MAIN, T_MENU, T_META, T_NAV, T_NOSCRIPT, T_OL, T_OPTGROUP, T_OPTION, T_P, T_PARAM, T_PRE, T_S,
-	T_SCRIPT, T_SECTION, T_SELECT, T_SOURCE, T_STRIKE, T_STRONG, T_STYLE, T_SUMMARY, T_SVG, T_TABLE,
+	T_SCRIPT, T_SECTION, T_SELECT, T_SMALL, T_SOURCE, T_STRIKE, T_STRONG, T_STYLE, T_SUMMARY, T_SVG, T_TABLE,
 	T_TBODY, T_TD, T_TEMPLATE, T_TEXTAREA, T_TFOOT, T_TH, T_THEAD, T_TITLE, T_TR, T_TRACK, T_U, T_UL,
 	T_VAR, T_WBR,
 	T_OTHER		/* and above: elements Expedition has no name for */
@@ -238,14 +240,14 @@ enum { TF_VOID = 1, TF_BLOCK = 2, TF_HEAD = 4 /* belongs in <head> */, TF_TABLE 
 static const struct { const char *name; uint8_t id, flags, before, after; } tags[] = {
 	{ "a", T_A }, { "address", T_ADDRESS, TF_BLOCK }, { "area", T_AREA, TF_VOID },
 	{ "article", T_ARTICLE, TF_BLOCK }, { "aside", T_ASIDE, TF_BLOCK, 4, 4 }, { "b", T_B },
-	{ "base", T_BASE, TF_VOID | TF_HEAD }, { "blockquote", T_BLOCKQUOTE, TF_BLOCK, 8, 8 },
+	{ "base", T_BASE, TF_VOID | TF_HEAD }, { "big", T_BIG }, { "blockquote", T_BLOCKQUOTE, TF_BLOCK, 8, 8 },
 	{ "body", T_BODY, TF_TABLE }, { "br", T_BR, TF_VOID }, { "button", T_BUTTON },
 	{ "caption", T_CAPTION, TF_BLOCK | TF_TABLE, 2, 2 }, { "center", T_CENTER, TF_BLOCK }, { "cite", T_CITE },
 	{ "col", T_COL, TF_VOID }, { "dd", T_DD, TF_BLOCK }, { "del", T_DEL }, { "details", T_DETAILS, TF_BLOCK, 4, 4 },
 	{ "dfn", T_DFN }, { "dir", T_DIR, TF_BLOCK }, { "div", T_DIV, TF_BLOCK }, { "dl", T_DL, TF_BLOCK, 8, 8 },
 	{ "dt", T_DT, TF_BLOCK, 2, 0 }, { "em", T_EM }, { "embed", T_EMBED, TF_VOID },
 	{ "fieldset", T_FIELDSET, TF_BLOCK, 4, 4 }, { "figcaption", T_FIGCAPTION, TF_BLOCK },
-	{ "figure", T_FIGURE, TF_BLOCK, 8, 8 }, { "footer", T_FOOTER, TF_BLOCK, 4, 0 },
+	{ "figure", T_FIGURE, TF_BLOCK, 8, 8 }, { "font", T_FONT }, { "footer", T_FOOTER, TF_BLOCK, 4, 0 },
 	{ "form", T_FORM, TF_BLOCK, 4, 4 }, { "frame", T_FRAME, TF_VOID }, { "h1", T_H1, TF_BLOCK, 14, 6 },
 	{ "h2", T_H2, TF_BLOCK, 14, 6 }, { "h3", T_H3, TF_BLOCK, 10, 4 }, { "h4", T_H4, TF_BLOCK, 10, 4 },
 	{ "h5", T_H5, TF_BLOCK, 8, 4 }, { "h6", T_H6, TF_BLOCK, 8, 4 }, { "head", T_HEAD, TF_HEAD },
@@ -256,7 +258,7 @@ static const struct { const char *name; uint8_t id, flags, before, after; } tags
 	{ "meta", T_META, TF_VOID | TF_HEAD }, { "nav", T_NAV, TF_BLOCK, 4, 4 }, { "noscript", T_NOSCRIPT, TF_HEAD },
 	{ "ol", T_OL, TF_BLOCK }, { "optgroup", T_OPTGROUP }, { "option", T_OPTION }, { "p", T_P, TF_BLOCK, 8, 8 },
 	{ "param", T_PARAM, TF_VOID }, { "pre", T_PRE, TF_BLOCK, 8, 8 }, { "s", T_S },
-	{ "script", T_SCRIPT, TF_HEAD }, { "section", T_SECTION, TF_BLOCK }, { "select", T_SELECT },
+	{ "script", T_SCRIPT, TF_HEAD }, { "section", T_SECTION, TF_BLOCK }, { "select", T_SELECT }, { "small", T_SMALL },
 	{ "source", T_SOURCE, TF_VOID }, { "strike", T_STRIKE }, { "strong", T_STRONG }, { "style", T_STYLE, TF_HEAD },
 	{ "summary", T_SUMMARY, TF_BLOCK }, { "svg", T_SVG }, { "table", T_TABLE, TF_BLOCK | TF_TABLE, 8, 8 },
 	{ "tbody", T_TBODY, TF_TABLE }, { "td", T_TD, TF_TABLE }, { "template", T_TEMPLATE, TF_HEAD },
@@ -283,6 +285,8 @@ static int tag_find(const char *name)
 	return T_OTHER + (int)(h % 4000);
 }
 
+int web_tag_id(const char *name) { return tag_find(name); }
+
 static inline unsigned tag_flags(int tag) { return tag < T_OTHER ? tags[tag - 1].flags : 0; }
 
 /* -------------------------------------------------------------- parser */
@@ -291,7 +295,13 @@ enum { STACK = 200, LISTS = 12, ATTRS = 24, CAPTURE = 600, MAX_IMAGES = 64, MAX_
 enum { LIST_NONE, LIST_UL, LIST_OL };
 
 typedef struct {
-	uint8_t style, indent, list, hidden, pre, depth;
+	uint16_t style;
+	uint16_t size;		/* of the type, in percent of the usual */
+	uint8_t indent, list, hidden, pre, depth;
+	uint8_t nomark;		/* list items have no marks */
+	uint8_t transform;	/* text-transform: 1 upper case, 2 lower case */
+	uint8_t has_ink, ink;	/* a colour the page chose for the text */
+	uint8_t bg, paint;	/* what is behind the text, and whether it is not the page's */
 	int16_t form;
 	int32_t link;
 	int32_t cell;		/* in a table cell: the items there were when it began, else -1 */
@@ -299,6 +309,7 @@ typedef struct {
 
 typedef struct {
 	uint16_t tag;
+	int8_t after;		/* the break at its end: -2 as its kind has, -1 none, else this many pixels */
 	State saved;
 } Open;
 
@@ -313,7 +324,17 @@ typedef struct {
 	int latin;
 	State st;
 	Open stack[STACK];
+	CssNode nodes[STACK];	/* the open elements as selectors see them */
+	CssNode prev[STACK + 1][CSS_PREV];	/* at each depth, the elements before, nearest first */
+	uint8_t nprev[STACK + 1];
+	uint16_t nsib[STACK + 1];	/* elements so far at each depth */
 	int depth, overflow;
+	CssCascade css;
+	CssSheet *own[16];	/* the page's own <style> sheets */
+	int n_own;
+	int page_bg;		/* <html> or <body> has chosen the page's background */
+	int page_file;		/* the page is a file of this computer */
+	uint8_t text_ink, link_ink;
 	int ol[LISTS];
 	int want_space;		/* blanks were read: one belongs before the next character */
 	int line_start;		/* nothing on this line yet */
@@ -389,19 +410,30 @@ static uint32_t attr_str(Parser *P, const char *name, int mac)
 	return pool_str(P->d, buf, (size_t)n);
 }
 
-/* Does a style attribute take the element out of sight? */
-static int style_hides(const Attr *a)
+/* ------------------------------------------------------------ emitting */
+
+
+/* Text the page has coloured nearly as its background is coloured is
+ * shown in black or white instead: often the background is a picture
+ * Expedition does not draw. */
+static int legible(int ink, int bg)
 {
-	char s[200];
-	int n = 0;
-	if (!a) return 0;
-	for (int i = 0; i < a->vlen && n < (int)sizeof s - 1; i++)
-		if (!is_space(a->val[i])) s[n++] = (char)tolower(a->val[i]);
-	s[n] = 0;
-	return strstr(s, "display:none") || strstr(s, "visibility:hidden");
+	int a = web_lum(ink), b = web_lum(bg);
+	if (abs(a - b) >= 72) return ink;
+	return b >= 128 ? C_BLACK : C_WHITE;
 }
 
-/* ------------------------------------------------------------ emitting */
+/* How text added now looks. */
+static void look(const Parser *P, uint16_t *style, uint8_t *ink, uint8_t *bg)
+{
+	uint16_t st = P->st.style & (uint16_t)~(WS_BIG | WS_BG);
+	if (P->st.size >= 150) st |= WS_BIG;
+	if (P->st.paint) st |= WS_BG;
+	int k = P->st.has_ink ? P->st.ink : P->st.link >= 0 ? P->link_ink : P->text_ink;
+	*style = st;
+	*ink = (uint8_t)legible(k, P->st.bg);
+	*bg = P->st.bg;
+}
 
 static WebItem *add_item(Parser *P, int kind)
 {
@@ -411,7 +443,7 @@ static WebItem *add_item(Parser *P, int kind)
 	WebItem *it = &d->items[d->n_items++];
 	memset(it, 0, sizeof *it);
 	it->kind = (uint8_t)kind;
-	it->style = P->st.style;
+	look(P, &it->style, &it->ink, &it->bg);
 	it->indent = P->st.indent;
 	it->link = P->st.link;
 	it->ref = -1;
@@ -459,7 +491,10 @@ static void emit(Parser *P, int m)
 {
 	WebDoc *d = P->d;
 	WebItem *it = P->run >= 0 ? &d->items[P->run] : NULL;
-	if (it && (it->style != P->st.style || it->link != P->st.link || it->indent != P->st.indent ||
+	uint16_t style;
+	uint8_t ink, bg;
+	look(P, &style, &ink, &bg);
+	if (it && (it->style != style || it->ink != ink || it->bg != bg || it->link != P->st.link || it->indent != P->st.indent ||
 		   it->text + it->len != d->pool_n)) it = NULL;
 	if (!pool_room(d, 2)) return;
 	if (!it) {
@@ -521,7 +556,8 @@ static void text_char(Parser *P, uint32_t c)
 		cap_add(P, c);
 		return;
 	}
-	if (P->st.hidden) return;
+	if (P->st.hidden || !P->st.size) return;
+	if (P->st.transform && c < 128 && isalpha((int)c)) c = (uint32_t)(P->st.transform == 1 ? toupper((int)c) : tolower((int)c));
 	if (P->st.pre) {
 		if (c == '\r') return;
 		if (c == '\n') {
@@ -553,22 +589,45 @@ static void text_char(Parser *P, uint32_t c)
 
 static void end_capture(Parser *P);
 
-static void push(Parser *P, int tag)
+/* An element at `level` has ended: it is before what follows there. */
+static void sibling(Parser *P, int level, const CssNode *n)
+{
+	if (level > STACK) return;
+	memmove(&P->prev[level][1], &P->prev[level][0], (CSS_PREV - 1) * sizeof(CssNode));
+	P->prev[level][0] = *n;
+	if (P->nprev[level] < CSS_PREV) P->nprev[level]++;
+	if (P->nsib[level] < 65535) P->nsib[level]++;
+}
+
+static void push(Parser *P, int tag, const CssNode *node, int after)
 {
 	if (P->depth < STACK) {
+		P->nprev[P->depth + 1] = 0;
+		P->nsib[P->depth + 1] = 0;
 		P->stack[P->depth].tag = (uint16_t)tag;
+		P->stack[P->depth].after = (int8_t)after;
 		P->stack[P->depth].saved = P->st;
+		if (node) P->nodes[P->depth] = *node;
+		else {
+			memset(&P->nodes[P->depth], 0, sizeof P->nodes[0]);
+			P->nodes[P->depth].tag = (uint16_t)tag;
+		}
 		P->depth++;
 	} else P->overflow++;
 }
 
 /* What the end of an element leaves behind, once its state is undone.
  * `in` is the state inside it. */
-static void after_end(Parser *P, int tag, const State *in)
+static void after_end(Parser *P, int tag, const State *in, int after)
 {
 	WebDoc *d = P->d;
-	if (tag >= T_OTHER) return;
-	if (tag == T_UL || tag == T_OL || tag == T_MENU || tag == T_DIR) brk(P, P->st.list ? 0 : 8);
+	if (after >= 0) brk(P, after);
+	if (tag >= T_OTHER || after == -1) {
+		if (tag == T_SELECT) P->select = -1;
+		return;
+	}
+	if (after >= 0) {
+	} else if (tag == T_UL || tag == T_OL || tag == T_MENU || tag == T_DIR) brk(P, P->st.list ? 0 : 8);
 	else if (tag_flags(tag) & TF_BLOCK) brk(P, tags[tag - 1].after);
 	else if (tag == T_TD || tag == T_TH) {
 		/* The break after a cell's last block would part it from the
@@ -587,9 +646,10 @@ static void pop_to(Parser *P, int depth)
 {
 	while (P->depth > depth) {
 		Open *o = &P->stack[--P->depth];
+		sibling(P, P->depth, &P->nodes[P->depth]);
 		State in = P->st;
 		P->st = o->saved;
-		after_end(P, o->tag, &in);
+		after_end(P, o->tag, &in, o->after);
 	}
 }
 
@@ -683,7 +743,7 @@ static void do_image(Parser *P)
 	emit_box(P, WI_IMAGE, d->n_images++);
 }
 
-static void do_input(Parser *P)
+static void do_input(Parser *P, int seen)
 {
 	WebDoc *d = P->d;
 	char type[16], buf[WEB_FIELD_MAX];
@@ -715,7 +775,7 @@ static void do_input(Parser *P)
 		c->width = (int16_t)(size ? size * 7 + 10 : 150);
 		if (c->width < 40) c->width = 40;
 	}
-	if (kind != WC_HIDDEN) emit_box(P, WI_CONTROL, i);
+	if (kind != WC_HIDDEN && seen) emit_box(P, WI_CONTROL, i);
 }
 
 static void begin_capture(Parser *P, int tag)
@@ -772,6 +832,228 @@ static void do_meta(Parser *P)
 	size_t n = strcspn(p, "'\"");
 	p[n] = 0;
 	web_url_resolve(d->base, p, d->refresh, sizeof d->refresh);
+}
+
+
+/* -------------------------------------------------------------- style */
+
+#define HAS(cs, p) ((cs)->set >> (p) & 1)
+#define VAL(cs, p) (HAS(cs, p) ? (cs)->v[p] : 0)
+
+/* What the sheets and the style attribute make of the element. */
+static void style_of(Parser *P, int tag, CssNode *node, CssStyle *cs)
+{
+	cs->set = 0;
+	memset(node, 0, sizeof *node);
+	node->tag = (uint16_t)tag;
+	node->index = P->depth <= STACK ? (uint16_t)(P->nsib[P->depth] + 1) : 0;
+	if (P->css.n) {
+		const Attr *a = attr(P, "id");
+		if (a && a->vlen) node->id = css_hash((const char *)a->val, (size_t)a->vlen);
+		if ((a = attr(P, "class"))) {
+			const unsigned char *c = a->val, *e = a->val + a->vlen;
+			while (c < e && node->ncls < CSS_CLASSES) {
+				while (c < e && is_space(*c)) c++;
+				const unsigned char *w = c;
+				while (c < e && !is_space(*c)) c++;
+				if (c > w) node->cls[node->ncls++] = css_hash((const char *)w, (size_t)(c - w));
+			}
+		}
+		node->link = tag == T_A && attr(P, "href");
+		CssAttr at[ATTRS];
+		for (int i = 0; i < P->n_attrs; i++) {
+			const Attr *x = &P->attrs[i];
+			at[i].name = css_hash_lower((const char *)x->name, (size_t)x->nlen);
+			at[i].val = css_hash_lower((const char *)x->val, (size_t)x->vlen);
+			at[i].raw = (const char *)x->val;
+			at[i].rawn = x->vlen;
+			/* a few for the rules about what it encloses */
+			if (node->nattr < CSS_NODE_ATTRS && !(x->nlen == 5 && !strncasecmp((const char *)x->name, "class", 5)) &&
+			    !(x->nlen == 5 && !strncasecmp((const char *)x->name, "style", 5)) &&
+			    !(x->nlen == 2 && !strncasecmp((const char *)x->name, "id", 2))) {
+				node->attr[node->nattr].name = at[i].name;
+				node->attr[node->nattr++].val = at[i].val;
+			}
+		}
+		int depth = P->depth < STACK ? P->depth : STACK;
+		CssTree tree = { P->nodes, depth, (const CssNode (*)[CSS_PREV])P->prev, P->nprev };
+		css_match(&P->css, node, at, P->n_attrs, &tree, cs);
+	}
+	const Attr *a = attr(P, "style");
+	if (a && a->vlen) css_inline(&P->css, (const char *)a->val, (size_t)a->vlen, cs);
+}
+
+/* Out of sight: display: none, and the ways pages hide text that only
+ * screen readers are to read (a box of one pixel, far off to the left). */
+static int css_hides(const CssStyle *cs)
+{
+	if (!cs->set) return 0;
+	if (VAL(cs, CP_DISPLAY) == D_NONE || VAL(cs, CP_VIS)) return 1;
+	if (VAL(cs, CP_POS) && (VAL(cs, CP_TINY_W) || VAL(cs, CP_TINY_H) || VAL(cs, CP_CLIP) || VAL(cs, CP_OFF))) return 1;
+	if (VAL(cs, CP_OVERFLOW) && VAL(cs, CP_TINY_H)) return 1;
+	return VAL(cs, CP_INDENT_OFF);
+}
+
+/* How each kind of element looks unless the page says otherwise. */
+static void defaults(Parser *P, int tag)
+{
+	State *st = &P->st;
+	switch (tag) {
+	case T_H1: st->size = 200; st->style |= WS_BOLD; break;
+	case T_H2: st->size = 150; break;
+	case T_H3: case T_H4: case T_H5: case T_H6: case T_B: case T_STRONG: case T_TH: case T_DT:
+	case T_CAPTION: case T_LEGEND: case T_SUMMARY:
+		st->style |= WS_BOLD;
+		break;
+	case T_I: case T_EM: case T_CITE: case T_VAR: case T_DFN: case T_ADDRESS: st->style |= WS_ITALIC; break;
+	case T_U: case T_INS: st->style |= WS_UNDER; break;
+	case T_S: case T_STRIKE: case T_DEL: st->style |= WS_STRIKE; break;
+	case T_CENTER: st->style = (uint16_t)((st->style & ~WS_RIGHT) | WS_CENTER); break;
+	case T_SMALL: st->size = (uint16_t)(st->size * 83 / 100); break;
+	case T_BIG: st->size = (uint16_t)(st->size * 117 / 100); break;
+	case T_PRE:
+		st->pre = 1;
+		st->style |= WS_PRE;
+		break;
+	case T_BLOCKQUOTE: case T_DD:
+		if (st->indent + 5 <= MAX_INDENT) st->indent += 5;
+		break;
+	case T_UL: case T_OL: case T_MENU: case T_DIR:
+		if (st->indent + 5 <= MAX_INDENT) st->indent += 5;
+		st->list = tag == T_OL ? LIST_OL : LIST_UL;
+		if (st->depth < LISTS - 1) st->depth++;
+		P->ol[st->depth] = attr(P, "start") ? attr_int(P, "start") : 1;
+		break;
+	case T_LI:
+		if (!st->list && st->indent + 5 <= MAX_INDENT) st->indent += 5;
+		break;
+	case T_TABLE:
+		/* <center> centres the table, not what its cells hold */
+		st->style &= (uint16_t)~(WS_CENTER | WS_RIGHT);
+		st->cell = -1;
+		P->cells = 0;
+		break;
+	case T_TR: P->cells = 0; break;
+	case T_A:
+		/* a link has the link colour, not that of the text around it */
+		if (attr(P, "href")) st->has_ink = 0;
+		break;
+	}
+}
+
+static void set_bg(Parser *P, int tag, int c)
+{
+	if (c < 0) return;
+	if ((tag == T_HTML || tag == T_BODY) && !P->page_bg) {
+		P->d->bg = (uint8_t)c;
+		P->page_bg = 1;
+		P->st.paint = 0;
+	} else {
+		/* A shade close to the page's is left out: drawn behind each word
+		 * it looks like marking, not like the box the page meant. */
+		int diff = web_lum(c) - web_lum(P->d->bg);
+		P->st.paint = c != P->d->bg && (diff > 40 || diff < -40 || abs(desk_palette[c][2] - desk_palette[c][0]) > 60);
+		if (!P->st.paint && diff > -40 && diff < 40) return;
+	}
+	P->st.bg = (uint8_t)c;
+}
+
+static int attr_color(const Parser *P, const char *name)
+{
+	char buf[40];
+	const Attr *a = attr(P, name);
+	if (!a || !attr_text(P, a, buf, sizeof buf, 0)) return -1;
+	return css_color_attr(buf);
+}
+
+/* What the attributes of old pages say: align, bgcolor, <font>. */
+static void presentation(Parser *P, int tag, unsigned flags)
+{
+	State *st = &P->st;
+	const Attr *al = attr(P, "align");
+	/* A table's cells share a line here: one cell's alignment would move
+	 * the whole row. */
+	if (al && tag != T_TABLE && tag != T_TD && tag != T_TH && tag != T_TR && flags & (TF_BLOCK | TF_TABLE)) {
+		st->style &= (uint16_t)~(WS_CENTER | WS_RIGHT);
+		if (attr_is(P, "align", "center") || attr_is(P, "align", "middle")) st->style |= WS_CENTER;
+		else if (attr_is(P, "align", "right")) st->style |= WS_RIGHT;
+	}
+	int c;
+	switch (tag) {
+	case T_FONT: {
+		if ((c = attr_color(P, "color")) >= 0) {
+			st->has_ink = 1;
+			st->ink = (uint8_t)c;
+		}
+		char sz[8];
+		if (attr_text(P, attr(P, "size"), sz, sizeof sz, 0)) {
+			static const uint16_t sizes[8] = { 63, 63, 83, 100, 117, 150, 200, 300 };
+			int n = atoi(sz);
+			if (sz[0] == '+' || sz[0] == '-') n += 3;
+			st->size = sizes[n < 1 ? 1 : n > 7 ? 7 : n];
+		}
+		break;
+	}
+	case T_BODY:
+		set_bg(P, tag, attr_color(P, "bgcolor"));
+		if ((c = attr_color(P, "text")) >= 0) P->text_ink = (uint8_t)c;
+		if ((c = attr_color(P, "link")) >= 0) P->link_ink = (uint8_t)c;
+		break;
+	case T_TABLE: case T_TR: case T_TD: case T_TH:
+		set_bg(P, tag, attr_color(P, "bgcolor"));
+		break;
+	}
+}
+
+/* The page's style, over the defaults. */
+static void css_apply(Parser *P, int tag, const CssStyle *cs, int block)
+{
+	State *st = &P->st;
+	const State *outer = P->depth ? &P->stack[P->depth - 1].saved : st;
+	if (HAS(cs, CP_WEIGHT)) st->style = (uint16_t)(cs->v[CP_WEIGHT] ? st->style | WS_BOLD : st->style & ~WS_BOLD);
+	if (HAS(cs, CP_SLANT)) st->style = (uint16_t)(cs->v[CP_SLANT] ? st->style | WS_ITALIC : st->style & ~WS_ITALIC);
+	if (HAS(cs, CP_DECO)) {
+		/* Lines drawn through or under text reach what is inside, and
+		 * what is inside cannot take them away; but a link may lose
+		 * its own. */
+		int v = cs->v[CP_DECO];
+		if (v & DECO_UNDER) st->style |= WS_UNDER;
+		if (v & DECO_STRIKE) st->style |= WS_STRIKE;
+		if (tag == T_A) st->style = (uint16_t)(v & DECO_UNDER ? st->style & ~WS_NOUNDER : st->style | WS_NOUNDER);
+	}
+	if (HAS(cs, CP_ALIGN) && block) {
+		st->style &= (uint16_t)~(WS_CENTER | WS_RIGHT);
+		if (cs->v[CP_ALIGN] == A_CENTER) st->style |= WS_CENTER;
+		else if (cs->v[CP_ALIGN] == A_RIGHT) st->style |= WS_RIGHT;
+	}
+	if (HAS(cs, CP_SIZE)) {
+		int v = cs->v[CP_SIZE];
+		long size = v >= 0 ? v : (long)outer->size * -v / 100;
+		st->size = (uint16_t)(size > 1000 ? 1000 : size);
+	}
+	if (HAS(cs, CP_WHITE)) {
+		st->pre = (uint8_t)cs->v[CP_WHITE];
+		st->style = (uint16_t)(st->pre ? st->style | WS_PRE : st->style & ~WS_PRE);
+	}
+	if (HAS(cs, CP_LIST)) st->nomark = (uint8_t)cs->v[CP_LIST];
+	if (HAS(cs, CP_TRANSFORM)) st->transform = (uint8_t)cs->v[CP_TRANSFORM];
+	if (HAS(cs, CP_COLOR) && cs->v[CP_COLOR] >= 0) {
+		st->has_ink = 1;
+		st->ink = (uint8_t)cs->v[CP_COLOR];
+	}
+	if (HAS(cs, CP_BG)) set_bg(P, tag, cs->v[CP_BG]);
+	/* The left margin of lists and quotations, which pages often take
+	 * away; other blocks keep the page's width. 40 pixels, a browser's
+	 * usual indent, is 5 steps here. */
+	if ((HAS(cs, CP_MARGIN) || HAS(cs, CP_PADDING)) &&
+	    (tag == T_UL || tag == T_OL || tag == T_MENU || tag == T_DIR || tag == T_BLOCKQUOTE || tag == T_DD)) {
+		int list = tag != T_BLOCKQUOTE && tag != T_DD;
+		int m = HAS(cs, CP_MARGIN) ? cs->v[CP_MARGIN] : list ? 0 : 40;
+		int p = HAS(cs, CP_PADDING) ? cs->v[CP_PADDING] : list ? 40 : 0;
+		int steps = (m + p) / 8;
+		steps = steps < 0 ? 0 : steps > 10 ? 10 : steps;
+		st->indent = (uint8_t)(outer->indent + steps > MAX_INDENT ? MAX_INDENT : outer->indent + steps);
+	}
 }
 
 static void start_tag(Parser *P, int tag)
@@ -835,10 +1117,6 @@ static void start_tag(Parser *P, int tag)
 	if (flags & TF_BLOCK && tag != T_LI && tag != T_DT && tag != T_DD && tag != T_TR && tag != T_CAPTION)
 		close_if_open(P, T_P, stop_cell);
 
-	if (tag == T_INPUT) {
-		do_input(P);
-		return;
-	}
 	if (tag == T_OPTION) {
 		if (P->select < 0) return;
 		P->opt_has_value = attr(P, "value") != NULL;
@@ -849,12 +1127,22 @@ static void start_tag(Parser *P, int tag)
 	}
 	int hides = tag == T_HEAD || tag == T_SVG || tag == T_TEMPLATE || tag == T_IFRAME;
 	if (P->st.hidden) {
-		if (!(flags & TF_VOID)) push(P, tag);
+		if (tag == T_INPUT) do_input(P, 0);
+		else if (!(flags & TF_VOID)) push(P, tag, NULL, -2);
 		return;
 	}
-	if (!hides) hides = attr(P, "hidden") || style_hides(attr(P, "style"));
+	CssNode node;
+	CssStyle cs;
+	style_of(P, tag, &node, &cs);
+	if (flags & TF_VOID || tag == T_INPUT || tag == T_TEXTAREA || tag == T_BUTTON) sibling(P, P->depth, &node);
+	int unseen = attr(P, "hidden") || css_hides(&cs);
+	if (tag == T_INPUT) {
+		do_input(P, !unseen);
+		return;
+	}
+	if (!hides) hides = unseen;
 	if (hides && !(flags & TF_VOID) && tag != T_IFRAME) {
-		push(P, tag);
+		push(P, tag, &node, -2);
 		P->st.hidden = 1;
 		return;
 	}
@@ -862,9 +1150,20 @@ static void start_tag(Parser *P, int tag)
 	add_anchor(P, attr(P, "id"));
 	if (tag == T_A) add_anchor(P, attr(P, "name"));
 
+	/* What the page's style makes of the element: a block, or a part of
+	 * a line. The frame of a table keeps its own kind. */
+	int block = (flags & TF_BLOCK) != 0, after = -2, disp = 0;
+	if ((cs.set >> CP_DISPLAY & 1) && !(flags & TF_TABLE) && tag != T_BR && tag != T_HR) {
+		disp = cs.v[CP_DISPLAY];
+		int b = disp == D_BLOCK || disp == D_LIST;
+		if (b != block) after = b ? 0 : -1;
+		block = b;
+	}
 	/* The break before a block, in the state of what encloses it. */
-	if (tag == T_UL || tag == T_OL || tag == T_MENU || tag == T_DIR) brk(P, P->st.list ? 0 : 8);
-	else if (flags & TF_BLOCK) brk(P, tags[tag - 1].before);
+	if (block) {
+		if (tag == T_UL || tag == T_OL || tag == T_MENU || tag == T_DIR) brk(P, P->st.list ? 0 : 8);
+		else brk(P, flags & TF_BLOCK ? tags[tag - 1].before : 0);
+	}
 
 	if (flags & TF_VOID) {
 		switch (tag) {
@@ -885,6 +1184,7 @@ static void start_tag(Parser *P, int tag)
 			}
 			break;
 		}
+		if (block && !(flags & TF_BLOCK)) brk(P, 0);
 		return;
 	}
 
@@ -905,40 +1205,21 @@ static void start_tag(Parser *P, int tag)
 		begin_capture(P, T_BUTTON);
 		return;
 	}
-	push(P, tag);
-	if (attr_is(P, "align", "center")) P->st.style |= WS_CENTER;
+	push(P, tag, &node, after);
+	defaults(P, tag);
+	presentation(P, tag, flags);
+	if (cs.set) css_apply(P, tag, &cs, block && tag != T_TR);
 	switch (tag) {
-	case T_H1: P->st.style |= WS_BIG | WS_BOLD; break;
-	case T_H2: P->st.style |= WS_BIG; break;
-	case T_H3: case T_H4: case T_H5: case T_H6: case T_B: case T_STRONG: case T_TH: case T_DT:
-	case T_CAPTION: case T_LEGEND: case T_SUMMARY:
-		P->st.style |= WS_BOLD;
-		if (tag == T_TH) {
-			if (P->cells++) emit_box(P, WI_GAP, -1);
-			P->st.cell = d->n_items;
-		}
+	case T_TH: case T_TD:
+		if (P->cells++) emit_box(P, WI_GAP, -1);
+		P->st.cell = d->n_items;
 		break;
-	case T_I: case T_EM: case T_CITE: case T_VAR: case T_DFN: case T_ADDRESS: P->st.style |= WS_ITALIC; break;
-	case T_U: case T_INS: P->st.style |= WS_UNDER; break;
-	case T_S: case T_STRIKE: case T_DEL: P->st.style |= WS_STRIKE; break;
-	case T_CENTER: P->st.style |= WS_CENTER; break;
 	case T_PRE:
-		P->st.pre = 1;
-		P->st.style |= WS_PRE;
 		if (P->p < P->end && *P->p == '\n') P->p++;
 		else if (P->end - P->p > 1 && P->p[0] == '\r' && P->p[1] == '\n') P->p += 2;
 		break;
-	case T_BLOCKQUOTE: case T_DD:
-		if (P->st.indent + 5 <= MAX_INDENT) P->st.indent += 5;
-		break;
-	case T_UL: case T_OL: case T_MENU: case T_DIR:
-		if (P->st.indent + 5 <= MAX_INDENT) P->st.indent += 5;
-		P->st.list = tag == T_OL ? LIST_OL : LIST_UL;
-		if (P->st.depth < LISTS - 1) P->st.depth++;
-		P->ol[P->st.depth] = attr(P, "start") ? attr_int(P, "start") : 1;
-		break;
 	case T_LI: {
-		if (!P->st.list && P->st.indent + 5 <= MAX_INDENT) P->st.indent += 5;
+		if (P->st.nomark || (disp && disp != D_LIST)) break;
 		WebItem *it = add_item(P, WI_MARK);
 		if (!it) break;
 		int n = P->st.list == LIST_OL ? snprintf(buf, 16, "%d.", P->ol[P->st.depth]++) : snprintf(buf, 16, "\xa5");
@@ -948,17 +1229,6 @@ static void start_tag(Parser *P, int tag)
 		it->link = -1;
 		break;
 	}
-	case T_TABLE:
-		/* <center> centres the table, not what its cells hold */
-		P->st.style &= ~WS_CENTER;
-		P->st.cell = -1;
-		P->cells = 0;
-		break;
-	case T_TR: P->cells = 0; break;
-	case T_TD:
-		if (P->cells++) emit_box(P, WI_GAP, -1);
-		P->st.cell = d->n_items;
-		break;
 	case T_A:
 		P->st.link = -1;
 		if (attr_text(P, attr(P, "href"), buf, sizeof buf, 0) && strncasecmp(buf, "javascript:", 11) &&
@@ -1039,6 +1309,8 @@ static void skip_raw(Parser *P, const char *name)
 	P->p = P->end;
 }
 
+static const unsigned char *read_attrs(Parser *P, const unsigned char *p, int keep);
+
 /* A tag at P->p, which is at its '<'. Returns 0 if it is no tag. */
 static int read_tag(Parser *P)
 {
@@ -1056,6 +1328,19 @@ static int read_tag(Parser *P)
 		p++;
 	}
 	name[n] = 0;
+	P->p = read_attrs(P, p, !closing);
+	int tag = tag_find(name);
+	if (closing) end_tag(P, tag);
+	else if (tag == T_SCRIPT || tag == T_STYLE) {
+		if (!P->capture) skip_raw(P, name);
+	} else start_tag(P, tag);
+	return 1;
+}
+
+/* The attributes of a tag from p, up to and past its '>'. */
+static const unsigned char *read_attrs(Parser *P, const unsigned char *p, int keep)
+{
+	const unsigned char *end = P->end;
 	P->n_attrs = 0;
 	while (p < end && *p != '>') {
 		while (p < end && (is_space(*p) || *p == '/')) p++;
@@ -1079,15 +1364,126 @@ static int read_tag(Parser *P)
 				a.vlen = (int)(p - a.val);
 			}
 		}
-		if (a.nlen && P->n_attrs < ATTRS && !closing) P->attrs[P->n_attrs++] = a;
+		if (a.nlen && P->n_attrs < ATTRS && keep) P->attrs[P->n_attrs++] = a;
 	}
-	P->p = p < end ? p + 1 : end;
-	int tag = tag_find(name);
-	if (closing) end_tag(P, tag);
-	else if (tag == T_SCRIPT || tag == T_STYLE) {
-		if (!P->capture) skip_raw(P, name);
-	} else start_tag(P, tag);
-	return 1;
+	return p < end ? p + 1 : end;
+}
+
+
+/* ------------------------------------------------------- style sheets */
+
+static void add_need(Parser *P, const char *url)
+{
+	WebDoc *d = P->d;
+	/* A page from the network may not read the computer's files. */
+	int scheme = web_url_scheme(url);
+	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && !(scheme == WEB_FILE && P->page_file)) return;
+	for (int i = 0; i < d->n_need; i++)
+		if (!strcmp(web_str(d, d->need[i]), url)) return;
+	if (d->n_need < (int)(sizeof d->need / sizeof d->need[0])) {
+		uint32_t at = pool_str(d, url, strlen(url));
+		if (at) d->need[d->n_need++] = at;
+	}
+}
+
+static void use(Parser *P, const CssSheet *s)
+{
+	for (int i = 0; i < P->css.n; i++)
+		if (P->css.use[i] == s) return;
+	if (P->css.n < CSS_USES) P->css.use[P->css.n++] = s;
+}
+
+/* A sheet and those it imports, which come before it. */
+static void use_imports(Parser *P, WebStyles *ws, const CssSheet *s, int depth);
+static void use_sheet(Parser *P, WebStyles *ws, const char *url, int depth)
+{
+	CssSheet *s = ws ? web_styles_find(ws, url) : NULL;
+	if (!s) {
+		if (ws) add_need(P, url);
+		return;
+	}
+	if (css_is_failed(s)) return;
+	use_imports(P, ws, s, depth);
+	use(P, s);
+}
+
+static void use_imports(Parser *P, WebStyles *ws, const CssSheet *s, int depth)
+{
+	char url[WEB_URL_MAX];
+	for (int i = 0; i < css_imports(s) && depth < 3; i++)
+		if (!web_url_resolve(css_url(s), css_import(s, i), url, sizeof url)) use_sheet(P, ws, url, depth + 1);
+}
+
+static int media_ok(Parser *P)
+{
+	char m[200];
+	const Attr *a = attr(P, "media");
+	if (!a) return 1;
+	attr_text(P, a, m, sizeof m, 0);
+	return css_media_ok(m, P->css.width);
+}
+
+/* The sheets of the page, in its order, before any of it is read: a
+ * <style> late in the page is about all of it. */
+static void scan_sheets(Parser *P, WebStyles *ws)
+{
+	WebDoc *d = P->d;
+	const unsigned char *p = P->p, *end = P->end;
+	char name[12], buf[WEB_URL_MAX];
+	while (p < end && (p = memchr(p, '<', (size_t)(end - p)))) {
+		if (end - p >= 4 && !memcmp(p, "<!--", 4)) {
+			const unsigned char *e = p + 4;
+			while (e + 2 < end && !(e[0] == '-' && e[1] == '-' && e[2] == '>')) e++;
+			p = e + 2 < end ? e + 3 : end;
+			continue;
+		}
+		const unsigned char *q = p + 1;
+		int n = 0;
+		while (q < end && isalpha(*q) && n < 11) name[n++] = (char)tolower(*q++);
+		name[n] = 0;
+		if (!n || (q < end && isalnum(*q))) {
+			p++;
+			continue;
+		}
+		if (!strcmp(name, "script") || !strcmp(name, "style") || !strcmp(name, "textarea")) {
+			const unsigned char *body = read_attrs(P, q, 1), *e = body;
+			size_t nn = strlen(name);
+			while (e < end && (e = memchr(e, '<', (size_t)(end - e))) &&
+			       !(end - e > (long)nn + 2 && e[1] == '/' && !strncasecmp((const char *)e + 2, name, nn)))
+				e++;
+			if (!e) e = end;
+			if (!strcmp(name, "style") && media_ok(P) && P->n_own < (int)(sizeof P->own / sizeof P->own[0]) && !(ws && ws->off)) {
+				CssSheet *s = css_parse(d->base, (const char *)body, (size_t)(e - body), d->max / 4);
+				if (s) {
+					P->own[P->n_own++] = s;
+					use_imports(P, ws, s, 0);
+					use(P, s);
+				}
+			}
+			p = e;
+			continue;
+		}
+		if (!strcmp(name, "base") || !strcmp(name, "link")) {
+			p = read_attrs(P, q, 1);
+			if (!attr_text(P, attr(P, "href"), buf, sizeof buf, 0)) continue;
+			char url[WEB_URL_MAX];
+			if (web_url_resolve(d->base, buf, url, sizeof url)) continue;
+			if (name[0] == 'b') {
+				if (web_url_scheme(url) != WEB_FILE) memcpy(d->base, url, sizeof url);
+				continue;
+			}
+			char rel[64];
+			attr_text(P, attr(P, "rel"), rel, sizeof rel, 0);
+			for (char *r = rel; *r; r++) *r = (char)tolower((unsigned char)*r);
+			if (strstr(rel, "stylesheet") && !strstr(rel, "alternate") && media_ok(P) && !(ws && ws->off))
+				use_sheet(P, ws, url, 0);
+			continue;
+		}
+		p = q;
+	}
+	P->n_attrs = 0;
+	if (P->css.n) css_cascade_ready(&P->css);
+	d->sheets = P->css.n;
 }
 
 /* ------------------------------------------------------------ the page */
@@ -1151,14 +1547,14 @@ static int sniff_latin(const char *type, const char *body, size_t n)
 
 static void note(Parser *P, const char *text)
 {
-	P->st = (State){ .link = -1, .form = -1, .cell = -1 };
+	P->st = (State){ .link = -1, .form = -1, .cell = -1, .size = 100, .bg = P->d->bg };
 	P->capture = 0;
 	brk(P, 10);
 	P->st.style = WS_ITALIC;
 	emit_str(P, text);
 }
 
-void web_parse(WebDoc *d, const char *url, const char *type, const char *body, size_t n, long max_bytes)
+void web_parse(WebDoc *d, const char *url, const char *type, const char *body, size_t n, long max_bytes, WebStyles *ws)
 {
 	static Parser parser;	/* 5 KB: more than a small stack should carry */
 	Parser *P = &parser;
@@ -1172,6 +1568,12 @@ void web_parse(WebDoc *d, const char *url, const char *type, const char *body, s
 	P->st.link = -1;
 	P->st.form = -1;
 	P->st.cell = -1;
+	P->st.size = 100;
+	d->bg = P->st.bg = C_WHITE;
+	P->text_ink = C_BLACK;
+	P->link_ink = C_BLUE;
+	P->css.width = ws && ws->width > 0 ? ws->width : 600;
+	P->page_file = web_url_scheme(url) == WEB_FILE;
 	P->run = P->select = P->control = -1;
 	P->line_start = 1;
 	pool_str(d, "?", 1);	/* offset 0 is "no string" */
@@ -1201,7 +1603,7 @@ void web_parse(WebDoc *d, const char *url, const char *type, const char *body, s
 	if (d->kind == 2) {
 		P->st.pre = 1;
 		P->st.style = WS_PRE;
-	}
+	} else scan_sheets(P, ws);
 	while (P->p < P->end && !d->partial) {
 		unsigned c = *P->p;
 		if (c == '<' && d->kind == 1) {
@@ -1231,6 +1633,9 @@ void web_parse(WebDoc *d, const char *url, const char *type, const char *body, s
 		text_char(P, u);
 	}
 	if (P->capture == T_TITLE) end_capture(P);
+	for (int i = 0; i < P->n_own; i++) css_free(P->own[i]);
+	P->n_own = 0;
+	P->css.n = 0;
 	if (d->partial) {
 		/* Room for the note alone, in steps as small as it needs. */
 		d->max = d->used + 2048;
