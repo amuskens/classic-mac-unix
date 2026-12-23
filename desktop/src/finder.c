@@ -1180,17 +1180,15 @@ static void draw_region(View *v, Rect dirty)
 			v->scroll = limit(v);
 		if (v->scroll < 0)
 			v->scroll = 0;
-		box(s, w - 16, heading(v)-3, 16, h - heading(v)+3 - DESK_GROW_SIZE, C_GRAY2);
-		for (int k = 0; k < 2; k++) {
-			int y = k ? h - 16 - DESK_GROW_SIZE : heading(v)-3;
-			if (gfx_scroll_arrow(s, w - 16, y, k, 0, k ? v->scroll >= limit(v) : !v->scroll))
-				continue;
-			box(s, w - 16, y, 16, 16, C_WHITE);
-			for (int j = 0; j < 5; j++)
-				gfx_hline(s, w - 8 - j, w - 7 + j, y + (k ? 10 - j : 5 + j), C_BLACK);
-		}
-		if (limit(v))
-			box(s, w - 16, heading(v)+13 + (h - heading(v)-45 - DESK_GROW_SIZE) * v->scroll / limit(v), 16, 16, C_WHITE);
+		/* The scroll bar (gfx.h): System 7 dims its arrows only when
+		 * there is nothing to scroll, Platinum also at either end. */
+		int max = limit(v), top = heading(v)-3, plat = gfx_platinum && gfx_screen_bits > 1;
+		gfx_sb_track(s, rect_make(w - 16, top, 16, h - top - DESK_GROW_SIZE), max > 0, 0);
+		for (int k = 0; k < 2; k++)
+			gfx_sb_arrow(s, w - 16, k ? h - 16 - DESK_GROW_SIZE : top, k, 0,
+			             !max || (plat && (k ? v->scroll >= max : !v->scroll)));
+		if (max)
+			gfx_sb_thumb(s, w - 16, heading(v)+13 + (h - heading(v)-45 - DESK_GROW_SIZE) * v->scroll / max, 16, 0);
 		gfx_grow_box(s);
 		if (v->bar) {
 			int base = h - status_h(v);

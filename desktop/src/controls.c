@@ -7,7 +7,7 @@
 /* evdev codes also used by the portable host tests. */
 enum { ESC = 1, TAB = 15, ENTER = 28, SPACE = 57, KPENTER = 96, HOME = 102,
        UP, PGUP, LEFT, RIGHT, END, DOWN, PGDN };
-enum { ROW = 20, BAR = 16, ARROW = 14, MAX_MENU = 8 };
+enum { ROW = 20, BAR = 16, ARROW = 14, SB_ARROW = 16, MAX_MENU = 8 };
 enum { ABOVE = -1, BELOW = -2, LINE_UP = -3, LINE_DOWN = -4, THUMB = -5, OPENING = -6 };
 
 static int limit(int x, int hi) { return x < 0 || hi < 0 ? 0 : x > hi ? hi : x; }
@@ -27,6 +27,9 @@ static const char *item(const UiControl *c, int i)
 	if (i >= 0 && i < c->count && c->items && c->items[i]) return c->items[i];
 	return c->label ? c->label : "";
 }
+/* System 7 draws control titles, list cells and popup items in the system
+ * font, Chicago (gfx's "bold" face). UI_SMALL asks for the small one. */
+static int system_font(const UiControl *c) { return !(c->flags & UI_SMALL); }
 static void arrow(Surface *s, int x, int y, int down, int ink)
 {
 	for (int i = 0; i < 5; i++)
@@ -57,16 +60,21 @@ static List list_layout(const UiControl *c)
 	List l = {.rows = (r.y1-r.y0)/rowh(c)};
 	l.max = limit(c->count - l.rows, c->count);
 	l.top = c->first ? limit(*c->first, l.max) : 0;
-	if (c->flags & UI_CLASSIC) l.bar = rect_make(r.x1-BAR, r.y0, BAR, r.y1-r.y0);
+	/* As the List Manager places it: over the frame's right, top and
+	 * bottom lines, arrows 16 high, a 16-pixel thumb (proportional in
+	 * Platinum). */
+	Rect bar = rect_make(c->r.x1-BAR, c->r.y0, BAR, c->r.y1-c->r.y0);
+	if (c->flags & UI_CLASSIC) l.bar = bar;
 	if (!l.max || !l.rows || !c->first) return l;
-	l.bar = rect_make(r.x1-BAR, r.y0, BAR, r.y1-r.y0);
-	int track = r.y1-r.y0-2*ARROW;
+	l.bar = bar;
+	int track = bar.y1-bar.y0-2*SB_ARROW;
 	if (track < 1) return l;
-	int size = track*l.rows/c->count;
+	int size = gfx_platinum && gfx_screen_bits > 1 ? track*l.rows/c->count : 16;
 	if (size < 10) size = 10;
+	if (size > track) size = track;
 	l.travel = limit(track-size, track);
-	int y = r.y0+ARROW+(l.top*l.travel+l.max/2)/l.max;
-	l.thumb = rect_make(l.bar.x0, y, BAR, track-l.travel);
+	int y = bar.y0+SB_ARROW+(l.top*l.travel+l.max/2)/l.max;
+	l.thumb = rect_make(bar.x0, y, BAR, size);
 	return l;
 }
 /* Row hits are one-based so zero means outside a selectable part. */
@@ -74,8 +82,8 @@ static int list_hit(const UiControl *c, List l, int x, int y)
 {
 	if (!rect_contains(rect_inset(c->r, 1), x, y)) return 0;
 	if (rect_contains(l.bar, x, y)) {
-		if (y < l.bar.y0+ARROW) return LINE_UP;
-		if (y >= l.bar.y1-ARROW) return LINE_DOWN;
+		if (y < l.bar.y0+SB_ARROW) return LINE_UP;
+		if (y >= l.bar.y1-SB_ARROW) return LINE_DOWN;
 		if (y < l.thumb.y0) return ABOVE;
 		return y < l.thumb.y1 ? THUMB : BELOW;
 	}
@@ -90,25 +98,17 @@ static void draw_list(Surface *s, const UiControl *c, int part, int ink)
 	gfx_frame(s, r, ink);
 	if (!rect_empty(l.bar)) {
 		Rect b = l.bar;
-		gfx_fill(s, b, l.max ? C_GRAY2 : C_WHITE);	/* nothing to scroll: an empty bar */
-		gfx_vline(s, b.x0, b.y0, b.y1, ink);
+		int off = !enabled(c);
+		gfx_sb_track(s, b, l.max > 0, off);
 		for (int i = 0; i < 2; i++) {
-			int y = i ? b.y1-ARROW : b.y0;
-			int down = part == (i ? LINE_DOWN : LINE_UP);
-			int dim = i ? l.top == l.max : !l.top;
-			/* Share the 16-pixel ROM button border with the list frame. */
-			if (gfx_scroll_arrow(s,b.x0,y-1,i,down,dim || !enabled(c))) continue;
-			gfx_fill(s, rect_make(b.x0+1, y, BAR-1, ARROW), down ? ink : C_WHITE);
-			gfx_hline(s, b.x0, b.x1, i ? y : y+ARROW-1, ink);
-			arrow(s, b.x0+8, y+7, i, down ? C_WHITE : dim ? C_GRAY3 : ink);
+			/* System 7 dims the arrows only when there is nothing to
+			 * scroll; Platinum also at the end already reached. */
+			int dim = off || !l.max || (gfx_platinum && gfx_screen_bits > 1 && (i ? l.top == l.max : !l.top));
+			gfx_sb_arrow(s, b.x0, i ? b.y1-SB_ARROW : b.y0, i, !dim && part == (i ? LINE_DOWN : LINE_UP), dim);
 		}
-		if (!rect_empty(l.thumb)) {
-			gfx_fill(s, l.thumb, part == THUMB ? C_GRAY1 : C_WHITE);
-			gfx_frame(s, l.thumb, ink);
-			int y = (l.thumb.y0+l.thumb.y1)/2;
-			for (int k = -2; k <= 2; k += 2) gfx_hline(s, b.x0+4, b.x1-4, y+k, C_GRAY4);
-		}
-		r.x1 -= BAR;
+		if (!rect_empty(l.thumb) && !off)
+			gfx_sb_thumb(s, l.thumb.x0, l.thumb.y0, l.thumb.y1-l.thumb.y0, part == THUMB);
+		r.x1 = b.x0+1;	/* the rows end at the bar's left line */
 	}
 	Rect clip = s->clip;
 	for (int j = 0; j < l.rows && l.top+j < c->count; j++) {
@@ -120,8 +120,9 @@ static void draw_list(Surface *s, const UiControl *c, int part, int ink)
 		int hilite = ink == C_BLACK ? C_SELECT : ink;
 		if (sel) gfx_fill(s, row, hilite);
 		if (c->row) c->row(s, row, i, sel);
-		else gfx_text(s, row.x0+6, row.y0+14, item(c,i),
-		              sel ? (hilite == ink ? C_WHITE : gfx_select_ink()) : ink, !!(c->flags & UI_BOLD));
+		else gfx_text(s, row.x0+6, row.y0+rowh(c)-(rowh(c) >= ROW ? 6 : 4), item(c,i),
+		              sel ? (hilite == ink ? C_WHITE : gfx_select_ink()) : ink, system_font(c));
+		if (!enabled(c) && gfx_screen_bits == 1) gfx_gray_out(s, row);
 	}
 	s->clip = clip;
 }
@@ -144,7 +145,7 @@ static Menu menu_layout(const UiControl *c, Rect bounds, int first)
 	int y = below >= h+2 ? r.y1 : above >= h+2 ? r.y0-h : bounds.y0;
 	Rect box = {r.x0, y, r.x1, y+h};
 	/* A menu in the system font is as wide as its widest item, as on the Mac. */
-	if (c->flags & UI_BOLD) {
+	if (system_font(c)) {
 		int w = r.x1-r.x0;
 		for (int i = 0; i < c->count; i++) {
 			int iw = 20+gfx_text_width(item(c,i), 1)+10;
@@ -194,7 +195,7 @@ static void draw_menu(Surface *s, const UiControl *c, const UiState *u)
 		if (rect_empty(s->clip)) continue;
 		if (i == u->cursor && !off) gfx_fill(s, row, C_BLACK);
 		if (i == c->value) tick(s, b.x0+5, y+10, ink);
-		gfx_text(s, b.x0+20, y+14, item(c,i), ink, !!(c->flags & UI_BOLD));
+		gfx_text(s, b.x0+20, y+14, item(c,i), ink, system_font(c));
 	}
 	s->clip = clip;
 }
@@ -222,7 +223,9 @@ void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 		const UiControl *c = a+i;
 		Rect r = c->r;
 		int dim = !enabled(c), down = !dim && u->pressed == c->id && u->inside;
-		int ink = dim ? C_GRAY4 : C_BLACK;
+		/* 1-bit: draw in black and gray it out once (gfx_gray_out), as
+		 * System 7 does; a gray ink would be dithered away as well. */
+		int ink = dim && gfx_screen_bits > 1 ? C_GRAY4 : C_BLACK;
 		int x = r.x0+8, y = (r.y0+r.y1)/2;
 		const char *label = c->label ? c->label : "";
 		if (c->kind == UI_FIELD) continue;
@@ -238,7 +241,9 @@ void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 			gfx_frame(s, r, ink);
 			arrow(s, r.x1-12, y, 1, ink);
 			s->clip = rect_isect(clip, (Rect){r.x0+4,r.y0+1,r.x1-22,r.y1-1});
-			gfx_text(s, x+c->inset, y+4, item(c,c->value), ink, !!(c->flags & UI_BOLD));
+			gfx_text(s, x+c->inset, y+4, item(c,c->value), ink, system_font(c));
+			s->clip = clip;
+			if (dim && gfx_screen_bits == 1) gfx_gray_out(s, rect_inset(r, 1));
 		} else {
 			s->clip = rect_isect(clip, r);
 			if (!gfx_toggle(s,x-8,y-8,c->kind == UI_RADIO,c->value,down,ink)) {
@@ -253,7 +258,8 @@ void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 					if (c->value) gfx_disc(s, x, y, 3, down ? C_WHITE : ink);
 				}
 			}
-			gfx_text(s, x+12, y+4, label, ink, !!(c->flags & UI_BOLD));
+			int end = gfx_text(s, x+12, y+4, label, ink, system_font(c));
+			if (dim && gfx_screen_bits == 1) gfx_gray_out(s, (Rect){x+11, r.y0, end+1, r.y1});
 		}
 		s->clip = clip;
 		if (!dim && u->focus == c->id && !(c->flags & UI_CLASSIC)) focus_ring(s, rect_inset(r, c->flags & UI_DEFAULT ? -6 : -2));
@@ -472,7 +478,7 @@ int ui_event(UiState *u, const UiControl *a, int n, Rect bounds, const struct de
 		List l = list_layout(c);
 		int hit = list_hit(c,l,e->x,e->y);
 		if (u->part == THUMB && l.travel) {
-			int y = limit(e->y-u->grab-l.bar.y0-ARROW,l.travel);
+			int y = limit(e->y-u->grab-l.bar.y0-SB_ARROW,l.travel);
 			int top = (y*l.max+l.travel/2)/l.travel;
 			*c->first = top;
 			return up || top != l.top ? -1 : 0;

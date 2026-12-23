@@ -462,15 +462,13 @@ static void srch_draw_region(Rect dirty)
 	gfx_set_clip(s, dirty);
 	/* The scroll bar, as in Finder windows. */
 	int top = sr_rows_y() - 1, lim = sr_limit();
-	box(s, w - 16, top, 16, h - top - DESK_GROW_SIZE, C_GRAY2);
-	for (int k = 0; k < 2; k++) {
-		int y = k ? h - 16 - DESK_GROW_SIZE : top;
-		if (gfx_scroll_arrow(s, w - 16, y, k, 0, k ? srch.top >= lim : !srch.top)) continue;
-		box(s, w - 16, y, 16, 16, C_WHITE);
-		for (int j = 0; j < 5; j++) gfx_hline(s, w - 8 - j, w - 7 + j, y + (k ? 10 - j : 5 + j), C_BLACK);
-	}
+	int plat = gfx_platinum && gfx_screen_bits > 1;
+	gfx_sb_track(s, rect_make(w - 16, top, 16, h - top - DESK_GROW_SIZE), lim > 0, 0);
+	for (int k = 0; k < 2; k++)
+		gfx_sb_arrow(s, w - 16, k ? h - 16 - DESK_GROW_SIZE : top, k, 0,
+		             !lim || (plat && (k ? srch.top >= lim : !srch.top)));
 	int travel = h - top - 32 - DESK_GROW_SIZE - 16;
-	if (lim && travel > 0) box(s, w - 16, top + 16 + travel * srch.top / lim, 16, 16, C_WHITE);
+	if (lim && travel > 0) gfx_sb_thumb(s, w - 16, top + 16 + travel * srch.top / lim, 16, 0);
 	/* Status bar: what was found, or where the selection is. */
 	int sy = h - sr_status_h();
 	char text[FIND_PATH + 64], fitted[256];
