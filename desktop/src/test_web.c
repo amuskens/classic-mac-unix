@@ -164,6 +164,8 @@ static void test_urls(void)
 	CHECK(!strcmp(out, WEB_SEARCH "?q=two+words+%26+more") && !guessed, "typed words: %s", out);
 	web_url_typed("caf\x8e", out, sizeof out, &guessed);
 	CHECK(!strcmp(out, WEB_SEARCH "?q=caf%C3%A9"), "typed MacRoman: %s", out);
+	web_url_typed("view-source:example.test/a", out, sizeof out, &guessed);
+	CHECK(!strcmp(out, "view-source:https://example.test/a"), "typed source: %s", out);
 	web_url_typed("about:home", out, sizeof out, &guessed);
 	CHECK(!strcmp(out, "about:home"), "typed about: %s", out);
 	CHECK(web_url_same_page("http://a/b#c", "http://a/b") && !web_url_same_page("http://a/b", "http://a/c"), "same page");
@@ -177,13 +179,17 @@ static void check_layout(const WebLayout *l, const WebDoc *d, int width, const c
 		int end = i + 1 < l->n_lines ? (int)l->lines[i + 1].first : l->n_frags;
 		if (ln->y < y || ln->h <= 0 || (int)ln->first >= end) bad++;
 		y = ln->y + ln->h;
-		int x = -1000;
+		int x = -1000, row = 0;
+		/* a table's row: its cells' lines are side by side */
+		if (end > (int)ln->first)
+			for (uint32_t j = 0; j < l->frags[ln->first].item; j++)
+				row += d->items[j].kind == WI_TABLE ? 1 : d->items[j].kind == WI_TABLE_END ? -1 : 0;
 		for (int k = (int)ln->first; k < end; k++) {
 			const WebFrag *f = &l->frags[k];
 			const WebItem *it = &d->items[f->item];
 			if (f->y < ln->y || f->y + f->h > ln->y + ln->h || f->w < 0) bad++;
 			if (it->kind == WI_MARK) continue;
-			if (f->x < x || f->x < WEB_MARGIN || f->x + f->w > width) bad++;
+			if ((f->x < x && !row) || f->x < WEB_MARGIN || f->x + f->w > width) bad++;
 			x = f->x + f->w;
 			if ((it->kind == WI_TEXT) && (f->text < it->text || f->text + f->len > it->text + it->len)) bad++;
 		}
@@ -196,7 +202,7 @@ static void test_parse(const char *pages)
 	size_t n;
 	char *body = slurp(pages, "basic.html", &n);
 	WebDoc d;
-	web_parse(&d, "http://example.test/dir/page.html", "text/html; charset=utf-8", body, n, 1 << 20);
+	web_parse(&d, "http://example.test/dir/page.html", "text/html; charset=utf-8", body, n, 1 << 20, NULL);
 	const char *t = all_text(&d);
 	CHECK(d.kind == 1 && !d.partial, "kind %d", d.kind);
 	CHECK(!strcmp(d.title, "A test page"), "title \"%s\"", d.title);
@@ -253,20 +259,20 @@ static void test_parse(const char *pages)
 	free(body);
 
 	body = slurp(pages, "latin1.html", &n);
-	web_parse(&d, "http://example.test/", "text/html", body, n, 1 << 20);
+	web_parse(&d, "http://example.test/", "text/html", body, n, 1 << 20, NULL);
 	CHECK(strstr(all_text(&d), "caf\x8e \xd2quoted\xd3"), "Latin-1 from <meta>: %s", all_text(&d));
 	web_doc_free(&d);
-	web_parse(&d, "http://example.test/", "text/html; charset=utf-8", body, n, 1 << 20);
+	web_parse(&d, "http://example.test/", "text/html; charset=utf-8", body, n, 1 << 20, NULL);
 	CHECK(strstr(all_text(&d), "caf\x8e"), "a stray Latin-1 byte in UTF-8");
 	web_doc_free(&d);
 	free(body);
 
 	/* Other kinds of reply. */
 	static const char plain[] = "a < b\n\tand &amp; so on\n";
-	web_parse(&d, "http://example.test/a.txt", "text/plain", plain, sizeof plain - 1, 1 << 20);
+	web_parse(&d, "http://example.test/a.txt", "text/plain", plain, sizeof plain - 1, 1 << 20, NULL);
 	CHECK(d.kind == 2 && strstr(all_text(&d), "a < b|        and &amp; so on|"), "plain text: %s", all_text(&d));
 	web_doc_free(&d);
-	web_parse(&d, "http://example.test/a.zip", "application/zip", "PK\3\4\0\0", 6, 1 << 20);
+	web_parse(&d, "http://example.test/a.zip", "application/zip", "PK\3\4\0\0", 6, 1 << 20, NULL);
 	CHECK(d.kind == 0 && strstr(all_text(&d), "cannot show"), "a file that is no page");
 	web_doc_free(&d);
 	CHECK(web_content_kind(NULL, "<!DOCTYPE html><p>x", 19, "file:///a") == 1, "a file sniffed as HTML");
@@ -277,7 +283,7 @@ static void test_parse(const char *pages)
 	size_t big_n = 0, cap = 400000;
 	char *big = malloc(cap);
 	while (big_n + 64 < cap) big_n += (size_t)snprintf(big + big_n, cap - big_n, "<p>Paragraph <a href=x%zu>%zu</a></p>\n", big_n, big_n);
-	web_parse(&d, "http://example.test/", "text/html", big, big_n, 64 << 10);
+	web_parse(&d, "http://example.test/", "text/html", big, big_n, 64 << 10, NULL);
 	const WebItem *end = &d.items[d.n_items - 1];
 	CHECK(d.partial && d.used <= (64 << 10) + 2048 && end->kind == WI_TEXT && end->len > 20 &&
 	      !strncmp(d.pool + end->text, "[The rest of this page was left out", 35), "memory limit: partial %d, %ld bytes", d.partial, d.used);
@@ -286,6 +292,198 @@ static void test_parse(const char *pages)
 }
 
 /* Any bytes at all must leave a document that can be set and drawn. */
+/* The first text item that holds `text`, or NULL. */
+static const WebItem *item_with(const WebDoc *d, const char *text)
+{
+	size_t n = strlen(text);
+	for (int i = 0; i < d->n_items; i++) {
+		const WebItem *it = &d->items[i];
+		if (it->kind != WI_TEXT) continue;
+		for (uint32_t k = 0; k + n <= it->len; k++)
+			if (!memcmp(d->pool + it->text + k, text, n)) return it;
+	}
+	return NULL;
+}
+
+/* The fragment that starts the text item holding `text`, or NULL. */
+static const WebFrag *frag_with(const WebLayout *l, const WebDoc *d, const char *text)
+{
+	const WebItem *it = item_with(d, text);
+	if (!it) return NULL;
+	for (int i = 0; i < l->n_frags; i++)
+		if (&d->items[l->frags[i].item] == it) return &l->frags[i];
+	return NULL;
+}
+
+/* Tables in columns: spans, widths, wrapping in a cell, nesting, and
+ * tables too wide to set or broken. */
+static void test_tables(const char *pages)
+{
+	size_t n;
+	char *body = slurp(pages, "table.html", &n);
+	WebDoc d;
+	WebLayout l = { 0 };
+	web_parse(&d, "http://example.test/t.html", "text/html", body, n, 1 << 20, NULL);
+	web_layout(&l, &d, 560);
+	check_layout(&l, &d, 560, "table.html");
+	const WebFrag *name = frag_with(&l, &d, "Name"), *guns = frag_with(&l, &d, "Guns"), *notes = frag_with(&l, &d, "Notes");
+	const WebFrag *vic = frag_with(&l, &d, "Victory"), *gun = frag_with(&l, &d, "104"), *flag = frag_with(&l, &d, "Flagship");
+	const WebFrag *both = frag_with(&l, &d, "Both"), *after = frag_with(&l, &d, "Text after");
+	CHECK(name && guns && notes && vic && gun && flag && both && after, "the table's cells are set");
+	if (name && guns && notes && vic && gun && flag && both && after) {
+		CHECK(name->y == guns->y && guns->y == notes->y && name->x < guns->x && guns->x < notes->x, "a row in columns");
+		CHECK(flag->x > guns->x + guns->w && flag->x <= notes->x && flag->y > notes->y, "a cell under its column's head");
+		CHECK(gun->x + gun->w > guns->x + guns->w - 2, "a cell set to the right");
+		CHECK(vic->y > flag->y, "a short cell in the middle of a tall row");
+		CHECK(both->x == vic->x, "a spanning cell");
+		CHECK(after->y > both->y + both->h && after->x == WEB_MARGIN, "text after the table");
+	}
+	const WebFrag *side = frag_with(&l, &d, "Side"), *main = frag_with(&l, &d, "The main"), *inner = frag_with(&l, &d, "inner"),
+		      *tab = frag_with(&l, &d, "cells"), *end = frag_with(&l, &d, "no end");
+	CHECK(side && main && inner && tab && end, "a page laid out with tables");
+	if (side && main && inner && tab && end) {
+		CHECK(side->y <= main->y && main->x >= side->x + 110, "the side column: %d %d", side->x, main->x);
+		CHECK(inner->x >= main->x && inner->y > main->y && tab->y == inner->y && tab->x > inner->x, "a table in a cell");
+		CHECK(end->y > inner->y, "a table without its end");
+	}
+	/* too narrow for the columns: the cells follow each other */
+	web_layout(&l, &d, 104);
+	check_layout(&l, &d, 104, "table.html");
+	web_layout_free(&l);
+	web_doc_free(&d);
+	free(body);
+
+	/* deep, wide and broken tables */
+	char *page = malloc(200000);
+	int k = 0;
+	for (int i = 0; i < 40; i++) k += sprintf(page + k, "<table border><tr><td>%d<td>", i);
+	k += sprintf(page + k, "<tr>");
+	for (int i = 0; i < 100; i++) k += sprintf(page + k, "<td colspan=%d>w%d", i % 3 ? 1 : 70, i);
+	for (int i = 0; i < 300; i++) k += sprintf(page + k, "<tr><td>row %d<td width=9999>x</table>", i);
+	for (int i = 0; i < 3000; i++) k += sprintf(page + k, "<tr>");
+	k += sprintf(page + k, "<table><caption>only a caption</caption></table><table></table><td>lost cell");
+	web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+	int widths[] = { 640, 300, 104 };
+	for (int i = 0; i < 3; i++) {
+		web_layout(&l, &d, widths[i]);
+		check_layout(&l, &d, widths[i], "deep tables");
+	}
+	web_layout_free(&l);
+	web_doc_free(&d);
+	free(page);
+}
+
+/* Style sheets: what they hide, how text looks, @media, var(), and sheets
+ * fetched for a page and kept for the next. */
+static void test_css(const char *pages)
+{
+	size_t n;
+	char *body = slurp(pages, "style.html", &n);
+	WebStyles ws = { .width = 600, .max = 1 << 20 };
+	WebDoc d;
+	web_parse(&d, "http://example.test/s.html", "text/html", body, n, 1 << 20, &ws);
+	const char *t = all_text(&d);
+	static const char *const hidden[] = { "gone by", "screen reader", "hidden note", "advert", "narrow only", "lost",
+					      "inline hidden" };
+	for (unsigned i = 0; i < sizeof hidden / sizeof hidden[0]; i++) CHECK(!strstr(t, hidden[i]), "\"%s\" hidden: %s", hidden[i], t);
+	static const char *const shown[] = { "Seen text", "kept note", "real link", "wide only", "screen words", "Old green" };
+	for (unsigned i = 0; i < sizeof shown / sizeof shown[0]; i++) CHECK(strstr(t, shown[i]), "\"%s\" shown: %s", shown[i], t);
+	CHECK(d.sheets == 1 && !d.n_need, "%d sheets, %d to fetch", d.sheets, d.n_need);
+	CHECK(d.bg == C_WHITE, "the page is white");
+
+	/* The menu: no marks, no breaks, the second item in capitals. */
+	const WebItem *a = item_with(&d, "Alpha"), *g = item_with(&d, "Gamma");
+	CHECK(a && g && item_with(&d, "BETA"), "the menu's items: %s", t);
+	for (const WebItem *it = a; a && g && it < g; it++)
+		CHECK(it->kind != WI_MARK && it->kind != WI_BREAK, "an inline list keeps to its line");
+
+	const WebItem *it = item_with(&d, "Card title");
+	CHECK(it && it->style & WS_BOLD && desk_palette[it->ink][0] > 150 && desk_palette[it->ink][1] < 60, "child selector and var(): bold red");
+	it = item_with(&d, "Not a card title");
+	CHECK(it && !(it->style & WS_BOLD) && it->ink == C_BLACK, "the same class outside the card is plain");
+	it = item_with(&d, "deep");
+	CHECK(it && it->style & WS_ITALIC, "descendant selector");
+	it = item_with(&d, "Centred after");
+	CHECK(it && it->style & WS_CENTER, "h2 + p is centred");
+	it = item_with(&d, "Not centred");
+	CHECK(it && !(it->style & WS_CENTER), "the next paragraph is not");
+	it = item_with(&d, "Large words");
+	CHECK(it && it->style & WS_BIG, "2em is large");
+	it = item_with(&d, "Pale words");
+	CHECK(it && it->ink == C_BLACK, "text as pale as the page is shown in black");
+	it = item_with(&d, "Dark words");
+	CHECK(it && it->style & WS_BG && web_lum(it->bg) < 40 && web_lum(it->ink) > 200, "white on black");
+	it = item_with(&d, "inline red");
+	CHECK(it && it->style & WS_BOLD && desk_palette[it->ink][0] > 200 && desk_palette[it->ink][2] < 60, "a style attribute");
+	it = item_with(&d, "plain link");
+	CHECK(it && it->link >= 0 && it->style & WS_NOUNDER, "a link without its line");
+	it = item_with(&d, "real link");
+	CHECK(it && it->ink == C_BLUE && !(it->style & WS_NOUNDER), "an ordinary link");
+	it = item_with(&d, "right words");
+	CHECK(it && it->style & WS_RIGHT, "text-align: right");
+	it = item_with(&d, "Old green");
+	CHECK(it && it->style & WS_BIG && desk_palette[it->ink][1] > 100 && desk_palette[it->ink][0] < 60, "<font color size>");
+	WebLayout l = { 0 };
+	web_layout(&l, &d, 400);
+	check_layout(&l, &d, 400, "style.html");
+	web_layout_free(&l);
+	web_doc_free(&d);
+
+	/* A narrow window takes the other @media rules. */
+	ws.width = 300;
+	web_parse(&d, "http://example.test/s.html", "text/html", body, n, 1 << 20, &ws);
+	t = all_text(&d);
+	CHECK(strstr(t, "narrow only") && !strstr(t, "wide only"), "@media by width: %s", t);
+	web_doc_free(&d);
+	free(body);
+
+	/* A sheet the page names is asked for, kept, and used. */
+	static const char page[] = "<link rel=stylesheet href=\"/site.css\"><link rel=stylesheet media=print href=p.css>"
+				   "<link rel=\"alternate stylesheet\" href=alt.css><p class=x>styled</p><p class=y>gone</p>";
+	static const char sheet[] = "@import url(\"more.css\");\n.x { color: #0000ff; font-weight: 700 }";
+	static const char more[] = ".y { display: none }";
+	ws.width = 600;
+	web_parse(&d, "http://example.test/dir/a.html", "text/html", page, sizeof page - 1, 1 << 20, &ws);
+	CHECK(d.n_need == 1 && !strcmp(web_str(&d, d.need[0]), "http://example.test/site.css"), "%d sheets to fetch", d.n_need);
+	web_doc_free(&d);
+	web_styles_add(&ws, "http://example.test/site.css", sheet, sizeof sheet - 1);
+	web_parse(&d, "http://example.test/dir/a.html", "text/html", page, sizeof page - 1, 1 << 20, &ws);
+	CHECK(d.n_need == 1 && !strcmp(web_str(&d, d.need[0]), "http://example.test/more.css"), "the import is wanted next");
+	it = item_with(&d, "styled");
+	CHECK(it && it->style & WS_BOLD, "the fetched sheet is used");
+	web_doc_free(&d);
+	web_styles_add(&ws, "http://example.test/more.css", more, sizeof more - 1);
+	web_parse(&d, "http://example.test/dir/a.html", "text/html", page, sizeof page - 1, 1 << 20, &ws);
+	CHECK(!d.n_need && !strstr(all_text(&d), "gone") && d.sheets == 2, "the import is used: %s", all_text(&d));
+	web_doc_free(&d);
+	/* One that could not be had is not asked for again. */
+	static const char page2[] = "<link rel=stylesheet href=missing.css><p>text</p>";
+	web_styles_add(&ws, "http://example.test/dir/missing.css", NULL, 0);
+	web_parse(&d, "http://example.test/dir/b.html", "text/html", page2, sizeof page2 - 1, 1 << 20, &ws);
+	CHECK(!d.n_need, "a failed sheet is remembered");
+	web_doc_free(&d);
+	/* A page from the network does not get the computer's files. */
+	static const char page3[] = "<link rel=stylesheet href=\"file:///etc/x.css\"><p>text</p>";
+	web_parse(&d, "http://example.test/", "text/html", page3, sizeof page3 - 1, 1 << 20, &ws);
+	CHECK(!d.n_need, "no file: sheets for a page from the network");
+	web_doc_free(&d);
+	web_styles_free(&ws);
+
+	/* Damaged sheets of any bytes at all. */
+	srand(7);
+	for (int round = 0; round < 300; round++) {
+		char junk[600];
+		static const char bits[] = "{}();:,.#[]=\"'*>+~@ \n/!-_azAZ09%\\";
+		int m = rand() % (int)sizeof junk;
+		for (int i = 0; i < m; i++) junk[i] = round & 1 ? bits[rand() % (int)(sizeof bits - 1)] : (char)rand();
+		char html[800];
+		int hn = snprintf(html, sizeof html, "<style>%.*s</style><p class=a id=b style=\"%.*s\">x</p>", m, junk, m > 80 ? 80 : m, junk);
+		WebStyles w2 = { .width = 500 };
+		web_parse(&d, "http://example.test/", "text/html", html, (size_t)(hn < (int)sizeof html ? hn : (int)sizeof html - 1), 1 << 20, &w2);
+		web_doc_free(&d);
+	}
+}
+
 static void test_garbage(const char *pages)
 {
 	static const char *const names[] = { "basic.html", "broken.html" };
@@ -301,7 +499,7 @@ static void test_garbage(const char *pages)
 		for (size_t cut = 0; cut <= n; cut += cut < 200 ? 1 : 37) {
 			char *part = malloc(cut + 1);
 			memcpy(part, body, cut);
-			web_parse(&d, "http://example.test/", "text/html", part, cut, 1 << 20);
+			web_parse(&d, "http://example.test/", "text/html", part, cut, 1 << 20, NULL);
 			web_layout(&l, &d, 300);
 			check_layout(&l, &d, 300, "a page cut short");
 			web_layout_draw(&l, &d, &s, 0, 0, rect_make(0, 0, 300, 200), &m);
@@ -317,7 +515,7 @@ static void test_garbage(const char *pages)
 				seed = seed * 1103515245 + 12345;
 				mut[at] = (char)("<>&\"'=/ \0\xff#;-!a"[(seed >> 8) % 16]);
 			}
-			web_parse(&d, "http://example.test/", round & 1 ? "text/html" : NULL, mut, n, round & 2 ? 20000 : 1 << 20);
+			web_parse(&d, "http://example.test/", round & 1 ? "text/html" : NULL, mut, n, round & 2 ? 20000 : 1 << 20, NULL);
 			web_layout(&l, &d, 60 + round);
 			check_layout(&l, &d, 60 + round > 104 ? 60 + round : 104, "a damaged page");
 			web_layout_draw(&l, &d, &s, 0, -(round * 7), rect_make(0, 0, 300, 200), &m);
@@ -515,6 +713,176 @@ static void test_view(const char *pages, const char *pics)
 	web_close(&web);
 }
 
+/* The selected text, as the clipboard gets it. */
+static char *copied(void)
+{
+	size_t n = 0;
+	char *t = web_copy(&web, &n);
+	if (!t) return strdup("");
+	char *z = realloc(t, n + 1);
+	z[n] = 0;
+	return z;
+}
+
+/* Finding, selecting, the source, bookmarks and saving. */
+static void test_browse(const char *pages)
+{
+	size_t n;
+	int flags, x = 0, y = 0;
+	static uint8_t drawn[SW * SH];
+	surface_init(&surf, pix, W, H, SW);
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	web_set_bookmarks(&web, "# mine\nhttp://a.test/\tFirst site\n\nhttp://b.test/x\n", 49);
+	CHECK(!strcmp(web_bookmarks(&web), "http://a.test/\tFirst site\nhttp://b.test/x\n"), "bookmarks read: %s", web_bookmarks(&web));
+	web_open(&web, "about:home");
+	CHECK(strstr(all_text(&web.doc), "First site") && strstr(all_text(&web.doc), "http://b.test/x"), "the home page lists them");
+	web_open(&web, "http://example.test/dir/page.html");
+	char *body = slurp(pages, "basic.html", &n);
+	char *keep = malloc(n);
+	memcpy(keep, body, n);
+	size_t keep_n = n;
+	web_page(&web, "http://example.test/dir/page.html", "text/html; charset=utf-8", body, n, 0);
+	web_draw(&web, &surf);
+
+	/* Find: as typed, again, back, and past the end round to the start. */
+	key(33, DESK_MOD_META);
+	CHECK(web.focus == -2, "Command-F: the find field");
+	flags = type("FILLER");
+	char *t = copied();
+	CHECK(web.focus == -2 && web.sel_b - web.sel_a == 6 && !strncasecmp(web.doc.pool + web.sel_a, "filler", 6), "found as typed");
+	uint32_t first = web.sel_a;
+	free(t);
+	type(" t");
+	uint32_t two = web.sel_a;
+	CHECK(two > first && !strncmp(web.doc.pool + two, "Filler two", 10), "more typed: the next that fits");
+	key(28, 0);	/* Return: again */
+	CHECK(!strncmp(web.doc.pool + web.sel_a, "Filler three", 12), "Return finds the next");
+	key(34, DESK_MOD_META);	/* Command-G */
+	CHECK(!strncmp(web.doc.pool + web.sel_a, "Filler ten", 10), "Command-G finds the next");
+	key(34, DESK_MOD_META);
+	CHECK(web.sel_a == two, "and goes round to the first: %u %u", web.sel_a, two);
+	key(34, DESK_MOD_META | DESK_MOD_SHIFT);
+	CHECK(!strncmp(web.doc.pool + web.sel_a, "Filler ten", 10), "Shift-Command-G goes back round: %.12s", web.doc.pool + web.sel_a);
+	web_draw(&web, &surf);
+	shot("11-find");
+	type("zzz");
+	CHECK(strstr(web.status, "is not on this page"), "not found: %s", web.status);
+	key(1, 0);	/* Esc */
+	CHECK(!web.focus && !strcmp(web.addr, web.url), "Esc ends finding");
+	t = copied();
+	CHECK(!strcmp(t, "Filler t"), "what was found is copied: %s", t);
+	free(t);
+
+	/* Drag across text: the window equals one drawn afresh. */
+	key(102, 0);	/* Home */
+	web_draw(&web, &surf);
+	const WebFrag *f = frag_with(&web.lay, &web.doc, "Heading one");
+	CHECK(f != NULL, "the heading is set");
+	if (f) {
+		Rect a = rect_make(0, WEB_TOOLBAR_H, W - WEB_BAR, 0);
+		x = a.x0 + f->x + 3;
+		y = a.y0 + f->y - web.sy + 4;
+		send(DESK_EV_MOUSE_DOWN, x, y, 0, 0, 0, 0);
+		for (int k = 1; k <= 6; k++) send(DESK_EV_MOUSE_MOVE, x + k * 40, y + k * 14, 0, 0, 0, 0);
+		send(DESK_EV_MOUSE_MOVE, x + 30, y + 30, 0, 0, 0, 0);	/* back a little */
+		send(DESK_EV_MOUSE_UP, x + 30, y + 30, 0, 0, 0, 0);
+		memcpy(drawn, pix, sizeof pix);
+		web_draw(&web, &surf);
+		CHECK(!memcmp(drawn, pix, sizeof pix), "a selection drawn as it grew equals one drawn whole");
+		t = copied();
+		CHECK(!strncmp(t, "Heading one", 11), "the selection copied: %.40s", t);
+		free(t);
+		shot("12-selected");
+		/* Shift extends it; a click takes it away */
+		const WebFrag *three = frag_with(&web.lay, &web.doc, "Three");
+		CHECK(three != NULL, "a list item to reach");
+		int tx = three ? three->x + 6 : 0, ty = three ? WEB_TOOLBAR_H + three->y - web.sy + 4 : 0;
+		send(DESK_EV_MOUSE_DOWN, tx, ty, 0, DESK_MOD_SHIFT, 0, 0);
+		send(DESK_EV_MOUSE_UP, tx, ty, 0, DESK_MOD_SHIFT, 0, 0);
+		memcpy(drawn, pix, sizeof pix);
+		web_draw(&web, &surf);
+		CHECK(!memcmp(drawn, pix, sizeof pix), "Shift-click draws as a redraw");
+		t = copied();
+		CHECK(!strncmp(t, "Heading one\rFirst paragraph", 26) && strstr(t, "\rT"), "extended to the list: %.60s", t);
+		free(t);
+		click(x, y);
+		CHECK(web.sel_a == web.sel_b, "a click chooses nothing");
+	}
+	struct desk_event all = { .kind = DESK_EV_MENU, .code = F_ALL };
+	Rect damage;
+	web_event(&web, &surf, &all, &damage);
+	t = copied();
+	CHECK(!strncmp(t, "A test page", 0) && strstr(t, "Heading one\rFirst paragraph") && strstr(t, "Name\tValue") &&
+	      strstr(t, "longword"), "Select All copies the page: %.60s", t);
+	free(t);
+
+	/* The source of the page in hand, without fetching; and back. */
+	flags = key(22, DESK_MOD_META);
+	CHECK(!(flags & WEB_GO) && !strcmp(web.url, "view-source:http://example.test/dir/page.html") && web.doc.kind == 2 &&
+	      strstr(all_text(&web.doc), "<title>"), "Command-U shows the source: %s", web.url);
+	web_draw(&web, &surf);
+	shot("13-source");
+	char name[96];
+	const char *data = web_saved(&web, &n, name, sizeof name);
+	CHECK(data && n == keep_n && !memcmp(data, keep, n) && !strcmp(name, "page.html"), "the source is saved as the page: %s", name);
+	flags = key(22, DESK_MOD_META);
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, "http://example.test/dir/page.html") && !web.req.source, "and Command-U again: the page");
+	web_stopped(&web);
+	/* a source fetched */
+	flags = web_open(&web, "view-source:example.test/a");
+	CHECK(flags & WEB_GO && web.req.source && !strcmp(web.req.url, "https://example.test/a"), "a typed source: %s", web.req.url);
+	char *src = strdup("<html><title>T</title><p>x</p></html>");
+	web_page(&web, "https://example.test/a", "text/html", src, strlen(src), 0);
+	CHECK(!strcmp(web.url, "view-source:https://example.test/a") && web.doc.kind == 2, "a fetched source is text");
+	data = web_saved(&web, &n, name, sizeof name);
+	CHECK(data && !strcmp(name, "a.txt"), "a source without a kind is saved as text: %s", name);
+
+	/* Bookmarks: added once, listed, removed by their own link only. */
+	char *page = strdup("<title>The\tExample</title><p>hello");
+	web_open(&web, "http://example.test/");
+	web_page(&web, "http://example.test/", "text/html", page, strlen(page), 0);
+	flags = key(32, DESK_MOD_META);
+	CHECK(flags & WEB_BOOKMARKS && strstr(web_bookmarks(&web), "http://example.test/\tThe Example\n"), "Command-D: %s", web_bookmarks(&web));
+	flags = key(32, DESK_MOD_META);
+	CHECK(!(flags & WEB_BOOKMARKS) && strstr(web.status, "already"), "not twice");
+	data = web_saved(&web, &n, name, sizeof name);
+	CHECK(data && !strcmp(name, "example.test.html"), "a site is saved by its name: %s", name);
+	flags = key(48, DESK_MOD_META);
+	CHECK(!strcmp(web.url, "about:bookmarks") && strstr(all_text(&web.doc), "The Example"), "Command-B: the bookmarks");
+	int remove0 = -1;
+	for (int i = 0; i < web.doc.n_links; i++)
+		if (strstr(web_str(&web.doc, web.doc.links[i]), "remove=0-")) remove0 = i;
+	CHECK(remove0 >= 0, "a link removes the first");
+	char removal[WEB_URL_MAX];
+	snprintf(removal, sizeof removal, "%s", remove0 >= 0 ? web_str(&web.doc, web.doc.links[remove0]) : "");
+	flags = web_open(&web, removal);
+	CHECK(flags & WEB_BOOKMARKS && !strstr(web_bookmarks(&web), "First site") && !strcmp(web.url, "about:bookmarks"),
+	      "removed: %s", web_bookmarks(&web));
+	flags = web_open(&web, removal);
+	CHECK(!(flags & WEB_BOOKMARKS) && strstr(web_bookmarks(&web), "http://b.test/x"), "an old removal removes nothing else");
+	web_open(&web, "about:home");
+	CHECK(strstr(all_text(&web.doc), "The Example") && !strstr(all_text(&web.doc), "First site"), "the home page follows");
+	CHECK(!(key(32, DESK_MOD_META) & WEB_BOOKMARKS), "Expedition's own pages are not bookmarked");
+
+	/* A file it cannot show, saved; one cut short, not. */
+	web_open(&web, "http://x.test/files/a%20b.zip?dl=1");
+	char *zip = malloc(4);
+	memcpy(zip, "PK\3\4", 4);
+	web_page(&web, "http://x.test/files/a%20b.zip?dl=1", "application/zip", zip, 4, 0);
+	CHECK(strstr(all_text(&web.doc), "Command-S saves it"), "the hint to save");
+	CHECK(key(31, DESK_MOD_META) & WEB_SAVE, "Command-S");
+	data = web_saved(&web, &n, name, sizeof name);
+	CHECK(data && n == 4 && !strcmp(name, "a_20b.zip"), "saved as %s", name);
+	web_open(&web, "http://x.test/big.zip");
+	zip = malloc(4);
+	memcpy(zip, "PK\3\4", 4);
+	web_page(&web, "http://x.test/big.zip", "application/zip", zip, 4, 1);
+	CHECK(!web_saved(&web, &n, name, sizeof name) && strstr(web.status, "Only part"), "a file cut short is not saved");
+	free(keep);
+	web_close(&web);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3) return 2;
@@ -523,8 +891,11 @@ int main(int argc, char **argv)
 	CHECK(!web_html_selfcheck(), "the tag table is out of order at entry %d", web_html_selfcheck());
 	test_urls();
 	test_parse(argv[1]);
+	test_css(argv[1]);
+	test_tables(argv[1]);
 	test_garbage(argv[1]);
 	test_view(argv[1], argv[2]);
+	test_browse(argv[1]);
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;

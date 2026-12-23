@@ -2,7 +2,8 @@
 
 Expedition is a native desktop application (`deskweb`, part of the `desk`
 binary) that reads web pages. It shows the text, links, pictures and forms
-of a page and nothing else: it has no JavaScript and no style sheets. Sites
+of a page, in the colours, sizes and alignment its style sheets ask for, and
+hides what they hide. It has no JavaScript. Sites
 that send their text in the HTML work (Wikipedia, Hacker News, text.npr.org,
 lite.cnn.com, Project Gutenberg, FrogFind, most documentation). Sites that
 build the page with scripts show little or nothing.
@@ -23,7 +24,12 @@ plain HTTP. Words that are not an address are searched for.
 | home page | | **Home** |
 | scroll | arrow keys, Space, Page Up, Page Down, Home, End, the wheel | scroll bar |
 | next field of a form | Tab | click the field |
+| find in the page, find again (back) | Command-F, Command-G (Shift-Command-G), Return in the find field | |
+| select text, copy it | drag across it (Shift-click extends), Command-A, Command-C | Edit menu |
 | copy the address or a field, paste | Command-C, Command-V | Edit menu |
+| bookmark the page, show the bookmarks | Command-D, Command-B | |
+| the page's source, and back | Command-U | |
+| save the page or file in Downloads | Command-S | |
 | close | Command-W | close box |
 
 Click a link to follow it. The line at the bottom of the window shows where
@@ -32,24 +38,72 @@ while a page loads. Forms with text fields, checkboxes, radio buttons, menus
 and buttons can be filled in and sent. Back and Forward show the copy that
 was read before, at the place where you left it.
 
+Command-F puts a find field where the address is. What you type is
+looked for at once, without regard to case, and selected where it is
+found; Return or Command-G goes on to the next, Shift with either goes
+back, and Esc puts the address back. A phrase is found only where the
+page has it in one piece of text: not across a link or a change of
+style.
+
+Bookmarks are listed on the home page. Command-B shows them with a link
+to remove each. They are kept in `~/.config/expedition/bookmarks`, an
+address, a tab and a title on each line, which can be edited by hand.
+
+Command-S saves what is in view, exactly as it came, in `~/Downloads`,
+named after the last part of its address, with `.html` added to a page
+without an ending and a number added if the name is taken. A file
+Expedition cannot show (an archive, a PDF) is saved the same way, but
+only if all of it came: one fetch may take at most half the page budget
+(see Memory), so a large download is refused rather than kept in part.
+`view-source:` before an address (Command-U) shows the page's HTML as
+text.
+
 ## What it does and does not do
 
 | | |
 |---|---|
 | Pages | HTML in UTF-8, Latin-1 or Windows-1252, and plain text. Characters outside MacRoman become their nearest ASCII form or `?`. |
 | Text | Headings, paragraphs, bold, italic (slanted from the plain font), underline, strike-through, lists, block quotes, rules and preformatted text. One font in two sizes. |
-| Tables | Not laid out as tables. Each row becomes a line and each cell follows the one before it. |
+| Style sheets | See below. |
+| Tables | Laid out in columns: each column as wide as its contents want, shared out when the window is narrower, with `colspan`, `width`, `cellpadding`, `border`, `align`, `valign`, `bgcolor` and captions, and tables in cells six deep. Not `rowspan`, nor CSS widths, borders or `display: table`. A table that cannot fit the window, or has more than 64 columns, has its cells set one after another. |
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. |
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
 | Cookies | Kept in `~/.config/expedition/cookies`. Delete the file to forget them. |
 | Local files | `file:///path` in the address field. A page from the network cannot open a `file:` link. |
-| Not there | JavaScript, CSS, frames, video and sound, downloads, text selection in the page, bookmarks, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
+| Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
 else that returns results as plain HTML. It is reached over plain HTTP, so
 the words you search for can be read on the way. The larger search engines
 answered Expedition's requests with a test for robots that needs scripts.
 `WEB_SEARCH` in `desktop/src/web.h` names the service.
+
+## Style sheets
+
+Expedition reads a page's `<style>` elements, its `<link rel=stylesheet>`
+sheets (not alternate ones, and only those whose `media` suits a screen),
+`@import` three deep, and `style` attributes. It fetches the sheets before
+the pictures and then reads the page again; fields already typed in keep
+what was typed.
+
+What it takes from them:
+
+| | |
+|---|---|
+| Hiding | `display: none`, `visibility: hidden`, and the ways pages hide text for screen readers: absolute positions far off the page, 1-pixel boxes with `clip`, `overflow: hidden` at height 0, `text-indent` of -999px or more, and `font-size: 0`. |
+| Look | `color`, `background-color` (painted behind the text), `font-weight`, `font-style`, `text-decoration`, `font-size` in two steps, `text-align`, `text-transform`, `white-space: pre`, `list-style: none`, and `display` block, inline or list-item. Margins and padding of lists and block quotes become their indent. |
+| Selectors | Types, classes, ids, `*`, attributes with every operator, descendant, child and both sibling combinators, `:not()`, `:is()` and `:where()` with simple selectors in them, `:first-child`, `:nth-child()`, `:link`, `:root`. A selector that needs what comes later in the page (`:last-child`, `:empty`) or a state Expedition does not have (`:hover`, `:focus`, `::before`) does not match. |
+| Rules | Specificity, order and `!important`. `@media` by width (re-applied when the window changes size) and type; `@supports`, `@layer` and `@container` are read as if they held. `var()` from custom properties on `:root`, `html`, `body` or `*`. |
+
+The text colour is kept readable: if it is too close to the background it
+becomes black or white, and a background close to the page's is not
+painted. On a 1-bit screen the text is black or white on whatever is
+behind it.
+
+A sheet is parsed once and only the rules Expedition can use are kept
+(Wikipedia's 206 KB sheet becomes about 67 KB). Ten sheets are kept between
+pages; together they may use a quarter of the page budget. A sheet that
+could not be fetched is remembered as failed for the session.
 
 ## Memory
 
@@ -68,7 +122,8 @@ only while a page or picture is being fetched.
 |---|---|
 | `desktop/src/web_url.c` | Addresses: resolving a link against its page, escaping, what was typed. |
 | `desktop/src/web_html.c` | A tolerant one-pass HTML reader. It produces a flat list of items (words, breaks, pictures, controls) with a style and a link each, not a tree. |
-| `desktop/src/web_layout.c` | Breaks the items into lines for a width, draws them and finds what is under the pointer. |
+| `desktop/src/web_css.c` | Style sheets: parsing to a compact rule list indexed by id, class and tag, matching against the reader's stack of open elements and their earlier siblings, and the cache of sheets. |
+| `desktop/src/web_layout.c` | Breaks the items into lines for a width, sets tables in columns, draws them and finds what is under the pointer. A table's row is one line as tall as the row. |
 | `desktop/src/web.c` | The view: toolbar, address field, scrolling, history, forms. It has no file descriptors and no clock, so the host test drives it whole. |
 | `desktop/src/web_fetch.c`, `web_app.c` | Starting the helper and reading its reply without blocking; the window and its event loop. |
 | `tools/expedition/fetch.c` | `/usr/libexec/expedition-fetch`, the helper: one request with libcurl. |
@@ -104,10 +159,18 @@ a [sandbox](sandbox.md).
 
 `make -C desktop test` runs `test_web`: addresses, the reader on the pages
 in `desktop/tests/web/`, layout at several widths, truncated and damaged
-input (300 rounds), and the whole view with a stand-in for the network:
+input (300 rounds), style sheets on `style.html` (hiding, selectors,
+`var()`, colours, `@media`, `@import`, a failed sheet, 300 rounds of
+damaged CSS), tables on `table.html` (columns, spans, a cell's
+wrapping, a table in a cell, too narrow, deep and broken tables), and
+the whole view with a stand-in for the network:
 typing, the HTTPS-then-HTTP fallback, a failure, pictures, scrolling, an
 anchor, a form, history, a timed redirect, the clipboard, a small window
-and a 1-bit screen. It writes pictures of the window to `desktop/obj/shots`.
+and a 1-bit screen; then finding (as typed, again, back, round the end),
+selecting by dragging and Shift-click (the window must equal one drawn
+afresh), Select All, copying with returns and tabs, the source of a page
+in hand and of one fetched, bookmarks (added, listed, removed by their
+own link only), and the names pages and files are saved under. It writes pictures of the window to `desktop/obj/shots`.
 
 `python3 tools/expedition/qemu-test.py [--online]` boots the desktop on a
 QEMU Quadra 800, starts Expedition from the menu and reads a page with a

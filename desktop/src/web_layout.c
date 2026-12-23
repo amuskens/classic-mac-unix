@@ -5,6 +5,7 @@
  * Words break at blanks; a word made of several items (a link and the
  * comma after it) moves to the next line whole. Integer arithmetic only.
  */
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include "doc.h"
@@ -132,9 +133,13 @@ typedef struct {
 	int first;		/* the first fragment of the line in hand */
 	int content;		/* its fragments other than list marks */
 	int pending;		/* blank pixels owed before the next line */
-	int center;
+	int align;		/* 0 left, 1 centred, 2 to the right */
 	int word, word_x;	/* the fragment where the unbroken word at the end of the line began, or -1 */
 	int gap_x;		/* where the last gap between table cells ended */
+	int origin, base;	/* where lines start, and the indent counted from there (in a cell: its own) */
+	int top;		/* no blank space is owed above this */
+	int nolines;		/* in a table's cell: its lines are not listed, the row is */
+	int tables;		/* tables being set, one in another */
 } Lay;
 
 static int add_frag(Lay *L, int item, int x, int w, int h, int asc, uint32_t text, uint32_t len)
@@ -173,12 +178,13 @@ static void end_line(Lay *L, int upto)
 			if (f->h - f->asc > desc) desc = f->h - f->asc;
 			if (f->x + f->w > used) used = f->x + f->w;
 		}
-		int shift = L->center && used < L->right ? (L->right - used) / 2 : 0;
+		int shift = !L->align || used >= L->right ? 0 : L->align == 1 ? (L->right - used) / 2 : L->right - used;
 		for (int i = L->first; i < upto; i++) {
 			l->frags[i].y = L->y + asc - l->frags[i].asc;
 			l->frags[i].x += (int16_t)shift;
 		}
-		if (l->n_lines >= l->cap_lines) {
+		if (L->nolines) {
+		} else if (l->n_lines >= l->cap_lines) {
 			int nc = l->cap_lines ? l->cap_lines * 2 : 128;
 			WebLine *p = realloc(l->lines, (size_t)nc * sizeof *p);
 			if (p) {
@@ -186,7 +192,7 @@ static void end_line(Lay *L, int upto)
 				l->cap_lines = nc;
 			}
 		}
-		if (l->n_lines < l->cap_lines) {
+		if (!L->nolines && l->n_lines < l->cap_lines) {
 			WebLine *ln = &l->lines[l->n_lines++];
 			ln->y = L->y;
 			ln->h = (int16_t)(asc + desc);
@@ -205,12 +211,13 @@ static inline int line_empty(const Lay *L) { return L->l->n_frags == L->first; }
 static void begin(Lay *L, const WebItem *it)
 {
 	if (!line_empty(L)) return;
-	L->left = WEB_MARGIN + it->indent * WEB_INDENT;
-	if (L->left > L->right - MIN_LINE) L->left = L->right - MIN_LINE;
-	if (L->left < WEB_MARGIN) L->left = WEB_MARGIN;
+	int room = L->right - L->origin, min = room / 2 < MIN_LINE ? room / 2 : MIN_LINE;
+	L->left = L->origin + (it->indent - L->base) * WEB_INDENT;
+	if (L->left > L->right - min) L->left = L->right - min;
+	if (L->left < L->origin) L->left = L->origin;
 	L->x = L->left;
-	L->center = it->style & WS_CENTER;
-	if (L->y > WEB_MARGIN) L->y += L->pending;
+	L->align = it->style & WS_CENTER ? 1 : it->style & WS_RIGHT ? 2 : 0;
+	if (L->y > L->top) L->y += L->pending;
 	L->pending = 0;
 }
 
@@ -349,16 +356,14 @@ void web_layout_free(WebLayout *l)
 	memset(l, 0, sizeof *l);
 }
 
-void web_layout(WebLayout *l, const WebDoc *d, int width)
+static int place_table(Lay *L, int ti, int limit);
+
+/* Items [i, end) in lines. */
+static void place(Lay *L, int i, int end)
 {
-	Lay lay = { .l = l, .d = d, .y = WEB_MARGIN, .word = -1 }, *L = &lay;
-	l->n_frags = l->n_lines = 0;
-	l->width = width;
-	widths(l);
-	L->right = width - WEB_MARGIN;
-	if (L->right < WEB_MARGIN + MIN_LINE) L->right = WEB_MARGIN + MIN_LINE;
-	L->left = L->x = WEB_MARGIN;
-	for (int i = 0; i < d->n_items; i++) {
+	WebLayout *l = L->l;
+	const WebDoc *d = L->d;
+	for (; i < end; i++) {
 		const WebItem *it = &d->items[i];
 		switch (it->kind) {
 		case WI_TEXT:
@@ -370,7 +375,7 @@ void web_layout(WebLayout *l, const WebDoc *d, int width)
 			L->word = -1;
 			if (it->style & WS_PRE) {
 				if (line_empty(L)) {
-					if (L->y > WEB_MARGIN) L->y += L->pending;
+					if (L->y > L->top) L->y += L->pending;
 					L->pending = 0;
 					L->y += LINE_H;
 				} else end_line(L, l->n_frags);
@@ -401,8 +406,383 @@ void web_layout(WebLayout *l, const WebDoc *d, int width)
 		case WI_IMAGE: case WI_CONTROL:
 			place_box(L, i);
 			break;
+		case WI_TABLE: {
+			/* In columns if it fits; else its cells follow each other. */
+			int next = place_table(L, i, end);
+			if (next > i) i = next - 1;
+			break;
+		}
 		}
 	}
+}
+
+/* ------------------------------------------------------------- tables */
+
+enum { MAX_COLS = 64, CELL_GAP = 6, MAX_NEST = 6 };
+
+typedef struct {
+	int item;		/* its WI_CELL, or -1 for a row without cells */
+	int first, end;		/* what it holds */
+	int row, col, span;
+	int mn, mx;		/* the narrowest it can be, and its width on unbroken lines */
+} Cell;
+
+typedef struct {
+	Cell *c;
+	int n, cap;
+	int rows, cols;
+	int end;		/* the WI_TABLE_END, or where the table stops for want of one */
+	int first_row;		/* items before it (a caption) are set above the rows */
+	int row_item[2048];	/* each row's WI_ROW, or -1 */
+} Grid;
+
+static int table_end(const WebDoc *d, int ti, int limit)
+{
+	int depth = 0;
+	for (int j = ti + 1; j < limit; j++) {
+		if (d->items[j].kind == WI_TABLE) depth++;
+		else if (d->items[j].kind == WI_TABLE_END && !depth--) return j;
+	}
+	return limit;
+}
+
+static void close_cell(const WebDoc *d, Grid *g, int at)
+{
+	if (!g->n || g->c[g->n - 1].end >= 0) return;
+	Cell *c = &g->c[g->n - 1];
+	while (at > c->first && (d->items[at - 1].kind == WI_GAP || d->items[at - 1].kind == WI_BREAK)) at--;
+	c->end = at;
+}
+
+/* The rows and cells of the table at ti. 0 if it has none to set. */
+static int grid(const WebDoc *d, int ti, int limit, Grid *g)
+{
+	memset(g, 0, offsetof(Grid, row_item));
+	g->end = table_end(d, ti, limit);
+	g->first_row = g->end;
+	int col = 0;
+	for (int j = ti + 1; j < g->end; j++) {
+		int k = d->items[j].kind;
+		if (k == WI_TABLE) {
+			j = table_end(d, j, g->end);
+			continue;
+		}
+		if (k != WI_ROW && k != WI_CELL) continue;
+		close_cell(d, g, j);
+		if (k == WI_ROW || !g->rows) {
+			if (g->rows == (int)(sizeof g->row_item / sizeof g->row_item[0])) break;
+			if (g->first_row == g->end) g->first_row = j;
+			g->row_item[g->rows++] = k == WI_ROW ? j : -1;
+			col = 0;
+			if (k == WI_ROW) continue;
+		}
+		if (g->n == g->cap) {
+			int nc = g->cap ? g->cap * 2 : 32;
+			Cell *p = realloc(g->c, (size_t)nc * sizeof *p);
+			if (!p) break;
+			g->c = p;
+			g->cap = nc;
+		}
+		int span = d->items[j].ref < 1 ? 1 : d->items[j].ref;
+		g->c[g->n++] = (Cell){ .item = j, .first = j + 1, .end = -1, .row = g->rows - 1, .col = col, .span = span };
+		col += span;
+		if (col > g->cols) g->cols = col;
+	}
+	close_cell(d, g, g->end);
+	if (!g->n || g->cols > MAX_COLS) {
+		free(g->c);
+		g->c = NULL;
+		return 0;
+	}
+	for (int i = 0; i < g->n; i++)
+		if (g->c[i].col + g->c[i].span > g->cols) g->c[i].span = g->cols - g->c[i].col;
+	return 1;
+}
+
+static void measure_table(Lay *L, int ti, int limit, int depth, int *mn, int *mx);
+
+/* How wide items [from, to) want to be: the widest word or picture, and
+ * the longest line when no line is broken. */
+static void measure(Lay *L, int from, int to, int base, int depth, int *mn, int *mx)
+{
+	const WebDoc *d = L->d;
+	int line = 0, lo = 0, hi = 0;
+	for (int i = from; i < to; i++) {
+		const WebItem *it = &d->items[i];
+		int ind = (it->indent - base) * WEB_INDENT, w, h;
+		if (ind < 0) ind = 0;
+		switch (it->kind) {
+		case WI_TEXT: {
+			if (it->text + it->len > d->pool_n) break;
+			const unsigned char *t = (const unsigned char *)d->pool + it->text;
+			int n = (int)it->len, sc = scale_of(it->style);
+			if (it->style & WS_PRE) {
+				w = text_w(L->l, (const char *)t, n, it->style);
+				line += w;
+				if (line + ind > lo) lo = line + ind > 400 ? 400 : line + ind;
+				break;
+			}
+			const uint8_t *cw = L->l->cw[!!(it->style & WS_BOLD)];
+			for (int k = 0; k < n;) {
+				int ww = 0;
+				if (t[k] == ' ') {
+					line += cw[' '] * sc;
+					k++;
+					continue;
+				}
+				while (k < n && t[k] != ' ') ww += cw[t[k++]] * sc;
+				line += ww;
+				if (ww + ind > lo) lo = ww + ind;
+			}
+			break;
+		}
+		case WI_BREAK:
+			if (line + ind > hi) hi = line + ind;
+			line = 0;
+			break;
+		case WI_IMAGE:
+			if (it->ref < 0 || it->ref >= d->n_images) break;
+			image_box(L->l, d, it, 4000, &w, &h);
+			line += w + (it->space ? L->l->cw[0][' '] : 0);
+			if (w + ind > lo) lo = w + ind;
+			break;
+		case WI_CONTROL:
+			if (it->ref < 0 || it->ref >= d->n_controls) break;
+			control_box(L->l, d, &d->controls[it->ref], 4000, &w, &h);
+			line += w + 4;
+			if (w + ind > lo) lo = w + ind;
+			break;
+		case WI_RULE:
+			if (20 > lo) lo = 20;
+			break;
+		case WI_TABLE: {
+			int a, b;
+			if (line + ind > hi) hi = line + ind;
+			line = 0;
+			measure_table(L, i, to, depth + 1, &a, &b);
+			if (a + ind > lo) lo = a + ind;
+			if (b + ind > hi) hi = b + ind;
+			i = table_end(d, i, to);
+			break;
+		}
+		}
+	}
+	if (line > hi) hi = line;
+	*mn = lo;
+	*mx = hi > lo ? hi : lo;
+}
+
+/* The widths of the columns: the narrowest each can be, and the widest
+ * it wants. Returns the cell padding. */
+static int columns(Lay *L, int ti, Grid *g, int depth, int *cmn, int *cmx)
+{
+	const WebDoc *d = L->d;
+	int pad = d->items[ti].space + 2;
+	for (int c = 0; c < g->cols; c++) cmn[c] = cmx[c] = 0;
+	for (int pass = 0; pass < 2; pass++)
+		for (int i = 0; i < g->n; i++) {
+			Cell *c = &g->c[i];
+			if ((c->span > 1) != pass) continue;
+			if (!pass) {
+				measure(L, c->first, c->end, d->items[c->item].indent, depth, &c->mn, &c->mx);
+				int want = (int)d->items[c->item].len;
+				if (want > 0 && want < 2000) {
+					if (want > c->mx) c->mx = want;
+					if (want > c->mn && want < 200) c->mn = want;
+				}
+				c->mn += 2 * pad;
+				c->mx += 2 * pad;
+				if (c->mn > cmn[c->col]) cmn[c->col] = c->mn;
+				if (c->mx > cmx[c->col]) cmx[c->col] = c->mx;
+				continue;
+			}
+			measure(L, c->first, c->end, d->items[c->item].indent, depth, &c->mn, &c->mx);
+			c->mn += 2 * pad;
+			c->mx += 2 * pad;
+			int lo = (c->span - 1) * CELL_GAP, hi = lo;
+			for (int k = c->col; k < c->col + c->span; k++) lo += cmn[k], hi += cmx[k];
+			for (int k = c->col; k < c->col + c->span; k++) {
+				if (c->mn > lo) cmn[k] += (c->mn - lo + c->span - 1) / c->span;
+				if (c->mx > hi) cmx[k] += (c->mx - hi + c->span - 1) / c->span;
+			}
+		}
+	for (int c = 0; c < g->cols; c++)
+		if (cmx[c] < cmn[c]) cmx[c] = cmn[c];
+	return pad;
+}
+
+static void measure_table(Lay *L, int ti, int limit, int depth, int *mn, int *mx)
+{
+	Grid *g = malloc(sizeof *g);
+	*mn = *mx = 0;
+	if (!g) return;
+	if (depth > MAX_NEST || !grid(L->d, ti, limit, g)) {
+		/* set as lines: as wide as its contents are */
+		int end = table_end(L->d, ti, limit);
+		measure(L, ti + 1, end, L->d->items[ti].indent, depth, mn, mx);
+		free(g);
+		return;
+	}
+	int cmn[MAX_COLS], cmx[MAX_COLS];
+	columns(L, ti, g, depth, cmn, cmx);
+	*mn = *mx = (g->cols - 1) * CELL_GAP;
+	for (int c = 0; c < g->cols; c++) *mn += cmn[c], *mx += cmx[c];
+	int want = L->d->items[ti].ref;
+	if (want > 0 && want > *mx) *mx = want;
+	free(g->c);
+	free(g);
+}
+
+/* A background or a frame drawn behind a row or a cell. */
+static int box_frag(Lay *L, int item)
+{
+	int f = add_frag(L, item, 0, 0, 0, 0, 0, 0);
+	if (f >= 0) L->content--;
+	return f;
+}
+
+/* The table at ti in columns. Returns the item after it, or ti if it is
+ * to be set as lines (it is too wide, or has no cells). */
+static int place_table(Lay *L, int ti, int limit)
+{
+	WebLayout *l = L->l;
+	const WebDoc *d = L->d;
+	const WebItem *t = &d->items[ti];
+	if (L->tables >= MAX_NEST) return ti;
+	Grid *g = malloc(sizeof *g);
+	if (!g) return ti;
+	if (!grid(d, ti, limit, g)) {
+		free(g);
+		return ti;
+	}
+	int cmn[MAX_COLS], cmx[MAX_COLS], wid[MAX_COLS], x0[MAX_COLS + 1];
+	int pad = columns(L, ti, g, L->tables, cmn, cmx);
+	int left = L->origin + (t->indent - L->base) * WEB_INDENT, avail = L->right - left;
+	int lo = (g->cols - 1) * CELL_GAP, hi = lo;
+	for (int c = 0; c < g->cols; c++) lo += cmn[c], hi += cmx[c];
+	if (lo > avail || avail < 40) {
+		free(g->c);
+		free(g);
+		return ti;
+	}
+	int target = t->ref > 0 ? (t->ref < avail ? t->ref : avail) : t->ref < 0 ? avail * -t->ref / 100 : hi < avail ? hi : avail;
+	if (target < lo) target = lo;
+	for (int c = 0; c < g->cols; c++) {
+		if (hi <= target) {
+			/* room to spare: what a width the page asked for adds is shared */
+			int extra = target - hi;
+			wid[c] = cmx[c] + (t->ref && hi > lo ? (int)((long)extra * cmx[c] / (hi - (g->cols - 1) * CELL_GAP)) : t->ref ? extra / g->cols : 0);
+		} else wid[c] = cmn[c] + (int)((long)(target - lo) * (cmx[c] - cmn[c]) / (hi - lo));
+	}
+	int tw = (g->cols - 1) * CELL_GAP;
+	for (int c = 0; c < g->cols; c++) tw += wid[c];
+	if (t->style & WS_CENTER && tw < avail) left += (avail - tw) / 2;
+	x0[0] = left;
+	for (int c = 0; c < g->cols; c++) x0[c + 1] = x0[c] + wid[c] + CELL_GAP;
+
+	if (!line_empty(L)) end_line(L, l->n_frags);
+	if (L->y > L->top) L->y += L->pending;
+	L->pending = 0;
+	L->word = -1;
+	Lay keep = *L;
+	/* a caption, or what comes before the first row */
+	if (g->first_row > ti + 1) {
+		L->origin = left;
+		L->right = left + tw;
+		L->base = t->indent;
+		place(L, ti + 1, g->first_row);
+		end_line(L, l->n_frags);
+	}
+	int y = L->y, ci = 0;
+	for (int r = 0; r < g->rows && ci <= g->n; r++) {
+		int row_frag = l->n_frags, rowh = 0;
+		int rbox = g->row_item[r] >= 0 && d->items[g->row_item[r]].style & WS_BG ? box_frag(L, g->row_item[r]) : -1;
+		int from = ci;
+		int fbox[MAX_COLS], ffirst[MAX_COLS + 1], fh[MAX_COLS];
+		for (; ci < g->n && g->c[ci].row == r; ci++) {
+			Cell *c = &g->c[ci];
+			int k = ci - from;
+			if (k >= MAX_COLS) continue;
+			fbox[k] = d->items[c->item].style & WS_BG || d->items[ti].len ? box_frag(L, c->item) : -1;
+			ffirst[k] = l->n_frags;
+			int cx = x0[c->col], cw = x0[c->col + c->span] - CELL_GAP - cx;
+			L->origin = L->left = L->x = cx + pad;
+			L->right = cx + cw - pad;
+			if (L->right <= L->origin) L->right = L->origin + 1;
+			L->base = d->items[c->item].indent;
+			L->top = L->y = y + pad;
+			L->first = l->n_frags;
+			L->content = L->pending = 0;
+			L->word = -1;
+			L->nolines = 1;
+			L->tables = keep.tables + 1;
+			place(L, c->first, c->end);
+			end_line(L, l->n_frags);
+			fh[k] = L->y - y + pad;
+			if (fh[k] > rowh) rowh = fh[k];
+		}
+		int n = ci - from < MAX_COLS ? ci - from : MAX_COLS;
+		ffirst[n] = l->n_frags;
+		for (int k = 0; k < n; k++) {
+			/* cells sit in the middle of their row unless they ask */
+			const Cell *c = &g->c[from + k];
+			int v = d->items[c->item].space, shift = v == 1 ? 0 : v == 2 ? rowh - fh[k] : (rowh - fh[k]) / 2;
+			int stop = k + 1 < n ? (fbox[k + 1] >= 0 ? fbox[k + 1] : ffirst[k + 1]) : ffirst[n];
+			for (int f = ffirst[k]; f < stop && shift > 0; f++) l->frags[f].y += shift;
+			if (fbox[k] >= 0) {
+				WebFrag *b = &l->frags[fbox[k]];
+				b->x = (int16_t)x0[c->col];
+				b->w = (int16_t)(x0[c->col + c->span] - CELL_GAP - x0[c->col]);
+				b->y = y;
+				b->h = (int16_t)rowh;
+				b->asc = -1;
+				b->len = d->items[ti].len;	/* the table's border */
+			}
+		}
+		if (rbox >= 0) {
+			WebFrag *b = &l->frags[rbox];
+			b->x = (int16_t)left;
+			b->w = (int16_t)tw;
+			b->y = y;
+			b->h = (int16_t)rowh;
+			b->asc = -1;
+		}
+		if (!keep.nolines && l->n_frags > row_frag) {
+			if (l->n_lines >= l->cap_lines) {
+				int nc = l->cap_lines ? l->cap_lines * 2 : 128;
+				WebLine *p = realloc(l->lines, (size_t)nc * sizeof *p);
+				if (p) {
+					l->lines = p;
+					l->cap_lines = nc;
+				}
+			}
+			if (l->n_lines < l->cap_lines) l->lines[l->n_lines++] = (WebLine){ .y = y, .h = (int16_t)rowh, .first = (uint32_t)row_frag };
+		}
+		y += rowh + (d->items[ti].len ? 1 : 2);
+	}
+	*L = keep;
+	L->y = y;
+	L->first = l->n_frags;
+	L->content = 0;
+	L->word = -1;
+	L->x = L->left;
+	L->pending = 6;
+	int end = g->end;
+	free(g->c);
+	free(g);
+	return end < limit ? end + 1 : end;
+}
+
+void web_layout(WebLayout *l, const WebDoc *d, int width)
+{
+	Lay lay = { .l = l, .d = d, .y = WEB_MARGIN, .word = -1, .origin = WEB_MARGIN, .top = WEB_MARGIN }, *L = &lay;
+	l->n_frags = l->n_lines = 0;
+	l->width = width;
+	widths(l);
+	L->right = width - WEB_MARGIN;
+	if (L->right < WEB_MARGIN + MIN_LINE) L->right = WEB_MARGIN + MIN_LINE;
+	L->left = L->x = WEB_MARGIN;
+	place(L, 0, d->n_items);
 	end_line(L, l->n_frags);
 	l->height = L->y + WEB_MARGIN;
 }
@@ -430,28 +810,50 @@ int web_layout_hit(const WebLayout *l, int x, int y)
 	if (line >= l->n_lines || y < l->lines[line].y) return -1;
 	for (int i = (int)l->lines[line].first; i < line_end(l, line); i++) {
 		const WebFrag *f = &l->frags[i];
+		if (f->asc < 0) continue;	/* a row's or a cell's background */
 		if (x >= f->x && x < f->x + f->w && y >= f->y && y < f->y + f->h) return i;
 	}
 	return -1;
 }
 
+/* A table's row is one line, as tall as the row: inside it, go by the
+ * fragments. */
 int web_layout_item_y(const WebLayout *l, int item)
 {
 	for (int i = 0; i < l->n_lines; i++)
 		for (int k = (int)l->lines[i].first; k < line_end(l, i); k++)
-			if ((int)l->frags[k].item >= item) return l->lines[i].y;
+			if ((int)l->frags[k].item >= item && l->frags[k].asc >= 0)
+				return l->frags[k].y > l->lines[i].y ? l->frags[k].y : l->lines[i].y;
 	return l->height;
 }
 
 int web_layout_item_at(const WebLayout *l, int y)
 {
-	int line = line_at(l, y);
-	return line < l->n_lines ? (int)l->frags[l->lines[line].first].item : -1;
+	int line = line_at(l, y), best = -1;
+	if (line >= l->n_lines) return -1;
+	for (int k = (int)l->lines[line].first; k < line_end(l, line); k++) {
+		const WebFrag *f = &l->frags[k];
+		if (f->asc >= 0 && f->y + f->h > y && (best < 0 || (int)f->item < best)) best = (int)f->item;
+	}
+	return best >= 0 ? best : (int)l->frags[l->lines[line].first].item;
 }
 
 /* ------------------------------------------------------------ drawing */
 
 static uint8_t link_ink(void) { return gfx_screen_bits == 1 ? C_BLACK : C_BLUE; }
+
+/* On a screen of one bit, text is black on light and white on dark. */
+static uint8_t page_ink(const WebDoc *d)
+{
+	if (gfx_screen_bits == 1) return web_lum(d->bg) < 128 ? C_BLACK : C_WHITE;
+	return d->bg;
+}
+
+static uint8_t item_ink(const WebDoc *d, const WebItem *it)
+{
+	if (gfx_screen_bits == 1) return web_lum(it->style & WS_BG ? it->bg : d->bg) < 128 ? C_WHITE : C_BLACK;
+	return it->ink;
+}
 static uint8_t soft_ink(void) { return gfx_screen_bits == 1 ? C_BLACK : C_GRAY4; }
 
 /* Slanted type: the text is set upright aside and copied row by row,
@@ -618,9 +1020,11 @@ static void draw_frag(const WebLayout *l, const WebDoc *d, Surface *s, const Web
 	case WI_TEXT: case WI_MARK: {
 		if (f->text + f->len > d->pool_n) return;
 		int sc = scale_of(it->style), base = y + f->asc;
-		uint8_t ink = it->link >= 0 ? link_ink() : C_BLACK;
+		uint8_t ink = item_ink(d, it);
+		if (it->style & WS_BG && (gfx_screen_bits > 1 || (web_lum(it->bg) < 128) != (web_lum(d->bg) < 128)))
+			gfx_fill(s, r, gfx_screen_bits == 1 ? (web_lum(it->bg) < 128 ? C_BLACK : C_WHITE) : it->bg);
 		draw_text(l, s, x, base, (const unsigned char *)d->pool + f->text, (int)f->len, it->style, ink);
-		if (it->kind == WI_TEXT && (it->link >= 0 || it->style & WS_UNDER))
+		if (it->kind == WI_TEXT && ((it->link >= 0 && !(it->style & WS_NOUNDER)) || it->style & WS_UNDER))
 			gfx_fill(s, rect_make(x, base + sc, f->w, sc), ink);
 		if (it->style & WS_STRIKE) gfx_fill(s, rect_make(x, base - 3 * sc, f->w, sc), ink);
 		break;
@@ -648,6 +1052,11 @@ static void draw_frag(const WebLayout *l, const WebDoc *d, Surface *s, const Web
 	case WI_CONTROL:
 		if (it->ref >= 0 && it->ref < d->n_controls) draw_control(l, d, s, r, it->ref, m);
 		return;
+	case WI_ROW: case WI_CELL:
+		if (it->style & WS_BG && (gfx_screen_bits > 1 || (web_lum(it->bg) < 128) != (web_lum(d->bg) < 128)))
+			gfx_fill(s, r, gfx_screen_bits == 1 ? (web_lum(it->bg) < 128 ? C_BLACK : C_WHITE) : it->bg);
+		if (f->len) gfx_frame(s, r, soft_ink());
+		return;
 	}
 	if (it->link >= 0 && it->link == m->press_link) gfx_invert(s, r);
 }
@@ -656,11 +1065,73 @@ void web_layout_draw(const WebLayout *l, const WebDoc *d, Surface *s, int ox, in
 {
 	gfx_set_clip(s, clip);
 	clip = s->clip;
-	gfx_fill(s, clip, C_WHITE);
+	gfx_fill(s, clip, page_ink(d));
 	if (rect_empty(clip)) return;
 	for (int i = line_at(l, clip.y0 - oy); i < l->n_lines && l->lines[i].y < clip.y1 - oy; i++)
 		for (int k = (int)l->lines[i].first; k < line_end(l, i); k++) {
 			const WebFrag *f = &l->frags[k];
-			if (ox + f->x < clip.x1 && ox + f->x + f->w + 4 > clip.x0) draw_frag(l, d, s, f, ox, oy, m);
+			if (ox + f->x < clip.x1 && ox + f->x + f->w + 4 > clip.x0 && oy + f->y < clip.y1 && oy + f->y + f->h + 2 > clip.y0)
+				draw_frag(l, d, s, f, ox, oy, m);
 		}
+}
+
+int web_layout_range(const WebLayout *l, const WebDoc *d, uint32_t from, uint32_t to, int y0, int y1, Rect *out, int max)
+{
+	int n = 0;
+	if (from >= to) return 0;
+	for (int i = line_at(l, y0); i < l->n_lines && l->lines[i].y < y1; i++)
+		for (int k = (int)l->lines[i].first; k < line_end(l, i); k++) {
+			const WebFrag *f = &l->frags[k];
+			if (f->asc < 0 || f->item >= (uint32_t)d->n_items || d->items[f->item].kind != WI_TEXT) continue;
+			uint32_t a = f->text, b = f->text + f->len;
+			if (b > d->pool_n || b <= from || a >= to) continue;
+			uint32_t s = from > a ? from : a, e = to < b ? to : b;
+			int style = d->items[f->item].style;
+			int x0 = f->x + text_w(l, d->pool + a, (int)(s - a), style);
+			int x1 = f->x + text_w(l, d->pool + a, (int)(e - a), style);
+			if (n == max) return n;
+			out[n++] = rect_make(x0, f->y, x1 - x0, f->h);
+		}
+	return n;
+}
+
+/* How far a point is from a fragment: across lines counts more. */
+static long frag_distance(const WebFrag *f, int x, int y)
+{
+	long dx = x < f->x ? f->x - x : x >= f->x + f->w ? x - (f->x + f->w) + 1 : 0;
+	long dy = y < f->y ? f->y - y : y >= f->y + f->h ? y - (f->y + f->h) + 1 : 0;
+	return dx + dy * 64;
+}
+
+long web_layout_text_at(const WebLayout *l, const WebDoc *d, int x, int y)
+{
+	if (!l->n_lines) return -1;
+	int line = line_at(l, y);
+	if (line >= l->n_lines) line = l->n_lines - 1;
+	/* the nearest text on this line, or failing that on the next lines
+	 * down, then up */
+	const WebFrag *best = NULL;
+	for (int step = 0; step < 40 && !best; step++) {
+		int at = step < 20 ? line + step : line - (step - 19);
+		if (at < 0 || at >= l->n_lines) continue;
+		long dist = 0;
+		for (int k = (int)l->lines[at].first; k < line_end(l, at); k++) {
+			const WebFrag *f = &l->frags[k];
+			if (f->asc < 0 || f->item >= (uint32_t)d->n_items || d->items[f->item].kind != WI_TEXT) continue;
+			if (f->text + f->len > d->pool_n) continue;
+			long dd = frag_distance(f, x, y);
+			if (!best || dd < dist) best = f, dist = dd;
+		}
+	}
+	if (!best) return -1;
+	/* above or below the text: its start or its end */
+	if (y < best->y && x < best->x + best->w) return best->text;
+	const char *t = d->pool + best->text;
+	int style = d->items[best->item].style, at = x - best->x, w = 0;
+	for (uint32_t i = 0; i < best->len; i++) {
+		int cw = text_w(l, t + i, 1, style);
+		if (at < w + cw / 2) return best->text + i;
+		w += cw;
+	}
+	return best->text + best->len;
 }

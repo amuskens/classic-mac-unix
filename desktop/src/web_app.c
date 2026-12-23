@@ -4,11 +4,14 @@
  *   deskweb [ADDRESS or FILE]
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include "clip.h"
 #include "deskc.h"
 #include "web.h"
@@ -29,11 +32,12 @@ static long memory_budget(void)
 	return bytes < (512L << 10) ? 512L << 10 : bytes > (6L << 20) ? 6L << 20 : bytes;
 }
 
-enum { IDLE, PAGE, IMAGE };
+enum { IDLE, PAGE, IMAGE, SHEET };
 
 static Web web;
 static WebFetch fetch;
 static int what = IDLE, image, want_images;
+static unsigned gen;	/* the document a picture or sheet is fetched for */
 static DeskWin *win;
 
 static void paste(void)
@@ -53,6 +57,91 @@ static void paste(void)
 		}
 	}
 	free(buf);
+}
+
+/* ~/.config/expedition/NAME, making the folders only the user can read. */
+static int config_path(char *path, size_t size, const char *name)
+{
+	const char *home = getenv("HOME");
+	if (!home || home[0] != '/' || strlen(home) > 400) return -1;
+	snprintf(path, size, "%s/.config", home);
+	mkdir(path, 0700);
+	snprintf(path, size, "%s/.config/expedition", home);
+	if (mkdir(path, 0700) && errno != EEXIST) return -1;
+	snprintf(path, size, "%s/.config/expedition/%s", home, name);
+	return 0;
+}
+
+static void load_bookmarks(void)
+{
+	char path[512];
+	if (config_path(path, sizeof path, "bookmarks")) return;
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	char *buf = malloc(65536);
+	size_t n = buf ? fread(buf, 1, 65535, f) : 0;
+	fclose(f);
+	if (buf) web_set_bookmarks(&web, buf, n);
+	free(buf);
+}
+
+/* Written whole to a new file that then takes the old one's place. */
+static void save_bookmarks(void)
+{
+	char path[512], tmp[540];
+	if (config_path(path, sizeof path, "bookmarks")) return;
+	snprintf(tmp, sizeof tmp, "%s.new", path);
+	FILE *f = fopen(tmp, "w");
+	const char *text = web_bookmarks(&web);
+	if (!f || fwrite(text, 1, strlen(text), f) != strlen(text) || fclose(f)) {
+		if (f) unlink(tmp);
+		web_set_status(&web, "The bookmarks could not be kept.");
+		return;
+	}
+	rename(tmp, path);
+}
+
+/* The page in view, into ~/Downloads under a name not yet taken there. */
+static void save_page(void)
+{
+	char name[96], dir[480], path[640], text[sizeof web.status];
+	size_t n = 0;
+	const char *data = web_saved(&web, &n, name, sizeof name);
+	if (!data) return;
+	const char *home = getenv("HOME");
+	if (!home || home[0] != '/' || strlen(home) > 400) {
+		web_set_status(&web, "There is no home folder to save in.");
+		return;
+	}
+	snprintf(dir, sizeof dir, "%s/Downloads", home);
+	mkdir(dir, 0755);
+	const char *dot = strrchr(name, '.');
+	int stem = dot && dot != name ? (int)(dot - name) : (int)strlen(name);
+	int fd = -1;
+	for (int i = 1; i < 100 && fd < 0; i++) {
+		if (i == 1) snprintf(path, sizeof path, "%s/%s", dir, name);
+		else snprintf(path, sizeof path, "%s/%.*s %d%s", dir, stem, name, i, name + stem);
+		fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (fd < 0 && errno != EEXIST) break;
+	}
+	if (fd < 0) {
+		snprintf(text, sizeof text, "Could not save in Downloads: %s.", strerror(errno));
+		web_set_status(&web, text);
+		return;
+	}
+	size_t done = 0;
+	while (done < n) {
+		ssize_t k = write(fd, data + done, n - done);
+		if (k <= 0) break;
+		done += (size_t)k;
+	}
+	if (close(fd) || done < n) {
+		unlink(path);
+		web_set_status(&web, "Could not save: the disk may be full.");
+		return;
+	}
+	snprintf(text, sizeof text, "Saved in Downloads as \"%.100s\".", strrchr(path, '/') + 1);
+	web_set_status(&web, text);
 }
 
 static void stop_fetch(void)
@@ -76,8 +165,12 @@ static int deliver(void)
 	int status = fetch.status, partial = fetch.truncated;
 	char *body = why[0] ? NULL : web_fetch_take(&fetch, &n);
 	web_fetch_stop(&fetch);
-	if (was == IMAGE) {
-		web_image(&web, image, status < 400 ? (const uint8_t *)body : NULL, n);
+	if (was == IMAGE || was == SHEET) {
+		/* the page may have changed meanwhile (Back to a page in hand) */
+		if (gen == web.gen) {
+			if (was == IMAGE) web_image(&web, image, status < 400 ? (const uint8_t *)body : NULL, n);
+			else flags |= web_sheet(&web, image, status < 400 ? body : NULL, n);
+		}
 		free(body);
 		return flags;
 	}
@@ -100,28 +193,50 @@ static int start_page(void)
 	return 0;
 }
 
-/* The next picture of the page, if no fetch is under way. */
+/* The next style sheet or picture of the page, if no fetch is under way.
+ * A file is read at once: then on to the next. */
 static int start_image(void)
 {
 	char url[WEB_URL_MAX];
+	int flags = 0;
 	while (what == IDLE && want_images) {
+		/* Style sheets before pictures: they may hide some. */
+		if ((image = web_next_sheet(&web, url, sizeof url)) >= 0) {
+			gen = web.gen;
+			if (web_fetch_start(&fetch, url, NULL, "text/css,*/*;q=0.1", (size_t)web.budget / 8)) {
+				flags |= web_sheet(&web, image, NULL, 0);
+				continue;
+			}
+			what = SHEET;
+			if (fetch.done) {
+				flags |= deliver();
+				continue;
+			}
+			desk_extra_fd[0] = fetch.fd;
+			web_set_status(&web, "Fetching the style sheets...");
+			return flags | WEB_REDRAW;
+		}
 		image = web_next_image(&web, url, sizeof url);
+		gen = web.gen;
 		if (image < 0) {
 			want_images = 0;
 			web_set_status(&web, "");
-			return WEB_REDRAW;
+			return flags | WEB_REDRAW;
 		}
 		if (web_fetch_start(&fetch, url, NULL, "image/png,image/jpeg,image/gif,image/bmp;q=0.8,*/*;q=0.1", (size_t)web.budget / 4)) {
 			web_image(&web, image, NULL, 0);
 			continue;
 		}
 		what = IMAGE;
-		if (fetch.done) return deliver();
+		if (fetch.done) {
+			flags |= deliver();
+			continue;
+		}
 		desk_extra_fd[0] = fetch.fd;
 		web_set_status(&web, "Fetching pictures...");
-		return WEB_REDRAW;
+		return flags | WEB_REDRAW;
 	}
-	return 0;
+	return flags;
 }
 
 /* What the helper is doing, for the status line. Returns 1 if it changed. */
@@ -152,6 +267,7 @@ int desk_web_main(int argc, char **argv)
 	if (!win) return 1;
 	Surface *s = &win->s;
 	web_init(&web, memory_budget());
+	load_bookmarks();
 	web_resize(&web, w, h);
 	int flags = WEB_REDRAW | WEB_TITLE;
 	if (argc > 1) flags |= web_open(&web, argv[1]);
@@ -160,9 +276,14 @@ int desk_web_main(int argc, char **argv)
 	Rect damage = rect_make(0, 0, 0, 0);
 	for (;;) {
 		/* Each answer may ask for more: a redirection, the next picture. */
-		while (flags & (WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE)) {
+		while (flags & (WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS)) {
 			int now = flags;
-			flags &= ~(WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE);
+			flags &= ~(WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS);
+			if (now & WEB_SAVE) {
+				save_page();
+				flags |= WEB_REDRAW;
+			}
+			if (now & WEB_BOOKMARKS) save_bookmarks();
 			if (now & WEB_STOP) {
 				int page = what == PAGE;
 				stop_fetch();

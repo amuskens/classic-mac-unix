@@ -3,8 +3,9 @@
  *
  * A page is read once into a flat list of items (web_html.c): runs of
  * text with a style, breaks, pictures and form controls. There is no
- * document tree, no style sheets and no scripts. web_layout.c breaks the
- * items into lines as wide as the window and draws them; web.c is the
+ * document tree and there are no scripts. web_layout.c breaks the
+ * items into lines as wide as the window and draws them; web_css.c reads
+ * style sheets and tells the reader how each element looks; web.c is the
  * window's contents: the toolbar, the address, scrolling, links, history.
  * web_app.c is the application, and web_fetch.c runs the helper that does
  * the network's work (tools/expedition/fetch.c: libcurl and Mbed TLS).
@@ -49,23 +50,41 @@ int web_url_same_page(const char *a, const char *b);
 
 /* ------------------------------------------------ the page (web_html.c) */
 
-enum { WI_TEXT, WI_BREAK, WI_RULE, WI_IMAGE, WI_CONTROL, WI_MARK, WI_GAP };
+enum {
+	WI_TEXT, WI_BREAK, WI_RULE, WI_IMAGE, WI_CONTROL, WI_MARK, WI_GAP,
+	/* A table's frame: what lies between a WI_CELL and the next WI_CELL,
+	 * WI_ROW or WI_TABLE_END of the same table is one cell. WI_TABLE:
+	 * ref is the width the page asks for (pixels, or minus a percentage),
+	 * space the padding of its cells. WI_CELL: ref is how many columns
+	 * it spans, len the width it asks for. */
+	WI_TABLE, WI_ROW, WI_CELL, WI_TABLE_END
+};
 enum {
 	WS_BOLD = 1, WS_ITALIC = 2, WS_UNDER = 4, WS_STRIKE = 8,
 	WS_PRE = 16,	/* text: fixed cells, kept as written. A break: one the page asked for (<br>) */
-	WS_CENTER = 32, WS_BIG = 64
+	WS_CENTER = 32, WS_BIG = 64, WS_RIGHT = 128,
+	WS_NOUNDER = 256,	/* a link the page wants without its line */
+	WS_BG = 512		/* bg is painted behind the text */
 };
 
 typedef struct {
-	uint8_t kind, style;
+	uint8_t kind;
 	uint8_t indent;		/* left margin, in units of WEB_INDENT pixels */
 	uint8_t space;		/* WI_BREAK: blank pixels before the next line */
+	uint8_t ink, bg;	/* palette entries: the text, and what is behind it */
+	uint16_t style;
 	uint32_t text, len;	/* in WebDoc.pool */
 	int32_t link;		/* index into WebDoc.links, or -1 */
 	int32_t ref;		/* WI_IMAGE, WI_CONTROL: which one */
 } WebItem;
 
 enum { WEB_INDENT = 4, WEB_MARGIN = 8 };
+
+/* How light a palette entry is, 0 to 255. */
+static inline int web_lum(int c)
+{
+	return (desk_palette[c][0] * 299 + desk_palette[c][1] * 587 + desk_palette[c][2] * 114) / 1000;
+}
 
 enum { WIMG_WAIT, WIMG_OK, WIMG_BAD };
 typedef struct {
@@ -112,14 +131,37 @@ typedef struct {
 	char title[96];		/* MacRoman */
 	char base[WEB_URL_MAX];	/* what relative addresses start from */
 	char refresh[WEB_URL_MAX];	/* <meta http-equiv=refresh>: go there, or empty */
+	uint32_t need[8];	/* pool strings: style sheets the page names that are not at hand */
+	int n_need;
+	int sheets;		/* style sheets that were used */
+	uint8_t bg;		/* the page's background, a palette entry */
 	int kind;		/* web_content_kind of the reply */
 	int partial;		/* the page was longer than the memory allowed */
 	long used, max;		/* bytes */
 } WebDoc;
 
+/* Style sheets fetched for pages, kept by address for the next page of the
+ * same site. Each is read once (web_css.c). */
+struct CssSheet;
+enum { WEB_SHEETS = 10 };
+typedef struct {
+	struct CssSheet *sheet[WEB_SHEETS];
+	unsigned used[WEB_SHEETS];	/* the page that last used it */
+	unsigned page;
+	long max;		/* bytes for all of them */
+	int width;		/* the window's, for @media */
+	int off;		/* show pages without their style sheets */
+} WebStyles;
+struct CssSheet *web_styles_find(WebStyles *ws, const char *url);
+/* Keep a sheet (read from data, or NULL: it could not be had). */
+void web_styles_add(WebStyles *ws, const char *url, const char *data, size_t n);
+void web_styles_free(WebStyles *ws);
+
 /* Read a page. type is the Content-Type header (may be NULL). Uses at
- * most about max_bytes of memory. Always leaves a document to show. */
-void web_parse(WebDoc *d, const char *url, const char *type, const char *body, size_t n, long max_bytes);
+ * most about max_bytes of memory. Always leaves a document to show. The
+ * style sheets the page names come from ws (may be NULL); those not there
+ * are listed in d->need. */
+void web_parse(WebDoc *d, const char *url, const char *type, const char *body, size_t n, long max_bytes, WebStyles *ws);
 void web_doc_free(WebDoc *d);
 static inline const char *web_str(const WebDoc *d, uint32_t at) { return at < d->pool_n ? d->pool + at : ""; }
 /* What kind of page a reply is: 1 a page of HTML, 2 plain text, 3 a
@@ -181,6 +223,12 @@ void web_field_draw(const WebLayout *l, Surface *s, Rect r, const char *text, in
 		    int focus, int caret, int first, int select_all);
 int web_field_hit(const WebLayout *l, Rect r, const char *text, int password, int first, int x);
 int web_field_scroll(const WebLayout *l, Rect r, const char *text, int password, int caret, int first);
+/* Where the text between two offsets in the pool is set, on the lines
+ * between page heights y0 and y1: up to max rectangles in page
+ * coordinates. */
+int web_layout_range(const WebLayout *l, const WebDoc *d, uint32_t from, uint32_t to, int y0, int y1, Rect *out, int max);
+/* The offset in the pool of the text nearest a point of the page, or -1. */
+long web_layout_text_at(const WebLayout *l, const WebDoc *d, int x, int y);
 
 /* ------------------------------------------------------ the view (web.c) */
 
@@ -191,6 +239,7 @@ typedef struct {
 	size_t n;
 	char type[64];
 	int sy;
+	int partial;		/* the body was cut short */
 } WebEntry;
 
 typedef struct {
@@ -202,13 +251,24 @@ typedef struct {
 	long pic_bytes;		/* held by the pictures of this page */
 	int show_images;
 	int img_next;		/* the first picture not yet asked for */
+	WebStyles styles;
+	int sheet_next;		/* the first of doc.need not yet asked for */
+	int restyles;		/* times the page was read again for its sheets */
+	unsigned gen;		/* changes when the document does */
 	/* history: hist[at] is the page shown */
 	WebEntry hist[WEB_HISTORY];
 	int hist_n, hist_at;
 	/* the address field, and whichever field has the keys */
 	char addr[WEB_URL_MAX];
-	int focus;		/* 0 none, -1 the address, else 1 + a control */
+	int focus;		/* 0 none, -1 the address, -2 the find field, else 1 + a control */
 	int caret, first, select_all;
+	/* Selected text, as offsets in doc.pool: from sel_a to sel_b,
+	 * whichever way round. Found text is selected. */
+	uint32_t sel_a, sel_b;
+	int selecting;		/* the button is down and choosing it */
+	char find[64];		/* the field shown in place of the address while focus is -2 */
+	/* bookmarks: lines of "address<Tab>title" */
+	char *bookmarks;
 	/* loading */
 	int loading;
 	int refreshes;		/* <meta refresh> followed in a row */
@@ -219,6 +279,7 @@ typedef struct {
 		char *post;	/* to free, or NULL */
 		int at;		/* the history entry it fills, or -1 for a new one */
 		int guessed;	/* https was assumed: try http if it fails */
+		int source;	/* show the page's source as text (view-source:) */
 	} req;
 	/* presses */
 	int pressed;		/* toolbar button */
@@ -234,7 +295,9 @@ enum {
 	WEB_TITLE = 8,		/* the page changed: set the window's title */
 	WEB_COPY = 16,		/* put web_copy on the clipboard */
 	WEB_PASTE = 32,		/* call web_paste with the clipboard's text */
-	WEB_IMAGES = 64		/* pictures may be wanted: ask web_next_image */
+	WEB_IMAGES = 64,	/* pictures may be wanted: ask web_next_image */
+	WEB_SAVE = 128,		/* save web_saved in Downloads */
+	WEB_BOOKMARKS = 256	/* the bookmarks changed: keep web_bookmarks */
 };
 
 void web_init(Web *w, long budget);
@@ -258,12 +321,23 @@ void web_stopped(Web *w);
  * lines changed and all is to be drawn, 0 if only the picture's place. */
 int web_next_image(Web *w, char *url, size_t size);
 int web_image(Web *w, int image, const uint8_t *data, size_t n);
+/* Style sheets come first, in the same way: the page is read again with
+ * them when the last has come. web_sheet returns WEB_* flags. */
+int web_next_sheet(Web *w, char *url, size_t size);
+int web_sheet(Web *w, int sheet, const char *data, size_t n);
 /* Edit menu. */
 unsigned web_edit(const Web *w);
 int web_menu(Web *w, int code);		/* F_COPY, F_PASTE, F_ALL, F_CUT, F_CLEAR */
 char *web_copy(const Web *w, size_t *n);	/* MacRoman, to free */
 void web_paste(Web *w, const char *text, size_t n);
 const char *web_title(const Web *w);
+/* Bookmarks: the application reads them in at the start and writes them
+ * out after WEB_BOOKMARKS. */
+void web_set_bookmarks(Web *w, const char *text, size_t n);
+const char *web_bookmarks(const Web *w);
+/* The page shown, to be saved after WEB_SAVE, and a file name for it; or
+ * NULL with the reason in the status line. */
+const char *web_saved(Web *w, size_t *n, char *name, size_t size);
 
 /* -------------------------------------------- fetching (web_fetch.c) */
 
