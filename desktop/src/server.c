@@ -396,6 +396,25 @@ static int quiet_front_switch(void)
 	return !getenv("DESK_NO_QUIET_FRONT") && access("/etc/desk/no-quiet-front", F_OK) != 0;
 }
 
+/* Unattended display share and write-only copies (wm.c, docs/desktop.md),
+ * read at the same times as the quiet front switch. DESK_DISPLAY_SHARE
+ * sets the share in percent (0 or 100: off); /etc/desk/no-display-share
+ * and /etc/desk/no-write-only turn them off. */
+static void display_switches(void)
+{
+	const char *e = getenv("DESK_DISPLAY_SHARE");
+	int share = e && *e ? atoi(e) : WM_DISPLAY_SHARE;
+	if (share < 0 || share > 100) share = WM_DISPLAY_SHARE;
+	if (access("/etc/desk/no-display-share", F_OK) == 0) share = 0;
+	int write_only = !getenv("DESK_NO_WRITE_ONLY") && access("/etc/desk/no-write-only", F_OK) != 0;
+	static int logged;
+	if (!logged || share != wm_display_share || write_only != wm_write_only)
+		LOG("display: unattended share %d%%, write-only copies %s", share, write_only ? "on" : "off");
+	logged = 1;
+	wm_display_share = share;
+	wm_write_only = write_only;
+}
+
 static void input_priority_apply(void);
 
 static void input_priority_init(void)
@@ -2283,6 +2302,7 @@ static void client_message(int slot)
 			uint32_t now = now_ms();
 			if (m.busy.busy && now - checked >= 1000) {
 				wm_quiet_front = quiet_front_switch();
+				display_switches();
 				checked = now;
 			}
 			wm_mac_busy(w, m.busy.busy != 0, now);
@@ -3231,6 +3251,7 @@ int desk_server_main(int argc, char **argv)
 	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
 	wm_quiet_front = quiet_front_switch();
+	display_switches();
 	/* Direct drawing hands a Mac the frame buffer descriptor, which desk
 	 * cannot take back from a Mac that misbehaves: opt in only
 	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */

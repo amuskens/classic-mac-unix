@@ -432,6 +432,8 @@ static void force_draw(Surface *s);
  * accesses VRAM, so switching away, locking and remote viewing still work. */
 int wm_direct_fb;
 int wm_quiet_front = 1;
+int wm_display_share = WM_DISPLAY_SHARE;
+int wm_write_only = 1;
 static Win *fullscreen;
 static Rect saved_content;
 int wm_fullscreen(const Win *w) { return w && w == fullscreen; }
@@ -4207,6 +4209,48 @@ static void poll_rect(Win *w, Rect r, int phase, int synced, Rect *changed)
 	}
 }
 
+/* Write-only copies (docs/desktop.md). The most pages a change up to 32
+ * rows tall can touch: such a change, a caret or a blinking icon, still
+ * goes through the comparing copy, so that its damage stays small enough
+ * for the poll interval to back off (small_change). */
+static int small_pages(const Win *w)
+{
+	return (32 * w->stride + 4095) / 4096 + 1;
+}
+
+static void bulk_rows(Win *w, Rect r, Rect *changed)
+{
+	if (r.y0 >= r.y1) return;
+	app_pixels(w, r);
+	wm_screen->clip = screen_rect();
+	w->poll_rows += r.y1 - r.y0;
+	w->direct_rows += r.y1 - r.y0;
+	*changed = rect_union(*changed, r);
+}
+
+/* One visible span of a windowed Mac's written pages on an 8-bit frame
+ * buffer. Reading video memory to compare costs as much as writing it,
+ * so write the rows blind. Only the four rows under the server's
+ * rounded corner and the rows the native arrow covers are compared,
+ * which keeps the corner and refreshes the arrow's saved background. */
+static void write_only(Win *w, Rect r, Rect *changed)
+{
+	while (r.y0 < r.y1 && r.y0 < 4) {
+		poll_row(w, r.y0, r.x0, r.x1, changed);
+		r.y0++;
+	}
+	if (!cur_drawn || rect_empty(rect_isect(cur_rect, r))) {
+		bulk_rows(w, r, changed);
+		return;
+	}
+	int top = cur_rect.y0 > r.y0 ? cur_rect.y0 : r.y0;
+	int end = cur_rect.y1 < r.y1 ? cur_rect.y1 : r.y1;
+	bulk_rows(w, (Rect){r.x0, r.y0, r.x1, top}, changed);
+	for (int y = top; y < end; y++)
+		poll_row(w, y, r.x0, r.x1, changed);
+	bulk_rows(w, (Rect){r.x0, end, r.x1, r.y1}, changed);
+}
+
 /* Pages can begin inside a scanline. Coalesce each run of written pages
  * before rounding out to whole rows. Only the already clipped visible
  * spans are safe to copy, including when a native menu covers a Mac. */
@@ -4216,7 +4260,8 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 	int bytes = w->bh * w->stride;
 	int pages = (bytes + 4095) >> DESK_DIRTY_SHIFT;
 	int direct = wm_direct_fb && !(w->flags & (DESK_WF_RGB16|DESK_WF_RGB32))
-	             && (fullscreen || count >= (pages+3)/4);
+	             && (fullscreen || count >= (pages+3)/4 ||
+	                 (wm_write_only && count > small_pages(w)));
 	/* Erasing and redrawing a 16-row cursor at 640 pixels can touch
 	 * four pages at each position. Bound VRAM reads to that much work.
 	 * A first sync, menu or larger redraw keeps write-only transfers. */
@@ -4273,6 +4318,10 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 			if (rect_empty(r)) continue;
 			/* Avoid reading VRAM when a large part of the window was
 			 * rewritten. Never copy over the server's top-left corner. */
+			if (direct && wm_write_only && !fullscreen) {
+				write_only(w, r, changed);
+				continue;
+			}
 			int bulk = direct && !(cur_drawn && !rect_empty(rect_isect(cur_rect, r)));
 			while (r.y0 < r.y1 && (!bulk || (!fullscreen && r.y0 < 4))) {
 				poll_row(w, r.y0, r.x0, r.x1, changed);
@@ -4511,6 +4560,17 @@ static int poll_interval(Win *w, uint32_t now)
 	 * redraws. Input still wakes the window on the interactive schedule. */
 	if (w->favor_foreground && idle >= 850 && budget < 500)
 		budget = budget < 250 ? budget * 2 : 500;
+	/* Unattended display share: nobody has touched the Mac for 2 s, so
+	 * its screen is being watched at most, not worked in. The budget
+	 * above still lets desk take a third to a half of a slow machine
+	 * while a benchmark or an animation redraws much of the window.
+	 * Space the polls so that they take at most wm_display_share percent
+	 * of the time, but never wait more than a second for them. */
+	if (wm_display_share > 0 && wm_display_share < 100 && idle >= 2000 && !w->button_down) {
+		int share = w->poll_cost * 100 / wm_display_share;
+		if (share > 1000) share = 1000;
+		if (budget < share) budget = share;
+	}
 	return delay > budget ? delay : budget;
 }
 
