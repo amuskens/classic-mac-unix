@@ -16,6 +16,11 @@
 
 #define FDLG_MAX 4		/* dialogs open at once (one per Mac) */
 #define FDLG_PLACES 8
+/* The question that grants a place takes no answer in its first
+ * FDLG_ARM_MS: what the user typed or clicked for the Mac just before it
+ * came is not an answer. Counted from plat_now_ms() when the question is
+ * drawn to the event's time_ms. */
+#define FDLG_ARM_MS 1000
 
 /* A place beyond the shared folder that the dialog offers (grants.c): the
  * user's home folders, another volume. The Mac sees a granted place as

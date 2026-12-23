@@ -101,6 +101,7 @@ typedef struct Dlg {
 	UiState ui;
 	int whole;		/* the name field's text is selected (typing replaces it) */
 	int confirm;		/* ASK_REPLACE the file called name, ASK_ALLOW the place, ... */
+	uint32_t asked_ms;	/* ASK_ALLOW: when the question came (plat_now_ms) */
 	/* Where Standard File's items 1 to 12 are (it[0] unused; an empty
 	 * rectangle: not there), and the items an application added to its
 	 * customised dialog (fdlg_layout) */
@@ -728,8 +729,9 @@ static int alert_controls(const Dlg *d, UiControl *c)
 	int n = 0, by = a.y1 - 32;
 	switch (d->confirm) {
 	case ASK_ALLOW:
-		c[n++] = (UiControl){DENY, UI_BUTTON, rect_make(a.x1 - 196, by, 96, 20), "Don't Allow"};
-		c[n++] = (UiControl){ALLOW, UI_BUTTON, rect_make(a.x1 - 86, by, 70, 20), "Allow", .flags = UI_DEFAULT};
+		/* Don't Allow is the default; no key allows (fdlg_event) */
+		c[n++] = (UiControl){DENY, UI_BUTTON, rect_make(a.x1 - 196, by, 96, 20), "Don't Allow", .flags = UI_DEFAULT};
+		c[n++] = (UiControl){ALLOW, UI_BUTTON, rect_make(a.x1 - 86, by, 70, 20), "Allow"};
 		break;
 	case ASK_REPLACE:
 		c[n++] = (UiControl){KEEP, UI_BUTTON, rect_make(a.x1 - 176, by, 70, 20), "Cancel", .flags = UI_DEFAULT};
@@ -1034,6 +1036,26 @@ static void up_to(Dlg *d, int levels)
 	d->ui.focus = home_focus(d);
 }
 
+/* Put up the question that grants the place shown */
+static void ask_allow(Dlg *d)
+{
+	d->confirm = ASK_ALLOW;
+	d->ui = (UiState){0};
+	d->asked_ms = plat_now_ms();
+}
+
+/* The user said no to it. 1 if the dialog answered (d is gone). */
+static int refuse_place(Dlg *d)
+{
+	if (d->kind == DESK_FILE_PLACE) {
+		finish(d, DESK_FILE_CANCELLED, 0, 0, "");
+		return 1;
+	}
+	d->confirm = 0;
+	d->ui = (UiState){ .focus = home_focus(d) };
+	return 0;
+}
+
 /* Before a file in another place is answered: the Mac must have the
  * place. Asks the user the first time (0: the question is up, or it could
  * not be given); otherwise the platform mounts what is new in it. */
@@ -1043,8 +1065,7 @@ static int place_ready(Dlg *d, int allowed)
 		return 1;
 	FilePlace *pl = &d->places[d->place];
 	if (!pl->granted && !allowed) {
-		d->confirm = ASK_ALLOW;
-		d->ui = (UiState){0};
+		ask_allow(d);
 		return 0;
 	}
 	if (plat_file_grant(d->cookie, pl->name) != 0) {
@@ -1197,10 +1218,32 @@ void fdlg_event(Win *w, struct desk_event *e)
 		return;
 	int key = e->kind == DESK_EV_KEY && e->value;
 	int cmd = key && (e->mods & DESK_MOD_META);
+	if (d->confirm == ASK_ALLOW) {
+		/* The question that grants a place. A Mac can bring it at a
+		 * moment of its choosing (DESK_FILE_PLACE, or a dialog that
+		 * starts in a place) while the user types or clicks in the
+		 * Mac, so a key or a click meant for the Mac must not answer
+		 * it. Nothing counts in its first second, by the event's own
+		 * time: the kernel's where the input device gives it, so a key
+		 * pressed before the question came counts for nothing however
+		 * late it is read. No key allows: Return, Enter and Escape
+		 * refuse, when newly pressed. Allow takes a click, pressed and
+		 * let go on the button, both after that second (a press that
+		 * came too early never reaches the controls, so its release
+		 * does nothing). */
+		int input = e->kind == DESK_EV_KEY || e->kind == DESK_EV_MOUSE_DOWN || e->kind == DESK_EV_MOUSE_UP ||
+			    e->kind == DESK_EV_MOUSE_MOVE || e->kind == DESK_EV_SCROLL;
+		if (input && (int32_t)(e->time_ms - d->asked_ms) < FDLG_ARM_MS)
+			return;
+		if (e->kind == DESK_EV_KEY) {
+			if (e->value == 1 && (e->ch == 27 || (e->ch == '.' && cmd) || e->code == 28 || e->code == 96) &&
+			    !refuse_place(d))
+				draw(d);
+			return;
+		}
+	}
 	if (key && (e->ch == 27 || (e->ch == '.' && cmd))) {
-		if (d->kind == DESK_FILE_PLACE)
-			finish(d, DESK_FILE_CANCELLED, 0, 0, "");
-		else if (d->confirm) {
+		if (d->confirm) {
 			d->confirm = 0;
 			d->ui = (UiState){ .focus = home_focus(d) };
 			draw(d);
@@ -1320,12 +1363,7 @@ void fdlg_event(Win *w, struct desk_event *e)
 		if (choose(d, 1)) return;
 		break;
 	case DENY:
-		if (d->kind == DESK_FILE_PLACE) {
-			finish(d, DESK_FILE_CANCELLED, 0, 0, "");
-			return;
-		}
-		d->confirm = 0;
-		d->ui = (UiState){ .focus = home_focus(d) };
+		if (refuse_place(d)) return;
 		break;
 	case CANCEL:
 		finish(d, DESK_FILE_CANCELLED, 0, 0, "");
@@ -1445,7 +1483,7 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 			return 0;
 		}
 		d->place = at;
-		d->confirm = ASK_ALLOW;
+		ask_allow(d);
 		d->W = 330;
 		d->H = 122;
 		uint8_t *q = calloc(d->W, d->H);

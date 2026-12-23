@@ -28,7 +28,10 @@ int plat_direct_offer(Win *w) { (void)w; return -1; }
 void plat_direct_revoke(Win *w) { (void)w; }
 int plat_mouse_pending(void) { return 0; }
 uint32_t plat_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000000u + tv.tv_usec; }
-uint32_t plat_now_ms(void) { return plat_now_us() / 1000; }
+/* The dialog's clock is the test's: the question that grants a place
+ * counts the time from when it came to each event */
+static uint32_t clock_ms = 100000;
+uint32_t plat_now_ms(void) { return clock_ms; }
 
 static struct {
 	int n, status, replacing;
@@ -97,7 +100,6 @@ int plat_file_grant(void *cookie, const char *name)
 static char root[256];
 static Win *mac;
 static int cookie;
-static uint32_t clock_ms = 100000;
 
 static void put(const char *rel, const char *text)
 {
@@ -116,10 +118,21 @@ static void folder(const char *rel)
 }
 
 static Win *dlg(void) { return fdlg_for_owner(mac); }
+/* an event DT ms after the last one */
+static void ev_after(uint32_t dt, struct desk_event e)
+{
+	e.time_ms = clock_ms += dt;
+	fdlg_event(dlg(), &e);
+}
 static void ev(struct desk_event e)
 {
-	e.time_ms = clock_ms += 1000;	/* far apart: never a double click */
-	fdlg_event(dlg(), &e);
+	ev_after(1000, e);	/* far apart: never a double click */
+}
+/* the button under X,Y pressed and let go */
+static void click(int x, int y)
+{
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = x, .y = y });
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = x, .y = y });
 }
 static void key(int ch, int code)
 {
@@ -522,18 +535,46 @@ int main(int argc, char **argv)
 	assert(got.n == answers && grants == 0 && dlg());
 	/* Don't Allow: no grant, no answer */
 	enter();
-	/* (the alert: 330 x 122 in the middle of 358 x 180) */
-	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 344 - 196 + 20, .y = 151 - 32 + 10 });
-	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 344 - 196 + 20, .y = 151 - 32 + 10 });
+	/* (the alert: 330 x 122 in the middle of 358 x 180; Don't Allow 196
+	 * and Allow 86 from its right, 32 from its bottom) */
+	enum { DENY_X = 344 - 196 + 20, ALLOW_X = 344 - 86 + 20, BUTTON_Y = 151 - 32 + 10 };
+	click(DENY_X, BUTTON_Y);
+	assert(got.n == answers && grants == 0 && dlg());
+	/* No key allows. Return is Don't Allow, the default button: the
+	 * next Return asks again. Tab, Space and letters do nothing, on
+	 * whatever button a click left the focus. */
+	enter(); enter();
+	assert(got.n == answers && grants == 0 && dlg());
+	enter(); key(13, 96);		/* (Enter on the keypad) */
+	assert(got.n == answers && grants == 0 && dlg());
+	enter();
+	key(9, 15); key(9, 15); key(' ', 57);
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = ALLOW_X, .y = BUTTON_Y });
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = DENY_X, .y = 60 });	/* (let go beside it) */
+	key(' ', 57); typing("a");
+	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 2, .ch = 13, .code = 28 });	/* Return held down */
 	assert(got.n == answers && grants == 0 && dlg());
 	/* Allow, but the place cannot be mounted: no answer */
 	grant_fails = 1;
-	enter(); enter();
+	click(ALLOW_X, BUTTON_Y);	/* (the question was still up) */
 	assert(got.n == answers && grants == 1 && dlg());
 	enter();			/* (the alert that says so) */
 	grant_fails = 0;
-	/* Allow (the default button): granted, and answered by the Mac's path */
-	enter(); enter();
+	/* The question takes no answer in its first second (FDLG_ARM_MS):
+	 * what was typed or clicked for the Mac just before it came is not
+	 * one. Not Escape, and not a click on Allow whose press came too
+	 * early, though it is let go in time. */
+	enter();
+	ev_after(300, (struct desk_event){ .kind = DESK_EV_KEY, .value = 1, .ch = 27, .code = 1 });
+	ev_after(300, (struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = ALLOW_X, .y = BUTTON_Y });
+	ev_after(100, (struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = ALLOW_X, .y = BUTTON_Y });
+	ev_after(200, (struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = ALLOW_X, .y = BUTTON_Y });	/* at 900 ms */
+	ev_after(200, (struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = ALLOW_X, .y = BUTTON_Y });	/* at 1100 ms */
+	assert(got.n == answers && grants == 1 && dlg());
+	/* Allow: a click, pressed and let go on the button after that.
+	 * Granted, and answered by the Mac's path. */
+	ev_after(100, (struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = ALLOW_X, .y = BUTTON_Y });
+	ev_after(100, (struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = ALLOW_X, .y = BUTTON_Y });
 	assert(got.n == answers + 1 && grants == 2 && !strcmp(granted, "Home") &&
 	       !strcmp(got.rel, "Volumes/Home/Documents/Paper.txt") && !dlg());
 	snprintf(p, sizeof p, "%s\tSimpleText\tVolumes/Home/Documents\tPaper.txt\n", share);
@@ -569,28 +610,71 @@ int main(int argc, char **argv)
 	assert(got.n == answers + 5 && dlg());
 	key(27, 1);
 	/* The Mac looks into a place by itself (its own dialog, the Finder):
-	 * only the question. Don't Allow and Esc answer no; Allow mounts
-	 * first and answers yes; a place it has is mounted without asking. */
+	 * only the question. Don't Allow, Esc and Return answer no; Allow
+	 * mounts first and answers yes; a place it has is mounted without
+	 * asking. */
 	pl[0].granted = 0;
 	a = ask(DESK_FILE_PLACE, "");
 	snprintf(a.name, sizeof a.name, "Home");
 	int g0 = grants, n0 = got.n;
+	/* (the window is the alert: 330 x 122) */
+	enum { Q_DENY_X = 330 - 196 + 20, Q_ALLOW_X = 330 - 86 + 20, Q_BUTTON_Y = 122 - 32 + 10 };
 	assert(OPEN_PLACES(a, share) == 0 && dlg() && fdlg_entries(mac, NULL, NULL, 0) == 0);
 	if (argc > 1) shot(argv[1], "filedialog-place");
 	key(27, 1);
 	assert(got.n == n0 + 1 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg());
 	assert(OPEN_PLACES(a, share) == 0);
-	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 330 - 196 + 20, .y = 122 - 32 + 10 });
-	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 330 - 196 + 20, .y = 122 - 32 + 10 });
+	click(Q_DENY_X, Q_BUTTON_Y);
 	assert(got.n == n0 + 2 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg());
+	/* Return is Don't Allow: a Mac brings this question when it likes,
+	 * and the user may be typing in the Mac */
 	assert(OPEN_PLACES(a, share) == 0);
+	enter();
+	assert(got.n == n0 + 3 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg());
+	/* A key or a click on its way when the question comes does not
+	 * answer it: not one from before (the event's own time, however late
+	 * it arrives), not one in the first second, not the release of an
+	 * earlier press. */
+	assert(OPEN_PLACES(a, share) == 0);
+	uint32_t came = clock_ms;
+	struct desk_event early[] = {
+		{ .kind = DESK_EV_KEY, .value = 1, .ch = 13, .code = 28, .time_ms = came - 50 },
+		{ .kind = DESK_EV_KEY, .value = 1, .ch = 27, .code = 1, .time_ms = came - 40 },
+		{ .kind = DESK_EV_MOUSE_DOWN, .x = Q_ALLOW_X, .y = Q_BUTTON_Y, .time_ms = came - 30 },
+		{ .kind = DESK_EV_MOUSE_UP, .x = Q_ALLOW_X, .y = Q_BUTTON_Y, .time_ms = came - 20 },
+		{ .kind = DESK_EV_KEY, .value = 1, .ch = 13, .code = 28, .time_ms = came + 400 },
+		{ .kind = DESK_EV_KEY, .value = 1, .ch = 27, .code = 1, .time_ms = came + 500 },
+		{ .kind = DESK_EV_KEY, .value = 1, .ch = ' ', .code = 57, .time_ms = came + 600 },
+		{ .kind = DESK_EV_MOUSE_DOWN, .x = Q_ALLOW_X, .y = Q_BUTTON_Y, .time_ms = came + FDLG_ARM_MS - 1 },
+		{ .kind = DESK_EV_MOUSE_UP, .x = Q_ALLOW_X, .y = Q_BUTTON_Y, .time_ms = came + FDLG_ARM_MS },
+		{ .kind = DESK_EV_KEY, .value = 0, .code = 28, .time_ms = came + FDLG_ARM_MS + 10 },
+		{ .kind = DESK_EV_MOUSE_UP, .x = Q_ALLOW_X, .y = Q_BUTTON_Y, .time_ms = came + FDLG_ARM_MS + 20 },
+	};
+	for (size_t i = 0; i < sizeof early / sizeof early[0]; i++) {
+		fdlg_event(dlg(), &early[i]);
+		assert(got.n == n0 + 3 && grants == g0 && dlg());
+	}
+	clock_ms = came + FDLG_ARM_MS + 20;
+	/* and afterwards no key allows */
+	key(' ', 57); key(9, 15); key(' ', 57); key(9, 15); key(' ', 57); typing("ay");
+	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 2, .ch = 13, .code = 28 });
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = Q_ALLOW_X, .y = Q_BUTTON_Y });
+	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = Q_ALLOW_X, .y = 40 });	/* (let go beside it) */
+	key(' ', 57);
+	assert(got.n == n0 + 3 && grants == g0 && dlg());
+	/* Allow is a click, but the place cannot be mounted: the answer is no */
 	grant_fails = 1;
-	enter();
-	assert(got.n == n0 + 3 && got.status == DESK_FILE_CANCELLED && grants == g0 + 1 && !dlg());
+	click(Q_ALLOW_X, Q_BUTTON_Y);
+	assert(got.n == n0 + 4 && got.status == DESK_FILE_CANCELLED && grants == g0 + 1 && !dlg());
 	grant_fails = 0;
+	/* the Mac gives up (macbox waits two minutes): no answer */
+	assert(OPEN_PLACES(a, share) == 0 && dlg());
+	fdlg_cancel(&cookie, a.id);
+	assert(got.n == n0 + 4 && !dlg());
 	assert(OPEN_PLACES(a, share) == 0);
-	enter();
-	assert(got.n == n0 + 4 && got.status == DESK_FILE_OK && grants == g0 + 2 && !strcmp(granted, "Home") && !dlg());
+	click(Q_ALLOW_X, Q_BUTTON_Y);
+	assert(got.n == n0 + 5 && got.status == DESK_FILE_OK && grants == g0 + 2 && !strcmp(granted, "Home") && !dlg());
+	n0++;				/* (the cases below count on from here) */
 	snprintf(a.name, sizeof a.name, "CD");		/* granted already */
 	assert(OPEN_PLACES(a, share) == 0 && !dlg() && got.n == n0 + 5 && got.status == DESK_FILE_OK &&
 	       grants == g0 + 3 && !strcmp(granted, "CD"));
