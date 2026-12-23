@@ -1999,6 +1999,18 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		             (unsigned)ReadMacInt32(0x400 + 4 * 0x5a), (unsigned)ROMBaseMac, (unsigned)ROMSize);
 		write(2, buf, n);
 	}
+	{
+		// The 60 Hz handler's clock reads (timer_bound.h): interrupts
+		// that found an active task, how many of them read the clock
+		// or skipped the read, and tasks fired.
+		extern bool timer_bound_enabled;
+		extern uint32 timer_bound_calls, timer_bound_reads, timer_bound_skips, timer_bound_fired;
+		n = snprintf(buf, sizeof buf, "  time manager: clock bound %s, interrupts with a task %u,"
+		             " clock reads %u, skipped %u, tasks fired %u\n",
+		             timer_bound_enabled ? "on" : "off", timer_bound_calls, timer_bound_reads,
+		             timer_bound_skips, timer_bound_fired);
+		write(2, buf, n);
+	}
 	if (input_wait_enabled) {
 		n = snprintf(buf, sizeof buf, "  idle batches %u, periods %u, quiet waits %u\n",
 		             idle_batches, idle_periods, quiet_waits);
@@ -2575,6 +2587,19 @@ int main(int argc, char **argv)
 			access("/etc/macbox/no-wait-pace", F_OK) != 0;
 		if (input_wait_enabled && !wait_pace_enabled)
 			printf("macbox: wait pace off; idle waits as before\n");
+	}
+
+	// The Time Manager's clock bound (timer_bound.h): the 60 Hz handler
+	// reads the realtime clock only when a task may be due. It needs
+	// the periods the interrupt claims, so not with elapsed ticks off.
+	// Off: MACBOX_TIMER_BOUND=0 or /etc/macbox/no-timer-bound.
+	{
+		extern bool timer_bound_enabled;	// timer.cpp
+		const char *tb = getenv("MACBOX_TIMER_BOUND");
+		timer_bound_enabled = pending_ticks.elapsed && (!tb || strcmp(tb, "0")) &&
+			access("/etc/macbox/no-timer-bound", F_OK) != 0;
+		if (!timer_bound_enabled)
+			printf("macbox: timer clock bound off; the Time Manager reads the clock on every tick\n");
 	}
 
 	// Virtual interrupts without a signal (patches/kernel/0150): the
