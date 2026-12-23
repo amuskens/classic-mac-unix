@@ -202,6 +202,16 @@ try:
     d.key("ret"); time.sleep(3)
     d.screen("c-chosen")
     d.key("ret")				# Save
+    # d: a customised Open dialog. The checkbox makes the hook show its menu
+    # a little later; the menu follows the selected file (Paper.txt: Raw).
+    check("CustomGetFile asks the desktop", wait_dialog("Open", 5, "d-custom"))
+    d.wait_log("/var/log/macbox.log", "dialog 301 made, its hook called", 30, 1)
+    time.sleep(2)
+    click(60, 220)				# Show All Files (item 10)
+    d.screen("d-menu")
+    d.key("p"); time.sleep(3)			# Paper.txt
+    d.screen("d-selected")
+    d.key("ret")
     done = d.wait_for(lambda: "done" in d.sh(f"cat {SHARE}/sfprobe.log"), 120, 3)
     log = d.sh(f"cat {SHARE}/sfprobe.log")
     d.note("== sfprobe.log (custom):\n" + log)
@@ -212,6 +222,10 @@ try:
     check("c the hook: first and last call, null events, Standard File's refCon, both items used, "
           "the menu item it added, the checkbox it set, the name",
           cl[1:] == ["c hook first=1 last=1 null=1 refcon=1 menu=1 hits=2 format=4 check=1 name=Custom Out"], repr(cl[1:]))
+    dl = [l for l in log.splitlines() if l.startswith("d ")]
+    check("d CustomGetFile: Paper.txt", len(dl) == 2 and "good=1" in dl[0] and "name=Paper.txt" in dl[0], repr(dl[:1]))
+    check("d the hook saw the selected file before Open, and the menu it showed late followed it",
+          len(dl) == 2 and "shown=1" in dl[1] and "early=0 format=3" in dl[1], repr(dl[1:]))
     d.note("== desk.log (places):\n" + d.sh("grep places: /run/desk/desk.log"))
     d.note("== desk.log (file dialogs):\n" + d.sh("grep -i 'file dialog' /run/desk/desk.log"))
 finally:

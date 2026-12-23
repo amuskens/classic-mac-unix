@@ -106,6 +106,8 @@ typedef struct Dlg {
 	 * customised dialog (fdlg_layout) */
 	Rect it[13];
 	struct sfl_layout ext;	/* cleaned (sfl_clean) */
+	int custom;		/* the application's layout is used */
+	char told[DESK_FILE_REL];	/* the selected file the Mac knows of */
 	const char *mitems[SFL_ITEMS][SFL_MENU_ITEMS];
 	char folder[32];	/* ASK_FOLDER: the new folder's name */
 	int folder_whole;
@@ -1055,6 +1057,25 @@ static int place_ready(Dlg *d, int allowed)
 
 /* The default button. ALLOWED: the user has just said the Mac may have
  * the place. 1 if the dialog answered (d is gone). */
+/* A customised Open dialog: tell the Mac which file is selected, when that
+ * changed. Its hook may look at it (Photoshop shows the file's format). */
+static void tell_selection(Dlg *d)
+{
+	char rel[DESK_FILE_REL], full[DESK_FILE_REL] = "";
+	if (!d->custom || d->kind != DESK_FILE_OPEN)
+		return;
+	if (d->selected >= 0 && d->selected < d->count && d->place != DESKTOP_LEVEL &&
+	    (d->place < 0 || d->places[d->place].granted)) {
+		const Entry *e = &d->entries[d->selected];
+		if (e->folder || !e->usable || !join(rel, d->rel, e->name) || !mac_rel(d, d->place, rel, full))
+			full[0] = 0;
+	}
+	if (!strcmp(full, d->told))
+		return;
+	snprintf(d->told, sizeof d->told, "%s", full);
+	plat_file_hit(d->cookie, d->id, SFL_LIST, 0, full);
+}
+
 static int choose(Dlg *d, int allowed)
 {
 	char rel[DESK_FILE_REL], full[DESK_FILE_REL];
@@ -1193,11 +1214,13 @@ void fdlg_event(Win *w, struct desk_event *e)
 		if (e->ch == 'd' || e->ch == 'D') {
 			to_desktop(d);
 			draw(d);
+			tell_selection(d);
 			return;
 		}
 		if (e->code == 103) {
 			up_to(d, 1);
 			draw(d);
+			tell_selection(d);
 			return;
 		}
 		if ((e->ch == 'n' || e->ch == 'N') && d->kind == DESK_FILE_SAVE && !no_save(d)) {
@@ -1322,6 +1345,7 @@ void fdlg_event(Win *w, struct desk_event *e)
 	}
 	}
 	draw(d);
+	tell_selection(d);
 }
 
 /* ------------------------------------------------------- the server's side */
@@ -1474,6 +1498,7 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 	    pending.l.l.height + 2 * M + MENUBAR_H + 6 <= wm_screen->h) {
 		set_items(d, pending.l.l.std, pending.l.l.width, pending.l.l.height);
 		set_extras(d, &pending.l.l);
+		d->custom = 1;
 	}
 	pending.cookie = NULL;
 	uint8_t *buf = calloc(d->W, d->H);
@@ -1509,6 +1534,7 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 	} else
 		d->ui.focus = LIST;
 	draw(d);
+	tell_selection(d);
 	return 0;
 }
 

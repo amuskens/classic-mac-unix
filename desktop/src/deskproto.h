@@ -441,9 +441,12 @@ struct desk_file_layout {
 struct desk_file_hit {
 	struct desk_hdr h;
 	uint32_t id;
-	uint16_t item;		/* 0: the dialog is open; else the item's number */
+	uint16_t item;		/* 0: the dialog is open; else the item's number.
+				 * SFL_LIST: another file is selected (OPEN) */
 	int16_t value;		/* POPUP: the menu item chosen, from 1 */
-	char name[32];		/* SAVE: the name as typed so far */
+	char name[DESK_FILE_REL];	/* SAVE: the name as typed so far. SFL_LIST: the file's
+				 * path as in an answer, empty if none (or one in a place
+				 * the Mac has not been given) */
 };
 
 struct desk_file_answer {

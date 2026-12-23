@@ -58,6 +58,7 @@ static struct {
 	uint32 scratch;		// system heap: 68k code at +0, a string at +128
 	char name[32];		// Save: the default name
 	sfl_layout lay;		// from the resources
+	sfl_layout sent;	// what the picker has
 } px;
 static M68kRegisters app_regs;		// the application's registers, for its hook
 
@@ -317,7 +318,7 @@ static void set_name(const char *name)
 }
 
 // Read the application's items from the live dialog and tell the picker
-static void send_state(uint32 id)
+static void send_state(uint32 id, bool changed_only = false)
 {
 	sfl_layout out = px.lay;
 	out.nitems = 0;
@@ -367,6 +368,9 @@ static void send_state(uint32 id)
 		}
 		out.items[out.nitems++] = x;
 	}
+	if (changed_only && !memcmp(&out, &px.sent, sizeof out))
+		return;
+	px.sent = out;
 	host->layout(id, &out);
 }
 
@@ -483,10 +487,21 @@ const char *SfProxyPrepare(const SfProxyCall *c)
 	return NULL;
 }
 
-// Standard File's default button, with the reply filled in
+void SfProxyIdle(uint32 id)
+{
+	if (!px.live)
+		return;
+	call_hook(100);					// sfHookNullEvent
+	send_state(id, true);
+}
+
+// Standard File's default button, with the reply filled in. In an Open
+// dialog the hook sees the file first: a double click selects and opens.
 int16 SfProxyAccept(const char *name)
 {
 	set_name(name);
+	if (px.nstd == 9)
+		call_hook(100);
 	return call_hook(1);
 }
 

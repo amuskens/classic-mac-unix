@@ -64,7 +64,9 @@ void fdlg_layout(void *cookie, const struct desk_file_layout *l);
 
 /* Provided by the platform (server.c, or a test). */
 /* The user used item NUMBER of the application's own (VALUE: the menu item
- * chosen, from 1). NAME is the name typed so far (Save). */
+ * chosen, from 1). NAME is the name typed so far (Save). SFL_LIST: the file
+ * NAME is selected now (Open; its path in the Mac's shared folder, or "").
+ * Its dialog hook may set the application's items by the file. */
 void plat_file_hit(void *cookie, uint32_t id, int number, int value, const char *name);
 void plat_file_answer(void *cookie, uint32_t id, int status, int replacing, uint32_t type, const char *rel);
 /* The user chose a file in the place NAME (and, the first time, said the
