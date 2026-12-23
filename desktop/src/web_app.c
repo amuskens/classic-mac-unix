@@ -338,12 +338,10 @@ int desk_web_main(int argc, char **argv)
 		if (e != 1) continue;
 		if (ev.kind == DESK_EV_RESIZE) {
 			surface_init(s, s->pix, ev.x, ev.y, s->stride);
-			web_resize(&web, ev.x, ev.y);
-			flags = WEB_REDRAW;
+			flags = WEB_REDRAW | web_resize(&web, ev.x, ev.y);
 		} else if (ev.kind == DESK_EV_APPEARANCE) {
 			/* The font may have changed, and the lines with it. */
-			web_resize(&web, web.w, web.h);
-			flags = WEB_REDRAW;
+			flags = WEB_REDRAW | web_resize(&web, web.w, web.h);
 		} else flags = web_event(&web, s, &ev, &damage);
 	}
 }
