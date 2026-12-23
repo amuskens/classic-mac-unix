@@ -143,6 +143,19 @@ static Menu menu_layout(const UiControl *c, Rect bounds, int first)
 	int h = rows*ROW+2*pad+2;
 	int y = below >= h+2 ? r.y1 : above >= h+2 ? r.y0-h : bounds.y0;
 	Rect box = {r.x0, y, r.x1, y+h};
+	/* A menu in the system font is as wide as its widest item, as on the Mac. */
+	if (c->flags & UI_BOLD) {
+		int w = r.x1-r.x0;
+		for (int i = 0; i < c->count; i++) {
+			int iw = 20+gfx_text_width(item(c,i), 1)+10;
+			if (iw > w) w = iw;
+		}
+		/* (two pixels of shadow; a menu near the edge moves left) */
+		box.x1 = r.x0+w;
+		if (box.x1 > bounds.x1-2) box.x1 = r.x1 > bounds.x1-2 ? r.x1 : bounds.x1-2;
+		box.x0 = box.x1-w < r.x0 ? box.x1-w : r.x0;
+		if (box.x0 < bounds.x0) box.x0 = r.x0 < bounds.x0 ? r.x0 : bounds.x0;
+	}
 	return (Menu){box, rows, pad, limit(first, c->count-rows)};
 }
 static int menu_hit(Menu m, int x, int y)
@@ -181,7 +194,7 @@ static void draw_menu(Surface *s, const UiControl *c, const UiState *u)
 		if (rect_empty(s->clip)) continue;
 		if (i == u->cursor && !off) gfx_fill(s, row, C_BLACK);
 		if (i == c->value) tick(s, b.x0+5, y+10, ink);
-		gfx_text(s, b.x0+20, y+14, item(c,i), ink, 0);
+		gfx_text(s, b.x0+20, y+14, item(c,i), ink, !!(c->flags & UI_BOLD));
 	}
 	s->clip = clip;
 }
