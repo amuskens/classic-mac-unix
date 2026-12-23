@@ -72,6 +72,17 @@ static void history(const char *text)
 	fdlg_history_forget();
 }
 
+/* The application's own items: what the dialog told the Mac */
+static struct { int n, number, value; char name[32]; } hit;
+void plat_file_hit(void *cookie, uint32_t id, int number, int value, const char *name)
+{
+	(void)cookie; (void)id;
+	hit.n++;
+	hit.number = number;
+	hit.value = value;
+	snprintf(hit.name, sizeof hit.name, "%s", name);
+}
+
 /* Granting a place: what the dialog asked for, and whether it works */
 static char granted[64];
 static int grants, grant_fails;
@@ -586,6 +597,79 @@ int main(int argc, char **argv)
 	snprintf(a.name, sizeof a.name, "Nowhere");
 	assert(OPEN_PLACES(a, share) == ENOENT && !dlg() && got.n == n0 + 5);
 	pl[0].granted = 1;
+	/* An application's customised Save dialog (fdlg_layout): the items
+	 * where its DITL has them, a wider box, no New Folder, and its own
+	 * items: a menu, checkboxes, a label and a line */
+	{
+		struct desk_file_layout l;
+		memset(&l, 0, sizeof l);
+		static const struct sfl_rect std[12] = {
+			{161, 292, 181, 372}, {130, 292, 150, 372}, {0}, {8, 275, 24, 377}, {32, 292, 52, 372},
+			{60, 292, 80, 372}, {29, 12, 127, 270}, {6, 12, 25, 270}, {119, 290, 120, 374},
+			{157, 15, 173, 267}, {136, 15, 152, 227}, {0},
+		};
+		memcpy(l.l.std, std, sizeof std);
+		l.id = 4242;
+		l.l.width = 384;
+		l.l.height = 235;
+		static const char menu[] = "Photoshop 3.0\0Photoshop 2.0\0-\0JPEG\0PICT File\0TIFF";
+		memcpy(l.l.menu, menu, sizeof menu);
+		l.l.items[0] = (struct sfl_item){SFL_POPUP, 0, 13, {182, 14, 204, 275}, 1, 0, 6, 1u << 5, "Format:"};
+		l.l.items[1] = (struct sfl_item){SFL_TEXT, 0, 14, {216, 15, 232, 130}, 0, 0, 0, 0, "Image Previews:"};
+		l.l.items[2] = (struct sfl_item){SFL_CHECK, 0, 15, {216, 142, 232, 195}, 1, 0, 0, 0, "Icon"};
+		l.l.items[3] = (struct sfl_item){SFL_CHECK, 0, 16, {216, 201, 232, 296}, 0, 0, 0, 0, "Thumbnail"};
+		l.l.items[4] = (struct sfl_item){SFL_CHECK, SFL_DISABLED, 17, {216, 298, 232, 372}, 0, 0, 0, 0, "Full Size"};
+		l.l.items[5] = (struct sfl_item){SFL_LINE, 0, 18, {209, 11, 210, 372}};
+		l.l.items[6] = (struct sfl_item){SFL_CHECK, 0, 19, {500, 0, 520, 60}, 0, 0, 0, 0, "Outside"};	/* left out */
+		l.l.nitems = 7;
+		history("");
+		a = ask(DESK_FILE_SAVE, "");
+		a.id = 4242;
+		snprintf(a.name, sizeof a.name, "Untitled-1");
+		fdlg_layout(&cookie, &l);
+		assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0 && dlg());
+		assert(dlg()->content.x1 - dlg()->content.x0 == 384 + 14 && dlg()->content.y1 - dlg()->content.y0 == 235 + 14);
+		if (argc > 1) shot(argv[1], "filedialog-custom");
+		/* a click on Thumbnail (item 16) is told to the Mac with the
+		 * name so far; the box changes when the Mac says so */
+		int h0 = hit.n;
+		typing("Pic");
+		ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 7 + 205, .y = 7 + 224 });
+		ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 7 + 205, .y = 7 + 224 });
+		assert(hit.n == h0 + 1 && hit.number == 16 && !strcmp(hit.name, "Pic"));
+		l.l.items[3].value = 1;
+		fdlg_layout(&cookie, &l);
+		/* the disabled box does nothing */
+		ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 7 + 302, .y = 7 + 224 });
+		ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 7 + 302, .y = 7 + 224 });
+		assert(hit.n == h0 + 1);
+		/* the Format menu: open it, Down to Photoshop 2.0, Return */
+		ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 7 + 150, .y = 7 + 192 });
+		ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 7 + 150, .y = 7 + 192 });
+		if (argc > 1) shot(argv[1], "filedialog-custom-menu");
+		key(0, 108);
+		enter();
+		assert(hit.n == h0 + 2 && hit.number == 13 && hit.value == 2);
+		/* typing still goes to the name, and Return saves */
+		typing("s");
+		int n1 = got.n;
+		enter();
+		assert(got.n == n1 + 1 && got.status == DESK_FILE_OK && !strcmp(got.rel, "Pics") && got.id == 4242);
+		/* a layout that cannot be used: the standard dialog */
+		l.l.std[6].bottom = 40;			/* a list one row high */
+		fdlg_layout(&cookie, &l);
+		assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
+		assert(dlg()->content.x1 - dlg()->content.x0 == 344 + 14);
+		key(27, 1);
+		/* one for another request is not used either */
+		l.l.std[6].bottom = 127;
+		l.id = 7;
+		fdlg_layout(&cookie, &l);
+		assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
+		assert(dlg()->content.x1 - dlg()->content.x0 == 344 + 14);
+		key(27, 1);
+		history("");
+	}
 	/* the Desktop (Command-D): the shared folder as the Mac names it, and
 	 * the places; a place is opened like a folder */
 	history("");

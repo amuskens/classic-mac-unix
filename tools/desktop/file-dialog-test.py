@@ -6,6 +6,8 @@ calls; the test answers each from the keyboard and checks what the
 application got back (the probe's log in the shared folder), what it wrote,
 that the custom call kept the Mac's own dialog, and that the last choice is
 remembered: selected in the next dialog and written to the user's history.
+Then, with the probe on macbox's list, a customised Save dialog goes to the
+desktop with the application's own items, and its dialog hook is checked.
 
 From the repo root, after scripts/build.sh and tools/sfprobe/build.sh:
   python3 tools/desktop/file-dialog-test.py [--base images/system753.dsk]
@@ -167,10 +169,49 @@ try:
     check("the grants are in root's record", rec.split("\n")[0] == "600 root" and
           sorted(rec.strip().split("\n")[1:]) == ["main\t/mnt/Stick", "main\thome"], rec)
     # The Mac starts again: it has the place from the start, unasked
-    d.sh(f"rm -f {SHARE}/sfprobe.go {SHARE}/sfprobe.places; macbox-restart")
+    # (and for the last part: SF Probe's creator on the list of applications
+    # whose customised dialogs the desktop shows, read when a Mac starts)
+    d.sh("printf 'SFPR\\n' > /etc/macbox/native-custom-dialogs; chmod 644 /etc/macbox/native-custom-dialogs")
+    d.sh(f"rm -f {SHARE}/sfprobe.go {SHARE}/sfprobe.places; su mac -c 'touch {SHARE}/sfprobe.custom'; macbox-restart")
     again = d.wait_log("/run/desk/desk.log", 'places: "Home" for .* mounted', 300, 5)
     check("a Mac that starts again gets its granted place", again and
           "Documents" in d.sh(f"{box} {SHARE}/Volumes/Home").split(), d.sh(f"{box} {SHARE}/Volumes/Home"))
+    # c: a customised Save dialog (CustomPutFile with the probe's DLOG 300
+    # and a dialog hook), drawn by the desktop from the DLOG and the live
+    # dialog. Its menu has an item the hook adds; item 2 is disabled.
+    check("the Mac is up again", d.wait_log("/var/log/macbox.log", "Finder idle", 600, 5))
+    d.sh(f"rm -f {SHARE}/sfprobe.log; su mac -c 'touch {SHARE}/sfprobe.go'")
+    check("CustomPutFile asks the desktop", wait_dialog("Save", 4, "c-custom"))
+    made = d.wait_log("/var/log/macbox.log", "dialog 300 made, its hook called", 30, 1)
+    check("macbox made the application's dialog and called its hook", made)
+    time.sleep(2)
+    d.screen("c-items")
+    _, mx, my, mw, mh, _ = d.window("Mac OS")
+    dx, dy = mx + (mw - 398) // 2, max(my + (mh - 250) // 3, 22)	# as filedialog.c places it
+    def click(x, y):
+        d.ptr_home(); time.sleep(3)
+        d.ptr_to(dx + 7 + x, dy + 7 + y); time.sleep(1.5)
+        d.press(); d.release(); time.sleep(2)
+    click(150, 220)				# the Thumbnail checkbox (item 14)
+    d.screen("c-check")
+    click(150, 192)				# the Format menu (item 13)
+    d.screen("c-menu")
+    for _ in range(3):				# past the dimmed "Fancy" to "Made by the hook"
+        d.key("down"); time.sleep(0.5)
+    d.screen("c-menu-last")
+    d.key("ret"); time.sleep(3)
+    d.screen("c-chosen")
+    d.key("ret")				# Save
+    done = d.wait_for(lambda: "done" in d.sh(f"cat {SHARE}/sfprobe.log"), 120, 3)
+    log = d.sh(f"cat {SHARE}/sfprobe.log")
+    d.note("== sfprobe.log (custom):\n" + log)
+    cl = [l for l in log.splitlines() if l.startswith("c ")]
+    check("c the probe finished", done)
+    check("c CustomPutFile: Custom Out, on the shared volume",
+          len(cl) == 2 and "good=1" in cl[0] and "unix=1" in cl[0] and "name=Custom Out" in cl[0], repr(cl[:1]))
+    check("c the hook: first and last call, null events, Standard File's refCon, both items used, "
+          "the menu item it added, the checkbox it set, the name",
+          cl[1:] == ["c hook first=1 last=1 null=1 refcon=1 menu=1 hits=2 format=4 check=1 name=Custom Out"], repr(cl[1:]))
     d.note("== desk.log (places):\n" + d.sh("grep places: /run/desk/desk.log"))
     d.note("== desk.log (file dialogs):\n" + d.sh("grep -i 'file dialog' /run/desk/desk.log"))
 finally:

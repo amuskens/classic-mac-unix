@@ -56,6 +56,7 @@
 #include "main.h"
 #include "macos_util.h"
 #include "emul_op.h"
+#include "sf_proxy.h"
 
 #include "../../desktop/src/deskproto.h"
 
@@ -340,6 +341,7 @@ void SfIdlePoint(M68kRegisters *r)
 		printf("macbox: native file dialogs: request %u abandoned by the application\n", call.id);
 		DeskFileCancel(call.id);
 		call.active = false;
+		SfProxyForget();	// (its hidden dialog went with the application)
 	}
 }
 
@@ -457,6 +459,41 @@ static void start_folder(char *rel, size_t size)
 
 static const char *why_not;	// the last reason a plain call kept the Mac's dialog
 
+/*
+ *  Customised dialogs (CustomGetFile and CustomPutFile of the applications
+ *  in custom_native): sf_proxy.cpp reads the application's dialog and runs
+ *  its hook; here is what it needs of the desktop.
+ */
+extern bool DeskFileLayout(uint32 id, const struct sfl_layout *l);
+static desk_file_ask asked;		// the request, to ask again when the hook refuses
+static vector<desk_file_hit> hits;	// from the desktop (under answer_lock)
+
+void SfDeskHit(const desk_file_hit *h)
+{
+	pthread_mutex_lock(&answer_lock);
+	if (hits.size() < 32)
+		hits.push_back(*h);
+	pthread_mutex_unlock(&answer_lock);
+}
+
+// Text for the desktop from MacRoman bytes: ASCII, which its own font has
+static void host_text(char *out, size_t size, const uint8 *in, size_t n)
+{
+	size_t o = 0;
+	for (size_t i = 0; i < n && o + 4 < size; i++) {
+		uint8 ch = in[i];
+		if (ch == 0xc9) { memcpy(out + o, "...", 3); o += 3; }	// an ellipsis
+		else if (ch == 0xd2 || ch == 0xd3) out[o++] = '"';
+		else if (ch == 0xd4 || ch == 0xd5) out[o++] = '\'';
+		else out[o++] = ch >= 32 && ch < 127 ? ch : ch == 13 ? ' ' : '?';
+	}
+	out[o] = 0;
+}
+
+static void proxy_layout(uint32 id, const sfl_layout *l) { DeskFileLayout(id, l); }
+static void proxy_log(const char *line) { printf("macbox: native file dialogs: %s\n", line); }
+static const SfProxyHost proxy_host = { proxy_layout, host_text, proxy_log };
+
 static bool begin(M68kRegisters *r)
 {
 	why_not = NULL;
@@ -523,6 +560,18 @@ static bool begin(M68kRegisters *r)
 		if (ntypes > DESK_FILE_TYPES)
 			ntypes = -1;	// (its filter chose among them: every file)
 	}
+	// A customised dialog with a hook: drawn from the application's DLOG
+	SfProxyInit(&proxy_host);
+	SfProxyEnter(r);
+	SfProxyEnd();
+	if (!pstr(name, m.name, sizeof m.name))
+		return false;
+	if (custom && (sel == 7 || sel == 8) && (int16)ReadMacInt16(a + 24) && ReadMacInt32(a + 16)) {
+		SfProxyCall c = { (int16)ReadMacInt16(a + 24), ReadMacInt32(a + 16), ReadMacInt32(a), sel == 7, m.name };
+		why_not = SfProxyPrepare(&c);
+		if (why_not)
+			return false;
+	}
 	if (!ram(reply, 88) || !ram(sp, pop + 4)) {
 		why_not = "arguments outside Mac RAM";
 		return false;
@@ -540,8 +589,7 @@ static bool begin(M68kRegisters *r)
 				m.types[i] = ReadMacInt32(types + 4 * i);
 		}
 	}
-	if (!pstr(prompt, m.prompt, sizeof m.prompt) || !pstr(name, m.name, sizeof m.name) ||
-	    !pstr(0x910, m.app, sizeof m.app))
+	if (!pstr(prompt, m.prompt, sizeof m.prompt) || !pstr(0x910, m.app, sizeof m.app))
 		return false;
 	if (keeps_mac_dialog()) {
 		why_not = "listed in /etc/macbox/mac-file-dialogs";
@@ -567,12 +615,20 @@ static bool begin(M68kRegisters *r)
 	}
 	start_folder(m.dir, sizeof m.dir);
 	m.id = next_id++;
+	pthread_mutex_lock(&answer_lock);
+	hits.clear();
+	pthread_mutex_unlock(&answer_lock);
+	if (SfProxyOn())
+		SfProxyShow(m.id);
+	asked = m;
 	if (!DeskFileAsk(&m)) {
 		why_not = "could not ask the desktop";
+		SfProxyEnd();
 		return false;
 	}
 	printf("macbox: native file dialogs: %s asks for %s (selector %u%s), request %u\n", m.app,
-	       m.kind == DESK_FILE_SAVE ? "Save" : "Open", sel, custom ? ", its hooks not run" : "", m.id);
+	       m.kind == DESK_FILE_SAVE ? "Save" : "Open", sel,
+	       SfProxyOn() ? ", with the items of its own dialog" : custom ? ", its hooks not run" : "", m.id);
 	call.active = true;
 	call.id = m.id;
 	call.selector = sel;
@@ -686,29 +742,77 @@ static bool fill_reply(const desk_file_answer &a)
 	return true;
 }
 
+// The call ends without a file, after the application's hook has run:
+// its dialog is taken down as after Cancel
+static int end_cancelled(M68kRegisters *r)
+{
+	SfProxyCancel();
+	WriteMacInt8(call.reply, 0);
+	WriteMacInt8(call.reply + 1, 0);
+	call.active = false;
+	r->d[1] = call.pop;
+	return SF_DONE;
+}
+
 static int poll_answer(M68kRegisters *r)
 {
-	if (!call.active || r->a[7] != call.sp)
+	if (!call.active || r->a[7] != call.sp) {
+		SfProxyForget();
 		return SF_FALLBACK;	// (a snapshot restored meanwhile, or confusion)
+	}
 	call.last_poll = mono_secs();
+	SfProxyEnter(r);
+	vector<desk_file_hit> hs;
 	pthread_mutex_lock(&answer_lock);
 	bool have = answered && answer.id == call.id, gone = desk_gone;
 	desk_file_answer a = answer;
 	if (have) answered = false;
+	hs.swap(hits);
 	pthread_mutex_unlock(&answer_lock);
+	for (size_t i = 0; i < hs.size(); i++)
+		if (hs[i].id == call.id) {
+			hs[i].name[sizeof hs[i].name - 1] = 0;
+			SfProxyHit(call.id, hs[i].item, hs[i].value, hs[i].name);
+		}
 	if (!have && !gone)
 		return 0;
-	call.active = false;
 	if (gone || a.status == DESK_FILE_REFUSED) {
+		printf("macbox: native file dialogs: request %u: the desktop %s; %s\n", call.id,
+		       gone ? "went away" : "refused (its log says why)",
+		       SfProxyLive() ? "cancelled, since the application's hook has run" : "the Mac's own dialog");
+		if (SfProxyLive())
+			return end_cancelled(r);
 		n_mac++;
-		printf("macbox: native file dialogs: request %u: the desktop %s; the Mac's own dialog\n", call.id,
-		       gone ? "went away" : "refused (its log says why)");
+		call.active = false;
+		SfProxyEnd();
 		return SF_FALLBACK;
 	}
 	if (!fill_reply(a)) {
+		if (SfProxyLive())
+			return end_cancelled(r);
 		n_fallback++;
+		call.active = false;
+		SfProxyEnd();
 		return SF_FALLBACK;
 	}
+	if (SfProxyLive() && a.status == DESK_FILE_OK) {
+		const char *base = strrchr(a.path, '/');
+		int16 res = SfProxyAccept(base ? base + 1 : a.path);
+		if (res != 1) {
+			// the hook does not let it through: the dialog again
+			printf("macbox: native file dialogs: request %u: the hook answered %d to the default button; asking again\n",
+			       call.id, res);
+			WriteMacInt8(call.reply, 0);
+			asked.id = call.id = next_id++;
+			SfProxyShow(call.id);
+			if (!DeskFileAsk(&asked))
+				return end_cancelled(r);
+			return 0;
+		}
+		SfProxyEnd();
+	} else
+		SfProxyCancel();	// (without a hook that ran: only forgotten)
+	call.active = false;
 	n_native++;
 	printf("macbox: native file dialogs: request %u answered: %s\n", call.id,
 	       a.status == DESK_FILE_CANCELLED ? "cancelled" : a.path);

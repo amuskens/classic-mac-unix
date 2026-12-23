@@ -9,9 +9,9 @@ the home folder and other mounted volumes; choosing a file there gives the
 Mac that place, after one question
 ([volume-grants.md](volume-grants.md)).
 
-This page covers what is built (step 1) and the plan for the rest: every
-volume (step 2), dialogs that applications customise (step 3) and
-installers (step 4).
+This page covers what is built (plain calls, and customised dialogs of
+listed applications by proxy) and the plan for the rest: every volume
+(step 2) and installers (step 4).
 
 ## Step 1 (built): plain Standard File calls
 
@@ -29,7 +29,8 @@ patches that trap and sends four of its calls to the desktop:
 
 All other calls run the Mac's own Standard File: `CustomGetFile`,
 `CustomPutFile`, `SFPGetFile` and `SFPPutFile`, and any call that passes
-application code (a filter or a hook). A call also falls back to the Mac's
+application code (a filter or a hook), except for the applications
+listed under "Customised dialogs, by proxy". A call also falls back to the Mac's
 dialog whenever the desktop refuses: the Mac window is not in front, it is
 full screen, there is no shared folder, another dialog is open, or the
 desktop has gone away. The console Mac is hidden after boot until it is
@@ -187,7 +188,8 @@ refuses, its own reason is in `/run/desk/desk.log` (`native file dialog for
   Mac Roman yet (`docs/filesystem.md`, item 5). Both sides will need the
   same change when it does.
 * The QuickTime "Show Preview" and every other dialog that an application
-  extends go through the custom calls, so they keep the Mac's dialog.
+  extends go through the custom calls, so they keep the Mac's dialog
+  unless the application is listed (see "Customised dialogs, by proxy").
 
 ## Step 2 (planned): every volume, through AppleShare
 
@@ -214,57 +216,126 @@ volumes. `afpd` would check Linux permissions outside the Mac's sandbox.
   and `afpd` on the same 25 MHz 68030. Keep ExtFS for `~/Mac` and measure
   AFP on the IIcx and LC II before moving anything else to it.
 
-## Customised dialogs of applications that were tried
+## Customised dialogs, by proxy
 
-`CustomGetFile` and `CustomPutFile`, and plain calls with a file filter
-or a dialog hook, keep the Mac's dialog, because the application's code
-runs in it. For an application on a short list they go to the desktop's
-dialog all the same, and that code is **not run**:
+`CustomGetFile` and `CustomPutFile` name a `DLOG` of the application's
+own. Its first items are Standard File's (wherever the application put
+them); the rest are the application's: a format menu, checkboxes. The
+application's dialog hook gives them their meaning, and often their
+contents too: Photoshop's Format menu is empty in the resource fork, and
+the hook fills it from the plug-ins when the dialog opens. So the
+resources alone are not enough, and macbox does both:
 
-* The list is by creator. Built in: `8BIM`, Adobe Photoshop (3.0.4
-  tried). More go in `/etc/macbox/native-custom-dialogs` (root's file,
-  four characters at the start of each line). macbox finds the running
-  application's creator from the file `CurApRefNum` has open.
-* What is lost is whatever the application added to the dialog. In
-  Photoshop's Open that is Find, Show All Files and the format line: the
-  desktop lists every file, and Photoshop works out the format when it
-  opens one. In Save As it is the **Format menu**: the file is saved in
-  the format Photoshop proposes (Photoshop 3.0 for a new document).
-  Save a Copy and the other formats need step 3.
-* An application whose hook does more than that (a "Select Folder"
-  button in an installer) must stay off the list.
+1. **At the call**, macbox reads the `DLOG`, its `DITL` and the `CNTL`s
+   through the Resource Manager (`build_layout` in `sf_proxy.cpp`): the
+   size of the box, where each of Standard File's items is, and what the
+   application's items are. It sends this to the desktop
+   (`DESK_FILE_LAYOUT`) before the request. Nothing of the application's
+   has run yet, so if the desktop refuses, the Mac's own dialog starts
+   clean.
+2. **When the desktop's dialog is open** (`DESK_FILE_HIT`, item 0),
+   macbox makes the real dialog from the same `DLOG`, hidden, gives it
+   Standard File's refCon (`'stdf'`), and calls the hook as Standard File
+   does: the first call, then a null event. It then reads the state of
+   the application's items from the live dialog (values, titles, dimmed
+   or hidden, a pop-up's menu items and which are disabled) and sends
+   the layout again.
+3. **When the user uses one of those items**, the desktop says which
+   (`DESK_FILE_HIT`). For a pop-up, macbox sets the control's value.
+   The name typed so far goes into the dialog's text item. Then the hook
+   gets the item hit, and the state is read and sent again. A checkbox
+   changes on the screen when the hook has changed it.
+4. **Save or Open** fills in the reply and calls the hook with item 1.
+   If the hook answers anything else, the desktop's dialog opens again.
+   Then the last call, and the hidden dialog is disposed of. Cancel is
+   item 2 and the last call.
 
-## Step 3 (planned): customised dialogs, by proxy
+The desktop draws the dialog at the application's size, with Standard
+File's items at the application's rectangles (`fdlg_layout` in
+`filedialog.c`). Eject, Desktop and New Folder are there only if the
+application kept those buttons. The application's items are drawn with
+the shared controls: checkboxes, radio buttons, pop-up menus with their
+title, static text, and a picture one or two pixels high as a line.
 
-The direction the owner set (2026-12-22): macbox reads the application's
-resource fork and builds its custom dialogs from the `DLOG` and `DITL`
-resources ahead of time, so the desktop can show the application's own
-items (Photoshop's Format menu) in its dialog. The list of tried
-applications above is the stopgap until then.
+What goes this way, and what does not:
 
-The custom calls name a `DLOG`/`DITL` in the application. The first items
-are Standard File's own; the rest are the application's (a format menu, a
-"Save a copy" box, an Options button). The desktop can draw those items
-natively. Their behaviour lives in the application's hooks, which expect a
-real Mac dialog. So:
+* Only applications on a list by creator, because the hook's code is
+  trusted to behave without a visible dialog. Built in: `8BIM`, Adobe
+  Photoshop (3.0.4 tried). More go in `/etc/macbox/native-custom-dialogs`
+  (root's file, four characters at the start of each line).
+* A dialog keeps the Mac's own Standard File if it has an enabled item
+  the application draws itself (Photoshop's Open with thumbnails), a
+  text field of its own, a button without a title (the hook names it: a
+  "Select folder" button, as in Photoshop's plug-ins folder dialog), or a
+  control of another kind.
+* The application's extra push buttons with a title are left out
+  (Photoshop's Find and Find Again). Their hook opens another dialog of
+  the Mac's, which would come up under the desktop's.
+* Not run: the modal-dialog filter, the activate procedure and the file
+  filter. In an Open dialog every file is listed, so "Show All Files"
+  changes nothing.
+* The box keeps the size of the `DLOG`. A hook that hides a row of items
+  (Photoshop without image previews) leaves that part empty; the Mac's
+  dialog would be made shorter.
+* Text is converted from MacRoman to ASCII for the desktop; other
+  characters show as a question mark. (The conversion is the host's: see
+  the next section.)
+* Plain calls with a hook or a file filter (`SFPutFile` with a hook) from
+  a listed application still go to the desktop without the hook being
+  run.
+* If the desktop goes away after the hook has run, the call ends as
+  cancelled; the Mac's dialog is not started then, since the hook would
+  be set up a second time.
 
-* macbox creates the real dialog from the DLOG, hidden, and runs the
-  application's hooks against it exactly as Standard File would
-  (`sfHookFirstCall`, `sfHookNullEvent`, item hits, `sfHookRebuildList`).
-* A click on a native item becomes an item hit for the hook. After each
-  hook call, macbox reads back every item's value, text, visibility and
-  enabled state, and the native dialog follows.
-* File filters run on the Mac side over each folder's listing before the
+The owner's direction (2026-12-22) was to build the dialogs from the
+application's resource fork. That is step 1. The live dialog of steps 2
+to 4 is there because the resources do not hold what the hook adds.
+
+## A file picker on another system (Swift)
+
+The customised dialogs are split so that a picker that is not the Linux
+desktop's can show them, for example one written in Swift in front of an
+emulated Mac:
+
+| Part | File | Depends on |
+| --- | --- | --- |
+| The layout as data, its checks, and functions to read it | `macbox/sf_layout.h` | the C library only |
+| Reading the resources, the hidden dialog, the hook | `macbox/basilisk/sf_proxy.cpp`, `.h` | Mac memory and traps (`cpu_emulation.h`) |
+| Which calls go to the picker, the reply, the answer's path | `sf_macbox.cpp` | macbox and the desktop's messages |
+| The picker | `desktop/src/filedialog.c` | the desktop |
+
+Another host builds the first two unchanged and writes the last two:
+
+* It gives `SfProxyInit` three functions: send a layout to the picker,
+  convert MacRoman text (to UTF-8, say) and write a log line.
+* It calls the proxy on the Mac's thread only, from its own `_Pack3`
+  EMUL_OPs. What the user does in the picker waits in a queue until then.
+* The picker calls `sfl_clean` on every layout before it reads it, since
+  a layout comes from the Mac. `sfl_ok` is for a picker that uses
+  Standard File's arrangement. One that shows a system panel needs only
+  the application's items (an accessory view), and can place them itself.
+* The picker reports that it is open (item 0), then each item used, by
+  number, with the menu item chosen and the name typed so far.
+
+`tools/sfprobe/layout.swift` turns a layout into Swift values and tests
+that, with damaged layouts as well: `make -C desktop test-swift` (macOS).
+
+These files are GPL version 2 or later. A front end under another licence
+does not include them. It runs the Mac in a program of its own and gets
+the layout in messages of its own format.
+
+## Not built yet for customised dialogs
+
+* File filters, run in the Mac over each folder's listing before the
   desktop shows it.
-* User items the application draws itself (previews) are drawn off screen
-  and sent as pixels, or the call falls back.
-* Hooks that reach into Standard File's private state (its list handle, its
-  item numbers) fall back. There is no telling in advance, so a per-
-  application list (by creator) grows as applications are tested.
-
-Default Folder and Super Boomerang extended Standard File the same way and
-kept applications' hooks working. The controls vocabulary should be shared
-with Remote Toolbox phase 2 (`docs/remote-toolbox.md`).
+* Items the application draws itself (previews), drawn off screen and
+  sent as pixels.
+* Extra buttons whose hook opens another dialog.
+* `SFPGetFile` and `SFPPutFile` (System 6 dialogs with a `DITL` of the
+  old layout).
+* Hooks that reach into Standard File's private state (its list handle)
+  cannot work this way. An application found to do so stays off the
+  list.
 
 ## Step 4 (planned): installers
 
@@ -275,7 +346,7 @@ Installers need more than steps 1 to 3:
   or `SFPGetFile`, with a "Select Folder" button made by a dialog hook.
   Apple's Installer chooses the disk with its own "Switch Disk" button,
   without Standard File at all. A native folder picker for them is a
-  step 3 proxy with a folder-selection mode.
+  proxy with a folder-selection mode.
 * **They install onto the Mac's own disk.** Their destination is the System
   Folder on the Mac's HFS volume, not the shared folder. So the native
   dialog must also list the Mac's own volumes. Linux must not read a
@@ -346,4 +417,11 @@ in the desktop's system font, which is the ROM's Chicago on a Mac.
   with Return alone, which opens the file saved by the fourth because the
   history selects it, and the test reads `~/.desk-file-history` at the
   end. It boots with `showmac`, so
-  the console Mac's window is in front.
+  the console Mac's window is in front. Last, with `SFPR` put on the
+  list of proxied applications, the probe calls `CustomPutFile` with a
+  `DLOG` of its own (a pop-up menu, a checkbox, a label and a button) and
+  a dialog hook that adds a menu item, disables another and toggles the
+  checkbox. The test uses the checkbox and the menu in the desktop's
+  dialog and checks what the hook saw: one first and one last call,
+  Standard File's refCon, both item hits, the menu item it added as the
+  control's value, and the name.
