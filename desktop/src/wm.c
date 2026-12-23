@@ -487,6 +487,11 @@ static Win *direct_win;
 static uint32_t direct_quiet;
 static Win *direct_repaint;	/* shows raw guest indices: translate it again */
 int wm_direct_on = 1;
+/* While a Mac draws directly there is nothing to poll: desk looks at it
+ * every DIRECT_REST_MS instead of every 500 ms, and lets its 1 s ceiling
+ * go (input, client messages and other deadlines still wake it). */
+int wm_direct_rest = 1;
+#define DIRECT_REST_MS 5000
 static void direct_end(void);
 static void leave_fullscreen(void);
 static void send_mouse(Win *w, int kind, int button, uint32_t now);
@@ -4956,7 +4961,7 @@ static int timeout(uint32_t now)
 	if (startup) return startup_left(now);
 	/* A Space covers the native menu clock and launch animation. Keep
 	 * the existing ceiling and all input and guest display deadlines. */
-	int t = 1000;
+	int t = direct_win && wm_direct_rest ? DIRECT_REST_MS : 1000;
 	if (!fullscreen) {
 		t = (int)(clock_next - now);
 		if (!clock_next || t < 0) t = 0;
@@ -5147,7 +5152,7 @@ void wm_tick(uint32_t now)
 			continue;
 		/* The Mac draws on the screen itself: nothing to copy. */
 		if (w == fullscreen && direct_tick(w, now)) {
-			w->next_poll = now + 500;
+			w->next_poll = now + (wm_direct_rest ? DIRECT_REST_MS : 500);
 			continue;
 		}
 		/* Inside a window move or close: look again shortly */

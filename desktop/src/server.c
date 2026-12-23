@@ -3442,6 +3442,7 @@ int desk_server_main(int argc, char **argv)
 	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */
 	wm_direct_on = (getenv("DESK_DIRECT_FB") || access("/etc/desk/direct-fb", F_OK) == 0) &&
 	               !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
+	wm_direct_rest = !getenv("DESK_NO_DIRECT_REST") && access("/etc/desk/no-direct-rest", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));

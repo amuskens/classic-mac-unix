@@ -244,6 +244,7 @@ void wm_direct_state(Win *w, int on, int reason);
  * before drawing on the screen without wm.c (the platform's own repaint). */
 void wm_direct_stop(void);
 extern int wm_direct_on;	/* direct drawing allowed (/etc/desk/direct-fb, off by default) */
+extern int wm_direct_rest;	/* fewer wakeups while a Mac draws directly (/etc/desk/no-direct-rest: off) */
 /* Energy Saver: 0 normal, 1 dim, 2 off. The platform keeps the screen
  * dark until it is called with 0, then wm presents the whole screen. */
 void plat_energy(int level);

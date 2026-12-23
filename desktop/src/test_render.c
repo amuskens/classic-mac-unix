@@ -777,6 +777,11 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	w->next_poll = 0;
 	wm_tick(t += 500);
 	CHECK(direct_offers == 1 && w->direct, "a full-screen Mac that only draws itself is offered the frame buffer");
+	CHECK(wm_timeout(t) > 1000 && (int32_t)(w->next_poll - t) == 5000,
+	      "a directly drawing Mac lets desk rest (%d ms)", wm_timeout(t));
+	wm_direct_rest = 0;
+	CHECK(wm_timeout(t) <= 1000, "no-direct-rest keeps the 1 s ceiling");
+	wm_direct_rest = 1;
 	rows = w->poll_rows;
 	shown = scr.pix[5*800+5];
 	w->buf[5*800+5] = shown ^ 1;

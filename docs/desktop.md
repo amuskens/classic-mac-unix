@@ -1774,6 +1774,17 @@ the **×** on its Space in Overview to return it to its original desktop.
 If that desktop was removed, another ordinary desktop takes its place.
 Quitting the guest removes its Space.
 
+The console Mac (the one `macbox-start` runs at login) normally starts
+in a window, and Control–Command–F keeps its smaller screen centred. To
+start it full screen instead, at the screen's own size, create
+`/etc/macbox/console-space` or put `macspace` on the kernel command
+line; `/etc/macbox/no-console-space` turns it off. It keeps its window
+without a close box. If desk has no Finder yet to switch Spaces from, it
+gets an ordinary window of that size, and a console Mac that restores a
+snapshot taken in a window stays in a window. Only a screen-sized Mac
+can use direct drawing (below), so on the SE/30 this is how the console
+Mac gets the frame buffer.
+
 When a Mac booted directly into a Space returns to a window, the host
 menu and title bars can hide the bottom 40 rows of its original display.
 Click the arrow at the right of the title bar, scroll over the Mac or
@@ -1799,7 +1810,11 @@ descriptor (`DESK_DIRECT`, [deskproto.h](../desktop/src/deskproto.h)).
 1. In the Mac thread, at its next 60 Hz interrupt, macbox maps the frame
    buffer over the Mac's screen with `MAP_FIXED` and copies the picture
    there ([direct_swap.h](../macbox/basilisk/direct_swap.h)).
-2. desk stops polling and copying that window.
+2. desk stops polling and copying that window. It looks at it every
+   5 s instead of every 500 ms and drops its 1 s wakeup ceiling, so
+   that with nothing else to do it wakes only for input and client
+   messages. `/etc/desk/no-direct-rest` or `DESK_NO_DIRECT_REST=1`
+   brings back the 500 ms look and the 1 s ceiling.
 3. Before desk draws anything itself (F9, a menu, Command-Tab, the
    magnifier, leaving the Space, a palette change, a remote viewer), it
    sends OFF and waits up to 300 ms for macbox to put the window buffer
