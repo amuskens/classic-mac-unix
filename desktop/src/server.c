@@ -424,7 +424,10 @@ static void pin_hot(void)
  * that runs the file, so the Finder's misses show too) when a key or the
  * mouse arrives, before acting on it and at most once a second. Three
  * seconds after the front window changes it logs the pages that came in
- * since the last note, as offsets into the file's image and page counts. A miss brings its neighbours along (the kernel reads up to 32
+ * since the last note, as offsets into the file's image and page counts.
+ * mincore() looks every page up in the page cache: a note or a report
+ * of the 380 pages costs 0.15 to 0.3 s on a 16 MHz 68030, which is why
+ * this is a diagnostic and not the way desk chooses what to lock. A miss brings its neighbours along (the kernel reads up to 32
  * pages around it), so one line is one miss or a few. */
 extern char __executable_start[], _edata[];
 static struct {

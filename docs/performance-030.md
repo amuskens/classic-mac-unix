@@ -953,3 +953,64 @@ smaller (its signal is about 5.7 times cheaper and its caches are 4 KB).
 The Time Manager thread still wakes about 9 times a second to tgkill the
 Mac thread; only the delivery of that signal is cheaper now. A kernel-side
 Time Manager deadline would remove those wakes too.
+
+## The minimised start
+
+A CPU test with the Mac minimised scored below the same test with the
+window visible (0.185 against 0.209 on the Snow SE/30, round 3 of
+`out/030-round3/PLAN.md`), although a minimised Mac costs desk nothing
+once it is in the Dock. The difference is the minimise itself: on the
+16 MHz 68030 with a 1-bit screen it kept desk, the Finder and the disk
+busy for about 2.6 s, and the bench minimises at the start of the test.
+
+Where those seconds went on main (e1a64d8, three runs, CPU seconds from
+1.5 s before the scored window to 2 s into it, profile samples times the
+sample interval):
+
+| | CPU s |
+|---|---:|
+| desk, all | 1.55 |
+| `display_present` (8-bit shadow to the 1-bit frame buffer) | 0.66 |
+| `outline_io` (the zoom rectangles) | 0.19 |
+| desk in the kernel (timers, page faults, reclaim) | 0.34 |
+| kworker (`macscsi_pread`: pages read back over SCSI) | 0.27 |
+| deskfinder, nearly all in the kernel (read-ahead, reclaim) | 0.20 |
+| kswapd | 0.09 |
+
+One copy of the whole screen to the frame buffer took 0.30 s (eight
+table lookups for each byte, about 216 cycles). The zoom drew its three
+rectangles one pixel at a time through a function call, about 0.05 s for
+each pass, and a minimise made eight or more passes: the first outline
+was drawn before the repaint, and each of the two paints under it (the
+Dock, then the whole screen with the Dock again) took it off and put it
+back.
+
+What changed (all in desk, each with its own switch,
+[desktop.md](desktop.md#5-a-mac-in-a-window), "Minimising on a slow Mac"):
+
+- **One paint.** A minimise paints the screen once and starts the zoom
+  on the finished picture.
+- **A zoom spaced by its cost.** desk times each step of the zoom with
+  the clock and waits four times that long before the next: a quarter of
+  the processor at most, the frames in between skipped, the same end
+  time. Too slow for a second step, the zoom is one picture of its
+  middle. A fast display draws every frame as before.
+- **Outline passes without a call for each pixel**: a 256-entry ink
+  table for the call and a pointer along the row.
+- **1-bit runs.** `display_present` reuses the byte of a repeated group
+  of eight pixels, in a loop of two long compares and a store (about 45
+  cycles a byte against 216). Rows of desktop pattern, window white and
+  title bars repeat; text and pictures do not and cost about a tenth
+  more. This applies to every copy to a 1-bit screen.
+- **The window manager's code stays in memory** (`src/pin.h`): the link
+  puts `display.c`, `wm.c`, `gfx.c` and `deskc.c` between two markers and
+  desk locks that range, about 104 K, with `mlock()`, within 1/64 of
+  memory and 256 K at most.
+
+`/etc/desk/no-zoom-pacing`, `/etc/desk/no-present-runs` and
+`/etc/desk/no-pin` (or `DESK_NO_ZOOM_PACING`, `DESK_NO_PRESENT_RUNS`,
+`DESK_NO_PIN`) turn the parts off one by one. `/etc/desk/pin-trace`,
+`DESK_PIN_TRACE` or `desk -v` logs which pages of the program came back
+from the disk after each change of the front window.
+
+@@RESULTS@@
