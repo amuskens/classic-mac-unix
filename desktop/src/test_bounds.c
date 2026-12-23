@@ -9,6 +9,11 @@
 #define BOUNDS_SIZE_T uint32_t
 #include "bounds.h"
 
+#ifdef DESK_TEST32
+/* make test32: the whole program has the Macs' widths, not only bsize. */
+_Static_assert(sizeof(size_t) == 4 && sizeof(long) == 4 && sizeof(void *) == 4, "test32 is not a 32-bit build");
+#endif
+
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { failures++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 

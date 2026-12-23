@@ -147,6 +147,30 @@ test-preview-asan:
 	$(OBJ)/test_pdf_asan tests/pdfs $(OBJ)/shots
 	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_web_asan $(WEBTEST)
 	$(OBJ)/test_web_asan tests/web tests/pics $(OBJ)/shots
+# The decoders' tests as a 32-bit program, with the sanitizers. Optional and
+# not part of "make test": it wants Emscripten (emcc) and node on the host,
+# which the build container does not have, and the container has nothing
+# that runs a 32-bit or an m68k program either. WebAssembly has the Macs'
+# 32-bit int, long, size_t and pointers, so a size that wraps there wraps
+# here; it is little-endian and aligns as the host does, so it is not a
+# test of the m68k build.
+EMCC    ?= emcc
+NODE    ?= node
+W32      = $(OBJ)/w32
+W32FLAGS = -g -O1 -fsanitize=address,undefined -DDESK_TEST32 -Wall -Wno-sign-compare \
+	-sNODERAWFS=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=1MB \
+	-sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=512MB -sMAXIMUM_MEMORY=4GB
+.PHONY: test32
+test32:
+	@mkdir -p $(W32)/shots
+	$(EMCC) $(W32FLAGS) -o $(W32)/test_bounds.js src/test_bounds.c
+	$(NODE) $(W32)/test_bounds.js
+	$(EMCC) $(W32FLAGS) -o $(W32)/test_pic.js src/test_pic.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+	$(NODE) $(W32)/test_pic.js tests/pics $(W32)/shots
+	$(EMCC) $(W32FLAGS) -o $(W32)/test_doc.js src/test_doc.c $(PREVIEW:%=src/%) src/gfx.c
+	$(NODE) $(W32)/test_doc.js tests/docs $(W32)/shots
+	$(EMCC) $(W32FLAGS) -o $(W32)/test_pdf.js src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c
+	$(NODE) $(W32)/test_pdf.js tests/pdfs $(W32)/shots
 $(OBJ)/test_startup: src/test_startup.c src/startup_media.c src/startup_media.h src/startup_disk.h src/finder_mac.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_startup.c src/startup_media.c

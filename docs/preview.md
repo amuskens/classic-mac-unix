@@ -135,11 +135,12 @@ standard fonts are taken from the regular ones.
 | the viewer: layout, zoom, scrolling, toolbar; `preview_render` for Quick Look | `desktop/src/preview.c`, `preview.h` |
 | storing, reducing and drawing pictures | `desktop/src/pic.c`, `pic.h` |
 | decoders | `pic_png.c`, `pic_jpeg.c`, `pic_formats.c`, `inflate.c`, `lzw.c` |
+| offset and size checks that cannot wrap in 32 bits | `desktop/src/bounds.h` |
 | the text of documents: RTF, OLE and Word, zip and XML | `desktop/src/doc.c`, `doc.h` |
 | PDF: objects, tables, filters, page tree | `desktop/src/pdf.c`, `pdf.h` |
 | PDF: drawing a page (paths, images, text, fonts) | `desktop/src/pdf_page.c` |
 | Finder: which files open in Preview, Quick Look's child process | `finder.c` (`open_item`), `finder_open.h`, `finder_modern.h` |
-| tests | `src/test_pic.c`, `src/test_preview.c`, `src/test_doc.c`, `tests/pics/` (made by `tools/mkpics.py`), `tests/docs/` (made by `tools/mkdocs.sh`), `src/test_pdf.c`, `tests/pdfs/` (made by `tools/mkpdfs.py`), `tools/desktop/preview-test.py` |
+| tests | `src/test_bounds.c`, `src/test_pic.c`, `src/test_preview.c`, `src/test_doc.c`, `tests/pics/` (made by `tools/mkpics.py`), `tests/docs/` (made by `tools/mkdocs.sh`), `src/test_pdf.c`, `tests/pdfs/` (made by `tools/mkpdfs.py`), `tools/desktop/preview-test.py` |
 
 **Memory.** The file is mapped, not read, so its pages can be dropped
 again. A decoder hands rows to a sink that stores one byte a pixel for a
@@ -196,12 +197,49 @@ comes into view. Shown at less than half its stored size, the picture is
 drawn from a reduced copy so that it is averaged, not sampled.
 
 **Untrusted files.** Every decoder checks each length and offset against
-the end of the file and stops at the first thing it cannot use.
+the end of the file and stops at the first thing it cannot use. On the
+Macs `int`, `long`, `size_t` and pointers are 32 bits and the file
+chooses the numbers, so a check written as `at + 4 > n`, or a buffer
+sized as width × height × 2, can wrap and pass. New checks go through
+`bounds.h`: `span_ok(at, k, n)` for a field at an offset, `slot_ok(i,
+size, n)` for an entry of a table, and `bytes3(a, b, c, max)` for a
+buffer, which multiplies in 64 bits and gives 0 for anything over the
+limit or over half the address space. Do not write the sum or the
+product out by hand.
+
+A file may also not ask for more memory or work than its size and the
+caller's allowance account for:
+
+| what | limit |
+|---|---|
+| a picture's side, in every format | 30000 pixels (`PIC_MAX_SIDE`), checked before anything is allocated |
+| a picture that must be held whole | two times the allowance and 1 MiB; a progressive JPEG's coefficients three times |
+| JPEG scans | all scans together decode or pass over each block of the picture 32 times, and 4096 blocks more; then the picture is shown as damaged |
+| JPEG restart intervals | data that has run out stays run out unless a restart marker really follows |
+| PICT packed rows | 256 unpacked bytes for each byte of the file, and 64 KiB |
+| PICT bitmaps | only the part inside the frame is drawn, and all bitmaps together may cover the frame 16 times |
+| PDF streams read whole (object streams, content) | the work allowance, which is at most 1 GiB |
+| PDF predictor rows (`/Columns`, `/Colors`, `/BitsPerComponent`) | two row buffers of at most a quarter of the work allowance each; a stream that wants more is not read |
+| PDF object numbers | 0 to 1,999,999; others are ignored, also in an object stream found while rebuilding |
+
+The JPEG and PICT limits are far above what a real file needs (a
+progressive JPEG has about ten scans), and a file that reaches one is
+shown as far as it got, with "damaged" in the toolbar.
+
 `make -C desktop test-preview-asan` runs the tests with the address and
 undefined-behaviour sanitizers; `test_pic` decodes 300 damaged variants
 of each of its 39 pictures, `test_doc` reads 400 of each of 11
-documents, and `test_pdf` opens and draws 400 of each of 6 PDFs. Preview runs as the session's user in its own
-process. Quick Look does not decode in Finder: it forks a child that
+documents, and `test_pdf` opens and draws 400 of each of 6 PDFs. Those
+variants are random damage. Beside them `test_pic`, `test_pdf` and
+`test_doc` build files that are wrong on purpose (a 46341 × 46341 PICT,
+a PICT whose reader steps past the end, a JPEG with a restart interval
+and no data, a progressive JPEG of 100 scans, TIFF offsets just below
+4 GiB, an object stream whose length is kept in a second object stream,
+negative object numbers, a predictor row of 64 MB, a Word file whose
+chain of small sectors leads to sector 0x3fffffff) and check what the
+decoder does with each. A new check on a file's numbers gets such a file
+too. Preview runs as the session's
+user in its own process. Quick Look does not decode in Finder: it forks a child that
 draws into a buffer and writes it to a pipe, with a two-minute limit, so
 a file that crashes or stalls a decoder leaves Finder showing the icon
 and details. Neither process is confined further yet (see below).
@@ -211,10 +249,29 @@ No floating point is used (the LC II and Duo 230 have no FPU).
 ## Tests
 
 ```sh
-make -C desktop test                      # includes test_pic, test_preview, test_doc and test_pdf
-make -C desktop test-preview-asan         # the same four with sanitizers
+make -C desktop test                      # includes test_bounds, test_pic, test_preview, test_doc and test_pdf
+make -C desktop test-preview-asan         # the same five with sanitizers
+make -C desktop test32                    # optional: bounds, pic, doc and pdf as a 32-bit program (needs emcc and node)
 python3 tools/desktop/preview-test.py     # QEMU q800, 640x480x8: Quick Look, open, zoom, turn, close, a .docx, PDFs
 ```
+
+**32 bits.** The first two run on the host, where `size_t` has 64 bits,
+so by themselves they cannot show a size that wraps on a Mac. Two things
+stand in for that. `test_bounds` builds `bounds.h` with a 32-bit size
+type on any host and gives it the wrapping numbers; it is part of
+`make test`. `make test32` builds `test_bounds`, `test_pic`, `test_doc`
+and `test_pdf` as WebAssembly with Emscripten, with the address,
+undefined-behaviour and leak sanitizers, and runs them with node (about
+45 seconds). WebAssembly has the Macs' 32-bit `int`, `long`, `size_t` and
+pointers, so the 46341 × 46341 PICT that only gives the wrong message on
+a 64-bit host writes outside its buffer there without the fix, and the
+TIFF and Word files above, which a 64-bit host reads correctly either
+way, are caught by the sanitizer. It is
+little-endian and aligns like the host, so it is not a test of the m68k
+build, and it is not in the build container: `apple-linux-build` has the
+m68k cross compiler but no `qemu-m68k`, no 32-bit host compiler and no
+way to run a 32-bit or m68k program. The decoders have not been run as
+m68k code outside the QEMU test below.
 
 The QEMU test needs `out/vmlinux`, `out/initramfs.cpio.gz`,
 `out/appbase.dsk` and Pillow. It checks the screen by counting pixels of
