@@ -16,12 +16,12 @@ or run `deskweb [ADDRESS]` or `deskweb FILE` from Terminal. Double-click a
 **Command-I > Open with** can send web pages elsewhere instead, such as
 Text Viewer for the HTML source). A classic Mac `TEXT` file with such a
 name opens as text, like any other `TEXT` file. A file opened from Finder
-or named after `deskweb` is the one file outside its own folder that
-Expedition can read in that window, with the files beside it where
-[Local files](#local-files) says so. Type an address or some words in the
-address field and press Return. A name without `http://` is tried over
-HTTPS first and then over plain HTTP. Words that are not an address are
-searched for.
+or named after `deskweb` is the one file outside its own folders and
+`/usr/share/doc` that Expedition can read in that window, with the files
+beside it where [Local files](#local-files) says so. Type an address or
+some words in the address field and press Return. A name without `http://`
+is tried over HTTPS first and then over plain HTTP. Words that are not an
+address are searched for.
 
 | action | keys | toolbar |
 |---|---|---|
@@ -328,6 +328,13 @@ creator and resource fork there are out of its reach. Such folders inside
 `~/Downloads/Expedition` would be within it: they come to be only if a
 Mac or Finder writes Mac files into that folder.
 
+One window is the exception, by the user's choice: an Expedition that was
+started with a file in `~/Documents`, `~/Downloads`, `~/Desktop`,
+`~/Public` or a folder within one of them (a double-click in Finder, or
+`deskweb FILE`) can read the folder that file is in and all below it for
+its run, hidden folders and the `.finf` and `.rsrc` folders included
+([Local files](#local-files)). It can write none of it.
+
 The starter may read the files in `/etc` rather than three of them: a rule
 belongs to the file that is there when it is made, and `/etc/resolv.conf`
 may only be written once the network is up. Each helper makes its own
@@ -555,9 +562,12 @@ If a page takes over `deskweb` it can:
 - use memory up to its limit and all the processor time it is given, and
   fill the disk through `~/Downloads/Expedition`.
 
-It cannot read the cookie jar, `~/Documents`, the rest of `~/Downloads`,
-`~/.ssh`, the rest of `~/.config`, dot files in the home folder, `/etc`
-or another user's files; cannot write outside its two folders; cannot
+It cannot read the cookie jar, `~/.ssh`, the rest of `~/.config`, dot
+files in the home folder, `/etc` or another user's files, nor
+`~/Documents` or the rest of `~/Downloads`, unless the user started that
+window with a file there, which lets it read the folder that file is in
+and all below it ([Local files](#local-files)); cannot write outside its
+two folders; cannot
 start a program, signal or trace a process, or make a socket; cannot
 read the clipboard from the background, nor set it there later than five
 seconds after the user left its window (and not over a newer copy);
