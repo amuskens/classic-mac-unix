@@ -201,12 +201,65 @@ switch): macbox OOM-killed in 4 of 4 runs. Boost off: no OOM kill in 6 of
 38-56 s at which the boosted runs were killed. The Mac's Ticks ran at
 60.13-60.16 a second. A 128 MB boot also works (60.18 Ticks a second).
 
-Separate open problem: with main's bench initramfs (7.99 MB compressed,
-16.0 MB unpacked, in December 2026) a 32 MB q800 panics during boot 3
-times in 5 ("System is deadlocked on memory"). The compressed copy and
-the unpacked ramfs are both held while the archive unpacks. This happens
-with or without 0170, before any boost. The older 7.63 MB initramfs
-boots every time.
+A separate boot panic at 32 MB, from the initramfs size, is described in
+the next section.
+
+## Fixed: 32 MB q800 panicked while unpacking the initramfs
+
+With main's bench initramfs (7.99 MB compressed, 16.0 MB unpacked, in
+December 2026) a 32 MB q800 panicked during boot 3 times in 5 ("System is
+deadlocked on memory", DMA free 520-572 kB = min). The kernel kept the
+whole compressed copy reserved until the last file was written, so the
+compressed copy, the unpacked files and the drivers that probe while
+the archive unpacks all had to fit together. With `root=` on the command
+line (the bench kernels, and Penguin's rescue ramdisk) the rootfs is
+ramfs, and there each of the 419 BusyBox symlinks takes a 4 KB page:
+17.5 MB of ramfs pages for 16.0 MB of archive.
+
+Which boots unpack an initramfs:
+
+- **Real Macs booting from disk (SE/30, Duo, IIcx, Quadra): none.**
+  `make-hda.sh` writes Penguin prefs with the Ram Disk option off, and the
+  kernel has no built-in initramfs (`CONFIG_INITRAMFS_SOURCE=""`). The
+  Snow SE/30 bench serial log has no `initrd:` or `Unpacking initramfs`
+  line. An 8 MB SE/30 or a 12 MB Duo cannot hit this panic on its normal
+  boot.
+- **The rescue ramdisk `initrd.gz` on Linux Boot**: it is the full
+  initramfs (7.7 MB compressed now), loaded only if someone turns Ram
+  Disk on in Penguin. Its unpacked files alone need about 17 MB, so it
+  cannot boot an 8 MB SE/30, a 12 MB Duo or a 20 MB IIcx, with or without
+  this fix.
+- **QEMU `-kernel -initrd`** (`scripts/run-qemu.sh`, 32 MB by default,
+  `scripts/qemu-test.py`, the bench harnesses). This is where it failed.
+
+Fix:
+
+- patches/kernel/0175 frees the pages of each finished compressed member
+  of the external initrd while the next member unpacks (Mac kernels only;
+  not with `retain_initrd`, `CONFIG_BLK_DEV_RAM`, `CONFIG_CRASH_RESERVE`
+  or `CONFIG_ARCH_KEEP_MEMBLOCK`). The kernel prints `Freed NK of initrd
+  memory while unpacking`.
+- `scripts/initramfs-pack.py` writes the initramfs as gzip members of
+  about 512 KB of archive each, cut between cpio records. `gzip -dc` gives
+  back one archive byte for byte, so `make-hda.sh`, the bench and every
+  `gzip -dc | cpio -i` reader are unchanged. The size does not change (7728042 bytes in 31 members,
+  the largest 1.05 MB, against 7729569 as one member). `build-in-container.sh` and
+  `tools/speed/snow-bench.py` use it.
+- The 13 native tools built from `macbox/*.c` are linked with `-s`
+  (they were the only unstripped programs): 0.77 MB less unpacked and
+  0.26 MB less compressed, on the ext2 root too.
+
+Peak at the end of the unpack is now the unpacked files plus one member
+(at most about 1 MB) instead of plus the whole 7.7 MB copy.
+
+Not chosen: xz (`--lzma2=dict=1MiB` makes the archive 4.2 MB) needs
+`CONFIG_RD_XZ`, whose decoder stays resident in every kernel, also on
+an 8 MB SE/30 that never unpacks an initramfs; BusyBox hard links
+instead of symlinks would save 1.7 MB on ramfs but every tool that
+copies the root without keeping hard links would then copy BusyBox 419
+times.
+
+RESULTS_PLACEHOLDER
 
 ## Kernel BUG in tmpfs directories on the Quadra profile
 
