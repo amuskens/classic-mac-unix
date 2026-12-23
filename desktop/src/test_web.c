@@ -510,6 +510,29 @@ static void test_table_limits(void)
 	free(page);
 }
 
+/* A table opened where the parser keeps no more open elements has no
+ * frame: each WI_TABLE still has its WI_TABLE_END, at every depth. */
+static void test_table_depth(void)
+{
+	char *page = malloc(PAGE);
+	for (int divs = 190; divs <= 205; divs++) {
+		int k = 0;
+		PUT("<body>");
+		for (int i = 0; i < divs; i++) PUT("<div>");
+		PUT("<table><table><tr><td>a<td>b</table></table><table><tr><td>c</table>");
+		WebDoc d;
+		web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+		int open = 0, bad = 0;
+		for (int i = 0; i < d.n_items; i++) {
+			if (d.items[i].kind == WI_TABLE) open++;
+			else if (d.items[i].kind == WI_TABLE_END && --open < 0) bad++;
+		}
+		CHECK(!open && !bad, "%d divs deep: %d tables left open, %d ends too many", divs, open, bad);
+		web_doc_free(&d);
+	}
+	free(page);
+}
+
 /* Style sheets: what they hide, how text looks, @media, var(), and sheets
  * fetched for a page and kept for the next. */
 static void test_css(const char *pages)
@@ -861,6 +884,7 @@ int main(int argc, char **argv)
 	test_css(argv[1]);
 	test_tables(argv[1]);
 	test_table_limits();
+	test_table_depth();
 	test_garbage(argv[1]);
 	test_view(argv[1], argv[2]);
 	if (failures) {

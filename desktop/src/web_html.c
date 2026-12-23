@@ -291,7 +291,7 @@ static inline unsigned tag_flags(int tag) { return tag < T_OTHER ? tags[tag - 1]
 
 /* -------------------------------------------------------------- parser */
 
-enum { STACK = 200, LISTS = 12, ATTRS = 24, CAPTURE = 600, MAX_IMAGES = 64, MAX_ANCHORS = 3000, MAX_INDENT = 60 };
+enum { STACK = 200, OVER = 64, LISTS = 12, ATTRS = 24, CAPTURE = 600, MAX_IMAGES = 64, MAX_ANCHORS = 3000, MAX_INDENT = 60 };
 enum { LIST_NONE, LIST_UL, LIST_OL };
 
 typedef struct {
@@ -330,6 +330,7 @@ typedef struct {
 	uint8_t nprev[STACK + 1];
 	uint16_t nsib[STACK + 1];	/* elements so far at each depth */
 	int depth, overflow;
+	uint16_t over[OVER];	/* the first elements opened with the stack full */
 	CssCascade css;
 	CssSheet *own[16];	/* the page's own <style> sheets */
 	int n_own;
@@ -603,7 +604,17 @@ static void sibling(Parser *P, int level, const CssNode *n)
 	if (P->nsib[level] < 65535) P->nsib[level]++;
 }
 
-static void push(Parser *P, int tag, const CssNode *node, int after)
+/* An element opened with the stack full is only counted, and the first
+ * few remembered, so that their end tags can be told from the end of an
+ * element on the stack. */
+static void push_over(Parser *P, int tag)
+{
+	if (P->overflow < OVER) P->over[P->overflow] = (uint16_t)tag;
+	P->overflow++;
+}
+
+/* 0 if there is no room: the element is only counted. */
+static int push(Parser *P, int tag, const CssNode *node, int after)
 {
 	if (P->depth < STACK) {
 		P->nprev[P->depth + 1] = 0;
@@ -618,7 +629,10 @@ static void push(Parser *P, int tag, const CssNode *node, int after)
 			P->nodes[P->depth].tag = (uint16_t)tag;
 		}
 		P->depth++;
-	} else P->overflow++;
+		return 1;
+	}
+	push_over(P, tag);
+	return 0;
 }
 
 /* What the end of an element leaves behind, once its state is undone.
@@ -1095,7 +1109,7 @@ static void start_tag(Parser *P, int tag)
 		else return;
 	}
 	if (P->overflow && !(flags & TF_VOID)) {
-		P->overflow++;
+		push_over(P, tag);
 		return;
 	}
 	/* What does not belong in <head> ends it. */
@@ -1231,14 +1245,16 @@ static void start_tag(Parser *P, int tag)
 		begin_capture(P, T_BUTTON);
 		return;
 	}
-	push(P, tag, &node, after);
+	int pushed = push(P, tag, &node, after);
 	defaults(P, tag);
 	presentation(P, tag, flags);
 	if (cs.set) css_apply(P, tag, &cs, block || tag == T_TD || tag == T_TH || tag == T_TR);
 	switch (tag) {
 	case T_TABLE: {
-		/* the frame, for web_layout.c to set the cells in columns */
-		WebItem *it = P->tables < 32 ? add_item(P, WI_TABLE) : NULL;
+		/* the frame, for web_layout.c to set the cells in columns; not
+		 * for a table too deep to be on the stack, whose end would not
+		 * be seen */
+		WebItem *it = pushed && P->tables < 32 ? add_item(P, WI_TABLE) : NULL;
 		if (it) {
 			it->ref = width_attr(P);
 			int pad = attr_int(P, "cellpadding"), border = attr_int(P, "border");
@@ -1335,16 +1351,29 @@ static void end_tag(Parser *P, int tag)
 		if (tag != T_SELECT) return;
 	}
 	if (tag == T_BODY || tag == T_HTML) return;
-	if (P->overflow) {
+	unsigned flags = tag_flags(tag);
+	int i;
+	if (P->overflow > OVER) {
 		P->overflow--;
 		return;
+	}
+	if (P->overflow) {
+		/* The end of one of the elements opened with the stack full, and
+		 * of those opened in it; or of an element on the stack, which
+		 * ends them all (a </table> after cells whose ends are left out). */
+		for (i = P->overflow; i > 0 && P->over[i - 1] != tag; i--) {}
+		if (i > 0) {
+			P->overflow = i - 1;
+			return;
+		}
+		if (tag == T_BR || find(P, tag, flags & TF_TABLE ? NULL : stop_cell) < 0) return;
+		P->overflow = 0;
 	}
 	if (tag == T_BR) {
 		hard_break(P);
 		return;
 	}
-	unsigned flags = tag_flags(tag);
-	int i = find(P, tag, flags & TF_TABLE ? NULL : stop_cell);
+	i = find(P, tag, flags & TF_TABLE ? NULL : stop_cell);
 	if (i < 0) {
 		/* </p> with no <p> still parts two paragraphs. */
 		if (tag == T_P) brk(P, 8);
