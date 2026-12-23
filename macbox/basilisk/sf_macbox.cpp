@@ -564,8 +564,10 @@ static bool begin(M68kRegisters *r)
 	SfProxyInit(&proxy_host);
 	SfProxyEnter(r);
 	SfProxyEnd();
-	if (!pstr(name, m.name, sizeof m.name))
+	if (!pstr(name, m.name, sizeof m.name)) {
+		why_not = "the file's name is outside Mac RAM";
 		return false;
+	}
 	if (custom && (sel == 7 || sel == 8) && (int16)ReadMacInt16(a + 24) && ReadMacInt32(a + 16)) {
 		SfProxyCall c = { (int16)ReadMacInt16(a + 24), ReadMacInt32(a + 16), ReadMacInt32(a), sel == 7, m.name };
 		why_not = SfProxyPrepare(&c);
@@ -582,15 +584,21 @@ static bool begin(M68kRegisters *r)
 			return false;
 		}
 		if (ntypes > 0) {		// (-1, and 0, show every file)
-			if (!ram(types, 4 * ntypes))
+			// The list may be at address 0: some applications pass NIL
+			// for a list they wrote there, and Standard File reads it
+			if (types >= RAMSize || RAMSize - types < 4 * (uint32)ntypes) {
+				why_not = "the list of file types is outside Mac RAM";
 				return false;
+			}
 			m.ntypes = ntypes;
 			for (int i = 0; i < ntypes; i++)
 				m.types[i] = ReadMacInt32(types + 4 * i);
 		}
 	}
-	if (!pstr(prompt, m.prompt, sizeof m.prompt) || !pstr(0x910, m.app, sizeof m.app))
+	if (!pstr(prompt, m.prompt, sizeof m.prompt) || !pstr(0x910, m.app, sizeof m.app)) {
+		why_not = "the prompt is outside Mac RAM";
 		return false;
+	}
 	if (keeps_mac_dialog()) {
 		why_not = "listed in /etc/macbox/mac-file-dialogs";
 		return false;
