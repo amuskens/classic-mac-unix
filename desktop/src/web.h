@@ -300,6 +300,9 @@ enum {
 	WEB_BOOKMARKS = 256	/* the bookmarks changed: keep web_bookmarks */
 };
 
+/* A paragraph for the top of the home page, or NULL: the application's
+ * word on how it runs (web_confine.c). */
+extern const char *web_home_notice;
 void web_init(Web *w, long budget);
 void web_close(Web *w);
 void web_resize(Web *w, int width, int height);

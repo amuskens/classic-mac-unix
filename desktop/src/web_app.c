@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 #include "clip.h"
 #include "deskc.h"
 #include "web.h"
+#include "web_confine.h"
 #include "wm.h"
 
 /* A quarter of what is free, so that a Mac started next still fits. */
@@ -59,15 +61,27 @@ static void paste(void)
 	free(buf);
 }
 
-/* ~/.config/expedition/NAME, making the folders only the user can read. */
+/* The folders Expedition writes in, made at the start: once it is confined
+ * it can make files in them and no folders anywhere. ~/.config/expedition
+ * only the user can read. */
+static void make_folders(void)
+{
+	char path[480];
+	const char *home = getenv("HOME");
+	if (!home || home[0] != '/' || strlen(home) > 400) return;
+	snprintf(path, sizeof path, "%s/.config", home);
+	mkdir(path, 0700);
+	snprintf(path, sizeof path, "%s/.config/expedition", home);
+	mkdir(path, 0700);
+	snprintf(path, sizeof path, "%s/Downloads", home);
+	mkdir(path, 0755);
+}
+
+/* ~/.config/expedition/NAME */
 static int config_path(char *path, size_t size, const char *name)
 {
 	const char *home = getenv("HOME");
 	if (!home || home[0] != '/' || strlen(home) > 400) return -1;
-	snprintf(path, size, "%s/.config", home);
-	mkdir(path, 0700);
-	snprintf(path, size, "%s/.config/expedition", home);
-	if (mkdir(path, 0700) && errno != EEXIST) return -1;
 	snprintf(path, size, "%s/.config/expedition/%s", home, name);
 	return 0;
 }
@@ -114,7 +128,6 @@ static void save_page(void)
 		return;
 	}
 	snprintf(dir, sizeof dir, "%s/Downloads", home);
-	mkdir(dir, 0755);
 	const char *dot = strrchr(name, '.');
 	int stem = dot && dot != name ? (int)(dot - name) : (int)strlen(name);
 	int fd = -1;
@@ -252,10 +265,29 @@ static int progress(void)
 	return 1;
 }
 
+/* A file named on the command line, as an address: a name that is not an
+ * address but is a file here, wherever the program was started. */
+static const char *named_file(const char *arg, char *url, size_t size)
+{
+	char real[PATH_MAX];
+	struct stat st;
+	if (strstr(arg, "://") || !strncmp(arg, "about:", 6) || !strncmp(arg, "view-source:", 12)) return arg;
+	if (stat(arg, &st) || !S_ISREG(st.st_mode) || !realpath(arg, real) || strlen(real) + 8 > size) return arg;
+	memcpy(url, real, strlen(real) + 1);	/* web_open makes a file: address of a path */
+	return url;
+}
+
 int desk_web_main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "--confine-test")) return web_confine_test(argc, argv);
 	signal(SIGUSR1, SIG_IGN);
 	signal(SIGPIPE, SIG_IGN);
+	/* Confinement, part one (web_confine.c): the process that will start
+	 * the network helper, while this one has nothing for it to inherit. */
+	make_folders();
+	web_fetch_init();
+	web_confine_start(web_fetch_helper(), web_fetch_jar());
+	web_home_notice = web_confine_notice();
 	DeskConn c;
 	if (desk_connect(&c, WEB_NAME) < 0) return 1;
 	palette_init();
@@ -267,10 +299,24 @@ int desk_web_main(int argc, char **argv)
 	if (!win) return 1;
 	Surface *s = &win->s;
 	web_init(&web, memory_budget());
-	load_bookmarks();
 	web_resize(&web, w, h);
 	int flags = WEB_REDRAW | WEB_TITLE;
-	if (argc > 1) flags |= web_open(&web, argv[1]);
+	char first[WEB_URL_MAX], path[WEB_URL_MAX];
+	const char *file = NULL;
+	if (argc > 1) {
+		flags |= web_open(&web, named_file(argv[1], first, sizeof first));
+		if ((flags & WEB_GO) && web_url_scheme(web.req.url) == WEB_FILE && !web_file_path(web.req.url, path, sizeof path)) file = path;
+	}
+	/* Part two, before anything is read that this program may have
+	 * written when it last ran or that a server sends: this process. From
+	 * here on it has the folders it was left and the two sockets it holds.
+	 * The bookmarks come after: a page that took an earlier Expedition
+	 * over could have written that file. */
+	if (web_confine(file) != WEB_CONFINED && web_confine_notice()) {
+		web_home_notice = web_confine_notice();
+		if (!(flags & WEB_GO)) web_set_status(&web, "Expedition is not confined: see the home page.");
+	}
+	load_bookmarks();
 	unsigned edit = ~0u;
 	char title[DESK_TITLE_LEN] = "";
 	Rect damage = rect_make(0, 0, 0, 0);

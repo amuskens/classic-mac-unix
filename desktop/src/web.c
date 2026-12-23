@@ -556,6 +556,8 @@ static int bookmark(Web *w)
 	return WEB_REDRAW | WEB_BOOKMARKS;
 }
 
+const char *web_home_notice;
+
 /* Expedition's own pages: about:home (the home page with the bookmarks),
  * about:bookmarks, about:blank. */
 static int show(Web *w, const char *url, const char *type, char *body, size_t n, int keep);
@@ -579,10 +581,17 @@ static int about(Web *w, const char *url)
 		/* shown as about:bookmarks: reloading must not remove again */
 		return flags | show(w, "about:bookmarks", "text/html", page, k, 1);
 	}
-	size_t size = sizeof home_top + sizeof home_page + strlen(web_bookmarks(w)) * 3 + 200;
+	size_t size = sizeof home_top + sizeof home_page + strlen(web_bookmarks(w)) * 3 + 200 +
+		      (web_home_notice ? strlen(web_home_notice) * 6 + 40 : 0);
 	char *page = malloc(size);
 	if (!page) return 0;
 	size_t k = (size_t)snprintf(page, size, "%s", home_top);
+	if (web_home_notice) {
+		k += (size_t)snprintf(page + k, size - k, "<p><b>");
+		html_text(page + k, size - k, web_home_notice);
+		k += strlen(page + k);
+		k += (size_t)snprintf(page + k, size - k, "</b></p>");
+	}
 	if (*web_bookmarks(w)) {
 		k += (size_t)snprintf(page + k, size - k, "<h3>Bookmarks</h3>");
 		k += mark_list(w, page + k, size - k, 0);
