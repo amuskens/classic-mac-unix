@@ -4,11 +4,14 @@
  *   deskweb [ADDRESS or FILE]
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include "clip.h"
 #include "deskc.h"
 #include "web.h"
@@ -54,6 +57,91 @@ static void paste(void)
 		}
 	}
 	free(buf);
+}
+
+/* ~/.config/expedition/NAME, making the folders only the user can read. */
+static int config_path(char *path, size_t size, const char *name)
+{
+	const char *home = getenv("HOME");
+	if (!home || home[0] != '/' || strlen(home) > 400) return -1;
+	snprintf(path, size, "%s/.config", home);
+	mkdir(path, 0700);
+	snprintf(path, size, "%s/.config/expedition", home);
+	if (mkdir(path, 0700) && errno != EEXIST) return -1;
+	snprintf(path, size, "%s/.config/expedition/%s", home, name);
+	return 0;
+}
+
+static void load_bookmarks(void)
+{
+	char path[512];
+	if (config_path(path, sizeof path, "bookmarks")) return;
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	char *buf = malloc(65536);
+	size_t n = buf ? fread(buf, 1, 65535, f) : 0;
+	fclose(f);
+	if (buf) web_set_bookmarks(&web, buf, n);
+	free(buf);
+}
+
+/* Written whole to a new file that then takes the old one's place. */
+static void save_bookmarks(void)
+{
+	char path[512], tmp[540];
+	if (config_path(path, sizeof path, "bookmarks")) return;
+	snprintf(tmp, sizeof tmp, "%s.new", path);
+	FILE *f = fopen(tmp, "w");
+	const char *text = web_bookmarks(&web);
+	if (!f || fwrite(text, 1, strlen(text), f) != strlen(text) || fclose(f)) {
+		if (f) unlink(tmp);
+		web_set_status(&web, "The bookmarks could not be kept.");
+		return;
+	}
+	rename(tmp, path);
+}
+
+/* The page in view, into ~/Downloads under a name not yet taken there. */
+static void save_page(void)
+{
+	char name[96], dir[480], path[640], text[sizeof web.status];
+	size_t n = 0;
+	const char *data = web_saved(&web, &n, name, sizeof name);
+	if (!data) return;
+	const char *home = getenv("HOME");
+	if (!home || home[0] != '/' || strlen(home) > 400) {
+		web_set_status(&web, "There is no home folder to save in.");
+		return;
+	}
+	snprintf(dir, sizeof dir, "%s/Downloads", home);
+	mkdir(dir, 0755);
+	const char *dot = strrchr(name, '.');
+	int stem = dot && dot != name ? (int)(dot - name) : (int)strlen(name);
+	int fd = -1;
+	for (int i = 1; i < 100 && fd < 0; i++) {
+		if (i == 1) snprintf(path, sizeof path, "%s/%s", dir, name);
+		else snprintf(path, sizeof path, "%s/%.*s %d%s", dir, stem, name, i, name + stem);
+		fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (fd < 0 && errno != EEXIST) break;
+	}
+	if (fd < 0) {
+		snprintf(text, sizeof text, "Could not save in Downloads: %s.", strerror(errno));
+		web_set_status(&web, text);
+		return;
+	}
+	size_t done = 0;
+	while (done < n) {
+		ssize_t k = write(fd, data + done, n - done);
+		if (k <= 0) break;
+		done += (size_t)k;
+	}
+	if (close(fd) || done < n) {
+		unlink(path);
+		web_set_status(&web, "Could not save: the disk may be full.");
+		return;
+	}
+	snprintf(text, sizeof text, "Saved in Downloads as \"%.100s\".", strrchr(path, '/') + 1);
+	web_set_status(&web, text);
 }
 
 static void stop_fetch(void)
@@ -179,6 +267,7 @@ int desk_web_main(int argc, char **argv)
 	if (!win) return 1;
 	Surface *s = &win->s;
 	web_init(&web, memory_budget());
+	load_bookmarks();
 	web_resize(&web, w, h);
 	int flags = WEB_REDRAW | WEB_TITLE;
 	if (argc > 1) flags |= web_open(&web, argv[1]);
@@ -187,9 +276,14 @@ int desk_web_main(int argc, char **argv)
 	Rect damage = rect_make(0, 0, 0, 0);
 	for (;;) {
 		/* Each answer may ask for more: a redirection, the next picture. */
-		while (flags & (WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE)) {
+		while (flags & (WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS)) {
 			int now = flags;
-			flags &= ~(WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE);
+			flags &= ~(WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS);
+			if (now & WEB_SAVE) {
+				save_page();
+				flags |= WEB_REDRAW;
+			}
+			if (now & WEB_BOOKMARKS) save_bookmarks();
 			if (now & WEB_STOP) {
 				int page = what == PAGE;
 				stop_fetch();

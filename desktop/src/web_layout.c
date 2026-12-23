@@ -1074,3 +1074,64 @@ void web_layout_draw(const WebLayout *l, const WebDoc *d, Surface *s, int ox, in
 				draw_frag(l, d, s, f, ox, oy, m);
 		}
 }
+
+int web_layout_range(const WebLayout *l, const WebDoc *d, uint32_t from, uint32_t to, int y0, int y1, Rect *out, int max)
+{
+	int n = 0;
+	if (from >= to) return 0;
+	for (int i = line_at(l, y0); i < l->n_lines && l->lines[i].y < y1; i++)
+		for (int k = (int)l->lines[i].first; k < line_end(l, i); k++) {
+			const WebFrag *f = &l->frags[k];
+			if (f->asc < 0 || f->item >= (uint32_t)d->n_items || d->items[f->item].kind != WI_TEXT) continue;
+			uint32_t a = f->text, b = f->text + f->len;
+			if (b > d->pool_n || b <= from || a >= to) continue;
+			uint32_t s = from > a ? from : a, e = to < b ? to : b;
+			int style = d->items[f->item].style;
+			int x0 = f->x + text_w(l, d->pool + a, (int)(s - a), style);
+			int x1 = f->x + text_w(l, d->pool + a, (int)(e - a), style);
+			if (n == max) return n;
+			out[n++] = rect_make(x0, f->y, x1 - x0, f->h);
+		}
+	return n;
+}
+
+/* How far a point is from a fragment: across lines counts more. */
+static long frag_distance(const WebFrag *f, int x, int y)
+{
+	long dx = x < f->x ? f->x - x : x >= f->x + f->w ? x - (f->x + f->w) + 1 : 0;
+	long dy = y < f->y ? f->y - y : y >= f->y + f->h ? y - (f->y + f->h) + 1 : 0;
+	return dx + dy * 64;
+}
+
+long web_layout_text_at(const WebLayout *l, const WebDoc *d, int x, int y)
+{
+	if (!l->n_lines) return -1;
+	int line = line_at(l, y);
+	if (line >= l->n_lines) line = l->n_lines - 1;
+	/* the nearest text on this line, or failing that on the next lines
+	 * down, then up */
+	const WebFrag *best = NULL;
+	for (int step = 0; step < 40 && !best; step++) {
+		int at = step < 20 ? line + step : line - (step - 19);
+		if (at < 0 || at >= l->n_lines) continue;
+		long dist = 0;
+		for (int k = (int)l->lines[at].first; k < line_end(l, at); k++) {
+			const WebFrag *f = &l->frags[k];
+			if (f->asc < 0 || f->item >= (uint32_t)d->n_items || d->items[f->item].kind != WI_TEXT) continue;
+			if (f->text + f->len > d->pool_n) continue;
+			long dd = frag_distance(f, x, y);
+			if (!best || dd < dist) best = f, dist = dd;
+		}
+	}
+	if (!best) return -1;
+	/* above or below the text: its start or its end */
+	if (y < best->y && x < best->x + best->w) return best->text;
+	const char *t = d->pool + best->text;
+	int style = d->items[best->item].style, at = x - best->x, w = 0;
+	for (uint32_t i = 0; i < best->len; i++) {
+		int cw = text_w(l, t + i, 1, style);
+		if (at < w + cw / 2) return best->text + i;
+		w += cw;
+	}
+	return best->text + best->len;
+}

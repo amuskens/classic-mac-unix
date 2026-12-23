@@ -223,6 +223,12 @@ void web_field_draw(const WebLayout *l, Surface *s, Rect r, const char *text, in
 		    int focus, int caret, int first, int select_all);
 int web_field_hit(const WebLayout *l, Rect r, const char *text, int password, int first, int x);
 int web_field_scroll(const WebLayout *l, Rect r, const char *text, int password, int caret, int first);
+/* Where the text between two offsets in the pool is set, on the lines
+ * between page heights y0 and y1: up to max rectangles in page
+ * coordinates. */
+int web_layout_range(const WebLayout *l, const WebDoc *d, uint32_t from, uint32_t to, int y0, int y1, Rect *out, int max);
+/* The offset in the pool of the text nearest a point of the page, or -1. */
+long web_layout_text_at(const WebLayout *l, const WebDoc *d, int x, int y);
 
 /* ------------------------------------------------------ the view (web.c) */
 
@@ -233,6 +239,7 @@ typedef struct {
 	size_t n;
 	char type[64];
 	int sy;
+	int partial;		/* the body was cut short */
 } WebEntry;
 
 typedef struct {
@@ -253,8 +260,15 @@ typedef struct {
 	int hist_n, hist_at;
 	/* the address field, and whichever field has the keys */
 	char addr[WEB_URL_MAX];
-	int focus;		/* 0 none, -1 the address, else 1 + a control */
+	int focus;		/* 0 none, -1 the address, -2 the find field, else 1 + a control */
 	int caret, first, select_all;
+	/* Selected text, as offsets in doc.pool: from sel_a to sel_b,
+	 * whichever way round. Found text is selected. */
+	uint32_t sel_a, sel_b;
+	int selecting;		/* the button is down and choosing it */
+	char find[64];		/* the field shown in place of the address while focus is -2 */
+	/* bookmarks: lines of "address<Tab>title" */
+	char *bookmarks;
 	/* loading */
 	int loading;
 	int refreshes;		/* <meta refresh> followed in a row */
@@ -265,6 +279,7 @@ typedef struct {
 		char *post;	/* to free, or NULL */
 		int at;		/* the history entry it fills, or -1 for a new one */
 		int guessed;	/* https was assumed: try http if it fails */
+		int source;	/* show the page's source as text (view-source:) */
 	} req;
 	/* presses */
 	int pressed;		/* toolbar button */
@@ -280,7 +295,9 @@ enum {
 	WEB_TITLE = 8,		/* the page changed: set the window's title */
 	WEB_COPY = 16,		/* put web_copy on the clipboard */
 	WEB_PASTE = 32,		/* call web_paste with the clipboard's text */
-	WEB_IMAGES = 64		/* pictures may be wanted: ask web_next_image */
+	WEB_IMAGES = 64,	/* pictures may be wanted: ask web_next_image */
+	WEB_SAVE = 128,		/* save web_saved in Downloads */
+	WEB_BOOKMARKS = 256	/* the bookmarks changed: keep web_bookmarks */
 };
 
 void web_init(Web *w, long budget);
@@ -314,6 +331,13 @@ int web_menu(Web *w, int code);		/* F_COPY, F_PASTE, F_ALL, F_CUT, F_CLEAR */
 char *web_copy(const Web *w, size_t *n);	/* MacRoman, to free */
 void web_paste(Web *w, const char *text, size_t n);
 const char *web_title(const Web *w);
+/* Bookmarks: the application reads them in at the start and writes them
+ * out after WEB_BOOKMARKS. */
+void web_set_bookmarks(Web *w, const char *text, size_t n);
+const char *web_bookmarks(const Web *w);
+/* The page shown, to be saved after WEB_SAVE, and a file name for it; or
+ * NULL with the reason in the status line. */
+const char *web_saved(Web *w, size_t *n, char *name, size_t size);
 
 /* -------------------------------------------- fetching (web_fetch.c) */
 

@@ -1563,6 +1563,8 @@ int web_content_kind(const char *type, const char *body, size_t n, const char *u
 {
 	size_t tn = type ? strcspn(type, "; ") : 0;
 	size_t head = n < 1024 ? n : 1024;
+	/* a page's source is text, whatever is in it */
+	if (url && !strncmp(url, "view-source:", 12)) return 2;
 	int pic = pic_sniff((const uint8_t *)body, n, NULL, NULL);
 	if (tn >= 6 && !strncasecmp(type, "image/", 6)) return pic >= PIC_PNG && pic <= PIC_BMP ? 3 : 0;
 	if ((tn == 9 && !strncasecmp(type, "text/html", 9)) || has_word(type ? type : "", tn, "xhtml")) return 1;
@@ -1658,8 +1660,8 @@ void web_parse(WebDoc *d, const char *url, const char *type, const char *body, s
 	if (d->kind == 0) {
 		char why[200];
 		size_t tn = type ? strcspn(type, "; ") : 0;
-		if (tn) snprintf(why, sizeof why, "Expedition cannot show this kind of file (%.*s).", (int)(tn > 80 ? 80 : tn), type);
-		else snprintf(why, sizeof why, "Expedition cannot show this kind of file.");
+		if (tn) snprintf(why, sizeof why, "Expedition cannot show this kind of file (%.*s). Command-S saves it in Downloads.", (int)(tn > 80 ? 80 : tn), type);
+		else snprintf(why, sizeof why, "Expedition cannot show this kind of file. Command-S saves it in Downloads.");
 		emit_str(P, why);
 		return;
 	}
