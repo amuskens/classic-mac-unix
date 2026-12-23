@@ -5,6 +5,9 @@
  * and compares it with its reference, NAME.ppm or NAME.pgm for a file
  * NAME.case.ext. Then it damages each file in many ways and decodes it
  * again: nothing may crash (build with -fsanitize=address to be sure).
+ * Last come files written here byte by byte to be hostile: sizes that
+ * overflow, positions past the end, and small files that ask for a great
+ * deal of work.
  */
 #include <dirent.h>
 #include <stdio.h>
@@ -153,6 +156,155 @@ static void decode_all(const char *dir, const char *name)
 	free(d);
 }
 
+/* ------------------------------------------------------- hostile files */
+
+typedef struct {
+	uint8_t *d;
+	size_t n, cap;
+} Buf;
+
+static void put(Buf *b, const void *p, size_t n)
+{
+	if (b->n + n > b->cap) {
+		b->cap = (b->n + n) * 2 + 256;
+		b->d = realloc(b->d, b->cap);
+	}
+	memcpy(b->d + b->n, p, n);
+	b->n += n;
+}
+static void fill(Buf *b, size_t count, int value)
+{
+	while (count--) put(b, &(uint8_t){ value }, 1);
+}
+static void be16(Buf *b, unsigned v) { put(b, (uint8_t[]){ v >> 8, v }, 2); }
+static void be32(Buf *b, uint32_t v) { put(b, (uint8_t[]){ v >> 24, v >> 16, v >> 8, v }, 4); }
+static void le16(Buf *b, unsigned v) { put(b, (uint8_t[]){ v, v >> 8 }, 2); }
+static void le32(Buf *b, uint32_t v) { put(b, (uint8_t[]){ v, v >> 8, v >> 16, v >> 24 }, 4); }
+static void rect(Buf *b, int t, int l, int bo, int r) { be16(b, t), be16(b, l), be16(b, bo), be16(b, r); }
+
+/* A version 2 picture with this frame, without the 512 bytes a picture
+ * file starts with: size, frame, version, and a header that is not the
+ * extended one. */
+static void pict_head(Buf *b, int t, int l, int bo, int r)
+{
+	b->n = 0;
+	be16(b, 0);
+	rect(b, t, l, bo, r);
+	be16(b, 0x0011), be16(b, 0x02ff);
+	be16(b, 0x0c00), be32(b, 0xffffffff), fill(b, 20, 0);
+}
+
+/* BitsRect: a one-bit bitmap of w x h, all of it drawn into dst. Its rows
+ * follow. */
+static void pict_bits(Buf *b, int rowbytes, int w, int h, int dt, int dl, int db, int dr)
+{
+	be16(b, 0x0090), be16(b, rowbytes);
+	rect(b, 0, 0, h, w), rect(b, 0, 0, h, w), rect(b, dt, dl, db, dr);
+	be16(b, 0);	/* srcCopy */
+}
+
+static int decode(int kind, const Buf *b, long max, PicSink *s)
+{
+	/* A copy of exactly the file's size, so that the sanitizer sees a
+	 * read past its end. */
+	uint8_t *exact = malloc(b->n ? b->n : 1);
+	memcpy(exact, b->d, b->n);
+	*s = (PicSink){ .max_bytes = max };
+	int rc = pic_decode(kind, exact, b->n, 0, s);
+	free(exact);
+	return rc;
+}
+
+static void hostile_pict(void)
+{
+	Buf b = { 0 };
+	PicSink s;
+	/* A frame of 46341 x 46341: its 16-bit pixels are 9,266 bytes in a
+	 * 32-bit size_t. It is refused as a size, before anything is
+	 * allocated for it, and its size is not reported either. */
+	pict_head(&b, -23170, -23170, 23171, 23171);
+	pict_bits(&b, 1, 8, 8, 0, 0, 8, 8), fill(&b, 8, 0xff);
+	be16(&b, 0x00ff);
+	int rc = decode(PIC_PICT, &b, 1 << 20, &s);
+	CHECK(rc && s.err && strstr(s.err, "size"), "PICT 46341 x 46341: %s", rc ? s.err : "decoded");
+	s = (PicSink){ .probe = 1 };
+	CHECK(pic_decode(PIC_PICT, b.d, b.n, 0, &s), "PICT 46341 x 46341: probed as %d x %d", s.pic.full_w, s.pic.full_h);
+	pict_head(&b, 0, 0, 30000, 30001);
+	be16(&b, 0x00ff);
+	rc = decode(PIC_PICT, &b, 1 << 20, &s);
+	CHECK(rc && s.err && strstr(s.err, "size"), "PICT 30001 wide: %s", rc ? s.err : "decoded");
+
+	/* An opcode whose data ends at the end of a file of odd length: the
+	 * reader steps to the next even position, one past the end. What
+	 * lies in memory after the file (here: a bitmap that paints the
+	 * frame black) must not be read as more of it. */
+	pict_head(&b, 0, 0, 8, 8);
+	be16(&b, 0x00a1), be16(&b, 0), be16(&b, 1), fill(&b, 1, 0);	/* a long comment of one byte */
+	size_t len = b.n;
+	CHECK(len & 1, "PICT: the test file has an even length");
+	fill(&b, 1, 0);
+	pict_bits(&b, 1, 8, 8, 0, 0, 8, 8), fill(&b, 8, 0xff);
+	be16(&b, 0x00ff);
+	fill(&b, 64, 0);
+	s = (PicSink){ .max_bytes = 1 << 20 };
+	rc = pic_decode(PIC_PICT, b.d, len, 0, &s);
+	CHECK(rc, "PICT: %d rows read from beyond the end of the file", s.got);
+	pic_free(&s.pic);
+	b.n = len;
+	if (!decode(PIC_PICT, &b, 1 << 20, &s)) pic_free(&s.pic);
+
+	free(b.d);
+}
+
+static void jpeg_scan(Buf *b, int ss, int se, int ahal)
+{
+	put(b, (uint8_t[]){ 0xff, 0xda, 0, 8, 1, 1, 0x00, ss, se, ahal }, 10);
+}
+
+static void hostile_jpeg(void)
+{
+	Buf b = { 0 };
+	PicSink s;
+	/* Wider than a picture may be: refused where its size is read, also
+	 * when only the size is asked for. */
+	put(&b, (uint8_t[]){ 0xff, 0xd8, 0xff, 0xc2, 0, 11, 8, 0, 16, 0x75, 0x31, 1, 1, 0x11, 0 }, 15);
+	jpeg_scan(&b, 0, 0, 0), fill(&b, 64, 0);
+	int rc = decode(PIC_JPEG, &b, 1 << 20, &s);
+	CHECK(rc && s.err && strstr(s.err, "size"), "JPEG 30001 wide: %s", rc ? s.err : "decoded");
+	s = (PicSink){ .probe = 1 };
+	CHECK(pic_decode(PIC_JPEG, b.d, b.n, 0, &s), "JPEG 30001 wide: probed as %d x %d", s.pic.full_w, s.pic.full_h);
+	free(b.d);
+}
+
+static void hostile_others(void)
+{
+	Buf b = { 0 };
+	PicSink s;
+	/* BMP: a header said to be 4 GiB long in a file of 58 bytes. In 32
+	 * bits the palette that follows it would begin before the file. */
+	put(&b, "BM", 2), le32(&b, 58), le32(&b, 0), le32(&b, 54);
+	le32(&b, 0xffffffee), le32(&b, 1), le32(&b, 1), le16(&b, 1), le16(&b, 8), fill(&b, 24, 0);
+	fill(&b, 4, 0);
+	int rc = decode(PIC_BMP, &b, 1 << 20, &s);
+	CHECK(rc, "BMP: a header of 4 GiB in 58 bytes was read");
+	pic_free(&s.pic);
+	/* TIFF: offsets within a few bytes of 4 GiB, as the first directory
+	 * and as where an entry keeps its values. On this host they are only
+	 * far outside the file; test_bounds tries them at 32 bits. */
+	b.n = 0;
+	put(&b, "II*\0", 4), le32(&b, 0xfffffffe);
+	CHECK(decode(PIC_TIFF, &b, 1 << 20, &s), "TIFF: a directory at 4 GiB");
+	b.n = 0;
+	put(&b, "II*\0", 4), le32(&b, 8), le16(&b, 4);
+	le16(&b, 256), le16(&b, 4), le32(&b, 1), le32(&b, 4);
+	le16(&b, 257), le16(&b, 4), le32(&b, 1), le32(&b, 4);
+	le16(&b, 273), le16(&b, 4), le32(&b, 0x40000000), le32(&b, 0xfffffffc);
+	le16(&b, 279), le16(&b, 4), le32(&b, 0x40000000), le32(&b, 0xfffffffd);
+	le32(&b, 0);
+	if (!decode(PIC_TIFF, &b, 1 << 20, &s)) pic_free(&s.pic);
+	free(b.d);
+}
+
 static void draw_test(const char *dir, const char *shots)
 {
 	size_t n;
@@ -226,6 +378,9 @@ int main(int argc, char **argv)
 	closedir(dir);
 	CHECK(count >= 30, "only %d pictures in %s", count, argv[1]);
 	draw_test(argv[1], argc > 2 ? argv[2] : NULL);
+	hostile_pict();
+	hostile_jpeg();
+	hostile_others();
 	printf("test_pic: %d files, %d failures\n", count, failures);
 	return failures != 0;
 }

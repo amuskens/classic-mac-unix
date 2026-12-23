@@ -4,16 +4,22 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include "bounds.h"
 #include "pic.h"
 #include "inflate.h"
 #include "lzw.h"
 
 static const char no_memory[] = "There is not enough memory to show the picture.";
+static const char bad_size[] = "The picture's size is not valid.";
 
-/* Rows that must be held whole before they can be shown in order. */
-static uint8_t *hold(PicSink *s, size_t bytes)
+/* Rows that must be held whole before they can be shown in order: w x h
+ * of `unit` bytes, at most twice what the stored picture may take and a
+ * megabyte. *bytes is their size. The product is not formed in a size_t,
+ * where a file's width and height can make it wrap to a few bytes. */
+static uint8_t *hold(PicSink *s, int w, int h, int unit, size_t *bytes)
 {
-	uint8_t *p = bytes <= (size_t)s->max_bytes * 2 + (1 << 20) ? malloc(bytes) : NULL;
+	*bytes = w > 0 && h > 0 ? bytes3(w, h, unit, allowance(s->max_bytes, 2)) : 0;
+	uint8_t *p = *bytes ? malloc(*bytes) : NULL;
 	if (!p) s->err = no_memory;
 	return p;
 }
@@ -82,13 +88,13 @@ int gif_decode(const uint8_t *d, size_t n, PicSink *s)
 	for (;;) {
 		if (pos >= n) return -1;
 		if (d[pos] == ',') break;
-		if (d[pos] != '!' || pos + 2 > n) return -1;
-		if (d[pos + 1] == 0xf9 && pos + 8 <= n && d[pos + 2] == 4 && (d[pos + 3] & 1)) clear_index = d[pos + 6];
+		if (d[pos] != '!' || !span_ok(pos, 2, n)) return -1;
+		if (d[pos + 1] == 0xf9 && span_ok(pos, 8, n) && d[pos + 2] == 4 && (d[pos + 3] & 1)) clear_index = d[pos + 6];
 		pos += 2;
 		while (pos < n && d[pos]) pos += 1 + d[pos];
 		pos++;
 	}
-	if (pos + 10 > n) return -1;
+	if (!span_ok(pos, 10, n)) return -1;
 	int w = pic_le16(d + pos + 5), h = pic_le16(d + pos + 7), flags = d[pos + 9];
 	pos += 10;
 	if (flags & 0x80) {
@@ -96,7 +102,7 @@ int gif_decode(const uint8_t *d, size_t n, PicSink *s)
 		pal = d + pos;
 		pos += 3 * colors;
 	}
-	if (!colors || pos + 1 > n || (size_t)(pal - d) + 3 * colors > n) return -1;
+	if (!colors || !span_ok(pos, 1, n) || !span_ok(pal - d, 3 * colors, n)) return -1;
 	int min = d[pos++];
 	if (min < 2 || min > 8 || !pic_begin(s, w, h, 0, 0)) return -1;
 	uint8_t map[256][3];
@@ -104,11 +110,12 @@ int gif_decode(const uint8_t *d, size_t n, PicSink *s)
 	memcpy(map, pal, 3 * colors);
 	if (clear_index >= 0) memset(map[clear_index], 255, 3);
 	int interlaced = flags & 0x40, rc = -1;
-	uint8_t *img = interlaced ? hold(s, (size_t)w * h) : NULL;
+	size_t held = 0;
+	uint8_t *img = interlaced ? hold(s, w, h, 1, &held) : NULL;
 	uint8_t *line = malloc(w), *rgb = malloc((size_t)w * 3), *suffix = malloc(4096), *stack = malloc(4097);
 	uint16_t *prefix = malloc(4096 * sizeof *prefix);
 	if (!line || !rgb || !suffix || !stack || !prefix || (interlaced && !img)) goto out;
-	if (img) memset(img, clear_index >= 0 ? clear_index : 0, (size_t)w * h);
+	if (img) memset(img, clear_index >= 0 ? clear_index : 0, held);
 	GifBits g = { d + pos, d + n, 0, 0, 0 };
 	int clear = 1 << min, end = clear + 1, next = clear + 2, size = min + 1, old = -1, first = 0;
 	int x = 0, y = 0;
@@ -229,6 +236,9 @@ int bmp_decode(const uint8_t *d, size_t n, PicSink *s)
 		flip = 0;
 	}
 	if (w < 1 || h < 1 || w > PIC_MAX_SIDE || h > PIC_MAX_SIDE) return -1;
+	/* The header lies in the file: what follows it is found by adding
+	 * its size, which must not wrap. */
+	if (!span_ok(14, hs, n)) return -1;
 	if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return -1;
 	if (comp > 3 && comp != 6) {
 		s->err = "This kind of BMP picture cannot be shown.";
@@ -246,7 +256,7 @@ int bmp_decode(const uint8_t *d, size_t n, PicSink *s)
 	}
 	if (bpp <= 8) {
 		unsigned count = used && used <= 256 ? used : 1u << bpp;
-		for (unsigned i = 0; i < count && palpos + (i + 1) * entry <= n; i++) {
+		for (unsigned i = 0; i < count && span_ok(palpos, (i + 1) * entry, n); i++) {
 			const uint8_t *e = d + palpos + i * entry;
 			pal[i][0] = e[2];
 			pal[i][1] = e[1];
@@ -259,12 +269,13 @@ int bmp_decode(const uint8_t *d, size_t n, PicSink *s)
 	int rc = 0;
 	if (comp == 1 || comp == 2) {
 		/* Run-length coded: runs may skip about, so hold the indices. */
-		uint8_t *img = hold(s, (size_t)w * h);
+		size_t held;
+		uint8_t *img = hold(s, w, h, 1, &held);
 		if (!img) { free(rgb); return -1; }
-		memset(img, 0, (size_t)w * h);
+		memset(img, 0, held);
 		size_t p = off;
 		int x = 0, y = 0;
-		while (p + 2 <= n && y < h) {
+		while (span_ok(p, 2, n) && y < h) {
 			unsigned count = d[p], v = d[p + 1];
 			p += 2;
 			if (count) {
@@ -275,13 +286,13 @@ int bmp_decode(const uint8_t *d, size_t n, PicSink *s)
 				y++;
 			} else if (v == 1) break;
 			else if (v == 2) {
-				if (p + 2 > n) break;
+				if (!span_ok(p, 2, n)) break;
 				x += d[p];
 				y += d[p + 1];
 				p += 2;
 			} else {
 				size_t bytes = comp == 1 ? v : (v + 1) / 2;
-				if (p + bytes > n) break;
+				if (!span_ok(p, bytes, n)) break;
 				for (unsigned i = 0; i < v && x < w; i++, x++)
 					img[(size_t)y * w + x] = comp == 1 ? d[p + i] : (i & 1 ? d[p + i / 2] & 15 : d[p + i / 2] >> 4);
 				p += (bytes + 1) & ~(size_t)1;
@@ -302,7 +313,7 @@ int bmp_decode(const uint8_t *d, size_t n, PicSink *s)
 	sg = mask_shift(mg, &bg);
 	sb = mask_shift(mb, &bb);
 	for (int r = 0; r < h; r++) {
-		if (off + (size_t)(r + 1) * stride > n) { rc = -1; break; }
+		if (!span_ok(off, (size_t)(r + 1) * stride, n)) { rc = -1; break; }
 		const uint8_t *src = d + off + (size_t)r * stride;
 		uint8_t *o = rgb;
 		for (int x = 0; x < w; x++, o += 3) {
@@ -366,12 +377,12 @@ int pnm_decode(const uint8_t *d, size_t n, PicSink *s)
 	for (long y = 0; y < h && !rc; y++) {
 		if (kind == 4) {
 			size_t bytes = (w + 7) / 8;
-			if (pos + bytes > n) { rc = -1; break; }
+			if (!span_ok(pos, bytes, n)) { rc = -1; break; }
 			for (long x = 0; x < w; x++) row[x] = d[pos + (x >> 3)] & (0x80 >> (x & 7)) ? 0 : 255;
 			pos += bytes;
 		} else if (kind >= 5) {
 			size_t bytes = (size_t)w * ch * (wide + 1);
-			if (pos + bytes > n) { rc = -1; break; }
+			if (!span_ok(pos, bytes, n)) { rc = -1; break; }
 			for (long i = 0; i < w * ch; i++) {
 				unsigned v = wide ? pic_be16(d + pos + 2 * i) : d[pos + i];
 				row[i] = max == 255 ? v : v >= max ? 255 : v * 255 / max;
@@ -435,8 +446,9 @@ typedef struct {
 	int le;
 } Tiff;
 
-static unsigned t16(const Tiff *t, size_t at) { return at + 2 > t->n ? 0 : t->le ? pic_le16(t->d + at) : pic_be16(t->d + at); }
-static uint32_t t32(const Tiff *t, size_t at) { return at + 4 > t->n ? 0 : t->le ? pic_le32(t->d + at) : pic_be32(t->d + at); }
+/* A field at an offset the file gives, or 0 if it is not all inside. */
+static unsigned t16(const Tiff *t, size_t at) { return !span_ok(at, 2, t->n) ? 0 : t->le ? pic_le16(t->d + at) : pic_be16(t->d + at); }
+static uint32_t t32(const Tiff *t, size_t at) { return !span_ok(at, 4, t->n) ? 0 : t->le ? pic_le32(t->d + at) : pic_be32(t->d + at); }
 
 /* Value number i of the directory entry at e (bytes, shorts or longs). */
 static uint32_t tiff_value(const Tiff *t, size_t e, uint32_t i)
@@ -445,9 +457,12 @@ static uint32_t tiff_value(const Tiff *t, size_t e, uint32_t i)
 	uint32_t count = t32(t, e + 4);
 	int size = type == 3 ? 2 : type == 4 ? 4 : 1;
 	if (i >= count) return 0;
-	size_t at = (uint64_t)count * size <= 4 ? e + 8 : t32(t, e + 8);
-	at += (size_t)i * size;
-	return size == 2 ? t16(t, at) : size == 4 ? t32(t, at) : at < t->n ? t->d[at] : 0;
+	/* Where the values are and which one: both are the file's, and their
+	 * sum does not fit 32 bits. */
+	uint64_t where = ((uint64_t)count * size <= 4 ? e + 8 : t32(t, e + 8)) + (uint64_t)i * size;
+	if (where >= t->n) return 0;
+	size_t at = (size_t)where;
+	return size == 2 ? t16(t, at) : size == 4 ? t32(t, at) : t->d[at];
 }
 
 /* One strip's rows, unpacked as they are asked for. */
@@ -498,7 +513,7 @@ int tiff_decode(const uint8_t *d, size_t n, int page, PicSink *s)
 	/* Count the pictures and find the one asked for. */
 	size_t ifd = 0, at = t32(&t, 4);
 	int pages = 0;
-	while (at && at + 6 <= n && pages < 4096) {
+	while (at && span_ok(at, 6, n) && pages < 4096) {
 		if (pages == page) ifd = at;
 		pages++;
 		unsigned count = t16(&t, at);
@@ -513,7 +528,7 @@ int tiff_decode(const uint8_t *d, size_t n, int page, PicSink *s)
 	unsigned entries = t16(&t, ifd);
 	for (unsigned i = 0; i < entries; i++) {
 		size_t e = ifd + 2 + (size_t)i * 12;
-		if (e + 12 > n) break;
+		if (!span_ok(e, 12, n)) break;
 		uint32_t v = tiff_value(&t, e, 0);
 		switch (t16(&t, e)) {
 		case 256: w = v; break;
@@ -635,9 +650,11 @@ typedef struct {
 	int bad;
 } Rd;
 
+/* Are k more bytes there? The position never passes the end: once it
+ * did, "n - pos" was huge and every later check passed. */
 static int have(Rd *r, size_t k)
 {
-	if (r->bad || k > r->n - r->pos) {
+	if (r->bad || !span_ok(r->pos, k, r->n)) {
 		r->bad = 1;
 		r->pos = r->n;
 		return 0;
@@ -929,14 +946,23 @@ int pict_decode(const uint8_t *d, size_t n, PicSink *s)
 	cv.w = cv.frame.r - cv.frame.l;
 	cv.h = cv.frame.b - cv.frame.t;
 	if (cv.w < 1 || cv.h < 1) return -1;
+	/* The frame's sides are differences of 16-bit numbers, up to 65535.
+	 * Refuse a frame no picture may have before its size is reported or
+	 * a canvas is allocated for it: the bitmaps are written anywhere in
+	 * w x h, so the canvas must really be that large. */
+	if (cv.w > PIC_MAX_SIDE || cv.h > PIC_MAX_SIDE) {
+		s->err = bad_size;
+		return -1;
+	}
 	if (pic_size(s, cv.w, cv.h)) return 0;
-	if (!(cv.px = (uint16_t *)hold(s, (size_t)cv.w * cv.h * 2))) return -1;
-	memset(cv.px, 0xff, (size_t)cv.w * cv.h * 2);
+	size_t held;
+	if (!(cv.px = (uint16_t *)hold(s, cv.w, cv.h, 2, &held))) return -1;
+	memset(cv.px, 0xff, held);
 	int rc = 0;
 	for (long ops = 0; ops < 4000000 && !r.bad; ops++) {
 		unsigned o;
 		if (version == 2) {
-			if (r.pos & 1) r.pos++;
+			if (r.pos & 1) skip(&r, 1);
 			o = r16(&r);
 		} else o = r8(&r);
 		if (r.bad || o == 0xff) break;

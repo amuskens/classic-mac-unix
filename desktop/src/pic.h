@@ -8,8 +8,9 @@
  * memory allowed or is far larger than the place it will be shown.
  * pic_draw scales, turns and dithers it into a window. No floating point.
  *
- * Every file is untrusted: decoders check each length and offset, and a
- * damaged file ends with what was decoded so far.
+ * Every file is untrusted: decoders check each length and offset (with
+ * bounds.h, where the arithmetic cannot wrap in 32 bits), and a damaged
+ * file ends with what was decoded so far.
  */
 #ifndef DESK_PIC_H
 #define DESK_PIC_H

@@ -15,6 +15,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include "bounds.h"
 #include "pic.h"
 
 typedef struct {
@@ -576,7 +577,7 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 	j->transform = -1;
 	int rc = -1, buffered = 0, scans = 0;
 	size_t pos = 2;
-	while (pos + 4 <= n) {
+	while (span_ok(pos, 4, n)) {
 		if (d[pos] != 0xff) { pos++; continue; }
 		unsigned m = d[pos + 1];
 		if (m == 0xff || m == 0) { pos++; continue; }
@@ -620,6 +621,12 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 			j->w = pic_be16(p + 3);
 			j->ncomp = p[5];
 			if ((j->ncomp != 1 && j->ncomp != 3 && j->ncomp != 4) || pn < 6 + 3 * (size_t)j->ncomp || !j->w || !j->h) {
+				j->ncomp = 0;
+				goto done;
+			}
+			/* Before its size is reported, or anything is sized by it. */
+			if (j->w > PIC_MAX_SIDE || j->h > PIC_MAX_SIDE) {
+				s->err = "The picture's size is not valid.";
 				j->ncomp = 0;
 				goto done;
 			}
@@ -681,10 +688,11 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 				j->ah = j->al = 0;
 			} else if (j->ss && ns != 1) goto done;
 			if (!buffered) {
-				/* Every coefficient of the picture at once. */
-				size_t total = 0;
-				for (int i = 0; i < j->ncomp; i++) total += (size_t)j->comp[i].bw * j->comp[i].bh * 64 * sizeof(int16_t);
-				if (total > (size_t)s->max_bytes * 3 + (1 << 20)) {
+				/* Every coefficient of the picture at once: a sum that
+				 * does not fit 32 bits for a large picture. */
+				uint64_t total = 0;
+				for (int i = 0; i < j->ncomp; i++) total += (uint64_t)j->comp[i].bw * j->comp[i].bh * 64 * sizeof(int16_t);
+				if (total > allowance(s->max_bytes, 3)) {
 					s->err = "There is not enough memory to show this progressive JPEG picture.";
 					goto done;
 				}
