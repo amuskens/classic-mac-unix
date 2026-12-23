@@ -137,16 +137,22 @@ void SysErrIdlePoint(M68kRegisters *r)
 	if (ReadMacInt16((uint32)r - 2) & 0x0700)
 		return;			// not at task level (EmulOpTrampoline's saved SR)
 	tried = true;
+	// The trap dispatcher jumps through the table entry itself; patch that.
+	// In an app Mac on QEMU's Quadra 800 GetToolTrapAddress did not return
+	// the entry (the reason is not known), so it is only logged.
+	uint32 orig = ReadMacInt32(SYSERR_ENTRY);
+	if ((orig & 1) || orig < 0x100 || orig >= RAMSize + ROMSize) {
+		fprintf(stderr, "macbox: system errors: trap table entry 0x%x holds 0x%08x; not watched\n",
+		        SYSERR_ENTRY, orig);
+		return;
+	}
 	M68kRegisters q;
 	memset(&q, 0, sizeof q);
 	q.d[0] = 0xa9c9;
 	Execute68kTrap(0xa746, &q);			// GetToolTrapAddress(_SysError)
-	uint32 orig = q.a[0];
-	if (!orig || ReadMacInt32(SYSERR_ENTRY) != orig) {
-		fprintf(stderr, "macbox: system errors: _SysError is not in the trap table at 0x%x; not watched\n",
-		        SYSERR_ENTRY);
-		return;
-	}
+	if (q.a[0] != orig)
+		printf("macbox: system errors: GetToolTrapAddress says 0x%08x, the trap table 0x%08x\n",
+		       q.a[0], orig);
 	if (orig < RAMSize - 2 && ReadMacInt16(orig) == EMUL_OP_SYSERR) {
 		printf("macbox: system errors: watched already (a restored snapshot)\n");
 		return;
