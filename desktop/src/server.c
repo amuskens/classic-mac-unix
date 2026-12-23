@@ -98,6 +98,7 @@ typedef struct Client {
 	int places_mounted;	/* its granted places were mounted when it connected (grants.c) */
 	PlaceAsks asks;		/* a Mac's requests about places: their rate, the user's refusals */
 	int named;		/* its DESK_HELLO came: the name stays */
+	uint32_t file_refused;	/* its file dialog requests that were refused, for the log */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -2119,7 +2120,11 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 		 * at. Checked before anything is mounted or drawn. */
 		int no = memchr(m->name, 0, sizeof m->name) ? place_ask_check(&c->asks, m->name, now_ms()) : EINVAL;
 		if (no == EPERM) {
-			VLOG("places: %s (pid %d) looks into \"%s\" again: the user said no", c->name, c->pid, m->name);
+			/* (it can ask as fast as the socket takes it: a line
+			 * for the 1st, 2nd, 4th... time, like the two below) */
+			if (place_log_due(&c->asks.again))
+				VLOG("places: %s (pid %d) looks into \"%s\" again: the user said no (%u times)",
+				     c->name, c->pid, m->name, c->asks.again);
 			file_answer_to(c, m->id, DESK_FILE_CANCELLED, 0, 0, "");
 			return;
 		}
@@ -2154,7 +2159,9 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 	if (err)
 		why = err == EBUSY ? "busy" : err == ENOENT ? "the shared folder cannot be read" : "malformed";
 	if (why) {
-		LOG("native file dialog for %s (pid %d) refused: %s; the Mac shows its own", c->name, c->pid, why);
+		if (place_log_due(&c->file_refused))
+			LOG("native file dialog for %s (pid %d) refused: %s; the Mac shows its own (%u refused so far)",
+			    c->name, c->pid, why, c->file_refused);
 		if (n == sizeof *m)
 			file_answer_to(c, m->id, DESK_FILE_REFUSED, 0, 0, "");
 	}

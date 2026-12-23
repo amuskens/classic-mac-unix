@@ -72,6 +72,7 @@ typedef struct PlaceAsks {
 	int nrefused;		/* PLACE_MAX + 1: more than can be kept, so every place */
 	char refused[PLACE_MAX][32];	/* the places (Place.name) the user said no to */
 	uint32_t limited;	/* requests over the rate, for the log */
+	uint32_t again;		/* requests for a place the user refused, for the log */
 } PlaceAsks;
 
 /* The Mac asks for the question about the place NAME (at most 31 bytes).
@@ -84,5 +85,10 @@ void place_ask_refused(PlaceAsks *a, const char *name);
  * places (grants_offer: a child of root's for each)? 1 at most once in
  * PLACE_OFFER_MS, and the time is noted. */
 int place_offer_due(PlaceAsks *a, uint32_t now_ms);
+/* Is the next of something a Mac can do as often as it likes worth a line
+ * in the log? Counts it in *N; 1 for the 1st, 2nd, 4th, 8th... The log
+ * is a file in memory (/run), and a line for each would let the Mac fill
+ * it. */
+int place_log_due(uint32_t *n);
 
 #endif

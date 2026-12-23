@@ -126,6 +126,17 @@ int main(void)
 	assert(place_offer_due(&pa, PLACE_OFFER_MS - 1) == 0 && place_offer_due(&pa, PLACE_OFFER_MS) == 1);
 	assert(place_offer_due(&pa, PLACE_OFFER_MS + 1) == 0 && place_offer_due(&pa, 2 * PLACE_OFFER_MS - 1) == 0);
 	assert(place_offer_due(&pa, 2 * PLACE_OFFER_MS) == 1);
+	/* the log: a million requests that are refused write 20 lines, not
+	 * a million, and the count does not start again when it is full */
+	uint32_t count = 0, lines = 0;
+	for (int i = 1; i <= 1000000; i++) {
+		int due = place_log_due(&count);
+		assert(due == (i == 1 || i == 2 || i == 4 || (i >= 8 && !(i & (i - 1)))) && count == (uint32_t)i);
+		lines += due;
+	}
+	assert(lines == 20);
+	count = UINT32_MAX - 1;
+	assert(!place_log_due(&count) && count == UINT32_MAX && !place_log_due(&count) && count == UINT32_MAX);
 
 	snprintf(text, sizeof text, "rm -rf %s", dir);
 	system(text);

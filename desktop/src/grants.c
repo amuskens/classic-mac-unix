@@ -159,6 +159,13 @@ int place_offer_due(PlaceAsks *a, uint32_t now_ms)
 	return 1;
 }
 
+int place_log_due(uint32_t *n)
+{
+	if (*n != UINT32_MAX)
+		++*n;
+	return !(*n & (*n - 1));
+}
+
 /* ---------------------------------------------------------------- places */
 
 int places_list(const char *home, Place *out, int max)
