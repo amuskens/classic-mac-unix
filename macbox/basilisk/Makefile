@@ -21,7 +21,7 @@ UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix 
 # clip_dummy is replaced by the shared clipboard in rtb_macbox (Remote Toolbox)
 DUMMY  = scsi_dummy serial_dummy
 LOCAL  = audio_macbox main_macbox video_fbdev net_macbox pty_macbox rtb_macbox print_macbox video_desk crash_macbox pvsr_macbox \
-         snapshot_macbox snapshot_format disk_overlay nubus_pt appmac_macbox opendoc_macbox qdprobe_macbox sf_macbox
+         snapshot_macbox snapshot_format disk_overlay nubus_pt appmac_macbox opendoc_macbox qdprobe_macbox sf_macbox syserr_macbox
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
@@ -100,6 +100,7 @@ host-test: $(OBJ)/test_host_fpu $(OBJ)/test_fast_tp $(OBJ)/test_desk_busy
 	$(OBJ)/test_host_fpu
 	$(OBJ)/test_fast_tp
 	$(OBJ)/test_desk_busy
+	sh ../test_crash_cause.sh ../../rootfs/usr/sbin/macbox-crash-cause
 $(OBJ)/test_fast_tp: test_fast_tp.c fast_tp.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_fast_tp.c
