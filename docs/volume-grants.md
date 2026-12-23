@@ -131,6 +131,12 @@ the user allows it, and answers. ExtFS then opens the folder again.
   (`PLACE_ASK_N`, `PLACE_ASK_MS`); the rest are refused without a
   question and may be made again later. Requests refused for the two
   reasons above do not count.
+* A Mac can make requests that are refused as fast as its socket takes
+  them, and the desktop's log is a file in memory (`/run/desk/desk.log`).
+  So the log gets a line for the 1st, 2nd, 4th, 8th... of them from one
+  Mac, with the count, and not one for each (`place_log_due`): for a
+  place the user refused, for requests over the rate, and for any
+  request for a dialog that is refused.
 * The request names only the folder. The desktop looks the name up in
   its own list of places, so a Mac cannot ask for anything that list does
   not hold, and the text of the question is the desktop's.
@@ -152,16 +158,30 @@ for the Mac must not answer it (`fdlg_event` in `filedialog.c`):
   other key do nothing, on whichever button a click left the focus.
 * **Allow is a click**: the mouse button pressed and let go on Allow,
   both while the question is up.
-* **Nothing counts in the first second** (`FDLG_ARM_MS`), neither a key
-  nor a click, counted from when the question is drawn to the time of
-  the event. Where the input device stamps its events with the kernel's
-  clock (`EVIOCSCLOCKID`, the usual case), that is the time the key went
-  down, so a key pressed before the question came does not count however
-  late the desktop reads it. A press in the first second is dropped, so
-  letting go after it does nothing.
-* A key or a click that goes to the Mac's window while the question is
-  up is not passed on to the Mac and does not answer: it brings the
-  question to the front.
+* **Nothing counts until the question has been on the screen for a
+  second** (`FDLG_ARM_MS`), neither a key nor a click. The second ends at
+  the time of the event. Where the input device stamps its events with
+  the kernel's clock (`EVIOCSCLOCKID`, the usual case), that is the time
+  the key went down, so a key pressed before the question came does not
+  count however late the desktop reads it. A press in that second is
+  dropped, so letting go after it does nothing.
+* The second starts when the question can be seen, not when the Mac
+  asked: when its window has zoomed open (about 0.2 s after the request,
+  with the desktop's effects on).
+* **The second starts again whenever the question comes back to the
+  screen.** A click in the Mac's window, beside the question, puts that
+  window in front, and the question, which is smaller, is then hidden
+  behind it. A key or a click that goes to the Mac's window while the
+  question is up is not passed on to the Mac and does not answer: it
+  brings the question to the front. Without a new second, the click
+  after that would land on a question the user has not looked at, where
+  the Mac had drawn something to click on. The same holds after the
+  overview of all windows, after a private panel (the login panel, Force
+  Quit) and after the screen was dark, where the first click only wakes
+  it. A press on Allow that was held meanwhile is forgotten.
+  The window manager says since when a window has been in front with its
+  picture on the screen (`wm_shown_since` in `wm.c`); it looks before
+  each input event and each tick.
 
 This holds for the question in the desktop's own Open and Save dialog as
 well. There Don't Allow goes back to the dialog, and is not kept: the
@@ -210,9 +230,15 @@ key has (`mount_granted_places` in `server.c`).
   marked as a Mac's name, at most 20 printable ASCII characters, without
   quotation marks. The desktop takes a client's name from its first
   `DESK_HELLO` only, before its first window, and drops control
-  characters from it. A name that would not fit on the question's line
-  is left out ("Allow this Mac to use ..."), so that it cannot push the
-  place out of the box.
+  characters from it.
+* Nothing in the question runs off the edge of the box, where the user
+  could not tell what is missing (`fdlg_question`). The question is on
+  one line if it fits in the 260 pixels there are. Otherwise the place
+  has the second line: `Allow the Mac "Finder" to use` /
+  `"Backup Disk 2026"?`. A name of the Mac's too long even for that
+  first line is left out ("Allow this Mac to use"). A place's name too
+  long for the second line (31 wide letters) ends in three dots, before
+  the closing mark and the question mark.
 * Browsing a place in the dialog needs no grant: the desktop lists
   folders as the user, as it does in the shared folder. Only the answer
   to the application does.
@@ -242,7 +268,17 @@ key has (`mount_granted_places` in `server.c`).
   for that reason; a user without a mouse cannot allow a place.
 * **The first second shows nothing.** Allow is not dimmed while the
   question does not yet take an answer; a click in that time does
-  nothing and must be made again.
+  nothing and must be made again. That is also so each time the question
+  comes back to the screen.
+* **The Mac's window can still be put in front of the question**, by a
+  click in it; the next click or key in the Mac brings the question
+  back. A dialog is not kept above its owner's window by the window
+  manager.
+* **A user who keeps clicking on one spot for more than a second**
+  allows a place if the Mac drew its target where Allow comes to be:
+  the clicks of the first second do nothing, the question is in view for
+  that second, and the next click is on Allow. The question asks no more
+  than a click on Allow after a second in view.
 * **A private MacBox is still named by its application's file name**,
   which whoever made the application chose. It is marked as a Mac's name
   and cannot be changed while the Mac runs, but a program called
@@ -250,7 +286,8 @@ key has (`mount_granted_places` in `server.c`).
 * **Requests for Open and Save dialogs are not rate-limited.** A Mac in
   front can ask for a dialog and take the request back, over and over.
   Each one costs the desktop a child process (the user's, to list the
-  folder) and a window. Root's mount work is limited as said above.
+  folder), a window and a line in the log. Root's mount work is limited
+  as said above.
 * **An input device without the kernel's clock** has its events stamped
   when the desktop reads them. A key pressed before the question came,
   and read more than a second after, would then count: as Don't Allow at
@@ -277,10 +314,17 @@ key has (`mount_granted_places` in `server.c`).
   Allow, a place that cannot be mounted, the Mac's path in the answer and
   the history, Save at the top of Home and on a read-only disk, malformed
   places; for the question: no key allows, Return refuses, nothing
-  counts in the first second or from before it, a press that came too
-  early, the platform is told of the user's refusal and of nothing else,
-  a name too long for the line). What `server.c` does with these (the
-  order in `file_ask`, one `DESK_HELLO`) is not reached by a host test.
+  counts in the first second or from before it, also when it is read
+  five seconds late, a press that came too early, the platform is told
+  of the user's refusal and of nothing else, the question's words for
+  names of every length). With the mouse through the window manager
+  (`wm_button`, and a `plat_event` like the server's): a click in the
+  Mac's window hides the question, the next brings it back and the one
+  after it does not allow; the second counts from when the window has
+  zoomed open; no answer just after a private panel, a dark screen or
+  the overview. `test_grants` also has the thinning of the log. What
+  `server.c` does with these (the order in `file_ask`, one `DESK_HELLO`,
+  which lines are thinned) is not reached by a host test.
 * `mountgrant-probe` on the target, as root: the kernel behaviour.
 * `tools/desktop/file-dialog-test.py` in QEMU: SF Probe opens
   `~/Documents/Paper.txt` through the dialog after Allow, reads it, saves a
