@@ -1258,6 +1258,327 @@ static void test_browse(const char *pages)
 	web_close(&web);
 }
 
+/* An event as the application handles it: what web_event did not draw
+ * (an empty damage) is drawn whole. */
+static int present(int kind, int x, int y, int code, int mods, int ch)
+{
+	struct desk_event e = { .kind = kind, .x = x, .y = y, .code = code, .mods = mods, .value = kind == DESK_EV_KEY, .ch = ch };
+	Rect damage;
+	int flags = web_event(&web, &surf, &e, &damage);
+	if (flags & WEB_REDRAW && rect_empty(damage)) web_draw(&web, &surf);
+	return flags;
+}
+
+/* Does the window equal one drawn afresh? */
+static int as_drawn(void)
+{
+	static uint8_t now[SW * SH];
+	memcpy(now, pix, sizeof pix);
+	web_draw(&web, &surf);
+	return !memcmp(now, pix, sizeof pix);
+}
+
+/* Is every piece of text in view drawn inverted in `on` against `off`? */
+static int all_inverted(const uint8_t *off, const uint8_t *on, int *pieces)
+{
+	int view = web.h - WEB_TOOLBAR_H - WEB_STATUS_H, bad = 0;
+	*pieces = 0;
+	for (int i = 0; i < web.lay.n_frags; i++) {
+		const WebFrag *f = &web.lay.frags[i];
+		const WebItem *it = &web.doc.items[f->item];
+		if (f->asc < 0 || it->kind != WI_TEXT || !f->len || f->w < 2) continue;
+		if (f->y < web.sy || f->y + f->h > web.sy + view || f->x + f->w > web.w - WEB_BAR) continue;
+		int x = f->x + f->w / 2, y = WEB_TOOLBAR_H + f->y - web.sy + f->h / 2;
+		(*pieces)++;
+		if (on[y * SW + x] != (off[y * SW + x] ^ 0xff)) bad++;
+	}
+	return !bad;
+}
+
+static void select_all(void)
+{
+	struct desk_event all = { .kind = DESK_EV_MENU, .code = F_ALL };
+	Rect damage;
+	web_event(&web, &surf, &all, &damage);
+}
+
+/* Show a page made here as if it had come from the network. */
+static int arrive(const char *url, const char *html, int partial)
+{
+	web_open(&web, url);
+	return web_page(&web, url, "text/html", strdup(html), strlen(html), partial);
+}
+
+static unsigned djb2(const char *s)
+{
+	unsigned h = 5381;
+	for (; *s; s++) h = h * 33 + (unsigned char)*s;
+	return h & 0xffffff;
+}
+
+/* Selecting and copying at the edges: long pages, crowded views, style
+ * sheets that come late, the fields while they do. */
+static void test_select_edges(void)
+{
+	static uint8_t off[SW * SH], on[SW * SH];
+	int pieces, x, y;
+	surface_init(&surf, pix, W, H, SW);
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+
+	/* More text than the clipboard holds: Copy takes what fits. */
+	size_t cap = 3200 * 40 + 64, k = 0;
+	char *big = malloc(cap);
+	for (int i = 0; i < 3200; i++) k += (size_t)snprintf(big + k, cap - k, "<p>Paragraph %d of the long page.", i);
+	arrive("http://long.test/", big, 0);
+	free(big);
+	select_all();
+	size_t n = 0;
+	char *t = web_copy(&web, &n);
+	CHECK(t && n > 60000 && n <= DESK_CLIP_MSG_MAX - 4096 && !memcmp(t, "Paragraph 0 ", 12), "a long page copied: %zu bytes", n);
+	free(t);
+
+	/* One table cell holding the page, as old sites have it: a row is
+	 * one tall line, and its pieces below and above the view do not
+	 * crowd out those in it. */
+	cap = 200 * 120 + 64, k = 0;
+	big = malloc(cap);
+	k += (size_t)snprintf(big + k, cap - k, "<table><tr><td>");
+	for (int i = 0; i < 200; i++) k += (size_t)snprintf(big + k, cap - k, "<p>Paragraph %d in a cell, with <b>bold</b> words and <i>more</i> of it.", i);
+	snprintf(big + k, cap - k, "</table>");
+	arrive("http://table.test/", big, 0);
+	free(big);
+	CHECK(web.lay.n_lines < 10 && web.lay.n_frags > 400, "the page is one tall row: %d lines, %d pieces", web.lay.n_lines, web.lay.n_frags);
+	web.sy = web.lay.height / 2;
+	web_draw(&web, &surf);
+	memcpy(off, pix, sizeof pix);
+	select_all();
+	web_draw(&web, &surf);
+	memcpy(on, pix, sizeof pix);
+	CHECK(all_inverted(off, on, &pieces) && pieces > 20, "Select All in a tall row is drawn: %d pieces", pieces);
+	Rect r[8];
+	int got = web_layout_range(&web.lay, &web.doc, 0, web.doc.pool_n, web.sy, web.sy + 40, r, 8);
+	int outside = 0;
+	for (int i = 0; i < got; i++) outside += r[i].y1 <= web.sy || r[i].y0 >= web.sy + 40;
+	CHECK(got > 0 && !outside, "web_layout_range keeps to the band: %d, %d outside", got, outside);
+	/* a drag that runs off the bottom, so the page scrolls under it */
+	present(DESK_EV_KEY, 0, 0, 102, 0, 0);	/* Home */
+	const WebFrag *f = frag_with(&web.lay, &web.doc, "Paragraph 0 ");
+	CHECK(f != NULL, "the first paragraph");
+	if (f) {
+		x = f->x + 3;
+		y = WEB_TOOLBAR_H + f->y + 4;
+		present(DESK_EV_MOUSE_DOWN, x, y, 0, 0, 0);
+		for (int i = 0; i < 40; i++) present(DESK_EV_MOUSE_MOVE, x + 100, H - WEB_STATUS_H + 4, 0, 0, 0);
+		present(DESK_EV_MOUSE_UP, x + 100, H - WEB_STATUS_H + 4, 0, 0, 0);
+		CHECK(web.sy >= 1000 && web.sel_a != web.sel_b, "the drag scrolled: %d", web.sy);
+		CHECK(as_drawn(), "a drag that scrolls a tall row equals a redraw");
+	}
+
+	/* A view crowded with links: more pieces than one call returns. */
+	cap = 1500 * 24 + 64, k = 0;
+	big = malloc(cap);
+	for (int i = 0; i < 1500; i++) k += (size_t)snprintf(big + k, cap - k, "<a href=/%d>w%d</a> ", i, i % 10);
+	arrive("http://links.test/", big, 0);
+	free(big);
+	web_draw(&web, &surf);
+	memcpy(off, pix, sizeof pix);
+	select_all();
+	web_draw(&web, &surf);
+	memcpy(on, pix, sizeof pix);
+	CHECK(all_inverted(off, on, &pieces) && pieces > 400, "Select All among many links is drawn: %d pieces", pieces);
+	/* a drag from the bottom corner, off the links, up across them all */
+	present(DESK_EV_MOUSE_DOWN, W - WEB_BAR - 2, H - WEB_STATUS_H - 2, 0, 0, 0);
+	present(DESK_EV_MOUSE_MOVE, W / 2, WEB_TOOLBAR_H + 40, 0, 0, 0);
+	present(DESK_EV_MOUSE_MOVE, 2, WEB_TOOLBAR_H + 2, 0, 0, 0);
+	present(DESK_EV_MOUSE_UP, 2, WEB_TOOLBAR_H + 2, 0, 0, 0);
+	CHECK(web.sel_a != web.sel_b && as_drawn(), "a drag across many links equals a redraw");
+
+	/* A link pressed inside the selection shows the press. */
+	present(DESK_EV_KEY, 0, 0, 102, 0, 0);
+	CHECK(where(0, -1, &x, &y), "the first link");
+	web.sel_a = web.sel_b = 0;
+	web_draw(&web, &surf);
+	memcpy(off, pix, sizeof pix);
+	select_all();
+	present(DESK_EV_MOUSE_DOWN, x, y, 0, 0, 0);
+	CHECK(web.press_link == 0 && web.sel_a == web.sel_b, "pressing a link takes the selection away");
+	CHECK(pix[y * SW + x] == (off[y * SW + x] ^ 0xff), "the pressed link is drawn pressed");
+	send(DESK_EV_DEACTIVATE, 0, 0, 0, 0, 0, 0);
+
+	/* The find field and the address are drawn as they change. */
+	web_draw(&web, &surf);
+	present(DESK_EV_KEY, 0, 0, 33, DESK_MOD_META, 0);	/* Command-F */
+	present(DESK_EV_KEY, 0, 0, 0, 0, 'w');
+	present(DESK_EV_KEY, 0, 0, 0, 0, '1');
+	present(DESK_EV_KEY, 0, 0, 102, 0, 0);	/* Home */
+	CHECK(web.caret == 0 && as_drawn(), "Home in the find field is drawn");
+	present(DESK_EV_KEY, 0, 0, 106, 0, 0);	/* Right */
+	CHECK(web.caret == 1 && as_drawn(), "Right in the find field is drawn");
+	present(DESK_EV_KEY, 0, 0, 1, 0, 0);	/* Esc */
+	present(DESK_EV_KEY, 0, 0, 38, DESK_MOD_META, 0);	/* Command-L */
+	present(DESK_EV_KEY, 0, 0, 0, 0, 'q');
+	CHECK(!strcmp(web.addr, "q") && as_drawn(), "typing in the address is drawn");
+	present(DESK_EV_KEY, 0, 0, 105, 0, 0);	/* Left */
+	CHECK(web.caret == 0 && as_drawn(), "Left in the address is drawn");
+	present(DESK_EV_KEY, 0, 0, 1, 0, 0);
+
+	/* Style sheets that come after something was found. */
+	static const char styled[] = "<link rel=stylesheet href=s.css><p class=x>Cookie banner text that a sheet hides</p>"
+				     "<p>Target words to copy</p>";
+	arrive("http://styled.test/", styled, 0);
+	char url[WEB_URL_MAX];
+	int sheet = web_next_sheet(&web, url, sizeof url);
+	CHECK(sheet == 0, "the sheet is wanted");
+	key(33, DESK_MOD_META);
+	type("Target words");
+	CHECK(web.sel_b - web.sel_a == 12 && !strncmp(web.doc.pool + web.sel_a, "Target words", 12), "found before the sheet");
+	web_sheet(&web, sheet, ".x{display:none}", 16);
+	CHECK(web.sel_a == web.sel_b, "the sheet takes the selection away: %u..%u", web.sel_a, web.sel_b);
+	CHECK(web.focus == -2 && !strcmp(web.find, "Target words"), "the find field stays open: %d", web.focus);
+	type(" to");
+	CHECK(!strcmp(web.find, "Target words to"), "and takes what is typed: %s", web.find);
+	key(1, 0);	/* Esc */
+	t = copied();
+	CHECK(!strcmp(t, "Target words to"), "found in the page as it is now: %s", t);
+	free(t);
+	/* Command-L, then a sheet: the address field stays too */
+	arrive("http://styled.test/2", "<link rel=stylesheet href=t.css><p class=x>Hidden</p><p>Shown", 0);
+	sheet = web_next_sheet(&web, url, sizeof url);
+	CHECK(sheet == 0, "another sheet is wanted");
+	key(38, DESK_MOD_META);
+	web_sheet(&web, sheet, ".x{display:none}", 16);
+	CHECK(web.focus == -1, "the address stays open: %d", web.focus);
+	key(1, 0);
+	web_close(&web);
+}
+
+/* Bookmarks, the source and files, from pages that may not be trusted. */
+static void test_files_edges(void)
+{
+	char name[96], url[WEB_URL_MAX];
+	size_t n;
+	int flags, x, y;
+	surface_init(&surf, pix, W, H, SW);
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+
+	/* A file edited by hand, without a newline at its end. */
+	web_set_bookmarks(&web, "http://a.test/\tA", 16);
+	CHECK(!strcmp(web_bookmarks(&web), "http://a.test/\tA\n"), "the last line: %s", web_bookmarks(&web));
+	/* A line without a title is listed by its address. */
+	web_set_bookmarks(&web, "http://bbbb.test/\tB\nhttp://a.test/\t\nhttp://c.test/\tC\n", 52);
+	web_open(&web, "about:bookmarks");
+	int a = link_named("http://a.test/"), named = 0;
+	for (int i = 0; i < web.doc.n_items; i++) {
+		const WebItem *it = &web.doc.items[i];
+		if (it->link == a && it->kind == WI_TEXT && it->len == 14 && !memcmp(web.doc.pool + it->text, "http://a.test/", 14)) named = 1;
+	}
+	CHECK(a >= 0 && named, "a bookmark without a title shows its address");
+
+	/* Many bookmarks, and titles that grow when written in HTML: the
+	 * pages hold them all and say how long they are. */
+	size_t cap = 220 * 40, k = 0;
+	char *marks = malloc(cap);
+	for (int i = 0; i < 200; i++) k += (size_t)snprintf(marks + k, cap - k, "http://a%d.co/\tx\n", i);
+	web_set_bookmarks(&web, marks, k);
+	free(marks);
+	web_open(&web, "about:bookmarks");
+	const WebEntry *e = &web.hist[web.hist_at];
+	int removes = 0;
+	for (int i = 0; i < web.doc.n_links; i++) removes += strstr(web_str(&web.doc, web.doc.links[i]), "remove=") != NULL;
+	CHECK(e->body && e->n == strlen(e->body) && removes == 200, "about:bookmarks holds 200: %d, %zu", removes, e->n);
+	web_set_bookmarks(&web, "", 0);
+	char quotes[700];
+	k = (size_t)snprintf(quotes, sizeof quotes, "<title>");
+	for (int i = 0; i < 95; i++) k += (size_t)snprintf(quotes + k, sizeof quotes - k, "&quot;");
+	snprintf(quotes + k, sizeof quotes - k, "</title><p>quoted");
+	arrive("http://e.test/?&&&&&&&&&&&&&&&&&&&&", quotes, 0);
+	flags = key(32, DESK_MOD_META);	/* Command-D */
+	CHECK(flags & WEB_BOOKMARKS, "a title of quotes bookmarked");
+	web_open(&web, "about:home");
+	e = &web.hist[web.hist_at];
+	CHECK(e->body && e->n == strlen(e->body) && strstr(all_text(&web.doc), "Project Gutenberg"), "about:home holds it all: %zu", e->n);
+	web_open(&web, "about:bookmarks");
+	e = &web.hist[web.hist_at];
+	CHECK(e->body && e->n == strlen(e->body) && strstr(all_text(&web.doc), "They are kept"), "about:bookmarks too: %zu", e->n);
+
+	/* A page without a title is bookmarked under its address. */
+	web_set_bookmarks(&web, "", 0);
+	arrive("http://untitled.test/", "<p>No title here.", 0);
+	flags = key(32, DESK_MOD_META);
+	CHECK(flags & WEB_BOOKMARKS && !strcmp(web_bookmarks(&web), "http://untitled.test/\n") && strstr(web.status, "untitled.test"),
+	      "untitled: %s / %s", web_bookmarks(&web), web.status);
+
+	/* A bookmarked file opens from the bookmarks and from the home page. */
+	web_set_bookmarks(&web, "file:///tmp/x.html\tX\n", 21);
+	web_open(&web, "about:bookmarks");
+	CHECK(where(link_named("file:///tmp/x.html"), -1, &x, &y), "the file's bookmark");
+	flags = click(x, y);
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, "file:///tmp/x.html"), "a file opens from the bookmarks: %s", web.status);
+	web_stopped(&web);
+	web_open(&web, "about:home");
+	CHECK(where(link_named("file:///tmp/x.html"), -1, &x, &y), "the file on the home page");
+	flags = click(x, y);
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, "file:///tmp/x.html"), "and from the home page: %s", web.status);
+	web_stopped(&web);
+
+	/* A page from the network may not reach a file, nor its source, by a
+	 * link or a refresh. */
+	arrive("http://evil.test/", "<a href='view-source:file:///etc/passwd'>source</a>", 0);
+	CHECK(where(link_named("view-source:file:///etc/passwd"), -1, &x, &y), "the source link");
+	flags = click(x, y);
+	CHECK(!(flags & WEB_GO) && strstr(web.status, "may not"), "view-source:file: from http is refused: %s", web.status);
+	flags = arrive("http://evil.test/r", "<meta http-equiv=refresh content='0; url=view-source:file:///etc/passwd'>", 0);
+	CHECK(!(flags & WEB_GO) && !web.loading && strstr(web.status, "may not"), "a refresh to a file's source is refused: %s", web.req.url);
+	flags = arrive("http://evil.test/r2", "<meta http-equiv=refresh content='0; url=file:///etc/passwd'>", 0);
+	CHECK(!(flags & WEB_GO) && !web.loading, "a refresh to a file is refused: %s", web.req.url);
+	/* a file may open its own source */
+	flags = arrive("file:///tmp/a.html", "<a href='view-source:file:///tmp/a.html'>me</a>", 0);
+	CHECK(where(link_named("view-source:file:///tmp/a.html"), -1, &x, &y), "a file's own source link");
+	flags = click(x, y);
+	CHECK(!(flags & WEB_GO) && !strcmp(web.url, "view-source:file:///tmp/a.html"), "a file shows its source: %s", web.url);
+
+	/* Nor may it remove a bookmark. */
+	web_set_bookmarks(&web, "http://a.test/\tA\n", 17);
+	char page[300];
+	snprintf(page, sizeof page, "<meta http-equiv=refresh content='0; url=about:bookmarks?remove=0-%x'>", djb2("http://a.test/"));
+	flags = arrive("http://evil.test/m", page, 0);
+	CHECK(!(flags & WEB_BOOKMARKS) && strstr(web_bookmarks(&web), "http://a.test/"), "a refresh removes no bookmark");
+	snprintf(page, sizeof page, "<a href='about:bookmarks?remove=0-%x'>free prize</a>", djb2("http://a.test/"));
+	arrive("http://evil.test/l", page, 0);
+	CHECK(where(0, -1, &x, &y), "the removing link");
+	flags = click(x, y);
+	CHECK(!(flags & WEB_BOOKMARKS) && strstr(web_bookmarks(&web), "http://a.test/"), "nor does a link");
+	snprintf(url, sizeof url, "about:bookmarks?remove=0-%x", djb2("http://a.test/"));
+	CHECK(!strcmp(web.url, "about:bookmarks"), "on the bookmarks now");
+	flags = web_open(&web, url);
+	CHECK(flags & WEB_BOOKMARKS && !*web_bookmarks(&web), "the list's own link does");
+
+	/* A source asked for, then something else: that is shown as it is. */
+	flags = web_open(&web, "view-source:http://a.test/");
+	CHECK(flags & WEB_GO && web.req.source, "a source to fetch");
+	flags = web_open(&web, "http://b.test/");
+	CHECK(flags & WEB_GO && !web.req.source, "another address given up the source");
+	web_page(&web, "http://b.test/", "text/html", strdup("<p>b"), 4, 0);
+	CHECK(!strcmp(web.url, "http://b.test/") && web.doc.kind == 1, "the next page is a page: %s", web.url);
+	web_open(&web, "view-source:http://a.test/");
+	web_stopped(&web);
+	CHECK(!web.req.source, "stopped");
+	arrive("http://c.test/", "<p>c", 0);
+	CHECK(!strcmp(web.url, "http://c.test/") && web.doc.kind == 1, "after a stop too: %s", web.url);
+
+	/* A source cut short is not saved, fetched or in hand. */
+	web_open(&web, "view-source:http://big.test/a.zip");
+	web_page(&web, "http://big.test/a.zip", "application/zip", strdup("PK\3\4"), 4, 1);
+	CHECK(!web_saved(&web, &n, name, sizeof name) && strstr(web.status, "Only part"), "a fetched source cut short");
+	arrive("http://big.test/b.html", "<p>cut", 1);
+	key(22, DESK_MOD_META);	/* Command-U */
+	CHECK(!strcmp(web.url, "view-source:http://big.test/b.html"), "the source in hand: %s", web.url);
+	CHECK(!web_saved(&web, &n, name, sizeof name), "a source in hand cut short");
+	web_close(&web);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3) return 2;
@@ -1274,6 +1595,8 @@ int main(int argc, char **argv)
 	test_garbage(argv[1]);
 	test_view(argv[1], argv[2]);
 	test_browse(argv[1]);
+	test_select_edges();
+	test_files_edges();
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;

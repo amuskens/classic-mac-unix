@@ -1119,6 +1119,8 @@ int web_layout_range(const WebLayout *l, const WebDoc *d, uint32_t from, uint32_
 		for (int k = (int)l->lines[i].first; k < line_end(l, i); k++) {
 			const WebFrag *f = &l->frags[k];
 			if (f->asc < 0 || f->item >= (uint32_t)d->n_items || d->items[f->item].kind != WI_TEXT) continue;
+			/* a table's row is one tall line: only what is in the band counts */
+			if (f->y + f->h <= y0 || f->y >= y1) continue;
 			uint32_t a = f->text, b = f->text + f->len;
 			if (b > d->pool_n || b <= from || a >= to) continue;
 			uint32_t s = from > a ? from : a, e = to < b ? to : b;
