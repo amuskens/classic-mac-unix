@@ -45,7 +45,7 @@ static const char home_page[] =
 	"sheets give. It runs no scripts, so pages that are built by a script stay empty.</p>"
 	"<p><b>Keys:</b> Command-L address, Command-R reload, Command-[ back, Command-] forward, "
 	"Command-F find, Command-G find again, Command-D bookmark the page, Command-B bookmarks, "
-	"Command-U the page's source, Command-S save in Downloads. "
+	"Command-U the page's source, Command-S save in Downloads/Expedition. "
 	"Space and the arrows scroll, Esc stops. Drag across text to select it.</p>";
 
 /* ------------------------------------------------------------ geometry */
