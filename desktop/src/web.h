@@ -7,6 +7,7 @@
  * items into lines as wide as the window and draws them; web_css.c reads
  * style sheets and tells the reader how each element looks; web.c is the
  * window's contents: the toolbar, the address, scrolling, links, history.
+ * web_reader.c holds what the reader view and lean fetching go by.
  * web_app.c is the application, and web_fetch.c runs the helper that does
  * the network's work (tools/expedition/fetch.c: libcurl and Mbed TLS).
  *
@@ -90,7 +91,10 @@ static inline int web_lum(int c)
 	return (desk_palette[c][0] * 299 + desk_palette[c][1] * 587 + desk_palette[c][2] * 114) / 1000;
 }
 
-enum { WIMG_WAIT, WIMG_OK, WIMG_BAD };
+enum {
+	WIMG_WAIT, WIMG_OK, WIMG_BAD,
+	WIMG_OFF	/* not fetched because pictures are off: a click fetches it */
+};
 typedef struct {
 	uint32_t src, alt;	/* pool strings: UTF-8 address, MacRoman text */
 	int16_t attr_w, attr_h;	/* what the page says, or 0 */
@@ -143,6 +147,9 @@ typedef struct {
 	int kind;		/* web_content_kind of the reply */
 	int partial;		/* the page was longer than the memory allowed */
 	long used, max;		/* bytes */
+	uint8_t reader;		/* the reader view: 1 this is it, 2 it left too little, so this is the whole page */
+	uint8_t read_as;	/* how far the reader view went: 2 the page's main part, 1 the page without furniture, 0 all of it */
+	uint8_t scripted;	/* the page is built by scripts: a notice at its top offers FrogFind */
 } WebDoc;
 
 /* Style sheets fetched for pages, kept by address for the next page of the
@@ -156,6 +163,11 @@ typedef struct {
 	long max;		/* bytes for all of them */
 	int width;		/* the window's, for @media */
 	int off;		/* show pages without their style sheets */
+	/* How the window reads its pages, which web_parse learns with the
+	 * sheets. */
+	int reader;		/* the reader view: leave the page's furniture out */
+	int read_as;		/* 0, or for the page in hand read again: 1 + its WebDoc.read_as, to begin there */
+	int no_pics;		/* pictures are off: they wait for a click (WIMG_OFF) */
 } WebStyles;
 struct CssSheet *web_styles_find(WebStyles *ws, const char *url);
 /* Keep a sheet (read from data, or NULL: it could not be had). */
@@ -176,6 +188,30 @@ int web_content_kind(const char *type, const char *body, size_t n, const char *u
  * field). Writes the address to go to; *post is the body to send, to
  * free, or NULL. 0, or -1 if the form cannot be sent. */
 int web_form_submit(const WebDoc *d, int form, int by, char *url, size_t size, char **post);
+/* ------------------------------- reading and fetching (web_reader.c) */
+
+/* Does a class or an id (names parted by blanks) say that its element is
+ * furniture of the page and not what the page is about: a menu, a side
+ * bar, a footer, a cookie notice, advertising? */
+int web_furniture(const char *names, size_t n);
+/* 1 if the text of a short page (lower case) says that it needs scripts. */
+int web_wants_scripts(const char *text);
+/* 1 for the address of a picture that is only there to count readers. */
+int web_tracker(const char *src);
+/* 1 if two addresses belong to one site: their hosts end in the same
+ * registered name, which is the last two labels, or one more under a
+ * two-letter country's co, com, org, ac and the like (example.co.uk) and
+ * under the commonest hosts that give their users names (a.github.io).
+ * An approximation: there is no list of public suffixes here. */
+int web_same_site(const char *a, const char *b);
+/* The address of FrogFind's reader for a page: WEB_FROGFIND_READ after
+ * the page's own scheme, then the page's address without a name and
+ * password. 0, or -1 for a page FrogFind could not fetch (a file, a host
+ * that is a number or of the local network), FrogFind's own, or one whose
+ * address is too long. */
+int web_frogfind(const char *url, char *out, size_t size);
+#define WEB_FROGFIND_READ "://frogfind.com/read?a="
+
 /* The application: deskweb [ADDRESS or FILE] */
 int desk_web_main(int argc, char **argv);
 int web_html_selfcheck(void);
@@ -305,7 +341,8 @@ enum {
 	WEB_PASTE = 32,		/* call web_paste with the clipboard's text */
 	WEB_IMAGES = 64,	/* pictures may be wanted: ask web_next_image */
 	WEB_SAVE = 128,		/* save web_saved in Downloads */
-	WEB_BOOKMARKS = 256	/* the bookmarks changed: keep web_bookmarks */
+	WEB_BOOKMARKS = 256,	/* the bookmarks changed: keep web_bookmarks */
+	WEB_PREFS = 512		/* the preferences changed: keep web_prefs */
 };
 
 /* A paragraph for the top of the home page, or NULL: the application's
@@ -348,6 +385,17 @@ const char *web_title(const Web *w);
  * out after WEB_BOOKMARKS. */
 void web_set_bookmarks(Web *w, const char *text, size_t n);
 const char *web_bookmarks(const Web *w);
+/* Preferences, kept the same way after WEB_PREFS: lines of a name and a
+ * value ("pictures off"). web_prefs writes them and returns the length. */
+void web_set_prefs(Web *w, const char *text, size_t n);
+size_t web_prefs(const Web *w, char *out, size_t size);
+/* What the status line shows. */
+const char *web_status(const Web *w);
+/* 1 if a picture or style sheet at url may be fetched with the cookies:
+ * it is of the site of the page in view (web_same_site). That holds for
+ * the address asked for; where the server sends the fetch on to another
+ * host it is asked again (WEB_COOKIES_HOST). */
+int web_wants_cookies(const Web *w, const char *url);
 /* web_init made the home page before the application could read the
  * bookmarks or set web_home_notice (it confines itself in between). Make
  * it again where it stands, if it is the page in view and no other page
@@ -369,13 +417,21 @@ typedef struct {
 	int status;		/* HTTP status */
 	int done, truncated;
 	char url[WEB_URL_MAX];	/* where the reply came from, after redirections */
+	char moved[WEB_URL_MAX];	/* WEB_COOKIES_HOST: the address on another host that it was sent on to, not fetched */
 	char type[64];
 	char stage[96];		/* what the helper is doing, for the status line */
 	char error[400];
 } WebFetch;
 
+/* Which cookies a fetch has. */
+enum {
+	WEB_NO_COOKIES,		/* none sent and none kept: the cookie jar is left out */
+	WEB_COOKIES,		/* the jar, wherever the address leads: a page, or what a form sends */
+	WEB_COOKIES_HOST	/* the jar, for the host of the address only: a redirection to another host is
+				 * not followed but reported in f->moved (what belongs to a page) */
+};
 /* Start fetching. post and accept may be NULL. 0, or -1 with f->error. */
-int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max);
+int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies);
 /* Read what has arrived. 1 when the reply is complete (or failed: then
  * f->error is set), 0 while there is more to come. */
 int web_fetch_read(WebFetch *f);

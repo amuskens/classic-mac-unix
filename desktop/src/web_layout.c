@@ -58,7 +58,7 @@ static const char *image_label(const WebDoc *d, const WebItem *it)
 {
 	const WebImage *im = &d->images[it->ref];
 	const char *alt = web_str(d, im->alt);
-	return alt[0] ? alt : it->link >= 0 ? "Picture" : "";
+	return alt[0] ? alt : it->link >= 0 || im->state == WIMG_OFF ? "Picture" : "";
 }
 
 static void image_box(const WebLayout *l, const WebDoc *d, const WebItem *it, int max_w, int *w, int *h)
@@ -77,7 +77,8 @@ static void image_box(const WebLayout *l, const WebDoc *d, const WebItem *it, in
 		const char *label = image_label(d, it);
 		*w = *h = 0;
 		if (label[0]) {
-			*w = str_w(l, label, 0) + 8;
+			/* one that waits for a click has a heavier frame */
+			*w = str_w(l, label, 0) + (im->state == WIMG_OFF ? 10 : 8);
 			*h = LINE_H + 2;
 		} else if (im->state == WIMG_WAIT) *w = *h = 12;
 		if (*w > max_w) *w = max_w;
@@ -1091,9 +1092,12 @@ static void draw_frag(const WebLayout *l, const WebDoc *d, Surface *s, const Web
 		} else {
 			const char *label = image_label(d, it);
 			Rect old = s->clip;
+			int off = im->state == WIMG_OFF;
 			gfx_frame(s, r, it->link >= 0 ? link_ink() : soft_ink());
-			gfx_set_clip(s, rect_isect(old, rect_inset(r, 1)));
-			draw_text(l, s, x + 4, y + 1 + ASC, (const unsigned char *)label, (int)strlen(label), 0,
+			/* a picture that is off takes a click: its frame is twice as heavy */
+			if (off) gfx_frame(s, rect_inset(r, 1), it->link >= 0 ? link_ink() : soft_ink());
+			gfx_set_clip(s, rect_isect(old, rect_inset(r, 1 + off)));
+			draw_text(l, s, x + 4 + off, y + 1 + ASC, (const unsigned char *)label, (int)strlen(label), 0,
 				  it->link >= 0 ? link_ink() : soft_ink());
 			gfx_set_clip(s, old);
 		}

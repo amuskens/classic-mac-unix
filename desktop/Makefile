@@ -20,7 +20,7 @@ SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c
 PREVIEW  = preview.c doc.c pdf.c pdf_page.c pic.c pic_png.c pic_jpeg.c pic_formats.c inflate.c lzw.c
 SRCS    += $(PREVIEW) preview_app.c
 # Expedition, the web browser (docs/expedition.md)
-WEB      = web.c web_url.c web_html.c web_css.c web_layout.c
+WEB      = web.c web_url.c web_html.c web_css.c web_layout.c web_reader.c
 SRCS    += $(WEB) web_fetch.c web_app.c
 # Its confinement: Landlock and seccomp (confine.c), and what Expedition
 # allows itself (web_confine.c)

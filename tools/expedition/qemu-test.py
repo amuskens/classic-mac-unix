@@ -23,12 +23,21 @@ may (also one named by its whole path, as Finder starts Expedition for a
 page that is double-clicked), an address on this computer is refused, the
 limits are set, descriptors it was handed are closed, the home page it
 starts with lists the bookmark, and that no system call was refused on the
-way. Last it reads the desktop's log: nothing may
-have been refused to Expedition's restricted connection.
+way. Then reading (docs/expedition.md, "Reading"
+and "Cookies"), all of it in the confined browser: a page whose pictures
+and style sheet are sent on to the same host, to another host of its site
+and to another site, where the cookies of that other site must stay
+behind (the guest's /etc/hosts gives this computer three names for it);
+the reader view, which must fetch the pictures of the main part and not
+those of the menu; and pictures off, which must be written to the prefs
+file and read from it at the next start. --online also opens a page
+through FrogFind's reader over HTTPS. Last it reads the desktop's log:
+nothing may have been refused to Expedition's restricted connection.
 
 --no-landlock runs another test in place of all that: the same kernel is
 booted with Landlock switched off (lsm=capability), and Expedition must
-then fetch nothing from the network and say why, unless it is started with
+then fetch nothing from the network and say why, and keep neither a
+bookmark nor a preference, unless it is started with
 EXPEDITION_NOSANDBOX=1. Its report goes to out/expedition-no-landlock.
 """
 from functools import partial
@@ -57,6 +66,10 @@ shutil.copy("desktop/tests/pics/smooth.rgb.png", site / "pic.png")
 
 seen = []
 cookies = []    # the Cookie header of each request
+asked = []      # (host, path, Cookie header) of each request
+# Two sites for the cookie rules, both this computer: the guest's
+# /etc/hosts names them. QUAY and its second host IMG are one site.
+QUAY, IMG, WHARF = "www.quay.test", "img.quay.test", "www.wharf.test"
 # The middle of the Dock's Expedition tile on a 640x480 screen with the one
 # launcher this image pins: the Dock is centred, its tiles 42 apart.
 DOCK_X, DOCK_Y = 337, 457
@@ -64,13 +77,36 @@ DOCK_X, DOCK_Y = 337, 457
 
 class Handler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        seen.append((self.server.server_port, self.path, self.headers.get("User-Agent", "")))
-        cookies.append((self.path, self.headers.get("Cookie", "")))
+        # (a request that was not understood has neither a path nor headers)
+        path, headers = getattr(self, "path", ""), getattr(self, "headers", None) or {}
+        seen.append((self.server.server_port, path, headers.get("User-Agent", "")))
+        cookies.append((path, headers.get("Cookie", "")))
+        asked.append((headers.get("Host", "").split(":")[0], path, headers.get("Cookie", "")))
 
     def end_headers(self):
-        if self.path == "/page.html":
+        path, headers = getattr(self, "path", ""), getattr(self, "headers", None) or {}
+        host = headers.get("Host", "").split(":")[0]
+        if path == "/page.html":
             self.send_header("Set-Cookie", "visit=expedition; Max-Age=3600")
+        if path in ("/set.html", "/reader.html") and host.endswith(".test"):
+            # one cookie for this host alone, and for QUAY one for its site
+            self.send_header("Set-Cookie", f"who={host.split('.')[1]}; Max-Age=3600")
+            if host == QUAY: self.send_header("Set-Cookie", "site=quay; Domain=quay.test; Max-Age=3600")
         super().end_headers()
+
+    def do_GET(self):
+        # Where the pictures and the sheet of reader.html are sent on to.
+        port = self.server.server_port
+        hops = {"/hop-same": "/pic.png?same", "/hop-site": f"http://{IMG}:{port}/pic.png?site",
+                "/hop-other": f"http://{WHARF}:{port}/pic.png?other", "/hop-chain": f"http://{WHARF}:{port}/hop-back",
+                "/hop-back": f"http://{QUAY}:{port}/pic.png?back", "/sheet-hop": f"http://{WHARF}:{port}/site.css?hop"}
+        if self.path in hops:
+            self.send_response(302)
+            self.send_header("Location", hops[self.path])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        super().do_GET()
 
 
 def serve(tls):
@@ -88,6 +124,29 @@ def serve(tls):
 
 
 plain, secure = serve(False), serve(True)
+
+# The pages for reading. Their words are enough for the reader view to keep.
+STORY = ("<p>The harbour was quiet when the ferry came in, and the men on the quay watched it without much interest. "
+         "It had been a long winter and the boats had stayed in.</p>") * 3
+for name in ("nav.png", "main.png", "off.png", "off2.png"): shutil.copy("desktop/tests/pics/smooth.rgb.png", site / name)
+(site / "site.css").write_text("h1 { color: #006 }\n")
+(site / "set.html").write_text("<title>Wharf</title><h1>The wharf</h1><p>This page sets a cookie for its host.</p>")
+(site / "reader.html").write_text(
+    "<title>Quay</title><link rel=stylesheet href=/sheet-hop>"
+    "<nav><a href=/a>Menu words</a> <a href=/b>More of the menu</a> <a href=/c>And more</a></nav>"
+    f"<main><h1>The quay</h1>{STORY}<p>"
+    "<img src=/hop-same alt=same width=20 height=20> <img src=/hop-site alt=site width=20 height=20> "
+    "<img src=/hop-other alt=other width=20 height=20> <img src=/hop-chain alt=chain width=20 height=20> "
+    f"<img src=\"http://{WHARF}:{plain}/pic.png?direct\" alt=direct width=20 height=20> "
+    f"<img src=\"http://{WHARF}:{plain}/pixel.gif\" alt=counter> <img src=/tiny.png width=1 height=1 alt=tiny>"
+    "</p></main><footer>Footer words of the quay</footer>")
+(site / "reader2.html").write_text(
+    "<title>Second</title><nav><a href=/a>Menu words</a> <img src=/nav.png alt=Logo width=20 height=20></nav>"
+    f"<main><h1>The second page</h1>{STORY}<p><img src=/main.png alt=Main width=20 height=20></p></main>"
+    "<footer>Footer words</footer>")
+for name in ("off", "off2"):
+    (site / f"{name}.html").write_text(f"<title>Pictures off</title><h1>A page with a picture</h1>{STORY}"
+                                       f"<p><img src=/{name}.png alt=\"A picture that waits\" width=52 height=37></p>")
 d = Desk(str(out), [], ram=64, geometry="640x480x8", kernel=os.environ.get("KERNEL", "out/vmlinux"),
          initrd=os.environ.get("INITRD", "out/initramfs.cpio.gz"),
          append="desktop rootshell" + (" lsm=capability" if no_landlock else ""))
@@ -126,6 +185,10 @@ def fail_closed():
     time.sleep(2)
     marks = d.sh(f"su {user} -c 'cat ~/.config/expedition/bookmarks' 2>&1")
     d.step("no bookmark is kept while it is not confined", "local.html" not in marks, marks.strip()[:200])
+    d.key("meta_l-i")
+    time.sleep(2)
+    kept = d.sh(f"su {user} -c 'cat ~/.config/expedition/prefs' 2>&1")
+    d.step("nor a preference", "pictures" not in kept, kept.strip()[:200])
     d.key("meta_l-w")
     d.wait_for(lambda: "none" in d.sh(web), 20, 2)
     d.sh(f"su {user} -c 'deskweb >/dev/null 2>&1 &'")
@@ -425,6 +488,141 @@ try:
     d.note(d.sh(f"ls -la {home}/.config/expedition-cookies {home}/.config/expedition"))
     d.key("meta_l-w")
     d.step("it closes, and its starter with it", d.wait_for(lambda: "none" in d.sh(web), 20, 2))
+
+    # ---- Reading: cookies and redirections, the reader view, pictures off.
+    # Three names for this computer, as two sites. (The helper may read
+    # /etc/hosts and nothing else there.)
+    d.sh(f"echo '10.0.2.2 {QUAY} {IMG} {WHARF}' >> /etc/hosts")
+    prefs = f"{home}/.config/expedition/prefs"
+
+    def asks(path, host=None, since=0):
+        return [c for h, p, c in asked[since:] if p == path and (host is None or h == host)]
+
+    def confined():
+        status = d.sh("for p in $(pidof deskweb); do grep -E '^(Name|Seccomp)' /proc/$p/status; done")
+        return status.count("Seccomp:\t2") == 2 and "expedition-run" in status
+
+    # The other site first, so that the jar holds a cookie of its own for it.
+    mark = len(asked)
+    d.sh(f"su {user} -c 'rm -f {prefs}; deskweb http://{WHARF}:{plain}/set.html >/dev/null 2>>{err} &'")
+    d.step("a page of another site is fetched by its name", d.wait_for(lambda: asks("/set.html", WHARF, mark), 60, 1))
+    time.sleep(3)
+    d.key("meta_l-l")
+    d.type(f"http://{QUAY}:{plain}/reader.html")
+    d.key("ret")
+    came = d.wait_for(lambda: asks("/pic.png?direct", WHARF, mark), 180, 1)
+    time.sleep(6)
+    d.screen("14-reading-page")
+    d.note("\n".join(f"{h} {p} Cookie: {c or '-'}" for h, p, c in asked[mark:]))
+    jar = d.sh(f"cat {home}/.config/expedition-cookies/cookies")
+    d.note(jar)
+    d.step("the page's pictures and sheet were all asked for, confined", bool(came) and confined(), f"{len(asked) - mark} requests")
+    d.step("the jar holds a cookie of each site", "wharf" in jar and "quay" in jar)
+    same = asks("/hop-same", QUAY, mark) + asks("/pic.png?same", QUAY, mark)
+    d.step("a picture of the page's own host has its cookies, also where it is sent on within the host",
+           len(same) == 2 and all("who=quay" in c for c in same), str(same))
+    site_hop = asks("/pic.png?site", IMG, mark)
+    d.step("sent on to another host of the page's site, it is asked for again with the jar (the site's cookie, not the host's)",
+           len(site_hop) == 1 and "site=quay" in site_hop[0] and "who=" not in site_hop[0], str(site_hop))
+    other = asks("/pic.png?other", WHARF, mark)
+    d.step("sent on to another site, it is asked for again without the jar: that site's own cookie stays behind",
+           len(other) == 1 and other[0] == "" and "who=quay" in "".join(asks("/hop-other", QUAY, mark)), str(other))
+    chain = asks("/hop-back", WHARF, mark) + asks("/pic.png?back", QUAY, mark)
+    d.step("once it has left the site it carries no cookie, not even back to the page's host",
+           len(chain) == 2 and not any(chain), str(chain))
+    d.step("a picture straight from another site has no cookie", asks("/pic.png?direct", WHARF, mark) == [""])
+    sheet = asks("/site.css?hop", WHARF, mark)
+    d.step("nor has a style sheet that was sent on to another site", sheet == [""] and "who=quay" in "".join(asks("/sheet-hop", QUAY, mark)), str(sheet))
+    d.step("counting pictures are not fetched", not asks("/pixel.gif", None, mark) and not asks("/tiny.png", None, mark))
+    # The helper by itself, as the starter runs it for such a picture.
+    mark2 = len(asked)
+    reply = d.sh(f"su {user} -c '/usr/libexec/expedition-fetch -j ~/.config/expedition-cookies/cookies -s "
+                 f"http://{QUAY}:{plain}/hop-other' 2>&1 | head -c 300")
+    d.note(reply)
+    d.step("the helper with -s reports a redirection to another host and does not follow it",
+           f"moved http://{WHARF}:{plain}/pic.png?other" in reply and "status " not in reply and not asks("/pic.png?other", None, mark2), reply.strip()[:160])
+
+    # The reader view: Command-E reads the page in hand again and fetches nothing.
+    mark = len(asked)
+    d.key("meta_l-e")
+    time.sleep(5)
+    d.screen("14b-reader-view")
+    d.step("Command-E fetches nothing again", len(asked) == mark, str(asked[mark:]))
+    # It stays on for the next page: the picture in its main part is
+    # fetched, the one in its menu is not.
+    d.key("meta_l-l")
+    d.type(f"http://{QUAY}:{plain}/reader2.html")
+    d.key("ret")
+    came = d.wait_for(lambda: asks("/main.png", QUAY, mark), 90, 1)
+    time.sleep(6)
+    d.screen("14c-reader-next-page")
+    d.step("the next page is in the reader view: the picture of its main part is fetched, the one of its menu is not",
+           bool(came) and not asks("/nav.png", None, mark), str([p for _, p, _ in asked[mark:]]))
+    d.key("meta_l-e")
+    came = d.wait_for(lambda: asks("/nav.png", QUAY, mark), 60, 1)
+    time.sleep(3)
+    d.screen("14d-reader-off")
+    d.step("Command-E again shows the whole page: the menu's picture is fetched now, the other not again",
+           bool(came) and len(asks("/main.png", QUAY, mark)) == 1, str([p for _, p, _ in asked[mark:]]))
+    # Pictures off: kept in the prefs file, which only a confined
+    # Expedition writes; the next page's picture waits.
+    d.key("meta_l-i")
+    time.sleep(3)
+    kept = d.sh(f"cat {prefs}; ls {home}/.config/expedition")
+    d.step("Command-I turns pictures off and the choice is written, confined", "pictures off" in kept and confined(), " ".join(kept.split()))
+    mark = len(asked)
+    d.key("meta_l-l")
+    d.type(f"http://{QUAY}:{plain}/off.html")
+    d.key("ret")
+    came = d.wait_for(lambda: asks("/off.html", QUAY, mark), 60, 1)
+    time.sleep(8)
+    d.screen("14e-pictures-off")
+    d.step("with pictures off a page's picture is not fetched", bool(came) and not asks("/off.png", None, mark), str([p for _, p, _ in asked[mark:]]))
+    d.key("meta_l-w")
+    d.wait_for(lambda: "none" in d.sh(web), 20, 2)
+    # The next start reads the choice, after it has confined itself.
+    mark = len(asked)
+    d.sh(f"su {user} -c 'deskweb http://{QUAY}:{plain}/off2.html >/dev/null 2>>{err} &'")
+    came = d.wait_for(lambda: asks("/off2.html", QUAY, mark), 60, 1)
+    time.sleep(8)
+    d.screen("14f-pictures-off-next-start")
+    d.step("the next Expedition starts with pictures off", bool(came) and not asks("/off2.png", None, mark) and confined(),
+           str([p for _, p, _ in asked[mark:]]))
+    d.key("meta_l-i")
+    came = d.wait_for(lambda: asks("/off2.png", QUAY, mark), 60, 1)
+    time.sleep(2)
+    kept = d.sh(f"cat {prefs}")
+    d.step("Command-I again fetches the picture that waited, and that is written too", bool(came) and "pictures on" in kept, kept.strip())
+    if "--online" in sys.argv:
+        # FrogFind's reader, over HTTPS because the page came so: first the
+        # helper alone (Mbed TLS against that server), then the key.
+        t0 = time.time()
+        reply = d.sh(f"su {user} -c '/usr/libexec/expedition-fetch https://frogfind.com/read?a=https%3A%2F%2Fexample.com%2F' 2>&1 | head -c 700", 240)
+        d.note(reply)
+        d.step("FrogFind's reader answers the helper over HTTPS", "status 200" in reply and "refused system call" not in reply,
+               f"{time.time() - t0:.0f} s in QEMU; " + " ".join(reply.split())[:200])
+        d.key("meta_l-l")
+        d.type("https://example.com/")
+        d.key("ret")
+        time.sleep(40)
+        # (one name on a line: ls sets them in columns otherwise)
+        had = set(d.sh(f"ls -1 {saved}").split("\n"))
+        d.key("meta_l-shift-e")
+        time.sleep(60)
+        d.screen("15-frogfind")
+        d.key("meta_l-s")
+        time.sleep(3)
+        new = [n for n in d.sh(f"ls -1 {saved}").split("\n") if n and n not in had]
+        # What was saved is FrogFind's answer for that page: its own name
+        # in it, and the address it was asked to read.
+        text = d.sh(f"cat '{saved}/{new[0]}'") if len(new) == 1 else ""
+        d.note(f"saved: {new}\n{text[:1500]}")
+        words = " ".join(re.sub(r"<style.*?</style>|<[^>]*>", " ", text, flags=re.S).split())
+        d.step("Shift-Command-E opens the page in view through FrogFind's reader, in the confined browser",
+               len(new) == 1 and new[0].startswith("read") and "FrogFind" in text and "https://example.com/" in text,
+               f"saved as {new}: {words[:200]}")
+    d.key("meta_l-w")
+    d.wait_for(lambda: "none" in d.sh(web), 20, 2)
 
     # A file named on the command line, outside the usual folders: its
     # folder is allowed for that run.

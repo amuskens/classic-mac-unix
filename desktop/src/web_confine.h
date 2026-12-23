@@ -51,9 +51,12 @@ int web_confine_state(void);
 const char *web_confine_notice(void);
 
 /* Start the helper for one address through the starter: out becomes its
- * standard output and in, if not -1, its standard input (-p). The helper
- * of the fetch before is ended. 0 or -1. */
-int web_launch(const char *url, const char *accept, int in, int out);
+ * standard output and in, if not -1, its standard input (-p). cookies is
+ * one of WEB_NO_COOKIES, WEB_COOKIES and WEB_COOKIES_HOST (web.h): the
+ * starter turns it into the helper's -j and -s itself, with the jar it
+ * was given at the start. The helper of the fetch before is ended. 0 or
+ * -1. */
+int web_launch(const char *url, const char *accept, int cookies, int in, int out);
 /* Wait for that helper, ending it first if kill_it. Its wait status, or
  * -1. */
 int web_launch_reap(int kill_it);

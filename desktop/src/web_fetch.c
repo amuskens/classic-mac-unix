@@ -149,7 +149,7 @@ const char *web_fetch_jar(void)
 	return jar[0] ? jar : NULL;
 }
 
-int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max)
+int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies)
 {
 	memset(f, 0, sizeof *f);
 	f->pid = f->fd = -1;
@@ -173,8 +173,9 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 		close(out[1]);
 		return fail(f, "The network helper could not be started.");
 	}
-	/* Confined, the starter runs it, with these pipes. */
-	pid_t pid = !confined ? fork() : web_launch(url, accept, in[0], out[1]) ? -1 : STARTERS;
+	/* Confined, the starter runs it, with these pipes; it is told which
+	 * use of the cookie jar is wanted, never where the jar is. */
+	pid_t pid = !confined ? fork() : web_launch(url, accept, cookies, in[0], out[1]) ? -1 : STARTERS;
 	if (pid == -1) {
 		close(out[0]);
 		close(out[1]);
@@ -183,14 +184,18 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 	}
 	if (!pid && !confined) {
 		const char *argv[10];
+		/* without the jar the helper sends no cookies and keeps none */
+		const char *with = cookies != WEB_NO_COOKIES && jar[0] ? jar : NULL;
 		int n = 0, null = open("/dev/null", O_RDWR);
 		dup2(post ? in[0] : null, 0);
 		dup2(out[1], 1);
 		for (int fd = 3; fd < 64; fd++) close(fd);
 		argv[n++] = helper;
 		if (accept) argv[n++] = "-a", argv[n++] = accept;
-		if (jar[0]) argv[n++] = "-j", argv[n++] = jar;
+		if (with) argv[n++] = "-j", argv[n++] = with;
 		if (post) argv[n++] = "-p";
+		/* the jar is for this host: the helper goes to no other with it */
+		else if (with && cookies == WEB_COOKIES_HOST) argv[n++] = "-s";
 		argv[n++] = url;
 		argv[n] = NULL;
 		execv(helper, (char *const *)argv);
@@ -223,6 +228,7 @@ static void read_head(WebFetch *f)
 		} else if (len > 6 && !memcmp(line, "stage ", 6)) snprintf(f->stage, sizeof f->stage, "%.*s", (int)len - 6, line + 6);
 		else if (len > 7 && !memcmp(line, "status ", 7)) f->status = atoi(line + 7);
 		else if (len > 4 && !memcmp(line, "url ", 4) && len - 4 < sizeof f->url) snprintf(f->url, sizeof f->url, "%.*s", (int)len - 4, line + 4);
+		else if (len > 6 && !memcmp(line, "moved ", 6) && len - 6 < sizeof f->moved) snprintf(f->moved, sizeof f->moved, "%.*s", (int)len - 6, line + 6);
 		else if (len > 5 && !memcmp(line, "type ", 5)) snprintf(f->type, sizeof f->type, "%.*s", (int)len - 5, line + 5);
 		else if (len > 6 && !memcmp(line, "error ", 6)) snprintf(f->error, sizeof f->error, "%.*s", (int)len - 6, line + 6);
 	}

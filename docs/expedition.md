@@ -6,7 +6,8 @@ of a page, in the colours, sizes and alignment its style sheets ask for, and
 hides what they hide. It has no JavaScript. Sites
 that send their text in the HTML work (Wikipedia, Hacker News, text.npr.org,
 lite.cnn.com, Project Gutenberg, FrogFind, most documentation). Sites that
-build the page with scripts show little or nothing.
+build the page with scripts show little or nothing; for those Expedition
+offers a link to read the page through FrogFind (see Reading).
 
 ## Using it
 
@@ -37,6 +38,9 @@ address are searched for.
 | copy the address or a field, paste | Command-C, Command-V | Edit menu |
 | bookmark the page, show the bookmarks | Command-D, Command-B | |
 | the page's source, and back | Command-U | |
+| reader view, on and off | Command-E | |
+| the page in view through FrogFind | Shift-Command-E | |
+| pictures off and on | Command-I | |
 | save the page or file in Downloads/Expedition | Command-S | |
 | close | Command-W | close box |
 
@@ -82,6 +86,210 @@ only if all of it came: one fetch may take at most half the page budget
 text; Command-S saves that source the same way, and not if it was cut
 short.
 
+## Reading
+
+**The reader view** (Command-E) shows the page again, from the copy in
+hand, without its furniture. It belongs to the window and stays on for
+every page that follows, by a link, Back or the address field, until
+Command-E is pressed again. The address field shows the page's own
+address, and the status line says that the view is on.
+
+- If the page marks its main part with `<main>` or `role="main"`, only
+  that part is shown. A page with neither and exactly one `<article>`
+  that is in no other has that as its main part. Several `<article>`s
+  mark none: they are a list of pieces, or the comments under a text that
+  is in none of them.
+- Left out everywhere, also inside the main part: `<nav>`, `<aside>` and
+  `<footer>`, the roles `navigation`, `complementary`, `contentinfo` and
+  `search`, and elements that their class or id names as furniture (see
+  below).
+- If the page marks no main part, `<header>` and `role="banner"` are left
+  out as well, and so is what turns out to be a list of links when its end
+  is read: a list, table or cell with three links or more in which three
+  quarters of the text is links, any other block with five, and a form
+  with less than 300 characters of text. A table with a border, a caption
+  or heading cells is a table of data: it and what is in it stay. So do a
+  block of pictures without text, a block that holds a heading of the
+  first three ranks (a linked title with a line of links under it), and a
+  block that begins with the words of the page's `<title>` (a headline
+  that is a link and no heading, as on Hacker News).
+
+**Names.** The words of a class or an id are read one name at a time
+(`desktop/src/web_reader.c` has the tables):
+
+- A word that begins with navbar, navbox, navigat, sidebar, footer,
+  newsletter, advert or sponsor marks furniture, and so do the words nav
+  and navs and the names of a few sharing widgets.
+- Menu, cookie, consent, banner, share, sharing, social, related and promo
+  are as often what a text is about. One of them marks furniture only as a
+  whole word, and only if the name ends in it or goes on with words that
+  furniture is named with (bar, box, links, posts, notice and the like):
+  `cookie-banner`, `related-posts`, `vector-menu` and `social-links` are
+  furniture; `cookie-recipe`, `related-work`, `share-price`, `menu-item`,
+  `shareholder` and `promotion` are not.
+- A name that tells of furniture elsewhere marks none (`has-sidebar`,
+  `no-banner`, `menu-open`), nor does one with hero in it, nor one that
+  says what a text is filed under, as WordPress writes them
+  (`category-cookies`, `tag-social-media`, `type-post`).
+- An id counts only on `div`, lists, tables, cells and forms, and not
+  where the class says `section`: there it is made from a heading
+  (`<div class="section" id="cookies">`).
+- A heading is never left out for its own name. Inside what is left out,
+  the headings of the first three ranks in a `<header>` are shown, and so
+  is an `<h1>` in an element left out for its name: that is where pages
+  put their titles. Other text of a header (a tagline, a byline) goes
+  with it.
+- If one element left out for its name held three quarters of the page's
+  text outside links, the name was wrong about it (a frame around the
+  whole page called `container sidebar-left`, a text called
+  `sponsored-content`): the page is read again with that element let be.
+
+The pictures in what is kept and tables of data stay as they are. The
+page's colours are kept: with a main part, those that `<body>` and the
+elements around the main part give it reach into it. A form or a link
+that begins outside the main part and encloses it still holds: the fields
+in the main part are sent with the form's hidden fields, wherever those
+are; its other fields outside the main part are not sent.
+
+The view never reports a page it has emptied. Text that is left out is
+counted, and so are pictures and fields. The page is read again with less
+left out, and in the end whole, if
+
+- less than 200 characters are kept;
+- a marked main part holds less than a tenth of the page's text, or less
+  than the text beside it that is neither links nor in a header or named
+  furniture (a single `<article>` that is a teaser next to the real text);
+- on a page without a main part, less than a quarter of the text is kept.
+
+A frame is counted with neither the text nor the pictures, so one more
+rule covers it: a view that would show no text, no picture and no field
+at all, where it left any element out, is not shown either, and the page
+is read again in the same way. Only a page with nothing in it comes out
+empty.
+
+The status line then says that the reader view would leave too little.
+Front pages that are lists of headlines (Hacker News, lite.cnn.com) are
+shown whole for this reason. It is a set of rules and not a judgement:
+
+- A list of links that belongs to the text (a "See also" list on a page
+  without `<main>`) is left out with the menus, and Command-E brings it
+  back.
+- A name the tables do not know is no furniture, so a block called
+  `recirculation` stays; a long footer or cookie notice on a page with
+  little other text is taken for the page's text and stays too.
+- In a thread of comments marked with `<footer>` inside each `<article>`
+  (WordPress), the line with the commenter's name is left out.
+
+The view is decided while the page is read, in the one pass that reads it;
+there is no tree and no second copy. An element that is furniture is not
+set at all, and a block that proves to be a list of links is taken off the
+end of the item list again. A page that falls back is read up to four
+times when it arrives; when it is read again for its style sheets, the
+reading begins where the first one ended. On the host that builds
+Expedition, at the first version of the view, reading a long article in
+the reader view took as long as reading it whole (a Wikipedia article,
+8 ms either way), a news article a seventh longer for a quarter of the
+memory, and a front page that falls back a little more than twice as
+long. That shows the cost relative to an ordinary reading; it is not a
+measurement of a 68k Mac. Command-E does not fetch again a picture that
+both views show. A picture in what the reader view leaves out (a logo in
+the header, a picture in the footer) is let go when the view is turned
+on, and fetched again when it is turned off.
+
+**Pages that need scripts.** Expedition runs none, so what a page puts in
+`<noscript>` is shown as ordinary text. A page is taken to be built by
+scripts only if it has `<script>` or `<noscript>`, and then if
+
+- it has no form field, at most one picture, and words in `<noscript>`
+  with fewer than 60 characters of text beside them; or
+- it has fewer than 20 characters of text and no link, picture, heading
+  or field (an empty page, "Loading..."); or
+- it is shorter than 600 characters and asks for JavaScript in so many
+  words (English only): the name, and in the same sentence no more than
+  14 characters before it enable, enabling, require, need, turn on,
+  switch on, activate or without, or no more than 14 after it disabled,
+  enabled, required, needed, not available, unavailable, turned off or
+  switched off ("Please enable cookies and JavaScript", "JavaScript must
+  be enabled"). The two words somewhere on the page are not enough: "You
+  need a text editor to write JavaScript" asks for nothing.
+
+What a tag manager or a counter leaves in `<noscript>` is none of the
+page's words. A frame there, as anywhere, is shown as the link
+**[Frame]** only if there is something in it to see: not one that the
+page hides, one whose stated width or height is three pixels or less, or
+one whose address the tracker tables name (Google Tag Manager's
+`ns.html`). The word [Frame] is Expedition's and is not counted as text
+in `<noscript>`, and a counting picture there is left out like any other.
+So a short answer with a script that counts readers ("Thank you. Your
+message was sent.", a 404 page with a heading, a page with one picture)
+is a page of its own, with or without such lines. The rules still go by
+what a page looks like: a page under 60 characters whose `<noscript>`
+holds any words of its own gets the notice, whatever the words say, and
+so does a short page that tells how to enable JavaScript elsewhere. A
+page built by scripts gets a notice at its top with
+the link **Read this page through FrogFind**, and the status line says
+"Built by scripts: Shift-Command-E reads this page through FrogFind."
+Shift-Command-E opens the page in view through FrogFind whatever it is.
+The notice is part of the page as it is shown, so a page could print one
+that looks the same with a link to somewhere else. The status line is not
+the page's to write: it shows where a link leads while the button is held
+down on it, and moving off the link before letting go follows nothing.
+
+[FrogFind](http://frogfind.com/) is a service run by someone else. Its
+reader fetches a page on its own server and sends back the text as plain
+HTML. Expedition asks for `frogfind.com/read?a=` followed by the page's
+address, escaped (checked against the links in FrogFind's own results on
+23 December 2026; `read.php?a=` is sent on to it). What this means:
+
+- FrogFind sees the full address of the page. An address can hold a
+  search, a session or a name. Expedition therefore goes there only by a
+  click on the notice or by Shift-Command-E, never by itself.
+- A page that came over HTTPS is asked for at `https://frogfind.com/`, so
+  that its address is not readable on the way there either; a page that
+  came over plain HTTP at `http://frogfind.com/`. FrogFind answered both
+  from the build host on 23 December 2026, the first over TLS 1.2
+  (ECDHE-ECDSA with AES-256-GCM, a Let's Encrypt certificate). The HTTPS
+  request costs one TLS handshake more. The helper's Mbed TLS made it in
+  QEMU on the same day, alone and from the confined browser (see Tests);
+  it has not been tried on a Mac, where that handshake is the slow part.
+  Searches still go over plain HTTP (see below).
+- A name and password in the address (`https://user:secret@host/`) are
+  not sent.
+- Nothing is offered or sent for an address FrogFind could not fetch: a
+  file, a host that is a number (`192.168.1.1`), a name without a dot
+  (`intranet`), or one that ends in local, localhost, localdomain, lan,
+  internal, intranet, home, corp, arpa, test, invalid or example.
+- The page's site sees FrogFind's server and not this computer. Cookies
+  for the site are not sent, so a page behind a login does not come.
+- A link from outside FrogFind gets a page that names the address and
+  asks for one more click (**Continue >**). FrogFind says it keeps robots
+  off that way; Expedition does not step over it.
+- The notice is not shown on FrogFind's own pages.
+
+**Pictures off** (Command-I). No picture is fetched; each shows its
+description in a box with a frame twice as heavy as that of a picture
+Expedition cannot show, or the word Picture if it has none. A click on
+such a box fetches that one picture; if the picture is a link, the next
+click follows the link. Command-I again fetches the ones that wait. The
+choice is kept in `~/.config/expedition/prefs` as the line `pictures off`
+or `pictures on`. Other lines in the file are passed over when it is
+read. The file is written anew when the choice changes, with that one
+line: what else was written in it by hand is not kept. Like the bookmarks
+it is read only once Expedition has confined itself, and neither read nor
+written when Expedition should be confined and is not
+([If Expedition cannot confine itself](#if-expedition-cannot-confine-itself)).
+
+Whether pictures are on or off, a picture whose stated width or height is
+three pixels or less is not fetched, nor is one that the `tracker_hosts`
+and `tracker_names` tables of `desktop/src/web_reader.c` name (a frame
+with such an address gets no [Frame] link either): a picture
+on one of a dozen hosts or a name under them (Google Analytics and Tag
+Manager, DoubleClick, Google's ad server, `facebook.com/tr`, Scorecard
+Research, Quantserve, WordPress.com statistics, Bing, Twitter and LinkedIn
+counters), or a file called `pixel.gif`, `1x1.gif`, `__utm.gif`,
+`piwik.php` or `matomo.php`. The tables are short on purpose. They are
+not a blocker of advertising.
+
 ## What it does and does not do
 
 | | |
@@ -90,20 +298,73 @@ short.
 | Text | Headings, paragraphs, bold, italic (slanted from the plain font), underline, strike-through, lists, block quotes, rules and preformatted text. One font in two sizes. |
 | Style sheets | See below. |
 | Tables | Laid out in columns: each column as wide as its contents want, shared out when the window is narrower, with `colspan`, `width`, `cellpadding`, `border`, `align`, `valign`, `bgcolor` and captions, and tables in cells six deep. Not `rowspan`, nor CSS widths, borders or `display: table`. A table that cannot fit the window, or has more than 64 columns, has its cells set one after another. |
-| Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. |
+| Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. Command-I turns pictures off; counting pixels are never fetched (see Reading). |
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
 | Confinement | Expedition shuts itself in before it reads a page: it can reach one folder of its own and no programs, only its helper reaches the network, and the desktop takes one window and little else from it. See [Confinement](#confinement). |
-| Cookies | Kept in `~/.config/expedition-cookies/cookies`, a folder of their own that only the helper can reach. Delete the file to forget them. A jar an earlier Expedition kept in `~/.config/expedition/cookies` is moved there by the first start that makes the folder. |
+| Cookies | Kept in `~/.config/expedition-cookies/cookies`, a folder of their own that only the helper can reach. Delete the file to forget them. Pictures and style sheets of another site than the page's are fetched without them: see Cookies below. A jar an earlier Expedition kept in `~/.config/expedition/cookies` is moved there by the first start that makes the folder. |
 | Local files | `file:///path` or a path in the address field, or a bookmark, for files in `~/Downloads/Expedition` and `/usr/share/doc`; a double-click in Finder or `deskweb FILE` for a file elsewhere, but no hidden file ([Local files](#local-files)). A page from the network cannot open a `file:` address, nor its `view-source:`, by a link or by a refresh. |
 | This computer | Addresses of this computer itself (`127.0.0.1`, `localhost`, `::1`) and link-local ones are refused, so that a page cannot reach programs that listen only here. Start Expedition with `EXPEDITION_LOCAL=1` to open pages you serve on this computer ([Where the helper connects](#where-the-helper-connects)). |
 | Pasting | Command-V pastes while Expedition's window is in front. Expedition copies and pastes plain text only. |
-| Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. |
+| Not there | JavaScript (scripts are neither fetched nor run), CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
 else that returns results as plain HTML. It is reached over plain HTTP, so
 the words you search for can be read on the way. The larger search engines
 answered Expedition's requests with a test for robots that needs scripts.
-`WEB_SEARCH` in `desktop/src/web.h` names the service.
+`WEB_SEARCH` in `desktop/src/web.h` names the service. FrogFind's results
+lead to its own reader, not to the sites: what Reading says of that reader
+holds for them too.
+
+## Cookies
+
+A page, and what a form on it sends, is fetched with the cookie jar: the
+site may set cookies and gets its own back, and so does a site that the
+page's address redirects to, as in any browser. The page's pictures and
+style sheets are fetched with the jar only if they are of the page's own
+site. Those of another site are fetched with no jar at all, so that site
+gets no cookie and can set none: it learns that the picture was asked
+for, and from which address on the network, but not that this is the
+reader it saw on another site.
+
+The same holds where a picture or style sheet is redirected. The helper
+follows a redirect of such a fetch only to the host it was asked for
+(`-s`). One that leads to another host is handed back, and Expedition
+asks afresh: with the jar if the new address is of the page's site too,
+without it otherwise. So a page cannot have this reader's cookies for
+another site sent by pointing a picture of its own at a redirect. Each
+such redirect is one more run of the helper, at most five for one
+picture.
+
+Confined, `deskweb` cannot read the jar and never names it to the
+starter: it worked out the jar's place before it confined itself, to
+hand it to the starter as that was made, and Landlock gives it no rule
+for that folder. With each fetch it tells the starter which of the three
+it is: with the
+jar (a page, a form), with the jar for one host only (`-s`: a picture or
+sheet of the page's site), or without it. The starter adds `-j` with the
+jar's place, and `-s`, itself, and starts no helper for a request that
+names anything else. This rule keeps a page's pictures from carrying
+cookies to other sites. It is no wall against a page that has taken
+`deskweb` over: that can ask for any address with the jar
+([What a page that took over can still do](#what-a-page-that-took-over-can-still-do)).
+
+Two addresses are of one site if their hosts end in the same registered
+name. That is the last two labels (`www.example.com` and
+`img.example.com`), or three when the last has two letters and the one
+before it is `co`, `com`, `org`, `net`, `ac`, `gov`, `edu`, `or`, `ne`,
+`go`, `me`, `ltd`, `plc`, `sch` or `id` (`news.example.co.uk`), or one
+label more than a host that gives its users names: `github.io`,
+`gitlab.io`, `blogspot.com`, `wordpress.com`, `tumblr.com`,
+`amazonaws.com`, `s3.amazonaws.com`, `cloudfront.net`, `herokuapp.com`,
+`netlify.app`, `vercel.app`, `pages.dev`, `workers.dev`, `web.app`,
+`firebaseapp.com`, `appspot.com`, `azurewebsites.net` and `neocities.org`
+(so `a.github.io` and `b.github.io` are two sites). A host that is a
+number is a site by itself. This is an approximation: Expedition has no
+list of public suffixes, so two sites under a suffix that is in neither
+table (`a.k12.ca.us` and `b.k12.ca.us`, regional Amazon hosts) count as
+one, and a picture of the one is fetched with the jar from a page of the
+other. libcurl sends each cookie only to the hosts it was set for, so
+that matters for cookies set on the shared suffix itself.
 
 ## Style sheets
 
@@ -176,6 +437,7 @@ almost all of its memory with it.
 | `desktop/src/web_url.c` | Addresses: resolving a link against its page, escaping, what was typed. |
 | `desktop/src/web_html.c` | A tolerant one-pass HTML reader. It produces a flat list of items (words, breaks, pictures, controls) with a style and a link each, not a tree. |
 | `desktop/src/web_css.c` | Style sheets: parsing to a compact rule list indexed by id, class and tag, matching against the reader's stack of open elements and their earlier siblings, and the cache of sheets. |
+| `desktop/src/web_reader.c` | The tables the reader view and lean fetching go by: the names that mark furniture, the words of a page that asks for scripts, the addresses of counting pictures, which hosts are one site, FrogFind's reader. |
 | `desktop/src/web_layout.c` | Breaks the items into lines for a width, sets tables in columns, draws them and finds what is under the pointer. A table's row is one line as tall as the row. |
 | `desktop/src/web.c` | The view: toolbar, address field, scrolling, history, forms. It has no file descriptors and no clock, so the host test drives it whole. |
 | `desktop/src/web_fetch.c`, `web_app.c` | Asking for a fetch and reading the reply without blocking; the window and its event loop. |
@@ -194,7 +456,9 @@ the build and keep their own licences; none of their code is in this
 repository.
 
 The helper takes the address as its argument, `-p` to read a form's body
-from standard input, `-j FILE` for the cookie jar and `-a TYPES` for the
+from standard input, `-j FILE` for the cookie jar (left out for another
+site's pictures and sheets), `-s` to follow redirects only to the host of
+the address (for a page's own pictures and sheets) and `-a TYPES` for the
 Accept header. It writes lines and then the body:
 
 ```
@@ -205,10 +469,12 @@ type text/html; charset=utf-8
                                      an empty line, then the body
 ```
 
-or `error TEXT` in place of all that. It follows only `http:` and `https:`
-redirects. Set `EXPEDITION_FETCH` to use another program in its place; it
-must be a static program that lives with the helper's confinement, or
-`EXPEDITION_NOSANDBOX=1` must be set too.
+or `error TEXT` in place of all that, or with `-s` the line `moved URL`
+and an empty line for a redirect to another host, which it does not
+fetch. It follows only `http:` and `https:` redirects. Set
+`EXPEDITION_FETCH` to use another program in its place; it must be a
+static program that lives with the helper's confinement and knows `-s`,
+or `EXPEDITION_NOSANDBOX=1` must be set too.
 
 ## Confinement
 
@@ -232,7 +498,7 @@ deskweb ---- address, pipes ----> starter --- fork, exec ---> helper
 
 | process | what it does | when it confines itself |
 |---|---|---|
-| `deskweb` | The window. Reads pages, style sheets and pictures. | After it has connected to the desktop, restricted that connection, made its window and found the file named on its command line; before it reads a page, a local file or the bookmarks. |
+| `deskweb` | The window. Reads pages, style sheets and pictures. | After it has connected to the desktop, restricted that connection, made its window and found the file named on its command line; before it reads a page, a local file, the bookmarks or the preferences. |
 | the starter (`expedition-run` in `ps`) | A copy of `deskweb`, forked first of all. Starts one helper for each fetch and ends it. | Before it takes its first request. |
 | the helper (`expedition-fetch`) | One request with libcurl. | First thing in `main`, before it looks at its arguments. |
 
@@ -240,11 +506,15 @@ The starter is there because both mechanisms are inherited by every
 program a process starts: a helper started by a confined `deskweb` could
 make no socket either. The starter is forked while there is nothing to
 inherit and takes requests from `deskweb` over a socket pair: an address,
-an Accept header, whether a form's body follows, and the pipes for the
-body and the reply. It does not trust them. The address must begin with
-`http://` or `https://` and hold no control characters, and `deskweb`
-chooses neither the program that is run nor the cookie jar nor the
-environment. `deskweb` itself then needs no fork, no exec, no signal and
+an Accept header, whether a form's body follows, which use of the cookie
+jar the fetch has ([Cookies](#cookies)), and the pipes for the body and
+the reply. It does not trust them. The address must begin with `http://`
+or `https://` and hold no control characters, the use of the jar must be
+one of the three numbers the starter knows, and `deskweb` chooses neither
+the program that is run nor where the cookie jar is nor the helper's
+options nor the environment. Where a helper answers `moved URL`, it is
+`deskweb` that asks the starter again for that address, which is checked
+like any other. `deskweb` itself then needs no fork, no exec, no signal and
 no new socket at all. The starter waits two seconds for a helper that has
 closed its pipe and then kills it.
 
@@ -305,7 +575,7 @@ may only be read.
 | | `deskweb` | starter | helper |
 |---|---|---|---|
 | Read files | `/usr/share/doc`; the file Expedition was started with (from Finder or the command line), and where that is in a folder of the user's own, that folder and all below it ([Local files](#local-files)) | the helper's program, the files in `/etc`, `/dev/urandom` | `/etc/ssl/certs/ca-certificates.crt`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/urandom` |
-| Read, make, write, replace and remove plain files | `~/Downloads/Expedition`, `~/.config/expedition` (the bookmarks) | `~/.config/expedition-cookies` | `~/.config/expedition-cookies` |
+| Read, make, write, replace and remove plain files | `~/Downloads/Expedition`, `~/.config/expedition` (the bookmarks and the preferences) | `~/.config/expedition-cookies` | `~/.config/expedition-cookies` |
 | List a folder | no | no | no |
 | Run a program | none | the helper | none |
 | Make a folder, a link, a device, a socket or a pipe by name; move a file to another folder | no | no | no |
@@ -513,8 +783,9 @@ is answered with the same text. Files on the computer still open.
 `deskweb` then applies whichever of the two layers the kernel does have
 (on a kernel without Landlock, its list of system calls), restricts its
 connection to the desktop as always, and neither reads nor writes the
-bookmarks: a page that took over an earlier, confined run could have
-written that file.
+bookmarks or the preferences: a page that took over an earlier, confined
+run could have written those files. Command-I still turns pictures off
+until Expedition quits.
 The helper decides for itself in the same way: started on such a kernel
 it fetches nothing and answers `error The part of Expedition that reaches
 the network could not confine itself (...)`.
@@ -536,8 +807,9 @@ is not Linux (the host tests on macOS) leaves all of this out.
 If a page takes over `deskweb` it can:
 
 - read and change the files in `~/Downloads/Expedition` (what the user
-  saved with Command-S) and the bookmarks (a bookmark could then lead to
-  a look-alike of the site it names), read `/usr/share/doc`, and read
+  saved with Command-S), the bookmarks (a bookmark could then lead to
+  a look-alike of the site it names) and the preferences (pictures on or
+  off), read `/usr/share/doc`, and read
   the file the window was opened with (from Finder or the command line)
   and, where that was allowed, its folder;
 - leave files in `~/Downloads/Expedition`. None can be a program for
@@ -658,12 +930,44 @@ field and the address drawn as keys move the caret, style sheets that
 come after a find, bookmark files edited by hand, lists and titles that
 grow when written as HTML, untitled pages, `file:` bookmarks, network
 pages that try to reach a file, its source or the remove links, a
-source asked for and then given up, and sources cut short. Last the
-order the application starts in: the home page is made with the window,
-before the bookmarks are read and before a failed confinement is known,
-and must be made again with both (in its place in history, and not
-while a page named on the command line is on its way). It writes
-pictures of the window to `desktop/obj/shots`.
+source asked for and then given up, and sources cut short. For
+reading, on `reader-article.html` (a page with `<main>`, an article and
+furniture), `reader-plain.html` (no such marks, a table for its layout),
+`reader-links.html` (all links) and `reader-script.html` (built by
+scripts): what the reader view keeps and leaves out, its fall back to the
+whole page, the view as a state of the window (a link, Back, the home
+page, a typed field, also where the view shows fewer fields), the notice
+on pages built by scripts, its link and the status line, short pages that
+get no notice (with a tag manager's hidden frame or a counting picture in
+`<noscript>`, and with sentences that only mention JavaScript), frames
+that get no link, that nothing goes to FrogFind without a click or the key,
+FrogFind's address for pages over HTTP and HTTPS, with a name and
+password, and for hosts it is not told of, pictures off with one fetched
+by a click and a linked one, that Command-E fetches no picture again, the
+prefs lines, which fetches may carry cookies and which hosts are one
+site, tracking pictures left out, and the reader view on pages cut short
+and damaged (200 rounds a page). Short pages in the test itself check the
+rules that keep the view from losing the text: teasers and comments in
+`<article>`, names with a topic in them, a frame named for its side bar,
+titles in headers and linked headlines, a form and a link around the main
+part, the page's colours, and pages of which the view would show nothing
+(a frame in a menu, beside an empty main part). Last, both views
+together with the rest: finding, Select All and copying, a field typed in
+while the window's width crosses an `@media` width, a `file:` link, the
+source and the way back, saving, bookmarks and their remove links, and
+pictures off through another width. Then the order the application
+starts in: the home page is made with the window, before the bookmarks
+are read and before a failed confinement is known, and must be made
+again with both (in its place in history, and not while a page named on
+the command line is on its way). It writes pictures of the window to
+`desktop/obj/shots`.
+
+The redirect rule of the helper is not in these tests: the helper needs
+libcurl. It was tried on the build host (libcurl 8.7.1) against a local
+server that redirects to the same and to another host and records the
+`Cookie` headers it gets, and the QEMU test below does the same with the
+m68k helper, through the starter.
+
 Nothing is confined in that test. `test_confine` builds the seccomp filter
 for each list shape and runs it in a small interpreter: both byte orders,
 arguments at either place (the m68k kernel shifts them by one), every
@@ -704,45 +1008,75 @@ given by its whole path as Finder gives it, with a `#`, a blank and a
 `%` in its name, one in `/tmp` (without the file beside it), and is
 refused the cookie jar named the same way. Started with nothing, its
 first home page must list the bookmark kept before (the test saves that
-page and reads the file). Last it reads the desktop's log: the desktop must have refused the self-test's messages and closed
+page and reads the file). Then reading, with three
+names for the host computer in the guest's `/etc/hosts` that make two
+sites of it, and a cookie of each in the jar: a page whose pictures and
+style sheet are sent on to the same host, to another host of the page's
+site, to another site, and from there back. The test's server records
+the `Cookie` header of each request: the cookies must go along within
+the host, the site's cookie alone to the site's other host, and nothing
+to the other site (whose own cookie is in the jar) nor back from it; the
+helper run by hand with `-s` must answer `moved` and ask the other host
+nothing; counting pictures must not be asked for. Command-E must fetch
+nothing, the next page must come in the reader view (the picture in its
+main part is fetched, the one in its menu only when the view is turned
+off), Command-I must write `pictures off` to the prefs file and the next
+page's picture must wait, and an Expedition started afterwards must read
+that choice once it is confined. Last it reads the desktop's
+log: the desktop must have refused the self-test's messages and closed
 the connection that kept sending them, and must have refused nothing,
 the clipboard included, to any of the Expeditions that were run.
 `--online` also reads https://example.com/ (with the helper alone and in
-the confined browser) and a Wikipedia article. Results go to
+the confined browser) and a Wikipedia article, and asks FrogFind's reader
+for https://example.com/ over HTTPS: with the helper alone, and with
+Shift-Command-E in the confined browser, where the page saved afterwards
+must be FrogFind's answer for that address. That sends two requests to
+FrogFind, a service of someone else, each time the test is run. Results go to
 `out/expedition`. Finder itself is not driven: the test starts `deskweb`
 with a path as Finder does.
 
 `--no-landlock` boots the same kernel with `lsm=capability` instead, and
 checks that the helper and Expedition fetch nothing and say why, that
-`deskweb` still filters its system calls and keeps no bookmark, and that
-`EXPEDITION_NOSANDBOX=1` brings the network back. Results go to
+`deskweb` still filters its system calls and keeps neither a bookmark nor
+a preference, and that `EXPEDITION_NOSANDBOX=1` brings the network back
+(where `deskweb` itself starts the helper, with `-s` for the page's
+picture). Results go to
 `out/expedition-no-landlock`.
 
 ## Measured
 
 On 23 December 2026, QEMU Quadra 800 with 64 MB, 640x480 in 256 colours,
-Linux 6.18.68 with Landlock version 7, on the tree with main's decoder
-bounds checks and client library merged in: all 57 steps passed with
-`--online`, and all 10 with `--no-landlock`. The self-tests passed whole
-(67 lines for `deskweb`, 35 for the helper), with each layer alone, and
+Linux 6.18.68 with Landlock version 7: all 76 steps passed with
+`--online`, and all 11 with `--no-landlock`. The self-tests passed whole
+(70 lines for `deskweb`, 35 for the helper), with each layer alone, and
 against the desktop (41 lines). No system call was refused while
-browsing, and the desktop refused nothing to the eight Expeditions the
+browsing, and the desktop refused nothing to the nine Expeditions the
 test ran. `deskweb` used 1.8 MB of resident memory with the test page and
 its picture and 5.7 MB with the Wikipedia article "Mac (computer)" and
-its pictures; the starter showed 0.9 MB, nearly all of it pages it shares
+its pictures; the starter showed 0.7 MB, nearly all of it pages it shares
 with `deskweb`. With the page budget of this machine `deskweb` had 2.9 MB
 mapped and an address space limit of 30.9 MB; the starter 2.6 MB and
-18.6 MB. In the m68k `desk` the browser's code is about 118 KB, of which
-the confinement and its self-tests are 24 KB; the helper is 838 KB.
+18.6 MB. In the m68k `desk` the browser's code is about 131 KB, of which
+the confinement and its self-tests are 24 KB and the reader view's tables
+4 KB; the helper is 838 KB.
+
+In that run the cookie rules held through the starter: of the twelve
+requests for the pictures and the style sheet of the test's page, the
+six on the page's own host carried its cookies, the one on the site's
+other host the site's cookie alone, and the five that went to the other
+site, or back from it, carried none, though the jar held a cookie for
+that site. FrogFind's reader answered the m68k helper's Mbed TLS over
+HTTPS, alone and from the confined browser, with its page that asks for
+one more click.
 
 What confining costs, in QEMU only: `deskweb` and its starter confined
-themselves in 18 ms and the helper in 2 ms; ten fetches of the test page
-by the helper took 0.16 s confined and 0.12 s with
-`EXPEDITION_NOSANDBOX=1`, one run each (earlier runs gave 11 ms, 1 ms,
-0.19 s and 0.14 s, and 8 ms, 0.18 s and 0.17 s: the emulator's clock is
-coarse). Every system call of a confined process also runs its filter,
-or is answered from the kernel's cache for calls that are simply allowed
-([sandbox.md](sandbox.md) 2.3); that cost was not measured apart.
+themselves in 11 ms and the helper in 2 ms; ten fetches of the test page
+by the helper took 0.25 s confined and 0.18 s with
+`EXPEDITION_NOSANDBOX=1`, one run each (a run of the same code an hour
+earlier gave 15 ms, 2 ms, 0.16 s and 0.14 s: the emulator's clock is
+coarse). Every system call of a confined process also runs its filter, or is answered from the kernel's cache for
+calls that are simply allowed ([sandbox.md](sandbox.md) 2.3); that cost
+was not measured apart.
 
 QEMU is far faster than a real 68k Mac: these runs say nothing about how
 long confining, a TLS handshake or a JPEG takes on a 68030. Expedition

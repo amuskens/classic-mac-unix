@@ -2,12 +2,15 @@
  * expedition-fetch - the network's side of Expedition, the desktop's web
  * browser (docs/expedition.md, desktop/src/web_fetch.c).
  *
- *   expedition-fetch [-a ACCEPT] [-j COOKIE-JAR] [-p] URL
+ *   expedition-fetch [-a ACCEPT] [-j COOKIE-JAR] [-p] [-s] URL
  *
  * Fetches one http or https address with libcurl and writes the reply to
  * standard output in the form web_fetch.c describes. With -p the body of
  * a POST is read from standard input (so that what a form holds is not on
- * a command line for others to read).
+ * a command line for others to read). With -s a redirection is followed
+ * only while it stays with the host of URL: one that leads to another
+ * host is reported as "moved" and not fetched, so that the cookies in the
+ * jar go to no host but the one Expedition chose them for.
  *
  * This is the program that talks to servers nobody vouches for, with a
  * TLS library and an HTTP library in it. Before it looks at its arguments
@@ -34,7 +37,7 @@
 #include "web_local.h"
 
 static CURL *curl;
-static int head_sent, secure;
+static int head_sent, secure, stay;
 static char host[256];
 static int local_refused;	/* an address on this computer was asked for */
 
@@ -76,9 +79,21 @@ static void send_head(void)
 	head_sent = 1;
 }
 
+/* With -s: where the reply in hand sends the reader on, or NULL. */
+static const char *moved_to(void)
+{
+	char *to = NULL;
+	return stay && !curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &to) ? to : NULL;
+}
+
 static size_t on_body(char *p, size_t size, size_t n, void *user)
 {
+	long status = 0;
 	(void)user;
+	/* With -s: what comes with a redirection is not the reply. Where it
+	 * leads is known only when all of it has come. */
+	if (stay && !curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) && status >= 300 && status < 400 && status != 304)
+		return size * n;
 	if (!head_sent) send_head();
 	return out(p, size * n) ? 0 : size * n;
 }
@@ -131,17 +146,27 @@ static curl_socket_t on_socket(void *user, curlsocktype purpose, struct curl_soc
 	return socket(a->family, a->socktype | SOCK_CLOEXEC, a->protocol);
 }
 
-static void set_host(const char *url)
+static void host_of(const char *url, char *out, size_t size)
 {
 	const char *p = strstr(url, "://");
 	p = p ? p + 3 : url;
-	const char *at = p + strcspn(p, "/?#");
-	const char *user = memchr(p, '@', (size_t)(at - p));
+	const char *at = p + strcspn(p, "/?#"), *user = NULL;
+	for (const char *q = p; q < at; q++)
+		if (*q == '@') user = q;
 	if (user) p = user + 1;
-	size_t n = strcspn(p, ":/?#");
-	if (n >= sizeof host) n = sizeof host - 1;
-	memcpy(host, p, n);
-	host[n] = 0;
+	size_t n = *p == '[' ? strcspn(p, "]/?#") : strcspn(p, ":/?#");
+	if (n >= size) n = size - 1;
+	memcpy(out, p, n);
+	out[n] = 0;
+}
+
+/* Is the address one of the host that was asked for? */
+static int same_host(const char *url)
+{
+	char to[sizeof host];
+	if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) return 0;
+	host_of(url, to, sizeof to);
+	return !strcasecmp(to, host);
 }
 
 static void fail(CURLcode code, const char *detail)
@@ -441,7 +466,7 @@ int main(int argc, char **argv)
 	const char *accept = "text/html,application/xhtml+xml,text/plain;q=0.9,image/png,image/jpeg,image/gif,*/*;q=0.5";
 	const char *jar = NULL;
 	int post = 0, opt;
-	char errbuf[CURL_ERROR_SIZE] = "", header[400], *body = NULL;
+	char errbuf[CURL_ERROR_SIZE] = "", header[400], *body = NULL, *next = NULL;
 	size_t body_n = 0;
 	const char *unconfined = getenv("EXPEDITION_NOSANDBOX");
 	if (argc > 1 && !strcmp(argv[1], "--confine-test")) return confine_test(argc, argv);
@@ -456,14 +481,15 @@ int main(int argc, char **argv)
 		out("\n", 1);
 		return 1;
 	}
-	while ((opt = getopt(argc, argv, "a:j:p")) != -1) {
+	while ((opt = getopt(argc, argv, "a:j:ps")) != -1) {
 		if (opt == 'a') accept = optarg;
 		else if (opt == 'j') jar = optarg;
 		else if (opt == 'p') post = 1;
+		else if (opt == 's') stay = 1;
 		else return 2;
 	}
-	if (optind + 1 != argc) {
-		fprintf(stderr, "usage: expedition-fetch [-a accept] [-j cookie-jar] [-p] url\n");
+	if (optind + 1 != argc || (post && stay)) {
+		fprintf(stderr, "usage: expedition-fetch [-a accept] [-j cookie-jar] [-p | -s] url\n");
 		return 2;
 	}
 	const char *url = argv[optind];
@@ -472,7 +498,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	secure = !strncmp(url, "https://", 8);
-	set_host(url);
+	host_of(url, host, sizeof host);
 	if (post) {
 		size_t cap = 0;
 		for (;;) {
@@ -497,7 +523,7 @@ int main(int argc, char **argv)
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Macintosh; Linux m68k) Expedition/1.0");
-	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, stay ? 0L : 1L);
 	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
 	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
 	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
@@ -524,7 +550,31 @@ int main(int argc, char **argv)
 	char stage[300];
 	snprintf(stage, sizeof stage, "Looking for %s...", host);
 	line("stage", stage);
-	CURLcode code = curl_easy_perform(curl);
+	CURLcode code;
+	for (int hops = 0;; hops++) {
+		code = curl_easy_perform(curl);
+		/* With -s the redirections are followed here, one at a time,
+		 * and only to the host that was asked for. */
+		const char *to = code == CURLE_OK ? moved_to() : NULL;
+		if (!to) break;
+		if (!same_host(to)) {
+			if (strncmp(to, "http://", 7) && strncmp(to, "https://", 8)) code = CURLE_UNSUPPORTED_PROTOCOL;
+			else {
+				line("moved", to);
+				out("\n", 1);
+				head_sent = 1;
+			}
+			break;
+		}
+		char *url2 = hops < 10 ? strdup(to) : NULL;
+		if (!url2) {
+			code = CURLE_TOO_MANY_REDIRECTS;
+			break;
+		}
+		free(next);
+		next = url2;
+		curl_easy_setopt(curl, CURLOPT_URL, next);
+	}
 	int result = 0;
 	if (code != CURLE_OK && !head_sent) {
 		fail(code, errbuf[0] ? errbuf : curl_easy_strerror(code));
@@ -535,5 +585,6 @@ int main(int argc, char **argv)
 	curl_slist_free_all(headers);
 	curl_global_cleanup();
 	free(body);
+	free(next);
 	return result;
 }

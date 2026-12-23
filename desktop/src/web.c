@@ -23,6 +23,8 @@ enum {
 	KEY_DELETE = 111
 };
 
+enum { KEY_E = 18, KEY_I = 23 };
+
 enum { STEP = 30 };
 
 static const char home_top[] =
@@ -43,6 +45,10 @@ static const char home_page[] =
 	"</ul>"
 	"<p>Expedition shows a page's text, links, pictures, tables and simple forms, in the colours its style "
 	"sheets give. It runs no scripts, so pages that are built by a script stay empty.</p>"
+	"<p><b>Reading:</b> Command-E is the reader view: the page without its menus, side bars and footers, "
+	"for every page until it is pressed again. A page that scripts were to build offers a link to read it "
+	"through FrogFind, and Shift-Command-E sends any page of the public network there. Command-I turns pictures off and on; "
+	"while they are off, a click on a picture's box fetches that one.</p>"
 	"<p><b>Keys:</b> Command-L address, Command-R reload, Command-[ back, Command-] forward, "
 	"Command-F find, Command-G find again, Command-D bookmark the page, Command-B bookmarks, "
 	"Command-U the page's source, Command-S save in Downloads/Expedition. "
@@ -187,12 +193,13 @@ static void draw_status(const Web *w, Surface *s)
 {
 	Rect r = rect_make(0, w->h - WEB_STATUS_H, w->w - WEB_BAR, WEB_STATUS_H);
 	char text[sizeof w->status];
+	const char *status = web_status(w);
 	int n = 0;
 	gfx_set_clip(s, r);
 	gfx_fill(s, r, gfx_screen_bits == 1 ? C_WHITE : C_GRAY1);
 	gfx_hline(s, r.x0, r.x1, r.y0, C_BLACK);
-	for (; w->status[n] && n < (int)sizeof text - 1; n++)
-		text[n] = (char)(w->lay.rom ? w->status[n] : doc_ascii(w->status[n]));
+	for (; status[n] && n < (int)sizeof text - 1; n++)
+		text[n] = (char)(w->lay.rom ? status[n] : doc_ascii(status[n]));
 	text[n] = 0;
 	gfx_text(s, 6, r.y0 + 11, text, C_BLACK, 0);
 }
@@ -828,78 +835,117 @@ static int hist_go(Web *w, int at)
 	return was | WEB_REDRAW | WEB_TITLE | WEB_IMAGES;
 }
 
-/* The page read again with the style sheets at hand and the window's
- * width now. Fields keep what was typed in them, and pictures that came
- * stay, found by their address; the selection goes. 0 if the page is not
- * at hand. The caller lays it out. */
-static int reread(Web *w)
+static uint32_t name_hash(const char *s)
+{
+	uint32_t h = 2166136261u;
+	for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
+	return h;
+}
+
+/* A picture of the page before it was read again. */
+typedef struct {
+	char *src;
+	int16_t attr_w, attr_h;
+	uint8_t state;
+	Pic pic;
+} KeptImage;
+
+/* The page read again from the copy in hand, with the style sheets that
+ * have come and the window's width now. `again`: it is read the way it
+ * was read before (new sheets, another width); otherwise the reader view
+ * was turned on or off and its fallback is found anew. Fields keep what
+ * was typed in them, and pictures that came or could not be had stay,
+ * found by their address; the selection goes. 0 if the page is not at
+ * hand. The caller lays it out. */
+static int reread(Web *w, int again)
 {
 	WebEntry *e = w->hist_at >= 0 && w->hist_at < w->hist_n ? &w->hist[w->hist_at] : NULL;
 	if (!e || !e->body || !e->url || strcmp(e->url, w->url)) return 0;
-	int nc = w->doc.n_controls;
+	int nc = w->doc.n_controls, ni = 0;
 	WebControl *keep = nc ? malloc((size_t)nc * sizeof *keep) : NULL;
 	if (keep) {
 		memcpy(keep, w->doc.controls, (size_t)nc * sizeof *keep);
-		for (int i = 0; i < nc; i++) w->doc.controls[i].edit = NULL;
+		for (int i = 0; i < nc; i++) {
+			w->doc.controls[i].edit = NULL;
+			/* the names are in the page that goes: what is left of them */
+			keep[i].name = keep[i].name ? name_hash(web_str(&w->doc, keep[i].name)) : 0;
+		}
 	}
-	struct { char *src; WebImage im; } *pics = w->doc.n_images ? malloc((size_t)w->doc.n_images * sizeof *pics) : NULL;
-	int np = 0;
+	/* the pictures that came, and those that could not be had, by address */
+	KeptImage *pics = w->doc.n_images ? calloc((size_t)w->doc.n_images, sizeof *pics) : NULL;
 	for (int i = 0; pics && i < w->doc.n_images; i++) {
 		WebImage *im = &w->doc.images[i];
-		if (im->state == WIMG_WAIT || !(pics[np].src = strdup(web_str(&w->doc, im->src)))) continue;
-		pics[np++].im = *im;
-		im->pic.px = NULL;
+		if ((im->state != WIMG_OK && im->state != WIMG_BAD) || !im->src || !(pics[ni].src = strdup(web_str(&w->doc, im->src)))) continue;
+		pics[ni].attr_w = im->attr_w;
+		pics[ni].attr_h = im->attr_h;
+		pics[ni].state = im->state;
+		pics[ni++].pic = im->pic;
+		memset(&im->pic, 0, sizeof im->pic);
 	}
+	w->styles.read_as = again && w->doc.reader ? w->doc.read_as + 1 : 0;
 	web_doc_free(&w->doc);
 	w->pic_bytes = 0;
 	w->img_next = 0;
 	w->sheet_next = 0;
 	w->gen++;
 	web_parse(&w->doc, e->url, e->type, e->body, e->n, w->budget / 2, &w->styles);
-	for (int i = 0; i < w->doc.n_images; i++) {
-		WebImage *im = &w->doc.images[i];
-		for (int j = 0; j < np; j++)
-			if (pics[j].src && !strcmp(pics[j].src, web_str(&w->doc, im->src))) {
-				im->state = pics[j].im.state;
-				im->pic = pics[j].im.pic;
-				w->pic_bytes += pic_bytes(&im->pic);
-				free(pics[j].src);
-				pics[j].src = NULL;
-				break;
-			}
-	}
-	for (int j = 0; j < np; j++)
-		if (pics[j].src) {
-			pic_free(&pics[j].im.pic);
-			free(pics[j].src);
-		}
-	free(pics);
-	/* The text is laid out anew: what is hidden or changed by the sheets
-	 * moves the rest, so a selection would land on other words. */
+	w->styles.read_as = 0;
+	/* The text is laid out anew: what is hidden or changed by the sheets,
+	 * or left out by the reader view, moves the rest, so a selection
+	 * would land on other words. */
 	w->sel_a = w->sel_b = 0;
 	w->selecting = 0;
 	int same = w->doc.n_controls == nc && (keep || !nc);
 	for (int i = 0; same && i < nc; i++) same = w->doc.controls[i].type == keep[i].type;
-	for (int i = 0; keep && i < nc; i++) {
-		if (same) {
-			WebControl *c = &w->doc.controls[i];
-			if (c->edit && keep[i].edit) memcpy(c->edit, keep[i].edit, WEB_FIELD_MAX);
-			c->checked = keep[i].checked;
-			c->opt_sel = keep[i].opt_sel;
-		}
-		free(keep[i].edit);
+	/* The same fields: each keeps its own. Else the page shows more or
+	 * fewer of them, and each takes what the next one of its kind and
+	 * name held. */
+	for (int i = 0, from = 0; keep && i < w->doc.n_controls; i++) {
+		WebControl *c = &w->doc.controls[i];
+		int k = same ? i : -1;
+		uint32_t name = c->name ? name_hash(web_str(&w->doc, c->name)) : 0;
+		for (int j = from; k < 0 && name && j < nc; j++)
+			if (keep[j].type == c->type && keep[j].name == name) k = j;
+		if (k < 0) continue;
+		from = k + 1;
+		if (c->edit && keep[k].edit) memcpy(c->edit, keep[k].edit, WEB_FIELD_MAX);
+		c->checked = keep[k].checked;
+		if (keep[k].opt_sel < c->opt_count) c->opt_sel = keep[k].opt_sel;
 	}
+	for (int i = 0; keep && i < nc; i++) free(keep[i].edit);
 	free(keep);
 	/* the address and the find field are not the page's: they stay */
 	if (!same && w->focus > 0) w->focus = 0;
+	for (int i = 0; i < w->doc.n_images; i++) {
+		WebImage *im = &w->doc.images[i];
+		if (im->state != WIMG_WAIT && im->state != WIMG_OFF) continue;
+		const char *src = web_str(&w->doc, im->src);
+		for (int k = 0; k < ni; k++) {
+			if (!pics[k].src || pics[k].attr_w != im->attr_w || pics[k].attr_h != im->attr_h || strcmp(pics[k].src, src)) continue;
+			/* one that failed is not asked for again, unless by a click */
+			if (pics[k].state == WIMG_BAD && im->state == WIMG_OFF) break;
+			im->state = pics[k].state;
+			im->pic = pics[k].pic;
+			w->pic_bytes += pic_bytes(&im->pic);
+			memset(&pics[k].pic, 0, sizeof pics[k].pic);
+			free(pics[k].src);
+			pics[k].src = NULL;
+			break;
+		}
+	}
+	for (int k = 0; k < ni; k++) {
+		pic_free(&pics[k].pic);
+		free(pics[k].src);
+	}
+	free(pics);
 	return 1;
 }
 
-/* The page again, now that its style sheets are at hand. The window keeps
- * its place. */
-static void restyle(Web *w)
+/* The page again: now that its style sheets are at hand (`again`), or for
+ * the reader view. The window keeps its place. */
+static void restyle(Web *w, int again)
 {
-	if (!reread(w)) return;
+	if (!reread(w, again)) return;
 	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
 	clamp_scroll(w);
 	/* A sheet that imports others: a few more rounds at most. */
@@ -918,8 +964,123 @@ int web_sheet(Web *w, int sheet, const char *data, size_t n)
 	if (sheet < 0 || sheet >= w->doc.n_need) return 0;
 	web_styles_add(&w->styles, web_str(&w->doc, w->doc.need[sheet]), data, n);
 	if (w->sheet_next < w->doc.n_need) return 0;
-	restyle(w);
+	restyle(w, 1);
 	return WEB_REDRAW | WEB_IMAGES;
+}
+
+/* ------------------------------------------------------------- reading */
+
+/* What the status line shows: with nothing else to say, that the page
+ * was to be built by scripts, that it is in the reader view, or that the
+ * view was of no use for it. */
+const char *web_status(const Web *w)
+{
+	if (w->status[0] || w->loading) return w->status;
+	/* said here as well as in the page, where a page could say the same */
+	if (w->doc.scripted) return "Built by scripts: Shift-Command-E reads this page through FrogFind.";
+	if (!w->styles.reader) return w->status;
+	if (w->doc.reader == 1) return "Reader view: the page without its menus and side bars. Command-E shows all of it.";
+	if (w->doc.reader == 2) return "Reader view would leave too little of this page, so all of it is shown.";
+	return w->status;
+}
+
+/* The lines again after pictures changed their boxes; what is at the top
+ * of the window stays there. */
+static void relayout(Web *w)
+{
+	int item = web_layout_item_at(&w->lay, w->sy);
+	int off = item < 0 ? 0 : w->sy - web_layout_item_y(&w->lay, item);
+	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
+	if (item >= 0 && w->sy) w->sy = web_layout_item_y(&w->lay, item) + off;
+	clamp_scroll(w);
+}
+
+/* The reader view, on or off for this window: the page is read again
+ * from the copy in hand. */
+static int toggle_reader(Web *w)
+{
+	unsigned gen = w->gen;
+	w->styles.reader = !w->styles.reader;
+	w->restyles = 0;
+	restyle(w, 0);
+	w->restyles = 0;
+	if (w->gen != gen) {
+		w->sy = 0;
+		w->sel_a = w->sel_b = 0;
+		w->selecting = 0;
+		if (w->focus > 0) w->focus = 0;
+	}
+	web_set_status(w, !w->styles.reader ? "Reader view is off." :
+			  w->doc.reader ? "" : "Reader view is on. It is for pages of the network and for files.");
+	return WEB_REDRAW | WEB_TITLE | WEB_IMAGES;
+}
+
+/* The page in view through FrogFind's reader, which fetches it and sends
+ * its text as plain HTML. FrogFind learns the address: only a key or a
+ * click on the notice of a page built by scripts leads here. */
+static int through_frogfind(Web *w)
+{
+	char to[WEB_URL_MAX];
+	const char *url = strncmp(w->url, "view-source:", 12) ? w->url : w->url + 12;
+	if (web_frogfind(url, to, sizeof to)) {
+		web_set_status(w, web_same_site(url, WEB_SEARCH) ? "This page is FrogFind's own." :
+				  "FrogFind reads only pages of the public network.");
+		return WEB_REDRAW;
+	}
+	w->refreshes = 0;
+	return go(w, to, NULL, -1, 0);
+}
+
+/* Pictures on or off. Off, those not yet fetched wait for a click. */
+static void set_pictures(Web *w, int on)
+{
+	w->styles.no_pics = !on;
+	for (int i = 0; i < w->doc.n_images; i++) {
+		WebImage *im = &w->doc.images[i];
+		if (on && im->state == WIMG_OFF) im->state = WIMG_WAIT;
+		else if (!on && im->state == WIMG_WAIT) im->state = WIMG_OFF;
+	}
+	w->img_next = 0;
+}
+
+static int toggle_pictures(Web *w)
+{
+	set_pictures(w, w->styles.no_pics);
+	relayout(w);
+	web_set_status(w, w->styles.no_pics ? "Pictures are off. A click on a picture's box fetches that one." : "Pictures are on.");
+	return WEB_REDRAW | WEB_PREFS | WEB_IMAGES;
+}
+
+/* A click on the box of a picture that was not fetched asks for it. */
+static int ask_picture(Web *w, int image)
+{
+	w->doc.images[image].state = WIMG_WAIT;
+	if (w->img_next > image) w->img_next = image;
+	relayout(w);
+	return WEB_REDRAW | WEB_IMAGES;
+}
+
+void web_set_prefs(Web *w, const char *text, size_t n)
+{
+	for (size_t i = 0; i < n;) {
+		size_t e = i, len;
+		while (e < n && text[e] != '\n') e++;
+		for (len = e - i; len && (text[i + len - 1] == ' ' || text[i + len - 1] == '\r'); len--) {}
+		if (len == 12 && !memcmp(text + i, "pictures off", 12)) set_pictures(w, 0);
+		else if (len == 11 && !memcmp(text + i, "pictures on", 11)) set_pictures(w, 1);
+		i = e + 1;
+	}
+}
+
+size_t web_prefs(const Web *w, char *out, size_t size)
+{
+	int n = snprintf(out, size, "pictures %s\n", w->styles.no_pics ? "off" : "on");
+	return n < 0 || (size_t)n >= size ? 0 : (size_t)n;
+}
+
+int web_wants_cookies(const Web *w, const char *url)
+{
+	return web_same_site(url, w->url);
 }
 
 int web_next_image(Web *w, char *url, size_t size)
@@ -990,7 +1151,7 @@ int web_resize(Web *w, int width, int height)
 		/* Other @media rules hold at this width: read the page again.
 		 * Its items change, so the place is kept as a share of them. */
 		w->restyles = 0;
-		if (reread(w)) {
+		if (reread(w, 1)) {
 			flags = WEB_IMAGES;
 			if (item >= 0 && was) item = (int)((long long)item * w->doc.n_items / was);
 			if (item >= w->doc.n_items) item = w->doc.n_items - 1;
@@ -1499,6 +1660,11 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			w->press_in = 1;
 			return WEB_REDRAW;
 		}
+		if (it && it->kind == WI_IMAGE && it->ref >= 0 && it->ref < w->doc.n_images && w->doc.images[it->ref].state == WIMG_OFF) {
+			/* pictures are off: this one is asked for, before its link is followed */
+			w->focus = 0;
+			return ask_picture(w, it->ref);
+		}
 		w->focus = 0;
 		if (it && it->link >= 0 && it->link < w->doc.n_links) {
 			char url[WEB_URL_MAX];
@@ -1605,6 +1771,8 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 				w->refreshes = 0;
 				return go(w, "about:bookmarks", NULL, -1, 0);
 			case KEY_S: return WEB_SAVE;
+			case KEY_E: return e->mods & DESK_MOD_SHIFT ? through_frogfind(w) : toggle_reader(w);
+			case KEY_I: return toggle_pictures(w);
 			case KEY_U: {
 				/* the source, or from the source back to the page */
 				char to[WEB_URL_MAX + 12];
