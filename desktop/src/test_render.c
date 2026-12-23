@@ -116,8 +116,16 @@ int plat_mouse_pending(void)
 	}
 	return pending_mouse;
 }
+/* Once armed, the next poll's start runs this, as the Mac would if it
+ * preempted the desktop there (check_move_hold) */
+static void (*preempt_poll)(void);
 uint32_t plat_now_us(void)
 {
+	if (preempt_poll) {
+		void (*f)(void) = preempt_poll;
+		preempt_poll = NULL;
+		f();
+	}
 	if (fake_poll_clock) return fake_poll_clock += 70000;
 	struct timeval tv;
 	gettimeofday(&tv, NULL);
@@ -205,6 +213,185 @@ static void check_layout_changes(Win *app, const struct desk_shape *restore)
 	check_consistent("palette over guest document");
 	wm_shape(app, restore);
 	check_consistent("restored guest layout");
+}
+
+/* Window moves and closes (docs/desktop.md): while the Mac is inside a
+ * Window Manager call, or before the shape it sent at the end of one has
+ * come, its pixels are not copied; then the shape's own repaint shows the
+ * old place as the Copland desktop and the new one from the buffer. */
+static void fill_guest(Win *app, Rect r, uint8_t c)
+{
+	for (int y = r.y0; y < r.y1; y++)
+		memset(app->buf + y * app->stride + r.x0, c, r.x1 - r.x0);
+}
+
+static Win *race_app;
+static struct desk_wm_sync *race_sync;
+static void mac_enters_call(void)
+{
+	/* SizeWindow: the Mac erases the window before it draws it again */
+	race_sync->busy = 1;
+	fill_guest(race_app, (Rect){ 400, 200, 600, 300 }, C_BLUE);
+}
+
+static void check_move_hold(Win *app, const struct desk_shape *restore, uint32_t *t)
+{
+	uint8_t *pix = scr.pix;
+	const int W = scr.stride;
+	struct desk_wm_sync sync = { 0, 0 };
+	Rect a = { 100, 200, 300, 300 }, b = { 400, 200, 600, 300 };
+	/* the Copland desktop at both places, before the window is there */
+	uint8_t desk_a = pix[250 * W + 200], desk_b = pix[250 * W + 500];
+	struct desk_shape at_a = { .count = 1, .rects = {{100, 200, 300, 300}}, .serial = 1 };
+	struct desk_shape at_b = { .count = 1, .rects = {{400, 200, 600, 300}}, .serial = 2 };
+	app->wm_sync = &sync;
+	sync.shape = 1;
+	fill_guest(app, a, C_FACE1);
+	wm_shape(app, &at_a);
+	CHECK(pix[250 * W + 200] == C_FACE1 && pix[250 * W + 500] == desk_b, "window at its first place");
+	/* MoveWindow starts: the Mac paints the old place with its desktop
+	 * (blue here) and the window at the new one */
+	sync.busy = 1;
+	fill_guest(app, a, C_BLUE);
+	fill_guest(app, b, C_FACE1);
+	app->next_poll = 0;
+	uint32_t polls = app->polls;
+	wm_tick(*t += 100);
+	CHECK(app->polls == polls && pix[250 * W + 200] == C_FACE1,
+	      "no poll while the Mac is inside a window call (window still shows itself)");
+	CHECK(app->next_poll && (int32_t)(app->next_poll - *t) <= 10, "a held poll looks again soon (%d ms)",
+	      (int)(app->next_poll - *t));
+	/* the call has returned and its shape is on its way */
+	sync.busy = 0;
+	sync.shape = 2;
+	app->next_poll = 0;
+	wm_tick(*t += 5);
+	CHECK(app->polls == polls && pix[250 * W + 200] == C_FACE1, "no poll before the call's shape has come");
+	wm_shape(app, &at_b);
+	CHECK(pix[250 * W + 200] == desk_a && pix[250 * W + 500] == C_FACE1,
+	      "the shape shows the old place as the Copland desktop, the new one as the window");
+	check_consistent("window moved");
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(app->polls == polls + 1 && !app->holding, "polling again after the shape");
+	/* closing: the Mac erases the window inside CloseWindow */
+	sync.busy = 1;
+	fill_guest(app, b, C_BLUE);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1, "a closing window keeps its pixels while the Mac closes it");
+	sync.busy = 0;
+	sync.shape = 3;
+	struct desk_shape none = { .count = 0, .serial = 3 };
+	wm_shape(app, &none);
+	CHECK(pix[250 * W + 500] == desk_b, "the closed window's place shows the Copland desktop");
+	check_consistent("window closed");
+	/* a Mac stuck inside a call is shown after WM_HOLD_MS */
+	sync.shape = 4;
+	struct desk_shape again = at_b;
+	again.serial = 4;
+	fill_guest(app, b, C_FACE1);
+	wm_shape(app, &again);
+	sync.busy = 1;
+	fill_guest(app, b, C_BLACK);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1, "held at the start of a stuck call");
+	app->next_poll = 0;
+	wm_tick(*t += WM_HOLD_MS);
+	CHECK(pix[250 * W + 500] == C_BLACK && app->hold_capped, "shown after %d ms inside one call", WM_HOLD_MS);
+	app->next_poll = 0;
+	fill_guest(app, b, C_FACE1);
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1, "and polled normally while it stays there");
+	sync.busy = 0;
+	/* A close followed by the next window, which GetNewDialog does not
+	 * announce: macbox keeps the list's emptying back for a while
+	 * (DESK_WM_GAP) and the old window stays as it was meanwhile */
+	sync.shape = 5;
+	struct desk_shape at_a5 = at_a;
+	at_a5.serial = 5;
+	fill_guest(app, a, C_FACE1);
+	fill_guest(app, b, C_FACE1);
+	wm_shape(app, &at_a5);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 200] == C_FACE1 && !app->holding, "a window before it closes");
+	sync.busy = DESK_WM_GAP;
+	fill_guest(app, a, C_BLUE);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	app->next_poll = 0;
+	wm_tick(*t += WM_HOLD_MS);
+	CHECK(pix[250 * W + 200] == C_FACE1 && app->holding && !app->hold_capped,
+	      "held past %d ms while the Mac waits for the next window", WM_HOLD_MS);
+	/* the next dialog comes at b */
+	fill_guest(app, b, C_FACE1);
+	sync.busy = 0;
+	sync.shape = 6;
+	struct desk_shape at_b6 = at_b;
+	at_b6.serial = 6;
+	wm_shape(app, &at_b6);
+	CHECK(pix[250 * W + 200] == desk_a && pix[250 * W + 500] == C_FACE1 && !app->holding,
+	      "the next window replaces the closed one without an empty desktop between");
+	/* ... or none comes: the empty shape after the wait, and the cap */
+	sync.busy = DESK_WM_GAP;
+	fill_guest(app, b, C_BLUE);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1 && app->holding, "held while the list is empty");
+	app->next_poll = 0;
+	wm_tick(*t += WM_GAP_MS);
+	CHECK(pix[250 * W + 500] == C_BLUE && app->hold_capped, "shown after %d ms of an empty list", WM_GAP_MS);
+	sync.busy = 0;
+	sync.shape = 7;
+	struct desk_shape none7 = { .count = 0, .serial = 7 };
+	wm_shape(app, &none7);
+	CHECK(pix[250 * W + 500] == desk_b && !app->holding, "then closed");
+	/* A poll the Mac preempts as it enters a call: the call's shape
+	 * repaints the whole window, even the part whose place stays */
+	Rect pal = { 100, 200, 200, 250 }, pal2 = { 100, 260, 200, 300 };
+	struct desk_shape two = { .count = 2, .rects = {{400, 200, 600, 300}, {100, 200, 200, 250}}, .serial = 8 };
+	fill_guest(app, a, C_BLUE);
+	fill_guest(app, b, C_FACE1);
+	fill_guest(app, pal, C_RED);
+	sync.shape = 8;
+	wm_shape(app, &two);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1 && pix[220 * W + 150] == C_RED && !app->poll_raced,
+	      "a window and a palette");
+	race_app = app;
+	race_sync = &sync;
+	preempt_poll = mac_enters_call;
+	polls = app->polls;
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	preempt_poll = NULL;
+	CHECK(app->polls == polls + 1 && app->poll_raced, "a poll the Mac preempted is noticed");
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(app->polls == polls + 1, "and held after it");
+	/* the call ends: the window is drawn again, the palette has moved */
+	fill_guest(app, b, C_FACE1);
+	fill_guest(app, pal, C_BLUE);
+	fill_guest(app, pal2, C_RED);
+	struct desk_shape moved = { .count = 2, .rects = {{400, 200, 600, 300}, {100, 260, 200, 300}}, .serial = 9 };
+	sync.busy = 0;
+	sync.shape = 9;
+	wm_shape(app, &moved);
+	CHECK(pix[250 * W + 500] == C_FACE1 && pix[280 * W + 150] == C_RED && pix[220 * W + 150] == desk_a &&
+	      !app->poll_raced, "the call's shape repaints the window the preempted poll copied");
+	check_consistent("after a preempted poll");
+	printf("Window move hold: %u holds, %u past the cap, %u preempted polls\n", app->holds, app->holds_capped,
+	       app->poll_races);
+	app->wm_sync = NULL;
+	fill_guest(app, a, C_RED);
+	fill_guest(app, b, C_RED);
+	struct desk_shape back = *restore;
+	back.serial = 10;
+	wm_shape(app, &back);
+	check_consistent("restored after the move test");
 }
 
 /* Fake the PMMU results independently of the platform. A 4 KiB page
@@ -2716,6 +2903,7 @@ int main(int argc, char **argv)
 	wm_set_palette(app, C_RED, 1, desk_palette[C_RED]);
 	CHECK(wm_active_mac() == app, "restored app takes foreground priority");
 	check_layout_changes(app, &shape);
+	check_move_hold(app, &shape, &t);
 	move_to(90, 62, &t);
 	nev = 0;
 	wm_motion_report(&batch, 8, 2, ++t);

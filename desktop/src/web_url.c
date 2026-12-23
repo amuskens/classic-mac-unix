@@ -261,6 +261,13 @@ void web_url_typed(const char *typed, char *out, size_t size, int *guessed)
 	t[n] = 0;
 	out[0] = 0;
 	if (!n) return;
+	if (!strncasecmp(t, "view-source:", 12) && t[12]) {
+		/* the address it is the source of, as if typed */
+		char inner[WEB_URL_MAX];
+		web_url_typed(t + 12, inner, sizeof inner, NULL);
+		if (inner[0] && strlen(inner) + 12 < size) snprintf(out, size, "view-source:%s", inner);
+		return;
+	}
 	int kind = web_url_scheme(t);
 	/* "localhost:8080" has no scheme, whatever it looks like */
 	if (kind == WEB_SCHEME_OTHER && isdigit((unsigned char)t[scheme_len(t)])) kind = WEB_SCHEME_NONE;

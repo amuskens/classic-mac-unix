@@ -264,6 +264,8 @@ extern void OpenDocPrepare(void);
 extern bool SfEmulOp(uint16 opcode, M68kRegisters *r);		// sf_macbox.cpp: native file dialogs
 extern void SfIdlePoint(M68kRegisters *r);
 extern bool SysErrEmulOp(uint16 opcode, M68kRegisters *r);	// syserr_macbox.cpp: the Mac's system errors
+extern bool WmSyncEmulOp(uint16 opcode, M68kRegisters *r);	// wm_sync_macbox.cpp: window moves and closes
+extern void WmSyncIdlePoint(M68kRegisters *r);
 extern void SysErrIdlePoint(M68kRegisters *r);
 extern void SfPrepare(void);
 /*
@@ -317,7 +319,8 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	if ((uint16)opcode >= M68K_EMUL_OP_MAX &&
 	    (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||
 	     PrintEmulOp((uint16)opcode, r) || OpenDocEmulOp((uint16)opcode, r) ||
-	     SfEmulOp((uint16)opcode, r) || SysErrEmulOp((uint16)opcode, r))) {
+	     SfEmulOp((uint16)opcode, r) || SysErrEmulOp((uint16)opcode, r) ||
+	     WmSyncEmulOp((uint16)opcode, r))) {
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -339,6 +342,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		if (desk_window_mode) DeskIdlePoint(r);
 		OpenDocIdlePoint(r);	// close requests have priority over documents
 		SfIdlePoint(r);
+		if (desk_window_mode) WmSyncIdlePoint(r);
 		SysErrIdlePoint(r);
 		QdProbeIdlePoint(r);
 		GestaltReportIdlePoint(r);

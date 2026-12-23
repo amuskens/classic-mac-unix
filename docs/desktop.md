@@ -165,6 +165,8 @@ C structs, no parsing. The pixels never travel through the socket.
 | `TITLE`, `DESTROY`, `SELECT` | | | |
 | `PALETTE` window, first, count, RGB | | | |
 | `CLIP_SET` flavours, `CLIP_GET`, `CLIP_WANT` | | `CLIP` generation, flavours | or `ERROR` |
+| `SHAPE` rectangles, serial (app Macs) | | | |
+| `SYNC_WANT` (app Macs) | | `SYNC` **+ memfd** of one page | |
 
 * **Buffers.** The server creates each window's buffer with
   `memfd_create(MFD_ALLOW_SEALING)`, sizes it, seals it against shrinking and
@@ -512,7 +514,8 @@ Mac and ordinary `macbox-run` instances keep their full screens in windows.
 * **Geometry.** The macbox input thread samples the System 7 WindowList,
   each visible WindowRecord's structure region and the Menu Manager's
   MBSaveLoc stack. It sends a `DESK_SHAPE` packet only when the set
-  changes. Each packet holds up to 32 rectangles in screen coordinates.
+  changes, and the Mac thread sends one as soon as a window moves or
+  closes (below). Each packet holds up to 32 rectangles in screen coordinates.
   The server clips every rectangle to the shared buffer and keeps
   the top 20 rows for the bar. Painting, polling and hit testing use the
   same visible areas. Transparent gaps expose the windows underneath.
@@ -530,6 +533,70 @@ Mac and ordinary `macbox-run` instances keep their full screens in windows.
   integration was tested with System 7.5.3 and SimpleText. For a program
   that needs the whole guest desktop, boot with
   `MACBOX_DESKTOP_FRAMED=1` on the Linux kernel command line.
+
+### Window moves and closes
+
+The Mac moves, closes, shows, hides and reorders its windows itself. Its
+screen shows the result before the desktop has the new shape: inside
+`MoveWindow` or `CloseWindow` the old place is already painted with the
+Mac's desktop pattern. A poll in between copied those pixels inside the
+old rectangle, so a strip of the System 7 desktop showed in the window
+for a moment before it moved or went away. Copland Classic's app had the
+same fault and has the same fix.
+
+* **macbox** (`macbox/basilisk/wm_sync_macbox.cpp`) writes a stub for
+  `MoveWindow`, `SizeWindow`, `ZoomWindow`, `ShowWindow`, `HideWindow`,
+  `SelectWindow`, `BringToFront`, `SendBehind`, `CloseWindow` and
+  `DisposeWindow` into the Toolbox trap table, once the Finder has been in
+  front; `ShowHide` too where its entry is the routine's own (in System
+  7.5.3 it is not, and the log says so). The stub runs an EMUL_OP ($71F8), the
+  original call, then another ($71F9). The ROM's `DragWindow` calls
+  `MoveWindow` through the trap table and the Finder's close box goes
+  through `HideWindow` and `DisposeWindow`, so drags and closes are
+  covered (seen in Copland Classic's engine with the same stubs and the
+  Quadra ROM; the first calls of each are logged as `window sync:`).
+* **The sync page.** An app Mac asks for it with `DESK_SYNC_WANT`; the
+  server answers `DESK_SYNC` with a sealed one-page memfd, which it maps
+  read-only and macbox read/write (`struct desk_wm_sync`). `busy` is set
+  while the Mac is inside one of these calls. When the outermost call
+  returns, the Mac thread sends the shape at once (the input thread does
+  not sample during the call), writing its serial to `shape` first, and
+  then clears `busy`.
+* **An empty window list.** A call that empties the target's window list
+  is often followed by the next window from a call that is not patched:
+  an installer's `DisposeDialog` and then `GetNewDialog`, a splash screen
+  that hands over to the main window, `HideWindow` and `ShowWindow` on an
+  application's only window. So the empty shape still waits the usual 12
+  ticks (60 for an installer) before it is sent, and meanwhile `busy` is
+  `DESK_WM_GAP` (2): the desktop keeps the old window's pixels instead of
+  showing its desktop, the dock and a focus change for a moment. The
+  next window's shape, or the empty one after the wait, ends it.
+* **The desktop** (`wm_app_hold` in `wm.c`) does not poll an app Mac's
+  window while `busy` is set or its last `DESK_SHAPE` has another serial
+  than `shape`; it looks again 10 ms later. The shape's own repaint then
+  shows the old place as the Copland desktop and the new one from the
+  buffer, and polling resumes. After 150 ms (`WM_HOLD_MS`) in one call,
+  or 1.5 s (`WM_GAP_MS`) with `DESK_WM_GAP`, the window is polled anyway,
+  so a Mac stuck in a window definition still updates. The desktop's log
+  says how many polls it held when the window closes.
+* **A poll that overlaps a call.** The Mac runs while the desktop copies
+  (on a 68k, where both share one processor, it can preempt the desktop
+  in the middle of a poll). The desktop reads `busy` and `shape` before a
+  poll and again after it; if the Mac entered a call or sent a shape
+  meanwhile, the rows just copied may show its desktop inside the old
+  shape. They stay until the call's shape comes, which then repaints the
+  whole window from the buffer instead of only the rectangles that
+  changed. The log counts these polls.
+
+`MACBOX_WM_SYNC=off` leaves the traps alone. Limits: the desktop keeps no
+copy of the Mac's pixels, so only polling waits; another repaint of the
+window's area during the hold (a menu closing over it) reads the buffer
+as it is. A window moved by an application's own code, without these
+traps, goes the old way. A patch below the stub that checks its caller's
+address sees the stub instead. Each patched call costs two EMUL_OPs (two
+illegal-instruction traps on a real 68k), not measured yet. Tested with
+the desktop's host tests (`make -C desktop test`) and, for the stubs,
+with Copland Classic's engine; not yet in QEMU or on a real Mac.
 
 **Closing.** The console Mac's window ("Mac OS", from `macbox-start`) has no
 close box. The windows of `macbox-run`'s Macs have one, and it asks Mac OS
