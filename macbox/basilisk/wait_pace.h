@@ -76,6 +76,9 @@ struct ForegroundPace {
 };
 
 // The tick deadlines on CLOCK_MONOTONIC: origin + k * period, k >= 1.
+// `period` is the spacing of the timer's expiries: the tick signal's
+// interval, 16.667 ms on a 60 Hz kernel, not the Mac's 16.625 ms period
+// (main_macbox.cpp, wait_tick_ns), or the deadlines drift off the ticks.
 // The tick signal's timer and the tick thread both start their schedule
 // at `origin` (main_macbox.cpp). The tick thread may later move its
 // schedule after a stall; a wait capped at a stale phase only ends early,

@@ -245,6 +245,11 @@ static uint32 nap_count, foreground_waits, quiet_waits, idle_batches, idle_perio
 static bool wait_pace_enabled;
 static TickPhase wait_phase;		// the Mac thread's copy of the tick schedule
 static int64 tick_phase_origin;		// set before the Mac runs (tick_signal_start, main)
+// The tick deadlines' spacing: the timer's interval with the tick signal
+// (16.667 ms on a 60 Hz kernel, tick_signal_start), else 0 for
+// TICK_PERIOD_NS. Stepping a 60 Hz timer's deadlines by the period would
+// drift them 42 us a tick, a whole tick every 6.6 s.
+static int64 wait_tick_ns;
 static uint32 pace_skip_busy, pace_skip_timing, pace_clock_idle, waits_capped;
 static uint32 fg_wait_max_us, fg_wait_max_since_us;	// longest foreground wait, ever / since the last sample
 static uint64 fg_wait_total_ns;		// time slept in foreground waits
@@ -797,9 +802,10 @@ static int64 wait_for_input(uint32 gen, bool background, unsigned periods = 1, i
 		static TickDeadline deadline;	// the Mac thread's own
 		bool by_tick = false;
 		if (now) {
-			const int64 failsafe = hold && periods > 1 ? (int64)periods * TICK_PERIOD_NS :
+			const int64 tick_ns = wait_tick_ns ? wait_tick_ns : TICK_PERIOD_NS;
+			const int64 failsafe = hold && periods > 1 ? (int64)periods * tick_ns :
 				background ? 120000000 : periods > 1 ? 175000000 : 10000000;
-			deadline.set(wait_until(wait_phase, now, periods, TICK_PERIOD_NS, failsafe, &by_tick));
+			deadline.set(wait_until(wait_phase, now, periods, tick_ns, failsafe, &by_tick));
 			n = idle_futex(FUTEX_WAIT_BITSET_PRIVATE, periods, deadline.time64);
 			woke = mono_ns();
 			if (n == -ETIMEDOUT && by_tick) waits_capped++;
@@ -959,17 +965,18 @@ static bool tick_signal_start(void)
 	its.it_interval.tv_sec = 0;
 	its.it_interval.tv_nsec = tick_interval.interval;
 	its.it_value.tv_sec = 0;
-	its.it_value.tv_nsec = TICK_PERIOD_NS;
+	its.it_value.tv_nsec = tick_interval.interval;	// expiries at origin + k * interval
 	if (timer_create(CLOCK_MONOTONIC, &sev, &tick_timer) < 0) {
 		perror("macbox: tick signal: timer_create");
 		return false;
 	}
-	tick_phase_origin = mono_ns();	// expiries at origin + k * period
+	tick_phase_origin = mono_ns();
 	if (timer_settime(tick_timer, 0, &its, NULL) < 0) {
 		perror("macbox: tick signal: timer_settime");
 		timer_delete(tick_timer);
 		return false;
 	}
+	wait_tick_ns = tick_interval.interval;	// the wait deadlines follow the timer
 	return true;
 }
 

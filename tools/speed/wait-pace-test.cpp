@@ -167,6 +167,33 @@ int main()
 		// a held wait: failsafe periods * P is never the earlier
 		assert(wait_until(ph, now, 8, P, 8 * P, &by_tick) == o + 18 * P && by_tick);
 	}
+	// A 60 Hz kernel's timer fires every jiffy, 16.667 ms, not every
+	// 16.625 ms period. Deadlines stepped by the interval stay on its
+	// expiries; stepped by the period they drift 42 us a tick and are a
+	// whole tick early after about 6.6 s.
+	{
+		const int64_t J = 16666667;	// tick_interval.interval at HZ=60
+		const int64_t o = 2000 * MS + 777;
+		TickPhase on, off;
+		on.start(o);
+		off.start(o);
+		bool by_tick;
+		int64_t worst_on = 0, worst_off = 0;
+		for (int64_t k = 1; k <= 60 * 60; k++) {	// a minute of ticks
+			int64_t now = o + k * J - 5 * MS;	// 5 ms before expiry k
+			int64_t d = wait_until(on, now, 1, J, 10 * MS, &by_tick);
+			assert(by_tick && d == o + k * J);
+			int64_t e = o + k * J - wait_until(off, now, 1, P, 10 * MS, &by_tick);
+			if (e < 0) e = -e;
+			if (d - (o + k * J) > worst_on) worst_on = d - (o + k * J);
+			if (e > worst_off) worst_off = e;
+		}
+		assert(worst_on == 0);
+		assert(worst_off >= 4 * MS);	// the old step: up to the failsafe off the ticks
+		// a held wait of 8 ticks: its failsafe of 8 intervals is never the earlier
+		int64_t now = o + 600 * J + 3 * MS;
+		assert(wait_until(on, now, 8, J, 8 * J, &by_tick) == o + 608 * J && by_tick);
+	}
 	printf("wait-pace: ok\n");
 	return 0;
 }
