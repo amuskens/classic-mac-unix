@@ -291,14 +291,15 @@ most once a second, when a Mac reports that it is busy, so the switch
 applies from the next busy Mac without a restart. With `-v`, desk logs each
 report (`mac TITLE: busy` and `idle again`).
 
-The wait after the last input was 2 s at first. The key or click that
-starts a computation is input, so desk kept its interactive schedule for
-the first 2 s of every computation; on the Snow SE/30 model that was 12 to
-48% of the CPU for the first 1.5 s of a Speedometer test. The Mac's busy
-report already says that it is computing, so 1 s is enough for the first
-redraw after the key. `/etc/desk/no-quiet-soon` or `DESK_NO_QUIET_SOON`
-restores 2 s; desk reads it at the same times as the switch above. Figures:
-[performance-030.md](performance-030.md#quiet-front-one-second-after-the-last-input).
+The wait after the last input was 2 s at first; it is 1 s now, because
+the Mac's busy report already says that it is computing.
+`/etc/desk/no-quiet-soon` or `DESK_NO_QUIET_SOON` restores 2 s; desk reads
+it at the same times as the switch above. This did not change the Snow
+SE/30 Speedometer score (0.212 against 0.211 visible, one run each, desk
+5.5% against 5.6% of the scored window): Speedometer starts timing 2.6 to
+3.8 s after the Return key, so the 2 s had passed before the scored window
+in every run. It only helps a computation that starts within 2 s of the
+key or click. Not measured on a real Mac.
 
 **Unattended display share.** Quiet polling does not cover a Mac that
 redraws much of its window without stopping. Speedometer's Graphics tests

@@ -4541,8 +4541,7 @@ static int poll_interval(Win *w, uint32_t now)
 	 * with wm_quiet_soon off), so the Mac computes and its window changes
 	 * little. The Mac's own report is the evidence, so the wait after the
 	 * key or click that started the work only has to cover its first
-	 * redraw: at 2 s desk took 12 to 48% of an SE/30 for the first 1.5 s
-	 * of a computation (docs/performance-030.md). On a slow machine
+	 * redraw. On a slow machine
 	 * a poll costs as much CPU time as the budget below gives it, so desk
 	 * took a fixed fifth of an SE/30 (docs/desktop.md). Poll once or
 	 * twice a second, then, at about 4% of the time; input, the Mac's
