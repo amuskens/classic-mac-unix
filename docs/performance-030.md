@@ -448,6 +448,7 @@ m68k:68030`), and they run in every macbox test above.
 | `mac_irqdebug` (kernel) | off | the VIA1 timer and ADB interrupts go through `note_interrupt()` again, as before patch 0141 |
 | `timekeeping_tick_fastpath=0` (kernel) | on | every tick takes the NO_HZ doubling loop in `__timekeeping_advance()` again, as before patch 0142 (also at run time in `/sys/module/kernel/parameters/timekeeping_tick_fastpath`) |
 | `MACBOX_VIRQ=0` / `/etc/macbox/no-virq` / `nomacvirq` | on | the Mac's interrupt signal always runs macbox's handler, as before patch 0150 |
+| `MACBOX_QUIET_SCAN=0` / `/etc/macbox/no-quiet-scan` | on | a whole Mac's input thread scans every 100 ms even when nothing has come from desk for a second (see "The input thread of a quiet Mac") |
 | `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
@@ -953,3 +954,42 @@ smaller (its signal is about 5.7 times cheaper and its caches are 4 KB).
 The Time Manager thread still wakes about 9 times a second to tgkill the
 Mac thread; only the delivery of that signal is cheaper now. A kernel-side
 Time Manager deadline would remove those wakes too.
+
+## The input thread of a quiet Mac
+
+macbox's input thread waits in `poll()` on desk's socket. For a whole Mac
+(not an app Mac, so there is no window-shape scan) the timeout was 100 ms:
+about 10 wakes a second, each with two context switches, the `poll()` set-up
+and two `clock_gettime()` calls, to feed the tick watchdog, the crash and
+error-box checks and the Mac's clipboard. In Snow's SE/30 that thread took
+2.0-2.2% of the cycles of the visible Speedometer CPU test, about 2 ms a wake.
+
+Once nothing has come from desk for 60 ticks (1 s), the timeout is now
+500 ms. Any message from desk (a key, the mouse, a clipboard, a file dialog
+answer) wakes `poll()` at once and brings back 100 ms. If the Mac's tick
+count stops, the 1 s never passes, so the tick watchdog (500 ms) keeps its
+old rate exactly when it is needed. App Macs keep their 35 ms shape scan.
+`MACBOX_QUIET_SCAN=0` or `/etc/macbox/no-quiet-scan` turns it off.
+
+Snow SE/30, 16 MB, faithful-ADB snowdrive, snow-bench n=1 per run, model
+time. These are not real-Mac figures:
+
+| image | visible, five runs | mean | input thread % | macbox kernel % | switches/s | Mac share after the first 1.5 s |
+|---|---|---:|---:|---:|---:|---:|
+| main e1a64d8 | 0.213, 0.206, 0.208, 0.211, 0.212 | 0.2100 | 2.0-2.2 | 18.6-19.6 | 26.7-28.5 | 76.7-78.4% |
+| + quiet scan | 0.213, 0.213, 0.215, 0.214, 0.218 | 0.2146 | 0.4-0.5 | 16.7-17.1 | 14.0-19.6 | 79.3-80.1% (one run 75.1%) |
+
+The thread's own share fell by about 1.7 points and the macbox kernel time by
+about 2.2 points, in every run. The mean score rose by 0.0046 (+2.2%). The
+scatter in both rows comes from the first 1.5 s of the window: the Return
+that starts the test is input, so desk polls the window on its interactive
+schedule while Speedometer redraws, and takes 1-28% of those 1.5 s from run
+to run. After that the Mac's share is 2-2.5 points higher with the quiet
+scan (the run at 75.1% had desk's start late in its window). The one
+minimised run (0.184 against 0.182-0.191) cannot show a difference this
+size. Not measured on a real SE/30, IIcx or Quadra; on the Quadra each wake
+is several times cheaper.
+
+The bench's later key presses and its restoring click after a long quiet
+spell reached the Mac at once, as designed. Nothing was run in QEMU.
+
