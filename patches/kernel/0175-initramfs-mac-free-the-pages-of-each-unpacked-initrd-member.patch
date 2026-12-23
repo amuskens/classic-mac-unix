@@ -1,0 +1,93 @@
+Subject: [PATCH] initramfs: mac: free the pages of each unpacked initrd member
+
+do_populate_rootfs() frees the external initrd only after the last file
+of the archive is written, so the compressed copy and the unpacked files
+must fit in RAM together.  The bench initramfs of December 2026 is
+7.99 MB compressed and 16.0 MB unpacked (17.5 MB of ramfs pages: a
+ramfs symlink takes a page), and on a 32 MB QEMU q800 (20.2 MB managed
+with the initrd reserved) the unpack and the drivers probing alongside
+it ran the zone to its min watermark: "System is deadlocked on memory"
+in 3 of 5 boots.
+
+unpack_to_rootfs() already takes concatenated compressed members one at
+a time and knows where each ends.  On Mac kernels free the whole pages
+of the external initrd behind the finished member before the next one
+unpacks, and free the rest at the end as before.  The build writes the
+initramfs as gzip members of about 512 KB of archive each
+(scripts/initramfs-pack.py); the archive is cut between cpio records,
+so every member ends in the Reset state and "gzip -dc" still gives one
+archive.  With a single-member initramfs nothing changes.
+
+Not with retain_initrd/keepinitrd, CONFIG_BLK_DEV_RAM (the fallback
+copies the whole initrd to /initrd.image), CONFIG_CRASH_RESERVE (it
+clears the whole initrd before freeing) or CONFIG_ARCH_KEEP_MEMBLOCK
+(free_initrd_mem() also frees the memblock range), and never for the
+built-in __initramfs.
+---
+--- a/init/initramfs.c
++++ b/init/initramfs.c
+@@ -496,6 +496,28 @@
+ }
+ 
+ static unsigned long my_inptr __initdata; /* index of next byte to be processed in inbuf */
++
++/*
++ * Mac kernels free the pages of each finished compressed member of the
++ * external initramfs while the next member unpacks.  Otherwise the whole
++ * compressed copy stays reserved until the last file is written, and a
++ * 32 MB Mac must hold it and the unpacked files at once.  Only for the
++ * external initrd (never the built-in __initramfs), and only where
++ * nothing reads the initrd again afterwards.
++ */
++static bool initrd_free_early __initdata;
++static unsigned long initrd_freed_upto __initdata;
++
++static void __init initrd_free_consumed(char *buf)
++{
++	unsigned long upto = round_down((unsigned long)buf, PAGE_SIZE);
++
++	if (!initrd_free_early || upto <= initrd_freed_upto)
++		return;
++	free_reserved_area((void *)initrd_freed_upto, (void *)upto,
++			   POISON_FREE_INITMEM, NULL);
++	initrd_freed_upto = upto;
++}
+ 
+ #include <linux/decompress/generic.h>
+ 
+@@ -563,6 +585,8 @@
+ 		this_header = saved_offset + my_inptr;
+ 		buf += my_inptr;
+ 		len -= my_inptr;
++		if (!message)
++			initrd_free_consumed(buf);
+ 	}
+ 	dir_utime();
+ 	/* free any hardlink state collected without optional TRAILER!!! */
+@@ -731,7 +755,16 @@
+ 	else
+ 		printk(KERN_INFO "Unpacking initramfs...\n");
+ 
++	initrd_freed_upto = initrd_start;
++	initrd_free_early = IS_ENABLED(CONFIG_MAC) && !do_retain_initrd &&
++			    !IS_ENABLED(CONFIG_BLK_DEV_RAM) &&
++			    !IS_ENABLED(CONFIG_CRASH_RESERVE) &&
++			    !IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK);
+ 	err = unpack_to_rootfs((char *)initrd_start, initrd_end - initrd_start);
++	initrd_free_early = false;
++	if (initrd_freed_upto > initrd_start)
++		pr_info("Freed %luK of initrd memory while unpacking\n",
++			(initrd_freed_upto - round_up(initrd_start, PAGE_SIZE)) >> 10);
+ 	if (err) {
+ #ifdef CONFIG_BLK_DEV_RAM
+ 		populate_initrd_image(err);
+@@ -757,7 +790,8 @@
+ 	 * free only memory that is not part of crashkernel region.
+ 	 */
+ 	if (!do_retain_initrd && initrd_start && !kexec_free_initrd()) {
+-		free_initrd_mem(initrd_start, initrd_end);
++		/* initrd_freed_upto: the part freed while unpacking, if any */
++		free_initrd_mem(max(initrd_start, initrd_freed_upto), initrd_end);
+ 	} else if (do_retain_initrd && initrd_start) {
+ 		bin_attr_initrd.size = initrd_end - initrd_start;
+ 		bin_attr_initrd.private = (void *)initrd_start;

@@ -155,6 +155,7 @@ def cmd_build(a):
     shutil.copy(tree / "out/vmlinux-test", stage / "vmlinux")
     shutil.copy(tree / "out/initramfs.cpio.gz", stage / "initramfs.in.gz")
     shutil.copy(rom, stage / "ROM")
+    shutil.copy(ROOT / "scripts/initramfs-pack.py", stage / "initramfs-pack.py")
     run(["docker", "run", "--rm", "-v", f"{stage}:/s", "-v", f"{a.volume}:/w:ro",
          "apple-linux-build", "sh", "-ec", """
 cd /tmp && mkdir r && cd r && gzip -dc /s/initramfs.in.gz | cpio -idm --quiet
@@ -171,7 +172,8 @@ if [ -f "$m" ] && grep -q '"$mem" -le 12 ]' "$m"; then
     sed -i 's/"$mem" -le 12 ]/"$mem" -le 11 ]/' "$m"
     echo "bench: S05machine console-Mac cap lowered to 11 MB"
 fi
-find . | cpio -o -H newc --quiet | gzip -9 > /s/initramfs.cpio.gz
+find . | cpio -o -H newc --quiet > /tmp/initramfs.cpio
+python3 /s/initramfs-pack.py /tmp/initramfs.cpio /s/initramfs.cpio.gz && rm -f /tmp/initramfs.cpio
 m68k-linux-gnu-strip -o /s/vmlinux.stripped /s/vmlinux
 m68k-linux-gnu-nm -n /s/vmlinux > /s/System.map
 mkdir -p /s/syms
@@ -180,7 +182,7 @@ for f in /w/macbox-obj/macbox.debug /w/desk-obj/desk.debug; do
 done
 tbl=$(ls /w/linux-*/arch/m68k/kernel/syscalls/syscall.tbl 2>/dev/null | head -1)
 [ -n "$tbl" ] && cp "$tbl" /s/syscall.tbl || true
-rm -f /s/ROM /s/initramfs.in.gz
+rm -f /s/ROM /s/initramfs.in.gz /s/initramfs-pack.py
 """], env=env)
     shutil.copy(tree / "out/vmlinux-test", work / "vmlinux")
     for f in ("initramfs.cpio.gz", "vmlinux.stripped", "System.map", "syscall.tbl"):
