@@ -701,6 +701,23 @@ Merged from main after the second review; what changed for the sandbox:
   card itself is outside every layer here: a bus-master card can reach all
   memory, as that document says.
 
+### 2.10 Expedition, outside any Mac
+
+The web browser of the native desktop is not a Mac and none of the layers
+above hold it: it runs as the session user. It confines itself with the
+same two mechanisms, Landlock (2.2) and a seccomp allow-list (2.3), before
+it reads a page, and so does its network helper before it looks at its
+arguments. Nothing in it runs as root. As macbox does for its shells
+(2.6), it forks a small starter before it confines itself, because a
+confined process cannot start a program that needs more than it has.
+[expedition.md](expedition.md#confinement) lists the rules and the system
+calls, says what happens on a kernel that has neither mechanism (it
+fetches nothing), and what a page that took Expedition over can still do.
+`desktop/src/confine.c` holds the code for both mechanisms; it shares
+none with `sandbox_macbox.cpp`, which is C++ in another program. Tests:
+`deskweb --confine-test`, `/usr/libexec/expedition-fetch --confine-test`
+and `tools/expedition/qemu-test.py`.
+
 ## 3. Several Macs
 
 `doas /usr/sbin/macbox-run NAME` (`permit nopass :staff as root cmd
