@@ -223,9 +223,9 @@ void web_field_draw(const WebLayout *l, Surface *s, Rect r, const char *text, in
 		    int focus, int caret, int first, int select_all);
 int web_field_hit(const WebLayout *l, Rect r, const char *text, int password, int first, int x);
 int web_field_scroll(const WebLayout *l, Rect r, const char *text, int password, int caret, int first);
-/* Where the text between two offsets in the pool is set, on the lines
- * between page heights y0 and y1: up to max rectangles in page
- * coordinates. */
+/* Where the text between two offsets in the pool is set, in the pieces
+ * that reach between page heights y0 and y1: up to max rectangles in
+ * page coordinates. */
 int web_layout_range(const WebLayout *l, const WebDoc *d, uint32_t from, uint32_t to, int y0, int y1, Rect *out, int max);
 /* The offset in the pool of the text nearest a point of the page, or -1. */
 long web_layout_text_at(const WebLayout *l, const WebDoc *d, int x, int y);

@@ -43,11 +43,19 @@ looked for at once, without regard to case, and selected where it is
 found; Return or Command-G goes on to the next, Shift with either goes
 back, and Esc puts the address back. A phrase is found only where the
 page has it in one piece of text: not across a link or a change of
-style.
+style. Copy takes at most what the clipboard holds, about 60 KB; the
+rest of a longer selection is left out. Pressing a link ends the
+selection, and so does the page being laid out again when its style
+sheets come (the find field stays open: Return finds again).
 
 Bookmarks are listed on the home page. Command-B shows them with a link
-to remove each. They are kept in `~/.config/expedition/bookmarks`, an
-address, a tab and a title on each line, which can be edited by hand.
+to remove each; those links work only from that list, so a page from
+the network cannot remove a bookmark. They are kept in
+`~/.config/expedition/bookmarks`, an address, a tab and a title on each
+line, which can be edited by hand. A line without a title, as a page
+without one is bookmarked, is listed by its address. A file larger than
+256 KB is not written again when the bookmarks change, so that what
+Expedition did not read is not lost.
 
 Command-S saves what is in view, exactly as it came, in `~/Downloads`,
 named after the last part of its address, with `.html` added to a page
@@ -56,7 +64,8 @@ Expedition cannot show (an archive, a PDF) is saved the same way, but
 only if all of it came: one fetch may take at most half the page budget
 (see Memory), so a large download is refused rather than kept in part.
 `view-source:` before an address (Command-U) shows the page's HTML as
-text.
+text; Command-S saves that source the same way, and not if it was cut
+short.
 
 ## What it does and does not do
 
@@ -69,7 +78,7 @@ text.
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. |
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
 | Cookies | Kept in `~/.config/expedition/cookies`. Delete the file to forget them. |
-| Local files | `file:///path` in the address field. A page from the network cannot open a `file:` link. |
+| Local files | `file:///path` in the address field, or a bookmark. A page from the network cannot open a `file:` address, nor its `view-source:`, by a link or by a refresh. |
 | Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
@@ -170,7 +179,16 @@ and a 1-bit screen; then finding (as typed, again, back, round the end),
 selecting by dragging and Shift-click (the window must equal one drawn
 afresh), Select All, copying with returns and tabs, the source of a page
 in hand and of one fetched, bookmarks (added, listed, removed by their
-own link only), and the names pages and files are saved under. It writes pictures of the window to `desktop/obj/shots`.
+own link only), and the names pages and files are saved under. Then
+the edges: a copy longer than the clipboard, a page in one tall table
+row and a view crowded with links (every piece of a selection drawn,
+and a drag equal to a redraw), a pressed link in a selection, the find
+field and the address drawn as keys move the caret, style sheets that
+come after a find, bookmark files edited by hand, lists and titles that
+grow when written as HTML, untitled pages, `file:` bookmarks, network
+pages that try to reach a file, its source or the remove links, a
+source asked for and then given up, and sources cut short. It writes
+pictures of the window to `desktop/obj/shots`.
 
 `python3 tools/expedition/qemu-test.py [--online]` boots the desktop on a
 QEMU Quadra 800, starts Expedition from the menu and reads a page with a
