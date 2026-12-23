@@ -200,7 +200,7 @@ switch): macbox OOM-killed in 4 of 4 runs. Boost off: no OOM kill in 7 of
 
 Separate open problem: with main's bench initramfs (7.99 MB compressed,
 16.0 MB unpacked, in December 2026) a 32 MB q800 panics during boot 3
-times in 4 ("System is deadlocked on memory"). The compressed copy and
+times in 5 ("System is deadlocked on memory"). The compressed copy and
 the unpacked ramfs are both held while the archive unpacks. This happens
 with or without 0170, before any boost. The older 7.63 MB initramfs
 boots every time.
