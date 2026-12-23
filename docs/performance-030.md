@@ -966,9 +966,10 @@ error-box checks and the Mac's clipboard. In Snow's SE/30 that thread took
 
 Once nothing has come from desk for 60 ticks (1 s), the timeout is now
 500 ms. Any message from desk (a key, the mouse, a clipboard, a file dialog
-answer) wakes `poll()` at once and brings back 100 ms. If the Mac's tick
-count stops, the 1 s never passes, so the tick watchdog (500 ms) keeps its
-old rate exactly when it is needed. App Macs keep their 35 ms shape scan.
+answer) wakes `poll()` at once and brings back 100 ms. So does a pass that
+finds the Mac's tick count where the previous pass left it (in 500 ms 30
+ticks are due), so the tick watchdog (500 ms) gets its old 100 ms checks
+exactly when it is needed, also when the stall begins in a quiet spell. App Macs keep their 35 ms shape scan.
 `MACBOX_QUIET_SCAN=0` or `/etc/macbox/no-quiet-scan` turns it off.
 
 Snow SE/30, 16 MB, faithful-ADB snowdrive, snow-bench n=1 per run, model

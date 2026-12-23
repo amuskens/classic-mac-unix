@@ -664,9 +664,9 @@ static void tick_kick(void)
 }
 
 // Called from the input thread every 100 ms (video_fbdev.cpp, video_desk.cpp;
-// 500 ms for a whole Mac under desk that has had no input for 1 s): if the
-// tick thread's heartbeat has not moved for TICK_WATCHDOG_NS, interrupt its
-// sleep. Its loop then recomputes the deadline from a fresh read.
+// 500 ms for a whole Mac under desk that has had no input for 1 s while
+// its ticks run): if the tick thread's heartbeat has not moved for
+// TICK_WATCHDOG_NS, interrupt its sleep. Its loop then recomputes the deadline from a fresh read.
 void macbox_tick_watchdog(void)
 {
 	static uint32 last_hb;
