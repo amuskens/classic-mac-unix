@@ -222,6 +222,12 @@ newer.) Rules, from the prefs:
 | `/dev/input` | read, device ioctl |
 | `/dev/null`, `/dev/urandom`, `/proc`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/localtime` | read (null also write) |
 
+The rule for the share also covers what is mounted below it. macbox mounts
+an empty tmpfs of root's on `Volumes` in the share, in the box's mount
+namespace, and the desktop mounts there the places the user grants this
+Mac: folders of the home, other volumes
+([volume-grants.md](volume-grants.md)). macbox cannot mount or unmount.
+
 Everything else, `/etc/passwd` included, is refused (`EACCES`) even where
 DAC would allow it; for the console Mac that includes the rest of the
 user's home (`~/.profile`, `~/.ashrc`, ...). Root does not bypass Landlock,

@@ -57,12 +57,16 @@
 #include "printconf.h"
 #include "clip.h"
 #include "filedialog.h"
+#include "grants.h"
 #include "route.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
+static int user_file(const char *name, char *text, int size, int write);
+struct Client;
+static void mount_granted_places(struct Client *c);
 
 #define MAX_CLIENTS 16
 #define MAX_INPUTS 8
@@ -91,6 +95,7 @@ typedef struct Client {
 	unsigned queued, next;
 	ClipPeer clip;		/* the session clipboard's view of it (clip.c) */
 	RoutePeer route;	/* its requests to open documents in app Macs (route.c) */
+	int places_mounted;	/* its granted places were mounted when it connected (grants.c) */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -280,6 +285,8 @@ static int fb_init(const char *dev)
 		LOG("fb mmap: %s", strerror(errno));
 		return -1;
 	}
+	/* PowerPC maps it cache-inhibited: fills there avoid dcbz (gfx.h) */
+	gfx_set_uncached(fb_map, fb_map_len);
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
 	if (fb_bpp == 8 && !display.gray && !display.console) {
 		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
@@ -1362,16 +1369,42 @@ static void update_mac_priority(void)
 
 /* The quiet hint (docs/quadra-speed.md, "Quiet host"): a file "quiet"
  * beside desk's socket, /run/desk/quiet, exists while a Mac is the active
- * window, the one the person is using. Services that poll read it and
- * poll less: the Finder looks for new volumes and changed folders every
- * 6 s instead of 1.5 s, and bluescsi-wifi waits up to 1 s between idle
- * reads instead of 0.25 s. desk only writes it, on a change of the front
- * window. Off with /etc/desk/no-quiet-hint or DESK_NO_QUIET_HINT
- * (looked at when desk starts); then the file is never there. */
+ * window, the one the person is using, or computes with only the desktop
+ * in front (quiet_hint.h has the rules and why). Services that poll read
+ * it and poll less: the Finder looks for new volumes and changed folders
+ * every 6 s instead of 1.5 s, and bluescsi-wifi waits up to 1 s between
+ * idle reads instead of 0.25 s. Off with /etc/desk/no-quiet-hint or
+ * DESK_NO_QUIET_HINT (looked at when desk starts); then the file is never
+ * there. DESK_QUIET_HOLD_MS (0 to 10000, default 3000) is how long it
+ * outlasts its reason; 0, or /etc/desk/quiet-hint-front-only, gives the
+ * first version: an active Mac only, cleared at once. */
+#include "quiet_hint.h"
 static char quiet_hint_path[sizeof ((struct sockaddr_un *)0)->sun_path];
+static struct quiet_hint quiet_hint;
+static int quiet_hold_ms, quiet_background;
+static enum quiet_front quiet_front_kind(int *any_mac)
+{
+	*any_mac = 0;
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if ((w->flags & DESK_WF_RAW) && w->phase != WM_PRELOADING && w->phase != WM_CLOSING)
+			*any_mac = 1;
+	}
+	if (wm_active_mac()) return QF_MAC;
+	Win *f = wm_front();
+	if (!f || (f->flags & DESK_WF_DESKTOP)) return QF_NONE;
+	return (f->flags & DESK_WF_RAW) ? QF_MAC_IDLE : QF_OTHER;
+}
+static void write_quiet_hint(void)
+{
+	int fd = open(quiet_hint_path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
+	if (fd >= 0) close(fd);
+	else LOG("quiet hint %s: %s", quiet_hint_path, strerror(errno));
+}
 static void update_quiet_hint(int quitting)
 {
-	static int enabled = -1, shown;
+	static int enabled = -1;
+	static enum quiet_reason last = QR_OFF;
 	if (enabled < 0) {
 		enabled = !getenv("DESK_NO_QUIET_HINT") && access("/etc/desk/no-quiet-hint", F_OK) != 0;
 		const char *slash = strrchr(sock_path, '/');
@@ -1379,15 +1412,37 @@ static void update_quiet_hint(int quitting)
 		if (!slash || len + 7 > (int)sizeof quiet_hint_path) enabled = 0;
 		else snprintf(quiet_hint_path, sizeof quiet_hint_path, "%.*s/quiet", len, sock_path);
 		if (quiet_hint_path[0]) unlink(quiet_hint_path);
-		LOG("quiet hint %s", enabled ? quiet_hint_path : "off");
+		const char *s = getenv("DESK_QUIET_HOLD_MS");
+		long hold = s ? strtol(s, NULL, 10) : 3000;
+		quiet_hold_ms = hold >= 0 && hold <= 10000 ? (int)hold : 3000;
+		if (access("/etc/desk/quiet-hint-front-only", F_OK) == 0) quiet_hold_ms = 0;
+		quiet_background = quiet_hold_ms > 0;
+		LOG("quiet hint %s, hold %d ms%s", enabled ? quiet_hint_path : "off", quiet_hold_ms,
+		    quiet_background ? ", also for a Mac behind the desktop" : "");
 	}
-	int on = enabled && !quitting && wm_active_mac() != NULL;
-	if (on == shown) return;
-	shown = on;
-	if (on) {
-		int fd = open(quiet_hint_path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
-		if (fd >= 0) close(fd);
-	} else unlink(quiet_hint_path);
+	uint32_t now = now_ms();
+	int any_mac;
+	enum quiet_reason r = QR_OFF;
+	if (enabled && !quitting) {
+		enum quiet_front front = quiet_front_kind(&any_mac);
+		r = quiet_hint_reason(front, any_mac, quiet_background);
+	}
+	int on = enabled && !quitting && quiet_hint_want(&quiet_hint, r, now, quiet_hold_ms);
+	/* Log what changes it, so a bench run shows when and why. */
+	if (on != quiet_hint.shown || (on && r != last && r != QR_HOLD))
+		LOG("quiet hint %s (%s)", on ? "on" : "off",
+		    r == QR_FRONT ? "a Mac is active" : r == QR_BACKGROUND ? "a Mac behind the desktop" :
+		    r == QR_HOLD ? (on ? "held" : "hold ended") : quitting ? "quitting" : "another window or no Mac");
+	last = r;
+	if (on != quiet_hint.shown) {
+		quiet_hint.shown = on;
+		quiet_hint.checked = now;
+		if (on) write_quiet_hint();
+		else unlink(quiet_hint_path);
+	} else if (quiet_hint_recheck(&quiet_hint, now) && access(quiet_hint_path, F_OK)) {
+		LOG("quiet hint: %s was removed, made again", quiet_hint_path);
+		write_quiet_hint();
+	}
 }
 
 static void log_mouse_queue(void)
@@ -1645,6 +1700,8 @@ static void new_window(Client *c, struct desk_new_window *m)
 	if (flags & DESK_WF_RAW)
 		c->mac = 1;
 	mac_priority_init(c, flags);
+	if (c->verified_mac)
+		mount_granted_places(c);
 	struct desk_window r;
 	memset(&r, 0, sizeof r);
 	r.h.type = DESK_WINDOW;
@@ -1825,6 +1882,26 @@ static int mac_share_root(Client *c, char *root, size_t size)
 	return -1;
 }
 
+/* To the Mac: the dialog is open (NUMBER 0), or the user used one of the
+ * application's own items in it */
+void plat_file_hit(void *cookie, uint32_t id, int number, int value, const char *name)
+{
+	Client *c = NULL;
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i] == cookie) c = clients[i];
+	if (!c)
+		return;
+	struct desk_file_hit m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_FILE_HIT;
+	m.h.len = sizeof m;
+	m.id = id;
+	m.item = number;
+	m.value = value;
+	snprintf(m.name, sizeof m.name, "%s", name ? name : "");
+	send_msg(c, &m, sizeof m, -1);
+}
+
 static void file_answer_to(Client *c, uint32_t id, int status, int replacing, uint32_t type, const char *rel)
 {
 	struct desk_file_answer a;
@@ -1848,6 +1925,106 @@ void plat_file_answer(void *cookie, uint32_t id, int status, int replacing, uint
 			    status == DESK_FILE_OK ? rel : "", status == DESK_FILE_OK ? "\"" : "");
 			file_answer_to(clients[i], id, status, replacing, type, rel);
 		}
+}
+
+/* Each application's last choice, kept in the user's home and read and
+ * written there as the user (user_file) */
+int plat_file_history(char *text, int size, int write)
+{
+	return user_file(".desk-file-history", text, size, write);
+}
+
+/* ------------------------------------------------ granted places (grants.c)
+ * What a Mac may use beyond its shared folder: the user's home folders
+ * and other volumes, mounted into its Volumes folder from out here. */
+
+/* The Mac of client C: its record key and its shared folder */
+static int mac_grant_key(Client *c, char key[GRANT_KEY], char *root, size_t size)
+{
+	char instance[33];
+	return c->verified_mac && mac_peer(c) && mac_instance(c->pid, instance) &&
+	       grants_key(sess_uid, instance, key) && mac_share_root(c, root, size) == 0;
+}
+
+/* When a Mac connects, and again whenever it asks for a dialog (a disk
+ * may have come since): the places it was granted before are mounted, and
+ * the others are offered as closed folders, which bring the question when
+ * the Mac looks into one. */
+static void mount_granted_places(Client *c)
+{
+	char key[GRANT_KEY], root[DESK_FILE_REL];
+	Place places[PLACE_MAX];
+	if (!sess_uid || !mac_grant_key(c, key, root, sizeof root))
+		return;
+	int first = !c->places_mounted;
+	c->places_mounted = 1;
+	int n = places_list(sess_home, places, PLACE_MAX);
+	for (int i = 0; i < n; i++)
+		if (grants_has(sess_uid, key, places[i].id)) {
+			if (!first)
+				continue;	/* (a dialog mounts what is new when a file is chosen) */
+			int err = grants_mount(c->pid, root, &places[i]);
+			LOG("places: \"%s\" for %s (pid %d, %s): %s", places[i].name, c->name, c->pid, key,
+			    err ? "could not be mounted" : "mounted");
+		} else if (grants_offer(c->pid, root, &places[i]) && first)
+			LOG("places: \"%s\" could not be offered to %s (pid %d, %s)", places[i].name, c->name,
+			    c->pid, key);
+}
+
+/* The places the dialog offers the Mac of C, and how the question names it */
+static int file_places(Client *c, FilePlace *out, char *who, size_t who_size)
+{
+	char key[GRANT_KEY], root[DESK_FILE_REL];
+	Place places[PLACE_MAX];
+	if (!sess_uid || !mac_grant_key(c, key, root, sizeof root))
+		return 0;
+	/* an application in its own Mac by its profile's name; any other Mac
+	 * by its window's, since a grant covers every application in it */
+	if (!strncmp(key, "p-", 2))
+		snprintf(who, who_size, "%s", key + 2);
+	else
+		snprintf(who, who_size, "%.30s", c->name[0] ? c->name : "this Mac");
+	int n = places_list(sess_home, places, FDLG_PLACES < PLACE_MAX ? FDLG_PLACES : PLACE_MAX);
+	for (int i = 0; i < n; i++) {
+		memset(&out[i], 0, sizeof out[i]);
+		snprintf(out[i].name, sizeof out[i].name, "%s", places[i].name);
+		snprintf(out[i].path, sizeof out[i].path, "%s", places[i].path);
+		out[i].home = places[i].home;
+		out[i].readonly = places[i].readonly;
+		out[i].granted = grants_has(sess_uid, key, places[i].id);
+	}
+	return n;
+}
+
+/* The user chose a file in the place NAME in the dialog of this client:
+ * that is the grant. Mount it (again: Home may have new folders) and
+ * record it. */
+int plat_file_grant(void *cookie, const char *name)
+{
+	Client *c = NULL;
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i] == cookie) c = clients[i];
+	char key[GRANT_KEY], root[DESK_FILE_REL];
+	Place places[PLACE_MAX];
+	if (!c || !sess_uid || !mac_grant_key(c, key, root, sizeof root))
+		return -1;
+	int n = places_list(sess_home, places, PLACE_MAX);
+	for (int i = 0; i < n; i++) {
+		if (strcmp(places[i].name, name))
+			continue;
+		int had = grants_has(sess_uid, key, places[i].id);
+		int err = grants_mount(c->pid, root, &places[i]);
+		if (err) {
+			LOG("places: \"%s\" for %s (pid %d, %s) could not be mounted (%d)", name, c->name, c->pid, key, err);
+			return -1;
+		}
+		if (!had) {
+			LOG("places: the user allowed %s (pid %d, %s) to use \"%s\"%s", c->name, c->pid, key, name,
+			    grants_set(sess_uid, key, places[i].id, 1) ? " (not recorded: for this run only)" : "");
+		}
+		return 0;
+	}
+	return -1;
 }
 
 /* In the child that reads a folder for the dialog */
@@ -1878,10 +2055,19 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 		why = "its window is full screen";
 	else if (mac_share_root(c, root, sizeof root) < 0)
 		why = "no shared folder record";
-	int err = why ? 0 : fdlg_open(m, root, w, c);
-	if (!why && !err)
+	FilePlace places[FDLG_PLACES];
+	char who[40] = "";
+	if (!why && c->verified_mac)
+		mount_granted_places(c);
+	int nplaces = why ? 0 : file_places(c, places, who, sizeof who);
+	int err = why ? 0 : fdlg_open(m, root, w, c, places, nplaces, who);
+	if (!why && !err && m->kind == DESK_FILE_PLACE)
+		LOG("places: %s (pid %d) looks into \"%.31s\", request %u", c->name, c->pid, m->name, m->id);
+	else if (!why && !err) {
 		LOG("native %s dialog for %s (pid %d), request %u", m->kind == DESK_FILE_SAVE ? "Save" : "Open",
 		    c->name, c->pid, m->id);
+		plat_file_hit(c, m->id, 0, 0, "");	/* open: a customised dialog's hook may run now */
+	}
 	if (err)
 		why = err == EBUSY ? "busy" : err == ENOENT ? "the shared folder cannot be read" : "malformed";
 	if (why) {
@@ -1914,6 +2100,7 @@ static void client_message(int slot)
 		struct desk_dock_item dock;
 		struct desk_recent_item recent;
 		struct desk_file_ask file;
+		struct desk_file_layout layout;
 		struct desk_busy busy;
 		struct desk_direct direct;
 		char raw[DESK_CLIP_MSG_MAX + 4];
@@ -2104,6 +2291,10 @@ static void client_message(int slot)
 	case DESK_FILE_CANCEL:
 		if (n == sizeof m.file)
 			fdlg_cancel(c, m.file.id);
+		break;
+	case DESK_FILE_LAYOUT:
+		if (n == sizeof m.layout && c->mac)
+			fdlg_layout(c, &m.layout);
 		break;
 	case DESK_BUSY:
 		if (n == sizeof m.busy && c->mac && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_POLL)) {
@@ -2712,7 +2903,7 @@ void plat_energy(int level)
 		else {
 			energy_blank = 0;
 			uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
-			if (wm_rgb) memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
+			if (wm_rgb) gfx_memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
 			else if (shadow) {
 				/* One black row, read for every row of the screen. */
 				uint8_t *row = malloc(screen.w);
@@ -3109,6 +3300,7 @@ int desk_server_main(int argc, char **argv)
 		}
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
+		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
 		/* Service physical events before reaping children, reading

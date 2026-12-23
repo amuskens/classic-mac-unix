@@ -5,7 +5,8 @@
 #include "deskproto.h"
 
 enum { UI_BUTTON, UI_CHECK, UI_RADIO, UI_POPUP, UI_LIST, UI_FIELD };
-enum { UI_DISABLED = 1, UI_DEFAULT = 2, UI_BOLD = 4, UI_READONLY = 8 /* lists: scroll without selecting */ };
+enum { UI_DISABLED = 1, UI_DEFAULT = 2, UI_BOLD = 4, UI_READONLY = 8 /* lists: scroll without selecting */,
+       UI_CLASSIC = 16 /* as in a System 7 dialog: no focus ring; a list keeps its scroll bar when all fits */ };
 typedef struct {
 	int id, kind;                 /* unique positive id in this window */
 	Rect r;
@@ -16,6 +17,9 @@ typedef struct {
 	int count;
 	int *first;                   /* list only, caller-owned scroll offset */
 	void (*row)(Surface *, Rect, int index, int selected); /* optional list painter */
+	int rowh;                     /* list only: row height, 0 for the usual 20 */
+	int inset;                    /* popup only: room left of its text (an icon the caller draws) */
+	unsigned long long dim;       /* popup only: bit i set = item i is dimmed and cannot be chosen */
 } UiControl;
 
 /* Zero-initialize one per panel. focus is the active ID or 0. */
@@ -26,7 +30,7 @@ typedef struct {
 
 /* Rebuild descriptors from current settings for draw and event. UI_FIELD
  * participates in focus traversal but leaves editing and painting to you.
- * UI_LIST has 20px rows and a 1px frame, r height = rows*20+2.
+ * UI_LIST has 20px rows (or rowh) and a 1px frame, r height = rows*20+2.
  * Draw after other panel contents so a popup may cover them. */
 void ui_draw(Surface *s, const UiState *ui, const UiControl *controls, int n);
 /* For a menu that stayed open over unchanged contents. Repaint only

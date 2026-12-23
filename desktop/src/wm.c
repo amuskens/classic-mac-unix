@@ -458,15 +458,22 @@ static int screen_nest, cur_need_redraw;
 
 static Rect screen_rect(void) { return rect_make(0, 0, wm_screen->w, wm_screen->h); }
 
+/* A Mac application's Open or Save dialog (filedialog.c) is a System 7
+ * modal dialog box: no title bar, no shadow, not moved. It draws its own
+ * double border; the frame is the one black line around it. */
+static int plain(const Win *w) { return w->kind == WK_FILE; }
+
 static Rect win_frame(Win *w)
 {
 	if (w->flags & DESK_WF_APP) return w->content;
+	if (plain(w)) return rect_inset(w->content, -1);
 	return (Rect){ w->content.x0 - 1, w->content.y0 - TITLE_H, w->content.x1 + 1, (w->shaded ? w->content.y0 : w->content.y1) + 1 };
 }
 
 static Rect win_bounds(Win *w)	/* frame plus shadow */
 {
 	Rect f = win_frame(w);
+	if (plain(w)) return f;
 	f.x1++;
 	f.y1++;
 	return f;
@@ -1037,7 +1044,7 @@ static void draw_window(Win *w, Rect clip)
 	uint8_t title = gfx_screen_bits == 1 ? C_WHITE : platinum() ? C_GRAY2 : C_TITLE_BG;
 	gfx_set_clip(s, clip);
 	Rect tb = { f.x0 + 1, f.y0 + 1, f.x1 - 1, w->content.y0 - 1 };
-	if (!rect_empty(rect_isect(clip, (Rect){ f.x0, f.y0, f.x1, w->content.y0 }))) {
+	if (!plain(w) && !rect_empty(rect_isect(clip, (Rect){ f.x0, f.y0, f.x1, w->content.y0 }))) {
 		gfx_frame(s, f, C_BLACK);
 		gfx_hline(s, f.x0, f.x1, w->content.y0 - 1, C_BLACK);
 		gfx_fill(s, tb, active ? title : platinum() ? C_GRAY1 : C_WHITE);
@@ -3704,7 +3711,7 @@ void wm_button(int button, int down, uint32_t now)
 		Win *w = window_at(wm_ptr_x, wm_ptr_y);
 		if (!w)
 			return;
-		int in_title = wm_ptr_y < w->content.y0;
+		int in_title = !plain(w) && wm_ptr_y < w->content.y0;
 		static int title_id, title_x, title_y;
 		static uint32_t title_time;
 		int twice = in_title && title_id == w->id && now - title_time <= wm_click_ms(450) &&

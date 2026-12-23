@@ -172,6 +172,7 @@ int desk_connect(DeskConn *c, const char *name)
 	if (wait_reply(c, DESK_WELCOME, &w, sizeof w, NULL) < 0)
 		return -1;
 	gfx_screen_bits = w.screen_bits ? w.screen_bits : 8;
+	gfx_screen_gray = w.screen_gray || gfx_screen_bits < 4;
 	c->screen_w = w.screen_w;
 	c->screen_h = w.screen_h;
 	c->menubar_h = w.menubar_h;
@@ -234,7 +235,7 @@ void desk_set_title(DeskWin *w, const char *title)
 	send(w->conn->fd, &m, sizeof m, MSG_NOSIGNAL);
 }
 
-int desk_extra_fd[2] = { -1, -1 };
+int desk_extra_fd[3] = { -1, -1, -1 };
 int desk_next_event(DeskConn *c, struct desk_event *ev, int timeout_ms)
 {
 	if (qlen) {
@@ -244,9 +245,9 @@ int desk_next_event(DeskConn *c, struct desk_event *ev, int timeout_ms)
 		return 1;
 	}
 	for (;;) {
-		struct pollfd pf[3] = { { c->fd, POLLIN, 0 }, { desk_extra_fd[0], POLLIN, 0 },
-		                        { desk_extra_fd[1], POLLIN, 0 } };
-		int r = poll(pf, 3, timeout_ms);
+		struct pollfd pf[4] = { { c->fd, POLLIN, 0 }, { desk_extra_fd[0], POLLIN, 0 },
+		                        { desk_extra_fd[1], POLLIN, 0 }, { desk_extra_fd[2], POLLIN, 0 } };
+		int r = poll(pf, 4, timeout_ms);
 		if (r < 0 && errno == EINTR)
 			continue;
 		if (r <= 0)

@@ -5,6 +5,7 @@
  *   deskfinder  file manager      (also: desk finder)
  *   deskclock  clock client      (also: desk clock)
  *   desktext   text window       (also: desk text FILE)
+ *   deskpreview  picture viewer  (also: desk preview FILE)
  *   deskbench  polling benchmark (also: desk bench MODE SECONDS)
  *   deskindex  file indexer for Finder search (also: desk index)
  *   desk console-font  Monaco 9 from the ROM, black on white, for tty1
@@ -25,7 +26,9 @@ int desk_finder_main(void);
 int desk_server_main(int argc, char **argv);
 int desk_clock_main(int argc, char **argv);
 int desk_text_main(int argc, char **argv);
+int desk_alert_main(int argc, char **argv);
 int desk_bench_main(int argc, char **argv);
+int desk_preview_main(int argc, char **argv);
 int console_font_main(int argc, char **argv);
 int deskindex_main(int argc, char **argv);
 
@@ -80,6 +83,10 @@ int main(int argc, char **argv)
 		return desk_clock_main(argc, argv);
 	if (!strcmp(name, "desktext") || !strcmp(name, "text"))
 		return desk_text_main(argc, argv);
+	if (!strcmp(name, "deskalert"))
+		return desk_alert_main(argc, argv);
+	if (!strcmp(name, "deskpreview") || !strcmp(name, "preview"))
+		return desk_preview_main(argc, argv);
 	if (!strcmp(name, "deskindex") || !strcmp(name, "index"))
 		return deskindex_main(argc, argv);
 	if (!strcmp(name, "deskbench") || !strcmp(name, "bench"))

@@ -70,10 +70,12 @@ cd /work/linux-6.18.68
 # Use a private config and restore the shared kernel configuration afterwards.
 cp .config "$scratch/config"
 mkdir "$scratch/kvm"
-cp --parents arch/powerpc/include/asm/kvm_book3s.h \
-    arch/powerpc/kvm/{book3s,book3s_emulate,emulate}.c "$scratch/kvm/"
+cp --parents arch/powerpc/include/asm/kvm_book3s.h arch/powerpc/kvm/book3s.h \
+    arch/powerpc/kvm/{book3s,book3s_emulate,emulate,book3s_pr,book3s_32_mmu,book3s_32_mmu_host,book3s_mmu_hpte}.c \
+    "$scratch/kvm/"
 patch -p1 --batch --forward < "$src/book3s-pending.patch"
 patch -p1 --batch --forward < "$src/kvm-classic-guest.patch"
+patch -p1 --batch --forward < "$src/kvm-pr-fewer-exits.patch"
 cp "$lab/kernel.config" .config
 scripts/config -e VIRTUALIZATION -e KVM_BOOK3S_32 -e KEXEC
 make -s olddefconfig
@@ -108,7 +110,7 @@ powerpc-linux-gnu-gcc -Wall -O2 -static -s /src/platform/powerpc/classic/kvm-smo
 printf '%s\n' 'dir /dev 755 0 0' 'nod /dev/console 600 0 0 c 5 1' \
     "file /init $out/probe/init 755 0 0" >probe.list
 /work/linux-6.18.68/usr/gen_init_cpio probe.list | gzip -1 >probe.gz
-timeout 60 /work/build-arm/qemu-system-ppc -L "$lab/classic" \
+timeout 300 /work/build-arm/qemu-system-ppc -L "$lab/classic" \
     -M mac99,via=pmu -cpu G4 -m 256 -kernel vmlinux -initrd probe.gz \
     -append console=ttyS0,38400 -nic none -display none -serial stdio -monitor none \
     >probe.log 2>&1

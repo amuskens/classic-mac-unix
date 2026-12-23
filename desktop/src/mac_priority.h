@@ -12,8 +12,8 @@
  *   longer than desk's 0.2 ms. Under EEVDF with PREEMPT_SHORT, a waking
  *   thread with a shorter slice than the running one preempts it at once
  *   rather than waiting out the running thread's protected slice (up to a
- *   10 ms jiffy at HZ=100). The tick thread needs very little CPU, so this
- *   changes how fast it wakes, not its share. Behind, the tick thread stays
+ *   jiffy: 10 ms at HZ=100, 16.7 ms at 60). The tick thread needs very
+ *   little CPU, so this changes how fast it wakes, not its share. Behind, the tick thread stays
  *   at its launch nice (0 or +5), where the Mac's
  *   other helper threads run. desk never lowers it.
  *   With macbox's tick signal (on unless /etc/macbox/no-tick-signal),

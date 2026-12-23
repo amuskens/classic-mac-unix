@@ -1011,7 +1011,7 @@ Keyboard Shortcuts) lists them in a window.
 | Go back and forward | Command-[ and Command-], or the toolbar arrows. Each window keeps its own history. |
 | New window, new folder | Command-N opens a Finder window. Command-Shift-N makes a folder and renames it. Command-Option-N makes a folder and moves the selection into it. |
 | Rename, close | Return renames. Command-W closes. Command-Option-W closes every Finder window. |
-| Quick Look | Space or Command-Y previews the selection: text, PPM/PGM and GIF pictures, and otherwise a large icon with the item's details. Arrow keys step through the folder; Space or Escape closes the preview. |
+| Quick Look | Space or Command-Y previews the selection: text, the pictures [Preview](preview.md) reads (PNG, JPEG, GIF, BMP, TIFF, PICT and others), the text of RTF, Word and OpenDocument files, the first page of a PDF, and otherwise a large icon with the item's details. A picture or document is read in a child process and replaces the details when it is ready. Arrow keys step through the folder; Space or Escape closes the preview. |
 | Inspect or find | Command-I with no selection inspects the folder. For files, Command-I shows size, modified time, Unix mode and owner. Command-F opens the Search window: results update as you type, from the index `deskindex` keeps of Home, the applications and local volumes. Choose This Mac, Home or the current folder, and filter by kind and date. Return opens a result, Command-R shows it in its folder, Space previews it. See [Finder search](search.md). |
 | Recents | Go > Recents (Command-Shift-F) lists the last 30 documents opened from Finder, newest first. |
 | Select items | Type the start of a name. Tab and Shift-Tab step alphabetically. Arrow keys move. Shift-click extends a range in list view, Command-click toggles, Command-A selects all, Escape clears. Drag across empty space for a selection rectangle. |
@@ -1069,7 +1069,8 @@ Select a document and press **Command-I**. Choose **Open with** and
 **Save** to change the default for all files of the indicated type.
 Choose **Automatic** to clear that choice. Escape or Cancel leaves the
 previous choice in effect. The menu includes the native read-only Text
-Viewer, installed Mac applications and application aliases in Applications.
+Viewer and [Preview](preview.md), installed Mac applications and
+application aliases in Applications.
 Some classic programs do not accept Open Documents Apple events.
 
 Finder stores choices in the user's `~/.finder-open` directory. A classic
@@ -1084,7 +1085,9 @@ Archives, disk images and applications retain their own launch actions.
   The QuickTime system extension alone does not install a player. Finder
   reports a missing player and lets you select another one in Get Info.
 * Shared text documents (`TEXT`, `.txt`, `.text`) normally use SimpleText.
-  Other small files open in Text Viewer, which shows the first 16 KiB.
+  Pictures, word processor documents and PDFs that [Preview](preview.md)
+  can read open in Preview, whatever their size. Other small files open in Text Viewer, which shows the
+  first 16 KiB.
   Finder never executes a Linux file as a document handler.
 * Mac applications see files in **Mac** directly. A document from outside
   this share is copied with its forks into **Mac > Imports**. An unchanged
@@ -1134,9 +1137,10 @@ resources and uses a smaller, monochrome or generic icon when necessary.
 It copies the complete fork regardless of the formats it can display.
 
 Finder and the Dock use the System 7 generic application icon (the hand
-and pencil, resource −3996) for MacBox profiles, installed launchers and
-Mac applications without their own artwork. Finder aliases keep their
-arrow. Choosing an application to open a document leaves the document
+and pencil, resource −3996) for any MacBox profile, installed launcher or
+Mac application that has no artwork of its own. Profiles get their
+application's artwork from the disk builder (below). Finder aliases keep
+their arrow. Choosing an application to open a document leaves the document
 icon unchanged.
 
 The disk builder extracts this icon from the supplied System suitcase
@@ -1146,6 +1150,29 @@ When the artwork is unavailable Finder draws its own hand and pencil.
 Run `python3 tools/desktop/finder-app-icons-test.py out/app-icon/quadra`
 to check Finder, the Dock, an alias and a document on the prepared color
 image with the three built-in profiles.
+
+A profile's application lives on the frozen app base, which Linux does
+not mount outside the `finder-hfs` demo. The disk builder therefore runs
+`scripts/profile-icons.py` on APPBASE, which saves the Finder information
+and icon family of every application in the base's System Folder. Each
+profile whose `disk` is the app base then gets those of its `startupapp`
+as `/etc/macbox/apps/.finf/PROFILE` and `.rsrc/PROFILE`, the same
+sidecars an installed launcher gets. Finder and the Dock show the
+application's own icon from them, for SimpleText, Photoshop, Speedometer
+or any other profile. A profile without a startup application, such as
+OpenTransport, or whose startup application is not on the base, keeps
+the generic icon. Like the Finder itself, the script skips compressed
+resources: System 7.5's SimpleText keeps only its small black-and-white
+icon uncompressed, so it appears enlarged from 16 pixels. Run
+`python3 tools/desktop/profile-icons-test.py` for the host check.
+
+Because such a profile has Finder information, Get Info shows it in the
+Mac form: type and creator (APPL / ttxt for SimpleText), version and the
+resource size of its sidecar. The first size there is labelled Profile:
+it is the size of the profile's text, not of the application. Finder
+search (`deskindex`) reads the type from the sidecar, so these profiles
+are indexed as Applications, while a profile without sidecars, such as
+OpenTransport, is indexed as a Document.
 
 ## Native windows and Terminal
 
@@ -1210,6 +1237,7 @@ these menus in a disposable QEMU overlay.
 * About This Computer: kernel, CPU, memory, and one bar per program with its
   resident size (like About This Macintosh), refreshed every 2 s;
 * clients: an analog clock (`deskclock`), a text viewer (`desktext`), a
+  picture, document and PDF viewer ([Preview](preview.md), `deskpreview`), a
   polling benchmark (`deskbench`);
 * Mac OS in a window (`desktop macbox`, or the menu), and each Mac of
   `macbox-run` in a window of its own, with a close box that shuts it down;

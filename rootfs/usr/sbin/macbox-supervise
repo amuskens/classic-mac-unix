@@ -104,7 +104,7 @@ wait_keys() {
     return $w
 }
 
-stopping= pid= waiter= wake=
+stopping= pid= waiter= wake= lastpid=
 trap 'stopping=1; [ -n "$pid" ] && kill -TERM $pid 2>/dev/null; [ -n "$waiter" ] && kill $waiter 2>/dev/null' TERM INT
 # a hang-up of the session that started us (macbox-restart over ssh) must
 # not stop the Mac
@@ -118,6 +118,13 @@ starts=0
 now() { cut -d. -f1 /proc/uptime; }
 signame() { kill -l "$1" 2>/dev/null || echo "$1"; }
 
+# cause STATUS: why the Mac ended, in words (macbox-crash-cause: the exit
+# status, macbox's "crash:" line in the log, the kernel's OOM messages)
+cause() {
+    command -v macbox-crash-cause > /dev/null &&
+        macbox-crash-cause "$1" "$log" "$lastpid" 2>/dev/null
+}
+
 report() {	# report KIND STATUS UPTIME: crash report, returns its path in $rpt
     rpt="$reports/crash-$(date +%Y%m%d-%H%M%S).txt"
     {
@@ -125,6 +132,7 @@ report() {	# report KIND STATUS UPTIME: crash report, returns its path in $rpt
         echo "date:        $(date)"
         if [ "$2" -gt 128 ]; then echo "ended by:    signal $(signame $(($2 - 128))) ($2)"
         else echo "exit status: $2"; fi
+        c=$(cause "$2") && echo "cause:       $c"
         echo "Mac ran for: $3 s (start $starts since boot)"
         echo "Linux up:    $(now) s; $(free -k | awk '/Mem:/ { printf "RAM %d KB, %d KB free", $2, $4 }')"
         echo "command:     $command"
@@ -163,6 +171,7 @@ while :; do
     capper=$!
     "$@" > "$fifo" 2>&1 &
     pid=$!
+    lastpid=$pid
     wake=
     echo $pid > "$run/macbox.pid"
     # wait returns early when a trapped signal arrives: wait until it is gone
@@ -239,6 +248,7 @@ while :; do
     crashes="$keep $t"
     n=$(echo $crashes | wc -w)
     if [ -n "$short" ]; then why="the Mac restarted only $ran s after it started"
+    elif c=$(cause $st); then why="$c (status $st)"
     elif [ $st -gt 128 ]; then why="it was ended by signal $(signame $((st - 128)))"
     elif [ $st = 8 ]; then why="the emulator hit a fatal error (status 8)"
     else why="macbox exited with status $st"; fi

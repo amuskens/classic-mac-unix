@@ -13,7 +13,15 @@
  *   4 SFPutFile "Old Style"                (native; writes through the WD)
  *   5 StandardGetFile, 'TEXT' only         (native)
  *   6 CustomGetFile                        (the Mac's own dialog)
- * then quits.
+ * and, if "sfprobe.places" is at the top of the shared folder too:
+ *   7 StandardGetFile, every file          (native; reads the file's start)
+ *   8 StandardPutFile "Home Out"           (native; writes the file)
+ * then quits. If "sfprobe.custom" is there, it makes one call instead:
+ *   c CustomPutFile with DLOG 300 and a dialog hook   (native, by proxy:
+ *     the hook adds a menu item, toggles a checkbox, and reports what it
+ *     was called with)
+ * macbox does that only for applications in its list; the test puts this
+ * one ('SFPR') into /etc/macbox/native-custom-dialogs.
  */
 #include <Quickdraw.h>
 #include <Windows.h>
@@ -89,6 +97,64 @@ static void Write(short ref, const char *text)
 	FSClose(ref);
 }
 
+/* Step c: what the dialog hook saw */
+static short gFirst, gLast, gNull, gHits, gFormat, gCheck, gRefCon, gMenu;
+static char gName[64];
+
+static pascal short Hook(short item, DialogPtr dlg, void *data)
+{
+	short type;
+	Handle h;
+	Rect box;
+	Str255 text;
+	(void)data;
+	if (GetWRefCon((WindowPtr)dlg) != sfMainDialogRefCon)
+		return item;
+	gRefCon = 1;
+	switch (item) {
+	case sfHookFirstCall: {
+		/* the menu is finished here, as applications do it */
+		MenuHandle mh;
+		gFirst++;
+		GetDialogItem(dlg, 13, &type, &h, &box);
+		/* the pop-up control's private data starts with its menu */
+		mh = *(MenuHandle *)*(**(ControlHandle)h).contrlData;
+		gMenu = mh != NULL;
+		if (mh) {
+			AppendMenu(mh, "\pMade by the hook");
+			DisableItem(mh, 2);
+			SetControlMaximum((ControlHandle)h, 4);
+		}
+		break;
+	}
+	case sfHookNullEvent:
+		gNull++;
+		break;
+	case sfHookLastCall:
+		gLast++;
+		break;
+	case 13:
+		gHits++;
+		break;
+	case 14:
+		gHits++;
+		GetDialogItem(dlg, 14, &type, &h, &box);
+		SetControlValue((ControlHandle)h, !GetControlValue((ControlHandle)h));
+		break;
+	case sfItemOpenButton:
+		GetDialogItem(dlg, 13, &type, &h, &box);
+		gFormat = GetControlValue((ControlHandle)h);
+		GetDialogItem(dlg, 14, &type, &h, &box);
+		gCheck = GetControlValue((ControlHandle)h);
+		GetDialogItem(dlg, sfItemFileNameTextEdit, &type, &h, &box);
+		GetDialogItemText(h, text);
+		memcpy(gName, text + 1, text[0] > 63 ? 63 : text[0]);
+		gName[text[0] > 63 ? 63 : text[0]] = 0;
+		break;
+	}
+	return item;
+}
+
 int main(void)
 {
 	StandardFileReply r;
@@ -116,6 +182,20 @@ int main(void)
 		WaitNextEvent(everyEvent, &ev, 30, NULL);
 	}
 	Log("start");
+	{
+		FSSpec cu;
+		if (FSMakeFSSpec(gVol, 2, "\psfprobe.custom", &cu) == noErr) {
+			Point centre = { -1, -1 };
+			CustomPutFile("\pSave custom as:", "\pCustom Out", &r, 300, centre, (DlgHookYDUPP)Hook,
+				      NULL, NULL, NULL, NULL);
+			LogStd("c CustomPutFile", &r);
+			sprintf(line, "c hook first=%d last=%d null=%d refcon=%d menu=%d hits=%d format=%d check=%d name=%s",
+				gFirst, gLast, gNull > 0, gRefCon, gMenu, gHits, gFormat, gCheck, gName);
+			Log(line);
+			Log("done");
+			return 0;
+		}
+	}
 
 	StandardGetFile(NULL, -1, NULL, &r);
 	LogStd("1 StandardGetFile", &r);
@@ -148,6 +228,65 @@ int main(void)
 
 	CustomGetFile(NULL, -1, NULL, &r, sfGetDialogID, where, NULL, NULL, NULL, NULL, NULL);
 	LogStd("6 CustomGetFile", &r);
+
+	/* 7, 8: only when the test asks ("sfprobe.places"): a file in a place
+	   the desktop grants (docs/volume-grants.md), read and written */
+	{
+		FSSpec more;
+		if (FSMakeFSSpec(gVol, 2, "\psfprobe.places", &more) == noErr) {
+			char data[16];
+			long n = 5;
+			OSErr e;
+			StandardGetFile(NULL, -1, NULL, &r);
+			LogStd("7 StandardGetFile", &r);
+			memset(data, 0, sizeof data);
+			e = r.sfGood ? FSpOpenDF(&r.sfFile, fsRdPerm, &ref) : -1;
+			if (e == noErr) {
+				e = FSRead(ref, &n, data);
+				FSClose(ref);
+			}
+			sprintf(line, "7 read err=%d data=%s", e, data);
+			Log(line);
+
+			StandardPutFile("\pSave as:", "\pHome Out", &r);
+			LogStd("8 StandardPutFile", &r);
+			if (r.sfGood) {
+				OSErr c = FSpCreate(&r.sfFile, 'ttxt', 'TEXT', 0);
+				e = FSpOpenDF(&r.sfFile, fsRdWrPerm, &ref);
+				if (e == noErr) Write(ref, "written into a granted place\n");
+				sprintf(line, "8 write create=%d open=%d", c, e);
+				Log(line);
+			}
+
+			/* 9: looking into a place the Mac does not have, as the
+			   Mac's own dialogs and the Finder do: the desktop asks
+			   the user inside this call */
+			{
+				CInfoPBRec cb;
+				Str63 nm;
+				char cname[64];
+				memset(&cb, 0, sizeof cb);
+				memcpy(nm, "\p:Volumes:Stick", 16);
+				cb.dirInfo.ioNamePtr = nm;
+				cb.dirInfo.ioVRefNum = gVol;
+				cb.dirInfo.ioDrDirID = 2;
+				e = PBGetCatInfoSync(&cb);
+				if (e == noErr) {
+					long dir = cb.dirInfo.ioDrDirID;
+					memset(&cb, 0, sizeof cb);
+					nm[0] = 0;
+					cb.hFileInfo.ioNamePtr = nm;
+					cb.hFileInfo.ioVRefNum = gVol;
+					cb.hFileInfo.ioDirID = dir;
+					cb.hFileInfo.ioFDirIndex = 1;
+					e = PBGetCatInfoSync(&cb);
+				}
+				Name(cname, nm);
+				sprintf(line, "9 list err=%d name=%s", e, e ? "-" : cname);
+				Log(line);
+			}
+		}
+	}
 
 	Log("done");
 	return 0;

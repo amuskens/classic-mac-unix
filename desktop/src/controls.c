@@ -50,12 +50,14 @@ typedef struct {
 	Rect bar, thumb;
 	int rows, top, max, travel;
 } List;
+static int rowh(const UiControl *c) { return c->rowh > 0 ? c->rowh : ROW; }
 static List list_layout(const UiControl *c)
 {
 	Rect r = rect_inset(c->r, 1);
-	List l = {.rows = (r.y1-r.y0)/ROW};
+	List l = {.rows = (r.y1-r.y0)/rowh(c)};
 	l.max = limit(c->count - l.rows, c->count);
 	l.top = c->first ? limit(*c->first, l.max) : 0;
+	if (c->flags & UI_CLASSIC) l.bar = rect_make(r.x1-BAR, r.y0, BAR, r.y1-r.y0);
 	if (!l.max || !l.rows || !c->first) return l;
 	l.bar = rect_make(r.x1-BAR, r.y0, BAR, r.y1-r.y0);
 	int track = r.y1-r.y0-2*ARROW;
@@ -77,7 +79,7 @@ static int list_hit(const UiControl *c, List l, int x, int y)
 		if (y < l.thumb.y0) return ABOVE;
 		return y < l.thumb.y1 ? THUMB : BELOW;
 	}
-	int i = (y-c->r.y0-1)/ROW;
+	int i = (y-c->r.y0-1)/rowh(c);
 	return i < l.rows && l.top+i < c->count ? l.top+i+1 : 0;
 }
 static void draw_list(Surface *s, const UiControl *c, int part, int ink)
@@ -88,7 +90,7 @@ static void draw_list(Surface *s, const UiControl *c, int part, int ink)
 	gfx_frame(s, r, ink);
 	if (!rect_empty(l.bar)) {
 		Rect b = l.bar;
-		gfx_fill(s, b, C_GRAY2);
+		gfx_fill(s, b, l.max ? C_GRAY2 : C_WHITE);	/* nothing to scroll: an empty bar */
 		gfx_vline(s, b.x0, b.y0, b.y1, ink);
 		for (int i = 0; i < 2; i++) {
 			int y = i ? b.y1-ARROW : b.y0;
@@ -111,7 +113,7 @@ static void draw_list(Surface *s, const UiControl *c, int part, int ink)
 	Rect clip = s->clip;
 	for (int j = 0; j < l.rows && l.top+j < c->count; j++) {
 		int i = l.top+j, sel = i == (part > 0 ? part-1 : c->value);
-		Rect row = rect_make(r.x0+1, r.y0+1+j*ROW, r.x1-r.x0-2, ROW);
+		Rect row = rect_make(r.x0+1, r.y0+1+j*rowh(c), r.x1-r.x0-2, rowh(c));
 		s->clip = rect_isect(clip, row);
 		if (rect_empty(s->clip)) continue;
 		/* Enabled rows use the Appearance highlight colour. */
@@ -141,6 +143,19 @@ static Menu menu_layout(const UiControl *c, Rect bounds, int first)
 	int h = rows*ROW+2*pad+2;
 	int y = below >= h+2 ? r.y1 : above >= h+2 ? r.y0-h : bounds.y0;
 	Rect box = {r.x0, y, r.x1, y+h};
+	/* A menu in the system font is as wide as its widest item, as on the Mac. */
+	if (c->flags & UI_BOLD) {
+		int w = r.x1-r.x0;
+		for (int i = 0; i < c->count; i++) {
+			int iw = 20+gfx_text_width(item(c,i), 1)+10;
+			if (iw > w) w = iw;
+		}
+		/* (two pixels of shadow; a menu near the edge moves left) */
+		box.x1 = r.x0+w;
+		if (box.x1 > bounds.x1-2) box.x1 = r.x1 > bounds.x1-2 ? r.x1 : bounds.x1-2;
+		box.x0 = box.x1-w < r.x0 ? box.x1-w : r.x0;
+		if (box.x0 < bounds.x0) box.x0 = r.x0 < bounds.x0 ? r.x0 : bounds.x0;
+	}
 	return (Menu){box, rows, pad, limit(first, c->count-rows)};
 }
 static int menu_hit(Menu m, int x, int y)
@@ -172,13 +187,14 @@ static void draw_menu(Surface *s, const UiControl *c, const UiState *u)
 	}
 	for (int j = 0; j < m.rows; j++) {
 		int i = m.top+j, y = b.y0+1+m.arrows+j*ROW;
-		int ink = i == u->cursor ? C_WHITE : C_BLACK;
+		int off = i < 64 && (c->dim >> i & 1);
+		int ink = off ? C_GRAY4 : i == u->cursor ? C_WHITE : C_BLACK;
 		Rect row = {b.x0+1, y, b.x1-1, y+ROW};
 		s->clip = rect_isect(clip, row);
 		if (rect_empty(s->clip)) continue;
-		if (i == u->cursor) gfx_fill(s, row, C_BLACK);
+		if (i == u->cursor && !off) gfx_fill(s, row, C_BLACK);
 		if (i == c->value) tick(s, b.x0+5, y+10, ink);
-		gfx_text(s, b.x0+20, y+14, item(c,i), ink, 0);
+		gfx_text(s, b.x0+20, y+14, item(c,i), ink, !!(c->flags & UI_BOLD));
 	}
 	s->clip = clip;
 }
@@ -222,7 +238,7 @@ void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 			gfx_frame(s, r, ink);
 			arrow(s, r.x1-12, y, 1, ink);
 			s->clip = rect_isect(clip, (Rect){r.x0+4,r.y0+1,r.x1-22,r.y1-1});
-			gfx_text(s, x, y+4, item(c,c->value), ink, !!(c->flags & UI_BOLD));
+			gfx_text(s, x+c->inset, y+4, item(c,c->value), ink, !!(c->flags & UI_BOLD));
 		} else {
 			s->clip = rect_isect(clip, r);
 			if (!gfx_toggle(s,x-8,y-8,c->kind == UI_RADIO,c->value,down,ink)) {
@@ -240,7 +256,7 @@ void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 			gfx_text(s, x+12, y+4, label, ink, !!(c->flags & UI_BOLD));
 		}
 		s->clip = clip;
-		if (!dim && u->focus == c->id) focus_ring(s, rect_inset(r, c->flags & UI_DEFAULT ? -6 : -2));
+		if (!dim && u->focus == c->id && !(c->flags & UI_CLASSIC)) focus_ring(s, rect_inset(r, c->flags & UI_DEFAULT ? -6 : -2));
 	}
 	const UiControl *popup = find(a, n, u->popup);
 	if (popup && popup->kind == UI_POPUP) draw_menu(s, popup, u);
@@ -326,6 +342,7 @@ static int popup_event(UiState *u, const UiControl *c, Rect bounds, const struct
 		}
 	} else return 0;
 	if (chosen < 0 || chosen >= c->count) return -1;
+	if (chosen < 64 && (c->dim >> chosen & 1)) return -1;	/* dimmed: the menu stays */
 	u->popup = u->pressed = 0;
 	u->value = chosen;
 	return c->id;
