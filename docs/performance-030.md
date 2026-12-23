@@ -883,27 +883,37 @@ signal to the handler, which stays the reference. The timer, its overruns,
 waking a sleeping Mac thread and the holds for idle pauses are unchanged.
 Off: `MACBOX_VIRQ=0`, `/etc/macbox/no-virq` or the boot word `nomacvirq`.
 
+At a 60 Hz kernel (the portable 68030 build) the tick signal's timer runs
+at the jiffy, 16.667 ms, and macbox pays each expiry with the Mac periods it
+covers (`TickInterval`). The kernel paces the same way, with the remainder
+shared in the block, so Ticks keep 60.15 a second on either path
+(kernel-personality.md section 2.9).
+
 Snow SE/30 bench (docs/snow-bench.md: 16 MB, `mac_ram=16M`, Speedometer
 4.02 CPU, one visible and one minimised test per image, n=1, model time),
-with Snow's faithful Mac II ADB model (`perf/snow-adb-faithful`) and the
-scored window and cycle ledger of `perf/snow-ledger`. Figures from Snow's
-old ADB model, which added about 300 idle interrupts a second, do not
-compare with these. The baseline is main at 9cb26cb, before patches 0140,
-0141 and 0142; the combination with them has not been measured.
+Snow's faithful Mac II ADB model (#97), the scored window and ledger (#95)
+and the step-window rule of #108. All three images are main at c25b207,
+which includes 0140, 0141, 0142 and the 60 Hz tick (#103):
 
-| image | visible | minimised | system calls/s (vis / min) | Mac code in RAM, scored window (vis / min) |
+| image | visible | minimised | system calls/s (vis / min) | Mac code in RAM (vis / min) |
 |---|---:|---:|---:|---:|
-| main 9cb26cb | 0.174 | 0.174 | 221 / 318 | 60.1% / 60.0% |
-| + 0150, virq on (`virq-2`) | **0.192** | **0.182** | 171 / 302 | 66.6% / 62.7% |
-| + 0150, `nomacvirq` (`virq-2-off`) | 0.175 | 0.180 | 210 / 290 | not ledgered |
+| main c25b207 (`main-c25`) | 0.197 | 0.180 | 187 / 241 | 68.9% / 68.1% |
+| + 0150, virq on (`virq-4`) | **0.213** | **0.181** | 130 / 204 | 71.5% / 71.7% |
+| + 0150, `nomacvirq` (`virq-4-off2`) | 0.195 | 0.174 | 186 / 245 | 69.0% / 68.9% |
 
-With the window visible the off switch matches main within 0.001. The
-minimised scores of the two 0150 images differ by only 0.002; desk took
-7.9% of the virq-2 minimised window against 1.2% in virq-2-off, so that
-window overlapped desk's minimise animation and the minimised gain is
-uncertain. Ledger: `out/030-virq/ledger-main-virq2.md`. Over the visible
-pass the kernel's copies to user fell from 6.7 to 2.6 Mcycles and signal
-entry and exit from 5.9 to 2.7 Mcycles.
+Visible: +8.1% on main and +9.2% on the off switch; the off switch is within
+0.002 of main. Over the visible test the kernel's copies to user fell from
+3.5% to 1.4% of the cycles and signal entry and exit from 3.3% to 1.6%, and
+the system calls fell by 57 a second, the `rt_sigreturn` calls. Minimised: the Mac's
+share rose by the same 3.6 points (68.1% to 71.7%), but the score moved only
+0.180 to 0.181 (+4.0% on the off switch); in that window desk took 11.8%
+against 9.9%, and kworker and kswapd0 4.1% against 0.4%, so with n=1 the
+minimised gain is not settled. Ledgers: `out/030-virq/ledger-main-virq4.md`,
+`ledger-off-virq4.md`, `ledger-main-off4.md`.
+
+An earlier image (`virq-2`, on main 9cb26cb before 0140-0142 and the 60 Hz
+tick) gave 0.192 / 0.182 against main 0.174 / 0.174 and its off switch
+0.175 / 0.180 (`out/030-virq/ledger-main-virq2.md`).
 
 The bullets below are from the first image (`virq-1`), measured with the
 old ADB model (main 0.146 / 0.154, virq-1 0.169 / 0.172):
@@ -923,14 +933,20 @@ old ADB model (main 0.146 / 0.154, virq-1 0.169 / 0.172):
   cycles from step 10 on, against 30-35% on main).
 
 Function checks: `personality_test` passes its virq cases on the C and the
-assembly path in QEMU q800 (68040): a busy loop at IPL 0 got 60 interrupts
-from the kernel in 1.006 s (59.7 periods a second) and none from the
-handler; at IPL 1 all 12 signals went to the handler and the posted
-interrupt came once at the drop; with A7 outside the limit and inside
-`nanosleep` the handler took every signal. `tools/speed/virq-test.c` checks
-the kernel's rule against the handler's on the host. In a QEMU desktop the
-idle Mac sleeps most of the time, so the handler kept most signals (41 of
-900 by the kernel), as designed.
+assembly path in QEMU q800 (68040) with the 60 Hz portable kernel
+(`virq-4`, 128 MB): a busy loop at IPL 0 got 60 interrupts from the kernel
+and none from the handler; at IPL 1 all 12 signals went to the handler and
+the posted interrupt came once at the drop; A7 outside the limit, inside
+`nanosleep`, with `inhibit` set, or with the frame in a `PROT_NONE` page left
+every signal to the handler with nothing committed; another process's
+interrupt was taken without a period; pacing at 1.5 periods an expiry gave
+30 signals, 52 periods and a remainder of 500 on the kernel path; the bad
+pacing settings were refused. `tools/speed/virq-test.c` checks the kernel's
+rule against the handler's on the host. The clock probe on that MacBox over
+30 s: kernel timer 60.07 a second, Mac Ticks 60.20 a second (100.1% of
+60.15), verdict "agree". In a QEMU desktop the idle Mac sleeps most of the
+time, so the handler kept most signals (49 of 3173 by the kernel), as
+designed. QEMU timings are not a real Mac's.
 
 Not measured: a real SE/30, IIcx or Quadra; the Quadra's gain should be
 smaller (its signal is about 5.7 times cheaper and its caches are 4 KB).
