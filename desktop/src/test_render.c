@@ -2445,6 +2445,48 @@ int main(int argc, char **argv)
 	wm_tick(t += 100);
 	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "no-quiet-front keeps the usual polls");
 	wm_quiet_front = 1;
+	/* quiet 1 s after the last input, not 2 s, while the Mac is busy */
+	mac->last_input = t - 900;
+	mac->next_poll = 0;
+	wm_tick(t += 50);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000,
+	      "a busy Mac touched 950 ms ago keeps its usual polls");
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(mac->quiet_front && mac->next_poll - t >= 1000 && mac->next_poll - t <= 2000,
+	      "a busy Mac goes quiet 1 s after the last input (%u)", mac->next_poll - t);
+	/* a key ends it at once and starts the second again */
+	wm_key(30, 1, 'a', 0, ++t);
+	CHECK(mac->last_input == t, "the key reached the Mac window");
+	CHECK(mac->next_poll && (int32_t)(mac->next_poll - t) <= 17, "a key overrides a quiet poll");
+	wm_key(30, 0, 'a', 0, ++t);
+	uint32_t key_at = t;
+	mac->next_poll = 0;
+	wm_tick(t = key_at + 20);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "a key returns the usual polls at once");
+	mac->next_poll = 0;
+	wm_tick(t = key_at + 990);
+	CHECK(!mac->quiet_front, "still the usual polls 990 ms after the key");
+	mac->next_poll = 0;
+	wm_tick(t = key_at + 1010);
+	CHECK(mac->quiet_front, "quiet again 1 s after the key");
+	/* an idle Mac never goes quiet, however long ago the input was */
+	wm_mac_busy(mac, 0, t);
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "an idle Mac is not quiet after 1 s");
+	wm_mac_busy(mac, 1, t);
+	/* the switch (/etc/desk/no-quiet-soon): 2 s as before */
+	wm_quiet_soon = 0;
+	mac->last_input = t - 1500;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "no-quiet-soon waits 2 s (1.6 s: usual polls)");
+	mac->last_input = t - 2000;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(mac->quiet_front, "no-quiet-soon: quiet after 2 s");
+	wm_quiet_soon = 1;
 	wm_mac_busy(mac, 0, t);
 	mac->last_input = t;
 	mac->next_poll = 0;

@@ -119,6 +119,10 @@ extern int wm_dock_slide;	/* animate automatic Dock hiding (default on) */
 extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
 extern int wm_quiet_front; /* poll a busy front Mac with no input less often (default on) */
+/* A busy front Mac goes quiet this long after the last input instead of
+ * after 2 s (default on; /etc/desk/no-quiet-soon). */
+#define WM_QUIET_SOON_MS 1000u
+extern int wm_quiet_soon;
 /* Unattended display share: at most this percentage of the time goes to
  * polling a front Mac that nobody has touched for 2 s (0: no limit
  * beyond the usual budget). docs/desktop.md "Unattended display share". */

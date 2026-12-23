@@ -432,6 +432,7 @@ static void force_draw(Surface *s);
  * accesses VRAM, so switching away, locking and remote viewing still work. */
 int wm_direct_fb;
 int wm_quiet_front = 1;
+int wm_quiet_soon = 1;
 int wm_display_share = WM_DISPLAY_SHARE;
 int wm_write_only = 1;
 static Win *fullscreen;
@@ -4536,13 +4537,18 @@ static int poll_interval(Win *w, uint32_t now)
 	}
 	uint32_t idle = now - w->last_input;
 	/* Quiet front Mac: Mac OS has not reached an idle point for half a
-	 * second (DESK_BUSY) and nobody has touched the window for 2 s, so
-	 * the Mac computes and its window changes little. On a slow machine
+	 * second (DESK_BUSY) and nobody has touched the window for 1 s (2 s
+	 * with wm_quiet_soon off), so the Mac computes and its window changes
+	 * little. The Mac's own report is the evidence, so the wait after the
+	 * key or click that started the work only has to cover its first
+	 * redraw: at 2 s desk took 12 to 48% of an SE/30 for the first 1.5 s
+	 * of a computation (docs/performance-030.md). On a slow machine
 	 * a poll costs as much CPU time as the budget below gives it, so desk
 	 * took a fixed fifth of an SE/30 (docs/desktop.md). Poll once or
 	 * twice a second, then, at about 4% of the time; input, the Mac's
 	 * next idle point and a large change end it at once. */
-	w->quiet_front = wm_quiet_front && w->mac_busy && idle >= 2000 && !w->button_down &&
+	w->quiet_front = wm_quiet_front && w->mac_busy &&
+	                 idle >= (wm_quiet_soon ? WM_QUIET_SOON_MS : 2000u) && !w->button_down &&
 	                 w->big_changes < 2;
 	if (w->quiet_front) {
 		int t = 25 * w->poll_cost;

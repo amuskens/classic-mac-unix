@@ -396,6 +396,13 @@ static int quiet_front_switch(void)
 	return !getenv("DESK_NO_QUIET_FRONT") && access("/etc/desk/no-quiet-front", F_OK) != 0;
 }
 
+/* Quiet front 1 s after the last input instead of 2 s (wm.c), read at the
+ * same times. */
+static int quiet_soon_switch(void)
+{
+	return !getenv("DESK_NO_QUIET_SOON") && access("/etc/desk/no-quiet-soon", F_OK) != 0;
+}
+
 /* Unattended display share and write-only copies (wm.c, docs/desktop.md),
  * read at the same times as the quiet front switch. DESK_DISPLAY_SHARE
  * sets the share in percent (0 or 100: off); /etc/desk/no-display-share
@@ -2302,6 +2309,7 @@ static void client_message(int slot)
 			uint32_t now = now_ms();
 			if (m.busy.busy && now - checked >= 1000) {
 				wm_quiet_front = quiet_front_switch();
+				wm_quiet_soon = quiet_soon_switch();
 				display_switches();
 				checked = now;
 			}
@@ -3254,6 +3262,7 @@ int desk_server_main(int argc, char **argv)
 	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
 	wm_quiet_front = quiet_front_switch();
+	wm_quiet_soon = quiet_soon_switch();
 	display_switches();
 	/* Direct drawing hands a Mac the frame buffer descriptor, which desk
 	 * cannot take back from a Mac that misbehaves: opt in only
