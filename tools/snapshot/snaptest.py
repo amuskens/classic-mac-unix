@@ -48,7 +48,7 @@ mon = f"{OUT}/monitor.sock"
 if os.path.exists(mon): os.unlink(mon)
 ovl = f"{OUT}/disk-overlay.qcow2"
 subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.disk), ovl], check=True)
-cmd = ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-kernel", "out/vmlinux", "-initrd", "out/initramfs.cpio.gz",
+cmd = ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-kernel", "out/vmlinux", "-initrd", "out/initramfs.cpio.gz",
        "-append", ("console=tty0 console=ttyS0 " + a.append).strip(),
        "-display", "none", "-serial", "stdio", "-g", "800x600x8",
        "-monitor", f"unix:{mon},server,nowait", "-nic", "user,model=dp83932",

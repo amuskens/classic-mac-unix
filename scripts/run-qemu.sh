@@ -16,7 +16,7 @@ while [ $# -gt 0 ]; do
         *) break;;
     esac
 done
-exec qemu-system-m68k -M q800 -m "$RAM" \
+exec qemu-system-m68k -audio none -M q800 -m "$RAM" \
     -kernel out/vmlinux -initrd out/initramfs.cpio.gz \
     -append "$APPEND" \
     -serial mon:stdio \

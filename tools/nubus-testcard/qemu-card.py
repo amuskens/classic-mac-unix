@@ -51,7 +51,7 @@ mon = os.path.abspath(f"{a.out}/monitor.sock")
 if os.path.exists(mon):
     os.unlink(mon)
 
-args = ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-display", "none",
+args = ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-display", "none",
         "-serial", "stdio", "-g", "800x600x8", "-monitor", f"unix:{mon},server,nowait",
         "-nic", "user,model=dp83932"]
 if not a.no_card:

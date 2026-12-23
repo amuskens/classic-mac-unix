@@ -20,6 +20,6 @@ if [ "${1:-}" = --headless ]; then
     shift
     set -- -display none "$@"
 fi
-exec qemu-system-ppc -M mac99 -cpu G4 -m "${RAM:-256}" -g 800x600x32 \
+exec qemu-system-ppc -audio none -M mac99 -cpu G4 -m "${RAM:-256}" -g 800x600x32 \
     "${boot[@]}" -nic "$nic" -serial mon:stdio \
     -device usb-kbd -device usb-mouse -name "Copland PowerPC" "$@"
