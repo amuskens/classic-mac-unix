@@ -294,6 +294,30 @@ static int16 extfs_vref(void)
 static const char *lookup_why = "";
 const char *ExtFSLookupWhy(void) { return lookup_why; }
 
+/*
+ *  macbox: listing a folder. A place the Mac has not been given is a
+ *  folder directly in the shared folder's "Volumes" that the Mac cannot
+ *  read (docs/volume-grants.md). The first time the Mac lists one, the
+ *  desktop asks the user; if they allow it, the place is mounted there
+ *  before this returns.
+ */
+extern bool SfPlaceAsk(const char *name);	// sf_macbox.cpp
+
+static DIR *open_dir_asking(const char *path)
+{
+	DIR *d = opendir(path);
+	if (d || errno != EACCES)
+		return d;
+	size_t n = strlen(RootPath);
+	if (!n || strncmp(path, RootPath, n) || strncmp(path + n, "/Volumes/", 9))
+		return NULL;
+	const char *name = path + n + 9;
+	if (!*name || strchr(name, '/'))
+		return NULL;
+	return SfPlaceAsk(name) ? opendir(path) : NULL;
+}
+
+
 bool ExtFSFileForHostPath(const char *rel, int16 *vref, uint32 *par_id, uint8 *name)
 {
 	lookup_why = !ready ? "no ExtFS volume" : !extfs_vref() ? "the ExtFS volume is not mounted"
@@ -1405,7 +1429,7 @@ static int16 fs_get_file_info(uint32 pb, uint32 dirID)
 		get_path_for_fsitem(p);
 
 		// Look for nth item in directory and add name to path
-		DIR *d = opendir(full_path);
+		DIR *d = open_dir_asking(full_path);
 		if (d == NULL)
 			return dirNFErr;
 		struct dirent *de = NULL;
@@ -1527,7 +1551,7 @@ static int16 fs_get_cat_info(uint32 pb)
 		get_path_for_fsitem(p);
 
 		// Look for nth item in directory and add name to path
-		DIR *d = opendir(full_path);
+		DIR *d = open_dir_asking(full_path);
 		if (d == NULL)
 			return dirNFErr;
 		struct dirent *de = NULL;

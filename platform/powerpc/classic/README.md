@@ -511,3 +511,14 @@ The CD build pairs the same kernel configuration with two offb variants.
 The nested check of the installed OS 9 disk launched KVM from the desktop
 and showed OpenBIOS. A separate instrumented run recorded increasing disk
 reads.
+
+### Where the time goes under KVM
+
+The 1028 against an unmeasured native score is analysed in
+[docs/powerpc-kvm-profile.md](../../../docs/powerpc-kvm-profile.md): an
+instruction profile of Mac OS 9 and MacBench under QEMU TCG
+([tools/ppc-privprof](../../../tools/ppc-privprof/README.md)), how it
+matches the G4 kvmstat counters, ranked candidates (magic-page
+paravirtualisation of the nanokernel first), what QEMU can and cannot
+predict, and the experiments to run when the G4 is available again. Those
+figures are estimates until measured on the G4.

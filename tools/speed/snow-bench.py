@@ -285,8 +285,19 @@ def home_and_move(x, y):
     return out
 
 
+DY = 0	# --dy: a Mac in its own Space puts Speedometer's windows higher
+
+
+SCORE_DY = 0	# --score-dy: the score window moves less than the dialogs
+
+
+def sy(box, dy=None):
+    dy = DY if dy is None else dy
+    return tuple(v + dy if i % 2 else v for i, v in enumerate(box))
+
+
 def click_at(x, y):
-    return home_and_move(x, y) + ["down", "wait 120", "up", "wait 300"]
+    return home_and_move(x, y + DY) + ["down", "wait 120", "up", "wait 300"]
 
 
 def start_snow(d, disk):
@@ -364,6 +375,7 @@ BOXES = {"CPU": (194, 152), "Graphics": (194, 172), "Disk": (194, 193), "Math": 
 
 def checked(im, name):
     x, y = BOXES[name]
+    y += DY
     return dark_fraction(im, (x - 3, y - 3, x + 4, y + 4)) > 0.15
 
 
@@ -371,14 +383,18 @@ def checked(im, name):
 # window (MacBox window where desk puts it on the 512x342 screen)
 DONE_BOX = (205, 120, 345, 142)
 CPU_BOX = (150, 224, 200, 240)
+# Each test's score field (--test). The result keeps the key "cpu" for
+# whichever test ran; result.json's "test_kind" names it.
+SCORE_BOXES = {"CPU": CPU_BOX, "Graphics": (150, 244, 200, 260)}
+SCORE_TEST = "CPU"
 
 
 def done_score(png):
     """(CPU score, the readings it came from) once "The tests are done!"
     shows, else None. The score is read at three scales; the majority wins."""
-    if "tests are done" not in ocr_text(png, DONE_BOX, 4, 7):
+    if "tests are done" not in ocr_text(png, sy(DONE_BOX), 4, 7):
         return None
-    reads = [ocr_text(png, CPU_BOX, sc, 7).strip() for sc in (2, 3, 5)]
+    reads = [ocr_text(png, sy(SCORE_BOXES[SCORE_TEST], SCORE_DY), sc, 7).strip() for sc in (2, 3, 5)]
     vals = [float(r.replace(",", ".")) for r in reads if re.fullmatch(r"[0-9][.,][0-9]{3}", r)]
     if not vals:
         return None, reads
@@ -469,6 +485,65 @@ VECTORS = {2: "bus error (page fault)", 3: "address error", 4: "illegal (EMUL_OP
 for _v in range(33, 48):
     VECTORS.setdefault(_v, f"TRAP #{_v - 32}")
 
+# MacBox's emulator traps (third_party/basilisk/src/include/emul_op.h):
+# the ones the scored window and the ledger name. $7127 is the Microseconds()
+# replacement (emul_op.cpp, M68K_EMUL_OP_MICROSECONDS), which the guest's
+# _Microseconds trap reaches through MacBox's ROM patch.
+EMULOP_MICROSECONDS = 0x7127
+EMULOP_NAMES = {0x7100: "EXEC_RETURN", 0x7123: "ADBOP", 0x7124: "INSTIME", 0x7125: "RMVTIME",
+                0x7126: "PRIMETIME", EMULOP_MICROSECONDS: "MICROSECONDS", 0x7129: "IRQ"}
+# The label of the emulator-trap watch: kernel patch 0071's mactrap path
+# at `andiw #$ff00,%d3`, where d3 holds the guest's $71xx opcode and d0 the
+# address it was executed at.
+EMULOP_LABEL = "emulator trap ($71xx)"
+EMULOP_CODE = bytes.fromhex("0243ff000c437100")    # andiw #$ff00,d3; cmpiw #$7100,d3
+
+
+def elf_text_find(vmlinux, pattern, lo, hi):
+    """Virtual addresses in [lo, hi) of the executable sections of the ELF
+    file VMLINUX (32-bit big-endian, m68k) where PATTERN starts."""
+    import struct
+    d = Path(vmlinux).read_bytes()
+    if d[:4] != b"\x7fELF" or d[4] != 1 or d[5] != 2:
+        return []
+    shoff, = struct.unpack(">I", d[32:36])
+    shentsize, shnum = struct.unpack(">HH", d[46:50])
+    hits = []
+    for i in range(shnum):
+        o = shoff + i * shentsize
+        _, typ, flags, addr, off, size = struct.unpack(">IIIIII", d[o:o + 24])
+        if typ != 1 or not flags & 4:                # PROGBITS, executable
+            continue
+        a, b = max(lo, addr), min(hi, addr + size)
+        j = d.find(pattern, off + a - addr, off + b - addr) if a < b else -1
+        while j >= 0:
+            hits.append(addr + j - off)
+            j = d.find(pattern, j + 1, off + b - addr)
+    return hits
+
+
+def emulop_watch_addr(smap, vmlinux):
+    """The address of the emulator-trap opcode test in mactrap (patch 0071),
+    or None (no such kernel, or no vmlinux)."""
+    lo = smap.by_name.get("mactrap")
+    if lo is None or not vmlinux or not Path(vmlinux).exists():
+        return None
+    i = bisect.bisect_right(smap.addrs, lo)
+    hi = smap.addrs[i] if i < len(smap.addrs) else lo + 0x1000
+    hits = elf_text_find(vmlinux, EMULOP_CODE, lo, hi)
+    return hits[0] if len(hits) == 1 else None
+
+
+def snowdrive_v2(path=None):
+    """Does the snowdrive binary keep first and last cycles per count key
+    and take any register as a key field (patches/snow_core-pc-count.patch,
+    pccount v2)? Older binaries refuse the d3 field and stop the run."""
+    p = Path(path or SNOWDRIVE)
+    try:
+        return b"pccount v2" in p.read_bytes()
+    except OSError:
+        return False
+
 
 def syscall_names(work):
     """m68k syscall numbers -> names (the built kernel's syscall.tbl)."""
@@ -512,9 +587,17 @@ class SymMap:
         return self.names[i] if i >= 0 else "?"
 
 
-def watch_file(smap, path):
-    """Write the `count start` file; return {addr: (name, label, [(field, format)])}."""
+def watch_file(smap, path, vmlinux=None, v2=False):
+    """Write the `count start` file; return {addr: (name, label, [(field, format)])}.
+    With V2 (a pccount v2 snowdrive) and the kernel's VMLINUX, also watch
+    the emulator traps by opcode, for the exact scored window."""
     out, info = [], {}
+    if v2:
+        addr = emulop_watch_addr(smap, vmlinux)
+        if addr is not None:
+            spec = [("d3", "emulop"), ("d0", "hex"), ("task", "comm")]
+            info[addr] = ("mactrap emulop", EMULOP_LABEL, spec)
+            out.append(f"{addr:X} d3,d0,task")
     for name, fields, label in WATCH:
         if name.startswith("re:"):
             rx = re.compile(name[3:])
@@ -527,7 +610,8 @@ def watch_file(smap, path):
                 continue
             info[addr] = (n, label, spec)
             out.append(f"{addr:X} {','.join(f for f, _ in spec) or '-'}")
-    Path(path).write_text("\n".join(out) + "\n")
+    if path:
+        Path(path).write_text("\n".join(out) + "\n")
     return info
 
 
@@ -537,6 +621,18 @@ def read_counts(path):
         f = line.split()
         if f and f[0] == "H":
             rows.append((int(f[1], 16), int(f[2]), tuple(int(x, 16) for x in f[3:6])))
+    return rows
+
+
+def read_count_times(path):
+    """Like read_counts, with the CPU cycles of each key's first and last
+    arrival (pccount v2 count files; None, None in older ones)."""
+    rows = []
+    for line in Path(path).read_text().splitlines():
+        f = line.split()
+        if f and f[0] == "H":
+            first, last = (int(f[6]), int(f[7])) if len(f) >= 8 else (None, None)
+            rows.append((int(f[1], 16), int(f[2]), tuple(int(x, 16) for x in f[3:6]), first, last))
     return rows
 
 
@@ -558,7 +654,11 @@ class Bench:
         self.a, self.work, self.d = a, work, d
         self.log = open(d / "run.log", "a")
         self.smap = SymMap(work / "System.map")
-        watch_file(self.smap, d / "watch.txt")
+        self.v2 = snowdrive_v2()
+        watch_file(self.smap, d / "watch.txt", work / "vmlinux", self.v2)
+        if not self.v2:
+            print("snow-bench: snowdrive is not pccount v2 (tools/snowdrive/build-profiler.sh): "
+                  "no exact scored window, the profile's hot code stands in", flush=True)
         self.n = 0
 
     def say(self, msg):
@@ -588,12 +688,15 @@ class Bench:
             png = self.shot("boot")
             im = gray(png)
             text = ocr_text(png)
+            if DY:	# the dithered Space desktop spoils whole-screen OCR
+                text += ocr_text(png, (190, 25, 470, 245))
             if re.search(r"Physical|Nominal CPU", text):
                 seen_info = True
-                drv.send(*click_at(199, 72), "wait 8000")
+                # In a Space the window sits at the top: its close box at 201,31
+                drv.send(*click_at(*((199, 72) if not DY else (201, 31 - DY))), "wait 8000")
             elif re.search(r"regist", text, re.I):
                 drv.send(*click_at(311, 297), "wait 20000")
-            elif solid_fraction(im, (140, 130, 380, 280)) > 0.10:
+            elif solid_fraction(im, sy((140, 130, 380, 280))) > self.a.splash_solid:
                 drv.send(*click_at(250, 200), "wait 20000")
             elif seen_info and re.search(r"Tests\s+Analysis", text):
                 self.say(f"Speedometer ready at {drv.clock() / CPU_HZ:.0f} s (model)")
@@ -621,22 +724,22 @@ class Bench:
         desktop): a mostly white box where the desktop is half black."""
         drv = self.drv
         drv.send("key 15 cmd", "wait 15000")
-        box = (145, 120, 365, 275)
-        for attempt in range(4):
+        box = sy((145, 120, 365, 275))
+        for attempt in range(12):
             png = self.stable_shot("dialog", folder, box)
             im = gray(png)
             if dark_fraction(im, box) > 0.2:
                 raise RuntimeError(f"no Performance Rating dialog ({png})")
-            todo = [n for n in ("Graphics", "Disk", "Math") if checked(im, n)]
-            if not checked(im, "CPU"):
-                todo.append("CPU")
+            todo = [n for n in BOXES if n != SCORE_TEST and checked(im, n)]
+            if not checked(im, SCORE_TEST):
+                todo.append(SCORE_TEST)
             if not todo:
                 return png
             for n in todo:
                 drv.send(*click_at(*BOXES[n]))
             # park the pointer off the check boxes (it would look like a mark)
             drv.send(*home_and_move(430, 290), "wait 3000")
-        raise RuntimeError(f"could not set the dialog to CPU only ({png})")
+        raise RuntimeError(f"could not set the dialog to {SCORE_TEST} only ({png})")
 
     def chunked(self, folder, seconds, stop_when=None):
         """Run SECONDS of model time in steps of --chunk-ms, with counts
@@ -701,7 +804,8 @@ class Bench:
                 f.unlink()
         res["cpu"] = score
         res["cpu_ocr"] = reads
-        self.say(f"{tag}: CPU {score}")
+        res["test_kind"] = SCORE_TEST
+        self.say(f"{tag}: {SCORE_TEST} {score}")
         drv.send("key 36", "wait 5000")                          # OK
         return res
 
@@ -887,6 +991,144 @@ def mac_share_timeline(samples, tasks, t0, step):
     return [b[i][0] / b[i][1] if b[i][1] else 0.0 for i in range(n)]
 
 
+def thread_share_timeline(samples, tasks, t0, step, comm="macbox"):
+    """Share of samples (user and kernel) in thread COMM per STEP cycles."""
+    b = collections.defaultdict(lambda: [0, 0])
+    for cyc, pc, sr, crp, t in samples:
+        i = (cyc - t0) // step
+        b[i][1] += 1
+        if tasks.comm(t) == comm:
+            b[i][0] += 1
+    n = max(b) + 1 if b else 0
+    return [b[i][0] / b[i][1] if b[i][1] else 0.0 for i in range(n)]
+
+
+def mac_ram_sample(x, tasks):
+    """A profile sample (read_profile) in the guest's own RAM code: user
+    mode in a macbox thread, below MacBox's ROM copy."""
+    cyc, pc, sr, crp, t = x
+    return not sr & 0x2000 and pc < 0x00400000 and tasks.comm(t).startswith("macbox")
+
+
+def hot_code_window(samples, tasks, lo, hi, bin_cycles=CPU_HZ // 4, fine_cycles=CPU_HZ // 20,
+                    merge_gap_s=0.5):
+    """The scored window as the profile shows it (the proxy, when there is
+    no exact window): Speedometer's CPU test runs in a few hundred bytes of
+    its own code, the "hot pages" (the 1 KB page of Mac RAM code with the
+    most of the Mac's samples in the step window LO..HI, then any page with
+    a tenth as many inside the window that page gives). Their samples come 30-40 times denser while the test
+    runs than before or after it, and at least 4 times denser in the test's
+    slower stretches. The window is the stretch of 250 ms bins with at least
+    15% of the plateau's density (gaps up to MERGE_GAP_S bridged) that holds
+    the most hot samples. Its edges are refined to the first 50 ms bin with
+    30% of the plateau's density: from that bin's first hot sample to the
+    last hot sample of the last such bin. The edges are good to about 50 ms."""
+    mac = [(x[0], x[1] >> 10) for x in samples if mac_ram_sample(x, tasks)]
+    pages = collections.Counter(pg for c, pg in mac if lo <= c < hi)
+    if sum(pages.values()) < 100:
+        return None
+    # First the top page alone; then the pages with a tenth of its samples
+    # inside the window it gives (a long step window holds the event loop
+    # too, whose pages must not count).
+    w = _hot_window(mac, [pages.most_common(1)[0][0]], lo, hi, bin_cycles, fine_cycles, merge_gap_s)
+    if not w:
+        return None
+    inner = collections.Counter(pg for c, pg in mac if w["start_cycles"] <= c <= w["end_cycles"])
+    top = inner.most_common(1)[0][1]
+    hot = [pg for pg, n in inner.most_common(8) if n >= 0.1 * top]
+    if len(hot) > 1:
+        w = _hot_window(mac, hot, lo, hi, bin_cycles, fine_cycles, merge_gap_s) or w
+    return w
+
+
+def _hot_window(mac, hot, lo, hi, bin_cycles, fine_cycles, merge_gap_s):
+    pages = collections.Counter(pg for c, pg in mac if lo <= c < hi)
+    total = sum(pages.values())
+    cover = sum(pages[pg] for pg in hot)
+    hs = sorted(c for c, pg in mac if pg in set(hot))
+    base = hs[0]
+    bins = collections.Counter((c - base) // bin_cycles for c in hs)
+    inside = sorted((bins.get(i, 0) for i in range((lo - base) // bin_cycles, (hi - base) // bin_cycles + 1)),
+                    reverse=True)
+    # The plateau: the median of the densest 5 s of bins (a CPU test on
+    # the 030 is longer than that; the step window may be far longer).
+    k = min(len(inside), int(5 * CPU_HZ / bin_cycles))
+    plateau = inside[k // 2] if k else 0
+    if plateau < 20:
+        return None
+    thr = max(5, 0.15 * plateau)
+    runs, cur, gap = [], None, int(merge_gap_s * CPU_HZ / bin_cycles)
+    for i in sorted(k for k, v in bins.items() if v >= thr):
+        if cur and i - cur[1] <= gap + 1:
+            cur[1] = i
+        else:
+            cur = [i, i]
+            runs.append(cur)
+    if not runs:
+        return None
+
+    def weight(r):
+        return sum(bins.get(i, 0) for i in range(r[0], r[1] + 1))
+    a, b = max(runs, key=weight)
+    c0 = base + a * bin_cycles
+    c1 = base + (b + 1) * bin_cycles
+    inw = [c for c in hs if c0 <= c < c1]
+    # Edges: the first and last fine bins with 30% of the plateau's density.
+    fthr = max(2, 0.3 * plateau * fine_cycles / bin_cycles)
+    fine = collections.Counter((c - c0) // fine_cycles for c in inw)
+    dense = sorted(i for i, v in fine.items() if v >= fthr)
+    if dense:
+        f0, f1 = c0 + dense[0] * fine_cycles, c0 + (dense[-1] + 1) * fine_cycles
+        inw = [c for c in inw if f0 <= c < f1]
+    return {"method": "hot code (profile proxy)", "start_cycles": inw[0], "end_cycles": inw[-1],
+            "hot_pages": [f"${pg << 10:06X}" for pg in hot], "hot_cover": round(cover / total, 3),
+            "plateau_hot_samples_per_bin": plateau, "bin_s": round(bin_cycles / CPU_HZ, 3)}
+
+
+def microseconds_window(folder, watch, lo=None, hi=None):
+    """The exact scored window: the first and last _Microseconds emulator
+    trap ($7127) the count files of FOLDER saw (pccount v2 files with the
+    emulator-trap watch), only counting files that overlap LO..HI. None
+    without such a watch or without calls."""
+    addrs = {a for a, (n, label, spec) in watch.items() if label == EMULOP_LABEL}
+    if not addrs:
+        return None
+    first = last = None
+    calls, by_file = 0, {}
+    for p in sorted(folder.glob("count-[0-9]*.txt")):
+        head = p.read_text().split("\n", 1)[0].split()
+        if len(head) >= 4 and lo is not None and (int(head[3]) < lo or int(head[2]) > hi):
+            continue
+        n_here = 0
+        for addr, n, key, f, l in read_count_times(p):
+            if addr in addrs and key[0] & 0xffff == EMULOP_MICROSECONDS and f is not None:
+                first = f if first is None else min(first, f)
+                last = l if last is None else max(last, l)
+                n_here += n
+        if n_here:
+            by_file[p.name] = n_here
+            calls += n_here
+    if first is None or last <= first:
+        return None
+    return {"method": "_Microseconds calls (exact)", "start_cycles": first, "end_cycles": last,
+            "calls": calls, "calls_by_count_file": by_file}
+
+
+def scored_window(folder, watch, samples, tasks, lo, hi, margin_s=4):
+    """The scored window of one test: exact from the _Microseconds traps if
+    the run counted them, else the hot-code proxy, else None. LO..HI is
+    the step window; calls further than MARGIN_S from it are not the test's."""
+    m = int(margin_s * CPU_HZ)
+    w = microseconds_window(folder, watch, lo - m, hi + m)
+    proxy = hot_code_window(samples, tasks, lo, hi) if samples else None
+    if w and proxy:
+        w["proxy_start_cycles"], w["proxy_end_cycles"] = proxy["start_cycles"], proxy["end_cycles"]
+    w = w or proxy
+    if w:
+        w["seconds"] = round((w["end_cycles"] - w["start_cycles"]) / CPU_HZ, 3)
+    return w
+
+
 def count_analysis(folder, steps, watch, tasks, secs, sysnames, smap):
     """Sum the count files of STEPS (count-K covers step K-1 to K) into
     events by label and key."""
@@ -909,6 +1151,10 @@ def count_analysis(folder, steps, watch, tasks, secs, sysnames, smap):
             return SOFTIRQS[v] if v < len(SOFTIRQS) else str(v)
         if kind == "sym":
             return smap.lookup(v)
+        if kind == "emulop":
+            return f"${v & 0xffff:04X} {EMULOP_NAMES.get(v & 0xffff, '')}".strip()
+        if kind == "hex":
+            return f"${v:X}"
         return str(v)
 
     ev = collections.defaultdict(collections.Counter)
@@ -934,7 +1180,8 @@ def count_analysis(folder, steps, watch, tasks, secs, sysnames, smap):
 
 
 def derived(ev, prof, secs):
-    """The figures the scheduler question needs, from counts and profile."""
+    """The figures the scheduler question needs, from counts and profile.
+    EV, PROF and SECS all cover the step window."""
     g = lambda k: ev.get(k, {}).get("total", 0)
     sw, calls = g("context switch"), g("__schedule")
     d = {"__schedule_calls_per_s": round(calls / secs, 1),
@@ -945,6 +1192,7 @@ def derived(ev, prof, secs):
          "timer_ticks_per_s": round(g("timer tick") / secs, 1),
          "ktime_get_calls_per_s": round(sum(g(k) for k in ("ktime_get", "ktime_get_ts64", "ktime_get_real_ts64")) / secs, 1)}
     if prof:
+        # PROF must cover the same window as EV and SECS (the step window).
         sched = prof["kernel_categories"].get("scheduler", {}).get("pct", 0)
         cycles = secs * CPU_HZ * sched / 100
         d["scheduler_pct"] = sched
@@ -966,10 +1214,42 @@ def stats_delta(a, b):
     return out
 
 
+def cpu_step_window(tl, horizon=15):
+    """The step window of a CPU test from its Mac code share per step TL:
+    (first, end), the steps first..end-1; END is None if the share never
+    drops for good. Steps are --chunk-ms long and step 0 starts at the key.
+
+    REF is the busy share: the highest share in the first HORIZON steps
+    (the test starts within them on every machine measured). The test
+    starts in the first step at REF/2 or above; that step is part dialog
+    close or (minimised test) desk's minimise animation, so the window
+    starts one step later. It ends after the last pair of steps in a row
+    at REF/2 or above: after it, Speedometer draws the scores and waits.
+    A slow test (a busy share near 0.1, a score near 0.02) can dip below
+    half for several steps in the middle (out/snow-bench/host-quiet), so
+    the end is not the first drop; a single busy step in the idle tail
+    does not count either. Without such a pair, the end is the first drop.
+
+    An earlier rule took REF as the median of steps 4-14. When the test is
+    busy for only 6 of them the median lands on a transition step, and
+    whether step 1 (the minimise animation) cleared half of it was jitter:
+    some minimised windows started at step 1 and some at step 3. It also
+    never ended before step 15, which added the idle steps after the test."""
+    ref = max(tl[:horizon], default=0)
+    if ref < 0.02:
+        return 0, None
+    half = 0.5 * ref
+    rise = next(i for i, v in enumerate(tl) if v >= half)
+    first = min(rise + 1, len(tl) - 1)
+    pairs = [j for j in range(max(first, 1), len(tl)) if tl[j] >= half and tl[j - 1] >= half]
+    end = pairs[-1] + 1 if pairs else next((i for i in range(first + 1, len(tl)) if tl[i] < half), len(tl))
+    return first, (end if end < len(tl) else None)
+
+
 def analyse_test(work, d, res, a):
     smap = SymMap(work / "System.map")
     folder = d / res["test"]
-    watch = watch_file(smap, folder / "watch.txt")
+    watch = watch_file(smap, folder / "watch.txt", work / "vmlinux", True)
     prof = folder / "profile.txt"
     tasks = Tasks(str(prof) + ".ram", smap, folder / "tasks.json")
     step = a.chunk_ms * CPU_HZ // 1000
@@ -977,33 +1257,52 @@ def analyse_test(work, d, res, a):
     allsamp = read_profile(prof, t0, t0 + 10 ** 13) if prof.exists() else []
     tl = mac_share_timeline(allsamp, tasks, t0, step)
     res["mac_code_share_by_step"] = [round(v, 3) for v in tl]
-    # The measured window is the test's steady state: from the first step
-    # in which Mac code reaches half its running share (median of steps
-    # 5-15) to the step before it first drops below half for two steps in
-    # a row. Before it, Speedometer closes the dialog and (minimised test)
-    # desk minimises the window; after it, the scores are drawn. A visible
-    # test also has its screen, which shows the result some seconds later:
-    # the earlier end is used.
-    ref = statistics.median(tl[4:15]) if len(tl) > 15 else 0
-    first = next((i for i, v in enumerate(tl) if ref and v >= 0.5 * ref), 0)
-    prof_end = next((i for i in range(max(15, first), len(tl) - 1)
-                     if ref and tl[i] < 0.5 * ref and tl[i + 1] < 0.5 * ref), None)
     screen_end = res["end_step"]
-    last = min(x for x in (prof_end, screen_end, len(tl) or None) if x)
+    if res.get("test_kind", "CPU") == "CPU":
+        first, prof_end = cpu_step_window(tl)
+    else:
+        # QuickDraw tests run mostly in the ROM and in the kernel: Mac RAM
+        # code is no guide. The window is the whole test after the first
+        # step (the dialog closes), to the step before the result shows,
+        # or (minimised) until the macbox thread stops being busy.
+        tl = thread_share_timeline(allsamp, tasks, t0, step)
+        res["macbox_thread_share_by_step"] = [round(v, 3) for v in tl]
+        ref = statistics.median(tl[1:15]) if len(tl) > 15 else 0
+        first = 1
+        prof_end = next((i for i in range(15, len(tl) - 1)
+                         if ref and tl[i] < 0.5 * ref and tl[i + 1] < 0.5 * ref), None)
+        if screen_end:
+            screen_end -= 1
+    last = max(min(x for x in (prof_end, screen_end, len(tl) or None) if x), first + 1)
     how = "Mac code share (profile)" if last == prof_end else "result on screen"
     ta, tb = t0 + first * step, t0 + last * step
+    # The scored window inside it: exact (the first to the last _Microseconds
+    # call) or the hot-code proxy. The profile is cut to it; the counts and
+    # CPU counters come in steps, so they keep the step window.
+    # The hot-code proxy follows the CPU test's Mac RAM code; QuickDraw
+    # tests get the exact window or the step window.
+    cpu = res.get("test_kind", "CPU") == "CPU"
+    sw = scored_window(folder, watch, allsamp if cpu else [], tasks, ta, tb)
+    res["scored_window"] = sw
+    pa, pb = (sw["start_cycles"], sw["end_cycles"]) if sw else (ta, tb)
     secs = (tb - ta) / CPU_HZ
     res["measured"] = {"seconds": round(secs, 2), "from_step": first, "to_step": last, "end": how,
                        "end_step_profile": prof_end, "end_step_screen": screen_end,
-                       "key_to_end_seconds": round(last * a.chunk_ms / 1000, 1)}
+                       "key_to_end_seconds": round(last * a.chunk_ms / 1000, 1),
+                       "profile_window": sw["method"] if sw else "step window",
+                       "profile_seconds": round((pb - pa) / CPU_HZ, 3)}
     res["model_counters"] = stats_delta(read_stats(folder / f"stats-{first:03d}.txt"),
                                         read_stats(folder / f"stats-{last:03d}.txt"))
     umaps = {n: SymMap(work / f"syms/{n}.map") for n in ("macbox", "desk") if (work / f"syms/{n}.map").exists()}
-    p = profile_analysis([x for x in allsamp if ta <= x[0] < tb], smap, tasks, secs, umaps)
+    p = profile_analysis([x for x in allsamp if pa <= x[0] <= pb], smap, tasks, (pb - pa) / CPU_HZ, umaps)
     res["profile"] = p
     ev = count_analysis(folder, range(first + 1, last + 1), watch, tasks, secs, syscall_names(work), smap)
     res["events"] = ev
-    res["derived"] = derived(ev, p, secs)
+    # derived() puts counts and profile shares together, so it takes both
+    # over the step window (the counts cannot be cut finer than a step).
+    pstep = p if (pa, pb) == (ta, tb) else profile_analysis(
+        [x for x in allsamp if ta <= x[0] < tb], smap, tasks, secs, umaps)
+    res["derived"] = derived(ev, pstep, secs)
     # every task this test saw, by name, so that it can be analysed again
     # without the 16 MB RAM dump
     for x in allsamp:
@@ -1161,6 +1460,14 @@ def main():
         p.add_argument("--min-wait-s", type=int, default=100, help="model seconds a minimised test gets")
         p.add_argument("--keep-disk", action="store_true")
         p.add_argument("--keep-ram", action="store_true", help="keep the profiles' RAM dumps (16 MB each)")
+        p.add_argument("--dy", type=int, default=0,
+                       help="move every click and screen box by DY pixels (a Mac in its own Space: -34)")
+        p.add_argument("--score-dy", type=int, default=None,
+                       help="move the score fields by this instead of --dy (a Space: -13)")
+        p.add_argument("--splash-solid", type=float, default=0.10,
+                       help="share of solid 2x2 blocks that marks Speedometer's splash (a Mac in a Space dithers it: 0.04)")
+        p.add_argument("--test", choices=sorted(SCORE_BOXES), default="CPU",
+                       help="Speedometer test to run (default CPU); its score is stored as \"cpu\"")
 
     for name in ("build", "run", "all"):
         p = sub.add_parser(name)
@@ -1182,6 +1489,11 @@ def main():
     if a.cmd in ("run", "all"):
         a.visible = a.n if a.visible is None else a.visible
         a.minimised = a.n if a.minimised is None else a.minimised
+    global SCORE_TEST, DY, SCORE_DY
+    SCORE_TEST = getattr(a, "test", "CPU")
+    DY = getattr(a, "dy", 0)
+    SCORE_DY = getattr(a, "score_dy", None)
+    SCORE_DY = DY if SCORE_DY is None else SCORE_DY
     OUT.mkdir(parents=True, exist_ok=True)
     if a.cmd in ("build", "all"):
         cmd_build(a)

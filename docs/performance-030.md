@@ -444,6 +444,10 @@ m68k:68030`), and they run in every macbox test above.
 | `seccomp_cache_first=0` (kernel) | 2 | sandboxed system calls take the full seccomp entry path again (patch 0124; `1` keeps only the C check; at run time in `/sys/module/kernel/parameters/seccomp_cache_first`) |
 | `m68k_sysexit_sched=always` (kernel) | off | `schedule()` after every system call with exit work, as before patch 0112 ([sched-overhead.md](sched-overhead.md)) |
 | `sched_pelt=on` (kernel) | off | keep PELT load averages, as before patch 0114 |
+| `mac_entropy=clock` (kernel) | off | interrupt entropy from a full clocksource read again, as before patch 0140 |
+| `mac_irqdebug` (kernel) | off | the VIA1 timer and ADB interrupts go through `note_interrupt()` again, as before patch 0141 |
+| `timekeeping_tick_fastpath=0` (kernel) | on | every tick takes the NO_HZ doubling loop in `__timekeeping_advance()` again, as before patch 0142 (also at run time in `/sys/module/kernel/parameters/timekeeping_tick_fastpath`) |
+| `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
@@ -602,3 +606,259 @@ trap and argument rules, stacked filters, and arguments and bad numbers
 through the short path. In QEMU (q800, `-icount 6`, kernel with 0112) a filtered `getpid`
 cost 25.9 us with the cache test off and 11.0 us with it on, against
 7.3 us without a filter. These are QEMU timings, not a real Mac's.
+
+## Timekeeping on the 68030 (patch 0140)
+
+Snow SE/30, 16 MB, Speedometer 4.02 CPU test, `tools/speed/snow-bench.py`
+with n=1 (model time, so the score repeats to about ±0.001). Main 2771dbc
+spends about 10.7 % of all cycles (window visible) in timekeeping:
+
+| function | share | calls/s | cycles per call |
+|---|---|---|---|
+| `__timekeeping_advance` | 2.8 % | 100 (the tick) | about 4300 |
+| `timekeeping_update_from_shadow` | 1.65 % | 100 | about 2600 |
+| `mac_read_clk` | 1.13 % | 803 | about 220 (14 us) |
+| `ktime_get_update_offsets_now` | 0.6 % | 100 | |
+
+Who reads the clock 800 times a second: interrupts. The Macs set no
+`mach_random_get_entropy`, so `random_get_entropy()` falls back to a
+clocksource read, and `add_interrupt_randomness()` calls it for every
+interrupt. That is about 400 of the 800 reads. The rest are the tick
+(`update_wall_time` and `hrtimer_run_queues`, 100 each) and system calls
+(`clock_gettime`, `clock_nanosleep`, poll timeouts: about 200). The
+scheduler does not read the VIA: m68k has no `sched_clock`, so
+`update_rq_clock` uses the jiffies-based default.
+
+Patch 0140 gives the entropy pool jiffies and the timer 1 counter high
+byte: one VIA access with interrupts on, and no wrap or monotonic checks.
+vT1CH does not clear the timer interrupt flag. The pool also mixes in the
+interrupted PC and credits one bit per 64 interrupts, so the quality
+needed is low. `mac_entropy=clock` turns it off.
+
+| image | visible | minimised | VIA clock reads/s (visible) | `mac_read_clk` (visible) |
+|---|---|---|---|---|
+| main 2771dbc | 0.149 | 0.154 | 803 | 1.13 % |
+| + 0140 | 0.150 | 0.155 | 410 | 0.77 % |
+| + 0140, `mac_entropy=clock` | 0.151 | 0.154 | 810 | 1.26 % |
+| main, `noirqdebug` | 0.151 | 0.156 | 810 | 1.14 % |
+| + 0140, `noirqdebug` | 0.154 | 0.158 | 399 | 0.67 % |
+
+0140 halves the clock reads and saves about 0.4 % of the cycles. That
+is below what the score resolves: the same 0140 kernel with the switch
+off scored 0.151, so images that differ only in their command line
+already move the score by ±0.002. The off switch works (810 reads a
+second again).
+
+`noirqdebug` skips `note_interrupt()`, the spurious interrupt detector,
+for every interrupt (0.7-0.8 % of the cycles). With 0140 the two
+together scored +0.005 visible and +0.004 minimised over main, about
+3 %, more than their profile shares add up to; read it as a gain of
+1-3 % until more images are measured. `noirqdebug` also turns off the
+"nobody cared" protection against a stuck interrupt line, so it is not
+on by default.
+
+Score divided by the Mac RAM code share stays at 0.43-0.51 in every
+image (0.445 main, 0.448 with 0140, visible), so no image has a broken
+clock.
+
+Why the tick itself is expensive: `__timekeeping_advance` is about 880
+instructions of straight-line code with 64-bit arithmetic (no libgcc
+calls on the common path: 9 helper calls a second), and
+`timekeeping_update_from_shadow` copies the whole timekeeper and both
+fast timekeepers. On the SE/30 the code does not fit the 68030's 256-byte
+instruction cache, so it runs at memory speed: about 6900 cycles, 0.44
+ms, per tick. Lowering HZ below 100 would halve that but would quantise
+macbox's 60 Hz timer (hrtimers run from the tick without high-resolution
+timers), so it was not tried.
+
+Not tested on a real SE/30 or IIcx. QEMU q800 (6.18 kernel with 0140):
+`date` matched the host's UTC, `/proc/uptime` advanced 19.97 s in 20 s of
+host time, `/dev/urandom` reads and `crng init done`.
+
+## Interrupt and tick overhead (patch 0141)
+
+Every interrupt that goes through `handle_simple_irq()` ends in
+`note_interrupt()`, the detector for stuck and unhandled interrupt lines. In
+Snow's SE/30 model that was 0.7-0.8 % of all cycles. Patch 0141 asks for
+`IRQF_NO_DEBUG` on the two busy on-board VIA1 sources, the timer and the ADB
+shift register. Every other source keeps the detector: NuBus, SCSI, SCC and
+the rest of VIA1 and VIA2. `noirqdebug` would turn it off for all of them.
+6.18's `__setup_irq()` honoured `IRQF_NO_DEBUG` only together with
+`IRQF_PERCPU`, so the patch also makes it work for any interrupt. Without
+that change, the flag alone changed nothing (image o2-irq below).
+`mac_irqdebug` on the command line turns the change off.
+
+Snow SE/30, 16 MB, snow-bench n=1, model time. These are not real-Mac figures:
+
+| image | visible | minimised | `note_interrupt` % (vis / min) |
+|---|---|---|---|
+| main 9cb26cb | 0.146 | 0.154 | 0.71 / 0.77 |
+| main, `noirqdebug` | 0.152 | 0.156 | - |
+| flag only (no effect), two builds | 0.150 / 0.150 | 0.153 / 0.154 | 0.72-0.79 |
+| + 0141 | 0.151 | 0.156 | - |
+
+Builds with the same behaviour differ by up to 0.004 on the visible score, so
+the score alone cannot show a gain this small. The profile shows it:
+`note_interrupt()` is gone, about 0.75 % of the cycles.
+
+**ADB interrupts in Snow.** About 300 of the 400 VIA1 interrupts a second in
+Snow come from the ADB shift register while the bus is idle. Snow 1.5.0
+(`core/src/mac/via.rs`) shifts again every 3 ms for as long as the shift
+register is in shift-in mode. via-macii leaves it in that mode when idle, and
+each of these interrupts takes the idle "bus timeout" branch and does nothing.
+On a real SE/30 the ADB transceiver clocks the shift register only when it
+moves a byte, so these interrupts very likely do not happen there. This has
+not been checked on a real SE/30. The whole interrupt path for them (about
+3-4 % of the cycles in Snow) is the model's cost, not Linux's. On real
+hardware 0141 saves the timer's share only, about a quarter of the figure
+above. Snow's ADB model now behaves like the real transceiver and is quiet at
+idle (see the ADB model section in [snow-bench.md](snow-bench.md)); the figures
+here were measured with the old model.
+
+## The timekeeping tick (patch 0142)
+
+The tick's `__timekeeping_advance()` took about 2.7 % of all cycles in
+Snow's SE/30 model: about 4300 cycles per tick at HZ=100. Most of it was
+64-bit arithmetic for the NO_HZ catch-up loop: two `ilog2()`s, a call to
+`ntp_tick_length()`, and shifts by a variable count. A periodic tick always
+has exactly one interval to accumulate. Patch 0142 accumulates that one
+interval directly, with `logarithmic_accumulation()` inlined at shift 0. The
+result is the same as the loop's: the loop would make the same single call.
+`timekeeping_tick_fastpath=0` turns it off.
+
+Snow SE/30, 16 MB, snow-bench n=1, model time. These are not real-Mac
+figures. Both rows use the same build; only the command line differs:
+
+| image | visible | minimised | `__timekeeping_advance` % (vis / min) | timekeeping category % vis |
+|---|---|---|---|---|
+| + 0142, `timekeeping_tick_fastpath=0` | 0.146 | 0.154 | 2.82 / 2.86 | 10.90 |
+| + 0142 | 0.151 | 0.157 | 1.41 / 1.56 | 9.68 |
+
+Main 9cb26cb scores 0.146 / 0.154, with 2.68 / 2.77 % in this function.
+`timekeeping_update_from_shadow()` (about 1.5 %) is unchanged. Most of its
+cost is the copies of the timekeeper and the two fast timekeepers. Copying
+fewer fields would mean reordering `struct timekeeper` or making the restore
+path partial, so this patch does not do it.
+
+Clock check in QEMU q800, the same bench images:
+
+| kernel | `/proc/uptime` over 40.04 s of host time | `date -u` vs host |
+|---|---|---|
+| + 0142 | +40.03 s | within 1 s |
+| `timekeeping_tick_fastpath=0` | +40.02 s | within 1 s |
+
+The ratio of the visible score to the Mac's share of the code stays within
+the spread of other images: 0.450 with the patch, against 0.436-0.439
+without. A clock that ran fast or slow would move this ratio.
+
+## A 60 Hz kernel tick
+
+The portable kernel (`scripts/build.sh`, the one for the SE/30, IIcx and
+IIci) ticks at 60 Hz instead of 100 Hz. m68k gave `CONFIG_HZ` no prompt;
+patch 0160 gives it one on the Mac (50 to 1000). The tick is VIA 1 timer
+1: 783360 / 60 = 13056 VIA cycles, exact (100 Hz truncates 7833.6), well
+inside the 16-bit latch; a `static_assert` in `via.c` checks the latch
+for any HZ. `mac_read_clk()` reads only the counter's high byte, at most
+`0x32` at 60 Hz, so its wrap inference is unchanged, and wall time comes
+from the VIA count, not from jiffies.
+
+Each tick costs the 16 MHz 68030 a VIA interrupt, a clocksource read and
+about 7,000 cycles of timekeeping, plus the scheduler tick and the timer
+wheel. 60 Hz removes 40% of them. Sleeps, poll timeouts and time slices
+round to 16.7 ms instead of 10 ms.
+
+| switch | effect |
+|---|---|
+| `M68K_HZ=100 scripts/build.sh` | the portable kernel at 100 Hz again (any rate from 50 to 1000) |
+| `M68K_PROFILE=quadra` | 100 Hz unless `M68K_HZ` says otherwise |
+
+The Quadra profile stays at 100 Hz: on the 68040 the tick is about 6 times
+cheaper and the audit below found 60 Hz costs there (sound lead, input
+latency) that the 030 figures do not pay for yet. A portable kernel on a
+Quadra runs at 60 Hz, which is why patch 0161 is needed.
+
+### Snow figures
+
+Snow SE/30, 16 MB, Speedometer 4.02 CPU test, n=1, model time (not a
+real Mac). Snow here models the Mac II ADB transceiver as the hardware
+behaves (no input, no interrupt; the `perf/snow-adb-faithful` snowdrive).
+Snow's stock model raised about 300 ADB interrupts a second at idle, so
+figures from before that change do not compare with these. Images built
+with `tools/speed/snow-bench.py` and scored over Speedometer's own window
+(`perf/snow-ledger`): main at 9cb26cb, this branch with `M68K_HZ=100`
+(the off switch: main's kernel plus the macbox change below), and this
+branch at 60 Hz:
+
+| | main, 100 Hz | branch, `M68K_HZ=100` | branch, 60 Hz |
+|---|---|---|---|
+| CPU score, window visible | 0.174 | 0.172 | **0.192** (+10%) |
+| CPU score, window minimised | 0.174 | 0.180 | **0.183** (+5%) |
+| VIA timer interrupts/s (visible) | 100.7 | 100.7 | 60.4 |
+| context switches/s (visible) | 52.8 | 52.6 | 41.9 |
+| timekeeping, clock, timers (% of cycles, visible) | 10.4 | 10.5 | 7.4 |
+| scheduler (% of cycles, visible) | 5.8 | 6.3 | 4.3 |
+| interrupts and softirq (% of cycles, visible) | 2.1 | 2.4 | 1.5 |
+| Mac code in RAM (% of cycles, visible) | 60.1 | 59.5 | 66.8 |
+
+These figures predate patches 0140, 0141 and 0142, which make each tick
+cheaper, so the gain from 60 Hz on top of them will be smaller. The
+combination has not been measured. At 60 Hz the VIA period (13056
+cycles) equals the timekeeper's `cycle_interval` (16,666,666 ns at
+783360 Hz rounds to 13056), so a tick that arrives on time takes the
+single-tick path of 0142.
+
+With the window visible the two 100 Hz images agree within 0.002 and
+60 Hz gains 0.018 to 0.020. The minimised scores move more between runs
+because the bench minimises the window 2.5 s before the test and the
+scored window can begin while desk is still animating it: desk took 7.8%
+of the 60 Hz run's minimised window and 1.3% to 4.2% of the others, so
+the minimised gain is understated rather than flattered. Context
+switches fell by a fifth with the window visible, probably because desk's
+polls and the Mac's ticks now fall on the same 16.7 ms grid.
+
+### Audit
+
+| code | HZ use | at 60 Hz |
+|---|---|---|
+| `via.c` clocksource and tick | `783360 / HZ` | exact period; the NuBus stuck-line poll runs every 16.7 ms |
+| `via-macii` (ADB), `adb.c` | none, or `msleep` at probe | unchanged |
+| `mac_esp`, `esp_scsi`, `sonic` | timeouts in whole seconds of `HZ` | unchanged |
+| `NCR5380` (`mac_scsi`, SE/30 and IIcx) | busy poll of about 5 ms, then sleeps of one jiffy | a target slower than the busy poll waits in 16.7 ms steps instead of 10 ms; the calibration window is 267 ms instead of 256 ms, so the busy poll is 4% longer. BlueSCSI answers inside the busy poll |
+| `macboing` (console bell) | `rate / HZ` samples a jiffy | 370 a jiffy, below the 1024-sample FIFO |
+| `quadra_pcm` (0082, 0096, 0097; Quadra 610/800 only) | `RATE / HZ` a jiffy, lead 768 | a jiffy drains 368 samples, so the 768 lead leaves 18 ms for a late run instead of 25 ms. Patch 0161 makes the lead 960 below 100 Hz (27 ms; the FIFO holds 1024). The sound is 9 ms later |
+| macbox tick thread | absolute `clock_nanosleep`, `tick_periods_due()` on `CLOCK_MONOTONIC` | wakes on the first jiffy after the deadline; periods come from the clock |
+| macbox tick signal | POSIX timer, 16.625 ms, `si_overrun` | **was wrong:** Linux raises a periodic interval to the resolution, one 16.667 ms jiffy, and Ticks ran at 60.01 a second in QEMU. macbox now arms the timer at the kernel's resolution and pays each expiry with the periods it covers (`TickInterval` in `tick_clock.h`, host test in `tools/speed/tick-clock-test.cpp`; [kernel-personality.md](kernel-personality.md#26-virtual-interrupts)) |
+| `MacboxSoundWait`, `wait_for_input` | futex deadlines (2 periods, 10 ms) as failsafes | they round up to the next jiffy; the tick ends the wait first |
+| `AudioPace`, `audio_macbox.cpp` | nanoseconds | unchanged |
+| desk poll timeouts (16 ms slide, 21 ms zoom frames, the menu clock) | absolute `poll()` deadlines | a 16 ms frame wakes after 16 to 33 ms instead of 16 to 26 ms; the animations step by elapsed time |
+| scheduler | tick preemption, `sched_clock` from jiffies on m68k | a CPU-bound thread runs up to 16.7 ms before the tick preempts it (wakeup preemption is unchanged); run time is accounted in 16.7 ms steps |
+| `/proc/uptime`, `times()`, `/proc/PID/stat` | `USER_HZ` 100 | unchanged |
+| `clock-probe.sh` | compared the timer rate with 100 | compares it with 60 or 100, whichever the rate is near |
+
+### Tests
+
+QEMU q800, 32 MB, `mac_ram=16M`, run in the background QoS class
+(function only; QEMU timings are not a real Mac's):
+
+| check | main / `M68K_HZ=100` | 60 Hz |
+|---|---|---|
+| timer interrupts per second of guest uptime | 100.01, 99.99 | 60.00 |
+| `clock-probe.sh`, Mac Ticks over 60 s | 60.14 a second (100.0%) | 60.12 a second (99.9%; the probe's samples fall on jiffies, so ±2 Ticks is its resolution at 60 Hz) |
+| ping to the slirp gateway, 20 packets, avg / max | 3.7 / 22 ms, 5.4 / 62 ms | 3.3 / 25 ms, 4.3 / 31 ms |
+| `quadra_pcm` `lead_samples` | 768 | 960 |
+
+The guest's clock against the host's could not be measured: starved of
+CPU, QEMU's VIA timer drops whole periods and both kernels' uptime fell
+70% to 85% behind the host. The timer rate per guest second is exact.
+
+In every QEMU run, at 100 Hz as well as at 60, the OOM killer ended
+macbox once or twice in the first 70 s. It is not the tick: the zone's
+watermark boost after a fragmenting allocation is one pageblock, 4 MB on
+m68k, and `min_wmark_pages()` includes it, so with 17 MB of 28 MB
+unevictable the allocator fails with 3.5 MB free until kswapd clears the
+boost. That needs its own change (for example
+`vm.watermark_boost_factor=0` on Macs).
+
+Host tests: `make -C tools/speed test` (with `tick-clock-test`: an hour
+of 16.667 ms expiries pays 216,541 periods) and `make -C desktop test`.
+Nothing here has run on a real Mac.

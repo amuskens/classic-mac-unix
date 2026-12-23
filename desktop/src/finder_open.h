@@ -90,12 +90,12 @@ static int catalog_handlers(OpenWith *o, const char *saved, char *player)
 	scan(&apps);
 	int best = 0, rc = -1;
 	if (o) {
-		o->labels = calloc(apps.count + 3, sizeof *o->labels);
-		o->ids = calloc(apps.count + 3, sizeof *o->ids);
+		o->labels = calloc(apps.count + 4, sizeof *o->labels);
+		o->ids = calloc(apps.count + 4, sizeof *o->ids);
 		if (!o->labels || !o->ids || !(o->ids[0] = strdup(""))) goto done;
 		o->labels[0] = o->automatic;
 		o->count = 1;
-		if (add_handler(o, "viewer", "Text Viewer")) goto done;
+		if (add_handler(o, "viewer", "Text Viewer") || add_handler(o, "preview", "Preview")) goto done;
 	}
 	for (int j = 0; j < apps.count; j++) {
 		Item *a = apps.items + j;
@@ -156,6 +156,7 @@ static void prepare_open_with(View *v, const char *p, const Item *i)
 			if (!strcmp(o->ids[k], player)) def = o->labels[k];
 	}
 	else if (simple_text(&type, p)) def = "SimpleText";
+	else if (preview_file_kind(p, i->mac.type)) def = "Preview";
 	else if (i->st.st_size > 1024*1024 || (!i->st.st_size && (i->mac.size || below(p, share))))
 		def = "Get Info";
 	snprintf(o->automatic, sizeof o->automatic, "Automatic (%.70s)", def);

@@ -80,8 +80,9 @@ struct PendingTicks {
 // queue keeps its rate (PendingTicks::vbl_services).
 struct TickSignalCount {
 	uint32_t periods, slept, dropped;
+	bool pause;
 
-	TickSignalCount(int overrun, bool pause, uint32_t cap = 60)
+	TickSignalCount(int overrun, bool pause_, uint32_t cap = 60)
 	{
 		periods = 1 + (overrun > 0 ? (uint32_t)overrun : 0);
 		dropped = 0;
@@ -89,7 +90,51 @@ struct TickSignalCount {
 			dropped = periods - cap;
 			periods = cap;
 		}
+		pause = pause_;
 		slept = pause ? periods - 1 : 0;
+	}
+	// The expiries counted above are TickInterval::periods of the
+	// Mac's (see below): turn them into periods.
+	template <class Interval> void pace(Interval &interval)
+	{
+		periods = interval.periods(periods);
+		slept = pause ? periods - 1 : 0;
+	}
+};
+
+// The tick signal's timer runs at the Mac's period only where the kernel
+// can time it. Linux raises a periodic timer's interval to the clock's
+// resolution (hrtimer_forward). m68k has only low-resolution timers, so
+// that is one jiffy: 10 ms at HZ=100, below the 16.625 ms period, but
+// 16.667 ms at HZ=60 (the portable kernel). There one expiry a jiffy, paid
+// as one period, ran the Mac's Ticks at 60.00 a second instead of 60.15.
+// The timer is armed with the interval the kernel will run (`interval`),
+// which keeps its phase on CLOCK_MONOTONIC, and each expiry is paid with
+// the Mac periods its interval covers; the remainder carries over, so
+// Ticks keep 60.15 a second, with no clock read. 32-bit arithmetic only.
+struct TickInterval {
+	uint32_t period = 0, interval = 0, rest = 0;
+
+	void init(uint32_t period_ns, uint32_t resolution_ns)
+	{
+		period = period_ns;
+		interval = resolution_ns > period_ns ? resolution_ns : period_ns;
+		rest = 0;
+	}
+	bool rounded() const { return interval != period; }
+	uint32_t periods(uint32_t expiries)
+	{
+		if (!rounded())
+			return expiries;
+		uint32_t n = 0;
+		for (uint32_t i = 0; i < expiries; i++) {
+			rest += interval;	// rest < period before, so no overflow
+			while (rest >= period) {
+				rest -= period;
+				n++;
+			}
+		}
+		return n;
 	}
 };
 

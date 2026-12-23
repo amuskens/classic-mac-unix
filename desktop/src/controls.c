@@ -50,12 +50,14 @@ typedef struct {
 	Rect bar, thumb;
 	int rows, top, max, travel;
 } List;
+static int rowh(const UiControl *c) { return c->rowh > 0 ? c->rowh : ROW; }
 static List list_layout(const UiControl *c)
 {
 	Rect r = rect_inset(c->r, 1);
-	List l = {.rows = (r.y1-r.y0)/ROW};
+	List l = {.rows = (r.y1-r.y0)/rowh(c)};
 	l.max = limit(c->count - l.rows, c->count);
 	l.top = c->first ? limit(*c->first, l.max) : 0;
+	if (c->flags & UI_CLASSIC) l.bar = rect_make(r.x1-BAR, r.y0, BAR, r.y1-r.y0);
 	if (!l.max || !l.rows || !c->first) return l;
 	l.bar = rect_make(r.x1-BAR, r.y0, BAR, r.y1-r.y0);
 	int track = r.y1-r.y0-2*ARROW;
@@ -77,7 +79,7 @@ static int list_hit(const UiControl *c, List l, int x, int y)
 		if (y < l.thumb.y0) return ABOVE;
 		return y < l.thumb.y1 ? THUMB : BELOW;
 	}
-	int i = (y-c->r.y0-1)/ROW;
+	int i = (y-c->r.y0-1)/rowh(c);
 	return i < l.rows && l.top+i < c->count ? l.top+i+1 : 0;
 }
 static void draw_list(Surface *s, const UiControl *c, int part, int ink)
@@ -88,7 +90,7 @@ static void draw_list(Surface *s, const UiControl *c, int part, int ink)
 	gfx_frame(s, r, ink);
 	if (!rect_empty(l.bar)) {
 		Rect b = l.bar;
-		gfx_fill(s, b, C_GRAY2);
+		gfx_fill(s, b, l.max ? C_GRAY2 : C_WHITE);	/* nothing to scroll: an empty bar */
 		gfx_vline(s, b.x0, b.y0, b.y1, ink);
 		for (int i = 0; i < 2; i++) {
 			int y = i ? b.y1-ARROW : b.y0;
@@ -111,7 +113,7 @@ static void draw_list(Surface *s, const UiControl *c, int part, int ink)
 	Rect clip = s->clip;
 	for (int j = 0; j < l.rows && l.top+j < c->count; j++) {
 		int i = l.top+j, sel = i == (part > 0 ? part-1 : c->value);
-		Rect row = rect_make(r.x0+1, r.y0+1+j*ROW, r.x1-r.x0-2, ROW);
+		Rect row = rect_make(r.x0+1, r.y0+1+j*rowh(c), r.x1-r.x0-2, rowh(c));
 		s->clip = rect_isect(clip, row);
 		if (rect_empty(s->clip)) continue;
 		/* Enabled rows use the Appearance highlight colour. */
@@ -222,7 +224,7 @@ void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 			gfx_frame(s, r, ink);
 			arrow(s, r.x1-12, y, 1, ink);
 			s->clip = rect_isect(clip, (Rect){r.x0+4,r.y0+1,r.x1-22,r.y1-1});
-			gfx_text(s, x, y+4, item(c,c->value), ink, !!(c->flags & UI_BOLD));
+			gfx_text(s, x+c->inset, y+4, item(c,c->value), ink, !!(c->flags & UI_BOLD));
 		} else {
 			s->clip = rect_isect(clip, r);
 			if (!gfx_toggle(s,x-8,y-8,c->kind == UI_RADIO,c->value,down,ink)) {
@@ -240,7 +242,7 @@ void ui_draw(Surface *s, const UiState *u, const UiControl *a, int n)
 			gfx_text(s, x+12, y+4, label, ink, !!(c->flags & UI_BOLD));
 		}
 		s->clip = clip;
-		if (!dim && u->focus == c->id) focus_ring(s, rect_inset(r, c->flags & UI_DEFAULT ? -6 : -2));
+		if (!dim && u->focus == c->id && !(c->flags & UI_CLASSIC)) focus_ring(s, rect_inset(r, c->flags & UI_DEFAULT ? -6 : -2));
 	}
 	const UiControl *popup = find(a, n, u->popup);
 	if (popup && popup->kind == UI_POPUP) draw_menu(s, popup, u);

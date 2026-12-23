@@ -278,6 +278,9 @@ microcontroller ROM, needed by both machines) and every card ROM (e.g. the 8•2
 `3410868.bin`, the CB264's `264-1914.bin`/`264-1915.bin`). They are copyrighted
 and not downloaded here: supply your own dumps.
 
+Booting a Copland disk on `macqd610`, and how far it gets without
+`342s0440-b.bin`, is in [mame-quadra.md](mame-quadra.md).
+
 ## 7. Work items
 
 From the research plan (2026-12-16), with the review's reordering. Status

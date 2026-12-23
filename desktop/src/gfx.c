@@ -20,6 +20,7 @@
  * shown without any translation in the common case (docs/desktop.md).
  */
 int gfx_screen_bits = 8;
+int gfx_screen_gray;
 int gfx_platinum;
 uint8_t desk_palette[256][3];
 uint8_t C_WHITE, C_BLACK, C_GRAY1, C_GRAY2, C_GRAY3, C_GRAY4, C_GRAY5,
@@ -213,6 +214,11 @@ void region_subtract(Region *g, Rect s)
 
 /* ------------------------------------------------------------- drawing */
 
+#if defined(__powerpc__)
+uint8_t *gfx_uncached, *gfx_uncached_end;
+void gfx_fill_uncached(uint8_t *p, uint8_t c, size_t n) { fill_uncached(p, c, n); }
+#endif
+
 void surface_init(Surface *s, uint8_t *pix, int w, int h, int stride)
 {
 	s->pix = pix;
@@ -235,7 +241,7 @@ void gfx_fill(Surface *s, Rect r, uint8_t c)
 	uint8_t *p = s->pix + r.y0 * s->stride + r.x0;
 	int w = r.x1 - r.x0;
 	if (w == s->stride) {
-		memset(p, c, (size_t)w * (r.y1 - r.y0));
+		gfx_memset(p, c, (size_t)w * (r.y1 - r.y0));
 		return;
 	}
 	/* Frame borders need one store per row, not a call to memset. */
@@ -245,7 +251,7 @@ void gfx_fill(Surface *s, Rect r, uint8_t c)
 		return;
 	}
 	for (int y = r.y0; y < r.y1; y++, p += s->stride)
-		memset(p, c, w);
+		gfx_memset(p, c, w);
 }
 
 void gfx_pattern(Surface *s, Rect r, const uint8_t pat[8], uint8_t fg, uint8_t bg)
@@ -276,7 +282,7 @@ void gfx_hline(Surface *s, int x0, int x1, int y, uint8_t c)
 	if (x0 >= x1) return;
 	uint8_t *p = s->pix + y * s->stride + x0;
 	if (x1 == x0+1) *p = c;
-	else memset(p, c, x1-x0);
+	else gfx_memset(p, c, x1-x0);
 }
 
 void gfx_vline(Surface *s, int x, int y0, int y1, uint8_t c)

@@ -1,0 +1,40 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Length 453 >>
+stream
+
+1 0 0 rg 10 70 40 40 re f
+0 1 0 rg 60 70 40 40 re f
+q 0 0 1 rg 1 0 0 1 100 0 cm 10 70 40 40 re f Q
+1 1 0 rg 160 70 m 190 70 l 190 110 l 160 110 l h f
+0 g 10 10 m 50 10 l 30 50 l f
+0.5 g 60 10 40 40 re 70 20 20 20 re f*
+0 0 1 RG 4 w 115 15 30 30 re S
+q 160 10 20 40 re W n 1 0 0 rg 150 0 50 60 re f Q
+0 1 0 rg 20 0 0 20 30 90 cm
+0.4 0 m 0.4 0.22 0.22 0.4 0 0.4 c -0.22 0.4 -0.4 0.22 -0.4 0 c -0.4 -0.22 -0.22 -0.4 0 -0.4 c 0.22 -0.4 0.4 -0.22 0.4 0 c f
+
+endstream
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 120]  >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 1 0 R /Resources << >>  >>
+endobj
+4 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+xref
+0 5
+0000000000 65535 f 
+0000000015 00000 n 
+0000000519 00000 n 
+0000000601 00000 n 
+0000000682 00000 n 
+trailer
+<< /Size 5 /Root 4 0 R >>
+startxref
+731
+%%EOF
