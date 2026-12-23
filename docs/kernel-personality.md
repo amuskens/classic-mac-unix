@@ -428,7 +428,9 @@ timer, for a thread that has `PR_M68K_MACOS_VIRQ` on:
   signal not blocked and no tracer**, sets `TIF_MACOS_TICK` (bit 3, one of
   the bits every return to user mode tests). `do_notify_resume()` then
   calls `m68k_macos_tick_user()`, which does a timer signal's work by the
-  rules of 2.9 with no signal at all.
+  rules of 2.9 with no signal at all. An expiry that arrives while the bit
+  is still set (the thread was preempted on its way out) sends nothing:
+  that call takes it with the first.
 - While the tick is the timer the kernel also does the handler's other
   exact case, which 2.9 leaves to the handler: a timer expiry (from the
   tick or from a dequeued signal, on the return from an interrupt) that
@@ -459,7 +461,9 @@ The table of registered threads is protected by interrupts off (m68k is
 uniprocessor). A thread leaves it with `PR_M68K_MACOS_TICK` 0,
 `PR_M68K_MACOS_VIRQ` 0, `PR_M68K_MACOS_DISABLE`, at exec and at exit
 (`exit_thread()`, which the personality now selects with
-`HAVE_EXIT_THREAD`); a child never inherits it. On a platform without the
+`HAVE_EXIT_THREAD`); a child never inherits it. A signal the tick sent
+before the exec stays pending across it, as any signal does (macbox never
+execs on the Mac thread). On a platform without the
 hook (`m68k_macos_jiffy_ns` 0: every m68k machine but the Macintosh) the
 call says `EINVAL`.
 

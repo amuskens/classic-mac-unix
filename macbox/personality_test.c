@@ -1328,8 +1328,17 @@ static void tick_tests(void)
 	check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a child registers its own tick and exits with it");
 	kid = fork();
 	if (kid == 0) {
+		double c = now();
+
+		/* An expiry that falls inside execve() sends the signal, and
+		 * a pending signal survives the exec like any other: with
+		 * the handler gone it would end the new program.  Ignored
+		 * signals stay ignored across an exec. */
+		signal(SIGUSR1, SIG_IGN);
 		if (macos_prctl(PR_M68K_MACOS_TICK, interval, 0) != 0)
 			_exit(3);
+		while (now() - c < 0.05)
+			;
 		execl("/bin/true", "true", (char *)NULL);
 		_exit(4);
 	}
