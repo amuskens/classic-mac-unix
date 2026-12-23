@@ -2504,6 +2504,144 @@ static void test_files_edges(void)
 	web_close(&web);
 }
 
+/* The reader view together with what the other work on Expedition
+ * brought: finding, selecting and copying, bookmarks, the source, a file
+ * a network page may not open, the page read again at another width, and
+ * pictures kept through that. Both views must behave. */
+static void test_together(const char *pics)
+{
+	static const char page[] =
+		"<title>The quay</title><style>@media (max-width:400px){.wide{display:none}} @media (min-width:401px){.narrow{display:none}}</style>"
+		"<nav><a href=/a>Menu words</a> <a href=/b>More of the menu</a> <img src=/logo.png alt=Logo width=40 height=20></nav>"
+		"<form action=/search><input name=top value=above></form>"
+		"<main><h1>The quay</h1>" STORY "<p class=wide>Wide words about the ferry.</p><p class=narrow>Narrow words about the ferry.</p>"
+		"<p><img src=/quay.png alt=Quay width=60 height=40> <a href=file:///etc/passwd>a file</a> <a href=/next>onward</a></p>"
+		"<form action=/f><input name=q value=one></form></main><footer>Footer words</footer>";
+	static const char url[] = "http://harbour.test/quay";
+	char to[WEB_URL_MAX], name[96];
+	size_t pn, n;
+	int x = 0, y = 0, flags, i;
+	char *png = slurp(pics, "smooth.rgb.png", &pn), *t;
+	surface_init(&surf, pix, W, H, SW);
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	web_set_bookmarks(&web, "http://a.test/\tFirst site\n", 26);
+	arrive(url, page, 0);
+	while ((i = web_next_image(&web, to, sizeof to)) >= 0) web_image(&web, i, (const uint8_t *)png, pn);
+	CHECK(web.doc.n_images == 2 && web.doc.images[0].state == WIMG_OK && web.doc.images[1].state == WIMG_OK, "both pictures came");
+
+	for (int reader = 0; reader < 2; reader++) {
+		const char *view = reader ? "reader view" : "whole page";
+		if (reader) {
+			/* a selection made in the whole page goes with the change of view */
+			select_all();
+			CHECK(web.sel_a != web.sel_b, "something is selected");
+			flags = key(18, DESK_MOD_META);
+			CHECK(web.doc.reader == 1 && !has(&web.doc, "Menu words") && web.sel_a == web.sel_b && !web.selecting,
+			      "Command-E: the reader view, and nothing selected in it");
+			CHECK(web_next_image(&web, to, sizeof to) < 0 && web.doc.n_images == 1 && web.doc.images[0].state == WIMG_OK,
+			      "the picture of the main part stays: %d", web.doc.n_images);
+		}
+		/* Find: what the view shows, and only that. */
+		key(33, DESK_MOD_META);
+		type("ferry came");
+		CHECK(web.focus == -2 && web.sel_b - web.sel_a == 10 && !strncmp(web.doc.pool + web.sel_a, "ferry came", 10), "%s: found as typed", view);
+		key(1, 0);
+		key(33, DESK_MOD_META);
+		type("more of the menu");
+		if (reader) CHECK(strstr(web.status, "is not on this page"), "reader view: the menu is not there to find: %s", web.status);
+		else CHECK(web.sel_b - web.sel_a == 16, "whole page: the menu is found");
+		key(1, 0);
+		/* Select All and Copy */
+		select_all();
+		t = copied();
+		CHECK(strstr(t, "The quay") && strstr(t, "It had been a long winter") && strstr(t, "Wide words") && !strstr(t, "Narrow words") &&
+		      (strstr(t, "Menu words") == NULL) == reader && (strstr(t, "Footer words") == NULL) == reader, "%s: Select All copies what is shown: %.80s", view, t);
+		free(t);
+		/* a field keeps what is typed while the window crosses an @media
+		 * width and back; the view stays what it was, and no picture is
+		 * asked for again */
+		CHECK(where(-1, reader ? 0 : 1, &x, &y), "%s: the field of the main part", view);
+		click(x, y);
+		type(reader ? "R" : "W");
+		flags = web_resize(&web, 300, H);
+		CHECK(flags & WEB_IMAGES && has(&web.doc, "Narrow words") && !has(&web.doc, "Wide words") && web.doc.reader == reader &&
+		      has(&web.doc, "Menu words") != reader, "%s: read again for a narrow window: %d", view, web.doc.reader);
+		CHECK(web.sel_a == web.sel_b, "%s: the selection goes when the page is read again", view);
+		CHECK(web_next_image(&web, to, sizeof to) < 0 && web.doc.images[web.doc.n_images - 1].state == WIMG_OK,
+		      "%s: no picture is fetched again for it: %s", view, to);
+		web_resize(&web, W, H);
+		CHECK(has(&web.doc, "Wide words") && web.doc.reader == reader && web.doc.n_controls == (reader ? 1 : 2) &&
+		      !strcmp(web.doc.controls[web.doc.n_controls - 1].edit, reader ? "oneR" : "oneW"),
+		      "%s: wide again, with the field as typed: %s", view, web.doc.controls[web.doc.n_controls - 1].edit);
+		CHECK(web_next_image(&web, to, sizeof to) < 0, "%s: nor after the way back", view);
+		key(1, 0);
+		/* a network page may not open a file, in either view */
+		CHECK(where(link_named("file:///etc/passwd"), -1, &x, &y), "%s: the file link", view);
+		flags = click(x, y);
+		CHECK(!(flags & WEB_GO) && strstr(web.status, "may not"), "%s: file: from http is refused: %s", view, web.status);
+		/* the source is all of the page, and the way back is to the view */
+		flags = key(22, DESK_MOD_META);
+		CHECK(!(flags & WEB_GO) && !strncmp(web.url, "view-source:", 12) && web.doc.kind == 2 && !web.doc.reader &&
+		      has(&web.doc, "<nav>") && has(&web.doc, "Footer words"), "%s: Command-U shows the source whole", view);
+		CHECK(web_saved(&web, &n, name, sizeof name) && n == sizeof page - 1, "%s: and it is saved whole: %zu", view, n);
+		flags = key(22, DESK_MOD_META);
+		CHECK(flags & WEB_GO && !strcmp(web.req.url, url), "%s: Command-U again asks for the page: %s", view, web.req.url);
+		web_page(&web, url, "text/html", strdup(page), sizeof page - 1, 0);
+		CHECK(!strcmp(web.url, url) && web.doc.reader == reader && web.styles.reader == reader && has(&web.doc, "Menu words") != reader,
+		      "%s: and it comes back in the same view: %d", view, web.doc.reader);
+		while ((i = web_next_image(&web, to, sizeof to)) >= 0) web_image(&web, i, (const uint8_t *)png, pn);
+		/* what is saved is the page as it came */
+		CHECK(web_saved(&web, &n, name, sizeof name) && n == sizeof page - 1 && !strcmp(name, "quay.html"), "%s: saved whole as %s", view, name);
+	}
+
+	/* Bookmarks while the reader view is on: the page's own address and
+	 * title, the list whole with its remove links, which still work. */
+	flags = key(32, DESK_MOD_META);
+	CHECK(flags & WEB_BOOKMARKS && strstr(web_bookmarks(&web), "http://harbour.test/quay\tThe quay\n"), "Command-D in the reader view: %s", web_bookmarks(&web));
+	key(48, DESK_MOD_META);
+	CHECK(!strcmp(web.url, "about:bookmarks") && !web.doc.reader && web.styles.reader && has(&web.doc, "First site") && has(&web.doc, "The quay"),
+	      "Command-B: the list is whole, the view still on");
+	int remove0 = -1;
+	for (i = 0; i < web.doc.n_links; i++)
+		if (strstr(web_str(&web.doc, web.doc.links[i]), "remove=0-")) remove0 = i;
+	CHECK(remove0 >= 0 && where(remove0, -1, &x, &y), "its remove links are there");
+	flags = click(x, y);
+	CHECK(flags & WEB_BOOKMARKS && !strstr(web_bookmarks(&web), "First site") && strstr(web_bookmarks(&web), "The quay"), "and remove: %s", web_bookmarks(&web));
+	i = link_named(url);
+	CHECK(i >= 0 && where(i, -1, &x, &y), "the bookmark of the page");
+	flags = click(x, y);
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, url), "a bookmark is followed");
+	web_page(&web, url, "text/html", strdup(page), sizeof page - 1, 0);
+	CHECK(web.doc.reader == 1 && !has(&web.doc, "Menu words"), "to the page in the reader view");
+
+	/* Pictures off, then another width: the boxes stay boxes, and one
+	 * that was fetched by a click is not fetched again. */
+	key(23, DESK_MOD_META);
+	CHECK(web.styles.no_pics && web.doc.images[0].state == WIMG_OFF && web_next_image(&web, to, sizeof to) < 0, "Command-I: the picture waits");
+	CHECK(where_image(0, &x, &y), "its box");
+	click(x, y);
+	i = web_next_image(&web, to, sizeof to);
+	CHECK(i == 0 && !strcmp(to, "http://harbour.test/quay.png"), "a click asks for it: %s", to);
+	web_image(&web, i, (const uint8_t *)png, pn);
+	web_resize(&web, 300, H);
+	CHECK(web.doc.images[0].state == WIMG_OK && web_next_image(&web, to, sizeof to) < 0, "read again for a narrow window: it is not fetched again");
+	key(18, DESK_MOD_META);
+	CHECK(!web.doc.reader && web.doc.n_images == 2 && web.doc.images[0].state == WIMG_OFF && web.doc.images[1].state == WIMG_OK &&
+	      web_next_image(&web, to, sizeof to) < 0, "the whole page: the logo waits for a click, pictures being off");
+	key(23, DESK_MOD_META);
+	web_resize(&web, W, H);
+
+	/* A page of which the reader view would show nothing says so. */
+	key(18, DESK_MOD_META);
+	arrive("http://harbour.test/map", "<title>Map</title><nav><iframe src=/chart.html></iframe></nav>", 0);
+	CHECK(web.styles.reader && web.doc.reader == 2 && has(&web.doc, "[Frame]") && strstr(web_status(&web), "too little"),
+	      "a view with nothing in it is not shown: %d, %s", web.doc.reader, web_status(&web));
+	key(18, DESK_MOD_META);
+	free(png);
+	web_close(&web);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3) return 2;
@@ -2525,6 +2663,7 @@ int main(int argc, char **argv)
 	test_browse(argv[1]);
 	test_select_edges();
 	test_files_edges();
+	test_together(argv[2]);
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;

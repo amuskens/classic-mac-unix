@@ -937,7 +937,11 @@ rules that keep the view from losing the text: teasers and comments in
 `<article>`, names with a topic in them, a frame named for its side bar,
 titles in headers and linked headlines, a form and a link around the main
 part, the page's colours, and pages of which the view would show nothing
-(a frame in a menu, beside an empty main part). It writes pictures of the window to
+(a frame in a menu, beside an empty main part). Last, both views
+together with the rest: finding, Select All and copying, a field typed in
+while the window's width crosses an `@media` width, a `file:` link, the
+source and the way back, saving, bookmarks and their remove links, and
+pictures off through another width. It writes pictures of the window to
 `desktop/obj/shots`.
 
 The redirect rule of the helper is not in these tests: the helper needs
