@@ -51,6 +51,8 @@
 #include "debug.h"
 
 extern bool tick_inhibit;
+// macbox: sets tick_inhibit and tells the kernel's virq (main_macbox.cpp)
+extern void MacboxTickInhibit(bool on);
 
 void PlayStartupSound();
 
@@ -109,7 +111,7 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 					MacboxQuit(MACBOX_EXIT_RESTART);	// QuitEmulator() is a fatal error
 				}
 			}
-			tick_inhibit = true;
+			MacboxTickInhibit(true);
 			CDROMRemount(); // for System 7.x
 			TimerReset();
 			EtherReset();
@@ -137,7 +139,7 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 			r->a[1] = ROMBaseMac + UniversalInfo;						// UniversalInfo
 			r->a[6] = boot_globs;										// BootGlobs
 			r->a[7] = RAMBaseMac + 0x10000;								// Boot stack
-			tick_inhibit = false;
+			MacboxTickInhibit(false);
 			break;
 		}
 

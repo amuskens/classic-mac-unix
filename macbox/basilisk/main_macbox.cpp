@@ -116,12 +116,38 @@ extern "C" {
 volatile macbox_vcpu_t macbox_vcpu __attribute__((aligned(4))) = { 0x2700 };
 }
 #define EmulatedSR (macbox_vcpu.sr)
-uint32 InterruptFlags = 0;
+alignas(4) uint32 InterruptFlags = 0;	// 4-byte aligned: PR_M68K_MACOS_VIRQ
+
+/*
+ *  Virtual interrupts without a signal (patches/kernel/0150,
+ *  docs/kernel-personality.md section 2.9). sigirq_handler stays the
+ *  reference: where the kernel can do exactly what it does, the kernel
+ *  does it while consuming SIG_IRQ, and keeps the same counts here;
+ *  everything else still reaches the handler. Layout as struct
+ *  m68k_macos_virq in arch/m68k/include/uapi/asm/macos.h.
+ */
+struct macbox_virq_t {
+	uint32 intflags;		// &InterruptFlags
+	uint32 timer_bits;		// INTFLAG_60HZ
+	uint32 wake;			// &sound_waiting
+	uint32 stack_limit;		// RAMSize: A7 on the Mac stack
+	uint32 max_periods;		// TickSignalCount's cap
+	uint32 inhibit;			// 0
+	uint32 periods;			// signal_periods
+	uint32 heartbeat;		// tick_heartbeat
+	uint32 signals, overruns, dropped;	// tick_signals, ..._overruns, ..._dropped
+	uint32 n_virq, n_fallback;	// kernel: taken without the handler, left to it
+	uint32 pace_period, pace_interval;	// tick_interval's (60 Hz kernel)
+	uint32 pace_rest;		// tick_interval.rest, kept here for both paths
+};
+alignas(4) static macbox_virq_t macbox_virq;
+static bool virq_on;			// registered with the kernel
 
 #define PR_M68K_MACOS			0x4d61634f
 #define PR_M68K_MACOS_ENABLE	1
 #define PR_M68K_MACOS_DISABLE	2
 #define PR_M68K_MACOS_TRAPS		4
+#define PR_M68K_MACOS_VIRQ		6	// patches/kernel/0150
 #define M68K_MACOS_F_ALINE		0x1
 #define M68K_MACOS_F_PRIV		0x2
 #define M68K_MACOS_F_STATS		0x4
@@ -145,14 +171,25 @@ static PendingTicks pending_ticks;
 // The tick signal (tick_signal_start): periods its handler counted, for
 // MacboxTakeTicks to fold in. The handler runs on the Mac thread, which
 // may hold intflag_lock when it is interrupted, so it never takes it.
-alignas(4) static uint32 signal_periods, signal_slept;
+static uint32 &signal_periods = macbox_virq.periods;	// also counted by the kernel
+alignas(4) static uint32 signal_slept;
 static bool tick_signal;				// the POSIX timer drives the 60 Hz tick
 static volatile bool tick_signal_pause;	// Mac thread: SIG_IRQ held for a pause
-static uint32 tick_signals, tick_signal_overruns, tick_signal_dropped;
+static uint32 &tick_signals = macbox_virq.signals, &tick_signal_overruns = macbox_virq.overruns,
+	&tick_signal_dropped = macbox_virq.dropped;
 static uint32 vbl_services = 1; // Mac thread only
 static volatile uint32 tick_catchup;
 static uint8 last_xpram[XPRAM_SIZE];
 bool tick_inhibit = false;			// set by emul_op.cpp while the Mac is resetting
+
+// emul_op.cpp, on the Mac thread, around the Mac's reset. While it is set
+// sigirq_handler counts the tick but raises no flag, which the kernel's
+// virq does not know about: inhibit sends every SIG_IRQ to the handler.
+void MacboxTickInhibit(bool on)
+{
+	tick_inhibit = on;
+	__atomic_store_n(&macbox_virq.inhibit, on ? 1u : 0u, __ATOMIC_RELAXED);
+}
 
 static void sigill_handler(int sig, siginfo_t *si, void *uc);
 static void sigirq_handler(int sig, siginfo_t *si, void *uc);
@@ -549,7 +586,7 @@ void QuitEmulator(void)
  */
 
 // Tick thread heartbeat and current step, for the SIGUSR2 sampler
-static volatile uint32 tick_heartbeat;
+static volatile uint32 &tick_heartbeat = macbox_virq.heartbeat;	// kernel counts too (virq)
 static volatile int tick_step;
 // Clock reads that jumped implausibly. The kernel's VIA clocksource used to
 // step back now and then, which the timekeeping core turns into a read
@@ -888,7 +925,10 @@ static bool tick_signal_start(void)
 static inline void tick_signal_post(int overrun)
 {
 	TickSignalCount c(overrun, tick_signal_pause);
+	// the kernel's virq paces with the same remainder (macbox_virq)
+	tick_interval.rest = macbox_virq.pace_rest;
 	c.pace(tick_interval);
+	macbox_virq.pace_rest = tick_interval.rest;
 	tick_signals++;
 	tick_signal_overruns += c.periods - 1;
 	tick_signal_dropped += c.dropped;
@@ -1145,9 +1185,13 @@ uint32 macbox_mac_atraps(void)
 {
 	return stat_atrap + (personality_flags_for_counters() ? macbox_vcpu.n_aline : 0);
 }
+// With virq (patches/kernel/0150) the kernel takes most timer interrupts
+// without sigirq_handler, so stat_irq misses them: add the kernel's count,
+// which it keeps with or without M68K_MACOS_F_STATS.
 uint32 macbox_mac_irqs(void)
 {
-	return stat_irq + (personality_flags_for_counters() ? macbox_vcpu.n_irq : 0);
+	return stat_irq + (personality_flags_for_counters() ? macbox_vcpu.n_irq : 0) +
+	       (virq_on ? __atomic_load_n(&macbox_virq.n_virq, __ATOMIC_RELAXED) : 0);
 }
 // false if Mac progress cannot be measured (personality on without the
 // kernel's counters, MACBOX_PERSONALITY=nostats): the receive gate then
@@ -1856,6 +1900,12 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		             tick_signals, tick_signal_overruns, tick_signal_dropped);
 		write(2, buf, n);
 	}
+	if (virq_on) {
+		n = snprintf(buf, sizeof buf, "  virq: SIG_IRQ taken by the kernel %u, left to the handler %u\n",
+		             __atomic_load_n(&macbox_virq.n_virq, __ATOMIC_RELAXED),
+		             __atomic_load_n(&macbox_virq.n_fallback, __ATOMIC_RELAXED));
+		write(2, buf, n);
+	}
 	{
 		// The three host readings behind the Mac's clocks, for
 		// tools/appmacs/clock-probe.sh. Ticks follow the monotonic
@@ -2439,6 +2489,36 @@ int main(int argc, char **argv)
 			printf("macbox: tick signal off; the tick thread times the 60 Hz interrupt\n");
 		else
 			tick_signal = tick_signal_start();
+	}
+
+	// Virtual interrupts without a signal (patches/kernel/0150): the
+	// kernel takes SIG_IRQ itself where sigirq_handler would only count
+	// the tick and push the level-1 frame. Needs the personality on this
+	// thread, the Mac's. Off: MACBOX_VIRQ=0, /etc/macbox/no-virq or the
+	// boot word nomacvirq (macbox-start); a kernel without 0150 says
+	// EINVAL and everything stays on the handler.
+	if (personality_flags) {
+		const char *vq = getenv("MACBOX_VIRQ");
+		if ((vq && !strcmp(vq, "0")) || access("/etc/macbox/no-virq", F_OK) == 0)
+			printf("macbox: virq off; SIG_IRQ always runs its handler\n");
+		else {
+			macbox_virq.intflags = (uint32)&InterruptFlags;
+			macbox_virq.timer_bits = INTFLAG_60HZ;
+			macbox_virq.wake = (uint32)&sound_waiting;
+			macbox_virq.stack_limit = RAMBaseMac + RAMSize;
+			macbox_virq.max_periods = TickSignalCount(0, false).cap;
+			if (tick_signal) {	// a 60 Hz kernel's rounded interval
+				macbox_virq.pace_period = tick_interval.period;
+				macbox_virq.pace_interval = tick_interval.interval;
+			}
+			macbox_virq.inhibit = tick_inhibit;
+			virq_on = prctl(PR_M68K_MACOS, PR_M68K_MACOS_VIRQ, (unsigned long)&macbox_virq,
+			                SIG_IRQ, 0) == 0;
+			if (virq_on)
+				printf("macbox: virq on: the kernel delivers the Mac's interrupts without a signal frame\n");
+			else
+				printf("macbox: virq not available (%s); SIG_IRQ runs its handler\n", strerror(errno));
+		}
 	}
 
 	// 60Hz tick, with a small stack (the default reserves RLIMIT_STACK,

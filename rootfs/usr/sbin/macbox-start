@@ -60,6 +60,9 @@ fi
 # "nomacpers" on the kernel command line forces the old SIGILL trap path
 # (same as MACBOX_PERSONALITY=0; see docs/kernel-personality.md).
 grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
+# "nomacvirq": SIG_IRQ always runs macbox's handler (MACBOX_VIRQ=0,
+# docs/kernel-personality.md section 2.9).
+grep -qw nomacvirq /proc/cmdline && export MACBOX_VIRQ=0
 # Small machines (LC II, 10 MB): every thread reserves RLIMIT_STACK (8 MB) of
 # address space, which a 10 MB machine refuses ("tick thread: Cannot allocate
 # memory"), and the Mac RAM from the prefs must fit: use at most half of
