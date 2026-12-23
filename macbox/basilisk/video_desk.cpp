@@ -1322,14 +1322,17 @@ bool DeskFileAsk(struct desk_file_ask *m)
 
 // An application's customised dialog: before its DeskFileAsk, and again
 // whenever the application's items change
-bool DeskFileLayout(struct desk_file_layout *m)
+bool DeskFileLayout(uint32 id, const struct sfl_layout *l)
 {
 	if (desk_fd < 0 || !desk_thread_active || desk_cancel)
 		return false;
-	m->h.type = DESK_FILE_LAYOUT;
-	m->h.len = sizeof *m;
-	m->h.win = desk_win;
-	return send(desk_fd, m, sizeof *m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof *m;
+	static struct desk_file_layout m;	// (the Mac's thread only)
+	m.h.type = DESK_FILE_LAYOUT;
+	m.h.len = sizeof m;
+	m.h.win = desk_win;
+	m.id = id;
+	m.l = *l;
+	return send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m;
 }
 
 void DeskFileCancel(uint32 id)

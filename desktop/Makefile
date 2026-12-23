@@ -154,9 +154,14 @@ $(OBJ)/test_grants: src/test_grants.c src/grants.c src/grants.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_grants.c src/grants.c
 
-$(OBJ)/test_filedialog: src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c ../macbox/extfs_types.h $(HDRS)
+$(OBJ)/test_filedialog: src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c ../macbox/extfs_types.h ../macbox/sf_layout.h $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c
+# macOS only: the layout of a customised file dialog, read by Swift
+test-swift: ../tools/sfprobe/layout.swift ../macbox/sf_layout.h
+	@mkdir -p $(OBJ)
+	swiftc -import-objc-header ../macbox/sf_layout.h -o $(OBJ)/layout_swift ../tools/sfprobe/layout.swift
+	$(OBJ)/layout_swift
 $(OBJ)/test_clip: src/test_clip.c src/clip.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_clip.c src/clip.c

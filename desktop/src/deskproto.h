@@ -21,6 +21,7 @@
 #define DESK_PROTO_H
 
 #include <stdint.h>
+#include "../../macbox/sf_layout.h"
 
 #define DESK_PROTO_VERSION 1
 #define DESK_SOCKET_DEFAULT "/run/desk/socket"
@@ -429,32 +430,13 @@ struct desk_file_ask {
 /*
  * A customised dialog (CustomGetFile, CustomPutFile): where Standard
  * File's own items are in the application's dialog, and the items the
- * application added. macbox reads the layout from the application's DITL
- * resource and the items' state from a hidden copy of the real dialog,
- * whose dialog hook it calls (sf_macbox.cpp). Coordinates are the Mac
- * dialog's. The desktop trusts none of it beyond drawing it.
+ * application added (macbox/sf_layout.h, made by sf_proxy.cpp). The
+ * desktop trusts none of it beyond drawing it.
  */
-#define DESK_FILE_ITEMS	12
-#define DESK_FILE_MENU	1024
-enum { DESK_FI_CHECK = 1, DESK_FI_RADIO, DESK_FI_POPUP, DESK_FI_TEXT, DESK_FI_LINE };
-#define DESK_FI_DISABLED 1
-struct desk_file_item {
-	uint8_t kind, flags;
-	uint16_t number;	/* the item's number in the Mac dialog */
-	int16_t top, left, bottom, right;
-	int16_t value;		/* CHECK, RADIO: 0 or 1; POPUP: the chosen menu item, from 1 */
-	uint16_t menu, nmenu;	/* POPUP: its items, NUL-terminated, from this offset in `menu` */
-	uint32_t dim;		/* POPUP: bit i set = menu item i (from 1) is disabled */
-	char text[48];		/* the label; POPUP: the title left of it */
-};
 struct desk_file_layout {
 	struct desk_hdr h;
 	uint32_t id;
-	int16_t w, h_;		/* the dialog's size */
-	int16_t std[12][4];	/* items 1 to 12: top, left, bottom, right; all 0 = not there */
-	uint16_t nitems;
-	struct desk_file_item items[DESK_FILE_ITEMS];
-	char menu[DESK_FILE_MENU];
+	struct sfl_layout l;
 };
 struct desk_file_hit {
 	struct desk_hdr h;

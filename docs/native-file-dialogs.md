@@ -227,7 +227,7 @@ the hook fills it from the plug-ins when the dialog opens. So the
 resources alone are not enough, and macbox does both:
 
 1. **At the call**, macbox reads the `DLOG`, its `DITL` and the `CNTL`s
-   through the Resource Manager (`build_layout` in `sf_macbox.cpp`): the
+   through the Resource Manager (`build_layout` in `sf_proxy.cpp`): the
    size of the box, where each of Standard File's items is, and what the
    application's items are. It sends this to the desktop
    (`DESK_FILE_LAYOUT`) before the request. Nothing of the application's
@@ -278,7 +278,8 @@ What goes this way, and what does not:
   (Photoshop without image previews) leaves that part empty; the Mac's
   dialog would be made shorter.
 * Text is converted from MacRoman to ASCII for the desktop; other
-  characters show as a question mark.
+  characters show as a question mark. (The conversion is the host's: see
+  the next section.)
 * Plain calls with a hook or a file filter (`SFPutFile` with a hook) from
   a listed application still go to the desktop without the hook being
   run.
@@ -289,6 +290,39 @@ What goes this way, and what does not:
 The owner's direction (2026-12-22) was to build the dialogs from the
 application's resource fork. That is step 1. The live dialog of steps 2
 to 4 is there because the resources do not hold what the hook adds.
+
+## A file picker on another system (Swift)
+
+The customised dialogs are split so that a picker that is not the Linux
+desktop's can show them, for example one written in Swift in front of an
+emulated Mac:
+
+| Part | File | Depends on |
+| --- | --- | --- |
+| The layout as data, its checks, and functions to read it | `macbox/sf_layout.h` | the C library only |
+| Reading the resources, the hidden dialog, the hook | `macbox/basilisk/sf_proxy.cpp`, `.h` | Mac memory and traps (`cpu_emulation.h`) |
+| Which calls go to the picker, the reply, the answer's path | `sf_macbox.cpp` | macbox and the desktop's messages |
+| The picker | `desktop/src/filedialog.c` | the desktop |
+
+Another host builds the first two unchanged and writes the last two:
+
+* It gives `SfProxyInit` three functions: send a layout to the picker,
+  convert MacRoman text (to UTF-8, say) and write a log line.
+* It calls the proxy on the Mac's thread only, from its own `_Pack3`
+  EMUL_OPs. What the user does in the picker waits in a queue until then.
+* The picker calls `sfl_clean` on every layout before it reads it, since
+  a layout comes from the Mac. `sfl_ok` is for a picker that uses
+  Standard File's arrangement. One that shows a system panel needs only
+  the application's items (an accessory view), and can place them itself.
+* The picker reports that it is open (item 0), then each item used, by
+  number, with the menu item chosen and the name typed so far.
+
+`tools/sfprobe/layout.swift` turns a layout into Swift values and tests
+that, with damaged layouts as well: `make -C desktop test-swift` (macOS).
+
+These files are GPL version 2 or later. A front end under another licence
+does not include them. It runs the Mac in a program of its own and gets
+the layout in messages of its own format.
 
 ## Not built yet for customised dialogs
 

@@ -105,10 +105,8 @@ typedef struct Dlg {
 	 * rectangle: not there), and the items an application added to its
 	 * customised dialog (fdlg_layout) */
 	Rect it[13];
-	int nextra;
-	struct desk_file_item extra[DESK_FILE_ITEMS];
-	char menu[DESK_FILE_MENU];
-	const char *mitems[DESK_FILE_ITEMS][64];
+	struct sfl_layout ext;	/* cleaned (sfl_clean) */
+	const char *mitems[SFL_ITEMS][SFL_MENU_ITEMS];
 	char folder[32];	/* ASK_FOLDER: the new folder's name */
 	int folder_whole;
 	const char *error;
@@ -625,22 +623,22 @@ enum { I_OK = 1, I_CANCEL, I_HELP, I_VOLUME, I_EJECT, I_DESKTOP, I_LIST, I_POPUP
 
 /* The items of Standard File's own dialogs (top, left, bottom, right):
  * DITL -6042 (Open) and -6043 (Save) */
-static const int16_t std_open[12][4] = {
+static const struct sfl_rect std_open[12] = {
 	{135, 252, 155, 332}, {104, 252, 124, 332}, {0}, {8, 235, 24, 337}, {32, 252, 52, 332}, {60, 252, 80, 332},
 	{29, 12, 159, 230}, {6, 12, 25, 230}, {91, 251, 92, 333},
 };
-static const int16_t std_save[12][4] = {
+static const struct sfl_rect std_save[12] = {
 	{161, 252, 181, 332}, {130, 252, 150, 332}, {0}, {8, 235, 24, 337}, {32, 252, 52, 332}, {60, 252, 80, 332},
 	{29, 12, 127, 230}, {6, 12, 25, 230}, {119, 250, 120, 334}, {157, 15, 173, 227}, {136, 15, 152, 227},
 	{88, 252, 108, 332},
 };
 
-static Rect mac_rect(const int16_t r[4])
+static Rect mac_rect(struct sfl_rect r)
 {
-	return rect_make(M + r[1], M + r[0], r[3] - r[1], r[2] - r[0]);
+	return rect_make(M + r.left, M + r.top, r.right - r.left, r.bottom - r.top);
 }
 
-static void set_items(Dlg *d, const int16_t std[12][4], int w, int h)
+static void set_items(Dlg *d, const struct sfl_rect std[12], int w, int h)
 {
 	for (int i = 0; i < 12; i++)
 		d->it[i + 1] = mac_rect(std[i]);
@@ -650,65 +648,22 @@ static void set_items(Dlg *d, const int16_t std[12][4], int w, int h)
 
 static int there(const Dlg *d, int i) { return !rect_empty(d->it[i]); }
 
-/* Is L a layout this dialog can be drawn from? It comes from a Mac. */
-static int layout_ok(const struct desk_file_layout *l, int save)
+/* The application's items from L: what cannot be drawn is left out. The
+ * dialog keeps its size. */
+static void set_extras(Dlg *d, const struct sfl_layout *l)
 {
-	if (l->w < 200 || l->w > 640 || l->h_ < 120 || l->h_ > 440)
-		return 0;
-	for (int i = 0; i < 12; i++) {
-		const int16_t *r = l->std[i];
-		int none = !r[0] && !r[1] && !r[2] && !r[3];
-		int must = i + 1 == I_OK || i + 1 == I_CANCEL || i + 1 == I_LIST || i + 1 == I_POPUP ||
-			   (save && i + 1 == I_NAME);
-		if (none && !must)
-			continue;
-		if (r[0] < 0 || r[1] < 0 || r[2] > l->h_ || r[3] > l->w || r[2] <= r[0] || r[3] <= r[1])
-			return 0;
-	}
-	/* a list of at least three rows, buttons and a name that can be used */
-	if (l->std[I_LIST - 1][2] - l->std[I_LIST - 1][0] < 3 * ROW + 2 || l->std[I_LIST - 1][3] - l->std[I_LIST - 1][1] < 100)
-		return 0;
-	if (l->std[I_OK - 1][3] - l->std[I_OK - 1][1] < 40 || l->std[I_CANCEL - 1][3] - l->std[I_CANCEL - 1][1] < 40)
-		return 0;
-	return l->nitems <= DESK_FILE_ITEMS;
+	d->ext = *l;
+	d->ext.width = d->W - 2 * M;
+	d->ext.height = d->H - 2 * M;
+	sfl_clean(&d->ext);
+	for (int i = 0; i < d->ext.nitems; i++)
+		for (int k = 1; k <= d->ext.items[i].nmenu; k++)
+			d->mitems[i][k - 1] = sfl_menu_text(&d->ext, &d->ext.items[i], k);
 }
 
-/* The application's items from L: what cannot be drawn is left out */
-static void set_extras(Dlg *d, const struct desk_file_layout *l)
+static Rect extra_rect(const struct sfl_item *x)
 {
-	d->nextra = 0;
-	memcpy(d->menu, l->menu, sizeof d->menu);
-	d->menu[sizeof d->menu - 1] = 0;
-	for (int i = 0; i < l->nitems && i < DESK_FILE_ITEMS; i++) {
-		struct desk_file_item x = l->items[i];
-		x.text[sizeof x.text - 1] = 0;
-		for (char *c = x.text; *c; c++)
-			if ((unsigned char)*c < 32) *c = ' ';
-		if (x.kind < DESK_FI_CHECK || x.kind > DESK_FI_LINE || !x.number)
-			continue;
-		if (x.top < 0 || x.left < 0 || x.bottom > d->H - 2 * M || x.right > d->W - 2 * M ||
-		    x.bottom <= x.top || x.right <= x.left)
-			continue;
-		if (x.kind == DESK_FI_POPUP) {
-			if (x.nmenu > 64 || x.menu >= sizeof d->menu)
-				continue;
-			const char *m = d->menu + x.menu, *end = d->menu + sizeof d->menu - 1;
-			int k = 0;
-			for (; k < x.nmenu && m < end; k++) {
-				d->mitems[d->nextra][k] = m;
-				m += strlen(m) + 1;
-			}
-			x.nmenu = k;
-			if (x.value < 1 || x.value > k)
-				x.value = k ? 1 : 0;
-		}
-		d->extra[d->nextra++] = x;
-	}
-}
-
-static Rect extra_rect(const struct desk_file_item *x)
-{
-	return rect_make(M + x->left, M + x->top, x->right - x->left, x->bottom - x->top);
+	return mac_rect(x->r);
 }
 
 static Rect list_rect(const Dlg *d)
@@ -819,22 +774,19 @@ static int base_controls(Dlg *d, UiControl *c)
 	c[n++] = (UiControl){OK, UI_BUTTON, d->it[I_OK], ok,
 			     .flags = UI_DEFAULT | (ok_enabled(d) ? 0 : UI_DISABLED)};
 	/* the application's own items */
-	for (int i = 0; i < d->nextra; i++) {
-		const struct desk_file_item *x = &d->extra[i];
+	for (int i = 0; i < d->ext.nitems; i++) {
+		const struct sfl_item *x = &d->ext.items[i];
 		Rect r = extra_rect(x);
-		int off = x->flags & DESK_FI_DISABLED ? UI_DISABLED : 0;
-		if (x->kind == DESK_FI_CHECK || x->kind == DESK_FI_RADIO) {
-			c[n++] = (UiControl){EXTRA + i, x->kind == DESK_FI_CHECK ? UI_CHECK : UI_RADIO,
+		int off = x->flags & SFL_DISABLED ? UI_DISABLED : 0;
+		if (x->kind == SFL_CHECK || x->kind == SFL_RADIO) {
+			c[n++] = (UiControl){EXTRA + i, x->kind == SFL_CHECK ? UI_CHECK : UI_RADIO,
 					     rect_make(r.x0, (r.y0 + r.y1) / 2 - 9, r.x1 - r.x0, 18), x->text,
 					     .value = x->value != 0, .flags = UI_BOLD | UI_CLASSIC | off};
-		} else if (x->kind == DESK_FI_POPUP && x->nmenu) {
+		} else if (x->kind == SFL_POPUP && x->nmenu) {
 			int tw = x->text[0] ? gfx_text_width(x->text, 1) + 8 : 0;
 			unsigned long long dim = 0;
-			for (int k = 1; k < 32 && k <= x->nmenu; k++)
-				if (x->dim >> k & 1) dim |= 1ULL << (k - 1);
-			/* (a line of dashes is a divider: never chosen) */
-			for (int k = 0; k < x->nmenu; k++)
-				if (d->mitems[i][k][0] == '-') dim |= 1ULL << k;
+			for (int k = 1; k <= x->nmenu; k++)
+				if (!sfl_menu_enabled(&d->ext, x, k)) dim |= 1ULL << (k - 1);
 			c[n++] = (UiControl){EXTRA + i, UI_POPUP, rect_make(r.x0 + tw, r.y0, r.x1 - r.x0 - tw, 19),
 					     .value = x->value - 1, .items = d->mitems[i], .count = x->nmenu,
 					     .flags = UI_BOLD | UI_CLASSIC | off, .dim = dim};
@@ -917,7 +869,7 @@ static void draw(Dlg *d)
 {
 	Surface s;
 	surface_init(&s, d->win->buf, d->W, d->H, d->W);
-	UiControl c[12 + DESK_FILE_ITEMS];
+	UiControl c[12 + SFL_ITEMS];
 	if (d->kind == DESK_FILE_PLACE) {
 		/* the question alone: the window is the alert box */
 		draw_alert(&s, d);
@@ -944,16 +896,16 @@ static void draw(Dlg *d)
 	if (there(d, I_LINE))
 		gfx_hline(&s, line.x0, line.x1, line.y0, C_GRAY4);
 	/* the application's labels and lines */
-	for (int i = 0; i < d->nextra; i++) {
-		const struct desk_file_item *x = &d->extra[i];
+	for (int i = 0; i < d->ext.nitems; i++) {
+		const struct sfl_item *x = &d->ext.items[i];
 		Rect r = extra_rect(x);
-		uint8_t ink = x->flags & DESK_FI_DISABLED ? C_GRAY4 : C_BLACK;
+		uint8_t ink = x->flags & SFL_DISABLED ? C_GRAY4 : C_BLACK;
 		gfx_set_clip(&s, r);
-		if (x->kind == DESK_FI_LINE)
+		if (x->kind == SFL_LINE)
 			gfx_fill(&s, r, C_GRAY4);
-		else if (x->kind == DESK_FI_TEXT)
+		else if (x->kind == SFL_TEXT)
 			gfx_text(&s, r.x0, r.y0 + 12, x->text, ink, 1);
-		else if (x->kind == DESK_FI_POPUP)
+		else if (x->kind == SFL_POPUP)
 			gfx_text(&s, r.x0, r.y0 + 14, x->text, ink, 1);
 		gfx_set_clip(&s, whole(d));
 	}
@@ -1266,18 +1218,18 @@ void fdlg_event(Win *w, struct desk_event *e)
 		draw(d);
 		return;
 	}
-	UiControl c[12 + DESK_FILE_ITEMS];
+	UiControl c[12 + SFL_ITEMS];
 	int n = controls(d, c);
 	int hit = ui_event(&d->ui, c, n, whole(d), e);
-	if (hit >= EXTRA && hit < EXTRA + d->nextra) {
+	if (hit >= EXTRA && hit < EXTRA + d->ext.nitems) {
 		/* The application's item: its dialog hook, in the Mac, decides
 		 * what that does, and the Mac sends the items again. A menu
 		 * shows the choice at once. */
-		struct desk_file_item *x = &d->extra[hit - EXTRA];
-		if (x->kind == DESK_FI_POPUP)
+		struct sfl_item *x = &d->ext.items[hit - EXTRA];
+		if (x->kind == SFL_POPUP)
 			x->value = d->ui.value + 1;
 		d->ui.focus = home_focus(d);
-		plat_file_hit(d->cookie, d->id, x->number, x->kind == DESK_FI_POPUP ? x->value : 0, d->name);
+		plat_file_hit(d->cookie, d->id, x->number, x->kind == SFL_POPUP ? x->value : 0, d->name);
 		draw(d);
 		return;
 	}
@@ -1390,9 +1342,9 @@ void fdlg_layout(void *cookie, const struct desk_file_layout *l)
 		if (dialogs[i] && dialogs[i]->cookie == cookie && dialogs[i]->id == l->id) {
 			/* an open dialog: its items changed; where they are does not */
 			Dlg *d = dialogs[i];
-			if (d->kind == DESK_FILE_PLACE || l->nitems > DESK_FILE_ITEMS)
+			if (d->kind == DESK_FILE_PLACE || l->l.nitems > SFL_ITEMS)
 				return;
-			set_extras(d, l);
+			set_extras(d, &l->l);
 			if (d->ui.popup >= EXTRA) d->ui.popup = 0;
 			draw(d);
 			return;
@@ -1518,10 +1470,10 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 		}
 	/* the application's customised dialog, if macbox sent one for this request */
 	if (pending.cookie == cookie && pending.l.id == ask->id &&
-	    layout_ok(&pending.l, ask->kind == DESK_FILE_SAVE) && pending.l.w + 2 * M + 8 <= wm_screen->w &&
-	    pending.l.h_ + 2 * M + MENUBAR_H + 6 <= wm_screen->h) {
-		set_items(d, pending.l.std, pending.l.w, pending.l.h_);
-		set_extras(d, &pending.l);
+	    sfl_ok(&pending.l.l, ask->kind == DESK_FILE_SAVE) && pending.l.l.width + 2 * M + 8 <= wm_screen->w &&
+	    pending.l.l.height + 2 * M + MENUBAR_H + 6 <= wm_screen->h) {
+		set_items(d, pending.l.l.std, pending.l.l.width, pending.l.l.height);
+		set_extras(d, &pending.l.l);
 	}
 	pending.cookie = NULL;
 	uint8_t *buf = calloc(d->W, d->H);

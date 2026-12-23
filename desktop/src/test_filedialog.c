@@ -603,25 +603,25 @@ int main(int argc, char **argv)
 	{
 		struct desk_file_layout l;
 		memset(&l, 0, sizeof l);
-		static const int16_t std[12][4] = {
+		static const struct sfl_rect std[12] = {
 			{161, 292, 181, 372}, {130, 292, 150, 372}, {0}, {8, 275, 24, 377}, {32, 292, 52, 372},
 			{60, 292, 80, 372}, {29, 12, 127, 270}, {6, 12, 25, 270}, {119, 290, 120, 374},
 			{157, 15, 173, 267}, {136, 15, 152, 227}, {0},
 		};
-		memcpy(l.std, std, sizeof std);
+		memcpy(l.l.std, std, sizeof std);
 		l.id = 4242;
-		l.w = 384;
-		l.h_ = 235;
+		l.l.width = 384;
+		l.l.height = 235;
 		static const char menu[] = "Photoshop 3.0\0Photoshop 2.0\0-\0JPEG\0PICT File\0TIFF";
-		memcpy(l.menu, menu, sizeof menu);
-		l.items[0] = (struct desk_file_item){DESK_FI_POPUP, 0, 13, 182, 14, 204, 275, 1, 0, 6, 1u << 5, "Format:"};
-		l.items[1] = (struct desk_file_item){DESK_FI_TEXT, 0, 14, 216, 15, 232, 130, 0, 0, 0, 0, "Image Previews:"};
-		l.items[2] = (struct desk_file_item){DESK_FI_CHECK, 0, 15, 216, 142, 232, 195, 1, 0, 0, 0, "Icon"};
-		l.items[3] = (struct desk_file_item){DESK_FI_CHECK, 0, 16, 216, 201, 232, 296, 0, 0, 0, 0, "Thumbnail"};
-		l.items[4] = (struct desk_file_item){DESK_FI_CHECK, DESK_FI_DISABLED, 17, 216, 298, 232, 372, 0, 0, 0, 0, "Full Size"};
-		l.items[5] = (struct desk_file_item){DESK_FI_LINE, 0, 18, 209, 11, 210, 372};
-		l.items[6] = (struct desk_file_item){DESK_FI_CHECK, 0, 19, 500, 0, 520, 60, 0, 0, 0, 0, "Outside"};	/* left out */
-		l.nitems = 7;
+		memcpy(l.l.menu, menu, sizeof menu);
+		l.l.items[0] = (struct sfl_item){SFL_POPUP, 0, 13, {182, 14, 204, 275}, 1, 0, 6, 1u << 5, "Format:"};
+		l.l.items[1] = (struct sfl_item){SFL_TEXT, 0, 14, {216, 15, 232, 130}, 0, 0, 0, 0, "Image Previews:"};
+		l.l.items[2] = (struct sfl_item){SFL_CHECK, 0, 15, {216, 142, 232, 195}, 1, 0, 0, 0, "Icon"};
+		l.l.items[3] = (struct sfl_item){SFL_CHECK, 0, 16, {216, 201, 232, 296}, 0, 0, 0, 0, "Thumbnail"};
+		l.l.items[4] = (struct sfl_item){SFL_CHECK, SFL_DISABLED, 17, {216, 298, 232, 372}, 0, 0, 0, 0, "Full Size"};
+		l.l.items[5] = (struct sfl_item){SFL_LINE, 0, 18, {209, 11, 210, 372}};
+		l.l.items[6] = (struct sfl_item){SFL_CHECK, 0, 19, {500, 0, 520, 60}, 0, 0, 0, 0, "Outside"};	/* left out */
+		l.l.nitems = 7;
 		history("");
 		a = ask(DESK_FILE_SAVE, "");
 		a.id = 4242;
@@ -637,7 +637,7 @@ int main(int argc, char **argv)
 		ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 7 + 205, .y = 7 + 224 });
 		ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = 7 + 205, .y = 7 + 224 });
 		assert(hit.n == h0 + 1 && hit.number == 16 && !strcmp(hit.name, "Pic"));
-		l.items[3].value = 1;
+		l.l.items[3].value = 1;
 		fdlg_layout(&cookie, &l);
 		/* the disabled box does nothing */
 		ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = 7 + 302, .y = 7 + 224 });
@@ -656,13 +656,13 @@ int main(int argc, char **argv)
 		enter();
 		assert(got.n == n1 + 1 && got.status == DESK_FILE_OK && !strcmp(got.rel, "Pics") && got.id == 4242);
 		/* a layout that cannot be used: the standard dialog */
-		l.std[6][2] = 40;			/* a list one row high */
+		l.l.std[6].bottom = 40;			/* a list one row high */
 		fdlg_layout(&cookie, &l);
 		assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 		assert(dlg()->content.x1 - dlg()->content.x0 == 344 + 14);
 		key(27, 1);
 		/* one for another request is not used either */
-		l.std[6][2] = 127;
+		l.l.std[6].bottom = 127;
 		l.id = 7;
 		fdlg_layout(&cookie, &l);
 		assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
