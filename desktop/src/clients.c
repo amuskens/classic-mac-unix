@@ -3,6 +3,9 @@
  *   deskclock            an analog clock with the date (integer trig, no FPU)
  *   desktext [-t TITLE] [-w W] [-h H] FILE
  *                        read-only text viewer with selection and copying
+ *   deskalert [-t TITLE] [-l FILE] MESSAGE [DETAIL]
+ *                        an alert box (alert.h) with OK, and Show Log when
+ *                        FILE is given: FILE is read once, at the start
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -16,6 +19,7 @@
 #include "prefs.h"
 #include "finder.h"
 #include "wm.h"
+#include "alert.h"
 
 int desk_clock_main(int argc, char **argv)
 {
@@ -377,4 +381,88 @@ int desk_bench_main(int argc, char **argv)
 			gfx_fill(s, rect_make(0, 0, 512, 384), (uint8_t)frame);
 	}
 	return 0;
+}
+
+/* Show Log: desktext with the log through a pipe (it reads its file once) */
+static void show_log(const char *title, const char *log, size_t n)
+{
+	int p[2];
+	if (pipe(p) < 0) return;
+	pid_t pid = fork();
+	if (pid == 0) {
+		close(p[1]);
+		dup2(p[0], 0);
+		if (p[0]) close(p[0]);
+		execlp("desktext", "desktext", "-t", title, "-w", "480", "-h", "260", "/proc/self/fd/0", (char *)NULL);
+		_exit(127);
+	}
+	close(p[0]);
+	if (pid > 0)
+		while (n) {
+			ssize_t k = write(p[1], log, n);
+			if (k <= 0) break;
+			log += k;
+			n -= k;
+		}
+	close(p[1]);
+}
+
+static char alert_log[16384];
+
+int desk_alert_main(int argc, char **argv)
+{
+	const char *title = "Alert", *path = NULL;
+	int opt;
+	while ((opt = getopt(argc, argv, "t:l:")) != -1)
+		switch (opt) {
+		case 't': title = optarg; break;
+		case 'l': path = optarg; break;
+		default:
+			fprintf(stderr, "usage: deskalert [-t title] [-l log-file] message [detail]\n");
+			return 2;
+		}
+	if (optind >= argc) {
+		fprintf(stderr, "usage: deskalert [-t title] [-l log-file] message [detail]\n");
+		return 2;
+	}
+	signal(SIGUSR1, SIG_IGN);
+	signal(SIGCHLD, SIG_IGN);	/* Show Log's viewers: no zombies */
+	signal(SIGPIPE, SIG_IGN);
+	size_t log_n = 0;
+	if (path) {
+		FILE *f = fopen(path, "r");
+		if (f) {
+			log_n = fread(alert_log, 1, sizeof alert_log - 1, f);
+			fclose(f);
+		}
+	}
+	Alert a = {.message = argv[optind], .detail = optind + 1 < argc ? argv[optind + 1] : NULL,
+		   .has_log = log_n > 0};
+	DeskConn c;
+	if (desk_connect(&c, title) < 0)
+		return 1;
+	palette_init();
+	alert_layout(&a, c.screen_w - 16 < ALERT_W ? c.screen_w - 16 : ALERT_W);
+	if (a.H > c.screen_h - c.menubar_h - TITLE_H - 8)
+		a.H = c.screen_h - c.menubar_h - TITLE_H - 8;
+	DeskWin *w = desk_window(&c, a.W, a.H, -1, -1, title, 0);
+	if (!w) return 1;
+	for (;;) {
+		alert_draw(&w->s, &a);
+		desk_damage(w, rect_make(0, 0, a.W, a.H));
+		int r = 0;
+		while (!r) {
+			struct desk_event ev;
+			int e = desk_next_event(&c, &ev, -1);
+			if (e < 0 || (e > 0 && ev.kind == DESK_EV_CLOSE)) return 0;
+			if (e > 0 && ev.kind == DESK_EV_APPEARANCE) r = -1;
+			else if (e > 0) r = alert_event(&a, &ev);
+		}
+		if (r == ALERT_OK) return 0;
+		if (r == ALERT_LOG) {
+			char t[96];
+			snprintf(t, sizeof t, "%s Log", title);
+			show_log(t, alert_log, log_n);
+		}
+	}
 }
