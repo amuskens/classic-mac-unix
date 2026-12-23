@@ -446,33 +446,37 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
   docs/macbox-robustness.md used ad-hoc scripts that are not committed
   (the colour counter is: `scripts/count-colours.py`).
 
-## Open: the unattended display share may cost a visible 1-bit Mac about 4%
+## Fixed: a poll's bounding rectangle cost a visible 1-bit Mac about 3%
 
-Measured in Snow (SE/30, 1-bit screen), n=1 per image, not on a real Mac.
-On `main` from 2026-12-22 with #115, #90, #88 and #92, the visible
-Speedometer CPU score was 0.205 in two runs. With #92 taken out it was 0.213.
-Desk's `display_present` rose from 0.6% to 2.6% of the run. On the
-6d4f754 base the same #92 cost nothing (0.213 / 0.211), so the figure may
-also be scatter (out/030-stack/REPORT.md).
+Measured in Snow (SE/30, 1-bit screen), not on a real Mac. On `main`
+e1a64d8 the visible Speedometer CPU score was 0.213, 0.206, 0.208, 0.211,
+0.212, 0.212 and 0.207 (mean 0.210). Desk's `display_present` took 0.01 to 2.8%
+of the run, and the low scores came with the high figures.
 
-The write-only copy is not the cause. It needs `wm_direct_fb`, and
-`server.c` sets that only on an 8-bit colour frame buffer. A 1-bit screen
-draws into a shadow surface, so `sync_pages` never takes the write-only
-path there. On that screen #92 can only change when desk polls: the
-unattended display share (`poll_interval` in `wm.c`) spaces polls up to
-`poll_cost * 100 / 20` ms apart once nobody has touched the Mac for 2 s.
+The cause was the bounding rectangle that a poll presented. During the
+CPU test itself quiet polling shows the Mac every 2 s and finds almost
+nothing to copy. The cost sits in the polls just before and after the
+timed part, when Speedometer redraws its window and a dialog. A poll
+merged all its changes into one rectangle, and on a shadow screen
+presenting converts every pixel of it to 1 bit. The display share spaces
+these polls 1 s apart instead of 0.5 to 0.65 s, so each gathered changes
+from places further apart. Desk's poll log (`out/030-round3/pr92/`, image
+`dbg2`) shows one poll that changed 6,096 pixels and presented 90,916;
+without the share the same poll presented 20,880 for 348 changed. Whether
+one such poll, 0.2 to 0.7 s on the SE/30, fell inside Speedometer's 6 to
+9 s timed window made the scatter between runs of one image.
 
-Likely cause, not yet confirmed: each poll merges all of its changes into
-one bounding rectangle (`changed` in `poll_window`). Wider spacing gathers
-changes from more places on the screen, such as Speedometer's needle and
-its counters, so each `screen_end` converts a larger rectangle to 1 bit,
-much of it unchanged. Larger changes can also push `big_changes` to 2,
-which turns off the quiet-front schedule of one poll every 1 to 2 s.
-
-To test: run the visible bench with `DESK_DISPLAY_SHARE=100` (share off),
-and compare desk's poll and present counts.
-If the share is the cause, apply it only on 8-bit screens, or present each
-changed span on its own.
+A poll now presents each part it changed on its own (docs/desktop.md,
+"Changed rectangles"). With that change the score was 0.215, 0.219 and
+0.213 (mean 0.216), desk took 2.8 to 3.9% instead of 3.6 to 7.1%, and
+`display_present` 0.03 to 0.06%. The share itself is unchanged, and it
+was not shown to cost anything by itself: with it switched off (debug
+image with serial logging) the score was 0.210, 0.209 and 0.212, against
+0.210, 0.207 and 0.209 for the same image with it on, a difference well
+under Snow's noise. The gain of about 0.006 is below the ~0.015 noise of
+one run; the direction held in every run. The
+write-only copy was never involved: it needs `wm_direct_fb`, which a
+1-bit screen does not have.
 
 ## Lower screen depths (docs/desktop.md)
 
