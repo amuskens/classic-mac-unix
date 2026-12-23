@@ -702,10 +702,13 @@ Now (`BackgroundPace` in `macbox/basilisk/wait_pace.h`, host test
   nap the hold refused when the pause's own rule would have allowed
   it.
 
-Limits: the same as the foreground's, and a Mac behind the desktop also
-waits for the processor while desk draws: such a wait counts as work.
-An idle Mac comes back within a fraction of a period once it runs, so
-it sleeps again from its second quick visit.
+Limits: the same as the foreground's. A Mac behind the desktop also
+waits for the processor while desk draws, and such a wait counts as
+work. The pace sees only background visits with no event, so the first
+one after the Mac goes behind the desktop, or after a stretch of
+visits with an event pending, counts the time since the last one as
+work. In each case an idle Mac sleeps again from its second quick
+visit; at most two visits skip.
 
 QEMU q800 (68040, not a speed figure): see the pull request and
 `out/040-round1/min-nosleep/NOTES.md`. Quadra measurement pending.
