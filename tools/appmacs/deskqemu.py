@@ -6,15 +6,25 @@ to OUT/serial.log), the QEMU monitor for screenshots, keys and the pointer
 (relative moves after pinning it to the top-left corner), and desk's log
 (desk runs verbose) for the windows on the screen.
 """
-import os, re, socket, subprocess, threading, time
+import os, re, socket, subprocess, sys, threading, time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "accounts"))
+from testpassword import TEST_PASSWORD, initrd_with_password  # noqa: E402
 
 
 class Desk:
     def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
                  initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None, audio_socket=None, ethernet=None, audio_wav=None,
-                 icount=None, pram=None):
+                 icount=None, pram=None, test_password=True):
         self.out = os.path.abspath(out)
         os.makedirs(self.out, exist_ok=True)
+        # mac has no password in the image, and the desktop asks for one
+        # before anything runs as mac. Unless the test is about that step,
+        # boot a copy of the initramfs that gives mac the test password
+        # (tools/accounts/testpassword.py; docs/accounts.md, "Tests").
+        self.password = TEST_PASSWORD if initrd and test_password else None
+        if self.password:
+            initrd = initrd_with_password(initrd, self.out)
         self.sw, self.sh_ = (int(v) for v in geometry.split("x")[:2])
         # (Unix socket paths must stay under 104 bytes: not in OUT)
         self.mon = f"/tmp/amx-mon-{os.getpid()}.sock"

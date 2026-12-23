@@ -25,7 +25,12 @@ mac. Checks, from the root serial console and screenshots:
 
 Screenshots and report.txt go to --out.
 """
-import argparse, os, re, socket, subprocess, threading, time
+import argparse, os, sys, re, socket, subprocess, threading, time
+# mac gets the test password in a copy of the initramfs: the desktop's
+# first-password step is tools/accounts/first-password-test.py's subject
+# (docs/accounts.md, "Tests")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "accounts"))
+from testpassword import initrd_with_password  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", default="out/desktop-windows")
@@ -61,7 +66,7 @@ for i in range(3):
     drives += ["-drive", f"file={ovl},format=qcow2,if=none,id=d{i}", "-device", f"scsi-hd,drive=d{i},scsi-id={i}"]
 append = f"console=tty0 console=ttyS0 desktop macbox showmac rootshell {a.append}".strip()
 qemu = subprocess.Popen(
-    ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", a.initrd,
+    ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", initrd_with_password(a.initrd, OUT),
      "-append", append, "-display", "none", "-g", a.geometry,
      "-chardev", f"socket,id=s0,path={SER},server=on,wait=off,logfile={OUT}/serial.log",
      "-serial", "chardev:s0", "-monitor", f"unix:{MON},server,nowait", "-nic", "user,model=dp83932"] + drives,
