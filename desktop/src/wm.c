@@ -2075,6 +2075,10 @@ void wm_mac_busy(Win *w, int busy, uint32_t now)
 void wm_shape(Win *w, const struct desk_shape *shape)
 {
 	int was_holding = w->holding;
+	/* A poll that overlapped the start of a window call may have copied
+	 * the Mac's desktop inside the old shape: repaint all of it */
+	int raced = w->poll_raced;
+	w->poll_raced = 0;
 	w->shape_serial = shape->serial;
 	/* The pixels that go with this shape may be copied now: at once */
 	if (was_holding && !wm_app_hold(w, plat_now_ms())) advance_poll(w, plat_now_ms());
@@ -2162,7 +2166,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 		motion_start(w->origin, current, w->id);
 	}
 	if (overview) wm_redraw_all();
-	else if (before) paint_shape_change(prev, before, w);
+	else if (before && !raced) paint_shape_change(prev, before, w);
 	else paint_pair(old, current);
 	update_cursor_visibility();
 }
@@ -4394,9 +4398,11 @@ static void app_visible(Region *vis, Win *w)
 int wm_app_hold(Win *w, uint32_t now)
 {
 	const volatile struct desk_wm_sync *s = w->wm_sync;
+	uint32_t busy = s ? s->busy : 0;
 	if (!s || !(w->flags & DESK_WF_APP) || w == fullscreen ||
-	    (!s->busy && s->shape == w->shape_serial)) {
+	    (!busy && s->shape == w->shape_serial)) {
 		w->holding = w->hold_capped = 0;
+		w->poll_raced = 0;
 		return 0;
 	}
 	if (w->hold_capped) return 0;
@@ -4405,7 +4411,9 @@ int wm_app_hold(Win *w, uint32_t now)
 		w->hold_since = now;
 		w->holds++;
 	}
-	if ((uint32_t)(now - w->hold_since) >= WM_HOLD_MS) {
+	/* DESK_WM_GAP: the call emptied the window list and the Mac waits to
+	 * see whether its next window comes (an installer's next dialog) */
+	if ((uint32_t)(now - w->hold_since) >= (busy == DESK_WM_GAP ? WM_GAP_MS : WM_HOLD_MS)) {
 		w->hold_capped = 1;
 		w->holds_capped++;
 		return 0;
@@ -4900,7 +4908,18 @@ void wm_tick(uint32_t now)
 		}
 		uint32_t partial = w->resume_page ? w->partial_us : 0;
 		uint32_t prior = w->poll_us;
+		/* The Mac runs while we copy (on a 68k it can preempt us): a
+		 * window call that began meanwhile may have painted its desktop
+		 * into rows just copied inside the old shape. Hold, and let
+		 * the call's shape repaint the whole window (wm_shape). */
+		const volatile struct desk_wm_sync *sync = w->wm_sync;
+		uint32_t shape0 = sync ? sync->shape : 0;
 		poll_window(w, now);
+		if (sync && (w->flags & DESK_WF_APP) && w != fullscreen && !w->hold_capped &&
+		    (sync->busy || sync->shape != shape0)) {
+			w->poll_raced = 1;
+			w->poll_races++;
+		}
 		uint32_t elapsed = w->poll_us - prior;
 		if (w->resume_page) {
 			w->partial_us = partial + elapsed;

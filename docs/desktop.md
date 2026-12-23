@@ -557,16 +557,32 @@ same fault and has the same fix.
   while the Mac is inside one of these calls. When the outermost call
   returns, the Mac thread sends the shape at once (the input thread does
   not sample during the call), writing its serial to `shape` first, and
-  then clears `busy`. Closing the target's last window is sent at once,
-  without the usual 12-tick wait for an empty window list.
+  then clears `busy`.
+* **An empty window list.** A call that empties the target's window list
+  is often followed by the next window from a call that is not patched:
+  an installer's `DisposeDialog` and then `GetNewDialog`, a splash screen
+  that hands over to the main window, `HideWindow` and `ShowWindow` on an
+  application's only window. So the empty shape still waits the usual 12
+  ticks (60 for an installer) before it is sent, and meanwhile `busy` is
+  `DESK_WM_GAP` (2): the desktop keeps the old window's pixels instead of
+  showing its desktop, the dock and a focus change for a moment. The
+  next window's shape, or the empty one after the wait, ends it.
 * **The desktop** (`wm_app_hold` in `wm.c`) does not poll an app Mac's
   window while `busy` is set or its last `DESK_SHAPE` has another serial
   than `shape`; it looks again 10 ms later. The shape's own repaint then
   shows the old place as the Copland desktop and the new one from the
-  buffer, and polling resumes. After 150 ms (`WM_HOLD_MS`) in one call
-  the window is polled anyway, so a Mac stuck in a window definition
-  still updates. The desktop's log says how many polls it held when the
-  window closes.
+  buffer, and polling resumes. After 150 ms (`WM_HOLD_MS`) in one call,
+  or 1.5 s (`WM_GAP_MS`) with `DESK_WM_GAP`, the window is polled anyway,
+  so a Mac stuck in a window definition still updates. The desktop's log
+  says how many polls it held when the window closes.
+* **A poll that overlaps a call.** The Mac runs while the desktop copies
+  (on a 68k, where both share one processor, it can preempt the desktop
+  in the middle of a poll). The desktop reads `busy` and `shape` before a
+  poll and again after it; if the Mac entered a call or sent a shape
+  meanwhile, the rows just copied may show its desktop inside the old
+  shape. They stay until the call's shape comes, which then repaints the
+  whole window from the buffer instead of only the rectangles that
+  changed. The log counts these polls.
 
 `MACBOX_WM_SYNC=off` leaves the traps alone. Limits: the desktop keeps no
 copy of the Mac's pixels, so only polling waits; another repaint of the

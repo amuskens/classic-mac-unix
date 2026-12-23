@@ -25,7 +25,9 @@
  *  returns, sends the shape at once from the Mac's thread, then clears
  *  busy; the desktop waits for that shape before it polls again
  *  (desktop/src/wm.c, wm_app_hold). Calls inside calls (DisposeWindow ->
- *  CloseWindow) count: only the outermost ends it.
+ *  CloseWindow) count: only the outermost ends it. A call that empties
+ *  the window list leaves busy at DESK_WM_GAP until the next window's
+ *  shape or the usual empty-list wait (video_desk.cpp, empty_gap).
  *
  *  The stub (system heap, so a snapshot keeps it with the trap table; d0
  *  and a0 are free on entry and exit of these Pascal procedures, and d1,

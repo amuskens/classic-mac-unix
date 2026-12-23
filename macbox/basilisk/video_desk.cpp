@@ -566,6 +566,28 @@ static pthread_mutex_t shape_lock = PTHREAD_MUTEX_INITIALIZER;
 static desk_wm_sync *volatile wm_page;	// the desktop's page (DESK_SYNC), or NULL
 static volatile int wm_busy;		// the Mac is inside such a call
 static uint32 shape_serial;		// shape_lock: the last shape sent
+// shape_lock: a call emptied the target's window list and the empty shape
+// waits out the usual debounce (12 ticks, an installer's gap), since the
+// next window (GetNewDialog, NewWindow: not patched) may follow at once.
+// The page says DESK_WM_GAP meanwhile, so the desktop keeps the old
+// window's pixels instead of copying the Mac's desktop into its shape.
+static bool empty_gap;
+
+// shape_lock: the page's busy word from wm_busy and empty_gap
+static void wm_page_busy(void)
+{
+	desk_wm_sync *page = wm_page;
+	if (page)
+		__atomic_store_n(&page->busy, __atomic_load_n(&wm_busy, __ATOMIC_ACQUIRE) ? 1u :
+		                 empty_gap ? (uint32)DESK_WM_GAP : 0u, __ATOMIC_RELEASE);
+}
+
+static void set_gap(bool on)
+{
+	if (empty_gap == on) return;
+	empty_gap = on;
+	wm_page_busy();
+}
 
 // WindowList and WindowRecord are System 7 structures. Send rectangles,
 // never guest pointers, only when the visible set changes. Menus track
@@ -687,18 +709,27 @@ static void publish_shape_locked(bool from_wm)
 	if (!preview && !hiding_finder && !m.closing && !m.count && last.count) {
 		if (!target_front()) {
 			empty_since = 0;
+			set_gap(false);
 			return;
 		}
 		uint32 ticks = ReadMacInt32(0x16a);
 		if (!empty_since) empty_since = ticks;
-		// (the target's own CloseWindow or HideWindow has just emptied it)
-		if (!from_wm && ticks - empty_since < (installer ? installer_gap_ticks : 12u)) return;
+		// The target's own CloseWindow or HideWindow has just emptied it,
+		// but its next window may come without a patched call (an
+		// installer's next dialog, a splash screen's main window): wait
+		// as before, and have the desktop hold the old pixels meanwhile.
+		if (ticks - empty_since < (installer ? installer_gap_ticks : 12u)) {
+			if (from_wm) set_gap(true);
+			return;
+		}
 	} else {
 		empty_since = 0;
 	}
 	m.serial = last.serial;
-	if (!memcmp(&m, &last, sizeof m))
+	if (!memcmp(&m, &last, sizeof m)) {
+		set_gap(false);
 		return;
+	}
 	// The serial goes to the page first: the desktop holds the window's
 	// pixels until this shape has come
 	m.serial = shape_serial + 1;
@@ -706,9 +737,11 @@ static void publish_shape_locked(bool from_wm)
 	if (page) __atomic_store_n(&page->shape, m.serial, __ATOMIC_RELEASE);
 	if (send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof m) {
 		if (page) __atomic_store_n(&page->shape, shape_serial, __ATOMIC_RELEASE);
+		set_gap(false);
 		return;
 	}
 	shape_serial = m.serial;
+	set_gap(false);		// after the serial: the desktop waits for this shape
 	{
 		static bool reported;
 		if (!reported && m.h.type == DESK_SHAPE && m.count && !m.closing) {
@@ -738,9 +771,10 @@ bool DeskWmSyncWanted(void)
 
 void DeskWmBusy(bool busy)
 {
+	pthread_mutex_lock(&shape_lock);
 	__atomic_store_n(&wm_busy, busy, __ATOMIC_RELEASE);
-	desk_wm_sync *page = wm_page;
-	if (page) __atomic_store_n(&page->busy, busy ? 1u : 0u, __ATOMIC_RELEASE);
+	wm_page_busy();
+	pthread_mutex_unlock(&shape_lock);
 }
 
 void DeskWmEnd(void)
@@ -770,8 +804,8 @@ static void wm_page_arrived(void)
 	desk_wm_sync *page = (desk_wm_sync *)p;
 	pthread_mutex_lock(&shape_lock);
 	page->shape = shape_serial;
-	page->busy = __atomic_load_n(&wm_busy, __ATOMIC_ACQUIRE);
 	__atomic_store_n(&wm_page, page, __ATOMIC_RELEASE);
+	wm_page_busy();
 	pthread_mutex_unlock(&shape_lock);
 	printf("macbox: window sync: the desktop holds this Mac's pixels during window moves and closes\n");
 }

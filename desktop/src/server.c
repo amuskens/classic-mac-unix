@@ -1481,6 +1481,8 @@ static void destroy_client_window(Win *w)
 	if (w->holds)
 		LOG("window \"%s\": %u polls held for a window move or close, %u of them past %d ms",
 		    w->title, w->holds, w->holds_capped, WM_HOLD_MS);
+	if (w->poll_races)
+		LOG("window \"%s\": %u polls overlapped the start of a window call", w->title, w->poll_races);
 	if (w->cl)
 		w->cl->nwins--;
 	wm_destroy(w);

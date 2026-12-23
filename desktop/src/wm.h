@@ -80,7 +80,8 @@ typedef struct Win {
 	const volatile struct desk_wm_sync *wm_sync;
 	uint32_t shape_serial, hold_since;
 	uint8_t holding, hold_capped;
-	uint32_t holds, holds_capped;	/* stats */
+	uint8_t poll_raced;		/* a poll overlapped a call's start: repaint on its shape */
+	uint32_t holds, holds_capped, poll_races;	/* stats */
 } Win;
 
 /* menu commands */
@@ -149,6 +150,10 @@ void wm_shape(Win *w, const struct desk_shape *shape);
 /* An app Mac's pixels do not go with its shape yet: do not copy them.
  * At most WM_HOLD_MS in a row (a Mac stuck inside a call still updates). */
 #define WM_HOLD_MS 150
+/* ... and at most WM_GAP_MS while the Mac waits after a call that emptied
+ * its window list (desk_wm_sync.busy == DESK_WM_GAP; macbox waits 12 ticks,
+ * or 60 for an installer, before it sends the empty shape) */
+#define WM_GAP_MS 1500
 int wm_app_hold(Win *w, uint32_t now);
 void wm_destroy(Win *w);
 void wm_select(Win *w);

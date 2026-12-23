@@ -195,11 +195,17 @@ struct desk_shape {
  * when pixels and shape belong together:
  *   busy   nonzero while the Mac is inside a Window Manager call that
  *          moves, sizes, shows, hides, reorders or closes windows
- *          (macbox/basilisk/wm_sync_macbox.cpp);
+ *          (macbox/basilisk/wm_sync_macbox.cpp); DESK_WM_GAP after such
+ *          a call emptied the application's window list, while the client
+ *          waits to see whether its next window comes before it sends the
+ *          empty shape (an installer closing one dialog and opening the
+ *          next, which NewWindow and GetNewDialog do not announce);
  *   shape  the serial of the last desk_shape the client sent, written
  *          before it is sent.
  * The server does not copy the window's pixels while busy is set or its
- * last shape's serial is not shape (at most WM_HOLD_MS in a row). */
+ * last shape's serial is not shape (at most WM_HOLD_MS in a row, or
+ * WM_GAP_MS when busy is DESK_WM_GAP). */
+#define DESK_WM_GAP 2
 struct desk_wm_sync {
 	uint32_t busy;
 	uint32_t shape;
