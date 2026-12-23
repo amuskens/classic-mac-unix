@@ -280,6 +280,43 @@ static void hostile_pict(void)
 		pic_free(&s.pic);
 	}
 
+	/* One row of eight pixels, 10100101, drawn 16 wide and 2 high, its
+	 * left quarter outside the frame: each pixel twice, from the third
+	 * on, in both rows. */
+	pict_head(&b, 0, 0, 2, 12);
+	pict_bits(&b, 1, 8, 1, 0, -4, 2, 12), fill(&b, 1, 0xa5), fill(&b, 1, 0);
+	be16(&b, 0x00ff);
+	rc = decode(PIC_PICT, &b, 1 << 20, &s);
+	CHECK(!rc && !s.partial && s.pic.w == 12 && s.pic.h == 2 && !s.pic.gray, "PICT: a row drawn twice as wide");
+	for (int i = 0; !rc && i < 24; i++) {
+		static const uint8_t ink[6] = { 1, 0, 0, 1, 0, 1 };
+		unsigned v = ((uint16_t *)s.pic.px)[i];
+		CHECK(v == (ink[i % 12 / 2] ? 0 : 0xffff), "PICT: a row drawn twice as wide: pixel %d of row %d is %04x", i % 12, i / 12, v);
+	}
+	pic_free(&s.pic);
+
+	/* A frame of a million pixels and four bitmaps of one row, each drawn
+	 * over all of it: 160 bytes. The frame is painted once for any file;
+	 * the three times more are not what 160 bytes account for. */
+	pict_head(&b, 0, 0, 1000, 1000);
+	for (int i = 0; i < 4; i++) pict_bits(&b, 1, 8, 1, 0, 0, 1000, 1000), fill(&b, 1, 0xff), fill(&b, 1, 0);
+	be16(&b, 0x00ff);
+	rc = decode(PIC_PICT, &b, 1 << 20, &s);
+	CHECK(!rc && s.partial && s.pic.px && ((uint16_t *)s.pic.px)[0] == 0,
+	      "PICT: %d bytes painted a million pixels four times (%s)", (int)b.n, rc ? "refused" : s.partial ? "damaged" : "whole");
+	pic_free(&s.pic);
+	/* Two bitmaps that do hold the frame's rows, black and then white,
+	 * are a whole picture: their bytes account for the second one. */
+	pict_head(&b, 0, 0, 600, 600);
+	for (int i = 0; i < 2; i++) {
+		pict_bits(&b, 75, 600, 600, 0, 0, 600, 600);
+		for (int y = 0; y < 600; y++) put(&b, (uint8_t[]){ 2, 257 - 75, i ? 0 : 0xff }, 3);
+	}
+	be16(&b, 0x00ff);
+	rc = decode(PIC_PICT, &b, 1 << 20, &s);
+	CHECK(!rc && !s.partial && s.pic.px && ((uint16_t *)s.pic.px)[600 * 600 - 1] == 0xffff, "PICT: two whole layers in %d bytes", (int)b.n);
+	pic_free(&s.pic);
+
 	/* 30000 packed rows of no bytes at all, each to be cleared to 32767
 	 * bytes: 60 KiB that ask for a gigabyte of rows. */
 	pict_head(&b, 0, 0, 8, 8);
@@ -322,11 +359,14 @@ static void hostile_jpeg(void)
 
 	/* A progressive picture of 16384 blocks. Each of its scans says in
 	 * two bytes "no more coefficients in the next 16384 blocks", which
-	 * is a walk over all of them. After a hundred of those a last scan
-	 * raises every block's first coefficient. The walks stop at 32 times
-	 * the picture, so that last scan is never read: the picture stays
-	 * the flat gray it was, and is said to be damaged. */
-	for (int scans = 3; scans <= 100; scans += 97) {
+	 * is a walk over all of them. After 20 or 100 of those a last scan
+	 * raises every block's first coefficient. The walks stop at twice
+	 * the picture and 64 blocks for each of the file's 2400 or 3400
+	 * bytes, 11 or 15 walks, so that last scan is never read: the
+	 * picture stays the flat gray it was, and is said to be damaged. */
+	static const int counts[3] = { 3, 20, 100 };
+	for (int k = 0; k < 3; k++) {
+		int scans = counts[k];
 		b.n = 0;
 		put(&b, (uint8_t[]){ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0, 255 }, 8), fill(&b, 63, 1);
 		put(&b, (uint8_t[]){ 0xff, 0xc2, 0, 11, 8, 4, 0, 4, 0, 1, 1, 0x11, 0 }, 13);

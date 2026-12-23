@@ -13,19 +13,27 @@
  * Not supported: arithmetic coding, lossless and hierarchical modes, 12-bit
  * samples. Integer arithmetic only.
  *
- * Work is bounded by the picture, not by what the file asks for. A scan
- * ends when its data has run out (64 bytes of nothing), and a restart
- * marker that is not there does not start that count again. All the
- * scans together may decode or pass over JPEG_PASSES times the picture's
- * blocks; a progressive picture's usual ten scans are about five. Past
- * that the scans that were read are shown, as a damaged picture.
+ * Work is bounded by the picture and by the file, not by what the file
+ * asks for. A scan ends when its data has run out (64 bytes of nothing),
+ * and a restart marker that is not there does not start that count again.
+ * What costs a file nothing is a run of blocks with nothing more in them,
+ * two bytes for 32767 blocks, so the blocks that all the scans together
+ * decode or pass over are counted. Any file may have JPEG_FREE times the
+ * picture's blocks, and JPEG_PER_BYTE blocks more for each of its bytes,
+ * but never more than JPEG_PASSES times the blocks. A real progressive
+ * picture's ten scans are five or six times its blocks, and its first
+ * scan alone takes a bit for each block, also when the picture is one
+ * flat colour: that is eight times the blocks from its bytes. Past the
+ * count the scans that were read are shown, as a damaged picture. A
+ * block passed over in such a run costs one test: the store keeps where
+ * each block's last coefficient is.
  */
 #include <stdlib.h>
 #include <string.h>
 #include "bounds.h"
 #include "pic.h"
 
-enum { JPEG_PASSES = 32 };
+enum { JPEG_PASSES = 32, JPEG_FREE = 2, JPEG_PER_BYTE = 64 };
 
 typedef struct {
 	uint8_t vals[256];
@@ -40,6 +48,7 @@ typedef struct {
 	int rw, rh;		/* blocks that hold picture */
 	int pred;
 	int16_t *coef;		/* buffered: bw * bh blocks, natural order */
+	uint8_t *last;		/* buffered: no AC coefficient of a block is set above this zigzag index */
 	uint8_t *line;		/* samples of one MCU row */
 	int lw;
 } Comp;
@@ -292,7 +301,7 @@ static void block_dc(J *j, Comp *c, int16_t *blk)
 	blk[0] = c->pred * (1 << j->al);
 }
 
-static void block_ac(J *j, Comp *c, int16_t *blk)
+static void block_ac(J *j, Comp *c, int16_t *blk, uint8_t *last)
 {
 	const Codes *ac = &j->ac[c->ta];
 	int k = j->ss < 1 ? 1 : j->ss;
@@ -303,6 +312,7 @@ static void block_ac(J *j, Comp *c, int16_t *blk)
 			if (s) {
 				k += r;
 				if (k > 63) { j->bad = 1; return; }
+				if (k > *last) *last = k;
 				blk[zz[k++]] = extend(getbits(j, s), s) * (1 << j->al);
 			} else if (r < 15) {
 				j->eobrun = (1 << r) - 1;
@@ -332,12 +342,18 @@ static void block_ac(J *j, Comp *c, int16_t *blk)
 					if (getbits(j, 1) && !(*co & p1)) *co += *co >= 0 ? p1 : m1;
 				} else if (--r < 0) break;
 			}
-			if (val && k <= j->se) blk[zz[k]] = val;
+			if (val && k <= j->se) {
+				blk[zz[k]] = val;
+				if (k > *last) *last = k;
+			}
 			if (j->starved > 64) return;
 		}
 	}
 	if (j->eobrun > 0) {
-		for (; k <= j->se; k++) {
+		/* Only as far as the block has coefficients: a run over empty
+		 * blocks, which the file gets for nothing, is no work either. */
+		int end = j->se < *last ? j->se : *last;
+		for (; k <= end; k++) {
 			int16_t *co = blk + zz[k];
 			if (*co && getbits(j, 1) && !(*co & p1)) *co += *co >= 0 ? p1 : m1;
 		}
@@ -510,9 +526,10 @@ static int scan_buffered(J *j, const int *which, int ns)
 				count++;
 				if (!j->work) return -1;
 				j->work--;
-				int16_t *blk = c->coef + ((size_t)by * c->bw + bx) * 64;
+				size_t at = (size_t)by * c->bw + bx;
+				int16_t *blk = c->coef + at * 64;
 				if (!j->ss) block_dc(j, c, blk);
-				if (j->se) block_ac(j, c, blk);
+				if (j->se) block_ac(j, c, blk, c->last + at);
 				if (j->bad || j->starved > 64) return -1;
 			}
 		return 0;
@@ -529,9 +546,10 @@ static int scan_buffered(J *j, const int *which, int ns)
 				Comp *c = &j->comp[which[i]];
 				for (int by = 0; by < c->v; by++)
 					for (int bx = 0; bx < c->h; bx++) {
-						int16_t *blk = c->coef + ((size_t)(my * c->v + by) * c->bw + mx * c->h + bx) * 64;
+						size_t at = (size_t)(my * c->v + by) * c->bw + mx * c->h + bx;
+						int16_t *blk = c->coef + at * 64;
 						block_dc(j, c, blk);
-						if (j->se) block_ac(j, c, blk);
+						if (j->se) block_ac(j, c, blk, c->last + at);
 					}
 			}
 			if (j->bad || j->starved > 64) return -1;
@@ -676,8 +694,10 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 				c->rh = ((j->h * c->v + j->vmax - 1) / j->vmax + 7) / 8;
 				blocks += (uint64_t)c->bw * c->bh;
 			}
-			blocks = blocks * JPEG_PASSES + 4096;
-			j->work = blocks > UINT32_MAX ? UINT32_MAX : (uint32_t)blocks;
+			uint64_t most = blocks * JPEG_PASSES, mine = blocks * JPEG_FREE + (uint64_t)n * JPEG_PER_BYTE;
+			if (mine < most) most = mine;
+			most += 4096;
+			j->work = most > UINT32_MAX ? UINT32_MAX : (uint32_t)most;
 			s->pic.turn = j->turn;
 			if (pic_size(s, j->w, j->h)) goto done;
 			if (j->transform < 0)
@@ -719,7 +739,7 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 				/* Every coefficient of the picture at once: a sum that
 				 * does not fit 32 bits for a large picture. */
 				uint64_t total = 0;
-				for (int i = 0; i < j->ncomp; i++) total += (uint64_t)j->comp[i].bw * j->comp[i].bh * 64 * sizeof(int16_t);
+				for (int i = 0; i < j->ncomp; i++) total += (uint64_t)j->comp[i].bw * j->comp[i].bh * (64 * sizeof(int16_t) + 1);
 				if (total > allowance(s->max_bytes, 3)) {
 					s->err = "There is not enough memory to show this progressive JPEG picture.";
 					goto done;
@@ -727,7 +747,8 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 				for (int i = 0; i < j->ncomp; i++) {
 					Comp *c = &j->comp[i];
 					c->coef = calloc((size_t)c->bw * c->bh, 64 * sizeof(int16_t));
-					if (!c->coef) {
+					c->last = calloc((size_t)c->bw * c->bh, 1);
+					if (!c->coef || !c->last) {
 						s->err = "There is not enough memory to show this progressive JPEG picture.";
 						goto done;
 					}
@@ -752,6 +773,7 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 done:
 	for (int i = 0; i < 4; i++) {
 		free(j->comp[i].coef);
+		free(j->comp[i].last);
 		free(j->comp[i].line);
 	}
 	free(j);

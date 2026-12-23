@@ -647,11 +647,14 @@ int tiff_decode(const uint8_t *d, size_t n, int page, PicSink *s)
  * A picture may ask for no more work than its size accounts for. Packed
  * rows may unpack to 256 bytes for each byte of the file (PackBits itself
  * gives at most 128; a row that stops short is filled out, which costs the
- * file nothing), and the bitmaps together may paint the frame 16 times
- * over. Past either, decoding stops and what was painted is shown as a
- * damaged picture.
+ * file nothing). The bitmaps together may paint the frame once and 1024
+ * pixels more for each byte of the file (a packed one-bit row holds 512
+ * to the byte at most), and never more than 16 times the frame: one row
+ * stretched over the whole frame is a few bytes, and a file may hold
+ * hundreds of them. Past either, decoding stops and what was painted is
+ * shown as a damaged picture.
  */
-enum { PICT_UNPACK = 256, PICT_LAYERS = 16, PICT_SLACK = 65536 };
+enum { PICT_UNPACK = 256, PICT_LAYERS = 16, PICT_PAINT = 1024, PICT_SLACK = 65536 };
 
 typedef struct {
 	const uint8_t *d;
@@ -807,6 +810,7 @@ static int pict_bits(Rd *r, unsigned op, int version, Canvas *cv)
 	if (!x) return -1;
 	int rc = -1;
 	uint8_t *raw = NULL;
+	int16_t *col = NULL;
 	if (direct) {
 		skip(r, 4);	/* baseAddr */
 		rd_pixmap(r, x);
@@ -849,12 +853,22 @@ static int pict_bits(Rd *r, unsigned op, int version, Canvas *cv)
 		uint64_t cost = (uint64_t)(y1 - y0) * (tx1 - tx0);
 		if (cost > cv->paint) { rc = -1; break; }
 		cv->paint -= cost;
+		if (!col) {
+			/* Which pixel of the row each column of the destination
+			 * shows, or none: worked out once for the bitmap and not
+			 * for every pixel, as it takes a division in 64 bits. A
+			 * row has at most PIC_MAX_SIDE pixels, which fit. */
+			if (!(col = malloc((size_t)(tx1 - tx0) * sizeof *col))) { rc = -1; break; }
+			for (int tx = tx0; tx < tx1; tx++) {
+				int px = (dw == sw ? tx : (int)((long long)tx * sw / dw)) + src.l - x->bounds.l;
+				col[tx - tx0] = px < 0 || px >= w ? -1 : px;
+			}
+		}
 		for (int ty = y0; ty < y1; ty++) {
 			uint16_t *o = cv->px + (size_t)(oy + ty) * cv->w;
 			for (int tx = tx0; tx < tx1; tx++) {
-				int cx = ox + tx;
-				int px = (dw == sw ? tx : (int)((long long)tx * sw / dw)) + src.l - x->bounds.l;
-				if (px < 0 || px >= w) continue;
+				int cx = ox + tx, px = col[tx - tx0];
+				if (px < 0) continue;
 				switch (l.kind) {
 				case 0: {
 					size_t bit = (size_t)px * x->pixelsize;
@@ -882,6 +896,7 @@ static int pict_bits(Rd *r, unsigned op, int version, Canvas *cv)
 	}
 	cv->drawn = 1;
 out:
+	free(col);
 	free(raw);
 	free(x);
 	return r->bad ? -1 : rc;
@@ -977,7 +992,8 @@ int pict_decode(const uint8_t *d, size_t n, PicSink *s)
 	size_t held;
 	if (!(cv.px = (uint16_t *)hold(s, cv.w, cv.h, 2, &held))) return -1;
 	memset(cv.px, 0xff, held);
-	cv.paint = (uint64_t)cv.w * cv.h * PICT_LAYERS + PICT_SLACK;
+	uint64_t frame = (uint64_t)cv.w * cv.h, most = frame * PICT_LAYERS, mine = frame + (uint64_t)n * PICT_PAINT;
+	cv.paint = (mine < most ? mine : most) + PICT_SLACK;
 	int rc = 0;
 	for (long ops = 0; ops < 4000000 && !r.bad; ops++) {
 		unsigned o;
