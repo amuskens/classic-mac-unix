@@ -539,6 +539,27 @@ restore_refused() {
     return 1
 }
 
+# The Mac ended unexpectedly: say why in one line that desk-app shows
+# ("APP unexpectedly quit: CAUSE"; docs/crash-handling.md "Crash
+# messages"), then macbox's own last lines for its Show Log. macbox's
+# output reaches the log through macbox-logcap at the other end of a pipe:
+# give it a moment to catch up with the crash line.
+crashed() {
+    case $st in
+    3|4|6|7|82)
+        for i in 1 2 3; do
+            grep -q '^macbox: crash: ' "$log" 2>/dev/null && break
+            sleep 1
+        done;;
+    esac
+    cause=$(macbox-crash-cause "$st" "$log" "$mpid") || cause="the Mac ended with status $st"
+    if [ "$st" = 1 ]; then echo "macbox-app: $id: $startapp could not start: $cause"
+    else echo "macbox-app: $id: $startapp unexpectedly quit: $cause"; fi
+    echo "macbox-app: $id: (macbox status $st; the Mac's last lines follow)"
+    grep '^macbox: ' "$log" 2>/dev/null | tail -n 12 | tr -d '\000-\010\013-\037\177' |
+        sed "s/^/macbox-app: $id: | /"
+}
+
 launch() {
     t0=$(cut -d' ' -f1 /proc/uptime)
     echo "macbox-app: $id: $app for $caller at uptime $t0"
@@ -587,17 +608,18 @@ launch() {
             fi
         fi
     fi
+    mpid=$(cat "/run/macbox/$id.pid" 2>/dev/null)
     # Force Quit explicitly stopped this launch. Keep unexpected SIGKILL
     # (including an out-of-memory kill) visible to the user.
     case $st in
     137)
         if [ -f "$claim/force-quit" ]; then echo "macbox-app: $id: stopped (Force Quit)"
-        else echo "macbox-app: $id: the Mac ended with status $st (see above)"; fi;;
+        else crashed; fi;;
     80) echo "macbox-app: $id: $startapp quit (or the Mac was shut down)";;
     0) echo "macbox-app: $id: the Mac restarted; not starting it again";;
     9) echo "macbox-app: $id: the sandbox refused to start the Mac (see above)";;
     143) echo "macbox-app: $id: stopped";;
-    *) echo "macbox-app: $id: the Mac ended with status $st (see above)";;
+    *) crashed;;
     esac
     # The launch's disk writes and PRAM go with it
     cleanup

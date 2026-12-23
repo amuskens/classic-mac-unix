@@ -212,6 +212,8 @@ extern void QdProbeDump(void);
 extern void OpenDocPrepare(void);
 extern bool SfEmulOp(uint16 opcode, M68kRegisters *r);		// sf_macbox.cpp: native file dialogs
 extern void SfIdlePoint(M68kRegisters *r);
+extern bool SysErrEmulOp(uint16 opcode, M68kRegisters *r);	// syserr_macbox.cpp: the Mac's system errors
+extern void SysErrIdlePoint(M68kRegisters *r);
 extern void SfPrepare(void);
 /*
  *  What the Mac's Gestalt says about the CPU and FPU, once, at the first
@@ -264,7 +266,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	if ((uint16)opcode >= M68K_EMUL_OP_MAX &&
 	    (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||
 	     PrintEmulOp((uint16)opcode, r) || OpenDocEmulOp((uint16)opcode, r) ||
-	     SfEmulOp((uint16)opcode, r))) {
+	     SfEmulOp((uint16)opcode, r) || SysErrEmulOp((uint16)opcode, r))) {
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -286,6 +288,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		if (desk_window_mode) DeskIdlePoint(r);
 		OpenDocIdlePoint(r);	// close requests have priority over documents
 		SfIdlePoint(r);
+		SysErrIdlePoint(r);
 		QdProbeIdlePoint(r);
 		GestaltReportIdlePoint(r);
 		if (nap_enabled) background_idle(r);
@@ -536,6 +539,7 @@ void MacboxQuit(int status)
 void QuitEmulator(void)
 {
 	fprintf(stderr, "macbox: fatal emulator error; exiting (exit %d)\n", MACBOX_EXIT_FATAL);
+	fprintf(stderr, "macbox: crash: kind=fatal\n");
 	MacboxQuit(MACBOX_EXIT_FATAL);
 }
 
@@ -1284,10 +1288,14 @@ static void sigirq_handler(int sig, siginfo_t *si, void *uc)
  *  (instruction set follows Basilisk II's NetBSD native handler)
  */
 
-static void dump_and_quit(greg_t *g, uint16 opcode)
+// VEC: the vector offset macbox could not deliver. The "crash:" line is
+// for macbox-crash-cause (docs/crash-handling.md "Crash messages").
+static void dump_and_quit(greg_t *g, uint16 opcode, uint16 vec)
 {
 	fprintf(stderr, "macbox: unhandled SIGILL opcode %04x at pc %08x sr %04x emulsr %04x\n",
 	        opcode, (unsigned)g[R_PC], (unsigned)g[R_PS], EmulatedSR);
+	fprintf(stderr, "macbox: crash: kind=exception vector=%d opcode=%04x pc=%08x\n",
+	        vec / 4, opcode, (unsigned)g[R_PC]);
 	for (int i = 0; i < 8; i++)
 		fprintf(stderr, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
 	VideoQuitFullScreen();
@@ -1309,7 +1317,7 @@ static void mac_deliver(greg_t *g, uint16 vec, uint32 frame_pc, uint16 opcode)
 	    handler >= RAMSize + ROMSize || a7 >= RAMSize || a7 < 0x100) {
 		fprintf(stderr, "macbox: cannot deliver Mac exception vector %02x for opcode %04x at %08x "
 		        "(handler %08x, a7 %08x)\n", vec, opcode, (unsigned)pc, (unsigned)handler, (unsigned)a7);
-		dump_and_quit(g, opcode);
+		dump_and_quit(g, opcode, vec);
 		return;
 	}
 	static unsigned count, repeats;
@@ -1318,7 +1326,7 @@ static void mac_deliver(greg_t *g, uint16 vec, uint32 frame_pc, uint16 opcode)
 	last_pc = pc;
 	if (repeats >= 1000) {		// the Mac handler keeps returning here
 		fprintf(stderr, "macbox: Mac exception handler did not get past %08x\n", (unsigned)pc);
-		dump_and_quit(g, opcode);
+		dump_and_quit(g, opcode, vec);
 		return;
 	}
 	if (++count <= 20)
@@ -1704,6 +1712,11 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 		sig == SIGBUS ? "SIGBUS" : "SIGSEGV", (unsigned)pc,
 		pc >= 0x80000000 ? "host" : "Mac", si->si_addr, (unsigned)g[R_PS], EmulatedSR);
 	write(2, buf, n);
+	// for macbox-crash-cause: si_code <= 0 is a kill() from another process
+	n = snprintf(buf, sizeof buf, "macbox: crash: kind=signal sig=%s pc=%08x addr=%08x in=%s%s\n",
+		sig == SIGBUS ? "BUS" : "SEGV", (unsigned)pc, (unsigned)(uintptr_t)si->si_addr,
+		pc >= 0x80000000 ? "host" : "mac", si->si_code <= 0 ? " sent=1" : "");
+	write(2, buf, n);
 	for (int i = 0; i < 8; i++) {
 		n = snprintf(buf, sizeof buf, "  d%d %08x   a%d %08x\n", i, (unsigned)g[R_D0 + i], i, (unsigned)g[R_A0 + i]);
 		write(2, buf, n);
@@ -1775,7 +1788,17 @@ static void sigfpe_handler(int, siginfo_t *si, void *context)
 			*p++ = "0123456789abcdef"[(v >> shift) & 15];
 	}
 	write(2, msg, sizeof msg - 1);
-	if (!vector) _exit(MACBOX_EXIT_EXCEPTION);
+	if (!vector) {
+		// for macbox-crash-cause (docs/crash-handling.md)
+		char line[] = "macbox: crash: kind=signal sig=FPE pc=00000000 addr=00000000\n";
+		char *at[2] = {strstr(line, "pc=") + 3, strstr(line, "addr=") + 5};
+		uint32 val[2] = {pc, addr};
+		for (int k = 0; k < 2; k++)
+			for (int shift = 28, i = 0; shift >= 0; shift -= 4, i++)
+				at[k][i] = "0123456789abcdef"[(val[k] >> shift) & 15];
+		write(2, line, sizeof line - 1);
+		_exit(MACBOX_EXIT_EXCEPTION);
+	}
 }
 
 // SIGTRAP: TRAP #15 (the Linux/m68k breakpoint trap) executed by Mac code
@@ -1794,7 +1817,8 @@ static void sigtrap_handler(int sig, siginfo_t *si, void *uc)
 		return;
 	}
 	char buf[128];
-	int n = snprintf(buf, sizeof buf, "macbox: SIGTRAP (code %d) at pc %08x\n", si->si_code, (unsigned)pc);
+	int n = snprintf(buf, sizeof buf, "macbox: SIGTRAP (code %d) at pc %08x\n"
+		"macbox: crash: kind=signal sig=TRAP pc=%08x\n", si->si_code, (unsigned)pc, (unsigned)pc);
 	write(2, buf, n);
 	VideoQuitFullScreen();
 	_exit(MACBOX_EXIT_TRAP);
@@ -1942,6 +1966,8 @@ static void sigabrt_handler(int sig, siginfo_t *si, void *uc)
 	int n = snprintf(buf, sizeof buf, "macbox: SIGABRT in %s thread, pc %08x sp %08x emulsr %04x\n",
 		pthread_equal(pthread_self(), emul_thread) ? "main (Mac)" : "helper",
 		(unsigned)g[R_PC], (unsigned)g[R_A7], EmulatedSR);
+	write(2, buf, n);
+	n = snprintf(buf, sizeof buf, "macbox: crash: kind=signal sig=ABRT pc=%08x\n", (unsigned)g[R_PC]);
 	write(2, buf, n);
 	uint32 *sp = (uint32 *)g[R_A7];
 	write(2, "  stack:", 8);
