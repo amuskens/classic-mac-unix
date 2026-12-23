@@ -1250,7 +1250,29 @@ static void test_reader(const char *pages)
 		{ "<p>It looks like you have JavaScript disabled, or your browser does not know it.</p><script src=a.js></script>", 1 },
 		{ "<p>Please enable cookies and JavaScript to go on to the shop.</p><script src=a.js></script>", 1 },
 		{ "<p>Please turn on JavaScript and load the page again to see the map.</p><script src=a.js></script>", 1 },
+		{ "<p>Try enabling JavaScript in the settings of your browser.</p><script src=a.js></script>", 1 },
+		{ "<p>JavaScript is unavailable in this browser, so the map cannot be drawn.</p><script src=a.js></script>", 1 },
+		{ "<p>JavaScript seems to be switched off. The map needs it.</p><script src=a.js></script>", 1 },
 	};
+	/* The words themselves, as docs/expedition.md lists them ("Pages
+	 * built by scripts"): each one asks, before or after the name. A
+	 * word added here or there belongs in both. */
+	static const char *const before[] = { "enable", "enabling", "require", "need", "turn on", "switch on", "activate", "without" };
+	static const char *const after[] = { "disabled", "enabled", "required", "needed", "not available", "unavailable", "turned off", "switched off" };
+	char says[120];
+	for (unsigned i = 0; i < sizeof before / sizeof before[0]; i++) {
+		snprintf(says, sizeof says, "this page will %s javascript here", before[i]);
+		CHECK(web_wants_scripts(says), "asks for scripts: %s", says);
+		snprintf(says, sizeof says, "javascript, they say. %s it is", before[i]);
+		CHECK(!web_wants_scripts(says), "the word after the name, in another sentence, does not: %s", says);
+	}
+	for (unsigned i = 0; i < sizeof after / sizeof after[0]; i++) {
+		snprintf(says, sizeof says, "javascript is %s here", after[i]);
+		CHECK(web_wants_scripts(says), "asks for scripts: %s", says);
+		snprintf(says, sizeof says, "%s is the door. javascript is a language", after[i]);
+		CHECK(!web_wants_scripts(says), "the word before the name, in another sentence, does not: %s", says);
+	}
+	CHECK(!web_wants_scripts("javascript is a language for scripts in pages"), "the name alone asks for nothing");
 	for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
 		web_parse(&d, "https://example.org/", "text/html", cases[i].page, strlen(cases[i].page), 1 << 20, &off);
 		CHECK(d.scripted == cases[i].scripted, "built by scripts or not: %s", cases[i].page);

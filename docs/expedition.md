@@ -206,12 +206,12 @@ scripts only if it has `<script>` or `<noscript>`, and then if
   or field (an empty page, "Loading..."); or
 - it is shorter than 600 characters and asks for JavaScript in so many
   words (English only): the name, and in the same sentence no more than
-  14 characters before it enable, require, need, turn on, switch on,
-  activate or without, or no more than 14 after it disabled, enabled,
-  required, needed, not available or turned off ("Please enable cookies
-  and JavaScript", "JavaScript must be enabled"). The two words somewhere
-  on the page are not enough: "You need a text editor to write
-  JavaScript" asks for nothing.
+  14 characters before it enable, enabling, require, need, turn on,
+  switch on, activate or without, or no more than 14 after it disabled,
+  enabled, required, needed, not available, unavailable, turned off or
+  switched off ("Please enable cookies and JavaScript", "JavaScript must
+  be enabled"). The two words somewhere on the page are not enough: "You
+  need a text editor to write JavaScript" asks for nothing.
 
 What a tag manager or a counter leaves in `<noscript>` is none of the
 page's words. A frame there, as anywhere, is shown as the link
@@ -305,7 +305,7 @@ not a blocker of advertising.
 | Local files | `file:///path` or a path in the address field, or a bookmark, for files in `~/Downloads/Expedition` and `/usr/share/doc`; a double-click in Finder or `deskweb FILE` for a file elsewhere, but no hidden file ([Local files](#local-files)). A page from the network cannot open a `file:` address, nor its `view-source:`, by a link or by a refresh. |
 | This computer | Addresses of this computer itself (`127.0.0.1`, `localhost`, `::1`) and link-local ones are refused, so that a page cannot reach programs that listen only here. Start Expedition with `EXPEDITION_LOCAL=1` to open pages you serve on this computer ([Where the helper connects](#where-the-helper-connects)). |
 | Pasting | Command-V pastes while Expedition's window is in front. Expedition copies and pastes plain text only. |
-| Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. |
+| Not there | JavaScript (scripts are neither fetched nor run), CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
 else that returns results as plain HTML. It is reached over plain HTTP, so
@@ -335,8 +335,11 @@ another site sent by pointing a picture of its own at a redirect. Each
 such redirect is one more run of the helper, at most five for one
 picture.
 
-Confined, `deskweb` reads no cookie and does not know where the jar is.
-With each fetch it tells the starter which of the three it is: with the
+Confined, `deskweb` cannot read the jar and never names it to the
+starter: it worked out the jar's place before it confined itself, to
+hand it to the starter as that was made, and Landlock gives it no rule
+for that folder. With each fetch it tells the starter which of the three
+it is: with the
 jar (a page, a form), with the jar for one host only (`-s`: a picture or
 sheet of the page's site), or without it. The starter adds `-j` with the
 jar's place, and `-s`, itself, and starts no helper for a request that
