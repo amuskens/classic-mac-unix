@@ -1,4 +1,4 @@
-From dce8de057fcef6b3d33a816db5ce8519b081ab1d Mon Sep 17 00:00:00 2001
+From 3314e0fd15d50c1125fadeedd9c2dc7b91897e96 Mon Sep 17 00:00:00 2001
 From: Anders Muskens <amuskens@me.com>
 Date: Wed, 23 Dec 2026 15:27:45 +0100
 Subject: [PATCH] m68k: Mac personality: pace the Mac's 60 Hz interrupt from
@@ -37,12 +37,12 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  arch/m68k/include/asm/processor.h   |  17 ++
  arch/m68k/include/asm/thread_info.h |   1 +
  arch/m68k/include/uapi/asm/macos.h  |  38 ++++
- arch/m68k/kernel/macos.c            | 334 +++++++++++++++++++++++++---
+ arch/m68k/kernel/macos.c            | 335 +++++++++++++++++++++++++---
  arch/m68k/kernel/process.c          |   5 +
  arch/m68k/kernel/signal.c           |   5 +
  arch/m68k/mac/via.c                 |   9 +
  include/uapi/linux/prctl.h          |   2 +
- 9 files changed, 376 insertions(+), 36 deletions(-)
+ 9 files changed, 377 insertions(+), 36 deletions(-)
 
 diff --git a/arch/m68k/Kconfig.cpu b/arch/m68k/Kconfig.cpu
 index 6c1b9068..c7642b90 100644
@@ -153,10 +153,15 @@ index 48e2c13e..1da07c0f 100644
  #define M68K_MACOS_CACR_VALUE	0x3111
  
 diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
-index 77756f11..aca79ec3 100644
+index 77756f11..c8993118 100644
 --- a/arch/m68k/kernel/macos.c
 +++ b/arch/m68k/kernel/macos.c
-@@ -50,6 +50,10 @@
+@@ -46,10 +46,15 @@
+ #include <linux/seq_file.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
++#include <linux/sched/task.h>
+ #include <linux/uaccess.h>
  #include <linux/capability.h>
  #include <linux/signal.h>
  #include <linux/preempt.h>
@@ -167,7 +172,7 @@ index 77756f11..aca79ec3 100644
  
  #include <asm/cacheflush.h>
  #include <asm/macos.h>
-@@ -670,41 +674,52 @@ static void mac_virq_count(struct m68k_macos_virq __user *v, bool virq)
+@@ -670,41 +675,52 @@ static void mac_virq_count(struct m68k_macos_virq __user *v, bool virq)
  	mac_count(virq ? &v->n_virq : &v->n_fallback);
  }
  
@@ -236,7 +241,7 @@ index 77756f11..aca79ec3 100644
  		periods = 1 + (over > 0 ? (u32)over : 0);
  		if (periods > t->macos_virq.max_periods) {
  			dropped = periods - t->macos_virq.max_periods;
-@@ -717,7 +732,7 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
+@@ -717,7 +733,7 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
  			u32 i, n = 0;
  
  			if (get_user(rest, &v->pace_rest) || rest >= per)
@@ -245,7 +250,7 @@ index 77756f11..aca79ec3 100644
  			/* ival <= 16 * per < 2^31 (mac_virq_ctl): no overflow */
  			for (i = 0; i < periods; i++) {
  				rest += ival;
-@@ -735,21 +750,23 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
+@@ -735,21 +751,23 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
  		    get_user(c_drop, &v->dropped) ||
  		    (t->macos_virq.wake &&
  		     get_user(wake, (u32 __user *)t->macos_virq.wake)))
@@ -282,7 +287,7 @@ index 77756f11..aca79ec3 100644
  
  	/*
  	 * Raise the flags.  Other threads OR their bits into the same word
-@@ -769,11 +786,12 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
+@@ -769,11 +787,12 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
  		pagefault_enable();
  		preempt_enable();
  		if (err)
@@ -297,7 +302,7 @@ index 77756f11..aca79ec3 100644
  	if (timer) {
  		if (put_user(c_signals + 1, &v->signals) ||
  		    put_user(c_over + periods - 1, &v->overruns) ||
-@@ -788,15 +806,255 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
+@@ -788,15 +807,255 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
  	} else if (put_user(vsr, &vcpu->sr)) {
  		goto segv;
  	}
@@ -557,7 +562,7 @@ index 77756f11..aca79ec3 100644
  	mac_virq_count(v, false);
  	return false;
  }
-@@ -813,6 +1071,7 @@ static int mac_virq_ctl(struct thread_struct *t, unsigned long arg3,
+@@ -813,6 +1072,7 @@ static int mac_virq_ctl(struct thread_struct *t, unsigned long arg3,
  		if (arg4)
  			return -EINVAL;
  		t->macos_virq.block = 0;
@@ -565,7 +570,7 @@ index 77756f11..aca79ec3 100644
  		return 0;
  	}
  	if ((arg3 & 3) || !arg4 || arg4 >= _NSIG ||
-@@ -886,6 +1145,7 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+@@ -886,6 +1146,7 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
  		t->macos_trap_lo = 0;
  		t->macos_trap_hi = 0;
  		t->macos_virq.block = 0;
@@ -573,7 +578,7 @@ index 77756f11..aca79ec3 100644
  		return 0;
  	case PR_M68K_MACOS_TRAPS:
  		/* [arg3, arg4): guest code; arg3 == arg4 == 0 turns it off */
-@@ -904,6 +1164,8 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+@@ -904,6 +1165,8 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
  		return m68k_macos_dirty(arg3, arg4, arg5);
  	case PR_M68K_MACOS_VIRQ:
  		return mac_virq_ctl(t, arg3, arg4, arg5);
