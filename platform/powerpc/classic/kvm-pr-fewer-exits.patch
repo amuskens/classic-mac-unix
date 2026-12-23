@@ -1,6 +1,35 @@
 --- a/arch/powerpc/include/asm/kvm_book3s.h
 +++ b/arch/powerpc/include/asm/kvm_book3s.h
-@@ -116,6 +116,8 @@
+@@ -43,11 +43,17 @@
+ #define VSID_POOL_SIZE	(SID_CONTEXTS * 16)
+ #endif
+ 
++/* Shadow PTEs are also hashed by the 1 MB region of their effective address. */
++#define HPTEG_REGION_SHIFT		20
++#define HPTEG_HASH_BITS_PTE_REGION	12
++#define HPTEG_HASH_NUM_PTE_REGION	(1 << HPTEG_HASH_BITS_PTE_REGION)
++
+ struct hpte_cache {
+ 	struct hlist_node list_pte;
+ 	struct hlist_node list_pte_long;
+ 	struct hlist_node list_vpte;
+ 	struct hlist_node list_vpte_long;
++	struct hlist_node list_pte_region;
+ #ifdef CONFIG_PPC_BOOK3S_64
+ 	struct hlist_node list_vpte_64k;
+ #endif
+@@ -106,6 +112,10 @@
+ 	u8 slb_shadow_max;
+ 	struct kvmppc_bat ibat[8];
+ 	struct kvmppc_bat dbat[8];
++	/* The BATs the shadow MMU agrees with, while bats_dirty is set */
++	struct kvmppc_bat synced_ibat[8];
++	struct kvmppc_bat synced_dbat[8];
++	bool bats_dirty;
+ 	u64 hid[6];
+ 	u64 gqr[8];
+ 	u32 thrm[3];
+@@ -116,6 +126,8 @@
  #ifdef CONFIG_PPC_BOOK3S_32
  	u32 vsid_pool[VSID_POOL_SIZE];
  	u32 vsid_next;
@@ -9,7 +38,15 @@
  #else
  	u64 proto_vsid_first;
  	u64 proto_vsid_max;
-@@ -147,6 +149,8 @@
+@@ -129,6 +141,7 @@
+ 	struct hlist_head hpte_hash_pte_long[HPTEG_HASH_NUM_PTE_LONG];
+ 	struct hlist_head hpte_hash_vpte[HPTEG_HASH_NUM_VPTE];
+ 	struct hlist_head hpte_hash_vpte_long[HPTEG_HASH_NUM_VPTE_LONG];
++	struct hlist_head hpte_hash_pte_region[HPTEG_HASH_NUM_PTE_REGION];
+ #ifdef CONFIG_PPC_BOOK3S_64
+ 	struct hlist_head hpte_hash_vpte_64k[HPTEG_HASH_NUM_VPTE_64K];
+ #endif
+@@ -147,6 +160,8 @@
  extern void kvmppc_mmu_pte_flush(struct kvm_vcpu *vcpu, ulong ea, ulong ea_mask);
  extern void kvmppc_mmu_pte_vflush(struct kvm_vcpu *vcpu, u64 vp, u64 vp_mask);
  extern void kvmppc_mmu_pte_pflush(struct kvm_vcpu *vcpu, ulong pa_start, ulong pa_end);
@@ -18,7 +55,7 @@
  extern void kvmppc_set_msr(struct kvm_vcpu *vcpu, u64 new_msr);
  extern void kvmppc_mmu_book3s_64_init(struct kvm_vcpu *vcpu);
  extern void kvmppc_mmu_book3s_32_init(struct kvm_vcpu *vcpu);
-@@ -157,6 +161,13 @@
+@@ -157,6 +172,13 @@
  extern int kvmppc_mmu_map_segment(struct kvm_vcpu *vcpu, ulong eaddr);
  extern void kvmppc_mmu_flush_segment(struct kvm_vcpu *vcpu, ulong eaddr, ulong seg_size);
  extern void kvmppc_mmu_flush_segments(struct kvm_vcpu *vcpu);
@@ -34,11 +71,12 @@
  extern long kvmppc_hv_find_lock_hpte(struct kvm *kvm, gva_t eaddr,
 --- a/arch/powerpc/kvm/book3s.h
 +++ b/arch/powerpc/kvm/book3s.h
-@@ -21,6 +21,7 @@
+@@ -21,6 +21,8 @@
  					int sprn, ulong spr_val);
  extern int kvmppc_core_emulate_mfspr_pr(struct kvm_vcpu *vcpu,
  					int sprn, ulong *spr_val);
 +extern bool kvmppc_inst_may_write_nvgpr_pr(struct kvm_vcpu *vcpu, u32 inst);
++extern void kvmppc_sync_bats(struct kvm_vcpu *vcpu);
  extern int kvmppc_book3s_init_pr(void);
  void kvmppc_book3s_exit_pr(void);
  extern int kvmppc_handle_exit_pr(struct kvm_vcpu *vcpu, unsigned int exit_nr);
@@ -157,7 +195,7 @@
  	htabmask = ((sdr1 & 0x1FF) << 16) | 0xFFC0;
 --- a/arch/powerpc/kvm/book3s_emulate.c
 +++ b/arch/powerpc/kvm/book3s_emulate.c
-@@ -648,6 +648,19 @@
+@@ -648,8 +648,65 @@
  		bat->pp = val & 3;
  		bat->raw = (bat->raw & 0x00000000ffffffffULL) | ((u64)val << 32);
  	}
@@ -176,37 +214,86 @@
 +		kvmppc_mmu_pte_flush_range(vcpu, first, first | ~bat->bepi_mask);
  }
  
++/* A BAT went from old to new: flush the old block, and the new one if it differs. */
++static void kvmppc_bat_changed(struct kvm_vcpu *vcpu,
++			       const struct kvmppc_bat *old,
++			       const struct kvmppc_bat *new)
++{
++	if (new->raw == old->raw)
++		return;
++	kvmppc_flush_bat(vcpu, old);
++	if (new->bepi != old->bepi || new->bepi_mask != old->bepi_mask ||
++	    (!old->vs && !old->vp))
++		kvmppc_flush_bat(vcpu, new);
++}
++
++/*
++ * Called before each guest entry. Guest BAT writes only mark the BATs
++ * dirty; here the shadow MMU catches up with the net change since it was
++ * last in sync. The Mac OS 9 nanokernel rewrites each BAT as upper 0,
++ * lower, upper in real mode when it switches address spaces, so one
++ * switch costs at most one flush of each block that really changed, and
++ * a switch that leaves a BAT as it was costs nothing for that BAT.
++ *
++ * While the guest runs with IR and DR off, nothing it does goes through
++ * a shadow mapping made under the BATs (real mode has its own segments),
++ * so the flush can wait until it turns translation on again. Every
++ * change to IR or DR exits to the host and comes back through here.
++ */
++void kvmppc_sync_bats(struct kvm_vcpu *vcpu)
++{
++	struct kvmppc_vcpu_book3s *vcpu3s = to_book3s(vcpu);
++	int i;
++
++	if (!vcpu3s->bats_dirty ||
++	    !(kvmppc_get_msr(vcpu) & (MSR_IR | MSR_DR)))
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(vcpu3s->ibat); i++) {
++		kvmppc_bat_changed(vcpu, &vcpu3s->synced_ibat[i],
++				   &vcpu3s->ibat[i]);
++		kvmppc_bat_changed(vcpu, &vcpu3s->synced_dbat[i],
++				   &vcpu3s->dbat[i]);
++	}
++	vcpu3s->bats_dirty = false;
++}
++
  static struct kvmppc_bat *kvmppc_find_bat(struct kvm_vcpu *vcpu, int sprn)
-@@ -700,12 +713,20 @@
+ {
+ 	struct kvmppc_vcpu_book3s *vcpu_book3s = to_book3s(vcpu);
+@@ -699,13 +756,24 @@
+ 	case SPRN_DBAT0U ... SPRN_DBAT3L:
  	case SPRN_DBAT4U ... SPRN_DBAT7L:
  	{
++		struct kvmppc_vcpu_book3s *vcpu3s = to_book3s(vcpu);
  		struct kvmppc_bat *bat = kvmppc_find_bat(vcpu, sprn);
-+		struct kvmppc_bat old = *bat;
  
++		/*
++		 * Remember what the shadow MMU agrees with, and leave the
++		 * flush to kvmppc_sync_bats at the next guest entry. Only
++		 * shadow mappings inside the old or the new block can
++		 * change, and segments are looked up without the BATs, so
++		 * they stay.
++		 */
++		if (!vcpu3s->bats_dirty) {
++			memcpy(vcpu3s->synced_ibat, vcpu3s->ibat,
++			       sizeof(vcpu3s->ibat));
++			memcpy(vcpu3s->synced_dbat, vcpu3s->dbat,
++			       sizeof(vcpu3s->dbat));
++			vcpu3s->bats_dirty = true;
++		}
  		kvmppc_set_bat(vcpu, bat, !(sprn % 2), (u32)spr_val);
 -		/* BAT writes happen so rarely that we're ok to flush
 -		 * everything here */
 -		kvmppc_mmu_pte_flush(vcpu, 0, 0);
 -		kvmppc_mmu_flush_segments(vcpu);
-+		if (bat->raw == old.raw)
-+			break;
-+		/*
-+		 * Only shadow mappings inside the old or the new block can
-+		 * change. Segments are looked up without the BATs, so they
-+		 * stay.
-+		 */
-+		kvmppc_flush_bat(vcpu, &old);
-+		if (bat->bepi != old.bepi || bat->bepi_mask != old.bepi_mask ||
-+		    (!old.vs && !old.vp))
-+			kvmppc_flush_bat(vcpu, bat);
  		break;
  	}
  	case SPRN_HID0:
-@@ -1056,6 +1077,49 @@
- u32 kvmppc_alignment_dsisr(struct kvm_vcpu *vcpu, unsigned int inst)
+@@ -1057,7 +1125,50 @@
  {
  	return make_dsisr(inst);
-+}
+ }
 +
 +/*
 + * A lightweight return to the guest keeps r14-r31 in the host registers,
@@ -219,7 +306,7 @@
 +	if (!IS_ENABLED(CONFIG_PPC_BOOK3S_32) ||
 +	    (vcpu->arch.hflags & BOOK3S_HFLAG_PAIRED_SINGLE))
 +		return true;
-+
+ 
 +	switch (get_op(inst)) {
 +	case 19:
 +		switch (get_xop(inst)) {
@@ -249,31 +336,76 @@
 +	}
 +
 +	return true;
- }
- 
++}
++
  ulong kvmppc_alignment_dar(struct kvm_vcpu *vcpu, unsigned int inst)
+ {
+ 	/*
 --- a/arch/powerpc/kvm/book3s_mmu_hpte.c
 +++ b/arch/powerpc/kvm/book3s_mmu_hpte.c
-@@ -311,6 +311,29 @@
+@@ -34,6 +34,11 @@
+ 		       HPTEG_HASH_BITS_PTE_LONG);
+ }
+ 
++static inline u64 kvmppc_mmu_hash_pte_region(u64 eaddr)
++{
++	return (eaddr >> HPTEG_REGION_SHIFT) & (HPTEG_HASH_NUM_PTE_REGION - 1);
++}
++
+ static inline u64 kvmppc_mmu_hash_vpte(u64 vpage)
+ {
+ 	return hash_64(vpage & 0xfffffffffULL, HPTEG_HASH_BITS_VPTE);
+@@ -71,6 +76,11 @@
+ 	hlist_add_head_rcu(&pte->list_pte_long,
+ 			   &vcpu3s->hpte_hash_pte_long[index]);
+ 
++	/* Add to ePTE region list */
++	index = kvmppc_mmu_hash_pte_region(pte->pte.eaddr);
++	hlist_add_head_rcu(&pte->list_pte_region,
++			   &vcpu3s->hpte_hash_pte_region[index]);
++
+ 	/* Add to vPTE list */
+ 	index = kvmppc_mmu_hash_vpte(pte->pte.vpage);
+ 	hlist_add_head_rcu(&pte->list_vpte, &vcpu3s->hpte_hash_vpte[index]);
+@@ -113,6 +123,7 @@
+ 	hlist_del_init_rcu(&pte->list_pte_long);
+ 	hlist_del_init_rcu(&pte->list_vpte);
+ 	hlist_del_init_rcu(&pte->list_vpte_long);
++	hlist_del_init_rcu(&pte->list_pte_region);
+ #ifdef CONFIG_PPC_BOOK3S_64
+ 	hlist_del_init_rcu(&pte->list_vpte_64k);
+ #endif
+@@ -311,6 +322,40 @@
  	rcu_read_unlock();
  }
  
-+/* Flush the shadow mappings of guest effective addresses ea_first..ea_last. */
++/*
++ * Flush the shadow mappings of guest effective addresses ea_first..ea_last.
++ * Only the region lists of the 1 MB regions in the range are walked, so
++ * the cost follows the number of cached pages in the range, not the size
++ * of the cache or of the range. A range of HPTEG_HASH_NUM_PTE_REGION
++ * regions or more walks every list once, which visits every entry once.
++ */
 +void kvmppc_mmu_pte_flush_range(struct kvm_vcpu *vcpu, ulong ea_first,
 +				ulong ea_last)
 +{
 +	struct kvmppc_vcpu_book3s *vcpu3s = to_book3s(vcpu);
++	ulong region = ea_first >> HPTEG_REGION_SHIFT;
++	ulong regions = (ea_last >> HPTEG_REGION_SHIFT) - region + 1;
 +	struct hpte_cache *pte;
-+	int i;
 +
 +	trace_kvm_book3s_mmu_flush("r", vcpu, ea_first, ea_last);
 +
++	if (regions > HPTEG_HASH_NUM_PTE_REGION)
++		regions = HPTEG_HASH_NUM_PTE_REGION;
++
 +	rcu_read_lock();
 +
-+	for (i = 0; i < HPTEG_HASH_NUM_VPTE_LONG; i++) {
-+		struct hlist_head *list = &vcpu3s->hpte_hash_vpte_long[i];
++	for (; regions; regions--, region++) {
++		struct hlist_head *list = &vcpu3s->hpte_hash_pte_region[
++			region & (HPTEG_HASH_NUM_PTE_REGION - 1)];
 +
-+		hlist_for_each_entry_rcu(pte, list, list_vpte_long)
++		hlist_for_each_entry_rcu(pte, list, list_pte_region)
 +			if (pte->pte.eaddr - ea_first <= ea_last - ea_first)
 +				invalidate_pte(vcpu, pte);
 +	}
@@ -284,6 +416,15 @@
  struct hpte_cache *kvmppc_mmu_hpte_cache_next(struct kvm_vcpu *vcpu)
  {
  	struct kvmppc_vcpu_book3s *vcpu3s = to_book3s(vcpu);
+@@ -355,6 +400,8 @@
+ 				  ARRAY_SIZE(vcpu3s->hpte_hash_vpte));
+ 	kvmppc_mmu_hpte_init_hash(vcpu3s->hpte_hash_vpte_long,
+ 				  ARRAY_SIZE(vcpu3s->hpte_hash_vpte_long));
++	kvmppc_mmu_hpte_init_hash(vcpu3s->hpte_hash_pte_region,
++				  ARRAY_SIZE(vcpu3s->hpte_hash_pte_region));
+ #ifdef CONFIG_PPC_BOOK3S_64
+ 	kvmppc_mmu_hpte_init_hash(vcpu3s->hpte_hash_vpte_64k,
+ 				  ARRAY_SIZE(vcpu3s->hpte_hash_vpte_64k));
 --- a/arch/powerpc/kvm/book3s_pr.c
 +++ b/arch/powerpc/kvm/book3s_pr.c
 @@ -508,6 +508,17 @@
@@ -316,3 +457,19 @@
  		break;
  	case EMULATE_AGAIN:
  		r = RESUME_GUEST;
+@@ -1436,6 +1450,7 @@
+ 		 * and if we really did time things so badly, then we just exit
+ 		 * again due to a host external interrupt.
+ 		 */
++		kvmppc_sync_bats(vcpu);
+ 		s = kvmppc_prepare_to_enter(vcpu);
+ 		if (s <= 0)
+ 			r = s;
+@@ -1824,6 +1839,7 @@
+ 	 * really did time things so badly, then we just exit again due to
+ 	 * a host external interrupt.
+ 	 */
++	kvmppc_sync_bats(vcpu);
+ 	ret = kvmppc_prepare_to_enter(vcpu);
+ 	if (ret <= 0)
+ 		goto out;
