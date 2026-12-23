@@ -86,12 +86,22 @@ local page left in the cache.
 
 Matching is bounded, because a few hundred bytes of selectors can ask for
 a great deal of work: each element may cost at most 20000 tests of a
-compound selector against it or the elements around it, and a page at
-most 4 million. An element past its share gets no more rules, and once a
-page has used its share the rest of it is shown without the sheets' rules
-(`style` attributes still count). With only descendant combinators left in a selector, the nearest
-ancestor that fits decides, so ordinary selectors never come near the
-bound.
+compound selector against it or the elements around it, and a page about
+4 million. A search through an attribute's text (`[a*=b]`, `[a~=b]`)
+counts for more, by the length of the text. An element past its share
+gets no more rules. Once a page has used its share, the rest of it gets
+only the rules of a single compound selector (`.menu`, `p.note`, `#nav`),
+which is what most rules that hide things are, and past twice the share
+none (`style` attributes still count).
+
+Two things keep ordinary pages well under the bound. Each element carries
+a small filter of the tags, ids and classes of the elements enclosing it,
+so a rule such as `.nav a` costs one test on a link that is not inside
+`.nav`, however deep the link is. And with only descendant combinators
+left in a selector, the nearest ancestor that fits decides. A page does
+reach the bound when many rules with enclosing parts nearly match
+thousands of deeply nested elements: 200 such rules on 4000 links nested
+40 deep, for example.
 
 ## Memory
 

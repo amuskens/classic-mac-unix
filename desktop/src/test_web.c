@@ -504,6 +504,65 @@ static void test_css_edges(const char *pics)
 		free(html);
 	}
 
+	/* Many rules about enclosing elements that are not there cost one
+	 * test each, not one for every enclosing element: a long ordinary
+	 * page keeps its rules to the end. */
+	{
+		size_t cap = 400 << 10, n = 0;
+		char *html = malloc(cap);
+		n += (size_t)snprintf(html + n, cap - n, "<style>");
+		for (int i = 0; i < 200; i++) n += (size_t)snprintf(html + n, cap - n, ".nav%d a{color:red}", i);
+		n += (size_t)snprintf(html + n, cap - n, ".hide{display:none} .wrap p.last{font-weight:bold}</style><div class=wrap>");
+		for (int i = 0; i < 12; i++) n += (size_t)snprintf(html + n, cap - n, "<div>");
+		for (int i = 0; i < 4000; i++) n += (size_t)snprintf(html + n, cap - n, "<a href=x>l</a> ");
+		n += (size_t)snprintf(html + n, cap - n, "<p class=hide>tail hidden</p><p class=last>tail shown</p>");
+		parse_str(&d, "http://example.test/", html, 4 << 20, &ws);
+		CHECK(!item_with(&d, "tail hidden"), "a long page keeps its rules to the end");
+		it = item_with(&d, "tail shown");
+		CHECK(it && it->style & WS_BOLD, "and those about what encloses");
+		web_doc_free(&d);
+
+		/* A page that does use up its share keeps the rules of one
+		 * compound: what they hide stays hidden. */
+		n = (size_t)snprintf(html, cap, "<style>");
+		for (int i = 0; i < 200; i++) n += (size_t)snprintf(html + n, cap - n, ".wrap a.k%d{color:red}", i % 7);
+		n += (size_t)snprintf(html + n, cap - n, ".hide{display:none}</style><div class=wrap>");
+		for (int i = 0; i < 40; i++) n += (size_t)snprintf(html + n, cap - n, "<div>");
+		for (int i = 0; i < 4000; i++) n += (size_t)snprintf(html + n, cap - n, "<a class=\"k0 k1 k2 k3 k4 k5 k6\" href=x>l</a> ");
+		n += (size_t)snprintf(html + n, cap - n, "<p class=hide>spent hidden</p><p>spent shown</p>");
+		clock_t t0 = clock();
+		parse_str(&d, "http://example.test/", html, 4 << 20, &ws);
+		double secs = (double)(clock() - t0) / CLOCKS_PER_SEC;
+		CHECK(secs < 3.0, "a page past its share took %.2f s", secs);
+		CHECK(!item_with(&d, "spent hidden") && item_with(&d, "spent shown"), "past its share, simple rules still hide");
+		web_doc_free(&d);
+
+		/* Searches through long attributes are paid for by their size. */
+		n = (size_t)snprintf(html, cap, "<style>");
+		for (int i = 0; i < 100; i++) {
+			n += (size_t)snprintf(html + n, cap - n, "span");
+			for (int k = 0; k < 30; k++)
+				n += (size_t)snprintf(html + n, cap - n, ":not([title*=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab%d])", k);
+			n += (size_t)snprintf(html + n, cap - n, "{color:red}");
+		}
+		n += (size_t)snprintf(html + n, cap - n, "[title*=needle]{font-weight:bold}</style>");
+		for (int i = 0; i < 40 && n + 4200 < cap; i++) {
+			n += (size_t)snprintf(html + n, cap - n, "<span title=\"");
+			memset(html + n, 'a', 4000);
+			n += 4000;
+			n += (size_t)snprintf(html + n, cap - n, "\">s</span>");
+		}
+		n += (size_t)snprintf(html + n, cap - n, "<p title=\"a needle here\">found</p>");
+		t0 = clock();
+		parse_str(&d, "http://example.test/", html, 4 << 20, &ws);
+		secs = (double)(clock() - t0) / CLOCKS_PER_SEC;
+		CHECK(secs < 2.0, "searches in long attributes took %.2f s", secs);
+		it = item_with(&d, "found");
+		CHECK(it && it->style & WS_BOLD, "[title*=needle] still matches");
+		web_doc_free(&d);
+		free(html);
+	}
+
 	/* The page's own sheets share one allowance: a quarter of the page's. */
 	{
 		size_t cap = 800 << 10, n = 0;

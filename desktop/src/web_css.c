@@ -55,10 +55,36 @@ typedef struct {
 
 enum { IMPORTS = 8, VALUE = 400, MAX_COMP = 8, NEST = 8 };
 /* Compounds tested against elements: at most this many for one element,
- * for all the rules about it, and for a whole page. A page past that is
- * shown with the rules matched so far and none for the rest. */
+ * for all the rules about it, and for a whole page. Past the page's share
+ * only rules of one compound are tried (they cost one test each, and most
+ * of what hides things is such a rule); past twice that, none. A test of
+ * [a*=b] or [a~=b] counts for more, by the text it has to go through. */
 enum { MATCH_ELEMENT = 20000 };
 #define MATCH_PAGE 4000000L
+
+/* What encloses an element, as a filter: a bit or two for each tag, id
+ * and class among them. A rule that asks for an enclosing element whose
+ * tag, id or class is in none of them is turned down by this alone, and
+ * most rules that do not apply are of that kind. */
+enum { FILTER_WORDS = 16 };
+typedef struct { uint32_t w[FILTER_WORDS]; } Filter;
+
+static inline void filter_add(Filter *f, uint32_t h)
+{
+	h *= 0x9e3779b1u;
+	f->w[h >> 28] |= 1u << (h >> 23 & 31);
+	f->w[h >> 9 & 15] |= 1u << (h >> 4 & 31);
+}
+
+static inline int filter_has(const Filter *f, uint32_t h)
+{
+	h *= 0x9e3779b1u;
+	return (f->w[h >> 28] >> (h >> 23 & 31) & 1) && (f->w[h >> 9 & 15] >> (h >> 4 & 31) & 1);
+}
+
+/* Tags, ids and classes are hashed apart: a tag's number is small. */
+#define F_TAG(t) ((uint32_t)(t) + 0x51ed270bu)
+#define F_ID(i) ((uint32_t)(i) ^ 0x2545f491u)
 
 struct CssSheet {
 	char *url;
@@ -1514,7 +1540,7 @@ static int word_in(const char *raw, int rawn, const char *w, size_t wn)
 
 /* 1 if the part holds for the element, 0 if not, -1 if that cannot be
  * told (a value test on an element whose values are gone). */
-static int x_ok(const CssSheet *s, const CssX *x, const CssNode *n, const CssAttr *a, int na)
+static int x_ok(const CssSheet *s, const CssX *x, const CssNode *n, const CssAttr *a, int na, int *work)
 {
 	switch (x->kind) {
 	case X_TAG: return n->tag == x->a;
@@ -1547,6 +1573,8 @@ static int x_ok(const CssSheet *s, const CssX *x, const CssNode *n, const CssAtt
 		const char *v = s->str + x->b, *r = a[i].raw;
 		size_t vn = strlen(v);
 		int rn = a[i].rawn;
+		/* a search through the value is paid for by its size */
+		if (work && (x->op == ATTR_WORD || x->op == ATTR_SUB) && (*work -= (int)((long)rn * (long)(vn + 1) / 256)) < 0) return 0;
 		switch (x->op) {
 		case ATTR_PRE: return (size_t)rn >= vn && !strncasecmp(r, v, vn);
 		case ATTR_SUF: return (size_t)rn >= vn && !strncasecmp(r + rn - vn, v, vn);
@@ -1564,7 +1592,7 @@ static int x_ok(const CssSheet *s, const CssX *x, const CssNode *n, const CssAtt
 
 /* Does the compound hold for the element? a: its attributes, if it is
  * the one being styled. */
-static int comp_ok(const CssSheet *s, const CssComp *k, const CssNode *n, const CssAttr *a, int na)
+static int comp_ok(const CssSheet *s, const CssComp *k, const CssNode *n, const CssAttr *a, int na, int *work)
 {
 	if (k->tag && k->tag != n->tag) return 0;
 	if (k->id && k->id != n->id) return 0;
@@ -1574,7 +1602,7 @@ static int comp_ok(const CssSheet *s, const CssComp *k, const CssNode *n, const 
 	unsigned need = 0, got = 0;
 	for (int i = 0; i < k->nx; i++) {
 		const CssX *x = &s->x[k->x + i];
-		int r = x_ok(s, x, n, a, na);
+		int r = x_ok(s, x, n, a, na, work);
 		if (x->role == R_REQ && r != 1) return 0;
 		if (x->role == R_NOT && r != 0) return 0;
 		if (x->role == R_ANY) {
@@ -1582,13 +1610,15 @@ static int comp_ok(const CssSheet *s, const CssComp *k, const CssNode *n, const 
 			if (r == 1) got |= 1u << x->group;
 		}
 	}
+	/* out of work in the middle of a search: not a match, whatever :not() made of it */
+	if (work && *work < 0) return 0;
 	return need == got;
 }
 
 /* comp_ok, counted against *work: 0 once that is spent. */
 static int comp_paid(const CssSheet *s, const CssComp *k, const CssNode *n, int *work)
 {
-	return --*work >= 0 && comp_ok(s, k, n, NULL, 0);
+	return --*work >= 0 && comp_ok(s, k, n, NULL, 0, work);
 }
 
 /* S[k-1] matched the element at `level` of the tree (sib -1), or the
@@ -1655,8 +1685,23 @@ static int width_ok(const CssRule *r, int width)
 	return (r->min_w < 0 || width >= r->min_w) && (r->max_w < 0 || width <= r->max_w);
 }
 
+/* Could what encloses the element hold all that the rule asks of its
+ * enclosing elements? Compounds reached by + or ~ stand beside one of
+ * them and are not in the filter. */
+static int filter_ok(const Filter *f, const CssComp *S, int ncomp)
+{
+	for (int j = 1; j < ncomp; j++) {
+		if (S[j - 1].comb != COMB_DESC && S[j - 1].comb != COMB_CHILD) continue;
+		if (S[j].tag && !filter_has(f, F_TAG(S[j].tag))) return 0;
+		if (S[j].id && !filter_has(f, F_ID(S[j].id))) return 0;
+		for (int i = 0; i < S[j].ncls; i++)
+			if (!filter_has(f, S[j].cls[i])) return 0;
+	}
+	return 1;
+}
+
 static void lookup(const CssCascade *c, int use, uint32_t key, const CssNode *node, const CssAttr *attrs, int na,
-		   const CssTree *t, CssStyle *out, int *work)
+		   const CssTree *t, const Filter *f, int simple, CssStyle *out, int *work)
 {
 	const CssSheet *s = c->use[use];
 	int lo = 0, hi = s->n_rule;
@@ -1669,7 +1714,8 @@ static void lookup(const CssCascade *c, int use, uint32_t key, const CssNode *no
 		const CssRule *r = &s->rule[s->key[i].rule];
 		const CssComp *S = &s->comp[r->comp];
 		--*work;
-		if (!width_ok(r, c->width) || !comp_ok(s, S, node, attrs, na) || !outer_ok(s, S, 1, r->ncomp, t, t->depth, -1, work)) continue;
+		if (r->ncomp > 1 && (simple || !filter_ok(f, S, r->ncomp))) continue;
+		if (!width_ok(r, c->width) || !comp_ok(s, S, node, attrs, na, work) || !outer_ok(s, S, 1, r->ncomp, t, t->depth, -1, work)) continue;
 		uint64_t order = (uint64_t)use << 20 | (s->key[i].rule & 0xfffff);
 		apply(c, s, &s->decl[r->decl], r->ndecl, (uint64_t)r->spec << 32 | order, out);
 	}
@@ -1677,19 +1723,28 @@ static void lookup(const CssCascade *c, int use, uint32_t key, const CssNode *no
 
 void css_match(CssCascade *c, const CssNode *node, const CssAttr *attrs, int na, const CssTree *t, CssStyle *out)
 {
-	if (c->spent >= MATCH_PAGE) return;
-	int work = MATCH_PAGE - c->spent < MATCH_ELEMENT ? (int)(MATCH_PAGE - c->spent) : MATCH_ELEMENT, had = work;
+	if (c->spent >= 2 * MATCH_PAGE) return;
+	int simple = c->spent >= MATCH_PAGE, work = MATCH_ELEMENT, had = work;
+	Filter f;
+	memset(&f, 0, sizeof f);
+	if (!simple)
+		for (int i = 0; i < t->depth; i++) {
+			const CssNode *a = &t->anc[i];
+			filter_add(&f, F_TAG(a->tag));
+			if (a->id) filter_add(&f, F_ID(a->id));
+			for (int k = 0; k < a->ncls; k++) filter_add(&f, a->cls[k]);
+		}
 	for (int u = 0; u < c->n; u++) {
 		const CssSheet *s = c->use[u];
 		if (!s || !s->n_rule) continue;
-		if (node->id) lookup(c, u, 3u << 30 | (node->id & KEY_MASK), node, attrs, na, t, out, &work);
+		if (node->id) lookup(c, u, 3u << 30 | (node->id & KEY_MASK), node, attrs, na, t, &f, simple, out, &work);
 		for (int i = 0; i < node->ncls; i++) {
 			int dup = 0;
 			for (int j = 0; j < i; j++) dup |= (node->cls[j] & KEY_MASK) == (node->cls[i] & KEY_MASK);
-			if (!dup) lookup(c, u, 2u << 30 | (node->cls[i] & KEY_MASK), node, attrs, na, t, out, &work);
+			if (!dup) lookup(c, u, 2u << 30 | (node->cls[i] & KEY_MASK), node, attrs, na, t, &f, simple, out, &work);
 		}
-		lookup(c, u, 1u << 30 | node->tag, node, attrs, na, t, out, &work);
-		lookup(c, u, 0, node, attrs, na, t, out, &work);
+		lookup(c, u, 1u << 30 | node->tag, node, attrs, na, t, &f, simple, out, &work);
+		lookup(c, u, 0, node, attrs, na, t, &f, simple, out, &work);
 	}
 	c->spent += had - (work > 0 ? work : 0);
 }
