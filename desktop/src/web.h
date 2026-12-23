@@ -138,6 +138,7 @@ typedef struct {
 	uint32_t need[8];	/* pool strings: style sheets the page names that are not at hand */
 	int n_need;
 	int sheets;		/* style sheets that were used */
+	int width_lo, width_hi;	/* the window widths at which the sheets read the same (web_css.h) */
 	uint8_t bg;		/* the page's background, a palette entry */
 	int kind;		/* web_content_kind of the reply */
 	int partial;		/* the page was longer than the memory allowed */
@@ -183,13 +184,16 @@ int web_html_selfcheck(void);
 
 typedef struct {
 	int32_t y;		/* top, from the top of the page */
-	int16_t x, w, h, asc;
-	uint32_t item, text, len;
+	int16_t x, w, h, asc;	/* asc < 0: a row's or a cell's background */
+	uint32_t item, text, len;	/* a background: its height in full (h stops at 32767), and its frame */
 } WebFrag;
+
+/* How tall a fragment is: a background may be taller than h holds. */
+static inline int32_t web_frag_h(const WebFrag *f) { return f->asc < 0 ? (int32_t)f->text : f->h; }
 
 typedef struct {
 	int32_t y;
-	int16_t h;
+	int32_t h;		/* a table's row is one line, and may be very tall */
 	uint32_t first;		/* its first WebFrag */
 } WebLine;
 
@@ -227,9 +231,9 @@ void web_field_draw(const WebLayout *l, Surface *s, Rect r, const char *text, in
 		    int focus, int caret, int first, int select_all);
 int web_field_hit(const WebLayout *l, Rect r, const char *text, int password, int first, int x);
 int web_field_scroll(const WebLayout *l, Rect r, const char *text, int password, int caret, int first);
-/* Where the text between two offsets in the pool is set, on the lines
- * between page heights y0 and y1: up to max rectangles in page
- * coordinates. */
+/* Where the text between two offsets in the pool is set, in the pieces
+ * that reach between page heights y0 and y1: up to max rectangles in
+ * page coordinates. */
 int web_layout_range(const WebLayout *l, const WebDoc *d, uint32_t from, uint32_t to, int y0, int y1, Rect *out, int max);
 /* The offset in the pool of the text nearest a point of the page, or -1. */
 long web_layout_text_at(const WebLayout *l, const WebDoc *d, int x, int y);
@@ -306,7 +310,9 @@ enum {
 
 void web_init(Web *w, long budget);
 void web_close(Web *w);
-void web_resize(Web *w, int width, int height);
+/* The window's new size. Returns WEB_IMAGES if the page was read again
+ * for its @media rules (it may want other sheets and pictures now). */
+int web_resize(Web *w, int width, int height);
 void web_draw(Web *w, Surface *s);
 /* Only the status line; returns what to present. */
 Rect web_draw_status(const Web *w, Surface *s);

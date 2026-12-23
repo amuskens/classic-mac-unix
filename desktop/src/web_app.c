@@ -73,16 +73,33 @@ static int config_path(char *path, size_t size, const char *name)
 	return 0;
 }
 
+/* The bookmarks file was not read whole (too large, or memory ran
+ * out): it is not written over, or what was not read would be lost. */
+static int bookmarks_part;
+enum { BOOKMARKS_MAX = 256 << 10 };
+
 static void load_bookmarks(void)
 {
 	char path[512];
 	if (config_path(path, sizeof path, "bookmarks")) return;
 	FILE *f = fopen(path, "r");
 	if (!f) return;
-	char *buf = malloc(65536);
-	size_t n = buf ? fread(buf, 1, 65535, f) : 0;
+	size_t cap = 4096, n = 0;
+	char *buf = malloc(cap);
+	while (buf) {
+		if (n == cap) {
+			char *p = cap > BOOKMARKS_MAX ? NULL : realloc(buf, cap * 2);
+			if (!p) break;
+			buf = p;
+			cap *= 2;
+		}
+		size_t got = fread(buf + n, 1, cap - n, f);
+		if (!got) break;
+		n += got;
+	}
+	if (!buf || n > BOOKMARKS_MAX || !feof(f)) bookmarks_part = 1;
 	fclose(f);
-	if (buf) web_set_bookmarks(&web, buf, n);
+	if (buf) web_set_bookmarks(&web, buf, n > BOOKMARKS_MAX ? BOOKMARKS_MAX : n);
 	free(buf);
 }
 
@@ -90,6 +107,10 @@ static void load_bookmarks(void)
 static void save_bookmarks(void)
 {
 	char path[512], tmp[540];
+	if (bookmarks_part) {
+		web_set_status(&web, "The bookmarks file is too large to be written again: the change lasts until Expedition quits.");
+		return;
+	}
 	if (config_path(path, sizeof path, "bookmarks")) return;
 	snprintf(tmp, sizeof tmp, "%s.new", path);
 	FILE *f = fopen(tmp, "w");
@@ -350,12 +371,10 @@ int desk_web_main(int argc, char **argv)
 		if (e != 1) continue;
 		if (ev.kind == DESK_EV_RESIZE) {
 			surface_init(s, s->pix, ev.x, ev.y, s->stride);
-			web_resize(&web, ev.x, ev.y);
-			flags = WEB_REDRAW;
+			flags = WEB_REDRAW | web_resize(&web, ev.x, ev.y);
 		} else if (ev.kind == DESK_EV_APPEARANCE) {
 			/* The font may have changed, and the lines with it. */
-			web_resize(&web, web.w, web.h);
-			flags = WEB_REDRAW;
+			flags = WEB_REDRAW | web_resize(&web, web.w, web.h);
 		} else flags = web_event(&web, s, &ev, &damage);
 	}
 }
