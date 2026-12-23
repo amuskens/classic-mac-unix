@@ -200,10 +200,28 @@ and its last field is `uc_sigmask`. The 8-byte Mac frame written at A7-8 would
 overwrite the saved signal mask, and `rt_sigreturn` would then block whatever
 signals the SR/PC/vector bits happen to name. More generally, every macbox
 signal handler should use a sigaltstack, so that kernel signal frames (684 bytes
-or more) never land on the Mac's own stack. A kernel-side timer source (an hrtimer that sets pending bits
-plus `TIF_NOTIFY_RESUME`) is possible later, but it needs a "running Mac code"
-flag in the block, because the macbox's own C code must not be interrupted by
-Mac IRQs.
+or more) never land on the Mac's own stack. Since patch 0150 the
+kernel can do this handler's work itself, without the signal frame, where
+the result is the same (section 2.9).
+
+**The kernel tick and the Mac's 60.15 Hz.** m68k has no high-resolution
+timers, so the macbox's 60.15 Hz timer (the tick signal's POSIX timer, or
+the tick thread's absolute sleep) fires at the first kernel tick after its
+deadline. At HZ=100 that is 0 to 10 ms late. The portable kernel ticks at
+60 Hz (patch 0160, [performance-030.md](performance-030.md#a-60-hz-kernel-tick)),
+and there the Mac's interrupt comes once per kernel tick, up to 16.7 ms
+late. Linux also raises a periodic timer's interval to the clock's
+resolution (`hrtimer_forward`), here one jiffy: the tick signal's 16.625 ms
+timer runs every 16.667 ms, and paying one Mac period per expiry ran the
+Mac's Ticks at 60.00 a second (measured in QEMU: 60.01). macbox therefore
+arms the timer at the interval the kernel will run (`clock_getres`) and
+pays each expiry with the Mac periods it covers, carrying the remainder
+(`TickInterval`, `tick_clock.h`): one expiry in about 400 pays two. Ticks
+must keep coming from the clock this way; counting kernel ticks would run
+the Mac's clock 0.25% slow. The same holds for a kernel-side source (a
+virtual IRQ from the tick interrupt): it has to count Mac periods from the
+VIA clock, not from jiffies. The tick thread (`MACBOX_TICK_SIGNAL=0`)
+sleeps to absolute deadlines one period apart and was never affected.
 
 ### 2.7 Cache instructions (`M68K_MACOS_F_CACHE`)
 
@@ -284,6 +302,100 @@ call from there. What it does stop is a stray or hostile `TRAP #0` inside Mac
 code reaching the kernel directly. Real confinement needs the guest in its own
 address space (or a seccomp filter plus a host-code layout the guest cannot
 reach), which is future work (section 11).
+
+### 2.9 Interrupts without a signal frame (`PR_M68K_MACOS_VIRQ`, patch 0150)
+
+```c
+prctl(PR_M68K_MACOS, PR_M68K_MACOS_VIRQ, &virq, SIG_IRQ, 0);   /* 0, 0: off */
+```
+
+macbox's 60 Hz interrupt is a POSIX timer signal (`SIG_IRQ`) to the Mac
+thread, and its other sources (the Time Manager thread, input, sound) tgkill
+the same signal. The handler, `sigirq_handler`, does little: it counts the
+timer periods, raises `InterruptFlags` and, at virtual IPL 0 with A7 in Mac
+RAM, pushes the level-1 autovector frame `{SR, PC, $0064}` and continues at
+the Mac's vector `$64`. On a 68030 the signal frame around that work costs
+more than the work: `setup_rt_frame` with `fsave`/`fmovem`, a 684-byte frame,
+the trampoline, `rt_sigreturn` and the FPU restore.
+
+With `PR_M68K_MACOS_VIRQ`, `do_signal()` passes that one signal to
+`m68k_macos_virq()` (`macos.c`) once `get_signal()` has dequeued it. If the
+handler's whole effect can be reproduced there, the kernel does it with user
+accesses only and the signal is consumed. Otherwise the function returns
+false and the signal goes to the handler, unchanged. The handler is the
+reference and the fallback:
+
+| the kernel takes the signal only if | otherwise (to the handler) |
+|---|---|
+| no system call is returning (`orig_d0 < 0`) | EINTR and restart rules, and the pause that holds `SIG_IRQ` (`wait_for_input`), stay the handler's |
+| real SR user mode, no trace; frame format $0, no `stkadj` | a bus error frame, ptrace |
+| `virq.inhibit` is 0 (macbox sets it while `tick_inhibit` holds the tick during the Mac's reset) | the handler counts the tick without raising a flag |
+| the task is not ptraced | a debugger sees the handler's signal frame |
+| virtual SR: S set, T clear, **IPL 0** | at IPL 1-7 the handler only posts; the kernel takes the pending level at the next IPL drop (section 2.6) |
+| `8 <= A7 < virq.stack_limit` (macbox: `RAMSize`) | A7 on the signal stack or the host stack |
+| the flags word, after a timer signal's bits, is not 0 | |
+| `vbr[$64/4]` is a nonzero even address | |
+| every read and the 8-byte frame push succeed | nothing is committed before the push |
+
+What it then does, in the handler's order:
+
+1. For a timer signal (`si_code == SI_TIMER`): `n = min(1 + si_overrun,
+   max_periods)` expiries, paced into periods (below), and `signals += 1`, `overruns += n - 1`, `dropped +=` the
+   rest, `heartbeat += n`, `periods += n` in the block (macbox's own
+   `tick_signals`, `tick_heartbeat`, `signal_periods`, ... now live in it);
+   `*intflags |= timer_bits`; `vcpu.pending = 1 << 1`; the wake word
+   (macbox's `sound_waiting`) is set to 0 if it was not.
+2. The frame at A7 - 8 with SR = live CCR | `vcpu.sr`, `vcpu.sr |= S | IPL 1`,
+   PC = the vector.
+
+Pacing. A 60 Hz kernel (the portable 68030 build, "A 60 Hz kernel tick" in
+[performance-030.md](performance-030.md)) runs the timer at its jiffy,
+16.667 ms, not the Mac's 16.625 ms period, and macbox pays each expiry with
+the periods it covers (`TickInterval`, `tick_clock.h`). macbox puts the
+period and the interval in `pace_period` and `pace_interval`, and the
+remainder in `pace_rest`, which the handler and the kernel both carry, so
+the Mac's Ticks run at 60.15 a second whichever path takes the signal. Equal
+values (or 0) mean one period an expiry (HZ=100); `PR_M68K_MACOS_VIRQ`
+refuses an interval below the period or above 16 periods, and a remainder
+not below the period sends the signal to the handler.
+
+The OR into the flags word is done with preemption and page faults off,
+because macbox's other threads OR their bits into the same word. A fault on
+a write after the frame push (a block the process unmapped) is SIGSEGV, as in
+`mac_fast`.
+
+Unchanged: the POSIX timer and its overrun count, the wake-up of a sleeping
+Mac thread (the signal is still sent), the holds that block `SIG_IRQ` for an
+idle pause. Only the delivery changed, and only where it is exact. The Time
+Manager thread still tgkills the Mac thread (about 9 per second, two context
+switches each); its signal is then taken here as well. Moving the Time
+Manager deadline into the kernel, so that this thread never wakes, is left
+for later.
+
+Counters: `n_virq` (taken here) and `n_fallback` (left to the handler) in the
+block; macbox prints them on SIGUSR2 (`virq: SIG_IRQ taken by the kernel ...`).
+
+Off switches: `MACBOX_VIRQ=0`, `/etc/macbox/no-virq`, or the boot word
+`nomacvirq` (macbox-start, macbox-run and macbox-app turn it into
+`MACBOX_VIRQ=0`). A kernel without 0150 answers `EINVAL` and macbox keeps the
+handler. The registration is per thread, cleared by DISABLE, exec and
+`CLONE_VM`, and must happen before macbox locks its seccomp filter.
+
+Tests: `tools/speed/virq-test.c` (host: the kernel's rule against the
+handler's over 995,328 combinations of IPL, S, A7, flags, timer and overrun,
+system call, frame format, trace, vector, inhibit, wake, pacing (none, the
+60 Hz kernel's, 1.5 periods an expiry) and remainder, plus 100 s of 60 Hz
+expiries giving 6015 periods; the kernel either
+leaves the state untouched or ends in the handler's state);
+`personality_test` "virtual interrupts without a signal" (a busy loop gets
+60 periods/s from the kernel; at IPL 1 none arrive and every signal goes to
+the handler; A7 outside the limit and a system call in progress go to the
+handler; `inhibit` sends every signal to the handler; with A7 in a
+`PROT_NONE` page the frame push faults and nothing is committed; a signal
+from another process with a bit in a shared flags word is taken without a
+period; with pacing at 1.5 periods an expiry both paths keep the shared
+remainder; bad pacing is refused; the wake word is cleared; off restores the
+handler).
 
 ## 3. 68030 and 68040 details
 

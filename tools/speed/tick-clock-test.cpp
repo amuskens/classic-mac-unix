@@ -2,6 +2,7 @@
 #include "../../macbox/basilisk/tick_clock.h"
 #include "../../macbox/basilisk/background.h"
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
@@ -209,6 +210,86 @@ int main()
 		t.elapsed = false; // MACBOX_ELAPSED_TICKS=0
 		t.post(6);
 		assert(t.vbl_services() == 1 && t.take() == 1);
+	}
+
+	// The tick signal: one signal pays its expiry and the overruns. Only
+	// a held pause counts them as slept; a busy Mac that took the
+	// signal late gets one VBL service, as with ticks posted one by one.
+	{
+		TickSignalCount on_time(0, false), late(4, false), pause(5, true), short_pause(0, true);
+		assert(on_time.periods == 1 && !on_time.slept && !on_time.dropped);
+		assert(late.periods == 5 && !late.slept);
+		assert(pause.periods == 6 && pause.slept == 5);
+		assert(short_pause.periods == 1 && !short_pause.slept);
+		TickSignalCount bad(-3, false);	// never fewer than the expiry itself
+		assert(bad.periods == 1);
+
+		// A 60 Hz kernel runs the timer at its jiffy (16.667 ms), longer
+		// than the period: an hour of expiries pays an hour of periods.
+		TickInterval hz60, hz100;
+		hz60.init(16625000, 16666667);
+		hz100.init(16625000, 10000000);
+		assert(hz60.rounded() && hz60.interval == 16666667 && !hz100.rounded());
+		assert(hz100.periods(1) == 1 && hz100.periods(7) == 7);
+		uint64_t paid = 0;
+		for (int i = 0; i < 60 * 3600; ++i) {
+			TickSignalCount c(0, false);
+			c.pace(hz60);
+			assert(c.periods == 1 || c.periods == 2);
+			paid += c.periods;
+		}
+		// 3600 s / 16.625 ms = 216541.35: the remainder carries over
+		assert(paid == 216541);
+		// Overruns and a held pause are paced the same way
+		TickInterval iv;
+		iv.init(16625000, 16666667);
+		TickSignalCount held(59, true);		// 60 expiries, the cap
+		held.pace(iv);
+		assert(held.periods == 60 && held.slept == 59);
+		for (int i = 0; i < 338; ++i)		// 398 expiries so far
+			assert(iv.periods(1) == 1);
+		TickSignalCount crossing(1, false);	// the 399th crosses a period
+		crossing.pace(iv);
+		assert(crossing.periods == 3 && crossing.slept == 0);
+		TickSignalCount one(0, true);		// a pause that took one expiry
+		iv.init(16625000, 16666667);
+		one.pace(iv);
+		assert(one.periods == 1 && one.slept == 0);
+		// More than a second behind (a stopped process): a second is paid
+		TickSignalCount stall(3600 * 60, true);
+		assert(stall.periods == 60 && stall.slept == 59 && stall.dropped == 3600 * 60 + 1 - 60);
+
+		PendingTicks t;
+		t.fold(on_time.periods, on_time.slept);
+		assert(t.vbl_services() == 1 && t.take() == 1);
+		t.fold(late.periods, late.slept);
+		t.fold(on_time.periods, on_time.slept);
+		assert(t.vbl_services() == 1 && t.take() == 6);
+		t.fold(pause.periods, pause.slept);	// as the shared pause, post(6)
+		assert(t.vbl_services() == 6 && t.take() == 6);
+		t.post();			// a restored interrupt beside a signal
+		t.fold(0, 0);
+		assert(t.vbl_services() == 1 && t.take() == 1);
+	}
+
+	// Ticks follow the clock: whatever pattern the signals arrive in,
+	// the Mac is paid one period per expiry the kernel counted.
+	{
+		PendingTicks t;
+		uint32_t ticks = 0, expiries = 0;
+		srand(7);
+		for (int i = 0; i < 100000; ++i) {
+			int overrun = rand() % 9 == 0 ? rand() % 7 : 0;
+			TickSignalCount c(overrun, rand() % 5 == 0);
+			expiries += 1 + overrun;
+			t.fold(c.periods, c.slept);
+			if (rand() % 3 == 0) {
+				t.vbl_services();
+				ticks += t.take();
+			}
+		}
+		ticks += t.take();
+		assert(ticks == expiries);
 	}
 
 	for (bool elapsed : { true, false }) {

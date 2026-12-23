@@ -251,6 +251,45 @@ before starting another window. It resumes at the first deferred window.
 Background windows have separate limits. See the [Phase 2 tests](phase2.md)
 for measurements and the manual switch.
 
+**Quiet front Mac.** The interval is never shorter than a budget of 1.5 to
+2 times the window's poll cost. So on a slow machine desk takes a fixed
+share of the CPU, whatever a poll costs. On the Snow SE/30 model it was
+about 20% while Speedometer ran in a visible window, and Mac code got 9%
+(`out/snow-bench/quiet-front/`). A faster or cheaper poll only means more
+polls in the same share. macbox therefore tells desk when Mac OS is
+computing: its tick thread sends `DESK_BUSY` 1 once the Mac has not
+reached a task-level idle point (the SynchIdleTime EMUL_OP) for 30 ticks
+(half a second), and the Mac thread sends 0 at the next idle point.
+Only changes are sent. Start-up, before the first idle point, and the
+idle waits do not count as busy. While the front Mac is busy, has had no
+input for 2 s, and no mouse button is down, desk polls it every 25 poll
+costs, kept between 1 and 2 s. It runs the rotating audit every 5 s
+instead of every 300 ms. Several things return it to the usual schedule
+at once:
+- input (motion asks for a poll in 10 ms as before);
+- the Mac's next idle point, so a finished computation shows at once;
+- two complete polls in a row that each change a quarter of the window
+  or more (video or animation in a loop that never idles).
+
+A progress bar or counter in a busy Mac is updated once or twice a
+second.
+
+On the Snow SE/30 model (16 MB, CPU-only Speedometer 4.02, three tests
+each, `out/snow-bench/quiet-front-impl/`), the CPU score with the window
+visible went from 0.026 on main (0.025 with the switch off) to 0.038 to
+0.039, +47%. desk's share went from 20.6% to 6.1%, and Mac code from 8.9%
+to 13.2% of the cycles. Minimised, the score stayed at 0.046 to 0.047.
+These figures are emulated time, not a measurement of a real SE/30. On
+the Quadra the earlier runs put desk at about 15 polls a second during a
+visible CPU test; the expected gain there is 6 to 9%, not measured yet
+([test plan](quiet-front-test-plan.md)).
+
+To turn this off, create `/etc/desk/no-quiet-front` or start desk
+with `DESK_NO_QUIET_FRONT` set. desk reads the file at start and again, at
+most once a second, when a Mac reports that it is busy, so the switch
+applies from the next busy Mac without a restart. With `-v`, desk logs each
+report (`mac TITLE: busy` and `idle again`).
+
 **Screen size.** A Mac's screen size is fixed when it boots (Basilisk offers
 the modes, the Mac chooses at startup and in the Monitors control panel). The
 window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,
@@ -917,7 +956,7 @@ Keyboard Shortcuts) lists them in a window.
 | Go back and forward | Command-[ and Command-], or the toolbar arrows. Each window keeps its own history. |
 | New window, new folder | Command-N opens a Finder window. Command-Shift-N makes a folder and renames it. Command-Option-N makes a folder and moves the selection into it. |
 | Rename, close | Return renames. Command-W closes. Command-Option-W closes every Finder window. |
-| Quick Look | Space or Command-Y previews the selection: text, PPM/PGM and GIF pictures, and otherwise a large icon with the item's details. Arrow keys step through the folder; Space or Escape closes the preview. |
+| Quick Look | Space or Command-Y previews the selection: text, the pictures [Preview](preview.md) reads (PNG, JPEG, GIF, BMP, TIFF, PICT and others), the text of RTF, Word and OpenDocument files, the first page of a PDF, and otherwise a large icon with the item's details. A picture or document is read in a child process and replaces the details when it is ready. Arrow keys step through the folder; Space or Escape closes the preview. |
 | Inspect or find | Command-I with no selection inspects the folder. For files, Command-I shows size, modified time, Unix mode and owner. Command-F opens the Search window: results update as you type, from the index `deskindex` keeps of Home, the applications and local volumes. Choose This Mac, Home or the current folder, and filter by kind and date. Return opens a result, Command-R shows it in its folder, Space previews it. See [Finder search](search.md). |
 | Recents | Go > Recents (Command-Shift-F) lists the last 30 documents opened from Finder, newest first. |
 | Select items | Type the start of a name. Tab and Shift-Tab step alphabetically. Arrow keys move. Shift-click extends a range in list view, Command-click toggles, Command-A selects all, Escape clears. Drag across empty space for a selection rectangle. |
@@ -975,7 +1014,8 @@ Select a document and press **Command-I**. Choose **Open with** and
 **Save** to change the default for all files of the indicated type.
 Choose **Automatic** to clear that choice. Escape or Cancel leaves the
 previous choice in effect. The menu includes the native read-only Text
-Viewer, installed Mac applications and application aliases in Applications.
+Viewer and [Preview](preview.md), installed Mac applications and
+application aliases in Applications.
 Some classic programs do not accept Open Documents Apple events.
 
 Finder stores choices in the user's `~/.finder-open` directory. A classic
@@ -990,7 +1030,9 @@ Archives, disk images and applications retain their own launch actions.
   The QuickTime system extension alone does not install a player. Finder
   reports a missing player and lets you select another one in Get Info.
 * Shared text documents (`TEXT`, `.txt`, `.text`) normally use SimpleText.
-  Other small files open in Text Viewer, which shows the first 16 KiB.
+  Pictures, word processor documents and PDFs that [Preview](preview.md)
+  can read open in Preview, whatever their size. Other small files open in Text Viewer, which shows the
+  first 16 KiB.
   Finder never executes a Linux file as a document handler.
 * Mac applications see files in **Mac** directly. A document from outside
   this share is copied with its forks into **Mac > Imports**. An unchanged
@@ -1040,9 +1082,10 @@ resources and uses a smaller, monochrome or generic icon when necessary.
 It copies the complete fork regardless of the formats it can display.
 
 Finder and the Dock use the System 7 generic application icon (the hand
-and pencil, resource −3996) for MacBox profiles, installed launchers and
-Mac applications without their own artwork. Finder aliases keep their
-arrow. Choosing an application to open a document leaves the document
+and pencil, resource −3996) for any MacBox profile, installed launcher or
+Mac application that has no artwork of its own. Profiles get their
+application's artwork from the disk builder (below). Finder aliases keep
+their arrow. Choosing an application to open a document leaves the document
 icon unchanged.
 
 The disk builder extracts this icon from the supplied System suitcase
@@ -1052,6 +1095,29 @@ When the artwork is unavailable Finder draws its own hand and pencil.
 Run `python3 tools/desktop/finder-app-icons-test.py out/app-icon/quadra`
 to check Finder, the Dock, an alias and a document on the prepared color
 image with the three built-in profiles.
+
+A profile's application lives on the frozen app base, which Linux does
+not mount outside the `finder-hfs` demo. The disk builder therefore runs
+`scripts/profile-icons.py` on APPBASE, which saves the Finder information
+and icon family of every application in the base's System Folder. Each
+profile whose `disk` is the app base then gets those of its `startupapp`
+as `/etc/macbox/apps/.finf/PROFILE` and `.rsrc/PROFILE`, the same
+sidecars an installed launcher gets. Finder and the Dock show the
+application's own icon from them, for SimpleText, Photoshop, Speedometer
+or any other profile. A profile without a startup application, such as
+OpenTransport, or whose startup application is not on the base, keeps
+the generic icon. Like the Finder itself, the script skips compressed
+resources: System 7.5's SimpleText keeps only its small black-and-white
+icon uncompressed, so it appears enlarged from 16 pixels. Run
+`python3 tools/desktop/profile-icons-test.py` for the host check.
+
+Because such a profile has Finder information, Get Info shows it in the
+Mac form: type and creator (APPL / ttxt for SimpleText), version and the
+resource size of its sidecar. The first size there is labelled Profile:
+it is the size of the profile's text, not of the application. Finder
+search (`deskindex`) reads the type from the sidecar, so these profiles
+are indexed as Applications, while a profile without sidecars, such as
+OpenTransport, is indexed as a Document.
 
 ## Native windows and Terminal
 
@@ -1116,6 +1182,7 @@ these menus in a disposable QEMU overlay.
 * About This Computer: kernel, CPU, memory, and one bar per program with its
   resident size (like About This Macintosh), refreshed every 2 s;
 * clients: an analog clock (`deskclock`), a text viewer (`desktext`), a
+  picture, document and PDF viewer ([Preview](preview.md), `deskpreview`), a
   polling benchmark (`deskbench`);
 * Mac OS in a window (`desktop macbox`, or the menu), and each Mac of
   `macbox-run` in a window of its own, with a close box that shuts it down;
@@ -1491,9 +1558,82 @@ to restore the Mac menu. Expanding the window shows the entire display.
 
 Linux still provides input, disk volumes, networking, remote access and
 Force Quit. A dedicated Space changes scheduling and presentation without
-restarting the guest, remapping its video memory or restoring a snapshot.
+restarting the guest or restoring a snapshot. It remaps the guest's video
+memory only for direct drawing (below).
 Use `python3 tools/desktop/macbox-space-test.py IMAGE_DIR` to exercise this
 on a disposable QEMU overlay of a prepared Quadra image with Photoshop.
+
+#### Direct drawing
+
+A Mac in a dedicated Space can draw straight into the frame buffer. Its
+screen must have exactly the frame buffer's format: 8 bits on an 8-bit
+PSEUDOCOLOR display with the window buffer at the frame buffer's stride,
+or 1 bit on a MONO01 display such as the SE/30's. Once desk has drawn
+nothing of its own for a second, it sends macbox the frame buffer
+descriptor (`DESK_DIRECT`, [deskproto.h](../desktop/src/deskproto.h)).
+
+1. In the Mac thread, at its next 60 Hz interrupt, macbox maps the frame
+   buffer over the Mac's screen with `MAP_FIXED` and copies the picture
+   there ([direct_swap.h](../macbox/basilisk/direct_swap.h)).
+2. desk stops polling and copying that window.
+3. Before desk draws anything itself (F9, a menu, Command-Tab, the
+   magnifier, leaving the Space, a palette change, a remote viewer), it
+   sends OFF and waits up to 300 ms for macbox to put the window buffer
+   back. macbox restores the whole memfd as one mapping, so PMMU page
+   tracking keeps working. At a shadow depth it restores the anonymous
+   shadow screen instead.
+
+Some frame buffers start part-way into a page; the SE/30's starts at
+`0xfe008040`. A 1-bit shadow screen then starts at the same offset in its
+own page (`DESK_WINDOW` `fb_page_offset`). An 8-bit frame buffer must be
+page-aligned.
+
+The Mac's 8-bit colours are gamma-corrected and never match the desktop
+palette, so while the Mac draws directly, desk loads the Mac's own colours
+into the CLUT. On revoke it puts its own palette back and repaints the
+window through its translation table.
+
+Direct drawing is off by default. Turn it on with `/etc/desk/direct-fb`
+or `DESK_DIRECT_FB=1`; `/etc/desk/no-direct-fb` or `DESK_NO_DIRECT_FB=1`
+turns it off even then. desk reads them when it starts.
+
+It is opt-in because it gives a sandboxed Mac more than its own window.
+desk passes macbox the frame buffer descriptor, and a mapping cannot be
+taken back from another process. macbox closes the descriptor and maps
+its window again on revoke, but a compromised macbox could keep the
+mapping and draw over desk (look-alike dialogs, [sandbox.md](sandbox.md)
+section 3) or reload the CLUT through the frame buffer ioctls that the
+seccomp filter already allows. desk only logs a Mac that does not give
+the screen back within 300 ms. Making it safe by default needs a way to
+revoke the mapping, for example a kernel helper that zaps the Mac's PTEs
+for the frame buffer. The first three offers and revokes are logged
+in `/run/desk/desk.log` (`direct drawing offered ...`, `gave the screen
+back in N ms`). macbox logs `direct drawing on`.
+
+Speedometer 4.02 Graphics, visible, in Snow (SE/30 model, 1-bit, 16 MB,
+model time; the console Mac booted into its own Space):
+
+| Build | Graphics | Test length | desk share | CPU |
+|---|---:|---:|---:|---:|
+| main | 0.014 | 263–270 s | 23.7% | 0.030 |
+| this branch, switch off | 0.014 | 260–264 s | 23.6% | 0.031 |
+| this branch | **0.025** | **186 s** | 13.4% | 0.032 |
+
+Each figure is n=2 per build. Snow is deterministic, so the two runs of a
+build agree. In an integrated window, where direct drawing
+never applies, Graphics was 0.008 against main's 0.009, and CPU was
+0.025/0.026 (visible) and 0.046 (minimised) against 0.026/0.047. The
+check boxes in Speedometer's Performance Rating dialog sometimes needed
+more than one click in the Space with direct drawing; the cause is not
+known yet.
+
+In QEMU q800 (8-bit DAFB at `0xf9001000`, `-icount shift=8`), a SimpleText
+app Mac got the frame buffer in its Space and drew in the right colours.
+It gave the screen back for F9 in 204–258 ms of guest time and got it
+again afterwards. In one of four runs, the second revoke went past
+desk's 300 ms limit. Its window still updated after it went back to the
+desktop. On the 68040 the frame buffer mapping is uncached, so the
+Quadra's gain is still to be measured.
 
 #### Sound in a MacBox Space
 

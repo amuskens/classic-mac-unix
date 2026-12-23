@@ -12,10 +12,15 @@
  *   longer than desk's 0.2 ms. Under EEVDF with PREEMPT_SHORT, a waking
  *   thread with a shorter slice than the running one preempts it at once
  *   rather than waiting out the running thread's protected slice (up to a
- *   10 ms jiffy at HZ=100). The tick thread needs very little CPU, so this
- *   changes how fast it wakes, not its share. Behind, the tick thread stays
+ *   jiffy: 10 ms at HZ=100, 16.7 ms at 60). The tick thread needs very
+ *   little CPU, so this changes how fast it wakes, not its share. Behind, the tick thread stays
  *   at its launch nice (0 or +5), where the Mac's
  *   other helper threads run. desk never lowers it.
+ *   With macbox's tick signal (on unless /etc/macbox/no-tick-signal),
+ *   a POSIX timer interrupts the main thread itself and macbox-tick
+ *   wakes once a second, so raising it changes nothing: the main
+ *   thread's rung below decides how soon a tick is taken. It is still
+ *   raised, for a macbox with the switch set.
  * - The main thread, where the mixer runs, goes one step up, except for
  *   the active Mac on the Foreground and full-screen rungs: it is already
  *   high there and stays put, so the rungs stay in order and desk stays on

@@ -132,6 +132,7 @@ if ! awk '$1 == "#@desktop" && $2 == "no" { f = 1 } END { exit !f }' "$conf" &&
     export MACBOX_DESKTOP_CLOSE=shutdown
 fi
 grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
+grep -qw nomacvirq /proc/cmdline && export MACBOX_VIRQ=0
 ulimit -s 512
 log=/var/log/macbox-$name.log
 cd /

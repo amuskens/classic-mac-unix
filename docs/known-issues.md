@@ -158,6 +158,56 @@ The generic weakness stays in the kernel: any clocksource whose
 forward jump. Upstream relies on clocksources being monotonic, which this
 one was not.
 
+## Fixed: MacBox OOM-killed with 3-4 MB free (watermark boost)
+
+Symptom: in QEMU q800 with 32 MB and `mac_ram=16M` the kernel killed
+macbox once or twice in every run, 15-70 s after boot, at both 60 and
+100 Hz. Every report showed the same zone line:
+
+    DMA free:3748kB boost:4096kB min:4672kB ... unevictable:16932kB managed:28432kB
+
+Cause: when an allocation falls back to a pageblock of another migrate
+type, `boost_watermark()` (mm/page_alloc.c) raises the zone's watermarks
+by one pageblock, and its cap is never below one pageblock. m68k has no
+huge pages, so a pageblock is `PAGE_BLOCK_MAX_ORDER` = 10: 1024 pages,
+4 MB. One fallback lifts the min watermark from 576 kB to 4672 kB, which
+`min_wmark_pages()` and the OOM retry test both include. With the Mac's
+RAM locked, no swap and these kernels built without `CONFIG_COMPACTION`,
+reclaim finds nothing and the allocator kills the biggest task with
+3-4 MB still free. kswapd drops the boost at the end of each pass, but
+the next fallback raises it again, and after 16 failed passes kswapd is
+no longer woken at all.
+
+Machines below 16 MB managed (SE/30 up to 16 MB, LC II, Duo 230) never
+boost: `boost_watermark()` skips zones smaller than four pageblocks. A
+20 MB IIcx, a 32 MB machine and the 128 MB Quadra do.
+
+Fix: patches/kernel/0170 makes `vm.watermark_boost_factor` default to 0
+on Mac kernels. The pageblock size, `MAX_PAGE_ORDER` and grouping by
+mobility do not change. A smaller pageblock (`PAGE_BLOCK_MAX_ORDER=8`)
+would still reserve about 1.3 MB (the cap is 1.5 times the high
+watermark), and it would turn on boosting and grouping by mobility on
+every 8-16 MB Mac, because both thresholds scale with the pageblock. Off
+switch: `sysctl.vm.watermark_boost_factor=15000` on the kernel command
+line, or `echo 15000 > /proc/sys/vm/watermark_boost_factor` at run time.
+
+32 MB with a 16 MB Mac is still tight. Without the boost the page cache
+shrinks to about 1 MB, and free memory stays near the high watermark.
+
+Tested in QEMU q800 only (no real Mac yet), 32 MB, `mac_ram=16M`, with
+out/mac-oom/qemu-check.py. Boost on (main's kernel, or 0170 with the off
+switch): macbox OOM-killed in 4 of 4 runs. Boost off: no OOM kill in 6 of
+6 runs at 32 MB that booted, each about 95 s of guest uptime, past the
+38-56 s at which the boosted runs were killed. The Mac's Ticks ran at
+60.13-60.16 a second. A 128 MB boot also works (60.18 Ticks a second).
+
+Separate open problem: with main's bench initramfs (7.99 MB compressed,
+16.0 MB unpacked, in December 2026) a 32 MB q800 panics during boot 3
+times in 5 ("System is deadlocked on memory"). The compressed copy and
+the unpacked ramfs are both held while the archive unpacks. This happens
+with or without 0170, before any boost. The older 7.63 MB initramfs
+boots every time.
+
 ## Kernel BUG in tmpfs directories on the Quadra profile
 
 Seen on a Quadra 610 at 17111 s of uptime (kernel 6.18.68 #31,
@@ -471,9 +521,12 @@ Open. Found by reading the built disks, not yet tried on a Mac.
   matches the executable). Use `macbox-pid`. The `mb*` tools, shutdown and
   the tests do.
 - **seccomp costs about 2 % idle CPU and 12 % boot time** on an emulated
-  68040 (sandbox.md section 5): every system call takes the slow entry
-  path, and m68k glibc makes one for each thread-pointer read.
-  `sandbox all -seccomp` turns just that layer off.
+  68040 (sandbox.md section 5, measured before patches 0113/0124): every system
+  call took the slow entry path, and m68k glibc makes one for each
+  thread-pointer read. Patch 0124 gives cached system calls a short entry
+  path, and macbox reads its threads' pointers without a system call
+  (performance-030.md, "System calls under the sandbox"). Other programs
+  still make the call. `sandbox all -seccomp` turns just that layer off.
 - **`ls /` fails in a sandboxed Linux Terminal** (no Landlock rule on `/`,
   which would cover the whole tree); `ls /bin`, `/etc`, `/usr` work.
 - **The Mac's share moved to `~/Mac`, its XPRAM to

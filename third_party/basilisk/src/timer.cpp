@@ -608,13 +608,18 @@ static void *timer_func(void *arg)
 
 void TimerInterrupt(void)
 {
-	// Look for active TMTasks that have expired
+	// Look for active TMTasks that have expired. Read the clock only
+	// when there is one: in macbox on m68k it is a system call.
 	tm_time_t now;
-	timer_current_time(now);
+	bool have_now = false;
 	TMDesc *desc = tmDescList;
 	while (desc) {
 		TMDesc *next = desc->next;
 		uint32 tm = desc->task;
+		if ((ReadMacInt16(tm + qType) & 0x8000) && !have_now) {
+			timer_current_time(now);
+			have_now = true;
+		}
 		if ((ReadMacInt16(tm + qType) & 0x8000) && timer_cmp_time(desc->wakeup, now) <= 0) {
 
 			// Found one, mark as inactive and remove it from the Time Manager queue

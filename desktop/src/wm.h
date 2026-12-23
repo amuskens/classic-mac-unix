@@ -42,6 +42,7 @@ typedef struct Win {
 	int flags;			/* DESK_WF_* */
 	unsigned edit_mask;		/* DESK_EDIT_* for this window's current focus */
 	uint8_t lut[256];		/* client palette index -> desktop palette index */
+	uint8_t guest_rgb[256][3];	/* the client's own colours (valid when !lut_identity) */
 	int lut_identity;
 	uint8_t keys[96];		/* evdev keys sent down to this window (bitmap) */
 	int button_down;
@@ -61,7 +62,17 @@ typedef struct Win {
 	uint32_t page_polls, clean_polls, direct_rows, next_audit;
 	uint16_t poll_cost, poll_delay;
 	uint8_t audit_phase, audit_slice, misses, quiet, small_change, favor_foreground;
+	/* Quiet front Mac (wm.c): the Mac said it is busy (DESK_BUSY), the
+	 * last complete polls that changed a quarter of the window or more,
+	 * and whether the current interval is a quiet one. */
+	uint8_t mac_busy, big_changes, quiet_front;
 	uint32_t ev_keys, ev_buttons, ev_moves;	/* events sent to the client (stats) */
+	/* Direct drawing (docs/desktop.md): the client has the frame buffer
+	 * under its screen. direct_fd is the server's end of the pipe the
+	 * client closes once it draws into its own buffer again. */
+	int direct, direct_fd, direct_refused;
+	int direct_clut;		/* the hardware CLUT holds guest_rgb while direct */
+	uint32_t direct_grants, direct_revokes;
 } Win;
 
 /* menu commands */
@@ -106,6 +117,9 @@ extern int wm_effects;
 extern int wm_dock_slide;	/* animate automatic Dock hiding (default on) */
 extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
+extern int wm_quiet_front; /* poll a busy front Mac with no input less often (default on) */
+/* DESK_BUSY from the Mac that owns W. */
+void wm_mac_busy(Win *w, int busy, uint32_t now);
 int wm_fullscreen(const Win *w);
 void wm_init(Surface *screen);
 void wm_private_panel(void (*draw)(Surface *), Rect bounds);
@@ -168,6 +182,20 @@ void wm_recent_item(const struct desk_recent_item *item);
 void wm_open_panel(const char *name);
 void plat_panel_open(const char *name);
 void plat_present(Rect r);
+/* Direct drawing (docs/desktop.md "Direct drawing"). capable: the frame
+ * buffer has a format a full-screen window of this size could draw into
+ * directly, and nothing else needs to see the screen. offer: send the
+ * offer (0) or fail (-1). revoke: take the screen back and wait until the
+ * client draws into its own buffer again (bounded). */
+int plat_direct_capable(const Win *w);
+int plat_direct_offer(Win *w);
+void plat_direct_revoke(Win *w);
+/* DESK_DIRECT_STATE from the client (on, DESK_DIRECT_* reason) */
+void wm_direct_state(Win *w, int on, int reason);
+/* Take the screen back from a directly drawing window, if there is one,
+ * before drawing on the screen without wm.c (the platform's own repaint). */
+void wm_direct_stop(void);
+extern int wm_direct_on;	/* direct drawing allowed (/etc/desk/direct-fb, off by default) */
 /* Energy Saver: 0 normal, 1 dim, 2 off. The platform keeps the screen
  * dark until it is called with 0, then wm presents the whole screen. */
 void plat_energy(int level);

@@ -1,0 +1,67 @@
+/* Host test of the grant record and its keys (grants.c). The mounting
+ * itself needs Linux, root and a Mac: tools/desktop/file-dialog-test.py. */
+#include "grants.h"
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static char dir[256];
+int settings_directory(void) { return open(dir, O_RDONLY | O_DIRECTORY); }
+
+int main(void)
+{
+	char key[GRANT_KEY], path[300], text[256];
+	snprintf(dir, sizeof dir, "%s/grants.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+	assert(mkdtemp(dir));
+
+	/* keys: the console Mac, a profile (every launch), a private MacBox */
+	assert(grants_key(501, "main", key) && !strcmp(key, "main"));
+	assert(grants_key(501, "app501-Photoshop-3", key) && !strcmp(key, "p-Photoshop"));
+	assert(grants_key(501, "app501-Simple-Text-12", key) && !strcmp(key, "p-Simple-Text"));
+	assert(grants_key(501, "box501-0123456789abcdef", key) && !strcmp(key, "i-0123456789abcdef"));
+	assert(grants_key(501, "second", key) && !strcmp(key, "second"));
+	/* another user's launch, or a name that could pass for another key */
+	assert(!grants_key(501, "app502-Photoshop-3", key) && !grants_key(501, "p-Photoshop", key));
+	assert(!grants_key(501, "box501-short", key) && !grants_key(501, "app501-3", key));
+	assert(!grants_key(501, "", key) && !grants_key(501, "a b", key) && !grants_key(501, "a\tb", key));
+
+	/* the record */
+	assert(!grants_has(501, "main", "home"));
+	assert(grants_set(501, "main", "home", 1) == 0 && grants_has(501, "main", "home"));
+	assert(grants_set(501, "main", "home", 1) == 0);		/* again: nothing changes */
+	assert(grants_set(501, "p-Photoshop", "/Volumes/SCSI/Data", 1) == 0);
+	assert(grants_has(501, "p-Photoshop", "/Volumes/SCSI/Data") && !grants_has(501, "p-Photoshop", "home"));
+	assert(!grants_has(502, "main", "home") && !grants_has(501, "mai", "home") && !grants_has(501, "main", "hom"));
+	snprintf(path, sizeof path, "%s/501-grants", dir);
+	FILE *f = fopen(path, "r");
+	assert(f && fread(text, 1, sizeof text, f) == strlen("main\thome\np-Photoshop\t/Volumes/SCSI/Data\n"));
+	fclose(f);
+	assert(!memcmp(text, "main\thome\np-Photoshop\t/Volumes/SCSI/Data\n", 40));
+	struct stat st;
+	assert(!stat(path, &st) && (st.st_mode & 0777) == 0600);
+	/* taken back */
+	assert(grants_set(501, "main", "home", 0) == 0 && !grants_has(501, "main", "home"));
+	assert(grants_has(501, "p-Photoshop", "/Volumes/SCSI/Data"));
+	assert(grants_set(501, "main", "home", 0) == 0);
+	/* nothing that would break a line */
+	assert(grants_set(501, "ma\tin", "home", 1) < 0 && grants_set(501, "main", "ho\nme", 1) < 0 &&
+	       grants_set(501, "", "home", 1) < 0);
+	/* a record others could write is not believed */
+	assert(!chmod(path, 0666) && !grants_has(501, "p-Photoshop", "/Volumes/SCSI/Data"));
+
+	/* places: the home first */
+	Place pl[PLACE_MAX];
+	int n = places_list("/home/mac", pl, PLACE_MAX);
+	assert(n >= 1 && pl[0].home && !strcmp(pl[0].id, "home") && !strcmp(pl[0].name, "Home") &&
+	       !strcmp(pl[0].path, "/home/mac"));
+	assert(places_list("relative", pl, PLACE_MAX) == 0 || !pl[0].home);
+
+	snprintf(text, sizeof text, "rm -rf %s", dir);
+	system(text);
+	printf("test_grants: grant keys and record: ok\n");
+	return 0;
+}

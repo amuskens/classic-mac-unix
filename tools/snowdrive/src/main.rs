@@ -18,6 +18,13 @@
 //!                                               byte 0x8A |= 0x05 = 32-bit addressing)
 //!                  [--serial a|b:TCPPORT]...   (apple-linux: SCC channel A=modem,
 //!                                               B=printer, bridged to a TCP listener)
+//!                  [--hold]                    (apple-linux: run only while a command is
+//!                                               queued; with nothing to do the model stops,
+//!                                               so emulated time passes only in `wait` and a
+//!                                               script's host delays never reach the guest)
+//!                  [--serial-log a|b:FILE]...  (apple-linux: append what the guest sends
+//!                                               on that channel to FILE, no TCP; use with
+//!                                               the `serial` command for input)
 //!                  --fifo /tmp/snow-<task>.fifo --ack /tmp/snow-<task>.ack
 //!
 //! The 68030 machines need a second ROM, --vrom: the SE/30's own video ROM
@@ -48,6 +55,24 @@
 //!                                         cycles, jittered +-50%; host speed does
 //!                                         not change it. Needs a build with the
 //!                                         `profiler` feature (build-profiler.sh).
+//!   stats PATH                            (profiler build) write the CPU's event counters
+//!                                         since power-on: exceptions by vector (interrupts
+//!                                         by their autovector), CRP loads and PFLUSHes,
+//!                                         with the cycle count (tools/speed/snow-bench.py)
+//!   count start FILE                      (profiler build) count, from now on, every
+//!                                         arrival of the CPU in supervisor mode at the
+//!                                         addresses FILE lists, one per line:
+//!                                         `ADDR [FIELD[,FIELD[,FIELD]]]` (hex address;
+//!                                         fields d0..d7 a0..a6 task arg1..arg4 make the key
+//!                                         a hit is counted under: a register, the current
+//!                                         Linux task, or a stack argument at entry)
+//!   count stop PATH                       write `H ADDR COUNT KEY KEY KEY FIRST LAST` lines
+//!                                         to PATH (hex, then the decimal CPU cycles of the
+//!                                         key's first and last arrival: pccount v2)
+//!   serial a|b TEXT                       (profiler build) queue TEXT and a newline on
+//!                                         that SCC channel's receiver now, in emulated
+//!                                         time: a command for a guest shell whose
+//!                                         arrival does not depend on the host
 //!   profile stop PATH                     write the samples to PATH and guest RAM
 //!                                         to PATH.ram (for finding the app's
 //!                                         load address); emulation/profile-report.py
@@ -109,6 +134,14 @@ enum Step {
     ProfileStop(PathBuf),
     /// `clock`: the emulated cycle count, written to the ack file.
     Clock,
+    /// `count start FILE`: exact PC-arrival counts (profiler build).
+    CountStart(PathBuf),
+    /// `count stop PATH`
+    CountStop(PathBuf),
+    /// `stats PATH`: CPU event counters (profiler build).
+    Stats(PathBuf),
+    /// `serial a|b TEXT`: bytes for the guest's SCC receiver (profiler build).
+    Serial(SccCh, Vec<u8>),
     /// Written to the ack file when reached - the end of one FIFO command.
     Ack(String),
 }
@@ -122,10 +155,12 @@ struct Args {
     scsi: Vec<(usize, PathBuf)>,
     eth: Option<usize>,
     serial: Vec<(SccCh, u16)>,
+    serial_log: Vec<(SccCh, PathBuf)>,
     pram: Option<PathBuf>,
     shared: Option<PathBuf>,
     speed: EmulatorSpeed,
     live: bool,
+    hold: bool,
     fifo: PathBuf,
     ack: PathBuf,
 }
@@ -140,10 +175,12 @@ fn parse_args() -> Result<Args> {
     let mut scsi = vec![];
     let mut eth = None;
     let mut serial = vec![];
+    let mut serial_log = vec![];
     let mut pram = None;
     let mut shared = None;
     let mut speed = EmulatorSpeed::Accurate;
     let mut live = false;
+    let mut hold = false;
     let mut fifo = None;
     let mut ack = None;
     while let Some(flag) = a.next() {
@@ -181,8 +218,19 @@ fn parse_args() -> Result<Args> {
                 };
                 serial.push((ch, port.parse()?));
             }
+            "--serial-log" => {
+                let v = val()?;
+                let (ch, path) = v.split_once(':').context("--serial-log a|b:FILE")?;
+                let ch = match ch {
+                    "a" | "A" => SccCh::A,
+                    "b" | "B" => SccCh::B,
+                    c => bail!("unknown SCC channel {c}"),
+                };
+                serial_log.push((ch, PathBuf::from(path)));
+            }
             "--shared" => shared = Some(PathBuf::from(val()?)),
             "--se30-live" => live = true,
+            "--hold" => hold = true,
             "--speed" => speed = parse_speed(&val()?)?,
             "--fifo" => fifo = Some(PathBuf::from(val()?)),
             "--ack" => ack = Some(PathBuf::from(val()?)),
@@ -201,10 +249,12 @@ fn parse_args() -> Result<Args> {
         scsi,
         eth,
         serial,
+        serial_log,
         pram,
         shared,
         speed,
         live,
+        hold,
         fifo: fifo.context("--fifo is required")?,
         ack: ack.context("--ack is required")?,
     })
@@ -339,6 +389,37 @@ fn expand(line: &str, steps: &mut VecDeque<Step>) -> Result<()> {
             }
         }
         "clock" => steps.push_back(Step::Clock),
+        "count" => {
+            if !cfg!(feature = "profiler") {
+                bail!("count needs a build with the profiler (build-linux.sh with PROFILER=1)");
+            }
+            let mut parts = rest.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some("start"), Some(f)) => steps.push_back(Step::CountStart(PathBuf::from(f))),
+                (Some("stop"), Some(f)) => steps.push_back(Step::CountStop(PathBuf::from(f))),
+                _ => bail!("count start FILE | count stop PATH"),
+            }
+        }
+        "stats" => {
+            if !cfg!(feature = "profiler") {
+                bail!("stats needs a build with the profiler (build-linux.sh with PROFILER=1)");
+            }
+            steps.push_back(Step::Stats(PathBuf::from(rest.trim())));
+        }
+        "serial" => {
+            if !cfg!(feature = "profiler") {
+                bail!("serial needs a build with the profiler (build-linux.sh with PROFILER=1)");
+            }
+            let (ch, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            let ch = match ch {
+                "a" | "A" => SccCh::A,
+                "b" | "B" => SccCh::B,
+                c => bail!("serial a|b TEXT: unknown channel {c}"),
+            };
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(b'\n');
+            steps.push_back(Step::Serial(ch, bytes));
+        }
         "reset" => steps.push_back(Step::Reset),
         "quit" => steps.push_back(Step::Quit),
         c => bail!("unknown command {c}"),
@@ -424,6 +505,9 @@ fn profile_stop(emulator: &mut Emulator, path: &PathBuf, args: &Args, start: u64
     )?;
     for s in &samples {
         write!(f, "S {} {:08X} {:04X} {:08X} {:08X}", s.cycles, s.pc, s.sr, s.sp, s.a6)?;
+        // Linux fields (patches/snow_core-profiler_linux.patch): raw PC,
+        // ISP, CRP table address, task_struct (tools/speed/snow-bench).
+        write!(f, " L:{:08X}:{:08X}:{:08X}:{:08X}", s.raw_pc, s.isp, s.crp, s.task)?;
         for fr in &s.frames {
             match fr.kind {
                 FrameKind::Call => write!(f, " c:{}:{:X}", fr.offset, fr.addr)?,
@@ -440,6 +524,88 @@ fn profile_stop(emulator: &mut Emulator, path: &PathBuf, args: &Args, start: u64
     fs::write(PathBuf::from(ram), emulator.ram_snapshot())?;
     Ok(())
 }
+
+#[cfg(feature = "profiler")]
+fn count_start(emulator: &mut Emulator, path: &PathBuf) -> Result<()> {
+    use snow_core::emulator::pccount::KeyField;
+    let mut watches = vec![];
+    for line in fs::read_to_string(path)?.lines() {
+        let mut w = line.split_whitespace();
+        let Some(addr) = w.next() else { continue };
+        if addr.starts_with('#') {
+            continue;
+        }
+        let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16)
+            .with_context(|| format!("count: bad address {addr}"))?;
+        let mut fields = vec![];
+        if let Some(f) = w.next() {
+            for name in f.split(',').filter(|n| !n.is_empty() && *n != "-") {
+                fields.push(KeyField::parse(name).with_context(|| {
+                    format!("count: unknown field {name} (pccount v2: d0-d7 a0-a6 task arg1-arg4)")
+                })?);
+            }
+        }
+        if fields.len() > 3 {
+            bail!("count: at most three fields per address");
+        }
+        watches.push((addr, fields));
+    }
+    emulator.pccount_start(watches);
+    Ok(())
+}
+
+#[cfg(feature = "profiler")]
+fn count_stop(emulator: &mut Emulator, path: &PathBuf) -> Result<()> {
+    let (counts, start, end) = emulator.pccount_stop().context("count stop: no count running")?;
+    let mut rows: Vec<_> = counts.into_iter().collect();
+    rows.sort_by_key(|(k, _)| *k);
+    let mut f = BufWriter::new(File::create(path)?);
+    writeln!(f, "# cycles {start} {end}")?;
+    for ((addr, key), h) in rows {
+        writeln!(f, "H {addr:X} {} {:X} {:X} {:X} {} {}", h.n, key[0], key[1], key[2], h.first, h.last)?;
+    }
+    f.flush()?;
+    Ok(())
+}
+
+#[cfg(not(feature = "profiler"))]
+fn count_start(_: &mut Emulator, _: &PathBuf) -> Result<()> {
+    bail!("built without the profiler")
+}
+
+#[cfg(not(feature = "profiler"))]
+fn count_stop(_: &mut Emulator, _: &PathBuf) -> Result<()> {
+    bail!("built without the profiler")
+}
+
+#[cfg(feature = "profiler")]
+fn write_stats(emulator: &Emulator, path: &PathBuf) -> Result<()> {
+    let (st, cycles) = emulator.cpu_stats();
+    let mut f = BufWriter::new(File::create(path)?);
+    writeln!(f, "cycles {cycles}")?;
+    writeln!(f, "crp_loads {}", st.crp_loads)?;
+    writeln!(f, "pflushes {}", st.pflushes)?;
+    for (v, n) in st.exceptions.iter().enumerate() {
+        if *n != 0 {
+            writeln!(f, "vector {v} {n}")?;
+        }
+    }
+    f.flush()?;
+    Ok(())
+}
+
+#[cfg(not(feature = "profiler"))]
+fn write_stats(_: &Emulator, _: &PathBuf) -> Result<()> {
+    bail!("built without the profiler")
+}
+
+#[cfg(feature = "profiler")]
+fn serial_push(emulator: &mut Emulator, ch: SccCh, data: &[u8]) {
+    emulator.serial_push(ch, data);
+}
+
+#[cfg(not(feature = "profiler"))]
+fn serial_push(_: &mut Emulator, _: SccCh, _: &[u8]) {}
 
 #[cfg(not(feature = "profiler"))]
 fn profile_stop(_: &mut Emulator, _: &PathBuf, _: &Args, _: u64, _: u64) -> Result<()> {
@@ -514,6 +680,12 @@ fn main() -> Result<()> {
     cmd.send(EmulatorCommand::SetSpeed(args.speed))?;
     writeln!(ack, "started: {:?}, {} MB, scsi {:?}, eth {:?}", args.model, args.ram_mb, args.scsi, args.eth)?;
 
+    let mut serial_files: Vec<(SccCh, File)> = vec![];
+    for (ch, path) in &args.serial_log {
+        let f = OpenOptions::new().create(true).append(true).open(path)
+            .with_context(|| format!("--serial-log {}", path.display()))?;
+        serial_files.push((*ch, f));
+    }
     let mut steps: VecDeque<Step> = VecDeque::new();
     let mut wait_until: u64 = 0;
     let mut frame: Option<(u16, u16, Vec<u8>)> = None;
@@ -573,6 +745,13 @@ fn main() -> Result<()> {
                 }
                 // The core sends the instruction history BEFORE the A-trap
                 // history, so the dump waits for the second.
+                EmulatorEvent::SccTransmitData(ch, data) => {
+                    for (c, f) in serial_files.iter_mut() {
+                        if *c == ch {
+                            f.write_all(&data)?;
+                        }
+                    }
+                }
                 EmulatorEvent::InstructionHistory(h) => {
                     if stopped_regs.is_some() && (trap.is_some() || dumping.is_some()) {
                         pending_hist = Some(h);
@@ -693,11 +872,31 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Step::Clock => writeln!(ack, "clock: {now}")?,
+                Step::Stats(path) => {
+                    if let Err(e) = write_stats(&emulator, &path) {
+                        writeln!(ack, "error: stats {}: {e:#}", path.display())?;
+                    }
+                }
+                Step::Serial(ch, bytes) => serial_push(&mut emulator, ch, &bytes),
+                Step::CountStart(path) => {
+                    if let Err(e) = count_start(&mut emulator, &path) {
+                        writeln!(ack, "error: count start {}: {e:#}", path.display())?;
+                    }
+                }
+                Step::CountStop(path) => {
+                    if let Err(e) = count_stop(&mut emulator, &path) {
+                        writeln!(ack, "error: count stop {}: {e:#}", path.display())?;
+                    }
+                }
                 Step::Ack(line) => {
                     writeln!(ack, "ok: {line}")?;
                     ack.flush()?;
                 }
             }
+        }
+        if args.hold && steps.is_empty() && now >= wait_until && dump_at.is_none() && dumping.is_none() {
+            thread::sleep(std::time::Duration::from_millis(1));
+            continue;
         }
         emulator.tick(1, ())?;
     }

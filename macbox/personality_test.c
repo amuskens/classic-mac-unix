@@ -47,6 +47,18 @@
 #ifndef PR_M68K_MACOS_TRAPS
 #define PR_M68K_MACOS_TRAPS	4
 #endif
+#ifndef PR_M68K_MACOS_VIRQ
+#define PR_M68K_MACOS_VIRQ	6	/* patches/kernel/0150 */
+#endif
+
+/* PR_M68K_MACOS_VIRQ: interrupts without the signal handler */
+struct m68k_macos_virq {
+	uint32_t intflags, timer_bits, wake, stack_limit, max_periods;
+	uint32_t inhibit;
+	uint32_t periods, heartbeat, signals, overruns, dropped;
+	uint32_t n_virq, n_fallback;
+	uint32_t pace_period, pace_interval, pace_rest;
+};
 
 struct m68k_macos_vcpu {
 	uint16_t sr;
@@ -79,13 +91,19 @@ volatile uint32_t last_pc, last_fv, priv_pc, irq_seen_progress, progress;
 volatile uint16_t last_sr, irq_fv, irq_sr;
 volatile uint32_t stop_flag;
 volatile uint32_t trap_count, trap_nr;
+volatile uint32_t virq_intflags __attribute__((aligned(4)));
+volatile uint32_t virq_wake __attribute__((aligned(4)));
+volatile uint32_t irqv_count, irqv_target, irqv_bad_ipl;
+volatile uint32_t *volatile irqv_flagp = &virq_intflags;	/* the flags word irqv_handler clears */
+volatile uint32_t spin_sp, spin_saved_sp;	/* spin_virq_sp: the A7 to spin on */
 static uint8_t user_stack[4096] __attribute__((aligned(4)));
 
 /* ---- "Mac code": handlers and test sequences, run with the personality on */
 void mac_code_start(void), mac_code_end(void);
 void aline_rts(void), aline_rte(void), aline_super(void);
 void priv_handler(void), irq2_handler(void), irq1_handler(void);
-void irq_probe(void);
+void irq_probe(void), irqv_handler(void);
+long spin_masked(void), spin_virq(void), spin_virq_sp(void);
 long test_smode(void), test_irq(void), spin_until_stop(void);
 long test_irq_pop(void), test_irq_move(void), push_sr_on(uint32_t sp), aline_on(uint32_t sp);
 void aline_insn(void), smode_ori(void);
@@ -157,6 +175,62 @@ __asm__(
 "	addql	#1,irq1_count\n"
 "	bclr	#1,macos_vcpu+3\n"
 "	rte\n"
+
+/* Level 1 autovector for the virq tests: as the Mac's handler, take the
+ * flags and deassert the line; stop the spin after irqv_target. Records a
+ * delivery whose stacked SR had the IPL above 0 (must never happen). */
+"	.globl irqv_handler\n"
+"irqv_handler:\n"
+"	addql	#1,irqv_count\n"
+"	movel	%d0,%sp@-\n"
+"	movew	%sp@(4),%d0\n"
+"	andiw	#0x0700,%d0\n"
+"	beqs	1f\n"
+"	addql	#1,irqv_bad_ipl\n"
+"1:	movel	%a0,%sp@-\n"
+"	movel	irqv_flagp,%a0\n"
+"	clrl	%a0@\n"
+"	movel	%sp@+,%a0\n"
+"	bclr	#1,macos_vcpu+3\n"
+"	movel	irqv_count,%d0\n"
+"	cmpl	irqv_target,%d0\n"
+"	bcss	2f\n"
+"	movel	#1,stop_flag\n"
+"2:	movel	%sp@+,%d0\n"
+"	rte\n"
+
+/* The virq tests' spins: from IPL 7, spin at IPL 0 (spin_virq) or IPL 1
+ * (spin_masked, which then drops to 0 once) until stop_flag, and go back
+ * to IPL 7, so that no interrupt lands in the C code between tests. */
+"	.globl spin_virq\n"
+"spin_virq:\n"
+"	movew	#0x2000,%sr\n"
+"5:	tstl	stop_flag\n"
+"	beqs	5b\n"
+"	movew	#0x2700,%sr\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
+/* spin_virq on another A7 (spin_sp), which nothing in the loop touches */
+"	.globl spin_virq_sp\n"
+"spin_virq_sp:\n"
+"	movel	%sp,spin_saved_sp\n"
+"	movel	spin_sp,%sp\n"
+"	movew	#0x2000,%sr\n"
+"6:	tstl	stop_flag\n"
+"	beqs	6b\n"
+"	movew	#0x2700,%sr\n"
+"	movel	spin_saved_sp,%sp\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
+"	.globl spin_masked\n"
+"spin_masked:\n"
+"	movew	#0x2100,%sr\n"
+"4:	tstl	stop_flag\n"
+"	beqs	4b\n"
+"	movew	#0x2000,%sr\n"
+"	movew	#0x2700,%sr\n"
+"	moveq	#0,%d0\n"
+"	rts\n"
 
 /* Record the IRQ level and pre-interrupt SR, then deassert all lines. */
 "	.globl irq_probe\n"
@@ -552,6 +626,408 @@ static void on_sigalrm(int sig, siginfo_t *si, void *uc_)
 	raise_virq(uc_, 1);
 	if (++alarm_ticks >= 5)
 		stop_flag = 1;
+}
+
+
+/*
+ * PR_M68K_MACOS_VIRQ (patches/kernel/0150).  virq_handler is the reference:
+ * the same rules as macbox's sigirq_handler (tick post, then the level-1
+ * frame at IPL 0 with A7 below the limit).  The kernel must either do
+ * exactly that without calling it, or leave the signal to it.
+ */
+static struct m68k_macos_virq virq_blk __attribute__((aligned(4)));
+static volatile unsigned long virq_handler_calls, virq_handler_stop;
+static volatile unsigned long virq_handler_irqs;
+static volatile uint32_t virq_snap_nvirq;	/* n_virq when the handler stopped a spin */
+static volatile int virq_handler_count_only;	/* count the call, change nothing */
+
+static void virq_handler(int sig, siginfo_t *si, void *uc_)
+{
+	ucontext_t *uc = uc_;
+	greg_t *g = uc->uc_mcontext.gregs;
+	struct m68k_macos_vcpu *v = &macos_vcpu;
+	uint32_t sp;
+
+	(void)sig;
+	virq_handler_calls++;
+	if (virq_handler_stop && virq_handler_calls >= virq_handler_stop) {
+		virq_snap_nvirq = virq_blk.n_virq;
+		stop_flag = 1;
+	}
+	if (virq_handler_count_only)
+		return;
+	if (si->si_code == SI_TIMER) {
+		uint32_t n = 1 + (si->si_overrun > 0 ? si->si_overrun : 0), d = 0;
+
+		if (n > virq_blk.max_periods) {
+			d = n - virq_blk.max_periods;
+			n = virq_blk.max_periods;
+		}
+		if (virq_blk.pace_period && virq_blk.pace_interval != virq_blk.pace_period) {
+			uint32_t i, k = 0;
+
+			for (i = 0; i < n; i++) {
+				virq_blk.pace_rest += virq_blk.pace_interval;
+				while (virq_blk.pace_rest >= virq_blk.pace_period) {
+					virq_blk.pace_rest -= virq_blk.pace_period;
+					k++;
+				}
+			}
+			n = k;
+		}
+		virq_blk.signals++;
+		virq_blk.overruns += n - 1;
+		virq_blk.dropped += d;
+		virq_blk.heartbeat += n;
+		virq_blk.periods += n;
+		__atomic_or_fetch(&virq_intflags, virq_blk.timer_bits, __ATOMIC_RELAXED);
+		v->pending = 1 << 1;
+		if (virq_wake)
+			virq_wake = 0;
+	}
+	if ((v->sr & SR_IPL) || !*irqv_flagp)
+		return;
+	if ((uint32_t)g[R_SP] >= virq_blk.stack_limit)
+		return;
+	sp = g[R_SP] - 8;
+	*(uint16_t *)sp = (g[R_PS] & 0xff) | v->sr;
+	*(uint32_t *)(sp + 2) = g[R_PC];
+	*(uint16_t *)(sp + 6) = 0x64;
+	g[R_SP] = sp;
+	v->sr |= 0x2100;
+	g[R_PC] = vectors[25];
+	virq_handler_irqs++;
+}
+
+static int virq_register(uint32_t limit)
+{
+	virq_blk.intflags = (uint32_t)&virq_intflags;
+	virq_blk.timer_bits = 1;
+	virq_blk.wake = (uint32_t)&virq_wake;
+	virq_blk.stack_limit = limit;
+	virq_blk.max_periods = 60;
+	return macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGUSR1) == 0 ? 0 : -1;
+}
+
+static void virq_tests(void)
+{
+	struct m68k_macos_vcpu *v = &macos_vcpu;
+	struct sigaction sa;
+	struct sigevent sev;
+	struct itimerspec its;
+	timer_t tm;
+	double t0, dt;
+	uint32_t p0, n0, f0, h0, i0 = 0;
+	stack_t ss;
+	uint32_t below_stack = (uint32_t)&sa - 65536;
+
+	printf("virtual interrupts without a signal (PR_M68K_MACOS_VIRQ)\n");
+	if (macos_prctl(PR_M68K_MACOS_VIRQ, 0, 0) != 0) {
+		printf("  (PR_M68K_MACOS_VIRQ refused: %s; kernel without 0150, skipped)\n", strerror(errno));
+		return;
+	}
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk + 2, SIGUSR1) == -1 &&
+	      errno == EINVAL, "VIRQ rejects a misaligned block");
+	virq_blk.intflags = (uint32_t)&virq_intflags + 2;
+	virq_blk.max_periods = 60;
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGUSR1) == -1 &&
+	      errno == EINVAL, "VIRQ rejects a misaligned flags word");
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGKILL) == -1 &&
+	      errno == EINVAL, "VIRQ rejects SIGKILL");
+	virq_blk.intflags = (uint32_t)&virq_intflags;
+	virq_blk.pace_period = 1000;
+	virq_blk.pace_interval = 999;
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGUSR1) == -1 &&
+	      errno == EINVAL, "VIRQ rejects a pacing interval below the period");
+	virq_blk.pace_interval = 17000;
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGUSR1) == -1 &&
+	      errno == EINVAL, "VIRQ rejects a pacing interval over 16 periods");
+	virq_blk.pace_period = 0;
+	virq_blk.pace_interval = 1500;
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGUSR1) == -1 &&
+	      errno == EINVAL, "VIRQ rejects a pacing interval without a period");
+	virq_blk.pace_interval = 0;
+
+	memset(&ss, 0, sizeof ss);
+	ss.ss_sp = virq_sigstack;
+	ss.ss_size = sizeof virq_sigstack;
+	sigaltstack(&ss, NULL);
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = virq_handler;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+	sigaction(SIGUSR1, &sa, NULL);
+	memset(&sev, 0, sizeof sev);
+	sev.sigev_notify = SIGEV_SIGNAL;
+	sev.sigev_signo = SIGUSR1;
+	if (timer_create(CLOCK_MONOTONIC, &sev, &tm) != 0) {
+		check(0, "timer_create for the 60 Hz tick");
+		return;
+	}
+	its.it_interval.tv_sec = 0;
+	its.it_interval.tv_nsec = 16625000;	/* macbox's TICK_PERIOD_NS */
+	its.it_value = its.it_interval;
+	vectors[25] = (uint32_t)irqv_handler;
+	v->sr = 0x2000;
+	v->pending = 0;
+
+	/* 1. a busy loop at IPL 0 gets 60 periods a second, all from the kernel */
+	v->sr = 0x2700;		/* C code between the spins: masked */
+	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ (A7 limit: everything)");
+	virq_intflags = 0;
+	irqv_count = irqv_bad_ipl = 0;
+	irqv_target = 60;
+	virq_wake = 5;
+	stop_flag = 0;
+	virq_handler_calls = virq_handler_irqs = virq_handler_stop = 0;
+	p0 = virq_blk.periods;
+	n0 = virq_blk.n_virq;
+	f0 = virq_blk.n_fallback;
+	t0 = now();
+	timer_settime(tm, 0, &its, NULL);
+	spin_virq();
+	dt = now() - t0;
+	{
+		uint32_t periods = virq_blk.periods - p0;
+		double rate = periods / dt;
+
+		printf("  %u interrupts, %u periods in %.3f s = %.1f/s; kernel %u, handler %lu (%lu frames)\n",
+		       irqv_count, periods, dt, rate, virq_blk.n_virq - n0,
+		       virq_handler_calls, virq_handler_irqs);
+		check(rate > 57.0 && rate < 63.0, "busy loop: 60 periods/s (57-63)");
+		check(virq_blk.n_virq - n0 + 2 >= irqv_count && virq_handler_irqs <= 2,
+		      "the kernel took the interrupts, not the handler");
+		check(virq_blk.n_fallback - f0 == virq_handler_calls, "n_fallback = handler calls");
+		check(virq_blk.signals + virq_blk.overruns == virq_blk.heartbeat &&
+		      virq_blk.heartbeat == virq_blk.periods, "period counters agree");
+		check(irqv_bad_ipl == 0, "frames only at IPL 0");
+	}
+
+	/* the wake word was cleared by a timer signal */
+	check(virq_wake == 0, "busy loop: the wake word cleared");
+
+	/* 2. at IPL 1 none arrive: every signal goes to the handler, which only
+	 * posts; the kernel then takes the pending level 1 at the IPL drop */
+	irqv_count = irqv_bad_ipl = 0;
+	irqv_target = 1000000;
+	stop_flag = 0;
+	virq_handler_calls = virq_handler_irqs = 0;
+	virq_handler_stop = 12;
+	n0 = virq_blk.n_virq;
+	virq_snap_nvirq = ~0u;
+	spin_masked();
+	printf("  IPL 1: handler %lu, kernel %u, interrupts at the drop %u\n",
+	       virq_handler_calls, virq_snap_nvirq - n0, irqv_count);
+	check(virq_snap_nvirq == n0 && virq_handler_irqs == 0,
+	      "IPL 1: no frame; every signal left to the handler");
+	check(irqv_count >= 1 && irqv_count <= 2 && irqv_bad_ipl == 0,
+	      "IPL 1 -> 0: the posted interrupt is taken at the drop");
+
+	/* 3. A7 outside "Mac RAM": every signal goes to the handler */
+	check(virq_register(below_stack) == 0, "PR_M68K_MACOS_VIRQ (A7 limit below the stack)");
+	irqv_count = 0;
+	stop_flag = 0;
+	virq_handler_calls = virq_handler_irqs = 0;
+	virq_handler_stop = 12;
+	n0 = virq_blk.n_virq;
+	f0 = virq_blk.n_fallback;
+	h0 = virq_blk.heartbeat;
+	spin_virq();
+	check(virq_blk.n_virq == n0 && virq_handler_irqs == 0 && irqv_count <= 1,
+	      "A7 outside the limit: no frame from either path");
+	check(virq_blk.n_fallback - f0 == virq_handler_calls && virq_blk.heartbeat - h0 >= 12,
+	      "A7 outside the limit: the handler counted every tick");
+
+	/* 4. a system call in progress: the handler, as before (EINTR rules) */
+	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ again");
+	virq_handler_calls = virq_handler_irqs = 0;
+	virq_handler_stop = 0;
+	n0 = virq_blk.n_virq;
+	{
+		struct timespec ts = { 0, 100000000 };
+
+		virq_wake = 3;
+		v->sr = 0x2000;		/* IPL 0: only the system call rule applies */
+		while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+			;
+		v->sr = 0x2700;
+	}
+	check(virq_handler_calls >= 3 && virq_blk.n_virq == n0,
+	      "signals during nanosleep go to the handler");
+	check(virq_wake == 0, "nanosleep: the handler cleared the wake word");
+
+	/* 4b. inhibit: every signal to the handler, read on each signal */
+	virq_blk.inhibit = 1;
+	irqv_count = 0;
+	irqv_target = 1000000;
+	stop_flag = 0;
+	virq_handler_calls = virq_handler_irqs = 0;
+	virq_handler_stop = 12;
+	n0 = virq_blk.n_virq;
+	f0 = virq_blk.n_fallback;
+	spin_virq();
+	virq_blk.inhibit = 0;
+	check(virq_blk.n_virq == n0 && virq_blk.n_fallback - f0 == virq_handler_calls &&
+	      virq_handler_irqs + 1 >= irqv_count,
+	      "inhibit: the handler takes every signal");
+
+	/* 4c. the frame cannot be written (A7 in a PROT_NONE page below the
+	 * limit): the kernel commits nothing and leaves the signal to the
+	 * handler, which here only counts it */
+	{
+		uint8_t *pg = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+		if (pg == MAP_FAILED) {
+			check(0, "mmap a PROT_NONE page");
+		} else {
+			uint32_t pend0, per0, sr0;
+
+			virq_intflags = 0;
+			v->pending = 0;
+			virq_handler_count_only = 1;
+			spin_sp = (uint32_t)pg + 2048;
+			irqv_count = 0;
+			stop_flag = 0;
+			virq_handler_calls = virq_handler_irqs = 0;
+			virq_handler_stop = 12;
+			n0 = virq_blk.n_virq;
+			f0 = virq_blk.n_fallback;
+			per0 = virq_blk.periods;
+			spin_virq_sp();
+			pend0 = v->pending;
+			sr0 = v->sr;
+			virq_handler_count_only = 0;
+			printf("  frame fault: handler %lu, kernel %u, fallback %u, periods %u\n",
+			       virq_handler_calls, virq_blk.n_virq - n0, virq_blk.n_fallback - f0,
+			       virq_blk.periods - per0);
+			check(virq_blk.n_virq == n0 && virq_blk.n_fallback - f0 == virq_handler_calls &&
+			      irqv_count == 0,
+			      "frame fault: no frame; every signal left to the handler");
+			check(virq_blk.periods == per0 && virq_intflags == 0 && pend0 == 0 &&
+			      (sr0 & SR_IPL) == 0x0700,
+			      "frame fault: nothing committed (counters, flags, pending)");
+			munmap(pg, 4096);
+		}
+	}
+
+	/* 4d. another thread's interrupt (not a timer signal; here a child
+	 * process ORs a bit into a shared flags word and sends SIGUSR1, as
+	 * macbox's input and Time Manager threads tgkill SIG_IRQ): the kernel
+	 * pushes the frame and counts no period */
+	memset(&its, 0, sizeof its);
+	timer_settime(tm, 0, &its, NULL);
+	{
+		volatile uint32_t *sh = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+					     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		pid_t kid;
+
+		if (sh == MAP_FAILED) {
+			check(0, "mmap a shared flags word");
+		} else {
+			uint32_t per0 = virq_blk.periods, s0 = virq_blk.signals;
+			uint32_t old_flags = virq_blk.intflags;
+
+			*sh = 0;
+			virq_blk.intflags = (uint32_t)sh;
+			check(macos_prctl(PR_M68K_MACOS_VIRQ, (unsigned long)&virq_blk, SIGUSR1) == 0,
+			      "PR_M68K_MACOS_VIRQ (shared flags word)");
+			irqv_flagp = sh;
+			irqv_count = irqv_bad_ipl = 0;
+			irqv_target = 10;
+			stop_flag = 0;
+			virq_handler_calls = virq_handler_irqs = 0;
+			virq_handler_stop = 40;		/* failsafe */
+			n0 = virq_blk.n_virq;
+			kid = fork();
+			if (kid == 0) {
+				pid_t pp = getppid();
+				int i;
+
+				for (i = 0; i < 60; i++) {
+					usleep(20000);
+					__atomic_or_fetch(sh, 2, __ATOMIC_RELAXED);
+					kill(pp, SIGUSR1);
+				}
+				_exit(0);
+			}
+			spin_virq();
+			if (kid > 0) {
+				kill(kid, SIGKILL);
+				waitpid(kid, NULL, 0);
+			}
+			printf("  other thread: %u interrupts; kernel %u, handler %lu (%lu frames)\n",
+			       irqv_count, virq_blk.n_virq - n0, virq_handler_calls, virq_handler_irqs);
+			check(irqv_count >= 10 && virq_blk.n_virq - n0 + 2 >= irqv_count &&
+			      irqv_bad_ipl == 0,
+			      "other thread: the kernel delivers the interrupt");
+			check(virq_blk.periods == per0 && virq_blk.signals == s0,
+			      "other thread: no timer period counted");
+			irqv_flagp = &virq_intflags;
+			virq_blk.intflags = old_flags;
+			munmap((void *)sh, 4096);
+		}
+	}
+	its.it_interval.tv_sec = 0;
+	its.it_interval.tv_nsec = 16625000;
+	its.it_value = its.it_interval;
+	timer_settime(tm, 0, &its, NULL);
+
+	/* 4e. pacing (a 60 Hz kernel's 16.667 ms expiries, here 1.5 periods
+	 * each): both paths pace with the shared remainder, so the periods
+	 * are 1.5 times the expiries, to within the remainder */
+	virq_blk.pace_period = 1000;
+	virq_blk.pace_interval = 1500;
+	virq_blk.pace_rest = 0;
+	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ (pacing 1.5 periods an expiry)");
+	{
+		uint32_t s0 = virq_blk.signals, per0 = virq_blk.periods;
+		uint32_t exp, per;
+
+		irqv_count = irqv_bad_ipl = 0;
+		irqv_target = 30;
+		stop_flag = 0;
+		virq_handler_calls = virq_handler_irqs = virq_handler_stop = 0;
+		n0 = virq_blk.n_virq;
+		h0 = virq_blk.heartbeat;
+		spin_virq();
+		v->sr = 0x2700;
+		/* expiries = signals + the expiries their overruns stood for;
+		 * overruns counts periods - 1 after pacing, so count from the
+		 * periods instead: 2 * periods + rest/500 == 3 * expiries */
+		per = virq_blk.periods - per0;
+		exp = (2 * per + virq_blk.pace_rest / 500) / 3;
+		printf("  pacing: %u signals, %u periods, rest %u; kernel %u, handler %lu\n",
+		       virq_blk.signals - s0, per, virq_blk.pace_rest, virq_blk.n_virq - n0,
+		       virq_handler_calls);
+		check(virq_blk.n_virq - n0 > 20, "pacing: the kernel took the interrupts");
+		check(virq_blk.pace_rest < 1000 && 2 * per + virq_blk.pace_rest / 500 == 3 * exp &&
+		      exp >= virq_blk.signals - s0 && per > virq_blk.signals - s0,
+		      "pacing: 1.5 periods an expiry, remainder kept");
+		check(virq_blk.heartbeat - h0 == per && irqv_bad_ipl == 0,
+		      "pacing: heartbeat follows the periods; frames only at IPL 0");
+	}
+	virq_blk.pace_period = virq_blk.pace_interval = virq_blk.pace_rest = 0;
+
+	/* 5. off: everything on the handler again */
+	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ (back to the flags global)");
+	check(macos_prctl(PR_M68K_MACOS_VIRQ, 0, 0) == 0, "PR_M68K_MACOS_VIRQ 0 turns it off");
+	irqv_count = 0;
+	irqv_target = 10;
+	stop_flag = 0;
+	virq_handler_calls = virq_handler_irqs = virq_handler_stop = 0;
+	n0 = virq_blk.n_virq;
+	f0 = virq_blk.n_fallback;
+	spin_virq();
+	check(virq_blk.n_virq == n0 && virq_blk.n_fallback == f0 && virq_handler_irqs + 1 >= irqv_count,
+	      "off: the handler delivers the interrupts");
+	(void)i0;
+
+	memset(&its, 0, sizeof its);
+	timer_settime(tm, 0, &its, NULL);
+	timer_delete(tm);
+	signal(SIGUSR1, SIG_IGN);
+	virq_intflags = 0;
+	v->pending = 0;
+	v->sr = 0x2000;
 }
 
 #define N 20000
@@ -1256,6 +1732,8 @@ static void tests(void)
 		check(irq1_count >= 3, "level 1 IRQs delivered into a spinning loop");
 		check(v->pending == 0 && (v->sr & SR_IPL) == 0, "all acked, IPL back to 0");
 	}
+
+	virq_tests();
 
 	printf("cache instructions (M68K_MACOS_F_CACHE)\n");
 	{

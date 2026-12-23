@@ -44,6 +44,7 @@ using std::vector;
 #include "snapshot.h"
 #include "video_shadow.h"
 #include "background.h"
+#include "direct_swap.h"
 #include "../../desktop/src/deskproto.h"
 
 // main_macbox.cpp's tick-thread watchdog, where it exists (weak: this file
@@ -176,6 +177,9 @@ static int desk_wait(uint16 type, void *buf, int len, int *fd)
 }
 
 
+static bool DeskDirectDrop(void);
+static void DeskDirectChanged(bool was_direct);
+
 /*
  *  Monitor: the palette goes to the desktop
  */
@@ -188,8 +192,12 @@ public:
 	// (video_shadow.cpp); the window's depth draws into the window
 	virtual void switch_to_current_mode(void)
 	{
+		// The server's frame buffer is for the old format: put the
+		// window (or shadow screen) back first, then say so
+		bool was_direct = DeskDirectDrop();
 		uint32 base = ShadowSwitch(get_current_mode());
 		if (base) set_mac_frame_base(base);
+		DeskDirectChanged(was_direct);
 	}
 	virtual void set_palette(uint8 *pal, int num);
 	virtual void set_gamma(uint8 *gamma, int num) {}
@@ -216,6 +224,250 @@ void desk_monitor_desc::set_palette(uint8 *pal, int num)
 	send(desk_fd, &m, m.h.len, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
+
+/*
+ *  Direct drawing (docs/desktop.md "Direct drawing"): while the server
+ *  shows this Mac full screen and the Mac's current screen has the frame
+ *  buffer's exact format, the server lends us the frame buffer and
+ *  QuickDraw draws straight to the display. The input thread records the
+ *  server's requests; the Mac thread applies them in VideoInterrupt,
+ *  between two instructions of Mac code, so that nothing it draws is lost.
+ */
+
+static int desk_memfd = -1;			// the window buffer's memfd (kept open)
+static int input_fds[2] = { -1, -1 };		// descriptors of the last message received
+static pthread_mutex_t direct_lock = PTHREAD_MUTEX_INITIALIZER;
+static direct_request direct_req = { DIRECT_NONE, -1, -1 };	// under direct_lock
+static volatile int direct_pending;		// direct_req.want != DIRECT_NONE
+// The Mac thread's state
+static bool direct_on;
+static uint8 *direct_base;			// the page of the Mac's screen, now the frame buffer's
+static size_t direct_len, direct_skip, direct_copy;	// (the screen starts direct_skip into it)
+static bool direct_shadow;			// direct_base is the shadow screen (else desk_buf)
+static int direct_fb = -1, direct_ack = -1;
+static uint8 *direct_tmp;
+static size_t direct_tmp_len;
+static uint32 direct_count;
+
+static void desk_drop_fds(void);
+
+// recv() for the input thread, keeping up to two descriptors (DESK_DIRECT)
+static int desk_recv_input(void *buf, int len)
+{
+	desk_drop_fds();
+	struct iovec iov = { buf, (size_t)len };
+	char cbuf[CMSG_SPACE(2 * sizeof(int))];
+	struct msghdr mh;
+	memset(&mh, 0, sizeof mh);
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	mh.msg_control = cbuf;
+	mh.msg_controllen = sizeof cbuf;
+	ssize_t n = recvmsg(desk_fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+	if (n < 0) return (int)n;
+	int k = 0;
+	for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+		if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS)
+			continue;
+		int nf = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+		for (int i = 0; i < nf; i++) {
+			int fd;
+			memcpy(&fd, CMSG_DATA(cm) + i * sizeof(int), sizeof fd);
+			if (k < 2) input_fds[k++] = fd; else close(fd);
+		}
+	}
+	return (int)n;
+}
+
+static void desk_drop_fds(void)
+{
+	for (int i = 0; i < 2; i++) {
+		if (input_fds[i] >= 0) close(input_fds[i]);
+		input_fds[i] = -1;
+	}
+}
+
+static void direct_state(uint16 on, uint16 reason, uint32 serial)
+{
+	struct desk_direct m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_DIRECT_STATE;
+	m.h.len = sizeof m;
+	m.h.win = desk_win;
+	m.on = on;
+	m.reason = reason;
+	m.serial = serial;
+	send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+// Input thread: a DESK_DIRECT message (descriptors in input_fds)
+static void DeskDirectPost(const desk_direct *m)
+{
+	extern void MacboxWakeOnInput(void);
+	direct_request in;
+	memset(&in, 0, sizeof in);
+	in.want = m->on ? DIRECT_WANT_ON : DIRECT_WANT_OFF;
+	in.fb_fd = input_fds[0];
+	in.ack_fd = input_fds[1];
+	in.bpp = m->bpp; in.stride = m->stride; in.w = m->w; in.h = m->h_;
+	in.offset = m->offset; in.serial = m->serial;
+	if (in.want == DIRECT_WANT_ON && (in.fb_fd < 0 || in.ack_fd < 0)) {
+		// Say so: the server counts an offer as taken until it hears
+		// otherwise, and would stop copying the window meanwhile
+		desk_drop_fds();
+		direct_state(0, DESK_DIRECT_FAILED, in.serial);
+		return;
+	}
+	input_fds[0] = input_fds[1] = -1;	// (now the request's)
+	int drop_fb, drop_ack;
+	pthread_mutex_lock(&direct_lock);
+	direct_post(&direct_req, &in, &drop_fb, &drop_ack);
+	__atomic_store_n(&direct_pending, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&direct_lock);
+	if (drop_fb >= 0) close(drop_fb);
+	if (drop_ack >= 0) close(drop_ack);	// the server sees the pipe close
+	// An idle Mac thread applies it at its next tick
+	MacboxWakeOnInput();
+}
+
+// The Mac's current screen: address, format
+static bool direct_screen(uint8 **base, uint32 *bits, uint32 *bpr, uint32 *w, uint32 *h, bool *shadow)
+{
+	if (VideoMonitors.empty() || !desk_buf)
+		return false;
+	const video_mode &m = VideoMonitors[0]->get_current_mode();
+	if (m.depth > VDEPTH_8BIT)
+		return false;
+	*base = Mac2HostAddr(VideoMonitors[0]->get_mac_frame_base());
+	*bits = 1 << m.depth;
+	*bpr = m.bytes_per_row;
+	*w = m.x;
+	*h = m.y;
+	*shadow = ShadowDepth() != 0;
+	return true;
+}
+
+// Mac thread: give the window (or shadow screen) its own pages back
+static void direct_off(void)
+{
+	if (!direct_on)
+		return;
+	// The window: map the whole buffer again, so that it is one mapping
+	// of the memfd as before (the desktop's page tracking needs that)
+	const size_t whole = (desk_size + 4095) & ~(size_t)4095;
+	int r = direct_shadow ? direct_remap(direct_base, direct_len, direct_skip, direct_copy, -1, 0, direct_tmp)
+	                      : direct_remap(direct_base, whole, 0, direct_copy, desk_memfd, 0, direct_tmp);
+	if (r < 0) {
+		// The frame buffer may be gone from under the Mac: put memory
+		// there whatever it takes, with the picture saved in direct_tmp
+		void *p = direct_shadow
+			? mmap(direct_base, direct_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+			: mmap(direct_base, whole, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, desk_memfd, 0);
+		if (p == (void *)direct_base) memcpy(direct_base + direct_skip, direct_tmp, direct_copy);
+		printf("macbox: direct drawing: could not put the screen back (%s)\n", strerror(errno));
+	}
+	if (direct_shadow) ShadowHold(false);	// repaint the window from the shadow screen
+	direct_on = false;
+	close(direct_fb);
+	close(direct_ack);	// the server may draw again
+	direct_fb = direct_ack = -1;
+}
+
+// Mac thread: take the frame buffer if this screen has its format
+static void direct_on_apply(direct_request &q)
+{
+	uint8 *base;
+	uint32 bits, bpr, w, h;
+	bool shadow;
+	if (!direct_screen(&base, &bits, &bpr, &w, &h, &shadow) ||
+	    !direct_format_ok(&q, bits, bpr, w, h, base) ||
+	    (!shadow && (base != desk_buf || desk_memfd < 0))) {
+		close(q.fb_fd);
+		close(q.ack_fd);
+		direct_state(0, DESK_DIRECT_FORMAT, q.serial);
+		return;
+	}
+	// (a 1-bit screen may start inside its page, as the frame buffer does)
+	size_t skip = q.offset, copy = (size_t)bpr * h, len = (skip + copy + 4095) & ~(size_t)4095;
+	uint8 *page = base - skip;
+	if (direct_tmp_len < copy) {
+		free(direct_tmp);
+		direct_tmp = (uint8 *)malloc(copy);
+		direct_tmp_len = direct_tmp ? copy : 0;
+	}
+	if (!direct_tmp) {
+		close(q.fb_fd);
+		close(q.ack_fd);
+		direct_state(0, DESK_DIRECT_FAILED, q.serial);
+		return;
+	}
+	if (shadow) ShadowHold(true);	// the shadow screen is now the display
+	if (direct_remap(page, len, skip, copy, q.fb_fd, 0, direct_tmp) < 0) {
+		int e = errno;
+		void *p = shadow
+			? mmap(page, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+			: mmap(page, (desk_size + 4095) & ~(size_t)4095, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, desk_memfd, 0);
+		if (p == (void *)page) memcpy(base, direct_tmp, copy);
+		if (shadow) ShadowHold(false);
+		close(q.fb_fd);
+		close(q.ack_fd);
+		printf("macbox: direct drawing: cannot map the frame buffer (%s)\n", strerror(e));
+		direct_state(0, DESK_DIRECT_FAILED, q.serial);
+		return;
+	}
+	direct_on = true;
+	direct_base = page;
+	direct_len = len;
+	direct_skip = skip;
+	direct_copy = copy;
+	direct_shadow = shadow;
+	direct_fb = q.fb_fd;
+	direct_ack = q.ack_fd;
+	if (direct_count++ < 3 || !(direct_count & 255))
+		printf("macbox: direct drawing on (%u bpp, %u bytes/row, %ux%u%s, %u times)\n",
+		       bits, bpr, w, h, shadow ? ", shadow screen" : "", direct_count);
+	direct_state(1, DESK_DIRECT_OK, q.serial);
+}
+
+// Mac thread, at every 60 Hz interrupt (VideoInterrupt)
+void DeskDirectPoll(void)
+{
+	if (!__atomic_load_n(&direct_pending, __ATOMIC_ACQUIRE))
+		return;
+	direct_request q;
+	pthread_mutex_lock(&direct_lock);
+	direct_take(&direct_req, &q);
+	__atomic_store_n(&direct_pending, 0, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&direct_lock);
+	if (q.want == DIRECT_WANT_OFF) {
+		direct_off();
+	} else if (q.want == DIRECT_WANT_ON) {
+		if (direct_on) {		// (a new offer: the old pipe ends)
+			close(q.fb_fd);
+			close(q.ack_fd);
+			return;
+		}
+		direct_on_apply(q);
+	}
+}
+
+// Mac thread: stop drawing directly before the screen changes (a depth
+// switch, a snapshot). Returns whether it was on.
+static bool DeskDirectDrop(void)
+{
+	DeskDirectPoll();		// (an OFF waiting: same thing)
+	bool was = direct_on;
+	direct_off();
+	return was;
+}
+
+// After a depth switch: the server may offer the frame buffer again
+static void DeskDirectChanged(bool was_direct)
+{
+	(void)was_direct;
+	if (desk_fd >= 0)
+		direct_state(0, DESK_DIRECT_CHANGED, 0);
+}
 
 /*
  *  Input from the desktop
@@ -489,7 +741,7 @@ static void *desk_input_func(void *arg)
 			continue;
 		}
 		unsigned consecutive = moves;
-		int n = recv(desk_fd, msg, sizeof msg, MSG_DONTWAIT);
+		int n = desk_recv_input(msg, sizeof msg);
 		if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 		if (n <= 0) {
 			__atomic_store_n(&desk_background, 0, __ATOMIC_RELAXED);
@@ -518,6 +770,11 @@ dispatch:
 			MacboxWakeOnInput();
 			continue;
 		}
+		if (n == sizeof(desk_direct) && ((desk_hdr *)msg)->type == DESK_DIRECT) {
+			DeskDirectPost((const desk_direct *)msg);
+			continue;
+		}
+		desk_drop_fds();
 		if (n == sizeof(desk_pcm) && ((desk_hdr *)msg)->type == DESK_PCM) {
 			desk_pcm block;
 			memcpy(&block, msg, sizeof block);
@@ -535,7 +792,7 @@ dispatch:
 		// Never merge drag samples or cross a key/button/clipboard boundary.
 		if (!buttons && ev.kind == DESK_EV_MOUSE_MOVE) {
 			for (int i = 0; i < 7; i++) {
-				n = recv(desk_fd, msg, sizeof msg, MSG_DONTWAIT);
+				n = desk_recv_input(msg, sizeof msg);
 				if (n <= 0) break;
 				struct desk_event next;
 				if (n < (int)sizeof next) break;
@@ -771,8 +1028,15 @@ bool DeskVideoInit(bool classic)
 		if (getenv("MACBOX_PRELOAD")) nw.flags |= DESK_WF_PRELOAD;
 	}
 	if (fixed) nw.flags |= DESK_WF_RESTORE;
+	// A screen-sized Mac gets the frame buffer's rows if they are wider,
+	// so that full screen it can draw there directly (DeskDirectPoll). A
+	// restored snapshot keeps the stride it was taken with.
+	const uint32 own_bpr = (uint32)w * (desk_depth / 8);
+	if (desk_depth == 8 && ((integrated || dedicated) ? !fixed || fix_bpr > own_bpr : false))
+		nw.flags |= DESK_WF_FBSTRIDE;
 	strcpy(nw.title, title);
 	struct desk_window win;
+	memset(&win, 0, sizeof win);	// (an older desk sends no fb_page_offset)
 	int fd = -1;
 	if (send(desk_fd, &nw, sizeof nw, MSG_NOSIGNAL) < 0 ||
 	    desk_wait(DESK_WINDOW, &win, sizeof win, &fd) < 0 || fd < 0) {
@@ -791,7 +1055,8 @@ bool DeskVideoInit(bool classic)
 	}
 	desk_buf = (uint8 *)mmap(fixed ? (void *)fix_addr : NULL, desk_size, PROT_READ | PROT_WRITE,
 	                         MAP_SHARED | (fixed ? MAP_FIXED : 0), fd, 0);
-	close(fd);
+	// Direct drawing maps the window's pages back from it (DeskDirectPoll)
+	desk_memfd = fd;
 	if (desk_buf == MAP_FAILED) {
 		perror("macbox: mmap desktop window");
 		return false;
@@ -814,7 +1079,7 @@ bool DeskVideoInit(bool classic)
 	       desk_close_shutdown ? ", close box shuts the Mac down" : "");
 	// 1, 2 and 4 bpp (and 8 in a direct-colour window) at the same size
 	shadow_surface surface = { desk_buf, desk_stride, desk_w, desk_h, desk_depth };
-	ShadowInit(surface, mode, modes, desk_in_background);
+	ShadowInit(surface, mode, modes, desk_in_background, win.fb_page_offset);
 	desk_monitor_desc *monitor = new desk_monitor_desc(modes, mode.depth, mode.resolution_id);
 	monitor->set_mac_frame_base(Host2MacAddr(desk_buf));
 	VideoMonitors.push_back(monitor);
@@ -1062,6 +1327,50 @@ void DeskFileCancel(uint32 id)
 	send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
+/*
+ *  Quiet front Mac (desktop/src/wm.c, DESK_BUSY): the tick thread says when
+ *  Mac OS has not reached an idle point for half a second, the Mac thread
+ *  when it reaches one again. Only changes are sent. The lock keeps the
+ *  two messages in the order of the state they report; the tick thread
+ *  only tries it, so it never waits for the Mac thread.
+ */
+static pthread_mutex_t desk_busy_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32 desk_busy_sent;
+
+static void desk_busy_send(uint32 busy)
+{
+	struct desk_busy m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_BUSY;
+	m.h.len = sizeof m;
+	m.h.win = desk_win;
+	m.busy = busy;
+	if (send(desk_fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof m)
+		desk_busy_sent = busy;
+}
+
+// Tick thread, at most once a tick.
+void DeskBusy(void)
+{
+	if (desk_fd < 0 || !desk_window_mode || __atomic_load_n(&desk_busy_sent, __ATOMIC_RELAXED) ||
+	    pthread_mutex_trylock(&desk_busy_lock))
+		return;
+	if (!desk_busy_sent)
+		desk_busy_send(1);
+	pthread_mutex_unlock(&desk_busy_lock);
+}
+
+// Mac thread, at every idle point: one load unless desk was told busy.
+void DeskIdleAgain(void)
+{
+	if (!__atomic_load_n(&desk_busy_sent, __ATOMIC_RELAXED))
+		return;
+	pthread_mutex_lock(&desk_busy_lock);
+	if (desk_busy_sent && desk_fd >= 0)
+		desk_busy_send(0);
+	pthread_mutex_unlock(&desk_busy_lock);
+}
+
 void DeskVideoExit(void)
 {
 	if (desk_thread_active) {
@@ -1069,7 +1378,10 @@ void DeskVideoExit(void)
 		pthread_join(desk_thread, NULL);
 		desk_thread_active = false;
 	}
+	DeskDirectDrop();	// (the Mac thread has stopped)
 	ShadowExit();		// before the window's buffer goes
+	if (desk_memfd >= 0) close(desk_memfd);
+	desk_memfd = -1;
 	if (desk_fd >= 0)
 		close(desk_fd);	// the server removes the window
 	desk_fd = -1;
@@ -1091,6 +1403,9 @@ bool DeskScreen(uint8 **buf, uint32 *w, uint32 *h, uint32 *bpr, uint32 *map_len)
 {
 	if (!desk_buf || desk_buf == MAP_FAILED)
 		return false;
+	// A snapshot saves the window's own pages, not the frame buffer's
+	if (DeskDirectDrop())
+		DeskDirectChanged(true);
 	*buf = desk_buf; *w = desk_w; *h = desk_h; *bpr = desk_stride;
 	*map_len = (desk_size + 4095) & ~(size_t)4095;
 	return true;

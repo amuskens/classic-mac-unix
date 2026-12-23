@@ -45,6 +45,13 @@ struct PendingTicks {
 		periods += count;
 		if (count > 1) slept += count - 1;
 	}
+	// Periods counted by the tick signal's handler (TickSignalCount),
+	// which never takes the lock: `slept` of them were a pause.
+	void fold(uint32_t count, uint32_t slept_count)
+	{
+		periods += count;
+		slept += slept_count;
+	}
 	uint32_t take()
 	{
 		uint32_t n = periods;
@@ -60,6 +67,74 @@ struct PendingTicks {
 		uint32_t n = elapsed ? slept : 0;
 		slept = 0;
 		return 1 + (n < 8 ? n : 8);
+	}
+};
+
+// The tick signal (main_macbox.cpp): a POSIX timer on CLOCK_MONOTONIC
+// sends SIG_IRQ straight to the Mac thread every period. The kernel counts
+// the expirations a late or blocked signal stood for (si_overrun), so the
+// Mac's Ticks follow the clock without a clock read. A stall of more than
+// a second is not paid, as the tick thread's resync never paid it.
+// `pause` is true when the Mac thread held the signal back for an idle
+// pause of several periods: those periods count as slept, so the VBL
+// queue keeps its rate (PendingTicks::vbl_services).
+struct TickSignalCount {
+	uint32_t periods, slept, dropped, cap;
+	bool pause;
+
+	TickSignalCount(int overrun, bool pause_, uint32_t cap_ = 60) : cap(cap_)
+	{
+		periods = 1 + (overrun > 0 ? (uint32_t)overrun : 0);
+		dropped = 0;
+		if (periods > cap) {
+			dropped = periods - cap;
+			periods = cap;
+		}
+		pause = pause_;
+		slept = pause ? periods - 1 : 0;
+	}
+	// The expiries counted above are TickInterval::periods of the
+	// Mac's (see below): turn them into periods.
+	template <class Interval> void pace(Interval &interval)
+	{
+		periods = interval.periods(periods);
+		slept = pause ? periods - 1 : 0;
+	}
+};
+
+// The tick signal's timer runs at the Mac's period only where the kernel
+// can time it. Linux raises a periodic timer's interval to the clock's
+// resolution (hrtimer_forward). m68k has only low-resolution timers, so
+// that is one jiffy: 10 ms at HZ=100, below the 16.625 ms period, but
+// 16.667 ms at HZ=60 (the portable kernel). There one expiry a jiffy, paid
+// as one period, ran the Mac's Ticks at 60.00 a second instead of 60.15.
+// The timer is armed with the interval the kernel will run (`interval`),
+// which keeps its phase on CLOCK_MONOTONIC, and each expiry is paid with
+// the Mac periods its interval covers; the remainder carries over, so
+// Ticks keep 60.15 a second, with no clock read. 32-bit arithmetic only.
+struct TickInterval {
+	uint32_t period = 0, interval = 0, rest = 0;
+
+	void init(uint32_t period_ns, uint32_t resolution_ns)
+	{
+		period = period_ns;
+		interval = resolution_ns > period_ns ? resolution_ns : period_ns;
+		rest = 0;
+	}
+	bool rounded() const { return interval != period; }
+	uint32_t periods(uint32_t expiries)
+	{
+		if (!rounded())
+			return expiries;
+		uint32_t n = 0;
+		for (uint32_t i = 0; i < expiries; i++) {
+			rest += interval;	// rest < period before, so no overflow
+			while (rest >= period) {
+				rest -= period;
+				n++;
+			}
+		}
+		return n;
 	}
 };
 

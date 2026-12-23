@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""A `docker` for hosts whose own Docker is down or short of disk: runs the
+command on another Mac over ssh and mirrors the host folders it mounts.
+
+The Snow bench (tools/speed/snow-bench.py --docker-host USER@HOST) puts a
+`docker` link to this first in PATH, so scripts/build.sh and
+scripts/make-hda.sh run unchanged:
+
+  docker build ... DIR      DIR is copied over, then built there
+  docker volume|images|info passed through (named volumes live there)
+  docker run -v SRC:DST ... every host folder or file SRC is copied to
+                            ~/snow-bench-remote/SRC there first; after the
+                            run, writable folders are copied back: of a git
+                            tree only out/, files newer here are kept and
+                            nothing here is deleted
+
+  SNOW_BENCH_DOCKER_HOST  USER@HOST (required)
+  SNOW_BENCH_SSH_KEY      ssh identity file (optional)
+  SNOW_BENCH_REMOTE_DIR   mirror folder there (default snow-bench-remote)
+
+Never copied from or to a mounted git tree: .git, tools/snowdrive/target,
+out/snow-bench, out/hda-work.*, out/system753 and disk images in out/ and
+images/ (Apple software stays on this Mac).
+"""
+import os
+import shlex
+import subprocess
+import sys
+
+HOST = os.environ.get("SNOW_BENCH_DOCKER_HOST")
+KEY = os.environ.get("SNOW_BENCH_SSH_KEY")
+RDIR = os.environ.get("SNOW_BENCH_REMOTE_DIR", "snow-bench-remote")
+RPATH = "/Applications/Docker.app/Contents/Resources/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=120",
+       "-o", "ControlPath=/tmp/snow-bench-ssh-%C"]
+if KEY:
+    SSH += ["-i", KEY, "-o", "IdentitiesOnly=yes"]
+# for a mounted git tree only (OUT_EXCLUDES: the same, from inside out/)
+EXCLUDES = ["/.git", "/tools/snowdrive/target", "/out/snow-bench", "/out/hda-work.*", "/out/system753",
+            "/out/*.hda", "/out/*.dsk", "/images/*.hda", "/images/*.dsk"]
+OUT_EXCLUDES = [e[4:] for e in EXCLUDES if e.startswith("/out/")]
+
+
+def ssh(cmd, **kw):
+    return subprocess.run(SSH + [HOST, cmd], **kw)
+
+
+_home = None
+
+
+def remote(path):
+    """Where host path PATH is mirrored on the build host."""
+    global _home
+    if _home is None:
+        _home = ssh("echo $HOME", capture_output=True, text=True, check=True).stdout.strip()
+    return f"{_home}/{RDIR}{os.path.abspath(path)}"
+
+
+def rsync(src, dst, folder, excludes=(), update=False):
+    args = ["rsync", "-a", "-e", " ".join(map(shlex.quote, SSH))] + (["--update"] if update else [])
+    if folder:
+        args += [f"--exclude={e}" for e in excludes]
+        src, dst = src.rstrip("/") + "/", dst.rstrip("/") + "/"
+    subprocess.run(args + [src, dst], check=True, stdout=subprocess.DEVNULL)
+
+
+def push(path):
+    r = remote(path)
+    folder = os.path.isdir(path)
+    ssh(f"mkdir -p {shlex.quote(r if folder else os.path.dirname(r))}", check=True)
+    rsync(path, f"{HOST}:{r}", folder, EXCLUDES if is_tree(path) else ())
+    return r
+
+
+def is_tree(path):
+    return os.path.isdir(path) and os.path.exists(os.path.join(path, ".git"))
+
+
+def pull(path):
+    """Copy a writable mount back. Of a git tree only out/ comes back (the
+    build's products): the sources here may have changed during the run.
+    --update: a file newer here is kept."""
+    if is_tree(path):
+        rsync(f"{HOST}:{remote(path)}/out", os.path.join(path, "out"), True, OUT_EXCLUDES, update=True)
+    else:
+        rsync(f"{HOST}:{remote(path)}", path, True, update=True)
+
+
+def main(argv):
+    if not HOST:
+        sys.exit("remote-docker: set SNOW_BENCH_DOCKER_HOST=USER@HOST")
+    if not argv:
+        sys.exit("remote-docker: no command")
+    out = []
+    back = []
+    if argv[0] == "build":
+        # the last argument is the context folder
+        ctx = argv[-1]
+        out = ["build"] + argv[1:-1] + [push(ctx)]
+    elif argv[0] == "run":
+        i = 1
+        out = ["run"]
+        while i < len(argv):
+            a = argv[i]
+            if a in ("-v", "--volume") and i + 1 < len(argv):
+                spec = argv[i + 1]
+                src, _, rest = spec.partition(":")
+                if src.startswith("/") or src.startswith("."):
+                    if not os.path.exists(src):
+                        os.makedirs(src, exist_ok=True)
+                    r = push(src)
+                    if os.path.isdir(src) and not rest.endswith(":ro"):
+                        back.append(src)
+                    spec = f"{r}:{rest}"
+                out += [a, spec]
+                i += 2
+                continue
+            if a in ("-e", "--env") and i + 1 < len(argv):
+                kv = argv[i + 1]
+                if "=" not in kv:
+                    if kv not in os.environ:
+                        i += 2
+                        continue
+                    kv = f"{kv}={os.environ[kv]}"
+                out += [a, kv]
+                i += 2
+                continue
+            if a in ("-it", "-ti", "-t", "-i"):
+                i += 1
+                continue
+            out.append(a)
+            i += 1
+    else:
+        out = argv
+    cmd = f"export PATH={RPATH}; docker " + " ".join(map(shlex.quote, out))
+    r = ssh(cmd)
+    for src in back:
+        pull(src)
+    return r.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

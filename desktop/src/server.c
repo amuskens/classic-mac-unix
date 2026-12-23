@@ -57,12 +57,16 @@
 #include "printconf.h"
 #include "clip.h"
 #include "filedialog.h"
+#include "grants.h"
 #include "route.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
+static int user_file(const char *name, char *text, int size, int write);
+struct Client;
+static void mount_granted_places(struct Client *c);
 
 #define MAX_CLIENTS 16
 #define MAX_INPUTS 8
@@ -91,6 +95,7 @@ typedef struct Client {
 	unsigned queued, next;
 	ClipPeer clip;		/* the session clipboard's view of it (clip.c) */
 	RoutePeer route;	/* its requests to open documents in app Macs (route.c) */
+	int places_mounted;	/* its granted places were mounted when it connected (grants.c) */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -204,6 +209,23 @@ static int set_palette(const uint8_t (*brand)[3])
 	return 1;
 }
 
+/* A Mac drawing straight into an 8-bit frame buffer: its own colours. */
+static int put_cmap(const uint8_t (*rgb)[3])
+{
+	uint16_t r[256], g[256], b[256];
+	for (int i = 0; i < 256; i++) {
+		r[i] = rgb[i][0] * 0x0101;
+		g[i] = rgb[i][1] * 0x0101;
+		b[i] = rgb[i][2] * 0x0101;
+	}
+	struct fb_cmap cmap = { 0, 256, r, g, b, NULL };
+	if (ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0) {
+		LOG("direct drawing: FBIOPUTCMAP: %s", strerror(errno));
+		return 0;
+	}
+	return 1;
+}
+
 /* The splash owns the display until the first desktop repaint. Fixed
  * palettes and packed displays use the normal conversion path throughout. */
 int plat_startup_palette(const uint8_t (*rgb)[3])
@@ -263,6 +285,8 @@ static int fb_init(const char *dev)
 		LOG("fb mmap: %s", strerror(errno));
 		return -1;
 	}
+	/* PowerPC maps it cache-inhibited: fills there avoid dcbz (gfx.h) */
+	gfx_set_uncached(fb_map, fb_map_len);
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
 	if (fb_bpp == 8 && !display.gray && !display.console) {
 		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
@@ -287,6 +311,8 @@ void plat_present(Rect r)
 	r = rect_isect(r, rect_make(0, 0, screen.w, screen.h));
 	remote_damage(r);
 	if (!shadow || energy_level == 2) return;
+	/* (wm.c takes the screen back before it draws; this catches the rest) */
+	wm_direct_stop();
 	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
 	if (fb_bpp == 16) {
 		display_present_rgb555(&screen, wm_rgb, colors, pix, fb_fix.line_length, r);
@@ -360,6 +386,14 @@ int plat_mouse_pending(void)
 static int sound_priority_switch(void)
 {
 	return !getenv("DESK_NO_SOUND_PRIORITY") && access("/etc/desk/no-sound-priority", F_OK) != 0;
+}
+
+/* Quiet front Mac (wm.c). Read at startup and again, at most once a
+ * second, when a Mac reports that it is busy, so a test can turn it off
+ * and on between two runs without restarting desk. */
+static int quiet_front_switch(void)
+{
+	return !getenv("DESK_NO_QUIET_FRONT") && access("/etc/desk/no-quiet-front", F_OK) != 0;
 }
 
 static void input_priority_apply(void);
@@ -558,6 +592,138 @@ static int send_msg(Client *c, void *msg, int len, int fd)
 		return -1;
 	}
 	return 0;
+}
+
+/* ------------------------------------------------------ direct drawing */
+
+/* docs/desktop.md "Direct drawing": the frame buffer goes to a full-screen
+ * Mac whose screen has exactly its format, so QuickDraw draws on the
+ * display with no copying. 8 bits: the indexed frame buffer the desktop
+ * draws on itself, with the Mac's colours the desktop's (identity
+ * palette). 1 bit: black is 1, as on the Mac. The pixels must start on a
+ * page: a Mac keeps its screen's address. */
+/* A 1-bit screen may start inside its page: the client's shadow screen
+ * starts at the same place in its own (DESK_WINDOW fb_page_offset). The
+ * 8-bit window buffer is the memfd's pages, so there it must be 0. */
+static unsigned direct_page_offset(void)
+{
+	return fb_fd >= 0 && fb_bpp == 1 ? fb_fix.smem_start & 4095 : 0;
+}
+
+static int direct_fb_ok(void)
+{
+	if (fb_fd < 0 || display.console)
+		return 0;
+	if (fb_bpp == 8)
+		return !(fb_fix.smem_start & 4095) && wm_direct_fb && !display.gray &&
+		       fb_fix.visual == FB_VISUAL_PSEUDOCOLOR;
+	/* The Mac's 1 bits are black: MONO01 (MONO10 is the reverse) */
+	return fb_bpp == 1 && fb_fix.visual == FB_VISUAL_MONO01;
+}
+
+int plat_direct_capable(const Win *w)
+{
+	const Client *c = w->cl;
+	return direct_fb_ok() && c && c->mac && c->fd >= 0 && viewer < 0 && !energy_level &&
+	       w->bw == screen.w && w->bh == screen.h &&
+	       (fb_bpp != 8 || w->stride == (int)fb_fix.line_length);
+}
+
+int plat_direct_offer(Win *w)
+{
+	static uint32_t serial;
+	Client *c = w->cl;
+	int p[2];
+	if (!c || pipe2(p, O_CLOEXEC) < 0)
+		return -1;
+	struct desk_direct m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_DIRECT;
+	m.h.len = sizeof m;
+	m.h.win = w->id;
+	m.on = 1;
+	m.bpp = fb_bpp;
+	m.stride = fb_fix.line_length;
+	m.w = screen.w;
+	m.h_ = screen.h;
+	m.offset = direct_page_offset();
+	m.serial = ++serial;
+	int fds[2] = { fb_fd, p[1] };
+	struct iovec iov = { &m, sizeof m };
+	struct msghdr mh = { 0 };
+	char cbuf[CMSG_SPACE(sizeof fds)];
+	memset(cbuf, 0, sizeof cbuf);
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	mh.msg_control = cbuf;
+	mh.msg_controllen = sizeof cbuf;
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+	cm->cmsg_level = SOL_SOCKET;
+	cm->cmsg_type = SCM_RIGHTS;
+	cm->cmsg_len = CMSG_LEN(sizeof fds);
+	memcpy(CMSG_DATA(cm), fds, sizeof fds);
+	int ok = sendmsg(c->fd, &mh, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof m;
+	close(p[1]);
+	if (!ok) {
+		close(p[0]);
+		return -1;
+	}
+	w->direct_fd = p[0];
+	if (w->direct_grants < 3)
+		LOG("direct drawing offered to %s (pid %d): %d bpp, %u bytes/row",
+		    c->name, (int)c->pid, fb_bpp, fb_fix.line_length);
+	return 0;
+}
+
+/* The client closes the pipe once it draws into its own buffer again (or
+ * dies). Wait at most 300 ms: a Mac thread that is stopped cannot answer,
+ * and the desktop must not hang on it. */
+void plat_direct_revoke(Win *w)
+{
+	if (w->direct_fd < 0) return;
+	Client *c = w->cl;
+	if (c && c->fd >= 0) {
+		struct desk_direct m;
+		memset(&m, 0, sizeof m);
+		m.h.type = DESK_DIRECT;
+		m.h.len = sizeof m;
+		m.h.win = w->id;
+		send_msg(c, &m, sizeof m, -1);
+	}
+	uint32_t t0 = plat_now_ms();
+	int done = 0;
+	for (;;) {
+		int left = 300 - (int)(plat_now_ms() - t0);
+		if (left <= 0) break;
+		struct pollfd pf = { w->direct_fd, POLLIN, 0 };
+		int r = poll(&pf, 1, left);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) break;
+		char b[16];
+		ssize_t n = read(w->direct_fd, b, sizeof b);
+		if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) { done = 1; break; }
+	}
+	if (!done)
+		LOG("direct drawing: window %d did not give the screen back within 300 ms", w->id);
+	else if (w->direct_revokes <= 3)
+		LOG("direct drawing: window %d gave the screen back in %u ms", w->id,
+		    (unsigned)(plat_now_ms() - t0));
+	if (w->direct_clut)
+		set_palette(NULL);	/* wm.c repaints the window through its table */
+	/* A 1-bit screen: until the Mac's window catches up, the desktop's
+	 * own copy of the screen is older than what the Mac drew. Read the
+	 * frame buffer back, so that anything presented meanwhile is current. */
+	if (fb_bpp == 1 && shadow && fb_map) {
+		const uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+		for (int y = 0; y < screen.h; y++) {
+			const uint8_t *row = pix + (size_t)y * fb_fix.line_length;
+			uint8_t *d = shadow + (size_t)y * screen.w;
+			for (int x = 0; x < screen.w; x++)
+				d[x] = row[x >> 3] & (0x80 >> (x & 7)) ? C_BLACK : C_WHITE;
+		}
+	}
+	close(w->direct_fd);
+	w->direct_fd = -1;
 }
 
 static void send_error(Client *c, int code, const char *msg)
@@ -1422,7 +1588,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	}
 	int dedicated = m->flags & DESK_WF_SPACE;
 	if (dedicated && (c->nwins ||
-	    (m->flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32 | DESK_WF_RESTORE)) !=
+	    (m->flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32 | DESK_WF_RESTORE | DESK_WF_FBSTRIDE)) !=
 	        (DESK_WF_SPACE | DESK_WF_RAW | DESK_WF_POLL) || !mac_peer(c))) {
 		send_error(c, EPERM, "only a full-system Mac may start in its own Space");
 		return;
@@ -1461,6 +1627,12 @@ static void new_window(Client *c, struct desk_new_window *m)
 	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER) ||
 	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL);
 	int stride = ((zoom ? screen.w : w) * bytes + 3) & ~3;
+	/* A screen-sized Mac may later draw straight into the frame buffer
+	 * (direct drawing): give it the frame buffer's rows. */
+	if ((m->flags & (DESK_WF_FBSTRIDE | DESK_WF_RAW)) == (DESK_WF_FBSTRIDE | DESK_WF_RAW) && !zoom &&
+	    bytes == 1 && w == screen.w && h == screen.h && wm_direct_on && direct_fb_ok() && fb_bpp == 8 &&
+	    (int)fb_fix.line_length > stride && fb_fix.line_length <= 4096)
+		stride = fb_fix.line_length;
 	/* a few spare rows: a Mac's ROM writes just past the last row while it
 	 * sets up the screen (Basilisk also allocates its frame buffers with
 	 * two extra rows) */
@@ -1509,6 +1681,8 @@ static void new_window(Client *c, struct desk_new_window *m)
 	if (flags & DESK_WF_RAW)
 		c->mac = 1;
 	mac_priority_init(c, flags);
+	if (c->verified_mac)
+		mount_granted_places(c);
 	struct desk_window r;
 	memset(&r, 0, sizeof r);
 	r.h.type = DESK_WINDOW;
@@ -1518,6 +1692,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	r.h_ = h;
 	r.stride = stride;
 	r.size = size;
+	r.fb_page_offset = direct_page_offset();
 	int sent = send_msg(c, &r, sizeof r, fd);
 	close(fd);
 	/* desk_wait drops events before DESK_WINDOW. Send the initial guest
@@ -1713,6 +1888,106 @@ void plat_file_answer(void *cookie, uint32_t id, int status, int replacing, uint
 		}
 }
 
+/* Each application's last choice, kept in the user's home and read and
+ * written there as the user (user_file) */
+int plat_file_history(char *text, int size, int write)
+{
+	return user_file(".desk-file-history", text, size, write);
+}
+
+/* ------------------------------------------------ granted places (grants.c)
+ * What a Mac may use beyond its shared folder: the user's home folders
+ * and other volumes, mounted into its Volumes folder from out here. */
+
+/* The Mac of client C: its record key and its shared folder */
+static int mac_grant_key(Client *c, char key[GRANT_KEY], char *root, size_t size)
+{
+	char instance[33];
+	return c->verified_mac && mac_peer(c) && mac_instance(c->pid, instance) &&
+	       grants_key(sess_uid, instance, key) && mac_share_root(c, root, size) == 0;
+}
+
+/* When a Mac connects, and again whenever it asks for a dialog (a disk
+ * may have come since): the places it was granted before are mounted, and
+ * the others are offered as closed folders, which bring the question when
+ * the Mac looks into one. */
+static void mount_granted_places(Client *c)
+{
+	char key[GRANT_KEY], root[DESK_FILE_REL];
+	Place places[PLACE_MAX];
+	if (!sess_uid || !mac_grant_key(c, key, root, sizeof root))
+		return;
+	int first = !c->places_mounted;
+	c->places_mounted = 1;
+	int n = places_list(sess_home, places, PLACE_MAX);
+	for (int i = 0; i < n; i++)
+		if (grants_has(sess_uid, key, places[i].id)) {
+			if (!first)
+				continue;	/* (a dialog mounts what is new when a file is chosen) */
+			int err = grants_mount(c->pid, root, &places[i]);
+			LOG("places: \"%s\" for %s (pid %d, %s): %s", places[i].name, c->name, c->pid, key,
+			    err ? "could not be mounted" : "mounted");
+		} else if (grants_offer(c->pid, root, &places[i]) && first)
+			LOG("places: \"%s\" could not be offered to %s (pid %d, %s)", places[i].name, c->name,
+			    c->pid, key);
+}
+
+/* The places the dialog offers the Mac of C, and how the question names it */
+static int file_places(Client *c, FilePlace *out, char *who, size_t who_size)
+{
+	char key[GRANT_KEY], root[DESK_FILE_REL];
+	Place places[PLACE_MAX];
+	if (!sess_uid || !mac_grant_key(c, key, root, sizeof root))
+		return 0;
+	/* an application in its own Mac by its profile's name; any other Mac
+	 * by its window's, since a grant covers every application in it */
+	if (!strncmp(key, "p-", 2))
+		snprintf(who, who_size, "%s", key + 2);
+	else
+		snprintf(who, who_size, "%.30s", c->name[0] ? c->name : "this Mac");
+	int n = places_list(sess_home, places, FDLG_PLACES < PLACE_MAX ? FDLG_PLACES : PLACE_MAX);
+	for (int i = 0; i < n; i++) {
+		memset(&out[i], 0, sizeof out[i]);
+		snprintf(out[i].name, sizeof out[i].name, "%s", places[i].name);
+		snprintf(out[i].path, sizeof out[i].path, "%s", places[i].path);
+		out[i].home = places[i].home;
+		out[i].readonly = places[i].readonly;
+		out[i].granted = grants_has(sess_uid, key, places[i].id);
+	}
+	return n;
+}
+
+/* The user chose a file in the place NAME in the dialog of this client:
+ * that is the grant. Mount it (again: Home may have new folders) and
+ * record it. */
+int plat_file_grant(void *cookie, const char *name)
+{
+	Client *c = NULL;
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i] == cookie) c = clients[i];
+	char key[GRANT_KEY], root[DESK_FILE_REL];
+	Place places[PLACE_MAX];
+	if (!c || !sess_uid || !mac_grant_key(c, key, root, sizeof root))
+		return -1;
+	int n = places_list(sess_home, places, PLACE_MAX);
+	for (int i = 0; i < n; i++) {
+		if (strcmp(places[i].name, name))
+			continue;
+		int had = grants_has(sess_uid, key, places[i].id);
+		int err = grants_mount(c->pid, root, &places[i]);
+		if (err) {
+			LOG("places: \"%s\" for %s (pid %d, %s) could not be mounted (%d)", name, c->name, c->pid, key, err);
+			return -1;
+		}
+		if (!had) {
+			LOG("places: the user allowed %s (pid %d, %s) to use \"%s\"%s", c->name, c->pid, key, name,
+			    grants_set(sess_uid, key, places[i].id, 1) ? " (not recorded: for this run only)" : "");
+		}
+		return 0;
+	}
+	return -1;
+}
+
 /* In the child that reads a folder for the dialog */
 int plat_file_user(void)
 {
@@ -1741,8 +2016,15 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 		why = "its window is full screen";
 	else if (mac_share_root(c, root, sizeof root) < 0)
 		why = "no shared folder record";
-	int err = why ? 0 : fdlg_open(m, root, w, c);
-	if (!why && !err)
+	FilePlace places[FDLG_PLACES];
+	char who[40] = "";
+	if (!why && c->verified_mac)
+		mount_granted_places(c);
+	int nplaces = why ? 0 : file_places(c, places, who, sizeof who);
+	int err = why ? 0 : fdlg_open(m, root, w, c, places, nplaces, who);
+	if (!why && !err && m->kind == DESK_FILE_PLACE)
+		LOG("places: %s (pid %d) looks into \"%.31s\", request %u", c->name, c->pid, m->name, m->id);
+	else if (!why && !err)
 		LOG("native %s dialog for %s (pid %d), request %u", m->kind == DESK_FILE_SAVE ? "Save" : "Open",
 		    c->name, c->pid, m->id);
 	if (err)
@@ -1777,6 +2059,8 @@ static void client_message(int slot)
 		struct desk_dock_item dock;
 		struct desk_recent_item recent;
 		struct desk_file_ask file;
+		struct desk_busy busy;
+		struct desk_direct direct;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -1830,6 +2114,18 @@ static void client_message(int slot)
 		if (n == sizeof m.edit && !c->mac && (w = client_win(c, m.h.win)) &&
 		    !(w->flags & (DESK_WF_FINDER | DESK_WF_RAW)))
 			w->edit_mask = m.edit.mask;
+		break;
+	case DESK_DIRECT_STATE:
+		if (n == sizeof m.direct && c->mac && (w = client_win(c, m.h.win))) {
+			if (!m.direct.on && m.direct.reason != DESK_DIRECT_CHANGED)
+				LOG("direct drawing: %s (pid %d) declined (%s)", c->name, (int)c->pid,
+				    m.direct.reason == DESK_DIRECT_FORMAT ? "its screen has another format" : "failed");
+			/* The Mac now draws its own indices: show them in its own
+			 * colours, as a real Mac would (8-bit, translated palette). */
+			if (m.direct.on && w->direct && fb_bpp == 8 && !w->lut_identity && !w->direct_clut)
+				w->direct_clut = put_cmap(w->guest_rgb);
+			wm_direct_state(w, m.direct.on, m.direct.reason);
+		}
 		break;
 	case DESK_DAMAGE:
 		if (n >= (ssize_t)sizeof m.dmg && (w = client_win(c, m.h.win)))
@@ -1953,6 +2249,18 @@ static void client_message(int slot)
 	case DESK_FILE_CANCEL:
 		if (n == sizeof m.file)
 			fdlg_cancel(c, m.file.id);
+		break;
+	case DESK_BUSY:
+		if (n == sizeof m.busy && c->mac && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_POLL)) {
+			static uint32_t checked;
+			uint32_t now = now_ms();
+			if (m.busy.busy && now - checked >= 1000) {
+				wm_quiet_front = quiet_front_switch();
+				checked = now;
+			}
+			wm_mac_busy(w, m.busy.busy != 0, now);
+			VLOG("mac %s: %s", w->title, m.busy.busy ? "busy" : "idle again");
+		}
 		break;
 	}
 }
@@ -2548,7 +2856,7 @@ void plat_energy(int level)
 		else {
 			energy_blank = 0;
 			uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
-			if (wm_rgb) memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
+			if (wm_rgb) gfx_memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
 			else if (shadow) {
 				/* One black row, read for every row of the screen. */
 				uint8_t *row = malloc(screen.w);
@@ -2895,6 +3203,12 @@ int desk_server_main(int argc, char **argv)
 	wm_space_outline = !wm_effects && !access("/etc/desk/low-overhead", F_OK) &&
 	                   !getenv("DESK_NO_SPACE_OUTLINE");
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
+	wm_quiet_front = quiet_front_switch();
+	/* Direct drawing hands a Mac the frame buffer descriptor, which desk
+	 * cannot take back from a Mac that misbehaves: opt in only
+	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */
+	wm_direct_on = (getenv("DESK_DIRECT_FB") || access("/etc/desk/direct-fb", F_OK) == 0) &&
+	               !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));

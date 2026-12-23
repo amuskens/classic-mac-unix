@@ -16,6 +16,14 @@ CONFIG_ADVANCED=n
 
 # --- Core ---
 CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+# Scheduler and timekeeping at -O2 all the same (patch 0115): +74 KB, about
+# +20% MacBox CPU score on a 68030. Set =n to build them -Os as well.
+CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE=y
+# 60 Hz tick (patch 0160): 783360/60 = 13056 VIA cycles, 40% fewer timer
+# interrupts and timekeeping updates than 100 Hz. The quadra profile
+# builds 100 Hz; M68K_HZ=100 scripts/build.sh is the off switch
+# (docs/performance-030.md "A 60 Hz kernel tick").
+CONFIG_HZ=60
 CONFIG_MULTIUSER=y
 CONFIG_SYSVIPC=y
 CONFIG_POSIX_TIMERS=y

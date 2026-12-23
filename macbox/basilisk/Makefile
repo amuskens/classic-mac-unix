@@ -12,6 +12,8 @@ CXXFLAGS = $(CPUFLAGS) $(OPT) -g -fno-omit-frame-pointer -fno-strict-aliasing -f
            -Wno-narrowing -Wno-write-strings -DDATADIR=\"/etc/macbox\" -DMACBOX \
            -I. -I$(B)/Unix -I$(B)/include -I$(B)/native_cpu -I$(B)
 LDFLAGS  = $(CPUFLAGS) -static -pthread
+# fast_tp.cpp: new threads put their stacks in the thread-pointer table
+LDFLAGS += -Wl,--wrap=pthread_create
 
 COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial \
          ether sony disk cdrom scsi video audio extfs user_strings prefs prefs_items slot_rom
@@ -19,7 +21,7 @@ UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix 
 # clip_dummy is replaced by the shared clipboard in rtb_macbox (Remote Toolbox)
 DUMMY  = scsi_dummy serial_dummy
 LOCAL  = audio_macbox main_macbox video_fbdev net_macbox pty_macbox rtb_macbox print_macbox video_desk crash_macbox pvsr_macbox \
-         snapshot_macbox snapshot_format disk_overlay nubus_pt appmac_macbox opendoc_macbox qdprobe_macbox sf_macbox
+         snapshot_macbox snapshot_format disk_overlay nubus_pt appmac_macbox opendoc_macbox qdprobe_macbox sf_macbox syserr_macbox
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
 SLIRP  = bootp cksum debug if ip_icmp ip_input ip_output mbuf misc sbuf slirp \
          socket tcp_input tcp_output tcp_subr tcp_timer tftp udp
@@ -30,7 +32,8 @@ SLIRP_DEFS = -DHAVE_STDINT_H -DHAVE_STDLIB_H -DHAVE_STRING_H -DHAVE_INET_ATON \
 SLIRP_H = $(wildcard $(B)/slirp/*.h)
 
 OBJS = $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(DUMMY:%=$(OBJ)/%.o) \
-       $(LOCAL:%=$(OBJ)/%.o) $(SLIRP:%=$(OBJ)/slirp/%.o) $(OBJ)/asm_support.o $(OBJ)/snapshot_asm.o
+       $(LOCAL:%=$(OBJ)/%.o) $(SLIRP:%=$(OBJ)/slirp/%.o) $(OBJ)/asm_support.o $(OBJ)/snapshot_asm.o \
+       $(OBJ)/fast_tp_asm.o
 
 # Running as an ordinary user (user_macbox.cpp, docs/accounts.md)
 LOCAL += user_macbox
@@ -38,6 +41,8 @@ LOCAL += user_macbox
 LOCAL += sandbox_macbox
 # Screen depths below the surface's own (docs/desktop.md "Lower screen depths")
 LOCAL += video_shadow
+# The Mac thread's thread pointer without get_thread_area (fast_tp.h)
+LOCAL += fast_tp
 
 all: $(OUT)/macbox
 
@@ -74,6 +79,10 @@ $(OBJ)/asm_support.o: asm_support.S
 $(OBJ)/snapshot_asm.o: snapshot_asm.S
 	@mkdir -p $(OBJ)
 	$(CC) $(CPUFLAGS) -c $< -o $@
+$(OBJ)/fast_tp_asm.o: fast_tp_asm.S
+	@mkdir -p $(OBJ)
+	$(CC) $(CPUFLAGS) -c $< -o $@
+$(OBJ)/fast_tp.o $(OBJ)/main_macbox.o: fast_tp.h
 # macbox snapshot (docs/snapshots.md): device save/restore code includes these
 $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(LOCAL:%=$(OBJ)/%.o): snapshot.h snapshot_format.h $(B)/include/video.h
 
@@ -87,14 +96,24 @@ clean:
 
 # Host tests: plain C pieces built with the host's compiler (HOSTCC)
 HOSTCC ?= cc
-host-test: $(OBJ)/test_host_fpu
+host-test: $(OBJ)/test_host_fpu $(OBJ)/test_fast_tp $(OBJ)/test_desk_busy
 	$(OBJ)/test_host_fpu
+	$(OBJ)/test_fast_tp
+	$(OBJ)/test_desk_busy
+	sh ../test_crash_cause.sh ../../rootfs/usr/sbin/macbox-crash-cause
+	sh ../test_desk_app_end.sh ../../rootfs/usr/bin/desk-app
+$(OBJ)/test_fast_tp: test_fast_tp.c fast_tp.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_fast_tp.c
+$(OBJ)/test_desk_busy: test_desk_busy.c desk_busy.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_desk_busy.c
 $(OBJ)/test_host_fpu: test_host_fpu.c host_fpu.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_host_fpu.c
 .PHONY: host-test
 $(OBJ)/pvsr_macbox.o: pvsr_sites.h
-$(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h fpe_frame.h host_fpu.h
+$(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h fpe_frame.h host_fpu.h desk_busy.h
 $(OBJ)/adb.o $(OBJ)/video_desk.o: $(B)/include/adb.h
 
 $(OBJ)/snapshot_macbox.o: snapshot_page.h

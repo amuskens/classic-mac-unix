@@ -19,6 +19,10 @@ python3 scripts/precache-quadra.py --kernel "$d/vmlinux" \
     "$d/cold.hda" "$d/HD30_512.hda"
 ```
 
+Patches 0112 and 0114 cut the scheduler's cost under MacBox on both
+profiles; [scheduler overhead](sched-overhead.md) has the figures, their
+switches and a one-session Quadra test plan.
+
 Changing the desktop and MacBox over SSH tests only userland. Booting
 the new HDA also tests the 040 kernel, including the assembly fast paths
 for moving the status register to and from D0 through D5.
@@ -72,8 +76,10 @@ it finds a sample it did not ask for, and when the log has reached the
 
 It prints Mac Ticks and the tick thread's heartbeat per second, each
 against the nominal 60.15, and the kernel's timer interrupt rate against
-100. Ticks are credited only from periods the tick thread has counted,
-so Ticks can lag the heartbeat by a few counts and can never pass it.
+its tick rate (100, or 60 for the portable kernel). Ticks are credited only from periods the tick thread has counted
+(with the [tick signal](#the-tick-signal), the periods its handler has
+counted), so Ticks can lag the heartbeat by a few counts and can never
+pass it.
 Run it once with the Mac idle and once during the timed test.
 
 The verdict covers Ticks only. Three more lines cover what a timed test
@@ -460,6 +466,83 @@ tests. Neither has run on a Mac. The expected figures are estimates.
    which a System 7 boot mostly does; that is an expectation, not a
    measurement. A test by hand earlier that night reniced the Mac 44 s
    too late and showed nothing.
+
+#### The tick signal
+
+The 60 Hz interrupt used to come from MacBox's tick thread
+(`macbox-tick`). It woke every period, posted the interrupt and sent
+the Mac thread a `tgkill`. Snow's SE/30 model profiled each wake at
+about 67,000 clocks (4.3 ms) during Speedometer's CPU test:
+
+| Item | Clocks per wake |
+|---|---:|
+| Scheduler: waking it, and a switch in and out (PELT and EEVDF 64-bit arithmetic) | about 28,000 |
+| A slab allocated and freed for the `tgkill`'s signal, and memset | about 11,000 |
+| Timekeeping | 6,000 |
+| Interrupts that landed in the thread | 4,700 |
+| System calls and seccomp (`clock_gettime64`, `clock_nanosleep_time64`, `tgkill`) | 4,300 |
+| Sending the signal | 4,000 |
+| User code | 1,800 |
+
+That was 23.8% of the 68030, against 9% for the Mac's own code. It was
+also the "tick thread 53 to 103 wakes a second" in the Quadra figures
+above.
+
+Now a POSIX timer on `CLOCK_MONOTONIC` sends `SIG_IRQ` straight to the
+Mac thread every 16.625 ms (60.15 Hz), and the signal handler posts the
+interrupt. The timer's signal is allocated once, and the thread it
+interrupts is usually the one running, so no switch is needed. The tick
+thread wakes once a second, for the Mac's `Time`, the 1 Hz interrupt
+and the XPRAM save.
+
+- **Ticks.** The kernel counts the periods a late or held signal stands
+  for (`si_overrun`), and the Mac is paid one tick for each. No clock is
+  read per tick. A stall of more than a second is not paid, as the tick
+  thread's resync never paid it.
+- **Idle pauses.** A pause of several periods (quiet foreground,
+  background) holds `SIG_IRQ` back and sleeps to its own absolute
+  deadline. Otherwise each tick would end it. Input still ends it at
+  once. On waking, the one pending signal pays every period that passed,
+  as slept periods, so the VBL queue keeps its rate.
+- **Sound.** The tick's signal ends `MacboxSoundWait` itself: the
+  handler clears the wait word, and the signal interrupts a wait in
+  progress. desk still raises `macbox-tick` for a playing Mac, which now
+  changes nothing ([Sound priority](control-panels.md#sound-priority)).
+- **Interrupt flags.** The handler sets `INTFLAG_60HZ` without the
+  interrupt lock, because the thread it interrupts may hold that lock.
+  Every change of `InterruptFlags` is therefore one atomic operation.
+- **Off switch.** `/etc/macbox/no-tick-signal` or
+  `MACBOX_TICK_SIGNAL=0`, read when a Mac starts, restores the tick
+  thread's 60 Hz loop. So does a failed `timer_create`. The SIGUSR2
+  sample shows `tick signal on: signals N, periods in overruns N,
+  dropped N` when the signal is on.
+
+Measured in Snow's SE/30 model (68030 at 15.67 MHz, 16 MB, Speedometer
+4.02 CPU test, model time, `tools/speed/snow-bench.py` on main
+6382d3e's disk with only macbox replaced). These are model figures, not
+measurements of a real SE/30:
+
+| | main | tick signal | tick signal off |
+|---|---:|---:|---:|
+| CPU, window visible | 0.026 | 0.076 | 0.026 |
+| CPU, minimised | 0.047 | 0.107 | 0.047 |
+| `macbox-tick` thread, visible | 23.8% | 0.4% | 23.6% |
+| Mac code share, visible | 9.0% | 25.9% | 9.2% |
+| Context switches a second, visible | 147 | 60 | 147 |
+| Scheduler share of all cycles, visible | 34.1% | 19.7% | 34.0% |
+
+The off column is the new macbox with the switch file: it gives main's
+figures. Score × test length stays the same (1.92 for main and 1.90
+with the signal, visible), so the Mac's clock is right and the score is
+not a clock error.
+
+On the Quadra this should matter less, because the 68040 runs the same
+kernel paths about 5.7 times faster (an A-line trap: 54 µs in the model
+against 9.5 µs measured on the Quadra). By that ratio a tick wake costs
+about 0.75 ms there, about 4.2% of the processor, and the signal about
+0.5%. That predicts Speedometer CPU rising from about 0.54 to 0.57 or
+0.58, and the fall in switches could add a little. This is arithmetic,
+not a measurement.
 
 #### Launch time
 
