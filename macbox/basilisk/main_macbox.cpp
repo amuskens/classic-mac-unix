@@ -144,11 +144,31 @@ struct macbox_virq_t {
 alignas(4) static macbox_virq_t macbox_virq;
 static bool virq_on;			// registered with the kernel
 
+/*
+ *  The tick-paced virq (patches/kernel/0151, docs/kernel-personality.md
+ *  section 2.10): the kernel is the 60 Hz timer. Its own tick counts the
+ *  timer's expiries and, where it finds the Mac thread running in user
+ *  mode, does the timer signal's work with no signal at all; a Mac thread
+ *  that sleeps, is in a system call or holds SIG_IRQ still gets SIG_IRQ
+ *  as SI_TIMER with the expiries it stands for in si_overrun, so
+ *  sigirq_handler, the pauses and the waits are unchanged. The POSIX
+ *  timer is then disarmed; it stays the timer everywhere else. Layout as
+ *  struct m68k_macos_tick.
+ */
+struct macbox_tick_t {
+	uint32 n_frame;			// expiries taken with no signal: level-1 frame pushed
+	uint32 n_counted;		// ... counted only (IPL raised, A7 off the Mac stack)
+	uint32 n_signal;		// expiries SIG_IRQ carried
+};
+alignas(4) static macbox_tick_t macbox_tick;
+static bool tick_virq_on;		// the kernel's tick is the 60 Hz timer
+
 #define PR_M68K_MACOS			0x4d61634f
 #define PR_M68K_MACOS_ENABLE	1
 #define PR_M68K_MACOS_DISABLE	2
 #define PR_M68K_MACOS_TRAPS		4
 #define PR_M68K_MACOS_VIRQ		6	// patches/kernel/0150
+#define PR_M68K_MACOS_TICK		7	// patches/kernel/0151
 #define M68K_MACOS_F_ALINE		0x1
 #define M68K_MACOS_F_PRIV		0x2
 #define M68K_MACOS_F_STATS		0x4
@@ -1966,6 +1986,13 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		             __atomic_load_n(&macbox_virq.n_fallback, __ATOMIC_RELAXED));
 		write(2, buf, n);
 	}
+	if (tick_virq_on) {
+		n = snprintf(buf, sizeof buf, "  tick-paced virq: expiries taken without a signal %u (frame) + %u (counted), by SIG_IRQ %u\n",
+		             __atomic_load_n(&macbox_tick.n_frame, __ATOMIC_RELAXED),
+		             __atomic_load_n(&macbox_tick.n_counted, __ATOMIC_RELAXED),
+		             __atomic_load_n(&macbox_tick.n_signal, __ATOMIC_RELAXED));
+		write(2, buf, n);
+	}
 	{
 		// The three host readings behind the Mac's clocks, for
 		// tools/appmacs/clock-probe.sh. Ticks follow the monotonic
@@ -2599,6 +2626,37 @@ int main(int argc, char **argv)
 				printf("macbox: virq on: the kernel delivers the Mac's interrupts without a signal frame\n");
 			else
 				printf("macbox: virq not available (%s); SIG_IRQ runs its handler\n", strerror(errno));
+		}
+	}
+	// The tick-paced virq (patches/kernel/0151): the kernel's own tick
+	// times the 60 Hz interrupt in place of the POSIX timer, with the
+	// timer's interval, and takes it without a signal while the Mac runs.
+	// Off: MACBOX_TICK_VIRQ=0, /etc/macbox/no-tick-virq or the boot word
+	// nomactickvirq (macbox-start); a kernel without 0151 says EINVAL and
+	// the POSIX timer stays.
+	if (virq_on && tick_signal) {
+		const char *tv = getenv("MACBOX_TICK_VIRQ");
+		if ((tv && !strcmp(tv, "0")) || access("/etc/macbox/no-tick-virq", F_OK) == 0)
+			printf("macbox: tick-paced virq off; a POSIX timer times the 60 Hz interrupt\n");
+		else {
+			int64 origin = mono_ns();	// the expiries count from the call
+			tick_virq_on = prctl(PR_M68K_MACOS, PR_M68K_MACOS_TICK, tick_interval.interval,
+			                     (unsigned long)&macbox_tick, 0) == 0;
+			if (tick_virq_on) {
+				struct itimerspec off;
+				memset(&off, 0, sizeof off);
+				if (timer_settime(tick_timer, 0, &off, NULL) < 0) {
+					// two timers would double the Ticks: keep the POSIX one
+					perror("macbox: tick-paced virq: disarming the POSIX timer");
+					prctl(PR_M68K_MACOS, PR_M68K_MACOS_TICK, 0, 0, 0);
+					tick_virq_on = false;
+				} else {
+					tick_phase_origin = origin;
+					printf("macbox: tick-paced virq on: the kernel's tick times the 60 Hz interrupt\n");
+				}
+			} else
+				printf("macbox: tick-paced virq not available (%s); a POSIX timer times the 60 Hz interrupt\n",
+				       strerror(errno));
 		}
 	}
 

@@ -51,6 +51,15 @@
 #define PR_M68K_MACOS_VIRQ	6	/* patches/kernel/0150 */
 #endif
 
+#ifndef PR_M68K_MACOS_TICK
+#define PR_M68K_MACOS_TICK	7	/* patches/kernel/0151 */
+#endif
+
+/* PR_M68K_MACOS_TICK: the timer of those interrupts, from the kernel's tick */
+struct m68k_macos_tick {
+	uint32_t n_frame, n_counted, n_signal;
+};
+
 /* PR_M68K_MACOS_VIRQ: interrupts without the signal handler */
 struct m68k_macos_virq {
 	uint32_t intflags, timer_bits, wake, stack_limit, max_periods;
@@ -1030,6 +1039,322 @@ static void virq_tests(void)
 	v->sr = 0x2000;
 }
 
+/*
+ * PR_M68K_MACOS_TICK (patches/kernel/0151): the kernel's tick is the timer.
+ * No POSIX timer here: every expiry comes from the tick, without a signal
+ * where it finds this thread in user mode, by SIGUSR1 (to virq_handler,
+ * the reference) everywhere else.
+ */
+static struct m68k_macos_tick tick_blk __attribute__((aligned(4)));
+
+static void tick_stop_alarm(int sig)
+{
+	(void)sig;
+	stop_flag = 1;
+}
+
+/* stop_flag after ms, from SIGALRM on the signal stack */
+static void tick_stop_after(int ms)
+{
+	struct itimerval it;
+
+	memset(&it, 0, sizeof it);
+	it.it_value.tv_usec = ms * 1000;
+	stop_flag = 0;
+	setitimer(ITIMER_REAL, &it, NULL);
+}
+
+static void tick_tests(void)
+{
+	struct m68k_macos_vcpu *v = &macos_vcpu;
+	const uint32_t period = 16625000;	/* macbox's TICK_PERIOD_NS */
+	uint32_t interval = period, below_stack = (uint32_t)&v - 65536;
+	uint32_t p0, n0, f0, c0, s0, g0;
+	struct sigaction sa;
+	struct timespec res;
+	sigset_t set;
+	double t0, dt;
+	stack_t ss;
+	pid_t kid;
+	int st;
+
+	printf("the 60 Hz interrupt paced by the kernel's tick (PR_M68K_MACOS_TICK)\n");
+	if (macos_prctl(PR_M68K_MACOS_VIRQ, 0, 0) != 0) {
+		printf("  (kernel without 0150, skipped)\n");
+		return;
+	}
+	check(macos_prctl(PR_M68K_MACOS_TICK, interval, 0) == -1 && errno == EINVAL,
+	      "TICK needs PR_M68K_MACOS_VIRQ first");
+	if (clock_getres(CLOCK_MONOTONIC, &res) == 0 && !res.tv_sec &&
+	    (uint32_t)res.tv_nsec > period)
+		interval = res.tv_nsec;	/* a 60 Hz kernel, as tick_signal_start */
+	memset(&virq_blk, 0, sizeof virq_blk);
+	if (interval != period) {
+		virq_blk.pace_period = period;
+		virq_blk.pace_interval = interval;
+	}
+	memset(&ss, 0, sizeof ss);
+	ss.ss_sp = virq_sigstack;
+	ss.ss_size = sizeof virq_sigstack;
+	sigaltstack(&ss, NULL);
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = virq_handler;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+	sigaction(SIGUSR1, &sa, NULL);
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = tick_stop_alarm;
+	sa.sa_flags = SA_ONSTACK;
+	sigaction(SIGALRM, &sa, NULL);
+	vectors[25] = (uint32_t)irqv_handler;
+	irqv_flagp = &virq_intflags;
+	virq_handler_count_only = 0;
+	v->sr = 0x2700;		/* C code between the spins: masked */
+	v->pending = 0;
+	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ for the tick");
+	if (macos_prctl(PR_M68K_MACOS_TICK, interval, (unsigned long)&tick_blk) != 0) {
+		printf("  (PR_M68K_MACOS_TICK refused: %s; kernel without 0151, skipped)\n",
+		       strerror(errno));
+		goto out;
+	}
+	printf("  timer interval %u ns (period %u)\n", interval, period);
+	check(macos_prctl(PR_M68K_MACOS_TICK, 999999, 0) == -1 && errno == EINVAL,
+	      "TICK rejects an interval below 1 ms");
+	check(macos_prctl(PR_M68K_MACOS_TICK, 0x80000000u, 0) == -1 && errno == EINVAL,
+	      "TICK rejects an interval of 2^31 ns");
+	check(macos_prctl(PR_M68K_MACOS_TICK, interval, (unsigned long)&tick_blk + 2) == -1 &&
+	      errno == EINVAL, "TICK rejects a misaligned counter block");
+	check(macos_prctl(PR_M68K_MACOS_TICK, 0, (unsigned long)&tick_blk) == -1 &&
+	      errno == EINVAL, "TICK off takes no block");
+	check(macos_prctl(PR_M68K_MACOS_TICK, interval, 1 << 12) == -1 && errno == EFAULT,
+	      "TICK rejects an unmapped counter block");
+	check(macos_prctl(PR_M68K_MACOS_TICK, interval, (unsigned long)&tick_blk) == 0,
+	      "TICK again on the same thread (restarts the count)");
+
+	/* 1. a busy loop at IPL 0: 60.15 periods a second for 3 s, every one
+	 * taken from the tick with a frame, no signal */
+	virq_intflags = 0;
+	v->pending = 0;
+	irqv_count = irqv_bad_ipl = 0;
+	irqv_target = 180;
+	virq_wake = 5;
+	stop_flag = 0;
+	virq_handler_calls = virq_handler_irqs = virq_handler_stop = 0;
+	p0 = virq_blk.periods;
+	n0 = virq_blk.n_virq;
+	f0 = tick_blk.n_frame;
+	c0 = tick_blk.n_counted;
+	s0 = tick_blk.n_signal;
+	t0 = now();
+	spin_virq();
+	dt = now() - t0;
+	{
+		uint32_t periods = virq_blk.periods - p0;
+		double rate = periods / dt;
+
+		printf("  %u interrupts, %u periods in %.3f s = %.2f/s; tick: frame %u counted %u signal %u; handler %lu\n",
+		       irqv_count, periods, dt, rate, tick_blk.n_frame - f0,
+		       tick_blk.n_counted - c0, tick_blk.n_signal - s0, virq_handler_calls);
+		check(rate > 58.6 && rate < 61.7, "busy loop: 60.15 periods/s (58.6-61.7)");
+		check(tick_blk.n_frame - f0 + 2 >= irqv_count && virq_handler_calls <= 2,
+		      "busy loop: the tick delivered the interrupts, with no signal");
+		check(tick_blk.n_frame - f0 == virq_blk.n_virq - n0,
+		      "busy loop: each one counted in n_virq");
+		check(virq_blk.signals + virq_blk.overruns == virq_blk.heartbeat &&
+		      virq_blk.heartbeat == virq_blk.periods, "period counters agree");
+		check(irqv_bad_ipl == 0, "frames only at IPL 0");
+		check(virq_wake == 0, "busy loop: the wake word cleared");
+	}
+
+	/* 2. at IPL 1: counted from the tick (periods, flags, pending level),
+	 * no frame and no signal; the interrupt is taken at the IPL drop */
+	virq_intflags = 0;
+	v->pending = 0;
+	irqv_count = irqv_bad_ipl = 0;
+	irqv_target = 1000000;
+	virq_handler_calls = virq_handler_irqs = virq_handler_stop = 0;
+	virq_wake = 7;
+	p0 = virq_blk.periods;
+	f0 = tick_blk.n_frame;
+	c0 = tick_blk.n_counted;
+	tick_stop_after(400);
+	spin_masked();
+	printf("  IPL 1: counted %u, periods %u, frames %u, handler %lu, interrupts at the drop %u\n",
+	       tick_blk.n_counted - c0, virq_blk.periods - p0, tick_blk.n_frame - f0,
+	       virq_handler_calls, irqv_count);
+	check(tick_blk.n_counted - c0 >= 12 && virq_blk.periods - p0 >= 12 &&
+	      virq_handler_calls <= 1, "IPL 1: the tick counted the periods, no signal");
+	check(irqv_count >= 1 && irqv_count <= 2 && irqv_bad_ipl == 0,
+	      "IPL 1 -> 0: the interrupt the tick posted is taken at the drop");
+	check(virq_wake == 0, "IPL 1: the wake word cleared");
+
+	/* 3. A7 outside "Mac RAM" at IPL 0: counted, never a frame */
+	check(virq_register(below_stack) == 0, "PR_M68K_MACOS_VIRQ (A7 limit below the stack)");
+	virq_intflags = 0;
+	v->pending = 0;
+	irqv_count = 0;
+	virq_handler_calls = virq_handler_irqs = 0;
+	p0 = virq_blk.periods;
+	n0 = virq_blk.n_virq;
+	c0 = tick_blk.n_counted;
+	tick_stop_after(400);
+	spin_virq();
+	printf("  A7 outside: counted %u, periods %u, handler %lu, interrupts %u\n",
+	       tick_blk.n_counted - c0, virq_blk.periods - p0, virq_handler_calls, irqv_count);
+	check(tick_blk.n_counted - c0 >= 12 && virq_blk.periods - p0 >= 12 &&
+	      virq_blk.n_virq == n0 && irqv_count == 0 && virq_handler_calls <= 1,
+	      "A7 outside the limit: counted from the tick, no frame");
+	check((virq_intflags & 1) && v->pending == 1 << 1,
+	      "A7 outside the limit: flags and pending level raised");
+	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ (A7 limit: everything) again");
+	virq_intflags = 0;
+	v->pending = 0;
+
+	/* 4. asleep in a system call: the signal wakes it, as the POSIX
+	 * timer's did, and the handler gets every expiry */
+	virq_handler_calls = virq_handler_irqs = 0;
+	p0 = virq_blk.periods;
+	s0 = tick_blk.n_signal;
+	g0 = virq_blk.signals;
+	{
+		struct timespec ts = { 0, 300000000 };
+		int eintr = 0;
+
+		t0 = now();
+		while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+			eintr++;
+		dt = now() - t0;
+		printf("  nanosleep %.3f s: EINTR %d, handler %lu, by signal %u, periods %u\n",
+		       dt, eintr, virq_handler_calls, tick_blk.n_signal - s0, virq_blk.periods - p0);
+		check(eintr >= 10 && virq_handler_calls >= 10,
+		      "asleep: each expiry's signal ends the sleep and runs the handler");
+		check(tick_blk.n_signal - s0 >= 10 && virq_blk.periods - p0 >= 15 &&
+		      virq_blk.periods - p0 <= 22, "asleep: 18 periods in 0.3 s (15-22)");
+	}
+	virq_intflags = 0;
+	v->pending = 0;
+
+	/* 5. the signal blocked (macbox's pause): one pending signal, and it
+	 * pays every expiry that passed when it is unblocked */
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	sigprocmask(SIG_BLOCK, &set, NULL);
+	virq_handler_calls = virq_handler_irqs = 0;
+	p0 = virq_blk.periods;
+	g0 = virq_blk.signals;
+	f0 = tick_blk.n_frame;
+	c0 = tick_blk.n_counted;
+	t0 = now();
+	while (now() - t0 < 0.3)
+		;
+	check(virq_handler_calls == 0 && virq_blk.periods == p0 &&
+	      tick_blk.n_frame == f0 && tick_blk.n_counted == c0,
+	      "blocked: nothing is taken while the signal is blocked");
+	sigprocmask(SIG_UNBLOCK, &set, NULL);
+	printf("  blocked 0.3 s: handler %lu, signals %u, periods %u\n",
+	       virq_handler_calls, virq_blk.signals - g0, virq_blk.periods - p0);
+	check(virq_handler_calls == 1 && virq_blk.signals - g0 == 1,
+	      "unblocked: one signal to the handler");
+	check(virq_blk.periods - p0 >= 15 && virq_blk.periods - p0 <= 22,
+	      "unblocked: it paid the 18 periods that passed (15-22)");
+	virq_intflags = 0;
+	v->pending = 0;
+
+	/* 6. inhibit: the tick leaves every expiry to the handler */
+	virq_blk.inhibit = 1;
+	irqv_count = 0;
+	irqv_target = 1000000;
+	stop_flag = 0;
+	virq_handler_calls = virq_handler_irqs = 0;
+	virq_handler_stop = 12;
+	f0 = tick_blk.n_frame;
+	c0 = tick_blk.n_counted;
+	spin_virq();
+	virq_blk.inhibit = 0;
+	virq_handler_stop = 0;
+	check(tick_blk.n_frame == f0 && tick_blk.n_counted == c0 && virq_handler_calls >= 12 &&
+	      virq_handler_irqs + 1 >= irqv_count,
+	      "inhibit: the handler takes every expiry");
+	check(virq_blk.signals + virq_blk.overruns == virq_blk.heartbeat &&
+	      virq_blk.heartbeat == virq_blk.periods, "period counters agree after all paths");
+	virq_intflags = 0;
+	v->pending = 0;
+
+	/* 7. a child has no tick; one that registers its own and exits, or
+	 * execs, with it on leaves the kernel's table (and this thread's
+	 * tick) in order */
+	fflush(stdout);
+	kid = fork();
+	if (kid == 0) {
+		uint32_t per = virq_blk.periods;
+		unsigned long calls = virq_handler_calls;
+		double c = now();
+
+		while (now() - c < 0.2)
+			;
+		_exit(virq_blk.periods != per || virq_handler_calls != calls);
+	}
+	st = -1;
+	while (waitpid(kid, &st, 0) < 0 && errno == EINTR)
+		;
+	check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a forked child gets no ticks");
+	kid = fork();
+	if (kid == 0)
+		_exit(macos_prctl(PR_M68K_MACOS_TICK, interval, 0) != 0);
+	st = -1;
+	while (waitpid(kid, &st, 0) < 0 && errno == EINTR)
+		;
+	check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a child registers its own tick and exits with it");
+	kid = fork();
+	if (kid == 0) {
+		if (macos_prctl(PR_M68K_MACOS_TICK, interval, 0) != 0)
+			_exit(3);
+		execl("/bin/true", "true", (char *)NULL);
+		_exit(4);
+	}
+	st = -1;
+	while (waitpid(kid, &st, 0) < 0 && errno == EINTR)
+		;
+	check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a child registers its own tick and execs with it");
+	virq_intflags = 0;
+	v->pending = 0;
+	irqv_count = irqv_bad_ipl = 0;
+	irqv_target = 30;
+	stop_flag = 0;
+	virq_handler_calls = virq_handler_irqs = 0;
+	f0 = tick_blk.n_frame;
+	spin_virq();
+	check(tick_blk.n_frame - f0 + 2 >= irqv_count && virq_handler_calls <= 2 && irqv_bad_ipl == 0,
+	      "after the children: this thread's tick still delivers");
+
+	/* 8. off: no more expiries; and off with PR_M68K_MACOS_VIRQ */
+	check(macos_prctl(PR_M68K_MACOS_TICK, 0, 0) == 0, "PR_M68K_MACOS_TICK 0 turns it off");
+	virq_intflags = 0;
+	v->pending = 0;
+	irqv_count = 0;
+	virq_handler_calls = 0;
+	p0 = virq_blk.periods;
+	tick_stop_after(300);
+	spin_virq();
+	check(virq_blk.periods == p0 && irqv_count == 0 && virq_handler_calls == 0,
+	      "off: no expiries");
+	check(macos_prctl(PR_M68K_MACOS_TICK, interval, (unsigned long)&tick_blk) == 0 &&
+	      macos_prctl(PR_M68K_MACOS_VIRQ, 0, 0) == 0, "TICK on, then VIRQ off");
+	p0 = virq_blk.periods;
+	tick_stop_after(300);
+	spin_virq();
+	check(virq_blk.periods == p0 && irqv_count == 0 && virq_handler_calls == 0,
+	      "VIRQ off turned the tick off");
+out:
+	macos_prctl(PR_M68K_MACOS_TICK, 0, 0);
+	macos_prctl(PR_M68K_MACOS_VIRQ, 0, 0);
+	signal(SIGUSR1, SIG_IGN);
+	signal(SIGALRM, SIG_DFL);
+	memset(&virq_blk, 0, sizeof virq_blk);
+	virq_intflags = 0;
+	v->pending = 0;
+	v->sr = 0x2000;
+}
+
 #define N 20000
 
 static void bench(const char *label, long n, unsigned long fast)
@@ -1734,6 +2059,7 @@ static void tests(void)
 	}
 
 	virq_tests();
+	tick_tests();
 
 	printf("cache instructions (M68K_MACOS_F_CACHE)\n");
 	{

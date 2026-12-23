@@ -1,0 +1,672 @@
+From dce8de057fcef6b3d33a816db5ce8519b081ab1d Mon Sep 17 00:00:00 2001
+From: Anders Muskens <amuskens@me.com>
+Date: Wed, 23 Dec 2026 15:27:45 +0100
+Subject: [PATCH] m68k: Mac personality: pace the Mac's 60 Hz interrupt from
+ the tick
+
+With PR_M68K_MACOS_VIRQ the Mac's 60 Hz interrupt is still a POSIX timer
+signal: every period an hrtimer expires, queues the signal and wakes the
+thread it has just interrupted, and the return to user mode dequeues the
+signal before m68k_macos_virq() turns it into the interrupt.  On a
+16 MHz 68030 that path is about 3% of a computing Mac.
+
+PR_M68K_MACOS_TICK makes the personality the timer.  The platform's
+timer interrupt (mac/via.c) calls m68k_macos_tick() once a jiffy; for
+each registered thread an accumulator takes the jiffy's exact length and
+every interval in it is one expiry, the remainder carried, which are the
+expiries of a POSIX timer with that interval on a kernel without
+high-resolution timers.  An expiry that finds the thread interrupted in
+user mode with the signal not blocked sets TIF_MACOS_TICK, and
+do_notify_resume() does the timer signal's work without a signal: the
+level-1 frame at virtual IPL 0 on the Mac stack, or only the counters,
+the flags and the pending level where the handler would push no frame.
+In every other case (the thread sleeps, is in the kernel, is not running,
+holds the signal blocked, is traced, or the work cannot be done exactly)
+the registered signal is sent, once, and stands for every expiry due
+when it is dequeued, so a sleeping Mac, a pause that blocks the signal
+and the handler see what the POSIX timer gave them.
+
+Portable C only.  The table of registered threads is protected by
+interrupts off (m68k is uniprocessor); a thread leaves it at exec, at
+exit (exit_thread), when the personality or virq is turned off, and a
+child never inherits it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ arch/m68k/Kconfig.cpu               |   1 +
+ arch/m68k/include/asm/processor.h   |  17 ++
+ arch/m68k/include/asm/thread_info.h |   1 +
+ arch/m68k/include/uapi/asm/macos.h  |  38 ++++
+ arch/m68k/kernel/macos.c            | 334 +++++++++++++++++++++++++---
+ arch/m68k/kernel/process.c          |   5 +
+ arch/m68k/kernel/signal.c           |   5 +
+ arch/m68k/mac/via.c                 |   9 +
+ include/uapi/linux/prctl.h          |   2 +
+ 9 files changed, 376 insertions(+), 36 deletions(-)
+
+diff --git a/arch/m68k/Kconfig.cpu b/arch/m68k/Kconfig.cpu
+index 6c1b9068..c7642b90 100644
+--- a/arch/m68k/Kconfig.cpu
++++ b/arch/m68k/Kconfig.cpu
+@@ -373,6 +373,7 @@ config M68K_MACBOX_TT
+ config M68K_MACOS_PERSONALITY
+ 	bool "Classic Mac OS process personality (A-line/SR fast path)"
+ 	depends on MMU_MOTOROLA
++	select HAVE_EXIT_THREAD
+ 	help
+ 	  Lets a process that runs 68k Mac OS code in user mode opt in,
+ 	  with prctl(PR_M68K_MACOS), to having A-line traps redirected
+diff --git a/arch/m68k/include/asm/processor.h b/arch/m68k/include/asm/processor.h
+index dbbe8dd1..b580abfb 100644
+--- a/arch/m68k/include/asm/processor.h
++++ b/arch/m68k/include/asm/processor.h
+@@ -157,6 +157,11 @@ struct thread_struct {
+ 		unsigned long intflags, timer_bits, wake, stack_limit;
+ 		unsigned long pace_period, pace_interval;
+ 		unsigned short sig, max_periods;
++		/* PR_M68K_MACOS_TICK: written with interrupts off */
++		unsigned short tick_due;	/* expiries not yet delivered */
++		unsigned long tick_interval;	/* ns of one expiry, 0: off */
++		unsigned long tick_acc;		/* ns towards the next one */
++		unsigned long tick_stats;	/* user struct m68k_macos_tick * */
+ 	} macos_virq;
+ #ifdef CONFIG_PROC_FS
+ 	struct {
+@@ -174,6 +179,18 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ struct ksignal;
+ struct pt_regs;
+ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs);
++struct task_struct;
++extern unsigned long m68k_macos_jiffy_ns;
++extern unsigned int m68k_macos_tick_tasks;
++void __m68k_macos_tick(void);
++void m68k_macos_tick_user(struct pt_regs *regs);
++void m68k_macos_tick_release(struct task_struct *p);
++/* from the platform's timer interrupt, once a jiffy */
++static inline void m68k_macos_tick(void)
++{
++	if (unlikely(m68k_macos_tick_tasks))
++		__m68k_macos_tick();
++}
+ #endif
+ 
+ #define INIT_THREAD  {							\
+diff --git a/arch/m68k/include/asm/thread_info.h b/arch/m68k/include/asm/thread_info.h
+index 5cb3ace5..725e61c1 100644
+--- a/arch/m68k/include/asm/thread_info.h
++++ b/arch/m68k/include/asm/thread_info.h
+@@ -58,6 +58,7 @@ static inline struct thread_info *current_thread_info(void)
+  * bits 0-7 are tested at every exception exit
+  * bits 8-15 are also tested at syscall exit
+  */
++#define TIF_MACOS_TICK		3	/* Mac personality: a tick to take */
+ #define TIF_NOTIFY_SIGNAL	4
+ #define TIF_NOTIFY_RESUME	5	/* callback before returning to user */
+ #define TIF_SIGPENDING		6	/* signal pending */
+diff --git a/arch/m68k/include/uapi/asm/macos.h b/arch/m68k/include/uapi/asm/macos.h
+index 48e2c13e..1da07c0f 100644
+--- a/arch/m68k/include/uapi/asm/macos.h
++++ b/arch/m68k/include/uapi/asm/macos.h
+@@ -128,6 +128,44 @@ struct m68k_macos_virq {
+ 	__u32	pace_rest;	/* read and written on every timer signal */
+ };
+ 
++/*
++ * The timer of those interrupts, paced by the kernel's tick:
++ *
++ *	prctl(PR_M68K_MACOS, PR_M68K_MACOS_TICK, interval_ns, &tick, 0);
++ *	prctl(PR_M68K_MACOS, PR_M68K_MACOS_TICK, 0, 0, 0);	(off)
++ *
++ * Needs PR_M68K_MACOS_VIRQ on the calling thread, and a platform whose
++ * timer interrupt drives it (Macintosh), else EINVAL; EBUSY when 8 threads
++ * already have one.  The second argument (4-byte aligned, or 0 for none)
++ * is zeroed and then counts as below.  The thread then has a timer like
++ *
++ *	timer_create(CLOCK_MONOTONIC, {SIGEV_THREAD_ID, signo, this thread})
++ *	timer_settime(it_value = it_interval = interval_ns)
++ *
++ * on a kernel without high-resolution timers: an expiry at the first
++ * jiffy on or after each multiple of interval_ns (1 ms to 2^31 - 1 ns),
++ * counted from the call in the timer interrupt's own period, with no
++ * clock read.  The process must not also arm such a POSIX timer.  An
++ * expiry that finds the thread running in user mode with signo not
++ * blocked is taken as PR_M68K_MACOS_VIRQ takes a timer signal, without
++ * any signal; and where that signal would have gone to the handler
++ * because the virtual IPL is raised or A7 is not below stack_limit, the
++ * kernel does what the handler does there: the counters, the flags word,
++ * vcpu.pending and the wake word, with no frame.  In every other case
++ * signo is sent to the thread (si_code SI_TIMER), unless one is pending
++ * already, and when it is dequeued its si_overrun becomes the number of
++ * expiries not yet taken, less one; a signo from another source that
++ * finds expiries due becomes that timer signal too, and a timer signal
++ * that finds none due is delivered with si_code SI_KERNEL.  From there
++ * PR_M68K_MACOS_VIRQ applies as above.  Off at exec, at thread exit, with
++ * PR_M68K_MACOS_VIRQ off and in every child.
++ */
++struct m68k_macos_tick {
++	__u32	n_frame;	/* expiries taken with no signal: frame pushed */
++	__u32	n_counted;	/* ... counted only (IPL raised, A7 outside) */
++	__u32	n_signal;	/* expiries carried by a dequeued signal */
++};
++
+ /* what MOVEC CACR,Rn reads under M68K_MACOS_F_CACHE */
+ #define M68K_MACOS_CACR_VALUE	0x3111
+ 
+diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
+index 77756f11..aca79ec3 100644
+--- a/arch/m68k/kernel/macos.c
++++ b/arch/m68k/kernel/macos.c
+@@ -50,6 +50,10 @@
+ #include <linux/capability.h>
+ #include <linux/signal.h>
+ #include <linux/preempt.h>
++#include <linux/time64.h>
++#include <linux/stddef.h>
++
++#include <asm/irq_regs.h>
+ 
+ #include <asm/cacheflush.h>
+ #include <asm/macos.h>
+@@ -670,41 +674,52 @@ static void mac_virq_count(struct m68k_macos_virq __user *v, bool virq)
+ 	mac_count(virq ? &v->n_virq : &v->n_fallback);
+ }
+ 
+-bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
++/* what mac_virq_do() did with one interrupt */
++enum { MAC_VIRQ_LEFT, MAC_VIRQ_FRAME, MAC_VIRQ_COUNTED, MAC_VIRQ_SEGV };
++
++/*
++ * @timer: a timer expiry with @over overruns, else another source's
++ * interrupt.  @tick: the expiry comes from the tick itself, not from a
++ * signal (m68k_macos_tick_user); only then may the kernel also do the
++ * handler's other exact case, a timer signal that finds the virtual IPL
++ * raised or A7 off the Mac stack: count the periods, raise the flags and
++ * the pending level, push no frame (MAC_VIRQ_COUNTED).
++ */
++static int mac_virq_do(struct pt_regs *regs, bool timer, int over, bool tick)
+ {
+ 	struct thread_struct *t = &current->thread;
+ 	struct m68k_macos_virq __user *v = (void __user *)t->macos_virq.block;
+ 	struct m68k_macos_vcpu __user *vcpu = (void __user *)t->macos_vcpu;
+-	u32 w, inhibit, flags, vbr, handler, wake = 0;
++	u32 w, inhibit, flags, vbr, handler = 0, wake = 0;
+ 	u32 c_periods = 0, c_heart = 0, c_signals = 0, c_over = 0, c_drop = 0;
+ 	u32 periods = 0, dropped = 0, rest = 0;
+-	unsigned long usp, sp;
++	unsigned long usp, sp = 0;
++	bool count_only = false;
+ 	u16 vsr;
+-	bool timer;
+ 
+-	if (ksig->sig != t->macos_virq.sig)
+-		return false;
+ 	/* from a system call: EINTR/restart and held-signal pauses */
+ 	if (regs->orig_d0 >= 0 || regs->format != 0 || regs->stkadj ||
+ 	    (regs->sr & (PS_S | SR_T1 | SR_T0)) ||
+ 	    test_thread_flag(TIF_DELAYED_TRACE) || current->ptrace || !vcpu)
+-		goto fallback;
+-	timer = ksig->info.si_code == SI_TIMER;
++		return MAC_VIRQ_LEFT;
+ 
+ 	if (get_user(inhibit, &v->inhibit) || inhibit ||
+ 	    get_user(w, (u32 __user *)&vcpu->sr))
+-		goto fallback;
++		return MAC_VIRQ_LEFT;
+ 	vsr = w >> 16;
+-	if ((vsr & (SR_IPL | SR_T1 | SR_T0)) || !(vsr & SR_S))
+-		goto fallback;
++	if ((vsr & (SR_T1 | SR_T0)) || !(vsr & SR_S))
++		return MAC_VIRQ_LEFT;
+ 	usp = rdusp();
+-	if (usp < 8 || usp >= t->macos_virq.stack_limit)
+-		goto fallback;
++	if ((vsr & SR_IPL) || usp >= t->macos_virq.stack_limit) {
++		if (!tick || !timer)
++			return MAC_VIRQ_LEFT;
++		count_only = true;
++	} else if (usp < 8) {
++		return MAC_VIRQ_LEFT;
++	}
+ 	if (get_user(flags, (u32 __user *)t->macos_virq.intflags))
+-		goto fallback;
++		return MAC_VIRQ_LEFT;
+ 	if (timer) {
+-		int over = ksig->info.si_overrun;
+-
+ 		periods = 1 + (over > 0 ? (u32)over : 0);
+ 		if (periods > t->macos_virq.max_periods) {
+ 			dropped = periods - t->macos_virq.max_periods;
+@@ -717,7 +732,7 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
+ 			u32 i, n = 0;
+ 
+ 			if (get_user(rest, &v->pace_rest) || rest >= per)
+-				goto fallback;
++				return MAC_VIRQ_LEFT;
+ 			/* ival <= 16 * per < 2^31 (mac_virq_ctl): no overflow */
+ 			for (i = 0; i < periods; i++) {
+ 				rest += ival;
+@@ -735,21 +750,23 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
+ 		    get_user(c_drop, &v->dropped) ||
+ 		    (t->macos_virq.wake &&
+ 		     get_user(wake, (u32 __user *)t->macos_virq.wake)))
+-			goto fallback;
++			return MAC_VIRQ_LEFT;
+ 	}
+ 	if (!flags)
+-		goto fallback;
+-	if (get_user(vbr, &vcpu->vbr) ||
+-	    get_user(handler, (u32 __user *)(vbr + 0x64)) ||
+-	    !handler || (handler & 1))
+-		goto fallback;
+-
+-	/* the frame, below A7: nothing is committed if this faults */
+-	sp = usp - 8;
+-	if (put_user((u16)((regs->sr & 0xff) | vsr), (u16 __user *)sp) ||
+-	    put_user((u32)regs->pc, (u32 __user *)(sp + 2)) ||
+-	    put_user((u16)0x0064, (u16 __user *)(sp + 6)))
+-		goto fallback;
++		return MAC_VIRQ_LEFT;
++	if (!count_only) {
++		if (get_user(vbr, &vcpu->vbr) ||
++		    get_user(handler, (u32 __user *)(vbr + 0x64)) ||
++		    !handler || (handler & 1))
++			return MAC_VIRQ_LEFT;
++
++		/* the frame, below A7: nothing is committed if this faults */
++		sp = usp - 8;
++		if (put_user((u16)((regs->sr & 0xff) | vsr), (u16 __user *)sp) ||
++		    put_user((u32)regs->pc, (u32 __user *)(sp + 2)) ||
++		    put_user((u16)0x0064, (u16 __user *)(sp + 6)))
++			return MAC_VIRQ_LEFT;
++	}
+ 
+ 	/*
+ 	 * Raise the flags.  Other threads OR their bits into the same word
+@@ -769,11 +786,12 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
+ 		pagefault_enable();
+ 		preempt_enable();
+ 		if (err)
+-			goto fallback;
++			return MAC_VIRQ_LEFT;
+ 	}
+ 
+ 	/* commit: the handler's state first, then the registers */
+-	vsr |= SR_S | 0x0100;
++	if (!count_only)
++		vsr |= SR_S | 0x0100;
+ 	if (timer) {
+ 		if (put_user(c_signals + 1, &v->signals) ||
+ 		    put_user(c_over + periods - 1, &v->overruns) ||
+@@ -788,15 +806,255 @@ bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
+ 	} else if (put_user(vsr, &vcpu->sr)) {
+ 		goto segv;
+ 	}
++	if (count_only)
++		return MAC_VIRQ_COUNTED;
+ 	wrusp(sp);
+ 	regs->pc = handler;
+-	mac_virq_count(v, true);
+-	return true;
++	return MAC_VIRQ_FRAME;
+ 
+ segv:
+ 	force_sig_fault(SIGSEGV, SEGV_ACCERR, v);
+-	return true;
+-fallback:
++	return MAC_VIRQ_SEGV;
++}
++
++/*
++ * The Mac's 60 Hz interrupt paced by the Linux tick (PR_M68K_MACOS_TICK).
++ *
++ * With PR_M68K_MACOS_VIRQ alone the timer is still a POSIX timer: every
++ * period an hrtimer expires, queues the signal and wakes the thread it
++ * interrupted, and the return to user mode dequeues the signal before
++ * m68k_macos_virq() can turn it into the interrupt.  On a 68030 that is
++ * about 3% of a computing Mac.  Here the personality is the timer.  Each
++ * jiffy the platform's timer interrupt (mac/via.c) calls m68k_macos_tick(),
++ * which adds the jiffy's length to an accumulator for every registered
++ * thread; each tick_interval in it is one expiry, with the remainder
++ * carried, exactly the expiries of a POSIX timer armed with that interval
++ * on a kernel without high-resolution timers.  Then:
++ *
++ *  - the thread is the one interrupted, in user mode, with the signal
++ *    not blocked: TIF_MACOS_TICK, and on the way back to user mode
++ *    m68k_macos_tick_user() does the timer signal's work with no signal
++ *    (mac_virq_do(), tick): no hrtimer, no queue, no wake-up, no dequeue;
++ *  - in every other case (the thread sleeps, is in the kernel, is not
++ *    running, holds the signal blocked, is traced) the registered signal
++ *    is sent to it, once: it wakes a sleeper, interrupts a system call
++ *    and stays pending while blocked, as the POSIX timer's did.
++ *
++ * Expiries are counted in tick_due until something takes them: the
++ * signal, when do_signal() dequeues it, becomes a timer signal for all
++ * that are due (m68k_macos_virq()), so a signal that was blocked or late
++ * pays every expiry it stands for, like si_overrun.  The thread has no
++ * POSIX timer while this is on; without it everything is as before.
++ * m68k is uniprocessor: interrupts off is the only lock.
++ */
++#define MAC_TICK_TASKS	8
++static struct task_struct *mac_tick_task[MAC_TICK_TASKS];
++unsigned int m68k_macos_tick_tasks;	/* how many of them are set */
++unsigned long m68k_macos_jiffy_ns;	/* set by the platform; 0: no tick */
++
++static void mac_tick_stat(struct thread_struct *t, unsigned int field, u32 n)
++{
++	u32 __user *p = (u32 __user *)(t->macos_virq.tick_stats + field);
++	u32 c;
++
++	if (t->macos_virq.tick_stats && !get_user(c, p))
++		put_user(c + n, p);
++}
++
++static void mac_tick_signal(struct task_struct *p)
++{
++	struct kernel_siginfo info;
++
++	clear_siginfo(&info);
++	info.si_signo = p->thread.macos_virq.sig;
++	info.si_code = SI_TIMER;
++	send_sig_info(info.si_signo, &info, p);
++}
++
++/* Timer interrupt, once a jiffy, with at least one thread registered. */
++void __m68k_macos_tick(void)
++{
++	struct pt_regs *regs = get_irq_regs();
++	unsigned int i;
++
++	for (i = 0; i < MAC_TICK_TASKS; i++) {
++		struct task_struct *p = mac_tick_task[i];
++		struct thread_struct *t;
++		bool due = false;
++
++		if (!p)
++			continue;
++		t = &p->thread;
++		if (!t->macos_virq.tick_interval)
++			continue;
++		t->macos_virq.tick_acc += m68k_macos_jiffy_ns;
++		while (t->macos_virq.tick_acc >= t->macos_virq.tick_interval) {
++			t->macos_virq.tick_acc -= t->macos_virq.tick_interval;
++			if (t->macos_virq.tick_due < 0xffff)
++				t->macos_virq.tick_due++;
++			due = true;
++		}
++		if (!due)
++			continue;
++		if (p == current && regs && user_mode(regs) && !p->ptrace &&
++		    !sigismember(&p->blocked, t->macos_virq.sig)) {
++			set_tsk_thread_flag(p, TIF_MACOS_TICK);
++			continue;
++		}
++		/* one pending signal stands for every expiry until it is taken */
++		if (!sigismember(&p->pending.signal, t->macos_virq.sig))
++			mac_tick_signal(p);
++	}
++}
++
++static unsigned int mac_tick_take(struct thread_struct *t)
++{
++	unsigned long flags;
++	unsigned int n;
++
++	local_irq_save(flags);
++	n = t->macos_virq.tick_due;
++	t->macos_virq.tick_due = 0;
++	local_irq_restore(flags);
++	return n;
++}
++
++/* do_notify_resume() with TIF_MACOS_TICK: back to user mode after a tick. */
++void m68k_macos_tick_user(struct pt_regs *regs)
++{
++	struct thread_struct *t = &current->thread;
++	unsigned long flags;
++	unsigned int n;
++
++	if (!t->macos_virq.tick_interval || !t->macos_virq.block)
++		return;
++	n = mac_tick_take(t);
++	if (!n)
++		return;
++	switch (mac_virq_do(regs, true, n - 1, true)) {
++	case MAC_VIRQ_FRAME:
++		mac_virq_count((void __user *)t->macos_virq.block, true);
++		mac_tick_stat(t, offsetof(struct m68k_macos_tick, n_frame), 1);
++		return;
++	case MAC_VIRQ_COUNTED:
++		mac_tick_stat(t, offsetof(struct m68k_macos_tick, n_counted), 1);
++		return;
++	case MAC_VIRQ_SEGV:
++		return;
++	}
++	/* not exactly doable here: the handler gets them, by the signal */
++	local_irq_save(flags);
++	n += t->macos_virq.tick_due;
++	t->macos_virq.tick_due = n < 0xffff ? n : 0xffff;
++	local_irq_restore(flags);
++	if (!sigismember(&current->pending.signal, t->macos_virq.sig))
++		mac_tick_signal(current);
++}
++
++void m68k_macos_tick_release(struct task_struct *p)
++{
++	unsigned long flags;
++	unsigned int i;
++
++	local_irq_save(flags);
++	for (i = 0; i < MAC_TICK_TASKS; i++) {
++		if (mac_tick_task[i] == p) {
++			mac_tick_task[i] = NULL;
++			m68k_macos_tick_tasks--;
++		}
++	}
++	p->thread.macos_virq.tick_interval = 0;
++	p->thread.macos_virq.tick_due = 0;
++	local_irq_restore(flags);
++	clear_tsk_thread_flag(p, TIF_MACOS_TICK);
++}
++
++/* a thread that exits while registered (do_exit) */
++void exit_thread(struct task_struct *tsk)
++{
++	m68k_macos_tick_release(tsk);
++}
++
++static int mac_tick_ctl(struct thread_struct *t, unsigned long arg3,
++			unsigned long arg4, unsigned long arg5)
++{
++	static const struct m68k_macos_tick zero;
++	unsigned long flags;
++	unsigned int i, slot = MAC_TICK_TASKS;
++
++	if (arg5 || !t->macos_flags)
++		return -EINVAL;
++	if (!arg3) {
++		if (arg4)
++			return -EINVAL;
++		m68k_macos_tick_release(current);
++		return 0;
++	}
++	/* 1 ms <= interval < 2^31 ns: the accumulator stays in 32 bits */
++	if (!t->macos_virq.block || !m68k_macos_jiffy_ns || (arg4 & 3) ||
++	    arg3 < NSEC_PER_MSEC || arg3 >= 0x80000000ul)
++		return -EINVAL;
++	if (arg4 && copy_to_user((void __user *)arg4, &zero, sizeof(zero)))
++		return -EFAULT;
++	local_irq_save(flags);
++	for (i = 0; i < MAC_TICK_TASKS; i++) {
++		if (mac_tick_task[i] == current) {
++			slot = i;
++			break;
++		}
++		if (!mac_tick_task[i] && slot == MAC_TICK_TASKS)
++			slot = i;
++	}
++	if (slot == MAC_TICK_TASKS) {
++		local_irq_restore(flags);
++		return -EBUSY;
++	}
++	if (!mac_tick_task[slot])
++		m68k_macos_tick_tasks++;
++	t->macos_virq.tick_interval = arg3;
++	t->macos_virq.tick_acc = 0;
++	t->macos_virq.tick_due = 0;
++	t->macos_virq.tick_stats = arg4;
++	mac_tick_task[slot] = current;
++	local_irq_restore(flags);
++	return 0;
++}
++
++/*
++ * do_signal() dequeued a signal.  With the tick on, the registered signal
++ * carries every expiry that is due (see above); then, where the handler's
++ * work can be done exactly here, it is, and the signal is consumed.
++ */
++bool m68k_macos_virq(struct ksignal *ksig, struct pt_regs *regs)
++{
++	struct thread_struct *t = &current->thread;
++	struct m68k_macos_virq __user *v = (void __user *)t->macos_virq.block;
++
++	if (ksig->sig != t->macos_virq.sig)
++		return false;
++	if (t->macos_virq.tick_interval) {
++		unsigned int n = mac_tick_take(t);
++
++		if (n || ksig->info.si_code == SI_TIMER) {
++			clear_siginfo(&ksig->info);
++			ksig->info.si_signo = ksig->sig;
++			/* none due: not a timer signal after all */
++			ksig->info.si_code = n ? SI_TIMER : SI_KERNEL;
++			if (n) {
++				ksig->info.si_overrun = n - 1;
++				mac_tick_stat(t, offsetof(struct m68k_macos_tick,
++							  n_signal), n);
++			}
++		}
++	}
++	switch (mac_virq_do(regs, ksig->info.si_code == SI_TIMER,
++			    ksig->info.si_overrun, false)) {
++	case MAC_VIRQ_FRAME:
++		mac_virq_count(v, true);
++		return true;
++	case MAC_VIRQ_SEGV:
++		return true;
++	}
+ 	mac_virq_count(v, false);
+ 	return false;
+ }
+@@ -813,6 +1071,7 @@ static int mac_virq_ctl(struct thread_struct *t, unsigned long arg3,
+ 		if (arg4)
+ 			return -EINVAL;
+ 		t->macos_virq.block = 0;
++		m68k_macos_tick_release(current);
+ 		return 0;
+ 	}
+ 	if ((arg3 & 3) || !arg4 || arg4 >= _NSIG ||
+@@ -886,6 +1145,7 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ 		t->macos_trap_lo = 0;
+ 		t->macos_trap_hi = 0;
+ 		t->macos_virq.block = 0;
++		m68k_macos_tick_release(current);
+ 		return 0;
+ 	case PR_M68K_MACOS_TRAPS:
+ 		/* [arg3, arg4): guest code; arg3 == arg4 == 0 turns it off */
+@@ -904,6 +1164,8 @@ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ 		return m68k_macos_dirty(arg3, arg4, arg5);
+ 	case PR_M68K_MACOS_VIRQ:
+ 		return mac_virq_ctl(t, arg3, arg4, arg5);
++	case PR_M68K_MACOS_TICK:
++		return mac_tick_ctl(t, arg3, arg4, arg5);
+ 	}
+ 	return -EINVAL;
+ }
+diff --git a/arch/m68k/kernel/process.c b/arch/m68k/kernel/process.c
+index 129406c7..8d5f6d57 100644
+--- a/arch/m68k/kernel/process.c
++++ b/arch/m68k/kernel/process.c
+@@ -104,6 +104,7 @@ void flush_thread(void)
+ 	current->thread.macos_trap_lo = 0;
+ 	current->thread.macos_trap_hi = 0;
+ 	current->thread.macos_virq.block = 0;
++	m68k_macos_tick_release(current);
+ #endif
+ #ifdef CONFIG_FPU
+ 	if (!FPU_IS_EMU) {
+@@ -187,6 +188,10 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 		p->thread.macos_trap_hi = 0;
+ 		p->thread.macos_virq.block = 0;
+ 	}
++	/* the tick is the registering thread's alone */
++	p->thread.macos_virq.tick_interval = 0;
++	p->thread.macos_virq.tick_due = 0;
++	clear_tsk_thread_flag(p, TIF_MACOS_TICK);
+ #endif
+ 
+ 	if (unlikely(args->fn)) {
+diff --git a/arch/m68k/kernel/signal.c b/arch/m68k/kernel/signal.c
+index e4909767..cbbdcc3a 100644
+--- a/arch/m68k/kernel/signal.c
++++ b/arch/m68k/kernel/signal.c
+@@ -1121,6 +1121,11 @@ static void do_signal(struct pt_regs *regs)
+ 
+ asmlinkage void do_notify_resume(struct pt_regs *regs)
+ {
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++	/* the Mac's 60 Hz interrupt, paced by the tick (macos.c) */
++	if (test_and_clear_thread_flag(TIF_MACOS_TICK))
++		m68k_macos_tick_user(regs);
++#endif
+ 	if (test_thread_flag(TIF_NOTIFY_SIGNAL) ||
+ 	    test_thread_flag(TIF_SIGPENDING))
+ 		do_signal(regs);
+diff --git a/arch/m68k/mac/via.c b/arch/m68k/mac/via.c
+index 9a74f7ab..86df655f 100644
+--- a/arch/m68k/mac/via.c
++++ b/arch/m68k/mac/via.c
+@@ -37,6 +37,7 @@
+ #include <asm/irq_regs.h>
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+ #include <asm/macos.h>
++#include <asm/processor.h>
+ #endif
+ #include <asm/macintosh.h>
+ #include <asm/macints.h>
+@@ -833,6 +834,9 @@ static irqreturn_t via_timer_handler(int irq, void *dev_id)
+ 	clk_offset = 0;
+ 	via_macbox_sample();
+ 	legacy_timer_tick(1);
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++	m68k_macos_tick();
++#endif
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -870,6 +874,11 @@ void __init via_init_clock(void)
+ 	via1[vACR] |= 0x40;
+ 
+ 	clocksource_register_hz(&mac_clk, VIA_CLOCK_FREQ);
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++	/* one jiffy is exactly VIA_TIMER_CYCLES of the VIA clock */
++	m68k_macos_jiffy_ns = DIV_ROUND_CLOSEST_ULL((u64)VIA_TIMER_CYCLES *
++						    NSEC_PER_SEC, VIA_CLOCK_FREQ);
++#endif
+ 	if (!mac_entropy_clock)
+ 		mach_random_get_entropy = mac_random_get_entropy;
+ }
+diff --git a/include/uapi/linux/prctl.h b/include/uapi/linux/prctl.h
+index e1d153fc..c147bae0 100644
+--- a/include/uapi/linux/prctl.h
++++ b/include/uapi/linux/prctl.h
+@@ -402,5 +402,7 @@ struct prctl_mm_map {
+ # define PR_M68K_MACOS_DIRTY		5
+ /* arg3: struct m68k_macos_virq * (0: off), arg4: signal number */
+ # define PR_M68K_MACOS_VIRQ		6
++/* arg3: ns of one timer expiry (0: off), arg4: struct m68k_macos_tick * or 0 */
++# define PR_M68K_MACOS_TICK		7
+ 
+ #endif /* _LINUX_PRCTL_H */
+-- 
+2.56.1
+
