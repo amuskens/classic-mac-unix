@@ -83,10 +83,11 @@ class Handler(SimpleHTTPRequestHandler):
         asked.append((headers.get("Host", "").split(":")[0], path, headers.get("Cookie", "")))
 
     def end_headers(self):
-        host = self.headers.get("Host", "").split(":")[0]
-        if self.path == "/page.html":
+        path, headers = getattr(self, "path", ""), getattr(self, "headers", None) or {}
+        host = headers.get("Host", "").split(":")[0]
+        if path == "/page.html":
             self.send_header("Set-Cookie", "visit=expedition; Max-Age=3600")
-        if self.path in ("/set.html", "/reader.html") and host.endswith(".test"):
+        if path in ("/set.html", "/reader.html") and host.endswith(".test"):
             # one cookie for this host alone, and for QUAY one for its site
             self.send_header("Set-Cookie", f"who={host.split('.')[1]}; Max-Age=3600")
             if host == QUAY: self.send_header("Set-Cookie", "site=quay; Domain=quay.test; Max-Age=3600")
