@@ -158,8 +158,12 @@ machine:
    is no menu bar, no Dock, no Finder, no Terminal, and Escape does nothing.
    When `chpasswd` has set the password, desk starts again with the same
    command line and the session begins. A password set some other way
-   meanwhile (by root, or with `passwd` on tty1) also ends the step within
-   a second. desk.log says `first password: ...`.
+   meanwhile (by root, for example from a root shell on the serial port)
+   also ends the step within a second; `passwd` on tty1 cannot, as the
+   console login there waits. If `chpasswd` fails, the step says so, and
+   says when the reason is a root file system mounted read-only (then
+   only Restart and Shut Down help: see known-issues.md). desk.log says
+   `first password: ...`.
 2. **Nothing else starts as the user before it.** While the step is up,
    desk has no socket (no client can connect, so `macbox-start` and
    `macbox-boot` do not accept the user, and no Mac window opens), does not
@@ -173,6 +177,24 @@ machine:
    only from desk's own input devices (`handle_input`); a remote viewer
    cannot type into any Users page. `copland-overnight` runs no command as
    a user without a password.
+
+   If desk ends while the user still has none (a crash, an out-of-memory
+   kill, or a screen smaller than the 412 x 254 step), `S49desktop`
+   restores the text console and writes `console` into the marker instead
+   of removing it. `autologin` on tty1 then asks for the password itself,
+   as root, typed twice on the keyboard with the step's rules, and logs in
+   only once it is set. During a shutdown (Restart or Shut Down in the
+   step, or from anywhere: `/run/desk/shutdown`) the marker stays and the
+   console login only waits until init stops it, so nothing runs as the
+   user on the way down either.
+
+   Whether a user "has no password" is one rule everywhere (desk,
+   `S49desktop`, `autologin`, `copland-overnight`:
+   `/usr/share/copland/no-password.sh` and `shadow_no_password()` in
+   `desktop/src/first_password.h`): only a non-empty password field in the
+   user's `/etc/shadow` entry counts. An unreadable file or a missing
+   entry counts as none, so a read error shows the step rather than
+   starting a session.
 3. **`passwd` sets a first password only on the screen's text console.**
    The set-user-ID front end (`tools/accounts/passwd-suid.c`, rule in
    `passwd_rule.h`) refuses when the caller's own password is empty unless
@@ -234,7 +256,9 @@ What is still true:
   their next desktop boot. Accounts an administrator creates with no
   password (`doas passwd -d NAME`) get it at their first desktop login
   (Log In or Switch User; the login window accepts the name without a
-  password and shows the step) or set it with `passwd` on tty1.
+  password and shows the step). Without the desktop, only a login on tty1
+  as that user (autologin naming it, or the `login:` prompt) can set it
+  with `passwd`.
 - **During a session** a password can only be emptied by root. Users then
   offers the same step (with Cancel) instead of "Change Password", and
   Lock, Switch User and Log Out ask for it first. Everywhere else the Users
@@ -258,7 +282,7 @@ With no password yet, doas says so:
 
 ```
 mac@copland:~$ doas id
-doas: mac has no password yet. Choose one with passwd, then try again.
+doas: mac has no password yet. Choose one at the computer (the desktop asks for it), then try again.
 ```
 
 Hashes are SHA-256 crypt (`$5$`, BusyBox `FEATURE_DEFAULT_PASSWD_ALGO`).
@@ -307,7 +331,8 @@ Then, as an administrator:
 
 - `doas passwd NAME` sets the password.
 - `doas passwd -d NAME` empties it instead, and the user chooses one at
-  their first desktop login (the step above) or with `passwd` on tty1.
+  their first desktop login (the step above), or with `passwd` at a tty1
+  login as that user in a boot without the desktop.
 - `doas deluser NAME` removes the account. The home folder stays.
 
 Tested: `doas mkuser bob "Bob Test"` gave `bob:x:502:20:Bob Test:/home/bob`,
@@ -452,6 +477,16 @@ does this, and a disk from `make-hda.sh` never has it; whoever chooses
 the initramfs QEMU boots could put anything in it anyway.
 `tools/desktop/users-test.py` types its password into the step instead.
 
+Tests that boot a disk rather than the initramfs (`Desk(..., initrd=None)`:
+the HD30_512.hda tests, `tools/linux-apps`, `low-memory-test.py`,
+`no-fpu-test.py` and others) keep the disk's own `/etc/shadow`. When
+S49desktop says on the serial console that desk asks for a password first,
+`deskqemu` waits until the step is on the screen and types `Copland-test1`
+into it twice with QEMU's keyboard, as a person would
+(`Desk.pass_first_password`; `report.txt` says `first-password step:
+...`). Disks made with `MAC_PASSWORD_HASH` never show the step, and
+`test_password=False` leaves it alone.
+
 `tools/accounts/run-test.sh OUTDIR` boots QEMU (q800, 128 MB, `out/vmlinux`
 and `out/initramfs.cpio.gz`) with a copy of system753.dsk that has NetTest
 (tools/nettest) and UnixTest (`tools/accounts/unixtest`) in Startup Items.
@@ -470,8 +505,8 @@ not committed):
 | page 0 as a user | `lowmap: uid 501: mmap(0, MAP_FIXED) failed: Operation not permitted` |
 | devices | fb0, sda, console, input/* are `0600 root`; tty1 belongs to mac (login); world-writable: only full, null, ptmx, random, tty, urandom, zero |
 | modes | doas and passwd `-rwsr-xr-x root`, shadow 0600, doas.conf 0400, /root 0700, /home/mac 0700 501:20 |
-| doas before a password | `doas: mac has no password yet. Choose one with passwd, then try again.` |
-| `passwd` (no old password) | `passwd: password for mac changed by mac`; shadow then has `mac:$5$...` (sha256) and still `root:!` |
+| doas before a password | `doas: mac has no password yet. Choose one with passwd, then try again.` (the message since the first-password step: "Choose one at the computer (the desktop asks for it), then try again.") |
+| `passwd` (no old password) | `passwd: password for mac changed by mac`; shadow then has `mac:$5$...` (sha256) and still `root:!` (since the first-password rule, only in tty1's foreground; from the serial port it is refused) |
 | doas | wrong password: `doas: Authentication failed`; right one: `uid=0(root)` |
 | su | `su: must be suid to work properly` (root is reached only through doas) |
 | `doas mkuser bob "Bob Test"` | uid 502, `/home/bob` 0700 502:20, and mac gets "Permission denied" there |

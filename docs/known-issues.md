@@ -600,6 +600,19 @@ Open. Found by reading the built disks, not yet tried on a Mac.
   set at tty1 after quitting the Mac, or at the next desktop boot. Disks
   meant to boot unattended need `MAC_PASSWORD_HASH` (make-hda.sh) or
   someone at the screen on the first boot.
+- **The first-password step on a root that stayed read-only.** When `/init`
+  could not mount the root read-write (it only says so on the console;
+  docs/universal-image.md), `chpasswd` cannot save the password. The step
+  then says "The system disk is read-only, so no password can be saved."
+  and offers only Restart and Shut Down, and the console login on tty1
+  keeps waiting. Before the step such a machine reached the desktop with
+  no password. Fix the disk (e2fsck from another system) or make it with
+  `MAC_PASSWORD_HASH`. Not seen on a real Mac.
+- **desk ending during the first-password step** (a crash, an
+  out-of-memory kill, a screen smaller than 412 x 254) leaves the screen at
+  a text prompt on tty1 that asks for the password as root (autologin);
+  the desktop does not come back until the next boot. Seen only in QEMU,
+  with desk killed on purpose.
 - **macbox keeps an fd to `/dev/tty0`** (video_fbdev's `console_graphics`,
   opened while root). Without capabilities the VT ioctls and TIOCSTI only
   work on the controlling tty, and only tty1 has a getty, so nothing found
