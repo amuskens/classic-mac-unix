@@ -58,10 +58,10 @@ syserr_name() {
     25) echo "out of memory";; 26) echo "bad program launch";;
     27) echo "file system map damaged";; 28) echo "stack ran into heap";;
     33) echo "negative zcbFree";; 41) echo "cannot load the Finder";;
-    51) echo "bad slot interrupt";; 81) echo "bad SANE opcode";;
+    51) echo "bad slot interrupt";; 81) echo "bad SANE opcode";; 83) echo "bad patch header";;
     84) echo "menu purged while in use";; 85) echo "menu bar definition not found";;
     86) echo "hierarchical menu not found";; 87) echo "window definition not found";;
-    88) echo "control definition not found";; 90) echo "floating point unit not present";;
+    88) echo "control definition not found";; 89) echo "menu definition not found";; 90) echo "floating point unit not present";;
     98) echo "no patch";; 99) echo "bad patch";; 101) echo "memory parity error";;
     102) echo "system too old for this ROM";; 103) echo "32-bit mode needed";;
     105) echo "not enough memory to start up";;

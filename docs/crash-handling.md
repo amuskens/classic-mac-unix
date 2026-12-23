@@ -33,7 +33,7 @@ macbox's exit status says what happened (`macbox/basilisk/macbox_exit.h`).
 | 9 | the sandbox refused to start the Mac (a layer the kernel cannot apply, an unsafe disk or folder, the instance already running; docs/sandbox.md) | shows the `REFUSING` line and waits for the restart keys or `macbox-restart`; no automatic restarts |
 | 80 | the Mac was shut down (the PowerOff trap) | `poweroff` |
 | 81 | restart forced by the user (restart keys, "not responding" box, a system error box whose Restart hung) | crash report, starts it again at once |
-| 82 | app Macs only: the startup application ended within 200 s of a Mac OS system error (System 7 ends the application with ExitToShell; "Crash messages" below) | crash (macbox-app: "APP unexpectedly quit: system error N (name)") |
+| 82 | app Macs only: the startup application ended soon after a Mac OS system error (30 s of the Mac's running time; 150 s while it is still starting) (System 7 ends the application with ExitToShell; "Crash messages" below) | crash (macbox-app: "APP unexpectedly quit: system error N (name)") |
 | 128+n | killed by signal n | crash (`macbox-restart`: forced restart) |
 
 Before round 3, Shut Down and an unhandled SIGILL also exited 0, so a
@@ -76,9 +76,15 @@ crash report and on the screen for the console Mac.
   patches `_Pack3`) at the first idle point; a snapshot keeps it. Its
   EMUL_OP notes the ID and the caller, prints the `kind=syserr` line for
   IDs that mean a crash (not 20000-29999, the shutdown, restart and Force
-  Quit screens; not 30, 31 or 40; not the negative boot messages), and
-  returns to the original. When the startup application ends within 200 s
-  of one, macbox exits 82 instead of 80.
+  Quit screens; not 30, 31, 40 or 42; not the negative boot messages), and
+  returns to the original. When the startup application ends within 30 s
+  of the Mac's running time of one (150 s for an application that never
+  reached its event loop: macbox sees that one as gone only after 120 s),
+  macbox prints that error's crash line again and exits 82 instead of 80.
+  The window is counted in the Mac's seconds, so a Mac suspended in the
+  background does not age it, and it is short so that an error the
+  application survived (a desk accessory's, a bomb box's Resume) does not
+  turn a later ordinary quit into a crash.
 - **`/usr/sbin/macbox-crash-cause STATUS [LOG [PID]]`** (shell; tested on
   the host by `macbox/test_crash_cause.sh`, run by
   `make -C macbox/basilisk host-test`) turns the exit status and the last

@@ -47,20 +47,31 @@
 #include "macbox_exit.h"
 
 extern void MacboxQuit(int status);
-extern int SysErrRecent(double secs);		// syserr_macbox.cpp
+extern unsigned SysErrCount(void);		// syserr_macbox.cpp
+extern int SysErrLast(void);
+extern void SysErrLogLast(void);
 const char *appmac_name(void);
 
+// The Mac's seconds (appmac_second calls) since the last crash system
+// error, or -1 if there has been none. Counted in calls, not wall time: a
+// Mac suspended in the background (docs/app-macs.md) does not age it.
+static int syserr_age = -1;
+static unsigned syserr_seen;
+
 // The startup application has gone: a quit (MACBOX_EXIT_SHUTDOWN), or,
-// when Mac OS had a system error just before, a crash that System 7 turned
-// into ExitToShell (MACBOX_EXIT_SYSERR; docs/crash-handling.md). An error
-// ends the application at once, but a launch that dies before its event
-// loop is seen as gone only LAUNCH_QUIT_SECS later.
-static void app_gone(const char *how)
+// when Mac OS had a system error at most WITHIN of the Mac's seconds
+// before, a crash that System 7 turned into ExitToShell
+// (MACBOX_EXIT_SYSERR; docs/crash-handling.md). An error ends a running
+// application within seconds, but a launch that dies before its event
+// loop is seen as gone only LAUNCH_QUIT_SECS later. A short window keeps
+// an error that the application survived (Resume, a desk accessory's)
+// from turning a later, ordinary quit into a crash.
+static void app_gone(const char *how, int within)
 {
-	int id = SysErrRecent(200);
-	if (id) {
+	if (syserr_age >= 0 && syserr_age <= within) {
+		SysErrLogLast();
 		printf("macbox: startup application %s unexpectedly quit after system error %d; "
-		       "ending the Mac (exit %d)\n", appmac_name(), id, MACBOX_EXIT_SYSERR);
+		       "ending the Mac (exit %d)\n", appmac_name(), SysErrLast(), MACBOX_EXIT_SYSERR);
 		fflush(stdout);
 		MacboxQuit(MACBOX_EXIT_SYSERR);
 	}
@@ -151,6 +162,11 @@ void appmac_second(void)
 	static int gone;
 	app_init();
 	if (!app_name[0]) return;
+	if (SysErrCount() != syserr_seen) {
+		syserr_seen = SysErrCount();
+		syserr_age = 0;
+	} else if (syserr_age >= 0 && syserr_age < 100000)
+		syserr_age++;
 	bool front = appmac_in_front();
 	uint32 menus = ReadMacInt32(0xa1c), windows = ReadMacInt32(0x9d6);
 	if (!seen) {
@@ -177,7 +193,7 @@ void appmac_second(void)
 				char how[96];
 				snprintf(how, sizeof how, "quit before its event loop "
 				         "(%d s without a menu bar or window)", gone);
-				app_gone(how);
+				app_gone(how, LAUNCH_QUIT_SECS + 30);
 			}
 		} else
 			gone = 0;
@@ -185,7 +201,7 @@ void appmac_second(void)
 	}
 	if (front && !menus && !windows) {
 		if (++gone >= 2)
-			app_gone("quit");
+			app_gone("quit", 30);
 	} else
 		gone = 0;
 }

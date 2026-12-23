@@ -27,9 +27,11 @@
  *    macbox: system error 16 at 00826204 in Speedometer
  *    macbox: crash: kind=syserr id=16 pc=00826204 app=Speedometer
  *  The second line is for macbox-crash-cause (rootfs/usr/sbin), which
- *  turns it into words. An app Mac whose startup application ends within
- *  a minute of such an error exits MACBOX_EXIT_SYSERR (82) instead of 80
- *  (appmac_macbox.cpp).
+ *  turns it into words. An app Mac whose startup application ends soon
+ *  after such an error (30 s of the Mac's running time; 150 s while it is
+ *  still starting) exits MACBOX_EXIT_SYSERR (82) instead of 80
+ *  (appmac_macbox.cpp), and prints the crash line of that error again
+ *  first, so that the log's last one is the one that ended it.
  *
  *  Mac code can print anything through macbox and exit with any status
  *  (docs/sandbox.md): the line is a hint, not proof. macbox-crash-cause
@@ -42,7 +44,6 @@
 
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 #include "cpu_emulation.h"
 #include "main.h"
@@ -61,29 +62,35 @@ static const uint32 SYSERR_ENTRY = 0x0e00 + 4 * 0x1c9;	// the Toolbox trap table
 
 static bool tried;
 static int last_id;
-static double last_time = -1e9;
-static unsigned logged;
-
-static double mono_now(void)
-{
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return t.tv_sec + t.tv_nsec / 1e9;
-}
+static uint32 last_pc;
+static char last_app[32];
+static unsigned crashes;
+// Separate limits: a storm of harmless IDs must not silence a real crash
+static unsigned logged, logged_other;
 
 // IDs that do not mean a crash: boot messages (negative: MacsBug,
 // extensions off), the disk-switch requests (30, 31), the Welcome box
-// (40), and the Process Manager's shutdown, restart and Force Quit
-// screens (20000-29999)
+// (40), the shutdown alert (42), and the Process Manager's shutdown,
+// restart and Force Quit screens (20000-29999)
 bool SysErrIsCrash(int id)
 {
-	return id > 0 && id != 30 && id != 31 && id != 40 && !(id >= 20000 && id <= 29999);
+	return id > 0 && id != 30 && id != 31 && id != 40 && id != 42 &&
+	       !(id >= 20000 && id <= 29999);
 }
 
-// The ID of a crash system error in the last SECS seconds, or 0
-int SysErrRecent(double secs)
+// How many crash system errors there have been (appmac_macbox.cpp counts
+// the Mac's seconds since the last one changed), and the last one's ID
+unsigned SysErrCount(void) { return crashes; }
+int SysErrLast(void) { return last_id; }
+
+// The crash line of the last error again, for macbox-crash-cause: the
+// error that ends the Mac, even past the limit of lines
+void SysErrLogLast(void)
 {
-	return last_id && mono_now() - last_time <= secs ? last_id : 0;
+	if (!last_id)
+		return;
+	printf("macbox: crash: kind=syserr id=%d pc=%08x app=%s\n", last_id, (unsigned)last_pc, last_app);
+	fflush(stdout);
 }
 
 // CurApName ($910), only the characters that cannot confuse a log reader
@@ -110,16 +117,17 @@ bool SysErrEmulOp(uint16 opcode, M68kRegisters *r)
 	if (sp >= 0x100 && sp < RAMSize - 4)
 		pc = ReadMacInt32(sp) - 2;
 	if (!SysErrIsCrash(id)) {
-		if (logged < 40) {
-			logged++;
+		if (logged_other < 40) {
+			logged_other++;
 			printf("macbox: system error %d (not a crash)\n", id);
 		}
 		return true;
 	}
-	char app[32];
-	cur_app(app, sizeof app);
+	char *app = last_app;
+	cur_app(app, sizeof last_app);
 	last_id = id;
-	last_time = mono_now();
+	last_pc = pc;
+	crashes++;
 	if (logged < 40) {
 		logged++;
 		printf("macbox: system error %d at %08x in %s\n", id, (unsigned)pc, app[0] ? app : "?");

@@ -101,6 +101,7 @@ host-test: $(OBJ)/test_host_fpu $(OBJ)/test_fast_tp $(OBJ)/test_desk_busy
 	$(OBJ)/test_fast_tp
 	$(OBJ)/test_desk_busy
 	sh ../test_crash_cause.sh ../../rootfs/usr/sbin/macbox-crash-cause
+	sh ../test_desk_app_end.sh ../../rootfs/usr/bin/desk-app
 $(OBJ)/test_fast_tp: test_fast_tp.c fast_tp.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_fast_tp.c
