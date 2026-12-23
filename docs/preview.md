@@ -214,17 +214,27 @@ caller's allowance account for:
 |---|---|
 | a picture's side, in every format | 30000 pixels (`PIC_MAX_SIDE`), checked before anything is allocated |
 | a picture that must be held whole | two times the allowance and 1 MiB; a progressive JPEG's coefficients three times |
-| JPEG scans | all scans together decode or pass over each block of the picture 32 times, and 4096 blocks more; then the picture is shown as damaged |
+| JPEG scans | all scans together decode or pass over twice the picture's blocks, 64 blocks more for each byte of the file and 4096 more, and never over 32 times the blocks; then the scans that were read are shown as a damaged picture. A block passed over in a run of empty blocks costs one test |
 | JPEG restart intervals | data that has run out stays run out unless a restart marker really follows |
 | PICT packed rows | 256 unpacked bytes for each byte of the file, and 64 KiB |
-| PICT bitmaps | only the part inside the frame is drawn, and all bitmaps together may cover the frame 16 times |
+| PICT bitmaps | only the part inside the frame is drawn, and all bitmaps together may paint the frame once, 1024 pixels more for each byte of the file and 64 KiB more, and never over 16 times the frame |
 | PDF streams read whole (object streams, content) | the work allowance, which is at most 1 GiB |
-| PDF predictor rows (`/Columns`, `/Colors`, `/BitsPerComponent`) | two row buffers of at most a quarter of the work allowance each; a stream that wants more is not read |
+| PDF predictor rows (`/Columns`, `/Colors`, `/BitsPerComponent`) | two row buffers of at most a quarter of the work allowance each; a stream that wants more is not read. The buffers grow as the stream's bytes arrive, and only what was read is gone over |
 | PDF object numbers | 0 to 1,999,999; others are ignored, also in an object stream found while rebuilding |
+| PDF table sections | 64 in a chain of `/Prev`; a table's `/XRefStm` is read only if it is a stream, so it cannot lead to a table again |
 
-The JPEG and PICT limits are far above what a real file needs (a
-progressive JPEG has about ten scans), and a file that reaches one is
-shown as far as it got, with "damaged" in the toolbar.
+The JPEG and PICT limits follow the file's size because the picture's
+size is the file's own claim: a run of 32767 empty JPEG blocks is two
+bytes, and a PICT bitmap of one row stretched over the frame is about
+thirty. A real file has the bytes. A progressive JPEG's ten scans pass over its
+blocks five or six times, and its first scan alone takes a bit for each
+block, which is eight passes' worth, also when the picture is one flat
+colour. A file that reaches a limit is shown as far as it got, with
+"damaged" in the toolbar. So is a progressive JPEG whose scan stops
+early because its data ran out or is wrong, as a sequential one is.
+(Missing data is noticed after 64 bytes of it, so a very small JPEG that
+was cut off may not be marked.) In a PDF a damaged JPEG image is not
+drawn at all.
 
 `make -C desktop test-preview-asan` runs the tests with the address and
 undefined-behaviour sanitizers; `test_pic` decodes 300 damaged variants
@@ -232,12 +242,15 @@ of each of its 39 pictures, `test_doc` reads 400 of each of 11
 documents, and `test_pdf` opens and draws 400 of each of 6 PDFs. Those
 variants are random damage. Beside them `test_pic`, `test_pdf` and
 `test_doc` build files that are wrong on purpose (a 46341 × 46341 PICT,
-a PICT whose reader steps past the end, a JPEG with a restart interval
-and no data, a progressive JPEG of 100 scans, TIFF offsets just below
-4 GiB, an object stream whose length is kept in a second object stream,
-negative object numbers, a predictor row of 64 MB, a Word file whose
-chain of small sectors leads to sector 0x3fffffff) and check what the
-decoder does with each. A new check on a file's numbers gets such a file
+a PICT whose reader steps past the end, a PICT of 170 bytes that paints
+a million pixels four times, a JPEG with a restart interval and no data,
+progressive JPEGs of 20 and 100 scans and one whose first scan stops half
+way, TIFF offsets just below 4 GiB, an object stream whose length is kept
+in a second object stream, negative object numbers, a predictor row of
+64 MB, a page that names a stream of 27 bytes with 2 MB predictor rows
+2000 times, a table that is its own `/XRefStm`, a Word file whose chain
+of small sectors leads to sector 0x3fffffff) and check what the decoder
+does with each. A new check on a file's numbers gets such a file
 too. Preview runs as the session's
 user in its own process. Quick Look does not decode in Finder: it forks a child that
 draws into a buffer and writes it to a pipe, with a two-minute limit, so
