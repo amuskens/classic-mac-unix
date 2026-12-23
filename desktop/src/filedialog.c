@@ -1048,6 +1048,8 @@ static void ask_allow(Dlg *d)
 static int refuse_place(Dlg *d)
 {
 	if (d->kind == DESK_FILE_PLACE) {
+		/* the Mac asked by itself: it is not to ask again */
+		plat_file_deny(d->cookie, d->places[d->place].name);
 		finish(d, DESK_FILE_CANCELLED, 0, 0, "");
 		return 1;
 	}

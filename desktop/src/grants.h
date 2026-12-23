@@ -7,6 +7,7 @@
 #ifndef DESK_GRANTS_H
 #define DESK_GRANTS_H
 
+#include <stdint.h>
 #include <sys/types.h>
 
 #define PLACE_MAX 8
@@ -41,5 +42,35 @@ int grants_unmount(pid_t pid, const char *share, const Place *p);
  * the desktop (DESK_FILE_PLACE), and grants_mount opens it. 0, or what
  * failed. */
 int grants_offer(pid_t pid, const char *share, const Place *p);
+
+/* What the desktop remembers of one Mac's requests to be asked about a
+ * place (DESK_FILE_PLACE), for as long as the Mac's connection lasts.
+ * macbox keeps a list of the places it asked about, but in memory that
+ * Mac code can write: the Mac could ask again at once after a refusal,
+ * and without end. So the desktop counts, and keeps the refusals. */
+#define PLACE_ASK_N	4	/* requests that are looked at, per PLACE_ASK_MS and Mac */
+#define PLACE_ASK_MS	60000
+#define PLACE_OFFER_MS	10000	/* a Mac's requests bring root's mount work at most this often */
+
+typedef struct PlaceAsks {
+	uint32_t rate_ms;	/* start of the current period, and requests in it */
+	int rate_n;
+	uint32_t offer_ms;	/* when the places were last offered */
+	int offered;
+	int nrefused;		/* PLACE_MAX + 1: more than can be kept, so every place */
+	char refused[PLACE_MAX][32];	/* the places (Place.name) the user said no to */
+	uint32_t limited;	/* requests over the rate, for the log */
+} PlaceAsks;
+
+/* The Mac asks for the question about the place NAME (at most 31 bytes).
+ * 0: go on (it counts against the rate). EPERM: the user refused that
+ * place in this connection. EBUSY: too many requests. */
+int place_ask_check(PlaceAsks *a, const char *name, uint32_t now_ms);
+/* The user said no to NAME: place_ask_check refuses it from now on. */
+void place_ask_refused(PlaceAsks *a, const char *name);
+/* May a request of the Mac's bring the mount work that offers it new
+ * places (grants_offer: a child of root's for each)? 1 at most once in
+ * PLACE_OFFER_MS, and the time is noted. */
+int place_offer_due(PlaceAsks *a, uint32_t now_ms);
 
 #endif

@@ -78,6 +78,11 @@ void plat_file_answer(void *cookie, uint32_t id, int status, int replacing, uint
  * Mac may have it): record the grant and mount the place, or what is new
  * in it, in the Mac of COOKIE. 0, or -1: the dialog then does not answer. */
 int plat_file_grant(void *cookie, const char *name);
+/* The user said no when the Mac of COOKIE looked into the place NAME by
+ * itself (DESK_FILE_PLACE): the platform does not let that Mac ask about
+ * it again while it is connected. Not called when the question went away
+ * unanswered. */
+void plat_file_deny(void *cookie, const char *name);
 /* The history of choices, a small text file in the session user's home.
  * WRITE 0: read it into TEXT (SIZE bytes, at most 4096); the count, or -1
  * if there is none. WRITE 1: replace it with the SIZE bytes of TEXT; 0 or

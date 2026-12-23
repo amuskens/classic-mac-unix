@@ -96,6 +96,7 @@ typedef struct Client {
 	ClipPeer clip;		/* the session clipboard's view of it (clip.c) */
 	RoutePeer route;	/* its requests to open documents in app Macs (route.c) */
 	int places_mounted;	/* its granted places were mounted when it connected (grants.c) */
+	PlaceAsks asks;		/* a Mac's requests about places: their rate, the user's refusals */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -1740,7 +1741,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	if (flags & DESK_WF_RAW)
 		c->mac = 1;
 	mac_priority_init(c, flags);
-	if (c->verified_mac)
+	if (c->verified_mac && place_offer_due(&c->asks, now_ms()))
 		mount_granted_places(c);
 	struct desk_window r;
 	memset(&r, 0, sizeof r);
@@ -1986,10 +1987,11 @@ static int mac_grant_key(Client *c, char key[GRANT_KEY], char *root, size_t size
 	       grants_key(sess_uid, instance, key) && mac_share_root(c, root, size) == 0;
 }
 
-/* When a Mac connects, and again whenever it asks for a dialog (a disk
- * may have come since): the places it was granted before are mounted, and
- * the others are offered as closed folders, which bring the question when
- * the Mac looks into one. */
+/* When a Mac connects, and again when it has asked for an Open or Save
+ * dialog (a disk may have come since; place_offer_due says how often):
+ * the places it was granted before are mounted, and the others are
+ * offered as closed folders, which bring the question when the Mac looks
+ * into one. */
 static void mount_granted_places(Client *c)
 {
 	char key[GRANT_KEY], root[DESK_FILE_REL];
@@ -2067,6 +2069,19 @@ int plat_file_grant(void *cookie, const char *name)
 	return -1;
 }
 
+/* The user said no when this client's Mac looked into the place NAME:
+ * the desktop keeps that, since the Mac's own list of what it asked about
+ * is in memory that Mac code can write (file_ask). */
+void plat_file_deny(void *cookie, const char *name)
+{
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i] && clients[i] == cookie) {
+			place_ask_refused(&clients[i]->asks, name);
+			LOG("places: the user did not allow %s (pid %d) to use \"%s\"; it is not asked about again "
+			    "until that Mac restarts", clients[i]->name, clients[i]->pid, name);
+		}
+}
+
 /* In the child that reads a folder for the dialog */
 int plat_file_user(void)
 {
@@ -2095,12 +2110,44 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 		why = "its window is full screen";
 	else if (mac_share_root(c, root, sizeof root) < 0)
 		why = "no shared folder record";
+	else if (fdlg_for_owner(w))
+		why = "busy";
+	else if (m->kind == DESK_FILE_PLACE) {
+		/* The Mac looked into a place it does not have, which any
+		 * program in it can do at any time and as often as it likes
+		 * (macbox's own "asked once" list is the Mac's to change). A
+		 * place the user said no to is not asked about again, and no
+		 * more than PLACE_ASK_N requests in PLACE_ASK_MS are looked
+		 * at. Checked before anything is mounted or drawn. */
+		int no = memchr(m->name, 0, sizeof m->name) ? place_ask_check(&c->asks, m->name, now_ms()) : EINVAL;
+		if (no == EPERM) {
+			VLOG("places: %s (pid %d) looks into \"%s\" again: the user said no", c->name, c->pid, m->name);
+			file_answer_to(c, m->id, DESK_FILE_CANCELLED, 0, 0, "");
+			return;
+		}
+		if (no == EBUSY) {
+			if (!(c->asks.limited & (c->asks.limited - 1)))		/* the 1st, 2nd, 4th, 8th... */
+				LOG("places: %s (pid %d) asks too often (over %d requests in %d s, %u refused); "
+				    "no question", c->name, c->pid, PLACE_ASK_N, PLACE_ASK_MS / 1000, c->asks.limited);
+			file_answer_to(c, m->id, DESK_FILE_REFUSED, 0, 0, "");
+			return;
+		}
+		if (no)
+			why = "malformed";
+	}
 	FilePlace places[FDLG_PLACES];
 	char who[40] = "";
-	if (!why && c->verified_mac)
-		mount_granted_places(c);
 	int nplaces = why ? 0 : file_places(c, places, who, sizeof who);
 	int err = why ? 0 : fdlg_open(m, root, w, c, places, nplaces, who);
+	/* Offering the Mac the places that are new takes a child of root's
+	 * for each (grants_offer), and desk waits for it: only for a dialog
+	 * that was opened, and not more often than PLACE_OFFER_MS, or a Mac
+	 * could hold the desktop up with requests. Not for the question by
+	 * itself: the place it is about was offered, and the question's
+	 * first second, in which it takes no answer, must not pass before
+	 * it is on the screen. */
+	if (!why && !err && m->kind != DESK_FILE_PLACE && c->verified_mac && place_offer_due(&c->asks, now_ms()))
+		mount_granted_places(c);
 	if (!why && !err && m->kind == DESK_FILE_PLACE)
 		LOG("places: %s (pid %d) looks into \"%.31s\", request %u", c->name, c->pid, m->name, m->id);
 	else if (!why && !err) {

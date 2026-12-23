@@ -97,6 +97,16 @@ int plat_file_grant(void *cookie, const char *name)
 	return grant_fails ? -1 : 0;
 }
 
+/* The user's no to a place the Mac looked into by itself */
+static char denied[64];
+static int denies;
+void plat_file_deny(void *cookie, const char *name)
+{
+	(void)cookie;
+	denies++;
+	snprintf(denied, sizeof denied, "%s", name);
+}
+
 static char root[256];
 static Win *mac;
 static int cookie;
@@ -553,7 +563,7 @@ int main(int argc, char **argv)
 	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = DENY_X, .y = 60 });	/* (let go beside it) */
 	key(' ', 57); typing("a");
 	ev((struct desk_event){ .kind = DESK_EV_KEY, .value = 2, .ch = 13, .code = 28 });	/* Return held down */
-	assert(got.n == answers && grants == 0 && dlg());
+	assert(got.n == answers && grants == 0 && dlg() && denies == 0);
 	/* Allow, but the place cannot be mounted: no answer */
 	grant_fails = 1;
 	click(ALLOW_X, BUTTON_Y);	/* (the question was still up) */
@@ -577,6 +587,7 @@ int main(int argc, char **argv)
 	ev_after(100, (struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = ALLOW_X, .y = BUTTON_Y });
 	assert(got.n == answers + 1 && grants == 2 && !strcmp(granted, "Home") &&
 	       !strcmp(got.rel, "Volumes/Home/Documents/Paper.txt") && !dlg());
+	assert(denies == 0);		/* (the user's own dialog can ask again) */
 	snprintf(p, sizeof p, "%s\tSimpleText\tVolumes/Home/Documents\tPaper.txt\n", share);
 	assert(!strcmp(saved, p));
 	/* next time: there again from the history, the file selected, and no
@@ -610,9 +621,9 @@ int main(int argc, char **argv)
 	assert(got.n == answers + 5 && dlg());
 	key(27, 1);
 	/* The Mac looks into a place by itself (its own dialog, the Finder):
-	 * only the question. Don't Allow, Esc and Return answer no; Allow
-	 * mounts first and answers yes; a place it has is mounted without
-	 * asking. */
+	 * only the question. Don't Allow, Esc and Return answer no, and the
+	 * platform is told, so that this Mac does not ask again; Allow mounts
+	 * first and answers yes; a place it has is mounted without asking. */
 	pl[0].granted = 0;
 	a = ask(DESK_FILE_PLACE, "");
 	snprintf(a.name, sizeof a.name, "Home");
@@ -623,14 +634,15 @@ int main(int argc, char **argv)
 	if (argc > 1) shot(argv[1], "filedialog-place");
 	key(27, 1);
 	assert(got.n == n0 + 1 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg());
+	assert(denies == 1 && !strcmp(denied, "Home"));
 	assert(OPEN_PLACES(a, share) == 0);
 	click(Q_DENY_X, Q_BUTTON_Y);
-	assert(got.n == n0 + 2 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg());
+	assert(got.n == n0 + 2 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg() && denies == 2);
 	/* Return is Don't Allow: a Mac brings this question when it likes,
 	 * and the user may be typing in the Mac */
 	assert(OPEN_PLACES(a, share) == 0);
 	enter();
-	assert(got.n == n0 + 3 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg());
+	assert(got.n == n0 + 3 && got.status == DESK_FILE_CANCELLED && grants == g0 && !dlg() && denies == 3);
 	/* A key or a click on its way when the question comes does not
 	 * answer it: not one from before (the event's own time, however late
 	 * it arrives), not one in the first second, not the release of an
@@ -652,7 +664,7 @@ int main(int argc, char **argv)
 	};
 	for (size_t i = 0; i < sizeof early / sizeof early[0]; i++) {
 		fdlg_event(dlg(), &early[i]);
-		assert(got.n == n0 + 3 && grants == g0 && dlg());
+		assert(got.n == n0 + 3 && grants == g0 && dlg() && denies == 3);
 	}
 	clock_ms = came + FDLG_ARM_MS + 20;
 	/* and afterwards no key allows */
@@ -661,19 +673,21 @@ int main(int argc, char **argv)
 	ev((struct desk_event){ .kind = DESK_EV_MOUSE_DOWN, .x = Q_ALLOW_X, .y = Q_BUTTON_Y });
 	ev((struct desk_event){ .kind = DESK_EV_MOUSE_UP, .x = Q_ALLOW_X, .y = 40 });	/* (let go beside it) */
 	key(' ', 57);
-	assert(got.n == n0 + 3 && grants == g0 && dlg());
-	/* Allow is a click, but the place cannot be mounted: the answer is no */
+	assert(got.n == n0 + 3 && grants == g0 && dlg() && denies == 3);
+	/* Allow is a click, but the place cannot be mounted: the answer is
+	 * no, and it was not the user's */
 	grant_fails = 1;
 	click(Q_ALLOW_X, Q_BUTTON_Y);
-	assert(got.n == n0 + 4 && got.status == DESK_FILE_CANCELLED && grants == g0 + 1 && !dlg());
+	assert(got.n == n0 + 4 && got.status == DESK_FILE_CANCELLED && grants == g0 + 1 && !dlg() && denies == 3);
 	grant_fails = 0;
-	/* the Mac gives up (macbox waits two minutes): no answer */
+	/* the Mac gives up (macbox waits two minutes): no answer, and none of the user's */
 	assert(OPEN_PLACES(a, share) == 0 && dlg());
 	fdlg_cancel(&cookie, a.id);
-	assert(got.n == n0 + 4 && !dlg());
+	assert(got.n == n0 + 4 && !dlg() && denies == 3);
 	assert(OPEN_PLACES(a, share) == 0);
 	click(Q_ALLOW_X, Q_BUTTON_Y);
 	assert(got.n == n0 + 5 && got.status == DESK_FILE_OK && grants == g0 + 2 && !strcmp(granted, "Home") && !dlg());
+	assert(denies == 3);
 	n0++;				/* (the cases below count on from here) */
 	snprintf(a.name, sizeof a.name, "CD");		/* granted already */
 	assert(OPEN_PLACES(a, share) == 0 && !dlg() && got.n == n0 + 5 && got.status == DESK_FILE_OK &&

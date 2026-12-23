@@ -2,6 +2,7 @@
  * itself needs Linux, root and a Mac: tools/desktop/file-dialog-test.py. */
 #include "grants.h"
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +60,48 @@ int main(void)
 	assert(n >= 1 && pl[0].home && !strcmp(pl[0].id, "home") && !strcmp(pl[0].name, "Home") &&
 	       !strcmp(pl[0].path, "/home/mac"));
 	assert(places_list("relative", pl, PLACE_MAX) == 0 || !pl[0].home);
+
+	/* A Mac's requests to be asked about a place. What the user refused
+	 * is not asked about again, however often and whenever the Mac asks,
+	 * and that does not use up the rate. */
+	static PlaceAsks pa;
+	uint32_t t = 0xfffffff0u;	/* (the clock wraps) */
+	assert(place_ask_check(&pa, "Home", t) == 0);
+	place_ask_refused(&pa, "Home");
+	for (int i = 0; i < 100; i++)
+		assert(place_ask_check(&pa, "Home", t + i * 1000u) == EPERM);
+	assert(place_ask_check(&pa, "Home", t + 3600 * 1000u) == EPERM && pa.rate_n == 1);
+	place_ask_refused(&pa, "Home");		/* (again: kept once) */
+	assert(pa.nrefused == 1);
+	/* other places: PLACE_ASK_N requests in PLACE_ASK_MS, the rest refused */
+	memset(&pa, 0, sizeof pa);
+	place_ask_refused(&pa, "Home");
+	for (int i = 0; i < PLACE_ASK_N; i++)
+		assert(place_ask_check(&pa, i & 1 ? "CD" : "Stick", t + i) == 0);
+	for (int i = 0; i < 50; i++)
+		assert(place_ask_check(&pa, "CD", t + PLACE_ASK_N + i) == EBUSY);
+	assert(pa.limited == 50);
+	assert(place_ask_check(&pa, "CD", t + PLACE_ASK_MS - 1) == EBUSY);
+	assert(place_ask_check(&pa, "Home", t + PLACE_ASK_MS - 1) == EPERM);
+	assert(place_ask_check(&pa, "CD", t + PLACE_ASK_MS) == 0);	/* the next period */
+	assert(place_ask_check(&pa, "Home", t + PLACE_ASK_MS) == EPERM);
+	/* more refusals than can be kept: no place is asked about any more */
+	memset(&pa, 0, sizeof pa);
+	for (int i = 0; i < PLACE_MAX; i++) {
+		snprintf(text, sizeof text, "Disk %d", i);
+		place_ask_refused(&pa, text);
+	}
+	assert(place_ask_check(&pa, "Disk 7", t) == EPERM && place_ask_check(&pa, "Other", t) == 0);
+	place_ask_refused(&pa, "Other");
+	assert(place_ask_check(&pa, "Other", t) == EPERM && place_ask_check(&pa, "Another", t) == EPERM);
+	assert(place_ask_check(&pa, "Another", t + 10 * PLACE_ASK_MS) == EPERM);
+	/* root's mount work for a Mac's requests: once, then not before
+	 * PLACE_OFFER_MS have passed */
+	memset(&pa, 0, sizeof pa);
+	assert(place_offer_due(&pa, 0) == 1 && place_offer_due(&pa, 0) == 0);
+	assert(place_offer_due(&pa, PLACE_OFFER_MS - 1) == 0 && place_offer_due(&pa, PLACE_OFFER_MS) == 1);
+	assert(place_offer_due(&pa, PLACE_OFFER_MS + 1) == 0 && place_offer_due(&pa, 2 * PLACE_OFFER_MS - 1) == 0);
+	assert(place_offer_due(&pa, 2 * PLACE_OFFER_MS) == 1);
 
 	snprintf(text, sizeof text, "rm -rf %s", dir);
 	system(text);
