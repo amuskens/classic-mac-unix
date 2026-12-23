@@ -24,6 +24,16 @@
  * (wm_shown_since): the time starts again when the question was hidden. */
 #define FDLG_ARM_MS 1000
 
+/* The words of that question for ROOM pixels of bold text, in FIRST and
+ * SECOND: "Allow WHO to use "PLACE"?" on one line if it fits (1 is
+ * returned, SECOND is empty), else the place on a line of its own (2).
+ * Nothing is left to be cut off at the edge, where the user could not
+ * tell what is missing: a WHO too long for its line is left out ("this
+ * Mac"), and a place's name too long for its line ends in three dots,
+ * before the closing mark and the question mark. */
+#define FDLG_QUESTION 120
+int fdlg_question(const char *who, const char *place, int room, char first[FDLG_QUESTION], char second[FDLG_QUESTION]);
+
 /* A place beyond the shared folder that the dialog offers (grants.c): the
  * user's home folders, another volume. The Mac sees a granted place as
  * Volumes/NAME in its shared folder. */
@@ -38,8 +48,8 @@ typedef struct {
 /* Open a dialog over OWNER (the Mac's window) for the client COOKIE.
  * ROOT is the Mac's shared folder (absolute). PLACES are the NPLACES other
  * places the user may choose in, and WHO names the Mac in the question
- * that grants one ("Photoshop", "Mac OS"; grants_who). It is left out of
- * the question if the line would not fit with it. 0, or an errno value:
+ * that grants one ("Photoshop", "Mac OS"; grants_who; fdlg_question says
+ * when it is left out). 0, or an errno value:
  * EBUSY (this Mac has one open, or too many), EINVAL (malformed request),
  * ENOENT (the shared folder cannot be read as the session's user). */
 int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, void *cookie,

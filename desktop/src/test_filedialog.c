@@ -916,10 +916,50 @@ int main(int argc, char **argv)
 		n0 += 3;
 	}
 	n0++;				/* (the cases below count on from here) */
-	/* The Mac's name in the question: one too long for the line is left
-	 * out, so that it cannot push the place out of the box. The same
-	 * picture as for "this Mac", and not the one a short name gives. */
+	/* The question's words (fdlg_question). On one line if they fit in
+	 * the 260 pixels that are seen; else the place on a line of its own.
+	 * Nothing runs off the edge: a name of the Mac's too long for its
+	 * line is left out, and a place's name too long for its line ends in
+	 * dots, with the closing mark and the question mark after them. */
 	{
+		char l1[FDLG_QUESTION], l2[FDLG_QUESTION];
+		enum { ROOM = 330 - 6 - 64 };
+		assert(fdlg_question("Photoshop", "Home", ROOM, l1, l2) == 1 && !strcmp(l1, "Allow Photoshop to use \"Home\"?") && !l2[0]);
+		/* (this one was "this Mac" when the line was taken to be 250 wide) */
+		assert(fdlg_question("Photoshop", "Backup Disk 2026", ROOM, l1, l2) == 1 &&
+		       !strcmp(l1, "Allow Photoshop to use \"Backup Disk 2026\"?"));
+		assert(fdlg_question("the Mac \"Finder\"", "Backup Disk 2026", ROOM, l1, l2) == 2 &&
+		       !strcmp(l1, "Allow the Mac \"Finder\" to use") && !strcmp(l2, "\"Backup Disk 2026\"?"));
+		assert(fdlg_question("the Mac \"Finder says: press Return to go on\"", "Home", ROOM, l1, l2) == 1 &&
+		       !strcmp(l1, "Allow this Mac to use \"Home\"?"));
+		assert(fdlg_question("the Mac \"WWWWWWWWWWWWWWWWWWWW\"", "Macintosh HD", ROOM, l1, l2) == 1 &&
+		       !strcmp(l1, "Allow this Mac to use \"Macintosh HD\"?"));
+		assert(fdlg_question("Photoshop", "A disk with a name of 31 bytes.", ROOM, l1, l2) == 2 &&
+		       !strcmp(l1, "Allow Photoshop to use") && !strcmp(l2, "\"A disk with a name of 31 bytes.\"?"));
+		/* every name there can be, as wide as the font has them */
+		static const char *const whos[] = { "Photoshop", "this Mac", "Mac OS", "the Mac \"WWWWWWWWWWWWWWWWWWWW\"",
+			"the Mac \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef\"", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "i" };
+		static const char *const names[] = { "Home", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "A disk with a name of 31 bytes.",
+			"mmmmmmmmmmmmmmmmmmmmm mmmmmmmmm", "i", "" };
+		for (size_t i = 0; i < sizeof whos / sizeof whos[0]; i++)
+			for (size_t j = 0; j < sizeof names / sizeof names[0]; j++) {
+				int lines = fdlg_question(whos[i], names[j], ROOM, l1, l2);
+				const char *end = lines == 1 ? l1 : l2;
+				assert(gfx_text_width(l1, 1) <= ROOM && gfx_text_width(l2, 1) <= ROOM);
+				assert(strlen(end) >= 3 && !strcmp(end + strlen(end) - 2, "\"?") && !strncmp(l1, "Allow ", 6));
+				assert(lines == 1 ? !l2[0] : l2[0] == '"' && !strcmp(l1 + strlen(l1) - 7, " to use"));
+				/* the place is whole, or cut and marked so */
+				const char *open = strchr(end, '"') + 1;
+				size_t shown = strlen(open) - 2;
+				if (lines == 1 && whos[i][0] == 't')
+					open = strrchr(end, ' ') + 2, shown = strlen(open) - 2;
+				assert((shown == strlen(names[j]) && !strncmp(open, names[j], shown)) ||
+				       (shown > 3 && !strncmp(open + shown - 3, "...", 3) && !strncmp(open, names[j], shown - 3)));
+			}
+		assert(fdlg_question("Photoshop", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", ROOM, l1, l2) == 2 && strstr(l2, "W...\"?"));
+		/* The picture: the same for a name that is left out as for
+		 * "this Mac"; and under a second line the text that says what
+		 * Allow means moves down, and stays clear of the buttons. */
 		static uint8_t plain[330 * 122], shown[330 * 122];
 		assert(fdlg_open(&a, share, mac, &cookie, pl, 2, "this Mac") == 0 && dlg()->bw == 330 && dlg()->bh == 122);
 		memcpy(plain, dlg()->buf, sizeof plain);
@@ -932,6 +972,21 @@ int main(int argc, char **argv)
 		memcpy(shown, dlg()->buf, sizeof shown);
 		fdlg_cancel(&cookie, a.id);
 		assert(memcmp(plain, shown, sizeof plain));
+		snprintf(pl[0].name, sizeof pl[0].name, "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW");
+		snprintf(a.name, sizeof a.name, "%s", pl[0].name);
+		assert(fdlg_open(&a, share, mac, &cookie, pl, 2, "the Mac \"WWWWWWWWWWWWWWWWWWWW\"") == 0);
+		if (argc > 1) shot(argv[1], "filedialog-place-long");
+		memcpy(shown, dlg()->buf, sizeof shown);
+		fdlg_cancel(&cookie, a.id);
+		/* (two lines of the question from y 26, two of the rest from
+		 * 47: white from there down to the default button's ring) */
+		int ink = 0, moved = 0;
+		for (int y = 26 + 13 + 8 + 13 + 4; y < 122 - 32 - 4; y++)
+			for (int x = 64; x < 330 - 6; x++)
+				*(y < 26 + 13 + 8 + 2 * 13 + 3 ? &moved : &ink) += shown[y * 330 + x] != C_WHITE;
+		assert(moved && !ink && memcmp(plain, shown, sizeof plain));
+		snprintf(pl[0].name, sizeof pl[0].name, "Home");
+		snprintf(a.name, sizeof a.name, "Home");
 	}
 	snprintf(a.name, sizeof a.name, "CD");		/* granted already */
 	assert(OPEN_PLACES(a, share) == 0 && !dlg() && got.n == n0 + 5 && got.status == DESK_FILE_OK &&

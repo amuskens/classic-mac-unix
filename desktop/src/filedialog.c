@@ -832,24 +832,44 @@ static void edit_text(Surface *s, Rect f, const char *text, int active, int all)
 	gfx_set_clip(s, clip);
 }
 
+int fdlg_question(const char *who, const char *place, int room, char first[FDLG_QUESTION], char second[FDLG_QUESTION])
+{
+	second[0] = 0;
+	for (int plain = 0; plain < 2; plain++) {
+		const char *w = plain ? "this Mac" : who;
+		snprintf(first, FDLG_QUESTION, "Allow %s to use \"%s\"?", w, place);
+		if (gfx_text_width(first, 1) <= room)
+			return 1;
+		snprintf(first, FDLG_QUESTION, "Allow %s to use", w);
+		if (gfx_text_width(first, 1) <= room)
+			break;
+	}
+	int n = strlen(place);
+	snprintf(second, FDLG_QUESTION, "\"%s\"?", place);
+	while (n > 1 && gfx_text_width(second, 1) > room)
+		snprintf(second, FDLG_QUESTION, "\"%.*s...\"?", --n, place);
+	return 2;
+}
+
 static void draw_alert(Surface *s, Dlg *d)
 {
 	Rect a = alert_rect(d);
-	char line[120];
+	char line[FDLG_QUESTION];
 	gfx_frame(s, rect_inset(a, -1), C_BLACK);
 	box_border(s, a);
 	gfx_set_clip(s, rect_inset(a, 6));
 	switch (d->confirm) {
 	case ASK_ALLOW: {
 		const FilePlace *pl = &d->places[d->place];
-		snprintf(line, sizeof line, "Allow %s to use \"%s\"?", d->who, pl->name);
-		/* a name too long for the line is left out: it must not push
-		 * the place and the question mark out of the box */
-		if (gfx_text_width(line, 1) > a.x1 - 16 - (a.x0 + 64))
-			snprintf(line, sizeof line, "Allow this Mac to use \"%s\"?", pl->name);
+		char second[FDLG_QUESTION];
+		/* (the text is clipped 6 pixels inside the box) */
+		int x = a.x0 + 64, y = a.y0 + 26;
+		int lines = fdlg_question(d->who, pl->name, a.x1 - 6 - x, line, second);
 		caution(s, a.x0 + 16, a.y0 + 14);
-		gfx_text(s, a.x0 + 64, a.y0 + 26, line, C_BLACK, 1);
-		wm_draw_text_block(s, a.x0 + 64, a.y0 + 34, a.x1 - a.x0 - 80,
+		gfx_text(s, x, y, line, C_BLACK, 1);
+		if (lines > 1)
+			gfx_text(s, x, y += FONT_HEIGHT, second, C_BLACK, 1);
+		wm_draw_text_block(s, x, y + 8, a.x1 - a.x0 - 80,
 				   pl->readonly ? "It can then open the files on that disk, until you take this back."
 				   : pl->home ? "It can then open and change the files in your home folders, until you take this back."
 				   : "It can then open and change the files on that disk, until you take this back.",
