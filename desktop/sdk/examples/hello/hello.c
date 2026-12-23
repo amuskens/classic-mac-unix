@@ -1,9 +1,10 @@
 /*
  * hello.c - a first Copland OS desktop application (docs/sdk.md).
  *
- * One window with a line of text, a checkbox and a button. The desktop
- * draws the frame and title bar; this program draws the contents into the
- * window's buffer and says which rectangle changed.
+ * One window with a line of text, a checkbox and a button, and a menu of
+ * its own. The desktop draws the frame, the title bar and the menus; this
+ * program draws the contents into the window's buffer and says which
+ * rectangle changed.
  */
 #include <desk/desk.h>
 #include <stdio.h>
@@ -37,9 +38,21 @@ void hello_draw(Surface *s)
 	ui_draw(s, &ui, c, controls(c));
 }
 
+/* The Clock menu after Edit: the same command as the checkbox, with
+ * Command-T, and a check mark while the time shows. */
+int hello_menu(DeskMenuItem *items)
+{
+	items[0] = (DeskMenuItem){"Show the Time", SHOW_TIME, 'T', DESK_MI_ENABLED | (show_time ? DESK_MI_CHECKED : 0)};
+	return 1;
+}
+
 /* 1: draw again. -1: quit. 0: nothing changed. */
 int hello_event(const struct desk_event *e)
 {
+	if (desk_menu_cmd(e) == SHOW_TIME) {
+		show_time = !show_time;
+		return 1;
+	}
 	UiControl c[2];
 	int id = ui_event(&ui, c, controls(c), rect_make(0, 0, W, H), e);
 	if (id == SHOW_TIME) show_time = ui.value;
@@ -58,6 +71,8 @@ int main(void)
 		if (draw) {
 			hello_draw(&w->s);
 			desk_damage(w, rect_make(0, 0, W, H));
+			DeskMenuItem items[1];
+			desk_menu(w, 0, "Clock", items, hello_menu(items));	/* sent only when it changed */
 		}
 		/* Idle costs nothing: wake once a second only while the time shows. */
 		struct desk_event e;

@@ -68,6 +68,8 @@ How a client works is in [desktop.md](desktop.md), sections 2 to 4. In short:
   event; the library keeps no pointers.
 - `desk_edit` says which Edit menu commands apply; they arrive as
   `DESK_EV_MENU` events.
+- `desk_menu` gives the window up to three menus of its own after Edit
+  (see [Menus](#menus)).
 - `prefs.h` holds the user's settings (highlight colour, date and time
   format). The library keeps them current.
 
@@ -75,12 +77,45 @@ How a client works is in [desktop.md](desktop.md), sections 2 to 4. In short:
 statically, so an application you distribute must be under a compatible
 licence.
 
+## Menus
+
+A window has File and Edit from the desktop, and up to three menus of
+its own after them, shown while it is in front:
+
+```c
+DeskMenuItem items[] = {
+	{"Show the Time", SHOW_TIME, 'T', DESK_MI_ENABLED | (show_time ? DESK_MI_CHECKED : 0)},
+	{"-"},
+	{"Reset", RESET, 0, can_reset ? DESK_MI_ENABLED : 0},
+};
+desk_menu(w, 0, "Clock", items, 3);
+```
+
+- Call `desk_menu` again whenever an item changes, for example after each
+  draw. It sends nothing if the menu is the same as last time.
+  `n = 0` removes the menu.
+- A pick arrives as a `DESK_EV_MENU` event. `desk_menu_cmd(&event)` gives
+  your `cmd` (0 to 16383), or -1 for the desktop's own commands such as
+  Copy.
+- `key` is a letter or digit: Command and that key picks the item. The
+  desktop keeps Q, W, Z, X, C, V and A for Quit, Close and the Edit
+  commands and drops them from your items. A dimmed item's key is
+  swallowed, so it does not reach the window as typing.
+- Labels are UTF-8 and become MacRoman; characters outside MacRoman
+  become `?`. Labels hold 31 bytes, titles 15, and a menu 20 items.
+- A menu that changes while it is open changes when it next opens. The
+  desktop checks again when the pick is delivered, so a command you have
+  just dimmed or removed does not arrive.
+- Menus belong to the window: an application with several windows sends
+  them for each one.
+
 ## Tests
 
 | test | what it checks | where it runs |
 |---|---|---|
-| `make -C desktop test` (`test_sdk`) | the example compiles from the public headers alone, draws, and its checkbox and Quit button work | the host |
-| `tools/desktop/sdk-test.py` | the example, built outside the tree from a staged SDK, opens a window under `desk`, takes clicks, redraws once a second and quits | QEMU `q800` |
+| `make -C desktop test` (`test_sdk`) | the example compiles from the public headers alone, draws, and its checkbox, menu and Quit button work | the host |
+| `make -C desktop test` (`test_render`, `test_app_menus`) | the window manager shows a client's menu after Edit, delivers picks and Command keys, dims and checks items, keeps the desktop's keys, and removes the menu | the host |
+| `tools/desktop/sdk-test.py` | the example, built outside the tree from a staged SDK, opens a window under `desk`, takes clicks, redraws once a second, answers Command-T and its Clock menu, and quits | QEMU `q800` |
 
 ```sh
 tools/desktop/sdk-test.py --add usr/bin/hello=PATH/build/m68k/hello \
@@ -112,9 +147,8 @@ likely answer.
 
 ## What is missing
 
-- **Menus.** A client gets File and Edit. The other menus belong to the
-  server (`wm.c`), which chooses them by window flag. A client cannot yet
-  define its own.
+- **Menus.** A client cannot add items to File, use Shift or Option in
+  a key equivalent, or have submenus.
 - **Launching.** The Apple menu and the Dock start a fixed list of
   programs. There is no registry where an installed application adds its
   name, icon and document types, so an outside application starts from

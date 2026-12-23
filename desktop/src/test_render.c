@@ -2415,6 +2415,82 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	*timer = t;
 }
 
+/* A native client's own menus (DESK_MENU) after Edit, by mouse and by key. */
+static int bar_ink_from(int x0)
+{
+	uint8_t bg = gfx_platinum && gfx_screen_bits > 1 ? C_GRAY2 : C_WHITE;
+	for (int x = x0; x < 400; x++)
+		for (int y = 3; y < 16; y++)
+			if (scr.pix[y * scr.stride + x] != bg) return x;
+	return -1;
+}
+static void pick_row(int title_x, int row, uint32_t *t)
+{
+	move_to(title_x, 9, t);
+	wm_button(0, 1, ++*t);
+	move_to(title_x + 20, MENUBAR_H + row * 16 + 8, t);
+	wm_button(0, 0, ++*t);
+	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
+}
+static void test_app_menus(const char *dir, Win *w, uint32_t *t)
+{
+	CHECK(bar_ink_from(125) < 0, "no application menu before the client sends one");
+	struct desk_menu m = {.h = {DESK_MENU, sizeof m, w->id}, .index = 0, .n = 6, .title = "Clock"};
+	m.items[0] = (struct desk_menu_item){"Show Seconds", 1, 'S', DESK_MI_ENABLED | DESK_MI_CHECKED};
+	m.items[1] = (struct desk_menu_item){"-", 0, 0, 0};
+	m.items[2] = (struct desk_menu_item){"Reset", 2, 'R', 0};
+	m.items[3] = (struct desk_menu_item){"Today", 3, 't', DESK_MI_ENABLED};
+	m.items[4] = (struct desk_menu_item){"Leave", 4, 'Q', DESK_MI_ENABLED};
+	m.items[5] = (struct desk_menu_item){"Too big", DESK_MENU_APP, 'B', DESK_MI_ENABLED};
+	wm_set_menu(w, &m);
+	int x = bar_ink_from(125);
+	CHECK(x > 0, "the client's menu title follows Edit");
+	check_consistent("after DESK_MENU");
+	nev = 0;
+	move_to(x + 4, 9, t);
+	wm_button(0, 1, ++*t);
+	move_to(x + 24, MENUBAR_H + 8, t);
+	shot(dir, "02c-app-menu");
+	wm_button(0, 0, ++*t);
+	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 1, 0) == 1, "a menu pick sends the item's command");
+	pick_row(x + 4, 2, t);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 2, -1), "a dimmed item sends nothing");
+	pick_row(x + 4, 5, t);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + DESK_MENU_APP, -1) && !count_ev(w, DESK_EV_MENU, DESK_MENU_APP, -1),
+	      "a command out of range is dimmed");
+	wm_key(31, 1, 's', DESK_MOD_META, ++*t);
+	wm_key(31, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 1, -1) == 2, "Command-S picks Show Seconds");
+	wm_key(19, 1, 'r', DESK_MOD_META, ++*t);
+	wm_key(19, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 2, -1) && !count_ev(w, DESK_EV_KEY, 19, -1),
+	      "the key of a dimmed item is consumed");
+	wm_key(20, 1, 't', DESK_MOD_META, ++*t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 3, -1) == 1, "a lower-case key works as upper case");
+	int c0 = closes;
+	wm_key(16, 1, 'q', DESK_MOD_META, ++*t);
+	wm_key(16, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(closes == c0 + 1 && !count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 4, -1),
+	      "Command-Q stays Quit");
+	/* Changed while open: the open menu stays as it was until it closes. */
+	move_to(x + 4, 9, t);
+	wm_button(0, 1, ++*t);
+	m.items[2].flags = DESK_MI_ENABLED;
+	wm_set_menu(w, &m);
+	move_to(x + 24, MENUBAR_H + 2 * 16 + 8, t);
+	wm_button(0, 0, ++*t);
+	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 2, -1), "an item enabled while its menu was open waits for the next opening");
+	pick_row(x + 4, 2, t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 2, -1) == 1, "and then it works");
+	m.n = 0;
+	wm_set_menu(w, &m);
+	CHECK(bar_ink_from(125) < 0, "n = 0 removes the menu");
+	check_consistent("after removing the menu");
+	nev = 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -2548,6 +2624,7 @@ int main(int argc, char **argv)
 	move_to(85, 9, &t); wm_button(0, 1, ++t);
 	move_to(100, 156, &t); wm_button(0, 0, ++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_SHOWCLIP, "Show Clipboard works without an editor");
+	test_app_menus(dir, clock, &t);
 	have_text = ncommands = nev = 0;
 	closes = 0;
 	check_consistent("after native Quit");
