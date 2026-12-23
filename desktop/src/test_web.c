@@ -374,6 +374,168 @@ static void test_tables(const char *pages)
 	free(page);
 }
 
+/* The fragment of the text item that holds `text` exactly, or NULL. */
+static const WebFrag *frag_is(const WebLayout *l, const WebDoc *d, const char *text)
+{
+	size_t n = strlen(text);
+	for (int i = 0; i < l->n_frags; i++) {
+		const WebItem *it = &d->items[l->frags[i].item];
+		if (it->kind == WI_TEXT && it->len == n && !memcmp(d->pool + it->text, text, n)) return &l->frags[i];
+	}
+	return NULL;
+}
+
+/* Pages made up for a test, in a buffer of PAGE bytes. */
+#define PAGE 400000
+#define PUT(...) (k += snprintf(page + k, (size_t)(PAGE - k), __VA_ARGS__))
+
+/* Tables at the ends of what the layout keeps: a row taller than 32767
+ * pixels, thousands of rows, a caption wider than the cells, and tables
+ * nested deeper than are set in columns. */
+
+static void test_table_limits(void)
+{
+	WebDoc d;
+	WebLayout l = { 0 };
+	char *page = malloc(PAGE);
+	int k;
+
+	/* a whole article in one cell: a row about 45000 pixels tall */
+	k = 0;
+	PUT("<table border><tr><td>");
+	for (int i = 0; i < 3000; i++) PUT("Line of text %d<br>", i);
+	PUT("</table><p>After the table");
+	web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+	web_layout(&l, &d, 600);
+	check_layout(&l, &d, 600, "a tall row");
+	const WebFrag *mid = frag_is(&l, &d, "Line of text 2500"), *after = frag_with(&l, &d, "After the table");
+	CHECK(mid && mid->y > 30000 && after && after->y > mid->y, "the tall row is set: %d", mid ? (int)mid->y : -1);
+	CHECK(l.n_lines && l.lines[0].h > 40000, "the row's line is as tall as the row: %d", l.n_lines ? (int)l.lines[0].h : 0);
+	if (mid) {
+		int f = web_layout_hit(&l, mid->x + 2, mid->y + 2);
+		CHECK(f >= 0 && &l.frags[f] == mid, "a click deep in the tall row finds its text");
+		int at = web_layout_item_at(&l, mid->y + 1);
+		CHECK(at >= 0 && at <= (int)mid->item, "the item at a place deep in the row: %d, not after %u", at, mid->item);
+		/* drawn there, with the cell's frame down its whole height */
+		Surface s;
+		WebMarks m = { .press_link = -1, .press_control = -1, .focus = -1 };
+		surface_init(&s, pix, SW, SH, SW);
+		int oy = -(mid->y - 100), drawn = 0, framed = 0;
+		web_layout_draw(&l, &d, &s, 0, oy, rect_make(0, 0, SW, SH), &m);
+		for (int y = 0; y < SH; y++)
+			for (int x = 0; x < SW; x++) drawn += pix[y * SW + x] != d.bg;
+		for (int y = 0; y < SH; y++) framed += pix[y * SW + WEB_MARGIN] != d.bg;
+		CHECK(drawn > 200 && framed == SH, "the tall row is drawn: %d pixels, frame %d of %d", drawn, framed, SH);
+	}
+	web_doc_free(&d);
+
+	/* more rows than a grid once held */
+	k = 0;
+	PUT("<table>");
+	for (int i = 0; i < 2100; i++) PUT("<tr><td>r%d<td>c%d", i, i);
+	PUT("</table><p>After the rows");
+	web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+	web_layout(&l, &d, 600);
+	check_layout(&l, &d, 600, "2100 rows");
+	const WebFrag *r0 = frag_is(&l, &d, "r0"), *r2047 = frag_is(&l, &d, "r2047"), *r2099 = frag_is(&l, &d, "r2099"),
+		      *c2099 = frag_is(&l, &d, "c2099");
+	after = frag_with(&l, &d, "After the rows");
+	CHECK(r0 && r2047 && r2099 && c2099 && after, "every row is set: %p %p", (void *)r2099, (void *)c2099);
+	if (r0 && r2047 && r2099 && c2099 && after)
+		CHECK(r2099->x == r0->x && c2099->y == r2099->y && c2099->x > r2099->x && r2099->y > r2047->y && after->y > r2099->y,
+		      "the last rows in columns");
+	web_doc_free(&d);
+
+	/* A caption wider than the cells: the table is as wide as its widest
+	 * word, so that it breaks only between words, as in a browser. */
+	k = 0;
+	PUT("<table border=1><caption>Population of the largest cities</caption><tr><td>1</td><td>2</td></tr></table>"
+	    "<table><b>Search results for walnut</b><tr><td>1<td>2</table>");
+	web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+	web_layout(&l, &d, 600);
+	check_layout(&l, &d, 600, "captions");
+	static const char *const caps[] = { "Population of the largest cities", "Search results for walnut" };
+	for (int c = 0; c < 2; c++) {
+		const WebItem *it = item_with(&d, caps[c]);
+		int pieces = 0, cut = 0;
+		for (int i = 0; it && i < l.n_frags; i++) {
+			const WebFrag *f = &l.frags[i];
+			if (&d.items[f->item] != it) continue;
+			uint32_t e = f->text + f->len, end = it->text + it->len;
+			pieces++;
+			cut += (f->text > it->text && d.pool[f->text - 1] != ' ') || (e < end && d.pool[e] != ' ' && d.pool[e - 1] != ' ');
+		}
+		CHECK(pieces && !cut, "\"%s\" broken only between words: %d of %d pieces cut", caps[c], cut, pieces);
+	}
+	const WebFrag *one = frag_is(&l, &d, "1"), *two = frag_is(&l, &d, "2");
+	CHECK(one && two && one->y == two->y && two->x > one->x, "the cells under the caption in columns");
+	web_doc_free(&d);
+
+	/* Tables in tables, the innermost a level too deep for columns: its
+	 * cells are measured as the lines it is set in. If it were measured
+	 * as columns the outer table would seem too wide for 420 pixels. */
+	k = 0;
+	PUT("<table><tr><td>");
+	for (int i = 0; i < 6; i++) PUT("<table><tr><td>");
+	PUT("Aaaaaaaaaaaaaaaaaaaaaaa<td>Bbbbbbbbbbbbbbbbbbbbbbb");
+	for (int i = 0; i < 6; i++) PUT("</table>");
+	PUT("<td valign=top>Zzzzzzzzzzzzzzzzzzzzzzz</table>");
+	web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+	web_layout(&l, &d, 420);
+	check_layout(&l, &d, 420, "deep tables");
+	const WebFrag *a = frag_is(&l, &d, "Aaaaaaaaaaaaaaaaaaaaaaa"), *b = frag_is(&l, &d, "Bbbbbbbbbbbbbbbbbbbbbbb"),
+		      *z = frag_is(&l, &d, "Zzzzzzzzzzzzzzzzzzzzzzz");
+	CHECK(a && b && z, "the deep table is set");
+	if (a && b && z)
+		CHECK(z->x > a->x + a->w && z->x > b->x + b->w && z->y < b->y + b->h, "the outer table in columns: %d %d %d", a->x, b->x,
+		      z->x);
+	web_doc_free(&d);
+
+	/* Tables in captions are tables in tables too: the innermost of 30,
+	 * framed, is set as lines, so its cells have no frames. */
+	k = 0;
+	for (int i = 0; i < 30; i++) PUT("<table width=300><caption>cap%d", i);
+	PUT("<table border><tr><td>in<td>side</table>");
+	for (int i = 0; i < 30; i++) PUT("<tr><td>x<td>y</table>");
+	web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+	web_layout(&l, &d, 600);
+	check_layout(&l, &d, 600, "tables in captions");
+	const WebItem *in = item_with(&d, "in");
+	int inner = -1, framed = 0;
+	for (int i = 0; in && &d.items[i] < in; i++)
+		if (d.items[i].kind == WI_TABLE) inner = i;
+	for (int i = 0; inner >= 0 && i < l.n_frags; i++)
+		framed += l.frags[i].asc < 0 && (int)l.frags[i].item > inner && &d.items[l.frags[i].item] < in + 4;
+	CHECK(in && inner >= 0 && frag_with(&l, &d, "side"), "the innermost table is set");
+	CHECK(!framed, "a table 30 captions deep is set as lines: %d frames", framed);
+	web_layout_free(&l);
+	web_doc_free(&d);
+	free(page);
+}
+
+/* A table opened where the parser keeps no more open elements has no
+ * frame: each WI_TABLE still has its WI_TABLE_END, at every depth. */
+static void test_table_depth(void)
+{
+	char *page = malloc(PAGE);
+	for (int divs = 190; divs <= 205; divs++) {
+		int k = 0;
+		PUT("<body>");
+		for (int i = 0; i < divs; i++) PUT("<div>");
+		PUT("<table><table><tr><td>a<td>b</table></table><table><tr><td>c</table>");
+		WebDoc d;
+		web_parse(&d, "http://example.test/", "text/html", page, (size_t)k, 1 << 20, NULL);
+		int open = 0, bad = 0;
+		for (int i = 0; i < d.n_items; i++) {
+			if (d.items[i].kind == WI_TABLE) open++;
+			else if (d.items[i].kind == WI_TABLE_END && --open < 0) bad++;
+		}
+		CHECK(!open && !bad, "%d divs deep: %d tables left open, %d ends too many", divs, open, bad);
+		web_doc_free(&d);
+	}
+	free(page);
+}
+
 /* Style sheets: what they hide, how text looks, @media, var(), and sheets
  * fetched for a page and kept for the next. */
 static void test_css(const char *pages)
@@ -1107,6 +1269,8 @@ int main(int argc, char **argv)
 	test_css(argv[1]);
 	test_tables(argv[1]);
 	test_css_edges(argv[2]);
+	test_table_limits();
+	test_table_depth();
 	test_garbage(argv[1]);
 	test_view(argv[1], argv[2]);
 	test_browse(argv[1]);
