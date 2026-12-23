@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "clip.h"
 #include "deskc.h"
@@ -154,7 +155,18 @@ int desk_web_main(int argc, char **argv)
 	web_init(&web, memory_budget());
 	web_resize(&web, w, h);
 	int flags = WEB_REDRAW | WEB_TITLE;
-	if (argc > 1) flags |= web_open(&web, argv[1]);
+	if (argc > 1) {
+		/* A file named on the command line (Finder opens web pages so)
+		 * is that file, whatever its name would mean in an address. */
+		char url[WEB_URL_MAX];
+		const char *addr = argv[1];
+		struct stat st;
+		char *real = !strstr(argv[1], "://") && !stat(argv[1], &st) && S_ISREG(st.st_mode) ?
+		             realpath(argv[1], NULL) : NULL;
+		if (real && !web_url_file(real, url, sizeof url)) addr = url;
+		free(real);
+		flags |= web_open(&web, addr);
+	}
 	unsigned edit = ~0u;
 	char title[DESK_TITLE_LEN] = "";
 	Rect damage = rect_make(0, 0, 0, 0);

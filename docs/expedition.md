@@ -9,10 +9,13 @@ build the page with scripts show little or nothing.
 
 ## Using it
 
-Choose **Expedition** from the top-left menu, or run `deskweb [ADDRESS]`
-from Terminal. Type an address or some words in the address field and press
-Return. A name without `http://` is tried over HTTPS first and then over
-plain HTTP. Words that are not an address are searched for.
+Choose **Expedition** from the top-left menu, or run
+`deskweb [ADDRESS or FILE]` from Terminal. Double-click a `.html` or
+`.htm` file in Finder to read it in Expedition (in Finder, **Command-I >
+Open with** can send web pages elsewhere instead, such as Text Viewer for
+the HTML source). Type an address or some words in the address field and
+press Return. A name without `http://` is tried over HTTPS first and then
+over plain HTTP. Words that are not an address are searched for.
 
 | action | keys | toolbar |
 |---|---|---|
@@ -42,8 +45,8 @@ was read before, at the place where you left it.
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. |
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
 | Cookies | Kept in `~/.config/expedition/cookies`. Delete the file to forget them. |
-| Local files | `file:///path` in the address field. A page from the network cannot open a `file:` link. |
-| Not there | JavaScript, CSS, frames, video and sound, downloads, text selection in the page, bookmarks, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
+| Local files | `file:///path` in the address field, or a file's path after `deskweb`. A page from the network cannot open a `file:` link. |
+| Not there | JavaScript, CSS, frames, video and sound, downloads, text selection in the page, bookmarks, tabs, printing, proxies. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
 else that returns results as plain HTML. It is reached over plain HTTP, so

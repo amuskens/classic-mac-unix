@@ -95,7 +95,8 @@ static int catalog_handlers(OpenWith *o, const char *saved, char *player)
 		if (!o->labels || !o->ids || !(o->ids[0] = strdup(""))) goto done;
 		o->labels[0] = o->automatic;
 		o->count = 1;
-		if (add_handler(o, "viewer", "Text Viewer") || add_handler(o, "preview", "Preview")) goto done;
+		if (add_handler(o, "viewer", "Text Viewer") || add_handler(o, "preview", "Preview") ||
+		    add_handler(o, "web", "Expedition")) goto done;
 	}
 	for (int j = 0; j < apps.count; j++) {
 		Item *a = apps.items + j;
@@ -155,6 +156,7 @@ static void prepare_open_with(View *v, const char *p, const Item *i)
 		for (int k = 2; *player && k < o->count; k++)
 			if (!strcmp(o->ids[k], player)) def = o->labels[k];
 	}
+	else if (type.kind == FIND_HTML) def = "Expedition";
 	else if (simple_text(&type, p)) def = "SimpleText";
 	else if (preview_file_kind(p, i->mac.type)) def = "Preview";
 	else if (i->st.st_size > 1024*1024 || (!i->st.st_size && (i->mac.size || below(p, share))))

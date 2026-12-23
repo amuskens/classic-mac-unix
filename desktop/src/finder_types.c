@@ -16,24 +16,31 @@ static void hex_byte(char *dst, unsigned char c)
 	dst[1] = digits[c & 15];
 }
 
+/* A web page by its name: Expedition opens it (docs/expedition.md). */
+static int html_name(const char *ext)
+{
+	return ext && (!strcasecmp(ext, ".html") || !strcasecmp(ext, ".htm"));
+}
+
 int find_type(FindType *out, const char *name, const char type[4])
 {
 	const char *ext = strrchr(name, '.');
 	*out = (FindType){0};
 	if (!type[0] || !memcmp(type, "????", 4) || !memcmp(type, "    ", 4)) {
-		if (!ext || ext == name || !*++ext || strlen(ext) > 31) return 0;
-		if (!strcasecmp(ext, "mov") || !strcasecmp(ext, "qt")) type = "MooV";
-		else if (!strcasecmp(ext, "txt") || !strcasecmp(ext, "text")) type = "TEXT";
+		if (!ext || ext == name || !ext[1] || strlen(ext+1) > 31) return 0;
+		if (!strcasecmp(ext+1, "mov") || !strcasecmp(ext+1, "qt")) type = "MooV";
+		else if (!strcasecmp(ext+1, "txt") || !strcasecmp(ext+1, "text")) type = "TEXT";
 		else {
 			strcpy(out->key, "ext-");
 			out->label[0] = '.';
-			for (int k = 0; ext[k]; k++) {
-				unsigned char c = ext[k];
+			for (int k = 0; ext[k+1]; k++) {
+				unsigned char c = ext[k+1];
 				if (c < 32 || c == 127 || c == '/') return 0;
 				if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
 				out->label[k+1] = c;
 				hex_byte(out->key+4+2*k, c);
 			}
+			if (html_name(ext)) out->kind = FIND_HTML;
 			return 1;
 		}
 	}
@@ -46,7 +53,11 @@ int find_type(FindType *out, const char *name, const char type[4])
 	if (!memcmp(type, "MooV", 4)) {
 		out->kind = FIND_MOVIE;
 		strcpy(out->label, "QuickTime");
-	} else if (!memcmp(type, "TEXT", 4)) out->kind = FIND_TEXT;
+	} else if (!memcmp(type, "TEXT", 4)) {
+		/* A Mac's page is plain text with an .html name: its Open with
+		 * choice stays the one for all TEXT files. */
+		out->kind = ext && ext != name && html_name(ext) ? FIND_HTML : FIND_TEXT;
+	}
 	return 1;
 }
 
@@ -62,7 +73,7 @@ int find_movie_player(const char *name, const char creator[4])
 
 static int valid(const char *handler)
 {
-	return !strcmp(handler, "viewer") || !strcmp(handler, "preview") ||
+	return !strcmp(handler, "viewer") || !strcmp(handler, "preview") || !strcmp(handler, "web") ||
 	       (!strncmp(handler, "profile/", 8) && route_app_ok(handler+8)) ||
 	       (!strncmp(handler, "app/", 4) && handler[4] != '.' && find_name_ok(handler+4));
 }

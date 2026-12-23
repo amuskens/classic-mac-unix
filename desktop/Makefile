@@ -109,7 +109,7 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_pdf tests/pdfs $(OBJ)/shots
 	$(OBJ)/test_alert $(OBJ)/shots
 	$(OBJ)/test_web tests/web tests/pics $(OBJ)/shots
-WEBTEST  = src/test_web.c $(WEB:%=src/%) $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+WEBTEST  = src/test_web.c $(WEB:%=src/%) src/web_fetch.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
 $(OBJ)/test_web: $(WEBTEST) $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ $(WEBTEST)

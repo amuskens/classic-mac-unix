@@ -6,7 +6,7 @@
  * never a command line or a filesystem path supplied by a document. */
 typedef struct {
 	char key[68], label[40];
-	enum { FIND_OTHER, FIND_MOVIE, FIND_TEXT } kind;
+	enum { FIND_OTHER, FIND_MOVIE, FIND_TEXT, FIND_HTML } kind;
 } FindType;
 
 int find_type(FindType *out, const char *name, const char type[4]);

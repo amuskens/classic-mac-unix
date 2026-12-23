@@ -1070,8 +1070,8 @@ Select a document and press **Command-I**. Choose **Open with** and
 **Save** to change the default for all files of the indicated type.
 Choose **Automatic** to clear that choice. Escape or Cancel leaves the
 previous choice in effect. The menu includes the native read-only Text
-Viewer and [Preview](preview.md), installed Mac applications and
-application aliases in Applications.
+Viewer, [Preview](preview.md) and [Expedition](expedition.md), installed
+Mac applications and application aliases in Applications.
 Some classic programs do not accept Open Documents Apple events.
 
 Finder stores choices in the user's `~/.finder-open` directory. A classic
@@ -1087,7 +1087,10 @@ Archives, disk images and applications retain their own launch actions.
   reports a missing player and lets you select another one in Get Info.
 * Shared text documents (`TEXT`, `.txt`, `.text`) normally use SimpleText.
   Pictures, word processor documents and PDFs that [Preview](preview.md)
-  can read open in Preview, whatever their size. Other small files open in Text Viewer, which shows the
+  can read open in Preview, whatever their size. Web pages (`.html`,
+  `.htm`, also a Mac `TEXT` file with such a name) open in
+  [Expedition](expedition.md), whatever their size; their kind is HTML
+  document. Other small files open in Text Viewer, which shows the
   first 16 KiB.
   Finder never executes a Linux file as a document handler.
 * Mac applications see files in **Mac** directly. A document from outside
