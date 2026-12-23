@@ -22,6 +22,16 @@ enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX, WK_
 enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN, WM_PRELOADING };
 #define WM_BOOT_MAC 0x400 /* internal only, never accepted from a client */
 
+/* A zoomable client window: DESK_WF_ZOOM, optionally DESK_WF_GROW, and at
+ * most one of the Finder, Terminal and Expedition roles. Nothing else may
+ * come with it: such a window keeps all its flags, so the list is closed. */
+static inline int wm_zoom_flags(unsigned flags)
+{
+	unsigned role = flags & ~(unsigned)(DESK_WF_ZOOM | DESK_WF_GROW);
+	return (flags & DESK_WF_ZOOM) &&
+	       (!role || role == DESK_WF_FINDER || role == DESK_WF_TERMINAL || role == DESK_WF_BROWSER);
+}
+
 typedef struct Win {
 	Rect origin; /* launch icon */
 	int id;
@@ -163,6 +173,11 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb);
 void wm_move(Win *w, int x, int y);	/* content origin */
 Win *wm_find(int id);
 Win *wm_front(void);
+/* 1 if W is in front with its picture on the screen, and in *SINCE the
+ * time (plat_now_ms) from which that has held without a break. 0 while W
+ * still opens, behind another window, under the overview or a private
+ * panel, or on a dark screen. */
+int wm_shown_since(const Win *w, uint32_t *since);
 Win *wm_active_mac(void);
 int wm_audio_visible(Win *w);
 void wm_redraw_all(void);

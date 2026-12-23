@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include "printconf.h"
 #include "wm.h"
+#include "restrict.h"
 #include "finder.h"
 #include "mission.h"
 #include "dockprefs.h"
@@ -554,6 +555,33 @@ static void test_visible_mac(uint32_t *clock)
 	wm_tick(start = t += 100);
 	CHECK(w->next_poll - start < 200, "no-display-share keeps twice the poll cost (%u ms)", w->next_poll - start);
 	wm_display_share = WM_DISPLAY_SHARE;
+
+	/* A shadow screen (1, 2 or 4 bits: the SE/30) converts every pixel
+	 * it presents. Two small changes far apart, as a counter and a
+	 * dialog: present each, not the 444x306 box around both
+	 * (docs/known-issues.md). */
+	wm_direct_fb = 0;
+	gfx_fill(&ms, rect_make(20, 40, 64, 16), C_BLUE);
+	gfx_fill(&ms, rect_make(400, 330, 64, 16), C_BLUE);
+	wo_lo = 5; wo_hi = 44;
+	submitted = 0;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	/* (A compared row's changed span is rounded out to whole words.) */
+	CHECK(submitted >= 2 * 64 * 16 && submitted <= 2 * 96 * 16,
+	      "two changes far apart present about their own pixels (%u)", submitted);
+	check_consistent("shadow screen: two changes far apart");
+	/* One shape keeps one rectangle: a filled circle-like stair. */
+	for (int y = 0; y < 48; y++) {
+		int half = y < 24 ? y + 8 : 55 - y;
+		gfx_fill(&ms, rect_make(200 - half, 150 + y, 2 * half, 1), C_RED);
+	}
+	submitted = 0;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(submitted <= 96 * 48, "one drawn shape is presented as one box (%u)", submitted);
+	check_consistent("shadow screen: one shape");
+	wo_lo = wo_hi = 0;
 
 	wm_direct_fb = was_fb;
 	wm_destroy(w);
@@ -1861,6 +1889,108 @@ static void test_mission_panel(const char *dir, uint32_t *clock)
 /* Finder drag image: System 7 outlines of each icon and name follow the
  * pointer, a folder window that would receive the drop gets a frame, and
  * Option adds a copy badge. Everything comes off again on release. */
+/* Expedition's fixed tile comes after Terminal's (workspace.h). With no
+ * window it starts Expedition; its windows, whatever page title they
+ * show, go to that tile and add none of their own. left is the Dock's
+ * left edge on a W x H screen with the Dock showing over windows. */
+static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int W = scr.w, H = scr.h;
+	uint8_t *pix = scr.pix;
+	int term_x = left + 5 + 2*42 + 21, web_x = left + 5 + 3*42 + 21;
+	ncommands = 0;
+	move_to(web_x, H-25, &t);
+	check_dock_name(web_x, 3, "Expedition");
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(ncommands == 1 && commands[0] == CMD_BROWSER, "Expedition tile starts Expedition");
+	move_to(term_x, H-25, &t);
+	check_dock_name(term_x, 3, "Terminal");
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(ncommands == 2 && commands[1] == CMD_TERMINAL, "Terminal tile still starts Terminal");
+	move_to(20, 40, &t);
+	/* The globe: the equator in the grid colour, the sea beside the
+	 * middle meridian. The tile rests seven pixels above the edge. */
+	int top = H - 7 - 32, x0 = web_x - 16;
+	CHECK(pix[(top+16)*W + x0+16] == C_BLUE && pix[(top+13)*W + x0+19] == C_FACE2 &&
+	      pix[(top+16)*W + x0] == C_GRAY2, "Expedition globe in colour");
+	int saved_bits = gfx_screen_bits;
+	gfx_screen_bits = 1;
+	wm_redraw_all();
+	int only_bw = 1;
+	for (int y = top; y < top+32; y++)
+		for (int x = x0; x < x0+32; x++)
+			if (pix[y*W+x] != C_BLACK && pix[y*W+x] != C_WHITE) only_bw = 0;
+	CHECK(only_bw && pix[(top+16)*W + x0+16] == C_BLACK && pix[(top+13)*W + x0+19] == C_WHITE,
+	      "Expedition globe in black and white");
+	shot(dir, "12b-dock-expedition-1bit");
+	gfx_screen_bits = saved_bits;
+	wm_redraw_all();
+	/* The server keeps the Expedition role on a zoomable window with or
+	 * without a resize box, as it does Terminal's, and never on its own. */
+	CHECK(wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_BROWSER) &&
+	      wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER) &&
+	      wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_TERMINAL) &&
+	      wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER) &&
+	      wm_zoom_flags(DESK_WF_ZOOM) && wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_GROW),
+	      "zoomable windows keep their role, with or without a resize box");
+	CHECK(!wm_zoom_flags(DESK_WF_BROWSER) && !wm_zoom_flags(DESK_WF_GROW | DESK_WF_BROWSER) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_TERMINAL) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_POLL) && !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_RAW) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_DESKTOP) && !wm_zoom_flags(DESK_WF_ZOOM | WM_BOOT_MAC),
+	      "no other flag rides along with a zoomable window");
+	/* A window titled by its page belongs to the tile. */
+	int flags = DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER;
+	/* Expedition restricts its connection before it opens that window
+	 * (restrict.h): the restriction must let these flags through, or the
+	 * tile would never find the window. */
+	CHECK(desk_restrict_window(flags, 0) && wm_zoom_flags(flags),
+	      "a restricted connection may open Expedition's window, and the server keeps its role");
+	CHECK(desk_restrict_window(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_TERMINAL, 0) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_TERMINAL),
+	      "two roles at once pass the restriction but the server keeps neither");
+	Win *page = wm_create(300, 160, 60, 60, "A Page", flags, guest, W, NULL, WK_CLIENT);
+	int now_left = W/2;
+	while (now_left > 0 && pix[(H-47)*W+now_left-1] == C_BLACK) now_left--;
+	CHECK(now_left == left, "an Expedition window adds no Dock tile of its own");
+	CHECK(pix[(H-6)*W + web_x] == C_BLACK, "Expedition tile shows a running window");
+	check_consistent("Expedition window");
+	shot(dir, "12c-dock-expedition");
+	Win *desk = desktop_win();
+	wm_select(desk);
+	move_to(web_x, H-25, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(wm_front() == page && ncommands == 2, "Expedition tile brings its window forward");
+	/* The tile's menu: from the bottom the window, the Dock's hiding,
+	 * Close Window, Minimize, New Window (16 pixels a row). */
+	move_to(web_x, H-25, &t);
+	wm_button(1, 1, ++t);
+	wm_button(1, 0, ++t);
+	move_to(web_x, H-154, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int j = 0; j < 4; j++) wm_tick(t += 42);
+	CHECK(ncommands == 3 && commands[2] == CMD_BROWSER, "Expedition's Dock menu opens a new window");
+	check_consistent("Expedition Dock menu");
+	wm_select(desk);
+	move_to(web_x, H-25, &t);
+	wm_button(1, 1, ++t);
+	wm_button(1, 0, ++t);
+	move_to(web_x, H-58, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int j = 0; j < 4; j++) wm_tick(t += 42);
+	CHECK(wm_front() == page, "Expedition's Dock menu lists its windows");
+	move_to(20, 40, &t);
+	wm_destroy(page);
+	wm_redraw_all();
+	check_consistent("Expedition window closed");
+	*clock = t;
+}
+
 /* With a window open the Dock hides. Touching the bottom edge slides it
  * up over about 150 ms; moving away slides it down again. Each frame
  * repaints only the Dock's own columns. */
@@ -2038,7 +2168,7 @@ static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 	check_consistent("window enters Dock");
 	wm_move(w,W/2-50,H-90);
 	CHECK(scr.pix[top] == C_RED, "window occupies hidden Dock area");
-	move_to(W/2,H-1,&t);
+	move_to(10,H-1,&t);	/* off the tiles: a hovered tile grows over the Dock's top edge */
 	CHECK(scr.pix[top] == C_BLACK, "edge reveal while overlapping");
 	move_to(20,40,&t);
 	CHECK(scr.pix[top] == C_RED, "overlap hides Dock after leaving edge");
@@ -3375,7 +3505,7 @@ int main(int argc, char **argv)
 	wm_pin(&pin);
 	int border = scr.w/2;
 	while (border > 0 && pix[(scr.h-47)*W+border-1] == C_BLACK) border--;
-	int px = border + 5 + 3*42 + 21 - 16;
+	int px = border + 5 + 4*42 + 21 - 16;	/* the first pin, after the four fixed tiles */
 	uint8_t *row = pix + (scr.h-8)*W + px;
 	CHECK(row[0] == C_BLACK && row[1] == C_WHITE && row[30] == C_BLACK &&
 	      row[31] == C_GRAY2, "large Dock icon detail and mask");
@@ -3445,6 +3575,7 @@ int main(int argc, char **argv)
 		CHECK(pix[dock_top] == (k ? C_BLACK : C_WHITE), "Dock menu toggles visibility");
 		check_consistent("Dock menu changes hiding mode");
 	}
+	test_dock_expedition(dir, guest, left, &t);
 	/* Only six rows fit above the Dock. Keep the final commands, with
 	 * arrows on the same rows throughout both pages. */
 	move_to(10, 40, &t);
@@ -3492,7 +3623,7 @@ int main(int argc, char **argv)
 	wm_key(32, 1, 0, DESK_MOD_META | DESK_MOD_ALT, ++t);
 	check_consistent("auto-hide");
 	CHECK(pix[dock_top] == C_WHITE, "Command-Option-D enables automatic hiding");
-	move_to(W/2, H-1, &t);
+	move_to(10, H-1, &t);	/* off the tiles, as above */
 	check_consistent("edge reveal");
 	CHECK(pix[dock_top] == C_BLACK, "bottom edge reveals Dock");
 	move_to(20, 40, &t);

@@ -291,7 +291,7 @@ static inline unsigned tag_flags(int tag) { return tag < T_OTHER ? tags[tag - 1]
 
 /* -------------------------------------------------------------- parser */
 
-enum { STACK = 200, LISTS = 12, ATTRS = 24, CAPTURE = 600, MAX_IMAGES = 64, MAX_ANCHORS = 3000, MAX_INDENT = 60 };
+enum { STACK = 200, OVER = 64, LISTS = 12, ATTRS = 24, CAPTURE = 600, MAX_IMAGES = 64, MAX_ANCHORS = 3000, MAX_INDENT = 60 };
 enum { LIST_NONE, LIST_UL, LIST_OL };
 
 typedef struct {
@@ -305,13 +305,38 @@ typedef struct {
 	int16_t form;
 	int32_t link;
 	int32_t cell;		/* in a table cell: the items there were when it began, else -1 */
+	uint8_t noscript;	/* in <noscript> */
+	uint8_t data;		/* in a table of data: one with a border, a caption or heading cells */
+	uint8_t out_link;	/* left out by the reader view, and in a link */
+	uint8_t out_frame;	/* outside the main part, in a header or what is named as furniture */
 } State;
+
+/* State.hidden: out of sight, or left out by the reader view. Text the
+ * reader view leaves out is counted, and the elements are followed. */
+enum {
+	H_SHOWN,
+	H_HIDDEN,	/* as the page asks */
+	H_OUT,		/* reader view: before or after the page's main part */
+	H_DROP,		/* reader view: furniture by its kind or its role */
+	H_NAMED,	/* by its name: its first heading is shown all the same */
+	H_HEAD		/* a header of a page with no main part: so are its headings */
+};
 
 typedef struct {
 	uint16_t tag;
 	int8_t after;		/* the break at its end: -2 as its kind has, -1 none, else this many pixels */
 	uint8_t table;		/* it began a table's frame (a WI_TABLE) */
 	State saved;
+	/* When it began, for the reader view: the items there were, the
+	 * text set so far, how much of it in links, the links and the
+	 * headings. */
+	int32_t first;
+	uint32_t text0, linked0, noscript0;
+	uint16_t links0, heads0;
+	/* Left out for its name: its number among those (from 1), and the
+	 * text outside links that was left out before it. */
+	uint16_t named;
+	uint32_t plain0;
 } Open;
 
 typedef struct {
@@ -330,9 +355,11 @@ typedef struct {
 	uint8_t nprev[STACK + 1];
 	uint16_t nsib[STACK + 1];	/* elements so far at each depth */
 	int depth, overflow;
+	uint16_t over[OVER];	/* the first elements opened with the stack full */
 	CssCascade css;
 	CssSheet *own[16];	/* the page's own <style> sheets */
 	int n_own;
+	long own_left;		/* bytes they may still take, all together */
 	int page_bg;		/* <html> or <body> has chosen the page's background */
 	int page_file;		/* the page is a file of this computer */
 	uint8_t text_ink, link_ink;
@@ -355,6 +382,32 @@ typedef struct {
 	int control;		/* the control a capture fills */
 	uint32_t opt_value;
 	int opt_has_value, opt_selected;
+	/* The reader view (reader_part): 0 not asked for; 1 the page marks
+	 * no main part, and furniture is left out wherever it is; 2 only the
+	 * main part is kept. */
+	int reader;
+	int enter;		/* the next element pushed is shown: State.hidden to go back to after it */
+	/* scan_sheets is to look for a main part: it found <main> or
+	 * role=main; the <article>s that are in no other, and how deep in
+	 * them it is */
+	int seek_main, has_main, articles, article_depth;
+	int article_main;	/* the one <article> is the main part: the page has no <main> */
+	int no_pics;		/* pictures wait for a click */
+	uint32_t text_n, linked_n;	/* characters of text set, and those of them in links */
+	uint32_t noscript_n;	/* those in <noscript> */
+	uint16_t links_n, heads_n;	/* links, and headings of the first three ranks, among what is set */
+	long left_out;		/* characters the reader view left out, */
+	long plain_out;		/* those of them outside links, */
+	long beside;		/* and those of them that are neither furniture's nor a header's */
+	/* Elements left out for their names (not those in others left out):
+	 * how many so far, which one to let be (or -1), and the one that
+	 * held the most text outside links. */
+	int named_n, named_skip, named_most;
+	long named_held;
+	int scripts;		/* <script> and <noscript> elements */
+	int out_n;		/* elements the reader view left out, whatever they held */
+	int links_out;		/* links left out */
+	int headings;		/* headings, shown or not */
 } Parser;
 
 static int is_space(uint32_t c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f'; }
@@ -405,6 +458,17 @@ static int attr_int(const Parser *P, const char *name)
 	while (i < a->vlen && isdigit(a->val[i]) && v < 100000) v = v * 10 + (a->val[i++] - '0');
 	if (i < a->vlen && a->val[i] == '%') return 0;
 	return v > 30000 ? 30000 : (int)v;
+}
+
+/* Is the width or height stated, in pixels, and three or less? What is
+ * given no size is not there to be seen. */
+static int attr_tiny(const Parser *P, const char *name)
+{
+	const Attr *a = attr(P, name);
+	int i = 0, v = 0;
+	if (!a) return 0;
+	while (i < a->vlen && isdigit(a->val[i]) && v < 1000) v = v * 10 + (a->val[i++] - '0');
+	return i && v <= 3 && !(i < a->vlen && a->val[i] == '%');
 }
 
 static uint32_t attr_str(Parser *P, const char *name, int mac)
@@ -514,6 +578,9 @@ static void emit(Parser *P, int m)
 	d->pool[d->pool_n++] = (char)m;
 	it->len++;
 	P->line_start = 0;
+	P->text_n++;
+	if (P->st.link >= 0) P->linked_n++;
+	if (P->st.noscript) P->noscript_n++;
 }
 
 static void emit_str(Parser *P, const char *s)
@@ -522,6 +589,21 @@ static void emit_str(Parser *P, const char *s)
 		if (*s == ' ') P->want_space = !P->line_start;
 		else emit(P, (unsigned char)*s);
 	}
+}
+
+/* The way into a frame, which is another page: a link that reads
+ * "[Frame]". Not for one that only counts readers (web_tracker), as for
+ * pictures. The mark is Expedition's word and none of the page's: in
+ * <noscript> it is not counted with what the page says there. */
+static void emit_frame(Parser *P, const char *src)
+{
+	WebDoc *d = P->d;
+	if (!strncasecmp(src, "about:", 6) || web_tracker(src) || !ROOM(d, d->links, d->n_links, d->cap_links)) return;
+	uint32_t said = P->noscript_n;
+	d->links[d->n_links] = pool_str(d, src, strlen(src));
+	P->st.link = d->n_links++;
+	emit_str(P, "[Frame]");
+	P->noscript_n = said;
 }
 
 /* A thing that stands in the line like a word. */
@@ -560,7 +642,16 @@ static void text_char(Parser *P, uint32_t c)
 		cap_add(P, c);
 		return;
 	}
-	if (P->st.hidden || !P->st.size) return;
+	if (P->st.hidden || !P->st.size) {
+		if (P->st.hidden >= H_OUT && c > ' ') {
+			P->left_out++;
+			if (!P->st.out_link) {
+				P->plain_out++;
+				if (P->st.hidden == H_OUT && !P->st.out_frame) P->beside++;
+			}
+		}
+		return;
+	}
 	if (P->st.transform && c < 128 && isalpha((int)c)) c = (uint32_t)(P->st.transform == 1 ? toupper((int)c) : tolower((int)c));
 	if (P->st.pre) {
 		if (c == '\r') return;
@@ -603,7 +694,17 @@ static void sibling(Parser *P, int level, const CssNode *n)
 	if (P->nsib[level] < 65535) P->nsib[level]++;
 }
 
-static void push(Parser *P, int tag, const CssNode *node, int after)
+/* An element opened with the stack full is only counted, and the first
+ * few remembered, so that their end tags can be told from the end of an
+ * element on the stack. */
+static void push_over(Parser *P, int tag)
+{
+	if (P->overflow < OVER) P->over[P->overflow] = (uint16_t)tag;
+	P->overflow++;
+}
+
+/* 0 if there is no room: the element is only counted. */
+static int push(Parser *P, int tag, const CssNode *node, int after)
 {
 	if (P->depth < STACK) {
 		P->nprev[P->depth + 1] = 0;
@@ -612,13 +713,29 @@ static void push(Parser *P, int tag, const CssNode *node, int after)
 		P->stack[P->depth].after = (int8_t)after;
 		P->stack[P->depth].table = 0;
 		P->stack[P->depth].saved = P->st;
+		P->stack[P->depth].first = P->d->n_items;
+		P->stack[P->depth].text0 = P->text_n;
+		P->stack[P->depth].linked0 = P->linked_n;
+		P->stack[P->depth].noscript0 = P->noscript_n;
+		P->stack[P->depth].links0 = P->links_n;
+		P->stack[P->depth].heads0 = P->heads_n;
+		P->stack[P->depth].named = 0;
+		if (P->enter) {
+			/* the main part, or a heading in what is left out: what
+			 * follows it is left out again */
+			P->stack[P->depth].saved.hidden = (uint8_t)P->enter;
+			P->enter = 0;
+		}
 		if (node) P->nodes[P->depth] = *node;
 		else {
 			memset(&P->nodes[P->depth], 0, sizeof P->nodes[0]);
 			P->nodes[P->depth].tag = (uint16_t)tag;
 		}
 		P->depth++;
-	} else P->overflow++;
+		return 1;
+	}
+	push_over(P, tag);
+	return 0;
 }
 
 /* What the end of an element leaves behind, once its state is undone.
@@ -652,6 +769,143 @@ static void after_end(Parser *P, int tag, const State *in, int after, int table)
 	else if (tag == T_SELECT) P->select = -1;
 }
 
+/* ----------------------------------------------------- the reader view */
+
+/*
+ * The reader view shows what a page is about and leaves its furniture
+ * out. It is decided as the page is read, with no tree: an element that
+ * is furniture is not set at all (reader_part), and a block that turns
+ * out at its end to be mostly links is taken off the end of the item list
+ * again (reader_end). Text left out is counted, so that web_parse can
+ * tell when too little was kept and read the page again with less left
+ * out.
+ */
+enum { R_NONE, R_MAIN, R_DROP, R_NAMED, R_HEAD };
+enum {
+	READ_MIN = 200,		/* characters: with fewer kept, the view is of no use */
+	READ_FORM = 300,	/* a form with less text than this is furniture */
+	READ_LINKS = 3,		/* a list needs this many links to be a list of links, */
+	READ_BLOCK = 5,		/* and another block this many */
+	READ_TITLE = 12		/* characters of the page's title that make a headline */
+};
+
+/* Is `word` one of the names (parted by blanks) of a class? */
+static int has_name(const Attr *a, const char *word)
+{
+	int n = (int)strlen(word);
+	for (int i = 0; a && i + n <= a->vlen; i++)
+		if ((!i || is_space(a->val[i - 1])) && !strncasecmp((const char *)a->val + i, word, (size_t)n) &&
+		    (i + n == a->vlen || is_space(a->val[i + n]))) return 1;
+	return 0;
+}
+
+/* What an element is to the reader view: the page's main part; furniture
+ * by its kind or its role (R_DROP) or by the name its class or id gives
+ * it (R_NAMED), always left out; or a header, left out unless it is in
+ * the main part (where it holds the title). <main> and role=main mark
+ * the main part, and <article> does where the page has neither and only
+ * one of it. A heading is never furniture. An id counts only on the
+ * elements pages are built of, and not where the class says that the
+ * element is a section of the text: there it is made from a title
+ * ("Related work", "Cookies"). */
+static int reader_part(const Parser *P, int tag)
+{
+	static const struct { const char *role; uint8_t part; } roles[] = {
+		{ "main", R_MAIN }, { "navigation", R_DROP }, { "complementary", R_DROP }, { "contentinfo", R_DROP },
+		{ "search", R_DROP }, { "banner", R_HEAD }
+	};
+	if (tag == T_HTML || tag == T_BODY || tag_flags(tag) & TF_VOID || tag == T_TEXTAREA || tag == T_BUTTON) return R_NONE;
+	if (tag == T_MAIN || (tag == T_ARTICLE && P->article_main)) return R_MAIN;
+	if (tag == T_NAV || tag == T_ASIDE || tag == T_FOOTER) return R_DROP;
+	if (tag == T_HEADER) return R_HEAD;
+	const Attr *a = P->n_attrs ? attr(P, "role") : NULL;
+	for (unsigned i = 0; a && i < sizeof roles / sizeof roles[0]; i++)
+		if ((size_t)a->vlen == strlen(roles[i].role) && !strncasecmp((const char *)a->val, roles[i].role, (size_t)a->vlen))
+			return roles[i].part;
+	if (!P->n_attrs || (tag >= T_H1 && tag <= T_H6)) return R_NONE;
+	const Attr *cls = attr(P, "class");
+	if (cls && web_furniture((const char *)cls->val, (size_t)cls->vlen)) return R_NAMED;
+	if (tag != T_DIV && tag != T_UL && tag != T_OL && tag != T_DL && tag != T_TABLE && tag != T_TD && tag != T_FORM) return R_NONE;
+	if (has_name(cls, "section")) return R_NONE;
+	a = attr(P, "id");
+	return a && web_furniture((const char *)a->val, (size_t)a->vlen) ? R_NAMED : R_NONE;
+}
+
+/* The end of an element in the reader view of a page that marks no main
+ * part. A list, a table or a cell whose text is mostly links (three
+ * quarters of it, in three links or more; five for other blocks, which
+ * may be a picture's caption) is a menu or a list of other pages, and a
+ * form with little text is a search field or a sign-up: what it set is
+ * taken off the list again, with its pictures. An emptied table cell
+ * keeps its place in the row, as narrow as it can be. A table of data
+ * and what is in it are let be, and so are a block of pictures without
+ * words, a block with a heading of the first three ranks in it, which
+ * may be the page's title with a line of links under it, and a block
+ * that begins with the words of the page's <title>. */
+static void reader_end(Parser *P, Open *o, const State *in)
+{
+	WebDoc *d = P->d;
+	int first = o->first, least = READ_LINKS;
+	if (P->reader != 1 || in->hidden || in->data) return;
+	switch (o->tag) {
+	case T_TD: case T_TH:
+		first = in->cell;
+		break;
+	case T_UL: case T_OL: case T_MENU: case T_DIR: case T_DL: case T_TABLE: case T_FORM: break;
+	case T_DIV: case T_SECTION: case T_P: case T_CENTER: case T_DETAILS:
+		least = READ_BLOCK;
+		break;
+	default: return;
+	}
+	if (first < 0 || first >= d->n_items || P->text_n < o->text0 || P->linked_n < o->linked0 || P->noscript_n < o->noscript0 ||
+	    P->links_n < o->links0 || P->heads_n != o->heads0) return;
+	uint32_t text = P->text_n - o->text0, linked = P->linked_n - o->linked0;
+	int links = P->links_n - o->links0, controls = 0;
+	if (o->tag == T_FORM ? text >= READ_FORM : links < least || !text || linked < text - text / 4) return;
+	/* nor is what begins as the page's <title> does: its headline, where
+	 * that is a link and no heading */
+	for (int i = first; d->title[0] && i < d->n_items; i++) {
+		const WebItem *it = &d->items[i];
+		size_t tn = strlen(d->title), same = it->len < tn ? it->len : tn;
+		if (it->kind != WI_TEXT) continue;
+		if (same >= READ_TITLE && it->text + it->len <= d->pool_n && !memcmp(d->pool + it->text, d->title, same)) return;
+		break;
+	}
+	for (int i = d->n_items - 1; i >= first; i--) {
+		controls += d->items[i].kind == WI_CONTROL;
+		if (d->items[i].kind == WI_IMAGE && d->items[i].ref >= 0 && d->items[i].ref < d->n_images)
+			d->n_images = d->items[i].ref;	/* its pictures are not to be fetched: they are the last ones */
+	}
+	for (int i = d->n_anchors - 1; i >= 0 && d->anchors[i].item > first; i--) d->anchors[i].item = first;
+	d->n_items = first;
+	if (o->table) {
+		o->table = 0;
+		P->tables--;
+	}
+	/* an emptied cell asks for no width either */
+	if ((o->tag == T_TD || o->tag == T_TH) && first > 0 && d->items[first - 1].kind == WI_CELL) d->items[first - 1].len = 0;
+	P->left_out += text + controls + 1;
+	P->plain_out += text - linked;
+	P->noscript_n = o->noscript0;
+	P->text_n = o->text0;
+	P->linked_n = o->linked0;
+	P->links_n = o->links0;
+	P->run = -1;
+	P->want_space = 0;
+	P->line_start = !first || first == P->st.cell || d->items[first - 1].kind == WI_BREAK;
+}
+
+/* An element left out for its name has ended, or the page has: was it
+ * the one that held the most text? web_parse lets that one be if it was
+ * most of the page. */
+static void named_end(Parser *P, const Open *o)
+{
+	long held = P->plain_out - (long)o->plain0;
+	if (!o->named || held <= P->named_held) return;
+	P->named_held = held;
+	P->named_most = o->named - 1;
+}
+
 static void pop_to(Parser *P, int depth)
 {
 	while (P->depth > depth) {
@@ -659,7 +913,23 @@ static void pop_to(Parser *P, int depth)
 		sibling(P, P->depth, &P->nodes[P->depth]);
 		State in = P->st;
 		P->st = o->saved;
+		if (P->reader == 1) reader_end(P, o, &in);
+		if (o->named) named_end(P, o);
+		/* A link outside the main part that the main part did not
+		 * begin in led nowhere: its address is given back. */
+		if (o->tag == T_A && in.hidden >= H_OUT && in.link >= 0 && in.link != P->st.link && in.link == P->d->n_links - 1 &&
+		    P->d->n_items == o->first) {
+			WebDoc *d = P->d;
+			uint32_t at = d->links[in.link];
+			if (at && at + strlen(d->pool + at) + 1 == d->pool_n) d->pool_n = at;
+			d->n_links--;
+		}
+		/* the main part, or a heading shown where the rest is not:
+		 * its end parts it from what is shown next */
+		uint8_t out = !in.hidden && P->st.hidden >= H_OUT ? P->st.hidden : 0;
+		if (out) P->st.hidden = H_SHOWN;
 		after_end(P, o->tag, &in, o->after, o->table);
+		if (out) P->st.hidden = out;
 	}
 }
 
@@ -735,6 +1005,8 @@ static void do_image(Parser *P)
 	/* One or two pixels are there to count readers, not to be seen. */
 	if ((w && w <= 3) || (h && h <= 3)) return;
 	if (!n && !an) return;
+	/* nor are those that only tell a third party who reads the page */
+	if (n && web_tracker(src)) return;
 	if (!ROOM(d, d->images, d->n_images, d->cap_images)) return;
 	WebImage *im = &d->images[d->n_images];
 	memset(im, 0, sizeof *im);
@@ -750,6 +1022,7 @@ static void do_image(Parser *P)
 		if (pn >= bn && !strncasecmp(src + pn - bn, bad[i], bn)) im->state = WIMG_BAD;
 	}
 	if (!n || d->n_images >= MAX_IMAGES) im->state = WIMG_BAD;
+	if (P->no_pics && im->state == WIMG_WAIT) im->state = WIMG_OFF;
 	emit_box(P, WI_IMAGE, d->n_images++);
 }
 
@@ -934,7 +1207,15 @@ static void defaults(Parser *P, int tag)
 	}
 	/* a heading cell and a caption are centred, as other browsers do */
 	switch (tag) {
-	case T_TH: case T_CAPTION: st->style = (uint16_t)((st->style & ~WS_RIGHT) | WS_CENTER); break;
+	case T_TH: case T_CAPTION:
+		st->style = (uint16_t)((st->style & ~WS_RIGHT) | WS_CENTER);
+		/* its table is one of data, from here on */
+		for (int t = find(P, T_TABLE, NULL), i = P->depth - 1; t >= 0 && i > t; i--) P->stack[i].saved.data = st->data = 1;
+		break;
+	case T_NOSCRIPT:
+		st->noscript = 1;
+		P->scripts++;
+		break;
 	case T_SMALL: st->size = (uint16_t)(st->size * 83 / 100); break;
 	case T_BIG: st->size = (uint16_t)(st->size * 117 / 100); break;
 	case T_PRE:
@@ -958,6 +1239,7 @@ static void defaults(Parser *P, int tag)
 		P->table_center = (st->style & WS_CENTER) != 0;
 		st->style &= (uint16_t)~(WS_CENTER | WS_RIGHT);
 		st->cell = -1;
+		st->data = attr_int(P, "border") > 0;
 		P->cells = 0;
 		break;
 	case T_TR: P->cells = 0; break;
@@ -1082,6 +1364,89 @@ static void css_apply(Parser *P, int tag, const CssStyle *cs, int block)
 	}
 }
 
+/* A link begins: where it leads is kept, if there is room. */
+static void begin_link(Parser *P)
+{
+	WebDoc *d = P->d;
+	char buf[WEB_URL_MAX];
+	P->st.link = -1;
+	if (attr_text(P, attr(P, "href"), buf, sizeof buf, 0) && strncasecmp(buf, "javascript:", 11) &&
+	    ROOM(d, d->links, d->n_links, d->cap_links)) {
+		uint32_t at = pool_str(d, buf, strlen(buf));
+		if (at) {
+			d->links[d->n_links] = at;
+			P->st.link = d->n_links++;
+		}
+	}
+}
+
+static void begin_form(Parser *P)
+{
+	WebDoc *d = P->d;
+	if (!ROOM(d, d->forms, d->n_forms, d->cap_forms)) return;
+	d->forms[d->n_forms].action = attr_str(P, "action", 0);
+	d->forms[d->n_forms].post = attr_is(P, "method", "post");
+	P->st.form = (int16_t)d->n_forms++;
+}
+
+/* An element where the reader view sets nothing. It is followed all the
+ * same: the style sheets go by the elements that are open, and the main
+ * part may begin inside it, though not inside a menu, a side bar or a
+ * footer (a name alone does not rule it out: it may be the name of a
+ * frame around the whole page). What reaches into the main part from
+ * outside is kept: a link or a form around it, with the form's hidden
+ * fields, and the colours of the page. Returns 1 if this is the main
+ * part, or a heading that is shown where the rest is not, to be read as
+ * any element is. */
+static int reader_out(Parser *P, int tag, unsigned flags, int hides)
+{
+	CssNode node;
+	CssStyle cs;
+	int was = P->st.hidden;
+	style_of(P, tag, &node, &cs);
+	/* what is left out counts for something, though it has no words */
+	P->left_out += tag == T_IMG || tag == T_INPUT || tag == T_SELECT || tag == T_TEXTAREA || tag == T_BUTTON;
+	if (P->out_n < 1 << 30) P->out_n++;
+	P->headings += tag >= T_H1 && tag <= T_H6;
+	if (flags & TF_VOID || tag == T_INPUT) {
+		sibling(P, P->depth, &node);
+		if (tag == T_INPUT && P->st.form >= 0) do_input(P, 0);
+		return 0;
+	}
+	int part = reader_part(P, tag);
+	hides = hides || tag == T_SELECT || attr(P, "hidden") || css_hides(&cs);
+	if (!hides && P->depth < STACK &&
+	    ((was == H_OUT && part == R_MAIN) || (was == H_HEAD && tag >= T_H1 && tag <= T_H3) || (was == H_NAMED && tag == T_H1))) {
+		P->st.hidden = H_SHOWN;
+		P->enter = was;
+		return 1;
+	}
+	int room = P->depth < STACK;	/* else the state would not be put back */
+	push(P, tag, &node, -2);
+	if (!room) return 0;
+	if (hides) P->st.hidden = H_HIDDEN;
+	else if (part == R_DROP) P->st.hidden = H_DROP;
+	else if (tag == T_NOSCRIPT) {
+		P->st.noscript = 1;
+		P->scripts++;
+	} else if (tag == T_A && attr(P, "href")) {
+		P->st.out_link = 1;
+		P->links_out++;
+		if (was == H_OUT) begin_link(P);
+	}
+	if (hides || was != H_OUT) return 0;
+	if (part == R_NAMED || part == R_HEAD) P->st.out_frame = 1;
+	if (tag == T_FORM) begin_form(P);
+	/* the page's colours, and those of what encloses the main part */
+	if (tag == T_BODY) presentation(P, tag, flags);
+	if (HAS(&cs, CP_COLOR) && cs.v[CP_COLOR] >= 0) {
+		P->st.has_ink = 1;
+		P->st.ink = (uint8_t)cs.v[CP_COLOR];
+	}
+	if (HAS(&cs, CP_BG)) set_bg(P, tag, cs.v[CP_BG]);
+	return 0;
+}
+
 static void start_tag(Parser *P, int tag)
 {
 	WebDoc *d = P->d;
@@ -1095,7 +1460,7 @@ static void start_tag(Parser *P, int tag)
 		else return;
 	}
 	if (P->overflow && !(flags & TF_VOID)) {
-		P->overflow++;
+		push_over(P, tag);
 		return;
 	}
 	/* What does not belong in <head> ends it. */
@@ -1152,6 +1517,7 @@ static void start_tag(Parser *P, int tag)
 		return;
 	}
 	int hides = tag == T_HEAD || tag == T_SVG || tag == T_TEMPLATE || tag == T_IFRAME;
+	if (P->st.hidden >= H_OUT && !reader_out(P, tag, flags, hides)) return;
 	if (P->st.hidden) {
 		if (tag == T_INPUT) do_input(P, 0);
 		else if (!(flags & TF_VOID)) push(P, tag, NULL, -2);
@@ -1167,12 +1533,33 @@ static void start_tag(Parser *P, int tag)
 		return;
 	}
 	if (!hides) hides = unseen;
-	if (hides && !(flags & TF_VOID) && tag != T_IFRAME) {
+	/* (a frame is hidden for what is in it, but stands for a link to
+	 * itself unless the page hides it) */
+	if (hides && !(flags & TF_VOID) && (tag != T_IFRAME || unseen)) {
 		push(P, tag, &node, -2);
 		P->st.hidden = 1;
 		return;
 	}
 	if (hides && flags & TF_VOID) return;
+	if (P->reader) {
+		int part = reader_part(P, tag);
+		/* the one whose name was wrong about it is let be */
+		if (part == R_NAMED && P->named_n++ == P->named_skip) part = R_NONE;
+		if ((part == R_DROP || part == R_NAMED || (part == R_HEAD && P->reader == 1)) && P->depth < STACK) {
+			/* furniture: not set, but followed (reader_out) */
+			push(P, tag, &node, -2);
+			P->st.hidden = part == R_DROP ? H_DROP : part == R_NAMED ? H_NAMED : H_HEAD;
+			if (part == R_NAMED && P->named_n < 65535) {
+				P->stack[P->depth - 1].named = (uint16_t)P->named_n;
+				P->stack[P->depth - 1].plain0 = (uint32_t)P->plain_out;
+			}
+			return;
+		}
+	}
+	if (tag >= T_H1 && tag <= T_H6) {
+		P->headings++;
+		P->heads_n += tag <= T_H3;
+	}
 	add_anchor(P, attr(P, "id"));
 	if (tag == T_A) add_anchor(P, attr(P, "name"));
 
@@ -1200,13 +1587,12 @@ static void start_tag(Parser *P, int tag)
 			break;
 		case T_IMG: do_image(P); break;
 		case T_FRAME:
-			if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0) && ROOM(d, d->links, d->n_links, d->cap_links)) {
+			if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0)) {
 				int32_t was = P->st.link;
-				d->links[d->n_links] = pool_str(d, buf, strlen(buf));
-				P->st.link = d->n_links++;
-				emit_str(P, "[Frame]");
+				int links = d->n_links;
+				emit_frame(P, buf);
 				P->st.link = was;
-				hard_break(P);
+				if (d->n_links != links) hard_break(P);
 			}
 			break;
 		}
@@ -1231,14 +1617,16 @@ static void start_tag(Parser *P, int tag)
 		begin_capture(P, T_BUTTON);
 		return;
 	}
-	push(P, tag, &node, after);
+	int pushed = push(P, tag, &node, after);
 	defaults(P, tag);
 	presentation(P, tag, flags);
 	if (cs.set) css_apply(P, tag, &cs, block || tag == T_TD || tag == T_TH || tag == T_TR);
 	switch (tag) {
 	case T_TABLE: {
-		/* the frame, for web_layout.c to set the cells in columns */
-		WebItem *it = P->tables < 32 ? add_item(P, WI_TABLE) : NULL;
+		/* the frame, for web_layout.c to set the cells in columns; not
+		 * for a table too deep to be on the stack, whose end would not
+		 * be seen */
+		WebItem *it = pushed && P->tables < 32 ? add_item(P, WI_TABLE) : NULL;
 		if (it) {
 			it->ref = width_attr(P);
 			int pad = attr_int(P, "cellpadding"), border = attr_int(P, "border");
@@ -1293,36 +1681,21 @@ static void start_tag(Parser *P, int tag)
 		break;
 	}
 	case T_A:
-		P->st.link = -1;
-		if (attr_text(P, attr(P, "href"), buf, sizeof buf, 0) && strncasecmp(buf, "javascript:", 11) &&
-		    ROOM(d, d->links, d->n_links, d->cap_links)) {
-			uint32_t at = pool_str(d, buf, strlen(buf));
-			if (at) {
-				d->links[d->n_links] = at;
-				P->st.link = d->n_links++;
-			}
-		}
+		begin_link(P);
+		P->links_n += P->st.link >= 0;
 		break;
-	case T_FORM:
-		if (ROOM(d, d->forms, d->n_forms, d->cap_forms)) {
-			d->forms[d->n_forms].action = attr_str(P, "action", 0);
-			d->forms[d->n_forms].post = attr_is(P, "method", "post");
-			P->st.form = (int16_t)d->n_forms++;
-		}
-		break;
+	case T_FORM: begin_form(P); break;
 	case T_SELECT:
 		P->select = add_control(P, WC_SELECT);
 		if (P->select >= 0) emit_box(P, WI_CONTROL, P->select);
 		P->st.hidden = 1;
 		break;
 	case T_IFRAME:
-		/* What the frame holds is another page: offer the way there. */
-		if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0) && strncasecmp(buf, "about:", 6) &&
-		    ROOM(d, d->links, d->n_links, d->cap_links)) {
-			d->links[d->n_links] = pool_str(d, buf, strlen(buf));
-			P->st.link = d->n_links++;
-			emit_str(P, "[Frame]");
-		}
+		/* What the frame holds is another page: offer the way there,
+		 * unless the frame is given no size. Such a one, like one the
+		 * page hides, is what a tag manager leaves for readers without
+		 * scripts, and holds nothing to read. */
+		if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0) && !attr_tiny(P, "width") && !attr_tiny(P, "height")) emit_frame(P, buf);
 		P->st.hidden = 1;
 		break;
 	}
@@ -1335,16 +1708,29 @@ static void end_tag(Parser *P, int tag)
 		if (tag != T_SELECT) return;
 	}
 	if (tag == T_BODY || tag == T_HTML) return;
-	if (P->overflow) {
+	unsigned flags = tag_flags(tag);
+	int i;
+	if (P->overflow > OVER) {
 		P->overflow--;
 		return;
+	}
+	if (P->overflow) {
+		/* The end of one of the elements opened with the stack full, and
+		 * of those opened in it; or of an element on the stack, which
+		 * ends them all (a </table> after cells whose ends are left out). */
+		for (i = P->overflow; i > 0 && P->over[i - 1] != tag; i--) {}
+		if (i > 0) {
+			P->overflow = i - 1;
+			return;
+		}
+		if (tag == T_BR || find(P, tag, flags & TF_TABLE ? NULL : stop_cell) < 0) return;
+		P->overflow = 0;
 	}
 	if (tag == T_BR) {
 		hard_break(P);
 		return;
 	}
-	unsigned flags = tag_flags(tag);
-	int i = find(P, tag, flags & TF_TABLE ? NULL : stop_cell);
+	i = find(P, tag, flags & TF_TABLE ? NULL : stop_cell);
 	if (i < 0) {
 		/* </p> with no <p> still parts two paragraphs. */
 		if (tag == T_P) brk(P, 8);
@@ -1395,6 +1781,7 @@ static int read_tag(Parser *P)
 	int tag = tag_find(name);
 	if (closing) end_tag(P, tag);
 	else if (tag == T_SCRIPT || tag == T_STYLE) {
+		P->scripts += tag == T_SCRIPT;
 		if (!P->capture) skip_raw(P, name);
 	} else start_tag(P, tag);
 	return 1;
@@ -1435,12 +1822,18 @@ static const unsigned char *read_attrs(Parser *P, const unsigned char *p, int ke
 
 /* ------------------------------------------------------- style sheets */
 
+/* May the page have the sheet at url? A page from the network may not
+ * read the computer's files, not even one an earlier page left in the
+ * cache: what it hides would tell the network what is in it. */
+static int may_use(const Parser *P, const char *url)
+{
+	int scheme = web_url_scheme(url);
+	return scheme == WEB_HTTP || scheme == WEB_HTTPS || (scheme == WEB_FILE && P->page_file);
+}
+
 static void add_need(Parser *P, const char *url)
 {
 	WebDoc *d = P->d;
-	/* A page from the network may not read the computer's files. */
-	int scheme = web_url_scheme(url);
-	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && !(scheme == WEB_FILE && P->page_file)) return;
 	for (int i = 0; i < d->n_need; i++)
 		if (!strcmp(web_str(d, d->need[i]), url)) return;
 	if (d->n_need < (int)(sizeof d->need / sizeof d->need[0])) {
@@ -1460,6 +1853,7 @@ static void use(Parser *P, const CssSheet *s)
 static void use_imports(Parser *P, WebStyles *ws, const CssSheet *s, int depth);
 static void use_sheet(Parser *P, WebStyles *ws, const char *url, int depth)
 {
+	if (!may_use(P, url)) return;
 	CssSheet *s = ws ? web_styles_find(ws, url) : NULL;
 	if (!s) {
 		if (ws) add_need(P, url);
@@ -1483,7 +1877,7 @@ static int media_ok(Parser *P)
 	const Attr *a = attr(P, "media");
 	if (!a) return 1;
 	attr_text(P, a, m, sizeof m, 0);
-	return css_media_ok(m, P->css.width);
+	return css_media_ok(m, P->css.width, &P->css.width_lo, &P->css.width_hi);
 }
 
 /* The sheets of the page, in its order, before any of it is read: a
@@ -1501,11 +1895,18 @@ static void scan_sheets(Parser *P, WebStyles *ws)
 			continue;
 		}
 		const unsigned char *q = p + 1;
-		int n = 0;
+		int n = 0, closes = q < end && *q == '/';
+		q += closes;
 		while (q < end && isalpha(*q) && n < 11) name[n++] = (char)tolower(*q++);
 		name[n] = 0;
-		if (!n || (q < end && isalnum(*q))) {
+		/* not a longer name, nor one made with this one (<main-nav>) */
+		if (!n || (q < end && (isalnum(*q) || *q == '-' || *q == '_' || *q == ':'))) {
 			p++;
+			continue;
+		}
+		if (closes) {
+			if (P->article_depth && !strcmp(name, "article")) P->article_depth--;
+			p = q;
 			continue;
 		}
 		if (!strcmp(name, "script") || !strcmp(name, "style") || !strcmp(name, "textarea")) {
@@ -1515,9 +1916,11 @@ static void scan_sheets(Parser *P, WebStyles *ws)
 			       !(end - e > (long)nn + 2 && e[1] == '/' && !strncasecmp((const char *)e + 2, name, nn)))
 				e++;
 			if (!e) e = end;
-			if (!strcmp(name, "style") && media_ok(P) && P->n_own < (int)(sizeof P->own / sizeof P->own[0]) && !(ws && ws->off)) {
-				CssSheet *s = css_parse(d->base, (const char *)body, (size_t)(e - body), d->max / 4);
+			if (!strcmp(name, "style") && !(ws && ws->off) && media_ok(P) && P->n_own < (int)(sizeof P->own / sizeof P->own[0]) &&
+			    P->own_left >= 4096) {
+				CssSheet *s = css_parse(d->base, (const char *)body, (size_t)(e - body), P->own_left);
 				if (s) {
+					P->own_left -= css_bytes(s);
 					P->own[P->n_own++] = s;
 					use_imports(P, ws, s, 0);
 					use(P, s);
@@ -1538,15 +1941,32 @@ static void scan_sheets(Parser *P, WebStyles *ws)
 			char rel[64];
 			attr_text(P, attr(P, "rel"), rel, sizeof rel, 0);
 			for (char *r = rel; *r; r++) *r = (char)tolower((unsigned char)*r);
-			if (strstr(rel, "stylesheet") && !strstr(rel, "alternate") && media_ok(P) && !(ws && ws->off))
+			if (strstr(rel, "stylesheet") && !strstr(rel, "alternate") && !(ws && ws->off) && media_ok(P))
 				use_sheet(P, ws, url, 0);
 			continue;
+		}
+		/* For the reader view: is a part of the page marked as its main
+		 * one? By <main>, or by role=main among its attributes; and how
+		 * many <article>s there are that are in no other. */
+		if (P->seek_main && !strcmp(name, "article")) P->articles += !P->article_depth++;
+		if (P->seek_main && !P->has_main) {
+			if (!strcmp(name, "main")) P->has_main = 1;
+			else
+				for (; q < end && *q != '>'; q++)
+					if ((*q | 32) == 'r' && end - q > 10 && !strncasecmp((const char *)q, "role=", 5) &&
+					    (is_space(q[-1]) || q[-1] == '"' || q[-1] == '\'')) {
+						const unsigned char *v = q + 5 + (q[5] == '"' || q[5] == '\'');
+						P->has_main = !strncasecmp((const char *)v, "main", 4) && !isalnum(v[4]);
+						break;
+					}
 		}
 		p = q;
 	}
 	P->n_attrs = 0;
 	if (P->css.n) css_cascade_ready(&P->css);
 	d->sheets = P->css.n;
+	d->width_lo = P->css.width_lo;
+	d->width_hi = P->css.width_hi;
 }
 
 /* ------------------------------------------------------------ the page */
@@ -1619,9 +2039,108 @@ static void note(Parser *P, const char *text)
 	emit_str(P, text);
 }
 
-void web_parse(WebDoc *d, const char *url, const char *type, const char *body, size_t n, long max_bytes, WebStyles *ws)
+/* ------------------------------------------- pages that need scripts */
+
+enum {
+	SCRIPT_BARE = 60,	/* characters: with fewer of its own beside its <noscript>, a page was to be built by scripts */
+	SCRIPT_EMPTY = 20,	/* and so was one with scripts and fewer than this in all ("Loading...") */
+	SCRIPT_SHORT = 600	/* a page shorter than this is read for what it says of scripts */
+};
+
+/* Was the page to be built by scripts? Only one that has scripts, or
+ * words for those without them, can be. Then it is one if it has next to
+ * nothing else: no field, at most one picture, and either words in
+ * <noscript> with little beside them, or nearly none at all and neither
+ * a link, a picture nor a heading (a short answer such as "Thank you.
+ * Your message was sent." or "404 Not Found" is a page of its own). The
+ * words in <noscript> are the page's own: not the mark of a frame
+ * (emit_frame), and so not the hidden frame of a tag manager. Or a short
+ * page says so in words (web_wants_scripts). */
+static int scripted(const Parser *P)
 {
-	static Parser parser;	/* 5 KB: more than a small stack should carry */
+	const WebDoc *d = P->d;
+	static char text[2 * SCRIPT_SHORT + 2];
+	uint32_t ns = P->noscript_n < P->text_n ? P->noscript_n : P->text_n;
+	long own = (long)(P->text_n - ns) + P->left_out, all = (long)P->text_n + P->left_out;
+	if (!P->scripts) return 0;
+	if (!d->n_controls && d->n_images < 2 && own < SCRIPT_BARE &&
+	    (ns || (own < SCRIPT_EMPTY && !d->n_images && !d->n_links && !P->links_out && !P->headings))) return 1;
+	if (all >= SCRIPT_SHORT || !P->text_n) return 0;
+	/* the page's words in lower case, a line for each block of it */
+	size_t k = 0;
+	for (int i = 0; i < d->n_items; i++) {
+		const WebItem *it = &d->items[i];
+		if (it->kind != WI_TEXT && it->kind != WI_MARK && k && text[k - 1] == ' ') text[k - 1] = '\n';
+		if (it->kind != WI_TEXT || it->text + it->len > d->pool_n) continue;
+		for (uint32_t j = 0; j < it->len && k + 2 < sizeof text; j++) text[k++] = (char)tolower((unsigned char)d->pool[it->text + j]);
+		text[k++] = ' ';
+		if (k + 2 >= sizeof text) break;
+	}
+	text[k] = 0;
+	return web_wants_scripts(text);
+}
+
+/* A page that scripts were to build has nothing to read here. A notice
+ * at its top says so and offers FrogFind's reader, which fetches the page
+ * itself and sends its text. That is for the reader to choose: FrogFind
+ * learns the address, so Expedition never goes there by itself. */
+static void script_notice(Parser *P, const char *url)
+{
+	WebDoc *d = P->d;
+	char to[WEB_URL_MAX];
+	if (!scripted(P) || web_frogfind(url, to, sizeof to)) return;
+	int was = d->n_items;
+	uint32_t at = ROOM(d, d->links, d->n_links, d->cap_links) ? pool_str(d, to, strlen(to)) : 0;
+	if (!at) return;
+	d->links[d->n_links] = at;
+	P->st = (State){ .link = -1, .form = -1, .cell = -1, .size = 100, .bg = d->bg };
+	P->capture = 0;
+	P->run = -1;
+	P->want_space = 0;
+	P->line_start = 1;
+	emit_str(P, "This page seems to be built by scripts, which Expedition does not run.");
+	hard_break(P);
+	P->st.link = d->n_links++;
+	emit_str(P, "Read this page through FrogFind");
+	P->st.link = -1;
+	hard_break(P);
+	P->st.style = WS_ITALIC;
+	emit_str(P, "FrogFind is someone else's service, and it sees this page's address.");
+	P->st.style = 0;
+	brk(P, 6);
+	add_item(P, WI_RULE);
+	brk(P, 6);
+	/* to the top of the page */
+	int k = d->n_items - was;
+	WebItem *tmp = was && k > 0 && !d->partial ? malloc((size_t)k * sizeof *tmp) : NULL;
+	if (tmp) {
+		memcpy(tmp, d->items + was, (size_t)k * sizeof *tmp);
+		memmove(d->items + k, d->items, (size_t)was * sizeof *tmp);
+		memcpy(d->items, tmp, (size_t)k * sizeof *tmp);
+		free(tmp);
+		for (int i = 0; i < d->n_anchors; i++) d->anchors[i].item += k;
+	}
+	d->scripted = 1;
+}
+
+/* The reader view reads pages of the network and files, not Expedition's
+ * own. */
+static int reader_reads(const char *url)
+{
+	int scheme = web_url_scheme(url);
+	return scheme == WEB_HTTP || scheme == WEB_HTTPS || scheme == WEB_FILE;
+}
+
+/* Read the page in one way: mode 0 all of it, 1 and 2 for the reader view
+ * (Parser.reader), 3 for the reader view as the page allows, which is
+ * mode `most` at most. *skip is the element not to leave out for its
+ * name (Parser.named_skip), -1 for none, or -2 for none ever. Returns -1,
+ * or the mode to read the page in instead, with *skip for that reading:
+ * the reader view kept too little. */
+static int parse(WebDoc *d, const char *url, const char *type, const char *body, size_t n, long max_bytes, WebStyles *ws, int mode,
+		 int most, int *skip)
+{
+	static Parser parser;	/* about 95 KB: more than a small stack should carry */
 	Parser *P = &parser;
 	memset(d, 0, sizeof *d);
 	memset(P, 0, sizeof *P);
@@ -1638,9 +2157,17 @@ void web_parse(WebDoc *d, const char *url, const char *type, const char *body, s
 	P->text_ink = C_BLACK;
 	P->link_ink = C_BLUE;
 	P->css.width = ws && ws->width > 0 ? ws->width : 600;
+	d->width_lo = P->css.width_lo = 0;
+	d->width_hi = P->css.width_hi = CSS_WIDE;
+	/* The page's own sheets, all of them: they are read whole before
+	 * the page and dropped after it. */
+	P->own_left = d->max / 4;
 	P->page_file = web_url_scheme(url) == WEB_FILE;
 	P->run = P->select = P->control = -1;
 	P->line_start = 1;
+	P->no_pics = ws && ws->no_pics;
+	P->seek_main = mode >= 2;
+	P->named_skip = *skip >= 0 ? *skip : -1;
 	pool_str(d, "?", 1);	/* offset 0 is "no string" */
 	d->pool_n = 1;
 	if (d->pool) d->pool[0] = 0;
@@ -1655,20 +2182,30 @@ void web_parse(WebDoc *d, const char *url, const char *type, const char *body, s
 			d->images[0].src = pool_str(d, url, strlen(url));
 			emit_box(P, WI_IMAGE, d->n_images++);
 		}
-		return;
+		return -1;
 	}
 	if (d->kind == 0) {
 		char why[200];
 		size_t tn = type ? strcspn(type, "; ") : 0;
-		if (tn) snprintf(why, sizeof why, "Expedition cannot show this kind of file (%.*s). Command-S saves it in Downloads.", (int)(tn > 80 ? 80 : tn), type);
-		else snprintf(why, sizeof why, "Expedition cannot show this kind of file. Command-S saves it in Downloads.");
+		if (tn) snprintf(why, sizeof why, "Expedition cannot show this kind of file (%.*s). Command-S saves it in Downloads/Expedition.", (int)(tn > 80 ? 80 : tn), type);
+		else snprintf(why, sizeof why, "Expedition cannot show this kind of file. Command-S saves it in Downloads/Expedition.");
 		emit_str(P, why);
-		return;
+		return -1;
 	}
 	if (d->kind == 2) {
 		P->st.pre = 1;
 		P->st.style = WS_PRE;
+		mode = 0;
 	} else scan_sheets(P, ws);
+	/* <article> marks the main part of a page that has one of it and no
+	 * <main>. Several are a list of pieces, or the comments under a
+	 * text that is in none: then nothing marks a main part. */
+	P->article_main = !P->has_main && P->articles == 1;
+	if (mode >= 2 && !P->has_main && !P->article_main) mode = 1;
+	else if (mode == 3) mode = 2;
+	if (mode > most) mode = most;
+	P->reader = mode;
+	if (mode == 2) P->st.hidden = H_OUT;
 	while (P->p < P->end && !d->partial) {
 		unsigned c = *P->p;
 		if (c == '<' && d->kind == 1) {
@@ -1701,13 +2238,55 @@ void web_parse(WebDoc *d, const char *url, const char *type, const char *body, s
 	for (int i = 0; i < P->n_own; i++) css_free(P->own[i]);
 	P->n_own = 0;
 	P->css.n = 0;
+	for (int i = 0; i < P->depth; i++) named_end(P, &P->stack[i]);
+	if (mode && !d->partial) {
+		long all = (long)P->text_n + P->left_out, plain = (long)(P->text_n - P->linked_n);
+		/* An element left out for its name that held three quarters of
+		 * the page's text outside links is no furniture, whatever it
+		 * is called: the page is read again with that one let be.
+		 * Once: a page that needs it twice is read without the view. */
+		if (*skip == -1 && P->named_held >= READ_MIN && P->named_held > (plain + P->plain_out) / 4 * 3) {
+			*skip = P->named_most;
+			return mode;
+		}
+		/* The reader view must leave something to read: at least a
+		 * tenth of the page's text in its main part, and as much as
+		 * the text outside it that is neither a link's nor
+		 * furniture's; or a quarter when furniture was picked out by
+		 * its looks. Else the page is read again with less left out. */
+		if (P->left_out && ((long)P->text_n < READ_MIN || (long)P->text_n < all / (mode == 2 ? 10 : 4) ||
+				    (mode == 2 && plain < P->beside))) {
+			if (*skip >= 0) *skip = -2;	/* the numbers are another reading's */
+			return mode - 1;
+		}
+		/* Nor may it show nothing at all where it left an element out,
+		 * whatever that held: a frame, which is counted with neither
+		 * the text nor the pictures and fields. */
+		if (P->out_n && !P->text_n && !d->n_images && !d->n_controls) {
+			if (*skip >= 0) *skip = -2;
+			return mode - 1;
+		}
+	}
+	d->reader = mode != 0;
+	d->read_as = (uint8_t)mode;
 	if (d->partial) {
 		/* Room for the note alone, in steps as small as it needs. */
 		d->max = d->used + 2048;
 		d->partial = 2;
 		note(P, "[The rest of this page was left out: it needs more memory than there is to spare.]");
 		d->partial = 1;
-	}
+	} else if (d->kind == 1) script_notice(P, url);
+	return -1;
+}
+
+void web_parse(WebDoc *d, const char *url, const char *type, const char *body, size_t n, long max_bytes, WebStyles *ws)
+{
+	int asked = ws && ws->reader && reader_reads(url), mode = asked ? 3 : 0, skip = -1;
+	/* the page in hand, read again: no more is tried than did last time */
+	int most = asked && ws->read_as > 0 && ws->read_as <= 3 ? ws->read_as - 1 : 2;
+	while ((mode = parse(d, url, type, body, n, max_bytes, ws, mode, most, &skip)) >= 0) web_doc_free(d);
+	/* asked for and not given: web.c says so */
+	if (asked && !d->reader && d->kind == 1) d->reader = 2;
 }
 
 /* ------------------------------------------------------------- forms */

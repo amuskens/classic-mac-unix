@@ -212,10 +212,14 @@ static const char *kind(const Item *i)
 		return "Disk";
 	if (S_ISDIR(i->st.st_mode))
 		return "Folder";
+	if (!S_ISREG(i->st.st_mode))
+		return "Unix object";
 	FindType type;
-	if (S_ISREG(i->st.st_mode) && find_type(&type, i->name, i->mac.type) && type.kind == FIND_MOVIE)
+	if (find_type(&type, i->name, i->mac.type) && type.kind == FIND_MOVIE)
 		return "QuickTime movie";
-	return S_ISREG(i->st.st_mode) ? "Document" : "Unix object";
+	if (type.kind == FIND_HTML)
+		return "HTML document";
+	return "Document";
 }
 static Item *selected(View *v)
 {
@@ -1658,7 +1662,7 @@ static void drop_on_app(View *v, const char *app)
 }
 
 /* 0 keeps Finder's built-in fallback, 1 handled, 2 explicit text viewer,
- * 3 explicit Preview. */
+ * 3 explicit Preview, 4 Expedition (chosen, or a web page by default). */
 static int open_document(View *v, const Item *i, const char *p)
 {
 	FindType type;
@@ -1670,6 +1674,7 @@ static int open_document(View *v, const Item *i, const char *p)
 	}
 	if (!strcmp(id, "viewer")) return 2;
 	if (!strcmp(id, "preview")) return 3;
+	if (!strcmp(id, "web") || (!*id && type.kind == FIND_HTML)) return 4;
 	if (!*id && type.kind == FIND_MOVIE) {
 		if (catalog_handlers(NULL, "", id)) { failure(v); return 1; }
 		if (!*id) {
@@ -1778,10 +1783,11 @@ static void open_item(View *v, Item *i)
 			return;
 		}
 	}
-	int preview = 0;
+	int preview = 0, web = 0;
 	if (!app) {
 		int result = open_document(v, i, p);
 		if (result == 1) return;
+		web = result == 4;
 		/* With no application chosen, Preview shows what it can read. */
 		preview = result == 3 || (!result && preview_file_kind(p, i->mac.type));
 		if (!result && !preview && ((!st.st_size && (i->mac.size || below(p, share))) || st.st_size > 1024*1024)) {
@@ -1796,6 +1802,8 @@ static void open_item(View *v, Item *i)
 		close(conn.fd);
 		if (app)
 			execlp("desk-app", "desk-app", app, (char *)NULL);
+		else if (web)
+			execlp("deskweb", "deskweb", p, (char *)NULL);
 		else if (preview) {
 			char type[5] = { 0 };
 			memcpy(type, i->mac.type, 4);
