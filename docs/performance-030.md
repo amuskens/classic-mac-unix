@@ -962,7 +962,7 @@ macbox has no Time Manager thread: `TimerInterrupt` (timer.cpp) runs from the
 Mac's 60 Hz interrupt and fires every active task whose wakeup the realtime
 clock has reached. It read that clock, a system call on m68k, at every
 interrupt with an active task: 56 times a second under Speedometer, where one
-task is always active (round 3 plan, C3).
+task is always active (`out/030-round3/PLAN.md`, candidate C3).
 
 Now the handler keeps an upper bound on the clock
 (`macbox/basilisk/timer_bound.h`, `TimerClockBound`) and reads the clock only
@@ -1019,4 +1019,57 @@ reads the clock every time: never late. With the clock set forward, periods
 dropped or the handler 150 ms late, a task is late by fewer than 30 calls.
 With a margin of 1 period instead of 4 the test fails.
 
-RESULTS_PLACEHOLDER
+### Measurements
+
+Snow SE/30 bench (docs/snow-bench.md: 16 MB, `mac_ram=16M`, Speedometer 4.02
+CPU, the faithful ADB model, model time). Both images are one build of this
+branch on main f48ab3f: the same userland, and kernels that differ only in
+the boot word `nomactimerbound` on the built-in command line. The runs
+alternated, one test a run. Runs of one image differ by up to 0.007, so the
+shares of the scored window are the evidence and the scores only agree with
+them.
+
+| | bound on (`c3`) | `nomactimerbound` (`c3off`) |
+|---|---:|---:|
+| visible score, 3 runs | 0.209, 0.215, 0.216 | 0.212, 0.210, 0.205 |
+| **mean (sd)** | **0.213** (0.004) | **0.209** (0.004) |
+| minimised score, 1 run | 0.182 | 0.184 |
+| macbox `clock_gettime64` calls a second (visible) | 22.3 | 78.9 |
+| all system calls a second (visible) | 73 | 136 |
+| `ktime_get_real_ts64`, `sys_clock_gettime`, `put_timespec64` in macbox | 0.00% | 0.42% |
+| kernel system call entry and seccomp | 0.22% | 0.54% |
+| kernel timekeeping, clock and timers | 6.05% | 6.62% |
+| Mac code in RAM | 74.1% | 73.4% |
+
+The 56 clock reads a second are gone: the 22 left are the input thread's
+two per wake and the handler's forced read every 30th interrupt. They took
+about 0.4% of the window in the clock code and 0.3% in system call entry;
+the timekeeping line fell by 0.6 points. At 0.003 of score a point that is
++0.002 to +0.003. The visible means differ by +0.004, which is one standard
+deviation of either image, so the score shows no more than that it did not
+fall. The minimised scores (one run each) are within the same noise. No
+Time Manager trap ran inside the scored window on either image: Speedometer
+leaves one task pending far in the future, which is the case this change
+is for. A Mac whose task fires on every tick (a period of 66 ms or less)
+reads the clock as often as before.
+
+QEMU q800 (68040, 128 MB, the same two images, function only; QEMU timings
+are not a real Mac's), `clock-probe.sh -n 60` on the console Mac with
+Speedometer waiting at its first window:
+
+| | bound on | `nomactimerbound` |
+|---|---:|---:|
+| Mac Ticks a second (nominal 60.15) | 60.19 (100.1%) | 60.17 (100.0%) |
+| kernel timer interrupts a second | 60.01 | 60.02 |
+| verdict | Ticks agree | Ticks agree |
+| 60 Hz interrupts that found an active task | 2586 | 2574 |
+| of those, clock reads | 87 | 2574 |
+| Time Manager tasks fired | 0 | 0 |
+
+Not tested: a Time Manager task that fires, inside a guest. Neither the
+Snow test nor the QEMU console Mac fired one, so the firing path (the same
+loop as before, entered after a read) is covered by the host test's model
+only. Not measured: a real Mac, a Quadra build, or an app Mac started from
+the Finder (quadra-speed.md found a task that is always overdue at the idle
+point in those; a task like that is read for on every tick, as before).
+Results: `out/030-round4/c3/`.
