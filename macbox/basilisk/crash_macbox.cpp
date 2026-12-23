@@ -360,6 +360,27 @@ static void errbox_poll(int64 now)
 	}
 }
 
+// The input thread's quiet scan (video_desk.cpp): how long it may sleep,
+// at most max_ms, before CrashPoll() has something to decide. Short while
+// the restart keys are held, a system error box or the 'not responding'
+// box is up; otherwise until the hang watchdog's deadline, so that a long
+// quiet interval delays neither a restart nor a hang box.
+int CrashQuietMs(int max_ms)
+{
+	int64 now = now_ms(), until = now + max_ms;
+	if (restart_down_ms)
+		until = restart_down_ms + RESTART_HOLD_MS;
+	if (box_up || errbox_state || (counters_ok && (ReadMacInt8(0xbff) & 0x80)))
+		until = now + 100;
+	if (hang_secs && last_progress_ms && macbox_mac_atraps() == last_progress) {
+		int64 hang = last_progress_ms + (int64)hang_secs * 1000;
+		if (hang < until)
+			until = hang;
+	}
+	int64 ms = until - now;
+	return ms < 100 ? 100 : ms > max_ms ? max_ms : (int)ms;
+}
+
 void CrashPoll(void)
 {
 	int64 now = now_ms();

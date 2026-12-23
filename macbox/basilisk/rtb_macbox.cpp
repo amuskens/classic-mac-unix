@@ -598,6 +598,7 @@ bool RtbQueueOpenDocs(const uint8 *ae, uint32 len, uint32 refcon, uint16 vref, u
 	end_frame(r->frame);
 	requests.push_back(r);
 	pthread_mutex_unlock(&rtb_lock);
+	wake_server();		// its time-out: the server may be in an untimed poll
 	return true;
 }
 
@@ -1007,6 +1008,10 @@ static bool peer_allowed(int fd, const char **why)
 	return true;
 }
 
+// MACBOX_RTB_IDLE_WAKE=1 or /etc/macbox/no-quiet-wakes: the server wakes
+// once a second even with no client and no request (before 2026-12)
+static bool idle_wake;
+
 static void *server_func(void *arg)
 {
 	while (!server_quit) {
@@ -1026,9 +1031,17 @@ static void *server_func(void *arg)
 			                (clients[i].out.empty() ? 0 : POLLOUT);
 			slot_of[n++] = i;
 		}
+		// The timed checks below need a wake only while a client is
+		// connected (CLIENT_IDLE_SECS) or a request waits for one of its
+		// time-outs; every new client, request and agent event wakes the
+		// poll at once (listen_fd, a client's socket, the wake pipe). So
+		// an unused Remote Toolbox sleeps instead of waking once a second
+		// (docs/background-wakes.md). MACBOX_RTB_IDLE_WAKE=1 or
+		// /etc/macbox/no-quiet-wakes keeps the old 1 s wake.
+		const bool timed = idle_wake || n > 2 || !requests.empty();
 		pthread_mutex_unlock(&rtb_lock);
 
-		int r = poll(pfd, n, 1000);
+		int r = poll(pfd, n, timed ? 1000 : -1);
 		if (r < 0 && errno != EINTR)
 			break;
 		time_t now = now_secs();
@@ -1315,6 +1328,8 @@ const char *RtbSocketPath(void) { return listen_fd >= 0 ? sock_path.c_str() : ""
 
 static void rtb_start(void)
 {
+	const char *iw = getenv("MACBOX_RTB_IDLE_WAKE");
+	idle_wake = (iw && strcmp(iw, "0")) || access("/etc/macbox/no-quiet-wakes", F_OK) == 0;
 	for (int i = 0; i < MAX_CLIENTS; i++)
 		clients[i].fd = -1;
 	const char *root = PrefsFindString("extfs");
@@ -1832,6 +1847,7 @@ static bool queue_desk_sync_locked(bool *queued)
 	begin_frame(r->frame, RTB_T_CLIP_SYNC, r->iid, 0);
 	end_frame(r->frame);
 	requests.push_back(r);
+	wake_server();		// its time-out: the server may be in an untimed poll
 	return true;
 }
 
