@@ -273,6 +273,10 @@ the desktop takes from this connection:
 - the clipboard, only while the window is in front and the user has
   pressed a key or a mouse button in it since it came there: reading it
   (which is what Command-V does) and setting it, as plain text only.
+  Setting it is also taken for five seconds after such a window lost the
+  front, if nobody has set the clipboard since: a copy made just before
+  a click on another window arrives a little late (the rule a Mac has,
+  [desktop.md](desktop.md), "Clipboard"). Reading has no such grace.
 
 Every other message is refused, including those the protocol gets later:
 opening a document or an application, the MacBox settings, the Dock and
@@ -289,7 +293,7 @@ may only be read.
 
 | | `deskweb` | starter | helper |
 |---|---|---|---|
-| Read files | `/usr/share/doc`; the file named on the command line, and where that is a folder of the user's own the other files in it ([Local files](#local-files)) | the helper's program, the files in `/etc`, `/dev/urandom` | `/etc/ssl/certs/ca-certificates.crt`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/urandom` |
+| Read files | `/usr/share/doc`; the file Expedition was started with (from Finder or the command line), and where that is in a folder of the user's own, that folder and all below it ([Local files](#local-files)) | the helper's program, the files in `/etc`, `/dev/urandom` | `/etc/ssl/certs/ca-certificates.crt`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/urandom` |
 | Read, make, write, replace and remove plain files | `~/Downloads/Expedition`, `~/.config/expedition` (the bookmarks) | `~/.config/expedition-cookies` | `~/.config/expedition-cookies` |
 | List a folder | no | no | no |
 | Run a program | none | the helper | none |
@@ -440,8 +444,10 @@ A file elsewhere that the user can read opens when Expedition is started
 with it: Finder does that for a `.html` or `.htm` file that is
 double-clicked (it runs `deskweb FILE`), and `deskweb FILE` in Terminal
 is the same. The name is resolved before Expedition confines itself, and
-the file is allowed for that run. The other files of its folder (the
-pictures and style sheets beside it) are allowed too if all of this holds:
+the file is allowed for that run. The folder it is in is allowed too,
+with everything in it and below it (the pictures and style sheets beside
+the file, but also every folder within that one, hidden ones included: a
+Landlock rule covers a folder and all beneath it), if all of this holds:
 
 - the folder is not the home folder or one above it (`/home`, `/`);
 - it belongs to the user, and neither the group nor others may write in
@@ -450,9 +456,12 @@ pictures and style sheets beside it) are allowed too if all of this holds:
 - no part of the name as given is a symbolic link that an ordinary user
   made (root's links are the system's layout).
 
-Otherwise only the file itself is allowed. A hidden file is not opened
-at all: if any part of its resolved path begins with a dot, no rule is
-made, whether it was named directly or through a link. That keeps
+Otherwise only the file itself is allowed. The second test means
+something only for an ordinary user, as the session's user is (the one
+`/etc/autologin` names): root owns `/etc`, so `deskweb /etc/motd` typed
+in a root shell would allow all of `/etc`. A hidden file is not opened at
+all: if any part of its resolved path begins with a dot, no rule is made,
+whether it was named directly or through a link. That keeps
 `deskweb ~/.config/expedition-cookies/cookies` and a link in a
 downloaded archive that leads to `~/.ssh` from opening anything.
 
@@ -460,7 +469,7 @@ For the places a web page is usually kept that comes to:
 
 | the file is | that window can read |
 |---|---|
-| in a folder of yours below the home folder (`~/Documents`, `~/Documents/site`, `~/Downloads`) | the file and the folder it is in |
+| in a folder of yours below the home folder (`~/Documents`, `~/Documents/site`, `~/Downloads`) | the file, and the folder it is in with all below it (opened in `~/Documents`, that is all of `~/Documents`) |
 | in the home folder itself | the file alone: its pictures and style sheets do not show, and a link to a page beside it is refused with the text above |
 | in `/tmp`, in a folder others may write in or that is not yours (a CD-ROM, a shared disk), at the top of a volume, or reached through a link you made | the file alone |
 | hidden or in a hidden folder, the Trash (`~/.Trash`) among them | nothing: the window shows the text above. Move the file out first. |
@@ -527,8 +536,11 @@ If a page takes over `deskweb` it can:
   Landlock's to refuse), but not read it;
 - draw what it likes in its one window and title it as it likes, and
   while the user is working in that window read the clipboard and replace
-  it with text of its own. Text pasted into Terminal afterwards runs as
-  the user typed it, line ends included;
+  it with text of its own. What the user pastes elsewhere afterwards is
+  then the page's text. Terminal does not run it: it turns every control
+  character in pasted text into a blank, line ends among them
+  (`terminal.c`), so the text stands on the command line until the user
+  presses Return;
 - use memory up to its limit and all the processor time it is given, and
   fill the disk through `~/Downloads/Expedition`.
 
@@ -536,7 +548,9 @@ It cannot read the cookie jar, `~/Documents`, the rest of `~/Downloads`,
 `~/.ssh`, the rest of `~/.config`, dot files in the home folder, `/etc`
 or another user's files; cannot write outside its two folders; cannot
 start a program, signal or trace a process, or make a socket; cannot
-read the clipboard or set it from the background, open a second window,
+read the clipboard from the background, nor set it there later than five
+seconds after the user left its window (and not over a newer copy);
+cannot open a second window,
 come to the front, open a document or an application through the
 desktop, or draw outside its window; and cannot read keys from, or write
 to, the terminal it was started from.
@@ -565,8 +579,7 @@ the network.
 
 Not done: a limit on processor time or on disk space; refusing private
 network addresses; confining Preview, Finder's Quick Look and the
-programs that expand archives, which open what Expedition saved; marking
-pasted text in Terminal so that a shell does not run it at once.
+programs that expand archives, which open what Expedition saved.
 
 ### Testing it
 
