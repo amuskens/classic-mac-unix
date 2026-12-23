@@ -671,20 +671,31 @@ and hold no terminal, and that the desktop logged the restricted
 connection. It reads a page with a picture from a server on the host,
 and checks that a cookie jar in the old place is moved and still sent,
 that Command-V in the address field pastes what another program copied
-and Command-C there sets the clipboard, that a server with a self-signed certificate is refused before any
-request, and that no system call was refused. Then it starts Expedition
-from a shell, keeps a bookmark, saves a page in
-`~/Downloads/Expedition`, and checks that a jar left beside the bookmarks
-by then is not taken. It opens a file in `/usr/share/doc` and the page it
+and Command-C there sets the clipboard, that a server with a self-signed
+certificate is refused before any request, and that no system call was
+refused. It clicks the Dock's Expedition tile: with no Expedition open
+that starts one, and with Terminal in front of Expedition's window it
+brings the window forward (the address typed next is fetched) and starts
+no second one, which shows that the restricted connection may still mark
+its window as Expedition's. Then it starts Expedition from a shell with
+two descriptors too many, which must be closed, keeps a bookmark, saves
+a page in `~/Downloads/Expedition`, and checks that a jar left beside
+the bookmarks by then is not taken. It opens a file in `/usr/share/doc` and the page it
 saved; is refused a file in `~/Documents`, another download in
 `~/Downloads`, `/etc/passwd`, and an address on this computer where a
 program listens (which must receive nothing, and which the helper
-reaches with `EXPEDITION_LOCAL=1`). Last it opens a file named on the
-command line in a folder of the user's (with the file beside it), one in
-`/tmp` (without the file beside it), and is refused the cookie jar named
-the same way. `--online` also reads https://example.com/ (with the helper
-alone and in the confined browser) and a Wikipedia article. Results go to
-`out/expedition`.
+reaches with `EXPEDITION_LOCAL=1`). Then it opens a file named on the
+command line in a folder of the user's (with the file beside it), one
+given by its whole path as Finder gives it, with a `#`, a blank and a
+`%` in its name, one in `/tmp` (without the file beside it), and is
+refused the cookie jar named the same way. Last it reads the desktop's
+log: the desktop must have refused the self-test's messages and closed
+the connection that kept sending them, and must have refused nothing,
+the clipboard included, to any of the Expeditions that were run.
+`--online` also reads https://example.com/ (with the helper alone and in
+the confined browser) and a Wikipedia article. Results go to
+`out/expedition`. Finder itself is not driven: the test starts `deskweb`
+with a path as Finder does.
 
 `--no-landlock` boots the same kernel with `lsm=capability` instead, and
 checks that the helper and Expedition fetch nothing and say why, that
@@ -695,22 +706,24 @@ checks that the helper and Expedition fetch nothing and say why, that
 ## Measured
 
 On 23 December 2026, QEMU Quadra 800 with 64 MB, 640x480 in 256 colours,
-Linux 6.18.68 with Landlock version 7: all 48 steps passed with
+Linux 6.18.68 with Landlock version 7: all 56 steps passed with
 `--online`, and all 10 with `--no-landlock`. The self-tests passed whole
 (67 lines for `deskweb`, 35 for the helper), with each layer alone, and
-against the desktop (39 lines). No system call was refused while
-browsing. `deskweb` used 1.8 MB of resident memory with the test page and
+against the desktop (41 lines). No system call was refused while
+browsing, and the desktop refused nothing to the seven Expeditions the
+test ran. `deskweb` used 1.8 MB of resident memory with the test page and
 its picture and 5.7 MB with the Wikipedia article "Mac (computer)" and
 its pictures; the starter showed 0.8 MB, nearly all of it pages it shares
 with `deskweb`. With the page budget of this machine `deskweb` had 2.9 MB
 mapped and an address space limit of 30.9 MB; the starter 2.6 MB and
-18.6 MB. In the m68k `desk` the browser's code is about 113 KB, of which
-the confinement and its self-tests are 23 KB; the helper is 838 KB.
+18.6 MB. In the m68k `desk` the browser's code is about 118 KB, of which
+the confinement and its self-tests are 24 KB; the helper is 838 KB.
 
 What confining costs, in QEMU only: `deskweb` and its starter confined
-themselves in 8 ms and the helper in 1 ms; ten fetches of the test page
-by the helper took 0.18 s confined and 0.17 s with
-`EXPEDITION_NOSANDBOX=1`, one run each. Every system call of a confined
+themselves in 11 ms and the helper in 1 ms; ten fetches of the test page
+by the helper took 0.19 s confined and 0.14 s with
+`EXPEDITION_NOSANDBOX=1`, one run each (an earlier run of the same code
+gave 8 ms, 0.18 s and 0.17 s: the emulator's clock is coarse). Every system call of a confined
 process also runs its filter, or is answered from the kernel's cache for
 calls that are simply allowed ([sandbox.md](sandbox.md) 2.3); that cost
 was not measured apart.

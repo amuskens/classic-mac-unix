@@ -14,12 +14,16 @@ Expedition confines itself (docs/expedition.md, "Confinement"). The test
 first asks the kernel for Landlock and seccomp, then runs the self-tests
 of deskweb and of the helper as the logged-in user, with both layers and
 with each alone, and asks the running desktop what it still takes from a
-connection that restricted itself. After the pages above it starts
-Expedition a second time from the shell, with its standard error in a
-file, and checks that a bookmark is kept, a page is saved in Expedition's
-own folder, a local file opens only where it may, an address on this
-computer is refused, the limits are set, and that no system call was
-refused on the way.
+connection that restricted itself. After the pages above it clicks the
+Dock's Expedition tile (which must start Expedition, and bring its window
+forward when there is one), then starts Expedition again from the shell,
+with its standard error in a file, and checks that a bookmark is kept, a
+page is saved in Expedition's own folder, a local file opens only where it
+may (also one named by its whole path, as Finder starts Expedition for a
+page that is double-clicked), an address on this computer is refused, the
+limits are set, descriptors it was handed are closed, and that no system
+call was refused on the way. Last it reads the desktop's log: nothing may
+have been refused to Expedition's restricted connection.
 
 --no-landlock runs another test in place of all that: the same kernel is
 booted with Landlock switched off (lsm=capability), and Expedition must
@@ -470,6 +474,20 @@ try:
     said = d.sh(f"cat {err}")
     d.note(said)
     d.step("no system call was refused while browsing", "refused system call" not in said, said.strip()[:300])
+    # The desktop's side of the same question: through all of the above
+    # Expedition asked for nothing that its restricted connection refuses,
+    # the clipboard included. (The self-test did, under its own name, which
+    # shows that the log has such lines to find.)
+    desk_log = "/run/desk/desk.log"
+    counts = d.sh(f"grep -c -E 'client Expedition \\(pid [0-9]+\\) restricted its connection' {desk_log}; "
+                  f"grep -c -E '(refused|closed) .*Expedition \\(pid' {desk_log}; "
+                  f"grep -c -E 'refused message [0-9]+ from confine-test \\(pid' {desk_log}; "
+                  f"grep -c -E 'closed the connection of confine-test \\(pid' {desk_log}").split()
+    d.note(d.sh(f"grep -E 'refused|closed the connection|restricted its connection' {desk_log} | tail -60"))
+    d.step("the desktop's log shows what it refused the self-test, and that it closed the connection that kept asking",
+           len(counts) == 4 and int(counts[2]) > 20 and counts[3] == "1", " ".join(counts))
+    d.step("the desktop refused nothing that Expedition asked while browsing",
+           len(counts) == 4 and int(counts[0]) >= 6 and counts[1] == "0", f"{counts[0] if counts else '?'} connections, {counts[1] if len(counts) > 1 else '?'} refusals")
 
     # What confining costs one fetch, in this emulator: ten fetches each way.
     for name, env in (("confined", ""), ("unconfined", "EXPEDITION_NOSANDBOX=1 ")):
