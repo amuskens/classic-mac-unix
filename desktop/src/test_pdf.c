@@ -362,6 +362,51 @@ static void negative_object_numbers(void)
 	free(copy);
 }
 
+static uint32_t adler32(const uint8_t *p, size_t n)
+{
+	uint32_t a = 1, b = 0;
+	for (size_t i = 0; i < n; i++) a = (a + p[i]) % 65521, b = (b + a) % 65521;
+	return b << 16 | a;
+}
+
+/* A page whose contents are stored with a PNG predictor over rows of
+ * `columns` 32-colour, 16-bit pixels. The reader keeps two rows of that
+ * size; a million columns are 64 MB each, whatever memory the reader was
+ * allowed, and it cleared and copied all of them. Such a stream is now
+ * refused, which leaves the page white; the same data in rows it can
+ * afford paints the page red. */
+static void predictor_rows(int columns, int want)
+{
+	const char *name = columns > 1000 ? "predictor rows of 64 MB" : "predictor rows";
+	static Mk m;
+	uint8_t *copy, z[64];
+	Pic p;
+	memset(&m, 0, sizeof m);
+	/* zlib: one stored block. The row is its filter byte (0: none) and
+	 * then the page's contents, cut short, which reads as blanks. */
+	int len = sizeof red, n = 0;
+	z[n++] = 0x78, z[n++] = 0x01, z[n++] = 1;
+	z[n++] = len, z[n++] = len >> 8, z[n++] = ~len, z[n++] = ~len >> 8;
+	z[n++] = 0;
+	memcpy(z + n, red, len - 1);
+	n += len - 1;
+	uint32_t sum = adler32(z + 7, len);
+	z[n++] = sum >> 24, z[n++] = sum >> 16, z[n++] = sum >> 8, z[n++] = sum;
+	mk(&m, "%%PDF-1.4\n1 0 obj\n%s\nendobj\n2 0 obj\n%s\nendobj\n", page_tree, pages);
+	mk(&m, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>\nendobj\n");
+	mk(&m, "4 0 obj\n<< /Length %d /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns %d /Colors 32 /BitsPerComponent 16 >> >>\nstream\n", n, columns);
+	memcpy(m.d + m.n, z, n);
+	m.n += n;
+	mk(&m, "\nendstream\nendobj\n");
+	Pdf *pdf = mk_open(&m, &copy, name);
+	if (pdf && !page_of(pdf, name, 0, 0, &p, NULL)) {
+		AT(&p, 50, 50, want);
+		pic_free(&p);
+	}
+	pdf_close(pdf);
+	free(copy);
+}
+
 static void shot(const Preview *p, const char *name)
 {
 	if (!shots) return;
@@ -489,6 +534,8 @@ int main(int argc, char **argv)
 	damage();
 	nested_object_streams();
 	negative_object_numbers();
+	predictor_rows(100, RED);
+	predictor_rows(1000000, WHITE);
 	viewer();
 	printf("test_pdf: %d failures\n", failures);
 	return failures != 0;

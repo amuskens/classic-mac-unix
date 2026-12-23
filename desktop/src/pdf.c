@@ -643,6 +643,10 @@ int pdf_stream_open(Pdf *pdf, const PdfObj *o, PdfStream *s)
 			if (s->predictor == 2 && bpc != 8) s->predictor = 1;
 			s->rowbytes = (colors * bpc * columns + 7) / 8;
 			s->bpp = (colors * bpc + 7) / 8;
+			/* Two rows are kept and gone over whole for each row read:
+			 * they come out of the reader's allowance, a quarter each
+			 * at most, not out of whatever the file asks (64 MB). */
+			if (s->predictor > 1 && s->rowbytes > pdf->max_work / 4) goto fail;
 			if (s->predictor > 1 && (!(s->row = calloc(1, s->rowbytes)) || !(s->prev = calloc(1, s->rowbytes)))) goto fail;
 		}
 		if (last) break;
