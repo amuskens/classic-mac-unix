@@ -11,11 +11,12 @@
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
+#include "bounds.h"
 #include "inflate.h"
 #include "lzw.h"
 #include "pdf.h"
 
-enum { MAX_OBJECTS = 2000000, MAX_DEPTH = 24 };
+enum { MAX_OBJECTS = 2000000, MAX_DEPTH = 24, MAX_WORK = 1 << 30 };
 
 typedef struct {
 	uint32_t off;		/* in the file, or the number of the object stream */
@@ -298,10 +299,11 @@ static int grow(Pdf *pdf, int n)
 	return 0;
 }
 
-/* The newest section of the table is read first and wins. */
-static void set(Pdf *pdf, int num, int type, uint32_t off, int idx, int force)
+/* The newest section of the table is read first and wins. num is a
+ * number from the file, or the sum of two. */
+static void set(Pdf *pdf, int64_t num, int type, uint32_t off, int idx, int force)
 {
-	if (num < 0 || grow(pdf, num + 1)) return;
+	if (num < 0 || num >= MAX_OBJECTS || grow(pdf, (int)num + 1)) return;
 	if (pdf->x[num].type && !force) return;
 	pdf->x[num].type = type;
 	pdf->x[num].off = off;
@@ -394,7 +396,7 @@ static int load(Pdf *pdf, int num, PdfObj *o)
 				if (!(p = pdf_token(p, end, &a)) || !(p = pdf_token(p, end, &b))) break;
 				if (a.type != P_INT || b.type != P_INT) break;
 				if (a.num != num || (i != x->idx && x->idx != 0xffff)) continue;
-				if (b.num >= 0 && (size_t)os->first + b.num < os->n)
+				if (b.num >= 0 && (size_t)b.num < os->n - os->first)
 					ok = pdf_token(os->buf + os->first + b.num, os->buf + os->n, o) != NULL;
 				break;
 			}
@@ -426,7 +428,9 @@ static uint8_t *read_all(PdfStream *s, size_t *n, size_t max)
 		got += r;
 		if (got >= max) break;
 		if (got == cap) {
-			uint8_t *more = realloc(buf, cap *= 2);
+			/* No further than max: twice a large size wraps to nothing. */
+			cap = cap > max / 2 ? max : cap * 2;
+			uint8_t *more = realloc(buf, cap);
 			if (!more) break;
 			buf = more;
 		}
@@ -438,8 +442,9 @@ static uint8_t *read_all(PdfStream *s, size_t *n, size_t max)
 /* The filters that are small enough to undo in one go. */
 static uint8_t *unwrap(int id, const uint8_t *in, size_t n, size_t *outn, size_t max)
 {
-	size_t cap = id == 3 ? n / 5 * 4 + 8 : id == 4 ? n / 2 + 2 : n * 2 + 256, got = 0;
-	if (cap > max + 256) cap = max + 256;
+	/* max is at most MAX_WORK, so nothing here can wrap. */
+	size_t lim = max + 256, cap = id == 3 ? n / 5 * 4 + 8 : id == 4 ? n / 2 + 2 : n < lim ? n * 2 + 256 : lim, got = 0;
+	if (cap > lim) cap = lim;
 	uint8_t *out = malloc(cap);
 	if (!out) return NULL;
 	if (id == 3) {		/* ASCII85 */
@@ -485,7 +490,7 @@ static uint8_t *unwrap(int id, const uint8_t *in, size_t n, size_t *outn, size_t
 			int c = in[i++], run = c < 128 ? c + 1 : 257 - c;
 			if (got + run > max) break;
 			if (got + run > cap) {
-				cap = cap * 2 < max + 256 ? cap * 2 : max + 256;
+				cap = cap * 2 < lim ? cap * 2 : lim;
 				uint8_t *more = realloc(out, cap);
 				if (!more) break;
 				out = more;
@@ -724,7 +729,7 @@ static long read_xref(Pdf *pdf, size_t off)
 			for (int i = 0; i < b.num; i++) {
 				if (!(p = pdf_token(p, end, &o)) || !(p = pdf_token(p, end, &v)) || !(p = pdf_token(p, end, &c))) return -1;
 				if (o.type != P_INT || c.type != P_OP) return -1;
-				set(pdf, a.num + i, *c.p == 'n' ? 1 : 3, o.num, 0, 0);
+				set(pdf, (int64_t)a.num + i, *c.p == 'n' ? 1 : 3, o.num, 0, 0);
 			}
 		}
 		if (!pdf_token(p, end, &o) || o.type != P_DICT) return -1;
@@ -754,10 +759,10 @@ static long read_xref(Pdf *pdf, size_t off)
 			count = pdf_int(&v);
 		} else if (section)
 			break;
-		for (int i = 0; i < count && (size_t)(q - buf) + step <= n; i++, q += step) {
+		for (int i = 0; i < count && span_ok(q - buf, step, n); i++, q += step) {
 			int type = w[0] ? be(q, w[0]) : 1;
 			uint32_t f2 = be(q + w[0] + (w[1] > 4 ? w[1] - 4 : 0), w[1] > 4 ? 4 : w[1]), f3 = be(q + w[0] + w[1], w[2]);
-			set(pdf, first + i, type == 1 ? 1 : type == 2 ? 2 : 3, f2, type == 2 && f3 < 0xffff ? f3 : 0xffff, 0);
+			set(pdf, (int64_t)first + i, type == 1 ? 1 : type == 2 ? 2 : 3, f2, type == 2 && f3 < 0xffff ? f3 : 0xffff, 0);
 		}
 	}
 	free(buf);
@@ -798,8 +803,10 @@ static void rebuild(Pdf *pdf)
 			if (!os) continue;
 			const uint8_t *p = os->buf, *end = os->buf + os->first;
 			PdfObj a, b;
+			/* The numbers are the file's: one below zero is no place in
+			 * the table to look at. */
 			while ((p = pdf_token(p, end, &a)) && (p = pdf_token(p, end, &b)) && a.type == P_INT && b.type == P_INT)
-				if (a.num >= count || !pdf->x[a.num].type) set(pdf, a.num, 2, num, 0xffff, 0);
+				if (a.num >= 0 && (a.num >= count || !pdf->x[a.num].type)) set(pdf, a.num, 2, num, 0xffff, 0);
 		}
 	}
 	for (const uint8_t *t = d; (t = memmem(t, d + n - t, "trailer", 7)); t += 7)
@@ -955,7 +962,8 @@ Pdf *pdf_open(const uint8_t *d, size_t n, long max_work, const char **err)
 	if (!pdf) return NULL;
 	pdf->d = d;
 	pdf->n = n;
-	pdf->max_work = max_work < (256L << 10) ? 256L << 10 : max_work;
+	/* At most a gigabyte, so that sizes worked out from it fit 32 bits. */
+	pdf->max_work = max_work < (256L << 10) ? 256L << 10 : max_work > MAX_WORK ? MAX_WORK : max_work;
 	if (grow(pdf, 1)) goto fail;
 	pdf->nx = 0;
 	/* The table is found from the end of the file. */

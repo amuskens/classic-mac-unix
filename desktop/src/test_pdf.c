@@ -345,6 +345,23 @@ static void nested_object_streams(void)
 	free(copy);
 }
 
+/* A file with no table, so that every "n g obj" is looked for, and an
+ * object stream that lists objects with negative numbers. Those were
+ * looked up in the table before its start. */
+static void negative_object_numbers(void)
+{
+	const char *name = "negative object numbers";
+	static Mk m;
+	uint8_t *copy;
+	memset(&m, 0, sizeof m);
+	mk(&m, "%%PDF-1.5\n1 0 obj\n%s\nendobj\n2 0 obj\n%s\nendobj\n", page_tree, pages);
+	mk(&m, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n");
+	mk(&m, "4 0 obj\n<< /Type /ObjStm /N 3 /First 24 /Length 28 >>\nstream\n-3 0 -1000000000 0 9 0   null\nendstream\nendobj\n");
+	Pdf *pdf = mk_open(&m, &copy, name);
+	pdf_close(pdf);
+	free(copy);
+}
+
 static void shot(const Preview *p, const char *name)
 {
 	if (!shots) return;
@@ -471,6 +488,7 @@ int main(int argc, char **argv)
 	refused();
 	damage();
 	nested_object_streams();
+	negative_object_numbers();
 	viewer();
 	printf("test_pdf: %d failures\n", failures);
 	return failures != 0;

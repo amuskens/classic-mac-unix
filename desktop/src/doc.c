@@ -7,6 +7,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include "bounds.h"
 #include "doc.h"
 #include "inflate.h"
 
@@ -452,7 +453,9 @@ static int ole_read(OleStream *st, uint32_t off, uint32_t len, uint8_t *out)
 		}
 		for (; st->at < idx; st->at++) {
 			if (st->mini) {
-				if ((size_t)st->sector * 4 + 4 > o->minifat_n) return -1;
+				/* The sector number is the file's: times 4 it need
+				 * not fit 32 bits. */
+				if (!slot_ok(st->sector, 4, o->minifat_n)) return -1;
 				st->sector = le32(o->minifat + (size_t)st->sector * 4);
 			} else {
 				if (!ole_sector(o, st->sector)) return -1;
@@ -461,7 +464,7 @@ static int ole_read(OleStream *st, uint32_t off, uint32_t len, uint8_t *out)
 		}
 		const uint8_t *p;
 		if (st->mini) {
-			if (((uint64_t)st->sector + 1) * 64 > o->mini_n) return -1;
+			if (!slot_ok(st->sector, 64, o->mini_n)) return -1;
 			p = o->mini + (size_t)st->sector * 64;
 		} else if (!(p = ole_sector(o, st->sector)))
 			return -1;
@@ -567,7 +570,7 @@ static int word_load(const uint8_t *d, size_t n, Doc *doc)
 		if (!old) goto out;
 		for (uint32_t done = 0; done < count && !doc->partial;) {
 			uint32_t take = count - done < sizeof buf ? count - done : sizeof buf;
-			if (ole_read(&main, fc + done, take, buf)) {
+			if (fc > 0x7fffffff - done || ole_read(&main, fc + done, take, buf)) {
 				doc->partial = 1;
 				break;
 			}
@@ -580,8 +583,8 @@ static int word_load(const uint8_t *d, size_t n, Doc *doc)
 	if (lcb_clx > table.size || lcb_clx > (8u << 20) || !(clx = malloc(lcb_clx)) || ole_read(&table, fc_clx, lcb_clx, clx)) goto out;
 	/* Skip the property runs before the piece table. */
 	uint32_t i = 0;
-	while (i + 3 <= lcb_clx && clx[i] == 1) i += 3 + le16(clx + i + 1);
-	if (i + 5 > lcb_clx || clx[i] != 2) goto out;
+	while (span_ok(i, 3, lcb_clx) && clx[i] == 1) i += 3 + le16(clx + i + 1);
+	if (!span_ok(i, 5, lcb_clx) || clx[i] != 2) goto out;
 	uint32_t len = le32(clx + i + 1);
 	const uint8_t *plc = clx + i + 5;
 	if (len > lcb_clx - i - 5 || len < 16) goto out;
@@ -630,18 +633,21 @@ static uint8_t *zip_member(const uint8_t *d, size_t n, const char *name, size_t 
 	size_t at = le32(d + end + 16);
 	unsigned count = le16(d + end + 10);
 	for (unsigned i = 0; i < count; i++) {
-		if (at > n || n - at < 46 || le32(d + at) != 0x02014b50) return NULL;
+		if (!span_ok(at, 46, n) || le32(d + at) != 0x02014b50) return NULL;
 		unsigned method = le16(d + at + 10), nlen = le16(d + at + 28);
 		size_t packed = le32(d + at + 20), whole = le32(d + at + 24), local = le32(d + at + 42);
-		size_t next = at + 46 + nlen + le16(d + at + 30) + le16(d + at + 32);
-		if (next > n) return NULL;
+		size_t entry = 46 + nlen + le16(d + at + 30) + le16(d + at + 32);
+		if (!span_ok(at, entry, n)) return NULL;
+		size_t next = at + entry;
 		if (nlen != len || memcmp(d + at + 46, name, len)) {
 			at = next;
 			continue;
 		}
-		if (local > n || n - local < 30 || le32(d + local) != 0x04034b50) return NULL;
-		size_t data = local + 30 + le16(d + local + 26) + le16(d + local + 28);
-		if (data > n || packed > n - data || (method != 0 && method != 8)) return NULL;
+		if (!span_ok(local, 30, n) || le32(d + local) != 0x04034b50) return NULL;
+		size_t head = 30 + le16(d + local + 26) + le16(d + local + 28);
+		if (!span_ok(local, head, n)) return NULL;
+		size_t data = local + head;
+		if (!span_ok(data, packed, n) || (method != 0 && method != 8)) return NULL;
 		if (method == 0) whole = packed;
 		size_t want = whole < max ? whole : max;
 		uint8_t *out = malloc(want + 1);
@@ -899,7 +905,8 @@ void doc_free(Doc *doc)
 int doc_load(int kind, const uint8_t *d, size_t n, long max_text, long max_work, Doc *doc)
 {
 	memset(doc, 0, sizeof *doc);
-	doc->max = max_text < 256 ? 256 : max_text;
+	/* At most a gigabyte, so that the text's buffer can double. */
+	doc->max = max_text < 256 ? 256 : max_text > (1L << 30) ? 1L << 30 : max_text;
 	doc->blank = 3;		/* no empty lines before the text */
 	if (max_work < 65536) max_work = 65536;
 	int ret;

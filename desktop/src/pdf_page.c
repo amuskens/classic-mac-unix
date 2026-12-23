@@ -752,7 +752,7 @@ static const uint16_t times_w[95] = {
 static int has(const PdfObj *name, const char *part)
 {
 	size_t n = strlen(part);
-	for (const uint8_t *p = name->p; name->type == P_NAME && p + n <= name->end; p++)
+	for (const uint8_t *p = name->p; name->type == P_NAME && (size_t)(name->end - p) >= n; p++)
 		if (!memcmp(p, part, n)) return 1;
 	return 0;
 }
@@ -1117,11 +1117,11 @@ static const uint8_t *inline_image(Ctx *c, const uint8_t *p, const uint8_t *end,
 		uint64_t len = ((uint64_t)(w > 0 ? w : 0) * sp.n * (bpc > 0 && bpc <= 16 ? bpc : 1) + 7) / 8 * (h > 0 ? h : 0);
 		if (len < (uint64_t)(end - q)) e = q + len;
 	}
-	for (; e + 2 <= end; e++)
+	for (; end - e >= 2; e++)
 		if (e[0] == 'E' && e[1] == 'I' && (e == q || e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t' || e == img.data) &&
-		    (e + 2 == end || e[2] == '\n' || e[2] == '\r' || e[2] == ' ' || e[2] == '\t'))
+		    (end - e == 2 || e[2] == '\n' || e[2] == '\r' || e[2] == ' ' || e[2] == '\t'))
 			break;
-	if (e + 2 > end) return end;
+	if (end - e < 2) return end;
 	img.data_end = e;
 	draw_image(c, res, &img);
 	return e + 2;
