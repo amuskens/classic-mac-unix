@@ -1,0 +1,32 @@
+# /etc/Muttrc for Copland OS (docs/mail.md). Put your own settings in ~/.muttrc.
+# The Terminal is a single-byte, xterm-like terminal that maps UTF-8 to Mac
+# Roman; plain ASCII keeps the display clean (other characters show as ?).
+set charset = "us-ascii"
+set send_charset = "us-ascii:iso-8859-1:utf-8"
+set assumed_charset = "iso-8859-1"
+# Mutt built with OpenSSL has no ssl_ca_certificates_file (that is GnuTLS's
+# variable). OpenSSL reads the trusted authorities from SSL_CERT_FILE.
+setenv SSL_CERT_FILE "/etc/ssl/certs/ca-certificates.crt"
+set ssl_starttls = yes
+set ssl_force_tls = yes
+set editor = "nano"
+set pager = "builtin"
+set pager_index_lines = 6
+set pager_context = 2
+set tmpdir = "/tmp"
+set spoolfile = "/var/mail/$USER"
+set mbox_type = mbox
+set sleep_time = 0
+set timeout = 30
+set mail_check = 60
+set sort = threads
+set sort_aux = reverse-last-date-received
+set mark_old = no
+set markers = no
+set wait_key = no
+set delete = ask-yes
+set include = yes
+set fast_reply = yes
+set help = yes
+ignore *
+unignore From: To: Cc: Date: Subject: Reply-To:

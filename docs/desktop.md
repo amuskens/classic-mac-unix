@@ -165,6 +165,8 @@ C structs, no parsing. The pixels never travel through the socket.
 | `TITLE`, `DESTROY`, `SELECT` | | | |
 | `PALETTE` window, first, count, RGB | | | |
 | `CLIP_SET` flavours, `CLIP_GET`, `CLIP_WANT` | | `CLIP` generation, flavours | or `ERROR` |
+| `SHAPE` rectangles, serial (app Macs) | | | |
+| `SYNC_WANT` (app Macs) | | `SYNC` **+ memfd** of one page | |
 
 * **Buffers.** The server creates each window's buffer with
   `memfd_create(MFD_ALLOW_SEALING)`, sizes it, seals it against shrinking and
@@ -176,6 +178,10 @@ C structs, no parsing. The pixels never travel through the socket.
   never says where it drew). `DESK_WF_RAW`: input as raw evdev key codes and an
   absolute pointer position while the window is active, and no desktop cursor
   over it (the Mac draws its own). `DESK_WF_NOCLOSE`: no close box.
+  `DESK_WF_TERMINAL` and `DESK_WF_BROWSER` put the window under the Dock's
+  Terminal or Expedition tile, whatever its title. Each goes with
+  `DESK_WF_ZOOM`, with or without `DESK_WF_GROW`, and nothing else: with
+  any other flag the window is neither zoomable nor under the tile.
 * **Input routing.** Keys go to the front window. A click in a background
   window only brings it forward (System 7's first click). A click in the front
   window's content goes to its client, with moves until the button is
@@ -315,6 +321,19 @@ of the processor instead of 0.57. That would take it from 0.49 to about
 most about 5%. `DESK_DISPLAY_SHARE=N` sets the share in percent (0 or
 100 turns it off). `/etc/desk/no-display-share` turns it off. desk reads
 both at the same times as the quiet front switch.
+
+**Changed rectangles.** A poll used to present the bounding rectangle of
+everything it changed. On a screen that desk keeps in a shadow (1, 2 and
+4 bits, such as the SE/30's) presenting converts every pixel of that
+rectangle, so two small changes far apart made desk convert all the
+unchanged rows between them. In Snow one poll changed 6,096 pixels and
+presented 90,916. Spacing polls further apart, as the display share does,
+gathers changes from more places and makes this worse. A poll now keeps up
+to six rectangles (`note_change` in `wm.c`): each changed row joins the
+rectangle it extends with at most 2,048 pixels of unchanged area, or
+starts a new one, and each is presented on its own. The large-change count
+that ends quiet polling still uses the bounding rectangle, so when desk
+polls is unchanged.
 
 **Write-only copies.** On an 8-bit frame buffer the desktop draws into
 video memory itself (`wm_direct_fb`). On the 68040 that memory is mapped
@@ -542,7 +561,8 @@ Mac and ordinary `macbox-run` instances keep their full screens in windows.
 * **Geometry.** The macbox input thread samples the System 7 WindowList,
   each visible WindowRecord's structure region and the Menu Manager's
   MBSaveLoc stack. It sends a `DESK_SHAPE` packet only when the set
-  changes. Each packet holds up to 32 rectangles in screen coordinates.
+  changes, and the Mac thread sends one as soon as a window moves or
+  closes (below). Each packet holds up to 32 rectangles in screen coordinates.
   The server clips every rectangle to the shared buffer and keeps
   the top 20 rows for the bar. Painting, polling and hit testing use the
   same visible areas. Transparent gaps expose the windows underneath.
@@ -560,6 +580,70 @@ Mac and ordinary `macbox-run` instances keep their full screens in windows.
   integration was tested with System 7.5.3 and SimpleText. For a program
   that needs the whole guest desktop, boot with
   `MACBOX_DESKTOP_FRAMED=1` on the Linux kernel command line.
+
+### Window moves and closes
+
+The Mac moves, closes, shows, hides and reorders its windows itself. Its
+screen shows the result before the desktop has the new shape: inside
+`MoveWindow` or `CloseWindow` the old place is already painted with the
+Mac's desktop pattern. A poll in between copied those pixels inside the
+old rectangle, so a strip of the System 7 desktop showed in the window
+for a moment before it moved or went away. Copland Classic's app had the
+same fault and has the same fix.
+
+* **macbox** (`macbox/basilisk/wm_sync_macbox.cpp`) writes a stub for
+  `MoveWindow`, `SizeWindow`, `ZoomWindow`, `ShowWindow`, `HideWindow`,
+  `SelectWindow`, `BringToFront`, `SendBehind`, `CloseWindow` and
+  `DisposeWindow` into the Toolbox trap table, once the Finder has been in
+  front; `ShowHide` too where its entry is the routine's own (in System
+  7.5.3 it is not, and the log says so). The stub runs an EMUL_OP ($71F8), the
+  original call, then another ($71F9). The ROM's `DragWindow` calls
+  `MoveWindow` through the trap table and the Finder's close box goes
+  through `HideWindow` and `DisposeWindow`, so drags and closes are
+  covered (seen in Copland Classic's engine with the same stubs and the
+  Quadra ROM; the first calls of each are logged as `window sync:`).
+* **The sync page.** An app Mac asks for it with `DESK_SYNC_WANT`; the
+  server answers `DESK_SYNC` with a sealed one-page memfd, which it maps
+  read-only and macbox read/write (`struct desk_wm_sync`). `busy` is set
+  while the Mac is inside one of these calls. When the outermost call
+  returns, the Mac thread sends the shape at once (the input thread does
+  not sample during the call), writing its serial to `shape` first, and
+  then clears `busy`.
+* **An empty window list.** A call that empties the target's window list
+  is often followed by the next window from a call that is not patched:
+  an installer's `DisposeDialog` and then `GetNewDialog`, a splash screen
+  that hands over to the main window, `HideWindow` and `ShowWindow` on an
+  application's only window. So the empty shape still waits the usual 12
+  ticks (60 for an installer) before it is sent, and meanwhile `busy` is
+  `DESK_WM_GAP` (2): the desktop keeps the old window's pixels instead of
+  showing its desktop, the dock and a focus change for a moment. The
+  next window's shape, or the empty one after the wait, ends it.
+* **The desktop** (`wm_app_hold` in `wm.c`) does not poll an app Mac's
+  window while `busy` is set or its last `DESK_SHAPE` has another serial
+  than `shape`; it looks again 10 ms later. The shape's own repaint then
+  shows the old place as the Copland desktop and the new one from the
+  buffer, and polling resumes. After 150 ms (`WM_HOLD_MS`) in one call,
+  or 1.5 s (`WM_GAP_MS`) with `DESK_WM_GAP`, the window is polled anyway,
+  so a Mac stuck in a window definition still updates. The desktop's log
+  says how many polls it held when the window closes.
+* **A poll that overlaps a call.** The Mac runs while the desktop copies
+  (on a 68k, where both share one processor, it can preempt the desktop
+  in the middle of a poll). The desktop reads `busy` and `shape` before a
+  poll and again after it; if the Mac entered a call or sent a shape
+  meanwhile, the rows just copied may show its desktop inside the old
+  shape. They stay until the call's shape comes, which then repaints the
+  whole window from the buffer instead of only the rectangles that
+  changed. The log counts these polls.
+
+`MACBOX_WM_SYNC=off` leaves the traps alone. Limits: the desktop keeps no
+copy of the Mac's pixels, so only polling waits; another repaint of the
+window's area during the hold (a menu closing over it) reads the buffer
+as it is. A window moved by an application's own code, without these
+traps, goes the old way. A patch below the stub that checks its caller's
+address sees the stub instead. Each patched call costs two EMUL_OPs (two
+illegal-instruction traps on a real 68k), not measured yet. Tested with
+the desktop's host tests (`make -C desktop test`) and, for the stubs,
+with Copland Classic's engine; not yet in QEMU or on a real Mac.
 
 **Closing.** The console Mac's window ("Mac OS", from `macbox-start`) has no
 close box. The windows of `macbox-run`'s Macs have one, and it asks Mac OS
@@ -741,8 +825,51 @@ side in `rtb_macbox.cpp` (`RtbDeskClip*`) and `video_desk.cpp`.
   **Edit > Show Clipboard** opens a window with the clipboard's text (the
   desktop's font is ASCII: other characters show as `?`), updated when the
   clipboard changes. Only clients with clipboard commands show them.
+* **A restricted client** (below) sets the clipboard under the Mac's
+  rule, and only one `TEXT` flavour (anything else gets
+  `EPROTONOSUPPORT`). It reads it with `CLIP_GET` only while its window is
+  in front and the user has pressed a key or a mouse button there since
+  it came to the front; otherwise it gets `EPERM`. It is not sent the
+  clipboard on activation.
 * `MACBOX_DESKTOP_CLIPBOARD=off` in macbox's environment keeps a Mac out
   of the shared clipboard.
+
+### Restricted clients
+
+The desktop runs as root and takes every client of the session's user at
+its word. A program that reads what strangers send can give most of that
+up: `DESK_RESTRICT` (a bare header; `desk_restrict()` in `deskc.c`) holds
+for the rest of the connection and cannot be taken back. Expedition sends
+it before it opens its window ([expedition.md](expedition.md),
+"Confinement"). The rules are in `desktop/src/restrict.h` (host test
+`test_clip.c`). After it the connection may:
+
+* open one window in its lifetime, with a frame and a title bar and only
+  the flags `ZOOM`, `GROW`, `TERMINAL` and `BROWSER` (the last two say
+  which Dock tile the window belongs to). So it has no raw input, no
+  polled buffer, no shape (an app Mac's frameless rectangles), no desktop
+  or Finder role, no Space of its own, and no second window that comes to
+  the front by itself;
+* send `DAMAGE`, `TITLE`, `EDIT` and `DESTROY` for that window;
+* use the clipboard as above.
+
+Every other message gets `ERROR` with `EPERM` and is logged: `OPEN`,
+`SELECT`, `SHAPE`, `PREVIEW`, `PALETTE`, `BOX_SETTINGS`, `BOX_ROUTE`, the
+panel, Dock and recent-item messages, the file dialog messages,
+`SYNC_WANT`, `DIRECT_STATE`, a second `HELLO`, and any type added later.
+The check is made on the message's type before anything else of it is
+read.
+
+A restricted client's own code sends none of these, so one that does has
+been taken over. After eight refused messages (`DESK_RESTRICT_REFUSALS`;
+a window it may not have counts too) the desktop answers the last one,
+closes the connection and removes the window, and logs that once. The log
+is in `/run`, which is memory, and without this a client could fill it.
+The clipboard's refusals do not count: they depend on timing (the window
+had just lost the front, too many sets in a second) and can meet a client
+that does nothing wrong. Of those the desktop logs the first five and
+then the 100th, the 1000th and so on, at most thirteen lines for one
+connection.
 
 ## 6. Monochrome and reduced palettes
 
@@ -1104,8 +1231,8 @@ Select a document and press **Command-I**. Choose **Open with** and
 **Save** to change the default for all files of the indicated type.
 Choose **Automatic** to clear that choice. Escape or Cancel leaves the
 previous choice in effect. The menu includes the native read-only Text
-Viewer and [Preview](preview.md), installed Mac applications and
-application aliases in Applications.
+Viewer, [Preview](preview.md) and [Expedition](expedition.md), installed
+Mac applications and application aliases in Applications.
 Some classic programs do not accept Open Documents Apple events.
 
 Finder stores choices in the user's `~/.finder-open` directory. A classic
@@ -1121,7 +1248,15 @@ Archives, disk images and applications retain their own launch actions.
   reports a missing player and lets you select another one in Get Info.
 * Shared text documents (`TEXT`, `.txt`, `.text`) normally use SimpleText.
   Pictures, word processor documents and PDFs that [Preview](preview.md)
-  can read open in Preview, whatever their size. Other small files open in Text Viewer, which shows the
+  can read open in Preview, whatever their size. Web pages (`.html` and
+  `.htm` files with no Mac type) open in [Expedition](expedition.md),
+  whatever their size; their kind is HTML document. Expedition is confined
+  and reads that file and, in most places, the folder it is in, but no
+  hidden file and nothing from the Trash
+  ([expedition.md](expedition.md), "Local files"). A Mac `TEXT` file stays
+  text whatever its name: a page saved on a classic Mac is usually MacRoman
+  with CR line ends, which Expedition does not read, so it opens like other
+  `TEXT` files. Other small files open in Text Viewer, which shows the
   first 16 KiB.
   Finder never executes a Linux file as a document handler.
 * Mac applications see files in **Mac** directly. A document from outside
@@ -1548,8 +1683,11 @@ Command-Option-D or F12 switches between always visible and the last
 hiding mode for the current session.
 
 Click Finder to raise a folder in this Space, restore a minimized folder,
-or open Everything when none are open. Window Overview and Terminal follow
-Finder.
+or open Everything when none are open. Window Overview, Terminal and
+[Expedition](expedition.md) follow Finder, always in that order. Clicking
+Terminal or Expedition brings its front window forward, or starts it when
+none is open. Every Terminal and Expedition window belongs to its tile,
+whatever its title says (Expedition shows the page's).
 
 Drag an application or its Finder alias onto the Dock to pin it. Dropping on Trash
 still moves the item to Trash. Finder stores the original application
@@ -1571,7 +1709,8 @@ Hold a Dock icon for 450 ms or right-click it for a menu. Drag to a
 command and release, or release over the icon and click a command.
 Escape or a click outside dismisses the menu. A quick click still
 activates the item. Finder offers common folders and open windows.
-Window Overview lists Spaces. Terminal offers a new window when running.
+Window Overview lists Spaces. Terminal and Expedition offer a new window
+when running, and list their windows.
 Use Show in Finder to select an app in its original folder. For a manually
 added launcher, Remove from Dock deletes only the pin.
 Empty Trash opens Finder's confirmation dialog. Running windows offer

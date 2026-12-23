@@ -264,6 +264,8 @@ extern void OpenDocPrepare(void);
 extern bool SfEmulOp(uint16 opcode, M68kRegisters *r);		// sf_macbox.cpp: native file dialogs
 extern void SfIdlePoint(M68kRegisters *r);
 extern bool SysErrEmulOp(uint16 opcode, M68kRegisters *r);	// syserr_macbox.cpp: the Mac's system errors
+extern bool WmSyncEmulOp(uint16 opcode, M68kRegisters *r);	// wm_sync_macbox.cpp: window moves and closes
+extern void WmSyncIdlePoint(M68kRegisters *r);
 extern void SysErrIdlePoint(M68kRegisters *r);
 extern void SfPrepare(void);
 /*
@@ -317,7 +319,8 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	if ((uint16)opcode >= M68K_EMUL_OP_MAX &&
 	    (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||
 	     PrintEmulOp((uint16)opcode, r) || OpenDocEmulOp((uint16)opcode, r) ||
-	     SfEmulOp((uint16)opcode, r) || SysErrEmulOp((uint16)opcode, r))) {
+	     SfEmulOp((uint16)opcode, r) || SysErrEmulOp((uint16)opcode, r) ||
+	     WmSyncEmulOp((uint16)opcode, r))) {
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -339,6 +342,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		if (desk_window_mode) DeskIdlePoint(r);
 		OpenDocIdlePoint(r);	// close requests have priority over documents
 		SfIdlePoint(r);
+		if (desk_window_mode) WmSyncIdlePoint(r);
 		SysErrIdlePoint(r);
 		QdProbeIdlePoint(r);
 		GestaltReportIdlePoint(r);
@@ -663,9 +667,10 @@ static void tick_kick(void)
 	pthread_mutex_unlock(&tick_thread_lock);
 }
 
-// Called from the input thread about every 100 ms (video_fbdev.cpp): if
-// the tick thread's heartbeat has not moved for TICK_WATCHDOG_NS, interrupt
-// its sleep. Its loop then recomputes the deadline from a fresh read.
+// Called from the input thread every 100 ms (video_fbdev.cpp, video_desk.cpp;
+// 500 ms for a whole Mac under desk that has had no input for 1 s while
+// its ticks run): if the tick thread's heartbeat has not moved for
+// TICK_WATCHDOG_NS, interrupt its sleep. Its loop then recomputes the deadline from a fresh read.
 void macbox_tick_watchdog(void)
 {
 	static uint32 last_hb;
@@ -1994,6 +1999,18 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		             (unsigned)ReadMacInt32(0x400 + 4 * 0x5a), (unsigned)ROMBaseMac, (unsigned)ROMSize);
 		write(2, buf, n);
 	}
+	{
+		// The 60 Hz handler's clock reads (timer_bound.h): interrupts
+		// that found an active task, how many of them read the clock
+		// or skipped the read, and tasks fired.
+		extern bool timer_bound_enabled;
+		extern uint32 timer_bound_calls, timer_bound_reads, timer_bound_skips, timer_bound_fired;
+		n = snprintf(buf, sizeof buf, "  time manager: clock bound %s, interrupts with a task %u,"
+		             " clock reads %u, skipped %u, tasks fired %u\n",
+		             timer_bound_enabled ? "on" : "off", timer_bound_calls, timer_bound_reads,
+		             timer_bound_skips, timer_bound_fired);
+		write(2, buf, n);
+	}
 	if (input_wait_enabled) {
 		n = snprintf(buf, sizeof buf, "  idle batches %u, periods %u, quiet waits %u\n",
 		             idle_batches, idle_periods, quiet_waits);
@@ -2570,6 +2587,19 @@ int main(int argc, char **argv)
 			access("/etc/macbox/no-wait-pace", F_OK) != 0;
 		if (input_wait_enabled && !wait_pace_enabled)
 			printf("macbox: wait pace off; idle waits as before\n");
+	}
+
+	// The Time Manager's clock bound (timer_bound.h): the 60 Hz handler
+	// reads the realtime clock only when a task may be due. It needs
+	// the periods the interrupt claims, so not with elapsed ticks off.
+	// Off: MACBOX_TIMER_BOUND=0 or /etc/macbox/no-timer-bound.
+	{
+		extern bool timer_bound_enabled;	// timer.cpp
+		const char *tb = getenv("MACBOX_TIMER_BOUND");
+		timer_bound_enabled = pending_ticks.elapsed && (!tb || strcmp(tb, "0")) &&
+			access("/etc/macbox/no-timer-bound", F_OK) != 0;
+		if (!timer_bound_enabled)
+			printf("macbox: timer clock bound off; the Time Manager reads the clock on every tick\n");
 	}
 
 	// Virtual interrupts without a signal (patches/kernel/0150): the

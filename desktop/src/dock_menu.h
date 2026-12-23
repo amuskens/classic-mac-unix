@@ -1,8 +1,9 @@
 /* Included by wm.c. Keep IDs and copied labels across the hold, since
  * clients can exit and Finder can refresh its launchers between events. */
+/* D_SPACE - j for Spaces 1 to 9, D_WINDOW - id for windows. */
 enum { DOCK_HOLD_MS = 450, D_OPEN = -1, D_MIN = -2, D_CLOSE = -3,
        D_REVEAL = -4, D_NEW_TERM = -5, D_HIDE = -6, D_EMPTY = -7, D_UNPIN = -8,
-       D_NEW_SPACE = -9, D_SPACE = -10, D_WINDOW = -100 };
+       D_NEW_SPACE = -9, D_NEW_WEB = -11, D_SPACE = -20, D_WINDOW = -100 };
 static char dock_titles[MAX_ITEMS][DESK_TITLE_LEN];
 
 static int dock_target(Dock *d)
@@ -47,12 +48,12 @@ static void dock_open(void)
 	hover = -1;
 	dock_add(popup.name, 0);
 	dock_add("-", 0);
-	if (!i) {
+	if (i == SLOT_FINDER) {
 		dock_add("Home", F_HOME);
 		dock_add("Applications", F_APPS);
 		dock_add("Documents", F_DOCS);
 		dock_add("Downloads", F_DOWNLOADS);
-	} else if (i == 1) {
+	} else if (i == SLOT_OVERVIEW) {
 		dock_add("Window Overview", D_OPEN);
 		dock_add("New Space", D_NEW_SPACE);
 		/* Keep the same quick destinations as Control-1 through 9.
@@ -69,7 +70,8 @@ static void dock_open(void)
 		dock_add("Empty Trash...", D_EMPTY);
 	} else {
 		dock_add(w ? (w->minimized || w->shaded ? "Restore" : "Show") : "Open", D_OPEN);
-		if (i == 2 && w) dock_add("New Window", D_NEW_TERM);
+		if (i == SLOT_TERMINAL && w) dock_add("New Window", D_NEW_TERM);
+		if (i == SLOT_BROWSER && w) dock_add("New Window", D_NEW_WEB);
 		if (popup.pin >= 0) {
 			dock_add("Show in Finder", D_REVEAL);
 			if (pinned[popup.pin].h.type == DESK_DOCK_PIN)
@@ -83,8 +85,8 @@ static void dock_open(void)
 	dock_add("-", 0);
 	dock_add(autohide ? "Keep Dock Visible" :
 	         last_hiding == DOCK_OVERLAP ? "Hide Dock on Overlap" : "Hide Dock with Windows", D_HIDE);
-	if (i == 0 || i == 2) {
-		int flags = i ? DESK_WF_TERMINAL : DESK_WF_FINDER;
+	if (i == SLOT_FINDER || i == SLOT_TERMINAL || i == SLOT_BROWSER) {
+		int flags = i == SLOT_TERMINAL ? DESK_WF_TERMINAL : i == SLOT_BROWSER ? DESK_WF_BROWSER : DESK_WF_FINDER;
 		int first = 1;
 		for (int j = 0; j < wm_nwins && m->n < MAX_ITEMS - 1; j++) {
 			Win *a = wm_wins[j];
@@ -137,6 +139,7 @@ static void dock_run(int cmd)
 		}
 	}
 	else if (cmd == D_NEW_TERM) plat_command(CMD_TERMINAL);
+	else if (cmd == D_NEW_WEB) plat_command(CMD_BROWSER);
 	else if (cmd == D_HIDE) dock_toggle_hiding();
 	else if (cmd == D_CLOSE && w && closable(w)) close_window(w);
 	else if (cmd == D_MIN && w && !w->minimized) {

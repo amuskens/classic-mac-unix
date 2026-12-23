@@ -139,7 +139,9 @@ for c in "$SRC"/macbox/*.c; do
     # macbox.c is the from-scratch design skeleton; /usr/bin/macbox is the
     # Basilisk-based build below.
     [ "$(basename "$c")" = macbox.c ] && continue
-    m68k-linux-gnu-gcc "${native_flags[@]}" -static -Wall -fno-delete-null-pointer-checks -Wno-array-bounds -o "$OUT/rootfs-extra/usr/bin/$(basename "$c" .c)" "$c"
+    # -s: the initramfs is held in RAM, so symbols would cost about
+    # 60 KB of every one of these static programs on each RAM-disk boot.
+    m68k-linux-gnu-gcc "${native_flags[@]}" -static -s -Wall -fno-delete-null-pointer-checks -Wno-array-bounds -o "$OUT/rootfs-extra/usr/bin/$(basename "$c" .c)" "$c"
 done
 
 # Build a fresh classic HFS image for loose System Folders. libhfs only
@@ -212,6 +214,12 @@ fi
 # Owners and modes: root, except home folders; doas and passwd set-user-ID
 sh "$SRC/tools/accounts/rootfs-perms.sh" "$ROOT"
 cd "$ROOT"
-find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 > "$OUT/initramfs.cpio.gz"
+# One gzip member per ~512 KB of the archive (scripts/initramfs-pack.py):
+# with kernel patch 0175 the kernel frees each member's pages once it is
+# unpacked, so a 32 MB machine need not hold the whole compressed copy
+# and the unpacked files at once. gzip -dc still gives one cpio archive.
+find . -print0 | cpio --null -o -H newc 2>/dev/null > "$WORK/initramfs.cpio"
+python3 "$SRC/scripts/initramfs-pack.py" "$WORK/initramfs.cpio" "$OUT/initramfs.cpio.gz"
+rm -f "$WORK/initramfs.cpio"
 
 ls -l "$OUT"

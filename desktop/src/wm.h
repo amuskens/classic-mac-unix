@@ -22,6 +22,16 @@ enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX, WK_
 enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN, WM_PRELOADING };
 #define WM_BOOT_MAC 0x400 /* internal only, never accepted from a client */
 
+/* A zoomable client window: DESK_WF_ZOOM, optionally DESK_WF_GROW, and at
+ * most one of the Finder, Terminal and Expedition roles. Nothing else may
+ * come with it: such a window keeps all its flags, so the list is closed. */
+static inline int wm_zoom_flags(unsigned flags)
+{
+	unsigned role = flags & ~(unsigned)(DESK_WF_ZOOM | DESK_WF_GROW);
+	return (flags & DESK_WF_ZOOM) &&
+	       (!role || role == DESK_WF_FINDER || role == DESK_WF_TERMINAL || role == DESK_WF_BROWSER);
+}
+
 typedef struct Win {
 	Rect origin; /* launch icon */
 	int id;
@@ -73,6 +83,15 @@ typedef struct Win {
 	int direct, direct_fd, direct_refused;
 	int direct_clut;		/* the hardware CLUT holds guest_rgb while direct */
 	uint32_t direct_grants, direct_revokes;
+	/* Window moves and closes (docs/desktop.md): an app Mac's sync page
+	 * (DESK_SYNC; NULL without one), the serial of its last shape, and
+	 * the hold on polling while the Mac is inside a window call or its
+	 * shape has not come yet (wm_app_hold) */
+	const volatile struct desk_wm_sync *wm_sync;
+	uint32_t shape_serial, hold_since;
+	uint8_t holding, hold_capped;
+	uint8_t poll_raced;		/* a poll overlapped a call's start: repaint on its shape */
+	uint32_t holds, holds_capped, poll_races;	/* stats */
 } Win;
 
 /* menu commands */
@@ -139,6 +158,14 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind);
 void wm_launch_space(Win *w); /* after replying to a verified DESK_WF_SPACE request */
 void wm_shape(Win *w, const struct desk_shape *shape);
+/* An app Mac's pixels do not go with its shape yet: do not copy them.
+ * At most WM_HOLD_MS in a row (a Mac stuck inside a call still updates). */
+#define WM_HOLD_MS 150
+/* ... and at most WM_GAP_MS while the Mac waits after a call that emptied
+ * its window list (desk_wm_sync.busy == DESK_WM_GAP; macbox waits 12 ticks,
+ * or 60 for an installer, before it sends the empty shape) */
+#define WM_GAP_MS 1500
+int wm_app_hold(Win *w, uint32_t now);
 void wm_destroy(Win *w);
 void wm_select(Win *w);
 void wm_damage(Win *w, Rect r);		/* r in content coordinates */
@@ -147,6 +174,11 @@ void wm_set_palette(Win *w, int first, int count, const uint8_t *rgb);
 void wm_move(Win *w, int x, int y);	/* content origin */
 Win *wm_find(int id);
 Win *wm_front(void);
+/* 1 if W is in front with its picture on the screen, and in *SINCE the
+ * time (plat_now_ms) from which that has held without a break. 0 while W
+ * still opens, behind another window, under the overview or a private
+ * panel, or on a dark screen. */
+int wm_shown_since(const Win *w, uint32_t *since);
 Win *wm_active_mac(void);
 int wm_audio_visible(Win *w);
 void wm_redraw_all(void);
