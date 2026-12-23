@@ -1403,10 +1403,37 @@ normal and pressed) from the Quadra ROM's `CDEF 1` resource. It checks
 the resource header and bitmap checksum before using them. The checkboxes
 and radio buttons use a different approach because `CDEF 0` draws them
 with QuickDraw. A small System 7 program calls the Toolbox Control Manager
-to draw all eight combinations of type, value and pressed state. Linux
-reuses the resulting 260-byte file. It handles input, focus, labels,
-menus and list scrolling itself. No MacBox needs to run for these controls
-to work. Missing artwork falls back to native drawing.
+to draw all eight combinations of type, value and pressed state. It also
+draws six scroll bars, which System 7.5 draws in colour on an 8-bit
+screen, and the host keeps eleven 16×16 colour parts of them: the arrows
+normal, pressed and dimmed, the thumb, and the track when it can scroll,
+when there is nothing to scroll and when it is dimmed. Linux reuses the
+resulting 8,712-byte file; an older 260-byte file still gives the
+checkboxes and radio buttons. It handles input, focus, labels, menus and
+list scrolling itself. No MacBox needs to run for these controls to work.
+Missing artwork falls back to native drawing.
+
+The controls follow System 7.5 (`controls.c`, `gfx_sb_*` in
+`rom_controls.h`):
+
+- Titles of checkboxes, radio buttons and popup menus, popup items and
+  list rows are in the system font, Chicago, as the Control and List
+  Managers draw them. `UI_SMALL` asks for the small font.
+- The scroll bar of a list, a Finder window and the search window has
+  16-pixel arrows at both ends and a 16-pixel thumb. Its arrows dim only
+  when there is nothing to scroll. On a colour screen it uses the
+  captured parts. On a 1-bit screen, or without them, it is the
+  black-and-white System 7 bar: the ROM's arrows, a 50% gray track and
+  a white thumb. Platinum keeps its flat gray track, a proportional thumb
+  with a grip, and dims an arrow at the end already reached.
+- On a 1-bit screen a dimmed title is drawn in black and every other
+  pixel is cleared (`gfx_gray_out`), as System 7 grays text there. Its
+  box stays black. Colour screens use gray ink.
+
+To compare with System 7, a Retro68 program that draws the same controls
+with the Toolbox, run in System 7.5.3 under QEMU, is the reference. The
+desktop's code can draw them on the host with your ROM and capture by
+compiling `gfx.c` with `-DDESK_ROM_PATH=...` and `-DDESK_WIDGETS_PATH=...`.
 
 To generate this optional file locally, first build with `scripts/build.sh`
 using your own `images/quadra.rom` and `images/system753.dsk`. Install

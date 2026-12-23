@@ -157,6 +157,82 @@ static void paint(int bits, int open)
 		}
 }
 
+/* System 7's look (docs/desktop.md, "Control artwork"): the system font
+ * by default, the List Manager's scroll bar, and 1-bit gray titles. */
+static int count_ink(const Surface *s, Rect r, uint8_t ink)
+{
+	int n = 0;
+	for (int y = r.y0; y < r.y1; y++)
+		for (int x = r.x0; x < r.x1; x++) n += s->pix[y*s->stride+x] == ink;
+	return n;
+}
+static void system7(void)
+{
+	static uint8_t pix[W*H];
+	Surface s;
+	surface_init(&s, pix, W, H, W);
+	int top = 0;
+	UiState u = {0};
+	/* the default title is wider than UI_SMALL's, as Chicago is than the small face */
+	UiControl t[2] = {{1, UI_CHECK, {6, 6, 290, 26}, "Show the time"},
+	                  {2, UI_CHECK, {6, 30, 290, 50}, "Show the time", .flags = UI_SMALL}};
+	gfx_fill(&s, rect_make(0,0,W,H), C_WHITE);
+	ui_draw(&s, &u, t, 2);
+	int right[2] = {0, 0};
+	for (int k = 0; k < 2; k++)
+		for (int y = t[k].r.y0; y < t[k].r.y1; y++)
+			for (int x = 30; x < W; x++)
+				if (pix[y*W+x] != C_WHITE && x > right[k]) right[k] = x;
+	assert(right[0] > right[1]);
+
+	/* a scroll bar over the frame's right, top and bottom lines: 16-pixel
+	 * arrows, a 50% gray track, a 16-pixel white thumb at the top, and in
+	 * System 7 neither arrow dimmed at the top */
+	UiControl l = {1, UI_LIST, {10, 10, 160, 10 + 5*20 + 2}, .items = names, .count = 10, .first = &top};
+	gfx_platinum = 0;
+	gfx_fill(&s, rect_make(0,0,W,H), C_WHITE);
+	ui_draw(&s, &u, &l, 1);
+	int bx = l.r.x1 - 16;
+	assert(pix[l.r.y0*W + bx+8] == C_BLACK && pix[(l.r.y1-1)*W + bx+8] == C_BLACK);
+	Rect track = {bx+1, l.r.y0+40, bx+15, l.r.y1-20};
+	int black = count_ink(&s, track, C_BLACK), area = (track.x1-track.x0)*(track.y1-track.y0);
+	assert(black * 2 == area);
+	Rect thumb = {bx+1, l.r.y0+17, bx+15, l.r.y0+31};
+	assert(count_ink(&s, thumb, C_WHITE) == (thumb.x1-thumb.x0)*(thumb.y1-thumb.y0));
+	assert(!count_ink(&s, rect_make(bx, l.r.y0, 16, 16), C_GRAY3));	/* the up arrow is not dimmed */
+	/* the down arrow is the bar's last 16 rows: a press there scrolls a row */
+	UiState lu = {0};
+	struct desk_event e = {.kind = DESK_EV_MOUSE_DOWN, .x = bx+8, .y = l.r.y1-16};
+	ui_event(&lu, &l, 1, rect_make(0,0,W,H), &e);
+	e.kind = DESK_EV_MOUSE_UP;
+	ui_event(&lu, &l, 1, rect_make(0,0,W,H), &e);
+	assert(top == 1);
+	top = 0;
+	/* Platinum keeps its flat gray track */
+	gfx_platinum = 1;
+	gfx_fill(&s, rect_make(0,0,W,H), C_WHITE);
+	ui_draw(&s, &u, &l, 1);
+	assert(!count_ink(&s, (Rect){bx+1, l.r.y1-26, bx+15, l.r.y1-18}, C_BLACK));	/* under its thumb */
+	gfx_platinum = 0;
+
+	/* 1-bit: a dimmed title is grayed out (every other pixel cleared); its box stays black */
+	UiControl d = {1, UI_CHECK, {6, 6, 200, 26}, "Dimmed", 1, UI_DISABLED};
+	gfx_screen_bits = 1;
+	gfx_fill(&s, rect_make(0,0,W,H), C_WHITE);
+	ui_draw(&s, &u, &d, 1);
+	Rect title = {20, 6, 200, 26};
+	int on = 0, pairs = 0;
+	for (int y = title.y0; y < title.y1; y++)
+		for (int x = title.x0; x < title.x1-1; x++) {
+			on += pix[y*W+x] != C_WHITE;
+			pairs += pix[y*W+x] != C_WHITE && pix[y*W+x+1] != C_WHITE;
+		}
+	int gray = count_ink(&s, title, C_GRAY4);
+	assert(on > 10 && !pairs && !gray);	/* black, every other pixel */
+	assert(count_ink(&s, rect_make(6, 8, 16, 16), C_BLACK) > 20);
+	gfx_screen_bits = 8;
+}
+
 int main(void)
 {
 	palette_init();
@@ -175,6 +251,7 @@ int main(void)
 	lists();
 	menus();
 	popup_damage();
+	system7();
 	paint(1,0); paint(1,1); paint(8,0); paint(8,1);
 	puts("Native controls passed.");
 	return 0;
