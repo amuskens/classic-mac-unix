@@ -9,7 +9,7 @@ the System 7.5.3 partition. No initramfs is used on this path (Penguin's Ram Dis
 an 8 MB SE/30 or a 12 MB Duo never unpacks one; the initramfs build for
 `qemu -kernel` keeps working. The rescue `initrd.gz` on Linux Boot is the
 full initramfs and needs about 17 MB for its unpacked files, so it only
-boots machines of 32 MB or more (docs/known-issues.md, "32 MB q800
+unpacks on machines of 28 MB or more (docs/known-issues.md, "32 MB q800
 panicked while unpacking the initramfs").
 
 Tested: the whole chain on QEMU q800 with the **real Quadra ROM**

@@ -259,7 +259,24 @@ instead of symlinks would save 1.7 MB on ramfs but every tool that
 copies the root without keeping hard links would then copy BusyBox 419
 times.
 
-RESULTS_PLACEHOLDER
+Tested in QEMU q800 only (not on a real Mac), with the bench kernel of
+this branch (`root=` built in, `mac_ram=16M`, so ramfs) and
+out/030-round3/initramfs/boot-check.py (boot, then wait for macbox):
+
+| initramfs | 32 MB | 28 MB | 24 MB |
+|---|---|---|---|
+| main's (7.99 MB, one member, unstripped tools) | panic 5 of 5 | | |
+| this branch, one member (stripped tools only) | boots 3 of 3 | panic | |
+| this branch, 31 members (freed member by member) | boots 5 of 5 | boots | panic |
+
+Every 32 MB boot that came up started macbox with no OOM kill. At 28 MB
+the unpack fits but a 16 MB Mac does not (two OOM kills later); at 24 MB
+the unpacked files themselves no longer fit. The kernel reported `Freed
+7544K of initrd memory while unpacking`. Stripping alone was enough for
+3 of 3 at 32 MB, but only freeing member by member also boots at 28 MB,
+so it is the part that leaves room for the initramfs to grow. Disk-root boots load no initrd and are unchanged: this
+branch's bench disk booted to the shell from ext2 at 16 MB in QEMU
+without any initrd line in the log.
 
 ## Kernel BUG in tmpfs directories on the Quadra profile
 
