@@ -129,9 +129,50 @@ void display_present_rgb555(const Surface *src, const uint32_t *rgb, const uint3
 	}
 }
 
-/* The 1-bit copy reuses the byte of a repeated group of eight pixels.
- * 0 gives the plain copy (DESK_NO_PRESENT_RUNS, /etc/desk/no-present-runs). */
+/* One row of the 1-bit copy: `groups` whole bytes from eight pixels each.
+ * Eight table lookups make one byte, about 216 cycles on a 16 MHz 68030
+ * and 0.3 s for a 512x342 screen. Along one row the same eight pixels
+ * give the same byte wherever they are (the dither depends only on the
+ * row and on the place in the byte), and a row of desktop pattern, of
+ * window white or of a title bar repeats them. So after each byte, the
+ * groups that follow with the same eight pixels get the same byte: two
+ * long compares and a store in a loop that fits the registers. It is a
+ * function of its own for that reason; inline in display_present() the
+ * compiler kept the loop's values on the stack and the saving was a
+ * third instead of four fifths. The compares cost a row without repeats
+ * about a tenth more.
+ * display_runs 0 gives the plain copy (DESK_NO_PRESENT_RUNS,
+ * /etc/desk/no-present-runs). */
 int display_runs = 1;
+
+/* Four pixels at any address: one move on a 68020 or later, byte loads
+ * where the processor needs alignment. (memcpy() here became a library
+ * call with -Os on one m68k compiler.) */
+typedef uint32_t __attribute__((may_alias, aligned(1))) unaligned32;
+static inline uint32_t four(const uint8_t *p)
+{
+	return *(const unaligned32 *)p;
+}
+
+static __attribute__((noinline)) void mono_row(const uint8_t *m, const uint8_t *p, uint8_t *out, int groups)
+{
+	const uint8_t *end = p + 8 * groups;
+	int runs = display_runs;
+	while (p < end) {
+		uint8_t v = (m[p[0]] & 128) | (m[p[1]] & 64) | (m[p[2]] & 32) | (m[p[3]] & 16) |
+		            (m[p[4]] & 8) | (m[p[5]] & 4) | (m[p[6]] & 2) | (m[p[7]] & 1);
+		*out++ = v;
+		if (runs) {
+			uint32_t a = four(p), b = four(p + 4);
+			p += 8;
+			while (p < end && four(p) == a && four(p + 4) == b) {
+				*out++ = v;
+				p += 8;
+			}
+		} else
+			p += 8;
+	}
+}
 
 /* macfb stores the left pixel in the most significant bits. Rebuild the
  * entire boundary byte from the shadow, including on narrow cursor damage. */
@@ -164,34 +205,14 @@ void display_present(const Display *d, const Surface *src, uint8_t *dst, int str
 		int x = r.x0 & -group;
 		if (bits == 1) {
 			/* The 68030 otherwise needs a variable shift and a phase
-			 * calculation for every pixel of the compact Mac display. */
-			const uint8_t *m = d->mono[y & 3];
-			/* Eight table lookups make one byte: about 216 cycles on a
-			 * 16 MHz 68030, 0.3 s for a 512x342 screen. Along one row,
-			 * the same eight pixels at any byte give the same byte (the
-			 * dither depends only on the row and the place in the byte),
-			 * and a row of desktop pattern, of window white or of a title
-			 * bar repeats them. So remember the last eight and their
-			 * byte: two long compares instead of the lookups. */
-			uint32_t last_a = 0, last_b = 0;
-			unsigned last = 0;
-			int have = 0;
-			for (; x < r.x1 && x + 8 <= src->w; x += 8) {
-				if (display_runs) {
-					uint32_t a, b;
-					memcpy(&a, s + x, 4);
-					memcpy(&b, s + x + 4, 4);
-					if (have && a == last_a && b == last_b) {
-						*out++ = last;
-						continue;
-					}
-					last_a = a;
-					last_b = b;
-					have = 1;
-				}
-				last = (m[s[x]] & 128) | (m[s[x+1]] & 64) | (m[s[x+2]] & 32) | (m[s[x+3]] & 16) |
-				       (m[s[x+4]] & 8) | (m[s[x+5]] & 4) | (m[s[x+6]] & 2) | (m[s[x+7]] & 1);
-				*out++ = last;
+			 * calculation for every pixel of the compact Mac display.
+			 * Whole bytes here; an odd width's last byte below. */
+			int groups = (r.x1 - x + 7) / 8, whole = (src->w - x) / 8;
+			if (groups > whole) groups = whole;
+			if (groups > 0) {
+				mono_row(d->mono[y & 3], s + x, out, groups);
+				out += groups;
+				x += groups * 8;
 			}
 		} else if (bits == 2) {
 			const uint8_t *m = d->map[0];

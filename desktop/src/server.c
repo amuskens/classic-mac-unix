@@ -417,6 +417,84 @@ static void pin_hot(void)
 	    (unsigned long)budget / 1024, total);
 }
 
+/* What a change of the front window read back from the disk: a way to see
+ * whether the pin holds the right pages. With desk -v, DESK_PIN_TRACE or
+ * /etc/desk/pin-trace, desk notes about once a second which pages of its
+ * own program file are in memory (mincore(); the answer is the same for
+ * every process that runs the file, so the Finder's misses show too).
+ * Three seconds after the front window changes it logs the pages that
+ * came in since the last note, as offsets into the file's image and page
+ * counts. A miss brings its neighbours along (the kernel reads up to 32
+ * pages around it), so one line is one miss or a few. */
+extern char __executable_start[], _edata[];
+static struct {
+	int on, pending, front;
+	uint32_t noted, due;
+	unsigned char *seen, *now;
+	size_t pages, page;
+	uintptr_t base;
+	long majflt;
+} pin_trace;
+
+static long major_faults(void)
+{
+	struct rusage ru;
+	return getrusage(RUSAGE_SELF, &ru) ? 0 : ru.ru_majflt;
+}
+
+static void pin_trace_tick(void)
+{
+	if (!pin_trace.on) return;
+	uint32_t now = now_ms();
+	Win *f = wm_front();
+	int front = f ? f->id : 0;
+	if (!pin_trace.seen) {
+		long page = sysconf(_SC_PAGESIZE);
+		if (page <= 0) { pin_trace.on = 0; return; }
+		pin_trace.page = page;
+		pin_trace.base = (uintptr_t)__executable_start & ~(uintptr_t)(page - 1);
+		pin_trace.pages = ((uintptr_t)_edata - pin_trace.base + page - 1) / page;
+		pin_trace.seen = malloc(2 * pin_trace.pages);
+		if (!pin_trace.seen) { pin_trace.on = 0; return; }
+		pin_trace.now = pin_trace.seen + pin_trace.pages;
+		pin_trace.front = front;
+		pin_trace.noted = now - 1000;
+	}
+	size_t len = pin_trace.pages * pin_trace.page;
+	if (pin_trace.pending) {
+		if ((int32_t)(now - pin_trace.due) < 0) return;
+		pin_trace.pending = 0;
+		pin_trace.front = front;
+		if (mincore((void *)pin_trace.base, len, pin_trace.now)) return;
+		int in = 0, lines = 0;
+		for (size_t i = 0; i < pin_trace.pages; i++)
+			in += (pin_trace.now[i] & 1) && !(pin_trace.seen[i] & 1);
+		LOG("pin trace: front window changed: %d of %lu pages read back, %ld major faults in desk",
+		    in, (unsigned long)pin_trace.pages, major_faults() - pin_trace.majflt);
+		for (size_t i = 0; i < pin_trace.pages && lines < 40; i++) {
+			if (!(pin_trace.now[i] & 1) || (pin_trace.seen[i] & 1)) continue;
+			size_t j = i;
+			while (j < pin_trace.pages && (pin_trace.now[j] & 1) && !(pin_trace.seen[j] & 1)) j++;
+			LOG("pin trace:   +%#lx, %lu pages", (unsigned long)(i * pin_trace.page), (unsigned long)(j - i));
+			lines++;
+			i = j;
+		}
+		pin_trace.noted = now - 1000;
+	}
+	if (front != pin_trace.front) {
+		/* The change has been painted already: the note from before it
+		 * is the one to compare with. */
+		pin_trace.pending = 1;
+		pin_trace.due = now + 3000;
+		return;
+	}
+	if ((uint32_t)(now - pin_trace.noted) >= 1000) {
+		pin_trace.noted = now;
+		pin_trace.majflt = major_faults();
+		if (mincore((void *)pin_trace.base, len, pin_trace.seen)) pin_trace.on = 0;
+	}
+}
+
 /* Quiet front Mac (wm.c). Read at startup and again, at most once a
  * second, when a Mac reports that it is busy, so a test can turn it off
  * and on between two runs without restarting desk. */
@@ -3299,6 +3377,7 @@ int desk_server_main(int argc, char **argv)
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	pin_hot();
+	pin_trace.on = verbose || getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
 	if (session)
 		run_session(session);
@@ -3320,6 +3399,7 @@ int desk_server_main(int argc, char **argv)
 	while (!quit_flag) {
 		update_mac_priority();
 		update_quiet_hint(0);
+		pin_trace_tick();
 		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
@@ -3341,6 +3421,7 @@ int desk_server_main(int argc, char **argv)
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
+		if (pin_trace.on && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
 		/* Service physical events before reaping children, reading

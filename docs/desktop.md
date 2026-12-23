@@ -346,6 +346,40 @@ show this, because a host has no uncached video memory.
 `/etc/desk/no-write-only` or `DESK_NO_WRITE_ONLY` turns it off. Both
 changes have a [test plan](visible-graphics-test-plan.md).
 
+**Minimising on a slow Mac.** Three things keep a minimise short where
+the processor or the screen is slow
+([figures](performance-030.md#the-minimised-start)):
+
+- The screen is painted once. The Dock was painted twice before, and the
+  zoom's first outline was drawn before the paint and taken off and put
+  back twice during it. Now the zoom starts on the finished picture.
+- The zoom is spaced by what its steps cost. desk times each step of the
+  outlines with the clock and leaves four times that long before the
+  next, so drawing takes a quarter of the processor at most; the frames
+  in between are skipped and the zoom ends when it always did. When a
+  second step would not fit at all, the zoom is one picture of its
+  middle (three rectangles on the way from the window to the Dock) for
+  the same 0.2 s. A fast display draws every frame as before; nothing
+  depends on the model of Mac or the depth. `/etc/desk/no-zoom-pacing`
+  or `DESK_NO_ZOOM_PACING` gives the old zoom and the old order.
+- On a 1-bit screen, the copy to the frame buffer reuses the byte of a
+  repeated group of eight pixels (a row of desktop pattern or of white
+  repeats the same eight), instead of eight table lookups for every
+  byte. `/etc/desk/no-present-runs` or `DESK_NO_PRESENT_RUNS` turns it
+  off. This applies to every copy to a 1-bit screen, not only to a
+  minimise.
+
+desk also keeps the code that draws the screen in memory: `display.c`,
+`wm.c` (with the Dock), `gfx.c` and `deskc.c` are linked between two
+markers and locked with `mlock()` at start, within a budget of 1/64 of
+the memory Linux has and at most 256 K (`src/pin.h`). Without swap, the
+kernel otherwise drops code that has not run for a while when memory is
+short, and a minimise after a long time in a full-screen Mac read it
+back from the disk in the middle of its repaint. The pages are shared
+with every client, which run the same file. `/etc/desk/no-pin` or
+`DESK_NO_PIN` turns it off; desk logs what it locked (`pin:` in
+`/run/desk/desk.log`).
+
 **Screen size.** A Mac's screen size is fixed when it boots (Basilisk offers
 the modes, the Mac chooses at startup and in the Monitors control panel). The
 window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,
