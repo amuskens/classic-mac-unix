@@ -154,6 +154,42 @@ int main(int argc, char **argv)
 	      FIRST_SHUTDOWN_X + FIRST_SHUTDOWN_W < FIRST_SAVE_X && FIRST_SAVE_X + FIRST_SAVE_W <= PANEL_W - 12);
 	CHECK(gfx_text_width("Shut Down", 1) + 12 <= FIRST_SHUTDOWN_W);
 
+	/* Who has no password: fails closed (no file, no entry), first entry wins */
+	static const struct { const char *shadow, *name; int none; } shadows[] = {
+		{"root:!:1::::::\nmac::19000:0:99999:7:::\n", "mac", 1},
+		{"mac:$5$salt$hash:19000:0:99999:7:::\n", "mac", 0},
+		{"mac:!:19000::::::\n", "mac", 0},		/* locked: login refuses */
+		{"mac:", "mac", 1},
+		{"mac:\n", "mac", 1},
+		{"macintosh:$5$x$y:1::::::\nmac::1::::::\n", "mac", 1},
+		{"mac::1::::::\nmacintosh:$5$x$y:1::::::\n", "macintosh", 0},
+		{"root:!:1::::::\n", "mac", 1},		/* no entry */
+		{"", "mac", 1},
+		{"mac::1::::::\nmac:$5$x$y:1::::::\n", "mac", 1},
+		{"mac:$5$x$y:1::::::\n", "", 1},
+	};
+	for (size_t i = 0; i < sizeof shadows / sizeof *shadows; i++) {
+		FILE *sf = fmemopen((void *)shadows[i].shadow, strlen(shadows[i].shadow), "r");
+		if (!*shadows[i].shadow) sf = fopen("/dev/null", "r");
+		assert(sf);
+		CHECK(shadow_no_password(sf, shadows[i].name) == shadows[i].none);
+		fclose(sf);
+	}
+	CHECK(shadow_no_password(NULL, "mac") == 1);	/* /etc/shadow unreadable */
+	{
+		/* a line longer than the buffer that ends in "mac::" is not mac's */
+		static char longline[2048];
+		memset(longline, 'x', 511);	/* fgets stops after 511 */
+		strcpy(longline + 511, "mac::\nmac:$5$x$y:1::::::\n");
+		FILE *sf = fmemopen(longline, strlen(longline), "r");
+		assert(sf);
+		CHECK(shadow_no_password(sf, "mac") == 0);
+		fclose(sf);
+	}
+	CHECK(strstr(first_failure(1), "read-only") && !strstr(first_failure(0), "read-only"));
+	CHECK(16 + gfx_text_width(first_failure(1), 0) <= PANEL_W - 12);
+	CHECK(16 + gfx_text_width(first_failure(0), 0) <= PANEL_W - 12);
+
 	f = step(1, 1);
 	type(&f, "Copland");
 	snprintf(f.status, sizeof f.status, "%s", pass_message(PASS_MISMATCH));

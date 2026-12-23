@@ -203,9 +203,10 @@ user=$(session_user)
 # Nor as a user who has no password yet: the desktop asks for it first
 # (docs/accounts.md, "First password"; a card for unattended nights gets
 # one with make-hda.sh's MAC_PASSWORD_HASH).
+. /usr/share/copland/no-password.sh
 as_user() {
     [ -n "$user" ] && [ "$user" != root ] || return 1
-    awk -F: -v u="$user" '$1 == u && $2 == "" { e = 1 } END { exit e }' /etc/shadow || return 1
+    ! no_password "$user" || return 1
     su "$user" -c "$1"
 }
 desk_up() { [ -S /run/desk/socket ] && pidof desk > /dev/null; }

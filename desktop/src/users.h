@@ -4,6 +4,7 @@
  * and a remote viewer is dropped while one is open (remote.h). */
 #include <pwd.h>
 #include <shadow.h>
+#include <sys/statvfs.h>
 #include "netshare.h"
 #include "first_password.h"
 
@@ -106,27 +107,23 @@ static int verify_user(char *name, const char *pass)
 	return account_run(pass, (char *[]){"/usr/bin/desk-auth", name, NULL});
 }
 
-/* The account's password field is empty: /etc/shadow, or /etc/passwd
- * without a shadow entry, as BusyBox's passwd and login read them. Read
- * here (desk is root) rather than through desk-auth, so that a missing
- * helper cannot let a session start. */
+/* The account has no password (first_password.h, shadow_no_password():
+ * also when /etc/shadow cannot be read or has no entry for it). Read here
+ * (desk is root) rather than through desk-auth, so that a missing helper
+ * cannot let a session start. */
 static int no_password(const char *name)
 {
-	const char *files[] = {"/etc/shadow", "/etc/passwd"};
-	size_t n = strlen(name);
-	for (int k = 0; k < 2 && n; k++) {
-		FILE *f = fopen(files[k], "re");
-		char line[512];
-		int found = 0, empty = 0;
-		while (f && !found && fgets(line, sizeof line, f))
-			if (!strncmp(line, name, n) && line[n] == ':') {
-				found = 1;
-				empty = line[n+1] == ':' || line[n+1] == '\n' || !line[n+1];
-			}
-		if (f) fclose(f);
-		if (found) return empty;
-	}
-	return 0;
+	FILE *f = fopen("/etc/shadow", "re");
+	int none = shadow_no_password(f, name);
+	if (f) fclose(f);
+	return none;
+}
+
+/* The file system that holds /etc/shadow is mounted read-only */
+static int shadow_read_only(void)
+{
+	struct statvfs st;
+	return !statvfs("/etc/shadow", &st) && (st.f_flag & ST_RDONLY);
 }
 
 /* chpasswd, as root, for every password the pages set */
@@ -428,7 +425,8 @@ static void end_session(void)
 }
 
 /* While the step waits before a session: a password set some other way
- * (by root, or with passwd at the text console) also ends it. */
+ * (by root, for example from a root shell on the serial port) also ends
+ * it. (passwd at tty1 cannot: its console login waits meanwhile.) */
 static int users_timeout(uint32_t now, int timeout)
 {
 	if (users.page != U_FIRST || !first.boot) return timeout;
@@ -553,8 +551,9 @@ static void first_save(void)
 	int failed = set_password(sess_name, first.pass);
 	first_clear(&first);
 	if (failed || no_password(sess_name)) {
-		LOG("first password: chpasswd failed for %s", sess_name);
-		snprintf(first.status, sizeof first.status, "The password could not be saved. Try again.");
+		int ro = shadow_read_only();
+		LOG("first password: chpasswd failed for %s%s", sess_name, ro ? " (/etc is read-only)" : "");
+		snprintf(first.status, sizeof first.status, "%s", first_failure(ro));
 		user_paint();
 		return;
 	}

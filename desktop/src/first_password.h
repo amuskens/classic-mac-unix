@@ -46,6 +46,37 @@ static inline const char *pass_message(int verdict)
 	return "";
 }
 
+/* Whether NAME counts as having no password, from the shadow file F (NULL:
+ * it could not be opened). One rule for desk, S49desktop, autologin and
+ * copland-overnight (rootfs/usr/share/copland/no-password.sh): the account
+ * has a password only if its first entry in /etc/shadow has a non-empty
+ * password field. No file, no entry, or an empty field: no password, so
+ * that an error never lets a session start (passwd-suid.c refuses on the
+ * same errors). A line too long for the buffer is skipped whole. */
+static inline int shadow_no_password(FILE *f, const char *name)
+{
+	size_t n = strlen(name);
+	char line[512];
+	int fresh = 1;
+	if (!f || !n)
+		return 1;
+	while (fgets(line, sizeof line, f)) {
+		size_t len = strlen(line);
+		int start = fresh;
+		fresh = len && line[len-1] == '\n';
+		if (start && !strncmp(line, name, n) && line[n] == ':')
+			return line[n+1] == ':' || line[n+1] == '\n' || !line[n+1];
+	}
+	return 1;
+}
+
+/* What the step says when chpasswd did not set the password */
+static inline const char *first_failure(int read_only)
+{
+	return read_only ? "The system disk is read-only, so no password can be saved."
+	                 : "The password could not be saved. Try again.";
+}
+
 /* Zeroing a password the compiler must not leave out */
 static inline void pass_wipe(void *p, size_t n)
 {
