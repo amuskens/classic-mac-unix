@@ -324,8 +324,8 @@ static void hostile_jpeg(void)
 	 * two bytes "no more coefficients in the next 16384 blocks", which
 	 * is a walk over all of them. After a hundred of those a last scan
 	 * raises every block's first coefficient. The walks stop at 32 times
-	 * the picture, so that last scan is never read and the picture stays
-	 * the flat gray it was. */
+	 * the picture, so that last scan is never read: the picture stays
+	 * the flat gray it was, and is said to be damaged. */
 	for (int scans = 3; scans <= 100; scans += 97) {
 		b.n = 0;
 		put(&b, (uint8_t[]){ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0, 255 }, 8), fill(&b, 63, 1);
@@ -338,10 +338,26 @@ static void hostile_jpeg(void)
 		rc = decode(PIC_JPEG, &b, 2 << 20, &s);
 		int v = !rc && s.pic.px && s.pic.gray && s.pic.w == 1024 ? s.pic.px[0] : -1;
 		/* A few scans are an ordinary picture, and all of it is read. */
-		if (scans == 3) CHECK(v == 160, "JPEG: three scans and a refinement give %d, not 160", v);
-		else CHECK(v == 128, "JPEG: %d scans over every block were all walked (%d)", scans, v);
+		if (scans == 3) CHECK(v == 160 && !s.partial, "JPEG: three scans and a refinement give %d, not 160%s", v, s.partial ? ", damaged" : "");
+		else
+			CHECK(v == 128 && s.partial, "JPEG: %d scans over every block in %d bytes: first pixel %d, %s", scans, (int)b.n, v,
+			      s.partial ? "damaged" : "not said to be damaged");
 		pic_free(&s.pic);
 	}
+
+	/* A progressive picture of 16384 blocks whose first scan has data for
+	 * half of them (a bit each) and then the file ends: what there is of
+	 * it is shown, and it is said to be damaged, as a sequential picture
+	 * cut off is. */
+	b.n = 0;
+	put(&b, (uint8_t[]){ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0, 255 }, 8), fill(&b, 63, 1);
+	put(&b, (uint8_t[]){ 0xff, 0xc2, 0, 11, 8, 4, 0, 4, 0, 1, 1, 0x11, 0 }, 13);
+	put(&b, (uint8_t[]){ 0xff, 0xc4, 0, 20, 0x00, 1 }, 6), fill(&b, 15, 0), fill(&b, 1, 0);
+	jpeg_scan(&b, 0, 0, 0), fill(&b, 1024, 0);
+	rc = decode(PIC_JPEG, &b, 2 << 20, &s);
+	CHECK(!rc && s.partial && s.pic.px && s.pic.px[0] == 128, "JPEG: half of a progressive picture's first scan: %s",
+	      rc ? "refused" : s.partial ? "damaged" : "not said to be damaged");
+	pic_free(&s.pic);
 	free(b.d);
 }
 

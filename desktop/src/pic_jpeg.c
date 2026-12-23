@@ -18,7 +18,7 @@
  * marker that is not there does not start that count again. All the
  * scans together may decode or pass over JPEG_PASSES times the picture's
  * blocks; a progressive picture's usual ten scans are about five. Past
- * that the scans that were read are shown.
+ * that the scans that were read are shown, as a damaged picture.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -599,7 +599,7 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 	j->d = d;
 	j->n = n;
 	j->transform = -1;
-	int rc = -1, buffered = 0, scans = 0;
+	int rc = -1, buffered = 0, scans = 0, cut = 0;
 	size_t pos = 2;
 	while (span_ok(pos, 4, n)) {
 		if (d[pos] != 0xff) { pos++; continue; }
@@ -735,12 +735,20 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 				buffered = 1;
 			}
 			scans++;
-			/* A damaged scan still leaves the coarser ones to show. */
-			if (scan_buffered(j, which, ns)) break;
+			/* A scan that is damaged, cut short or past the work allowed
+			 * still leaves the coarser ones to show. */
+			if (scan_buffered(j, which, ns)) {
+				cut = 1;
+				break;
+			}
 			pos = j->pos;
 		}
 	}
-	if (buffered) rc = output_buffered(j, s);
+	if (buffered) {
+		rc = output_buffered(j, s);
+		/* Shown, and said to be damaged: it is not all of the picture. */
+		if (!rc && cut) rc = -1;
+	}
 done:
 	for (int i = 0; i < 4; i++) {
 		free(j->comp[i].coef);
