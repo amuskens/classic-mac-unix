@@ -1,0 +1,118 @@
+Subject: [PATCH] sched: start the fair server only with real-time tasks queued
+
+The fair server (rq->fair_server, a deadline server of 50 ms per
+second) starts with the first fair task on the runqueue and stays up
+while any is queued.  Under a CPU-bound fair task it charges every
+update_curr() (update_curr_dl_se()), and once its budget is used it
+throttles and arms its replenishment timer.  It exists to give fair
+tasks their share against real-time and deadline tasks.  A machine
+that runs none pays for it on every scheduler update: on a 68030 about
+0.3% of all cycles.
+
+fair_server=lazy, the new default: enqueue_task_fair() starts the
+server only if a real-time or deadline task is queued too, and
+enqueue_task_rt() and enqueue_task_dl() start it, through
+fair_server_kick(), when fair tasks are queued already.  It stops by
+itself as before, when no fair task is left.  So the server runs
+whenever a real-time or deadline task and a fair task are on the
+runqueue together, which is when it can do anything; its budget starts
+from that moment, as it does for a fair task that has just woken.
+
+fair_server=on starts it with the first fair task, as before.
+
+---
+diff --git a/kernel/sched/deadline.c b/kernel/sched/deadline.c
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -1826,6 +1826,32 @@ void dl_server_start(struct sched_dl_entity *dl_se)
+ 		resched_curr(dl_se->rq);
+ }
+ 
++bool fair_server_lazy __read_mostly = true;
++
++static int __init fair_server_setup(char *str)
++{
++	if (!strcmp(str, "on"))
++		fair_server_lazy = false;
++	else if (!strcmp(str, "lazy"))
++		fair_server_lazy = true;
++	else
++		return 0;
++	return 1;
++}
++__setup("fair_server=", fair_server_setup);
++
++/*
++ * A real-time or deadline task was queued: with fair_server=lazy, start
++ * the fair server now if fair tasks are queued (enqueue_task_fair() did
++ * not start it for them).  It stops by itself once no fair task is left
++ * (dl_server_stop() from the server's pick).
++ */
++void fair_server_kick(struct rq *rq)
++{
++	if (fair_server_lazy && rq->cfs.h_nr_queued && cpu_online(cpu_of(rq)))
++		dl_server_start(&rq->fair_server);
++}
++
+ void dl_server_stop(struct sched_dl_entity *dl_se)
+ {
+ 	if (!dl_server(dl_se) || !dl_server_active(dl_se))
+@@ -2341,6 +2367,8 @@ static void enqueue_task_dl(struct rq *rq, struct task_struct *p, int flags)
+ 	if (dl_server(&p->dl))
+ 		return;
+ 
++	fair_server_kick(rq);
++
+ 	if (task_is_blocked(p))
+ 		return;
+ 
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -7188,7 +7188,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 			h_nr_idle = 1;
+ 	}
+ 
+-	if (!rq_h_nr_queued && rq->cfs.h_nr_queued)
++	if (!rq_h_nr_queued && rq->cfs.h_nr_queued && fair_server_wanted(rq))
+ 		dl_server_start(&rq->fair_server);
+ 
+ 	/* At this point se is NULL and we are at root level*/
+diff --git a/kernel/sched/rt.c b/kernel/sched/rt.c
+--- a/kernel/sched/rt.c
++++ b/kernel/sched/rt.c
+@@ -1439,6 +1439,7 @@ enqueue_task_rt(struct rq *rq, struct task_struct *p, int flags)
+ 	update_stats_wait_start_rt(rt_rq_of_se(rt_se), rt_se);
+ 
+ 	enqueue_rt_entity(rt_se, flags);
++	fair_server_kick(rq);
+ 
+ 	if (task_is_blocked(p))
+ 		return;
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -423,6 +423,23 @@ static inline bool dl_server_active(struct sched_dl_entity *dl_se)
+ 	return dl_se->dl_server_active;
+ }
+ 
++/*
++ * fair_server=lazy (the default): the fair server starts only while a
++ * real-time or deadline task is queued beside the fair ones, from
++ * fair_server_kick() in their enqueue paths.  It exists to give fair tasks
++ * their share against those; with none queued it would only cost every
++ * update_curr() its accounting and arm its timer once a period.
++ * fair_server=on starts it with the first fair task, as before.
++ */
++extern bool fair_server_lazy;
++
++static inline bool fair_server_wanted(struct rq *rq)
++{
++	return !fair_server_lazy || rq->rt.rt_nr_running || rq->dl.dl_nr_running;
++}
++
++extern void fair_server_kick(struct rq *rq);
++
+ #ifdef CONFIG_CGROUP_SCHED
+ 
+ extern struct list_head task_groups;

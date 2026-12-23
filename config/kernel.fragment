@@ -197,6 +197,11 @@ CONFIG_TIME_NS=n
 # unlike RLIMIT_NPROC, does not count the same user's other Macs
 CONFIG_CGROUPS=y
 CONFIG_CGROUP_PIDS=y
+# No CPU times in a non-root cgroup's cpu.stat unless booted with
+# cgroup_cputime=on (patch 0178, docs/sched-overhead.md): nothing reads them,
+# and the accounting ran at every scheduler update of every Mac. Portable
+# (030) profile only: the quadra profile sets it =y.
+CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON=n
 # --- NuBus card passthrough to one macbox (patches/kernel/0050-0052,
 # docs/nubus-passthrough.md). Inert unless nubus_pt=<slots> is on the
 # kernel command line.

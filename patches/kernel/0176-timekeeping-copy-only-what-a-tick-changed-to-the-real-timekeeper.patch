@@ -1,0 +1,159 @@
+Subject: [PATCH] timekeeping: copy only what a tick changed to the real timekeeper
+
+Every tick ends in timekeeping_update_from_shadow(), which recomputes
+the ktime bases of the shadow timekeeper (two 64-bit multiplies) and
+then copies the whole shadow (about 200 bytes) over the real
+timekeeper.  A plain tick, one that set no clock, changes a short list
+of fields: the accumulation (cycle_last, xtime_nsec, xtime_sec,
+raw_sec, ntp_error), the NTP adjustment (mult, xtime_interval,
+ntp_tick, ntp_err_mult, skip_second_overflow), coarse_nsec, the leap
+state and the bases; the bases change only when xtime_sec or raw_sec
+moves, once a second.  Anything else (a leap second, a clock set, a
+clocksource change, adjtimex) sets an action and keeps the full copy.
+
+Make __timekeeping_advance() call timekeeping_update_tick() for a
+TK_ADV_TICK of the core timekeeper that set no clock: it updates the
+leap state and recomputes the bases only when their second moved, then
+updates the vsyscall data, the pvclock notifier and the NMI-safe fast
+timekeepers as before, and copies the listed fields.  Both timekeepers
+are equal before the tick, so they are equal after it.
+
+On a 68030 (Snow's SE/30 model, HZ=60, periodic tick) the update and
+its memcpy() were about 1.35% of all cycles under a busy Mac OS; see
+docs/performance-030.md for the figures with this patch.
+
+timekeeping_shadow_full=1 on the command line, or 1 in
+/sys/module/kernel/parameters/timekeeping_shadow_full, copies the
+whole timekeeper on every tick again.  timekeeping_shadow_check=1 (the
+same two ways) recomputes the bases the old way after every fast
+update and compares both timekeepers; it warns once if a base or a
+field differs.  It is for test kernels: it costs two memcmp()s a tick.
+
+---
+diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -706,6 +706,110 @@ static void timekeeping_restore_shadow(struct tk_data *tkd)
+ 	memcpy(&tkd->shadow_timekeeper, &tkd->timekeeper, sizeof(tkd->timekeeper));
+ }
+ 
++/*
++ * timekeeping_shadow_full=1 on the command line (or 1 written to
++ * /sys/module/kernel/parameters/timekeeping_shadow_full) makes every tick
++ * copy the whole shadow timekeeper again.  timekeeping_shadow_check=1
++ * compares the two timekeepers after every copy of a tick's fields and
++ * warns once if they differ (a field this list misses); it is for test
++ * kernels, it costs a memcmp() per tick.
++ */
++static bool tk_shadow_full __read_mostly;
++core_param(timekeeping_shadow_full, tk_shadow_full, bool, 0644);
++static bool tk_shadow_check __read_mostly;
++core_param(timekeeping_shadow_check, tk_shadow_check, bool, 0644);
++
++/*
++ * timekeeping_update_tick - the update of the real timekeeper after a
++ * plain tick of the core timekeeper.
++ *
++ * timekeeping_update_from_shadow() copies the whole shadow timekeeper
++ * (some 200 bytes) to the real one and recomputes the ktime bases with
++ * 64-bit multiplies, on every tick.  A tick that set no clock (action 0
++ * from __timekeeping_advance() in TK_ADV_TICK mode) changes only the
++ * fields below: logarithmic_accumulation(), accumulate_nsecs_to_secs()
++ * without a leap second (a leap second sets TK_CLOCK_WAS_SET),
++ * timekeeping_adjust(), timekeeping_apply_adjustment(),
++ * tk_update_coarse_nsecs(), tk_update_leap_state() and the bases.  The
++ * bases change with xtime_sec and raw_sec only, which move once a second;
++ * wall_to_monotonic and offs_real do not move without TK_CLOCK_WAS_SET.
++ * Both timekeepers are equal before the tick (every update ends with them
++ * equal, timekeeping_restore_shadow() makes them equal again), so copying
++ * these fields leaves them equal after it.
++ *
++ * The NMI-safe fast timekeepers are updated as before.  m68k and the other
++ * users of this path have no vDSO data to update; update_vsyscall() and
++ * the pvclock notifier are called as before.
++ */
++static void timekeeping_update_tick(struct tk_data *tkd)
++{
++	struct timekeeper *tk = &tkd->shadow_timekeeper;
++	struct timekeeper *rtk = &tkd->timekeeper;
++	u32 nsec;
++
++	write_seqcount_begin(&tkd->seq);
++
++	tk_update_leap_state(tk);
++
++	/* tk_update_ktime_data() and base_real, when a second moved */
++	if (tk->xtime_sec != rtk->xtime_sec) {
++		u64 seconds = (u64)(tk->xtime_sec + tk->wall_to_monotonic.tv_sec);
++
++		tk->tkr_mono.base = ns_to_ktime(seconds * NSEC_PER_SEC +
++						(u32)tk->wall_to_monotonic.tv_nsec);
++		tk->tkr_mono.base_real = tk->tkr_mono.base + tk->offs_real;
++	}
++	/*
++	 * coarse_nsec is xtime_nsec >> shift here: a tick accumulated at
++	 * least one interval, so __timekeeping_advance() has just set it.
++	 */
++	nsec = (u32)tk->wall_to_monotonic.tv_nsec + tk->coarse_nsec;
++	tk->ktime_sec = (unsigned long)(tk->xtime_sec + tk->wall_to_monotonic.tv_sec) +
++			(nsec >= NSEC_PER_SEC);
++	if (tk->raw_sec != rtk->raw_sec)
++		tk->tkr_raw.base = ns_to_ktime(tk->raw_sec * NSEC_PER_SEC);
++
++	update_vsyscall(tk);
++	update_pvclock_gtod(tk, false);
++	update_fast_timekeeper(&tk->tkr_mono, &tk_fast_mono);
++	update_fast_timekeeper(&tk->tkr_raw,  &tk_fast_raw);
++
++	rtk->tkr_mono.cycle_last	= tk->tkr_mono.cycle_last;
++	rtk->tkr_mono.mult		= tk->tkr_mono.mult;
++	rtk->tkr_mono.xtime_nsec	= tk->tkr_mono.xtime_nsec;
++	rtk->tkr_mono.base		= tk->tkr_mono.base;
++	rtk->tkr_mono.base_real		= tk->tkr_mono.base_real;
++	rtk->xtime_sec			= tk->xtime_sec;
++	rtk->ktime_sec			= tk->ktime_sec;
++	rtk->coarse_nsec		= tk->coarse_nsec;
++	rtk->tkr_raw.cycle_last		= tk->tkr_raw.cycle_last;
++	rtk->tkr_raw.xtime_nsec		= tk->tkr_raw.xtime_nsec;
++	rtk->tkr_raw.base		= tk->tkr_raw.base;
++	rtk->raw_sec			= tk->raw_sec;
++	rtk->xtime_interval		= tk->xtime_interval;
++	rtk->next_leap_ktime		= tk->next_leap_ktime;
++	rtk->ntp_tick			= tk->ntp_tick;
++	rtk->ntp_error			= tk->ntp_error;
++	rtk->ntp_err_mult		= tk->ntp_err_mult;
++	rtk->skip_second_overflow	= tk->skip_second_overflow;
++
++	if (unlikely(tk_shadow_check)) {
++		static struct timekeeper ref;	/* under tkd->lock */
++
++		/* The bases as timekeeping_update_from_shadow() makes them */
++		memcpy(&ref, tk, sizeof(ref));
++		tk_update_ktime_data(&ref);
++		ref.tkr_mono.base_real = ref.tkr_mono.base + ref.offs_real;
++		if (memcmp(&ref, tk, sizeof(ref)))
++			WARN_ONCE(1, "timekeeping: timekeeping_update_tick() computed a base differently\n");
++		if (memcmp(rtk, tk, sizeof(*tk))) {
++			WARN_ONCE(1, "timekeeping: a tick changed a field timekeeping_update_tick() does not copy\n");
++			memcpy(rtk, tk, sizeof(*tk));
++		}
++	}
++	write_seqcount_end(&tkd->seq);
++}
++
+ static void timekeeping_update_from_shadow(struct tk_data *tkd, unsigned int action)
+ {
+ 	struct timekeeper *tk = &tkd->shadow_timekeeper;
+@@ -2408,7 +2512,11 @@ static bool __timekeeping_advance(struct tk_data *tkd, enum timekeeping_adv_mode
+ 	if (orig_offset != offset)
+ 		tk_update_coarse_nsecs(tk);
+ 
+-	timekeeping_update_from_shadow(tkd, clock_set);
++	if (!clock_set && mode == TK_ADV_TICK && tk->id == TIMEKEEPER_CORE &&
++	    likely(!tk_shadow_full))
++		timekeeping_update_tick(tkd);
++	else
++		timekeeping_update_from_shadow(tkd, clock_set);
+ 
+ 	return !!clock_set;
+ }

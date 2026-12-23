@@ -57,7 +57,7 @@ static int pt_fd = -1;
 static int pt_slot = -1;
 static uint32 pt_base;
 static pthread_t pt_thread;
-static volatile bool pt_pending;		// slot interrupt waiting for the Mac
+volatile bool nubus_pt_pending;	// slot interrupt waiting for the Mac (emul_op.cpp reads it)
 static volatile uint32 pt_kernel_irqs;	// as counted by the kernel
 static volatile uint32 pt_serviced, pt_unserviced_tries, pt_no_queue, pt_unmask_failures;
 static volatile uint32 pt_unclaimed_ms;	// when an interrupt first went unclaimed (0: none)
@@ -177,7 +177,7 @@ static void *pt_thread_func(void *arg)
 			uint32 count;
 			if (read(pt_fd, &count, sizeof count) == sizeof count) {
 				pt_kernel_irqs = count;
-				pt_pending = true;
+				nubus_pt_pending = true;
 				SetInterruptFlag(INTFLAG_NUBUS);
 				TriggerInterrupt();
 			}
@@ -189,13 +189,13 @@ static void *pt_thread_func(void *arg)
 		// interrupts off), or retried without any handler claiming it
 		uint32 now = now_ms(), unclaimed = pt_unclaimed_ms;
 		// A retry unmasked the slot and the card stayed quiet: settled
-		if (unclaimed && !pt_pending && now - pt_last_retry_ms > 1000) {
+		if (unclaimed && !nubus_pt_pending && now - pt_last_retry_ms > 1000) {
 			pt_unclaimed_ms = 0;
 			unclaimed = 0;
 		}
 		// pending and nothing serviced since: the Mac has not run the queue
 		uint32 serv = pt_serviced;
-		if (pt_pending && serv == last_serviced) {
+		if (nubus_pt_pending && serv == last_serviced) {
 			if (!pending_since)
 				pending_since = now;
 		} else {
@@ -234,7 +234,7 @@ static void *pt_thread_func(void *arg)
  */
 void NubusPassthroughInterrupt(void)
 {
-	if (!pt_pending)
+	if (!nubus_pt_pending)
 		return;
 	uint32 qdt = ReadMacInt32(0xd04);
 	bool serviced = false;
@@ -257,7 +257,7 @@ void NubusPassthroughInterrupt(void)
 		pt_no_queue++;		// Slot Manager not up yet
 	}
 	if (serviced) {
-		pt_pending = false;
+		nubus_pt_pending = false;
 		pt_serviced++;
 		pt_unclaimed_ms = 0;
 		pt_unmask();
@@ -274,7 +274,7 @@ void NubusPassthroughInterrupt(void)
 			pt_unclaimed_ms = now;
 		if (now - pt_last_retry_ms >= PT_RETRY_MS) {
 			pt_last_retry_ms = now;
-			pt_pending = false;
+			nubus_pt_pending = false;
 			pt_unmask();
 		}
 	}
@@ -288,7 +288,7 @@ void NubusPassthroughReport(void)
 	char buf[160];
 	int n = snprintf(buf, sizeof buf, "macbox: nubus: slot %X: kernel IRQs %u, serviced %u, unserviced tries %u, no queue %u, pending %d\n",
 	                 pt_slot, (unsigned)pt_kernel_irqs, (unsigned)pt_serviced, (unsigned)pt_unserviced_tries,
-	                 (unsigned)pt_no_queue, (int)pt_pending);
+	                 (unsigned)pt_no_queue, (int)nubus_pt_pending);
 	if (n > 0)
 		write(2, buf, n < (int)sizeof buf ? n : (int)sizeof buf - 1);
 }

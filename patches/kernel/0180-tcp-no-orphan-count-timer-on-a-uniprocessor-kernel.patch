@@ -1,0 +1,63 @@
+Subject: [PATCH] tcp: no orphan count timer on a uniprocessor kernel
+
+tcp_orphan_update() runs every 100 ms, forever, to cache the sum of the
+per-CPU orphan counts, so that tcp_too_many_orphans() need not add them
+up at every check.  On a uniprocessor kernel the sum is a single
+counter, and the timer costs a timer softirq ten times a second; with a
+periodic tick, TIMER_DEFERRABLE does not defer it.  On a 68030 Mac it
+is about 0.35% of all cycles.
+
+Without CONFIG_SMP, read the count in tcp_too_many_orphans() and do not
+start the timer.  The value is the same, and now current rather than up
+to 100 ms old.  tcp_orphan_timer=on on the command line starts the
+timer and uses its cache as before.
+
+---
+diff --git a/net/ipv4/tcp.c b/net/ipv4/tcp.c
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -3105,10 +3105,32 @@ static void tcp_orphan_update(struct timer_list *unused)
+ 	mod_timer(&tcp_orphan_timer, jiffies + TCP_ORPHAN_TIMER_PERIOD);
+ }
+ 
++/*
++ * The timer keeps a sum of the per-CPU orphan counts, which would be too
++ * slow to add up at every check on a large machine.  On a uniprocessor
++ * kernel the sum is one counter, and the timer only costs a timer softirq
++ * ten times a second, forever: there tcp_too_many_orphans() reads the
++ * count itself, and the timer is not started.  tcp_orphan_timer=on on the
++ * command line starts it as before.
++ */
++#ifdef CONFIG_SMP
++#define tcp_orphan_timer_on true
++#else
++static bool tcp_orphan_timer_on __ro_after_init;
++
++static int __init tcp_orphan_timer_setup(char *str)
++{
++	return kstrtobool(str, &tcp_orphan_timer_on) == 0;
++}
++__setup("tcp_orphan_timer=", tcp_orphan_timer_setup);
++#endif
++
+ static bool tcp_too_many_orphans(int shift)
+ {
+-	return READ_ONCE(tcp_orphan_cache) << shift >
+-		READ_ONCE(sysctl_tcp_max_orphans);
++	int orphans = tcp_orphan_timer_on ? READ_ONCE(tcp_orphan_cache) :
++					    tcp_orphan_count_sum();
++
++	return orphans << shift > READ_ONCE(sysctl_tcp_max_orphans);
+ }
+ 
+ static bool tcp_out_of_memory(const struct sock *sk)
+@@ -5277,7 +5299,8 @@ void __init tcp_init(void)
+ 	percpu_counter_init(&tcp_sockets_allocated, 0, GFP_KERNEL);
+ 
+ 	timer_setup(&tcp_orphan_timer, tcp_orphan_update, TIMER_DEFERRABLE);
+-	mod_timer(&tcp_orphan_timer, jiffies + TCP_ORPHAN_TIMER_PERIOD);
++	if (tcp_orphan_timer_on)
++		mod_timer(&tcp_orphan_timer, jiffies + TCP_ORPHAN_TIMER_PERIOD);
+ 
+ 	inet_hashinfo2_init(&tcp_hashinfo, "tcp_listen_portaddr_hash",
+ 			    thash_entries, 21,  /* one slot per 2 MB*/

@@ -1,0 +1,102 @@
+Subject: [PATCH] cgroup: boot switch for the base CPU time accounting
+
+With CONFIG_CGROUPS every update_curr() and every user or system tick
+of a task outside the root cgroup adds the time to the cgroup's per-CPU
+base statistics and marks it in the rstat tree (__css_rstat_updated()),
+for usage_usec, user_usec and system_usec in its cpu.stat.  It cannot
+be turned off.  On a uniprocessor 68030 that runs every Mac in its own
+cgroup (for the pids controller) it is about 0.4% of all cycles, and
+nothing reads those files.
+
+Add cgroup_cputime= (a boolean) to turn the accounting on or off, and
+CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON (default y) for the default.
+With it off the CPU times in a non-root cgroup's cpu.stat stay 0; the
+root cgroup's come from the CPU statistics and are right either way.
+cpuacct, when configured, is not affected.
+
+Copland's kernels are made from allnoconfig and a fragment, so they get
+CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON=n: off unless cgroup_cputime=on
+is on the command line.
+
+---
+diff --git a/include/linux/cgroup.h b/include/linux/cgroup.h
+--- a/include/linux/cgroup.h
++++ b/include/linux/cgroup.h
+@@ -790,6 +790,7 @@ static inline void cpuacct_account_field(struct task_struct *tsk, int index,
+ 					 u64 val) {}
+ #endif
+ 
++extern bool cgroup_base_cputime;
+ void __cgroup_account_cputime(struct cgroup *cgrp, u64 delta_exec);
+ void __cgroup_account_cputime_field(struct cgroup *cgrp,
+ 				    enum cpu_usage_stat index, u64 delta_exec);
+@@ -801,6 +802,8 @@ static inline void cgroup_account_cputime(struct task_struct *task,
+ 
+ 	cpuacct_charge(task, delta_exec);
+ 
++	if (!cgroup_base_cputime)
++		return;
+ 	cgrp = task_dfl_cgroup(task);
+ 	if (cgroup_parent(cgrp))
+ 		__cgroup_account_cputime(cgrp, delta_exec);
+@@ -814,6 +817,8 @@ static inline void cgroup_account_cputime_field(struct task_struct *task,
+ 
+ 	cpuacct_account_field(task, index, delta_exec);
+ 
++	if (!cgroup_base_cputime)
++		return;
+ 	cgrp = task_dfl_cgroup(task);
+ 	if (cgroup_parent(cgrp))
+ 		__cgroup_account_cputime_field(cgrp, index, delta_exec);
+diff --git a/init/Kconfig b/init/Kconfig
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1031,6 +1031,20 @@ config CGROUP_FAVOR_DYNMODS
+ 
+           Say N if unsure.
+ 
++config CGROUP_BASE_CPUTIME_DEFAULT_ON
++	bool "Account CPU time in every cgroup's cpu.stat by default"
++	default y
++	help
++	  The CPU time of every task outside the root cgroup is added to its
++	  cgroup's base statistics (usage_usec, user_usec, system_usec in
++	  cpu.stat) at every scheduler update and tick.  Say N to make that
++	  accounting start off; cgroup_cputime=on on the command line turns
++	  it on, cgroup_cputime=off turns it off with Y.  With it off, the
++	  CPU times in a non-root cgroup's cpu.stat stay 0.  For small
++	  machines on which nothing reads them.
++
++	  Say Y if unsure.
++
+ config MEMCG
+ 	bool "Memory controller"
+ 	select PAGE_COUNTER
+diff --git a/kernel/cgroup/rstat.c b/kernel/cgroup/rstat.c
+--- a/kernel/cgroup/rstat.c
++++ b/kernel/cgroup/rstat.c
+@@ -628,6 +628,24 @@ static void cgroup_base_stat_cputime_account_end(struct cgroup *cgrp,
+ 	put_cpu_ptr(rstatbc);
+ }
+ 
++/*
++ * cgroup_cputime=off on the command line stops the CPU time accounting of
++ * the cgroup base stat: every update_curr() and every user or system tick
++ * of a task outside the root cgroup updates its cgroup's per-CPU counters
++ * and the rstat tree.  The usage_usec, user_usec and system_usec of a
++ * non-root cgroup's cpu.stat then stay 0; the root cgroup's are taken from
++ * the CPU statistics and stay right.  For a small machine that reads no
++ * cpu.stat.  cgroup_cputime=on accounts as before.  The default is on, or
++ * off with CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON=n.
++ */
++bool cgroup_base_cputime __read_mostly = IS_ENABLED(CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON);
++
++static int __init cgroup_cputime_setup(char *str)
++{
++	return kstrtobool(str, &cgroup_base_cputime) == 0;
++}
++__setup("cgroup_cputime=", cgroup_cputime_setup);
++
+ void __cgroup_account_cputime(struct cgroup *cgrp, u64 delta_exec)
+ {
+ 	struct cgroup_rstat_base_cpu *rstatbc;

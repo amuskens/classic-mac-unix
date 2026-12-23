@@ -10,8 +10,38 @@
 #include "snapshot.h"
 #include "../../desktop/src/deskproto.h"
 #include "audio_pace.h"
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+
+// The lean level-1 handler (docs/performance-030.md, "The level-1 handler
+// with the sound silent"): emul_op.cpp calls AudioInterrupt() only with
+// sound open and NubusPassthroughInterrupt() only with a slot interrupt
+// pending, and tests the rarer interrupt flags only when one is set;
+// AudioInterrupt() returns before building a block when nothing plays or
+// records; timer.cpp keeps the earliest Time Manager task between ticks.
+// Off: MACBOX_LEAN_IRQ=0, /etc/macbox/no-lean-irq or the boot word
+// nomacleanirq. Read once, before main(), so that every file sees one value.
+static bool lean_irq_init()
+{
+	const char *e = getenv("MACBOX_LEAN_IRQ");
+	if (e && !strcmp(e, "0")) return false;
+	if (access("/etc/macbox/no-lean-irq", F_OK) == 0) return false;
+	char line[1024];
+	int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t n = read(fd, line, sizeof line - 1);
+		close(fd);
+		if (n > 0) {
+			line[n] = 0;
+			for (char *w = strtok(line, " \n"); w; w = strtok(NULL, " \n"))
+				if (!strcmp(w, "nomacleanirq")) return false;
+		}
+	}
+	return true;
+}
+bool macbox_lean_irq = lean_irq_init();
 
 extern bool DeskPlayback(const desk_pcm &);
 extern int InstallSoundDriver(uint32 *);
@@ -271,6 +301,13 @@ static void send_block(desk_pcm &block)
 void AudioInterrupt()
 {
 	if (!audio_open) return;
+	// Nothing plays and nothing records: what the code below would do
+	// without building and zeroing a block it would not send.
+	if (macbox_lean_irq && !(read_pb && !paused) && AudioStatus.num_sources <= 0) {
+		play.last_ns = 0;
+		pace.stop();
+		return;
+	}
 	desk_pcm block = {};
 	if (read_pb && !paused) {
 		record_tick();
