@@ -320,6 +320,7 @@ typedef struct {
 	uint32_t ssz, cutoff;
 	uint8_t *mini, *minifat;	/* the small streams and their chain table */
 	size_t mini_n, minifat_n;
+	int root;			/* the root entry has been read */
 } Ole;
 
 typedef struct {
@@ -410,8 +411,13 @@ static int ole_find(Ole *o, const char *name, OleStream *st)
 		for (uint32_t e = 0; e + 128 <= o->ssz; e += 128) {
 			const uint8_t *x = p + e;
 			int type = x[0x42];
-			if (type == 5 && !o->mini) {
-				/* The root entry holds the small streams. */
+			if (type == 5 && !o->root) {
+				/* The root entry holds the small streams. It is read
+				 * once, whether or not that works: each reading
+				 * copies up to the whole file, a damaged directory
+				 * can name a root many times over, and the copies
+				 * of all but the last were never freed. */
+				o->root = 1;
 				uint32_t size = le32(x + 0x78), count = le32(o->d + 0x40);
 				if (size && count && count < 65536) {
 					o->mini = ole_chain(o, le32(x + 0x74), size);

@@ -555,8 +555,14 @@ static int image_pic(Ctx *c, const PdfObj *res, const PdfObj *img, int want_w, i
 	if (st.image == 'D') {
 		int r = jpeg_decode(st.in, st.end - st.in, &sink);
 		pdf_stream_close(&st);
+		pic_end(&sink);
 		*out = sink.pic;
-		return r || !out->px ? -1 : 0;
+		if (r || !out->px) {
+			/* A damaged picture is not drawn, and not kept either. */
+			pic_free(out);
+			return -1;
+		}
+		return 0;
 	}
 	if (st.image) {
 		pdf_stream_close(&st);
@@ -621,6 +627,7 @@ static int image_pic(Ctx *c, const PdfObj *res, const PdfObj *img, int want_w, i
 	free(raw);
 	free(row);
 	pdf_stream_close(&st);
+	pic_end(&sink);
 	*out = sink.pic;
 	if (!ok || !out->px) {
 		pic_free(out);

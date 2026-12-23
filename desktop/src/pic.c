@@ -140,6 +140,13 @@ void pic_row(PicSink *s, int y, const uint8_t *row)
 	s->rows++;
 }
 
+void pic_end(PicSink *s)
+{
+	if (s->pic.px && s->n > 1) flush(s);
+	free(s->acc);
+	s->acc = NULL;
+}
+
 void pic_free(Pic *p)
 {
 	free(p->px);
@@ -349,9 +356,7 @@ int pic_decode(int kind, const uint8_t *d, size_t n, int page, PicSink *s)
 	case PIC_PAINT: rc = paint_decode(d, n, s); break;
 	}
 	if (s->probe) return s->pic.full_w > 0 ? 0 : -1;
-	if (s->pic.px && s->n > 1) flush(s);
-	free(s->acc);
-	s->acc = NULL;
+	pic_end(s);
 	if (rc && s->pic.px && s->got) {
 		/* Show what there is of a damaged file. */
 		s->partial = 1;

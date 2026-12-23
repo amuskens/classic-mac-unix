@@ -76,6 +76,10 @@ int pic_size(PicSink *s, int w, int h);
 /* One row, gray bytes or R, G, B bytes. Rows come in order, top to bottom
  * or bottom to top. */
 void pic_row(PicSink *s, int y, const uint8_t *row);
+/* After the last row, for a caller that fills a sink itself and not
+ * through pic_decode: stores the last reduced row and frees what the sink
+ * worked with. The picture stays, to be freed with pic_free. */
+void pic_end(PicSink *s);
 
 int png_decode(const uint8_t *d, size_t n, PicSink *s);
 int jpeg_decode(const uint8_t *d, size_t n, PicSink *s);
