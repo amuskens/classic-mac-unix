@@ -1,0 +1,1335 @@
+/*
+ * web_html.c - reading a page for Expedition (web.h).
+ *
+ * One pass over the HTML makes the flat list of items that web_layout.c
+ * sets in lines. Elements are followed only as far as they change what
+ * the text looks like: there is no tree. Scripts and style sheets are
+ * skipped. The input is untrusted and may be any bytes at all.
+ */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include "doc.h"
+#include "web.h"
+
+/* ------------------------------------------------------------ memory */
+
+static int room_(WebDoc *d, void *arr, int *cap, int n, size_t size)
+{
+	if (n < *cap) return 1;
+	int nc = d->partial == 2 ? *cap + 8 : *cap ? *cap * 2 : 32;
+	long more = (long)(nc - *cap) * (long)size;
+	void *p;
+	memcpy(&p, arr, sizeof p);
+	if (d->used + more > d->max || !(p = realloc(p, (size_t)nc * size))) {
+		d->partial = 1;
+		return 0;
+	}
+	memcpy(arr, &p, sizeof p);
+	d->used += more;
+	*cap = nc;
+	return 1;
+}
+#define ROOM(d, arr, n, cap) room_(d, &(arr), &(cap), n, sizeof *(arr))
+
+static int pool_room(WebDoc *d, size_t more)
+{
+	if (d->pool_n + more <= d->pool_cap) return 1;
+	size_t nc = d->pool_cap ? d->pool_cap * 2 : 4096;
+	while (nc < d->pool_n + more) nc *= 2;
+	if (d->partial == 2) nc = d->pool_n + more + 128;
+	char *p;
+	if (d->used + (long)(nc - d->pool_cap) > d->max || !(p = realloc(d->pool, nc))) {
+		d->partial = 1;
+		return 0;
+	}
+	d->used += (long)(nc - d->pool_cap);
+	d->pool = p;
+	d->pool_cap = nc;
+	return 1;
+}
+
+/* A string in the pool. 0 is the empty string. */
+static uint32_t pool_str(WebDoc *d, const char *s, size_t n)
+{
+	if (!n || !pool_room(d, n + 1)) return 0;
+	uint32_t at = (uint32_t)d->pool_n;
+	memcpy(d->pool + at, s, n);
+	d->pool[at + n] = 0;
+	d->pool_n += n + 1;
+	return at;
+}
+
+void web_doc_free(WebDoc *d)
+{
+	for (int i = 0; i < d->n_images; i++) pic_free(&d->images[i].pic);
+	for (int i = 0; i < d->n_controls; i++) free(d->controls[i].edit);
+	free(d->pool);
+	free(d->items);
+	free(d->links);
+	free(d->images);
+	free(d->controls);
+	free(d->options);
+	free(d->forms);
+	free(d->anchors);
+	memset(d, 0, sizeof *d);
+}
+
+/* -------------------------------------------------------- characters */
+
+/* A Unicode character as MacRoman, or 0 for one that leaves no mark. */
+static int to_mac(uint32_t c)
+{
+	if (c < 127) return c >= 32 || c == '\n' || c == '\t' ? (int)c : 0;
+	switch (c) {
+	case 0x2190: case 0x21d0: case 0x25c0: case 0x25c4: case 0x2329: return '<';
+	case 0x2192: case 0x21d2: case 0x25b6: case 0x25ba: case 0x25b8: case 0x232a: case 0x279c: case 0x2794: return '>';
+	case 0x2191: case 0x25b2: case 0x25b4: return '^';
+	case 0x2193: case 0x25bc: case 0x25be: return 'v';
+	case 0x2713: case 0x2714: return 0xc3;	/* a check mark: the root sign */
+	case 0x2717: case 0x2718: case 0x2715: case 0x2716: return 'x';
+	case 0x2605: case 0x2606: case 0x2217: return '*';
+	case 0x00b7: case 0x2219: case 0x22c5: return 0xe1;
+	case 0x2502: case 0x2503: return '|';
+	case 0x2500: case 0x2501: return '-';
+	case 0xfffd: return '?';
+	}
+	/* Pictures in type (emoji, icon fonts) and marks that only join or
+	 * vary them: nothing is better than a row of question marks. */
+	if (c >= 0x1f000 || (c >= 0xfe00 && c <= 0xfe0f) || c == 0x200d || c == 0x20e3 ||
+	    (c >= 0xe000 && c < 0xf8ff) || (c >= 0x2600 && c < 0x27c0) || (c >= 0x2b00 && c < 0x2c00)) return 0;
+	return doc_macroman(c);
+}
+
+/* The HTML names for U+00A0 to U+00FF, in order. */
+static const char *const latin1[96] = {
+	"nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf", "laquo",
+	"not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro", "para", "middot",
+	"cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest", "Agrave", "Aacute", "Acirc",
+	"Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc", "Euml", "Igrave", "Iacute",
+	"Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc", "Otilde", "Ouml", "times", "Oslash",
+	"Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN", "szlig", "agrave", "aacute", "acirc", "atilde",
+	"auml", "aring", "aelig", "ccedil", "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc",
+	"iuml", "eth", "ntilde", "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave",
+	"uacute", "ucirc", "uuml", "yacute", "thorn", "yuml"
+};
+static const struct { const char *name; uint16_t c; } named[] = {
+	{ "amp", '&' }, { "lt", '<' }, { "gt", '>' }, { "quot", '"' }, { "apos", '\'' },
+	{ "ndash", 0x2013 }, { "mdash", 0x2014 }, { "lsquo", 0x2018 }, { "rsquo", 0x2019 }, { "sbquo", 0x201a },
+	{ "ldquo", 0x201c }, { "rdquo", 0x201d }, { "bdquo", 0x201e }, { "dagger", 0x2020 }, { "Dagger", 0x2021 },
+	{ "bull", 0x2022 }, { "hellip", 0x2026 }, { "permil", 0x2030 }, { "prime", 0x2032 }, { "Prime", 0x2033 },
+	{ "lsaquo", 0x2039 }, { "rsaquo", 0x203a }, { "euro", 0x20ac }, { "trade", 0x2122 }, { "larr", 0x2190 },
+	{ "uarr", 0x2191 }, { "rarr", 0x2192 }, { "darr", 0x2193 }, { "harr", 0x2194 }, { "rArr", 0x21d2 },
+	{ "lArr", 0x21d0 }, { "minus", 0x2212 }, { "ne", 0x2260 }, { "le", 0x2264 }, { "ge", 0x2265 },
+	{ "infin", 0x221e }, { "asymp", 0x2248 }, { "OElig", 0x152 }, { "oelig", 0x153 }, { "Scaron", 0x160 },
+	{ "scaron", 0x161 }, { "Yuml", 0x178 }, { "circ", 0x2c6 }, { "tilde", 0x2dc }, { "ensp", 0x2002 },
+	{ "emsp", 0x2003 }, { "thinsp", 0x2009 }, { "zwnj", 0x200c }, { "zwj", 0x200d }, { "lrm", 0x200e },
+	{ "rlm", 0x200f }, { "pi", 0x3c0 }, { "Omega", 0x3a9 }, { "radic", 0x221a }, { "sum", 0x2211 },
+	{ "part", 0x2202 }, { "int", 0x222b }, { "loz", 0x25ca }, { "fnof", 0x192 }, { "check", 0x2713 },
+	{ "hearts", 0x2665 }, { "star", 0x2605 }, { "sdot", 0x22c5 }, { "lowast", 0x2217 }, { "nbsp", 0xa0 },
+	{ "lang", 0x2329 }, { "rang", 0x232a }, { "frasl", 0x2044 }, { "oline", 0xaf }, { "Delta", 0x2206 }
+};
+
+/* "&name;" or "&#number;" at p (p[0] is the &). Returns the character and
+ * sets *len to what it took, or 0 if this & is only an &. */
+static uint32_t entity(const unsigned char *p, const unsigned char *end, int *len)
+{
+	const unsigned char *q = p + 1;
+	if (q < end && *q == '#') {
+		uint32_t c = 0;
+		int digits = 0;
+		q++;
+		if (q < end && (*q | 32) == 'x') {
+			for (q++; q < end && isxdigit(*q) && digits < 8; q++, digits++)
+				c = c * 16 + (isdigit(*q) ? *q - '0' : (*q | 32) - 'a' + 10);
+		} else {
+			for (; q < end && isdigit(*q) && digits < 8; q++, digits++) c = c * 10 + (*q - '0');
+		}
+		if (!digits) return 0;
+		if (q < end && *q == ';') q++;
+		*len = (int)(q - p);
+		if (c >= 0x80 && c < 0xa0) c = doc_cp1252((int)c);
+		return c && c < 0x110000 ? c : 0xfffd;
+	}
+	char name[12];
+	int n = 0;
+	while (q < end && isalnum(*q) && n < 11) name[n++] = (char)*q++;
+	if (!n || q >= end || *q != ';') return 0;
+	name[n] = 0;
+	*len = n + 2;
+	for (unsigned i = 0; i < sizeof named / sizeof named[0]; i++)
+		if (!strcmp(named[i].name, name)) return named[i].c;
+	for (int i = 0; i < 96; i++)
+		if (!strcmp(latin1[i], name)) return 0xa0 + i;
+	return 0;
+}
+
+/* The character at *pp, which moves past it. */
+static uint32_t next_char(const unsigned char **pp, const unsigned char *end, int latin, int entities)
+{
+	const unsigned char *p = *pp;
+	uint32_t c = *p;
+	if (c < 0x80) {
+		int len;
+		uint32_t e;
+		if (c == '&' && entities && (e = entity(p, end, &len))) {
+			*pp = p + len;
+			return e;
+		}
+		*pp = p + 1;
+		return c;
+	}
+	*pp = p + 1;
+	if (latin) return doc_cp1252((int)c);
+	int more = c >= 0xf0 && c < 0xf8 ? 3 : c >= 0xe0 ? 2 : c >= 0xc2 && c < 0xe0 ? 1 : -1;
+	if (more < 0 || c >= 0xf8 || end - p <= more) return doc_cp1252((int)c);
+	uint32_t u = c & (0x3f >> more);
+	for (int i = 1; i <= more; i++) {
+		if ((p[i] & 0xc0) != 0x80) return doc_cp1252((int)c);
+		u = u << 6 | (p[i] & 0x3f);
+	}
+	*pp = p + 1 + more;
+	return u;
+}
+
+static int put_utf8(char *out, uint32_t c)
+{
+	if (c < 0x80) {
+		out[0] = (char)c;
+		return 1;
+	}
+	if (c < 0x800) {
+		out[0] = (char)(0xc0 | c >> 6);
+		out[1] = (char)(0x80 | (c & 63));
+		return 2;
+	}
+	if (c < 0x10000) {
+		out[0] = (char)(0xe0 | c >> 12);
+		out[1] = (char)(0x80 | (c >> 6 & 63));
+		out[2] = (char)(0x80 | (c & 63));
+		return 3;
+	}
+	out[0] = (char)(0xf0 | c >> 18);
+	out[1] = (char)(0x80 | (c >> 12 & 63));
+	out[2] = (char)(0x80 | (c >> 6 & 63));
+	out[3] = (char)(0x80 | (c & 63));
+	return 4;
+}
+
+/* --------------------------------------------------------------- tags */
+
+enum {
+	T_NONE, T_A, T_ADDRESS, T_AREA, T_ARTICLE, T_ASIDE, T_B, T_BASE, T_BLOCKQUOTE, T_BODY, T_BR, T_BUTTON,
+	T_CAPTION, T_CENTER, T_CITE, T_COL, T_DD, T_DEL, T_DETAILS, T_DFN, T_DIR, T_DIV, T_DL, T_DT, T_EM,
+	T_EMBED, T_FIELDSET, T_FIGCAPTION, T_FIGURE, T_FOOTER, T_FORM, T_FRAME, T_H1, T_H2, T_H3, T_H4, T_H5,
+	T_H6, T_HEAD, T_HEADER, T_HR, T_HTML, T_I, T_IFRAME, T_IMG, T_INPUT, T_INS, T_LEGEND, T_LI, T_LINK,
+	T_MAIN, T_MENU, T_META, T_NAV, T_NOSCRIPT, T_OL, T_OPTGROUP, T_OPTION, T_P, T_PARAM, T_PRE, T_S,
+	T_SCRIPT, T_SECTION, T_SELECT, T_SOURCE, T_STRIKE, T_STRONG, T_STYLE, T_SUMMARY, T_SVG, T_TABLE,
+	T_TBODY, T_TD, T_TEMPLATE, T_TEXTAREA, T_TFOOT, T_TH, T_THEAD, T_TITLE, T_TR, T_TRACK, T_U, T_UL,
+	T_VAR, T_WBR,
+	T_OTHER		/* and above: elements Expedition has no name for */
+};
+
+enum { TF_VOID = 1, TF_BLOCK = 2, TF_HEAD = 4 /* belongs in <head> */, TF_TABLE = 8 /* part of a table's frame */ };
+
+static const struct { const char *name; uint8_t id, flags, before, after; } tags[] = {
+	{ "a", T_A }, { "address", T_ADDRESS, TF_BLOCK }, { "area", T_AREA, TF_VOID },
+	{ "article", T_ARTICLE, TF_BLOCK }, { "aside", T_ASIDE, TF_BLOCK, 4, 4 }, { "b", T_B },
+	{ "base", T_BASE, TF_VOID | TF_HEAD }, { "blockquote", T_BLOCKQUOTE, TF_BLOCK, 8, 8 },
+	{ "body", T_BODY, TF_TABLE }, { "br", T_BR, TF_VOID }, { "button", T_BUTTON },
+	{ "caption", T_CAPTION, TF_BLOCK | TF_TABLE, 2, 2 }, { "center", T_CENTER, TF_BLOCK }, { "cite", T_CITE },
+	{ "col", T_COL, TF_VOID }, { "dd", T_DD, TF_BLOCK }, { "del", T_DEL }, { "details", T_DETAILS, TF_BLOCK, 4, 4 },
+	{ "dfn", T_DFN }, { "dir", T_DIR, TF_BLOCK }, { "div", T_DIV, TF_BLOCK }, { "dl", T_DL, TF_BLOCK, 8, 8 },
+	{ "dt", T_DT, TF_BLOCK, 2, 0 }, { "em", T_EM }, { "embed", T_EMBED, TF_VOID },
+	{ "fieldset", T_FIELDSET, TF_BLOCK, 4, 4 }, { "figcaption", T_FIGCAPTION, TF_BLOCK },
+	{ "figure", T_FIGURE, TF_BLOCK, 8, 8 }, { "footer", T_FOOTER, TF_BLOCK, 4, 0 },
+	{ "form", T_FORM, TF_BLOCK, 4, 4 }, { "frame", T_FRAME, TF_VOID }, { "h1", T_H1, TF_BLOCK, 14, 6 },
+	{ "h2", T_H2, TF_BLOCK, 14, 6 }, { "h3", T_H3, TF_BLOCK, 10, 4 }, { "h4", T_H4, TF_BLOCK, 10, 4 },
+	{ "h5", T_H5, TF_BLOCK, 8, 4 }, { "h6", T_H6, TF_BLOCK, 8, 4 }, { "head", T_HEAD, TF_HEAD },
+	{ "header", T_HEADER, TF_BLOCK, 0, 4 }, { "hr", T_HR, TF_VOID | TF_BLOCK, 6, 6 }, { "html", T_HTML, TF_HEAD | TF_TABLE },
+	{ "i", T_I }, { "iframe", T_IFRAME }, { "img", T_IMG, TF_VOID }, { "input", T_INPUT, TF_VOID },
+	{ "ins", T_INS }, { "legend", T_LEGEND, TF_BLOCK }, { "li", T_LI, TF_BLOCK, 1, 0 },
+	{ "link", T_LINK, TF_VOID | TF_HEAD }, { "main", T_MAIN, TF_BLOCK }, { "menu", T_MENU, TF_BLOCK },
+	{ "meta", T_META, TF_VOID | TF_HEAD }, { "nav", T_NAV, TF_BLOCK, 4, 4 }, { "noscript", T_NOSCRIPT, TF_HEAD },
+	{ "ol", T_OL, TF_BLOCK }, { "optgroup", T_OPTGROUP }, { "option", T_OPTION }, { "p", T_P, TF_BLOCK, 8, 8 },
+	{ "param", T_PARAM, TF_VOID }, { "pre", T_PRE, TF_BLOCK, 8, 8 }, { "s", T_S },
+	{ "script", T_SCRIPT, TF_HEAD }, { "section", T_SECTION, TF_BLOCK }, { "select", T_SELECT },
+	{ "source", T_SOURCE, TF_VOID }, { "strike", T_STRIKE }, { "strong", T_STRONG }, { "style", T_STYLE, TF_HEAD },
+	{ "summary", T_SUMMARY, TF_BLOCK }, { "svg", T_SVG }, { "table", T_TABLE, TF_BLOCK | TF_TABLE, 8, 8 },
+	{ "tbody", T_TBODY, TF_TABLE }, { "td", T_TD, TF_TABLE }, { "template", T_TEMPLATE, TF_HEAD },
+	{ "textarea", T_TEXTAREA }, { "tfoot", T_TFOOT, TF_TABLE }, { "th", T_TH, TF_TABLE }, { "thead", T_THEAD, TF_TABLE },
+	{ "title", T_TITLE, TF_HEAD }, { "tr", T_TR, TF_BLOCK | TF_TABLE }, { "track", T_TRACK, TF_VOID }, { "u", T_U },
+	{ "ul", T_UL, TF_BLOCK }, { "var", T_VAR }, { "wbr", T_WBR, TF_VOID }
+};
+enum { N_TAGS = sizeof tags / sizeof tags[0] };
+
+/* The table above is in the order of its names and of the T_ numbers. */
+static int tag_find(const char *name)
+{
+	int lo = 0, hi = N_TAGS - 1;
+	while (lo <= hi) {
+		int mid = (lo + hi) / 2, c = strcmp(name, tags[mid].name);
+		if (!c) return tags[mid].id;
+		if (c < 0) hi = mid - 1;
+		else lo = mid + 1;
+	}
+	/* Unknown elements keep apart by name, so that each one's end finds
+	 * its own start. */
+	unsigned h = 0;
+	for (; *name; name++) h = h * 31 + (unsigned char)*name;
+	return T_OTHER + (int)(h % 4000);
+}
+
+static inline unsigned tag_flags(int tag) { return tag < T_OTHER ? tags[tag - 1].flags : 0; }
+
+/* -------------------------------------------------------------- parser */
+
+enum { STACK = 200, LISTS = 12, ATTRS = 24, CAPTURE = 600, MAX_IMAGES = 64, MAX_ANCHORS = 3000, MAX_INDENT = 60 };
+enum { LIST_NONE, LIST_UL, LIST_OL };
+
+typedef struct {
+	uint8_t style, indent, list, hidden, pre, depth;
+	int16_t form;
+	int32_t link;
+	int32_t cell;		/* in a table cell: the items there were when it began, else -1 */
+} State;
+
+typedef struct {
+	uint16_t tag;
+	State saved;
+} Open;
+
+typedef struct {
+	const unsigned char *name, *val;
+	int nlen, vlen;
+} Attr;
+
+typedef struct {
+	WebDoc *d;
+	const unsigned char *p, *end;
+	int latin;
+	State st;
+	Open stack[STACK];
+	int depth, overflow;
+	int ol[LISTS];
+	int want_space;		/* blanks were read: one belongs before the next character */
+	int line_start;		/* nothing on this line yet */
+	int run;		/* the text item being added to, or -1 */
+	int cells;		/* in this table row so far */
+	int col;		/* in a <pre> line, for tabs */
+	Attr attrs[ATTRS];
+	int n_attrs;
+	/* text gathered for a title, an option, a text area or a button */
+	int capture;
+	char cap[CAPTURE];
+	int cap_n, cap_space;
+	int select;		/* the open <select>'s control, or -1 */
+	int control;		/* the control a capture fills */
+	uint32_t opt_value;
+	int opt_has_value, opt_selected;
+} Parser;
+
+static int is_space(uint32_t c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f'; }
+
+static const Attr *attr(const Parser *P, const char *name)
+{
+	int n = (int)strlen(name);
+	for (int i = 0; i < P->n_attrs; i++)
+		if (P->attrs[i].nlen == n && !strncasecmp((const char *)P->attrs[i].name, name, (size_t)n)) return &P->attrs[i];
+	return NULL;
+}
+
+/* An attribute's value without its entities, as UTF-8 or as MacRoman.
+ * Returns its length; out always ends with a NUL. */
+static int attr_text(const Parser *P, const Attr *a, char *out, int size, int mac)
+{
+	int n = 0;
+	if (!a || size < 5) {
+		if (size) out[0] = 0;
+		return 0;
+	}
+	const unsigned char *p = a->val, *end = a->val + a->vlen;
+	while (p < end && n < size - 5) {
+		uint32_t c = next_char(&p, end, P->latin, 1);
+		if (mac) {
+			int m = c == '\n' || c == '\t' || c == '\r' ? ' ' : to_mac(c);
+			if (m) out[n++] = (char)m;
+		} else if (c >= 32 && c != 127) n += put_utf8(out + n, c);
+	}
+	out[n] = 0;
+	return n;
+}
+
+static int attr_is(const Parser *P, const char *name, const char *value)
+{
+	const Attr *a = attr(P, name);
+	size_t n = strlen(value);
+	return a && (size_t)a->vlen == n && !strncasecmp((const char *)a->val, value, n);
+}
+
+/* A whole number of pixels, or 0 (also for "50%"). */
+static int attr_int(const Parser *P, const char *name)
+{
+	const Attr *a = attr(P, name);
+	if (!a) return 0;
+	long v = 0;
+	int i = 0;
+	while (i < a->vlen && isdigit(a->val[i]) && v < 100000) v = v * 10 + (a->val[i++] - '0');
+	if (i < a->vlen && a->val[i] == '%') return 0;
+	return v > 30000 ? 30000 : (int)v;
+}
+
+static uint32_t attr_str(Parser *P, const char *name, int mac)
+{
+	char buf[WEB_URL_MAX];
+	int n = attr_text(P, attr(P, name), buf, sizeof buf, mac);
+	return pool_str(P->d, buf, (size_t)n);
+}
+
+/* Does a style attribute take the element out of sight? */
+static int style_hides(const Attr *a)
+{
+	char s[200];
+	int n = 0;
+	if (!a) return 0;
+	for (int i = 0; i < a->vlen && n < (int)sizeof s - 1; i++)
+		if (!is_space(a->val[i])) s[n++] = (char)tolower(a->val[i]);
+	s[n] = 0;
+	return strstr(s, "display:none") || strstr(s, "visibility:hidden");
+}
+
+/* ------------------------------------------------------------ emitting */
+
+static WebItem *add_item(Parser *P, int kind)
+{
+	WebDoc *d = P->d;
+	P->run = -1;
+	if (!ROOM(d, d->items, d->n_items, d->cap_items)) return NULL;
+	WebItem *it = &d->items[d->n_items++];
+	memset(it, 0, sizeof *it);
+	it->kind = (uint8_t)kind;
+	it->style = P->st.style;
+	it->indent = P->st.indent;
+	it->link = P->st.link;
+	it->ref = -1;
+	return it;
+}
+
+/* The end of a block: what follows starts a new line, `space` pixels
+ * down. Breaks that meet become one. */
+static void brk(Parser *P, int space)
+{
+	WebDoc *d = P->d;
+	if (P->st.hidden) return;
+	/* A block that opens a table cell stays on the row's line. */
+	if (P->st.cell == d->n_items) return;
+	P->want_space = 0;
+	P->line_start = 1;
+	P->run = -1;
+	P->col = 0;
+	if (!d->n_items) return;
+	WebItem *last = &d->items[d->n_items - 1];
+	if (last->kind == WI_BREAK && !(last->style & WS_PRE)) {
+		if (space > last->space) last->space = (uint8_t)space;
+		return;
+	}
+	WebItem *it = add_item(P, WI_BREAK);
+	if (it) {
+		it->style = 0;
+		it->space = (uint8_t)space;
+	}
+}
+
+/* <br>, or the end of a line in <pre>. */
+static void hard_break(Parser *P)
+{
+	if (P->st.hidden) return;
+	WebItem *it = add_item(P, WI_BREAK);
+	if (it) it->style = WS_PRE;
+	P->want_space = 0;
+	P->line_start = 1;
+	P->col = 0;
+}
+
+/* One MacRoman character of the page's text. */
+static void emit(Parser *P, int m)
+{
+	WebDoc *d = P->d;
+	WebItem *it = P->run >= 0 ? &d->items[P->run] : NULL;
+	if (it && (it->style != P->st.style || it->link != P->st.link || it->indent != P->st.indent ||
+		   it->text + it->len != d->pool_n)) it = NULL;
+	if (!pool_room(d, 2)) return;
+	if (!it) {
+		if (!(it = add_item(P, WI_TEXT))) return;
+		it->text = (uint32_t)d->pool_n;
+		P->run = d->n_items - 1;
+	}
+	if (P->want_space) {
+		d->pool[d->pool_n++] = ' ';
+		it->len++;
+		P->want_space = 0;
+	}
+	d->pool[d->pool_n++] = (char)m;
+	it->len++;
+	P->line_start = 0;
+}
+
+static void emit_str(Parser *P, const char *s)
+{
+	for (; *s; s++) {
+		if (*s == ' ') P->want_space = !P->line_start;
+		else emit(P, (unsigned char)*s);
+	}
+}
+
+/* A thing that stands in the line like a word. */
+static WebItem *emit_box(Parser *P, int kind, int ref)
+{
+	WebItem *it = add_item(P, kind);
+	if (!it) return NULL;
+	it->ref = ref;
+	it->space = (uint8_t)(P->want_space && !P->line_start);
+	P->want_space = 0;
+	P->line_start = 0;
+	return it;
+}
+
+static void cap_add(Parser *P, uint32_t c)
+{
+	if (is_space(c)) {
+		P->cap_space = P->cap_n > 0;
+		return;
+	}
+	int m = to_mac(c);
+	if (!m) return;
+	if (m == ' ') {
+		P->cap_space = P->cap_n > 0;
+		return;
+	}
+	if (P->cap_n + 2 >= CAPTURE) return;
+	if (P->cap_space) P->cap[P->cap_n++] = ' ';
+	P->cap_space = 0;
+	P->cap[P->cap_n++] = (char)m;
+}
+
+static void text_char(Parser *P, uint32_t c)
+{
+	if (P->capture) {
+		cap_add(P, c);
+		return;
+	}
+	if (P->st.hidden) return;
+	if (P->st.pre) {
+		if (c == '\r') return;
+		if (c == '\n') {
+			hard_break(P);
+			return;
+		}
+		if (c == '\t') {
+			do emit(P, ' '); while (++P->col % 8);
+			return;
+		}
+		int m = to_mac(c);
+		if (m) {
+			emit(P, m);
+			P->col++;
+		}
+		return;
+	}
+	if (is_space(c)) {
+		if (!P->line_start) P->want_space = 1;
+		return;
+	}
+	int m = to_mac(c);
+	if (m == ' ' || m == '\n' || m == '\t') {
+		if (!P->line_start) P->want_space = 1;
+	} else if (m) emit(P, m);
+}
+
+/* ------------------------------------------------------- open elements */
+
+static void end_capture(Parser *P);
+
+static void push(Parser *P, int tag)
+{
+	if (P->depth < STACK) {
+		P->stack[P->depth].tag = (uint16_t)tag;
+		P->stack[P->depth].saved = P->st;
+		P->depth++;
+	} else P->overflow++;
+}
+
+/* What the end of an element leaves behind, once its state is undone.
+ * `in` is the state inside it. */
+static void after_end(Parser *P, int tag, const State *in)
+{
+	WebDoc *d = P->d;
+	if (tag >= T_OTHER) return;
+	if (tag == T_UL || tag == T_OL || tag == T_MENU || tag == T_DIR) brk(P, P->st.list ? 0 : 8);
+	else if (tag_flags(tag) & TF_BLOCK) brk(P, tags[tag - 1].after);
+	else if (tag == T_TD || tag == T_TH) {
+		/* The break after a cell's last block would part it from the
+		 * next cell of its row. */
+		WebItem *last = d->n_items ? &d->items[d->n_items - 1] : NULL;
+		if (!in->hidden && in->cell >= 0 && d->n_items > in->cell && last->kind == WI_BREAK && !(last->style & WS_PRE)) {
+			d->n_items--;
+			P->line_start = 0;
+		}
+		P->run = -1;
+	}
+	else if (tag == T_SELECT) P->select = -1;
+}
+
+static void pop_to(Parser *P, int depth)
+{
+	while (P->depth > depth) {
+		Open *o = &P->stack[--P->depth];
+		State in = P->st;
+		P->st = o->saved;
+		after_end(P, o->tag, &in);
+	}
+}
+
+/* The nearest open `tag`, or -1. The search stops at any of stop[]. */
+static int find(const Parser *P, int tag, const uint8_t *stop)
+{
+	for (int i = P->depth - 1; i >= 0; i--) {
+		int t = P->stack[i].tag;
+		if (t == tag) return i;
+		if (stop)
+			for (const uint8_t *s = stop; *s; s++)
+				if (t == *s) return -1;
+	}
+	return -1;
+}
+
+static const uint8_t stop_cell[] = { T_TD, T_TH, T_TABLE, T_CAPTION, T_BUTTON, 0 };
+static const uint8_t stop_list[] = { T_UL, T_OL, T_MENU, T_DIR, T_TABLE, T_TD, T_TH, 0 };
+static const uint8_t stop_dl[] = { T_DL, T_TABLE, T_TD, T_TH, 0 };
+static const uint8_t stop_table[] = { T_TABLE, 0 };
+static const uint8_t stop_row[] = { T_TR, T_TABLE, 0 };
+
+static void close_if_open(Parser *P, int tag, const uint8_t *stop)
+{
+	int i = find(P, tag, stop);
+	if (i >= 0) pop_to(P, i);
+}
+
+/* ------------------------------------------------------------ elements */
+
+static void add_anchor(Parser *P, const Attr *a)
+{
+	WebDoc *d = P->d;
+	char name[128];
+	if (!a || !a->vlen || d->n_anchors >= MAX_ANCHORS) return;
+	int n = attr_text(P, a, name, sizeof name, 0);
+	if (!n || !ROOM(d, d->anchors, d->n_anchors, d->cap_anchors)) return;
+	uint32_t at = pool_str(d, name, (size_t)n);
+	if (!at) return;
+	d->anchors[d->n_anchors].name = at;
+	d->anchors[d->n_anchors++].item = d->n_items;
+}
+
+static int add_control(Parser *P, int type)
+{
+	WebDoc *d = P->d;
+	if (!ROOM(d, d->controls, d->n_controls, d->cap_controls)) return -1;
+	WebControl *c = &d->controls[d->n_controls];
+	memset(c, 0, sizeof *c);
+	c->type = (uint8_t)type;
+	c->form = P->st.form;
+	c->name = attr_str(P, "name", 0);
+	c->opt_sel = -1;
+	if (type == WC_TEXT || type == WC_PASSWORD) {
+		if (d->used + WEB_FIELD_MAX > d->max || !(c->edit = calloc(1, WEB_FIELD_MAX))) {
+			d->partial = 1;
+			return -1;
+		}
+		d->used += WEB_FIELD_MAX;
+	}
+	return d->n_controls++;
+}
+
+static void do_image(Parser *P)
+{
+	WebDoc *d = P->d;
+	static const char *const lazy[] = { "src", "data-src", "data-lazy-src", "data-original" };
+	char src[WEB_URL_MAX], alt[160];
+	int n = 0, w = attr_int(P, "width"), h = attr_int(P, "height");
+	for (int i = 0; i < 4 && (!n || !strncasecmp(src, "data:", 5)); i++) n = attr_text(P, attr(P, lazy[i]), src, sizeof src, 0);
+	if (!n || !strncasecmp(src, "data:", 5)) n = 0;
+	int an = attr_text(P, attr(P, "alt"), alt, sizeof alt, 1);
+	/* One or two pixels are there to count readers, not to be seen. */
+	if ((w && w <= 3) || (h && h <= 3)) return;
+	if (!n && !an) return;
+	if (!ROOM(d, d->images, d->n_images, d->cap_images)) return;
+	WebImage *im = &d->images[d->n_images];
+	memset(im, 0, sizeof *im);
+	im->src = pool_str(d, src, (size_t)n);
+	im->alt = pool_str(d, alt, (size_t)an);
+	im->attr_w = (int16_t)w;
+	im->attr_h = (int16_t)h;
+	/* Formats Expedition has no decoder for are not worth the fetch. */
+	size_t pn = strcspn(src, "?#");
+	const char *bad[] = { ".svg", ".webp", ".avif", ".svgz" };
+	for (int i = 0; i < 4; i++) {
+		size_t bn = strlen(bad[i]);
+		if (pn >= bn && !strncasecmp(src + pn - bn, bad[i], bn)) im->state = WIMG_BAD;
+	}
+	if (!n || d->n_images >= MAX_IMAGES) im->state = WIMG_BAD;
+	emit_box(P, WI_IMAGE, d->n_images++);
+}
+
+static void do_input(Parser *P)
+{
+	WebDoc *d = P->d;
+	char type[16], buf[WEB_FIELD_MAX];
+	attr_text(P, attr(P, "type"), type, sizeof type, 0);
+	for (char *t = type; *t; t++) *t = (char)tolower((unsigned char)*t);
+	int kind = WC_TEXT;
+	if (!strcmp(type, "hidden")) kind = WC_HIDDEN;
+	else if (!strcmp(type, "password")) kind = WC_PASSWORD;
+	else if (!strcmp(type, "submit") || !strcmp(type, "image")) kind = WC_SUBMIT;
+	else if (!strcmp(type, "checkbox")) kind = WC_CHECK;
+	else if (!strcmp(type, "radio")) kind = WC_RADIO;
+	else if (!strcmp(type, "button") || !strcmp(type, "reset") || !strcmp(type, "file")) return;
+	if (kind != WC_HIDDEN && P->st.hidden) return;
+	/* A check box that only opens a menu for a style sheet. */
+	if (kind == WC_CHECK && attr_is(P, "role", "button")) return;
+	int i = add_control(P, kind);
+	if (i < 0) return;
+	WebControl *c = &d->controls[i];
+	int n = attr_text(P, attr(P, "value"), buf, sizeof buf, 1);
+	if (c->edit) memcpy(c->edit, buf, (size_t)n + 1);
+	else if (kind == WC_SUBMIT) {
+		if (!n) n = attr_text(P, attr(P, "alt"), buf, sizeof buf, 1);
+		c->label = n ? pool_str(d, buf, (size_t)n) : pool_str(d, "Submit", 6);
+		c->value = c->label;
+	} else c->value = n ? pool_str(d, buf, (size_t)n) : kind == WC_HIDDEN ? 0 : pool_str(d, "on", 2);
+	c->checked = attr(P, "checked") != NULL;
+	if (kind == WC_TEXT || kind == WC_PASSWORD) {
+		int size = attr_int(P, "size");
+		c->width = (int16_t)(size ? size * 7 + 10 : 150);
+		if (c->width < 40) c->width = 40;
+	}
+	if (kind != WC_HIDDEN) emit_box(P, WI_CONTROL, i);
+}
+
+static void begin_capture(Parser *P, int tag)
+{
+	P->capture = tag;
+	P->cap_n = P->cap_space = 0;
+}
+
+static void end_capture(Parser *P)
+{
+	WebDoc *d = P->d;
+	int tag = P->capture;
+	P->capture = 0;
+	P->cap[P->cap_n] = 0;
+	WebControl *c = P->control >= 0 && P->control < d->n_controls ? &d->controls[P->control] : NULL;
+	if (tag == T_TITLE) {
+		if (!d->title[0]) snprintf(d->title, sizeof d->title, "%.*s", (int)sizeof d->title - 1, P->cap);
+	} else if (tag == T_OPTION && P->select >= 0) {
+		WebControl *sel = &d->controls[P->select];
+		if (!ROOM(d, d->options, d->n_options, d->cap_options)) return;
+		WebOption *o = &d->options[d->n_options];
+		o->label = pool_str(d, P->cap, (size_t)P->cap_n);
+		o->value = P->opt_has_value ? P->opt_value : o->label;
+		if (!sel->opt_count) sel->opt_first = d->n_options;
+		if (P->opt_selected) sel->opt_sel = sel->opt_count;
+		sel->opt_count++;
+		d->n_options++;
+	} else if (tag == T_TEXTAREA && c && c->edit) {
+		snprintf(c->edit, WEB_FIELD_MAX, "%.*s", WEB_FIELD_MAX - 1, P->cap);
+	} else if (tag == T_BUTTON && c) {
+		c->label = P->cap_n ? pool_str(d, P->cap, (size_t)P->cap_n) : pool_str(d, "Submit", 6);
+		if (!P->st.hidden) emit_box(P, WI_CONTROL, P->control);
+	}
+	P->control = -1;
+}
+
+/* <meta http-equiv="refresh" content="0; url=...">: a page that only
+ * sends the reader on. Longer waits are for pages that renew themselves. */
+static void do_meta(Parser *P)
+{
+	WebDoc *d = P->d;
+	char content[WEB_URL_MAX];
+	if (!attr_is(P, "http-equiv", "refresh") || d->refresh[0]) return;
+	attr_text(P, attr(P, "content"), content, sizeof content, 0);
+	char *p = content;
+	long wait = strtol(p, &p, 10);
+	while (*p == ' ' || *p == ';' || *p == ',') p++;
+	if (wait > 5 || strncasecmp(p, "url", 3)) return;
+	p += 3;
+	while (*p == ' ') p++;
+	if (*p != '=') return;
+	p++;
+	while (*p == ' ' || *p == '\'' || *p == '"') p++;
+	size_t n = strcspn(p, "'\"");
+	p[n] = 0;
+	web_url_resolve(d->base, p, d->refresh, sizeof d->refresh);
+}
+
+static void start_tag(Parser *P, int tag)
+{
+	WebDoc *d = P->d;
+	unsigned flags = tag_flags(tag);
+	char buf[WEB_URL_MAX];
+
+	if (P->capture) {
+		/* A new option ends the one before it. Other tags inside a
+		 * title, a button or a text area are of no interest. */
+		if (P->capture == T_OPTION && (tag == T_OPTION || tag == T_OPTGROUP)) end_capture(P);
+		else return;
+	}
+	if (P->overflow && !(flags & TF_VOID)) {
+		P->overflow++;
+		return;
+	}
+	/* What does not belong in <head> ends it. */
+	if (P->depth && P->stack[P->depth - 1].tag == T_HEAD && !(flags & TF_HEAD)) pop_to(P, P->depth - 1);
+
+	switch (tag) {
+	case T_TITLE:
+		/* not the title of a drawing inside the page */
+		if (find(P, T_SVG, NULL) < 0) begin_capture(P, T_TITLE);
+		return;
+	case T_META:
+		do_meta(P);
+		return;
+	case T_BASE:
+		if (attr_text(P, attr(P, "href"), buf, sizeof buf, 0)) {
+			char base[WEB_URL_MAX];
+			if (!web_url_resolve(d->base, buf, base, sizeof base) && web_url_scheme(base) != WEB_FILE)
+				memcpy(d->base, base, sizeof base);
+		}
+		return;
+	case T_BODY: {
+		int html = find(P, T_HTML, NULL);
+		pop_to(P, html < 0 ? 0 : html + 1);
+		break;
+	}
+	case T_LI: close_if_open(P, T_LI, stop_list); break;
+	case T_DT: case T_DD:
+		close_if_open(P, T_DT, stop_dl);
+		close_if_open(P, T_DD, stop_dl);
+		break;
+	case T_TR: close_if_open(P, T_TR, stop_table); break;
+	case T_TD: case T_TH:
+		close_if_open(P, T_TD, stop_row);
+		close_if_open(P, T_TH, stop_row);
+		break;
+	case T_THEAD: case T_TBODY: case T_TFOOT:
+		close_if_open(P, T_TR, stop_table);
+		close_if_open(P, T_THEAD, stop_table);
+		close_if_open(P, T_TBODY, stop_table);
+		close_if_open(P, T_TFOOT, stop_table);
+		break;
+	case T_A: close_if_open(P, T_A, stop_cell); break;
+	case T_OPTION: case T_OPTGROUP: close_if_open(P, T_OPTION, NULL); break;
+	}
+	if (flags & TF_BLOCK && tag != T_LI && tag != T_DT && tag != T_DD && tag != T_TR && tag != T_CAPTION)
+		close_if_open(P, T_P, stop_cell);
+
+	if (tag == T_INPUT) {
+		do_input(P);
+		return;
+	}
+	if (tag == T_OPTION) {
+		if (P->select < 0) return;
+		P->opt_has_value = attr(P, "value") != NULL;
+		P->opt_value = attr_str(P, "value", 1);
+		P->opt_selected = attr(P, "selected") != NULL;
+		begin_capture(P, T_OPTION);
+		return;
+	}
+	int hides = tag == T_HEAD || tag == T_SVG || tag == T_TEMPLATE || tag == T_IFRAME;
+	if (P->st.hidden) {
+		if (!(flags & TF_VOID)) push(P, tag);
+		return;
+	}
+	if (!hides) hides = attr(P, "hidden") || style_hides(attr(P, "style"));
+	if (hides && !(flags & TF_VOID) && tag != T_IFRAME) {
+		push(P, tag);
+		P->st.hidden = 1;
+		return;
+	}
+	if (hides && flags & TF_VOID) return;
+	add_anchor(P, attr(P, "id"));
+	if (tag == T_A) add_anchor(P, attr(P, "name"));
+
+	/* The break before a block, in the state of what encloses it. */
+	if (tag == T_UL || tag == T_OL || tag == T_MENU || tag == T_DIR) brk(P, P->st.list ? 0 : 8);
+	else if (flags & TF_BLOCK) brk(P, tags[tag - 1].before);
+
+	if (flags & TF_VOID) {
+		switch (tag) {
+		case T_BR: hard_break(P); break;
+		case T_HR:
+			add_item(P, WI_RULE);
+			brk(P, 6);
+			break;
+		case T_IMG: do_image(P); break;
+		case T_FRAME:
+			if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0) && ROOM(d, d->links, d->n_links, d->cap_links)) {
+				int32_t was = P->st.link;
+				d->links[d->n_links] = pool_str(d, buf, strlen(buf));
+				P->st.link = d->n_links++;
+				emit_str(P, "[Frame]");
+				P->st.link = was;
+				hard_break(P);
+			}
+			break;
+		}
+		return;
+	}
+
+	/* A text area and a button are read as far as their end tags. */
+	if (tag == T_TEXTAREA) {
+		P->control = add_control(P, WC_TEXT);
+		if (P->control >= 0) {
+			d->controls[P->control].width = 220;
+			emit_box(P, WI_CONTROL, P->control);
+		}
+		begin_capture(P, T_TEXTAREA);
+		return;
+	}
+	if (tag == T_BUTTON) {
+		/* Outside a form a button is a script's to answer. */
+		if (attr_is(P, "type", "button") || attr_is(P, "type", "reset") || P->st.form < 0) P->control = -1;
+		else if ((P->control = add_control(P, WC_SUBMIT)) >= 0) d->controls[P->control].value = attr_str(P, "value", 1);
+		begin_capture(P, T_BUTTON);
+		return;
+	}
+	push(P, tag);
+	if (attr_is(P, "align", "center")) P->st.style |= WS_CENTER;
+	switch (tag) {
+	case T_H1: P->st.style |= WS_BIG | WS_BOLD; break;
+	case T_H2: P->st.style |= WS_BIG; break;
+	case T_H3: case T_H4: case T_H5: case T_H6: case T_B: case T_STRONG: case T_TH: case T_DT:
+	case T_CAPTION: case T_LEGEND: case T_SUMMARY:
+		P->st.style |= WS_BOLD;
+		if (tag == T_TH) {
+			if (P->cells++) emit_box(P, WI_GAP, -1);
+			P->st.cell = d->n_items;
+		}
+		break;
+	case T_I: case T_EM: case T_CITE: case T_VAR: case T_DFN: case T_ADDRESS: P->st.style |= WS_ITALIC; break;
+	case T_U: case T_INS: P->st.style |= WS_UNDER; break;
+	case T_S: case T_STRIKE: case T_DEL: P->st.style |= WS_STRIKE; break;
+	case T_CENTER: P->st.style |= WS_CENTER; break;
+	case T_PRE:
+		P->st.pre = 1;
+		P->st.style |= WS_PRE;
+		if (P->p < P->end && *P->p == '\n') P->p++;
+		else if (P->end - P->p > 1 && P->p[0] == '\r' && P->p[1] == '\n') P->p += 2;
+		break;
+	case T_BLOCKQUOTE: case T_DD:
+		if (P->st.indent + 5 <= MAX_INDENT) P->st.indent += 5;
+		break;
+	case T_UL: case T_OL: case T_MENU: case T_DIR:
+		if (P->st.indent + 5 <= MAX_INDENT) P->st.indent += 5;
+		P->st.list = tag == T_OL ? LIST_OL : LIST_UL;
+		if (P->st.depth < LISTS - 1) P->st.depth++;
+		P->ol[P->st.depth] = attr(P, "start") ? attr_int(P, "start") : 1;
+		break;
+	case T_LI: {
+		if (!P->st.list && P->st.indent + 5 <= MAX_INDENT) P->st.indent += 5;
+		WebItem *it = add_item(P, WI_MARK);
+		if (!it) break;
+		int n = P->st.list == LIST_OL ? snprintf(buf, 16, "%d.", P->ol[P->st.depth]++) : snprintf(buf, 16, "\xa5");
+		it->text = pool_str(d, buf, (size_t)n);
+		it->len = (uint32_t)n;
+		it->style &= WS_BIG;
+		it->link = -1;
+		break;
+	}
+	case T_TABLE:
+		/* <center> centres the table, not what its cells hold */
+		P->st.style &= ~WS_CENTER;
+		P->st.cell = -1;
+		P->cells = 0;
+		break;
+	case T_TR: P->cells = 0; break;
+	case T_TD:
+		if (P->cells++) emit_box(P, WI_GAP, -1);
+		P->st.cell = d->n_items;
+		break;
+	case T_A:
+		P->st.link = -1;
+		if (attr_text(P, attr(P, "href"), buf, sizeof buf, 0) && strncasecmp(buf, "javascript:", 11) &&
+		    ROOM(d, d->links, d->n_links, d->cap_links)) {
+			uint32_t at = pool_str(d, buf, strlen(buf));
+			if (at) {
+				d->links[d->n_links] = at;
+				P->st.link = d->n_links++;
+			}
+		}
+		break;
+	case T_FORM:
+		if (ROOM(d, d->forms, d->n_forms, d->cap_forms)) {
+			d->forms[d->n_forms].action = attr_str(P, "action", 0);
+			d->forms[d->n_forms].post = attr_is(P, "method", "post");
+			P->st.form = (int16_t)d->n_forms++;
+		}
+		break;
+	case T_SELECT:
+		P->select = add_control(P, WC_SELECT);
+		if (P->select >= 0) emit_box(P, WI_CONTROL, P->select);
+		P->st.hidden = 1;
+		break;
+	case T_IFRAME:
+		/* What the frame holds is another page: offer the way there. */
+		if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0) && strncasecmp(buf, "about:", 6) &&
+		    ROOM(d, d->links, d->n_links, d->cap_links)) {
+			d->links[d->n_links] = pool_str(d, buf, strlen(buf));
+			P->st.link = d->n_links++;
+			emit_str(P, "[Frame]");
+		}
+		P->st.hidden = 1;
+		break;
+	}
+}
+
+static void end_tag(Parser *P, int tag)
+{
+	if (P->capture) {
+		if (tag == P->capture || (P->capture == T_OPTION && (tag == T_SELECT || tag == T_OPTGROUP))) end_capture(P);
+		if (tag != T_SELECT) return;
+	}
+	if (tag == T_BODY || tag == T_HTML) return;
+	if (P->overflow) {
+		P->overflow--;
+		return;
+	}
+	if (tag == T_BR) {
+		hard_break(P);
+		return;
+	}
+	unsigned flags = tag_flags(tag);
+	int i = find(P, tag, flags & TF_TABLE ? NULL : stop_cell);
+	if (i < 0) {
+		/* </p> with no <p> still parts two paragraphs. */
+		if (tag == T_P) brk(P, 8);
+		return;
+	}
+	pop_to(P, i);
+}
+
+/* Skip to the end tag of a script or a style sheet. */
+static void skip_raw(Parser *P, const char *name)
+{
+	size_t n = strlen(name);
+	const unsigned char *p = P->p;
+	while (p < P->end) {
+		p = memchr(p, '<', (size_t)(P->end - p));
+		if (!p) break;
+		if (P->end - p > (long)n + 2 && p[1] == '/' && !strncasecmp((const char *)p + 2, name, n) &&
+		    !isalnum(p[2 + n])) {
+			const unsigned char *e = memchr(p, '>', (size_t)(P->end - p));
+			P->p = e ? e + 1 : P->end;
+			return;
+		}
+		p++;
+	}
+	P->p = P->end;
+}
+
+/* A tag at P->p, which is at its '<'. Returns 0 if it is no tag. */
+static int read_tag(Parser *P)
+{
+	const unsigned char *p = P->p + 1, *end = P->end;
+	int closing = 0;
+	if (p < end && *p == '/') {
+		closing = 1;
+		p++;
+	}
+	if (p >= end || !isalpha(*p)) return 0;
+	char name[24];
+	int n = 0;
+	while (p < end && !is_space(*p) && *p != '>' && *p != '/') {
+		if (n < (int)sizeof name - 1) name[n++] = (char)tolower(*p);
+		p++;
+	}
+	name[n] = 0;
+	P->n_attrs = 0;
+	while (p < end && *p != '>') {
+		while (p < end && (is_space(*p) || *p == '/')) p++;
+		if (p >= end || *p == '>') break;
+		Attr a = { p, p, 0, 0 };
+		while (p < end && !is_space(*p) && *p != '=' && *p != '>' && (*p != '/' || p == a.name)) p++;
+		a.nlen = (int)(p - a.name);
+		while (p < end && is_space(*p)) p++;
+		if (p < end && *p == '=') {
+			p++;
+			while (p < end && is_space(*p)) p++;
+			if (p < end && (*p == '"' || *p == '\'')) {
+				int q = *p++;
+				a.val = p;
+				while (p < end && *p != q) p++;
+				a.vlen = (int)(p - a.val);
+				if (p < end) p++;
+			} else {
+				a.val = p;
+				while (p < end && !is_space(*p) && *p != '>') p++;
+				a.vlen = (int)(p - a.val);
+			}
+		}
+		if (a.nlen && P->n_attrs < ATTRS && !closing) P->attrs[P->n_attrs++] = a;
+	}
+	P->p = p < end ? p + 1 : end;
+	int tag = tag_find(name);
+	if (closing) end_tag(P, tag);
+	else if (tag == T_SCRIPT || tag == T_STYLE) {
+		if (!P->capture) skip_raw(P, name);
+	} else start_tag(P, tag);
+	return 1;
+}
+
+/* ------------------------------------------------------------ the page */
+
+static int has_word(const char *hay, size_t n, const char *word)
+{
+	size_t wn = strlen(word);
+	for (size_t i = 0; i + wn <= n; i++)
+		if (!strncasecmp(hay + i, word, wn)) return 1;
+	return 0;
+}
+
+int web_content_kind(const char *type, const char *body, size_t n, const char *url)
+{
+	size_t tn = type ? strcspn(type, "; ") : 0;
+	size_t head = n < 1024 ? n : 1024;
+	int pic = pic_sniff((const uint8_t *)body, n, NULL, NULL);
+	if (tn >= 6 && !strncasecmp(type, "image/", 6)) return pic >= PIC_PNG && pic <= PIC_BMP ? 3 : 0;
+	if ((tn == 9 && !strncasecmp(type, "text/html", 9)) || has_word(type ? type : "", tn, "xhtml")) return 1;
+	if (pic >= PIC_PNG && pic <= PIC_BMP) return 3;
+	if (has_word(body, head, "<html") || has_word(body, head, "<!doctype html") || has_word(body, head, "<head") ||
+	    has_word(body, head, "<body") || has_word(body, head, "<title")) return 1;
+	if (tn >= 5 && !strncasecmp(type, "text/", 5)) return 2;
+	if (has_word(type ? type : "", tn, "json") || has_word(type ? type : "", tn, "xml")) return 2;
+	if (tn) return 0;
+	/* A file with no type: text if it reads as text. */
+	size_t ul = strcspn(url, "?#");
+	if (ul > 5 && (!strncasecmp(url + ul - 5, ".html", 5) || !strncasecmp(url + ul - 4, ".htm", 4))) return 1;
+	for (size_t i = 0; i < head; i++)
+		if (!body[i]) return 0;
+	return 2;
+}
+
+static int charset_latin(const char *name, size_t n)
+{
+	return !(n >= 4 && !strncasecmp(name, "utf", 3));
+}
+
+/* The page's character set: 1 for Latin-1 (Windows-1252), 0 for UTF-8.
+ * Others are read as Latin-1, which at least keeps their ASCII. */
+static int sniff_latin(const char *type, const char *body, size_t n)
+{
+	const char *c = type ? strcasestr(type, "charset=") : NULL;
+	if (c) {
+		c += 8;
+		if (*c == '"') c++;
+		return charset_latin(c, strcspn(c, "\"; "));
+	}
+	if (n >= 3 && !memcmp(body, "\xef\xbb\xbf", 3)) return 0;
+	size_t head = n < 4096 ? n : 4096;
+	for (size_t i = 0; i + 9 < head; i++)
+		if (!strncasecmp(body + i, "charset", 7)) {
+			size_t k = i + 7;
+			while (k < head && (body[k] == ' ' || body[k] == '=' || body[k] == '"' || body[k] == '\'')) k++;
+			size_t e = k;
+			while (e < head && (isalnum((unsigned char)body[e]) || body[e] == '-' || body[e] == '_')) e++;
+			if (e > k) return charset_latin(body + k, e - k);
+		}
+	return 0;
+}
+
+static void note(Parser *P, const char *text)
+{
+	P->st = (State){ .link = -1, .form = -1, .cell = -1 };
+	P->capture = 0;
+	brk(P, 10);
+	P->st.style = WS_ITALIC;
+	emit_str(P, text);
+}
+
+void web_parse(WebDoc *d, const char *url, const char *type, const char *body, size_t n, long max_bytes)
+{
+	static Parser parser;	/* 5 KB: more than a small stack should carry */
+	Parser *P = &parser;
+	memset(d, 0, sizeof *d);
+	memset(P, 0, sizeof *P);
+	d->max = max_bytes < 16384 ? 16384 : max_bytes;
+	snprintf(d->base, sizeof d->base, "%s", url);
+	P->d = d;
+	P->p = (const unsigned char *)body;
+	P->end = P->p + n;
+	P->st.link = -1;
+	P->st.form = -1;
+	P->st.cell = -1;
+	P->run = P->select = P->control = -1;
+	P->line_start = 1;
+	pool_str(d, "?", 1);	/* offset 0 is "no string" */
+	d->pool_n = 1;
+	if (d->pool) d->pool[0] = 0;
+	d->kind = web_content_kind(type, body, n, url);
+	P->latin = sniff_latin(type, body, n);
+	if (n >= 3 && !memcmp(body, "\xef\xbb\xbf", 3)) P->p += 3;
+
+	if (d->kind == 3) {
+		/* A picture on its own: web.c decodes the body into it. */
+		if (ROOM(d, d->images, d->n_images, d->cap_images)) {
+			memset(&d->images[0], 0, sizeof d->images[0]);
+			d->images[0].src = pool_str(d, url, strlen(url));
+			emit_box(P, WI_IMAGE, d->n_images++);
+		}
+		return;
+	}
+	if (d->kind == 0) {
+		char why[200];
+		size_t tn = type ? strcspn(type, "; ") : 0;
+		if (tn) snprintf(why, sizeof why, "Expedition cannot show this kind of file (%.*s).", (int)(tn > 80 ? 80 : tn), type);
+		else snprintf(why, sizeof why, "Expedition cannot show this kind of file.");
+		emit_str(P, why);
+		return;
+	}
+	if (d->kind == 2) {
+		P->st.pre = 1;
+		P->st.style = WS_PRE;
+	}
+	while (P->p < P->end && !d->partial) {
+		unsigned c = *P->p;
+		if (c == '<' && d->kind == 1) {
+			const unsigned char *p = P->p;
+			long left = P->end - p;
+			if (left >= 4 && !memcmp(p, "<!--", 4)) {
+				const unsigned char *e = p + 4;
+				/* "-->" ends it; so does the end of the page */
+				while (e + 2 < P->end && !(e[0] == '-' && e[1] == '-' && e[2] == '>')) e++;
+				P->p = e + 2 < P->end ? e + 3 : P->end;
+				continue;
+			}
+			if (left >= 2 && (p[1] == '!' || p[1] == '?')) {
+				const unsigned char *e = memchr(p, '>', (size_t)left);
+				P->p = e ? e + 1 : P->end;
+				continue;
+			}
+			if (read_tag(P)) continue;
+		}
+		uint32_t u = c;
+		if (c < 0x80 && c != '&') P->p++;
+		else {
+			const unsigned char *p = P->p;
+			u = next_char(&p, P->end, P->latin, d->kind == 1);
+			P->p = p;
+		}
+		text_char(P, u);
+	}
+	if (P->capture == T_TITLE) end_capture(P);
+	if (d->partial) {
+		/* Room for the note alone, in steps as small as it needs. */
+		d->max = d->used + 2048;
+		d->partial = 2;
+		note(P, "[The rest of this page was left out: it needs more memory than there is to spare.]");
+		d->partial = 1;
+	}
+}
+
+/* ------------------------------------------------------------- forms */
+
+typedef struct {
+	char *s;
+	size_t n, cap;
+	int bad;
+} Str;
+
+static void str_add(Str *q, const char *s, size_t n)
+{
+	if (q->n + n + 1 > q->cap) {
+		size_t nc = q->cap ? q->cap * 2 : 256;
+		while (nc < q->n + n + 1) nc *= 2;
+		char *p = nc > (1 << 20) ? NULL : realloc(q->s, nc);
+		if (!p) {
+			q->bad = 1;
+			return;
+		}
+		q->s = p;
+		q->cap = nc;
+	}
+	memcpy(q->s + q->n, s, n);
+	q->n += n;
+	q->s[q->n] = 0;
+}
+
+/* name=value, the name being UTF-8 already and the value MacRoman. */
+static void pair(Str *q, const char *name, const char *value)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	char buf[WEB_FIELD_MAX * 9 + 1];
+	if (!name[0]) return;
+	if (q->n) str_add(q, "&", 1);
+	for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+		char e[3] = { '%', hex[*p >> 4], hex[*p & 15] };
+		if (isalnum(*p) || strchr("-_.~", *p)) str_add(q, (const char *)p, 1);
+		else if (*p == ' ') str_add(q, "+", 1);
+		else str_add(q, e, 3);
+	}
+	str_add(q, "=", 1);
+	char cut[WEB_FIELD_MAX];
+	snprintf(cut, sizeof cut, "%s", value);
+	str_add(q, buf, web_url_escape(cut, buf, sizeof buf));
+}
+
+int web_form_submit(const WebDoc *d, int form, int by, char *url, size_t size, char **post)
+{
+	*post = NULL;
+	if (form < 0 || form >= d->n_forms) return -1;
+	const WebForm *f = &d->forms[form];
+	char action[WEB_URL_MAX];
+	if (web_url_resolve(d->base, web_str(d, f->action), action, sizeof action)) return -1;
+	int scheme = web_url_scheme(action);
+	if (scheme != WEB_HTTP && scheme != WEB_HTTPS) return -1;
+	Str q = { 0 };
+	str_add(&q, "", 0);
+	for (int i = 0; i < d->n_controls; i++) {
+		const WebControl *c = &d->controls[i];
+		const char *name = web_str(d, c->name), *value = c->edit ? c->edit : web_str(d, c->value);
+		if (c->form != form) continue;
+		if ((c->type == WC_CHECK || c->type == WC_RADIO) && !c->checked) continue;
+		if (c->type == WC_SUBMIT && i != by) continue;
+		if (c->type == WC_SELECT) {
+			if (!c->opt_count) continue;
+			int sel = c->opt_sel < 0 || c->opt_sel >= c->opt_count ? 0 : c->opt_sel;
+			if (c->opt_first + sel >= d->n_options) continue;
+			value = web_str(d, d->options[c->opt_first + sel].value);
+		}
+		pair(&q, name, value);
+	}
+	if (q.bad || !q.s) {
+		free(q.s);
+		return -1;
+	}
+	if (f->post) {
+		*post = q.s;
+		return snprintf(url, size, "%s", action) < (int)size ? 0 : -1;
+	}
+	action[strcspn(action, "?#")] = 0;
+	int n = snprintf(url, size, "%s?%s", action, q.s);
+	free(q.s);
+	return n < (int)size ? 0 : -1;
+}
+
+/* For the tests: the tag table is in the order tag_find and tags[] need. */
+int web_html_selfcheck(void)
+{
+	for (int i = 0; i < N_TAGS; i++) {
+		if (tags[i].id != i + 1) return i + 1;
+		if (i && strcmp(tags[i - 1].name, tags[i].name) >= 0) return i + 1;
+	}
+	return 0;
+}

@@ -6,7 +6,8 @@ A small, System 7-inspired desktop that Linux draws itself on the frame
 buffer. It has three jobs:
 
 1. a home for Linux programs with a Toolbox-like look (menus, windows,
-   About This Computer, [Terminal](linux-apps.md));
+   About This Computer, [Terminal](linux-apps.md), the
+   [Expedition](expedition.md) web browser);
 2. the compositor for several macbox instances: each Mac becomes a window;
 3. the session: one desktop per logged-in user, as Mac OS X's WindowServer
    and loginwindow do.
@@ -1183,7 +1184,8 @@ these menus in a disposable QEMU overlay.
   resident size (like About This Macintosh), refreshed every 2 s;
 * clients: an analog clock (`deskclock`), a text viewer (`desktext`), a
   picture, document and PDF viewer ([Preview](preview.md), `deskpreview`), a
-  polling benchmark (`deskbench`);
+  web browser ([Expedition](expedition.md), `deskweb`), a polling benchmark
+  (`deskbench`);
 * Mac OS in a window (`desktop macbox`, or the menu), and each Mac of
   `macbox-run` in a window of its own, with a close box that shuts it down;
 * an Application menu and Command-Tab for switching between windows;

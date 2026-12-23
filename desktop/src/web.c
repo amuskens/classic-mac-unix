@@ -1,0 +1,943 @@
+/*
+ * web.c - Expedition's window contents (web.h): the toolbar and the
+ * address, the page with its scroll bar, links, form fields and history.
+ * It asks the application (web_app.c) for what the network must bring,
+ * so that the tests can drive it without a network or a desktop.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include "doc.h"
+#include "finder.h"
+#include "web.h"
+
+/* Linux input key codes (linux/input.h), so that this file also builds
+ * for the host tests on other systems. */
+enum {
+	KEY_ESC = 1, KEY_BACKSPACE = 14, KEY_TAB = 15, KEY_R = 19, KEY_LEFTBRACE = 26, KEY_RIGHTBRACE = 27,
+	KEY_ENTER = 28, KEY_L = 38, KEY_DOT = 52, KEY_SPACE = 57, KEY_KPENTER = 96, KEY_HOME = 102, KEY_UP = 103,
+	KEY_PAGEUP = 104, KEY_LEFT = 105, KEY_RIGHT = 106, KEY_END = 107, KEY_DOWN = 108, KEY_PAGEDOWN = 109,
+	KEY_DELETE = 111
+};
+
+enum { STEP = 30 };
+
+static const char home_page[] =
+	"<title>Expedition</title>"
+	"<h1>Expedition</h1>"
+	"<p>Type an address in the field above and press Return. Words that are not an address are looked up.</p>"
+	"<form action=\"" WEB_SEARCH "\"><input name=q size=36> <input type=submit value=Search></form>"
+	"<h3>Places that suit a small Mac</h3>"
+	"<ul>"
+	"<li><a href=\"https://en.wikipedia.org/wiki/Main_Page\">Wikipedia</a>"
+	"<li><a href=\"https://text.npr.org/\">NPR, text only</a>"
+	"<li><a href=\"https://lite.cnn.com/\">CNN Lite</a>"
+	"<li><a href=\"https://news.ycombinator.com/\">Hacker News</a>"
+	"<li><a href=\"http://68k.news/\">68k.news</a>"
+	"<li><a href=\"http://frogfind.com/\">FrogFind</a>"
+	"<li><a href=\"https://www.gutenberg.org/\">Project Gutenberg</a>"
+	"</ul>"
+	"<p>Expedition shows a page's text, links, pictures and simple forms. It runs no scripts and reads no "
+	"style sheets, so pages look plainer than elsewhere, and pages that are built by a script stay empty.</p>"
+	"<p><b>Keys:</b> Command-L address, Command-R reload, Command-[ back, Command-] forward, "
+	"Space and the arrows scroll, Esc stops.</p>";
+
+/* ------------------------------------------------------------ geometry */
+
+static Rect content(const Web *w)
+{
+	return rect_make(0, WEB_TOOLBAR_H, w->w - WEB_BAR, w->h - WEB_TOOLBAR_H - WEB_STATUS_H);
+}
+
+static int max_scroll(const Web *w)
+{
+	Rect a = content(w);
+	int m = w->lay.height - (a.y1 - a.y0);
+	return m > 0 ? m : 0;
+}
+
+static void clamp_scroll(Web *w)
+{
+	int m = max_scroll(w);
+	if (w->sy > m) w->sy = m;
+	if (w->sy < 0) w->sy = 0;
+}
+
+enum { B_BACK = 1, B_FWD, B_RELOAD, B_HOME, B_COUNT };
+
+static Rect button(int id)
+{
+	static const uint8_t x[B_COUNT] = { 0, 6, 30, 58, 112 };
+	static const uint8_t bw[B_COUNT] = { 0, 22, 22, 50, 44 };
+	return rect_make(x[id], 4, bw[id], 18);
+}
+
+static Rect addr_rect(const Web *w)
+{
+	int x = 164, r = w->w - 8;
+	return rect_make(x, 4, r - x > 40 ? r - x : 40, 18);
+}
+
+static int enabled(const Web *w, int id)
+{
+	if (id == B_BACK) return w->hist_at > 0;
+	if (id == B_FWD) return w->hist_at + 1 < w->hist_n;
+	return 1;
+}
+
+/* ------------------------------------------------------------- drawing */
+
+static void draw_toolbar(const Web *w, Surface *s)
+{
+	static const char *const labels[B_COUNT] = { "", "<", ">", "Reload", "Home" };
+	Rect bar = rect_make(0, 0, w->w, WEB_TOOLBAR_H);
+	gfx_set_clip(s, bar);
+	gfx_fill(s, bar, gfx_screen_bits == 1 ? C_WHITE : C_GRAY1);
+	gfx_hline(s, 0, w->w, WEB_TOOLBAR_H - 1, C_BLACK);
+	for (int id = 1; id < B_COUNT; id++)
+		gfx_button(s, button(id), id == B_RELOAD && w->loading ? "Stop" : labels[id],
+			   (w->pressed == id ? BUTTON_DOWN : 0) | (enabled(w, id) ? 0 : BUTTON_DISABLED));
+	web_field_draw(&w->lay, s, addr_rect(w), w->addr, 0, w->focus == -1, w->caret, w->focus == -1 ? w->first : 0,
+		       w->focus == -1 && w->select_all);
+}
+
+static WebMarks marks(const Web *w)
+{
+	WebMarks m = { .press_link = w->press_in ? w->press_link : -1, .press_control = w->press_in ? w->press_control : -1,
+		       .focus = w->focus > 0 ? w->focus - 1 : -1, .caret = w->caret, .first = w->first,
+		       .select_all = w->select_all };
+	return m;
+}
+
+static void draw_content(const Web *w, Surface *s, Rect clip)
+{
+	Rect a = content(w);
+	WebMarks m = marks(w);
+	web_layout_draw(&w->lay, &w->doc, s, a.x0, a.y0 - w->sy, rect_isect(a, clip), &m);
+}
+
+static void draw_status(const Web *w, Surface *s);
+Rect web_draw_status(const Web *w, Surface *s)
+{
+	draw_status(w, s);
+	gfx_set_clip(s, rect_make(0, 0, w->w, w->h));
+	return rect_make(0, w->h - WEB_STATUS_H, w->w - WEB_BAR, WEB_STATUS_H);
+}
+
+static void draw_status(const Web *w, Surface *s)
+{
+	Rect r = rect_make(0, w->h - WEB_STATUS_H, w->w - WEB_BAR, WEB_STATUS_H);
+	char text[sizeof w->status];
+	int n = 0;
+	gfx_set_clip(s, r);
+	gfx_fill(s, r, gfx_screen_bits == 1 ? C_WHITE : C_GRAY1);
+	gfx_hline(s, r.x0, r.x1, r.y0, C_BLACK);
+	for (; w->status[n] && n < (int)sizeof text - 1; n++)
+		text[n] = (char)(w->lay.rom ? w->status[n] : doc_ascii(w->status[n]));
+	text[n] = 0;
+	gfx_text(s, 6, r.y0 + 11, text, C_BLACK, 0);
+}
+
+/* The scroll bar, as Preview draws its own (preview.c). */
+static Rect bar_rect(const Web *w)
+{
+	return rect_make(w->w - WEB_BAR, WEB_TOOLBAR_H, WEB_BAR, w->h - WEB_TOOLBAR_H - WEB_BAR);
+}
+
+static int bar_travel(const Web *w)
+{
+	Rect r = bar_rect(w);
+	return r.y1 - r.y0 - 3 * WEB_BAR;
+}
+
+static int bar_thumb(const Web *w)
+{
+	int t = bar_travel(w), m = max_scroll(w);
+	return WEB_BAR + (m > 0 && t > 0 ? (int)((long long)w->sy * t / m) : 0);
+}
+
+static void draw_bar(const Web *w, Surface *s)
+{
+	Rect r = bar_rect(w);
+	int len = r.y1 - r.y0, on = max_scroll(w) > 0 && bar_travel(w) > 0;
+	uint8_t ink = on || gfx_screen_bits == 1 ? C_BLACK : C_GRAY4;
+	gfx_set_clip(s, r);
+	gfx_fill(s, r, C_WHITE);
+	if (on) {
+		static const uint8_t gray[8] = { 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55 };
+		Rect track = rect_make(r.x0, r.y0 + WEB_BAR, WEB_BAR, len - 2 * WEB_BAR);
+		if (gfx_screen_bits == 1) gfx_pattern(s, track, gray, C_BLACK, C_WHITE);
+		else gfx_fill(s, track, C_GRAY2);
+		Rect thumb = rect_make(r.x0, r.y0 + bar_thumb(w), WEB_BAR, WEB_BAR);
+		gfx_fill(s, thumb, C_WHITE);
+		gfx_frame(s, rect_make(thumb.x0, thumb.y0, WEB_BAR, WEB_BAR + 1), C_BLACK);
+	}
+	gfx_vline(s, r.x0, r.y0, r.y1, C_BLACK);
+	gfx_hline(s, r.x0, r.x1, r.y0 + WEB_BAR - 1, C_BLACK);
+	gfx_hline(s, r.x0, r.x1, r.y1 - WEB_BAR, C_BLACK);
+	gfx_hline(s, r.x0, r.x1, r.y1 - 1, C_BLACK);
+	for (int i = 0; i < 5; i++) {
+		gfx_hline(s, r.x0 + 7 - i, r.x0 + 8 + i, r.y0 + 4 + i, ink);
+		gfx_hline(s, r.x0 + 7 - i, r.x0 + 8 + i, r.y1 - 5 - i, ink);
+	}
+}
+
+void web_draw(Web *w, Surface *s)
+{
+	draw_toolbar(w, s);
+	draw_content(w, s, content(w));
+	draw_bar(w, s);
+	draw_status(w, s);
+	gfx_set_clip(s, rect_make(0, 0, w->w, w->h));
+	gfx_grow_box(s);
+}
+
+/* Scroll to ny. The lines in view move and only the strip that comes
+ * into view is drawn. Returns 1 if anything changed. */
+static int scroll_to(Web *w, Surface *s, int ny, Rect *damage)
+{
+	int m = max_scroll(w);
+	ny = ny < 0 ? 0 : ny > m ? m : ny;
+	int dy = ny - w->sy;
+	if (!dy) return 0;
+	w->sy = ny;
+	Rect a = content(w);
+	int ah = a.y1 - a.y0, n = a.x1 - a.x0;
+	if (!s) return 1;
+	*damage = rect_make(0, WEB_TOOLBAR_H, w->w, w->h - WEB_TOOLBAR_H - WEB_STATUS_H);
+	if (abs(dy) >= ah || n <= 0) draw_content(w, s, a);
+	else {
+		if (dy > 0)
+			for (int y = a.y0; y < a.y1 - dy; y++)
+				memmove(s->pix + (size_t)y * s->stride + a.x0, s->pix + (size_t)(y + dy) * s->stride + a.x0, (size_t)n);
+		else
+			for (int y = a.y1 - 1; y >= a.y0 - dy; y--)
+				memmove(s->pix + (size_t)y * s->stride + a.x0, s->pix + (size_t)(y + dy) * s->stride + a.x0, (size_t)n);
+		if (dy > 0) draw_content(w, s, rect_make(a.x0, a.y1 - dy, n, dy));
+		else draw_content(w, s, rect_make(a.x0, a.y0, n, -dy));
+	}
+	draw_bar(w, s);
+	gfx_set_clip(s, rect_make(0, 0, w->w, w->h));
+	return 1;
+}
+
+/* ----------------------------------------------------------- the page */
+
+void web_set_status(Web *w, const char *text)
+{
+	snprintf(w->status, sizeof w->status, "%s", text);
+}
+
+const char *web_title(const Web *w)
+{
+	return w->doc.title[0] ? w->doc.title : WEB_NAME;
+}
+
+static void scroll_to_fragment(Web *w, const char *url)
+{
+	const char *frag = web_url_fragment(url);
+	if (!frag || !frag[0]) return;
+	for (int i = 0; i < w->doc.n_anchors; i++)
+		if (!strcmp(web_str(&w->doc, w->doc.anchors[i].name), frag)) {
+			w->sy = web_layout_item_y(&w->lay, w->doc.anchors[i].item) - 4;
+			clamp_scroll(w);
+			return;
+		}
+}
+
+static int decode_image(Web *w, int image, const uint8_t *data, size_t n)
+{
+	WebImage *im = &w->doc.images[image];
+	int kind = data && n ? pic_sniff(data, n, NULL, NULL) : PIC_NONE;
+	long left = w->budget / 2 - w->pic_bytes;
+	im->state = WIMG_BAD;
+	if (kind < PIC_PNG || kind > PIC_BMP || left < 4096) return -1;
+	int page = w->lay.width - 2 * WEB_MARGIN;
+	if (page < 64) page = 64;
+	PicSink sink = { .max_bytes = left < w->budget / 4 ? left : w->budget / 4, .want_w = page, .want_h = 4000 };
+	if (im->attr_w > 0 && im->attr_h > 0) pic_fit(im->attr_w, im->attr_h, page, 4000, &sink.want_w, &sink.want_h);
+	if (pic_decode(kind, data, n, 0, &sink) || !sink.pic.px) {
+		pic_free(&sink.pic);
+		return -1;
+	}
+	im->pic = sink.pic;
+	im->state = WIMG_OK;
+	w->pic_bytes += (long)im->pic.w * im->pic.h * (im->pic.gray ? 1 : 2);
+	return 0;
+}
+
+/* Show a reply. The body stays the caller's (a history entry's). */
+static void set_doc(Web *w, const char *url, const char *type, const char *body, size_t n)
+{
+	web_doc_free(&w->doc);
+	w->pic_bytes = 0;
+	w->img_next = 0;
+	snprintf(w->url, sizeof w->url, "%s", url);
+	snprintf(w->addr, sizeof w->addr, "%s", url);
+	web_parse(&w->doc, url, type, body, n, w->budget / 2);
+	if (w->doc.kind == 3 && w->doc.n_images == 1) {
+		decode_image(w, 0, (const uint8_t *)body, n);
+		w->img_next = 1;
+	}
+	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
+	w->sy = 0;
+	w->focus = w->first = w->select_all = 0;
+	w->press_link = w->press_control = -1;
+	w->press_in = w->grab = 0;
+}
+
+static void entry_free(WebEntry *e)
+{
+	free(e->url);
+	free(e->body);
+	memset(e, 0, sizeof *e);
+}
+
+/* Keep the bodies of the pages nearest in history: never more than three
+ * steps away, and fewer when they are large. */
+static void trim_history(Web *w)
+{
+	for (int far = WEB_HISTORY; far >= 1; far--) {
+		long total = 0;
+		for (int i = 0; i < w->hist_n; i++) total += (long)w->hist[i].n;
+		if (far <= 3 && total <= w->budget / 2) break;
+		for (int i = 0; i < w->hist_n; i++)
+			if (abs(i - w->hist_at) >= far && w->hist[i].body) {
+				free(w->hist[i].body);
+				w->hist[i].body = NULL;
+				w->hist[i].n = 0;
+			}
+	}
+}
+
+/* A new entry after the page shown; what lay ahead is forgotten. */
+static void hist_push(Web *w, const char *url)
+{
+	if (w->hist_at >= 0 && w->hist_at < w->hist_n) w->hist[w->hist_at].sy = w->sy;
+	while (w->hist_n > w->hist_at + 1) entry_free(&w->hist[--w->hist_n]);
+	if (w->hist_n == WEB_HISTORY) {
+		entry_free(&w->hist[0]);
+		memmove(&w->hist[0], &w->hist[1], (WEB_HISTORY - 1) * sizeof w->hist[0]);
+		memset(&w->hist[--w->hist_n], 0, sizeof w->hist[0]);
+	}
+	w->hist[w->hist_n].url = strdup(url);
+	w->hist_at = w->hist_n++;
+}
+
+/* Put a reply in history at req.at (or as a new entry) and show it. */
+static int show(Web *w, const char *url, const char *type, char *body, size_t n, int keep)
+{
+	int at = w->req.at;
+	if (at < 0 || at >= w->hist_n) {
+		hist_push(w, url);
+		at = w->hist_at;
+	} else {
+		if (w->hist_at >= 0 && w->hist_at < w->hist_n && w->hist_at != at) w->hist[w->hist_at].sy = w->sy;
+		w->hist_at = at;
+	}
+	WebEntry *e = &w->hist[at];
+	int sy = w->req.at >= 0 ? e->sy : 0;
+	free(e->url);
+	free(e->body);
+	e->url = strdup(url);
+	e->body = NULL;
+	e->n = 0;
+	snprintf(e->type, sizeof e->type, "%s", type ? type : "");
+	set_doc(w, url, type, body, n);
+	if (keep) {
+		e->body = body;
+		e->n = n;
+	} else free(body);
+	w->sy = sy;
+	clamp_scroll(w);
+	if (!sy) scroll_to_fragment(w, url);
+	free(w->req.post);
+	w->req.post = NULL;
+	w->req.at = -1;
+	w->loading = 0;
+	trim_history(w);
+	return WEB_REDRAW | WEB_TITLE | WEB_IMAGES;
+}
+
+static void html_text(char *out, size_t size, const char *text)
+{
+	size_t n = 0;
+	for (; *text && n + 8 < size; text++) {
+		if (*text == '<') n += (size_t)snprintf(out + n, size - n, "&lt;");
+		else if (*text == '&') n += (size_t)snprintf(out + n, size - n, "&amp;");
+		else out[n++] = *text;
+	}
+	out[n] = 0;
+}
+
+static int go(Web *w, const char *url, char *post, int at, int guessed);
+
+/* A page of Expedition's own, for an address that could not be opened. */
+static int show_failure(Web *w, const char *url, const char *why)
+{
+	char u[WEB_URL_MAX * 2], y[1200], *page = malloc(sizeof u + sizeof y + 300);
+	if (!page) return 0;
+	html_text(u, sizeof u, url);
+	html_text(y, sizeof y, why);
+	int n = snprintf(page, sizeof u + sizeof y + 300,
+			 "<title>Page not opened</title><h2>Expedition could not open the page</h2>"
+			 "<p>%s</p><p>%s</p><p><a href=\"about:home\">Home</a></p>", u, y);
+	return show(w, url, "text/html", page, (size_t)n, 0);
+}
+
+static int go(Web *w, const char *url, char *post, int at, int guessed)
+{
+	int scheme = web_url_scheme(url);
+	free(w->req.post);
+	w->req.post = post;
+	w->req.at = at;
+	w->req.guessed = guessed;
+	snprintf(w->req.url, sizeof w->req.url, "%s", url);
+	int was = w->loading ? WEB_STOP : 0;
+	w->loading = 0;
+	if (scheme == WEB_ABOUT) {
+		const char *page = !strcmp(url, "about:blank") ? "" : home_page;
+		return was | show(w, !strcmp(url, "about:blank") ? url : WEB_HOME, "text/html", strdup(page), strlen(page), 1);
+	}
+	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && scheme != WEB_FILE) {
+		w->req.at = -1;
+		return was | show_failure(w, url, "Expedition opens addresses that start with http://, https:// or file://.");
+	}
+	w->loading = 1;
+	char text[sizeof w->status];
+	snprintf(text, sizeof text, "Opening %.150s", url);
+	web_set_status(w, text);
+	return was | WEB_GO | WEB_REDRAW;
+}
+
+int web_open(Web *w, const char *typed)
+{
+	char url[WEB_URL_MAX];
+	int guessed = 0;
+	web_url_typed(typed, url, sizeof url, &guessed);
+	if (!url[0]) return 0;
+	w->refreshes = 0;
+	return go(w, url, NULL, -1, guessed);
+}
+
+int web_page(Web *w, const char *url, const char *type, char *body, size_t n, int partial)
+{
+	int flags = show(w, url, type, body, n, 1);
+	web_set_status(w, partial ? "The page was cut short." : w->doc.partial ? "Not all of the page fits in memory." : "");
+	if (w->doc.refresh[0] && w->refreshes < 5 && !web_url_same_page(w->doc.refresh, url)) {
+		char to[WEB_URL_MAX];
+		snprintf(to, sizeof to, "%s", w->doc.refresh);
+		w->refreshes++;
+		return flags | go(w, to, NULL, w->hist_at, 0);
+	}
+	w->refreshes = 0;
+	return flags;
+}
+
+int web_failed(Web *w, const char *url, const char *why)
+{
+	if (w->req.guessed && !strncmp(url, "https://", 8)) {
+		/* The name was typed without a scheme: an old server may only
+		 * speak plain http. */
+		char plain[WEB_URL_MAX];
+		snprintf(plain, sizeof plain, "http://%s", url + 8);
+		return go(w, plain, NULL, w->req.at, 0);
+	}
+	web_set_status(w, "");
+	return show_failure(w, url, why);
+}
+
+void web_stopped(Web *w)
+{
+	w->loading = 0;
+	free(w->req.post);
+	w->req.post = NULL;
+	w->req.at = -1;
+	snprintf(w->addr, sizeof w->addr, "%s", w->url);
+	web_set_status(w, "Stopped.");
+}
+
+static int hist_go(Web *w, int at)
+{
+	if (at < 0 || at >= w->hist_n || at == w->hist_at) return 0;
+	WebEntry *e = &w->hist[at];
+	w->refreshes = 5;	/* a page that sends the reader on would undo the step back */
+	if (!e->body) return go(w, e->url, NULL, at, 0);
+	int was = w->loading ? WEB_STOP : 0;
+	w->loading = 0;
+	w->hist[w->hist_at].sy = w->sy;
+	w->hist_at = at;
+	set_doc(w, e->url, e->type, e->body, e->n);
+	w->sy = e->sy;
+	clamp_scroll(w);
+	web_set_status(w, "");
+	return was | WEB_REDRAW | WEB_TITLE | WEB_IMAGES;
+}
+
+int web_next_image(Web *w, char *url, size_t size)
+{
+	if (!w->show_images || w->loading) return -1;
+	int page = web_url_scheme(w->url);
+	for (; w->img_next < w->doc.n_images; w->img_next++) {
+		WebImage *im = &w->doc.images[w->img_next];
+		if (im->state != WIMG_WAIT) continue;
+		if (w->pic_bytes >= w->budget / 2 - 4096) return -1;
+		int scheme = web_url_resolve(w->doc.base, web_str(&w->doc, im->src), url, size) ? WEB_SCHEME_NONE : web_url_scheme(url);
+		if (scheme == WEB_HTTP || scheme == WEB_HTTPS || (scheme == WEB_FILE && page == WEB_FILE)) return w->img_next++;
+		im->state = WIMG_BAD;
+	}
+	return -1;
+}
+
+int web_image(Web *w, int image, const uint8_t *data, size_t n)
+{
+	if (image < 0 || image >= w->doc.n_images) return 0;
+	WebImage *im = &w->doc.images[image];
+	int sized = im->attr_w > 0 && im->attr_h > 0;
+	if (!decode_image(w, image, data, n) && sized) return 0;
+	/* The lines change: keep what is at the top of the window there. */
+	int item = web_layout_item_at(&w->lay, w->sy);
+	int off = item < 0 ? 0 : w->sy - web_layout_item_y(&w->lay, item);
+	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
+	if (item >= 0 && w->sy) w->sy = web_layout_item_y(&w->lay, item) + off;
+	clamp_scroll(w);
+	return 1;
+}
+
+void web_init(Web *w, long budget)
+{
+	memset(w, 0, sizeof *w);
+	w->budget = budget < (256L << 10) ? 256L << 10 : budget;
+	w->show_images = 1;
+	w->hist_at = -1;
+	w->req.at = -1;
+	w->press_link = w->press_control = -1;
+	w->w = 480;
+	w->h = 320;
+	go(w, WEB_HOME, NULL, -1, 0);
+}
+
+void web_close(Web *w)
+{
+	for (int i = 0; i < w->hist_n; i++) entry_free(&w->hist[i]);
+	free(w->req.post);
+	web_doc_free(&w->doc);
+	web_layout_free(&w->lay);
+	memset(w, 0, sizeof *w);
+}
+
+void web_resize(Web *w, int width, int height)
+{
+	int item = web_layout_item_at(&w->lay, w->sy);
+	int off = item < 0 ? 0 : w->sy - web_layout_item_y(&w->lay, item);
+	w->w = width;
+	w->h = height;
+	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
+	if (item >= 0 && w->sy) w->sy = web_layout_item_y(&w->lay, item) + off;
+	clamp_scroll(w);
+}
+
+/* ------------------------------------------------------------- fields */
+
+/* The text being typed in, or NULL. */
+static char *edit_buf(Web *w, int *cap, int *password)
+{
+	*password = 0;
+	if (w->focus == -1) {
+		*cap = sizeof w->addr;
+		return w->addr;
+	}
+	if (w->focus > 0 && w->focus <= w->doc.n_controls && w->doc.controls[w->focus - 1].edit) {
+		*cap = WEB_FIELD_MAX;
+		*password = w->doc.controls[w->focus - 1].type == WC_PASSWORD;
+		return w->doc.controls[w->focus - 1].edit;
+	}
+	return NULL;
+}
+
+/* Where the focused field is in the window. */
+static Rect edit_rect(const Web *w)
+{
+	if (w->focus == -1) return addr_rect(w);
+	Rect a = content(w);
+	for (int i = 0; i < w->lay.n_frags; i++) {
+		const WebFrag *f = &w->lay.frags[i];
+		const WebItem *it = &w->doc.items[f->item];
+		if (it->kind == WI_CONTROL && it->ref == w->focus - 1) return rect_make(a.x0 + f->x, a.y0 + f->y - w->sy, f->w, f->h);
+	}
+	return rect_make(0, 0, 0, 0);
+}
+
+static void edit_insert(Web *w, const char *text, size_t n)
+{
+	int cap, password;
+	char *buf = edit_buf(w, &cap, &password);
+	if (!buf) return;
+	if (w->select_all) {
+		buf[0] = 0;
+		w->caret = 0;
+		w->select_all = 0;
+	}
+	int len = (int)strlen(buf);
+	if (w->caret > len) w->caret = len;
+	for (size_t i = 0; i < n && len + 1 < cap; i++) {
+		unsigned char c = (unsigned char)text[i];
+		if (c == '\r' || c == '\n') break;
+		if (c < 32 || c == 127) continue;
+		memmove(buf + w->caret + 1, buf + w->caret, (size_t)(len - w->caret) + 1);
+		buf[w->caret++] = (char)c;
+		len++;
+	}
+}
+
+static void edit_show_caret(Web *w)
+{
+	int cap, password;
+	char *buf = edit_buf(w, &cap, &password);
+	if (buf) w->first = web_field_scroll(&w->lay, edit_rect(w), buf, password, w->caret, w->first);
+}
+
+unsigned web_edit(const Web *w)
+{
+	if (!w->focus) return DESK_EDIT_COPY;
+	return DESK_EDIT_COPY | DESK_EDIT_PASTE | DESK_EDIT_CLEAR | DESK_EDIT_ALL;
+}
+
+char *web_copy(const Web *w, size_t *n)
+{
+	int cap, password;
+	const char *text = edit_buf((Web *)w, &cap, &password);
+	if (password) return NULL;
+	if (!text) text = w->url;
+	*n = strlen(text);
+	return *n ? strdup(text) : NULL;
+}
+
+void web_paste(Web *w, const char *text, size_t n)
+{
+	edit_insert(w, text, n);
+	edit_show_caret(w);
+}
+
+int web_menu(Web *w, int code)
+{
+	int cap, password;
+	char *buf = edit_buf(w, &cap, &password);
+	switch (code) {
+	case F_COPY: return WEB_COPY;
+	case F_PASTE: return buf ? WEB_PASTE : 0;
+	case F_ALL:
+		if (!buf) return 0;
+		w->select_all = 1;
+		return WEB_REDRAW;
+	case F_CLEAR:
+		if (!buf) return 0;
+		buf[0] = 0;
+		w->caret = w->first = w->select_all = 0;
+		return WEB_REDRAW;
+	}
+	return 0;
+}
+
+static void focus_field(Web *w, int focus, int select_all)
+{
+	int cap, password;
+	w->focus = focus;
+	char *buf = edit_buf(w, &cap, &password);
+	w->caret = buf ? (int)strlen(buf) : 0;
+	w->first = 0;
+	w->select_all = select_all && buf && buf[0];
+	if (!select_all) edit_show_caret(w);
+}
+
+/* ------------------------------------------------------------- events */
+
+static int submit(Web *w, int form, int by)
+{
+	char url[WEB_URL_MAX], *post = NULL;
+	if (web_form_submit(&w->doc, form, by, url, sizeof url, &post)) {
+		web_set_status(w, "This form cannot be sent.");
+		return WEB_REDRAW;
+	}
+	w->refreshes = 0;
+	return go(w, url, post, -1, 0);
+}
+
+static int follow(Web *w, int link)
+{
+	char url[WEB_URL_MAX];
+	const char *href = web_str(&w->doc, w->doc.links[link]);
+	if (web_url_resolve(w->doc.base, href, url, sizeof url)) {
+		web_set_status(w, "This link leads nowhere.");
+		return WEB_REDRAW;
+	}
+	int from = web_url_scheme(w->url);
+	if (web_url_scheme(url) == WEB_FILE && from != WEB_FILE) {
+		web_set_status(w, "A page from the network may not open a file on this computer.");
+		return WEB_REDRAW;
+	}
+	/* Another place on the page in view: only scroll there. */
+	if (web_url_fragment(url) && web_url_same_page(url, w->url)) {
+		snprintf(w->url, sizeof w->url, "%s", url);
+		snprintf(w->addr, sizeof w->addr, "%s", url);
+		if (w->hist_at >= 0) {
+			free(w->hist[w->hist_at].url);
+			w->hist[w->hist_at].url = strdup(url);
+		}
+		scroll_to_fragment(w, url);
+		web_set_status(w, "");
+		return WEB_REDRAW;
+	}
+	w->refreshes = 0;
+	return go(w, url, NULL, -1, 0);
+}
+
+static int act(Web *w, int id)
+{
+	if (!enabled(w, id)) return 0;
+	w->refreshes = 0;
+	switch (id) {
+	case B_BACK: return hist_go(w, w->hist_at - 1);
+	case B_FWD: return hist_go(w, w->hist_at + 1);
+	case B_RELOAD:
+		if (w->loading) return WEB_STOP | WEB_REDRAW;
+		return go(w, w->url, NULL, w->hist_at, 0);
+	case B_HOME: return go(w, WEB_HOME, NULL, -1, 0);
+	}
+	return 0;
+}
+
+/* The fragment under a point of the window's content, or -1. */
+static int frag_at(const Web *w, int x, int y)
+{
+	Rect a = content(w);
+	if (!rect_contains(a, x, y)) return -1;
+	return web_layout_hit(&w->lay, x - a.x0, y - a.y0 + w->sy);
+}
+
+/* Is the pointer still on what was pressed? */
+static int press_inside(const Web *w, int x, int y)
+{
+	int f = frag_at(w, x, y);
+	if (f < 0) return 0;
+	const WebItem *it = &w->doc.items[w->lay.frags[f].item];
+	if (w->press_link >= 0) return it->link == w->press_link;
+	return it->kind == WI_CONTROL && it->ref == w->press_control;
+}
+
+static int release(Web *w)
+{
+	int link = w->press_link, control = w->press_control, in = w->press_in;
+	w->press_link = w->press_control = -1;
+	w->press_in = 0;
+	if (!in) return WEB_REDRAW;
+	if (link >= 0 && link < w->doc.n_links) return WEB_REDRAW | follow(w, link);
+	if (control < 0 || control >= w->doc.n_controls) return WEB_REDRAW;
+	WebControl *c = &w->doc.controls[control];
+	switch (c->type) {
+	case WC_SUBMIT: return WEB_REDRAW | submit(w, c->form, control);
+	case WC_CHECK: c->checked = !c->checked; break;
+	case WC_RADIO:
+		for (int i = 0; i < w->doc.n_controls; i++) {
+			WebControl *o = &w->doc.controls[i];
+			if (o->type == WC_RADIO && o->form == c->form && !strcmp(web_str(&w->doc, o->name), web_str(&w->doc, c->name)))
+				o->checked = 0;
+		}
+		c->checked = 1;
+		break;
+	case WC_SELECT:
+		/* Each press shows the next choice. */
+		if (c->opt_count > 0) c->opt_sel = (c->opt_sel < 0 ? 1 : c->opt_sel + 1) % c->opt_count;
+		break;
+	}
+	return WEB_REDRAW;
+}
+
+static int key_in_field(Web *w, const struct desk_event *e, Rect *damage)
+{
+	int cap, password;
+	char *buf = edit_buf(w, &cap, &password);
+	if (!buf) return 0;
+	int len = (int)strlen(buf), address = w->focus == -1;
+	if (w->caret > len) w->caret = len;
+	switch (e->code) {
+	case KEY_ENTER: case KEY_KPENTER:
+		if (address) return web_open(w, buf) | WEB_REDRAW;
+		if (w->doc.controls[w->focus - 1].form >= 0) return submit(w, w->doc.controls[w->focus - 1].form, -1);
+		return 0;
+	case KEY_TAB:
+		w->focus = 0;
+		return WEB_REDRAW;
+	case KEY_BACKSPACE:
+		if (w->select_all) buf[0] = 0, w->caret = 0;
+		else if (w->caret) {
+			memmove(buf + w->caret - 1, buf + w->caret, (size_t)(len - w->caret) + 1);
+			w->caret--;
+		}
+		break;
+	case KEY_DELETE:
+		if (w->select_all) buf[0] = 0, w->caret = 0;
+		else if (w->caret < len) memmove(buf + w->caret, buf + w->caret + 1, (size_t)(len - w->caret));
+		break;
+	case KEY_LEFT: w->caret = w->select_all ? 0 : w->caret ? w->caret - 1 : 0; break;
+	case KEY_RIGHT: w->caret = w->select_all ? len : w->caret < len ? w->caret + 1 : len; break;
+	case KEY_HOME: case KEY_UP: w->caret = 0; break;
+	case KEY_END: case KEY_DOWN: w->caret = len; break;
+	default: {
+		if (e->ch < 32 || e->ch > 255 || e->ch == 127) return 0;
+		char ch = (char)e->ch;
+		edit_insert(w, &ch, 1);
+	}
+	}
+	w->select_all = 0;
+	edit_show_caret(w);
+	if (address) *damage = rect_make(0, 0, w->w, WEB_TOOLBAR_H);
+	return WEB_REDRAW;
+}
+
+int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
+{
+	Rect a = content(w);
+	int page = a.y1 - a.y0 - STEP;
+	*damage = rect_make(0, 0, 0, 0);
+	switch (e->kind) {
+	case DESK_EV_MOUSE_DOWN: {
+		if (e->code) return 0;
+		if (e->y < WEB_TOOLBAR_H) {
+			for (int id = 1; id < B_COUNT; id++)
+				if (rect_contains(button(id), e->x, e->y) && enabled(w, id)) {
+					w->pressed = id;
+					return WEB_REDRAW;
+				}
+			Rect r = addr_rect(w);
+			if (rect_contains(r, e->x, e->y)) {
+				if (w->focus == -1) {
+					w->caret = web_field_hit(&w->lay, r, w->addr, 0, w->first, e->x);
+					w->select_all = 0;
+				} else focus_field(w, -1, 1);
+				return WEB_REDRAW;
+			}
+			return 0;
+		}
+		Rect bar = bar_rect(w);
+		if (rect_contains(bar, e->x, e->y)) {
+			int at = e->y - bar.y0, len = bar.y1 - bar.y0, t = bar_thumb(w), to = w->sy;
+			if (max_scroll(w) <= 0 || bar_travel(w) <= 0) return 0;
+			if (at < WEB_BAR) to -= STEP;
+			else if (at >= len - WEB_BAR) to += STEP;
+			else if (at < t) to -= page;
+			else if (at >= t + WEB_BAR) to += page;
+			else {
+				w->grab = 1;
+				w->grab_at = at - t;
+				return 0;
+			}
+			return scroll_to(w, s, to, damage) ? WEB_REDRAW : 0;
+		}
+		int f = frag_at(w, e->x, e->y), was = w->focus;
+		const WebItem *it = f >= 0 ? &w->doc.items[w->lay.frags[f].item] : NULL;
+		if (it && it->kind == WI_CONTROL && it->ref >= 0 && it->ref < w->doc.n_controls) {
+			WebControl *c = &w->doc.controls[it->ref];
+			if (c->edit) {
+				const WebFrag *fr = &w->lay.frags[f];
+				Rect r = rect_make(a.x0 + fr->x, a.y0 + fr->y - w->sy, fr->w, fr->h);
+				if (w->focus != it->ref + 1) focus_field(w, it->ref + 1, 0);
+				w->caret = web_field_hit(&w->lay, r, c->edit, c->type == WC_PASSWORD, w->first, e->x);
+				w->select_all = 0;
+				return WEB_REDRAW;
+			}
+			w->focus = 0;
+			w->press_control = it->ref;
+			w->press_in = 1;
+			return WEB_REDRAW;
+		}
+		w->focus = 0;
+		if (it && it->link >= 0 && it->link < w->doc.n_links) {
+			char url[WEB_URL_MAX];
+			w->press_link = it->link;
+			w->press_in = 1;
+			if (!web_url_resolve(w->doc.base, web_str(&w->doc, w->doc.links[it->link]), url, sizeof url)) web_set_status(w, url);
+			return WEB_REDRAW;
+		}
+		return was ? WEB_REDRAW : 0;
+	}
+	case DESK_EV_MOUSE_MOVE:
+		if (w->grab) {
+			Rect bar = bar_rect(w);
+			int t = bar_travel(w), at = e->y - bar.y0 - w->grab_at - WEB_BAR;
+			int to = t > 0 ? (int)((long long)(at < 0 ? 0 : at > t ? t : at) * max_scroll(w) / t) : 0;
+			return scroll_to(w, s, to, damage) ? WEB_REDRAW : 0;
+		}
+		if (w->press_link >= 0 || w->press_control >= 0) {
+			int in = press_inside(w, e->x, e->y);
+			if (in == w->press_in) return 0;
+			w->press_in = in;
+			return WEB_REDRAW;
+		}
+		return 0;
+	case DESK_EV_MOUSE_UP: {
+		int id = w->pressed, flags = 0;
+		w->grab = w->pressed = 0;
+		if (id) {
+			if (e->value != DESK_CANCEL && rect_contains(button(id), e->x, e->y)) flags = act(w, id);
+			return flags | WEB_REDRAW;
+		}
+		if (w->press_link < 0 && w->press_control < 0) return 0;
+		if (e->value == DESK_CANCEL) w->press_in = 0;
+		else w->press_in = press_inside(w, e->x, e->y);
+		if (w->press_link >= 0 && !w->loading) web_set_status(w, "");
+		return release(w);
+	}
+	case DESK_EV_DEACTIVATE:
+		w->grab = 0;
+		if (w->pressed || w->press_link >= 0 || w->press_control >= 0) {
+			w->pressed = 0;
+			w->press_link = w->press_control = -1;
+			return WEB_REDRAW;
+		}
+		return 0;
+	case DESK_EV_SCROLL:
+		return scroll_to(w, s, w->sy + e->value * STEP, damage) ? WEB_REDRAW : 0;
+	case DESK_EV_MENU:
+		return web_menu(w, e->code);
+	case DESK_EV_KEY: {
+		if (!e->value) return 0;
+		if (e->mods & DESK_MOD_META) {
+			switch (e->code) {
+			case KEY_L:
+				focus_field(w, -1, 1);
+				return WEB_REDRAW;
+			case KEY_R: return act(w, B_RELOAD) | WEB_REDRAW;
+			case KEY_LEFTBRACE: case KEY_LEFT: return act(w, B_BACK) | WEB_REDRAW;
+			case KEY_RIGHTBRACE: case KEY_RIGHT: return act(w, B_FWD) | WEB_REDRAW;
+			case KEY_DOT: return w->loading ? WEB_STOP | WEB_REDRAW : 0;
+			}
+			return 0;
+		}
+		if (e->code == KEY_ESC) {
+			if (w->loading) return WEB_STOP | WEB_REDRAW;
+			if (!w->focus) return WEB_STOP;	/* the pictures still on their way */
+			w->focus = 0;
+			snprintf(w->addr, sizeof w->addr, "%s", w->url);
+			return WEB_REDRAW;
+		}
+		if (w->focus) return key_in_field(w, e, damage);
+		switch (e->code) {
+		case KEY_UP: return scroll_to(w, s, w->sy - STEP, damage) ? WEB_REDRAW : 0;
+		case KEY_DOWN: return scroll_to(w, s, w->sy + STEP, damage) ? WEB_REDRAW : 0;
+		case KEY_PAGEUP: return scroll_to(w, s, w->sy - page, damage) ? WEB_REDRAW : 0;
+		case KEY_PAGEDOWN: return scroll_to(w, s, w->sy + page, damage) ? WEB_REDRAW : 0;
+		case KEY_SPACE:
+			return scroll_to(w, s, w->sy + (e->mods & DESK_MOD_SHIFT ? -page : page), damage) ? WEB_REDRAW : 0;
+		case KEY_HOME: return scroll_to(w, s, 0, damage) ? WEB_REDRAW : 0;
+		case KEY_END: return scroll_to(w, s, max_scroll(w), damage) ? WEB_REDRAW : 0;
+		case KEY_TAB:
+			focus_field(w, -1, 1);
+			return WEB_REDRAW;
+		}
+		return 0;
+	}
+	}
+	return 0;
+}

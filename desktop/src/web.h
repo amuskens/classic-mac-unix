@@ -1,0 +1,294 @@
+/*
+ * web.h - Expedition, the desktop's web browser (docs/expedition.md).
+ *
+ * A page is read once into a flat list of items (web_html.c): runs of
+ * text with a style, breaks, pictures and form controls. There is no
+ * document tree, no style sheets and no scripts. web_layout.c breaks the
+ * items into lines as wide as the window and draws them; web.c is the
+ * window's contents: the toolbar, the address, scrolling, links, history.
+ * web_app.c is the application, and web_fetch.c runs the helper that does
+ * the network's work (tools/expedition/fetch.c: libcurl and Mbed TLS).
+ *
+ * Text in the document is MacRoman, as the desktop's fonts are. Addresses
+ * are UTF-8. Every page is untrusted: each length and index is checked.
+ */
+#ifndef DESK_WEB_H
+#define DESK_WEB_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "deskproto.h"
+#include "gfx.h"
+#include "pic.h"
+
+#define WEB_NAME "Expedition"
+#define WEB_URL_MAX 2048
+#define WEB_HOME "about:home"
+/* FrogFind answers in plain HTML made for old computers, over plain
+ * http: other search services turn away a browser that runs no scripts. */
+#define WEB_SEARCH "http://frogfind.com/"
+
+/* ------------------------------------------------- addresses (web_url.c) */
+
+enum { WEB_SCHEME_NONE, WEB_HTTP, WEB_HTTPS, WEB_FILE, WEB_ABOUT, WEB_SCHEME_OTHER };
+int web_url_scheme(const char *url);
+/* The address `ref` on a page at `base`, complete and escaped. base may be
+ * NULL for an address that must stand alone. 0, or -1 if there is none. */
+int web_url_resolve(const char *base, const char *ref, char *out, size_t size);
+/* What was typed in the address field as an address: a name gets
+ * https:// (*guessed is then 1: plain http is worth a try if that
+ * fails), a path file://, and anything else becomes a search. */
+void web_url_typed(const char *typed, char *out, size_t size, int *guessed);
+/* MacRoman text as a form submits it: UTF-8, percent-escaped, + for a
+ * blank. Returns the length, without the NUL it always writes. */
+size_t web_url_escape(const char *text, char *out, size_t size);
+/* The part after #, or NULL. */
+const char *web_url_fragment(const char *url);
+/* 1 if a and b name the same page (they differ at most after #). */
+int web_url_same_page(const char *a, const char *b);
+
+/* ------------------------------------------------ the page (web_html.c) */
+
+enum { WI_TEXT, WI_BREAK, WI_RULE, WI_IMAGE, WI_CONTROL, WI_MARK, WI_GAP };
+enum {
+	WS_BOLD = 1, WS_ITALIC = 2, WS_UNDER = 4, WS_STRIKE = 8,
+	WS_PRE = 16,	/* text: fixed cells, kept as written. A break: one the page asked for (<br>) */
+	WS_CENTER = 32, WS_BIG = 64
+};
+
+typedef struct {
+	uint8_t kind, style;
+	uint8_t indent;		/* left margin, in units of WEB_INDENT pixels */
+	uint8_t space;		/* WI_BREAK: blank pixels before the next line */
+	uint32_t text, len;	/* in WebDoc.pool */
+	int32_t link;		/* index into WebDoc.links, or -1 */
+	int32_t ref;		/* WI_IMAGE, WI_CONTROL: which one */
+} WebItem;
+
+enum { WEB_INDENT = 4, WEB_MARGIN = 8 };
+
+enum { WIMG_WAIT, WIMG_OK, WIMG_BAD };
+typedef struct {
+	uint32_t src, alt;	/* pool strings: UTF-8 address, MacRoman text */
+	int16_t attr_w, attr_h;	/* what the page says, or 0 */
+	uint8_t state;
+	Pic pic;
+} WebImage;
+
+enum { WC_TEXT, WC_PASSWORD, WC_HIDDEN, WC_SUBMIT, WC_CHECK, WC_RADIO, WC_SELECT };
+enum { WEB_FIELD_MAX = 512 };
+typedef struct {
+	uint8_t type, checked;
+	int16_t form;		/* index into WebDoc.forms, or -1 */
+	int16_t width;		/* pixels */
+	uint32_t name;		/* pool string, UTF-8 */
+	uint32_t value;		/* pool string, MacRoman: what it sends */
+	uint32_t label;		/* WC_SUBMIT: what the button says */
+	char *edit;		/* WC_TEXT, WC_PASSWORD: WEB_FIELD_MAX bytes of MacRoman, in place of value */
+	int32_t opt_first, opt_count, opt_sel;	/* WC_SELECT: its WebDoc.options */
+} WebControl;
+
+typedef struct { uint32_t label, value; } WebOption;	/* pool strings, MacRoman */
+typedef struct { uint32_t action; int post; } WebForm;
+typedef struct { uint32_t name; int32_t item; } WebAnchor;
+
+typedef struct {
+	char *pool;
+	size_t pool_n, pool_cap;
+	WebItem *items;
+	int n_items, cap_items;
+	uint32_t *links;	/* pool strings: the address as the page wrote it */
+	int n_links, cap_links;
+	WebImage *images;
+	int n_images, cap_images;
+	WebControl *controls;
+	int n_controls, cap_controls;
+	WebOption *options;
+	int n_options, cap_options;
+	WebForm *forms;
+	int n_forms, cap_forms;
+	WebAnchor *anchors;
+	int n_anchors, cap_anchors;
+	char title[96];		/* MacRoman */
+	char base[WEB_URL_MAX];	/* what relative addresses start from */
+	char refresh[WEB_URL_MAX];	/* <meta http-equiv=refresh>: go there, or empty */
+	int kind;		/* web_content_kind of the reply */
+	int partial;		/* the page was longer than the memory allowed */
+	long used, max;		/* bytes */
+} WebDoc;
+
+/* Read a page. type is the Content-Type header (may be NULL). Uses at
+ * most about max_bytes of memory. Always leaves a document to show. */
+void web_parse(WebDoc *d, const char *url, const char *type, const char *body, size_t n, long max_bytes);
+void web_doc_free(WebDoc *d);
+static inline const char *web_str(const WebDoc *d, uint32_t at) { return at < d->pool_n ? d->pool + at : ""; }
+/* What kind of page a reply is: 1 a page of HTML, 2 plain text, 3 a
+ * picture, 0 none that Expedition shows. */
+int web_content_kind(const char *type, const char *body, size_t n, const char *url);
+/* The form's submission when control `by` is pressed (-1: Return in a
+ * field). Writes the address to go to; *post is the body to send, to
+ * free, or NULL. 0, or -1 if the form cannot be sent. */
+int web_form_submit(const WebDoc *d, int form, int by, char *url, size_t size, char **post);
+/* The application: deskweb [ADDRESS or FILE] */
+int desk_web_main(int argc, char **argv);
+int web_html_selfcheck(void);
+
+/* --------------------------------------------- the lines (web_layout.c) */
+
+typedef struct {
+	int32_t y;		/* top, from the top of the page */
+	int16_t x, w, h, asc;
+	uint32_t item, text, len;
+} WebFrag;
+
+typedef struct {
+	int32_t y;
+	int16_t h;
+	uint32_t first;		/* its first WebFrag */
+} WebLine;
+
+typedef struct {
+	WebFrag *frags;
+	int n_frags, cap_frags;
+	WebLine *lines;
+	int n_lines, cap_lines;
+	int width, height;
+	uint8_t cw[2][256];	/* the width of each character, plain and bold */
+	int rom;		/* the Mac's own fonts: all of MacRoman can be drawn */
+} WebLayout;
+
+/* What the view adds to the page as it is drawn. */
+typedef struct {
+	int press_link;		/* shown pressed, or -1 */
+	int press_control;	/* a button held down, or -1 */
+	int focus;		/* the control being typed in, or -1 */
+	int caret, first;	/* in the focused field: byte offset, and pixels scrolled */
+	int select_all;
+} WebMarks;
+
+void web_layout(WebLayout *l, const WebDoc *d, int width);
+void web_layout_free(WebLayout *l);
+/* Draw what lies in clip. The page's top-left corner is at ox, oy. */
+void web_layout_draw(const WebLayout *l, const WebDoc *d, Surface *s, int ox, int oy, Rect clip, const WebMarks *m);
+/* The fragment at a point of the page, or -1. */
+int web_layout_hit(const WebLayout *l, int x, int y);
+/* The top of the line that holds an item, for #anchors and for keeping
+ * the place when the lines change. */
+int web_layout_item_y(const WebLayout *l, int item);
+int web_layout_item_at(const WebLayout *l, int y);
+/* A one-line text field, shared by the page's fields and the address. */
+void web_field_draw(const WebLayout *l, Surface *s, Rect r, const char *text, int password,
+		    int focus, int caret, int first, int select_all);
+int web_field_hit(const WebLayout *l, Rect r, const char *text, int password, int first, int x);
+int web_field_scroll(const WebLayout *l, Rect r, const char *text, int password, int caret, int first);
+
+/* ------------------------------------------------------ the view (web.c) */
+
+enum { WEB_TOOLBAR_H = 26, WEB_BAR = 15, WEB_STATUS_H = 15, WEB_HISTORY = 24 };
+
+typedef struct {
+	char *url, *body;
+	size_t n;
+	char type[64];
+	int sy;
+} WebEntry;
+
+typedef struct {
+	WebDoc doc;
+	WebLayout lay;
+	char url[WEB_URL_MAX];	/* the page shown */
+	int w, h, sy;
+	long budget;		/* bytes for one page and its pictures */
+	long pic_bytes;		/* held by the pictures of this page */
+	int show_images;
+	int img_next;		/* the first picture not yet asked for */
+	/* history: hist[at] is the page shown */
+	WebEntry hist[WEB_HISTORY];
+	int hist_n, hist_at;
+	/* the address field, and whichever field has the keys */
+	char addr[WEB_URL_MAX];
+	int focus;		/* 0 none, -1 the address, else 1 + a control */
+	int caret, first, select_all;
+	/* loading */
+	int loading;
+	int refreshes;		/* <meta refresh> followed in a row */
+	char status[200];
+	/* What web_event asks the application to fetch (WEB_GO). */
+	struct {
+		char url[WEB_URL_MAX];
+		char *post;	/* to free, or NULL */
+		int at;		/* the history entry it fills, or -1 for a new one */
+		int guessed;	/* https was assumed: try http if it fails */
+	} req;
+	/* presses */
+	int pressed;		/* toolbar button */
+	int press_link, press_control, press_in;
+	int grab, grab_at;	/* 1: the scroll box */
+} Web;
+
+/* What an event asks of the application. */
+enum {
+	WEB_REDRAW = 1,
+	WEB_GO = 2,		/* fetch w->req, then web_page or web_failed */
+	WEB_STOP = 4,		/* give up the fetch in hand */
+	WEB_TITLE = 8,		/* the page changed: set the window's title */
+	WEB_COPY = 16,		/* put web_copy on the clipboard */
+	WEB_PASTE = 32,		/* call web_paste with the clipboard's text */
+	WEB_IMAGES = 64		/* pictures may be wanted: ask web_next_image */
+};
+
+void web_init(Web *w, long budget);
+void web_close(Web *w);
+void web_resize(Web *w, int width, int height);
+void web_draw(Web *w, Surface *s);
+/* Only the status line; returns what to present. */
+Rect web_draw_status(const Web *w, Surface *s);
+/* Returns WEB_* flags. *damage is what to present if WEB_REDRAW is set and
+ * it is not empty (web_event has drawn it); empty: draw everything. */
+int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage);
+/* Go to an address as if it had been typed. Returns WEB_* flags. */
+int web_open(Web *w, const char *typed);
+/* The application's answers to WEB_GO. web_page takes body (malloc). */
+int web_page(Web *w, const char *url, const char *type, char *body, size_t n, int partial);
+int web_failed(Web *w, const char *url, const char *why);
+void web_set_status(Web *w, const char *text);
+void web_stopped(Web *w);
+/* Pictures: the next one to fetch (its address in url), or -1. Then
+ * web_image with what came, or with NULL if nothing did. Returns 1 if the
+ * lines changed and all is to be drawn, 0 if only the picture's place. */
+int web_next_image(Web *w, char *url, size_t size);
+int web_image(Web *w, int image, const uint8_t *data, size_t n);
+/* Edit menu. */
+unsigned web_edit(const Web *w);
+int web_menu(Web *w, int code);		/* F_COPY, F_PASTE, F_ALL, F_CUT, F_CLEAR */
+char *web_copy(const Web *w, size_t *n);	/* MacRoman, to free */
+void web_paste(Web *w, const char *text, size_t n);
+const char *web_title(const Web *w);
+
+/* -------------------------------------------- fetching (web_fetch.c) */
+
+typedef struct {
+	int pid, fd;		/* the helper and its pipe, or -1 */
+	char *buf;
+	size_t n, cap, max;
+	size_t body;		/* where the body starts in buf, once head is 1 */
+	size_t parsed;		/* how far the helper's lines have been read */
+	int head;
+	int status;		/* HTTP status */
+	int done, truncated;
+	char url[WEB_URL_MAX];	/* where the reply came from, after redirections */
+	char type[64];
+	char stage[96];		/* what the helper is doing, for the status line */
+	char error[400];
+} WebFetch;
+
+/* Start fetching. post and accept may be NULL. 0, or -1 with f->error. */
+int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max);
+/* Read what has arrived. 1 when the reply is complete (or failed: then
+ * f->error is set), 0 while there is more to come. */
+int web_fetch_read(WebFetch *f);
+void web_fetch_stop(WebFetch *f);
+/* The body, handed over (malloc; the fetch forgets it). */
+char *web_fetch_take(WebFetch *f, size_t *n);
+
+#endif

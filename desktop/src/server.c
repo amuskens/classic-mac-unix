@@ -2894,6 +2894,9 @@ void plat_command(int cmd)
 	case CMD_TERMINAL:
 		spawn("deskterm");
 		break;
+	case CMD_BROWSER:
+		spawn("deskweb");
+		break;
 	case CMD_CLOCK:
 		spawn("deskclock");
 		break;

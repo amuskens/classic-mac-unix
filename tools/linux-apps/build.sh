@@ -66,3 +66,4 @@ install -Dm644 tree-2.2.1/LICENSE "$dest/share/doc/tree/LICENSE"
 ( source "$(dirname "$0")/python.sh" )
 (cd "$repo" && sha256sum python3) >> "$ROOT/etc/copland-apps.sha256"
 ( source "$(dirname "$0")/git.sh" )
+( source "$(dirname "$0")/expedition.sh" )
