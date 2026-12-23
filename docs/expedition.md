@@ -658,7 +658,11 @@ field and the address drawn as keys move the caret, style sheets that
 come after a find, bookmark files edited by hand, lists and titles that
 grow when written as HTML, untitled pages, `file:` bookmarks, network
 pages that try to reach a file, its source or the remove links, a
-source asked for and then given up, and sources cut short. It writes
+source asked for and then given up, and sources cut short. Last the
+order the application starts in: the home page is made with the window,
+before the bookmarks are read and before a failed confinement is known,
+and must be made again with both (in its place in history, and not
+while a page named on the command line is on its way). It writes
 pictures of the window to `desktop/obj/shots`.
 Nothing is confined in that test. `test_confine` builds the seccomp filter
 for each list shape and runs it in a small interpreter: both byte orders,
@@ -698,8 +702,9 @@ reaches with `EXPEDITION_LOCAL=1`). Then it opens a file named on the
 command line in a folder of the user's (with the file beside it), one
 given by its whole path as Finder gives it, with a `#`, a blank and a
 `%` in its name, one in `/tmp` (without the file beside it), and is
-refused the cookie jar named the same way. Last it reads the desktop's
-log: the desktop must have refused the self-test's messages and closed
+refused the cookie jar named the same way. Started with nothing, its
+first home page must list the bookmark kept before (the test saves that
+page and reads the file). Last it reads the desktop's log: the desktop must have refused the self-test's messages and closed
 the connection that kept sending them, and must have refused nothing,
 the clipboard included, to any of the Expeditions that were run.
 `--online` also reads https://example.com/ (with the helper alone and in

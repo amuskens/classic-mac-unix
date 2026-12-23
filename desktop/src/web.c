@@ -744,6 +744,13 @@ static int go(Web *w, const char *url, char *post, int at, int guessed)
 	return was | WEB_GO | WEB_REDRAW;
 }
 
+int web_home_again(Web *w)
+{
+	if (w->loading || strcmp(w->url, WEB_HOME) || w->hist_at < 0 || w->hist_at >= w->hist_n) return 0;
+	w->hist[w->hist_at].sy = w->sy;
+	return go(w, WEB_HOME, NULL, w->hist_at, 0);
+}
+
 int web_open(Web *w, const char *typed)
 {
 	char url[WEB_URL_MAX];

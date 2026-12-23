@@ -357,11 +357,15 @@ int desk_web_main(int argc, char **argv)
 	 * here on it has the folders it was left and the two sockets it holds.
 	 * The bookmarks come after: a page that took an earlier Expedition
 	 * over could have written that file. */
-	if (web_confine(file, web.budget) != WEB_CONFINED && web_confine_notice()) {
-		web_home_notice = web_confine_notice();
-		if (!(flags & WEB_GO)) web_set_status(&web, "Expedition is not confined: see the home page.");
-	}
+	int unconfined = web_confine(file, web.budget) != WEB_CONFINED && web_confine_notice();
+	if (unconfined) web_home_notice = web_confine_notice();
 	load_bookmarks();
+	/* web_init made the home page before either of these was known: the
+	 * one in view is made again, so that the first home page lists the
+	 * bookmarks and says why Expedition is not confined. Not while the
+	 * page asked for on the command line is on its way. */
+	flags |= web_home_again(&web);
+	if (unconfined && !(flags & WEB_GO)) web_set_status(&web, "Expedition is not confined: see the home page.");
 	unsigned edit = ~0u;
 	char title[DESK_TITLE_LEN] = "";
 	Rect damage = rect_make(0, 0, 0, 0);

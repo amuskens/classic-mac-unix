@@ -21,8 +21,9 @@ with its standard error in a file, and checks that a bookmark is kept, a
 page is saved in Expedition's own folder, a local file opens only where it
 may (also one named by its whole path, as Finder starts Expedition for a
 page that is double-clicked), an address on this computer is refused, the
-limits are set, descriptors it was handed are closed, and that no system
-call was refused on the way. Last it reads the desktop's log: nothing may
+limits are set, descriptors it was handed are closed, the home page it
+starts with lists the bookmark, and that no system call was refused on the
+way. Last it reads the desktop's log: nothing may
 have been refused to Expedition's restricted connection.
 
 --no-landlock runs another test in place of all that: the same kernel is
@@ -469,6 +470,21 @@ try:
     d.key("meta_l-s")
     time.sleep(2)
     d.step("the cookie jar named on the command line does not open", "cookies" not in d.sh(f"ls {saved}"))
+    d.key("meta_l-w")
+    d.wait_for(lambda: "none" in d.sh(web), 20, 2)
+    # Started with nothing: the home page it opens with lists the bookmark
+    # kept above. The bookmarks are read after the window and its first
+    # page are made (only a confined Expedition reads them), so that page
+    # is made a second time; saved, it shows what the window shows.
+    d.sh(f"su {user} -c 'deskweb >/dev/null 2>>{err} &'")
+    d.wait_for(lambda: "running" in d.sh(web), 20, 2)
+    time.sleep(5)
+    d.screen("14-first-home-page")
+    d.key("meta_l-s")
+    time.sleep(2)
+    listed = d.sh(f"ls {saved}; grep -c 'page.html' {saved}/home.html")
+    d.step("the first home page lists the bookmarks, without Home being pressed",
+           "home.html" in listed and listed.strip().splitlines()[-1] not in ("", "0"), listed.strip()[-200:])
     d.key("meta_l-w")
     d.wait_for(lambda: "none" in d.sh(web), 20, 2)
     said = d.sh(f"cat {err}")
