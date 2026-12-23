@@ -249,9 +249,10 @@ address, escaped (checked against the links in FrogFind's own results on
   came over plain HTTP at `http://frogfind.com/`. FrogFind answered both
   from the build host on 23 December 2026, the first over TLS 1.2
   (ECDHE-ECDSA with AES-256-GCM, a Let's Encrypt certificate). The HTTPS
-  request costs one TLS handshake more, and it has not been tried with
-  the helper's Mbed TLS on a Mac or in QEMU. Searches still go over plain
-  HTTP (see below).
+  request costs one TLS handshake more. The helper's Mbed TLS made it in
+  QEMU on the same day, alone and from the confined browser (see Tests);
+  it has not been tried on a Mac, where that handshake is the slow part.
+  Searches still go over plain HTTP (see below).
 - A name and password in the address (`https://user:secret@host/`) are
   not sent.
 - Nothing is offered or sent for an address FrogFind could not fetch: a
@@ -947,7 +948,8 @@ pictures off through another width. It writes pictures of the window to
 The redirect rule of the helper is not in these tests: the helper needs
 libcurl. It was tried on the build host (libcurl 8.7.1) against a local
 server that redirects to the same and to another host and records the
-`Cookie` headers it gets.
+`Cookie` headers it gets, and the QEMU test below does the same with the
+m68k helper, through the starter.
 
 Nothing is confined in that test. `test_confine` builds the seccomp filter
 for each list shape and runs it in a small interpreter: both byte orders,
@@ -987,43 +989,73 @@ reaches with `EXPEDITION_LOCAL=1`). Then it opens a file named on the
 command line in a folder of the user's (with the file beside it), one
 given by its whole path as Finder gives it, with a `#`, a blank and a
 `%` in its name, one in `/tmp` (without the file beside it), and is
-refused the cookie jar named the same way. Last it reads the desktop's
+refused the cookie jar named the same way. Then reading, with three
+names for the host computer in the guest's `/etc/hosts` that make two
+sites of it, and a cookie of each in the jar: a page whose pictures and
+style sheet are sent on to the same host, to another host of the page's
+site, to another site, and from there back. The test's server records
+the `Cookie` header of each request: the cookies must go along within
+the host, the site's cookie alone to the site's other host, and nothing
+to the other site (whose own cookie is in the jar) nor back from it; the
+helper run by hand with `-s` must answer `moved` and ask the other host
+nothing; counting pictures must not be asked for. Command-E must fetch
+nothing, the next page must come in the reader view (the picture in its
+main part is fetched, the one in its menu only when the view is turned
+off), Command-I must write `pictures off` to the prefs file and the next
+page's picture must wait, and an Expedition started afterwards must read
+that choice once it is confined. Last it reads the desktop's
 log: the desktop must have refused the self-test's messages and closed
 the connection that kept sending them, and must have refused nothing,
 the clipboard included, to any of the Expeditions that were run.
 `--online` also reads https://example.com/ (with the helper alone and in
-the confined browser) and a Wikipedia article. Results go to
+the confined browser) and a Wikipedia article, and asks FrogFind's reader
+for https://example.com/ over HTTPS: with the helper alone, and with
+Shift-Command-E in the confined browser, where the page saved afterwards
+must be FrogFind's answer for that address. That sends two requests to
+FrogFind, a service of someone else, each time the test is run. Results go to
 `out/expedition`. Finder itself is not driven: the test starts `deskweb`
 with a path as Finder does.
 
 `--no-landlock` boots the same kernel with `lsm=capability` instead, and
 checks that the helper and Expedition fetch nothing and say why, that
-`deskweb` still filters its system calls and keeps no bookmark, and that
-`EXPEDITION_NOSANDBOX=1` brings the network back. Results go to
+`deskweb` still filters its system calls and keeps neither a bookmark nor
+a preference, and that `EXPEDITION_NOSANDBOX=1` brings the network back
+(where `deskweb` itself starts the helper, with `-s` for the page's
+picture). Results go to
 `out/expedition-no-landlock`.
 
 ## Measured
 
 On 23 December 2026, QEMU Quadra 800 with 64 MB, 640x480 in 256 colours,
-Linux 6.18.68 with Landlock version 7: all 56 steps passed with
-`--online`, and all 10 with `--no-landlock`. The self-tests passed whole
-(67 lines for `deskweb`, 35 for the helper), with each layer alone, and
+Linux 6.18.68 with Landlock version 7: all 76 steps passed with
+`--online`, and all 11 with `--no-landlock`. The self-tests passed whole
+(70 lines for `deskweb`, 35 for the helper), with each layer alone, and
 against the desktop (41 lines). No system call was refused while
-browsing, and the desktop refused nothing to the seven Expeditions the
+browsing, and the desktop refused nothing to the nine Expeditions the
 test ran. `deskweb` used 1.8 MB of resident memory with the test page and
 its picture and 5.7 MB with the Wikipedia article "Mac (computer)" and
-its pictures; the starter showed 0.8 MB, nearly all of it pages it shares
+its pictures; the starter showed 0.7 MB, nearly all of it pages it shares
 with `deskweb`. With the page budget of this machine `deskweb` had 2.9 MB
 mapped and an address space limit of 30.9 MB; the starter 2.6 MB and
-18.6 MB. In the m68k `desk` the browser's code is about 118 KB, of which
-the confinement and its self-tests are 24 KB; the helper is 838 KB.
+18.6 MB. In the m68k `desk` the browser's code is about 131 KB, of which
+the confinement and its self-tests are 24 KB and the reader view's tables
+4 KB; the helper is 838 KB.
+
+In that run the cookie rules held through the starter: of the twelve
+requests for the pictures and the style sheet of the test's page, the
+six on the page's own host carried its cookies, the one on the site's
+other host the site's cookie alone, and the five that went to the other
+site, or back from it, carried none, though the jar held a cookie for
+that site. FrogFind's reader answered the m68k helper's Mbed TLS over
+HTTPS, alone and from the confined browser, with its page that asks for
+one more click.
 
 What confining costs, in QEMU only: `deskweb` and its starter confined
-themselves in 11 ms and the helper in 1 ms; ten fetches of the test page
-by the helper took 0.19 s confined and 0.14 s with
-`EXPEDITION_NOSANDBOX=1`, one run each (an earlier run of the same code
-gave 8 ms, 0.18 s and 0.17 s: the emulator's clock is coarse). Every system call of a confined
-process also runs its filter, or is answered from the kernel's cache for
+themselves in 11 ms and the helper in 2 ms; ten fetches of the test page
+by the helper took 0.25 s confined and 0.18 s with
+`EXPEDITION_NOSANDBOX=1`, one run each (a run of the same code an hour
+earlier gave 15 ms, 2 ms, 0.16 s and 0.14 s: the emulator's clock is
+coarse). Every system call of a confined process also runs its filter, or is answered from the kernel's cache for
 calls that are simply allowed ([sandbox.md](sandbox.md) 2.3); that cost
 was not measured apart.
 
