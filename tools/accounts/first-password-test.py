@@ -17,7 +17,13 @@ as built, so mac has no password, with a root shell on the serial port
    takes that password. Then an account an administrator made without a
    password (bob): Log Out, Log In as bob with no password, the step for
    bob, bob's session.
-2. "rootshell" only (no desktop, no Mac): tty1 is a text login as mac.
+2. "desktop rootshell" again, and desk ends during the step. First as in
+   a shutdown (/run/desk/shutdown, then SIGTERM): the marker stays and
+   nothing runs as uid 501. Then S49desktop again, and desk is killed
+   (a crash): the text console asks for the password on tty1, as root;
+   a mismatch is refused, the password typed twice on QEMU's keyboard
+   is set, and only then does the console login go on.
+3. "rootshell" only (no desktop, no Mac): tty1 is a text login as mac.
    passwd from the serial port is refused again; typed on tty1 (QEMU's
    keyboard), in its foreground, it sets the first password.
 
@@ -170,6 +176,65 @@ def desktop_boot():
     return d.results
 
 
+def desk_ends_boot():
+    d = Desk(os.path.join(a.out, "desk-ends"), [], ram=128, geometry="640x480x8", kernel=KERNEL, initrd=INITRD,
+             append="desktop rootshell", test_password=False)
+    desk = "kill -{} $(pidof desk | tr ' ' '\\n' | sort -n | head -1)"
+    waiting = r"\d+\s+root\s+.*autologin"
+    try:
+        assert d.wait_for(lambda: "rcS: done" in d.log_text(), 120, 1), "no boot"
+        d.serial().sendall(b"\n")
+        assert d.wait_for(lambda: "first password: mac has no password" in d.desk_log(), 30, 1), "no step"
+        # A shutdown during the step (what /etc/init.d/shutdown does first)
+        d.sh("touch /run/desk/shutdown; " + desk.format("TERM"))
+        d.wait_for(lambda: "gone" in d.sh("pidof desk >/dev/null || echo gone"), 20, 1)
+        time.sleep(6)
+        state = d.sh("ls -l /run/desk; ps -o pid,user,args | grep -v grep | grep -E 'autologin|login|-sh|desk'")
+        d.note("after desk ended in a shutdown:\n" + state)
+        d.step("shutdown: the marker stays", "first-password" in state)
+        d.step("shutdown: nothing runs as uid 501", d.sh(UID501).strip() == "uid501-end")
+        d.step("shutdown: the console login only waits", re.search(waiting, state) is not None and "-sh" not in state)
+        # desk again, then a crash during the step
+        d.sh("rm -f /run/desk/shutdown; /etc/init.d/S49desktop")
+        assert d.wait_for(lambda: "first password: mac has no password" in d.desk_log(), 30, 1), "no step again"
+        time.sleep(2)
+        d.sh(desk.format("KILL"))
+        ok = d.wait_for(lambda: d.sh("cat /run/desk/first-password 2>/dev/null").strip() == "console", 30, 1)
+        d.step("crash: S49desktop marks the console to ask", ok)
+        time.sleep(5)
+        d.screen("1-console-asks")
+        d.step("crash: nothing runs as uid 501", d.sh(UID501).strip() == "uid501-end")
+        state = d.sh("ps -o pid,user,args | grep -v grep | grep -E 'autologin|login|-sh'")
+        d.step("crash: no login as mac yet", re.search(waiting, state) is not None and "-sh" not in state, state.strip())
+        d.type("Quadra-610")
+        d.key("ret", 1)
+        d.type("Quadra-601")
+        d.key("ret", 3)
+        d.screen("2-console-mismatch")
+        d.step("crash: a mismatch at the console is refused",
+               d.sh("grep -c '^mac::' /etc/shadow").strip() == "1" and d.sh(UID501).strip() == "uid501-end")
+        d.type("short")
+        d.key("ret", 1)
+        d.type("short")
+        d.key("ret", 3)
+        d.step("crash: a short password at the console is refused", d.sh("grep -c '^mac::' /etc/shadow").strip() == "1")
+        d.type(PW)
+        d.key("ret", 1)
+        d.type(PW)
+        d.key("ret", 3)
+        ok = d.wait_for(lambda: "-sh" in d.sh("ps -o user,args | grep -v grep | grep '^mac.*-sh'"), 30, 2)
+        d.screen("3-console-done")
+        d.step("crash: the password typed at the console is set", d.sh("grep -c '^mac:\\$5\\$' /etc/shadow").strip() == "1")
+        d.step("crash: then the console login goes on", ok)
+        d.step("crash: the marker is gone", "gone" in d.sh("test ! -e /run/desk/first-password && echo gone"))
+    except Exception as e:
+        d.step("no exception", False, repr(e))
+        d.screen("failure")
+    finally:
+        d.finish()
+    return d.results
+
+
 def console_boot():
     d = Desk(os.path.join(a.out, "console"), [], ram=64, geometry="640x480x8", kernel=KERNEL, initrd=INITRD,
              append="rootshell", test_password=False)
@@ -202,7 +267,7 @@ def console_boot():
     return d.results
 
 
-results = desktop_boot() + console_boot()
+results = desktop_boot() + desk_ends_boot() + console_boot()
 passed = sum(ok for _, ok in results)
 print(f"first-password test: {passed} of {len(results)} passed")
 with open(os.path.join(a.out, "summary.txt"), "w") as f:

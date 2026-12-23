@@ -1002,7 +1002,8 @@ merged, docs/accounts.md) does this much:
   account made with `passwd -d`), desk first shows the full-screen
   first-password step and starts nothing as USER: no socket, no session
   file, no preloading, Remote Access off, and the console login on tty1
-  waits (`/run/desk/first-password`). Once the password is set, desk execs
+  waits (`/run/desk/first-password`; if desk ends first, autologin asks
+  for the password on tty1 before it logs in). Once the password is set, desk execs
   itself with the same arguments and the session starts. Log In and Switch
   User to such an account do the same (docs/accounts.md, "First password,
   and doas").
