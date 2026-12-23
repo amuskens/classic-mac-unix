@@ -73,6 +73,14 @@ typedef struct Win {
 	int direct, direct_fd, direct_refused;
 	int direct_clut;		/* the hardware CLUT holds guest_rgb while direct */
 	uint32_t direct_grants, direct_revokes;
+	/* Window moves and closes (docs/desktop.md): an app Mac's sync page
+	 * (DESK_SYNC; NULL without one), the serial of its last shape, and
+	 * the hold on polling while the Mac is inside a window call or its
+	 * shape has not come yet (wm_app_hold) */
+	const volatile struct desk_wm_sync *wm_sync;
+	uint32_t shape_serial, hold_since;
+	uint8_t holding, hold_capped;
+	uint32_t holds, holds_capped;	/* stats */
 } Win;
 
 /* menu commands */
@@ -138,6 +146,10 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind);
 void wm_launch_space(Win *w); /* after replying to a verified DESK_WF_SPACE request */
 void wm_shape(Win *w, const struct desk_shape *shape);
+/* An app Mac's pixels do not go with its shape yet: do not copy them.
+ * At most WM_HOLD_MS in a row (a Mac stuck inside a call still updates). */
+#define WM_HOLD_MS 150
+int wm_app_hold(Win *w, uint32_t now);
 void wm_destroy(Win *w);
 void wm_select(Win *w);
 void wm_damage(Win *w, Rect r);		/* r in content coordinates */

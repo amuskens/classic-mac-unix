@@ -2074,6 +2074,10 @@ void wm_mac_busy(Win *w, int busy, uint32_t now)
 
 void wm_shape(Win *w, const struct desk_shape *shape)
 {
+	int was_holding = w->holding;
+	w->shape_serial = shape->serial;
+	/* The pixels that go with this shape may be copied now: at once */
+	if (was_holding && !wm_app_hold(w, plat_now_ms())) advance_poll(w, plat_now_ms());
 	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) return;
 	int preview = shape->h.type == DESK_PREVIEW;
 	if (preview && (w->phase != WM_STARTING || shape->count > 1 || shape->closing)) return;
@@ -4378,6 +4382,37 @@ static void app_visible(Region *vis, Win *w)
 	if (end > 0) vis->r[vis->n++] = rect_make(0, 0, end, MENUBAR_H);
 }
 
+/* Window moves and closes (docs/desktop.md): the Mac paints a window's
+ * old place with its desktop inside MoveWindow, CloseWindow and the
+ * like, before the shape that no longer has the window there can reach
+ * us. Copying those pixels inside the old shape would show the Mac's
+ * desktop where the window still is. So while the Mac is inside such a
+ * call, or has sent a shape that has not arrived, an app Mac's window is
+ * not polled; the shape's own repaint (paint_shape_change) then shows the
+ * old place as the Copland desktop and the new one from the buffer. A Mac
+ * that stays inside a call is polled again after WM_HOLD_MS. */
+int wm_app_hold(Win *w, uint32_t now)
+{
+	const volatile struct desk_wm_sync *s = w->wm_sync;
+	if (!s || !(w->flags & DESK_WF_APP) || w == fullscreen ||
+	    (!s->busy && s->shape == w->shape_serial)) {
+		w->holding = w->hold_capped = 0;
+		return 0;
+	}
+	if (w->hold_capped) return 0;
+	if (!w->holding) {
+		w->holding = 1;
+		w->hold_since = now;
+		w->holds++;
+	}
+	if ((uint32_t)(now - w->hold_since) >= WM_HOLD_MS) {
+		w->hold_capped = 1;
+		w->holds_capped++;
+		return 0;
+	}
+	return 1;
+}
+
 static void poll_window(Win *w, uint32_t now)
 {
 	static Region vis;
@@ -4852,6 +4887,11 @@ void wm_tick(uint32_t now)
 		/* The Mac draws on the screen itself: nothing to copy. */
 		if (w == fullscreen && direct_tick(w, now)) {
 			w->next_poll = now + 500;
+			continue;
+		}
+		/* Inside a window move or close: look again shortly */
+		if (wm_app_hold(w, now)) {
+			w->next_poll = now + 10;
 			continue;
 		}
 		if (spent_us >= 8000) {
