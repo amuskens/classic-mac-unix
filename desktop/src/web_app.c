@@ -38,6 +38,7 @@ static Web web;
 static WebFetch fetch;
 static int what = IDLE, image, want_images;
 static unsigned gen;	/* the document a picture or sheet is fetched for */
+static int moves;	/* times that one was sent on to another host */
 static DeskWin *win;
 
 static void paste(void)
@@ -178,15 +179,32 @@ static void stop_fetch(void)
 	desk_extra_fd[0] = -1;
 }
 
+/* Start fetching a style sheet or a picture of the page. Only one of the
+ * page's own site is fetched with its cookies: another site learns that
+ * the picture was asked for, but not by whom it has seen before. Such a
+ * fetch does not follow a redirection to another host; deliver asks here
+ * again for the address it was sent on to, which has the cookies only if
+ * it is of the page's site too. 0, or -1 if it could not be started. */
+static int start_part(int kind, const char *url)
+{
+	int own = web_wants_cookies(&web, url);
+	if (web_fetch_start(&fetch, url, NULL, kind == SHEET ? "text/css,*/*;q=0.1" : "image/png,image/jpeg,image/gif,image/bmp;q=0.8,*/*;q=0.1",
+			    (size_t)web.budget / (kind == SHEET ? 8 : 4), own ? WEB_COOKIES_HOST : WEB_NO_COOKIES))
+		return -1;
+	what = kind;
+	return 0;
+}
+
 /* Hand a finished fetch to the view. Returns WEB_* flags. */
 static int deliver(void)
 {
 	int was = what, flags = WEB_REDRAW;
-	char url[WEB_URL_MAX], type[sizeof fetch.type], why[sizeof fetch.error + 40];
+	char url[WEB_URL_MAX], moved[WEB_URL_MAX], type[sizeof fetch.type], why[sizeof fetch.error + 40];
 	size_t n = 0;
 	what = IDLE;
 	desk_extra_fd[0] = -1;
 	snprintf(url, sizeof url, "%s", fetch.url);
+	snprintf(moved, sizeof moved, "%s", fetch.moved);
 	snprintf(type, sizeof type, "%s", fetch.type);
 	snprintf(why, sizeof why, "%s", fetch.error);
 	int status = fetch.status, partial = fetch.truncated;
@@ -195,8 +213,17 @@ static int deliver(void)
 	if (was == IMAGE || was == SHEET) {
 		/* the page may have changed meanwhile (Back to a page in hand) */
 		if (gen == web.gen) {
-			if (was == IMAGE) web_image(&web, image, status < 400 ? (const uint8_t *)body : NULL, n);
-			else flags |= web_sheet(&web, image, status < 400 ? body : NULL, n);
+			/* sent on to another host: fetched from there, a few times at most */
+			int to = web_url_scheme(moved);
+			if ((to == WEB_HTTP || to == WEB_HTTPS) && !why[0] && moves++ < 5 && !start_part(was, moved)) {
+				free(body);
+				if (fetch.done) return flags | deliver();
+				desk_extra_fd[0] = fetch.fd;
+				return flags;
+			}
+			int ok = status < 400 && !moved[0];
+			if (was == IMAGE) web_image(&web, image, ok ? (const uint8_t *)body : NULL, n);
+			else flags |= web_sheet(&web, image, ok ? body : NULL, n);
 		}
 		free(body);
 		return flags;
@@ -213,7 +240,7 @@ static int start_page(void)
 {
 	stop_fetch();
 	want_images = 0;
-	if (web_fetch_start(&fetch, web.req.url, web.req.post, NULL, (size_t)web.budget / 2, 1)) return web_failed(&web, web.req.url, fetch.error);
+	if (web_fetch_start(&fetch, web.req.url, web.req.post, NULL, (size_t)web.budget / 2, WEB_COOKIES)) return web_failed(&web, web.req.url, fetch.error);
 	what = PAGE;
 	if (fetch.done) return deliver();	/* a file: it is all here */
 	desk_extra_fd[0] = fetch.fd;
@@ -221,9 +248,7 @@ static int start_page(void)
 }
 
 /* The next style sheet or picture of the page, if no fetch is under way.
- * A file is read at once: then on to the next. Only those of the page's
- * own site are fetched with its cookies: another site learns that the
- * picture was asked for, but not by whom it has seen before. */
+ * A file is read at once: then on to the next. */
 static int start_image(void)
 {
 	char url[WEB_URL_MAX];
@@ -232,11 +257,11 @@ static int start_image(void)
 		/* Style sheets before pictures: they may hide some. */
 		if ((image = web_next_sheet(&web, url, sizeof url)) >= 0) {
 			gen = web.gen;
-			if (web_fetch_start(&fetch, url, NULL, "text/css,*/*;q=0.1", (size_t)web.budget / 8, web_wants_cookies(&web, url))) {
+			moves = 0;
+			if (start_part(SHEET, url)) {
 				flags |= web_sheet(&web, image, NULL, 0);
 				continue;
 			}
-			what = SHEET;
 			if (fetch.done) {
 				flags |= deliver();
 				continue;
@@ -252,12 +277,11 @@ static int start_image(void)
 			web_set_status(&web, "");
 			return flags | WEB_REDRAW;
 		}
-		if (web_fetch_start(&fetch, url, NULL, "image/png,image/jpeg,image/gif,image/bmp;q=0.8,*/*;q=0.1", (size_t)web.budget / 4,
-				    web_wants_cookies(&web, url))) {
+		moves = 0;
+		if (start_part(IMAGE, url)) {
 			web_image(&web, image, NULL, 0);
 			continue;
 		}
-		what = IMAGE;
 		if (fetch.done) {
 			flags |= deliver();
 			continue;

@@ -124,7 +124,7 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 		return fail(f, "The network helper could not be started.");
 	}
 	/* without the jar the helper sends no cookies and keeps none */
-	const char *jar = cookies ? cookie_jar() : NULL;
+	const char *jar = cookies != WEB_NO_COOKIES ? cookie_jar() : NULL;
 	pid_t pid = fork();
 	if (pid < 0) {
 		close(out[0]);
@@ -133,7 +133,7 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 		return fail(f, "The network helper could not be started.");
 	}
 	if (!pid) {
-		const char *argv[10];
+		const char *argv[12];
 		int n = 0, null = open("/dev/null", O_RDWR);
 		dup2(post ? in[0] : null, 0);
 		dup2(out[1], 1);
@@ -142,6 +142,8 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 		if (accept) argv[n++] = "-a", argv[n++] = accept;
 		if (jar) argv[n++] = "-j", argv[n++] = jar;
 		if (post) argv[n++] = "-p";
+		/* the jar is for this host: the helper goes to no other with it */
+		else if (jar && cookies == WEB_COOKIES_HOST) argv[n++] = "-s";
 		argv[n++] = url;
 		argv[n] = NULL;
 		execv(helper, (char *const *)argv);
@@ -175,6 +177,7 @@ static void read_head(WebFetch *f)
 		} else if (len > 6 && !memcmp(line, "stage ", 6)) snprintf(f->stage, sizeof f->stage, "%.*s", (int)len - 6, line + 6);
 		else if (len > 7 && !memcmp(line, "status ", 7)) f->status = atoi(line + 7);
 		else if (len > 4 && !memcmp(line, "url ", 4) && len - 4 < sizeof f->url) snprintf(f->url, sizeof f->url, "%.*s", (int)len - 4, line + 4);
+		else if (len > 6 && !memcmp(line, "moved ", 6) && len - 6 < sizeof f->moved) snprintf(f->moved, sizeof f->moved, "%.*s", (int)len - 6, line + 6);
 		else if (len > 5 && !memcmp(line, "type ", 5)) snprintf(f->type, sizeof f->type, "%.*s", (int)len - 5, line + 5);
 		else if (len > 6 && !memcmp(line, "error ", 6)) snprintf(f->error, sizeof f->error, "%.*s", (int)len - 6, line + 6);
 	}

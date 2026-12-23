@@ -246,7 +246,7 @@ not a blocker of advertising.
 | Tables | Laid out in columns: each column as wide as its contents want, shared out when the window is narrower, with `colspan`, `width`, `cellpadding`, `border`, `align`, `valign`, `bgcolor` and captions, and tables in cells six deep. Not `rowspan`, nor CSS widths, borders or `display: table`. A table that cannot fit the window, or has more than 64 columns, has its cells set one after another. |
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. Command-I turns pictures off; counting pixels are never fetched (see Reading). |
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
-| Cookies | Kept in `~/.config/expedition/cookies`. Delete the file to forget them. Only the site in view gets them: see Cookies below. |
+| Cookies | Kept in `~/.config/expedition/cookies`. Delete the file to forget them. Pictures and style sheets of another site than the page's are fetched without them: see Cookies below. |
 | Local files | `file:///path` in the address field. A page from the network cannot open a `file:` link. |
 | Not there | JavaScript (scripts are neither fetched nor run), CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
 
@@ -261,12 +261,22 @@ holds for them too.
 ## Cookies
 
 A page, and what a form on it sends, is fetched with the cookie jar: the
-site may set cookies and gets its own back. The page's pictures and style
-sheets are fetched with the jar only if they are of the page's own site.
-Those of another site are fetched with no jar at all, so that site gets
-no cookie and can set none: it learns that the picture was asked for, and
-from which address on the network, but not that this is the reader it saw
-on another site.
+site may set cookies and gets its own back, and so does a site that the
+page's address redirects to, as in any browser. The page's pictures and
+style sheets are fetched with the jar only if they are of the page's own
+site. Those of another site are fetched with no jar at all, so that site
+gets no cookie and can set none: it learns that the picture was asked
+for, and from which address on the network, but not that this is the
+reader it saw on another site.
+
+The same holds where a picture or style sheet is redirected. The helper
+follows a redirect of such a fetch only to the host it was asked for
+(`-s`). One that leads to another host is handed back, and Expedition
+asks afresh: with the jar if the new address is of the page's site too,
+without it otherwise. So a page cannot have this reader's cookies for
+another site sent by pointing a picture of its own at a redirect. Each
+such redirect is one more run of the helper, at most five for one
+picture.
 
 Two addresses are of one site if their hosts end in the same registered
 name. That is the last two labels (`www.example.com` and
@@ -284,8 +294,7 @@ list of public suffixes, so two sites under a suffix that is in neither
 table (`a.k12.ca.us` and `b.k12.ca.us`, regional Amazon hosts) count as
 one, and a picture of the one is fetched with the jar from a page of the
 other. libcurl sends each cookie only to the hosts it was set for, so
-that matters for cookies set on the shared suffix itself. A picture of the page's own site that redirects to another site takes
-the jar along, because one fetch is one run of the helper.
+that matters for cookies set on the shared suffix itself.
 
 ## Style sheets
 
@@ -349,8 +358,9 @@ repository.
 
 The helper takes the address as its argument, `-p` to read a form's body
 from standard input, `-j FILE` for the cookie jar (left out for another
-site's pictures and sheets) and `-a TYPES` for the Accept header. It
-writes lines and then the body:
+site's pictures and sheets), `-s` to follow redirects only to the host of
+the address (for a page's own pictures and sheets) and `-a TYPES` for the
+Accept header. It writes lines and then the body:
 
 ```
 stage Looking for example.com...     any number, shown in the status line
@@ -360,8 +370,10 @@ type text/html; charset=utf-8
                                      an empty line, then the body
 ```
 
-or `error TEXT` in place of all that. It follows only `http:` and `https:`
-redirects. Set `EXPEDITION_FETCH` to use another program in its place.
+or `error TEXT` in place of all that, or with `-s` the line `moved URL`
+and an empty line for a redirect to another host, which it does not
+fetch. It follows only `http:` and `https:` redirects. Set
+`EXPEDITION_FETCH` to use another program in its place.
 
 The helper runs as the session user with that user's rights. It is not in
 a [sandbox](sandbox.md).
@@ -401,6 +413,11 @@ rules that keep the view from losing the text: teasers and comments in
 titles in headers and linked headlines, a form and a link around the main
 part, and the page's colours. It writes pictures of the window to
 `desktop/obj/shots`.
+
+The redirect rule of the helper is not in these tests: the helper needs
+libcurl. It was tried on the build host (libcurl 8.7.1) against a local
+server that redirects to the same and to another host and records the
+`Cookie` headers it gets.
 
 `python3 tools/expedition/qemu-test.py [--online]` boots the desktop on a
 QEMU Quadra 800, starts Expedition from the menu and reads a page with a

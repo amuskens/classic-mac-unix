@@ -379,7 +379,9 @@ size_t web_prefs(const Web *w, char *out, size_t size);
 /* What the status line shows. */
 const char *web_status(const Web *w);
 /* 1 if a picture or style sheet at url may be fetched with the cookies:
- * it is of the site of the page in view (web_same_site). */
+ * it is of the site of the page in view (web_same_site). That holds for
+ * the address asked for; where the server sends the fetch on to another
+ * host it is asked again (WEB_COOKIES_HOST). */
 int web_wants_cookies(const Web *w, const char *url);
 /* The page shown, to be saved after WEB_SAVE, and a file name for it; or
  * NULL with the reason in the status line. */
@@ -397,13 +399,20 @@ typedef struct {
 	int status;		/* HTTP status */
 	int done, truncated;
 	char url[WEB_URL_MAX];	/* where the reply came from, after redirections */
+	char moved[WEB_URL_MAX];	/* WEB_COOKIES_HOST: the address on another host that it was sent on to, not fetched */
 	char type[64];
 	char stage[96];		/* what the helper is doing, for the status line */
 	char error[400];
 } WebFetch;
 
-/* Start fetching. post and accept may be NULL. cookies: 0 to send none and
- * keep none (the cookie jar is left out). 0, or -1 with f->error. */
+/* Which cookies a fetch has. */
+enum {
+	WEB_NO_COOKIES,		/* none sent and none kept: the cookie jar is left out */
+	WEB_COOKIES,		/* the jar, wherever the address leads: a page, or what a form sends */
+	WEB_COOKIES_HOST	/* the jar, for the host of the address only: a redirection to another host is
+				 * not followed but reported in f->moved (what belongs to a page) */
+};
+/* Start fetching. post and accept may be NULL. 0, or -1 with f->error. */
 int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies);
 /* Read what has arrived. 1 when the reply is complete (or failed: then
  * f->error is set), 0 while there is more to come. */
