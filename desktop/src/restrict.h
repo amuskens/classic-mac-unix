@@ -28,13 +28,15 @@
 
 #include "deskproto.h"
 
-/* The window flags a restricted client may ask for. (DESK_WF_BROWSER only
- * says which Dock tile the window belongs to; it is not in every tree.) */
-#ifdef DESK_WF_BROWSER
+/* The window flags a restricted client may ask for: a window that takes
+ * DESK_EV_RESIZE, with a resize box, and one of two roles that say only
+ * which Dock tile the window belongs to (workspace.h). Expedition asks for
+ * ZOOM, GROW and BROWSER; without BROWSER its window would get a tile by
+ * its title, which is the page's, and the Dock's Expedition tile would
+ * start a second Expedition instead of showing this one. The server keeps
+ * a role only on a window wm_zoom_flags() accepts (wm.h): one role, with
+ * ZOOM. */
 #define DESK_RESTRICT_FLAGS (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL | DESK_WF_BROWSER)
-#else
-#define DESK_RESTRICT_FLAGS (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL)
-#endif
 
 /* May a restricted connection send a message of this type at all? */
 static inline int desk_restrict_may(unsigned type)

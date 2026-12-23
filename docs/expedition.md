@@ -433,12 +433,15 @@ A `file:` address, or a path typed in the address field, opens only in
 For a file elsewhere Expedition says: "Expedition may open files only in
 the folder Expedition in your Downloads and in /usr/share/doc. This file
 is somewhere else, or you may not read it. A file elsewhere that is not
-hidden opens if Expedition is started with it: deskweb FILE in Terminal."
+hidden opens if Expedition is started with it: double-click it in Finder,
+or deskweb FILE in Terminal."
 
-`deskweb FILE` opens a file elsewhere that the user can read. The name is
-resolved before Expedition confines itself, and the file is allowed for
-that run. The other files of its folder (the pictures and style sheets
-beside it) are allowed too if all of this holds:
+A file elsewhere that the user can read opens when Expedition is started
+with it: Finder does that for a `.html` or `.htm` file that is
+double-clicked (it runs `deskweb FILE`), and `deskweb FILE` in Terminal
+is the same. The name is resolved before Expedition confines itself, and
+the file is allowed for that run. The other files of its folder (the
+pictures and style sheets beside it) are allowed too if all of this holds:
 
 - the folder is not the home folder or one above it (`/home`, `/`);
 - it belongs to the user, and neither the group nor others may write in
@@ -453,9 +456,24 @@ made, whether it was named directly or through a link. That keeps
 `deskweb ~/.config/expedition-cookies/cookies` and a link in a
 downloaded archive that leads to `~/.ssh` from opening anything.
 
-Naming a file is the user's choice and a page cannot make it, but it
+For the places a web page is usually kept that comes to:
+
+| the file is | that window can read |
+|---|---|
+| in a folder of yours below the home folder (`~/Documents`, `~/Documents/site`, `~/Downloads`) | the file and the folder it is in |
+| in the home folder itself | the file alone: its pictures and style sheets do not show, and a link to a page beside it is refused with the text above |
+| in `/tmp`, in a folder others may write in or that is not yours (a CD-ROM, a shared disk), at the top of a volume, or reached through a link you made | the file alone |
+| hidden or in a hidden folder, the Trash (`~/.Trash`) among them | nothing: the window shows the text above. Move the file out first. |
+
+Opening a file is the user's choice and a page cannot make it, but it
 holds for the whole run: pages read later in that window can reach that
-file, and that folder if it was allowed, too.
+file, and that folder if it was allowed, too. With Finder the choice is
+one double-click, and the file that is opened is itself read by
+Expedition: a page that somebody else wrote and that lies in
+`~/Documents` or `~/Downloads` is read by a `deskweb` that can read that
+folder, and send what it reads to any server. Every window is a process
+of its own, so a window opened from the Dock or the menu has none of
+this.
 
 ### If Expedition cannot confine itself
 
@@ -492,8 +510,9 @@ If a page takes over `deskweb` it can:
 
 - read and change the files in `~/Downloads/Expedition` (what the user
   saved with Command-S) and the bookmarks (a bookmark could then lead to
-  a look-alike of the site it names), read `/usr/share/doc`, and read a
-  file named on the command line and, where that was allowed, its folder;
+  a look-alike of the site it names), read `/usr/share/doc`, and read
+  the file the window was opened with (from Finder or the command line)
+  and, where that was allowed, its folder;
 - leave files in `~/Downloads/Expedition`. None can be a program for
   Linux (no execute bit, no folder, no link). But Finder acts on a file's
   ending when it is double-clicked (an archive is expanded, a disk image

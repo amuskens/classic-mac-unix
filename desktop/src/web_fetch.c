@@ -79,7 +79,8 @@ static int read_file(WebFetch *f, const char *url)
 	if (fd < 0 && errno == EACCES && web_confine_state() != WEB_UNCONFINED)
 		return fail(f, "Expedition may open files only in the folder Expedition in your Downloads and in "
 			       "/usr/share/doc. This file is somewhere else, or you may not read it. A file elsewhere "
-			       "that is not hidden opens if Expedition is started with it: deskweb FILE in Terminal.");
+			       "that is not hidden opens if Expedition is started with it: double-click it in Finder, or "
+			       "deskweb FILE in Terminal.");
 	if (fd < 0) return fail(f, errno == ENOENT ? "There is no file with that name." :
 				errno == EACCES ? "You may not read that file." : "The file could not be opened.");
 	if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {

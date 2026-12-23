@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include "printconf.h"
 #include "wm.h"
+#include "restrict.h"
 #include "finder.h"
 #include "mission.h"
 #include "dockprefs.h"
@@ -1915,6 +1916,14 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	      "no other flag rides along with a zoomable window");
 	/* A window titled by its page belongs to the tile. */
 	int flags = DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER;
+	/* Expedition restricts its connection before it opens that window
+	 * (restrict.h): the restriction must let these flags through, or the
+	 * tile would never find the window. */
+	CHECK(desk_restrict_window(flags, 0) && wm_zoom_flags(flags),
+	      "a restricted connection may open Expedition's window, and the server keeps its role");
+	CHECK(desk_restrict_window(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_TERMINAL, 0) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_TERMINAL),
+	      "two roles at once pass the restriction but the server keeps neither");
 	Win *page = wm_create(300, 160, 60, 60, "A Page", flags, guest, W, NULL, WK_CLIENT);
 	int now_left = W/2;
 	while (now_left > 0 && pix[(H-47)*W+now_left-1] == C_BLACK) now_left--;

@@ -52,6 +52,9 @@ shutil.copy("desktop/tests/pics/smooth.rgb.png", site / "pic.png")
 
 seen = []
 cookies = []    # the Cookie header of each request
+# The middle of the Dock's Expedition tile on a 640x480 screen with the one
+# launcher this image pins: the Dock is centred, its tiles 42 apart.
+DOCK_X, DOCK_Y = 337, 457
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -301,12 +304,53 @@ try:
     d.step("Command-W closes it", d.wait_for(lambda: "none" in d.sh(web), 20, 2))
     d.screen("7-closed")
 
+    # The Dock's Expedition tile, the fourth (Finder, Window Overview,
+    # Terminal, Expedition): it starts Expedition, and while a window of
+    # Expedition's is open it brings that one forward. It finds the window
+    # by a flag that the restricted connection must be let to set.
+    def tile():
+        d.ptr_to(DOCK_X, d.sh_ - 1)     # the bottom row brings a hidden Dock up
+        time.sleep(1.5)
+        d.ptr_to(DOCK_X, DOCK_Y)
+        time.sleep(0.5)
+        d.press()
+        d.release()
+
+    def running():
+        return len(d.sh("pidof deskweb").split())
+
+    tile()
+    d.step("the Dock's Expedition tile starts the browser", d.wait_for(lambda: "running" in d.sh(web), 20, 2))
+    time.sleep(4)
+    d.screen("7b-from-the-dock")
+    one = running()
+    # Terminal comes in front of it; then the tile again.
+    d.sh(f"su {user} -c 'deskterm >/dev/null 2>&1 &'")
+    d.wait_for(lambda: "yes" in d.sh("pidof deskterm >/dev/null && echo yes"), 20, 2)
+    time.sleep(4)
+    d.screen("7c-terminal-in-front")
+    tile()
+    time.sleep(3)
+    d.screen("7d-tile-again")
+    before = len(seen)
+    d.key("meta_l-l")
+    d.type(f"10.0.2.2:{plain}/dock.html")
+    d.key("ret")
+    got = d.wait_for(lambda: any(path == "/dock.html" for _, path, _ in seen[before:]), 60, 1)
+    d.step("with Expedition open the tile brings its window forward (the keys typed next reach it)", got, str(seen[before:]))
+    d.step("and starts no second Expedition", running() == one, f"{one} processes before, {running()} after")
+    d.sh("killall deskterm")
+    time.sleep(2)
+    d.key("meta_l-w")
+    d.wait_for(lambda: "none" in d.sh(web), 20, 2)
+
     # Again, started from the shell with an address, so that what the
     # confinement refuses (it says so on standard error) can be read.
     err = "/tmp/expedition.err"
     saved = f"{home}/Downloads/Expedition"
     d.sh(f"su {user} -c 'mkdir -p ~/Documents /tmp/beside && cp /usr/share/doc/lua/readme.html ~/Documents/local.html && "
          f"echo \"<p>beside</p>\" > /tmp/beside/beside.html; echo \"<p>other</p>\" > /tmp/beside/other.html; "
+         f"echo \"<title>odd</title><p>odd</p>\" > \"/tmp/beside/odd #1 50%.html\"; "
          f"echo \"<p>alone</p>\" > /tmp/alone.html; echo \"<p>near</p>\" > /tmp/near.html; "
          f"echo \"<p>another download</p>\" > ~/Downloads/theirs.html; rm -f {saved}/*; "
          # A jar where the confined deskweb could have left one: it must not become the jar.
@@ -381,6 +425,20 @@ try:
     time.sleep(2)
     d.step("a file named on the command line opens", "beside.html" in d.sh(f"ls {saved}"))
     d.step("and so does another file of its folder", opens("/tmp/beside/other.html", "other.html"))
+    d.key("meta_l-w")
+    d.wait_for(lambda: "none" in d.sh(web), 20, 2)
+    # As Finder starts it for a web page that is double-clicked: the whole
+    # path, here one with a '#', a blank and a '%' in the name, which are
+    # part of the name and not of an address.
+    d.sh(f"su {user} -c 'cd / && deskweb \"/tmp/beside/odd #1 50%.html\" >/dev/null 2>>{err} &'")
+    d.wait_for(lambda: "running" in d.sh(web), 20, 2)
+    time.sleep(5)
+    d.screen("12b-odd-name")
+    d.key("meta_l-s")
+    time.sleep(2)
+    listing = d.sh(f"ls {saved}")
+    d.step("a file with '#', a blank and '%' in its name opens by its whole path, as Finder gives it", "odd" in listing, listing.strip()[-200:])
+    d.step("and so does another file of its folder", opens("/tmp/beside/other.html", "other 2.html"))
     d.key("meta_l-w")
     d.wait_for(lambda: "none" in d.sh(web), 20, 2)
     # A file in /tmp itself: that file, and nothing else of /tmp.

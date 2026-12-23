@@ -236,7 +236,17 @@ int main(void)
 	      !desk_restrict_may(DESK_CONTEXT) && !desk_restrict_may(DESK_DRAG_IMAGE),
 	      "opening documents, shapes, panels, the Dock, dialogs and direct drawing are refused");
 	/* its one window: framed, drawn by damage messages */
-	CHECK(desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW, 0), "Expedition's window is allowed");
+	CHECK(desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW, 0), "a zoomable window is allowed");
+	CHECK(desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER, 0),
+	      "Expedition's window, which belongs to its Dock tile, is allowed");
+	CHECK(DESK_RESTRICT_FLAGS == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL | DESK_WF_BROWSER),
+	      "and no flag beyond those four");
+	CHECK(!desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER | DESK_WF_FINDER, 0) &&
+	      !desk_restrict_window(DESK_WF_BROWSER | DESK_WF_RAW, 0) && !desk_restrict_window(DESK_WF_BROWSER | DESK_WF_POLL, 0) &&
+	      !desk_restrict_window(DESK_WF_BROWSER | DESK_WF_NOCLOSE, 0) && !desk_restrict_window(DESK_WF_BROWSER | DESK_WF_APP, 0) &&
+	      !desk_restrict_window(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_SPACE, 0),
+	      "the browser role brings no other flag with it");
+	CHECK(!desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER, 1), "a second browser window is not allowed");
 	CHECK(desk_restrict_window(0, 0) && desk_restrict_window(DESK_WF_ZOOM | DESK_WF_TERMINAL, 0), "a plain and a terminal window too");
 	CHECK(!desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW, 1), "a second window is not");
 	CHECK(!desk_restrict_window(DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW, 0), "an app Mac's frameless window is not");

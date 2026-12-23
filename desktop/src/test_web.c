@@ -1552,6 +1552,18 @@ static void test_files_edges(void)
 	web_open(&web, "about:bookmarks");
 	e = &web.hist[web.hist_at];
 	CHECK(e->body && e->n == strlen(e->body) && strstr(all_text(&web.doc), "They are kept"), "about:bookmarks too: %zu", e->n);
+	/* The notice that Expedition is not confined (web_confine.c) stands on
+	 * the home page as text, before the bookmarks and whatever it holds. */
+	web_home_notice = "Not confined: <b>a & b</b> <a href=\"file:///etc/passwd\">x</a>";
+	web_open(&web, "about:home");
+	e = &web.hist[web.hist_at];
+	CHECK(e->body && e->n == strlen(e->body) && strstr(e->body, "<p><b>Not confined: &lt;b>a &amp; b&lt;/b> &lt;a href") &&
+	      strstr(all_text(&web.doc), "Not confined: <b>a & b</b>") && strstr(all_text(&web.doc), "Project Gutenberg") &&
+	      link_named("file:///etc/passwd") < 0,
+	      "the home page says why Expedition is not confined, as text: %zu", e->n);
+	web_home_notice = NULL;
+	web_open(&web, "about:home");
+	CHECK(!strstr(all_text(&web.doc), "Not confined"), "and says nothing when it is");
 
 	/* A page without a title is bookmarked under its address. */
 	web_set_bookmarks(&web, "", 0);

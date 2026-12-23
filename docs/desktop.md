@@ -798,7 +798,8 @@ it before it opens its window ([expedition.md](expedition.md),
 `test_clip.c`). After it the connection may:
 
 * open one window in its lifetime, with a frame and a title bar and only
-  the flags `ZOOM`, `GROW` and `TERMINAL`. So it has no raw input, no
+  the flags `ZOOM`, `GROW`, `TERMINAL` and `BROWSER` (the last two say
+  which Dock tile the window belongs to). So it has no raw input, no
   polled buffer, no shape (an app Mac's frameless rectangles), no desktop
   or Finder role, no Space of its own, and no second window that comes to
   the front by itself;
@@ -1191,7 +1192,10 @@ Archives, disk images and applications retain their own launch actions.
   Pictures, word processor documents and PDFs that [Preview](preview.md)
   can read open in Preview, whatever their size. Web pages (`.html` and
   `.htm` files with no Mac type) open in [Expedition](expedition.md),
-  whatever their size; their kind is HTML document. A Mac `TEXT` file stays
+  whatever their size; their kind is HTML document. Expedition is confined
+  and reads that file and, in most places, the folder it is in, but no
+  hidden file and nothing from the Trash
+  ([expedition.md](expedition.md), "Local files"). A Mac `TEXT` file stays
   text whatever its name: a page saved on a classic Mac is usually MacRoman
   with CR line ends, which Expedition does not read, so it opens like other
   `TEXT` files. Other small files open in Text Viewer, which shows the
