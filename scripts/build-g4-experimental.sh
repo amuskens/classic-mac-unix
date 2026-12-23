@@ -10,13 +10,15 @@ scratch=$(mktemp -d)
 kernel=/work/linux-6.18.68
 qemu=/work/qemu-7.2.20
 cleanup() {
+    if [ -f "$scratch/misc-kconfig" ]; then cp "$scratch/misc-kconfig" "$qemu/hw/misc/Kconfig"; fi
+    if [ -f "$scratch/misc-meson" ]; then cp "$scratch/misc-meson" "$qemu/hw/misc/meson.build"; fi
     if [ -f "$scratch/helper" ]; then cp "$scratch/helper" "$qemu/target/ppc/helper.h"; fi
     if [ -f "$scratch/fpimpl" ]; then cp "$scratch/fpimpl" "$qemu/target/ppc/translate/fp-impl.c.inc"; fi
     if [ -f "$scratch/offb" ]; then cp "$scratch/offb" "$kernel/drivers/video/fbdev/offb.c"; fi
     if [ -f "$scratch/fpu" ]; then cp "$scratch/fpu" "$qemu/target/ppc/fpu_helper.c"; fi
     if [ -d "$scratch/kvm" ]; then cp -r "$scratch/kvm/." "$kernel/"; rm -r "$scratch/kvm"; fi
     if [ -f "$scratch/config" ]; then cp "$scratch/config" "$kernel/.config"; fi
-    rm -f "$scratch"/{config,fpu,helper,fpimpl,offb}
+    rm -f "$scratch"/{config,fpu,helper,fpimpl,offb,misc-kconfig,misc-meson}
     rmdir "$scratch"
 }
 trap cleanup EXIT
@@ -24,11 +26,24 @@ cd /work/build-g4
 export PKG_CONFIG=pkg-config
 test -e /work/sys/lib || ln -s usr/lib /work/sys/lib
 export PKG_CONFIG_LIBDIR=/work/sys/usr/lib/powerpc-linux-gnu/pkgconfig:/work/sys/usr/share/pkgconfig PKG_CONFIG_SYSROOT_DIR=/work/sys
+# The FireWire card is C++. Its runtime is linked in: the CD does not carry it.
+cxxlink=
+if [ "${G4_FIREWIRE:-0}" = 1 ]; then
+    command -v powerpc-linux-gnu-g++ >/dev/null || {
+        echo "G4_FIREWIRE=1 needs the package g++-powerpc-linux-gnu" >&2
+        exit 1
+    }
+    cp "$qemu/hw/misc/Kconfig" "$scratch/misc-kconfig"
+    cp "$qemu/hw/misc/meson.build" "$scratch/misc-meson"
+    sh "$src/../firewire/install-qemu.sh" "$qemu"
+    cxxlink='-static-libstdc++ -static-libgcc'
+fi
 /work/qemu-7.2.20/configure \
     --cross-prefix=powerpc-linux-gnu- \
     --cpu=ppc \
     '--extra-cflags=--sysroot=/work/sys -I/work/sys/usr/include -I/work/sys/usr/include/powerpc-linux-gnu -O3 -mcpu=7450' \
-    '--extra-ldflags=-L/work/sys/usr/lib/powerpc-linux-gnu -Wl,-rpath-link,/work/sys/usr/lib/powerpc-linux-gnu' \
+    '--extra-ldflags=-L/work/sys/usr/lib/powerpc-linux-gnu -Wl,-rpath-link,/work/sys/usr/lib/powerpc-linux-gnu '"$cxxlink" \
+    '--extra-cxxflags=-O3 -mcpu=7450' \
     --target-list=ppc-softmmu \
     --disable-docs \
     --disable-werror \
