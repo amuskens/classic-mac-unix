@@ -542,6 +542,41 @@ static long raw_fill(PdfStream *s, uint8_t *out, long n)
 	return got;
 }
 
+/* The next row of a stream with a predictor, as it is stored: up to
+ * rowbytes bytes into s->row. Returns how many there were.
+ *
+ * The two rows are as long as the file says, up to a quarter of the
+ * reader's allowance each, but a stream may hold far less than one row
+ * and a page may name thousands of such streams. So the rows are given
+ * room as bytes really arrive, twice as much each time, and nothing is
+ * cleared or gone over beyond what was read. The row before the first
+ * reads as zeros. */
+static long row_fill(PdfStream *s)
+{
+	long got = 0;
+	while (got < s->rowbytes) {
+		if (got == s->room) {
+			/* A row is a quarter of a gigabyte at most (see
+			 * pdf_stream_open), so twice the room fits a long. */
+			long room = s->room ? s->room * 2 : 4096;
+			if (room > s->rowbytes) room = s->rowbytes;
+			uint8_t *row = realloc(s->row, room), *prev = row ? realloc(s->prev, room) : NULL;
+			if (row) s->row = row;
+			if (prev) s->prev = prev;
+			if (!row || !prev) {
+				s->err = 1;
+				return 0;
+			}
+			memset(prev + s->room, 0, room - s->room);
+			s->room = room;
+		}
+		long r = raw_fill(s, s->row + got, s->room - got);
+		got += r;
+		if (got < s->room) break;
+	}
+	return got;
+}
+
 long pdf_stream_read(PdfStream *s, uint8_t *out, long n)
 {
 	if (n <= 0 || s->err) return 0;
@@ -550,16 +585,20 @@ long pdf_stream_read(PdfStream *s, uint8_t *out, long n)
 	while (done < n) {
 		if (s->pos == s->have) {
 			int tag = 0, bpp = s->bpp;
-			uint8_t *row = s->row, *prev = s->prev, t;
+			uint8_t t;
+			if (s->ended) break;
 			if (s->predictor >= 10) {
 				if (raw_fill(s, &t, 1) != 1) break;
 				tag = t;
 			}
-			long got = raw_fill(s, row, s->rowbytes);
+			long got = row_fill(s);
 			if (got <= 0) break;
-			memset(row + got, 0, s->rowbytes - got);
+			/* A short row is the stream's last: the row kept for the
+			 * next one holds only what was read. */
+			if (got < s->rowbytes) s->ended = 1;
+			uint8_t *row = s->row, *prev = s->prev;
 			if (s->predictor == 2) tag = 1;
-			for (int i = 0; i < s->rowbytes; i++) {
+			for (long i = 0; i < got; i++) {
 				int a = i >= bpp ? row[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0, add = 0;
 				if (tag == 1) add = a;
 				else if (tag == 2) add = b;
@@ -570,7 +609,7 @@ long pdf_stream_read(PdfStream *s, uint8_t *out, long n)
 				}
 				row[i] += add;
 			}
-			memcpy(prev, row, s->rowbytes);
+			memcpy(prev, row, got);
 			s->have = got;
 			s->pos = 0;
 		}
@@ -643,11 +682,11 @@ int pdf_stream_open(Pdf *pdf, const PdfObj *o, PdfStream *s)
 			if (s->predictor == 2 && bpc != 8) s->predictor = 1;
 			s->rowbytes = (colors * bpc * columns + 7) / 8;
 			s->bpp = (colors * bpc + 7) / 8;
-			/* Two rows are kept and gone over whole for each row read:
-			 * they come out of the reader's allowance, a quarter each
-			 * at most, not out of whatever the file asks (64 MB). */
+			/* Two rows are kept: they come out of the reader's
+			 * allowance, a quarter each at most, not out of whatever
+			 * the file asks (64 MB). pdf_stream_read gives them room
+			 * as the stream's bytes arrive. */
 			if (s->predictor > 1 && s->rowbytes > pdf->max_work / 4) goto fail;
-			if (s->predictor > 1 && (!(s->row = calloc(1, s->rowbytes)) || !(s->prev = calloc(1, s->rowbytes)))) goto fail;
 		}
 		if (last) break;
 		/* More filters follow: undo this one whole. What is left is

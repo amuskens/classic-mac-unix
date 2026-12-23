@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "preview.h"
 
 static int failures;
@@ -266,7 +267,7 @@ static void damage(void)
 /* ------------------------------------------------------- hostile files */
 
 typedef struct {
-	uint8_t d[4096];
+	uint8_t d[32768];
 	size_t n, off[12];
 } Mk;
 
@@ -287,14 +288,19 @@ static void mk_obj(Mk *m, int num)
 
 /* Open a copy of exactly the file's size, so that the sanitizer sees a
  * read past its end. The copy is the caller's to free after pdf_close. */
-static Pdf *mk_open(const Mk *m, uint8_t **copy, const char *name)
+static Pdf *mk_open_with(const Mk *m, uint8_t **copy, const char *name, long max_work)
 {
 	const char *err = NULL;
 	*copy = malloc(m->n);
 	memcpy(*copy, m->d, m->n);
-	Pdf *pdf = pdf_open(*copy, m->n, 1 << 20, &err);
+	Pdf *pdf = pdf_open(*copy, m->n, max_work, &err);
 	CHECK(pdf && pdf_pages(pdf) == 1, "%s: %s", name, pdf ? "not one page" : err);
 	return pdf;
+}
+
+static Pdf *mk_open(const Mk *m, uint8_t **copy, const char *name)
+{
+	return mk_open_with(m, copy, name, 1 << 20);
 }
 
 static const char page_tree[] = "<< /Type /Catalog /Pages 2 0 R >>", pages[] = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
@@ -369,40 +375,113 @@ static uint32_t adler32(const uint8_t *p, size_t n)
 	return b << 16 | a;
 }
 
+/* data as a zlib stream of one stored block. Returns its length. */
+static int zstore(uint8_t *z, const uint8_t *data, int len)
+{
+	int n = 0;
+	z[n++] = 0x78, z[n++] = 0x01, z[n++] = 1;
+	z[n++] = len, z[n++] = len >> 8, z[n++] = ~len, z[n++] = ~len >> 8;
+	memcpy(z + n, data, len);
+	n += len;
+	uint32_t sum = adler32(data, len);
+	z[n++] = sum >> 24, z[n++] = sum >> 16, z[n++] = sum >> 8, z[n++] = sum;
+	return n;
+}
+
+/* A page of 100 x 100 whose contents are object 4, named `times` times:
+ * data (the rows as stored, each with its filter byte) behind Flate and a
+ * PNG predictor over rows of `columns` pixels of `colors` 16-bit
+ * components. */
+static void predictor_pdf(Mk *m, int columns, int colors, const uint8_t *data, int len, int times)
+{
+	static uint8_t z[16384];
+	int n = zstore(z, data, len);
+	memset(m, 0, sizeof *m);
+	mk(m, "%%PDF-1.4\n1 0 obj\n%s\nendobj\n2 0 obj\n%s\nendobj\n", page_tree, pages);
+	mk(m, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [");
+	for (int i = 0; i < times; i++) mk(m, "4 0 R ");
+	mk(m, "] >>\nendobj\n");
+	mk(m, "4 0 obj\n<< /Length %d /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns %d /Colors %d /BitsPerComponent 16 >> >>\nstream\n", n,
+	   columns, colors);
+	memcpy(m->d + m->n, z, n);
+	m->n += n;
+	mk(m, "\nendstream\nendobj\n");
+}
+
 /* A page whose contents are stored with a PNG predictor over rows of
  * `columns` 32-colour, 16-bit pixels. The reader keeps two rows of that
  * size; a million columns are 64 MB each, whatever memory the reader was
  * allowed, and it cleared and copied all of them. Such a stream is now
  * refused, which leaves the page white; the same data in rows it can
- * afford paints the page red. */
+ * afford paints the page red. The row is its filter byte (0: none) and
+ * then the page's contents, cut short. */
 static void predictor_rows(int columns, int want)
 {
 	const char *name = columns > 1000 ? "predictor rows of 64 MB" : "predictor rows";
 	static Mk m;
-	uint8_t *copy, z[64];
+	uint8_t *copy, row[64] = { 0 };
 	Pic p;
-	memset(&m, 0, sizeof m);
-	/* zlib: one stored block. The row is its filter byte (0: none) and
-	 * then the page's contents, cut short, which reads as blanks. */
-	int len = sizeof red, n = 0;
-	z[n++] = 0x78, z[n++] = 0x01, z[n++] = 1;
-	z[n++] = len, z[n++] = len >> 8, z[n++] = ~len, z[n++] = ~len >> 8;
-	z[n++] = 0;
-	memcpy(z + n, red, len - 1);
-	n += len - 1;
-	uint32_t sum = adler32(z + 7, len);
-	z[n++] = sum >> 24, z[n++] = sum >> 16, z[n++] = sum >> 8, z[n++] = sum;
-	mk(&m, "%%PDF-1.4\n1 0 obj\n%s\nendobj\n2 0 obj\n%s\nendobj\n", page_tree, pages);
-	mk(&m, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>\nendobj\n");
-	mk(&m, "4 0 obj\n<< /Length %d /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns %d /Colors 32 /BitsPerComponent 16 >> >>\nstream\n", n, columns);
-	memcpy(m.d + m.n, z, n);
-	m.n += n;
-	mk(&m, "\nendstream\nendobj\n");
+	memcpy(row + 1, red, sizeof red - 1);
+	predictor_pdf(&m, columns, 32, row, sizeof red, 1);
 	Pdf *pdf = mk_open(&m, &copy, name);
 	if (pdf && !page_of(pdf, name, 0, 0, &p, NULL)) {
 		AT(&p, 50, 50, want);
 		pic_free(&p);
 	}
+	pdf_close(pdf);
+	free(copy);
+}
+
+/* Rows of 5000 bytes, more than the rows are first given room for. The
+ * first is blanks and at its end "paint the page green"; the second says
+ * "as the row above" but for two bytes, which make it "paint the page
+ * red". So the page is red only if the end of the row above was kept. */
+static void predictor_long_rows(void)
+{
+	const char *name = "predictor rows of 5000 bytes";
+	enum { ROW = 5000 };
+	static Mk m;
+	static uint8_t rows[2 * (ROW + 1)];
+	uint8_t *copy, *one = rows + 1, *two = rows + ROW + 2;
+	Pic p;
+	int at = ROW - (int)sizeof red;
+	memset(rows, 0, sizeof rows);
+	memset(one, ' ', ROW);
+	memcpy(one + at, "0 1 0 rg 0 0 100 100 re f\n", sizeof red - 1);
+	rows[ROW + 1] = 2;	/* Up */
+	two[at] = '1' - '0';
+	two[at + 2] = (uint8_t)('0' - '1');
+	predictor_pdf(&m, ROW / 2, 1, rows, sizeof rows, 1);
+	Pdf *pdf = mk_open(&m, &copy, name);
+	if (pdf && !page_of(pdf, name, 0, 0, &p, NULL)) {
+		AT(&p, 50, 50, RED);
+		pic_free(&p);
+	}
+	pdf_close(pdf);
+	free(copy);
+}
+
+/* A page that names one stream of 27 bytes 2000 times as its contents,
+ * with predictor rows of 2 MB: a quarter of the 8 MB Preview may give.
+ * Each time the stream was opened two such rows were cleared, and for
+ * its one short row all of them gone over and copied: 12 KB that cost
+ * 24 GB of memory traffic. Now what is done follows what is read. */
+static void predictor_many_short_rows(void)
+{
+	const char *name = "2000 short predictor rows";
+	static Mk m;
+	uint8_t *copy, row[64] = { 0 };
+	Pic p;
+	memcpy(row + 1, red, sizeof red - 1);
+	predictor_pdf(&m, 32768, 32, row, sizeof red, 2000);
+	clock_t t0 = clock();
+	Pdf *pdf = mk_open_with(&m, &copy, name, 8 << 20);
+	if (pdf && !page_of(pdf, name, 0, 0, &p, NULL)) {
+		AT(&p, 50, 50, RED);
+		pic_free(&p);
+	}
+	double took = (double)(clock() - t0) / CLOCKS_PER_SEC;
+	CHECK(took < 1.0, "%s: %d bytes took %.1f s", name, (int)m.n, took);
 	pdf_close(pdf);
 	free(copy);
 }
@@ -536,6 +615,8 @@ int main(int argc, char **argv)
 	negative_object_numbers();
 	predictor_rows(100, RED);
 	predictor_rows(1000000, WHITE);
+	predictor_long_rows();
+	predictor_many_short_rows();
 	viewer();
 	printf("test_pdf: %d failures\n", failures);
 	return failures != 0;
