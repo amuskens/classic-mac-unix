@@ -254,11 +254,10 @@ resources alone are not enough, and macbox does both:
    clicked, and sets it by the selected file.
 5. **Save or Open** fills in the reply and calls the hook with item 1.
    If the hook answers anything else, the desktop's dialog opens again.
-   In an
-   Open dialog the hook gets one more null event before that, since a
-   double click selects and opens at once. Then the last call, and the
-   hidden dialog is disposed of. Cancel is
-   item 2 and the last call.
+   In an Open dialog the hook gets one more null event before item 1,
+   since a double click selects and opens at once. Then comes the last
+   call, and the hidden dialog is disposed of. Cancel is item 2 and the
+   last call.
 
 The desktop draws the dialog at the application's size, with Standard
 File's items at the application's rectangles (`fdlg_layout` in
