@@ -16,7 +16,12 @@
  * and, if "sfprobe.places" is at the top of the shared folder too:
  *   7 StandardGetFile, every file          (native; reads the file's start)
  *   8 StandardPutFile "Home Out"           (native; writes the file)
- * then quits.
+ * then quits. If "sfprobe.custom" is there, it makes one call instead:
+ *   c CustomPutFile with DLOG 300 and a dialog hook   (native, by proxy:
+ *     the hook adds a menu item, toggles a checkbox, and reports what it
+ *     was called with)
+ * macbox does that only for applications in its list; the test puts this
+ * one ('SFPR') into /etc/macbox/native-custom-dialogs.
  */
 #include <Quickdraw.h>
 #include <Windows.h>
@@ -92,6 +97,64 @@ static void Write(short ref, const char *text)
 	FSClose(ref);
 }
 
+/* Step c: what the dialog hook saw */
+static short gFirst, gLast, gNull, gHits, gFormat, gCheck, gRefCon, gMenu;
+static char gName[64];
+
+static pascal short Hook(short item, DialogPtr dlg, void *data)
+{
+	short type;
+	Handle h;
+	Rect box;
+	Str255 text;
+	(void)data;
+	if (GetWRefCon((WindowPtr)dlg) != sfMainDialogRefCon)
+		return item;
+	gRefCon = 1;
+	switch (item) {
+	case sfHookFirstCall: {
+		/* the menu is finished here, as applications do it */
+		MenuHandle mh;
+		gFirst++;
+		GetDialogItem(dlg, 13, &type, &h, &box);
+		/* the pop-up control's private data starts with its menu */
+		mh = *(MenuHandle *)*(**(ControlHandle)h).contrlData;
+		gMenu = mh != NULL;
+		if (mh) {
+			AppendMenu(mh, "\pMade by the hook");
+			DisableItem(mh, 2);
+			SetControlMaximum((ControlHandle)h, 4);
+		}
+		break;
+	}
+	case sfHookNullEvent:
+		gNull++;
+		break;
+	case sfHookLastCall:
+		gLast++;
+		break;
+	case 13:
+		gHits++;
+		break;
+	case 14:
+		gHits++;
+		GetDialogItem(dlg, 14, &type, &h, &box);
+		SetControlValue((ControlHandle)h, !GetControlValue((ControlHandle)h));
+		break;
+	case sfItemOpenButton:
+		GetDialogItem(dlg, 13, &type, &h, &box);
+		gFormat = GetControlValue((ControlHandle)h);
+		GetDialogItem(dlg, 14, &type, &h, &box);
+		gCheck = GetControlValue((ControlHandle)h);
+		GetDialogItem(dlg, sfItemFileNameTextEdit, &type, &h, &box);
+		GetDialogItemText(h, text);
+		memcpy(gName, text + 1, text[0] > 63 ? 63 : text[0]);
+		gName[text[0] > 63 ? 63 : text[0]] = 0;
+		break;
+	}
+	return item;
+}
+
 int main(void)
 {
 	StandardFileReply r;
@@ -119,6 +182,20 @@ int main(void)
 		WaitNextEvent(everyEvent, &ev, 30, NULL);
 	}
 	Log("start");
+	{
+		FSSpec cu;
+		if (FSMakeFSSpec(gVol, 2, "\psfprobe.custom", &cu) == noErr) {
+			Point centre = { -1, -1 };
+			CustomPutFile("\pSave custom as:", "\pCustom Out", &r, 300, centre, (DlgHookYDUPP)Hook,
+				      NULL, NULL, NULL, NULL);
+			LogStd("c CustomPutFile", &r);
+			sprintf(line, "c hook first=%d last=%d null=%d refcon=%d menu=%d hits=%d format=%d check=%d name=%s",
+				gFirst, gLast, gNull > 0, gRefCon, gMenu, gHits, gFormat, gCheck, gName);
+			Log(line);
+			Log("done");
+			return 0;
+		}
+	}
 
 	StandardGetFile(NULL, -1, NULL, &r);
 	LogStd("1 StandardGetFile", &r);

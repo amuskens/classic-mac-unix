@@ -21,6 +21,7 @@
 #define DESK_PROTO_H
 
 #include <stdint.h>
+#include "../../macbox/sf_layout.h"
 
 #define DESK_PROTO_VERSION 1
 #define DESK_SOCKET_DEFAULT "/run/desk/socket"
@@ -58,6 +59,8 @@ enum {
 	DESK_FILE_CANCEL,	/* desk_file_ask (only h, id): the Mac gave up on that dialog */
 	DESK_BUSY,		/* desk_busy: a polled Mac is busy (no idle point for 500 ms) or idle again */
 	DESK_DIRECT_STATE,	/* desk_direct: the client's direct drawing state (see DESK_DIRECT) */
+	DESK_FILE_LAYOUT,	/* desk_file_layout: an application's customised dialog, before its
+				 * DESK_FILE_ASK (same id) and again whenever its items change */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -67,6 +70,7 @@ enum {
 	DESK_PREFS,		/* desk_prefs: session preferences, after WELCOME and on every change */
 	DESK_FILE_ANSWER,	/* desk_file_answer: the user's choice in a native Open or Save dialog */
 	DESK_DIRECT,		/* desk_direct (+ two fds when on): draw straight into the frame buffer, or stop */
+	DESK_FILE_HIT,		/* desk_file_hit: the dialog opened, or the user used one of the application's items */
 };
 
 /* window flags */
@@ -421,6 +425,25 @@ struct desk_file_ask {
 	char name[32];		/* SAVE: the default name, at most 31 bytes */
 	char app[32];		/* the application's name, for the title */
 	char dir[DESK_FILE_REL];
+};
+
+/*
+ * A customised dialog (CustomGetFile, CustomPutFile): where Standard
+ * File's own items are in the application's dialog, and the items the
+ * application added (macbox/sf_layout.h, made by sf_proxy.cpp). The
+ * desktop trusts none of it beyond drawing it.
+ */
+struct desk_file_layout {
+	struct desk_hdr h;
+	uint32_t id;
+	struct sfl_layout l;
+};
+struct desk_file_hit {
+	struct desk_hdr h;
+	uint32_t id;
+	uint16_t item;		/* 0: the dialog is open; else the item's number */
+	int16_t value;		/* POPUP: the menu item chosen, from 1 */
+	char name[32];		/* SAVE: the name as typed so far */
 };
 
 struct desk_file_answer {

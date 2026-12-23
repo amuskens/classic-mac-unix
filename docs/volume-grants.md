@@ -163,7 +163,7 @@ key has (`mount_granted_places` in `server.c`).
   a folder on the Unix volume. Separate volume icons on the Mac's desktop
   need more than one ExtFS volume.
 * **Customised dialogs keep the Mac's look**, but for the applications
-  on the tried list (Photoshop; see native-file-dialogs.md). In the
+  on the proxy list (Photoshop; see native-file-dialogs.md). In the
   Mac's dialog a place is reached through `Unix:Volumes`, and the
   question comes when it is opened.
 * **A move into or out of a place is a copy.** A place is another Linux
