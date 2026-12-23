@@ -126,6 +126,7 @@ typedef struct {
 	uint32_t need[8];	/* pool strings: style sheets the page names that are not at hand */
 	int n_need;
 	int sheets;		/* style sheets that were used */
+	int width_lo, width_hi;	/* the window widths at which the sheets read the same (web_css.h) */
 	uint8_t bg;		/* the page's background, a palette entry */
 	int kind;		/* web_content_kind of the reply */
 	int partial;		/* the page was longer than the memory allowed */
@@ -277,7 +278,9 @@ enum {
 
 void web_init(Web *w, long budget);
 void web_close(Web *w);
-void web_resize(Web *w, int width, int height);
+/* The window's new size. Returns WEB_IMAGES if the page was read again
+ * for its @media rules (it may want other sheets and pictures now). */
+int web_resize(Web *w, int width, int height);
 void web_draw(Web *w, Surface *s);
 /* Only the status line; returns what to present. */
 Rect web_draw_status(const Web *w, Surface *s);

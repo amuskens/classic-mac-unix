@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "finder.h"
 #include "web.h"
 
@@ -410,6 +411,159 @@ static void test_css(const char *pages)
 	}
 }
 
+/* Parse a page from a string with the sheets in ws (may be NULL). */
+static void parse_str(WebDoc *d, const char *url, const char *html, long max, WebStyles *ws)
+{
+	web_parse(d, url, "text/html", html, strlen(html), max, ws);
+}
+
+/* Sheets that pages wrote to do harm or that test the edges of the
+ * arithmetic, and the window read again at another width. */
+static void test_css_edges(const char *pics)
+{
+	WebDoc d;
+	const WebItem *it;
+	WebStyles ws = { .width = 600, .max = 1 << 20 };
+
+	/* A long value before a comment fills the value's buffer exactly
+	 * (ASan finds the byte written past it). */
+	{
+		static char html[2048];
+		int n = snprintf(html, sizeof html, "<style>p{color:");
+		for (int i = 0; i < 420; i++) html[n++] = 'a';
+		n += snprintf(html + n, sizeof html - (size_t)n, "/*x*/}</style><p style=\"color:");
+		for (int i = 0; i < 420; i++) html[n++] = 'a';
+		snprintf(html + n, sizeof html - (size_t)n, "/*x*/\">long value</p>");
+		parse_str(&d, "http://example.test/", html, 1 << 20, &ws);
+		CHECK(item_with(&d, "long value"), "a long value with a comment after it");
+		web_doc_free(&d);
+	}
+
+	/* background-color through var() in a sheet. */
+	parse_str(&d, "http://example.test/", "<style>:root{--bg:#000080}p{background-color:var(--bg)}</style><p>navy</p>", 1 << 20, &ws);
+	it = item_with(&d, "navy");
+	CHECK(it && it->style & WS_BG && web_lum(it->bg) < 60, "background-color: var(): style %x bg %d", it ? it->style : 0, it ? it->bg : -1);
+	web_doc_free(&d);
+
+	/* :nth-child() with numbers at the ends of 32 bits: n-2147483647
+	 * is every element, -n-2147483647 none. */
+	parse_str(&d, "http://example.test/",
+		  "<style>li:nth-child(n-2147483647){font-weight:bold} li:nth-child(-n-2147483647){font-style:italic}"
+		  "li:nth-child(-2147483647n+2){text-decoration:underline}</style><ul><li>one<li>two<li>three</ul>", 1 << 20, &ws);
+	{
+		const WebItem *one = item_with(&d, "one"), *two = item_with(&d, "two"), *three = item_with(&d, "three");
+		CHECK(one && two && three && one->style & WS_BOLD && three->style & WS_BOLD && !(two->style & WS_ITALIC),
+		      ":nth-child() at the ends of 32 bits");
+		CHECK(one && two && three && !(one->style & WS_UNDER) && two->style & WS_UNDER && !(three->style & WS_UNDER),
+		      ":nth-child(-2147483647n+2) is the second alone");
+	}
+	web_doc_free(&d);
+
+	/* Numbers far past any screen: kept within 32 bits (m68k) and still
+	 * read for what they mean. */
+	parse_str(&d, "http://example.test/",
+		  "<style>.a{text-indent:-999999in}.b{font-size:50000000px}.c{color:hsl(0,-50000000%,20%)}"
+		  ".d{color:rgb(100000000000,0,0)}.e{margin-left:-99999999cm}.f{color:rgba(0,0,255,90000000000%)}</style>"
+		  "<p class=a>far off</p><p class=b>huge</p><p class=c>gray</p><p class=d>red</p><p class=e>edge</p><p class=f>blue</p>",
+		  1 << 20, &ws);
+	CHECK(!strstr(all_text(&d), "far off"), "text-indent far to the left hides");
+	it = item_with(&d, "huge");
+	CHECK(it && it->style & WS_BIG, "a huge font-size is large");
+	it = item_with(&d, "gray");
+	CHECK(it && desk_palette[it->ink][0] == desk_palette[it->ink][1] && desk_palette[it->ink][1] == desk_palette[it->ink][2],
+	      "a saturation below 0 is gray: %d %d %d", it ? desk_palette[it->ink][0] : -1, it ? desk_palette[it->ink][1] : -1,
+	      it ? desk_palette[it->ink][2] : -1);
+	it = item_with(&d, "red");
+	CHECK(it && desk_palette[it->ink][0] > 200 && desk_palette[it->ink][1] < 60, "rgb() past 255 is red");
+	it = item_with(&d, "blue");
+	CHECK(it && desk_palette[it->ink][2] > 200 && desk_palette[it->ink][0] < 60, "an alpha past 100%% is opaque");
+	CHECK(item_with(&d, "edge"), "a margin far to the left");
+	web_doc_free(&d);
+
+	/* Selectors that make the matcher go back and forth: bounded, and the
+	 * ones that need it still match. */
+	{
+		size_t cap = 64 << 10, n = 0;
+		char *html = malloc(cap);
+		n += (size_t)snprintf(html + n, cap - n, "<style>");
+		for (int i = 0; i < 200; i++)
+			n += (size_t)snprintf(html + n, cap - n, "%sspan div div div div div div div, span>div div>div div>div div div",
+					      i ? "," : "");
+		n += (size_t)snprintf(html + n, cap - n, "{color:red} .a > .b .c{font-weight:bold} .a .b .c{font-style:italic}</style>");
+		n += (size_t)snprintf(html + n, cap - n, "<div class=a><div class=b><div class=b><p class=c>backtrack</p></div></div></div>");
+		for (int i = 0; i < 190; i++) n += (size_t)snprintf(html + n, cap - n, "<div>");
+		n += (size_t)snprintf(html + n, cap - n, "deep text");
+		clock_t t0 = clock();
+		parse_str(&d, "http://example.test/", html, 1 << 20, &ws);
+		double secs = (double)(clock() - t0) / CLOCKS_PER_SEC;
+		CHECK(secs < 2.0, "hostile selectors took %.2f s", secs);
+		CHECK(item_with(&d, "deep text"), "the deep text is there");
+		it = item_with(&d, "backtrack");
+		CHECK(it && it->style & WS_BOLD && it->style & WS_ITALIC, ".a > .b .c: the outer .b");
+		web_doc_free(&d);
+		free(html);
+	}
+
+	/* The page's own sheets share one allowance: a quarter of the page's. */
+	{
+		size_t cap = 800 << 10, n = 0;
+		char *html = malloc(cap);
+		n += (size_t)snprintf(html + n, cap - n, "<style>.early{display:none}</style>");
+		for (int k = 0; k < 14; k++) {
+			n += (size_t)snprintf(html + n, cap - n, "<style>");
+			for (int i = 0; i < 4000; i++) n += (size_t)snprintf(html + n, cap - n, ".c%d,", i);
+			n += (size_t)snprintf(html + n, cap - n, "b{color:red}</style>");
+		}
+		n += (size_t)snprintf(html + n, cap - n, "<style>.late{display:none}</style><p class=early>early</p><p class=late>late</p>");
+		parse_str(&d, "http://example.test/", html, 1 << 20, &ws);
+		CHECK(!strstr(all_text(&d), "early") && strstr(all_text(&d), "late") && d.sheets < 15,
+		      "the page's sheets past a quarter of its memory are left out: %d sheets", d.sheets);
+		web_doc_free(&d);
+		free(html);
+	}
+
+	/* A sheet of this computer that an earlier page left in the cache is
+	 * not used by a page from the network. */
+	web_styles_add(&ws, "file:///home/u/s.css", ".secret{display:none}", 21);
+	static const char local[] = "<link rel=stylesheet href=\"file:///home/u/s.css\"><p class=secret>secret</p><p>open</p>";
+	parse_str(&d, "file:///home/u/notes.html", local, 1 << 20, &ws);
+	CHECK(!strstr(all_text(&d), "secret") && d.sheets == 1, "a local page has its local sheet");
+	web_doc_free(&d);
+	parse_str(&d, "http://example.test/", local, 1 << 20, &ws);
+	CHECK(strstr(all_text(&d), "secret") && !d.sheets && !d.n_need, "a network page does not: %s", all_text(&d));
+	web_doc_free(&d);
+	web_styles_free(&ws);
+
+	/* @media again when the window's width crosses one the sheet asks
+	 * about, keeping a picture that came. */
+	static Web v;
+	web_init(&v, 2 << 20);
+	web_resize(&v, 620, 400);
+	static const char page[] = "<style>@media (max-width:400px){.wide{display:none}} @media (min-width:401px){.narrow{display:none}}"
+				   "@media (min-width:900px){.huge{display:none}}</style>"
+				   "<p class=wide>wide words</p><p class=narrow>narrow words</p><img src=pic.png width=20 height=20><p>always</p>";
+	const char *url = "http://example.test/m.html";
+	web_open(&v, url);
+	web_page(&v, url, "text/html", strdup(page), sizeof page - 1, 0);
+	CHECK(strstr(all_text(&v.doc), "wide words") && !strstr(all_text(&v.doc), "narrow words"), "wide: %s", all_text(&v.doc));
+	CHECK(v.doc.width_lo == 401 && v.doc.width_hi == 899, "the widths the page holds at: %d to %d", v.doc.width_lo, v.doc.width_hi);
+	char purl[WEB_URL_MAX];
+	int image = web_next_image(&v, purl, sizeof purl);
+	size_t pn;
+	char *png = slurp(pics, "smooth.rgb.png", &pn);
+	CHECK(image == 0 && web_image(&v, image, (const uint8_t *)png, pn) >= 0 && v.doc.images[0].state == WIMG_OK, "the picture");
+	free(png);
+	CHECK(!web_resize(&v, 560, 400) && v.doc.width_lo == 401, "a width on the same side: no new reading");
+	int flags = web_resize(&v, 300, 400);
+	CHECK(flags & WEB_IMAGES && !strstr(all_text(&v.doc), "wide words") && strstr(all_text(&v.doc), "narrow words") &&
+	      strstr(all_text(&v.doc), "always"), "narrow: %s", all_text(&v.doc));
+	CHECK(v.doc.n_images == 1 && v.doc.images[0].state == WIMG_OK && v.doc.images[0].pic.px && v.pic_bytes > 0 &&
+	      web_next_image(&v, purl, sizeof purl) < 0, "the picture is kept, not fetched again");
+	flags = web_resize(&v, 620, 400);
+	CHECK(flags & WEB_IMAGES && strstr(all_text(&v.doc), "wide words"), "wide again");
+	web_close(&v);
+}
+
 static void test_garbage(const char *pages)
 {
 	static const char *const names[] = { "basic.html", "broken.html" };
@@ -648,6 +802,7 @@ int main(int argc, char **argv)
 	test_urls();
 	test_parse(argv[1]);
 	test_css(argv[1]);
+	test_css_edges(argv[2]);
 	test_garbage(argv[1]);
 	test_view(argv[1], argv[2]);
 	if (failures) {

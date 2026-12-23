@@ -246,6 +246,8 @@ static void scroll_to_fragment(Web *w, const char *url)
 		}
 }
 
+static long pic_bytes(const Pic *p) { return p->px ? (long)p->w * p->h * (p->gray ? 1 : 2) : 0; }
+
 static int decode_image(Web *w, int image, const uint8_t *data, size_t n)
 {
 	WebImage *im = &w->doc.images[image];
@@ -263,7 +265,7 @@ static int decode_image(Web *w, int image, const uint8_t *data, size_t n)
 	}
 	im->pic = sink.pic;
 	im->state = WIMG_OK;
-	w->pic_bytes += (long)im->pic.w * im->pic.h * (im->pic.gray ? 1 : 2);
+	w->pic_bytes += pic_bytes(&im->pic);
 	return 0;
 }
 
@@ -480,17 +482,27 @@ static int hist_go(Web *w, int at)
 	return was | WEB_REDRAW | WEB_TITLE | WEB_IMAGES;
 }
 
-/* The page again, now that its style sheets are at hand. Fields keep
- * what was typed in them, and the window its place. */
-static void restyle(Web *w)
+/* The page read again with the style sheets at hand and the window's
+ * width now. Fields keep what was typed in them, and pictures that came
+ * stay, found by their address. 0 if the page is not at hand. The caller
+ * lays it out. */
+static int reread(Web *w)
 {
 	WebEntry *e = w->hist_at >= 0 && w->hist_at < w->hist_n ? &w->hist[w->hist_at] : NULL;
-	if (!e || !e->body || !e->url || strcmp(e->url, w->url)) return;
+	if (!e || !e->body || !e->url || strcmp(e->url, w->url)) return 0;
 	int nc = w->doc.n_controls;
 	WebControl *keep = nc ? malloc((size_t)nc * sizeof *keep) : NULL;
 	if (keep) {
 		memcpy(keep, w->doc.controls, (size_t)nc * sizeof *keep);
 		for (int i = 0; i < nc; i++) w->doc.controls[i].edit = NULL;
+	}
+	struct { char *src; WebImage im; } *pics = w->doc.n_images ? malloc((size_t)w->doc.n_images * sizeof *pics) : NULL;
+	int np = 0;
+	for (int i = 0; pics && i < w->doc.n_images; i++) {
+		WebImage *im = &w->doc.images[i];
+		if (im->state == WIMG_WAIT || !(pics[np].src = strdup(web_str(&w->doc, im->src)))) continue;
+		pics[np++].im = *im;
+		im->pic.px = NULL;
 	}
 	web_doc_free(&w->doc);
 	w->pic_bytes = 0;
@@ -498,6 +510,24 @@ static void restyle(Web *w)
 	w->sheet_next = 0;
 	w->gen++;
 	web_parse(&w->doc, e->url, e->type, e->body, e->n, w->budget / 2, &w->styles);
+	for (int i = 0; i < w->doc.n_images; i++) {
+		WebImage *im = &w->doc.images[i];
+		for (int j = 0; j < np; j++)
+			if (pics[j].src && !strcmp(pics[j].src, web_str(&w->doc, im->src))) {
+				im->state = pics[j].im.state;
+				im->pic = pics[j].im.pic;
+				w->pic_bytes += pic_bytes(&im->pic);
+				free(pics[j].src);
+				pics[j].src = NULL;
+				break;
+			}
+	}
+	for (int j = 0; j < np; j++)
+		if (pics[j].src) {
+			pic_free(&pics[j].im.pic);
+			free(pics[j].src);
+		}
+	free(pics);
 	int same = keep && w->doc.n_controls == nc;
 	for (int i = 0; same && i < nc; i++) same = w->doc.controls[i].type == keep[i].type;
 	for (int i = 0; keep && i < nc; i++) {
@@ -511,6 +541,14 @@ static void restyle(Web *w)
 	}
 	free(keep);
 	if (!same) w->focus = 0;
+	return 1;
+}
+
+/* The page again, now that its style sheets are at hand. The window keeps
+ * its place. */
+static void restyle(Web *w)
+{
+	if (!reread(w)) return;
 	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
 	clamp_scroll(w);
 	/* A sheet that imports others: a few more rounds at most. */
@@ -587,15 +625,28 @@ void web_close(Web *w)
 	memset(w, 0, sizeof *w);
 }
 
-void web_resize(Web *w, int width, int height)
+int web_resize(Web *w, int width, int height)
 {
 	int item = web_layout_item_at(&w->lay, w->sy);
 	int off = item < 0 ? 0 : w->sy - web_layout_item_y(&w->lay, item);
+	int was = w->doc.n_items, flags = 0;
 	w->w = width;
 	w->h = height;
+	w->styles.width = w->w - WEB_BAR;
+	if (w->styles.width < w->doc.width_lo || w->styles.width > w->doc.width_hi) {
+		/* Other @media rules hold at this width: read the page again.
+		 * Its items change, so the place is kept as a share of them. */
+		w->restyles = 0;
+		if (reread(w)) {
+			flags = WEB_IMAGES;
+			if (item >= 0 && was) item = (int)((long long)item * w->doc.n_items / was);
+			if (item >= w->doc.n_items) item = w->doc.n_items - 1;
+		}
+	}
 	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
 	if (item >= 0 && w->sy) w->sy = web_layout_item_y(&w->lay, item) + off;
 	clamp_scroll(w);
+	return flags;
 }
 
 /* ------------------------------------------------------------- fields */

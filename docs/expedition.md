@@ -68,7 +68,7 @@ What it takes from them:
 | Hiding | `display: none`, `visibility: hidden`, and the ways pages hide text for screen readers: absolute positions far off the page, 1-pixel boxes with `clip`, `overflow: hidden` at height 0, `text-indent` of -999px or more, and `font-size: 0`. |
 | Look | `color`, `background-color` (painted behind the text), `font-weight`, `font-style`, `text-decoration`, `font-size` in two steps, `text-align`, `text-transform`, `white-space: pre`, `list-style: none`, and `display` block, inline or list-item. Margins and padding of lists and block quotes become their indent. |
 | Selectors | Types, classes, ids, `*`, attributes with every operator, descendant, child and both sibling combinators, `:not()`, `:is()` and `:where()` with simple selectors in them, `:first-child`, `:nth-child()`, `:link`, `:root`. A selector that needs what comes later in the page (`:last-child`, `:empty`) or a state Expedition does not have (`:hover`, `:focus`, `::before`) does not match. |
-| Rules | Specificity, order and `!important`. `@media` by width (re-applied when the window changes size) and type; `@supports`, `@layer` and `@container` are read as if they held. `var()` from custom properties on `:root`, `html`, `body` or `*`. |
+| Rules | Specificity, order and `!important`. `@media` by width and type; when the window's width crosses a width the page's sheets or `media` attributes name, the page is read again, keeping what was typed and the pictures that came; `@supports`, `@layer` and `@container` are read as if they held. `var()` from custom properties on `:root`, `html`, `body` or `*`. |
 
 The text colour is kept readable: if it is too close to the background it
 becomes black or white, and a background close to the page's is not
@@ -77,8 +77,21 @@ behind it.
 
 A sheet is parsed once and only the rules Expedition can use are kept
 (Wikipedia's 206 KB sheet becomes about 67 KB). Ten sheets are kept between
-pages; together they may use a quarter of the page budget. A sheet that
-could not be fetched is remembered as failed for the session.
+pages; together they may use a quarter of the page budget. The page's own
+`<style>` sheets share an eighth of it and are dropped once the page is
+read. A sheet that
+could not be fetched is remembered as failed for the session. A page from
+the network never gets a sheet from a `file:` address, even one an earlier
+local page left in the cache.
+
+Matching is bounded, because a few hundred bytes of selectors can ask for
+a great deal of work: each element may cost at most 20000 tests of a
+compound selector against it or the elements around it, and a page at
+most 4 million. An element past its share gets no more rules, and once a
+page has used its share the rest of it is shown without the sheets' rules
+(`style` attributes still count). With only descendant combinators left in a selector, the nearest
+ancestor that fits decides, so ordinary selectors never come near the
+bound.
 
 ## Memory
 
@@ -136,7 +149,10 @@ a [sandbox](sandbox.md).
 in `desktop/tests/web/`, layout at several widths, truncated and damaged
 input (300 rounds), style sheets on `style.html` (hiding, selectors,
 `var()`, colours, `@media`, `@import`, a failed sheet, 300 rounds of
-damaged CSS), and the whole view with a stand-in for the network:
+damaged CSS; then values at the edges of 32-bit arithmetic, selectors
+written to make the matcher work, too many `<style>` sheets, a cached
+`file:` sheet named by a network page, and the page read again as the
+window's width crosses an `@media` width), and the whole view with a stand-in for the network:
 typing, the HTTPS-then-HTTP fallback, a failure, pictures, scrolling, an
 anchor, a form, history, a timed redirect, the clipboard, a small window
 and a 1-bit screen. It writes pictures of the window to `desktop/obj/shots`.
