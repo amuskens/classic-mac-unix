@@ -79,10 +79,10 @@ struct PendingTicks {
 // pause of several periods: those periods count as slept, so the VBL
 // queue keeps its rate (PendingTicks::vbl_services).
 struct TickSignalCount {
-	uint32_t periods, slept, dropped;
+	uint32_t periods, slept, dropped, cap;
 	bool pause;
 
-	TickSignalCount(int overrun, bool pause_, uint32_t cap = 60)
+	TickSignalCount(int overrun, bool pause_, uint32_t cap_ = 60) : cap(cap_)
 	{
 		periods = 1 + (overrun > 0 ? (uint32_t)overrun : 0);
 		dropped = 0;

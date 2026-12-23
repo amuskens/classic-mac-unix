@@ -10,8 +10,11 @@
 #
 # desk-app waits for the launch to end (--fg). If it could not start, or
 # ended other than by quitting or a restart (a crash, a refusal), it shows
-# macbox-app's last lines in a window and waits until that is closed; the
-# full log is in /var/log/macbox-app-USER-APP-N.log (admin group).
+# an alert that names the cause ("Speedometer" has unexpectedly quit.
+# Cause: system error 16 (floating point error)), with Show Log for
+# macbox-app's lines and the Mac's last ones, and waits until it is
+# closed; the full log is in /var/log/macbox-app-USER-APP-N.log (admin
+# group).
 set -u
 # desk-app --open APP ABSOLUTE_PATH N: prefer launch N if it is listening.
 doc=
@@ -67,16 +70,32 @@ if [ -n "$doc" ]; then
 fi
 out=$(doas -n /usr/sbin/macbox-app "$@" 2>&1)
 rc=$?
+# Lines that begin "ID: | " are the Mac's own output (Mac code can print
+# anything): they never decide what is shown, and never make the message
+lines=$(printf '%s\n' "$out" | sed 's/^macbox-app: //')
+own=$(printf '%s\n' "$lines" | grep -v '^[^ ]*: | ')
+# How the launch ended: macbox-app's last line but "ended after" and the
+# "(macbox status" header. The --fg output is every "macbox-app: " line of
+# the log, and Mac code can print such lines too, but only before macbox
+# has ended: the last one is macbox-app's own.
+end=$(printf '%s\n' "$own" | grep -v -e ': ended after ' -e '^[^ ]*: (macbox status ' | tail -n 1)
 if [ $rc = 0 ]; then
-    case $out in
+    case $end in
     *"already running or starting"*|*"quit (or the Mac was shut down)"*|*": stopped"*|*"the Mac restarted"*) exit 0;;
     esac
 fi
-# The note: desktext reads its file once, when it starts. A pipe instead of
-# a temporary file: nothing to clean up, and no race with a slow start.
-{
-    echo "$app could not start, or its Mac ended unexpectedly."
-    echo
-    printf '%s\n' "$out" | sed 's/^macbox-app: //' | tail -6
-} | desktext -t "$app" -w 420 -h 140 /proc/self/fd/0
+# The alert (docs/crash-handling.md "Crash messages"): macbox-app's
+# "APP unexpectedly quit: CAUSE" line names the cause; all the lines are
+# the log behind Show Log. deskalert reads the log once, when it starts:
+# a pipe instead of a temporary file, so there is nothing to clean up and
+# no race.
+cause=$(printf '%s\n' "$end" | sed -n 's/^[^ ]*: .* unexpectedly quit: //p')
+if [ -n "$cause" ]; then
+    msg="\"$app\" has unexpectedly quit."
+    detail="Cause: $cause."
+else
+    msg="\"$app\" could not start, or its Mac ended unexpectedly."
+    detail=$(printf '%s\n' "$own" | grep -v ': ended after ' | tail -n 1 | sed 's/^[^ ]*: //')
+fi
+printf '%s\n' "$lines" | deskalert -t "$app" -l /proc/self/fd/0 "$msg" "$detail"
 exit 1

@@ -447,6 +447,7 @@ m68k:68030`), and they run in every macbox test above.
 | `mac_entropy=clock` (kernel) | off | interrupt entropy from a full clocksource read again, as before patch 0140 |
 | `mac_irqdebug` (kernel) | off | the VIA1 timer and ADB interrupts go through `note_interrupt()` again, as before patch 0141 |
 | `timekeeping_tick_fastpath=0` (kernel) | on | every tick takes the NO_HZ doubling loop in `__timekeeping_advance()` again, as before patch 0142 (also at run time in `/sys/module/kernel/parameters/timekeeping_tick_fastpath`) |
+| `MACBOX_VIRQ=0` / `/etc/macbox/no-virq` / `nomacvirq` | on | the Mac's interrupt signal always runs macbox's handler, as before patch 0150 |
 | `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
@@ -862,3 +863,93 @@ boost. That needs its own change (for example
 Host tests: `make -C tools/speed test` (with `tick-clock-test`: an hour
 of 16.667 ms expiries pays 216,541 periods) and `make -C desktop test`.
 Nothing here has run on a real Mac.
+
+## The Mac's interrupts without a signal frame (patch 0150)
+
+The Mac's 60 Hz interrupt reaches the Mac thread as `SIG_IRQ`, a POSIX
+timer signal, and the Time Manager, input and sound threads tgkill the same
+signal. Its handler does little (count the periods, raise the flags, push the
+level-1 frame), but on the 68030 the signal around it costs more: the FPU
+save, a 684-byte frame, the trampoline, `rt_sigreturn` and the FPU restore,
+about 57 times a second during Speedometer.
+
+Patch 0150 adds `PR_M68K_MACOS_VIRQ` (kernel-personality.md section 2.9).
+macbox registers the handler's counters, `InterruptFlags` and `SIG_IRQ`.
+When the kernel is about to deliver that signal on the return from an
+interrupt, and the virtual IPL is 0 and A7 is on the Mac stack, it does the
+handler's work itself with user accesses and consumes the signal. A system
+call in progress, a raised IPL, A7 off the Mac stack or any fault leave the
+signal to the handler, which stays the reference. The timer, its overruns,
+waking a sleeping Mac thread and the holds for idle pauses are unchanged.
+Off: `MACBOX_VIRQ=0`, `/etc/macbox/no-virq` or the boot word `nomacvirq`.
+
+At a 60 Hz kernel (the portable 68030 build) the tick signal's timer runs
+at the jiffy, 16.667 ms, and macbox pays each expiry with the Mac periods it
+covers (`TickInterval`). The kernel paces the same way, with the remainder
+shared in the block, so Ticks keep 60.15 a second on either path
+(kernel-personality.md section 2.9).
+
+Snow SE/30 bench (docs/snow-bench.md: 16 MB, `mac_ram=16M`, Speedometer
+4.02 CPU, one visible and one minimised test per image, n=1, model time),
+Snow's faithful Mac II ADB model (#97), the scored window and ledger (#95)
+and the step-window rule of #108. All three images are main at c25b207,
+which includes 0140, 0141, 0142 and the 60 Hz tick (#103):
+
+| image | visible | minimised | system calls/s (vis / min) | Mac code in RAM (vis / min) |
+|---|---:|---:|---:|---:|
+| main c25b207 (`main-c25`) | 0.197 | 0.180 | 187 / 241 | 68.9% / 68.1% |
+| + 0150, virq on (`virq-4`) | **0.213** | **0.181** | 130 / 204 | 71.5% / 71.7% |
+| + 0150, `nomacvirq` (`virq-4-off2`) | 0.195 | 0.174 | 186 / 245 | 69.0% / 68.9% |
+
+Visible: +8.1% on main and +9.2% on the off switch; the off switch is within
+0.002 of main. Over the visible test the kernel's copies to user fell from
+3.5% to 1.4% of the cycles and signal entry and exit from 3.3% to 1.6%, and
+the system calls fell by 57 a second, the `rt_sigreturn` calls. Minimised: the Mac's
+share rose by the same 3.6 points (68.1% to 71.7%), but the score moved only
+0.180 to 0.181 (+4.0% on the off switch); in that window desk took 11.8%
+against 9.9%, and kworker and kswapd0 4.1% against 0.4%, so with n=1 the
+minimised gain is not settled. Ledgers: `out/030-virq/ledger-main-virq4.md`,
+`ledger-off-virq4.md`, `ledger-main-off4.md`.
+
+An earlier image (`virq-2`, on main 9cb26cb before 0140-0142 and the 60 Hz
+tick) gave 0.192 / 0.182 against main 0.174 / 0.174 and its off switch
+0.175 / 0.180 (`out/030-virq/ledger-main-virq2.md`).
+
+The bullets below are from the first image (`virq-1`), measured with the
+old ADB model (main 0.146 / 0.154, virq-1 0.169 / 0.172):
+
+- The visible test ended at 20 s of model time instead of 22 s. The level-1
+  EMUL_OP rate, which follows the Mac's 60 Hz interrupt, is unchanged (55.8
+  and 56.3 per second), and `get_signal` still runs 57 times a second: the
+  interrupts arrive as before, only without the frame. The 56 system calls a
+  second that went away are the `rt_sigreturn` calls.
+- In the compute window (steps 3-7) the kernel's copies fell from 3.5-4.7%
+  to 1.5-2.0% of the cycles and the signal entry and exit from 2.2-3.4% to
+  0.7-1.1%. The Mac's share rose by about 6 points, and the score by more
+  than that (+16% visible, +12% minimised): the 68030's 256-byte caches
+  no longer refill after each signal frame. That last part is a reading of
+  the figures, not a measurement.
+- The post-test idle of the minimised Mac is unchanged (32-36% of the
+  cycles from step 10 on, against 30-35% on main).
+
+Function checks: `personality_test` passes its virq cases on the C and the
+assembly path in QEMU q800 (68040) with the 60 Hz portable kernel
+(`virq-4`, 128 MB): a busy loop at IPL 0 got 60 interrupts from the kernel
+and none from the handler; at IPL 1 all 12 signals went to the handler and
+the posted interrupt came once at the drop; A7 outside the limit, inside
+`nanosleep`, with `inhibit` set, or with the frame in a `PROT_NONE` page left
+every signal to the handler with nothing committed; another process's
+interrupt was taken without a period; pacing at 1.5 periods an expiry gave
+30 signals, 52 periods and a remainder of 500 on the kernel path; the bad
+pacing settings were refused. `tools/speed/virq-test.c` checks the kernel's
+rule against the handler's on the host. The clock probe on that MacBox over
+30 s: kernel timer 60.07 a second, Mac Ticks 60.20 a second (100.1% of
+60.15), verdict "agree". In a QEMU desktop the idle Mac sleeps most of the
+time, so the handler kept most signals (49 of 3173 by the kernel), as
+designed. QEMU timings are not a real Mac's.
+
+Not measured: a real SE/30, IIcx or Quadra; the Quadra's gain should be
+smaller (its signal is about 5.7 times cheaper and its caches are 4 KB).
+The Time Manager thread still wakes about 9 times a second to tgkill the
+Mac thread; only the delivery of that signal is cheaper now. A kernel-side
+Time Manager deadline would remove those wakes too.

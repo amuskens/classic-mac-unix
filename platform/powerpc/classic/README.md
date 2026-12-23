@@ -399,6 +399,91 @@ On the Quicksilver with the current kernel `kvm-smoke` fails the four
 new cases, as expected. The patched kernel has not yet run on the
 Quicksilver. Boot the rebuilt disc and run `kvm-smoke` first.
 
+`kvm-pr-fewer-exits.patch` goes on top and removes exits that need no
+work from the host.
+
+* KVM cleared all 16 shadow segment registers whenever the guest changed
+  MSR PR, IR or DR, which the nanokernel does on every exception and rfi.
+  Each segment touched afterwards cost an exit. KVM now keeps one set for
+  each of the eight modes and swaps them. A guest mtsr or mtsrin drops
+  that segment from every set, and a flush of the VSID pool drops them
+  all. A guest with the magic page still starts each mode empty. When KVM
+  maps a page it now also points the segment at the host VSID it mapped
+  under. Without that, a segment left on a host VSID that the sid map had
+  given to another guest VSID faulted on the same page forever; the
+  unpatched kernel hangs that way in the sid map collision case below.
+* Every BAT write flushed all shadow pages and all segments, so the guest
+  refaulted its whole working set after each address space switch. KVM
+  now notes the BATs at the first write and compares them at the next
+  guest entry with translation on. Only a BAT that ended up different is
+  flushed, and only the pages in its old and new block. Shadow pages are
+  kept in lists by 1 MB of effective address, so that flush visits only
+  the pages cached in the block, not the whole cache.
+* After an emulated instruction that cannot write r14 to r31, KVM no
+  longer reloads them: rfi, mtmsr, mtsr, mtsrin, mtspr, tlbie, tlbsync,
+  eieio, dcba and dcbz, and mfmsr, mfspr, mfsr and mfsrin into r0 to r13.
+  Only on 32-bit hosts without paired singles. This saves loads, not
+  exits.
+
+What a BAT change costs depends on how the nanokernel switches address
+spaces. A QEMU TCG plugin followed its BAT writes while Mac OS 9 booted
+to the Finder, sat idle and then opened a Finder window (about 290 s,
+not committed). It saw 19,078 write sequences, all with IR and DR off,
+each BAT written as upper 0, lower, upper. 6,761 of them (35%) left
+every BAT as it was and now flush nothing. The others changed 4 BATs
+each on average; the first 114 sequences, the ones the plugin logged in
+full, each turned IBAT and DBAT 0 and 1 on or off together: 4 MB at
+0xffc00000 and 1 MB at 0x68000000. Such a switch now makes four range
+flushes over 10 of the 1 MB lists and drops only the shadow pages cached
+in those 5 MB; the DBAT flush finds the lists the IBAT flush has already
+emptied. The old code flushed on each of the 12 BAT writes of a switch,
+changed or not: 12 walks of the cache, the first of which dropped every
+shadow page, and 12 flushes of all segments. A BAT the guest writes with
+translation on is flushed at the next guest entry, before the next
+instruction runs. The lists cost 16 KB per vCPU and 8 bytes per cached
+page on a 32-bit host, and one list insert and delete per mapping.
+
+The G4's kvmstat logs of the unpatched kernel show 33,000 to 35,000
+shadow page faults a second (`sp_storage` plus `sp_instruc`) in the
+phases at about 425,000 exits a second, and none in the quiet phases.
+A TCG plugin counted about 2,600 address space switches a second with
+the MacBench window idle. If the faults all come from the BAT flushes,
+that is about 13 per switch. Neither plugin run is the load the G4
+figures come from, and host CPU time on the G4 has not been measured.
+
+`kvm-smoke` checks values read through the page table and BATs while it
+switches modes, writes segment registers in one mode and uses them in
+another, rewrites DBATs and an IBAT as the nanokernel does (in real
+mode, and with translation on while running translated code), runs user
+mode with a segment the supervisor rewrites, wraps the 2048-entry host
+VSID pool, and gives two segments one VSID after a sid map collision. It
+prints KVM exit counters per loop iteration, or in all for the last two
+cases. Nested on Homebrew QEMU 11.1.2 (`-M mac99,via=pmu -cpu G4`), all
+cases pass with the patch. Without it the sid map collision case hangs
+until the 120 s timeout and every other case passes:
+
+| Exits per iteration | Without | With |
+|---|---:|---:|
+| Mode switches: all / storage faults | 10.0 / 4 | 6.0 / 0 |
+| Segment register in another mode: all / storage faults | 6.1 / 2 | 5.0 / 1 |
+| BAT rewrites: all / storage / instruction faults | 98.5 / 21 / 50 | 33.1 / 4 / 2 |
+| User and supervisor segments: all / storage faults | 11.1 / 4 | 9.0 / 2 |
+
+Kernels with one part of the patch taken out each fail a case:
+
+| Taken out | Fails |
+|---|---|
+| VSID pool flush of the other modes' segments | host VSID pool wrap |
+| Segment write in map page | sid map collision (hangs) |
+| mtsr dropping the segment from the other modes | segment register in another mode, user and supervisor segments |
+| BAT flush at guest entry | BAT rewrites (with translation on) |
+| BAT flush after a change made in real mode | BAT rewrites (in real mode) |
+| r14 to r31 reloaded after an mfspr into them | mode switches |
+
+Exit counts carry over to the G4; nested timings do not. The patch has
+not yet run on the Quicksilver, so its effect on MacBench and on host CPU
+time is unmeasured.
+
 A machine state saved by QEMU under KVM restored in 12 seconds on the
 Quicksilver and the guest carried on. The launcher restores a state named
 `kvm` from `out/powerpc-lab/photoshop5/92kvm` when the build finds that
