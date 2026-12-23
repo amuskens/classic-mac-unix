@@ -388,6 +388,61 @@ static int zstore(uint8_t *z, const uint8_t *data, int len)
 	return n;
 }
 
+/* `count` object streams of 60000 bytes behind Flate, the first holding
+ * the page tree, each but the last naming its /Filter by an object held
+ * in the next. Is the file opened? The next stream is read while this one
+ * is, and each was once allowed what was left when it began: twenty of
+ * them held twenty times the allowance. */
+static int chained_object_streams(int count, long max_work)
+{
+	enum { EACH = 60000, MOST = 8 };
+	if (count > MOST) count = MOST;
+	size_t cap = (size_t)count * (EACH + 512) + 4096, n = 0, off[31] = { 0 };
+	uint8_t *d = malloc(cap), *data = malloc(EACH), *z = malloc(EACH + 16);
+	n += (size_t)snprintf((char *)d + n, cap - n, "%%PDF-1.5\n");
+	for (int k = 0; k < count; k++) {
+		char head[256], objs[200];
+		int first, a;
+		if (!k) {
+			int o2 = snprintf(objs, sizeof objs, "%s ", page_tree), o3 = o2 + snprintf(objs + o2, sizeof objs - o2, "%s ", pages);
+			snprintf(objs + o3, sizeof objs - o3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>");
+			first = snprintf(head, sizeof head, "1 0 2 %d 3 %d ", o2, o3);
+		} else {
+			snprintf(objs, sizeof objs, "/FlateDecode");
+			first = snprintf(head, sizeof head, "%d 0 ", 20 + k);
+		}
+		a = first + snprintf(head + first, sizeof head - first, "%s", objs);
+		memset(data, ' ', EACH);
+		memcpy(data, head, (size_t)a);
+		int zn = zstore(z, data, EACH);
+		off[10 + k] = n;
+		n += (size_t)snprintf((char *)d + n, cap - n, "%d 0 obj\n<< /Type /ObjStm /N %d /First %d /Length %d /Filter ", 10 + k, k ? 1 : 3, first, zn);
+		n += (size_t)(k < count - 1 ? snprintf((char *)d + n, cap - n, "%d 0 R", 21 + k) : snprintf((char *)d + n, cap - n, "/FlateDecode"));
+		n += (size_t)snprintf((char *)d + n, cap - n, " >>\nstream\n");
+		memcpy(d + n, z, (size_t)zn);
+		n += (size_t)zn;
+		n += (size_t)snprintf((char *)d + n, cap - n, "\nendstream\nendobj\n");
+	}
+	off[30] = n;
+	n += (size_t)snprintf((char *)d + n, cap - n, "30 0 obj\n<< /Type /XRef /Size 31 /W [1 4 1] /Root 1 0 R /Length 186 >>\nstream\n");
+	/* 1 to 3 are in stream 10; the filter's name 20+k is in stream 10+k */
+	for (int i = 0; i < 31; i++) {
+		int kind = i == 30 || (i >= 10 && i < 10 + count) ? 1 : (i >= 1 && i <= 3) || (i > 20 && i < 20 + count) ? 2 : 0;
+		uint32_t v = kind == 1 ? (uint32_t)off[i] : kind == 2 ? (i <= 3 ? 10 : (uint32_t)i - 10) : 0;
+		d[n++] = (uint8_t)kind, d[n++] = v >> 24, d[n++] = v >> 16, d[n++] = v >> 8, d[n++] = v;
+		d[n++] = i == 2 ? 1 : i == 3 ? 2 : 0;
+	}
+	n += (size_t)snprintf((char *)d + n, cap - n, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", (int)off[30]);
+	uint8_t *copy = malloc(n);
+	memcpy(copy, d, n);
+	const char *err = NULL;
+	Pdf *pdf = pdf_open(copy, n, max_work, &err);
+	int opened = pdf && pdf_pages(pdf) == 1;
+	pdf_close(pdf);
+	free(copy), free(d), free(data), free(z);
+	return opened;
+}
+
 /* A page of 100 x 100 whose contents are object 4, named `times` times:
  * data (the rows as stored, each with its filter byte) behind Flate and a
  * PNG predictor over rows of `columns` pixels of `colors` 16-bit
@@ -635,6 +690,9 @@ int main(int argc, char **argv)
 	refused();
 	damage();
 	nested_object_streams();
+	CHECK(chained_object_streams(3, 256L << 10), "three object streams in a chain, 180 KB of a 256 KB allowance: not opened");
+	CHECK(!chained_object_streams(8, 256L << 10), "eight object streams in a chain held 480 KB of a 256 KB allowance");
+	CHECK(chained_object_streams(8, 1L << 20), "eight object streams in a chain, 480 KB of 1 MB: not opened");
 	negative_object_numbers();
 	predictor_rows(100, RED);
 	predictor_rows(1000000, WHITE);

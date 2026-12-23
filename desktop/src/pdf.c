@@ -370,6 +370,12 @@ static ObjStm *objstm(Pdf *pdf, int num)
 	if (pdf->used >= pdf->max_work) return NULL;
 	uint8_t *buf = pdf_stream_all(pdf, &s, &n, pdf->max_work - pdf->used);
 	if (!buf) return NULL;
+	/* The object streams it needed were read meanwhile and count too:
+	 * a chain of them must not hold the allowance once each. */
+	if (pdf->used >= pdf->max_work || n > pdf->max_work - pdf->used) {
+		free(buf);
+		return NULL;
+	}
 	ObjStm *os = &pdf->os[at];
 	os->first = (size_t)v.num > n ? (int)n : v.num;
 	os->buf = buf;

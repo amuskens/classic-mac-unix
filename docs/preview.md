@@ -219,6 +219,8 @@ caller's allowance account for:
 | PICT packed rows | 256 unpacked bytes for each byte of the file, and 64 KiB |
 | PICT bitmaps | only the part inside the frame is drawn, and all bitmaps together may paint the frame once, 1024 pixels more for each byte of the file and 64 KiB more, and never over 16 times the frame |
 | PDF streams read whole (object streams, content) | the work allowance, which is at most 1 GiB |
+| PDF object streams kept | all of them together within the work allowance, also when one is read while another is (a stream whose `/Filter` is kept in the next); one that does not fit is not kept |
+| BMP run-length moves | the column stops at the row's end, however many moves to the right the file makes |
 | PDF predictor rows (`/Columns`, `/Colors`, `/BitsPerComponent`) | two row buffers of at most a quarter of the work allowance each; a stream that wants more is not read. The buffers grow as the stream's bytes arrive, and only what was read is gone over |
 | PDF object numbers | 0 to 1,999,999; others are ignored, also in an object stream found while rebuilding |
 | PDF table sections | 64 in a chain of `/Prev`; a table's `/XRefStm` is read only if it is a stream, so it cannot lead to a table again |
@@ -246,7 +248,9 @@ a PICT whose reader steps past the end, a PICT of 170 bytes that paints
 a million pixels four times, a JPEG with a restart interval and no data,
 progressive JPEGs of 20 and 100 scans and one whose first scan stops half
 way, TIFF offsets just below 4 GiB, an object stream whose length is kept
-in a second object stream, negative object numbers, a predictor row of
+in a second object stream, eight object streams that each need the next
+for their filter, a 67 MB run-length BMP that moves right 16 million
+times, negative object numbers, a predictor row of
 64 MB, a page that names a stream of 27 bytes with 2 MB predictor rows
 2000 times, a table that is its own `/XRefStm`, a Word file whose chain
 of small sectors leads to sector 0x3fffffff) and check what the decoder
