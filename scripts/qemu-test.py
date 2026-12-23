@@ -41,7 +41,7 @@ if a.disk:
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.disk), ovl], check=True)
     disk_args = ["-drive", f"file={ovl},format=qcow2,if=none,id=macdisk", "-device", "scsi-hd,drive=macdisk,scsi-id=0"]
 qemu = subprocess.Popen(
-    ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram),
+    ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram),
      "-kernel", a.kernel] + ([] if a.initrd == "none" else ["-initrd", a.initrd]) + [
      "-append", ("console=tty0 console=ttyS0 " + a.append).strip(),
      "-display", "none", "-serial", "stdio", "-g", "800x600x8",

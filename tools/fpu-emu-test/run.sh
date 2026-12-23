@@ -17,7 +17,7 @@ docker run --rm -v "$PWD":/src -w /src apple-linux-build bash -c '
     m68k-linux-gnu-objdump -d out/fpu-emu-sigill/fpu-emu-test | grep -A3 -E "<t_[a-z0-9]+>:" > out/fpu-emu-sigill/labels.txt || true
     rm -rf /tmp/r && mkdir -p /tmp/r/dev && cp out/fpu-emu-sigill/fpu-emu-test /tmp/r/init
     (cd /tmp/r && printf "init\ndev\n" | cpio -o -H newc --quiet) > out/fpu-emu-sigill/initrd.cpio'
-timeout 120 qemu-system-m68k -M q800 -m 32 -kernel "$KERNEL" \
+timeout 120 qemu-system-m68k -audio none -M q800 -m 32 -kernel "$KERNEL" \
     -initrd "$D/initrd.cpio" -append "console=ttyS0 fpu_emu_test rdinit=/init" \
     -display none -serial stdio -monitor none -no-reboot </dev/null > "$LOG" 2>&1 || true
 grep -E "fpu_emu_test|FPU|fpu-emu-test|not emulated| -> |Kernel panic|Oops" "$LOG" || true

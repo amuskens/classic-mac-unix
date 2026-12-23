@@ -27,7 +27,7 @@ docker run --rm -v "$PWD":/src -w /src apple-linux-build bash -c '
         tools/seccomp-cache-test/seccomp-cache-test.c
     rm -rf /tmp/r && mkdir -p /tmp/r/dev && cp out/seccomp-cache-test/seccomp-cache-test /tmp/r/init
     (cd /tmp/r && printf "init\ndev\n" | cpio -o -H newc --quiet) > out/seccomp-cache-test/initrd.cpio'
-timeout 600 qemu-system-m68k -M q800 -m 64 -kernel "$KERNEL" \
+timeout 600 qemu-system-m68k -audio none -M q800 -m 64 -kernel "$KERNEL" \
     -initrd "$D/initrd.cpio" -append "console=ttyS0 rdinit=/init $EXTRA" \
     -display none -serial stdio -monitor none -no-reboot </dev/null > "$LOG" 2>&1 || true
 grep -E "seccomp-cache-test|Kernel panic|Oops|BUG" "$LOG" || true

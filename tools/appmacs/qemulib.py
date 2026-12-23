@@ -18,7 +18,7 @@ class Qemu:
         self.mon = f"/tmp/appmacs-mon-{os.getpid()}.sock"
         if os.path.exists(self.mon):
             os.unlink(self.mon)
-        cmd = ["qemu-system-m68k", "-M", "q800", "-m", str(ram), "-kernel", kernel, "-initrd", initrd,
+        cmd = ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(ram), "-kernel", kernel, "-initrd", initrd,
                "-append", ("console=tty0 console=ttyS0 rootshell " + append).strip(),
                "-display", "none", "-serial", "stdio", "-g", "800x600x8",
                "-monitor", f"unix:{self.mon},server,nowait", "-nic", "user,model=dp83932"]
