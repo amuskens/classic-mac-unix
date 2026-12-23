@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "pic.h"
 
 static int failures;
@@ -253,6 +254,40 @@ static void hostile_pict(void)
 	b.n = len;
 	if (!decode(PIC_PICT, &b, 1 << 20, &s)) pic_free(&s.pic);
 
+	/* A frame one pixel wide and 2000 tall, and one bitmap row drawn 44
+	 * times into a destination 65535 wide over all of its height: only
+	 * the one column inside the frame is work. (Opcodes start at even
+	 * positions, so each odd row has a byte after it.) */
+	pict_head(&b, 0, 0, 2000, 1);
+	for (int i = 0; i < 44; i++) pict_bits(&b, 1, 8, 1, 0, -32768, 2000, 32767), fill(&b, 1, 0xff), fill(&b, 1, 0);
+	be16(&b, 0x00ff);
+	clock_t t0 = clock();
+	rc = decode(PIC_PICT, &b, 1 << 20, &s);
+	double took = (double)(clock() - t0) / CLOCKS_PER_SEC;
+	CHECK(!rc && !s.partial && s.pic.w == 1 && s.pic.h == 2000 && !s.pic.gray && ((uint16_t *)s.pic.px)[1999] == 0, "PICT: a stretched row");
+	CHECK(took < 0.5, "PICT: %d bytes took %.1f s of work outside the frame", (int)b.n, took);
+	pic_free(&s.pic);
+
+	/* The frame painted over 400 times by 15 KiB: it stops, and says the
+	 * picture is not whole. A few layers are an ordinary picture. */
+	for (int ops = 4; ops <= 400; ops *= 100) {
+		pict_head(&b, 0, 0, 64, 64);
+		for (int i = 0; i < ops; i++) pict_bits(&b, 1, 8, 8, 0, 0, 64, 64), fill(&b, 8, i & 1 ? 0 : 0xff);
+		be16(&b, 0x00ff);
+		rc = decode(PIC_PICT, &b, 1 << 20, &s);
+		if (ops == 4) CHECK(!rc && !s.partial && ((uint16_t *)s.pic.px)[0] == 0xffff, "PICT: four layers");
+		else CHECK(rc || s.partial, "PICT: %d layers were all painted", ops);
+		pic_free(&s.pic);
+	}
+
+	/* 30000 packed rows of no bytes at all, each to be cleared to 32767
+	 * bytes: 60 KiB that ask for a gigabyte of rows. */
+	pict_head(&b, 0, 0, 8, 8);
+	pict_bits(&b, 0x7fff, 8, 30000, 0, 0, 8, 8), fill(&b, 2 * 30000, 0);
+	be16(&b, 0x00ff);
+	rc = decode(PIC_PICT, &b, 1 << 20, &s);
+	CHECK(rc || s.partial, "PICT: 30000 empty rows were all unpacked");
+	pic_free(&s.pic);
 	free(b.d);
 }
 
@@ -265,14 +300,48 @@ static void hostile_jpeg(void)
 {
 	Buf b = { 0 };
 	PicSink s;
+	/* 30000 x 30000 in one component, a restart after every block and no
+	 * data: 31 bytes. Nothing of it can be decoded; before, each restart
+	 * forgot that the data had run out and 14 million blocks were. */
+	put(&b, (uint8_t[]){ 0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0x75, 0x30, 0x75, 0x30, 1, 1, 0x11, 0 }, 15);
+	put(&b, (uint8_t[]){ 0xff, 0xdd, 0, 4, 0, 1 }, 6);
+	jpeg_scan(&b, 0, 63, 0);
+	int rc = decode(PIC_JPEG, &b, 1 << 20, &s);
+	CHECK(rc || s.partial, "JPEG: %d bytes and no data decoded as %d x %d", (int)b.n, s.pic.w, s.pic.h);
+	pic_free(&s.pic);
+
 	/* Wider than a picture may be: refused where its size is read, also
 	 * when only the size is asked for. */
+	b.n = 0;
 	put(&b, (uint8_t[]){ 0xff, 0xd8, 0xff, 0xc2, 0, 11, 8, 0, 16, 0x75, 0x31, 1, 1, 0x11, 0 }, 15);
 	jpeg_scan(&b, 0, 0, 0), fill(&b, 64, 0);
-	int rc = decode(PIC_JPEG, &b, 1 << 20, &s);
+	rc = decode(PIC_JPEG, &b, 1 << 20, &s);
 	CHECK(rc && s.err && strstr(s.err, "size"), "JPEG 30001 wide: %s", rc ? s.err : "decoded");
 	s = (PicSink){ .probe = 1 };
 	CHECK(pic_decode(PIC_JPEG, b.d, b.n, 0, &s), "JPEG 30001 wide: probed as %d x %d", s.pic.full_w, s.pic.full_h);
+
+	/* A progressive picture of 16384 blocks. Each of its scans says in
+	 * two bytes "no more coefficients in the next 16384 blocks", which
+	 * is a walk over all of them. After a hundred of those a last scan
+	 * raises every block's first coefficient. The walks stop at 32 times
+	 * the picture, so that last scan is never read and the picture stays
+	 * the flat gray it was. */
+	for (int scans = 3; scans <= 100; scans += 97) {
+		b.n = 0;
+		put(&b, (uint8_t[]){ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0, 255 }, 8), fill(&b, 63, 1);
+		put(&b, (uint8_t[]){ 0xff, 0xc2, 0, 11, 8, 4, 0, 4, 0, 1, 1, 0x11, 0 }, 13);
+		/* One code of one bit: a run of 2^14 blocks, its length to follow. */
+		put(&b, (uint8_t[]){ 0xff, 0xc4, 0, 20, 0x10, 1 }, 6), fill(&b, 15, 0), fill(&b, 1, 0xe0);
+		for (int i = 0; i < scans; i++) jpeg_scan(&b, 1, 63, 0), fill(&b, 2, 0);
+		jpeg_scan(&b, 0, 0, 0x10), fill(&b, 2048, 0xfe);
+		put(&b, (uint8_t[]){ 0xff, 0xd9 }, 2);
+		rc = decode(PIC_JPEG, &b, 2 << 20, &s);
+		int v = !rc && s.pic.px && s.pic.gray && s.pic.w == 1024 ? s.pic.px[0] : -1;
+		/* A few scans are an ordinary picture, and all of it is read. */
+		if (scans == 3) CHECK(v == 160, "JPEG: three scans and a refinement give %d, not 160", v);
+		else CHECK(v == 128, "JPEG: %d scans over every block were all walked (%d)", scans, v);
+		pic_free(&s.pic);
+	}
 	free(b.d);
 }
 

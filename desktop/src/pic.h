@@ -10,7 +10,9 @@
  *
  * Every file is untrusted: decoders check each length and offset (with
  * bounds.h, where the arithmetic cannot wrap in 32 bits), and a damaged
- * file ends with what was decoded so far.
+ * file ends with what was decoded so far. So does one that asks for more
+ * work than its size accounts for (pic_jpeg.c, the PICT part of
+ * pic_formats.c).
  */
 #ifndef DESK_PIC_H
 #define DESK_PIC_H

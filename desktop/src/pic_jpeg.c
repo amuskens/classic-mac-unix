@@ -12,11 +12,20 @@
  *
  * Not supported: arithmetic coding, lossless and hierarchical modes, 12-bit
  * samples. Integer arithmetic only.
+ *
+ * Work is bounded by the picture, not by what the file asks for. A scan
+ * ends when its data has run out (64 bytes of nothing), and a restart
+ * marker that is not there does not start that count again. All the
+ * scans together may decode or pass over JPEG_PASSES times the picture's
+ * blocks; a progressive picture's usual ten scans are about five. Past
+ * that the scans that were read are shown.
  */
 #include <stdlib.h>
 #include <string.h>
 #include "bounds.h"
 #include "pic.h"
+
+enum { JPEG_PASSES = 32 };
 
 typedef struct {
 	uint8_t vals[256];
@@ -45,6 +54,7 @@ typedef struct {
 	Comp comp[4];
 	int ncomp, w, h, hmax, vmax, mcux, mcuy;
 	int progressive, restart, adobe, transform, turn;
+	uint32_t work;		/* blocks that may still be decoded */
 	int ss, se, ah, al, eobrun;
 	int bs;			/* samples a block side after reduction */
 	int outw, outh;
@@ -335,17 +345,21 @@ static void block_ac(J *j, Comp *c, int16_t *blk)
 	}
 }
 
-/* Between restart intervals: the bits end, a marker RSTn follows. */
+/* Between restart intervals: the bits end, a marker RSTn follows. Only
+ * a marker that is there shows that the data goes on: without one the
+ * count of missing bytes stands, or a restart after every block would
+ * decode a picture of any size from no data at all. */
 static void restart(J *j)
 {
 	j->bits = 0;
 	j->nbits = 0;
-	j->marker = j->starved = 0;
+	j->marker = 0;
 	j->eobrun = 0;
 	for (int i = 0; i < j->ncomp; i++) j->comp[i].pred = 0;
 	while (j->pos + 1 < j->n) {
 		if (j->d[j->pos] == 0xff && j->d[j->pos + 1] >= 0xd0 && j->d[j->pos + 1] <= 0xd7) {
 			j->pos += 2;
+			j->starved = 0;
 			return;
 		}
 		if (j->d[j->pos] == 0xff && j->d[j->pos + 1] != 0 && j->d[j->pos + 1] != 0xff) return;
@@ -457,10 +471,14 @@ static int scan_stream(J *j, PicSink *s)
 	uint8_t *row = malloc((size_t)j->outw * 3), *tmp = malloc((size_t)j->outw * 4);
 	int16_t blk[64];
 	int rc = row && tmp ? 0 : -1, count = 0;
+	uint32_t each = 0;	/* blocks in an MCU */
+	for (int i = 0; i < j->ncomp; i++) each += j->comp[i].h * j->comp[i].v;
 	for (int my = 0; my < j->mcuy && !rc; my++) {
 		for (int mx = 0; mx < j->mcux; mx++) {
 			if (j->restart && count && count % j->restart == 0) restart(j);
 			count++;
+			if (j->work < each) { rc = -1; break; }
+			j->work -= each;
 			for (int i = 0; i < j->ncomp; i++) {
 				Comp *c = &j->comp[i];
 				for (int by = 0; by < c->v; by++)
@@ -490,6 +508,8 @@ static int scan_buffered(J *j, const int *which, int ns)
 			for (int bx = 0; bx < c->rw; bx++) {
 				if (j->restart && count && count % j->restart == 0) restart(j);
 				count++;
+				if (!j->work) return -1;
+				j->work--;
 				int16_t *blk = c->coef + ((size_t)by * c->bw + bx) * 64;
 				if (!j->ss) block_dc(j, c, blk);
 				if (j->se) block_ac(j, c, blk);
@@ -497,10 +517,14 @@ static int scan_buffered(J *j, const int *which, int ns)
 			}
 		return 0;
 	}
+	uint32_t each = 0;
+	for (int i = 0; i < ns; i++) each += j->comp[which[i]].h * j->comp[which[i]].v;
 	for (int my = 0; my < j->mcuy; my++)
 		for (int mx = 0; mx < j->mcux; mx++) {
 			if (j->restart && count && count % j->restart == 0) restart(j);
 			count++;
+			if (j->work < each) return -1;
+			j->work -= each;
 			for (int i = 0; i < ns; i++) {
 				Comp *c = &j->comp[which[i]];
 				for (int by = 0; by < c->v; by++)
@@ -643,13 +667,17 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 			}
 			j->mcux = (j->w + 8 * j->hmax - 1) / (8 * j->hmax);
 			j->mcuy = (j->h + 8 * j->vmax - 1) / (8 * j->vmax);
+			uint64_t blocks = 0;
 			for (int i = 0; i < j->ncomp; i++) {
 				Comp *c = &j->comp[i];
 				c->bw = j->mcux * c->h;
 				c->bh = j->mcuy * c->v;
 				c->rw = ((j->w * c->h + j->hmax - 1) / j->hmax + 7) / 8;
 				c->rh = ((j->h * c->v + j->vmax - 1) / j->vmax + 7) / 8;
+				blocks += (uint64_t)c->bw * c->bh;
 			}
+			blocks = blocks * JPEG_PASSES + 4096;
+			j->work = blocks > UINT32_MAX ? UINT32_MAX : (uint32_t)blocks;
 			s->pic.turn = j->turn;
 			if (pic_size(s, j->w, j->h)) goto done;
 			if (j->transform < 0)

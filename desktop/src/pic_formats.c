@@ -643,11 +643,21 @@ int tiff_decode(const uint8_t *d, size_t n, int page, PicSink *s)
  * QuickDraw, appendix A). The bitmaps and pixel maps are shown, which is
  * what screen shots and scanned or painted pictures consist of. Lines,
  * shapes and text are passed over, and so are QuickTime-compressed images.
+ *
+ * A picture may ask for no more work than its size accounts for. Packed
+ * rows may unpack to 256 bytes for each byte of the file (PackBits itself
+ * gives at most 128; a row that stops short is filled out, which costs the
+ * file nothing), and the bitmaps together may paint the frame 16 times
+ * over. Past either, decoding stops and what was painted is shown as a
+ * damaged picture.
  */
+enum { PICT_UNPACK = 256, PICT_LAYERS = 16, PICT_SLACK = 65536 };
+
 typedef struct {
 	const uint8_t *d;
 	size_t n, pos;
 	int bad;
+	uint64_t unpack;	/* bytes that packed rows may still unpack to */
 } Rd;
 
 /* Are k more bytes there? The position never passes the end: once it
@@ -771,7 +781,8 @@ static int pict_row(Rd *r, const Pix *x, const Layout *l, uint8_t *raw)
 		return 0;
 	}
 	size_t k = x->rowbytes > 250 ? r16(r) : r8(r);
-	if (!have(r, k)) return -1;
+	if (!have(r, k) || r->unpack < l->raw) return -1;
+	r->unpack -= l->raw;
 	size_t got = unpackbits(r->d + r->pos, k, raw, l->raw, l->unit);
 	r->pos += k;
 	if (got < l->raw) memset(raw + got, 0, l->raw - got);
@@ -785,6 +796,7 @@ typedef struct {
 	uint16_t *px;
 	QRect frame;
 	int w, h, drawn;
+	uint64_t paint;		/* pixels that may still be painted */
 } Canvas;
 
 /* BitsRect, BitsRgn, PackBitsRect, PackBitsRgn, DirectBitsRect, DirectBitsRgn */
@@ -820,20 +832,27 @@ static int pict_bits(Rd *r, unsigned op, int version, Canvas *cv)
 	int sw = src.r - src.l, sh = src.b - src.t, dw = dst.r - dst.l, dh = dst.b - dst.t;
 	/* A one-bit bitmap drawn with srcOr and its kin paints only its ink. */
 	int ink_only = !x->pixmap && (mode == 1 || mode == 2 || mode == 3);
+	/* Where the destination lies on the canvas. Only that part of it is
+	 * walked: the rectangle is the file's and may be 65535 a side. */
+	int ox = dst.l - cv->frame.l, oy = dst.t - cv->frame.t;
+	int tx0 = ox < 0 ? -ox : 0, tx1 = dw < cv->w - ox ? dw : cv->w - ox;
 	rc = 0;
 	for (int y = 0; y < h; y++) {
 		if (pict_row(r, x, &l, raw)) { rc = -1; break; }
 		int sy = y + x->bounds.t - src.t;
-		if (sy < 0 || sy >= sh || sw <= 0 || dw <= 0 || dh <= 0) continue;
+		if (sy < 0 || sy >= sh || sw <= 0 || dw <= 0 || dh <= 0 || tx0 >= tx1) continue;
 		/* The rows of the destination this source row covers. */
 		int y0 = (int)((long long)sy * dh / sh), y1 = (int)((long long)(sy + 1) * dh / sh);
+		if (y0 < -oy) y0 = -oy;
+		if (y1 > cv->h - oy) y1 = cv->h - oy;
+		if (y0 >= y1) continue;
+		uint64_t cost = (uint64_t)(y1 - y0) * (tx1 - tx0);
+		if (cost > cv->paint) { rc = -1; break; }
+		cv->paint -= cost;
 		for (int ty = y0; ty < y1; ty++) {
-			int cy = dst.t + ty - cv->frame.t;
-			if (cy < 0 || cy >= cv->h) continue;
-			uint16_t *o = cv->px + (size_t)cy * cv->w;
-			for (int tx = 0; tx < dw; tx++) {
-				int cx = dst.l + tx - cv->frame.l;
-				if (cx < 0 || cx >= cv->w) continue;
+			uint16_t *o = cv->px + (size_t)(oy + ty) * cv->w;
+			for (int tx = tx0; tx < tx1; tx++) {
+				int cx = ox + tx;
 				int px = (dw == sw ? tx : (int)((long long)tx * sw / dw)) + src.l - x->bounds.l;
 				if (px < 0 || px >= w) continue;
 				switch (l.kind) {
@@ -924,7 +943,7 @@ static int op_size(unsigned o, int version)
 
 int pict_decode(const uint8_t *d, size_t n, PicSink *s)
 {
-	Rd r = { d, n, 0, 0 };
+	Rd r = { d, n, 0, 0, (uint64_t)n * PICT_UNPACK + PICT_SLACK };
 	/* With or without the 512 bytes a picture file starts with. */
 	if (n >= 526 && ((d[522] == 0 && d[523] == 0x11) || (d[522] == 0x11 && d[523] == 1))) r.pos = 512;
 	else if (!(n >= 14 && ((d[10] == 0 && d[11] == 0x11) || (d[10] == 0x11 && d[11] == 1)))) r.pos = n > 512 ? 512 : 0;
@@ -938,7 +957,7 @@ int pict_decode(const uint8_t *d, size_t n, PicSink *s)
 		/* The extended header gives the frame at the picture's own
 		 * resolution, which is what the bitmaps are placed in. */
 		if (have(&r, 26) && pic_be16(d + r.pos) == 0x0c00 && pic_be16(d + r.pos + 2) == 0xfffe) {
-			Rd h = { d, n, r.pos + 14, 0 };
+			Rd h = { d, n, r.pos + 14, 0, 0 };
 			QRect q = rd_rect(&h);
 			if (q.r > q.l && q.b > q.t) cv.frame = q;
 		}
@@ -958,6 +977,7 @@ int pict_decode(const uint8_t *d, size_t n, PicSink *s)
 	size_t held;
 	if (!(cv.px = (uint16_t *)hold(s, cv.w, cv.h, 2, &held))) return -1;
 	memset(cv.px, 0xff, held);
+	cv.paint = (uint64_t)cv.w * cv.h * PICT_LAYERS + PICT_SLACK;
 	int rc = 0;
 	for (long ops = 0; ops < 4000000 && !r.bad; ops++) {
 		unsigned o;
