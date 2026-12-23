@@ -291,7 +291,7 @@ static inline unsigned tag_flags(int tag) { return tag < T_OTHER ? tags[tag - 1]
 
 /* -------------------------------------------------------------- parser */
 
-enum { STACK = 200, LISTS = 12, ATTRS = 24, CAPTURE = 600, MAX_IMAGES = 64, MAX_ANCHORS = 3000, MAX_INDENT = 60 };
+enum { STACK = 200, OVER = 64, LISTS = 12, ATTRS = 24, CAPTURE = 600, MAX_IMAGES = 64, MAX_ANCHORS = 3000, MAX_INDENT = 60 };
 enum { LIST_NONE, LIST_UL, LIST_OL };
 
 typedef struct {
@@ -355,9 +355,11 @@ typedef struct {
 	uint8_t nprev[STACK + 1];
 	uint16_t nsib[STACK + 1];	/* elements so far at each depth */
 	int depth, overflow;
+	uint16_t over[OVER];	/* the first elements opened with the stack full */
 	CssCascade css;
 	CssSheet *own[16];	/* the page's own <style> sheets */
 	int n_own;
+	long own_left;		/* bytes they may still take, all together */
 	int page_bg;		/* <html> or <body> has chosen the page's background */
 	int page_file;		/* the page is a file of this computer */
 	uint8_t text_ink, link_ink;
@@ -665,7 +667,17 @@ static void sibling(Parser *P, int level, const CssNode *n)
 	if (P->nsib[level] < 65535) P->nsib[level]++;
 }
 
-static void push(Parser *P, int tag, const CssNode *node, int after)
+/* An element opened with the stack full is only counted, and the first
+ * few remembered, so that their end tags can be told from the end of an
+ * element on the stack. */
+static void push_over(Parser *P, int tag)
+{
+	if (P->overflow < OVER) P->over[P->overflow] = (uint16_t)tag;
+	P->overflow++;
+}
+
+/* 0 if there is no room: the element is only counted. */
+static int push(Parser *P, int tag, const CssNode *node, int after)
 {
 	if (P->depth < STACK) {
 		P->nprev[P->depth + 1] = 0;
@@ -693,7 +705,10 @@ static void push(Parser *P, int tag, const CssNode *node, int after)
 			P->nodes[P->depth].tag = (uint16_t)tag;
 		}
 		P->depth++;
-	} else P->overflow++;
+		return 1;
+	}
+	push_over(P, tag);
+	return 0;
 }
 
 /* What the end of an element leaves behind, once its state is undone.
@@ -1417,7 +1432,7 @@ static void start_tag(Parser *P, int tag)
 		else return;
 	}
 	if (P->overflow && !(flags & TF_VOID)) {
-		P->overflow++;
+		push_over(P, tag);
 		return;
 	}
 	/* What does not belong in <head> ends it. */
@@ -1573,14 +1588,16 @@ static void start_tag(Parser *P, int tag)
 		begin_capture(P, T_BUTTON);
 		return;
 	}
-	push(P, tag, &node, after);
+	int pushed = push(P, tag, &node, after);
 	defaults(P, tag);
 	presentation(P, tag, flags);
 	if (cs.set) css_apply(P, tag, &cs, block || tag == T_TD || tag == T_TH || tag == T_TR);
 	switch (tag) {
 	case T_TABLE: {
-		/* the frame, for web_layout.c to set the cells in columns */
-		WebItem *it = P->tables < 32 ? add_item(P, WI_TABLE) : NULL;
+		/* the frame, for web_layout.c to set the cells in columns; not
+		 * for a table too deep to be on the stack, whose end would not
+		 * be seen */
+		WebItem *it = pushed && P->tables < 32 ? add_item(P, WI_TABLE) : NULL;
 		if (it) {
 			it->ref = width_attr(P);
 			int pad = attr_int(P, "cellpadding"), border = attr_int(P, "border");
@@ -1664,16 +1681,29 @@ static void end_tag(Parser *P, int tag)
 		if (tag != T_SELECT) return;
 	}
 	if (tag == T_BODY || tag == T_HTML) return;
-	if (P->overflow) {
+	unsigned flags = tag_flags(tag);
+	int i;
+	if (P->overflow > OVER) {
 		P->overflow--;
 		return;
+	}
+	if (P->overflow) {
+		/* The end of one of the elements opened with the stack full, and
+		 * of those opened in it; or of an element on the stack, which
+		 * ends them all (a </table> after cells whose ends are left out). */
+		for (i = P->overflow; i > 0 && P->over[i - 1] != tag; i--) {}
+		if (i > 0) {
+			P->overflow = i - 1;
+			return;
+		}
+		if (tag == T_BR || find(P, tag, flags & TF_TABLE ? NULL : stop_cell) < 0) return;
+		P->overflow = 0;
 	}
 	if (tag == T_BR) {
 		hard_break(P);
 		return;
 	}
-	unsigned flags = tag_flags(tag);
-	int i = find(P, tag, flags & TF_TABLE ? NULL : stop_cell);
+	i = find(P, tag, flags & TF_TABLE ? NULL : stop_cell);
 	if (i < 0) {
 		/* </p> with no <p> still parts two paragraphs. */
 		if (tag == T_P) brk(P, 8);
@@ -1765,12 +1795,18 @@ static const unsigned char *read_attrs(Parser *P, const unsigned char *p, int ke
 
 /* ------------------------------------------------------- style sheets */
 
+/* May the page have the sheet at url? A page from the network may not
+ * read the computer's files, not even one an earlier page left in the
+ * cache: what it hides would tell the network what is in it. */
+static int may_use(const Parser *P, const char *url)
+{
+	int scheme = web_url_scheme(url);
+	return scheme == WEB_HTTP || scheme == WEB_HTTPS || (scheme == WEB_FILE && P->page_file);
+}
+
 static void add_need(Parser *P, const char *url)
 {
 	WebDoc *d = P->d;
-	/* A page from the network may not read the computer's files. */
-	int scheme = web_url_scheme(url);
-	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && !(scheme == WEB_FILE && P->page_file)) return;
 	for (int i = 0; i < d->n_need; i++)
 		if (!strcmp(web_str(d, d->need[i]), url)) return;
 	if (d->n_need < (int)(sizeof d->need / sizeof d->need[0])) {
@@ -1790,6 +1826,7 @@ static void use(Parser *P, const CssSheet *s)
 static void use_imports(Parser *P, WebStyles *ws, const CssSheet *s, int depth);
 static void use_sheet(Parser *P, WebStyles *ws, const char *url, int depth)
 {
+	if (!may_use(P, url)) return;
 	CssSheet *s = ws ? web_styles_find(ws, url) : NULL;
 	if (!s) {
 		if (ws) add_need(P, url);
@@ -1813,7 +1850,7 @@ static int media_ok(Parser *P)
 	const Attr *a = attr(P, "media");
 	if (!a) return 1;
 	attr_text(P, a, m, sizeof m, 0);
-	return css_media_ok(m, P->css.width);
+	return css_media_ok(m, P->css.width, &P->css.width_lo, &P->css.width_hi);
 }
 
 /* The sheets of the page, in its order, before any of it is read: a
@@ -1852,9 +1889,11 @@ static void scan_sheets(Parser *P, WebStyles *ws)
 			       !(end - e > (long)nn + 2 && e[1] == '/' && !strncasecmp((const char *)e + 2, name, nn)))
 				e++;
 			if (!e) e = end;
-			if (!strcmp(name, "style") && media_ok(P) && P->n_own < (int)(sizeof P->own / sizeof P->own[0]) && !(ws && ws->off)) {
-				CssSheet *s = css_parse(d->base, (const char *)body, (size_t)(e - body), d->max / 4);
+			if (!strcmp(name, "style") && !(ws && ws->off) && media_ok(P) && P->n_own < (int)(sizeof P->own / sizeof P->own[0]) &&
+			    P->own_left >= 4096) {
+				CssSheet *s = css_parse(d->base, (const char *)body, (size_t)(e - body), P->own_left);
 				if (s) {
+					P->own_left -= css_bytes(s);
 					P->own[P->n_own++] = s;
 					use_imports(P, ws, s, 0);
 					use(P, s);
@@ -1875,7 +1914,7 @@ static void scan_sheets(Parser *P, WebStyles *ws)
 			char rel[64];
 			attr_text(P, attr(P, "rel"), rel, sizeof rel, 0);
 			for (char *r = rel; *r; r++) *r = (char)tolower((unsigned char)*r);
-			if (strstr(rel, "stylesheet") && !strstr(rel, "alternate") && media_ok(P) && !(ws && ws->off))
+			if (strstr(rel, "stylesheet") && !strstr(rel, "alternate") && !(ws && ws->off) && media_ok(P))
 				use_sheet(P, ws, url, 0);
 			continue;
 		}
@@ -1899,6 +1938,8 @@ static void scan_sheets(Parser *P, WebStyles *ws)
 	P->n_attrs = 0;
 	if (P->css.n) css_cascade_ready(&P->css);
 	d->sheets = P->css.n;
+	d->width_lo = P->css.width_lo;
+	d->width_hi = P->css.width_hi;
 }
 
 /* ------------------------------------------------------------ the page */
@@ -2085,6 +2126,11 @@ static int parse(WebDoc *d, const char *url, const char *type, const char *body,
 	P->text_ink = C_BLACK;
 	P->link_ink = C_BLUE;
 	P->css.width = ws && ws->width > 0 ? ws->width : 600;
+	d->width_lo = P->css.width_lo = 0;
+	d->width_hi = P->css.width_hi = CSS_WIDE;
+	/* The page's own sheets, all of them: they are read whole before
+	 * the page and dropped after it. */
+	P->own_left = d->max / 4;
 	P->page_file = web_url_scheme(url) == WEB_FILE;
 	P->run = P->select = P->control = -1;
 	P->line_start = 1;

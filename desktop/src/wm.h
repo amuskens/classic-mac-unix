@@ -22,6 +22,16 @@ enum { WK_CLIENT, WK_NOTE, WK_ABOUT, WK_TCPIP, WK_DISPLAY, WK_AUDIO, WK_BOX, WK_
 enum { WM_VISIBLE, WM_STARTING, WM_CLOSING, WM_HIDDEN, WM_PRELOADING };
 #define WM_BOOT_MAC 0x400 /* internal only, never accepted from a client */
 
+/* A zoomable client window: DESK_WF_ZOOM, optionally DESK_WF_GROW, and at
+ * most one of the Finder, Terminal and Expedition roles. Nothing else may
+ * come with it: such a window keeps all its flags, so the list is closed. */
+static inline int wm_zoom_flags(unsigned flags)
+{
+	unsigned role = flags & ~(unsigned)(DESK_WF_ZOOM | DESK_WF_GROW);
+	return (flags & DESK_WF_ZOOM) &&
+	       (!role || role == DESK_WF_FINDER || role == DESK_WF_TERMINAL || role == DESK_WF_BROWSER);
+}
+
 typedef struct Win {
 	Rect origin; /* launch icon */
 	int id;

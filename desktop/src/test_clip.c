@@ -1,7 +1,9 @@
 /*
  * test_clip.c - host test of the session clipboard's rules (clip.c):
  * malformed and oversized messages, unknown types, a Mac in the background,
- * the grace period, the rate limit, who may read it, and who is sent it.
+ * the grace period, the rate limit, who may read it, and who is sent it;
+ * and what a client that restricted its connection may still ask
+ * (restrict.h).
  *   make -C desktop test
  */
 #include <errno.h>
@@ -9,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "clip.h"
+#include "restrict.h"
 
 static int fails, checks;
 #define CHECK(cond, what) do { checks++; if (!(cond)) { fails++; printf("FAIL %s (line %d)\n", what, __LINE__); } } while (0)
@@ -117,8 +120,8 @@ int main(void)
 	CHECK(!clip_activate(&mac1), "source not sent its own clipboard");
 	/* a Mac in the background reads nothing: it is sent the clipboard only
 	 * when it comes to the front, once per generation */
-	CHECK(!clip_may_read(&mac2), "a Mac may not read");
-	CHECK(clip_may_read(&lin), "a Linux client may read");
+	CHECK(!clip_may_read(&mac2, 0) && !clip_may_read(&mac2, 1), "a Mac may not read");
+	CHECK(clip_may_read(&lin, 0), "a Linux client may read");
 	CHECK(clip_activate(&mac2), "Mac 2 sent the clipboard on activation");
 	CHECK(!clip_activate(&mac2), "not twice");
 	clip_unsent(&mac2);
@@ -176,6 +179,100 @@ int main(void)
 	CHECK(clip_set(&lin, msg, n, 0, now) == 0, "empty clipboard accepted");
 	clip_message(&len);
 	CHECK(len == sizeof(struct desk_clip) && clip_bytes() == 0, "empty clipboard stored");
+
+	/* A client that restricted its connection (Expedition). In the
+	 * background it neither reads nor sets: */
+	ClipPeer web = { .confined = 1 };
+	now += 5000;
+	t[0] = DESK_CLIP_TEXT; l[0] = 9;
+	n = build(1, t, l);
+	g = clip_generation();
+	CHECK(!clip_may_read(&web, 0), "a confined client in the background may not read");
+	CHECK(clip_set(&web, msg, n, 0, now) == EPERM && clip_generation() == g, "nor set");
+	/* in front, but the user has done nothing in it (it opened the window itself) */
+	CHECK(!clip_may_read(&web, 1), "in front without the user's key or click it may not read");
+	CHECK(clip_set(&web, msg, n, 1, now) == EPERM, "nor set");
+	/* the user presses Command-V or Command-C there */
+	clip_used(&web);
+	CHECK(clip_may_read(&web, 1), "in front and used, it may read");
+	CHECK(!clip_may_read(&web, 0), "used, but another client's window is in front: it may not");
+	CHECK(clip_set(&web, msg, n, 1, now) == 0 && clip_generation() == g + 1, "in front and used, it sets plain text");
+	/* plain text only: nothing of its making is read as a picture or as styles */
+	t[0] = DESK_CLIP_PICT; l[0] = 40;
+	n = build(1, t, l);
+	CHECK(clip_set(&web, msg, n, 1, now + 1) == EPROTONOSUPPORT, "a picture from a confined client is refused");
+	t[0] = DESK_CLIP_TEXT; l[0] = 5; t[1] = DESK_CLIP_STYL; l[1] = 22;
+	n = build(2, t, l);
+	CHECK(clip_set(&web, msg, n, 1, now + 2) == EPROTONOSUPPORT, "text with styles from a confined client is refused");
+	n = build(0, t, l);
+	CHECK(clip_set(&web, msg, n, 1, now + 3) == EPROTONOSUPPORT, "it may not empty the clipboard either");
+	CHECK(clip_generation() == g + 1, "the refused sets changed nothing");
+	/* its window loses the front: no more reading, at once */
+	clip_deactivate(&web, now + 10);
+	CHECK(!clip_may_read(&web, 0) && !clip_may_read(&web, 1), "after losing the front it may not read");
+	/* the user comes back to it: not before a key or a click */
+	clip_activate(&web);
+	CHECK(!clip_may_read(&web, 1), "back in front, not yet used: it may not read");
+	CHECK(!clip_activate(&web), "it is not sent the clipboard: it cannot ask for that");
+
+	/* What a restricted connection may send at all. */
+	static const unsigned may[] = { DESK_NEW_WINDOW, DESK_DAMAGE, DESK_TITLE, DESK_DESTROY, DESK_EDIT,
+					DESK_CLIP_SET, DESK_CLIP_GET, DESK_RESTRICT };
+	int allowed = 0;
+	for (unsigned type = 0; type < 256; type++) {
+		int listed = 0;
+		for (unsigned i = 0; i < sizeof may / sizeof may[0]; i++) listed |= may[i] == type;
+		allowed += desk_restrict_may(type) != 0;
+		if (!listed) CHECK(!desk_restrict_may(type), "a message that is not listed is refused");
+	}
+	CHECK(allowed == sizeof may / sizeof may[0], "the listed messages are allowed");
+	CHECK(!desk_restrict_may(DESK_OPEN) && !desk_restrict_may(DESK_SHAPE) && !desk_restrict_may(DESK_PREVIEW) &&
+	      !desk_restrict_may(DESK_SELECT) && !desk_restrict_may(DESK_HELLO) && !desk_restrict_may(DESK_PALETTE) &&
+	      !desk_restrict_may(DESK_CLIP_WANT) && !desk_restrict_may(DESK_BOX_SETTINGS) && !desk_restrict_may(DESK_BOX_ROUTE) &&
+	      !desk_restrict_may(DESK_PANEL_OPEN) && !desk_restrict_may(DESK_PANEL_ITEM) && !desk_restrict_may(DESK_DOCK_ITEM) &&
+	      !desk_restrict_may(DESK_DOCK_PIN) && !desk_restrict_may(DESK_RECENT_ITEM) && !desk_restrict_may(DESK_FILE_ASK) &&
+	      !desk_restrict_may(DESK_FILE_CANCEL) && !desk_restrict_may(DESK_FILE_LAYOUT) && !desk_restrict_may(DESK_SYNC_WANT) &&
+	      !desk_restrict_may(DESK_DIRECT_STATE) && !desk_restrict_may(DESK_PCM) && !desk_restrict_may(DESK_BUSY) &&
+	      !desk_restrict_may(DESK_CONTEXT) && !desk_restrict_may(DESK_DRAG_IMAGE),
+	      "opening documents, shapes, panels, the Dock, dialogs and direct drawing are refused");
+	/* its one window: framed, drawn by damage messages */
+	CHECK(desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW, 0), "a zoomable window is allowed");
+	CHECK(desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER, 0),
+	      "Expedition's window, which belongs to its Dock tile, is allowed");
+	CHECK(DESK_RESTRICT_FLAGS == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL | DESK_WF_BROWSER),
+	      "and no flag beyond those four");
+	CHECK(!desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER | DESK_WF_FINDER, 0) &&
+	      !desk_restrict_window(DESK_WF_BROWSER | DESK_WF_RAW, 0) && !desk_restrict_window(DESK_WF_BROWSER | DESK_WF_POLL, 0) &&
+	      !desk_restrict_window(DESK_WF_BROWSER | DESK_WF_NOCLOSE, 0) && !desk_restrict_window(DESK_WF_BROWSER | DESK_WF_APP, 0) &&
+	      !desk_restrict_window(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_SPACE, 0),
+	      "the browser role brings no other flag with it");
+	CHECK(!desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER, 1), "a second browser window is not allowed");
+	CHECK(desk_restrict_window(0, 0) && desk_restrict_window(DESK_WF_ZOOM | DESK_WF_TERMINAL, 0), "a plain and a terminal window too");
+	CHECK(!desk_restrict_window(DESK_WF_ZOOM | DESK_WF_GROW, 1), "a second window is not");
+	CHECK(!desk_restrict_window(DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW, 0), "an app Mac's frameless window is not");
+	CHECK(!desk_restrict_window(DESK_WF_RAW, 0) && !desk_restrict_window(DESK_WF_POLL, 0) &&
+	      !desk_restrict_window(DESK_WF_NOCLOSE, 0), "raw input, polling and a window without a close box are not");
+	CHECK(!desk_restrict_window(DESK_WF_FINDER | DESK_WF_DESKTOP | DESK_WF_NOCLOSE, 0) &&
+	      !desk_restrict_window(DESK_WF_ZOOM | DESK_WF_FINDER, 0), "the desktop and Finder's windows are not");
+	CHECK(!desk_restrict_window(DESK_WF_SPACE | DESK_WF_RAW | DESK_WF_POLL, 0) &&
+	      !desk_restrict_window(DESK_WF_ZOOM | DESK_WF_FBSTRIDE, 0) && !desk_restrict_window(0x80000000u, 0),
+	      "a Space of its own, the frame buffer's rows and unknown flags are not");
+	/* Refused once too often, the connection is closed: the log of the
+	 * refusals has an end. */
+	CHECK(!desk_restrict_drop(0) && !desk_restrict_drop(1) && !desk_restrict_drop(DESK_RESTRICT_REFUSALS - 1),
+	      "a few refused messages do not close the connection");
+	CHECK(desk_restrict_drop(DESK_RESTRICT_REFUSALS) && desk_restrict_drop(DESK_RESTRICT_REFUSALS + 1) &&
+	      desk_restrict_drop(0xffffffffu), "the next one does, and every one after");
+	CHECK(DESK_RESTRICT_REFUSALS >= 2 && DESK_RESTRICT_REFUSALS <= 16, "the log gets a handful of lines from one client");
+	/* The clipboard's refusals do not close it; their log thins out. */
+	unsigned lines = 0, last = 0;
+	for (unsigned k = 1; k <= 2000000; k++)
+		if (desk_restrict_logs(k)) lines++, last = k;
+	CHECK(lines == 10 && last == 1000000, "two million refusals of the clipboard are ten lines, the last at the millionth");
+	CHECK(desk_restrict_logs(1) && desk_restrict_logs(5) && !desk_restrict_logs(6) && !desk_restrict_logs(99) &&
+	      desk_restrict_logs(100) && !desk_restrict_logs(101) && !desk_restrict_logs(200) && desk_restrict_logs(1000) &&
+	      !desk_restrict_logs(0xffffffffu) && desk_restrict_logs(1000000000u) && !desk_restrict_logs(4000000000u),
+	      "the first five, then each power of ten from the hundredth");
 
 	printf("test_clip: %d checks, %d failures\n", checks, fails);
 	return fails != 0;

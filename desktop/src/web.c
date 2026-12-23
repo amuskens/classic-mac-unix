@@ -5,6 +5,7 @@
  * so that the tests can drive it without a network or a desktop.
  */
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,22 +138,37 @@ static WebMarks marks(const Web *w)
 }
 
 /* Invert the text between two offsets where it is in view: the
- * selection is drawn so, and changes to it by inverting the difference. */
+ * selection is drawn so, and changes to it by inverting the difference.
+ * Every piece in view must be inverted, or a change drawn as a
+ * difference would not match the window drawn afresh: a strip of the
+ * view with more pieces than r holds is done in two halves, each
+ * inverted only inside itself so that a piece in both is done once. */
+enum { INVERT_MAX = 128 };
 static Rect invert_text(const Web *w, Surface *s, uint32_t from, uint32_t to, Rect clip)
 {
-	Rect a = content(w), c = rect_isect(a, clip), box = rect_make(0, 0, 0, 0), r[400];
+	Rect a = content(w), c = rect_isect(a, clip), box = rect_make(0, 0, 0, 0), r[INVERT_MAX];
 	if (from > to) {
 		uint32_t t = from;
 		from = to;
 		to = t;
 	}
 	if (!s || from == to || rect_empty(c)) return box;
-	int n = web_layout_range(&w->lay, &w->doc, from, to, c.y0 - a.y0 + w->sy, c.y1 - a.y0 + w->sy, r, 400);
-	for (int i = 0; i < n; i++) {
-		Rect p = rect_isect(c, rect_make(a.x0 + r[i].x0, a.y0 + r[i].y0 - w->sy, r[i].x1 - r[i].x0, r[i].y1 - r[i].y0));
-		if (rect_empty(p)) continue;
-		gfx_invert(s, p);
-		box = rect_empty(box) ? p : rect_union(box, p);
+	for (int y = c.y0, h = c.y1 - c.y0; y < c.y1;) {
+		if (h > c.y1 - y) h = c.y1 - y;
+		int n = web_layout_range(&w->lay, &w->doc, from, to, y - a.y0 + w->sy, y + h - a.y0 + w->sy, r, INVERT_MAX);
+		if (n == INVERT_MAX && h > 1) {
+			h /= 2;
+			continue;
+		}
+		Rect band = rect_make(c.x0, y, c.x1 - c.x0, h);
+		for (int i = 0; i < n; i++) {
+			Rect p = rect_isect(band, rect_make(a.x0 + r[i].x0, a.y0 + r[i].y0 - w->sy, r[i].x1 - r[i].x0, r[i].y1 - r[i].y0));
+			if (rect_empty(p)) continue;
+			gfx_invert(s, p);
+			box = rect_empty(box) ? p : rect_union(box, p);
+		}
+		y += h;
+		h = c.y1 - y;
 	}
 	return box;
 }
@@ -295,6 +311,8 @@ static void scroll_to_fragment(Web *w, const char *url)
 		}
 }
 
+static long pic_bytes(const Pic *p) { return p->px ? (long)p->w * p->h * (p->gray ? 1 : 2) : 0; }
+
 static int decode_image(Web *w, int image, const uint8_t *data, size_t n)
 {
 	WebImage *im = &w->doc.images[image];
@@ -312,7 +330,7 @@ static int decode_image(Web *w, int image, const uint8_t *data, size_t n)
 	}
 	im->pic = sink.pic;
 	im->state = WIMG_OK;
-	w->pic_bytes += (long)im->pic.w * im->pic.h * (im->pic.gray ? 1 : 2);
+	w->pic_bytes += pic_bytes(&im->pic);
 	return 0;
 }
 
@@ -460,31 +478,66 @@ static unsigned mark_hash(const char *s, size_t n)
 	return h & 0xffffff;
 }
 
-/* The bookmarks as a list: with links to remove them, or not. */
-static size_t mark_list(const Web *w, char *out, size_t size, int remove)
+/* A page of Expedition's own being made: it grows as text is added,
+ * and p is NULL once memory has run out. */
+typedef struct {
+	char *p;
+	size_t n, cap;
+} PageText;
+
+static void page_start(PageText *b)
 {
-	size_t k = 0;
+	b->n = 0;
+	b->cap = 4096;
+	b->p = malloc(b->cap);
+	if (b->p) b->p[0] = 0;
+}
+
+static void page_add(PageText *b, const char *fmt, ...)
+{
+	while (b->p) {
+		va_list ap;
+		va_start(ap, fmt);
+		int m = vsnprintf(b->p + b->n, b->cap - b->n, fmt, ap);
+		va_end(ap);
+		if (m < 0) return;
+		if (b->n + (size_t)m < b->cap) {
+			b->n += (size_t)m;
+			return;
+		}
+		size_t cap = b->cap * 2;
+		while (cap <= b->n + (size_t)m) cap *= 2;
+		char *q = realloc(b->p, cap);
+		if (!q) {
+			free(b->p);
+			b->p = NULL;
+			return;
+		}
+		b->p = q;
+		b->cap = cap;
+	}
+}
+
+/* The bookmarks as a list: with links to remove them, or not. */
+static void mark_list(const Web *w, PageText *b, int remove)
+{
 	const char *p = w->bookmarks ? w->bookmarks : "";
 	int i = 0;
-	k += (size_t)snprintf(out + k, size - k, "<ul>");
-	while (*p && k + 64 < size) {
+	page_add(b, "<ul>");
+	while (*p) {
 		size_t ln = strcspn(p, "\n"), un = strcspn(p, "\t\n");
 		const char *title = un < ln ? p + un + 1 : p;
 		size_t tn = un < ln ? ln - un - 1 : un;
+		if (!tn) title = p, tn = un;	/* no title: the address */
 		char u[WEB_URL_MAX * 2], t[600];
 		attr_text(u, sizeof u, p, un);
-		attr_text(t, sizeof t, title, tn ? tn : un);
-		if (k + strlen(u) + strlen(t) + 120 < size) {
-			k += (size_t)snprintf(out + k, size - k, "<li><a href=\"%s\">%s</a>", u, t);
-			if (remove)
-				k += (size_t)snprintf(out + k, size - k, " <small><a href=\"about:bookmarks?remove=%d-%x\">remove</a></small>",
-						      i, mark_hash(p, un));
-		}
+		attr_text(t, sizeof t, title, tn);
+		page_add(b, "<li><a href=\"%s\">%s</a>", u, t);
+		if (remove) page_add(b, " <small><a href=\"about:bookmarks?remove=%d-%x\">remove</a></small>", i, mark_hash(p, un));
 		p += ln + (p[ln] == '\n');
 		i++;
 	}
-	k += (size_t)snprintf(out + k, size - k, "</ul>");
-	return k;
+	page_add(b, "</ul>");
 }
 
 /* Take out bookmark i if it is still the one with hash h. */
@@ -506,7 +559,8 @@ static int mark_remove(Web *w, int i, unsigned h)
 void web_set_bookmarks(Web *w, const char *text, size_t n)
 {
 	free(w->bookmarks);
-	w->bookmarks = malloc(n + 1);
+	/* room for a newline after a last line that has none */
+	w->bookmarks = malloc(n + 2);
 	if (!w->bookmarks) return;
 	/* lines with an address in them, ending in a newline */
 	size_t k = 0;
@@ -544,9 +598,15 @@ static int bookmark(Web *w)
 		}
 		p += ln + (p[ln] == '\n');
 	}
+	/* the page's own title, on one line; a page without one is listed
+	 * by its address */
 	char title[200];
 	size_t k = 0;
-	for (const char *t = web_title(w); *t && k + 1 < sizeof title; t++) title[k++] = *t == '\t' || *t == '\n' || *t == '\r' ? ' ' : *t;
+	for (const char *t = w->doc.title; *t && k + 1 < sizeof title; t++) {
+		char c = *t == '\t' || *t == '\n' || *t == '\r' ? ' ' : *t;
+		if (k || c != ' ') title[k++] = c;
+	}
+	while (k && title[k - 1] == ' ') k--;
 	title[k] = 0;
 	size_t have = strlen(web_bookmarks(w));
 	if (have + un + k > 64000) {
@@ -556,12 +616,15 @@ static int bookmark(Web *w)
 	char *b = realloc(w->bookmarks, have + un + k + 3);
 	if (!b) return 0;
 	w->bookmarks = b;
-	snprintf(b + have, un + k + 3, "%s\t%s\n", w->url, title);
+	if (k) snprintf(b + have, un + k + 3, "%s\t%s\n", w->url, title);
+	else snprintf(b + have, un + 2, "%s\n", w->url);
 	char text[sizeof w->status];
 	snprintf(text, sizeof text, "Bookmarked \"%.120s\".", title[0] ? title : w->url);
 	web_set_status(w, text);
 	return WEB_REDRAW | WEB_BOOKMARKS;
 }
+
+const char *web_home_notice;
 
 /* Expedition's own pages: about:home (the home page with the bookmarks),
  * about:bookmarks, about:blank. */
@@ -570,32 +633,42 @@ static int about(Web *w, const char *url)
 {
 	int flags = 0;
 	if (!strcmp(url, "about:blank")) return show(w, url, "text/html", strdup(""), 0, 1);
+	PageText b;
 	if (!strncmp(url, "about:bookmarks", 15)) {
 		int i;
 		unsigned h;
-		if (sscanf(url + 15, "?remove=%d-%x", &i, &h) == 2 && mark_remove(w, i, h)) flags = WEB_BOOKMARKS;
-		size_t size = strlen(web_bookmarks(w)) * 3 + 2000;
-		char *page = malloc(size);
-		if (!page) return flags;
-		size_t k = (size_t)snprintf(page, size, "<title>Bookmarks</title><h1>Bookmarks</h1>");
-		if (!*web_bookmarks(w))
-			k += (size_t)snprintf(page + k, size - k, "<p>None yet. Command-D bookmarks the page in view.</p>");
-		else k += mark_list(w, page + k, size - k, 1);
-		k += (size_t)snprintf(page + k, size - k, "<p>They are kept in ~/.config/expedition/bookmarks, "
-						       "an address and a title on each line.</p>");
+		/* Only the remove links of the list in view remove: a page from
+		 * the network must not, by a link or by sending the reader on. */
+		if (!strcmp(w->url, "about:bookmarks") && sscanf(url + 15, "?remove=%d-%x", &i, &h) == 2 && mark_remove(w, i, h))
+			flags = WEB_BOOKMARKS;
+		page_start(&b);
+		page_add(&b, "<title>Bookmarks</title><h1>Bookmarks</h1>");
+		if (!*web_bookmarks(w)) page_add(&b, "<p>None yet. Command-D bookmarks the page in view.</p>");
+		else mark_list(w, &b, 1);
+		page_add(&b, "<p>They are kept in ~/.config/expedition/bookmarks, an address and a title on each line.</p>");
+		if (!b.p) return flags;
 		/* shown as about:bookmarks: reloading must not remove again */
-		return flags | show(w, "about:bookmarks", "text/html", page, k, 1);
+		return flags | show(w, "about:bookmarks", "text/html", b.p, b.n, 1);
 	}
-	size_t size = sizeof home_top + sizeof home_page + strlen(web_bookmarks(w)) * 3 + 200;
-	char *page = malloc(size);
-	if (!page) return 0;
-	size_t k = (size_t)snprintf(page, size, "%s", home_top);
+	page_start(&b);
+	page_add(&b, "%s", home_top);
+	if (web_home_notice) {
+		/* why Expedition is not confined, or has no network */
+		size_t size = strlen(web_home_notice) * 5 + 16;
+		char *notice = malloc(size);
+		if (notice) {
+			html_text(notice, size, web_home_notice);
+			page_add(&b, "<p><b>%s</b></p>", notice);
+			free(notice);
+		}
+	}
 	if (*web_bookmarks(w)) {
-		k += (size_t)snprintf(page + k, size - k, "<h3>Bookmarks</h3>");
-		k += mark_list(w, page + k, size - k, 0);
+		page_add(&b, "<h3>Bookmarks</h3>");
+		mark_list(w, &b, 0);
 	}
-	k += (size_t)snprintf(page + k, size - k, "%s", home_page);
-	return show(w, WEB_HOME, "text/html", page, k, 1);
+	page_add(&b, "%s", home_page);
+	if (!b.p) return 0;
+	return show(w, WEB_HOME, "text/html", b.p, b.n, 1);
 }
 
 /* A page of Expedition's own, for an address that could not be opened. */
@@ -611,6 +684,25 @@ static int show_failure(Web *w, const char *url, const char *why)
 	return show(w, url, "text/html", page, (size_t)n, 0);
 }
 
+/* The scheme of an address, or of the one a view-source: address shows. */
+static int inner_scheme(const char *url)
+{
+	if (!strncmp(url, "view-source:", 12)) url += 12;
+	return web_url_scheme(url);
+}
+
+/* May the page in view send the reader to url, by a link or a refresh?
+ * Not to a file on this computer, nor to its source, unless the page is
+ * a file itself or one of Expedition's own (the bookmarks). A form is
+ * only ever sent by http or https (web_form_submit). */
+static int may_open(Web *w, const char *url)
+{
+	int from = inner_scheme(w->url);
+	if (inner_scheme(url) != WEB_FILE || from == WEB_FILE || from == WEB_ABOUT) return 1;
+	web_set_status(w, "A page from the network may not open a file on this computer.");
+	return 0;
+}
+
 static int go(Web *w, const char *url, char *post, int at, int guessed)
 {
 	int scheme = web_url_scheme(url);
@@ -618,6 +710,7 @@ static int go(Web *w, const char *url, char *post, int at, int guessed)
 	w->req.post = post;
 	w->req.at = at;
 	w->req.guessed = guessed;
+	w->req.source = 0;	/* a source asked for before is given up */
 	snprintf(w->req.url, sizeof w->req.url, "%s", url);
 	int was = w->loading ? WEB_STOP : 0;
 	w->loading = 0;
@@ -637,7 +730,10 @@ static int go(Web *w, const char *url, char *post, int at, int guessed)
 				memcpy(copy, e->body, e->n);
 				char type[sizeof e->type];
 				source_type(type, sizeof type, e->type);
-				return was | show(w, url, type, copy, e->n, 1);
+				int partial = e->partial;	/* e may move as history grows */
+				int flags = show(w, url, type, copy, e->n, 1);
+				w->hist[w->hist_at].partial = partial;
+				return was | flags;
 			}
 		}
 		w->req.source = 1;
@@ -672,13 +768,14 @@ int web_page(Web *w, const char *url, const char *type, char *body, size_t n, in
 		snprintf(src, sizeof src, "view-source:%s", url);
 		source_type(t, sizeof t, type);
 		int flags = show(w, src, t, body, n, 1);
+		if (w->hist_at >= 0) w->hist[w->hist_at].partial = partial;	/* not saved in part */
 		web_set_status(w, partial ? "The page was cut short." : "");
 		return flags;
 	}
 	int flags = show(w, url, type, body, n, 1);
 	if (w->hist_at >= 0) w->hist[w->hist_at].partial = partial;
 	web_set_status(w, partial ? "The page was cut short." : w->doc.partial ? "Not all of the page fits in memory." : "");
-	if (w->doc.refresh[0] && w->refreshes < 5 && !web_url_same_page(w->doc.refresh, url)) {
+	if (w->doc.refresh[0] && w->refreshes < 5 && !web_url_same_page(w->doc.refresh, url) && may_open(w, w->doc.refresh)) {
 		char to[WEB_URL_MAX];
 		snprintf(to, sizeof to, "%s", w->doc.refresh);
 		w->refreshes++;
@@ -708,6 +805,7 @@ void web_stopped(Web *w)
 	free(w->req.post);
 	w->req.post = NULL;
 	w->req.at = -1;
+	w->req.source = 0;
 	snprintf(w->addr, sizeof w->addr, "%s", w->url);
 	web_set_status(w, "Stopped.");
 }
@@ -745,14 +843,17 @@ typedef struct {
 	Pic pic;
 } KeptImage;
 
-/* The page again: now that its style sheets are at hand (`again`: it is
- * read the way it was read before, with them), or for the reader view.
- * Fields keep what was typed in them, the pictures that came are not
- * fetched again, and the window keeps its place. */
-static void restyle(Web *w, int again)
+/* The page read again from the copy in hand, with the style sheets that
+ * have come and the window's width now. `again`: it is read the way it
+ * was read before (new sheets, another width); otherwise the reader view
+ * was turned on or off and its fallback is found anew. Fields keep what
+ * was typed in them, and pictures that came or could not be had stay,
+ * found by their address; the selection goes. 0 if the page is not at
+ * hand. The caller lays it out. */
+static int reread(Web *w, int again)
 {
 	WebEntry *e = w->hist_at >= 0 && w->hist_at < w->hist_n ? &w->hist[w->hist_at] : NULL;
-	if (!e || !e->body || !e->url || strcmp(e->url, w->url)) return;
+	if (!e || !e->body || !e->url || strcmp(e->url, w->url)) return 0;
 	int nc = w->doc.n_controls, ni = 0;
 	WebControl *keep = nc ? malloc((size_t)nc * sizeof *keep) : NULL;
 	if (keep) {
@@ -782,7 +883,12 @@ static void restyle(Web *w, int again)
 	w->gen++;
 	web_parse(&w->doc, e->url, e->type, e->body, e->n, w->budget / 2, &w->styles);
 	w->styles.read_as = 0;
-	int same = keep && w->doc.n_controls == nc;
+	/* The text is laid out anew: what is hidden or changed by the sheets,
+	 * or left out by the reader view, moves the rest, so a selection
+	 * would land on other words. */
+	w->sel_a = w->sel_b = 0;
+	w->selecting = 0;
+	int same = w->doc.n_controls == nc && (keep || !nc);
 	for (int i = 0; same && i < nc; i++) same = w->doc.controls[i].type == keep[i].type;
 	/* The same fields: each keeps its own. Else the page shows more or
 	 * fewer of them, and each takes what the next one of its kind and
@@ -801,7 +907,8 @@ static void restyle(Web *w, int again)
 	}
 	for (int i = 0; keep && i < nc; i++) free(keep[i].edit);
 	free(keep);
-	if (!same) w->focus = 0;
+	/* the address and the find field are not the page's: they stay */
+	if (!same && w->focus > 0) w->focus = 0;
 	for (int i = 0; i < w->doc.n_images; i++) {
 		WebImage *im = &w->doc.images[i];
 		if (im->state != WIMG_WAIT && im->state != WIMG_OFF) continue;
@@ -812,7 +919,7 @@ static void restyle(Web *w, int again)
 			if (pics[k].state == WIMG_BAD && im->state == WIMG_OFF) break;
 			im->state = pics[k].state;
 			im->pic = pics[k].pic;
-			w->pic_bytes += (long)im->pic.w * im->pic.h * (im->pic.gray ? 1 : 2);
+			w->pic_bytes += pic_bytes(&im->pic);
 			memset(&pics[k].pic, 0, sizeof pics[k].pic);
 			free(pics[k].src);
 			pics[k].src = NULL;
@@ -824,6 +931,14 @@ static void restyle(Web *w, int again)
 		free(pics[k].src);
 	}
 	free(pics);
+	return 1;
+}
+
+/* The page again: now that its style sheets are at hand (`again`), or for
+ * the reader view. The window keeps its place. */
+static void restyle(Web *w, int again)
+{
+	if (!reread(w, again)) return;
 	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
 	clamp_scroll(w);
 	/* A sheet that imports others: a few more rounds at most. */
@@ -1017,15 +1132,28 @@ void web_close(Web *w)
 	memset(w, 0, sizeof *w);
 }
 
-void web_resize(Web *w, int width, int height)
+int web_resize(Web *w, int width, int height)
 {
 	int item = web_layout_item_at(&w->lay, w->sy);
 	int off = item < 0 ? 0 : w->sy - web_layout_item_y(&w->lay, item);
+	int was = w->doc.n_items, flags = 0;
 	w->w = width;
 	w->h = height;
+	w->styles.width = w->w - WEB_BAR;
+	if (w->styles.width < w->doc.width_lo || w->styles.width > w->doc.width_hi) {
+		/* Other @media rules hold at this width: read the page again.
+		 * Its items change, so the place is kept as a share of them. */
+		w->restyles = 0;
+		if (reread(w, 1)) {
+			flags = WEB_IMAGES;
+			if (item >= 0 && was) item = (int)((long long)item * w->doc.n_items / was);
+			if (item >= w->doc.n_items) item = w->doc.n_items - 1;
+		}
+	}
 	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
 	if (item >= 0 && w->sy) w->sy = web_layout_item_y(&w->lay, item) + off;
 	clamp_scroll(w);
+	return flags;
 }
 
 /* ------------------------------------------------------------- fields */
@@ -1109,24 +1237,29 @@ static char *selection(const Web *w, size_t *n)
 	char *out = malloc(cap);
 	int pending = 0;
 	if (!out) return NULL;
-	for (int i = 0; i < d->n_items && k < max; i++) {
+	for (int i = 0; i < d->n_items; i++) {
 		const WebItem *it = &d->items[i];
 		if (it->kind == WI_TEXT && it->text + it->len <= d->pool_n) {
 			uint32_t a = it->text, b = it->text + it->len;
 			if (b <= from || a >= to) continue;
 			uint32_t s = a > from ? a : from, e = b < to ? b : to;
-			size_t need = k + (e - s) + 2;
-			if (need > max) e = s + (uint32_t)(max - k - 2), need = max;
+			/* what the clipboard takes, and no more: the rest is left out */
+			size_t sep = k && pending, len = e - s, room = max - k;
+			if (room <= sep) break;
+			int full = sep + len >= room;
+			if (full) len = room - sep;
+			size_t need = k + sep + len;
 			if (need > cap) {
 				while (cap < need) cap *= 2;
 				char *p = realloc(out, cap);
 				if (!p) break;
 				out = p;
 			}
-			if (k && pending) out[k++] = pending == 2 ? '\r' : '\t';
+			if (sep) out[k++] = pending == 2 ? '\r' : '\t';
 			pending = 0;
-			memcpy(out + k, d->pool + s, e - s);
-			k += e - s;
+			memcpy(out + k, d->pool + s, len);
+			k += len;
+			if (full) break;
 		} else if (k && (it->kind == WI_BREAK || it->kind == WI_ROW || it->kind == WI_TABLE_END)) pending = 2;
 		else if (k && (it->kind == WI_GAP || it->kind == WI_CELL) && pending < 2) pending = 1;
 	}
@@ -1316,11 +1449,7 @@ static int follow(Web *w, int link)
 		web_set_status(w, "This link leads nowhere.");
 		return WEB_REDRAW;
 	}
-	int from = web_url_scheme(w->url);
-	if (web_url_scheme(url) == WEB_FILE && from != WEB_FILE) {
-		web_set_status(w, "A page from the network may not open a file on this computer.");
-		return WEB_REDRAW;
-	}
+	if (!may_open(w, url)) return WEB_REDRAW;
 	/* Another place on the page in view: only scroll there. */
 	if (web_url_fragment(url) && web_url_same_page(url, w->url)) {
 		snprintf(w->url, sizeof w->url, "%s", url);
@@ -1398,7 +1527,17 @@ static int release(Web *w)
 	return WEB_REDRAW;
 }
 
-static int key_in_field(Web *w, const struct desk_event *e, Rect *damage)
+/* A change to the address or the find field only: the toolbar is drawn
+ * and presented alone. With no surface, all is drawn. */
+static void toolbar_damage(const Web *w, Surface *s, Rect *damage)
+{
+	if (!s) return;
+	draw_toolbar(w, s);
+	gfx_set_clip(s, rect_make(0, 0, w->w, w->h));
+	*damage = rect_make(0, 0, w->w, WEB_TOOLBAR_H);
+}
+
+static int key_in_field(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 {
 	int cap, password;
 	char *buf = edit_buf(w, &cap, &password);
@@ -1441,12 +1580,12 @@ static int key_in_field(Web *w, const struct desk_event *e, Rect *damage)
 		/* what is typed is looked for at once, from where the last was found */
 		if (e->code == KEY_LEFT || e->code == KEY_RIGHT || e->code == KEY_HOME || e->code == KEY_END ||
 		    e->code == KEY_UP || e->code == KEY_DOWN)
-			*damage = rect_make(0, 0, w->w, WEB_TOOLBAR_H);
+			toolbar_damage(w, s, damage);
 		else if (w->find[0]) find(w, 0, 0);
 		else w->sel_b = w->sel_a;
 		return WEB_REDRAW;
 	}
-	if (address) *damage = rect_make(0, 0, w->w, WEB_TOOLBAR_H);
+	if (address) toolbar_damage(w, s, damage);
 	return WEB_REDRAW;
 }
 
@@ -1524,6 +1663,8 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			char url[WEB_URL_MAX];
 			w->press_link = it->link;
 			w->press_in = 1;
+			/* the press is shown by inverting: over selected text it would not show */
+			w->sel_a = w->sel_b = 0;
 			if (!web_url_resolve(w->doc.base, web_str(&w->doc, w->doc.links[it->link]), url, sizeof url)) web_set_status(w, url);
 			return WEB_REDRAW;
 		}
@@ -1644,7 +1785,7 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			snprintf(w->addr, sizeof w->addr, "%s", w->url);
 			return WEB_REDRAW;
 		}
-		if (w->focus) return key_in_field(w, e, damage);
+		if (w->focus) return key_in_field(w, s, e, damage);
 		switch (e->code) {
 		case KEY_UP: return scroll_to(w, s, w->sy - STEP, damage) ? WEB_REDRAW : 0;
 		case KEY_DOWN: return scroll_to(w, s, w->sy + STEP, damage) ? WEB_REDRAW : 0;
