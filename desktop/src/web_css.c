@@ -1304,7 +1304,7 @@ static int media(const char *text, size_t n, int *lo, int *hi)
 	while (*p) {
 		char *e = strchr(p, ',');
 		if (e) *e = 0;
-		int ql, qh;
+		int ql = -1, qh = -1;
 		char *t = p;
 		while (*t == ' ') t++;
 		if (!*t || query(t, &ql, &qh)) {
