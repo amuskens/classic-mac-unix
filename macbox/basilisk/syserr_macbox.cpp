@@ -24,8 +24,8 @@
  *
  *  For an ID that means a crash (not the shutdown and restart screens,
  *  disk-switch requests or boot messages) macbox prints
- *    macbox: system error 16 at 00826202 in Speedometer
- *    macbox: crash: kind=syserr id=16 pc=00826202 app=Speedometer
+ *    macbox: system error 16 at 00826204 in Speedometer
+ *    macbox: crash: kind=syserr id=16 pc=00826204 app=Speedometer
  *  The second line is for macbox-crash-cause (rootfs/usr/sbin), which
  *  turns it into words. An app Mac whose startup application ends within
  *  a minute of such an error exits MACBOX_EXIT_SYSERR (82) instead of 80

@@ -20,9 +20,9 @@ check() {
     fi
 }
 
-check syserr16 "system error 16 (floating point error) at 00826202" 82 \
-"macbox: system error 16 at 00826202 in Speedometer
-macbox: crash: kind=syserr id=16 pc=00826202 app=Speedometer
+check syserr16 "system error 16 (floating point error) at 00826204" 82 \
+"macbox: system error 16 at 00826204 in Speedometer
+macbox: crash: kind=syserr id=16 pc=00826204 app=Speedometer
 macbox: startup application Speedometer unexpectedly quit after system error 16; ending the Mac (exit 82)"
 check syserr-last "system error 28 (stack ran into heap) at 00012340" 82 \
 "macbox: crash: kind=syserr id=25 pc=00000100 app=A
@@ -30,8 +30,8 @@ macbox: crash: kind=syserr id=28 pc=00012340 app=B"
 check syserr-unknown "system error 777 at 0001a000" 82 "macbox: crash: kind=syserr id=777 pc=0001a000 app="
 check syserr-noline "a Mac OS system error" 82 ""
 check syserr-forged "a Mac OS system error" 82 \
-"macbox: crash: kind=syserr id=16 pc=00826202 app=Look; rm -rf /
-macbox: crash: kind=syserr id=1(x) pc=00826202"
+"macbox: crash: kind=syserr id=16 pc=00826204 app=Look; rm -rf /
+macbox: crash: kind=syserr id=1(x) pc=00826204"
 check syserr-badpc "system error 1 (bus error)" 82 "macbox: crash: kind=syserr id=1 pc=zz"
 check segv-mac "segmentation fault (SIGSEGV) in Mac code at 0001a2b4, address 00000000" 3 \
 "macbox: crash: kind=signal sig=SEGV pc=0001a2b4 addr=00000000 in=mac"

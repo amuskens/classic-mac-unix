@@ -45,7 +45,7 @@ int main(int argc, char **argv)
 	const char *dir = argc > 1 ? argv[1] : ".";
 	palette_init();
 	Alert a = {.message = "\"Speedometer\" has unexpectedly quit.",
-		   .detail = "Cause: system error 16 (floating point error) at 00826202.", .has_log = 1};
+		   .detail = "Cause: system error 16 (floating point error) at 00826204.", .has_log = 1};
 	alert_layout(&a, 0);
 	assert(a.W == ALERT_W && a.H >= 16 + 32 + 18 + 20 + 14 && a.H < 140);
 	UiControl c[2];

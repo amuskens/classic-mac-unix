@@ -57,7 +57,7 @@ name: an alert on the desktop for an application's Mac, a line in the
 crash report and on the screen for the console Mac.
 
     "Speedometer" has unexpectedly quit.
-    Cause: system error 16 (floating point error) at 00826202.
+    Cause: system error 16 (floating point error) at 00826204.
                                             [Show Log]  [ OK ]
 
 - **macbox** prints one machine-readable line before each abnormal exit:

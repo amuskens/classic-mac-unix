@@ -10,7 +10,7 @@
 # kernel's messages say that the OOM killer killed that process.
 #
 # Prints one line, such as
-#   system error 16 (floating point error) at 00826202
+#   system error 16 (floating point error) at 00826204
 #   segmentation fault (SIGSEGV) in Mac code at 0001a2b4, address 00000000
 #   out of memory: Linux's OOM killer ended it (SIGKILL)
 # and exits 0; for a normal end (0: a restart, 80: a quit or shut down) it
