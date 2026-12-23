@@ -342,25 +342,37 @@ static int parse_at(Pdf *pdf, size_t off, int num, PdfObj *o)
 	return 1;
 }
 
+/* The unpacked object stream number num, or NULL. The pointer is good
+ * until the next call.
+ *
+ * Reading a stream resolves references (its /Length, its filters), and
+ * one to an object kept in another object stream comes back here and
+ * grows the list, which moves it. So the new entry is filled in only at
+ * the end, through the list as it is then, and nothing here keeps a
+ * pointer into the list across those calls. Until then the entry has no
+ * data, which makes a stream that needs itself come to nothing. */
 static ObjStm *objstm(Pdf *pdf, int num)
 {
 	for (int i = 0; i < pdf->nos; i++)
 		if (pdf->os[i].num == num) return pdf->os[i].buf ? &pdf->os[i] : NULL;
-	ObjStm *os = realloc(pdf->os, (pdf->nos + 1) * sizeof *os);
-	if (!os) return NULL;
-	pdf->os = os;
-	os = &os[pdf->nos++];
-	memset(os, 0, sizeof *os);
-	os->num = num;
+	ObjStm *list = realloc(pdf->os, (pdf->nos + 1) * sizeof *list);
+	if (!list) return NULL;
+	pdf->os = list;
+	int at = pdf->nos++;
+	memset(&list[at], 0, sizeof *list);
+	list[at].num = num;
 	PdfObj s, v;
+	size_t n = 0;
 	if (num < 0 || num >= pdf->nx || pdf->x[num].type != 1 || !parse_at(pdf, pdf->x[num].off, num, &s) || s.type != P_STREAM) return NULL;
 	if (!pdf_get(pdf, &s, "First", &v) || v.type != P_INT || v.num < 0) return NULL;
-	os->first = v.num;
 	if (pdf->used >= pdf->max_work) return NULL;
-	os->buf = pdf_stream_all(pdf, &s, &os->n, pdf->max_work - pdf->used);
-	if (!os->buf) return NULL;
-	if ((size_t)os->first > os->n) os->first = os->n;
-	pdf->used += os->n;
+	uint8_t *buf = pdf_stream_all(pdf, &s, &n, pdf->max_work - pdf->used);
+	if (!buf) return NULL;
+	ObjStm *os = &pdf->os[at];
+	os->first = (size_t)v.num > n ? (int)n : v.num;
+	os->buf = buf;
+	os->n = n;
+	pdf->used += n;
 	return os;
 }
 

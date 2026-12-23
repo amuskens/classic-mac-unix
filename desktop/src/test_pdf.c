@@ -1,9 +1,11 @@
 /*
  * test_pdf.c - host test of the PDF reader and renderer (pdf.h) and of
  * Preview showing pages: test_pdf PDFS [SHOTS]. Reads desktop/tests/pdfs,
- * which tools/mkpdfs.py wrote.
+ * which tools/mkpdfs.py wrote. The hostile files at the end are written
+ * here, object by object.
  */
 #define _GNU_SOURCE
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -261,6 +263,88 @@ static void damage(void)
 	printf("damaged PDFs: %d of %d still opened\n", opened, total);
 }
 
+/* ------------------------------------------------------- hostile files */
+
+typedef struct {
+	uint8_t d[4096];
+	size_t n, off[12];
+} Mk;
+
+static void mk(Mk *m, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	m->n += vsnprintf((char *)m->d + m->n, sizeof m->d - m->n, fmt, ap);
+	va_end(ap);
+}
+
+/* "num 0 obj", and where it is. */
+static void mk_obj(Mk *m, int num)
+{
+	m->off[num] = m->n;
+	mk(m, "%d 0 obj\n", num);
+}
+
+/* Open a copy of exactly the file's size, so that the sanitizer sees a
+ * read past its end. The copy is the caller's to free after pdf_close. */
+static Pdf *mk_open(const Mk *m, uint8_t **copy, const char *name)
+{
+	const char *err = NULL;
+	*copy = malloc(m->n);
+	memcpy(*copy, m->d, m->n);
+	Pdf *pdf = pdf_open(*copy, m->n, 1 << 20, &err);
+	CHECK(pdf && pdf_pages(pdf) == 1, "%s: %s", name, pdf ? "not one page" : err);
+	return pdf;
+}
+
+static const char page_tree[] = "<< /Type /Catalog /Pages 2 0 R >>", pages[] = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+static const char red[] = "1 0 0 rg 0 0 100 100 re f\n";
+
+/* An object stream whose /Length is an object held in a second object
+ * stream. Opening the first makes room for it in the list of open
+ * streams, reads its /Length, which opens the second and moves the list,
+ * and then went on writing through the pointer it had into the old list:
+ * a write to freed memory, and the first stream's objects (here the whole
+ * page tree) were lost. */
+static void nested_object_streams(void)
+{
+	const char *name = "nested object streams";
+	static Mk m;
+	char inner[512], pairs[64];
+	uint8_t *copy;
+	Pic p;
+	memset(&m, 0, sizeof m);
+	int a = snprintf(inner, sizeof inner, "%s ", page_tree), b = a + snprintf(inner + a, sizeof inner - a, "%s ", pages);
+	int len = b + snprintf(inner + b, sizeof inner - b, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 8 0 R >>");
+	int first = snprintf(pairs, sizeof pairs, "1 0 2 %d 3 %d ", a, b);
+	mk(&m, "%%PDF-1.5\n");
+	mk_obj(&m, 4);
+	mk(&m, "<< /Type /ObjStm /N 3 /First %d /Length 5 0 R >>\nstream\n%s%s\nendstream\nendobj\n", first, pairs, inner);
+	mk_obj(&m, 6);
+	mk(&m, "<< /Type /ObjStm /N 1 /First 4 /Length 8 >>\nstream\n5 0 %-4d\nendstream\nendobj\n", first + len);
+	mk_obj(&m, 8);
+	mk(&m, "<< /Length %d >>\nstream\n%sendstream\nendobj\n", (int)sizeof red - 1, red);
+	mk_obj(&m, 7);
+	mk(&m, "<< /Type /XRef /Size 9 /W [1 2 1] /Root 1 0 R /Length 36 >>\nstream\n");
+	/* Objects 1 to 3 are in stream 4, object 5 (the length) in stream 6. */
+	const int kind[9] = { 0, 2, 2, 2, 1, 2, 1, 1, 1 }, where[9] = { 0, 4, 4, 4, 0, 6, 0, 0, 0 }, index[9] = { 0, 0, 1, 2 };
+	for (int i = 0; i < 9; i++) {
+		unsigned v = kind[i] == 1 ? (unsigned)m.off[i] : where[i];
+		m.d[m.n++] = kind[i];
+		m.d[m.n++] = v >> 8;
+		m.d[m.n++] = v;
+		m.d[m.n++] = index[i];
+	}
+	mk(&m, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", (int)m.off[7]);
+	Pdf *pdf = mk_open(&m, &copy, name);
+	if (pdf && !page_of(pdf, name, 0, 0, &p, NULL)) {
+		AT(&p, 50, 50, RED);
+		pic_free(&p);
+	}
+	pdf_close(pdf);
+	free(copy);
+}
+
 static void shot(const Preview *p, const char *name)
 {
 	if (!shots) return;
@@ -386,6 +470,7 @@ int main(int argc, char **argv)
 	text();
 	refused();
 	damage();
+	nested_object_streams();
 	viewer();
 	printf("test_pdf: %d failures\n", failures);
 	return failures != 0;
