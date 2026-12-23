@@ -318,6 +318,19 @@ most about 5%. `DESK_DISPLAY_SHARE=N` sets the share in percent (0 or
 100 turns it off). `/etc/desk/no-display-share` turns it off. desk reads
 both at the same times as the quiet front switch.
 
+**Changed rectangles.** A poll used to present the bounding rectangle of
+everything it changed. On a screen that desk keeps in a shadow (1, 2 and
+4 bits, such as the SE/30's) presenting converts every pixel of that
+rectangle, so two small changes far apart made desk convert all the
+unchanged rows between them. In Snow one poll changed 6,096 pixels and
+presented 90,916. Spacing polls further apart, as the display share does,
+gathers changes from more places and makes this worse. A poll now keeps up
+to six rectangles (`note_change` in `wm.c`): each changed row joins the
+rectangle it extends with at most 2,048 pixels of unchanged area, or
+starts a new one, and each is presented on its own. The large-change count
+that ends quiet polling still uses the bounding rectangle, so when desk
+polls is unchanged.
+
 **Write-only copies.** On an 8-bit frame buffer the desktop draws into
 video memory itself (`wm_direct_fb`). On the 68040 that memory is mapped
 cache-inhibited and serialized, so each longword read costs a bus cycle,
