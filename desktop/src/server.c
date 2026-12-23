@@ -419,12 +419,12 @@ static void pin_hot(void)
 
 /* What a change of the front window read back from the disk: a way to see
  * whether the pin holds the right pages. With desk -v, DESK_PIN_TRACE or
- * /etc/desk/pin-trace, desk notes about once a second which pages of its
- * own program file are in memory (mincore(); the answer is the same for
- * every process that runs the file, so the Finder's misses show too).
- * Three seconds after the front window changes it logs the pages that
- * came in since the last note, as offsets into the file's image and page
- * counts. A miss brings its neighbours along (the kernel reads up to 32
+ * /etc/desk/pin-trace, desk notes which pages of its own program file
+ * are in memory (mincore(); the answer is the same for every process
+ * that runs the file, so the Finder's misses show too) when a key or the
+ * mouse arrives, before acting on it and at most once a second. Three
+ * seconds after the front window changes it logs the pages that came in
+ * since the last note, as offsets into the file's image and page counts. A miss brings its neighbours along (the kernel reads up to 32
  * pages around it), so one line is one miss or a few. */
 extern char __executable_start[], _edata[];
 static struct {
@@ -442,7 +442,21 @@ static long major_faults(void)
 	return getrusage(RUSAGE_SELF, &ru) ? 0 : ru.ru_majflt;
 }
 
-static void pin_trace_tick(void)
+/* mincore() refuses a range with a hole (between the program's code and
+ * its data): halve it until the hole is alone, and call that page absent. */
+static void pin_resident(uintptr_t base, size_t pages, unsigned char *vec)
+{
+	if (!pages || !mincore((void *)base, pages * pin_trace.page, vec)) return;
+	if (pages == 1) {
+		vec[0] = 0;
+		return;
+	}
+	size_t half = pages / 2;
+	pin_resident(base, half, vec);
+	pin_resident(base + half * pin_trace.page, pages - half, vec + half);
+}
+
+static void pin_trace_tick(int input)
 {
 	if (!pin_trace.on) return;
 	uint32_t now = now_ms();
@@ -459,13 +473,13 @@ static void pin_trace_tick(void)
 		pin_trace.now = pin_trace.seen + pin_trace.pages;
 		pin_trace.front = front;
 		pin_trace.noted = now - 1000;
+		input = 1;
 	}
-	size_t len = pin_trace.pages * pin_trace.page;
 	if (pin_trace.pending) {
 		if ((int32_t)(now - pin_trace.due) < 0) return;
 		pin_trace.pending = 0;
 		pin_trace.front = front;
-		if (mincore((void *)pin_trace.base, len, pin_trace.now)) return;
+		pin_resident(pin_trace.base, pin_trace.pages, pin_trace.now);
 		int in = 0, lines = 0;
 		for (size_t i = 0; i < pin_trace.pages; i++)
 			in += (pin_trace.now[i] & 1) && !(pin_trace.seen[i] & 1);
@@ -479,7 +493,7 @@ static void pin_trace_tick(void)
 			lines++;
 			i = j;
 		}
-		pin_trace.noted = now - 1000;
+		input = 1;
 	}
 	if (front != pin_trace.front) {
 		/* The change has been painted already: the note from before it
@@ -488,10 +502,10 @@ static void pin_trace_tick(void)
 		pin_trace.due = now + 3000;
 		return;
 	}
-	if ((uint32_t)(now - pin_trace.noted) >= 1000) {
+	if (input && (uint32_t)(now - pin_trace.noted) >= 1000) {
 		pin_trace.noted = now;
 		pin_trace.majflt = major_faults();
-		if (mincore((void *)pin_trace.base, len, pin_trace.seen)) pin_trace.on = 0;
+		pin_resident(pin_trace.base, pin_trace.pages, pin_trace.seen);
 	}
 }
 
@@ -3399,7 +3413,7 @@ int desk_server_main(int argc, char **argv)
 	while (!quit_flag) {
 		update_mac_priority();
 		update_quiet_hint(0);
-		pin_trace_tick();
+		pin_trace_tick(0);
 		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
@@ -3421,12 +3435,18 @@ int desk_server_main(int argc, char **argv)
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
-		if (pin_trace.on && (timeout < 0 || timeout > 1000)) timeout = 1000;
+		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
 		/* Service physical events before reaping children, reading
 		 * /proc, encoding remote pixels or processing client redraws. */
 		uint32_t input_checked = now_ms();
+		if (r > 0 && pin_trace.on)
+			for (int i = 0; i < ninputs; i++)
+				if (pf[1 + i].revents) {
+					pin_trace_tick(1);
+					break;
+				}
 		if (r > 0) dispatch_input(pf + 1);
 		if (child_flag) {
 			child_flag = 0;
