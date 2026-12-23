@@ -157,7 +157,7 @@ static bool virq_on;			// registered with the kernel
  */
 struct macbox_tick_t {
 	uint32 n_frame;			// expiries taken with no signal: level-1 frame pushed
-	uint32 n_counted;		// ... counted only (IPL raised, A7 off the Mac stack)
+	uint32 n_counted;		// expiries counted only (IPL raised, A7 off the Mac stack)
 	uint32 n_signal;		// expiries SIG_IRQ carried
 };
 alignas(4) static macbox_tick_t macbox_tick;
@@ -1987,7 +1987,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	if (tick_virq_on) {
-		n = snprintf(buf, sizeof buf, "  tick-paced virq: expiries taken without a signal %u (frame) + %u (counted), by SIG_IRQ %u\n",
+		n = snprintf(buf, sizeof buf, "  tick-paced virq: expiries taken without a signal %u, counted without a frame %u, carried by SIG_IRQ %u\n",
 		             __atomic_load_n(&macbox_tick.n_frame, __ATOMIC_RELAXED),
 		             __atomic_load_n(&macbox_tick.n_counted, __ATOMIC_RELAXED),
 		             __atomic_load_n(&macbox_tick.n_signal, __ATOMIC_RELAXED));

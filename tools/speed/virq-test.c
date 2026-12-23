@@ -11,9 +11,10 @@
  * as the patch adds it, over the same state. Every combination of the
  * inputs that matter is run through both.
  *
- * PR_M68K_MACOS_TICK (patches/kernel/0151): the same rule taken from the
- * kernel's tick instead of a signal (m68k_macos_tick_user(), `tick`
- * below), where the kernel may also count a tick without a frame; and
+ * PR_M68K_MACOS_TICK (patches/kernel/0151): the same rule with the
+ * kernel's tick as the timer (`tick` below: from m68k_macos_tick_user(),
+ * or a dequeued signal while the tick is on), where the kernel may also
+ * count a timer expiry without a frame; and
  * the tick's accumulator (__m68k_macos_tick()), which must give the
  * expiries of the POSIX timer it replaces: 60.15 Mac periods a second on
  * a 60 Hz and on a 100 Hz kernel, over an hour, with no clock read.

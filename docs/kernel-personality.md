@@ -428,10 +428,16 @@ timer, for a thread that has `PR_M68K_MACOS_VIRQ` on:
   signal not blocked and no tracer**, sets `TIF_MACOS_TICK` (bit 3, one of
   the bits every return to user mode tests). `do_notify_resume()` then
   calls `m68k_macos_tick_user()`, which does a timer signal's work by the
-  rules of 2.9 with no signal at all. It also does the handler's other
-  exact case, which 2.9 leaves to the handler: with the virtual IPL raised
-  or A7 not below `stack_limit` it counts the periods, raises the flags
-  word and `vcpu.pending` and clears the wake word, and pushes no frame.
+  rules of 2.9 with no signal at all.
+- While the tick is the timer the kernel also does the handler's other
+  exact case, which 2.9 leaves to the handler: a timer expiry (from the
+  tick or from a dequeued signal, on the return from an interrupt) that
+  finds the virtual IPL raised or A7 not below `stack_limit` has its
+  periods counted, the flags word and `vcpu.pending` raised and the wake
+  word cleared, and no frame is pushed. Without this a Mac thread that
+  was preempted just after its level-1 frame was pushed (the tick that
+  delivers the interrupt is also the scheduler's) took the next expiry as
+  a full signal to the handler, which only counted it.
 - **Every other expiry is a signal**, sent to the thread unless one is
   pending already: the thread sleeps or is in a system call (the signal
   wakes it, or ends the call with `EINTR`, as before), another task is
@@ -440,7 +446,8 @@ timer, for a thread that has `PR_M68K_MACOS_VIRQ` on:
   (`inhibit`, a fault, an odd frame). Expiries are counted until something
   takes them. When `do_signal()` dequeues the signal, `m68k_macos_virq()`
   makes it a timer signal (`SI_TIMER`) whose `si_overrun` is the number of
-  expiries due, less one, and then applies 2.9. So one signal that was
+  expiries due, less one, and then applies 2.9 (with the counted case
+  above). So one signal that was
   blocked through a pause pays every period that passed, as the POSIX
   timer's overrun count did, and `sigirq_handler`, `wait_for_input` and
   `MacboxSoundWait` are unchanged. A `SIG_IRQ` from another thread that
@@ -459,8 +466,9 @@ call says `EINVAL`.
 Counters in the optional block (`struct m68k_macos_tick`): `n_frame`
 (expiries taken with no signal, frame pushed; also counted in `n_virq`, so
 the Ethernet receive gate's `macbox_mac_irqs()` still sees them),
-`n_counted` (counted only) and `n_signal` (expiries a dequeued signal
-carried). macbox prints them on SIGUSR2 (`tick-paced virq: ...`).
+`n_counted` (timer expiries counted only, with or without a signal) and
+`n_signal` (expiries a dequeued signal carried). macbox prints them on
+SIGUSR2 (`tick-paced virq: ...`).
 
 Differences from the POSIX timer that a Mac could see:
 
@@ -473,7 +481,7 @@ Differences from the POSIX timer that a Mac could see:
   caught up from the clocksource.
 - A tick that lands in user mode at a raised virtual IPL used to run the
   handler; now the kernel counts it. The state after it is the handler's
-  (`virq-test`), but `stat_irq`-style counts in the handler do not move.
+  (`virq-test`).
 
 Off switches: `MACBOX_TICK_VIRQ=0`, `/etc/macbox/no-tick-virq`, or the boot
 word `nomactickvirq` (macbox-start, macbox-run and macbox-app turn it into
@@ -488,11 +496,11 @@ HZ=60, HZ=100 with the VIA's real divisor, a nominal HZ=100, HZ=250 and
 HZ=50, each 216,541 periods, 60.15 a second, with the expiries taken at
 once or late in groups); `personality_test` "the 60 Hz interrupt paced by
 the kernel's tick" (3 s of a busy loop at 60.15 periods a second with no
-signal; at IPL 1 and with A7 outside the limit the tick counts and pushes
+signal; at IPL 1 and with A7 outside the limit the kernel counts and pushes
 no frame, and the posted interrupt is taken at the IPL drop; inside
-`nanosleep` each expiry's signal ends the sleep and runs the handler; with
+`clock_nanosleep` each expiry's signal ends the sleep and runs the handler; with
 the signal blocked for 0.3 s nothing is taken and one signal then pays the
-18 periods; `inhibit` leaves every expiry to the handler; a forked child
+periods that passed; `inhibit` leaves every expiry to the handler; a forked child
 gets no ticks; a child that registers its own tick and exits or execs with
 it leaves this thread's tick working; off, and `PR_M68K_MACOS_VIRQ` off,
 stop the expiries; bad arguments are refused).

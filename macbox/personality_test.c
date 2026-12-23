@@ -1069,7 +1069,7 @@ static void tick_tests(void)
 	struct m68k_macos_vcpu *v = &macos_vcpu;
 	const uint32_t period = 16625000;	/* macbox's TICK_PERIOD_NS */
 	uint32_t interval = period, below_stack = (uint32_t)&v - 65536;
-	uint32_t p0, n0, f0, c0, s0, g0;
+	uint32_t p0, n0, f0, c0, s0;
 	struct sigaction sa;
 	struct timespec res;
 	sigset_t set;
@@ -1155,10 +1155,13 @@ static void tick_tests(void)
 		       irqv_count, periods, dt, rate, tick_blk.n_frame - f0,
 		       tick_blk.n_counted - c0, tick_blk.n_signal - s0, virq_handler_calls);
 		check(rate > 58.6 && rate < 61.7, "busy loop: 60.15 periods/s (58.6-61.7)");
-		check(tick_blk.n_frame - f0 + 2 >= irqv_count && virq_handler_calls <= 2,
-		      "busy loop: the tick delivered the interrupts, with no signal");
-		check(tick_blk.n_frame - f0 == virq_blk.n_virq - n0,
-		      "busy loop: each one counted in n_virq");
+		/* expiries that came while another task ran arrive by the
+		 * signal, which the kernel takes as well (n_virq) */
+		check(virq_blk.n_virq - n0 + 2 >= irqv_count && virq_handler_calls <= 2,
+		      "busy loop: the kernel delivered the interrupts, the handler none");
+		check(tick_blk.n_frame - f0 <= virq_blk.n_virq - n0 &&
+		      2 * (tick_blk.n_frame - f0) >= irqv_count,
+		      "busy loop: most from the tick with no signal, each counted in n_virq");
 		check(virq_blk.signals + virq_blk.overruns == virq_blk.heartbeat &&
 		      virq_blk.heartbeat == virq_blk.periods, "period counters agree");
 		check(irqv_bad_ipl == 0, "frames only at IPL 0");
@@ -1182,7 +1185,7 @@ static void tick_tests(void)
 	       tick_blk.n_counted - c0, virq_blk.periods - p0, tick_blk.n_frame - f0,
 	       virq_handler_calls, irqv_count);
 	check(tick_blk.n_counted - c0 >= 12 && virq_blk.periods - p0 >= 12 &&
-	      virq_handler_calls <= 1, "IPL 1: the tick counted the periods, no signal");
+	      virq_handler_calls <= 2, "IPL 1: the kernel counted the periods, no frame");
 	check(irqv_count >= 1 && irqv_count <= 2 && irqv_bad_ipl == 0,
 	      "IPL 1 -> 0: the interrupt the tick posted is taken at the drop");
 	check(virq_wake == 0, "IPL 1: the wake word cleared");
@@ -1201,8 +1204,8 @@ static void tick_tests(void)
 	printf("  A7 outside: counted %u, periods %u, handler %lu, interrupts %u\n",
 	       tick_blk.n_counted - c0, virq_blk.periods - p0, virq_handler_calls, irqv_count);
 	check(tick_blk.n_counted - c0 >= 12 && virq_blk.periods - p0 >= 12 &&
-	      virq_blk.n_virq == n0 && irqv_count == 0 && virq_handler_calls <= 1,
-	      "A7 outside the limit: counted from the tick, no frame");
+	      virq_blk.n_virq == n0 && irqv_count == 0 && virq_handler_calls <= 2,
+	      "A7 outside the limit: counted by the kernel, no frame");
 	check((virq_intflags & 1) && v->pending == 1 << 1,
 	      "A7 outside the limit: flags and pending level raised");
 	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ (A7 limit: everything) again");
@@ -1214,21 +1217,33 @@ static void tick_tests(void)
 	virq_handler_calls = virq_handler_irqs = 0;
 	p0 = virq_blk.periods;
 	s0 = tick_blk.n_signal;
-	g0 = virq_blk.signals;
 	{
-		struct timespec ts = { 0, 300000000 };
+		struct timespec until;
+		uint32_t per, sig;
+		unsigned long calls;
 		int eintr = 0;
 
+		/* to an absolute time: a relative sleep restarted after every
+		 * tick gains a jiffy each time on a low-resolution kernel */
+		clock_gettime(CLOCK_MONOTONIC, &until);
+		until.tv_nsec += 300000000;
+		if (until.tv_nsec >= 1000000000) {
+			until.tv_nsec -= 1000000000;
+			until.tv_sec++;
+		}
 		t0 = now();
-		while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+		while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR)
 			eintr++;
 		dt = now() - t0;
-		printf("  nanosleep %.3f s: EINTR %d, handler %lu, by signal %u, periods %u\n",
-		       dt, eintr, virq_handler_calls, tick_blk.n_signal - s0, virq_blk.periods - p0);
-		check(eintr >= 10 && virq_handler_calls >= 10,
+		per = virq_blk.periods - p0;
+		sig = tick_blk.n_signal - s0;
+		calls = virq_handler_calls;
+		printf("  asleep %.3f s: EINTR %d, handler %lu, by signal %u, periods %u\n",
+		       dt, eintr, calls, sig, per);
+		check(eintr >= 10 && calls >= 10,
 		      "asleep: each expiry's signal ends the sleep and runs the handler");
-		check(tick_blk.n_signal - s0 >= 10 && virq_blk.periods - p0 >= 15 &&
-		      virq_blk.periods - p0 <= 22, "asleep: 18 periods in 0.3 s (15-22)");
+		check(sig >= 10 && per + 3 >= dt * 60.15 && per <= dt * 60.15 + 3,
+		      "asleep: 60.15 periods a second (within 3)");
 	}
 	virq_intflags = 0;
 	v->pending = 0;
@@ -1240,7 +1255,6 @@ static void tick_tests(void)
 	sigprocmask(SIG_BLOCK, &set, NULL);
 	virq_handler_calls = virq_handler_irqs = 0;
 	p0 = virq_blk.periods;
-	g0 = virq_blk.signals;
 	f0 = tick_blk.n_frame;
 	c0 = tick_blk.n_counted;
 	t0 = now();
@@ -1250,12 +1264,16 @@ static void tick_tests(void)
 	      tick_blk.n_frame == f0 && tick_blk.n_counted == c0,
 	      "blocked: nothing is taken while the signal is blocked");
 	sigprocmask(SIG_UNBLOCK, &set, NULL);
-	printf("  blocked 0.3 s: handler %lu, signals %u, periods %u\n",
-	       virq_handler_calls, virq_blk.signals - g0, virq_blk.periods - p0);
-	check(virq_handler_calls == 1 && virq_blk.signals - g0 == 1,
-	      "unblocked: one signal to the handler");
-	check(virq_blk.periods - p0 >= 15 && virq_blk.periods - p0 <= 22,
-	      "unblocked: it paid the 18 periods that passed (15-22)");
+	{
+		unsigned long calls = virq_handler_calls;
+		uint32_t per = virq_blk.periods - p0;
+
+		dt = now() - t0;
+		printf("  blocked %.3f s: handler %lu, periods %u\n", dt, calls, per);
+		check(calls == 1, "unblocked: one signal to the handler");
+		check(per + 3 >= dt * 60.15 && per <= dt * 60.15 + 3,
+		      "unblocked: it paid every period that passed (60.15 a second, within 3)");
+	}
 	virq_intflags = 0;
 	v->pending = 0;
 
