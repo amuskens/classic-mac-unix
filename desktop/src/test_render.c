@@ -1713,6 +1713,19 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	shot(dir, "12b-dock-expedition-1bit");
 	gfx_screen_bits = saved_bits;
 	wm_redraw_all();
+	/* The server keeps the Expedition role on a zoomable window with or
+	 * without a resize box, as it does Terminal's, and never on its own. */
+	CHECK(wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_BROWSER) &&
+	      wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER) &&
+	      wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_TERMINAL) &&
+	      wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER) &&
+	      wm_zoom_flags(DESK_WF_ZOOM) && wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_GROW),
+	      "zoomable windows keep their role, with or without a resize box");
+	CHECK(!wm_zoom_flags(DESK_WF_BROWSER) && !wm_zoom_flags(DESK_WF_GROW | DESK_WF_BROWSER) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_TERMINAL) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_POLL) && !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_RAW) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_DESKTOP) && !wm_zoom_flags(DESK_WF_ZOOM | WM_BOOT_MAC),
+	      "no other flag rides along with a zoomable window");
 	/* A window titled by its page belongs to the tile. */
 	int flags = DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER;
 	Win *page = wm_create(300, 160, 60, 60, "A Page", flags, guest, W, NULL, WK_CLIENT);

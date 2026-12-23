@@ -176,8 +176,10 @@ C structs, no parsing. The pixels never travel through the socket.
   never says where it drew). `DESK_WF_RAW`: input as raw evdev key codes and an
   absolute pointer position while the window is active, and no desktop cursor
   over it (the Mac draws its own). `DESK_WF_NOCLOSE`: no close box.
-  `DESK_WF_TERMINAL` and `DESK_WF_BROWSER` (with `DESK_WF_ZOOM`) put the
-  window under the Dock's Terminal or Expedition tile, whatever its title.
+  `DESK_WF_TERMINAL` and `DESK_WF_BROWSER` put the window under the Dock's
+  Terminal or Expedition tile, whatever its title. Each goes with
+  `DESK_WF_ZOOM`, with or without `DESK_WF_GROW`, and nothing else: with
+  any other flag the window is neither zoomable nor under the tile.
 * **Input routing.** Keys go to the front window. A click in a background
   window only brings it forward (System 7's first click). A click in the front
   window's content goes to its client, with moves until the button is
