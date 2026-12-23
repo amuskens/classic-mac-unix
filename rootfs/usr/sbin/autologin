@@ -10,6 +10,12 @@
 # by make-hda.sh only with ROOTSHELL=1). When rcS found a kernel command line
 # that differs from the one the disk was set up with (/run/cmdline-untrusted),
 # there is neither a root shell nor an automatic login (docs/accounts.md).
+#
+# While the desktop asks for the session user's first password
+# (/run/desk/first-password, root's, from S49desktop and desk), the login
+# on tty1 waits: its /etc/profile would start the user's Mac, and nothing
+# runs as a user without a password until it is set. The serial port
+# still logs in; there passwd cannot set a first password (docs/accounts.md).
 tty=$(tty)
 if [ -e /run/cmdline-untrusted ]; then
     echo "autologin: the kernel command line was changed; log in by name"
@@ -27,6 +33,9 @@ user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
 if [ -n "$user" ]; then
     uid=$(awk -F: -v u="$user" '$1 == u { print $3 }' /etc/passwd)
     if [ -n "$uid" ] && [ "$uid" != 0 ]; then
+        if [ "$tty" = /dev/tty1 ]; then
+            while [ -f /run/desk/first-password ]; do sleep 2; done
+        fi
         exec /bin/login -f "$user"
     fi
     echo "autologin: no user \"$user\" (or it is root); asking instead"

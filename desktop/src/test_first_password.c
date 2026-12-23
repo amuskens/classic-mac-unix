@@ -1,0 +1,167 @@
+/* The first-password step (first_password.h) without a server: its input
+ * state machine, the password rules shared with the Users panel, and the
+ * panel drawn on the smallest and largest screens, in 1 and 8 bits.
+ * Writes first-password-*.ppm into DIR.
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#include "first_password.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static int checks;
+#define CHECK(x) do { assert(x); checks++; } while (0)
+
+static void type(FirstStep *f, const char *text)
+{
+	for (; *text; text++)
+		CHECK(first_input(f, FIRST_KEY, *text, 0, 0) == FIRST_DRAW);
+}
+
+static FirstStep step(int boot, int admin)
+{
+	FirstStep f = {.boot = boot, .admin = admin};
+	strcpy(f.name, "mac");
+	return f;
+}
+
+static int button(int x0, int w) { return x0 + w / 2; }
+
+static void shot(const char *dir, const char *name, int w, int h, int bits, const FirstStep *f)
+{
+	static uint8_t pix[640 * 480];
+	gfx_screen_bits = bits;
+	memset(pix, C_GRAY3, sizeof pix);
+	assert(w * h <= (int)sizeof pix && PANEL_W <= w && PANEL_H <= h);
+	Surface screen, panel;
+	surface_init(&screen, pix, w, h, w);
+	int x0 = (w - PANEL_W) / 2, y0 = (h - PANEL_H) / 2;
+	surface_init(&panel, pix + y0 * w + x0, PANEL_W, PANEL_H, w);
+	first_draw(&panel, f);
+	int black = 0;
+	for (int i = 0; i < w * h; i++) {
+		if (bits == 1 && i / w >= y0 && i / w < y0 + PANEL_H && i % w >= x0 && i % w < x0 + PANEL_W)
+			assert(pix[i] == C_WHITE || pix[i] == C_BLACK);
+		black += pix[i] == C_BLACK;
+	}
+	CHECK(black > 2000);
+	char path[512];
+	snprintf(path, sizeof path, "%s/first-password-%s.ppm", dir, name);
+	FILE *out = fopen(path, "wb");
+	assert(out);
+	fprintf(out, "P6\n%d %d\n255\n", w, h);
+	for (int i = 0; i < w * h; i++)
+		fwrite(desk_palette[pix[i]], 1, 3, out);
+	fclose(out);
+}
+
+int main(int argc, char **argv)
+{
+	const char *dir = argc > 1 ? argv[1] : ".";
+	palette_init();
+
+	/* The rules, as the Users panel applies them too */
+	CHECK(pass_check("", "") == PASS_EMPTY);
+	CHECK(pass_check("", "something") == PASS_EMPTY);
+	CHECK(pass_check("seven77", "seven77") == PASS_SHORT);
+	CHECK(pass_check("eight888", "eight888") == PASS_OK);
+	CHECK(pass_check("eight888", "eight889") == PASS_MISMATCH);
+	CHECK(pass_check("eight888", "") == PASS_MISMATCH);
+	CHECK(pass_check("with\ttab", "with\ttab") == PASS_CHARS);
+	char long_pass[PASS_FIELD];
+	memset(long_pass, 'a', PASS_MAX);
+	long_pass[PASS_MAX] = 0;
+	CHECK(pass_check(long_pass, long_pass) == PASS_OK);
+	long_pass[PASS_MAX] = 'a';
+	long_pass[PASS_MAX + 1] = 0;
+	CHECK(pass_check(long_pass, long_pass) == PASS_LONG);
+	for (int v = PASS_EMPTY; v <= PASS_CHARS; v++)
+		CHECK(*pass_message(v) && gfx_text_width(pass_message(v), 0) < PANEL_W - 32);
+	CHECK(!*pass_message(PASS_OK));
+
+	/* Typing, Tab, Return */
+	FirstStep f = step(1, 1);
+	CHECK(first_input(&f, FIRST_ENTER, 0, 0, 0) == FIRST_DRAW && !strcmp(f.status, pass_message(PASS_EMPTY)));
+	type(&f, "secret");
+	CHECK(!strcmp(f.pass, "secret") && f.field == 0);
+	CHECK(first_input(&f, FIRST_ENTER, 0, 0, 0) == FIRST_DRAW && f.field == 1);	/* on to Verify */
+	type(&f, "secret");
+	CHECK(first_input(&f, FIRST_ENTER, 0, 0, 0) == FIRST_DRAW);
+	CHECK(!strcmp(f.status, pass_message(PASS_SHORT)) && !*f.pass && !*f.again && f.field == 0);
+	type(&f, "correct horse");
+	CHECK(first_input(&f, FIRST_TAB, 0, 0, 0) == FIRST_DRAW && f.field == 1);
+	type(&f, "correct house");
+	CHECK(first_input(&f, FIRST_ENTER, 0, 0, 0) == FIRST_DRAW);
+	CHECK(!strcmp(f.status, pass_message(PASS_MISMATCH)) && !*f.pass && !*f.again);
+	type(&f, "correct horse");
+	CHECK(first_input(&f, FIRST_BACK, 0, 0, 0) == FIRST_DRAW && !strcmp(f.pass, "correct hors"));
+	CHECK(first_input(&f, FIRST_KEY, 'e', 0, 0) == FIRST_DRAW);
+	CHECK(first_input(&f, FIRST_KEY, 0, 0, 0) == FIRST_NONE);	/* an arrow key */
+	CHECK(first_input(&f, FIRST_KEY, '\n', 0, 0) == FIRST_NONE);
+	CHECK(first_input(&f, FIRST_KEY, 0xe9, 0, 0) == FIRST_NONE);
+	first_input(&f, FIRST_TAB, 0, 0, 0);
+	type(&f, "correct horse");
+	CHECK(first_input(&f, FIRST_ENTER, 0, 0, 0) == FIRST_SAVE);
+	CHECK(!strcmp(f.pass, "correct horse") && !strcmp(f.again, "correct horse"));
+	first_clear(&f);
+	CHECK(!*f.pass && !*f.again && f.field == 0);
+	CHECK(first_input(&f, FIRST_BACK, 0, 0, 0) == FIRST_NONE);
+
+	/* At most PASS_MAX characters, and it says so */
+	f = step(1, 0);
+	for (int i = 0; i < PASS_MAX; i++)
+		CHECK(first_input(&f, FIRST_KEY, 'x', 0, 0) == FIRST_DRAW);
+	CHECK(!*f.status);
+	CHECK(first_input(&f, FIRST_KEY, 'x', 0, 0) == FIRST_DRAW);
+	CHECK(strlen(f.pass) == PASS_MAX && !strcmp(f.status, pass_message(PASS_LONG)));
+
+	/* No way out but the buttons: Escape and Cancel do nothing before a session */
+	f = step(1, 1);
+	CHECK(first_input(&f, FIRST_ESC, 0, 0, 0) == FIRST_NONE);
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_CANCEL_X, FIRST_CANCEL_W), 228) == FIRST_NONE);
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_RESTART);
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_SHUTDOWN_X, FIRST_SHUTDOWN_W), 228) == FIRST_SHUTDOWN);
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_RESTART_X, FIRST_RESTART_W), 215) == FIRST_NONE);
+	CHECK(first_input(&f, FIRST_CLICK, 0, 5, 5) == FIRST_NONE);
+	CHECK(first_input(&f, FIRST_CLICK, 0, 200, 90) == FIRST_DRAW && f.field == 1);
+	CHECK(first_input(&f, FIRST_CLICK, 0, 200, 60) == FIRST_DRAW && f.field == 0);
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_SAVE_X, FIRST_SAVE_W), 228) == FIRST_DRAW &&
+	      !strcmp(f.status, pass_message(PASS_EMPTY)));
+	type(&f, "Copland-test1");
+	first_input(&f, FIRST_CLICK, 0, 200, 90);
+	type(&f, "Copland-test1");
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_SAVE_X, FIRST_SAVE_W), 228) == FIRST_SAVE);
+	/* During a session (password emptied by root): Cancel, no power buttons */
+	f = step(0, 1);
+	CHECK(first_input(&f, FIRST_ESC, 0, 0, 0) == FIRST_CANCEL);
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_CANCEL_X, FIRST_CANCEL_W), 228) == FIRST_CANCEL);
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_NONE);
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_SHUTDOWN_X, FIRST_SHUTDOWN_W), 228) == FIRST_NONE);
+
+	/* Every line fits the panel, also for a long account name */
+	FirstStep wide = step(1, 1);
+	strcpy(wide.name, "abcdefghijklmnopqrstuvwxyz01234");
+	char line[96];
+	first_reason(&wide, line, sizeof line);
+	CHECK(16 + gfx_text_width(line, 0) <= PANEL_W - 12);
+	wide.admin = 0;
+	first_reason(&wide, line, sizeof line);
+	CHECK(16 + gfx_text_width(line, 0) <= PANEL_W - 12);
+	snprintf(line, sizeof line, "Set a password for %.20s to continue.", wide.name);
+	CHECK(16 + gfx_text_width(line, 1) <= PANEL_W - 12);
+	CHECK(16 + gfx_text_width("Use 8 to 64 characters. Passwords are case-sensitive.", 0) <= PANEL_W - 12);
+	CHECK(16 + gfx_text_width("The desktop starts when the password is set.", 0) <= PANEL_W - 12);
+	CHECK(FIRST_RESTART_X + FIRST_RESTART_W < FIRST_SHUTDOWN_X &&
+	      FIRST_SHUTDOWN_X + FIRST_SHUTDOWN_W < FIRST_SAVE_X && FIRST_SAVE_X + FIRST_SAVE_W <= PANEL_W - 12);
+	CHECK(gfx_text_width("Shut Down", 1) + 12 <= FIRST_SHUTDOWN_W);
+
+	f = step(1, 1);
+	type(&f, "Copland");
+	snprintf(f.status, sizeof f.status, "%s", pass_message(PASS_MISMATCH));
+	shot(dir, "512x342-1bit", 512, 342, 1, &f);
+	shot(dir, "640x480-8bit", 640, 480, 8, &f);
+	f = step(0, 0);
+	shot(dir, "session-512x342-1bit", 512, 342, 1, &f);
+	gfx_screen_bits = 8;
+	printf("first password: %d checks passed\n", checks);
+	return 0;
+}

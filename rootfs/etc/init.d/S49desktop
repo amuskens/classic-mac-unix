@@ -44,6 +44,17 @@ if [ -L /run/desk ] || [ "$(stat -c %u /run/desk)" != 0 ]; then
 fi
 chmod 0755 /run/desk
 mkdir -p -m 0755 /run/desk/Network
+# A session user without a password (the first boot): desk asks for one,
+# full screen, before it starts anything as that user, and the console
+# login on tty1 (autologin) waits while this marker exists, so the boot
+# Mac does not start either (docs/accounts.md, "First password, and
+# doas"). desk removes it once the session's socket is there.
+rm -f /run/desk/first-password
+first=
+if awk -F: -v u="$user" '$1 == u { e = ($2 == "") } END { exit !e }' /etc/shadow; then
+    : > /run/desk/first-password
+    first=" (first it asks for a password)"
+fi
 (
     cd /
     # Keep the autostart console Mac available for Toolbox requests.
@@ -66,6 +77,9 @@ mkdir -p -m 0755 /run/desk/Network
     grep -qw nosplash /proc/cmdline && splash=
     HOME=/root /usr/bin/desk $splash -v -u "$user" -s "$session" > /run/desk/desk.log 2>&1 < /dev/null
     rc=$?
+    # (a desk that ended during the step: the console login goes on, on a
+    # text console where passwd may set the first password)
+    rm -f /run/desk/first-password
     # desk's quiet hint outlives a desk that crashed: the Finder and the
     # Wi-Fi adapter would keep polling slowly
     rm -f /run/desk/quiet
@@ -79,5 +93,5 @@ mkdir -p -m 0755 /run/desk/Network
 ) &
 # Wait (up to 10 s) for the socket so that the console login's Mac finds it at once.
 i=0
-while [ ! -S /run/desk/socket ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
-echo "  desk: desktop started for $user (log: /run/desk/desk.log)"
+while [ -z "$first" ] && [ ! -S /run/desk/socket ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+echo "  desk: desktop started for $user$first (log: /run/desk/desk.log)"

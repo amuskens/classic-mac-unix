@@ -1,23 +1,34 @@
 /* Included by server.c. Password fields, input and rendering stay in
- * the server. No desktop protocol message can request an account change. */
+ * the server. No desktop protocol message can request an account change:
+ * the pages take input only from desk's own input devices (handle_input),
+ * and a remote viewer is dropped while one is open (remote.h). */
 #include <pwd.h>
 #include <shadow.h>
 #include "netshare.h"
+#include "first_password.h"
 
-enum { U_LIST = 1, U_ADD, U_PASSWORD, U_TOGGLE, U_LOCK, U_SWITCH, U_OUT, U_LOGIN, U_WAIT };
-enum { UW = 412, UH = 254, VISIBLE_USERS = 7 };
+/* U_FIRST is the first-password step (first_password.h): before a
+ * desktop for an account without a password starts, or when that
+ * account's password was emptied during its session. */
+enum { U_LIST = 1, U_ADD, U_PASSWORD, U_TOGGLE, U_LOCK, U_SWITCH, U_OUT, U_LOGIN, U_WAIT, U_FIRST };
+enum { UW = PANEL_W, UH = PANEL_H, VISIBLE_USERS = 7 };
+/* While the step runs before a session, root's marker for the console
+ * login (autologin waits on tty1) and for S49desktop */
+#define FIRST_MARK "/run/desk/first-password"
 typedef struct {
 	char name[32];
 	int admin, locked, blank;
 } Person;
 static struct {
-	int page, field, count, index, first, admin, setup;
+	int page, field, count, index, first, admin;
 	Person people[64];
 	char name[32], current[96], pass[96], again[96];
 	char status[96];
-	uint32_t retry, deadline;
+	uint32_t retry, deadline, check;
 	int failures, next;
 } users;
+static FirstStep first;
+static char **desk_argv;	/* desk's own command line, for the session after the step */
 
 static int person(const struct passwd *p)
 {
@@ -95,6 +106,39 @@ static int verify_user(char *name, const char *pass)
 	return account_run(pass, (char *[]){"/usr/bin/desk-auth", name, NULL});
 }
 
+/* The account's password field is empty: /etc/shadow, or /etc/passwd
+ * without a shadow entry, as BusyBox's passwd and login read them. Read
+ * here (desk is root) rather than through desk-auth, so that a missing
+ * helper cannot let a session start. */
+static int no_password(const char *name)
+{
+	const char *files[] = {"/etc/shadow", "/etc/passwd"};
+	size_t n = strlen(name);
+	for (int k = 0; k < 2 && n; k++) {
+		FILE *f = fopen(files[k], "re");
+		char line[512];
+		int found = 0, empty = 0;
+		while (f && !found && fgets(line, sizeof line, f))
+			if (!strncmp(line, name, n) && line[n] == ':') {
+				found = 1;
+				empty = line[n+1] == ':' || line[n+1] == '\n' || !line[n+1];
+			}
+		if (f) fclose(f);
+		if (found) return empty;
+	}
+	return 0;
+}
+
+/* chpasswd, as root, for every password the pages set */
+static int set_password(const char *name, const char *pass)
+{
+	char line[136];
+	snprintf(line, sizeof line, "%s:%s\n", name, pass);
+	int failed = account_run(line, (char *[]){"/bin/busybox", "chpasswd", "-c", "sha256", NULL});
+	explicit_bzero(line, sizeof line);
+	return failed;
+}
+
 static void clear_fields(void)
 {
 	explicit_bzero(users.current, sizeof users.current);
@@ -124,7 +168,7 @@ static char *user_field(int i, const char **label)
 	if (page == U_LOGIN || page == U_SWITCH || page == U_LOCK) {
 		if (!i) { *label = "Password"; return users.current; }
 	} else {
-		if (!users.setup && !i--) { *label = "Your password"; return users.current; }
+		if (!i--) { *label = "Your password"; return users.current; }
 		if (page == U_TOGGLE) return NULL;
 		if (i == 0) { *label = "New password"; return users.pass; }
 		if (i == 1) { *label = "Verify password"; return users.again; }
@@ -135,17 +179,15 @@ static char *user_field(int i, const char **label)
 static void user_draw(Surface *s)
 {
 	static const char *titles[] = {"", "Users", "New User", "Change Password", "Account Access",
-		"Screen Locked", "Switch User", "Log Out", "Log In", "Closing Mac OS"};
-	static const char *actions[] = {"", "Done", "Create", "Save", "Apply", "Unlock", "Switch", "Log Out", "Log In", ""};
+		"Screen Locked", "Switch User", "Log Out", "Log In", "Closing Mac OS", "Choose a Password"};
+	static const char *actions[] = {"", "Done", "Create", "Save", "Apply", "Unlock", "Switch", "Log Out", "Log In", "", "Save"};
 	int page = users.page;
 	Person *a = &users.people[users.index];
-	gfx_fill(s, s->clip, C_WHITE);
-	gfx_frame(s, s->clip, C_BLACK);
-	gfx_frame(s, rect_inset(s->clip, 3), C_BLACK);
-	for (int i = 9; i < 21; i += 2) gfx_hline(s, 9, UW-9, i, C_BLACK);
-	int width = gfx_text_width(titles[page], 1);
-	gfx_fill(s, rect_make((UW-width)/2-7, 6, width+14, 18), C_WHITE);
-	gfx_text(s, (UW-width)/2, 19, titles[page], C_BLACK, 1);
+	if (page == U_FIRST) {
+		first_draw(s, &first);
+		return;
+	}
+	user_frame(s, titles[page]);
 	char line[96];
 	snprintf(line, sizeof line, "Logged in as %s", sess_name);
 	if (page == U_LIST) {
@@ -184,22 +226,7 @@ static void user_draw(Surface *s)
 		for (int i = 0; i < 4; i++) {
 			const char *p = user_field(i, &label);
 			if (!p) break;
-			int y = 55+i*29;
-			gfx_text(s, 16, y+15, label, C_BLACK, 1);
-			Rect r = rect_make(144, y, 250, 22);
-			gfx_frame(s, r, C_BLACK);
-			char mask[96];
-			if (p != users.name) {
-				memset(mask, '*', strlen(p));
-				mask[strlen(p)] = 0;
-				p = mask;
-			}
-			p = gfx_text_tail(p, 235, 0);
-			int end = gfx_text(s, 150, y+15, p, C_BLACK, 0);
-			if (i == users.field) {
-				gfx_frame(s, rect_inset(r, -2), C_BLACK);
-				gfx_vline(s, end+1, y+4, y+18, C_BLACK);
-			}
+			user_box(s, i, label, p, p != users.name, i == users.field);
 		}
 		if (page == U_LOCK || page == U_LOGIN || page == U_SWITCH) {
 			about_emblem(s, 20, 119);
@@ -221,21 +248,60 @@ static void user_draw(Surface *s)
 
 static void user_paint(void) { wm_private_panel(user_draw, user_bounds()); }
 
+/* The first-password step for the session's user. BOOT: before the
+ * session's programs start (desk_server_main), with Restart and Shut Down
+ * as the only other ways out; otherwise during a session whose password
+ * was emptied (doas passwd -d), with Cancel. The only page that sets a
+ * password without asking for the current one, and only while the
+ * account has none (checked again before chpasswd). */
+static void first_open(int boot, const char *status)
+{
+	clear_fields();
+	first_clear(&first);
+	snprintf(first.name, sizeof first.name, "%.31s", sess_name);
+	first.admin = session_admin();
+	first.boot = boot;
+	snprintf(first.status, sizeof first.status, "%s", status ? status :
+	         input_shared ? "Cannot take exclusive control of the keyboard." : "");
+	users.page = U_FIRST;
+	users.check = now_ms() + 1000;
+	if (boot && !strcmp(sock_path, DESK_SOCKET_DEFAULT)) {
+		int fd = open(FIRST_MARK, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+		if (fd >= 0) close(fd);
+	}
+	user_paint();
+}
+
+/* The step is done (the account has a password): the session starts in a
+ * new desk, as enter_session() does, with this desk's own command line,
+ * which now passes the check in desk_server_main. */
+static void first_done(void)
+{
+	first_clear(&first);
+	LOG("first password: %s has a password now; starting the session", sess_name);
+	execv("/usr/bin/desk", desk_argv);
+	LOG("first password: cannot restart desk: %s", strerror(errno));
+	snprintf(first.status, sizeof first.status, "Could not start the desktop. Restart the computer.");
+	user_paint();
+}
+
 static void user_page(int page)
 {
 	clear_fields();
 	users.page = page;
-	users.setup = 0;
 	if (!page) {
 		wm_private_panel(NULL, (Rect){0});
 		return;
 	}
 	if (page == U_LIST) users_list();
-	if (page == U_PASSWORD && !strcmp(users.people[users.index].name, sess_name))
-		users.setup = verify_user(sess_name, "") == 2;
+	if (page == U_PASSWORD && !strcmp(users.people[users.index].name, sess_name) &&
+	    no_password(sess_name)) {
+		first_open(0, NULL);
+		return;
+	}
 	if (page == U_ADD || page == U_PASSWORD)
-		strcpy(users.status, "Use at least 8 characters. Passwords are case-sensitive.");
-	if (page == U_PASSWORD && !users.setup && users.people[users.index].locked)
+		strcpy(users.status, "Use 8 to 64 characters. Passwords are case-sensitive.");
+	if (page == U_PASSWORD && users.people[users.index].locked)
 		strcpy(users.status, "Setting a password also enables this account.");
 	user_paint();
 }
@@ -262,9 +328,7 @@ static void users_open(int cmd)
 	}
 	if (page != U_LIST && auth == 2) {
 		users.next = page;
-		user_page(U_PASSWORD);
-		strcpy(users.status, "First choose a password so you can sign back in.");
-		user_paint();
+		first_open(0, "First choose a password so you can sign back in.");
 		return;
 	}
 	if (page == U_LOCK) {
@@ -363,8 +427,23 @@ static void end_session(void)
 	user_paint();
 }
 
+/* While the step waits before a session: a password set some other way
+ * (by root, or with passwd at the text console) also ends it. */
+static int users_timeout(uint32_t now, int timeout)
+{
+	if (users.page != U_FIRST || !first.boot) return timeout;
+	int t = (int)(users.check - now);
+	if (t < 0) t = 0;
+	return timeout < 0 || t < timeout ? t : timeout;
+}
+
 static void users_tick(uint32_t now)
 {
+	if (users.page == U_FIRST && first.boot && (int)(now - users.check) >= 0) {
+		users.check = now + 1000;
+		if (!no_password(sess_name)) first_done();
+		return;
+	}
 	if (users.page != U_WAIT) return;
 	char names[32];
 	if (!count_macs(names, sizeof names)) {
@@ -394,7 +473,10 @@ static void user_apply(void)
 			user_error("Choose a different account.");
 			return;
 		}
-		if (!user_check(users.name)) return;
+		/* An account without a password yet: its desktop starts with the
+		 * first-password step (desk_server_main), as BusyBox's login lets
+		 * it in without asking. */
+		if (verify_user(users.name, "") != 2 && !user_check(users.name)) return;
 		if (page == U_LOGIN) enter_session(users.name);
 		else end_session();
 		return;
@@ -415,11 +497,14 @@ static void user_apply(void)
 			return;
 		}
 	} else if (!person(getpwnam(a->name))) { user_error("Account unavailable."); return; }
-	if (page != U_TOGGLE && (strlen(users.pass) < 8 || strcmp(users.pass, users.again))) {
-		user_error("Enter matching passwords of at least 8 characters.");
+	int verdict = page == U_TOGGLE ? PASS_OK : pass_check(users.pass, users.again);
+	if (verdict != PASS_OK) {
+		user_error(pass_message(verdict));
 		return;
 	}
-	if (!(self && users.setup && verify_user(sess_name, "") == 2) && !user_check(sess_name)) return;
+	/* Always the current password of the session's user: only the step
+	 * (U_FIRST) sets a first one without it. */
+	if (!user_check(sess_name)) return;
 	if (page == U_TOGGLE) {
 		if (!strcmp(a->name, sess_name) || default_account(a->name) || a->blank) {
 			user_error("Cannot toggle the current or automatic login account.");
@@ -435,11 +520,7 @@ static void user_apply(void)
 			user_error("Could not create the account. Check Users.");
 			return;
 		}
-		char line[136];
-		snprintf(line, sizeof line, "%s:%s\n", page == U_ADD ? users.name : a->name, users.pass);
-		int failed = account_run(line, (char *[]){"/bin/busybox", "chpasswd", "-c", "sha256", NULL});
-		explicit_bzero(line, sizeof line);
-		if (failed) {
+		if (set_password(page == U_ADD ? users.name : a->name, users.pass)) {
 			users.next = 0;
 			user_page(U_LIST);
 			user_error("Password update failed. Check account access.");
@@ -457,10 +538,59 @@ static void user_apply(void)
 	user_paint();
 }
 
+static void first_save(void)
+{
+	/* Only while the account still has no password: never a way round
+	 * the current password once there is one. */
+	if (!no_password(sess_name)) {
+		if (first.boot) { first_done(); return; }
+		first_clear(&first);
+		users.next = 0;
+		user_page(U_LIST);
+		user_error("This account has a password now.");
+		return;
+	}
+	int failed = set_password(sess_name, first.pass);
+	first_clear(&first);
+	if (failed || no_password(sess_name)) {
+		LOG("first password: chpasswd failed for %s", sess_name);
+		snprintf(first.status, sizeof first.status, "The password could not be saved. Try again.");
+		user_paint();
+		return;
+	}
+	LOG("first password: set for %s at the screen", sess_name);
+	if (first.boot) { first_done(); return; }
+	int next = users.next;
+	users.next = 0;
+	if (next) {
+		users_open(next == U_LOCK ? CMD_LOCK : next == U_SWITCH ? CMD_SWITCH_USER : CMD_LOGOUT);
+		return;
+	}
+	user_page(U_LIST);
+	strcpy(users.status, "Account updated.");
+	user_paint();
+}
+
+static void first_key(int kind, int ch)
+{
+	int x = wm_ptr_x-user_bounds().x0, y = wm_ptr_y-user_bounds().y0;
+	switch (first_input(&first, kind, ch, x, y)) {
+	case FIRST_DRAW: user_paint(); break;
+	case FIRST_SAVE: first_save(); break;
+	case FIRST_CANCEL:
+		first_clear(&first);
+		users.next = 0;
+		user_page(0);
+		break;
+	case FIRST_RESTART: power(CMD_RESTART); break;
+	case FIRST_SHUTDOWN: power(CMD_SHUTDOWN); break;
+	}
+}
+
 static void user_cancel(void)
 {
 	int page = users.page;
-	if (page == U_LOGIN || page == U_LOCK) return;
+	if (page == U_LOGIN || page == U_LOCK || page == U_FIRST) return;
 	int list = !users.next && (page == U_ADD || page == U_PASSWORD || page == U_TOGGLE);
 	users.next = 0;
 	user_page(list ? U_LIST : 0);
@@ -472,6 +602,12 @@ static void user_input(int code, int ch)
 	int click = code == BTN_LEFT;
 	int button = click && y >= 216 && y < 240;
 	const char *label;
+	if (users.page == U_FIRST) {
+		first_key(click ? FIRST_CLICK : code == KEY_ESC ? FIRST_ESC :
+		          code == KEY_ENTER || code == KEY_KPENTER ? FIRST_ENTER :
+		          code == KEY_TAB ? FIRST_TAB : code == KEY_BACKSPACE ? FIRST_BACK : FIRST_KEY, ch);
+		return;
+	}
 	if (code == KEY_ESC || (button && users.page != U_LIST && x >= 221 && x < 301)) {
 		user_cancel();
 		return;
@@ -510,6 +646,12 @@ static void user_input(int code, int ch)
 		char *p = user_field(users.field, &label);
 		if (!p) return;
 		size_t len = strlen(p), limit = p == users.name ? sizeof users.name : sizeof users.pass;
+		/* a new password: at most PASS_MAX, and say so */
+		if ((p == users.pass || p == users.again) && ch >= 32 && ch < 127 && len >= PASS_MAX) {
+			snprintf(users.status, sizeof users.status, "%s", pass_message(PASS_LONG));
+			user_paint();
+			return;
+		}
 		if (code == KEY_BACKSPACE && len) p[len-1] = 0;
 		else if (ch >= 32 && ch < 127 && len+1 < limit) { p[len] = ch; p[len+1] = 0; }
 		else return;
