@@ -838,11 +838,29 @@ static void *desk_input_func(void *arg)
 	unsigned held = 0;
 	uint32 last_scan = 0;
 	unsigned moves = 0;
+	// Quiet scan: a whole Mac (no shape scan) that has had nothing from
+	// desk for QUIET_SCAN_TICKS. Then the passive scan only feeds the tick
+	// watchdog (500 ms), the crash and error-box checks (seconds) and the
+	// Mac's clipboard, so it runs every QUIET_SCAN_MS instead of 100 ms.
+	// In Snow's 16 MHz SE/30 each wake of this thread (two switches, poll,
+	// two clock reads) took about 2 ms, 2% of the CPU at 10 a second, while
+	// the Mac computed in front. Any message from desk wakes poll at once and
+	// restores 100 ms. So does a tick count that did not move since the last
+	// pass (30 ticks are due in 500 ms): the tick watchdog then gets its
+	// 100 ms checks even when the stall begins in a quiet spell.
+	// MACBOX_QUIET_SCAN=0 or /etc/macbox/no-quiet-scan turns it off.
+	enum { QUIET_SCAN_TICKS = 60, QUIET_SCAN_MS = 500 };
+	const char *qs = getenv("MACBOX_QUIET_SCAN");
+	const bool quiet_scan = !shapes && (!qs || strcmp(qs, "0")) &&
+		access("/etc/macbox/no-quiet-scan", F_OK) != 0;
+	uint32 last_msg = macbox_tick_count(), last_pass = last_msg;
 	while (!desk_cancel) {
 		// During a motion burst, give ADB the next position without walking
 		// every Mac window or taking the clipboard lock on every sample.
 		// The count bound keeps watchdogs alive even if the tick stalls.
 		uint32 now = macbox_tick_count();
+		const bool ticking = now != last_pass;
+		last_pass = now;
 		if (!moves || now != last_scan || moves >= 8) {
 			moves = 0;
 			last_scan = now;
@@ -861,6 +879,8 @@ static void *desk_input_func(void *arg)
 		// scans can wait while the Mac thread itself is parked.
 		int interval = MacboxLongWait() ? 150 :
 			shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100;
+		if (quiet_scan && interval == 100 && ticking && now - last_msg >= QUIET_SCAN_TICKS)
+			interval = QUIET_SCAN_MS;
 		if (poll(&pf, 1, interval) <= 0) {
 			moves = 0;
 			continue;
@@ -868,6 +888,7 @@ static void *desk_input_func(void *arg)
 		unsigned consecutive = moves;
 		int n = desk_recv_input(msg, sizeof msg);
 		if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+		last_msg = macbox_tick_count();
 		if (n <= 0) {
 			__atomic_store_n(&desk_background, 0, __ATOMIC_RELAXED);
 			SfDeskGone();		// a native file dialog cannot answer now

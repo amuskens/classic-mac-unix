@@ -2187,8 +2187,8 @@ static int parse(WebDoc *d, const char *url, const char *type, const char *body,
 	if (d->kind == 0) {
 		char why[200];
 		size_t tn = type ? strcspn(type, "; ") : 0;
-		if (tn) snprintf(why, sizeof why, "Expedition cannot show this kind of file (%.*s). Command-S saves it in Downloads.", (int)(tn > 80 ? 80 : tn), type);
-		else snprintf(why, sizeof why, "Expedition cannot show this kind of file. Command-S saves it in Downloads.");
+		if (tn) snprintf(why, sizeof why, "Expedition cannot show this kind of file (%.*s). Command-S saves it in Downloads/Expedition.", (int)(tn > 80 ? 80 : tn), type);
+		else snprintf(why, sizeof why, "Expedition cannot show this kind of file. Command-S saves it in Downloads/Expedition.");
 		emit_str(P, why);
 		return -1;
 	}

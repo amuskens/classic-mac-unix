@@ -51,7 +51,7 @@ static const char home_page[] =
 	"while they are off, a click on a picture's box fetches that one.</p>"
 	"<p><b>Keys:</b> Command-L address, Command-R reload, Command-[ back, Command-] forward, "
 	"Command-F find, Command-G find again, Command-D bookmark the page, Command-B bookmarks, "
-	"Command-U the page's source, Command-S save in Downloads. "
+	"Command-U the page's source, Command-S save in Downloads/Expedition. "
 	"Space and the arrows scroll, Esc stops. Drag across text to select it.</p>";
 
 /* ------------------------------------------------------------ geometry */
