@@ -666,9 +666,20 @@ one-session plan for the Quadra is in
 |---|---|---|---|
 | `remote-ssh-watch` (disks with Remote Access) | every 10 s: `pidof`, `stat`, `grep`, subshells | parked while desk's server listens; builtins only ([remote access](remote-access.md#cost)) | `/etc/remote/no-park`, `REMOTE_SSH_PARK=0` |
 | `macprintd` | every second | only for a deadline ([printing](printing.md#the-service)) | `/etc/macprint/tick`, `macprintd -t` |
-| desk's quiet hint | none | `/run/desk/quiet` while a Mac is the active window | `/etc/desk/no-quiet-hint`, `DESK_NO_QUIET_HINT` |
+| desk's quiet hint | none | `/run/desk/quiet` while a Mac is the active window or runs behind the bare desktop; held 3 s through an overview, panel or animation; cleared at once for another application; remade if removed | `/etc/desk/no-quiet-hint`, `DESK_NO_QUIET_HINT`; `/etc/desk/quiet-hint-front-only` or `DESK_QUIET_HOLD_MS=0` for the first version (active Mac only, no hold) |
 | Finder idle checks | every 1.5 s | every 6 s under the hint, at once after it | `DESK_FINDER_QUIET_MS=1500` |
-| BlueSCSI Wi-Fi idle reads | 250 ms ceiling, 1 s on standby | 1 s and 5 s under the hint ([networking](networking.md#idle-polling)) | `BLUESCSI_WIFI_QUIET_MS=0` |
+| BlueSCSI Wi-Fi idle reads | 250 ms ceiling, 1 s on standby, status every 3 s | 1 s and 10 s under the hint, a standby spare's status every 10 s ([networking](networking.md#idle-polling)) | `BLUESCSI_WIFI_QUIET_MS=0`; `BLUESCSI_WIFI_QUIET_STANDBY_MS=5000` for the first version |
+
+On the Quadra 610 (overnight 2026-12-22) the hint made by hand halved
+interrupt time (4.6% to 1.7%) and gave Speedometer CPU 0.584 visible,
+but the hint set by desk gave 0.490 with 19 to 25 ESP interrupts a
+second against 15. desk's log of that run did not record when the hint
+was set, so the cause is not known; the busy and idle flips under a
+second that were seen came from the quiet front Mac (#83), not from the
+hint. The hint's rules were made sturdier for the next run
+(desktop/src/quiet_hint.h): a hold, a minimised Mac, the file remade if
+gone, and every change logged (`quiet hint on (a Mac is active)`) in
+/run/desk/desk.log. Not yet measured on a real Mac.
 
 Speedometer 4.02 CPU in a MacBox on the Snow SE/30 (2 runs each; `main`
 is f97e6df; Mac code is the share of all cycles spent in the Mac's RAM,

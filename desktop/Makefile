@@ -79,7 +79,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint
 	$(OBJ)/test_printconf
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
@@ -96,6 +96,7 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_finder
 	$(OBJ)/test_launch_boost
 	$(OBJ)/test_mac_priority
+	$(OBJ)/test_quiet_hint
 	$(OBJ)/test_filedialog $(OBJ)/shots
 	$(OBJ)/test_grants
 	$(OBJ)/test_findindex
@@ -168,6 +169,9 @@ $(OBJ)/test_clip: src/test_clip.c src/clip.c $(HDRS)
 $(OBJ)/test_launch_boost: src/test_launch_boost.c src/launch_boost.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_launch_boost.c
+$(OBJ)/test_quiet_hint: src/test_quiet_hint.c src/quiet_hint.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_quiet_hint.c
 $(OBJ)/test_mac_priority: src/test_mac_priority.c src/mac_priority.h src/launch_boost.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_mac_priority.c
