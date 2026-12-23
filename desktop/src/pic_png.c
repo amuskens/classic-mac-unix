@@ -6,6 +6,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include "bounds.h"
 #include "pic.h"
 #include "inflate.h"
 
@@ -23,7 +24,7 @@ typedef struct {
 static int more(Inflate *z)
 {
 	Png *g = z->user;
-	while (g->pos + 12 <= g->n) {
+	while (span_ok(g->pos, 12, g->n)) {
 		uint32_t len = pic_be32(g->d + g->pos);
 		const uint8_t *type = g->d + g->pos + 4;
 		if (len > g->n - g->pos - 12) return 0;
@@ -152,7 +153,7 @@ int png_decode(const uint8_t *d, size_t n, PicSink *s)
 	memset(g->alpha, 255, sizeof g->alpha);
 	/* The chunks before the picture data. */
 	size_t pos = 33;
-	while (pos + 12 <= n) {
+	while (span_ok(pos, 12, n)) {
 		uint32_t len = pic_be32(d + pos);
 		const uint8_t *type = d + pos + 4, *data = d + pos + 8;
 		if (len > n - pos - 12) goto done;
@@ -196,9 +197,10 @@ int png_decode(const uint8_t *d, size_t n, PicSink *s)
 		rc = 0;
 		goto done;
 	}
-	/* Adam7 arrives in seven passes: the whole picture has to be held. */
-	size_t total = (size_t)w * h * och;
-	if (total > (size_t)s->max_bytes * 2 + (1 << 20) || !(img = malloc(total))) {
+	/* Adam7 arrives in seven passes: the whole picture has to be held,
+	 * within twice what the stored picture may take and a megabyte. */
+	size_t total = bytes3(w, h, och, allowance(s->max_bytes, 2));
+	if (!total || !(img = malloc(total))) {
 		s->err = "There is not enough memory to show this interlaced picture.";
 		goto done;
 	}
