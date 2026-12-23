@@ -117,7 +117,9 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 $(OBJ)/test_confine: src/test_confine.c src/confine.c src/web_confine.c src/confine.h src/web_confine.h src/web_local.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_confine.c src/confine.c src/web_confine.c
-WEBTEST  = src/test_web.c $(WEB:%=src/%) $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+# test_web reads a file back by its address through web_fetch.c, which asks
+# the confinement what state it is in
+WEBTEST  = src/test_web.c $(WEB:%=src/%) src/web_fetch.c src/web_confine.c src/confine.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
 $(OBJ)/test_web: $(WEBTEST) $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ $(WEBTEST)
