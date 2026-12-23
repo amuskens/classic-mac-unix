@@ -246,6 +246,134 @@ static int racing_page_map(Win *w, uint32_t *map)
 	return 5;
 }
 
+/* Write-only copies and the unattended display share (docs/desktop.md).
+ * A windowed Mac on an 8-bit frame buffer reports pages [wo_lo, wo_hi). */
+static int wo_lo, wo_hi;
+static int range_pages(Win *w, uint32_t *map)
+{
+	(void)w;
+	memset(map, 0, DESK_DIRTY_WORDS * sizeof *map);
+	for (int i = wo_lo; i < wo_hi; i++) map[i / 32] |= 1u << (i % 32);
+	return wo_hi - wo_lo;
+}
+
+static void test_visible_mac(uint32_t *clock)
+{
+	uint32_t t = *clock;
+	enum { VW = 512, VH = 384 };	/* 8 rows a page: 48 pages, a quarter is 12 */
+	uint8_t *buf = malloc(VW * VH);
+	memset(buf, C_GRAY3, VW * VH);
+	Surface ms;
+	surface_init(&ms, buf, VW, VH, VW);
+	move_to(790, 300, &t);
+	Win *w = wm_create(VW, VH, 60, 60, "Graphics", DESK_WF_POLL | DESK_WF_RAW, buf, VW, NULL, WK_CLIENT);
+	w->buf_size = VW * VH;
+	w->dirty_pages = range_pages;
+	int was_fb = wm_direct_fb;
+	wm_direct_fb = 1;
+	wo_lo = wo_hi = 0;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(w->page_polls == 1, "page tracking on the visible Mac");
+	check_consistent("visible Mac: first poll");
+
+	/* A graphics test fills 64 rows: 8 pages, more than a 32-row change
+	 * can touch (5) and fewer than a quarter of the window (12). */
+	gfx_fill(&ms, rect_make(10, 64, 400, 64), C_RED);
+	wo_lo = 8; wo_hi = 16;
+	unsigned direct = w->direct_rows;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(w->direct_rows - direct == 64, "8 written pages are copied without reading video memory (%u rows)",
+	      w->direct_rows - direct);
+	check_consistent("visible Mac: write-only copy");
+
+	/* A caret: two pages, compared as before, so its damage stays small. */
+	gfx_fill(&ms, rect_make(300, 200, 1, 12), C_BLACK);
+	wo_lo = 25; wo_hi = 27;
+	direct = w->direct_rows;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(w->direct_rows == direct, "a caret keeps the comparing copy");
+	check_consistent("visible Mac: caret");
+	wo_lo = wo_hi = 0;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	gfx_fill(&ms, rect_make(300, 200, 1, 12), C_GRAY3);
+	wo_lo = 25; wo_hi = 27;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(w->small_change, "the caret's damage stays small (blinking does not count as animation)");
+
+	/* The native arrow is hidden over the Mac's own content, but it can
+	 * reach into it from the frame beside it. Its rows are compared,
+	 * which refreshes its saved background; the rows above and below
+	 * are written blind. */
+	move_to(w->content.x0 - 4, w->content.y0 + 90, &t);
+	gfx_fill(&ms, rect_make(0, 64, VW, 64), C_BLUE);
+	wo_lo = 8; wo_hi = 16;
+	direct = w->direct_rows;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	unsigned blind = w->direct_rows - direct;
+	CHECK(blind > 0 && blind < 64, "rows under the arrow are compared, the others written (%u rows)", blind);
+	int wrong = 0;
+	for (int y = 64; y < 128; y++)
+		for (int x = 0; x < VW; x++) {
+			int sx = w->content.x0 + x, sy = w->content.y0 + y;
+			if (sx >= wm_ptr_x - 1 && sx < wm_ptr_x + 15 && sy >= wm_ptr_y - 1 && sy < wm_ptr_y + 23) continue;
+			wrong += scr.pix[sy * scr.stride + sx] != C_BLUE;
+		}
+	CHECK(!wrong, "write-only copy beside the arrow (%d pixels differ)", wrong);
+	move_to(790, 300, &t);
+	check_consistent("visible Mac: the arrow's saved background is current");
+
+	/* The switch (/etc/desk/no-write-only): compare as before. */
+	wm_write_only = 0;
+	gfx_fill(&ms, rect_make(0, 64, VW, 64), C_GRAY4);
+	direct = w->direct_rows;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(w->direct_rows == direct, "no-write-only compares an 8-page change");
+	check_consistent("visible Mac: write-only copies off");
+	wm_write_only = 1;
+
+	/* Unattended display share: a 60 ms poll of a Mac nobody touched for
+	 * 2 s waits 300 ms (20%), not 2 x 60 ms; at most a second. */
+	w->last_input = t - 3000;
+	w->favor_foreground = 0;
+	w->poll_cost = 80;	/* (the tick averages in this poll's ~0 ms: 60) */
+	w->quiet = 0;
+	gfx_fill(&ms, rect_make(0, 64, VW, 64), C_RED);
+	w->next_poll = 0;
+	uint32_t start = t += 100;
+	wm_tick(start);
+	CHECK(w->next_poll - start >= 280 && w->next_poll - start <= 320,
+	      "unattended polls take at most a fifth of the time (%u ms)", w->next_poll - start);
+	w->poll_cost = 533;
+	w->next_poll = 0;
+	wm_tick(start = t += 1000);
+	CHECK(w->next_poll - start <= 1000 && w->next_poll - start >= 800,
+	      "an unattended poll waits at most a second (%u ms)", w->next_poll - start);
+	w->last_input = t;
+	w->poll_cost = 80;
+	w->next_poll = 0;
+	wm_tick(start = t += 100);
+	CHECK(w->next_poll - start < 200, "input brings the usual budget back (%u ms)", w->next_poll - start);
+	wm_display_share = 0;
+	w->last_input = t - 3000;
+	w->poll_cost = 80;
+	w->next_poll = 0;
+	wm_tick(start = t += 100);
+	CHECK(w->next_poll - start < 200, "no-display-share keeps twice the poll cost (%u ms)", w->next_poll - start);
+	wm_display_share = WM_DISPLAY_SHARE;
+
+	wm_direct_fb = was_fb;
+	wm_destroy(w);
+	free(buf);
+	*clock = t;
+}
+
 static void check_acceleration(Win *w, uint32_t *clock)
 {
 	uint32_t t = *clock;
@@ -558,7 +686,14 @@ static void check_acceleration(Win *w, uint32_t *clock)
 	w->poll_cost = 80;
 	w->buf[67*800+27] = C_BLUE;
 	wm_tick(t += 400);
+	CHECK(w->poll_delay == 100 / WM_DISPLAY_SHARE * w->poll_cost,
+	      "an unattended display share limits passive display scans (%u ms)", w->poll_delay);
+	wm_display_share = 0;
+	w->poll_cost = 80;
+	w->buf[67*800+27] = C_RED;
+	wm_tick(t += 400);
 	CHECK(w->poll_delay == 4 * w->poll_cost, "foreground mode limits passive display scans");
+	wm_display_share = WM_DISPLAY_SHARE;
 	w->poll_cost = 0;
 	wm_key(30,1,'a',0,++t);
 	wm_key(30,0,'a',0,++t);
@@ -2314,6 +2449,8 @@ int main(int argc, char **argv)
 	mac->last_input = t;
 	mac->next_poll = 0;
 	wm_tick(t += 100);
+
+	test_visible_mac(&t);
 
 	/* ---- several Macs: two more polled raw windows with close boxes */
 	uint8_t *b2 = calloc(MW, MH), *b3 = calloc(MW, MH);

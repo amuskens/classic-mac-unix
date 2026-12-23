@@ -119,6 +119,15 @@ extern int wm_dock_slide;	/* animate automatic Dock hiding (default on) */
 extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
 extern int wm_quiet_front; /* poll a busy front Mac with no input less often (default on) */
+/* Unattended display share: at most this percentage of the time goes to
+ * polling a front Mac that nobody has touched for 2 s (0: no limit
+ * beyond the usual budget). docs/desktop.md "Unattended display share". */
+#define WM_DISPLAY_SHARE 20
+extern int wm_display_share;
+/* Copy tracked pages of a windowed Mac to an 8-bit frame buffer without
+ * reading video memory first, once a poll has more than a small
+ * change (default on). docs/desktop.md "Write-only copies". */
+extern int wm_write_only;
 /* DESK_BUSY from the Mac that owns W. */
 void wm_mac_busy(Win *w, int busy, uint32_t now);
 int wm_fullscreen(const Win *w);

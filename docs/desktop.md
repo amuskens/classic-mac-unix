@@ -291,6 +291,61 @@ most once a second, when a Mac reports that it is busy, so the switch
 applies from the next busy Mac without a restart. With `-v`, desk logs each
 report (`mac TITLE: busy` and `idle again`).
 
+**Unattended display share.** Quiet polling does not cover a Mac that
+redraws much of its window without stopping. Speedometer's Graphics tests
+are one example, a game or a movie another. Quiet polling ends after two
+large changes in a row, and Speedometer also reaches an idle point between
+tests. Such a Mac falls back to the usual budget. The interval starts a
+poll cost after the start of the previous poll, so a budget of twice the
+cost gives desk half the processor, and four times the cost (Favor
+foreground) gives it a quarter. On the Quadra 610, desk took 33 to 40% in
+the display part of a visible CPU test
+(`out/quadra-overnight-2026-12-22/gap.md`). Once nobody has touched the
+front Mac for 2 s and no button is down, desk now spaces its polls at
+least 100 / *share* poll costs apart, so they take at most *share* percent
+of the time. The default share is 20%. The interval never exceeds 1 s for
+this reason, and input brings back the interactive rate at once. With a
+40 ms poll the Mac is shown 5 times a second instead of 12 (Balanced) or
+6 (Favor foreground).
+
+Expected effect, from arithmetic only, not measured: if desk takes the
+33 to 40% seen in the CPU test, a visible Graphics test gets about 0.72
+of the processor instead of 0.57. That would take it from 0.49 to about
+0.58 to 0.62. If desk takes the 19 to 24% seen on Snow, the gain is at
+most about 5%. `DESK_DISPLAY_SHARE=N` sets the share in percent (0 or
+100 turns it off). `/etc/desk/no-display-share` turns it off. desk reads
+both at the same times as the quiet front switch.
+
+**Write-only copies.** On an 8-bit frame buffer the desktop draws into
+video memory itself (`wm_direct_fb`). On the 68040 that memory is mapped
+cache-inhibited and serialized, so each longword read costs a bus cycle,
+about as much as a write. The comparing copy (`sync_row`) reads each
+longword of a written page from video memory and writes the ones that
+differ. For a page the Mac redrew completely, that is twice the traffic of
+a plain write. For a page it did not change, it is the same traffic.
+Before, a windowed Mac's pages went through the comparing copy unless a
+quarter of the window or more had been written. Now they are written
+blind whenever more pages were written than a change 32 rows tall can
+touch: (32 × stride + 4095) / 4096 + 1 pages, which is 6 for a 640-pixel
+Mac, so 7 pages or more are written blind. Smaller changes such as a caret or a blinking icon are still
+compared, so their damage stays small and the interval can back off. The
+four rows under the rounded corner are still compared, and so are the
+rows the native arrow covers (it is hidden over the Mac's own content,
+but it can reach in from the frame). Comparing them keeps the arrow's
+saved background current.
+
+Estimate for the Quadra 610, from a bus model, not measured. A longword
+of video memory costs *T*, assumed to be 0.25 to 0.5 µs. A 640-pixel page
+holds 1024 longwords. A fully redrawn page then costs 0.5 to 1 ms
+compared and 0.25 to 0.5 ms written blind. A Graphics poll that collects
+7 to 18 pages costs 3.5 to 18 ms before and 1.8 to 9 ms after, besides the
+collection system call. Where the 65 ms floor sets the interval (a poll
+under 13 ms), desk's share falls in proportion. Elsewhere the Mac is
+shown more often within the same share. A host micro-benchmark cannot
+show this, because a host has no uncached video memory.
+`/etc/desk/no-write-only` or `DESK_NO_WRITE_ONLY` turns it off. Both
+changes have a [test plan](visible-graphics-test-plan.md).
+
 **Screen size.** A Mac's screen size is fixed when it boots (Basilisk offers
 the modes, the Mac chooses at startup and in the Monitors control panel). The
 window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,

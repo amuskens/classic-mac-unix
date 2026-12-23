@@ -82,7 +82,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_web
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_web
 	$(OBJ)/test_printconf
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
@@ -99,6 +99,7 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_finder
 	$(OBJ)/test_launch_boost
 	$(OBJ)/test_mac_priority
+	$(OBJ)/test_quiet_hint
 	$(OBJ)/test_filedialog $(OBJ)/shots
 	$(OBJ)/test_grants
 	$(OBJ)/test_findindex
@@ -169,15 +170,23 @@ $(OBJ)/test_grants: src/test_grants.c src/grants.c src/grants.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_grants.c src/grants.c
 
-$(OBJ)/test_filedialog: src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c ../macbox/extfs_types.h $(HDRS)
+$(OBJ)/test_filedialog: src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c ../macbox/extfs_types.h ../macbox/sf_layout.h $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c
+# macOS only: the layout of a customised file dialog, read by Swift
+test-swift: ../tools/sfprobe/layout.swift ../macbox/sf_layout.h
+	@mkdir -p $(OBJ)
+	swiftc -import-objc-header ../macbox/sf_layout.h -o $(OBJ)/layout_swift ../tools/sfprobe/layout.swift
+	$(OBJ)/layout_swift
 $(OBJ)/test_clip: src/test_clip.c src/clip.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_clip.c src/clip.c
 $(OBJ)/test_launch_boost: src/test_launch_boost.c src/launch_boost.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_launch_boost.c
+$(OBJ)/test_quiet_hint: src/test_quiet_hint.c src/quiet_hint.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_quiet_hint.c
 $(OBJ)/test_mac_priority: src/test_mac_priority.c src/mac_priority.h src/launch_boost.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_mac_priority.c

@@ -164,14 +164,14 @@ int main(void)
 	assert(p.idle_ms == 100);
 
 	/* desk's quiet hint: idle reads every second at most, a standby
-	 * adapter every 5 s; a frame for this Mac is fast at once. */
+	 * adapter every 10 s; a frame for this Mac is fast at once. */
 	p = normal;
 	wifi_poll_quiet(&p, 1, 1000, 250, 1000);
 	assert(p.idle_max == 1000 && p.standby_ms == WIFI_QUIET_STANDBY);
 	quiet_reads(&p, 60000, 0);
 	assert(p.idle_ms == 1000 && quiet_reads(&p, 10000, 0) <= 11);
 	assert(wifi_poll_next(&p, 1, 1, 64, 0) == 1 && p.idle_ms == 20);
-	quiet_reads(&p, 600000, 1); /* it climbs 25 ms a read */
+	quiet_reads(&p, 3000000, 1); /* it climbs 25 ms a read */
 	assert(p.idle_ms == WIFI_QUIET_STANDBY);
 	/* Broadcast chatter while quiet: the ring rule still holds. */
 	for (int rate = 1; rate <= 200; rate++) {
@@ -201,6 +201,28 @@ int main(void)
 	p = old;
 	wifi_poll_quiet(&p, 1, 1000, 250, 1000);
 	assert(p.idle_max == 250);
+
+	/* A spare under the hint: its status every 10 s too; busy, the
+	 * carrier and no hint keep the 3 s or 0.4 s. */
+	p = normal;
+	assert(wifi_refresh_ms(&p, 0, 0, 0) == WIFI_REFRESH);
+	assert(wifi_refresh_ms(&p, 0, 1, 0) == WIFI_REFRESH);
+	assert(wifi_refresh_ms(&p, 0, 0, 1) == WIFI_REFRESH);
+	assert(wifi_refresh_ms(&p, 0, 1, 1) == WIFI_QUIET_STANDBY);
+	assert(wifi_refresh_ms(&p, 1, 1, 1) == WIFI_REFRESH_BUSY);
+	/* BLUESCSI_WIFI_QUIET_STANDBY_MS=5000: the first version of the hint. */
+	p = normal;
+	p.quiet_standby = WIFI_QUIET_STANDBY_FIRST;
+	wifi_poll_quiet(&p, 1, 1000, 250, 1000);
+	assert(p.standby_ms == 5000 && wifi_refresh_ms(&p, 0, 1, 1) == WIFI_REFRESH);
+	/* No standby ceiling (BLUESCSI_WIFI_STANDBY_MS=0) or the old policy:
+	 * the spare is not parked. */
+	p = normal;
+	p.standby_ms = 0;
+	wifi_poll_quiet(&p, 1, 1000, 250, 0);
+	assert(p.standby_ms == 0 && wifi_refresh_ms(&p, 0, 1, 1) == WIFI_REFRESH);
+	p = old;
+	assert(wifi_refresh_ms(&p, 0, 1, 1) == WIFI_REFRESH);
 
 	/* BLUESCSI_WIFI_FAST_POLL=1: the earlier policy exactly. */
 	p = old;

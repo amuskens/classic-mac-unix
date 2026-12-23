@@ -376,6 +376,34 @@ Known, not fixed; none blocks the QEMU desktop or the .hda boot.
   docs/macbox-robustness.md used ad-hoc scripts that are not committed
   (the colour counter is: `scripts/count-colours.py`).
 
+## Open: the unattended display share may cost a visible 1-bit Mac about 4%
+
+Measured in Snow (SE/30, 1-bit screen), n=1 per image, not on a real Mac.
+On `main` from 2026-12-22 with #115, #90, #88 and #92, the visible
+Speedometer CPU score was 0.205 in two runs. With #92 taken out it was 0.213.
+Desk's `display_present` rose from 0.6% to 2.6% of the run. On the
+6d4f754 base the same #92 cost nothing (0.213 / 0.211), so the figure may
+also be scatter (out/030-stack/REPORT.md).
+
+The write-only copy is not the cause. It needs `wm_direct_fb`, and
+`server.c` sets that only on an 8-bit colour frame buffer. A 1-bit screen
+draws into a shadow surface, so `sync_pages` never takes the write-only
+path there. On that screen #92 can only change when desk polls: the
+unattended display share (`poll_interval` in `wm.c`) spaces polls up to
+`poll_cost * 100 / 20` ms apart once nobody has touched the Mac for 2 s.
+
+Likely cause, not yet confirmed: each poll merges all of its changes into
+one bounding rectangle (`changed` in `poll_window`). Wider spacing gathers
+changes from more places on the screen, such as Speedometer's needle and
+its counters, so each `screen_end` converts a larger rectangle to 1 bit,
+much of it unchanged. Larger changes can also push `big_changes` to 2,
+which turns off the quiet-front schedule of one poll every 1 to 2 s.
+
+To test: run the visible bench with `DESK_DISPLAY_SHARE=100` (share off),
+and compare desk's poll and present counts.
+If the share is the cause, apply it only on 8-bit screens, or present each
+changed span on its own.
+
 ## Lower screen depths (docs/desktop.md)
 
 Black & White, 4 and 16 colours (and 256 on a Thousands or Millions screen)

@@ -544,6 +544,111 @@ about 0.75 ms there, about 4.2% of the processor, and the signal about
 0.58, and the fall in switches could add a little. This is arithmetic,
 not a measurement.
 
+#### The foreground wait while a Mac computes
+
+Speedometer's CPU test on the Quadra scored either about 0.53 to 0.62
+or about 0.39 to 0.48 in the same session. The overnight data of
+22 December (`out/quadra-overnight-2026-12-22/`) show the same Mac
+CPU time in a high and a low run (b2 0.588, b3 0.425: 526 and 527
+jiffies), and in the low runs the processor was idle while the test ran:
+the Mac thread was asleep for roughly 0.5 to 0.8 s inside the timed
+part. Of 18 runs with the Mac under 80% of the first five seconds, 16
+scored 0.48 or less. `_Microseconds` and Ticks are wall time, so a
+sleep is charged to the pass. This reading has not been confirmed by a
+run with the wait counters below.
+
+Where the Mac thread can sleep while an application computes, on main
+before this change:
+
+1. At SynchIdleTime with no event pending (`DeskIdleWait`,
+   `MacboxForegroundWait`), whenever the application calls
+   `WaitNextEvent` or `GetNextEvent` between passes. A one-period wait
+   ends on the next tick (the timer signal, or the 10 ms failsafe with
+   the tick thread). Once the quiet foreground wait is eligible (32
+   visits over 120 ticks, each within two ticks of the last) a wait
+   lasts up to 8 periods: 175 ms failsafe with the tick thread, or its
+   own absolute deadline with the tick signal.
+2. The background pause and `MacboxSoundWait` do not apply to a
+   foreground Mac without sound.
+3. Page faults and I/O, which a CPU test should not cause.
+
+Nothing in (1) asked whether the Mac was in the middle of a timed loop.
+
+Now (`macbox/basilisk/wait_pace.h`, host test
+`tools/speed/wait-pace-test.cpp`):
+
+- **No sleep while timing.** A visit after a `_Microseconds` call does
+  not sleep. An application that reads the clock on every pass of an
+  otherwise idle event loop would never sleep again, so after 8 such
+  visits in a row, each back within half a period, the clock reads no
+  longer count until a visit comes after a longer gap.
+- **No sleep while computing.** A visit after more than one period
+  (16.6 ms) of work since the Mac last slept does not sleep. It sleeps
+  again on its second visit in a row back within half a period. An idle
+  Mac returns within a fraction of a period of each wake and sleeps as
+  before; a loop that takes up to one period between wakes (a slow
+  SE/30) also still sleeps on every visit.
+- A visit that does not sleep returns at once, without Basilisk's own
+  10 ms sleep, and restarts the quiet wait's grace period.
+- **Every idle wait ends at its tick deadline** on `CLOCK_MONOTONIC`
+  (the tick signal's timer or the tick thread's schedule, from the same
+  start time), never later than the limit it had before (10 ms for one
+  period, 175 ms quiet, 120 ms background, the held signal's own
+  deadline). A late tick thread or timer signal no longer stretches a
+  wait; a wait that ends just before its post comes back and waits
+  again.
+- Cost: one `clock_gettime` system call per visit and one after each
+  wait.
+- **Off switch.** `/etc/macbox/no-wait-pace` or `MACBOX_WAIT_PACE=0`,
+  read when a Mac starts, restores main's waits (the log says
+  `wait pace off`).
+- **Counters.** The SIGUSR2 sample prints `wait pace on: skipped busy N
+  timing N, clock-idle sleeps N, waits capped N, foreground slept N ms,
+  longest N us (N us since last sample)`. "Capped" counts waits that
+  ended at their tick deadline without a post. "Since last sample" is
+  reset by each sample, so a sample before and after a run gives that
+  run's longest wait.
+
+Limits: work done in chunks shorter than half a period, between idle
+visits and without clock reads, still looks idle. So do 8 or more
+short passes in a row that each read the clock: from the ninth they
+sleep again. Speedometer without the `_Microseconds` trap (before System 7.5)
+times with the Time Manager, which this rule does not watch.
+
+Untested on any Mac and in any emulator; only the decision logic has
+host tests. Not compiled for m68k when written.
+
+Quadra test plan (one machine, one agent, about an hour):
+
+1. Boot the image with this macbox, nothing else changed. Start
+   Speedometer 4.02 alone from the Finder. Check the log for no
+   `wait pace off`.
+2. Never pause the Wi-Fi worker that carries the address (`bswifi0`
+   on 192.168.0.106) unless Ethernet or a serial console is attached.
+   Run the measuring script detached, as `tools/appmacs/steal-probe.sh`
+   does, and stop at most the spare adapter's worker.
+3. For each condition, 5 CPU-test runs with the window visible and 5
+   minimised. Per run record: score; `kill -USR2` of the Mac before and
+   after, and the deltas of `foreground waits`, `quiet waits`,
+   `skipped busy`, `skipped timing`, `waits capped`, `foreground slept`
+   and the `longest ... since last sample`; `_Microseconds calls`; the
+   Mac main thread's CPU share in the first 5 s after OK and over the
+   whole test (`/proc/PID/task/PID/stat`, `/proc/stat`).
+4. Conditions: (a) pace on; (b) `touch /etc/macbox/no-wait-pace` and
+   restart Speedometer (main's waits); (c) pace on again. Report the
+   median of 5 per condition and window state, not the mean, with every
+   run's Mac CPU share beside its score. A run whose first-window share
+   is under 80% is flagged, not dropped.
+5. Expected if the reading above is right: with the pace on, `foreground
+   slept` during a CPU test is near zero, the low mode (0.39 to 0.48)
+   disappears and the median rises to the high mode (about 0.55 to
+   0.6). If the low runs remain and `foreground slept` is small, the
+   lost time is elsewhere (the tick signal builds already lacked the
+   pattern; check page faults and the sampler's non-R samples).
+6. Idle check: leave Speedometer idle 60 s with the pace on and off and
+   compare the Mac thread's CPU share and voluntary switches a second.
+   They should match within noise.
+
 #### Launch time
 
 Measured on 21 December, from the `desk-import` command to the app
@@ -666,9 +771,20 @@ one-session plan for the Quadra is in
 |---|---|---|---|
 | `remote-ssh-watch` (disks with Remote Access) | every 10 s: `pidof`, `stat`, `grep`, subshells | parked while desk's server listens; builtins only ([remote access](remote-access.md#cost)) | `/etc/remote/no-park`, `REMOTE_SSH_PARK=0` |
 | `macprintd` | every second | only for a deadline ([printing](printing.md#the-service)) | `/etc/macprint/tick`, `macprintd -t` |
-| desk's quiet hint | none | `/run/desk/quiet` while a Mac is the active window | `/etc/desk/no-quiet-hint`, `DESK_NO_QUIET_HINT` |
+| desk's quiet hint | none | `/run/desk/quiet` while a Mac is the active window or runs behind the bare desktop; held 3 s through an overview, panel or animation; cleared at once for another application; remade if removed | `/etc/desk/no-quiet-hint`, `DESK_NO_QUIET_HINT`; `/etc/desk/quiet-hint-front-only` or `DESK_QUIET_HOLD_MS=0` for the first version (active Mac only, no hold) |
 | Finder idle checks | every 1.5 s | every 6 s under the hint, at once after it | `DESK_FINDER_QUIET_MS=1500` |
-| BlueSCSI Wi-Fi idle reads | 250 ms ceiling, 1 s on standby | 1 s and 5 s under the hint ([networking](networking.md#idle-polling)) | `BLUESCSI_WIFI_QUIET_MS=0` |
+| BlueSCSI Wi-Fi idle reads | 250 ms ceiling, 1 s on standby, status every 3 s | 1 s and 10 s under the hint, a standby spare's status every 10 s ([networking](networking.md#idle-polling)) | `BLUESCSI_WIFI_QUIET_MS=0`; `BLUESCSI_WIFI_QUIET_STANDBY_MS=5000` for the first version |
+
+On the Quadra 610 (overnight 2026-12-22) the hint made by hand halved
+interrupt time (4.6% to 1.7%) and gave Speedometer CPU 0.584 visible,
+but the hint set by desk gave 0.490 with 19 to 25 ESP interrupts a
+second against 15. desk's log of that run did not record when the hint
+was set, so the cause is not known; the busy and idle flips under a
+second that were seen came from the quiet front Mac (#83), not from the
+hint. The hint's rules were made sturdier for the next run
+(desktop/src/quiet_hint.h): a hold, a minimised Mac, the file remade if
+gone, and every change logged (`quiet hint on (a Mac is active)`) in
+/run/desk/desk.log. Not yet measured on a real Mac.
 
 Speedometer 4.02 CPU in a MacBox on the Snow SE/30 (2 runs each; `main`
 is f97e6df; Mac code is the share of all cycles spent in the Mac's RAM,

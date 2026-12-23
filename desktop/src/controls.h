@@ -19,6 +19,7 @@ typedef struct {
 	void (*row)(Surface *, Rect, int index, int selected); /* optional list painter */
 	int rowh;                     /* list only: row height, 0 for the usual 20 */
 	int inset;                    /* popup only: room left of its text (an icon the caller draws) */
+	unsigned long long dim;       /* popup only: bit i set = item i is dimmed and cannot be chosen */
 } UiControl;
 
 /* Zero-initialize one per panel. focus is the active ID or 0. */
