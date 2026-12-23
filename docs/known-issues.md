@@ -192,6 +192,19 @@ line, or `echo 15000 > /proc/sys/vm/watermark_boost_factor` at run time.
 32 MB with a 16 MB Mac is still tight. Without the boost the page cache
 shrinks to about 1 MB, and free memory stays near the high watermark.
 
+Tested in QEMU q800 only (no real Mac yet), 32 MB, `mac_ram=16M`, with
+out/mac-oom/qemu-check.py. Boost on (main's kernel, or 0170 with the off
+switch): macbox OOM-killed in 4 of 4 runs. Boost off: no OOM kill in 7 of
+7 runs that booted, and the Mac's Ticks ran at 60.13-60.18 a second. A
+128 MB boot works.
+
+Separate open problem: with main's bench initramfs (7.99 MB compressed,
+16.0 MB unpacked, in December 2026) a 32 MB q800 panics during boot 3
+times in 4 ("System is deadlocked on memory"). The compressed copy and
+the unpacked ramfs are both held while the archive unpacks. This happens
+with or without 0170, before any boost. The older 7.63 MB initramfs
+boots every time.
+
 ## Kernel BUG in tmpfs directories on the Quadra profile
 
 Seen on a Quadra 610 at 17111 s of uptime (kernel 6.18.68 #31,
