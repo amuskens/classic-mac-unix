@@ -9,6 +9,11 @@ typedef struct {
 	enum { FIND_OTHER, FIND_MOVIE, FIND_TEXT, FIND_HTML } kind;
 } FindType;
 
+/* Finder's own handlers, in the order Open with lists them after
+ * Automatic: { stored id, menu label }. */
+enum { FIND_BUILTIN_HANDLERS = 3 };
+extern const char *const find_builtin_handlers[FIND_BUILTIN_HANDLERS][2];
+
 int find_type(FindType *out, const char *name, const char type[4]);
 int find_handler_read(const char *home, const FindType *type, char handler[264]);
 int find_handler_write(const char *home, const FindType *type, const char *handler);

@@ -4,7 +4,7 @@
 struct OpenWith {
 	FindType type;
 	UiState ui;
-	int count, choice, original;
+	int count, capacity, choice, original;
 	char automatic[96];
 	const char **labels;
 	char **ids;
@@ -74,6 +74,7 @@ static int handler_path(const char *id, char *path, MacInfo *m)
 
 static int add_handler(OpenWith *o, const char *id, const char *label)
 {
+	if (o->count >= o->capacity) return -1;
 	char *name = strdup(label), *key = strdup(id);
 	if (!name || !key) { free(name); free(key); return -1; }
 	o->labels[o->count] = name;
@@ -90,13 +91,16 @@ static int catalog_handlers(OpenWith *o, const char *saved, char *player)
 	scan(&apps);
 	int best = 0, rc = -1;
 	if (o) {
-		o->labels = calloc(apps.count + 4, sizeof *o->labels);
-		o->ids = calloc(apps.count + 4, sizeof *o->ids);
+		/* Automatic, Finder's own handlers, every application, and the
+		 * saved choice when it is no longer there. */
+		o->capacity = 1 + FIND_BUILTIN_HANDLERS + apps.count + 1;
+		o->labels = calloc(o->capacity, sizeof *o->labels);
+		o->ids = calloc(o->capacity, sizeof *o->ids);
 		if (!o->labels || !o->ids || !(o->ids[0] = strdup(""))) goto done;
 		o->labels[0] = o->automatic;
 		o->count = 1;
-		if (add_handler(o, "viewer", "Text Viewer") || add_handler(o, "preview", "Preview") ||
-		    add_handler(o, "web", "Expedition")) goto done;
+		for (int k = 0; k < FIND_BUILTIN_HANDLERS; k++)
+			if (add_handler(o, find_builtin_handlers[k][0], find_builtin_handlers[k][1])) goto done;
 	}
 	for (int j = 0; j < apps.count; j++) {
 		Item *a = apps.items + j;
@@ -153,7 +157,7 @@ static void prepare_open_with(View *v, const char *p, const Item *i)
 	const char *def = "Text Viewer";
 	if (type.kind == FIND_MOVIE) {
 		def = "MoviePlayer missing";
-		for (int k = 2; *player && k < o->count; k++)
+		for (int k = 1 + FIND_BUILTIN_HANDLERS; *player && k < o->count; k++)
 			if (!strcmp(o->ids[k], player)) def = o->labels[k];
 	}
 	else if (type.kind == FIND_HTML) def = "Expedition";

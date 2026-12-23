@@ -1091,10 +1091,12 @@ Archives, disk images and applications retain their own launch actions.
   reports a missing player and lets you select another one in Get Info.
 * Shared text documents (`TEXT`, `.txt`, `.text`) normally use SimpleText.
   Pictures, word processor documents and PDFs that [Preview](preview.md)
-  can read open in Preview, whatever their size. Web pages (`.html`,
-  `.htm`, also a Mac `TEXT` file with such a name) open in
-  [Expedition](expedition.md), whatever their size; their kind is HTML
-  document. Other small files open in Text Viewer, which shows the
+  can read open in Preview, whatever their size. Web pages (`.html` and
+  `.htm` files with no Mac type) open in [Expedition](expedition.md),
+  whatever their size; their kind is HTML document. A Mac `TEXT` file stays
+  text whatever its name: a page saved on a classic Mac is usually MacRoman
+  with CR line ends, which Expedition does not read, so it opens like other
+  `TEXT` files. Other small files open in Text Viewer, which shows the
   first 16 KiB.
   Finder never executes a Linux file as a document handler.
 * Mac applications see files in **Mac** directly. A document from outside

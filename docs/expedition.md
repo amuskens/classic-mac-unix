@@ -13,7 +13,8 @@ Click the globe in the Dock, choose **Expedition** from the top-left menu,
 or run `deskweb [ADDRESS or FILE]` from Terminal. Double-click a `.html` or
 `.htm` file in Finder to read it in Expedition (in Finder, **Command-I >
 Open with** can send web pages elsewhere instead, such as Text Viewer for
-the HTML source). Type an address or some words in the address field and
+the HTML source). A classic Mac `TEXT` file with such a name opens as
+text, like any other `TEXT` file. Type an address or some words in the address field and
 press Return. A name without `http://` is tried over HTTPS first and then
 over plain HTTP. Words that are not an address are searched for.
 

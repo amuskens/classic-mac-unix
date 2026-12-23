@@ -54,9 +54,11 @@ int find_type(FindType *out, const char *name, const char type[4])
 		out->kind = FIND_MOVIE;
 		strcpy(out->label, "QuickTime");
 	} else if (!memcmp(type, "TEXT", 4)) {
-		/* A Mac's page is plain text with an .html name: its Open with
-		 * choice stays the one for all TEXT files. */
-		out->kind = ext && ext != name && html_name(ext) ? FIND_HTML : FIND_TEXT;
+		/* A Mac's TEXT file stays text whatever its name: a page saved on
+		 * the Mac is MacRoman with CR line ends, which Expedition does
+		 * not read, and its Open with choice is the one for all TEXT
+		 * files. Only an untyped .html or .htm is a web page. */
+		out->kind = FIND_TEXT;
 	}
 	return 1;
 }
@@ -71,10 +73,17 @@ int find_movie_player(const char *name, const char creator[4])
 	return !memcmp(creator, "TVOD", 4);
 }
 
+const char *const find_builtin_handlers[FIND_BUILTIN_HANDLERS][2] = {
+	{"viewer", "Text Viewer"},
+	{"preview", "Preview"},
+	{"web", "Expedition"},
+};
+
 static int valid(const char *handler)
 {
-	return !strcmp(handler, "viewer") || !strcmp(handler, "preview") || !strcmp(handler, "web") ||
-	       (!strncmp(handler, "profile/", 8) && route_app_ok(handler+8)) ||
+	for (int k = 0; k < FIND_BUILTIN_HANDLERS; k++)
+		if (!strcmp(handler, find_builtin_handlers[k][0])) return 1;
+	return (!strncmp(handler, "profile/", 8) && route_app_ok(handler+8)) ||
 	       (!strncmp(handler, "app/", 4) && handler[4] != '.' && find_name_ok(handler+4));
 }
 
