@@ -179,13 +179,16 @@ int web_html_selfcheck(void);
 
 typedef struct {
 	int32_t y;		/* top, from the top of the page */
-	int16_t x, w, h, asc;
-	uint32_t item, text, len;
+	int16_t x, w, h, asc;	/* asc < 0: a row's or a cell's background */
+	uint32_t item, text, len;	/* a background: its height in full (h stops at 32767), and its frame */
 } WebFrag;
+
+/* How tall a fragment is: a background may be taller than h holds. */
+static inline int32_t web_frag_h(const WebFrag *f) { return f->asc < 0 ? (int32_t)f->text : f->h; }
 
 typedef struct {
 	int32_t y;
-	int16_t h;
+	int32_t h;		/* a table's row is one line, and may be very tall */
 	uint32_t first;		/* its first WebFrag */
 } WebLine;
 
