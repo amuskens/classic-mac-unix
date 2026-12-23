@@ -310,6 +310,7 @@ typedef struct {
 typedef struct {
 	uint16_t tag;
 	int8_t after;		/* the break at its end: -2 as its kind has, -1 none, else this many pixels */
+	uint8_t table;		/* it began a table's frame (a WI_TABLE) */
 	State saved;
 } Open;
 
@@ -340,6 +341,9 @@ typedef struct {
 	int line_start;		/* nothing on this line yet */
 	int run;		/* the text item being added to, or -1 */
 	int cells;		/* in this table row so far */
+	int tables;		/* tables open */
+	int row_top;		/* the row's cells sit at its top */
+	int table_center;	/* the table opening was inside <center> */
 	int col;		/* in a <pre> line, for tabs */
 	Attr attrs[ATTRS];
 	int n_attrs;
@@ -606,6 +610,7 @@ static void push(Parser *P, int tag, const CssNode *node, int after)
 		P->nsib[P->depth + 1] = 0;
 		P->stack[P->depth].tag = (uint16_t)tag;
 		P->stack[P->depth].after = (int8_t)after;
+		P->stack[P->depth].table = 0;
 		P->stack[P->depth].saved = P->st;
 		if (node) P->nodes[P->depth] = *node;
 		else {
@@ -618,9 +623,14 @@ static void push(Parser *P, int tag, const CssNode *node, int after)
 
 /* What the end of an element leaves behind, once its state is undone.
  * `in` is the state inside it. */
-static void after_end(Parser *P, int tag, const State *in, int after)
+static void after_end(Parser *P, int tag, const State *in, int after, int table)
 {
 	WebDoc *d = P->d;
+	if (table) {
+		P->tables--;
+		WebItem *it = add_item(P, WI_TABLE_END);
+		if (it) it->link = -1;
+	}
 	if (after >= 0) brk(P, after);
 	if (tag >= T_OTHER || after == -1) {
 		if (tag == T_SELECT) P->select = -1;
@@ -649,7 +659,7 @@ static void pop_to(Parser *P, int depth)
 		sibling(P, P->depth, &P->nodes[P->depth]);
 		State in = P->st;
 		P->st = o->saved;
-		after_end(P, o->tag, &in, o->after);
+		after_end(P, o->tag, &in, o->after, o->table);
 	}
 }
 
@@ -894,6 +904,17 @@ static int css_hides(const CssStyle *cs)
 	return VAL(cs, CP_INDENT_OFF);
 }
 
+/* width="300" or width="80%": pixels, or minus the percentage. */
+static int width_attr(const Parser *P)
+{
+	const Attr *a = attr(P, "width");
+	if (!a) return 0;
+	int v = 0, i = 0;
+	while (i < a->vlen && isdigit(a->val[i]) && v < 10000) v = v * 10 + (a->val[i++] - '0');
+	if (i < a->vlen && a->val[i] == '%') return v > 100 ? -100 : -v;
+	return v;
+}
+
 /* How each kind of element looks unless the page says otherwise. */
 static void defaults(Parser *P, int tag)
 {
@@ -909,6 +930,11 @@ static void defaults(Parser *P, int tag)
 	case T_U: case T_INS: st->style |= WS_UNDER; break;
 	case T_S: case T_STRIKE: case T_DEL: st->style |= WS_STRIKE; break;
 	case T_CENTER: st->style = (uint16_t)((st->style & ~WS_RIGHT) | WS_CENTER); break;
+	default: break;
+	}
+	/* a heading cell and a caption are centred, as other browsers do */
+	switch (tag) {
+	case T_TH: case T_CAPTION: st->style = (uint16_t)((st->style & ~WS_RIGHT) | WS_CENTER); break;
 	case T_SMALL: st->size = (uint16_t)(st->size * 83 / 100); break;
 	case T_BIG: st->size = (uint16_t)(st->size * 117 / 100); break;
 	case T_PRE:
@@ -929,6 +955,7 @@ static void defaults(Parser *P, int tag)
 		break;
 	case T_TABLE:
 		/* <center> centres the table, not what its cells hold */
+		P->table_center = (st->style & WS_CENTER) != 0;
 		st->style &= (uint16_t)~(WS_CENTER | WS_RIGHT);
 		st->cell = -1;
 		P->cells = 0;
@@ -971,9 +998,8 @@ static void presentation(Parser *P, int tag, unsigned flags)
 {
 	State *st = &P->st;
 	const Attr *al = attr(P, "align");
-	/* A table's cells share a line here: one cell's alignment would move
-	 * the whole row. */
-	if (al && tag != T_TABLE && tag != T_TD && tag != T_TH && tag != T_TR && flags & (TF_BLOCK | TF_TABLE)) {
+	/* A table's align places the table, not what is in it. */
+	if (al && tag != T_TABLE && flags & (TF_BLOCK | TF_TABLE)) {
 		st->style &= (uint16_t)~(WS_CENTER | WS_RIGHT);
 		if (attr_is(P, "align", "center") || attr_is(P, "align", "middle")) st->style |= WS_CENTER;
 		else if (attr_is(P, "align", "right")) st->style |= WS_RIGHT;
@@ -1208,10 +1234,47 @@ static void start_tag(Parser *P, int tag)
 	push(P, tag, &node, after);
 	defaults(P, tag);
 	presentation(P, tag, flags);
-	if (cs.set) css_apply(P, tag, &cs, block && tag != T_TR);
+	if (cs.set) css_apply(P, tag, &cs, block || tag == T_TD || tag == T_TH || tag == T_TR);
 	switch (tag) {
+	case T_TABLE: {
+		/* the frame, for web_layout.c to set the cells in columns */
+		WebItem *it = P->tables < 32 ? add_item(P, WI_TABLE) : NULL;
+		if (it) {
+			it->ref = width_attr(P);
+			int pad = attr_int(P, "cellpadding"), border = attr_int(P, "border");
+			it->space = (uint8_t)(pad > 20 ? 20 : pad);
+			/* border="" or border alone is a border too */
+			it->len = border > 0 || (attr(P, "border") && !attr(P, "border")->vlen);
+			it->style = (uint16_t)(it->style & ~(WS_CENTER | WS_RIGHT));
+			if (attr_is(P, "align", "center") || (P->table_center && !attr(P, "align"))) it->style |= WS_CENTER;
+			it->link = -1;
+			P->stack[P->depth - 1].table = 1;
+			P->tables++;
+		}
+		break;
+	}
+	case T_TR:
+		P->row_top = attr_is(P, "valign", "top");
+		if (P->tables) {
+			WebItem *it = add_item(P, WI_ROW);
+			if (it) it->link = -1;
+		}
+		break;
 	case T_TH: case T_TD:
 		if (P->cells++) emit_box(P, WI_GAP, -1);
+		if (P->tables) {
+			WebItem *it = add_item(P, WI_CELL);
+			if (it) {
+				int span = attr_int(P, "colspan");
+				it->ref = span < 1 ? 1 : span > 64 ? 64 : span;
+				int w = width_attr(P);
+				it->len = (uint32_t)(w > 0 ? w : 0);
+				it->link = -1;
+				/* where it sits in its row: in the middle unless it asks */
+				it->space = attr_is(P, "valign", "top") || (P->row_top && !attr(P, "valign")) ? 1 :
+					    attr_is(P, "valign", "bottom") ? 2 : 0;
+			}
+		}
 		P->st.cell = d->n_items;
 		break;
 	case T_PRE:

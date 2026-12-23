@@ -40,7 +40,7 @@ was read before, at the place where you left it.
 | Pages | HTML in UTF-8, Latin-1 or Windows-1252, and plain text. Characters outside MacRoman become their nearest ASCII form or `?`. |
 | Text | Headings, paragraphs, bold, italic (slanted from the plain font), underline, strike-through, lists, block quotes, rules and preformatted text. One font in two sizes. |
 | Style sheets | See below. |
-| Tables | Not laid out as tables. Each row becomes a line and each cell follows the one before it. |
+| Tables | Laid out in columns: each column as wide as its contents want, shared out when the window is narrower, with `colspan`, `width`, `cellpadding`, `border`, `align`, `valign`, `bgcolor` and captions, and tables in cells six deep. Not `rowspan`, nor CSS widths, borders or `display: table`. A table that cannot fit the window, or has more than 64 columns, has its cells set one after another. |
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. |
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
 | Cookies | Kept in `~/.config/expedition/cookies`. Delete the file to forget them. |
@@ -98,7 +98,7 @@ only while a page or picture is being fetched.
 | `desktop/src/web_url.c` | Addresses: resolving a link against its page, escaping, what was typed. |
 | `desktop/src/web_html.c` | A tolerant one-pass HTML reader. It produces a flat list of items (words, breaks, pictures, controls) with a style and a link each, not a tree. |
 | `desktop/src/web_css.c` | Style sheets: parsing to a compact rule list indexed by id, class and tag, matching against the reader's stack of open elements and their earlier siblings, and the cache of sheets. |
-| `desktop/src/web_layout.c` | Breaks the items into lines for a width, draws them and finds what is under the pointer. |
+| `desktop/src/web_layout.c` | Breaks the items into lines for a width, sets tables in columns, draws them and finds what is under the pointer. A table's row is one line as tall as the row. |
 | `desktop/src/web.c` | The view: toolbar, address field, scrolling, history, forms. It has no file descriptors and no clock, so the host test drives it whole. |
 | `desktop/src/web_fetch.c`, `web_app.c` | Starting the helper and reading its reply without blocking; the window and its event loop. |
 | `tools/expedition/fetch.c` | `/usr/libexec/expedition-fetch`, the helper: one request with libcurl. |
@@ -136,7 +136,9 @@ a [sandbox](sandbox.md).
 in `desktop/tests/web/`, layout at several widths, truncated and damaged
 input (300 rounds), style sheets on `style.html` (hiding, selectors,
 `var()`, colours, `@media`, `@import`, a failed sheet, 300 rounds of
-damaged CSS), and the whole view with a stand-in for the network:
+damaged CSS), tables on `table.html` (columns, spans, a cell's
+wrapping, a table in a cell, too narrow, deep and broken tables), and
+the whole view with a stand-in for the network:
 typing, the HTTPS-then-HTTP fallback, a failure, pictures, scrolling, an
 anchor, a form, history, a timed redirect, the clipboard, a small window
 and a 1-bit screen. It writes pictures of the window to `desktop/obj/shots`.
