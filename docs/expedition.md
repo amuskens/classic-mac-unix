@@ -29,7 +29,7 @@ plain HTTP. Words that are not an address are searched for.
 | copy the address or a field, paste | Command-C, Command-V | Edit menu |
 | bookmark the page, show the bookmarks | Command-D, Command-B | |
 | the page's source, and back | Command-U | |
-| save the page or file in Downloads | Command-S | |
+| save the page or file in Downloads/Expedition | Command-S | |
 | close | Command-W | close box |
 
 Click a link to follow it. The line at the bottom of the window shows where
@@ -49,7 +49,9 @@ Bookmarks are listed on the home page. Command-B shows them with a link
 to remove each. They are kept in `~/.config/expedition/bookmarks`, an
 address, a tab and a title on each line, which can be edited by hand.
 
-Command-S saves what is in view, exactly as it came, in `~/Downloads`,
+Command-S saves what is in view, exactly as it came, in
+`~/Downloads/Expedition`, the one folder of yours that Expedition can read
+and write (see [Confinement](#confinement)). The file is
 named after the last part of its address, with `.html` added to a page
 without an ending and a number added if the name is taken. A file
 Expedition cannot show (an archive, a PDF) is saved the same way, but
@@ -68,9 +70,11 @@ text.
 | Tables | Laid out in columns: each column as wide as its contents want, shared out when the window is narrower, with `colspan`, `width`, `cellpadding`, `border`, `align`, `valign`, `bgcolor` and captions, and tables in cells six deep. Not `rowspan`, nor CSS widths, borders or `display: table`. A table that cannot fit the window, or has more than 64 columns, has its cells set one after another. |
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. |
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
-| Confinement | Expedition shuts itself in before it reads a page: it can reach a few folders and no programs, and only its helper reaches the network. See [Confinement](#confinement). |
-| Cookies | Kept in `~/.config/expedition-cookies/cookies`, a folder of their own that only the helper can reach. Delete the file to forget them. A jar an earlier Expedition kept in `~/.config/expedition/cookies` is moved there at the first start. |
-| Local files | `file:///path` or a path in the address field, for files in `~/Documents`, `~/Downloads`, `~/Desktop`, `~/Public` and `/usr/share/doc`; `deskweb FILE` for a file anywhere ([Local files](#local-files)). A page from the network cannot open a `file:` link. |
+| Confinement | Expedition shuts itself in before it reads a page: it can reach one folder of its own and no programs, only its helper reaches the network, and the desktop takes one window and little else from it. See [Confinement](#confinement). |
+| Cookies | Kept in `~/.config/expedition-cookies/cookies`, a folder of their own that only the helper can reach. Delete the file to forget them. A jar an earlier Expedition kept in `~/.config/expedition/cookies` is moved there by the first start that makes the folder. |
+| Local files | `file:///path` or a path in the address field, for files in `~/Downloads/Expedition` and `/usr/share/doc`; `deskweb FILE` for a file elsewhere, but no hidden file ([Local files](#local-files)). A page from the network cannot open a `file:` link. |
+| This computer | Addresses of this computer itself (`127.0.0.1`, `localhost`, `::1`) and link-local ones are refused, so that a page cannot reach programs that listen only here. Start Expedition with `EXPEDITION_LOCAL=1` to open pages you serve on this computer ([Where the helper connects](#where-the-helper-connects)). |
+| Pasting | Command-V pastes while Expedition's window is in front. Expedition copies and pastes plain text only. |
 | Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
@@ -114,7 +118,7 @@ that needs more is cut off with a note at its end, and its later pictures
 are left out. History keeps 24 pages and drops the stored copies of the
 oldest first when the budget is short.
 
-The network helper is a separate program of about 830 KB on disk. It runs
+The network helper is a separate program of about 840 KB on disk. It runs
 only while a page or picture is being fetched. The starter that runs it
 (see [Confinement](#confinement)) is a copy of `deskweb` made before
 anything is loaded; it stays for as long as the window does and shares
@@ -130,7 +134,8 @@ almost all of its memory with it.
 | `desktop/src/web_layout.c` | Breaks the items into lines for a width, sets tables in columns, draws them and finds what is under the pointer. A table's row is one line as tall as the row. |
 | `desktop/src/web.c` | The view: toolbar, address field, scrolling, history, forms. It has no file descriptors and no clock, so the host test drives it whole. |
 | `desktop/src/web_fetch.c`, `web_app.c` | Asking for a fetch and reading the reply without blocking; the window and its event loop. |
-| `desktop/src/web_confine.c`, `web_policy.h` | What `deskweb` and its starter give up, the starter itself, and the self-test. The list of system calls the helper needs, shared with the helper. |
+| `desktop/src/web_confine.c`, `web_policy.h`, `web_local.h` | What `deskweb` and its starter give up, the starter itself, and the self-test. The list of system calls the helper needs and the addresses it does not connect to, shared with the helper. |
+| `desktop/src/restrict.h` | What the desktop still takes from Expedition's connection ([desktop.md](desktop.md), "Restricted clients"). |
 | `desktop/src/confine.c` | Landlock rules and the seccomp filter, with no kernel headers, so that the helper (another C library) and the host test build it too. |
 | `tools/expedition/fetch.c` | `/usr/libexec/expedition-fetch`, the helper: one request with libcurl, after it has confined itself. |
 
@@ -182,7 +187,7 @@ deskweb ---- address, pipes ----> starter --- fork, exec ---> helper
 
 | process | what it does | when it confines itself |
 |---|---|---|
-| `deskweb` | The window. Reads pages, style sheets and pictures. | After it has connected to the desktop, made its window and found the file named on its command line; before it reads a page, a local file or the bookmarks. |
+| `deskweb` | The window. Reads pages, style sheets and pictures. | After it has connected to the desktop, restricted that connection, made its window and found the file named on its command line; before it reads a page, a local file or the bookmarks. |
 | the starter (`expedition-run` in `ps`) | A copy of `deskweb`, forked first of all. Starts one helper for each fetch and ends it. | Before it takes its first request. |
 | the helper (`expedition-fetch`) | One request with libcurl. | First thing in `main`, before it looks at its arguments. |
 
@@ -193,26 +198,55 @@ inherit and takes requests from `deskweb` over a socket pair: an address,
 an Accept header, whether a form's body follows, and the pipes for the
 body and the reply. It does not trust them. The address must begin with
 `http://` or `https://` and hold no control characters, and `deskweb`
-chooses neither the program that is run nor the cookie jar. `deskweb`
-itself then needs no fork, no exec, no signal and no new socket at all.
-The starter waits two seconds for a helper that has closed its pipe and
-then kills it.
+chooses neither the program that is run nor the cookie jar nor the
+environment. `deskweb` itself then needs no fork, no exec, no signal and
+no new socket at all. The starter waits two seconds for a helper that has
+closed its pipe and then kills it.
 
 Each process also sets `NO_NEW_PRIVS`: no set-id program could give it
 more rights, if it could run one.
 
+Before any of this `deskweb` lets go of the terminal it may have been
+started from. Standard input becomes `/dev/null`. Standard output and
+error do too if they are a terminal or can be read; a file or a pipe that
+can only be written is kept, and `EXPEDITION_DEBUG=1` keeps whatever they
+were. The starter's input and output are `/dev/null`, and each helper gets
+`/dev/null` or the form's body as input and the reply's pipe as output.
+
+### The desktop's connection
+
+`deskweb` keeps its connection to the desktop, and the desktop runs as
+root and does a good deal for its clients. So `deskweb` restricts the
+connection with `DESK_RESTRICT` right after it connects, before it opens
+its window ([desktop.md](desktop.md), "Restricted clients"). From then on
+the desktop takes from this connection:
+
+- one window in its lifetime, with a frame and a title bar. No frameless
+  or raw-input window (what an app Mac has), no desktop or Finder window,
+  no second window that comes to the front by itself;
+- drawing in that window, its title, its Edit menu state, closing it;
+- the clipboard, only while the window is in front and the user has
+  pressed a key or a mouse button in it since it came there: reading it
+  (which is what Command-V does) and setting it, as plain text only.
+
+Every other message is refused, including those the protocol gets later:
+opening a document or an application, the MacBox settings, the Dock and
+panels, the file dialogs, coming to the front, direct drawing. The desktop
+decides this on the message's type before it looks at the rest.
+
 ### Files and the network (Landlock)
 
 Every right on files that the kernel's Landlock knows is refused except
-where a rule allows it. The kernel here has version 7; on an older one the
-rights it lacks are not refused (truncating before 3, TCP before 4,
-signals and abstract sockets before 6).
+where a rule allows it. Landlock version 6 or later is needed (the kernel
+here has 7). With an older one Expedition counts as not confined, because
+such a kernel cannot refuse signals, TCP or the truncating of a file that
+may only be read.
 
 | | `deskweb` | starter | helper |
 |---|---|---|---|
-| Read files and list folders | `~/Documents`, `~/Desktop`, `~/Public`, `~/Downloads`, `/usr/share/doc`; the file named on the command line and its folder | | |
-| Read files | `~/.config/expedition` (the bookmarks) | the helper's program, the files in `/etc`, `/dev/urandom`, the cookie folder | `/etc/ssl/certs/ca-certificates.crt`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/urandom`, the cookie folder |
-| Make, write, replace and remove plain files | `~/Downloads`, `~/.config/expedition` | `~/.config/expedition-cookies` | `~/.config/expedition-cookies` |
+| Read files | `/usr/share/doc`; the file named on the command line, and where that is a folder of the user's own the other files in it ([Local files](#local-files)) | the helper's program, the files in `/etc`, `/dev/urandom` | `/etc/ssl/certs/ca-certificates.crt`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/urandom` |
+| Read, make, write, replace and remove plain files | `~/Downloads/Expedition`, `~/.config/expedition` (the bookmarks) | `~/.config/expedition-cookies` | `~/.config/expedition-cookies` |
+| List a folder | no | no | no |
 | Run a program | none | the helper | none |
 | Make a folder, a link, a device, a socket or a pipe by name; move a file to another folder | no | no | no |
 | Connect by TCP | no | yes | yes |
@@ -223,8 +257,16 @@ A rule covers a folder and all beneath it. The rules for the user's
 folders are made without following symbolic links, as in
 [sandbox.md](sandbox.md) (B1): a `~/Downloads` that is a link gets no rule
 and cannot be reached. A folder that is not there when Expedition starts
-gets none either, so Expedition makes `~/Downloads`, `~/.config/expedition`
-and `~/.config/expedition-cookies` at its start.
+gets none either, so Expedition makes `~/Downloads/Expedition`,
+`~/.config/expedition` and `~/.config/expedition-cookies` at its start.
+
+`deskweb` has a folder of its own in `~/Downloads` and not the whole of
+it, and none of `~/Documents`, `~/Desktop` or `~/Public`. What other
+programs and Macs put in `~/Downloads` it can neither read nor replace,
+and the `.finf` and `.rsrc` folders in which a Mac keeps a file's type,
+creator and resource fork there are out of its reach. Such folders inside
+`~/Downloads/Expedition` would be within it: they come to be only if a
+Mac or Finder writes Mac files into that folder.
 
 The starter may read the files in `/etc` rather than three of them: a rule
 belongs to the file that is there when it is made, and `/etc/resolv.conf`
@@ -233,10 +275,36 @@ rules for the three files as they are then. What only root can read
 (`/etc/shadow`) stays unreadable.
 
 The cookie jar is in a folder of its own, beside the folder with the
-bookmarks and not in it, so that `deskweb` cannot read the cookies and the
+bookmarks and not in it, so that `deskweb` cannot read the file and the
 helper cannot write the bookmarks. The helper's rules are made before it
 looks at its arguments: a jar named with `-j` somewhere else can be
-neither read nor written.
+neither read nor written. A jar that an earlier Expedition kept beside the
+bookmarks is moved only by the start that makes the cookie folder: later
+a file there could be one that a page left.
+
+That `deskweb` cannot read the file does not keep the cookies from a page
+that has taken it over. It can still ask for any address, the helper
+sends that site's cookies with the request, and `deskweb` reads the
+reply: it can act as the user on every site the user is signed in to.
+
+### Where the helper connects
+
+The helper connects to no address of this computer itself or of its own
+link: `127.0.0.0/8`, `0.0.0.0/8`, `169.254.0.0/16`, `::1`, `::`,
+`fe80::/10`, and those IPv4 addresses written as IPv6 (`web_local.h`). It
+checks the address of every socket libcurl is about to make, so a name
+that resolves there and a redirection that leads there are refused too,
+and no socket is made: a page learns nothing about which ports are open
+here. The page shown says so. `EXPEDITION_LOCAL=1` in the environment
+Expedition is started with allows these addresses, for someone who serves
+pages on this computer; a page cannot set it, because the starter keeps
+the environment it began with.
+
+Private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+`fc00::/7`) are not refused. The user's router and file server are there,
+and the helper cannot tell an address the user typed from one a page
+asked for. The name server is asked by the C library, not through this
+check, and may be local.
 
 ### System calls (seccomp)
 
@@ -256,7 +324,8 @@ part. The lists are for m68k:
 | `clock_gettime`, `clock_gettime64`, `gettimeofday`, `time`, `nanosleep`, `clock_nanosleep`, `clock_nanosleep_time64` | the clock | all |
 | `brk`, `mmap2`, `munmap`, `mremap`, `madvise`, `mprotect` | memory, and the window's shared pixels | all |
 | `open`, `openat`, only with a mode that has no execute, set-id or sticky bit | files where Landlock allows; a new file can never be a program | all |
-| `lseek`, `_llseek`, `fstat64`, `stat64`, `lstat64`, `fstatat64`, `statx`, `fcntl`, `fcntl64` | files | all |
+| `lseek`, `_llseek`, `fstat64`, `stat64`, `lstat64`, `fstatat64`, `statx` | files | all |
+| `fcntl`, `fcntl64`, for `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL` and `F_DUPFD_CLOEXEC` only | a descriptor's flags. Not `F_SETOWN` and `F_SETSIG`, with which the kernel would send a chosen signal to a chosen process, and not locks. | all |
 | `rename`, `renameat`, `renameat2`, `unlink`, `unlinkat` | the bookmarks and the cookie jar are written as a new file that takes the old one's place | all |
 | `ioctl`, answered with `ENOTTY` | the C library asks whether a file is a terminal; no device is touched | all |
 | `pipe`, `pipe2` | the pipes handed to the starter for a fetch; libcurl's wake-up | all |
@@ -274,96 +343,153 @@ needs, and the helper then runs under both lists: its own refuses what the
 starter needed and it does not (`fork`, `execve`, `kill`, `socketcall` and
 the rest of the last three rows). Not in any list: `ptrace`, `mount`,
 `chmod` and `chown`, `mkdir`, `symlink`, `link`, `mknod`, `listen`,
-`accept`, `socketpair`, `setuid` and its kin, `bpf`, `io_uring`,
-namespaces, and every call that is added to Linux later.
+`accept`, `socketpair`, `setuid` and its kin, `setrlimit` and `prlimit64`,
+`bpf`, `io_uring`, namespaces, and every call that is added to Linux
+later.
+
+The filter must know where the kernel keeps a call's arguments, which on
+m68k is one place further than elsewhere. Each process finds out with a
+first, small filter that stays on it and makes `getppid` fail; nothing
+here asks for its parent.
 
 The lists were written from the code and then corrected from runs in QEMU
 with every refusal logged. A page that leads Expedition down a path those
 runs did not take could meet a call that is not listed: that request then
-fails, and the line on standard error names the call. The desktop starts
-its applications with standard error closed off, so to see the line start
-`deskweb` from Terminal.
+fails, and the line on standard error names the call. To see the line,
+start `deskweb` from Terminal with `EXPEDITION_DEBUG=1`, or with standard
+error sent to a file.
+
+### Limits
+
+Set before each process confines itself, and inherited by the helper from
+the starter:
+
+| | `deskweb` | starter and helper |
+|---|---|---|
+| Address space (`RLIMIT_AS`) | what it has mapped when it confines itself, plus four times the page budget (see [Memory](#memory)) and 4 MB | what the starter has mapped, plus 16 MB |
+| One file's size (`RLIMIT_FSIZE`) | 8 MB | 4 MB (the cookie jar) |
+| Core file | none | none |
+
+A write past the file limit fails; the process is not killed for it.
+All three also set their `oom_score_adj` to 1000, so that when memory
+runs out the kernel ends Expedition before the desktop or a Mac. On a
+12 MB Mac the address-space limit is more than the memory that is free,
+so it is that setting, not the limit, that protects the other programs
+there.
+
+Not limited: processor time (a browser stays open for days), and the
+number of files, so `~/Downloads/Expedition` can still be filled until
+the disk is full. There are no quotas ([sandbox.md](sandbox.md) 2.5).
 
 ### Local files
 
-A `file:` address, or a path typed in the address field, opens only in the
-folders of the table above. For a file elsewhere Expedition says:
-"Expedition may open files only in Documents, Downloads, Desktop and
-Public in your home folder, in /usr/share/doc, and beside a file it was
-started with. This file is somewhere else, or you may not read it."
+A `file:` address, or a path typed in the address field, opens only in
+`~/Downloads/Expedition` (where Expedition saves) and `/usr/share/doc`.
+For a file elsewhere Expedition says: "Expedition may open files only in
+the folder Expedition in your Downloads and in /usr/share/doc. This file
+is somewhere else, or you may not read it. A file elsewhere that is not
+hidden opens if Expedition is started with it: deskweb FILE in Terminal."
 
-`deskweb FILE` opens a file anywhere that the user can read. The name is
-resolved before Expedition confines itself, and the file and its folder
-(for the pictures and style sheets beside it) are allowed for that run. If
-the folder is the home folder or one above it (`/home`, `/`), only the file
-itself is allowed. This is the user's choice and a page cannot make it,
-but it holds for the whole run: pages read later in that window can reach
-that folder too.
+`deskweb FILE` opens a file elsewhere that the user can read. The name is
+resolved before Expedition confines itself, and the file is allowed for
+that run. The other files of its folder (the pictures and style sheets
+beside it) are allowed too if all of this holds:
+
+- the folder is not the home folder or one above it (`/home`, `/`);
+- it belongs to the user, and neither the group nor others may write in
+  it (so not `/tmp`);
+- it is not the top of a mounted volume;
+- no part of the name as given is a symbolic link that an ordinary user
+  made (root's links are the system's layout).
+
+Otherwise only the file itself is allowed. A hidden file is not opened
+at all: if any part of its resolved path begins with a dot, no rule is
+made, whether it was named directly or through a link. That keeps
+`deskweb ~/.config/expedition-cookies/cookies` and a link in a
+downloaded archive that leads to `~/.ssh` from opening anything.
+
+Naming a file is the user's choice and a page cannot make it, but it
+holds for the whole run: pages read later in that window can reach that
+file, and that folder if it was allowed, too.
 
 ### If Expedition cannot confine itself
 
-A kernel without Landlock (not built, or left out of `lsm=`) or without
-seccomp filters cannot confine Expedition, and neither can a failure on
-the way (no starter, no rule for the helper). Then Expedition fetches
-nothing from the network. The home page and the status line say so, with
-the reason, and an `http:` or `https:` address is answered with the same
-text. Files on the computer still open; `deskweb` is not confined then.
+A kernel without Landlock (not built, left out of `lsm=`, or older than
+version 6) or without seccomp filters cannot confine Expedition, and
+neither can a failure on the way (no starter, no rule for the helper).
+Then Expedition fetches nothing from the network. The home page and the
+status line say so, with the reason, and an `http:` or `https:` address
+is answered with the same text. Files on the computer still open.
+`deskweb` then applies whichever of the two layers the kernel does have
+(on a kernel without Landlock, its list of system calls), restricts its
+connection to the desktop as always, and neither reads nor writes the
+bookmarks: a page that took over an earlier, confined run could have
+written that file.
 The helper decides for itself in the same way: started on such a kernel
 it fetches nothing and answers `error The part of Expedition that reaches
 the network could not confine itself (...)`.
 
 `EXPEDITION_NOSANDBOX=1` in the environment runs Expedition and the helper
 unconfined, as before: there is no starter and `deskweb` starts the helper
-itself. The home page then says that Expedition is not confined.
+itself. The home page then says that Expedition is not confined. The
+connection to the desktop is still restricted, and the helper still
+refuses this computer's own addresses.
 
 The lists of system calls are written for m68k. A build for another
 processor on Linux (PowerPC) has no confinement and switches the network
 off in the same way unless `EXPEDITION_NOSANDBOX=1` is set; that image has
-no helper in any case. A build for a system that is not Linux (the host
-tests on macOS) leaves all of this out.
+no helper in any case, and keeps no bookmarks. A build for a system that
+is not Linux (the host tests on macOS) leaves all of this out.
 
 ### What a page that took over can still do
 
 If a page takes over `deskweb` it can:
 
-- read the files in `~/Documents`, `~/Desktop`, `~/Public`, `~/Downloads`
-  and `/usr/share/doc`, the bookmarks, and the folder of a file named on
-  the command line;
-- send any of that to any server: it can ask the starter for any `http:`
-  or `https:` address with any form body, including addresses on this
-  computer and the local network;
-- change, add and remove plain files in `~/Downloads` and the bookmarks
-  (a bookmark could lead to a look-alike of the site it names). It cannot
-  make a program there, but it can leave a file that Preview, Finder or a
-  Mac, none of them confined like this, is later asked to open;
+- read and change the files in `~/Downloads/Expedition` (what the user
+  saved with Command-S) and the bookmarks (a bookmark could then lead to
+  a look-alike of the site it names), read `/usr/share/doc`, and read a
+  file named on the command line and, where that was allowed, its folder;
+- leave files in `~/Downloads/Expedition`. None can be a program for
+  Linux (no execute bit, no folder, no link). But Finder acts on a file's
+  ending when it is double-clicked (an archive is expanded, a disk image
+  mounted, a `.macapp` shortcut followed), and Preview, Finder and the
+  Macs that would open such a file are not confined like this;
+- ask the starter for any `http:` or `https:` address with any form body,
+  on the Internet and on the local network, and read the reply. That
+  sends out anything it could read, and it carries the user's cookies:
+  the page can act as the user on every site the user is signed in to.
+  Addresses of this computer itself are refused;
 - learn whether a path exists and its size and dates (`stat` is not
   Landlock's to refuse), but not read it;
-- do what any application of the desktop can with its connection: read
-  and set the session clipboard, open more windows and title them as it
-  likes, come to the front. It cannot ask the desktop to open a document
-  or an application (the desktop takes that from Finder and from Macs
-  only);
-- use up memory, processor time, and the disk through `~/Downloads`: no
-  limits are set;
-- write to whatever its standard output and error were when it was
-  started (a terminal, if it was started from one).
+- draw what it likes in its one window and title it as it likes, and
+  while the user is working in that window read the clipboard and replace
+  it with text of its own. Text pasted into Terminal afterwards runs as
+  the user typed it, line ends included;
+- use memory up to its limit and all the processor time it is given, and
+  fill the disk through `~/Downloads/Expedition`.
 
-It cannot read the cookie jar, `~/.ssh`, the rest of `~/.config`, dot
-files in the home folder, `/etc` or another user's files; cannot write
-outside the two folders; cannot start a program, signal or trace a
-process, or make a socket.
+It cannot read the cookie jar, `~/Documents`, the rest of `~/Downloads`,
+`~/.ssh`, the rest of `~/.config`, dot files in the home folder, `/etc`
+or another user's files; cannot write outside its two folders; cannot
+start a program, signal or trace a process, or make a socket; cannot
+read the clipboard or set it from the background, open a second window,
+come to the front, open a document or an application through the
+desktop, or draw outside its window; and cannot read keys from, or write
+to, the terminal it was started from.
 
 If a server takes over the helper (through libcurl or Mbed TLS) it can:
 
-- connect by TCP and send UDP to any address the user can reach, including
-  services on this computer, and bind UDP ports. It cannot listen for TCP;
+- connect by TCP and send UDP to any address the user can reach,
+  including services on this computer (the check on addresses is the
+  helper's own code), and bind UDP ports. It cannot listen for TCP;
 - read and rewrite the whole cookie jar, so every site's cookies, and send
   them anywhere;
 - read the certificates, `/etc/resolv.conf` and `/etc/hosts`;
 - hand `deskweb` any reply it likes for that one request, which `deskweb`
   reads as it reads any page;
-- use memory and processor time until the starter ends it: when the page
-  is stopped or closed, or two seconds after it closes its pipe.
+- use memory up to its limit and processor time until the starter ends
+  it: when the page is stopped or closed, or two seconds after it closes
+  its pipe.
 
 It cannot read or write any other file of the user, start a program, or
 signal anything.
@@ -373,23 +499,36 @@ the network. Whoever took it over as well could read the files in `/etc`
 that the user can read, run the helper, write the cookie folder and reach
 the network.
 
-Not done: limits on memory, processor time and disk space; a filter on
-where the helper may connect (the loopback and local addresses are
-reachable); confining Preview, which opens what Expedition saved.
+Not done: a limit on processor time or on disk space; refusing private
+network addresses; confining Preview, Finder's Quick Look and the
+programs that expand archives, which open what Expedition saved; marking
+pasted text in Terminal so that a shell does not run it at once.
 
 ### Testing it
 
 `deskweb --confine-test` and `/usr/libexec/expedition-fetch
 --confine-test`, run as an ordinary user, apply the real confinement in
 child processes and then try what must fail (writing a dot file in the
-home folder, reading `~/.ssh` and `/etc/shadow`, a socket, `execve` of
-`/bin/sh`, a signal to the parent, `ptrace`, a link or a program in
-`~/Downloads`) and what must work (a file in `~/Downloads`, the bookmarks,
-the cookie jar, a helper started through the starter). Each prints one
-`PASS` or `FAIL` line a test and ends with status 0 only if all passed.
-With `landlock` or `seccomp` after the option only that layer is applied,
+home folder, reading `~/.ssh`, `~/Documents`, another download in
+`~/Downloads` and `/etc/shadow`, a socket, `execve` of `/bin/sh`, a
+signal to the parent, `ptrace`, `fcntl(F_SETOWN)`, raising a limit, a
+link or a program in `~/Downloads/Expedition`, an address on this
+computer) and what must work (a file in `~/Downloads/Expedition`, the
+bookmarks, the cookie jar, a helper started through the starter that
+reaches the network with `EXPEDITION_LOCAL=1`). Each prints one `PASS` or
+`FAIL` line a test and ends with status 0 only if all passed. With
+`landlock` or `seccomp` after the option only that layer is applied,
 which shows that each refuses its part alone. The tests make a few files
 named `confine-test` and remove them.
+
+`deskweb --confine-test desk` needs the desktop running. It connects as
+Expedition does, restricts the connection, and sends what a page that
+took Expedition over would: a frameless raw-input window, the desktop's
+and Finder's windows, `DESK_OPEN`, the MacBox settings, every other
+message type as a bare header, the clipboard from the background and
+from a window the user has not touched, a second window, and another
+after closing the first. Each must be refused. A small window opens for
+a moment.
 
 ## Tests
 
@@ -410,42 +549,61 @@ own link only), and the names pages and files are saved under. It writes picture
 Nothing is confined in that test. `test_confine` builds the seccomp filter
 for each list shape and runs it in a small interpreter: both byte orders,
 arguments at either place (the m68k kernel shifts them by one), every
-number from 0 to 599, masks and error answers.
+number from 0 to 599, masks and error answers. It also checks which
+addresses the helper refuses, and, in a home folder made for the test,
+how much `deskweb FILE` opens for files in the home folder, in a folder
+of it, in hidden and shared folders, and behind links. `test_clip` checks
+the clipboard's rules for a restricted connection and the list of
+messages such a connection may send.
 
 `python3 tools/expedition/qemu-test.py [--online]` boots the desktop on a
 QEMU Quadra 800. It checks that the kernel has Landlock and seccomp, runs
-both self-tests as the logged-in user (whole, and each layer alone),
-starts Expedition from the menu, checks that it and its starter are
-confined, and reads a page with a picture from a server on the host. It
-checks that a cookie jar in the old place is moved and still sent, that a
-server with a self-signed certificate is refused before any request, and
-that no system call was refused. Then it starts Expedition from a shell,
-keeps a bookmark, saves a page, opens a file in `~/Documents`, is refused
-`/etc/passwd`, and opens a file named on the command line. `--online` also
-reads https://example.com/ (with the helper alone and in the confined
-browser) and a Wikipedia article. Results go to `out/expedition`.
+both self-tests as the logged-in user (whole, and each layer alone) and
+the desktop's side (`--confine-test desk`), starts Expedition from the
+menu, and checks that it and its starter are confined, have their limits
+and hold no terminal, and that the desktop logged the restricted
+connection. It reads a page with a picture from a server on the host,
+and checks that a cookie jar in the old place is moved and still sent,
+that Command-V in the address field pastes what another program copied
+and Command-C there sets the clipboard, that a server with a self-signed certificate is refused before any
+request, and that no system call was refused. Then it starts Expedition
+from a shell, keeps a bookmark, saves a page in
+`~/Downloads/Expedition`, and checks that a jar left beside the bookmarks
+by then is not taken. It opens a file in `/usr/share/doc` and the page it
+saved; is refused a file in `~/Documents`, another download in
+`~/Downloads`, `/etc/passwd`, and an address on this computer where a
+program listens (which must receive nothing, and which the helper
+reaches with `EXPEDITION_LOCAL=1`). Last it opens a file named on the
+command line in a folder of the user's (with the file beside it), one in
+`/tmp` (without the file beside it), and is refused the cookie jar named
+the same way. `--online` also reads https://example.com/ (with the helper
+alone and in the confined browser) and a Wikipedia article. Results go to
+`out/expedition`.
 
 `--no-landlock` boots the same kernel with `lsm=capability` instead, and
-checks that the helper and Expedition fetch nothing and say why, and that
+checks that the helper and Expedition fetch nothing and say why, that
+`deskweb` still filters its system calls and keeps no bookmark, and that
 `EXPEDITION_NOSANDBOX=1` brings the network back. Results go to
 `out/expedition-no-landlock`.
 
 ## Measured
 
 On 23 December 2026, QEMU Quadra 800 with 64 MB, 640x480 in 256 colours,
-Linux 6.18.68 with Landlock version 7: all 30 steps passed with
-`--online`, and all 8 with `--no-landlock`. The self-tests passed whole
-(54 lines for `deskweb`, 30 for the helper) and with each layer alone.
-No system call was refused while browsing. `deskweb` used 1.8 MB of
-resident memory with the test page and its picture and 5.7 MB with the
-Wikipedia article "Mac (computer)" and its pictures; the starter showed
-0.8 MB, nearly all of it pages it shares with `deskweb`. In the m68k
-`desk` the browser's code is about 108 KB, of which the confinement and
-its self-test are 17 KB; the helper is 830 KB.
+Linux 6.18.68 with Landlock version 7: all 48 steps passed with
+`--online`, and all 10 with `--no-landlock`. The self-tests passed whole
+(67 lines for `deskweb`, 35 for the helper), with each layer alone, and
+against the desktop (39 lines). No system call was refused while
+browsing. `deskweb` used 1.8 MB of resident memory with the test page and
+its picture and 5.7 MB with the Wikipedia article "Mac (computer)" and
+its pictures; the starter showed 0.8 MB, nearly all of it pages it shares
+with `deskweb`. With the page budget of this machine `deskweb` had 2.9 MB
+mapped and an address space limit of 30.9 MB; the starter 2.6 MB and
+18.6 MB. In the m68k `desk` the browser's code is about 113 KB, of which
+the confinement and its self-tests are 23 KB; the helper is 838 KB.
 
 What confining costs, in QEMU only: `deskweb` and its starter confined
-themselves in 14 ms and the helper in 3 ms; ten fetches of the test page
-by the helper took 0.21 s confined and 0.15 s with
+themselves in 8 ms and the helper in 1 ms; ten fetches of the test page
+by the helper took 0.18 s confined and 0.17 s with
 `EXPEDITION_NOSANDBOX=1`, one run each. Every system call of a confined
 process also runs its filter, or is answered from the kernel's cache for
 calls that are simply allowed ([sandbox.md](sandbox.md) 2.3); that cost

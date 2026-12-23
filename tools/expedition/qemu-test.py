@@ -13,10 +13,13 @@ go to out/expedition. Uses no Mac system disk and no ROM.
 Expedition confines itself (docs/expedition.md, "Confinement"). The test
 first asks the kernel for Landlock and seccomp, then runs the self-tests
 of deskweb and of the helper as the logged-in user, with both layers and
-with each alone. After the pages above it starts Expedition a second time
-from the shell, with its standard error in a file, and checks that a
-bookmark is kept, a page is saved, a local file opens only where it may,
-and that no system call was refused on the way.
+with each alone, and asks the running desktop what it still takes from a
+connection that restricted itself. After the pages above it starts
+Expedition a second time from the shell, with its standard error in a
+file, and checks that a bookmark is kept, a page is saved in Expedition's
+own folder, a local file opens only where it may, an address on this
+computer is refused, the limits are set, and that no system call was
+refused on the way.
 
 --no-landlock runs another test in place of all that: the same kernel is
 booted with Landlock switched off (lsm=capability), and Expedition must
@@ -27,6 +30,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -103,6 +107,17 @@ def fail_closed():
     status = d.sh("for p in $(pidof deskweb); do grep -E '^(Name|Seccomp)' /proc/$p/status; done")
     d.note(status)
     d.step("it runs alone: no starter", status.count("Name:") == 1)
+    d.step("it still filters its system calls, the layer this kernel has", "Seccomp:\t2" in status)
+    d.sh(f"su {user} -c 'echo \"<p>local</p>\" > /tmp/local.html'")
+    d.key("meta_l-l")
+    d.type("/tmp/local.html")
+    d.key("ret")
+    time.sleep(4)
+    d.screen("1b-local-file")
+    d.key("meta_l-d")
+    time.sleep(2)
+    marks = d.sh(f"su {user} -c 'cat ~/.config/expedition/bookmarks' 2>&1")
+    d.step("no bookmark is kept while it is not confined", "local.html" not in marks, marks.strip()[:200])
     d.key("meta_l-w")
     d.wait_for(lambda: "none" in d.sh(web), 20, 2)
     d.sh(f"su {user} -c 'deskweb >/dev/null 2>&1 &'")
@@ -166,7 +181,9 @@ try:
     for layer in ("", " landlock", " seccomp"):
         selftest(f"deskweb --confine-test{layer}")
         selftest(f"/usr/libexec/expedition-fetch --confine-test{layer}")
-    left = d.sh(f"ls -a {home} {home}/.ssh {home}/Documents 2>&1 | grep -c confine-test")
+    # The desktop's side: what it takes from a connection that restricted itself.
+    selftest("deskweb --confine-test desk")
+    left = d.sh(f"ls -a {home} {home}/.ssh {home}/Documents {home}/Downloads {home}/Downloads/Expedition 2>&1 | grep -c confine-test")
     d.step("the self-tests leave nothing behind", left.strip() == "0", left.strip())
     # A cookie jar where an earlier Expedition kept it, beside the bookmarks.
     d.sh(f"su {user} -c 'rm -rf ~/.config/expedition-cookies; mkdir -p ~/.config/expedition && "
@@ -193,6 +210,19 @@ try:
     d.note(status)
     d.step("Expedition and its starter run confined", status.count("Seccomp:\t2") == 2 and status.count("NoNewPrivs:\t1") == 2
            and "expedition-run" in status)
+    # Limits, the kernel's choice when memory runs out, and what is left of
+    # standard input, output and error.
+    limits = d.sh("for p in $(pidof deskweb); do echo pid $p; grep -E '^(Name|VmSize)' /proc/$p/status; "
+                  "grep -E 'address space|file size|core file' /proc/$p/limits; echo oom $(cat /proc/$p/oom_score_adj); "
+                  "ls -l /proc/$p/fd | grep -E ' [012] ->'; done")
+    d.note(limits)
+    d.step("both have limits on memory and file size, and no core file",
+           limits.count("Max address space") == 2 and "unlimited" not in limits and
+           len(re.findall(r"Max core file size\s+0\s+0", limits)) == 2)
+    d.step("the kernel ends them first when memory runs out", limits.count("oom 1000") == 2)
+    d.step("neither holds a terminal", limits.count("/dev/null") == 6)
+    log = d.sh("grep -E 'Expedition.*restricted its connection' /run/desk/desk.log | tail -1")
+    d.step("the desktop was told to restrict Expedition's connection", "restricted its connection" in log, log.strip())
 
     # A name typed without a scheme: https first, then plain http.
     t0 = time.time()
@@ -212,6 +242,27 @@ try:
            "visit" in jar and any("visit=expedition" in c for path, c in cookies if path == "/pic.png"))
     time.sleep(4)
     d.screen("2-page")
+    # The clipboard, through the restricted connection: Command-V in the
+    # front window pastes what another program copied, Command-C sets it.
+    before = len(seen)
+    d.note(d.sh(f"maccopy --desk 10.0.2.2:{plain}/pasted.html 2>&1"))
+    d.key("meta_l-l")
+    d.key("meta_l-v")
+    time.sleep(1)
+    d.screen("2b-pasted")
+    d.key("ret")
+    got = d.wait_for(lambda: any(path == "/pasted.html" for _, path, _ in seen[before:]), 30, 1)
+    d.step("Command-V pastes what another program copied", got, str(seen[before:]))
+    time.sleep(3)
+    d.key("meta_l-bracket_left")
+    time.sleep(3)
+    d.note(d.sh("maccopy --desk nothing-yet 2>&1"))
+    d.key("meta_l-l")
+    d.key("meta_l-c")
+    time.sleep(1)
+    pasted = d.sh("macpaste --desk 2>&1")
+    d.step("Command-C in the address field sets the clipboard", f"10.0.2.2:{plain}/page.html" in pasted, pasted.strip()[:120])
+    d.key("esc")
     for _ in range(3): d.key("spc", 0.8)
     d.screen("3-scrolled")
 
@@ -253,8 +304,13 @@ try:
     # Again, started from the shell with an address, so that what the
     # confinement refuses (it says so on standard error) can be read.
     err = "/tmp/expedition.err"
+    saved = f"{home}/Downloads/Expedition"
     d.sh(f"su {user} -c 'mkdir -p ~/Documents /tmp/beside && cp /usr/share/doc/lua/readme.html ~/Documents/local.html && "
-         f"echo \"<p>beside</p>\" > /tmp/beside/beside.html; rm -f ~/Downloads/*.html ~/Downloads/passwd*'")
+         f"echo \"<p>beside</p>\" > /tmp/beside/beside.html; echo \"<p>other</p>\" > /tmp/beside/other.html; "
+         f"echo \"<p>alone</p>\" > /tmp/alone.html; echo \"<p>near</p>\" > /tmp/near.html; "
+         f"echo \"<p>another download</p>\" > ~/Downloads/theirs.html; rm -f {saved}/*; "
+         # A jar where the confined deskweb could have left one: it must not become the jar.
+         f"printf \"10.0.2.2\\tFALSE\\t/\\tFALSE\\t0\\tplanted\\tjar\\n\" > ~/.config/expedition/cookies'")
     before = len(seen)
     d.sh(f"su {user} -c 'deskweb http://10.0.2.2:{plain}/page.html >/dev/null 2>{err} &'")
     got = d.wait_for(lambda: any(path == "/pic.png" for _, path, _ in seen[before:]), 120, 1)
@@ -267,24 +323,39 @@ try:
     d.key("meta_l-s")
     time.sleep(2)
     d.screen("8-saved")
-    d.step("Command-S saves the page in Downloads", "page.html" in d.sh(f"ls {home}/Downloads"))
-    # A file where local pages may be, and one where they may not.
-    d.key("meta_l-l")
-    d.type(f"{home}/Documents/local.html")
-    d.key("ret")
-    time.sleep(6)
+    d.step("Command-S saves the page in its own folder in Downloads", "page.html" in d.sh(f"ls {saved}"))
+    planted = d.sh(f"cat {home}/.config/expedition-cookies/cookies; ls {home}/.config/expedition")
+    d.step("a jar left beside the bookmarks later is not taken for the cookie jar",
+           "planted" not in planted.split("bookmarks")[0] and not any("planted" in c for _, c in cookies), planted.strip()[-200:])
+
+    def opens(address, name, wait=5):
+        """Type an address and save what is shown: is a file of that name saved?"""
+        d.key("meta_l-l")
+        d.type(address)
+        d.key("ret")
+        time.sleep(wait)
+        d.key("meta_l-s")
+        time.sleep(2)
+        return name in d.sh(f"ls {saved}")
+
+    # Local files: where they may be, and where they may not.
+    d.step("a file in /usr/share/doc opens (and can be saved)", opens("/usr/share/doc/lua/readme.html", "readme.html", 6))
     d.screen("9-local-file")
-    d.key("meta_l-s")
-    time.sleep(2)
-    d.step("a file in ~/Documents opens (and can be saved)", "local.html" in d.sh(f"ls {home}/Downloads"))
-    d.key("meta_l-l")
-    d.type("/etc/passwd")
-    d.key("ret")
-    time.sleep(4)
+    d.step("the page it saved opens from its own folder", opens(f"{saved}/page.html", "page 2.html"))
+    d.step("a file in ~/Documents does not open", not opens(f"{home}/Documents/local.html", "local.html"))
     d.screen("10-file-refused")
-    d.key("meta_l-s")
-    time.sleep(2)
-    d.step("/etc/passwd does not open (nothing of it can be saved)", "passwd" not in d.sh(f"ls {home}/Downloads"))
+    d.step("another program's download in ~/Downloads does not open", not opens(f"{home}/Downloads/theirs.html", "theirs.html"))
+    d.step("/etc/passwd does not open (nothing of it can be saved)", not opens("/etc/passwd", "passwd"))
+    # An address on this computer: the helper refuses it before it makes a socket.
+    d.sh("(echo -e 'HTTP/1.0 200 OK\\r\\nContent-Type: text/html\\r\\n\\r\\n<p>loopback</p>' | nc -l -p 8099 >/tmp/loopback.got 2>&1 &) ; sleep 1")
+    d.step("an address on this computer does not open", not opens("http://127.0.0.1:8099/loop.html", "loop.html", 6))
+    d.screen("10b-loopback-refused")
+    got = d.sh("cat /tmp/loopback.got")
+    d.step("and nothing was sent to the program listening there", "GET" not in got, got.strip()[:200])
+    # (the same address with the user's switch: the program was listening)
+    reply = d.sh("EXPEDITION_LOCAL=1 /usr/libexec/expedition-fetch http://127.0.0.1:8099/loop.html | head -c 300; killall nc 2>/dev/null")
+    d.note(reply)
+    d.step("with EXPEDITION_LOCAL=1 the helper reaches it", "status 200" in reply and "loopback" in reply)
     if "--online" in sys.argv:
         d.key("meta_l-l")
         d.type("https://example.com/")
@@ -293,7 +364,7 @@ try:
         d.screen("11-example")
         d.key("meta_l-s")
         time.sleep(2)
-        listing = d.sh(f"ls {home}/Downloads; grep -c -i 'example domain' {home}/Downloads/example.com.html")
+        listing = d.sh(f"ls {saved}; grep -c -i 'example domain' {saved}/example.com.html")
         d.note(listing)
         d.step("https://example.com/ in the confined browser", "example.com.html" in listing and listing.strip().splitlines()[-1] != "0")
     d.note(d.sh(f"ls -la {home}/.config/expedition-cookies {home}/.config/expedition"))
@@ -308,7 +379,28 @@ try:
     d.screen("12-named-file")
     d.key("meta_l-s")
     time.sleep(2)
-    d.step("a file named on the command line opens", "beside.html" in d.sh(f"ls {home}/Downloads"))
+    d.step("a file named on the command line opens", "beside.html" in d.sh(f"ls {saved}"))
+    d.step("and so does another file of its folder", opens("/tmp/beside/other.html", "other.html"))
+    d.key("meta_l-w")
+    d.wait_for(lambda: "none" in d.sh(web), 20, 2)
+    # A file in /tmp itself: that file, and nothing else of /tmp.
+    d.sh(f"su {user} -c 'deskweb /tmp/alone.html >/dev/null 2>>{err} &'")
+    d.wait_for(lambda: "running" in d.sh(web), 20, 2)
+    time.sleep(5)
+    d.key("meta_l-s")
+    time.sleep(2)
+    d.step("a file in /tmp named on the command line opens", "alone.html" in d.sh(f"ls {saved}"))
+    d.step("but no other file of /tmp", not opens("/tmp/near.html", "near.html"))
+    d.key("meta_l-w")
+    d.wait_for(lambda: "none" in d.sh(web), 20, 2)
+    # A hidden file is not opened even when it is named: the cookie jar.
+    d.sh(f"su {user} -c 'deskweb ~/.config/expedition-cookies/cookies >/dev/null 2>>{err} &'")
+    d.wait_for(lambda: "running" in d.sh(web), 20, 2)
+    time.sleep(5)
+    d.screen("13-hidden-file")
+    d.key("meta_l-s")
+    time.sleep(2)
+    d.step("the cookie jar named on the command line does not open", "cookies" not in d.sh(f"ls {saved}"))
     d.key("meta_l-w")
     d.wait_for(lambda: "none" in d.sh(web), 20, 2)
     said = d.sh(f"cat {err}")

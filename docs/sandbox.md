@@ -710,13 +710,19 @@ it reads a page, and so does its network helper before it looks at its
 arguments. Nothing in it runs as root. As macbox does for its shells
 (2.6), it forks a small starter before it confines itself, because a
 confined process cannot start a program that needs more than it has.
+It also restricts its connection to the desktop, which is root: one
+framed window, and the clipboard only while that window is in front and
+in use ([desktop.md](desktop.md), "Restricted clients"). It sets limits
+on its address space and file size as in 2.5, and its helper connects to
+no address of this computer itself.
 [expedition.md](expedition.md#confinement) lists the rules and the system
-calls, says what happens on a kernel that has neither mechanism (it
-fetches nothing), and what a page that took Expedition over can still do.
+calls, says what happens on a kernel that lacks a mechanism (it fetches
+nothing), and what a page that took Expedition over can still do.
 `desktop/src/confine.c` holds the code for both mechanisms; it shares
 none with `sandbox_macbox.cpp`, which is C++ in another program. Tests:
-`deskweb --confine-test`, `/usr/libexec/expedition-fetch --confine-test`
-and `tools/expedition/qemu-test.py`.
+`deskweb --confine-test`, `deskweb --confine-test desk`,
+`/usr/libexec/expedition-fetch --confine-test` and
+`tools/expedition/qemu-test.py`.
 
 ## 3. Several Macs
 
