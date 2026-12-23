@@ -172,6 +172,59 @@ static void check_damage(void)
 		assert(part[i] == (i < 64 || i >= 23*64 ? 0x55 : i%64 == 3 ? C_RED : full[i]));
 }
 
+/* The 1-bit copy reuses the byte of a repeated group of eight pixels
+ * (display_runs). It must give exactly the bytes of the plain copy: for
+ * desktop pattern, flat areas, noise and mixtures, at odd widths and for
+ * any damage rectangle, and it must leave the same bytes alone. */
+static void check_runs(void)
+{
+	enum { W = 147, H = 9, STRIDE = 151, OUT = 24 };
+	static uint8_t pixels[H][STRIDE], plain[H][OUT], fast[H][OUT];
+	unsigned seed = 12345;
+	for (int reverse = 0; reverse < 2; reverse++) {
+		Display d;
+		Surface s;
+		display_init(&d, 1, 1, reverse);
+		surface_init(&s, pixels[0], W, H, STRIDE);
+		for (int round = 0; round < 400; round++) {
+			for (int y = 0; y < H; y++)
+				for (int x = 0; x < W; x++) {
+					seed = seed * 1103515245u + 12345u;
+					int kind = (round + y) % 5, v = (seed >> 16) & 255;
+					pixels[y][x] = kind == 0 ? ((x + y) & 1 ? C_BLACK : C_WHITE) :	/* desktop pattern */
+					               kind == 1 ? C_GRAY4 :				/* flat, dithered */
+					               kind == 2 ? v :					/* noise */
+					               kind == 3 ? (x / 24 & 1 ? C_WHITE : v & 1 ? C_GRAY3 : C_GRAY5) :
+					               (x % 16 < 8 ? C_WHITE : C_BLACK);		/* byte stripes */
+				}
+			seed = seed * 1103515245u + 12345u;
+			int x0 = (int)(seed >> 16) % (W + 8) - 4, y0 = (int)(seed >> 8) % (H + 2) - 1;
+			seed = seed * 1103515245u + 12345u;
+			Rect r = rect_make(x0, y0, 1 + (seed >> 16) % (W + 8), 1 + (seed >> 8) % (H + 1));
+			if (!round) r = rect_make(0, 0, W, H);
+			memset(plain, 0x5a, sizeof plain);
+			memset(fast, 0x5a, sizeof fast);
+			display_runs = 0;
+			display_present(&d, &s, plain[0], OUT, r);
+			display_runs = 1;
+			display_present(&d, &s, fast[0], OUT, r);
+			assert(!memcmp(plain, fast, sizeof plain));
+		}
+	}
+	/* The reuse must not carry over from one row to the next: the same
+	 * pixels dither differently there. */
+	Display d;
+	Surface s;
+	display_init(&d, 1, 1, 0);
+	surface_init(&s, pixels[0], 16, 4, STRIDE);
+	for (int y = 0; y < 4; y++) memset(pixels[y], C_GRAY4, 16);
+	display_present(&d, &s, fast[0], OUT, rect_make(0, 0, 16, 4));
+	for (int y = 0; y < 4; y++) {
+		assert(fast[y][0] == d.mono[y][C_GRAY4] && fast[y][1] == fast[y][0]);
+	}
+	assert(fast[0][0] != fast[1][0] || fast[1][0] != fast[2][0] || fast[2][0] != fast[3][0]);
+}
+
 int main(void)
 {
 	palette_init();
@@ -185,5 +238,6 @@ int main(void)
 	check(4,0,0);
 	check(8,1,0);
 	check(8,0,0);
-	puts("display: packed pixels, palettes, console dithering, RGB555 and damage OK");
+	check_runs();
+	puts("display: packed pixels, palettes, console dithering, RGB555, damage and 1-bit runs OK");
 }

@@ -61,6 +61,7 @@
 #include "route.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
+#include "pin.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
@@ -386,6 +387,34 @@ int plat_mouse_pending(void)
 static int sound_priority_switch(void)
 {
 	return !getenv("DESK_NO_SOUND_PRIORITY") && access("/etc/desk/no-sound-priority", F_OK) != 0;
+}
+
+/* Keep the code that draws the screen in memory, within a budget (pin.h).
+ * DESK_NO_PIN or /etc/desk/no-pin leaves it all to the kernel. */
+extern void desk_pin_text_begin(void), desk_pin_text_end(void);
+extern const char desk_pin_data_begin[], desk_pin_data_end[];
+static long meminfo_kb(const char *key);
+static void pin_hot(void)
+{
+	if (getenv("DESK_NO_PIN") || access("/etc/desk/no-pin", F_OK) == 0) {
+		LOG("pin: off");
+		return;
+	}
+	long total = meminfo_kb("MemTotal"), page = sysconf(_SC_PAGESIZE);
+	size_t budget = pin_budget(total);
+	if (page <= 0) budget = 0;
+	struct pin_range part[2];
+	part[0] = pin_pages((uintptr_t)desk_pin_text_begin, (uintptr_t)desk_pin_text_end, page, budget);
+	part[1] = pin_pages((uintptr_t)desk_pin_data_begin, (uintptr_t)desk_pin_data_end, page,
+	                    budget - part[0].len);
+	for (int i = 0; i < 2; i++)
+		if (part[i].len && mlock((void *)part[i].start, part[i].len)) {
+			LOG("pin: %s: %s", i ? "tables" : "code", strerror(errno));
+			part[i].len = 0;
+		}
+	LOG("pin: %lu K of code and %lu K of tables kept in memory (budget %lu K of %ld K)",
+	    (unsigned long)part[0].len / 1024, (unsigned long)part[1].len / 1024,
+	    (unsigned long)budget / 1024, total);
 }
 
 /* Quiet front Mac (wm.c). Read at startup and again, at most once a
@@ -3255,6 +3284,13 @@ int desk_server_main(int argc, char **argv)
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
 	wm_quiet_front = quiet_front_switch();
 	display_switches();
+	/* The minimised start (docs/performance-030.md): each part has its
+	 * own switch. */
+	wm_zoom_pacing = !getenv("DESK_NO_ZOOM_PACING") && access("/etc/desk/no-zoom-pacing", F_OK) != 0;
+	display_runs = !getenv("DESK_NO_PRESENT_RUNS") && access("/etc/desk/no-present-runs", F_OK) != 0;
+	if (!wm_zoom_pacing || !display_runs)
+		LOG("minimised start: zoom pacing %s, 1-bit runs %s", wm_zoom_pacing ? "on" : "off",
+		    display_runs ? "on" : "off");
 	/* Direct drawing hands a Mac the frame buffer descriptor, which desk
 	 * cannot take back from a Mac that misbehaves: opt in only
 	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */
@@ -3262,6 +3298,7 @@ int desk_server_main(int argc, char **argv)
 	               !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
+	pin_hot();
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
 	if (session)
 		run_session(session);

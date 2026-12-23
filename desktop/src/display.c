@@ -129,6 +129,10 @@ void display_present_rgb555(const Surface *src, const uint32_t *rgb, const uint3
 	}
 }
 
+/* The 1-bit copy reuses the byte of a repeated group of eight pixels.
+ * 0 gives the plain copy (DESK_NO_PRESENT_RUNS, /etc/desk/no-present-runs). */
+int display_runs = 1;
+
 /* macfb stores the left pixel in the most significant bits. Rebuild the
  * entire boundary byte from the shadow, including on narrow cursor damage. */
 void display_present(const Display *d, const Surface *src, uint8_t *dst, int stride, Rect r)
@@ -162,9 +166,33 @@ void display_present(const Display *d, const Surface *src, uint8_t *dst, int str
 			/* The 68030 otherwise needs a variable shift and a phase
 			 * calculation for every pixel of the compact Mac display. */
 			const uint8_t *m = d->mono[y & 3];
-			for (; x < r.x1 && x + 8 <= src->w; x += 8)
-				*out++ = (m[s[x]] & 128) | (m[s[x+1]] & 64) | (m[s[x+2]] & 32) | (m[s[x+3]] & 16) |
-					 (m[s[x+4]] & 8) | (m[s[x+5]] & 4) | (m[s[x+6]] & 2) | (m[s[x+7]] & 1);
+			/* Eight table lookups make one byte: about 216 cycles on a
+			 * 16 MHz 68030, 0.3 s for a 512x342 screen. Along one row,
+			 * the same eight pixels at any byte give the same byte (the
+			 * dither depends only on the row and the place in the byte),
+			 * and a row of desktop pattern, of window white or of a title
+			 * bar repeats them. So remember the last eight and their
+			 * byte: two long compares instead of the lookups. */
+			uint32_t last_a = 0, last_b = 0;
+			unsigned last = 0;
+			int have = 0;
+			for (; x < r.x1 && x + 8 <= src->w; x += 8) {
+				if (display_runs) {
+					uint32_t a, b;
+					memcpy(&a, s + x, 4);
+					memcpy(&b, s + x + 4, 4);
+					if (have && a == last_a && b == last_b) {
+						*out++ = last;
+						continue;
+					}
+					last_a = a;
+					last_b = b;
+					have = 1;
+				}
+				last = (m[s[x]] & 128) | (m[s[x+1]] & 64) | (m[s[x+2]] & 32) | (m[s[x+3]] & 16) |
+				       (m[s[x+4]] & 8) | (m[s[x+5]] & 4) | (m[s[x+6]] & 2) | (m[s[x+7]] & 1);
+				*out++ = last;
+			}
 		} else if (bits == 2) {
 			const uint8_t *m = d->map[0];
 			for (; x < r.x1 && x + 4 <= src->w; x += 4)

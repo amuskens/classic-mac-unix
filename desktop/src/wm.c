@@ -392,8 +392,25 @@ enum { ZOOM_STEPS = 7, TRAIL = 3, FRAME_MS = 21, FLASH_MS = 42 };
 static struct {
 	Rect from, to;
 	int step, reveal_id, expand_id;
-	uint32_t next;
+	uint32_t next;	/* when the step after this one is due */
+	uint32_t wake;	/* when to draw again: next, or later on a slow display */
 } motion;
+/* A zoom on a slow display (docs/performance-030.md, "The minimised start").
+ * One step of the outlines (three rectangles off, three on) costs about
+ * 0.1 s on a 16 MHz 68030 with a 1-bit screen, five frame times, so the
+ * animation took the whole processor for its 0.2 s and more. With pacing,
+ * the steps are drawn no closer together than ZOOM_SHARE times what the
+ * last one cost, measured with the clock: drawing gets a quarter of the
+ * time at most and the frames in between are skipped. The zoom still ends
+ * on time. When not even a second step would fit, it starts as one
+ * picture of the middle of the zoom and stays until the end. Nothing here
+ * names a machine or a depth: a fast display draws every frame as before.
+ * 0 (DESK_NO_ZOOM_PACING, /etc/desk/no-zoom-pacing) gives the old zoom
+ * and the old order of a minimise. */
+int wm_zoom_pacing = 1;
+enum { ZOOM_SHARE = 4, ZOOM_ALL_MS = (ZOOM_STEPS + TRAIL - 1) * FRAME_MS };
+static uint32_t zoom_cost_us;	/* the latest step: outlines off and on */
+static int paint_hold;		/* a paint of the whole screen follows */
 static struct {
 	int left, row, panel, cmd;
 	uint32_t next;
@@ -412,6 +429,7 @@ static struct {
 static void dock_track(uint32_t now);
 static void dock_dismiss(void);
 static void motion_finish(void);
+static int zoom_paced(void);
 static void motion_begin(Rect from, Rect to, int reveal_id, int expand_id);
 static void motion_start(Rect from, Rect to, int reveal_id);
 static int ol_drawn;
@@ -1336,7 +1354,7 @@ static void paint_layers(Rect r, Dock *dock)
 
 static void paint(Rect r)
 {
-	if (private_panel || startup || fullscreen) return;
+	if (private_panel || startup || fullscreen || paint_hold) return;
 	if (!rect_empty(rect_isect(r,dock_area())) && show_dock()) {
 		Dock d;
 		dock_layout(&d);
@@ -2717,21 +2735,39 @@ static void outline_io(int restore)
 		for (int i = 0; i < n; i++)
 			k += (st[i].x1 - st[i].x0) * (st[i].y1 - st[i].y0);
 	Surface *s = wm_screen;
+	/* A zoom's ink depends only on the pixel under it (unless a Mac in
+	 * direct colour is on the screen): one table for the call, and no
+	 * address arithmetic or call for each pixel. */
+	uint8_t ink[256];
+	int inked = 0;
 	for (int j = 0; j < n; j++) {
 		int i = restore ? n-1-j : j;
-		int size = (st[i].x1 - st[i].x0) * (st[i].y1 - st[i].y0);
+		int w = st[i].x1 - st[i].x0;
+		int size = w * (st[i].y1 - st[i].y0);
 		if (restore) k -= size;
-		int pos = k;
-		for (int y = st[i].y0; y < st[i].y1; y++)
-			for (int x = st[i].x0; x < st[i].x1; x++, pos++) {
-				uint8_t *p = s->pix + y * s->stride + x;
-				if (restore)
-					*p = ol_save[pos];
-				else {
-					ol_save[pos] = *p;
-					*p = edge_color(*p, x, y, sk[i]);
+		uint8_t *save = ol_save + k;
+		int table = !restore && sk[i] == OK_ZOOM && !wm_rgb;
+		if (table && !inked) {
+			for (int c = 0; c < 256; c++) ink[c] = edge_color(c, 0, 0, OK_ZOOM);
+			inked = 1;
+		}
+		for (int y = st[i].y0; y < st[i].y1; y++, save += w) {
+			uint8_t *p = s->pix + y * s->stride + st[i].x0;
+			if (restore) {
+				if (w >= 16) memcpy(p, save, w);
+				else for (int x = 0; x < w; x++) p[x] = save[x];
+			} else if (table) {
+				for (int x = 0; x < w; x++) {
+					save[x] = p[x];
+					p[x] = ink[p[x]];
+				}
+			} else {
+				for (int x = 0; x < w; x++) {
+					save[x] = p[x];
+					p[x] = edge_color(p[x], st[i].x0 + x, y, sk[i]);
 				}
 			}
+		}
 		if (!restore) k += size;
 	}
 	ol_drawn = !restore;
@@ -2907,6 +2943,26 @@ static void motion_start(Rect from, Rect to, int reveal_id)
 	motion_begin(from, to, reveal_id, 0);
 }
 
+/* The quick outline of a Mac taking the screen without effects keeps its
+ * own timing (three frames a step). */
+static int zoom_paced(void)
+{
+	return wm_zoom_pacing && !(motion.expand_id && !wm_effects);
+}
+
+/* When to draw the next step: when it is due, or later if the last step
+ * was dear, but never after the zoom should have ended. */
+static uint32_t zoom_wake(uint32_t now)
+{
+	uint32_t wake = motion.next;
+	if (!zoom_paced()) return wake;
+	uint32_t pace = now + ZOOM_SHARE * (zoom_cost_us / 1000);
+	uint32_t end = motion.next + (ZOOM_STEPS + TRAIL - 1 - motion.step) * FRAME_MS;
+	if ((int32_t)(pace - wake) > 0) wake = pace;
+	if ((int32_t)(wake - end) > 0) wake = end;
+	return wake;
+}
+
 static void motion_begin(Rect from, Rect to, int reveal_id, int expand_id)
 {
 	if (fullscreen) return;
@@ -2920,7 +2976,16 @@ static void motion_begin(Rect from, Rect to, int reveal_id, int expand_id)
 	motion.expand_id = expand_id;
 	motion.step = 1;
 	motion.next = 0;
+	/* Too slow for a second step: one picture, the middle of the zoom. */
+	int one = zoom_paced() && ZOOM_SHARE * (zoom_cost_us / 1000) >= ZOOM_ALL_MS;
+	if (one) motion.step = (ZOOM_STEPS + TRAIL) / 2;
+	uint32_t t0 = plat_now_us();
 	outline_show(rect_union(from, to));
+	/* A step takes the outlines off and draws them again. The picture has
+	 * a step's three rectangles, so it keeps the cost up to date (a
+	 * display that got faster zooms in full again); the first frame of a
+	 * full zoom has one, enough to start from. */
+	if (one || !zoom_cost_us) zoom_cost_us = 2 * (plat_now_us() - t0);
 }
 
 static Win *window_at(int x, int y);
@@ -3529,12 +3594,20 @@ static void minimize_window(Win *w)
 	Rect from = window_area(w);
 	w->minimized = 1;
 	w->shaded = 0;
-	motion_start(from, icon_area(w), 0);
+	/* The old order drew the first outline, then painted the Dock under
+	 * it (outline off and on), then the whole screen with the Dock again
+	 * (off and on once more): five outline passes and two Dock paints
+	 * before the first frame. Now the screen is painted once and the zoom
+	 * starts on the finished picture. */
+	if (!wm_zoom_pacing) motion_start(from, icon_area(w), 0);
 	Win *next = wm_front();
 	if (next) send_simple(next, DESK_EV_ACTIVATE);
+	paint_hold = wm_zoom_pacing;
 	update_cursor_visibility();
 	appmenu_update();
+	paint_hold = 0;
 	wm_redraw_all();
+	if (wm_zoom_pacing) motion_start(from, icon_area(w), 0);
 }
 
 static void apply_size(Win *w)
@@ -4672,7 +4745,7 @@ static int timeout(uint32_t now)
 		if (d < t) t = d < 0 ? 0 : d;
 	}
 	if (motion.step) {
-		int d = motion.next ? (int)(motion.next - now) : 0;
+		int d = motion.next ? (int)(motion.wake - now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
 	}
 	if (sliding && t > 16) t = 16;
@@ -4773,18 +4846,25 @@ void wm_tick(uint32_t now)
 	if (flash.left && (int)(now - flash.next) >= 0) flash_step(now);
 	if (private_panel) return;
 	ov_tick(now);
-	if (motion.step && (!motion.next || (int)(now - motion.next) >= 0)) {
-		if (!motion.next) motion.next = now + FRAME_MS;
-		else {
+	if (motion.step && (!motion.next || (int)(now - motion.wake) >= 0)) {
+		if (!motion.next) {
+			/* A zoom that started as one picture of step N keeps the
+			 * time of the steps before it: every zoom lasts the same. */
+			motion.next = now + motion.step * FRAME_MS;
+			motion.wake = zoom_wake(now);
+		} else {
 			/* Skip missed frames on slow displays without blocking input. */
 			unsigned advance = 1 + (now - motion.next) / FRAME_MS;
 			unsigned frames = advance * (motion.expand_id && !wm_effects ? 3 : 1);
 			if (motion.step + frames >= ZOOM_STEPS + TRAIL) motion_finish();
 			else {
+				uint32_t t0 = plat_now_us();
 				outline_hide();
 				motion.step += frames;
 				outline_show(rect_union(motion.from, motion.to));
+				zoom_cost_us = plat_now_us() - t0;
 				motion.next += advance * FRAME_MS;
+				motion.wake = zoom_wake(now);
 			}
 		}
 	}

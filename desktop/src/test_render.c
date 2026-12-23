@@ -2098,6 +2098,106 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	*timer = t;
 }
 
+enum { FRAME_TEST_MS = 21 };
+
+/* The minimised start (docs/performance-030.md): a minimise paints the
+ * screen once and its zoom is spaced by what a step costs.
+ * One minimise: the pixels presented by the key itself, the steps drawn
+ * during the zoom, and how long the outline stayed. */
+static void minimise_once(uint32_t *clock, unsigned *key_pixels, int *steps, int *lasted)
+{
+	uint32_t t = *clock;
+	static uint8_t content[300 * 200];
+	memset(content, C_GRAY2, sizeof content);
+	Win *w = wm_create(300, 200, 180, 120, "Zoom", 0, content, 300, NULL, WK_CLIENT);
+	for (int i = 0; i < 12; i++) wm_tick(t += FRAME_TEST_MS);	/* its opening zoom */
+	check_consistent("before the minimise");
+	submitted = 0;
+	wm_key(50, 1, 0, DESK_MOD_META, ++t);
+	wm_key(50, 0, 0, DESK_MOD_META, ++t);
+	CHECK(w->minimized, "Command-M minimises the window");
+	*key_pixels = submitted;
+	/* Every later presentation is a step of the zoom or its end. */
+	*steps = 0;
+	*lasted = 0;
+	uint32_t start = t;
+	for (int i = 0; i < 40; i++) {
+		int wait = wm_timeout(t);
+		if (wait < 0 || wait > 1000) break;	/* nothing left to animate */
+		t += wait > 0 ? wait : 1;
+		submitted = 0;
+		wm_tick(t);
+		if (submitted) {
+			++*steps;
+			*lasted = (int)(t - start);
+		}
+	}
+	check_consistent("after the minimise");
+	wm_destroy(w);
+	for (int i = 0; i < 3; i++) wm_tick(t += 100);
+	*clock = t;
+}
+
+static void test_minimise_start(uint32_t *clock)
+{
+	enum { FULL = 7 };	/* a fast display draws at least this many steps */
+	int W = scr.w, H = scr.h;
+	uint8_t *deskbuf = malloc(W * H);
+	memset(deskbuf, C_GRAY3, W * H);
+	Win *desk = wm_create(W, H-20, 0, 20, "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER,
+	                      deskbuf, W, NULL, WK_CLIENT);
+	int effects = wm_effects, pacing = wm_zoom_pacing;
+	wm_effects = 1;
+	unsigned old_px, new_px;
+	int steps, lasted;
+
+	wm_zoom_pacing = 0;
+	minimise_once(clock, &old_px, &steps, &lasted);
+	CHECK(steps >= FULL, "without pacing the zoom draws every frame (%d)", steps);
+	int old_steps = steps;
+
+	wm_zoom_pacing = 1;
+	minimise_once(clock, &new_px, &steps, &lasted);
+	printf("minimise: %u pixels presented by the key, %u with one paint; %d and %d zoom steps\n",
+	       old_px, new_px, old_steps, steps);
+	CHECK(new_px >= (unsigned)(W * H) && new_px < old_px,
+	      "a minimise paints the screen once (%u pixels, %u before)", new_px, old_px);
+	CHECK(new_px < (unsigned)(W * H) + (unsigned)(W * H) / 20,
+	      "a minimise presents little beyond the one screen (%u of %d)", new_px, W * H);
+	CHECK(steps == old_steps && lasted >= 150 && lasted <= 260,
+	      "a fast display still draws every frame (%d steps, %d ms)", steps, lasted);
+
+	/* A display where every reading of the clock is 70 ms later: a step
+	 * costs 70 ms, so a second one may not come before 280 ms, after the
+	 * zoom's end. The zoom that finds this out draws one step and ends on
+	 * time; the next one is a single picture that stays as long. */
+	fake_poll_clock = 1;
+	minimise_once(clock, &new_px, &steps, &lasted);
+	CHECK(steps <= 3 && lasted >= 150 && lasted <= 260,
+	      "a zoom that turns out slow stops drawing steps (%d steps, %d ms)", steps, lasted);
+	minimise_once(clock, &new_px, &steps, &lasted);
+	printf("minimise on a slow display: %d step, %d ms\n", steps, lasted);
+	CHECK(steps == 1 && lasted >= 150 && lasted <= 260,
+	      "a slow display shows one picture and takes it off on time (%d steps, %d ms)", steps, lasted);
+	fake_poll_clock = 0;
+	/* With the real clock again, the window's opening zoom is one picture
+	 * that measures itself as fast: the minimise after it is a full zoom. */
+	minimise_once(clock, &new_px, &steps, &lasted);
+	CHECK(steps == old_steps, "a display that got fast again zooms in full (%d steps)", steps);
+
+	/* The off switch gives the old animation whatever the cost. */
+	wm_zoom_pacing = 0;
+	fake_poll_clock = 1;
+	minimise_once(clock, &new_px, &steps, &lasted);
+	fake_poll_clock = 0;
+	CHECK(steps == old_steps, "the off switch draws every frame on a slow display (%d steps)", steps);
+
+	wm_effects = effects;
+	wm_zoom_pacing = pacing;
+	wm_destroy(desk);
+	free(deskbuf);
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -3509,6 +3609,7 @@ int main(int argc, char **argv)
 	}
 	printf("poll: %u polls, %u us average (host)\n", mac->polls, mac->poll_us / mac->polls);
 	(void)t0;
+	test_minimise_start(&t);
 	printf("%s (%d failures)\n", fails ? "FAILED" : "ok", fails);
 	return fails != 0;
 }
