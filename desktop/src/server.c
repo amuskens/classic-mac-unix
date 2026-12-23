@@ -1686,11 +1686,22 @@ static void new_window(Client *c, struct desk_new_window *m)
 		return;
 	}
 	int dedicated = m->flags & DESK_WF_SPACE;
+	/* A user-launched system Mac (with a close box), or the console Mac
+	 * (no close box) when macbox-start was told to start it full screen
+	 * (docs/desktop.md "MacBox Spaces"). */
 	if (dedicated && (c->nwins ||
-	    (m->flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32 | DESK_WF_RESTORE | DESK_WF_FBSTRIDE)) !=
+	    (m->flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32 | DESK_WF_RESTORE | DESK_WF_FBSTRIDE | DESK_WF_NOCLOSE)) !=
 	        (DESK_WF_SPACE | DESK_WF_RAW | DESK_WF_POLL) || !mac_peer(c))) {
 		send_error(c, EPERM, "only a full-system Mac may start in its own Space");
 		return;
+	}
+	/* The console Mac must start whatever happens: with no Finder yet to
+	 * switch Spaces from, it gets an ordinary window of the size it asked
+	 * for (Control-Command-F still shows it full screen). */
+	if (dedicated && (m->flags & DESK_WF_NOCLOSE) && !wm_space_available()) {
+		LOG("client %s (pid %d): no Space for the console Mac yet; a window instead", c->name, (int)c->pid);
+		m->flags &= ~DESK_WF_SPACE;
+		dedicated = 0;
 	}
 	int desktop = m->flags == (DESK_WF_FINDER | DESK_WF_DESKTOP | DESK_WF_NOCLOSE) &&
 	              w == screen.w && h == screen.h - MENUBAR_H;
@@ -1753,7 +1764,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	if (app)
 		flags |= DESK_WF_APP | (m->flags & (DESK_WF_PREPARE | DESK_WF_RESTORE | DESK_WF_PRELOAD));
 	flags |= format | dedicated;
-	if (hide_boot_mac && !app && (flags & DESK_WF_RAW) && (flags & DESK_WF_NOCLOSE))
+	if (hide_boot_mac && !app && !dedicated && (flags & DESK_WF_RAW) && (flags & DESK_WF_NOCLOSE))
 		flags |= WM_BOOT_MAC;
 	if (flags & DESK_WF_RAW)
 		c->clip.is_mac = 1;

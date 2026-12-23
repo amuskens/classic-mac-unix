@@ -2250,8 +2250,14 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	int raw = DESK_WF_RAW | DESK_WF_POLL;
 	int dedicated = raw | DESK_WF_SPACE;
 	CHECK(!wm_create(640,480,-1,-1,"App",dedicated|DESK_WF_APP,guest,800,NULL,WK_CLIENT) &&
-	      !wm_create(640,480,-1,-1,"Boot",dedicated|DESK_WF_NOCLOSE,guest,800,NULL,WK_CLIENT),
-	      "automatic launch cannot capture the app or boot console modes");
+	      !wm_create(640,480,-1,-1,"Boot",dedicated|DESK_WF_NOCLOSE|WM_BOOT_MAC,guest,800,NULL,WK_CLIENT),
+	      "automatic launch cannot capture the app or hidden boot console modes");
+	/* macbox-start's console-space: the console Mac keeps no close box */
+	nev = 0;
+	Win *console = wm_create(800,600,-1,-1,"Mac OS",dedicated|DESK_WF_NOCLOSE,guest,800,NULL,WK_CLIENT);
+	CHECK(console && console->exclusive && console->space == 4 && (console->flags & DESK_WF_NOCLOSE) &&
+	      wm_front() == desk && !nev, "the console Mac may start in a Space of its own");
+	wm_destroy(console);
 	nev = 0;
 	Win *system = wm_create(800,600,-1,-1,"System",dedicated,guest,800,NULL,WK_CLIENT);
 	CHECK(system && system->exclusive && system->home_space == 1 && system->space == 4 &&

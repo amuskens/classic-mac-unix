@@ -1874,13 +1874,19 @@ static void repaint_content(Win *w)
 	else for (int i = 0; i < visible.n; i++) paint(visible.r[i]);
 }
 
+/* A Mac may get a Space of its own: there is a Finder to switch from. */
+int wm_space_available(void)
+{
+	return desktop_window() && space_count < INT_MAX;
+}
+
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind)
 {
 	if (wm_nwins >= MAX_WINDOWS)
 		return NULL;
-	if ((flags & DESK_WF_SPACE) && (!desktop_window() || space_count == INT_MAX ||
-	    (flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32)) != (DESK_WF_SPACE | DESK_WF_RAW | DESK_WF_POLL) ||
+	if ((flags & DESK_WF_SPACE) && (!wm_space_available() ||
+	    (flags & ~(DESK_WF_RGB16 | DESK_WF_RGB32 | DESK_WF_NOCLOSE)) != (DESK_WF_SPACE | DESK_WF_RAW | DESK_WF_POLL) ||
 	    w > wm_screen->w || h > wm_screen->h)) return NULL;
 	if (flags & DESK_WF_DESKTOP) n_panel = 0;
 	Win *win = calloc(1, sizeof *win);

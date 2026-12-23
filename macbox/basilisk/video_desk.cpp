@@ -1111,10 +1111,13 @@ bool DeskVideoInit(bool classic)
 	if (name && *name && strlen(name) <= 255)
 		target[0] = rtb_utf8_to_mac((const uint8 *)name, strlen(name), target+1);
 	integrated = (target[0] || appmac_name()) && !(framed && !strcmp(framed, "1"));
-	// A user-launched system can request its own Space. The boot console,
-	// seamless app windows and hidden snapshot producers keep their modes.
+	// A user-launched system can request its own Space, and so can the
+	// console Mac when macbox-start was told to start it full screen
+	// (/etc/macbox/console-space, docs/desktop.md "MacBox Spaces"): it
+	// then keeps its window without a close box. Seamless app windows and
+	// hidden snapshot producers keep their modes.
 	const char *space = getenv("MACBOX_DESKTOP_SPACE");
-	bool dedicated = space && !strcmp(space, "1") && desk_close_shutdown &&
+	bool dedicated = space && !strcmp(space, "1") &&
 		!integrated && !snapshot_preparing_app() && !getenv("MACBOX_PRELOAD");
 	// An app Mac and a Mac that is being prepared for a snapshot start at
 	// the window's own depth whatever depth their System Folder saved: no
@@ -1151,6 +1154,12 @@ bool DeskVideoInit(bool classic)
 		if (fix_bpp != desk_depth || (fix_addr & 4095)) {
 			fprintf(stderr, "macbox: restore: the snapshot's screen (%u bpp at 0x%08x) is not a desktop window's\n", fix_bpp, fix_addr);
 			return false;
+		}
+		// The console Mac restores a snapshot taken in its window: there
+		// it stays in a window of the snapshot's size.
+		if (dedicated && !desk_close_shutdown && (fix_x != (uint32)w || fix_y != (uint32)h)) {
+			printf("macbox: the snapshot was taken in a window; the console Mac starts in one\n");
+			dedicated = false;
 		}
 		if ((integrated || dedicated) && (fix_x != (uint32)w || fix_y != (uint32)h)) {
 			fprintf(stderr, "macbox: restore: screen size changed; need a new desktop snapshot\n");

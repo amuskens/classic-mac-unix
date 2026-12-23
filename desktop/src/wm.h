@@ -158,6 +158,7 @@ void wm_startup(Surface *screen, uint32_t now, int painted);
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind);
 void wm_launch_space(Win *w); /* after replying to a verified DESK_WF_SPACE request */
+int wm_space_available(void); /* a DESK_WF_SPACE window would get a Space now */
 void wm_shape(Win *w, const struct desk_shape *shape);
 /* An app Mac's pixels do not go with its shape yet: do not copy them.
  * At most WM_HOLD_MS in a row (a Mac stuck inside a call still updates). */

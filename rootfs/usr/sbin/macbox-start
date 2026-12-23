@@ -126,6 +126,16 @@ if [ -n "$MACBOX_DESKTOP" ]; then
         export MACBOX_MAX_CRASHES=${MACBOX_MAX_CRASHES:-2}
     fi
     export MACBOX_ON_SHUTDOWN=${MACBOX_ON_SHUTDOWN:-exit} MACBOX_SUPERVISE_CONSOLE=0
+    # Full screen: /etc/macbox/console-space or "macspace" on the kernel
+    # command line starts the console Mac in a Space of its own, at the
+    # screen's size, so that with direct drawing (/etc/desk/direct-fb) it
+    # draws on the frame buffer itself; Control-Command-F puts it in a
+    # window. /etc/macbox/no-console-space turns it off (docs/desktop.md
+    # "MacBox Spaces").
+    if { [ -e /etc/macbox/console-space ] || grep -qw macspace /proc/cmdline; } &&
+       [ ! -e /etc/macbox/no-console-space ]; then
+        export MACBOX_DESKTOP_SPACE=1
+    fi
 fi
 exec /usr/sbin/macbox-supervise --prepare "/usr/sbin/macbox-prepare-disk $DISK" -- \
     nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" $ramarg
