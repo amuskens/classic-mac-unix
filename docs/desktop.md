@@ -178,6 +178,10 @@ C structs, no parsing. The pixels never travel through the socket.
   never says where it drew). `DESK_WF_RAW`: input as raw evdev key codes and an
   absolute pointer position while the window is active, and no desktop cursor
   over it (the Mac draws its own). `DESK_WF_NOCLOSE`: no close box.
+  `DESK_WF_TERMINAL` and `DESK_WF_BROWSER` put the window under the Dock's
+  Terminal or Expedition tile, whatever its title. Each goes with
+  `DESK_WF_ZOOM`, with or without `DESK_WF_GROW`, and nothing else: with
+  any other flag the window is neither zoomable nor under the tile.
 * **Input routing.** Keys go to the front window. A click in a background
   window only brings it forward (System 7's first click). A click in the front
   window's content goes to its client, with moves until the button is
@@ -1137,8 +1141,8 @@ Select a document and press **Command-I**. Choose **Open with** and
 **Save** to change the default for all files of the indicated type.
 Choose **Automatic** to clear that choice. Escape or Cancel leaves the
 previous choice in effect. The menu includes the native read-only Text
-Viewer and [Preview](preview.md), installed Mac applications and
-application aliases in Applications.
+Viewer, [Preview](preview.md) and [Expedition](expedition.md), installed
+Mac applications and application aliases in Applications.
 Some classic programs do not accept Open Documents Apple events.
 
 Finder stores choices in the user's `~/.finder-open` directory. A classic
@@ -1154,7 +1158,12 @@ Archives, disk images and applications retain their own launch actions.
   reports a missing player and lets you select another one in Get Info.
 * Shared text documents (`TEXT`, `.txt`, `.text`) normally use SimpleText.
   Pictures, word processor documents and PDFs that [Preview](preview.md)
-  can read open in Preview, whatever their size. Other small files open in Text Viewer, which shows the
+  can read open in Preview, whatever their size. Web pages (`.html` and
+  `.htm` files with no Mac type) open in [Expedition](expedition.md),
+  whatever their size; their kind is HTML document. A Mac `TEXT` file stays
+  text whatever its name: a page saved on a classic Mac is usually MacRoman
+  with CR line ends, which Expedition does not read, so it opens like other
+  `TEXT` files. Other small files open in Text Viewer, which shows the
   first 16 KiB.
   Finder never executes a Linux file as a document handler.
 * Mac applications see files in **Mac** directly. A document from outside
@@ -1581,8 +1590,11 @@ Command-Option-D or F12 switches between always visible and the last
 hiding mode for the current session.
 
 Click Finder to raise a folder in this Space, restore a minimized folder,
-or open Everything when none are open. Window Overview and Terminal follow
-Finder.
+or open Everything when none are open. Window Overview, Terminal and
+[Expedition](expedition.md) follow Finder, always in that order. Clicking
+Terminal or Expedition brings its front window forward, or starts it when
+none is open. Every Terminal and Expedition window belongs to its tile,
+whatever its title says (Expedition shows the page's).
 
 Drag an application or its Finder alias onto the Dock to pin it. Dropping on Trash
 still moves the item to Trash. Finder stores the original application
@@ -1604,7 +1616,8 @@ Hold a Dock icon for 450 ms or right-click it for a menu. Drag to a
 command and release, or release over the icon and click a command.
 Escape or a click outside dismisses the menu. A quick click still
 activates the item. Finder offers common folders and open windows.
-Window Overview lists Spaces. Terminal offers a new window when running.
+Window Overview lists Spaces. Terminal and Expedition offer a new window
+when running, and list their windows.
 Use Show in Finder to select an app in its original folder. For a manually
 added launcher, Remove from Dock deletes only the pin.
 Empty Trash opens Finder's confirmation dialog. Running windows offer

@@ -137,7 +137,7 @@ SDKTEST  = src/test_sdk.c sdk/examples/hello/hello.c src/controls.c src/gfx.c sr
 $(OBJ)/test_sdk: $(SDKTEST) sdk/desk/desk.h $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -DHELLO_TEST -Isdk -Isrc -o $@ $(SDKTEST)
-WEBTEST  = src/test_web.c $(WEB:%=src/%) $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+WEBTEST  = src/test_web.c $(WEB:%=src/%) src/web_fetch.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
 $(OBJ)/test_web: $(WEBTEST) $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ $(WEBTEST)

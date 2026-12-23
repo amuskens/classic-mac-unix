@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "clip.h"
@@ -284,14 +285,25 @@ int desk_web_main(int argc, char **argv)
 	int w = c.screen_w - 16, h = c.screen_h - c.menubar_h - TITLE_H - 50;
 	if (w > 620) w = 620;
 	if (h > 440) h = 440;
-	win = desk_window(&c, w, h, -1, -1, WEB_NAME, DESK_WF_ZOOM | DESK_WF_GROW);
+	win = desk_window(&c, w, h, -1, -1, WEB_NAME, DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER);
 	if (!win) return 1;
 	Surface *s = &win->s;
 	web_init(&web, memory_budget());
 	load_bookmarks();
 	web_resize(&web, w, h);
 	int flags = WEB_REDRAW | WEB_TITLE;
-	if (argc > 1) flags |= web_open(&web, argv[1]);
+	if (argc > 1) {
+		/* A file named on the command line (Finder opens web pages so)
+		 * is that file, whatever its name would mean in an address. */
+		char url[WEB_URL_MAX];
+		const char *addr = argv[1];
+		struct stat st;
+		char *real = !strstr(argv[1], "://") && !stat(argv[1], &st) && S_ISREG(st.st_mode) ?
+		             realpath(argv[1], NULL) : NULL;
+		if (real && !web_url_file(real, url, sizeof url)) addr = url;
+		free(real);
+		flags |= web_open(&web, addr);
+	}
 	unsigned edit = ~0u;
 	char title[DESK_TITLE_LEN] = "";
 	Rect damage = rect_make(0, 0, 0, 0);

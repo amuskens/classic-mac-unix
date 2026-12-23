@@ -190,6 +190,29 @@ int web_url_resolve(const char *base, const char *ref, char *out, size_t size)
 	return o.over ? -1 : 0;
 }
 
+int web_url_file(const char *path, char *out, size_t size)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	Out o = { out, 0, size, 0 };
+	if (!size) return -1;
+	out[0] = 0;
+	if (path[0] != '/') return -1;
+	put_n(&o, "file://", 7);
+	for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+		if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+		    strchr("/-._~!$&'()*+,;=:@", *p))
+			put(&o, *p);
+		else {
+			put(&o, '%');
+			put(&o, hex[*p >> 4]);
+			put(&o, hex[*p & 15]);
+		}
+	}
+	out[o.n] = 0;
+	if (o.over) out[0] = 0;
+	return o.over ? -1 : 0;
+}
+
 size_t web_url_escape(const char *text, char *out, size_t size)
 {
 	static const char hex[] = "0123456789ABCDEF";

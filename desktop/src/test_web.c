@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "finder.h"
 #include "web.h"
 
@@ -170,6 +171,39 @@ static void test_urls(void)
 	web_url_typed("about:home", out, sizeof out, &guessed);
 	CHECK(!strcmp(out, "about:home"), "typed about: %s", out);
 	CHECK(web_url_same_page("http://a/b#c", "http://a/b") && !web_url_same_page("http://a/b", "http://a/c"), "same page");
+
+	/* Finder hands Expedition a file's path: the address must name that
+	 * file even when its name holds what an address would read as a
+	 * place (#), a query (?) or an escape (%). */
+	CHECK(!web_url_file("/home/a/My Page #2?.html", out, sizeof out) &&
+	      !strcmp(out, "file:///home/a/My%20Page%20%232%3F.html"), "file path as address: %s", out);
+	CHECK(!web_url_file("/x/100%25 caf\xc3\xa9.htm", out, sizeof out) &&
+	      !strcmp(out, "file:///x/100%2525%20caf%C3%A9.htm"), "file path escapes: %s", out);
+	char typed[WEB_URL_MAX];
+	web_url_file("/home/a/My Page #2?.html", out, sizeof out);
+	web_url_typed(out, typed, sizeof typed, &guessed);
+	CHECK(!strcmp(typed, out) && !guessed, "a file address stays as it is when opened: %s", typed);
+	CHECK(web_url_file("relative.html", out, sizeof out) && !out[0], "only an absolute path");
+	CHECK(web_url_file("/a-long-path", small, sizeof small) && !small[0], "a path that does not fit");
+	/* And the file is read back by that address (web_fetch.c). */
+	char dir[] = "/tmp/test-web-XXXXXX", path[256];
+	if (mkdtemp(dir)) {
+		snprintf(path, sizeof path, "%s/My Page #2?%%41.html", dir);
+		FILE *f = fopen(path, "w");
+		if (f) {
+			fputs("<p>found", f);
+			fclose(f);
+		}
+		WebFetch fetch;
+		web_url_file(path, out, sizeof out);
+		web_url_typed(out, typed, sizeof typed, &guessed);
+		int r = web_fetch_start(&fetch, typed, NULL, NULL, 1 << 16);
+		CHECK(!r && fetch.done && fetch.n == 8 && !memcmp(fetch.buf, "<p>found", 8),
+		      "a file with # ? and %% in its name opens: %s", r ? fetch.error : "");
+		web_fetch_stop(&fetch);
+		unlink(path);
+		rmdir(dir);
+	} else CHECK(0, "make a folder for the file test");
 }
 
 static void check_layout(const WebLayout *l, const WebDoc *d, int width, const char *what)

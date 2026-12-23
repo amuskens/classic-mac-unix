@@ -10,10 +10,14 @@ build the page with scripts show little or nothing.
 
 ## Using it
 
-Choose **Expedition** from the top-left menu, or run `deskweb [ADDRESS]`
-from Terminal. Type an address or some words in the address field and press
-Return. A name without `http://` is tried over HTTPS first and then over
-plain HTTP. Words that are not an address are searched for.
+Click the globe in the Dock, choose **Expedition** from the top-left menu,
+or run `deskweb [ADDRESS or FILE]` from Terminal. Double-click a `.html` or
+`.htm` file in Finder to read it in Expedition (in Finder, **Command-I >
+Open with** can send web pages elsewhere instead, such as Text Viewer for
+the HTML source). A classic Mac `TEXT` file with such a name opens as
+text, like any other `TEXT` file. Type an address or some words in the address field and
+press Return. A name without `http://` is tried over HTTPS first and then
+over plain HTTP. Words that are not an address are searched for.
 
 | action | keys | toolbar |
 |---|---|---|
@@ -31,6 +35,11 @@ plain HTTP. Words that are not an address are searched for.
 | the page's source, and back | Command-U | |
 | save the page or file in Downloads | Command-S | |
 | close | Command-W | close box |
+
+The Dock's Expedition tile comes right after Terminal's. It starts
+Expedition, or brings its front window forward; every Expedition window
+belongs to it, whatever page it shows. Its menu opens a new window and
+lists the open ones.
 
 Click a link to follow it. The line at the bottom of the window shows where
 a link leads while the pointer is over it, and what the network is doing
@@ -78,8 +87,8 @@ short.
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. |
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
 | Cookies | Kept in `~/.config/expedition/cookies`. Delete the file to forget them. |
-| Local files | `file:///path` in the address field, or a bookmark. A page from the network cannot open a `file:` address, nor its `view-source:`, by a link or by a refresh. |
-| Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
+| Local files | `file:///path` in the address field, a file's path after `deskweb`, or a bookmark. A page from the network cannot open a `file:` address, nor its `view-source:`, by a link or by a refresh. |
+| Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
 else that returns results as plain HTML. It is reached over plain HTTP, so

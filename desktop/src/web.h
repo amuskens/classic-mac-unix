@@ -43,6 +43,10 @@ void web_url_typed(const char *typed, char *out, size_t size, int *guessed);
 /* MacRoman text as a form submits it: UTF-8, percent-escaped, + for a
  * blank. Returns the length, without the NUL it always writes. */
 size_t web_url_escape(const char *text, char *out, size_t size);
+/* An absolute path as a file: address that names that file: every byte
+ * that would mean something else in an address (#, ?, %, blanks, what is
+ * not ASCII) is escaped. 0, or -1 if it is not absolute or does not fit. */
+int web_url_file(const char *path, char *out, size_t size);
 /* The part after #, or NULL. */
 const char *web_url_fragment(const char *url);
 /* 1 if a and b name the same page (they differ at most after #). */
