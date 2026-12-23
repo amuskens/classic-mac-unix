@@ -395,7 +395,9 @@ its items are those of Standard File's `DLOG`/`DITL` -6042 (Open, 344 by
   ([volume-grants.md](volume-grants.md)).
 * Questions are alert boxes over the dialog: "Replace existing "NAME"?"
   with **Cancel** as the default button, as on the Mac, the Allow
-  question, the new folder's name, and anything that went wrong.
+  question (**Don't Allow** is its default button, and no key allows:
+  [volume-grants.md](volume-grants.md), "The question"), the new
+  folder's name, and anything that went wrong.
 * Keys: Return, Esc and Command-period as before, Tab between the list
   and the name, Command-D for the Desktop, Command-Up for the folder
   above, Command-N for a new folder.

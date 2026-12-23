@@ -140,6 +140,7 @@ use nano and tree, install Git, Python 3 or Lua, and check the status of APT.
 | `macbox/` | MacBox and the native m68k Linux tools around it |
 | `third_party/basilisk/` | the Basilisk II sources MacBox builds on |
 | `desktop/` | the native System 7-style desktop on the frame buffer ([desktop.md](docs/desktop.md)) |
+| `desktop/sdk/` | the SDK for desktop applications outside this tree: `libdesk`, headers and an example ([sdk.md](docs/sdk.md)) |
 | `platform/powerpc/` | the PowerPC build |
 | `scripts/build.sh` | builds `out/vmlinux` and `out/initramfs.cpio.gz` in Docker |
 | `scripts/make-hda.sh` | a bootable disk for real Macs and BlueSCSI: Mac OS 7.5.3, Penguin and the Linux root ([disk-boot.md](docs/disk-boot.md)) |

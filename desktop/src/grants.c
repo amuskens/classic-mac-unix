@@ -94,6 +94,78 @@ int grants_key(unsigned uid, const char *instance, char key[GRANT_KEY])
 	return 1;
 }
 
+void grants_who(const char *key, const char *title, char who[PLACE_WHO])
+{
+	if (!strncmp(key, "p-", 2) && key[2])
+		snprintf(who, PLACE_WHO, "%s", key + 2);
+	else if (!strcmp(key, "main"))
+		snprintf(who, PLACE_WHO, "Mac OS");
+	else if (!strncmp(key, "i-", 2)) {
+		char t[PLACE_WHO_TITLE + 1];
+		int n = 0;
+		for (; title && *title && n < PLACE_WHO_TITLE; title++)
+			if (*title >= 0x20 && *title < 0x7f && *title != '"')
+				t[n++] = *title;
+		while (n && t[n - 1] == ' ')
+			n--;
+		t[n] = 0;
+		if (n)
+			snprintf(who, PLACE_WHO, "the Mac \"%s\"", t);
+		else
+			snprintf(who, PLACE_WHO, "this Mac");
+	} else
+		snprintf(who, PLACE_WHO, "the Mac \"%s\"", key);
+}
+
+/* ------------------------------------------------- a Mac's requests */
+
+int place_ask_check(PlaceAsks *a, const char *name, uint32_t now_ms)
+{
+	if (a->nrefused > PLACE_MAX)
+		return EPERM;
+	for (int i = 0; i < a->nrefused; i++)
+		if (!strcmp(a->refused[i], name))
+			return EPERM;
+	if (a->rate_n == 0 || now_ms - a->rate_ms >= PLACE_ASK_MS) {
+		a->rate_ms = now_ms;
+		a->rate_n = 0;
+	}
+	if (a->rate_n >= PLACE_ASK_N) {
+		a->limited++;
+		return EBUSY;
+	}
+	a->rate_n++;
+	return 0;
+}
+
+void place_ask_refused(PlaceAsks *a, const char *name)
+{
+	for (int i = 0; i < a->nrefused && i < PLACE_MAX; i++)
+		if (!strcmp(a->refused[i], name))
+			return;
+	if (a->nrefused >= PLACE_MAX || strlen(name) >= sizeof a->refused[0]) {
+		a->nrefused = PLACE_MAX + 1;	/* no room to tell them apart: none is asked about */
+		return;
+	}
+	snprintf(a->refused[a->nrefused++], sizeof a->refused[0], "%s", name);
+}
+
+int place_offer_due(PlaceAsks *a, uint32_t now_ms)
+{
+	if (a->offered && now_ms - a->offer_ms < PLACE_OFFER_MS)
+		return 0;
+	a->offered = 1;
+	a->offer_ms = now_ms;
+	return 1;
+}
+
+int place_log_due(uint32_t *n)
+{
+	if (*n != UINT32_MAX)
+		++*n;
+	return !(*n & (*n - 1));
+}
+
 /* ---------------------------------------------------------------- places */
 
 int places_list(const char *home, Place *out, int max)

@@ -53,6 +53,16 @@ def dialogs(kind):
     return int(n) if n.isdigit() else 0
 
 
+def click_in(w, h, x, y):
+    """A click at X,Y in the desktop's dialog of W x H over the Mac's window
+    (where filedialog.c puts it). The pointer is there for some seconds
+    first: the question that grants a place takes no answer in its first."""
+    _, mx, my, mw, mh, _ = d.window("Mac OS")
+    d.ptr_home(); time.sleep(3)
+    d.ptr_to(mx + (mw - w) // 2 + x, max(my + (mh - h) // 3, 22) + y); time.sleep(1.5)
+    d.press(); d.release(); time.sleep(2)
+
+
 def wait_dialog(kind, count, shot):
     ok = d.wait_for(lambda: dialogs(kind) >= count, 420 if count == 1 else 120, 3)
     time.sleep(1.5)		# drawn
@@ -111,7 +121,14 @@ try:
     d.screen("7-allow")
     check("nothing is mounted before the user allows it", before.strip() == "" and
           "allowed" not in d.sh("grep places: /run/desk/desk.log"), before)
-    d.key("ret")				# Allow
+    # No key allows: Return is Don't Allow and goes back to the dialog.
+    d.key("ret"); time.sleep(2)
+    check("Return at the question does not allow",
+          "allowed" not in d.sh("grep places: /run/desk/desk.log") and dialogs("Open") == 4)
+    d.key("ret"); time.sleep(2)		# Paper.txt again: the question again
+    # Allow is a click: the alert (330 x 122) is in the middle of the Open
+    # dialog (358 x 180), Allow 86 from its right and 32 from its bottom
+    click_in(358, 180, 14 + 330 - 86 + 35, 29 + 122 - 32 + 10)
     check("StandardPutFile into the home", wait_dialog("Save", 3, "8-save"))
     d.key("ret")				# "Home Out", in Documents (Standard File's folder)
     # 9: the Mac lists a disk it does not have: the question, by itself
@@ -120,7 +137,7 @@ try:
     d.screen("9-allow")
     check("listing a place the Mac does not have brings the question", asked and
           "Song.txt" not in d.sh(f"{box} {SHARE}/Volumes/Stick"))
-    d.key("ret")				# Allow
+    click_in(330, 122, 330 - 86 + 35, 122 - 32 + 10)	# Allow (the question alone is the window)
     done = d.wait_for(lambda: "done" in d.sh(f"cat {SHARE}/sfprobe.log"), 120, 3)
     log = d.sh(f"cat {SHARE}/sfprobe.log")
     d.note("== sfprobe.log:\n" + log)
