@@ -76,10 +76,10 @@ static int read_file(WebFetch *f, const char *url)
 	struct stat st;
 	/* Confined, Expedition is refused every file outside a few folders,
 	 * whoever may read it. */
-	if (fd < 0 && errno == EACCES && web_confine_state() == WEB_CONFINED)
-		return fail(f, "Expedition may open files only in Documents, Downloads, Desktop and Public in your home "
-			       "folder, in /usr/share/doc, and beside a file it was started with. This file is somewhere "
-			       "else, or you may not read it.");
+	if (fd < 0 && errno == EACCES && web_confine_state() != WEB_UNCONFINED)
+		return fail(f, "Expedition may open files only in the folder Expedition in your Downloads and in "
+			       "/usr/share/doc. This file is somewhere else, or you may not read it. A file elsewhere "
+			       "that is not hidden opens if Expedition is started with it: deskweb FILE in Terminal.");
 	if (fd < 0) return fail(f, errno == ENOENT ? "There is no file with that name." :
 				errno == EACCES ? "You may not read that file." : "The file could not be opened.");
 	if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
@@ -115,8 +115,10 @@ static char jar[512];
 /* Once, before anything is confined: is there a helper, and the cookie
  * jar ~/.config/expedition-cookies/cookies in a folder only the user can
  * read. The jar has a folder of its own because the helper is allowed to
- * write there and nowhere else; one kept beside the bookmarks by an
- * earlier Expedition is moved. */
+ * write there and nowhere else. One kept beside the bookmarks by an
+ * earlier Expedition is moved, but only by the start that makes the
+ * folder: the old place is one the confined deskweb can write, and a jar
+ * that a page left there later must not become the jar. */
 void web_fetch_init(void)
 {
 	char dir[480], old[480];
@@ -129,10 +131,11 @@ void web_fetch_init(void)
 	snprintf(dir, sizeof dir, "%s/.config", home);
 	mkdir(dir, 0700);
 	snprintf(dir, sizeof dir, "%s/" WEB_COOKIE_DIR, home);
-	if (mkdir(dir, 0700) && errno != EEXIST) return;
+	int first = !mkdir(dir, 0700);
+	if (!first && errno != EEXIST) return;
 	snprintf(jar, sizeof jar, "%s/cookies", dir);
 	snprintf(old, sizeof old, "%s/.config/expedition/cookies", home);
-	if (!lstat(old, &st) && S_ISREG(st.st_mode) && lstat(jar, &st) && errno == ENOENT && rename(old, jar)) { /* it stays */ }
+	if (first && !lstat(old, &st) && S_ISREG(st.st_mode) && rename(old, jar)) { /* it stays */ }
 }
 
 const char *web_fetch_helper(void)

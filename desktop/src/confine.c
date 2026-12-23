@@ -73,7 +73,6 @@ int confine_filter(ConfineInsn *out, int max, const ConfineCall *calls, int n, u
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -113,22 +112,32 @@ int confine_landlock_abi(void)
 	return abi;
 }
 
-int confine_rules(ConfineRules *r, int tcp_connect)
+/* Version 6 or nothing. An older Landlock cannot refuse signals (6), TCP
+ * (4) or truncating a file that may only be read (3), and what it cannot
+ * refuse is not confined: fcntl could then have the kernel send a signal
+ * to any process of the user. The kernel built here has version 7. */
+static int landlock_usable(void)
 {
 	int abi = confine_landlock_abi();
+	if (abi >= CONFINE_LANDLOCK_MIN) return 1;
+	if (abi > 0) snprintf(confine_why, sizeof confine_why, "this kernel's Landlock is version %d, and version %d is needed",
+			      abi, CONFINE_LANDLOCK_MIN);
+	return 0;	/* (with none at all, confine_why is set) */
+}
+
+int confine_rules(ConfineRules *r, int tcp_connect)
+{
 	struct ruleset_attr attr = { 0, 0, 0 };
 	r->fd = -1;
 	r->rules = 0;
-	if (abi < 1) return -1;	/* confine_why is set */
-	r->fs = (1u << 13) - 1;	/* version 1: execute to make-symlink */
-	if (abi >= 2) r->fs |= CONFINE_REFER;
-	if (abi >= 3) r->fs |= CONFINE_TRUNCATE;
-	if (abi >= 5) r->fs |= 1u << 15;	/* ioctl on devices: never allowed here */
+	if (!landlock_usable()) return -1;
+	/* execute to make-symlink, refer (2), truncate (3), ioctl on devices
+	 * (5: never allowed here) */
+	r->fs = ((1u << 13) - 1) | CONFINE_REFER | CONFINE_TRUNCATE | 1u << 15;
 	attr.fs = r->fs;
-	if (abi >= 4) attr.net = NET_BIND_TCP | (tcp_connect ? 0 : NET_CONNECT_TCP);
-	if (abi >= 6) attr.scoped = SCOPE_ABSTRACT_UNIX | SCOPE_SIGNAL;
-	/* the kernel takes only the fields its version has */
-	r->fd = (int)syscall(__NR_landlock_create_ruleset, &attr, abi >= 6 ? 24 : abi >= 4 ? 16 : 8, 0);
+	attr.net = NET_BIND_TCP | (tcp_connect ? 0 : NET_CONNECT_TCP);
+	attr.scoped = SCOPE_ABSTRACT_UNIX | SCOPE_SIGNAL;
+	r->fd = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof attr, 0);
 	if (r->fd < 0) {
 		why("the kernel refused a Landlock rule set", errno);
 		return -1;
@@ -188,16 +197,21 @@ enum { SET_MODE_FILTER = 1 };
 /*
  * Where does the filter see the first argument? On m68k, 6.18's
  * syscall_get_arguments() puts the system-call number in args[0] and the
- * arguments after it (docs/known-issues.md). A child process filters
- * getppid() to fail with the low bits of args[0] and calls it with 7:
- * errno 7 means args[0] is the argument, the call's own number means the
- * arguments start at args[1]. -1 if the kernel has no filters.
+ * arguments after it (docs/known-issues.md). A filter makes getppid() fail
+ * with the low bits of args[0], and getppid() is called with 7: errno 7
+ * means args[0] is the argument, the call's own number means the arguments
+ * start at args[1]. -1 if the kernel has no filters.
+ *
+ * The filter is put on this process and stays: it lets every other call
+ * through without looking at an argument, and nothing here asks for its
+ * parent. (A child process for it would cost the network helper a fork at
+ * every fetch.)
  */
 static int arg_shift = -2;
 
 static int find_arg_shift(void)
 {
-	ConfineInsn f[] = {
+	static ConfineInsn f[] = {
 		{ BPF_LD_ABS, 0, 0, DATA_NR },
 		{ BPF_JEQ_K, 1, 0, __NR_getppid },
 		{ BPF_RET_K, 0, 0, CONFINE_RET_ALLOW },
@@ -207,22 +221,15 @@ static int find_arg_shift(void)
 		{ 0x16 /* return A */, 0, 0, 0 },
 	};
 	struct fprog prog = { sizeof f / sizeof f[0], f };
-	int status = 0;
-	pid_t pid = fork();
-	if (!pid) {
-		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || syscall(__NR_seccomp, SET_MODE_FILTER, 0, &prog)) _exit(100);
-		_exit(syscall(__NR_getppid, 7, 7, 7) < 0 ? errno & 0x7f : 101);
-	}
-	if (pid < 0) return -1;
-	while (waitpid(pid, &status, 0) < 0)
-		if (errno != EINTR) return -1;
-	if (!WIFEXITED(status)) return -1;
-	return WEXITSTATUS(status) == 7 ? 0 : WEXITSTATUS(status) == __NR_getppid ? 1 : -1;
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || syscall(__NR_seccomp, SET_MODE_FILTER, 0, &prog)) return -1;
+	errno = 0;
+	if (syscall(__NR_getppid, 7, 7, 7) >= 0) return -1;
+	return errno == 7 ? 0 : errno == __NR_getppid ? 1 : -1;
 }
 
 int confine_check(int layers)
 {
-	if ((layers & CONFINE_LANDLOCK) && confine_landlock_abi() < 1) return -1;
+	if ((layers & CONFINE_LANDLOCK) && !landlock_usable()) return -1;
 	if (layers & CONFINE_SECCOMP) {
 		if (arg_shift == -2) arg_shift = find_arg_shift();
 		if (arg_shift < 0) {

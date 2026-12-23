@@ -27,12 +27,16 @@ enum { CONFINE_LANDLOCK = 1, CONFINE_SECCOMP = 2, CONFINE_ALL = 3 };
 /* Why the last call here failed, as a sentence without its full stop. */
 extern char confine_why[160];
 
-/* Can this kernel apply these layers? 0, or -1 with confine_why. Forks
- * once to learn where the kernel puts system-call arguments: call it
- * before anything is confined. */
+/* Can this kernel apply these layers? 0, or -1 with confine_why. For
+ * seccomp it sets NO_NEW_PRIVS and puts a first, harmless filter on the
+ * process to learn where the kernel keeps system-call arguments
+ * (getppid() fails from then on). */
 int confine_check(int layers);
-/* The kernel's Landlock version, 0 if it has none. */
+/* The kernel's Landlock version, 0 if it has none. Below
+ * CONFINE_LANDLOCK_MIN nothing is confined: an older one cannot refuse
+ * signals, TCP or truncating. */
 int confine_landlock_abi(void);
+#define CONFINE_LANDLOCK_MIN 6
 
 /* ---------------------------------------------------------- Landlock */
 
@@ -55,11 +59,10 @@ typedef struct {
 	int rules;
 } ConfineRules;
 
-/* Start a rule set that refuses every right on files the kernel's
- * Landlock knows, binding a TCP port, signals to processes outside and
+/* Start a rule set that refuses every right on files that Landlock's
+ * version 6 knows, binding a TCP port, signals to processes outside and
  * abstract Unix sockets of processes outside; and connecting by TCP too
- * unless tcp_connect is set. What the kernel's version lacks is left out.
- * 0, or -1 with confine_why. */
+ * unless tcp_connect is set. 0, or -1 with confine_why. */
 int confine_rules(ConfineRules *r, int tcp_connect);
 /* Allow rights on a file, or on a folder and all beneath it. The path is
  * taken from the folder dirfd (or absolute, with -1). Unless follow is set

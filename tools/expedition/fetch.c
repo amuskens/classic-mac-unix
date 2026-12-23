@@ -13,8 +13,8 @@
  * TLS library and an HTTP library in it. Before it looks at its arguments
  * it confines itself (confine_self below; docs/expedition.md,
  * "Confinement"): what it is given after that, by a server or by an
- * Expedition that a page has taken over, can make it fetch any address and
- * rewrite its cookie jar, and no more.
+ * Expedition that a page has taken over, can make it fetch any address
+ * that is not this computer's own and rewrite its cookie jar, and no more.
  *
  *   expedition-fetch --confine-test [landlock|seccomp]
  *
@@ -28,11 +28,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include "confine.h"
+#include "web_local.h"
 
 static CURL *curl;
 static int head_sent, secure;
 static char host[256];
+static int local_refused;	/* an address on this computer was asked for */
 
 static int out(const char *p, size_t n)
 {
@@ -100,6 +104,33 @@ static int on_ready(void *user, char *ip, char *local, int port, int lport)
 	return CURL_PREREQFUNC_OK;
 }
 
+/*
+ * Every socket libcurl connects, for the address itself and for each
+ * redirection: none to this computer or its own link (web_local.h),
+ * whatever name led there. The socket is not even made, so a page learns
+ * nothing about which ports are open here. EXPEDITION_LOCAL=1 in the
+ * environment Expedition was started with allows them, for someone who
+ * serves pages on this computer; a page cannot set it.
+ * (The resolver's own sockets do not come by here: the name server may
+ * well be local.)
+ */
+static curl_socket_t on_socket(void *user, curlsocktype purpose, struct curl_sockaddr *a)
+{
+	const char *allow = getenv("EXPEDITION_LOCAL");
+	int local = 1;
+	(void)user;
+	(void)purpose;
+	if (a->family == AF_INET && a->addrlen >= sizeof(struct sockaddr_in))
+		local = web_local_address(4, (const unsigned char *)&((struct sockaddr_in *)(void *)&a->addr)->sin_addr);
+	else if (a->family == AF_INET6 && a->addrlen >= sizeof(struct sockaddr_in6))
+		local = web_local_address(16, (const unsigned char *)&((struct sockaddr_in6 *)(void *)&a->addr)->sin6_addr);
+	if (local && !(allow && !strcmp(allow, "1"))) {
+		local_refused = 1;
+		return CURL_SOCKET_BAD;
+	}
+	return socket(a->family, a->socktype | SOCK_CLOEXEC, a->protocol);
+}
+
 static void set_host(const char *url)
 {
 	const char *p = strstr(url, "://");
@@ -116,6 +147,14 @@ static void set_host(const char *url)
 static void fail(CURLcode code, const char *detail)
 {
 	char why[600];
+	if (local_refused && code == CURLE_COULDNT_CONNECT) {
+		snprintf(why, sizeof why, "%s is an address of this computer itself, and Expedition opens none of those: a page "
+			 "could otherwise reach programs that listen only to this computer. Starting Expedition with "
+			 "EXPEDITION_LOCAL=1 allows them.", host);
+		line("error", why);
+		out("\n", 1);
+		return;
+	}
 	switch (code) {
 	case CURLE_COULDNT_RESOLVE_HOST:
 		snprintf(why, sizeof why, "No server named %s could be found. Check the address and the network.", host);
@@ -246,6 +285,10 @@ static int confine_test_child(int layers, const char *home, pid_t parent)
 		refused(fd, "making an executable file beside the cookie jar");
 		if (fd >= 0) close(fd), unlink(path);
 		refused(chmod(path, 0777), "chmod");
+		/* fcntl: a descriptor's flags, and not who is signalled about it */
+		allowed(fcntl(1, F_GETFL), "fcntl(F_GETFL)");
+		refused(fcntl(1, F_SETOWN, parent), "fcntl(F_SETOWN), which names a process to be signalled");
+		refused(fcntl(1, F_SETSIG, 9), "fcntl(F_SETSIG), which names the signal");
 	}
 	/* (were it to work, the shell's exit status 97 tells the parent) */
 	char *sh[] = { "sh", "-c", "exit 97", NULL };
@@ -276,6 +319,39 @@ static int confine_test_child(int layers, const char *home, pid_t parent)
 	allowed(get_file(other) == 1 ? 0 : -1, "reading it back");
 	if (seccomp) say("INFO: %d system calls were refused in all (the tests above ask for some)", confine_refused());
 	return test_bad;
+}
+
+/* This program itself, run as Expedition runs it, for an address on this
+ * computer where nothing listens: what it answers must hold expect. */
+static void test_address(const char *self, const char *local, const char *expect, const char *what)
+{
+	char reply[1200];
+	int fds[2], status = 0;
+	size_t n = 0;
+	if (pipe(fds)) {
+		say("FAIL: no pipe for the test");
+		test_bad++;
+		return;
+	}
+	pid_t pid = fork();
+	if (!pid) {
+		if (local) setenv("EXPEDITION_LOCAL", local, 1);
+		else unsetenv("EXPEDITION_LOCAL");
+		dup2(fds[1], 1);
+		close(fds[0]);
+		close(fds[1]);
+		execl("/proc/self/exe", self, "http://127.0.0.1:1/", (char *)NULL);
+		_exit(127);
+	}
+	close(fds[1]);
+	for (ssize_t r; n < sizeof reply - 1 && (r = read(fds[0], reply + n, sizeof reply - 1 - n)) > 0; n += (size_t)r) ;
+	close(fds[0]);
+	reply[n] = 0;
+	if (pid > 0) waitpid(pid, &status, 0);
+	char *error = strstr(reply, "error ");
+	if (error) error[strcspn(error, "\n")] = 0;
+	if (error && strstr(error, expect)) say("PASS: %s: %s", what, error + 6);
+	else say("FAIL: %s: it answered \"%.300s\"", what, error ? error : reply), test_bad++;
 }
 
 static int confine_test(int argc, char **argv)
@@ -318,6 +394,13 @@ static int confine_test(int argc, char **argv)
 	int bad = pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status);
 	if (pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 97) say("FAIL: the confined helper ran /bin/sh");
 	else if (pid > 0 && !WIFEXITED(status)) say("FAIL: the confined helper ended on signal %d", WTERMSIG(status));
+	/* The helper whole, confined as it confines itself: no page reaches
+	 * this computer's own addresses, and the user's switch lets it. */
+	if (layers == CONFINE_ALL) {
+		test_address(argv[0], NULL, "this computer itself", "an address on this computer is refused");
+		test_address(argv[0], "1", "did not answer", "with EXPEDITION_LOCAL=1 it is tried");
+		bad |= test_bad != 0;
+	}
 	for (int i = 0; i < 4; i++) {
 		snprintf(path, sizeof path, "%s/%s", home, files[i]);
 		unlink(path);
@@ -429,6 +512,7 @@ int main(int argc, char **argv)
 	curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, on_debug);
 	curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
 	curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, on_ready);
+	curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, on_socket);
 	if (jar) {
 		curl_easy_setopt(curl, CURLOPT_COOKIEFILE, jar);
 		curl_easy_setopt(curl, CURLOPT_COOKIEJAR, jar);

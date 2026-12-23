@@ -2,13 +2,23 @@
  * test_confine.c - the system-call filter of confine.c, run here by a
  * small interpreter in place of the kernel: every listed call must be let
  * through, every other refused, and the argument checks must look at the
- * right word whichever way round the kernel's data is.
+ * right word whichever way round the kernel's data is. Then two rules of
+ * Expedition's that need no kernel: which addresses its helper does not
+ * connect to (web_local.h), and how much of a folder a file named on the
+ * command line opens (web_confine_file_scope).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include "confine.h"
+#include "web_confine.h"
+#include "web_local.h"
 
 static int bad;
 
@@ -75,9 +85,142 @@ static uint32_t ask(const ConfineInsn *f, int len, int big, int shift, uint32_t 
 	return run(f, len, data, big);
 }
 
+/* An address as text, through the rule. */
+static int local4(int a, int b, int c, int d)
+{
+	unsigned char v[4] = { (unsigned char)a, (unsigned char)b, (unsigned char)c, (unsigned char)d };
+	return web_local_address(4, v);
+}
+
+static int local6(const char *hex)	/* 32 hex digits */
+{
+	unsigned char v[16];
+	for (int i = 0; i < 16; i++) {
+		unsigned byte = 0;
+		sscanf(hex + 2 * i, "%2x", &byte);
+		v[i] = (unsigned char)byte;
+	}
+	return web_local_address(16, v);
+}
+
+static void test_local(void)
+{
+	CHECK("127.0.0.1 is this computer", local4(127, 0, 0, 1));
+	CHECK("all of 127/8 is", local4(127, 255, 255, 254) && local4(127, 1, 2, 3));
+	CHECK("0.0.0.0 is (Linux connects it to itself)", local4(0, 0, 0, 0) && local4(0, 1, 2, 3));
+	CHECK("169.254/16 is the link's own", local4(169, 254, 169, 254) && local4(169, 254, 0, 1));
+	CHECK("a public address is not", !local4(93, 184, 216, 34) && !local4(8, 8, 8, 8) && !local4(128, 0, 0, 1));
+	CHECK("private networks are left alone", !local4(10, 0, 2, 2) && !local4(192, 168, 1, 1) && !local4(172, 16, 0, 1));
+	CHECK("neighbours of the refused ranges are not refused", !local4(126, 255, 255, 255) && !local4(1, 0, 0, 0) &&
+	      !local4(169, 253, 1, 1) && !local4(169, 255, 1, 1));
+	CHECK("::1 is this computer", local6("00000000000000000000000000000001"));
+	CHECK(":: is", local6("00000000000000000000000000000000"));
+	CHECK("fe80::/10 is the link's own", local6("fe800000000000000000000000000001") && local6("febf0000000000000000000000000001"));
+	CHECK("fec0:: and fc00:: are not refused", !local6("fec00000000000000000000000000001") && !local6("fc000000000000000000000000000001"));
+	CHECK("::ffff:127.0.0.1 is this computer", local6("00000000000000000000ffff7f000001"));
+	CHECK("::ffff:169.254.169.254 is the link's own", local6("00000000000000000000ffffa9fea9fe"));
+	CHECK("::ffff:8.8.8.8 is not", !local6("00000000000000000000ffff08080808"));
+	CHECK("::127.0.0.1, the old way, is refused", local6("0000000000000000000000007f000001"));
+	CHECK("64:ff9b::127.0.0.1 is this computer", local6("0064ff9b00000000000000007f000001"));
+	CHECK("64:ff9b::8.8.8.8 is not", !local6("0064ff9b000000000000000008080808"));
+	CHECK("a public IPv6 address is not", !local6("20010db8000000000000000000000001") && !local6("26062800022000010248189325c81946"));
+	unsigned char odd[8] = { 8, 8, 8, 8, 8, 8, 8, 8 };
+	CHECK("an address of no known length is refused", web_local_address(8, odd));
+}
+
+static void put(const char *base, const char *name)
+{
+	char path[PATH_MAX];
+	snprintf(path, sizeof path, "%s/%s", base, name);
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0 || write(fd, "x", 1) != 1) CHECK("the test's own file", 0);
+	if (fd >= 0) close(fd);
+}
+
+static int scope(const char *base, const char *name, char *real)
+{
+	char path[PATH_MAX];
+	snprintf(path, sizeof path, "%s/%s", base, name);
+	real[0] = 0;
+	return web_confine_file_scope(path, real);
+}
+
+static int ends(const char *s, const char *tail)
+{
+	size_t n = strlen(s), m = strlen(tail);
+	return n >= m && !strcmp(s + n - m, tail);
+}
+
+/* A home folder made for the test, and what `deskweb FILE` would open for
+ * files in and around it. */
+static void test_scope(void)
+{
+	char base[PATH_MAX] = "/tmp/test_confine.XXXXXX", home[PATH_MAX], path[PATH_MAX], real[PATH_MAX], cwd[PATH_MAX];
+	static const char *const folders[] = { "home", "home/site", "home/.config", "home/site/.finf", "home/shared", "home/drop", "elsewhere" };
+	if (!mkdtemp(base)) {
+		CHECK("a folder for the test", 0);
+		return;
+	}
+	for (unsigned i = 0; i < sizeof folders / sizeof folders[0]; i++) {
+		snprintf(path, sizeof path, "%s/%s", base, folders[i]);
+		mkdir(path, 0755);
+	}
+	snprintf(path, sizeof path, "%s/home/shared", base);
+	chmod(path, 0777);	/* others write here */
+	snprintf(path, sizeof path, "%s/home/drop", base);
+	chmod(path, 01777);	/* as /tmp is */
+	snprintf(home, sizeof home, "%s/home", base);
+	setenv("HOME", home, 1);
+	put(base, "home/site/page.html");
+	put(base, "home/site/.hidden.html");
+	put(base, "home/site/.finf/page.html");
+	put(base, "home/page.html");
+	put(base, "home/.config/cookies.html");
+	put(base, "home/shared/page.html");
+	put(base, "home/drop/page.html");
+	put(base, "elsewhere/page.html");
+	put(base, "above.html");
+	snprintf(path, sizeof path, "%s/home/link.html", base);
+	if (symlink("site/page.html", path)) CHECK("a link for the test", 0);
+	snprintf(path, sizeof path, "%s/home/sitelink", base);
+	if (symlink("site", path)) CHECK("a link for the test", 0);
+	snprintf(path, sizeof path, "%s/home/site/jar.html", base);
+	if (symlink("../.config/cookies.html", path)) CHECK("a link for the test", 0);
+
+	CHECK("a page in a folder of the home: the folder too", scope(base, "home/site/page.html", real) == WEB_FILE_FOLDER && ends(real, "/home/site/page.html"));
+	CHECK("a file in the home folder itself: the file alone", scope(base, "home/page.html", real) == WEB_FILE_ALONE);
+	CHECK("a file above the home folder: the file alone", scope(base, "above.html", real) == WEB_FILE_ALONE);
+	CHECK("a folder apart from the home, the user's own: the folder too", scope(base, "elsewhere/page.html", real) == WEB_FILE_FOLDER);
+	CHECK("a hidden file: nothing", scope(base, "home/site/.hidden.html", real) == WEB_FILE_NONE);
+	CHECK("a file in a hidden folder of the home: nothing", scope(base, "home/.config/cookies.html", real) == WEB_FILE_NONE);
+	CHECK("a Mac's sidecar file: nothing", scope(base, "home/site/.finf/page.html", real) == WEB_FILE_NONE);
+	CHECK("a link to a hidden file: nothing", scope(base, "home/site/jar.html", real) == WEB_FILE_NONE);
+	CHECK("a folder others may write in: the file alone", scope(base, "home/shared/page.html", real) == WEB_FILE_ALONE);
+	CHECK("a folder like /tmp: the file alone", scope(base, "home/drop/page.html", real) == WEB_FILE_ALONE);
+	CHECK("a folder: nothing", scope(base, "home/site", real) == WEB_FILE_NONE);
+	CHECK("no such file: nothing", scope(base, "home/site/none.html", real) == WEB_FILE_NONE);
+	CHECK("no name: nothing", web_confine_file_scope(NULL, real) == WEB_FILE_NONE && web_confine_file_scope("", real) == WEB_FILE_NONE);
+	/* (root's links are taken for the system's own layout: not as root) */
+	if (getuid()) {
+		CHECK("a link somebody made: what it leads to, alone", scope(base, "home/link.html", real) == WEB_FILE_ALONE && ends(real, "/home/site/page.html"));
+		CHECK("a file reached through a linked folder: alone", scope(base, "home/sitelink/page.html", real) == WEB_FILE_ALONE);
+	}
+	/* a name that is relative to where the program was started */
+	snprintf(path, sizeof path, "%s/home/site", base);
+	if (getcwd(cwd, sizeof cwd) && !chdir(path)) {
+		CHECK("a relative name", web_confine_file_scope("page.html", real) == WEB_FILE_FOLDER && ends(real, "/home/site/page.html"));
+		CHECK("a relative name through ..", web_confine_file_scope("../page.html", real) == WEB_FILE_ALONE);
+		if (chdir(cwd)) CHECK("back to where the test started", 0);
+	}
+	snprintf(path, sizeof path, "rm -rf '%s'", base);
+	if (strstr(base, "/test_confine.") && system(path)) CHECK("removing the test's folder", 0);
+}
+
 int main(void)
 {
 	ConfineInsn f[256];
+	test_local();
+	test_scope();
 	for (int big = 0; big < 2; big++)
 		for (int shift = 0; shift < 2; shift++) {
 			int arg0 = 16 + 8 * shift + (big ? 4 : 0);

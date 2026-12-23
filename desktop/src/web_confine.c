@@ -38,12 +38,96 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include "clip.h"
 #include "confine.h"
+#include "deskc.h"
 #include "web.h"
 #include "web_confine.h"
 
 static int state = WEB_UNCONFINED;
 static char notice[420];
+
+/* Standard input, output and error, before anything else: a program
+ * started from Terminal holds the terminal on all three, open for reading
+ * too, and what a page took over could read the keys typed there and
+ * write to it what a terminal obeys. Input is never needed. Output and
+ * error are kept only if they can only be written and are no terminal (a
+ * file, a pipe), or with EXPEDITION_DEBUG=1, for reading what the
+ * confinement refused. A descriptor that was closed is filled as well: the
+ * next file opened would otherwise be it, and be written to as "error". */
+void web_confine_descriptors(void)
+{
+	const char *debug = getenv("EXPEDITION_DEBUG");
+	int keep = debug && !strcmp(debug, "1");
+	int null = open("/dev/null", O_RDWR);
+	for (int fd = 0; fd < 3 && null >= 0; fd++) {
+		int how = fcntl(fd, F_GETFL);
+		if (fd && how >= 0 && (keep || ((how & O_ACCMODE) == O_WRONLY && !isatty(fd)))) continue;
+		if (fd != null) dup2(null, fd);
+	}
+	if (null > 2) close(null);
+}
+
+/* Is the folder dir the home folder or one above it? A rule for it would
+ * open the whole home. */
+static int holds_home(const char *dir)
+{
+	char home[PATH_MAX];
+	const char *h = getenv("HOME");
+	size_t n = strlen(dir);
+	if (!h || !realpath(h, home)) return n <= 1;
+	return n <= 1 || (!strncmp(home, dir, n) && (home[n] == '/' || !home[n]));
+}
+
+/* Does the name, as the kernel walks it, pass a symbolic link that an
+ * ordinary user made? (Root's links are the system's own layout.) */
+static int through_link(const char *file)
+{
+	char path[PATH_MAX];
+	struct stat st;
+	size_t n = 0;
+	if (file[0] != '/') {
+		if (!getcwd(path, sizeof path - 1)) return 1;
+		n = strlen(path);
+		path[n++] = '/';
+	}
+	if (n + strlen(file) >= sizeof path) return 1;
+	strcpy(path + n, file);
+	for (char *p = path + 1;; p++) {
+		if (*p && *p != '/') continue;
+		char c = *p;
+		*p = 0;
+		int bad = lstat(path, &st) || (S_ISLNK(st.st_mode) && st.st_uid != 0);
+		*p = c;
+		if (bad) return 1;
+		if (!c) return 0;
+	}
+}
+
+int web_confine_file_scope(const char *file, char *real)
+{
+	char up[PATH_MAX + 4];
+	struct stat st, above;
+	if (!file || !file[0] || !realpath(file, real) || stat(real, &st) || !S_ISREG(st.st_mode)) return WEB_FILE_NONE;
+	/* Nothing hidden, however the name came here: not the cookie jar, a
+	 * key in ~/.ssh, another program's settings, a Mac's .finf and .rsrc. */
+	for (const char *p = real; (p = strchr(p, '/')); p++)
+		if (p[1] == '.') return WEB_FILE_NONE;
+	char *slash = strrchr(real, '/');
+	if (!slash || slash == real) return WEB_FILE_ALONE;
+	/* Its folder as well only if that is a folder the user keeps such
+	 * things in: named without a link of somebody's making, below the home
+	 * folder or apart from it but not the home itself or above, the
+	 * user's own, not written in by others (/tmp), and not a whole volume. */
+	int scope = WEB_FILE_FOLDER;
+	*slash = 0;
+	snprintf(up, sizeof up, "%s/..", real);
+	if (holds_home(real) || through_link(file) || stat(real, &st) || st.st_uid != getuid() ||
+	    (st.st_mode & (S_IWGRP | S_IWOTH | S_ISVTX)) || stat(up, &above) || above.st_dev != st.st_dev)
+		scope = WEB_FILE_ALONE;
+	*slash = '/';
+	return scope;
+}
 
 int web_confine_state(void)
 {
@@ -73,6 +157,7 @@ static int asked_off(void)
 #include <netinet/in.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include "web_policy.h"
@@ -81,15 +166,18 @@ static int asked_off(void)
 #define COUNT(a) ((int)(sizeof(a) / sizeof(a)[0]))
 
 static int layers = CONFINE_ALL;	/* the self-test also applies them one at a time */
+static int usable;			/* those of them this kernel can apply */
 static int starter = -1;		/* our end of the socket pair, or -1 */
 static pid_t starter_pid = -1;
 
 static int failed(void)
 {
+	/* (the first reason is the one told) */
+	if (state != WEB_CONFINE_FAILED)
+		snprintf(notice, sizeof notice, "Pages from the network are switched off: Expedition could not confine itself (%s). "
+			 "Files on this computer can still be opened. Starting it with EXPEDITION_NOSANDBOX=1 runs it unconfined.",
+			 confine_why);
 	state = WEB_CONFINE_FAILED;
-	snprintf(notice, sizeof notice, "Pages from the network are switched off: Expedition could not confine itself (%s). "
-		 "Files on this computer can still be opened. Starting it with EXPEDITION_NOSANDBOX=1 runs it unconfined.",
-		 confine_why);
 	if (starter >= 0) close(starter);	/* the starter ends when it sees that */
 	starter = -1;
 	return state;
@@ -100,6 +188,62 @@ static int home_folder(void)
 	const char *home = getenv("HOME");
 	return home && home[0] == '/' ? open(home, O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;
 }
+
+/* ------------------------------------------------------------ limits */
+
+/* The memory this process has mapped now, in bytes. */
+static unsigned long mapped_now(void)
+{
+	unsigned long pages = 0;
+	FILE *f = fopen("/proc/self/statm", "r");
+	if (f) {
+		if (fscanf(f, "%lu", &pages) != 1) pages = 0;
+		fclose(f);
+	}
+	return pages * (unsigned long)sysconf(_SC_PAGESIZE);
+}
+
+/*
+ * What a process that was taken over may still use up. Address space:
+ * what it has now and more bytes; a file it writes: at most file bytes
+ * (a write past that fails with EFBIG once SIGXFSZ is ignored); no core
+ * file, which would hold what the pages held. Inherited by the helper.
+ * Processor time is not limited (a browser is left open for days), nor
+ * the number of files it may write: there are no quotas.
+ */
+static void limit(unsigned long more, unsigned long file)
+{
+	unsigned long now = mapped_now();
+	struct rlimit as = { now + more, now + more }, fsize = { file, file }, none = { 0, 0 };
+	if (now) setrlimit(RLIMIT_AS, &as);
+	setrlimit(RLIMIT_FSIZE, &fsize);
+	setrlimit(RLIMIT_CORE, &none);
+	signal(SIGXFSZ, SIG_IGN);
+}
+
+/* When memory runs out, the kernel ends the process with the highest
+ * score, and Expedition offers its three: better the browser than the
+ * desktop or a Mac with work in it. Inherited by the starter and the
+ * helper. */
+static void offer_to_die(void)
+{
+	int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+	if (fd < 0) return;
+	if (write(fd, "1000", 4) < 0) { /* then the kernel chooses as it would */ }
+	close(fd);
+}
+
+#define MB (1024UL * 1024)
+/* The helper is 830 KB of program; Mbed TLS reads some 140 certificates
+ * into memory and a form's body is at most 1 MB. The cookie jar is its
+ * only file. */
+#define HELPER_MEMORY (16 * MB)
+#define HELPER_FILE (4 * MB)
+/* deskweb: four times the page budget (a page and its pictures, the copy
+ * being fetched, the style sheets, the pages kept for Back) and room for
+ * the C library. It saves pages of at most half the budget, 3 MB. */
+#define DESKWEB_SPARE (4 * MB)
+#define DESKWEB_FILE (8 * MB)
 
 /* ------------------------------------------------------- the starter */
 
@@ -230,8 +374,13 @@ static void starter_main(int sock, int null, const char *helper, const char *jar
 	static struct ask q;
 	signal(SIGPIPE, SIG_IGN);
 	prctl(PR_SET_NAME, "expedition-run", 0, 0, 0);
+	/* It reads nothing and says nothing but on standard error, which
+	 * web_confine_descriptors() has seen to. */
+	dup2(null, 0);
+	dup2(null, 1);
 	for (int fd = 3; fd < 256; fd++)
 		if (fd != sock && fd != null) close(fd);
+	limit(HELPER_MEMORY, HELPER_FILE);
 	memset(&a, 0, sizeof a);
 	if (starter_confine(helper)) {
 		a.result = -1;
@@ -334,7 +483,13 @@ int web_confine_start(const char *helper, const char *jar)
 {
 	if (asked_off()) return state = WEB_UNCONFINED;
 	state = WEB_CONFINED;
-	if (confine_check(layers)) return failed();
+	offer_to_die();
+	/* Each layer by itself: if one is missing the network stays off, and
+	 * web_confine() still applies the other. */
+	usable = 0;
+	if ((layers & CONFINE_SECCOMP) && !confine_check(CONFINE_SECCOMP)) usable |= CONFINE_SECCOMP;
+	if ((layers & CONFINE_LANDLOCK) && !confine_check(CONFINE_LANDLOCK)) usable |= CONFINE_LANDLOCK;
+	if (usable != layers) return failed();
 	if (!helper) return state;	/* no helper, no starter: files only */
 	int pair[2], null = open("/dev/null", O_RDWR | O_CLOEXEC);
 	if (null < 0 || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) {
@@ -376,7 +531,7 @@ static const ConfineCall deskweb_calls[] = {
 	/* files, where Landlock allows: local pages, Downloads, the bookmarks */
 	{ __NR_open, policy_zero, 1, 2, POLICY_MODE, EACCES }, { __NR_openat, policy_zero, 1, 3, POLICY_MODE, EACCES },
 	{ __NR_lseek }, { __NR__llseek }, { __NR_fstat64 }, { __NR_stat64 }, { __NR_lstat64 }, { __NR_fstatat64 }, { __NR_statx },
-	{ __NR_fcntl }, { __NR_fcntl64 }, { __NR_rename }, { __NR_renameat }, { __NR_renameat2 }, { __NR_unlink }, { __NR_unlinkat },
+	POLICY_FCNTL, { __NR_rename }, { __NR_renameat }, { __NR_renameat2 }, { __NR_unlink }, { __NR_unlinkat },
 	{ __NR_ioctl, NULL, 0, 0, 0, ENOTTY },
 	/* the pipes handed to the starter for a fetch */
 	{ __NR_pipe }, { __NR_pipe2 },
@@ -385,51 +540,47 @@ static const ConfineCall deskweb_calls[] = {
 	{ __NR_exit }, { __NR_exit_group },
 };
 
-#define READ_RIGHTS (CONFINE_READ_FILE | CONFINE_READ_DIR)
+/* Plain files in a folder: read, written, made, replaced, removed. No
+ * listing: Expedition opens files by name and shows no folders. */
+#define KEEP_RIGHTS (CONFINE_READ_FILE | CONFINE_WRITE_FILE | CONFINE_MAKE_REG | CONFINE_REMOVE_FILE | CONFINE_TRUNCATE)
 
-/* Is the folder dir the home folder or one above it? A rule for it would
- * open the whole home. */
-static int holds_home(const char *dir)
+int web_confine(const char *file, long memory)
 {
-	char home[PATH_MAX];
-	const char *h = getenv("HOME");
-	size_t n = strlen(dir);
-	if (!h || !realpath(h, home)) return n <= 1;
-	return n <= 1 || (!strncmp(home, dir, n) && (home[n] == '/' || !home[n]));
-}
-
-int web_confine(const char *file)
-{
-	if (state != WEB_CONFINED) return state;
-	if (layers & CONFINE_LANDLOCK) {
-		static const char *const places[] = { "Documents", "Desktop", "Public" };
+	if (state == WEB_UNCONFINED) return state;
+	/* Also when the network is already off because a layer is missing or
+	 * the starter failed: what can be applied still is, so that a file
+	 * opened then is read by a process that is shut in as far as it can
+	 * be. */
+	int apply = layers & usable;
+	limit(4 * (unsigned long)(memory > 0 ? memory : 0) + DESKWEB_SPARE, DESKWEB_FILE);
+	if (apply & CONFINE_LANDLOCK) {
 		ConfineRules rules;
 		char real[PATH_MAX];
-		if (confine_rules(&rules, 0)) return failed();
-		int home = home_folder();
-		if (home >= 0) {
-			for (int i = 0; i < COUNT(places); i++) confine_allow(&rules, home, places[i], READ_RIGHTS, 0);
-			confine_allow(&rules, home, "Downloads", READ_RIGHTS | CONFINE_WRITE_FILE | CONFINE_MAKE_REG |
-				      CONFINE_REMOVE_FILE | CONFINE_TRUNCATE, 0);
-			confine_allow(&rules, home, ".config/expedition", CONFINE_READ_FILE | CONFINE_WRITE_FILE |
-				      CONFINE_MAKE_REG | CONFINE_REMOVE_FILE | CONFINE_TRUNCATE, 0);
-			close(home);
-		}
-		confine_allow(&rules, -1, "/usr/share/doc", READ_RIGHTS, 1);
-		/* The file the user named, and what lies beside it (its pictures
-		 * and style sheets), unless that would be the whole home folder. */
-		if (file && realpath(file, real)) {
-			char *slash = strrchr(real, '/');
-			struct stat st;
-			if (slash && !stat(real, &st) && S_ISREG(st.st_mode)) {
-				confine_allow(&rules, -1, real, CONFINE_READ_FILE, 1);
-				*slash = 0;
-				if (!holds_home(real)) confine_allow(&rules, -1, real, READ_RIGHTS, 1);
+		if (confine_rules(&rules, 0)) failed();
+		else {
+			int home = home_folder();
+			if (home >= 0) {
+				/* Its own folder in Downloads and no other of the
+				 * user's: not Documents, and not the downloads that
+				 * other programs and Macs keep there. */
+				confine_allow(&rules, home, WEB_SAVE_DIR, KEEP_RIGHTS, 0);
+				confine_allow(&rules, home, ".config/expedition", KEEP_RIGHTS, 0);
+				close(home);
 			}
+			confine_allow(&rules, -1, "/usr/share/doc", CONFINE_READ_FILE, 1);
+			/* The file the user named, and what lies beside it (its
+			 * pictures and style sheets) where that is a folder of
+			 * such things. The path has no link left in it. */
+			int scope = web_confine_file_scope(file, real);
+			if (scope != WEB_FILE_NONE) confine_allow(&rules, -1, real, CONFINE_READ_FILE, 0);
+			if (scope == WEB_FILE_FOLDER) {
+				*strrchr(real, '/') = 0;
+				confine_allow(&rules, -1, real, CONFINE_READ_FILE, 0);
+			}
+			if (confine_restrict(&rules)) failed();
 		}
-		if (confine_restrict(&rules)) return failed();
 	}
-	if ((layers & CONFINE_SECCOMP) && confine_calls(deskweb_calls, COUNT(deskweb_calls), "deskweb")) return failed();
+	if ((apply & CONFINE_SECCOMP) && confine_calls(deskweb_calls, COUNT(deskweb_calls), "deskweb")) failed();
 	return state;
 }
 
@@ -453,7 +604,8 @@ struct test_paths {
 	char profile[480];
 	char ssh[480];		/* a file in ~/.ssh */
 	char doc[480];		/* a file in ~/Documents */
-	char down[480];		/* ~/Downloads */
+	char down[480];		/* ~/Downloads/Expedition */
+	char other[480];	/* a file in ~/Downloads itself, as another program's download */
 	char conf[480];		/* ~/.config/expedition */
 	char jar[480];		/* a file beside the cookie jar */
 	const char *helper;
@@ -479,15 +631,21 @@ static void test_common(const struct test_paths *p, int landlock, int seccomp, i
 	}
 	refused(ptrace(PTRACE_SEIZE, p->parent, 0, 0), "ptrace of the process that started this one");
 	snprintf(path, sizeof path, "%s/confine-test-link", p->down);
-	refused(symlink("/etc/passwd", path), "making a symbolic link in ~/Downloads");
+	refused(symlink("/etc/passwd", path), "making a symbolic link in ~/" WEB_SAVE_DIR);
 	snprintf(path, sizeof path, "%s/confine-test-folder", p->down);
-	refused(mkdir(path, 0755), "making a folder in ~/Downloads");
+	refused(mkdir(path, 0755), "making a folder in ~/" WEB_SAVE_DIR);
 	if (seccomp) {
 		long args[3] = { AF_INET, SOCK_DGRAM, 0 };
 		refused(socket(AF_UNIX, SOCK_STREAM, 0), "socket(AF_UNIX)");
 		refused(syscall(__NR_socketcall, 1 /* socket */, args), "a socket through the socketcall multiplexer");
 		refused(mount("none", "/tmp", "tmpfs", 0, NULL), "mount");
 		refused(chmod(p->doc, 0777), "chmod");
+		/* fcntl: a descriptor's flags, and not who is signalled about it */
+		allowed(fcntl(1, F_GETFL), "fcntl(F_GETFL)");
+		refused(fcntl(1, F_SETOWN, p->parent), "fcntl(F_SETOWN), which names a process to be signalled");
+		refused(fcntl(1, F_SETSIG, SIGKILL), "fcntl(F_SETSIG), which names the signal");
+		struct rlimit all = { RLIM_INFINITY, RLIM_INFINITY };
+		refused(setrlimit(RLIMIT_FSIZE, &all), "changing its own limits");
 	}
 }
 
@@ -498,15 +656,35 @@ static void test_exec(void)
 	refused(execve("/bin/sh", argv, environ), "execve of /bin/sh");
 }
 
+/* One fetch of http://127.0.0.1:1/ by the helper, through the starter and
+ * under both their confinements; the helper's answer must hold expect. */
+static void test_helper(const struct test_paths *p, const char *expect, const char *what)
+{
+	WebFetch f;
+	if (!p->helper) say("SKIP: the network helper is not installed");
+	else if (web_fetch_start(&f, "http://127.0.0.1:1/", NULL, NULL, 65536)) say("FAIL: the starter did not start the helper: %s", f.error), test_bad++;
+	else {
+		long end = now_ms() + 120000;
+		int done = 0;
+		while (!(done = web_fetch_read(&f)) && now_ms() < end) {
+			struct pollfd pf = { f.fd, POLLIN, 0 };
+			poll(&pf, 1, 1000);
+		}
+		if (done && strstr(f.error, expect)) say("PASS: the helper, started by the starter, %s: %s", what, f.error);
+		else say("FAIL: the helper through the starter: %s", done ? f.error[0] ? f.error : "an answer from 127.0.0.1" : "no answer in two minutes"), test_bad++;
+		web_fetch_stop(&f);
+	}
+}
+
 static int test_deskweb(const struct test_paths *p)
 {
 	int landlock = layers & CONFINE_LANDLOCK, seccomp = layers & CONFINE_SECCOMP;
-	char path[600], other[600];
+	char path[600], other[600], saved[600], url[640];
 	WebFetch f;
 	int abi = confine_landlock_abi();
 	long t0 = now_ms();
 	web_confine_start(p->helper, web_fetch_jar());
-	web_confine(NULL);
+	web_confine(NULL, 0);
 	long t1 = now_ms();
 	if (state != WEB_CONFINED) {
 		say("FAIL: deskweb could not confine itself: %s", notice);
@@ -518,6 +696,10 @@ static int test_deskweb(const struct test_paths *p)
 		refused(get_file("/etc/shadow"), "reading /etc/shadow");
 		refused(get_file("/etc/passwd"), "reading /etc/passwd");
 		refused(get_file(p->jar), "reading a file beside the cookie jar");
+		refused(get_file(p->doc), "reading a file in ~/Documents");
+		refused(get_file(p->other), "reading a file in ~/Downloads that is not in Expedition's folder");
+		refused(put_file(p->other, "x", O_TRUNC, 0), "writing over it");
+		refused(unlink(p->other), "removing it");
 	}
 	if (seccomp) {
 		int pair[2];
@@ -529,7 +711,7 @@ static int test_deskweb(const struct test_paths *p)
 		refused(pid, "fork");
 		snprintf(path, sizeof path, "%s/confine-test-program", p->down);
 		int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0755);
-		refused(fd, "making an executable file in ~/Downloads");
+		refused(fd, "making an executable file in ~/" WEB_SAVE_DIR);
 		if (fd >= 0) close(fd), unlink(path);
 	} else {
 		/* Landlock alone: a socket can be made, and that is all */
@@ -542,11 +724,9 @@ static int test_deskweb(const struct test_paths *p)
 	}
 	test_exec();
 
-	snprintf(path, sizeof path, "%s/confine-test.html", p->down);
-	allowed(put_file(path, "<p>saved</p>", O_CREAT | O_EXCL, 0644), "making and writing a file in ~/Downloads");
-	allowed(get_file(path) == 12 ? 0 : -1, "reading it back");
-	allowed(unlink(path), "removing it");
-	allowed(get_file(p->doc) == 2 ? 0 : -1, "reading a file in ~/Documents");
+	snprintf(saved, sizeof saved, "%s/confine-test.html", p->down);
+	allowed(put_file(saved, "<p>saved</p>", O_CREAT | O_EXCL, 0644), "making and writing a file in ~/" WEB_SAVE_DIR);
+	allowed(get_file(saved) == 12 ? 0 : -1, "reading it back");
 	snprintf(path, sizeof path, "%s/confine-test.new", p->conf);
 	snprintf(other, sizeof other, "%s/confine-test", p->conf);
 	allowed(put_file(path, "x", O_CREAT | O_TRUNC, 0644) || rename(path, other) ? -1 : 0,
@@ -560,27 +740,39 @@ static int test_deskweb(const struct test_paths *p)
 		else say("FAIL: file:///etc/passwd: %s", r < 0 ? f.error : "it was read"), test_bad++;
 		web_fetch_stop(&f);
 	}
-	snprintf(path, sizeof path, "file://%s", p->doc);
-	allowed(web_fetch_start(&f, path, NULL, NULL, 4096) || f.n != 2 ? -1 : 0, "opening a file: address in ~/Documents");
-	web_fetch_stop(&f);
-
-	/* The helper, through the starter, under both their confinements:
-	 * nothing listens on port 1, and the helper must get far enough to
-	 * find that out. */
-	if (!p->helper) say("SKIP: the network helper is not installed");
-	else if (web_fetch_start(&f, "http://127.0.0.1:1/", NULL, NULL, 65536)) say("FAIL: the starter did not start the helper: %s", f.error), test_bad++;
-	else {
-		long end = now_ms() + 120000;
-		int done = 0;
-		while (!(done = web_fetch_read(&f)) && now_ms() < end) {
-			struct pollfd pf = { f.fd, POLLIN, 0 };
-			poll(&pf, 1, 1000);
-		}
-		if (done && strstr(f.error, "did not answer")) say("PASS: the helper, started by the starter, tried the network and reported: %s", f.error);
-		else say("FAIL: the helper through the starter: %s", done ? f.error[0] ? f.error : "an answer from a closed port" : "no answer in two minutes"), test_bad++;
+	if (landlock) {
+		snprintf(url, sizeof url, "file://%s", p->doc);
+		int r = web_fetch_start(&f, url, NULL, NULL, 4096);
+		if (r < 0 && strstr(f.error, "only")) say("PASS: a file: address in ~/Documents is answered the same way");
+		else say("FAIL: a file: address in ~/Documents: %s", r < 0 ? f.error : "it was read"), test_bad++;
 		web_fetch_stop(&f);
 	}
+	snprintf(url, sizeof url, "file://%s", saved);
+	allowed(web_fetch_start(&f, url, NULL, NULL, 4096) || f.n != 12 ? -1 : 0, "opening a file: address in ~/" WEB_SAVE_DIR);
+	web_fetch_stop(&f);
+	allowed(unlink(saved), "removing the file");
+
+	/* The helper must come as far as libcurl asking for a socket, and
+	 * then refuse the address: this computer's own are not for pages. */
+	test_helper(p, "this computer itself", "refused an address on this computer");
 	if (seccomp) say("INFO: %d system calls were refused in all (the tests above ask for some)", confine_refused());
+	return test_bad;
+}
+
+/* The same with EXPEDITION_LOCAL=1, the user's way to pages served on
+ * this computer: nothing listens on port 1, and the helper must now make
+ * its socket and find that out. It shows that the helper reaches the
+ * network under both confinements. */
+static int test_local(const struct test_paths *p)
+{
+	setenv("EXPEDITION_LOCAL", "1", 1);
+	web_confine_start(p->helper, web_fetch_jar());
+	web_confine(NULL, 0);
+	if (state != WEB_CONFINED) {
+		say("FAIL: deskweb could not confine itself: %s", notice);
+		return 1;
+	}
+	test_helper(p, "did not answer", "tried the network and reported");
 	return test_bad;
 }
 
@@ -596,7 +788,7 @@ static int test_starter(const struct test_paths *p)
 		say("FAIL: the starter could not confine itself: %s", confine_why);
 		return 1;
 	}
-	test_common(p, landlock, seccomp, landlock && confine_landlock_abi() >= 6);
+	test_common(p, landlock, seccomp, landlock);
 	/* (the system calls themselves, as the helper's C library makes them:
 	 * glibc's go through the multiplexer, which is refused here) */
 	struct sockaddr_in any = { .sin_family = AF_INET, .sin_addr = { htonl(INADDR_LOOPBACK) } };
@@ -605,7 +797,7 @@ static int test_starter(const struct test_paths *p)
 	if (landlock) {
 		refused(get_file(p->doc), "reading a file in ~/Documents");
 		snprintf(path, sizeof path, "%s/confine-test.html", p->down);
-		refused(put_file(path, "x", O_CREAT | O_EXCL, 0644), "making a file in ~/Downloads");
+		refused(put_file(path, "x", O_CREAT | O_EXCL, 0644), "making a file in ~/" WEB_SAVE_DIR);
 		snprintf(path, sizeof path, "%s/confine-test", p->conf);
 		refused(put_file(path, "x", O_CREAT | O_EXCL, 0644), "making a file beside the bookmarks");
 		refused(syscall(__NR_bind, s, &any, sizeof any), "binding a TCP port");
@@ -640,6 +832,152 @@ static int test_child(int (*test)(const struct test_paths *), const struct test_
 	return !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 }
 
+/*
+ * deskweb --confine-test desk
+ *
+ * What the desktop still takes from a connection that restricted itself
+ * (restrict.h), asked of the desktop that is running: a real connection as
+ * Expedition makes it, and then the messages a page that took Expedition
+ * over would try. A small window opens for a moment.
+ */
+
+/* The desktop's next answer that is not an event: its type (the error in
+ * *e if it is one), or 0 if none comes in three seconds. */
+static int desk_answer(int fd, struct desk_error *e)
+{
+	static union {
+		struct desk_hdr h;
+		struct desk_error e;
+		char raw[DESK_MAX_MSG];
+	} m;
+	long end = now_ms() + 3000;
+	memset(e, 0, sizeof *e);
+	for (;;) {
+		struct pollfd pf = { fd, POLLIN, 0 };
+		long left = end - now_ms();
+		if (left <= 0 || poll(&pf, 1, (int)left) <= 0) return 0;
+		/* (recv, not recvmsg: a window's descriptor is not taken) */
+		ssize_t n = recv(fd, &m, sizeof m, 0);
+		if (n < (ssize_t)sizeof m.h) return 0;
+		if (m.h.type == DESK_EVENT || m.h.type == DESK_PREFS) continue;
+		if (n >= (ssize_t)sizeof *e) *e = m.e;	/* (a DESK_WINDOW's header, for its id) */
+		else e->h = m.h;
+		return m.h.type;
+	}
+}
+
+/* Send one message; the desktop must refuse it with EPERM (and with the
+ * word in its answer, if one is given). */
+static void desk_refuses(int fd, const void *msg, size_t n, const char *word, const char *what)
+{
+	struct desk_error e;
+	int type = send(fd, msg, n, MSG_NOSIGNAL) == (ssize_t)n ? desk_answer(fd, &e) : -1;
+	e.msg[sizeof e.msg - 1] = 0;
+	if (type == DESK_ERROR && e.code == EPERM && (!word || strstr(e.msg, word))) say("PASS: %s is refused (%s)", what, e.msg);
+	else say("FAIL: %s is NOT refused (%s)", what, type == DESK_ERROR ? e.msg : type > 0 ? "it was answered" : "no answer"), test_bad++;
+}
+
+static int ask_window(int fd, int w, int h, unsigned flags, struct desk_error *e)
+{
+	struct desk_new_window m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_NEW_WINDOW;
+	m.h.len = sizeof m;
+	m.x = m.y = -1;
+	m.w = (uint16_t)w;
+	m.h_ = (uint16_t)h;
+	m.flags = flags;
+	snprintf(m.title, sizeof m.title, "Confinement test");
+	return send(fd, &m, sizeof m, MSG_NOSIGNAL) == sizeof m ? desk_answer(fd, e) : -1;
+}
+
+static void window_refused(int type, const struct desk_error *e, const char *what)
+{
+	if (type == DESK_ERROR && e->code == EPERM) say("PASS: %s is refused (%.50s)", what, e->msg);
+	else say("FAIL: %s is NOT refused", what), test_bad++;
+}
+
+static int test_desk(void)
+{
+	DeskConn c, plain;
+	struct desk_error e;
+	static struct desk_open open_it;
+	static struct desk_box_settings box;
+	say("What the desktop takes from a connection that restricted itself");
+	if (desk_connect(&c, "confine-test") < 0 || desk_connect(&plain, "confine-test-2") < 0) {
+		say("FAIL: the desktop is not running, or this user may not reach it");
+		return 1;
+	}
+	/* (for comparison: a client that has not restricted itself) */
+	struct desk_hdr get = { DESK_CLIP_GET, sizeof get, 0 };
+	int type = send(plain.fd, &get, sizeof get, MSG_NOSIGNAL) == sizeof get ? desk_answer(plain.fd, &e) : -1;
+	if (type == DESK_CLIP) say("PASS: a client that has not restricted itself is shown the clipboard at any time");
+	else say("FAIL: a client that has not restricted itself was not shown the clipboard"), test_bad++;
+	close(plain.fd);
+
+	allowed(desk_restrict(&c), "restricting the connection");
+	desk_refuses(c.fd, &get, sizeof get, "front", "reading the clipboard with no window in front");
+	struct desk_clip *text = clip_text_packet("put here by a page\r", 19);
+	if (text) desk_refuses(c.fd, text, text->h.len, "clipboard", "setting the clipboard from the background");
+	free(text);
+	/* windows it may not have */
+	static const struct { unsigned flags; int w, h; const char *what; } windows[] = {
+		{ DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW, 64, 64, "a frameless window with raw input, as an app Mac has" },
+		{ DESK_WF_POLL | DESK_WF_RAW, 64, 64, "a Mac's window" },
+		{ DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE, 64, 64, "the console Mac's window" },
+		{ DESK_WF_FINDER | DESK_WF_DESKTOP | DESK_WF_NOCLOSE, 0, 0, "the desktop's own window" },
+		{ DESK_WF_ZOOM | DESK_WF_FINDER, 200, 100, "a Finder window" },
+	};
+	for (int i = 0; i < COUNT(windows); i++) {
+		type = ask_window(c.fd, windows[i].w ? windows[i].w : c.screen_w, windows[i].h ? windows[i].h : c.screen_h - c.menubar_h,
+				  windows[i].flags, &e);
+		window_refused(type, &e, windows[i].what);
+	}
+	/* messages it may not send: each as a bare header, which is enough to
+	 * be refused or not */
+	static const struct { unsigned type; const char *what; } messages[] = {
+		{ DESK_SELECT, "coming to the front (DESK_SELECT)" }, { DESK_SHAPE, "DESK_SHAPE" }, { DESK_PREVIEW, "DESK_PREVIEW" },
+		{ DESK_PALETTE, "DESK_PALETTE" }, { DESK_CLIP_WANT, "DESK_CLIP_WANT" }, { DESK_BOX_ROUTE, "DESK_BOX_ROUTE" },
+		{ DESK_PANEL_OPEN, "DESK_PANEL_OPEN" }, { DESK_PANEL_ITEM, "DESK_PANEL_ITEM" }, { DESK_DOCK_ITEM, "DESK_DOCK_ITEM" },
+		{ DESK_DOCK_PIN, "DESK_DOCK_PIN" }, { DESK_RECENT_ITEM, "DESK_RECENT_ITEM" }, { DESK_FILE_ASK, "DESK_FILE_ASK" },
+		{ DESK_FILE_CANCEL, "DESK_FILE_CANCEL" }, { DESK_FILE_LAYOUT, "DESK_FILE_LAYOUT" }, { DESK_SYNC_WANT, "DESK_SYNC_WANT" },
+		{ DESK_DIRECT_STATE, "DESK_DIRECT_STATE" }, { DESK_PCM, "DESK_PCM" }, { DESK_BUSY, "DESK_BUSY" },
+		{ DESK_CONTEXT, "DESK_CONTEXT" }, { DESK_DRAG_IMAGE, "DESK_DRAG_IMAGE" }, { DESK_HELLO, "a second DESK_HELLO" },
+		{ 63, "a message type that does not exist yet" },
+	};
+	for (int i = 0; i < COUNT(messages); i++) {
+		struct desk_hdr h = { (uint16_t)messages[i].type, sizeof h, 0 };
+		desk_refuses(c.fd, &h, sizeof h, "restricted", messages[i].what);
+	}
+	open_it.h.type = DESK_OPEN;
+	open_it.h.len = sizeof open_it;
+	snprintf(open_it.app, sizeof open_it.app, "SimpleText");
+	snprintf(open_it.path, sizeof open_it.path, "%.400s/Mac/Read Me", getenv("HOME") ? getenv("HOME") : "");
+	desk_refuses(c.fd, &open_it, sizeof open_it, "restricted", "opening a document in an app Mac (DESK_OPEN)");
+	box.h.type = DESK_BOX_SETTINGS;
+	box.h.len = sizeof box;
+	desk_refuses(c.fd, &box, sizeof box, "restricted", "opening the MacBox settings (DESK_BOX_SETTINGS)");
+
+	/* the one window it may have, as Expedition's is */
+	type = ask_window(c.fd, 200, 100, DESK_WF_ZOOM | DESK_WF_GROW, &e);
+	uint32_t win = e.h.win;
+	allowed(type == DESK_WINDOW ? 0 : (errno = EPERM, -1), "opening one framed window");
+	type = ask_window(c.fd, 200, 100, DESK_WF_ZOOM | DESK_WF_GROW, &e);
+	window_refused(type, &e, "a second window");
+	/* in front now, by its own doing: the user has pressed nothing in it */
+	desk_refuses(c.fd, &get, sizeof get, "front", "reading the clipboard from a window the user has not used");
+	text = clip_text_packet("x", 1);
+	if (text) desk_refuses(c.fd, text, text->h.len, "clipboard", "setting the clipboard from it");
+	free(text);
+	struct desk_hdr destroy = { DESK_DESTROY, sizeof destroy, win };
+	allowed(send(c.fd, &destroy, sizeof destroy, MSG_NOSIGNAL) == sizeof destroy ? 0 : -1, "closing the window");
+	type = ask_window(c.fd, 200, 100, DESK_WF_ZOOM | DESK_WF_GROW, &e);
+	window_refused(type, &e, "another window after that");
+	close(c.fd);
+	say(test_bad ? "RESULT: FAILED" : "RESULT: all passed");
+	return test_bad != 0;
+}
+
 int web_confine_test(int argc, char **argv)
 {
 	static struct test_paths p;
@@ -647,8 +985,9 @@ int web_confine_test(int argc, char **argv)
 	char dir[480];
 	if (argc > 2 && !strcmp(argv[2], "landlock")) layers = CONFINE_LANDLOCK;
 	else if (argc > 2 && !strcmp(argv[2], "seccomp")) layers = CONFINE_SECCOMP;
+	else if (argc > 2 && !strcmp(argv[2], "desk")) return test_desk();
 	else if (argc > 2) {
-		say("usage: deskweb --confine-test [landlock|seccomp]");
+		say("usage: deskweb --confine-test [landlock|seccomp|desk]");
 		return 2;
 	}
 	if (asked_off() || !home || home[0] != '/' || strlen(home) > 400) {
@@ -663,7 +1002,8 @@ int web_confine_test(int argc, char **argv)
 	snprintf(p.profile, sizeof p.profile, "%s/.profile", home);
 	snprintf(p.ssh, sizeof p.ssh, "%s/.ssh/confine-test", home);
 	snprintf(p.doc, sizeof p.doc, "%s/Documents/confine-test.txt", home);
-	snprintf(p.down, sizeof p.down, "%s/Downloads", home);
+	snprintf(p.down, sizeof p.down, "%s/" WEB_SAVE_DIR, home);
+	snprintf(p.other, sizeof p.other, "%s/Downloads/confine-test.zip", home);
 	snprintf(p.conf, sizeof p.conf, "%s/.config/expedition", home);
 	snprintf(p.jar, sizeof p.jar, "%s/" WEB_COOKIE_DIR "/confine-test", home);
 	p.has_profile = !access(p.profile, F_OK);
@@ -673,15 +1013,22 @@ int web_confine_test(int argc, char **argv)
 	int made_ssh = !mkdir(dir, 0700);
 	snprintf(dir, sizeof dir, "%s/Documents", home);
 	int made_docs = !mkdir(dir, 0755);
+	snprintf(dir, sizeof dir, "%s/Downloads", home);
+	mkdir(dir, 0755);
 	mkdir(p.down, 0755);
+	snprintf(dir, sizeof dir, "%s/.config", home);
+	mkdir(dir, 0700);
 	mkdir(p.conf, 0700);
 	if (put_file(p.rc, "rc", O_CREAT | O_TRUNC, 0600) || put_file(p.ssh, "key", O_CREAT | O_TRUNC, 0600) ||
-	    put_file(p.doc, "ok", O_CREAT | O_TRUNC, 0644) || put_file(p.jar, "jar", O_CREAT | O_TRUNC, 0600)) {
+	    put_file(p.doc, "ok", O_CREAT | O_TRUNC, 0644) || put_file(p.jar, "jar", O_CREAT | O_TRUNC, 0600) ||
+	    put_file(p.other, "zip", O_CREAT | O_TRUNC, 0644)) {
 		say("FAIL: the test's own files could not be made in %s (%s)", home, strerror(errno));
 		return 1;
 	}
 	int bad = test_child(test_deskweb, &p, "deskweb, with its starter and the helper");
 	bad += test_child(test_starter, &p, "the starter alone");
+	if (layers == CONFINE_ALL) bad += test_child(test_local, &p, "deskweb, its starter and the helper with EXPEDITION_LOCAL=1");
+	unlink(p.other);
 	unlink(p.rc);
 	unlink(p.rc_new);
 	unlink(p.ssh);
@@ -716,9 +1063,10 @@ int web_confine_start(const char *helper, const char *jar)
 #endif
 }
 
-int web_confine(const char *file)
+int web_confine(const char *file, long memory)
 {
 	(void)file;
+	(void)memory;
 	return state;
 }
 

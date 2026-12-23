@@ -114,9 +114,9 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_web tests/web tests/pics $(OBJ)/shots
 	$(OBJ)/test_confine
 # The system-call filter Expedition confines itself with, without a kernel
-$(OBJ)/test_confine: src/test_confine.c src/confine.c src/confine.h
+$(OBJ)/test_confine: src/test_confine.c src/confine.c src/web_confine.c src/confine.h src/web_confine.h src/web_local.h
 	@mkdir -p $(OBJ)
-	$(HOSTCC) -O2 -Wall -o $@ src/test_confine.c src/confine.c
+	$(HOSTCC) -O2 -Wall -o $@ src/test_confine.c src/confine.c src/web_confine.c
 WEBTEST  = src/test_web.c $(WEB:%=src/%) $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
 $(OBJ)/test_web: $(WEBTEST) $(HDRS)
 	@mkdir -p $(OBJ)

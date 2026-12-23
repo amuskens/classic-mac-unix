@@ -15,6 +15,7 @@
 #define DESK_WEB_POLICY_H
 
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include "confine.h"
@@ -39,12 +40,17 @@ static const uint32_t policy_inet[] = { AF_INET, AF_INET6 };
  * library passes mode 0 when it opens without creating. */
 static const uint32_t policy_zero[] = { 0 };
 #define POLICY_MODE 07111
+/* fcntl for a descriptor's flags and no more. Not F_SETOWN and F_SETSIG,
+ * with which the kernel would send a signal of the caller's choosing to a
+ * process of its choosing when a pipe has something to read; not locks. */
+static const uint32_t policy_fcntl[] = { F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_DUPFD_CLOEXEC };
+#define POLICY_FCNTL { __NR_fcntl, policy_fcntl, 5, 1, POLICY_ANY, 0 }, { __NR_fcntl64, policy_fcntl, 5, 1, POLICY_ANY, 0 }
 
 /*
  * The helper. Not here, and so refused: execve, fork and clone, kill and
  * ptrace, listen and accept, socketpair, the socketcall multiplexer (musl
  * makes the direct calls, and falls back to it only on ENOSYS), ioctl,
- * chmod by name, links, mkdir, mount and everything newer.
+ * chmod by name, links, mkdir, mount, limits and everything newer.
  */
 #define POLICY_HELPER \
 	/* m68k keeps the thread pointer in the kernel: every errno costs this */ \
@@ -61,7 +67,7 @@ static const uint32_t policy_zero[] = { 0 };
 	/* files: the certificates, the resolver's two, the cookie jar */ \
 	{ __NR_open, policy_zero, 1, 2, POLICY_MODE, EACCES }, { __NR_openat, policy_zero, 1, 3, POLICY_MODE, EACCES }, \
 	{ __NR_lseek }, { __NR__llseek }, { __NR_fstat64 }, { __NR_stat64 }, { __NR_lstat64 }, { __NR_fstatat64 }, { __NR_statx }, \
-	{ __NR_fcntl }, { __NR_fcntl64 }, { __NR_access }, { __NR_faccessat }, \
+	POLICY_FCNTL, { __NR_access }, { __NR_faccessat }, \
 	{ __NR_rename }, { __NR_renameat }, { __NR_renameat2 }, { __NR_unlink }, { __NR_unlinkat }, \
 	/* libcurl gives the new jar the old one's mode, and keeps no jar if it may not */ \
 	{ __NR_fchmod, policy_zero, 1, 1, POLICY_MODE, EACCES }, \
