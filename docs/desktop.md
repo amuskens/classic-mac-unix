@@ -167,6 +167,7 @@ C structs, no parsing. The pixels never travel through the socket.
 | `CLIP_SET` flavours, `CLIP_GET`, `CLIP_WANT` | | `CLIP` generation, flavours | or `ERROR` |
 | `SHAPE` rectangles, serial (app Macs) | | | |
 | `SYNC_WANT` (app Macs) | | `SYNC` **+ memfd** of one page | |
+| `MENU` window, one of its menus (native windows) | | | |
 
 * **Buffers.** The server creates each window's buffer with
   `memfd_create(MFD_ALLOW_SEALING)`, sizes it, seals it against shrinking and

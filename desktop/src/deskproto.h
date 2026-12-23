@@ -64,6 +64,7 @@ enum {
 	DESK_FILE_LAYOUT,	/* desk_file_layout: an application's customised dialog, before its
 				 * DESK_FILE_ASK (same id) and again whenever its items change */
 	DESK_SYNC_WANT,		/* desk_hdr: an app Mac asks for its window's sync page (DESK_SYNC) */
+	DESK_MENU,		/* desk_menu: one of a native window's own menus, after Edit */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -165,6 +166,34 @@ struct desk_drag_image {
 struct desk_edit_state {
 	struct desk_hdr h;
 	uint32_t mask;
+};
+
+/*
+ * A native window's own menus (docs/sdk.md), shown after Edit while the
+ * window is in front. Send one desk_menu per menu, again whenever an item
+ * changes, and with n = 0 to remove it. A pick arrives as DESK_EV_MENU
+ * with code DESK_MENU_APP + the item's cmd. key: Command and that letter
+ * or digit (upper case). The desktop ignores the keys of its own commands
+ * (DESK_MENU_RESERVED), and the menus of Finder windows and Macs.
+ */
+#define DESK_MENUS 3
+#define DESK_MENU_ITEMS 20
+#define DESK_MENU_LABEL 32
+#define DESK_MENU_TITLE 16
+#define DESK_MENU_APP 0x4000
+#define DESK_MENU_RESERVED "QWZXCVA"
+enum { DESK_MI_ENABLED = 1, DESK_MI_CHECKED = 2 };
+struct desk_menu_item {
+	char label[DESK_MENU_LABEL];	/* MacRoman; "-" is a separator line */
+	uint16_t cmd;			/* 0 .. DESK_MENU_APP - 1 */
+	uint8_t key, flags;		/* DESK_MI_* */
+};
+struct desk_menu {
+	struct desk_hdr h;
+	uint8_t index, n;		/* 0 .. DESK_MENUS - 1; items in use */
+	char title[DESK_MENU_TITLE];
+	uint16_t reserved;
+	struct desk_menu_item items[DESK_MENU_ITEMS];
 };
 
 /* Unsigned 8-bit mono at 22050 Hz. Capture is requested only during

@@ -40,6 +40,24 @@ def changed(a, b, x0, y0, w, h):
                for y in range(y0, y0 + h) for x in range(x0, x0 + w))
 
 
+def menu_title(img):
+    """The left edge of the first menu title after Edit, from a screen:
+    the menu titles are dark text separated by gaps of a dozen columns."""
+    width, _, px = img
+    def dark(x):
+        return any(sum(px[(y * width + x) * 3:(y * width + x) * 3 + 3]) < 200 for y in range(4, 16))
+    words, gap, x = [], 99, 4
+    while x < 400 and len(words) < 4:   # emblem, File, Edit, the next title
+        if dark(x):
+            if gap >= 8:
+                words.append(x)
+            gap = 0
+        else:
+            gap += 1
+        x += 1
+    return words[3] if len(words) == 4 else None
+
+
 def run(d):
     assert d.wait_for(lambda: "rcS: done" in d.log_text(), 240, 1), "the desktop did not start"
     d.serial().sendall(b"\n")
@@ -62,6 +80,22 @@ def run(d):
     time.sleep(3)
     later = d.screen("time-later")
     d.step("The time advances by itself", changed(ticked, later, x + 16, y + 14, 200, 18) > 0)
+    d.key("meta_l-t")
+    hidden = d.screen("command-t")
+    d.step("Command-T hides the time again", changed(shown, hidden, x + 16, y + 14, 200, 18) == 0
+           and changed(later, hidden, x + 16, y + 14, 200, 18) > 50)
+    title = menu_title(hidden)
+    d.note(f"Clock menu title at x={title}")
+    d.step("The Clock menu follows Edit", title is not None)
+    if title is not None:
+        d.ptr_to(title + 6, 10)
+        d.press()
+        d.ptr_to(title + 30, 28)
+        d.screen("clock-menu")
+        d.release()
+        time.sleep(1)
+        picked = d.screen("menu-picked")
+        d.step("Clock > Show the Time shows the time", changed(hidden, picked, x + 16, y + 14, 200, 18) > 50)
     d.click(x + W - 50, y + H - 24)
     d.step("Quit closes the application", d.wait_log(DESK_LOG, 'client Hello .*gone', 30, 1))
     d.step("It exited with status 0 and wrote nothing", d.sh("wait; cat /tmp/hello.log").strip() == "")

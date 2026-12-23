@@ -41,6 +41,7 @@ typedef struct Win {
 	Rect rects[DESK_RECTS];       /* mapped QuickDraw window bounds */
 	int flags;			/* DESK_WF_* */
 	unsigned edit_mask;		/* DESK_EDIT_* for this window's current focus */
+	struct desk_menu *app_menu[DESK_MENUS];	/* the client's own menus (NULL: none) */
 	uint8_t lut[256];		/* client palette index -> desktop palette index */
 	uint8_t guest_rgb[256][3];	/* the client's own colours (valid when !lut_identity) */
 	int lut_identity;
@@ -93,7 +94,8 @@ enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_BROWSER, /* Expedition (docs/expedition.md) */
        CMD_PREFS = 80 /* + PANEL_* (panels.h) */,
        CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
-       CMD_RECENT = 300 /* + 32 * (1 for applications) + index (handled in wm.c) */ };
+       CMD_RECENT = 300 /* + 32 * (1 for applications) + index (handled in wm.c) */,
+       CMD_APP = 2000 /* + menu * DESK_MENU_ITEMS + item: a native window's own menus (wm.c) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
 extern int wm_nwins;
@@ -156,6 +158,9 @@ void wm_shape(Win *w, const struct desk_shape *shape);
 #define WM_GAP_MS 1500
 int wm_app_hold(Win *w, uint32_t now);
 void wm_destroy(Win *w);
+/* DESK_MENU from a native client: set, change or (n = 0) remove one of its
+ * window's own menus. Checked and cleaned here, so any bytes are safe. */
+void wm_set_menu(Win *w, const struct desk_menu *m);
 void wm_select(Win *w);
 void wm_damage(Win *w, Rect r);		/* r in content coordinates */
 void wm_set_title(Win *w, const char *title);

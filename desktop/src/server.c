@@ -2130,6 +2130,7 @@ static void client_message(int slot)
 		struct desk_context context;
 		struct desk_drag_image drag;
 		struct desk_edit_state edit;
+		struct desk_menu menu;
 		struct desk_title title;
 		struct desk_palette pal;
 		struct desk_clip clip;
@@ -2196,6 +2197,10 @@ static void client_message(int slot)
 		if (n == sizeof m.edit && !c->mac && (w = client_win(c, m.h.win)) &&
 		    !(w->flags & (DESK_WF_FINDER | DESK_WF_RAW)))
 			w->edit_mask = m.edit.mask;
+		break;
+	case DESK_MENU:
+		if (n == sizeof m.menu && !c->mac && (w = client_win(c, m.h.win)))
+			wm_set_menu(w, &m.menu);
 		break;
 	case DESK_DIRECT_STATE:
 		if (n == sizeof m.direct && c->mac && (w = client_win(c, m.h.win))) {

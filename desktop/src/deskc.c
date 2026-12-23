@@ -101,6 +101,34 @@ int desk_get_clip(DeskConn *c, void *buf, int size)
 	return wait_reply(c, DESK_CLIP, buf, size, NULL);
 }
 
+static size_t to_macroman(const char *text, size_t n, char *mac, size_t room);
+int desk_menu(DeskWin *w, int index, const char *title, const DeskMenuItem *items, int n)
+{
+	if (index < 0 || index >= DESK_MENUS) return 0;
+	struct desk_menu m;
+	memset(&m, 0, sizeof m);
+	m.h = (struct desk_hdr){DESK_MENU, sizeof m, w->id};
+	m.index = index;
+	m.n = n < 0 ? 0 : n > DESK_MENU_ITEMS ? DESK_MENU_ITEMS : n;
+	if (title) to_macroman(title, strlen(title), m.title, DESK_MENU_TITLE - 1);
+	for (int i = 0; i < m.n; i++) {
+		const DeskMenuItem *it = &items[i];
+		to_macroman(it->label ? it->label : "-", it->label ? strlen(it->label) : 1,
+		            m.items[i].label, DESK_MENU_LABEL - 1);
+		m.items[i].cmd = it->cmd;
+		m.items[i].key = it->key;
+		m.items[i].flags = it->flags;
+	}
+	uint32_t hash = 2166136261u;	/* FNV-1a, never 0 for a menu in use */
+	for (size_t i = 0; i < sizeof m; i++) hash = (hash ^ ((unsigned char *)&m)[i]) * 16777619u;
+	hash |= 1;
+	if (!m.n) hash = 0;
+	if (w->menu_sent[index] == hash) return 0;
+	if (send(w->conn->fd, &m, sizeof m, MSG_NOSIGNAL) != sizeof m) return -1;
+	w->menu_sent[index] = hash;
+	return 0;
+}
+
 void desk_edit(DeskWin *w, unsigned mask)
 {
 	if (w->edit_mask == mask) return;
@@ -118,15 +146,12 @@ int desk_copy_mac(DeskWin *w, const char *text, size_t n)
 	return ok ? 0 : -1;
 }
 
-/* Plain native text uses UTF-8 and LF. The classic TEXT flavour uses
- * MacRoman and CR. Replace characters outside that repertoire once. */
-int desk_copy_text(DeskWin *w, const char *text, size_t n)
+/* UTF-8 to MacRoman, at most n bytes in and out; LF becomes CR. A
+ * character outside MacRoman becomes '?'. Returns the bytes written. */
+static size_t to_macroman(const char *text, size_t n, char *mac, size_t room)
 {
-	if (!n) return -1;
-	char *mac = malloc(n);
-	if (!mac) return -1;
 	size_t used = 0;
-	for (size_t i = 0; i < n;) {
+	for (size_t i = 0; i < n && used < room;) {
 		unsigned char ch = text[i++];
 		if (ch == '\r' && i < n && text[i] == '\n') i++;
 		if (ch < 128) {
@@ -143,6 +168,17 @@ int desk_copy_text(DeskWin *w, const char *text, size_t n)
 		}
 		mac[used++] = k == 256 ? '?' : k;
 	}
+	return used;
+}
+
+/* Plain native text uses UTF-8 and LF. The classic TEXT flavour uses
+ * MacRoman and CR. Replace characters outside that repertoire once. */
+int desk_copy_text(DeskWin *w, const char *text, size_t n)
+{
+	if (!n) return -1;
+	char *mac = malloc(n);
+	if (!mac) return -1;
+	size_t used = to_macroman(text, n, mac, n);
 	int ret = desk_copy_mac(w, mac, used);
 	free(mac);
 	return ret;

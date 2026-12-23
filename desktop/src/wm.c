@@ -204,6 +204,35 @@ static void native_edit(Win *w, int cmd)
 		plat_event(w, &ev);
 	}
 }
+
+/* Send an application command if the window still offers it, enabled:
+ * a menu can change between the click and the end of the flash. */
+static void app_pick(Win *w, int cmd)
+{
+	if (!w || w->shaded || (w->flags & (DESK_WF_RAW | DESK_WF_FINDER))) return;
+	for (int k = 0; k < DESK_MENUS; k++)
+		for (int i = 0; w->app_menu[k] && i < w->app_menu[k]->n; i++) {
+			const struct desk_menu_item *it = &w->app_menu[k]->items[i];
+			if (it->cmd == cmd && (it->flags & DESK_MI_ENABLED) && strcmp(it->label, "-")) {
+				struct desk_event ev = {.kind = DESK_EV_MENU, .code = DESK_MENU_APP + cmd,
+				                        .value = k << 8 | i};
+				plat_event(w, &ev);
+				return;
+			}
+		}
+}
+
+/* The item with this Command key, enabled or not. */
+static const struct desk_menu_item *app_key_item(Win *w, int ch)
+{
+	if (ch >= 'a' && ch <= 'z') ch -= 32;
+	if (!ch || (w->flags & (DESK_WF_RAW | DESK_WF_FINDER))) return NULL;
+	for (int k = 0; k < DESK_MENUS; k++)
+		for (int i = 0; w->app_menu[k] && i < w->app_menu[k]->n; i++)
+			if (w->app_menu[k]->items[i].key == ch) return &w->app_menu[k]->items[i];
+	return NULL;
+}
+
 static Menu alternate[] = {
     {"File",
      {
@@ -331,6 +360,21 @@ static Menu menus[] = {
 };
 #define NMENUS (int)(sizeof menus / sizeof menus[0])
 #define WINMENU (NMENUS - 1)
+
+/* A native window's own menus (DESK_MENU) take the three Finder slots
+ * after Edit. menus[] points at these copies, made from the front window
+ * whenever it or its menus change, so a window that goes away leaves
+ * nothing dangling. */
+#define APP_SLOT 4
+#define APP_ITEMS (DESK_MENUS * DESK_MENU_ITEMS)
+static char app_title[DESK_MENUS][DESK_MENU_TITLE];
+static char app_label[DESK_MENUS][DESK_MENU_ITEMS][DESK_MENU_LABEL];
+static char app_key[DESK_MENUS][DESK_MENU_ITEMS][2];
+static uint16_t app_cmd[DESK_MENUS][DESK_MENU_ITEMS];
+static uint8_t app_checked[DESK_MENUS][DESK_MENU_ITEMS];
+static int app_owner, app_stale;
+static unsigned app_gen, app_filled_gen;
+static int is_app(int cmd) { return cmd >= CMD_APP && cmd < CMD_APP + APP_ITEMS; }
 /* the window list's items: a copy of each title, and the window's id */
 static char winmenu_label[MAX_ITEMS][DESK_TITLE_LEN];
 static int winmenu_id[MAX_ITEMS], winmenu_front = -1;
@@ -703,6 +747,10 @@ static const char *shortcut(int cmd)
 	    {F_SEARCH, "Space"},	{F_TERM, "Shift+T"},	   {F_EMPTY, "Shift+Del"}, {F_REFRESH, "Opt+R"},
 	    {F_HELP, "Shift+?"},
 	};
+	if (is_app(cmd)) {
+		const char *k = app_key[(cmd - CMD_APP) / DESK_MENU_ITEMS][(cmd - CMD_APP) % DESK_MENU_ITEMS];
+		return *k ? k : NULL;
+	}
 	if (!raw && cmd == CMD_CLOSE) return "W";
 	if (cmd == CMD_QUIT) return "Q";
 	if (cmd == F_UNDO) return "Z";
@@ -728,6 +776,38 @@ static void place_menu(Menu *m, int x, int y, int width, int bottom)
 	if (x < 1) x = 1;
 	if (y + height > bottom) y = bottom - height;
 	m->box = rect_make(x, y, width, height);
+}
+
+/* Copy the front window's own menus into the bar. Returns 1 if the bar
+ * changed. The Finder's menus hold these slots while it is in front. */
+static int app_menus_fill(Win *f)
+{
+	if (finder) return 0;
+	int owner = f && !raw ? f->id : 0;
+	if (owner == app_owner && app_gen == app_filled_gen) return 0;
+	app_owner = owner;
+	app_filled_gen = app_gen;
+	for (int k = 0; k < DESK_MENUS; k++) {
+		Menu *m = &menus[APP_SLOT + k];
+		const struct desk_menu *src = owner ? f->app_menu[k] : NULL;
+		m->title = "";
+		m->n = 0;
+		if (!src) continue;
+		memcpy(app_title[k], src->title, DESK_MENU_TITLE);
+		m->title = app_title[k];
+		for (int i = 0; i < src->n; i++) {
+			const struct desk_menu_item *it = &src->items[i];
+			memcpy(app_label[k][i], it->label, DESK_MENU_LABEL);
+			app_key[k][i][0] = it->key;
+			app_key[k][i][1] = 0;
+			app_cmd[k][i] = it->cmd;
+			app_checked[k][i] = (it->flags & DESK_MI_CHECKED) != 0;
+			m->items[i] = (MenuItem){app_label[k][i], CMD_APP + k * DESK_MENU_ITEMS + i,
+			                         (it->flags & DESK_MI_ENABLED) != 0};
+		}
+		m->n = src->n;
+	}
+	return 1;
 }
 
 static void layout_menus(void)
@@ -1014,7 +1094,8 @@ static void draw_menu(Rect clip, Menu *m)
 			x = gfx_text(s, x, ir.y0 + 12, prefix, ink, 1);
 			gfx_text(s, x, ir.y0 + 12, key, ink, 1);
 		}
-		if (m == &menus[WINMENU] && k == winmenu_front) {	/* check mark: the front window */
+		if ((m == &menus[WINMENU] && k == winmenu_front) ||	/* check mark: the front window */
+		    (is_app(it->cmd) && app_checked[(it->cmd - CMD_APP) / DESK_MENU_ITEMS][(it->cmd - CMD_APP) % DESK_MENU_ITEMS])) {
 			uint8_t c = on ? C_WHITE : C_BLACK;
 			gfx_line(s, ir.x0 + 3, ir.y0 + 8, ir.x0 + 5, ir.y0 + 11, c);
 			gfx_line(s, ir.x0 + 5, ir.y0 + 11, ir.x0 + 10, ir.y0 + 4, c);
@@ -1935,6 +2016,10 @@ void wm_destroy(Win *w)
 		;
 	if (i == wm_nwins)
 		return;
+	for (int k = 0; k < DESK_MENUS; k++) {
+		free(w->app_menu[k]);
+		w->app_menu[k] = NULL;
+	}
 	if (motion.reveal_id == w->id) motion_finish();
 	Rect closing = was_front ? window_area(w) : (Rect){0};
 	Rect b = win_bounds(w);
@@ -2272,6 +2357,13 @@ static void menu_close(void)
 	open_menu = -1;
 	paint(b);
 	paint(t);
+	if (app_stale) {	/* the front window changed its menus while one was open */
+		app_stale = 0;
+		if (app_menus_fill(wm_front())) {
+			layout_menus();
+			paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
+		}
+	}
 }
 
 /* The order of the Application menu and of Command-Tab: the Macs (raw
@@ -2372,6 +2464,7 @@ static void appmenu_update(void)
 			alternate[i] = tmp;
 		}
 	}
+	if (app_menus_fill(f)) changed = 1;
 	if (changed) {
 		if (!finder) menus[1].n = raw ? 1 : 3;
 		layout_menus();
@@ -2400,12 +2493,53 @@ void wm_switch(int dir)
 	wm_select(order[(k + (dir < 0 ? n - 1 : 1)) % n]);
 }
 
+void wm_set_menu(Win *w, const struct desk_menu *m)
+{
+	if (!w || m->index >= DESK_MENUS || (w->flags & (DESK_WF_RAW | DESK_WF_FINDER))) return;
+	struct desk_menu **slot = &w->app_menu[m->index];
+	if (!m->n || !m->title[0]) {
+		free(*slot);
+		*slot = NULL;
+	} else {
+		if (!*slot && !(*slot = malloc(sizeof **slot))) return;
+		struct desk_menu *c = *slot;
+		*c = *m;
+		c->n = m->n < DESK_MENU_ITEMS ? m->n : DESK_MENU_ITEMS;
+		c->title[DESK_MENU_TITLE - 1] = 0;
+		for (int i = 0; i < c->n; i++) {
+			struct desk_menu_item *it = &c->items[i];
+			it->label[DESK_MENU_LABEL - 1] = 0;
+			if (!it->label[0] || !strcmp(it->label, "-")) {
+				strcpy(it->label, "-");
+				it->flags = it->key = 0;
+			}
+			if (it->cmd >= DESK_MENU_APP) it->flags &= ~DESK_MI_ENABLED;
+			if (it->key >= 'a' && it->key <= 'z') it->key -= 32;
+			if (!((it->key >= 'A' && it->key <= 'Z') || (it->key >= '0' && it->key <= '9')) ||
+			    strchr(DESK_MENU_RESERVED, it->key))
+				it->key = 0;
+		}
+	}
+	if (w != wm_front()) return;
+	app_gen++;
+	if (open_menu >= 0) {	/* leave an open menu alone; menu_close() applies it */
+		app_stale = 1;
+		return;
+	}
+	if (app_menus_fill(w)) {
+		layout_menus();
+		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
+	}
+}
+
 static void apple_menu(void);
 static void menu_open(int i)
 {
 	if (open_menu == i)
 		return;
 	menu_close();
+	if (i < WINMENU && menus[i].title && !*menus[i].title)
+		return;	/* an application menu that menu_close() just removed */
 	if (i == WINMENU)
 		windows_menu_fill();
 	if (i == 0) {
@@ -3584,6 +3718,9 @@ static void flash_finish(void)
 	if (!flash.left) return;
 	flash.left = 0;
 	int cmd = flash.cmd;
+	/* Which of the application's commands, read before menu_close() may
+	 * take in new menus. */
+	int app = is_app(cmd) ? app_cmd[(cmd - CMD_APP) / DESK_MENU_ITEMS][(cmd - CMD_APP) % DESK_MENU_ITEMS] : -1;
 	if (popup.visible) {
 		if (popup.tile >= 0) dock_run(cmd);
 		else {
@@ -3598,7 +3735,9 @@ static void flash_finish(void)
 	}
 	menu_close();
 	if (menu_front_id != (wm_front() ? wm_front()->id : 0)) return;
-	if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
+	if (app >= 0) {
+		app_pick(wm_front(), app);
+	} else if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
 		native_edit(wm_front(), cmd);
 	} else if (cmd >= F_NEW && cmd <= F_EMPTY_NOW) {	/* every Finder command but F_OPEN_RECENT (below) */
 		Win *f = (cmd == F_PATTERNS || cmd == F_ACCESS) ? desktop_window() : wm_front();
@@ -4067,6 +4206,11 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 				if (value == 1 && tracking == TR_NONE) native_edit(w, edits[i].cmd);
 				return;
 			}
+		const struct desk_menu_item *it = app_key_item(w, ch);
+		if (it) {	/* consumed even when dimmed, as the Edit commands are */
+			if (value == 1 && tracking == TR_NONE) app_pick(w, it->cmd);
+			return;
+		}
 	}
 	if (w->shaded) return;
 	if (value == 1)
