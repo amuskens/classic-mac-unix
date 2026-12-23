@@ -164,6 +164,8 @@ static void test_urls(void)
 	CHECK(!strcmp(out, WEB_SEARCH "?q=two+words+%26+more") && !guessed, "typed words: %s", out);
 	web_url_typed("caf\x8e", out, sizeof out, &guessed);
 	CHECK(!strcmp(out, WEB_SEARCH "?q=caf%C3%A9"), "typed MacRoman: %s", out);
+	web_url_typed("view-source:example.test/a", out, sizeof out, &guessed);
+	CHECK(!strcmp(out, "view-source:https://example.test/a"), "typed source: %s", out);
 	web_url_typed("about:home", out, sizeof out, &guessed);
 	CHECK(!strcmp(out, "about:home"), "typed about: %s", out);
 	CHECK(web_url_same_page("http://a/b#c", "http://a/b") && !web_url_same_page("http://a/b", "http://a/c"), "same page");
@@ -711,6 +713,176 @@ static void test_view(const char *pages, const char *pics)
 	web_close(&web);
 }
 
+/* The selected text, as the clipboard gets it. */
+static char *copied(void)
+{
+	size_t n = 0;
+	char *t = web_copy(&web, &n);
+	if (!t) return strdup("");
+	char *z = realloc(t, n + 1);
+	z[n] = 0;
+	return z;
+}
+
+/* Finding, selecting, the source, bookmarks and saving. */
+static void test_browse(const char *pages)
+{
+	size_t n;
+	int flags, x = 0, y = 0;
+	static uint8_t drawn[SW * SH];
+	surface_init(&surf, pix, W, H, SW);
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	web_set_bookmarks(&web, "# mine\nhttp://a.test/\tFirst site\n\nhttp://b.test/x\n", 49);
+	CHECK(!strcmp(web_bookmarks(&web), "http://a.test/\tFirst site\nhttp://b.test/x\n"), "bookmarks read: %s", web_bookmarks(&web));
+	web_open(&web, "about:home");
+	CHECK(strstr(all_text(&web.doc), "First site") && strstr(all_text(&web.doc), "http://b.test/x"), "the home page lists them");
+	web_open(&web, "http://example.test/dir/page.html");
+	char *body = slurp(pages, "basic.html", &n);
+	char *keep = malloc(n);
+	memcpy(keep, body, n);
+	size_t keep_n = n;
+	web_page(&web, "http://example.test/dir/page.html", "text/html; charset=utf-8", body, n, 0);
+	web_draw(&web, &surf);
+
+	/* Find: as typed, again, back, and past the end round to the start. */
+	key(33, DESK_MOD_META);
+	CHECK(web.focus == -2, "Command-F: the find field");
+	flags = type("FILLER");
+	char *t = copied();
+	CHECK(web.focus == -2 && web.sel_b - web.sel_a == 6 && !strncasecmp(web.doc.pool + web.sel_a, "filler", 6), "found as typed");
+	uint32_t first = web.sel_a;
+	free(t);
+	type(" t");
+	uint32_t two = web.sel_a;
+	CHECK(two > first && !strncmp(web.doc.pool + two, "Filler two", 10), "more typed: the next that fits");
+	key(28, 0);	/* Return: again */
+	CHECK(!strncmp(web.doc.pool + web.sel_a, "Filler three", 12), "Return finds the next");
+	key(34, DESK_MOD_META);	/* Command-G */
+	CHECK(!strncmp(web.doc.pool + web.sel_a, "Filler ten", 10), "Command-G finds the next");
+	key(34, DESK_MOD_META);
+	CHECK(web.sel_a == two, "and goes round to the first: %u %u", web.sel_a, two);
+	key(34, DESK_MOD_META | DESK_MOD_SHIFT);
+	CHECK(!strncmp(web.doc.pool + web.sel_a, "Filler ten", 10), "Shift-Command-G goes back round: %.12s", web.doc.pool + web.sel_a);
+	web_draw(&web, &surf);
+	shot("11-find");
+	type("zzz");
+	CHECK(strstr(web.status, "is not on this page"), "not found: %s", web.status);
+	key(1, 0);	/* Esc */
+	CHECK(!web.focus && !strcmp(web.addr, web.url), "Esc ends finding");
+	t = copied();
+	CHECK(!strcmp(t, "Filler t"), "what was found is copied: %s", t);
+	free(t);
+
+	/* Drag across text: the window equals one drawn afresh. */
+	key(102, 0);	/* Home */
+	web_draw(&web, &surf);
+	const WebFrag *f = frag_with(&web.lay, &web.doc, "Heading one");
+	CHECK(f != NULL, "the heading is set");
+	if (f) {
+		Rect a = rect_make(0, WEB_TOOLBAR_H, W - WEB_BAR, 0);
+		x = a.x0 + f->x + 3;
+		y = a.y0 + f->y - web.sy + 4;
+		send(DESK_EV_MOUSE_DOWN, x, y, 0, 0, 0, 0);
+		for (int k = 1; k <= 6; k++) send(DESK_EV_MOUSE_MOVE, x + k * 40, y + k * 14, 0, 0, 0, 0);
+		send(DESK_EV_MOUSE_MOVE, x + 30, y + 30, 0, 0, 0, 0);	/* back a little */
+		send(DESK_EV_MOUSE_UP, x + 30, y + 30, 0, 0, 0, 0);
+		memcpy(drawn, pix, sizeof pix);
+		web_draw(&web, &surf);
+		CHECK(!memcmp(drawn, pix, sizeof pix), "a selection drawn as it grew equals one drawn whole");
+		t = copied();
+		CHECK(!strncmp(t, "Heading one", 11), "the selection copied: %.40s", t);
+		free(t);
+		shot("12-selected");
+		/* Shift extends it; a click takes it away */
+		const WebFrag *three = frag_with(&web.lay, &web.doc, "Three");
+		CHECK(three != NULL, "a list item to reach");
+		int tx = three ? three->x + 6 : 0, ty = three ? WEB_TOOLBAR_H + three->y - web.sy + 4 : 0;
+		send(DESK_EV_MOUSE_DOWN, tx, ty, 0, DESK_MOD_SHIFT, 0, 0);
+		send(DESK_EV_MOUSE_UP, tx, ty, 0, DESK_MOD_SHIFT, 0, 0);
+		memcpy(drawn, pix, sizeof pix);
+		web_draw(&web, &surf);
+		CHECK(!memcmp(drawn, pix, sizeof pix), "Shift-click draws as a redraw");
+		t = copied();
+		CHECK(!strncmp(t, "Heading one\rFirst paragraph", 26) && strstr(t, "\rT"), "extended to the list: %.60s", t);
+		free(t);
+		click(x, y);
+		CHECK(web.sel_a == web.sel_b, "a click chooses nothing");
+	}
+	struct desk_event all = { .kind = DESK_EV_MENU, .code = F_ALL };
+	Rect damage;
+	web_event(&web, &surf, &all, &damage);
+	t = copied();
+	CHECK(!strncmp(t, "A test page", 0) && strstr(t, "Heading one\rFirst paragraph") && strstr(t, "Name\tValue") &&
+	      strstr(t, "longword"), "Select All copies the page: %.60s", t);
+	free(t);
+
+	/* The source of the page in hand, without fetching; and back. */
+	flags = key(22, DESK_MOD_META);
+	CHECK(!(flags & WEB_GO) && !strcmp(web.url, "view-source:http://example.test/dir/page.html") && web.doc.kind == 2 &&
+	      strstr(all_text(&web.doc), "<title>"), "Command-U shows the source: %s", web.url);
+	web_draw(&web, &surf);
+	shot("13-source");
+	char name[96];
+	const char *data = web_saved(&web, &n, name, sizeof name);
+	CHECK(data && n == keep_n && !memcmp(data, keep, n) && !strcmp(name, "page.html"), "the source is saved as the page: %s", name);
+	flags = key(22, DESK_MOD_META);
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, "http://example.test/dir/page.html") && !web.req.source, "and Command-U again: the page");
+	web_stopped(&web);
+	/* a source fetched */
+	flags = web_open(&web, "view-source:example.test/a");
+	CHECK(flags & WEB_GO && web.req.source && !strcmp(web.req.url, "https://example.test/a"), "a typed source: %s", web.req.url);
+	char *src = strdup("<html><title>T</title><p>x</p></html>");
+	web_page(&web, "https://example.test/a", "text/html", src, strlen(src), 0);
+	CHECK(!strcmp(web.url, "view-source:https://example.test/a") && web.doc.kind == 2, "a fetched source is text");
+	data = web_saved(&web, &n, name, sizeof name);
+	CHECK(data && !strcmp(name, "a.txt"), "a source without a kind is saved as text: %s", name);
+
+	/* Bookmarks: added once, listed, removed by their own link only. */
+	char *page = strdup("<title>The\tExample</title><p>hello");
+	web_open(&web, "http://example.test/");
+	web_page(&web, "http://example.test/", "text/html", page, strlen(page), 0);
+	flags = key(32, DESK_MOD_META);
+	CHECK(flags & WEB_BOOKMARKS && strstr(web_bookmarks(&web), "http://example.test/\tThe Example\n"), "Command-D: %s", web_bookmarks(&web));
+	flags = key(32, DESK_MOD_META);
+	CHECK(!(flags & WEB_BOOKMARKS) && strstr(web.status, "already"), "not twice");
+	data = web_saved(&web, &n, name, sizeof name);
+	CHECK(data && !strcmp(name, "example.test.html"), "a site is saved by its name: %s", name);
+	flags = key(48, DESK_MOD_META);
+	CHECK(!strcmp(web.url, "about:bookmarks") && strstr(all_text(&web.doc), "The Example"), "Command-B: the bookmarks");
+	int remove0 = -1;
+	for (int i = 0; i < web.doc.n_links; i++)
+		if (strstr(web_str(&web.doc, web.doc.links[i]), "remove=0-")) remove0 = i;
+	CHECK(remove0 >= 0, "a link removes the first");
+	char removal[WEB_URL_MAX];
+	snprintf(removal, sizeof removal, "%s", remove0 >= 0 ? web_str(&web.doc, web.doc.links[remove0]) : "");
+	flags = web_open(&web, removal);
+	CHECK(flags & WEB_BOOKMARKS && !strstr(web_bookmarks(&web), "First site") && !strcmp(web.url, "about:bookmarks"),
+	      "removed: %s", web_bookmarks(&web));
+	flags = web_open(&web, removal);
+	CHECK(!(flags & WEB_BOOKMARKS) && strstr(web_bookmarks(&web), "http://b.test/x"), "an old removal removes nothing else");
+	web_open(&web, "about:home");
+	CHECK(strstr(all_text(&web.doc), "The Example") && !strstr(all_text(&web.doc), "First site"), "the home page follows");
+	CHECK(!(key(32, DESK_MOD_META) & WEB_BOOKMARKS), "Expedition's own pages are not bookmarked");
+
+	/* A file it cannot show, saved; one cut short, not. */
+	web_open(&web, "http://x.test/files/a%20b.zip?dl=1");
+	char *zip = malloc(4);
+	memcpy(zip, "PK\3\4", 4);
+	web_page(&web, "http://x.test/files/a%20b.zip?dl=1", "application/zip", zip, 4, 0);
+	CHECK(strstr(all_text(&web.doc), "Command-S saves it"), "the hint to save");
+	CHECK(key(31, DESK_MOD_META) & WEB_SAVE, "Command-S");
+	data = web_saved(&web, &n, name, sizeof name);
+	CHECK(data && n == 4 && !strcmp(name, "a_20b.zip"), "saved as %s", name);
+	web_open(&web, "http://x.test/big.zip");
+	zip = malloc(4);
+	memcpy(zip, "PK\3\4", 4);
+	web_page(&web, "http://x.test/big.zip", "application/zip", zip, 4, 1);
+	CHECK(!web_saved(&web, &n, name, sizeof name) && strstr(web.status, "Only part"), "a file cut short is not saved");
+	free(keep);
+	web_close(&web);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3) return 2;
@@ -723,6 +895,7 @@ int main(int argc, char **argv)
 	test_tables(argv[1]);
 	test_garbage(argv[1]);
 	test_view(argv[1], argv[2]);
+	test_browse(argv[1]);
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;

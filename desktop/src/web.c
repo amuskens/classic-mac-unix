@@ -4,6 +4,7 @@
  * It asks the application (web_app.c) for what the network must bring,
  * so that the tests can drive it without a network or a desktop.
  */
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,19 +16,20 @@
 /* Linux input key codes (linux/input.h), so that this file also builds
  * for the host tests on other systems. */
 enum {
-	KEY_ESC = 1, KEY_BACKSPACE = 14, KEY_TAB = 15, KEY_R = 19, KEY_LEFTBRACE = 26, KEY_RIGHTBRACE = 27,
-	KEY_ENTER = 28, KEY_L = 38, KEY_DOT = 52, KEY_SPACE = 57, KEY_KPENTER = 96, KEY_HOME = 102, KEY_UP = 103,
+	KEY_ESC = 1, KEY_BACKSPACE = 14, KEY_TAB = 15, KEY_R = 19, KEY_U = 22, KEY_LEFTBRACE = 26, KEY_RIGHTBRACE = 27,
+	KEY_ENTER = 28, KEY_S = 31, KEY_D = 32, KEY_F = 33, KEY_G = 34, KEY_L = 38, KEY_B = 48, KEY_DOT = 52, KEY_SPACE = 57, KEY_KPENTER = 96, KEY_HOME = 102, KEY_UP = 103,
 	KEY_PAGEUP = 104, KEY_LEFT = 105, KEY_RIGHT = 106, KEY_END = 107, KEY_DOWN = 108, KEY_PAGEDOWN = 109,
 	KEY_DELETE = 111
 };
 
 enum { STEP = 30 };
 
-static const char home_page[] =
+static const char home_top[] =
 	"<title>Expedition</title>"
 	"<h1>Expedition</h1>"
 	"<p>Type an address in the field above and press Return. Words that are not an address are looked up.</p>"
-	"<form action=\"" WEB_SEARCH "\"><input name=q size=36> <input type=submit value=Search></form>"
+	"<form action=\"" WEB_SEARCH "\"><input name=q size=36> <input type=submit value=Search></form>";
+static const char home_page[] =
 	"<h3>Places that suit a small Mac</h3>"
 	"<ul>"
 	"<li><a href=\"https://en.wikipedia.org/wiki/Main_Page\">Wikipedia</a>"
@@ -38,10 +40,12 @@ static const char home_page[] =
 	"<li><a href=\"http://frogfind.com/\">FrogFind</a>"
 	"<li><a href=\"https://www.gutenberg.org/\">Project Gutenberg</a>"
 	"</ul>"
-	"<p>Expedition shows a page's text, links, pictures and simple forms. It runs no scripts and reads no "
-	"style sheets, so pages look plainer than elsewhere, and pages that are built by a script stay empty.</p>"
+	"<p>Expedition shows a page's text, links, pictures, tables and simple forms, in the colours its style "
+	"sheets give. It runs no scripts, so pages that are built by a script stay empty.</p>"
 	"<p><b>Keys:</b> Command-L address, Command-R reload, Command-[ back, Command-] forward, "
-	"Space and the arrows scroll, Esc stops.</p>";
+	"Command-F find, Command-G find again, Command-D bookmark the page, Command-B bookmarks, "
+	"Command-U the page's source, Command-S save in Downloads. "
+	"Space and the arrows scroll, Esc stops. Drag across text to select it.</p>";
 
 /* ------------------------------------------------------------ geometry */
 
@@ -79,6 +83,16 @@ static Rect addr_rect(const Web *w)
 	return rect_make(x, 4, r - x > 40 ? r - x : 40, 18);
 }
 
+/* While finding, the address field gives way to the find field. */
+enum { FIND_LABEL = 34 };
+static Rect find_rect(const Web *w)
+{
+	Rect r = addr_rect(w);
+	r.x0 += FIND_LABEL;
+	if (r.x1 - r.x0 < 40) r.x1 = r.x0 + 40;
+	return r;
+}
+
 static int enabled(const Web *w, int id)
 {
 	if (id == B_BACK) return w->hist_at > 0;
@@ -98,6 +112,12 @@ static void draw_toolbar(const Web *w, Surface *s)
 	for (int id = 1; id < B_COUNT; id++)
 		gfx_button(s, button(id), id == B_RELOAD && w->loading ? "Stop" : labels[id],
 			   (w->pressed == id ? BUTTON_DOWN : 0) | (enabled(w, id) ? 0 : BUTTON_DISABLED));
+	if (w->focus == -2) {
+		Rect r = addr_rect(w);
+		gfx_text(s, r.x0, r.y0 + 13, "Find:", C_BLACK, 1);
+		web_field_draw(&w->lay, s, find_rect(w), w->find, 0, 1, w->caret, w->first, w->select_all);
+		return;
+	}
 	web_field_draw(&w->lay, s, addr_rect(w), w->addr, 0, w->focus == -1, w->caret, w->focus == -1 ? w->first : 0,
 		       w->focus == -1 && w->select_all);
 }
@@ -110,11 +130,33 @@ static WebMarks marks(const Web *w)
 	return m;
 }
 
+/* Invert the text between two offsets where it is in view: the
+ * selection is drawn so, and changes to it by inverting the difference. */
+static Rect invert_text(const Web *w, Surface *s, uint32_t from, uint32_t to, Rect clip)
+{
+	Rect a = content(w), c = rect_isect(a, clip), box = rect_make(0, 0, 0, 0), r[400];
+	if (from > to) {
+		uint32_t t = from;
+		from = to;
+		to = t;
+	}
+	if (!s || from == to || rect_empty(c)) return box;
+	int n = web_layout_range(&w->lay, &w->doc, from, to, c.y0 - a.y0 + w->sy, c.y1 - a.y0 + w->sy, r, 400);
+	for (int i = 0; i < n; i++) {
+		Rect p = rect_isect(c, rect_make(a.x0 + r[i].x0, a.y0 + r[i].y0 - w->sy, r[i].x1 - r[i].x0, r[i].y1 - r[i].y0));
+		if (rect_empty(p)) continue;
+		gfx_invert(s, p);
+		box = rect_empty(box) ? p : rect_union(box, p);
+	}
+	return box;
+}
+
 static void draw_content(const Web *w, Surface *s, Rect clip)
 {
 	Rect a = content(w);
 	WebMarks m = marks(w);
 	web_layout_draw(&w->lay, &w->doc, s, a.x0, a.y0 - w->sy, rect_isect(a, clip), &m);
+	invert_text(w, s, w->sel_a, w->sel_b, clip);
 }
 
 static void draw_status(const Web *w, Surface *s);
@@ -290,6 +332,8 @@ static void set_doc(Web *w, const char *url, const char *type, const char *body,
 	w->focus = w->first = w->select_all = 0;
 	w->press_link = w->press_control = -1;
 	w->press_in = w->grab = 0;
+	w->sel_a = w->sel_b = 0;
+	w->selecting = 0;
 }
 
 static void entry_free(WebEntry *e)
@@ -333,6 +377,7 @@ static void hist_push(Web *w, const char *url)
 /* Put a reply in history at req.at (or as a new entry) and show it. */
 static int show(Web *w, const char *url, const char *type, char *body, size_t n, int keep)
 {
+	w->req.source = 0;
 	int at = w->req.at;
 	if (at < 0 || at >= w->hist_n) {
 		hist_push(w, url);
@@ -349,6 +394,7 @@ static int show(Web *w, const char *url, const char *type, char *body, size_t n,
 	e->body = NULL;
 	e->n = 0;
 	snprintf(e->type, sizeof e->type, "%s", type ? type : "");
+	e->partial = 0;
 	set_doc(w, url, type, body, n);
 	if (keep) {
 		e->body = body;
@@ -378,6 +424,173 @@ static void html_text(char *out, size_t size, const char *text)
 
 static int go(Web *w, const char *url, char *post, int at, int guessed);
 
+/* A page's source is shown as text, in the page's character set. */
+static void source_type(char *out, size_t size, const char *type)
+{
+	const char *cs = type ? strcasestr(type, "charset=") : NULL;
+	if (cs) snprintf(out, size, "text/plain; %.40s", cs);
+	else snprintf(out, size, "text/plain");
+}
+
+/* ------------------------------------------------------------ bookmarks */
+
+static void attr_text(char *out, size_t size, const char *text, size_t n)
+{
+	size_t k = 0;
+	for (size_t i = 0; i < n && text[i] && k + 8 < size; i++) {
+		const char *rep = text[i] == '<' ? "&lt;" : text[i] == '&' ? "&amp;" : text[i] == '"' ? "&quot;" : NULL;
+		if (rep) k += (size_t)snprintf(out + k, size - k, "%s", rep);
+		else out[k++] = text[i];
+	}
+	out[k] = 0;
+}
+
+/* A short check that a removal names the bookmark it was shown for. */
+static unsigned mark_hash(const char *s, size_t n)
+{
+	unsigned h = 5381;
+	for (size_t i = 0; i < n; i++) h = h * 33 + (unsigned char)s[i];
+	return h & 0xffffff;
+}
+
+/* The bookmarks as a list: with links to remove them, or not. */
+static size_t mark_list(const Web *w, char *out, size_t size, int remove)
+{
+	size_t k = 0;
+	const char *p = w->bookmarks ? w->bookmarks : "";
+	int i = 0;
+	k += (size_t)snprintf(out + k, size - k, "<ul>");
+	while (*p && k + 64 < size) {
+		size_t ln = strcspn(p, "\n"), un = strcspn(p, "\t\n");
+		const char *title = un < ln ? p + un + 1 : p;
+		size_t tn = un < ln ? ln - un - 1 : un;
+		char u[WEB_URL_MAX * 2], t[600];
+		attr_text(u, sizeof u, p, un);
+		attr_text(t, sizeof t, title, tn ? tn : un);
+		if (k + strlen(u) + strlen(t) + 120 < size) {
+			k += (size_t)snprintf(out + k, size - k, "<li><a href=\"%s\">%s</a>", u, t);
+			if (remove)
+				k += (size_t)snprintf(out + k, size - k, " <small><a href=\"about:bookmarks?remove=%d-%x\">remove</a></small>",
+						      i, mark_hash(p, un));
+		}
+		p += ln + (p[ln] == '\n');
+		i++;
+	}
+	k += (size_t)snprintf(out + k, size - k, "</ul>");
+	return k;
+}
+
+/* Take out bookmark i if it is still the one with hash h. */
+static int mark_remove(Web *w, int i, unsigned h)
+{
+	char *p = w->bookmarks;
+	if (!p) return 0;
+	for (; *p && i > 0; i--) {
+		p += strcspn(p, "\n");
+		if (*p) p++;
+	}
+	if (!*p || i) return 0;
+	size_t ln = strcspn(p, "\n"), un = strcspn(p, "\t\n");
+	if (mark_hash(p, un) != h) return 0;
+	memmove(p, p + ln + (p[ln] == '\n'), strlen(p + ln + (p[ln] == '\n')) + 1);
+	return 1;
+}
+
+void web_set_bookmarks(Web *w, const char *text, size_t n)
+{
+	free(w->bookmarks);
+	w->bookmarks = malloc(n + 1);
+	if (!w->bookmarks) return;
+	/* lines with an address in them, ending in a newline */
+	size_t k = 0;
+	for (size_t i = 0; i < n;) {
+		size_t e = i;
+		while (e < n && text[e] != '\n') e++;
+		if (e > i && text[i] != '\t' && text[i] != '#') {
+			memcpy(w->bookmarks + k, text + i, e - i);
+			k += e - i;
+			w->bookmarks[k++] = '\n';
+		}
+		i = e + 1;
+	}
+	w->bookmarks[k] = 0;
+}
+
+const char *web_bookmarks(const Web *w)
+{
+	return w->bookmarks ? w->bookmarks : "";
+}
+
+static int bookmark(Web *w)
+{
+	int s = web_url_scheme(w->url);
+	if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FILE) {
+		web_set_status(w, "Only a page from the network or a file can be bookmarked.");
+		return WEB_REDRAW;
+	}
+	size_t un = strlen(w->url);
+	for (const char *p = web_bookmarks(w); *p;) {
+		size_t ln = strcspn(p, "\n"), n = strcspn(p, "\t\n");
+		if (n == un && !memcmp(p, w->url, un)) {
+			web_set_status(w, "The page is already among the bookmarks.");
+			return WEB_REDRAW;
+		}
+		p += ln + (p[ln] == '\n');
+	}
+	char title[200];
+	size_t k = 0;
+	for (const char *t = web_title(w); *t && k + 1 < sizeof title; t++) title[k++] = *t == '\t' || *t == '\n' || *t == '\r' ? ' ' : *t;
+	title[k] = 0;
+	size_t have = strlen(web_bookmarks(w));
+	if (have + un + k > 64000) {
+		web_set_status(w, "There are too many bookmarks. Remove some first (Command-B).");
+		return WEB_REDRAW;
+	}
+	char *b = realloc(w->bookmarks, have + un + k + 3);
+	if (!b) return 0;
+	w->bookmarks = b;
+	snprintf(b + have, un + k + 3, "%s\t%s\n", w->url, title);
+	char text[sizeof w->status];
+	snprintf(text, sizeof text, "Bookmarked \"%.120s\".", title[0] ? title : w->url);
+	web_set_status(w, text);
+	return WEB_REDRAW | WEB_BOOKMARKS;
+}
+
+/* Expedition's own pages: about:home (the home page with the bookmarks),
+ * about:bookmarks, about:blank. */
+static int show(Web *w, const char *url, const char *type, char *body, size_t n, int keep);
+static int about(Web *w, const char *url)
+{
+	int flags = 0;
+	if (!strcmp(url, "about:blank")) return show(w, url, "text/html", strdup(""), 0, 1);
+	if (!strncmp(url, "about:bookmarks", 15)) {
+		int i;
+		unsigned h;
+		if (sscanf(url + 15, "?remove=%d-%x", &i, &h) == 2 && mark_remove(w, i, h)) flags = WEB_BOOKMARKS;
+		size_t size = strlen(web_bookmarks(w)) * 3 + 2000;
+		char *page = malloc(size);
+		if (!page) return flags;
+		size_t k = (size_t)snprintf(page, size, "<title>Bookmarks</title><h1>Bookmarks</h1>");
+		if (!*web_bookmarks(w))
+			k += (size_t)snprintf(page + k, size - k, "<p>None yet. Command-D bookmarks the page in view.</p>");
+		else k += mark_list(w, page + k, size - k, 1);
+		k += (size_t)snprintf(page + k, size - k, "<p>They are kept in ~/.config/expedition/bookmarks, "
+						       "an address and a title on each line.</p>");
+		/* shown as about:bookmarks: reloading must not remove again */
+		return flags | show(w, "about:bookmarks", "text/html", page, k, 1);
+	}
+	size_t size = sizeof home_top + sizeof home_page + strlen(web_bookmarks(w)) * 3 + 200;
+	char *page = malloc(size);
+	if (!page) return 0;
+	size_t k = (size_t)snprintf(page, size, "%s", home_top);
+	if (*web_bookmarks(w)) {
+		k += (size_t)snprintf(page + k, size - k, "<h3>Bookmarks</h3>");
+		k += mark_list(w, page + k, size - k, 0);
+	}
+	k += (size_t)snprintf(page + k, size - k, "%s", home_page);
+	return show(w, WEB_HOME, "text/html", page, k, 1);
+}
+
 /* A page of Expedition's own, for an address that could not be opened. */
 static int show_failure(Web *w, const char *url, const char *why)
 {
@@ -401,9 +614,28 @@ static int go(Web *w, const char *url, char *post, int at, int guessed)
 	snprintf(w->req.url, sizeof w->req.url, "%s", url);
 	int was = w->loading ? WEB_STOP : 0;
 	w->loading = 0;
-	if (scheme == WEB_ABOUT) {
-		const char *page = !strcmp(url, "about:blank") ? "" : home_page;
-		return was | show(w, !strcmp(url, "about:blank") ? url : WEB_HOME, "text/html", strdup(page), strlen(page), 1);
+	if (scheme == WEB_ABOUT) return was | about(w, url);
+	if (!strncmp(url, "view-source:", 12)) {
+		const char *inner = url + 12;
+		int s = web_url_scheme(inner);
+		if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FILE) {
+			w->req.at = -1;
+			return was | show_failure(w, url, "Expedition shows the source of pages that come by http, https or file.");
+		}
+		/* the page in view: its source is at hand */
+		const WebEntry *e = w->hist_at >= 0 && w->hist_at < w->hist_n ? &w->hist[w->hist_at] : NULL;
+		if (at < 0 && !post && e && e->body && e->url && !strcmp(e->url, inner)) {
+			char *copy = malloc(e->n + 1);
+			if (copy) {
+				memcpy(copy, e->body, e->n);
+				char type[sizeof e->type];
+				source_type(type, sizeof type, e->type);
+				return was | show(w, url, type, copy, e->n, 1);
+			}
+		}
+		w->req.source = 1;
+		snprintf(w->req.url, sizeof w->req.url, "%s", inner);
+		scheme = s;
 	}
 	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && scheme != WEB_FILE) {
 		w->req.at = -1;
@@ -428,7 +660,16 @@ int web_open(Web *w, const char *typed)
 
 int web_page(Web *w, const char *url, const char *type, char *body, size_t n, int partial)
 {
+	if (w->req.source) {
+		char src[WEB_URL_MAX + 12], t[64];
+		snprintf(src, sizeof src, "view-source:%s", url);
+		source_type(t, sizeof t, type);
+		int flags = show(w, src, t, body, n, 1);
+		web_set_status(w, partial ? "The page was cut short." : "");
+		return flags;
+	}
 	int flags = show(w, url, type, body, n, 1);
+	if (w->hist_at >= 0) w->hist[w->hist_at].partial = partial;
 	web_set_status(w, partial ? "The page was cut short." : w->doc.partial ? "Not all of the page fits in memory." : "");
 	if (w->doc.refresh[0] && w->refreshes < 5 && !web_url_same_page(w->doc.refresh, url)) {
 		char to[WEB_URL_MAX];
@@ -442,6 +683,7 @@ int web_page(Web *w, const char *url, const char *type, char *body, size_t n, in
 
 int web_failed(Web *w, const char *url, const char *why)
 {
+	w->req.source = 0;
 	if (w->req.guessed && !strncmp(url, "https://", 8)) {
 		/* The name was typed without a scheme: an old server may only
 		 * speak plain http. */
@@ -468,7 +710,8 @@ static int hist_go(Web *w, int at)
 	if (at < 0 || at >= w->hist_n || at == w->hist_at) return 0;
 	WebEntry *e = &w->hist[at];
 	w->refreshes = 5;	/* a page that sends the reader on would undo the step back */
-	if (!e->body) return go(w, e->url, NULL, at, 0);
+	/* Expedition's own pages are made again: the bookmarks may have changed */
+	if (!e->body || web_url_scheme(e->url) == WEB_ABOUT) return go(w, e->url, NULL, at, 0);
 	int was = w->loading ? WEB_STOP : 0;
 	w->loading = 0;
 	w->hist[w->hist_at].sy = w->sy;
@@ -579,6 +822,8 @@ void web_init(Web *w, long budget)
 
 void web_close(Web *w)
 {
+	free(w->bookmarks);
+	w->bookmarks = NULL;
 	for (int i = 0; i < w->hist_n; i++) entry_free(&w->hist[i]);
 	free(w->req.post);
 	web_doc_free(&w->doc);
@@ -608,6 +853,10 @@ static char *edit_buf(Web *w, int *cap, int *password)
 		*cap = sizeof w->addr;
 		return w->addr;
 	}
+	if (w->focus == -2) {
+		*cap = sizeof w->find;
+		return w->find;
+	}
 	if (w->focus > 0 && w->focus <= w->doc.n_controls && w->doc.controls[w->focus - 1].edit) {
 		*cap = WEB_FIELD_MAX;
 		*password = w->doc.controls[w->focus - 1].type == WC_PASSWORD;
@@ -620,6 +869,7 @@ static char *edit_buf(Web *w, int *cap, int *password)
 static Rect edit_rect(const Web *w)
 {
 	if (w->focus == -1) return addr_rect(w);
+	if (w->focus == -2) return find_rect(w);
 	Rect a = content(w);
 	for (int i = 0; i < w->lay.n_frags; i++) {
 		const WebFrag *f = &w->lay.frags[i];
@@ -660,13 +910,53 @@ static void edit_show_caret(Web *w)
 
 unsigned web_edit(const Web *w)
 {
-	if (!w->focus) return DESK_EDIT_COPY;
+	if (!w->focus) return DESK_EDIT_COPY | DESK_EDIT_ALL;	/* the page's text */
 	return DESK_EDIT_COPY | DESK_EDIT_PASTE | DESK_EDIT_CLEAR | DESK_EDIT_ALL;
+}
+
+/* The selected text, with a return for each break and a tab between a
+ * table's cells, as the clipboard has it. */
+static char *selection(const Web *w, size_t *n)
+{
+	const WebDoc *d = &w->doc;
+	uint32_t from = w->sel_a < w->sel_b ? w->sel_a : w->sel_b, to = w->sel_a < w->sel_b ? w->sel_b : w->sel_a;
+	size_t cap = 1024, k = 0, max = DESK_CLIP_MSG_MAX - 4096;
+	char *out = malloc(cap);
+	int pending = 0;
+	if (!out) return NULL;
+	for (int i = 0; i < d->n_items && k < max; i++) {
+		const WebItem *it = &d->items[i];
+		if (it->kind == WI_TEXT && it->text + it->len <= d->pool_n) {
+			uint32_t a = it->text, b = it->text + it->len;
+			if (b <= from || a >= to) continue;
+			uint32_t s = a > from ? a : from, e = b < to ? b : to;
+			size_t need = k + (e - s) + 2;
+			if (need > max) e = s + (uint32_t)(max - k - 2), need = max;
+			if (need > cap) {
+				while (cap < need) cap *= 2;
+				char *p = realloc(out, cap);
+				if (!p) break;
+				out = p;
+			}
+			if (k && pending) out[k++] = pending == 2 ? '\r' : '\t';
+			pending = 0;
+			memcpy(out + k, d->pool + s, e - s);
+			k += e - s;
+		} else if (k && (it->kind == WI_BREAK || it->kind == WI_ROW || it->kind == WI_TABLE_END)) pending = 2;
+		else if (k && (it->kind == WI_GAP || it->kind == WI_CELL) && pending < 2) pending = 1;
+	}
+	*n = k;
+	if (!k) {
+		free(out);
+		return NULL;
+	}
+	return out;
 }
 
 char *web_copy(const Web *w, size_t *n)
 {
 	int cap, password;
+	if (!w->focus && w->sel_a != w->sel_b) return selection(w, n);
 	const char *text = edit_buf((Web *)w, &cap, &password);
 	if (password) return NULL;
 	if (!text) text = w->url;
@@ -688,7 +978,12 @@ int web_menu(Web *w, int code)
 	case F_COPY: return WEB_COPY;
 	case F_PASTE: return buf ? WEB_PASTE : 0;
 	case F_ALL:
-		if (!buf) return 0;
+		if (!buf) {
+			/* the whole page */
+			w->sel_a = 0;
+			w->sel_b = w->doc.pool_n;
+			return WEB_REDRAW;
+		}
 		w->select_all = 1;
 		return WEB_REDRAW;
 	case F_CLEAR:
@@ -709,6 +1004,110 @@ static void focus_field(Web *w, int focus, int select_all)
 	w->first = 0;
 	w->select_all = select_all && buf && buf[0];
 	if (!select_all) edit_show_caret(w);
+}
+
+/* ------------------------------------------------------------- finding */
+
+static int same_letter(unsigned char a, unsigned char b)
+{
+	return a == b || (a < 128 && b < 128 && tolower(a) == tolower(b));
+}
+
+/* The next place after `from` (or the last before it) where w->find is
+ * in the text of one item, going round the page if need be; -1 if none. */
+static long find_text(const Web *w, uint32_t from, int back)
+{
+	const WebDoc *d = &w->doc;
+	size_t qn = strlen(w->find);
+	long first = -1, last = -1, before = -1, after = -1;
+	if (!qn) return -1;
+	for (int i = 0; i < d->n_items; i++) {
+		const WebItem *it = &d->items[i];
+		if (it->kind != WI_TEXT || it->len < qn || it->text + it->len > d->pool_n) continue;
+		const unsigned char *t = (const unsigned char *)d->pool + it->text;
+		for (uint32_t k = 0; k + qn <= it->len; k++) {
+			size_t j = 0;
+			while (j < qn && same_letter(t[k + j], (unsigned char)w->find[j])) j++;
+			if (j < qn) continue;
+			long at = (long)(it->text + k);
+			if (first < 0) first = at;
+			last = at;
+			if (at < (long)from) before = at;
+			else if (after < 0 && (back || at >= (long)from)) after = at;
+		}
+		if (!back && after >= 0) return after;
+	}
+	if (back) return before >= 0 ? before : last;
+	return after >= 0 ? after : first;
+}
+
+/* Select what is found and bring it into view. again: past the
+ * selection (or before it, back); else from its start, as typing does. */
+static int find(Web *w, int again, int back)
+{
+	uint32_t lo = w->sel_a < w->sel_b ? w->sel_a : w->sel_b, hi = w->sel_a < w->sel_b ? w->sel_b : w->sel_a;
+	if (!w->find[0]) return 0;
+	long at = find_text(w, back ? lo : again && hi > lo ? lo + 1 : lo, back);
+	if (at < 0) {
+		char text[sizeof w->status];
+		snprintf(text, sizeof text, "\"%.60s\" is not on this page.", w->find);
+		web_set_status(w, text);
+		return WEB_REDRAW;
+	}
+	web_set_status(w, "");
+	w->sel_a = (uint32_t)at;
+	w->sel_b = (uint32_t)at + (uint32_t)strlen(w->find);
+	Rect r;
+	if (web_layout_range(&w->lay, &w->doc, w->sel_a, w->sel_b, 0, 1 << 30, &r, 1)) {
+		Rect a = content(w);
+		int h = a.y1 - a.y0;
+		if (r.y0 < w->sy || r.y1 > w->sy + h) {
+			w->sy = r.y0 - h / 3;
+			clamp_scroll(w);
+		}
+	}
+	return WEB_REDRAW;
+}
+
+/* ------------------------------------------------------------- saving */
+
+const char *web_saved(Web *w, size_t *n, char *name, size_t size)
+{
+	const WebEntry *e = w->hist_at >= 0 && w->hist_at < w->hist_n ? &w->hist[w->hist_at] : NULL;
+	if (!e || !e->body || !e->url) {
+		web_set_status(w, "There is no page to save.");
+		return NULL;
+	}
+	if (e->partial) {
+		web_set_status(w, "Only part of this came, so it was not saved. Expedition keeps at most half its memory budget of one file.");
+		return NULL;
+	}
+	/* the last part of the address, in letters a file name can have */
+	const char *u = e->url;
+	if (!strncmp(u, "view-source:", 12)) u += 12;
+	size_t end = strcspn(u, "?#"), start = end;
+	while (start && u[start - 1] != '/' && u[start - 1] != ':') start--;
+	size_t k = 0;
+	for (size_t i = start; i < end && k + 6 < size && k < 60; i++) {
+		unsigned char c = (unsigned char)u[i];
+		name[k++] = isalnum(c) || c == '.' || c == '-' || c == '_' ? (char)c : '_';
+	}
+	while (k && name[0] == '.') memmove(name, name + 1, k--);
+	name[k] = 0;
+	int site = !k;
+	if (site) {
+		/* a site's own address: its name */
+		const char *h = strstr(u, "//");
+		h = h ? h + 2 : u;
+		size_t hn = strcspn(h, "/:?#");
+		for (size_t i = 0; i < hn && k + 6 < size && k < 60; i++) name[k++] = isalnum((unsigned char)h[i]) || h[i] == '.' || h[i] == '-' ? h[i] : '_';
+		name[k] = 0;
+		if (!k) snprintf(name, size, "page");
+	}
+	int html = w->doc.kind == 1, src = !strncmp(e->url, "view-source:", 12);
+	if ((html || src) && (site || !strchr(name, '.'))) snprintf(name + strlen(name), size - strlen(name), src ? ".txt" : ".html");
+	*n = e->n;
+	return e->body;
 }
 
 /* ------------------------------------------------------------- events */
@@ -823,6 +1222,7 @@ static int key_in_field(Web *w, const struct desk_event *e, Rect *damage)
 	if (w->caret > len) w->caret = len;
 	switch (e->code) {
 	case KEY_ENTER: case KEY_KPENTER:
+		if (w->focus == -2) return find(w, 1, (e->mods & DESK_MOD_SHIFT) != 0);
 		if (address) return web_open(w, buf) | WEB_REDRAW;
 		if (w->doc.controls[w->focus - 1].form >= 0) return submit(w, w->doc.controls[w->focus - 1].form, -1);
 		return 0;
@@ -852,6 +1252,15 @@ static int key_in_field(Web *w, const struct desk_event *e, Rect *damage)
 	}
 	w->select_all = 0;
 	edit_show_caret(w);
+	if (w->focus == -2) {
+		/* what is typed is looked for at once, from where the last was found */
+		if (e->code == KEY_LEFT || e->code == KEY_RIGHT || e->code == KEY_HOME || e->code == KEY_END ||
+		    e->code == KEY_UP || e->code == KEY_DOWN)
+			*damage = rect_make(0, 0, w->w, WEB_TOOLBAR_H);
+		else if (w->find[0]) find(w, 0, 0);
+		else w->sel_b = w->sel_a;
+		return WEB_REDRAW;
+	}
 	if (address) *damage = rect_make(0, 0, w->w, WEB_TOOLBAR_H);
 	return WEB_REDRAW;
 }
@@ -871,6 +1280,14 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 					return WEB_REDRAW;
 				}
 			Rect r = addr_rect(w);
+			if (w->focus == -2) {
+				Rect f = find_rect(w);
+				if (rect_contains(f, e->x, e->y)) {
+					w->caret = web_field_hit(&w->lay, f, w->find, 0, w->first, e->x);
+					w->select_all = 0;
+					return WEB_REDRAW;
+				}
+			}
 			if (rect_contains(r, e->x, e->y)) {
 				if (w->focus == -1) {
 					w->caret = web_field_hit(&w->lay, r, w->addr, 0, w->first, e->x);
@@ -920,7 +1337,20 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			if (!web_url_resolve(w->doc.base, web_str(&w->doc, w->doc.links[it->link]), url, sizeof url)) web_set_status(w, url);
 			return WEB_REDRAW;
 		}
-		return was ? WEB_REDRAW : 0;
+		if (!rect_contains(a, e->x, e->y)) return was ? WEB_REDRAW : 0;
+		/* text: choose some, or with Shift more of it */
+		long p = web_layout_text_at(&w->lay, &w->doc, e->x - a.x0, e->y - a.y0 + w->sy);
+		int had = w->sel_a != w->sel_b;
+		if (p >= 0 && had && e->mods & DESK_MOD_SHIFT) {
+			Rect box = invert_text(w, s, w->sel_b, (uint32_t)p, a);
+			w->sel_b = (uint32_t)p;
+			w->selecting = 1;
+			if (!was && s) *damage = box;
+			return WEB_REDRAW;
+		}
+		w->sel_a = w->sel_b = p >= 0 ? (uint32_t)p : 0;
+		w->selecting = p >= 0;
+		return was || had ? WEB_REDRAW : 0;
 	}
 	case DESK_EV_MOUSE_MOVE:
 		if (w->grab) {
@@ -928,6 +1358,19 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			int t = bar_travel(w), at = e->y - bar.y0 - w->grab_at - WEB_BAR;
 			int to = t > 0 ? (int)((long long)(at < 0 ? 0 : at > t ? t : at) * max_scroll(w) / t) : 0;
 			return scroll_to(w, s, to, damage) ? WEB_REDRAW : 0;
+		}
+		if (w->selecting) {
+			/* past the top or bottom: the page moves under the pointer */
+			int y = e->y, moved = 0;
+			if (y < a.y0) moved = scroll_to(w, s, w->sy - STEP, damage), y = a.y0;
+			else if (y >= a.y1) moved = scroll_to(w, s, w->sy + STEP, damage), y = a.y1 - 1;
+			long p = web_layout_text_at(&w->lay, &w->doc, e->x - a.x0, y - a.y0 + w->sy);
+			if (p < 0 || (uint32_t)p == w->sel_b) return moved ? WEB_REDRAW : 0;
+			Rect box = invert_text(w, s, w->sel_b, (uint32_t)p, a);
+			w->sel_b = (uint32_t)p;
+			if (!s) return WEB_REDRAW;
+			if (!moved) *damage = rect_empty(box) ? rect_make(0, 0, 0, 0) : box;
+			return rect_empty(*damage) && !moved ? 0 : WEB_REDRAW;
 		}
 		if (w->press_link >= 0 || w->press_control >= 0) {
 			int in = press_inside(w, e->x, e->y);
@@ -939,6 +1382,10 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 	case DESK_EV_MOUSE_UP: {
 		int id = w->pressed, flags = 0;
 		w->grab = w->pressed = 0;
+		if (w->selecting) {
+			w->selecting = 0;
+			return 0;
+		}
 		if (id) {
 			if (e->value != DESK_CANCEL && rect_contains(button(id), e->x, e->y)) flags = act(w, id);
 			return flags | WEB_REDRAW;
@@ -950,7 +1397,7 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 		return release(w);
 	}
 	case DESK_EV_DEACTIVATE:
-		w->grab = 0;
+		w->grab = w->selecting = 0;
 		if (w->pressed || w->press_link >= 0 || w->press_control >= 0) {
 			w->pressed = 0;
 			w->press_link = w->press_control = -1;
@@ -972,12 +1419,35 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			case KEY_LEFTBRACE: case KEY_LEFT: return act(w, B_BACK) | WEB_REDRAW;
 			case KEY_RIGHTBRACE: case KEY_RIGHT: return act(w, B_FWD) | WEB_REDRAW;
 			case KEY_DOT: return w->loading ? WEB_STOP | WEB_REDRAW : 0;
+			case KEY_F:
+				focus_field(w, -2, 1);
+				return WEB_REDRAW;
+			case KEY_G:
+				if (!w->find[0]) {
+					focus_field(w, -2, 0);
+					return WEB_REDRAW;
+				}
+				return find(w, 1, (e->mods & DESK_MOD_SHIFT) != 0);
+			case KEY_D: return bookmark(w);
+			case KEY_B:
+				w->refreshes = 0;
+				return go(w, "about:bookmarks", NULL, -1, 0);
+			case KEY_S: return WEB_SAVE;
+			case KEY_U: {
+				/* the source, or from the source back to the page */
+				char to[WEB_URL_MAX + 12];
+				if (!strncmp(w->url, "view-source:", 12)) snprintf(to, sizeof to, "%s", w->url + 12);
+				else snprintf(to, sizeof to, "view-source:%s", w->url);
+				w->refreshes = 0;
+				return go(w, to, NULL, -1, 0);
+			}
 			}
 			return 0;
 		}
 		if (e->code == KEY_ESC) {
 			if (w->loading) return WEB_STOP | WEB_REDRAW;
 			if (!w->focus) return WEB_STOP;	/* the pictures still on their way */
+			if (w->focus == -2) web_set_status(w, "");
 			w->focus = 0;
 			snprintf(w->addr, sizeof w->addr, "%s", w->url);
 			return WEB_REDRAW;

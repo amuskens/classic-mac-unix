@@ -24,7 +24,12 @@ plain HTTP. Words that are not an address are searched for.
 | home page | | **Home** |
 | scroll | arrow keys, Space, Page Up, Page Down, Home, End, the wheel | scroll bar |
 | next field of a form | Tab | click the field |
+| find in the page, find again (back) | Command-F, Command-G (Shift-Command-G), Return in the find field | |
+| select text, copy it | drag across it (Shift-click extends), Command-A, Command-C | Edit menu |
 | copy the address or a field, paste | Command-C, Command-V | Edit menu |
+| bookmark the page, show the bookmarks | Command-D, Command-B | |
+| the page's source, and back | Command-U | |
+| save the page or file in Downloads | Command-S | |
 | close | Command-W | close box |
 
 Click a link to follow it. The line at the bottom of the window shows where
@@ -32,6 +37,26 @@ a link leads while the pointer is over it, and what the network is doing
 while a page loads. Forms with text fields, checkboxes, radio buttons, menus
 and buttons can be filled in and sent. Back and Forward show the copy that
 was read before, at the place where you left it.
+
+Command-F puts a find field where the address is. What you type is
+looked for at once, without regard to case, and selected where it is
+found; Return or Command-G goes on to the next, Shift with either goes
+back, and Esc puts the address back. A phrase is found only where the
+page has it in one piece of text: not across a link or a change of
+style.
+
+Bookmarks are listed on the home page. Command-B shows them with a link
+to remove each. They are kept in `~/.config/expedition/bookmarks`, an
+address, a tab and a title on each line, which can be edited by hand.
+
+Command-S saves what is in view, exactly as it came, in `~/Downloads`,
+named after the last part of its address, with `.html` added to a page
+without an ending and a number added if the name is taken. A file
+Expedition cannot show (an archive, a PDF) is saved the same way, but
+only if all of it came: one fetch may take at most half the page budget
+(see Memory), so a large download is refused rather than kept in part.
+`view-source:` before an address (Command-U) shows the page's HTML as
+text.
 
 ## What it does and does not do
 
@@ -45,7 +70,7 @@ was read before, at the place where you left it.
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
 | Cookies | Kept in `~/.config/expedition/cookies`. Delete the file to forget them. |
 | Local files | `file:///path` in the address field. A page from the network cannot open a `file:` link. |
-| Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, downloads, text selection in the page, bookmarks, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
+| Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
 else that returns results as plain HTML. It is reached over plain HTTP, so
@@ -141,7 +166,11 @@ wrapping, a table in a cell, too narrow, deep and broken tables), and
 the whole view with a stand-in for the network:
 typing, the HTTPS-then-HTTP fallback, a failure, pictures, scrolling, an
 anchor, a form, history, a timed redirect, the clipboard, a small window
-and a 1-bit screen. It writes pictures of the window to `desktop/obj/shots`.
+and a 1-bit screen; then finding (as typed, again, back, round the end),
+selecting by dragging and Shift-click (the window must equal one drawn
+afresh), Select All, copying with returns and tabs, the source of a page
+in hand and of one fetched, bookmarks (added, listed, removed by their
+own link only), and the names pages and files are saved under. It writes pictures of the window to `desktop/obj/shots`.
 
 `python3 tools/expedition/qemu-test.py [--online]` boots the desktop on a
 QEMU Quadra 800, starts Expedition from the menu and reads a page with a
