@@ -103,7 +103,7 @@ def boot(n):
     log = os.path.join(a.out, f"serial-{n}.log")
     mon = os.path.join("/tmp", f"qemu-check-{os.getpid()}-{n}.mon")
     q = subprocess.Popen(
-        ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-append", cmdline,
+        ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-append", cmdline,
          "-display", "none", "-g", f"640x480x{a.depth}", "-serial", f"file:{log}",
          *(["-monitor", f"unix:{mon},server,nowait"] if a.shots else []),
          *(["-nic", "none"] if a.no_net else ["-nic", f"user,model=dp83932,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"]),

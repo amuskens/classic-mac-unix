@@ -93,7 +93,7 @@ def boot():
         if os.path.exists(p): os.unlink(p)
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.disk), ovl], check=True)
     qemu = subprocess.Popen(
-        ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", a.initrd,
+        ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", a.initrd,
          "-append", append, "-display", "none", "-g", "800x600x8",
          "-chardev", f"socket,id=s0,path={SER},server=on,wait=off,logfile={OUT}/serial.log",
          "-serial", "chardev:s0", "-monitor", f"unix:{MON},server,nowait",

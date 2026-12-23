@@ -48,7 +48,7 @@ for i in (1, 2):
 
 SW, SH = 1152, 870
 qemu = subprocess.Popen(
-    ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram),
+    ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram),
      "-kernel", a.kernel, "-initrd", a.initrd,
      "-append", f"console=tty0 console=ttyS0 desktop macbox showmac rootshell {a.append}".strip(),
      "-display", "none", "-serial", "stdio", "-g", f"{SW}x{SH}x8",

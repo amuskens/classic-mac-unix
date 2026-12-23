@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
 done
 [ "${INSTALL_APPS:-0}" = 1 ] && DISK="$DISK" OVL="$OVL" scripts/install-mac-apps.sh
 [ -f "$OVL" ] || qemu-img create -q -f qcow2 -F raw -b "$PWD/$DISK" "$OVL"
-exec qemu-system-m68k -M q800 -m "$RAM" -g 800x600x8 \
+exec qemu-system-m68k -audio none -M q800 -m "$RAM" -g 800x600x8 \
     -kernel out/vmlinux -initrd out/initramfs.cpio.gz \
     -append "console=ttyS0 console=tty0 macbox" \
     -drive file="$OVL",format=qcow2,if=none,id=macdisk \
