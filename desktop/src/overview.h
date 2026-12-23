@@ -25,6 +25,7 @@ static const char *ov_name(Win *w)
 {
 	if ((w->flags & DESK_WF_FINDER) && (w->flags & DESK_WF_ZOOM)) return "Finder";
 	if (w->flags & DESK_WF_TERMINAL) return "Terminal";
+	if (w->flags & DESK_WF_BROWSER) return "Expedition";
 	return *w->title ? w->title : "Untitled";
 }
 
@@ -490,7 +491,8 @@ static void ov_group(Preview *p, Rect clip)
 	for (int k=0; k<npins; k++)
 		if (!strcmp(app,pinned[k].name)) { art.pin = k; break; }
 	int kind = !strcmp(app,"Finder") ? TILE_FINDER :
-	           (p->win->flags & DESK_WF_TERMINAL) ? TILE_TERM : TILE_APP;
+	           (p->win->flags & DESK_WF_TERMINAL) ? TILE_TERM :
+	           (p->win->flags & DESK_WF_BROWSER) ? TILE_WEB : TILE_APP;
 	uint8_t pixels[32*32];
 	tile_art(pixels,&art,kind,C_WHITE);
 	int x = tag.x0+4, y = tag.y0+3;

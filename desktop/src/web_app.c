@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "clip.h"
@@ -72,16 +73,33 @@ static int config_path(char *path, size_t size, const char *name)
 	return 0;
 }
 
+/* The bookmarks file was not read whole (too large, or memory ran
+ * out): it is not written over, or what was not read would be lost. */
+static int bookmarks_part;
+enum { BOOKMARKS_MAX = 256 << 10 };
+
 static void load_bookmarks(void)
 {
 	char path[512];
 	if (config_path(path, sizeof path, "bookmarks")) return;
 	FILE *f = fopen(path, "r");
 	if (!f) return;
-	char *buf = malloc(65536);
-	size_t n = buf ? fread(buf, 1, 65535, f) : 0;
+	size_t cap = 4096, n = 0;
+	char *buf = malloc(cap);
+	while (buf) {
+		if (n == cap) {
+			char *p = cap > BOOKMARKS_MAX ? NULL : realloc(buf, cap * 2);
+			if (!p) break;
+			buf = p;
+			cap *= 2;
+		}
+		size_t got = fread(buf + n, 1, cap - n, f);
+		if (!got) break;
+		n += got;
+	}
+	if (!buf || n > BOOKMARKS_MAX || !feof(f)) bookmarks_part = 1;
 	fclose(f);
-	if (buf) web_set_bookmarks(&web, buf, n);
+	if (buf) web_set_bookmarks(&web, buf, n > BOOKMARKS_MAX ? BOOKMARKS_MAX : n);
 	free(buf);
 }
 
@@ -89,6 +107,10 @@ static void load_bookmarks(void)
 static void save_bookmarks(void)
 {
 	char path[512], tmp[540];
+	if (bookmarks_part) {
+		web_set_status(&web, "The bookmarks file is too large to be written again: the change lasts until Expedition quits.");
+		return;
+	}
 	if (config_path(path, sizeof path, "bookmarks")) return;
 	snprintf(tmp, sizeof tmp, "%s.new", path);
 	FILE *f = fopen(tmp, "w");
@@ -263,14 +285,25 @@ int desk_web_main(int argc, char **argv)
 	int w = c.screen_w - 16, h = c.screen_h - c.menubar_h - TITLE_H - 50;
 	if (w > 620) w = 620;
 	if (h > 440) h = 440;
-	win = desk_window(&c, w, h, -1, -1, WEB_NAME, DESK_WF_ZOOM | DESK_WF_GROW);
+	win = desk_window(&c, w, h, -1, -1, WEB_NAME, DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER);
 	if (!win) return 1;
 	Surface *s = &win->s;
 	web_init(&web, memory_budget());
 	load_bookmarks();
 	web_resize(&web, w, h);
 	int flags = WEB_REDRAW | WEB_TITLE;
-	if (argc > 1) flags |= web_open(&web, argv[1]);
+	if (argc > 1) {
+		/* A file named on the command line (Finder opens web pages so)
+		 * is that file, whatever its name would mean in an address. */
+		char url[WEB_URL_MAX];
+		const char *addr = argv[1];
+		struct stat st;
+		char *real = !strstr(argv[1], "://") && !stat(argv[1], &st) && S_ISREG(st.st_mode) ?
+		             realpath(argv[1], NULL) : NULL;
+		if (real && !web_url_file(real, url, sizeof url)) addr = url;
+		free(real);
+		flags |= web_open(&web, addr);
+	}
 	unsigned edit = ~0u;
 	char title[DESK_TITLE_LEN] = "";
 	Rect damage = rect_make(0, 0, 0, 0);
@@ -338,12 +371,10 @@ int desk_web_main(int argc, char **argv)
 		if (e != 1) continue;
 		if (ev.kind == DESK_EV_RESIZE) {
 			surface_init(s, s->pix, ev.x, ev.y, s->stride);
-			web_resize(&web, ev.x, ev.y);
-			flags = WEB_REDRAW;
+			flags = WEB_REDRAW | web_resize(&web, ev.x, ev.y);
 		} else if (ev.kind == DESK_EV_APPEARANCE) {
 			/* The font may have changed, and the lines with it. */
-			web_resize(&web, web.w, web.h);
-			flags = WEB_REDRAW;
+			flags = WEB_REDRAW | web_resize(&web, web.w, web.h);
 		} else flags = web_event(&web, s, &ev, &damage);
 	}
 }

@@ -134,10 +134,17 @@ typedef struct {
 	int pin;
 	const char *name;
 } Tile;
+/* The fixed tiles, in order, before the pinned launchers. Terminal and
+ * Expedition windows go to their own tile by window flag: their titles
+ * change (Expedition shows the page's). */
+enum { SLOT_FINDER, SLOT_OVERVIEW, SLOT_TERMINAL, SLOT_BROWSER, FIXED_TILES };
+
 /* Keep hit testing, compositing and poll exclusions on the same geometry.
- * A minimized window has its own tile beyond the divider. */
+ * A minimized window has its own tile beyond the divider. Room for the
+ * fixed tiles, the pins, a tile and a minimized tile for every window,
+ * a launch and Trash. */
 typedef struct {
-	Tile items[2 * MAX_WINDOWS + PINS + 4];
+	Tile items[2 * MAX_WINDOWS + PINS + FIXED_TILES + 2];
 	int n, divider, pitch, launch, rise;
 	Rect box, tip, lift;
 } Dock;
@@ -159,6 +166,7 @@ static void dock_layout(Dock *d)
 	list[n++] = (Tile){desktop_window(), -1, "Finder"};
 	list[n++] = (Tile){NULL, -1, "Window Overview"};
 	list[n++] = (Tile){NULL, -1, "Terminal"};
+	list[n++] = (Tile){NULL, -1, "Expedition"};
 	for (int j = 0; j < npins; j++)
 		list[n++] = (Tile){NULL, j, pinned[j].name};
 	Win *order[MAX_WINDOWS];
@@ -167,12 +175,14 @@ static void dock_layout(Dock *d)
 		Win *w = order[i];
 		if (w->flags & DESK_WF_FINDER)
 			continue;
-		if (w->flags & DESK_WF_TERMINAL) {
-			if (!list[2].win || w == wm_front())
-				list[2].win = w;
+		int slot = (w->flags & DESK_WF_TERMINAL) ? SLOT_TERMINAL :
+		           (w->flags & DESK_WF_BROWSER) ? SLOT_BROWSER : -1;
+		if (slot >= 0) {
+			if (!list[slot].win || w == wm_front())
+				list[slot].win = w;
 			continue;
 		}
-		int j = 3;
+		int j = FIXED_TILES;
 		while (j < n && (list[j].win || strcmp(list[j].name, w->title)))
 			j++;
 		if (j < n)
@@ -185,7 +195,7 @@ static void dock_layout(Dock *d)
 	d->launch = -1;
 	Win *pending = starting();
 	if (pending) {
-		int i = 3;
+		int i = FIXED_TILES;
 		while (i < n && (list[i].win || strcmp(list[i].name, pending->title)))
 			i++;
 		if (i == n)
@@ -291,7 +301,9 @@ static int dock_hit(int x, int y)
 
 static void thumbnail(Surface *s, Win *w, Rect dest, Rect clip);
 
-enum { TILE_FINDER, TILE_OVERVIEW, TILE_TERM, TILE_APP, TILE_MINI, TILE_TRASH };
+/* The fixed tiles' kinds are their slots (draw_dock relies on it). */
+enum { TILE_FINDER = SLOT_FINDER, TILE_OVERVIEW = SLOT_OVERVIEW, TILE_TERM = SLOT_TERMINAL,
+       TILE_WEB = SLOT_BROWSER, TILE_APP = FIXED_TILES, TILE_MINI, TILE_TRASH };
 static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg);
 
 /* Only the hovered tile can exceed 32 pixels. Cache one enlargement so
@@ -361,6 +373,22 @@ static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
 		gfx_fill(s, rect_make(0, 3, 32, 26), C_BLACK);
 		gfx_frame(s, rect_make(1, 4, 30, 24), C_WHITE);
 		gfx_text(s, 5, 20, ">_", C_WHITE, 1);
+	} else if (kind == TILE_WEB) {
+		/* Expedition: a globe with its grid, a row at a time like the
+		 * Clock's face. On 1-bit screens a black grid on white. */
+		uint8_t sea = mono ? C_WHITE : C_FACE2, grid = mono ? C_BLACK : C_BLUE;
+		for (int i = -13; i <= 13; i++) {
+			int half = 0, row = 16 + i, parallel = i == 0 || i == 7 || i == -7;
+			while ((half + 1) * (half + 1) + i * i < 196)
+				half++;
+			gfx_hline(s, 16 - half, 17 + half, row, parallel ? grid : sea);
+			if (parallel) continue;
+			/* the meridians: the middle one and two at half the width */
+			gfx_hline(s, 16, 17, row, grid);
+			gfx_hline(s, 16 - half / 2, 17 - half / 2, row, grid);
+			gfx_hline(s, 16 + half / 2, 17 + half / 2, row, grid);
+		}
+		gfx_circle(s, 16, 16, 14, C_BLACK);
 	} else if (a->pin >= 0) {
 		const struct desk_dock_item *icon = pinned + a->pin;
 		for (int k = 0; k < 32*32; k++)
@@ -483,7 +511,7 @@ static void draw_dock(Dock *d, Rect clip)
 		}
 		uint8_t pixels[32 * 32];
 		int kind = j == d->n-1 ? TILE_TRASH : j >= d->divider ? TILE_MINI :
-		           j == 0 ? TILE_FINDER : j == 1 ? TILE_OVERVIEW : j == 2 ? TILE_TERM : TILE_APP;
+		           j < FIXED_TILES ? j : TILE_APP;
 		tile_art(pixels, a, kind, bg);
 		if (kind == TILE_TRASH && spring_trash) {
 			/* Lift the lid and darken the can, including on 1-bit screens. */

@@ -3521,7 +3521,7 @@ static int workspace_click(int hit)
 	Tile a = d.items[hit];
 	reveal = 0;
 	if (hit == d.launch) return 1;
-	if (hit == 0) {
+	if (hit == SLOT_FINDER) {
 		Win *folder = NULL;
 		for (int i = 0; i < wm_nwins; i++) {
 			Win *w = wm_wins[i];
@@ -3538,7 +3538,7 @@ static int workspace_click(int hit)
 			struct desk_event e = {.kind = DESK_EV_MENU, .code = F_HD};
 			plat_event(a.win, &e);
 		}
-	} else if (hit == 1) {
+	} else if (hit == SLOT_OVERVIEW) {
 		ov_open();
 		return 1;
 	} else if (hit == d.n - 1) {
@@ -3547,8 +3547,10 @@ static int workspace_click(int hit)
 	} else if (a.win) {
 		a.win->shaded = 0;
 		wm_select(a.win);
-	} else if (hit == 2)
+	} else if (hit == SLOT_TERMINAL)
 		plat_command(CMD_TERMINAL);
+	else if (hit == SLOT_BROWSER)
+		plat_command(CMD_BROWSER);
 	else if (a.pin >= 0) {
 		struct desk_event e = {.kind = DESK_EV_DOCK, .code = a.pin};
 		plat_event(desktop_window(), &e);
