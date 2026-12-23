@@ -33,6 +33,7 @@ macbox's exit status says what happened (`macbox/basilisk/macbox_exit.h`).
 | 9 | the sandbox refused to start the Mac (a layer the kernel cannot apply, an unsafe disk or folder, the instance already running; docs/sandbox.md) | shows the `REFUSING` line and waits for the restart keys or `macbox-restart`; no automatic restarts |
 | 80 | the Mac was shut down (the PowerOff trap) | `poweroff` |
 | 81 | restart forced by the user (restart keys, "not responding" box, a system error box whose Restart hung) | crash report, starts it again at once |
+| 82 | app Macs only: the startup application ended within 200 s of a Mac OS system error (System 7 ends the application with ExitToShell; "Crash messages" below) | crash (macbox-app: "APP unexpectedly quit: system error N (name)") |
 | 128+n | killed by signal n | crash (`macbox-restart`: forced restart) |
 
 Before round 3, Shut Down and an unhandled SIGILL also exited 0, so a
@@ -48,6 +49,71 @@ and may call `exit` with any status (docs/sandbox.md). 80 then powers
 Linux off, as Special > Shut Down would; 9 stops the automatic restarts.
 The supervisor sends macbox's output through `macbox-logcap` (at most
 4 MB, docs/sandbox.md), over a FIFO so that its `$!` is macbox itself.
+
+## Crash messages
+
+When a Mac ends abnormally, Linux says why in words, with the exception's
+name: an alert on the desktop for an application's Mac, a line in the
+crash report and on the screen for the console Mac.
+
+    "Speedometer" has unexpectedly quit.
+    Cause: system error 16 (floating point error) at 00826202.
+                                            [Show Log]  [ OK ]
+
+- **macbox** prints one machine-readable line before each abnormal exit:
+  `macbox: crash: kind=signal sig=SEGV pc=0001a2b4 addr=00000000 in=mac`
+  (SIGSEGV/SIGBUS, with `sent=1` for a `kill` from another process; also
+  ABRT, TRAP, and FPE when no Mac vector takes it),
+  `kind=exception vector=4 opcode=4afc pc=...` (a Mac exception macbox
+  could not hand to Mac OS), `kind=syserr id=16 pc=... app=...` and
+  `kind=fatal` (`QuitEmulator()`).
+- **The Mac's system errors**: Mac OS reports a crash with `SysError`, and
+  System 7 then ends the application (ExitToShell) instead of drawing the
+  bomb box when it can. In an app Mac the startup application is the
+  shell, so that looked exactly like a quit (exit 80, no message: the
+  Speedometer report). `macbox/basilisk/syserr_macbox.cpp` patches
+  `_SysError` with a trampoline in the system heap (as `sf_macbox.cpp`
+  patches `_Pack3`) at the first idle point; a snapshot keeps it. Its
+  EMUL_OP notes the ID and the caller, prints the `kind=syserr` line for
+  IDs that mean a crash (not 20000-29999, the shutdown, restart and Force
+  Quit screens; not 30, 31 or 40; not the negative boot messages), and
+  returns to the original. When the startup application ends within 200 s
+  of one, macbox exits 82 instead of 80.
+- **`/usr/sbin/macbox-crash-cause STATUS [LOG [PID]]`** (shell; tested on
+  the host by `macbox/test_crash_cause.sh`, run by
+  `make -C macbox/basilisk host-test`) turns the exit status and the last
+  crash line of the kind that status implies into one line: Linux signals
+  (SIGSEGV "segmentation fault", SIGBUS "bus error", SIGILL, SIGFPE,
+  SIGABRT, SIGKILL, SIGSYS "stopped by the sandbox: a refused system call"),
+  macbox's statuses (1, 3-9, 81, 82), the 68k exception vectors (2 bus
+  error ... 11 line 1111, 14 format error, 48-55 FPU, 56-58 MMU, TRAP #n)
+  and the Mac OS system error IDs (1 bus error ... 16 floating point
+  error, 25 out of memory, 26 bad program launch, 28 stack ran into heap,
+  ...). A SIGKILL is "out of memory" only when the kernel's messages say
+  the OOM killer killed that PID. It adds the program counter and the
+  fault address when the line has them.
+- **Mac code can print anything** and exit with any status
+  (docs/sandbox.md): macbox-crash-cause reads only the exact forms above,
+  with numbers of the expected lengths, and builds the words from its own
+  tables; nothing from the log reaches the message as text. desk-app
+  takes the cause only from macbox-app's own lines, never from the Mac's
+  lines it passes on for Show Log.
+- **Applications' Macs** (Dock, Finder's Applications folder): macbox-app
+  prints `APP unexpectedly quit: CAUSE` and the Mac's last `macbox:` lines
+  (prefixed `ID: | `); desk-app shows `deskalert` (`desktop/src/alert.c`,
+  tested by `make -C desktop test`): a stop sign, the message in bold, the
+  cause, Show Log (the lines in a text window) and OK (Return, Enter or
+  Escape). It is black and white but for the red stop sign, so it reads
+  the same on a 1-bit screen. Force Quit (137 with the Force Quit mark),
+  a quit (80), `stopped` (143) and a restart (0) show nothing, as before.
+- **The console Mac**: macbox-supervise adds `cause: ...` to the crash
+  report and uses the same words on the screen ("The Mac quit
+  unexpectedly: segmentation fault (SIGSEGV) in Mac code at ... (status
+  3)."). The automatic restarts are unchanged.
+- **Not covered**: exceptions that the kernel personality hands straight
+  to the Mac's vectors and that Mac OS survives (the Finder's own
+  "unexpectedly quit" box says so in the Mac); a system error whose bomb
+  box the user answers with Restart (exit 0: a restart, as before).
 
 ## The supervisor
 
