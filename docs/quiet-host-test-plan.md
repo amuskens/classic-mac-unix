@@ -55,9 +55,12 @@ during a measurement (start each command, then disconnect, or use
 2. Check the state over SSH, then log out:
    ```sh
    ls -l /run/desk/quiet          # ON with a Mac in front: there; OFF: never
+   grep "quiet hint" /run/desk/desk.log | tail -5   # when desk set and cleared it, and why
    tail -3 /run/remote-ssh.log    # ON: "parked until desk wakes the watch"
    grep -i "in front\|idle reads" /var/log/bluescsi-wifi.log | tail -2
    ```
+   After each Speedometer run, keep `grep -c "quiet hint off" /run/desk/desk.log`
+   beside the score: a hint that went during the run shows here.
 3. Wakeups over 60 s with Speedometer in front and idle (one line each;
    `voluntary_ctxt_switches` summed over threads):
    ```sh

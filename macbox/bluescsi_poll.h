@@ -32,6 +32,7 @@ struct wifi_poll {
 	int last_ms;    /* the wait before the read now reported, 0 if unknown */
 	int check_ms;   /* time since the last short window */
 	int odd;        /* every other silent window is a little shorter */
+	int quiet_standby; /* a standby adapter's ceiling under the quiet hint, 0 for WIFI_QUIET_STANDBY */
 };
 
 /* A read returned `frames` frames of `bytes` bytes in total. `unicast` is
@@ -92,22 +93,51 @@ static inline int wifi_poll_next(struct wifi_poll *p, int unicast, int frames, i
 /* desk's quiet hint (/run/desk/quiet, docs/quadra-speed.md "Quiet
  * host"): while a Mac is the active window, idle reads come at most every
  * `quiet_ms` instead of the normal ceiling, and a standby adapter reads
- * every WIFI_QUIET_STANDBY ms. On the Quadra the reads took about 7% of a
- * computing Mac. Everything that shortens the interval still does: a
- * frame for this Mac or one sent, a backlog, and the rate rule that keeps
- * the ring from wrapping. So a ping or an SSH keystroke waits at most one
- * quiet window, and then the adapter is fast again. `base_idle` and
- * `base_standby` are the ceilings without the hint; quiet_ms 0 ignores
- * it. Leaving quiet mode brings the interval back down at once. */
-#define WIFI_QUIET_STANDBY 5000
+ * every `quiet_standby` ms (WIFI_QUIET_STANDBY unless set). On the Quadra
+ * the reads took about 7% of a computing Mac. Everything that shortens
+ * the interval still does: a frame for this Mac or one sent, a backlog,
+ * and the rate rule that keeps the ring from wrapping. So a ping or an
+ * SSH keystroke waits at most one quiet window, and then the adapter is
+ * fast again. `base_idle` and `base_standby` are the ceilings without the
+ * hint; quiet_ms 0 ignores it. Leaving quiet mode brings the interval
+ * back down at once.
+ *
+ * A standby adapter is a spare without an address while another
+ * interface has one: nothing reads its frames, so under the hint it is
+ * all but parked. With two adapters on the Quadra the spare was half of
+ * the polling. It was read every 5 s under the first version of the
+ * hint; now every 10 s, and its status every 10 s instead of 3 s
+ * (wifi_refresh_ms). BLUESCSI_WIFI_QUIET_STANDBY_MS=5000 gives the first
+ * version back. */
+#define WIFI_QUIET_STANDBY 10000
+#define WIFI_QUIET_STANDBY_FIRST 5000
+#define WIFI_REFRESH 3000
+#define WIFI_REFRESH_BUSY 400
+static inline int wifi_quiet_standby(const struct wifi_poll *p)
+{
+	return p->quiet_standby > 0 ? p->quiet_standby : WIFI_QUIET_STANDBY;
+}
 static inline void wifi_poll_quiet(struct wifi_poll *p, int quiet, int quiet_ms,
                                    int base_idle, int base_standby)
 {
 	int on = quiet && quiet_ms > base_idle && !p->old;
+	int spare = wifi_quiet_standby(p);
 	p->idle_max = on ? quiet_ms : base_idle;
-	p->standby_ms = on && base_standby && base_standby < WIFI_QUIET_STANDBY ?
-		WIFI_QUIET_STANDBY : base_standby;
+	p->standby_ms = on && base_standby && base_standby < spare ? spare : base_standby;
 	if (p->idle_ms > p->idle_max) p->idle_ms = p->idle_max;
+}
+
+/* When to ask the adapter for its state (link, scan, join) again: soon
+ * while it scans or joins, every 3 s otherwise, and for a standby
+ * adapter under the quiet hint as seldom as it reads. The quiet hint and
+ * the standby state are themselves looked at then. */
+static inline int wifi_refresh_ms(const struct wifi_poll *p, int busy, int quiet, int standby)
+{
+	if (busy) return WIFI_REFRESH_BUSY;
+	int spare = wifi_quiet_standby(p);
+	if (quiet && standby && !p->old && p->standby_ms && spare > WIFI_QUIET_STANDBY_FIRST)
+		return spare;
+	return WIFI_REFRESH;
 }
 
 /* A frame was sent: a reply is likely. Returns the latest next read. */

@@ -24,7 +24,8 @@
  *  record is filled in as Standard File would: sfGood, sfReplacing, the
  *  FSSpec and type for the System 7 calls, a working directory for the old
  *  ones; SFSaveDisk and CurDirStore remember the folder for the next
- *  dialog. A refusal, or a path the Mac cannot use, falls back to the
+ *  dialog. The desktop keeps each application's last choice as well, so a
+ *  newly started application begins there and not in its own folder. A refusal, or a path the Mac cannot use, falls back to the
  *  Mac's own dialog for this call: the stack is untouched until the end.
  *
  *  The trampoline (system heap, so a snapshot keeps it with the trap table):
@@ -105,6 +106,10 @@ static uint32 tramp, seen;		// our trampoline; the last _Pack3 address seen
 static time_t next_check;
 extern bool MacboxFinderSeen(void);	// snapshot_macbox.cpp
 static vector<string> mac_dialog_apps;	// applications that keep the Mac's dialogs (MacRoman names)
+// Applications, by creator, whose customised dialogs go to the desktop
+// too. Their dialog hooks and file filters are then not run, so each is
+// here only after it was tried: 8BIM is Adobe Photoshop (3.0.4 tried).
+static vector<uint32> custom_native = { 0x3842494d };
 
 // The call being answered by the desktop (Mac thread only, but for the
 // answer, which the input thread sets under the lock)
@@ -112,6 +117,7 @@ static struct {
 	bool active;
 	uint32 id;
 	uint16 selector;
+	bool std, open;		// a StandardFileReply; an Open dialog
 	uint32 sp;		// the stack at the trap: return address, selector, arguments
 	uint32 reply;
 	uint32 pop;		// selector and argument bytes
@@ -145,6 +151,23 @@ void SfPrepare(void)
 	// The Linux Toolbox agent shows the Mac's Standard File on purpose
 	// (macfile asks for the Mac's dialog)
 	mac_dialog_apps.push_back("Linux Toolbox");
+	// More creators for custom_native: /etc/macbox/native-custom-dialogs,
+	// root's, four characters at the start of each line
+	int cfd = open("/etc/macbox/native-custom-dialogs", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	struct stat cst;
+	if (cfd >= 0 && !fstat(cfd, &cst) && S_ISREG(cst.st_mode) && cst.st_uid == 0 && !(cst.st_mode & 022) &&
+	    cst.st_size <= 4096) {
+		char text[4097];
+		ssize_t n = read(cfd, text, 4096);
+		text[n > 0 ? n : 0] = 0;
+		for (char *l = text; *l && custom_native.size() < 64; ) {
+			size_t len = strcspn(l, "\n");
+			if (len >= 4 && l[0] != '#')
+				custom_native.push_back((uint8)l[0] << 24 | (uint8)l[1] << 16 | (uint8)l[2] << 8 | (uint8)l[3]);
+			l += len + (l[len] == '\n');
+		}
+	}
+	if (cfd >= 0) close(cfd);
 	int fd = open("/etc/macbox/mac-file-dialogs", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	struct stat st;
 	if (fd < 0)
@@ -167,9 +190,19 @@ void SfPrepare(void)
 /*
  *  The desktop's answer (input thread)
  */
+static bool pstr(uint32 a, char *out, size_t max);
+static uint32 place_id;		// the request SfPlaceAsk waits for, or 0
+static int place_status = -1;
+static vector<string> places_asked;	// each place is asked about once in a run
+
 void SfDeskAnswer(const desk_file_answer *a)
 {
 	pthread_mutex_lock(&answer_lock);
+	if (place_id && a->id == place_id) {
+		place_status = a->status;
+		pthread_mutex_unlock(&answer_lock);
+		return;
+	}
 	answer = *a;
 	answer.path[sizeof answer.path - 1] = 0;
 	answered = true;
@@ -181,6 +214,58 @@ void SfDeskGone(void)
 	pthread_mutex_lock(&answer_lock);
 	desk_gone = true;
 	pthread_mutex_unlock(&answer_lock);
+}
+
+/*
+ *  The Mac lists a place it has not been given (extfs.cpp, Mac thread).
+ *  The desktop asks the user and mounts the place before it answers. The
+ *  Mac stands still meanwhile: this is inside a File Manager call, where
+ *  nothing else of the Mac's can run. True if the place is there now.
+ *  A place is asked about once in a run, so that a refusal is not asked
+ *  again by every program that looks.
+ */
+bool SfPlaceAsk(const char *name)
+{
+	if (!sf_on || !desk_window_mode || strlen(name) > 31)
+		return false;
+	for (size_t i = 0; i < places_asked.size(); i++)
+		if (places_asked[i] == name)
+			return false;
+	desk_file_ask m;
+	memset(&m, 0, sizeof m);
+	m.kind = DESK_FILE_PLACE;
+	m.id = next_id++;
+	strcpy(m.name, name);
+	pstr(0x910, m.app, sizeof m.app);
+	pthread_mutex_lock(&answer_lock);
+	bool gone = desk_gone;
+	place_id = m.id;
+	place_status = -1;
+	pthread_mutex_unlock(&answer_lock);
+	int status = -1;
+	if (!gone && DeskFileAsk(&m)) {
+		printf("macbox: places: the Mac looks into \"%s\"; asking the desktop (request %u)\n", name, m.id);
+		time_t until = mono_secs() + 120;
+		while (status < 0 && mono_secs() < until) {
+			struct timespec t = { 0, 50 * 1000 * 1000 };
+			nanosleep(&t, NULL);
+			pthread_mutex_lock(&answer_lock);
+			status = place_status;
+			if (desk_gone) until = 0;
+			pthread_mutex_unlock(&answer_lock);
+		}
+		if (status < 0)
+			DeskFileCancel(m.id);
+		printf("macbox: places: \"%s\" %s\n", name, status == DESK_FILE_OK ? "allowed" :
+		       status < 0 ? "not answered" : "not allowed");
+	}
+	pthread_mutex_lock(&answer_lock);
+	place_id = 0;
+	pthread_mutex_unlock(&answer_lock);
+	// (a refusal by the desktop, as for a Mac that is not in front, is no answer of the user's)
+	if (status == DESK_FILE_CANCELLED && places_asked.size() < 64)
+		places_asked.push_back(name);
+	return status == DESK_FILE_OK;
 }
 
 /*
@@ -297,13 +382,75 @@ static bool keeps_mac_dialog(void)
 	return false;
 }
 
+// The folder the running application's file is in (_GetFCBInfo on
+// CurApRefNum). False if the Mac does not say.
+static bool app_folder(int16 *vref, uint32 *dir)
+{
+	static uint8 fcb[128] __attribute__((aligned(4)));
+	memset(fcb, 0, sizeof fcb);
+	uint32 p = Host2MacAddr(fcb);
+	WriteMacInt16(p + 24, ReadMacInt16(0x900));	// ioRefNum: CurApRefNum
+	WriteMacInt16(p + 28, 0);			// ioFCBIndx: by reference number
+	M68kRegisters r;
+	memset(&r, 0, sizeof r);
+	r.a[0] = p;
+	r.d[0] = 8;
+	Execute68kTrap(0xa260, &r);			// _GetFCBInfo
+	if ((int16)r.d[0])
+		return false;
+	*vref = ReadMacInt16(p + 52);			// ioFCBVRefNum
+	*dir = ReadMacInt32(p + 58);			// ioFCBParID
+	return true;
+}
+
+static int16 cat_info(int16 vref, uint32 dir, const uint8 *name, uint32 *type, uint16 *flags, bool *folder);
+static uint32 last_creator;	// cat_info: the creator of the file it last looked at
+
+// Is the running application one whose customised dialogs go to the
+// desktop (custom_native)? Its creator is that of the file CurApRefNum
+// has open.
+static bool custom_goes_native(void)
+{
+	static uint8 fcb[128] __attribute__((aligned(4)));
+	static uint8 fname[64] __attribute__((aligned(2)));
+	memset(fcb, 0, sizeof fcb);
+	memset(fname, 0, sizeof fname);
+	uint32 p = Host2MacAddr(fcb);
+	WriteMacInt32(p + 18, Host2MacAddr(fname));	// ioNamePtr
+	WriteMacInt16(p + 24, ReadMacInt16(0x900));	// ioRefNum: CurApRefNum
+	M68kRegisters r;
+	memset(&r, 0, sizeof r);
+	r.a[0] = p;
+	r.d[0] = 8;
+	Execute68kTrap(0xa260, &r);			// _GetFCBInfo
+	if ((int16)r.d[0] || !fname[0] || fname[0] > 31)
+		return false;
+	uint32 type;
+	uint16 flags;
+	bool folder;
+	last_creator = 0;
+	if (cat_info(ReadMacInt16(p + 52), ReadMacInt32(p + 58), fname, &type, &flags, &folder) || folder)
+		return false;
+	for (size_t i = 0; i < custom_native.size(); i++)
+		if (custom_native[i] == last_creator)
+			return true;
+	return false;
+}
+
 // The start folder: Standard File's own (SFSaveDisk, CurDirStore) if it
-// is in the shared folder
+// is in the shared folder. A new application's is the folder it was
+// started from, which is no choice of the user's: then none is named, and
+// the desktop starts where this application last chose a file, or at the
+// top of the shared folder.
 static void start_folder(char *rel, size_t size)
 {
 	rel[0] = 0;
 	int16 vref = -(int16)ReadMacInt16(0x214);	// SFSaveDisk
 	uint32 dir = ReadMacInt32(0x398);		// CurDirStore
+	int16 app_vref;
+	uint32 app_dir;
+	if (app_folder(&app_vref, &app_dir) && app_vref == vref && app_dir == dir)
+		return;
 	if (!ExtFSHostPathForDir(vref, dir, rel, size))
 		rel[0] = 0;
 }
@@ -347,15 +494,34 @@ static bool begin(M68kRegisters *r)
 		ntypes = ReadMacInt16(a + 12); filter = ReadMacInt32(a + 14);
 		m.kind = DESK_FILE_OPEN; pop = 2 + 26;
 		break;
+	// The custom calls run the application's code in the dialog: the
+	// Mac's own, but for the applications tried without it (custom_native)
+	case 7:		// CustomPutFile(prompt, defaultName, VAR reply, dlgID, where, dlgHook, filterProc,
+			//               activeList, activateProc, yourDataPtr)
+		reply = ReadMacInt32(a + 26); name = ReadMacInt32(a + 30); prompt = ReadMacInt32(a + 34);
+		hook = 1;
+		m.kind = DESK_FILE_SAVE; pop = 2 + 38;
+		break;
+	case 8:		// CustomGetFile(fileFilter, numTypes, typeList, VAR reply, dlgID, where, dlgHook,
+			//               filterProc, activeList, activateProc, yourDataPtr)
+		reply = ReadMacInt32(a + 26); types = ReadMacInt32(a + 30); ntypes = ReadMacInt16(a + 34);
+		hook = 1;
+		m.kind = DESK_FILE_OPEN; pop = 2 + 40;
+		break;
 	default:
-		// the custom calls run the application's code: the Mac's
-		why_not = sel == 7 || sel == 8 ? "a custom call (CustomGetFile or CustomPutFile)"
-		        : sel == 3 || sel == 4 ? "a custom call (SFPGetFile or SFPPutFile)" : NULL;
+		why_not = sel == 3 || sel == 4 ? "a custom call (SFPGetFile or SFPPutFile)" : NULL;
 		return false;
 	}
+	bool custom = false;
 	if (hook || filter) {
-		why_not = "the application passes a filter or a hook";
-		return false;
+		custom = custom_goes_native();
+		if (!custom) {
+			why_not = sel == 7 || sel == 8 ? "a custom call (CustomGetFile or CustomPutFile)"
+						       : "the application passes a filter or a hook";
+			return false;
+		}
+		if (ntypes > DESK_FILE_TYPES)
+			ntypes = -1;	// (its filter chose among them: every file)
 	}
 	if (!ram(reply, 88) || !ram(sp, pop + 4)) {
 		why_not = "arguments outside Mac RAM";
@@ -405,11 +571,13 @@ static bool begin(M68kRegisters *r)
 		why_not = "could not ask the desktop";
 		return false;
 	}
-	printf("macbox: native file dialogs: %s asks for %s (selector %u), request %u\n", m.app,
-	       m.kind == DESK_FILE_SAVE ? "Save" : "Open", sel, m.id);
+	printf("macbox: native file dialogs: %s asks for %s (selector %u%s), request %u\n", m.app,
+	       m.kind == DESK_FILE_SAVE ? "Save" : "Open", sel, custom ? ", its hooks not run" : "", m.id);
 	call.active = true;
 	call.id = m.id;
 	call.selector = sel;
+	call.std = sel >= 5;
+	call.open = m.kind == DESK_FILE_OPEN;
 	call.sp = sp;
 	call.reply = reply;
 	call.pop = pop;
@@ -440,6 +608,7 @@ static int16 cat_info(int16 vref, uint32 dir, const uint8 *name, uint32 *type, u
 		*folder = ReadMacInt8(p + 30) & 0x10;	// ioFlAttrib
 		*type = ReadMacInt32(p + 32);		// ioFlFndrInfo.fdType
 		*flags = ReadMacInt16(p + 40);		// ioFlFndrInfo.fdFlags
+		last_creator = ReadMacInt32(p + 36);	// ioFlFndrInfo.fdCreator
 	}
 	return err;
 }
@@ -463,7 +632,7 @@ static int16 open_wd(int16 vref, uint32 dir, int16 *wd)
 // Fill in the reply. False: the Mac cannot use the answer; its own dialog then.
 static bool fill_reply(const desk_file_answer &a)
 {
-	bool std = call.selector == 5 || call.selector == 6;
+	bool std = call.std;
 	uint32 rp = call.reply;
 	if (a.status == DESK_FILE_CANCELLED) {
 		WriteMacInt8(rp, 0);			// sfGood / good: false
@@ -479,7 +648,7 @@ static bool fill_reply(const desk_file_answer &a)
 	}
 	uint16 flags = 0;
 	bool folder = false;
-	bool open = call.selector == 6 || call.selector == 2;
+	bool open = call.open;
 	int16 err = cat_info(vref, parent, name, &type, &flags, &folder);
 	if (open && (err || folder)) {
 		printf("macbox: native file dialogs: \"%s\" is not a file the Mac sees (%d)\n", a.path, err);

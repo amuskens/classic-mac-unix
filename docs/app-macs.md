@@ -151,7 +151,9 @@ idle (desktop database, preferences), so the layer is small.
   Terminal as the desktop user. The launcher checks the name, runs
   `doas -n /usr/sbin/macbox-app APP --fg` and waits. The privileged helper
   checks the name and profile again. If the launch fails or ends
-  unexpectedly, the launcher shows the last log lines in a note window.
+  unexpectedly, the launcher shows an alert that names the cause, with
+  Show Log for the last log lines (docs/crash-handling.md "Crash
+  messages").
 
 ### Cooperative background suspension
 
@@ -364,8 +366,10 @@ screenshot takes the Mac's time.
 - A crash of an app Mac ends only that launch. In the desktop test a bomb
   in one app Mac (an illegal instruction, MACBOX_USR2_OPCODE) left the
   other app Mac and the console Mac running. Mac OS ends the application
-  after the bomb, so macbox sees the startup application quit and exits
-  80: macbox-app reports that as a quit, and desk-app shows no note.
+  after the bomb. macbox watches `_SysError`, so it sees the system error
+  first, exits 82 instead of 80, and desk-app shows "\"APP\" has
+  unexpectedly quit. Cause: system error N (name)" (docs/crash-handling.md
+  "Crash messages").
 - The application must be in the System Folder of the base disk, with a
   name of at most 15 characters.
 - One application per profile. The Finder can route a document when it

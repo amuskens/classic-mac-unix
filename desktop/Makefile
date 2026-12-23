@@ -13,11 +13,15 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = $(CPUFLAGS) -static -pthread
-SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c filedialog.c
+SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c filedialog.c grants.c
+SRCS    += alert.c
 SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c
+# Preview and the picture decoders it shares with Quick Look (docs/preview.md)
+PREVIEW  = preview.c doc.c pdf.c pdf_page.c pic.c pic_png.c pic_jpeg.c pic_formats.c inflate.c lzw.c
+SRCS    += $(PREVIEW) preview_app.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
-CLIENTS  = deskterm deskfinder deskclock desktext deskbench deskindex
+CLIENTS  = deskterm deskfinder deskclock desktext deskalert deskbench deskindex deskpreview
 
 all: $(OUT)/desk
 
@@ -49,6 +53,10 @@ HOSTCC  ?= cc
 $(OBJ)/test_sync_row: src/test_sync_row.c src/sync_row.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ $<
+# PowerPC frame buffer fill routing (gfx.h), compiled in on the host
+$(OBJ)/test_gfx_memset: src/test_gfx_memset.c src/gfx.h src/sync_row.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -DDESK_TEST_UNCACHED -o $@ $<
 # MacBox's lower screen depths (macbox/basilisk/shadow_expand.h)
 $(OBJ)/test_shadow_expand: src/test_shadow_expand.c src/sync_row.h ../macbox/basilisk/shadow_expand.h
 	@mkdir -p $(OBJ)
@@ -63,16 +71,19 @@ test-sync-cross:
 	powerpc-linux-gnu-gcc -Os -static src/test_sync_row.c -o $(OBJ)/sync-ppc
 	qemu-m68k $(OBJ)/sync-68k
 	qemu-m68k $(OBJ)/sync-68k-c
+	powerpc-linux-gnu-gcc -Os -static src/test_gfx_memset.c -o $(OBJ)/gfxmem-ppc
 	qemu-ppc $(OBJ)/sync-ppc
+	qemu-ppc $(OBJ)/gfxmem-ppc
 	m68k-linux-gnu-gcc -m68030 -O2 -static src/test_shadow_expand.c -o $(OBJ)/shadow-68k
 	m68k-linux-gnu-gcc -m68030 -O2 -static -DDESK_FORCE_C src/test_shadow_expand.c -o $(OBJ)/shadow-68k-c
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_findindex
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint
 	$(OBJ)/test_printconf
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
+	$(OBJ)/test_gfx_memset
 	$(OBJ)/test_shadow_expand
 	$(OBJ)/test_startup
 	$(OBJ)/test_controls
@@ -85,11 +96,45 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_finder
 	$(OBJ)/test_launch_boost
 	$(OBJ)/test_mac_priority
+	$(OBJ)/test_quiet_hint
 	$(OBJ)/test_filedialog $(OBJ)/shots
+	$(OBJ)/test_grants
 	$(OBJ)/test_findindex
+	$(OBJ)/test_pic tests/pics $(OBJ)/shots
+	$(OBJ)/test_preview tests/pics $(OBJ)/shots
+	$(OBJ)/test_doc tests/docs $(OBJ)/shots
+	$(OBJ)/test_pdf tests/pdfs $(OBJ)/shots
+	$(OBJ)/test_alert $(OBJ)/shots
+$(OBJ)/test_pdf: src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c
+$(OBJ)/test_doc: src/test_doc.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ src/test_doc.c $(PREVIEW:%=src/%) src/gfx.c
+$(OBJ)/test_pic: src/test_pic.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ src/test_pic.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+$(OBJ)/test_preview: src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c
+# The same two with the sanitizers: the decoders read untrusted files.
+.PHONY: test-preview-asan
+test-preview-asan:
+	@mkdir -p $(OBJ)/shots
+	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_pic_asan src/test_pic.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_preview_asan src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c
+	$(OBJ)/test_pic_asan tests/pics $(OBJ)/shots
+	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_doc_asan src/test_doc.c $(PREVIEW:%=src/%) src/gfx.c
+	$(OBJ)/test_preview_asan tests/pics $(OBJ)/shots
+	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_pdf_asan src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c
+	$(OBJ)/test_doc_asan tests/docs $(OBJ)/shots
+	$(OBJ)/test_pdf_asan tests/pdfs $(OBJ)/shots
 $(OBJ)/test_startup: src/test_startup.c src/startup_media.c src/startup_media.h src/startup_disk.h src/finder_mac.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_startup.c src/startup_media.c
+$(OBJ)/test_alert: src/test_alert.c src/alert.c src/controls.c src/gfx.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_alert.c src/alert.c src/controls.c src/gfx.c
 $(OBJ)/test_controls: src/test_controls.c src/controls.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_controls.c src/controls.c src/gfx.c
@@ -111,6 +156,10 @@ $(OBJ)/test_render: src/test_render.c src/dockprefs.c src/mission.c src/panels.c
 $(OBJ)/test_race: src/test_race.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_race.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c
+$(OBJ)/test_grants: src/test_grants.c src/grants.c src/grants.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_grants.c src/grants.c
+
 $(OBJ)/test_filedialog: src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c ../macbox/extfs_types.h $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_filedialog.c src/filedialog.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c
@@ -120,6 +169,9 @@ $(OBJ)/test_clip: src/test_clip.c src/clip.c $(HDRS)
 $(OBJ)/test_launch_boost: src/test_launch_boost.c src/launch_boost.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_launch_boost.c
+$(OBJ)/test_quiet_hint: src/test_quiet_hint.c src/quiet_hint.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_quiet_hint.c
 $(OBJ)/test_mac_priority: src/test_mac_priority.c src/mac_priority.h src/launch_boost.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_mac_priority.c

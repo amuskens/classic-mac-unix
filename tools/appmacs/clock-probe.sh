@@ -254,7 +254,9 @@ END {
     }
     show("Mac Ticks", dticks, 60.15)
     show("tick thread heartbeat", wrap(beat[2] - beat[1]), 60.15)
-    if (irq > 0) show("kernel timer interrupts", irq, 100)
+    # The kernel ticks at 100 Hz, or 60 Hz in the portable build
+    # (config/kernel.fragment); the rate itself tells which.
+    if (irq > 0) show("kernel timer interrupts", irq, irq / dt < 80 ? 60 : 100)
     else print "no \"timer\" row in /proc/interrupts; kernel timer rate not checked"
     printf "elapsed ticks %s; periods credited without their own interrupt %d", mode[2], wrap(extra[2] - extra[1])
     if (periods[1] != "" && periods[2] != "") printf "; idle-grouped periods %d", wrap(periods[2] - periods[1])

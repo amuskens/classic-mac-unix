@@ -68,9 +68,12 @@ a prepared snapshot ([photoshop-quadra.md](docs/photoshop-quadra.md)).
 Most other testing so far has been under emulation: QEMU `q800`, and Snow
 for the SE/30 and IIcx.
 
-Speed is the current focus. Measured with Speedometer, an application in a
-MacBox runs at about 60% of the speed of the bare Quadra 610 running Mac OS
-natively. The target is 80% ([quadra-speed.md](docs/quadra-speed.md)).
+Speed is the current focus. Measured with Speedometer, a Mac in a MacBox
+runs at about 53% of native Mac OS on the same Quadra 610 with its window
+visible, and about 70% minimised with the newest fixes. The aim is to come as
+close to native as the hardware allows, up to about 95% for a full-screen Mac
+([performance-goals.md](docs/performance-goals.md),
+[quadra-speed.md](docs/quadra-speed.md)).
 
 Not yet done:
 

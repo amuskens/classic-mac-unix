@@ -1,0 +1,164 @@
+#!/bin/sh
+# macbox-crash-cause STATUS [LOG [PID]]: why a Mac (macbox) ended, in words
+# (docs/crash-handling.md "Crash messages").
+#
+# STATUS is macbox's exit status as the shell sees it (128+n: signal n).
+# LOG is macbox's log: the last "macbox: crash: kind=..." line of the kind
+# the status says adds the details (the Mac's system error ID, the
+# exception vector, the program counter, the fault address). PID is
+# macbox's process ID: a SIGKILL is called "out of memory" only if the
+# kernel's messages say that the OOM killer killed that process.
+#
+# Prints one line, such as
+#   system error 16 (floating point error) at 00826204
+#   segmentation fault (SIGSEGV) in Mac code at 0001a2b4, address 00000000
+#   out of memory: Linux's OOM killer ended it (SIGKILL)
+# and exits 0; for a normal end (0: a restart, 80: a quit or shut down) it
+# prints nothing and exits 1.
+#
+# Mac code runs natively in macbox and can print anything (docs/sandbox.md):
+# only the exact forms macbox prints are read, and the words come from the
+# tables below, never from the log. The kernel's messages come from
+# $MACBOX_CRASH_KMSG (a file, for the tests) or dmesg.
+# Run by macbox-app and macbox-supervise (root); tested on the host by
+# macbox/test_crash_cause.sh (make -C macbox/basilisk host-test).
+set -u
+st=${1:-}
+log=${2:-}
+pid=${3:-}
+case $st in ''|*[!0-9]*) echo "usage: macbox-crash-cause STATUS [LOG [PID]]" >&2; exit 2;; esac
+
+# The last crash line of KIND, if it has exactly the form macbox prints
+crash_line() {
+    [ -n "$log" ] && [ -r "$log" ] || return 1
+    l=$(grep -E "^macbox: crash: kind=$1( [a-z]+=[A-Za-z0-9]+)*( app=[A-Za-z0-9 ._-]{0,31})?\$" "$log" 2>/dev/null | tail -n 1)
+    [ -n "$l" ]
+}
+# field NAME [REGEX]: the value of NAME= in $l, if it matches REGEX (the
+# default: 8 hex digits)
+hex8='[0-9a-f]{8}'
+field() {
+    re=$hex8
+    [ $# -lt 2 ] || re=$2
+    v=$(printf '%s\n' "$l" | sed -n "s/.* $1=\\([A-Za-z0-9]*\\).*/\\1/p")
+    printf '%s\n' "$v" | grep -Eqx "$re" && printf '%s' "$v"
+}
+
+# Mac OS system error IDs (Inside Macintosh, Errors.h "ds" codes)
+syserr_name() {
+    case $1 in
+    1) echo "bus error";; 2) echo "address error";; 3) echo "illegal instruction";;
+    4) echo "zero divide";; 5) echo "check exception";; 6) echo "overflow (TRAPV)";;
+    7) echo "privilege violation";; 8) echo "trace exception";;
+    9) echo "line 1010 trap";; 10) echo "line 1111 trap";;
+    11) echo "miscellaneous hardware exception";; 12) echo "unimplemented core routine";;
+    13) echo "uninstalled interrupt";; 14) echo "I/O system error";;
+    15) echo "segment loader error";; 16) echo "floating point error";;
+    17|18|19|20|21|22|23|24) echo "package $(($1 - 17)) not present";;
+    25) echo "out of memory";; 26) echo "bad program launch";;
+    27) echo "file system map damaged";; 28) echo "stack ran into heap";;
+    33) echo "negative zcbFree";; 41) echo "cannot load the Finder";;
+    51) echo "bad slot interrupt";; 81) echo "bad SANE opcode";; 83) echo "bad patch header";;
+    84) echo "menu purged while in use";; 85) echo "menu bar definition not found";;
+    86) echo "hierarchical menu not found";; 87) echo "window definition not found";;
+    88) echo "control definition not found";; 89) echo "menu definition not found";; 90) echo "floating point unit not present";;
+    98) echo "no patch";; 99) echo "bad patch";; 101) echo "memory parity error";;
+    102) echo "system too old for this ROM";; 103) echo "32-bit mode needed";;
+    105) echo "not enough memory to start up";;
+    32767) echo "general system error";;
+    *) return 1;;
+    esac
+}
+
+# 68k exception vectors, by number
+vector_name() {
+    case $1 in
+    2) echo "bus error";; 3) echo "address error";; 4) echo "illegal instruction";;
+    5) echo "zero divide";; 6) echo "CHK instruction";; 7) echo "TRAPV instruction";;
+    8) echo "privilege violation";; 9) echo "trace";;
+    10) echo "line 1010 (A-line) instruction";; 11) echo "line 1111 (F-line) instruction";;
+    13) echo "coprocessor protocol violation";; 14) echo "format error";;
+    15) echo "uninitialized interrupt";; 24) echo "spurious interrupt";;
+    25|26|27|28|29|30|31) echo "level $(($1 - 24)) interrupt";;
+    32|33|34|35|36|37|38|39|40|41|42|43|44|45|46|47) echo "TRAP #$(($1 - 32))";;
+    48) echo "FPU branch or set on unordered condition";; 49) echo "FPU inexact result";;
+    50) echo "FPU divide by zero";; 51) echo "FPU underflow";; 52) echo "FPU operand error";;
+    53) echo "FPU overflow";; 54) echo "FPU signaling NaN";; 55) echo "FPU unimplemented data type";;
+    56) echo "MMU configuration error";; 57) echo "MMU illegal operation";;
+    58) echo "MMU access level violation";;
+    *) return 1;;
+    esac
+}
+
+# Linux signal numbers (m68k uses the common numbering)
+signal_name() {
+    case $1 in
+    1) echo "hang-up (SIGHUP)";; 2) echo "interrupt (SIGINT)";; 3) echo "quit (SIGQUIT)";;
+    4) echo "illegal instruction (SIGILL)";; 5) echo "trace/breakpoint trap (SIGTRAP)";;
+    6) echo "abort (SIGABRT)";; 7) echo "bus error (SIGBUS)";;
+    8) echo "floating point exception (SIGFPE)";; 9) echo "killed (SIGKILL)";;
+    10) echo "user signal 1 (SIGUSR1)";; 11) echo "segmentation fault (SIGSEGV)";;
+    12) echo "user signal 2 (SIGUSR2)";; 13) echo "broken pipe (SIGPIPE)";;
+    14) echo "alarm (SIGALRM)";; 15) echo "stopped (SIGTERM)";;
+    24) echo "CPU time limit exceeded (SIGXCPU)";; 25) echo "file size limit exceeded (SIGXFSZ)";;
+    31) echo "stopped by the sandbox: a refused system call (SIGSYS, seccomp)";;
+    *) echo "signal $1";;
+    esac
+}
+
+# The kernel's OOM killer killed PID
+oom_killed() {
+    case $pid in ''|*[!0-9]*) return 1;; esac
+    if [ -n "${MACBOX_CRASH_KMSG:-}" ]; then cat "$MACBOX_CRASH_KMSG" 2>/dev/null
+    else dmesg 2>/dev/null; fi |
+        grep -Eq "(Killed process $pid \(|oom-kill:.*,pid=$pid,)"
+}
+
+at_pc() { pc=$(field pc) && printf ' at %s' "$pc"; }
+
+case $st in
+0|80) exit 1;;
+1) echo "the Mac could not start (preferences, ROM, memory or devices)";;
+3)
+    if crash_line signal && sig=$(field sig 'SEGV|BUS'); then
+        [ "$sig" = BUS ] && what="bus error (SIGBUS)" || what="segmentation fault (SIGSEGV)"
+        if [ "$(field sent 1)" = 1 ]; then echo "$what sent by another process"; exit 0; fi
+        where=$(field in 'mac|host')
+        [ "$where" = host ] && where=" in macbox itself" || where=" in Mac code"
+        addr=$(field addr) && addr=", address $addr"
+        echo "$what$where$(at_pc)${addr:-}"
+    else
+        echo "segmentation fault or bus error (SIGSEGV or SIGBUS)"
+    fi;;
+4) crash_line signal && [ "$(field sig ABRT)" = ABRT ] && echo "abort (SIGABRT)$(at_pc)" || echo "abort (SIGABRT)";;
+5) echo "a MACBOX_BREAK breakpoint was reached (debugging)";;
+6) crash_line signal && [ "$(field sig TRAP)" = TRAP ] && echo "trace/breakpoint trap (SIGTRAP)$(at_pc)" ||
+       echo "trace/breakpoint trap (SIGTRAP)";;
+7)
+    if crash_line exception && v=$(field vector '[0-9]{1,3}'); then
+        name=$(vector_name "$v") || name="exception"
+        op=$(field opcode '[0-9a-f]{4}') && op=", instruction $op"
+        echo "$name (Mac exception vector $v) that Mac OS could not take$(at_pc)${op:-}"
+    elif crash_line signal && [ "$(field sig FPE)" = FPE ]; then
+        addr=$(field addr) && addr=", address $addr"
+        echo "floating point exception (SIGFPE)$(at_pc)${addr:-}"
+    else
+        echo "a Mac exception that Mac OS could not take"
+    fi;;
+8) echo "a fatal emulator error";;
+9) echo "the sandbox refused to start the Mac";;
+81) echo "a restart forced by the user";;
+82)
+    if crash_line syserr && id=$(field id '[0-9]{1,5}'); then
+        name=$(syserr_name "$id") && name=" ($name)"
+        echo "system error $id${name:-}$(at_pc)"
+    else
+        echo "a Mac OS system error"
+    fi;;
+137) if oom_killed; then echo "out of memory: Linux's OOM killer ended it (SIGKILL)"
+     else echo "killed (SIGKILL)"; fi;;
+*)
+    if [ "$st" -gt 128 ] && [ "$st" -lt 160 ]; then signal_name $((st - 128))
+    else echo "macbox exited with status $st"; fi;;
+esac
+exit 0

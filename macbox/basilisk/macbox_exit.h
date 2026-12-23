@@ -22,6 +22,8 @@ enum {
 					// again would only be refused again
 	MACBOX_EXIT_SHUTDOWN = 80,	// the Mac was shut down (Special > Shut Down)
 	MACBOX_EXIT_FORCED = 81,	// restart forced by the user (restart keys, "not responding" box)
+	MACBOX_EXIT_SYSERR = 82,	// app Mac: the startup application ended after a Mac
+					// system error (syserr_macbox.cpp; "unexpectedly quit")
 };
 
 // Leave with this status. QuitEmulator() means MACBOX_EXIT_FATAL: in

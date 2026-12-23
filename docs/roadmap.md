@@ -220,6 +220,14 @@ ttyS0/ttyS1; ttyS0 is the serial console during development).
 
 ## 5. Ideas tabled (not scheduled)
 
+### MacBox as an app on Intel Linux
+
+MacBox on x86-64 Linux, with Basilisk II's emulated 68k CPU and JIT in
+place of the native CPU, installed as a package on a desktop such as pearOS
+(KDE Plasma). Later: each Mac window as its own window with the Plasma
+global menu, a PCIe (Thunderbolt) card bridge, and Intel Mac OS X apps in
+a macOS VM. Design only: [intel.md](intel.md).
+
 ### A Linux-side Finder with the Toolbox look
 
 The [Linux Finder](desktop.md#linux-finder) now runs as a native desktop

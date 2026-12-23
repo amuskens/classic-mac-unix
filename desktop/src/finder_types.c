@@ -62,7 +62,7 @@ int find_movie_player(const char *name, const char creator[4])
 
 static int valid(const char *handler)
 {
-	return !strcmp(handler, "viewer") ||
+	return !strcmp(handler, "viewer") || !strcmp(handler, "preview") ||
 	       (!strncmp(handler, "profile/", 8) && route_app_ok(handler+8)) ||
 	       (!strncmp(handler, "app/", 4) && handler[4] != '.' && find_name_ok(handler+4));
 }
