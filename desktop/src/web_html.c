@@ -405,6 +405,7 @@ typedef struct {
 	int named_n, named_skip, named_most;
 	long named_held;
 	int scripts;		/* <script> and <noscript> elements */
+	int out_n;		/* elements the reader view left out, whatever they held */
 	int links_out;		/* links left out */
 	int headings;		/* headings, shown or not */
 } Parser;
@@ -457,6 +458,17 @@ static int attr_int(const Parser *P, const char *name)
 	while (i < a->vlen && isdigit(a->val[i]) && v < 100000) v = v * 10 + (a->val[i++] - '0');
 	if (i < a->vlen && a->val[i] == '%') return 0;
 	return v > 30000 ? 30000 : (int)v;
+}
+
+/* Is the width or height stated, in pixels, and three or less? What is
+ * given no size is not there to be seen. */
+static int attr_tiny(const Parser *P, const char *name)
+{
+	const Attr *a = attr(P, name);
+	int i = 0, v = 0;
+	if (!a) return 0;
+	while (i < a->vlen && isdigit(a->val[i]) && v < 1000) v = v * 10 + (a->val[i++] - '0');
+	return i && v <= 3 && !(i < a->vlen && a->val[i] == '%');
 }
 
 static uint32_t attr_str(Parser *P, const char *name, int mac)
@@ -577,6 +589,21 @@ static void emit_str(Parser *P, const char *s)
 		if (*s == ' ') P->want_space = !P->line_start;
 		else emit(P, (unsigned char)*s);
 	}
+}
+
+/* The way into a frame, which is another page: a link that reads
+ * "[Frame]". Not for one that only counts readers (web_tracker), as for
+ * pictures. The mark is Expedition's word and none of the page's: in
+ * <noscript> it is not counted with what the page says there. */
+static void emit_frame(Parser *P, const char *src)
+{
+	WebDoc *d = P->d;
+	if (!strncasecmp(src, "about:", 6) || web_tracker(src) || !ROOM(d, d->links, d->n_links, d->cap_links)) return;
+	uint32_t said = P->noscript_n;
+	d->links[d->n_links] = pool_str(d, src, strlen(src));
+	P->st.link = d->n_links++;
+	emit_str(P, "[Frame]");
+	P->noscript_n = said;
 }
 
 /* A thing that stands in the line like a word. */
@@ -1379,6 +1406,7 @@ static int reader_out(Parser *P, int tag, unsigned flags, int hides)
 	style_of(P, tag, &node, &cs);
 	/* what is left out counts for something, though it has no words */
 	P->left_out += tag == T_IMG || tag == T_INPUT || tag == T_SELECT || tag == T_TEXTAREA || tag == T_BUTTON;
+	if (P->out_n < 1 << 30) P->out_n++;
 	P->headings += tag >= T_H1 && tag <= T_H6;
 	if (flags & TF_VOID || tag == T_INPUT) {
 		sibling(P, P->depth, &node);
@@ -1505,7 +1533,9 @@ static void start_tag(Parser *P, int tag)
 		return;
 	}
 	if (!hides) hides = unseen;
-	if (hides && !(flags & TF_VOID) && tag != T_IFRAME) {
+	/* (a frame is hidden for what is in it, but stands for a link to
+	 * itself unless the page hides it) */
+	if (hides && !(flags & TF_VOID) && (tag != T_IFRAME || unseen)) {
 		push(P, tag, &node, -2);
 		P->st.hidden = 1;
 		return;
@@ -1557,13 +1587,12 @@ static void start_tag(Parser *P, int tag)
 			break;
 		case T_IMG: do_image(P); break;
 		case T_FRAME:
-			if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0) && ROOM(d, d->links, d->n_links, d->cap_links)) {
+			if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0)) {
 				int32_t was = P->st.link;
-				d->links[d->n_links] = pool_str(d, buf, strlen(buf));
-				P->st.link = d->n_links++;
-				emit_str(P, "[Frame]");
+				int links = d->n_links;
+				emit_frame(P, buf);
 				P->st.link = was;
-				hard_break(P);
+				if (d->n_links != links) hard_break(P);
 			}
 			break;
 		}
@@ -1662,13 +1691,11 @@ static void start_tag(Parser *P, int tag)
 		P->st.hidden = 1;
 		break;
 	case T_IFRAME:
-		/* What the frame holds is another page: offer the way there. */
-		if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0) && strncasecmp(buf, "about:", 6) &&
-		    ROOM(d, d->links, d->n_links, d->cap_links)) {
-			d->links[d->n_links] = pool_str(d, buf, strlen(buf));
-			P->st.link = d->n_links++;
-			emit_str(P, "[Frame]");
-		}
+		/* What the frame holds is another page: offer the way there,
+		 * unless the frame is given no size. Such a one, like one the
+		 * page hides, is what a tag manager leaves for readers without
+		 * scripts, and holds nothing to read. */
+		if (attr_text(P, attr(P, "src"), buf, sizeof buf, 0) && !attr_tiny(P, "width") && !attr_tiny(P, "height")) emit_frame(P, buf);
 		P->st.hidden = 1;
 		break;
 	}
@@ -2025,8 +2052,10 @@ enum {
  * nothing else: no field, at most one picture, and either words in
  * <noscript> with little beside them, or nearly none at all and neither
  * a link, a picture nor a heading (a short answer such as "Thank you.
- * Your message was sent." or "404 Not Found" is a page of its own). Or a
- * short page says so in words. */
+ * Your message was sent." or "404 Not Found" is a page of its own). The
+ * words in <noscript> are the page's own: not the mark of a frame
+ * (emit_frame), and so not the hidden frame of a tag manager. Or a short
+ * page says so in words (web_wants_scripts). */
 static int scripted(const Parser *P)
 {
 	const WebDoc *d = P->d;
@@ -2037,9 +2066,11 @@ static int scripted(const Parser *P)
 	if (!d->n_controls && d->n_images < 2 && own < SCRIPT_BARE &&
 	    (ns || (own < SCRIPT_EMPTY && !d->n_images && !d->n_links && !P->links_out && !P->headings))) return 1;
 	if (all >= SCRIPT_SHORT || !P->text_n) return 0;
+	/* the page's words in lower case, a line for each block of it */
 	size_t k = 0;
 	for (int i = 0; i < d->n_items; i++) {
 		const WebItem *it = &d->items[i];
+		if (it->kind != WI_TEXT && it->kind != WI_MARK && k && text[k - 1] == ' ') text[k - 1] = '\n';
 		if (it->kind != WI_TEXT || it->text + it->len > d->pool_n) continue;
 		for (uint32_t j = 0; j < it->len && k + 2 < sizeof text; j++) text[k++] = (char)tolower((unsigned char)d->pool[it->text + j]);
 		text[k++] = ' ';
@@ -2226,6 +2257,13 @@ static int parse(WebDoc *d, const char *url, const char *type, const char *body,
 		if (P->left_out && ((long)P->text_n < READ_MIN || (long)P->text_n < all / (mode == 2 ? 10 : 4) ||
 				    (mode == 2 && plain < P->beside))) {
 			if (*skip >= 0) *skip = -2;	/* the numbers are another reading's */
+			return mode - 1;
+		}
+		/* Nor may it show nothing at all where it left an element out,
+		 * whatever that held: a frame, which is counted with neither
+		 * the text nor the pictures and fields. */
+		if (P->out_n && !P->text_n && !d->n_images && !d->n_controls) {
+			if (*skip >= 0) *skip = -2;
 			return mode - 1;
 		}
 	}

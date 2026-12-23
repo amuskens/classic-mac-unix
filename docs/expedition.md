@@ -161,6 +161,12 @@ left out, and in the end whole, if
   furniture (a single `<article>` that is a teaser next to the real text);
 - on a page without a main part, less than a quarter of the text is kept.
 
+A frame is counted with neither the text nor the pictures, so one more
+rule covers it: a view that would show no text, no picture and no field
+at all, where it left any element out, is not shown either, and the page
+is read again in the same way. Only a page with nothing in it comes out
+empty.
+
 The status line then says that the reader view would leave too little.
 Front pages that are lists of headlines (Hacker News, lite.cnn.com) are
 shown whole for this reason. It is a set of rules and not a judgement:
@@ -185,8 +191,10 @@ the reader view took as long as reading it whole (a Wikipedia article,
 8 ms either way), a news article a seventh longer for a quarter of the
 memory, and a front page that falls back a little more than twice as
 long. That shows the cost relative to an ordinary reading; it is not a
-measurement of a 68k Mac. Command-E does not fetch again the pictures
-that have come.
+measurement of a 68k Mac. Command-E does not fetch again a picture that
+both views show. A picture in what the reader view leaves out (a logo in
+the header, a picture in the footer) is let go when the view is turned
+on, and fetched again when it is turned off.
 
 **Pages that need scripts.** Expedition runs none, so what a page puts in
 `<noscript>` is shown as ordinary text. A page is taken to be built by
@@ -196,12 +204,29 @@ scripts only if it has `<script>` or `<noscript>`, and then if
   with fewer than 60 characters of text beside them; or
 - it has fewer than 20 characters of text and no link, picture, heading
   or field (an empty page, "Loading..."); or
-- it is shorter than 600 characters and names JavaScript with a word such
-  as enable, require or disabled (English only).
+- it is shorter than 600 characters and asks for JavaScript in so many
+  words (English only): the name, and in the same sentence no more than
+  14 characters before it enable, require, need, turn on, switch on,
+  activate or without, or no more than 14 after it disabled, enabled,
+  required, needed, not available or turned off ("Please enable cookies
+  and JavaScript", "JavaScript must be enabled"). The two words somewhere
+  on the page are not enough: "You need a text editor to write
+  JavaScript" asks for nothing.
 
-A short answer with a script that counts readers ("Thank you. Your
-message was sent.", a 404 page with a heading, a page with one picture) is
-a page of its own. A page built by scripts gets a notice at its top with
+What a tag manager or a counter leaves in `<noscript>` is none of the
+page's words. A frame there, as anywhere, is shown as the link
+**[Frame]** only if there is something in it to see: not one that the
+page hides, one whose stated width or height is three pixels or less, or
+one whose address the tracker tables name (Google Tag Manager's
+`ns.html`). The word [Frame] is Expedition's and is not counted as text
+in `<noscript>`, and a counting picture there is left out like any other.
+So a short answer with a script that counts readers ("Thank you. Your
+message was sent.", a 404 page with a heading, a page with one picture)
+is a page of its own, with or without such lines. The rules still go by
+what a page looks like: a page under 60 characters whose `<noscript>`
+holds any words of its own gets the notice, whatever the words say, and
+so does a short page that tells how to enable JavaScript elsewhere. A
+page built by scripts gets a notice at its top with
 the link **Read this page through FrogFind**, and the status line says
 "Built by scripts: Shift-Command-E reads this page through FrogFind."
 Shift-Command-E opens the page in view through FrogFind whatever it is.
@@ -255,7 +280,8 @@ written when Expedition should be confined and is not
 
 Whether pictures are on or off, a picture whose stated width or height is
 three pixels or less is not fetched, nor is one that the `tracker_hosts`
-and `tracker_names` tables of `desktop/src/web_reader.c` name: a picture
+and `tracker_names` tables of `desktop/src/web_reader.c` name (a frame
+with such an address gets no [Frame] link either): a picture
 on one of a dozen hosts or a name under them (Google Analytics and Tag
 Manager, DoubleClick, Google's ad server, `facebook.com/tr`, Scorecard
 Research, Quantserve, WordPress.com statistics, Bing, Twitter and LinkedIn
@@ -898,7 +924,9 @@ scripts): what the reader view keeps and leaves out, its fall back to the
 whole page, the view as a state of the window (a link, Back, the home
 page, a typed field, also where the view shows fewer fields), the notice
 on pages built by scripts, its link and the status line, short pages that
-get no notice, that nothing goes to FrogFind without a click or the key,
+get no notice (with a tag manager's hidden frame or a counting picture in
+`<noscript>`, and with sentences that only mention JavaScript), frames
+that get no link, that nothing goes to FrogFind without a click or the key,
 FrogFind's address for pages over HTTP and HTTPS, with a name and
 password, and for hosts it is not told of, pictures off with one fetched
 by a click and a linked one, that Command-E fetches no picture again, the
@@ -908,7 +936,8 @@ and damaged (200 rounds a page). Short pages in the test itself check the
 rules that keep the view from losing the text: teasers and comments in
 `<article>`, names with a topic in them, a frame named for its side bar,
 titles in headers and linked headlines, a form and a link around the main
-part, and the page's colours. It writes pictures of the window to
+part, the page's colours, and pages of which the view would show nothing
+(a frame in a menu, beside an empty main part). It writes pictures of the window to
 `desktop/obj/shots`.
 
 The redirect rule of the helper is not in these tests: the helper needs

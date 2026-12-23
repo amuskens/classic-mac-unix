@@ -107,17 +107,48 @@ int web_furniture(const char *names, size_t n)
 
 /* ------------------------------------------------------------ scripts */
 
-/* A short page that names JavaScript with one of these says that it is
- * of no use without it. */
-static const char *const asks[] = {
-	"enable", "disabled", "require", "not available", "turn on", "switch on", "activate", "need", "without javascript"
-};
+/* A short page asks for scripts if it names JavaScript in the same
+ * sentence as, and no more than SCRIPT_NEAR characters from, one of
+ * these: what the reader is to do before the name ("enable JavaScript",
+ * "requires JavaScript", "without JavaScript"), or how things stand after
+ * it ("JavaScript is disabled", "JavaScript must be enabled"). The two
+ * words anywhere on the page say too little: "You need a text editor to
+ * write JavaScript" asks for nothing. A word matches where it begins, so
+ * "need" is also "needs". */
+enum { SCRIPT_NEAR = 14 };
+static const char *const ask_before[] = { "enable", "enabling", "require", "need", "turn on", "switch on", "activate", "without" };
+static const char *const ask_after[] = { "disabled", "not available", "unavailable", "required", "enabled", "needed", "turned off",
+					 "switched off" };
+
+static int sentence_end(char c) { return c == '.' || c == '!' || c == '?' || c == '\n'; }
 
 int web_wants_scripts(const char *text)
 {
-	if (!strstr(text, "javascript")) return 0;
-	for (size_t i = 0; i < sizeof asks / sizeof asks[0]; i++)
-		if (strstr(text, asks[i])) return 1;
+	static const char name[] = "javascript";
+	size_t len = strlen(text), n = sizeof name - 1;
+	for (const char *p = text; (p = strstr(p, name)); p += n) {
+		size_t at = (size_t)(p - text), end = at + n, from = at, to = end;
+		/* the sentence, as far as a word in reach can begin or end */
+		while (from > 0 && at - from < SCRIPT_NEAR + 16 && !sentence_end(text[from - 1])) from--;
+		while (to < len && to - end < SCRIPT_NEAR + 16 && !sentence_end(text[to])) to++;
+		/* before the name: the word, the letters it goes on in
+		 * ("requires"), and no more than SCRIPT_NEAR characters */
+		for (size_t w = 0; w < sizeof ask_before / sizeof ask_before[0]; w++) {
+			size_t wn = strlen(ask_before[w]);
+			for (size_t i = from; i + wn <= at; i++) {
+				if (memcmp(text + i, ask_before[w], wn) || (i > 0 && isalpha((unsigned char)text[i - 1]))) continue;
+				size_t e = i + wn;
+				while (e < at && isalpha((unsigned char)text[e])) e++;
+				if (at - e <= SCRIPT_NEAR) return 1;
+			}
+		}
+		/* after it: the word begins within reach */
+		for (size_t w = 0; w < sizeof ask_after / sizeof ask_after[0]; w++) {
+			size_t wn = strlen(ask_after[w]);
+			for (size_t i = end; i + wn <= to && i - end <= SCRIPT_NEAR; i++)
+				if (!memcmp(text + i, ask_after[w], wn) && !isalpha((unsigned char)text[i - 1])) return 1;
+		}
+	}
 	return 0;
 }
 

@@ -1120,6 +1120,31 @@ static void test_reader(const char *pages)
 	web_parse(&d, "http://example.test/aside", "text/html", aside, sizeof aside - 1, 1 << 20, &ws);
 	CHECK(d.reader == 2 && has(&d, "own words") && has(&d, "teaser"), "an article in a side bar is no main part: %d, %s", d.reader, all_text(&d));
 	web_doc_free(&d);
+	/* The view is never empty while the page has something. A frame that
+	 * is left out is not counted as text, pictures and fields are, so
+	 * only the empty view itself tells: in a menu, beside an empty main
+	 * part, and in a side bar by its name. */
+	static const struct { const char *page; int reader; } empties[] = {
+		{ "<nav><iframe src=/map.html></iframe></nav>", 2 },
+		{ "<main></main><iframe src=/map.html></iframe>", 1 },
+		{ "<div id=sidebar><iframe src=/map.html></iframe></div>", 2 },
+		{ "<main><nav><iframe src=/map.html></iframe></nav></main>", 2 },
+		{ "<nav><hr><br></nav><aside><iframe src=/map.html></iframe></aside><hr>", 2 },
+	};
+	for (unsigned i = 0; i < sizeof empties / sizeof empties[0]; i++) {
+		web_parse(&d, "http://example.test/empty", "text/html", empties[i].page, strlen(empties[i].page), 1 << 20, &ws);
+		it = item_with(&d, "[Frame]");
+		CHECK(d.reader == empties[i].reader && it && it->link >= 0 && !strcmp(web_str(&d, d.links[it->link]), "/map.html"),
+		      "a view with nothing in it falls back: %d, \"%s\" from %s", d.reader, all_text(&d), empties[i].page);
+		web_doc_free(&d);
+	}
+	/* a page with nothing at all is its own view, read once */
+	static const char *const nothing[] = { "", "<html><body></body></html>", "<main></main>", "<div id=app></div>" };
+	for (unsigned i = 0; i < sizeof nothing / sizeof nothing[0]; i++) {
+		web_parse(&d, "http://example.test/nothing", "text/html", nothing[i], strlen(nothing[i]), 1 << 20, &ws);
+		CHECK(d.reader == 1 && !d.n_items, "an empty page is no failure of the view: %d, %s", d.reader, nothing[i]);
+		web_doc_free(&d);
+	}
 	/* a short page with nothing to leave out is its own reader view */
 	static const char brief[] = "<h1>Brief</h1><p>Only this.</p>";
 	web_parse(&d, "http://example.test/brief", "text/html", brief, sizeof brief - 1, 1 << 20, &ws);
@@ -1164,6 +1189,9 @@ static void test_reader(const char *pages)
 	CHECK(!d.scripted, "no notice on FrogFind's own pages");
 	web_doc_free(&d);
 	free(body);
+	/* Google Tag Manager's lines for a reader without scripts, as it gives them out */
+#define GTM "<noscript><iframe src=\"https://www.googletagmanager.com/ns.html?id=GTM-AB12\" height=\"0\" width=\"0\" " \
+	    "style=\"display:none;visibility:hidden\"></iframe></noscript>"
 	static const struct { const char *page; int scripted; } cases[] = {
 		{ "<div id=app></div><script src=a.js></script>", 1 },
 		{ "<div id=app>Loading...</div><script>var a = '<p>not text</p>';</script>", 1 },
@@ -1186,12 +1214,66 @@ static void test_reader(const char *pages)
 		{ "<form action=/in>Name <input name=n></form><script src=a.js></script>", 0 },
 		{ "<p>A short page of its own words, which says all it has to say in a line or two and needs nothing more.</p><script src=a.js></script>", 0 },
 		{ "<p>JavaScript is a language for scripts in pages.</p>", 0 },
+		/* What a tag manager leaves in <noscript> for readers without
+		 * scripts is a frame or a picture that nobody is to see: it
+		 * is no word of the page's, and a short answer with it is
+		 * still a page of its own. */
+		{ "<p>Thank you. Your message was sent.</p><script>(function(w,d,s,l,i){w[l]=w[l]||[];})(window,document,'script','dataLayer','GTM-AB12');</script>" GTM, 0 },
+		{ "<h1>Thanks</h1><p>Your message was sent. <a href=/>Back to the start</a></p><script src=gtm.js></script>" GTM, 0 },
+		{ "<h1>404 Not Found</h1>" GTM, 0 },
+		{ "<p>Thank you. Your message was sent.</p><script src=fb.js></script><noscript><img height=\"1\" width=\"1\" "
+		  "style=\"display:none\" src=\"https://www.facebook.com/tr?id=1&ev=PageView&noscript=1\"/></noscript>", 0 },
+		/* the same from a service the tables do not know: hidden, or of no size */
+		{ "<p>Thank you. Your message was sent.</p><script src=t.js></script><noscript><iframe src=\"https://tags.example.net/ns.html\" "
+		  "height=\"0\" width=\"0\" style=\"display:none;visibility:hidden\"></iframe></noscript>", 0 },
+		{ "<p>Thank you. Your message was sent.</p><script src=t.js></script><noscript><iframe src=\"https://tags.example.net/ns.html\" "
+		  "height=0 width=0></iframe></noscript>", 0 },
+		{ "<p>Thank you. Your message was sent.</p><script src=t.js></script><noscript><iframe hidden src=\"https://tags.example.net/ns.html\">"
+		  "</iframe></noscript>", 0 },
+		/* a frame for readers without scripts is a way on, not a page to be built */
+		{ "<p>Thank you. Your message was sent.</p><script src=t.js></script><noscript><iframe src=/plain.html></iframe></noscript>", 0 },
+		/* but a page that scripts were to build is one with the tag manager too */
+		{ "<div id=app></div><script src=a.js></script>" GTM, 1 },
+		{ GTM "<div id=root></div><noscript>You need to enable JavaScript to run this app.</noscript><script src=a.js></script>", 1 },
+		/* A script beside ordinary sentences that name JavaScript and,
+		 * somewhere else, a word such as need or enable: a page about
+		 * scripts, not one that asks for them. */
+		{ "<h1>JavaScript basics</h1><p>You need a text editor to write JavaScript.</p><script src=count.js></script>", 0 },
+		{ "<p>How do I enable dark mode? I write JavaScript all day.</p><script src=count.js></script>", 0 },
+		{ "<h1>Need help?</h1><p>Our JavaScript course starts in May.</p><script src=count.js></script>", 0 },
+		{ "<p>JavaScript basics you need to know before the course.</p><script src=count.js></script>", 0 },
+		{ "<p>Cookies are disabled in this example. The JavaScript below reads none.</p><script src=count.js></script>", 0 },
+		/* and the ways pages do ask */
+		{ "<p>This app requires JavaScript.</p><script src=a.js></script>", 1 },
+		{ "<p>JavaScript must be enabled to view this page.</p><script src=a.js></script>", 1 },
+		{ "<p>We're sorry but shop doesn't work properly without JavaScript enabled. Please enable it to continue.</p><script src=a.js></script>", 1 },
+		{ "<p>It looks like you have JavaScript disabled, or your browser does not know it.</p><script src=a.js></script>", 1 },
+		{ "<p>Please enable cookies and JavaScript to go on to the shop.</p><script src=a.js></script>", 1 },
+		{ "<p>Please turn on JavaScript and load the page again to see the map.</p><script src=a.js></script>", 1 },
 	};
 	for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
 		web_parse(&d, "https://example.org/", "text/html", cases[i].page, strlen(cases[i].page), 1 << 20, &off);
 		CHECK(d.scripted == cases[i].scripted, "built by scripts or not: %s", cases[i].page);
 		web_doc_free(&d);
 	}
+	/* A frame that only counts readers, or that nobody is to see, is no
+	 * way on either: no "[Frame]" for it, in <noscript> or out of it.
+	 * One that shows something keeps its link. */
+	static const char frames[] = "<p>Tide tables for the week.</p>" GTM
+				     "<iframe src=\"https://www.googletagmanager.com/ns.html?id=GTM-AB12\"></iframe>"
+				     "<iframe src=/unseen.html style=\"display:none\"></iframe><iframe src=/nosize.html width=0 height=0></iframe>"
+				     "<iframe src=/hidden.html hidden></iframe><iframe src=/map.html width=300 height=200></iframe>"
+				     "<noscript><iframe src=/plain.html></iframe></noscript>";
+	web_parse(&d, "https://example.org/", "text/html", frames, sizeof frames - 1, 1 << 20, &off);
+	t = all_text(&d);
+	CHECK(d.n_links == 2 && !strcmp(web_str(&d, d.links[0]), "/map.html") && !strcmp(web_str(&d, d.links[1]), "/plain.html") &&
+	      !strcmp(t, "Tide tables for the week.|[Frame]|[Frame]|"), "only frames with something to see are offered: %d, %s", d.n_links, t);
+	web_doc_free(&d);
+	static const char frameset[] = "<frameset><frame src=menu.html><frame src=\"//stats.wp.com/frame.html\"></frameset>";
+	web_parse(&d, "https://example.org/", "text/html", frameset, sizeof frameset - 1, 1 << 20, &off);
+	CHECK(d.n_links == 1 && !strcmp(web_str(&d, d.links[0]), "menu.html"), "nor is a counting frame of a frameset: %d", d.n_links);
+	web_doc_free(&d);
+#undef GTM
 	char out[WEB_URL_MAX], tiny[40];
 	CHECK(!web_frogfind("http://a.example.com/b c?d=e&f#g", out, sizeof out) &&
 	      !strcmp(out, "http://frogfind.com/read?a=http%3A%2F%2Fa.example.com%2Fb%20c%3Fd%3De%26f"), "FrogFind's reader: %s", out);
