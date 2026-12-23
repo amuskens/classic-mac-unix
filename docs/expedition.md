@@ -721,27 +721,28 @@ checks that the helper and Expedition fetch nothing and say why, that
 ## Measured
 
 On 23 December 2026, QEMU Quadra 800 with 64 MB, 640x480 in 256 colours,
-Linux 6.18.68 with Landlock version 7: all 56 steps passed with
+Linux 6.18.68 with Landlock version 7, on the tree with main's decoder
+bounds checks and client library merged in: all 57 steps passed with
 `--online`, and all 10 with `--no-landlock`. The self-tests passed whole
 (67 lines for `deskweb`, 35 for the helper), with each layer alone, and
 against the desktop (41 lines). No system call was refused while
-browsing, and the desktop refused nothing to the seven Expeditions the
+browsing, and the desktop refused nothing to the eight Expeditions the
 test ran. `deskweb` used 1.8 MB of resident memory with the test page and
 its picture and 5.7 MB with the Wikipedia article "Mac (computer)" and
-its pictures; the starter showed 0.8 MB, nearly all of it pages it shares
+its pictures; the starter showed 0.9 MB, nearly all of it pages it shares
 with `deskweb`. With the page budget of this machine `deskweb` had 2.9 MB
 mapped and an address space limit of 30.9 MB; the starter 2.6 MB and
 18.6 MB. In the m68k `desk` the browser's code is about 118 KB, of which
 the confinement and its self-tests are 24 KB; the helper is 838 KB.
 
 What confining costs, in QEMU only: `deskweb` and its starter confined
-themselves in 11 ms and the helper in 1 ms; ten fetches of the test page
-by the helper took 0.19 s confined and 0.14 s with
-`EXPEDITION_NOSANDBOX=1`, one run each (an earlier run of the same code
-gave 8 ms, 0.18 s and 0.17 s: the emulator's clock is coarse). Every system call of a confined
-process also runs its filter, or is answered from the kernel's cache for
-calls that are simply allowed ([sandbox.md](sandbox.md) 2.3); that cost
-was not measured apart.
+themselves in 18 ms and the helper in 2 ms; ten fetches of the test page
+by the helper took 0.16 s confined and 0.12 s with
+`EXPEDITION_NOSANDBOX=1`, one run each (earlier runs gave 11 ms, 1 ms,
+0.19 s and 0.14 s, and 8 ms, 0.18 s and 0.17 s: the emulator's clock is
+coarse). Every system call of a confined process also runs its filter,
+or is answered from the kernel's cache for calls that are simply allowed
+([sandbox.md](sandbox.md) 2.3); that cost was not measured apart.
 
 QEMU is far faster than a real 68k Mac: these runs say nothing about how
 long confining, a TLS handshake or a JPEG takes on a 68030. Expedition
