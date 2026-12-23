@@ -60,11 +60,15 @@ static int read_strike(int fd, Strike *s, long offset, unsigned size)
 	}
 	return 1;
 }
+/* Host tests and tools may point these at local copies. */
+#ifndef DESK_ROM_PATH
+#define DESK_ROM_PATH "/etc/macbox/ROM"
+#endif
 #include "rom_controls.h"
 static void load_fonts(void)
 {
-	rom_fonts = have_arrows = have_toggles = 0;
-	int fd = open("/etc/macbox/ROM", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	rom_fonts = have_arrows = have_toggles = have_sbar = 0;
+	int fd = open(DESK_ROM_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return;
 	uint8_t id[4];
@@ -130,6 +134,7 @@ void palette_init(void)
 	C_FACE3 = palette_nearest(0x33, 0x66, 0x99);
 	C_BAR = palette_nearest(0x66, 0x66, 0xcc);
 	C_SELECT = C_BLACK;
+	sb_index();
 }
 
 static int color_distance(int i, int r, int g, int b)
@@ -661,11 +666,14 @@ void gfx_button(Surface *s, Rect r, const char *label, unsigned flags)
 	int x = (r.x0+r.x1-width)/2;
 	s->clip = rect_isect(clip, rect_inset(r, 2));
 	gfx_text(s, x, (r.y0+r.y1)/2+4, label, down ? C_WHITE : ink, system);
-	if (dim && gfx_screen_bits == 1) {
-		Rect b = s->clip;
-		for (int y = b.y0; y < b.y1; y++)
-			for (int i = b.x0 + ((y+b.x0)&1); i < b.x1; i += 2)
-				s->pix[y*s->stride+i] = C_WHITE;
-	}
+	if (dim && gfx_screen_bits == 1) gfx_gray_out(s, s->clip);
 	s->clip = clip;
+}
+
+void gfx_gray_out(Surface *s, Rect r)
+{
+	r = rect_isect(r, s->clip);
+	for (int y = r.y0; y < r.y1; y++)
+		for (int i = r.x0 + ((y+r.x0)&1); i < r.x1; i += 2)
+			s->pix[y*s->stride+i] = C_WHITE;
 }

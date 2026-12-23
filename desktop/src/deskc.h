@@ -44,6 +44,10 @@ void desk_edit(DeskWin *w, unsigned mask);
 int desk_copy_mac(DeskWin *w, const char *text, size_t n);
 int desk_copy_text(DeskWin *w, const char *text, size_t n);
 int desk_connect(DeskConn *c, const char *name);	/* 0 or -1 */
+/* Give up, for good, all but one framed window and the clipboard while it
+ * is in front (restrict.h): for a program that reads what strangers send,
+ * before it opens its window. 0 or -1. */
+int desk_restrict(DeskConn *c);
 DeskWin *desk_window(DeskConn *c, int w, int h, int x, int y, const char *title, int flags);
 void desk_damage(DeskWin *w, Rect r);
 void desk_set_title(DeskWin *w, const char *title);

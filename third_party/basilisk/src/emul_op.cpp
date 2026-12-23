@@ -494,6 +494,8 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 				extern uint32 MacboxVBLServices(void);
 				uint32 elapsed = MacboxTakeTicks();
 				uint32 vbls = MacboxVBLServices();
+				extern void TimerPeriods(uint32 periods);	// timer.cpp, the clock bound
+				TimerPeriods(elapsed);
 #else
 				ClearInterruptFlag(INTFLAG_60HZ);
 				uint32 elapsed = 1, vbls = 1;

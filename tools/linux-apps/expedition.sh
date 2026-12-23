@@ -8,7 +8,11 @@ key=$(cat "$dir/git.sh" "$CC" "$WORK/musl-1.2.5-m68k/lib/libc.a" | sha256sum | c
 base="$WORK/apps/git-$key"
 test -f "$base/done"
 cd "$base"
-"$CC" $CFLAGS -Wall -I"$base/curl-8.23.0/include" -o expedition-fetch.debug "$dir/../expedition/fetch.c" $LDFLAGS \
+# With the desktop's confinement code (docs/expedition.md, "Confinement"):
+# the helper shuts itself in before it reaches the network.
+desk="$dir/../../desktop/src"
+"$CC" $CFLAGS -Wall -I"$base/curl-8.23.0/include" -I"$desk" -o expedition-fetch.debug "$dir/../expedition/fetch.c" \
+    "$desk/confine.c" $LDFLAGS \
     "$base/curl-8.23.0/lib/.libs/libcurl.a" -L"$base/tls/lib" -lmbedtls -lmbedx509 -lmbedcrypto -lz
 file expedition-fetch.debug | grep 'statically linked'
 m68k-linux-gnu-strip -o expedition-fetch expedition-fetch.debug

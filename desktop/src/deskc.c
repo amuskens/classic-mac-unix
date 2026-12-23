@@ -215,6 +215,12 @@ int desk_connect(DeskConn *c, const char *name)
 	return 0;
 }
 
+int desk_restrict(DeskConn *c)
+{
+	struct desk_hdr m = { DESK_RESTRICT, sizeof m, 0 };
+	return send(c->fd, &m, sizeof m, MSG_NOSIGNAL) == sizeof m ? 0 : -1;
+}
+
 DeskWin *desk_window(DeskConn *c, int w, int h, int x, int y, const char *title, int flags)
 {
 	struct desk_new_window m;

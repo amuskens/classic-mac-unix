@@ -12,10 +12,28 @@
  *
  * Not supported: arithmetic coding, lossless and hierarchical modes, 12-bit
  * samples. Integer arithmetic only.
+ *
+ * Work is bounded by the picture and by the file, not by what the file
+ * asks for. A scan ends when its data has run out (64 bytes of nothing),
+ * and a restart marker that is not there does not start that count again.
+ * What costs a file nothing is a run of blocks with nothing more in them,
+ * two bytes for 32767 blocks, so the blocks that all the scans together
+ * decode or pass over are counted. Any file may have JPEG_FREE times the
+ * picture's blocks, and JPEG_PER_BYTE blocks more for each of its bytes,
+ * but never more than JPEG_PASSES times the blocks. A real progressive
+ * picture's ten scans are five or six times its blocks, and its first
+ * scan alone takes a bit for each block, also when the picture is one
+ * flat colour: that is eight times the blocks from its bytes. Past the
+ * count the scans that were read are shown, as a damaged picture. A
+ * block passed over in such a run costs one test: the store keeps where
+ * each block's last coefficient is.
  */
 #include <stdlib.h>
 #include <string.h>
+#include "bounds.h"
 #include "pic.h"
+
+enum { JPEG_PASSES = 32, JPEG_FREE = 2, JPEG_PER_BYTE = 64 };
 
 typedef struct {
 	uint8_t vals[256];
@@ -30,6 +48,7 @@ typedef struct {
 	int rw, rh;		/* blocks that hold picture */
 	int pred;
 	int16_t *coef;		/* buffered: bw * bh blocks, natural order */
+	uint8_t *last;		/* buffered: no AC coefficient of a block is set above this zigzag index */
 	uint8_t *line;		/* samples of one MCU row */
 	int lw;
 } Comp;
@@ -44,6 +63,7 @@ typedef struct {
 	Comp comp[4];
 	int ncomp, w, h, hmax, vmax, mcux, mcuy;
 	int progressive, restart, adobe, transform, turn;
+	uint32_t work;		/* blocks that may still be decoded */
 	int ss, se, ah, al, eobrun;
 	int bs;			/* samples a block side after reduction */
 	int outw, outh;
@@ -281,7 +301,7 @@ static void block_dc(J *j, Comp *c, int16_t *blk)
 	blk[0] = c->pred * (1 << j->al);
 }
 
-static void block_ac(J *j, Comp *c, int16_t *blk)
+static void block_ac(J *j, Comp *c, int16_t *blk, uint8_t *last)
 {
 	const Codes *ac = &j->ac[c->ta];
 	int k = j->ss < 1 ? 1 : j->ss;
@@ -292,6 +312,7 @@ static void block_ac(J *j, Comp *c, int16_t *blk)
 			if (s) {
 				k += r;
 				if (k > 63) { j->bad = 1; return; }
+				if (k > *last) *last = k;
 				blk[zz[k++]] = extend(getbits(j, s), s) * (1 << j->al);
 			} else if (r < 15) {
 				j->eobrun = (1 << r) - 1;
@@ -321,12 +342,18 @@ static void block_ac(J *j, Comp *c, int16_t *blk)
 					if (getbits(j, 1) && !(*co & p1)) *co += *co >= 0 ? p1 : m1;
 				} else if (--r < 0) break;
 			}
-			if (val && k <= j->se) blk[zz[k]] = val;
+			if (val && k <= j->se) {
+				blk[zz[k]] = val;
+				if (k > *last) *last = k;
+			}
 			if (j->starved > 64) return;
 		}
 	}
 	if (j->eobrun > 0) {
-		for (; k <= j->se; k++) {
+		/* Only as far as the block has coefficients: a run over empty
+		 * blocks, which the file gets for nothing, is no work either. */
+		int end = j->se < *last ? j->se : *last;
+		for (; k <= end; k++) {
 			int16_t *co = blk + zz[k];
 			if (*co && getbits(j, 1) && !(*co & p1)) *co += *co >= 0 ? p1 : m1;
 		}
@@ -334,17 +361,21 @@ static void block_ac(J *j, Comp *c, int16_t *blk)
 	}
 }
 
-/* Between restart intervals: the bits end, a marker RSTn follows. */
+/* Between restart intervals: the bits end, a marker RSTn follows. Only
+ * a marker that is there shows that the data goes on: without one the
+ * count of missing bytes stands, or a restart after every block would
+ * decode a picture of any size from no data at all. */
 static void restart(J *j)
 {
 	j->bits = 0;
 	j->nbits = 0;
-	j->marker = j->starved = 0;
+	j->marker = 0;
 	j->eobrun = 0;
 	for (int i = 0; i < j->ncomp; i++) j->comp[i].pred = 0;
 	while (j->pos + 1 < j->n) {
 		if (j->d[j->pos] == 0xff && j->d[j->pos + 1] >= 0xd0 && j->d[j->pos + 1] <= 0xd7) {
 			j->pos += 2;
+			j->starved = 0;
 			return;
 		}
 		if (j->d[j->pos] == 0xff && j->d[j->pos + 1] != 0 && j->d[j->pos + 1] != 0xff) return;
@@ -456,10 +487,14 @@ static int scan_stream(J *j, PicSink *s)
 	uint8_t *row = malloc((size_t)j->outw * 3), *tmp = malloc((size_t)j->outw * 4);
 	int16_t blk[64];
 	int rc = row && tmp ? 0 : -1, count = 0;
+	uint32_t each = 0;	/* blocks in an MCU */
+	for (int i = 0; i < j->ncomp; i++) each += j->comp[i].h * j->comp[i].v;
 	for (int my = 0; my < j->mcuy && !rc; my++) {
 		for (int mx = 0; mx < j->mcux; mx++) {
 			if (j->restart && count && count % j->restart == 0) restart(j);
 			count++;
+			if (j->work < each) { rc = -1; break; }
+			j->work -= each;
 			for (int i = 0; i < j->ncomp; i++) {
 				Comp *c = &j->comp[i];
 				for (int by = 0; by < c->v; by++)
@@ -489,24 +524,32 @@ static int scan_buffered(J *j, const int *which, int ns)
 			for (int bx = 0; bx < c->rw; bx++) {
 				if (j->restart && count && count % j->restart == 0) restart(j);
 				count++;
-				int16_t *blk = c->coef + ((size_t)by * c->bw + bx) * 64;
+				if (!j->work) return -1;
+				j->work--;
+				size_t at = (size_t)by * c->bw + bx;
+				int16_t *blk = c->coef + at * 64;
 				if (!j->ss) block_dc(j, c, blk);
-				if (j->se) block_ac(j, c, blk);
+				if (j->se) block_ac(j, c, blk, c->last + at);
 				if (j->bad || j->starved > 64) return -1;
 			}
 		return 0;
 	}
+	uint32_t each = 0;
+	for (int i = 0; i < ns; i++) each += j->comp[which[i]].h * j->comp[which[i]].v;
 	for (int my = 0; my < j->mcuy; my++)
 		for (int mx = 0; mx < j->mcux; mx++) {
 			if (j->restart && count && count % j->restart == 0) restart(j);
 			count++;
+			if (j->work < each) return -1;
+			j->work -= each;
 			for (int i = 0; i < ns; i++) {
 				Comp *c = &j->comp[which[i]];
 				for (int by = 0; by < c->v; by++)
 					for (int bx = 0; bx < c->h; bx++) {
-						int16_t *blk = c->coef + ((size_t)(my * c->v + by) * c->bw + mx * c->h + bx) * 64;
+						size_t at = (size_t)(my * c->v + by) * c->bw + mx * c->h + bx;
+						int16_t *blk = c->coef + at * 64;
 						block_dc(j, c, blk);
-						if (j->se) block_ac(j, c, blk);
+						if (j->se) block_ac(j, c, blk, c->last + at);
 					}
 			}
 			if (j->bad || j->starved > 64) return -1;
@@ -574,9 +617,9 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 	j->d = d;
 	j->n = n;
 	j->transform = -1;
-	int rc = -1, buffered = 0, scans = 0;
+	int rc = -1, buffered = 0, scans = 0, cut = 0;
 	size_t pos = 2;
-	while (pos + 4 <= n) {
+	while (span_ok(pos, 4, n)) {
 		if (d[pos] != 0xff) { pos++; continue; }
 		unsigned m = d[pos + 1];
 		if (m == 0xff || m == 0) { pos++; continue; }
@@ -623,6 +666,12 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 				j->ncomp = 0;
 				goto done;
 			}
+			/* Before its size is reported, or anything is sized by it. */
+			if (j->w > PIC_MAX_SIDE || j->h > PIC_MAX_SIDE) {
+				s->err = "The picture's size is not valid.";
+				j->ncomp = 0;
+				goto done;
+			}
 			for (int i = 0; i < j->ncomp; i++) {
 				Comp *c = &j->comp[i];
 				c->id = p[6 + 3 * i];
@@ -636,13 +685,19 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 			}
 			j->mcux = (j->w + 8 * j->hmax - 1) / (8 * j->hmax);
 			j->mcuy = (j->h + 8 * j->vmax - 1) / (8 * j->vmax);
+			uint64_t blocks = 0;
 			for (int i = 0; i < j->ncomp; i++) {
 				Comp *c = &j->comp[i];
 				c->bw = j->mcux * c->h;
 				c->bh = j->mcuy * c->v;
 				c->rw = ((j->w * c->h + j->hmax - 1) / j->hmax + 7) / 8;
 				c->rh = ((j->h * c->v + j->vmax - 1) / j->vmax + 7) / 8;
+				blocks += (uint64_t)c->bw * c->bh;
 			}
+			uint64_t most = blocks * JPEG_PASSES, mine = blocks * JPEG_FREE + (uint64_t)n * JPEG_PER_BYTE;
+			if (mine < most) most = mine;
+			most += 4096;
+			j->work = most > UINT32_MAX ? UINT32_MAX : (uint32_t)most;
 			s->pic.turn = j->turn;
 			if (pic_size(s, j->w, j->h)) goto done;
 			if (j->transform < 0)
@@ -681,17 +736,19 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 				j->ah = j->al = 0;
 			} else if (j->ss && ns != 1) goto done;
 			if (!buffered) {
-				/* Every coefficient of the picture at once. */
-				size_t total = 0;
-				for (int i = 0; i < j->ncomp; i++) total += (size_t)j->comp[i].bw * j->comp[i].bh * 64 * sizeof(int16_t);
-				if (total > (size_t)s->max_bytes * 3 + (1 << 20)) {
+				/* Every coefficient of the picture at once: a sum that
+				 * does not fit 32 bits for a large picture. */
+				uint64_t total = 0;
+				for (int i = 0; i < j->ncomp; i++) total += (uint64_t)j->comp[i].bw * j->comp[i].bh * (64 * sizeof(int16_t) + 1);
+				if (total > allowance(s->max_bytes, 3)) {
 					s->err = "There is not enough memory to show this progressive JPEG picture.";
 					goto done;
 				}
 				for (int i = 0; i < j->ncomp; i++) {
 					Comp *c = &j->comp[i];
 					c->coef = calloc((size_t)c->bw * c->bh, 64 * sizeof(int16_t));
-					if (!c->coef) {
+					c->last = calloc((size_t)c->bw * c->bh, 1);
+					if (!c->coef || !c->last) {
 						s->err = "There is not enough memory to show this progressive JPEG picture.";
 						goto done;
 					}
@@ -699,15 +756,24 @@ int jpeg_decode(const uint8_t *d, size_t n, PicSink *s)
 				buffered = 1;
 			}
 			scans++;
-			/* A damaged scan still leaves the coarser ones to show. */
-			if (scan_buffered(j, which, ns)) break;
+			/* A scan that is damaged, cut short or past the work allowed
+			 * still leaves the coarser ones to show. */
+			if (scan_buffered(j, which, ns)) {
+				cut = 1;
+				break;
+			}
 			pos = j->pos;
 		}
 	}
-	if (buffered) rc = output_buffered(j, s);
+	if (buffered) {
+		rc = output_buffered(j, s);
+		/* Shown, and said to be damaged: it is not all of the picture. */
+		if (!rc && cut) rc = -1;
+	}
 done:
 	for (int i = 0; i < 4; i++) {
 		free(j->comp[i].coef);
+		free(j->comp[i].last);
 		free(j->comp[i].line);
 	}
 	free(j);

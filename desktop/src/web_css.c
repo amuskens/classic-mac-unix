@@ -53,7 +53,38 @@ typedef struct {
 	uint32_t name;		/* CP_VAR: the hash of --name */
 } CssDecl;
 
-enum { IMPORTS = 8, VALUE = 400, MAX_COMP = 8, NEST = 8, MATCH_WORK = 4000 };
+enum { IMPORTS = 8, VALUE = 400, MAX_COMP = 8, NEST = 8 };
+/* Compounds tested against elements: at most this many for one element,
+ * for all the rules about it, and for a whole page. Past the page's share
+ * only rules of one compound are tried (they cost one test each, and most
+ * of what hides things is such a rule); past twice that, none. A test of
+ * [a*=b] or [a~=b] counts for more, by the text it has to go through. */
+enum { MATCH_ELEMENT = 20000 };
+#define MATCH_PAGE 4000000L
+
+/* What encloses an element, as a filter: a bit or two for each tag, id
+ * and class among them. A rule that asks for an enclosing element whose
+ * tag, id or class is in none of them is turned down by this alone, and
+ * most rules that do not apply are of that kind. */
+enum { FILTER_WORDS = 16 };
+typedef struct { uint32_t w[FILTER_WORDS]; } Filter;
+
+static inline void filter_add(Filter *f, uint32_t h)
+{
+	h *= 0x9e3779b1u;
+	f->w[h >> 28] |= 1u << (h >> 23 & 31);
+	f->w[h >> 9 & 15] |= 1u << (h >> 4 & 31);
+}
+
+static inline int filter_has(const Filter *f, uint32_t h)
+{
+	h *= 0x9e3779b1u;
+	return (f->w[h >> 28] >> (h >> 23 & 31) & 1) && (f->w[h >> 9 & 15] >> (h >> 4 & 31) & 1);
+}
+
+/* Tags, ids and classes are hashed apart: a tag's number is small. */
+#define F_TAG(t) ((uint32_t)(t) + 0x51ed270bu)
+#define F_ID(i) ((uint32_t)(i) ^ 0x2545f491u)
 
 struct CssSheet {
 	char *url;
@@ -280,7 +311,8 @@ static const char *ident(const char *p, const char *end, char *out, int size, in
 
 /* -------------------------------------------------------------- values */
 
-/* A number at *pp, times 100. */
+/* A number at *pp, times 100. Its size stops at 10000000, so that the
+ * result fits a 32-bit long (m68k) with room for a difference of two. */
 static int num100(const char **pp, long *out)
 {
 	const char *p = *pp;
@@ -288,7 +320,7 @@ static int num100(const char **pp, long *out)
 	long v = 0, frac = 0, scale = 100;
 	if (*p == '+' || *p == '-') neg = *p++ == '-';
 	while (isdigit((unsigned char)*p)) {
-		if (v < 10000000) v = v * 10 + (*p - '0');
+		v = v < 1000000 ? v * 10 + (*p - '0') : 10000000;
 		p++;
 		digits++;
 	}
@@ -327,6 +359,10 @@ static int length(const char *v, int *px)
 	*px = 0;
 	while (isspace((unsigned char)*p)) p++;
 	if (!num100(&p, &n)) return K_BAD;
+	/* Past 30000px in every unit (an em is 16px), as the result is
+	 * clamped to: the products below then fit a 32-bit long. */
+	if (n > 3000100) n = 3000100;
+	if (n < -3000100) n = -3000100;
 	char unit[8];
 	int u = 0;
 	while (isalpha((unsigned char)*p) && u < 7) unit[u++] = (char)tolower((unsigned char)*p++);
@@ -396,7 +432,10 @@ static int args(const char *p, long *v, int *pct)
 	return n;
 }
 
-static int clamp255(long v) { return v < 0 ? 0 : v > 255 ? 255 : (int)v; }
+static long clampl(long v, long lo, long hi) { return v < lo ? lo : v > hi ? hi : v; }
+static int clamp255(long v) { return (int)clampl(v, 0, 255); }
+/* An alpha of rgb() or hsl(): 0.5 or 50%. */
+static int alpha(long x, int pct) { return pct ? (int)(clampl(x, 0, 10000) * 255 / 10000) : (int)(clampl(x, 0, 100) * 255 / 100); }
 
 /* A colour: a palette entry, CSS_TRANSPARENT, or -2 if it is none. A
  * colour that shows through is mixed with white, as it is mostly seen. */
@@ -425,17 +464,15 @@ static int color(const char *v)
 		int pct[4];
 		if (!p || args(p + 1, x, pct) < 3) return -2;
 		int c[3];
-		for (int i = 0; i < 3; i++) c[i] = clamp255(pct[i] ? x[i] * 255 / 10000 : x[i] / 100);
+		for (int i = 0; i < 3; i++) c[i] = clamp255(pct[i] ? clampl(x[i], 0, 10000) * 255 / 10000 : x[i] / 100);
 		r = c[0], g = c[1], b = c[2];
-		if (args(p + 1, x, pct) == 4) a = clamp255(pct[3] ? x[3] * 255 / 10000 : x[3] * 255 / 100);
+		if (args(p + 1, x, pct) == 4) a = alpha(x[3], pct[3]);
 	} else if (!strncasecmp(v, "hsl", 3)) {
 		const char *p = strchr(v, '(');
 		long x[4];
 		int pct[4];
 		if (!p || args(p + 1, x, pct) < 3) return -2;
-		long h = ((x[0] / 100) % 360 + 360) % 360, s = x[1] / 100, l = x[2] / 100;
-		if (s > 100) s = 100;
-		if (l > 100) l = 100;
+		long h = ((x[0] / 100) % 360 + 360) % 360, s = clampl(x[1] / 100, 0, 100), l = clampl(x[2] / 100, 0, 100);
 		long L = l * 255 / 100, C = (255 - labs(2 * L - 255)) * s / 100;
 		long X = C * (60 - labs(h % 120 - 60)) / 60, m = L - C / 2;
 		long rr, gg, bb;
@@ -448,7 +485,7 @@ static int color(const char *v)
 		default: rr = C, gg = 0, bb = X;
 		}
 		r = clamp255(rr + m), g = clamp255(gg + m), b = clamp255(bb + m);
-		if (args(p + 1, x, pct) == 4) a = clamp255(pct[3] ? x[3] * 255 / 10000 : x[3] * 255 / 100);
+		if (args(p + 1, x, pct) == 4) a = alpha(x[3], pct[3]);
 	} else {
 		char w[24];
 		int n = 0;
@@ -736,11 +773,11 @@ static void declaration(Rd *R, const char *name, char *v, int imp, Decls *D)
 		}
 		int prop = -1;
 		if (!strcmp(name, "background")) prop = CP_BG, flags |= F_BGSHORT;
+		else if (!strcmp(name, "background-color")) prop = CP_BG;
 		else
 			for (unsigned i = 0; i < sizeof props / sizeof props[0]; i++)
 				if (!strcmp(name, props[i].name)) prop = props[i].prop;
 		if (prop < 0 || prop == CP_DECO || prop == CP_LIST || prop == CP_CLIP) return;
-		if (!strcmp(name, "background-color")) prop = CP_BG;
 		add_decl(D, prop, 0, flags);
 		if (D->n > at && !(D->d[at].raw = str_add(R->s, v, strlen(v)))) D->n--;
 		return;
@@ -862,7 +899,7 @@ static void declarations(Rd *R, const char *p, const char *end, Decls *D)
 			if (*q == '/' && q + 1 < e && q[1] == '*') {
 				const char *z = skip(q, e);
 				q = z > q ? z : q + 1;
-				if (vn && val[vn - 1] != ' ') val[vn++] = ' ';
+				if (vn && vn < VALUE - 1 && val[vn - 1] != ' ') val[vn++] = ' ';
 				continue;
 			}
 			if (vn < VALUE - 1) val[vn++] = (char)(*q == '\n' || *q == '\t' || *q == '\r' ? ' ' : *q);
@@ -931,6 +968,13 @@ static int attr_sel(CssSheet *s, const char *p, const char *e, CssX *x)
 	return 1;
 }
 
+/* A number of an+b, kept within 32 bits whatever the size of a long. */
+static int nth_num(const char *q, char **z)
+{
+	long v = strtol(q, z, 10);
+	return (int)clampl(v, -2147483647L, 2147483647L);
+}
+
 /* an+b: odd, even, 3, 2n+1, -n+3 */
 static int nth(const char *p, const char *e, int *a, int *b)
 {
@@ -946,17 +990,17 @@ static int nth(const char *p, const char *e, int *a, int *b)
 	char *nn = strchr(t, 'n');
 	if (!nn) {
 		*a = 0;
-		*b = (int)strtol(t, &z, 10);
+		*b = nth_num(t, &z);
 		return !*z && z != t;
 	}
 	if (q == nn) *a = 1;
 	else if (nn - q == 1 && (*q == '+' || *q == '-')) *a = *q == '-' ? -1 : 1;
 	else {
-		*a = (int)strtol(q, &z, 10);
+		*a = nth_num(q, &z);
 		if (z != nn) return 0;
 	}
 	q = nn + 1;
-	*b = *q ? (int)strtol(q, &z, 10) : 0;
+	*b = *q ? nth_num(q, &z) : 0;
 	return !*q || !*z;
 }
 
@@ -1326,10 +1370,26 @@ static int media(const char *text, size_t n, int *lo, int *hi)
 
 static void rules(Rd *R, const char *p, const char *end);
 
-int css_media_ok(const char *text, int width)
+/* Narrow [*lo, *hi] to the widths at which a test for one between L and H
+ * (-1: no bound) comes out as it does at width. */
+static void narrow(int width, int L, int H, int *lo, int *hi)
 {
-	int lo, hi;
-	return media(text, strlen(text), &lo, &hi) && (lo < 0 || width >= lo) && (hi < 0 || width <= hi);
+	if (L >= 0) {
+		if (width >= L) *lo = *lo > L ? *lo : L;
+		else *hi = *hi < L - 1 ? *hi : L - 1;
+	}
+	if (H >= 0) {
+		if (width <= H) *hi = *hi < H ? *hi : H;
+		else *lo = *lo > H + 1 ? *lo : H + 1;
+	}
+}
+
+int css_media_ok(const char *text, int width, int *lo, int *hi)
+{
+	int L, H;
+	if (!media(text, strlen(text), &L, &H)) return 0;
+	if (lo && hi) narrow(width, L, H, lo, hi);
+	return (L < 0 || width >= L) && (H < 0 || width <= H);
 }
 
 static void at_rule(Rd *R, const char **pp, const char *end)
@@ -1480,7 +1540,7 @@ static int word_in(const char *raw, int rawn, const char *w, size_t wn)
 
 /* 1 if the part holds for the element, 0 if not, -1 if that cannot be
  * told (a value test on an element whose values are gone). */
-static int x_ok(const CssSheet *s, const CssX *x, const CssNode *n, const CssAttr *a, int na)
+static int x_ok(const CssSheet *s, const CssX *x, const CssNode *n, const CssAttr *a, int na, int *work)
 {
 	switch (x->kind) {
 	case X_TAG: return n->tag == x->a;
@@ -1490,10 +1550,13 @@ static int x_ok(const CssSheet *s, const CssX *x, const CssNode *n, const CssAtt
 	case X_NEVER: return 0;
 	case X_ALWAYS: return 1;
 	case X_NTH: {
+		/* i = A*k + B for some k >= 0. A and B are within 32 bits
+		 * but not their difference with i, which is done unsigned. */
 		int A = (int)x->a, B = (int)x->b, i = n->index;
 		if (!i) return -1;
 		if (!A) return i == B;
-		return (i - B) / A >= 0 && (i - B) % A == 0;
+		if (A > 0) return i >= B && ((uint32_t)i - (uint32_t)B) % (uint32_t)A == 0;
+		return B >= i && (uint32_t)(B - i) % (uint32_t)-A == 0;
 	}
 	}
 	if (!a) {
@@ -1510,6 +1573,8 @@ static int x_ok(const CssSheet *s, const CssX *x, const CssNode *n, const CssAtt
 		const char *v = s->str + x->b, *r = a[i].raw;
 		size_t vn = strlen(v);
 		int rn = a[i].rawn;
+		/* a search through the value is paid for by its size */
+		if (work && (x->op == ATTR_WORD || x->op == ATTR_SUB) && (*work -= (int)((long)rn * (long)(vn + 1) / 256)) < 0) return 0;
 		switch (x->op) {
 		case ATTR_PRE: return (size_t)rn >= vn && !strncasecmp(r, v, vn);
 		case ATTR_SUF: return (size_t)rn >= vn && !strncasecmp(r + rn - vn, v, vn);
@@ -1527,7 +1592,7 @@ static int x_ok(const CssSheet *s, const CssX *x, const CssNode *n, const CssAtt
 
 /* Does the compound hold for the element? a: its attributes, if it is
  * the one being styled. */
-static int comp_ok(const CssSheet *s, const CssComp *k, const CssNode *n, const CssAttr *a, int na)
+static int comp_ok(const CssSheet *s, const CssComp *k, const CssNode *n, const CssAttr *a, int na, int *work)
 {
 	if (k->tag && k->tag != n->tag) return 0;
 	if (k->id && k->id != n->id) return 0;
@@ -1537,7 +1602,7 @@ static int comp_ok(const CssSheet *s, const CssComp *k, const CssNode *n, const 
 	unsigned need = 0, got = 0;
 	for (int i = 0; i < k->nx; i++) {
 		const CssX *x = &s->x[k->x + i];
-		int r = x_ok(s, x, n, a, na);
+		int r = x_ok(s, x, n, a, na, work);
 		if (x->role == R_REQ && r != 1) return 0;
 		if (x->role == R_NOT && r != 0) return 0;
 		if (x->role == R_ANY) {
@@ -1545,7 +1610,15 @@ static int comp_ok(const CssSheet *s, const CssComp *k, const CssNode *n, const 
 			if (r == 1) got |= 1u << x->group;
 		}
 	}
+	/* out of work in the middle of a search: not a match, whatever :not() made of it */
+	if (work && *work < 0) return 0;
 	return need == got;
+}
+
+/* comp_ok, counted against *work: 0 once that is spent. */
+static int comp_paid(const CssSheet *s, const CssComp *k, const CssNode *n, int *work)
+{
+	return --*work >= 0 && comp_ok(s, k, n, NULL, 0, work);
 }
 
 /* S[k-1] matched the element at `level` of the tree (sib -1), or the
@@ -1553,22 +1626,30 @@ static int comp_ok(const CssSheet *s, const CssComp *k, const CssNode *n, const 
 static int outer_ok(const CssSheet *s, const CssComp *S, int k, int ncomp, const CssTree *t, int level, int sib, int *work)
 {
 	if (k >= ncomp) return 1;
-	if (--*work < 0) return 0;
 	switch (S[k - 1].comb) {
 	case COMB_CHILD:
-		return level > 0 && comp_ok(s, &S[k], &t->anc[level - 1], NULL, 0) && outer_ok(s, S, k + 1, ncomp, t, level - 1, -1, work);
-	case COMB_DESC:
-		for (int i = level - 1; i >= 0; i--)
-			if (comp_ok(s, &S[k], &t->anc[i], NULL, 0) && outer_ok(s, S, k + 1, ncomp, t, i, -1, work)) return 1;
+		return level > 0 && comp_paid(s, &S[k], &t->anc[level - 1], work) && outer_ok(s, S, k + 1, ncomp, t, level - 1, -1, work);
+	case COMB_DESC: {
+		/* With only descendant combinators left, an ancestor farther
+		 * out has fewer ancestors of its own to match the rest, so the
+		 * nearest that fits decides: no going back to the others. */
+		int nearest = 1;
+		for (int j = k; j < ncomp - 1; j++) nearest &= S[j].comb == COMB_DESC;
+		for (int i = level - 1; i >= 0 && *work > 0; i--)
+			if (comp_paid(s, &S[k], &t->anc[i], work)) {
+				if (outer_ok(s, S, k + 1, ncomp, t, i, -1, work)) return 1;
+				if (nearest) return 0;
+			}
 		return 0;
+	}
 	case COMB_ADJ: {
 		int j = sib + 1;
-		return t->prev && j < t->nprev[level] && comp_ok(s, &S[k], &t->prev[level][j], NULL, 0) &&
+		return t->prev && j < t->nprev[level] && comp_paid(s, &S[k], &t->prev[level][j], work) &&
 		       outer_ok(s, S, k + 1, ncomp, t, level, j, work);
 	}
 	case COMB_SIB:
-		for (int j = sib + 1; t->prev && j < t->nprev[level]; j++)
-			if (comp_ok(s, &S[k], &t->prev[level][j], NULL, 0) && outer_ok(s, S, k + 1, ncomp, t, level, j, work)) return 1;
+		for (int j = sib + 1; t->prev && j < t->nprev[level] && *work > 0; j++)
+			if (comp_paid(s, &S[k], &t->prev[level][j], work) && outer_ok(s, S, k + 1, ncomp, t, level, j, work)) return 1;
 		return 0;
 	}
 	return 0;
@@ -1604,8 +1685,23 @@ static int width_ok(const CssRule *r, int width)
 	return (r->min_w < 0 || width >= r->min_w) && (r->max_w < 0 || width <= r->max_w);
 }
 
+/* Could what encloses the element hold all that the rule asks of its
+ * enclosing elements? Compounds reached by + or ~ stand beside one of
+ * them and are not in the filter. */
+static int filter_ok(const Filter *f, const CssComp *S, int ncomp)
+{
+	for (int j = 1; j < ncomp; j++) {
+		if (S[j - 1].comb != COMB_DESC && S[j - 1].comb != COMB_CHILD) continue;
+		if (S[j].tag && !filter_has(f, F_TAG(S[j].tag))) return 0;
+		if (S[j].id && !filter_has(f, F_ID(S[j].id))) return 0;
+		for (int i = 0; i < S[j].ncls; i++)
+			if (!filter_has(f, S[j].cls[i])) return 0;
+	}
+	return 1;
+}
+
 static void lookup(const CssCascade *c, int use, uint32_t key, const CssNode *node, const CssAttr *attrs, int na,
-		   const CssTree *t, CssStyle *out)
+		   const CssTree *t, const Filter *f, int simple, CssStyle *out, int *work)
 {
 	const CssSheet *s = c->use[use];
 	int lo = 0, hi = s->n_rule;
@@ -1614,30 +1710,43 @@ static void lookup(const CssCascade *c, int use, uint32_t key, const CssNode *no
 		if (s->key[mid].key < key) lo = mid + 1;
 		else hi = mid;
 	}
-	for (int i = lo; i < s->n_rule && s->key[i].key == key; i++) {
+	for (int i = lo; i < s->n_rule && s->key[i].key == key && *work > 0; i++) {
 		const CssRule *r = &s->rule[s->key[i].rule];
 		const CssComp *S = &s->comp[r->comp];
-		int work = MATCH_WORK;
-		if (!width_ok(r, c->width) || !comp_ok(s, S, node, attrs, na) || !outer_ok(s, S, 1, r->ncomp, t, t->depth, -1, &work)) continue;
+		--*work;
+		if (r->ncomp > 1 && (simple || !filter_ok(f, S, r->ncomp))) continue;
+		if (!width_ok(r, c->width) || !comp_ok(s, S, node, attrs, na, work) || !outer_ok(s, S, 1, r->ncomp, t, t->depth, -1, work)) continue;
 		uint64_t order = (uint64_t)use << 20 | (s->key[i].rule & 0xfffff);
 		apply(c, s, &s->decl[r->decl], r->ndecl, (uint64_t)r->spec << 32 | order, out);
 	}
 }
 
-void css_match(const CssCascade *c, const CssNode *node, const CssAttr *attrs, int na, const CssTree *t, CssStyle *out)
+void css_match(CssCascade *c, const CssNode *node, const CssAttr *attrs, int na, const CssTree *t, CssStyle *out)
 {
+	if (c->spent >= 2 * MATCH_PAGE) return;
+	int simple = c->spent >= MATCH_PAGE, work = MATCH_ELEMENT, had = work;
+	Filter f;
+	memset(&f, 0, sizeof f);
+	if (!simple)
+		for (int i = 0; i < t->depth; i++) {
+			const CssNode *a = &t->anc[i];
+			filter_add(&f, F_TAG(a->tag));
+			if (a->id) filter_add(&f, F_ID(a->id));
+			for (int k = 0; k < a->ncls; k++) filter_add(&f, a->cls[k]);
+		}
 	for (int u = 0; u < c->n; u++) {
 		const CssSheet *s = c->use[u];
 		if (!s || !s->n_rule) continue;
-		if (node->id) lookup(c, u, 3u << 30 | (node->id & KEY_MASK), node, attrs, na, t, out);
+		if (node->id) lookup(c, u, 3u << 30 | (node->id & KEY_MASK), node, attrs, na, t, &f, simple, out, &work);
 		for (int i = 0; i < node->ncls; i++) {
 			int dup = 0;
 			for (int j = 0; j < i; j++) dup |= (node->cls[j] & KEY_MASK) == (node->cls[i] & KEY_MASK);
-			if (!dup) lookup(c, u, 2u << 30 | (node->cls[i] & KEY_MASK), node, attrs, na, t, out);
+			if (!dup) lookup(c, u, 2u << 30 | (node->cls[i] & KEY_MASK), node, attrs, na, t, &f, simple, out, &work);
 		}
-		lookup(c, u, 1u << 30 | node->tag, node, attrs, na, t, out);
-		lookup(c, u, 0, node, attrs, na, t, out);
+		lookup(c, u, 1u << 30 | node->tag, node, attrs, na, t, &f, simple, out, &work);
+		lookup(c, u, 0, node, attrs, na, t, &f, simple, out, &work);
 	}
+	c->spent += had - (work > 0 ? work : 0);
 }
 
 void css_inline(const CssCascade *c, const char *text, size_t n, CssStyle *out)
@@ -1667,6 +1776,7 @@ void css_cascade_ready(CssCascade *c)
 		if (!s) continue;
 		for (int i = 0; i < s->n_rule; i++) {
 			const CssRule *r = &s->rule[i];
+			if (r->min_w >= 0 || r->max_w >= 0) narrow(c->width, r->min_w, r->max_w, &c->width_lo, &c->width_hi);
 			if (!r->root || !width_ok(r, c->width)) continue;
 			for (int k = 0; k < r->ndecl; k++) {
 				const CssDecl *d = &s->decl[r->decl + k];

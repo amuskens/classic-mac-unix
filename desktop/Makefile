@@ -20,8 +20,11 @@ SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c
 PREVIEW  = preview.c doc.c pdf.c pdf_page.c pic.c pic_png.c pic_jpeg.c pic_formats.c inflate.c lzw.c
 SRCS    += $(PREVIEW) preview_app.c
 # Expedition, the web browser (docs/expedition.md)
-WEB      = web.c web_url.c web_html.c web_css.c web_layout.c
+WEB      = web.c web_url.c web_html.c web_css.c web_layout.c web_reader.c
 SRCS    += $(WEB) web_fetch.c web_app.c
+# Its confinement: Landlock and seccomp (confine.c), and what Expedition
+# allows itself (web_confine.c)
+SRCS    += confine.c web_confine.c
 # The client library, as the SDK ships it (docs/sdk.md). desk links the
 # same objects, so an application outside this tree runs the code that the
 # built-in clients run.
@@ -104,7 +107,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_web $(OBJ)/test_sdk
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_web $(OBJ)/test_sdk $(OBJ)/test_confine
 	$(OBJ)/test_printconf
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
@@ -125,22 +128,35 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_filedialog $(OBJ)/shots
 	$(OBJ)/test_grants
 	$(OBJ)/test_findindex
+	$(OBJ)/test_bounds
 	$(OBJ)/test_pic tests/pics $(OBJ)/shots
 	$(OBJ)/test_preview tests/pics $(OBJ)/shots
 	$(OBJ)/test_doc tests/docs $(OBJ)/shots
 	$(OBJ)/test_pdf tests/pdfs $(OBJ)/shots
 	$(OBJ)/test_alert $(OBJ)/shots
 	$(OBJ)/test_web tests/web tests/pics $(OBJ)/shots
+	$(OBJ)/test_confine
 	$(OBJ)/test_sdk
+# The system-call filter Expedition confines itself with, without a kernel
+$(OBJ)/test_confine: src/test_confine.c src/confine.c src/web_confine.c src/confine.h src/web_confine.h src/web_local.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_confine.c src/confine.c src/web_confine.c
 # The SDK's example, from the headers an application outside the tree sees
 SDKTEST  = src/test_sdk.c sdk/examples/hello/hello.c src/controls.c src/gfx.c src/prefs.c
 $(OBJ)/test_sdk: $(SDKTEST) sdk/desk/desk.h $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -DHELLO_TEST -Isdk -Isrc -o $@ $(SDKTEST)
-WEBTEST  = src/test_web.c $(WEB:%=src/%) $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+# test_web reads a file back by its address through web_fetch.c, which asks
+# the confinement what state it is in
+WEBTEST  = src/test_web.c $(WEB:%=src/%) src/web_fetch.c src/web_confine.c src/confine.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
 $(OBJ)/test_web: $(WEBTEST) $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ $(WEBTEST)
+# The decoders' offset and size checks, built with a 32-bit size type: the
+# other tests have the host's 64 bits and cannot see what wraps on a Mac.
+$(OBJ)/test_bounds: src/test_bounds.c src/bounds.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ src/test_bounds.c
 $(OBJ)/test_pdf: src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c
@@ -157,6 +173,8 @@ $(OBJ)/test_preview: src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
 .PHONY: test-preview-asan
 test-preview-asan:
 	@mkdir -p $(OBJ)/shots
+	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wextra -o $(OBJ)/test_bounds_asan src/test_bounds.c
+	$(OBJ)/test_bounds_asan
 	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_pic_asan src/test_pic.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
 	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_preview_asan src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c
 	$(OBJ)/test_pic_asan tests/pics $(OBJ)/shots
@@ -167,6 +185,30 @@ test-preview-asan:
 	$(OBJ)/test_pdf_asan tests/pdfs $(OBJ)/shots
 	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_web_asan $(WEBTEST)
 	$(OBJ)/test_web_asan tests/web tests/pics $(OBJ)/shots
+# The decoders' tests as a 32-bit program, with the sanitizers. Optional and
+# not part of "make test": it wants Emscripten (emcc) and node on the host,
+# which the build container does not have, and the container has nothing
+# that runs a 32-bit or an m68k program either. WebAssembly has the Macs'
+# 32-bit int, long, size_t and pointers, so a size that wraps there wraps
+# here; it is little-endian and aligns as the host does, so it is not a
+# test of the m68k build.
+EMCC    ?= emcc
+NODE    ?= node
+W32      = $(OBJ)/w32
+W32FLAGS = -g -O1 -fsanitize=address,undefined -DDESK_TEST32 -Wall -Wno-sign-compare \
+	-sNODERAWFS=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=1MB \
+	-sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=512MB -sMAXIMUM_MEMORY=4GB
+.PHONY: test32
+test32:
+	@mkdir -p $(W32)/shots
+	$(EMCC) $(W32FLAGS) -o $(W32)/test_bounds.js src/test_bounds.c
+	$(NODE) $(W32)/test_bounds.js
+	$(EMCC) $(W32FLAGS) -o $(W32)/test_pic.js src/test_pic.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+	$(NODE) $(W32)/test_pic.js tests/pics $(W32)/shots
+	$(EMCC) $(W32FLAGS) -o $(W32)/test_doc.js src/test_doc.c $(PREVIEW:%=src/%) src/gfx.c
+	$(NODE) $(W32)/test_doc.js tests/docs $(W32)/shots
+	$(EMCC) $(W32FLAGS) -o $(W32)/test_pdf.js src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c
+	$(NODE) $(W32)/test_pdf.js tests/pdfs $(W32)/shots
 $(OBJ)/test_startup: src/test_startup.c src/startup_media.c src/startup_media.h src/startup_disk.h src/finder_mac.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_startup.c src/startup_media.c

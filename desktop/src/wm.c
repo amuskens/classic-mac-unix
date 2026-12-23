@@ -1518,6 +1518,35 @@ static int energy_wake(void)
 }
 int wm_energy_level(void) { return energy.level; }
 
+/* Since when the window in front has had its picture on the screen, for a
+ * question that must have been seen before it is answered (filedialog.c).
+ * A window's picture is not there while its outline still zooms open,
+ * under the overview, a private panel or the startup picture, on a dark
+ * screen, or when another window is in front of it. No event tells a
+ * window that it is back from most of these, so the state is looked at
+ * instead: before each input event and each tick is acted on, after a
+ * tick's animations, and when wm_shown_since asks. Input, ticks and
+ * clients' requests are what change it, and the server's loop ticks after
+ * it has handled those, so a change is noticed in the turn of the loop
+ * that made it, and never counts from earlier than it happened. */
+static struct { int id; uint32_t since; } shown;
+static void shown_track(void)
+{
+	Win *w = wm_front();
+	int id = w && !w->shaded && w->id != motion.reveal_id && !overview && !private_panel && !startup &&
+		 energy.level < 2 ? w->id : 0;
+	if (id == shown.id) return;
+	shown.id = id;
+	shown.since = plat_now_ms();
+}
+int wm_shown_since(const Win *w, uint32_t *since)
+{
+	shown_track();
+	if (!w || shown.id != w->id) return 0;
+	*since = shown.since;
+	return 1;
+}
+
 static int update_menu_clock(uint32_t now);
 void wm_prefs_changed(unsigned groups)
 {
@@ -3259,6 +3288,7 @@ static void clamp_pointer(int *px, int *py)
 void wm_mouse_abs(int x, int y, uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	energy_wake();
 	if (magnified) return;
 	clamp_pointer(&x, &y);
@@ -3322,6 +3352,7 @@ static void pan_mac(Win *w, int down, uint32_t now)
 
 void wm_scroll(int lines, uint32_t now)
 {
+	shown_track();
 	if (energy_wake()) return;
 	if (force_active) { force_event(DESK_EV_SCROLL, 0, lines, 0); return; }
 	if (!lines || startup || private_panel || overview || tracking != TR_NONE || open_menu >= 0)
@@ -3624,7 +3655,7 @@ static int workspace_click(int hit)
 	Tile a = d.items[hit];
 	reveal = 0;
 	if (hit == d.launch) return 1;
-	if (hit == 0) {
+	if (hit == SLOT_FINDER) {
 		Win *folder = NULL;
 		for (int i = 0; i < wm_nwins; i++) {
 			Win *w = wm_wins[i];
@@ -3641,7 +3672,7 @@ static int workspace_click(int hit)
 			struct desk_event e = {.kind = DESK_EV_MENU, .code = F_HD};
 			plat_event(a.win, &e);
 		}
-	} else if (hit == 1) {
+	} else if (hit == SLOT_OVERVIEW) {
 		ov_open();
 		return 1;
 	} else if (hit == d.n - 1) {
@@ -3650,8 +3681,10 @@ static int workspace_click(int hit)
 	} else if (a.win) {
 		a.win->shaded = 0;
 		wm_select(a.win);
-	} else if (hit == 2)
+	} else if (hit == SLOT_TERMINAL)
 		plat_command(CMD_TERMINAL);
+	else if (hit == SLOT_BROWSER)
+		plat_command(CMD_BROWSER);
 	else if (a.pin >= 0) {
 		struct desk_event e = {.kind = DESK_EV_DOCK, .code = a.pin};
 		plat_event(desktop_window(), &e);
@@ -3784,6 +3817,7 @@ static void flash_step(uint32_t now)
 void wm_button(int button, int down, uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	/* A click that wakes the screen does nothing else, nor its release. */
 	if (energy_wake() && down) { energy.swallow_button = 1 + button; return; }
 	if (!down && energy.swallow_button == 1 + button) { energy.swallow_button = 0; return; }
@@ -4073,6 +4107,7 @@ static void magnify(void)
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	if (startup) return;
 	if (mods != key_mods) {
 		key_mods = mods;
@@ -4250,6 +4285,71 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
  */
 #define POLL_BAND 8
 
+/*
+ * The parts of the screen that one poll changed. A poll used to present
+ * the bounding rectangle of all its changes. On a screen that desk keeps
+ * in a shadow (1, 2 and 4 bits, docs/desktop.md) presenting converts every
+ * pixel of that rectangle, and a Mac that changes a few places far apart,
+ * such as a counter at the top and a dialog at the bottom, made desk
+ * convert all the unchanged rows in between: one poll on the SE/30 changed
+ * 6,096 pixels and presented 90,916. A poll now keeps a few rectangles,
+ * adds each changed row to the one it extends at little cost, and presents
+ * them one by one. The unattended display share (poll_interval) spaces
+ * polls further apart, so each gathers changes from more places, which
+ * made the waste larger (docs/known-issues.md).
+ */
+#define POLL_DAMAGE 6
+/* Pixels of unchanged area a merge may add: a few rows of a 512-pixel
+ * screen, so that the rows of one drawn shape stay one rectangle. */
+#define POLL_DAMAGE_SLACK 2048
+typedef struct { int n; Rect r[POLL_DAMAGE]; } PollDamage;
+static PollDamage poll_damage;
+
+static long rect_area(Rect r)
+{
+	return rect_empty(r) ? 0 : (long)(r.x1 - r.x0) * (r.y1 - r.y0);
+}
+
+/* Add a changed rectangle to the poll's list (and to the poll's bounds). */
+static void note_change(Rect *changed, Rect r)
+{
+	*changed = rect_union(*changed, r);
+	PollDamage *d = &poll_damage;
+	long add = rect_area(r), least = -1;
+	int best = -1;
+	for (int i = 0; i < d->n; i++) {
+		long grow = rect_area(rect_union(d->r[i], r)) - rect_area(d->r[i]) - add;
+		if (best < 0 || grow < least) { best = i; least = grow; }
+	}
+	if (best >= 0 && (least <= POLL_DAMAGE_SLACK || d->n == POLL_DAMAGE)) {
+		d->r[best] = rect_union(d->r[best], r);
+		/* A grown rectangle can now cover another: fold that in too. */
+		for (int i = 0; i < d->n; i++) {
+			if (i == best) continue;
+			Rect u = rect_union(d->r[best], d->r[i]);
+			if (rect_area(u) - rect_area(d->r[best]) - rect_area(d->r[i]) <= POLL_DAMAGE_SLACK) {
+				d->r[best] = u;
+				d->r[i] = d->r[--d->n];
+				if (best == d->n) best = i;
+				i = -1;
+			}
+		}
+		return;
+	}
+	d->r[d->n++] = r;
+}
+
+/* End a poll's drawing: present each of its changed rectangles. */
+static void screen_end_damage(Rect changed)
+{
+	if (screen_nest > 1 || poll_damage.n < 2) {
+		screen_end(changed);
+		return;
+	}
+	screen_end((Rect){0, 0, 0, 0});
+	for (int i = 0; i < poll_damage.n; i++) plat_present(poll_damage.r[i]);
+}
+
 /* An indexed Mac can keep drawing underneath the native arrow at a
  * palette edge. Refresh its saved background in place. Otherwise the
  * arrow disappears from physical VRAM for the duration of a slow poll. */
@@ -4274,7 +4374,7 @@ static int poll_cursor(Win *w, int y, int left, int end, Rect *changed)
 	}
 	if (updated) {
 		w->poll_rows++;
-		*changed = rect_union(*changed, (Rect){left, y, end, y+1});
+		note_change(changed, (Rect){left, y, end, y+1});
 	}
 	return updated;
 }
@@ -4292,7 +4392,7 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 	if (w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) {
 		if (!direct_row(w, y, x0, x1)) return 0;
 		w->poll_rows++;
-		*changed = rect_union(*changed, (Rect){ x0, y, x1, y + 1 });
+		note_change(changed, (Rect){ x0, y, x1, y + 1 });
 		return 1;
 	}
 	if (cur_drawn && y >= cur_rect.y0 && y < cur_rect.y1 &&
@@ -4316,7 +4416,7 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 		if (!sync_row(src, dst, n, &first, &last)) return 0;
 	} else if (!sync_mapped_row(src, dst, n, w->lut, &first, &last)) return 0;
 	w->poll_rows++;
-	*changed = rect_union(*changed, (Rect){ x0 + first, y, x0 + last + 1, y + 1 });
+	note_change(changed, (Rect){ x0 + first, y, x0 + last + 1, y + 1 });
 	return 1;
 }
 
@@ -4378,7 +4478,7 @@ static void bulk_rows(Win *w, Rect r, Rect *changed)
 	wm_screen->clip = screen_rect();
 	w->poll_rows += r.y1 - r.y0;
 	w->direct_rows += r.y1 - r.y0;
-	*changed = rect_union(*changed, r);
+	note_change(changed, r);
 }
 
 /* One visible span of a windowed Mac's written pages on an 8-bit frame
@@ -4485,7 +4585,7 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 				wm_screen->clip = screen_rect();
 				w->poll_rows += r.y1-r.y0;
 				w->direct_rows += r.y1-r.y0;
-				*changed = rect_union(*changed,r);
+				note_change(changed, r);
 			}
 		}
 	}
@@ -4615,6 +4715,7 @@ ready:
 	}
 	uint32_t t0 = plat_now_us();
 	Rect changed = { 0, 0, 0, 0 };
+	poll_damage.n = 0;
 	int resuming = w->resume_page != 0;
 	int count = resuming ? w->resume_count :
 	            w->dirty_pages ? visible_pages(w, w->page_map) : -1;
@@ -4687,7 +4788,7 @@ ready:
 		for (int k = 0; k < vis.n; k++)
 			poll_rect(w, vis.r[k], phase, 0, &changed);
 	}
-	screen_end(changed);
+	screen_end_damage(changed);
 done:
 	/* An isolated blink in a quiet document shouldn't restart frequent
 	 * scans of the whole screen. Consecutive changes still count as
@@ -4913,6 +5014,7 @@ static int timeout(uint32_t now)
 void wm_tick(uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	if (direct_repaint) {
 		Win *w = direct_repaint;
 		direct_repaint = NULL;
@@ -4975,6 +5077,7 @@ void wm_tick(uint32_t now)
 			}
 		}
 	}
+	shown_track();	/* (a window has zoomed open, the overview has closed) */
 	if (sliding) {
 		Dock d;
 		dock_layout(&d);

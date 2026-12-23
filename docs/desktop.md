@@ -179,6 +179,10 @@ C structs, no parsing. The pixels never travel through the socket.
   never says where it drew). `DESK_WF_RAW`: input as raw evdev key codes and an
   absolute pointer position while the window is active, and no desktop cursor
   over it (the Mac draws its own). `DESK_WF_NOCLOSE`: no close box.
+  `DESK_WF_TERMINAL` and `DESK_WF_BROWSER` put the window under the Dock's
+  Terminal or Expedition tile, whatever its title. Each goes with
+  `DESK_WF_ZOOM`, with or without `DESK_WF_GROW`, and nothing else: with
+  any other flag the window is neither zoomable nor under the tile.
 * **Input routing.** Keys go to the front window. A click in a background
   window only brings it forward (System 7's first click). A click in the front
   window's content goes to its client, with moves until the button is
@@ -318,6 +322,19 @@ of the processor instead of 0.57. That would take it from 0.49 to about
 most about 5%. `DESK_DISPLAY_SHARE=N` sets the share in percent (0 or
 100 turns it off). `/etc/desk/no-display-share` turns it off. desk reads
 both at the same times as the quiet front switch.
+
+**Changed rectangles.** A poll used to present the bounding rectangle of
+everything it changed. On a screen that desk keeps in a shadow (1, 2 and
+4 bits, such as the SE/30's) presenting converts every pixel of that
+rectangle, so two small changes far apart made desk convert all the
+unchanged rows between them. In Snow one poll changed 6,096 pixels and
+presented 90,916. Spacing polls further apart, as the display share does,
+gathers changes from more places and makes this worse. A poll now keeps up
+to six rectangles (`note_change` in `wm.c`): each changed row joins the
+rectangle it extends with at most 2,048 pixels of unchanged area, or
+starts a new one, and each is presented on its own. The large-change count
+that ends quiet polling still uses the bounding rectangle, so when desk
+polls is unchanged.
 
 **Write-only copies.** On an 8-bit frame buffer the desktop draws into
 video memory itself (`wm_direct_fb`). On the 68040 that memory is mapped
@@ -775,8 +792,51 @@ side in `rtb_macbox.cpp` (`RtbDeskClip*`) and `video_desk.cpp`.
   **Edit > Show Clipboard** opens a window with the clipboard's text (the
   desktop's font is ASCII: other characters show as `?`), updated when the
   clipboard changes. Only clients with clipboard commands show them.
+* **A restricted client** (below) sets the clipboard under the Mac's
+  rule, and only one `TEXT` flavour (anything else gets
+  `EPROTONOSUPPORT`). It reads it with `CLIP_GET` only while its window is
+  in front and the user has pressed a key or a mouse button there since
+  it came to the front; otherwise it gets `EPERM`. It is not sent the
+  clipboard on activation.
 * `MACBOX_DESKTOP_CLIPBOARD=off` in macbox's environment keeps a Mac out
   of the shared clipboard.
+
+### Restricted clients
+
+The desktop runs as root and takes every client of the session's user at
+its word. A program that reads what strangers send can give most of that
+up: `DESK_RESTRICT` (a bare header; `desk_restrict()` in `deskc.c`) holds
+for the rest of the connection and cannot be taken back. Expedition sends
+it before it opens its window ([expedition.md](expedition.md),
+"Confinement"). The rules are in `desktop/src/restrict.h` (host test
+`test_clip.c`). After it the connection may:
+
+* open one window in its lifetime, with a frame and a title bar and only
+  the flags `ZOOM`, `GROW`, `TERMINAL` and `BROWSER` (the last two say
+  which Dock tile the window belongs to). So it has no raw input, no
+  polled buffer, no shape (an app Mac's frameless rectangles), no desktop
+  or Finder role, no Space of its own, and no second window that comes to
+  the front by itself;
+* send `DAMAGE`, `TITLE`, `EDIT` and `DESTROY` for that window;
+* use the clipboard as above.
+
+Every other message gets `ERROR` with `EPERM` and is logged: `OPEN`,
+`SELECT`, `SHAPE`, `PREVIEW`, `PALETTE`, `BOX_SETTINGS`, `BOX_ROUTE`, the
+panel, Dock and recent-item messages, the file dialog messages,
+`SYNC_WANT`, `DIRECT_STATE`, a second `HELLO`, and any type added later.
+The check is made on the message's type before anything else of it is
+read.
+
+A restricted client's own code sends none of these, so one that does has
+been taken over. After eight refused messages (`DESK_RESTRICT_REFUSALS`;
+a window it may not have counts too) the desktop answers the last one,
+closes the connection and removes the window, and logs that once. The log
+is in `/run`, which is memory, and without this a client could fill it.
+The clipboard's refusals do not count: they depend on timing (the window
+had just lost the front, too many sets in a second) and can meet a client
+that does nothing wrong. Of those the desktop logs the first five and
+then the 100th, the 1000th and so on, at most thirteen lines for one
+connection.
 
 ## 6. Monochrome and reduced palettes
 
@@ -1138,8 +1198,8 @@ Select a document and press **Command-I**. Choose **Open with** and
 **Save** to change the default for all files of the indicated type.
 Choose **Automatic** to clear that choice. Escape or Cancel leaves the
 previous choice in effect. The menu includes the native read-only Text
-Viewer and [Preview](preview.md), installed Mac applications and
-application aliases in Applications.
+Viewer, [Preview](preview.md) and [Expedition](expedition.md), installed
+Mac applications and application aliases in Applications.
 Some classic programs do not accept Open Documents Apple events.
 
 Finder stores choices in the user's `~/.finder-open` directory. A classic
@@ -1155,7 +1215,15 @@ Archives, disk images and applications retain their own launch actions.
   reports a missing player and lets you select another one in Get Info.
 * Shared text documents (`TEXT`, `.txt`, `.text`) normally use SimpleText.
   Pictures, word processor documents and PDFs that [Preview](preview.md)
-  can read open in Preview, whatever their size. Other small files open in Text Viewer, which shows the
+  can read open in Preview, whatever their size. Web pages (`.html` and
+  `.htm` files with no Mac type) open in [Expedition](expedition.md),
+  whatever their size; their kind is HTML document. Expedition is confined
+  and reads that file and, in most places, the folder it is in, but no
+  hidden file and nothing from the Trash
+  ([expedition.md](expedition.md), "Local files"). A Mac `TEXT` file stays
+  text whatever its name: a page saved on a classic Mac is usually MacRoman
+  with CR line ends, which Expedition does not read, so it opens like other
+  `TEXT` files. Other small files open in Text Viewer, which shows the
   first 16 KiB.
   Finder never executes a Linux file as a document handler.
 * Mac applications see files in **Mac** directly. A document from outside
@@ -1336,10 +1404,37 @@ normal and pressed) from the Quadra ROM's `CDEF 1` resource. It checks
 the resource header and bitmap checksum before using them. The checkboxes
 and radio buttons use a different approach because `CDEF 0` draws them
 with QuickDraw. A small System 7 program calls the Toolbox Control Manager
-to draw all eight combinations of type, value and pressed state. Linux
-reuses the resulting 260-byte file. It handles input, focus, labels,
-menus and list scrolling itself. No MacBox needs to run for these controls
-to work. Missing artwork falls back to native drawing.
+to draw all eight combinations of type, value and pressed state. It also
+draws six scroll bars, which System 7.5 draws in colour on an 8-bit
+screen, and the host keeps eleven 16×16 colour parts of them: the arrows
+normal, pressed and dimmed, the thumb, and the track when it can scroll,
+when there is nothing to scroll and when it is dimmed. Linux reuses the
+resulting 8,712-byte file; an older 260-byte file still gives the
+checkboxes and radio buttons. It handles input, focus, labels, menus and
+list scrolling itself. No MacBox needs to run for these controls to work.
+Missing artwork falls back to native drawing.
+
+The controls follow System 7.5 (`controls.c`, `gfx_sb_*` in
+`rom_controls.h`):
+
+- Titles of checkboxes, radio buttons and popup menus, popup items and
+  list rows are in the system font, Chicago, as the Control and List
+  Managers draw them. `UI_SMALL` asks for the small font.
+- The scroll bar of a list, a Finder window and the search window has
+  16-pixel arrows at both ends and a 16-pixel thumb. Its arrows dim only
+  when there is nothing to scroll. On a colour screen it uses the
+  captured parts. On a 1-bit screen, or without them, it is the
+  black-and-white System 7 bar: the ROM's arrows, a 50% gray track and
+  a white thumb. Platinum keeps its flat gray track, a proportional thumb
+  with a grip, and dims an arrow at the end already reached.
+- On a 1-bit screen a dimmed title is drawn in black and every other
+  pixel is cleared (`gfx_gray_out`), as System 7 grays text there. Its
+  box stays black. Colour screens use gray ink.
+
+To compare with System 7, a Retro68 program that draws the same controls
+with the Toolbox, run in System 7.5.3 under QEMU, is the reference. The
+desktop's code can draw them on the host with your ROM and capture by
+compiling `gfx.c` with `-DDESK_ROM_PATH=...` and `-DDESK_WIDGETS_PATH=...`.
 
 To generate this optional file locally, first build with `scripts/build.sh`
 using your own `images/quadra.rom` and `images/system753.dsk`. Install
@@ -1582,8 +1677,11 @@ Command-Option-D or F12 switches between always visible and the last
 hiding mode for the current session.
 
 Click Finder to raise a folder in this Space, restore a minimized folder,
-or open Everything when none are open. Window Overview and Terminal follow
-Finder.
+or open Everything when none are open. Window Overview, Terminal and
+[Expedition](expedition.md) follow Finder, always in that order. Clicking
+Terminal or Expedition brings its front window forward, or starts it when
+none is open. Every Terminal and Expedition window belongs to its tile,
+whatever its title says (Expedition shows the page's).
 
 Drag an application or its Finder alias onto the Dock to pin it. Dropping on Trash
 still moves the item to Trash. Finder stores the original application
@@ -1605,7 +1703,8 @@ Hold a Dock icon for 450 ms or right-click it for a menu. Drag to a
 command and release, or release over the icon and click a command.
 Escape or a click outside dismisses the menu. A quick click still
 activates the item. Finder offers common folders and open windows.
-Window Overview lists Spaces. Terminal offers a new window when running.
+Window Overview lists Spaces. Terminal and Expedition offer a new window
+when running, and list their windows.
 Use Show in Finder to select an app in its original folder. For a manually
 added launcher, Remove from Dock deletes only the pin.
 Empty Trash opens Finder's confirmation dialog. Running windows offer

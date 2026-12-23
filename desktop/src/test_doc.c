@@ -217,6 +217,57 @@ static void damage(void)
 	printf("damaged documents: %d of %d still gave text\n", read, total);
 }
 
+/* ------------------------------------------------------- hostile files */
+
+static void le(uint8_t *p, uint32_t v, int bytes)
+{
+	for (int i = 0; i < bytes; i++) p[i] = v >> (8 * i);
+}
+
+/* A Word 6 file, built here, whose text is kept in the small streams:
+ * 64-byte sectors with a chain table of their own. In the second copy the
+ * chain leads to small sector 0x3fffffff. Its entry in the table would be
+ * at byte 0xfffffffc, and "sector * 4 + 4" is 0 in 32 bits, so the check
+ * passed and the entry was read from in front of the table. Only a 32-bit
+ * build shows that (make test32, under the sanitizer); on a 64-bit host
+ * the old check held, and both say the document is damaged. */
+static void small_sector_chain(void)
+{
+	enum { SEC = 512, END = 0xfffffffe };
+	for (int bad = 0; bad < 2; bad++) {
+		/* The header, then sectors 0 to 4: the chain table, the
+		 * directory, the small streams' chain table, and two that
+		 * hold the 16 small sectors. */
+		uint8_t *d = calloc(6, SEC), *fat = d + SEC, *dir = d + 2 * SEC, *small = d + 3 * SEC, *stream = d + 4 * SEC;
+		memcpy(d, "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", 8);
+		le(d + 0x1e, 9, 2), le(d + 0x20, 6, 2);
+		le(d + 0x2c, 1, 4), le(d + 0x30, 1, 4), le(d + 0x38, 4096, 4);
+		le(d + 0x3c, 2, 4), le(d + 0x40, 1, 4), le(d + 0x44, END, 4);
+		memset(d + 0x4c, 0xff, 436);
+		le(d + 0x4c, 0, 4);
+		memset(fat, 0xff, SEC);
+		le(fat, 0xfffffffd, 4), le(fat + 4, END, 4), le(fat + 8, END, 4), le(fat + 12, 4, 4), le(fat + 16, END, 4);
+		dir[0x42] = 5, le(dir + 0x74, 3, 4), le(dir + 0x78, 2 * SEC, 4);
+		uint8_t *e = dir + 128;
+		for (int i = 0; i < 12; i++) e[2 * i] = "WordDocument"[i];
+		le(e + 0x40, 26, 2), e[0x42] = 2, le(e + 0x74, 0, 4), le(e + 0x78, 2 * SEC, 4);
+		/* The file header takes small sectors 0 to 6; the text is in
+		 * sector 12, so the reader follows the chain past 7 to 11
+		 * without reading them. */
+		memset(small, 0xff, SEC);
+		for (int i = 0; i < 15; i++) le(small + 4 * i, i + 1, 4);
+		if (bad) le(small + 4 * 6, 0x3fffffff, 4);
+		le(stream, 0xa5dc, 2), le(stream + 0x18, 0x300, 4), le(stream + 0x34, 16, 4);
+		memcpy(stream + 0x300, "Sixteen letters.", 16);
+		Doc doc;
+		int r = doc_load(DOC_WORD, d, 6 * SEC, 1 << 20, 1 << 20, &doc);
+		if (!bad) CHECK(!r && !strcmp(doc.text, "Sixteen letters."), "text in small sectors: %s", r ? doc.err : doc.text);
+		else CHECK(r && strstr(doc.err, "damaged"), "a chain to small sector 0x3fffffff: %s", r ? doc.err : doc.text);
+		doc_free(&doc);
+		free(d);
+	}
+}
+
 static int send(Preview *p, Surface *s, int kind, int x, int y, int code, int mods, int value)
 {
 	struct desk_event e = { .kind = kind, .x = x, .y = y, .code = code, .mods = mods, .value = value };
@@ -365,6 +416,7 @@ int main(int argc, char **argv)
 	others();
 	rtf_cases();
 	damage();
+	small_sector_chain();
 	viewer();
 	printf("test_doc: %d failures\n", failures);
 	return failures != 0;
