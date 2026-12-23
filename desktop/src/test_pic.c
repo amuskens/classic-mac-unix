@@ -413,6 +413,26 @@ static void hostile_others(void)
 	int rc = decode(PIC_BMP, &b, 1 << 20, &s);
 	CHECK(rc, "BMP: a header of 4 GiB in 58 bytes was read");
 	pic_free(&s.pic);
+	/* BMP, run-length coded: 16,843,009 moves of 255 columns to the right
+	 * bring a 32-bit column counter round to one before the row, one more
+	 * to its start, and the run after them would be written there (and
+	 * with fewer moves, before the picture's memory). The column stays at
+	 * the row's end, so the run is not drawn. 67 MB of file. */
+	b.n = 0;
+	put(&b, "BM", 2), le32(&b, 0), le32(&b, 0), le32(&b, 54 + 1024);
+	le32(&b, 40), le32(&b, 16), le32(&b, 16), le16(&b, 1), le16(&b, 8), le32(&b, 1), fill(&b, 20, 0);
+	fill(&b, 4, 0), fill(&b, 4, 255), fill(&b, 4 * 254, 0);
+	{
+		size_t moves = 16843009, at = b.n;
+		fill(&b, moves * 4, 0);
+		for (size_t i = 0; i < moves; i++) b.d[at + 4 * i + 1] = 2, b.d[at + 4 * i + 2] = 255;
+		put(&b, (uint8_t[]){ 0, 2, 1, 0, 4, 1, 0, 1 }, 8);
+		rc = decode(PIC_BMP, &b, 1 << 20, &s);
+		size_t lit = 0, px = rc ? 0 : (size_t)s.pic.w * s.pic.h * (s.pic.gray ? 1 : 2);
+		for (size_t i = 0; i < px; i++) lit += s.pic.px[i] != 0;
+		CHECK(!rc && s.pic.w == 16 && !lit, "BMP: a run after the column counter came round was drawn (rc %d, %d bytes lit)", rc, (int)lit);
+		if (!rc) pic_free(&s.pic);
+	}
 	/* TIFF: offsets within a few bytes of 4 GiB, as the first directory
 	 * and as where an entry keeps its values. On this host they are only
 	 * far outside the file; test_bounds tries them at 32 bits. */

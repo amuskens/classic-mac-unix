@@ -287,7 +287,11 @@ int bmp_decode(const uint8_t *d, size_t n, PicSink *s)
 			} else if (v == 1) break;
 			else if (v == 2) {
 				if (!span_ok(p, 2, n)) break;
+				/* A column past the row's end stays there: counted on
+				 * without end it would come round to a column before
+				 * the row, and the next run be written there. */
 				x += d[p];
+				if (x > w) x = w;
 				y += d[p + 1];
 				p += 2;
 			} else {
