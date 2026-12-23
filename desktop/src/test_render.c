@@ -555,6 +555,33 @@ static void test_visible_mac(uint32_t *clock)
 	CHECK(w->next_poll - start < 200, "no-display-share keeps twice the poll cost (%u ms)", w->next_poll - start);
 	wm_display_share = WM_DISPLAY_SHARE;
 
+	/* A shadow screen (1, 2 or 4 bits: the SE/30) converts every pixel
+	 * it presents. Two small changes far apart, as a counter and a
+	 * dialog: present each, not the 444x306 box around both
+	 * (docs/known-issues.md). */
+	wm_direct_fb = 0;
+	gfx_fill(&ms, rect_make(20, 40, 64, 16), C_BLUE);
+	gfx_fill(&ms, rect_make(400, 330, 64, 16), C_BLUE);
+	wo_lo = 5; wo_hi = 44;
+	submitted = 0;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	/* (A compared row's changed span is rounded out to whole words.) */
+	CHECK(submitted >= 2 * 64 * 16 && submitted <= 2 * 96 * 16,
+	      "two changes far apart present about their own pixels (%u)", submitted);
+	check_consistent("shadow screen: two changes far apart");
+	/* One shape keeps one rectangle: a filled circle-like stair. */
+	for (int y = 0; y < 48; y++) {
+		int half = y < 24 ? y + 8 : 55 - y;
+		gfx_fill(&ms, rect_make(200 - half, 150 + y, 2 * half, 1), C_RED);
+	}
+	submitted = 0;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(submitted <= 96 * 48, "one drawn shape is presented as one box (%u)", submitted);
+	check_consistent("shadow screen: one shape");
+	wo_lo = wo_hi = 0;
+
 	wm_direct_fb = was_fb;
 	wm_destroy(w);
 	free(buf);
