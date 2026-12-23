@@ -82,7 +82,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_web
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_web
 	$(OBJ)/test_printconf
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
@@ -103,6 +103,7 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_filedialog $(OBJ)/shots
 	$(OBJ)/test_grants
 	$(OBJ)/test_findindex
+	$(OBJ)/test_bounds
 	$(OBJ)/test_pic tests/pics $(OBJ)/shots
 	$(OBJ)/test_preview tests/pics $(OBJ)/shots
 	$(OBJ)/test_doc tests/docs $(OBJ)/shots
@@ -113,6 +114,11 @@ WEBTEST  = src/test_web.c $(WEB:%=src/%) $(filter-out src/preview.c,$(PREVIEW:%=
 $(OBJ)/test_web: $(WEBTEST) $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ $(WEBTEST)
+# The decoders' offset and size checks, built with a 32-bit size type: the
+# other tests have the host's 64 bits and cannot see what wraps on a Mac.
+$(OBJ)/test_bounds: src/test_bounds.c src/bounds.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ src/test_bounds.c
 $(OBJ)/test_pdf: src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c
@@ -129,6 +135,8 @@ $(OBJ)/test_preview: src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
 .PHONY: test-preview-asan
 test-preview-asan:
 	@mkdir -p $(OBJ)/shots
+	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wextra -o $(OBJ)/test_bounds_asan src/test_bounds.c
+	$(OBJ)/test_bounds_asan
 	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_pic_asan src/test_pic.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
 	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_preview_asan src/test_preview.c $(PREVIEW:%=src/%) src/gfx.c
 	$(OBJ)/test_pic_asan tests/pics $(OBJ)/shots
