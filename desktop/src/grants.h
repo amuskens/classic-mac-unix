@@ -43,6 +43,18 @@ int grants_unmount(pid_t pid, const char *share, const Place *p);
  * failed. */
 int grants_offer(pid_t pid, const char *share, const Place *p);
 
+/* How the question names the Mac whose record key is KEY, in WHO. Mac
+ * code shares macbox's address space and its socket, so nothing the Mac
+ * says may pass for the desktop's own words: an application's Mac is
+ * named by its profile and any other by its instance, both from the
+ * kernel's cgroup. Only a private MacBox ("i-ID"), whose key says nothing
+ * to the user, is named by TITLE, what it calls itself: between quotation
+ * marks after "the Mac", at most PLACE_WHO_TITLE printable ASCII
+ * characters of it and no quotation mark. */
+#define PLACE_WHO 48
+#define PLACE_WHO_TITLE 20
+void grants_who(const char *key, const char *title, char who[PLACE_WHO]);
+
 /* What the desktop remembers of one Mac's requests to be asked about a
  * place (DESK_FILE_PLACE), for as long as the Mac's connection lasts.
  * macbox keeps a list of the places it asked about, but in memory that

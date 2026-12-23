@@ -36,7 +36,8 @@ typedef struct {
 /* Open a dialog over OWNER (the Mac's window) for the client COOKIE.
  * ROOT is the Mac's shared folder (absolute). PLACES are the NPLACES other
  * places the user may choose in, and WHO names the Mac in the question
- * that grants one ("Photoshop", "Mac OS"). 0, or an errno value:
+ * that grants one ("Photoshop", "Mac OS"; grants_who). It is left out of
+ * the question if the line would not fit with it. 0, or an errno value:
  * EBUSY (this Mac has one open, or too many), EINVAL (malformed request),
  * ENOENT (the shared folder cannot be read as the session's user). */
 int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, void *cookie,

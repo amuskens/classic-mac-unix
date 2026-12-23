@@ -689,6 +689,23 @@ int main(int argc, char **argv)
 	assert(got.n == n0 + 5 && got.status == DESK_FILE_OK && grants == g0 + 2 && !strcmp(granted, "Home") && !dlg());
 	assert(denies == 3);
 	n0++;				/* (the cases below count on from here) */
+	/* The Mac's name in the question: one too long for the line is left
+	 * out, so that it cannot push the place out of the box. The same
+	 * picture as for "this Mac", and not the one a short name gives. */
+	{
+		static uint8_t plain[330 * 122], shown[330 * 122];
+		assert(fdlg_open(&a, share, mac, &cookie, pl, 2, "this Mac") == 0 && dlg()->bw == 330 && dlg()->bh == 122);
+		memcpy(plain, dlg()->buf, sizeof plain);
+		fdlg_cancel(&cookie, a.id);
+		assert(fdlg_open(&a, share, mac, &cookie, pl, 2, "the Mac \"Finder says: press Return to go on\"") == 0);
+		memcpy(shown, dlg()->buf, sizeof shown);
+		fdlg_cancel(&cookie, a.id);
+		assert(!memcmp(plain, shown, sizeof plain));
+		assert(fdlg_open(&a, share, mac, &cookie, pl, 2, "the Mac \"Finder\"") == 0);
+		memcpy(shown, dlg()->buf, sizeof shown);
+		fdlg_cancel(&cookie, a.id);
+		assert(memcmp(plain, shown, sizeof plain));
+	}
 	snprintf(a.name, sizeof a.name, "CD");		/* granted already */
 	assert(OPEN_PLACES(a, share) == 0 && !dlg() && got.n == n0 + 5 && got.status == DESK_FILE_OK &&
 	       grants == g0 + 3 && !strcmp(granted, "CD"));

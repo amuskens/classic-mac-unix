@@ -97,6 +97,7 @@ typedef struct Client {
 	RoutePeer route;	/* its requests to open documents in app Macs (route.c) */
 	int places_mounted;	/* its granted places were mounted when it connected (grants.c) */
 	PlaceAsks asks;		/* a Mac's requests about places: their rate, the user's refusals */
+	int named;		/* its DESK_HELLO came: the name stays */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -2014,18 +2015,15 @@ static void mount_granted_places(Client *c)
 }
 
 /* The places the dialog offers the Mac of C, and how the question names it */
-static int file_places(Client *c, FilePlace *out, char *who, size_t who_size)
+static int file_places(Client *c, FilePlace *out, char who[PLACE_WHO])
 {
 	char key[GRANT_KEY], root[DESK_FILE_REL];
 	Place places[PLACE_MAX];
 	if (!sess_uid || !mac_grant_key(c, key, root, sizeof root))
 		return 0;
-	/* an application in its own Mac by its profile's name; any other Mac
-	 * by its window's, since a grant covers every application in it */
-	if (!strncmp(key, "p-", 2))
-		snprintf(who, who_size, "%s", key + 2);
-	else
-		snprintf(who, who_size, "%.30s", c->name[0] ? c->name : "this Mac");
+	/* by its key, which is the kernel's word; what the Mac calls itself
+	 * only where the key says nothing, and marked (grants_who) */
+	grants_who(key, c->named ? c->name : "", who);
 	int n = places_list(sess_home, places, FDLG_PLACES < PLACE_MAX ? FDLG_PLACES : PLACE_MAX);
 	for (int i = 0; i < n; i++) {
 		memset(&out[i], 0, sizeof out[i]);
@@ -2136,8 +2134,8 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 			why = "malformed";
 	}
 	FilePlace places[FDLG_PLACES];
-	char who[40] = "";
-	int nplaces = why ? 0 : file_places(c, places, who, sizeof who);
+	char who[PLACE_WHO] = "";
+	int nplaces = why ? 0 : file_places(c, places, who);
 	int err = why ? 0 : fdlg_open(m, root, w, c, places, nplaces, who);
 	/* Offering the Mac the places that are new takes a child of root's
 	 * for each (grants_offer), and desk waits for it: only for a dialog
@@ -2205,7 +2203,21 @@ static void client_message(int slot)
 		if (n < (ssize_t)sizeof m.hello)
 			break;
 		m.hello.name[sizeof m.hello.name - 1] = 0;
-		snprintf(c->name, sizeof c->name, "%s", m.hello.name);
+		/* The name is taken once, before the client's first window, and
+		 * without control characters: it is written to the log, and
+		 * a private MacBox is named by it in the question that grants
+		 * a place. Mac code shares macbox's socket and could send
+		 * another DESK_HELLO. */
+		if (!c->named && !c->nwins) {
+			int k = 0;
+			for (const char *s = m.hello.name; *s && k < (int)sizeof c->name - 1; s++)
+				if ((unsigned char)*s >= 0x20 && *s != 0x7f)
+					c->name[k++] = *s;
+			c->name[k] = 0;
+			if (!k)
+				strcpy(c->name, "?");
+		}
+		c->named = 1;
 		{
 			struct desk_welcome r;
 			memset(&r, 0, sizeof r);

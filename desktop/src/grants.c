@@ -94,6 +94,29 @@ int grants_key(unsigned uid, const char *instance, char key[GRANT_KEY])
 	return 1;
 }
 
+void grants_who(const char *key, const char *title, char who[PLACE_WHO])
+{
+	if (!strncmp(key, "p-", 2) && key[2])
+		snprintf(who, PLACE_WHO, "%s", key + 2);
+	else if (!strcmp(key, "main"))
+		snprintf(who, PLACE_WHO, "Mac OS");
+	else if (!strncmp(key, "i-", 2)) {
+		char t[PLACE_WHO_TITLE + 1];
+		int n = 0;
+		for (; title && *title && n < PLACE_WHO_TITLE; title++)
+			if (*title >= 0x20 && *title < 0x7f && *title != '"')
+				t[n++] = *title;
+		while (n && t[n - 1] == ' ')
+			n--;
+		t[n] = 0;
+		if (n)
+			snprintf(who, PLACE_WHO, "the Mac \"%s\"", t);
+		else
+			snprintf(who, PLACE_WHO, "this Mac");
+	} else
+		snprintf(who, PLACE_WHO, "the Mac \"%s\"", key);
+}
+
 /* ------------------------------------------------- a Mac's requests */
 
 int place_ask_check(PlaceAsks *a, const char *name, uint32_t now_ms)

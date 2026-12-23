@@ -61,6 +61,30 @@ int main(void)
 	       !strcmp(pl[0].path, "/home/mac"));
 	assert(places_list("relative", pl, PLACE_MAX) == 0 || !pl[0].home);
 
+	/* How the question names the Mac: by its key, the kernel's word. Only
+	 * a private MacBox by what it calls itself, and then marked as a
+	 * Mac's name, short, and with nothing in it that could end the mark
+	 * or break the line. */
+	char who[PLACE_WHO];
+	grants_who("p-Photoshop", "Finder", who);
+	assert(!strcmp(who, "Photoshop"));
+	grants_who("main", "Finder", who);
+	assert(!strcmp(who, "Mac OS"));
+	grants_who("second", "Finder", who);
+	assert(!strcmp(who, "the Mac \"second\""));
+	grants_who("i-0123456789abcdef", "Finder", who);
+	assert(!strcmp(who, "the Mac \"Finder\""));
+	grants_who("i-0123456789abcdef", "Finder\" and \"Preview\r\nAllow\tit\x7f\x1b[2J", who);
+	assert(!strcmp(who, "the Mac \"Finder and PreviewAl\""));
+	grants_who("i-0123456789abcdef", "R\xc3\xa9sum\x8e  ", who);
+	assert(!strcmp(who, "the Mac \"Rsum\""));
+	grants_who("i-0123456789abcdef", "\r\n\"", who);
+	assert(!strcmp(who, "this Mac"));
+	grants_who("i-0123456789abcdef", NULL, who);
+	assert(!strcmp(who, "this Mac"));
+	grants_who("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef", "x", who);	/* the longest instance name */
+	assert(strlen(who) == 42 && who[41] == '"');
+
 	/* A Mac's requests to be asked about a place. What the user refused
 	 * is not asked about again, however often and whenever the Mac asks,
 	 * and that does not use up the rate. */

@@ -86,7 +86,7 @@ typedef struct Dlg {
 	int nplaces;
 	int place;		/* the place shown: -1 the shared folder */
 	char skip[256];		/* a folder of Home not shown there: the shared folder itself */
-	char who[40];		/* whom a grant is for, in the question */
+	char who[48];		/* whom a grant is for, in the question */
 	char rel[DESK_FILE_REL];	/* the folder shown, relative to the place */
 	char prompt[128], name[32];
 	char app[32];		/* the application's name: the history's key */
@@ -843,6 +843,10 @@ static void draw_alert(Surface *s, Dlg *d)
 	case ASK_ALLOW: {
 		const FilePlace *pl = &d->places[d->place];
 		snprintf(line, sizeof line, "Allow %s to use \"%s\"?", d->who, pl->name);
+		/* a name too long for the line is left out: it must not push
+		 * the place and the question mark out of the box */
+		if (gfx_text_width(line, 1) > a.x1 - 16 - (a.x0 + 64))
+			snprintf(line, sizeof line, "Allow this Mac to use \"%s\"?", pl->name);
 		caution(s, a.x0 + 16, a.y0 + 14);
 		gfx_text(s, a.x0 + 64, a.y0 + 26, line, C_BLACK, 1);
 		wm_draw_text_block(s, a.x0 + 64, a.y0 + 34, a.x1 - a.x0 - 80,
