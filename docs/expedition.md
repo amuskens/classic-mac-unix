@@ -43,11 +43,19 @@ looked for at once, without regard to case, and selected where it is
 found; Return or Command-G goes on to the next, Shift with either goes
 back, and Esc puts the address back. A phrase is found only where the
 page has it in one piece of text: not across a link or a change of
-style.
+style. Copy takes at most what the clipboard holds, about 60 KB; the
+rest of a longer selection is left out. Pressing a link ends the
+selection, and so does the page being laid out again when its style
+sheets come (the find field stays open: Return finds again).
 
 Bookmarks are listed on the home page. Command-B shows them with a link
-to remove each. They are kept in `~/.config/expedition/bookmarks`, an
-address, a tab and a title on each line, which can be edited by hand.
+to remove each; those links work only from that list, so a page from
+the network cannot remove a bookmark. They are kept in
+`~/.config/expedition/bookmarks`, an address, a tab and a title on each
+line, which can be edited by hand. A line without a title, as a page
+without one is bookmarked, is listed by its address. A file larger than
+256 KB is not written again when the bookmarks change, so that what
+Expedition did not read is not lost.
 
 Command-S saves what is in view, exactly as it came, in `~/Downloads`,
 named after the last part of its address, with `.html` added to a page
@@ -56,7 +64,8 @@ Expedition cannot show (an archive, a PDF) is saved the same way, but
 only if all of it came: one fetch may take at most half the page budget
 (see Memory), so a large download is refused rather than kept in part.
 `view-source:` before an address (Command-U) shows the page's HTML as
-text.
+text; Command-S saves that source the same way, and not if it was cut
+short.
 
 ## What it does and does not do
 
@@ -69,7 +78,7 @@ text.
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. |
 | Security | HTTPS with the certificates in `/etc/ssl/certs/ca-certificates.crt`. A server whose certificate cannot be checked is refused and no request is sent to it. There is no way to override this. |
 | Cookies | Kept in `~/.config/expedition/cookies`. Delete the file to forget them. |
-| Local files | `file:///path` in the address field. A page from the network cannot open a `file:` link. |
+| Local files | `file:///path` in the address field, or a bookmark. A page from the network cannot open a `file:` address, nor its `view-source:`, by a link or by a refresh. |
 | Not there | JavaScript, CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. Finder does not open `.html` files with it yet. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
@@ -93,7 +102,7 @@ What it takes from them:
 | Hiding | `display: none`, `visibility: hidden`, and the ways pages hide text for screen readers: absolute positions far off the page, 1-pixel boxes with `clip`, `overflow: hidden` at height 0, `text-indent` of -999px or more, and `font-size: 0`. |
 | Look | `color`, `background-color` (painted behind the text), `font-weight`, `font-style`, `text-decoration`, `font-size` in two steps, `text-align`, `text-transform`, `white-space: pre`, `list-style: none`, and `display` block, inline or list-item. Margins and padding of lists and block quotes become their indent. |
 | Selectors | Types, classes, ids, `*`, attributes with every operator, descendant, child and both sibling combinators, `:not()`, `:is()` and `:where()` with simple selectors in them, `:first-child`, `:nth-child()`, `:link`, `:root`. A selector that needs what comes later in the page (`:last-child`, `:empty`) or a state Expedition does not have (`:hover`, `:focus`, `::before`) does not match. |
-| Rules | Specificity, order and `!important`. `@media` by width (re-applied when the window changes size) and type; `@supports`, `@layer` and `@container` are read as if they held. `var()` from custom properties on `:root`, `html`, `body` or `*`. |
+| Rules | Specificity, order and `!important`. `@media` by width and type; when the window's width crosses a width the page's sheets or `media` attributes name, the page is read again, keeping what was typed and the pictures that came; `@supports`, `@layer` and `@container` are read as if they held. `var()` from custom properties on `:root`, `html`, `body` or `*`. |
 
 The text colour is kept readable: if it is too close to the background it
 becomes black or white, and a background close to the page's is not
@@ -102,8 +111,31 @@ behind it.
 
 A sheet is parsed once and only the rules Expedition can use are kept
 (Wikipedia's 206 KB sheet becomes about 67 KB). Ten sheets are kept between
-pages; together they may use a quarter of the page budget. A sheet that
-could not be fetched is remembered as failed for the session.
+pages; together they may use a quarter of the page budget. The page's own
+`<style>` sheets share an eighth of it and are dropped once the page is
+read. A sheet that
+could not be fetched is remembered as failed for the session. A page from
+the network never gets a sheet from a `file:` address, even one an earlier
+local page left in the cache.
+
+Matching is bounded, because a few hundred bytes of selectors can ask for
+a great deal of work: each element may cost at most 20000 tests of a
+compound selector against it or the elements around it, and a page about
+4 million. A search through an attribute's text (`[a*=b]`, `[a~=b]`)
+counts for more, by the length of the text. An element past its share
+gets no more rules. Once a page has used its share, the rest of it gets
+only the rules of a single compound selector (`.menu`, `p.note`, `#nav`),
+which is what most rules that hide things are, and past twice the share
+none (`style` attributes still count).
+
+Two things keep ordinary pages well under the bound. Each element carries
+a small filter of the tags, ids and classes of the elements enclosing it,
+so a rule such as `.nav a` costs one test on a link that is not inside
+`.nav`, however deep the link is. And with only descendant combinators
+left in a selector, the nearest ancestor that fits decides. A page does
+reach the bound when many rules with enclosing parts nearly match
+thousands of deeply nested elements: 200 such rules on 4000 links nested
+40 deep, for example.
 
 ## Memory
 
@@ -161,16 +193,28 @@ a [sandbox](sandbox.md).
 in `desktop/tests/web/`, layout at several widths, truncated and damaged
 input (300 rounds), style sheets on `style.html` (hiding, selectors,
 `var()`, colours, `@media`, `@import`, a failed sheet, 300 rounds of
-damaged CSS), tables on `table.html` (columns, spans, a cell's
-wrapping, a table in a cell, too narrow, deep and broken tables), and
-the whole view with a stand-in for the network:
+damaged CSS; then values at the edges of 32-bit arithmetic, selectors
+written to make the matcher work, too many `<style>` sheets, a cached
+`file:` sheet named by a network page, and the page read again as the
+window's width crosses an `@media` width), tables on `table.html`
+(columns, spans, a cell's wrapping, a table in a cell, too narrow, deep
+and broken tables), and the whole view with a stand-in for the network:
 typing, the HTTPS-then-HTTP fallback, a failure, pictures, scrolling, an
 anchor, a form, history, a timed redirect, the clipboard, a small window
 and a 1-bit screen; then finding (as typed, again, back, round the end),
 selecting by dragging and Shift-click (the window must equal one drawn
 afresh), Select All, copying with returns and tabs, the source of a page
 in hand and of one fetched, bookmarks (added, listed, removed by their
-own link only), and the names pages and files are saved under. It writes pictures of the window to `desktop/obj/shots`.
+own link only), and the names pages and files are saved under. Then
+the edges: a copy longer than the clipboard, a page in one tall table
+row and a view crowded with links (every piece of a selection drawn,
+and a drag equal to a redraw), a pressed link in a selection, the find
+field and the address drawn as keys move the caret, style sheets that
+come after a find, bookmark files edited by hand, lists and titles that
+grow when written as HTML, untitled pages, `file:` bookmarks, network
+pages that try to reach a file, its source or the remove links, a
+source asked for and then given up, and sources cut short. It writes
+pictures of the window to `desktop/obj/shots`.
 
 `python3 tools/expedition/qemu-test.py [--online]` boots the desktop on a
 QEMU Quadra 800, starts Expedition from the menu and reads a page with a

@@ -72,9 +72,12 @@ typedef struct {
 	const CssSheet *use[CSS_USES];
 	int n;
 	int width;		/* of the window, for @media */
+	int width_lo, width_hi;	/* the widths at which the sheets read as at width (0 and CSS_WIDE: any) */
 	struct { uint32_t name; const char *val; } var[CSS_VARS];
 	int n_var;
+	long spent;		/* matching work done for the page (css_match) */
 } CssCascade;
+enum { CSS_WIDE = 32767 };
 
 uint32_t css_hash(const char *s, size_t n);
 uint32_t css_hash_lower(const char *s, size_t n);
@@ -95,17 +98,22 @@ int css_imports(const CssSheet *s);
 const char *css_import(const CssSheet *s, int i);
 
 /* After the cascade's sheets are in place: gather :root's custom
- * properties for var(). */
+ * properties for var(), and narrow width_lo and width_hi by their @media
+ * rules. */
 void css_cascade_ready(CssCascade *c);
-/* The style the sheets give an element. */
-void css_match(const CssCascade *c, const CssNode *node, const CssAttr *attrs, int n_attrs,
+/* The style the sheets give an element. The work is bounded, for each
+ * element and for the page (c->spent): an element past that gets no more
+ * of the rules. */
+void css_match(CssCascade *c, const CssNode *node, const CssAttr *attrs, int n_attrs,
 	       const CssTree *tree, CssStyle *out);
 /* A style attribute, which outweighs any sheet. */
 void css_inline(const CssCascade *c, const char *text, size_t n, CssStyle *out);
 /* A colour as HTML attributes write it (bgcolor="#ffcc00", "red"): a
  * palette entry, or -1. */
 int css_color_attr(const char *text);
-/* Does a media list (<link media=...>) hold in a window this wide? */
-int css_media_ok(const char *text, int width);
+/* Does a media list (<link media=...>) hold in a window this wide? If
+ * lo and hi are given, [*lo, *hi] is narrowed to the widths at which the
+ * answer stays the same. */
+int css_media_ok(const char *text, int width, int *lo, int *hi);
 
 #endif
