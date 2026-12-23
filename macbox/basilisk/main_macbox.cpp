@@ -1181,9 +1181,13 @@ uint32 macbox_mac_atraps(void)
 {
 	return stat_atrap + (personality_flags_for_counters() ? macbox_vcpu.n_aline : 0);
 }
+// With virq (patches/kernel/0150) the kernel takes most timer interrupts
+// without sigirq_handler, so stat_irq misses them: add the kernel's count,
+// which it keeps with or without M68K_MACOS_F_STATS.
 uint32 macbox_mac_irqs(void)
 {
-	return stat_irq + (personality_flags_for_counters() ? macbox_vcpu.n_irq : 0);
+	return stat_irq + (personality_flags_for_counters() ? macbox_vcpu.n_irq : 0) +
+	       (virq_on ? __atomic_load_n(&macbox_virq.n_virq, __ATOMIC_RELAXED) : 0);
 }
 // false if Mac progress cannot be measured (personality on without the
 // kernel's counters, MACBOX_PERSONALITY=nostats): the receive gate then
