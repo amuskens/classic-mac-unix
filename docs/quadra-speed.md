@@ -649,6 +649,90 @@ Quadra test plan (one machine, one agent, about an hour):
    compare the Mac thread's CPU share and voluntary switches a second.
    They should match within noise.
 
+#### The background wait while a Mac computes
+
+The wait pace above covered a Mac in front only. A Mac behind the
+desktop (its window deactivated or minimised) never reached it:
+`DeskIdleWait` (`macbox/basilisk/video_desk.cpp`) sent every idle visit
+with no event to Basilisk's own `idle_wait()` (the semaphore until the
+next 60 Hz post, else 10 ms), and after 12 quiet visits the background
+pause (`background_idle`, `main_macbox.cpp`) could nap up to six
+periods. A minimised Speedometer that calls `WaitNextEvent` between
+passes was charged that wall time like a visible one would have been
+before #90. The minimised CPU score on the Quadra (0.68 to 0.72, native
+about 0.97) does not say how much of the gap this is.
+
+Now (`BackgroundPace` in `macbox/basilisk/wait_pace.h`, host test
+`tools/speed/wait-pace-test.cpp`):
+
+- **The same rule behind the desktop.** A background visit with no
+  event asks its own copy of the foreground rule (`IdlePace`, the same
+  type as `ForegroundPace`, unchanged): no sleep after a `_Microseconds`
+  read since the last visit (up to 8 quick clock-polling visits in a
+  row), and no sleep after more than one period (16.625 ms,
+  `MAC_TICK_PERIOD_NS`) of work since the last sleep, until two quick
+  visits in a row.
+- **The nap holds.** A visit that skipped its sleep also makes the next
+  `DeskCanNap()` of that visit say no, so the background pause neither
+  starts nor counts toward its 12 quiet visits. The hold ends with the
+  visit.
+- **Where the Mac resumed.** On a sleep verdict `DeskIdleWait` takes
+  Basilisk's `idle_wait()` itself (the same wait as before) and reads
+  the clock on waking. After a nap the first 60 Hz interrupt (the
+  pause delivers the pending one as it ends, `DeskDirectPoll`) gives
+  the clock reading; if none came before the next visit, that visit
+  counts no gap. Without this a nap would count as six periods of work
+  and the next visits would skip.
+- Unchanged: the repeated-head rule (an event left at the head of the
+  queue) and the sound wait come first; a sleep verdict waits exactly
+  as before; the foreground wait.
+- Cost: one `clock_gettime` per background visit with no event, one
+  after each sleep, one after each nap.
+- **Off switch.** `/etc/macbox/no-bg-pace` or `MACBOX_BG_PACE=0`, and
+  also the wait pace's own `/etc/macbox/no-wait-pace` or
+  `MACBOX_WAIT_PACE=0`. Read at the Mac's first background visit; the
+  log then says `macbox: background wait pace on` or `off` once.
+  `macbox-local` and `macbox-app` pass neither variable from the kernel
+  command line or `/run/macbox-switches` (they pass only `MACBOX_TT` and
+  `MACBOX_KFLUSH`), so on the Mac the switch is the file: create or
+  remove it, then start the Mac again.
+- **Counters.** At most every 10 s, and only when a count changed, the
+  log gets `macbox: background pace: skipped busy N timing N, naps held
+  N` (totals since the Mac started). "Naps held" counts visits whose
+  nap the hold refused when the pause's own rule would have allowed
+  it.
+
+Limits: the same as the foreground's, and a Mac behind the desktop also
+waits for the processor while desk draws: such a wait counts as work.
+An idle Mac comes back within a fraction of a period once it runs, so
+it sleeps again from its second quick visit.
+
+QEMU q800 (68040, not a speed figure): see the pull request and
+`out/040-round1/min-nosleep/NOTES.md`. Quadra measurement pending.
+
+Quadra test plan (one machine, one agent, about 90 minutes, one boot):
+
+1. Boot the image with this macbox. Start Speedometer 4.02 alone from
+   the Finder. Leave the Wi-Fi worker alone as in the plan above.
+2. Conditions: (a) default; (b) `touch /etc/macbox/no-bg-pace`, quit and
+   start Speedometer again (the log says `background wait pace off`);
+   (c) `rm /etc/macbox/no-bg-pace`, start again.
+3. Each condition: Speedometer 4.02 CPU, 5 runs minimised (Cmd-M within
+   3 s of OK) and 5 with the window deactivated but visible (click the
+   desktop after OK). Per run: score, the Mac thread's CPU share over
+   the test (`/proc/PID/task/PID/stat`, `/proc/stat`), and the last
+   `background pace:` line of the log before and after the timed part.
+   Report medians.
+4. Idle: Speedometer idle and minimised, 60 s each way (a and b):
+   `deskstat -s 60`, and `tools/appmacs/steal-probe.sh`'s voluntary
+   switch rate of the Mac thread (about 17 a second with the nap). It
+   must not rise with the pace on.
+5. Decision: keep it on if the minimised median rises by 0.02 or more
+   and the idle switch rate and CPU share do not change. Skip counters
+   near 0 during the timed part mean the Mac did not sleep at its idle
+   point anyway: the minimised loss is elsewhere (desk, the scheduler,
+   the tick).
+
 #### Launch time
 
 Measured on 21 December, from the `desk-import` command to the app
