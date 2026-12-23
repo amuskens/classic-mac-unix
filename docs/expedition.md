@@ -70,94 +70,171 @@ every page that follows, by a link, Back or the address field, until
 Command-E is pressed again. The address field shows the page's own
 address, and the status line says that the view is on.
 
-- If the page marks its main part with `<article>`, `<main>` or
-  `role="main"`, only that part is shown (the first such element, and any
-  after it that is not inside it).
+- If the page marks its main part with `<main>` or `role="main"`, only
+  that part is shown. A page with neither and exactly one `<article>`
+  that is in no other has that as its main part. Several `<article>`s
+  mark none: they are a list of pieces, or the comments under a text that
+  is in none of them.
 - Left out everywhere, also inside the main part: `<nav>`, `<aside>` and
   `<footer>`, the roles `navigation`, `complementary`, `contentinfo` and
-  `search`, and elements whose class or id has a word that begins with
-  menu, navbar, navbox, navigat, sidebar, footer, cookie, consent, banner,
-  share, sharing, social, related, promo, newsletter, advert or sponsor,
-  or is the word nav. A name that tells of furniture elsewhere
-  (`has-sidebar`, `no-banner`, `menu-open`) does not count, an id counts
-  only on `div`, lists, tables, cells and forms (elsewhere it is often made
-  from a heading), and a heading is never left out.
+  `search`, and elements that their class or id names as furniture (see
+  below).
 - If the page marks no main part, `<header>` and `role="banner"` are left
   out as well, and so is what turns out to be a list of links when its end
   is read: a list, table or cell with three links or more in which three
   quarters of the text is links, any other block with five, and a form
   with less than 300 characters of text. A table with a border, a caption
-  or heading cells is a table of data: it and what is in it stay. A block
-  of pictures without text stays.
+  or heading cells is a table of data: it and what is in it stay. So do a
+  block of pictures without text, a block that holds a heading of the
+  first three ranks (a linked title with a line of links under it), and a
+  block that begins with the words of the page's `<title>` (a headline
+  that is a link and no heading, as on Hacker News).
 
-Titles, headings, paragraphs, the pictures in what is kept and tables of
-data stay as they are, in the page's own colours. The view never leaves a
-page empty. Text that is left out is counted: if less than 200 characters
-are kept, or less than a tenth of the text in a marked main part, or less
-than a quarter on a page without one, the page is read once more with
-less left out, and in the end whole. The status line then says that the
-reader view would leave too little. Front pages that are lists of
-headlines (Hacker News, lite.cnn.com) are shown whole for this reason. It
-is a set of rules and not a judgement: a list of links that belongs to the
-text (a "See also" list on a page without `<main>`) is left out with the
-menus, and Command-E brings it back.
+**Names.** The words of a class or an id are read one name at a time
+(`desktop/src/web_reader.c` has the tables):
+
+- A word that begins with navbar, navbox, navigat, sidebar, footer,
+  newsletter, advert or sponsor marks furniture, and so do the words nav
+  and navs and the names of a few sharing widgets.
+- Menu, cookie, consent, banner, share, sharing, social, related and promo
+  are as often what a text is about. One of them marks furniture only as a
+  whole word, and only if the name ends in it or goes on with words that
+  furniture is named with (bar, box, links, posts, notice and the like):
+  `cookie-banner`, `related-posts`, `vector-menu` and `social-links` are
+  furniture; `cookie-recipe`, `related-work`, `share-price`, `menu-item`,
+  `shareholder` and `promotion` are not.
+- A name that tells of furniture elsewhere marks none (`has-sidebar`,
+  `no-banner`, `menu-open`), nor does one with hero in it, nor one that
+  says what a text is filed under, as WordPress writes them
+  (`category-cookies`, `tag-social-media`, `type-post`).
+- An id counts only on `div`, lists, tables, cells and forms, and not
+  where the class says `section`: there it is made from a heading
+  (`<div class="section" id="cookies">`).
+- A heading is never left out for its own name. Inside what is left out,
+  the headings of the first three ranks in a `<header>` are shown, and so
+  is an `<h1>` in an element left out for its name: that is where pages
+  put their titles. Other text of a header (a tagline, a byline) goes
+  with it.
+- If one element left out for its name held three quarters of the page's
+  text outside links, the name was wrong about it (a frame around the
+  whole page called `container sidebar-left`, a text called
+  `sponsored-content`): the page is read again with that element let be.
+
+The pictures in what is kept and tables of data stay as they are. The
+page's colours are kept: with a main part, those that `<body>` and the
+elements around the main part give it reach into it. A form or a link
+that begins outside the main part and encloses it still holds: the fields
+in the main part are sent with the form's hidden fields, wherever those
+are; its other fields outside the main part are not sent.
+
+The view never reports a page it has emptied. Text that is left out is
+counted, and so are pictures and fields. The page is read again with less
+left out, and in the end whole, if
+
+- less than 200 characters are kept;
+- a marked main part holds less than a tenth of the page's text, or less
+  than the text beside it that is neither links nor in a header or named
+  furniture (a single `<article>` that is a teaser next to the real text);
+- on a page without a main part, less than a quarter of the text is kept.
+
+The status line then says that the reader view would leave too little.
+Front pages that are lists of headlines (Hacker News, lite.cnn.com) are
+shown whole for this reason. It is a set of rules and not a judgement:
+
+- A list of links that belongs to the text (a "See also" list on a page
+  without `<main>`) is left out with the menus, and Command-E brings it
+  back.
+- A name the tables do not know is no furniture, so a block called
+  `recirculation` stays; a long footer or cookie notice on a page with
+  little other text is taken for the page's text and stays too.
+- In a thread of comments marked with `<footer>` inside each `<article>`
+  (WordPress), the line with the commenter's name is left out.
 
 The view is decided while the page is read, in the one pass that reads it;
 there is no tree and no second copy. An element that is furniture is not
 set at all, and a block that proves to be a list of links is taken off the
-end of the item list again. A page that falls back is read two or three
-times. On the host that builds Expedition, reading a long article in the
-reader view took as long as reading it whole (a Wikipedia article, 8 ms
-either way), a news article a seventh longer for a quarter of the memory,
-and a front page that falls back a little more than twice as long. That
-shows the cost
-relative to an ordinary reading; it is not a measurement of a 68k Mac.
+end of the item list again. A page that falls back is read up to four
+times when it arrives; when it is read again for its style sheets, the
+reading begins where the first one ended. On the host that builds
+Expedition, at the first version of the view, reading a long article in
+the reader view took as long as reading it whole (a Wikipedia article,
+8 ms either way), a news article a seventh longer for a quarter of the
+memory, and a front page that falls back a little more than twice as
+long. That shows the cost relative to an ordinary reading; it is not a
+measurement of a 68k Mac. Command-E does not fetch again the pictures
+that have come.
 
 **Pages that need scripts.** Expedition runs none, so what a page puts in
 `<noscript>` is shown as ordinary text. A page is taken to be built by
-scripts if it has `<script>` or `<noscript>` and fewer than 60 characters
-of text outside `<noscript>`, at most one picture and no form field, or if
-it is shorter than 600 characters and names JavaScript with a word such as
-enable, require or disabled. Such a page gets a notice at its top with the
-link **Read this page through FrogFind**. Shift-Command-E opens the page
-in view through FrogFind whatever it is.
+scripts only if it has `<script>` or `<noscript>`, and then if
+
+- it has no form field, at most one picture, and words in `<noscript>`
+  with fewer than 60 characters of text beside them; or
+- it has fewer than 20 characters of text and no link, picture, heading
+  or field (an empty page, "Loading..."); or
+- it is shorter than 600 characters and names JavaScript with a word such
+  as enable, require or disabled (English only).
+
+A short answer with a script that counts readers ("Thank you. Your
+message was sent.", a 404 page with a heading, a page with one picture) is
+a page of its own. A page built by scripts gets a notice at its top with
+the link **Read this page through FrogFind**, and the status line says
+"Built by scripts: Shift-Command-E reads this page through FrogFind."
+Shift-Command-E opens the page in view through FrogFind whatever it is.
+The notice is part of the page as it is shown, so a page could print one
+that looks the same with a link to somewhere else. The status line is not
+the page's to write: it shows where a link leads while the button is held
+down on it, and moving off the link before letting go follows nothing.
 
 [FrogFind](http://frogfind.com/) is a service run by someone else. Its
 reader fetches a page on its own server and sends back the text as plain
-HTML. Expedition asks for `http://frogfind.com/read?a=` followed by the
-page's address, escaped (checked against the links in FrogFind's own
-results on 23 December 2026; `read.php?a=` is sent on to it). What this
-means:
+HTML. Expedition asks for `frogfind.com/read?a=` followed by the page's
+address, escaped (checked against the links in FrogFind's own results on
+23 December 2026; `read.php?a=` is sent on to it). What this means:
 
-- FrogFind sees the full address of the page, and so can anyone on the
-  network between, because FrogFind is reached over plain HTTP. An
-  address can hold a search, a session or a name. Expedition therefore
-  goes there only by a click on the notice or by Shift-Command-E, never by
-  itself.
+- FrogFind sees the full address of the page. An address can hold a
+  search, a session or a name. Expedition therefore goes there only by a
+  click on the notice or by Shift-Command-E, never by itself.
+- A page that came over HTTPS is asked for at `https://frogfind.com/`, so
+  that its address is not readable on the way there either; a page that
+  came over plain HTTP at `http://frogfind.com/`. FrogFind answered both
+  from the build host on 23 December 2026, the first over TLS 1.2
+  (ECDHE-ECDSA with AES-256-GCM, a Let's Encrypt certificate). The HTTPS
+  request costs one TLS handshake more, and it has not been tried with
+  the helper's Mbed TLS on a Mac or in QEMU. Searches still go over plain
+  HTTP (see below).
+- A name and password in the address (`https://user:secret@host/`) are
+  not sent.
+- Nothing is offered or sent for an address FrogFind could not fetch: a
+  file, a host that is a number (`192.168.1.1`), a name without a dot
+  (`intranet`), or one that ends in local, localhost, localdomain, lan,
+  internal, intranet, home, corp, arpa, test, invalid or example.
 - The page's site sees FrogFind's server and not this computer. Cookies
   for the site are not sent, so a page behind a login does not come.
 - A link from outside FrogFind gets a page that names the address and
   asks for one more click (**Continue >**). FrogFind says it keeps robots
   off that way; Expedition does not step over it.
-- The notice is not shown on files (FrogFind cannot fetch them) nor on
-  FrogFind's own pages.
+- The notice is not shown on FrogFind's own pages.
 
 **Pictures off** (Command-I). No picture is fetched; each shows its
-description in a box, as a picture of a kind Expedition cannot show does,
-or the word Picture if it has none. A click on a box fetches that one
-picture; if the picture is a link, the next click follows the link.
-Command-I again fetches the ones that wait. The choice is kept in
-`~/.config/expedition/prefs` as the line `pictures off` or `pictures on`.
-The file is written when the choice changes and can be edited by hand;
-other lines are passed over.
+description in a box with a frame twice as heavy as that of a picture
+Expedition cannot show, or the word Picture if it has none. A click on
+such a box fetches that one picture; if the picture is a link, the next
+click follows the link. Command-I again fetches the ones that wait. The
+choice is kept in `~/.config/expedition/prefs` as the line `pictures off`
+or `pictures on`. Other lines in the file are passed over when it is
+read. The file is written anew when the choice changes, with that one
+line: what else was written in it by hand is not kept.
 
 Whether pictures are on or off, a picture whose stated width or height is
-three pixels or less is not fetched, nor is one whose address has one of
-the parts in the `trackers` table of `desktop/src/web_reader.c` (Google
-Analytics and Tag Manager, DoubleClick, the Facebook pixel, Scorecard
+three pixels or less is not fetched, nor is one that the `tracker_hosts`
+and `tracker_names` tables of `desktop/src/web_reader.c` name: a picture
+on one of a dozen hosts or a name under them (Google Analytics and Tag
+Manager, DoubleClick, Google's ad server, `facebook.com/tr`, Scorecard
 Research, Quantserve, WordPress.com statistics, Bing, Twitter and LinkedIn
-counters, Matomo, and names like `/pixel.gif`). The table is short on
-purpose. It is not a blocker of advertising.
+counters), or a file called `pixel.gif`, `1x1.gif`, `__utm.gif`,
+`piwik.php` or `matomo.php`. The tables are short on purpose. They are
+not a blocker of advertising.
 
 ## What it does and does not do
 
@@ -191,16 +268,24 @@ no cookie and can set none: it learns that the picture was asked for, and
 from which address on the network, but not that this is the reader it saw
 on another site.
 
-Two addresses are of one site if their hosts end in the same two labels
-(`www.example.com` and `img.example.com`), or the same three when the
-last has two letters and the one before it is `co`, `com`, `org`, `net`,
-`ac`, `gov` or `edu` (`news.example.co.uk`). A host that is a number is a
-site by itself. This is an approximation: Expedition has no list of
-public suffixes, so two sites under a suffix it does not know
-(`a.github.io` and `b.github.io`, `x.blogspot.com`) count as one and
-share pictures with cookies. A picture of the page's own site that
-redirects to another site takes the jar along, because one fetch is one
-run of the helper.
+Two addresses are of one site if their hosts end in the same registered
+name. That is the last two labels (`www.example.com` and
+`img.example.com`), or three when the last has two letters and the one
+before it is `co`, `com`, `org`, `net`, `ac`, `gov`, `edu`, `or`, `ne`,
+`go`, `me`, `ltd`, `plc`, `sch` or `id` (`news.example.co.uk`), or one
+label more than a host that gives its users names: `github.io`,
+`gitlab.io`, `blogspot.com`, `wordpress.com`, `tumblr.com`,
+`amazonaws.com`, `s3.amazonaws.com`, `cloudfront.net`, `herokuapp.com`,
+`netlify.app`, `vercel.app`, `pages.dev`, `workers.dev`, `web.app`,
+`firebaseapp.com`, `appspot.com`, `azurewebsites.net` and `neocities.org`
+(so `a.github.io` and `b.github.io` are two sites). A host that is a
+number is a site by itself. This is an approximation: Expedition has no
+list of public suffixes, so two sites under a suffix that is in neither
+table (`a.k12.ca.us` and `b.k12.ca.us`, regional Amazon hosts) count as
+one, and a picture of the one is fetched with the jar from a page of the
+other. libcurl sends each cookie only to the hosts it was set for, so
+that matters for cookies set on the shared suffix itself. A picture of the page's own site that redirects to another site takes
+the jar along, because one fetch is one run of the helper.
 
 ## Style sheets
 
@@ -302,12 +387,20 @@ furniture), `reader-plain.html` (no such marks, a table for its layout),
 `reader-links.html` (all links) and `reader-script.html` (built by
 scripts): what the reader view keeps and leaves out, its fall back to the
 whole page, the view as a state of the window (a link, Back, the home
-page, a typed field), the notice on pages built by scripts and its link,
-that nothing goes to FrogFind without a click or the key, pictures off
-with one fetched by a click and a linked one, the prefs lines, which
-fetches may carry cookies and which hosts are one site, tracking pictures
-left out, and the reader view on pages cut short and damaged (200 rounds a
-page). It writes pictures of the window to `desktop/obj/shots`.
+page, a typed field, also where the view shows fewer fields), the notice
+on pages built by scripts, its link and the status line, short pages that
+get no notice, that nothing goes to FrogFind without a click or the key,
+FrogFind's address for pages over HTTP and HTTPS, with a name and
+password, and for hosts it is not told of, pictures off with one fetched
+by a click and a linked one, that Command-E fetches no picture again, the
+prefs lines, which fetches may carry cookies and which hosts are one
+site, tracking pictures left out, and the reader view on pages cut short
+and damaged (200 rounds a page). Short pages in the test itself check the
+rules that keep the view from losing the text: teasers and comments in
+`<article>`, names with a topic in them, a frame named for its side bar,
+titles in headers and linked headlines, a form and a link around the main
+part, and the page's colours. It writes pictures of the window to
+`desktop/obj/shots`.
 
 `python3 tools/expedition/qemu-test.py [--online]` boots the desktop on a
 QEMU Quadra 800, starts Expedition from the menu and reads a page with a

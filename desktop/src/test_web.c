@@ -559,6 +559,7 @@ static int image_named(const WebDoc *d, const char *src)
 }
 
 #define ARTICLE "https://gazette.test/news/long-reach"
+#define APP_READ "https://frogfind.com/read?a=https%3A%2F%2Fapp.example.org%2Fharbour%3Ftab%3D1"
 #define PLAIN "http://club.test/notes/rigging.html"
 
 /* The reader view as the page is read: what it keeps and leaves out of a
@@ -573,9 +574,17 @@ static void test_reader(const char *pages)
 	/* the names that mark furniture */
 	static const char *const is[] = { "nav", "main-nav", "navbar", "site-footer", "siteFooter", "cookie-banner", "social share",
 					  "related-posts", "col sidebar", "Menu", "newsletter_signup", "advertisement", "promo-box",
-					  "consent-dialog", "sharing-tools" };
+					  "consent-dialog", "sharing-tools", "cookie-law-info-bar", "cookieConsent", "main-menu",
+					  "top-banner", "related-inline", "sd-social", "wp-block-social-links", "sharedaddy",
+					  "social-media-links", "post type-post sidebar", "tagged related", "advertisements-and-more" };
+	/* and those that mark none: about furniture elsewhere, filed under a
+	 * word, or with a word of the text's own beside the topic */
 	static const char *const not[] = { "", "content", "has-sidebar", "no-banner", "menu-open", "with-footer", "naval-history",
-					   "mwAdE", "story-body", "is-related", "cabanner", "note", "shadow" };
+					   "mwAdE", "story-body", "is-related", "cabanner", "note", "shadow", "category-cookies",
+					   "category-navigation", "tag-social-media", "shares", "shareholder", "socialism", "promotion",
+					   "related-work", "menu-item", "hero-banner", "consented", "bannerless", "cookie-recipe recipe-card",
+					   "menu-section", "share-price", "post-7 post type-post status-publish format-standard hentry "
+					   "category-sponsored tag-newsletter", "term-footer", "category", "cookiesandmuchmorethanthat" };
 	for (unsigned i = 0; i < sizeof is / sizeof is[0]; i++) CHECK(web_furniture(is[i], strlen(is[i])), "\"%s\" names furniture", is[i]);
 	for (unsigned i = 0; i < sizeof not / sizeof not[0]; i++) CHECK(!web_furniture(not[i], strlen(not[i])), "\"%s\" names none", not[i]);
 
@@ -617,9 +626,15 @@ static void test_reader(const char *pages)
 	CHECK(!has(&d, "Counter words") && !has(&d, "Tiny words"), "nor is its description shown");
 	web_doc_free(&d);
 	free(body);
-	CHECK(web_tracker("https://www.google-analytics.com/collect?v=1") && web_tracker("//stats.wp.com/g.gif?x") &&
-	      web_tracker("/img/PIXEL.GIF") && !web_tracker("/pictures/brig.png") && !web_tracker("https://example.com/pixels/art.gif"),
-	      "tracking addresses");
+	static const char *const counts[] = { "https://www.google-analytics.com/collect?v=1", "//stats.wp.com/g.gif?x", "/img/PIXEL.GIF",
+					      "https://ad.doubleclick.net/x.png", "//www.facebook.com/tr?id=1", "https://FaceBook.com/tr/",
+					      "/a/pixel.gif?x=1", "http://user@bat.bing.com:80/action/0", "pixel.gif/../1x1.gif#f" };
+	static const char *const shows[] = { "/pictures/brig.png", "https://example.com/pixels/art.gif", "/gifts/pixel.gift.png",
+					     "https://example.com/doubleclick.net/x.png", "https://notdoubleclick.net/a.png",
+					     "https://www.facebook.com/trending.png", "https://facebook.com.example.net/tr?id=1",
+					     "show?u=x://doubleclick.net/", "/go?to=https://stats.wp.com/", "" };
+	for (unsigned i = 0; i < sizeof counts / sizeof counts[0]; i++) CHECK(web_tracker(counts[i]), "%s only counts readers", counts[i]);
+	for (unsigned i = 0; i < sizeof shows / sizeof shows[0]; i++) CHECK(!web_tracker(shows[i]), "%s is a picture to show", shows[i]);
 
 	/* A page with no such marks: menus, lists of links, the search form
 	 * and what is named a side bar or a footer go; the rest stays. */
@@ -697,13 +712,13 @@ static void test_reader(const char *pages)
 	 * with a link to FrogFind's reader for the page. */
 	body = slurp(pages, "reader-script.html", &n);
 	for (int reader = 0; reader < 2; reader++) {
-		web_parse(&d, "https://app.test/harbour?tab=1#top", "text/html", body, n, 1 << 20, reader ? &ws : &off);
+		web_parse(&d, "https://app.example.org/harbour?tab=1#top", "text/html", body, n, 1 << 20, reader ? &ws : &off);
 		t = all_text(&d);
 		CHECK(d.scripted && !strncmp(t, "This page seems to be built by scripts", 38) && strstr(t, "|Read this page through FrogFind|") &&
-		      strstr(t, "someone else's service, reached over plain HTTP") && strstr(t, "You need to enable JavaScript to run this app."),
+		      strstr(t, "someone else's service, and it sees this page's address") && strstr(t, "You need to enable JavaScript to run this app."),
 		      "the notice, then the page's <noscript>: %s", t);
 		it = item_with(&d, "Read this page through FrogFind");
-		CHECK(it && it->link >= 0 && !strcmp(web_str(&d, d.links[it->link]), "http://frogfind.com/read?a=https%3A%2F%2Fapp.test%2Fharbour%3Ftab%3D1"),
+		CHECK(it && it->link >= 0 && !strcmp(web_str(&d, d.links[it->link]), APP_READ),
 		      "the notice's link: %s", it && it->link >= 0 ? web_str(&d, d.links[it->link]) : "(none)");
 		it = item_with(&d, "You need to enable");
 		CHECK(it && it->link < 0 && it->ink == C_BLACK, "<noscript> is ordinary text");
@@ -711,10 +726,15 @@ static void test_reader(const char *pages)
 		check_layout(&l, &d, 300, "reader-script.html");
 		web_doc_free(&d);
 	}
-	/* not for a file, which FrogFind cannot fetch, nor for FrogFind */
-	web_parse(&d, "file:///home/me/app.html", "text/html", body, n, 1 << 20, &off);
-	CHECK(!d.scripted && has(&d, "You need to enable") && !has(&d, "FrogFind"), "no notice on a file");
-	web_doc_free(&d);
+	/* not for a file or a page of the local network, which FrogFind
+	 * cannot fetch, nor for FrogFind */
+	static const char *const unread[] = { "file:///home/me/app.html", "http://192.168.1.1/admin?session=42", "http://localhost:631/",
+					      "http://intranet/wiki", "https://printer.local/", "http://app.test/", "http://[::1]/" };
+	for (unsigned i = 0; i < sizeof unread / sizeof unread[0]; i++) {
+		web_parse(&d, unread[i], "text/html", body, n, 1 << 20, &off);
+		CHECK(!d.scripted && has(&d, "You need to enable") && !has(&d, "FrogFind"), "no notice on %s", unread[i]);
+		web_doc_free(&d);
+	}
 	web_parse(&d, "http://www.frogfind.com/app", "text/html", body, n, 1 << 20, &off);
 	CHECK(!d.scripted, "no notice on FrogFind's own pages");
 	web_doc_free(&d);
@@ -722,7 +742,19 @@ static void test_reader(const char *pages)
 	static const struct { const char *page; int scripted; } cases[] = {
 		{ "<div id=app></div><script src=a.js></script>", 1 },
 		{ "<div id=app>Loading...</div><script>var a = '<p>not text</p>';</script>", 1 },
-		{ "<h1>JavaScript is not available.</h1><p>Please enable JavaScript or switch to a supported browser to continue.</p>", 1 },
+		{ "<h1>JavaScript is not available.</h1><p>Please enable JavaScript or switch to a supported browser to continue.</p>"
+		  "<script src=a.js></script>", 1 },
+		{ "<noscript><h1>Sorry</h1><p>This site does not work without scripts.</p></noscript><div id=root></div>", 1 },
+		/* short answers that are pages of their own, with a script that counts readers */
+		{ "<p>Thank you. Your message was sent.</p><script src=count.js></script>", 0 },
+		{ "<h1>404 Not Found</h1><script src=count.js></script>", 0 },
+		{ "<p>Moved <a href=/new>here</a></p><script src=count.js></script>", 0 },
+		{ "<img src=only.png alt=One><script src=count.js></script>", 0 },
+		{ "<frameset><frame src=a.html><frame src=b.html></frameset><script src=count.js></script>", 0 },
+		/* and pages about scripts that have none */
+		{ "<h1>JavaScript basics</h1><p>You need a text editor to write JavaScript.</p>", 0 },
+		{ "<p>How do I enable dark mode? I write JavaScript all day.</p>", 0 },
+		{ "<h1>JavaScript is not available.</h1><p>Please enable JavaScript or switch to a supported browser to continue.</p>", 0 },
 		{ "<p>Hello.</p>", 0 },
 		{ "", 0 },
 		{ "<p>Hello.</p><img src=a.png alt=A><img src=b.png alt=B><script src=a.js></script>", 0 },
@@ -731,16 +763,32 @@ static void test_reader(const char *pages)
 		{ "<p>JavaScript is a language for scripts in pages.</p>", 0 },
 	};
 	for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-		web_parse(&d, "https://example.test/", "text/html", cases[i].page, strlen(cases[i].page), 1 << 20, &off);
+		web_parse(&d, "https://example.org/", "text/html", cases[i].page, strlen(cases[i].page), 1 << 20, &off);
 		CHECK(d.scripted == cases[i].scripted, "built by scripts or not: %s", cases[i].page);
 		web_doc_free(&d);
 	}
 	char out[WEB_URL_MAX], tiny[40];
-	CHECK(!web_frogfind("http://a.test/b c?d=e&f#g", out, sizeof out) && !strcmp(out, "http://frogfind.com/read?a=http%3A%2F%2Fa.test%2Fb%20c%3Fd%3De%26f"),
-	      "FrogFind's reader: %s", out);
+	CHECK(!web_frogfind("http://a.example.com/b c?d=e&f#g", out, sizeof out) &&
+	      !strcmp(out, "http://frogfind.com/read?a=http%3A%2F%2Fa.example.com%2Fb%20c%3Fd%3De%26f"), "FrogFind's reader: %s", out);
+	/* a page that came over TLS is asked for over TLS, so that its address is not read on the way */
+	CHECK(!web_frogfind("https://a.example.com/100%?q=\xc3\xa9", out, sizeof out) &&
+	      !strcmp(out, "https://frogfind.com/read?a=https%3A%2F%2Fa.example.com%2F100%25%3Fq%3D%C3%A9"), "FrogFind's reader over TLS: %s", out);
+	/* a name and password in the address are not FrogFind's to know */
+	CHECK(!web_frogfind("https://user:secret@example.com/private?token=abc", out, sizeof out) &&
+	      !strcmp(out, "https://frogfind.com/read?a=https%3A%2F%2Fexample.com%2Fprivate%3Ftoken%3Dabc"), "without the name and password: %s", out);
+	CHECK(!web_frogfind("http://me@example.com:8080/a@b", out, sizeof out) &&
+	      !strcmp(out, "http://frogfind.com/read?a=http%3A%2F%2Fexample.com%3A8080%2Fa%40b"), "an @ in the path stays: %s", out);
 	CHECK(web_frogfind("file:///a", out, sizeof out) && web_frogfind("about:home", out, sizeof out) &&
-	      web_frogfind("http://frogfind.com/?q=x", out, sizeof out) && web_frogfind("http://a.test/a-long-address", tiny, sizeof tiny),
+	      web_frogfind("http://frogfind.com/?q=x", out, sizeof out) && web_frogfind("https://www.frogfind.com/read?a=x", out, sizeof out) &&
+	      web_frogfind("http://a.example.com/a-long-address", tiny, sizeof tiny),
 	      "no reader for files, Expedition's pages, FrogFind or an address that does not fit");
+	CHECK(!web_frogfind("http://frogfind.com.evil.example.net/", out, sizeof out) && !web_frogfind("http://frogfind.com@evil.example.net/", out, sizeof out) &&
+	      !strcmp(out, "http://frogfind.com/read?a=http%3A%2F%2Fevil.example.net%2F"), "a host that only looks like FrogFind's: %s", out);
+	static const char *const local[] = { "http://192.168.1.1/admin?session=42", "http://localhost:631/", "http://intranet/wiki",
+					     "https://nas.local/", "http://[fe80::1]/", "http://user:pw@10.0.0.2/", "http://dev.test/",
+					     "http://router.lan./", "http://box.home.arpa/", "http://127.0.0.1:8000/", "http://x.internal/y" };
+	for (unsigned i = 0; i < sizeof local / sizeof local[0]; i++)
+		CHECK(web_frogfind(local[i], out, sizeof out), "FrogFind is not told of %s", local[i]);
 
 	/* Pictures off: listed, and waiting for a click. */
 	WebStyles nopics = { .width = 600, .max = 1 << 20, .no_pics = 1 };
@@ -767,6 +815,20 @@ static void test_reader(const char *pages)
 		{ "https://user@example.com/", "https://EXAMPLE.com./", 1 },
 		{ "https://example.com/", "https://example.com.evil.test/", 0 },
 		{ "https://example.com@evil.test/", "https://example.com/", 0 },
+		/* under names that many register sites under */
+		{ "https://alice.or.jp/", "https://bob.or.jp/", 0 },
+		{ "https://img.alice.or.jp/", "https://alice.or.jp/", 1 },
+		{ "https://a.me.uk/", "https://b.me.uk/", 0 },
+		{ "https://x.id.au/", "https://y.id.au/", 0 },
+		{ "https://one.sch.uk/", "https://two.sch.uk/", 0 },
+		{ "https://a.github.io/", "https://b.github.io/", 0 },
+		{ "https://www.a.github.io/", "https://a.github.io/x", 1 },
+		{ "https://github.io/", "https://a.github.io/", 0 },
+		{ "https://a.blogspot.com/", "https://b.blogspot.com/", 0 },
+		{ "https://a.s3.amazonaws.com/", "https://b.s3.amazonaws.com/", 0 },
+		{ "https://a.s3.amazonaws.com/", "https://a.s3.amazonaws.com/x.png", 1 },
+		{ "https://one.pages.dev/", "https://two.pages.dev/", 0 },
+		{ "https://www.example.com/", "https://or.example.com/", 1 },
 		{ "file:///a/b.html", "https://example.com/", 0 },
 		{ "file:///a/b.html", "file:///a/c.png", 0 },
 		{ "about:home", "about:home", 0 },
@@ -817,6 +879,229 @@ static void test_reader(const char *pages)
 	web_layout_free(&l);
 }
 
+/* Two paragraphs' worth of a page's own words, in the pages below. */
+#define PARA "<p>The harbour was quiet when the ferry came in, and the men on the quay watched it without much interest. " \
+	     "It had been a long winter and the boats had stayed in.</p>"
+#define STORY PARA PARA PARA
+
+static void read_page(WebDoc *d, const char *page, int reader)
+{
+	WebStyles ws = { .width = 600, .max = 1 << 20, .reader = reader };
+	web_parse(d, "https://example.org/page", "text/html", page, strlen(page), 1 << 20, &ws);
+}
+
+/* What the reader view must not get wrong: pages where a mark or a name
+ * misleads it, titles, forms and links that reach into the main part,
+ * and the page's colours. */
+static void test_reader_rules(const char *pages)
+{
+	size_t n;
+	WebDoc d, whole;
+	WebLayout l = { 0 };
+	char url[WEB_URL_MAX], *post = NULL;
+
+	/* <article> around each teaser or comment is no main part: the text is in none. */
+	static const char teasers[] =
+		"<div class=essay><h1>Essay title</h1>" STORY "</div><div class=more><h2>You may also like</h2>"
+		"<article><h3><a href=/a>Card one</a></h3><p>Teaser words one, which run on for a sentence or two.</p></article>"
+		"<article><h3><a href=/b>Card two</a></h3><p>Teaser words two, which run on for a sentence or two.</p></article></div>";
+	read_page(&d, teasers, 1);
+	CHECK(d.reader == 1 && d.read_as == 1 && has(&d, "Essay title") && has(&d, "harbour"), "teasers in <article> do not hide the essay: %d %d, %s",
+	      d.reader, d.read_as, all_text(&d));
+	web_doc_free(&d);
+	static const char comments[] =
+		"<div id=post-7 class='post type-post category-navigation tag-newsletter'><h2>Post title</h2>" PARA "</div><ol>"
+		"<li><article class=comment-body><b>Mara</b> says: Comment words one. " PARA PARA "</article>"
+		"<li><article class=comment-body><b>Jon</b> says: Comment words two. " PARA PARA "</article></ol>"
+		"<div id=sidebar><p>Sidebar words</p></div>";
+	read_page(&d, comments, 1);
+	CHECK(d.reader == 1 && has(&d, "Post title") && has(&d, "Comment words two") && !has(&d, "Sidebar words"),
+	      "comments in <article> do not hide the post: %s", all_text(&d));
+	web_doc_free(&d);
+	/* One <article> that holds less than the text beside it is none either. */
+	static const char beside[] =
+		"<div>" STORY "</div><article><p>Teaser words: a piece of some length, more than two hundred characters of it, so that the "
+		"view does not fall back for the piece being short: one two three four five six seven eight nine ten eleven twelve "
+		"thirteen fourteen fifteen sixteen.</p></article><footer>Footer words</footer>";
+	read_page(&d, beside, 1);
+	CHECK(d.reader == 1 && d.read_as == 1 && has(&d, "harbour") && has(&d, "Teaser words") && !has(&d, "Footer words"),
+	      "an <article> smaller than the text beside it: %d, %s", d.read_as, all_text(&d));
+	web_doc_free(&d);
+	/* but a menu of links beside the main part does not count against it */
+	static const char menu[] =
+		"<div><a href=1>A long list of links that is no text of the page</a> <a href=2>and goes on for as long as the story does</a> "
+		"<a href=3>with one link after another to other pages of the site</a> <a href=4>and more of them than a reader would want "
+		"to see before the story that the page is there for begins at last</a></div><article><h1>Story</h1>" PARA PARA "</article>";
+	read_page(&d, menu, 1);
+	CHECK(d.reader == 1 && d.read_as == 2 && has(&d, "harbour") && !has(&d, "A long list") && !d.n_links,
+	      "links beside the main part: %d, %d links, %s", d.read_as, d.n_links, all_text(&d));
+	web_doc_free(&d);
+	/* <main> is the main part where there is one, and an <article> outside it is not. */
+	static const char both[] = "<article>Teaser words outside</article><main><h1>Main title</h1>" STORY "</main>";
+	read_page(&d, both, 1);
+	CHECK(d.reader == 1 && d.read_as == 2 && has(&d, "Main title") && !has(&d, "Teaser words"), "<main> and an <article> outside it: %s", all_text(&d));
+	web_doc_free(&d);
+	/* Elements and attributes that only look like the mark of a main part. */
+	static const char looks[] = "<main-nav>Custom words</main-nav><div data-role=main>Data words</div><nav>Menu words</nav>" STORY;
+	read_page(&d, looks, 1);
+	CHECK(d.reader == 1 && d.read_as == 1 && has(&d, "Custom words") && has(&d, "harbour") && !has(&d, "Menu words"),
+	      "<main-nav> and data-role=main mark no main part: %d, %s", d.read_as, all_text(&d));
+	web_doc_free(&d);
+
+	/* A name with a topic in it that is the text's own, inside the main part. */
+	static const char recipe[] =
+		"<main><article class='post type-post category-cookies'><h1>Brown butter cookies</h1>" STORY
+		"<div id=recipe class='cookie-recipe recipe-card'><h3>Ingredients</h3><ul><li>225 g butter<li>300 g flour</ul>"
+		"<h3>Method</h3><ol><li>Brown the butter.<li>Bake for 12 minutes.</ol></div>"
+		"<div class=cookie-notice>Cookie words</div><div class='sharedaddy sd-sharing-enabled'>Share words</div></article></main>";
+	read_page(&d, recipe, 1);
+	CHECK(d.reader == 1 && has(&d, "225 g butter") && has(&d, "Bake for 12 minutes") && !has(&d, "Cookie words") && !has(&d, "Share words"),
+	      "a recipe card named for cookies stays: %s", all_text(&d));
+	web_doc_free(&d);
+	/* An id made from a section's title. */
+	static const char sections[] =
+		"<div class=body><h1>Guide</h1>" STORY "<div class=section id=cookies><h2>Cookies</h2><p>Section words one.</p></div>"
+		"<div id=related-work class='section level2'><h2>Related work</h2><p>Section words two.</p></div>"
+		"<div id=footer><p>Footer words</p></div></div>";
+	read_page(&d, sections, 1);
+	CHECK(d.reader == 1 && has(&d, "Section words one") && has(&d, "Section words two") && !has(&d, "Footer words"),
+	      "sections with ids made from their titles stay: %s", all_text(&d));
+	web_doc_free(&d);
+	/* A frame around the whole page whose name speaks of the side bar: it
+	 * is let be, and the side bar in it still goes. */
+	static const char frame[] =
+		"<div class='container sidebar-left'><div class=bs-sidebar><p>Sidebar words</p></div>"
+		"<div class=col><h1>Install</h1>" STORY "</div></div><div class=footer-fixed>Footer words</div>";
+	read_page(&d, frame, 1);
+	CHECK(d.reader == 1 && d.read_as == 1 && has(&d, "Install") && has(&d, "harbour") && !has(&d, "Sidebar words") && !has(&d, "Footer words"),
+	      "a frame named for its side bar: %d, %s", d.reader, all_text(&d));
+	web_doc_free(&d);
+	/* the same inside a main part, and left open at the end of the page */
+	static const char named[] = "<nav>Menu words</nav><main><div class=sponsored-content><h1>Title</h1>" STORY "<p>End words.";
+	read_page(&d, named, 1);
+	CHECK(d.reader == 1 && d.read_as == 2 && has(&d, "End words") && !has(&d, "Menu words"), "a main part in a misnamed element: %d %d, %s",
+	      d.reader, d.read_as, all_text(&d));
+	web_doc_free(&d);
+	/* A real side bar with more words than the text, but most of them links, still goes. */
+	static const char sidebar[] =
+		"<div class=post><h1>Short post</h1>" PARA PARA "</div><div class=sidebar><h3>Archives</h3>"
+		"<ul><li><a href=1>A long title of an older post in the archives of the site</a><li><a href=2>Another long title of a post "
+		"that was written some years ago</a><li><a href=3>And a third one, as long as the others, about nothing much</a>"
+		"<li><a href=4>The fourth and last of them, to make the side bar the longer part</a></ul><p>Sidebar words.</p></div>";
+	read_page(&d, sidebar, 1);
+	CHECK(d.reader == 1 && has(&d, "Short post") && !has(&d, "Sidebar words") && !has(&d, "Archives"), "a long side bar of links goes: %s", all_text(&d));
+	web_doc_free(&d);
+
+	/* Titles: the headings of a header, the first heading of what is
+	 * named as furniture, a linked title over a line of links, and a
+	 * headline that is the page's <title>. */
+	static const char titles[] =
+		"<title>Why will my diesel not start in the cold? | Harbour talk</title>"
+		"<header><h1><a href=/>Site name</a></h1><p>Tagline words</p><nav><h2>Menu heading</h2></nav></header>"
+		"<div class=page-banner><h1>Rope work</h1><p>Banner words</p><h2>Banner second</h2></div>"
+		"<div class=post><header class=post-header><h2>Post title</h2><p>Byline words</p></header>"
+		"<div class=post-head><h3><a href=/log>On keeping a proper ship's log at sea</a></h3><small>by <a href=/t>Tom</a> in "
+		"<a href=/c/logs>Logs</a>, <a href=/c/boats>Boats</a> | <a href=#c>2 Comments</a></small></div>" STORY "</div>"
+		"<table><tr><td><a href=item>Why will my diesel not start in the cold?</a><tr><td>120 points by <a href=u>joe</a> "
+		"<a href=i>5 hours ago</a> | <a href=h>hide</a> | <a href=p>past</a> | <a href=f>favorite</a></table>"
+		"<ul><li><a href=1>Menu one</a><li><a href=2>Menu two</a><li><a href=3>Menu three</a></ul>";
+	read_page(&d, titles, 1);
+	const char *t = all_text(&d);
+	static const char *const kept[] = { "Site name", "Rope work", "Post title", "On keeping a proper", "2 Comments", "harbour",
+					    "Why will my diesel", "5 hours ago" };
+	static const char *const gone[] = { "Tagline words", "Menu heading", "Banner words", "Banner second", "Byline words", "Menu one" };
+	CHECK(d.reader == 1, "the page of titles in the reader view: %d", d.reader);
+	for (unsigned i = 0; i < sizeof kept / sizeof kept[0]; i++) CHECK(strstr(t, kept[i]), "reader view keeps the title \"%s\": %s", kept[i], t);
+	for (unsigned i = 0; i < sizeof gone / sizeof gone[0]; i++) CHECK(!strstr(t, gone[i]), "reader view leaves out \"%s\": %s", gone[i], t);
+	const WebItem *it = item_with(&d, "Site name");
+	CHECK(it && it->link >= 0 && it->style & WS_BIG, "a heading kept from a header is a heading, with its link");
+	web_layout(&l, &d, 400);
+	check_layout(&l, &d, 400, "titles");
+	/* each on a line of its own */
+	int y = -1, lines = 0;
+	for (int i = 0; i < l.n_frags; i++) {
+		const WebItem *fi = &d.items[l.frags[i].item];
+		if (fi->kind == WI_TEXT && fi->style & WS_BIG && l.frags[i].y != y) lines++, y = l.frags[i].y;
+	}
+	CHECK(lines >= 3, "the kept headings stand on lines of their own: %d", lines);
+	web_doc_free(&d);
+
+	/* A view that would be empty, though no text was left out. */
+	static const char fields[] = "<title>Sign in</title><nav><form action=/in><input name=u><input type=password name=p>"
+				     "<input type=submit value=Go></form></nav>";
+	read_page(&d, fields, 1);
+	CHECK(d.reader == 2 && d.n_controls == 3 && d.n_items >= 3, "a page of fields only is shown whole: %d, %d items", d.reader, d.n_items);
+	web_doc_free(&d);
+
+	/* A form around the whole page, as ASP.NET writes it: the fields in
+	 * the main part are the form's, and its hidden ones are sent. */
+	static const char around[] =
+		"<form method=post action=/board><input type=hidden name=__VIEWSTATE value=abc><div>Menu words <input name=menu></div>"
+		"<main><h1>Notice board</h1>" STORY "<p>Search: <input name=q value=tide> <input type=submit name=go value=Find></p></main>"
+		"<input type=hidden name=__EVENT value=x></form>";
+	read_page(&d, around, 1);
+	int find = -1;
+	for (int i = 0; i < d.n_controls; i++)
+		if (d.controls[i].type == WC_SUBMIT) find = i;
+	CHECK(d.reader == 1 && !has(&d, "Menu words") && d.n_forms == 1 && find >= 0 && d.controls[find].form == 0,
+	      "a form around the main part: %d forms, control %d", d.n_forms, find);
+	CHECK(find >= 0 && !web_form_submit(&d, 0, find, url, sizeof url, &post) && post && !strcmp(url, "https://example.org/board") &&
+	      !strcmp(post, "__VIEWSTATE=abc&q=tide&go=Find&__EVENT=x"), "it is sent with its hidden fields: %s", post ? post : "(none)");
+	free(post);
+	web_doc_free(&d);
+	/* A link around the main part. */
+	static const char linked[] = "<a href=/out>Out words</a> <a href=/story><article><h2>Story title</h2>" STORY "</article></a>";
+	read_page(&d, linked, 1);
+	it = item_with(&d, "harbour");
+	CHECK(d.reader == 1 && !has(&d, "Out words") && d.n_links == 1 && it && it->link == 0 && !strcmp(web_str(&d, d.links[0]), "/story"),
+	      "a link around the main part: %d links", d.n_links);
+	web_doc_free(&d);
+
+	/* The page's colours reach into the main part from outside it. */
+	static const char colours[] =
+		"<style>.wrap { color: #cc0000 } body { background: #000080 }</style><body text=#ffffff link=#ffff00>"
+		"<div class=wrap><p>Out words</p><main><p>Red words. <a href=x>Link words</a></p>" STORY "</main></div>";
+	read_page(&d, colours, 1);
+	read_page(&whole, colours, 0);
+	const WebItem *a = item_with(&d, "Red words"), *b = item_with(&whole, "Red words");
+	CHECK(d.reader == 1 && !has(&d, "Out words") && d.bg == whole.bg && d.bg != C_WHITE && a && b && a->ink == b->ink && a->ink != C_BLACK,
+	      "the main part in the page's colours: background %d and %d", d.bg, whole.bg);
+	a = item_with(&d, "Link words");
+	b = item_with(&whole, "Link words");
+	CHECK(a && b && a->ink == b->ink && a->ink != C_BLUE, "and its links in the colour <body> gives them");
+	web_doc_free(&d);
+	web_doc_free(&whole);
+
+	/* How far the view went, and no further when the same page is read again. */
+	static const struct { const char *name; int as; } went[] = {
+		{ "reader-article.html", 2 }, { "reader-plain.html", 1 }, { "reader-links.html", 0 }
+	};
+	for (unsigned i = 0; i < sizeof went / sizeof went[0]; i++) {
+		char *body = slurp(pages, went[i].name, &n);
+		for (int again = 0; again <= 3; again++) {
+			WebStyles ws = { .width = 600, .max = 1 << 20, .reader = 1, .read_as = again };
+			int want = again && again - 1 < went[i].as ? again - 1 : went[i].as;
+			web_parse(&d, ARTICLE, "text/html", body, n, 1 << 20, &ws);
+			CHECK(d.read_as == want && d.reader == (want ? 1 : 2), "%s read again from %d: %d, %d", went[i].name, again - 1, d.read_as, d.reader);
+			web_doc_free(&d);
+		}
+		free(body);
+	}
+
+	/* A picture that is off has a box of its own look: wider by its heavier frame. */
+	static const char pic[] = "<p><img src=a.png alt=Plate></p>";
+	WebStyles nopics = { .width = 600, .max = 1 << 20, .no_pics = 1 };
+	web_parse(&d, "https://example.org/", "text/html", pic, sizeof pic - 1, 1 << 20, &nopics);
+	web_layout(&l, &d, 300);
+	int off_w = l.n_frags ? l.frags[0].w : 0;
+	CHECK(d.n_images == 1 && d.images[0].state == WIMG_OFF, "a picture that is off");
+	d.images[0].state = WIMG_BAD;
+	web_layout(&l, &d, 300);
+	CHECK(l.n_frags && off_w == l.frags[0].w + 2, "its box is not that of a picture that cannot be shown: %d and %d", off_w, l.n_frags ? l.frags[0].w : 0);
+	web_doc_free(&d);
+	web_layout_free(&l);
+}
+
 /* The view's part: the reader view as a state of the window, FrogFind by
  * a click or a key only, pictures off with one fetched by a click, and
  * which fetches may carry cookies. */
@@ -863,6 +1148,7 @@ static void test_reading(const char *pages, const char *pics)
 	CHECK(!strcmp(web.url, ARTICLE) && !strcmp(web.addr, ARTICLE) && web.hist_n == 2, "the address is the page's own: %s", web.addr);
 	CHECK(strstr(web_status(&web), "Reader view") && !web.status[0], "the status line says so: %s", web_status(&web));
 	CHECK(web_next_sheet(&web, url, sizeof url) < 0, "the sheets that failed are not asked for again");
+	CHECK(web_next_image(&web, url, sizeof url) < 0, "nor the pictures: %s", url);
 	web_draw(&web, &surf);
 	shot("14-reader");
 	/* It stays on for the next page, by a link, */
@@ -900,14 +1186,28 @@ static void test_reading(const char *pages, const char *pics)
 	key(18, DESK_MOD_META);
 	CHECK(web.doc.reader && web.doc.n_controls == 8 && !strcmp(web.doc.controls[1].edit, "start!"), "a field keeps what was typed");
 	key(18, DESK_MOD_META);
+	/* also where the reader view shows fewer fields than the page has */
+	static const char two[] = "<form action=/a><input name=top value=one></form><main><h1>Fields</h1>" STORY
+				  "<form action=/b><input name=q value=two> <input type=submit value=Go></form></main>";
+	web_open(&web, "http://example.com/fields");
+	web_page(&web, "http://example.com/fields", "text/html", strdup(two), sizeof two - 1, 0);
+	CHECK(web.doc.n_controls == 3 && where(-1, 1, &x, &y), "the second field");
+	click(x, y);
+	type("!");
+	key(18, DESK_MOD_META);
+	CHECK(web.doc.reader == 1 && web.doc.n_controls == 2 && !strcmp(web.doc.controls[0].edit, "two!"), "the field of the main part keeps what was typed: %s",
+	      web.doc.n_controls ? web.doc.controls[0].edit : "");
+	key(18, DESK_MOD_META);
+	CHECK(web.doc.n_controls == 3 && !strcmp(web.doc.controls[0].edit, "one") && !strcmp(web.doc.controls[1].edit, "two!"),
+	      "and has it still on the whole page");
 
 	/* A page built by scripts is shown with its notice and nothing is
 	 * fetched; the click on the notice goes to FrogFind. */
-	#define APP_READ "http://frogfind.com/read?a=https%3A%2F%2Fapp.test%2Fharbour%3Ftab%3D1"
-	web_open(&web, "https://app.test/harbour?tab=1");
-	flags = web_page(&web, "https://app.test/harbour?tab=1", "text/html", slurp(pages, "reader-script.html", &n), n, 0);
-	CHECK(!(flags & WEB_GO) && !web.loading && web.doc.scripted && !strcmp(web.url, "https://app.test/harbour?tab=1"),
+	web_open(&web, "https://app.example.org/harbour?tab=1");
+	flags = web_page(&web, "https://app.example.org/harbour?tab=1", "text/html", slurp(pages, "reader-script.html", &n), n, 0);
+	CHECK(!(flags & WEB_GO) && !web.loading && web.doc.scripted && !strcmp(web.url, "https://app.example.org/harbour?tab=1"),
 	      "a page built by scripts is shown, and Expedition goes nowhere by itself");
+	CHECK(strstr(web_status(&web), "Shift-Command-E") && !web.status[0], "the status line offers FrogFind too: %s", web_status(&web));
 	CHECK(web_next_sheet(&web, url, sizeof url) < 0 && web_next_image(&web, url, sizeof url) < 0, "nor does it fetch anything for it");
 	web_draw(&web, &surf);
 	shot("17-scripts");
@@ -915,17 +1215,21 @@ static void test_reading(const char *pages, const char *pics)
 	flags = click(x, y);
 	CHECK(flags & WEB_GO && !strcmp(web.req.url, APP_READ), "the click goes to FrogFind's reader: %s", web.req.url);
 	web_stopped(&web);
-	/* Shift-Command-E: any page of the network, and no other. */
-	web_open(&web, ARTICLE "#navigation");
-	web_page(&web, ARTICLE "#navigation", "text/html", slurp(pages, "reader-article.html", &n), n, 0);
-	CHECK(!web.doc.scripted && !has(&web.doc, "Read this page through"), "no notice on a page with its text");
+	/* Shift-Command-E: any page of the public network, and no other. */
+	web_open(&web, "http://news.example.com/long-reach#navigation");
+	web_page(&web, "http://news.example.com/long-reach#navigation", "text/html", slurp(pages, "reader-article.html", &n), n, 0);
+	CHECK(!web.doc.scripted && !has(&web.doc, "Read this page through") && !strcmp(web_status(&web), ""), "no notice on a page with its text");
 	flags = key(18, DESK_MOD_META | DESK_MOD_SHIFT);
-	CHECK(flags & WEB_GO && !strcmp(web.req.url, "http://frogfind.com/read?a=https%3A%2F%2Fgazette.test%2Fnews%2Flong-reach") && !web.styles.reader,
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, "http://frogfind.com/read?a=http%3A%2F%2Fnews.example.com%2Flong-reach") && !web.styles.reader,
 	      "Shift-Command-E: %s", web.req.url);
 	web_stopped(&web);
+	web_open(&web, ARTICLE);
+	web_page(&web, ARTICLE, "text/html", slurp(pages, "reader-article.html", &n), n, 0);
+	flags = key(18, DESK_MOD_META | DESK_MOD_SHIFT);
+	CHECK(!(flags & WEB_GO) && !web.loading && strstr(web.status, "public network"), "not for a host of the local network: %s", web.status);
 	web_open(&web, "about:home");
 	flags = key(18, DESK_MOD_META | DESK_MOD_SHIFT);
-	CHECK(!(flags & WEB_GO) && !web.loading && strstr(web.status, "network"), "not for Expedition's own pages: %s", web.status);
+	CHECK(!(flags & WEB_GO) && !web.loading && strstr(web.status, "public network"), "not for Expedition's own pages: %s", web.status);
 	web_open(&web, "http://frogfind.com/?q=sailing");
 	web_page(&web, "http://frogfind.com/?q=sailing", "text/html", strdup("<p>Results</p>"), 14, 0);
 	flags = key(18, DESK_MOD_META | DESK_MOD_SHIFT);
@@ -965,15 +1269,36 @@ static void test_reading(const char *pages, const char *pics)
 	shot("19-one-picture");
 	/* The reader view keeps pictures off, too. */
 	key(18, DESK_MOD_META);
-	CHECK(web.doc.reader == 1 && web.doc.n_images == 4 && web.doc.images[0].state == WIMG_OFF && web_next_image(&web, url, sizeof url) < 0,
+	CHECK(web.doc.reader == 1 && web.doc.n_images == 4 && web.doc.images[2].state == WIMG_OFF && web_next_image(&web, url, sizeof url) < 0,
 	      "the reader view with pictures off");
+	/* and the pictures that were fetched by a click: they are not fetched again */
+	CHECK(web.doc.images[0].state == WIMG_OK && web.doc.images[0].pic.px && web.doc.images[1].state == WIMG_OK && web.pic_bytes > 0,
+	      "the reader view keeps the pictures that came: %d %d", web.doc.images[0].state, web.doc.images[1].state);
 	key(18, DESK_MOD_META);
+	CHECK(web.doc.n_images == 5 && web.doc.images[0].state == WIMG_OK && web.doc.images[1].state == WIMG_OK && web.doc.images[4].state == WIMG_OFF,
+	      "and so does the whole page after it");
 	/* On again: those that wait are fetched. */
 	flags = key(23, DESK_MOD_META);
 	CHECK(flags & WEB_PREFS && flags & WEB_IMAGES && !web.styles.no_pics && web_prefs(&web, prefs, sizeof prefs) && !strcmp(prefs, "pictures on\n"),
 	      "Command-I again: %s", prefs);
 	i = web_next_image(&web, url, sizeof url);
-	CHECK(i == 0 && web.doc.images[4].state == WIMG_WAIT, "the pictures are wanted again: %d", i);
+	CHECK(i == 2 && web.doc.images[4].state == WIMG_WAIT, "the pictures that did not come are wanted: %d", i);
+	/* Command-E fetches no picture again that has come, nor one that could not be had. */
+	web_image(&web, 2, (const uint8_t *)png, pn);
+	web_image(&web, web_next_image(&web, url, sizeof url), NULL, 0);
+	web_image(&web, web_next_image(&web, url, sizeof url), (const uint8_t *)png, pn);
+	long held = web.pic_bytes;
+	CHECK(web_next_image(&web, url, sizeof url) < 0 && web.doc.images[3].state == WIMG_BAD && web.doc.images[4].state == WIMG_OK, "all five have come or failed");
+	key(18, DESK_MOD_META);
+	CHECK(web.doc.reader == 1 && web.doc.n_images == 4 && web.doc.images[0].state == WIMG_OK && web.doc.images[2].pic.px &&
+	      web.doc.images[3].state == WIMG_BAD && web_next_image(&web, url, sizeof url) < 0 && web.pic_bytes > 0 && web.pic_bytes < held,
+	      "Command-E keeps the pictures in hand: %ld of %ld bytes", web.pic_bytes, held);
+	web_draw(&web, &surf);
+	key(18, DESK_MOD_META);
+	i = web_next_image(&web, url, sizeof url);
+	CHECK(!web.doc.reader && web.doc.images[2].state == WIMG_OK && i == 4 && !strcmp(url, "https://gazette.test/pictures/side.png"),
+	      "only the side bar's picture, which the reader view let go, is fetched again: %d", i);
+	web_image(&web, 4, NULL, 0);
 	free(png);
 	/* The prefs file as it is read at the start. */
 	web_set_prefs(&web, "# mine\npictures off \r\nsomething else\n", 36);
@@ -1351,6 +1676,7 @@ int main(int argc, char **argv)
 	test_tables(argv[1]);
 	test_garbage(argv[1]);
 	test_reader(argv[1]);
+	test_reader_rules(argv[1]);
 	test_reading(argv[1], argv[2]);
 	test_view(argv[1], argv[2]);
 	test_browse(argv[1]);

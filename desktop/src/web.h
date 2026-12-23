@@ -143,6 +143,7 @@ typedef struct {
 	int partial;		/* the page was longer than the memory allowed */
 	long used, max;		/* bytes */
 	uint8_t reader;		/* the reader view: 1 this is it, 2 it left too little, so this is the whole page */
+	uint8_t read_as;	/* how far the reader view went: 2 the page's main part, 1 the page without furniture, 0 all of it */
 	uint8_t scripted;	/* the page is built by scripts: a notice at its top offers FrogFind */
 } WebDoc;
 
@@ -160,6 +161,7 @@ typedef struct {
 	/* How the window reads its pages, which web_parse learns with the
 	 * sheets. */
 	int reader;		/* the reader view: leave the page's furniture out */
+	int read_as;		/* 0, or for the page in hand read again: 1 + its WebDoc.read_as, to begin there */
 	int no_pics;		/* pictures are off: they wait for a click (WIMG_OFF) */
 } WebStyles;
 struct CssSheet *web_styles_find(WebStyles *ws, const char *url);
@@ -191,16 +193,19 @@ int web_furniture(const char *names, size_t n);
 int web_wants_scripts(const char *text);
 /* 1 for the address of a picture that is only there to count readers. */
 int web_tracker(const char *src);
-/* 1 if two addresses belong to one site: their hosts end in the same two
- * labels, or three under a two-letter country's co, com, org, net, ac,
- * gov or edu (example.co.uk). An approximation: there is no list of
- * public suffixes here. */
+/* 1 if two addresses belong to one site: their hosts end in the same
+ * registered name, which is the last two labels, or one more under a
+ * two-letter country's co, com, org, ac and the like (example.co.uk) and
+ * under the commonest hosts that give their users names (a.github.io).
+ * An approximation: there is no list of public suffixes here. */
 int web_same_site(const char *a, const char *b);
-/* The address of FrogFind's reader for a page (WEB_FROGFIND_READ). 0, or
- * -1 for a page that is not on the network, is FrogFind's own or has too
- * long an address. */
+/* The address of FrogFind's reader for a page: WEB_FROGFIND_READ after
+ * the page's own scheme, then the page's address without a name and
+ * password. 0, or -1 for a page FrogFind could not fetch (a file, a host
+ * that is a number or of the local network), FrogFind's own, or one whose
+ * address is too long. */
 int web_frogfind(const char *url, char *out, size_t size);
-#define WEB_FROGFIND_READ WEB_SEARCH "read?a="
+#define WEB_FROGFIND_READ "://frogfind.com/read?a="
 
 /* The application: deskweb [ADDRESS or FILE] */
 int desk_web_main(int argc, char **argv);

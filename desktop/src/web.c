@@ -46,7 +46,7 @@ static const char home_page[] =
 	"sheets give. It runs no scripts, so pages that are built by a script stay empty.</p>"
 	"<p><b>Reading:</b> Command-E is the reader view: the page without its menus, side bars and footers, "
 	"for every page until it is pressed again. A page that scripts were to build offers a link to read it "
-	"through FrogFind, and Shift-Command-E sends any page there. Command-I turns pictures off and on; "
+	"through FrogFind, and Shift-Command-E sends any page of the public network there. Command-I turns pictures off and on; "
 	"while they are off, a click on a picture's box fetches that one.</p>"
 	"<p><b>Keys:</b> Command-L address, Command-R reload, Command-[ back, Command-] forward, "
 	"Command-F find, Command-G find again, Command-D bookmark the page, Command-B bookmarks, "
@@ -730,37 +730,100 @@ static int hist_go(Web *w, int at)
 	return was | WEB_REDRAW | WEB_TITLE | WEB_IMAGES;
 }
 
-/* The page again, now that its style sheets are at hand. Fields keep
- * what was typed in them, and the window its place. */
-static void restyle(Web *w)
+static uint32_t name_hash(const char *s)
+{
+	uint32_t h = 2166136261u;
+	for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
+	return h;
+}
+
+/* A picture of the page before it was read again. */
+typedef struct {
+	char *src;
+	int16_t attr_w, attr_h;
+	uint8_t state;
+	Pic pic;
+} KeptImage;
+
+/* The page again: now that its style sheets are at hand (`again`: it is
+ * read the way it was read before, with them), or for the reader view.
+ * Fields keep what was typed in them, the pictures that came are not
+ * fetched again, and the window keeps its place. */
+static void restyle(Web *w, int again)
 {
 	WebEntry *e = w->hist_at >= 0 && w->hist_at < w->hist_n ? &w->hist[w->hist_at] : NULL;
 	if (!e || !e->body || !e->url || strcmp(e->url, w->url)) return;
-	int nc = w->doc.n_controls;
+	int nc = w->doc.n_controls, ni = 0;
 	WebControl *keep = nc ? malloc((size_t)nc * sizeof *keep) : NULL;
 	if (keep) {
 		memcpy(keep, w->doc.controls, (size_t)nc * sizeof *keep);
-		for (int i = 0; i < nc; i++) w->doc.controls[i].edit = NULL;
+		for (int i = 0; i < nc; i++) {
+			w->doc.controls[i].edit = NULL;
+			/* the names are in the page that goes: what is left of them */
+			keep[i].name = keep[i].name ? name_hash(web_str(&w->doc, keep[i].name)) : 0;
+		}
 	}
+	/* the pictures that came, and those that could not be had, by address */
+	KeptImage *pics = w->doc.n_images ? calloc((size_t)w->doc.n_images, sizeof *pics) : NULL;
+	for (int i = 0; pics && i < w->doc.n_images; i++) {
+		WebImage *im = &w->doc.images[i];
+		if ((im->state != WIMG_OK && im->state != WIMG_BAD) || !im->src || !(pics[ni].src = strdup(web_str(&w->doc, im->src)))) continue;
+		pics[ni].attr_w = im->attr_w;
+		pics[ni].attr_h = im->attr_h;
+		pics[ni].state = im->state;
+		pics[ni++].pic = im->pic;
+		memset(&im->pic, 0, sizeof im->pic);
+	}
+	w->styles.read_as = again && w->doc.reader ? w->doc.read_as + 1 : 0;
 	web_doc_free(&w->doc);
 	w->pic_bytes = 0;
 	w->img_next = 0;
 	w->sheet_next = 0;
 	w->gen++;
 	web_parse(&w->doc, e->url, e->type, e->body, e->n, w->budget / 2, &w->styles);
+	w->styles.read_as = 0;
 	int same = keep && w->doc.n_controls == nc;
 	for (int i = 0; same && i < nc; i++) same = w->doc.controls[i].type == keep[i].type;
-	for (int i = 0; keep && i < nc; i++) {
-		if (same) {
-			WebControl *c = &w->doc.controls[i];
-			if (c->edit && keep[i].edit) memcpy(c->edit, keep[i].edit, WEB_FIELD_MAX);
-			c->checked = keep[i].checked;
-			c->opt_sel = keep[i].opt_sel;
-		}
-		free(keep[i].edit);
+	/* The same fields: each keeps its own. Else the page shows more or
+	 * fewer of them, and each takes what the next one of its kind and
+	 * name held. */
+	for (int i = 0, from = 0; keep && i < w->doc.n_controls; i++) {
+		WebControl *c = &w->doc.controls[i];
+		int k = same ? i : -1;
+		uint32_t name = c->name ? name_hash(web_str(&w->doc, c->name)) : 0;
+		for (int j = from; k < 0 && name && j < nc; j++)
+			if (keep[j].type == c->type && keep[j].name == name) k = j;
+		if (k < 0) continue;
+		from = k + 1;
+		if (c->edit && keep[k].edit) memcpy(c->edit, keep[k].edit, WEB_FIELD_MAX);
+		c->checked = keep[k].checked;
+		if (keep[k].opt_sel < c->opt_count) c->opt_sel = keep[k].opt_sel;
 	}
+	for (int i = 0; keep && i < nc; i++) free(keep[i].edit);
 	free(keep);
 	if (!same) w->focus = 0;
+	for (int i = 0; i < w->doc.n_images; i++) {
+		WebImage *im = &w->doc.images[i];
+		if (im->state != WIMG_WAIT && im->state != WIMG_OFF) continue;
+		const char *src = web_str(&w->doc, im->src);
+		for (int k = 0; k < ni; k++) {
+			if (!pics[k].src || pics[k].attr_w != im->attr_w || pics[k].attr_h != im->attr_h || strcmp(pics[k].src, src)) continue;
+			/* one that failed is not asked for again, unless by a click */
+			if (pics[k].state == WIMG_BAD && im->state == WIMG_OFF) break;
+			im->state = pics[k].state;
+			im->pic = pics[k].pic;
+			w->pic_bytes += (long)im->pic.w * im->pic.h * (im->pic.gray ? 1 : 2);
+			memset(&pics[k].pic, 0, sizeof pics[k].pic);
+			free(pics[k].src);
+			pics[k].src = NULL;
+			break;
+		}
+	}
+	for (int k = 0; k < ni; k++) {
+		pic_free(&pics[k].pic);
+		free(pics[k].src);
+	}
+	free(pics);
 	web_layout(&w->lay, &w->doc, w->w - WEB_BAR);
 	clamp_scroll(w);
 	/* A sheet that imports others: a few more rounds at most. */
@@ -779,17 +842,21 @@ int web_sheet(Web *w, int sheet, const char *data, size_t n)
 	if (sheet < 0 || sheet >= w->doc.n_need) return 0;
 	web_styles_add(&w->styles, web_str(&w->doc, w->doc.need[sheet]), data, n);
 	if (w->sheet_next < w->doc.n_need) return 0;
-	restyle(w);
+	restyle(w, 1);
 	return WEB_REDRAW | WEB_IMAGES;
 }
 
 /* ------------------------------------------------------------- reading */
 
-/* What the status line shows: with nothing else to say, that the page is
- * in the reader view, or that the view was of no use for it. */
+/* What the status line shows: with nothing else to say, that the page
+ * was to be built by scripts, that it is in the reader view, or that the
+ * view was of no use for it. */
 const char *web_status(const Web *w)
 {
-	if (w->status[0] || !w->styles.reader || w->loading) return w->status;
+	if (w->status[0] || w->loading) return w->status;
+	/* said here as well as in the page, where a page could say the same */
+	if (w->doc.scripted) return "Built by scripts: Shift-Command-E reads this page through FrogFind.";
+	if (!w->styles.reader) return w->status;
 	if (w->doc.reader == 1) return "Reader view: the page without its menus and side bars. Command-E shows all of it.";
 	if (w->doc.reader == 2) return "Reader view would leave too little of this page, so all of it is shown.";
 	return w->status;
@@ -813,7 +880,7 @@ static int toggle_reader(Web *w)
 	unsigned gen = w->gen;
 	w->styles.reader = !w->styles.reader;
 	w->restyles = 0;
-	restyle(w);
+	restyle(w, 0);
 	w->restyles = 0;
 	if (w->gen != gen) {
 		w->sy = 0;
@@ -835,7 +902,7 @@ static int through_frogfind(Web *w)
 	const char *url = strncmp(w->url, "view-source:", 12) ? w->url : w->url + 12;
 	if (web_frogfind(url, to, sizeof to)) {
 		web_set_status(w, web_same_site(url, WEB_SEARCH) ? "This page is FrogFind's own." :
-				  "FrogFind reads pages of the network only.");
+				  "FrogFind reads only pages of the public network.");
 		return WEB_REDRAW;
 	}
 	w->refreshes = 0;
