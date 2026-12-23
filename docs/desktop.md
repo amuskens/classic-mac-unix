@@ -263,7 +263,7 @@ reached a task-level idle point (the SynchIdleTime EMUL_OP) for 30 ticks
 (half a second), and the Mac thread sends 0 at the next idle point.
 Only changes are sent. Start-up, before the first idle point, and the
 idle waits do not count as busy. While the front Mac is busy, has had no
-input for 2 s, and no mouse button is down, desk polls it every 25 poll
+input for 1 s, and no mouse button is down, desk polls it every 25 poll
 costs, kept between 1 and 2 s. It runs the rotating audit every 5 s
 instead of every 300 ms. Several things return it to the usual schedule
 at once:
@@ -290,6 +290,15 @@ with `DESK_NO_QUIET_FRONT` set. desk reads the file at start and again, at
 most once a second, when a Mac reports that it is busy, so the switch
 applies from the next busy Mac without a restart. With `-v`, desk logs each
 report (`mac TITLE: busy` and `idle again`).
+
+The wait after the last input was 2 s at first. The key or click that
+starts a computation is input, so desk kept its interactive schedule for
+the first 2 s of every computation; on the Snow SE/30 model that was 12 to
+48% of the CPU for the first 1.5 s of a Speedometer test. The Mac's busy
+report already says that it is computing, so 1 s is enough for the first
+redraw after the key. `/etc/desk/no-quiet-soon` or `DESK_NO_QUIET_SOON`
+restores 2 s; desk reads it at the same times as the switch above. Figures:
+[performance-030.md](performance-030.md#quiet-front-one-second-after-the-last-input).
 
 **Unattended display share.** Quiet polling does not cover a Mac that
 redraws much of its window without stopping. Speedometer's Graphics tests
