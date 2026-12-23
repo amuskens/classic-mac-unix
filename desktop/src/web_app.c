@@ -149,7 +149,7 @@ int desk_web_main(int argc, char **argv)
 	int w = c.screen_w - 16, h = c.screen_h - c.menubar_h - TITLE_H - 50;
 	if (w > 620) w = 620;
 	if (h > 440) h = 440;
-	win = desk_window(&c, w, h, -1, -1, WEB_NAME, DESK_WF_ZOOM | DESK_WF_GROW);
+	win = desk_window(&c, w, h, -1, -1, WEB_NAME, DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER);
 	if (!win) return 1;
 	Surface *s = &win->s;
 	web_init(&web, memory_budget());

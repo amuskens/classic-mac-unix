@@ -1644,7 +1644,8 @@ static void new_window(Client *c, struct desk_new_window *m)
 	           m->flags == (DESK_WF_ZOOM | DESK_WF_FINDER) ||
 	           m->flags == (DESK_WF_ZOOM | DESK_WF_TERMINAL) ||
 	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER) ||
-	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL);
+	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL) ||
+	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER);
 	int stride = ((zoom ? screen.w : w) * bytes + 3) & ~3;
 	/* A screen-sized Mac may later draw straight into the frame buffer
 	 * (direct drawing): give it the frame buffer's rows. */

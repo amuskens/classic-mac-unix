@@ -9,8 +9,8 @@ build the page with scripts show little or nothing.
 
 ## Using it
 
-Choose **Expedition** from the top-left menu, or run
-`deskweb [ADDRESS or FILE]` from Terminal. Double-click a `.html` or
+Click the globe in the Dock, choose **Expedition** from the top-left menu,
+or run `deskweb [ADDRESS or FILE]` from Terminal. Double-click a `.html` or
 `.htm` file in Finder to read it in Expedition (in Finder, **Command-I >
 Open with** can send web pages elsewhere instead, such as Text Viewer for
 the HTML source). Type an address or some words in the address field and
@@ -28,6 +28,11 @@ over plain HTTP. Words that are not an address are searched for.
 | next field of a form | Tab | click the field |
 | copy the address or a field, paste | Command-C, Command-V | Edit menu |
 | close | Command-W | close box |
+
+The Dock's Expedition tile comes right after Terminal's. It starts
+Expedition, or brings its front window forward; every Expedition window
+belongs to it, whatever page it shows. Its menu opens a new window and
+lists the open ones.
 
 Click a link to follow it. The line at the bottom of the window shows where
 a link leads while the pointer is over it, and what the network is doing

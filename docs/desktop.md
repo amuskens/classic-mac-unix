@@ -176,6 +176,8 @@ C structs, no parsing. The pixels never travel through the socket.
   never says where it drew). `DESK_WF_RAW`: input as raw evdev key codes and an
   absolute pointer position while the window is active, and no desktop cursor
   over it (the Mac draws its own). `DESK_WF_NOCLOSE`: no close box.
+  `DESK_WF_TERMINAL` and `DESK_WF_BROWSER` (with `DESK_WF_ZOOM`) put the
+  window under the Dock's Terminal or Expedition tile, whatever its title.
 * **Input routing.** Keys go to the front window. A click in a background
   window only brings it forward (System 7's first click). A click in the front
   window's content goes to its client, with moves until the button is
@@ -1517,8 +1519,11 @@ Command-Option-D or F12 switches between always visible and the last
 hiding mode for the current session.
 
 Click Finder to raise a folder in this Space, restore a minimized folder,
-or open Everything when none are open. Window Overview and Terminal follow
-Finder.
+or open Everything when none are open. Window Overview, Terminal and
+[Expedition](expedition.md) follow Finder, always in that order. Clicking
+Terminal or Expedition brings its front window forward, or starts it when
+none is open. Every Terminal and Expedition window belongs to its tile,
+whatever its title says (Expedition shows the page's).
 
 Drag an application or its Finder alias onto the Dock to pin it. Dropping on Trash
 still moves the item to Trash. Finder stores the original application
@@ -1540,7 +1545,8 @@ Hold a Dock icon for 450 ms or right-click it for a menu. Drag to a
 command and release, or release over the icon and click a command.
 Escape or a click outside dismisses the menu. A quick click still
 activates the item. Finder offers common folders and open windows.
-Window Overview lists Spaces. Terminal offers a new window when running.
+Window Overview lists Spaces. Terminal and Expedition offer a new window
+when running, and list their windows.
 Use Show in Finder to select an app in its original folder. For a manually
 added launcher, Remove from Dock deletes only the pin.
 Empty Trash opens Finder's confirmation dialog. Running windows offer

@@ -97,6 +97,9 @@ enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_D
 #define DESK_WF_APP 0x08       /* app Mac, invisible until the first shape */
 #define DESK_WF_FBSTRIDE 0x10000 /* request only: a screen-sized 8-bit raw window gets the
 				  * frame buffer's stride, so that it can draw there directly */
+#define DESK_WF_BROWSER 0x20000 /* an Expedition window: it belongs to the Dock's Expedition
+				 * tile, whatever page title it shows */
+/* 0x400 is WM_BOOT_MAC (wm.h), which the server sets itself. */
 
 #define DESK_DOCK_TRASH 0xffff
 #define DESK_DOCK_CONTEXT 1 /* value: reveal a pin or confirm emptying Trash */
