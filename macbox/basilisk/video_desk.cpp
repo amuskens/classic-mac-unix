@@ -69,6 +69,7 @@ bool DeskPlayback(const desk_pcm &block)
 extern void DeskCapture(const desk_pcm &block);
 // sf_macbox.cpp: native Standard File answers from the desktop
 extern void SfDeskAnswer(const struct desk_file_answer *a);
+extern void SfDeskHit(const struct desk_file_hit *h);
 extern void SfDeskGone(void);
 bool desk_window_mode;			// a desktop window is up (main_macbox.cpp)
 static uint8 *desk_buf;
@@ -770,6 +771,11 @@ dispatch:
 			MacboxWakeOnInput();
 			continue;
 		}
+		if (n == sizeof(desk_file_hit) && ((desk_hdr *)msg)->type == DESK_FILE_HIT) {
+			SfDeskHit((const desk_file_hit *)msg);
+			MacboxWakeOnInput();
+			continue;
+		}
 		if (n == sizeof(desk_direct) && ((desk_hdr *)msg)->type == DESK_DIRECT) {
 			DeskDirectPost((const desk_direct *)msg);
 			continue;
@@ -1309,6 +1315,18 @@ bool DeskFileAsk(struct desk_file_ask *m)
 	if (desk_fd < 0 || !desk_thread_active || desk_cancel)
 		return false;
 	m->h.type = DESK_FILE_ASK;
+	m->h.len = sizeof *m;
+	m->h.win = desk_win;
+	return send(desk_fd, m, sizeof *m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof *m;
+}
+
+// An application's customised dialog: before its DeskFileAsk, and again
+// whenever the application's items change
+bool DeskFileLayout(struct desk_file_layout *m)
+{
+	if (desk_fd < 0 || !desk_thread_active || desk_cancel)
+		return false;
+	m->h.type = DESK_FILE_LAYOUT;
 	m->h.len = sizeof *m;
 	m->h.win = desk_win;
 	return send(desk_fd, m, sizeof *m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof *m;

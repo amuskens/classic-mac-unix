@@ -1815,6 +1815,26 @@ static int mac_share_root(Client *c, char *root, size_t size)
 	return -1;
 }
 
+/* To the Mac: the dialog is open (NUMBER 0), or the user used one of the
+ * application's own items in it */
+void plat_file_hit(void *cookie, uint32_t id, int number, int value, const char *name)
+{
+	Client *c = NULL;
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i] == cookie) c = clients[i];
+	if (!c)
+		return;
+	struct desk_file_hit m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_FILE_HIT;
+	m.h.len = sizeof m;
+	m.id = id;
+	m.item = number;
+	m.value = value;
+	snprintf(m.name, sizeof m.name, "%s", name ? name : "");
+	send_msg(c, &m, sizeof m, -1);
+}
+
 static void file_answer_to(Client *c, uint32_t id, int status, int replacing, uint32_t type, const char *rel)
 {
 	struct desk_file_answer a;
@@ -1976,9 +1996,11 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 	int err = why ? 0 : fdlg_open(m, root, w, c, places, nplaces, who);
 	if (!why && !err && m->kind == DESK_FILE_PLACE)
 		LOG("places: %s (pid %d) looks into \"%.31s\", request %u", c->name, c->pid, m->name, m->id);
-	else if (!why && !err)
+	else if (!why && !err) {
 		LOG("native %s dialog for %s (pid %d), request %u", m->kind == DESK_FILE_SAVE ? "Save" : "Open",
 		    c->name, c->pid, m->id);
+		plat_file_hit(c, m->id, 0, 0, "");	/* open: a customised dialog's hook may run now */
+	}
 	if (err)
 		why = err == EBUSY ? "busy" : err == ENOENT ? "the shared folder cannot be read" : "malformed";
 	if (why) {
@@ -2011,6 +2033,7 @@ static void client_message(int slot)
 		struct desk_dock_item dock;
 		struct desk_recent_item recent;
 		struct desk_file_ask file;
+		struct desk_file_layout layout;
 		struct desk_busy busy;
 		struct desk_direct direct;
 		char raw[DESK_CLIP_MSG_MAX + 4];
@@ -2201,6 +2224,10 @@ static void client_message(int slot)
 	case DESK_FILE_CANCEL:
 		if (n == sizeof m.file)
 			fdlg_cancel(c, m.file.id);
+		break;
+	case DESK_FILE_LAYOUT:
+		if (n == sizeof m.layout && c->mac)
+			fdlg_layout(c, &m.layout);
 		break;
 	case DESK_BUSY:
 		if (n == sizeof m.busy && c->mac && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_POLL)) {

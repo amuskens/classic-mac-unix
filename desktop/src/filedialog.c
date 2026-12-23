@@ -101,6 +101,14 @@ typedef struct Dlg {
 	UiState ui;
 	int whole;		/* the name field's text is selected (typing replaces it) */
 	int confirm;		/* ASK_REPLACE the file called name, ASK_ALLOW the place, ... */
+	/* Where Standard File's items 1 to 12 are (it[0] unused; an empty
+	 * rectangle: not there), and the items an application added to its
+	 * customised dialog (fdlg_layout) */
+	Rect it[13];
+	int nextra;
+	struct desk_file_item extra[DESK_FILE_ITEMS];
+	char menu[DESK_FILE_MENU];
+	const char *mitems[DESK_FILE_ITEMS][64];
 	char folder[32];	/* ASK_FOLDER: the new folder's name */
 	int folder_whole;
 	const char *error;
@@ -611,22 +619,110 @@ static void paint_row(Surface *s, Rect r, int i, int selected)
 
 static Rect whole(const Dlg *d) { return rect_make(0, 0, d->W, d->H); }
 
-/* A rectangle of Standard File's dialog items (top, left, bottom, right) */
-static Rect item(int top, int left, int bottom, int right)
+/* Standard File's item numbers */
+enum { I_OK = 1, I_CANCEL, I_HELP, I_VOLUME, I_EJECT, I_DESKTOP, I_LIST, I_POPUP, I_LINE, I_NAME, I_PROMPT, I_NEW };
+#define EXTRA 100		/* control ids of the application's items, from here */
+
+/* The items of Standard File's own dialogs (top, left, bottom, right):
+ * DITL -6042 (Open) and -6043 (Save) */
+static const int16_t std_open[12][4] = {
+	{135, 252, 155, 332}, {104, 252, 124, 332}, {0}, {8, 235, 24, 337}, {32, 252, 52, 332}, {60, 252, 80, 332},
+	{29, 12, 159, 230}, {6, 12, 25, 230}, {91, 251, 92, 333},
+};
+static const int16_t std_save[12][4] = {
+	{161, 252, 181, 332}, {130, 252, 150, 332}, {0}, {8, 235, 24, 337}, {32, 252, 52, 332}, {60, 252, 80, 332},
+	{29, 12, 127, 230}, {6, 12, 25, 230}, {119, 250, 120, 334}, {157, 15, 173, 227}, {136, 15, 152, 227},
+	{88, 252, 108, 332},
+};
+
+static Rect mac_rect(const int16_t r[4])
 {
-	return rect_make(M + left, M + top, right - left, bottom - top);
+	return rect_make(M + r[1], M + r[0], r[3] - r[1], r[2] - r[0]);
+}
+
+static void set_items(Dlg *d, const int16_t std[12][4], int w, int h)
+{
+	for (int i = 0; i < 12; i++)
+		d->it[i + 1] = mac_rect(std[i]);
+	d->W = w + 2 * M;
+	d->H = h + 2 * M;
+}
+
+static int there(const Dlg *d, int i) { return !rect_empty(d->it[i]); }
+
+/* Is L a layout this dialog can be drawn from? It comes from a Mac. */
+static int layout_ok(const struct desk_file_layout *l, int save)
+{
+	if (l->w < 200 || l->w > 640 || l->h_ < 120 || l->h_ > 440)
+		return 0;
+	for (int i = 0; i < 12; i++) {
+		const int16_t *r = l->std[i];
+		int none = !r[0] && !r[1] && !r[2] && !r[3];
+		int must = i + 1 == I_OK || i + 1 == I_CANCEL || i + 1 == I_LIST || i + 1 == I_POPUP ||
+			   (save && i + 1 == I_NAME);
+		if (none && !must)
+			continue;
+		if (r[0] < 0 || r[1] < 0 || r[2] > l->h_ || r[3] > l->w || r[2] <= r[0] || r[3] <= r[1])
+			return 0;
+	}
+	/* a list of at least three rows, buttons and a name that can be used */
+	if (l->std[I_LIST - 1][2] - l->std[I_LIST - 1][0] < 3 * ROW + 2 || l->std[I_LIST - 1][3] - l->std[I_LIST - 1][1] < 100)
+		return 0;
+	if (l->std[I_OK - 1][3] - l->std[I_OK - 1][1] < 40 || l->std[I_CANCEL - 1][3] - l->std[I_CANCEL - 1][1] < 40)
+		return 0;
+	return l->nitems <= DESK_FILE_ITEMS;
+}
+
+/* The application's items from L: what cannot be drawn is left out */
+static void set_extras(Dlg *d, const struct desk_file_layout *l)
+{
+	d->nextra = 0;
+	memcpy(d->menu, l->menu, sizeof d->menu);
+	d->menu[sizeof d->menu - 1] = 0;
+	for (int i = 0; i < l->nitems && i < DESK_FILE_ITEMS; i++) {
+		struct desk_file_item x = l->items[i];
+		x.text[sizeof x.text - 1] = 0;
+		for (char *c = x.text; *c; c++)
+			if ((unsigned char)*c < 32) *c = ' ';
+		if (x.kind < DESK_FI_CHECK || x.kind > DESK_FI_LINE || !x.number)
+			continue;
+		if (x.top < 0 || x.left < 0 || x.bottom > d->H - 2 * M || x.right > d->W - 2 * M ||
+		    x.bottom <= x.top || x.right <= x.left)
+			continue;
+		if (x.kind == DESK_FI_POPUP) {
+			if (x.nmenu > 64 || x.menu >= sizeof d->menu)
+				continue;
+			const char *m = d->menu + x.menu, *end = d->menu + sizeof d->menu - 1;
+			int k = 0;
+			for (; k < x.nmenu && m < end; k++) {
+				d->mitems[d->nextra][k] = m;
+				m += strlen(m) + 1;
+			}
+			x.nmenu = k;
+			if (x.value < 1 || x.value > k)
+				x.value = k ? 1 : 0;
+		}
+		d->extra[d->nextra++] = x;
+	}
+}
+
+static Rect extra_rect(const struct desk_file_item *x)
+{
+	return rect_make(M + x->left, M + x->top, x->right - x->left, x->bottom - x->top);
 }
 
 static Rect list_rect(const Dlg *d)
 {
-	return d->kind == DESK_FILE_SAVE ? item(29, 12, 127, 230) : item(29, 12, 159, 230);
+	/* whole rows, as the List Manager shows them */
+	Rect r = d->it[I_LIST];
+	r.y1 = r.y0 + 2 + (r.y1 - r.y0 - 2) / ROW * ROW;
+	return r;
 }
 
 /* The name's frame: three pixels around the text item */
 static Rect field_rect(const Dlg *d)
 {
-	(void)d;
-	return item(154, 12, 176, 230);
+	return rect_inset(d->it[I_NAME], -3);
 }
 
 /* The default button opens a selected folder; otherwise Open or Save */
@@ -698,27 +794,52 @@ static int alert_controls(const Dlg *d, UiControl *c)
 static int base_controls(Dlg *d, UiControl *c)
 {
 	int n = 0, save = d->kind == DESK_FILE_SAVE;
-	/* the folder menu: as wide as its name, centred over the list */
+	/* the folder menu: as wide as its name, centred in its item */
+	Rect pr = d->it[I_POPUP];
 	int w = 22 + gfx_text_width(d->crumbs[0], 1) + 30;
-	if (w > 218) w = 218;
-	c[n++] = (UiControl){POPUP, UI_POPUP, rect_make(M + 121 - w / 2, M + 6, w, 19), .value = 0,
+	if (w > pr.x1 - pr.x0) w = pr.x1 - pr.x0;
+	c[n++] = (UiControl){POPUP, UI_POPUP, rect_make((pr.x0 + pr.x1 - w) / 2, pr.y0, w, 19), .value = 0,
 			     .items = d->crumbs, .count = d->ncrumbs, .flags = UI_BOLD | UI_CLASSIC, .inset = 16};
 	c[n++] = (UiControl){LIST, UI_LIST, list_rect(d), .value = d->selected, .items = d->names,
 			     .count = d->count, .first = &d->first, .row = paint_row, .rowh = ROW,
 			     .flags = UI_CLASSIC};
 	if (save)
 		c[n++] = (UiControl){FIELD, UI_FIELD, field_rect(d)};
-	c[n++] = (UiControl){EJECT, UI_BUTTON, item(32, 252, 52, 332), "Eject", .flags = UI_DISABLED};
-	c[n++] = (UiControl){DESKTOP, UI_BUTTON, item(60, 252, 80, 332), "Desktop",
-			     .flags = d->place == DESKTOP_LEVEL ? UI_DISABLED : 0};
-	if (save)
+	if (there(d, I_EJECT))
+		c[n++] = (UiControl){EJECT, UI_BUTTON, d->it[I_EJECT], "Eject", .flags = UI_DISABLED};
+	if (there(d, I_DESKTOP))
+		c[n++] = (UiControl){DESKTOP, UI_BUTTON, d->it[I_DESKTOP], "Desktop",
+				     .flags = d->place == DESKTOP_LEVEL ? UI_DISABLED : 0};
+	if (save && there(d, I_NEW))
 		/* "New" and a folder, as System 7.5 labels it: draw() adds them */
-		c[n++] = (UiControl){NEWFOLDER, UI_BUTTON, item(88, 252, 108, 332), "",
+		c[n++] = (UiControl){NEWFOLDER, UI_BUTTON, d->it[I_NEW], "",
 				     .flags = no_save(d) ? UI_DISABLED : 0};
 	const char *ok = opens_folder(d) || !save ? "Open" : "Save";
-	c[n++] = (UiControl){CANCEL, UI_BUTTON, save ? item(130, 252, 150, 332) : item(104, 252, 124, 332), "Cancel"};
-	c[n++] = (UiControl){OK, UI_BUTTON, save ? item(161, 252, 181, 332) : item(135, 252, 155, 332), ok,
+	c[n++] = (UiControl){CANCEL, UI_BUTTON, d->it[I_CANCEL], "Cancel"};
+	c[n++] = (UiControl){OK, UI_BUTTON, d->it[I_OK], ok,
 			     .flags = UI_DEFAULT | (ok_enabled(d) ? 0 : UI_DISABLED)};
+	/* the application's own items */
+	for (int i = 0; i < d->nextra; i++) {
+		const struct desk_file_item *x = &d->extra[i];
+		Rect r = extra_rect(x);
+		int off = x->flags & DESK_FI_DISABLED ? UI_DISABLED : 0;
+		if (x->kind == DESK_FI_CHECK || x->kind == DESK_FI_RADIO) {
+			c[n++] = (UiControl){EXTRA + i, x->kind == DESK_FI_CHECK ? UI_CHECK : UI_RADIO,
+					     rect_make(r.x0, (r.y0 + r.y1) / 2 - 9, r.x1 - r.x0, 18), x->text,
+					     .value = x->value != 0, .flags = UI_BOLD | UI_CLASSIC | off};
+		} else if (x->kind == DESK_FI_POPUP && x->nmenu) {
+			int tw = x->text[0] ? gfx_text_width(x->text, 1) + 8 : 0;
+			unsigned long long dim = 0;
+			for (int k = 1; k < 32 && k <= x->nmenu; k++)
+				if (x->dim >> k & 1) dim |= 1ULL << (k - 1);
+			/* (a line of dashes is a divider: never chosen) */
+			for (int k = 0; k < x->nmenu; k++)
+				if (d->mitems[i][k][0] == '-') dim |= 1ULL << k;
+			c[n++] = (UiControl){EXTRA + i, UI_POPUP, rect_make(r.x0 + tw, r.y0, r.x1 - r.x0 - tw, 19),
+					     .value = x->value - 1, .items = d->mitems[i], .count = x->nmenu,
+					     .flags = UI_BOLD | UI_CLASSIC | off, .dim = dim};
+		}
+	}
 	return n;
 }
 
@@ -796,7 +917,7 @@ static void draw(Dlg *d)
 {
 	Surface s;
 	surface_init(&s, d->win->buf, d->W, d->H, d->W);
-	UiControl c[12];
+	UiControl c[12 + DESK_FILE_ITEMS];
 	if (d->kind == DESK_FILE_PLACE) {
 		/* the question alone: the window is the alert box */
 		draw_alert(&s, d);
@@ -811,7 +932,7 @@ static void draw(Dlg *d)
 	const UiState *ui = d->confirm ? &quiet : &d->ui;
 	/* the volume: its icon and name, centred in their item */
 	const char *vol = d->place >= 0 ? d->places[d->place].name : UNIX;
-	Rect v = item(8, 235, 24, 337);
+	Rect v = d->it[I_VOLUME];
 	int vw = 18 + gfx_text_width(vol, 1);
 	int vx = vw < v.x1 - v.x0 ? (v.x0 + v.x1 - vw) / 2 : v.x0;
 	gfx_set_clip(&s, v);
@@ -819,8 +940,23 @@ static void draw(Dlg *d)
 	gfx_text(&s, vx + 18, v.y0 + 12, vol, C_BLACK, 1);
 	gfx_set_clip(&s, whole(d));
 	/* the grey line over Cancel */
-	Rect line = save ? item(119, 250, 120, 334) : item(91, 251, 92, 333);
-	gfx_hline(&s, line.x0, line.x1, line.y0, C_GRAY4);
+	Rect line = d->it[I_LINE];
+	if (there(d, I_LINE))
+		gfx_hline(&s, line.x0, line.x1, line.y0, C_GRAY4);
+	/* the application's labels and lines */
+	for (int i = 0; i < d->nextra; i++) {
+		const struct desk_file_item *x = &d->extra[i];
+		Rect r = extra_rect(x);
+		uint8_t ink = x->flags & DESK_FI_DISABLED ? C_GRAY4 : C_BLACK;
+		gfx_set_clip(&s, r);
+		if (x->kind == DESK_FI_LINE)
+			gfx_fill(&s, r, C_GRAY4);
+		else if (x->kind == DESK_FI_TEXT)
+			gfx_text(&s, r.x0, r.y0 + 12, x->text, ink, 1);
+		else if (x->kind == DESK_FI_POPUP)
+			gfx_text(&s, r.x0, r.y0 + 14, x->text, ink, 1);
+		gfx_set_clip(&s, whole(d));
+	}
 	if (save) {
 		/* the list or the name takes the keys: a thick frame, a caret */
 		int typing = d->ui.focus == FIELD && !d->ui.popup && !d->confirm;
@@ -828,9 +964,12 @@ static void draw(Dlg *d)
 			gfx_frame(&s, rect_inset(list_rect(d), -3), C_BLACK);
 			gfx_frame(&s, rect_inset(list_rect(d), -2), C_BLACK);
 		}
-		gfx_set_clip(&s, item(136, 15, 152, 227));
-		gfx_text(&s, M + 15, M + 148, d->prompt[0] ? d->prompt : "Save as:", C_BLACK, 1);
-		gfx_set_clip(&s, whole(d));
+		if (there(d, I_PROMPT)) {
+			gfx_set_clip(&s, d->it[I_PROMPT]);
+			gfx_text(&s, d->it[I_PROMPT].x0, d->it[I_PROMPT].y0 + 12, d->prompt[0] ? d->prompt : "Save as:",
+				 C_BLACK, 1);
+			gfx_set_clip(&s, whole(d));
+		}
 		edit_text(&s, field_rect(d), d->name, typing, d->whole);
 	}
 	painting = d;
@@ -838,8 +977,8 @@ static void draw(Dlg *d)
 	painting = NULL;
 	if (!ui->popup)
 		level_icon(&s, d, 0, c[0].r.x0 + 4, c[0].r.y0 + 1);
-	if (save) {
-		Rect b = item(88, 252, 108, 332);
+	if (save && there(d, I_NEW)) {
+		Rect b = d->it[I_NEW];
 		uint8_t ink = no_save(d) ? C_GRAY4 : C_BLACK;
 		int w = gfx_text_width("New", 1) + 5 + 16;
 		int x = gfx_text(&s, (b.x0 + b.x1 - w) / 2, b.y0 + 14, "New", ink, 1);
@@ -1127,9 +1266,21 @@ void fdlg_event(Win *w, struct desk_event *e)
 		draw(d);
 		return;
 	}
-	UiControl c[12];
+	UiControl c[12 + DESK_FILE_ITEMS];
 	int n = controls(d, c);
 	int hit = ui_event(&d->ui, c, n, whole(d), e);
+	if (hit >= EXTRA && hit < EXTRA + d->nextra) {
+		/* The application's item: its dialog hook, in the Mac, decides
+		 * what that does, and the Mac sends the items again. A menu
+		 * shows the choice at once. */
+		struct desk_file_item *x = &d->extra[hit - EXTRA];
+		if (x->kind == DESK_FI_POPUP)
+			x->value = d->ui.value + 1;
+		d->ui.focus = home_focus(d);
+		plat_file_hit(d->cookie, d->id, x->number, x->kind == DESK_FI_POPUP ? x->value : 0, d->name);
+		draw(d);
+		return;
+	}
 	switch (hit) {
 	case 0:
 		return;
@@ -1228,6 +1379,28 @@ static int text_ok(const char *s, size_t cap)
 	return memchr(s, 0, cap) != NULL;
 }
 
+static struct {
+	void *cookie;
+	struct desk_file_layout l;
+} pending;	/* a layout whose DESK_FILE_ASK has not come yet */
+
+void fdlg_layout(void *cookie, const struct desk_file_layout *l)
+{
+	for (int i = 0; i < FDLG_MAX; i++)
+		if (dialogs[i] && dialogs[i]->cookie == cookie && dialogs[i]->id == l->id) {
+			/* an open dialog: its items changed; where they are does not */
+			Dlg *d = dialogs[i];
+			if (d->kind == DESK_FILE_PLACE || l->nitems > DESK_FILE_ITEMS)
+				return;
+			set_extras(d, l);
+			if (d->ui.popup >= EXTRA) d->ui.popup = 0;
+			draw(d);
+			return;
+		}
+	pending.cookie = cookie;
+	pending.l = *l;
+}
+
 int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, void *cookie,
 	      const FilePlace *places, int nplaces, const char *who)
 {
@@ -1261,6 +1434,8 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 	d->cookie = cookie;
 	d->id = ask->id;
 	d->kind = ask->kind;
+	if (ask->kind == DESK_FILE_SAVE) set_items(d, std_save, DLG_W, DLG_H_SAVE);
+	else set_items(d, std_open, DLG_W, DLG_H_OPEN);
 	d->ntypes = ask->kind == DESK_FILE_OPEN ? ask->ntypes : 0;
 	memcpy(d->types, ask->types, sizeof d->types);
 	snprintf(d->root, sizeof d->root, "%s", root);
@@ -1341,8 +1516,14 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 			d->first = i >= LIST_ROWS_OPEN ? i - LIST_ROWS_OPEN / 2 : 0;
 			break;
 		}
-	d->W = DLG_W + 2 * M;
-	d->H = (ask->kind == DESK_FILE_SAVE ? DLG_H_SAVE : DLG_H_OPEN) + 2 * M;
+	/* the application's customised dialog, if macbox sent one for this request */
+	if (pending.cookie == cookie && pending.l.id == ask->id &&
+	    layout_ok(&pending.l, ask->kind == DESK_FILE_SAVE) && pending.l.w + 2 * M + 8 <= wm_screen->w &&
+	    pending.l.h_ + 2 * M + MENUBAR_H + 6 <= wm_screen->h) {
+		set_items(d, pending.l.std, pending.l.w, pending.l.h_);
+		set_extras(d, &pending.l);
+	}
+	pending.cookie = NULL;
 	uint8_t *buf = calloc(d->W, d->H);
 	if (!buf) {
 		free(d);
@@ -1398,6 +1579,8 @@ void fdlg_cancel(void *cookie, uint32_t id)
 
 void fdlg_owner_gone(void *cookie, Win *owner)
 {
+	if (cookie && pending.cookie == cookie)
+		pending.cookie = NULL;
 	for (int i = 0; i < FDLG_MAX; i++)
 		if (dialogs[i] && ((cookie && dialogs[i]->cookie == cookie) || (owner && dialogs[i]->owner == owner))) {
 			dialogs[i]->owner = NULL;	/* it is going away: do not select it */

@@ -310,6 +310,8 @@ static void install_patch(void)
 	printf("macbox: native file dialogs: _Pack3 patched (trampoline at 0x%08x, original 0x%08x)\n", t, orig);
 }
 
+static void px_forget(void);
+
 // Every SynchIdleTime at depth 0 (main_macbox.cpp)
 void SfIdlePoint(M68kRegisters *r)
 {
@@ -340,6 +342,7 @@ void SfIdlePoint(M68kRegisters *r)
 		printf("macbox: native file dialogs: request %u abandoned by the application\n", call.id);
 		DeskFileCancel(call.id);
 		call.active = false;
+		px_forget();	// (its hidden dialog went with the application)
 	}
 }
 
@@ -457,6 +460,446 @@ static void start_folder(char *rel, size_t size)
 
 static const char *why_not;	// the last reason a plain call kept the Mac's dialog
 
+/*
+ *  Customised dialogs, by proxy (CustomGetFile and CustomPutFile of the
+ *  applications in custom_native, docs/native-file-dialogs.md).
+ *
+ *  The application names a DLOG of its own. Its first items are Standard
+ *  File's, wherever the application put them; the rest are its own (a
+ *  format menu, checkboxes). The desktop draws all of it:
+ *   - At the call, the DLOG, its DITL and the CNTLs are read from the
+ *     application's resources: the size, where each item is, what kind.
+ *     Nothing of the application's runs yet, so a refusal by the desktop
+ *     still leaves the Mac's own dialog untouched.
+ *   - When the desktop says its dialog is open, the real dialog is made
+ *     from the same DLOG, hidden, and the application's dialog hook is
+ *     called as Standard File calls it (first call, null event). The
+ *     state of the items is then read from the live dialog (a pop-up
+ *     menu's items are often made by the hook) and sent to the desktop.
+ *   - When the user uses one of those items, the desktop says which. A
+ *     pop-up's control gets the new value, the hook gets the item hit,
+ *     and the state is read and sent again.
+ *   - Save or Open is an item hit on item 1 with the reply filled in. If
+ *     the hook does not let it through, the desktop's dialog opens again.
+ *  Not run: the modal-dialog filter, the activate procedure and the file
+ *  filter. Not shown: items the application draws itself, and its extra
+ *  push buttons (they open dialogs of the Mac's).
+ */
+extern bool DeskFileLayout(struct desk_file_layout *m);
+extern void Execute68k(uint32 addr, M68kRegisters *r);
+
+static struct {
+	bool on;		// this call's dialog is drawn from the application's DLOG
+	bool live;		// the hidden dialog exists: the hook has been called
+	int16 dlg_id;
+	int nstd;		// Standard File's own items: 9 (Open) or 12 (Save)
+	uint32 hook, data;	// dlgHook and yourDataPtr
+	uint32 dialog;
+	uint32 scratch;		// system heap: 68k code at +0, a string at +128
+	desk_file_ask ask;
+	desk_file_layout lay;	// from the resources
+} px;
+static vector<desk_file_hit> hits;	// from the desktop (under answer_lock)
+static M68kRegisters app_regs;		// the application's registers, for its hook
+
+void SfDeskHit(const desk_file_hit *h)
+{
+	pthread_mutex_lock(&answer_lock);
+	if (hits.size() < 32)
+		hits.push_back(*h);
+	pthread_mutex_unlock(&answer_lock);
+}
+
+struct Code {
+	uint8 b[64];
+	int n;
+	Code() : n(0) {}
+	Code &w(uint16 v) { b[n++] = v >> 8; b[n++] = v; return *this; }
+	Code &l(uint32 v) { return w(v >> 16).w(v); }
+};
+
+// Run 68k code with the application's registers; d0 afterwards
+static uint32 run68k(Code &c)
+{
+	c.w(0x4e75);					// rts
+	Host2Mac_memcpy(px.scratch, c.b, c.n);
+	FlushCodeCache(Mac2HostAddr(px.scratch), c.n);
+	M68kRegisters r = app_regs;
+	Execute68k(px.scratch, &r);
+	return r.d[0];
+}
+
+static uint32 deref(uint32 h)
+{
+	if (!ram(h, 4))
+		return 0;
+	uint32 p = ReadMacInt32(h);
+	if (!ReadMacInt8(0xcb2))			// MMU32Bit: a 24-bit Mac's master pointers have flags
+		p &= 0x00ffffff;
+	return ram(p, 2) ? p : 0;
+}
+
+static uint32 handle_size(uint32 h)
+{
+	M68kRegisters r = app_regs;
+	r.a[0] = h;
+	Execute68kTrap(0xa025, &r);			// _GetHandleSize
+	return (int32)r.d[0] > 0 ? r.d[0] : 0;
+}
+
+static uint32 get_resource(uint32 type, int16 id)
+{
+	Code c;
+	c.w(0x598f).w(0x2f3c).l(type).w(0x3f3c).w(id).w(0xa9a0).w(0x201f);	// _GetResource
+	return run68k(c);
+}
+
+static int16 call_hook(int16 item)
+{
+	Code c;
+	c.w(0x558f).w(0x3f3c).w(item).w(0x2f3c).l(px.dialog).w(0x2f3c).l(px.data);
+	c.w(0x4eb9).l(px.hook).w(0x301f);		// jsr hook; move.w (sp)+,d0
+	return (int16)run68k(c);
+}
+
+// Text for the desktop from MacRoman bytes
+static void host_text(char *out, size_t size, const uint8 *in, size_t n)
+{
+	size_t o = 0;
+	for (size_t i = 0; i < n && o + 4 < size; i++) {
+		uint8 ch = in[i];
+		if (ch == 0xc9) { memcpy(out + o, "...", 3); o += 3; }	// an ellipsis
+		else if (ch == 0xd2 || ch == 0xd3) out[o++] = '"';
+		else if (ch == 0xd4 || ch == 0xd5) out[o++] = '\'';
+		else out[o++] = ch >= 32 && ch < 127 ? ch : ch == 13 ? ' ' : '?';
+	}
+	out[o] = 0;
+}
+
+// The same from Mac memory, at most 255 bytes
+static void mac_text(char *out, size_t size, uint32 at, uint32 n)
+{
+	uint8 buf[256];
+	if (n > 255) n = 255;
+	if (!ram(at, n)) n = 0;
+	Mac2Host_memcpy(buf, at, n);
+	host_text(out, size, buf, n);
+}
+
+static void px_forget(void)
+{
+	memset(&px, 0, sizeof px);
+}
+
+static void px_reset(void)
+{
+	if (px.scratch) {
+		M68kRegisters r = app_regs;
+		r.a[0] = px.scratch;
+		Execute68kTrap(0xa01f, &r);		// DisposePtr
+	}
+	px_forget();
+}
+
+// A resource, copied out (the next Toolbox call may move it)
+static bool resource_bytes(uint32 type, int16 id, vector<uint8> &out)
+{
+	uint32 h = get_resource(type, id), p = deref(h);
+	uint32 n = p ? handle_size(h) : 0;
+	p = deref(h);
+	if (!p || !n || n > 16384 || !ram(p, n))
+		return false;
+	out.resize(n);
+	Mac2Host_memcpy(&out[0], p, n);
+	return true;
+}
+
+static int16 be16(const uint8 *p) { return (int16)(p[0] << 8 | p[1]); }
+
+// The layout of the application's dialog, from its resources. False (and
+// why_not): the desktop cannot show this one; the Mac's own dialog then.
+static bool build_layout(void)
+{
+	desk_file_layout &L = px.lay;
+	memset(&L, 0, sizeof L);
+	vector<uint8> dlog, ditl;
+	if (!resource_bytes(0x444c4f47, px.dlg_id, dlog) || dlog.size() < 20) {	// 'DLOG'
+		why_not = "its dialog (DLOG) cannot be read";
+		return false;
+	}
+	L.w = be16(&dlog[6]) - be16(&dlog[2]);
+	L.h_ = be16(&dlog[4]) - be16(&dlog[0]);
+	if (!resource_bytes(0x4449544c, be16(&dlog[18]), ditl) || ditl.size() < 2) {	// 'DITL'
+		why_not = "its dialog's items (DITL) cannot be read";
+		return false;
+	}
+	int n = be16(&ditl[0]) + 1;
+	if (n < px.nstd) {
+		why_not = "its dialog has fewer items than Standard File's";
+		return false;
+	}
+	size_t q = 2, menu_used = 0;
+	(void)menu_used;
+	for (int i = 1; i <= n; i++) {
+		if (q + 14 > ditl.size())
+			break;
+		const uint8 *it = &ditl[q];
+		int16 top = be16(it + 4), left = be16(it + 6), bottom = be16(it + 8), right = be16(it + 10);
+		uint8 kind = it[12] & 0x7f, len = it[13];
+		bool off = it[12] & 0x80;
+		const uint8 *data = it + 14;
+		if (q + 14 + len > ditl.size())
+			break;
+		q += 14 + len + (len & 1);
+		bool hidden = left >= 8192;
+		if (i <= px.nstd) {
+			// Standard File's own: 3 is balloon help; Eject, Desktop and
+			// New Folder only where the application kept the button
+			bool button = kind == 4;
+			if (i == 3 || hidden || ((i == 5 || i == 6 || i == 12) && !button))
+				continue;
+			L.std[i - 1][0] = top; L.std[i - 1][1] = left; L.std[i - 1][2] = bottom; L.std[i - 1][3] = right;
+			continue;
+		}
+		if (hidden)
+			continue;
+		desk_file_item x;
+		memset(&x, 0, sizeof x);
+		x.number = i;
+		x.top = top; x.left = left; x.bottom = bottom; x.right = right;
+		x.flags = off ? DESK_FI_DISABLED : 0;
+		switch (kind) {
+		case 5: case 6:			// a checkbox, a radio button
+			x.kind = kind == 5 ? DESK_FI_CHECK : DESK_FI_RADIO;
+			host_text(x.text, sizeof x.text, data, len);
+			break;
+		case 7: {			// a control from a CNTL resource
+			vector<uint8> cntl;
+			if (len < 2 || !resource_bytes(0x434e544c, be16(data), cntl) || cntl.size() < 23) {
+				why_not = "a control of its dialog (CNTL) cannot be read";
+				return false;
+			}
+			int16 proc = be16(&cntl[16]);
+			if (proc >> 4 == 63) x.kind = DESK_FI_POPUP;		// the pop-up menu CDEF
+			else if (proc == 1 || proc == 2) x.kind = proc == 1 ? DESK_FI_CHECK : DESK_FI_RADIO;
+			else if (proc == 0) continue;				// a push button
+			else {
+				why_not = "a control of its dialog is of a kind the desktop does not have";
+				return false;
+			}
+			size_t tl = cntl[22];
+			if (23 + tl <= cntl.size())
+				host_text(x.text, sizeof x.text, &cntl[23], tl);
+			break;
+		}
+		case 8:				// static text
+			x.kind = DESK_FI_TEXT;
+			x.flags = 0;
+			host_text(x.text, sizeof x.text, data, len);
+			break;
+		case 64:			// a picture: only a line is drawn
+			if (bottom - top > 2)
+				continue;
+			x.kind = DESK_FI_LINE;
+			break;
+		case 4:				// a push button: not shown. One without a title is
+						// named by the hook (a "Select" button): not ours.
+			if (!len) {
+				why_not = "its dialog has a button the application names itself";
+				return false;
+			}
+			continue;
+		case 0:				// drawn by the application
+			if (!off) {
+				why_not = "its dialog has an item the application draws and handles itself";
+				return false;
+			}
+			continue;
+		case 16:			// another text to edit
+			why_not = "its dialog has a text field of its own";
+			return false;
+		default:
+			continue;
+		}
+		if (L.nitems < DESK_FILE_ITEMS)
+			L.items[L.nitems++] = x;
+	}
+	return true;
+}
+
+// Item NO of the live dialog: its handle, rectangle and type
+static bool live_item(int no, uint32 *handle, int16 rect[4], uint8 *type)
+{
+	uint32 p = deref(ReadMacInt32(px.dialog + 156));	// DialogRecord.items
+	if (!p)
+		return false;
+	int n = (int16)ReadMacInt16(p) + 1;
+	uint32 q = p + 2;
+	for (int i = 1; i <= n && ram(q, 14); i++) {
+		uint8 len = ReadMacInt8(q + 13);
+		if (i == no) {
+			*handle = ReadMacInt32(q);
+			for (int k = 0; k < 4; k++)
+				rect[k] = ReadMacInt16(q + 4 + 2 * k);
+			*type = ReadMacInt8(q + 12);
+			return true;
+		}
+		q += 14 + len + (len & 1);
+	}
+	return false;
+}
+
+// The name in the dialog's text item, for a hook that reads it
+static void set_name(const char *name)
+{
+	uint32 h;
+	int16 rect[4];
+	uint8 type;
+	size_t n = strlen(name);
+	if (px.nstd < 12 || n > 31 || !live_item(10, &h, rect, &type) || (type & 0x7f) != 16)
+		return;
+	WriteMacInt8(px.scratch + 128, n);
+	Host2Mac_memcpy(px.scratch + 129, name, n);
+	Code c;
+	c.w(0x2f3c).l(h).w(0x2f3c).l(px.scratch + 128).w(0xa98f);	// _SetIText
+	run68k(c);
+}
+
+// Read the application's items from the live dialog and tell the desktop
+static void send_state(void)
+{
+	desk_file_layout out = px.lay;
+	out.id = call.id;
+	out.nitems = 0;
+	size_t used = 0;
+	for (int i = 0; i < px.lay.nitems; i++) {
+		desk_file_item x = px.lay.items[i];
+		uint32 h;
+		int16 rect[4];
+		uint8 type;
+		if (!live_item(x.number, &h, rect, &type) || rect[1] >= 8192)
+			continue;		// hidden by the hook
+		x.top = rect[0]; x.left = rect[1]; x.bottom = rect[2]; x.right = rect[3];
+		if (x.kind == DESK_FI_CHECK || x.kind == DESK_FI_RADIO || x.kind == DESK_FI_POPUP) {
+			uint32 c = deref(h);
+			if (!c || !ram(c, 296) || !ReadMacInt8(c + 16))		// contrlVis
+				continue;
+			x.flags = (type & 0x80) || ReadMacInt8(c + 17) == 255 ? DESK_FI_DISABLED : 0;	// contrlHilite
+			x.value = (int16)ReadMacInt16(c + 18);			// contrlValue
+			mac_text(x.text, sizeof x.text, c + 41, ReadMacInt8(c + 40));	// contrlTitle
+			if (x.kind == DESK_FI_POPUP) {
+				// contrlData: the pop-up's private data, which starts with its MenuHandle
+				uint32 pd = deref(ReadMacInt32(c + 28));
+				uint32 m = pd ? deref(ReadMacInt32(pd)) : 0;
+				if (!m || !ram(m, 15))
+					continue;
+				uint32 flags = ReadMacInt32(m + 10);		// enableFlags
+				uint32 at = m + 15 + ReadMacInt8(m + 14);	// past the title
+				x.menu = used;
+				x.dim = flags & 1 ? ~flags & ~1u : ~1u;
+				while (x.nmenu < 64 && ram(at, 1) && ReadMacInt8(at)) {
+					uint8 len = ReadMacInt8(at);
+					char text[80];
+					mac_text(text, sizeof text, at + 1, len);
+					size_t tl = strlen(text) + 1;
+					if (used + tl > sizeof out.menu - 1)
+						break;
+					memcpy(out.menu + used, text, tl);
+					used += tl;
+					x.nmenu++;
+					at += 1 + len + 4;
+				}
+			}
+		} else if (x.kind == DESK_FI_TEXT) {
+			uint32 n = handle_size(h), t = deref(h);
+			if (t && n)
+				mac_text(x.text, sizeof x.text, t, n);
+		}
+		out.items[out.nitems++] = x;
+	}
+	DeskFileLayout(&out);
+}
+
+// The desktop's dialog is open: make the real one, hidden, and let the
+// application's hook set it up
+static void proxy_start(void)
+{
+	uint32 dh = get_resource(0x444c4f47, px.dlg_id), d = deref(dh);
+	if (!d || !ram(d, 20)) {
+		px.on = false;
+		return;
+	}
+	uint8 visible = ReadMacInt8(d + 10);
+	WriteMacInt8(d + 10, 0);			// (in memory only: the resource is not written)
+	Code c;
+	c.w(0x598f).w(0x3f3c).w(px.dlg_id).w(0x42a7).w(0x2f3c).l(0xffffffff).w(0xa97c).w(0x201f);	// _GetNewDialog
+	px.dialog = run68k(c);
+	if ((d = deref(dh)) != 0)
+		WriteMacInt8(d + 10, visible);
+	if (!px.dialog || !ram(px.dialog, 170)) {
+		printf("macbox: native file dialogs: the application's dialog %d could not be made; its items stay as in the resource\n", px.dlg_id);
+		px.on = false;
+		return;
+	}
+	Code w;
+	w.w(0x2f3c).l(px.dialog).w(0x2f3c).l(0x73746466).w(0xa918);	// _SetWRefCon: 'stdf', Standard File's main dialog
+	run68k(w);
+	px.live = true;
+	set_name(px.ask.name);
+	int16 first = call_hook(-1);			// sfHookFirstCall
+	call_hook(100);					// sfHookNullEvent
+	printf("macbox: native file dialogs: request %u: dialog %d made, its hook called (first call returned %d)\n",
+	       call.id, px.dlg_id, first);
+	send_state();
+}
+
+static void proxy_end(void)
+{
+	if (px.live) {
+		call_hook(-2);				// sfHookLastCall
+		Code c;
+		c.w(0x2f3c).l(px.dialog).w(0xa983);	// _DisposDialog
+		run68k(c);
+	}
+	px_reset();
+}
+
+// The user used one of the application's items in the desktop's dialog
+static void proxy_hit(const desk_file_hit &h)
+{
+	if (h.item == 0) {
+		if (!px.live) proxy_start();
+		else send_state();		// (asked again after the hook refused)
+		return;
+	}
+	if (!px.live)
+		return;
+	char name[32];
+	memcpy(name, h.name, sizeof name);
+	name[31] = 0;
+	set_name(name);
+	for (int i = 0; i < px.lay.nitems; i++) {
+		const desk_file_item &x = px.lay.items[i];
+		if (x.number != h.item)
+			continue;
+		uint32 ctl;
+		int16 rect[4];
+		uint8 type;
+		if (x.kind == DESK_FI_POPUP && h.value >= 1 && h.value <= 64 && live_item(x.number, &ctl, rect, &type)) {
+			Code c;
+			c.w(0x2f3c).l(ctl).w(0x3f3c).w(h.value).w(0xa963);	// _SetCtlValue
+			run68k(c);
+		}
+		int16 res = call_hook(h.item);
+		call_hook(100);
+		printf("macbox: native file dialogs: request %u: item %d used (value %d), the hook returned %d\n",
+		       call.id, h.item, h.value, res);
+		send_state();
+		return;
+	}
+}
+
+
 static bool begin(M68kRegisters *r)
 {
 	why_not = NULL;
@@ -523,6 +966,25 @@ static bool begin(M68kRegisters *r)
 		if (ntypes > DESK_FILE_TYPES)
 			ntypes = -1;	// (its filter chose among them: every file)
 	}
+	// A customised dialog with a hook: drawn from the application's DLOG
+	app_regs = *r;
+	px_reset();
+	if (custom && (sel == 7 || sel == 8) && (int16)ReadMacInt16(a + 24) && ReadMacInt32(a + 16)) {
+		M68kRegisters q = *r;
+		q.d[0] = 256;
+		Execute68kTrap(0xa71e, &q);			// NewPtrSysClear()
+		px.scratch = q.a[0];
+		px.dlg_id = ReadMacInt16(a + 24);
+		px.hook = ReadMacInt32(a + 16);
+		px.data = ReadMacInt32(a);
+		px.nstd = sel == 7 ? 12 : 9;
+		if (!px.scratch || !build_layout()) {
+			if (!why_not) why_not = "no memory";
+			px_reset();
+			return false;
+		}
+		px.on = true;
+	}
 	if (!ram(reply, 88) || !ram(sp, pop + 4)) {
 		why_not = "arguments outside Mac RAM";
 		return false;
@@ -567,12 +1029,22 @@ static bool begin(M68kRegisters *r)
 	}
 	start_folder(m.dir, sizeof m.dir);
 	m.id = next_id++;
+	pthread_mutex_lock(&answer_lock);
+	hits.clear();
+	pthread_mutex_unlock(&answer_lock);
+	if (px.on) {
+		px.lay.id = m.id;
+		DeskFileLayout(&px.lay);
+		px.ask = m;
+	}
 	if (!DeskFileAsk(&m)) {
 		why_not = "could not ask the desktop";
+		px_reset();
 		return false;
 	}
 	printf("macbox: native file dialogs: %s asks for %s (selector %u%s), request %u\n", m.app,
-	       m.kind == DESK_FILE_SAVE ? "Save" : "Open", sel, custom ? ", its hooks not run" : "", m.id);
+	       m.kind == DESK_FILE_SAVE ? "Save" : "Open", sel,
+	       px.on ? ", with the items of its own dialog" : custom ? ", its hooks not run" : "", m.id);
 	call.active = true;
 	call.id = m.id;
 	call.selector = sel;
@@ -686,29 +1158,81 @@ static bool fill_reply(const desk_file_answer &a)
 	return true;
 }
 
+// The call ends without a file, after the application's hook has run:
+// its dialog is taken down as after Cancel
+static int end_cancelled(M68kRegisters *r)
+{
+	call_hook(2);				// sfItemCancelButton
+	proxy_end();
+	WriteMacInt8(call.reply, 0);
+	WriteMacInt8(call.reply + 1, 0);
+	call.active = false;
+	r->d[1] = call.pop;
+	return SF_DONE;
+}
+
 static int poll_answer(M68kRegisters *r)
 {
-	if (!call.active || r->a[7] != call.sp)
+	if (!call.active || r->a[7] != call.sp) {
+		px_forget();
 		return SF_FALLBACK;	// (a snapshot restored meanwhile, or confusion)
+	}
 	call.last_poll = mono_secs();
+	app_regs = *r;
+	vector<desk_file_hit> hs;
 	pthread_mutex_lock(&answer_lock);
 	bool have = answered && answer.id == call.id, gone = desk_gone;
 	desk_file_answer a = answer;
 	if (have) answered = false;
+	hs.swap(hits);
 	pthread_mutex_unlock(&answer_lock);
+	for (size_t i = 0; i < hs.size(); i++)
+		if (px.on && hs[i].id == call.id)
+			proxy_hit(hs[i]);
 	if (!have && !gone)
 		return 0;
-	call.active = false;
 	if (gone || a.status == DESK_FILE_REFUSED) {
+		printf("macbox: native file dialogs: request %u: the desktop %s; %s\n", call.id,
+		       gone ? "went away" : "refused (its log says why)",
+		       px.live ? "cancelled, since the application's hook has run" : "the Mac's own dialog");
+		if (px.live)
+			return end_cancelled(r);
 		n_mac++;
-		printf("macbox: native file dialogs: request %u: the desktop %s; the Mac's own dialog\n", call.id,
-		       gone ? "went away" : "refused (its log says why)");
+		call.active = false;
+		px_reset();
 		return SF_FALLBACK;
 	}
 	if (!fill_reply(a)) {
+		if (px.live)
+			return end_cancelled(r);
 		n_fallback++;
+		call.active = false;
+		px_reset();
 		return SF_FALLBACK;
 	}
+	if (px.live && a.status == DESK_FILE_OK) {
+		// Standard File's default button, with the reply filled in
+		const char *base = strrchr(a.path, '/');
+		set_name(base ? base + 1 : a.path);
+		int16 res = call_hook(1);
+		if (res != 1) {
+			// the hook does not let it through: the dialog again
+			printf("macbox: native file dialogs: request %u: the hook answered %d to the default button; asking again\n",
+			       call.id, res);
+			WriteMacInt8(call.reply, 0);
+			px.ask.id = call.id = next_id++;
+			send_state();
+			if (!DeskFileAsk(&px.ask))
+				return end_cancelled(r);
+			return 0;
+		}
+		proxy_end();
+	} else if (px.live) {
+		call_hook(2);
+		proxy_end();
+	} else
+		px_reset();
+	call.active = false;
 	n_native++;
 	printf("macbox: native file dialogs: request %u answered: %s\n", call.id,
 	       a.status == DESK_FILE_CANCELLED ? "cancelled" : a.path);

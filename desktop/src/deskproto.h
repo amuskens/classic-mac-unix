@@ -58,6 +58,8 @@ enum {
 	DESK_FILE_CANCEL,	/* desk_file_ask (only h, id): the Mac gave up on that dialog */
 	DESK_BUSY,		/* desk_busy: a polled Mac is busy (no idle point for 500 ms) or idle again */
 	DESK_DIRECT_STATE,	/* desk_direct: the client's direct drawing state (see DESK_DIRECT) */
+	DESK_FILE_LAYOUT,	/* desk_file_layout: an application's customised dialog, before its
+				 * DESK_FILE_ASK (same id) and again whenever its items change */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -67,6 +69,7 @@ enum {
 	DESK_PREFS,		/* desk_prefs: session preferences, after WELCOME and on every change */
 	DESK_FILE_ANSWER,	/* desk_file_answer: the user's choice in a native Open or Save dialog */
 	DESK_DIRECT,		/* desk_direct (+ two fds when on): draw straight into the frame buffer, or stop */
+	DESK_FILE_HIT,		/* desk_file_hit: the dialog opened, or the user used one of the application's items */
 };
 
 /* window flags */
@@ -421,6 +424,44 @@ struct desk_file_ask {
 	char name[32];		/* SAVE: the default name, at most 31 bytes */
 	char app[32];		/* the application's name, for the title */
 	char dir[DESK_FILE_REL];
+};
+
+/*
+ * A customised dialog (CustomGetFile, CustomPutFile): where Standard
+ * File's own items are in the application's dialog, and the items the
+ * application added. macbox reads the layout from the application's DITL
+ * resource and the items' state from a hidden copy of the real dialog,
+ * whose dialog hook it calls (sf_macbox.cpp). Coordinates are the Mac
+ * dialog's. The desktop trusts none of it beyond drawing it.
+ */
+#define DESK_FILE_ITEMS	12
+#define DESK_FILE_MENU	1024
+enum { DESK_FI_CHECK = 1, DESK_FI_RADIO, DESK_FI_POPUP, DESK_FI_TEXT, DESK_FI_LINE };
+#define DESK_FI_DISABLED 1
+struct desk_file_item {
+	uint8_t kind, flags;
+	uint16_t number;	/* the item's number in the Mac dialog */
+	int16_t top, left, bottom, right;
+	int16_t value;		/* CHECK, RADIO: 0 or 1; POPUP: the chosen menu item, from 1 */
+	uint16_t menu, nmenu;	/* POPUP: its items, NUL-terminated, from this offset in `menu` */
+	uint32_t dim;		/* POPUP: bit i set = menu item i (from 1) is disabled */
+	char text[48];		/* the label; POPUP: the title left of it */
+};
+struct desk_file_layout {
+	struct desk_hdr h;
+	uint32_t id;
+	int16_t w, h_;		/* the dialog's size */
+	int16_t std[12][4];	/* items 1 to 12: top, left, bottom, right; all 0 = not there */
+	uint16_t nitems;
+	struct desk_file_item items[DESK_FILE_ITEMS];
+	char menu[DESK_FILE_MENU];
+};
+struct desk_file_hit {
+	struct desk_hdr h;
+	uint32_t id;
+	uint16_t item;		/* 0: the dialog is open; else the item's number */
+	int16_t value;		/* POPUP: the menu item chosen, from 1 */
+	char name[32];		/* SAVE: the name as typed so far */
 };
 
 struct desk_file_answer {

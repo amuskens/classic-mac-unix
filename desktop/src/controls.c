@@ -174,11 +174,12 @@ static void draw_menu(Surface *s, const UiControl *c, const UiState *u)
 	}
 	for (int j = 0; j < m.rows; j++) {
 		int i = m.top+j, y = b.y0+1+m.arrows+j*ROW;
-		int ink = i == u->cursor ? C_WHITE : C_BLACK;
+		int off = i < 64 && (c->dim >> i & 1);
+		int ink = off ? C_GRAY4 : i == u->cursor ? C_WHITE : C_BLACK;
 		Rect row = {b.x0+1, y, b.x1-1, y+ROW};
 		s->clip = rect_isect(clip, row);
 		if (rect_empty(s->clip)) continue;
-		if (i == u->cursor) gfx_fill(s, row, C_BLACK);
+		if (i == u->cursor && !off) gfx_fill(s, row, C_BLACK);
 		if (i == c->value) tick(s, b.x0+5, y+10, ink);
 		gfx_text(s, b.x0+20, y+14, item(c,i), ink, 0);
 	}
@@ -328,6 +329,7 @@ static int popup_event(UiState *u, const UiControl *c, Rect bounds, const struct
 		}
 	} else return 0;
 	if (chosen < 0 || chosen >= c->count) return -1;
+	if (chosen < 64 && (c->dim >> chosen & 1)) return -1;	/* dimmed: the menu stays */
 	u->popup = u->pressed = 0;
 	u->value = chosen;
 	return c->id;
