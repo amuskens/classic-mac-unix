@@ -754,6 +754,23 @@ static int end_cancelled(M68kRegisters *r)
 	return SF_DONE;
 }
 
+// The file selected in the desktop's Open dialog, for the application's
+// hook: in the reply record, with sfGood false, as Standard File has it
+static void fill_selection(const char *path)
+{
+	desk_file_answer a;
+	memset(&a, 0, sizeof a);
+	a.status = DESK_FILE_OK;
+	snprintf(a.path, sizeof a.path, "%s", path);
+	uint16 disk = ReadMacInt16(0x214);		// SFSaveDisk and CurDirStore: only a choice moves them
+	uint32 dir = ReadMacInt32(0x398);
+	if (!path[0] || !fill_reply(a))
+		Mac_memset(call.reply, 0, 88);
+	WriteMacInt8(call.reply, 0);
+	WriteMacInt16(0x214, disk);
+	WriteMacInt32(0x398, dir);
+}
+
 static int poll_answer(M68kRegisters *r)
 {
 	if (!call.active || r->a[7] != call.sp) {
@@ -772,10 +789,18 @@ static int poll_answer(M68kRegisters *r)
 	for (size_t i = 0; i < hs.size(); i++)
 		if (hs[i].id == call.id) {
 			hs[i].name[sizeof hs[i].name - 1] = 0;
-			SfProxyHit(call.id, hs[i].item, hs[i].value, hs[i].name);
+			if (hs[i].item != SFL_LIST)
+				SfProxyHit(call.id, hs[i].item, hs[i].value, hs[i].name);
+			else if (SfProxyOn() && call.std && call.open)
+				fill_selection(hs[i].name);
 		}
-	if (!have && !gone)
+	if (!have && !gone) {
+		// (every other poll: about 5 times a second)
+		static int turn;
+		if (!hs.empty() || (++turn & 1))
+			SfProxyIdle(call.id);
 		return 0;
+	}
 	if (gone || a.status == DESK_FILE_REFUSED) {
 		printf("macbox: native file dialogs: request %u: the desktop %s; %s\n", call.id,
 		       gone ? "went away" : "refused (its log says why)",

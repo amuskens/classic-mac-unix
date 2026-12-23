@@ -54,3 +54,26 @@ data 'MENU' (300) {
     $"03" "Raw" $"0000 0000"
     $"00"
 };
+
+/* A customised Open dialog (step d): nine items of Standard File's, a
+ * checkbox and a format menu that the hook shows only after the checkbox
+ * and sets by the file selected, as Photoshop's does. */
+resource 'DLOG' (301) {
+    { 0, 0, 236, 384 }, dBoxProc, invisible, noGoAway, 0, 301, "", noAutoCenter
+};
+
+resource 'DITL' (301) {
+    {
+        { 205, 292, 225, 372 }, Button { enabled, "Open" };
+        { 175, 292, 195, 372 }, Button { enabled, "Cancel" };
+        { 0, 0, 0, 0 }, UserItem { disabled };
+        { 8, 275, 24, 377 }, UserItem { enabled };
+        { 32, 292, 52, 372 }, Button { enabled, "Eject" };
+        { 60, 292, 80, 372 }, Button { enabled, "Desktop" };
+        { 29, 12, 175, 270 }, UserItem { enabled };
+        { 6, 12, 25, 270 }, UserItem { enabled };
+        { 90, 290, 91, 374 }, UserItem { disabled };
+        { 212, 15, 228, 200 }, CheckBox { enabled, "Show All Files" };
+        { 182, 14, 204, 275 }, Control { enabled, 300 };
+    }
+};

@@ -73,7 +73,7 @@ static void history(const char *text)
 }
 
 /* The application's own items: what the dialog told the Mac */
-static struct { int n, number, value; char name[32]; } hit;
+static struct { int n, number, value; char name[DESK_FILE_REL]; } hit;
 void plat_file_hit(void *cookie, uint32_t id, int number, int value, const char *name)
 {
 	(void)cookie; (void)id;
@@ -667,6 +667,29 @@ int main(int argc, char **argv)
 		fdlg_layout(&cookie, &l);
 		assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
 		assert(dlg()->content.x1 - dlg()->content.x0 == 344 + 14);
+		key(27, 1);
+		/* a customised Open dialog tells the Mac which file is
+		 * selected, once for each change, and nothing for a folder */
+		l.l.width = 384;
+		memset(&l.l.std[9], 0, 3 * sizeof l.l.std[0]);
+		l.id = 77;
+		a = ask(DESK_FILE_OPEN, "");
+		a.id = 77;
+		h0 = hit.n;
+		fdlg_layout(&cookie, &l);
+		assert(fdlg_open(&a, root, mac, &cookie, NULL, 0, NULL) == 0);
+		assert(dlg()->content.x1 - dlg()->content.x0 == 384 + 14);
+		const char *row[64];
+		int use[64], rows = fdlg_entries(mac, row, use, 64), file = -1;
+		for (int i = 0; i < rows; i++)
+			if (!strcmp(row[i], "Letter.txt")) file = i;
+		assert(file > 0);
+		typing("letter");
+		assert(hit.n == h0 + 1 && hit.number == SFL_LIST && !strcmp(hit.name, "Letter.txt"));
+		typing("letter");
+		assert(hit.n == h0 + 1);
+		key(0, 103);			/* Up: another row */
+		assert(hit.n == h0 + 2 && hit.number == SFL_LIST && strcmp(hit.name, "Letter.txt"));
 		key(27, 1);
 		history("");
 	}

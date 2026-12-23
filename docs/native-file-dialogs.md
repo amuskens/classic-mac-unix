@@ -245,9 +245,19 @@ resources alone are not enough, and macbox does both:
    The name typed so far goes into the dialog's text item. Then the hook
    gets the item hit, and the state is read and sent again. A checkbox
    changes on the screen when the hook has changed it.
-4. **Save or Open** fills in the reply and calls the hook with item 1.
+4. **While the dialog is open**, the hook gets a null event about five
+   times a second, and the layout is sent again if something changed.
+   In an Open dialog the desktop also reports which file is selected
+   (`DESK_FILE_HIT`, item 7), and macbox keeps it in the reply record
+   with `sfGood` false, as Standard File does. Photoshop needs both: it
+   shows its Format menu some null events after "Show All Files" is
+   clicked, and sets it by the selected file.
+5. **Save or Open** fills in the reply and calls the hook with item 1.
    If the hook answers anything else, the desktop's dialog opens again.
-   Then the last call, and the hidden dialog is disposed of. Cancel is
+   In an
+   Open dialog the hook gets one more null event before that, since a
+   double click selects and opens at once. Then the last call, and the
+   hidden dialog is disposed of. Cancel is
    item 2 and the last call.
 
 The desktop draws the dialog at the application's size, with Standard
@@ -273,7 +283,11 @@ What goes this way, and what does not:
   the Mac's, which would come up under the desktop's.
 * Not run: the modal-dialog filter, the activate procedure and the file
   filter. In an Open dialog every file is listed, so "Show All Files"
-  changes nothing.
+  does not change the list. (Photoshop's Format menu does follow it.)
+* A selected file in a place that this Mac has not been given is not
+  reported before the user allows the place, since the Mac cannot see it.
+  A format chosen by hand for such a file may be set back by the hook
+  when it opens.
 * The box keeps the size of the `DLOG`. A hook that hides a row of items
   (Photoshop without image previews) leaves that part empty; the Mac's
   dialog would be made shorter.
@@ -289,7 +303,7 @@ What goes this way, and what does not:
 
 The owner's direction (2026-12-22) was to build the dialogs from the
 application's resource fork. That is step 1. The live dialog of steps 2
-to 4 is there because the resources do not hold what the hook adds.
+to 5 is there because the resources do not hold what the hook adds.
 
 ## A file picker on another system (Swift)
 
@@ -316,6 +330,9 @@ Another host builds the first two unchanged and writes the last two:
   the application's items (an accessory view), and can place them itself.
 * The picker reports that it is open (item 0), then each item used, by
   number, with the menu item chosen and the name typed so far.
+* While the picker is open the host calls `SfProxyIdle` a few times a
+  second. For an Open dialog it first puts the selected file into the
+  reply record.
 
 `tools/sfprobe/layout.swift` turns a layout into Swift values and tests
 that, with damaged layouts as well: `make -C desktop test-swift` (macOS).
@@ -424,4 +441,6 @@ in the desktop's system font, which is the ROM's Chicago on a Mac.
   checkbox. The test uses the checkbox and the menu in the desktop's
   dialog and checks what the hook saw: one first and one last call,
   Standard File's refCon, both item hits, the menu item it added as the
-  control's value, and the name.
+  control's value, and the name. A `CustomGetFile` follows, whose hook
+  shows a menu late and sets it by the selected file; the test checks
+  that the hook saw the file before Open.

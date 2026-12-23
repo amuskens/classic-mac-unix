@@ -15,6 +15,12 @@
  *    SfProxyPrepare   at the call; the layout for the picker, or why not
  *    SfProxyHit       item 0 when the picker is open: the hook runs from
  *                     now on; then for each item of the application's used
+ *    SfProxyIdle      a few times a second while the picker is open: the
+ *                     hook's null event. Applications finish and correct
+ *                     their items there. In an Open dialog the host first
+ *                     puts the selected file into the reply record (sfGood
+ *                     false), as Standard File does; Photoshop shows that
+ *                     file's format. No layout is sent if nothing changed.
  *    SfProxyAccept    Open or Save, the reply filled in: does the hook
  *                     let it through? If not, show the picker again.
  *    SfProxyCancel    the dialog ends without a file
@@ -56,6 +62,7 @@ extern bool SfProxyOn(void);		// this call has a layout
 extern bool SfProxyLive(void);		// the application's hook has run
 // VALUE is a menu item from 1, NAME the name typed so far (MacRoman)
 extern void SfProxyHit(uint32 id, int item, int value, const char *name);
+extern void SfProxyIdle(uint32 id);
 extern int16 SfProxyAccept(const char *name);	// the hook's answer; 1: let through
 extern void SfProxyCancel(void);
 extern void SfProxyEnd(void);
