@@ -19,9 +19,12 @@ SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c
 # Preview and the picture decoders it shares with Quick Look (docs/preview.md)
 PREVIEW  = preview.c doc.c pdf.c pdf_page.c pic.c pic_png.c pic_jpeg.c pic_formats.c inflate.c lzw.c
 SRCS    += $(PREVIEW) preview_app.c
+# Expedition, the web browser (docs/expedition.md)
+WEB      = web.c web_url.c web_html.c web_layout.c
+SRCS    += $(WEB) web_fetch.c web_app.c
 OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
 HDRS     = $(wildcard src/*.h)
-CLIENTS  = deskterm deskfinder deskclock desktext deskalert deskbench deskindex deskpreview
+CLIENTS  = deskterm deskfinder deskclock desktext deskalert deskbench deskindex deskpreview deskweb
 
 all: $(OUT)/desk
 
@@ -79,7 +82,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_web
 	$(OBJ)/test_printconf
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
@@ -105,6 +108,11 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_doc tests/docs $(OBJ)/shots
 	$(OBJ)/test_pdf tests/pdfs $(OBJ)/shots
 	$(OBJ)/test_alert $(OBJ)/shots
+	$(OBJ)/test_web tests/web tests/pics $(OBJ)/shots
+WEBTEST  = src/test_web.c $(WEB:%=src/%) $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+$(OBJ)/test_web: $(WEBTEST) $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ $(WEBTEST)
 $(OBJ)/test_pdf: src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c
@@ -129,6 +137,8 @@ test-preview-asan:
 	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_pdf_asan src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c
 	$(OBJ)/test_doc_asan tests/docs $(OBJ)/shots
 	$(OBJ)/test_pdf_asan tests/pdfs $(OBJ)/shots
+	$(HOSTCC) -g -O1 -fsanitize=address,undefined -Wall -Wno-sign-compare -o $(OBJ)/test_web_asan $(WEBTEST)
+	$(OBJ)/test_web_asan tests/web tests/pics $(OBJ)/shots
 $(OBJ)/test_startup: src/test_startup.c src/startup_media.c src/startup_media.h src/startup_disk.h src/finder_mac.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_startup.c src/startup_media.c

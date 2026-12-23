@@ -1,0 +1,255 @@
+/*
+ * web_fetch.c - fetching for Expedition (web.h).
+ *
+ * The network is the work of a helper process, expedition-fetch
+ * (tools/expedition/fetch.c): libcurl and Mbed TLS stay out of the
+ * desktop's binary, a fetch can be given up by ending the helper, and the
+ * window goes on answering while a slow Mac works through a TLS
+ * handshake. The helper writes to a pipe:
+ *
+ *	stage TEXT		what it is doing, any number of times
+ *	status 200		then the reply's head: the HTTP status,
+ *	url https://...		the address after redirections,
+ *	type text/html		the Content-Type,
+ *				an empty line, and the body.
+ *	error TEXT		in place of all that: why there is no reply
+ *
+ * A file:// address is read here, with no helper.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "web.h"
+
+#define HELPER "/usr/libexec/expedition-fetch"
+
+static int fail(WebFetch *f, const char *why)
+{
+	snprintf(f->error, sizeof f->error, "%s", why);
+	f->done = 1;
+	return -1;
+}
+
+static int hex(int c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+}
+
+static int read_file(WebFetch *f, const char *url)
+{
+	char path[WEB_URL_MAX];
+	const char *p = url + 7;	/* after file:// */
+	size_t n = 0;
+	p += strcspn(p, "/");	/* a host name means this computer */
+	for (; *p && *p != '?' && *p != '#' && n + 1 < sizeof path; p++) {
+		if (*p == '%' && hex(p[1]) >= 0 && hex(p[2]) >= 0) {
+			path[n++] = (char)(hex(p[1]) << 4 | hex(p[2]));
+			p += 2;
+		} else path[n++] = *p;
+	}
+	path[n] = 0;
+	if (strlen(path) != n) return fail(f, "The file's name is not valid.");
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	struct stat st;
+	if (fd < 0) return fail(f, errno == ENOENT ? "There is no file with that name." :
+				errno == EACCES ? "You may not read that file." : "The file could not be opened.");
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return fail(f, S_ISDIR(st.st_mode) ? "That is a folder. Open it in Finder." : "That is not a file that can be shown.");
+	}
+	size_t size = (size_t)st.st_size;
+	if (size > f->max) {
+		size = f->max;
+		f->truncated = 1;
+	}
+	f->buf = malloc(size + 1);
+	if (!f->buf) {
+		close(fd);
+		return fail(f, "There is not enough memory to open the file.");
+	}
+	while (f->n < size) {
+		ssize_t r = read(fd, f->buf + f->n, size - f->n);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) break;
+		f->n += (size_t)r;
+	}
+	close(fd);
+	f->head = f->done = 1;
+	f->status = 200;
+	return 0;
+}
+
+/* ~/.config/expedition/cookies, in folders only the user can read. */
+static const char *cookie_jar(void)
+{
+	static char path[512];
+	const char *home = getenv("HOME");
+	if (!home || home[0] != '/' || strlen(home) > 400) return NULL;
+	snprintf(path, sizeof path, "%s/.config", home);
+	mkdir(path, 0700);
+	snprintf(path, sizeof path, "%s/.config/expedition", home);
+	if (mkdir(path, 0700) && errno != EEXIST) return NULL;
+	snprintf(path, sizeof path, "%s/.config/expedition/cookies", home);
+	return path;
+}
+
+int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max)
+{
+	memset(f, 0, sizeof *f);
+	f->pid = f->fd = -1;
+	f->max = max;
+	snprintf(f->url, sizeof f->url, "%s", url);
+	if (strlen(url) >= sizeof f->url) return fail(f, "The address is too long.");
+	int scheme = web_url_scheme(url);
+	if (scheme == WEB_FILE) return read_file(f, url);
+	if (scheme != WEB_HTTP && scheme != WEB_HTTPS) return fail(f, "Expedition cannot open this kind of address.");
+	size_t post_n = post ? strlen(post) : 0;
+	if (post_n > 60000) return fail(f, "The form holds more than Expedition can send.");
+	const char *helper = getenv("EXPEDITION_FETCH");
+	if (!helper || !helper[0]) helper = HELPER;
+	if (access(helper, X_OK))
+		return fail(f, "The part of Expedition that reaches the network (expedition-fetch) is not installed on this system.");
+	int out[2], in[2] = { -1, -1 };
+	if (pipe(out)) return fail(f, "The network helper could not be started.");
+	if (post && pipe(in)) {
+		close(out[0]);
+		close(out[1]);
+		return fail(f, "The network helper could not be started.");
+	}
+	const char *jar = cookie_jar();
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(out[0]);
+		close(out[1]);
+		if (post) close(in[0]), close(in[1]);
+		return fail(f, "The network helper could not be started.");
+	}
+	if (!pid) {
+		const char *argv[10];
+		int n = 0, null = open("/dev/null", O_RDWR);
+		dup2(post ? in[0] : null, 0);
+		dup2(out[1], 1);
+		for (int fd = 3; fd < 64; fd++) close(fd);
+		argv[n++] = helper;
+		if (accept) argv[n++] = "-a", argv[n++] = accept;
+		if (jar) argv[n++] = "-j", argv[n++] = jar;
+		if (post) argv[n++] = "-p";
+		argv[n++] = url;
+		argv[n] = NULL;
+		execv(helper, (char *const *)argv);
+		_exit(127);
+	}
+	close(out[1]);
+	if (post) {
+		/* At most 60000 bytes: the pipe takes them without waiting. */
+		close(in[0]);
+		if (write(in[1], post, post_n) != (ssize_t)post_n) { /* the helper reports what it got */ }
+		close(in[1]);
+	}
+	fcntl(out[0], F_SETFL, fcntl(out[0], F_GETFL) | O_NONBLOCK);
+	fcntl(out[0], F_SETFD, FD_CLOEXEC);
+	f->pid = pid;
+	f->fd = out[0];
+	return 0;
+}
+
+/* The helper's lines before the body. */
+static void read_head(WebFetch *f)
+{
+	while (!f->head) {
+		char *line = f->buf + f->parsed, *end = memchr(line, '\n', f->n - f->parsed);
+		if (!end) return;
+		size_t len = (size_t)(end - line);
+		f->parsed += len + 1;
+		if (!len) {
+			f->head = 1;
+			f->body = f->parsed;
+		} else if (len > 6 && !memcmp(line, "stage ", 6)) snprintf(f->stage, sizeof f->stage, "%.*s", (int)len - 6, line + 6);
+		else if (len > 7 && !memcmp(line, "status ", 7)) f->status = atoi(line + 7);
+		else if (len > 4 && !memcmp(line, "url ", 4) && len - 4 < sizeof f->url) snprintf(f->url, sizeof f->url, "%.*s", (int)len - 4, line + 4);
+		else if (len > 5 && !memcmp(line, "type ", 5)) snprintf(f->type, sizeof f->type, "%.*s", (int)len - 5, line + 5);
+		else if (len > 6 && !memcmp(line, "error ", 6)) snprintf(f->error, sizeof f->error, "%.*s", (int)len - 6, line + 6);
+	}
+}
+
+static void reap(WebFetch *f, int kill_it)
+{
+	if (f->fd >= 0) close(f->fd);
+	f->fd = -1;
+	if (f->pid > 0) {
+		int status = 0;
+		if (kill_it) kill(f->pid, SIGKILL);
+		while (waitpid(f->pid, &status, 0) < 0 && errno == EINTR) ;
+		if (!kill_it && !(WIFEXITED(status) && !WEXITSTATUS(status))) f->truncated = 1;
+	}
+	f->pid = -1;
+}
+
+int web_fetch_read(WebFetch *f)
+{
+	if (f->done) return 1;
+	for (;;) {
+		if (f->n + 4096 > f->cap) {
+			size_t nc = f->cap ? f->cap * 2 : 16384;
+			char *p = realloc(f->buf, nc);
+			if (!p) {
+				f->truncated = 1;
+				reap(f, 1);
+				break;
+			}
+			f->buf = p;
+			f->cap = nc;
+		}
+		ssize_t r = read(f->fd, f->buf + f->n, f->cap - f->n);
+		if (r < 0 && errno == EINTR) continue;
+		if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			read_head(f);
+			return 0;
+		}
+		if (r <= 0) {
+			reap(f, 0);
+			break;
+		}
+		f->n += (size_t)r;
+		read_head(f);
+		if (f->head && f->n - f->body > f->max) {
+			/* enough: more would not fit in memory */
+			f->n = f->body + f->max;
+			f->truncated = 1;
+			reap(f, 1);
+			break;
+		}
+	}
+	read_head(f);
+	f->done = 1;
+	if (!f->head && !f->error[0]) snprintf(f->error, sizeof f->error, "The network helper stopped before it had an answer.");
+	if (f->error[0]) f->truncated = 0;
+	return 1;
+}
+
+void web_fetch_stop(WebFetch *f)
+{
+	reap(f, 1);
+	free(f->buf);
+	f->buf = NULL;
+	f->n = f->cap = f->body = f->parsed = 0;
+	f->done = 1;
+}
+
+char *web_fetch_take(WebFetch *f, size_t *n)
+{
+	char *buf = f->buf;
+	*n = f->n > f->body ? f->n - f->body : 0;
+	if (buf && f->body) memmove(buf, buf + f->body, *n);
+	if (!buf) buf = malloc(1);
+	f->buf = NULL;
+	f->n = f->cap = f->body = f->parsed = 0;
+	return buf;
+}

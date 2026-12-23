@@ -127,6 +127,12 @@ int doc_macroman(uint32_t c)
 	return '?';
 }
 
+unsigned doc_unicode(int ch)
+{
+	ch &= 255;
+	return ch < 128 ? (unsigned)ch : macroman[ch - 128];
+}
+
 unsigned doc_cp1252(int b)
 {
 	b &= 255;

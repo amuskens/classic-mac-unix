@@ -1,0 +1,228 @@
+/*
+ * web_app.c - Expedition, the application: one window on the web.
+ *
+ *   deskweb [ADDRESS or FILE]
+ */
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "clip.h"
+#include "deskc.h"
+#include "web.h"
+#include "wm.h"
+
+/* A quarter of what is free, so that a Mac started next still fits. */
+static long memory_budget(void)
+{
+	long kb = 0;
+	char line[128];
+	FILE *f = fopen("/proc/meminfo", "r");
+	if (f) {
+		while (fgets(line, sizeof line, f))
+			if (sscanf(line, "MemAvailable: %ld", &kb) == 1) break;
+		fclose(f);
+	}
+	long bytes = kb ? kb * 256 : 2L << 20;
+	return bytes < (512L << 10) ? 512L << 10 : bytes > (6L << 20) ? 6L << 20 : bytes;
+}
+
+enum { IDLE, PAGE, IMAGE };
+
+static Web web;
+static WebFetch fetch;
+static int what = IDLE, image, want_images;
+static DeskWin *win;
+
+static void paste(void)
+{
+	unsigned char *buf = malloc(DESK_CLIP_MSG_MAX);
+	if (!buf) return;
+	int n = desk_get_clip(win->conn, buf, DESK_CLIP_MSG_MAX);
+	if (n > 0 && !clip_check(buf, n)) {
+		struct desk_clip *m = (void *)buf;
+		unsigned char *p = (void *)(m + 1);
+		for (int j = 0; j < m->count; j++) {
+			struct desk_flavor f;
+			memcpy(&f, p, sizeof f);
+			p += sizeof f;
+			if (f.type == DESK_CLIP_TEXT) web_paste(&web, (const char *)p, f.len);
+			p += (f.len + 3) & ~3u;
+		}
+	}
+	free(buf);
+}
+
+static void stop_fetch(void)
+{
+	if (what != IDLE) web_fetch_stop(&fetch);
+	what = IDLE;
+	desk_extra_fd[0] = -1;
+}
+
+/* Hand a finished fetch to the view. Returns WEB_* flags. */
+static int deliver(void)
+{
+	int was = what, flags = WEB_REDRAW;
+	char url[WEB_URL_MAX], type[sizeof fetch.type], why[sizeof fetch.error + 40];
+	size_t n = 0;
+	what = IDLE;
+	desk_extra_fd[0] = -1;
+	snprintf(url, sizeof url, "%s", fetch.url);
+	snprintf(type, sizeof type, "%s", fetch.type);
+	snprintf(why, sizeof why, "%s", fetch.error);
+	int status = fetch.status, partial = fetch.truncated;
+	char *body = why[0] ? NULL : web_fetch_take(&fetch, &n);
+	web_fetch_stop(&fetch);
+	if (was == IMAGE) {
+		web_image(&web, image, status < 400 ? (const uint8_t *)body : NULL, n);
+		free(body);
+		return flags;
+	}
+	if (!why[0] && status >= 400 && !n) snprintf(why, sizeof why, "The server answered with error %d.", status);
+	if (why[0]) {
+		free(body);
+		return web_failed(&web, web.req.url, why);
+	}
+	return web_page(&web, url, type, body, n, partial);
+}
+
+static int start_page(void)
+{
+	stop_fetch();
+	want_images = 0;
+	if (web_fetch_start(&fetch, web.req.url, web.req.post, NULL, (size_t)web.budget / 2)) return web_failed(&web, web.req.url, fetch.error);
+	what = PAGE;
+	if (fetch.done) return deliver();	/* a file: it is all here */
+	desk_extra_fd[0] = fetch.fd;
+	return 0;
+}
+
+/* The next picture of the page, if no fetch is under way. */
+static int start_image(void)
+{
+	char url[WEB_URL_MAX];
+	while (what == IDLE && want_images) {
+		image = web_next_image(&web, url, sizeof url);
+		if (image < 0) {
+			want_images = 0;
+			web_set_status(&web, "");
+			return WEB_REDRAW;
+		}
+		if (web_fetch_start(&fetch, url, NULL, "image/png,image/jpeg,image/gif,image/bmp;q=0.8,*/*;q=0.1", (size_t)web.budget / 4)) {
+			web_image(&web, image, NULL, 0);
+			continue;
+		}
+		what = IMAGE;
+		if (fetch.done) return deliver();
+		desk_extra_fd[0] = fetch.fd;
+		web_set_status(&web, "Fetching pictures...");
+		return WEB_REDRAW;
+	}
+	return 0;
+}
+
+/* What the helper is doing, for the status line. Returns 1 if it changed. */
+static int progress(void)
+{
+	char text[sizeof web.status];
+	if (what != PAGE) return 0;
+	if (fetch.head) snprintf(text, sizeof text, "Receiving the page: %lu K", (unsigned long)((fetch.n - fetch.body + 512) >> 10));
+	else if (fetch.stage[0]) snprintf(text, sizeof text, "%s", fetch.stage);
+	else return 0;
+	if (!strcmp(text, web.status)) return 0;
+	web_set_status(&web, text);
+	return 1;
+}
+
+int desk_web_main(int argc, char **argv)
+{
+	signal(SIGUSR1, SIG_IGN);
+	signal(SIGPIPE, SIG_IGN);
+	DeskConn c;
+	if (desk_connect(&c, WEB_NAME) < 0) return 1;
+	palette_init();
+	desk_appearance_events = 1;
+	int w = c.screen_w - 16, h = c.screen_h - c.menubar_h - TITLE_H - 50;
+	if (w > 620) w = 620;
+	if (h > 440) h = 440;
+	win = desk_window(&c, w, h, -1, -1, WEB_NAME, DESK_WF_ZOOM | DESK_WF_GROW);
+	if (!win) return 1;
+	Surface *s = &win->s;
+	web_init(&web, memory_budget());
+	web_resize(&web, w, h);
+	int flags = WEB_REDRAW | WEB_TITLE;
+	if (argc > 1) flags |= web_open(&web, argv[1]);
+	unsigned edit = ~0u;
+	char title[DESK_TITLE_LEN] = "";
+	Rect damage = rect_make(0, 0, 0, 0);
+	for (;;) {
+		/* Each answer may ask for more: a redirection, the next picture. */
+		while (flags & (WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE)) {
+			int now = flags;
+			flags &= ~(WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE);
+			if (now & WEB_STOP) {
+				int page = what == PAGE;
+				stop_fetch();
+				want_images = 0;
+				if (page && !(now & WEB_GO)) web_stopped(&web);
+				else if (!(now & WEB_GO)) web_set_status(&web, "");
+				flags |= WEB_REDRAW;
+			}
+			if (now & WEB_COPY) {
+				size_t n = 0;
+				char *text = web_copy(&web, &n);
+				if (text) desk_copy_mac(win, text, n);
+				free(text);
+			}
+			if (now & WEB_PASTE) {
+				paste();
+				flags |= WEB_REDRAW;
+			}
+			if (now & WEB_IMAGES) want_images = 1;
+			if (now & WEB_GO) flags |= start_page();
+			damage = rect_make(0, 0, 0, 0);
+		}
+		flags |= start_image();
+		if (flags & WEB_TITLE) {
+			char t[DESK_TITLE_LEN];
+			snprintf(t, sizeof t, "%s", web_title(&web));
+			if (strcmp(t, title)) desk_set_title(win, t);
+			memcpy(title, t, sizeof title);
+		}
+		if (flags & WEB_REDRAW) {
+			if (rect_empty(damage)) {
+				web_draw(&web, s);
+				damage = rect_make(0, 0, web.w, web.h);
+			}
+			desk_damage(win, damage);
+		}
+		if (web_edit(&web) != edit) desk_edit(win, edit = web_edit(&web));
+		flags = 0;
+		damage = rect_make(0, 0, 0, 0);
+
+		struct desk_event ev;
+		int e = desk_next_event(&c, &ev, -1);
+		if (e < 0 || (e == 1 && ev.kind == DESK_EV_CLOSE)) {
+			stop_fetch();
+			return 0;
+		}
+		if (e == 2) {
+			if (web_fetch_read(&fetch)) flags = deliver();
+			else if (progress()) desk_damage(win, web_draw_status(&web, s));
+			continue;
+		}
+		if (e != 1) continue;
+		if (ev.kind == DESK_EV_RESIZE) {
+			surface_init(s, s->pix, ev.x, ev.y, s->stride);
+			web_resize(&web, ev.x, ev.y);
+			flags = WEB_REDRAW;
+		} else if (ev.kind == DESK_EV_APPEARANCE) {
+			/* The font may have changed, and the lines with it. */
+			web_resize(&web, web.w, web.h);
+			flags = WEB_REDRAW;
+		} else flags = web_event(&web, s, &ev, &damage);
+	}
+}

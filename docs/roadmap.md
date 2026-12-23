@@ -24,6 +24,7 @@ and a first trial on the IIcx.
 | Snapshots: save a booted Mac and start clones from it in about 0.1-2 s, sharing unchanged memory | on main | [snapshots.md](snapshots.md) |
 | Prepare selected MacBoxes while idle on disk installations and manage cached variants | implemented | [Snapshots control panel](snapshots.md#preparing-desktop-apps-before-first-use) |
 | Linux Terminal in the Apple menu | on main | [linux-terminal.md](linux-terminal.md) |
+| Expedition, a small web browser for the native desktop (text, links, pictures, forms; HTTPS; no scripts or style sheets) | implemented | [expedition.md](expedition.md) |
 | Remote Toolbox: `macalert`, `macask`, `macdialog`, `macfile`, shared clipboard `maccopy`/`macpaste` | on main | [remote-toolbox.md](remote-toolbox.md) |
 | Native System 7-style Linux desktop (prototype; each Mac in its own window, a window menu) | on main | [desktop.md](desktop.md) |
 | NuBus cards: `nubus-report`, a no-palette warning, a real-hardware runbook | on main | [cards.md](cards.md), [cards-runbook.md](cards-runbook.md) |

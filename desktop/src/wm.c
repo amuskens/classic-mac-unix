@@ -317,8 +317,8 @@ static Menu alternate[] = {
 static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
 		  { "Control Panels", CMD_CONTROLS, 1 }, { "-", 0, 0 },
-		  { "Terminal", CMD_TERMINAL, 1 }, { "Clock", CMD_CLOCK, 1 },
-		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 9 },
+		  { "Terminal", CMD_TERMINAL, 1 }, { "Expedition", CMD_BROWSER, 1 }, { "Clock", CMD_CLOCK, 1 },
+		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 10 },
 	{ "File", { { "Close Window", CMD_CLOSE, 1 }, { "-", 0, 0 }, { "Quit", CMD_QUIT, 1 } }, 3 },
 	{ "Edit", { { "Undo", F_UNDO, 0 }, { "-", 0, 0 },
 		    { "Cut", F_CUT, 0 }, { "Copy", F_COPY, 0 }, { "Paste", F_PASTE, 0 },
@@ -2481,7 +2481,8 @@ static void apple_menu(void)
 	static const MenuItem head[] = {
 		{"About This Computer...", CMD_ABOUT, 1}, {"-", 0, 0}, {"Control Panels", CMD_CONTROLS, 1}};
 	static const MenuItem tail[] = {
-		{"-", 0, 0}, {"Terminal", CMD_TERMINAL, 1}, {"Clock", CMD_CLOCK, 1}, {"Read Me", CMD_README, 1},
+		{"-", 0, 0}, {"Terminal", CMD_TERMINAL, 1}, {"Expedition", CMD_BROWSER, 1}, {"Clock", CMD_CLOCK, 1},
+		{"Read Me", CMD_README, 1},
 		{"Mac OS", CMD_MACOS, 1}, {"System Profiler...", CMD_PROFILER, 1}};
 	Menu *m = &menus[0];
 	int n = 0;
