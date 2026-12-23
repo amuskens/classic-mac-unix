@@ -1437,6 +1437,35 @@ static int energy_wake(void)
 }
 int wm_energy_level(void) { return energy.level; }
 
+/* Since when the window in front has had its picture on the screen, for a
+ * question that must have been seen before it is answered (filedialog.c).
+ * A window's picture is not there while its outline still zooms open,
+ * under the overview, a private panel or the startup picture, on a dark
+ * screen, or when another window is in front of it. No event tells a
+ * window that it is back from most of these, so the state is looked at
+ * instead: before each input event and each tick is acted on, after a
+ * tick's animations, and when wm_shown_since asks. Input, ticks and
+ * clients' requests are what change it, and the server's loop ticks after
+ * it has handled those, so a change is noticed in the turn of the loop
+ * that made it, and never counts from earlier than it happened. */
+static struct { int id; uint32_t since; } shown;
+static void shown_track(void)
+{
+	Win *w = wm_front();
+	int id = w && !w->shaded && w->id != motion.reveal_id && !overview && !private_panel && !startup &&
+		 energy.level < 2 ? w->id : 0;
+	if (id == shown.id) return;
+	shown.id = id;
+	shown.since = plat_now_ms();
+}
+int wm_shown_since(const Win *w, uint32_t *since)
+{
+	shown_track();
+	if (!w || shown.id != w->id) return 0;
+	*since = shown.since;
+	return 1;
+}
+
 static int update_menu_clock(uint32_t now);
 void wm_prefs_changed(unsigned groups)
 {
@@ -3125,6 +3154,7 @@ static void clamp_pointer(int *px, int *py)
 void wm_mouse_abs(int x, int y, uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	energy_wake();
 	if (magnified) return;
 	clamp_pointer(&x, &y);
@@ -3188,6 +3218,7 @@ static void pan_mac(Win *w, int down, uint32_t now)
 
 void wm_scroll(int lines, uint32_t now)
 {
+	shown_track();
 	if (energy_wake()) return;
 	if (force_active) { force_event(DESK_EV_SCROLL, 0, lines, 0); return; }
 	if (!lines || startup || private_panel || overview || tracking != TR_NONE || open_menu >= 0)
@@ -3645,6 +3676,7 @@ static void flash_step(uint32_t now)
 void wm_button(int button, int down, uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	/* A click that wakes the screen does nothing else, nor its release. */
 	if (energy_wake() && down) { energy.swallow_button = 1 + button; return; }
 	if (!down && energy.swallow_button == 1 + button) { energy.swallow_button = 0; return; }
@@ -3934,6 +3966,7 @@ static void magnify(void)
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	if (startup) return;
 	if (mods != key_mods) {
 		key_mods = mods;
@@ -4769,6 +4802,7 @@ static int timeout(uint32_t now)
 void wm_tick(uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	if (direct_repaint) {
 		Win *w = direct_repaint;
 		direct_repaint = NULL;
@@ -4831,6 +4865,7 @@ void wm_tick(uint32_t now)
 			}
 		}
 	}
+	shown_track();	/* (a window has zoomed open, the overview has closed) */
 	if (sliding) {
 		Dock d;
 		dock_layout(&d);

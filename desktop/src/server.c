@@ -2141,9 +2141,7 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 	 * for each (grants_offer), and desk waits for it: only for a dialog
 	 * that was opened, and not more often than PLACE_OFFER_MS, or a Mac
 	 * could hold the desktop up with requests. Not for the question by
-	 * itself: the place it is about was offered, and the question's
-	 * first second, in which it takes no answer, must not pass before
-	 * it is on the screen. */
+	 * itself: the place it is about was offered. */
 	if (!why && !err && m->kind != DESK_FILE_PLACE && c->verified_mac && place_offer_due(&c->asks, now_ms()))
 		mount_granted_places(c);
 	if (!why && !err && m->kind == DESK_FILE_PLACE)

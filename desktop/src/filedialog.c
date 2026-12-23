@@ -101,7 +101,7 @@ typedef struct Dlg {
 	UiState ui;
 	int whole;		/* the name field's text is selected (typing replaces it) */
 	int confirm;		/* ASK_REPLACE the file called name, ASK_ALLOW the place, ... */
-	uint32_t asked_ms;	/* ASK_ALLOW: when the question came (plat_now_ms) */
+	uint32_t asked_ms;	/* ASK_ALLOW: when the question was put up (plat_now_ms) */
 	/* Where Standard File's items 1 to 12 are (it[0] unused; an empty
 	 * rectangle: not there), and the items an application added to its
 	 * customised dialog (fdlg_layout) */
@@ -1229,18 +1229,36 @@ void fdlg_event(Win *w, struct desk_event *e)
 		 * moment of its choosing (DESK_FILE_PLACE, or a dialog that
 		 * starts in a place) while the user types or clicks in the
 		 * Mac, so a key or a click meant for the Mac must not answer
-		 * it. Nothing counts in its first second, by the event's own
-		 * time: the kernel's where the input device gives it, so a key
-		 * pressed before the question came counts for nothing however
-		 * late it is read. No key allows: Return, Enter and Escape
-		 * refuse, when newly pressed. Allow takes a click, pressed and
-		 * let go on the button, both after that second (a press that
-		 * came too early never reaches the controls, so its release
-		 * does nothing). */
+		 * it. Nothing counts until the question has been on the screen
+		 * for a second: a second after it was put up, and a second
+		 * after its window last came to be in front and painted
+		 * (wm_shown_since), whichever is later. That is not when the
+		 * Mac asked. The window zooms open first; and a click in the
+		 * Mac's window puts that window in front of the question, the
+		 * next one brings the question back (plat_event), and the one
+		 * after that would land on a question nobody has looked at.
+		 * The same after the overview, a private panel or a dark
+		 * screen. The second is counted to the event's own time: the
+		 * kernel's where the input device gives it, so a key pressed
+		 * before the question came counts for nothing however late it
+		 * is read. No key allows: Return, Enter and Escape refuse,
+		 * when newly pressed. Allow takes a click, pressed and let go
+		 * on the button, both after that second (a press that came
+		 * too early never reaches the controls, so its release does
+		 * nothing). */
 		int input = e->kind == DESK_EV_KEY || e->kind == DESK_EV_MOUSE_DOWN || e->kind == DESK_EV_MOUSE_UP ||
 			    e->kind == DESK_EV_MOUSE_MOVE || e->kind == DESK_EV_SCROLL;
-		if (input && (int32_t)(e->time_ms - d->asked_ms) < FDLG_ARM_MS)
+		uint32_t since;
+		if (input && (!wm_shown_since(d->win, &since) || (int32_t)(e->time_ms - since) < FDLG_ARM_MS ||
+			      (int32_t)(e->time_ms - d->asked_ms) < FDLG_ARM_MS)) {
+			/* nor does a press held from before the question
+			 * was hidden count when it is let go */
+			if (d->ui.pressed) {
+				d->ui.pressed = 0;
+				draw(d);
+			}
 			return;
+		}
 		if (e->kind == DESK_EV_KEY) {
 			if (e->value == 1 && (e->ch == 27 || (e->ch == '.' && cmd) || e->code == 28 || e->code == 96) &&
 			    !refuse_place(d))

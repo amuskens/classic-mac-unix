@@ -16,10 +16,12 @@
 
 #define FDLG_MAX 4		/* dialogs open at once (one per Mac) */
 #define FDLG_PLACES 8
-/* The question that grants a place takes no answer in its first
- * FDLG_ARM_MS: what the user typed or clicked for the Mac just before it
- * came is not an answer. Counted from plat_now_ms() when the question is
- * drawn to the event's time_ms. */
+/* The question that grants a place takes no answer until it has been on
+ * the screen for FDLG_ARM_MS: what the user typed or clicked for the Mac
+ * just before it came is not an answer. Counted to the event's time_ms,
+ * from plat_now_ms() when the question was put up or, if that is later,
+ * from when its window last came to be in front and painted
+ * (wm_shown_since): the time starts again when the question was hidden. */
 #define FDLG_ARM_MS 1000
 
 /* A place beyond the shared folder that the dialog offers (grants.c): the
