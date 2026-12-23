@@ -158,6 +158,40 @@ The generic weakness stays in the kernel: any clocksource whose
 forward jump. Upstream relies on clocksources being monotonic, which this
 one was not.
 
+## Fixed: MacBox OOM-killed with 3-4 MB free (watermark boost)
+
+Symptom: in QEMU q800 with 32 MB and `mac_ram=16M` the kernel killed
+macbox once or twice in every run, 15-70 s after boot, at both 60 and
+100 Hz. Every report showed the same zone line:
+
+    DMA free:3748kB boost:4096kB min:4672kB ... unevictable:16932kB managed:28432kB
+
+Cause: when an allocation falls back to a pageblock of another migrate
+type, `boost_watermark()` (mm/page_alloc.c) raises the zone's watermarks
+by one pageblock, and its cap is never below one pageblock. m68k has no
+huge pages, so a pageblock is `PAGE_BLOCK_MAX_ORDER` = 10: 1024 pages,
+4 MB. One fallback lifts the min watermark from 576 kB to 4672 kB, which
+`min_wmark_pages()` and the OOM retry test both include. With the Mac's
+RAM locked, no swap and these kernels built without `CONFIG_COMPACTION`,
+reclaim finds nothing and the allocator kills the biggest task with
+3-4 MB still free.
+
+Machines below 16 MB managed (SE/30 up to 16 MB, LC II, Duo 230) never
+boost: `boost_watermark()` skips zones smaller than four pageblocks. A
+20 MB IIcx, a 32 MB machine and the 128 MB Quadra do.
+
+Fix: patches/kernel/0170 makes `vm.watermark_boost_factor` default to 0
+on Mac kernels. The pageblock size, `MAX_PAGE_ORDER` and grouping by
+mobility do not change. A smaller pageblock (`PAGE_BLOCK_MAX_ORDER=8`)
+would still reserve about 1.3 MB (the cap is 1.5 times the high
+watermark), and it would turn on boosting and grouping by mobility on
+every 8-16 MB Mac, because both thresholds scale with the pageblock. Off
+switch: `sysctl.vm.watermark_boost_factor=15000` on the kernel command
+line, or `echo 15000 > /proc/sys/vm/watermark_boost_factor` at run time.
+
+32 MB with a 16 MB Mac is still tight. Without the boost the page cache
+shrinks to about 1 MB, and free memory stays near the high watermark.
+
 ## Kernel BUG in tmpfs directories on the Quadra profile
 
 Seen on a Quadra 610 at 17111 s of uptime (kernel 6.18.68 #31,
