@@ -754,8 +754,11 @@ static uint32_t be(const uint8_t *p, int n)
 }
 
 /* One section of the table at off. Returns where the one before it is,
- * or -1. */
-static long read_xref(Pdf *pdf, size_t off)
+ * or -1. stream_only: the section is the one a table's /XRefStm names,
+ * which can only be a stream. A stream names no further one, so this
+ * goes one level deep and no deeper; a table whose /XRefStm led to a
+ * table again (itself, say) went on until the stack ran out. */
+static long read_xref(Pdf *pdf, size_t off, int stream_only)
 {
 	const uint8_t *end = pdf->d + pdf->n, *p;
 	PdfObj a, b, c, o, v;
@@ -763,6 +766,7 @@ static long read_xref(Pdf *pdf, size_t off)
 	if (off >= pdf->n) return -1;
 	p = skip_ws(pdf->d + off, end);
 	if (end - p > 4 && !memcmp(p, "xref", 4)) {
+		if (stream_only) return -1;
 		p += 4;
 		for (;;) {
 			if (!(p = pdf_token(p, end, &a))) return -1;
@@ -778,7 +782,7 @@ static long read_xref(Pdf *pdf, size_t off)
 		if (!pdf_token(p, end, &o) || o.type != P_DICT) return -1;
 		trailer(pdf, &o);
 		/* A file for old and new readers keeps more in a stream. */
-		if (pdf_get_raw(&o, "XRefStm", &v) && v.type == P_INT && v.num > 0) read_xref(pdf, v.num);
+		if (pdf_get_raw(&o, "XRefStm", &v) && v.type == P_INT && v.num > 0) read_xref(pdf, v.num, 1);
 		if (pdf_get_raw(&o, "Prev", &v) && v.type == P_INT) prev = v.num;
 		return prev;
 	}
@@ -1016,7 +1020,7 @@ Pdf *pdf_open(const uint8_t *d, size_t n, long max_work, const char **err)
 	PdfObj v;
 	if (sx && pdf_token(sx + 9, d + n, &v) && v.type == P_INT) {
 		long off = v.num;
-		for (int i = 0; i < 64 && off >= 0; i++) off = read_xref(pdf, off);
+		for (int i = 0; i < 64 && off >= 0; i++) off = read_xref(pdf, off, 0);
 	}
 	if (!usable(pdf)) {
 		rebuild(pdf);

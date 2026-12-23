@@ -486,6 +486,29 @@ static void predictor_many_short_rows(void)
 	free(copy);
 }
 
+/* A table whose trailer names itself as its /XRefStm, the stream that a
+ * file for old and new readers keeps beside its table. Reading the table
+ * read that "stream", which was the table, and so on until the stack ran
+ * out. Only a stream is read there now, and the file opens by its table. */
+static void table_names_itself(void)
+{
+	const char *name = "a table that is its own /XRefStm";
+	static Mk m;
+	uint8_t *copy;
+	memset(&m, 0, sizeof m);
+	mk(&m, "%%PDF-1.5\n");
+	mk_obj(&m, 1), mk(&m, "%s\nendobj\n", page_tree);
+	mk_obj(&m, 2), mk(&m, "%s\nendobj\n", pages);
+	mk_obj(&m, 3), mk(&m, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n");
+	int at = m.n;
+	mk(&m, "xref\n0 4\n0000000000 65535 f \n");
+	for (int i = 1; i < 4; i++) mk(&m, "%010d 00000 n \n", (int)m.off[i]);
+	mk(&m, "trailer\n<< /Size 4 /Root 1 0 R /XRefStm %d >>\nstartxref\n%d\n%%%%EOF\n", at, at);
+	Pdf *pdf = mk_open(&m, &copy, name);
+	pdf_close(pdf);
+	free(copy);
+}
+
 static void shot(const Preview *p, const char *name)
 {
 	if (!shots) return;
@@ -617,6 +640,7 @@ int main(int argc, char **argv)
 	predictor_rows(1000000, WHITE);
 	predictor_long_rows();
 	predictor_many_short_rows();
+	table_names_itself();
 	viewer();
 	printf("test_pdf: %d failures\n", failures);
 	return failures != 0;
