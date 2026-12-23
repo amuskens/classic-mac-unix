@@ -1528,8 +1528,10 @@ static void kflush_tests(struct m68k_macos_vcpu *v)
 	r = kflush_call((uint32_t)user_stack, 64);
 	check(r == 6 && emulop_count == 0 && v->n_emulop == e0 + 1 && unexpected_sigill == u0,
 	      "$7130: pushed in the kernel, no emulop_entry, D0/A0/A1 kept");
+	/* The counter is system-wide: a MacBox running beside the test
+	 * (the desktop image boots one) pushes lines too, so at least one. */
 	if (l0 >= 0)
-		check(atc_counter("kflush_line") == l0 + 1, "/proc/m68k_atc kflush_line counted it");
+		check(atc_counter("kflush_line") >= l0 + 1, "/proc/m68k_atc kflush_line counted it");
 	r = kflush_call((uint32_t)user_stack, 0);
 	r += kflush_call(0xfffffff0u, 0x100);		/* wraps: CPUSHA */
 	r += kflush_call(0x10, 8192);			/* page 0 not mapped: skipped */
