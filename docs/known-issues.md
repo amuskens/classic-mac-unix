@@ -174,7 +174,9 @@ huge pages, so a pageblock is `PAGE_BLOCK_MAX_ORDER` = 10: 1024 pages,
 `min_wmark_pages()` and the OOM retry test both include. With the Mac's
 RAM locked, no swap and these kernels built without `CONFIG_COMPACTION`,
 reclaim finds nothing and the allocator kills the biggest task with
-3-4 MB still free.
+3-4 MB still free. kswapd drops the boost at the end of each pass, but
+the next fallback raises it again, and after 16 failed passes kswapd is
+no longer woken at all.
 
 Machines below 16 MB managed (SE/30 up to 16 MB, LC II, Duo 230) never
 boost: `boost_watermark()` skips zones smaller than four pageblocks. A
@@ -194,9 +196,10 @@ shrinks to about 1 MB, and free memory stays near the high watermark.
 
 Tested in QEMU q800 only (no real Mac yet), 32 MB, `mac_ram=16M`, with
 out/mac-oom/qemu-check.py. Boost on (main's kernel, or 0170 with the off
-switch): macbox OOM-killed in 4 of 4 runs. Boost off: no OOM kill in 7 of
-7 runs that booted, and the Mac's Ticks ran at 60.13-60.18 a second. A
-128 MB boot works.
+switch): macbox OOM-killed in 4 of 4 runs. Boost off: no OOM kill in 6 of
+6 runs at 32 MB that booted, each about 95 s of guest uptime, past the
+38-56 s at which the boosted runs were killed. The Mac's Ticks ran at
+60.13-60.16 a second. A 128 MB boot also works (60.18 Ticks a second).
 
 Separate open problem: with main's bench initramfs (7.99 MB compressed,
 16.0 MB unpacked, in December 2026) a 32 MB q800 panics during boot 3
