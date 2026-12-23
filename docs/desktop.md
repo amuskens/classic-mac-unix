@@ -806,12 +806,23 @@ it before it opens its window ([expedition.md](expedition.md),
 * send `DAMAGE`, `TITLE`, `EDIT` and `DESTROY` for that window;
 * use the clipboard as above.
 
-Every other message gets `ERROR` with `EPERM` and is logged (the first
-five, then every 100th): `OPEN`, `SELECT`, `SHAPE`, `PREVIEW`, `PALETTE`,
-`BOX_SETTINGS`, `BOX_ROUTE`, the panel, Dock and recent-item messages, the
-file dialog messages, `SYNC_WANT`, `DIRECT_STATE`, a second `HELLO`, and
-any type added later. The check is made on the message's type before
-anything else of it is read.
+Every other message gets `ERROR` with `EPERM` and is logged: `OPEN`,
+`SELECT`, `SHAPE`, `PREVIEW`, `PALETTE`, `BOX_SETTINGS`, `BOX_ROUTE`, the
+panel, Dock and recent-item messages, the file dialog messages,
+`SYNC_WANT`, `DIRECT_STATE`, a second `HELLO`, and any type added later.
+The check is made on the message's type before anything else of it is
+read.
+
+A restricted client's own code sends none of these, so one that does has
+been taken over. After eight refused messages (`DESK_RESTRICT_REFUSALS`;
+a window it may not have counts too) the desktop answers the last one,
+closes the connection and removes the window, and logs that once. The log
+is in `/run`, which is memory, and without this a client could fill it.
+The clipboard's refusals do not count: they depend on timing (the window
+had just lost the front, too many sets in a second) and can meet a client
+that does nothing wrong. Of those the desktop logs the first five and
+then the 100th, the 1000th and so on, at most thirteen lines for one
+connection.
 
 ## 6. Monochrome and reduced palettes
 

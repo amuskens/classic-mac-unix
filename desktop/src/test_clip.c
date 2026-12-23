@@ -257,6 +257,22 @@ int main(void)
 	CHECK(!desk_restrict_window(DESK_WF_SPACE | DESK_WF_RAW | DESK_WF_POLL, 0) &&
 	      !desk_restrict_window(DESK_WF_ZOOM | DESK_WF_FBSTRIDE, 0) && !desk_restrict_window(0x80000000u, 0),
 	      "a Space of its own, the frame buffer's rows and unknown flags are not");
+	/* Refused once too often, the connection is closed: the log of the
+	 * refusals has an end. */
+	CHECK(!desk_restrict_drop(0) && !desk_restrict_drop(1) && !desk_restrict_drop(DESK_RESTRICT_REFUSALS - 1),
+	      "a few refused messages do not close the connection");
+	CHECK(desk_restrict_drop(DESK_RESTRICT_REFUSALS) && desk_restrict_drop(DESK_RESTRICT_REFUSALS + 1) &&
+	      desk_restrict_drop(0xffffffffu), "the next one does, and every one after");
+	CHECK(DESK_RESTRICT_REFUSALS >= 2 && DESK_RESTRICT_REFUSALS <= 16, "the log gets a handful of lines from one client");
+	/* The clipboard's refusals do not close it; their log thins out. */
+	unsigned lines = 0, last = 0;
+	for (unsigned k = 1; k <= 2000000; k++)
+		if (desk_restrict_logs(k)) lines++, last = k;
+	CHECK(lines == 10 && last == 1000000, "two million refusals of the clipboard are ten lines, the last at the millionth");
+	CHECK(desk_restrict_logs(1) && desk_restrict_logs(5) && !desk_restrict_logs(6) && !desk_restrict_logs(99) &&
+	      desk_restrict_logs(100) && !desk_restrict_logs(101) && !desk_restrict_logs(200) && desk_restrict_logs(1000) &&
+	      !desk_restrict_logs(0xffffffffu) && desk_restrict_logs(1000000000u) && !desk_restrict_logs(4000000000u),
+	      "the first five, then each power of ten from the hundredth");
 
 	printf("test_clip: %d checks, %d failures\n", checks, fails);
 	return fails != 0;

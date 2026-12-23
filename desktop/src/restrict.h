@@ -19,6 +19,9 @@
  *
  * Every other message is refused with DESK_ERROR, also those added to the
  * protocol later: the list below says what is allowed, not what is not.
+ * The client's own code sends none of them, so one that does has been
+ * taken over: after a few the desktop closes its connection, and its
+ * window with it (desk_restrict_drop).
  * Platform-free, for the host test (test_clip.c).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -59,6 +62,33 @@ static inline int desk_restrict_may(unsigned type)
 static inline int desk_restrict_window(unsigned flags, int nwins)
 {
 	return nwins == 0 && !(flags & ~(unsigned)DESK_RESTRICT_FLAGS);
+}
+
+/* How many messages it may not send (or windows it may not have) the
+ * desktop refuses before it closes the connection. Each refusal is a line
+ * in the desktop's log, which is kept in memory: without an end to them a
+ * client that was taken over could fill it. Expedition itself sends none
+ * (tools/expedition/qemu-test.py checks the log for that). */
+#define DESK_RESTRICT_REFUSALS 8
+
+/* Has it been refused once too often? */
+static inline int desk_restrict_drop(unsigned refused)
+{
+	return refused >= DESK_RESTRICT_REFUSALS;
+}
+
+/* The clipboard is refused by timing (the window was not in front, the
+ * user had not used it, too many sets in a second), which can happen to a
+ * client that does nothing wrong: those refusals do not close the
+ * connection. Is the n-th of them worth a line in the log? The first
+ * five, then the 100th, the 1000th and so on: thirteen lines at most. */
+static inline int desk_restrict_logs(unsigned n)
+{
+	if (n <= 5) return 1;
+	for (unsigned k = 100;; k *= 10) {
+		if (n <= k) return n == k;
+		if (k > 0xffffffffu / 10) return 0;
+	}
 }
 
 #endif

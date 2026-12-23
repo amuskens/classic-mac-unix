@@ -160,6 +160,7 @@ static int asked_off(void)
 #include <sys/resource.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include "restrict.h"
 #include "web_policy.h"
 #include "confine_test.h"
 
@@ -838,7 +839,10 @@ static int test_child(int (*test)(const struct test_paths *), const struct test_
  * What the desktop still takes from a connection that restricted itself
  * (restrict.h), asked of the desktop that is running: a real connection as
  * Expedition makes it, and then the messages a page that took Expedition
- * over would try. A small window opens for a moment.
+ * over would try. A small window opens for a moment. The desktop closes a
+ * restricted connection after DESK_RESTRICT_REFUSALS refused messages, so
+ * the test asks a few on each of several connections, and then checks
+ * that too.
  */
 
 /* The desktop's next answer that is not an event: its type (the error in
@@ -897,6 +901,33 @@ static void window_refused(int type, const struct desk_error *e, const char *wha
 	else say("FAIL: %s is NOT refused", what), test_bad++;
 }
 
+/* A new connection that restricted itself, in place of the one in *c. */
+static int desk_again(DeskConn *c)
+{
+	close(c->fd);
+	if (desk_connect(c, "confine-test") < 0 || desk_restrict(c) < 0) {
+		say("FAIL: no further restricted connection to the desktop");
+		test_bad++;
+		return -1;
+	}
+	return 0;
+}
+
+/* Has the desktop closed the connection? (What it sent before is read
+ * and dropped.) */
+static int desk_closed(int fd)
+{
+	static char raw[DESK_MAX_MSG];
+	long end = now_ms() + 3000;
+	for (;;) {
+		struct pollfd pf = { fd, POLLIN, 0 };
+		long left = end - now_ms();
+		if (left <= 0 || poll(&pf, 1, (int)left) <= 0) return 0;
+		ssize_t n = recv(fd, raw, sizeof raw, 0);
+		if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) return 1;
+	}
+}
+
 static int test_desk(void)
 {
 	DeskConn c, plain;
@@ -947,8 +978,10 @@ static int test_desk(void)
 	};
 	for (int i = 0; i < COUNT(messages); i++) {
 		struct desk_hdr h = { (uint16_t)messages[i].type, sizeof h, 0 };
+		if (i % (DESK_RESTRICT_REFUSALS - 3) == 0 && desk_again(&c)) return 1;
 		desk_refuses(c.fd, &h, sizeof h, "restricted", messages[i].what);
 	}
+	if (desk_again(&c)) return 1;
 	open_it.h.type = DESK_OPEN;
 	open_it.h.len = sizeof open_it;
 	snprintf(open_it.app, sizeof open_it.app, "SimpleText");
@@ -973,6 +1006,31 @@ static int test_desk(void)
 	allowed(send(c.fd, &destroy, sizeof destroy, MSG_NOSIGNAL) == sizeof destroy ? 0 : -1, "closing the window");
 	type = ask_window(c.fd, 200, 100, DESK_WF_ZOOM | DESK_WF_GROW, &e);
 	window_refused(type, &e, "another window after that");
+
+	/* Asking again and again ends the connection: each refusal is a line
+	 * in the desktop's log, and there must be an end to them. */
+	if (desk_again(&c)) return 1;
+	int answered = 0;
+	for (int i = 0; i < DESK_RESTRICT_REFUSALS; i++) {
+		struct desk_hdr h = { DESK_SELECT, sizeof h, 0 };
+		if (send(c.fd, &h, sizeof h, MSG_NOSIGNAL) != sizeof h) break;
+		if (desk_answer(c.fd, &e) == DESK_ERROR && e.code == EPERM) answered++;
+	}
+	if (answered == DESK_RESTRICT_REFUSALS && desk_closed(c.fd))
+		say("PASS: after %d refused messages the desktop closes the connection", DESK_RESTRICT_REFUSALS);
+	else say("FAIL: after %d refused messages (%d answered) the desktop has NOT closed the connection",
+		 DESK_RESTRICT_REFUSALS, answered), test_bad++;
+	/* ... but not for the clipboard, which is refused by timing: a client
+	 * that does nothing wrong can meet that. */
+	if (desk_again(&c)) return 1;
+	answered = 0;
+	for (int i = 0; i < 2 * DESK_RESTRICT_REFUSALS; i++)
+		if (send(c.fd, &get, sizeof get, MSG_NOSIGNAL) == sizeof get && desk_answer(c.fd, &e) == DESK_ERROR && e.code == EPERM)
+			answered++;
+	type = ask_window(c.fd, 200, 100, DESK_WF_ZOOM | DESK_WF_GROW, &e);
+	if (answered == 2 * DESK_RESTRICT_REFUSALS && type == DESK_WINDOW)
+		say("PASS: %d refused looks at the clipboard do not close it: it still gets its window", answered);
+	else say("FAIL: after %d refused looks at the clipboard the connection does not work", answered), test_bad++;
 	close(c.fd);
 	say(test_bad ? "RESULT: FAILED" : "RESULT: all passed");
 	return test_bad != 0;

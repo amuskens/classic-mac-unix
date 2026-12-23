@@ -283,6 +283,13 @@ opening a document or an application, the MacBox settings, the Dock and
 panels, the file dialogs, coming to the front, direct drawing. The desktop
 decides this on the message's type before it looks at the rest.
 
+Expedition's own code sends none of those. After eight of them the
+desktop closes the connection, which closes the window and ends
+`deskweb`: each refusal is a line in the desktop's log, which is kept in
+memory, and a page that took `deskweb` over must not be able to fill it.
+A refused look at the clipboard does not count, because a slow answer to
+Command-V can meet one; those are logged ever more rarely instead.
+
 ### Files and the network (Landlock)
 
 Every right on files that the kernel's Landlock knows is refused except
@@ -604,8 +611,12 @@ took Expedition over would: a frameless raw-input window, the desktop's
 and Finder's windows, `DESK_OPEN`, the MacBox settings, every other
 message type as a bare header, the clipboard from the background and
 from a window the user has not touched, a second window, and another
-after closing the first. Each must be refused. A small window opens for
-a moment.
+after closing the first. Each must be refused. Then it sends eight
+refused messages on one connection, after which the desktop must have
+closed it, and sixteen refused looks at the clipboard on another, which
+must still get its window. The test spreads its questions over several
+connections so that none is closed before its turn. A small window opens
+for a moment.
 
 ## Tests
 
