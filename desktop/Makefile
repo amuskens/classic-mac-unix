@@ -22,7 +22,12 @@ SRCS    += $(PREVIEW) preview_app.c
 # Expedition, the web browser (docs/expedition.md)
 WEB      = web.c web_url.c web_html.c web_css.c web_layout.c
 SRCS    += $(WEB) web_fetch.c web_app.c
-OBJS     = $(SRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
+# The client library, as the SDK ships it (docs/sdk.md). desk links the
+# same objects, so an application outside this tree runs the code that the
+# built-in clients run.
+LIBSRCS  = deskc.c gfx.c controls.c clip.c prefs.c alert.c
+LIBOBJS  = $(LIBSRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
+OBJS     = $(filter-out $(LIBOBJS),$(SRCS:%.c=$(OBJ)/%.o))
 HDRS     = $(wildcard src/*.h)
 CLIENTS  = deskterm deskfinder deskclock desktext deskalert deskbench deskindex deskpreview deskweb
 
@@ -33,11 +38,28 @@ all: $(OUT)/desk
 portable:
 	$(MAKE) all OBJ="$(OBJ)/portable" OUT="$(OBJ)/portable/bin" CFLAGS="$(CFLAGS) -DDESK_FORCE_C"
 
-$(OUT)/desk: $(OBJS)
+$(OUT)/desk: $(OBJS) $(OBJ)/libdesk.a
 	@mkdir -p $(OUT)
-	$(CC) $(LDFLAGS) -o $(OBJ)/desk.debug $(OBJS)
+	$(CC) $(LDFLAGS) -o $(OBJ)/desk.debug $(OBJS) $(OBJ)/libdesk.a
 	$(DESK_CROSS)strip -o $@ $(OBJ)/desk.debug
 	for c in $(CLIENTS); do ln -sf desk $(OUT)/$$c; done
+
+$(OBJ)/libdesk.a: $(LIBOBJS)
+	rm -f $@
+	$(DESK_CROSS)ar rcs $@ $(LIBOBJS)
+
+# The SDK: headers, the library for this compiler's machine, app.mk and the
+# examples. Run once per architecture into the same SDK directory.
+SDK     ?= $(OBJ)/sdk
+SDKHDRS  = gfx.h deskc.h deskproto.h controls.h prefs.h clip.h alert.h
+.PHONY: sdk
+sdk: $(OBJ)/libdesk.a
+	@mkdir -p $(SDK)/include/desk $(SDK)/lib/$(shell $(CC) -dumpmachine)
+	cp $(SDKHDRS:%=src/%) sdk/desk/desk.h ../macbox/sf_layout.h $(SDK)/include/desk/
+	sed 's|"../../macbox/sf_layout.h"|"sf_layout.h"|' src/deskproto.h > $(SDK)/include/desk/deskproto.h
+	cp $(OBJ)/libdesk.a $(SDK)/lib/$(shell $(CC) -dumpmachine)/
+	cp sdk/app.mk $(SDK)/
+	rm -rf $(SDK)/examples && cp -R sdk/examples $(SDK)/examples
 
 $(OBJ)/terminal.o $(OBJ)/finder.o $(OBJ)/deskc.o: ../tools/terminal/vt.h
 $(OBJ)/vt.o: ../tools/terminal/vt.c ../tools/terminal/vt.h
@@ -82,7 +104,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_web
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_web $(OBJ)/test_sdk
 	$(OBJ)/test_printconf
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
@@ -110,7 +132,13 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_pdf tests/pdfs $(OBJ)/shots
 	$(OBJ)/test_alert $(OBJ)/shots
 	$(OBJ)/test_web tests/web tests/pics $(OBJ)/shots
-WEBTEST  = src/test_web.c $(WEB:%=src/%) $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
+	$(OBJ)/test_sdk
+# The SDK's example, from the headers an application outside the tree sees
+SDKTEST  = src/test_sdk.c sdk/examples/hello/hello.c src/controls.c src/gfx.c src/prefs.c
+$(OBJ)/test_sdk: $(SDKTEST) sdk/desk/desk.h $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -DHELLO_TEST -Isdk -Isrc -o $@ $(SDKTEST)
+WEBTEST  = src/test_web.c $(WEB:%=src/%) src/web_fetch.c $(filter-out src/preview.c,$(PREVIEW:%=src/%)) src/gfx.c
 $(OBJ)/test_web: $(WEBTEST) $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -o $@ $(WEBTEST)

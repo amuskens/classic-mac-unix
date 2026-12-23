@@ -60,6 +60,34 @@ static void test_associations(const char *home)
 	assert(!find_handler_write(home, &other, "preview"));
 	assert(!find_handler_read(home, &other, id) && !strcmp(id, "preview"));
 	assert(find_handler_write(home, &other, "previewer") && errno == EINVAL);
+	/* Web pages go to Expedition, by their name; .htm and .html keep
+	 * separate Open with choices. A Mac TEXT file is text whatever its
+	 * name (MacRoman, CR line ends), so it keeps TEXT's default. */
+	FindType page, text;
+	assert(find_type(&page, "index.HTML", "????") && page.kind == FIND_HTML && !strcmp(page.label, ".html"));
+	assert(find_type(&other, "old.htm", "") && other.kind == FIND_HTML && strcmp(other.key, page.key));
+	assert(find_type(&text, "notes", "TEXT") && text.kind == FIND_TEXT);
+	assert(find_type(&other, "Home Page.html", "TEXT") && other.kind == FIND_TEXT && !strcmp(other.key, text.key));
+	assert(find_type(&other, "old.HTM", "TEXT") && other.kind == FIND_TEXT);
+	assert(find_type(&other, "page.html.txt", "????") && other.kind == FIND_TEXT);
+	assert(find_type(&other, "style.css", "????") && other.kind == FIND_OTHER);
+	assert(!find_type(&other, ".html", "????"));
+	assert(!find_handler_read(home, &page, id) && !id[0]);	/* Automatic: Expedition */
+	assert(!find_handler_write(home, &page, "web"));
+	assert(!find_handler_read(home, &page, id) && !strcmp(id, "web"));
+	assert(!find_handler_write(home, &page, "viewer"));
+	assert(!find_handler_read(home, &page, id) && !strcmp(id, "viewer"));
+	assert(find_handler_write(home, &page, "webby") && errno == EINVAL);
+	/* Open with lists exactly Finder's own handlers before the
+	 * applications, and each of them can be saved. */
+	static const char *const own[] = {"viewer", "preview", "web"};
+	assert(FIND_BUILTIN_HANDLERS == sizeof own / sizeof *own);
+	for (int k = 0; k < FIND_BUILTIN_HANDLERS; k++) {
+		assert(!strcmp(find_builtin_handlers[k][0], own[k]) && *find_builtin_handlers[k][1]);
+		assert(!find_handler_write(home, &page, own[k]));
+		assert(!find_handler_read(home, &page, id) && !strcmp(id, own[k]));
+	}
+	assert(!find_handler_write(home, &page, ""));
 
 	assert(!mkdir("Applications", 0700));
 	put("Applications/Game", 7);
