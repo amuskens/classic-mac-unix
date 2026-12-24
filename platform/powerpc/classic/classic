@@ -112,6 +112,14 @@ case "$profile" in
         chmod 600 system.qcow2
         [ -z "$state" ] || set -- "$@" -loadvm "$state" ;;
 esac
+# A FireWire disk for a Mac that starts cold: a raw image, or a disk that
+# Linux has not mounted. A saved state has no FireWire card in it.
+if [ -n "${CLASSIC_FIREWIRE:-}" ]; then
+    case " $* " in
+        *" -loadvm "*|*" q800 "*) echo "CLASSIC_FIREWIRE needs kvm, kvm-hd, tcg-hd or control-hd." >&2; exit 1 ;;
+    esac
+    set -- "$@" -device "copland-firewire,disk=$CLASSIC_FIREWIRE,writable=${CLASSIC_FIREWIRE_WRITABLE:-off}"
+fi
 "$d/lib/ld.so.1" --library-path "$d/lib" "$exe" -L "$d" -accel "$accel" \
     "$@" -nic none -display none -serial null -monitor none -vnc unix:display &
 pid=$!

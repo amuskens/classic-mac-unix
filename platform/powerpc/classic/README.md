@@ -358,6 +358,19 @@ Use `classic 92` for the existing TCG snapshot. The experimental RAM
 archive contains the PPC profile only. The earlier Photoshop-only CD cannot
 activate KVM or load a replacement kernel over SSH.
 
+### FireWire disk
+
+`G4_FIREWIRE=1` builds QEMU with the PCI card in
+[platform/powerpc/firewire](../firewire/README.md). It needs
+`g++-powerpc-linux-gnu` in the build image. Then, for a session that
+starts cold:
+
+    CLASSIC_FIREWIRE=/path/disk.img classic tcg-hd
+
+`CLASSIC_FIREWIRE_WRITABLE=on` lets the Mac write to it. The saved states
+cannot take the card. No PowerPC build has been made with it yet: the
+sysroot was not in the build volume on 24 December 2026.
+
 ### Mac OS 9 under KVM
 
 Mac OS 9.2.1 reached the Finder under KVM on the physical Quicksilver and

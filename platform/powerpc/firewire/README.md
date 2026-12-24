@@ -1,0 +1,62 @@
+# A FireWire card for Mac OS 9 in QEMU
+
+A PCI card with an OHCI 1394 controller for QEMU 7.2's `mac99`, and a
+FireWire hard disk that can be plugged into it. Mac OS 9.2.1's own FireWire
+driver runs it: nothing is installed in the Mac.
+
+    -device copland-firewire[,disk=PATH[,writable=on]]
+
+`PATH` is a raw image of whole 512-byte blocks with an Apple partition map,
+or a disk of the host's. Without `disk` nothing is plugged in; without
+`writable=on` the disk is locked.
+
+    sh install-qemu.sh /path/to/qemu-7.2.20     # then configure and build
+    COPLAND_FW_TRACE=1000 qemu-system-ppc ...   # print the first requests
+
+QEMU needs a C++ compiler for it. For the G4, use `G4_FIREWIRE=1` with
+`scripts/build-g4-experimental.sh`.
+
+## A real FireWire disk
+
+Linux's `firewire-ohci` and `firewire-sbp2` drivers show a FireWire disk as
+`/dev/sdX`. Give that whole disk to the card and Mac OS 9 has it as a
+FireWire disk again. It must not be mounted in Linux; the card refuses it if
+it is. Its blocks must be 512 bytes, and it can be no larger than 2 TB.
+
+The G4 kernel has the drivers for this from the branch `powerpc/all-drivers`
+on. Only root can open `/dev/sdX` there, and the desktop runs the Mac as
+`mac`, so root must first give that user the one disk, for example
+`chown mac /dev/sda`. Check that it is the FireWire disk: the Mac's own
+disks have the same kind of name.
+
+This passes on the disk, not the bus. Other FireWire devices (cameras,
+audio interfaces, scanners) do not reach the Mac.
+
+## Files
+
+| file | |
+|---|---|
+| `copland_firewire.c` | the QEMU PCI device |
+| `copland_fw_core.*` | what it calls in the C++ files |
+| `fw_ohci.*` | the controller, written from the OHCI 1394 specification 1.1 |
+| `fw_sbp2_disk.*` | the disk: SBP-2 and the SCSI commands a disk driver sends |
+| `fw_bus.h` | what a device on the bus must provide |
+| `test_fw.cpp` | drives controller and disk as a driver would |
+
+The `fw_*` files and the test are the same as in Copland Classic's
+`apple/core-ppc`. Change them there and here together. To run the test:
+
+    g++ -std=c++14 -fsanitize=address,undefined test_fw.cpp fw_ohci.cpp \
+        fw_sbp2_disk.cpp -o /tmp/test_fw && /tmp/test_fw
+
+Given a block device of exactly 1 MB as its argument, the test overwrites
+that device instead of a temporary file.
+
+## Limits
+
+- The isochronous contexts have registers and move no data.
+- One device, there from the start. No plugging in while the Mac runs.
+- QEMU's snapshots do not hold the card. `savevm` refuses while it is there.
+- A slow answer from a real disk holds up the whole Mac for that long.
+- QEMU 7.2's `system_reset` leaves this Mac in the firmware, with or without
+  the card. Quit QEMU and start it again.
