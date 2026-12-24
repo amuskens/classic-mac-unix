@@ -76,18 +76,24 @@ def serial_dialog(d, command, answers, done, timeout=60):
 
 def refusals(d, tag):
     """passwd as mac anywhere but tty1's foreground: all refused"""
+    # (setsid forks and returns at once, and script returns 0 whatever its
+    # child does: each case writes passwd's own output and status to a file)
+    o = "/tmp/fp-out"
     cases = {
-        "the serial port (su)": "su mac -c 'passwd' </dev/null",
-        "a new session (setsid)": "setsid su mac -c 'passwd' </dev/null",
-        "tty1 as standard input": "su mac -c 'passwd </dev/tty1'",
-        "tty1 opened in a new session": "setsid su mac -c 'exec 0<>/dev/tty1 1>&0; passwd' 2>&1",
+        "the serial port (su)": f"su mac -c 'passwd </dev/null >{o} 2>&1; echo rc=$? >>{o}'",
+        "a new session (setsid)": f"setsid su mac -c 'passwd </dev/null >{o} 2>&1; echo rc=$? >>{o}'",
+        "tty1 as standard input": f"su mac -c 'passwd </dev/tty1 >{o} 2>&1; echo rc=$? >>{o}' 2>>{o}",
+        "tty1 opened in a new session":
+            f"setsid su mac -c 'exec 0<>/dev/tty1; passwd >{o} 2>&1; echo rc=$? >>{o}' 2>>{o}",
     }
     if "script" in d.sh("busybox --list | grep -x script"):
-        cases["a pseudo-terminal it made (script)"] = "su mac -c 'script -q -c passwd /dev/null' </dev/null"
+        cases["a pseudo-terminal it made (script)"] = \
+            f"su mac -c 'script -q -c \"passwd; echo rc=\\$?\" /dev/null' </dev/null >{o} 2>&1"
     for name, cmd in cases.items():
-        out = d.sh(f"({cmd}) 2>&1; echo rc=$?", 30)
+        out = d.sh(f"rm -f {o}; touch {o}; chmod 666 {o}; ({cmd}) </dev/null; sleep 3; cat {o}", 30)
         # (tty1 is root's while its login waits: then the shell cannot even open it)
-        ok = (REFUSED in out or ("tty1" in name and "Permission denied" in out)) and "rc=0" not in out
+        ok = (REFUSED in out and re.search(r"rc=[1-9]", out)) or ("tty1" in name and "Permission denied" in out)
+        ok = ok and "rc=0" not in out
         d.step(f"{tag}: passwd from {name} is refused", ok and "changed" not in out,
                out.strip().replace("\n", " | ")[:160])
     d.step(f"{tag}: mac still has no password", d.sh("grep -c '^mac::' /etc/shadow").strip() == "1")
@@ -141,15 +147,17 @@ def desktop_boot():
         d.step("the console login on tty1 went on", "-sh" in d.sh("ps -o user,args | grep -v grep | grep '^mac.*-sh'"))
         time.sleep(5)
         d.screen("4-session")
-        out = serial_dialog(d, "su mac -c 'doas id'; echo doas-done", [("password:", PW)], "doas-done")
-        d.step("doas as mac with the new password", "uid=0(root)" in out, out.strip().splitlines()[-2:])
+        # (the serial port echoes the command: its marker must not match)
+        out = serial_dialog(d, "su mac -c 'doas id'; echo doas-\"\"done", [("password:", PW)], "doas-done")
+        time.sleep(1)
+        d.step("doas as mac with the new password", "uid=0(root)" in out, " | ".join(out.strip().splitlines()[-2:]))
         # 5. An account made without a password: its first login asks.
         d.sh("mkuser bob Bob --admin >/dev/null && passwd -d bob >/dev/null; grep '^bob:' /etc/shadow")
         d.step("bob has no password", d.sh("grep -c '^bob::' /etc/shadow").strip() == "1")
         d.ptr_home()
         d.ptr_to(266, 10)          # Special
         d.press()
-        d.ptr_to(266, 28 + 6 * 16)  # Log Out...
+        d.ptr_to(266, 28 + 7 * 16)  # Log Out... (Special: four items, a line, Lock Screen, Switch User)
         d.release()
         time.sleep(1)
         d.key("ret", 3)
@@ -184,7 +192,8 @@ def desk_ends_boot():
     try:
         assert d.wait_for(lambda: "rcS: done" in d.log_text(), 120, 1), "no boot"
         d.serial().sendall(b"\n")
-        assert d.wait_for(lambda: "first password: mac has no password" in d.desk_log(), 30, 1), "no step"
+        time.sleep(3)
+        assert d.wait_for(lambda: "first password: mac has no password" in d.desk_log(), 60, 1), "no step"
         # A shutdown during the step (what /etc/init.d/shutdown does first)
         d.sh("touch /run/desk/shutdown; " + desk.format("TERM"))
         d.wait_for(lambda: "gone" in d.sh("pidof desk >/dev/null || echo gone"), 20, 1)

@@ -80,17 +80,17 @@ def exercise():
         assert d.sh("""grep -q '^alice:!' /etc/shadow && echo disabled || echo enabled""").strip() == expected
         print('alice', expected)
     d.key('ret')
-    special(4)
+    special(5)
     enter('wrong')
     locked = d.screen('wrong')
     d.key('esc')
     assert d.screen() == locked
     enter('testpass')
     assert d.screen() != locked
-    special(5)
+    special(6)
     enter('alice', 'passtest')
     check_session('alice')
-    special(6)
+    special(7)
     d.key('ret', 1)
     d.screen('login')
     assert d.sh('test ! -S /run/desk/socket && echo gone').strip() == 'gone'
