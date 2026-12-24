@@ -73,6 +73,15 @@ void plat_event(Win *w, struct desk_event *ev)
 	}
 }
 void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
+/* The registered applications plat_apps reports (appreg.h). */
+static const char *test_apps[4];
+static int ntest_apps;
+int plat_apps(char names[][32], int max)
+{
+	int n = ntest_apps < max ? ntest_apps : max;
+	for (int k = 0; k < n; k++) snprintf(names[k], 32, "%s", test_apps[k]);
+	return n;
+}
 static int forced_id, force_count, force_error;
 int plat_app_pid(const Win *w) { return (int)(uintptr_t)w->cl; }
 int plat_force_quit(const Win *w)
@@ -1422,6 +1431,27 @@ static void test_apple_menu(const char *dir, uint32_t *clock)
 	CHECK(!count_ev(desk, DESK_EV_MENU, -1, -1) && ncommands == n, "no Recent submenus when they are off");
 	panels_set_pref(P_SUBMENUS, 1);
 	CHECK(panels_set_pref(P_RECENT_DOCS, 9) < 0, "values out of range are refused");
+	/* Registered applications (appreg.h) after Clock, before Read Me:
+	 * rows 9 and 10 below About, 16 pixels each. */
+	test_apps[0] = "Hello";
+	test_apps[1] = "Sketch Pad";
+	ntest_apps = 2;
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 188, &t);
+	shot(dir, "08p-registered-apps");
+	n = ncommands;
+	wm_button(0, 0, ++t);
+	for (int k = 0; k < 12; k++) wm_tick(t += 40);
+	CHECK(ncommands == n+1 && commands[n] == CMD_NATIVE + 1, "a registered application by its index");
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 204, &t);
+	n = ncommands;
+	wm_button(0, 0, ++t);
+	for (int k = 0; k < 12; k++) wm_tick(t += 40);
+	CHECK(ncommands == n+1 && commands[n] == CMD_README, "Read Me follows them");
+	ntest_apps = 0;
 	*clock = t;
 }
 

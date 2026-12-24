@@ -50,8 +50,8 @@ make                      # build/m68k/hello
 make DESK_ARCH=powerpc    # build/powerpc/hello
 ```
 
-The result is one static binary. Copy it to `/usr/bin` on the Mac and
-start it from Terminal.
+The result is one static binary. `make install` puts it where the
+desktop finds it (see [Installing an application](#installing-an-application)).
 
 How a client works is in [desktop.md](desktop.md), sections 2 to 4. In short:
 
@@ -109,21 +109,96 @@ desk_menu(w, 0, "Clock", items, 3);
 - Menus belong to the window: an application with several windows sends
   them for each one.
 
+## Installing an application
+
+An installed application is in the Apple menu, in Applications and the
+Dock, and in Finder's Open with menu for the documents it declares. The
+desktop finds it through a small file in `/usr/share/desk/apps`, named as
+the Apple menu and Finder show it:
+
+```
+# /usr/share/desk/apps/Hello
+exec /usr/bin/hello
+open .hello
+```
+
+- `exec` is the program, an absolute path. It starts with no arguments
+  from the Apple menu, the Dock or Finder, and with a document's path as
+  its one argument when a document opens with it. It runs as the user
+  who is logged in.
+- `open` lists the documents it takes: four-character Mac file types
+  such as `TEXT`, and extensions such as `.md`. A Mac type decides over
+  the name, as everywhere in Finder, and `TEXT` also takes untyped `.txt`
+  and `.text` files. Up to eight.
+- `menu no` leaves it out of the Apple menu, for a program that only
+  opens documents.
+- Other keys are ignored, so a file written for a later desktop still
+  works on this one.
+- The icon is the file's resource fork beside it, `.rsrc/Hello`, as for a
+  MacBox profile: `ICN#` 128 and, if you have them, `icl8`, `icl4` and
+  `ics#` 128. Without one, Finder and the Dock show the generic
+  application icon.
+
+The name holds 1 to 31 printable ASCII characters and must not start with
+a dot, a hyphen or a space. The Apple menu lists up to 16 applications,
+after Clock and before Read Me, by name.
+
+The desktop runs what the file names, so it trusts only root: the folder,
+the file and the program must belong to root and must not be writable by
+group or others. Anything else is left out, and Finder's Get Info says
+why. Install into the root filesystem the image is built from, or as root
+on the Mac.
+
+From your Makefile:
+
+```make
+APP      = hello
+SRCS     = hello.c
+APP_NAME = Hello
+APP_OPEN = .hello
+APP_ICON = hello.r
+include /work/sdk/app.mk
+```
+
+```sh
+make install DESTDIR=/work/rootfs-extra
+```
+
+`APP_NAME` defaults to `APP`, and `APP_MENU = no` writes `menu no`.
+`APP_ICON` is a Rez source with the icon resources; see
+[hello.r](../desktop/sdk/examples/hello/hello.r). Retro68's `Rez` builds
+it when it is on the `PATH` or named by `REZ`. The build container has no
+Retro68, so there the application is installed without its icon and
+`make` says so; build the icon on the host with
+`make REZ=/path/to/Rez build/m68k/hello.rsrc` and copy it to
+`.rsrc/Hello`.
+
+When Finder opens a document and the user has chosen nothing in Get Info,
+Finder's own choices come first: a QuickTime player for movies,
+Expedition for web pages, SimpleText for text in Mac Share, Preview for
+what it reads. Then comes the first installed application, by name, that
+declares the document, before Finder falls back to Text Viewer or Get
+Info. An application that declares `TEXT` therefore takes over plain text
+files outside Mac Share.
+
 ## Tests
 
 | test | what it checks | where it runs |
 |---|---|---|
 | `make -C desktop test` (`test_sdk`) | the example compiles from the public headers alone, draws, and its checkbox, menu and Quit button work | the host |
 | `make -C desktop test` (`test_render`, `test_app_menus`) | the window manager shows a client's menu after Edit, delivers picks and Command keys, dims and checks items, keeps the desktop's keys, and removes the menu | the host |
-| `tools/desktop/sdk-test.py` | the example, built outside the tree from a staged SDK, opens a window under `desk`, takes clicks, redraws once a second, answers Command-T and its Clock menu, and quits | QEMU `q800` |
+| `make -C desktop test` (`test_render`) | the Apple menu lists registered applications after Clock and a pick sends the right one | the host |
+| `make -C desktop test` (`test_finder`, `test_registry`) | the registry reads entries, matches documents as Finder groups them, and refuses entries, programs and folders that are not root's or are writable by others, links, bad names and malformed files | the host |
+| `tools/desktop/sdk-test.py` | the example, built outside the tree from a staged SDK and installed with `make install`, starts from the Apple menu, takes clicks, redraws once a second, answers Command-T and its Clock menu, quits, and then opens a `.hello` document from Finder; it leaves screenshots of Applications and the Dock with its icon | QEMU `q800` |
 
 ```sh
-tools/desktop/sdk-test.py --add usr/bin/hello=PATH/build/m68k/hello \
-                          --add usr/bin/desk=PATH/desk
+make install DESTDIR=STAGE            # in the example, with its icon copied to
+                                      # STAGE/usr/share/desk/apps/.rsrc/Hello
+tools/desktop/sdk-test.py --tree STAGE --add usr/bin/desk=PATH/desk
 ```
 
-The script appends the named files to the initramfs as a second archive,
-so no image has to be rebuilt.
+The script appends the staged tree and the named files to the initramfs
+as a second archive, all owned by root, so no image has to be rebuilt.
 
 ## Size
 
@@ -149,10 +224,11 @@ likely answer.
 
 - **Menus.** A client cannot add items to File, use Shift or Option in
   a key equivalent, or have submenus.
-- **Launching.** The Apple menu and the Dock start a fixed list of
-  programs. There is no registry where an installed application adds its
-  name, icon and document types, so an outside application starts from
-  Terminal.
+- **Installing.** Only root installs applications; there is no
+  per-user registry. The built-in clients (Terminal, Expedition, Clock)
+  are not in the registry and keep their fixed places in the Apple menu.
+  Finder's Open with lists a registered application only for the
+  documents it declares, and the Apple menu shows no icons.
 - **One event loop and one set of controls.** The built-in clients each
   have their own loop, and scroll bars are implemented three times
   (`controls.c`, `finder.c`, `finder_search.h`). There is no text field

@@ -2664,7 +2664,14 @@ static void apple_menu(void)
 		if (prefs_recent_limit(0))
 			m->items[n++] = (MenuItem){"Recent Documents", CMD_RECENT_DOCS, recent.n[0] > 0};
 	}
-	for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; i++) m->items[n++] = tail[i];
+	/* Registered applications follow the built-in ones, before Read Me. */
+	static char apps[16][32];
+	int napps = plat_apps(apps, 16);
+	for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; i++) {
+		if (tail[i].cmd == CMD_README)
+			for (int k = 0; k < napps; k++) m->items[n++] = (MenuItem){apps[k], CMD_NATIVE + k, 1};
+		m->items[n++] = tail[i];
+	}
 	m->n = n;
 }
 
@@ -3770,6 +3777,8 @@ static void flash_finish(void)
 	if (menu_front_id != (wm_front() ? wm_front()->id : 0)) return;
 	if (app >= 0) {
 		app_pick(wm_front(), app);
+	} else if (cmd >= CMD_NATIVE && cmd < CMD_NATIVE + 16) {
+		plat_command(cmd);	/* (above F_NEW: not a Finder or an Edit command) */
 	} else if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
 		native_edit(wm_front(), cmd);
 	} else if (cmd >= F_NEW && cmd <= F_EMPTY_NOW) {	/* every Finder command but F_OPEN_RECENT (below) */

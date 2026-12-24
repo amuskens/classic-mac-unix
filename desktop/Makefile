@@ -13,7 +13,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = $(CPUFLAGS) -static -pthread
-SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c filedialog.c grants.c
+SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c filedialog.c grants.c appreg.c
 SRCS    += alert.c
 SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c
 # Preview and the picture decoders it shares with Quick Look (docs/preview.md)
@@ -267,9 +267,9 @@ $(OBJ)/test_route: src/test_route.c src/route.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_route.c src/route.c
 
-$(OBJ)/test_finder: src/test_finder.c src/finder_ops.c src/finder_types.c src/route.c src/finder_files.c src/finder_hfs.c src/finder_resources.c src/gfx.c $(HDRS)
+$(OBJ)/test_finder: src/test_finder.c src/finder_ops.c src/finder_types.c src/appreg.c src/route.c src/finder_files.c src/finder_hfs.c src/finder_resources.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
-	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_finder.c src/finder_ops.c src/finder_types.c src/route.c src/finder_files.c src/finder_hfs.c src/finder_resources.c src/gfx.c
+	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_finder.c src/finder_ops.c src/finder_types.c src/appreg.c src/route.c src/finder_files.c src/finder_hfs.c src/finder_resources.c src/gfx.c
 
 clean:
 	rm -rf $(OBJ) $(OUT)/desk $(CLIENTS:%=$(OUT)/%)
