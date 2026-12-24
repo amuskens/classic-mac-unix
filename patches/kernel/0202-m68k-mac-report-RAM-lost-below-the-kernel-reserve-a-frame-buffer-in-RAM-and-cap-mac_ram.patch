@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 24 Dec 2026 12:00:00 +0100
+Subject: [PATCH] m68k: mac: report RAM lost below the kernel, reserve a frame
+ buffer in RAM and cap mac_ram=
+
+Three checks on Penguin's memory chunks in mac_check_memory(), all of
+which do nothing on a Mac whose RAM is one chunk at 0 and whose frame
+buffer is on a card or in video RAM (QEMU q800, SE/30, Quadra 610):
+
+- RAM below chunk 0.  The kernel runs from the start of chunk 0 and
+  paging_init() drops every chunk below it ("Ignoring memory chunk ...
+  before the first chunk").  A IIci or IIsi using its built-in video
+  keeps the frame buffer at physical 0 in bank A, so Penguin loads the
+  kernel at the start of bank B and all of bank A is lost.  Say so in
+  one line with the amount and what to do about it (smaller SIMMs in
+  bank A, or a video card), so that a tester's boot log shows it.
+
+- A frame buffer inside a RAM chunk.  The Classic II keeps its screen in
+  main RAM, and nothing kept the page allocator from handing those
+  pages out (kernel data on the screen, console writes into kernel
+  memory).  Whether Penguin leaves the screen out of its chunks is not
+  known, so memblock_reserve() the whole pages of [videoaddr, videoaddr
+  + videorow * height) that lie in a RAM chunk, before paging_init(),
+  and log it.  Reserving keeps the chunks and their nodes as they are.
+
+- mac_ram=SIZE larger than the RAM Mac OS reports (bootinfo memsize,
+  in MB) is capped at that size, so a mistyped size cannot send the
+  kernel into missing RAM.  Only when the report is larger than what
+  Penguin mapped at 0: whether a 24-bit Mac OS reports the installed RAM
+  or the 8 MB it maps is not known, and in the second case it says
+  nothing about the bank mac_ram= is for.
+
+The arithmetic is in a new header, mac_memory.h, plain C without kernel
+headers, so a host program can test it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/m68k/mac/config.c     |   62 +++++++++++++++++++++++++------
+ arch/m68k/mac/mac_memory.h |   89 +++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 139 insertions(+), 12 deletions(-)
+
+--- /dev/null
++++ b/arch/m68k/mac/mac_memory.h
+@@ -0,0 +1,89 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Arithmetic on Penguin's memory chunks for mac_check_memory() in
++ * config.c.  Plain C with no kernel headers, so that a host program can
++ * test it (struct m68k_mem_info comes from <asm/setup.h> or the test).
++ */
++#ifndef _MAC_MEMORY_H
++#define _MAC_MEMORY_H
++
++/* RAM on a 68k Mac is below this; chunks above it are NuBus or I/O */
++#define MAC_RAM_LIMIT	0x40000000UL
++
++/*
++ * Bytes of RAM in chunks below chunk 0.  The kernel runs from the start
++ * of chunk 0 and maps RAM from there up, so paging_init() drops these
++ * chunks ("Ignoring memory chunk ... before the first chunk").  A IIci
++ * or IIsi using its built-in video keeps the frame buffer at physical 0
++ * in bank A, and Penguin then loads the kernel at the start of bank B.
++ */
++static inline unsigned long mac_mem_below_first(const struct m68k_mem_info *m,
++						int n)
++{
++	unsigned long lost = 0;
++	int i;
++
++	for (i = 1; i < n; i++)
++		if (m[i].addr < m[0].addr)
++			lost += m[i].size;
++	return lost;
++}
++
++/*
++ * The whole pages of chunk *c that [fb, fb + len) touches, as *start and
++ * *size; 0 if it touches none.  For a frame buffer in main RAM (Classic
++ * II), which the page allocator must not hand out.  page is a power of
++ * two; chunks lie below MAC_RAM_LIMIT, so nothing here wraps.
++ */
++static inline int mac_mem_fb_overlap(const struct m68k_mem_info *c,
++				     unsigned long fb, unsigned long len,
++				     unsigned long page,
++				     unsigned long *start, unsigned long *size)
++{
++	unsigned long cend = c->addr + c->size;
++	unsigned long fbend = fb + len;
++	unsigned long s, e;
++
++	if (fbend < fb)			/* wraps past 4 GB */
++		fbend = ~0UL;
++	if (!len || !c->size || c->addr >= MAC_RAM_LIMIT ||
++	    fb >= cend || fbend <= c->addr)
++		return 0;
++	s = fb & ~(page - 1);
++	if (s < c->addr)
++		s = c->addr;
++	if (fbend >= cend)
++		e = cend;
++	else {
++		e = (fbend + page - 1) & ~(page - 1);
++		if (e > cend)
++			e = cend;
++	}
++	*start = s;
++	*size = e - s;
++	return 1;
++}
++
++/*
++ * mac_ram=SIZE (want) capped at the RAM Mac OS reports (bootinfo
++ * memsize, in MB; 0 if not reported), so that a mistyped size cannot
++ * send the kernel into missing RAM.  Only when Mac OS reports more than
++ * the found bytes Penguin mapped at 0: whether a 24-bit Mac OS, which
++ * maps only 8 MB, reports the installed RAM or the 8 MB is not known,
++ * and in the second case the report says nothing about the bank.
++ */
++static inline unsigned long mac_mem_ram_cap(unsigned long want,
++					    unsigned long memsize_mb,
++					    unsigned long found)
++{
++	unsigned long have;
++
++	if (!memsize_mb || memsize_mb >= (MAC_RAM_LIMIT >> 20))
++		return want;
++	have = memsize_mb << 20;
++	if (have <= found)
++		return want;
++	return want > have ? have : want;
++}
++
++#endif /* _MAC_MEMORY_H */
+--- a/arch/m68k/mac/config.c
++++ b/arch/m68k/mac/config.c
+@@ -28,6 +28,7 @@
+ #include <linux/cuda.h>
+ #include <linux/pmu.h>
+ #include <linux/rtc.h>
++#include <linux/memblock.h>
+ 
+ #include <asm/setup.h>
+ #include <asm/bootinfo.h>
+@@ -49,6 +50,7 @@
+ #include <asm/config.h>
+ 
+ #include "mac.h"
++#include "mac_memory.h"
+ 
+ /* Mac bootinfo struct */
+ struct mac_booter_data mac_bi_data;
+@@ -141,10 +143,11 @@
+ 
+ static void __init mac_check_memory(void)
+ {
++	unsigned long fb, len, start, size, lost;
+ 	int i, n = 0;
+ 
+ 	for (i = 0; i < m68k_num_memory; i++) {
+-		if (m68k_memory[i].addr >= 0x40000000) {
++		if (m68k_memory[i].addr >= MAC_RAM_LIMIT) {
+ 			pr_info("Mac: memory chunk at 0x%08lx (%lu KiB) is not RAM, ignored\n",
+ 				m68k_memory[i].addr, m68k_memory[i].size >> 10);
+ 			continue;
+@@ -153,20 +156,55 @@
+ 	}
+ 	m68k_num_memory = n;
+ 	m68k_realnum_memory = n;
+-
+-	if (!mac_ram_size || !n || m68k_memory[0].addr != 0 ||
+-	    mac_ram_size <= m68k_memory[0].size)
++	if (!n)
+ 		return;
+-	for (i = 1; i < n; i++) {
+-		if (m68k_memory[i].addr < mac_ram_size) {
+-			pr_warn("Mac: mac_ram=%luK overlaps the chunk at 0x%08lx, ignored\n",
+-				mac_ram_size >> 10, m68k_memory[i].addr);
+-			return;
++
++	lost = mac_mem_below_first(m68k_memory, n);
++	if (lost)
++		pr_warn("Mac: %luK of RAM below the kernel at 0x%08lx cannot be used. With built-in video on a IIci or IIsi, put the smaller SIMMs in bank A or use a video card\n",
++			lost >> 10, m68k_memory[0].addr);
++
++	if (mac_ram_size && m68k_memory[0].addr == 0) {
++		unsigned long cap = mac_mem_ram_cap(mac_ram_size,
++						    mac_bi_data.memsize,
++						    m68k_memory[0].size);
++
++		if (cap != mac_ram_size) {
++			pr_warn("Mac: mac_ram=%luK is more than the %luK Mac OS reports, using %luK\n",
++				mac_ram_size >> 10, cap >> 10, cap >> 10);
++			mac_ram_size = cap;
+ 		}
+ 	}
+-	pr_info("Mac: RAM at 0 set from %luK to %luK (mac_ram=)\n",
+-		m68k_memory[0].size >> 10, mac_ram_size >> 10);
+-	m68k_memory[0].size = mac_ram_size;
++	if (mac_ram_size && m68k_memory[0].addr == 0 &&
++	    mac_ram_size > m68k_memory[0].size) {
++		for (i = 1; i < n; i++) {
++			if (m68k_memory[i].addr < mac_ram_size) {
++				pr_warn("Mac: mac_ram=%luK overlaps the chunk at 0x%08lx, ignored\n",
++					mac_ram_size >> 10, m68k_memory[i].addr);
++				break;
++			}
++		}
++		if (i == n) {
++			pr_info("Mac: RAM at 0 set from %luK to %luK (mac_ram=)\n",
++				m68k_memory[0].size >> 10, mac_ram_size >> 10);
++			m68k_memory[0].size = mac_ram_size;
++		}
++	}
++
++	/*
++	 * A frame buffer in main RAM (Classic II) must stay out of the page
++	 * allocator: reserve its pages before paging_init() hands RAM out.
++	 */
++	fb = mac_bi_data.videoaddr;
++	len = mac_bi_data.videorow * (mac_bi_data.dimensions >> 16);
++	for (i = 0; i < n; i++) {
++		if (!mac_mem_fb_overlap(&m68k_memory[i], fb, len, PAGE_SIZE,
++					&start, &size))
++			continue;
++		memblock_reserve(start, size);
++		pr_info("Mac: frame buffer at 0x%08lx is in RAM, 0x%08lx-0x%08lx reserved\n",
++			fb, start, start + size - 1);
++	}
+ }
+ 
+ void __init config_mac(void)

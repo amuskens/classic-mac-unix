@@ -77,3 +77,20 @@ card tests (`docs/cards.md`; needs ROM dumps the user supplies).
   well as 8-bit.
 - **Built-in video** (RBV on the IIci, the IIsi/IIvx onboard video, DAFB on
   the Quadras) and NuBus cards are covered in `docs/cards.md`.
+- **RAM with built-in video on the IIci and IIsi.** The RBV frame buffer
+  sits at physical 0 in bank A, so Penguin loads the kernel at the start
+  of bank B and Linux cannot use bank A at all (it maps RAM only from
+  the kernel up). `patches/kernel/0202` says so in one boot line:
+  `Mac: 4096K of RAM below the kernel at 0x04000000 cannot be used. ...`
+  On a IIci put the smaller SIMMs in bank A, or use a NuBus video card
+  with no monitor on the built-in port; on a IIsi expect to lose bank A.
+  Not yet seen on a real IIci or IIsi.
+- **A frame buffer in main RAM** (Classic II): 0202 reserves the pages of
+  the screen when Penguin's frame buffer address lies inside a RAM chunk
+  (`Mac: frame buffer at ... is in RAM, ... reserved`), so the page
+  allocator never hands them out. Whether Penguin already leaves the
+  screen out of its chunks is not known; then the check does nothing.
+- **`mac_ram=`** is capped at the RAM Mac OS reports when that is more
+  than what Penguin mapped at 0 (`Mac: mac_ram=...K is more than the ...K
+  Mac OS reports`), so a mistyped size cannot point the kernel at missing
+  RAM.
