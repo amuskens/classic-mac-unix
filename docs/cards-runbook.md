@@ -176,6 +176,7 @@ Kernel command line additions:
   there yet, skips it if it is a link or not the user's, removes whatever
   has the report's name first and creates a new file, so a link the user
   left there cannot point root's write at a system file.
+  With `cardreport`, `S11report` then also runs `copland-report` (below).
 - Without `cardreport`, the boot still prints one line per card and the
   palette warning:
 
@@ -206,6 +207,38 @@ Commands (Linux shell, serial console or the text console before macbox):
     nubus-report --full -o /tmp/r   # everything to send back
     cat /tmp/r                      # print it on the serial console
 
+### The hardware report: copland-report
+
+`copland-report` writes one text file about the whole Mac, not only its
+cards: the model ID and its name, `/proc/cpuinfo` and `/proc/hardware`,
+the RAM Mac OS reported against the RAM Linux uses (with a warning when
+Linux lost some, as on a IIci with built-in video), the kernel's memory,
+macfb, ADB and SCSI lines, the command line set up with the image against
+the running one, the Linux clock against the Mac clock Penguin read, the
+boots and shutdowns Linux recorded, `nubus-report`, and lines for the
+tester to fill in (the desktop, Restart, Shut Down). The kernel log saved
+at boot (`/var/log/dmesg.boot`, by `S01bootlog`) and the current one
+follow.
+
+    copland-report                  # into ~/Mac/copland-report.txt
+    doas copland-report             # also onto the Mac boot volume
+
+As root it also writes `/var/log/copland-report.txt`, and puts two
+SimpleText files at the top of the Mac boot volume: "Copland Report" (the
+report without the logs) and "Copland Boot Log". Restart into Mac OS and
+copy them to a floppy or another disk: no network, Docker or MacBox is
+needed. It mounts the boot volume read-write only for those two files;
+Linux mounts an HFS volume read-only if Mac OS did not shut it down
+cleanly, and the report then says so and skips it. `--no-boot-volume`
+leaves the volume alone. With `cardreport` on the command line `S11report`
+runs it at every boot.
+
+`/var/log/boots.log` gets a `boot` line at each boot and a `shutdown` line
+when Linux's shutdown script reaches its end. Two `boot` lines in a row
+mean that boot ended in a crash, a hang or a power cut. A `shutdown` line
+followed by a Mac that did not switch off or restart means the last,
+hardware, step failed.
+
 ## 6. What to send back
 
 Per machine:
@@ -222,6 +255,9 @@ Per machine:
    Millions), noting which depth each photo is.
 5. Anything odd: a hang (where, last line on the serial log), a black
    screen, colours wrong at a depth the report calls OK.
+6. The output of `copland-report` ("Copland Report" and "Copland Boot
+   Log" from the Mac boot volume, or `~/Mac/copland-report.txt`), with
+   its last section filled in.
 
 ### The "TrueColor 24"
 

@@ -1,0 +1,342 @@
+#!/bin/sh
+# copland-report: one text report about this Mac for a tester to send back
+# (docs/hardware-support.md, "For testers"). No network or Docker is needed
+# to get it off the Mac.
+#
+#   copland-report               write the report and save its copies
+#   doas copland-report          the same, plus copies on the Mac boot volume
+#   copland-report -o FILE       write only FILE ("-o -": standard output)
+#   copland-report --no-boot-volume   never touch the Mac boot volume
+#
+# Copies:
+#   - copland-report.txt in the user's ~/Mac, the "Unix" volume in MacBox;
+#   - as root: /var/log/copland-report.txt, and two SimpleText files at the
+#     top of the Mac boot volume (/etc/macbox/bootvol), "Copland Report"
+#     and "Copland Boot Log", to read after restarting into Mac OS. That
+#     volume is mounted read-write for a moment and unmounted again.
+# S11report runs it at boot when "cardreport" is on the command line.
+#
+# It reads the boot log that S01bootlog saved (/var/log/dmesg.boot): the
+# kernel keeps only 16 KB of messages and the first ones (model, memory,
+# video) are the ones a report needs.
+#
+# COPLAND_REPORT_ROOT, COPLAND_REPORT_DMESG: a fake /proc, /sys, /etc, /var
+# and dmesg for tests (tools/cards/test-report.sh).
+
+out= bootvol_ok=1 boot=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) [ $# -ge 2 ] || { echo "copland-report: -o needs a file" >&2; exit 2; }
+            out=$2; shift;;
+        --no-boot-volume) bootvol_ok=;;
+        --boot) boot=1;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0;;
+        *) echo "copland-report: unknown option $1" >&2; exit 2;;
+    esac
+    shift
+done
+
+R=${COPLAND_REPORT_ROOT:-}
+export LC_ALL=C
+kdmesg() { if [ -n "${COPLAND_REPORT_DMESG:-}" ]; then cat "$COPLAND_REPORT_DMESG"; else dmesg 2>/dev/null; fi; }
+bootlog=$R/var/log/dmesg.boot
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/copland-report.XXXXXX") || exit 1
+trap 'rm -rf "$tmp"' EXIT
+kdmesg > "$tmp/now"
+# The saved boot log if there is one, else whatever the kernel still has
+if [ -s "$bootlog" ]; then cp "$bootlog" "$tmp/boot"; else cp "$tmp/now" "$tmp/boot"; fi
+# Lines from the boot log, else the current log (the same lines in both)
+klines() { grep -E "$1" "$tmp/boot" || grep -E "$1" "$tmp/now"; }
+
+# Gestalt machine IDs (BI_MAC_MODEL), from Linux 6.18.68
+# arch/m68k/include/uapi/asm/bootinfo-mac.h with its "aka" names
+model_name() {
+    case $1 in
+        6) echo "Macintosh II";; 7) echo "Macintosh IIx";; 8) echo "Macintosh IIcx";;
+        9) echo "Macintosh SE/30";; 11) echo "Macintosh IIci";; 13) echo "Macintosh IIfx";;
+        18) echo "Macintosh IIsi";; 19) echo "Macintosh LC";; 20) echo "Quadra 900";;
+        21) echo "PowerBook 170";; 22) echo "Quadra 700";;
+        23) echo "Classic II (Performa 200)";; 25) echo "PowerBook 140";;
+        26) echo "Quadra 950 (WGS 95)";; 27) echo "LC III (Performa 450)";;
+        29) echo "PowerBook Duo 210";; 30) echo "Centris 650";; 32) echo "PowerBook Duo 230";;
+        33) echo "PowerBook 180";; 34) echo "PowerBook 160";; 35) echo "Quadra 800 (WGS 80)";;
+        36) echo "Quadra 650";; 37) echo "LC II (Performa 400/405/410/430)";;
+        38) echo "PowerBook Duo 250";; 44) echo "Macintosh IIvi";;
+        45) echo "Performa 600 (600CD)";; 48) echo "Macintosh IIvx";;
+        49) echo "Color Classic (Performa 250)";; 50) echo "PowerBook 165c";;
+        52) echo "Centris 610 (WGS 60)";; 53) echo "Quadra 610";;
+        54) echo "PowerBook 145 (145B)";; 56) echo "Performa 520 (LC 520)";;
+        60) echo "Centris 660AV";; 62) echo "Performa 460 (LC III+, Performa 466/467)";;
+        71) echo "PowerBook 180c";; 72) echo "PowerBook 520 (520c, 540, 540c, 550c)";;
+        77) echo "PowerBook Duo 270c";; 78) echo "Quadra 840AV";;
+        80) echo "Performa 550 (LC 550, Performa 560)";;
+        83) echo "Color Classic II (Performa 275)";; 84) echo "PowerBook 165";;
+        85) echo "PowerBook 190 (190cs)";; 88) echo "Macintosh TV";;
+        89) echo "Performa 475 (LC 475, Performa 476)";; 90) echo "Performa 475 with FPU";;
+        92) echo "Performa 575 (LC 575, Performa 577/578)";; 94) echo "Quadra 605";;
+        95) echo "Quadra 605 at 33 MHz";;
+        98) echo "Quadra 630 (LC 630, Performa 630-640)";; 99) echo "Performa 580 (LC 580)";;
+        102) echo "PowerBook Duo 280";; 103) echo "PowerBook Duo 280c";;
+        115) echo "PowerBook 150";;
+        *) echo "unknown to this table";;
+    esac
+}
+
+section() { printf '\n== %s ==\n' "$1"; }
+show() { [ -r "$1" ] && sed 's/^/  /' "$1" || echo "  ($2)"; }
+one() { [ -r "$1" ] && sed -n '1{s/[[:space:]]*$//;p;q;}' "$1"; }
+
+summary() {
+    echo "Copland OS hardware report"
+    echo "Written $(date -u '+%Y-%m-%d %H:%M:%S UTC') by copland-report${boot:+ at boot (cardreport)}"
+    echo "Send this file back with the tester's notes below filled in."
+    echo "Build:  $(one $R/etc/copland/build || echo '(no build ID: not a card image)')"
+    c=$(sed -n 's/^card=//p' $R/etc/copland/card 2>/dev/null)
+    [ -z "$c" ] || echo "Card:   $c"
+    echo "Kernel: $(one $R/proc/version || uname -a)"
+
+    section "Machine"
+    id=$(klines 'Detected Macintosh model:' | sed -n 's/.*Detected Macintosh model: *\([0-9]*\).*/\1/p' | tail -1)
+    if [ -n "$id" ]; then
+        echo "  Gestalt model ID $id: $(model_name "$id")"
+    else
+        echo "  Gestalt model ID: not in the kernel log (it had already wrapped?)"
+    fi
+    klines 'No bootinfo model ID|Machine ID:' | sed 's/^/  kernel: /'
+    show $R/proc/hardware "no /proc/hardware"
+    echo "  -- /proc/cpuinfo"
+    show $R/proc/cpuinfo "no /proc/cpuinfo"
+    if [ -r $R/run/copland/machine ]; then
+        echo "  -- S05machine (/run/copland/machine)"
+        show $R/run/copland/machine ""
+    fi
+
+    section "Memory"
+    # Penguin's own RAM size (MB, BI_MAC_MEMSIZE) against what Linux kept
+    mac_mb=$(klines 'Machine ID:' | sed -n 's/.*memory size: *0x\([0-9a-fA-F]*\).*/\1/p' | tail -1)
+    lin_kb=$(sed -n 's/^System Memory:[[:space:]]*\([0-9]*\)K.*/\1/p' $R/proc/hardware 2>/dev/null)
+    [ -z "$mac_mb" ] || { mac_mb=$((0x$mac_mb)); echo "  Mac OS reported (Penguin): $mac_mb MB"; }
+    [ -z "$lin_kb" ] || echo "  Linux uses (System Memory): $lin_kb KB"
+    if [ -n "$mac_mb" ] && [ -n "$lin_kb" ]; then
+        lost=$((mac_mb * 1024 - lin_kb))
+        if [ "$lost" -ge 512 ]; then
+            echo "  WARNING: $lost KB of the Mac's RAM is not used by Linux."
+            echo "  (On a IIci or IIsi with built-in video Linux loses bank A: use a"
+            echo "  NuBus video card, or small SIMMs in bank A. Above 8 MB in 24-bit"
+            echo "  mode Penguin can lose RAM and the command line: turn on 32-bit"
+            echo "  addressing, with MODE32 on an SE/30, IIx or IIcx.)"
+        elif [ "$lost" -lt 0 ]; then
+            echo "  Linux uses more than Mac OS reported (mac_ram= on the command line?)"
+        else
+            echo "  No RAM lost."
+        fi
+    fi
+    echo "  -- the kernel's memory lines"
+    klines 'Ignoring memory chunk|Fix your bootloader|too many memory chunks|ignoring last|memory chunk at|mac_ram|RAM at 0 set|node +[0-9]+: \[mem|Initmem setup node|^(\[[ 0-9.]*\] )?Memory:' |
+        sed 's/^/  /' || echo "  (none found)"
+    grep -E '^(MemTotal|MemFree|MemAvailable|Slab|SwapTotal):' $R/proc/meminfo 2>/dev/null | sed 's/^/  /'
+
+    section "Screen"
+    klines 'macfb|Video: addr|Videological|fb[0-9]: ' | sed 's/^/  /' || echo "  (no macfb lines)"
+    if klines 'no palette \(CLUT\) driver|no palette driver' > /dev/null; then
+        echo "  Palette: none. Linux cannot set the colours (see the line above)."
+    elif klines 'macfb' > /dev/null; then
+        echo "  Palette: macfb reported no missing palette driver, so Linux can set the colours."
+    fi
+    fb=$R/sys/class/graphics/fb0
+    if [ -d "$fb" ]; then
+        echo "  fb0: $(one $fb/name) $(one $fb/virtual_size | tr , x)x$(one $fb/bits_per_pixel), line length $(one $fb/stride)"
+    else
+        echo "  No frame buffer (/dev/fb0)."
+    fi
+
+    section "Keyboard and mouse (ADB)"
+    # Which of the kernel's ADB drivers answered, by its start-up line
+    if klines 'Mac II ADB Driver' > /dev/null; then be="via-macii (Mac II style VIA)"
+    elif klines 'Egret' > /dev/null; then be="via-cuda (Egret)"
+    elif klines 'CUDA|Cuda' > /dev/null; then be="via-cuda (Cuda)"
+    elif klines 'PMU driver|via-pmu' > /dev/null; then be="via-pmu (PowerBook power manager)"
+    elif klines 'IOP ISM' > /dev/null; then be="adb-iop (IIfx and Quadra 900/950 IOP)"
+    else be="none found: no keyboard or mouse driver started"
+    fi
+    echo "  Backend: $be"
+    klines 'adb|ADB|Cuda|CUDA|Egret|PMU|pmu|IOP|iop:' | sed 's/^/  /' || echo "  (no ADB lines in the kernel log)"
+    if [ -r $R/proc/bus/input/devices ]; then
+        sed -n 's/^N: Name=/  input: /p; s/^P: Phys=/    phys: /p' $R/proc/bus/input/devices
+    fi
+
+    section "SCSI"
+    if [ -r $R/proc/scsi/scsi ]; then show $R/proc/scsi/scsi ""; fi
+    for h in $R/sys/class/scsi_host/host*; do
+        [ -d "$h" ] && echo "  ${h##*/}: $(one $h/proc_name)"
+    done
+    for d in $R/sys/bus/scsi/devices/*:*:*:*; do
+        [ -d "$d" ] || continue
+        blk=$(ls "$d/block" 2>/dev/null | tr '\n' ' ')
+        echo "  ${d##*/}: type $(one $d/type) $(one $d/vendor) $(one $d/model) $(one $d/rev) ${blk:+/dev/$blk}"
+    done
+    klines 'scsi|SCSI|5380|NCR|mac_esp|esp[0-9]*:|ESP|PDMA|slow handshake|bus reset|sd [0-9]+:' |
+        grep -v 'Kernel command line' | head -40 | sed 's/^/  /'
+
+    section "Command lines"
+    echo "  Set up with the image (/etc/boot-cmdline):"
+    echo "    $(one $R/etc/boot-cmdline || echo '(none: not a disk boot)')"
+    running=$(one $R/proc/cmdline)
+    echo "  Running (/proc/cmdline):"
+    echo "    $running"
+    added=$(klines 'Built-in parameters (appended|used)' | sed -n 's/.*Built-in parameters appended: //p' | tail -1)
+    if [ -n "$added" ]; then
+        echo "  Built into the kernel and appended: $added"
+        echo "  So Penguin passed: ${running% "$added"}"
+    elif klines 'Built-in parameters used' > /dev/null; then
+        echo "  Penguin passed an empty line; the kernel used its built-in one."
+    else
+        echo "  Penguin passed the running line (nothing built in was appended)."
+    fi
+    [ -z "$running" ] && echo "  WARNING: the command line is empty. Above 8 MB in 24-bit mode Penguin loses it: turn on 32-bit addressing (MODE32) or use 8 MB."
+    if [ -e $R/run/cmdline-untrusted ]; then
+        echo "  The running line differs from the one set up: this boot has no desktop or MacBox."
+    fi
+
+    section "Clock"
+    now=$(date -u +%s)
+    echo "  Linux now:        $(date -u '+%Y-%m-%d %H:%M:%S') (Linux calls it UTC)"
+    bt=$(sed -n 's/^btime //p' $R/proc/stat 2>/dev/null)
+    [ -z "$bt" ] || echo "  Linux booted at:  $(date -u -d "@$bt" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$bt")"
+    pl=$(klines 'Boottime:' | tail -1)
+    pb=$(echo "$pl" | sed -n 's/.*Boottime: *0x\([0-9a-fA-F]*\).*/\1/p')
+    pg=$(echo "$pl" | sed -n 's/.*GMTBias: *0x\([0-9a-fA-F]*\).*/\1/p')
+    if [ -n "$pb" ]; then
+        # Mac clock: seconds since 1904-01-01 local time
+        pu=$((0x$pb - 2082844800))
+        echo "  Mac clock at Penguin: $(date -u -d "@$pu" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$pu") (Mac local time)"
+        [ -z "$bt" ] || echo "  Linux boot time minus the Mac clock at Penguin: $((bt - pu)) s (a few seconds is normal)"
+    else
+        echo "  Penguin's clock reading is not in the kernel log."
+    fi
+    if [ -n "$pg" ]; then
+        g=$((0x$pg & 0xFFFFFF)); [ $g -lt 8388608 ] || g=$((g - 16777216))
+        echo "  Mac time zone (GMT bias): $g s east of GMT ($((g / 3600)) h)"
+    fi
+    [ -z "$bt" ] || echo "  Linux has been up $((now - bt)) s."
+
+    section "Boots and shutdowns (/var/log/boots.log, oldest first)"
+    if [ -r $R/var/log/boots.log ]; then
+        tail -8 $R/var/log/boots.log | sed 's/^/  /'
+        echo "  Two 'boot' lines in a row: the boot before ended without Linux's"
+        echo "  shutdown (a crash, a hang or a power cut). A 'shutdown' line means"
+        echo "  Linux finished stopping; if the Mac then did not restart or switch"
+        echo "  off, that last step failed."
+    else
+        echo "  (no record yet)"
+    fi
+
+    section "NuBus and PDS cards"
+    if command -v nubus-report > /dev/null 2>&1; then
+        NUBUS_REPORT_ROOT=$R NUBUS_REPORT_DMESG=$tmp/boot nubus-report 2>&1 | sed 's/^/  /'
+    else
+        echo "  (nubus-report not installed)"
+    fi
+
+    section "Tester's notes (please fill in)"
+    cat <<'EOF'
+  Mac model and RAM (as on the case and in About This Macintosh):
+  Video card and slot, Monitors setting before boot (colours/greys):
+  Mac OS clock when Linux started (Date & Time control panel):
+  Did the desktop come up?                yes / no / what was on screen:
+  Restart (Special menu > Restart):       restarted / hung at:
+  Shut Down (Special menu > Shut Down):   switched off / "you may switch off" / hung at:
+  Anything else:
+EOF
+}
+
+kernel_logs() {
+    section "Kernel log at boot (/var/log/dmesg.boot)"
+    if [ -s "$bootlog" ]; then
+        head -1 "$bootlog" | grep -q 'Linux version' ||
+            echo "  (it starts after the kernel's first lines: the 16 KB log had already wrapped)"
+        cat "$bootlog"
+    else
+        echo "  (not saved at this boot: S01bootlog did not run)"
+    fi
+    section "Kernel log now (last 150 lines)"
+    tail -150 "$tmp/now"
+}
+
+summary > "$tmp/summary"
+{ cat "$tmp/summary"; kernel_logs; } > "$tmp/report"
+
+if [ -n "$out" ]; then
+    if [ "$out" = - ]; then cat "$tmp/report"; else cat "$tmp/report" > "$out" || exit 1; fi
+    exit 0
+fi
+
+uid=$(id -u)
+: > "$tmp/saved"
+saved() { echo "copland-report: saved $1" >> "$tmp/saved"; }
+# Root: the user is the one who ran doas, else the console's automatic login
+if [ "$uid" = 0 ]; then
+    if [ -z "$R" ] && (umask 022; cat "$tmp/report" > /var/log/copland-report.txt) 2>/dev/null; then
+        saved /var/log/copland-report.txt
+    fi
+    user=${DOAS_USER:-$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' $R/etc/autologin 2>/dev/null)}
+else
+    user=$(id -un)
+fi
+home=$(awk -F: -v u="${user:-mac}" '$1 == u && $3 >= 500 { print $6 }' $R/etc/passwd 2>/dev/null)
+if [ -n "$home" ] && [ -d "$R$home" ] && [ ! -L "$R$home" ]; then
+    share=$R$home/Mac f=$R$home/Mac/copland-report.txt
+    if [ "$uid" = 0 ]; then
+        # As S10cards does: ~/Mac must be a real folder of the user's (made
+        # 0700 if missing, as macbox would); the name is removed first and a
+        # new file made, so a link the user left there is never followed
+        ids=$(stat -c %u:%g "$R$home")
+        [ -e "$share" ] || [ -L "$share" ] || { mkdir -m 0700 "$share" && chown "$ids" "$share"; }
+        if [ -d "$share" ] && [ ! -L "$share" ] && [ "$(stat -c %u:%g "$share")" = "$ids" ] &&
+           rm -f "$f" && ( set -C; umask 077; cat "$tmp/report" > "$f" ) 2>/dev/null && chown "$ids" "$f"; then
+            saved "$f"
+        fi
+    else
+        [ -d "$share" ] || mkdir -m 0700 "$share" 2>/dev/null
+        ( umask 077; cat "$tmp/report" > "$f" ) 2>/dev/null && saved "$f (the Unix volume in MacBox)"
+    fi
+fi
+
+# The Mac boot volume: SimpleText files (CR line ends, TEXT/ttxt, under
+# SimpleText's 32 KB limit), for a Mac with no MacBox and no network
+mac_text() { head -c 30000 "$1" | tr '\n' '\r'; }
+dev=$(one $R/etc/macbox/bootvol)
+if [ -n "$bootvol_ok" ] && [ "$uid" = 0 ] && [ -z "$R" ] && [ -n "$dev" ] && [ -b "$dev" ]; then
+    if grep -q "^$dev " /proc/mounts; then
+        echo "copland-report: $dev is mounted already; not writing to the Mac boot volume" >&2
+    else
+        m=/run/copland-report-vol
+        mkdir -m 0700 "$m" 2>/dev/null
+        if mount -t hfs -o rw,nodev,nosuid,noexec,type=TEXT,creator=ttxt "$dev" "$m" 2>/dev/null; then
+            # The kernel mounts an unclean or locked HFS volume read-only
+            if awk -v m="$m" '$2 == m && $4 ~ /^rw/ { f = 1 } END { exit !f }' /proc/mounts; then
+                rm -f "$m/Copland Report" "$m/Copland Boot Log"
+                mac_text "$tmp/summary" > "$m/Copland Report" &&
+                    saved "\"Copland Report\" on the Mac boot volume ($dev)"
+                [ ! -s "$bootlog" ] || { mac_text "$bootlog" > "$m/Copland Boot Log" &&
+                    saved "\"Copland Boot Log\" on the Mac boot volume ($dev)"; }
+                sync
+            else
+                echo "copland-report: the Mac boot volume is read-only for Linux (not cleanly shut down, or locked)" >&2
+            fi
+            umount "$m" || echo "copland-report: could not unmount $m" >&2
+        else
+            echo "copland-report: could not mount the Mac boot volume $dev" >&2
+        fi
+        rmdir "$m" 2>/dev/null
+    fi
+elif [ -n "$bootvol_ok" ] && [ "$uid" != 0 ]; then
+    echo "copland-report: run it with doas to put a copy on the Mac boot volume too" >&2
+fi
+
+if [ ! -s "$tmp/saved" ]; then
+    echo "copland-report: could not save the report anywhere; printing it" >&2
+    cat "$tmp/report"
+    exit 1
+fi
+cat "$tmp/saved"

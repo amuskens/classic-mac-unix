@@ -69,28 +69,65 @@ const char *ci_level_name(int level)
 
 const char *ci_machine_name(int32_t mach)
 {
-    /* gestaltMachineType values, from memory of Inside Macintosh;
-     * docs/installer.md marks them unverified. */
+    /* gestaltMachineType values: Linux passes the same number from Penguin
+     * as its model ID, so this is the table of Linux 6.18.68
+     * arch/m68k/include/uapi/asm/bootinfo-mac.h, with its "aka" names.
+     * copland-report (rootfs/usr/bin) carries the same table. */
     switch (mach) {
-    case 6:  return "Macintosh II";
-    case 7:  return "Macintosh IIx";
-    case 8:  return "Macintosh IIcx";
-    case 9:  return "Macintosh SE/30";
-    case 11: return "Macintosh IIci";
-    case 13: return "Macintosh IIfx";
-    case 18: return "Macintosh IIsi";
-    case 19: return "Macintosh LC";
-    case 20: return "Quadra 900";
-    case 22: return "Quadra 700";
-    case 26: return "Quadra 950";
-    case 27: return "Macintosh LC III";
-    case 30: return "Centris 650";
-    case 32: return "PowerBook Duo 230";
-    case 35: return "Quadra 800";
-    case 36: return "Quadra 650";
-    case 37: return "Macintosh LC II";
-    case 52: return "Centris 610";
-    case 53: return "Quadra 610";
+    case 6:   return "Macintosh II";
+    case 7:   return "Macintosh IIx";
+    case 8:   return "Macintosh IIcx";
+    case 9:   return "Macintosh SE/30";
+    case 11:  return "Macintosh IIci";
+    case 13:  return "Macintosh IIfx";
+    case 18:  return "Macintosh IIsi";
+    case 19:  return "Macintosh LC";
+    case 20:  return "Quadra 900";
+    case 21:  return "PowerBook 170";
+    case 22:  return "Quadra 700";
+    case 23:  return "Classic II (Performa 200)";
+    case 25:  return "PowerBook 140";
+    case 26:  return "Quadra 950";
+    case 27:  return "Macintosh LC III (Performa 450)";
+    case 29:  return "PowerBook Duo 210";
+    case 30:  return "Centris 650";
+    case 32:  return "PowerBook Duo 230";
+    case 33:  return "PowerBook 180";
+    case 34:  return "PowerBook 160";
+    case 35:  return "Quadra 800";
+    case 36:  return "Quadra 650";
+    case 37:  return "Macintosh LC II (Performa 400-430)";
+    case 38:  return "PowerBook Duo 250";
+    case 44:  return "Macintosh IIvi";
+    case 45:  return "Performa 600";
+    case 48:  return "Macintosh IIvx";
+    case 49:  return "Color Classic (Performa 250)";
+    case 50:  return "PowerBook 165c";
+    case 52:  return "Centris 610";
+    case 53:  return "Quadra 610";
+    case 54:  return "PowerBook 145";
+    case 56:  return "Performa 520 (LC 520)";
+    case 60:  return "Centris 660AV";
+    case 62:  return "Performa 460 (LC III+, Performa 466/467)";
+    case 71:  return "PowerBook 180c";
+    case 72:  return "PowerBook 520 (520c, 540, 540c, 550c)";
+    case 77:  return "PowerBook Duo 270c";
+    case 78:  return "Quadra 840AV";
+    case 80:  return "Performa 550 (LC 550, Performa 560)";
+    case 83:  return "Color Classic II (Performa 275)";
+    case 84:  return "PowerBook 165";
+    case 85:  return "PowerBook 190";
+    case 88:  return "Macintosh TV";
+    case 89:  return "Performa 475 (LC 475, Performa 476)";
+    case 90:  return "Performa 475 with FPU";
+    case 92:  return "Performa 575 (LC 575, Performa 577/578)";
+    case 94:  return "Quadra 605";
+    case 95:  return "Quadra 605 at 33 MHz";
+    case 98:  return "Quadra 630 (LC 630, Performa 630-640)";
+    case 99:  return "Performa 580 (LC 580)";
+    case 102: return "PowerBook Duo 280";
+    case 103: return "PowerBook Duo 280c";
+    case 115: return "PowerBook 150";
     }
     return NULL;
 }

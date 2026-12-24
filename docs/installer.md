@@ -459,7 +459,7 @@ Macintosh and must be checked on the test machines.
 | System version | `gestaltSystemVersion` `'sysv'` | BCD, `0x0753` = 7.5.3 | under `0x0700`: stop. `0x0753`: pass and source 1 is offered. Other 7.x or 8.x: pass, source 1 is not offered |
 | File Manager | `gestaltFSAttr` `'fs  '` | bit 1 = FSSpec calls | clear: stop |
 | Alias Manager | `gestaltAliasMgrAttr` `'alis'` | bit 0 = present | clear: stop (Penguin's settings use aliases) |
-| Machine | `gestaltMachineType` `'mach'` | 7 IIx, 8 IIcx, 9 SE/30, 11 IIci, 37 LC II, 52 Centris 610, 53 Quadra 610 | information; chooses the wording of the ROM screen. Unknown values are shown as numbers, never a stop |
+| Machine | `gestaltMachineType` `'mach'` | the numbers Linux takes from Penguin as its model ID: 7 IIx, 8 IIcx, 9 SE/30, 11 IIci, 37 LC II, 48 IIvx, 53 Quadra 610 and the rest of Linux's `bootinfo-mac.h` table (`ci_machine_name`) | information; chooses the wording of the ROM screen. Unknown values are shown as numbers, never a stop |
 | ROM | `gestaltROMSize` `'rom '`, `gestaltROMVersion` `'romv'`, first long at `LMGetROMBase()` | size in bytes; `0x067C` = 32-bit-clean family, `0x0178` = Mac II family [repo: `rom_patches.h:25-31`] | see ROM handling |
 | Free disk | `PBHGetVInfoSync` on the chosen Mac volume | free bytes | less than kernel + Penguin + ROM + 1 MB (about 7 MB): stop, offer another volume |
 | Free memory for Penguin | `TempFreeMem()` | bytes | less than Penguin's 2 MB minimum partition plus the kernel [measured: SIZE resource 6 MB preferred, 2 MB minimum]: warning with "quit other applications or start with extensions off" |
