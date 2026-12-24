@@ -57,6 +57,11 @@ if grep -qw desktop /proc/cmdline; then
         echo "macbox: the desktop is not running; the Mac gets the whole screen"
     fi
 fi
+# A grey panel (S05machine wrote DESK_GRAYSCALE=1): a full-screen Mac
+# starts in Grays (video_fbdev.cpp). In a window the desktop's greys apply.
+if [ -z "$MACBOX_DESKTOP" ] && grep -qx 'DESK_GRAYSCALE=1' /run/copland/desk.env 2>/dev/null; then
+    export MACBOX_GRAYS=1
+fi
 # "nomacpers" on the kernel command line forces the old SIGILL trap path
 # (same as MACBOX_PERSONALITY=0; see docs/kernel-personality.md).
 grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0

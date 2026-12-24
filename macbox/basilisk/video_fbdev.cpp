@@ -330,6 +330,7 @@ static void *input_func(void *arg)
 extern bool DeskVideoInit(bool classic);
 extern void DeskVideoExit(void);
 static bool desk_mode;
+extern bool fbdev_wants_gray, desk_color_pending;	// video_desk.cpp
 
 bool VideoInit(bool classic)
 {
@@ -460,6 +461,19 @@ bool VideoInit(bool classic)
 	fbdev_monitor_desc *monitor = new fbdev_monitor_desc(modes, mode.depth, mode.resolution_id);
 	monitor->set_mac_frame_base(Host2MacAddr(screen));
 	VideoMonitors.push_back(monitor);
+
+	// A grey panel (S05machine via macbox-start: MACBOX_GRAYS=1). Mac OS
+	// in Colors there gives scrambled shades, and on a panel without a
+	// Linux palette driver (the Duo's GSC) its colour table never reaches
+	// the screen at all. Once the Mac has started, DeskStartColor
+	// (video_desk.cpp) switches the main screen to Grays at its depth,
+	// once; a later choice in Monitors is left alone.
+	const char *gray = getenv("MACBOX_GRAYS");
+	if (!headless && gray && !strcmp(gray, "1") && bpp >= 2 && bpp <= 8) {
+		fbdev_wants_gray = true;
+		desk_color_pending = true;
+		printf("macbox: grey screen: the Mac starts in Grays\n");
+	}
 
 	if (!headless)
 		console_graphics(true);
