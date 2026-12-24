@@ -361,7 +361,7 @@ buffer by its address in the card's slot and calls it "Generic NuBus"
 
 | Monitors | Linux | desk | Advice |
 |---|---|---|---|
-| 256 colours or fewer | 8 bits or fewer, **fixed palette** (no colour-table driver for this card) | the colours Mac OS left in the card, not desk's: wrong colours | do not use |
+| 256 colours or fewer | 8 bits or fewer, **fixed palette** (no colour-table driver for this card) | the colours Mac OS left in the card. desk's palette is Apple's standard 256 colours (`desktop/src/gfx.c`), so the desktop is probably right if Mac OS left its default palette; the kernel's text console is unreadable at 8 bits (audit of 2026-12-24) | not first: Thousands or Millions are safer; send a photo if you try it |
 | Thousands | 16 bits, RGB 555, `TRUECOLOR` | `display_present_rgb555`, host tests pass | **use this if offered** |
 | Millions | 32 bits (xRGB), `TRUECOLOR` | the 32-bit path, as on QEMU's 24-bit DAFB | use this if Thousands is not offered |
 

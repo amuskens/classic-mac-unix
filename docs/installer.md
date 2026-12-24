@@ -501,7 +501,7 @@ The app classifies by size, `'romv'` and the first long of the ROM:
 
 MODE32 is a separate matter. It makes the user's Mac OS 32-bit so Penguin can
 start Linux. It does not make a class D ROM usable by MacBox
-[repo: `docs/hardware-support.md:17-20`].
+[repo: `docs/hardware-support.md`, "Requirements"].
 
 Saving the ROM:
 
