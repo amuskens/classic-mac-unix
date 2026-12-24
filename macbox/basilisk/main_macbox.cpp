@@ -82,7 +82,10 @@ uint8 *ScratchMem;
 // kernel booted with macbox_tt=16M@BASE, the top of Mac RAM, the ROM and
 // the PVSR trampolines live in a 16 MB block that the CPU maps with a
 // transparent translation register while this process runs: no ATC
-// misses there. Zero when not in use. pvsr_macbox.cpp reads these.
+// misses there. With macbox_tt=16M@0 (patches 0185/0186: the kernel moved
+// to physical 16 MB) the block is at 0 and holds all of a Mac of up to
+// 14 MB. macbox_tt_size is zero when not in use (base 0 is a real
+// window: test the size). pvsr_macbox.cpp reads these.
 uint32 macbox_tt_base, macbox_tt_size;
 static int tt_fd = -1;
 static uint32 tt_want_base = 0x1000000;
@@ -2267,17 +2270,33 @@ int main(int argc, char **argv)
 	// MacBox TT window: open the device before Landlock and the
 	// namespaces. Not on a restore (the snapshot maps RAM itself), not
 	// with MACBOX_TT=0. No device (kernel without macbox_tt=): silent.
+	// The window at 0 (macbox_tt=16M@0) fits any Mac of up to 14 MB, so
+	// the first Mac to start would take it: only a Mac that box-resolve
+	// sized for it gets it (MACBOX_TT_LOW=1 from macbox-app and
+	// macbox-local; never the console Mac, the installer or a Mac sized
+	// by hand).
 	if (const char *tt = getenv("MACBOX_TT"); (!tt || strcmp(tt, "0")) && !snapshot_restoring()) {
 		tt_fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);
 		if (tt_fd < 0 && errno != ENOENT && errno != ENODEV && errno != ENXIO)
 			printf("macbox: TT window not used: /dev/macbox-tt: %s\n", strerror(errno));
 		if (FILE *f = tt_fd >= 0 ? fopen("/proc/m68k_atc", "r") : NULL) {
 			char line[96];
-			unsigned long v;
-			while (fgets(line, sizeof line, f))
-				if (sscanf(line, "macbox_tt_base %lx", &v) == 1 && v)
-					tt_want_base = v;
+			unsigned long v, base = 0, size = ~0ul;	// no size line: a kernel before 0186
+			while (fgets(line, sizeof line, f)) {
+				if (sscanf(line, "macbox_tt_base %lx", &v) == 1)
+					base = v;
+				if (sscanf(line, "macbox_tt_size %lu", &v) == 1)
+					size = v;
+			}
 			fclose(f);
+			if (size == ~0ul ? base : size)
+				tt_want_base = base;
+			const char *low = getenv("MACBOX_TT_LOW");
+			if (size && size != ~0ul && !base && (!low || strcmp(low, "1"))) {
+				printf("macbox: TT window not used: the window at 0 is only for the Mac box-resolve sized for it (MACBOX_TT_LOW=1)\n");
+				close(tt_fd);
+				tt_fd = -1;
+			}
 		}
 	} else if (tt && !strcmp(tt, "0"))
 		printf("macbox: TT window off (MACBOX_TT=0)\n");
@@ -2312,8 +2331,10 @@ int main(int argc, char **argv)
 		tt_fd = -1;
 		MacboxSandboxMacOnlyFd(-1);
 	}
-	// Mac RAM + ROM at address 0, contiguous
-	void *mem = mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
+	// Mac RAM + ROM at address 0, contiguous. With the window at 0 all of
+	// it is in the window: no ordinary pages (a 0-length mmap would fail).
+	void *mem = macbox_tt_size && !macbox_tt_base ? (void *)0 :
+	            mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
 	                 PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	if (mem == MAP_FAILED) {
 		fprintf(stderr, "macbox: cannot map %u KB at address 0: %s\n"
@@ -2373,9 +2394,10 @@ int main(int argc, char **argv)
 		// The TT maps all 16 MB. Past the PVSR area an access reads
 		// zeroes where it was a bus error without the window.
 		const uint32 used = RAMSize + ROM_MAX_SIZE + 0x10000, end = macbox_tt_base + macbox_tt_size;
-		printf("macbox: TT window %#x-%#x: Mac RAM %u-%u MB, ROM and PVSR without ATC misses;"
+		printf("macbox: TT window %#x-%#x: Mac RAM %u-%u MB%s, ROM and PVSR without ATC misses;"
 		       " %#x-%#x is zeroed memory, not a bus error\n",
-		       macbox_tt_base, end - 1, macbox_tt_base >> 20, RAMSize >> 20, used, end - 1);
+		       macbox_tt_base, end - 1, macbox_tt_base >> 20, RAMSize >> 20,
+		       macbox_tt_base ? "" : " (all of it: low memory and system heap too)", used, end - 1);
 	}
 
 	CPUIs68060 = false;

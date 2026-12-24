@@ -306,6 +306,8 @@ fi
 # (macbox's MACBOX_ settings from the kernel command line first, as
 # macbox-run; never the desktop ones)
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
+# set only from box-resolve's answer below, never from the command line
+unset MACBOX_TT_LOW
 unset MACBOX_APP_NAP MACBOX_PRELOAD MACBOX_DESKTOP MACBOX_DESKTOP_DEPTH MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
 # /run/macbox-switches: MACBOX_TT and MACBOX_KFLUSH without a reboot (docs/quadra-mmu.md)
 if [ -f /run/macbox-switches ] && [ ! -L /run/macbox-switches ] &&
@@ -331,6 +333,9 @@ if [ -n "$desk" ]; then
         size=$(su "$caller" -c "/usr/bin/desk app-size $conf") || size=0:0
     fi
     settings=$(/usr/bin/desk box-resolve "$uid" "p-$app" 0 "$size") || die "invalid MacBox settings"
+    # "RAM DEPTH tt": sized for the TT window; only then may macbox take a
+    # window at physical 0 (docs/quadra-mmu.md)
+    case "$settings" in *" tt") settings=${settings% tt}; export MACBOX_TT_LOW=1;; esac
     ram=${settings% *}
     export MACBOX_DESKTOP_DEPTH=${settings#* }
     display="--ramsize $ram"

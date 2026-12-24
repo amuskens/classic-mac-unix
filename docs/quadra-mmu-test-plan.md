@@ -30,6 +30,8 @@ manual as "no"); `speedprobe -a` measures what a miss costs either way.
 | window | `m68k_tlb_pages=0 macbox_tt=16M@16M` | `MACBOX_KFLUSH=0`, `MACBOX_TT=1` against `MACBOX_TT=0` | 0102: user TT window over a 30 MB Mac's top 14 MB, ROM and PVSR |
 | all | `macbox_tt=16M@16M` | defaults | everything except `ktt` (0101 and 0102 both use ITT0/DTT0) |
 | nopte | `macbox_tt=16M@16M,nopte` | defaults | proof that the TT is engaged; no timings |
+| low | `macbox_tt=16M@0` | defaults against `MACBOX_TT=0` | 0185/0186: kernel at physical 16 MB, user TT window over all of a 14 MB Mac (section 11) |
+| low-nopte | `macbox_tt=16M@0,nopte` | defaults | proof that the TT serves low memory and the system heap too; no timings |
 
 Kernel parameters go into Penguin's command line (`INSTALL.md` says
 how). When nobody can change Penguin's settings at the Mac, build one
@@ -349,6 +351,85 @@ About a day on the Quadra:
    Speedometer twice each, `MACBOX_KFLUSH=0` (2 hours).
 6. Boot `all`: Speedometer twice, steal probe, launch times (1 hour).
 7. Boot the old kernel again (rollback check) and record its state.
+
+## 11. Case `low`: the whole Mac in the window (0185, 0186)
+
+Quadra measurement pending: nothing of this has run on the Quadra yet.
+One agent, the owner's Quadra, nobody else measuring on it.
+
+**Install and roll back.** Keep the working kernel on "Linux Boot" under
+its own name and Penguin's old command line written down; the new kernel
+goes beside it. A boot that hangs before the console is reverted at once
+(Shift at Mac OS start, or Cancel during Penguin's delay, and point
+Penguin back). If Penguin's settings cannot be changed at the Mac, build
+the variants: `KERNEL_EXTRA=tools/quadra-mmu-variants/low` (and
+`low-nopte`, `high`).
+
+**Boot L = `macbox_tt=16M@0`.** Record section 2's state, and:
+
+```sh
+dmesg | grep -E 'm68k: kernel (moved|not moved)|macbox_tt|initrd|Memory:'
+grep -E 'macbox_tt|kernel_moved' /proc/m68k_atc
+```
+
+Expect `m68k: kernel moved to physical 16 MB; 0-16 MB kept for one
+MacBox`, `macbox_tt: 16M at 0 reserved for one MacBox (TT 00008020)`,
+`kernel_moved 1`, `macbox_tt_size 16777216`, `MemTotal` about 16 MB lower
+than on the old kernel, and the initrd address (`initrd: xxxxxxxx -`)
+at or above 0x1700000. A `kernel not moved: ...` line ends this case:
+record the reason (and Penguin's initrd address if that is it) and boot
+the old kernel.
+
+**Engagement, once: boot `macbox_tt=16M@0,nopte`.** Run
+`doas tt-window-test` (must print `passed`, with "nopte: the owner reads
+and writes the window" and "base 0: address 0 is in the window"). Then
+launch Speedometer first (automatic size: its log must say `RAM 14 MB`
+and `TT window 0-0xffffff`) and run its CPU test to the score. If the Mac
+starts and finishes, the 68040's TT serves low memory, the trap tables
+and the system heap (there are no page table entries for them). Read
+`grep kflush_skip /proc/m68k_atc` before and after: it must not grow.
+Take no timings from this boot.
+
+**Timings, on boot L.** Desktop idle, no other Mac:
+
+```sh
+speedprobe -a -r 5 > /var/tmp/atc-low.txt
+doas speedprobe -a -r 5 -T > /var/tmp/atc-low-T.txt   # no knee expected
+```
+
+Speedometer 4.02, CPU test, automatic size (14 MB), launched first,
+5 runs each way, alternating in pairs (window, ordinary, window, ...):
+
+* window: `doas rm -f /run/macbox-switches` (default);
+  the log must say `RAM 14 MB` and `TT window 0-0xffffff: Mac RAM 0-14 MB
+  (all of it ...)`, and `grep owned /proc/m68k_atc` gives 1 while it runs;
+* ordinary: `echo MACBOX_TT=0 | doas tee /run/macbox-switches`;
+  the log must say `TT window off (MACBOX_TT=0)` and `RAM 14 MB`.
+
+Each run once with the window visible and once minimised (the CPU test
+with the Mac's window minimised, as in [Quadra performance
+builds](quadra-speed.md)). Per run record the CPU score, the Mac's CPU
+share (steal-probe line or `top -b -n 1` just after the test), and
+`/proc/m68k_atc` before and after the CPU test. Ten `kill -USR2` samples
+during one window run: `pc` and `a7` must all be below 0x01000000 (in the
+window). A run whose log lines do not match its case does not count.
+
+**Boot H = `macbox_tt=16M@16M`** for the reference: Speedometer at
+**30 MB** (automatic size gives it while the window is free), 5 runs with
+the window and 5 with `MACBOX_TT=0` (which then gets its usual 6 MB,
+section 5), visible and minimised as above.
+
+**Decide**, on medians (noise is 0.02):
+
+| Result | Meaning |
+|---|---|
+| L window ≥ L ordinary + 0.03 | worth keeping |
+| L window ≥ 0.64, visible or minimised | meets the checkpoint |
+| L window ≥ H window + 0.02 | low memory and the system heap matter |
+| every window case < its ordinary + 0.02 | ATC misses are not the gap: record it and stop TT work |
+
+Put the medians, the CPU shares and the ATC counters per second in
+[quadra-speed.md](quadra-speed.md) and the pull request.
 
 ## Results to report
 
