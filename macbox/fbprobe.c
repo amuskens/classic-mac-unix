@@ -31,9 +31,13 @@
  * SIGINT, SIGTERM, SIGBUS and SIGSEGV.  QEMU ignores the 68040 cache mode, so
  * its figures say nothing about a real Quadra.
  *
- *   fbprobe [-f /dev/fb0] [-r ROWS] [-p PASSES] [-m MODE] [-M]
+ *   fbprobe [-f /dev/fb0] [-r ROWS] [-p PASSES] [-m MODE] [-M] [-H SECONDS]
  *
  * -m names the mode when the boot line cannot be read (dmesg cleared).
+ * -H only maps the frame buffer, makes it read-only and writable again
+ * with mprotect() (the kernel must keep the cache mode), reads it and
+ * spins for SECONDS, so that an emulator's MMU dump (QEMU "info tlb")
+ * can show the cache mode of the mapping. It writes nothing.
  *
  * The loops are portable C; the only assembly is MOVE16 (68040 only),
  * with a C reference used everywhere else, and the m68k paths of
@@ -305,21 +309,22 @@ static double best(int t, volatile uint8_t *base, int st, const uint8_t *a, cons
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: fbprobe [-f /dev/fb0] [-r ROWS] [-p PASSES] [-m MODE] [-M]\n");
+	fprintf(stderr, "usage: fbprobe [-f /dev/fb0] [-r ROWS] [-p PASSES] [-m MODE] [-M] [-H SECONDS]\n");
 	exit(2);
 }
 
 int main(int argc, char **argv)
 {
 	const char *dev = "/dev/fb0", *mode_arg = NULL;
-	int want_rows = 64, try_move16 = 0, c;
-	while ((c = getopt(argc, argv, "f:r:p:m:M")) != -1) {
+	int want_rows = 64, try_move16 = 0, hold = 0, c;
+	while ((c = getopt(argc, argv, "f:r:p:m:MH:")) != -1) {
 		switch (c) {
 		case 'f': dev = optarg; break;
 		case 'r': want_rows = atoi(optarg); break;
 		case 'p': passes = atoi(optarg); break;
 		case 'm': mode_arg = optarg; break;
 		case 'M': try_move16 = 1; break;
+		case 'H': hold = atoi(optarg); break;
 		default: usage();
 		}
 	}
@@ -348,6 +353,19 @@ int main(int argc, char **argv)
 	uint8_t *map = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (map == MAP_FAILED) { fprintf(stderr, "fbprobe: mmap: %s\n", strerror(errno)); return 1; }
 	volatile uint8_t *fb = map + off;
+	if (hold > 0) {
+		if (mprotect(map, map_len, PROT_READ) || mprotect(map, map_len, PROT_READ | PROT_WRITE)) {
+			fprintf(stderr, "fbprobe: mprotect: %s\n", strerror(errno));
+			return 1;
+		}
+		printf("fbprobe: holding %zu bytes of %s at %p (after mprotect) for %d s\n",
+		       map_len, dev, (void *)map, hold);
+		fflush(stdout);
+		double end = now_ns() + hold * 1e9;
+		while (now_ns() < end)
+			for (size_t i = 0; i < map_len; i += 4096) sink ^= *(volatile uint32_t *)(map + i);
+		return 0;
+	}
 
 	char modebuf[96];
 	const char *mode = mode_arg ? mode_arg : find_mode(modebuf, sizeof modebuf);
