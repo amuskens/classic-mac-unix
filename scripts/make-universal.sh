@@ -19,7 +19,8 @@
 #                      and nothing made from one (the initramfs must come
 #                      from NO_ROM=1 scripts/build.sh), and Copland Installer
 #                      on the startup volume to save the user's own ROM
-#                      ("Beta images without a ROM" in docs/universal-image.md)
+#                      ("Beta images without a ROM" in docs/universal-image.md);
+#                      NO_ROM=1 in the environment does the same
 #
 # Before it: scripts/build.sh (the default "portable" profile: one 68030 +
 # 68040 kernel, -m68030 userland) and the clean System 7.5.3 disks
@@ -34,7 +35,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 R=${RETRO68:-$HOME/repo/toolchain/Retro68-build/toolchain}
-cards=a out=out/universal-image overnight= remote_key= panic= noserial=, no_rom=0
+cards=a out=out/universal-image overnight= remote_key= panic= noserial=, no_rom=${NO_ROM:-0}
 while [ $# -gt 0 ]; do
     case $1 in
         --cards) cards=$2; shift 2;;
@@ -49,7 +50,7 @@ while [ $# -gt 0 ]; do
         --no-serial) noserial="$noserial$2,"; shift 2;;
         --out) out=$2; shift 2;;
         --no-rom) no_rom=1; shift;;
-        -h|--help) sed -n '2,33p' "$0"; exit 0;;
+        -h|--help) sed -n '2,34p' "$0"; exit 0;;
         *) echo "make-universal: unknown option $1" >&2; exit 1;;
     esac
 done

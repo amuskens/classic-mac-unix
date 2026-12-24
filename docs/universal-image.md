@@ -220,6 +220,10 @@ A build in a worktree has no `images/` folder, so it has no ROM anyway;
   (`desktop/src/rom_note.h`).
 - On a boot whose command line rcS does not trust (`/run/cmdline-untrusted`)
   nothing is imported.
+- Each boot without a ROM looks again, so a file put in place later is
+  found at the next start. The desktop starts after `S04macrom` and uses
+  the ROM's fonts at once; the text console's Monaco font is set earlier
+  in rcS, so the console changes from the next boot on.
 
 | class | ROMs | result |
 |---|---|---|
