@@ -151,9 +151,6 @@ fetch "https://deb.debian.org/debian/pool/main/h/hfsutils/hfsutils_3.2.6.orig.ta
 echo "bc9d22d6d252b920ec9cdf18e00b7655a6189b3f34f42e58d5bb152957289840  $hfs_tar" | sha256sum -c -
 tar -C "$WORK" -xzf "$hfs_tar" hfsutils-3.2.6/libhfs
 bash "$SRC/macbox/folder/build.sh" "$WORK/hfsutils-3.2.6" "$OUT/rootfs-extra/usr/bin/macbox-folder"
-# The first-boot import of the user's own Mac ROM (rootfs/etc/init.d/S04macrom)
-mkdir -p "$OUT/rootfs-extra/usr/sbin"
-bash "$SRC/macbox/romimport/build.sh" "$WORK/hfsutils-3.2.6" "$OUT/rootfs-extra/usr/sbin/macrom-import"
 
 # macbox (Basilisk II core, native 68k): built in the volume, binary into rootfs
 if [ "${SKIP_MACBOX:-0}" != 1 ]; then
@@ -161,6 +158,11 @@ if [ "${SKIP_MACBOX:-0}" != 1 ]; then
 fi
 # User accounts: doas and passwd, static musl, set-user-ID (docs/accounts.md)
 WORK=$WORK OUT=$OUT SRC=$SRC JOBS=$JOBS bash "$SRC/tools/accounts/build.sh"
+# The first-boot import of the user's own Mac ROM (rootfs/etc/init.d/S04macrom),
+# static musl from the accounts build, with libhfs
+mkdir -p "$OUT/rootfs-extra/usr/sbin"
+bash "$SRC/macbox/romimport/build.sh" "$WORK/hfsutils-3.2.6" "$OUT/rootfs-extra/usr/sbin/macrom-import" \
+    "$WORK/musl-1.2.5-m68k/bin/musl-gcc"
 # AppleTalk printers for the Macs (docs/appletalk.md): static musl, so after accounts
 WORK=$WORK OUT=$OUT SRC=$SRC M68K_PROFILE=$profile bash "$SRC/appletalk/build.sh"
 # native desktop (docs/desktop.md): one static binary, clients as symlinks

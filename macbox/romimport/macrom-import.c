@@ -35,7 +35,6 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
-#include <linux/openat2.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -54,6 +53,16 @@
 #include <hfs.h>
 #include "os.h"
 #endif
+
+/* openat2(2), as <linux/openat2.h> has it; spelt out because the static
+ * musl build has no kernel headers */
+struct open_how {
+	uint64_t flags, mode, resolve;
+};
+#define RESOLVE_NO_XDEV 0x01
+#define RESOLVE_NO_MAGICLINKS 0x02
+#define RESOLVE_NO_SYMLINKS 0x04
+#define RESOLVE_BENEATH 0x08
 
 #define ROM_MAX (1024u * 1024u)
 #define NOBODY 65534
