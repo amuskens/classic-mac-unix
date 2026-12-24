@@ -11,6 +11,7 @@
 # file open on the root filesystem, which /etc/init.d/shutdown remounts
 # read-only.
 grep -qw desktop /proc/cmdline || exit 0
+case " $(cat /proc/cmdline) " in *" copland.safe "*) echo "desk: safe mode; not starting"; exit 0;; esac
 [ -x /usr/bin/desk ] || { echo "desk: not installed"; exit 0; }
 [ -e /dev/fb0 ] || { echo "desk: no frame buffer"; exit 0; }
 user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)

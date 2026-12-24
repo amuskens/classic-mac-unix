@@ -11,6 +11,7 @@ grep -qw desktop /proc/cmdline && [ -S /run/desk/socket ] && [ ! -L /run/desk ] 
 # At a console login only with "macbox" on the kernel command line; from the
 # desktop's menu (desk-macos) also without it
 grep -qw macbox /proc/cmdline || [ -n "$desk_user" ] || exit 0
+case " $(cat /proc/cmdline) " in *" copland.safe "*) echo "macbox: safe mode (copland.safe); not starting the Mac"; exit 0;; esac
 [ -x /usr/bin/macbox ] || { echo "macbox: not installed"; exit 0; }
 [ -f /etc/macbox/ROM ] || { echo "macbox: no ROM in /etc/macbox/ROM"; exit 0; }
 [ -b /dev/sda ] || { echo "macbox: no Mac disk at /dev/sda"; exit 0; }

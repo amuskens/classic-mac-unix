@@ -8,7 +8,7 @@ esac
 # Paint before starting services. Keep recovery and text logins visible.
 unset DESK_SPLASH_PAINTED
 case " $(cat /proc/cmdline) " in
-    *" nosplash "*) ;;
+    *" nosplash "*|*" copland.safe "*) ;;
     *" desktop "*)
         if [ -s /etc/autologin ] && [ -c /dev/fb0 ] && [ -x /usr/bin/desk ]; then
             /usr/bin/desk -B && export DESK_SPLASH_PAINTED=1
@@ -43,10 +43,15 @@ mkdir -p -m 0755 /run/macbox && chown 0:0 /run/macbox && chmod 0755 /run/macbox
 # root (/etc/boot-cmdline, root's). If the two differ, whoever changed the
 # prefs is not trusted: no automatic login, no "rootshell", no macbox until
 # an administrator accepts the new line (docs/accounts.md, "Boot volume").
+# A few diagnostic words that testers type into Penguin's prefs (the card
+# report, pseudo-DMA off, macfb's vidtest, the serial speed, safe mode) do
+# not count as a change: boot-cmdline check holds the list.
 if [ -f /etc/boot-cmdline ]; then
     want=$(tr -s ' \t\n' '   ' < /etc/boot-cmdline | sed 's/^ //; s/ $//')
     have=$(tr -s ' \t\n' '   ' < /proc/cmdline | sed 's/^ //; s/ $//')
-    if [ "$want" != "$have" ]; then
+    if diag=$(/usr/sbin/boot-cmdline check /etc/boot-cmdline /proc/cmdline); then
+        [ -z "$diag" ] || echo "  rcS: diagnostic words on the command line (trusted): $diag"
+    else
         [ -z "$DESK_SPLASH_PAINTED" ] || /usr/bin/desk -R
         : > /run/cmdline-untrusted
         for t in /dev/console /dev/tty1; do
@@ -58,11 +63,18 @@ if [ -f /etc/boot-cmdline ]; then
                 echo "  *** Penguin's prefs on the Mac boot volume were changed. Automatic login,"
                 echo "  *** rootshell and the Mac desktop are off for this boot. If the change is"
                 echo "  *** yours, log in and run:  doas boot-cmdline accept   then restart."
+                echo "  *** (The diagnostic words in docs/cards-runbook.md, section 5, need no accept.)"
                 echo
             } > "$t" 2>/dev/null
         done
     fi
 fi
+# Safe mode ("copland.safe"): the text console and its login only, for a
+# Mac whose desktop or MacBox hangs. S49desktop and macbox-start stay off.
+case " $(cat /proc/cmdline) " in
+    *" copland.safe "*)
+        echo "  rcS: safe mode (copland.safe): no desktop and no Mac this boot";;
+esac
 
 ifconfig lo 127.0.0.1 up
 echo "  rcS: lo up"
