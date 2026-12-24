@@ -136,6 +136,9 @@ if [ -n "$MACBOX_DESKTOP" ]; then
        [ ! -e /etc/macbox/no-console-space ]; then
         export MACBOX_DESKTOP_SPACE=1
     fi
+    # A screen-sized Mac that may draw directly on a 1-bit screen starts at
+    # 1 bit; /etc/macbox/no-direct-depth keeps the depth it saved.
+    if [ -e /etc/macbox/no-direct-depth ]; then export MACBOX_DIRECT_DEPTH=0; fi
 fi
 exec /usr/sbin/macbox-supervise --prepare "/usr/sbin/macbox-prepare-disk $DISK" -- \
     nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" $ramarg

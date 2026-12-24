@@ -1822,6 +1822,14 @@ descriptor (`DESK_DIRECT`, [deskproto.h](../desktop/src/deskproto.h)).
    tracking keeps working. At a shadow depth it restores the anonymous
    shadow screen instead.
 
+A Mac whose screen stays at the window's 8 bits never matches a 1-bit
+frame buffer, and desk then converts every change it makes to 1 bit.
+So when desk allows direct drawing on a 1-bit MONO01 screen, it tells a
+screen-sized Mac in its window reply (`DESK_WINDOW` `direct_bits`), and
+macbox sets that Mac to 1 bit at its first idle point in the Finder, as
+it sets a colour screen's Mac to colours. `/etc/macbox/no-direct-depth`
+(`MACBOX_DIRECT_DEPTH=0`) keeps the depth the Mac saved.
+
 Some frame buffers start part-way into a page; the SE/30's starts at
 `0xfe008040`. A 1-bit shadow screen then starts at the same offset in its
 own page (`DESK_WINDOW` `fb_page_offset`). An 8-bit frame buffer must be

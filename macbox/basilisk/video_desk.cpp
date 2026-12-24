@@ -78,6 +78,7 @@ static uint32 desk_depth;
 bool desk_color_pending;			// DeskStartColor has not looked yet (main_macbox.cpp)
 static bool desk_wants_color;		// a colour desktop: start in Colors, not Grays
 static bool desk_wants_native;		// start at the window's own depth
+static uint16 desk_direct_bits;		// start at this depth: it can draw directly (DESK_WINDOW direct_bits)
 static int desk_native_again;		// times a snapshot asked for it after the first look
 static uint32 desk_w, desk_h, desk_stride;
 static uint32 desk_win;
@@ -1229,6 +1230,15 @@ bool DeskVideoInit(bool classic)
 	desk_w = win.w;
 	desk_h = win.h_;
 	desk_stride = win.stride;
+	// A screen-sized Mac on a 1-bit frame buffer that desk lets draw
+	// directly starts at 1 bit, the depth it can draw directly at, unless
+	// MACBOX_DIRECT_DEPTH=0 (macbox-start: /etc/macbox/no-direct-depth).
+	// At the window's 8 bits desk would convert every change to 1 bit.
+	const char *dd = getenv("MACBOX_DIRECT_DEPTH");
+	if (win.direct_bits == 1 && !fixed && !(dd && !strcmp(dd, "0"))) {
+		desk_direct_bits = win.direct_bits;
+		desk_color_pending = true;
+	}
 
 	video_mode mode;
 	mode.x = win.w;
@@ -1323,7 +1333,7 @@ bool DeskStartColor(M68kRegisters *saved)
 		macbox_color.ret = 0;		// (DeskSnapshotNative may ask for another look)
 		macbox_color.done = 0;
 		printf("macbox: desktop %s at %u bpp: SetDepth result %d\n", macbox_color.color ? "color" : "grays",
-		       desk_depth, macbox_color.result);
+		       (unsigned)macbox_color.depth, macbox_color.result);
 		return false;
 	}
 	// Startup extensions can visit idle before Display Manager has
@@ -1340,7 +1350,11 @@ bool DeskStartColor(M68kRegisters *saved)
 	const uint32 base = ReadMacInt32(pixmap);
 	const uint16 bits = ReadMacInt16(pixmap + 32), color = ReadMacInt16(device + 20) & 1;
 	bool fix;
-	if (base == Host2MacAddr(desk_buf) && bits == desk_depth)
+	uint16 depth = desk_depth;
+	if (base == Host2MacAddr(desk_buf) && bits == desk_depth && desk_direct_bits) {
+		fix = true;			// the window's depth: go to the one it can draw directly at
+		depth = desk_direct_bits;
+	} else if (base == Host2MacAddr(desk_buf) && bits == desk_depth)
 		fix = desk_wants_color && !color;	// the window's depth, in Grays
 	else					// this monitor at a lower depth (its shadow screen)
 		fix = desk_wants_native && ShadowDepth() && bits == ShadowDepth() && base != Host2MacAddr(desk_buf);
@@ -1348,11 +1362,11 @@ bool DeskStartColor(M68kRegisters *saved)
 		desk_color_pending = false;
 		return false;
 	}
-	macbox_color.color = desk_wants_color || color;
+	macbox_color.color = depth == desk_depth && (desk_wants_color || color);
 	uint32 pc = (uint32)saved + 66; // EmulOpTrampoline, as for the close box
 	macbox_color.ret = ReadMacInt32(pc);
 	macbox_color.device = handle;
-	macbox_color.depth = desk_depth;
+	macbox_color.depth = depth;
 	WriteMacInt32(pc, (uint32)macbox_set_color);
 	return true;
 }

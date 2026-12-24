@@ -316,7 +316,12 @@ struct desk_window {
 	 * SE/30's is at 0x40): a client that keeps a shadow screen puts its
 	 * own there, so that it can draw directly. 0 otherwise. */
 	uint16_t fb_page_offset;
-	uint16_t reserved;
+	/* The Mac screen depth at which this window could draw directly on
+	 * the frame buffer when it is shown full screen, if that is not the
+	 * window's own: 1 for a screen-sized Mac on a 1-bit MONO01 frame
+	 * buffer with direct drawing allowed (docs/desktop.md "Direct
+	 * drawing"). 0 otherwise, and from an older desk. */
+	uint16_t direct_bits;
 };
 
 struct desk_error {

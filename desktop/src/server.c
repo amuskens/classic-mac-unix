@@ -1800,6 +1800,9 @@ static void new_window(Client *c, struct desk_new_window *m)
 	r.stride = stride;
 	r.size = size;
 	r.fb_page_offset = direct_page_offset();
+	if ((flags & DESK_WF_RAW) && !app && !zoom && w == screen.w && h == screen.h &&
+	    wm_direct_on && direct_fb_ok() && fb_bpp == 1)
+		r.direct_bits = 1;
 	int sent = send_msg(c, &r, sizeof r, fd);
 	close(fd);
 	/* desk_wait drops events before DESK_WINDOW. Send the initial guest
