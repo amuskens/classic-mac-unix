@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "finder.h"
 #include "finder_types.h"
+#include "appreg.h"
 #include "findindex.h"
 #include "controls.h"
 #include "route.h"
@@ -139,7 +140,7 @@ static int reserved(const char *p)
 static int application(const char *p, const MacInfo *mac)
 {
 	const char *ext = strrchr(p, '.');
-	return below(p, PROFILES) || (ext && !strcasecmp(ext, ".macapp")) ||
+	return below(p, PROFILES) || below(p, appreg_dir) || (ext && !strcasecmp(ext, ".macapp")) ||
 	       !memcmp(mac->type, "APPL", 4) || !memcmp(mac->type, "adrp", 4);
 }
 
@@ -159,7 +160,8 @@ static int resolve_app(char *p, MacInfo *mac, int *waiting)
 	}
 	if (ok) {
 		mac_index_scsi(target, st.st_dev);
-		ok = below(target, home) || below(target, NETWORK_DIR) || below(target, PROFILES) || mac_volume(st.st_dev);
+		ok = below(target, home) || below(target, NETWORK_DIR) || below(target, PROFILES) ||
+		     below(target, appreg_dir) || mac_volume(st.st_dev);
 	}
 	if (ok) {
 		mac_info(target, &st, &info);
@@ -292,7 +294,7 @@ static int add(View *v, const char *name, const char *target)
 	}
 	/* External HFS views fetch metadata after the names are visible. */
 	if (!v->catalog_dev &&
-	    (mac_volume(i->st.st_dev) || below(p, PROFILES) || below(p, share) || below(p, APPS) ||
+	    (mac_volume(i->st.st_dev) || below(p, PROFILES) || below(p, appreg_dir) || below(p, share) || below(p, APPS) ||
 	     below(p, home) || (v->sidecars && S_ISREG(i->st.st_mode)))) {
 		mac_info(p, &i->st, &i->mac);
 		if (i->mac.invisible && !v->hidden) {
@@ -566,6 +568,13 @@ static void scan(View *v)
 			volume_item(v, entry->d_name, path, B_NONE);
 		}
 		if (profiles) closedir(profiles);
+		/* Native applications (appreg.h) beside the MacBox profiles. */
+		char apps[APPREG_MAX][APPREG_NAME];
+		int napps = appreg_list(apps, APPREG_MAX, 0);
+		for (int k = 0; k < napps; k++) {
+			char path[FIND_PATH];
+			if (!find_join(path, appreg_dir, apps[k])) volume_item(v, apps[k], path, B_NONE);
+		}
 	}
 	/* Avoid probing two absent sidecars for every binary in /usr/bin. */
 	v->sidecars = !fstatat(dirfd(d), ".finf", &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode);
@@ -1519,6 +1528,8 @@ static int box_path(View *v, Item *i, char *path)
 		return 0;
 	if (below(path, PROFILES))
 		return 1;
+	if (below(path, appreg_dir))
+		return 0;
 	const char *ext = strrchr(path, '.');
 	if (ext && !strcasecmp(ext, ".macapp"))
 		return 1;
@@ -1552,6 +1563,17 @@ static void info(View *v, Item *i)
 		snprintf(v->prompt, sizeof v->prompt, "%s\n%s, unmounted\n%.126s", i->name, kind(i), i->shortcut);
 		return;
 	}
+	AppEntry a;
+	if (!path_of(v, i, path) && below(path, appreg_dir)) {
+		char opens[APPREG_OPENS * APPREG_TOKEN] = "";
+		int bad = appreg_get(base(path), &a);
+		for (int k = 0; !bad && k < a.nopen; k++)
+			snprintf(opens + strlen(opens), sizeof opens - strlen(opens), "%s%s", k ? " " : "", a.open[k]);
+		snprintf(v->prompt, sizeof v->prompt, "%.200s\nNative application\n%s%.120s\nOpens %.120s", i->name,
+		         bad ? "Not installed correctly: " : "Program ", bad ? strerror(errno) : a.exec,
+		         *opens ? opens : "no documents");
+		return;
+	}
 	if (i->mac.type[0] || i->mac.size) {
 		/* A profile's data is its text settings, not the application's. */
 		char where[FIND_PATH];
@@ -1568,6 +1590,31 @@ static void info(View *v, Item *i)
 		 "%s\n%s, %lld bytes    Mode %04o    Owner %u\nModified %s\n%.126s", i->name, kind(i),
 		 (long long)i->st.st_size, i->st.st_mode & 07777, (unsigned)i->st.st_uid, stamp, v->path);
 }
+/* Start a registered application (appreg.h) as this user, with one
+ * document or none. The entry is read again here: it names the program,
+ * and Finder runs nothing a document or a preference names. */
+static void native_launch(View *v, const char *name, const char *document)
+{
+	AppEntry a;
+	if (appreg_get(name, &a)) {
+		message(v, "This application is no longer installed.");
+		return;
+	}
+	if (document && !a.nopen) {
+		message(v, "This application does not open documents.");
+		return;
+	}
+	pid_t child = fork();
+	if (child < 0)
+		failure(v);
+	if (!child) {
+		close(conn.fd);
+		signal(SIGCHLD, SIG_DFL);
+		execl(a.exec, a.exec, document, (char *)NULL);
+		_exit(127);
+	}
+}
+
 static void import_with(View *v, const char *action, const char *path, const char *handler)
 {
 	pid_t child = fork();
@@ -1590,6 +1637,10 @@ static void import_item(View *v, const char *action, const char *path)
  * launcher or a Mac program (as handler_path resolves them). */
 static void open_with_app(View *v, const char *p, const char *target)
 {
+	if (below(target, appreg_dir)) {
+		native_launch(v, base(target), p);
+		return;
+	}
 	if (below(target, PROFILES) && below(p, share)) {
 		struct desk_open req = {.h = {DESK_OPEN, sizeof req, 0}};
 		if (strlen(p) >= sizeof req.path) {
@@ -1609,6 +1660,10 @@ static int app_path_ok(const char *path)
 	struct stat st;
 	MacInfo m = {0};
 	if (lstat(path, &st)) return 0;
+	if (below(path, appreg_dir)) {
+		AppEntry a;
+		return !appreg_get(base(path), &a) && a.nopen;
+	}
 	if (S_ISREG(st.st_mode) && !below(path, PROFILES)) mac_info(path, &st, &m);
 	int ok = below(path, PROFILES) ? document_profile(path, &st, m.creator)
 	                               : S_ISREG(st.st_mode) && (launcher(base(path)) || !memcmp(m.type, "APPL", 4));
@@ -1681,6 +1736,9 @@ static int open_document(View *v, const Item *i, const char *p)
 		}
 	}
 	if (!*id && simple_text(&type, p)) strcpy(id, "profile/SimpleText");
+	/* Then an installed application that declares it, before Finder's
+	 * Text Viewer and Get Info. */
+	if (!*id && !preview_file_kind(p, i->mac.type)) native_default(base(p), i->mac.type, id);
 	if (!*id) return 0;
 	char target[FIND_PATH];
 	MacInfo m = {0};
@@ -1760,6 +1818,10 @@ static void open_item(View *v, Item *i)
 	}
 	if (ext && !strcasecmp(ext, ".macapp")) {
 		import_item(v, "shortcut", p);
+		return;
+	}
+	if (below(p, appreg_dir)) {
+		native_launch(v, base(p), NULL);
 		return;
 	}
 	const char *app = below(p, PROFILES) ? base(p) : NULL;

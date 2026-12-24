@@ -1075,7 +1075,10 @@ Double-click **Everything** for Applications, Library, Network, System,
 Users and mounted local disks. Open a disk directly from this window
 or the desktop. Network opens the server browser. Connected SMB and
 AppleShare volumes also appear on the desktop. Applications opens
-`~/Mac/Applications` with the prepared MacBox profiles, Library opens
+`~/Mac/Applications` with the prepared MacBox profiles and the native
+applications installed in `/usr/share/desk/apps`
+([sdk.md](sdk.md#installing-an-application)), which the Dock and the
+Apple menu list too, Library opens
 `/usr/share`, System opens `/usr` and Users opens `/home`. The user account
 folder opens as Home. This is a Finder view. Linux paths and file permissions
 stay the same. Files on the desktop live in `~/Desktop`. The desktop and
@@ -1199,7 +1202,8 @@ Select a document and press **Command-I**. Choose **Open with** and
 Choose **Automatic** to clear that choice. Escape or Cancel leaves the
 previous choice in effect. The menu includes the native read-only Text
 Viewer, [Preview](preview.md) and [Expedition](expedition.md), installed
-Mac applications and application aliases in Applications.
+Mac applications and application aliases in Applications, and the
+installed native applications that declare the document's type.
 Some classic programs do not accept Open Documents Apple events.
 
 Finder stores choices in the user's `~/.finder-open` directory. A classic
@@ -1225,7 +1229,10 @@ Archives, disk images and applications retain their own launch actions.
   with CR line ends, which Expedition does not read, so it opens like other
   `TEXT` files. Other small files open in Text Viewer, which shows the
   first 16 KiB.
-  Finder never executes a Linux file as a document handler.
+  Finder never executes a Linux file as a document handler, except a
+  native application that root installed and that declares the document
+  ([sdk.md](sdk.md#installing-an-application)). Such an application
+  comes after Finder's own choices above and before Text Viewer.
 * Mac applications see files in **Mac** directly. A document from outside
   this share is copied with its forks into **Mac > Imports**. An unchanged
   source reopens its imported copy. Edits there stay local. Keep documents

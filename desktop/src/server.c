@@ -59,6 +59,7 @@
 #include "filedialog.h"
 #include "grants.h"
 #include "route.h"
+#include "appreg.h"
 #include "restrict.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
@@ -2628,6 +2629,18 @@ static pid_t spawn_argv(char *const argv[])
 	return pid;
 }
 
+/* The Apple menu's registered applications, as it last listed them. */
+static char native_apps[APPREG_MAX][APPREG_NAME];
+static int native_count;
+
+int plat_apps(char names[][32], int max)
+{
+	native_count = appreg_list(native_apps, APPREG_MAX, 1);
+	int n = native_count < max ? native_count : max;
+	memcpy(names, native_apps, n * sizeof native_apps[0]);
+	return n;
+}
+
 static pid_t spawn(const char *cmd)
 {
 	char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
@@ -3169,6 +3182,19 @@ void plat_command(int cmd)
 	case CMD_README:
 		spawn("desktext -t 'Read Me' /usr/share/desk/readme.txt");
 		break;
+	case CMD_NATIVE ... CMD_NATIVE + APPREG_MAX - 1: {
+		/* Check the entry again: it may have changed since the menu opened. */
+		AppEntry a;
+		const char *name = native_apps[cmd - CMD_NATIVE];
+		if (cmd - CMD_NATIVE >= native_count || appreg_get(name, &a)) {
+			wm_note("Applications", "This application is no longer installed.", 260, 62, -1, -1);
+			break;
+		}
+		char *argv[] = { a.exec, NULL };
+		spawn_argv(argv);
+		VLOG("started \"%s\" (%s)", a.name, a.exec);
+		break;
+	}
 	case CMD_MACOS: {
 		hide_boot_mac = 0; /* explicit request during boot */
 		/* the console Mac (macbox-start): the Mac window without a close
