@@ -1,0 +1,70 @@
+#!/bin/sh
+# Install the user's own Mac ROM as /etc/macbox/ROM (docs/universal-image.md,
+# "Beta images without a ROM"). Images built with NO_ROM=1 carry no ROM;
+# without one Linux and the desktop run, and Mac OS (MacBox) cannot start.
+#
+# Looks, in this order, for a file named "Mac ROM":
+#   1. on the real Mac's startup volume (/etc/macbox/bootvol): at its top,
+#      in its folder "Copland" or on its desktop (Copland Installer's
+#      Save ROM writes it there, docs/installer.md);
+#   2. in ~/Mac of the desktop's user (/etc/autologin), if that user is an
+#      administrator (group admin): the ROM serves every user's Macs.
+# /usr/sbin/macrom-import reads the file as an unprivileged user (libhfs on
+# a read-only descriptor for the volume, never a kernel mount), checks the
+# ROM's checksum and class, and installs classes A to C root-owned, 0444.
+# The outcome is in /run/copland/rom (state=installed, unusable, damaged,
+# absent, untrusted or error); the desktop words its "Mac OS cannot start"
+# note from it. Nothing is done once a ROM is installed, or on a boot whose
+# command line rcS does not trust. Never stops the boot.
+#
+# COPLAND_TEST_ROOT=DIR and MACROM_IMPORT=PROGRAM: paths below DIR and
+# another helper (macbox/romimport/test.sh, on the build host).
+T=${COPLAND_TEST_ROOT:-}
+rom=$T/etc/macbox/ROM
+[ -e "$rom" ] && exit 0
+helper=${MACROM_IMPORT:-/usr/sbin/macrom-import}
+[ -x "$helper" ] || exit 0
+status=$T/run/copland/rom
+mkdir -p -m 0755 "$T/run/copland" "$T/etc/macbox" 2>/dev/null
+rm -f "$status"
+say() { echo "  Mac ROM: $*"; }
+if [ -e "$T/run/cmdline-untrusted" ]; then
+    say "not looked for: this boot's kernel command line is not trusted (see above)"
+    echo state=untrusted > "$status"
+    exit 0
+fi
+found=
+# rc: 0 installed, 1 none there, 2 found but refused, 3 error, 4 present
+try() {
+    "$helper" --dest "$rom" --status "$status" "$@" | sed 's/^Mac ROM: /  Mac ROM: /'
+    rc=$(cat "$status" 2>/dev/null | sed -n 's/^state=//p')
+    case $rc in installed) exit 0;; '') ;; *) found=1;; esac
+}
+
+# 1. The Mac startup volume: make-hda.sh names it (/dev/sda3, or
+# /dev/copland-boot, which /init resolves to the root's sibling)
+bootvol=$(sed -n '1{s/[^A-Za-z0-9_/.-]//g;p;q;}' "$T/etc/macbox/bootvol" 2>/dev/null)
+if [ -n "$bootvol" ] && { [ -b "$bootvol" ] || { [ -n "$T" ] && [ -f "$T$bootvol" ]; }; }; then
+    [ -b "$bootvol" ] || bootvol=$T$bootvol
+    try hfs "$bootvol"
+fi
+
+# 2. ~/Mac of the desktop's user, an administrator
+user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' "$T/etc/autologin" 2>/dev/null)
+if [ -n "$user" ]; then
+    set -- $(awk -F: -v u="$user" '$1 == u && $3 > 0 && $3 < 65534 && $6 ~ /^\/home\/[a-z0-9_-]+$/ {
+        print $3, $4, $6; exit }' "$T/etc/passwd" 2>/dev/null)
+    if [ $# = 3 ] && awk -F: -v u="$user" -v g="$2" '$1 == "admin" {
+            if ($3 == g) ok = 1; n = split($4, m, ","); for (i = 1; i <= n; i++) if (m[i] == u) ok = 1 }
+            END { exit !ok }' "$T/etc/group" 2>/dev/null; then
+        try home "$1" "$2" "$T$3"
+    fi
+fi
+
+[ -n "$found" ] && exit 0
+echo state=absent > "$status"
+say "none found. Linux and the desktop run without it; Mac OS needs a copy of"
+say "your own Mac's ROM. On a Mac you own, save it with Copland Installer's"
+say "Save ROM as \"Mac ROM\" on the startup volume \"MacOS\" of this disk (hold"
+say "Shift while Mac OS starts to stay in Mac OS), then restart."
+exit 0

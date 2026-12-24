@@ -62,6 +62,7 @@
 #include "restrict.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
+#include "rom_note.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
@@ -3179,9 +3180,17 @@ void plat_command(int cmd)
 				mac = wm_wins[i];
 		if (mac) {
 			wm_select(mac);
-		} else if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
-			wm_note("Mac OS", "Mac OS cannot start: macbox or the Mac ROM "
-				"(/etc/macbox/ROM) is missing.", 280, 60, -1, -1);
+		} else if (access("/usr/bin/macbox", X_OK)) {
+			wm_note("Mac OS", "Mac OS cannot start: macbox is not installed.", 280, 60, -1, -1);
+		} else if (access("/etc/macbox/ROM", R_OK)) {
+			char st[256] = "";
+			FILE *f = fopen(ROM_NOTE_STATUS, "re");
+			if (f) {
+				size_t n = fread(st, 1, sizeof st - 1, f);
+				st[n] = 0;
+				fclose(f);
+			}
+			wm_note("Mac OS", rom_note_text(st), 360, 112, -1, -1);
 		} else
 			spawn("desk-macos");
 		break;

@@ -151,6 +151,9 @@ fetch "https://deb.debian.org/debian/pool/main/h/hfsutils/hfsutils_3.2.6.orig.ta
 echo "bc9d22d6d252b920ec9cdf18e00b7655a6189b3f34f42e58d5bb152957289840  $hfs_tar" | sha256sum -c -
 tar -C "$WORK" -xzf "$hfs_tar" hfsutils-3.2.6/libhfs
 bash "$SRC/macbox/folder/build.sh" "$WORK/hfsutils-3.2.6" "$OUT/rootfs-extra/usr/bin/macbox-folder"
+# The first-boot import of the user's own Mac ROM (rootfs/etc/init.d/S04macrom)
+mkdir -p "$OUT/rootfs-extra/usr/sbin"
+bash "$SRC/macbox/romimport/build.sh" "$WORK/hfsutils-3.2.6" "$OUT/rootfs-extra/usr/sbin/macrom-import"
 
 # macbox (Basilisk II core, native 68k): built in the volume, binary into rootfs
 if [ "${SKIP_MACBOX:-0}" != 1 ]; then
@@ -165,7 +168,12 @@ make -C "$SRC/desktop" OBJ="$WORK/desk-obj$obj_suffix" "${speed_flags[@]}" OUT="
 # print service (docs/printing.md): macprintd, and macprint as a link to it
 make -C "$SRC/print" OBJ="$WORK/print-obj$obj_suffix" "${speed_flags[@]}" OUT="$OUT/rootfs-extra/usr/bin" -j"$JOBS"
 # Mac ROM (not in git): images/quadra.rom -> /etc/macbox/ROM
-if [ -f "$SRC/images/quadra.rom" ]; then
+# NO_ROM=1 (an image that may leave the owner's hands, docs/universal-image.md
+# "Beta images without a ROM"): no ROM and nothing made from one. The user's
+# own ROM is installed at first boot (S04macrom). rootfs-extra outlives a
+# build, so a ROM from an earlier one is removed first.
+rm -f "$OUT/rootfs-extra/etc/macbox/ROM"
+if [ "${NO_ROM:-0}" != 1 ] && [ -f "$SRC/images/quadra.rom" ]; then
     mkdir -p "$OUT/rootfs-extra/etc/macbox"
     # A root-owned, read-only ROM lets each Mac map the same pages and
     # keep its patched bytes private.
@@ -208,8 +216,14 @@ fi
 if [ -d "$OUT/rootfs-extra" ]; then rsync -a "$OUT/rootfs-extra/" "$ROOT/"; fi
 # Optional, locally generated System 7 control bitmaps. Keep these out
 # of the binary and the source tree, just like the user-supplied ROM.
-if [ -f "$SRC/images/quadra.rom" ] && [ -f "$SRC/out/rom-check/widgets.bin" ]; then
+if [ "${NO_ROM:-0}" != 1 ] && [ -f "$SRC/images/quadra.rom" ] && [ -f "$SRC/out/rom-check/widgets.bin" ]; then
     install -D -m 644 "$SRC/out/rom-check/widgets.bin" "$ROOT/usr/share/desktop/widgets.bin"
+fi
+if [ "${NO_ROM:-0}" = 1 ]; then
+    for f in etc/macbox/ROM usr/share/desktop/widgets.bin; do
+        [ ! -e "$ROOT/$f" ] || { echo "NO_ROM=1, but the root has /$f" >&2; exit 1; }
+    done
+    echo "NO_ROM=1: the initramfs has no Mac ROM and no widgets.bin"
 fi
 # Owners and modes: root, except home folders; doas and passwd set-user-ID
 sh "$SRC/tools/accounts/rootfs-perms.sh" "$ROOT"

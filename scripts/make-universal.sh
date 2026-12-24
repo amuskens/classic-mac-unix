@@ -15,6 +15,11 @@
 #     --no-serial CARD leave console=ttyS0 off this card's command line
 #                      (repeatable; for a Duo that hangs in the early boot)
 #     --out DIR        default out/universal-image
+#     --no-rom         a card that may leave the owner's hands: no Mac ROM
+#                      and nothing made from one (the initramfs must come
+#                      from NO_ROM=1 scripts/build.sh), and Copland Installer
+#                      on the startup volume to save the user's own ROM
+#                      ("Beta images without a ROM" in docs/universal-image.md)
 #
 # Before it: scripts/build.sh (the default "portable" profile: one 68030 +
 # 68040 kernel, -m68030 userland) and the clean System 7.5.3 disks
@@ -29,7 +34,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 R=${RETRO68:-$HOME/repo/toolchain/Retro68-build/toolchain}
-cards=a out=out/universal-image overnight= remote_key= panic= noserial=,
+cards=a out=out/universal-image overnight= remote_key= panic= noserial=, no_rom=0
 while [ $# -gt 0 ]; do
     case $1 in
         --cards) cards=$2; shift 2;;
@@ -43,7 +48,8 @@ while [ $# -gt 0 ]; do
             panic=$2; shift 2;;
         --no-serial) noserial="$noserial$2,"; shift 2;;
         --out) out=$2; shift 2;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0;;
+        --no-rom) no_rom=1; shift;;
+        -h|--help) sed -n '2,33p' "$0"; exit 0;;
         *) echo "make-universal: unknown option $1" >&2; exit 1;;
     esac
 done
@@ -62,8 +68,11 @@ grep -qx CONFIG_M68030=y out/kernel.config && grep -qx CONFIG_M68040=y out/kerne
     echo "make-universal: out/ is not a portable (68030 + 68040) build; run scripts/build.sh" >&2; exit 1; }
 grep -qx CONFIG_ADB_PMU=y out/kernel.config ||
     echo "make-universal: WARNING: kernel without CONFIG_ADB_PMU: no keyboard or trackball on a Duo" >&2
-[ -f images/quadra.rom ] ||
+if [ "$no_rom" = 1 ]; then
+    echo "make-universal: --no-rom: no Mac ROM on the cards; each user installs their own at first boot"
+elif [ ! -f images/quadra.rom ]; then
     echo "make-universal: WARNING: no images/quadra.rom: the cards run the desktop without Mac OS" >&2
+fi
 
 work=$(mktemp -d "$PWD/out/universal.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -94,7 +103,13 @@ initrd_sum=$(cksum < out/initramfs.cpio.gz | cut -d' ' -f1)
 build_id="$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- . ':!out' 2>/dev/null || echo -dirty) $(date -u +%Y%m%dT%H%MZ) k$kernel_sum i$initrd_sum"
 echo "make-universal: build $build_id, cards ${card_list[*]}"
 
-unset CMDLINE RECORDED_CMDLINE PHOTOSHOP_MB OTBASE RAMSIZE SCREEN_SIZE
+unset CMDLINE RECORDED_CMDLINE PHOTOSHOP_MB OTBASE RAMSIZE SCREEN_SIZE NO_ROM MAC_INSTALLER
+if [ "$no_rom" = 1 ]; then
+    # The user saves their own Mac's ROM with Copland Installer's Save ROM
+    # (docs/installer.md); S04macrom installs it at the next boot
+    RETRO68=$R tools/installer/build.sh >/dev/null
+    export NO_ROM=1 MAC_INSTALLER=out/installer/CoplandInstaller.bin
+fi
 export BOOTLINUX="$work/BootLinux.bin" BOOT_UNIQUE=1 MAC_MINIMAL=0 MAC_ON_DEMAND=1
 export APPSET=minimal APPBASE=${APPBASE:-${COPLAND_SYSTEM753:-out/system753}/minimal.dsk}
 # The Duo's panel is 640x400, the IIcx's monitor is the owner's: leave
@@ -105,7 +120,7 @@ export SCREEN=none ROOT_MB=${ROOT_MB:-384} BUILD_ID="$build_id"
 [ -z "$remote_key" ] || export REMOTE_KEY="$remote_key"
 mkdir -p "$out"
 list=$out/cards.txt
-{ echo "# build $build_id"; printf '# card\troot\tsha256\tcommand line\n'; } > "$list.new"
+{ echo "# build $build_id"; [ "$no_rom" = 0 ] || echo "# no Mac ROM (--no-rom)"; printf '# card\troot\tsha256\tcommand line\n'; } > "$list.new"
 for c in "${card_list[@]}"; do
     img=$out/card-$c/HD00_512.hda
     mkdir -p "$out/card-$c"
