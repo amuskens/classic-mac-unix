@@ -47,6 +47,8 @@ kdmesg > "$tmp/now"
 if [ -s "$bootlog" ]; then cp "$bootlog" "$tmp/boot"; else cp "$tmp/now" "$tmp/boot"; fi
 # Lines from the boot log, else the current log (the same lines in both)
 klines() { grep -E "$1" "$tmp/boot" || grep -E "$1" "$tmp/now"; }
+# The same, indented, or "  (NONE)" when there are none
+kshow() { klines "$1" > "$tmp/k" && sed 's/^/  /' "$tmp/k" || echo "  ($2)"; }
 
 # Gestalt machine IDs (BI_MAC_MODEL), from Linux 6.18.68
 # arch/m68k/include/uapi/asm/bootinfo-mac.h with its "aka" names
@@ -132,12 +134,11 @@ summary() {
         fi
     fi
     echo "  -- the kernel's memory lines"
-    klines 'Ignoring memory chunk|Fix your bootloader|too many memory chunks|ignoring last|memory chunk at|mac_ram|RAM at 0 set|node +[0-9]+: \[mem|Initmem setup node|^(\[[ 0-9.]*\] )?Memory:' |
-        sed 's/^/  /' || echo "  (none found)"
+    kshow 'Ignoring memory chunk|Fix your bootloader|too many memory chunks|ignoring last|memory chunk at|mac_ram|RAM at 0 set|node +[0-9]+: \[mem|Initmem setup node|^(\[[ 0-9.]*\] )?Memory:' "none found"
     grep -E '^(MemTotal|MemFree|MemAvailable|Slab|SwapTotal):' $R/proc/meminfo 2>/dev/null | sed 's/^/  /'
 
     section "Screen"
-    klines 'macfb|Video: addr|Videological|fb[0-9]: ' | sed 's/^/  /' || echo "  (no macfb lines)"
+    kshow 'macfb|Video: addr|Videological|fb[0-9]: ' "no macfb lines"
     if klines 'no palette \(CLUT\) driver|no palette driver' > /dev/null; then
         echo "  Palette: none. Linux cannot set the colours (see the line above)."
     elif klines 'macfb' > /dev/null; then
@@ -160,7 +161,7 @@ summary() {
     else be="none found: no keyboard or mouse driver started"
     fi
     echo "  Backend: $be"
-    klines 'adb|ADB|Cuda|CUDA|Egret|PMU|pmu|IOP|iop:' | sed 's/^/  /' || echo "  (no ADB lines in the kernel log)"
+    kshow 'adb|ADB|Cuda|CUDA|Egret|PMU|pmu|IOP|iop:' "no ADB lines in the kernel log"
     if [ -r $R/proc/bus/input/devices ]; then
         sed -n 's/^N: Name=/  input: /p; s/^P: Phys=/    phys: /p' $R/proc/bus/input/devices
     fi

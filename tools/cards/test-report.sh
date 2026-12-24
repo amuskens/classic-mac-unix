@@ -134,6 +134,8 @@ check "no boots log" 'has $r "(no record yet)"'
 check "no Penguin clock" 'has $r "Penguin'"'"'s clock reading is not in the kernel log"'
 check "not a disk boot" 'has $r "(none: not a disk boot)"'
 check "no ADB backend" 'has $r "Backend: none found"'
+check "no memory lines" 'has $r "  (none found)"'
+check "no ADB lines" 'has $r "(no ADB lines in the kernel log)"'
 check "no build ID" 'has $r "(no build ID: not a card image)"'
 
 # Built-in parameters appended to Penguin's line
