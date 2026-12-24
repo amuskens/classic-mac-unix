@@ -12,7 +12,7 @@ available if a guest fails. This build targets 768 MiB and New World boot.
 The PM 7100 has a different boot path and hardware.
 
 The G4 runs PowerPC Linux. GRUB loads the kernel and initramfs into RAM.
-The live kernel build excludes internal disk drivers. Each window uses a
+Nothing mounts or writes to the Mac's own disks. Each window uses a
 new copy of its QCOW2 disk in /dev/shm. Closing the window discards the
 copy. Run one guest at a time. After closing the window use one of these
 commands in the Copland terminal or as mac over SSH.

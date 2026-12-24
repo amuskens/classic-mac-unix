@@ -23,6 +23,7 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
     fi
     cd "$KDIR"
     make -s allnoconfig KCONFIG_ALLCONFIG="$SRC/config/powerpc.fragment"
+    sh "$SRC/scripts/check-kernel-config.sh" "$SRC/config/powerpc.fragment" .config
     make -s -j"$JOBS" vmlinux
     cp .config "$OUT/kernel.config"
     powerpc-linux-gnu-strip -o "$OUT/vmlinux" vmlinux
