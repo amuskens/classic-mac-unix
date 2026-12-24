@@ -23,10 +23,11 @@ Linux's `firewire-ohci` and `firewire-sbp2` drivers show a FireWire disk as
 FireWire disk again. It must not be mounted in Linux; the card refuses it if
 it is. Its blocks must be 512 bytes, and it can be no larger than 2 TB.
 
-The G4 live CD's kernel has neither FireWire nor SCSI, on purpose: it
-cannot touch the machine's disks, and the packaging scripts check that. A
-kernel for this needs `FIREWIRE`, `FIREWIRE_OHCI`, `FIREWIRE_SBP2`, `SCSI`
-and `BLK_DEV_SD`, and a decision to relax that rule.
+The G4 kernel has the drivers for this from the branch `powerpc/all-drivers`
+on. Only root can open `/dev/sdX` there, and the desktop runs the Mac as
+`mac`, so root must first give that user the one disk, for example
+`chown mac /dev/sda`. Check that it is the FireWire disk: the Mac's own
+disks have the same kind of name.
 
 This passes on the disk, not the bus. Other FireWire devices (cameras,
 audio interfaces, scanners) do not reach the Mac.
