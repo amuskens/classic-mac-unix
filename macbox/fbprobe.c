@@ -250,51 +250,54 @@ static int is_68040(void)
 
 /* ---- timing ---- */
 
-static int passes = 7;
+static int passes = 5;
 
 enum { T_WRITE, T_READ, T_HOT, T_SAME, T_ALL, T_BLIND, T_MOVE16 };
 
-/* Runs test t once on base (video memory or RAM) and returns ns. a and b
- * are two RAM sources of the same shape; the destination holds a on entry
- * and on exit of every pass. */
-static double run_once(int t, volatile uint8_t *base, int st, const uint8_t *a, const uint8_t *b)
+/* One timed step of test t on base (video memory or RAM). a and b are
+ * two RAM sources of the same shape that differ in every longword. Steps
+ * alternate between them, so every step of sync-all, blind and write
+ * changes every longword, and sync-same never changes one. */
+static void step(int t, volatile uint8_t *base, int st, const uint8_t *a, const uint8_t *b,
+                 unsigned k)
 {
-	double t0, t1;
+	const uint8_t *src = (k & 1) ? a : b;
 	switch (t) {
-	case T_WRITE:
-		t0 = now_ns(); loop_write(base, st, 0x5a5aa5a5u); t1 = now_ns();
-		break;
-	case T_READ:
-		t0 = now_ns(); loop_read(base, st); t1 = now_ns();
-		break;
-	case T_HOT:
-		loop_read_hot(base);	/* fill the cache if it can be filled */
-		t0 = now_ns(); loop_read_hot(base); t1 = now_ns();
-		break;
-	case T_SAME:
-		loop_blind(a, base, st);
-		t0 = now_ns(); loop_sync(a, base, st); t1 = now_ns();
-		break;
-	case T_ALL:
-		loop_blind(a, base, st);
-		t0 = now_ns(); loop_sync(b, base, st); t1 = now_ns();
-		break;
-	case T_BLIND:
-		t0 = now_ns(); loop_blind(b, base, st); t1 = now_ns();
-		break;
-	case T_MOVE16:
-	default:
-		t0 = now_ns(); loop_move16(b, base, st); t1 = now_ns();
-		break;
+	case T_WRITE: loop_write(base, st, (k & 1) ? 0x5a5aa5a5u : 0xa5a55a5au); break;
+	case T_READ: loop_read(base, st); break;
+	case T_HOT: loop_read_hot(base); break;
+	case T_SAME: loop_sync(a, base, st); break;
+	case T_ALL: loop_sync(src, base, st); break;
+	case T_BLIND: loop_blind(src, base, st); break;
+	default: loop_move16(src, base, st); break;
 	}
-	return t1 - t0;
 }
+
+/* ns for one step: steps are repeated until a pass lasts at least
+ * min_pass_ns (the clock may tick only every 10 ms, as in QEMU), and the
+ * fastest of the passes counts. The destination holds a before and
+ * after each pass. */
+static double min_pass_ns = 50e6;
 
 static double best(int t, volatile uint8_t *base, int st, const uint8_t *a, const uint8_t *b)
 {
+	unsigned reps = 1;
 	double min = 0;
+	loop_blind(a, base, st);
+	step(t, base, st, a, b, 1);	/* warm up (fills the cache where it can) */
+	for (;;) {
+		double t0 = now_ns();
+		for (unsigned k = 0; k < reps; k++) step(t, base, st, a, b, k);
+		double ns = now_ns() - t0;
+		loop_blind(a, base, st);
+		if (ns >= min_pass_ns || reps >= (1u << 20)) break;
+		reps *= ns < min_pass_ns / 8 ? 8 : 2;
+	}
 	for (int i = 0; i < passes; i++) {
-		double ns = run_once(t, base, st, a, b);
+		double t0 = now_ns();
+		for (unsigned k = 0; k < reps; k++) step(t, base, st, a, b, k);
+		double ns = (now_ns() - t0) / reps;
+		loop_blind(a, base, st);
 		if (!i || ns < min) min = ns;
 	}
 	return min;
@@ -382,8 +385,12 @@ int main(int argc, char **argv)
 	for (size_t i = 0; i < region; i++) b[i] = a[i] ^ 0xa5;
 	memset(ram, 0, (size_t)rows * stride);
 
-	printf("fbprobe: %d rows of %d bytes from row %d, fastest of %d passes\n",
-	       rows, row_bytes, top, passes);
+	struct timespec res;
+	if (!clock_getres(CLOCK_MONOTONIC, &res) && res.tv_sec == 0 &&
+	    res.tv_nsec * 50.0 > min_pass_ns)
+		min_pass_ns = res.tv_nsec * 50.0;
+	printf("fbprobe: %d rows of %d bytes from row %d, fastest of %d passes of at least %.0f ms\n",
+	       rows, row_bytes, top, passes, min_pass_ns / 1e6);
 	printf("%-10s %12s %12s\n", "test", "video ns/lw", "RAM ns/lw");
 	static const char *names[] = { "write", "read", "read-hot", "sync-same",
 	                               "sync-all", "blind", "move16" };
