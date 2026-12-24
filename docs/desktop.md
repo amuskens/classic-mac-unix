@@ -1591,6 +1591,13 @@ version and driver compatible with the Mac. Raw MacBox volumes, CDs,
 multiple bootable partitions on a target and HFS+ are outside this check.
 Refresh repeats the checks on devices Linux has already discovered.
 
+On a Duo in a Duo Dock or MiniDock whose SCSI port is a chip in the dock,
+Linux registers the dock bus first, so the built-in bus is not `host0`.
+The panel finds the built-in bus by its platform name (`mac_scsi.0`)
+and does not list disks on the dock bus. PRAM records only a SCSI ID, so
+a built-in disk whose ID a dock disk also uses is not listed either.
+This was tested only against a fake sysfs tree, not on a docked Duo.
+
 Install the matching kernel with `CONFIG_NVRAM=y` and the desktop image.
 Only the active administrator's helper opens `/dev/nvram`. It rechecks the
 target and old preference, writes the four-byte startup record at 0x78,
