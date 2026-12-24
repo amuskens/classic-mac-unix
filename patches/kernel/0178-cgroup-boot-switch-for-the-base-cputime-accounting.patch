@@ -75,7 +75,15 @@ diff --git a/init/Kconfig b/init/Kconfig
 diff --git a/kernel/cgroup/rstat.c b/kernel/cgroup/rstat.c
 --- a/kernel/cgroup/rstat.c
 +++ b/kernel/cgroup/rstat.c
-@@ -628,6 +628,24 @@ static void cgroup_base_stat_cputime_account_end(struct cgroup *cgrp,
+@@ -2,6 +2,7 @@
+ #include "cgroup-internal.h"
+ 
+ #include <linux/cpumask.h>
++#include <linux/init.h>
+ #include <linux/sched/cputime.h>
+ 
+ #include <linux/bpf.h>
+@@ -628,6 +629,24 @@ static void cgroup_base_stat_cputime_account_end(struct cgroup *cgrp,
  	put_cpu_ptr(rstatbc);
  }
  

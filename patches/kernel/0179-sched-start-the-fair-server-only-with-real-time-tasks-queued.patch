@@ -69,12 +69,14 @@ diff --git a/kernel/sched/deadline.c b/kernel/sched/deadline.c
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
-@@ -7188,7 +7188,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+@@ -7188,7 +7188,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
  			h_nr_idle = 1;
  	}
  
 -	if (!rq_h_nr_queued && rq->cfs.h_nr_queued)
-+	if (!rq_h_nr_queued && rq->cfs.h_nr_queued && fair_server_wanted(rq))
++	/* fair_server=lazy: only beside a real-time or deadline task (sched.h) */
++	if (!rq_h_nr_queued && rq->cfs.h_nr_queued &&
++	    (!fair_server_lazy || rq->rt.rt_nr_running || rq->dl.dl_nr_running))
  		dl_server_start(&rq->fair_server);
  
  	/* At this point se is NULL and we are at root level*/
@@ -92,7 +94,7 @@ diff --git a/kernel/sched/rt.c b/kernel/sched/rt.c
 diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
 --- a/kernel/sched/sched.h
 +++ b/kernel/sched/sched.h
-@@ -423,6 +423,23 @@ static inline bool dl_server_active(struct sched_dl_entity *dl_se)
+@@ -423,6 +423,17 @@ static inline bool dl_server_active(struct sched_dl_entity *dl_se)
  	return dl_se->dl_server_active;
  }
  
@@ -105,12 +107,6 @@ diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
 + * fair_server=on starts it with the first fair task, as before.
 + */
 +extern bool fair_server_lazy;
-+
-+static inline bool fair_server_wanted(struct rq *rq)
-+{
-+	return !fair_server_lazy || rq->rt.rt_nr_running || rq->dl.dl_nr_running;
-+}
-+
 +extern void fair_server_kick(struct rq *rq);
 +
  #ifdef CONFIG_CGROUP_SCHED
