@@ -233,6 +233,10 @@ static Options resolve(Options o, Options defaults, int base, int floor, Partiti
  * at base..base+16 MB, so only a Mac larger than base reaches it; at
  * base + 14 MB the ROM (1 MB) and the PVSR area (64 KB) still fit. Below
  * base the Mac has ordinary pages, which it touches only where it writes.
+ * With the window at 0 (macbox_tt=16M@0, patches 0185/0186) that is
+ * 14 MB, all of it in the window. The kernel shows macbox_tt_size,
+ * because base 0 is a real window; a kernel without that line has a
+ * window only at a nonzero base.
  * MACBOX_TT=0 (exported by macbox-app and macbox-local from the kernel
  * command line or /run/macbox-switches) means macbox will not use the
  * window, so the Mac must get its ordinary size: with the window's 16 MB
@@ -245,15 +249,18 @@ static int tt_window_mb(void)
 	FILE *f = fopen("/proc/m68k_atc", "r");
 	if (!f)
 		return 0;
-	unsigned long base = 0;
+	unsigned long base = 0, size = ~0ul;
 	int owned = 1;
 	char line[96];
 	while (fgets(line, sizeof line, f)) {
 		sscanf(line, "macbox_tt_base %lx", &base);
+		sscanf(line, "macbox_tt_size %lu", &size);
 		sscanf(line, "macbox_tt_owned %d", &owned);
 	}
 	fclose(f);
-	if (!base || owned || base & 0xffffff || base > (100ul << 20))
+	if (size == ~0ul)
+		size = base ? 16ul << 20 : 0;
+	if (size != 16ul << 20 || owned || base & 0xffffff || base > (100ul << 20))
 		return 0;
 	return (int)(base >> 20) + 14;
 }
@@ -281,17 +288,23 @@ int box_resolve(int argc, char **argv)
 	Options o = resolve(app, defaults, mb, min_mb, p);
 	/* An application Mac on automatic size takes the free TT window, so
 	 * its partition (at the top of RAM) runs without ATC misses. Not the
-	 * installer's warm Mac (key 0), not a Mac given a size by hand. */
-	int tt = tt_window_mb();
-	if (o.ram && tt && !app.ram && !defaults.ram && p.minimum > 0 && o.ram < tt &&
-	    strcmp(argv[2], "i-0000000000000000"))
+	 * installer's warm Mac (key 0), not a Mac given a size by hand. The
+	 * third word "tt" says the size was set for the window: macbox-app
+	 * and macbox-local then export MACBOX_TT_LOW=1, without which macbox
+	 * leaves the window at 0 alone (any Mac of up to 14 MB would fit it,
+	 * and the first one started would take it). */
+	int tt = tt_window_mb(), for_tt = 0;
+	if (o.ram && tt && !app.ram && !defaults.ram && p.minimum > 0 && o.ram <= tt &&
+	    strcmp(argv[2], "i-0000000000000000")) {
 		o.ram = tt;
+		for_tt = 1;
+	}
 	if (!o.ram) {
 		fprintf(stderr, "MacBox needs at least %d MB including System 7. Check MacBox Settings.\n",
 			p.minimum + (min_mb == 2 ? 1 : 4));
 		return 1;
 	}
-	printf("%d %d\n", o.ram, o.depth);
+	printf(for_tt ? "%d %d tt\n" : "%d %d\n", o.ram, o.depth);
 	return 0;
 }
 /* desk box-finder UID KEY (root, macbox-local): "finder" when this

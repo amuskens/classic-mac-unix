@@ -517,26 +517,33 @@ static double atc_time(int op, char *base, const struct atc_layout *l, unsigned 
 }
 
 /* -T: map the whole MacBox TT window (patches/kernel/0102) at its base.
- * Returns the base, or NULL. The mapping cannot be split: unmap all 16 MB. */
+ * Returns the base, or MAP_FAILED: with macbox_tt=16M@0 (patches
+ * 0185/0186) the base is 0, a valid window at the NULL address. The
+ * mapping cannot be split: unmap all 16 MB. */
 #define TT_SIZE (16ul << 20)
 static char *tt_map(void)
 {
-	unsigned long base = 0x1000000, v;
+	unsigned long base = 0x1000000, b = 0, size = ~0ul, v;
 	char line[96], *p;
 	FILE *f = fopen("/proc/m68k_atc", "r");
 	int fd;
 
 	if (f) {
-		while (fgets(line, sizeof line, f))
-			if (sscanf(line, "macbox_tt_base %lx", &v) == 1 && v)
-				base = v;
+		while (fgets(line, sizeof line, f)) {
+			if (sscanf(line, "macbox_tt_base %lx", &v) == 1)
+				b = v;
+			if (sscanf(line, "macbox_tt_size %lu", &v) == 1)
+				size = v;	/* base 0 is a window: test the size */
+		}
 		fclose(f);
+		if (size == ~0ul ? b : size)
+			base = b;
 	}
 	fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
-		printf("tt      /dev/macbox-tt: %s (boot with macbox_tt=16M@16M, run as root)\n",
+		printf("tt      /dev/macbox-tt: %s (boot with macbox_tt=16M@16M or 16M@0, run as root)\n",
 		       strerror(errno));
-		return NULL;
+		return MAP_FAILED;
 	}
 	p = mmap((void *)base, TT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
 		 MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
@@ -544,7 +551,9 @@ static char *tt_map(void)
 	if (p == MAP_FAILED || (unsigned long)p != base) {
 		printf("tt      cannot map the window at %#lx: %s\n", base,
 		       p == MAP_FAILED ? strerror(errno) : "kernel chose another address");
-		return NULL;
+		if (p != MAP_FAILED)
+			munmap(p, TT_SIZE);
+		return MAP_FAILED;
 	}
 	printf("tt      MacBox TT window mapped at %#lx, 16 MB\n", base);
 	return p;
@@ -560,7 +569,7 @@ static int atc_curves(int use_c, int max_mb, int tt)
 	char *mem;
 	int op, s;
 
-	if (tt && !(mem = tt_map()))
+	if (tt && (mem = tt_map()) == MAP_FAILED)
 		return 1;
 	if (!tt)
 		mem = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -656,7 +665,7 @@ static int leak_check(unsigned long addr, int mb, int tt)
 	if (tt) {
 		char *w = tt_map();
 
-		if (!w)
+		if (w == MAP_FAILED)
 			return 2;
 		if (addr < (unsigned long)w || addr + len > (unsigned long)w + TT_SIZE) {
 			printf("leak    %d MB at %#lx is not inside the window at %p\n", mb, addr, (void *)w);

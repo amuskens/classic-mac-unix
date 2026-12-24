@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 24 Dec 2026 12:00:00 +0100
+Subject: [PATCH] m68k: mac: 040: MacBox TT window at physical 0
+
+With the kernel moved to physical 16 MB (patch 0185,
+"macbox_tt=16M@0"), physical 0-16 MB is RAM that Linux never took.
+/dev/macbox-tt (0102) now accepts base 0 in that case, so one MacBox
+of up to 14 MB (RAM + 1 MB ROM + 64 KB PVSR area <= 16 MB) has all of
+its RAM, low memory and system heap included, its ROM and the PVSR
+area under ITT0/DTT0, with no ATC miss at all.  TT value 0x00008020.
+
+ - Base 0 is accepted only when m68k_mac_kernel_moved; otherwise
+   "a window at 0 needs the kernel moved", off.  With the kernel moved,
+   any other base is refused (16 MB is where the kernel now lives).
+ - Nothing is reserved for base 0: the block is not Linux memory.
+ - The block is zeroed, and the caches pushed, at release and before
+   the first owner as before, but through a temporary cached kernel
+   mapping (__ioremap of physical 0, 16 MB, IOMAP_FULL_CACHING), since
+   phys_to_virt(0) is not in the linear map once the kernel moved.  If
+   that mapping cannot be made the mmap fails with ENOMEM rather than
+   hand out an unzeroed block.
+ - ",nopte" works as before.
+ - /proc/m68k_atc adds "macbox_tt_size <bytes>" (0 if no window) and
+   "kernel_moved <0|1>", because base 0 is falsy to readers that test
+   macbox_tt_base.  MacBox, desk and speedprobe now test the size.
+
+"m68k_ktt=wt" (0101) stays "not applicable" with the kernel moved.
+
+Tested on QEMU q800 only: tools/speed/tt-window-test.c passes at base 0
+(and under ",nopte"), and a 14 MB System 7.5.3 Mac boots to the Finder
+in the window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/arch/m68k/mac/macbox_tt.c b/arch/m68k/mac/macbox_tt.c
+index 83fb505..0bf4bc9 100644
+--- a/arch/m68k/mac/macbox_tt.c
++++ b/arch/m68k/mac/macbox_tt.c
+@@ -9,9 +9,13 @@
+  *
+  * Booted with "macbox_tt=16M@<base>" (base a nonzero multiple of 16 MB,
+  * inside RAM, clear of the kernel and the initrd), the kernel reserves
+- * that block at boot.  One process at a time, with CAP_SYS_RAWIO, may
+- * mmap it, MAP_SHARED, read/write/execute, at exactly <base>, all 16 MB.  While that process (any of its threads)
+- * runs, ITT0/DTT0 map user accesses to base..base+16 MB logical =
++ * that block at boot.  Base 0 ("macbox_tt=16M@0") needs the kernel moved
++ * to physical 16 MB by head.S (CONFIG_M68K_MAC_KERNEL_MOVE): physical
++ * 0-16 MB is then not Linux memory at all, and a Mac of up to 14 MB has
++ * all of its RAM, its ROM and the PVSR area in the window.
++ * One process at a time, with CAP_SYS_RAWIO, may mmap it, MAP_SHARED,
++ * read/write/execute, at exactly <base>, all 16 MB.  While that process
++ * (any of its threads) runs, ITT0/DTT0 map user accesses to base..base+16 MB logical =
+  * physical, copyback, so they never take an ATC miss.  Every other
+  * process runs with ITT0/DTT0 clear (switch_mm, activate_mm).
+  *
+@@ -61,6 +65,8 @@
+ 
+ #include <asm/bootinfo.h>
+ #include <asm/cacheflush.h>
++#include <asm/io.h>
++#include <asm/mac_kernel_move.h>
+ #include <asm/macbox_tt.h>
+ #include <asm/setup.h>
+ #include <asm/tlbflush.h>
+@@ -98,7 +104,8 @@ static int __init macbox_tt_setup(char *arg)
+ 		tt_nopte = true;
+ 		p += 6;
+ 	}
+-	if (*p || size != SZ_16M || !base || (base & (SZ_16M - 1)))
++	/* base 0 only works once head.S moved the kernel (macbox_tt_reserve) */
++	if (*p || size != SZ_16M || (base & (SZ_16M - 1)))
+ 		return -EINVAL;
+ 	tt_base = base;
+ 	tt_size = size;
+@@ -133,6 +140,27 @@ void __init macbox_tt_reserve(unsigned long rd_addr, unsigned long rd_size)
+ 		pr_info("macbox_tt: not applicable (needs a 68040 Mac)\n");
+ 		return;
+ 	}
++	/*
++	 * Base 0: head.S moved the kernel to 16 MB ("macbox_tt=16M@0", patch
++	 * 0185), and physical 0-16 MB is RAM that Linux never took: nothing
++	 * to reserve.  The initrd and the kernel lie above it (head.S checked).
++	 */
++	if (!tt_base) {
++		if (!mac_kernel_moved()) {
++			pr_info("macbox_tt: a window at 0 needs the kernel moved to 16 MB (see \"kernel not moved\"), off\n");
++			return;
++		}
++		if (rd_size && overlaps(tt_base, tt_size, rd_addr, rd_size)) {
++			pr_info("macbox_tt: 0 overlaps the initrd, off\n");
++			return;
++		}
++		goto reserved;
++	}
++	if (mac_kernel_moved()) {
++		pr_info("macbox_tt: the kernel moved for a window at 0; %#lx refused, off\n",
++			tt_base);
++		return;
++	}
+ 	for (i = 0; i < m68k_num_memory; i++)
+ 		if (tt_base >= m68k_memory[i].addr &&
+ 		    tt_base + tt_size <= m68k_memory[i].addr + m68k_memory[i].size)
+@@ -155,6 +183,7 @@ void __init macbox_tt_reserve(unsigned long rd_addr, unsigned long rd_size)
+ 		return;
+ 	}
+ 	memblock_reserve(tt_base, tt_size);
++reserved:
+ 	tt_reserved = true;
+ 	pr_info("macbox_tt: %luM at %#lx reserved for one MacBox (TT %08lx)%s\n",
+ 		tt_size >> 20, tt_base,
+@@ -172,18 +201,37 @@ static void tt_load(unsigned long v)
+ 		      : : "d" (v) : "memory");
+ }
+ 
+-/* zero the block through the kernel's mapping, then push the caches */
+-static void tt_zero(void)
++/*
++ * Zero the block, then push the caches.  Linux RAM goes through the
++ * kernel's linear mapping.  Physical 0-16 MB (base 0) is not Linux
++ * memory and not in that mapping (virtual 0 is physical 16 MB once the
++ * kernel moved), so it goes through a temporary cached kernel mapping.
++ * Returns false if that mapping cannot be made; the block then stays
++ * unclean and is not handed out.
++ */
++static bool tt_zero(void)
+ {
+ 	unsigned long off;
++	void *va = NULL;
+ 
++	if (!tt_base) {
++		va = (void __force *)__ioremap(tt_base, tt_size, IOMAP_FULL_CACHING);
++		if (!va) {
++			pr_warn("macbox_tt: cannot map 0-16M to zero it\n");
++			return false;
++		}
++	}
+ 	for (off = 0; off < tt_size; off += PAGE_SIZE) {
+-		clear_page(phys_to_virt(tt_base + off));
++		clear_page(va ? va + off : phys_to_virt(tt_base + off));
+ 		if (!(off & (SZ_1M - 1)))
+ 			cond_resched();
+ 	}
++	/* the 68040's caches are physically tagged: push by address */
+ 	__flush_cache_all();
++	if (va)
++		iounmap((void __iomem *)va);
+ 	tt_clean = true;
++	return true;
+ }
+ 
+ static void macbox_tt_vm_close(struct vm_area_struct *vma)
+@@ -262,8 +310,9 @@ static int macbox_tt_mmap(struct file *file, struct vm_area_struct *vma)
+ 		goto out;
+ 
+ 	/* never hand on a previous owner's data or instructions */
+-	if (!tt_clean)
+-		tt_zero();
++	err = -ENOMEM;
++	if (!tt_clean && !tt_zero())
++		goto out;
+ 
+ 	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP);
+ 	if (tt_nopte) {
+@@ -300,6 +349,9 @@ out:
+ void macbox_tt_show(struct seq_file *m)
+ {
+ 	seq_printf(m, "macbox_tt_base %#lx\n", tt_reserved ? tt_base : 0);
++	/* base 0 is a real window: readers test the size, not the base */
++	seq_printf(m, "macbox_tt_size %lu\n", tt_reserved ? tt_size : 0);
++	seq_printf(m, "kernel_moved %d\n", mac_kernel_moved() != 0);
+ 	seq_printf(m, "macbox_tt_owned %d\n", READ_ONCE(macbox_tt_owner) != NULL);
+ 	seq_printf(m, "macbox_tt_nopte %d\n", tt_nopte);
+ }

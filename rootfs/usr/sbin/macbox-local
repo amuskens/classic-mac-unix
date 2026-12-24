@@ -108,7 +108,14 @@ if [ -f /etc/macbox/nonap ]; then
 fi
 recipient=${7:-$key}
 case "$ram" in *[!0-9]*|'') fail "bad memory size";; esac
+# A hidden boot (--warm) never takes the TT window: its snapshot restores
+# without it, and it would hold the window from the next launch
+[ -z "$warmrun" ] || export MACBOX_TT=0
 settings=$(/usr/bin/desk box-resolve "$uid" "i-$key" "$ram" "${5:-0:0}") || fail "invalid MacBox settings"
+# "RAM DEPTH" or "RAM DEPTH tt": box-resolve sized this Mac for the TT
+# window; only then may macbox take a window at physical 0 (docs/quadra-mmu.md)
+unset MACBOX_TT_LOW
+case "$settings" in *" tt") settings=${settings% tt}; export MACBOX_TT_LOW=1;; esac
 ram=${settings% *}
 export MACBOX_DESKTOP_DEPTH=${settings#* }
 # System 7 may lack the CD extension. Present classic HFS volumes and
