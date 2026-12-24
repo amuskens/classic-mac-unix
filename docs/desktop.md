@@ -855,7 +855,9 @@ Native clients receive the physical depth separately in `DESK_WELCOME`.
 
 For 4- and 8-bit displays the server uses grayscale when fbdev reports it.
 Set `DESK_GRAYSCALE=1` in the server environment to request a gray ramp
-on indexed hardware. A fixed palette must already match the selected
+on indexed hardware. S05machine sets it for the grey PowerBook panels it
+knows, or for any screen with `copland.grays` on the kernel command line
+(docs/universal-image.md, "Desktop settings"). A fixed palette must already match the selected
 mode. Linux cannot reprogram it without a working CLUT driver.
 
 Packed displays and 8-bit grayscale use an indexed shadow buffer (171 KiB
