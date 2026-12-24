@@ -114,14 +114,17 @@ static void check_rgb555(void)
 		unsigned r = i >> 10, g = (i >> 5) & 31, b = i & 31;
 		uint32_t rgb = ((r * 255 / 31) << 16) | ((g * 255 / 31) << 8) | (b * 255 / 31);
 		assert(display_rgb555(0x1000000 | rgb) == i);
+		/* and wm.c's expansion of a stored RGB555 pixel */
+		assert(display_rgb555(wm_rgb555_to_rgb(i)) == i);
 	}
 	uint8_t indices[2][7] = {
 		{WM_DIRECT, WM_DIRECT, WM_DIRECT, WM_DIRECT, WM_DIRECT},
 		{C_WHITE, C_BLACK, WM_DIRECT, C_WHITE, WM_DIRECT}
 	};
-	const uint32_t rgb[2][5] = {
-		{0x1ff0000, 0x100ff00, 0x10000ff, 0x1000000, 0x1ffffff},
-		{0, 0, 0, 0x1ff0000, 0x1808080}
+	/* wm_rgb16: 0x8000 marks a direct pixel, so black is 0x8000 */
+	const uint16_t rgb[2][5] = {
+		{0xfc00, 0x83e0, 0x801f, 0x8000, 0xffff},
+		{0, 0, 0, 0xfc00, 0xc210}
 	};
 	uint32_t palette[256] = {0};
 	palette[C_WHITE] = display_rgb555(0xffffff);
@@ -144,6 +147,9 @@ static void check_rgb555(void)
 	indices[0][1] = WM_DIRECT;
 	display_present_rgb555(&s, rgb[0], palette, (uint8_t *)dst, sizeof dst[0], rect_make(1,0,1,1));
 	assert(!memcmp(dst, expected, sizeof dst));
+	/* No direct-colour window yet: no plane, every pixel by palette */
+	display_present_rgb555(&s, NULL, palette, (uint8_t *)dst, sizeof dst[0], rect_make(0,0,5,2));
+	assert(dst[0][0] == 0x1234 && dst[1][0] == 0x7fff && !dst[1][1] && dst[1][2] == 0x1234 && dst[0][5] == 0xa5a5);
 }
 
 static void check_damage(void)

@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <string.h>
 #include "wm.h"
+#include "display.h"
 #include "controls.h"
 #include "deskdirty.h"
 #include "sync_row.h"
@@ -904,21 +905,18 @@ static int app_contains(Win *w, int x, int y)
 	return 0;
 }
 
+int wm_truecolor;
 uint32_t *wm_rgb;
+uint16_t *wm_rgb16;
+static int direct_plane_failed;
 
 /* The same conversion for exposure and for polling shared Mac pixels.
  * Low-depth hardware uses the desktop color cube and neutral ramp. */
 static uint32_t direct_pixel(Win *w, const uint8_t *row, int i)
 {
-	uint32_t v;
 	if (w->flags & DESK_WF_RGB32)
-		v = ((const volatile uint32_t *)row)[i] & 0xffffff;
-	else {
-		unsigned c = ((const volatile uint16_t *)row)[i];
-		v = ((c & 0x7c00) << 9) | ((c & 0x3e0) << 6) | ((c & 31) << 3);
-		v |= (v >> 5) & 0x070707;
-	}
-	return v;
+		return ((const volatile uint32_t *)row)[i] & 0xffffff;
+	return wm_rgb555_to_rgb(((const volatile uint16_t *)row)[i]);
 }
 static uint8_t indexed_color(uint32_t v)
 {
@@ -933,12 +931,61 @@ static uint8_t indexed_color(uint32_t v)
 	}
 	return k;
 }
+
+/* A screen-sized plane costs 2 or 4 bytes a pixel (3.9 MB at 1152x870 in
+ * Millions), which an 8-20 MB Mac misses while no Mac draws in direct
+ * colour. Without the memory, direct windows use the colour cube. */
+static int direct_plane(void)
+{
+	if (wm_rgb || wm_rgb16) return 1;
+	if (!wm_truecolor || direct_plane_failed || !wm_screen) return 0;
+	size_t n = (size_t)wm_screen->w * wm_screen->h;
+	if (wm_truecolor == 16) wm_rgb16 = calloc(n, sizeof *wm_rgb16);
+	else wm_rgb = calloc(n, sizeof *wm_rgb);
+	if (wm_rgb || wm_rgb16) return 1;
+	direct_plane_failed = 1;
+	fprintf(stderr, "desk: no memory for direct colour (%zu KB): using 256 colours\n",
+	        n * (wm_truecolor == 16 ? 2 : 4) / 1024);
+	return 0;
+}
+
+/* After the last direct-colour window has gone and been painted over. */
+static void direct_plane_release(void)
+{
+	if (!wm_truecolor) return;	/* (tests set wm_rgb themselves) */
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) return;
+	free(wm_rgb);
+	free(wm_rgb16);
+	wm_rgb = NULL;
+	wm_rgb16 = NULL;
+	direct_plane_failed = 0;
+}
+
 static int direct_row(Win *w, int y, int x0, int x1)
 {
 	const uint8_t *row = w->buf + (y - image_top(w)) * w->stride;
 	uint8_t *dst = wm_screen->pix + y * wm_screen->stride;
-	uint32_t *rgb = wm_rgb ? wm_rgb + y * wm_screen->w : NULL;
 	int changed = 0;
+	direct_plane();
+	if (wm_rgb16) {
+		/* RGB555 kept as it is: a 16-bit Mac's pixels reach a 16-bit
+		 * screen unchanged (test_display) */
+		uint16_t *rgb = wm_rgb16 + y * wm_screen->w;
+		int rgb32 = w->flags & DESK_WF_RGB32;
+		for (int x = x0; x < x1; x++) {
+			int i = x - w->content.x0;
+			uint16_t v = 0x8000 | (rgb32 ? display_rgb555(((const volatile uint32_t *)row)[i])
+			                             : ((const volatile uint16_t *)row)[i] & 0x7fff);
+			if (rgb[x] == v && dst[x] == WM_DIRECT)
+				continue;
+			rgb[x] = v;
+			dst[x] = WM_DIRECT;
+			changed = 1;
+		}
+		return changed;
+	}
+	uint32_t *rgb = wm_rgb ? wm_rgb + y * wm_screen->w : NULL;
 	for (int x = x0; x < x1; x++) {
 		int i = x - w->content.x0;
 		uint32_t v = direct_pixel(w, row, i);
@@ -1343,6 +1390,9 @@ static void clear_direct(Rect r)
 	if (wm_rgb)
 		for (int y = r.y0; y < r.y1; y++)
 			memset(wm_rgb + y * wm_screen->w + r.x0, 0, (r.x1 - r.x0) * sizeof *wm_rgb);
+	if (wm_rgb16)
+		for (int y = r.y0; y < r.y1; y++)
+			memset(wm_rgb16 + y * wm_screen->w + r.x0, 0, (r.x1 - r.x0) * sizeof *wm_rgb16);
 }
 
 static void draw_piece(Piece *p, Rect clip, Dock *dock)
@@ -2076,10 +2126,12 @@ void wm_destroy(Win *w)
 		send_simple(wm_front(), DESK_EV_ACTIVATE);
 	}
 	if (!rect_empty(w->origin)) motion_start(closing, w->origin, 0);
+	int direct = w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32);
 	free(w);
 	update_cursor_visibility();
 	appmenu_update();
 	if (redraw) wm_redraw_all();
+	if (direct && !overview) direct_plane_release();
 }
 
 void wm_select(Win *w)
@@ -2870,8 +2922,8 @@ static uint8_t edge_color(uint8_t index, int x, int y, int kind)
 	if (kind == OK_DOT) return ((x+y) & 1) ? C_WHITE : C_BLACK;
 	if (kind == OK_SOLID) return gfx_screen_bits > 1 && gfx_platinum ? C_HILITE : C_BLACK;
 	if (kind != OK_ZOOM) return badge_color(kind, x, y);
-	if (index == WM_DIRECT && wm_rgb) {
-		uint32_t rgb = wm_rgb[y * wm_screen->w + x];
+	if (index == WM_DIRECT) {
+		uint32_t rgb = wm_direct_rgb((size_t)y * wm_screen->w + x);
 		if (rgb) return (rgb & 0x8000) ? C_BLACK : C_WHITE;
 	}
 	return desk_palette[index][1] >= 128 ? C_BLACK : C_WHITE;
@@ -4088,10 +4140,12 @@ static void magnify(void)
 	for (int j = 0; j < h; j++) {
 		uint8_t *row = sample + j*w;
 		memcpy(row, wm_screen->pix + (y+j)*wm_screen->stride + x, w);
-		if (wm_rgb) {
-			uint32_t *rgb = wm_rgb + (y+j)*wm_screen->w + x;
-			for (int i = 0; i < w; i++)
-				if (row[i] == WM_DIRECT && rgb[i]) row[i] = indexed_color(rgb[i] & 0xffffff);
+		if (wm_rgb || wm_rgb16) {
+			size_t pos = (size_t)(y+j)*wm_screen->w + x;
+			for (int i = 0; i < w; i++) {
+				uint32_t rgb = row[i] == WM_DIRECT ? wm_direct_rgb(pos + i) : 0;
+				if (rgb) row[i] = indexed_color(rgb & 0xffffff);
+			}
 		}
 	}
 	clear_direct(screen_rect());

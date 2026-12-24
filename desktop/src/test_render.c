@@ -3141,6 +3141,36 @@ int main(int argc, char **argv)
 		wm_rgb = NULL;
 	}
 
+	/* A true-colour screen (wm_truecolor): the direct-colour plane exists
+	 * only while a direct-colour window does, at 2 bytes a pixel at 16 bpp,
+	 * and a 16-bit Mac's pixels are kept as they are. */
+	for (int depth = 16; depth <= 32; depth += 16)
+		for (int bytes = 2; bytes <= 4; bytes += 2) {
+			uint32_t buf[64 * 64] = {0};
+			int flags = DESK_WF_RAW | DESK_WF_POLL | (bytes == 2 ? DESK_WF_RGB16 : DESK_WF_RGB32);
+			int offset = 8*64 + 12;
+			if (bytes == 2) ((uint16_t *)buf)[offset] = 0x7c00;
+			else buf[offset] = 0xffff0000;
+			wm_truecolor = depth;
+			wm_redraw_all();
+			CHECK(!wm_rgb && !wm_rgb16, "no direct-colour plane without a direct window");
+			Win *rgb = wm_create(60, 64, 150, 100, "Color", flags, (uint8_t *)buf, 64*bytes, NULL, WK_CLIENT);
+			wm_redraw_all();
+			int pos = (rgb->content.y0 + 8)*W + rgb->content.x0 + 12;
+			CHECK(depth == 16 ? wm_rgb16 && !wm_rgb && wm_rgb16[pos] == 0xfc00
+			                  : wm_rgb && !wm_rgb16 && wm_rgb[pos] == 0x1ff0000,
+			      "plane allocated at the screen's depth");
+			CHECK(pix[pos] == WM_DIRECT && wm_direct_rgb(pos) == 0x1ff0000, "direct red read back");
+			Win *other = wm_create(60, 64, 300, 100, "Second", flags, (uint8_t *)buf, 64*bytes, NULL, WK_CLIENT);
+			wm_destroy(rgb);
+			CHECK(wm_rgb || wm_rgb16, "plane kept while a direct window remains");
+			wm_destroy(other);
+			CHECK(!wm_rgb && !wm_rgb16, "plane freed with the last direct window");
+			wm_truecolor = 0;
+		}
+	wm_redraw_all();
+	check_consistent("true-colour plane released");
+
 	/* Spaces share the desktop and retain individual window focus. */
 	uint8_t *deskbuf = calloc(W, H);
 	Win *desk = wm_create(W, H-20, 0, 20, "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER,
