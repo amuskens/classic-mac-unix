@@ -393,8 +393,12 @@ desk also keeps the code that draws the screen in memory: `display.c`,
 markers and locked with `mlock()` at start, within a budget of 1/64 of
 the memory Linux has and at most 256 K (`src/pin.h`). Without swap, the
 kernel otherwise drops code that has not run for a while when memory is
-short, and a minimise after a long time in a full-screen Mac read it
-back from the disk in the middle of its repaint. The pages are shared
+short, and a minimise after a long time in a full-screen Mac would read
+it back from the disk in the middle of its repaint. On the Snow SE/30
+bench that did not happen: the pages read back at a minimise were the
+Finder's and libc's, none in the locked range, so there the pin costs
+its memory and saves nothing
+([figures](performance-030.md#the-minimised-start)). The pages are shared
 with every client, which run the same file. `/etc/desk/no-pin` or
 `DESK_NO_PIN` turns it off; desk logs what it locked (`pin:` in
 `/run/desk/desk.log`).
