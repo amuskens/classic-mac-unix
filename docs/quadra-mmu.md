@@ -261,8 +261,8 @@ Kernel, patch 0185 (`head.S`, option `M68K_MAC_KERNEL_MOVE`):
 - It moves only when all of these hold: a Mac with a 68040; the first
   memory chunk starts at 0 and has at least 32 MB, and no other starts
   below 16 MB; the image starts at physical 0 and, with the bootinfo
-  behind `_end`, ends below 16 MB; no initrd, or one at or above 16 MB +
-  the copied length + 1 MB.
+  behind `_end`, ends below 16 MB; no initrd (no `BI_RAMDISK` record, or
+  one of size 0), or one at or above 16 MB + the copied length + 1 MB.
 - With the MMU off and interrupts masked it copies 0 to the end of the
   bootinfo up by 16 MB, pushes the caches, moves the stack and jumps into
   the copy, which rewrites the first chunk to start at 16 MB. The initial

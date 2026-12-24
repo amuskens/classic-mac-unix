@@ -21,8 +21,9 @@ serial port or any mapping is set up.  It checks first:
    and no other chunk starts below 16 MB;
  - the image starts at physical 0, and the image plus the bootinfo
    behind _end end below 16 MB, so the copy cannot overlap;
- - no initrd, or one at or above 16 MB + the copied length + 1 MB
-   (room for the page tables head.S allocates behind the bootinfo).
+ - no initrd (no BI_RAMDISK record, or one of size 0), or one at or
+   above 16 MB + the copied length + 1 MB (room for the page tables
+   head.S allocates behind the bootinfo).
 
 Then, interrupts already masked and the MMU off, it copies physical
 0.._end+bootinfo to +16 MB with a move.l loop, pushes the caches, adds
@@ -217,7 +218,7 @@ index f686f55..748af2b 100644
  /*
     If running on an Atari, determine the I/O base of the
     serial port and test if we are running on a Medusa or Hades.
-@@ -1545,6 +1601,148 @@ func_start	get_bi_record,%d1
+@@ -1545,6 +1601,150 @@ func_start	get_bi_record,%d1
  4:
  func_return	get_bi_record
  
@@ -307,6 +308,8 @@ index f686f55..748af2b 100644
 +	get_bi_record	BI_RAMDISK
 +	tstl	%d0
 +	jmi	6f
++	tstl	%a0@(4)				/* size 0: a record without an initrd */
++	jeq	6f
 +	movel	%d1,%d3
 +	addl	#KMOVE_OFFSET+KMOVE_MARGIN,%d3
 +	moveq	#KMOVE_INITRD,%d0
@@ -366,7 +369,7 @@ index f686f55..748af2b 100644
  
  /*
   *	MMU Initialization Begins Here
-@@ -3870,6 +4068,12 @@ __FINIT
+@@ -3870,6 +4070,12 @@ __FINIT
  
  availmem:
  	.long	0
