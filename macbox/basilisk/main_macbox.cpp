@@ -29,6 +29,7 @@
 #include "tick_clock.h"
 #include "wait_pace.h"
 #include "fpe_frame.h"
+#include "buserr_frame.h"
 #include "host_fpu.h"
 #include "fast_tp.h"
 #include "desk_busy.h"
@@ -1760,8 +1761,9 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 // Not when the fault is in the system error code itself (low memory $BFF
 // bit 7), when the vector or stack is unusable, or when the same pc keeps
 // faulting: then macbox ends with the report below, as before.
-static bool mac_bus_error(greg_t *g, uint32 addr)
+static bool mac_bus_error(ucontext_t *uc, uint32 addr)
 {
+	greg_t *g = uc->uc_mcontext.gregs;
 	uint32 pc = g[R_PC];
 	uint32 handler = ReadMacInt32(0x08);
 	uint32 a7 = g[R_A7];
@@ -1799,6 +1801,12 @@ static bool mac_bus_error(greg_t *g, uint32 addr)
 	g[R_A7] = a7;
 	EmulatedSR |= 0x2000;		// supervisor
 	g[R_PC] = handler;
+	// 68020/030: Linux would return through the saved format $A/$B frame,
+	// which reruns the faulting data cycle instead of starting at the
+	// handler. Return with format 0, as Linux does to enter a signal
+	// handler (buserr_frame.h).
+	uc->__glibc_reserved1[mac_format_slot] =
+		macbox_buserr_formatvec(uc->__glibc_reserved1[mac_format_slot], CPUType);
 	if (++count <= 20) {
 		char buf[160];
 		int n = snprintf(buf, sizeof buf, "macbox: bus error at pc %08x, address %08x -> Mac exception vector 08 (%08x)\n",
@@ -1812,8 +1820,9 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 {
 	greg_t *g = GREGS(uc);
 	uint32 pc = g[R_PC];
-	// a fault (not kill -SEGV) in Mac code: Mac OS handles it as a bus error
-	if (si->si_code > 0 && mac_bus_error(g, (uint32)si->si_addr))
+	// a fault (not kill -SEGV) in Mac code, or a bus error from a NuBus
+	// passthrough card: Mac OS handles it as a bus error
+	if (si->si_code > 0 && mac_bus_error((ucontext_t *)uc, (uint32)si->si_addr))
 		return;
 	char buf[512];
 	int n = snprintf(buf, sizeof buf,
