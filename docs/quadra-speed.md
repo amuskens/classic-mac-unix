@@ -875,7 +875,7 @@ one-session plan for the Quadra is in
 | `remote-ssh-watch` (disks with Remote Access) | every 10 s: `pidof`, `stat`, `grep`, subshells | parked while desk's server listens; builtins only ([remote access](remote-access.md#cost)) | `/etc/remote/no-park`, `REMOTE_SSH_PARK=0` |
 | `macprintd` | every second | only for a deadline ([printing](printing.md#the-service)) | `/etc/macprint/tick`, `macprintd -t` |
 | desk's quiet hint | none | `/run/desk/quiet` while a Mac is the active window or runs behind the bare desktop; held 3 s through an overview, panel or animation; cleared at once for another application; remade if removed | `/etc/desk/no-quiet-hint`, `DESK_NO_QUIET_HINT`; `/etc/desk/quiet-hint-front-only` or `DESK_QUIET_HOLD_MS=0` for the first version (active Mac only, no hold) |
-| Finder idle checks | every 1.5 s | every 6 s under the hint, at once after it | `DESK_FINDER_QUIET_MS=1500` |
+| Finder idle checks | every 1.5 s | every 30 s under the hint (6 s without inotify), at once when it goes ([background wakes](background-wakes.md)) | `DESK_FINDER_QUIET_MS=1500`; `DESK_FINDER_QUIET_MS=6000` or `/etc/desk/no-quiet-wakes` for the first version |
 | BlueSCSI Wi-Fi idle reads | 250 ms ceiling, 1 s on standby, status every 3 s | 1 s and 10 s under the hint, a standby spare's status every 10 s ([networking](networking.md#idle-polling)) | `BLUESCSI_WIFI_QUIET_MS=0`; `BLUESCSI_WIFI_QUIET_STANDBY_MS=5000` for the first version |
 
 On the Quadra 610 (overnight 2026-12-22) the hint made by hand halved

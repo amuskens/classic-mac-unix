@@ -1166,6 +1166,21 @@ void *slirp_receive_func(void *arg)
 	const int in_fd = slirp_input_fds[0];
 	bool dns_known = slirp_update_dns();
 	time_t next_dns_try = 0;
+	time_t last_dns_try = 0;
+	// macbox: slirp_select_fill() returns -1 only when slirp has no timer
+	// to run (no TCP socket, no IP fragment, no UDP socket that expires).
+	// Then every event reaches select() through a descriptor (a frame from
+	// the Mac on in_fd, the AppleTalk tap, which is opened before this
+	// thread starts, a socket), so the select needs no timeout once the
+	// host's DNS server is known. Until then (and a Mac without a network
+	// never has one) it sleeps until the next retry: every 30 s, or at once
+	// when the Mac sends a frame, at most every 2 s. Each wake once a
+	// second cost a busy 16 MHz Mac about 0.4% of its time
+	// (docs/background-wakes.md). MACBOX_SLIRP_IDLE_WAKE=1 or
+	// /etc/macbox/no-quiet-wakes keeps the old wake once a second and the
+	// retry every 5 s.
+	const char *iw = getenv("MACBOX_SLIRP_IDLE_WAKE");
+	const bool idle_wake = (iw && strcmp(iw, "0")) || access("/etc/macbox/no-quiet-wakes", F_OK) == 0;
 
 	for (;;) {
 		fd_set rfds, wfds, xfds;
@@ -1183,12 +1198,17 @@ void *slirp_receive_func(void *arg)
 			if (at_fd > nfds)
 				nfds = at_fd;
 		}
-		if (timeout < 0)		// nothing pending: wake once a second at most
+		bool untimed = timeout < 0 && !idle_wake;
+		if (untimed && !dns_known) {	// until the next DNS retry
+			time_t now = time(NULL);
+			timeout = next_dns_try > now ? (int)(next_dns_try - now) * 1000000 : 0;
+			untimed = false;
+		} else if (timeout < 0)		// nothing pending: wake once a second at most
 			timeout = 1000000;
 		struct timeval tv;
 		tv.tv_sec = timeout / 1000000;
 		tv.tv_usec = timeout % 1000000;
-		int n = select(nfds + 1, &rfds, &wfds, &xfds, &tv);
+		int n = select(nfds + 1, &rfds, &wfds, &xfds, untimed ? NULL : &tv);
 		if (n < 0) {
 			FD_ZERO(&rfds);
 			FD_ZERO(&wfds);
@@ -1227,12 +1247,16 @@ void *slirp_receive_func(void *arg)
 		}
 
 		// No host resolver at start-up (DHCP still running)? Retry.
-		if (!dns_known && time(NULL) >= next_dns_try) {
-			dns_known = slirp_update_dns();
-			if (dns_known)
-				printf("macbox: ether: host DNS server found, Mac DNS 10.0.2.3 forwards to it\n");
-			else
-				next_dns_try = time(NULL) + 5;
+		if (!dns_known) {
+			time_t now = time(NULL);
+			if (now >= next_dns_try || (from_mac && !idle_wake && now >= last_dns_try + 2)) {
+				last_dns_try = now;
+				dns_known = slirp_update_dns();
+				if (dns_known)
+					printf("macbox: ether: host DNS server found, Mac DNS 10.0.2.3 forwards to it\n");
+				else
+					next_dns_try = now + (idle_wake ? 5 : 30);
+			}
 		}
 
 		pthread_testcancel();

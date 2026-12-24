@@ -3256,18 +3256,31 @@ static void idle_checks(void)
  * active window, the idle checks run every FINDER_QUIET_MS instead of
  * every 1.5 s. Each costs about 11 ms on a 16 MHz 68030, where a Mac
  * computing in front gained about 8% without them. The first event that
- * arrives once the hint has gone runs them at once. DESK_FINDER_QUIET_MS
- * (1500 to 60000) sets the interval; 1500 ignores the hint. */
+ * arrives once the hint has gone runs them at once, and so does the hint's
+ * removal itself, which inotify reports (quiet_watch): then nothing waits
+ * for the interval, which is 30 s (6 s without the watch; each wake of the
+ * Finder took about 0.3% of a busy Mac's time, docs/background-wakes.md).
+ * DESK_FINDER_QUIET_MS (1500 to 60000) sets the interval; 1500 ignores the
+ * hint; /etc/desk/no-quiet-wakes keeps 6 s. */
 #define FINDER_IDLE_MS 1500
 static int finder_quiet_ms(void)
 {
 	static int ms = -1;
 	if (ms < 0) {
+		int dflt = quiet_wd >= 0 && access("/etc/desk/no-quiet-wakes", F_OK) ? 30000 : 6000;
 		const char *s = getenv("DESK_FINDER_QUIET_MS");
-		long n = s ? strtol(s, NULL, 10) : 6000;
-		ms = n >= FINDER_IDLE_MS && n <= 60000 ? (int)n : 6000;
+		long n = s ? strtol(s, NULL, 10) : dflt;
+		ms = n >= FINDER_IDLE_MS && n <= 60000 ? (int)n : dflt;
 	}
 	return ms;
+}
+/* Learn of the quiet hint's removal (index_event reads the events). */
+static void quiet_watch(void)
+{
+#ifdef __linux__
+	if (ix_watch >= 0)
+		quiet_wd = inotify_add_watch(ix_watch, "/run/desk", IN_DELETE | IN_MOVED_FROM);
+#endif
 }
 static int finder_quiet(void)
 {
@@ -3332,6 +3345,7 @@ int desk_finder_main(void)
 	refresh_pins();
 	recent_update();
 	index_init();
+	quiet_watch();
 	struct desk_event e;
 	catalog_delay = mac_progress() ? 100 : 0;
 	int idle_ms = 0, quiet = 0;
@@ -3352,11 +3366,12 @@ int desk_finder_main(void)
 		if (rc < 0)
 			break;
 		/* Back from a Mac: catch up on what the quiet interval let wait. */
-		if (rc > 0 && quiet && !finder_quiet()) {
+		if ((rc > 0 || quiet_gone) && quiet && !finder_quiet()) {
 			quiet = 0;
 			idle_ms = 0;
 			idle_checks();
 		}
+		quiet_gone = 0;
 		if (rc == 2 || (!rc && timeout < 100 && !catalog_delay && network.fd < 0 && job.fd < 0))
 			continue;	/* search work only */
 		if (!rc) {
