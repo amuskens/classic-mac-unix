@@ -31,8 +31,9 @@
  * SIGINT, SIGTERM, SIGBUS and SIGSEGV.  QEMU ignores the 68040 cache mode, so
  * its figures say nothing about a real Quadra.
  *
- *   fbprobe [-f /dev/fb0] [-r ROWS] [-p PASSES] [-m MODE] [-M] [-H SECONDS]
+ *   fbprobe [-f /dev/fb0] [-r ROWS] [-p PASSES] [-t MS] [-m MODE] [-M] [-H SECONDS]
  *
+ * -t sets the shortest pass (default 50 ms, or 50 ticks of a coarser clock).
  * -m names the mode when the boot line cannot be read (dmesg cleared).
  * -H only maps the frame buffer, makes it read-only and writable again
  * with mprotect() (the kernel must keep the cache mode), reads it and
@@ -309,15 +310,15 @@ static double best(int t, volatile uint8_t *base, int st, const uint8_t *a, cons
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: fbprobe [-f /dev/fb0] [-r ROWS] [-p PASSES] [-m MODE] [-M] [-H SECONDS]\n");
+	fprintf(stderr, "usage: fbprobe [-f /dev/fb0] [-r ROWS] [-p PASSES] [-t MS] [-m MODE] [-M] [-H SECONDS]\n");
 	exit(2);
 }
 
 int main(int argc, char **argv)
 {
 	const char *dev = "/dev/fb0", *mode_arg = NULL;
-	int want_rows = 64, try_move16 = 0, hold = 0, c;
-	while ((c = getopt(argc, argv, "f:r:p:m:MH:")) != -1) {
+	int want_rows = 64, try_move16 = 0, hold = 0, pass_ms = 0, c;
+	while ((c = getopt(argc, argv, "f:r:p:t:m:MH:")) != -1) {
 		switch (c) {
 		case 'f': dev = optarg; break;
 		case 'r': want_rows = atoi(optarg); break;
@@ -325,6 +326,7 @@ int main(int argc, char **argv)
 		case 'm': mode_arg = optarg; break;
 		case 'M': try_move16 = 1; break;
 		case 'H': hold = atoi(optarg); break;
+		case 't': pass_ms = atoi(optarg); break;
 		default: usage();
 		}
 	}
@@ -404,8 +406,10 @@ int main(int argc, char **argv)
 	memset(ram, 0, (size_t)rows * stride);
 
 	struct timespec res;
-	if (!clock_getres(CLOCK_MONOTONIC, &res) && res.tv_sec == 0 &&
-	    res.tv_nsec * 50.0 > min_pass_ns)
+	if (pass_ms > 0)
+		min_pass_ns = pass_ms * 1e6;
+	else if (!clock_getres(CLOCK_MONOTONIC, &res) && res.tv_sec == 0 &&
+	         res.tv_nsec * 50.0 > min_pass_ns)
 		min_pass_ns = res.tv_nsec * 50.0;
 	printf("fbprobe: %d rows of %d bytes from row %d, fastest of %d passes of at least %.0f ms\n",
 	       rows, row_bytes, top, passes, min_pass_ns / 1e6);
