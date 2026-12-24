@@ -23,8 +23,10 @@
  * and prints nanoseconds per longword, the fastest of the passes.  The
  * same loop on RAM shows what the bus mode, not the loop, costs.
  *
- * Run it as root from the console with desk stopped.  It switches the
- * console to graphics mode while it measures (so fbcon does not draw),
+ * Run it as root with desk and every Mac stopped, for example
+ *   kill -STOP $(pidof desk macbox); fbprobe; kill -CONT $(pidof desk macbox)
+ * From a text console it switches to graphics mode while it measures (so
+ * fbcon does not draw),
  * saves the rows it touches and puts them back afterwards, also on
  * SIGINT, SIGTERM, SIGBUS and SIGSEGV.  QEMU ignores the 68040 cache mode, so
  * its figures say nothing about a real Quadra.
@@ -365,7 +367,7 @@ int main(int argc, char **argv)
 	tty_fd = open("/dev/tty0", O_RDWR | O_CLOEXEC);
 	if (tty_fd >= 0 && ioctl(tty_fd, KDGETMODE, &tty_mode) < 0) tty_mode = -1;
 	if (tty_mode == KD_GRAPHICS)
-		printf("fbprobe: the console is in graphics mode: is desk still running?\n");
+		printf("fbprobe: the console is in graphics mode (desk's?): desk and its Macs must be stopped\n");
 	else if (tty_mode >= 0)
 		ioctl(tty_fd, KDSETMODE, KD_GRAPHICS);
 

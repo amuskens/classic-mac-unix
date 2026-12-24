@@ -366,6 +366,29 @@ show this, because a host has no uncached video memory.
 `/etc/desk/no-write-only` or `DESK_NO_WRITE_ONLY` turns it off. Both
 changes have a [test plan](visible-graphics-test-plan.md).
 
+**Cache mode of the frame buffer (68040).** Whether the serialized,
+cache-inhibited mapping costs more than the copying itself has not been
+measured. The kernel parameter `m68k_fbcache=` (patch 0187, macfb only:
+the Quadra's DAFB and QEMU's q800) chooses how user space maps video memory.
+Each mode applies to desk, to a Mac drawing directly in its Space, and to
+the console Mac alike. The boot line `macfb: frame buffer mapped <mode>
+for user space` names the mode in use:
+
+| Value | Mapping | What it risks |
+|---|---|---|
+| `ser` (default) | cache-inhibited, serialized: every access is its own bus cycle and waits for the one before | nothing new. This is every earlier kernel |
+| `nonser` | cache-inhibited, not serialized (as Amiga Zorro III frame buffers): the 040 runs on past a store | a card that relies on strict ordering of writes to video memory. DAFB's registers are not in video memory and are not part of this mapping |
+| `wt` | cachable, write-through: reads can hit the data cache, every store still reaches video memory | stale lines: the kernel's own mapping (fbcon, the panic and power-off messages) is uncached and does not update the cache, so after the kernel draws while desk owns the screen, a comparing copy can read an old value and skip a store, leaving wrong pixels until that area is redrawn. desk repaints the whole screen when it gets the VT back. desk and every Mac stay coherent with each other, because the 040's caches are physically tagged |
+
+Copyback is never offered, because the display controller reads memory and
+not the cache. On a 68020/030 the parameter is ignored and logged. Any offset past the
+video memory keeps the serialized mapping. `fbprobe` (run as root with desk stopped) prints nanoseconds
+per longword for writes, reads, a 2 KB read that fits the data cache,
+desk's comparing and write-only copies, and optionally MOVE16 (`-M`), each
+next to the same loop on RAM. It then restores the rows it used. If all
+three modes give the same figures, the bus mode is not the cost. The
+measurement plan is in the [test plan](visible-graphics-test-plan.md#68040-cache-mode-of-the-frame-buffer).
+
 **Screen size.** A Mac's screen size is fixed when it boots (Basilisk offers
 the modes, the Mac chooses at startup and in the Monitors control panel). The
 window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,
