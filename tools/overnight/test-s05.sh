@@ -97,6 +97,58 @@ mk /t/i32 "IIcx" 68030 68882 17 32 640x480 "Generic NuBus" n
 COPLAND_TEST_ROOT=/t/i32 sh /S05 > /dev/null 2>&1
 check "20 MB IIcx: Millions recorded" '[ "$(v /t/i32/run/copland/machine FB_BPP)" = 32 ] && [ "$(v /t/i32/run/copland/machine FB)" = 640x480 ]'
 
+# Grey panels by frame buffer (macfb's names: GSC, CSC), and colour screens
+grey() { # dir: did S05 ask for greys?
+    grep -qx DESK_GRAYSCALE=1 "$1/run/copland/desk.env"
+}
+mk /t/p150 "PowerBook 150" 68030 none 36 4 640x480 "GSC" p
+COPLAND_TEST_ROOT=/t/p150 sh /S05 > /dev/null 2>&1
+check "PowerBook 150: 16 greys on its 640x480 GSC panel" 'grey /t/p150'
+mk /t/p160 "PowerBook 160" 68030 none 12 4 640x400 "GSC" q
+COPLAND_TEST_ROOT=/t/p160 sh /S05 > /dev/null 2>&1
+check "PowerBook 160 (class other): greys on the 640x400 GSC panel" 'grey /t/p160 && [ "$(v /t/p160/run/copland/machine CLASS)" = other ]'
+mk /t/d250 "PowerBook Duo 250" 68030 none 20 4 640x400 "CSC" r
+COPLAND_TEST_ROOT=/t/d250 sh /S05 > /dev/null 2>&1
+check "Duo 250: greys on its CSC panel" 'grey /t/d250 && [ "$(v /t/d250/run/copland/machine CLASS)" = duo ]'
+mk /t/d250m "PowerBook Duo 250" 68030 none 20 8 640x480 "CSC" s
+COPLAND_TEST_ROOT=/t/d250m sh /S05 > /dev/null 2>&1
+check "Duo 250 on a dock monitor (640x480): no greys" '! grey /t/d250m'
+mk /t/d270 "PowerBook Duo 270c" 68030 68882 20 8 640x400 "CSC" t
+COPLAND_TEST_ROOT=/t/d270 sh /S05 > /dev/null 2>&1
+check "Duo 270c (colour CSC): no greys" '! grey /t/d270'
+mk /t/d280c "PowerBook Duo 280c" 68040 68040 20 8 640x480 "CSC" u
+COPLAND_TEST_ROOT=/t/d280c sh /S05 > /dev/null 2>&1
+check "Duo 280c (colour CSC): no greys" '! grey /t/d280c'
+mk /t/vx "IIvx" 68030 68882 20 8 640x480 "Brazil" v
+COPLAND_TEST_ROOT=/t/vx sh /S05 > /dev/null 2>&1
+check "IIvx (Brazil, 256 colours): no greys" '! grey /t/vx'
+mk /t/ci "IIci" 68030 68882 20 8 640x480 "RBV" w
+COPLAND_TEST_ROOT=/t/ci sh /S05 > /dev/null 2>&1
+check "IIci (RBV, 256 colours): no greys" '! grey /t/ci'
+# The owner's own words: a grey monitor on a NuBus card, and a way out
+mk /t/cim "IIci" 68030 68882 20 8 640x870 "Toby" x
+echo "root=x desktop copland.grays" > /t/cim/proc/cmdline
+COPLAND_TEST_ROOT=/t/cim sh /S05 > /dev/null 2>&1
+check "IIci with copland.grays on a Toby card: greys" 'grey /t/cim'
+mk /t/ci16 "IIci" 68030 68882 20 16 640x480 "Generic NuBus" y
+echo "root=x desktop copland.grays" > /t/ci16/proc/cmdline
+COPLAND_TEST_ROOT=/t/ci16 sh /S05 > /dev/null 2>&1
+check "copland.grays at Thousands: no greys" '! grey /t/ci16'
+mk /t/ciu "IIci" 68030 68882 20 8 640x480 "Toby" z
+echo "root=x desktop copland.grays" > /t/ciu/proc/cmdline
+mkdir -p /t/ciu/run && : > /t/ciu/run/cmdline-untrusted
+COPLAND_TEST_ROOT=/t/ciu sh /S05 > /dev/null 2>&1
+check "copland.grays on an untrusted command line: ignored" '! grey /t/ciu'
+mk /t/dc "PowerBook Duo 230" 68030 none 9 4 640x400 "GSC" 0
+echo "root=x desktop copland.colors" > /t/dc/proc/cmdline
+COPLAND_TEST_ROOT=/t/dc sh /S05 > /dev/null 2>&1
+check "Duo 230 with copland.colors: no greys" '! grey /t/dc && grep -qx DESK_NO_INDEX=1 /t/dc/run/copland/desk.env'
+mk /t/dcu "PowerBook Duo 230" 68030 none 9 4 640x400 "GSC" 1
+echo "root=x desktop copland.colors" > /t/dcu/proc/cmdline
+mkdir -p /t/dcu/run && : > /t/dcu/run/cmdline-untrusted
+COPLAND_TEST_ROOT=/t/dcu sh /S05 > /dev/null 2>&1
+check "copland.colors on an untrusted command line: the panel keeps its greys" 'grey /t/dcu'
+
 # copland-overnight's FPU gate, on its own (machine() as the harness has it)
 gate() { # FPU fpu_less_apps macbox-file
     printf 'FPU=%s\n' "$1" > /t/machine
