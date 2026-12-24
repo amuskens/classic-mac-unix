@@ -710,8 +710,23 @@ visits with an event pending, counts the time since the last one as
 work. In each case an idle Mac sleeps again from its second quick
 visit; at most two visits skip.
 
-QEMU q800 (68040, not a speed figure): see the pull request and
-`out/040-round1/min-nosleep/NOTES.md`. Quadra measurement pending.
+QEMU q800 (68040; no figure here is a speed figure), 24 December, a
+restored Speedometer app Mac deactivated behind a desk window
+(minimising sends the same deactivate event):
+
+- Idle for 30 s, pace on and off: the same 18 voluntary switches a
+  second and 270 pauses each way; with the pace on no visit skipped.
+  The log said `background wait pace on`, and `off` with
+  `/etc/macbox/no-bg-pace`.
+- Speedometer 4.02 CPU, 1 and 99 iterations, ran to a score both ways.
+  During the 99-iteration test (about 200 s) the Mac thread ran about
+  96% of the time and went through its idle point almost never: the
+  counters moved only when the test ended (`skipped busy 1 timing 2,
+  naps held 2`). If the real Quadra behaves the same, this change
+  cannot raise the minimised score, and the measurement below will say
+  so through its skip counters.
+
+Quadra measurement pending.
 
 Quadra test plan (one machine, one agent, about 90 minutes, one boot):
 
