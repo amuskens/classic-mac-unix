@@ -44,12 +44,13 @@ Options of `make-universal.sh`:
 | `--panic SECS` | `panic=SECS`: after a kernel panic the Mac restarts instead of stopping |
 | `--no-serial CARD` | leaves `console=ttyS0` off that card, for a Duo that hangs in the early boot ([duo-230.md](duo-230.md), "Serial port") |
 | `--out DIR` | default `out/universal-image` |
+| `--no-rom` | no Mac ROM on the cards, and Copland Installer on the startup volume; see [Beta images without a ROM](#beta-images-without-a-rom) |
 
 The script needs the clean System 7.5.3 disks ([system753.md](system753.md);
 `COPLAND_SYSTEM753` points at them if they are not in `out/system753`) and
 Retro68 for the Boot Linux launcher. It stops if `out/` holds a 68040-only
-build. It warns if the kernel lacks `CONFIG_ADB_PMU` or if
-`images/quadra.rom` is missing.
+build. It warns if the kernel lacks `CONFIG_ADB_PMU` or, without
+`--no-rom`, if `images/quadra.rom` is missing.
 
 ## Provisioning the SD cards
 
@@ -94,7 +95,8 @@ and keep a note of which is which. Steps on the build Mac:
      has booted: it carries that Mac's host key and `provisioned` marker.
      To start a card again, copy the image from `out/universal-image`
      again.
-   - The cards hold the owner's Quadra ROM. Do not publish or share them.
+   - Cards built without `--no-rom` hold the owner's Quadra ROM. Do not
+     publish or share them.
 3. **Before the first boot of each Mac** (once, in Mac OS):
    - IIcx: MODE32 7.5 on the startup disk and 32-bit addressing on in
      Memory ([iicx-test.md](iicx-test.md)). Without it Boot Linux stays in
@@ -156,7 +158,133 @@ All cards of one build have the same files. `cards.txt` and
   (`MAC_ON_DEMAND=1`), so the desktop comes up first.
 - **ROM and widgets.** The owner's Quadra ROM and `widgets.bin` from the
   build host, as in every image built so far. These cards are the
-  owner's own and must never be published.
+  owner's own and must never be published. With `--no-rom` the cards
+  carry neither; see the next section.
+
+## Beta images without a ROM
+
+An image for anyone but the owner must not contain the owner's ROM. The
+`NO_ROM=1` build leaves every ROM out, and each user's own ROM is
+installed at the first boot.
+
+```sh
+NO_ROM=1 scripts/build.sh                  # or SKIP_KERNEL=1 NO_ROM=1 ...
+scripts/make-universal.sh --no-rom --stamp 1
+```
+
+What `NO_ROM=1` and `--no-rom` change:
+
+| where | what |
+|---|---|
+| `scripts/build-in-container.sh` | does not install `images/quadra.rom` as `/etc/macbox/ROM`, and removes one that an earlier build left in `out/rootfs-extra`; does not install `widgets.bin` (bitmaps captured from the ROM's Control Manager, `tools/controls`); stops if the initramfs would still hold either |
+| `scripts/make-hda.sh` (`NO_ROM=1`) | stops if the initramfs it is given holds `/etc/macbox/ROM` or `widgets.bin`. The same initramfs is the root and the rescue ramdisk on "Linux Boot", so the check covers both |
+| `scripts/make-hda.sh` (`MAC_INSTALLER=FILE`) | puts Copland Installer at the top of the startup volume "MacOS" |
+| `scripts/make-universal.sh --no-rom` | builds Copland Installer (`tools/installer/build.sh`, Retro68) and sets both of the above |
+
+A build in a worktree has no `images/` folder, so it has no ROM anyway;
+`NO_ROM=1` makes that a checked property rather than an accident.
+
+### First boot: `S04macrom`
+
+`/etc/init.d/S04macrom` runs before `S05machine`, only while
+`/etc/macbox/ROM` does not exist. It looks for a file named `Mac ROM`:
+
+1. on the real Mac's startup volume (`/etc/macbox/bootvol`): at the top
+   of the volume, in a folder `Copland`, or on the Mac desktop
+   (`Desktop Folder`);
+2. in `~/Mac` of the desktop's user (`/etc/autologin`), only if that user
+   is in the group `admin`, because the one ROM serves every user's Macs.
+
+`/usr/sbin/macrom-import` (`macbox/romimport`) does the work:
+
+- The startup volume is read with libhfs in a child process that runs as
+  `nobody`, with no new privileges, 30 s of CPU, 32 MB of address space,
+  no file writes and a 60 s alarm. Root opens the partition read-only and
+  hands over the descriptor; the kernel never mounts the volume, so a
+  malformed volume written by Mac OS can at worst make the child fail.
+  The file in `~/Mac` is read by a child running as its user, through
+  `openat2` with no symbolic links, and must be a plain file that user
+  owns.
+- Root takes at most 1 MB + 1 byte from the child and checks it: the ROM
+  checksum (the first long is the sum of the 16-bit words after it,
+  checked on the F1ACAD13, F1A6F343 and 97221136 ROMs), then the
+  installer's classes (`ci_rom_class` in `tools/installer/core.c`: 512 KB
+  or 1 MB with version `0x067C`, the same rule as MacBox's `CheckROM`).
+- Classes A, B and C are written as `/etc/macbox/ROM`, root's, mode 0444,
+  one link (MacBox shares the pages of such a file), through a temporary
+  file and a rename that never replaces an existing ROM.
+- The outcome goes to the console and to `/run/copland/rom`
+  (`state=installed`, `unusable`, `damaged`, `absent`, `untrusted` or
+  `error`, with the class, first long and size). The desktop's Mac OS
+  command shows a note worded from it while there is no ROM
+  (`desktop/src/rom_note.h`).
+- On a boot whose command line rcS does not trust (`/run/cmdline-untrusted`)
+  nothing is imported.
+
+| class | ROMs | result |
+|---|---|---|
+| A | 1 MB, first long `F1ACAD13`: Quadra and Centris 610, 650, 800 | installed; the only ROM MacBox has run |
+| B | 1 MB, `420DBFF3`, `F1A6F343`, `06684214` | installed, "never run: Mac OS may not start" |
+| C | any other 512 KB or 1 MB 32-bit-clean ROM: IIci, IIsi, IIvx, LC II, LC III, Color Classic and others | installed, "never run under Copland: Mac OS may not start" |
+| D | 256 KB, version `0x0178`: II, IIx, IIcx, SE/30; any ROM that is not 32-bit clean | not installed. Linux and the desktop work; Mac OS under Copland needs a 32-bit-clean ROM from another Mac the user owns |
+| damaged | wrong checksum or size | not installed; save it again |
+
+MODE32 does not make a class D ROM usable: it only lets Penguin start
+Linux on those Macs ([installer.md](installer.md), "ROM handling").
+
+### How a tester gets the file
+
+With Copland Installer's **Save ROM** ([installer.md](installer.md)),
+which the `--no-rom` cards carry at the top of "MacOS":
+
+1. Start the Mac from the card and hold **Shift** while Mac OS starts, so
+   that Startup Items (Boot Linux) do not run; or click Cancel in
+   Penguin's boot delay.
+2. Open **Copland Installer**, go to the Mac ROM screen and choose
+   **Save ROM**. Save it as `Mac ROM` on the volume "MacOS" (the top of
+   the volume or its desktop). Save ROM reads the file back and compares
+   it with the ROM.
+3. Restart. Linux installs the ROM at startup and Mac OS can be started
+   from the desktop.
+
+On an SE/30, II, IIx or IIcx Save ROM offers no copy (class D). The user
+can save a ROM on another Mac they own and copy that file to "MacOS" as
+`Mac ROM`. A ROM file can also be placed in `~/Mac` with the desktop's
+Finder (from a disk the desktop shows under `/Volumes`) or over SSH.
+
+To change the ROM later, an administrator removes it
+(`doas rm /etc/macbox/ROM`) and restarts with the new file in place.
+Snapshots are bound to the ROM and are made again.
+
+### Tested
+
+Host test `macbox/romimport/test.sh` (made-up ROMs with valid checksums;
+no Apple ROM is read): every class, damaged, short and oversized files,
+the three places on a volume, a folder named `Mac ROM`, random bytes as a
+volume, 40 volumes with damaged catalog and master directory blocks
+(only the intact ROM is ever installed), symbolic links and foreign
+files in `~/Mac`, an existing ROM kept, the whole `S04macrom` flow under
+BusyBox and the desktop's note texts. QEMU q800 results are under
+"Checked in emulators". No real Mac has run it.
+
+### Apple software still on a `--no-rom` card
+
+`--no-rom` removes ROMs only. The cards still carry Apple software, which
+the owner must decide about before any card leaves the house:
+
+| on the card | from | how it gets there |
+|---|---|---|
+| startup volume "MacOS" (sda3): System 7.5.3, Finder, the Memory and Monitors control panels, and the fonts, sounds and any enablers of that install (which enablers it holds is not checked) | `out/system753/system.dsk` (Apple's "Minimal System for any Macintosh", [system753.md](system753.md)) | `BOOTVOL` in `make-universal.sh` / `make-hda.sh` |
+| MacBox's volume "Mac" (sda6): System 7.5.3 | `out/system753/console.dsk` | `MACVOL` in `make-hda.sh` |
+| `/var/lib/macbox/appbase.dsk` on the Linux root: System 7.5.3 with SimpleText | `out/system753/minimal.dsk` (`APPSET=minimal`) | `APPBASE` in `make-hda.sh` |
+| fonts added to the app base and "Mac" | Easy Install fonts of `images/system753.dsk` | `prepare_fonts` (`tools/appmacs/standard_fonts.py`, `FONT_SOURCE`) |
+| Apple's SCSI driver (`Apple_Driver43`) and the driver descriptor map | `~/repo/macemu/MacOS81.hda` (Mac OS 8.1's Drive Setup) | `TEMPLATE` in `make-hda.sh`, copied by `scripts/hda-assemble.py` |
+| `/usr/share/desktop/application.rsrc`: the generic application icon | the System file of the startup volume | `scripts/application-icon.py` in `make-hda.sh` |
+| `/etc/macbox/apps/.finf`, `.rsrc`: SimpleText's icons, `vers` and `SIZE` | the app base | `scripts/profile-icons.py` in `make-hda.sh` |
+
+Not Apple's: the kernel and userland, Penguin 19 (GPL, its licence must
+ship with it), Boot Linux, Linux Terminal and Linux Toolbox on "Mac",
+Copland Installer. No snapshot is shipped: each Mac makes its own.
 
 ## What differs per card
 
