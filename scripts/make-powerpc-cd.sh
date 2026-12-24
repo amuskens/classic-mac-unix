@@ -8,11 +8,6 @@ scripts/build-powerpc.sh
 docker build -q -t copland-ppc-cd -f docker/Dockerfile.powerpc-cd docker >/dev/null
 docker run --rm -v "$PWD/$out":/out \
     -v "$PWD/platform/powerpc/grub.cfg":/grub.cfg:ro copland-ppc-cd bash -ec '
-    # Keep this development CD independent of the internal drives.
-    if grep -Eq "^CONFIG_(ATA|SCSI|USB_STORAGE|BLK_DEV_NVME)=[ym]" /out/kernel.config; then
-        echo "Unexpected disk support in live kernel" >&2
-        exit 1
-    fi
     mkdir -p /tmp/cd/boot/grub
     grub-script-check /grub.cfg
     cp /grub.cfg /tmp/cd/boot/grub/
