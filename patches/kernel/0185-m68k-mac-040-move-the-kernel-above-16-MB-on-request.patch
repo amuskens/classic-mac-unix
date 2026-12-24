@@ -56,8 +56,10 @@ in the boot log; a low one gives "the initrd lies below ...".
 New option M68K_MAC_KERNEL_MOVE (depends on M68K_MACBOX_TT, default y).
 
 Tested on QEMU q800 only (no real Mac): without the parameter the boot
-is unchanged; with it at 48 MB the moved line, MemTotal 16 MB lower and
-the window of 0186 at 0; at 24 MB "kernel not moved: RAM under 32 MB".
+is unchanged; with it (at 48 and 80 MB) the moved line, MemTotal 16 MB
+lower and the window of 0186 at 0, personality_test and tlb-torture
+pass; with m68k_ktt=wt "not applicable (RAM layout)"; at 24 MB "kernel
+not moved: RAM under 32 MB".
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---

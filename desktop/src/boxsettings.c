@@ -240,12 +240,14 @@ static Options resolve(Options o, Options defaults, int base, int floor, Partiti
  * MACBOX_TT=0 (exported by macbox-app and macbox-local from the kernel
  * command line or /run/macbox-switches) means macbox will not use the
  * window, so the Mac must get its ordinary size: with the window's 16 MB
- * reserved, a window-sized Mac in ordinary pages cannot be mapped. */
+ * reserved, a window-sized Mac in ordinary pages cannot be mapped. The
+ * window at 0 is the exception: its 14 MB Mac fits in ordinary pages (the
+ * block is not Linux memory, so nothing of Linux's was taken), and the
+ * test plan compares the same 14 MB with and without the window. */
 static int tt_window_mb(void)
 {
 	const char *sw = getenv("MACBOX_TT");
-	if (sw && !strcmp(sw, "0"))
-		return 0;
+	int off = sw && !strcmp(sw, "0");
 	FILE *f = fopen("/proc/m68k_atc", "r");
 	if (!f)
 		return 0;
@@ -260,7 +262,8 @@ static int tt_window_mb(void)
 	fclose(f);
 	if (size == ~0ul)
 		size = base ? 16ul << 20 : 0;
-	if (size != 16ul << 20 || owned || base & 0xffffff || base > (100ul << 20))
+	if (size != 16ul << 20 || owned || base & 0xffffff || base > (100ul << 20) ||
+	    (off && base))
 		return 0;
 	return (int)(base >> 20) + 14;
 }

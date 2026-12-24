@@ -25,14 +25,117 @@ area under ITT0/DTT0, with no ATC miss at all.  TT value 0x00008020.
    "kernel_moved <0|1>", because base 0 is falsy to readers that test
    macbox_tt_base.  MacBox, desk and speedprobe now test the size.
 
+ - Physical 0 is now a user page.  virt_to_phys_040() in sys_m68k.c
+   returned 0 for "not resident", so the cache pushes of the cacheflush
+   system call and of the MacBox kernel flush (0100) skipped a Mac's low
+   memory page (kflush_skip counted them).  "Not resident" is now
+   V2P_040_NONE (1, never a page address); tools/speed/kflush-test.c
+   follows, with a case for page 0.
+
 "m68k_ktt=wt" (0101) stays "not applicable" with the kernel moved.
 
 Tested on QEMU q800 only: tools/speed/tt-window-test.c passes at base 0
-(and under ",nopte"), and a 14 MB System 7.5.3 Mac boots to the Finder
-in the window.
+(and under ",nopte"), a 14 MB System 7.5.3 Mac boots to the Finder in
+the window and runs a CPU benchmark, kflush_skip stays 0, and the window
+is released and zeroed on quit.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
+diff --git a/arch/m68k/kernel/sys_m68k.c b/arch/m68k/kernel/sys_m68k.c
+index bfee08e..31fba99 100644
+--- a/arch/m68k/kernel/sys_m68k.c
++++ b/arch/m68k/kernel/sys_m68k.c
+@@ -50,7 +50,13 @@ asmlinkage long sys_mmap2(unsigned long addr, unsigned long len,
+ 	return ksys_mmap_pgoff(addr, len, prot, flags, fd, pgoff);
+ }
+ 
+-/* Convert virtual (user) address VADDR to physical address PADDR */
++/*
++ * Convert virtual (user) address VADDR to physical address PADDR, or
++ * V2P_040_NONE if it is not resident.  Physical 0 is a valid answer: with
++ * the kernel moved to 16 MB (patch 0185) the MacBox window at 0 maps a
++ * Mac's low memory page there.  1 is never a page address.
++ */
++#define V2P_040_NONE	1UL
+ #define virt_to_phys_040(vaddr)						\
+ ({									\
+   unsigned long _mmusr, _paddr;						\
+@@ -63,7 +69,7 @@ asmlinkage long sys_mmap2(unsigned long addr, unsigned long len,
+ 			: "a" (vaddr));					\
+   /* a transparent translation hit (T) maps logical = physical */	\
+   _paddr = (_mmusr & MMU_T_040) ? ((vaddr) & PAGE_MASK) :		\
+-	   (_mmusr & MMU_R_040) ? (_mmusr & PAGE_MASK) : 0;		\
++	   (_mmusr & MMU_R_040) ? (_mmusr & PAGE_MASK) : V2P_040_NONE;	\
+   _paddr;								\
+ })
+ 
+@@ -103,7 +109,7 @@ cache_flush_040 (unsigned long addr, int scope, int cache, unsigned long len)
+     case FLUSH_SCOPE_LINE:
+       /* Find the physical address of the first mapped page in the
+ 	 address range.  */
+-      if ((paddr = virt_to_phys_040(addr))) {
++      if ((paddr = virt_to_phys_040(addr)) != V2P_040_NONE) {
+         paddr += addr & ~(PAGE_MASK | 15);
+         len = (len + (addr & 15) + 15) >> 4;
+       } else {
+@@ -116,7 +122,7 @@ cache_flush_040 (unsigned long addr, int scope, int cache, unsigned long len)
+ 	tmp = PAGE_SIZE;
+ 	for (;;)
+ 	  {
+-	    if ((paddr = virt_to_phys_040(addr)))
++	    if ((paddr = virt_to_phys_040(addr)) != V2P_040_NONE)
+ 	      break;
+ 	    if (len <= tmp)
+ 	      return 0;
+@@ -165,7 +171,7 @@ cache_flush_040 (unsigned long addr, int scope, int cache, unsigned long len)
+ 	         boundary. */
+ 	      for (;;)
+ 		{
+-		  if ((paddr = virt_to_phys_040(addr)))
++		  if ((paddr = virt_to_phys_040(addr)) != V2P_040_NONE)
+ 		    break;
+ 		  if (len <= i)
+ 		    return 0;
+@@ -183,7 +189,7 @@ cache_flush_040 (unsigned long addr, int scope, int cache, unsigned long len)
+       len += (addr & ~PAGE_MASK) + (PAGE_SIZE - 1);
+       for (len >>= PAGE_SHIFT; len--; addr += PAGE_SIZE)
+ 	{
+-	  if (!(paddr = virt_to_phys_040(addr)))
++	  if ((paddr = virt_to_phys_040(addr)) == V2P_040_NONE)
+ 	    continue;
+ 	  switch (cache)
+ 	    {
+@@ -245,7 +251,7 @@ cache_flush_040 (unsigned long addr, int scope, int cache, unsigned long len)
+ 
+ asmlinkage void macos_flush_user_040(unsigned long start, unsigned long len)
+ {
+-	unsigned long last, addr, paddr = 0;
++	unsigned long last, addr, paddr = V2P_040_NONE;
+ 
+ 	if (!len)
+ 		return;
+@@ -258,10 +264,10 @@ asmlinkage void macos_flush_user_040(unsigned long start, unsigned long len)
+ 		for (addr = start & ~15UL; ; addr += 16) {
+ 			if (addr == (start & ~15UL) || !(addr & ~PAGE_MASK)) {
+ 				paddr = virt_to_phys_040(addr);
+-				if (!paddr)
++				if (paddr == V2P_040_NONE)
+ 					m68k_atc_count(kflush_skip);
+ 			}
+-			if (paddr)
++			if (paddr != V2P_040_NONE)
+ 				__asm__ __volatile__ ("nop\n\t"
+ 						      ".chip 68040\n\t"
+ 						      "cpushl %%bc,(%0)\n\t"
+@@ -276,7 +282,7 @@ asmlinkage void macos_flush_user_040(unsigned long start, unsigned long len)
+ 		m68k_atc_count(kflush_page);
+ 		for (addr = start & PAGE_MASK; ; addr += PAGE_SIZE) {
+ 			paddr = virt_to_phys_040(addr);
+-			if (paddr)
++			if (paddr != V2P_040_NONE)
+ 				__asm__ __volatile__ ("nop\n\t"
+ 						      ".chip 68040\n\t"
+ 						      "cpushp %%bc,(%0)\n\t"
 diff --git a/arch/m68k/mac/macbox_tt.c b/arch/m68k/mac/macbox_tt.c
 index 83fb505..0bf4bc9 100644
 --- a/arch/m68k/mac/macbox_tt.c
