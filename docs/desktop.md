@@ -75,8 +75,11 @@ more room. The consequences:
   LC II's RAM, and copying it costs about as much as drawing. The desktop
   draws straight into the frame buffer, each pixel once (section 3).
 * **Indexed native controls** use one palette. Compact Macs can dither to
-  one bit. Direct-color DAFB screens retain a parallel RGB plane for Mac
-  windows, so the desktop palette does not limit QuickDraw colors.
+  one bit. Direct-color screens retain a parallel RGB plane for Mac
+  windows, so the desktop palette does not limit QuickDraw colors. It
+  exists only while a Thousands or Millions Mac window does, at 2 bytes a
+  pixel on a 16-bit screen (RGB555 as the Mac drew it) and 4 on a 24 or
+  32-bit one: 3.8 MB at 1152x870 in Millions, none with no such Mac.
 * **No floating point.** Everything is integer: clock hands use a 60-entry
   sine table.
 * **Idle costs nothing.** A blocked `poll()` and no timers unless a window
