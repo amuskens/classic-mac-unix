@@ -736,7 +736,8 @@ Quadra test plan (one machine, one agent, about 90 minutes, one boot):
    start Speedometer again (the log says `background wait pace off`);
    (c) `rm /etc/macbox/no-bg-pace`, start again.
 3. Each condition: Speedometer 4.02 CPU, 5 runs minimised (Cmd-M within
-   3 s of OK) and 5 with the window deactivated but visible (click the
+   3 s of OK, or the title bar's minimise box if Cmd-M reaches the Mac
+   instead, as it did in QEMU) and 5 with the window deactivated but visible (click the
    desktop after OK). Per run: score, the Mac thread's CPU share over
    the test (`/proc/PID/task/PID/stat`, `/proc/stat`), and the last
    `background pace:` line of the log before and after the timed part.

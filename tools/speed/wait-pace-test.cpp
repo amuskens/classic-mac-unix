@@ -81,6 +81,98 @@ struct BgMac {
 
 int main()
 {
+	// An idle Mac returns within a millisecond or a few: it sleeps on
+	// every visit, from the first one on.
+	{
+		Mac m;
+		for (int i = 0; i < 600; i++)
+			assert(m.visit(1 * MS + (i % 5) * MS) == ForegroundPace::SLEEP);
+	}
+	// A slow idle loop (an SE/30) that takes most of a period between
+	// wakes still sleeps every time: it never computes a whole period.
+	{
+		Mac m;
+		for (int i = 0; i < 600; i++)
+			assert(m.visit(15 * MS) == ForegroundPace::SLEEP);
+	}
+	// A Mac computing for more than a period between visits never
+	// sleeps; when it is idle again, it sleeps from its second quick
+	// visit on.
+	{
+		Mac m;
+		m.visit(1 * MS);
+		for (int i = 0; i < 100; i++)
+			assert(m.visit(40 * MS) == ForegroundPace::SKIP_BUSY);
+		assert(m.visit(1 * MS) == ForegroundPace::SKIP_BUSY);
+		assert(m.visit(1 * MS) == ForegroundPace::SLEEP);
+		assert(m.visit(1 * MS) == ForegroundPace::SLEEP);
+	}
+	// Work in chunks under a period: the first chunk after a sleep may
+	// sleep, the accumulated work then exceeds a period and it does not.
+	{
+		Mac m;
+		m.visit(1 * MS);
+		assert(m.visit(10 * MS) == ForegroundPace::SLEEP);
+		assert(m.visit(10 * MS) == ForegroundPace::SLEEP);	// slept before: 10 ms only
+		// without a sleep in between the chunks add up
+		ForegroundPace p;
+		int64_t t = 1000 * MS;
+		p.visit(t, 0, P);
+		p.left(t);
+		t += 10 * MS;
+		assert(p.visit(t, 0, P) == ForegroundPace::SLEEP);
+		// a skip for another reason (a clock read) keeps the 10 ms
+		p.left(t);
+		t += 10 * MS;
+		assert(p.visit(t, 1, P) == ForegroundPace::SKIP_TIMING);
+		p.left(t);
+		t += 10 * MS;
+		assert(p.visit(t, 1, P) == ForegroundPace::SKIP_BUSY);
+	}
+	// Speedometer: a pass that reads _Microseconds and comes to the idle
+	// point never sleeps, short or long.
+	{
+		Mac m;
+		m.visit(1 * MS);
+		for (int i = 0; i < 200; i++)
+			assert(m.visit((i % 3 ? 9 : 30) * MS, true) != ForegroundPace::SLEEP);
+		assert(m.slept == 1);
+		// The test ends: idle again after two quick visits.
+		assert(m.visit(1 * MS) == ForegroundPace::SKIP_BUSY);
+		assert(m.visit(1 * MS) == ForegroundPace::SLEEP);
+	}
+	// A clock read in a long pass followed by a quick visit without one:
+	// the stretch was longer than a period, so no sleep yet.
+	{
+		Mac m;
+		m.visit(1 * MS);
+		assert(m.visit(5 * MS, true) == ForegroundPace::SKIP_TIMING);
+		assert(m.visit(20 * MS) == ForegroundPace::SKIP_BUSY);
+		assert(m.visit(1 * MS) == ForegroundPace::SKIP_BUSY);
+		assert(m.visit(1 * MS) == ForegroundPace::SLEEP);
+	}
+	// An idle application that reads the clock on every null event: after
+	// IDLE_CLOCK_POLLS quick visits it sleeps on every visit again.
+	{
+		Mac m;
+		m.visit(1 * MS);
+		unsigned skips = 0;
+		for (int i = 0; i < 600; i++)
+			if (m.visit(2 * MS, true) != ForegroundPace::SLEEP) skips++;
+			else assert(m.pace.clock_idle);
+		assert(skips <= ForegroundPace::IDLE_CLOCK_POLLS + ForegroundPace::SETTLE_VISITS);
+		assert(m.slept >= 590);
+		// a long pass with a clock read ends that: it is timing again
+		assert(m.visit(30 * MS, true) == ForegroundPace::SKIP_TIMING);
+	}
+	// Clock steps backwards or a first visit: no gap.
+	{
+		ForegroundPace p;
+		assert(p.visit(5 * MS, 0, P) == ForegroundPace::SLEEP);
+		p.left(100 * MS);
+		assert(p.visit(50 * MS, 0, P) == ForegroundPace::SLEEP);
+	}
+
 	// Background: an idle Mac sleeps on every visit and still naps after
 	// every 12 quiet visits; no nap is held.
 	{
