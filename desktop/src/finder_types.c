@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "finder_types.h"
 #include "route.h"
+#include "appreg.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -84,6 +85,7 @@ static int valid(const char *handler)
 	for (int k = 0; k < FIND_BUILTIN_HANDLERS; k++)
 		if (!strcmp(handler, find_builtin_handlers[k][0])) return 1;
 	return (!strncmp(handler, "profile/", 8) && route_app_ok(handler+8)) ||
+	       (!strncmp(handler, "native/", 7) && appreg_name_ok(handler+7)) ||
 	       (!strncmp(handler, "app/", 4) && handler[4] != '.' && find_name_ok(handler+4));
 }
 
