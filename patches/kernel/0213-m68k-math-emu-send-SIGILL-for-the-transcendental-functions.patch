@@ -1,0 +1,502 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 24 Dec 2026 14:30:00 +0100
+Subject: [PATCH] m68k: math-emu: send SIGILL for the transcendental functions
+ and reserved opmodes instead of a wrong result
+
+The FPU emulator (used on FPU-less 68030 Macs: IIsi, LC II, Classic II,
+PowerBook Duo, and on the 68LC040) has no transcendental functions.
+fp_trig.c and most of fp_log.c are stubs: FSIN, FCOS, FTAN, FASIN, FACOS,
+FATAN, FSINH, FCOSH, FTANH, FATANH, FSINCOS, FETOX, FETOXM1, FTWOTOX,
+FTENTOX, FLOGN, FLOGNP1, FLOG10 and FLOG2 all return their argument
+unchanged, and the instruction completes. A program gets sin(x) = x and
+log(x) = x without any sign of a problem.
+
+The reserved opmodes of the general instruction table were no better.
+Their entries pointed at fp_ill, but this table is entered with
+fp_finalrounding as the return address and the operand pointers on the
+stack, so fp_ill's rts ran fp_finalrounding: the instruction became a
+move of the destination to itself, and fpu_emu took it as emulated. Patch
+0111 meant these to raise SIGILL.
+
+Point every such entry at fp_unimpl instead, and before the source
+operand is decoded (fp_fgen_fp, fp_fgen_ea) look the opmode up in the
+table and leave through fp_ill when it is fp_unimpl. fp_ill returns -1 to
+fpu_emu, and patch 0111's fpemu_unimplemented() puts the PC back on the
+instruction and sends SIGILL (ILL_ILLOPC), as trap_c() does for a line F
+exception on a machine without any FPU support. Checking first means a
+handler sees the registers and the FPSR as the instruction found them:
+no (An)+ or -(An) applied and no exception byte cleared. fp_unimpl itself
+drops fp_finalrounding and the saved %a0/%a1 and goes to fp_ill, should
+anything still reach it through the table. FMOVECR keeps its ROM offset
+in the opmode field and is not checked.
+
+MacBox already turns SIGILL from its Mac into the Mac's own line 1111
+vector (patch 0111), which is what such a Mac program sees on a real
+FPU-less Mac. The stubs are removed: fp_trig.c and fp_trig.h go, and
+fp_log.c keeps FSQRT, FGETEXP and FGETMAN.
+---
+diff --git a/arch/m68k/math-emu/Makefile b/arch/m68k/math-emu/Makefile
+index b520d53..9e17594 100644
+--- a/arch/m68k/math-emu/Makefile
++++ b/arch/m68k/math-emu/Makefile
+@@ -7,4 +7,4 @@
+ #ccflags-y := -DFPU_EMU_DEBUG
+ 
+ obj-y		:= fp_entry.o fp_scan.o fp_util.o fp_move.o fp_movem.o \
+-			fp_cond.o fp_arith.o fp_log.o fp_trig.o
++			fp_cond.o fp_arith.o fp_log.o
+diff --git a/arch/m68k/math-emu/fp_log.c b/arch/m68k/math-emu/fp_log.c
+index 71a8fc2..b5bdd45 100644
+--- a/arch/m68k/math-emu/fp_log.c
++++ b/arch/m68k/math-emu/fp_log.c
+@@ -96,78 +96,6 @@ struct fp_ext *fp_fsqrt(struct fp_ext *dest, struct fp_ext *src)
+ 	return dest;
+ }
+ 
+-struct fp_ext *fp_fetoxm1(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fetoxm1\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fetox(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fetox\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_ftwotox(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("ftwotox\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_ftentox(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("ftentox\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_flogn(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("flogn\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_flognp1(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("flognp1\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_flog10(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("flog10\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_flog2(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("flog2\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+ struct fp_ext *fp_fgetexp(struct fp_ext *dest, struct fp_ext *src)
+ {
+ 	dprint(PINSTR, "fgetexp\n");
+diff --git a/arch/m68k/math-emu/fp_log.h b/arch/m68k/math-emu/fp_log.h
+index c2bcfff..0eaf28b 100644
+--- a/arch/m68k/math-emu/fp_log.h
++++ b/arch/m68k/math-emu/fp_log.h
+@@ -30,14 +30,6 @@
+    well.  */
+ 
+ struct fp_ext *fp_fsqrt(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fetoxm1(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fetox(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_ftwotox(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_ftentox(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_flogn(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_flognp1(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_flog10(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_flog2(struct fp_ext *dest, struct fp_ext *src);
+ struct fp_ext *fp_fgetexp(struct fp_ext *dest, struct fp_ext *src);
+ struct fp_ext *fp_fgetman(struct fp_ext *dest, struct fp_ext *src);
+ 
+diff --git a/arch/m68k/math-emu/fp_scan.S b/arch/m68k/math-emu/fp_scan.S
+index e4146ed..9b51778 100644
+--- a/arch/m68k/math-emu/fp_scan.S
++++ b/arch/m68k/math-emu/fp_scan.S
+@@ -88,8 +88,20 @@ fp_decode_move:				| separate move instr
+ 	.long	fp_fmovem_cr, fp_fmovem_cr
+ 	.long	fp_fmovem_fp, fp_fmovem_fp
+ 
++| An opmode the emulator does not compute (fp_unimpl in fp_opmode_table)
++| goes to fp_ill before the source is decoded: a SIGILL handler then sees
++| the registers and the FPSR as the instruction found them, with no
++| (An)+ or -(An) already applied. Uses \dreg and %a1.
++.macro	fp_check_opmode dreg
++	bfextu	%d2{#25,#7},\dreg
++	lea	(fp_opmode_table,%pc),%a1
++	cmp.l	#fp_unimpl,(%a1,\dreg\().w*4)
++	jeq	fp_ill
++.endm
++
+ | now all arithmetic instr and a few move instr are left
+ fp_fgen_fp:				| source is a fpu register
++	fp_check_opmode %d0
+ 	clr.b	(FPD_FPSR+2,FPDATA)	| clear the exception byte
+ 	fp_decode_sourcespec
+ 	printf	PDECODE,"f<op>.x fp%d",1,%d0
+@@ -102,9 +114,12 @@ fp_fgen_fp:				| source is a fpu register
+ 	jra	fp_getdest
+ 
+ fp_fgen_ea:				| source is <ea>
+-	clr.b	(FPD_FPSR+2,FPDATA)	| clear the exception byte
+-	| sort out fmovecr, keep data size in %d1
+ 	fp_decode_sourcespec
++	cmp.w	#7,%d0			| fmovecr keeps a ROM offset there
++	jeq	1f
++	fp_check_opmode %d1
++1:	clr.b	(FPD_FPSR+2,FPDATA)	| clear the exception byte
++	| sort out fmovecr, keep data size in %d1
+ 	cmp.w	#7,%d0
+ 	jeq	fp_fmovecr
+ 	move.w	%d0,%d1			| store data size twice in %d1
+@@ -305,39 +320,53 @@ fp_getdest:
+ 	jmp	([0f:w,%pc,%d0*4])
+ 
+ 	.align	4
++fp_opmode_table:
+ 0:
+-	.long	fp_fmove_mem2fp, fp_fint, fp_fsinh, fp_fintrz
+-	.long	fp_fsqrt, fp_ill, fp_flognp1, fp_ill
+-	.long	fp_fetoxm1, fp_ftanh, fp_fatan, fp_ill
+-	.long	fp_fasin, fp_fatanh, fp_fsin, fp_ftan
+-	.long	fp_fetox, fp_ftwotox, fp_ftentox, fp_ill
+-	.long	fp_flogn, fp_flog10, fp_flog2, fp_ill
+-	.long	fp_fabs, fp_fcosh, fp_fneg, fp_ill
+-	.long	fp_facos, fp_fcos, fp_fgetexp, fp_fgetman
++	.long	fp_fmove_mem2fp, fp_fint, fp_unimpl, fp_fintrz
++	.long	fp_fsqrt, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_fabs, fp_unimpl, fp_fneg, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_fgetexp, fp_fgetman
+ 	.long	fp_fdiv, fp_fmod, fp_fadd, fp_fmul
+ 	.long	fpa_fsgldiv, fp_frem, fp_fscale, fpa_fsglmul
+-	.long	fp_fsub, fp_ill, fp_ill, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
+-	.long	fp_fsincos0, fp_fsincos1, fp_fsincos2, fp_fsincos3
+-	.long	fp_fsincos4, fp_fsincos5, fp_fsincos6, fp_fsincos7
+-	.long	fp_fcmp, fp_ill, fp_ftst, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
+-	.long	fp_fsmove, fp_fssqrt, fp_ill, fp_ill
+-	.long	fp_fdmove, fp_fdsqrt, fp_ill, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
+-	.long	fp_fsabs, fp_ill, fp_fsneg, fp_ill
+-	.long	fp_fdabs, fp_ill, fp_fdneg, fp_ill
+-	.long	fp_fsdiv, fp_ill, fp_fsadd, fp_fsmul
+-	.long	fp_fddiv, fp_ill, fp_fdadd, fp_fdmul
+-	.long	fp_fssub, fp_ill, fp_ill, fp_ill
+-	.long	fp_fdsub, fp_ill, fp_ill, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
+-	.long	fp_ill, fp_ill, fp_ill, fp_ill
++	.long	fp_fsub, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_fcmp, fp_unimpl, fp_ftst, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_fsmove, fp_fssqrt, fp_unimpl, fp_unimpl
++	.long	fp_fdmove, fp_fdsqrt, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_fsabs, fp_unimpl, fp_fsneg, fp_unimpl
++	.long	fp_fdabs, fp_unimpl, fp_fdneg, fp_unimpl
++	.long	fp_fsdiv, fp_unimpl, fp_fsadd, fp_fsmul
++	.long	fp_fddiv, fp_unimpl, fp_fdadd, fp_fdmul
++	.long	fp_fssub, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_fdsub, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++	.long	fp_unimpl, fp_unimpl, fp_unimpl, fp_unimpl
++
++	| Not emulated: the transcendental functions (FSIN, FETOX, FLOGN
++	| and the rest, which used to return their argument unchanged)
++	| and the reserved opmodes. fp_check_opmode sends them to fp_ill
++	| before decoding; should one get here anyway, the stack holds
++	| fp_finalrounding as return address and the saved %a0/%a1: drop
++	| them and leave through fp_ill, so that fpu_emu sends SIGILL at
++	| the instruction, as an FPU-less Mac raises a line F exception,
++	| instead of storing a wrong result.
++fp_unimpl:
++	printf	PINSTR,"not emulated\n"
++	lea	(12,%sp),%sp
++	jra	fp_ill
+ 
+ 	| Instructions follow
+ 
+diff --git a/arch/m68k/math-emu/fp_trig.c b/arch/m68k/math-emu/fp_trig.c
+deleted file mode 100644
+index 5f49de3..0000000
+--- a/arch/m68k/math-emu/fp_trig.c
++++ /dev/null
+@@ -1,165 +0,0 @@
+-/*
+-
+-  fp_trig.c: floating-point math routines for the Linux-m68k
+-  floating point emulator.
+-
+-  Copyright (c) 1998-1999 David Huggins-Daines / Roman Zippel.
+-
+-  I hereby give permission, free of charge, to copy, modify, and
+-  redistribute this software, in source or binary form, provided that
+-  the above copyright notice and the following disclaimer are included
+-  in all such copies.
+-
+-  THIS SOFTWARE IS PROVIDED "AS IS", WITH ABSOLUTELY NO WARRANTY, REAL
+-  OR IMPLIED.
+-
+-*/
+-
+-#include "fp_emu.h"
+-#include "fp_trig.h"
+-
+-struct fp_ext *fp_fsin(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsin\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fcos(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fcos\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_ftan(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("ftan\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fasin(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fasin\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_facos(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("facos\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fatan(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fatan\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fsinh(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsinh\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fcosh(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fcosh\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_ftanh(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("ftanh\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fatanh(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fatanh\n");
+-
+-	fp_monadic_check(dest, src);
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fsincos0(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsincos0\n");
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fsincos1(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsincos1\n");
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fsincos2(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsincos2\n");
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fsincos3(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsincos3\n");
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fsincos4(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsincos4\n");
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fsincos5(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsincos5\n");
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fsincos6(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsincos6\n");
+-
+-	return dest;
+-}
+-
+-struct fp_ext *fp_fsincos7(struct fp_ext *dest, struct fp_ext *src)
+-{
+-	uprint("fsincos7\n");
+-
+-	return dest;
+-}
+diff --git a/arch/m68k/math-emu/fp_trig.h b/arch/m68k/math-emu/fp_trig.h
+deleted file mode 100644
+index 1aae8ab..0000000
+--- a/arch/m68k/math-emu/fp_trig.h
++++ /dev/null
+@@ -1,51 +0,0 @@
+-/*
+-
+-  fp_trig.h: floating-point math routines for the Linux-m68k
+-  floating point emulator.
+-
+-  Copyright (c) 1998 David Huggins-Daines.
+-
+-  I hereby give permission, free of charge, to copy, modify, and
+-  redistribute this software, in source or binary form, provided that
+-  the above copyright notice and the following disclaimer are included
+-  in all such copies.
+-
+-  THIS SOFTWARE IS PROVIDED "AS IS", WITH ABSOLUTELY NO WARRANTY, REAL
+-  OR IMPLIED.
+-
+-*/
+-
+-#ifndef _FP_TRIG_H
+-#define _FP_TRIG_H
+-
+-#include "fp_emu.h"
+-
+-/* floating point trigonometric instructions:
+-
+-   the arguments to these are in the "internal" extended format, that
+-   is, an "exploded" version of the 96-bit extended fp format used by
+-   the 68881.
+-
+-   they return a status code, which should end up in %d0, if all goes
+-   well.  */
+-
+-struct fp_ext *fp_fsin(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fcos(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_ftan(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fasin(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_facos(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fatan(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fsinh(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fcosh(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_ftanh(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fatanh(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fsincos0(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fsincos1(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fsincos2(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fsincos3(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fsincos4(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fsincos5(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fsincos6(struct fp_ext *dest, struct fp_ext *src);
+-struct fp_ext *fp_fsincos7(struct fp_ext *dest, struct fp_ext *src);
+-
+-#endif /* _FP_TRIG_H */

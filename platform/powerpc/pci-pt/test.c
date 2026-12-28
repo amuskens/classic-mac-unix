@@ -5,7 +5,8 @@
  * memory. Never run it on a real Mac.
  *
  * On the kernel command line: line=1 if the interrupt is masked at the line,
- * twins=1 if two e1000 cards share one line.
+ * twins=1 if two e1000 cards share one line, guest=1 in a guest whose cards are
+ * passed through by copland-pci-pt.
  */
 #include <dirent.h>
 #include <endian.h>
@@ -133,7 +134,7 @@ static int dma_lands(int fd, volatile uint8_t *page, uint32_t phys)
     return page[12] & 1;
 }
 
-static void test_e1000(const char *name)
+static void test_e1000(const char *name, int guest)
 {
     uint8_t *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
@@ -194,7 +195,10 @@ static void test_e1000(const char *name)
         check(!dma_lands(fd, page, phys), "the card cannot write memory");
         /* The control: the same request must land once root turns it on. */
         sysfs_command(name, 4);
-        check(dma_lands(fd, page, phys), "control: it can with bus mastering on");
+        if (guest)
+            check(!dma_lands(fd, page, phys), "nor when the guest turns bus mastering on");
+        else
+            check(dma_lands(fd, page, phys), "control: it can with bus mastering on");
     }
     munmap((void *)m, 1 << 17);
     close(fd);
@@ -267,8 +271,8 @@ static void test_rtl(const char *name)
 int main(void)
 {
     char e1000[2][16], rtl[1][16];
-    const char *s = getenv("line"), *t = getenv("twins");
-    int line = s && *s == '1', twins = t && *t == '1';
+    const char *s = getenv("line"), *t = getenv("twins"), *g = getenv("guest");
+    int line = s && *s == '1', twins = t && *t == '1', guest = g && *g == '1';
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     mount("proc", "/proc", "proc", 0, NULL);
@@ -278,7 +282,7 @@ int main(void)
     if (twins) {
         test_twins(e1000, line);
     } else {
-        test_e1000(e1000[0]);
+        test_e1000(e1000[0], guest);
         check(find("0x10ec", "0x8139", rtl, 1) == 1, "RTL8139 present");
         test_rtl(rtl[0]);
     }

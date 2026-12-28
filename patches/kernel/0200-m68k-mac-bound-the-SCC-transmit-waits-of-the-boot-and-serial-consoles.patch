@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 24 Dec 2026 12:00:00 +0100
+Subject: [PATCH] m68k: mac: bound the SCC transmit waits of the boot and
+ serial consoles
+
+head.S serial_putc (every Mac kernel with CONFIG_EARLY_PRINTK, which
+also defines SERIAL_DEBUG) and pmz_console_putchar() poll "transmit
+buffer empty" with no limit.  An SCC that never drains then stops the
+boot for good with nothing on the screen: the SCC of a PowerBook or
+Duo is powered through the PMU and Linux never powers it, and on a IIfx
+(or a Quadra 900/950) whose Serial Switch control panel is not set to
+Compatible, Penguin's SCC address is the SCC IOP's host interface.
+
+head.S: give up after 65536 polls (dbne on a word count), drop the
+character and stop waiting on that channel for the rest of the boot
+(one flag byte per channel in the init data).  head.S programs the SCC
+for 38400 baud itself, so a character takes 260 us, while 65536 polls
+take 6.5 ms even at 100 ns a poll (an SCC read on the Mac I/O bus is
+slower than that); a working SCC never reaches the limit.  The writes
+to a working SCC are the same as before.
+
+pmac_zilog: look at most 20000 times, 5 us apart (100 ms), then drop
+the character, set PMACZILOG_FLAG_CONS_STUCK and log once
+(printk_deferred: this runs inside the console's write).  The console
+registers before calibrate_delay() and replays the boot log while
+udelay() still spins for next to nothing, so the bound is counted in
+SCC reads and set high enough for that phase too: 20000 reads take
+about 5 ms even at a quarter of a microsecond a read, two characters
+at 4800 baud.  While the flag is set each character gets one look and
+is dropped if the buffer is still full, so a dead port costs about
+nothing per printk; the first character that goes out clears the flag.
+
+This bounds only the polled console paths.  A tty write to a dead port
+(/dev/console when console=ttyS0 comes last on the command line) still
+waits for a transmit interrupt that never comes; that is for the
+command line of such Macs to avoid.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/m68k/kernel/head.S         |   38 +++++++++++++++++++++++++++++++++-----
+ drivers/tty/serial/pmac_zilog.c |   31 +++++++++++++++++++++++++++++--
+ drivers/tty/serial/pmac_zilog.h |    1 +
+ 3 files changed, 64 insertions(+), 6 deletions(-)
+
+--- a/arch/m68k/kernel/head.S
++++ b/arch/m68k/kernel/head.S
+@@ -3218,18 +3218,42 @@
+ 
+ #ifdef CONFIG_MAC
+ 	is_not_mac(5f)
++	/*
++	 * Wait for "transmit buffer empty" (RR0 bit 2) at most 65536 polls,
++	 * then drop the character and stop waiting on that channel for the
++	 * rest of the boot.  Even at 100 ns a poll that is 6.5 ms, and a
++	 * character takes 260 us at the 38400 baud set up above, so a
++	 * working SCC never reaches the limit.  An SCC that never drains
++	 * (powered off on a PowerBook, behind the IIfx SCC IOP when the
++	 * Serial Switch is not set to Compatible) would otherwise hang the
++	 * boot with a blank screen.
++	 */
+ #if defined(MAC_USE_SCC_A) || defined(MAC_USE_SCC_B)
+ 	movel	%pc@(L(mac_sccbase)),%a1
++	lea	%pc@(L(mac_scc_stuck)),%a0
+ #endif
+ #ifdef MAC_USE_SCC_A
++	tstb	%a0@
++	jne	4f
++	movew	#0xffff,%d1
+ 3:	btst	#2,%a1@(mac_scc_cha_a_ctrl_offset)
+-	jeq	3b
+-	moveb	%d0,%a1@(mac_scc_cha_a_data_offset)
++	dbne	%d1,3b
++	jne	31f
++	st	%a0@
++	jra	4f
++31:	moveb	%d0,%a1@(mac_scc_cha_a_data_offset)
++4:
+ #endif	/* MAC_USE_SCC_A */
+ #ifdef MAC_USE_SCC_B
+-4:	btst	#2,%a1@(mac_scc_cha_b_ctrl_offset)
+-	jeq	4b
+-	moveb	%d0,%a1@(mac_scc_cha_b_data_offset)
++	tstb	%a0@(1)
++	jne	L(serial_putc_done)
++	movew	#0xffff,%d1
++3:	btst	#2,%a1@(mac_scc_cha_b_ctrl_offset)
++	dbne	%d1,3b
++	jne	41f
++	st	%a0@(1)
++	jra	L(serial_putc_done)
++41:	moveb	%d0,%a1@(mac_scc_cha_b_data_offset)
+ #endif	/* MAC_USE_SCC_B */
+ 	jra	L(serial_putc_done)
+ 5:
+@@ -4045,6 +4069,10 @@
+ 	.long	0
+ L(mac_sccbase):
+ 	.long	0
++L(mac_scc_stuck):
++	.byte	0		/* channel A never drained: no more waits */
++	.byte	0		/* channel B never drained: no more waits */
++	.align	4
+ #endif /* CONFIG_MAC */
+ 
+ #if defined (CONFIG_APOLLO)
+--- a/drivers/tty/serial/pmac_zilog.c
++++ b/drivers/tty/serial/pmac_zilog.c
+@@ -1855,15 +1855,44 @@
+ }
+ 
+ #ifdef CONFIG_SERIAL_PMACZILOG_CONSOLE
++
++/*
++ * How many times the console looks at the transmit buffer before it
++ * gives up on a character: an SCC that never drains (unpowered on a
++ * PowerBook, hidden behind the IIfx SCC IOP) would otherwise stop every
++ * printk, and so the boot, for good.  With udelay(5) between looks that
++ * is 100 ms.  The console registers before calibrate_delay(), though,
++ * and replays the boot log while udelay() still spins for next to
++ * nothing; then the bound is 20000 SCC reads, about 5 ms at a quarter
++ * of a microsecond a read, still two characters at 4800 baud.
++ */
++#define PMZ_CONSOLE_TX_POLLS	20000
+ 
+ static void pmz_console_putchar(struct uart_port *port, unsigned char ch)
+ {
+ 	struct uart_pmac_port *uap =
+ 		container_of(port, struct uart_pmac_port, port);
++	unsigned int polls = PMZ_CONSOLE_TX_POLLS;
+ 
+-	/* Wait for the transmit buffer to empty. */
+-	while ((read_zsreg(uap, R0) & Tx_BUF_EMP) == 0)
++	/*
++	 * After one timeout, look once per character and drop it while
++	 * the buffer is still full, so a dead port costs no time.
++	 */
++	if (uap->flags & PMACZILOG_FLAG_CONS_STUCK)
++		polls = 0;
++
++	/* Wait for the transmit buffer to empty. */
++	while ((read_zsreg(uap, R0) & Tx_BUF_EMP) == 0) {
++		if (polls-- == 0) {
++			/* deferred: this runs inside the console's write */
++			printk_deferred_once(KERN_WARNING "pmac_zilog: ttyS%u does not drain, console output dropped\n",
++					     port->line);
++			uap->flags |= PMACZILOG_FLAG_CONS_STUCK;
++			return;
++		}
+ 		udelay(5);
++	}
++	uap->flags &= ~PMACZILOG_FLAG_CONS_STUCK;
+ 	write_zsdata(uap, ch);
+ }
+ 
+--- a/drivers/tty/serial/pmac_zilog.h
++++ b/drivers/tty/serial/pmac_zilog.h
+@@ -47,6 +47,7 @@
+ #define PMACZILOG_FLAG_IS_OPEN		0x00002000
+ #define PMACZILOG_FLAG_IS_EXTCLK	0x00008000
+ #define PMACZILOG_FLAG_BREAK		0x00010000
++#define PMACZILOG_FLAG_CONS_STUCK	0x00020000
+ 
+ 	unsigned char			parity_mask;
+ 	unsigned char			prev_status;

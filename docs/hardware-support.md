@@ -19,31 +19,31 @@ beta.
 ## Fixes on open branches
 
 The audit found problems that can be fixed without hardware. These
-branches carry the fixes. None of them is merged, and some are not yet
-pull requests. `tools/ram-floor-test` has not been started. Until a
-branch merges, its problem is still in the image, and the notes below
-still apply.
+branches carry the fixes; the State column says which have merged (as of
+2026-12-28). `tools/ram-floor-test` has not been started. Until a branch
+merges, its problem is still in the image, and the notes below still
+apply.
 
-| Branch | What it changes |
-|---|---|
-| `tools/beta-rom-import` | A beta image without the owner's Mac ROM. At first boot it imports the tester's own ROM file. |
-| `kernel/bounded-scc-waits` | Serial output stops waiting for a serial chip that never empties. Today the boot can hang there (IIfx, Duos, a dead serial chip). |
-| `kernel/panic-to-text-console` | A kernel panic under the desktop shows on the screen. Today the screen just freezes. |
-| `kernel/mac-memory-checks` | A clear kernel line when RAM is lost below the first memory chunk, and checks for a frame buffer inside RAM. |
-| `kernel/macfb-030-fixes` | macfb fixes for 68030 models from the audit (onboard video, models missing from macfb, bad boot data). The boot console uses the nearest standard colours on cards with no palette writer. |
-| `kernel/rtc-class` | A clock set in Linux is kept; the Mac's time zone is taken into account. |
-| `kernel/030-config-gaps` | Without an FPU, sine, log and the other missing functions stop the program (SIGILL) instead of giving a wrong answer. No NuBus poll on Macs without slots. PDS Ethernet and the PowerBook 150's IDE are not in it. |
-| `macbox/030-bus-error-frame` | On a 68030, a bus error in one Mac program should end that program, not the whole MacBox. |
-| `macbox/fbdev-slack-24bpp` | Full-screen MacBox: room after the frame buffer, and 24-bit screens. |
-| `macbox/no-sound-without-pcm` | Where there is no sound device (every 68030 Mac), MacBox installs no Mac sound driver and spends no time on sound. |
-| `desktop/low-depth-and-memory` | Less desktop memory at Thousands and Millions; screen blanking on fixed palettes. |
-| `desktop/grey-display-detect` | More grey panels get the grey palette, and two boot words choose grey or colour by hand. |
-| `desktop/startup-disk-duo-dock` | Startup Disk works on a docked Duo. |
-| `tools/serial-console-38400` | One serial speed, 38400, for the kernel and the login. Today the login answers at 9600. |
-| `tools/trusted-diagnostic-cmdlines` | A few diagnostic command lines that keep the desktop. Today any change to Penguin's line turns the desktop and MacBox off. |
-| `tools/empty-cmdline-notice` | A clear message when Penguin hands Linux an empty command line. |
-| `tools/copland-report` | `copland-report`: one command that writes a hardware report a tester can send back. |
-| `tools/ram-floor-test` | Not started. Planned: the RAM floor of the portable image at 10 MB, measured in QEMU and Snow ([universal-image.md](universal-image.md)). |
+| Branch | State | What it changes |
+|---|---|---|
+| `tools/beta-rom-import` | merged (#169) | A beta image without the owner's Mac ROM. At first boot it imports the tester's own ROM file. |
+| `kernel/bounded-scc-waits` | merged (#159) | Serial output stops waiting for a serial chip that never empties. Today the boot can hang there (IIfx, Duos, a dead serial chip). |
+| `kernel/panic-to-text-console` | merged (#160) | A kernel panic under the desktop shows on the screen. Today the screen just freezes. |
+| `kernel/mac-memory-checks` | open (#161) | A clear kernel line when RAM is lost below the first memory chunk, and checks for a frame buffer inside RAM. |
+| `kernel/macfb-030-fixes` | open (#162) | macfb fixes for 68030 models from the audit (onboard video, models missing from macfb, bad boot data). The boot console uses the nearest standard colours on cards with no palette writer. |
+| `kernel/rtc-class` | merged (#163) | A clock set in Linux is kept; the Mac's time zone is taken into account. |
+| `kernel/030-config-gaps` | merged (#164) | Without an FPU, sine, log and the other missing functions stop the program (SIGILL) instead of giving a wrong answer. No NuBus poll on Macs without slots. PDS Ethernet and the PowerBook 150's IDE are not in it. |
+| `macbox/030-bus-error-frame` | merged (#149) | On a 68030, a bus error in one Mac program should end that program, not the whole MacBox. |
+| `macbox/fbdev-slack-24bpp` | merged (#150) | Full-screen MacBox: room after the frame buffer, and 24-bit screens. |
+| `macbox/no-sound-without-pcm` | merged (#151) | Where there is no sound device (every 68030 Mac), MacBox installs no Mac sound driver and spends no time on sound. |
+| `desktop/low-depth-and-memory` | merged (#152) | Less desktop memory at Thousands and Millions; screen blanking on fixed palettes. |
+| `desktop/grey-display-detect` | merged (#153) | More grey panels get the grey palette, and two boot words choose grey or colour by hand. |
+| `desktop/startup-disk-duo-dock` | merged (#154) | Startup Disk works on a docked Duo. |
+| `tools/serial-console-38400` | merged (#165) | One serial speed, 38400, for the kernel and the login. Today the login answers at 9600. |
+| `tools/trusted-diagnostic-cmdlines` | open (#166) | A few diagnostic command lines that keep the desktop. Today any change to Penguin's line turns the desktop and MacBox off. |
+| `tools/empty-cmdline-notice` | merged (#167) | Boot Linux's 24-bit alert names the SE/30, II, IIx and IIcx and says when MODE32 is needed. The on-screen notice for an empty command line is still open. |
+| `tools/copland-report` | open (#168) | `copland-report`: one command that writes a hardware report a tester can send back. |
+| `tools/ram-floor-test` | not started | Not started. Planned: the RAM floor of the portable image at 10 MB, measured in QEMU and Snow ([universal-image.md](universal-image.md)). |
 
 ## Evidence levels
 
@@ -82,7 +82,10 @@ means keep the model out of the beta.
 
 ## Requirements
 
-- **A 68030 or 68040 with an MMU.** The installer stops on a 68020.
+- **A 68030 or 68040 with an MMU.** Linux needs paged memory. The
+  installer stops on a 68020. A 68020 with a 68851 PMMU could run Linux,
+  but the kernel is built without `CONFIG_M68020` (see "Kernel options
+  that stay off" below).
 - **32-bit addressing.** The SE/30, II, IIx and IIcx ROMs are not 32-bit
   clean. Mac OS on those machines needs MODE32 7.5 or the 32-bit System
   Enabler, and 32-bit addressing turned on in the Memory control panel,
@@ -99,7 +102,8 @@ means keep the model out of the beta.
   ([universal-image.md](universal-image.md)). Ask wave 1 testers for
   16 MB or more, 12 MB on the LC III class. Plan on 16 MB or more for one
   Mac, and 32 MB or more for several Macs or snapshots (the installer's
-  RAM thresholds, [installer.md](installer.md)).
+  RAM thresholds, [installer.md](installer.md)). The kernel is about
+  3.3 MB today (3.7 MB with ext4).
 - **Lost RAM.** On a IIci or IIsi with built-in video, Penguin loads Linux
   into bank B, and Linux drops all of bank A. The kernel then prints
   "Ignoring memory chunk ... before the first chunk". Use a NuBus card on
@@ -113,27 +117,27 @@ means keep the model out of the beta.
   writer, Linux cannot change the colours at 256 colours or fewer: the
   text console is then unreadable, and the desktop is right only if Mac OS
   left its standard palette. Thousands or Millions are the safe choice.
-- **FPU.** Without an FPU, Linux emulates one. MacBox reads "FPU: none"
+- **FPU.** Without an FPU, Linux emulates one (`CONFIG_M68KFPU_EMU`),
+  tested only in QEMU (`tools/fpu-emu-test`). MacBox reads "FPU: none"
   from `/proc/cpuinfo` and tells its Mac there is no FPU
   (`macbox/basilisk/host_fpu.h`), so Mac programs that ask take their
   software path. The kernel's emulator does not compute sine, cosine,
-  tangent, log or exp: those return their argument. Copland's own
-  programs do not use them. A Linux program built with glibc that calls
-  them gets wrong answers. `kernel/030-config-gaps` (not merged) makes
-  them stop the program instead.
+  tangent, log or exp: since kernel patch 0213 those raise SIGILL instead
+  of returning the argument, so a glibc program that calls them (BusyBox
+  awk's `exp` or `x^y`, for one) stops with "Illegal instruction".
+  Copland's own programs do not use them. See "FPU" in
+  [duo-230.md](duo-230.md).
 - **Sound.** 68030 Macs are silent. The sound driver supports only the
   Quadra 610 and 800.
 - **MacBox needs a 32-bit-clean ROM.** The SE/30, II, IIx and IIcx ROMs are
   not, so those Macs get the Linux desktop only. The IIci, IIsi, IIvx and
-  LC ROMs pass MacBox's check but have never run in it. Today every image
-  carries the build Mac's Quadra ROM. The beta image is meant to carry
-  no ROM: each tester would supply their own (`tools/beta-rom-import`,
-  not merged).
+  LC ROMs pass MacBox's check but have never run in it. A beta image
+  built with `NO_ROM=1` carries no ROM: each tester supplies their own,
+  imported at first boot ([universal-image.md](universal-image.md)).
 - **Storage.** A SCSI disk or a BlueSCSI. The disk holds a Mac OS partition
   with Penguin and a Linux partition ([disk-boot.md](disk-boot.md)).
 - **Serial console.** The modem port, 8N1, with a Mac 8-pin mini-DIN
-  serial cable. Until `tools/serial-console-38400` merges, the kernel
-  prints at 38400 baud and the login answers at 9600.
+  serial cable, at 38400 baud for both the kernel and the login.
 - **The command line.** Until `tools/trusted-diagnostic-cmdlines` merges,
   any change to Penguin's command line marks the boot untrusted: no
   automatic login, no desktop and no MacBox ([accounts.md](accounts.md)).
@@ -223,7 +227,7 @@ desktop, and the Macintosh TV or any 8 MB Mac beyond a shell.
    line unless the runbook tells you to.
 4. If you can, log the serial console (modem port) on another computer for
    the whole boot.
-5. When `tools/copland-report` is in your image (it is not merged yet):
+5. When `tools/copland-report` is in your image (it is not merged yet, #168):
    run `doas copland-report` in a terminal, or boot once with
    `cardreport` on the command line. Until
    `tools/trusted-diagnostic-cmdlines` merges, that boot has no desktop.
@@ -248,6 +252,19 @@ Emulators: QEMU `q800` (a 68040, for the Quadra path) and Snow's SE/30
 (a 68030; [se30-boot.md](se30-boot.md)). Snow has no IIcx video card ROM
 on the build Mac. MAME has drivers for the other 68030 models but not
 their ROMs here, so nothing from the IIvx class up has run anywhere.
+
+## Kernel options that stay off
+
+Weighed for the 68030 machines on 24 Dec 2026 (kernel 6.18.68, the
+portable configuration; `size` of vmlinux, text + data + bss, each step
+on top of the one before; logs in the `kernel/030-config-gaps` worktree's
+`out/kbuild-*.log`). Each kernel booted to `rcS: done` in QEMU's q800.
+
+| option | for | cost | decision |
+|---|---|---|---|
+| `CONFIG_M68020` | a Mac II with a 68851 PMMU | +48 bytes | off: the 68851 path has never run under any emulator here, and the installer stops on a 68020 ([installer.md](installer.md)); cheap to turn on once a Mac II with a 68851 can be tested |
+| `CONFIG_MAC89x0` (+ `NET_VENDOR_CIRRUS`) | DaynaPort CS / LC-CS cards (CS8900) | +6.5 KB | off until someone has such a card ([cards.md](cards.md)) |
+| `CONFIG_ATA`, `ATA_SFF`, `PATA_PLATFORM` | the internal IDE disk of the PowerBook 150 (and the 68LC040 Quadra/Performa 630 family) | +74 KB | off: every machine would pay 74 KB of RAM for two models nobody here has; Copland boots from SCSI |
 
 ## What this means for the design
 
