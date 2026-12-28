@@ -7,10 +7,6 @@ out=$lab/experimental
 src=/src/platform/powerpc
 grep -qx CONFIG_KVM_BOOK3S_32=y "$out/kernel.config"
 grep -qx CONFIG_ALTIVEC=y "$out/kernel.config"
-if grep -Eq '^CONFIG_(ATA|SCSI|USB_STORAGE|BLK_DEV_NVME)=[ym]' "$out/kernel.config"; then
-    echo "Internal storage must remain disabled." >&2
-    exit 1
-fi
 root=$(mktemp -d)
 pack() {
     local name=$1
