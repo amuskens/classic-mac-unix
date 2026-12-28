@@ -6,15 +6,29 @@ to OUT/serial.log), the QEMU monitor for screenshots, keys and the pointer
 (relative moves after pinning it to the top-left corner), and desk's log
 (desk runs verbose) for the windows on the screen.
 """
-import os, re, socket, subprocess, threading, time
+import os, re, socket, subprocess, sys, threading, time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "accounts"))
+from testpassword import TEST_PASSWORD, initrd_with_password  # noqa: E402
 
 
 class Desk:
     def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
                  initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None, audio_socket=None, ethernet=None, audio_wav=None,
-                 icount=None, pram=None):
+                 icount=None, pram=None, test_password=True):
         self.out = os.path.abspath(out)
         os.makedirs(self.out, exist_ok=True)
+        # mac has no password in the image, and the desktop asks for one
+        # before anything runs as mac. Unless the test is about that step,
+        # boot a copy of the initramfs that gives mac the test password
+        # (tools/accounts/testpassword.py; docs/accounts.md, "Tests").
+        self.password = TEST_PASSWORD if initrd and test_password else None
+        if self.password:
+            initrd = initrd_with_password(initrd, self.out)
+        # A disk (no initramfs) keeps its own /etc/shadow: if the desktop
+        # shows the step, type the test password into it, as a person at
+        # the keyboard would (pass_first_password below).
+        self.step_password = TEST_PASSWORD if test_password and not initrd and "desktop" in append.split() else None
         self.sw, self.sh_ = (int(v) for v in geometry.split("x")[:2])
         # (Unix socket paths must stay under 104 bytes: not in OUT)
         self.mon = f"/tmp/amx-mon-{os.getpid()}.sock"
@@ -87,6 +101,11 @@ class Desk:
             stdin=subprocess.DEVNULL, stdout=open(f"{self.out}/qemu.out", "wb"), stderr=subprocess.STDOUT)
         self.ser = None
         self.ptr = [0, 0]
+        self.step_done = threading.Event()
+        if self.step_password:
+            threading.Thread(target=self.pass_first_password, daemon=True).start()
+        else:
+            self.step_done.set()
 
     # ------------------------------------------------------------ report
     def note(self, text):
@@ -156,8 +175,8 @@ class Desk:
             time.sleep(0.5)
         return ""
 
-    def screen(self, name=None):
-        ppm = f"{self.out}/cur.ppm"
+    def screen(self, name=None, ppm=None):
+        ppm = ppm or f"{self.out}/cur.ppm"
         if os.path.exists(ppm): os.unlink(ppm)
         self.monitor(f"screendump {ppm}", 0.5)
         for _ in range(20):
@@ -188,6 +207,61 @@ class Desk:
         for ch in text:
             if ch.isupper(): self.key(f"shift-{ch.lower()}", 0.15)
             else: self.key(names.get(ch, ch), 0.15)
+
+    # ------------------------------------------------------------ first password
+    def first_step_shown(self):
+        """The first-password step is on the screen: desk's panel, 412 x 254
+        in the middle (users.h user_bounds), with its double frame and the
+        striped title bar (first_password.h user_frame)."""
+        try:
+            img = self.screen(ppm=f"{self.out}/step.ppm")
+        except RuntimeError:
+            return False
+        w, h, _ = img
+        x0, y0 = (w - 412) // 2, (h - 254) // 2
+        if x0 < 0 or y0 < 0:
+            return False
+        stripes = all(dark(img, x0 + 12, x0 + 60, y, y + 1) == 48 for y in range(y0 + 9, y0 + 21, 2))
+        gaps = all(dark(img, x0 + 12, x0 + 60, y, y + 1) == 0 for y in range(y0 + 10, y0 + 20, 2))
+        frame = (dark(img, x0, x0 + 1, y0, y0 + 254) == 254 and dark(img, x0 + 3, x0 + 4, y0 + 3, y0 + 251) == 248
+                 and dark(img, x0 + 1, x0 + 3, y0 + 30, y0 + 220) == 0)
+        return stripes and gaps and frame and white(img, x0 + 10, x0 + 400, y0 + 25, y0 + 32) > .9
+
+    def pass_first_password(self, timeout=900):
+        """For a disk whose account has no password: when S49desktop says
+        desk asks for it first, type TEST_PASSWORD twice into the step
+        (tools/accounts/testpassword.py, docs/accounts.md "Tests"). A test
+        aid only: it is what someone at the keyboard does, and it needs
+        nothing on the kernel command line."""
+        end = time.time() + timeout
+        try:
+            while time.time() < end and self.qemu.poll() is None:
+                m = re.search(r"desk: desktop started for \S+( \(first it asks for a password\))?", self.log_text())
+                if m:
+                    break
+                time.sleep(1)
+            else:
+                return
+            if not m.group(1):
+                return
+            self.note(f"first-password step: typing the test password ({TEST_PASSWORD})")
+            for attempt in range(4):
+                if not self.wait_for(self.first_step_shown, max(0, end - time.time()), 1):
+                    self.note("first-password step: not seen on the screen")
+                    return
+                time.sleep(1)
+                self.type(self.step_password)
+                self.key("ret", .3)
+                self.type(self.step_password)
+                self.key("ret", 2)
+                if self.wait_for(lambda: not self.first_step_shown(), 20, 1):
+                    self.note("first-password step: done")
+                    return
+                self.note(f"first-password step: still shown after attempt {attempt + 1}")
+        except Exception as e:  # (never take the harness down from here)
+            self.note(f"first-password step: {e!r}")
+        finally:
+            self.step_done.set()
 
     # ------------------------------------------------------------ pointer
     def ptr_home(self):

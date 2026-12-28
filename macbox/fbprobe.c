@@ -344,8 +344,14 @@ int main(int argc, char **argv)
 	row_bytes = (int)(var.xres * var.bits_per_pixel / 8) & ~15;
 	if (row_bytes > stride) row_bytes = stride & ~15;
 	rows = want_rows;
+	/* read-hot reads HOT_BYTES straight on from the first row, in video
+	 * memory and in the RAM copy: the rows must hold that much. */
+	if (row_bytes > 0 && (size_t)rows * row_bytes < HOT_BYTES)
+		rows = (HOT_BYTES + row_bytes - 1) / row_bytes;
 	if (rows > (int)var.yres) rows = var.yres;
-	if (row_bytes < HOT_BYTES / 4 || (size_t)rows * stride > fix.smem_len) {
+	/* The rows sit in the middle of the screen (top, below). */
+	if (row_bytes < HOT_BYTES / 4 || (size_t)rows * row_bytes < HOT_BYTES ||
+	    (size_t)((var.yres - rows) / 2 + rows) * stride > fix.smem_len) {
 		fprintf(stderr, "fbprobe: screen too small (%d bytes a row)\n", row_bytes);
 		return 1;
 	}

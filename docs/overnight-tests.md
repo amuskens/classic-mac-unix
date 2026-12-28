@@ -47,6 +47,14 @@ nothing about a real 68k Mac.
    scripts/make-universal.sh --stamp 3 --overnight overnight.conf \
        --remote-key ~/.ssh/copland_quadra_test.pub
    ```
+   The image's `mac` has no password, and the desktop asks for one at the
+   first boot before anything runs as `mac` (docs/accounts.md, "First
+   password"); the tests would wait for the desktop until then. Give the
+   cards one when they are made, as an SHA-256 crypt hash:
+   `MAC_PASSWORD_HASH="$(docker run --rm -it apple-linux-build openssl passwd -5 | tr -d '\r')" scripts/make-universal.sh ...`
+   (OpenSSL's `passwd -5`; macOS's LibreSSL lacks it; make-universal.sh
+   passes the variable on to make-hda.sh), or set it at each Mac's screen
+   on the first boot.
    For the first Duo night, also see [duo-230.md](duo-230.md). Keep a
    second Duo card built from a kernel without `CONFIG_ADB_PMU`. Then a
    hang in the PMU can be told apart from other failures.
