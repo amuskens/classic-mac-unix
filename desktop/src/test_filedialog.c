@@ -54,6 +54,7 @@ uint32_t plat_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return 
  * counts the time from when it came to each event */
 static uint32_t clock_ms = 100000;
 uint32_t plat_now_ms(void) { return clock_ms; }
+int plat_pid_alive(uint32_t pid) { return 1; }
 
 static struct {
 	int n, status, replacing;

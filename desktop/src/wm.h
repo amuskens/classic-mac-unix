@@ -170,6 +170,12 @@ extern int wm_display_share;
  * reading video memory first, once a poll has more than a small
  * change (default on). docs/desktop.md "Write-only copies". */
 extern int wm_write_only;
+/* DESK_LAUNCH (launch_progress.h). mac: the sender's own starting app
+ * window, for a Mac's stages; finder: the message came from the Finder's
+ * desktop window (BEGIN, with its icon); else a helper's, by token. */
+int wm_launch(const struct desk_launch *m, int with_icon, Win *mac, int finder);	/* 1: the dialog changed */
+/* Whether the launcher with this pid still runs (server: /proc). */
+int plat_pid_alive(uint32_t pid);
 /* DESK_BUSY from the Mac that owns W. */
 void wm_mac_busy(Win *w, int busy, uint32_t now);
 int wm_fullscreen(const Win *w);

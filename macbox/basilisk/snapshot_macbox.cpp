@@ -51,6 +51,8 @@
 #include "serial.h"
 #include "snapshot.h"
 #include "macbox_exit.h"
+#include "../../desktop/src/deskproto.h"	// (DESK_LS_SNAPSHOT)
+extern void DeskLaunchProgress(int stage, uint32 done, uint32 total);	// video_desk.cpp
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -1272,6 +1274,8 @@ static bool write_snapshot(const std::string &name, std::vector<out_chunk> &chun
 	uint32 nonzero = 0, run_start = 0, run_len = 0;
 	for (uint32 a = 0; ok && a < h.ram_len; a += 4096) {
 		const uint32 *w = (const uint32 *)a;
+		// desk's Opening dialog: pages so far (it sends four a second)
+		if (!(a & 0x3ffff)) DeskLaunchProgress(DESK_LS_SNAPSHOT, a >> 12, h.ram_len >> 12);
 		if (snapshot_page(w, s1, s2)) {
 			nonzero++;
 			if (run_len && run_start + run_len == a && run_len < 256 * 1024)

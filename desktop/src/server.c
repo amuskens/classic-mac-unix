@@ -177,6 +177,21 @@ static uint32_t now_ms(void)
 
 uint32_t plat_now_ms(void) { return now_ms(); }
 
+/* A launcher that has exited, or is a zombie, no longer runs. */
+int plat_pid_alive(uint32_t pid)
+{
+	char path[32], stat[128];
+	snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)pid);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	ssize_t n = read(fd, stat, sizeof stat - 1);
+	close(fd);
+	if (n <= 0) return 0;
+	stat[n] = 0;
+	const char *paren = strrchr(stat, ')');
+	return !paren || (paren[1] == ' ' && paren[2] != 'Z' && paren[2] != 'X');
+}
+
 uint32_t plat_now_us(void)
 {
 	struct timespec ts;
@@ -2377,6 +2392,7 @@ static void client_message(int slot)
 		struct desk_file_layout layout;
 		struct desk_busy busy;
 		struct desk_direct direct;
+		struct desk_launch launch;
 		char raw[DESK_CLIP_MSG_MAX + 4];
 	} m;
 	ssize_t n = recv(c->fd, &m, sizeof m, MSG_DONTWAIT);
@@ -2615,6 +2631,30 @@ static void client_message(int slot)
 	case DESK_FILE_LAYOUT:
 		if (n == sizeof m.layout && c->mac)
 			fdlg_layout(c, &m.layout);
+		break;
+	case DESK_LAUNCH:
+		/* The Opening dialog (launch_progress.h): the session's own
+		 * processes and root's launch helpers only */
+		if ((n != sizeof m.launch && n != DESK_LAUNCH_SHORT) || (c->uid && c->uid != sess_uid))
+			break;
+		m.launch.title[DESK_TITLE_LEN - 1] = 0;
+		m.launch.text[DESK_LAUNCH_TEXT - 1] = 0;
+		w = m.h.win ? client_win(c, m.h.win) : NULL;
+		if (c->mac) {
+			/* a Mac speaks for its own starting window only */
+			if (w && (w->flags & DESK_WF_APP) && !m.launch.token && m.launch.stage != DESK_LS_BEGIN)
+				wm_launch(&m.launch, 0, w, 0);
+		} else if (w && (w->flags & DESK_WF_DESKTOP))
+			wm_launch(&m.launch, n == sizeof m.launch, NULL, 1);
+		else if (!w && m.launch.token && m.launch.stage != DESK_LS_BEGIN) {
+			int shown = wm_launch(&m.launch, 0, NULL, 0);
+			/* A failure is answered: whether the dialog says it, or
+			 * the helper must (its launch has no dialog any more). */
+			if (m.launch.stage == DESK_LS_FAIL) {
+				struct desk_hdr answer = {DESK_LAUNCH, sizeof answer, shown && m.launch.text[0]};
+				send_msg(c, &answer, sizeof answer, -1);
+			}
+		}
 		break;
 	case DESK_BUSY:
 		if (n == sizeof m.busy && c->mac && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_POLL)) {

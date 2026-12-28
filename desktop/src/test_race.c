@@ -28,6 +28,7 @@ void plat_energy(int level) { (void)level; }
 int plat_mouse_pending(void) { return 0; }
 uint32_t plat_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000000u + tv.tv_usec; }
 uint32_t plat_now_ms(void) { return plat_now_us()/1000; }
+int plat_pid_alive(uint32_t pid) { return 1; }
 static volatile uint8_t *row;
 static int rowlen;
 static volatile int stop;

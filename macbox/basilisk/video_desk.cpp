@@ -1635,6 +1635,40 @@ void DeskIdleAgain(void)
 	pthread_mutex_unlock(&desk_busy_lock);
 }
 
+/*
+ *  Launch progress for desk's Opening dialog (desktop/src/launch_progress.h,
+ *  deskproto.h DESK_LAUNCH): Mac OS's boot milestones (DESK_LS_BOOT, from
+ *  the Mac thread: the driver install and the 1 Hz check) and the pages of
+ *  a first launch's snapshot (DESK_LS_SNAPSHOT). A new milestone goes at
+ *  once, page counts at most four times a second; nothing once the
+ *  application runs. Only an integrated app Mac has the dialog.
+ */
+void DeskLaunchProgress(int stage, uint32 done, uint32 total)
+{
+	static int last_stage;
+	static uint32 last_done;
+	static struct timespec last;
+	if (desk_fd < 0 || !desk_win || !desk_window_mode) return;
+	if (stage == last_stage && done == last_done) return;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	long ms = (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000;
+	if (stage == last_stage && stage != DESK_LS_BOOT && done != total && ms < 250) return;
+	struct desk_launch m;
+	memset(&m, 0, sizeof m);
+	m.h.type = DESK_LAUNCH;
+	m.h.len = DESK_LAUNCH_SHORT;
+	m.h.win = desk_win;
+	m.stage = stage;
+	m.done = done;
+	m.total = total;
+	if (send(desk_fd, &m, DESK_LAUNCH_SHORT, MSG_DONTWAIT | MSG_NOSIGNAL) == DESK_LAUNCH_SHORT) {
+		last_stage = stage;
+		last_done = done;
+		last = now;
+	}
+}
+
 void DeskVideoExit(void)
 {
 	if (desk_thread_active) {

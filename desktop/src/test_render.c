@@ -24,6 +24,7 @@
 #include "panels.h"
 #include "settings.h"
 #include "rom_note.h"
+#include "launch_progress.h"
 
 static int preferences = -1;
 int settings_directory(void) { return dup(preferences); }
@@ -117,6 +118,7 @@ int plat_direct_offer(Win *w) { direct_offers++; w->direct_fd = 99; return 0; }
 void plat_direct_revoke(Win *w) { direct_revokes++; w->direct_fd = -1; }
 static uint32_t fake_poll_clock;
 uint32_t plat_now_ms(void) { return 1000; }
+int plat_pid_alive(uint32_t pid) { return 1; }
 static int pending_mouse, check_cursor, cursor_samples, cursor_gaps;
 int plat_mouse_pending(void)
 {
@@ -2254,12 +2256,16 @@ static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 	wm_key(88,1,0,0,++t);
 	CHECK(wm_dock_mode() == DOCK_OFF && scr.pix[top] != C_BLACK, "F12 leaves the Dock off");
 	Win *launch = wm_create(64,48,0,0,"Launching",DESK_WF_APP|DESK_WF_RAW,guest,W,NULL,WK_CLIENT);
-	int lx = (W-304)/2, ly = H-84;
-	CHECK(scr.pix[ly*W+lx] == C_BLACK && scr.pix[(ly+45)*W+lx+150] == C_BLACK,
+	Rect lr = lp_rect(W, H);
+	int lx = lr.x0, ly = lr.y0;
+	CHECK(scr.pix[ly*W+lx] == C_BLACK && scr.pix[(ly+LP_BAR_Y)*W+lx+150] == C_BLACK,
 	      "launch progress dialog without a Dock");
 	shot(dir,"08e-dock-off-launch");
 	wm_destroy(launch);
-	CHECK(scr.pix[(ly+45)*W+lx+150] != C_BLACK, "dialog goes when the launch ends");
+	/* (it waits a moment for a clone, then goes: the next expiry) */
+	t += LP_GONE_MS + 1000;
+	wm_tick(t);
+	CHECK(scr.pix[(ly+LP_BAR_Y)*W+lx+150] != C_BLACK, "dialog goes when the launch ends");
 	check_consistent("failed launch clears the dialog and menu bar");
 	dock_prefs_init(501);
 	CHECK(wm_dock_mode() == DOCK_OFF, "reload Dock off");
@@ -3645,16 +3651,25 @@ int main(int argc, char **argv)
 	memcpy(rest, pix + W*(H-80), W*80);
 	unsigned cycle_pixels = 0;
 	/* Tick at the 65 ms launch period, as the main loop's deadline does. */
+	/* The Opening dialog's barber pole steps four times a second: the
+	 * inside of its bar, and nothing else of it */
+	const unsigned pole_pixels = (LP_BAR_W - 2) * (LP_BAR_H - 2);
 	for (int k = 0; k < 20; k++) {
 		dock_pixels = 0;
+		int pole = lp_pole(t);
 		wm_tick(t += 65);
+		if (pole != lp_pole(t)) {
+			CHECK(dock_pixels >= pole_pixels, "the pole step %d", k);
+			dock_pixels -= pole_pixels;
+		}
 		cycle_pixels += dock_pixels;
 		CHECK(k < 16 ? dock_pixels > 0 && dock_pixels <= 32*38 : dock_pixels == 0,
 		      "bounce frame %d submits %u pixels",k,dock_pixels);
 		CHECK(!memcmp(visible,pix,sizeof visible), "present all changed bounce pixels");
 		if (k == 4 || k == 12) {
 			/* The 32-pixel tile rests seven pixels above the screen edge. */
-			int top = 0;
+			/* (from row 10: the Opening dialog's bar ends above it) */
+			int top = 10;
 			while (top < 80 && !memcmp(rest + W*top, pix + W*(H-80+top), W)) top++;
 			int rise = 80 - 7 - 32 - top;
 			CHECK(rise == (k == 4 ? 18 : 9), "launch bounce peak %d pixels", rise);
@@ -3663,7 +3678,7 @@ int main(int argc, char **argv)
 	}
 	printf("Dock bounce: %u pixels per cycle\n",cycle_pixels);
 	CHECK(cycle_pixels == 32*(16*32+2*(18+9)), "bounce repaints only the swept icon area");
-	CHECK(!memcmp(rest, pix + W*(H-80), W*80), "launch icon returns to baseline");
+	CHECK(!memcmp(rest + W*10, pix + W*(H-70), W*70), "launch icon returns to baseline");
 	int right = W/2;
 	while (right < W && pix[(H-47)*W+right] == C_BLACK) right++;
 	int launch_center = right - 5 - 42 - 8 - 21;
@@ -3698,7 +3713,9 @@ int main(int argc, char **argv)
 	wm_redraw_all();
 	for (int k = 0; k < 20; k++) {
 		dock_pixels = 0;
+		int pole = lp_pole(t);
 		wm_tick(t += 100);
+		if (pole != lp_pole(t)) dock_pixels -= pole_pixels;
 		CHECK(dock_pixels < 32*32, "compressed bounce uses scaled bounds");
 		check_consistent("compressed bounce");
 	}

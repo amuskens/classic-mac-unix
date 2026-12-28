@@ -20,6 +20,7 @@
 #ifndef DESK_PROTO_H
 #define DESK_PROTO_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "../../macbox/sf_layout.h"
 
@@ -67,6 +68,8 @@ enum {
 	DESK_RESTRICT,		/* desk_hdr: from now on this connection has one plain window and the
 				 * clipboard, and nothing else (rules: restrict.h). There is no way back. */
 	DESK_MENU,		/* desk_menu: one of a native window's own menus, after Edit */
+	DESK_LAUNCH,		/* desk_launch: how an application's launch is going, for the
+				 * Opening dialog (launch_progress.h) */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -253,6 +256,44 @@ struct desk_busy {
 	struct desk_hdr h;
 	uint32_t busy;
 };
+
+/*
+ * Launch progress (docs/desktop.md, "The Opening dialog"). The Finder sends
+ * DESK_LS_BEGIN from its desktop window as soon as the user opens an
+ * application, with a new token, the launcher's pid and the icon, and
+ * starts the launcher with DESK_LAUNCH=TOKEN in its environment. The
+ * launch helpers (`desk launch-progress`, as the session's user or root)
+ * send the stages before the Mac starts, with that token. A Mac sends its
+ * own stages with token 0 and its window in h.win. The dialog closes when
+ * the Mac's first window appears, or after DESK_LS_END or DESK_LS_FAIL.
+ * Only DESK_LS_BEGIN carries the icon: shorter messages end at pixels.
+ */
+enum {
+	DESK_LS_BEGIN = 1,	/* the user opened the application (Finder only) */
+	DESK_LS_COPY,		/* copying it to the Mac disk: done/total bytes */
+	DESK_LS_START,		/* starting its Mac (macbox-app, macbox-local) */
+	DESK_LS_BOOT,		/* Mac OS starting: done/total milestones (DESK_BOOT_*) */
+	DESK_LS_SNAPSHOT,	/* first launch: writing the snapshot, done/total pages */
+	DESK_LS_READY,		/* the application is running; its window is next */
+	DESK_LS_FAIL,		/* the launch failed: text says why (empty: another alert does) */
+	DESK_LS_END,		/* the launch handed over (another Mac, a running copy) */
+};
+/* DESK_LS_BOOT milestones, out of DESK_BOOT_STEPS */
+enum { DESK_BOOT_ROM = 1, DESK_BOOT_SYSTEM, DESK_BOOT_APP, DESK_BOOT_RUNNING, DESK_BOOT_STEPS = DESK_BOOT_RUNNING };
+#define DESK_LF_ICON 1		/* BEGIN: pixels and mask hold the application's icon */
+#define DESK_LAUNCH_TEXT 80
+struct desk_launch {
+	struct desk_hdr h;
+	uint32_t token;		/* 0 from a Mac */
+	uint32_t pid;		/* BEGIN: the launcher */
+	uint16_t stage;		/* DESK_LS_* */
+	uint16_t flags;		/* DESK_LF_* */
+	uint32_t done, total;	/* progress within the stage; total 0: not known */
+	char title[DESK_TITLE_LEN];	/* BEGIN: the application's name */
+	char text[DESK_LAUNCH_TEXT];	/* FAIL: the reason (MacRoman, one or two lines) */
+	uint8_t pixels[32*32], mask[32*32/8];	/* BEGIN with DESK_LF_ICON, as desk_dock_item */
+};
+#define DESK_LAUNCH_SHORT ((uint16_t)offsetof(struct desk_launch, pixels))
 
 struct desk_hello {
 	struct desk_hdr h;

@@ -88,6 +88,8 @@ if [ "$mode" = app ] && [ "${target%%:*}" = Unix ]; then
     if [ "$route" = main ]; then
         [ -z "$doc" ] || fail "Select a private MacBox in this application's settings to open documents with it."
         desk-main "$target"
+        # The shared Mac opens it: no window of its own for the dialog.
+        desk launch-progress end 2>/dev/null || :
         if [ "${DESK_STAGED:-}" = 1 ]; then
             while MACBOX_INSTANCE=main mactool ping >/dev/null 2>&1; do sleep 5; done
         fi
@@ -101,6 +103,7 @@ export MACBOX_INSTANCE=box$uid-$key
 recipient=$key
 if [ "$mode" = installed ]; then recipient=$(printf '%s' "$target" | sha256sum | cut -c1-16); fi
 if ! mactool ping >/dev/null 2>&1; then
+    desk launch-progress start 2>/dev/null || :
     # Preserve the already-open image across the asynchronous launch.
     exec 3<&0
     ram=0
@@ -130,6 +133,8 @@ if [ "$mode" = install ] || [ "$mode" = media ] || [ "$mode" = cd ]; then
     fi
     cp "$baseline" "$temp/before"
 fi
+# Its Mac runs already: that Mac brings the application forward.
+[ -n "${pid:-}" ] || desk launch-progress end 2>/dev/null || :
 # A running copy already has its original executable (and possibly a
 # temporary folder) open. Never send its document to Finder.
 if [ -n "$target" ] && { [ -z "$doc" ] || [ -n "${pid:-}" ]; }; then

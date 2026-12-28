@@ -385,6 +385,40 @@ static int loose_app(const char *parent, int dir, dev_t dev)
 	return rc ? -1 : st.st_dev != dev;
 }
 
+/* What a staging copy will read, for the Opening dialog's bar
+ * (launch_send.c): regular files under dir, within the staging limits.
+ * Only a guide: the copy keeps its own checks. */
+unsigned long long find_stage_bytes;
+static uint64_t stage_size(int dir, int depth, int *entries)
+{
+	uint64_t total = 0;
+	int fd = dup(dir);
+	DIR *d = fd < 0 ? NULL : fdopendir(fd);
+	if (!d) {
+		if (fd >= 0) close(fd);
+		return 0;
+	}
+	struct dirent *e;
+	while ((e = readdir(d)) && --*entries > 0) {
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+			continue;
+		struct stat st;
+		if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW))
+			continue;
+		if (S_ISREG(st.st_mode))
+			total += st.st_size;
+		else if (S_ISDIR(st.st_mode) && depth < FIND_STAGE_DEPTH) {
+			int sub = openat(dirfd(d), e->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			if (sub >= 0) {
+				total += stage_size(sub, depth + 1, entries);
+				close(sub);
+			}
+		}
+	}
+	closedir(d);
+	return total;
+}
+
 int find_stage(const char *app, const char *dst, int with_folder)
 {
 	char parent[FIND_PATH], target[FIND_PATH];
@@ -427,6 +461,10 @@ int find_stage(const char *app, const char *dst, int with_folder)
 	}
 	int loose = loose_app(parent, src, s.st_dev);
 	if (loose < 0) goto done;
+	if (find_progress) {
+		int entries = FIND_STAGE_ENTRIES;
+		find_stage_bytes = loose ? (uint64_t)file.st_size : stage_size(src, 0, &entries);
+	}
 	if (loose) {
 		if (mkdirat(out, name, 0700)) goto done;
 	} else {

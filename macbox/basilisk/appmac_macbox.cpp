@@ -45,8 +45,10 @@
 #include "main.h"
 #include "prefs.h"
 #include "macbox_exit.h"
+#include "../../desktop/src/deskproto.h"	// (DESK_LS_*, DESK_BOOT_*)
 
 extern void MacboxQuit(int status);
+extern void DeskLaunchProgress(int stage, uint32 done, uint32 total);	// video_desk.cpp
 extern unsigned SysErrCount(void);		// syserr_macbox.cpp
 extern int SysErrLast(void);
 extern void SysErrLogLast(void);
@@ -155,12 +157,26 @@ void appmac_idle(void)
 // or Shut Down" screen after an application that died while starting)
 #define LAUNCH_QUIT_SECS 120
 
+// Desk's Opening dialog (video_desk.cpp DeskLaunchProgress): the boot
+// milestones after the ROM's, until the application runs
+static int milestone;
+static void boot_milestone(int m)
+{
+	if (m <= milestone) return;
+	milestone = m;
+	DeskLaunchProgress(DESK_LS_BOOT, m, DESK_BOOT_STEPS);
+}
+
 // Once a second, from the 1 Hz interrupt (Mac thread, inside an EMUL_OP)
 void appmac_second(void)
 {
 	static bool seen, launched;
 	static int gone;
 	app_init();
+	// The Process Manager has started its first process: the extensions
+	// have loaded (CurApName is set). One byte a second until then.
+	if (milestone < DESK_BOOT_SYSTEM && ReadMacInt8(0x910))
+		boot_milestone(DESK_BOOT_SYSTEM);
 	if (!app_name[0]) return;
 	if (SysErrCount() != syserr_seen) {
 		syserr_seen = SysErrCount();
@@ -176,8 +192,10 @@ void appmac_second(void)
 		// application at once, such as the Linux Toolbox agent of a private
 		// Mac, may be in front for less than one of these samples.
 		bool menu_bar = menus && (front || ReadMacInt8(0x910));
+		if (front) boot_milestone(DESK_BOOT_APP);
 		if (menu_bar && (idle_seen || !PrefsFindBool("idlewait"))) {
 			seen = true;
+			boot_milestone(DESK_BOOT_RUNNING);
 			gone = 0;
 			struct timespec t;
 			clock_gettime(CLOCK_MONOTONIC, &t);

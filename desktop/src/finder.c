@@ -1615,6 +1615,60 @@ static void native_launch(View *v, const char *name, const char *document)
 	}
 }
 
+/* The Opening dialog (launch_progress.h). open_item names the
+ * application it is about to start (launching); the fork below gives the
+ * launcher DESK_LAUNCH=TOKEN for its reports, and this process announces
+ * it with the icon the moment the launcher exists. */
+static Item *launching;
+static char launching_title[DESK_TITLE_LEN];
+static uint32_t launch_token;
+static void launch_child(void)
+{
+	char t[16];
+	if (!launch_token) return;
+	snprintf(t, sizeof t, "%u", (unsigned)launch_token);
+	setenv("DESK_LAUNCH", t, 1);
+}
+static void launch_announce(pid_t pid)
+{
+	if (!launch_token) return;
+	struct desk_launch m;
+	memset(&m, 0, sizeof m);
+	m.h = (struct desk_hdr){DESK_LAUNCH, sizeof m, views->win->id};
+	m.token = launch_token;
+	m.pid = pid > 0 ? (uint32_t)pid : 0;
+	m.stage = DESK_LS_BEGIN;
+	snprintf(m.title, sizeof m.title, "%s", launching_title);
+	struct MacIcon *ic = launching ? stock_icon(launching) : NULL;
+	if (ic) {
+		memcpy(m.pixels, ic->image, sizeof m.pixels);
+		memcpy(m.mask, ic->mask, sizeof m.mask);
+		m.flags = DESK_LF_ICON;
+	} else if (launching) {
+		Surface s;
+		surface_init(&s, m.pixels, 32, 32, 32);
+		memset(m.pixels, 254, sizeof m.pixels);
+		paint_icon(&s, launching, 0, 0, 0);
+		for (int k = 0; k < 32*32; k++)
+			if (m.pixels[k] != 254) m.mask[k/8] |= 128 >> (k%8);
+		m.flags = DESK_LF_ICON;
+	}
+	if (pid > 0) send(conn.fd, &m, sizeof m, MSG_NOSIGNAL);
+	launch_token = 0;
+	launching = NULL;
+}
+/* Before the fork: a new token for an application launch, or none. */
+static void launch_begin(Item *i, const char *title)
+{
+	static uint32_t count;
+	launching = i;
+	snprintf(launching_title, sizeof launching_title, "%s", title);
+	char *suffix = strrchr(launching_title, '.');
+	if (suffix && suffix != launching_title && !strcasecmp(suffix, ".macapp")) *suffix = 0;
+	launch_token = ((uint32_t)getpid() << 10) ^ (uint32_t)time(NULL) * 2654435761u ^ ++count;
+	if (!launch_token) launch_token = 1;
+}
+
 static void import_with(View *v, const char *action, const char *path, const char *handler)
 {
 	pid_t child = fork();
@@ -1623,9 +1677,11 @@ static void import_with(View *v, const char *action, const char *path, const cha
 	if (!child) {
 		close(conn.fd);
 		signal(SIGCHLD, SIG_DFL);
+		launch_child();
 		execlp("desk-import", "desk-import", action, path, handler, (char *)NULL);
 		_exit(127);
 	}
+	launch_announce(child);
 }
 
 static void import_item(View *v, const char *action, const char *path)
@@ -1817,6 +1873,8 @@ static void open_item(View *v, Item *i)
 		return;
 	}
 	if (ext && !strcasecmp(ext, ".macapp")) {
+		char label[256];
+		launch_begin(i, display_name(i, label));
 		import_item(v, "shortcut", p);
 		return;
 	}
@@ -1834,6 +1892,8 @@ static void open_item(View *v, Item *i)
 		if (!app) {
 			if (mac_volume(st.st_dev) && !memcmp(i->mac.type, "APPL", 4) && find_app_alias(APPS, p))
 				fprintf(stderr, "Finder: could not add application alias: %s\n", strerror(errno));
+			char label[256];
+			launch_begin(i, display_name(i, label));
 			import_item(v, "app", p);
 			return;
 		}
@@ -1855,11 +1915,13 @@ static void open_item(View *v, Item *i)
 			return;
 		}
 	}
+	if (app) launch_begin(i, app);
 	pid_t pid = fork();
 	if (pid < 0)
 		failure(v);
 	else if (!pid) {
 		close(conn.fd);
+		launch_child();
 		if (app)
 			execlp("desk-app", "desk-app", app, (char *)NULL);
 		else if (web)
@@ -1873,6 +1935,7 @@ static void open_item(View *v, Item *i)
 			execlp("desktext", "desktext", "-t", i->name, p, (char *)NULL);
 		_exit(127);
 	}
+	launch_announce(pid);
 }
 #include "finder_undo.h"
 static const char *dest_leaf;	/* Keep Both: the free name for this item */

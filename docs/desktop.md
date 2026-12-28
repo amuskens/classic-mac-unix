@@ -578,7 +578,8 @@ Mac and ordinary `macbox-run` instances keep their full screens in windows.
 
 * **Launch and quit.** `DESK_WF_APP` reserves an offscreen buffer. While
   the first launch takes its snapshot the previous window keeps focus.
-  A transient dock animates during boot, snapshot creation and restore.
+  The [Opening dialog](#the-opening-dialog) says what is happening, and
+  the Dock's icon bounces during boot, snapshot creation and restore.
   A cold app can publish a centered splash window with DESK_PREVIEW.
   The preview accepts no input. A local app or installer may enter a
   modal dialog before its first idle event. Copland enables input for
@@ -611,6 +612,67 @@ Mac and ordinary `macbox-run` instances keep their full screens in windows.
   integration was tested with System 7.5.3 and SimpleText. For a program
   that needs the whole guest desktop, boot with
   `MACBOX_DESKTOP_FRAMED=1` on the Linux kernel command line.
+
+### The Opening dialog
+
+Opening an application shows a small dialog at once, at the bottom
+centre above the Dock's place: the application's icon, "Opening NAME",
+what is happening now and a bar. It closes when the application's first
+window appears. Opening an application that already shows a window
+brings it forward with no dialog.
+
+| Stage | Text | Bar | Who says it | Quadra 610 |
+|---|---|---|---|---:|
+| the click | Getting ready... | barber pole | the Finder (`DESK_LS_BEGIN`) | — |
+| copying from another disk | Copying to the Mac disk (N KB)... | bytes | `desk stage-folder` | 3 to 19 s |
+| starting MacBox | Starting the Mac... | barber pole | `desk-app`, `desk-local` | about 3 s |
+| first launch: cold boot | Building snapshot (first launch only)... | 4 milestones, creeping | macbox | about 33 s |
+| first launch: snapshot | Building snapshot: saving it for quicker launches... | pages | macbox | 9 s |
+| restore | Restoring the snapshot... | barber pole | the window's flags | 5 s |
+| cold boot (private Mac) | Starting Mac OS..., then Starting NAME... | 4 milestones, creeping | macbox | 14 to 36 s |
+
+The Quadra figures are from earlier logs (SimpleText profile,
+`out/quadra/card3`; Finder launches, [app-macs.md](app-macs.md#launch-times-on-the-quadra-610)),
+not measured with the dialog.
+
+The milestones are the ROM's driver install (`EMUL_OP_INSTALL_DRIVERS`),
+the first process (`CurApName` set: the extensions have loaded), the
+startup application in front, and the application running (menu bar and
+an idle point). macbox checks them in its 1 Hz interrupt and stops after
+the last. Between two milestones the bar creeps towards the next, halfway
+in 6 s, and never reaches it. A restored Mac's milestones are ignored.
+
+If the launch fails before the Mac starts, the dialog says why ("Could
+not open NAME." and the last line of `desk-import`'s log) and stays until
+OK. A Mac that ends early closes it, and `desk-app`'s alert names the
+cause. A launch whose launcher has exited with no Mac left closes after
+3 s; one with no Mac and no word for 60 s closes too.
+
+The dialog costs nothing between its steps. Only the inside of the bar
+is painted again: four times a second for the barber pole, at most
+twice a second for a creeping bar and only when a pixel changes. A
+message repaints only what changed. Its code is `launch_progress.h`
+(state, text, drawing; no server state) and `wm.c`; the host test is
+`test_launch_progress.c`.
+
+**Protocol.** `DESK_LAUNCH` carries a `struct desk_launch`
+([deskproto.h](../desktop/src/deskproto.h)). The Finder sends
+`DESK_LS_BEGIN` from its desktop window with a new token, the
+launcher's pid and the icon, and starts the launcher with
+`DESK_LAUNCH=TOKEN` in its environment. The helpers report with that
+token: `desk launch-progress copy|start|ready|end [DONE TOTAL]` and
+`desk launch-progress fail [REASON]`. With no `DESK_LAUNCH` (Terminal) it
+does nothing. A failure with a reason is answered: whether the dialog
+shows it; if not, `desk-import` shows its note as before. A Mac sends its
+stages with token 0 and its own window in the header. desk takes these
+messages from the session's user and root only, a Mac's only for its own
+starting app window, and never from a restricted client.
+
+A Mac's window belongs to the launch of the same name, else to the
+oldest announced launch still waiting for its Mac, else it starts a
+launch of its own (a Mac started from Terminal). A first launch's
+snapshot Mac exits after its snapshot; the launch then waits for the
+clone that restores it.
 
 ### Window moves and closes
 
@@ -1754,9 +1816,9 @@ In [Control Panels > Dock](control-panels.md#dock), choose to hide the
 Dock only when a window overlaps it, keep it visible, turn it off, or use
 the default behavior. Save stores the choice for your account. A window
 must cover a third of the Dock's height before it hides the Dock. With
-the Dock off, launches show the System 7-style progress dialog (the
-stage text and a moving barber-pole bar, redrawn every 100 ms) and
-minimize animates to the Application menu.
+the Dock off, minimize animates to the Application menu, and the
+[Opening dialog](#the-opening-dialog) sits at the bottom of the screen
+instead of above the Dock.
 
 Move the pointer or drag an item to the bottom edge to reveal the Dock.
 With effects on, a hidden Dock slides up over about 150 ms and slides
