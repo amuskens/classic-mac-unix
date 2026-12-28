@@ -516,6 +516,7 @@ static int serve(const struct adapter *a)
 	 * 3 s. BLUESCSI_WIFI_QUIET_MS=0 ignores it. */
 	const int base_idle = pace.idle_max, base_standby = pace.standby_ms;
 	const int quiet_ms = setting("BLUESCSI_WIFI_QUIET_MS", 0, 5000, 1000);
+	pace.quiet_standby = setting("BLUESCSI_WIFI_QUIET_STANDBY_MS", 1000, 60000, WIFI_QUIET_STANDBY);
 	int quiet = 0;
 	while (!stop) {
 		int status;
@@ -533,7 +534,6 @@ static int serve(const struct adapter *a)
 			update();
 			if (state.from_firmware && state.saved[0] && !link_up &&
 			    now() >= recall_after && state.state == WIFI_IDLE) recall();
-			refresh = now() + (busy() ? 400 : 3000);
 			int q = quiet_ms && access("/run/desk/quiet", F_OK) == 0;
 			if (q != quiet) {
 				quiet = q;
@@ -551,6 +551,7 @@ static int serve(const struct adapter *a)
 					        "is a spare without an address while another interface has one: polling slowly" :
 					        "polling at the normal rate");
 			}
+			refresh = now() + wifi_refresh_ms(&pace, busy(), quiet, waiting && dhcp <= 0);
 		}
 		/* Linux activates the transmit queue asynchronously after carrier
 		 * comes up. Wait for linkwatch before injecting packets or DHCP. */

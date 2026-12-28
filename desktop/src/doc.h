@@ -42,6 +42,8 @@ void doc_free(Doc *doc);
 /* A Unicode character as the nearest thing MacRoman has: its byte, '\n',
  * '\t', or 0 for a character that leaves no mark. */
 int doc_macroman(uint32_t c);
+/* A MacRoman byte as Unicode. */
+unsigned doc_unicode(int ch);
 /* A Windows-1252 byte as Unicode. */
 unsigned doc_cp1252(int b);
 /* A MacRoman byte as plain ASCII, for the font without the Mac's letters. */

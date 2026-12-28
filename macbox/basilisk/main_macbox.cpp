@@ -27,6 +27,7 @@
 #include "background.h"
 #include "irq_mutex.h"
 #include "tick_clock.h"
+#include "wait_pace.h"
 #include "fpe_frame.h"
 #include "host_fpu.h"
 #include "fast_tp.h"
@@ -81,7 +82,10 @@ uint8 *ScratchMem;
 // kernel booted with macbox_tt=16M@BASE, the top of Mac RAM, the ROM and
 // the PVSR trampolines live in a 16 MB block that the CPU maps with a
 // transparent translation register while this process runs: no ATC
-// misses there. Zero when not in use. pvsr_macbox.cpp reads these.
+// misses there. With macbox_tt=16M@0 (patches 0185/0186: the kernel moved
+// to physical 16 MB) the block is at 0 and holds all of a Mac of up to
+// 14 MB. macbox_tt_size is zero when not in use (base 0 is a real
+// window: test the size). pvsr_macbox.cpp reads these.
 uint32 macbox_tt_base, macbox_tt_size;
 static int tt_fd = -1;
 static uint32 tt_want_base = 0x1000000;
@@ -239,6 +243,19 @@ alignas(4) static uint32 sound_waiting;
 bool sound_wait_enabled;
 uint32 sound_wait_count, sound_wait_timeouts, sound_wait_ready;
 static uint32 nap_count, foreground_waits, quiet_waits, idle_batches, idle_periods;
+// The wait pace (wait_pace.h, MacboxForegroundWait). Off:
+// MACBOX_WAIT_PACE=0 or /etc/macbox/no-wait-pace, read at start.
+static bool wait_pace_enabled;
+static TickPhase wait_phase;		// the Mac thread's copy of the tick schedule
+static int64 tick_phase_origin;		// set before the Mac runs (tick_signal_start, main)
+// The tick deadlines' spacing: the timer's interval with the tick signal
+// (16.667 ms on a 60 Hz kernel, tick_signal_start), else 0 for
+// TICK_PERIOD_NS. Stepping a 60 Hz timer's deadlines by the period would
+// drift them 42 us a tick, a whole tick every 6.6 s.
+static int64 wait_tick_ns;
+static uint32 pace_skip_busy, pace_skip_timing, pace_clock_idle, waits_capped;
+static uint32 fg_wait_max_us, fg_wait_max_since_us;	// longest foreground wait, ever / since the last sample
+static uint64 fg_wait_total_ns;		// time slept in foreground waits
 static void background_idle(M68kRegisters *r);
 // opening documents across Macs (opendoc_macbox.cpp): the _Launch patch's
 // EMUL_OP (0x71F0), and the idle point (install it; odoc in app Macs)
@@ -250,6 +267,8 @@ extern void OpenDocPrepare(void);
 extern bool SfEmulOp(uint16 opcode, M68kRegisters *r);		// sf_macbox.cpp: native file dialogs
 extern void SfIdlePoint(M68kRegisters *r);
 extern bool SysErrEmulOp(uint16 opcode, M68kRegisters *r);	// syserr_macbox.cpp: the Mac's system errors
+extern bool WmSyncEmulOp(uint16 opcode, M68kRegisters *r);	// wm_sync_macbox.cpp: window moves and closes
+extern void WmSyncIdlePoint(M68kRegisters *r);
 extern void SysErrIdlePoint(M68kRegisters *r);
 extern void SfPrepare(void);
 /*
@@ -303,7 +322,8 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	if ((uint16)opcode >= M68K_EMUL_OP_MAX &&
 	    (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||
 	     PrintEmulOp((uint16)opcode, r) || OpenDocEmulOp((uint16)opcode, r) ||
-	     SfEmulOp((uint16)opcode, r) || SysErrEmulOp((uint16)opcode, r))) {
+	     SfEmulOp((uint16)opcode, r) || SysErrEmulOp((uint16)opcode, r) ||
+	     WmSyncEmulOp((uint16)opcode, r))) {
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -325,6 +345,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		if (desk_window_mode) DeskIdlePoint(r);
 		OpenDocIdlePoint(r);	// close requests have priority over documents
 		SfIdlePoint(r);
+		if (desk_window_mode) WmSyncIdlePoint(r);
 		SysErrIdlePoint(r);
 		QdProbeIdlePoint(r);
 		GestaltReportIdlePoint(r);
@@ -649,9 +670,10 @@ static void tick_kick(void)
 	pthread_mutex_unlock(&tick_thread_lock);
 }
 
-// Called from the input thread about every 100 ms (video_fbdev.cpp): if
-// the tick thread's heartbeat has not moved for TICK_WATCHDOG_NS, interrupt
-// its sleep. Its loop then recomputes the deadline from a fresh read.
+// Called from the input thread every 100 ms (video_fbdev.cpp, video_desk.cpp;
+// 500 ms for a whole Mac under desk that has had no input for 1 s while
+// its ticks run): if the tick thread's heartbeat has not moved for
+// TICK_WATCHDOG_NS, interrupt its sleep. Its loop then recomputes the deadline from a fresh read.
 void macbox_tick_watchdog(void)
 {
 	static uint32 last_hb;
@@ -770,17 +792,40 @@ bool MacboxSoundWait(M68kRegisters *r)
 // (si_overrun), as slept periods. Input still ends the pause through the
 // futex. A one-period foreground wait leaves the signal on: the next tick
 // ends it, where the tick thread left it to its 10 ms timeout.
-static void wait_for_input(uint32 gen, bool background, unsigned periods = 1)
+// With the wait pace (`now` given, the caller's clock reading) every wait
+// also ends at its own tick deadline on CLOCK_MONOTONIC (wait_pace.h,
+// wait_until), never later than the limit it had before: a late tick
+// thread or timer signal no longer stretches it. Returns the clock
+// reading on waking with the pace on, else 0.
+static int64 wait_for_input(uint32 gen, bool background, unsigned periods = 1, int64 now = 0)
 {
 	const bool hold = tick_signal && (background || periods > 1);
+	int64 woke = 0;
 	if (hold) mac_irq_signal(true);
 	__atomic_store_n(&nap_waiting, periods, __ATOMIC_RELEASE);
 	if (gen == __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE) &&
 	    (!background || DeskCanNap()) &&
 	    !(__atomic_load_n(&InterruptFlags, __ATOMIC_RELAXED) & ~(INTFLAG_60HZ | INTFLAG_1HZ))) {
 		long n;
-		if (hold && periods > 1) {
-			static TickDeadline deadline;	// the Mac thread's own
+		static TickDeadline deadline;	// the Mac thread's own
+		bool by_tick = false;
+		if (now) {
+			const int64 tick_ns = wait_tick_ns ? wait_tick_ns : TICK_PERIOD_NS;
+			const int64 failsafe = hold && periods > 1 ? (int64)periods * tick_ns :
+				background ? 120000000 : periods > 1 ? 175000000 : 10000000;
+			deadline.set(wait_until(wait_phase, now, periods, tick_ns, failsafe, &by_tick));
+			n = idle_futex(FUTEX_WAIT_BITSET_PRIVATE, periods, deadline.time64);
+			woke = mono_ns();
+			if (n == -ETIMEDOUT && by_tick) waits_capped++;
+			if (!background) {
+				int64 slept = woke - now;
+				// slept < 4.3 s: a 32-bit divide, no libgcc helper
+				uint32 us = slept <= 0 ? 0 : slept < 4000000000LL ? (uint32)slept / 1000 : 4000000;
+				fg_wait_total_ns += slept > 0 ? slept : 0;
+				if (us > fg_wait_max_us) fg_wait_max_us = us;
+				if (us > fg_wait_max_since_us) fg_wait_max_since_us = us;
+			}
+		} else if (hold && periods > 1) {
 			deadline.set(mono_ns() + (int64)periods * TICK_PERIOD_NS);
 			n = idle_futex(FUTEX_WAIT_BITSET_PRIVATE, periods, deadline.time64);
 		} else {
@@ -809,17 +854,37 @@ static void wait_for_input(uint32 gen, bool background, unsigned periods = 1)
 		mac_irq_signal(false);
 		tick_signal_pause = false;
 	}
+	return woke;
 }
 
 // A quiet foreground Mac still owns its event loop. Never delay a busy
 // task, an active audio stream, a drag, or a call at interrupt priority.
+// With the wait pace a Mac that is computing or timing (wait_pace.h)
+// returns at once: true, so that Basilisk does not take its own 10 ms
+// sleep either.
 bool MacboxForegroundWait(M68kRegisters *r)
 {
 	static ForegroundIdle idle;
+	static ForegroundPace pace;
 	if (!input_wait_enabled || snapshot_emulop_depth != 1) return false;
 	if (SoundActive()) {
 		idle.visits = 0;
 		return false;
+	}
+	int64 now = 0;
+	if (wait_pace_enabled) {
+		extern uint32 microseconds_calls;	// emul_op.cpp
+		now = mono_ns();
+		ForegroundPace::Verdict v = pace.visit(now, microseconds_calls, TICK_PERIOD_NS);
+		if (v != ForegroundPace::SLEEP) {
+			if (v == ForegroundPace::SKIP_BUSY) pace_skip_busy++;
+			else pace_skip_timing++;
+			idle.visits = 0;	// no quiet wait right after work
+			idle.resumed = tick_heartbeat;
+			pace.left(now);
+			return true;
+		}
+		if (pace.clock_idle) pace_clock_idle++;
 	}
 	uint32 gen = __atomic_load_n(&nap_generation, __ATOMIC_ACQUIRE);
 	unsigned periods = 1;
@@ -837,7 +902,8 @@ bool MacboxForegroundWait(M68kRegisters *r)
 			if (budget > 2) periods = budget - 1;
 		}
 	}
-	wait_for_input(gen, false, periods);
+	int64 woke = wait_for_input(gen, false, periods, now);
+	if (wait_pace_enabled) pace.left(woke ? woke : now);
 	idle.resumed = tick_heartbeat;
 	return true;
 }
@@ -866,7 +932,7 @@ static void background_idle(M68kRegisters *r)
 	    !DeskIdleContext() || RtbBusy()) return;
 	// End before the next Time Manager deadline, as the foreground wait does.
 	unsigned periods = background_nap_periods(quiet_enabled, MacboxIdlePeriods(7, TICK_PERIOD_NS));
-	if (periods) wait_for_input(gen, true, periods);
+	if (periods) wait_for_input(gen, true, periods, wait_pace_enabled ? mono_ns() : 0);
 }
 
 /*
@@ -907,16 +973,18 @@ static bool tick_signal_start(void)
 	its.it_interval.tv_sec = 0;
 	its.it_interval.tv_nsec = tick_interval.interval;
 	its.it_value.tv_sec = 0;
-	its.it_value.tv_nsec = TICK_PERIOD_NS;
+	its.it_value.tv_nsec = tick_interval.interval;	// expiries at origin + k * interval
 	if (timer_create(CLOCK_MONOTONIC, &sev, &tick_timer) < 0) {
 		perror("macbox: tick signal: timer_create");
 		return false;
 	}
+	tick_phase_origin = mono_ns();
 	if (timer_settime(tick_timer, 0, &its, NULL) < 0) {
 		perror("macbox: tick signal: timer_settime");
 		timer_delete(tick_timer);
 		return false;
 	}
+	wait_tick_ns = tick_interval.interval;	// the wait deadlines follow the timer
 	return true;
 }
 
@@ -1934,6 +2002,18 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		             (unsigned)ReadMacInt32(0x400 + 4 * 0x5a), (unsigned)ROMBaseMac, (unsigned)ROMSize);
 		write(2, buf, n);
 	}
+	{
+		// The 60 Hz handler's clock reads (timer_bound.h): interrupts
+		// that found an active task, how many of them read the clock
+		// or skipped the read, and tasks fired.
+		extern bool timer_bound_enabled;
+		extern uint32 timer_bound_calls, timer_bound_reads, timer_bound_skips, timer_bound_fired;
+		n = snprintf(buf, sizeof buf, "  time manager: clock bound %s, interrupts with a task %u,"
+		             " clock reads %u, skipped %u, tasks fired %u\n",
+		             timer_bound_enabled ? "on" : "off", timer_bound_calls, timer_bound_reads,
+		             timer_bound_skips, timer_bound_fired);
+		write(2, buf, n);
+	}
 	if (input_wait_enabled) {
 		n = snprintf(buf, sizeof buf, "  idle batches %u, periods %u, quiet waits %u\n",
 		             idle_batches, idle_periods, quiet_waits);
@@ -1941,6 +2021,17 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		n = snprintf(buf, sizeof buf, "  background idle pauses %u, foreground waits %u\n",
 		             nap_count, foreground_waits);
 		write(2, buf, n);
+		// The wait pace: visits that did not sleep because the Mac had
+		// computed or read _Microseconds, sleeps allowed to an idle loop
+		// that reads the clock, waits that ended at their tick deadline
+		// with no post, and the time slept in foreground waits.
+		n = snprintf(buf, sizeof buf, "  wait pace %s: skipped busy %u timing %u, clock-idle sleeps %u,"
+		             " waits capped %u, foreground slept %llu ms, longest %u us (%u us since last sample)\n",
+		             wait_pace_enabled ? "on" : "off", pace_skip_busy, pace_skip_timing, pace_clock_idle,
+		             waits_capped, (unsigned long long)(fg_wait_total_ns / 1000000),
+		             fg_wait_max_us, fg_wait_max_since_us);
+		write(2, buf, n);
+		fg_wait_max_since_us = 0;
 	}
 	if (personality_flags) {
 		// Kernel fast path counters (zero without M68K_MACOS_F_STATS).
@@ -2179,17 +2270,33 @@ int main(int argc, char **argv)
 	// MacBox TT window: open the device before Landlock and the
 	// namespaces. Not on a restore (the snapshot maps RAM itself), not
 	// with MACBOX_TT=0. No device (kernel without macbox_tt=): silent.
+	// The window at 0 (macbox_tt=16M@0) fits any Mac of up to 14 MB, so
+	// the first Mac to start would take it: only a Mac that box-resolve
+	// sized for it gets it (MACBOX_TT_LOW=1 from macbox-app and
+	// macbox-local; never the console Mac, the installer or a Mac sized
+	// by hand).
 	if (const char *tt = getenv("MACBOX_TT"); (!tt || strcmp(tt, "0")) && !snapshot_restoring()) {
 		tt_fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);
 		if (tt_fd < 0 && errno != ENOENT && errno != ENODEV && errno != ENXIO)
 			printf("macbox: TT window not used: /dev/macbox-tt: %s\n", strerror(errno));
 		if (FILE *f = tt_fd >= 0 ? fopen("/proc/m68k_atc", "r") : NULL) {
 			char line[96];
-			unsigned long v;
-			while (fgets(line, sizeof line, f))
-				if (sscanf(line, "macbox_tt_base %lx", &v) == 1 && v)
-					tt_want_base = v;
+			unsigned long v, base = 0, size = ~0ul;	// no size line: a kernel before 0186
+			while (fgets(line, sizeof line, f)) {
+				if (sscanf(line, "macbox_tt_base %lx", &v) == 1)
+					base = v;
+				if (sscanf(line, "macbox_tt_size %lu", &v) == 1)
+					size = v;
+			}
 			fclose(f);
+			if (size == ~0ul ? base : size)
+				tt_want_base = base;
+			const char *low = getenv("MACBOX_TT_LOW");
+			if (size && size != ~0ul && !base && (!low || strcmp(low, "1"))) {
+				printf("macbox: TT window not used: the window at 0 is only for the Mac box-resolve sized for it (MACBOX_TT_LOW=1)\n");
+				close(tt_fd);
+				tt_fd = -1;
+			}
 		}
 	} else if (tt && !strcmp(tt, "0"))
 		printf("macbox: TT window off (MACBOX_TT=0)\n");
@@ -2224,8 +2331,10 @@ int main(int argc, char **argv)
 		tt_fd = -1;
 		MacboxSandboxMacOnlyFd(-1);
 	}
-	// Mac RAM + ROM at address 0, contiguous
-	void *mem = mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
+	// Mac RAM + ROM at address 0, contiguous. With the window at 0 all of
+	// it is in the window: no ordinary pages (a 0-length mmap would fail).
+	void *mem = macbox_tt_size && !macbox_tt_base ? (void *)0 :
+	            mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
 	                 PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	if (mem == MAP_FAILED) {
 		fprintf(stderr, "macbox: cannot map %u KB at address 0: %s\n"
@@ -2285,9 +2394,10 @@ int main(int argc, char **argv)
 		// The TT maps all 16 MB. Past the PVSR area an access reads
 		// zeroes where it was a bus error without the window.
 		const uint32 used = RAMSize + ROM_MAX_SIZE + 0x10000, end = macbox_tt_base + macbox_tt_size;
-		printf("macbox: TT window %#x-%#x: Mac RAM %u-%u MB, ROM and PVSR without ATC misses;"
+		printf("macbox: TT window %#x-%#x: Mac RAM %u-%u MB%s, ROM and PVSR without ATC misses;"
 		       " %#x-%#x is zeroed memory, not a bus error\n",
-		       macbox_tt_base, end - 1, macbox_tt_base >> 20, RAMSize >> 20, used, end - 1);
+		       macbox_tt_base, end - 1, macbox_tt_base >> 20, RAMSize >> 20,
+		       macbox_tt_base ? "" : " (all of it: low memory and system heap too)", used, end - 1);
 	}
 
 	CPUIs68060 = false;
@@ -2490,6 +2600,29 @@ int main(int argc, char **argv)
 		else
 			tick_signal = tick_signal_start();
 	}
+	// The wait pace (wait_pace.h): no foreground sleep while the Mac
+	// computes or times a loop, and every idle wait ends at its tick
+	// deadline. Off: MACBOX_WAIT_PACE=0 or /etc/macbox/no-wait-pace.
+	{
+		const char *wp = getenv("MACBOX_WAIT_PACE");
+		wait_pace_enabled = input_wait_enabled && (!wp || strcmp(wp, "0")) &&
+			access("/etc/macbox/no-wait-pace", F_OK) != 0;
+		if (input_wait_enabled && !wait_pace_enabled)
+			printf("macbox: wait pace off; idle waits as before\n");
+	}
+
+	// The Time Manager's clock bound (timer_bound.h): the 60 Hz handler
+	// reads the realtime clock only when a task may be due. It needs
+	// the periods the interrupt claims, so not with elapsed ticks off.
+	// Off: MACBOX_TIMER_BOUND=0 or /etc/macbox/no-timer-bound.
+	{
+		extern bool timer_bound_enabled;	// timer.cpp
+		const char *tb = getenv("MACBOX_TIMER_BOUND");
+		timer_bound_enabled = pending_ticks.elapsed && (!tb || strcmp(tb, "0")) &&
+			access("/etc/macbox/no-timer-bound", F_OK) != 0;
+		if (!timer_bound_enabled)
+			printf("macbox: timer clock bound off; the Time Manager reads the clock on every tick\n");
+	}
 
 	// Virtual interrupts without a signal (patches/kernel/0150): the
 	// kernel takes SIG_IRQ itself where sigirq_handler would only count
@@ -2534,6 +2667,10 @@ int main(int argc, char **argv)
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
 		pthread_attr_setstacksize(&attr, 128 * 1024);
+		// The tick thread starts its schedule at its first clock read,
+		// microseconds after this one (tick_func).
+		if (!tick_signal) tick_phase_origin = mono_ns();
+		wait_phase.start(tick_phase_origin);
 		int err = pthread_create(&tick_thread, &attr, tick_func, NULL);
 		pthread_attr_destroy(&attr);
 		tick_thread_active = err == 0;

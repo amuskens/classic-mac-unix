@@ -204,6 +204,35 @@ static void native_edit(Win *w, int cmd)
 		plat_event(w, &ev);
 	}
 }
+
+/* Send an application command if the window still offers it, enabled:
+ * a menu can change between the click and the end of the flash. */
+static void app_pick(Win *w, int cmd)
+{
+	if (!w || w->shaded || (w->flags & (DESK_WF_RAW | DESK_WF_FINDER))) return;
+	for (int k = 0; k < DESK_MENUS; k++)
+		for (int i = 0; w->app_menu[k] && i < w->app_menu[k]->n; i++) {
+			const struct desk_menu_item *it = &w->app_menu[k]->items[i];
+			if (it->cmd == cmd && (it->flags & DESK_MI_ENABLED) && strcmp(it->label, "-")) {
+				struct desk_event ev = {.kind = DESK_EV_MENU, .code = DESK_MENU_APP + cmd,
+				                        .value = k << 8 | i};
+				plat_event(w, &ev);
+				return;
+			}
+		}
+}
+
+/* The item with this Command key, enabled or not. */
+static const struct desk_menu_item *app_key_item(Win *w, int ch)
+{
+	if (ch >= 'a' && ch <= 'z') ch -= 32;
+	if (!ch || (w->flags & (DESK_WF_RAW | DESK_WF_FINDER))) return NULL;
+	for (int k = 0; k < DESK_MENUS; k++)
+		for (int i = 0; w->app_menu[k] && i < w->app_menu[k]->n; i++)
+			if (w->app_menu[k]->items[i].key == ch) return &w->app_menu[k]->items[i];
+	return NULL;
+}
+
 static Menu alternate[] = {
     {"File",
      {
@@ -317,8 +346,8 @@ static Menu alternate[] = {
 static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
 		  { "Control Panels", CMD_CONTROLS, 1 }, { "-", 0, 0 },
-		  { "Terminal", CMD_TERMINAL, 1 }, { "Clock", CMD_CLOCK, 1 },
-		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 9 },
+		  { "Terminal", CMD_TERMINAL, 1 }, { "Expedition", CMD_BROWSER, 1 }, { "Clock", CMD_CLOCK, 1 },
+		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 10 },
 	{ "File", { { "Close Window", CMD_CLOSE, 1 }, { "-", 0, 0 }, { "Quit", CMD_QUIT, 1 } }, 3 },
 	{ "Edit", { { "Undo", F_UNDO, 0 }, { "-", 0, 0 },
 		    { "Cut", F_CUT, 0 }, { "Copy", F_COPY, 0 }, { "Paste", F_PASTE, 0 },
@@ -331,6 +360,21 @@ static Menu menus[] = {
 };
 #define NMENUS (int)(sizeof menus / sizeof menus[0])
 #define WINMENU (NMENUS - 1)
+
+/* A native window's own menus (DESK_MENU) take the three Finder slots
+ * after Edit. menus[] points at these copies, made from the front window
+ * whenever it or its menus change, so a window that goes away leaves
+ * nothing dangling. */
+#define APP_SLOT 4
+#define APP_ITEMS (DESK_MENUS * DESK_MENU_ITEMS)
+static char app_title[DESK_MENUS][DESK_MENU_TITLE];
+static char app_label[DESK_MENUS][DESK_MENU_ITEMS][DESK_MENU_LABEL];
+static char app_key[DESK_MENUS][DESK_MENU_ITEMS][2];
+static uint16_t app_cmd[DESK_MENUS][DESK_MENU_ITEMS];
+static uint8_t app_checked[DESK_MENUS][DESK_MENU_ITEMS];
+static int app_owner, app_stale;
+static unsigned app_gen, app_filled_gen;
+static int is_app(int cmd) { return cmd >= CMD_APP && cmd < CMD_APP + APP_ITEMS; }
 /* the window list's items: a copy of each title, and the window's id */
 static char winmenu_label[MAX_ITEMS][DESK_TITLE_LEN];
 static int winmenu_id[MAX_ITEMS], winmenu_front = -1;
@@ -432,6 +476,8 @@ static void force_draw(Surface *s);
  * accesses VRAM, so switching away, locking and remote viewing still work. */
 int wm_direct_fb;
 int wm_quiet_front = 1;
+int wm_display_share = WM_DISPLAY_SHARE;
+int wm_write_only = 1;
 static Win *fullscreen;
 static Rect saved_content;
 int wm_fullscreen(const Win *w) { return w && w == fullscreen; }
@@ -701,6 +747,10 @@ static const char *shortcut(int cmd)
 	    {F_SEARCH, "Space"},	{F_TERM, "Shift+T"},	   {F_EMPTY, "Shift+Del"}, {F_REFRESH, "Opt+R"},
 	    {F_HELP, "Shift+?"},
 	};
+	if (is_app(cmd)) {
+		const char *k = app_key[(cmd - CMD_APP) / DESK_MENU_ITEMS][(cmd - CMD_APP) % DESK_MENU_ITEMS];
+		return *k ? k : NULL;
+	}
 	if (!raw && cmd == CMD_CLOSE) return "W";
 	if (cmd == CMD_QUIT) return "Q";
 	if (cmd == F_UNDO) return "Z";
@@ -726,6 +776,38 @@ static void place_menu(Menu *m, int x, int y, int width, int bottom)
 	if (x < 1) x = 1;
 	if (y + height > bottom) y = bottom - height;
 	m->box = rect_make(x, y, width, height);
+}
+
+/* Copy the front window's own menus into the bar. Returns 1 if the bar
+ * changed. The Finder's menus hold these slots while it is in front. */
+static int app_menus_fill(Win *f)
+{
+	if (finder) return 0;
+	int owner = f && !raw ? f->id : 0;
+	if (owner == app_owner && app_gen == app_filled_gen) return 0;
+	app_owner = owner;
+	app_filled_gen = app_gen;
+	for (int k = 0; k < DESK_MENUS; k++) {
+		Menu *m = &menus[APP_SLOT + k];
+		const struct desk_menu *src = owner ? f->app_menu[k] : NULL;
+		m->title = "";
+		m->n = 0;
+		if (!src) continue;
+		memcpy(app_title[k], src->title, DESK_MENU_TITLE);
+		m->title = app_title[k];
+		for (int i = 0; i < src->n; i++) {
+			const struct desk_menu_item *it = &src->items[i];
+			memcpy(app_label[k][i], it->label, DESK_MENU_LABEL);
+			app_key[k][i][0] = it->key;
+			app_key[k][i][1] = 0;
+			app_cmd[k][i] = it->cmd;
+			app_checked[k][i] = (it->flags & DESK_MI_CHECKED) != 0;
+			m->items[i] = (MenuItem){app_label[k][i], CMD_APP + k * DESK_MENU_ITEMS + i,
+			                         (it->flags & DESK_MI_ENABLED) != 0};
+		}
+		m->n = src->n;
+	}
+	return 1;
 }
 
 static void layout_menus(void)
@@ -1012,7 +1094,8 @@ static void draw_menu(Rect clip, Menu *m)
 			x = gfx_text(s, x, ir.y0 + 12, prefix, ink, 1);
 			gfx_text(s, x, ir.y0 + 12, key, ink, 1);
 		}
-		if (m == &menus[WINMENU] && k == winmenu_front) {	/* check mark: the front window */
+		if ((m == &menus[WINMENU] && k == winmenu_front) ||	/* check mark: the front window */
+		    (is_app(it->cmd) && app_checked[(it->cmd - CMD_APP) / DESK_MENU_ITEMS][(it->cmd - CMD_APP) % DESK_MENU_ITEMS])) {
 			uint8_t c = on ? C_WHITE : C_BLACK;
 			gfx_line(s, ir.x0 + 3, ir.y0 + 8, ir.x0 + 5, ir.y0 + 11, c);
 			gfx_line(s, ir.x0 + 5, ir.y0 + 11, ir.x0 + 10, ir.y0 + 4, c);
@@ -1434,6 +1517,35 @@ static int energy_wake(void)
 	return was == 2;
 }
 int wm_energy_level(void) { return energy.level; }
+
+/* Since when the window in front has had its picture on the screen, for a
+ * question that must have been seen before it is answered (filedialog.c).
+ * A window's picture is not there while its outline still zooms open,
+ * under the overview, a private panel or the startup picture, on a dark
+ * screen, or when another window is in front of it. No event tells a
+ * window that it is back from most of these, so the state is looked at
+ * instead: before each input event and each tick is acted on, after a
+ * tick's animations, and when wm_shown_since asks. Input, ticks and
+ * clients' requests are what change it, and the server's loop ticks after
+ * it has handled those, so a change is noticed in the turn of the loop
+ * that made it, and never counts from earlier than it happened. */
+static struct { int id; uint32_t since; } shown;
+static void shown_track(void)
+{
+	Win *w = wm_front();
+	int id = w && !w->shaded && w->id != motion.reveal_id && !overview && !private_panel && !startup &&
+		 energy.level < 2 ? w->id : 0;
+	if (id == shown.id) return;
+	shown.id = id;
+	shown.since = plat_now_ms();
+}
+int wm_shown_since(const Win *w, uint32_t *since)
+{
+	shown_track();
+	if (!w || shown.id != w->id) return 0;
+	*since = shown.since;
+	return 1;
+}
 
 static int update_menu_clock(uint32_t now);
 void wm_prefs_changed(unsigned groups)
@@ -1933,6 +2045,10 @@ void wm_destroy(Win *w)
 		;
 	if (i == wm_nwins)
 		return;
+	for (int k = 0; k < DESK_MENUS; k++) {
+		free(w->app_menu[k]);
+		w->app_menu[k] = NULL;
+	}
 	if (motion.reveal_id == w->id) motion_finish();
 	Rect closing = was_front ? window_area(w) : (Rect){0};
 	Rect b = win_bounds(w);
@@ -2072,6 +2188,14 @@ void wm_mac_busy(Win *w, int busy, uint32_t now)
 
 void wm_shape(Win *w, const struct desk_shape *shape)
 {
+	int was_holding = w->holding;
+	/* A poll that overlapped the start of a window call may have copied
+	 * the Mac's desktop inside the old shape: repaint all of it */
+	int raced = w->poll_raced;
+	w->poll_raced = 0;
+	w->shape_serial = shape->serial;
+	/* The pixels that go with this shape may be copied now: at once */
+	if (was_holding && !wm_app_hold(w, plat_now_ms())) advance_poll(w, plat_now_ms());
 	if (!(w->flags & DESK_WF_APP) || shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) return;
 	int preview = shape->h.type == DESK_PREVIEW;
 	if (preview && (w->phase != WM_STARTING || shape->count > 1 || shape->closing)) return;
@@ -2156,7 +2280,7 @@ void wm_shape(Win *w, const struct desk_shape *shape)
 		motion_start(w->origin, current, w->id);
 	}
 	if (overview) wm_redraw_all();
-	else if (before) paint_shape_change(prev, before, w);
+	else if (before && !raced) paint_shape_change(prev, before, w);
 	else paint_pair(old, current);
 	update_cursor_visibility();
 }
@@ -2262,6 +2386,13 @@ static void menu_close(void)
 	open_menu = -1;
 	paint(b);
 	paint(t);
+	if (app_stale) {	/* the front window changed its menus while one was open */
+		app_stale = 0;
+		if (app_menus_fill(wm_front())) {
+			layout_menus();
+			paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
+		}
+	}
 }
 
 /* The order of the Application menu and of Command-Tab: the Macs (raw
@@ -2362,6 +2493,7 @@ static void appmenu_update(void)
 			alternate[i] = tmp;
 		}
 	}
+	if (app_menus_fill(f)) changed = 1;
 	if (changed) {
 		if (!finder) menus[1].n = raw ? 1 : 3;
 		layout_menus();
@@ -2390,12 +2522,53 @@ void wm_switch(int dir)
 	wm_select(order[(k + (dir < 0 ? n - 1 : 1)) % n]);
 }
 
+void wm_set_menu(Win *w, const struct desk_menu *m)
+{
+	if (!w || m->index >= DESK_MENUS || (w->flags & (DESK_WF_RAW | DESK_WF_FINDER))) return;
+	struct desk_menu **slot = &w->app_menu[m->index];
+	if (!m->n || !m->title[0]) {
+		free(*slot);
+		*slot = NULL;
+	} else {
+		if (!*slot && !(*slot = malloc(sizeof **slot))) return;
+		struct desk_menu *c = *slot;
+		*c = *m;
+		c->n = m->n < DESK_MENU_ITEMS ? m->n : DESK_MENU_ITEMS;
+		c->title[DESK_MENU_TITLE - 1] = 0;
+		for (int i = 0; i < c->n; i++) {
+			struct desk_menu_item *it = &c->items[i];
+			it->label[DESK_MENU_LABEL - 1] = 0;
+			if (!it->label[0] || !strcmp(it->label, "-")) {
+				strcpy(it->label, "-");
+				it->flags = it->key = 0;
+			}
+			if (it->cmd >= DESK_MENU_APP) it->flags &= ~DESK_MI_ENABLED;
+			if (it->key >= 'a' && it->key <= 'z') it->key -= 32;
+			if (!((it->key >= 'A' && it->key <= 'Z') || (it->key >= '0' && it->key <= '9')) ||
+			    strchr(DESK_MENU_RESERVED, it->key))
+				it->key = 0;
+		}
+	}
+	if (w != wm_front()) return;
+	app_gen++;
+	if (open_menu >= 0) {	/* leave an open menu alone; menu_close() applies it */
+		app_stale = 1;
+		return;
+	}
+	if (app_menus_fill(w)) {
+		layout_menus();
+		paint(rect_make(0, 0, wm_screen->w, MENUBAR_H));
+	}
+}
+
 static void apple_menu(void);
 static void menu_open(int i)
 {
 	if (open_menu == i)
 		return;
 	menu_close();
+	if (i < WINMENU && menus[i].title && !*menus[i].title)
+		return;	/* an application menu that menu_close() just removed */
 	if (i == WINMENU)
 		windows_menu_fill();
 	if (i == 0) {
@@ -2479,7 +2652,8 @@ static void apple_menu(void)
 	static const MenuItem head[] = {
 		{"About This Computer...", CMD_ABOUT, 1}, {"-", 0, 0}, {"Control Panels", CMD_CONTROLS, 1}};
 	static const MenuItem tail[] = {
-		{"-", 0, 0}, {"Terminal", CMD_TERMINAL, 1}, {"Clock", CMD_CLOCK, 1}, {"Read Me", CMD_README, 1},
+		{"-", 0, 0}, {"Terminal", CMD_TERMINAL, 1}, {"Expedition", CMD_BROWSER, 1}, {"Clock", CMD_CLOCK, 1},
+		{"Read Me", CMD_README, 1},
 		{"Mac OS", CMD_MACOS, 1}, {"System Profiler...", CMD_PROFILER, 1}};
 	Menu *m = &menus[0];
 	int n = 0;
@@ -2490,7 +2664,14 @@ static void apple_menu(void)
 		if (prefs_recent_limit(0))
 			m->items[n++] = (MenuItem){"Recent Documents", CMD_RECENT_DOCS, recent.n[0] > 0};
 	}
-	for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; i++) m->items[n++] = tail[i];
+	/* Registered applications follow the built-in ones, before Read Me. */
+	static char apps[16][32];
+	int napps = plat_apps(apps, 16);
+	for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; i++) {
+		if (tail[i].cmd == CMD_README)
+			for (int k = 0; k < napps; k++) m->items[n++] = (MenuItem){apps[k], CMD_NATIVE + k, 1};
+		m->items[n++] = tail[i];
+	}
 	m->n = n;
 }
 
@@ -3114,6 +3295,7 @@ static void clamp_pointer(int *px, int *py)
 void wm_mouse_abs(int x, int y, uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	energy_wake();
 	if (magnified) return;
 	clamp_pointer(&x, &y);
@@ -3177,6 +3359,7 @@ static void pan_mac(Win *w, int down, uint32_t now)
 
 void wm_scroll(int lines, uint32_t now)
 {
+	shown_track();
 	if (energy_wake()) return;
 	if (force_active) { force_event(DESK_EV_SCROLL, 0, lines, 0); return; }
 	if (!lines || startup || private_panel || overview || tracking != TR_NONE || open_menu >= 0)
@@ -3479,7 +3662,7 @@ static int workspace_click(int hit)
 	Tile a = d.items[hit];
 	reveal = 0;
 	if (hit == d.launch) return 1;
-	if (hit == 0) {
+	if (hit == SLOT_FINDER) {
 		Win *folder = NULL;
 		for (int i = 0; i < wm_nwins; i++) {
 			Win *w = wm_wins[i];
@@ -3496,7 +3679,7 @@ static int workspace_click(int hit)
 			struct desk_event e = {.kind = DESK_EV_MENU, .code = F_HD};
 			plat_event(a.win, &e);
 		}
-	} else if (hit == 1) {
+	} else if (hit == SLOT_OVERVIEW) {
 		ov_open();
 		return 1;
 	} else if (hit == d.n - 1) {
@@ -3505,8 +3688,10 @@ static int workspace_click(int hit)
 	} else if (a.win) {
 		a.win->shaded = 0;
 		wm_select(a.win);
-	} else if (hit == 2)
+	} else if (hit == SLOT_TERMINAL)
 		plat_command(CMD_TERMINAL);
+	else if (hit == SLOT_BROWSER)
+		plat_command(CMD_BROWSER);
 	else if (a.pin >= 0) {
 		struct desk_event e = {.kind = DESK_EV_DOCK, .code = a.pin};
 		plat_event(desktop_window(), &e);
@@ -3573,6 +3758,9 @@ static void flash_finish(void)
 	if (!flash.left) return;
 	flash.left = 0;
 	int cmd = flash.cmd;
+	/* Which of the application's commands, read before menu_close() may
+	 * take in new menus. */
+	int app = is_app(cmd) ? app_cmd[(cmd - CMD_APP) / DESK_MENU_ITEMS][(cmd - CMD_APP) % DESK_MENU_ITEMS] : -1;
 	if (popup.visible) {
 		if (popup.tile >= 0) dock_run(cmd);
 		else {
@@ -3587,7 +3775,11 @@ static void flash_finish(void)
 	}
 	menu_close();
 	if (menu_front_id != (wm_front() ? wm_front()->id : 0)) return;
-	if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
+	if (app >= 0) {
+		app_pick(wm_front(), app);
+	} else if (cmd >= CMD_NATIVE && cmd < CMD_NATIVE + 16) {
+		plat_command(cmd);	/* (above F_NEW: not a Finder or an Edit command) */
+	} else if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
 		native_edit(wm_front(), cmd);
 	} else if (cmd >= F_NEW && cmd <= F_EMPTY_NOW) {	/* every Finder command but F_OPEN_RECENT (below) */
 		Win *f = (cmd == F_PATTERNS || cmd == F_ACCESS) ? desktop_window() : wm_front();
@@ -3634,6 +3826,7 @@ static void flash_step(uint32_t now)
 void wm_button(int button, int down, uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	/* A click that wakes the screen does nothing else, nor its release. */
 	if (energy_wake() && down) { energy.swallow_button = 1 + button; return; }
 	if (!down && energy.swallow_button == 1 + button) { energy.swallow_button = 0; return; }
@@ -3923,6 +4116,7 @@ static void magnify(void)
 void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	if (startup) return;
 	if (mods != key_mods) {
 		key_mods = mods;
@@ -4056,6 +4250,11 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 				if (value == 1 && tracking == TR_NONE) native_edit(w, edits[i].cmd);
 				return;
 			}
+		const struct desk_menu_item *it = app_key_item(w, ch);
+		if (it) {	/* consumed even when dimmed, as the Edit commands are */
+			if (value == 1 && tracking == TR_NONE) app_pick(w, it->cmd);
+			return;
+		}
 	}
 	if (w->shaded) return;
 	if (value == 1)
@@ -4095,6 +4294,71 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
  */
 #define POLL_BAND 8
 
+/*
+ * The parts of the screen that one poll changed. A poll used to present
+ * the bounding rectangle of all its changes. On a screen that desk keeps
+ * in a shadow (1, 2 and 4 bits, docs/desktop.md) presenting converts every
+ * pixel of that rectangle, and a Mac that changes a few places far apart,
+ * such as a counter at the top and a dialog at the bottom, made desk
+ * convert all the unchanged rows in between: one poll on the SE/30 changed
+ * 6,096 pixels and presented 90,916. A poll now keeps a few rectangles,
+ * adds each changed row to the one it extends at little cost, and presents
+ * them one by one. The unattended display share (poll_interval) spaces
+ * polls further apart, so each gathers changes from more places, which
+ * made the waste larger (docs/known-issues.md).
+ */
+#define POLL_DAMAGE 6
+/* Pixels of unchanged area a merge may add: a few rows of a 512-pixel
+ * screen, so that the rows of one drawn shape stay one rectangle. */
+#define POLL_DAMAGE_SLACK 2048
+typedef struct { int n; Rect r[POLL_DAMAGE]; } PollDamage;
+static PollDamage poll_damage;
+
+static long rect_area(Rect r)
+{
+	return rect_empty(r) ? 0 : (long)(r.x1 - r.x0) * (r.y1 - r.y0);
+}
+
+/* Add a changed rectangle to the poll's list (and to the poll's bounds). */
+static void note_change(Rect *changed, Rect r)
+{
+	*changed = rect_union(*changed, r);
+	PollDamage *d = &poll_damage;
+	long add = rect_area(r), least = -1;
+	int best = -1;
+	for (int i = 0; i < d->n; i++) {
+		long grow = rect_area(rect_union(d->r[i], r)) - rect_area(d->r[i]) - add;
+		if (best < 0 || grow < least) { best = i; least = grow; }
+	}
+	if (best >= 0 && (least <= POLL_DAMAGE_SLACK || d->n == POLL_DAMAGE)) {
+		d->r[best] = rect_union(d->r[best], r);
+		/* A grown rectangle can now cover another: fold that in too. */
+		for (int i = 0; i < d->n; i++) {
+			if (i == best) continue;
+			Rect u = rect_union(d->r[best], d->r[i]);
+			if (rect_area(u) - rect_area(d->r[best]) - rect_area(d->r[i]) <= POLL_DAMAGE_SLACK) {
+				d->r[best] = u;
+				d->r[i] = d->r[--d->n];
+				if (best == d->n) best = i;
+				i = -1;
+			}
+		}
+		return;
+	}
+	d->r[d->n++] = r;
+}
+
+/* End a poll's drawing: present each of its changed rectangles. */
+static void screen_end_damage(Rect changed)
+{
+	if (screen_nest > 1 || poll_damage.n < 2) {
+		screen_end(changed);
+		return;
+	}
+	screen_end((Rect){0, 0, 0, 0});
+	for (int i = 0; i < poll_damage.n; i++) plat_present(poll_damage.r[i]);
+}
+
 /* An indexed Mac can keep drawing underneath the native arrow at a
  * palette edge. Refresh its saved background in place. Otherwise the
  * arrow disappears from physical VRAM for the duration of a slow poll. */
@@ -4119,7 +4383,7 @@ static int poll_cursor(Win *w, int y, int left, int end, Rect *changed)
 	}
 	if (updated) {
 		w->poll_rows++;
-		*changed = rect_union(*changed, (Rect){left, y, end, y+1});
+		note_change(changed, (Rect){left, y, end, y+1});
 	}
 	return updated;
 }
@@ -4137,7 +4401,7 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 	if (w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) {
 		if (!direct_row(w, y, x0, x1)) return 0;
 		w->poll_rows++;
-		*changed = rect_union(*changed, (Rect){ x0, y, x1, y + 1 });
+		note_change(changed, (Rect){ x0, y, x1, y + 1 });
 		return 1;
 	}
 	if (cur_drawn && y >= cur_rect.y0 && y < cur_rect.y1 &&
@@ -4161,7 +4425,7 @@ static int poll_row(Win *w, int y, int x0, int x1, Rect *changed)
 		if (!sync_row(src, dst, n, &first, &last)) return 0;
 	} else if (!sync_mapped_row(src, dst, n, w->lut, &first, &last)) return 0;
 	w->poll_rows++;
-	*changed = rect_union(*changed, (Rect){ x0 + first, y, x0 + last + 1, y + 1 });
+	note_change(changed, (Rect){ x0 + first, y, x0 + last + 1, y + 1 });
 	return 1;
 }
 
@@ -4207,6 +4471,48 @@ static void poll_rect(Win *w, Rect r, int phase, int synced, Rect *changed)
 	}
 }
 
+/* Write-only copies (docs/desktop.md). The most pages a change up to 32
+ * rows tall can touch: such a change, a caret or a blinking icon, still
+ * goes through the comparing copy, so that its damage stays small enough
+ * for the poll interval to back off (small_change). */
+static int small_pages(const Win *w)
+{
+	return (32 * w->stride + 4095) / 4096 + 1;
+}
+
+static void bulk_rows(Win *w, Rect r, Rect *changed)
+{
+	if (r.y0 >= r.y1) return;
+	app_pixels(w, r);
+	wm_screen->clip = screen_rect();
+	w->poll_rows += r.y1 - r.y0;
+	w->direct_rows += r.y1 - r.y0;
+	note_change(changed, r);
+}
+
+/* One visible span of a windowed Mac's written pages on an 8-bit frame
+ * buffer. Reading video memory to compare costs as much as writing it,
+ * so write the rows blind. Only the four rows under the server's
+ * rounded corner and the rows the native arrow covers are compared,
+ * which keeps the corner and refreshes the arrow's saved background. */
+static void write_only(Win *w, Rect r, Rect *changed)
+{
+	while (r.y0 < r.y1 && r.y0 < 4) {
+		poll_row(w, r.y0, r.x0, r.x1, changed);
+		r.y0++;
+	}
+	if (!cur_drawn || rect_empty(rect_isect(cur_rect, r))) {
+		bulk_rows(w, r, changed);
+		return;
+	}
+	int top = cur_rect.y0 > r.y0 ? cur_rect.y0 : r.y0;
+	int end = cur_rect.y1 < r.y1 ? cur_rect.y1 : r.y1;
+	bulk_rows(w, (Rect){r.x0, r.y0, r.x1, top}, changed);
+	for (int y = top; y < end; y++)
+		poll_row(w, y, r.x0, r.x1, changed);
+	bulk_rows(w, (Rect){r.x0, end, r.x1, r.y1}, changed);
+}
+
 /* Pages can begin inside a scanline. Coalesce each run of written pages
  * before rounding out to whole rows. Only the already clipped visible
  * spans are safe to copy, including when a native menu covers a Mac. */
@@ -4216,7 +4522,8 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 	int bytes = w->bh * w->stride;
 	int pages = (bytes + 4095) >> DESK_DIRTY_SHIFT;
 	int direct = wm_direct_fb && !(w->flags & (DESK_WF_RGB16|DESK_WF_RGB32))
-	             && (fullscreen || count >= (pages+3)/4);
+	             && (fullscreen || count >= (pages+3)/4 ||
+	                 (wm_write_only && count > small_pages(w)));
 	/* Erasing and redrawing a 16-row cursor at 640 pixels can touch
 	 * four pages at each position. Bound VRAM reads to that much work.
 	 * A first sync, menu or larger redraw keeps write-only transfers. */
@@ -4273,6 +4580,10 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 			if (rect_empty(r)) continue;
 			/* Avoid reading VRAM when a large part of the window was
 			 * rewritten. Never copy over the server's top-left corner. */
+			if (direct && wm_write_only && !fullscreen) {
+				write_only(w, r, changed);
+				continue;
+			}
 			int bulk = direct && !(cur_drawn && !rect_empty(rect_isect(cur_rect, r)));
 			while (r.y0 < r.y1 && (!bulk || (!fullscreen && r.y0 < 4))) {
 				poll_row(w, r.y0, r.x0, r.x1, changed);
@@ -4283,7 +4594,7 @@ static void sync_pages(Win *w, const Region *vis, int count, Rect *changed)
 				wm_screen->clip = screen_rect();
 				w->poll_rows += r.y1-r.y0;
 				w->direct_rows += r.y1-r.y0;
-				*changed = rect_union(*changed,r);
+				note_change(changed, r);
 			}
 		}
 	}
@@ -4326,6 +4637,41 @@ static void app_visible(Region *vis, Win *w)
 	}
 	int end = w == wm_front() ? app_bar_end(w) : 0;
 	if (end > 0) vis->r[vis->n++] = rect_make(0, 0, end, MENUBAR_H);
+}
+
+/* Window moves and closes (docs/desktop.md): the Mac paints a window's
+ * old place with its desktop inside MoveWindow, CloseWindow and the
+ * like, before the shape that no longer has the window there can reach
+ * us. Copying those pixels inside the old shape would show the Mac's
+ * desktop where the window still is. So while the Mac is inside such a
+ * call, or has sent a shape that has not arrived, an app Mac's window is
+ * not polled; the shape's own repaint (paint_shape_change) then shows the
+ * old place as the Copland desktop and the new one from the buffer. A Mac
+ * that stays inside a call is polled again after WM_HOLD_MS. */
+int wm_app_hold(Win *w, uint32_t now)
+{
+	const volatile struct desk_wm_sync *s = w->wm_sync;
+	uint32_t busy = s ? s->busy : 0;
+	if (!s || !(w->flags & DESK_WF_APP) || w == fullscreen ||
+	    (!busy && s->shape == w->shape_serial)) {
+		w->holding = w->hold_capped = 0;
+		w->poll_raced = 0;
+		return 0;
+	}
+	if (w->hold_capped) return 0;
+	if (!w->holding) {
+		w->holding = 1;
+		w->hold_since = now;
+		w->holds++;
+	}
+	/* DESK_WM_GAP: the call emptied the window list and the Mac waits to
+	 * see whether its next window comes (an installer's next dialog) */
+	if ((uint32_t)(now - w->hold_since) >= (busy == DESK_WM_GAP ? WM_GAP_MS : WM_HOLD_MS)) {
+		w->hold_capped = 1;
+		w->holds_capped++;
+		return 0;
+	}
+	return 1;
 }
 
 static void poll_window(Win *w, uint32_t now)
@@ -4378,6 +4724,7 @@ ready:
 	}
 	uint32_t t0 = plat_now_us();
 	Rect changed = { 0, 0, 0, 0 };
+	poll_damage.n = 0;
 	int resuming = w->resume_page != 0;
 	int count = resuming ? w->resume_count :
 	            w->dirty_pages ? visible_pages(w, w->page_map) : -1;
@@ -4450,7 +4797,7 @@ ready:
 		for (int k = 0; k < vis.n; k++)
 			poll_rect(w, vis.r[k], phase, 0, &changed);
 	}
-	screen_end(changed);
+	screen_end_damage(changed);
 done:
 	/* An isolated blink in a quiet document shouldn't restart frequent
 	 * scans of the whole screen. Consecutive changes still count as
@@ -4511,6 +4858,17 @@ static int poll_interval(Win *w, uint32_t now)
 	 * redraws. Input still wakes the window on the interactive schedule. */
 	if (w->favor_foreground && idle >= 850 && budget < 500)
 		budget = budget < 250 ? budget * 2 : 500;
+	/* Unattended display share: nobody has touched the Mac for 2 s, so
+	 * its screen is being watched at most, not worked in. The budget
+	 * above still lets desk take a third to a half of a slow machine
+	 * while a benchmark or an animation redraws much of the window.
+	 * Space the polls so that they take at most wm_display_share percent
+	 * of the time, but never wait more than a second for them. */
+	if (wm_display_share > 0 && wm_display_share < 100 && idle >= 2000 && !w->button_down) {
+		int share = w->poll_cost * 100 / wm_display_share;
+		if (share > 1000) share = 1000;
+		if (budget < share) budget = share;
+	}
 	return delay > budget ? delay : budget;
 }
 
@@ -4665,6 +5023,7 @@ static int timeout(uint32_t now)
 void wm_tick(uint32_t now)
 {
 	event_now = now;
+	shown_track();
 	if (direct_repaint) {
 		Win *w = direct_repaint;
 		direct_repaint = NULL;
@@ -4727,6 +5086,7 @@ void wm_tick(uint32_t now)
 			}
 		}
 	}
+	shown_track();	/* (a window has zoomed open, the overview has closed) */
 	if (sliding) {
 		Dock d;
 		dock_layout(&d);
@@ -4793,13 +5153,29 @@ void wm_tick(uint32_t now)
 			w->next_poll = now + 500;
 			continue;
 		}
+		/* Inside a window move or close: look again shortly */
+		if (wm_app_hold(w, now)) {
+			w->next_poll = now + 10;
+			continue;
+		}
 		if (spent_us >= 8000) {
 			resume_id = w->id;
 			break;
 		}
 		uint32_t partial = w->resume_page ? w->partial_us : 0;
 		uint32_t prior = w->poll_us;
+		/* The Mac runs while we copy (on a 68k it can preempt us): a
+		 * window call that began meanwhile may have painted its desktop
+		 * into rows just copied inside the old shape. Hold, and let
+		 * the call's shape repaint the whole window (wm_shape). */
+		const volatile struct desk_wm_sync *sync = w->wm_sync;
+		uint32_t shape0 = sync ? sync->shape : 0;
 		poll_window(w, now);
+		if (sync && (w->flags & DESK_WF_APP) && w != fullscreen && !w->hold_capped &&
+		    (sync->busy || sync->shape != shape0)) {
+			w->poll_raced = 1;
+			w->poll_races++;
+		}
 		uint32_t elapsed = w->poll_us - prior;
 		if (w->resume_page) {
 			w->partial_us = partial + elapsed;

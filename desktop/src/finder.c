@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "finder.h"
 #include "finder_types.h"
+#include "appreg.h"
 #include "findindex.h"
 #include "controls.h"
 #include "route.h"
@@ -139,7 +140,7 @@ static int reserved(const char *p)
 static int application(const char *p, const MacInfo *mac)
 {
 	const char *ext = strrchr(p, '.');
-	return below(p, PROFILES) || (ext && !strcasecmp(ext, ".macapp")) ||
+	return below(p, PROFILES) || below(p, appreg_dir) || (ext && !strcasecmp(ext, ".macapp")) ||
 	       !memcmp(mac->type, "APPL", 4) || !memcmp(mac->type, "adrp", 4);
 }
 
@@ -159,7 +160,8 @@ static int resolve_app(char *p, MacInfo *mac, int *waiting)
 	}
 	if (ok) {
 		mac_index_scsi(target, st.st_dev);
-		ok = below(target, home) || below(target, NETWORK_DIR) || below(target, PROFILES) || mac_volume(st.st_dev);
+		ok = below(target, home) || below(target, NETWORK_DIR) || below(target, PROFILES) ||
+		     below(target, appreg_dir) || mac_volume(st.st_dev);
 	}
 	if (ok) {
 		mac_info(target, &st, &info);
@@ -212,10 +214,14 @@ static const char *kind(const Item *i)
 		return "Disk";
 	if (S_ISDIR(i->st.st_mode))
 		return "Folder";
+	if (!S_ISREG(i->st.st_mode))
+		return "Unix object";
 	FindType type;
-	if (S_ISREG(i->st.st_mode) && find_type(&type, i->name, i->mac.type) && type.kind == FIND_MOVIE)
+	if (find_type(&type, i->name, i->mac.type) && type.kind == FIND_MOVIE)
 		return "QuickTime movie";
-	return S_ISREG(i->st.st_mode) ? "Document" : "Unix object";
+	if (type.kind == FIND_HTML)
+		return "HTML document";
+	return "Document";
 }
 static Item *selected(View *v)
 {
@@ -288,7 +294,7 @@ static int add(View *v, const char *name, const char *target)
 	}
 	/* External HFS views fetch metadata after the names are visible. */
 	if (!v->catalog_dev &&
-	    (mac_volume(i->st.st_dev) || below(p, PROFILES) || below(p, share) || below(p, APPS) ||
+	    (mac_volume(i->st.st_dev) || below(p, PROFILES) || below(p, appreg_dir) || below(p, share) || below(p, APPS) ||
 	     below(p, home) || (v->sidecars && S_ISREG(i->st.st_mode)))) {
 		mac_info(p, &i->st, &i->mac);
 		if (i->mac.invisible && !v->hidden) {
@@ -562,6 +568,13 @@ static void scan(View *v)
 			volume_item(v, entry->d_name, path, B_NONE);
 		}
 		if (profiles) closedir(profiles);
+		/* Native applications (appreg.h) beside the MacBox profiles. */
+		char apps[APPREG_MAX][APPREG_NAME];
+		int napps = appreg_list(apps, APPREG_MAX, 0);
+		for (int k = 0; k < napps; k++) {
+			char path[FIND_PATH];
+			if (!find_join(path, appreg_dir, apps[k])) volume_item(v, apps[k], path, B_NONE);
+		}
 	}
 	/* Avoid probing two absent sidecars for every binary in /usr/bin. */
 	v->sidecars = !fstatat(dirfd(d), ".finf", &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode);
@@ -1176,17 +1189,15 @@ static void draw_region(View *v, Rect dirty)
 			v->scroll = limit(v);
 		if (v->scroll < 0)
 			v->scroll = 0;
-		box(s, w - 16, heading(v)-3, 16, h - heading(v)+3 - DESK_GROW_SIZE, C_GRAY2);
-		for (int k = 0; k < 2; k++) {
-			int y = k ? h - 16 - DESK_GROW_SIZE : heading(v)-3;
-			if (gfx_scroll_arrow(s, w - 16, y, k, 0, k ? v->scroll >= limit(v) : !v->scroll))
-				continue;
-			box(s, w - 16, y, 16, 16, C_WHITE);
-			for (int j = 0; j < 5; j++)
-				gfx_hline(s, w - 8 - j, w - 7 + j, y + (k ? 10 - j : 5 + j), C_BLACK);
-		}
-		if (limit(v))
-			box(s, w - 16, heading(v)+13 + (h - heading(v)-45 - DESK_GROW_SIZE) * v->scroll / limit(v), 16, 16, C_WHITE);
+		/* The scroll bar (gfx.h): System 7 dims its arrows only when
+		 * there is nothing to scroll, Platinum also at either end. */
+		int max = limit(v), top = heading(v)-3, plat = gfx_platinum && gfx_screen_bits > 1;
+		gfx_sb_track(s, rect_make(w - 16, top, 16, h - top - DESK_GROW_SIZE), max > 0, 0);
+		for (int k = 0; k < 2; k++)
+			gfx_sb_arrow(s, w - 16, k ? h - 16 - DESK_GROW_SIZE : top, k, 0,
+			             !max || (plat && (k ? v->scroll >= max : !v->scroll)));
+		if (max)
+			gfx_sb_thumb(s, w - 16, heading(v)+13 + (h - heading(v)-45 - DESK_GROW_SIZE) * v->scroll / max, 16, 0);
 		gfx_grow_box(s);
 		if (v->bar) {
 			int base = h - status_h(v);
@@ -1517,6 +1528,8 @@ static int box_path(View *v, Item *i, char *path)
 		return 0;
 	if (below(path, PROFILES))
 		return 1;
+	if (below(path, appreg_dir))
+		return 0;
 	const char *ext = strrchr(path, '.');
 	if (ext && !strcasecmp(ext, ".macapp"))
 		return 1;
@@ -1550,6 +1563,17 @@ static void info(View *v, Item *i)
 		snprintf(v->prompt, sizeof v->prompt, "%s\n%s, unmounted\n%.126s", i->name, kind(i), i->shortcut);
 		return;
 	}
+	AppEntry a;
+	if (!path_of(v, i, path) && below(path, appreg_dir)) {
+		char opens[APPREG_OPENS * APPREG_TOKEN] = "";
+		int bad = appreg_get(base(path), &a);
+		for (int k = 0; !bad && k < a.nopen; k++)
+			snprintf(opens + strlen(opens), sizeof opens - strlen(opens), "%s%s", k ? " " : "", a.open[k]);
+		snprintf(v->prompt, sizeof v->prompt, "%.200s\nNative application\n%s%.120s\nOpens %.120s", i->name,
+		         bad ? "Not installed correctly: " : "Program ", bad ? strerror(errno) : a.exec,
+		         *opens ? opens : "no documents");
+		return;
+	}
 	if (i->mac.type[0] || i->mac.size) {
 		/* A profile's data is its text settings, not the application's. */
 		char where[FIND_PATH];
@@ -1566,6 +1590,31 @@ static void info(View *v, Item *i)
 		 "%s\n%s, %lld bytes    Mode %04o    Owner %u\nModified %s\n%.126s", i->name, kind(i),
 		 (long long)i->st.st_size, i->st.st_mode & 07777, (unsigned)i->st.st_uid, stamp, v->path);
 }
+/* Start a registered application (appreg.h) as this user, with one
+ * document or none. The entry is read again here: it names the program,
+ * and Finder runs nothing a document or a preference names. */
+static void native_launch(View *v, const char *name, const char *document)
+{
+	AppEntry a;
+	if (appreg_get(name, &a)) {
+		message(v, "This application is no longer installed.");
+		return;
+	}
+	if (document && !a.nopen) {
+		message(v, "This application does not open documents.");
+		return;
+	}
+	pid_t child = fork();
+	if (child < 0)
+		failure(v);
+	if (!child) {
+		close(conn.fd);
+		signal(SIGCHLD, SIG_DFL);
+		execl(a.exec, a.exec, document, (char *)NULL);
+		_exit(127);
+	}
+}
+
 static void import_with(View *v, const char *action, const char *path, const char *handler)
 {
 	pid_t child = fork();
@@ -1588,6 +1637,10 @@ static void import_item(View *v, const char *action, const char *path)
  * launcher or a Mac program (as handler_path resolves them). */
 static void open_with_app(View *v, const char *p, const char *target)
 {
+	if (below(target, appreg_dir)) {
+		native_launch(v, base(target), p);
+		return;
+	}
 	if (below(target, PROFILES) && below(p, share)) {
 		struct desk_open req = {.h = {DESK_OPEN, sizeof req, 0}};
 		if (strlen(p) >= sizeof req.path) {
@@ -1607,6 +1660,10 @@ static int app_path_ok(const char *path)
 	struct stat st;
 	MacInfo m = {0};
 	if (lstat(path, &st)) return 0;
+	if (below(path, appreg_dir)) {
+		AppEntry a;
+		return !appreg_get(base(path), &a) && a.nopen;
+	}
 	if (S_ISREG(st.st_mode) && !below(path, PROFILES)) mac_info(path, &st, &m);
 	int ok = below(path, PROFILES) ? document_profile(path, &st, m.creator)
 	                               : S_ISREG(st.st_mode) && (launcher(base(path)) || !memcmp(m.type, "APPL", 4));
@@ -1658,7 +1715,7 @@ static void drop_on_app(View *v, const char *app)
 }
 
 /* 0 keeps Finder's built-in fallback, 1 handled, 2 explicit text viewer,
- * 3 explicit Preview. */
+ * 3 explicit Preview, 4 Expedition (chosen, or a web page by default). */
 static int open_document(View *v, const Item *i, const char *p)
 {
 	FindType type;
@@ -1670,6 +1727,7 @@ static int open_document(View *v, const Item *i, const char *p)
 	}
 	if (!strcmp(id, "viewer")) return 2;
 	if (!strcmp(id, "preview")) return 3;
+	if (!strcmp(id, "web") || (!*id && type.kind == FIND_HTML)) return 4;
 	if (!*id && type.kind == FIND_MOVIE) {
 		if (catalog_handlers(NULL, "", id)) { failure(v); return 1; }
 		if (!*id) {
@@ -1678,6 +1736,9 @@ static int open_document(View *v, const Item *i, const char *p)
 		}
 	}
 	if (!*id && simple_text(&type, p)) strcpy(id, "profile/SimpleText");
+	/* Then an installed application that declares it, before Finder's
+	 * Text Viewer and Get Info. */
+	if (!*id && !preview_file_kind(p, i->mac.type)) native_default(base(p), i->mac.type, id);
 	if (!*id) return 0;
 	char target[FIND_PATH];
 	MacInfo m = {0};
@@ -1759,6 +1820,10 @@ static void open_item(View *v, Item *i)
 		import_item(v, "shortcut", p);
 		return;
 	}
+	if (below(p, appreg_dir)) {
+		native_launch(v, base(p), NULL);
+		return;
+	}
 	const char *app = below(p, PROFILES) ? base(p) : NULL;
 	if (!app && (!memcmp(i->mac.type, "APPL", 4) || !memcmp(i->mac.type, "adrp", 4) ||
 	             (ext && !strcasecmp(ext, ".sea")))) {
@@ -1778,10 +1843,11 @@ static void open_item(View *v, Item *i)
 			return;
 		}
 	}
-	int preview = 0;
+	int preview = 0, web = 0;
 	if (!app) {
 		int result = open_document(v, i, p);
 		if (result == 1) return;
+		web = result == 4;
 		/* With no application chosen, Preview shows what it can read. */
 		preview = result == 3 || (!result && preview_file_kind(p, i->mac.type));
 		if (!result && !preview && ((!st.st_size && (i->mac.size || below(p, share))) || st.st_size > 1024*1024)) {
@@ -1796,6 +1862,8 @@ static void open_item(View *v, Item *i)
 		close(conn.fd);
 		if (app)
 			execlp("desk-app", "desk-app", app, (char *)NULL);
+		else if (web)
+			execlp("deskweb", "deskweb", p, (char *)NULL);
 		else if (preview) {
 			char type[5] = { 0 };
 			memcpy(type, i->mac.type, 4);
@@ -3188,18 +3256,31 @@ static void idle_checks(void)
  * active window, the idle checks run every FINDER_QUIET_MS instead of
  * every 1.5 s. Each costs about 11 ms on a 16 MHz 68030, where a Mac
  * computing in front gained about 8% without them. The first event that
- * arrives once the hint has gone runs them at once. DESK_FINDER_QUIET_MS
- * (1500 to 60000) sets the interval; 1500 ignores the hint. */
+ * arrives once the hint has gone runs them at once, and so does the hint's
+ * removal itself, which inotify reports (quiet_watch): then nothing waits
+ * for the interval, which is 30 s (6 s without the watch; each wake of the
+ * Finder took about 0.3% of a busy Mac's time, docs/background-wakes.md).
+ * DESK_FINDER_QUIET_MS (1500 to 60000) sets the interval; 1500 ignores the
+ * hint; /etc/desk/no-quiet-wakes keeps 6 s. */
 #define FINDER_IDLE_MS 1500
 static int finder_quiet_ms(void)
 {
 	static int ms = -1;
 	if (ms < 0) {
+		int dflt = quiet_wd >= 0 && access("/etc/desk/no-quiet-wakes", F_OK) ? 30000 : 6000;
 		const char *s = getenv("DESK_FINDER_QUIET_MS");
-		long n = s ? strtol(s, NULL, 10) : 6000;
-		ms = n >= FINDER_IDLE_MS && n <= 60000 ? (int)n : 6000;
+		long n = s ? strtol(s, NULL, 10) : dflt;
+		ms = n >= FINDER_IDLE_MS && n <= 60000 ? (int)n : dflt;
 	}
 	return ms;
+}
+/* Learn of the quiet hint's removal (index_event reads the events). */
+static void quiet_watch(void)
+{
+#ifdef __linux__
+	if (ix_watch >= 0)
+		quiet_wd = inotify_add_watch(ix_watch, "/run/desk", IN_DELETE | IN_MOVED_FROM);
+#endif
 }
 static int finder_quiet(void)
 {
@@ -3264,6 +3345,7 @@ int desk_finder_main(void)
 	refresh_pins();
 	recent_update();
 	index_init();
+	quiet_watch();
 	struct desk_event e;
 	catalog_delay = mac_progress() ? 100 : 0;
 	int idle_ms = 0, quiet = 0;
@@ -3284,11 +3366,12 @@ int desk_finder_main(void)
 		if (rc < 0)
 			break;
 		/* Back from a Mac: catch up on what the quiet interval let wait. */
-		if (rc > 0 && quiet && !finder_quiet()) {
+		if ((rc > 0 || quiet_gone) && quiet && !finder_quiet()) {
 			quiet = 0;
 			idle_ms = 0;
 			idle_checks();
 		}
+		quiet_gone = 0;
 		if (rc == 2 || (!rc && timeout < 100 && !catalog_delay && network.fd < 0 && job.fd < 0))
 			continue;	/* search work only */
 		if (!rc) {

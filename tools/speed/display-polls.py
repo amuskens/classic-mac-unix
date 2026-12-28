@@ -21,7 +21,7 @@ def run(folder, kernel, rounds):
     image = folder / "HD30_512.hda"
     with tempfile.TemporaryDirectory() as tmp:
         path = str(Path(tmp) / "serial")
-        cmd = ["qemu-system-m68k", "-M", "q800", "-m", "48", "-kernel", kernel,
+        cmd = ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", "48", "-kernel", kernel,
                "-append", cmdline, "-g", "640x480x8", "-monitor", "none", "-display", "none",
                "-nic", "user,restrict=on,model=dp83932", "-icount", "shift=8,sleep=off",
                "-drive", f"file={image},format=raw,if=none,snapshot=on,id=hd",

@@ -53,7 +53,7 @@ pids=$(pidof macprintd) && {
 }
 # The native desktop (docs/desktop.md): its programs, then the server
 # (which paints the shutdown screen on SIGTERM)
-for p in deskindex deskbench deskclock deskterm desktext desk; do
+for p in deskindex deskbench deskclock deskterm desktext deskweb desk; do
     pids=$(pidof $p) || continue
     echo "shutdown: stopping $p"
     kill -TERM $pids 2>/dev/null

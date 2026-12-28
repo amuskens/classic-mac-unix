@@ -5,8 +5,9 @@
 #include "deskproto.h"
 
 enum { UI_BUTTON, UI_CHECK, UI_RADIO, UI_POPUP, UI_LIST, UI_FIELD };
-enum { UI_DISABLED = 1, UI_DEFAULT = 2, UI_BOLD = 4, UI_READONLY = 8 /* lists: scroll without selecting */,
-       UI_CLASSIC = 16 /* as in a System 7 dialog: no focus ring; a list keeps its scroll bar when all fits */ };
+enum { UI_DISABLED = 1, UI_DEFAULT = 2, UI_BOLD = 4 /* the system font: now the default, kept for old callers */, UI_READONLY = 8 /* lists: scroll without selecting */,
+       UI_CLASSIC = 16 /* as in a System 7 dialog: no focus ring; a list keeps its scroll bar when all fits */,
+       UI_SMALL = 32 /* the small font for the title, items or rows; the system font (Chicago) otherwise */ };
 typedef struct {
 	int id, kind;                 /* unique positive id in this window */
 	Rect r;
@@ -19,6 +20,7 @@ typedef struct {
 	void (*row)(Surface *, Rect, int index, int selected); /* optional list painter */
 	int rowh;                     /* list only: row height, 0 for the usual 20 */
 	int inset;                    /* popup only: room left of its text (an icon the caller draws) */
+	unsigned long long dim;       /* popup only: bit i set = item i is dimmed and cannot be chosen */
 } UiControl;
 
 /* Zero-initialize one per panel. focus is the active ID or 0. */

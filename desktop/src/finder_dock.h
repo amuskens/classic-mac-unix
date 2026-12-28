@@ -160,7 +160,7 @@ static void dock_event(View *v, struct desk_event e)
 		if (!bin) {
 			*strrchr(dir, '/') = 0;
 			if (!*dir) strcpy(dir, "/");
-			if (!strcmp(dir, PROFILES)) strcpy(dir, APPS);
+			if (!strcmp(dir, PROFILES) || !strcmp(dir, appreg_dir)) strcpy(dir, APPS);
 		}
 		View *folder;
 		if (locate_view(dir, 0, 0, &folder)) { failure(v); return; }

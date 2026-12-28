@@ -86,7 +86,7 @@ typedef struct Dlg {
 	int nplaces;
 	int place;		/* the place shown: -1 the shared folder */
 	char skip[256];		/* a folder of Home not shown there: the shared folder itself */
-	char who[40];		/* whom a grant is for, in the question */
+	char who[48];		/* whom a grant is for, in the question */
 	char rel[DESK_FILE_REL];	/* the folder shown, relative to the place */
 	char prompt[128], name[32];
 	char app[32];		/* the application's name: the history's key */
@@ -101,6 +101,15 @@ typedef struct Dlg {
 	UiState ui;
 	int whole;		/* the name field's text is selected (typing replaces it) */
 	int confirm;		/* ASK_REPLACE the file called name, ASK_ALLOW the place, ... */
+	uint32_t asked_ms;	/* ASK_ALLOW: when the question was put up (plat_now_ms) */
+	/* Where Standard File's items 1 to 12 are (it[0] unused; an empty
+	 * rectangle: not there), and the items an application added to its
+	 * customised dialog (fdlg_layout) */
+	Rect it[13];
+	struct sfl_layout ext;	/* cleaned (sfl_clean) */
+	int custom;		/* the application's layout is used */
+	char told[DESK_FILE_REL];	/* the selected file the Mac knows of */
+	const char *mitems[SFL_ITEMS][SFL_MENU_ITEMS];
 	char folder[32];	/* ASK_FOLDER: the new folder's name */
 	int folder_whole;
 	const char *error;
@@ -611,22 +620,67 @@ static void paint_row(Surface *s, Rect r, int i, int selected)
 
 static Rect whole(const Dlg *d) { return rect_make(0, 0, d->W, d->H); }
 
-/* A rectangle of Standard File's dialog items (top, left, bottom, right) */
-static Rect item(int top, int left, int bottom, int right)
+/* Standard File's item numbers */
+enum { I_OK = 1, I_CANCEL, I_HELP, I_VOLUME, I_EJECT, I_DESKTOP, I_LIST, I_POPUP, I_LINE, I_NAME, I_PROMPT, I_NEW };
+#define EXTRA 100		/* control ids of the application's items, from here */
+
+/* The items of Standard File's own dialogs (top, left, bottom, right):
+ * DITL -6042 (Open) and -6043 (Save) */
+static const struct sfl_rect std_open[12] = {
+	{135, 252, 155, 332}, {104, 252, 124, 332}, {0}, {8, 235, 24, 337}, {32, 252, 52, 332}, {60, 252, 80, 332},
+	{29, 12, 159, 230}, {6, 12, 25, 230}, {91, 251, 92, 333},
+};
+static const struct sfl_rect std_save[12] = {
+	{161, 252, 181, 332}, {130, 252, 150, 332}, {0}, {8, 235, 24, 337}, {32, 252, 52, 332}, {60, 252, 80, 332},
+	{29, 12, 127, 230}, {6, 12, 25, 230}, {119, 250, 120, 334}, {157, 15, 173, 227}, {136, 15, 152, 227},
+	{88, 252, 108, 332},
+};
+
+static Rect mac_rect(struct sfl_rect r)
 {
-	return rect_make(M + left, M + top, right - left, bottom - top);
+	return rect_make(M + r.left, M + r.top, r.right - r.left, r.bottom - r.top);
+}
+
+static void set_items(Dlg *d, const struct sfl_rect std[12], int w, int h)
+{
+	for (int i = 0; i < 12; i++)
+		d->it[i + 1] = mac_rect(std[i]);
+	d->W = w + 2 * M;
+	d->H = h + 2 * M;
+}
+
+static int there(const Dlg *d, int i) { return !rect_empty(d->it[i]); }
+
+/* The application's items from L: what cannot be drawn is left out. The
+ * dialog keeps its size. */
+static void set_extras(Dlg *d, const struct sfl_layout *l)
+{
+	d->ext = *l;
+	d->ext.width = d->W - 2 * M;
+	d->ext.height = d->H - 2 * M;
+	sfl_clean(&d->ext);
+	for (int i = 0; i < d->ext.nitems; i++)
+		for (int k = 1; k <= d->ext.items[i].nmenu; k++)
+			d->mitems[i][k - 1] = sfl_menu_text(&d->ext, &d->ext.items[i], k);
+}
+
+static Rect extra_rect(const struct sfl_item *x)
+{
+	return mac_rect(x->r);
 }
 
 static Rect list_rect(const Dlg *d)
 {
-	return d->kind == DESK_FILE_SAVE ? item(29, 12, 127, 230) : item(29, 12, 159, 230);
+	/* whole rows, as the List Manager shows them */
+	Rect r = d->it[I_LIST];
+	r.y1 = r.y0 + 2 + (r.y1 - r.y0 - 2) / ROW * ROW;
+	return r;
 }
 
 /* The name's frame: three pixels around the text item */
 static Rect field_rect(const Dlg *d)
 {
-	(void)d;
-	return item(154, 12, 176, 230);
+	return rect_inset(d->it[I_NAME], -3);
 }
 
 /* The default button opens a selected folder; otherwise Open or Save */
@@ -675,8 +729,9 @@ static int alert_controls(const Dlg *d, UiControl *c)
 	int n = 0, by = a.y1 - 32;
 	switch (d->confirm) {
 	case ASK_ALLOW:
-		c[n++] = (UiControl){DENY, UI_BUTTON, rect_make(a.x1 - 196, by, 96, 20), "Don't Allow"};
-		c[n++] = (UiControl){ALLOW, UI_BUTTON, rect_make(a.x1 - 86, by, 70, 20), "Allow", .flags = UI_DEFAULT};
+		/* Don't Allow is the default; no key allows (fdlg_event) */
+		c[n++] = (UiControl){DENY, UI_BUTTON, rect_make(a.x1 - 196, by, 96, 20), "Don't Allow", .flags = UI_DEFAULT};
+		c[n++] = (UiControl){ALLOW, UI_BUTTON, rect_make(a.x1 - 86, by, 70, 20), "Allow"};
 		break;
 	case ASK_REPLACE:
 		c[n++] = (UiControl){KEEP, UI_BUTTON, rect_make(a.x1 - 176, by, 70, 20), "Cancel", .flags = UI_DEFAULT};
@@ -698,27 +753,49 @@ static int alert_controls(const Dlg *d, UiControl *c)
 static int base_controls(Dlg *d, UiControl *c)
 {
 	int n = 0, save = d->kind == DESK_FILE_SAVE;
-	/* the folder menu: as wide as its name, centred over the list */
+	/* the folder menu: as wide as its name, centred in its item */
+	Rect pr = d->it[I_POPUP];
 	int w = 22 + gfx_text_width(d->crumbs[0], 1) + 30;
-	if (w > 218) w = 218;
-	c[n++] = (UiControl){POPUP, UI_POPUP, rect_make(M + 121 - w / 2, M + 6, w, 19), .value = 0,
+	if (w > pr.x1 - pr.x0) w = pr.x1 - pr.x0;
+	c[n++] = (UiControl){POPUP, UI_POPUP, rect_make((pr.x0 + pr.x1 - w) / 2, pr.y0, w, 19), .value = 0,
 			     .items = d->crumbs, .count = d->ncrumbs, .flags = UI_BOLD | UI_CLASSIC, .inset = 16};
 	c[n++] = (UiControl){LIST, UI_LIST, list_rect(d), .value = d->selected, .items = d->names,
 			     .count = d->count, .first = &d->first, .row = paint_row, .rowh = ROW,
 			     .flags = UI_CLASSIC};
 	if (save)
 		c[n++] = (UiControl){FIELD, UI_FIELD, field_rect(d)};
-	c[n++] = (UiControl){EJECT, UI_BUTTON, item(32, 252, 52, 332), "Eject", .flags = UI_DISABLED};
-	c[n++] = (UiControl){DESKTOP, UI_BUTTON, item(60, 252, 80, 332), "Desktop",
-			     .flags = d->place == DESKTOP_LEVEL ? UI_DISABLED : 0};
-	if (save)
+	if (there(d, I_EJECT))
+		c[n++] = (UiControl){EJECT, UI_BUTTON, d->it[I_EJECT], "Eject", .flags = UI_DISABLED};
+	if (there(d, I_DESKTOP))
+		c[n++] = (UiControl){DESKTOP, UI_BUTTON, d->it[I_DESKTOP], "Desktop",
+				     .flags = d->place == DESKTOP_LEVEL ? UI_DISABLED : 0};
+	if (save && there(d, I_NEW))
 		/* "New" and a folder, as System 7.5 labels it: draw() adds them */
-		c[n++] = (UiControl){NEWFOLDER, UI_BUTTON, item(88, 252, 108, 332), "",
+		c[n++] = (UiControl){NEWFOLDER, UI_BUTTON, d->it[I_NEW], "",
 				     .flags = no_save(d) ? UI_DISABLED : 0};
 	const char *ok = opens_folder(d) || !save ? "Open" : "Save";
-	c[n++] = (UiControl){CANCEL, UI_BUTTON, save ? item(130, 252, 150, 332) : item(104, 252, 124, 332), "Cancel"};
-	c[n++] = (UiControl){OK, UI_BUTTON, save ? item(161, 252, 181, 332) : item(135, 252, 155, 332), ok,
+	c[n++] = (UiControl){CANCEL, UI_BUTTON, d->it[I_CANCEL], "Cancel"};
+	c[n++] = (UiControl){OK, UI_BUTTON, d->it[I_OK], ok,
 			     .flags = UI_DEFAULT | (ok_enabled(d) ? 0 : UI_DISABLED)};
+	/* the application's own items */
+	for (int i = 0; i < d->ext.nitems; i++) {
+		const struct sfl_item *x = &d->ext.items[i];
+		Rect r = extra_rect(x);
+		int off = x->flags & SFL_DISABLED ? UI_DISABLED : 0;
+		if (x->kind == SFL_CHECK || x->kind == SFL_RADIO) {
+			c[n++] = (UiControl){EXTRA + i, x->kind == SFL_CHECK ? UI_CHECK : UI_RADIO,
+					     rect_make(r.x0, (r.y0 + r.y1) / 2 - 9, r.x1 - r.x0, 18), x->text,
+					     .value = x->value != 0, .flags = UI_BOLD | UI_CLASSIC | off};
+		} else if (x->kind == SFL_POPUP && x->nmenu) {
+			int tw = x->text[0] ? gfx_text_width(x->text, 1) + 8 : 0;
+			unsigned long long dim = 0;
+			for (int k = 1; k <= x->nmenu; k++)
+				if (!sfl_menu_enabled(&d->ext, x, k)) dim |= 1ULL << (k - 1);
+			c[n++] = (UiControl){EXTRA + i, UI_POPUP, rect_make(r.x0 + tw, r.y0, r.x1 - r.x0 - tw, 19),
+					     .value = x->value - 1, .items = d->mitems[i], .count = x->nmenu,
+					     .flags = UI_BOLD | UI_CLASSIC | off, .dim = dim};
+		}
+	}
 	return n;
 }
 
@@ -755,20 +832,44 @@ static void edit_text(Surface *s, Rect f, const char *text, int active, int all)
 	gfx_set_clip(s, clip);
 }
 
+int fdlg_question(const char *who, const char *place, int room, char first[FDLG_QUESTION], char second[FDLG_QUESTION])
+{
+	second[0] = 0;
+	for (int plain = 0; plain < 2; plain++) {
+		const char *w = plain ? "this Mac" : who;
+		snprintf(first, FDLG_QUESTION, "Allow %s to use \"%s\"?", w, place);
+		if (gfx_text_width(first, 1) <= room)
+			return 1;
+		snprintf(first, FDLG_QUESTION, "Allow %s to use", w);
+		if (gfx_text_width(first, 1) <= room)
+			break;
+	}
+	int n = strlen(place);
+	snprintf(second, FDLG_QUESTION, "\"%s\"?", place);
+	while (n > 1 && gfx_text_width(second, 1) > room)
+		snprintf(second, FDLG_QUESTION, "\"%.*s...\"?", --n, place);
+	return 2;
+}
+
 static void draw_alert(Surface *s, Dlg *d)
 {
 	Rect a = alert_rect(d);
-	char line[120];
+	char line[FDLG_QUESTION];
 	gfx_frame(s, rect_inset(a, -1), C_BLACK);
 	box_border(s, a);
 	gfx_set_clip(s, rect_inset(a, 6));
 	switch (d->confirm) {
 	case ASK_ALLOW: {
 		const FilePlace *pl = &d->places[d->place];
-		snprintf(line, sizeof line, "Allow %s to use \"%s\"?", d->who, pl->name);
+		char second[FDLG_QUESTION];
+		/* (the text is clipped 6 pixels inside the box) */
+		int x = a.x0 + 64, y = a.y0 + 26;
+		int lines = fdlg_question(d->who, pl->name, a.x1 - 6 - x, line, second);
 		caution(s, a.x0 + 16, a.y0 + 14);
-		gfx_text(s, a.x0 + 64, a.y0 + 26, line, C_BLACK, 1);
-		wm_draw_text_block(s, a.x0 + 64, a.y0 + 34, a.x1 - a.x0 - 80,
+		gfx_text(s, x, y, line, C_BLACK, 1);
+		if (lines > 1)
+			gfx_text(s, x, y += FONT_HEIGHT, second, C_BLACK, 1);
+		wm_draw_text_block(s, x, y + 8, a.x1 - a.x0 - 80,
 				   pl->readonly ? "It can then open the files on that disk, until you take this back."
 				   : pl->home ? "It can then open and change the files in your home folders, until you take this back."
 				   : "It can then open and change the files on that disk, until you take this back.",
@@ -796,7 +897,7 @@ static void draw(Dlg *d)
 {
 	Surface s;
 	surface_init(&s, d->win->buf, d->W, d->H, d->W);
-	UiControl c[12];
+	UiControl c[12 + SFL_ITEMS];
 	if (d->kind == DESK_FILE_PLACE) {
 		/* the question alone: the window is the alert box */
 		draw_alert(&s, d);
@@ -811,7 +912,7 @@ static void draw(Dlg *d)
 	const UiState *ui = d->confirm ? &quiet : &d->ui;
 	/* the volume: its icon and name, centred in their item */
 	const char *vol = d->place >= 0 ? d->places[d->place].name : UNIX;
-	Rect v = item(8, 235, 24, 337);
+	Rect v = d->it[I_VOLUME];
 	int vw = 18 + gfx_text_width(vol, 1);
 	int vx = vw < v.x1 - v.x0 ? (v.x0 + v.x1 - vw) / 2 : v.x0;
 	gfx_set_clip(&s, v);
@@ -819,8 +920,23 @@ static void draw(Dlg *d)
 	gfx_text(&s, vx + 18, v.y0 + 12, vol, C_BLACK, 1);
 	gfx_set_clip(&s, whole(d));
 	/* the grey line over Cancel */
-	Rect line = save ? item(119, 250, 120, 334) : item(91, 251, 92, 333);
-	gfx_hline(&s, line.x0, line.x1, line.y0, C_GRAY4);
+	Rect line = d->it[I_LINE];
+	if (there(d, I_LINE))
+		gfx_hline(&s, line.x0, line.x1, line.y0, C_GRAY4);
+	/* the application's labels and lines */
+	for (int i = 0; i < d->ext.nitems; i++) {
+		const struct sfl_item *x = &d->ext.items[i];
+		Rect r = extra_rect(x);
+		uint8_t ink = x->flags & SFL_DISABLED ? C_GRAY4 : C_BLACK;
+		gfx_set_clip(&s, r);
+		if (x->kind == SFL_LINE)
+			gfx_fill(&s, r, C_GRAY4);
+		else if (x->kind == SFL_TEXT)
+			gfx_text(&s, r.x0, r.y0 + 12, x->text, ink, 1);
+		else if (x->kind == SFL_POPUP)
+			gfx_text(&s, r.x0, r.y0 + 14, x->text, ink, 1);
+		gfx_set_clip(&s, whole(d));
+	}
 	if (save) {
 		/* the list or the name takes the keys: a thick frame, a caret */
 		int typing = d->ui.focus == FIELD && !d->ui.popup && !d->confirm;
@@ -828,9 +944,12 @@ static void draw(Dlg *d)
 			gfx_frame(&s, rect_inset(list_rect(d), -3), C_BLACK);
 			gfx_frame(&s, rect_inset(list_rect(d), -2), C_BLACK);
 		}
-		gfx_set_clip(&s, item(136, 15, 152, 227));
-		gfx_text(&s, M + 15, M + 148, d->prompt[0] ? d->prompt : "Save as:", C_BLACK, 1);
-		gfx_set_clip(&s, whole(d));
+		if (there(d, I_PROMPT)) {
+			gfx_set_clip(&s, d->it[I_PROMPT]);
+			gfx_text(&s, d->it[I_PROMPT].x0, d->it[I_PROMPT].y0 + 12, d->prompt[0] ? d->prompt : "Save as:",
+				 C_BLACK, 1);
+			gfx_set_clip(&s, whole(d));
+		}
 		edit_text(&s, field_rect(d), d->name, typing, d->whole);
 	}
 	painting = d;
@@ -838,8 +957,8 @@ static void draw(Dlg *d)
 	painting = NULL;
 	if (!ui->popup)
 		level_icon(&s, d, 0, c[0].r.x0 + 4, c[0].r.y0 + 1);
-	if (save) {
-		Rect b = item(88, 252, 108, 332);
+	if (save && there(d, I_NEW)) {
+		Rect b = d->it[I_NEW];
 		uint8_t ink = no_save(d) ? C_GRAY4 : C_BLACK;
 		int w = gfx_text_width("New", 1) + 5 + 16;
 		int x = gfx_text(&s, (b.x0 + b.x1 - w) / 2, b.y0 + 14, "New", ink, 1);
@@ -941,6 +1060,28 @@ static void up_to(Dlg *d, int levels)
 	d->ui.focus = home_focus(d);
 }
 
+/* Put up the question that grants the place shown */
+static void ask_allow(Dlg *d)
+{
+	d->confirm = ASK_ALLOW;
+	d->ui = (UiState){0};
+	d->asked_ms = plat_now_ms();
+}
+
+/* The user said no to it. 1 if the dialog answered (d is gone). */
+static int refuse_place(Dlg *d)
+{
+	if (d->kind == DESK_FILE_PLACE) {
+		/* the Mac asked by itself: it is not to ask again */
+		plat_file_deny(d->cookie, d->places[d->place].name);
+		finish(d, DESK_FILE_CANCELLED, 0, 0, "");
+		return 1;
+	}
+	d->confirm = 0;
+	d->ui = (UiState){ .focus = home_focus(d) };
+	return 0;
+}
+
 /* Before a file in another place is answered: the Mac must have the
  * place. Asks the user the first time (0: the question is up, or it could
  * not be given); otherwise the platform mounts what is new in it. */
@@ -950,8 +1091,7 @@ static int place_ready(Dlg *d, int allowed)
 		return 1;
 	FilePlace *pl = &d->places[d->place];
 	if (!pl->granted && !allowed) {
-		d->confirm = ASK_ALLOW;
-		d->ui = (UiState){0};
+		ask_allow(d);
 		return 0;
 	}
 	if (plat_file_grant(d->cookie, pl->name) != 0) {
@@ -964,6 +1104,25 @@ static int place_ready(Dlg *d, int allowed)
 
 /* The default button. ALLOWED: the user has just said the Mac may have
  * the place. 1 if the dialog answered (d is gone). */
+/* A customised Open dialog: tell the Mac which file is selected, when that
+ * changed. Its hook may look at it (Photoshop shows the file's format). */
+static void tell_selection(Dlg *d)
+{
+	char rel[DESK_FILE_REL], full[DESK_FILE_REL] = "";
+	if (!d->custom || d->kind != DESK_FILE_OPEN)
+		return;
+	if (d->selected >= 0 && d->selected < d->count && d->place != DESKTOP_LEVEL &&
+	    (d->place < 0 || d->places[d->place].granted)) {
+		const Entry *e = &d->entries[d->selected];
+		if (e->folder || !e->usable || !join(rel, d->rel, e->name) || !mac_rel(d, d->place, rel, full))
+			full[0] = 0;
+	}
+	if (!strcmp(full, d->told))
+		return;
+	snprintf(d->told, sizeof d->told, "%s", full);
+	plat_file_hit(d->cookie, d->id, SFL_LIST, 0, full);
+}
+
 static int choose(Dlg *d, int allowed)
 {
 	char rel[DESK_FILE_REL], full[DESK_FILE_REL];
@@ -1085,10 +1244,50 @@ void fdlg_event(Win *w, struct desk_event *e)
 		return;
 	int key = e->kind == DESK_EV_KEY && e->value;
 	int cmd = key && (e->mods & DESK_MOD_META);
+	if (d->confirm == ASK_ALLOW) {
+		/* The question that grants a place. A Mac can bring it at a
+		 * moment of its choosing (DESK_FILE_PLACE, or a dialog that
+		 * starts in a place) while the user types or clicks in the
+		 * Mac, so a key or a click meant for the Mac must not answer
+		 * it. Nothing counts until the question has been on the screen
+		 * for a second: a second after it was put up, and a second
+		 * after its window last came to be in front and painted
+		 * (wm_shown_since), whichever is later. That is not when the
+		 * Mac asked. The window zooms open first; and a click in the
+		 * Mac's window puts that window in front of the question, the
+		 * next one brings the question back (plat_event), and the one
+		 * after that would land on a question nobody has looked at.
+		 * The same after the overview, a private panel or a dark
+		 * screen. The second is counted to the event's own time: the
+		 * kernel's where the input device gives it, so a key pressed
+		 * before the question came counts for nothing however late it
+		 * is read. No key allows: Return, Enter and Escape refuse,
+		 * when newly pressed. Allow takes a click, pressed and let go
+		 * on the button, both after that second (a press that came
+		 * too early never reaches the controls, so its release does
+		 * nothing). */
+		int input = e->kind == DESK_EV_KEY || e->kind == DESK_EV_MOUSE_DOWN || e->kind == DESK_EV_MOUSE_UP ||
+			    e->kind == DESK_EV_MOUSE_MOVE || e->kind == DESK_EV_SCROLL;
+		uint32_t since;
+		if (input && (!wm_shown_since(d->win, &since) || (int32_t)(e->time_ms - since) < FDLG_ARM_MS ||
+			      (int32_t)(e->time_ms - d->asked_ms) < FDLG_ARM_MS)) {
+			/* nor does a press held from before the question
+			 * was hidden count when it is let go */
+			if (d->ui.pressed) {
+				d->ui.pressed = 0;
+				draw(d);
+			}
+			return;
+		}
+		if (e->kind == DESK_EV_KEY) {
+			if (e->value == 1 && (e->ch == 27 || (e->ch == '.' && cmd) || e->code == 28 || e->code == 96) &&
+			    !refuse_place(d))
+				draw(d);
+			return;
+		}
+	}
 	if (key && (e->ch == 27 || (e->ch == '.' && cmd))) {
-		if (d->kind == DESK_FILE_PLACE)
-			finish(d, DESK_FILE_CANCELLED, 0, 0, "");
-		else if (d->confirm) {
+		if (d->confirm) {
 			d->confirm = 0;
 			d->ui = (UiState){ .focus = home_focus(d) };
 			draw(d);
@@ -1102,11 +1301,13 @@ void fdlg_event(Win *w, struct desk_event *e)
 		if (e->ch == 'd' || e->ch == 'D') {
 			to_desktop(d);
 			draw(d);
+			tell_selection(d);
 			return;
 		}
 		if (e->code == 103) {
 			up_to(d, 1);
 			draw(d);
+			tell_selection(d);
 			return;
 		}
 		if ((e->ch == 'n' || e->ch == 'N') && d->kind == DESK_FILE_SAVE && !no_save(d)) {
@@ -1127,9 +1328,21 @@ void fdlg_event(Win *w, struct desk_event *e)
 		draw(d);
 		return;
 	}
-	UiControl c[12];
+	UiControl c[12 + SFL_ITEMS];
 	int n = controls(d, c);
 	int hit = ui_event(&d->ui, c, n, whole(d), e);
+	if (hit >= EXTRA && hit < EXTRA + d->ext.nitems) {
+		/* The application's item: its dialog hook, in the Mac, decides
+		 * what that does, and the Mac sends the items again. A menu
+		 * shows the choice at once. */
+		struct sfl_item *x = &d->ext.items[hit - EXTRA];
+		if (x->kind == SFL_POPUP)
+			x->value = d->ui.value + 1;
+		d->ui.focus = home_focus(d);
+		plat_file_hit(d->cookie, d->id, x->number, x->kind == SFL_POPUP ? x->value : 0, d->name);
+		draw(d);
+		return;
+	}
 	switch (hit) {
 	case 0:
 		return;
@@ -1194,12 +1407,7 @@ void fdlg_event(Win *w, struct desk_event *e)
 		if (choose(d, 1)) return;
 		break;
 	case DENY:
-		if (d->kind == DESK_FILE_PLACE) {
-			finish(d, DESK_FILE_CANCELLED, 0, 0, "");
-			return;
-		}
-		d->confirm = 0;
-		d->ui = (UiState){ .focus = home_focus(d) };
+		if (refuse_place(d)) return;
 		break;
 	case CANCEL:
 		finish(d, DESK_FILE_CANCELLED, 0, 0, "");
@@ -1219,6 +1427,7 @@ void fdlg_event(Win *w, struct desk_event *e)
 	}
 	}
 	draw(d);
+	tell_selection(d);
 }
 
 /* ------------------------------------------------------- the server's side */
@@ -1226,6 +1435,28 @@ void fdlg_event(Win *w, struct desk_event *e)
 static int text_ok(const char *s, size_t cap)
 {
 	return memchr(s, 0, cap) != NULL;
+}
+
+static struct {
+	void *cookie;
+	struct desk_file_layout l;
+} pending;	/* a layout whose DESK_FILE_ASK has not come yet */
+
+void fdlg_layout(void *cookie, const struct desk_file_layout *l)
+{
+	for (int i = 0; i < FDLG_MAX; i++)
+		if (dialogs[i] && dialogs[i]->cookie == cookie && dialogs[i]->id == l->id) {
+			/* an open dialog: its items changed; where they are does not */
+			Dlg *d = dialogs[i];
+			if (d->kind == DESK_FILE_PLACE || l->l.nitems > SFL_ITEMS)
+				return;
+			set_extras(d, &l->l);
+			if (d->ui.popup >= EXTRA) d->ui.popup = 0;
+			draw(d);
+			return;
+		}
+	pending.cookie = cookie;
+	pending.l = *l;
 }
 
 int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, void *cookie,
@@ -1261,6 +1492,8 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 	d->cookie = cookie;
 	d->id = ask->id;
 	d->kind = ask->kind;
+	if (ask->kind == DESK_FILE_SAVE) set_items(d, std_save, DLG_W, DLG_H_SAVE);
+	else set_items(d, std_open, DLG_W, DLG_H_OPEN);
 	d->ntypes = ask->kind == DESK_FILE_OPEN ? ask->ntypes : 0;
 	memcpy(d->types, ask->types, sizeof d->types);
 	snprintf(d->root, sizeof d->root, "%s", root);
@@ -1294,7 +1527,7 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 			return 0;
 		}
 		d->place = at;
-		d->confirm = ASK_ALLOW;
+		ask_allow(d);
 		d->W = 330;
 		d->H = 122;
 		uint8_t *q = calloc(d->W, d->H);
@@ -1341,8 +1574,15 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 			d->first = i >= LIST_ROWS_OPEN ? i - LIST_ROWS_OPEN / 2 : 0;
 			break;
 		}
-	d->W = DLG_W + 2 * M;
-	d->H = (ask->kind == DESK_FILE_SAVE ? DLG_H_SAVE : DLG_H_OPEN) + 2 * M;
+	/* the application's customised dialog, if macbox sent one for this request */
+	if (pending.cookie == cookie && pending.l.id == ask->id &&
+	    sfl_ok(&pending.l.l, ask->kind == DESK_FILE_SAVE) && pending.l.l.width + 2 * M + 8 <= wm_screen->w &&
+	    pending.l.l.height + 2 * M + MENUBAR_H + 6 <= wm_screen->h) {
+		set_items(d, pending.l.l.std, pending.l.l.width, pending.l.l.height);
+		set_extras(d, &pending.l.l);
+		d->custom = 1;
+	}
+	pending.cookie = NULL;
 	uint8_t *buf = calloc(d->W, d->H);
 	if (!buf) {
 		free(d);
@@ -1376,6 +1616,7 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 	} else
 		d->ui.focus = LIST;
 	draw(d);
+	tell_selection(d);
 	return 0;
 }
 
@@ -1398,6 +1639,8 @@ void fdlg_cancel(void *cookie, uint32_t id)
 
 void fdlg_owner_gone(void *cookie, Win *owner)
 {
+	if (cookie && pending.cookie == cookie)
+		pending.cookie = NULL;
 	for (int i = 0; i < FDLG_MAX; i++)
 		if (dialogs[i] && ((cookie && dialogs[i]->cookie == cookie) || (owner && dialogs[i]->owner == owner))) {
 			dialogs[i]->owner = NULL;	/* it is going away: do not select it */

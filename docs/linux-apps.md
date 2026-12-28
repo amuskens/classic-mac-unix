@@ -14,8 +14,8 @@ Both use static m68k musl builds. Nano also links ncurses.
 
 ## Try the local repository
 
-The build places Git 2.56.1, its HTTPS helper, Lua 5.4.8 and CPython
-3.13.18 in `out/apps`. It stores their SHA-256 digests in the guest’s
+The build places Git 2.56.1, its HTTPS helper, Lua 5.4.8, CPython
+3.13.18 and the Mutt mail client (see [mail.md](mail.md)) in `out/apps`. It stores their SHA-256 digests in the guest’s
 `/etc/copland-apps.sha256`. Use the
 repository and image from the same build. From the project root on the
 QEMU host run

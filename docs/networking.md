@@ -582,12 +582,20 @@ when starting it by hand.
 | `BLUESCSI_WIFI_IDLE_MS=N` | Longest idle interval, 20 to 2000 ms (default 250) |
 | `BLUESCSI_WIFI_STANDBY_MS=N` | Interval for a spare adapter without an address, up to 10000 ms (default 1000); 0 treats it like any other |
 | `BLUESCSI_WIFI_QUIET_MS=N` | Longest idle interval while a Mac is the active window (desk's quiet hint, below), up to 5000 ms (default 1000); 0 ignores the hint |
+| `BLUESCSI_WIFI_QUIET_STANDBY_MS=N` | Interval for a spare on standby under the quiet hint, 1000 to 60000 ms (default 10000); above 5000 its status is read as seldom; 5000 gives the first version of the hint (status every 3 s) |
 | `BLUESCSI_WIFI_FAST_POLL=1` | The earlier polling: 100 ms at most, every received frame restarts 20 ms reading and is followed by a second read, no standby |
 
-While a Mac is the active window, desk keeps the file `/run/desk/quiet`
-(docs/quadra-speed.md, "Quiet host"). The driver looks for it every 3
-seconds. While it is there an idle adapter is read at most once a
-second and a spare on standby every 5 seconds. A frame for this
+While a Mac is the active window, or runs with only the desktop in
+front, desk keeps the file `/run/desk/quiet` (docs/quadra-speed.md,
+"Quiet host"). The driver looks for it every 3 seconds. While it is
+there an idle adapter is read at most once a second, and a spare on
+standby (no address while another interface has one) is all but
+parked: one read and one status command every 10 seconds instead of a
+read a second and a status every 3 seconds. Nothing reads a spare's
+frames, and with two adapters on the Quadra 610 the spare was about
+half of the polling. A spare notices that the hint went, or that it is
+needed (bswifi0 lost its address), at its next status read, up to 10
+seconds later. A frame for this
 adapter, a frame sent and a backlog still make it fast at once, so a
 ping or the first keystroke of an SSH session waits up to one second.
 Broadcast traffic of about 60 frames a second or more that starts in a
