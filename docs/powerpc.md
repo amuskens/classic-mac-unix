@@ -71,7 +71,7 @@ shutdown. The kernel can see the Mac's own disks; see [Drivers](#drivers).
    the disc and hold **C** while starting up. Release it at the GRUB menu.
 3. Let the six-second countdown start the desktop. Open Terminal and try
    `uname -a`. Use the desktop shutdown command to finish.
-4. For troubleshooting, select the second menu entry for a local root
+4. For troubleshooting, select the last menu entry for a local root
    shell. Try `cat /proc/cpuinfo`, `cat /proc/fb`, `dmesg | tail` and
    `poweroff`. Photograph boot messages if the machine stops.
 
