@@ -569,7 +569,8 @@ no Thousands; then Millions it is. Neither depth has run on the card.
 
 What was checked:
 - **QEMU q800 at 24 bits** (`-g 640x480x24`, 20 MB): macfb reported
-  `640x480x24, linelength=4096`, S05 recorded `FB=640x480 FB_BPP=24`,
+  `640x480x24, linelength=4096` (since patch 0210 it reports these
+  4-byte pixels as 32 bits per pixel), S05 recorded `FB=640x480 FB_BPP=24`,
   and every harness test passed. Screenshots:
   `out/universal-image/depth-24-ram20/shot-1-*.png` (the desktop and
   SimpleText in a desk window; colours correct). QEMU's DAFB has no

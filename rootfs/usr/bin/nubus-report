@@ -67,7 +67,7 @@ case "$fbbpp" in
     2|4|8)
         if echo "$kmsg" | grep -q 'macfb: no palette'; then noclut=yes
         else
-            case "$fbid" in "Generic NuBus"|Unknown|"Mac TV"|DDC|GSC|TIM|LC|"Color Classic") noclut=yes;; esac
+            case "$fbid" in "Generic NuBus"|Unknown|"Mac TV"|DDC|GSC|TIM|LC|"Color Classic"|"Color Classic II") noclut=yes;; esac
         fi;;
 esac
 
