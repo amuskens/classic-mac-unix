@@ -94,8 +94,9 @@ write_run() { # name: atomically replace $run/name with stdin
     echo "COPLAND_MACS_MAX=$macs_max"
     echo "COPLAND_MAC_SERVICES=$mac_services"
 } | write_run macbox.env || note "cannot write $run/macbox.env"
-# 16 greys on the Duo's GSC panel: macfb does not set the grayscale flag
-# for it, so the desktop would use the 16-colour palette (docs/duo-230.md,
+# 16 greys on the Duo's GSC panel: before kernel patch 0210 macfb did not
+# set the grayscale flag for it (now it does; this stays for older kernels),
+# so the desktop would use the 16-colour palette (docs/duo-230.md,
 # "Screen"). Deeper or 1-bit screens do not need it, and neither does a
 # monitor on a MiniDock: macfb names any Duo 230 screen outside NuBus slot
 # space "GSC", so the panel is told apart by its 640x400 size.
