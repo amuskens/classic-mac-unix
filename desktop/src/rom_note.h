@@ -27,11 +27,12 @@ static const char *rom_note_text(const char *status)
 		       "boot's command line was changed. Accept it (doas boot-cmdline accept) "
 		       "and restart.";
 	if (s && !strncmp(s + 6, "error", 5))
-		return "Mac OS cannot start. Copland found a \"Mac ROM\" file but could not "
-		       "read or install it; the startup messages say why.";
+		return "Mac OS cannot start. Copland could not read the Mac startup volume, "
+		       "or could not read or install the \"Mac ROM\" file it found; the "
+		       "startup messages say why.";
 	return "Mac OS needs a copy of your own Mac's ROM. On a Mac you own, save it "
-	       "with Copland Installer's Save ROM as \"Mac ROM\" on the startup volume "
-	       "\"MacOS\" of this disk, then restart: Copland installs it at startup. "
-	       "Linux and this desktop work without it.";
+	       "with Copland Installer's Save ROM as \"Mac ROM\" at the top of this "
+	       "disk's Mac startup volume, then restart: Copland installs it at "
+	       "startup. Linux and this desktop work without it.";
 }
 #endif

@@ -524,6 +524,7 @@ int main(int argc, char **argv)
 		medium_fd = open(argv[i], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 		if (medium_fd < 0 || fstat(medium_fd, &st) || !(S_ISBLK(st.st_mode) || S_ISREG(st.st_mode))) {
 			printf("Mac ROM: cannot read the Mac volume %s\n", argv[i]);
+			write_status("error", NULL, argv[i]);
 			return 3;
 		}
 		fcntl(medium_fd, F_SETFL, 0);

@@ -65,6 +65,7 @@ fi
 echo state=absent > "$status"
 say "none found. Linux and the desktop run without it; Mac OS needs a copy of"
 say "your own Mac's ROM. On a Mac you own, save it with Copland Installer's"
-say "Save ROM as \"Mac ROM\" on the startup volume \"MacOS\" of this disk (hold"
-say "Shift while Mac OS starts to stay in Mac OS), then restart."
+say "Save ROM as \"Mac ROM\" at the top of this disk's Mac startup volume, the"
+say "one with Copland Installer (hold Shift while Mac OS starts to stay in"
+say "Mac OS), then restart."
 exit 0
