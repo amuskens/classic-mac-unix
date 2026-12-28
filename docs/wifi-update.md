@@ -927,9 +927,9 @@ card was in a reader.
 - **Wi-Fi settings are outside the update.** Lost credentials cut the Mac
   off, and rewriting `bluescsi.ini` remotely is not atomic.
 - **The PowerBook Duo is not a supported machine yet.**
-  [hardware-support.md](hardware-support.md) says the 68030 PowerBooks were
-  not looked at, and `CONFIG_ADB_PMU` is off. PRAM access and restart there
-  are unknown.
+  [hardware-support.md](hardware-support.md) rates the Duos "unknown", from
+  the source only. `CONFIG_ADB_PMU` is now built, but PRAM access and
+  restart through the PMU have never run on a Duo.
 
 ## Open questions for the owner
 

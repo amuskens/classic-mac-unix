@@ -277,7 +277,33 @@ user-selectable).
 | main (before) | 2712466 | 823212 | 82948 | 3545140 |
 | this branch | 2700224 | 467724 | 83556 | 3175788 |
 
-Oopses now print raw addresses; symbolise them with `nm out/vmlinux`.
+Oopses now print raw addresses; symbolise them with the vmlinux of the
+kernel that crashed.
+
+### Oopses on the screen and kernel build IDs
+
+An oops or a panic while the desktop holds the console in graphics mode
+used to leave a frozen picture. `patches/kernel/0201` puts the console
+back into text mode at the first message of an oops or a panic, so the
+report shows on the Mac's screen (`vt.oops_to_text=0` turns this off).
+After an oops the kernel survives, the desktop may draw over the text
+again.
+
+Every kernel build has an ID, made from the patch set, the config
+fragment and the profile (`p` portable, `q` quadra, then 8 hex digits).
+It appears as `#ID` in `uname -v`, `/proc/version`, the rcS banner
+(`Copland OS - booted on m68k, kernel 6.18.68 #p1a2b3c4d`) and a
+`Kernel 6.18.68 #ID` line in every oops and panic report (0201), so a
+photo of a crash names its kernel. `scripts/build-in-container.sh` keeps each kernel's
+`vmlinux.gz`, `System.map.gz` and `kernel.config` in `out/kernels/ID/`
+and writes the latest ID to `out/kernel.id`. To decode a tester's oops:
+
+```
+gzip -dc out/kernels/ID/System.map.gz | sort > /tmp/map
+# the PC and the stack addresses: the nearest symbol below each one
+```
+
+An unchanged kernel keeps its ID and is not relinked.
 
 ### Free memory at 10 MB (QEMU q800 `-m 10`, `qemu-test.py --ram 10`)
 

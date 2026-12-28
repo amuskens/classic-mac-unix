@@ -91,6 +91,14 @@
 #   BOOT_UNIQUE 1: give "Linux Boot" its unique name also with a custom
 #             BOOTLINUX built from tools/bootlinux (which accepts both)
 #   SERIAL_CONSOLE 0: leave console=ttyS0 off the default command line
+#   NO_ROM    1: an image that may leave the owner's hands: stop if the
+#             initramfs holds a Mac ROM or widgets.bin (build it with
+#             NO_ROM=1 scripts/build.sh). The user's own ROM is installed
+#             at first boot (S04macrom; docs/universal-image.md, "Beta images
+#             without a ROM"). The System 7.5.3 volumes are not affected.
+#   MAC_INSTALLER  optional Copland Installer (MacBinary, tools/installer/
+#             build.sh) to put at the top of the boot volume, so the user
+#             can save their Mac's ROM with it (docs/installer.md)
 #
 # Host requirements: bash, python3, docker with the apple-linux-build image
 # (scripts/build.sh builds it; mke2fs runs in it), hfsutils (hformat, hmount,
@@ -180,7 +188,7 @@ e2fsck=${E2FSCK:-out/e2fsck/e2fsck}
 penguin=scripts/snow/penguin/Penguin-19.hqx
 bootlinux=${BOOTLINUX:-tools/bootlinux/BootLinux.bin}
 prefs_tpl=scripts/snow/penguin/Penguin-Prefs-753.macbin
-for f in "$kernel" "$initrd" "$macvol" "$bootvol" "$template" "$penguin" "$prefs_tpl" "$bootlinux" "$e2fsck"; do
+for f in "$kernel" "$initrd" "$macvol" "$bootvol" "$template" "$penguin" "$prefs_tpl" "$bootlinux" "$e2fsck" ${MAC_INSTALLER:+"$MAC_INSTALLER"}; do
     [ -f "$f" ] || { echo "make-hda: missing $f" >&2; exit 1; }
 done
 
@@ -249,10 +257,15 @@ rm -rf "$work/profile-icons"
 if [ -n "${APPBASE:-}" ]; then
     python3 scripts/profile-icons.py "$work/profile-icons" "$work/appbase.dsk"
 fi
-docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" \
+docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" -e NO_ROM="${NO_ROM:-0}" \
     -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
   mkdir /r && cd /r && gzip -dc /w/initrd.gz | cpio -idm --quiet
+  if [ "$NO_ROM" = 1 ]; then
+    for f in etc/macbox/ROM usr/share/desktop/widgets.bin; do
+      [ ! -e "$f" ] || { echo "make-hda: NO_ROM=1, but the initramfs has /$f: rebuild it with NO_ROM=1 scripts/build.sh" >&2; exit 1; }
+    done
+  fi
   mkdir -p proc sys dev tmp run mnt root var/log
   if [ -f /w/appbase.dsk ]; then
     install -D -m 0444 /w/appbase.dsk var/lib/macbox/appbase.dsk
@@ -385,6 +398,10 @@ H hmkdir ":$sysf:Startup Items" 2>/dev/null || true
 H hdel ":$sysf:Startup Items:Boot Linux" 2>/dev/null || true
 H hcopy -m "$bootlinux" ":$sysf:Startup Items:Boot Linux"
 H hdel ":Shutdown Check" 2>/dev/null && echo "boot volume: removed Shutdown Check" || true
+if [ -n "${MAC_INSTALLER:-}" ]; then
+    H hdel ":Copland Installer" 2>/dev/null || true
+    H hcopy -m "$MAC_INSTALLER" ":Copland Installer"
+fi
 if [ "${MAC_MINIMAL:-0}" = 1 ]; then
     for d in Extensions "Control Panels"; do
         H hrename ":$sysf:$d" ":$sysf:$d (Disabled)" && echo "disabled $d"

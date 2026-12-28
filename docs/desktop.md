@@ -75,8 +75,11 @@ more room. The consequences:
   LC II's RAM, and copying it costs about as much as drawing. The desktop
   draws straight into the frame buffer, each pixel once (section 3).
 * **Indexed native controls** use one palette. Compact Macs can dither to
-  one bit. Direct-color DAFB screens retain a parallel RGB plane for Mac
-  windows, so the desktop palette does not limit QuickDraw colors.
+  one bit. Direct-color screens retain a parallel RGB plane for Mac
+  windows, so the desktop palette does not limit QuickDraw colors. It
+  exists only while a Thousands or Millions Mac window does, at 2 bytes a
+  pixel on a 16-bit screen (RGB555 as the Mac drew it) and 4 on a 24 or
+  32-bit one: 3.8 MB at 1152x870 in Millions, none with no such Mac.
 * **No floating point.** Everything is integer: clock hands use a 60-entry
   sine table.
 * **Idle costs nothing.** A blocked `poll()` and no timers unless a window
@@ -365,6 +368,29 @@ shown more often within the same share. A host micro-benchmark cannot
 show this, because a host has no uncached video memory.
 `/etc/desk/no-write-only` or `DESK_NO_WRITE_ONLY` turns it off. Both
 changes have a [test plan](visible-graphics-test-plan.md).
+
+**Cache mode of the frame buffer (68040).** Whether the serialized,
+cache-inhibited mapping costs more than the copying itself has not been
+measured. The kernel parameter `m68k_fbcache=` (patch 0187, macfb only:
+the Quadra's DAFB and QEMU's q800) chooses how user space maps video memory.
+Each mode applies to desk, to a Mac drawing directly in its Space, and to
+the console Mac alike. The boot line `macfb: frame buffer mapped <mode>
+for user space` names the mode in use:
+
+| Value | Mapping | What it risks |
+|---|---|---|
+| `ser` (default) | cache-inhibited, serialized: every access is its own bus cycle and waits for the one before | nothing new. This is every earlier kernel |
+| `nonser` | cache-inhibited, not serialized (as Amiga Zorro III frame buffers): the 040 runs on past a store | a card that relies on strict ordering of writes to video memory. DAFB's registers are not in video memory and are not part of this mapping |
+| `wt` | cachable, write-through: reads can hit the data cache, every store still reaches video memory | stale lines: the kernel's own mapping (fbcon, the panic and power-off messages) is uncached and does not update the cache, so after the kernel draws while desk owns the screen, a comparing copy can read an old value and skip a store, leaving wrong pixels until that area is redrawn. desk repaints the whole screen when it gets the VT back. desk and every Mac stay coherent with each other, because the 040's caches are physically tagged |
+
+Copyback is never offered, because the display controller reads memory and
+not the cache. On a 68020/030 the parameter is ignored and logged. Any offset past the
+video memory keeps the serialized mapping. `fbprobe` (run as root with desk stopped) prints nanoseconds
+per longword for writes, reads, a 2 KB read that fits the data cache,
+desk's comparing and write-only copies, and optionally MOVE16 (`-M`), each
+next to the same loop on RAM. It then restores the rows it used. If all
+three modes give the same figures, the bus mode is not the cost. The
+measurement plan is in the [test plan](visible-graphics-test-plan.md#68040-cache-mode-of-the-frame-buffer).
 
 **Minimising on a slow Mac.** Three things keep a minimise short where
 the processor or the screen is slow
@@ -893,7 +919,9 @@ Native clients receive the physical depth separately in `DESK_WELCOME`.
 
 For 4- and 8-bit displays the server uses grayscale when fbdev reports it.
 Set `DESK_GRAYSCALE=1` in the server environment to request a gray ramp
-on indexed hardware. A fixed palette must already match the selected
+on indexed hardware. S05machine sets it for the grey PowerBook panels it
+knows, or for any screen with `copland.grays` on the kernel command line
+(docs/universal-image.md, "Desktop settings"). A fixed palette must already match the selected
 mode. Linux cannot reprogram it without a working CLUT driver.
 
 Packed displays and 8-bit grayscale use an indexed shadow buffer (171 KiB

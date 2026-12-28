@@ -1,9 +1,9 @@
 # PCI card passthrough on the Power Mac G4
 
-Status: the report tool and the host driver exist. The driver has run in
-QEMU's Power Mac with two emulated cards, not on a real G4. The QEMU device
-that shows a card to Mac OS 9 is not written. No real card has been examined
-or passed through.
+Status: the report tool, host driver and QEMU device exist and pass their
+tests with emulated cards. None of it has run on a real G4, under KVM, with
+Mac OS 9 or with a real card. Bus mastering, which the card may well need for
+audio, is not supported yet.
 
 Goal: Mac OS 9 under KVM on the Quicksilver drives a real PCI card with the
 card's own Mac driver. The first card is a Digidesign Digi 001 with Pro
@@ -50,10 +50,9 @@ passthrough can be blamed for a fault.
 In order, stopping where one fails:
 
 1. **Host driver.** Written, see [below](#the-host-driver).
-2. **QEMU device.** A PCI device on `mac99` presents the card to OS 9 under
-   KVM. Bus mastering stays off on the real card, whatever the guest asks.
-   Log config, register and interrupt activity. Success is OS 9 and the
-   Digidesign driver finding the card.
+2. **QEMU device.** Written, see [below](#the-qemu-device). Next, attach the
+   Digi 001 to Mac OS 9 with a log. Success is OS 9 and the Digidesign
+   driver finding the card.
 3. **DMA**, only if the log shows that the card needs it. See below.
 
 VFIO is not the starting point. The Quicksilver has no general IOMMU, and
@@ -79,9 +78,9 @@ disks hold nothing of value.
 
 ## The host driver
 
-`platform/powerpc/pci-pt.patch` adds `drivers/pci/pci-pt.c`. Build it into
-the G4 kernels with `G4_PCI_PT=1` for `scripts/build-g4-experimental.sh`,
-and name the card on the kernel command line with the IDs from step 1:
+`platform/powerpc/pci-pt/kernel.patch` adds `drivers/pci/pci-pt.c`. Build it into
+the G4 kernels, and the device into QEMU, with `G4_PCI_PT=1` for
+`scripts/build-g4-experimental.sh`. Then name the card on the kernel command line with the IDs from step 1:
 `pci_pt=VENDOR:DEVICE`. Without that argument the driver does nothing.
 
 `/dev/pci-pt-ADDRESS` then gives one root process the card's memory and I/O
@@ -96,6 +95,33 @@ described at the top of the driver.
   itself: opening it fails if, for example, USB uses the same line. Moving
   the card to another slot may help.
 
+## The QEMU device
+
+`copland-pci-pt` (`platform/powerpc/pci-pt/copland_pci_pt.c`) shows the card
+to a guest:
+
+```
+-device copland-pci-pt,host=0001:10:13.0,log=/dev/shm/card.log
+```
+
+`rom=off` hides the card's ROM. Opening the card needs root. The `classic`
+launcher runs QEMU as the desktop user and does not attach a card yet. A root
+helper can open it and pass it with `-add-fd` and `path=/dev/fdset/N`.
+
+- **Every register access goes through QEMU.** KVM on this CPU maps all
+  guest memory cached (`PTE_M` alone in `book3s_32_mmu_host.c`), which is
+  wrong for card registers. This costs a trip to QEMU per access. How much
+  that slows a real card is not measured.
+- **The guest never writes the card's config space.** It can set its own bus
+  master bit, and the log notes it. The card's stays off. The card's
+  capability list is hidden.
+- **Interrupts** are finished as VFIO does it: the guest's first access to
+  the card after an interrupt unmasks the card, which interrupts again if it
+  still wants service.
+- **The log** has every config and register access with its time, and counts
+  repeats. It should show whether the driver turns bus mastering on, and
+  which addresses it hands the card.
+
 ## Tests
 
 `scripts/test-pci-report.py` checks the report tool against invented
@@ -106,3 +132,8 @@ four times, with an e1000 and an RTL8139 or two e1000s. It checks register,
 I/O and ROM access, both ways of masking, shared lines, permissions, and
 that a card cannot write memory. As a control, the same write does land once
 root turns bus mastering on. The kernel needs `CONFIG_PROC_PAGE_MONITOR`.
+
+`scripts/test-pci-pt.py VMLINUX BZIMAGE QEMU-PPC` also tests the QEMU device.
+An x86 Linux with the same driver stands in for the G4, and runs a Power Mac
+guest that repeats the tests on the passed-through cards. It takes under a
+minute. The device's big-endian PowerPC build is not covered.
