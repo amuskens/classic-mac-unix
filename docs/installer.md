@@ -150,9 +150,10 @@ One HFS volume, "Copland Install", of about 20 to 25 MB.
 
 Not in the package, and why:
 
-- **The ROM.** Today `scripts/build-in-container.sh:151-157` copies
-  `images/quadra.rom` into the root as `/etc/macbox/ROM` [repo]. The installer
-  build must not.
+- **The ROM.** A default build copies `images/quadra.rom` into the root as
+  `/etc/macbox/ROM` [repo]. The installer build must not: `NO_ROM=1
+  scripts/build.sh` leaves it out and stops if one is still there
+  ([universal-image.md](universal-image.md), "Beta images without a ROM").
 - **`/usr/share/desktop/widgets.bin`**, bitmaps generated from the ROM, and
   **`/usr/share/desktop/application.rsrc`**, an icon taken from Apple's System
   file [repo: `build-in-container.sh:193-197`, `make-hda.sh:189-193`]. Both
@@ -518,7 +519,15 @@ long, classified as above, and copied.
 
 The first-boot service copies the file to `/etc/macbox/ROM`, root-owned, mode
 0444, single link, as MacBox requires for a shared mapping
-[repo: `main_macbox.cpp:1705-1711`]. The 040 ROM runs on an 030 because MacBox
+[repo: `main_macbox.cpp`, the shared ROM mapping]. This step is built for
+images made with `NO_ROM=1`: `/etc/init.d/S04macrom` and
+`/usr/sbin/macrom-import` take `Mac ROM` from the top of the Mac startup
+volume, its folder `Copland` or its desktop, or from an administrator's
+`~/Mac`, check the checksum and these classes, and install classes A to C
+([universal-image.md](universal-image.md), "Beta images without a ROM").
+They read the volume with libhfs as `nobody`, not through a kernel mount.
+`make-universal.sh --no-rom` puts this app on the startup volume, so
+Save ROM is at hand on the user's own Mac. The 040 ROM runs on an 030 because MacBox
 patches the CPU probe from `/proc/cpuinfo` [repo:
 `docs/macbox-design.md:107-110`].
 
@@ -991,7 +1000,7 @@ under a temporary name before renaming it.
 | 1 | Write `/etc/boot-cmdline` from `/proc/cmdline` (once) | |
 | 2 | Find the HFS volume whose creation date matches `copland.vol`, read `Copland:install.conf` (every boot) | read-only access to the raw partition |
 | 3 | Bind that volume's device over `/etc/macbox/bootvol` (every boot, never stored; all candidates if ambiguous) | |
-| 4 | Install the ROM as `/etc/macbox/ROM` (0444, root) | `Mac ROM` present |
+| 4 | Install the ROM as `/etc/macbox/ROM` (0444, root). Built as `S04macrom` (see ROM handling); it looks on the startup volume, not by `copland.vol` | `Mac ROM` present |
 | 5 | Generate `widgets.bin` from the ROM and `application.rsrc` from the System file | the generators running on the target; today they run in the build container [repo]. [unverified] |
 | 6 | Obtain System 7.5.3: copy the startup folder, or stage an install disk, or download | source chosen; network for source 3 |
 | 7 | Sources 2 and 3: run Apple's Installer in a MacBox, with the user | ROM, host System |
@@ -1022,9 +1031,10 @@ that can be a long time; with no ROM it is forever.
 
 What exists: the desktop starts whenever `desktop` is on the command line,
 with no check for a ROM or a Mac disk [repo: `S49desktop:13-21`]. Without a
-ROM the Mac OS menu command shows "Mac OS cannot start: macbox or the Mac ROM
-(/etc/macbox/ROM) is missing." and idle snapshot preparation is never queued
-[repo: `server.c:1872-1874, 2103`]. There is no waiting state and no progress
+ROM the Mac OS menu command shows a note worded from `S04macrom`'s result in
+`/run/copland/rom`: how to save the ROM with this app, or why the ROM found
+cannot run Mac OS (class D) [repo: `desktop/src/rom_note.h`], and idle
+snapshot preparation is never queued [repo: `server.c`]. There is no waiting state and no progress
 display [repo].
 
 What is added:

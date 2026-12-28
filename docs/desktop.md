@@ -75,8 +75,11 @@ more room. The consequences:
   LC II's RAM, and copying it costs about as much as drawing. The desktop
   draws straight into the frame buffer, each pixel once (section 3).
 * **Indexed native controls** use one palette. Compact Macs can dither to
-  one bit. Direct-color DAFB screens retain a parallel RGB plane for Mac
-  windows, so the desktop palette does not limit QuickDraw colors.
+  one bit. Direct-color screens retain a parallel RGB plane for Mac
+  windows, so the desktop palette does not limit QuickDraw colors. It
+  exists only while a Thousands or Millions Mac window does, at 2 bytes a
+  pixel on a 16-bit screen (RGB555 as the Mac drew it) and 4 on a 24 or
+  32-bit one: 3.8 MB at 1152x870 in Millions, none with no such Mac.
 * **No floating point.** Everything is integer: clock hands use a 60-entry
   sine table.
 * **Idle costs nothing.** A blocked `poll()` and no timers unless a window
@@ -893,7 +896,9 @@ Native clients receive the physical depth separately in `DESK_WELCOME`.
 
 For 4- and 8-bit displays the server uses grayscale when fbdev reports it.
 Set `DESK_GRAYSCALE=1` in the server environment to request a gray ramp
-on indexed hardware. A fixed palette must already match the selected
+on indexed hardware. S05machine sets it for the grey PowerBook panels it
+knows, or for any screen with `copland.grays` on the kernel command line
+(docs/universal-image.md, "Desktop settings"). A fixed palette must already match the selected
 mode. Linux cannot reprogram it without a working CLUT driver.
 
 Packed displays and 8-bit grayscale use an indexed shadow buffer (171 KiB

@@ -63,6 +63,7 @@
 #include "restrict.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
+#include "rom_note.h"
 #include "pin.h"
 
 static pid_t spawn_argv(char *const argv[]);
@@ -134,7 +135,7 @@ static int fb_fd = -1, tty_fd = -1;
 static struct fb_var_screeninfo fb_var;
 static struct fb_fix_screeninfo fb_fix;
 static uint8_t *fb_map, *shadow;
-static size_t fb_map_len;
+static size_t fb_map_len, fb_offset;
 static int fb_bpp;
 static Surface screen;
 static int verbose, hide_boot_mac, use_dirty_pages;
@@ -203,7 +204,7 @@ static int set_palette(const uint8_t (*brand)[3])
 	uint16_t r[256], g[256], b[256];
 	int count = brand ? 16 : fb_bpp <= 8 ? 1 << fb_bpp : 256;
 	for (int i = 0; i < count; i++) {
-		const uint8_t *rgb = brand ? brand[i] : wm_rgb ? desk_palette[i] : display.rgb[i];
+		const uint8_t *rgb = brand ? brand[i] : wm_truecolor ? desk_palette[i] : display.rgb[i];
 		r[i] = rgb[0] * 0x0101;
 		g[i] = rgb[1] * 0x0101;
 		b[i] = rgb[2] * 0x0101;
@@ -239,9 +240,15 @@ static int put_cmap(const uint8_t (*rgb)[3])
  * palettes and packed displays use the normal conversion path throughout. */
 int plat_startup_palette(const uint8_t (*rgb)[3])
 {
-	if (!wm_rgb && (fb_bpp != 8 || display.gray || fb_fix.visual != FB_VISUAL_PSEUDOCOLOR))
+	if (!wm_truecolor && (fb_bpp != 8 || display.gray || fb_fix.visual != FB_VISUAL_PSEUDOCOLOR))
 		return 0;
 	return set_palette(rgb);
+}
+
+/* The first visible pixel. */
+static uint8_t *fb_pixels(void)
+{
+	return fb_map + (fb_fix.smem_start & 4095) + fb_offset;
 }
 
 static int fb_init(const char *dev)
@@ -267,8 +274,8 @@ static int fb_init(const char *dev)
 			return -1;
 		}
 		if (fb_fix.line_length < fb_var.xres * (fb_bpp == 16 ? 2 : 4)) return -1;
-		wm_rgb = calloc((size_t)fb_var.xres * fb_var.yres, sizeof *wm_rgb);
-		if (!wm_rgb) return -1;
+		/* wm.c allocates the direct-colour plane when a Mac needs it */
+		wm_truecolor = fb_bpp;
 	} else if (fb_bpp == 1 || fb_bpp == 2 || fb_bpp == 4 || fb_bpp == 8) {
 		if (fb_fix.line_length < (fb_var.xres * fb_bpp + 7) / 8) return -1;
 		const char *gray = getenv("DESK_GRAYSCALE");
@@ -287,6 +294,17 @@ static int fb_init(const char *dev)
 		return -1;
 	}
 	gfx_screen_bits = fb_bpp;
+	/* The visible screen starts at the panning offset, if a driver has
+	 * one (macfb does not), and must fit in the memory it reports. */
+	if ((fb_var.xoffset * fb_bpp) % 8) {
+		LOG("x offset %u at %d bpp: unsupported framebuffer layout", fb_var.xoffset, fb_bpp);
+		return -1;
+	}
+	fb_offset = (size_t)fb_var.yoffset * fb_fix.line_length + fb_var.xoffset * fb_bpp / 8;
+	if (fb_offset + (size_t)fb_fix.line_length * fb_var.yres > fb_fix.smem_len) {
+		LOG("framebuffer memory (%u bytes) is smaller than the screen", fb_fix.smem_len);
+		return -1;
+	}
 	/* smem_start may not be page aligned (DAFB): map from the page start */
 	fb_map_len = ((fb_fix.smem_start & 4095) + fb_fix.smem_len + 4095) & ~4095UL;
 	fb_map = mmap(NULL, fb_map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
@@ -296,7 +314,7 @@ static int fb_init(const char *dev)
 	}
 	/* PowerPC maps it cache-inhibited: fills there avoid dcbz (gfx.h) */
 	gfx_set_uncached(fb_map, fb_map_len);
-	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+	uint8_t *pix = fb_pixels();
 	if (fb_bpp == 8 && !display.gray && !display.console) {
 		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
 		wm_direct_fb = 1;
@@ -322,18 +340,21 @@ void plat_present(Rect r)
 	if (!shadow || energy_level == 2) return;
 	/* (wm.c takes the screen back before it draws; this catches the rest) */
 	wm_direct_stop();
-	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+	uint8_t *pix = fb_pixels();
 	if (fb_bpp == 16) {
-		display_present_rgb555(&screen, wm_rgb, colors, pix, fb_fix.line_length, r);
+		display_present_rgb555(&screen, wm_rgb16, colors, pix, fb_fix.line_length, r);
 		return;
 	}
-	if (wm_rgb) {
+	if (wm_truecolor) {
 		for (int y = r.y0; y < r.y1; y++) {
 			uint32_t *d = (uint32_t *)(pix + y * fb_fix.line_length);
 			const uint8_t *s = shadow + y * screen.w;
-			const uint32_t *rgb = wm_rgb + y * screen.w;
-			for (int x = r.x0; x < r.x1; x++)
-				d[x] = s[x] == WM_DIRECT && rgb[x] ? rgb[x] & 0xffffff : colors[s[x]];
+			const uint32_t *rgb = wm_rgb ? wm_rgb + y * screen.w : NULL;
+			if (!rgb)
+				for (int x = r.x0; x < r.x1; x++) d[x] = colors[s[x]];
+			else
+				for (int x = r.x0; x < r.x1; x++)
+					d[x] = s[x] == WM_DIRECT && rgb[x] ? rgb[x] & 0xffffff : colors[s[x]];
 		}
 		return;
 	}
@@ -764,7 +785,8 @@ static unsigned direct_page_offset(void)
 
 static int direct_fb_ok(void)
 {
-	if (fb_fd < 0 || display.console)
+	/* A Mac maps the frame buffer from its start: no panning offset */
+	if (fb_fd < 0 || display.console || fb_offset)
 		return 0;
 	if (fb_bpp == 8)
 		return !(fb_fix.smem_start & 4095) && wm_direct_fb && !display.gray &&
@@ -866,7 +888,7 @@ void plat_direct_revoke(Win *w)
 	 * own copy of the screen is older than what the Mac drew. Read the
 	 * frame buffer back, so that anything presented meanwhile is current. */
 	if (fb_bpp == 1 && shadow && fb_map) {
-		const uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+		const uint8_t *pix = fb_pixels();
 		for (int y = 0; y < screen.h; y++) {
 			const uint8_t *row = pix + (size_t)y * fb_fix.line_length;
 			uint8_t *d = shadow + (size_t)y * screen.w;
@@ -956,7 +978,7 @@ static void display_draw(void)
 	gfx_text(&s, 14, 126, "Applies when you start a Mac or app.", C_BLACK, 0);
 	char mode[48];
 	if (fb_bpp == 16) strcpy(mode, "Desktop: thousands of colors");
-	else if (wm_rgb) strcpy(mode, "Desktop: millions of colors");
+	else if (wm_truecolor) strcpy(mode, "Desktop: millions of colors");
 	else if (fb_bpp == 1) strcpy(mode, "Desktop: black and white");
 	else snprintf(mode, sizeof mode, "Desktop: %d %s", 1 << fb_bpp, display.gray ? "grays" : "colors");
 	gfx_text(&s, 14, 145, mode, C_GRAY5, 0);
@@ -2409,6 +2431,7 @@ static void client_message(int slot)
 			r.depth = mac_depth;
 			r.screen_bits = fb_bpp;
 			r.screen_gray = display.gray;
+			r.no_sound_out = sound_no_output();
 			r.menubar_h = MENUBAR_H;
 			send_msg(c, &r, sizeof r, -1);
 			if (desk_prefs.h.type) {
@@ -3187,11 +3210,15 @@ static unsigned sharing_status(void)
 }
 
 /* Energy Saver. Dimming uses a darker colour table; off uses a black
- * table, FBIOBLANK or black pixels, and no presents until it ends. */
+ * table, FBIOBLANK or black pixels, and no presents until it ends. A
+ * screen whose colour table Linux cannot set (STATIC_PSEUDOCOLOR, macfb
+ * without a palette writer, or a true-colour one) and macfb, which has no
+ * FBIOBLANK, get black pixels. energy_blank: 1 FBIOBLANK, 2 black pixels
+ * over an 8-bit screen the desktop draws on directly, repainted at wake. */
 static int energy_blank;
 static int energy_palette(int num, int den)
 {
-	if (fb_fix.visual != FB_VISUAL_PSEUDOCOLOR || display.console || wm_rgb) return 0;
+	if (fb_fix.visual != FB_VISUAL_PSEUDOCOLOR || display.console || wm_truecolor) return 0;
 	uint16_t r[256], g[256], b[256];
 	int count = fb_bpp <= 8 ? 1 << fb_bpp : 256;
 	for (int i = 0; i < count; i++) {
@@ -3211,9 +3238,16 @@ void plat_energy(int level)
 		else if (!ioctl(fb_fd, FBIOBLANK, FB_BLANK_NORMAL)) energy_blank = 1;
 		else {
 			energy_blank = 0;
-			uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
-			if (wm_rgb) gfx_memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
-			else if (shadow) {
+			uint8_t *pix = fb_pixels();
+			if (wm_truecolor) gfx_memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
+			else if (!shadow) {
+				/* No copy of the screen to present from: black, the
+				 * desktop's own index for it, which is the Mac
+				 * palette's on a card Linux cannot reprogram */
+				for (int y = 0; y < screen.h; y++)
+					gfx_memset(pix + (size_t)y * fb_fix.line_length, C_BLACK, screen.w);
+				energy_blank = 2;
+			} else {
 				/* One black row, read for every row of the screen. */
 				uint8_t *row = malloc(screen.w);
 				if (row) {
@@ -3227,9 +3261,11 @@ void plat_energy(int level)
 			}
 		}
 	} else {
-		if (energy_blank) ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
-		energy_blank = 0;
+		if (energy_blank == 1) ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
 		if (energy_level) set_palette(NULL);
+		/* (energy_set presents from the shadow; without one, repaint) */
+		if (energy_blank == 2) wm_redraw_all();
+		energy_blank = 0;
 	}
 	energy_level = level;
 	LOG("energy saver: screen %s", level == 2 ? "off" : level ? "dimmed" : "on");
@@ -3330,9 +3366,17 @@ void plat_command(int cmd)
 				mac = wm_wins[i];
 		if (mac) {
 			wm_select(mac);
-		} else if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
-			wm_note("Mac OS", "Mac OS cannot start: macbox or the Mac ROM "
-				"(/etc/macbox/ROM) is missing.", 280, 60, -1, -1);
+		} else if (access("/usr/bin/macbox", X_OK)) {
+			wm_note("Mac OS", "Mac OS cannot start: macbox is not installed.", 280, 60, -1, -1);
+		} else if (access("/etc/macbox/ROM", R_OK)) {
+			char st[256] = "";
+			FILE *f = fopen(ROM_NOTE_STATUS, "re");
+			if (f) {
+				size_t n = fread(st, 1, sizeof st - 1, f);
+				st[n] = 0;
+				fclose(f);
+			}
+			wm_note("Mac OS", rom_note_text(st), 360, 112, -1, -1);
 		} else
 			spawn("desk-macos");
 		break;

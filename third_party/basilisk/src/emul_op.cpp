@@ -510,7 +510,10 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 #endif
 					VideoInterrupt();
 #ifdef MACBOX
-					AudioInterrupt();
+					// lean: not even the call with sound off (nosound)
+					extern bool macbox_lean_irq;	// audio_macbox.cpp
+					if (audio_open || !macbox_lean_irq)
+						AudioInterrupt();
 #endif
 
 					// Call DoVBLTask(0)
@@ -526,6 +529,20 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 				}
 			}
 
+#ifdef MACBOX
+			{
+				// lean (audio_macbox.cpp): most interrupts are the 60 Hz
+				// one alone; then only the NuBus slot can be pending.
+				extern bool macbox_lean_irq;
+				extern volatile bool nubus_pt_pending;	// nubus_pt.cpp
+				extern void NubusPassthroughInterrupt(void);
+				if (macbox_lean_irq && !(InterruptFlags & ~INTFLAG_60HZ)) {
+					if (nubus_pt_pending)
+						NubusPassthroughInterrupt();
+					break;
+				}
+			}
+#endif
 			if (InterruptFlags & INTFLAG_1HZ) {
 				ClearInterruptFlag(INTFLAG_1HZ);
 				if (HasMacStarted()) {

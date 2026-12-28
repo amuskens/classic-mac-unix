@@ -179,7 +179,7 @@ own panels still configure only Mac OS.
 |---|---|---|
 | Appearance | Highlight color (System 7.5 list, or Other in 20% steps), accent color, window style (Automatic, System 7, Platinum), scroll arrow placement, collapse by double-clicking the title bar | Selected list rows and text use the highlight color with black text. The accent colors the Platinum menu highlight, Mission Control focus and title-bar stripes. Automatic style follows `DESK_PLATINUM`. One-bit screens keep black and white. |
 | General Controls | Menu blinking (0-3), warn before emptying the Trash, protect System and Applications folders | Menu blinking applies to every native menu. The Trash and protection settings are published for Finder. |
-| Date & Time | Date, time, time zone, 24-hour clock, menu bar clock | Administrators can set the Linux clock and the RTC (stored in UTC). The time zone is a POSIX rule because the 68k root has no zoneinfo database; it applies to the desktop and programs it starts afterwards. The 12-hour clock omits AM/PM to fit the menu bar. |
+| Date & Time | Date, time, time zone, 24-hour clock, menu bar clock | Administrators can set the Linux clock and the Mac's clock chip (`/dev/rtc0`, written in UTC; the kernel keeps the chip in Mac OS local time using the GMT bias from the Map control panel, patch 0212; `/etc/adjtime` says UTC, so `hwclock -w` and `hwclock -r` need no `-u`). The time zone is a POSIX rule because the 68k root has no zoneinfo database; it applies to the desktop and programs it starts afterwards. "System setting" is the zone Mac OS was set to: at boot `mac-localtime` writes the kernel's offset (`/sys/module/kernel/parameters/mac_gmt_offset`, seconds east of UTC) as `/run/localtime`, which `/etc/localtime` points at, so programs without `TZ`, MacBox's Mac clock among them, show the time Mac OS showed. It is a fixed offset that does not follow daylight saving time; with an offset of 0 (Map never set, every emulator) it is UTC. `mac_gmt_offset=SECONDS` on the kernel command line overrides the booter's value. The 12-hour clock omits AM/PM to fit the menu bar. |
 | Keyboard | Key repeat rate and delay until repeat | Sets the kernel repeat of every grabbed keyboard. Off drops repeats in the desktop. A MacBox's own Keyboard panel still controls repeat inside Mac OS. |
 | Mouse | Tracking speed (Very slow to Fastest; Normal is one pixel per count), double-click speed | Tracking scales pointer motion in the desktop, Macs included. Double-click speed scales the 450 ms title-bar and 500 ms Finder intervals; `DESK_DOUBLE_CLICK_MS` still overrides it. |
 | Labels | Color and name of each Finder label | The desktop's Label menu shows the names. Names cannot be empty. |
@@ -216,7 +216,7 @@ otherwise.
 
 | Panel | Settings | Applies to |
 |---|---|---|
-| Energy Saver | Dim the screen after Never, 2, 5, 10, 20 or 60 minutes. Turn it off after Never, 5, 10, 20, 30 or 60 minutes (`dim`, `display.off`) | Any key or pointer movement restarts the timer. The click or key that wakes the screen does nothing else. Dimming darkens an 8-bit colour table. Off blacks it, or uses `FBIOBLANK` on screens without one (black pixels if that also fails). While the screen is off the desktop draws nothing, schedules no wake-ups and does not poll Mac windows, so idle costs nothing. A dim time at or after the off time is skipped. |
+| Energy Saver | Dim the screen after Never, 2, 5, 10, 20 or 60 minutes. Turn it off after Never, 5, 10, 20, 30 or 60 minutes (`dim`, `display.off`) | Any key or pointer movement restarts the timer. The click or key that wakes the screen does nothing else. Dimming darkens an 8-bit colour table. Off blacks it, or uses `FBIOBLANK` on screens without one (black pixels if that also fails, as on every macfb screen whose colour table Linux cannot set; an 8-bit one is repainted when it wakes). While the screen is off the desktop draws nothing, schedules no wake-ups and does not poll Mac windows, so idle costs nothing. A dim time at or after the off time is skipped. |
 | Region | Date format (six styles such as `21 Dec 2026` or `2026-12-21`), 24-hour clock, decimal separator, digit grouping (`date.format`, `clock24`, `decimal`, `thousands`) | The desktop Clock and Finder's modified dates and sizes. The 24-hour clock is the same setting as in Date & Time. A sample shows the unsaved choices. The menu bar clock keeps its fixed width. |
 | Apple Menu Options | Submenus on or off. Recent documents and applications: 0, 5, 10, 15, 20 or 30 each (`apple.submenus`, `recent.documents`, `recent.applications`) | With submenus on, the Apple menu shows **Recent Applications** and **Recent Documents** under Control Panels. A count of 0 hides its submenu. Finder records opened items as aliases in `~/.recent`, lists the applications among them in `~/.recent/.apps` and keeps only as many as the counts allow. It sends the lists to the desktop, which opens a pick through Finder. |
 | Sharing | Computer name. Read-only service list: Remote login (SSH), Screen sharing, AppleTalk printers | Administrators set the name: 1 to 63 letters, digits and hyphens, with no hyphen at either end. The desktop calls `sethostname` and writes `/etc/hostname`, which `rcS` reads at boot. **Remote Access...** and **Printers...** open those panels. |
@@ -328,6 +328,17 @@ The root desktop writes 368-byte blocks of unsigned mono audio at
 channels and feeds the FIFOs on timer ticks. This output path supports
 neither physical microphone capture nor direct Mac application register
 access. The `copland-audio` boot option selects the QEMU bridge instead.
+
+### Machines without sound output
+
+Every other Mac, including every 68030, has no Linux sound driver, and the
+Sound panel says **No audio output**. The desktop then tells each Mac
+window, in its DESK_WELCOME message, that no sound is played. MacBox
+installs no Mac sound driver, as with `nosound`, so the Mac's Sound
+Manager does not mix sound that nobody hears. The log says "the desktop
+has no sound output: Mac sound is off". Mac sound input goes too; on such
+a machine it could only record the desktop's test tone. For a comparison,
+`MACBOX_SOUND_ANYWAY=1` keeps the driver.
 
 Each stage keeps sound going through short delays. Each has its own off
 switch for comparisons on the hardware:

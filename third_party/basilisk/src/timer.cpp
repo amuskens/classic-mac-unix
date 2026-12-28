@@ -78,8 +78,20 @@ void TimerPeriods(uint32 periods)
 {
 	clock_bound.claimed(periods);
 }
+
+// The lean level-1 handler (audio_macbox.cpp, MACBOX_LEAN_IRQ): the 60 Hz
+// TimerInterrupt() keeps the earliest active task from its last walk of
+// the queue while nothing in this file changed the queue, a wakeup or an
+// active bit (tm_gen), and that task is still active. A task that Mac
+// code made active without PrimeTime is seen at the walk every 32nd call.
+extern bool macbox_lean_irq;
+static uint32 tm_gen = 1, tm_first_gen;
+static TMDesc *tm_first;
+static uint8 tm_first_age;
+static inline void tm_changed(void) { tm_gen++; }
 #else
 #define bound_read(t) ((void)0)
+#define tm_changed() ((void)0)
 #endif
 
 #if PRECISE_TIMING
@@ -114,6 +126,7 @@ static void *timer_func(void *arg);
 
 inline static void free_desc(TMDesc *desc)
 {
+	tm_changed();
 	if (desc == tmDescList) {
 		tmDescList = desc->next;
 	} else {
@@ -351,6 +364,7 @@ void TimerReset(void)
 		desc = next;
 	}
 	tmDescList = NULL;
+	tm_changed();
 #ifdef MACBOX
 	clock_bound.forget();
 #endif
@@ -364,6 +378,7 @@ void TimerReset(void)
 int16 InsTime(uint32 tm, uint16 trap)
 {
 	D(bug("InsTime %08lx, trap %04x\n", tm, trap));
+	tm_changed();
 	WriteMacInt16(tm + qType, (ReadMacInt16(tm + qType) & 0x1fff) | ((trap << 4) & 0x6000));
 	if (find_desc(tm))
 		printf("WARNING: InsTime(%08x): Task re-inserted\n", tm);
@@ -384,6 +399,7 @@ int16 InsTime(uint32 tm, uint16 trap)
 int16 RmvTime(uint32 tm)
 {
 	D(bug("RmvTime %08lx\n", tm));
+	tm_changed();
 
 	// Find descriptor
 	TMDesc *desc = find_desc(tm);
@@ -526,6 +542,7 @@ int16 PrimeTime(uint32 tm, int32 time)
 	timer_thread_suspend();
 #endif
 	WriteMacInt16(tm + qType, ReadMacInt16(tm + qType) | 0x8000);
+	tm_changed();
 	enqueue_tm(tm);
 #if PRECISE_TIMING
 	// Look for next task to be called and set wakeup_time
@@ -646,10 +663,20 @@ void TimerInterrupt(void)
 	if (timer_bound_enabled) {
 		// Nor when the earliest wakeup is past the clock's upper bound
 		const tm_time_t *first = NULL;
-		for (TMDesc *d = desc; d; d = d->next)
-			if ((ReadMacInt16(d->task + qType) & 0x8000) &&
-			    (!first || timer_cmp_time(d->wakeup, *first) < 0))
-				first = &d->wakeup;
+		if (macbox_lean_irq && tm_first_gen == tm_gen && ++tm_first_age < 32 &&
+		    (!tm_first || (ReadMacInt16(tm_first->task + qType) & 0x8000))) {
+			if (tm_first) first = &tm_first->wakeup;
+		} else {
+			TMDesc *f = NULL;
+			for (TMDesc *d = desc; d; d = d->next)
+				if ((ReadMacInt16(d->task + qType) & 0x8000) &&
+				    (!f || timer_cmp_time(d->wakeup, f->wakeup) < 0))
+					f = d;
+			if (f) first = &f->wakeup;
+			tm_first = f;
+			tm_first_gen = tm_gen;
+			tm_first_age = 0;
+		}
 		if (!first) return;
 		timer_bound_calls++;
 		if (clock_bound.skip(first->tv_sec, (uint32)first->tv_nsec)) {
@@ -677,6 +704,7 @@ void TimerInterrupt(void)
 
 			// Found one, mark as inactive and remove it from the Time Manager queue
 			WriteMacInt16(tm + qType, ReadMacInt16(tm + qType) & 0x7fff);
+			tm_changed();
 			dequeue_tm(tm);
 #ifdef MACBOX
 			timer_bound_fired++;
@@ -807,5 +835,6 @@ bool TimerSnapshotRestore(SnapReader &r)
 		if (last) last->next = d; else tmDescList = d;
 		last = d;
 	}
+	tm_changed();
 	return r.done();
 }

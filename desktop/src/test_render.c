@@ -23,6 +23,7 @@
 #include "dockprefs.h"
 #include "panels.h"
 #include "settings.h"
+#include "rom_note.h"
 
 static int preferences = -1;
 int settings_directory(void) { return dup(preferences); }
@@ -3271,6 +3272,88 @@ int main(int argc, char **argv)
 		wm_rgb = NULL;
 	}
 
+	/* A true-colour screen (wm_truecolor): the direct-colour plane exists
+	 * only while a direct-colour window does, at 2 bytes a pixel at 16 bpp,
+	 * and a 16-bit Mac's pixels are kept as they are. */
+	for (int depth = 16; depth <= 32; depth += 16)
+		for (int bytes = 2; bytes <= 4; bytes += 2) {
+			uint32_t buf[64 * 64] = {0};
+			int flags = DESK_WF_RAW | DESK_WF_POLL | (bytes == 2 ? DESK_WF_RGB16 : DESK_WF_RGB32);
+			int offset = 8*64 + 12;
+			if (bytes == 2) ((uint16_t *)buf)[offset] = 0x7c00;
+			else buf[offset] = 0xffff0000;
+			wm_truecolor = depth;
+			wm_redraw_all();
+			CHECK(!wm_rgb && !wm_rgb16, "no direct-colour plane without a direct window");
+			Win *rgb = wm_create(60, 64, 150, 100, "Color", flags, (uint8_t *)buf, 64*bytes, NULL, WK_CLIENT);
+			wm_redraw_all();
+			int pos = (rgb->content.y0 + 8)*W + rgb->content.x0 + 12;
+			CHECK(depth == 16 ? wm_rgb16 && !wm_rgb && wm_rgb16[pos] == 0xfc00
+			                  : wm_rgb && !wm_rgb16 && wm_rgb[pos] == 0x1ff0000,
+			      "plane allocated at the screen's depth");
+			CHECK(pix[pos] == WM_DIRECT && wm_direct_rgb(pos) == 0x1ff0000, "direct red read back");
+			Win *other = wm_create(60, 64, 300, 100, "Second", flags, (uint8_t *)buf, 64*bytes, NULL, WK_CLIENT);
+			wm_destroy(rgb);
+			CHECK(wm_rgb || wm_rgb16, "plane kept while a direct window remains");
+			wm_destroy(other);
+			CHECK(!wm_rgb && !wm_rgb16, "plane freed with the last direct window");
+			wm_truecolor = 0;
+		}
+	wm_redraw_all();
+	check_consistent("true-colour plane released");
+
+	/* A window's opening zoom over a direct-colour Mac: each edge pixel
+	 * contrasts with the Mac's own colour under it, also with the 16 bpp
+	 * plane (edge_color per pixel, not the palette's guess for WM_DIRECT). */
+	for (int depth = 16; depth <= 32; depth += 16) {
+		static uint16_t mac16[64 * 64];
+		static uint32_t mac32[64 * 64];
+		static uint8_t native[200 * 150];
+		/* the colour the palette alone would get wrong */
+		int bright = desk_palette[WM_DIRECT][1] < 128;
+		for (int i = 0; i < 64 * 64; i++) {
+			mac16[i] = bright ? 0x7fff : 0;
+			mac32[i] = bright ? 0xffffff : 0;
+		}
+		memset(native, C_WHITE, sizeof native);
+		uint8_t ink = bright ? C_BLACK : C_WHITE;
+		wm_truecolor = depth;
+		int flags = DESK_WF_RAW | DESK_WF_POLL | (depth == 16 ? DESK_WF_RGB16 : DESK_WF_RGB32);
+		Win *mac = wm_create(64, 64, 300, 200, "Mac", flags,
+		                     depth == 16 ? (uint8_t *)mac16 : (uint8_t *)mac32, depth == 16 ? 128 : 256,
+		                     NULL, WK_CLIENT);
+		wm_redraw_all();
+		Rect c = mac->content;
+		move_to(c.x0 + 32, c.y0 + 32, &t);
+		int effects = wm_effects;
+		wm_effects = 1;
+		Win *front = wm_create(200, 150, 220, 160, "Native", 0, native, 200, NULL, WK_CLIENT);
+		int edge = 0, wrong = 0;
+		for (int step = 0; step < 4; step++) {
+			for (int y = c.y0; y < c.y1; y++)
+				for (int x = c.x0; x < c.x1; x++) {
+					uint8_t p = pix[y * W + x];
+					/* (the pointer, at the zoom's start, has both inks) */
+					if (p == WM_DIRECT || (x >= wm_ptr_x - 2 && x < wm_ptr_x + 20 &&
+					                       y >= wm_ptr_y - 2 && y < wm_ptr_y + 24))
+						continue;
+					edge++;
+					wrong += p != ink;
+				}
+			wm_tick(t += 25);
+		}
+		CHECK(edge && !wrong, "zoom edges over a %d bpp direct Mac contrast with it (%d of %d wrong)",
+		      depth, wrong, edge);
+		wm_effects = effects;
+		for (int k = 0; k < 40; k++) wm_tick(t += 25);
+		wm_destroy(front);
+		wm_destroy(mac);
+		CHECK(!wm_rgb && !wm_rgb16, "plane freed after the zoom test");
+		wm_truecolor = 0;
+	}
+	wm_redraw_all();
+	check_consistent("zoom over direct colour");
+
 	/* Spaces share the desktop and retain individual window focus. */
 	uint8_t *deskbuf = calloc(W, H);
 	Win *desk = wm_create(W, H-20, 0, 20, "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER,
@@ -3469,6 +3552,16 @@ int main(int argc, char **argv)
 	surface_init(&wrapped, large, 180, 96, W);
 	int wrapped_height = wm_draw_text_block(&wrapped, 0, 0, gfx_text_width("MMMM", 0), "MMMMMMMMM", C_BLACK);
 	CHECK(wrapped_height == FONT_ASCENT + 2 + 3 * FONT_HEIGHT, "unbroken identifiers wrap to the measured width");
+	/* server.c's Mac OS note without a ROM: 360 x 112, text from y 6 */
+	static const char *const rom_states[] = {
+		"", "state=absent", "state=unusable", "state=damaged", "state=untrusted", "state=error",
+	};
+	Surface notesurf;
+	surface_init(&notesurf, large, 360, 300, W);
+	for (unsigned k = 0; k < sizeof rom_states / sizeof rom_states[0]; k++) {
+		int h = wm_draw_text_block(&notesurf, 0, 0, 360 - 20, rom_note_text(rom_states[k]), C_BLACK);
+		CHECK(6 + h <= 112, "the no-ROM note fits its window");
+	}
 	wm_destroy(z);
 	free(large);
 	for (int j = 0; j < 10; j++) {
