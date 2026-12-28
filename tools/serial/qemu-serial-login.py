@@ -9,10 +9,12 @@
 Boots the default consoles ("console=tty0 console=ttyS0", no speed, as
 make-hda.sh writes them) without rootshell, so the getty from
 /etc/inittab logs the autologin user in on ttyS0. Then asks that shell for
-the port's speed (stty) and checks the kernel console has the same one.
-QEMU does not emulate the baud rate, so this shows what getty sets, not
-whether a real terminal can read it. --file appends a small cpio archive
-with replacement files (for example main's inittab, to see the old 9600).
+the port's speed (stty) and checks that /proc/cmdline names ttyS0 with no
+speed or with the same one, so the kernel console keeps pmac_zilog's
+default of 38400. QEMU does not emulate the baud rate, so this shows what
+getty sets, not whether a real terminal can read it. --file appends a small
+cpio archive with replacement files (for example main's inittab, to see the
+old 9600).
 """
 import argparse, gzip, os, re, socket, stat, subprocess, sys, threading, time
 
@@ -64,6 +66,8 @@ for _ in range(100):
     try:
         sk = socket.socket(socket.AF_UNIX); sk.connect(ser); break
     except OSError: sk = None; time.sleep(0.2)
+if sk is None:
+    q.kill(); sys.exit("no QEMU serial socket")
 threading.Thread(target=lambda: [None for _ in iter(lambda: sk.recv(65536), b"")], daemon=True).start()
 def text(start=0):
     with open(log, "rb") as f:
@@ -97,8 +101,10 @@ try:
         out = sh("stty speed; tty; ps -o args | grep '[g]etty'")
         speed = out.strip().split("\n")[0] if out.strip() else ""
         step(f"ttyS0 login at {a.expect} baud", speed == a.expect, out.strip().replace("\n", " | "))
-        out = sh("cat /proc/cmdline; cat /proc/tty/driver/* 2>/dev/null | head -3")
-        print(out.strip(), flush=True)
+        cmdline = sh("cat /proc/cmdline").strip()
+        cons = re.findall(r"(?:^|\s)console=ttyS0(?:,(\d+))?", cmdline)
+        step(f"kernel console=ttyS0 at {a.expect} baud",
+             cons and all(c in ("", a.expect) for c in cons), cmdline)
 finally:
     q.kill(); q.wait()
 print(f"{sum(results)}/{len(results)} passed", flush=True)
