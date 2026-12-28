@@ -167,6 +167,7 @@ C structs, no parsing. The pixels never travel through the socket.
 | `CLIP_SET` flavours, `CLIP_GET`, `CLIP_WANT` | | `CLIP` generation, flavours | or `ERROR` |
 | `SHAPE` rectangles, serial (app Macs) | | | |
 | `SYNC_WANT` (app Macs) | | `SYNC` **+ memfd** of one page | |
+| `MENU` window, one of its menus (native windows) | | | |
 
 * **Buffers.** The server creates each window's buffer with
   `memfd_create(MFD_ALLOW_SEALING)`, sizes it, seals it against shrinking and
@@ -1085,7 +1086,10 @@ Double-click **Everything** for Applications, Library, Network, System,
 Users and mounted local disks. Open a disk directly from this window
 or the desktop. Network opens the server browser. Connected SMB and
 AppleShare volumes also appear on the desktop. Applications opens
-`~/Mac/Applications` with the prepared MacBox profiles, Library opens
+`~/Mac/Applications` with the prepared MacBox profiles and the native
+applications installed in `/usr/share/desk/apps`
+([sdk.md](sdk.md#installing-an-application)), which the Dock and the
+Apple menu list too, Library opens
 `/usr/share`, System opens `/usr` and Users opens `/home`. The user account
 folder opens as Home. This is a Finder view. Linux paths and file permissions
 stay the same. Files on the desktop live in `~/Desktop`. The desktop and
@@ -1209,7 +1213,8 @@ Select a document and press **Command-I**. Choose **Open with** and
 Choose **Automatic** to clear that choice. Escape or Cancel leaves the
 previous choice in effect. The menu includes the native read-only Text
 Viewer, [Preview](preview.md) and [Expedition](expedition.md), installed
-Mac applications and application aliases in Applications.
+Mac applications and application aliases in Applications, and the
+installed native applications that declare the document's type.
 Some classic programs do not accept Open Documents Apple events.
 
 Finder stores choices in the user's `~/.finder-open` directory. A classic
@@ -1235,7 +1240,10 @@ Archives, disk images and applications retain their own launch actions.
   with CR line ends, which Expedition does not read, so it opens like other
   `TEXT` files. Other small files open in Text Viewer, which shows the
   first 16 KiB.
-  Finder never executes a Linux file as a document handler.
+  Finder never executes a Linux file as a document handler, except a
+  native application that root installed and that declares the document
+  ([sdk.md](sdk.md#installing-an-application)). Such an application
+  comes after Finder's own choices above and before Text Viewer.
 * Mac applications see files in **Mac** directly. A document from outside
   this share is copied with its forks into **Mac > Imports**. An unchanged
   source reopens its imported copy. Edits there stay local. Keep documents
@@ -1414,10 +1422,37 @@ normal and pressed) from the Quadra ROM's `CDEF 1` resource. It checks
 the resource header and bitmap checksum before using them. The checkboxes
 and radio buttons use a different approach because `CDEF 0` draws them
 with QuickDraw. A small System 7 program calls the Toolbox Control Manager
-to draw all eight combinations of type, value and pressed state. Linux
-reuses the resulting 260-byte file. It handles input, focus, labels,
-menus and list scrolling itself. No MacBox needs to run for these controls
-to work. Missing artwork falls back to native drawing.
+to draw all eight combinations of type, value and pressed state. It also
+draws six scroll bars, which System 7.5 draws in colour on an 8-bit
+screen, and the host keeps eleven 16×16 colour parts of them: the arrows
+normal, pressed and dimmed, the thumb, and the track when it can scroll,
+when there is nothing to scroll and when it is dimmed. Linux reuses the
+resulting 8,712-byte file; an older 260-byte file still gives the
+checkboxes and radio buttons. It handles input, focus, labels, menus and
+list scrolling itself. No MacBox needs to run for these controls to work.
+Missing artwork falls back to native drawing.
+
+The controls follow System 7.5 (`controls.c`, `gfx_sb_*` in
+`rom_controls.h`):
+
+- Titles of checkboxes, radio buttons and popup menus, popup items and
+  list rows are in the system font, Chicago, as the Control and List
+  Managers draw them. `UI_SMALL` asks for the small font.
+- The scroll bar of a list, a Finder window and the search window has
+  16-pixel arrows at both ends and a 16-pixel thumb. Its arrows dim only
+  when there is nothing to scroll. On a colour screen it uses the
+  captured parts. On a 1-bit screen, or without them, it is the
+  black-and-white System 7 bar: the ROM's arrows, a 50% gray track and
+  a white thumb. Platinum keeps its flat gray track, a proportional thumb
+  with a grip, and dims an arrow at the end already reached.
+- On a 1-bit screen a dimmed title is drawn in black and every other
+  pixel is cleared (`gfx_gray_out`), as System 7 grays text there. Its
+  box stays black. Colour screens use gray ink.
+
+To compare with System 7, a Retro68 program that draws the same controls
+with the Toolbox, run in System 7.5.3 under QEMU, is the reference. The
+desktop's code can draw them on the host with your ROM and capture by
+compiling `gfx.c` with `-DDESK_ROM_PATH=...` and `-DDESK_WIDGETS_PATH=...`.
 
 To generate this optional file locally, first build with `scripts/build.sh`
 using your own `images/quadra.rom` and `images/system753.dsk`. Install

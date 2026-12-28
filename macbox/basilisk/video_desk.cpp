@@ -44,6 +44,7 @@ using std::vector;
 #include "snapshot.h"
 #include "video_shadow.h"
 #include "background.h"
+#include "wait_pace.h"
 #include "direct_swap.h"
 #include "../../desktop/src/deskproto.h"
 
@@ -87,6 +88,50 @@ static bool desk_thread_active;
 static int desk_background;  // written by the input thread, read at SynchIdleTime
 static int desk_input_held;
 
+// The background wait pace (wait_pace.h, BackgroundPace): a Mac behind
+// the desktop that is computing or timing does not sleep at its idle
+// point, and the background pause does not start at the end of that
+// visit (DeskCanNap). Off: MACBOX_BG_PACE=0 or /etc/macbox/no-bg-pace,
+// and with the foreground's MACBOX_WAIT_PACE=0 or /etc/macbox/no-wait-pace.
+// Read at the first idle visit (access() only: Landlock hides the folder
+// from open()). Only the Mac thread uses these.
+static int bg_pace_state = -1;		// -1 not read yet, 0 off, 1 on
+static BackgroundPace bg_pace;
+static int64 bg_pace_logged_ns;
+static uint32 bg_pace_logged[3];
+
+static int64 bg_mono_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static bool bg_pace_on(void)
+{
+	if (bg_pace_state < 0) {
+		const char *bg = getenv("MACBOX_BG_PACE"), *wp = getenv("MACBOX_WAIT_PACE");
+		bg_pace_state = (!bg || strcmp(bg, "0")) && (!wp || strcmp(wp, "0")) &&
+			access("/etc/macbox/no-bg-pace", F_OK) != 0 &&
+			access("/etc/macbox/no-wait-pace", F_OK) != 0;
+		printf("macbox: background wait pace %s\n", bg_pace_state ? "on" : "off");
+	}
+	return bg_pace_state > 0;
+}
+
+// At most every 10 s, and only when a count changed (the SIGUSR2 sample
+// lives in main_macbox.cpp).
+static void bg_pace_report(int64 now)
+{
+	const uint32 c[3] = {bg_pace.skip_busy, bg_pace.skip_timing, bg_pace.naps_held};
+	if (now - bg_pace_logged_ns < 10000000000LL || !memcmp(c, bg_pace_logged, sizeof c))
+		return;
+	memcpy(bg_pace_logged, c, sizeof c);
+	bg_pace_logged_ns = now;
+	printf("macbox: background pace: skipped busy %u timing %u, naps held %u\n",
+	       (unsigned)c[0], (unsigned)c[1], (unsigned)c[2]);
+}
+
 // A background process can repeatedly request a subset of Mac events,
 // leaving the same event at the head of the queue. Let it sleep after
 // several unchanged idle visits. Never dequeue an event on its behalf.
@@ -99,6 +144,8 @@ bool DeskIdleWait(uint32 head, M68kRegisters *r)
 	static uint32 last_head;
 	static unsigned repeats;
 	const bool background = __atomic_load_n(&desk_background, __ATOMIC_RELAXED);
+	const bool pace = background && snapshot_emulop_depth == 1 && bg_pace_on();
+	if (bg_pace_state > 0) bg_pace.begin();	// a nap is held only for the visit that skipped
 	if (!head || !background || head != last_head) {
 		last_head = head;
 		repeats = 0;
@@ -106,7 +153,21 @@ bool DeskIdleWait(uint32 head, M68kRegisters *r)
 		// A playing sound needs every 60 Hz interrupt, in front or behind:
 		// wait for the next tick instead of Basilisk's fixed 10 ms sleep.
 		if (SoundActive() && MacboxSoundWait(r)) return false;
-		return background || !MacboxForegroundWait(r);
+		if (!background) return !MacboxForegroundWait(r);
+		if (!pace) return true;
+		// Behind the desktop: as in front, no sleep while the Mac
+		// computes or times a loop. A sleep is Basilisk's own
+		// (idle_wait), taken here so that the pace sees when it ends.
+		extern uint32 microseconds_calls;	// emul_op.cpp
+		extern void idle_wait(void);		// timer_unix.cpp
+		int64 now = bg_mono_ns();
+		bool skip = bg_pace.visit(now, microseconds_calls, MAC_TICK_PERIOD_NS);
+		if (!skip) {
+			idle_wait();
+			bg_pace.woke(bg_mono_ns());
+		}
+		bg_pace_report(now);
+		return false;
 	}
 	if (++repeats < 4) return false;
 	repeats = 0;
@@ -433,6 +494,10 @@ static void direct_on_apply(direct_request &q)
 // Mac thread, at every 60 Hz interrupt (VideoInterrupt)
 void DeskDirectPoll(void)
 {
+	// The first interrupt after a background pause comes as it ends
+	// (the pause's epilogue delivers the pending VBL): the wait pace
+	// takes that as the moment the Mac resumed.
+	if (bg_pace.napped) bg_pace.nap_over(bg_mono_ns());
 	if (!__atomic_load_n(&direct_pending, __ATOMIC_ACQUIRE))
 		return;
 	direct_request q;
@@ -849,10 +914,26 @@ static void *desk_input_func(void *arg)
 	// pass (30 ticks are due in 500 ms): the tick watchdog then gets its
 	// 100 ms checks even when the stall begins in a quiet spell.
 	// MACBOX_QUIET_SCAN=0 or /etc/macbox/no-quiet-scan turns it off.
-	enum { QUIET_SCAN_TICKS = 60, QUIET_SCAN_MS = 500 };
+	// After QUIET_LONG_TICKS (5 s) with nothing from desk the scan slows
+	// again, to quiet_long_ms (2 s), bounded by CrashQuietMs(): the restart
+	// keys, an error box and the hang watchdog still get their checks on
+	// time; the tick watchdog's first look at a stall that begins in such a
+	// spell comes up to 2 s later instead of 0.5 s (docs/background-wakes.md).
+	// MACBOX_QUIET_SCAN_MS=500 or /etc/macbox/no-quiet-wakes keeps 500 ms.
+	enum { QUIET_SCAN_TICKS = 60, QUIET_SCAN_MS = 500, QUIET_LONG_TICKS = 300 };
+	extern int CrashQuietMs(int max_ms);
 	const char *qs = getenv("MACBOX_QUIET_SCAN");
 	const bool quiet_scan = !shapes && (!qs || strcmp(qs, "0")) &&
 		access("/etc/macbox/no-quiet-scan", F_OK) != 0;
+	int quiet_long_ms = 2000;
+	if (const char *ql = getenv("MACBOX_QUIET_SCAN_MS"))
+		quiet_long_ms = atoi(ql);
+	if (access("/etc/macbox/no-quiet-wakes", F_OK) == 0)
+		quiet_long_ms = QUIET_SCAN_MS;
+	if (quiet_long_ms < QUIET_SCAN_MS)
+		quiet_long_ms = QUIET_SCAN_MS;
+	if (quiet_long_ms > 5000)
+		quiet_long_ms = 5000;
 	uint32 last_msg = macbox_tick_count(), last_pass = last_msg;
 	while (!desk_cancel) {
 		// During a motion burst, give ADB the next position without walking
@@ -879,8 +960,11 @@ static void *desk_input_func(void *arg)
 		// scans can wait while the Mac thread itself is parked.
 		int interval = MacboxLongWait() ? 150 :
 			shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100;
-		if (quiet_scan && interval == 100 && ticking && now - last_msg >= QUIET_SCAN_TICKS)
+		if (quiet_scan && interval == 100 && ticking && now - last_msg >= QUIET_SCAN_TICKS) {
 			interval = QUIET_SCAN_MS;
+			if (quiet_long_ms > QUIET_SCAN_MS && now - last_msg >= QUIET_LONG_TICKS)
+				interval = CrashQuietMs(quiet_long_ms);
+		}
 		if (poll(&pf, 1, interval) <= 0) {
 			moves = 0;
 			continue;
@@ -1387,8 +1471,11 @@ bool DeskCanNap(void)
 	      !desk_close_pending && !desk_close_stage))
 		return false;
 	static LaunchNap launch;
-	return launch.allowed(__atomic_load_n(&shapes_on, __ATOMIC_ACQUIRE),
-	                      __atomic_load_n(&window_shown, __ATOMIC_ACQUIRE), ReadMacInt32(0x16a));
+	bool allowed = launch.allowed(__atomic_load_n(&shapes_on, __ATOMIC_ACQUIRE),
+	                              __atomic_load_n(&window_shown, __ATOMIC_ACQUIRE), ReadMacInt32(0x16a));
+	// The background wait pace holds the nap after a visit that skipped
+	// its sleep (DeskIdleWait).
+	return bg_pace_state > 0 ? bg_pace.can_nap(allowed) : allowed;
 }
 
 bool DeskQuietTarget(void)

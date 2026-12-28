@@ -36,9 +36,11 @@ way.
 | 3 | BlockMove flush and line/page CINV/CPUSH done in the trap | patch 0100, macbox | on | `MACBOX_KFLUSH=0` |
 | 4 | Supervisor TT over the kernel's RAM, write-through | patch 0101 | off | `m68k_ktt=wt` |
 | 5 | User TT window for one MacBox, and a 30 MB application Mac to use it | patch 0102, macbox, desk `box-resolve`, speedprobe `-T` | off | `macbox_tt=16M@16M` (test mode `,nopte`); `MACBOX_TT=0` |
+| 6 | Kernel moved to physical 16 MB, and the window at 0 for a whole 14 MB Mac | patches 0185, 0186, macbox, desk `box-resolve`, `macbox-app`, `macbox-local` | off | `macbox_tt=16M@0` (test mode `,nopte`); `MACBOX_TT=0` |
 
-The Kconfig options `M68K_MAC_040_KERNEL_TT` and `M68K_MACBOX_TT` are on in
-`config/kernel.fragment`; without their boot parameters they do nothing.
+The Kconfig options `M68K_MAC_040_KERNEL_TT`, `M68K_MACBOX_TT` and
+`M68K_MAC_KERNEL_MOVE` are on in `config/kernel.fragment`; without their
+boot parameters they do nothing.
 Every patch prints one boot line, so the log shows what was active:
 
 ```
@@ -238,6 +240,108 @@ sees it.
 On a 48 MB Quadra the block is gone from Linux for the whole boot. Run
 the benchmark with the desktop, the Finder and the one windowed Mac only.
 
+### 6. The whole Mac in the window: the kernel at 16 MB (0185, 0186)
+
+A TT maps logical = physical, and Mac RAM starts at logical 0, so a TT
+covers a Mac's low memory, trap tables, system heap and application only
+if physical 0 is free. Booted with **`macbox_tt=16M@0`**, the kernel moves
+itself to physical 16 MB at its first instructions and gives physical
+0-16 MB to one MacBox: a Mac of up to 14 MB (RAM + 1 MB ROM + 64 KB PVSR
+area within 16 MB) then has everything under ITT0/DTT0 and no ATC miss at
+all, where the 30 MB layout of section 5 keeps its lower 16 MB on pages.
+Linux keeps 32 MB of 48, as with `macbox_tt=16M@16M`.
+
+Kernel, patch 0185 (`head.S`, option `M68K_MAC_KERNEL_MOVE`):
+
+- At `__start`, once the CPU and machine types are known and before the
+  console, the serial port or any mapping, head.S looks for the word
+  `macbox_tt=16M@0` (ended by NUL, space or `,`) on the boot loader's
+  command line, and in `CONFIG_BOOTPARAM_STRING` when `CONFIG_BOOTPARAM`
+  is set (patch 0103's appended variants included).
+- It moves only when all of these hold: a Mac with a 68040; the first
+  memory chunk starts at 0 and has at least 32 MB, and no other starts
+  below 16 MB; the image starts at physical 0 and, with the bootinfo
+  behind `_end`, ends below 16 MB; no initrd (no `BI_RAMDISK` record, or
+  one of size 0), or one at or above 16 MB + the copied length + 1 MB.
+- With the MMU off and interrupts masked it copies 0 to the end of the
+  bootinfo up by 16 MB, pushes the caches, moves the stack and jumps into
+  the copy, which rewrites the first chunk to start at 16 MB. The initial
+  mapping, `m68k_memoffset` and memblock follow from that chunk. Physical
+  0-16 MB is never Linux memory.
+- One boot line either way:
+  `m68k: kernel moved to physical 16 MB; 0-16 MB kept for one MacBox` or
+  `m68k: kernel not moved: <reason>` (`needs a 68040`, `RAM under 32 MB`,
+  `RAM is not one chunk from physical 0`, `the kernel is not at physical
+  0`, `the kernel and bootinfo reach 16 MB`, `the initrd lies below 16 MB
+  + kernel + 1 MB`). A kernel that did not move boots as before, and the
+  window is then off (`a window at 0 needs the kernel moved`).
+- `m68k_ktt=wt` (0101) is "not applicable (RAM layout)" with the kernel
+  moved; `mac_ram=` (0091, 68030) acts only on a chunk at 0.
+
+Kernel, patch 0186 (`macbox_tt.c`):
+
+- Base 0 is accepted only with the kernel moved; with the kernel moved
+  every other base is refused (16 MB is where the kernel now is).
+- Nothing is reserved: the block is not Linux memory. It is zeroed and
+  the caches pushed at release and before the first owner, as before,
+  through a temporary cached kernel mapping (`__ioremap`, full caching),
+  because `phys_to_virt(0)` is physical 16 MB now. If that mapping fails,
+  the `mmap` fails with `ENOMEM` rather than hand out old data.
+- TT value `0x00008020`. `,nopte` works as before and then serves low
+  memory, the trap tables and the system heap through the TT alone.
+- `/proc/m68k_atc` adds `macbox_tt_size` (bytes, 0 without a window) and
+  `kernel_moved` (0 or 1). Base 0 is a real window, so readers test the
+  size: macbox, desk and speedprobe do.
+
+macbox and the launchers:
+
+- macbox takes a window at 0 only with **`MACBOX_TT_LOW=1`**, and only if
+  RAM + 1 MB + 64 KB fits in 16 MB. Without it the log says `TT window not
+  used: the window at 0 is only for the Mac box-resolve sized for it`.
+  Any Mac of up to 14 MB would fit, so the first one started (the console
+  Mac, the installer's warm Mac) would otherwise take it.
+- `desk box-resolve` gives an application Mac on automatic size 14 MB
+  while the window at 0 is free (base + 14 MB, as for 16 MB), and adds a
+  third word, `tt`, when it set the size for the window. `macbox-app` and
+  `macbox-local` export `MACBOX_TT_LOW=1` only on that word (and drop any
+  `MACBOX_TT_LOW` from the command line). The console Mac, the installer,
+  hand-sized Macs and the hidden boot after a session (`--warm`, which
+  `macbox-local` now runs with `MACBOX_TT=0`) never take it.
+- With the window at 0 there are no ordinary pages for Mac RAM at all;
+  macbox skips the anonymous mapping. The ROM is read with `pread`, PVSR
+  sits in the window, `cacheflush()` needs no split. The startup line:
+  `TT window 0-0xffffff: Mac RAM 0-14 MB (all of it: low memory and system
+  heap too), ROM and PVSR without ATC misses; 0xf10000-0xffffff is zeroed
+  memory, not a bus error`.
+- A snapshot restore never uses the window (as before). A 14 MB Mac has
+  no warm snapshot of its size and boots cold. So under `macbox-app`,
+  which boots an application cold once, snapshots it and then starts
+  every launch from that snapshot, only the cold boot that takes the
+  snapshot runs in the window; the launches do not. A Mac started by
+  `macbox-local` (a private Mac from the Finder) boots cold and keeps the
+  window for its whole run, unless it resumes a warm snapshot: those are
+  taken only with at least 56 MB of MemTotal (so not on a 48 MB Quadra
+  with the kernel moved), and then the second and later launches run
+  without the window. Restoring into the window
+  (reading the snapshot's RAM into it rather than mapping the file) is
+  not built.
+- Physical 0 is a user page now, so `virt_to_phys_040()` (sys_m68k.c)
+  no longer uses 0 for "not resident": it returns `V2P_040_NONE` (1).
+  Before this, the cache pushes of `cacheflush()` and of the MacBox
+  kernel flush (0100) skipped the Mac's low-memory page under the window
+  at 0; QEMU showed it as 35 counts in `kflush_skip` during the boot.
+- `speedprobe -a -T` and `tools/speed/tt-window-test.c` map the window at
+  0 too (it is a valid window at the NULL address).
+
+Off switches: drop `macbox_tt=16M@0` (nothing moves, nothing is
+printed); `MACBOX_TT=0` in `/run/macbox-switches` for a Mac in ordinary
+pages on the same boot. Unlike the window at 16 MB, `box-resolve` then
+still gives the 14 MB: a 14 MB Mac fits in Linux's own memory (physical
+0-16 MB was never Linux's), so the test plan's case `low` compares the
+same 14 MB Mac with and without the window on one boot. Every Mac's log
+names the window it took (`TT window 0-0xffffff: ...`) or says
+`TT window off (MACBOX_TT=0)`.
+
 ## Facts this relies on
 
 Read in the 6.18.68 tree with our patches applied:
@@ -282,7 +386,8 @@ test mode can, on QEMU and on the Quadra.
   close the gap.
 - **Copyback kernel TT (D1b).** Page tables would need a pool outside the
   window and a `cpushl` after every table write.
-- **Moving the kernel above 16 MB** so a TT can cover all of Mac RAM.
+- **Moving the kernel above 16 MB** so a TT can cover all of Mac RAM:
+  built since, as section 6.
 
 ## Testing done
 
@@ -313,10 +418,25 @@ returned EBUSY and left the window owned); it is fixed and the round
 above passed. It also showed that a Mac samples its boot stack at half of
 RAM (0xf0f9xx at 30 MB) until the Finder runs.
 
+QEMU q800, the window at 0 (0185, 0186; logs in
+`out/040-round1/tt-all-ram/`). These boots use `-m 80`: at 48 MB the
+8.5 MB initramfs no longer unpacks once Linux has 32 MB ("Initramfs
+unpacking failed: write error"), which is a QEMU test limit, not one of
+the Quadra, which roots on its disk. A 48 MB boot did move and print the
+lines below.
+
+| Boot options | Checks |
+|---|---|
+| none | no move line; `Memory: 66756K/81920K` as before the patches; `kernel_moved 0`, `macbox_tt_size 0`; `personality_test` all pass; `tlb-torture` 20 s pass; `tt-window-test` skips |
+| `macbox_tt=16M@0` | `m68k: kernel moved to physical 16 MB; 0-16 MB kept for one MacBox`; `macbox_tt: 16M at 0x0 reserved for one MacBox (TT 00008020)`; MemTotal 59784 KB, 16176 KB below the boot without it; `tt-window-test` passes, including its base-0 checks (`kernel_moved 1`, address 0 is in the window and reads zero). `box-resolve` gives `14 8 tt` for an application key, `6 8` for the installer, `8 8` with no size. System 7.5.3 with 14 MB and `MACBOX_TT_LOW=1` boots to the Finder in the window (`RAM 14 MB at 0x00000000, ROM ... at 0x00e00000`), its A7 at 0xd4b7xx-0xd7875e in every sample; resident size 1.7 MB; no process holds `/dev/macbox-tt`. Speedometer 4.02's CPU test runs to a score in it (not a timing). `kflush_skip` stays 0 through boot and the CPU test (it counted 35 before the `V2P_040_NONE` fix). Quit releases the window. A Mac without `MACBOX_TT_LOW` logs `TT window not used: ...` and runs 8 MB on ordinary pages; `MACBOX_TT=0` gives `TT window off` and the same 14 MB on ordinary pages. A snapshot saved from the windowed Mac restores (`resuming at pc`, no window). `personality_test`, `tlb-torture` pass |
+| `macbox_tt=16M@0,nopte` | moved; `tt-window-test` passes, including "the TT is engaged"; the 14 MB Mac boots to the Finder with no page table entries for 0-16 MB; `kflush_skip` 0 |
+| `macbox_tt=16M@0`, `-m 24` | `kernel not moved: RAM under 32 MB`; `a window at 0 needs the kernel moved ..., off`; boots as without the parameter |
+| `macbox_tt=16M@0 m68k_ktt=wt` | moved; `kernel TT window not applicable (RAM layout)`; `personality_test` passes |
+| `macbox_tt=16M@16M` | unchanged: TT 01008020, `kernel_moved 0`, `tt-window-test` passes |
+
 Not tested: anything on a real Mac (the Quadra, the 68030 machines), any
-timing, snapshot save from a windowed Mac and restore, two Macs racing
-for the window, memory pressure on 48 MB, Speedometer itself (not on the
-QEMU disk), and the 68060.
+timing, where Penguin puts the initrd on a real Quadra, two Macs racing
+for the window, memory pressure on 48 MB, and the 68060.
 
 ## How to measure
 

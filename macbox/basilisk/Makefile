@@ -114,6 +114,7 @@ $(OBJ)/test_host_fpu: test_host_fpu.c host_fpu.h
 .PHONY: host-test
 $(OBJ)/pvsr_macbox.o: pvsr_sites.h
 $(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h wait_pace.h fpe_frame.h host_fpu.h desk_busy.h
+$(OBJ)/timer.o: tick_clock.h timer_bound.h
 $(OBJ)/adb.o $(OBJ)/video_desk.o: $(B)/include/adb.h
 
 $(OBJ)/snapshot_macbox.o: snapshot_page.h

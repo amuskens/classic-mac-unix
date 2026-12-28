@@ -59,6 +59,29 @@ struct TMDesc {
 
 static TMDesc *tmDescList;
 
+#ifdef MACBOX
+#include "timer_bound.h"
+// The clock bound (timer_bound.h): skip the handler's clock read while no
+// task can be due. Mac thread only. Off: MACBOX_TIMER_BOUND=0 or
+// /etc/macbox/no-timer-bound (main_macbox.cpp sets timer_bound_enabled).
+bool timer_bound_enabled = false;
+uint32 timer_bound_calls, timer_bound_reads, timer_bound_skips, timer_bound_fired;
+static TimerClockBound clock_bound;
+
+static inline void bound_read(const tm_time_t &t)
+{
+	clock_bound.read(t.tv_sec, (uint32)t.tv_nsec);
+}
+
+// From the level-1 handler: the periods MacboxTakeTicks() returned.
+void TimerPeriods(uint32 periods)
+{
+	clock_bound.claimed(periods);
+}
+#else
+#define bound_read(t) ((void)0)
+#endif
+
 #if PRECISE_TIMING
 #ifdef PRECISE_TIMING_BEOS
 static thread_id timer_thread = -1;
@@ -328,6 +351,9 @@ void TimerReset(void)
 		desc = next;
 	}
 	tmDescList = NULL;
+#ifdef MACBOX
+	clock_bound.forget();
+#endif
 }
 
 
@@ -396,6 +422,7 @@ int16 RmvTime(uint32 tm)
 		// Compute remaining time
 		tm_time_t remaining, current;
 		timer_current_time(current);
+		bound_read(current);
 		timer_sub_time(remaining, desc->wakeup, current);
 		WriteMacInt32(tm + tmCount, timer_host2mac_time(remaining));
 	} else
@@ -469,6 +496,7 @@ int16 PrimeTime(uint32 tm, int32 time)
 			// No, calculate wakeup time relative to current time
 			tm_time_t now;
 			timer_current_time(now);
+			bound_read(now);
 			timer_add_time(desc->wakeup, now, delay);
 		}
 
@@ -480,6 +508,7 @@ int16 PrimeTime(uint32 tm, int32 time)
 		// Not extended task, calculate wakeup time relative to current time
 		tm_time_t now;
 		timer_current_time(now);
+		bound_read(now);
 		timer_add_time(desc->wakeup, now, delay);
 	}
 
@@ -613,18 +642,45 @@ void TimerInterrupt(void)
 	tm_time_t now;
 	bool have_now = false;
 	TMDesc *desc = tmDescList;
+#ifdef MACBOX
+	if (timer_bound_enabled) {
+		// Nor when the earliest wakeup is past the clock's upper bound
+		const tm_time_t *first = NULL;
+		for (TMDesc *d = desc; d; d = d->next)
+			if ((ReadMacInt16(d->task + qType) & 0x8000) &&
+			    (!first || timer_cmp_time(d->wakeup, *first) < 0))
+				first = &d->wakeup;
+		if (!first) return;
+		timer_bound_calls++;
+		if (clock_bound.skip(first->tv_sec, (uint32)first->tv_nsec)) {
+			timer_bound_skips++;
+			return;
+		}
+		timer_bound_reads++;
+	}
+#endif
 	while (desc) {
 		TMDesc *next = desc->next;
 		uint32 tm = desc->task;
 		if ((ReadMacInt16(tm + qType) & 0x8000) && !have_now) {
 			timer_current_time(now);
+			bound_read(now);
 			have_now = true;
+#ifdef MACBOX
+			if (!timer_bound_enabled) {
+				timer_bound_calls++;
+				timer_bound_reads++;
+			}
+#endif
 		}
 		if ((ReadMacInt16(tm + qType) & 0x8000) && timer_cmp_time(desc->wakeup, now) <= 0) {
 
 			// Found one, mark as inactive and remove it from the Time Manager queue
 			WriteMacInt16(tm + qType, ReadMacInt16(tm + qType) & 0x7fff);
 			dequeue_tm(tm);
+#ifdef MACBOX
+			timer_bound_fired++;
+#endif
 
 			// Call timer function
 			uint32 addr = ReadMacInt32(tm + tmAddr);
@@ -690,6 +746,7 @@ unsigned MacboxIdlePeriods(unsigned maximum, int32 period)
 {
 	tm_time_t now;
 	timer_current_time(now);
+	bound_read(now);
 	// Overdue tasks are left out (tick_clock.h, IdleDeadline).
 	IdleDeadline next;
 	for (TMDesc *d = tmDescList; d; d = d->next)
