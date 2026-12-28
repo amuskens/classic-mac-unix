@@ -64,6 +64,15 @@ int gfx_rom_fonts(void);
  * Return zero if its bitmap is unavailable, for native fallback. */
 int gfx_toggle(Surface *s, int x, int y, int radio, int checked, int pressed, int ink);
 int gfx_scroll_arrow(Surface *s, int x, int y, int down, int pressed, int dim);
+/* A System 7 vertical scroll bar, 16 pixels wide including both border
+ * lines (rom_controls.h). The track is r, framed; draw the arrows over its
+ * ends and the thumb inside. active: there is something to scroll.
+ * dim: the control is disabled. Thumbs are 16 high except in Platinum. */
+void gfx_sb_track(Surface *s, Rect r, int active, int dim);
+void gfx_sb_arrow(Surface *s, int x, int y, int down, int pressed, int dim);
+void gfx_sb_thumb(Surface *s, int x, int y, int h, int pressed);
+/* 1-bit gray text, as System 7 dims it: clear every other pixel of r. */
+void gfx_gray_out(Surface *s, Rect r);
 void gfx_fixed_cells(void);
 int palette_nearest(int r, int g, int b);
 /* Named colours, filled in by palette_init(). */

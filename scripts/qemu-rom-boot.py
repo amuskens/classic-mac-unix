@@ -72,7 +72,7 @@ if os.path.exists(ovl): os.unlink(ovl)
 # a .qcow2 --hda (e.g. a kept overlay of an earlier run) is a second boot of that disk state
 subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2" if a.hda.endswith(".qcow2") else "raw",
                 "-b", os.path.abspath(a.hda), ovl], check=True)
-args = ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-bios", a.rom,
+args = ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-bios", a.rom,
         "-display", "none", "-serial", "stdio", "-g", a.graphic,
         "-monitor", f"unix:{mon},server,nowait",
         "-nic", "user,model=dp83932",

@@ -59,6 +59,7 @@
 #include "filedialog.h"
 #include "grants.h"
 #include "route.h"
+#include "appreg.h"
 #include "restrict.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
@@ -2340,6 +2341,7 @@ static void client_message(int slot)
 		struct desk_context context;
 		struct desk_drag_image drag;
 		struct desk_edit_state edit;
+		struct desk_menu menu;
 		struct desk_title title;
 		struct desk_palette pal;
 		struct desk_clip clip;
@@ -2436,6 +2438,10 @@ static void client_message(int slot)
 		if (n == sizeof m.edit && !c->mac && (w = client_win(c, m.h.win)) &&
 		    !(w->flags & (DESK_WF_FINDER | DESK_WF_RAW)))
 			w->edit_mask = m.edit.mask;
+		break;
+	case DESK_MENU:
+		if (n == sizeof m.menu && !c->mac && (w = client_win(c, m.h.win)))
+			wm_set_menu(w, &m.menu);
 		break;
 	case DESK_DIRECT_STATE:
 		if (n == sizeof m.direct && c->mac && (w = client_win(c, m.h.win))) {
@@ -2746,6 +2752,18 @@ static pid_t spawn_argv(char *const argv[])
 		_exit(127);
 	}
 	return pid;
+}
+
+/* The Apple menu's registered applications, as it last listed them. */
+static char native_apps[APPREG_MAX][APPREG_NAME];
+static int native_count;
+
+int plat_apps(char names[][32], int max)
+{
+	native_count = appreg_list(native_apps, APPREG_MAX, 1);
+	int n = native_count < max ? native_count : max;
+	memcpy(names, native_apps, n * sizeof native_apps[0]);
+	return n;
 }
 
 static pid_t spawn(const char *cmd)
@@ -3289,6 +3307,19 @@ void plat_command(int cmd)
 	case CMD_README:
 		spawn("desktext -t 'Read Me' /usr/share/desk/readme.txt");
 		break;
+	case CMD_NATIVE ... CMD_NATIVE + APPREG_MAX - 1: {
+		/* Check the entry again: it may have changed since the menu opened. */
+		AppEntry a;
+		const char *name = native_apps[cmd - CMD_NATIVE];
+		if (cmd - CMD_NATIVE >= native_count || appreg_get(name, &a)) {
+			wm_note("Applications", "This application is no longer installed.", 260, 62, -1, -1);
+			break;
+		}
+		char *argv[] = { a.exec, NULL };
+		spawn_argv(argv);
+		VLOG("started \"%s\" (%s)", a.name, a.exec);
+		break;
+	}
 	case CMD_MACOS: {
 		hide_boot_mac = 0; /* explicit request during boot */
 		/* the console Mac (macbox-start): the Mac window without a close

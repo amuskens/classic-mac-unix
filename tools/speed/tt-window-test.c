@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Function test of the MacBox TT window (patch 0102, /dev/macbox-tt) on a
- * kernel booted with macbox_tt=16M@BASE.  Root.  QEMU q800 implements the
+ * kernel booted with macbox_tt=16M@BASE, BASE 16M or more, or 0 with the
+ * kernel moved to physical 16 MB (patches 0185/0186).  Root.  QEMU q800 implements the
  * 68040 TT registers, so the logic can be checked there; it has no ATC,
  * so nothing here is a timing.  Checks:
  *  - mmap at another address, a partial length, MAP_PRIVATE or without
@@ -17,7 +18,9 @@
  *  - after munmap the window can be mapped again, and it is zeroed;
  *  - an owner killed by SIGKILL, or one that execs, releases it;
  *  - with macbox_tt=16M@BASE,nopte (no page table entries) the owner's
- *    reads and writes work only through the TT: proof that it is engaged.
+ *    reads and writes work only through the TT: proof that it is engaged;
+ *  - base 0: /proc/m68k_atc says kernel_moved 1, and the window covers
+ *    the NULL page too (a fresh owner reads zero at address 0).
  * usage: tt-window-test
  */
 #define _GNU_SOURCE
@@ -41,16 +44,21 @@ static void check(int ok, const char *what)
 	if (!ok) failures++;
 }
 
-static unsigned long tt_base(void)
+/* the window's base; *size 0 if there is none (base 0 is a window) */
+static unsigned long tt_base(unsigned long *size)
 {
-	unsigned long base = 0, v;
+	unsigned long base = 0, sz = ~0ul, v;
 	char line[96];
 	FILE *f = fopen("/proc/m68k_atc", "r");
 
-	while (f && fgets(line, sizeof line, f))
+	while (f && fgets(line, sizeof line, f)) {
 		if (sscanf(line, "macbox_tt_base %lx", &v) == 1)
 			base = v;
+		if (sscanf(line, "macbox_tt_size %lu", &v) == 1)
+			sz = v;
+	}
 	if (f) fclose(f);
+	*size = sz == ~0ul ? (base ? TT : 0) : sz;	/* a kernel before 0186 */
 	return base;
 }
 
@@ -113,16 +121,22 @@ static void *map(int fd, unsigned long at, size_t len, int flags)
 
 int main(void)
 {
-	unsigned long base = tt_base();
+	unsigned long size, base = tt_base(&size);
 	int fd, fd2, st;
 	uint32_t *w;
 	pid_t pid;
+	char probe_at[32];
 
-	if (!base) {
-		printf("tt-window-test: no window (boot with macbox_tt=16M@16M); skipped\n");
+	if (!size) {
+		printf("tt-window-test: no window (boot with macbox_tt=16M@16M or 16M@0); skipped\n");
 		return 3;
 	}
 	printf("tt-window-test: window at %#lx\n", base);
+	check(size == TT, "macbox_tt_size is 16 MB");
+	if (!base)
+		check(tt_flag("kernel_moved") == 1, "base 0: kernel_moved 1");
+	/* the other process checks 2 MB inside the window, 1 MB above its base */
+	snprintf(probe_at, sizeof probe_at, "%lx", base + 0x100000);
 	fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);
 	check(fd >= 0, "open /dev/macbox-tt");
 	if (fd < 0) return 1;
@@ -157,6 +171,9 @@ int main(void)
 		for (size_t i = 0; i < TT / 4; i += 1024)
 			nz += w[i] != 0;
 		check(nz == 0, "fresh window reads zero");
+		if (!base)	/* volatile: a load from NULL, on purpose */
+			check(*(volatile uint32_t *)base == 0 && w[1] == 0,
+			      "base 0: address 0 is in the window and reads zero");
 	}
 	for (size_t i = 0; i < TT / 4; i += 1024)
 		w[i] = 0xa5000000u ^ (uint32_t)i;
@@ -198,7 +215,7 @@ int main(void)
 	/* an unrelated process at the same addresses: its own memory */
 	pid = fork();
 	if (pid == 0) {
-		execlp("speedprobe", "speedprobe", "-L", "1000000", "-M", "2", (char *)NULL);
+		execlp("speedprobe", "speedprobe", "-L", probe_at, "-M", "2", (char *)NULL);
 		_exit(9);
 	}
 	for (int k = 0; k < 40; k++) {		/* keep using the window meanwhile */

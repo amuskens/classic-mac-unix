@@ -5,8 +5,9 @@
 #include "deskproto.h"
 
 enum { UI_BUTTON, UI_CHECK, UI_RADIO, UI_POPUP, UI_LIST, UI_FIELD };
-enum { UI_DISABLED = 1, UI_DEFAULT = 2, UI_BOLD = 4, UI_READONLY = 8 /* lists: scroll without selecting */,
-       UI_CLASSIC = 16 /* as in a System 7 dialog: no focus ring; a list keeps its scroll bar when all fits */ };
+enum { UI_DISABLED = 1, UI_DEFAULT = 2, UI_BOLD = 4 /* the system font: now the default, kept for old callers */, UI_READONLY = 8 /* lists: scroll without selecting */,
+       UI_CLASSIC = 16 /* as in a System 7 dialog: no focus ring; a list keeps its scroll bar when all fits */,
+       UI_SMALL = 32 /* the small font for the title, items or rows; the system font (Chicago) otherwise */ };
 typedef struct {
 	int id, kind;                 /* unique positive id in this window */
 	Rect r;

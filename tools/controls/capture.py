@@ -1,4 +1,6 @@
-"""Pack the eight local Control Manager samples drawn by capture.c."""
+"""Pack the local Control Manager samples drawn by capture.c: eight
+checkbox and radio button masks (CDE2), then eleven 16x16 RGB parts of
+System 7.5's colour scroll bar (SBC1), in the order of rom_controls.h."""
 from pathlib import Path
 import subprocess
 import sys
@@ -53,7 +55,22 @@ def capture():
                 masks.append(b"".join(row(x, y + j, 16) for j in range(16)))
             if len(set(masks)) != 8 or not all(any(mask) for mask in masks):
                 raise SystemExit("Empty or duplicate control masks")
-            return b"CDE2" + b"".join(masks)
+
+            def part(bar, top):
+                x, y = 200 + 24 * bar, 70 + top
+                return b"".join(rgb[3 * (640 * (y + j) + x):3 * (640 * (y + j) + x + 16)] for j in range(16))
+
+            # (bar, first row): SB_UP, SB_UP_DOWN, SB_DOWN, SB_DOWN_DOWN,
+            # SB_THUMB, SB_THUMB_DOWN, SB_TRACK, SB_TRACK_IDLE, SB_UP_DIM,
+            # SB_DOWN_DIM, SB_TRACK_DIM
+            where = [(0, 0), (1, 0), (0, 104), (2, 104), (0, 16), (5, 16),
+                     (0, 32), (3, 32), (4, 0), (4, 104), (4, 32)]
+            parts = [part(b, t) for b, t in where]
+            # (System 7 draws a pressed thumb as it is and drags an outline.)
+            for a, b in ((0, 1), (2, 3), (0, 8), (6, 7)):
+                if parts[a] == parts[b]:
+                    raise SystemExit(f"Scroll bar parts {a} and {b} are the same: the capture did not take")
+            return b"CDE2" + b"".join(masks) + b"SBC1" + b"".join(parts)
         raise SystemExit("Control Manager capture failed. Check the Mac disk, ROM and Linux build.")
     finally:
         if guest.poll() is None:
@@ -64,4 +81,4 @@ def capture():
 result = work / "widgets.bin"
 result.write_bytes(capture())
 result.replace(root / "rom-check/widgets.bin")
-print("Saved eight System 7 Control Manager masks in out/rom-check/widgets.bin")
+print("Saved System 7 Control Manager masks and scroll bar parts in out/rom-check/widgets.bin")
