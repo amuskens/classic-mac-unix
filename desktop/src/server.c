@@ -59,9 +59,11 @@
 #include "filedialog.h"
 #include "grants.h"
 #include "route.h"
+#include "appreg.h"
 #include "restrict.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
+#include "pin.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
@@ -393,6 +395,130 @@ int plat_mouse_pending(void)
 static int sound_priority_switch(void)
 {
 	return !getenv("DESK_NO_SOUND_PRIORITY") && access("/etc/desk/no-sound-priority", F_OK) != 0;
+}
+
+/* Keep the code that draws the screen in memory, within a budget (pin.h).
+ * DESK_NO_PIN or /etc/desk/no-pin leaves it all to the kernel. */
+extern void desk_pin_text_begin(void), desk_pin_text_end(void);
+extern const char desk_pin_data_begin[], desk_pin_data_end[];
+static long meminfo_kb(const char *key);
+static void pin_hot(void)
+{
+	if (getenv("DESK_NO_PIN") || access("/etc/desk/no-pin", F_OK) == 0) {
+		LOG("pin: off");
+		return;
+	}
+	long total = meminfo_kb("MemTotal"), page = sysconf(_SC_PAGESIZE);
+	size_t budget = pin_budget(total);
+	if (page <= 0) budget = 0;
+	struct pin_range part[2];
+	part[0] = pin_pages((uintptr_t)desk_pin_text_begin, (uintptr_t)desk_pin_text_end, page, budget);
+	part[1] = pin_pages((uintptr_t)desk_pin_data_begin, (uintptr_t)desk_pin_data_end, page,
+	                    budget - part[0].len);
+	for (int i = 0; i < 2; i++)
+		if (part[i].len && mlock((void *)part[i].start, part[i].len)) {
+			LOG("pin: %s: %s", i ? "tables" : "code", strerror(errno));
+			part[i].len = 0;
+		}
+	LOG("pin: %lu K of code and %lu K of tables kept in memory (budget %lu K of %ld K)",
+	    (unsigned long)part[0].len / 1024, (unsigned long)part[1].len / 1024,
+	    (unsigned long)budget / 1024, total);
+}
+
+/* What a change of the front window read back from the disk: a way to see
+ * whether the pin holds the right pages. With DESK_PIN_TRACE or
+ * /etc/desk/pin-trace, desk notes which pages of its own program file
+ * are in memory (mincore(); the answer is the same for every process
+ * that runs the file, so the Finder's misses show too) when a key or the
+ * mouse arrives, before acting on it and at most once a second. Three
+ * seconds after the front window changes it logs the pages that came in
+ * since the last note, as offsets into the file's image and page counts.
+ * mincore() looks every page up in the page cache: a note or a report
+ * of the 380 pages costs 0.15 to 0.3 s on a 16 MHz 68030, which is why
+ * this is a diagnostic with a switch of its own (the session starts
+ * desk with -v) and not the way desk chooses what to lock. A miss brings its neighbours along (the kernel reads up to 32
+ * pages around it), so one line is one miss or a few. */
+extern char __executable_start[], _edata[];
+static struct {
+	int on, pending, front;
+	uint32_t noted, due;
+	unsigned char *seen, *now;
+	size_t pages, page;
+	uintptr_t base;
+	long majflt;
+} pin_trace;
+
+static long major_faults(void)
+{
+	struct rusage ru;
+	return getrusage(RUSAGE_SELF, &ru) ? 0 : ru.ru_majflt;
+}
+
+/* mincore() refuses a range with a hole (between the program's code and
+ * its data): halve it until the hole is alone, and call that page absent. */
+static void pin_resident(uintptr_t base, size_t pages, unsigned char *vec)
+{
+	if (!pages || !mincore((void *)base, pages * pin_trace.page, vec)) return;
+	if (pages == 1) {
+		vec[0] = 0;
+		return;
+	}
+	size_t half = pages / 2;
+	pin_resident(base, half, vec);
+	pin_resident(base + half * pin_trace.page, pages - half, vec + half);
+}
+
+static void pin_trace_tick(int input)
+{
+	if (!pin_trace.on) return;
+	uint32_t now = now_ms();
+	Win *f = wm_front();
+	int front = f ? f->id : 0;
+	if (!pin_trace.seen) {
+		long page = sysconf(_SC_PAGESIZE);
+		if (page <= 0) { pin_trace.on = 0; return; }
+		pin_trace.page = page;
+		pin_trace.base = (uintptr_t)__executable_start & ~(uintptr_t)(page - 1);
+		pin_trace.pages = ((uintptr_t)_edata - pin_trace.base + page - 1) / page;
+		pin_trace.seen = malloc(2 * pin_trace.pages);
+		if (!pin_trace.seen) { pin_trace.on = 0; return; }
+		pin_trace.now = pin_trace.seen + pin_trace.pages;
+		pin_trace.front = front;
+		pin_trace.noted = now - 1000;
+		input = 1;
+	}
+	if (pin_trace.pending) {
+		if ((int32_t)(now - pin_trace.due) < 0) return;
+		pin_trace.pending = 0;
+		pin_trace.front = front;
+		pin_resident(pin_trace.base, pin_trace.pages, pin_trace.now);
+		int in = 0, lines = 0;
+		for (size_t i = 0; i < pin_trace.pages; i++)
+			in += (pin_trace.now[i] & 1) && !(pin_trace.seen[i] & 1);
+		LOG("pin trace: front window changed: %d of %lu pages read back, %ld major faults in desk",
+		    in, (unsigned long)pin_trace.pages, major_faults() - pin_trace.majflt);
+		for (size_t i = 0; i < pin_trace.pages && lines < 40; i++) {
+			if (!(pin_trace.now[i] & 1) || (pin_trace.seen[i] & 1)) continue;
+			size_t j = i;
+			while (j < pin_trace.pages && (pin_trace.now[j] & 1) && !(pin_trace.seen[j] & 1)) j++;
+			LOG("pin trace:   +%#lx, %lu pages", (unsigned long)(i * pin_trace.page), (unsigned long)(j - i));
+			lines++;
+			i = j;
+		}
+		input = 1;
+	}
+	if (front != pin_trace.front) {
+		/* The change has been painted already: the note from before it
+		 * is the one to compare with. */
+		pin_trace.pending = 1;
+		pin_trace.due = now + 3000;
+		return;
+	}
+	if (input && (uint32_t)(now - pin_trace.noted) >= 1000) {
+		pin_trace.noted = now;
+		pin_trace.majflt = major_faults();
+		pin_resident(pin_trace.base, pin_trace.pages, pin_trace.seen);
+	}
 }
 
 /* Quiet front Mac (wm.c). Read at startup and again, at most once a
@@ -2642,6 +2768,18 @@ static pid_t spawn_argv(char *const argv[])
 	return pid;
 }
 
+/* The Apple menu's registered applications, as it last listed them. */
+static char native_apps[APPREG_MAX][APPREG_NAME];
+static int native_count;
+
+int plat_apps(char names[][32], int max)
+{
+	native_count = appreg_list(native_apps, APPREG_MAX, 1);
+	int n = native_count < max ? native_count : max;
+	memcpy(names, native_apps, n * sizeof native_apps[0]);
+	return n;
+}
+
 static pid_t spawn(const char *cmd)
 {
 	char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
@@ -3183,6 +3321,19 @@ void plat_command(int cmd)
 	case CMD_README:
 		spawn("desktext -t 'Read Me' /usr/share/desk/readme.txt");
 		break;
+	case CMD_NATIVE ... CMD_NATIVE + APPREG_MAX - 1: {
+		/* Check the entry again: it may have changed since the menu opened. */
+		AppEntry a;
+		const char *name = native_apps[cmd - CMD_NATIVE];
+		if (cmd - CMD_NATIVE >= native_count || appreg_get(name, &a)) {
+			wm_note("Applications", "This application is no longer installed.", 260, 62, -1, -1);
+			break;
+		}
+		char *argv[] = { a.exec, NULL };
+		spawn_argv(argv);
+		VLOG("started \"%s\" (%s)", a.name, a.exec);
+		break;
+	}
 	case CMD_MACOS: {
 		hide_boot_mac = 0; /* explicit request during boot */
 		/* the console Mac (macbox-start): the Mac window without a close
@@ -3440,6 +3591,13 @@ int desk_server_main(int argc, char **argv)
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
 	wm_quiet_front = quiet_front_switch();
 	display_switches();
+	/* The minimised start (docs/performance-030.md): each part has its
+	 * own switch. */
+	wm_zoom_pacing = !getenv("DESK_NO_ZOOM_PACING") && access("/etc/desk/no-zoom-pacing", F_OK) != 0;
+	display_runs = !getenv("DESK_NO_PRESENT_RUNS") && access("/etc/desk/no-present-runs", F_OK) != 0;
+	if (!wm_zoom_pacing || !display_runs)
+		LOG("minimised start: zoom pacing %s, 1-bit runs %s", wm_zoom_pacing ? "on" : "off",
+		    display_runs ? "on" : "off");
 	/* Direct drawing hands a Mac the frame buffer descriptor, which desk
 	 * cannot take back from a Mac that misbehaves: opt in only
 	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */
@@ -3448,6 +3606,8 @@ int desk_server_main(int argc, char **argv)
 	wm_direct_rest = !getenv("DESK_NO_DIRECT_REST") && access("/etc/desk/no-direct-rest", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
+	pin_hot();
+	pin_trace.on = getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
 	if (session)
 		run_session(session);
@@ -3469,6 +3629,7 @@ int desk_server_main(int argc, char **argv)
 	while (!quit_flag) {
 		update_mac_priority();
 		update_quiet_hint(0);
+		pin_trace_tick(0);
 		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
@@ -3490,11 +3651,18 @@ int desk_server_main(int argc, char **argv)
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
+		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
 		/* Service physical events before reaping children, reading
 		 * /proc, encoding remote pixels or processing client redraws. */
 		uint32_t input_checked = now_ms();
+		if (r > 0 && pin_trace.on)
+			for (int i = 0; i < ninputs; i++)
+				if (pf[1 + i].revents) {
+					pin_trace_tick(1);
+					break;
+				}
 		if (r > 0) dispatch_input(pf + 1);
 		if (child_flag) {
 			child_flag = 0;
