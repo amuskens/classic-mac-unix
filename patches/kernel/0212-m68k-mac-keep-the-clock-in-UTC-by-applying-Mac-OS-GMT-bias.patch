@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 24 Dec 2026 14:20:00 +0100
+Subject: [PATCH] m68k: mac: keep the clock in UTC by applying Mac OS's GMT
+ bias
+
+Mac OS keeps local time in the clock chip. mac_hwclk() handed that time
+to the kernel as UTC: unmktime(now, 0, ...), with the GMT bias Penguin
+passes (BI_MAC_GMTBIAS) stored in mac_bi_data and only printed. So the
+Linux clock was off by the Mac's zone offset, and a time zone chosen in
+the desktop's Date & Time shifted the displayed time by that offset a
+second time. Now that the kernel has an RTC class device (/dev/rtc0, for
+hwclock and Date & Time), a time written from Linux in UTC would also
+come back wrong in Mac OS.
+
+Subtract the bias when reading the clock and add it when writing, so
+the clock keeps Mac OS local time and Linux sees UTC. Neither the
+booter's units nor its layout are documented: Inside Macintosh's
+MachineLocation keeps gmtDelta, seconds east of UTC, in the low 24 bits
+of a word whose high byte is the daylight-saving flag, and other Mac
+booters pass minutes. The cases do not overlap (a real offset is 0, or
+900 s to 14 h, or 1 to 840 minutes), so take a value of up to 840 as
+minutes and one from 900 to 50400 as seconds, take gmtDelta (the low 24
+bits, sign-extended, as seconds) if the whole word fits neither, and
+otherwise warn and keep the old behaviour. The decision is logged once.
+A host test of the decoder against 18 words (minutes, seconds, the raw
+word with and without the daylight-saving flag, out-of-range values)
+passes.
+
+The offset decided at boot is in /sys/module/kernel/parameters/
+mac_gmt_offset (seconds east of UTC, read-only), so that user space can
+show local time without a time zone of its own: with the clock now in
+UTC, a system with no TZ would otherwise show UTC where it showed Mac OS
+local time before. mac_gmt_offset=SECONDS on the command line overrides
+the booter's value (up to 14 hours either way), for a booter that passes
+a wrong one and for tests in emulators, whose bias is always 0.
+
+A bias of 0 (the Map control panel never set, which is what every
+emulator log shows) changes nothing.
+---
+diff --git a/arch/m68k/mac/misc.c b/arch/m68k/mac/misc.c
+--- a/arch/m68k/mac/misc.c
++++ b/arch/m68k/mac/misc.c
+@@ -13,6 +13,7 @@
+ #include <linux/mm.h>
+ 
+ #include <linux/adb.h>
++#include <linux/moduleparam.h>
+ #include <linux/cuda.h>
+ #include <linux/pmu.h>
+ 
+@@ -607,7 +608,82 @@
+ }
+ 
+ /*
+- * Read/write the hardware clock.
++ * Mac OS keeps local time in the clock chip, and the booter passes the
++ * offset the Map control panel holds (Inside Macintosh's MachineLocation:
++ * gmtDelta, seconds east of UTC in the low 24 bits, with the daylight
++ * saving flag in the high byte). Whether Penguin passes seconds or
++ * minutes, the raw word or gmtDelta alone, is not documented, but the
++ * cases cannot be confused: a real offset is 0 or at least 15 minutes
++ * (900 s) and at most 14 hours (840 minutes). Anything else is ignored.
++ * Returns local time minus UTC in seconds.
++ */
++static long mac_gmt_offset_s = LONG_MIN;	/* LONG_MIN: not decided */
++
++/*
++ * Read-only in /sys/module/kernel/parameters/mac_gmt_offset (seconds
++ * east of UTC), where boot scripts find the zone Mac OS was set to.
++ * mac_gmt_offset=SECONDS on the command line overrides the booter.
++ */
++core_param(mac_gmt_offset, mac_gmt_offset_s, long, 0444);
++
++static long mac_gmt_offset(void)
++{
++	static bool decided;
++	long v = (long)mac_bi_data.gmtbias;
++	long delta = sign_extend32(mac_bi_data.gmtbias, 23);
++	unsigned long a = v < 0 ? -(unsigned long)v : v;
++	unsigned long ad = delta < 0 ? -(unsigned long)delta : delta;
++	long offset = 0;
++
++	if (decided)
++		return mac_gmt_offset_s;
++	decided = true;
++
++	if (mac_gmt_offset_s != LONG_MIN) {
++		offset = mac_gmt_offset_s;
++		if (offset < -14 * 3600 || offset > 14 * 3600) {
++			pr_warn("mac: mac_gmt_offset=%ld is not a time zone: the clock is taken for UTC\n",
++				offset);
++			offset = 0;
++		} else {
++			pr_info("mac: mac_gmt_offset=%ld from the command line (GMT bias 0x%lx ignored)\n",
++				offset, mac_bi_data.gmtbias);
++		}
++		mac_gmt_offset_s = offset;
++		return offset;
++	}
++
++	if (v && delta) {
++		if (a <= 14 * 60)
++			offset = v * 60;		/* minutes */
++		else if (a >= 900 && a <= 14 * 3600)
++			offset = v;			/* seconds */
++		else if (ad >= 900 && ad <= 14 * 3600)
++			offset = delta;			/* the whole MachineLocation word */
++
++		if (offset)
++			pr_info("mac: the clock keeps Mac OS local time, UTC%c%02lu:%02lu (GMT bias 0x%lx)\n",
++				offset < 0 ? '-' : '+', (unsigned long)abs(offset) / 3600,
++				(unsigned long)abs(offset) / 60 % 60, mac_bi_data.gmtbias);
++		else
++			pr_warn("mac: ignoring the GMT bias 0x%lx: the clock is taken for UTC\n",
++				mac_bi_data.gmtbias);
++	}
++	mac_gmt_offset_s = offset;
++	return offset;
++}
++
++/* Decide before user space can read the parameter, clock or no clock. */
++static int __init mac_gmt_offset_init(void)
++{
++	if (MACH_IS_MAC)
++		mac_gmt_offset();
++	return 0;
++}
++arch_initcall(mac_gmt_offset_init);
++
++/*
++ * Read/write the hardware clock, in UTC.
+  */
+ 
+ int mac_hwclk(int op, struct rtc_time *t)
+@@ -615,6 +691,8 @@
+ 	time64_t now;
+ 
+ 	if (!op) { /* read */
++		bool have_clock = true;
++
+ 		switch (macintosh_config->adb_type) {
+ 		case MAC_ADB_IOP:
+ 		case MAC_ADB_II:
+@@ -634,7 +712,10 @@
+ #endif
+ 		default:
+ 			now = 0;
++			have_clock = false;
+ 		}
++		if (have_clock)
++			now -= mac_gmt_offset();
+ 
+ 		t->tm_wday = 0;
+ 		unmktime(now, 0,
+@@ -642,7 +723,14 @@
+ 			 &t->tm_hour, &t->tm_min, &t->tm_sec);
+ 		pr_debug("%s: read %ptR\n", __func__, t);
+ 	} else { /* write */
++		struct rtc_time local;
++		long offset = mac_gmt_offset();
++
+ 		pr_debug("%s: tried to write %ptR\n", __func__, t);
++		if (offset) {
++			rtc_time64_to_tm(rtc_tm_to_time64(t) + offset, &local);
++			t = &local;
++		}
+ 
+ 		switch (macintosh_config->adb_type) {
+ 		case MAC_ADB_IOP:

@@ -41,7 +41,7 @@ There are three possible routes for a card:
 ## 1. Cross-check of the four research reports
 
 The reports agree on the main facts. I re-checked these points against the source:
-- **macfb gives a CLUT to only three NuBus cards.** These are MDC (0x0019), TFB/Toby (0x0001) and JET (0x0029) (`drivers/video/fbdev/macfb.c:655-686`). Everything else is "Generic NuBus". Confirmed.
+- **macfb gives a CLUT to only three NuBus cards.** These are MDC (0x0019), TFB/Toby (0x0001) and JET (0x0029, the DuoDock's built-in video, not the 8•24 GC: `include/uapi/linux/nubus.h`) (`drivers/video/fbdev/macfb.c:655-686`). Everything else is "Generic NuBus". Confirmed.
 - **FBIOPUTCMAP on a Generic card fails silently.** At 2/4/8 bpp, `macfb_setcolreg` returns 1 when no `macfb_setpalette` exists (macfb.c:452-458). `fb_set_cmap` breaks out of its loop but returns 0 and copies the map (`core/fbcmap.c:250-265`). Confirmed.
 - **macbox can neither see nor avoid that failure.**
   - `fbdev_monitor_desc::set_palette` sends FBIOPUTCMAP only when `fb_fix.visual == FB_VISUAL_PSEUDOCOLOR`, and ignores the result (macbox/basilisk/video_fbdev.cpp:66-82).

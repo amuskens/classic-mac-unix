@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 24 Dec 2026 12:00:00 +0100
+Subject: [PATCH] vt: show an oops or a panic on a console held in KD_GRAPHICS
+
+The native desktop sets the foreground VT to KD_GRAPHICS, and
+vt_console_print() drops every kernel message while vc_mode is not
+KD_TEXT.  An oops or a panic while the desktop runs therefore leaves a
+frozen picture: no message on the screen, and with KALLSYMS=n, a 16 KB
+log buffer and no pstore, nothing a tester without a serial cable can
+report.
+
+A panic or a die notifier would come too late: vpanic() prints "Kernel
+panic - not syncing" and the stack before it runs the panic notifiers,
+and m68k's die_if_kernel() calls no die chain at all.  So the switch is
+made at the first message instead: while oops_in_progress is set and
+the message is for the foreground console, vt_console_print() sets the
+console to KD_TEXT and calls do_unblank_screen(1), the path KDSETMODE
+KD_TEXT takes (fbcon_blank() with mode_switch restores the mode and the
+palette and redraws the saved text), then prints.  console_blanked is
+set first if it is clear, because do_unblank_screen() leaves graphics
+only from the blanked state.  "vt.oops_to_text=0" turns it off.
+
+vpanic() sets oops_in_progress (bust_spinlocks(1)) before its first
+message.  m68k's die_if_kernel() did not; it now brackets the oops
+report with bust_spinlocks(1)/(0) as other architectures do, and
+send_fault_sig() does the same around its "Unable to handle kernel ..."
+line, which comes before die_if_kernel().  Other messages that some
+traps print before die_if_kernel() are still dropped.
+
+So that a photo of the screen names its kernel, m68k now prints
+"Kernel 6.18.68 #ID" (the release and the first word of uname -v, the
+build ID the Copland OS build sets) after the first line of an oops and
+from a panic notifier.  m68k prints no "CPU: ... Not tainted" line:
+there is no dump_stack() in an oops, nor in a panic without
+DEBUG_BUGVERBOSE.
+
+The program holding the console is not told.  After an oops the kernel
+survives it may draw over the text again; after a panic nothing runs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/m68k/kernel/traps.c |   38 ++++++++++++++++++++++++++++++++++++++
+ arch/m68k/mm/fault.c     |    2 ++
+ drivers/tty/vt/vt.c      |   28 +++++++++++++++++++++++++++-
+ 3 files changed, 67 insertions(+), 1 deletion(-)
+
+--- a/drivers/tty/vt/vt.c
++++ b/drivers/tty/vt/vt.c
+@@ -3372,6 +3372,32 @@
+ 		return xchg(&kmsg_con, new);
+ 	else
+ 		return kmsg_con;
++}
++
++/*
++ * While a program such as an X server or a native desktop holds the
++ * foreground console in KD_GRAPHICS, vt_console_print() drops every
++ * kernel message, so an oops or a panic leaves a frozen picture and
++ * nothing to report.  Unless "vt.oops_to_text=0", the first message
++ * printed during an oops or a panic puts the foreground console back
++ * into text mode and unblanks it, as KDSETMODE KD_TEXT would; the saved
++ * text and the message then show.  The program is not told: after an
++ * oops that the kernel survives it may draw over the text again.
++ */
++static bool oops_to_text = true;
++module_param(oops_to_text, bool, 0644);
++
++static bool vt_oops_to_text(struct vc_data *vc)
++{
++	if (!oops_to_text || !oops_in_progress || vc != vc_cons[fg_console].d)
++		return false;
++
++	vc->vc_mode = KD_TEXT;
++	/* do_unblank_screen() leaves graphics only from the blanked state */
++	if (!console_blanked)
++		console_blanked = fg_console + 1;
++	do_unblank_screen(1);
++	return true;
+ }
+ 
+ /*
+@@ -3405,7 +3431,7 @@
+ 		goto quit;
+ 	}
+ 
+-	if (vc->vc_mode != KD_TEXT)
++	if (vc->vc_mode != KD_TEXT && !vt_oops_to_text(vc))
+ 		goto quit;
+ 
+ 	/* undraw cursor first */
+--- a/arch/m68k/kernel/traps.c
++++ b/arch/m68k/kernel/traps.c
+@@ -31,6 +31,8 @@
+ #include <linux/ptrace.h>
+ #include <linux/kallsyms.h>
+ #include <linux/extable.h>
++#include <linux/utsname.h>
++#include <linux/panic_notifier.h>
+ 
+ #include <asm/setup.h>
+ #include <asm/fpu.h>
+@@ -1129,17 +1131,53 @@
+ 		break;
+ 	}
+ 	force_sig_fault(sig, si_code, addr);
++}
++
++/*
++ * The kernel release and build ID ("#ID", the first word of uname -v) in
++ * every oops and panic report: m68k prints no "CPU: ... Not tainted"
++ * line (no dump_stack() without DEBUG_BUGVERBOSE), and the ID names the
++ * vmlinux that decodes the addresses on a photo of the screen.
++ */
++static void print_kernel_build(void)
++{
++	const char *v = init_utsname()->version;
++
++	pr_crit("Kernel %s %.*s\n", init_utsname()->release,
++		(int)strcspn(v, " "), v);
++}
++
++static int panic_print_kernel_build(struct notifier_block *nb,
++				    unsigned long event, void *msg)
++{
++	print_kernel_build();
++	return NOTIFY_DONE;
+ }
+ 
++static struct notifier_block panic_build_nb = {
++	.notifier_call = panic_print_kernel_build,
++};
++
++static int __init panic_build_init(void)
++{
++	atomic_notifier_chain_register(&panic_notifier_list, &panic_build_nb);
++	return 0;
++}
++early_initcall(panic_build_init);
++
+ void die_if_kernel (char *str, struct pt_regs *fp, int nr)
+ {
+ 	if (!(fp->sr & PS_S))
+ 		return;
+ 
+ 	console_verbose();
++	/* as other architectures do: oops_in_progress for the consoles */
++	bust_spinlocks(1);
+ 	pr_crit("%s: %08x\n", str, nr);
++	print_kernel_build();
+ 	show_registers(fp);
+ 	add_taint(TAINT_DIE, LOCKDEP_NOW_UNRELIABLE);
++	bust_spinlocks(0);
+ 	make_task_dead(SIGSEGV);
+ }
+ 
+--- a/arch/m68k/mm/fault.c
++++ b/arch/m68k/mm/fault.c
+@@ -44,11 +44,13 @@
+ 		 * Oops. The kernel tried to access some bad page. We'll have to
+ 		 * terminate things with extreme prejudice.
+ 		 */
++		bust_spinlocks(1);
+ 		if ((unsigned long)addr < PAGE_SIZE)
+ 			pr_alert("Unable to handle kernel NULL pointer dereference");
+ 		else
+ 			pr_alert("Unable to handle kernel access");
+ 		pr_cont(" at virtual address %p\n", addr);
++		bust_spinlocks(0);
+ 		die_if_kernel("Oops", regs, 0 /*error_code*/);
+ 		make_task_dead(SIGKILL);
+ 	}
