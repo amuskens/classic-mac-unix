@@ -81,6 +81,61 @@ during a test.
    - Open a desk menu over the Mac window while it draws. The menu must
      stay intact.
 
+## 68040 cache mode of the frame buffer
+
+This part checks the kernel parameter `m68k_fbcache=` ([desktop.md](desktop.md),
+"Cache mode of the frame buffer"). It asks whether the 68040's serialized,
+cache-inhibited mapping of video memory, rather than the copying itself,
+makes the visible window and a directly drawing Mac slow. QEMU ignores the
+68040 cache modes, so only the Quadra can answer it. One session of about
+three hours, one test at a time. Use the same conditions as above (the Wi-Fi
+state, the mouse kept still, no SSH during a test).
+
+Keep Penguin's current line as the way back. Make three boots that add one
+word each to the line: `m68k_fbcache=ser`, `m68k_fbcache=nonser` and
+`m68k_fbcache=wt`. In each boot:
+
+1. **Check** (2 min): `dmesg | grep 'macfb: frame buffer mapped'` names the
+   mode (`serialized`, `non-serialized`, `write-through`).
+2. **fbprobe once** (2 min). Over SSH as an administrator, freeze desk and
+   every Mac, run the probe twice, and let them go on:
+   `doas sh -c 'kill -STOP $(pidof desk macbox); fbprobe; fbprobe -M; kill -CONT $(pidof desk macbox)'`.
+   The second run also tries MOVE16. If the screen or the machine stops,
+   note it and reboot. Keep the output. The `video ns/lw`
+   column is the figure that matters. Compare the `read`, `read-hot` and
+   `sync-same` rows across the three boots. `read-hot` should fall well below
+   `read` only with `wt`.
+3. **Graphics, visible** (25 min). Speedometer 4.02 at 8 bits, its window
+   visible, Performance Rating with only Graphics checked, 5 runs. Record each
+   score and the median. During the second run, 2 s after Return, take
+   `deskstat -s 60` over SSH (or read steal-probe's lines). That gives desk's
+   share of the CPU.
+4. **CPU, visible** (15 min): 5 runs with only CPU checked, and the median.
+5. **Direct drawing** (15 min). Touch `/etc/desk/direct-fb`, restart desk,
+   and put Speedometer's Mac in its own Space (Control-Command-F). Check that
+   `direct drawing on` is in the Mac's log. Then run Graphics 3 times and
+   record the median.
+6. **Look at it** (5 min, with `wt` above all). Drag windows over the Mac and
+   over each other. Open desk's menus over a drawing Mac. Use the Finder
+   (open folders, drag a selection rectangle, rename an icon) and switch to
+   a VT and back (Control-Alt-F2, then F1). Watch for pixels that stay wrong
+   after the Mac or desk redraws them.
+
+| Mode | fbprobe read / read-hot / sync-same / blind (ns/lw) | Graphics visible (median of 5) | desk share | CPU visible (median of 5) | Graphics in a Space (median of 3) | Visual faults |
+|---|---|---|---|---|---|---|
+| ser | | | | | | |
+| nonser | | | | | | |
+| wt | | | | | | |
+
+**Decision.** Adopt the mode whose Graphics median beats `ser` by 5% or more
+with no visual fault and a CPU median that is not lower. Make it the default
+in Penguin's line (or in the kernel's built-in line) and say so in
+[quadra-speed.md](quadra-speed.md). If fbprobe gives the same ns per
+longword in all three modes, the bus mode is not the cost: record that and
+close the idea. If `wt` is faster but shows stale pixels, record where they
+appeared. They point at a writer that bypasses the cache (the kernel's
+console, or something not yet found).
+
 ## Results to record
 
 | Depth | A visible | B | C | D | A minimised |
@@ -98,3 +153,4 @@ Centris 610 record and 0.75 for the Quadra 700/900. Put the figures in
 
 `doas touch /etc/desk/no-display-share /etc/desk/no-write-only` gives
 main's behaviour from the next busy report (or the next start of desk).
+For the cache mode, boot with `m68k_fbcache=ser` or with no such word.
