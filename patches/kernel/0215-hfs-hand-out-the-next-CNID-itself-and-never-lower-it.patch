@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Mon, 28 Dec 2026 14:30:00 +0100
+Subject: [PATCH] hfs: hand out the volume's next CNID itself and never lower
+ it
+
+An HFS volume's drNxtCNID is the next catalog node ID to hand out, and
+it must stay above every ID in use: Mac OS gives its next new file or
+folder exactly that ID. Linux 6.18 keeps it in sbi->next_id, read from
+and written back to the MDB unchanged, but hfs_new_inode() takes
+atomic64_inc_return(), the value after the increment. A new file gets
+drNxtCNID + 1, and the MDB then stores that same ID as the next one.
+After any file or folder Linux creates, drNxtCNID equals the highest
+ID in use, and the next file Mac OS creates gets the ID of the file
+Linux made: two catalog records with one ID (Disk First Aid: bad
+catalog). Seen in QEMU on a card's Mac boot volume after
+copland-report wrote its two files: next 49, highest 49. The ID at
+drNxtCNID itself is never used. The old code was next_id++, which was
+right; the conversion to atomic64_t changed the meaning.
+
+hfs_cat_delete() also "corrected" the next ID after deleting the file
+with the ID just below it, to one more than the ID of the last file or
+folder record in the last leaf node. Catalog records are ordered by
+parent ID and name, not by CNID, so that is not the highest ID in use:
+seen in QEMU, 47 became 34 with IDs up to 46 still in use. Mac OS never
+lowers drNxtCNID, and file IDs and aliases may still name a deleted
+file, so a lower value is never needed.
+
+Take the ID with atomic64_fetch_inc(), so a new file gets drNxtCNID and
+the MDB stores the one after it, and remove the correction on delete.
+A volume already written by an unpatched kernel has its newest
+Linux-made file or folder at drNxtCNID; Linux writes a thread record
+for every file and folder, so hfs_new_inode() now skips an ID that has
+one (one catalog lookup per create, a warning when it skips) instead
+of failing with -EEXIST in hfs_cat_create(). IDs below 16 (reserved)
+are skipped too. An ID used only by a Mac OS file without a thread
+record, after the old delete correction lowered drNxtCNID, is not
+found that way; Disk First Aid repairs such a volume.
+
+This covers every Linux write to an HFS volume: copland-report's files
+on the Mac boot volume and macbox-prepare-disk deleting "Shutdown
+Check" on the MacBox disk.
+---
+diff --git a/fs/hfs/catalog.c b/fs/hfs/catalog.c
+--- a/fs/hfs/catalog.c
++++ b/fs/hfs/catalog.c
+@@ -250,123 +250,25 @@ int hfs_cat_find_brec(struct super_block *sb, u32 cnid,
+ 	return hfs_cat_validate_found_cnid(fd, cnid);
+ }
+ 
+-static inline
+-void hfs_set_next_unused_CNID(struct super_block *sb,
+-				u32 deleted_cnid, u32 found_cnid)
+-{
+-	if (found_cnid < HFS_FIRSTUSER_CNID) {
+-		atomic64_cmpxchg(&HFS_SB(sb)->next_id,
+-				 deleted_cnid + 1, HFS_FIRSTUSER_CNID);
+-	} else {
+-		atomic64_cmpxchg(&HFS_SB(sb)->next_id,
+-				 deleted_cnid + 1, found_cnid + 1);
+-	}
+-}
+-
+ /*
+- * hfs_correct_next_unused_CNID()
++ * hfs_cat_cnid_in_use()
+  *
+- * Correct the next unused CNID of Catalog Tree.
++ * 1 if the catalog holds a thread record for cnid, 0 if not, or an error.
+  */
+-static
+-int hfs_correct_next_unused_CNID(struct super_block *sb, u32 cnid)
++int hfs_cat_cnid_in_use(struct super_block *sb, u32 cnid)
+ {
+-	struct hfs_btree *cat_tree;
+-	struct hfs_bnode *node;
+-	s64 leaf_head;
+-	s64 leaf_tail;
+-	s64 node_id;
+-
+-	hfs_dbg("cnid %u, next_id %lld\n",
+-		cnid, atomic64_read(&HFS_SB(sb)->next_id));
+-
+-	if ((cnid + 1) < atomic64_read(&HFS_SB(sb)->next_id)) {
+-		/* next ID should be unchanged */
+-		return 0;
+-	}
+-
+-	cat_tree = HFS_SB(sb)->cat_tree;
+-	leaf_head = cat_tree->leaf_head;
+-	leaf_tail = cat_tree->leaf_tail;
+-
+-	if (leaf_head > leaf_tail) {
+-		pr_err("node is corrupted: leaf_head %lld, leaf_tail %lld\n",
+-			leaf_head, leaf_tail);
+-		return -ERANGE;
+-	}
+-
+-	node = hfs_bnode_find(cat_tree, leaf_tail);
+-	if (IS_ERR(node)) {
+-		pr_err("fail to find leaf node: node ID %lld\n",
+-			leaf_tail);
+-		return -ENOENT;
+-	}
+-
+-	node_id = leaf_tail;
+-
+-	do {
+-		int i;
+-
+-		if (node_id != leaf_tail) {
+-			node = hfs_bnode_find(cat_tree, node_id);
+-			if (IS_ERR(node))
+-				return -ENOENT;
+-		}
+-
+-		hfs_dbg("node %lld, leaf_tail %lld, leaf_head %lld\n",
+-			node_id, leaf_tail, leaf_head);
+-
+-		hfs_bnode_dump(node);
+-
+-		for (i = node->num_recs - 1; i >= 0; i--) {
+-			hfs_cat_rec rec;
+-			u16 off, len, keylen;
+-			int entryoffset;
+-			int entrylength;
+-			u32 found_cnid;
+-
+-			len = hfs_brec_lenoff(node, i, &off);
+-			keylen = hfs_brec_keylen(node, i);
+-			if (keylen == 0) {
+-				pr_err("fail to get the keylen: "
+-					"node_id %lld, record index %d\n",
+-					node_id, i);
+-				return -EINVAL;
+-			}
+-
+-			entryoffset = off + keylen;
+-			entrylength = len - keylen;
+-
+-			if (entrylength > sizeof(rec)) {
+-				pr_err("unexpected record length: "
+-					"entrylength %d\n",
+-					entrylength);
+-				return -EINVAL;
+-			}
+-
+-			hfs_bnode_read(node, &rec, entryoffset, entrylength);
+-
+-			if (rec.type == HFS_CDR_DIR) {
+-				found_cnid = be32_to_cpu(rec.dir.DirID);
+-				hfs_dbg("found_cnid %u\n", found_cnid);
+-				hfs_set_next_unused_CNID(sb, cnid, found_cnid);
+-				hfs_bnode_put(node);
+-				return 0;
+-			} else if (rec.type == HFS_CDR_FIL) {
+-				found_cnid = be32_to_cpu(rec.file.FlNum);
+-				hfs_dbg("found_cnid %u\n", found_cnid);
+-				hfs_set_next_unused_CNID(sb, cnid, found_cnid);
+-				hfs_bnode_put(node);
+-				return 0;
+-			}
+-		}
+-
+-		node_id = node->prev;
+-		hfs_bnode_put(node);
+-
+-	} while (node_id >= leaf_head);
++	struct hfs_find_data fd;
++	int res;
+ 
+-	return -ENOENT;
++	res = hfs_find_init(HFS_SB(sb)->cat_tree, &fd);
++	if (res)
++		return res;
++	hfs_cat_build_key(sb, fd.search_key, cnid, NULL);
++	res = hfs_brec_find(&fd);
++	hfs_find_exit(&fd);
++	if (!res)
++		return 1;
++	return res == -ENOENT ? 0 : res;
+ }
+ 
+ /*
+@@ -420,10 +322,10 @@ int hfs_cat_delete(u32 cnid, struct inode *dir, const struct qstr *str)
+ 	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+ 	mark_inode_dirty(dir);
+ 
+-	res = hfs_correct_next_unused_CNID(sb, cnid);
+-	if (res)
+-		goto out;
+-
++	/*
++	 * drNxtCNID is never lowered: Mac OS never reuses a CNID, and file
++	 * IDs and aliases may still name a deleted one.
++	 */
+ 	res = 0;
+ out:
+ 	hfs_find_exit(&fd);
+diff --git a/fs/hfs/hfs_fs.h b/fs/hfs/hfs_fs.h
+--- a/fs/hfs/hfs_fs.h
++++ b/fs/hfs/hfs_fs.h
+@@ -146,6 +146,7 @@ extern int hfs_cat_keycmp(const btree_key *key1, const btree_key *key2);
+ struct hfs_find_data;
+ extern int hfs_cat_find_brec(struct super_block *sb, u32 cnid,
+ 			     struct hfs_find_data *fd);
++extern int hfs_cat_cnid_in_use(struct super_block *sb, u32 cnid);
+ extern int hfs_cat_create(u32 cnid, struct inode *dir,
+ 			  const struct qstr *str, struct inode *inode);
+ extern int hfs_cat_delete(u32 cnid, struct inode *dir, const struct qstr *str);
+diff --git a/fs/hfs/inode.c b/fs/hfs/inode.c
+--- a/fs/hfs/inode.c
++++ b/fs/hfs/inode.c
+@@ -196,12 +196,31 @@ struct inode *hfs_new_inode(struct inode *dir, const struct qstr *name, umode_t
+ 
+ 	mutex_init(&HFS_I(inode)->extents_lock);
+ 	hfs_cat_build_key(sb, (btree_key *)&HFS_I(inode)->cat_key, dir->i_ino, name);
+-	next_id = atomic64_inc_return(&HFS_SB(sb)->next_id);
+-	if (next_id > U32_MAX) {
+-		atomic64_dec(&HFS_SB(sb)->next_id);
+-		pr_err("cannot create new inode: next CNID exceeds limit\n");
+-		goto out_discard;
++	/*
++	 * next_id is the MDB's drNxtCNID: the next ID to hand out, above
++	 * every ID in use. Take it, then step it on. Skip an ID that already
++	 * has a thread record: a volume written by a kernel that handed out
++	 * drNxtCNID + 1 and stored that as drNxtCNID has its newest file or
++	 * folder at drNxtCNID (Linux writes a thread for both).
++	 */
++	for (;;) {
++		next_id = atomic64_fetch_inc(&HFS_SB(sb)->next_id);
++		if (next_id > U32_MAX) {
++			atomic64_dec(&HFS_SB(sb)->next_id);
++			pr_err("cannot create new inode: next CNID exceeds limit\n");
++			err = -ERANGE;
++			goto out_discard;
++		}
++		if (next_id < HFS_FIRSTUSER_CNID)
++			continue;
++		err = hfs_cat_cnid_in_use(sb, (u32)next_id);
++		if (err < 0)
++			goto out_discard;
++		if (!err)
++			break;
++		pr_warn("CNID %lld is already in use, skipped\n", next_id);
+ 	}
++	err = -ERANGE;
+ 	inode->i_ino = (u32)next_id;
+ 	inode->i_mode = mode;
+ 	inode->i_uid = current_fsuid();

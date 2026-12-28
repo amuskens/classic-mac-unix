@@ -217,6 +217,13 @@ static void test_preflight(void)
     f = quadra(); f.alis = 0; n = ci_preflight(&f, c); OK(find(c, n, "Alias Manager")->level == CI_STOP);
     f = quadra(); f.mach = 999; n = ci_preflight(&f, c);
     OK(find(c, n, "Machine")->level == CI_INFO && strstr(find(c, n, "Machine")->text, "999"));
+    /* the full Linux bootinfo-mac.h table */
+    OK(strcmp(ci_machine_name(48), "Macintosh IIvx") == 0);
+    OK(strcmp(ci_machine_name(115), "PowerBook 150") == 0);
+    OK(strcmp(ci_machine_name(83), "Color Classic II (Performa 275)") == 0);
+    OK(ci_machine_name(10) == NULL && ci_machine_name(116) == NULL);
+    f = quadra(); f.mach = 62; n = ci_preflight(&f, c);
+    OK(strstr(find(c, n, "Machine")->text, "Performa 460 (LC III+, Performa 466/467) (type 62)") != NULL);
 
     f = quadra(); f.rom_size = 262144; f.romv = 0x0178; f.rom_first = 0x97221136UL; f.mach = 8;
     n = ci_preflight(&f, c);

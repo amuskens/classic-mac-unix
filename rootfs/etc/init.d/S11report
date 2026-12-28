@@ -1,0 +1,9 @@
+#!/bin/sh
+# "cardreport" on the kernel command line (docs/cards-runbook.md): after
+# S10cards' card report, write the whole hardware report too, into the
+# console user's ~/Mac and onto the Mac boot volume as "Copland Report",
+# which SimpleText opens after a restart into Mac OS (copland-report).
+grep -qw cardreport /proc/cmdline || exit 0
+[ -x /usr/bin/copland-report ] || exit 0
+/usr/bin/copland-report --boot 2>&1 | sed 's/^copland-report: /  report: /'
+exit 0

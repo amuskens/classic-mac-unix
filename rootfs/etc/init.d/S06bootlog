@@ -1,0 +1,22 @@
+#!/bin/sh
+# Save the kernel's boot messages before services add their own. The kernel
+# keeps only 16 KB of log (CONFIG_LOG_BUF_SHIFT=14), and copland-report and
+# testers need its first lines: the model ID, Penguin's memory size, the
+# memory chunks, the video mode. The previous boot's copy is kept as
+# dmesg.boot.0. Readable by everyone, as dmesg itself is.
+# Also one "boot" line in /var/log/boots.log; the shutdown script adds a
+# "shutdown" line, so two boots in a row show a boot that never shut down.
+# It runs after S05machine: a card's first boot clears /var/log there (logs
+# from wherever the image was made), and that is the boot a tester's first
+# report is about. Nothing before it adds kernel messages.
+[ -w /var/log ] || exit 0
+umask 022
+[ ! -f /var/log/dmesg.boot ] || mv -f /var/log/dmesg.boot /var/log/dmesg.boot.0
+dmesg > /var/log/dmesg.boot 2>/dev/null
+bt=$(sed -n 's/^btime //p' /proc/stat)
+echo "boot     $(date -u -d "@$bt" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) UTC  $(cat /etc/copland/build 2>/dev/null)" >> /var/log/boots.log
+# Keep it short
+if [ "$(wc -l < /var/log/boots.log)" -gt 60 ]; then
+    tail -40 /var/log/boots.log > /var/log/boots.log.new && mv -f /var/log/boots.log.new /var/log/boots.log
+fi
+exit 0

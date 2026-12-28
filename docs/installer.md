@@ -19,7 +19,7 @@ Built (`tools/installer`, `tools/installer/build.sh`, output
 - Welcome, Check, Mac ROM and Disks screens in one window; Save Report, Save
   ROM (Standard File, read back and compared), Choose File (classifies a ROM
   file); unattended mode.
-- The rules in `core.c`, tested on the host by `test_core.c` (217 checks):
+- The rules in `core.c`, tested on the host by `test_core.c` (222 checks):
   pre-flight levels, ROM classes, the sampled blank test, the Copland map, the
   marker block and its rule, CRC-32.
 - `scsi.h` declares `SCSIGet`, `SCSISelect`, `SCSICmd`, `SCSIRead` and
@@ -40,7 +40,7 @@ Run, with files already on the development computer and nothing downloaded:
 
 | where | what was seen |
 |---|---|
-| Host | `test_core`: 217 checks, 0 failed; also clean with the address and undefined-behaviour sanitizers |
+| Host | `test_core`: 222 checks, 0 failed; also clean with the address and undefined-behaviour sanitizers |
 | QEMU q800, `images/quadra.rom`, System 7.5.3, 64 MB, 32-bit (`tools/installer/qemu-test.py`, unattended) | 68040, FPU, 32-bit on, 7.5.3, class A. `Mac ROM` written by the app is byte for byte `images/quadra.rom`. Seven SCSI IDs, one verdict each: startup disk in use; 600 MB blank eligible; 24 MB blank too small; bare HFS volume, PC partition table refused; a complete Copland disk "Reinstall or Remove only"; a marker disk "unfinished Copland installation". The six prepared images were not written (`qemu-img compare`, and no cluster allocated in their overlays) |
 | The same, driven by keys through the QEMU monitor | Welcome, Check, Mac ROM, Save ROM dialog, Disks, scrolling with the Down key, Save Report dialog. Both files were written where Standard File pointed, the ROM file equal to the ROM |
 | Snow SE/30, 8 MB, System 7.0.1 (`tools/installer/snow-test.py`, unattended) | 68030, 68882, `'addr'` 0: Stop "install MODE32"; ROM 256 KB, `'romv'` `0178`, first long `97221136`: class D, no copy offered. ID 0 in use, 600 MB blank eligible, 24 MB blank too small, Copland disk recognised, IDs 3, 4 and 6 empty. Two floppy drives (driver `-5`) did not count as unmatched drives. The scan took 14 emulated seconds. The three images were unchanged afterwards (`cmp`) |
@@ -460,7 +460,7 @@ Macintosh and must be checked on the test machines.
 | System version | `gestaltSystemVersion` `'sysv'` | BCD, `0x0753` = 7.5.3 | under `0x0700`: stop. `0x0753`: pass and source 1 is offered. Other 7.x or 8.x: pass, source 1 is not offered |
 | File Manager | `gestaltFSAttr` `'fs  '` | bit 1 = FSSpec calls | clear: stop |
 | Alias Manager | `gestaltAliasMgrAttr` `'alis'` | bit 0 = present | clear: stop (Penguin's settings use aliases) |
-| Machine | `gestaltMachineType` `'mach'` | 7 IIx, 8 IIcx, 9 SE/30, 11 IIci, 37 LC II, 52 Centris 610, 53 Quadra 610 | information; chooses the wording of the ROM screen. Unknown values are shown as numbers, never a stop |
+| Machine | `gestaltMachineType` `'mach'` | the numbers Linux takes from Penguin as its model ID: 7 IIx, 8 IIcx, 9 SE/30, 11 IIci, 37 LC II, 48 IIvx, 53 Quadra 610 and the rest of Linux's `bootinfo-mac.h` table (`ci_machine_name`) | information; chooses the wording of the ROM screen. Unknown values are shown as numbers, never a stop |
 | ROM | `gestaltROMSize` `'rom '`, `gestaltROMVersion` `'romv'`, first long at `LMGetROMBase()` | size in bytes; `0x067C` = 32-bit-clean family, `0x0178` = Mac II family [repo: `rom_patches.h:25-31`] | see ROM handling |
 | Free disk | `PBHGetVInfoSync` on the chosen Mac volume | free bytes | less than kernel + Penguin + ROM + 1 MB (about 7 MB): stop, offer another volume |
 | Free memory for Penguin | `TempFreeMem()` | bytes | less than Penguin's 2 MB minimum partition plus the kernel [measured: SIZE resource 6 MB preferred, 2 MB minimum]: warning with "quit other applications or start with extensions off" |

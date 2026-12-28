@@ -61,6 +61,8 @@ for p in deskindex deskbench deskclock deskterm desktext deskweb desk; do
     while [ $i -lt 30 ] && pidof $p > /dev/null; do usleep 100000; i=$((i + 1)); done
     pids=$(pidof $p) && kill -KILL $pids 2>/dev/null
 done
+# Linux got this far: copland-report shows it beside S06bootlog's boot line
+[ -w /var/log ] && echo "shutdown $(date -u '+%Y-%m-%d %H:%M:%S') UTC" >> /var/log/boots.log
 sync
 if awk '$2 == "/" && $1 ~ /^\/dev\// && $4 ~ /^rw/ { f = 1 } END { exit !f }' /proc/mounts; then
     if mount -o remount,ro /; then
