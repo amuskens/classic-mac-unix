@@ -91,11 +91,13 @@ cd /work/linux-6.18.68
 cp .config "$scratch/config"
 mkdir "$scratch/kvm"
 cp --parents arch/powerpc/include/asm/kvm_book3s.h arch/powerpc/kvm/book3s.h \
-    arch/powerpc/kvm/{book3s,book3s_emulate,emulate,book3s_pr,book3s_32_mmu,book3s_32_mmu_host,book3s_mmu_hpte}.c \
+    arch/powerpc/include/asm/kvm_host.h arch/powerpc/include/uapi/asm/kvm.h \
+    arch/powerpc/kvm/{book3s,book3s_emulate,emulate,book3s_pr,book3s_32_mmu,book3s_32_mmu_host,book3s_mmu_hpte,powerpc}.c \
     "$scratch/kvm/"
 patch -p1 --batch --forward < "$src/book3s-pending.patch"
 patch -p1 --batch --forward < "$src/kvm-classic-guest.patch"
 patch -p1 --batch --forward < "$src/kvm-pr-fewer-exits.patch"
+patch -p1 --batch --forward < "$src/kvm-pr-magic-page.patch"
 if [ "${G4_PCI_PT:-0}" = 1 ]; then
     mkdir "$scratch/pci"
     cp drivers/pci/Kconfig drivers/pci/Makefile "$scratch/pci/"
@@ -142,3 +144,4 @@ timeout 300 /work/build-arm/qemu-system-ppc -L "$lab/classic" \
     -append console=ttyS0,38400 -nic none -display none -serial stdio -monitor none \
     >probe.log 2>&1
 grep 'KVM PASS' probe.log
+grep 'MAGIC PASS' probe.log

@@ -1,4 +1,13 @@
-/* PPC32 Book3S smoke test. Each guest reports through one write to unmapped MMIO. */
+/*
+ * PPC32 Book3S smoke test. Each guest reports through one write to unmapped MMIO.
+ *
+ * kvm-smoke runs the core cases and then the magic page cases. It prints
+ * KVM PASS or KVM FAIL for the core cases and MAGIC PASS or MAGIC FAIL for
+ * the magic page ones, and exits 1 if a core case failed, 2 if only a
+ * magic page case failed, and 0 if all passed. kvm-smoke --core and
+ * kvm-smoke --magic run one group.
+ */
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/kvm.h>
 #include <signal.h>
@@ -304,6 +313,44 @@ static int read_stats(int fd, uint64_t *value)
     return 0;
 }
 
+/*
+ * The KVM PR magic page that the host sets (kvm-pr-magic-page.patch). The
+ * toolchain's headers do not have these ids.
+ */
+#define KVM_REG_PPC_MAGIC_PAGE (KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf00)
+#define KVM_REG_PPC_MAGIC_PATCH(n) (KVM_REG_PPC | KVM_REG_SIZE_U64 | (0xf01 + (n)))
+#define MAGIC_ENABLE 0x1
+#define MAGIC_ACTIVE 0x2
+#define MAGIC_PATCH 0x4
+#define MAGIC_ACTIVATES 0x1
+#define MAGIC_PAGE 0xffffc000u
+#define MAGIC_ON (MAGIC_PAGE | MAGIC_ENABLE | MAGIC_ACTIVE)
+
+static int set_reg(int cpu, uint64_t id, uint64_t value)
+{
+    struct kvm_one_reg reg = { .id = id, .addr = (uintptr_t)&value };
+    return ioctl(cpu, KVM_SET_ONE_REG, &reg);
+}
+
+static int get_reg(int cpu, uint64_t id, uint64_t *value)
+{
+    struct kvm_one_reg reg = { .id = id, .addr = (uintptr_t)value };
+    return ioctl(cpu, KVM_GET_ONE_REG, &reg);
+}
+
+/* The magic page the next guest() or mmu_run() sets, or 0 for none. */
+static uint64_t magic_setting;
+
+static int set_magic(int cpu)
+{
+    if (!magic_setting) return 0;
+    if (set_reg(cpu, KVM_REG_PPC_MAGIC_PAGE, magic_setting) < 0) {
+        perror("  KVM_REG_PPC_MAGIC_PAGE");
+        return -1;
+    }
+    return 0;
+}
+
 static int mmu_run(int test, uint32_t iterations, uint64_t *stats)
 {
     int kvm, vm, cpu, size, statfd, rc;
@@ -349,6 +396,7 @@ static int mmu_run(int test, uint32_t iterations, uint64_t *stats)
     };
     CHECK(ioctl(vm, KVM_SET_USER_MEMORY_REGION, &slot));
     CHECK(cpu = ioctl(vm, KVM_CREATE_VCPU, 0));
+    CHECK(set_magic(cpu));
     CHECK(size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
     CHECK(statfd = ioctl(cpu, KVM_GET_STATS_FD, NULL));
     struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
@@ -442,6 +490,7 @@ static int guest(const char *name, const uint32_t *code, size_t words,
     };
     CHECK(ioctl(vm, KVM_SET_USER_MEMORY_REGION, &slot));
     CHECK(cpu = ioctl(vm, KVM_CREATE_VCPU, 0));
+    CHECK(set_magic(cpu));
     CHECK(size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
     struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
     if (run == MAP_FAILED) return 1;
@@ -473,10 +522,482 @@ static int guest(const char *name, const uint32_t *code, size_t words,
     return !ok;
 }
 
+/*
+ * The magic page guest runs from 0x1000 with r3 = iterations and r4 = test,
+ * in a 512 KB VM with the page at MAGIC_PAGE (0xffffc000, where lwz rD,d(0)
+ * reaches it with d = 0xc000 + the field's offset). IBAT0 maps the code
+ * and DBAT0 all of RAM one to one, and SR15 holds VSID 0x10f. Nothing is
+ * mapped at the page's address, so a load from it that the page does not
+ * catch exits to user space, which returns MMIO_WORD. A store to 0x100004
+ * stops the guest so that the host can act, and the guest reports
+ * 0x600d0000 | test, or 0x0bad0000 | check at 0x100000.
+ */
+#define MP(off) "-0x4000+" #off
+#define MEXPECT(reg, value, id) \
+    "lis 15," #value "@h\n ori 15,15," #value "@l\n li 9," #id "\n" \
+    " cmpw " #reg ",15\n bne .Lx_fail\n"
+/* A field read through the page equals the trapped mfspr and the value set. */
+#define CMPF(spr, off, reg, id) \
+    "mfspr 14," #spr "\n lwz 15," MP(off) "(0)\n li 9," #id "\n" \
+    " cmpw 14,15\n bne .Lx_fail\n cmpw 15," #reg "\n bne .Lx_fail\n"
+/* A new value stored through the page is what the trapped mfspr returns. */
+#define STF(spr, off, reg, id) \
+    "addi " #reg "," #reg ",0x10\n stw " #reg "," MP(off) "(0)\n" \
+    " mfspr 14," #spr "\n li 9," #id "\n cmpw 14," #reg "\n bne .Lx_fail\n"
+#define MMIO_WORD 0x4d4d494fu /* "MMIO" */
+extern const uint32_t magic_guest[], magic_guest_sc[], magic_guest_end[];
+__asm__(
+    "	.pushsection .text\n	.balign 4\n	.globl magic_guest, magic_guest_sc, magic_guest_end\n"
+    "magic_guest:\n"
+    "	li 5,2\n mtspr 529,5\n li 5,3\n mtspr 528,5\n"   /* IBAT0 128 KB */
+    "	li 5,2\n mtspr 537,5\n li 5,0xf\n mtspr 536,5\n" /* DBAT0 512 KB */
+    "	lis 5,1\n mtspr 25,5\n"                          /* SDR1: 64 KB at 0x10000 */
+    "	li 5,0x10f\n mtsr 15,5\n"
+    "	li 22,0x1000\n li 21,0x1030\n li 20,0x1020\n li 23,0x1010\n" /* none, IR|DR, IR, DR */
+    "	li 26,0\n mr 25,4\n mtctr 3\n"
+    "	cmpwi 4,1\n beq .Lx_match\n cmpwi 4,12\n beq .Lx_match\n"
+    "	cmpwi 4,13\n beq .Lx_bat\n cmpwi 4,7\n beq .Lx_off\n"
+    "	cmpwi 4,8\n beq .Lx_hc\n cmpwi 4,14\n beq .Lx_hc\n"
+    "	li 9,0\n b .Lx_fail\n"
+    /*
+     * Values set through trapped mtspr read back through the page in real
+     * and translated mode, values stored through the page read back with
+     * trapped mfspr, then a loop of page loads and stores alone.
+     */
+    ".Lx_match:\n"
+    "	lis 5,0x1111\n ori 5,5,1\n mtspr 272,5\n lis 6,0x2222\n ori 6,6,2\n mtspr 273,6\n"
+    "	lis 7,0x3333\n ori 7,7,3\n mtspr 274,7\n lis 8,0x4444\n ori 8,8,4\n mtspr 275,8\n"
+    "	lis 10,0x5555\n ori 10,10,5\n mtspr 26,10\n lis 11,0x6666\n ori 11,11,6\n mtspr 27,11\n"
+    "	lis 12,0x7777\n ori 12,12,7\n mtspr 19,12\n lis 13,0x0888\n ori 13,13,8\n mtspr 18,13\n"
+    "	li 26,0x100\n bl .Lx_cmp\n"
+    "	mtmsr 21\n li 26,0x200\n bl .Lx_cmp\n li 26,0x300\n bl .Lx_store\n mtmsr 22\n"
+    "	li 26,0x400\n bl .Lx_cmp\n li 26,0x500\n bl .Lx_store\n li 26,0x600\n bl .Lx_cmp\n"
+    ".Lxm_loop:\n"
+    "	lwz 14," MP(0x24) "(0)\n stw 14," MP(0x24) "(0)\n lwz 14," MP(0x2c) "(0)\n stw 14," MP(0x2c) "(0)\n"
+    "	lwz 14," MP(0x34) "(0)\n stw 14," MP(0x34) "(0)\n lwz 14," MP(0x3c) "(0)\n stw 14," MP(0x3c) "(0)\n"
+    "	lwz 14," MP(0x44) "(0)\n stw 14," MP(0x44) "(0)\n lwz 14," MP(0x4c) "(0)\n stw 14," MP(0x4c) "(0)\n"
+    "	lwz 14," MP(0x54) "(0)\n stw 14," MP(0x54) "(0)\n lwz 14," MP(0x60) "(0)\n stw 14," MP(0x60) "(0)\n"
+    "	lwz 14," MP(0x5c) "(0)\n"
+    "	bdnz .Lxm_loop\n"
+    "	li 26,0x700\n bl .Lx_cmp\n b .Lx_pass\n"
+    ".Lx_cmp:\n"
+    CMPF(272, 0x24, 5, 1) CMPF(273, 0x2c, 6, 2) CMPF(274, 0x34, 7, 3) CMPF(275, 0x3c, 8, 4)
+    CMPF(26, 0x44, 10, 5) CMPF(27, 0x4c, 11, 6) CMPF(19, 0x54, 12, 7) CMPF(18, 0x60, 13, 8)
+    "	mfmsr 14\n lwz 15," MP(0x5c) "(0)\n li 9,9\n cmpw 14,15\n bne .Lx_fail\n"
+    "	blr\n"
+    ".Lx_store:\n"
+    STF(272, 0x24, 5, 11) STF(273, 0x2c, 6, 12) STF(274, 0x34, 7, 13) STF(275, 0x3c, 8, 14)
+    STF(26, 0x44, 10, 15) STF(27, 0x4c, 11, 16) STF(19, 0x54, 12, 17) STF(18, 0x60, 13, 18)
+    "	blr\n"
+    /*
+     * DBAT1 maps 0xfffe0000-0xffffffff, which holds the page, to RAM. The
+     * page wins over the BAT, also after the BAT is rewritten as the
+     * nanokernel does on an address space switch.
+     */
+    ".Lx_bat:\n"
+    "	lis 5,0x1111\n ori 5,5,13\n mtspr 272,5\n"
+    "	lis 6,4\n ori 6,6,2\n mtspr 539,6\n lis 6,0xfffe\n ori 6,6,2\n mtspr 538,6\n"
+    "	mtmsr 21\n"
+    "	lis 6,0xfffe\n lwz 14,0(6)\n" MEXPECT(14, 0xba7e0000, 41)
+    "	lwz 14," MP(0x24) "(0)\n li 9,42\n cmpw 14,5\n bne .Lx_fail\n"
+    "	li 6,0\n mtspr 538,6\n lis 6,6\n ori 6,6,2\n mtspr 539,6\n"
+    "	lis 6,0xfffe\n ori 6,6,2\n mtspr 538,6\n"         /* DBAT1 -> 0x60000 */
+    "	lis 6,0xfffe\n lwz 14,0(6)\n" MEXPECT(14, 0xba7e0001, 43)
+    "	lwz 14," MP(0x24) "(0)\n li 9,44\n cmpw 14,5\n bne .Lx_fail\n"
+    "	mtmsr 22\n lwz 14," MP(0x24) "(0)\n li 9,45\n cmpw 14,5\n bne .Lx_fail\n"
+    "	b .Lx_pass\n"
+    /* The host turns the page off at the sync. */
+    ".Lx_off:\n"
+    "	lis 5,0x1111\n ori 5,5,7\n mtspr 272,5\n"
+    "	lwz 14," MP(0x24) "(0)\n li 9,71\n cmpw 14,5\n bne .Lx_fail\n"
+    "	li 7,7\n bl .Lx_sync\n"
+    "	lwz 14," MP(0x24) "(0)\n" MEXPECT(14, 0x4d4d494f, 72)
+    "	b .Lx_pass\n"
+    /*
+     * KVM_HC_PPC_MAP_MAGIC_PAGE (KVM vendor 42, call 4) for 0x30000, with and
+     * without a host page. Test 14 shows that the call itself works.
+     */
+    ".Lx_hc:\n"
+    "	lis 5,0x1111\n ori 5,5,8\n mtspr 272,5\n"
+    "	lis 0,0x4b56\n ori 0,0,0x4d21\n lis 11,0x2a\n ori 11,11,4\n lis 3,3\n lis 4,3\n sc\n"
+    "	cmpwi 25,14\n beq .Lxh_open\n"
+    MEXPECT(3, 12, 81)                                   /* EV_UNIMPLEMENTED */
+    "	lwz 14," MP(0x24) "(0)\n li 9,82\n cmpw 14,5\n bne .Lx_fail\n"
+    "	lis 6,3\n lwz 14,0x24(6)\n" MEXPECT(14, 0x5e5e3024, 83)
+    "	b .Lx_pass\n"
+    ".Lxh_open:\n"
+    MEXPECT(3, 0, 84)                                    /* EV_SUCCESS */
+    "	lis 6,3\n lwz 14,0x24(6)\n li 9,85\n cmpw 14,5\n bne .Lx_fail\n"
+    "	lwz 14," MP(0x24) "(0)\n" MEXPECT(14, 0x4d4d494f, 86)
+    "	b .Lx_pass\n"
+    ".Lx_sync:\n"
+    "	lis 15,0x10\n stw 7,4(15)\n blr\n"
+    ".Lx_pass:\n"
+    "	mtmsr 22\n lis 15,0x10\n oris 7,25,0x600d\n stw 7,0(15)\n b .\n"
+    ".Lx_fail:\n"
+    "	mtmsr 22\n or 9,9,26\n lis 15,0x10\n oris 9,9,0x0bad\n stw 9,0(15)\n b .\n"
+    "magic_guest_sc:\n"
+    "	mtlr 12\n blr\n"
+    "magic_guest_end:\n"
+    "	.popsection\n"
+);
+
+#define MAGIC_RAM 0x80000
+static const char *const magic_stat_names[] = {
+    "sum_exits", "emulated_inst_exits", "pf_storage", "mmio_exits", "magic_patches"
+};
+#define MSTATS COUNT(magic_stat_names)
+#define NO_STAT UINT64_MAX
+
+struct mvm {
+    int kvm, vm, cpu, statfd, size;
+    uint32_t *ram;
+    struct kvm_run *run;
+    unsigned mmio_reads; /* loads of the page's address that reached user space */
+    uint32_t result;     /* what the guest reported */
+};
+
+static uint32_t at(const uint32_t *label)
+{
+    return 0x1000 + 4 * (uint32_t)(label - magic_guest);
+}
+
+static uint32_t be32(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+}
+
+/* Read one counter, or NO_STAT if this kernel does not have it. */
+static uint64_t read_stat(int fd, const char *name)
+{
+    struct kvm_stats_header h;
+    uint64_t value = NO_STAT;
+    if (pread(fd, &h, sizeof h, 0) != sizeof h) return NO_STAT;
+    size_t size = sizeof(struct kvm_stats_desc) + h.name_size;
+    char *descs = malloc(size * h.num_desc);
+    if (descs && pread(fd, descs, size * h.num_desc, h.desc_offset) ==
+                     (ssize_t)(size * h.num_desc))
+        for (uint32_t i = 0; i < h.num_desc; i++) {
+            struct kvm_stats_desc *d = (void *)(descs + i * size);
+            if (!strcmp(d->name, name) &&
+                pread(fd, &value, sizeof value, h.data_offset + d->offset) != sizeof value)
+                value = NO_STAT;
+        }
+    free(descs);
+    return value;
+}
+
+static void mvm_close(struct mvm *m)
+{
+    if (m->run) munmap(m->run, m->size);
+    if (m->ram) munmap(m->ram, MAGIC_RAM);
+    if (m->statfd >= 0) close(m->statfd);
+    if (m->cpu >= 0) close(m->cpu);
+    if (m->vm >= 0) close(m->vm);
+    if (m->kvm >= 0) close(m->kvm);
+}
+
+static int mvm_open(struct mvm *m, int test, uint32_t iterations)
+{
+    memset(m, 0, sizeof *m);
+    m->kvm = m->vm = m->cpu = m->statfd = -1;
+    CHECK(m->kvm = open("/dev/kvm", O_RDWR));
+    CHECK(m->vm = ioctl(m->kvm, KVM_CREATE_VM, 0));
+    uint32_t *ram = mmap(NULL, MAGIC_RAM, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ram == MAP_FAILED) return 1;
+    m->ram = ram;
+    for (uint32_t v = 0x300; v <= 0x900; v += 0x100) {
+        uint32_t *p = ram + v / 4;
+        p[0] = 0x3c800010; /* lis r4,0x10 */
+        p[1] = 0x38600000 | v; /* li r3,vector */
+        p[2] = 0x90640000; /* stw r3,0(r4) */
+        p[3] = 0x48000000; /* b . */
+    }
+    /* The code ends below 0x7000, where test 10 puts the page. */
+    if ((magic_guest_end - magic_guest) * 4 > 0x6000) return 1;
+    memcpy(ram + 0x1000 / 4, magic_guest, (magic_guest_end - magic_guest) * 4);
+    ram[0xc00 / 4] = 0x48000002 | at(magic_guest_sc);
+    /* Pages that hold their own address, where a load must not land. */
+    for (uint32_t i = 0; i < 0x400; i++) {
+        ram[0x3c000 / 4 + i] = 0x5e5e0000 | i * 4; /* the PTE's page */
+        ram[0x5c000 / 4 + i] = 0x5e5e1000 | i * 4; /* the BAT's, then */
+        ram[0x7c000 / 4 + i] = 0x5e5e2000 | i * 4; /*   the new BAT's */
+        ram[0x30000 / 4 + i] = 0x5e5e3000 | i * 4; /* the hypercall's */
+    }
+    ram[0x40000 / 4] = 0xba7e0000;
+    ram[0x60000 / 4] = 0xba7e0001;
+    __builtin___clear_cache((char *)ram, (char *)ram + MAGIC_RAM);
+    struct kvm_userspace_memory_region slot = {
+        .memory_size = MAGIC_RAM, .userspace_addr = (uintptr_t)ram
+    };
+    CHECK(ioctl(m->vm, KVM_SET_USER_MEMORY_REGION, &slot));
+    CHECK(m->cpu = ioctl(m->vm, KVM_CREATE_VCPU, 0));
+    CHECK(m->size = ioctl(m->kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
+    CHECK(m->statfd = ioctl(m->cpu, KVM_GET_STATS_FD, NULL));
+    m->run = mmap(NULL, m->size, PROT_READ | PROT_WRITE, MAP_SHARED, m->cpu, 0);
+    if (m->run == MAP_FAILED) {
+        m->run = NULL;
+        return 1;
+    }
+    struct kvm_regs regs;
+    CHECK(ioctl(m->cpu, KVM_GET_REGS, &regs));
+    regs.pc = 0x1000;
+    regs.msr = 0x1000; /* MSR_ME */
+    regs.gpr[1] = 0x8000;
+    regs.gpr[3] = iterations;
+    regs.gpr[4] = test;
+    CHECK(ioctl(m->cpu, KVM_SET_REGS, &regs));
+    return 0;
+}
+
+/* Run to the guest's report. sync is called for each store to 0x100004. */
+static int mvm_go(struct mvm *m, int (*sync)(struct mvm *, uint32_t))
+{
+    struct kvm_run *run = m->run;
+    for (;;) {
+        alarm(120); /* nested under TCG every exit is slow */
+        int rc = ioctl(m->cpu, KVM_RUN, 0);
+        alarm(0);
+        if (rc < 0) {
+            printf("  KVM_RUN: %s\n", strerror(errno));
+            return 1;
+        }
+        if (run->exit_reason != KVM_EXIT_MMIO || run->mmio.len != 4) {
+            printf("  unexpected exit %u\n", run->exit_reason);
+            return 1;
+        }
+        uint64_t addr = run->mmio.phys_addr;
+        uint32_t data = be32(run->mmio.data);
+        if (run->mmio.is_write && addr == 0x100000) {
+            m->result = data;
+            return 0;
+        }
+        if (run->mmio.is_write && addr == 0x100004) {
+            if (!sync || sync(m, data)) {
+                printf("  sync %#x failed\n", (unsigned)data);
+                return 1;
+            }
+        } else if (!run->mmio.is_write && (addr & ~0xfffull) == MAGIC_PAGE) {
+            m->mmio_reads++;
+            for (int i = 0; i < 4; i++)
+                run->mmio.data[i] = (uint8_t)(MMIO_WORD >> (24 - 8 * i));
+        } else {
+            printf("  unexpected MMIO %s at %#llx\n", run->mmio.is_write ? "store" : "load",
+                   (unsigned long long)addr);
+            return 1;
+        }
+    }
+}
+
+/* Check the report, and print where the guest stopped if it is wrong. */
+static int mvm_expect(struct mvm *m, uint32_t expect)
+{
+    if (m->result == expect) return 0;
+    struct kvm_regs regs;
+    ioctl(m->cpu, KVM_GET_REGS, &regs);
+    printf("  guest reported %#x, expected %#x, at pc %#llx: r9 %#llx, r14 %#llx, r15 %#llx\n",
+           (unsigned)m->result, (unsigned)expect, (unsigned long long)regs.pc,
+           (unsigned long long)regs.gpr[9], (unsigned long long)regs.gpr[14],
+           (unsigned long long)regs.gpr[15]);
+    return 1;
+}
+
+static int mvm_stats(struct mvm *m, uint64_t *stats)
+{
+    for (size_t n = 0; n < MSTATS; n++)
+        stats[n] = read_stat(m->statfd, magic_stat_names[n]);
+    return stats[0] == NO_STAT || stats[1] == NO_STAT;
+}
+
+/* Fail with a message unless cond holds. */
+static int need(int cond, const char *what)
+{
+    if (!cond) printf("  %s\n", what);
+    return !cond;
+}
+
+static int magic_get(struct mvm *m, uint64_t *value)
+{
+    if (get_reg(m->cpu, KVM_REG_PPC_MAGIC_PAGE, value) == 0) return 0;
+    perror("  get KVM_REG_PPC_MAGIC_PAGE");
+    return 1;
+}
+
+/*
+ * Run a magic page test. FEW and MORE iterations give the exits one more
+ * iteration costs; a test run once prints its exits in all.
+ */
+enum { M_FEW = 16, M_MORE = 16 + 512 };
+static int magic_case(const char *name, int (*fn)(int, uint32_t, uint64_t *), int test,
+                      int per_iteration, int stat, double most)
+{
+    uint64_t few[MSTATS], more[MSTATS];
+    int rc = per_iteration ? fn(test, M_FEW, few) || fn(test, M_MORE, more)
+                           : fn(test, 1, more);
+    double cost = 0;
+    if (!rc && per_iteration && stat >= 0) {
+        cost = (double)(int64_t)(more[stat] - few[stat]) / (M_MORE - M_FEW);
+        if (cost > most) {
+            printf("  %s per iteration %.2f, more than %.2f\n", magic_stat_names[stat], cost, most);
+            rc = 1;
+        }
+    }
+    printf("%s: %s\n", name, rc ? "FAILED" : "ok");
+    if (rc) return 1;
+    printf(per_iteration ? "  per iteration:" : "  in all:");
+    for (size_t n = 0; n < MSTATS; n++) {
+        if (more[n] == NO_STAT) continue;
+        if (per_iteration)
+            printf(" %s %.2f", magic_stat_names[n],
+                   (double)(int64_t)(more[n] - few[n]) / (M_MORE - M_FEW));
+        else
+            printf(" %s %llu", magic_stat_names[n], (unsigned long long)more[n]);
+    }
+    putchar('\n');
+    return 0;
+}
+
+/* Tests 1 (with a guest PTE for the page's address) and 12 (with none). */
+static int magic_match(int test, uint32_t n, uint64_t *stats)
+{
+    struct mvm m;
+    int rc = mvm_open(&m, test, n);
+    if (!rc && test == 1) map_page(m.ram, 0x10f, MAGIC_PAGE, 0x3c000);
+    if (!rc) rc = set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, MAGIC_ON) < 0;
+    if (!rc) rc = mvm_go(&m, NULL) || mvm_expect(&m, 0x600d0000 | test) ||
+                  need(m.mmio_reads == 0, "a page load reached user space");
+    if (!rc) rc = mvm_stats(&m, stats);
+    mvm_close(&m);
+    return rc;
+}
+
+static int sync_off(struct mvm *m, uint32_t code)
+{
+    return code != 7 || set_reg(m->cpu, KVM_REG_PPC_MAGIC_PAGE, 0) < 0;
+}
+
+/* Tests 13 (a guest BAT over the page) and 7 (turned off at the sync). */
+static int magic_simple(int test, uint32_t n, uint64_t *stats)
+{
+    struct mvm m;
+    uint64_t value = 0;
+    int rc = mvm_open(&m, test, n);
+    if (!rc) rc = set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, MAGIC_ON) < 0;
+    if (!rc) rc = mvm_go(&m, sync_off) || mvm_expect(&m, 0x600d0000 | test);
+    if (!rc && test == 7)
+        rc = need(m.mmio_reads == 1, "the load after the page was off did not reach user space") ||
+             magic_get(&m, &value) || need(value == 0, "the page is still set");
+    if (!rc && test != 7) rc = need(m.mmio_reads == 0, "a page load reached user space");
+    if (!rc) rc = mvm_stats(&m, stats);
+    mvm_close(&m);
+    return rc;
+}
+
+/* Tests 8 (the host set the page) and 14 (it did not). */
+static int magic_hypercall(int test, uint32_t n, uint64_t *stats)
+{
+    struct mvm m;
+    uint64_t value = 1;
+    int rc = mvm_open(&m, test, n);
+    if (!rc && test == 8) rc = set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, MAGIC_ON) < 0;
+    if (!rc) rc = mvm_go(&m, NULL) || mvm_expect(&m, 0x600d0000 | test) ||
+                  magic_get(&m, &value) ||
+                  need(value == (test == 8 ? MAGIC_ON : 0), "the host page changed") ||
+                  need(m.mmio_reads == (test == 8 ? 0u : 1u), "wrong loads reached user space");
+    if (!rc) rc = mvm_stats(&m, stats);
+    mvm_close(&m);
+    return rc;
+}
+
+/* The kernel takes valid values and refuses the others. */
+static int magic_interface(void)
+{
+    struct mvm m;
+    uint64_t value;
+    static const struct { uint64_t id, value; int ok; } sets[] = {
+        { KVM_REG_PPC_MAGIC_PAGE, MAGIC_PAGE | MAGIC_ENABLE | 0x8, 0 }, /* unknown flag */
+        { KVM_REG_PPC_MAGIC_PAGE, MAGIC_PAGE, 0 },                      /* not enabled */
+        { KVM_REG_PPC_MAGIC_PAGE, MAGIC_PAGE | MAGIC_ACTIVE, 0 },
+        { KVM_REG_PPC_MAGIC_PAGE, MAGIC_ENABLE | MAGIC_ACTIVE, 0 },     /* page 0 */
+        { KVM_REG_PPC_MAGIC_PAGE, 1ull << 32 | MAGIC_PAGE | MAGIC_ENABLE, 0 },
+        { KVM_REG_PPC_MAGIC_PAGE, 0x10000 | MAGIC_ENABLE | MAGIC_PATCH, 0 }, /* no d(0) */
+        { KVM_REG_PPC_MAGIC_PAGE, 0x10000 | MAGIC_ENABLE, 1 },
+        { KVM_REG_PPC_MAGIC_PAGE, 0x7000 | MAGIC_ENABLE | MAGIC_PATCH, 1 },
+        { KVM_REG_PPC_MAGIC_PAGE, MAGIC_PAGE | MAGIC_ENABLE | MAGIC_PATCH, 1 },
+        { KVM_REG_PPC_MAGIC_PAGE, MAGIC_ON | MAGIC_PATCH, 1 },
+        { KVM_REG_PPC_MAGIC_PAGE, 0, 1 },
+        { KVM_REG_PPC_MAGIC_PATCH(0), 0x1000ull << 32 | 0x2002, 0 },   /* bit 1 */
+        { KVM_REG_PPC_MAGIC_PATCH(0), 0x2000ull << 32 | 0x1000, 0 },   /* end first */
+        { KVM_REG_PPC_MAGIC_PATCH(0), 0x1002ull << 32 | 0x2000, 0 },   /* unaligned */
+        { KVM_REG_PPC_MAGIC_PATCH(3), 0x1000ull << 32 | 0x2001, 1 },
+        { KVM_REG_PPC_MAGIC_PATCH(4), 0, 0 },                          /* no fifth */
+    };
+    int rc = mvm_open(&m, 0, 1);
+    if (!rc && get_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, &value) < 0) {
+        printf("magic page: not supported (%s)\n", strerror(errno));
+        mvm_close(&m);
+        return 1;
+    }
+    if (!rc) rc = need(value == 0, "the page is set before the host set it");
+    for (size_t i = 0; !rc && i < COUNT(sets); i++) {
+        int ok = set_reg(m.cpu, sets[i].id, sets[i].value) == 0;
+        uint64_t back = ~0ull;
+        if (ok && sets[i].ok) get_reg(m.cpu, sets[i].id, &back);
+        if (ok != sets[i].ok || (ok && back != sets[i].value)) {
+            printf("  set %#llx to %#llx: %s, read back %#llx\n",
+                   (unsigned long long)sets[i].id, (unsigned long long)sets[i].value,
+                   ok ? "taken" : "refused", (unsigned long long)back);
+            rc = 1;
+        }
+    }
+    printf("magic page: ONE_REG interface: %s\n", rc ? "FAILED" : "ok");
+    mvm_close(&m);
+    return rc;
+}
+
+/* mmu_test 1 with the page set must keep the shadow segments of each mode. */
+static int magic_modes(void)
+{
+    enum { FEW = 16, MORE = 16 + 512 };
+    uint64_t few[STATS] = { 0 }, more[STATS] = { 0 };
+    magic_setting = MAGIC_ON;
+    int rc = mmu_run(1, FEW, few) || mmu_run(1, MORE, more);
+    magic_setting = 0;
+    double faults = rc ? 0 : (double)(more[2] - few[2]) / (MORE - FEW);
+    if (!rc && faults > 0.5) {
+        printf("  pf_storage per iteration %.2f: the segments of the other modes were lost\n",
+               faults);
+        rc = 1;
+    }
+    printf("mode switches with the magic page: %s\n", rc ? "FAILED" : "ok");
+    if (rc) return rc;
+    printf("  per iteration:");
+    for (size_t n = 0; n < STATS; n++)
+        printf(" %s %.2f", stat_names[n], (double)(more[n] - few[n]) / (MORE - FEW));
+    putchar('\n');
+    return 0;
+}
+
+static int test_magic(void)
+{
+    if (magic_interface()) return 1; /* the rest need the interface */
+    int rc = magic_case("magic page loads match emulation", magic_match, 1, 1, 1, 0.0);
+    rc |= magic_case("magic page with no guest PTE or BAT", magic_match, 12, 0, -1, 0);
+    rc |= magic_case("magic page ahead of a guest BAT", magic_simple, 13, 0, -1, 0);
+    magic_setting = MAGIC_ON;
+    rc |= guest("timer interrupt with r1 = 0 and the magic page", timer, COUNT(timer),
+                0, 0x900, 0x900);
+    magic_setting = 0;
+    rc |= magic_case("turning the magic page off", magic_simple, 7, 0, -1, 0);
+    rc |= magic_case("map hypercall refused", magic_hypercall, 8, 0, -1, 0);
+    rc |= magic_case("map hypercall without a host page", magic_hypercall, 14, 0, -1, 0);
+    rc |= magic_modes();
+    return rc;
+}
+
 static int test(void)
 {
-    struct sigaction action = { .sa_handler = expired };
-    sigaction(SIGALRM, &action, NULL);
     int rc = guest("multiply", multiply, COUNT(multiply), 0x8000, 42, 42);
     if (rc) return rc; /* the later guests need a working KVM */
     rc |= guest("timer interrupt with r1 = 0", timer, COUNT(timer), 0, 0x900, 0x900);
@@ -493,11 +1014,27 @@ static int test(void)
     return rc;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int core = argc < 2 || !strcmp(argv[1], "--core");
+    int magic = argc < 2 || !strcmp(argv[1], "--magic");
+    if (!core && !magic) {
+        fprintf(stderr, "usage: kvm-smoke [--core | --magic]\n");
+        return 1;
+    }
     if (getpid() == 1) mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
-    int rc = test();
-    puts(rc ? "KVM FAIL" : "KVM PASS");
+    struct sigaction action = { .sa_handler = expired };
+    sigaction(SIGALRM, &action, NULL);
+    int rc = 0;
+    if (core) {
+        rc = test();
+        puts(rc ? "KVM FAIL" : "KVM PASS");
+    }
+    if (magic && !rc) {
+        int failed = test_magic();
+        puts(failed ? "MAGIC FAIL" : "MAGIC PASS");
+        rc = failed ? 2 : 0;
+    }
     fflush(NULL);
     if (getpid() == 1) reboot(RB_POWER_OFF);
     return rc;

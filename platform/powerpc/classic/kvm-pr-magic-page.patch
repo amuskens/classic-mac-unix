@@ -1,0 +1,219 @@
+--- a/arch/powerpc/include/uapi/asm/kvm.h
++++ b/arch/powerpc/include/uapi/asm/kvm.h
+@@ -635,6 +635,26 @@
+ #define KVM_REG_PPC_DEXCR	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xc6)
+ #define KVM_REG_PPC_HASHKEYR	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xc7)
+ #define KVM_REG_PPC_HASHPKEYR	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xc8)
++
++/*
++ * Book3S PR on a 32-bit host: a magic page that the host owns, for guests
++ * with no paravirtual driver (Mac OS 9). The ids are private and high so
++ * that later upstream ids cannot collide with them.
++ *
++ * MAGIC_PAGE: bits 31:12 page address (effective = physical), bits 11:0
++ * flags, bits 63:32 zero. 0 turns the page off.
++ * MAGIC_PATCH0-3: guest-physical ranges in which supervisor real-mode
++ * instructions may be patched into loads and stores from the page. Bits
++ * 63:32 start, bits 31:2 end (exclusive), bit 0 ACTIVATES, bit 1 zero.
++ * 0 is an unused range.
++ */
++#define KVM_REG_PPC_MAGIC_PAGE	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf00)
++#define KVM_REG_PPC_MAGIC_PATCH0	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf01)
++#define KVM_REG_PPC_MAGIC_PATCH3	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf04)
++#define KVM_PPC_MAGIC_ENABLE	0x1	/* set by the host (armed) */
++#define KVM_PPC_MAGIC_ACTIVE	0x2	/* live: magic_page_pa/ea are set */
++#define KVM_PPC_MAGIC_PATCH	0x4	/* patch instructions on their trap */
++#define KVM_PPC_MAGIC_RANGE_ACTIVATES	0x1 /* a trap here activates the page */
+ 
+ /* Transactional Memory checkpointed state:
+  * This is all GPRs, all VSX regs and a subset of SPRs
+--- a/arch/powerpc/include/asm/kvm_host.h
++++ b/arch/powerpc/include/asm/kvm_host.h
+@@ -799,6 +799,10 @@
+ 	unsigned long magic_page_pa; /* phys addr to map the magic page to */
+ 	unsigned long magic_page_ea; /* effect. addr to map the magic page to */
+ 	bool disable_kernel_nx;
++	/* A magic page set by the host through KVM_REG_PPC_MAGIC_PAGE */
++	u32 magic_flags;	/* KVM_PPC_MAGIC_* */
++	u32 magic_host_page;	/* its address, also while only armed */
++	u64 magic_patch[4];	/* KVM_REG_PPC_MAGIC_PATCH0-3 */
+ 
+ 	int irq_type;		/* one of KVM_IRQ_* */
+ 	int irq_cpu_id;
+--- a/arch/powerpc/kvm/book3s.c
++++ b/arch/powerpc/kvm/book3s.c
+@@ -118,8 +118,11 @@
+ 	/*
+ 	 * The critical word lives in the magic page. A guest that never
+ 	 * mapped it cannot be in a critical section, whatever r1 holds.
++	 * Nor can one whose page the host set: such a guest has no
++	 * paravirtual code that writes the critical word.
+ 	 */
+-	if (!vcpu->arch.magic_page_pa)
++	if (!vcpu->arch.magic_page_pa ||
++	    (vcpu->arch.magic_flags & KVM_PPC_MAGIC_ENABLE))
+ 		return false;
+ 
+ 	crit_raw = kvmppc_get_critical(vcpu);
+--- a/arch/powerpc/kvm/book3s_32_mmu.c
++++ b/arch/powerpc/kvm/book3s_32_mmu.c
+@@ -302,7 +302,7 @@
+ 	    unlikely((eaddr & ~0xfffULL) == (mp_ea & ~0xfffULL)) &&
+ 	    !(kvmppc_get_msr(vcpu) & MSR_PR)) {
+ 		pte->vpage = kvmppc_mmu_book3s_32_ea_to_vp(vcpu, eaddr, data);
+-		pte->raddr = vcpu->arch.magic_page_pa | (pte->raddr & 0xfff);
++		pte->raddr = vcpu->arch.magic_page_pa | (eaddr & 0xfff);
+ 		pte->raddr &= KVM_PAM;
+ 		pte->may_execute = true;
+ 		pte->may_read = true;
+--- a/arch/powerpc/kvm/book3s_pr.c
++++ b/arch/powerpc/kvm/book3s_pr.c
+@@ -511,10 +511,12 @@
+ #ifdef CONFIG_PPC_BOOK3S_32
+ 		/*
+ 		 * Keep the segments of the old mode for when the guest
+-		 * returns to it. A guest with the magic page can write its
+-		 * segment registers without an exit, so it starts empty.
++		 * returns to it. A guest that mapped the magic page itself
++		 * can write its segment registers without an exit, so it
++		 * starts empty. A page the host set has no such guest code.
+ 		 */
+-		if (!vcpu->arch.magic_page_pa)
++		if (!vcpu->arch.magic_page_pa ||
++		    (vcpu->arch.magic_flags & KVM_PPC_MAGIC_ENABLE))
+ 			kvmppc_mmu_switch_segments(vcpu, old_msr,
+ 						   kvmppc_get_msr(vcpu));
+ 		else
+@@ -1078,8 +1080,84 @@
+ 		u64 msr = kvmppc_get_msr(vcpu);
+ 
+ 		kvmppc_set_msr(vcpu, msr & ~MSR_SE);
++	}
++}
++
++#ifdef CONFIG_PPC_BOOK3S_32
++/*
++ * A magic page that the host sets through KVM_REG_PPC_MAGIC_PAGE, for a
++ * guest with no paravirtual code of its own (Mac OS 9). The host owns
++ * the page, so the guest has no critical section, keeps the per-mode
++ * shadow segments and may not move the page by hypercall.
++ *
++ * ENABLE alone arms the page: magic_page_pa stays 0 and every existing
++ * test of it behaves as without a page. ENABLE | ACTIVE makes it live at
++ * once, with effective address = physical address = the page.
++ */
++#define KVM_PPC_MAGIC_FLAGS \
++	(KVM_PPC_MAGIC_ENABLE | KVM_PPC_MAGIC_ACTIVE | KVM_PPC_MAGIC_PATCH)
++
++/*
++ * Drop every shadow mapping made before the page changed: a mapping of
++ * its address to guest ROM or RAM, or of the shared page after it was
++ * turned off.
++ */
++static void kvmppc_magic_flush(struct kvm_vcpu *vcpu)
++{
++	kvmppc_mmu_pte_flush(vcpu, 0, 0);
++	kvmppc_mmu_flush_segments(vcpu);
++	kvmppc_mmu_map_segment(vcpu, kvmppc_get_pc(vcpu));
++	if (vcpu->arch.magic_page_pa && !(kvmppc_get_msr(vcpu) & MSR_PR))
++		kvmppc_mmu_map_segment(vcpu, vcpu->arch.magic_page_pa);
++}
++
++static u64 kvmppc_magic_get(struct kvm_vcpu *vcpu)
++{
++	if (!(vcpu->arch.magic_flags & KVM_PPC_MAGIC_ENABLE))
++		return 0;
++	return vcpu->arch.magic_host_page | vcpu->arch.magic_flags;
++}
++
++static int kvmppc_magic_set(struct kvm_vcpu *vcpu, u64 val)
++{
++	u32 page = val & ~0xfffULL;
++	u32 flags = val & 0xfff;
++
++	if ((val >> 32) || (flags & ~KVM_PPC_MAGIC_FLAGS))
++		return -EINVAL;
++	if (val && (!(flags & KVM_PPC_MAGIC_ENABLE) || !page))
++		return -EINVAL;
++	/* lwz rD,d(0) reaches only 0-0x7fff and 0xffff8000-0xffffffff. */
++	if ((flags & KVM_PPC_MAGIC_PATCH) && page > 0x7000 && page < 0xffff8000)
++		return -EINVAL;
++
++	vcpu->arch.magic_flags = flags;
++	vcpu->arch.magic_host_page = page;
++	if (flags & KVM_PPC_MAGIC_ACTIVE) {
++		vcpu->arch.magic_page_pa = page;
++		vcpu->arch.magic_page_ea = page;
++	} else {
++		/* 0 also drops a page the guest mapped by hypercall. */
++		vcpu->arch.magic_page_pa = 0;
++		vcpu->arch.magic_page_ea = 0;
+ 	}
++	kvmppc_magic_flush(vcpu);
++	return 0;
++}
++
++static int kvmppc_magic_set_range(struct kvm_vcpu *vcpu, int n, u64 val)
++{
++	u32 start = val >> 32;
++	u32 end = val & ~3ULL;
++
++	if (val & 2)
++		return -EINVAL;
++	if (val && ((start & 3) || end <= start))
++		return -EINVAL;
++	vcpu->arch.magic_patch[n] = val;
++	return 0;
+ }
++#endif /* CONFIG_PPC_BOOK3S_32 */
+ 
+ static int kvmppc_exit_pr_progint(struct kvm_vcpu *vcpu, unsigned int exit_nr)
+ {
+@@ -1548,7 +1626,16 @@
+ 	switch (id) {
+ 	case KVM_REG_PPC_DEBUG_INST:
+ 		*val = get_reg_val(id, KVMPPC_INST_SW_BREAKPOINT);
++		break;
++#ifdef CONFIG_PPC_BOOK3S_32
++	case KVM_REG_PPC_MAGIC_PAGE:
++		*val = get_reg_val(id, kvmppc_magic_get(vcpu));
++		break;
++	case KVM_REG_PPC_MAGIC_PATCH0 ... KVM_REG_PPC_MAGIC_PATCH3:
++		*val = get_reg_val(id, vcpu->arch.magic_patch[id -
++						KVM_REG_PPC_MAGIC_PATCH0]);
+ 		break;
++#endif
+ 	case KVM_REG_PPC_HIOR:
+ 		*val = get_reg_val(id, to_book3s(vcpu)->hior);
+ 		break;
+@@ -1658,6 +1745,15 @@
+ 		to_book3s(vcpu)->hior = set_reg_val(id, *val);
+ 		to_book3s(vcpu)->hior_explicit = true;
+ 		break;
++#ifdef CONFIG_PPC_BOOK3S_32
++	case KVM_REG_PPC_MAGIC_PAGE:
++		r = kvmppc_magic_set(vcpu, set_reg_val(id, *val));
++		break;
++	case KVM_REG_PPC_MAGIC_PATCH0 ... KVM_REG_PPC_MAGIC_PATCH3:
++		r = kvmppc_magic_set_range(vcpu, id - KVM_REG_PPC_MAGIC_PATCH0,
++					   set_reg_val(id, *val));
++		break;
++#endif
+ 	case KVM_REG_PPC_VTB:
+ 		to_book3s(vcpu)->vtb = set_reg_val(id, *val);
+ 		break;
+--- a/arch/powerpc/kvm/powerpc.c
++++ b/arch/powerpc/kvm/powerpc.c
+@@ -180,6 +180,12 @@
+ 	switch (nr) {
+ 	case KVM_HCALL_TOKEN(KVM_HC_PPC_MAP_MAGIC_PAGE):
+ 	{
++		/* The host set the page: the guest may not move it. */
++		if (vcpu->arch.magic_flags & KVM_PPC_MAGIC_ENABLE) {
++			r = EV_UNIMPLEMENTED;
++			break;
++		}
++
+ #if defined(CONFIG_PPC_BOOK3S_64) && defined(CONFIG_KVM_BOOK3S_PR_POSSIBLE)
+ 		/* Book3S can be little endian, find it out here */
+ 		int shared_big_endian = true;
