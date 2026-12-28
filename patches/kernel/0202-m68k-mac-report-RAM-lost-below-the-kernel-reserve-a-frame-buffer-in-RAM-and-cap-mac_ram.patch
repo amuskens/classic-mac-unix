@@ -142,15 +142,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  
  #include <asm/setup.h>
  #include <asm/bootinfo.h>
-@@ -49,6 +50,7 @@
- #include <asm/config.h>
+@@ -50,6 +51,7 @@
+ #include <asm/mac_kernel_move.h>
  
  #include "mac.h"
 +#include "mac_memory.h"
  
  /* Mac bootinfo struct */
  struct mac_booter_data mac_bi_data;
-@@ -141,10 +143,11 @@
+@@ -142,10 +144,11 @@
  
  static void __init mac_check_memory(void)
  {
@@ -163,7 +163,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  			pr_info("Mac: memory chunk at 0x%08lx (%lu KiB) is not RAM, ignored\n",
  				m68k_memory[i].addr, m68k_memory[i].size >> 10);
  			continue;
-@@ -153,20 +156,55 @@
+@@ -154,20 +157,55 @@
  	}
  	m68k_num_memory = n;
  	m68k_realnum_memory = n;
@@ -229,4 +229,4 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 +	}
  }
  
- void __init config_mac(void)
+ /* head.S, "macbox_tt=16M@0": one line on what it did */
