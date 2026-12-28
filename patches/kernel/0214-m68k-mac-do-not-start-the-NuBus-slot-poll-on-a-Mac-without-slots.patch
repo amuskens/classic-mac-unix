@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 24 Dec 2026 14:40:00 +0100
+Subject: [PATCH] m68k: mac: do not start the NuBus slot poll on a Mac without
+ slots
+
+Patch 0051's via_nubus_poll_init() starts the slot poll on every Mac
+with a real VIA2, and the poll keeps running every jiffy while any port
+A input reads low. The PowerBook 140, 145, 160, 165, 165c, 170, 180 and
+180c have a Quadra-style VIA2 but no slots (expansion_type MAC_EXP_NONE),
+and upstream's via_nubus_init() already treats their VIA2 differently.
+A low pin there would keep a timer firing 60 times a second for ever,
+run the handlers of slot interrupts nobody requested, and log "NuBus
+slot X has held its interrupt line for 5 s" for a slot that does not
+exist.
+
+Start the poll only when the model has an expansion slot. The 68040
+PowerBook 190 and 520 are MAC_EXP_NONE with a Quadra VIA2 too and are
+covered the same way. Nothing else changes: a driver that requests a
+slot interrupt still kicks the poll through via_irq_enable() (the
+PowerBook 520's onboard SONIC uses IRQ_NUBUS_9), and without one CA1
+stays disabled. Machines with slots, the SE/30 (PDS) and the Mac II
+family and Quadras (NuBus), keep the poll; the LC family, IIci, IIsi and
+the Duos have RBV-style slot interrupts and never had it. Not run on a
+PowerBook; the 68030 ones also have no Linux ADB driver (PB1) today.
+---
+diff --git a/arch/m68k/mac/via.c b/arch/m68k/mac/via.c
+index 9a74f7a..722432d 100644
+--- a/arch/m68k/mac/via.c
++++ b/arch/m68k/mac/via.c
+@@ -618,10 +618,16 @@ static void via_nubus_poll(struct timer_list *unused)
+ 	local_irq_restore(flags);
+ }
+ 
+-/* A line can be low before Linux took the slot interrupts: start polling */
++/*
++ * A line can be low before Linux took the slot interrupts: start polling.
++ * Not on a Mac without slots (the PowerBook 140 to 180 have a VIA2, but
++ * no slot lines on its port A): a low pin there would keep the poll
++ * running every jiffy and warn of a slot that does not exist.
++ */
+ static int __init via_nubus_poll_init(void)
+ {
+-	if (MACH_IS_MAC && via_nubus_is_via2())
++	if (MACH_IS_MAC && via_nubus_is_via2() &&
++	    macintosh_config->expansion_type != MAC_EXP_NONE)
+ 		via_nubus_kick();
+ 	return 0;
+ }
