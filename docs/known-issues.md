@@ -478,6 +478,16 @@ one run; the direction held in every run. The
 write-only copy was never involved: it needs `wm_direct_fb`, which a
 1-bit screen does not have.
 
+## Open: a 1-bit console Mac freezes when it draws directly
+
+With `/etc/desk/direct-fb`, a console Mac on the SE/30's 1-bit screen that
+is full screen in its own Space and set to 1 bit takes the frame buffer,
+draws a screen or two, and then neither its screen nor the pointer changes
+again (Snow, 5 of 5 runs, branch `desktop/fullscreen-direct`). Direct
+drawing is off by default and main's console Mac never gets a Space, so
+the default setup is not affected. Details and next steps:
+[desktop.md](desktop.md), "The console Mac full screen at 1 bit".
+
 ## Lower screen depths (docs/desktop.md)
 
 Black & White, 4 and 16 colours (and 256 on a Thousands or Millions screen)
