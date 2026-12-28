@@ -3544,6 +3544,7 @@ static void on_signal(int sig)
 int desk_server_main(int argc, char **argv)
 {
 	hide_boot_mac = getenv("DESK_HIDE_BOOT_MAC") != NULL;
+	desk_argv = argv;
 	const char *fbdev = "/dev/fb0", *session = NULL;
 	int opt, boot = 0, login = 0;
 	while ((opt = getopt(argc, argv, "BbvRLu:s:S:f:")) != -1)
@@ -3574,8 +3575,23 @@ int desk_server_main(int argc, char **argv)
 		return 1;
 	if (login && (session || sess_uid || boot || strcmp(sock_path, DESK_SOCKET_DEFAULT) ||
 	              screen.w < UW || screen.h < UH)) return 2;
-	if (!login && boot != 2 && listen_init() < 0)
+	/* No program runs as a user whose password is empty: the first-
+	 * password step comes first (users.h, docs/accounts.md). Until then
+	 * no socket (no client, no macbox-start or macbox-boot for this
+	 * user), no session file, no preloading, no Remote Access. */
+	int first = boot != 2 && sess_uid && no_password(sess_name);
+	if (first) {
+		LOG("first password: %s has no password; asking for one before the session", sess_name);
+		if (screen.w < UW || screen.h < UH) {
+			LOG("first password: the screen is too small for the step; not starting the session");
+			return 2;
+		}
+	}
+	if (!login && !first && boot != 2 && listen_init() < 0)
 		return 1;
+	/* (a session's desk: the console login may go on, it finds the socket) */
+	if (!login && !first && boot != 2 && session && !strcmp(sock_path, DESK_SOCKET_DEFAULT))
+		unlink(FIRST_MARK);
 	struct sigaction sa = { 0 };
 	sa.sa_handler = on_signal;
 	sa.sa_flags = SA_NOCLDSTOP;
@@ -3604,7 +3620,7 @@ int desk_server_main(int argc, char **argv)
 	}
 	input_priority_init();
 	set_depth(box_depth());
-	if (!boot || fb_bpp < 8 || display.gray) set_palette(NULL);
+	if (!boot || first || fb_bpp < 8 || display.gray) set_palette(NULL);
 	input_init();
 	mission_init(sess_uid);
 	dock_prefs_init(sess_uid);
@@ -3633,15 +3649,15 @@ int desk_server_main(int argc, char **argv)
 	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */
 	wm_direct_on = (getenv("DESK_DIRECT_FB") || access("/etc/desk/direct-fb", F_OK) == 0) &&
 	               !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
-	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
+	if (boot && !first) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	pin_hot();
 	pin_trace.on = getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
-	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
-	if (session)
+	LOG("running, socket %s, rss %ld K", first ? "none (first password)" : sock_path, rss_kb(getpid()));
+	if (session && !first)
 		run_session(session);
 
-	if (session && sess_uid && access("/etc/macbox/ROM", R_OK) == 0) {
+	if (session && sess_uid && !first && access("/etc/macbox/ROM", R_OK) == 0) {
 		FILE *mounts = fopen("/proc/mounts", "re");
 		char line[512];
 		while (mounts && fgets(line, sizeof line, mounts))
@@ -3652,9 +3668,11 @@ int desk_server_main(int argc, char **argv)
 			}
 		if (mounts) fclose(mounts);
 	}
-	if (login) user_page(U_LOGIN);
+	if (first) first_open(1, NULL);
+	else if (login) user_page(U_LOGIN);
 	else sound_init();
-	remote_init();
+	if (first) remote_policy(0);	/* SSH and screen sharing off until then */
+	else remote_init();
 	while (!quit_flag) {
 		update_mac_priority();
 		update_quiet_hint(0);
@@ -3680,6 +3698,7 @@ int desk_server_main(int argc, char **argv)
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
+		timeout = users_timeout(now, timeout);
 		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);

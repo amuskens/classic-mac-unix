@@ -591,13 +591,38 @@ Open. Found by reading the built disks, not yet tried on a Mac.
   there is no delay after the failure.
 - **doas does not work in the Linux Terminal app** (no new privileges for
   macbox and its children). That is on purpose: see docs/accounts.md.
-- **Serial autologin with an empty password.** `/etc/inittab` logs `mac`
-  in automatically on ttyS0 as well as tty1, and `mac` starts with no
-  password and in `admin`: anyone at the serial port can run `passwd` and
-  then `doas`. On a real Mac the port may be wired to a modem or a terminal
-  server. Set a password first; an empty password would let a `login:`
-  prompt in just the same, so the fix is a first-boot password, not only
-  autologin on tty1. (Accounts review, minor.)
+- **Serial autologin before the first password.** `/etc/inittab` logs
+  `mac` in automatically on ttyS0 as well as tty1, and `mac` starts with
+  no password and in `admin`. Since the first-password step
+  (docs/accounts.md, "First password, and doas") the serial login can no
+  longer choose that password: `passwd` sets a first password only in the
+  foreground of tty1, and doas refuses while there is none. It still logs
+  in without a password until one is set, and runs anything `mac` may; on
+  a real Mac the port may be wired to a modem or a terminal server. The
+  same holds for a `login:` prompt (autologin off), which BusyBox lets an
+  empty password through. Physical access is root in any case.
+- **Fixed: any program running as `mac` could choose its first password
+  and become root** (security audit 2026-12-23: accounts, platform and
+  isolation). The desktop now asks for the password, full screen, before
+  it starts anything as an account that has none, and `passwd` refuses a
+  first password outside tty1's foreground. **Remaining:** the full-screen
+  Mac boot (`macbox` without `desktop`) has no step; the first password is
+  set at tty1 after quitting the Mac, or at the next desktop boot. Disks
+  meant to boot unattended need `MAC_PASSWORD_HASH` (make-hda.sh) or
+  someone at the screen on the first boot.
+- **The first-password step on a root that stayed read-only.** When `/init`
+  could not mount the root read-write (it only says so on the console;
+  docs/universal-image.md), `chpasswd` cannot save the password. The step
+  then says "The system disk is read-only, so no password can be saved."
+  and offers only Restart and Shut Down, and the console login on tty1
+  keeps waiting. Before the step such a machine reached the desktop with
+  no password. Fix the disk (e2fsck from another system) or make it with
+  `MAC_PASSWORD_HASH`. Not seen on a real Mac.
+- **desk ending during the first-password step** (a crash, an
+  out-of-memory kill, a screen smaller than 412 x 254) leaves the screen at
+  a text prompt on tty1 that asks for the password as root (autologin);
+  the desktop does not come back until the next boot. Seen only in QEMU,
+  with desk killed on purpose.
 - **macbox keeps an fd to `/dev/tty0`** (video_fbdev's `console_graphics`,
   opened while root). Without capabilities the VT ioctls and TIOCSTI only
   work on the controlling tty, and only tty1 has a getty, so nothing found

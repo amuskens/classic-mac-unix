@@ -24,6 +24,11 @@ Then, driving the pointer and keys through the QEMU monitor:
 The disk image is never written (qcow2 overlays in --out take the changes).
 """
 import argparse, os, re, socket, subprocess, sys, time
+# mac gets the test password in a copy of the initramfs: the desktop's
+# first-password step is tools/accounts/first-password-test.py's subject
+# (docs/accounts.md, "Tests")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "accounts"))
+from testpassword import initrd_with_password  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--disk", required=True)
@@ -49,7 +54,7 @@ for i in (1, 2):
 SW, SH = 1152, 870
 qemu = subprocess.Popen(
     ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram),
-     "-kernel", a.kernel, "-initrd", a.initrd,
+     "-kernel", a.kernel, "-initrd", initrd_with_password(a.initrd, OUT),
      "-append", f"console=tty0 console=ttyS0 desktop macbox showmac rootshell {a.append}".strip(),
      "-display", "none", "-serial", "stdio", "-g", f"{SW}x{SH}x8",
      "-monitor", f"unix:{mon_path},server,nowait",

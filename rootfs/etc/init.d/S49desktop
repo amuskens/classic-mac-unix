@@ -44,6 +44,19 @@ if [ -L /run/desk ] || [ "$(stat -c %u /run/desk)" != 0 ]; then
 fi
 chmod 0755 /run/desk
 mkdir -p -m 0755 /run/desk/Network
+# A session user without a password (the first boot): desk asks for one,
+# full screen, before it starts anything as that user, and the console
+# login on tty1 (autologin) waits while this marker exists, so the boot
+# Mac does not start either (docs/accounts.md, "First password, and
+# doas"). desk removes it once the session's socket is there; only this
+# script and desk write it.
+. /usr/share/copland/no-password.sh
+rm -f /run/desk/first-password
+first=
+if no_password "$user"; then
+    : > /run/desk/first-password
+    first=" (first it asks for a password)"
+fi
 (
     cd /
     # Keep the autostart console Mac available for Toolbox requests.
@@ -69,9 +82,19 @@ mkdir -p -m 0755 /run/desk/Network
     # desk's quiet hint outlives a desk that crashed: the Finder and the
     # Wi-Fi adapter would keep polling slowly
     rm -f /run/desk/quiet
-    # Recover the console on a normal exit or crash, never during shutdown.
+    # Recover the console on a normal exit or crash, never during shutdown
+    # (then a marker stays: the console login waits until init stops it).
     [ ! -e /run/desk/shutdown ] || exit "$rc"
     /usr/bin/desk -R
+    # A desk that ended while the user still has no password (a crash, or
+    # a screen too small for the step): no login as the user on tty1 yet.
+    # "console" tells autologin to ask for the password there, as root, on
+    # the keyboard; then it logs in.
+    if no_password "$user"; then
+        echo console > /run/desk/first-password
+    else
+        rm -f /run/desk/first-password
+    fi
     # The SSH watch parks while desk serves SSH: SSH without desk now
     # (after desk -R, which the watch would take for desk)
     [ ! -x /usr/sbin/remote-ssh-watch ] || /usr/sbin/remote-ssh-watch wake
@@ -79,5 +102,5 @@ mkdir -p -m 0755 /run/desk/Network
 ) &
 # Wait (up to 10 s) for the socket so that the console login's Mac finds it at once.
 i=0
-while [ ! -S /run/desk/socket ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
-echo "  desk: desktop started for $user (log: /run/desk/desk.log)"
+while [ -z "$first" ] && [ ! -S /run/desk/socket ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+echo "  desk: desktop started for $user$first (log: /run/desk/desk.log)"
