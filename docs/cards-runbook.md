@@ -195,20 +195,21 @@ Kernel command line additions:
 Where to put them:
 
 - Building the disk: `CMDLINE="root=/dev/sda5 rootfstype=ext2 rw rootwait
-  init=/init console=tty0 console=ttyS0,9600 macbox nubus.populate_procfs=1
-  cardreport" scripts/make-hda.sh` (the default command line with the
-  serial speed and the two words added; docs/disk-boot.md).
+  init=/init console=tty0 console=ttyS0 macbox nubus.populate_procfs=1
+  cardreport" scripts/make-hda.sh` (the default command line with the two
+  words added; docs/disk-boot.md).
 - Or in Penguin's settings dialog (the kernel command line field), then
   save the settings.
 
 Serial console: `ttyS0` is SCC channel A, the modem port (from the
-address map QEMU and Linux use; unverified on hardware), with a Mac 8-pin
-mini-DIN to RS-232/USB serial cable, 8N1. Speed: with a bare
-`console=ttyS0` the kernel prints at 38400 baud (pmac_zilog's default),
-but `/etc/inittab` starts the serial shell at 9600. Write
-`console=ttyS0,9600` instead, so both use 9600. Log the whole boot to a
-file on the other computer: it shows the kernel's messages even when the
-screen stays dark.
+address map QEMU and Linux use; unverified on hardware). Use a Mac 8-pin
+mini-DIN to RS-232 or USB serial cable on the modem port and set the
+terminal on the other computer to 38400 baud, 8N1, no flow control. The
+early boot letters (head.S), the kernel's messages (pmac_zilog's default
+for a bare `console=ttyS0`) and the login that `/etc/inittab` starts on
+`ttyS0` all use 38400, so leave the speed off the command line. Log the
+whole boot to a file on the other computer: it shows the kernel's
+messages even when the screen stays dark.
 
 Commands (Linux shell, serial console or the text console before macbox):
 

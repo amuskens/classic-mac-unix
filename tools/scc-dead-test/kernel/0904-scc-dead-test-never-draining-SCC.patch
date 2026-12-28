@@ -1,0 +1,46 @@
+From: apple-linux <apple-linux@localhost>
+Subject: [PATCH] TEST ONLY: m68k: mac: an SCC that never drains
+
+Never in patches/kernel/. For tools/scc-dead-test/qemu-test.py, on top of
+patches/kernel/0200: head.S serial_putc polls a zeroed word instead of
+the SCC's RR0, and pmz_console_putchar() sees a transmit buffer that
+never empties, as on a PowerBook whose SCC is unpowered or a IIfx whose
+SCC IOP is not in bypass mode. The tty path of ttyS0 (a shell on the
+serial port) still works, so the test can look at the result.
+---
+ arch/m68k/kernel/head.S         |    4 ++++
+ drivers/tty/serial/pmac_zilog.c |    3 ++-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+--- a/arch/m68k/kernel/head.S
++++ b/arch/m68k/kernel/head.S
+@@ -3030,6 +3030,8 @@
+ 	 */
+ #if defined(MAC_USE_SCC_A) || defined(MAC_USE_SCC_B)
+ 	movel	%pc@(L(mac_sccbase)),%a1
++	/* TEST ONLY: an "SCC" whose RR0 always reads 0 (never drains) */
++	lea	%pc@(L(mac_scc_dead_test)),%a1
+ 	lea	%pc@(L(mac_scc_stuck)),%a0
+ #endif
+ #ifdef MAC_USE_SCC_A
+@@ -3873,6 +3875,8 @@
+ 	.byte	0		/* channel A never drained: no more waits */
+ 	.byte	0		/* channel B never drained: no more waits */
+ 	.align	4
++L(mac_scc_dead_test):
++	.long	0,0
+ #endif /* CONFIG_MAC */
+ 
+ #if defined (CONFIG_APOLLO)
+--- a/drivers/tty/serial/pmac_zilog.c
++++ b/drivers/tty/serial/pmac_zilog.c
+@@ -1878,7 +1878,8 @@
+ 		polls = 0;
+ 
+ 	/* Wait for the transmit buffer to empty. */
+-	while ((read_zsreg(uap, R0) & Tx_BUF_EMP) == 0) {
++	/* TEST ONLY: the console port never drains */
++	while (1 || (read_zsreg(uap, R0) & Tx_BUF_EMP) == 0) {
+ 		if (polls-- == 0) {
+ 			/* deferred: this runs inside the console's write */
+ 			printk_deferred_once(KERN_WARNING "pmac_zilog: ttyS%u does not drain, console output dropped\n",
