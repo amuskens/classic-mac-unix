@@ -86,7 +86,7 @@ try:
     out = sh("ls /etc/macbox/ROM /usr/share/desktop/widgets.bin 2>&1; ls -l /usr/sbin/macrom-import")
     step("no ROM and no widgets.bin in the image", out and out.count("No such file") == 2 and "macrom-import" in out, out)
     out = sh("for i in $(seq 60); do [ -S /run/desk/socket ] && break; sleep 1; done; ls -l /run/desk/socket; pidof desk")
-    step("the desktop starts without a ROM", out and re.search(r"^srw.* /run/desk/socket", out, re.M), out)
+    step("the desktop starts without a ROM", out and re.search(r"^srw.*/run/desk/socket", out, re.M), out)
     out = sh("cat /run/copland/rom; echo macbox-pids=[$(pidof macbox)]")
     step("S04macrom at boot: absent, no Mac", out and "state=absent" in out and "macbox-pids=[]" in out, out)
     out = sh("stat -c '%n %u:%g %a' /dev/sdb /dev/sdc")
