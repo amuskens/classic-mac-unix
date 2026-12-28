@@ -448,6 +448,7 @@ m68k:68030`), and they run in every macbox test above.
 | `mac_irqdebug` (kernel) | off | the VIA1 timer and ADB interrupts go through `note_interrupt()` again, as before patch 0141 |
 | `timekeeping_tick_fastpath=0` (kernel) | on | every tick takes the NO_HZ doubling loop in `__timekeeping_advance()` again, as before patch 0142 (also at run time in `/sys/module/kernel/parameters/timekeeping_tick_fastpath`) |
 | `MACBOX_VIRQ=0` / `/etc/macbox/no-virq` / `nomacvirq` | on | the Mac's interrupt signal always runs macbox's handler, as before patch 0150 |
+| `MACBOX_TICK_VIRQ=0` / `/etc/macbox/no-tick-virq` / `nomactickvirq` | on | a POSIX timer times the Mac's 60 Hz interrupt, as before patch 0151 |
 | `MACBOX_TIMER_BOUND=0` / `/etc/macbox/no-timer-bound` / `nomactimerbound` | on | the Time Manager's 60 Hz handler reads the clock on every interrupt with an active task again (see "The Time Manager's clock read" below) |
 | `MACBOX_QUIET_SCAN=0` / `/etc/macbox/no-quiet-scan` | on | a whole Mac's input thread scans every 100 ms even when nothing has come from desk for a second (see "The input thread of a quiet Mac") |
 | `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
