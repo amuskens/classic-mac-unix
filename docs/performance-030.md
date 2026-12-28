@@ -1114,3 +1114,114 @@ is several times cheaper.
 The bench's later key presses and its restoring click after a long quiet
 spell reached the Mac at once, as designed. Nothing was run in QEMU.
 
+## The minimised start
+
+A CPU test with the Mac minimised scored below the same test with the
+window visible (0.185 against 0.209 on the Snow SE/30, round 3 of
+`out/030-round3/PLAN.md`), although a minimised Mac costs desk nothing
+once it is in the Dock. The difference is the minimise itself: on the
+16 MHz 68030 with a 1-bit screen it kept desk, the Finder and the disk
+busy for about 2.6 s, and the bench minimises at the start of the test.
+
+Where those seconds went on main (e1a64d8, three runs, CPU seconds from
+1.5 s before the scored window to 2 s into it, profile samples times the
+sample interval):
+
+| | CPU s |
+|---|---:|
+| desk, all | 1.55 |
+| `display_present` (8-bit shadow to the 1-bit frame buffer) | 0.66 |
+| `outline_io` (the zoom rectangles) | 0.19 |
+| desk in the kernel (timers, page faults, reclaim) | 0.34 |
+| kworker (`macscsi_pread`: pages read back over SCSI) | 0.27 |
+| deskfinder, nearly all in the kernel (read-ahead, reclaim) | 0.20 |
+| kswapd | 0.09 |
+
+One copy of the whole screen to the frame buffer took 0.30 s (eight
+table lookups for each byte, about 216 cycles). The zoom drew its three
+rectangles one pixel at a time through a function call, about 0.05 s for
+each pass, and a minimise made eight or more passes: the first outline
+was drawn before the repaint, and each of the two paints under it (the
+Dock, then the whole screen with the Dock again) took it off and put it
+back.
+
+What changed (all in desk, each with its own switch,
+[desktop.md](desktop.md#5-a-mac-in-a-window), "Minimising on a slow Mac"):
+
+- **One paint.** A minimise paints the screen once and starts the zoom
+  on the finished picture.
+- **A zoom spaced by its cost.** desk times each step of the zoom with
+  the clock and waits four times that long before the next: a quarter of
+  the processor at most, the frames in between skipped, the same end
+  time. Too slow for a second step, the zoom is one picture of its
+  middle. A fast display draws every frame as before.
+- **Outline passes without a call for each pixel**: a 256-entry ink
+  table for the call and a pointer along the row.
+- **1-bit runs.** `display_present` reuses the byte of a repeated group
+  of eight pixels, in a loop of two long compares and a store (about 45
+  cycles a byte against 216). Rows of desktop pattern, window white and
+  title bars repeat; text and pictures do not and cost about a tenth
+  more. This applies to every copy to a 1-bit screen.
+- **The window manager's code stays in memory** (`src/pin.h`): the link
+  puts `display.c`, `wm.c`, `gfx.c` and `deskc.c` between two markers and
+  desk locks that range, about 108 K, with `mlock()`, within 1/64 of
+  memory and 256 K at most.
+
+`/etc/desk/no-zoom-pacing`, `/etc/desk/no-present-runs` and
+`/etc/desk/no-pin` (or `DESK_NO_ZOOM_PACING`, `DESK_NO_PRESENT_RUNS`,
+`DESK_NO_PIN`) turn the parts off one by one. `/etc/desk/pin-trace` or
+`DESK_PIN_TRACE` logs which pages of the program came back
+from the disk after each change of the front window.
+
+### Measurements
+
+Snow SE/30 bench (docs/snow-bench.md: 16 MB, `mac_ram=16M`, Speedometer
+4.02 CPU, the faithful ADB model, model time; not a real Mac). `base` is
+main f48ab3f and `c5g` the same tree with this change (9fbc707), each built
+from its own tree with every userland source touched first, so neither
+image holds the other's objects. The runs alternated, both tests in each
+run.
+
+| | base | this change | difference | Welch t |
+|---|---|---|---:|---:|
+| minimised score | 0.170, 0.184, 0.171 | 0.182, 0.190, 0.191 | | |
+| **mean (sd)** | **0.175** (0.008) | **0.188** (0.005) | **+0.013** (+7%) | 2.4 |
+| visible score | 0.207, 0.212, 0.206 | 0.214, 0.214, 0.213 | | |
+| **mean (sd)** | **0.208** (0.003) | **0.214** (0.001) | **+0.005** | 2.8 |
+
+Runs of one image differ by up to 0.015 minimised, so three runs a side
+show the gain but not its size exactly. Where the scored window starts
+after Cmd-M moves by up to 1.2 s from run to run, and with it how much of
+the minimise falls inside the window. The same 4 s from the Cmd-M key in
+every run (`out/030-round4/c5/episode.py`, CPU seconds, means of the three
+runs) do not depend on that:
+
+| first 4 s after Cmd-M | base | this change |
+|---|---:|---:|
+| Mac code | 1.04 | 1.75 |
+| desk, all | 1.50 | 0.67 |
+| of it `display_present` | 0.69 | 0.23 |
+| of it `outline_io` | 0.22 | 0.02 |
+| of it in the kernel | 0.31 | 0.23 |
+| deskfinder | 0.24 | 0.25 |
+| kworker (pages read back) | 0.34 | 0.34 |
+| kswapd | 0.15 | 0.13 |
+
+desk's share of the minimise fell by 0.8 s of the 16 MHz processor, and
+the Mac got 0.7 s of it. The disk side did not change: the pages read back
+at a minimise are the Finder's (it redraws its desktop window) and libc's,
+not the window manager's. A trace (`DESK_PIN_TRACE`) found 62 pages read
+back, none of them in the locked range of 108 K. So the pin costs that
+memory and did not help on this bench; it is kept, with its switch,
+for a Mac that runs a full-screen Mac long enough for the window
+manager's own code to be dropped. Not done: a smaller read-ahead on the
+root disk, and why the Finder redraws at a minimise.
+
+The visible score rose too: the 1-bit copy is cheaper wherever desk
+draws (desk 5.9% of the visible window on base, 3.2% here, one run each).
+
+Not measured: a real SE/30, IIcx, LC II or Quadra, and a screen of more
+than one bit (only the zoom pacing and the single paint apply there).
+Host tests: `make -C desktop test` (`test_display` compares the run copy
+with the plain one, `test_render` the minimise, `test_pin` the budget).
+Results: `out/030-round4/c5/`.
