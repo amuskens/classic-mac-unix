@@ -17,7 +17,7 @@ esac
 # The computer name from the Sharing control panel, else the default.
 hostname -F /etc/hostname 2>/dev/null || hostname copland
 echo
-echo "  Copland OS - booted on $(uname -m), kernel $(uname -r)"
+echo "  Copland OS - booted on $(uname -m), kernel $(uname -r) $(uname -v | cut -d" " -f1)"
 grep -E '^(CPU|MMU|FPU|Model|System Memory)' /proc/hardware 2>/dev/null | sed 's/^/  /'
 echo "  $(free -k | awk '/Mem:/ {printf "RAM: %d KB total, %d KB free", $2, $4}')"
 echo
