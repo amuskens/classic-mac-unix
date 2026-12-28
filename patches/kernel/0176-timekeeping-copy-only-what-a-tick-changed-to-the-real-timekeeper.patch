@@ -33,7 +33,7 @@ field differs.  It is for test kernels: it costs two memcmp()s a tick.
 diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
 --- a/kernel/time/timekeeping.c
 +++ b/kernel/time/timekeeping.c
-@@ -706,6 +706,110 @@ static void timekeeping_restore_shadow(struct tk_data *tkd)
+@@ -706,6 +706,116 @@ static void timekeeping_restore_shadow(struct tk_data *tkd)
  	memcpy(&tkd->shadow_timekeeper, &tkd->timekeeper, sizeof(tkd->timekeeper));
  }
  
@@ -76,6 +76,7 @@ diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
 +{
 +	struct timekeeper *tk = &tkd->shadow_timekeeper;
 +	struct timekeeper *rtk = &tkd->timekeeper;
++	bool bad_base = false, bad_field = false;
 +	u32 nsec;
 +
 +	write_seqcount_begin(&tkd->seq);
@@ -131,20 +132,25 @@ diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
 +		memcpy(&ref, tk, sizeof(ref));
 +		tk_update_ktime_data(&ref);
 +		ref.tkr_mono.base_real = ref.tkr_mono.base + ref.offs_real;
-+		if (memcmp(&ref, tk, sizeof(ref)))
-+			WARN_ONCE(1, "timekeeping: timekeeping_update_tick() computed a base differently\n");
-+		if (memcmp(rtk, tk, sizeof(*tk))) {
-+			WARN_ONCE(1, "timekeeping: a tick changed a field timekeeping_update_tick() does not copy\n");
++		bad_base = memcmp(&ref, tk, sizeof(ref));
++		bad_field = memcmp(rtk, tk, sizeof(*tk));
++		if (bad_field)
 +			memcpy(rtk, tk, sizeof(*tk));
-+		}
 +	}
 +	write_seqcount_end(&tkd->seq);
++
++	/*
++	 * Warn outside the seqcount write: a time read in the printk path
++	 * would spin on it for ever.
++	 */
++	WARN_ONCE(bad_base, "timekeeping: timekeeping_update_tick() computed a base differently\n");
++	WARN_ONCE(bad_field, "timekeeping: a tick changed a field timekeeping_update_tick() does not copy\n");
 +}
 +
  static void timekeeping_update_from_shadow(struct tk_data *tkd, unsigned int action)
  {
  	struct timekeeper *tk = &tkd->shadow_timekeeper;
-@@ -2408,7 +2512,11 @@ static bool __timekeeping_advance(struct tk_data *tkd, enum timekeeping_adv_mode
+@@ -2408,7 +2518,11 @@ static bool __timekeeping_advance(struct tk_data *tkd, enum timekeeping_adv_mode
  	if (orig_offset != offset)
  		tk_update_coarse_nsecs(tk);
  

@@ -11,16 +11,17 @@ In low resolution mode cpu_base->expires_next already is a lower bound
 of every queued expiry: hrtimer_reprogram() lowers it when a timer is
 queued first, hrtimer_force_reprogram() recomputes it when the first
 one is removed, and expiry only ever removes timers.  Recompute it
-exactly after each run and in retrigger_next_event(), and return from
-hrtimer_run_queues() early when it and softirq_expires_next are both
-later than the coarse monotonic time plus three ticks, no clock was
-set since the bases took their offsets (clock_was_set_seq) and no leap
-second is near.  The coarse time is the one the same tick's
-update_wall_time() has just accumulated, at most one tick behind the
-clock; a timer due within the three ticks is checked as before, so no
-timer runs later than before.  ktime_lowres_none_due() in
-timekeeping.c makes the test under the timekeeper's seqcount without
-reading the clock.
+exactly after each run, after each soft timer run (which takes a clock
+set's offsets and clock_was_set_seq too) and in
+retrigger_next_event(), and return from hrtimer_run_queues() early
+when it and softirq_expires_next are both later than the coarse
+monotonic time plus three ticks, no clock was set since the bases took
+their offsets (clock_was_set_seq) and no leap second is near.  The
+coarse time is the one the same tick's update_wall_time() has just
+accumulated, at most one tick behind the clock; a timer due within the
+three ticks is checked as before, so no timer runs later than before.
+ktime_lowres_none_due() in timekeeping.c makes the test under the
+timekeeper's seqcount without reading the clock.
 
 hrtimer_lowres_skip=0 on the command line, or 0 in
 /sys/module/kernel/parameters/hrtimer_lowres_skip, runs every tick in
@@ -63,7 +64,24 @@ diff --git a/kernel/time/hrtimer.c b/kernel/time/hrtimer.c
  	else
  		hrtimer_update_next_event(base);
  	raw_spin_unlock(&base->lock);
-@@ -1992,6 +2004,33 @@ void hrtimer_run_queues(void)
+@@ -1865,6 +1877,16 @@ static __latent_entropy void hrtimer_run_softirq(void)
+ 	cpu_base->softirq_activated = 0;
+ 	hrtimer_update_softirq_timer(cpu_base, true);
+ 
++	/*
++	 * hrtimer_update_base() above took the offsets of a clock set and
++	 * its clock_was_set_seq, so the next tick's hrtimer_run_queues()
++	 * would not take the slow way for it: recompute expires_next with
++	 * the new offsets, or a hard CLOCK_REALTIME timer that the set made
++	 * due could be skipped past its expiry.
++	 */
++	if (hrtimer_lowres_skip && !hrtimer_hres_active(cpu_base))
++		cpu_base->expires_next = hrtimer_update_next_event(cpu_base);
++
+ 	raw_spin_unlock_irqrestore(&cpu_base->lock, flags);
+ 	hrtimer_cpu_base_unlock_expiry(cpu_base);
+ }
+@@ -1992,6 +2014,34 @@ void hrtimer_run_queues(void)
  	}
  
  	raw_spin_lock_irqsave(&cpu_base->lock, flags);
@@ -75,11 +93,12 @@ diff --git a/kernel/time/hrtimer.c b/kernel/time/hrtimer.c
 +	 * cpu_base->expires_next is kept a lower bound of every queued
 +	 * expiry: hrtimer_reprogram() lowers it when a timer is queued
 +	 * first, hrtimer_force_reprogram() recomputes it when the first one
-+	 * goes, and it is recomputed below after a run and in
-+	 * retrigger_next_event().  A clock set changes the offsets of the
-+	 * REALTIME, BOOTTIME and TAI bases and with them their expiries in
-+	 * CLOCK_MONOTONIC; it moves clock_was_set_seq, and then the tick
-+	 * takes the slow way, which takes the new offsets.  So when
++	 * goes, and it is recomputed below after a run, in
++	 * hrtimer_run_softirq() and in retrigger_next_event().  A clock set
++	 * changes the offsets of the REALTIME, BOOTTIME and TAI bases and
++	 * with them their expiries in CLOCK_MONOTONIC; it moves
++	 * clock_was_set_seq, and then the tick takes the slow way, which
++	 * takes the new offsets (or the soft run does, and recomputes).  So when
 +	 * expires_next and softirq_expires_next are both beyond the coarse
 +	 * time plus three ticks, nothing is due, and the clock need not be
 +	 * read: a timer due sooner than that is checked as before, so none
@@ -97,7 +116,7 @@ diff --git a/kernel/time/hrtimer.c b/kernel/time/hrtimer.c
  	now = hrtimer_update_base(cpu_base);
  
  	if (!ktime_before(now, cpu_base->softirq_expires_next)) {
-@@ -2001,6 +2040,8 @@ void hrtimer_run_queues(void)
+@@ -2001,6 +2051,8 @@ void hrtimer_run_queues(void)
  	}
  
  	__hrtimer_run_queues(cpu_base, now, flags, HRTIMER_ACTIVE_HARD);
@@ -109,7 +128,7 @@ diff --git a/kernel/time/hrtimer.c b/kernel/time/hrtimer.c
 diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
 --- a/kernel/time/timekeeping.c
 +++ b/kernel/time/timekeeping.c
-@@ -2738,6 +2738,35 @@ ktime_t ktime_get_update_offsets_now(unsigned int *cwsseq, ktime_t *offs_real,
+@@ -2744,6 +2744,35 @@ ktime_t ktime_get_update_offsets_now(unsigned int *cwsseq, ktime_t *offs_real,
  	return base;
  }
  
