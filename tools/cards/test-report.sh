@@ -42,6 +42,17 @@ printf 'I: Bus=0017\nN: Name="ADB keyboard"\nP: Phys=adb2:2.c2/input\n' > $d/pro
 echo "mac:x:501:20:Mac:/home/mac:/bin/sh" > $d/etc/passwd
 echo mac > $d/etc/autologin
 chown 501:20 $d/home/mac
+# Secrets the report must never carry: password hashes, Wi-Fi profiles and
+# their log, ssh keys, the user's files, the environment
+echo 'mac:$5$SECRETSHADOW:20000:0:99999:7:::' > $d/etc/shadow; chmod 600 $d/etc/shadow
+mkdir -p $d/etc/bluescsi-wifi $d/home/mac/.ssh $d/home/mac/Documents
+echo 'ssid=Home psk=SECRETPSK' > $d/etc/bluescsi-wifi/Home
+echo 'joined Home with SECRETPSK' > $d/var/log/bluescsi-wifi.log
+echo SECRETKEY > $d/home/mac/.ssh/id_ed25519
+echo SECRETDOC > $d/home/mac/Documents/letter
+export SECRET_TOKEN=SECRETENV
+# copland-report as root writes the user's copy through su: the user must exist
+echo 'mac:x:501:20:Mac:/home/mac:/bin/sh' >> /etc/passwd
 printf 'boot     2026-12-23 20:00:00 UTC\nshutdown 2026-12-23 21:00:00 UTC\nboot     2026-12-24 09:30:05 UTC\n' > $d/var/log/boots.log
 cat > $d/var/log/dmesg.boot <<'EOF'
 [    0.000000] Linux version 6.18.68 (test)
@@ -93,18 +104,21 @@ check "boot log not wrapped" '! has $r "had already wrapped"'
 check "boot log included" 'has $r "Fix your bootloader"'
 check "current log included" 'has $r "later line"'
 check "tester notes" 'has $r "Shut Down (Special menu > Shut Down)"'
+check "no secrets in the report" '! grep -qE "SECRET(SHADOW|PSK|KEY|DOC|ENV)" $r'
 cp $r /out/ci.txt 2>/dev/null
 
 # Root, no -o: the copy goes into the autologin user's ~/Mac, owned by them;
 # a link left there is replaced, never followed
 mkdir -m 0700 $d/home/mac/Mac && chown 501:20 $d/home/mac/Mac
 echo keep > /t/victim; ln -s /t/victim $d/home/mac/Mac/copland-report.txt
+touch /t/mark; sleep 1
 COPLAND_REPORT_ROOT=$d COPLAND_REPORT_DMESG=$d/now.dmesg sh /bin2/copland-report > /t/ci.out 2>&1
 f=$d/home/mac/Mac/copland-report.txt
 check "copy in ~/Mac" '[ -f $f ] && [ ! -L $f ] && has $f "Gestalt model ID 11"'
 check "copy owned by the user" '[ "$(stat -c %u:%g:%a $f)" = 501:20:600 ]'
 check "link not followed" '[ "$(cat /t/victim)" = keep ]'
 check "says where it saved" 'has /t/ci.out "saved $f"'
+check "nothing else written in the home" '[ "$(find $d/home/mac /t -newer /t/mark ! -type d | grep -v -e /t/ci.out | grep -v /Mac/copland-report.txt)" = "" ]'
 check "no boot volume in a fake root" '! has /t/ci.out "boot volume"'
 rm -f $f; rm -rf $d/home/mac/Mac; ln -s /t /home/linked 2>/dev/null
 ln -s /t $d/home/mac/Mac

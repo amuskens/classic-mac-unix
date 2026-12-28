@@ -288,13 +288,17 @@ home=$(awk -F: -v u="${user:-mac}" '$1 == u && $3 >= 500 { print $6 }' $R/etc/pa
 if [ -n "$home" ] && [ -d "$R$home" ] && [ ! -L "$R$home" ]; then
     share=$R$home/Mac f=$R$home/Mac/copland-report.txt
     if [ "$uid" = 0 ]; then
-        # As S10cards does: ~/Mac must be a real folder of the user's (made
-        # 0700 if missing, as macbox would); the name is removed first and a
-        # new file made, so a link the user left there is never followed
-        ids=$(stat -c %u:%g "$R$home")
-        [ -e "$share" ] || [ -L "$share" ] || { mkdir -m 0700 "$share" && chown "$ids" "$share"; }
-        if [ -d "$share" ] && [ ! -L "$share" ] && [ "$(stat -c %u:%g "$share")" = "$ids" ] &&
-           rm -f "$f" && ( set -C; umask 077; cat "$tmp/report" > "$f" ) 2>/dev/null && chown "$ids" "$f"; then
+        # Root never writes or chowns in the user's home: the user's own
+        # shell does (su, as macbox-local does), reading the report on its
+        # standard input. Otherwise a link or a folder swapped in between
+        # the checks and the write (the user owns ~ and ~/Mac) could steer
+        # root's write, or a chown that follows links, at a system file.
+        # ~/Mac must be a real folder (made 0700 if missing, as macbox
+        # would); a link left at the report's name is replaced.
+        if su -s /bin/sh "${user:-mac}" -c 'umask 077
+            [ -e "$0" ] || [ -L "$0" ] || mkdir "$0" || exit 1
+            [ -d "$0" ] && [ ! -L "$0" ] && rm -f "$1" && cat > "$1"' \
+            "$share" "$f" < "$tmp/report" 2>/dev/null; then
             saved "$f"
         fi
     else
@@ -308,8 +312,14 @@ fi
 mac_text() { head -c 30000 "$1" | tr '\n' '\r'; }
 dev=$(one $R/etc/macbox/bootvol)
 if [ -n "$bootvol_ok" ] && [ "$uid" = 0 ] && [ -z "$R" ] && [ -n "$dev" ] && [ -b "$dev" ]; then
-    if grep -q "^$dev " /proc/mounts; then
-        echo "copland-report: $dev is mounted already; not writing to the Mac boot volume" >&2
+    # In use already: mounted under any name (by device number), or behind
+    # a loop device (S48volumes' read-only views). A read-write mount beside
+    # another user of the volume would leave that one with stale blocks.
+    devno=$(stat -L -c '%t %T' "$dev" 2>/dev/null | { read -r ma mi && echo "$((0x$ma)):$((0x$mi))"; })
+    real=$(readlink -f "$dev")
+    if awk -v d="$devno" '$3 == d { f = 1 } END { exit !f }' /proc/self/mountinfo ||
+       grep -qsxF -e "$dev" -e "$real" /sys/block/loop*/loop/backing_file; then
+        echo "copland-report: $dev is in use (mounted, or behind a loop device); not writing to the Mac boot volume" >&2
     else
         m=/run/copland-report-vol
         mkdir -m 0700 "$m" 2>/dev/null
