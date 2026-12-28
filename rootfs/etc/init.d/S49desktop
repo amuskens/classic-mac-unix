@@ -87,6 +87,8 @@ fi
     # (then a marker stays: the console login waits until init stops it).
     [ ! -e /run/desk/shutdown ] || exit "$rc"
     /usr/bin/desk -R
+    # (the first-password step may have renamed the account)
+    user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
     # A desk that ended while the user still has no password (a crash, or
     # a screen too small for the step): no login as the user on tty1 yet.
     # "console" tells autologin to ask for the password there, as root, on

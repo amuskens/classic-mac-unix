@@ -111,6 +111,8 @@ Find the IPv4 address in **Control Panels > Network**. Substitute it for
 HOST below. On first connection verify the SSH fingerprint against the
 output of `ssh-keygen -lf` on a trusted copy of the Quadra's
 `/etc/remote/hostkey.pub`. A rebuilt disk generates a new host key.
+If you gave the account another user name at the first start, use it in
+place of `mac`.
 
 ```sh
 ssh -i ~/.ssh/copland_quadra_test -o IdentitiesOnly=yes mac@HOST 'deskstat'

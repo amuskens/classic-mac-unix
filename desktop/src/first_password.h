@@ -124,17 +124,45 @@ static inline void user_box(Surface *s, int i, const char *label, const char *te
 }
 
 /* ------------------------------------------------------------- the step */
+/* The account name, as mkuser takes it; upper case is typed as lower. */
+enum { NAME_OK, NAME_EMPTY, NAME_BAD, NAME_TAKEN };
+
+static inline int name_check(const char *name)
+{
+	if (!*name)
+		return NAME_EMPTY;
+	if (!((*name >= 'a' && *name <= 'z') || *name == '_') || strlen(name) > 31 ||
+	    strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_-") != strlen(name))
+		return NAME_BAD;
+	return NAME_OK;
+}
+
+static inline const char *name_message(int verdict)
+{
+	switch (verdict) {
+	case NAME_EMPTY: return "Type a user name.";
+	case NAME_BAD: return "User names: a-z, 0-9, - and _, and a letter first.";
+	case NAME_TAKEN: return "That user name is taken. Choose another one.";
+	}
+	return "";
+}
+
+enum { FIRST_NONE, FIRST_DRAW, FIRST_SAVE, FIRST_CANCEL, FIRST_RESTART, FIRST_SHUTDOWN };
 typedef struct {
 	char name[32];		/* the account */
+	char user[32];		/* the name typed for it (rename) */
+	int rename;		/* the shipped account, never used: ask for its name too */
+	int selected;		/* the whole name is selected: typing replaces it */
 	int admin;		/* in group admin: may become root with doas */
 	int boot;		/* before its desktop: Restart and Shut Down, nothing else */
-	int field;		/* 0 new password, 1 verify */
+	int field;		/* the row with the focus: [name,] new password, verify */
+	int down;		/* the button held down (FIRST_SAVE...), or 0 */
+	int busy;		/* the button whose work is under way: no input until it ends */
 	char pass[PASS_FIELD], again[PASS_FIELD];
 	char status[96];
 } FirstStep;
 
-enum { FIRST_KEY, FIRST_BACK, FIRST_TAB, FIRST_ENTER, FIRST_ESC, FIRST_CLICK };
-enum { FIRST_NONE, FIRST_DRAW, FIRST_SAVE, FIRST_CANCEL, FIRST_RESTART, FIRST_SHUTDOWN };
+enum { FIRST_KEY, FIRST_BACK, FIRST_TAB, FIRST_ENTER, FIRST_ESC, FIRST_CLICK, FIRST_RELEASE };
 
 /* Buttons on the row at y 216-240 */
 #define FIRST_RESTART_X 16
@@ -146,41 +174,75 @@ enum { FIRST_NONE, FIRST_DRAW, FIRST_SAVE, FIRST_CANCEL, FIRST_RESTART, FIRST_SH
 #define FIRST_SAVE_X 319
 #define FIRST_SAVE_W 76
 
+static inline int first_rows(const FirstStep *f) { return f->rename ? 3 : 2; }
+
+static inline char *first_field(FirstStep *f, int i)
+{
+	if (f->rename && !i--)
+		return f->user;
+	return i ? f->again : f->pass;
+}
+
 static inline void first_reason(const FirstStep *f, char *line, size_t len)
 {
-	if (f->admin)
+	if (f->rename)
+		snprintf(line, len, "You are the administrator: the password guards the system.");
+	else if (f->admin)
 		snprintf(line, len, "%.16s is an administrator: this password guards the system.", f->name);
 	else
 		snprintf(line, len, "This password keeps your files private.");
 }
 
+static inline void first_button(Surface *s, const FirstStep *f, int id, int x, int w, const char *label)
+{
+	unsigned flags = id == FIRST_SAVE ? BUTTON_DEFAULT : 0;
+	if (f->busy ? f->busy == id : f->down == id) flags |= BUTTON_DOWN;
+	else if (f->busy) flags |= BUTTON_DISABLED;
+	gfx_button(s, rect_make(x, 216, w, 24), label, flags);
+}
+
 static inline void first_draw(Surface *s, const FirstStep *f)
 {
 	char line[96];
-	user_frame(s, "Choose a Password");
-	snprintf(line, sizeof line, "Set a password for %.20s to continue.", f->name);
+	int row = 0, y = f->rename ? 152 : 134, step = f->rename ? 16 : 18;
+	user_frame(s, f->rename ? "Welcome to Copland OS" : "Choose a Password");
+	if (f->rename)
+		snprintf(line, sizeof line, "Choose your user name and a password.");
+	else
+		snprintf(line, sizeof line, "Set a password for %.20s to continue.", f->name);
 	gfx_text(s, 16, 44, line, C_BLACK, 1);
-	user_box(s, 0, "New password", f->pass, 1, f->field == 0);
-	user_box(s, 1, "Verify password", f->again, 1, f->field == 1);
+	if (f->rename) {
+		user_box(s, 0, "User name", f->user, 0, f->field == 0 && !f->selected);
+		if (f->field == 0 && f->selected) {
+			Rect r = rect_make(144, 55, 250, 22);
+			gfx_frame(s, rect_inset(r, -2), C_BLACK);
+			gfx_fill(s, rect_make(148, 58, gfx_text_width(f->user, 0) + 4, 16), C_BLACK);
+			gfx_text(s, 150, 70, f->user, C_WHITE, 0);
+		}
+		row = 1;
+	}
+	user_box(s, row, "New password", f->pass, 1, f->field == row);
+	user_box(s, row + 1, "Verify password", f->again, 1, f->field == row + 1);
 	first_reason(f, line, sizeof line);
-	gfx_text(s, 16, 134, line, C_BLACK, 0);
-	gfx_text(s, 16, 152, "Use 8 to 64 characters. Passwords are case-sensitive.", C_BLACK, 0);
-	if (f->boot)
-		gfx_text(s, 16, 170, "The desktop starts when the password is set.", C_BLACK, 0);
+	gfx_text(s, 16, y, line, C_BLACK, 0);
+	gfx_text(s, 16, y + step, "Use 8 to 64 characters. Passwords are case-sensitive.", C_BLACK, 0);
+	if (f->boot && !f->rename)
+		gfx_text(s, 16, y + 2 * step, "The desktop starts when the password is set.", C_BLACK, 0);
 	gfx_text(s, 16, 202, f->status, C_BLACK, 0);
 	if (f->boot) {
-		gfx_button(s, rect_make(FIRST_RESTART_X, 216, FIRST_RESTART_W, 24), "Restart", 0);
-		gfx_button(s, rect_make(FIRST_SHUTDOWN_X, 216, FIRST_SHUTDOWN_W, 24), "Shut Down", 0);
+		first_button(s, f, FIRST_RESTART, FIRST_RESTART_X, FIRST_RESTART_W, "Restart");
+		first_button(s, f, FIRST_SHUTDOWN, FIRST_SHUTDOWN_X, FIRST_SHUTDOWN_W, "Shut Down");
 	} else
-		gfx_button(s, rect_make(FIRST_CANCEL_X, 216, FIRST_CANCEL_W, 24), "Cancel", 0);
-	gfx_button(s, rect_make(FIRST_SAVE_X, 216, FIRST_SAVE_W, 24), "Save", BUTTON_DEFAULT);
+		first_button(s, f, FIRST_CANCEL, FIRST_CANCEL_X, FIRST_CANCEL_W, "Cancel");
+	first_button(s, f, FIRST_SAVE, FIRST_SAVE_X, FIRST_SAVE_W, f->rename ? "OK" : "Save");
 }
 
 static inline void first_clear(FirstStep *f)
 {
 	pass_wipe(f->pass, sizeof f->pass);
 	pass_wipe(f->again, sizeof f->again);
-	f->field = 0;
+	f->field = f->rename;
+	f->selected = 0;
 }
 
 static inline void first_error(FirstStep *f, const char *msg)
@@ -189,22 +251,84 @@ static inline void first_error(FirstStep *f, const char *msg)
 	snprintf(f->status, sizeof f->status, "%s", msg);
 }
 
-static inline int first_inside(int x, int y, int x0, int w)
+/* The name was refused: back to it, selected, with the passwords kept */
+static inline void first_name_error(FirstStep *f, int verdict)
 {
-	return y >= 216 && y < 240 && x >= x0 && x < x0 + w;
+	f->field = 0;
+	f->selected = *f->user != 0;
+	snprintf(f->status, sizeof f->status, "%s", name_message(verdict));
 }
 
-/* One event, in panel coordinates for a click. FIRST_SAVE means: both
- * fields hold the same acceptable password, to be set now. */
+/* The step's work starts (BUTTON) or ends (0) */
+static inline void first_busy(FirstStep *f, int button)
+{
+	f->busy = button;
+	f->down = 0;
+	snprintf(f->status, sizeof f->status, "%s",
+	         button == FIRST_SAVE ? "Setting up your account. One moment..." :
+	         button == FIRST_RESTART ? "Restarting..." :
+	         button == FIRST_SHUTDOWN ? "Shutting down..." : "");
+}
+
+static inline int first_hit(const FirstStep *f, int x, int y)
+{
+	static const struct { int id, x, w, boot; } b[] = {
+		{FIRST_RESTART, FIRST_RESTART_X, FIRST_RESTART_W, 1},
+		{FIRST_SHUTDOWN, FIRST_SHUTDOWN_X, FIRST_SHUTDOWN_W, 1},
+		{FIRST_CANCEL, FIRST_CANCEL_X, FIRST_CANCEL_W, 0},
+		{FIRST_SAVE, FIRST_SAVE_X, FIRST_SAVE_W, -1},
+	};
+	if (y >= 216 && y < 240)
+		for (int i = 0; i < 4; i++)
+			if ((b[i].boot < 0 || b[i].boot == !!f->boot) && x >= b[i].x && x < b[i].x + b[i].w)
+				return b[i].id;
+	return FIRST_NONE;
+}
+
+/* Save: what is wrong is said, else FIRST_SAVE */
+static inline int first_submit(FirstStep *f)
+{
+	int verdict = f->rename ? name_check(f->user) : NAME_OK;
+	if (verdict != NAME_OK) {
+		first_name_error(f, verdict);
+		return FIRST_DRAW;
+	}
+	verdict = pass_check(f->pass, f->again);
+	if (verdict != PASS_OK) {
+		first_error(f, pass_message(verdict));
+		return FIRST_DRAW;
+	}
+	return FIRST_SAVE;
+}
+
+/* One event, in panel coordinates for the mouse. A button is drawn pressed
+ * while it is held and acts when it is released on it, as on a Mac.
+ * FIRST_SAVE means: an acceptable name, and both password fields hold the
+ * same acceptable password, to be set now. */
 static inline int first_input(FirstStep *f, int kind, int ch, int x, int y)
 {
-	char *p = f->field ? f->again : f->pass;
+	if (f->busy)
+		return FIRST_NONE;
+	char *p = first_field(f, f->field);
 	size_t len = strlen(p);
+	int rows = first_rows(f);
 	switch (kind) {
 	case FIRST_KEY:
 		if (ch < 32 || ch > 126)
 			return FIRST_NONE;
-		if (len >= PASS_MAX) {
+		if (p == f->user) {
+			char one[2] = {(char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch), 0};
+			if (f->selected)
+				len = 0;
+			if (!strspn(one, "abcdefghijklmnopqrstuvwxyz0123456789_-") || len >= sizeof f->user - 1) {
+				snprintf(f->status, sizeof f->status, "%s", len >= sizeof f->user - 1 ?
+				         "Use at most 31 characters." : name_message(NAME_BAD));
+				return FIRST_DRAW;
+			}
+			f->selected = 0;
+			*f->status = 0;
+			ch = *one;
+		} else if (len >= PASS_MAX) {
 			snprintf(f->status, sizeof f->status, "%s", pass_message(PASS_LONG));
 			return FIRST_DRAW;
 		}
@@ -214,40 +338,43 @@ static inline int first_input(FirstStep *f, int kind, int ch, int x, int y)
 	case FIRST_BACK:
 		if (!len)
 			return FIRST_NONE;
-		p[len-1] = 0;
+		p[p == f->user && f->selected ? 0 : len-1] = 0;
+		f->selected = 0;
 		return FIRST_DRAW;
 	case FIRST_TAB:
-		f->field ^= 1;
+		f->field = (f->field + (ch < 0 ? rows - 1 : 1)) % rows;
+		f->selected = f->rename && !f->field && *f->user;
 		return FIRST_DRAW;
 	case FIRST_ESC:
 		return f->boot ? FIRST_NONE : FIRST_CANCEL;
 	case FIRST_CLICK:
-		if (f->boot && first_inside(x, y, FIRST_RESTART_X, FIRST_RESTART_W))
-			return FIRST_RESTART;
-		if (f->boot && first_inside(x, y, FIRST_SHUTDOWN_X, FIRST_SHUTDOWN_W))
-			return FIRST_SHUTDOWN;
-		if (!f->boot && first_inside(x, y, FIRST_CANCEL_X, FIRST_CANCEL_W))
-			return FIRST_CANCEL;
-		if (!first_inside(x, y, FIRST_SAVE_X, FIRST_SAVE_W)) {
-			if (x >= 144 && x < 394 && ((y >= 55 && y < 77) || (y >= 84 && y < 106))) {
-				f->field = y >= 84;
+		f->down = first_hit(f, x, y);
+		if (f->down)
+			return FIRST_DRAW;
+		for (int i = 0; i < rows; i++)
+			if (x >= 144 && x < 394 && y >= 55 + i * 29 && y < 77 + i * 29) {
+				f->field = i;
+				f->selected = 0;
 				return FIRST_DRAW;
 			}
+		return FIRST_NONE;
+	case FIRST_RELEASE: {
+		int id = f->down;
+		if (!id)
 			return FIRST_NONE;
-		}
-		/* fall through: Save */
-	case FIRST_ENTER: {
-		if (kind == FIRST_ENTER && !f->field && *f->pass && !*f->again) {
-			f->field = 1;	/* Return after the first field: on to the second */
+		f->down = 0;
+		if (first_hit(f, x, y) != id)
 			return FIRST_DRAW;
-		}
-		int verdict = pass_check(f->pass, f->again);
-		if (verdict != PASS_OK) {
-			first_error(f, pass_message(verdict));
-			return FIRST_DRAW;
-		}
-		return FIRST_SAVE;
+		return id == FIRST_SAVE ? first_submit(f) : id;
 	}
+	case FIRST_ENTER:
+		/* Return goes on to the next empty field, from the last one it saves */
+		if (f->field + 1 < rows && *p && !*first_field(f, f->field + 1)) {
+			f->field++;
+			f->selected = 0;
+			return FIRST_DRAW;
+		}
+		return first_submit(f);
 	}
 	return FIRST_NONE;
 }

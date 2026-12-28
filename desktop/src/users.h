@@ -15,6 +15,7 @@ enum { U_LIST = 1, U_ADD, U_PASSWORD, U_TOGGLE, U_LOCK, U_SWITCH, U_OUT, U_LOGIN
 enum { UW = PANEL_W, UH = PANEL_H, VISIBLE_USERS = 7 };
 /* While the step runs before a session, root's marker for the console
  * login (autologin waits on tty1) and for S49desktop */
+#define NAMEUSER "/usr/sbin/nameuser"
 #define FIRST_MARK "/run/desk/first-password"
 typedef struct {
 	char name[32];
@@ -30,6 +31,10 @@ static struct {
 } users;
 static FirstStep first;
 static char **desk_argv;	/* desk's own command line, for the session after the step */
+static char **desk_user;	/* the user's name in it */
+/* Work for the step, or a restart or shutdown, in a child: the event loop
+ * goes on, so the pointer moves and its watch turns meanwhile. */
+static struct { pid_t pid; int power; uint32_t deadline; } job;
 
 static int person(const struct passwd *p)
 {
@@ -77,13 +82,16 @@ static int default_account(const char *name)
 	return match;
 }
 
-/* Fixed executable and arguments, never shell commands or passwords in argv. */
-static int account_run(const char *input, char *const argv[])
+/* Fixed executable and arguments, never shell commands or passwords in argv.
+ * Returns the child, which the caller or the main loop reaps. */
+static pid_t account_start(const char *input, char *const argv[], int *sent)
 {
 	int fd[2];
+	*sent = 0;
 	if (pipe2(fd, O_CLOEXEC)) return -1;
 	pid_t child = fork();
 	if (!child) {
+		setpriority(PRIO_PROCESS, 0, 0);	/* below desk: input comes first */
 		if (dup2(fd[0], 0) < 0) _exit(127);
 		int nullfd = open("/dev/null", O_WRONLY);
 		if (nullfd < 0 || dup2(nullfd, 1) < 0 || dup2(nullfd, 2) < 0) _exit(127);
@@ -93,10 +101,16 @@ static int account_run(const char *input, char *const argv[])
 	}
 	close(fd[0]);
 	size_t len = strlen(input);
-	int sent = child > 0 && write(fd[1], input, len) == (ssize_t)len;
+	*sent = child > 0 && write(fd[1], input, len) == (ssize_t)len;
 	close(fd[1]);
+	return child;
+}
+
+static int account_run(const char *input, char *const argv[])
+{
+	int sent, status;
+	pid_t child = account_start(input, argv, &sent);
 	if (child < 0) return -1;
-	int status;
 	pid_t done;
 	do done = waitpid(child, &status, 0); while (done < 0 && errno == EINTR);
 	return sent && done == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -245,6 +259,22 @@ static void user_draw(Surface *s)
 
 static void user_paint(void) { wm_private_panel(user_draw, user_bounds()); }
 
+/* The step also asks for the account's name when it is the one the image
+ * ships: the automatic login account, uid 501, whose home folder no
+ * session has used (every session leaves dot files there). */
+static int first_rename(void)
+{
+	if (sess_uid != 501 || !default_account(sess_name) || access(NAMEUSER, X_OK)) return 0;
+	DIR *dir = opendir(sess_home);
+	if (!dir) return 0;
+	int fresh = 1;
+	struct dirent *e;
+	while (fresh && (e = readdir(dir)))
+		if (*e->d_name == '.' && strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) fresh = 0;
+	closedir(dir);
+	return fresh;
+}
+
 /* The first-password step for the session's user. BOOT: before the
  * session's programs start (desk_server_main), with Restart and Shut Down
  * as the only other ways out; otherwise during a session whose password
@@ -255,6 +285,11 @@ static void first_open(int boot, const char *status)
 {
 	clear_fields();
 	first_clear(&first);
+	first.busy = first.down = 0;
+	first.rename = boot && first_rename();
+	snprintf(first.user, sizeof first.user, "%.31s", sess_name);
+	first.field = 0;
+	first.selected = first.rename;
 	snprintf(first.name, sizeof first.name, "%.31s", sess_name);
 	first.admin = session_admin();
 	first.boot = boot;
@@ -271,13 +306,19 @@ static void first_open(int boot, const char *status)
 
 /* The step is done (the account has a password): the session starts in a
  * new desk, as enter_session() does, with this desk's own command line,
- * which now passes the check in desk_server_main. */
+ * which now passes the check in desk_server_main. It shows the welcome
+ * splash: not the picture rcS painted at boot, which the step covered. */
 static void first_done(void)
 {
 	first_clear(&first);
+	if (desk_user) *desk_user = sess_name;
+	unsetenv("DESK_SPLASH_PAINTED");
+	setenv("DESK_WELCOME", "1", 1);
 	LOG("first password: %s has a password now; starting the session", sess_name);
 	execv("/usr/bin/desk", desk_argv);
 	LOG("first password: cannot restart desk: %s", strerror(errno));
+	first_busy(&first, 0);
+	wm_wait_cursor(0);
 	snprintf(first.status, sizeof first.status, "Could not start the desktop. Restart the computer.");
 	user_paint();
 }
@@ -429,15 +470,20 @@ static void end_session(void)
  * it. (passwd at tty1 cannot: its console login waits meanwhile.) */
 static int users_timeout(uint32_t now, int timeout)
 {
-	if (users.page != U_FIRST || !first.boot) return timeout;
-	int t = (int)(users.check - now);
+	if (!job.power && (users.page != U_FIRST || !first.boot)) return timeout;
+	int t = (int)((job.power ? job.deadline : users.check) - now);
 	if (t < 0) t = 0;
 	return timeout < 0 || t < timeout ? t : timeout;
 }
 
+static void power_failed(void);
 static void users_tick(uint32_t now)
 {
-	if (users.page == U_FIRST && first.boot && (int)(now - users.check) >= 0) {
+	if (job.power && (int)(now - job.deadline) >= 0) {
+		power_failed();	/* init never stopped us: let the user try again */
+		return;
+	}
+	if (users.page == U_FIRST && first.boot && !first.busy && (int)(now - users.check) >= 0) {
 		users.check = now + 1000;
 		if (!no_password(sess_name)) first_done();
 		return;
@@ -536,6 +582,7 @@ static void user_apply(void)
 	user_paint();
 }
 
+static void first_saved(int rc);
 static void first_save(void)
 {
 	/* Only while the account still has no password: never a way round
@@ -548,9 +595,54 @@ static void first_save(void)
 		user_error("This account has a password now.");
 		return;
 	}
-	int failed = set_password(sess_name, first.pass);
+	int rename = first.rename && strcmp(first.user, sess_name);
+	if (rename) {
+		char dir[48];
+		struct stat st;
+		snprintf(dir, sizeof dir, "/home/%s", first.user);
+		if (getpwnam(first.user) || !lstat(dir, &st)) {
+			first_name_error(&first, NAME_TAKEN);
+			user_paint();
+			return;
+		}
+	}
+	/* chpasswd's line on standard input, for nameuser too */
+	char line[136];
+	int sent;
+	snprintf(line, sizeof line, "%s:%s\n", rename ? first.user : sess_name, first.pass);
+	job.pid = rename ? account_start(line, (char *[]){NAMEUSER, sess_name, first.user, NULL}, &sent)
+	                 : account_start(line, (char *[]){"/bin/busybox", "chpasswd", "-c", "sha256", NULL}, &sent);
+	explicit_bzero(line, sizeof line);
 	first_clear(&first);
-	if (failed || no_password(sess_name)) {
+	first_busy(&first, FIRST_SAVE);
+	wm_wait_cursor(1);
+	user_paint();
+	if (job.pid < 0) first_saved(-1);
+}
+
+/* The child of first_save ended with RC */
+static void first_saved(int rc)
+{
+	job.pid = 0;
+	first_busy(&first, 0);
+	wm_wait_cursor(0);
+	if (first.rename && strcmp(first.user, sess_name)) {
+		/* nameuser: renamed, whatever became of the password? */
+		char old[sizeof sess_name];
+		strcpy(old, sess_name);
+		if (lookup_user(first.user)) {
+			LOG("first password: account %s renamed to %s", old, sess_name);
+			snprintf(first.name, sizeof first.name, "%.31s", sess_name);
+		} else {
+			LOG("first password: could not rename %s to %s (%d)", old, first.user, rc);
+			if (rc == 3) first_name_error(&first, NAME_TAKEN);
+			else first_error(&first, shadow_read_only() ? first_failure(1) :
+			                 "The user name could not be changed. Try again.");
+			user_paint();
+			return;
+		}
+	}
+	if (rc || no_password(sess_name)) {
 		int ro = shadow_read_only();
 		LOG("first password: chpasswd failed for %s%s", sess_name, ro ? " (/etc is read-only)" : "");
 		snprintf(first.status, sizeof first.status, "%s", first_failure(ro));
@@ -558,7 +650,14 @@ static void first_save(void)
 		return;
 	}
 	LOG("first password: set for %s at the screen", sess_name);
-	if (first.boot) { first_done(); return; }
+	if (first.boot) {
+		first_busy(&first, FIRST_SAVE);
+		snprintf(first.status, sizeof first.status, "Opening your desktop...");
+		wm_wait_cursor(1);
+		user_paint();
+		first_done();
+		return;
+	}
 	int next = users.next;
 	users.next = 0;
 	if (next) {
@@ -568,6 +667,49 @@ static void first_save(void)
 	user_page(U_LIST);
 	strcpy(users.status, "Account updated.");
 	user_paint();
+}
+
+/* Special > Restart and Shut Down, and the step's buttons. init does the
+ * rest (/etc/init.d/shutdown, which also syncs); until it stops desk the
+ * pointer is a watch. */
+static void power_start(int cmd)
+{
+	int sent;
+	if (job.pid || job.power) return;
+	job.power = cmd;
+	job.deadline = now_ms() + 90000;
+	wm_wait_cursor(1);
+	if (users.page == U_FIRST) {
+		first_clear(&first);
+		first_busy(&first, cmd == CMD_SHUTDOWN ? FIRST_SHUTDOWN : FIRST_RESTART);
+		user_paint();
+	}
+	job.pid = account_start("", (char *[]){cmd == CMD_SHUTDOWN ? "/sbin/poweroff" : "/sbin/reboot", NULL}, &sent);
+	if (job.pid < 0) power_failed();
+}
+
+static void power_failed(void)
+{
+	job.pid = 0;
+	job.power = 0;
+	wm_wait_cursor(0);
+	LOG("could not request a system shutdown");
+	if (users.page == U_FIRST) {
+		first_busy(&first, 0);
+		snprintf(first.status, sizeof first.status, "The computer did not respond. Try again.");
+		user_paint();
+	} else
+		wm_note("Copland", "Could not request a system shutdown.", 320, 96, -1, -1);
+}
+
+/* From the main loop, for each child that ended */
+static void users_reaped(pid_t child, int status)
+{
+	if (child != job.pid || !child) return;
+	int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+	job.pid = 0;
+	if (!job.power) first_saved(rc);
+	else if (rc) power_failed();
 }
 
 static void first_key(int kind, int ch)
@@ -601,8 +743,10 @@ static void user_input(int code, int ch)
 	int click = code == BTN_LEFT;
 	int button = click && y >= 216 && y < 240;
 	const char *label;
+	if (code == USER_RELEASE && users.page != U_FIRST) return;
 	if (users.page == U_FIRST) {
-		first_key(click ? FIRST_CLICK : code == KEY_ESC ? FIRST_ESC :
+		if (code == KEY_TAB) ch = mods & DESK_MOD_SHIFT ? -1 : 0;
+		first_key(click ? FIRST_CLICK : code == USER_RELEASE ? FIRST_RELEASE : code == KEY_ESC ? FIRST_ESC :
 		          code == KEY_ENTER || code == KEY_KPENTER ? FIRST_ENTER :
 		          code == KEY_TAB ? FIRST_TAB : code == KEY_BACKSPACE ? FIRST_BACK : FIRST_KEY, ch);
 		return;

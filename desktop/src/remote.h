@@ -421,7 +421,7 @@ static void remote_policy(int mode)
 }
 static void remote_init(void)
 {
-	if (sess_uid != 501 || strcmp(sess_name,"mac") || access("/etc/remote/authorized_keys",R_OK) ||
+	if (sess_uid != 501 || access("/etc/remote/authorized_keys",R_OK) ||
 	    !access("/run/cmdline-untrusted",F_OK)) {
 		remote_policy(0);
 		return;

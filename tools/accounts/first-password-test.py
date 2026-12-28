@@ -12,7 +12,8 @@ as built, so mac has no password, with a root shell on the serial port
    login on tty1 waits. passwd as mac from the serial port, from a new
    session, with tty1 as its standard input and under a pseudo-terminal
    is refused; doas says mac has no password yet. Then the test types into
-   the step: an empty password, a mismatch, then a good one. The session
+   the step, with the user name "mac" kept (first-name-test.py changes
+   it): an empty password, a mismatch, then a good one. The session
    starts (Finder as mac, the console login, the socket), and doas as mac
    takes that password. Then an account an administrator made without a
    password (bob): Log Out, Log In as bob with no password, the step for
@@ -40,6 +41,7 @@ from deskqemu import Desk  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", default="out/first-password")
+ap.add_argument("boots", nargs="*", help="desktop, desk-ends, console: only these (they may run side by side)")
 a = ap.parse_args()
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 KERNEL = os.environ.get("KERNEL", "out/vmlinux")
@@ -127,6 +129,7 @@ def desktop_boot():
         doas = d.sh("su mac -c 'doas id' </dev/null 2>&1", 30)
         d.step("doas: mac has no password yet", "has no password yet" in doas, doas.strip())
         # (a) the step itself
+        d.key("tab", .3)           # keep the user name, "mac"
         enter(d, "", "")
         time.sleep(1)
         d.screen("2-empty")
@@ -276,7 +279,8 @@ def console_boot():
     return d.results
 
 
-results = desktop_boot() + desk_ends_boot() + console_boot()
+BOOTS = {"desktop": desktop_boot, "desk-ends": desk_ends_boot, "console": console_boot}
+results = [r for b in a.boots or BOOTS for r in BOOTS[b]()]
 passed = sum(ok for _, ok in results)
 print(f"first-password test: {passed} of {len(results)} passed")
 with open(os.path.join(a.out, "summary.txt"), "w") as f:

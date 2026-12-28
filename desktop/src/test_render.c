@@ -2636,11 +2636,46 @@ int main(int argc, char **argv)
 	wm_startup(&scr, t, 0);
 	shot(dir, "00-startup");
 	CHECK(pix[0] == C_WHITE && pix[W * H / 2 + W / 2] != C_WHITE, "centered startup artwork");
+	{	/* the greeting after the first-password step, also where it goes on top */
+		uint8_t *keep = malloc(W * H), *one = malloc(W * H);
+		memcpy(keep, pix, W * H);
+		for (int small = 0; small < 2; small++) {
+			if (small) surface_init(&scr, pix, 512, 342, W);
+			startup_draw(&scr);
+			Rect all = startup_welcome(&scr, "clarus", 0);
+			CHECK(all.x0 >= 0 && all.y0 >= 0 && all.x1 <= scr.w && all.y1 <= scr.h, "greeting on the screen");
+			memcpy(one, pix, W * H);
+			Rect in = startup_welcome(&scr, "clarus", 5);
+			CHECK(memcmp(one, pix, W * H) && in.y1 - in.y0 == 8, "greeting's bar moves");
+			shot(dir, small ? "00-welcome-512x342" : "00-welcome");
+		}
+		surface_init(&scr, pix, W, H, W);
+		memcpy(pix, keep, W * H);
+		free(keep);
+		free(one);
+	}
 	wm_tick(t += 2000);
 	CHECK(wm_timeout(t) == 6000, "startup fallback deadline without Finder");
 	wm_tick(t += 6000);
 	CHECK(pix[0] == C_BLACK, "startup timeout restores the menu bar");
 	shot(dir, "01-empty");
+	/* The pointer as a watch: its hand moves with the clock, and the
+	 * arrow and what was under it come back */
+	{
+		uint8_t *before = malloc(W * H), *one = malloc(W * H);
+		memcpy(before, pix, W * H);
+		wm_wait_cursor(1);
+		CHECK(memcmp(before, pix, W * H), "wait pointer is drawn");
+		CHECK(wm_timeout(plat_now_ms()) <= 125, "wait pointer wakes the loop");
+		shot(dir, "01-watch");
+		memcpy(one, pix, W * H);
+		wm_tick(plat_now_ms() + 200);
+		CHECK(memcmp(one, pix, W * H), "wait pointer turns");
+		wm_wait_cursor(0);
+		CHECK(!memcmp(before, pix, W * H), "arrow restored after the wait pointer");
+		free(before);
+		free(one);
+	}
 	test_force_quit(dir, &t);
 	test_paged_menu(dir, &t);
 	WmMotion batch = {0};

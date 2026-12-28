@@ -147,6 +147,7 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_first_password $(OBJ)/shots
 	$(OBJ)/test_passwd_rule
 	sh ../tools/accounts/test-no-password.sh
+	sh ../tools/accounts/test-nameuser.sh
 # The system-call filter Expedition confines itself with, without a kernel
 $(OBJ)/test_confine: src/test_confine.c src/confine.c src/web_confine.c src/confine.h src/web_confine.h src/web_local.h
 	@mkdir -p $(OBJ)

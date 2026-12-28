@@ -59,7 +59,8 @@ case " $(cat /proc/cmdline) " in
         echo "autologin: rootshell is not enabled on this system (/etc/rootshell)"
     fi;;
 esac
-user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
+session_user() { sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null; }
+user=$(session_user)
 if [ -n "$user" ]; then
     uid=$(awk -F: -v u="$user" '$1 == u { print $3 }' /etc/passwd)
     if [ -n "$uid" ] && [ "$uid" != 0 ]; then
@@ -71,9 +72,12 @@ if [ -n "$user" ]; then
                     sleep 2
                     continue
                 fi
+                user=$(session_user)
                 no_password "$user" && first_password "$user"
                 no_password "$user" || rm -f "$mark"
             done
+            # The desktop's step may have given the account another name
+            user=$(session_user)
         fi
         exec /bin/login -f "$user"
     fi

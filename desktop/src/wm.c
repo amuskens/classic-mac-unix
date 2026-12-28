@@ -68,6 +68,38 @@ static const char *const arrow[] = {
 #define CURSOR_W 12
 #define CURSOR_H 17
 
+/* The same box as a wrist watch: a short hand at three o'clock and a long
+ * one that turns, drawn into the face by watch_frame. */
+static char watch[CURSOR_H][CURSOR_W + 1] = {
+	"..WBBBBBW...",
+	"..WBBBBBW...",
+	"..WBBBBBW...",
+	".WBBBBBBBW..",
+	"WBBWWWWWBBW.",
+	"WBWWWWWWWBW.",
+	"WBWWWWWWWBW.",
+	"WBWWWWWWWBW.",
+	"WBWWWWWWWBW.",
+	"WBWWWWWWWBW.",
+	"WBWWWWWWWBW.",
+	"WBWWWWWWWBW.",
+	"WBBWWWWWBBW.",
+	".WBBBBBBBW..",
+	"..WBBBBBW...",
+	"..WBBBBBW...",
+	"..WBBBBBW...",
+};
+enum { WATCH_MS = 125 };
+
+static void watch_frame(int n)
+{
+	static const signed char dir[8][2] = {{0,-1}, {1,-1}, {1,0}, {1,1}, {0,1}, {-1,1}, {-1,0}, {-1,-1}};
+	int dx = dir[n & 7][0], dy = dir[n & 7][1], len = dx && dy ? 2 : 3;
+	for (int y = 5; y < 12; y++) memset(watch[y] + 2, 'W', 7);
+	watch[8][6] = watch[8][7] = 'B';
+	for (int i = 0; i <= len; i++) watch[8 + i*dy][5 + i*dx] = 'B';
+}
+
 static const char WINDOWS_MENU[] = "";
 static const uint8_t desk_pat[8] = { 0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00 };
 
@@ -517,6 +549,10 @@ static uint8_t cur_save[CURSOR_W * CURSOR_H];
 /* Most of the pointer rectangle is transparent. Trim off empty margins
  * before reading from or writing to slow framebuffer memory. */
 static uint8_t cur_left[CURSOR_H], cur_right[CURSOR_H];
+static const char *cur_shape[CURSOR_H];	/* arrow or watch */
+static struct { int on, frame; uint32_t next; } waiting;
+static struct { char name[32]; int on, frame; uint32_t next; } welcome;
+enum { WELCOME_MS = 100 };
 static int screen_nest, cur_need_redraw;
 
 static Rect screen_rect(void) { return rect_make(0, 0, wm_screen->w, wm_screen->h); }
@@ -663,7 +699,7 @@ static void cursor_draw(void)
 		uint8_t *dst = wm_screen->pix + y * wm_screen->stride + l;
 		int offset = l - cur_rect.x0;
 		memcpy(cur_save + row * CURSOR_W + offset, dst, end - l);
-		const char *src = arrow[row] + offset;
+		const char *src = cur_shape[row] + offset;
 		for (int i = 0; i < end - l; i++)
 			if (src[i] != '.') dst[i] = src[i] == 'B' ? C_BLACK : C_WHITE;
 	}
@@ -1631,17 +1667,49 @@ void wm_prefs_changed(unsigned groups)
 	}
 }
 
+static void cursor_use(int is_watch)
+{
+	for (int y = 0; y < CURSOR_H; y++) {
+		const char *p = cur_shape[y] = is_watch ? watch[y] : arrow[y];
+		int l = 0, r = CURSOR_W;
+		while (l < r && p[l] == '.') l++;
+		while (r > l && p[r - 1] == '.') r--;
+		cur_left[y] = l;
+		cur_right[y] = r;
+	}
+}
+
+static void wait_show(void)
+{
+	int was = cur_drawn;
+	cursor_erase();		/* with the old shape's edges */
+	if (waiting.on) watch_frame(waiting.frame);
+	cursor_use(waiting.on);
+	if (!was) return;
+	cursor_draw();
+	plat_present(cur_rect);
+}
+
+void wm_wait_cursor(int on)
+{
+	if (waiting.on == on) return;
+	waiting.on = on;
+	waiting.frame = 0;
+	waiting.next = plat_now_ms() + WATCH_MS;
+	wait_show();
+}
+
+void wm_welcome(const char *name)
+{
+	snprintf(welcome.name, sizeof welcome.name, "%.31s", name);
+	welcome.on = 1;
+}
+
 void wm_init(Surface *screen)
 {
 	wm_screen = screen;
 	energy.input = plat_now_ms();
-	for (int y = 0; y < CURSOR_H; y++) {
-		int l = 0, r = CURSOR_W;
-		while (l < r && arrow[y][l] == '.') l++;
-		while (r > l && arrow[y][r - 1] == '.') r--;
-		cur_left[y] = l;
-		cur_right[y] = r;
-	}
+	cursor_use(0);
 	wm_ptr_x = screen->w / 2;
 	wm_ptr_y = screen->h / 2;
 	layout_menus();
@@ -1659,8 +1727,12 @@ void wm_startup(Surface *screen, uint32_t now, int painted)
 	desktop_ready = 0;
 	startup_time = now;
 	wm_init(screen);
-	if (!painted) {
+	if (!painted || welcome.on) {
 		startup_draw(screen);
+		if (welcome.on) {
+			startup_welcome(screen, welcome.name, 0);
+			welcome.next = now + WELCOME_MS;
+		}
 		plat_present(screen_rect());
 	}
 }
@@ -1668,7 +1740,7 @@ void wm_startup(Surface *screen, uint32_t now, int painted)
 static int startup_left(uint32_t now)
 {
 	uint32_t elapsed = now - startup_time;
-	unsigned limit = desktop_ready ? 1500 : 8000;
+	unsigned limit = desktop_ready ? welcome.on ? 2500 : 1500 : 8000;
 	return elapsed < limit ? limit - elapsed : 0;
 }
 
@@ -4499,7 +4571,7 @@ static int poll_cursor(Win *w, int y, int left, int end, Rect *changed)
 		int col = x - cur_rect.x0;
 		uint8_t pixel = src[x - w->content.x0];
 		if (!w->lut_identity) pixel = w->lut[pixel];
-		int opaque = arrow[row][col] != '.';
+		int opaque = cur_shape[row][col] != '.';
 		/* cursor_erase also restores transparent holes between runs. */
 		if (col >= cur_left[row] && col < cur_right[row])
 			cur_save[row * CURSOR_W + col] = pixel;
@@ -5078,12 +5150,20 @@ int wm_timeout(uint32_t now)
 	int level, d = energy_due(now, &level);
 	if (energy.level == 2) return d;
 	int t = timeout(now);
+	if (waiting.on) {
+		int w = (int)(waiting.next - now);
+		if (w < 0) w = 0;
+		if (t < 0 || w < t) t = w;
+	}
 	return d >= 0 && (t < 0 || d < t) ? d : t;
 }
 static int timeout(uint32_t now)
 {
 	if (private_panel) return 250;
-	if (startup) return startup_left(now);
+	if (startup) {
+		int left = startup_left(now), w = (int)(welcome.next - now);
+		return welcome.on && w < left ? w < 0 ? 0 : w : left;
+	}
 	/* A Space covers the native menu clock and launch animation. Keep
 	 * the existing ceiling and all input and guest display deadlines. */
 	int t = 1000;
@@ -5160,14 +5240,29 @@ void wm_tick(uint32_t now)
 	int level;
 	if (!energy_due(now, &level)) energy_set(level);
 	if (energy.level == 2) return;
+	if (waiting.on && (int)(now - waiting.next) >= 0) {
+		waiting.frame++;
+		waiting.next = now + WATCH_MS;
+		wait_show();
+	}
 	if (private_panel) return;
 	if (startup) {
-		if (startup_left(now)) return;
+		if (startup_left(now)) {
+			if (welcome.on && (int)(now - welcome.next) >= 0) {
+				plat_present(startup_welcome(wm_screen, welcome.name, ++welcome.frame));
+				welcome.next = now + WELCOME_MS;
+			}
+			return;
+		}
 		startup = 0;
 		plat_startup_palette(NULL);
 		wm_redraw_all();
 		cursor_draw();
 		plat_present(cur_rect);
+		/* The new desktop opens from the middle of the screen. */
+		if (welcome.on)
+			motion_start(rect_make(wm_screen->w/2 - 20, wm_screen->h/2 - 15, 40, 30), screen_rect(), 0);
+		welcome.on = 0;
 	}
 	if (tracking == TR_CONTENT && context.id && context.flags &&
 	    (int)(now - context.time) >= DOCK_HOLD_MS) context_open();

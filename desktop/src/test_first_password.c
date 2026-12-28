@@ -24,6 +24,23 @@ static FirstStep step(int boot, int admin)
 	return f;
 }
 
+static FirstStep naming(void)
+{
+	FirstStep f = step(1, 1);
+	strcpy(f.user, "mac");
+	f.rename = f.selected = 1;
+	return f;
+}
+
+/* The mouse goes down and up at X, Y */
+static int push(FirstStep *f, int x, int y)
+{
+	int hit = first_input(f, FIRST_CLICK, 0, x, y);
+	if (!f->down) return hit;
+	CHECK(hit == FIRST_DRAW);	/* drawn pressed */
+	return first_input(f, FIRST_RELEASE, 0, x, y);
+}
+
 static int button(int x0, int w) { return x0 + w / 2; }
 
 static void shot(const char *dir, const char *name, int w, int h, int bits, const FirstStep *f)
@@ -117,25 +134,75 @@ int main(int argc, char **argv)
 	/* No way out but the buttons: Escape and Cancel do nothing before a session */
 	f = step(1, 1);
 	CHECK(first_input(&f, FIRST_ESC, 0, 0, 0) == FIRST_NONE);
-	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_CANCEL_X, FIRST_CANCEL_W), 228) == FIRST_NONE);
-	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_RESTART);
-	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_SHUTDOWN_X, FIRST_SHUTDOWN_W), 228) == FIRST_SHUTDOWN);
-	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_RESTART_X, FIRST_RESTART_W), 215) == FIRST_NONE);
+	CHECK(push(&f, button(FIRST_CANCEL_X, FIRST_CANCEL_W), 228) == FIRST_NONE);
+	CHECK(push(&f, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_RESTART);
+	CHECK(push(&f, button(FIRST_SHUTDOWN_X, FIRST_SHUTDOWN_W), 228) == FIRST_SHUTDOWN);
+	CHECK(push(&f, button(FIRST_RESTART_X, FIRST_RESTART_W), 215) == FIRST_NONE);
 	CHECK(first_input(&f, FIRST_CLICK, 0, 5, 5) == FIRST_NONE);
 	CHECK(first_input(&f, FIRST_CLICK, 0, 200, 90) == FIRST_DRAW && f.field == 1);
 	CHECK(first_input(&f, FIRST_CLICK, 0, 200, 60) == FIRST_DRAW && f.field == 0);
-	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_SAVE_X, FIRST_SAVE_W), 228) == FIRST_DRAW &&
+	CHECK(push(&f, button(FIRST_SAVE_X, FIRST_SAVE_W), 228) == FIRST_DRAW &&
 	      !strcmp(f.status, pass_message(PASS_EMPTY)));
 	type(&f, "Copland-test1");
 	first_input(&f, FIRST_CLICK, 0, 200, 90);
 	type(&f, "Copland-test1");
-	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_SAVE_X, FIRST_SAVE_W), 228) == FIRST_SAVE);
+	CHECK(push(&f, button(FIRST_SAVE_X, FIRST_SAVE_W), 228) == FIRST_SAVE);
 	/* During a session (password emptied by root): Cancel, no power buttons */
 	f = step(0, 1);
 	CHECK(first_input(&f, FIRST_ESC, 0, 0, 0) == FIRST_CANCEL);
-	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_CANCEL_X, FIRST_CANCEL_W), 228) == FIRST_CANCEL);
-	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_NONE);
-	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_SHUTDOWN_X, FIRST_SHUTDOWN_W), 228) == FIRST_NONE);
+	CHECK(push(&f, button(FIRST_CANCEL_X, FIRST_CANCEL_W), 228) == FIRST_CANCEL);
+	CHECK(push(&f, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_NONE);
+	CHECK(push(&f, button(FIRST_SHUTDOWN_X, FIRST_SHUTDOWN_W), 228) == FIRST_NONE);
+
+	/* A button acts when released on it, and not when released elsewhere */
+	f = step(1, 1);
+	CHECK(first_input(&f, FIRST_CLICK, 0, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_DRAW &&
+	      f.down == FIRST_RESTART);
+	CHECK(first_input(&f, FIRST_RELEASE, 0, 5, 5) == FIRST_DRAW && !f.down);
+	CHECK(first_input(&f, FIRST_RELEASE, 0, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_NONE);
+	/* Busy: nothing is taken until the work ends */
+	first_busy(&f, FIRST_SHUTDOWN);
+	CHECK(*f.status && first_input(&f, FIRST_KEY, 'x', 0, 0) == FIRST_NONE && !*f.pass);
+	CHECK(push(&f, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_NONE);
+	first_busy(&f, 0);
+	CHECK(push(&f, button(FIRST_RESTART_X, FIRST_RESTART_W), 228) == FIRST_RESTART);
+
+	/* The first start: a user name too, "mac" unless another is typed */
+	f = naming();
+	first_input(&f, FIRST_TAB, 0, 0, 0);
+	type(&f, "Copland-test1");
+	CHECK(first_input(&f, FIRST_ENTER, 0, 0, 0) == FIRST_DRAW && f.field == 2);
+	type(&f, "Copland-test1");
+	CHECK(first_input(&f, FIRST_ENTER, 0, 0, 0) == FIRST_SAVE && !strcmp(f.user, "mac"));
+	f = naming();
+	type(&f, "Clarus");		/* replaces the selected name, in lower case */
+	CHECK(!strcmp(f.user, "clarus") && !f.selected);
+	CHECK(first_input(&f, FIRST_KEY, ' ', 0, 0) == FIRST_DRAW && !strcmp(f.user, "clarus") &&
+	      !strcmp(f.status, name_message(NAME_BAD)));
+	CHECK(first_input(&f, FIRST_ENTER, 0, 0, 0) == FIRST_DRAW && f.field == 1);
+	type(&f, "Copland-test1");
+	first_input(&f, FIRST_TAB, 0, 0, 0);
+	type(&f, "Copland-test1");
+	CHECK(push(&f, button(FIRST_SAVE_X, FIRST_SAVE_W), 228) == FIRST_SAVE);
+	CHECK(first_input(&f, FIRST_TAB, 0, 0, 0) == FIRST_DRAW && f.field == 0 && f.selected);
+	CHECK(first_input(&f, FIRST_TAB, -1, 0, 0) == FIRST_DRAW && f.field == 2);
+	first_error(&f, pass_message(PASS_MISMATCH));
+	CHECK(f.field == 1 && !strcmp(f.user, "clarus"));
+	f = naming();
+	CHECK(first_input(&f, FIRST_BACK, 0, 0, 0) == FIRST_DRAW && !*f.user);
+	CHECK(push(&f, button(FIRST_SAVE_X, FIRST_SAVE_W), 228) == FIRST_DRAW &&
+	      !strcmp(f.status, name_message(NAME_EMPTY)));
+	for (int i = 0; i < 40; i++) first_input(&f, FIRST_KEY, 'a', 0, 0);
+	CHECK(strlen(f.user) == 31 && name_check(f.user) == NAME_OK);
+	CHECK(name_check("1st") == NAME_BAD && name_check("-x") == NAME_BAD && name_check("a:b") == NAME_BAD &&
+	      name_check("Root") == NAME_BAD && name_check("a_b-9") == NAME_OK);
+	for (int v = NAME_EMPTY; v <= NAME_TAKEN; v++)
+		CHECK(*name_message(v) && gfx_text_width(name_message(v), 0) < PANEL_W - 32);
+	{
+		char text[96];
+		first_reason(&f, text, sizeof text);
+		CHECK(16 + gfx_text_width(text, 0) <= PANEL_W - 12);
+	}
 
 	/* Every line fits the panel, also for a long account name */
 	FirstStep wide = step(1, 1);
@@ -197,6 +264,16 @@ int main(int argc, char **argv)
 	shot(dir, "640x480-8bit", 640, 480, 8, &f);
 	f = step(0, 0);
 	shot(dir, "session-512x342-1bit", 512, 342, 1, &f);
+	f = naming();
+	shot(dir, "name-512x342-1bit", 512, 342, 1, &f);
+	shot(dir, "name-640x480-8bit", 640, 480, 8, &f);
+	strcpy(f.user, "clarus");
+	first_clear(&f);
+	first_busy(&f, FIRST_SAVE);
+	shot(dir, "busy-640x480-8bit", 640, 480, 8, &f);
+	f.down = 0;
+	first_busy(&f, FIRST_RESTART);
+	shot(dir, "restart-512x342-1bit", 512, 342, 1, &f);
 	gfx_screen_bits = 8;
 	printf("first password: %d checks passed\n", checks);
 	return 0;

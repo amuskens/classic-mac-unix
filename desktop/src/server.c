@@ -660,6 +660,7 @@ static int key_char(int code, int shift)
 
 static int users_active(void);
 static void user_input(int code, int ch);
+enum { USER_RELEASE = -1 };	/* user_input: the mouse button went up */
 
 static int session_admin(void);
 #include "remote.h"
@@ -708,7 +709,7 @@ static void handle_input(Input *in)
 		} else {
 			if (e->code == BTN_LEFT || e->code == BTN_RIGHT || e->code == BTN_MIDDLE) {
 				if (users_active()) {
-					if (e->code == BTN_LEFT && e->value == 1) user_input(BTN_LEFT, 0);
+					if (e->code == BTN_LEFT) user_input(e->value ? BTN_LEFT : USER_RELEASE, 0);
 					continue;
 				}
 				int b = e->code == BTN_LEFT ? 0 : e->code == BTN_RIGHT ? 1 : 2;
@@ -2958,6 +2959,7 @@ static int count_macs(char *names, size_t len)
 	return n;
 }
 
+static void power_start(int cmd);
 static void power(int cmd)
 {
 	char names[200], text[400];
@@ -2986,9 +2988,7 @@ static void power(int cmd)
 		}
 	/* Stay in graphics mode until init stops us. Replacing the server
 	 * here would make the session launcher restore the text console. */
-	sync();
-	if (system(cmd == CMD_SHUTDOWN ? "/sbin/poweroff" : "/sbin/reboot") != 0)
-		wm_note("Copland", "Could not request a system shutdown.", 320, 96, -1, -1);
+	power_start(cmd);
 }
 
 /* Edit > Show Clipboard: the clipboard's text in a note window, as the
@@ -3560,6 +3560,7 @@ int desk_server_main(int argc, char **argv)
 				fprintf(stderr, "desk: -u %s: no such user (or root)\n", optarg);
 				return 2;
 			}
+			if (argv[optind-1] == optarg) desk_user = &argv[optind-1];
 			break;
 		case 'v': verbose = 1; break;
 		case 's': session = optarg; break;
@@ -3649,7 +3650,11 @@ int desk_server_main(int argc, char **argv)
 	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */
 	wm_direct_on = (getenv("DESK_DIRECT_FB") || access("/etc/desk/direct-fb", F_OK) == 0) &&
 	               !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
-	if (boot && !first) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
+	/* After the first-password step: a splash that moves, not a still one */
+	int welcome = getenv("DESK_WELCOME") != NULL;
+	unsetenv("DESK_WELCOME");
+	if (welcome && !first) wm_welcome(sess_name);
+	if ((boot || welcome) && !first) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	pin_hot();
 	pin_trace.on = getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
@@ -3738,6 +3743,7 @@ int desk_server_main(int argc, char **argv)
 					remote_draw();
 				}
 				tcp_reaped(child, status);
+				users_reaped(child, status);
 			}
 		}
 		if (dump_flag) {
