@@ -101,6 +101,23 @@ void AudioInit()
 	const char *p = getenv("MACBOX_AUDIO_PACE");
 	pace_enabled = (!p || strcmp(p, "0")) && access("/etc/macbox/no-audio-pace", F_OK) != 0;
 }
+// The desktop has no speaker and no audio bridge (DESK_WELCOME
+// no_sound_out; every 68030 Mac). Called by DeskVideoInit, after AudioInit
+// and before the Mac boots: no sound driver, as with "nosound", so the
+// guest Sound Manager does not mix blocks nobody hears. Sound input goes
+// too (it is only the desktop's test tone on such a machine).
+// MACBOX_SOUND_ANYWAY=1 keeps the driver, to compare the cost.
+void AudioDeskNoOutput()
+{
+	if (!audio_open) return;
+	const char *keep = getenv("MACBOX_SOUND_ANYWAY");
+	if (keep && !strcmp(keep, "1")) {
+		fprintf(stderr, "macbox: the desktop has no sound output; MACBOX_SOUND_ANYWAY=1: Mac sound stays on\n");
+		return;
+	}
+	audio_open = false;
+	fprintf(stderr, "macbox: the desktop has no sound output: Mac sound is off\n");
+}
 void AudioExit() { audio_open = false; }
 void audio_enter_stream() {}
 void audio_exit_stream() {}

@@ -2409,6 +2409,7 @@ static void client_message(int slot)
 			r.depth = mac_depth;
 			r.screen_bits = fb_bpp;
 			r.screen_gray = display.gray;
+			r.no_sound_out = sound_no_output();
 			r.menubar_h = MENUBAR_H;
 			send_msg(c, &r, sizeof r, -1);
 			if (desk_prefs.h.type) {
