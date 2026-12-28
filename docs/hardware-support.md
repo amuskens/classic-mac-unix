@@ -12,8 +12,9 @@ Nothing has run on real hardware yet. "Emulated" means QEMU `q800`, Snow
 
 ## Requirements
 
-- **A 68030 or 68040 with an MMU.** Linux needs paged memory. A 68020 is
-  enough only with a 68851 PMMU fitted.
+- **A 68030 or 68040 with an MMU.** Linux needs paged memory. A 68020
+  with a 68851 PMMU could run Linux, but the kernel is built without
+  `CONFIG_M68020` (see "Kernel options that stay off" below).
 - **32-bit addressing.** The SE/30, II, IIx and IIcx ROMs are not 32-bit
   clean, so Mac OS on those machines needs MODE32 or the 32-bit System
   Enabler before Penguin starts Linux. macbox runs its own 32-bit-clean ROM
@@ -21,10 +22,12 @@ Nothing has run on real hardware yet. "Emulated" means QEMU `q800`, Snow
 - **An FPU is expected.** The 68030 machines have a 68881/68882. On machines
   without one (68LC040 Quadras, a IIsi without the FPU card, the LC II) Linux
   programs that use floating point rely on the kernel's FPU emulation
-  (`CONFIG_M68KFPU_EMU`). That path is not tested yet. Mac programs are
-  affected too: MacBox tells its Mac that an FPU is present, so on these
-  hosts the Mac's FPU instructions also go to the kernel emulator, which
-  does not implement sine, cosine, tangent, log or exp. See "FPU" in
+  (`CONFIG_M68KFPU_EMU`), tested only in QEMU (`tools/fpu-emu-test`). It
+  has no sine, cosine, tangent, log or exp: since kernel patch 0213 those
+  raise SIGILL instead of returning the argument, so a glibc program that
+  calls them (BusyBox awk's `exp` or `x^y`, for one) stops with "Illegal
+  instruction". MacBox tells its Mac there is no FPU on these hosts, so
+  Mac OS takes its software paths. See "FPU" in
   [duo-230.md](duo-230.md).
 - **RAM.** The kernel is about 3.3 MB today (3.7 MB with ext4). The full
   minimum has not been measured. Plan on 16 MB or more for one Mac, and 32 MB
@@ -66,6 +69,19 @@ The real test machines are a Quadra 610, a IIcx and an LC II. Emulators stand
 in until real-hardware testing starts: QEMU `q800` for the Quadra, Snow for
 the SE/30 and IIcx (`docs/se30-boot.md`), and MAME `maciicx` / `macqd610` for
 card tests (`docs/cards.md`; needs ROM dumps the user supplies).
+
+## Kernel options that stay off
+
+Weighed for the 68030 machines on 24 Dec 2026 (kernel 6.18.68, the
+portable configuration; `size` of vmlinux, text + data + bss, each step
+on top of the one before; logs in the `kernel/030-config-gaps` worktree's
+`out/kbuild-*.log`). Each kernel booted to `rcS: done` in QEMU's q800.
+
+| option | for | cost | decision |
+|---|---|---|---|
+| `CONFIG_M68020` | a Mac II with a 68851 PMMU | +48 bytes | off: the 68851 path has never run under any emulator here, and the installer stops on a 68020 ([installer.md](installer.md)); cheap to turn on once a Mac II with a 68851 can be tested |
+| `CONFIG_MAC89x0` (+ `NET_VENDOR_CIRRUS`) | DaynaPort CS / LC-CS cards (CS8900) | +6.5 KB | off until someone has such a card ([cards.md](cards.md)) |
+| `CONFIG_ATA`, `ATA_SFF`, `PATA_PLATFORM` | the internal IDE disk of the PowerBook 150 (and the 68LC040 Quadra/Performa 630 family) | +74 KB | off: every machine would pay 74 KB of RAM for two models nobody here has; Copland boots from SCSI |
 
 ## What this means for the design
 

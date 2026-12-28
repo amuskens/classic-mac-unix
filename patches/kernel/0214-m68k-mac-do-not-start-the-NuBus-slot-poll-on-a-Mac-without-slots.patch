@@ -14,10 +14,15 @@ run the handlers of slot interrupts nobody requested, and log "NuBus
 slot X has held its interrupt line for 5 s" for a slot that does not
 exist.
 
-Start the poll only when the model has an expansion slot. Nothing else
-changes: without a driver for a slot interrupt CA1 stays disabled, and
-nothing else kicks the poll. Not run on a PowerBook; these models also
-have no Linux ADB driver (PB1) today.
+Start the poll only when the model has an expansion slot. The 68040
+PowerBook 190 and 520 are MAC_EXP_NONE with a Quadra VIA2 too and are
+covered the same way. Nothing else changes: a driver that requests a
+slot interrupt still kicks the poll through via_irq_enable() (the
+PowerBook 520's onboard SONIC uses IRQ_NUBUS_9), and without one CA1
+stays disabled. Machines with slots, the SE/30 (PDS) and the Mac II
+family and Quadras (NuBus), keep the poll; the LC family, IIci, IIsi and
+the Duos have RBV-style slot interrupts and never had it. Not run on a
+PowerBook; the 68030 ones also have no Linux ADB driver (PB1) today.
 ---
 diff --git a/arch/m68k/mac/via.c b/arch/m68k/mac/via.c
 index 9a74f7a..722432d 100644
