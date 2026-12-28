@@ -389,6 +389,44 @@ next to the same loop on RAM. It then restores the rows it used. If all
 three modes give the same figures, the bus mode is not the cost. The
 measurement plan is in the [test plan](visible-graphics-test-plan.md#68040-cache-mode-of-the-frame-buffer).
 
+**Minimising on a slow Mac.** Three things keep a minimise short where
+the processor or the screen is slow
+([figures](performance-030.md#the-minimised-start)):
+
+- The screen is painted once. The Dock was painted twice before, and the
+  zoom's first outline was drawn before the paint and taken off and put
+  back twice during it. Now the zoom starts on the finished picture.
+- The zoom is spaced by what its steps cost. desk times each step of the
+  outlines with the clock and leaves four times that long before the
+  next, so drawing takes a quarter of the processor at most; the frames
+  in between are skipped and the zoom ends when it always did. When a
+  second step would not fit at all, the zoom is one picture of its
+  middle (three rectangles on the way from the window to the Dock) for
+  the same 0.2 s. A fast display draws every frame as before; nothing
+  depends on the model of Mac or the depth. `/etc/desk/no-zoom-pacing`
+  or `DESK_NO_ZOOM_PACING` gives the old zoom and the old order.
+- On a 1-bit screen, the copy to the frame buffer reuses the byte of a
+  repeated group of eight pixels (a row of desktop pattern or of white
+  repeats the same eight), instead of eight table lookups for every
+  byte. `/etc/desk/no-present-runs` or `DESK_NO_PRESENT_RUNS` turns it
+  off. This applies to every copy to a 1-bit screen, not only to a
+  minimise.
+
+desk also keeps the code that draws the screen in memory: `display.c`,
+`wm.c` (with the Dock), `gfx.c` and `deskc.c` are linked between two
+markers and locked with `mlock()` at start, within a budget of 1/64 of
+the memory Linux has and at most 256 K (`src/pin.h`). Without swap, the
+kernel otherwise drops code that has not run for a while when memory is
+short, and a minimise after a long time in a full-screen Mac would read
+it back from the disk in the middle of its repaint. On the Snow SE/30
+bench that did not happen: the pages read back at a minimise were the
+Finder's and libc's, none in the locked range, so there the pin costs
+its memory and saves nothing
+([figures](performance-030.md#the-minimised-start)). The pages are shared
+with every client, which run the same file. `/etc/desk/no-pin` or
+`DESK_NO_PIN` turns it off; desk logs what it locked (`pin:` in
+`/run/desk/desk.log`).
+
 **Screen size.** A Mac's screen size is fixed when it boots (Basilisk offers
 the modes, the Mac chooses at startup and in the Monitors control panel). The
 window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,
@@ -1098,7 +1136,10 @@ Double-click **Everything** for Applications, Library, Network, System,
 Users and mounted local disks. Open a disk directly from this window
 or the desktop. Network opens the server browser. Connected SMB and
 AppleShare volumes also appear on the desktop. Applications opens
-`~/Mac/Applications` with the prepared MacBox profiles, Library opens
+`~/Mac/Applications` with the prepared MacBox profiles and the native
+applications installed in `/usr/share/desk/apps`
+([sdk.md](sdk.md#installing-an-application)), which the Dock and the
+Apple menu list too, Library opens
 `/usr/share`, System opens `/usr` and Users opens `/home`. The user account
 folder opens as Home. This is a Finder view. Linux paths and file permissions
 stay the same. Files on the desktop live in `~/Desktop`. The desktop and
@@ -1222,7 +1263,8 @@ Select a document and press **Command-I**. Choose **Open with** and
 Choose **Automatic** to clear that choice. Escape or Cancel leaves the
 previous choice in effect. The menu includes the native read-only Text
 Viewer, [Preview](preview.md) and [Expedition](expedition.md), installed
-Mac applications and application aliases in Applications.
+Mac applications and application aliases in Applications, and the
+installed native applications that declare the document's type.
 Some classic programs do not accept Open Documents Apple events.
 
 Finder stores choices in the user's `~/.finder-open` directory. A classic
@@ -1248,7 +1290,10 @@ Archives, disk images and applications retain their own launch actions.
   with CR line ends, which Expedition does not read, so it opens like other
   `TEXT` files. Other small files open in Text Viewer, which shows the
   first 16 KiB.
-  Finder never executes a Linux file as a document handler.
+  Finder never executes a Linux file as a document handler, except a
+  native application that root installed and that declares the document
+  ([sdk.md](sdk.md#installing-an-application)). Such an application
+  comes after Finder's own choices above and before Text Viewer.
 * Mac applications see files in **Mac** directly. A document from outside
   this share is copied with its forks into **Mac > Imports**. An unchanged
   source reopens its imported copy. Edits there stay local. Keep documents
