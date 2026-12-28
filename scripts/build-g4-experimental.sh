@@ -18,6 +18,11 @@ cleanup() {
     if [ -f "$scratch/fpu" ]; then cp "$scratch/fpu" "$qemu/target/ppc/fpu_helper.c"; fi
     if [ -d "$scratch/kvm" ]; then cp -r "$scratch/kvm/." "$kernel/"; rm -r "$scratch/kvm"; fi
     if [ -f "$scratch/config" ]; then cp "$scratch/config" "$kernel/.config"; fi
+    if [ -d "$scratch/pci" ]; then
+        cp "$scratch/pci"/* "$kernel/drivers/pci/"
+        rm -r "$scratch/pci"
+        rm -f "$kernel/drivers/pci/pci-pt.c"
+    fi
     rm -f "$scratch"/{config,fpu,helper,fpimpl,offb,misc-kconfig,misc-meson}
     rmdir "$scratch"
 }
@@ -91,10 +96,17 @@ cp --parents arch/powerpc/include/asm/kvm_book3s.h arch/powerpc/kvm/book3s.h \
 patch -p1 --batch --forward < "$src/book3s-pending.patch"
 patch -p1 --batch --forward < "$src/kvm-classic-guest.patch"
 patch -p1 --batch --forward < "$src/kvm-pr-fewer-exits.patch"
+if [ "${G4_PCI_PT:-0}" = 1 ]; then
+    mkdir "$scratch/pci"
+    cp drivers/pci/Kconfig drivers/pci/Makefile "$scratch/pci/"
+    patch -p1 --batch --forward < "$src/../pci-pt.patch"
+fi
 cp "$lab/kernel.config" .config
 scripts/config -e VIRTUALIZATION -e KVM_BOOK3S_32 -e KEXEC
+if [ "${G4_PCI_PT:-0}" = 1 ]; then scripts/config -e PCI_PASSTHROUGH_NOIOMMU; fi
 make -s olddefconfig
 grep -qx CONFIG_KVM_BOOK3S_32=y .config
+if [ "${G4_PCI_PT:-0}" = 1 ]; then grep -qx CONFIG_PCI_PASSTHROUGH_NOIOMMU=y .config; fi
 make -s -j"${JOBS:-6}" vmlinux
 cp .config "$out/kernel.config"
 powerpc-linux-gnu-strip -o "$out/vmlinux" vmlinux

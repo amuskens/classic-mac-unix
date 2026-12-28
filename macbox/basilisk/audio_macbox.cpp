@@ -10,8 +10,38 @@
 #include "snapshot.h"
 #include "../../desktop/src/deskproto.h"
 #include "audio_pace.h"
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+
+// The lean level-1 handler (docs/performance-030.md, "The level-1 handler
+// with the sound silent"): emul_op.cpp calls AudioInterrupt() only with
+// sound open and NubusPassthroughInterrupt() only with a slot interrupt
+// pending, and tests the rarer interrupt flags only when one is set;
+// AudioInterrupt() returns before building a block when nothing plays or
+// records; timer.cpp keeps the earliest Time Manager task between ticks.
+// Off: MACBOX_LEAN_IRQ=0, /etc/macbox/no-lean-irq or the boot word
+// nomacleanirq. Read once, before main(), so that every file sees one value.
+static bool lean_irq_init()
+{
+	const char *e = getenv("MACBOX_LEAN_IRQ");
+	if (e && !strcmp(e, "0")) return false;
+	if (access("/etc/macbox/no-lean-irq", F_OK) == 0) return false;
+	char line[1024];
+	int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t n = read(fd, line, sizeof line - 1);
+		close(fd);
+		if (n > 0) {
+			line[n] = 0;
+			for (char *w = strtok(line, " \n"); w; w = strtok(NULL, " \n"))
+				if (!strcmp(w, "nomacleanirq")) return false;
+		}
+	}
+	return true;
+}
+bool macbox_lean_irq = lean_irq_init();
 
 extern bool DeskPlayback(const desk_pcm &);
 extern int InstallSoundDriver(uint32 *);
@@ -100,6 +130,23 @@ void AudioInit()
 	audio_open = getenv("MACBOX_DESKTOP") && !PrefsFindBool("nosound");
 	const char *p = getenv("MACBOX_AUDIO_PACE");
 	pace_enabled = (!p || strcmp(p, "0")) && access("/etc/macbox/no-audio-pace", F_OK) != 0;
+}
+// The desktop has no speaker and no audio bridge (DESK_WELCOME
+// no_sound_out; every 68030 Mac). Called by DeskVideoInit, after AudioInit
+// and before the Mac boots: no sound driver, as with "nosound", so the
+// guest Sound Manager does not mix blocks nobody hears. Sound input goes
+// too (it is only the desktop's test tone on such a machine).
+// MACBOX_SOUND_ANYWAY=1 keeps the driver, to compare the cost.
+void AudioDeskNoOutput()
+{
+	if (!audio_open) return;
+	const char *keep = getenv("MACBOX_SOUND_ANYWAY");
+	if (keep && !strcmp(keep, "1")) {
+		fprintf(stderr, "macbox: the desktop has no sound output; MACBOX_SOUND_ANYWAY=1: Mac sound stays on\n");
+		return;
+	}
+	audio_open = false;
+	fprintf(stderr, "macbox: the desktop has no sound output: Mac sound is off\n");
 }
 void AudioExit() { audio_open = false; }
 void audio_enter_stream() {}
@@ -271,6 +318,13 @@ static void send_block(desk_pcm &block)
 void AudioInterrupt()
 {
 	if (!audio_open) return;
+	// Nothing plays and nothing records: what the code below would do
+	// without building and zeroing a block it would not send.
+	if (macbox_lean_irq && !(read_pb && !paused) && AudioStatus.num_sources <= 0) {
+		play.last_ns = 0;
+		pace.stop();
+		return;
+	}
 	desk_pcm block = {};
 	if (read_pb && !paused) {
 		record_tick();

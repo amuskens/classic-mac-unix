@@ -20,6 +20,7 @@ Public License for more details.
 |---|---|---|
 | Everything not listed below | GPL version 2 or later (`GPL-2.0-or-later`) | Anders Muskens |
 | `patches/kernel/`, `tools/nubus-testcard/kernel/` (Linux kernel patches) | GPL version 2 only (`GPL-2.0-only`), as Linux | Anders Muskens |
+| `platform/powerpc/pci-pt.patch` (Linux kernel patch) | GPL version 2 only (`GPL-2.0-only`), as Linux | Anders Muskens |
 | `third_party/basilisk/` (Basilisk II) | GPL version 2 or later | Christian Bauer and the Basilisk II authors |
 | `macbox/macbox.c`, `macbox/basilisk/` | GPL version 2 or later | Anders Muskens; the parts ported from Basilisk II are by Christian Bauer and the Basilisk II authors, as each file says |
 | `macbox/basilisk/font8x16.h` (glyphs from Linux `lib/fonts/font_8x16.c`) | GPL version 2 only | the Linux kernel authors |
