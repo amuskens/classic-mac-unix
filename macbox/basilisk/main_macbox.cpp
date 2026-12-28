@@ -2691,7 +2691,15 @@ int main(int argc, char **argv)
 		if ((tv && !strcmp(tv, "0")) || access("/etc/macbox/no-tick-virq", F_OK) == 0)
 			printf("macbox: tick-paced virq off; a POSIX timer times the 60 Hz interrupt\n");
 		else {
-			int64 origin = mono_ns();	// the expiries count from the call
+			// The kernel counts the expiries from the last jiffy before
+			// the call: its first tick adds a whole jiffy, read from no
+			// clock. Start the wait deadlines (wait_phase) a jiffy back
+			// too, or on a 60 Hz kernel each falls a jiffy after the tick
+			// it waits for; at 100 Hz they can now fall a jiffy early,
+			// where a wait only ends sooner (wait_pace.h, TickPhase).
+			struct timespec res;
+			int64 jiffy = clock_getres(CLOCK_MONOTONIC, &res) == 0 && !res.tv_sec ? res.tv_nsec : 0;
+			int64 origin = mono_ns() - jiffy;
 			tick_virq_on = prctl(PR_M68K_MACOS, PR_M68K_MACOS_TICK, tick_interval.interval,
 			                     (unsigned long)&macbox_tick, 0) == 0;
 			if (tick_virq_on) {

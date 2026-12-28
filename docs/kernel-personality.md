@@ -415,7 +415,11 @@ timer, for a thread that has `PR_M68K_MACOS_VIRQ` on:
   every `interval_ns` in it is one expiry; the remainder carries over.
   These are the expiries of a POSIX timer with that interval on a kernel
   without high-resolution timers: the first jiffy on or after each
-  multiple of the interval. No clock is read. The jiffy's length is exact:
+  multiple of the interval. No clock is read, so the multiples count from
+  the last jiffy before the call (the first tick adds a whole jiffy), up
+  to one jiffy earlier than a POSIX timer armed at the call; macbox
+  starts its wait deadlines (`wait_phase`) a jiffy before the call to
+  match. The jiffy's length is exact:
   `VIA_CLOCK_FREQ / HZ` cycles of the 783,360 Hz VIA clock, 16,666,667 ns
   at HZ=60 and 9,999,234 ns at HZ=100 (the VIA divides by 7833, not 7833.6,
   so a "10 ms" jiffy is 0.008% short; the accumulator takes that into

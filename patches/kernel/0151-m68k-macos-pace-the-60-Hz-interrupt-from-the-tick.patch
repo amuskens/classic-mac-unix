@@ -127,8 +127,8 @@ index 48e2c13e..4915aec9 100644
 + *
 + * on a kernel without high-resolution timers: an expiry at the first
 + * jiffy on or after each multiple of interval_ns (1 ms to 2^31 - 1 ns),
-+ * counted from the call in the timer interrupt's own period, with no
-+ * clock read.  The process must not also arm such a POSIX timer.  An
++ * counted from the jiffy before the call (no clock read: the first tick
++ * adds a whole jiffy).  The process must not also arm such a timer.  An
 + * expiry that finds the thread running in user mode with signo not
 + * blocked is taken as PR_M68K_MACOS_VIRQ takes a timer signal, without
 + * any signal.  In every other case signo is sent to the thread (si_code
