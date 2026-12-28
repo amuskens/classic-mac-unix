@@ -1,6 +1,8 @@
 # PCI card passthrough on the Power Mac G4
 
-Status: planning. Only the report tool exists. No card has been examined
+Status: the report tool and the host driver exist. The driver has run in
+QEMU's Power Mac with two emulated cards, not on a real G4. The QEMU device
+that shows a card to Mac OS 9 is not written. No real card has been examined
 or passed through.
 
 Goal: Mac OS 9 under KVM on the Quicksilver drives a real PCI card with the
@@ -47,10 +49,7 @@ passthrough can be blamed for a fault.
 
 In order, stopping where one fails:
 
-1. **Host driver.** A small kernel driver claims one named card. It offers
-   its config space, memory regions and interrupt to one process, and masks
-   the interrupt until the guest has handled it. The NuBus driver
-   ([nubus-passthrough.md](nubus-passthrough.md)) is the model.
+1. **Host driver.** Written, see [below](#the-host-driver).
 2. **QEMU device.** A PCI device on `mac99` presents the card to OS 9 under
    KVM. Bus mastering stays off on the real card, whatever the guest asks.
    Log config, register and interrupt activity. Success is OS 9 and the
@@ -72,10 +71,38 @@ fixed offset. That offset has to be added wherever the driver hands the card
 an address, either in OS 9's own address calls or as the register write
 passes through QEMU. Which works depends on the log from step 3.2.
 
-There is still no protection from a wrong address. Use a disposable guest
-and the live disc, which has no driver for the internal disks.
+There is still no protection from a wrong address. Anything in memory can be
+overwritten, and the G4 kernel has drivers for the Mac's internal disks
+([powerpc.md](powerpc.md#drivers)). For any test with bus mastering on, use
+a disposable guest and disconnect the internal disks, or use a Mac whose
+disks hold nothing of value.
+
+## The host driver
+
+`platform/powerpc/pci-pt.patch` adds `drivers/pci/pci-pt.c`. Build it into
+the G4 kernels with `G4_PCI_PT=1` for `scripts/build-g4-experimental.sh`,
+and name the card on the kernel command line with the IDs from step 1:
+`pci_pt=VENDOR:DEVICE`. Without that argument the driver does nothing.
+
+`/dev/pci-pt-ADDRESS` then gives one root process the card's memory and I/O
+regions, ROM, config space (read only) and interrupt. The file layout is
+described at the top of the driver.
+
+- **Bus mastering** is off, and this device cannot turn it on. Root can
+  still do so through sysfs.
+- **Interrupts.** The card is masked each time it interrupts, until the
+  process has serviced it. A PCI 2.3 card is masked at the card and can
+  share its line with other devices. An older card needs its line to
+  itself: opening it fails if, for example, USB uses the same line. Moving
+  the card to another slot may help.
 
 ## Tests
 
 `scripts/test-pci-report.py` checks the report tool against invented
 devices. Set `TEST_SHELL="busybox sh"` to run it under BusyBox.
+
+`scripts/test-pci-pt.py VMLINUX` boots a patched kernel in QEMU's Power Mac
+four times, with an e1000 and an RTL8139 or two e1000s. It checks register,
+I/O and ROM access, both ways of masking, shared lines, permissions, and
+that a card cannot write memory. As a control, the same write does land once
+root turns bus mastering on. The kernel needs `CONFIG_PROC_PAGE_MONITOR`.
