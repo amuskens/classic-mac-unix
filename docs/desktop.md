@@ -1904,6 +1904,53 @@ desk's 300 ms limit. Its window still updated after it went back to the
 desktop. On the 68040 the frame buffer mapping is uncached, so the
 Quadra's gain is still to be measured.
 
+##### The console Mac full screen at 1 bit (not working yet)
+
+Round 5 of the 68030 work (December 2026) tried to make direct drawing the
+normal way for the console Mac on a 1-bit screen such as the SE/30's. On
+main this never happens: the console Mac's window is 504×298 (the screen
+less the menu bar), Control-Command-F keeps that size, and a Space was
+granted only to a Mac with a close box, which the console Mac lacks. So
+desk never offers it the frame buffer.
+
+The branch `desktop/fullscreen-direct` (not merged) adds three changes:
+
+- `/etc/macbox/console-space` (boot word `macspace`) lets the console Mac
+  start full screen in a Space of its own (`/etc/macbox/no-console-space`
+  turns it off).
+- desk rests while a Mac draws directly: its next look is 5 s away, with no
+  1 s ceiling (off: `/etc/desk/no-direct-rest`).
+- desk tells a screen-sized Mac that it may draw directly at 1 bit
+  (`DESK_WINDOW` `direct_bits`), and macbox sets the screen to 1 bit at the
+  first Finder idle point (off: `/etc/macbox/no-direct-depth`). Without
+  this, the console Mac starts at its window's 8 bits, which never matches
+  the 1-bit frame buffer, so macbox refuses the offer (format).
+
+Speedometer 4.02 CPU, visible, in Snow (SE/30 model, 16 MB, model time):
+
+| Variant | Score |
+|---|---|
+| Window (today's default) | 0.224, 0.224, 0.224 |
+| Space, Mac at 8 bits, no direct drawing | 0.226, 0.224, 0.225 |
+| Space, Mac at 1 bit, direct drawing | no score: the screen froze (5 of 5 runs) |
+
+The Space by itself gains nothing measurable. With direct drawing, macbox
+logs `screen depth 1 bpp (shadow screen)`, `direct drawing on (1 bpp, 64
+bytes/row, 512x342, shadow screen, 1 times)` and `desktop grays at 1 bpp:
+SetDepth result 0`. The screen shows Speedometer's splash and then its
+registration notice, both drawn directly. After that the screen and the
+pointer never change again, and neither log says why. Either input stops
+reaching the Mac or the Mac stops drawing.
+
+Open questions, in order: whether desk's 5 s rest causes the freeze (a run
+with `/etc/desk/no-direct-rest` and desk's log kept on disk is prepared but
+not yet run); whether input still reaches macbox while it is frozen; and
+whether a change made since #87, when 1-bit direct drawing worked in Snow,
+breaks it together with `ShadowHold`: the tick-paced interrupt, the quiet
+input scan or the wait pace. Until this is fixed, do not combine
+`/etc/desk/direct-fb` with a console Mac set to 1 bit by hand in Monitors:
+it is likely to freeze the same way.
+
 #### Sound in a MacBox Space
 
 The active full-screen MacBox in a dedicated Space is the only guest
