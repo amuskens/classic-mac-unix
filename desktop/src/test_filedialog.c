@@ -36,6 +36,7 @@ void plat_event(Win *w, struct desk_event *ev)
 		to_mac++;
 }
 void plat_command(int cmd) { (void)cmd; }
+int plat_apps(char names[][32], int max) { (void)names; (void)max; return 0; }
 int plat_app_pid(const Win *w) { (void)w; return 0; }
 int plat_force_quit(const Win *w) { (void)w; return -1; }
 const uint8_t *plat_paste_text(size_t *n) { *n = 0; return NULL; }
