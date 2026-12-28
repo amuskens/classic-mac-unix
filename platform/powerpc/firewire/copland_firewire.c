@@ -1,11 +1,14 @@
 /*
  * copland_firewire.c - an OHCI 1394 (FireWire) PCI card for QEMU 7.2,
- * with an optional FireWire hard disk
+ * with an optional FireWire device
  *
  *   -device copland-firewire[,disk=PATH[,writable=on]]
+ *   -device copland-firewire,bus=/dev/fwN|auto[,delay=MS]
  *
  * PATH is a raw image or a disk of the host's. The controller and the disk
  * are in fw_ohci.cpp and fw_sbp2_disk.cpp; this file is their PCI card.
+ * With bus=, a device on the host's own FireWire bus is on the Mac's
+ * (fw_linux.cpp). test-audio=on plugs in a stand-in for one.
  *
  * Part of Copland OS (GPL v2 or later).
  */
@@ -30,6 +33,9 @@ struct CoplandFireWire {
     CoplandFw *fw;
     char *disk;
     bool writable;
+    char *bus;
+    uint32_t delay;
+    bool test_audio;
 };
 
 static int fw_memory(void *opaque, uint32_t addr, void *buf, size_t len,
@@ -94,6 +100,10 @@ static void fw_realize(PCIDevice *pci, Error **errp)
 {
     CoplandFireWire *s = COPLAND_FIREWIRE(pci);
 
+    if (!!(s->disk && *s->disk) + !!(s->bus && *s->bus) + s->test_audio > 1) {
+        error_setg(errp, "the FireWire port takes one device");
+        return;
+    }
     s->fw = copland_fw_new(fw_memory, fw_irq, fw_clock, pci);
     if (s->disk && *s->disk &&
         copland_fw_open_disk(s->fw, s->disk, s->writable) != 0) {
@@ -101,6 +111,12 @@ static void fw_realize(PCIDevice *pci, Error **errp)
         copland_fw_free(s->fw);
         s->fw = NULL;
         return;
+    }
+    if (s->bus && *s->bus) {
+        copland_fw_open_bus(s->fw, s->bus, s->delay);
+    }
+    if (s->test_audio) {
+        copland_fw_test_audio(s->fw);
     }
     pci->config[PCI_CLASS_PROG] = 0x10;         /* OHCI */
     pci_config_set_interrupt_pin(pci->config, 1);
@@ -121,6 +137,9 @@ static void fw_exit(PCIDevice *pci)
 static Property fw_properties[] = {
     DEFINE_PROP_STRING("disk", CoplandFireWire, disk),
     DEFINE_PROP_BOOL("writable", CoplandFireWire, writable, false),
+    DEFINE_PROP_STRING("bus", CoplandFireWire, bus),
+    DEFINE_PROP_UINT32("delay", CoplandFireWire, delay, 6),
+    DEFINE_PROP_BOOL("test-audio", CoplandFireWire, test_audio, false),
     DEFINE_PROP_END_OF_LIST(),
 };
 
