@@ -125,10 +125,11 @@ runs, accepts the recorded line with any of a fixed list of words added
 or taken away: the card report (`nubus.populate_procfs=1 cardreport`),
 pseudo-DMA off (`mac5380=-1,-1,-1,-1,-1,0`), `video=macfb:vidtest`, a
 serial console at 38400 (`console=ttyS0` or `console=ttyS0,38400`, or
-no `console=ttyS0`) and safe mode (`copland.safe`: no desktop and no Mac).
+no `console=ttyS0`), greys or colours on the screen (`copland.grays`,
+`copland.colors`) and safe mode (`copland.safe`: no desktop and no Mac).
 The list is in `rootfs/usr/sbin/boot-cmdline`; docs/cards-runbook.md,
 section 5, tells testers about it. These words only report, slow the SCSI
-bus, move the kernel console or turn something off. None of them changes
+bus, move the kernel console, choose greys or colours or turn something off. None of them changes
 what runs as root, the root filesystem or what the Mac may do. The other
 recorded words must stay as they are and in the same order, and a line
 with a quote (`"`) must match exactly, because quotes can join words into

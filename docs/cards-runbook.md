@@ -223,6 +223,7 @@ take them away again, and the boot stays trusted:
 | `mac5380=-1,-1,-1,-1,-1,0` | SCSI pseudo-DMA off: polled transfers, slow but exact (docs/duo-230.md) |
 | `video=macfb:vidtest` | macfb's experimental palette code for the LC and Color Classic |
 | `console=ttyS0,38400` | the serial console at 38400, the speed of the ttyS0 login; `console=ttyS0` may also be left out. Other speeds count as a change |
+| `copland.grays`, `copland.colors` | greys, or colours, on a 2, 4 or 8 bpp screen whatever S05machine guessed (docs/universal-image.md) |
 | `copland.safe` | safe mode: the text console and its login only, no desktop and no Mac |
 
 Everything else counts as a change, and so do these words with other

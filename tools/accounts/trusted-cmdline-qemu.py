@@ -46,6 +46,7 @@ CASES = [  # name, words added to RECORDED (or a whole line), expected
     ("pseudo-DMA off", "mac5380=-1,-1,-1,-1,-1,0", "trusted"),
     ("macfb vidtest", "video=macfb:vidtest", "trusted"),
     ("serial speed", "=console=tty0 console=ttyS0,38400 desktop macbox showmac rootshell", "trusted"),
+    ("greys", "copland.grays", "trusted"),
     ("safe mode", "copland.safe", "safe"),
     ("card report and init=", "nubus.populate_procfs=1 cardreport init=/bin/sh", "untrusted"),
     ("unlisted word", "nomacfont", "untrusted"),

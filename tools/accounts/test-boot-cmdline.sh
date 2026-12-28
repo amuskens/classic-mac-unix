@@ -34,6 +34,9 @@ t "serial speed 115200" untrusted "$(echo "$rec" | sed 's/console=ttyS0 /console
 t "serial speed 38400 added" trusted "$rec console=ttyS0,38400"
 t "serial console taken away" trusted "$(echo "$rec" | sed 's/ console=ttyS0//')" "-console=ttyS0"
 t "safe mode" trusted "$rec copland.safe" "+copland.safe"
+t "greys" trusted "$rec copland.grays" "+copland.grays"
+t "colours" trusted "$rec copland.colors" "+copland.colors"
+t "greys with another value" untrusted "$rec copland.grays=1"
 t "everything at once" trusted "$rec nubus.populate_procfs=1 cardreport mac5380=-1,-1,-1,-1,-1,0 video=macfb:vidtest copland.safe" \
     "+nubus.populate_procfs=1 +cardreport +mac5380=-1,-1,-1,-1,-1,0 +video=macfb:vidtest +copland.safe"
 t "init= added" untrusted "$rec init=/bin/sh"
