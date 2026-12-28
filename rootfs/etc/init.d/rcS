@@ -37,6 +37,9 @@ done
 # Toolbox folders), so it is made now, root's, before anybody can log in.
 chown 0:0 /run && chmod 0755 /run
 mkdir -p -m 0755 /run/macbox && chown 0:0 /run/macbox && chmod 0755 /run/macbox
+# Mac OS's time zone as /etc/localtime (-> /run/localtime), now that the
+# kernel keeps its clock in UTC (patch 0212; usr/sbin/mac-localtime).
+/usr/sbin/mac-localtime
 
 # Disk boot (scripts/make-hda.sh): the kernel command line comes from
 # Penguin's prefs on the Mac boot volume. make-hda.sh keeps a copy on this
