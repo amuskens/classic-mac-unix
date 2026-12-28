@@ -1259,4 +1259,55 @@ the Mac's interrupt was paced before the tick-paced interrupt (C2,
 `perf/030-tick-paced-virq`). Without C2 it saves almost nothing; its figures
 below are its own ledger lines, not its share of the score.
 
-RESULTS_PLACEHOLDER
+Snow SE/30, 16 MB, faithful-ADB snowdrive, Speedometer 4.02 CPU, snow-bench
+n=1 per run, runs alternated, model time. These are not real-Mac figures.
+"all off" is the same kernel and the same initramfs, booted with
+`timekeeping_shadow_full=1 hrtimer_lowres_skip=0 cgroup_cputime=on
+fair_server=on tcp_orphan_timer=on nomacleanirq` (macbox reads the last
+word from `/proc/cmdline`): every item off through its own switch, the
+patched code still in the kernel. Branch at 2db209a (on main babda42), without C2:
+
+| | all off | lean tick | difference | Welch t |
+|---|---|---|---:|---:|
+| visible | 0.224, 0.222, 0.221: 0.2223 (sd 0.0015) | 0.225, 0.224, 0.227: 0.2253 (sd 0.0015) | +0.0030 (+1.3%) | 2.4 |
+| minimised | 0.191, 0.191, 0.165: 0.1823 (sd 0.0150) | 0.202, 0.191, 0.192: 0.1950 (sd 0.0061) | +0.0127 | 1.4 |
+
+The visible gain is within the ~0.007 run-to-run noise of earlier rounds at
+n=3; the minimised one rests on the one low "all off" run (0.165), and
+without it the two sides differ by 0.004. The profile ledger (the Mac
+thread's kernel cycles per 60 Hz tick, visible, three runs a side,
+`out/030-round5/tick/ledger/`) shows where it comes from:
+
+| step | all off | lean tick | difference | item |
+|---|---:|---:|---:|---|
+| timekeeping advance (+ its `memcpy`) | 7,630 | 6,643 | -987 | 0176 |
+| clocksource reads (`mac_read_clk`) | 852 | 675 | -177 | 0177 |
+| process accounting, cgroup rstat | 2,192 | 1,185 | -1,007 | 0178 |
+| scheduler tick (`update_curr`, fair server) | 4,830 | 4,038 | -792 | 0179 |
+| hrtimer queues, POSIX timer re-arm | 7,467 | 7,111 | -356 | 0177 |
+| ... `__hrtimer_next_event_base`, `ktime_lowres_none_due` | 0 | 772 | +772 | 0177 |
+| timer-wheel softirq | 839 | 276 | -563 | 0180 |
+| everything else | 15,489 | 15,380 | -109 | |
+| **total** | **39,299** | **36,080** | **-3,219** | |
+
+-3,219 cycles of a 260,469-cycle tick is 1.2% of the window, +0.0028 on
+0.222: the measured +0.0030. Without C2 the Mac's POSIX timer is due every
+tick, so 0177 never skips and its recompute of `expires_next` after each run
+costs about 250 cycles a tick net; with C2 most ticks have nothing due and
+the design ledger expects -1,200 to -1,600. MacBox's own code in the Mac
+thread is 3,588 and 3,598 cycles a tick: `AudioInterrupt()` (203) and
+`NubusPassthroughInterrupt()` (122 to 14) drop out of the profile, and the
+rest moves within the sampling noise, so the lean level-1 handler is not
+visible in these runs.
+
+QEMU (q800, `-icount shift=6`, 128 MB, `-audio none`; function only, QEMU
+timings are not a 68k Mac's): `clock-probe.sh` 120 s gives Mac Ticks
+60.14-60.18/s (100.0% of 60.15) with the kernel timer agreeing, lean and
+all off; `timekeeping_shadow_check=1` reported no difference for about four
+minutes including a `settimeofday()` of +1 h and back. TIMER softirqs fell
+from 10.4/s to 1.7/s (0180). Sleeps of 5 ms to 0.5 s with
+`hrtimer_lowres_skip` 1 and 0, and after a clock set: QEMU_SLEEP_PLACEHOLDER
+Not tested: adjtimex (BusyBox's applet crashes in this image, so the
+frequency-adjust path of 0176 ran only in its full-copy branch by code
+reading), the TCP orphan path (the test made no orphan), a real Mac.
+Results: `out/030-round5/tick/`.

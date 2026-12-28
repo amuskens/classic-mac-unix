@@ -289,4 +289,13 @@ still keeps a runaway real-time task from freezing the fair ones; the QEMU
 check below runs one. `fair_server=on` starts it with the first fair task,
 as before.
 
-SCHED_RESULTS_PLACEHOLDER
+QEMU (q800, `-icount shift=6`, `-audio none`; function only): with 0178 the
+`macbox-main` cgroup's `cpu.stat` shows `usage_usec 0`, with
+`cgroup_cputime=on` 20.9 s; the root's `cpu.stat` and `pids.current` (9 of
+128) are right either way. With 0179 a fair shell loop beside a 6 s
+`SCHED_FIFO` busy loop went on running (18 to 30 lines, 19 to 33 with
+`fair_server=on`), so the lazy start does start the server under a real-time
+hog. In the Snow SE/30 profile (model time, not a real Mac) the two together
+took about 1,800 of the Mac thread's kernel cycles per tick (cgroup rstat
+-1,007, scheduler tick -792); the score figures are in
+[performance-030.md](performance-030.md), "The lean tick".
