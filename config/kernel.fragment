@@ -105,6 +105,16 @@ CONFIG_MAC_EMUMOUSEBTN=y
 # Classic Mac startup disk preference in PRAM via /dev/nvram.
 CONFIG_NVRAM=y
 
+# The Mac's clock chip as /dev/rtc0 (mac_hwclk through rtc-generic), so
+# hwclock and Date & Time can set it. With RTC_DRV_GENERIC built in, the
+# boot time comes from RTC_HCTOSYS instead of read_persistent_clock64().
+# Patch 0212 converts between the chip's Mac OS local time and UTC.
+CONFIG_RTC_CLASS=y
+CONFIG_RTC_HCTOSYS=y
+CONFIG_RTC_INTF_DEV=y
+CONFIG_RTC_INTF_SYSFS=y
+CONFIG_RTC_DRV_GENERIC=y
+
 # --- Storage: built-in SCSI controllers, Mac partition maps, HFS ---
 CONFIG_BLOCK=y
 CONFIG_BLK_DEV=y
