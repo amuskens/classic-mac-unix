@@ -9,6 +9,8 @@ and the Quadra (68040) kernel; 0115 changes only the portable one.
 | 0112 | On system call exit, call `schedule()` only when `TIF_NEED_RESCHED` is set | `m68k_sysexit_sched=always` on the command line | portable and Quadra |
 | 0114 | Keep no PELT load averages on a uniprocessor kernel | `sched_pelt=on` on the command line | portable and Quadra |
 | 0115 | Build `kernel/sched` and `kernel/time` with -O2 in a -Os kernel | `CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE=n` in `config/kernel.fragment` | portable only (the Quadra profile is -O2 throughout) |
+| 0178 | No cgroup base CPU time accounting (the CPU times in a non-root cgroup's `cpu.stat`) | `cgroup_cputime=on` on the command line | portable only: `CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON=n` in `config/kernel.fragment`; the Quadra profile sets it `=y` |
+| 0179 | Start the fair server only while a real-time or deadline task is queued | `fair_server=on` on the command line | portable and Quadra |
 
 Each command line switch logs one line at boot when it is given:
 `m68k: m68k_sysexit_sched=always: schedule() on system call exit with any
@@ -252,3 +254,39 @@ Order: all, base, exit, all. About 25 minutes per case.
 
 Record the figures in [quadra-speed.md](quadra-speed.md) and in the pull
 request, with the case names.
+
+## The cgroup CPU times and the fair server (patches 0178, 0179)
+
+Round 5's per-tick ledger of the Mac thread (`out/030-round5/DESIGN.md`)
+still had two scheduler costs that do nothing on Copland's kernels.
+
+**0178, cgroup base CPU time.** `CONFIG_CGROUPS` is on for the sandbox's
+`pids` controller ([sandbox.md](sandbox.md)), and every Mac runs in its own
+cgroup. With cgroups, every `update_curr()` and every user or system tick of
+a task outside the root cgroup adds its time to the cgroup's per-CPU base
+statistics and marks the cgroup in the rstat tree
+(`__cgroup_account_cputime*()`, `__css_rstat_updated()`), for the
+`usage_usec`, `user_usec` and `system_usec` lines of its `cpu.stat`. Nothing
+in Copland reads them. The patch adds `cgroup_cputime=` and
+`CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON` (default `y` upstream); the portable
+fragment sets it `n`. With it off those three lines stay 0 in a non-root
+cgroup; the root cgroup's `cpu.stat` comes from the CPU statistics and is
+right either way, and `pids.current`/`pids.max` are not affected.
+
+**0179, the fair server.** Since 6.12 a deadline server
+(`rq->fair_server`, 50 ms each second) starts with the first fair task on
+the runqueue, so that real-time tasks cannot starve fair ones. Under a busy
+Mac it is always up: every `update_curr()` charges it
+(`update_curr_dl_se()`), and when its budget is used it throttles and arms
+its timer. Copland runs no real-time tasks (`mac_priority.h`: "Nothing here
+is real-time"). With the patch (`fair_server=lazy`, the default)
+`enqueue_task_fair()` starts the server only if a real-time or deadline task
+is queued too, and `enqueue_task_rt()` and `enqueue_task_dl()` start it when
+fair tasks are queued already. It stops by itself, as before, when no fair
+task is left. So it runs whenever it could matter. Without
+`CONFIG_RT_GROUP_SCHED` 6.18 has no other RT throttling, so this is what
+still keeps a runaway real-time task from freezing the fair ones; the QEMU
+check below runs one. `fair_server=on` starts it with the first fair task,
+as before.
+
+SCHED_RESULTS_PLACEHOLDER

@@ -451,6 +451,12 @@ m68k:68030`), and they run in every macbox test above.
 | `MACBOX_TIMER_BOUND=0` / `/etc/macbox/no-timer-bound` / `nomactimerbound` | on | the Time Manager's 60 Hz handler reads the clock on every interrupt with an active task again (see "The Time Manager's clock read" below) |
 | `MACBOX_QUIET_SCAN=0` / `/etc/macbox/no-quiet-scan` | on | a whole Mac's input thread scans every 100 ms even when nothing has come from desk for a second (see "The input thread of a quiet Mac") |
 | `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
+| `timekeeping_shadow_full=1` (kernel) | off | every tick copies the whole shadow timekeeper again, as before patch 0176 (also at run time); see "The lean tick" below |
+| `hrtimer_lowres_skip=0` (kernel) | on | every tick reads the clock and walks the hrtimer queues again, as before patch 0177 (also at run time) |
+| `cgroup_cputime=on` (kernel) | off (portable), on (quadra) | cgroup base CPU time accounting again, as before patch 0178 ([sched-overhead.md](sched-overhead.md)) |
+| `fair_server=on` (kernel) | lazy | the fair server starts with the first fair task again, as before patch 0179 ([sched-overhead.md](sched-overhead.md)) |
+| `tcp_orphan_timer=on` (kernel) | off | the 100 ms TCP orphan count timer again, as before patch 0180 |
+| `MACBOX_LEAN_IRQ=0` / `/etc/macbox/no-lean-irq` / `nomacleanirq` | on | the level-1 EMUL_OP calls every interrupt routine and tests every flag again; see "The lean tick" below |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
@@ -1114,3 +1120,32 @@ is several times cheaper.
 The bench's later key presses and its restoring click after a long quiet
 spell reached the Mac at once, as designed. Nothing was run in QEMU.
 
+
+## The lean tick (patches 0176-0180, the lean level-1 handler)
+
+Round 5's design (`out/030-round5/DESIGN.md`) took the Mac thread's 60 Hz
+tick apart from Snow profiles: about 40,000 kernel cycles and 4,000 cycles of
+MacBox's own code per tick, 17% of the scored window. These changes take out
+the parts of it that do nothing on a uniprocessor 68030 with no real-time
+tasks, no cgroup statistics reader and, most ticks, no timer due. Each has an
+off switch, and none changes what the Mac or Linux sees.
+
+| patch / file | what | off switch |
+|---|---|---|
+| 0176 | `__timekeeping_advance()` copies only the fields a plain tick changes to the real timekeeper, and recomputes the ktime bases only when their second moved, instead of `timekeeping_update_from_shadow()`'s full copy and two 64-bit multiplies. A tick that sets a clock (leap second), adjtimex and every other caller keep the full copy | `timekeeping_shadow_full=1` (kernel, also at run time in `/sys/module/kernel/parameters/`) |
+| 0177 | the periodic tick's `hrtimer_run_queues()` returns without reading the clock or walking the queues when no hrtimer is due within three ticks; `expires_next` is kept exact in low-resolution mode for that | `hrtimer_lowres_skip=0` (kernel, also at run time) |
+| 0178 | no cgroup base CPU time accounting (see [sched-overhead.md](sched-overhead.md)) | `cgroup_cputime=on` (kernel) |
+| 0179 | the fair server runs only beside a real-time or deadline task (see [sched-overhead.md](sched-overhead.md)) | `fair_server=on` (kernel) |
+| 0180 | no TCP orphan count timer on a uniprocessor kernel: `tcp_too_many_orphans()` reads the one counter | `tcp_orphan_timer=on` (kernel) |
+| `third_party/basilisk/src/emul_op.cpp`, `macbox/basilisk/audio_macbox.cpp`, `nubus_pt.cpp`, `third_party/basilisk/src/timer.cpp` | the level-1 interrupt EMUL_OP: no `AudioInterrupt()` call with sound off, `AudioInterrupt()` returns before building a block when nothing plays or records, no `NubusPassthroughInterrupt()` call without a slot interrupt, no test of the seven other interrupt flags when only the 60 Hz one is set; `TimerInterrupt()` keeps the earliest Time Manager task between ticks while the queue does not change | `MACBOX_LEAN_IRQ=0`, `/etc/macbox/no-lean-irq` or the boot word `nomacleanirq` |
+
+`timekeeping_shadow_check=1` (kernel, also at run time) is a test aid for
+0176: after every fast update it recomputes the bases the old way and
+compares the two timekeepers byte for byte, and warns once if they differ.
+
+0177 cannot skip a tick while a POSIX timer is due every tick, which is how
+the Mac's interrupt was paced before the tick-paced interrupt (C2,
+`perf/030-tick-paced-virq`). Without C2 it saves almost nothing; its figures
+below are its own ledger lines, not its share of the score.
+
+RESULTS_PLACEHOLDER
