@@ -18,7 +18,7 @@ When fbcon loads its palette (fb_set_cmap() with the console in text
 mode), note for each of its 16 colours the index of the nearest colour
 in the table Mac OS most likely left: Apple's standard 8-bit or 4-bit
 colour table, or a grey ramp (white at 0) at 2 bpp, on a grey panel or
-with macfb:gray (var.grayscale). Until fbcon loads one, fbcon's default
+with macfb:gray. Until fbcon loads one, fbcon's default
 palette is used. macfb_fillrect() and macfb_imageblit() translate the
 colour numbers of fills and 1-bit images (glyphs, the cursor) through
 that map. Images of the screen's own depth (a logo) and every other
@@ -59,8 +59,8 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  
  #include <asm/setup.h>
  #include <asm/macintosh.h>
-@@ -139,6 +141,12 @@
- static int macfb_gray;
+@@ -140,6 +142,12 @@
+ static bool macfb_greys;	/* grey panel or macfb:gray */
  
  /*
 + * Pixel values for fbcon's 16 console colours on a frame buffer without
@@ -72,7 +72,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
   * Unlike the Valkyrie, the DAFB cannot set individual colormap
   * registers.  Therefore, we do what the MacOS driver does (no
   * kidding!) and simply set them one by one until we hit the one we
-@@ -497,21 +505,195 @@
+@@ -498,21 +506,195 @@
  	}
  
  	return 0;
@@ -113,7 +113,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
 +	for (i = 0; i <= last; i++) {
 +		u8 *rgb = macfb_standard[i];
 +
-+		if (macfb_defined.grayscale || bpp <= 2) {
++		if (macfb_greys || bpp <= 2) {
 +			rgb[0] = rgb[1] = rgb[2] = 255 - i * 255 / last;
 +		} else if (bpp == 4) {
 +			memcpy(rgb, std16[i], 3);
@@ -269,7 +269,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  
  	for (i = 0; i < cmap->len; i++)
  		if (macfb_setcolreg(cmap->start + i, cmap->red[i],
-@@ -538,7 +720,11 @@
+@@ -539,7 +721,11 @@
  	    info->var.xres < r.width || info->var.yres < r.height)
  		return;
  
@@ -282,7 +282,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  	if (info->var.bits_per_pixel <= 8) {
  		ink = (1U << info->var.bits_per_pixel) - 1;
  	} else {
-@@ -551,7 +737,7 @@
+@@ -552,7 +738,7 @@
  	r.dy = (info->var.yres - r.height) / 2;
  	for (i = 0; i < 4; i++) {
  		r.color = i % 2 ? 0 : ink;
@@ -291,7 +291,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  		r.dx += 2;
  		r.dy += 2;
  		r.width -= 4;
-@@ -562,14 +748,18 @@
+@@ -563,14 +749,18 @@
  	glyph.dy = (info->var.yres - 16) / 2;
  	for (i = 0; text[i]; i++, glyph.dx += 8) {
  		glyph.data = font_vga_8x16.data + 16 * text[i];
@@ -312,7 +312,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  	.fb_setcolreg	= macfb_setcolreg,
  	.fb_setcmap	= macfb_setcmap,
  };
-@@ -1111,6 +1301,17 @@
+@@ -1117,6 +1307,17 @@
  	fb_info.fix		= macfb_fix;
  	fb_info.pseudo_palette	= pseudo_palette;
  
@@ -323,7 +323,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
 +		macfb_standard_colours();
 +		macfb_console_colours(fb_default_cmap(n));
 +		pr_info("macfb: console colours drawn with the nearest entries of Apple's standard %s table\n",
-+			macfb_defined.grayscale ||
++			macfb_greys ||
 +			macfb_defined.bits_per_pixel <= 2 ? "grey" : "colour");
 +	}
 +

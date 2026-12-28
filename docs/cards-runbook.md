@@ -55,9 +55,11 @@ On every machine, in Mac OS, before you start Penguin:
     nearest entries of Apple's standard colour table (patch 0211), so it
     is readable if Mac OS was in 256 colours (or 16, or 4) when Penguin
     started. If Mac OS was in Grays, or the monitor is a grey one, add
-    `video=macfb:gray` to the kernel command line: the console, the
-    desktop and MacBox then use a grey ramp. Before patch 0211 the console
-    came out pale on white at 8 bpp.
+    `video=macfb:gray` to the kernel command line: the console and the
+    desktop then use a grey ramp. `copland.grays` does it for the desktop
+    and a full-screen Mac but not for the console; give both for all
+    three.
+    Before patch 0211 the console came out pale on white at 8 bpp.
   - The Color Classic, Color Classic II and Macintosh TV have no palette
     driver by default. `video=macfb:vidtest` tries the LC II's (V8) one;
     report the colours at 4 and 8 bpp if you try it. Either option changes

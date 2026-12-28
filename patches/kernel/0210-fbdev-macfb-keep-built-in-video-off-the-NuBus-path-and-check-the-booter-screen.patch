@@ -39,14 +39,16 @@ The cfb helpers take 24 for 3 bytes per pixel, so console text and the
 power-off message landed in the wrong bytes. Report 32 when the rows
 hold at least 4 bytes per pixel. A real packed 24-bit mode is unchanged.
 
-Grey panels. macfb never set var.grayscale, which the desktop and MacBox
-read, so a PowerBook 150, 160, 165, 180, Duo 210, 230, 250 or 280 panel
-showed the desktop's colour indices as greys in scrambled order unless
-S05machine guessed the Duo case. Set it for these models when the screen
-is built-in and has the panel's size (640x400, or 640x480 on the
-PowerBook 150) at 2 to 8 bpp. The colour models (165c, 180c, 270c, 280c)
-are not listed. A new option, video=macfb:gray, sets it for any screen
-at 2 to 8 bpp: a grey monitor on a card, or Mac OS left in "Grays".
+Grey panels. A PowerBook 150, 160, 165, 180, Duo 210, 230, 250 or 280
+panel shows Mac OS's grey table. macfb now knows these panels by model
+and size (built-in, 640x400, or 640x480 on the PowerBook 150, 2 to 8
+bpp; not the colour 165c, 180c, 270c and 280c) and keeps the answer for
+its own console colours (next patch). It does not set var.grayscale for
+them: S05machine already tells the desktop (DESK_GRAYSCALE) for the same
+panels, and its copland.colors boot word must be able to turn that off,
+which a kernel flag would defeat. A new option, video=macfb:gray, marks
+any screen at 2 to 8 bpp as grey and does set var.grayscale: a grey
+monitor on a card without a palette driver, or Mac OS left in "Grays".
 
 V8 derivatives. The Color Classic loads its palette through the V8
 writer only with video=macfb:vidtest, the Macintosh TV never did, and the
@@ -59,18 +61,18 @@ off by default until a tester reports the colours on real hardware.
 Not run on any of these machines. QEMU q800 and Snow SE/30 only.
 ---
 diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
-index 8a9cf08..e76e168 100644
 --- a/drivers/video/fbdev/macfb.c
 +++ b/drivers/video/fbdev/macfb.c
-@@ -136,6 +136,7 @@ static void *slot_addr;
+@@ -136,6 +136,8 @@
  static struct fb_info fb_info;
  static u32 pseudo_palette[16];
  static int vidtest;
 +static int macfb_gray;
++static bool macfb_greys;	/* grey panel or macfb:gray */
  
  /*
   * Unlike the Valkyrie, the DAFB cannot set individual colormap
-@@ -586,9 +587,10 @@ static void __init macfb_setup(char *options)
+@@ -586,9 +588,10 @@
  
  		if (!strcmp(this_opt, "inverse"))
  			fb_invert_cmaps();
@@ -84,10 +86,12 @@ index 8a9cf08..e76e168 100644
  	}
  }
  
-@@ -606,10 +608,74 @@ static void __init iounmap_macfb(void)
+@@ -604,12 +607,76 @@
+ 		iounmap(civic_cmap_regs);
+ 	if (csc_cmap_regs)
  		iounmap(csc_cmap_regs);
- }
- 
++}
++
 +/* A card answers for its standard and its super slot space. */
 +static bool __init macfb_on_board(const struct nubus_board *board,
 +				  unsigned long addr)
@@ -130,8 +134,8 @@ index 8a9cf08..e76e168 100644
 +	default:
 +		return false;
 +	}
-+}
-+
+ }
+ 
 +/*
 + * The Color Classic, Color Classic II and Macintosh TV derive from the
 + * V8 and probably drive the same DAC as the LC II (MAME's v8.cpp has
@@ -159,7 +163,7 @@ index 8a9cf08..e76e168 100644
  	char *option = NULL;
  	int err;
  
-@@ -624,9 +690,25 @@ static int __init macfb_init(void)
+@@ -624,10 +691,26 @@
  	    mac_bi_data.id == MAC_MODEL_P588)
  		return -ENODEV; /* See valkyriefb.c */
  
@@ -170,7 +174,7 @@ index 8a9cf08..e76e168 100644
 +	yres = mac_bi_data.dimensions >> 16;
 +	depth = mac_bi_data.videodepth;
 +	rowbytes = mac_bi_data.videorow;
-+
+ 
 +	/*
 +	 * Nothing checked the booter's numbers: a zero width or height
 +	 * divided by zero below, in PID 1, and panicked the boot. Leave the
@@ -185,10 +189,11 @@ index 8a9cf08..e76e168 100644
 +	macfb_defined.xres = xres;
 +	macfb_defined.yres = yres;
 +	macfb_defined.bits_per_pixel = depth;
- 
++
  	macfb_fix.line_length = mac_bi_data.videorow;
  	macfb_fix.smem_len    = macfb_fix.line_length * macfb_defined.yres;
-@@ -651,6 +733,16 @@ static int __init macfb_init(void)
+ 	/* Note: physical address (since 2.1.127) */
+@@ -651,6 +734,16 @@
  	        macfb_defined.xres, macfb_defined.yres,
  	        macfb_defined.bits_per_pixel, macfb_fix.line_length);
  
@@ -205,7 +210,7 @@ index 8a9cf08..e76e168 100644
  	/* Fill in the available video resolution */
  	macfb_defined.xres_virtual = macfb_defined.xres;
  	macfb_defined.yres_virtual = macfb_defined.yres;
-@@ -722,29 +814,50 @@ static int __init macfb_init(void)
+@@ -722,29 +815,50 @@
  	 *
  	 * Match the board by address first: a card answers for all of its
  	 * standard slot space (0xFs000000-0xFsFFFFFF) and its super slot
@@ -274,7 +279,7 @@ index 8a9cf08..e76e168 100644
  		    ndev->type != NUBUS_TYPE_VIDEO)
  			continue;
  
-@@ -888,11 +1001,12 @@ static int __init macfb_init(void)
+@@ -888,18 +1002,20 @@
  		 */
  		case MAC_MODEL_CCL:
  			strcpy(macfb_fix.id, "Color Classic");
@@ -284,15 +289,15 @@ index 8a9cf08..e76e168 100644
 -					ioremap(DAC_BASE, 0x1000);
 -			}
 +			macfb_v8_vidtest();
-+			break;
-+
+ 			break;
+ 
 +		case MAC_MODEL_CCLII:
 +			strcpy(macfb_fix.id, "Color Classic II");
 +			macfb_v8_vidtest();
- 			break;
- 
++			break;
++
  		/*
-@@ -900,6 +1014,7 @@ static int __init macfb_init(void)
+ 		 * And we *do* mean "weirdos"
  		 */
  		case MAC_MODEL_TV:
  			strcpy(macfb_fix.id, "Mac TV");
@@ -300,20 +305,25 @@ index 8a9cf08..e76e168 100644
  			break;
  
  		/*
-@@ -979,6 +1094,18 @@ static int __init macfb_init(void)
+@@ -979,6 +1095,23 @@
  			macfb_fix.id, macfb_defined.bits_per_pixel);
  	}
  
 +	/*
-+	 * Tell the desktop and MacBox when the screen shows greys: they
-+	 * key on var.grayscale. Grey panels are known by model and size;
-+	 * macfb:gray covers a grey monitor or Mac OS left in "Grays".
++	 * Does the screen show greys? Grey panels are known by model and
++	 * size; macfb:gray covers a grey monitor or Mac OS left in "Grays".
++	 * Only macfb:gray sets var.grayscale, which the desktop reads: for
++	 * the panels S05machine decides (DESK_GRAYSCALE, which the
++	 * copland.colors boot word can turn off), and macfb keeps its own
++	 * guess for the console's colours.
 +	 */
 +	if (macfb_fix.visual != FB_VISUAL_MONO01 &&
 +	    macfb_defined.bits_per_pixel <= 8 &&
 +	    (macfb_gray || (!video_is_nubus && macfb_grey_panel()))) {
-+		macfb_defined.grayscale = 1;
-+		pr_info("macfb: %s screen shows greys\n", macfb_fix.id);
++		macfb_greys = true;
++		macfb_defined.grayscale = macfb_gray;
++		pr_info("macfb: %s screen shows greys%s\n", macfb_fix.id,
++			macfb_gray ? " (video=macfb:gray)" : "");
 +	}
 +
  	fb_info.fbops		= &macfb_ops;
