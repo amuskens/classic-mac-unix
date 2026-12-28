@@ -52,9 +52,19 @@ On every machine, in Mac OS, before you start Penguin:
     standard 256-colour palette, which is probably what the card holds if
     the real Mac OS was in 256 colours (not Grays) when Penguin started
     (unverified). Programs that change the palette will look wrong.
-  - The Linux text console on such a card at 8 bpp may be hard to read
-    (Linux's console colours map to the Mac palette's light colours). Use
-    the serial console, or Thousands/Millions.
+  - The Linux text console on such a card draws its colours with the
+    nearest entries of Apple's standard colour table (patch 0211), so it
+    is readable if Mac OS was in 256 colours (or 16, or 4) when Penguin
+    started. If Mac OS was in Grays, or the monitor is a grey one, add
+    `video=macfb:gray` to the kernel command line: the console and the
+    desktop then use a grey ramp. `copland.grays` does it for the desktop
+    and a full-screen Mac but not for the console; give both for all
+    three.
+    Before patch 0211 the console came out pale on white at 8 bpp.
+  - The Color Classic, Color Classic II and Macintosh TV have no palette
+    driver by default. `video=macfb:vidtest` tries the LC II's (V8) one;
+    report the colours at 4 and 8 bpp if you try it. Either option changes
+    the command line, so that boot is untrusted (docs/accounts.md).
 - **Ethernet:** any card with a Linux driver (`mac8390` for the 8390-based
   cards, `macsonic` for SONIC-based ones) becomes `ethN`, and macbox uses
   it through Linux. The Apple Ethernet NB Twisted-Pair and SMC-based cards

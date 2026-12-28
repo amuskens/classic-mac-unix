@@ -173,6 +173,20 @@ An image for anyone but the owner must not contain the owner's ROM. The
 `NO_ROM=1` build leaves every ROM out, and each user's own ROM is
 installed at the first boot.
 
+The owner's decision (28 Dec 2026):
+
+- **No image that leaves the owner's house carries a Mac ROM.** Every
+  card for a tester is built with `NO_ROM=1` and `--no-rom`. The ROM must
+  come from the tester's own Mac: Copland Installer's Save ROM writes it
+  to the startup volume, and S04macrom installs it at the next boot. A
+  ROM from anywhere else (a download, another Mac's file, the owner's) is
+  not supported.
+- **System 7.5.3 may go to some testers for now**, chosen by the owner,
+  on `--no-rom` cards. It is not meant to ship in the end: a later image
+  should take Mac OS from the tester's own disks too, as it does the ROM.
+  Until then, treat a card as something lent to one tester, not as a
+  download.
+
 ```sh
 NO_ROM=1 scripts/build.sh                  # or SKIP_KERNEL=1 NO_ROM=1 ...
 scripts/make-universal.sh --no-rom --stamp 1
@@ -310,8 +324,10 @@ and the note in the desktop's window (only its size was checked).
 
 ### Apple software still on a `--no-rom` card
 
-`--no-rom` removes ROMs only. The cards still carry Apple software, which
-the owner must decide about before any card leaves the house:
+`--no-rom` removes ROMs only. The cards still carry the Apple software
+below. Under the owner's decision above, these cards may go to testers
+the owner picks, but the System 7.5.3 files are to be taken out of
+distributed images later:
 
 | on the card | from | how it gets there |
 |---|---|---|
@@ -569,7 +585,8 @@ no Thousands; then Millions it is. Neither depth has run on the card.
 
 What was checked:
 - **QEMU q800 at 24 bits** (`-g 640x480x24`, 20 MB): macfb reported
-  `640x480x24, linelength=4096`, S05 recorded `FB=640x480 FB_BPP=24`,
+  `640x480x24, linelength=4096` (since patch 0210 it reports these
+  4-byte pixels as 32 bits per pixel), S05 recorded `FB=640x480 FB_BPP=24`,
   and every harness test passed. Screenshots:
   `out/universal-image/depth-24-ram20/shot-1-*.png` (the desktop and
   SimpleText in a desk window; colours correct). QEMU's DAFB has no

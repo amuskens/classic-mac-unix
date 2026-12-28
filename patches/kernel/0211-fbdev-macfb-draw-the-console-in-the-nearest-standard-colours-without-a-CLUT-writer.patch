@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 24 Dec 2026 14:10:00 +0100
+Subject: [PATCH] fbdev: macfb: draw the console in the nearest standard
+ colours when there is no CLUT writer
+
+Without a CLUT writer (STATIC_PSEUDOCOLOR: most third-party NuBus and PDS
+cards at 8 bpp and below, the Color Classic, the 165c and 180c, the grey
+PowerBooks) fbcon's palette cannot reach the DAC: macfb_setcmap() fails
+it with -EINVAL (patch 0040). fbcon still draws with its colour numbers
+as pixel values, so the text comes out in whatever colours Mac OS has
+at indices 0 to 15. In Apple's standard 8-bit table, which Mac OS leaves
+in the DAC, every one of those is light (0 is white, 7 is pale pink), so
+the default grey-on-black console was pale on white, and Copland's
+light console palette (black on white) came out as pale pink on white.
+
+When fbcon loads its palette (fb_set_cmap() with the console in text
+mode), note for each of its 16 colours the index of the nearest colour
+in the table Mac OS most likely left: Apple's standard 8-bit or 4-bit
+colour table, or a grey ramp (white at 0) at 2 bpp, on a grey panel or
+with macfb:gray. Until fbcon loads one, fbcon's default
+palette is used. macfb_fillrect() and macfb_imageblit() translate the
+colour numbers of fills and 1-bit images (glyphs, the cursor) through
+that map. Images of the screen's own depth (a logo) and every other
+visual are drawn as before. FBIOPUTCMAP still fails, so the desktop and
+MacBox see no change, and a palette they load in graphics mode is not
+taken for the console's.
+
+A new console palette (Copland's console-font loads a light one at boot)
+would otherwise recolour only what is drawn afterwards, where a CLUT
+recolours the whole screen at once, so a change of the map schedules a
+redraw of the console (update_screen() from a work item, outside
+fb_set_cmap(), whose caller holds the console lock).
+
+macfb_poweroff() draws with hardware indices (white at 0, black last),
+so it now calls cfb_fillrect() and cfb_imageblit() directly.
+
+The standard table is built once at boot (768 bytes). fbcon passes all
+16 colours on every load, also for each single "ESC ] P" (Copland's
+console-font sends 16 at boot), so a colour is searched again only when
+it changed: one search is 256 steps of three multiplies at 8 bpp, where
+a search of all 16 on each of those 16 loads would have cost some 64000
+steps on a 16 MHz 68030 at boot (estimated, not measured).
+
+The colours are right only if the DAC holds the standard table. A screen
+left in "Grays" at 4 or 8 bpp still shows wrong greys unless
+video=macfb:gray is given. QEMU never loads its DAC (it resets to a grey
+ramp), so QEMU shows that case.
+---
+diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
+--- a/drivers/video/fbdev/macfb.c
++++ b/drivers/video/fbdev/macfb.c
+@@ -31,6 +31,8 @@
+ #include <linux/fb.h>
+ #include <linux/font.h>
+ #include <linux/vt_kern.h>
++#include <linux/console.h>
++#include <linux/workqueue.h>
+ 
+ #include <asm/setup.h>
+ #include <asm/macintosh.h>
+@@ -140,6 +142,12 @@ static int vidtest;
+ static int macfb_gray;
+ static bool macfb_greys;	/* grey panel or macfb:gray */
+ 
++/*
++ * Pixel values for fbcon's 16 console colours on a frame buffer without
++ * a CLUT writer (STATIC_PSEUDOCOLOR), see macfb_console_colours().
++ */
++static u8 macfb_console_map[16];
++
+ /*
+  * Unlike the Valkyrie, the DAFB cannot set individual colormap
+  * registers.  Therefore, we do what the MacOS driver does (no
+@@ -501,19 +509,193 @@ static int macfb_setcolreg(unsigned regno, unsigned red, unsigned green,
+ 	return 0;
+ }
+ 
++/*
++ * The colours Mac OS most likely left in the DAC, by index: Apple's
++ * standard colour table for the depth (the 8-bit one is the 6x6x6 cube
++ * with white at 0, then ramps of red, green, blue and grey, then black;
++ * desktop/src/gfx.c builds the same table), or a grey ramp with white at
++ * 0 and black last at 2 bpp, on a grey panel or with macfb:gray. Built
++ * once by macfb_standard_colours(), since depth and greys are fixed.
++ */
++static u8 macfb_standard[256][3];
++
++/* The colour each console colour was last mapped from, to skip a search */
++static u8 macfb_console_rgb[16][3];
++static u16 macfb_console_known;
++
++static void __init macfb_standard_colours(void)
++{
++	static const u8 cube[6] = { 0xff, 0xcc, 0x99, 0x66, 0x33, 0x00 };
++	static const u8 ramp[10] = {
++		0xee, 0xdd, 0xbb, 0xaa, 0x88, 0x77, 0x55, 0x44, 0x22, 0x11
++	};
++	static const u8 std16[16][3] = {
++		{ 255, 255, 255 }, { 252, 243,   5 }, { 255, 100,   2 },
++		{ 221,   8,   6 }, { 242,   8, 132 }, {  70,   0, 165 },
++		{   0,   0, 212 }, {   2, 171, 234 }, {  31, 183,  20 },
++		{   0, 100,  17 }, {  86,  44,   5 }, { 144, 113,  58 },
++		{ 192, 192, 192 }, { 128, 128, 128 }, {  64,  64,  64 },
++		{   0,   0,   0 }
++	};
++	unsigned int bpp = macfb_defined.bits_per_pixel;
++	unsigned int last = (1U << bpp) - 1;
++	unsigned int i, c, k;
++
++	for (i = 0; i <= last; i++) {
++		u8 *rgb = macfb_standard[i];
++
++		if (macfb_greys || bpp <= 2) {
++			rgb[0] = rgb[1] = rgb[2] = 255 - i * 255 / last;
++		} else if (bpp == 4) {
++			memcpy(rgb, std16[i], 3);
++		} else if (i < 215) {
++			rgb[0] = cube[i / 36];
++			rgb[1] = cube[i / 6 % 6];
++			rgb[2] = cube[i % 6];
++		} else if (i < 255) {
++			c = (i - 215) / 10;
++			k = (i - 215) % 10;
++			rgb[0] = (c == 0 || c == 3) ? ramp[k] : 0;
++			rgb[1] = (c == 1 || c == 3) ? ramp[k] : 0;
++			rgb[2] = (c == 2 || c == 3) ? ramp[k] : 0;
++		} else {
++			rgb[0] = rgb[1] = rgb[2] = 0;
++		}
++	}
++}
++
++/*
++ * fbcon draws with its colour numbers as pixel values and loads its
++ * palette through fb_set_cmap(). Without a CLUT writer that load cannot
++ * reach the DAC, so the text came out in whatever Mac OS has at those
++ * indices: in Apple's 8-bit table every index from 0 to 15 is a light
++ * colour (0 is white, 7 is pale pink), so grey text on "black" was pale
++ * on white. Remember instead, for each console colour, the index of the
++ * nearest colour in the table Mac OS most likely left, and have
++ * macfb_fillrect() and macfb_imageblit() draw with that.
++ *
++ * fbcon passes all 16 colours each time, also for one "ESC ] P"
++ * (Copland's console-font sends 16 of them at boot), so only a colour
++ * that changed is searched again: about 256 steps of a few multiplies
++ * at 8 bpp, instead of 16 x 256 for every load.
++ */
++static bool macfb_console_colours(const struct fb_cmap *cmap)
++{
++	unsigned int last = (1U << fb_info.var.bits_per_pixel) - 1;
++	unsigned int i, j;
++	bool changed = false;
++
++	for (i = 0; i < cmap->len; i++) {
++		unsigned int regno = cmap->start + i;
++		int r = cmap->red[i] >> 8, g = cmap->green[i] >> 8;
++		int b = cmap->blue[i] >> 8;
++		unsigned int best = 0, best_d = ~0U;
++		u8 *seen;
++
++		if (regno >= ARRAY_SIZE(macfb_console_map))
++			break;
++		seen = macfb_console_rgb[regno];
++		if ((macfb_console_known & BIT(regno)) &&
++		    seen[0] == r && seen[1] == g && seen[2] == b)
++			continue;
++		for (j = 0; j <= last; j++) {
++			const u8 *rgb = macfb_standard[j];
++			int dr = r - rgb[0], dg = g - rgb[1], db = b - rgb[2];
++			unsigned int d = dr * dr + dg * dg + db * db;
++
++			if (d < best_d) {
++				best_d = d;
++				best = j;
++			}
++		}
++		seen[0] = r;
++		seen[1] = g;
++		seen[2] = b;
++		macfb_console_known |= BIT(regno);
++		changed |= macfb_console_map[regno] != best;
++		macfb_console_map[regno] = best;
++	}
++	return changed;
++}
++
++#ifdef CONFIG_VT
++/*
++ * With a CLUT a new console palette recolours what is on the screen at
++ * once; here only what is drawn from now on would change. Redraw the
++ * console, outside fb_set_cmap(), whose caller holds the console lock.
++ * The redraw loads the palette again, which then changes nothing.
++ */
++static void macfb_console_redraw(struct work_struct *work)
++{
++	struct vc_data *vc;
++
++	console_lock();
++	vc = vc_cons[fg_console].d;
++	if (vc && vc->vc_mode == KD_TEXT)
++		update_screen(vc);
++	console_unlock();
++}
++static DECLARE_WORK(macfb_redraw_work, macfb_console_redraw);
++#endif
++
++static void macfb_fillrect(struct fb_info *info, const struct fb_fillrect *rect)
++{
++	struct fb_fillrect r;
++
++	if (info->fix.visual != FB_VISUAL_STATIC_PSEUDOCOLOR ||
++	    rect->color >= ARRAY_SIZE(macfb_console_map)) {
++		cfb_fillrect(info, rect);
++		return;
++	}
++	r = *rect;
++	r.color = macfb_console_map[rect->color];
++	cfb_fillrect(info, &r);
++}
++
++static void macfb_imageblit(struct fb_info *info, const struct fb_image *image)
++{
++	struct fb_image img;
++
++	/* Only 1-bit images (glyphs, the cursor) carry colour numbers. */
++	if (info->fix.visual != FB_VISUAL_STATIC_PSEUDOCOLOR ||
++	    image->depth != 1) {
++		cfb_imageblit(info, image);
++		return;
++	}
++	img = *image;
++	if (img.fg_color < ARRAY_SIZE(macfb_console_map))
++		img.fg_color = macfb_console_map[img.fg_color];
++	if (img.bg_color < ARRAY_SIZE(macfb_console_map))
++		img.bg_color = macfb_console_map[img.bg_color];
++	cfb_imageblit(info, &img);
++}
++
+ /*
+  * Same as the fb_setcolreg loop in fb_set_cmap(), except that a frame
+  * buffer without a CLUT writer (visual STATIC_PSEUDOCOLOR, see
+  * macfb_init) fails with -EINVAL. Before, FBIOPUTCMAP returned 0 and
+  * FBIOGETCMAP gave back the colours that never reached the hardware.
++ * fbcon's colours are still noted, for macfb_console_colours().
+  */
+ static int macfb_setcmap(struct fb_cmap *cmap, struct fb_info *info)
+ {
+ 	u16 *transp = cmap->transp;
+ 	int i;
+ 
+-	if (info->fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR)
++	if (info->fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR) {
++#ifdef CONFIG_VT
++		/*
++		 * fbcon loads its palette only while the console is in
++		 * text mode; a program's palette (the desktop, MacBox) is
++		 * loaded in graphics mode and is not the console's.
++		 */
++		struct vc_data *vc = vc_cons[fg_console].d;
++
++		if (vc && vc->vc_mode == KD_TEXT && macfb_console_colours(cmap))
++			schedule_work(&macfb_redraw_work);
++#endif
+ 		return -EINVAL;
++	}
+ 
+ 	for (i = 0; i < cmap->len; i++)
+ 		if (macfb_setcolreg(cmap->start + i, cmap->red[i],
+@@ -540,7 +722,11 @@ void macfb_poweroff(void)
+ 	    info->var.xres < r.width || info->var.yres < r.height)
+ 		return;
+ 
+-	/* Copland uses white at index zero and black at the last index. */
++	/*
++	 * Copland uses white at index zero and black at the last index.
++	 * These are hardware indices: draw with cfb_* directly, not through
++	 * macfb_fillrect(), which would take them for console colours.
++	 */
+ 	if (info->var.bits_per_pixel <= 8) {
+ 		ink = (1U << info->var.bits_per_pixel) - 1;
+ 	} else {
+@@ -553,7 +739,7 @@ void macfb_poweroff(void)
+ 	r.dy = (info->var.yres - r.height) / 2;
+ 	for (i = 0; i < 4; i++) {
+ 		r.color = i % 2 ? 0 : ink;
+-		info->fbops->fb_fillrect(info, &r);
++		cfb_fillrect(info, &r);
+ 		r.dx += 2;
+ 		r.dy += 2;
+ 		r.width -= 4;
+@@ -564,7 +750,7 @@ void macfb_poweroff(void)
+ 	glyph.dy = (info->var.yres - 16) / 2;
+ 	for (i = 0; text[i]; i++, glyph.dx += 8) {
+ 		glyph.data = font_vga_8x16.data + 16 * text[i];
+-		info->fbops->fb_imageblit(info, &glyph);
++		cfb_imageblit(info, &glyph);
+ 	}
+ #endif
+ }
+@@ -628,7 +814,9 @@ static int macfb_mmap(struct fb_info *info, struct vm_area_struct *vma)
+ static const struct fb_ops macfb_ops = {
+ 	.owner		= THIS_MODULE,
+ 	__FB_DEFAULT_IOMEM_OPS_RDWR,
+-	__FB_DEFAULT_IOMEM_OPS_DRAW,
++	.fb_fillrect	= macfb_fillrect,
++	.fb_copyarea	= cfb_copyarea,
++	.fb_imageblit	= macfb_imageblit,
+ 	.fb_mmap	= macfb_mmap,
+ 	.fb_setcolreg	= macfb_setcolreg,
+ 	.fb_setcmap	= macfb_setcmap,
+@@ -1176,6 +1364,17 @@ static int __init macfb_init(void)
+ 	fb_info.fix		= macfb_fix;
+ 	fb_info.pseudo_palette	= pseudo_palette;
+ 
++	/* fbcon's default palette until it loads its own */
++	if (macfb_fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR) {
++		unsigned int n = min(1U << macfb_defined.bits_per_pixel, 16U);
++
++		macfb_standard_colours();
++		macfb_console_colours(fb_default_cmap(n));
++		pr_info("macfb: console colours drawn with the nearest entries of Apple's standard %s table\n",
++			macfb_greys ||
++			macfb_defined.bits_per_pixel <= 2 ? "grey" : "colour");
++	}
++
+ 	err = fb_alloc_cmap(&fb_info.cmap, video_cmap_len, 0);
+ 	if (err)
+ 		goto fail_unmap;
