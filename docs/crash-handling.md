@@ -438,6 +438,21 @@ the full report) when the fault is in the system error code itself ($BFF
 bit 7), when the vector or the stack is unusable, or after 100 faults in a
 row at the same pc. `MACBOX_BUSERR=0` restores the old behaviour.
 
+On a 68020 or 68030 the kernel saves the CPU's format $A or $B bus fault
+frame with the signal. Returning through it would continue the faulting
+instruction and run the bad access again, not start at the Mac's handler.
+macbox therefore sets the saved format to 0 (`buserr_frame.h`), as Linux
+does itself when it enters a signal handler. The 68040's format 7 restarts
+at the PC and is left alone. `tools/crashtest/buserr-frame-test.c` checks
+this on any m68k Linux without a Mac: it moves the PC in a SIGSEGV/SIGBUS
+handler, once with the saved frame untouched ("keep") and once through
+`buserr_frame.h` ("fix"). In QEMU's q800 (68040) the kernel saves format 7
+and every case lands after one fault. In Snow's SE/30 (68030) it saves
+format $B for reads and writes of NuBus super slot $D, and every case lands
+after one fault, with or without the change: Snow v1.5.0's RTE restarts a
+format $A or $B frame at its PC, so it cannot show the bug. Not yet run on
+a real 68030, where "keep" is expected to fault again.
+
 Crasher reading `$D0000000` (NuBus super slot $D, a bus error on a real
 Mac without a card there): "The application "unknown" has unexpectedly
 quit, because an error of type 1 occurred." (out/t/app1/b1.png), the
