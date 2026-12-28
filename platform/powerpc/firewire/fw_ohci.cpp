@@ -13,21 +13,24 @@ enum {
 	INT_REQ_TX = 1u << 0, INT_RSP_TX = 1u << 1, INT_ARRQ = 1u << 2, INT_ARRS = 1u << 3,
 	INT_RQPKT = 1u << 4, INT_RSPKT = 1u << 5, INT_ISO_TX = 1u << 6, INT_ISO_RX = 1u << 7,
 	INT_SELFID2 = 1u << 15, INT_SELFID = 1u << 16, INT_BUS_RESET = 1u << 17, INT_PHY = 1u << 19,
-	INT_CYCLE_SYNCH = 1u << 20, INT_CYCLE_64 = 1u << 21, INT_UNRECOVERABLE = 1u << 24,
+	INT_CYCLE_SYNCH = 1u << 20, INT_CYCLE_64 = 1u << 21, INT_CYCLE_LOST = 1u << 22, INT_UNRECOVERABLE = 1u << 24,
 	INT_PHY_REG = 1u << 26, INT_MASTER = 1u << 31
 };
 // HCControl (5.7)
 enum { HC_SOFT_RESET = 1u << 16, HC_LINK_ENABLE = 1u << 17, HC_LPS = 1u << 19, HC_NO_SWAP = 1u << 30 };
 // LinkControl (5.10)
-enum { LC_RCV_SELFID = 1u << 9, LC_CYCLE_TIMER = 1u << 20 };
+enum { LC_RCV_SELFID = 1u << 9, LC_CYCLE_TIMER = 1u << 20, LC_CYCLE_MASTER = 1u << 21 };
 // ContextControl (3.1)
 enum { CC_RUN = 1u << 15, CC_WAKE = 1u << 12, CC_DEAD = 1u << 11, CC_ACTIVE = 1u << 10 };
+enum { IT_MATCH = 1u << 31 };                                   // 9.2.2
+enum { IR_FILL = 1u << 31, IR_HEADER = 1u << 30, IR_MATCH = 1u << 29, IR_MULTI = 1u << 28, IR_DUAL = 1u << 27 };   // 10.3.2
 // Events (3.1.1); 0x10 + n is the ack code n
-enum { EVT_MISSING_ACK = 3, EVT_DESC_READ = 6, EVT_BUS_RESET = 9, EVT_TCODE = 0x0b,
+enum { EVT_LONG_PACKET = 2, EVT_MISSING_ACK = 3, EVT_DESC_READ = 6, EVT_DATA_READ = 7, EVT_DATA_WRITE = 8,
+       EVT_BUS_RESET = 9, EVT_TCODE = 0x0b, EVT_UNKNOWN = 0x0e,
        EVT_ACK_COMPLETE = 0x11, EVT_ACK_PENDING = 0x12, EVT_ACK_TYPE = 0x1e };
 // Transaction codes
 enum { TC_WRITE_QUAD = 0, TC_WRITE_BLOCK = 1, TC_WRITE_RSP = 2, TC_READ_QUAD = 4, TC_READ_BLOCK = 5,
-       TC_READ_QUAD_RSP = 6, TC_READ_BLOCK_RSP = 7, TC_LOCK = 9, TC_LOCK_RSP = 11, TC_PHY = 14 };
+       TC_READ_QUAD_RSP = 6, TC_READ_BLOCK_RSP = 7, TC_LOCK = 9, TC_ISO = 10, TC_LOCK_RSP = 11, TC_PHY = 14 };
 
 static inline uint32_t le32(uint32_t v)
 {
@@ -75,9 +78,9 @@ void FwOhci::UpdateIrq()
 	}
 }
 
-void FwOhci::Unrecoverable(FwContext &c)
+void FwOhci::Unrecoverable(FwContext &c, unsigned event)
 {
-	c.control = (c.control & ~(CC_ACTIVE | 0x1fu)) | CC_DEAD | EVT_DESC_READ;
+	c.control = (c.control & ~(CC_ACTIVE | 0x1fu)) | CC_DEAD | event;
 	Raise(INT_UNRECOVERABLE);
 }
 
@@ -99,6 +102,8 @@ void FwOhci::PowerOn()
 	node_id_ = 0;
 	cycle_base_ns_ = 0;
 	last_seconds_ = 0;
+	iso_cycle_ = 0;
+	listening_ = 0;
 	guid_hi_ = 0x02434331u;                 // a locally administered identifier: no vendor's number
 	guid_lo_ = 0x00000001u;
 	int_event_ = int_mask_ = it_event_ = it_mask_ = ir_event_ = ir_mask_ = 0;
@@ -130,6 +135,7 @@ void FwOhci::SoftReset()
 void FwOhci::Attach(FwNode *node)
 {
 	node_ = node;
+	listening_ = 0;
 	reset_pending_ = true;
 }
 
@@ -225,6 +231,7 @@ void FwOhci::Tick()
 		last_seconds_ = sec;
 		int_event_ |= INT_CYCLE_SYNCH;
 	}
+	RunCycles();
 	Run();
 	UpdateIrq();
 }
@@ -380,13 +387,17 @@ void FwOhci::WriteReg(uint32_t off, uint32_t v)
 		FwContext &c = ir_[n];
 		switch (off & 0x1c) {
 		case 0x00:
-			if ((v & CC_RUN) && !(c.control & CC_RUN))
-				stats.iso_starts++;
-			c.control |= v & 0xf0000000u;
-			ContextSet(c, v);
+			c.control |= v & 0xf8000000u;
+			IsoSet(c, v, IR_MATCH);
 			break;
-		case 0x04: c.control &= ~(v & 0xf0000000u); ContextClear(c, v); break;
-		case 0x0c: c.command_ptr = v; break;
+		case 0x04:
+			c.control &= ~(v & 0xf8000000u);
+			IsoClear(c, v, IR_MATCH, ir_event_, n);
+			break;
+		case 0x0c:
+			if (!(c.control & (CC_RUN | CC_ACTIVE)))
+				c.command_ptr = v;
+			break;
 		case 0x10: c.match = v; break;
 		}
 		return;
@@ -398,13 +409,17 @@ void FwOhci::WriteReg(uint32_t off, uint32_t v)
 		FwContext &c = it_[n];
 		switch (off & 0xc) {
 		case 0x0:
-			if ((v & CC_RUN) && !(c.control & CC_RUN))
-				stats.iso_starts++;
 			c.control |= v & 0xffff0000u;
-			ContextSet(c, v);
+			IsoSet(c, v, IT_MATCH);
 			break;
-		case 0x4: c.control &= ~(v & 0xffff0000u); ContextClear(c, v); break;
-		case 0xc: c.command_ptr = v; break;
+		case 0x4:
+			c.control &= ~(v & 0xffff0000u);
+			IsoClear(c, v, IT_MATCH, it_event_, n);
+			break;
+		case 0xc:
+			if (!(c.control & (CC_RUN | CC_ACTIVE)))
+				c.command_ptr = v;
+			break;
 		}
 		return;
 	}
@@ -496,6 +511,9 @@ void FwOhci::WriteReg(uint32_t off, uint32_t v)
 			const uint64_t ns = (uint64_t)(v >> 25) * 1000000000u + (uint64_t)(v >> 12 & 0x1fff) * 125000u;
 			cycle_base_ns_ = clock_(clock_opaque_) - ns;
 			last_seconds_ = v >> 25;
+			iso_cycle_ = CycleCount();
+			for (unsigned i = 0; i < N_IT; i++) it_[i].start = 0;
+			for (unsigned i = 0; i < N_IR; i++) ir_[i].start = 0;
 		}
 		break;
 	}
@@ -884,4 +902,459 @@ int FwOhci::HostWrite(uint64_t offset, const void *buf, size_t len)
 		return Receive(AR_REQ, h, 4, 0, 0, EVT_ACK_PENDING) ? (int)FW_RCODE_COMPLETE : (int)FW_FAILED;
 	}
 	return Receive(AR_REQ, h, 4, data, (unsigned)len, EVT_ACK_PENDING) ? (int)FW_RCODE_COMPLETE : (int)FW_FAILED;
+}
+
+/* --- isochronous transfer (9, 10) ------------------------------------------
+ * Every 125 us each running transmit context gives the bus one packet, or
+ * none, and the device may send its own. Tick() comes about once a
+ * millisecond, so the cycles since the last one are carried out together,
+ * each with the time it was due. The device never hears from here when
+ * neither it nor a context of the Mac is active.
+ *
+ * Bus resets leave all this alone (9.5.2, 10.5.2). */
+
+enum {
+	ISO_BATCH = 64,         // most cycles in one Tick(): 8 ms, so that a late one does not
+	                        // empty the Mac's lists before its interrupts have been served
+	ISO_BACKLOG = 800,      // further behind than 100 ms, cycles are lost
+	ISO_MATCH_PERIOD = 32768
+};
+
+uint64_t FwOhci::CycleCount()
+{
+	return clock_ ? (clock_(clock_opaque_) - cycle_base_ns_) / 125000u : 0;
+}
+
+// Takes the branch or skip address stored at `pointer`. False at the end of
+// the list: the pointer is remembered and read again on wake (3.1.1.2).
+bool FwOhci::Follow(FwContext &c, uint32_t pointer)
+{
+	uint32_t b;
+	if (!Quads(pointer, &b, 1)) {
+		Unrecoverable(c);
+		return false;
+	}
+	if (!(b & 15)) {
+		c.last = pointer;
+		return false;
+	}
+	c.command_ptr = b;
+	c.last = 0;
+	c.used = 0;
+	return true;
+}
+
+void FwOhci::IsoSet(FwContext &c, uint32_t v, uint32_t match_enable)
+{
+	if ((v & CC_RUN) && !(c.control & CC_RUN)) {
+		stats.iso_starts++;
+		c.last = c.used = 0;
+		c.control = (c.control & ~0xffu) | CC_RUN;
+		c.start = CycleCount();
+		const unsigned z = c.command_ptr & 15;
+		// 3.1.2.1; and the one mode that is not there must not look as if it were
+		if (z == 0 || z > 8 || (match_enable == IR_MATCH && (c.control & IR_DUAL))) {
+			Unrecoverable(c, EVT_UNKNOWN);
+			return;
+		}
+		if (!(c.control & match_enable))
+			c.control |= CC_ACTIVE;
+		return;
+	}
+	if ((v & CC_WAKE) && (c.control & (CC_RUN | CC_DEAD)) == CC_RUN && c.last && Follow(c, c.last)) {
+		if (!(c.control & CC_ACTIVE))
+			c.start = CycleCount();
+		c.control |= CC_ACTIVE;
+	}
+}
+
+void FwOhci::IsoClear(FwContext &c, uint32_t v, uint32_t match_enable, uint32_t &events, unsigned n)
+{
+	const bool active = c.control & CC_ACTIVE;
+	ContextClear(c, v);
+	if ((v & CC_RUN) && active) {                   // 3.1.1.3: stopping is reported as a completion
+		events |= 1u << n;
+		UpdateIrq();
+	}
+	if ((v & match_enable) && (c.control & (CC_RUN | CC_DEAD)) == CC_RUN && !c.last)
+		c.control |= CC_ACTIVE;                     // it need not wait any longer (9.2.2, 10.3.2)
+}
+
+// Whether the context takes part in this cycle; a cycle it waits for starts it
+bool FwOhci::Due(FwContext &c, uint32_t match_enable, uint32_t match, uint64_t cycle)
+{
+	if ((c.control & (CC_RUN | CC_DEAD)) != CC_RUN || cycle <= c.start)
+		return false;
+	if (c.control & match_enable) {
+		if (match != ((uint32_t)(cycle / 8000 & 3) << 13 | (uint32_t)(cycle % 8000)))
+			return false;
+		c.control = (c.control & ~match_enable) | CC_ACTIVE;
+	}
+	return c.control & CC_ACTIVE;
+}
+
+void FwOhci::Listen()
+{
+	uint64_t channels = 0;
+	if (LinkUp())
+		for (unsigned i = 0; i < N_IR; i++) {
+			if ((ir_[i].control & (CC_RUN | CC_DEAD)) != CC_RUN)
+				continue;
+			channels |= ir_[i].control & IR_MULTI ? (uint64_t)multi_hi_ << 32 | multi_lo_ : 1ull << (ir_[i].match & 63);
+		}
+	if (node_ && channels != listening_) {
+		listening_ = channels;
+		node_->IsoListen(channels);
+	}
+}
+
+void FwOhci::RunCycles()
+{
+	Listen();
+	const uint64_t now = CycleCount();
+	bool wanted = false;
+	if (LinkUp() && (link_control_ & LC_CYCLE_TIMER) && (link_control_ & LC_CYCLE_MASTER)) {
+		wanted = node_ && node_->IsoActive();
+		for (unsigned i = 0; i < N_IT; i++) wanted |= (it_[i].control & (CC_RUN | CC_DEAD)) == CC_RUN;
+		for (unsigned i = 0; i < N_IR; i++) wanted |= (ir_[i].control & (CC_RUN | CC_DEAD)) == CC_RUN;
+	}
+	if (!wanted || now < iso_cycle_) {
+		iso_cycle_ = now;
+		return;
+	}
+	if (now - iso_cycle_ > ISO_BACKLOG) {
+		// This program was held up: the bus stood still for the rest (9.3.3)
+		const uint64_t end = now - ISO_BACKLOG;
+		stats.iso_lost_cycles += (uint32_t)(end - iso_cycle_);
+		int_event_ |= INT_CYCLE_LOST;
+		if (end - iso_cycle_ > ISO_MATCH_PERIOD)
+			iso_cycle_ = end - ISO_MATCH_PERIOD;
+		while (iso_cycle_ < end)
+			Cycle(++iso_cycle_, true);
+	}
+	// Cycles in which nothing took part cost the batch nothing
+	for (unsigned n = 0; n < ISO_BATCH && iso_cycle_ < now; )
+		n += Cycle(++iso_cycle_, false);
+}
+
+// Returns whether anything took part in it
+bool FwOhci::Cycle(uint64_t cycle, bool lost)
+{
+	bool any = node_ && node_->IsoActive();
+	const uint32_t timer = (uint32_t)(cycle / 8000 & 0x7f) << 25 | (uint32_t)(cycle % 8000) << 12;
+	for (unsigned n = 0; n < N_IT; n++)
+		if (Due(it_[n], IT_MATCH, it_[n].control >> 16 & 0x7fff, cycle)) {
+			any = true;
+			if (lost)
+				IsoSkip(n);
+			else
+				IsoTransmit(n, timer);
+		}
+	for (unsigned n = 0; n < N_IR; n++)
+		any |= Due(ir_[n], IR_MATCH, ir_[n].match >> 12 & 0x7fff, cycle);
+	if (lost || !node_ || !any)
+		return any;
+	uint8_t buf[FW_MAX_ISO];
+	for (unsigned n = 0; n < 64; n++) {             // a cycle has at most one packet per channel
+		FwIsoPacket p = { 0, 0, 0, 2, 0, buf };
+		if (!node_->IsoSend(timer, n, &p, buf))
+			break;
+		if (p.len <= FW_MAX_ISO)
+			IsoArrived(cycle, timer, p);
+	}
+	return true;
+}
+
+// The cycle was lost: on to the skip address of the block's first descriptor
+void FwOhci::IsoSkip(unsigned n)
+{
+	FwContext &c = it_[n];
+	const uint32_t block = c.command_ptr & ~15u;
+	uint32_t d;
+	if (!Quads(block, &d, 1)) {
+		Unrecoverable(c);
+		return;
+	}
+	if ((d >> 20 & 3) == 3)
+		it_event_ |= 1u << n;
+	if (!Follow(c, block + 8))
+		c.control &= ~CC_ACTIVE;
+}
+
+void FwOhci::IsoTransmit(unsigned n, uint32_t timer)
+{
+	FwContext &c = it_[n];
+	const uint32_t block = c.command_ptr & ~15u;
+	const unsigned z = c.command_ptr & 15;
+	uint32_t d[8 * 4];
+	if (z == 0 || z > 8) {
+		Unrecoverable(c, EVT_UNKNOWN);
+		return;
+	}
+	if (!Quads(block, d, z * 4)) {
+		Unrecoverable(c);
+		return;
+	}
+	uint8_t data[FW_MAX_ISO + 4];
+	unsigned event = EVT_ACK_COMPLETE, len = 0, i = 0;
+	const uint32_t *h = 0, *q = d;
+	if (d[0] >> 28 == 8) {                          // STORE_VALUE (9.1.6)
+		if (!PutQuad(d[1] & ~3u, d[0] & 0xffff))
+			event = EVT_DATA_WRITE;
+		i = 1;
+	}
+	for (;;) {
+		q = d + i * 4;
+		// The block must have its OUTPUT_LAST, and the header comes first;
+		// a lone OUTPUT_LAST of no bytes means no packet in this cycle
+		const bool immediate = i < z && (q[0] >> 24 & 7) == 2;
+		if (i + (immediate ? 2 : 1) > z || q[0] >> 28 > 1 || (immediate ? h != 0 : !h && (q[0] >> 28 != 1 || (q[0] & 0xffff)))) {
+			Unrecoverable(c, EVT_UNKNOWN);
+			return;
+		}
+		if (immediate) {
+			h = q + 4;
+			i += 2;
+		} else {
+			const unsigned count = q[0] & 0xffff;
+			if (len + count > FW_MAX_ISO)
+				event = EVT_UNKNOWN;
+			else if (!Mem(q[1], data + len, count, 0))
+				event = EVT_DATA_READ;
+			else
+				len += count;
+			i++;
+		}
+		if (q[0] >> 28 == 1)
+			break;
+	}
+	unsigned speed = 0;
+	if (h) {
+		speed = h[0] >> 16 & 7;
+		if (event == EVT_ACK_COMPLETE && (h[0] >> 4 & 15) != TC_ISO)
+			event = EVT_TCODE;
+		if (event == EVT_ACK_COMPLETE && h[1] >> 16 != len)
+			event = EVT_UNKNOWN;                    // no device would accept it
+		if (event == EVT_ACK_COMPLETE) {
+			for (unsigned k = len; k & 3; k++)
+				data[k] = 0;
+			if (hc_control_ & HC_NO_SWAP)
+				swap_quads(data, (len + 3) & ~3u);
+			stats.iso_sent++;
+			if (node_) {
+				const FwIsoPacket p = { (uint8_t)(h[0] >> 8 & 63), (uint8_t)(h[0] >> 14 & 3), (uint8_t)(h[0] & 15),
+				                        (uint8_t)speed, (uint16_t)len, data };
+				node_->IsoReceive(timer, p);
+			}
+		} else
+			stats.iso_dropped++;
+	}
+	c.control = (c.control & ~0xffu) | speed << 5 | event;
+	const uint32_t at = block + (uint32_t)(q - d) * 4;
+	if ((q[0] & 1u << 27) && !PutQuad(at + 12, (c.control & 0xffff) << 16 | (timer >> 12 & 0xffff))) {
+		Unrecoverable(c, event);                    // 13.2.2
+		return;
+	}
+	if ((q[0] >> 20 & 3) == 3)
+		it_event_ |= 1u << n;
+	if (!Follow(c, at + 8))
+		c.control &= ~CC_ACTIVE;
+}
+
+// Which context takes the device's packet (10.3.3, 10.4)
+void FwOhci::IsoArrived(uint64_t cycle, uint32_t timer, const FwIsoPacket &p)
+{
+	const unsigned channel = p.channel & 63, tag = p.tag & 3;
+	int to = -1;
+	for (unsigned n = 0; n < N_IR; n++) {
+		const FwContext &c = ir_[n];
+		if ((c.control & (CC_RUN | CC_DEAD | CC_ACTIVE | IR_MATCH)) != (CC_RUN | CC_ACTIVE) || cycle <= c.start)
+			continue;
+		if (c.control & IR_MULTI) {
+			if ((channel < 32 ? multi_lo_ >> channel : multi_hi_ >> (channel - 32)) & 1) {
+				to = (int)n;                        // it has precedence (10.4.3)
+				break;
+			}
+		} else if ((c.match & 63) == channel && to < 0)
+			to = (int)n;
+	}
+	if (to < 0)
+		return;
+	const uint32_t match = ir_[to].match;
+	if (!(match >> (28 + tag) & 1) || (tag == 1 && (match & 0x40) && (p.sy & 12)))
+		return;
+	const uint32_t stamp = timer >> 12 & 0xffff;
+	if (ir_[to].control & IR_FILL)
+		IsoBufferFill((unsigned)to, stamp, p);
+	else
+		IsoPacketPerBuffer((unsigned)to, stamp, p);
+}
+
+static uint32_t iso_header(const FwIsoPacket &p)
+{
+	return (uint32_t)p.len << 16 | (uint32_t)(p.tag & 3) << 14 | (uint32_t)(p.channel & 63) << 8 | TC_ISO << 4 | (p.sy & 15u);
+}
+
+static unsigned put_le32(uint8_t *to, uint32_t v)
+{
+	v = le32(v);
+	memcpy(to, &v, 4);
+	return 4;
+}
+
+// The payload in the order the Mac wants, padded; returns the padded length
+static unsigned iso_payload(uint8_t *to, const FwIsoPacket &p, bool swap)
+{
+	unsigned n = p.len;
+	if (n)
+		memcpy(to, p.data, n);
+	while (n & 3)
+		to[n++] = 0;
+	if (swap)
+		swap_quads(to, n);
+	return n;
+}
+
+void FwOhci::IsoPacketPerBuffer(unsigned n, uint32_t stamp, const FwIsoPacket &p)
+{
+	FwContext &c = ir_[n];
+	const uint32_t block = c.command_ptr & ~15u;
+	const unsigned z = c.command_ptr & 15;
+	uint32_t d[8 * 4];
+	if (z == 0 || z > 8) {
+		Unrecoverable(c, EVT_UNKNOWN);
+		return;
+	}
+	if (!Quads(block, d, z * 4)) {
+		Unrecoverable(c);
+		return;
+	}
+	unsigned last = 0;
+	while (last < z && d[last * 4] >> 28 == 2)
+		last++;
+	if (last == z || d[last * 4] >> 28 != 3) {      // no INPUT_LAST
+		Unrecoverable(c, EVT_UNKNOWN);
+		return;
+	}
+	if ((d[0] >> 16 & 3) == 3 && (c.match >> 8 & 15) != (p.sy & 15u))
+		return;                                     // it waits for another sync value
+
+	uint8_t pkt[8 + FW_MAX_ISO + 4];
+	unsigned len = 0;
+	if (c.control & IR_HEADER) {                    // 10.6.2.1
+		len += put_le32(pkt, stamp);
+		len += put_le32(pkt + len, iso_header(p));
+	}
+	iso_payload(pkt + len, p, hc_control_ & HC_NO_SWAP);
+	len += p.len;                                   // the padding is not stored
+
+	unsigned event = EVT_ACK_COMPLETE, done = 0, i = 0, left = 0;
+	for (;; i++) {
+		const unsigned count = d[i * 4] & 0xffff, take = len - done < count ? len - done : count;
+		if (!Mem(d[i * 4 + 1], pkt + done, take, 1)) {
+			event = EVT_DATA_WRITE;                 // not fatal in this mode (13.2.6)
+			break;
+		}
+		done += take;
+		left = count - take;
+		if (done == len)
+			break;
+		if (i == last) {
+			event = EVT_LONG_PACKET;
+			break;
+		}
+	}
+	c.control = (c.control & ~0xffu) | (p.speed & 7u) << 5 | event;
+	if (event == EVT_ACK_COMPLETE)
+		stats.iso_received++;
+	else
+		stats.iso_dropped++;
+	// Only the buffer with the packet's last byte is marked (10.2.2.1)
+	if ((d[i * 4] & 1u << 27) && !PutQuad(block + i * 16 + 12, (c.control & 0xffff) << 16 | left)) {
+		Unrecoverable(c, event);
+		return;
+	}
+	if ((d[last * 4] >> 20 & 3) == 3)
+		ir_event_ |= 1u << n;
+	if (!Follow(c, block + last * 16 + 8))
+		c.control &= ~CC_ACTIVE;
+}
+
+void FwOhci::IsoBufferFill(unsigned n, uint32_t stamp, const FwIsoPacket &p)
+{
+	FwContext &c = ir_[n];
+	if (c.last && !Follow(c, c.last)) {             // still no buffer after the last one
+		stats.iso_dropped++;
+		return;
+	}
+	const uint32_t control = (c.control & ~0xffu) | (p.speed & 7u) << 5 | EVT_ACK_COMPLETE;
+	uint8_t pkt[4 + FW_MAX_ISO + 4 + 4];
+	unsigned len = 0;
+	if (c.control & IR_HEADER)                      // 10.6.1.1
+		len += put_le32(pkt, iso_header(p));
+	const unsigned padded = iso_payload(pkt + len, p, hc_control_ & HC_NO_SWAP);
+	if (c.control & IR_HEADER) {
+		len += padded;
+		len += put_le32(pkt + len, (control & 0xffff) << 16 | stamp);
+	} else
+		len += p.len;
+
+	// Find room for all of it first: a packet is stored whole or not at all
+	struct { uint32_t ptr, addr, left; bool irq; } b[32];
+	unsigned count = 0, room = 0, used = c.used;
+	uint32_t ptr = c.command_ptr;
+	do {
+		uint32_t d[4];
+		if (!(ptr & 15) || count == sizeof b / sizeof b[0]) {
+			stats.iso_dropped++;
+			return;
+		}
+		if (!Quads(ptr & ~15u, d, 4)) {
+			Unrecoverable(c);
+			return;
+		}
+		if (count == 0 && (d[0] >> 16 & 3) == 3 && (c.match >> 8 & 15) != (p.sy & 15u))
+			return;
+		const uint32_t size = d[0] & 0xffff;
+		b[count].ptr = ptr;
+		b[count].addr = d[1] + used;
+		b[count].left = size > used ? size - used : 0;
+		b[count].irq = (d[0] >> 20 & 3) == 3;
+		room += b[count++].left;
+		used = 0;
+		ptr = d[2];
+	} while (room < len);
+
+	c.control = control;
+	bool irq = false;
+	for (unsigned i = 0, done = 0; i < count; i++) {
+		const unsigned take = len - done < b[i].left ? len - done : b[i].left;
+		if (!Mem(b[i].addr, pkt + done, take, 1)) {
+			c.command_ptr = b[i].ptr;
+			Unrecoverable(c, EVT_DATA_WRITE);
+			return;
+		}
+		done += take;
+		b[i].left -= take;
+		irq |= b[i].irq && b[i].left == 0;
+		if (i == 0)
+			used = c.used + take;
+		else
+			used = take;
+	}
+	stats.iso_received++;
+	// First the buffer where it ends, then the one where it began; those
+	// between are not marked (10.2.1)
+	const uint32_t end = b[count - 1].ptr, left = b[count - 1].left;
+	if (!PutQuad((end & ~15u) + 12, (control & 0xffff) << 16 | left) ||
+	    (count > 1 && !PutQuad((b[0].ptr & ~15u) + 12, (control & 0xffff) << 16))) {
+		Unrecoverable(c, EVT_ACK_COMPLETE);
+		return;
+	}
+	if (irq)
+		ir_event_ |= 1u << n;
+	c.command_ptr = end;
+	c.used = used;
+	if (left == 0)
+		Follow(c, (end & ~15u) + 8);                // at the end it stays active (3.1.1.2)
 }

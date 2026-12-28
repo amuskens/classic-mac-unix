@@ -2,6 +2,10 @@
  * or partition numbers. No writes to the partition map or System Folder. */
 #include "startup_media.h"
 #include "finder_mac.h"
+#include <dirent.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -87,4 +91,88 @@ int startup_pram(int fd, StartupList *list, const StartupTarget *target, const B
 	int id = 0xffdf - (int)be16(record+2);
 	list->current = (be16(record) == 0xffff || !be16(record)) && id >= 0 && id <= 6 ? id : -1;
 	return OK_DISK;
+}
+
+/* SCSI host numbers follow probe order. A Duo Dock or MiniDock registers
+ * its bus, mac_scsi.1, before the built-in mac_scsi.0, so on a docked Duo
+ * the built-in bus is host1. Find each bus by its platform device name. */
+enum { BUS_OTHER, BUS_BUILTIN, BUS_DOCK };
+static int bus_kind(const char *resolved, int host)
+{
+	static const char *const builtin[] = {"mac_esp.0", "mac_scsi.0"};
+	char want[48];
+	for (unsigned i = 0; i < 2; i++) {
+		snprintf(want, sizeof want, "/platform/%s/host%d/", builtin[i], host);
+		if (strstr(resolved, want)) return BUS_BUILTIN;
+	}
+	snprintf(want, sizeof want, "/platform/mac_scsi.1/host%d/", host);
+	return strstr(resolved, want) ? BUS_DOCK : BUS_OTHER;
+}
+
+/* Returns the host number of the one built-in bus, or -1 when there is
+ * none or any bus other than a Duo dock's is present. *dock gets the dock
+ * bus's host number, or -1. */
+int startup_bus(const char *sysfs, int *dock)
+{
+	char path[PATH_MAX];
+	snprintf(path, sizeof path, "%s/class/scsi_host", sysfs);
+	*dock = -1;
+	DIR *dir = opendir(path);
+	if (!dir) return -1;
+	int host = -1, bad = 0;
+	struct dirent *e;
+	while ((e = readdir(dir))) {
+		int n;
+		char tail;
+		if (sscanf(e->d_name, "host%d%c", &n, &tail) != 1 || n < 0) continue;
+		snprintf(path, sizeof path, "%s/class/scsi_host/%s", sysfs, e->d_name);
+		char *resolved = realpath(path, NULL);
+		int kind = resolved ? bus_kind(resolved, n) : BUS_OTHER;
+		free(resolved);
+		if (kind == BUS_BUILTIN && host < 0) host = n;
+		else if (kind == BUS_DOCK && *dock < 0) *dock = n;
+		else bad = 1;
+	}
+	closedir(dir);
+	return bad ? -1 : host;
+}
+
+/* The SCSI target of sdX if it is channel zero, LUN zero on the given
+ * built-in or dock host, else -1. */
+int startup_scsi_id(const char *sysfs, char drive, int host)
+{
+	char path[PATH_MAX];
+	snprintf(path, sizeof path, "%s/block/sd%c/device", sysfs, drive);
+	int h, id, lun;
+	char tail;
+	char *resolved = realpath(path, NULL);
+	if (!resolved) return -1;
+	const char *address = strrchr(resolved, '/');
+	if (host < 0 || bus_kind(resolved, host) == BUS_OTHER || !address ||
+	    sscanf(address, "/%d:0:%d:%d%c", &h, &id, &lun, &tail) != 3 || h != host || lun)
+		id = -1;
+	free(resolved);
+	return id >= 0 && id <= 6 ? id : -1;
+}
+
+/* Fills drives[id] with the drive letter of each built-in target and
+ * returns the built-in host number, or -1 for NO_BUS. PRAM names a target
+ * by SCSI ID alone, so an ID that a disk on a Duo dock's bus also uses is
+ * left out. Linux assigns drive letters in probe order. */
+int startup_drives(const char *sysfs, char drives[7])
+{
+	int dock, host = startup_bus(sysfs, &dock);
+	char docked[7] = {0};
+	memset(drives, 0, 7);
+	if (host < 0) return -1;
+	for (char drive = 'a'; drive <= 'z'; drive++) {
+		int id = startup_scsi_id(sysfs, drive, host);
+		if (id >= 0) {
+			if (drives[id]) return -1;
+			drives[id] = drive;
+		} else if ((id = startup_scsi_id(sysfs, drive, dock)) >= 0) docked[id] = 1;
+	}
+	for (int id = 0; id < 7; id++)
+		if (docked[id]) drives[id] = 0;
+	return host;
 }
