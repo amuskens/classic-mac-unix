@@ -2976,7 +2976,7 @@ static void outline_io(int restore)
 		int size = w * (st[i].y1 - st[i].y0);
 		if (restore) k -= size;
 		uint8_t *save = ol_save + k;
-		int table = !restore && sk[i] == OK_ZOOM && !wm_rgb;
+		int table = !restore && sk[i] == OK_ZOOM && !wm_rgb && !wm_rgb16;
 		if (table && !inked) {
 			for (int c = 0; c < 256; c++) ink[c] = edge_color(c, 0, 0, OK_ZOOM);
 			inked = 1;
