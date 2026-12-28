@@ -329,6 +329,17 @@ channels and feeds the FIFOs on timer ticks. This output path supports
 neither physical microphone capture nor direct Mac application register
 access. The `copland-audio` boot option selects the QEMU bridge instead.
 
+### Machines without sound output
+
+Every other Mac, including every 68030, has no Linux sound driver, and the
+Sound panel says **No audio output**. The desktop then tells each Mac
+window, in its DESK_WELCOME message, that no sound is played. MacBox
+installs no Mac sound driver, as with `nosound`, so the Mac's Sound
+Manager does not mix sound that nobody hears. The log says "the desktop
+has no sound output: Mac sound is off". Mac sound input goes too; on such
+a machine it could only record the desktop's test tone. For a comparison,
+`MACBOX_SOUND_ANYWAY=1` keeps the driver.
+
 Each stage keeps sound going through short delays. Each has its own off
 switch for comparisons on the hardware:
 

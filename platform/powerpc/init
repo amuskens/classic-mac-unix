@@ -34,6 +34,7 @@ if grep -qw copland_live /proc/cmdline; then
     echo "Copland PowerPC Live CD ($(uname -m)) - RAM only"
     if grep -qw copland_text /proc/cmdline; then
         echo "Diagnostic console. Type poweroff to shut down."
+        echo "fw-probe lists what is on the FireWire port."
         printf 'tty1::respawn:/bin/sh\n::ctrlaltdel:/sbin/reboot\n' > /etc/inittab
         exec /sbin/init
     fi

@@ -1182,6 +1182,9 @@ bool DeskVideoInit(bool classic)
 		fprintf(stderr, "macbox: no answer from the desktop\n");
 		return false;
 	}
+	extern void AudioDeskNoOutput(void);	// audio_macbox.cpp
+	if (wel.no_sound_out)
+		AudioDeskNoOutput();
 
 	// Mac screen size: MACBOX_DESKTOP_SIZE=WxH, else the "screen win/W/H"
 	// pref, else 512x384 (the LC II's own screen); at most what fits
