@@ -1306,7 +1306,15 @@ timings are not a 68k Mac's): `clock-probe.sh` 120 s gives Mac Ticks
 all off; `timekeeping_shadow_check=1` reported no difference for about four
 minutes including a `settimeofday()` of +1 h and back. TIMER softirqs fell
 from 10.4/s to 1.7/s (0180). Sleeps of 5 ms to 0.5 s with
-`hrtimer_lowres_skip` 1 and 0, and after a clock set: QEMU_SLEEP_PLACEHOLDER
+`hrtimer_lowres_skip` 1 and 0 (two rounds each, totals over `/proc/uptime`)
+with the Macs stopped by SIGSTOP: the averages differ by at most 3.7 ms, in
+both directions and as much for the short sleeps, where the skip cannot apply,
+as for the long ones; no lateness of a tick (16.7 ms) appears, and none after
+a clock set of +1 h. Every sleep there took about 55-65 ms longer than asked:
+the shell loop's own cost under `-icount`, so the test bounds a systematic
+lateness at a few milliseconds, not below. Merged head 4823124: Mac Ticks
+60.16/s, kernel timer 60.06/s, VERDICT agree; TIMER softirqs 1.85/s;
+`macbox-main` usage 0; no warning with `timekeeping_shadow_check=1`.
 Not tested: adjtimex (BusyBox's applet crashes in this image, so the
 frequency-adjust path of 0176 ran only in its full-copy branch by code
 reading), the TCP orphan path (the test made no orphan), a real Mac.
