@@ -57,12 +57,20 @@ if grep -qw desktop /proc/cmdline; then
         echo "macbox: the desktop is not running; the Mac gets the whole screen"
     fi
 fi
+# A grey panel (S05machine wrote DESK_GRAYSCALE=1): a full-screen Mac
+# starts in Grays (video_fbdev.cpp). In a window the desktop's greys apply.
+if [ -z "$MACBOX_DESKTOP" ] && grep -qx 'DESK_GRAYSCALE=1' /run/copland/desk.env 2>/dev/null; then
+    export MACBOX_GRAYS=1
+fi
 # "nomacpers" on the kernel command line forces the old SIGILL trap path
 # (same as MACBOX_PERSONALITY=0; see docs/kernel-personality.md).
 grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
 # "nomacvirq": SIG_IRQ always runs macbox's handler (MACBOX_VIRQ=0,
 # docs/kernel-personality.md section 2.9).
 grep -qw nomacvirq /proc/cmdline && export MACBOX_VIRQ=0
+# "nomactickvirq": a POSIX timer times the Mac's 60 Hz interrupt, as before
+# patch 0151 (MACBOX_TICK_VIRQ=0, docs/kernel-personality.md section 2.10).
+grep -qw nomactickvirq /proc/cmdline && export MACBOX_TICK_VIRQ=0
 # "nomactimerbound": the Time Manager reads the clock on every tick
 # (MACBOX_TIMER_BOUND=0, docs/performance-030.md).
 grep -qw nomactimerbound /proc/cmdline && export MACBOX_TIMER_BOUND=0
