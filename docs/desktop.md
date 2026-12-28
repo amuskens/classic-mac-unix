@@ -366,6 +366,44 @@ show this, because a host has no uncached video memory.
 `/etc/desk/no-write-only` or `DESK_NO_WRITE_ONLY` turns it off. Both
 changes have a [test plan](visible-graphics-test-plan.md).
 
+**Minimising on a slow Mac.** Three things keep a minimise short where
+the processor or the screen is slow
+([figures](performance-030.md#the-minimised-start)):
+
+- The screen is painted once. The Dock was painted twice before, and the
+  zoom's first outline was drawn before the paint and taken off and put
+  back twice during it. Now the zoom starts on the finished picture.
+- The zoom is spaced by what its steps cost. desk times each step of the
+  outlines with the clock and leaves four times that long before the
+  next, so drawing takes a quarter of the processor at most; the frames
+  in between are skipped and the zoom ends when it always did. When a
+  second step would not fit at all, the zoom is one picture of its
+  middle (three rectangles on the way from the window to the Dock) for
+  the same 0.2 s. A fast display draws every frame as before; nothing
+  depends on the model of Mac or the depth. `/etc/desk/no-zoom-pacing`
+  or `DESK_NO_ZOOM_PACING` gives the old zoom and the old order.
+- On a 1-bit screen, the copy to the frame buffer reuses the byte of a
+  repeated group of eight pixels (a row of desktop pattern or of white
+  repeats the same eight), instead of eight table lookups for every
+  byte. `/etc/desk/no-present-runs` or `DESK_NO_PRESENT_RUNS` turns it
+  off. This applies to every copy to a 1-bit screen, not only to a
+  minimise.
+
+desk also keeps the code that draws the screen in memory: `display.c`,
+`wm.c` (with the Dock), `gfx.c` and `deskc.c` are linked between two
+markers and locked with `mlock()` at start, within a budget of 1/64 of
+the memory Linux has and at most 256 K (`src/pin.h`). Without swap, the
+kernel otherwise drops code that has not run for a while when memory is
+short, and a minimise after a long time in a full-screen Mac would read
+it back from the disk in the middle of its repaint. On the Snow SE/30
+bench that did not happen: the pages read back at a minimise were the
+Finder's and libc's, none in the locked range, so there the pin costs
+its memory and saves nothing
+([figures](performance-030.md#the-minimised-start)). The pages are shared
+with every client, which run the same file. `/etc/desk/no-pin` or
+`DESK_NO_PIN` turns it off; desk logs what it locked (`pin:` in
+`/run/desk/desk.log`).
+
 **Screen size.** A Mac's screen size is fixed when it boots (Basilisk offers
 the modes, the Mac chooses at startup and in the Monitors control panel). The
 window is that size and cannot be resized; it is `MACBOX_DESKTOP_SIZE=WxH`,
@@ -1609,6 +1647,13 @@ version and driver compatible with the Mac. Raw MacBox volumes, CDs,
 multiple bootable partitions on a target and HFS+ are outside this check.
 Refresh repeats the checks on devices Linux has already discovered.
 
+On a Duo in a Duo Dock or MiniDock whose SCSI port is a chip in the dock,
+Linux registers the dock bus first, so the built-in bus is not `host0`.
+The panel finds the built-in bus by its platform name (`mac_scsi.0`)
+and does not list disks on the dock bus. PRAM records only a SCSI ID, so
+a built-in disk whose ID a dock disk also uses is not listed either.
+This was tested only against a fake sysfs tree, not on a docked Duo.
+
 Install the matching kernel with `CONFIG_NVRAM=y` and the desktop image.
 Only the active administrator's helper opens `/dev/nvram`. It rechecks the
 target and old preference, writes the four-byte startup record at 0x78,
@@ -1876,6 +1921,53 @@ again afterwards. In one of four runs, the second revoke went past
 desk's 300 ms limit. Its window still updated after it went back to the
 desktop. On the 68040 the frame buffer mapping is uncached, so the
 Quadra's gain is still to be measured.
+
+##### The console Mac full screen at 1 bit (not working yet)
+
+Round 5 of the 68030 work (December 2026) tried to make direct drawing the
+normal way for the console Mac on a 1-bit screen such as the SE/30's. On
+main this never happens: the console Mac's window is 504×298 (the screen
+less the menu bar), Control-Command-F keeps that size, and a Space was
+granted only to a Mac with a close box, which the console Mac lacks. So
+desk never offers it the frame buffer.
+
+The branch `desktop/fullscreen-direct` (not merged) adds three changes:
+
+- `/etc/macbox/console-space` (boot word `macspace`) lets the console Mac
+  start full screen in a Space of its own (`/etc/macbox/no-console-space`
+  turns it off).
+- desk rests while a Mac draws directly: its next look is 5 s away, with no
+  1 s ceiling (off: `/etc/desk/no-direct-rest`).
+- desk tells a screen-sized Mac that it may draw directly at 1 bit
+  (`DESK_WINDOW` `direct_bits`), and macbox sets the screen to 1 bit at the
+  first Finder idle point (off: `/etc/macbox/no-direct-depth`). Without
+  this, the console Mac starts at its window's 8 bits, which never matches
+  the 1-bit frame buffer, so macbox refuses the offer (format).
+
+Speedometer 4.02 CPU, visible, in Snow (SE/30 model, 16 MB, model time):
+
+| Variant | Score |
+|---|---|
+| Window (today's default) | 0.224, 0.224, 0.224 |
+| Space, Mac at 8 bits, no direct drawing | 0.226, 0.224, 0.225 |
+| Space, Mac at 1 bit, direct drawing | no score: the screen froze (5 of 5 runs) |
+
+The Space by itself gains nothing measurable. With direct drawing, macbox
+logs `screen depth 1 bpp (shadow screen)`, `direct drawing on (1 bpp, 64
+bytes/row, 512x342, shadow screen, 1 times)` and `desktop grays at 1 bpp:
+SetDepth result 0`. The screen shows Speedometer's splash and then its
+registration notice, both drawn directly. After that the screen and the
+pointer never change again, and neither log says why. Either input stops
+reaching the Mac or the Mac stops drawing.
+
+Open questions, in order: whether desk's 5 s rest causes the freeze (a run
+with `/etc/desk/no-direct-rest` and desk's log kept on disk is prepared but
+not yet run); whether input still reaches macbox while it is frozen; and
+whether a change made since #87, when 1-bit direct drawing worked in Snow,
+breaks it together with `ShadowHold`: the tick-paced interrupt, the quiet
+input scan or the wait pace. Until this is fixed, do not combine
+`/etc/desk/direct-fb` with a console Mac set to 1 bit by hand in Monitors:
+it is likely to freeze the same way.
 
 #### Sound in a MacBox Space
 

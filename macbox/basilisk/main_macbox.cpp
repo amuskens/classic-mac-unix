@@ -29,6 +29,7 @@
 #include "tick_clock.h"
 #include "wait_pace.h"
 #include "fpe_frame.h"
+#include "buserr_frame.h"
 #include "host_fpu.h"
 #include "fast_tp.h"
 #include "desk_busy.h"
@@ -147,11 +148,31 @@ struct macbox_virq_t {
 alignas(4) static macbox_virq_t macbox_virq;
 static bool virq_on;			// registered with the kernel
 
+/*
+ *  The tick-paced virq (patches/kernel/0151, docs/kernel-personality.md
+ *  section 2.10): the kernel is the 60 Hz timer. Its own tick counts the
+ *  timer's expiries and, where it finds the Mac thread running in user
+ *  mode, does the timer signal's work with no signal at all; a Mac thread
+ *  that sleeps, is in a system call or holds SIG_IRQ still gets SIG_IRQ
+ *  as SI_TIMER with the expiries it stands for in si_overrun, so
+ *  sigirq_handler, the pauses and the waits are unchanged. The POSIX
+ *  timer is then disarmed; it stays the timer everywhere else. Layout as
+ *  struct m68k_macos_tick.
+ */
+struct macbox_tick_t {
+	uint32 n_frame;			// expiries taken with no signal: level-1 frame pushed
+	uint32 n_counted;		// expiries counted only (IPL raised, A7 off the Mac stack)
+	uint32 n_signal;		// expiries SIG_IRQ carried
+};
+alignas(4) static macbox_tick_t macbox_tick;
+static bool tick_virq_on;		// the kernel's tick is the 60 Hz timer
+
 #define PR_M68K_MACOS			0x4d61634f
 #define PR_M68K_MACOS_ENABLE	1
 #define PR_M68K_MACOS_DISABLE	2
 #define PR_M68K_MACOS_TRAPS		4
 #define PR_M68K_MACOS_VIRQ		6	// patches/kernel/0150
+#define PR_M68K_MACOS_TICK		7	// patches/kernel/0151
 #define M68K_MACOS_F_ALINE		0x1
 #define M68K_MACOS_F_PRIV		0x2
 #define M68K_MACOS_F_STATS		0x4
@@ -1763,8 +1784,9 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 // Not when the fault is in the system error code itself (low memory $BFF
 // bit 7), when the vector or stack is unusable, or when the same pc keeps
 // faulting: then macbox ends with the report below, as before.
-static bool mac_bus_error(greg_t *g, uint32 addr)
+static bool mac_bus_error(ucontext_t *uc, uint32 addr)
 {
+	greg_t *g = uc->uc_mcontext.gregs;
 	uint32 pc = g[R_PC];
 	uint32 handler = ReadMacInt32(0x08);
 	uint32 a7 = g[R_A7];
@@ -1802,6 +1824,12 @@ static bool mac_bus_error(greg_t *g, uint32 addr)
 	g[R_A7] = a7;
 	EmulatedSR |= 0x2000;		// supervisor
 	g[R_PC] = handler;
+	// 68020/030: Linux would return through the saved format $A/$B frame,
+	// which reruns the faulting data cycle instead of starting at the
+	// handler. Return with format 0, as Linux does to enter a signal
+	// handler (buserr_frame.h).
+	uc->__glibc_reserved1[mac_format_slot] =
+		macbox_buserr_formatvec(uc->__glibc_reserved1[mac_format_slot], CPUType);
 	if (++count <= 20) {
 		char buf[160];
 		int n = snprintf(buf, sizeof buf, "macbox: bus error at pc %08x, address %08x -> Mac exception vector 08 (%08x)\n",
@@ -1815,8 +1843,9 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 {
 	greg_t *g = GREGS(uc);
 	uint32 pc = g[R_PC];
-	// a fault (not kill -SEGV) in Mac code: Mac OS handles it as a bus error
-	if (si->si_code > 0 && mac_bus_error(g, (uint32)si->si_addr))
+	// a fault (not kill -SEGV) in Mac code, or a bus error from a NuBus
+	// passthrough card: Mac OS handles it as a bus error
+	if (si->si_code > 0 && mac_bus_error((ucontext_t *)uc, (uint32)si->si_addr))
 		return;
 	char buf[512];
 	int n = snprintf(buf, sizeof buf,
@@ -1972,6 +2001,13 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		n = snprintf(buf, sizeof buf, "  virq: SIG_IRQ taken by the kernel %u, left to the handler %u\n",
 		             __atomic_load_n(&macbox_virq.n_virq, __ATOMIC_RELAXED),
 		             __atomic_load_n(&macbox_virq.n_fallback, __ATOMIC_RELAXED));
+		write(2, buf, n);
+	}
+	if (tick_virq_on) {
+		n = snprintf(buf, sizeof buf, "  tick-paced virq: expiries taken without a signal %u, counted without a frame %u, carried by SIG_IRQ %u\n",
+		             __atomic_load_n(&macbox_tick.n_frame, __ATOMIC_RELAXED),
+		             __atomic_load_n(&macbox_tick.n_counted, __ATOMIC_RELAXED),
+		             __atomic_load_n(&macbox_tick.n_signal, __ATOMIC_RELAXED));
 		write(2, buf, n);
 	}
 	{
@@ -2651,6 +2687,45 @@ int main(int argc, char **argv)
 				printf("macbox: virq on: the kernel delivers the Mac's interrupts without a signal frame\n");
 			else
 				printf("macbox: virq not available (%s); SIG_IRQ runs its handler\n", strerror(errno));
+		}
+	}
+	// The tick-paced virq (patches/kernel/0151): the kernel's own tick
+	// times the 60 Hz interrupt in place of the POSIX timer, with the
+	// timer's interval, and takes it without a signal while the Mac runs.
+	// Off: MACBOX_TICK_VIRQ=0, /etc/macbox/no-tick-virq or the boot word
+	// nomactickvirq (macbox-start); a kernel without 0151 says EINVAL and
+	// the POSIX timer stays.
+	if (virq_on && tick_signal) {
+		const char *tv = getenv("MACBOX_TICK_VIRQ");
+		if ((tv && !strcmp(tv, "0")) || access("/etc/macbox/no-tick-virq", F_OK) == 0)
+			printf("macbox: tick-paced virq off; a POSIX timer times the 60 Hz interrupt\n");
+		else {
+			// The kernel counts the expiries from the last jiffy before
+			// the call: its first tick adds a whole jiffy, read from no
+			// clock. Start the wait deadlines (wait_phase) a jiffy back
+			// too, or on a 60 Hz kernel each falls a jiffy after the tick
+			// it waits for; at 100 Hz they can now fall a jiffy early,
+			// where a wait only ends sooner (wait_pace.h, TickPhase).
+			struct timespec res;
+			int64 jiffy = clock_getres(CLOCK_MONOTONIC, &res) == 0 && !res.tv_sec ? res.tv_nsec : 0;
+			int64 origin = mono_ns() - jiffy;
+			tick_virq_on = prctl(PR_M68K_MACOS, PR_M68K_MACOS_TICK, tick_interval.interval,
+			                     (unsigned long)&macbox_tick, 0) == 0;
+			if (tick_virq_on) {
+				struct itimerspec off;
+				memset(&off, 0, sizeof off);
+				if (timer_settime(tick_timer, 0, &off, NULL) < 0) {
+					// two timers would double the Ticks: keep the POSIX one
+					perror("macbox: tick-paced virq: disarming the POSIX timer");
+					prctl(PR_M68K_MACOS, PR_M68K_MACOS_TICK, 0, 0, 0);
+					tick_virq_on = false;
+				} else {
+					tick_phase_origin = origin;
+					printf("macbox: tick-paced virq on: the kernel's tick times the 60 Hz interrupt\n");
+				}
+			} else
+				printf("macbox: tick-paced virq not available (%s); a POSIX timer times the 60 Hz interrupt\n",
+				       strerror(errno));
 		}
 	}
 
