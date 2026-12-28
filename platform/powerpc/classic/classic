@@ -19,11 +19,22 @@ kvm_ready() {
         echo "KVM requires the experimental kernel and copland_kvm=1." >&2
         return 1
     fi
-    # Only the core cases: the session does not use the magic page yet.
-    timeout 20 /usr/bin/kvm-smoke --core || {
+    # The core cases: without them KVM is not used at all.
+    timeout "${CLASSIC_PROBE_TIMEOUT:-20}" /usr/bin/kvm-smoke --core || {
         echo "KVM probe failed. Use classic 92 or classic tcg-hd." >&2
         return 1
     }
+}
+# The KVM PR magic page (kvm-pr-magic-page.patch) takes most of the
+# nanokernel's exits away. CLASSIC_MAGIC=0 turns it off. A kernel that
+# fails only the magic page cases still runs KVM, without the page.
+magic_cpu() {
+    [ "${CLASSIC_MAGIC:-1}" != 0 ] || return 0
+    if timeout "${CLASSIC_PROBE_TIMEOUT:-20}" /usr/bin/kvm-smoke --magic >/dev/null 2>&1; then
+        cpu=host,magic-page=0xffffc000
+    else
+        echo "KVM magic page probe failed: starting KVM without the magic page." >&2
+    fi
 }
 cpu=G4
 exe=$d/ppc
@@ -37,6 +48,7 @@ case "$profile" in
         [ "$profile" = kvm-92 ] || kvm_ready || exit 1
         title="Mac OS 9.2.1 (KVM)"
         cpu=host
+        magic_cpu
         accel=kvm ;;
     92|fast|quick|tcg-hd)
         title="Mac OS 9.2.1"
@@ -126,6 +138,13 @@ if [ -n "${CLASSIC_FIREWIRE:-}${CLASSIC_FIREWIRE_BUS:-}" ]; then
     else
         set -- "$@" -device "copland-firewire,disk=$CLASSIC_FIREWIRE,writable=${CLASSIC_FIREWIRE_WRITABLE:-off}"
     fi
+fi
+# A state saved under KVM holds code that only KVM runs: words patched
+# for the magic page, and the dcbz forms KVM PR rewrites. Never give one to
+# TCG, whatever CLASSIC_PPC says.
+if [ "$accel" != kvm ] && { [ "${disk:-}" = 92kvm ] || [ "${state:-}" = kvm ]; }; then
+    echo "A state saved under KVM cannot run under TCG." >&2
+    exit 1
 fi
 "$d/lib/ld.so.1" --library-path "$d/lib" "$exe" -L "$d" -accel "$accel" \
     "$@" -nic none -display none -serial null -monitor none -vnc unix:display &

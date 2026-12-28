@@ -5,7 +5,8 @@
  * KVM PASS or KVM FAIL for the core cases and MAGIC PASS or MAGIC FAIL for
  * the magic page ones, and exits 1 if a core case failed, 2 if only a
  * magic page case failed, and 0 if all passed. kvm-smoke --core and
- * kvm-smoke --magic run one group.
+ * kvm-smoke --magic run one group. kvm-smoke time [N] is no test: it times
+ * a trapped and a patched mfsprg in timebase ticks.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -571,10 +572,11 @@ static int guest(const char *name, const uint32_t *code, size_t words,
 extern const uint32_t magic_guest[], magic_guest_sc[], magic_guest_end[];
 extern const uint32_t patch_body[], patch_body_end[], user_site[], fp_site[], fp_site_end[];
 extern const uint32_t bnd_a[], bnd_start[], bnd_d[], bnd_e[], bnd_p[], bnd_end[], poff_site[];
+extern const uint32_t time_site[];
 __asm__(
     "	.pushsection .text\n	.balign 4\n	.globl magic_guest, magic_guest_sc, magic_guest_end\n"
     "	.globl patch_body, patch_body_end, user_site, fp_site, fp_site_end\n"
-    "	.globl bnd_a, bnd_start, bnd_d, bnd_e, bnd_p, bnd_end, poff_site\n"
+    "	.globl bnd_a, bnd_start, bnd_d, bnd_e, bnd_p, bnd_end, poff_site, time_site\n"
     "magic_guest:\n"
     "	li 5,2\n mtspr 529,5\n li 5,3\n mtspr 528,5\n"   /* IBAT0 128 KB */
     "	li 5,2\n mtspr 537,5\n li 5,0xf\n mtspr 536,5\n" /* DBAT0 512 KB */
@@ -590,6 +592,7 @@ __asm__(
     "	cmpwi 4,6\n beq .Lx_armed\n cmpwi 4,10\n beq .Lx_changed\n"
     "	cmpwi 4,16\n beq .Lx_fp\n cmpwi 4,17\n beq .Lx_poff\n"
     "	cmpwi 4,19\n beq .Lx_stale\n cmpwi 4,20\n beq .Lx_stale\n"
+    "	cmpwi 4,21\n beq .Lx_time\n"
     "	li 9,0\n b .Lx_fail\n"
     /*
      * Values set through trapped mtspr read back through the page in real
@@ -784,6 +787,18 @@ __asm__(
     "	li 7,20\n bl .Lx_sync\n"
     ".Lxs_live:\n"
     "	lwz 14," MP(0x24) "(0)\n li 9,192\n cmpw 14,5\n bne .Lx_fail\n"
+    "	b .Lx_pass\n"
+    /* kvm-smoke time: a loop of one mfsprg, ticks in r13:r14. */
+    ".Lx_time:\n"
+    "	lis 5,0x1111\n ori 5,5,21\n mtspr 272,5\n"
+    ".Lxt_tb0:\n"
+    "	mftbu 16\n mftb 17\n mftbu 18\n cmpw 16,18\n bne .Lxt_tb0\n"
+    ".Lxt_loop:\n"
+    "time_site:\n"
+    "	mfspr 3,272\n bdnz .Lxt_loop\n"
+    ".Lxt_tb1:\n"
+    "	mftbu 19\n mftb 20\n mftbu 18\n cmpw 19,18\n bne .Lxt_tb1\n"
+    "	subfc 14,17,20\n subfe 13,16,19\n li 9,211\n cmpw 3,5\n bne .Lx_fail\n"
     "	b .Lx_pass\n"
     "bnd_a:\n"
     "	mfspr 3,272\n"
@@ -1365,6 +1380,47 @@ static int test_magic(void)
     return rc;
 }
 
+/*
+ * kvm-smoke time [N] (DESIGN E3): timebase ticks per iteration of a loop
+ * of N (10^6) mfsprg r3,0 that trap every time, with the page live but no
+ * patching, and of the same loop patched into a load from the page at its
+ * first trap. Nested under TCG the figures say nothing about a G4, and
+ * 10^6 traps take longer there than the 480 s a run may take.
+ */
+static int time_run(uint64_t page, int patch, uint32_t loops, double *ticks)
+{
+    struct mvm m;
+    struct kvm_regs regs;
+    int rc = mvm_open(&m, 21, loops) ||
+             (patch && set_range(&m, 0, at(time_site), at(time_site) + 4, 1)) ||
+             set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, page) < 0 ||
+             mvm_go(&m, NULL) || mvm_expect(&m, 0x600d0015) ||
+             ioctl(m.cpu, KVM_GET_REGS, &regs) < 0;
+    if (!rc)
+        *ticks = (double)((uint64_t)(uint32_t)regs.gpr[13] << 32 | (uint32_t)regs.gpr[14]) /
+                 loops;
+    mvm_close(&m);
+    return rc;
+}
+
+static int test_time(uint32_t loops)
+{
+    double trapped = 0, patched = 0;
+    char line[128];
+    if (magic_interface()) return 1;
+    if (time_run(MAGIC_ON, 0, loops, &trapped) || time_run(ARMED, 1, loops, &patched)) {
+        puts("magic page timing: FAILED");
+        return 1;
+    }
+    printf("mfsprg r3,0, %u iterations: %.2f timebase ticks each trapped, %.2f patched\n",
+           (unsigned)loops, trapped, patched);
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    while (f && fgets(line, sizeof line, f))
+        if (!strncmp(line, "timebase", 8)) printf("  %s", line);
+    if (f) fclose(f);
+    return 0;
+}
+
 static int test(void)
 {
     int rc = guest("multiply", multiply, COUNT(multiply), 0x8000, 42, 42);
@@ -1387,15 +1443,19 @@ int main(int argc, char **argv)
 {
     int core = argc < 2 || !strcmp(argv[1], "--core");
     int magic = argc < 2 || !strcmp(argv[1], "--magic");
-    if (!core && !magic) {
-        fprintf(stderr, "usage: kvm-smoke [--core | --magic]\n");
+    int timing = argc >= 2 && !strcmp(argv[1], "time");
+    unsigned long loops = argc == 3 ? strtoul(argv[2], NULL, 0) : 1000000;
+    if ((!core && !magic && !timing) || argc > 3 || (argc == 3 && !timing) || !loops) {
+        fprintf(stderr, "usage: kvm-smoke [--core | --magic | time [N]]\n");
         return 1;
     }
     if (getpid() == 1) mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
     struct sigaction action = { .sa_handler = expired };
     sigaction(SIGALRM, &action, NULL);
     int rc = 0;
-    if (core) {
+    if (timing) {
+        rc = test_time(loops);
+    } else if (core) {
         rc = test();
         puts(rc ? "KVM FAIL" : "KVM PASS");
     }
