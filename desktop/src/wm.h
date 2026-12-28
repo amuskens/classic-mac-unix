@@ -105,6 +105,7 @@ enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_PREFS = 80 /* + PANEL_* (panels.h) */,
        CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_RECENT = 300 /* + 32 * (1 for applications) + index (handled in wm.c) */,
+       CMD_NATIVE = 1900 /* + index: a registered application in the Apple menu (appreg.h) */,
        CMD_APP = 2000 /* + menu * DESK_MENU_ITEMS + item: a native window's own menus (wm.c) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
@@ -155,6 +156,7 @@ typedef struct {
 #define MISSION_DEFAULTS ((MissionSettings){MISSION_AUTO, 26, 512})
 extern MissionSettings wm_mission;
 extern int wm_effects;
+extern int wm_zoom_pacing; /* space a zoom's steps by what they cost; a minimise paints once (default on) */
 extern int wm_dock_slide;	/* animate automatic Dock hiding (default on) */
 extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
@@ -240,6 +242,9 @@ void plat_event(Win *w, struct desk_event *ev);
 int plat_app_pid(const Win *w);
 int plat_force_quit(const Win *w);
 void plat_command(int cmd);
+/* The registered applications the Apple menu lists (appreg_list), read as
+ * the menu opens. CMD_NATIVE + k picks names[k] of the last such call. */
+int plat_apps(char names[][32], int max);
 int plat_copy_text(const char *text, size_t n);
 const uint8_t *plat_paste_text(size_t *n);
 void wm_panel_item(const struct desk_apple_item *item);
