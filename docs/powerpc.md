@@ -61,9 +61,9 @@ scripts/run-powerpc.sh --cd
 
 The CD launcher attaches only the ISO. Open Firmware loads GRUB from
 the blessed HFS+ tree. GRUB loads the kernel and initramfs before handing
-off to Linux. The build checks for an Apple partition map entry and BootX,
-and rejects kernels with ATA, SCSI, NVMe or USB storage support. The
-desktop runs from RAM. There is no installer and changes vanish at shutdown.
+off to Linux. The build checks for an Apple partition map entry and BootX.
+The desktop runs from RAM. There is no installer and changes vanish at
+shutdown. The kernel can see the Mac's own disks; see [Drivers](#drivers).
 
 1. Burn `out/powerpc/copland-g4.iso` as a disc image on a blank CD-R.
    Verify the burn. A data CD containing the ISO file won't boot.
@@ -79,6 +79,52 @@ QEMU mac99 is a development check. Physical optical boot, the graphics
 card's firmware framebuffer and USB input still need verification on the
 Quicksilver. Classic app execution, MacBox integration, audio and network
 services remain outside this build.
+
+## Drivers
+
+One kernel carries the drivers for what Apple put into or sold with G4
+Macs, and for common cards and USB devices. They are built in, since the live
+system has no modules. The list is the second half of
+`config/powerpc.fragment`. The build stops if the kernel drops one of them.
+
+| | |
+|---|---|
+| Disks | built-in ATA, ATA/SATA cards (CMD, Silicon Image, Promise, ACARD, HighPoint), SCSI cards (Adaptec, LSI/Symbios and Fusion, QLogic, ACARD, Apple MESH), FireWire and USB disks, CD and tape |
+| File systems | HFS, HFS+, ISO 9660, UDF, ext4, FAT |
+| Network | GEM, Tigon3, BMAC and MACE; 3Com, Intel, Tulip, Realtek, Marvell and National cards; USB Ethernet |
+| Sound | every built-in Apple codec (`powermac`, `aoa`), USB sound |
+| Graphics | Rage, Rage 128, Radeon, GeForce, Voodoo and Matrox, off unless chosen |
+| PowerBook and power | fans and temperature, CPU speed, battery, backlight, trackpad, CardBus, media bay |
+| Other | USB 2.0, FireWire, Bluetooth, USB serial and printers |
+
+**The Mac's own disks.** Nothing in the live system mounts a disk or writes
+to one, and only root can open them. The root shell on the diagnostic entry
+and on the serial port can: treat it with the care a Mac with data on it
+deserves. `scripts/test-powerpc-drivers.py` starts the system in QEMU with
+three disks attached and checks that they are found, not mounted, closed to
+the desktop user and unchanged afterwards.
+
+**Graphics.** The first menu entry passes `video=ofonly`, which keeps the
+picture the firmware set up. "Graphics card's own driver" lets the card's
+driver set the mode. It can give the Mac palette where the first does not,
+or a blank screen; restart and choose the first entry then.
+
+**What is still missing**
+
+- AirPort: the driver for the original AirPort card is no longer in Linux.
+  AirPort Extreme (`b43`) needs Broadcom's firmware in `/lib/firmware/b43`,
+  which may not be passed on, and the live system has no tool to join a
+  protected network.
+- The second processor of a dual G4 stays idle. KVM on these CPUs cannot be
+  built with SMP.
+- Accelerated graphics (DRM). The Radeon driver needs firmware files, and it
+  and the drivers above claim the same cards.
+- Memory above 768 MB is not used (no HIGHMEM).
+- Sleep.
+
+In QEMU the built-in ATA port, an LSI SCSI card, USB storage and GEM
+Ethernet were found, and the Rage 128 driver ran the desktop at 1024 × 768.
+Everything else has been compiled, not tried on the hardware it is for.
 
 ## Private Ethernet test CD
 
