@@ -13,7 +13,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = $(CPUFLAGS) -static -pthread
-SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c display.c wm.c gfx.c deskc.c clients.c clip.c route.c filedialog.c grants.c appreg.c
+SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c clients.c clip.c route.c filedialog.c grants.c appreg.c
 SRCS    += alert.c
 SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c
 # Preview and the picture decoders it shares with Quick Look (docs/preview.md)
@@ -30,7 +30,13 @@ SRCS    += confine.c web_confine.c
 # built-in clients run.
 LIBSRCS  = deskc.c gfx.c controls.c clip.c prefs.c alert.c
 LIBOBJS  = $(LIBSRCS:%.c=$(OBJ)/%.o) $(OBJ)/vt.o
-OBJS     = $(filter-out $(LIBOBJS),$(SRCS:%.c=$(OBJ)/%.o))
+# The objects that draw the screen, linked last and in one piece between two
+# markers: desk keeps what lies between them in memory (src/pin.h). Keep
+# pin_begin.c first and pin_end.c last. gfx.o and deskc.o are also in
+# libdesk.a; desk takes them from here, so the archive adds no second copy.
+PIN_SRCS = pin_begin.c display.c wm.c gfx.c deskc.c pin_end.c
+PINOBJS  = $(PIN_SRCS:%.c=$(OBJ)/%.o)
+OBJS     = $(filter-out $(LIBOBJS) $(PINOBJS),$(SRCS:%.c=$(OBJ)/%.o)) $(PINOBJS)
 HDRS     = $(wildcard src/*.h)
 CLIENTS  = deskterm deskfinder deskclock desktext deskalert deskbench deskindex deskpreview deskweb
 
@@ -107,7 +113,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_web $(OBJ)/test_sdk $(OBJ)/test_confine
+test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_pin $(OBJ)/test_web $(OBJ)/test_sdk $(OBJ)/test_confine
 	$(OBJ)/test_printconf
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
@@ -125,6 +131,7 @@ test: $(OBJ)/test_printconf $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_
 	$(OBJ)/test_launch_boost
 	$(OBJ)/test_mac_priority
 	$(OBJ)/test_quiet_hint
+	$(OBJ)/test_pin
 	$(OBJ)/test_filedialog $(OBJ)/shots
 	$(OBJ)/test_grants
 	$(OBJ)/test_findindex
@@ -254,6 +261,9 @@ $(OBJ)/test_clip: src/test_clip.c src/clip.c $(HDRS)
 $(OBJ)/test_launch_boost: src/test_launch_boost.c src/launch_boost.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_launch_boost.c
+$(OBJ)/test_pin: src/test_pin.c src/pin.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_pin.c
 $(OBJ)/test_quiet_hint: src/test_quiet_hint.c src/quiet_hint.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_quiet_hint.c
