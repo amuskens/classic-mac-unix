@@ -327,7 +327,14 @@ if [ -n "$bootvol_ok" ] && [ "$uid" = 0 ] && [ -z "$R" ] && [ -n "$dev" ] && [ -
         if mount -t hfs -o rw,nodev,nosuid,noexec,type=TEXT,creator=ttxt "$dev" "$m" 2>/dev/null; then
             # The kernel mounts an unclean or locked HFS volume read-only
             if awk -v m="$m" '$2 == m && $4 ~ /^rw/ { f = 1 } END { exit !f }' /proc/mounts; then
-                rm -f "$m/Copland Report" "$m/Copland Boot Log"
+                # Never delete a file here: an old copy is truncated and
+                # rewritten. Linux 6.18's HFS, deleting the file with the
+                # highest catalog ID, resets the volume's next free ID from
+                # the catalog's last leaf record, which is ordered by parent
+                # folder and not by ID (fs/hfs/catalog.c,
+                # hfs_correct_next_unused_CNID). In QEMU that set it to 34
+                # with IDs up to 46 in use; Mac OS would then give a new
+                # file the ID of an existing folder.
                 mac_text "$tmp/summary" > "$m/Copland Report" &&
                     saved "\"Copland Report\" on the Mac boot volume ($dev)"
                 [ ! -s "$bootlog" ] || { mac_text "$bootlog" > "$m/Copland Boot Log" &&

@@ -105,7 +105,10 @@ class Guest:
         if not self.wait(re.escape(mark.encode()) + rb"\r?\n", timeout):
             return None
         out = self.buf[start:].decode("utf-8", "replace").replace("\r", "")
-        out = out.split("\n", 1)[1] if "\n" in out else ""     # drop the echoed command
+        # Drop the echoed command, which the terminal may have wrapped
+        echo = f"echo __END$((0+{self.n}))__"
+        out = out[out.find(echo) + len(echo):] if echo in out else out
+        out = out.split("\n", 1)[1] if "\n" in out else ""
         return out[:out.rfind(mark)]
 
     def ready(self):
@@ -130,14 +133,50 @@ class Guest:
         return bool(ok)
 
 
+def cnids(path):
+    """The MDB's next free catalog ID (drNxtCNID) and the highest ID of a
+    file, folder or thread record in the catalog B-tree's leaf nodes."""
+    v = open(path, "rb")
+    v.seek(1024)
+    mdb = v.read(512)
+    alsz, = struct.unpack(">I", mdb[0x14:0x18])
+    alst, = struct.unpack(">H", mdb[0x1C:0x1E])
+    nxt, = struct.unpack(">I", mdb[0x1E:0x22])
+    cat = b""
+    for i in range(3):
+        start, n = struct.unpack(">HH", mdb[0x96 + 4 * i:0x9A + 4 * i])
+        v.seek(alst * 512 + start * alsz)
+        cat += v.read(n * alsz)
+    nodesz, = struct.unpack(">H", cat[32:34])
+    node_id, = struct.unpack(">I", cat[24:28])     # first leaf node
+    top = 0
+    while node_id:
+        node = cat[node_id * nodesz:(node_id + 1) * nodesz]
+        nrec, = struct.unpack(">H", node[10:12])
+        for i in range(nrec):
+            o, = struct.unpack(">H", node[nodesz - 2 * (i + 1):nodesz - 2 * i])
+            d = o + 1 + node[o]
+            d += d & 1
+            t = node[d]
+            if t == 1:
+                top = max(top, struct.unpack(">I", node[d + 6:d + 10])[0])
+            elif t == 2:
+                top = max(top, struct.unpack(">I", node[d + 20:d + 24])[0])
+            elif t in (3, 4):
+                top = max(top, struct.unpack(">I", node[o + 2:o + 6])[0])
+        node_id, = struct.unpack(">I", node[0:4])
+    return nxt, top
+
+
 # ---- boot 1: as root
 g = Guest(1)
 check("boot 1: root shell on ttyS0", g.ready())
 out = g.run("cat /var/log/boots.log") or ""
 check("boots.log has one boot line", out.count("boot ") == 1 and "shutdown" not in out, out)
-out = g.run("head -1 /var/log/dmesg.boot; wc -c < /var/log/dmesg.boot; stat -c %a /var/log/dmesg.boot") or ""
-check("dmesg.boot saved, from the kernel's first line, 0644", "Linux version" in out and "644" in out, out)
-check("the kernel log had not wrapped by S06", "Linux version" in out.split("\n")[0], out[:200])
+out = g.run("wc -c < /var/log/dmesg.boot; stat -c %a /var/log/dmesg.boot") or ""
+check("dmesg.boot saved, 0644", out.split()[1:2] == ["644"], out)
+out = g.run("head -1 /var/log/dmesg.boot") or ""
+check("the kernel log had not wrapped by S06", "Linux version" in out, out[:200])
 out = g.run("grep -c . /var/log/copland-report.txt; stat -c %U:%a /home/mac/Mac/copland-report.txt") or ""
 check("S11report wrote /var/log and ~mac/Mac at boot", re.search(r"^\d+\n.*mac:600", out, re.M) is not None, out)
 out = g.run("copland-report") or ""
@@ -202,13 +241,18 @@ with tempfile.TemporaryDirectory(dir=a.out) as tmp:
         row = [l for l in listing.split("\n") if l.endswith(" " + name)]
         check(f"{name}: on the volume, TEXT/ttxt", bool(row) and "TEXT/ttxt" in row[0], listing)
         dst = os.path.join(a.out, name.replace(" ", "-") + ".txt")
+        if os.path.exists(dst):
+            os.unlink(dst)
         subprocess.run(["hcopy", "-r", f":{name}", dst], env=env, capture_output=True)
         data = open(dst, "rb").read() if os.path.exists(dst) else b""
         check(f"{name}: CR line ends, no LF, under 32 KB", data.count(b"\r") > 10 and b"\n" not in data
               and len(data) <= 30000, f"{len(data)} bytes")
-    data = open(os.path.join(a.out, "Copland-Report.txt"), "rb").read()
+    rp = os.path.join(a.out, "Copland-Report.txt")
+    data = open(rp, "rb").read() if os.path.exists(rp) else b""
     check("Copland Report is the summary (no kernel log)", b"Gestalt model ID" in data and b"Kernel log at boot" not in data)
     subprocess.run(["humount"], env=env, capture_output=True)
+    nxt, top = cnids(vol)
+    check("the volume's next free catalog ID is above every ID in use", nxt > top, f"next {nxt}, highest {top}")
     # hfsutils' own check: the volume must still mount cleanly and read its catalog
     fsck = subprocess.run(["hmount", vol], env=env, capture_output=True, text=True)
     check("boot volume mounts again in hfsutils", fsck.returncode == 0, fsck.stderr)
