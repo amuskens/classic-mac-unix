@@ -33,13 +33,16 @@ test -e /work/sys/lib || ln -s usr/lib /work/sys/lib
 export PKG_CONFIG_LIBDIR=/work/sys/usr/lib/powerpc-linux-gnu/pkgconfig:/work/sys/usr/share/pkgconfig PKG_CONFIG_SYSROOT_DIR=/work/sys
 # The FireWire card is C++. Its runtime is linked in: the CD does not carry it.
 cxxlink=
+if [ "${G4_FIREWIRE:-0}" = 1 ] || [ "${G4_PCI_PT:-0}" = 1 ]; then
+    cp "$qemu/hw/misc/Kconfig" "$scratch/misc-kconfig"
+    cp "$qemu/hw/misc/meson.build" "$scratch/misc-meson"
+fi
+if [ "${G4_PCI_PT:-0}" = 1 ]; then sh "$src/../pci-pt/install-qemu.sh" "$qemu"; fi
 if [ "${G4_FIREWIRE:-0}" = 1 ]; then
     command -v powerpc-linux-gnu-g++ >/dev/null || {
         echo "G4_FIREWIRE=1 needs the package g++-powerpc-linux-gnu" >&2
         exit 1
     }
-    cp "$qemu/hw/misc/Kconfig" "$scratch/misc-kconfig"
-    cp "$qemu/hw/misc/meson.build" "$scratch/misc-meson"
     sh "$src/../firewire/install-qemu.sh" "$qemu"
     cxxlink='-static-libstdc++ -static-libgcc'
 fi
@@ -99,7 +102,7 @@ patch -p1 --batch --forward < "$src/kvm-pr-fewer-exits.patch"
 if [ "${G4_PCI_PT:-0}" = 1 ]; then
     mkdir "$scratch/pci"
     cp drivers/pci/Kconfig drivers/pci/Makefile "$scratch/pci/"
-    patch -p1 --batch --forward < "$src/../pci-pt.patch"
+    patch -p1 --batch --forward < "$src/../pci-pt/kernel.patch"
 fi
 cp "$lab/kernel.config" .config
 scripts/config -e VIRTUALIZATION -e KVM_BOOK3S_32 -e KEXEC

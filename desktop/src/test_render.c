@@ -23,6 +23,7 @@
 #include "dockprefs.h"
 #include "panels.h"
 #include "settings.h"
+#include "rom_note.h"
 
 static int preferences = -1;
 int settings_directory(void) { return dup(preferences); }
@@ -3551,6 +3552,16 @@ int main(int argc, char **argv)
 	surface_init(&wrapped, large, 180, 96, W);
 	int wrapped_height = wm_draw_text_block(&wrapped, 0, 0, gfx_text_width("MMMM", 0), "MMMMMMMMM", C_BLACK);
 	CHECK(wrapped_height == FONT_ASCENT + 2 + 3 * FONT_HEIGHT, "unbroken identifiers wrap to the measured width");
+	/* server.c's Mac OS note without a ROM: 360 x 112, text from y 6 */
+	static const char *const rom_states[] = {
+		"", "state=absent", "state=unusable", "state=damaged", "state=untrusted", "state=error",
+	};
+	Surface notesurf;
+	surface_init(&notesurf, large, 360, 300, W);
+	for (unsigned k = 0; k < sizeof rom_states / sizeof rom_states[0]; k++) {
+		int h = wm_draw_text_block(&notesurf, 0, 0, 360 - 20, rom_note_text(rom_states[k]), C_BLACK);
+		CHECK(6 + h <= 112, "the no-ROM note fits its window");
+	}
 	wm_destroy(z);
 	free(large);
 	for (int j = 0; j < 10; j++) {
