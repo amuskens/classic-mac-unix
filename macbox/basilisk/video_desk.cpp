@@ -78,6 +78,7 @@ static size_t desk_size;
 static uint32 desk_depth;
 bool desk_color_pending;			// DeskStartColor has not looked yet (main_macbox.cpp)
 static bool desk_wants_color;		// a colour desktop: start in Colors, not Grays
+bool fbdev_wants_gray;			// full screen on a grey panel: Grays (video_fbdev.cpp)
 static bool desk_wants_native;		// start at the window's own depth
 static int desk_native_again;		// times a snapshot asked for it after the first look
 static uint32 desk_w, desk_h, desk_stride;
@@ -1400,8 +1401,8 @@ bool DeskStartColor(M68kRegisters *saved)
 		desk_color_pending = false;
 		macbox_color.ret = 0;		// (DeskSnapshotNative may ask for another look)
 		macbox_color.done = 0;
-		printf("macbox: desktop %s at %u bpp: SetDepth result %d\n", macbox_color.color ? "color" : "grays",
-		       desk_depth, macbox_color.result);
+		printf("macbox: %s %s at %u bpp: SetDepth result %d\n", fbdev_wants_gray ? "screen" : "desktop",
+		       macbox_color.color ? "color" : "grays", macbox_color.depth, macbox_color.result);
 		return false;
 	}
 	// Startup extensions can visit idle before Display Manager has
@@ -1418,7 +1419,9 @@ bool DeskStartColor(M68kRegisters *saved)
 	const uint32 base = ReadMacInt32(pixmap);
 	const uint16 bits = ReadMacInt16(pixmap + 32), color = ReadMacInt16(device + 20) & 1;
 	bool fix;
-	if (base == Host2MacAddr(desk_buf) && bits == desk_depth)
+	if (fbdev_wants_gray)			// full screen on a grey panel, in Colors
+		fix = color && bits >= 2 && bits <= 8;
+	else if (base == Host2MacAddr(desk_buf) && bits == desk_depth)
 		fix = desk_wants_color && !color;	// the window's depth, in Grays
 	else					// this monitor at a lower depth (its shadow screen)
 		fix = desk_wants_native && ShadowDepth() && bits == ShadowDepth() && base != Host2MacAddr(desk_buf);
@@ -1426,11 +1429,11 @@ bool DeskStartColor(M68kRegisters *saved)
 		desk_color_pending = false;
 		return false;
 	}
-	macbox_color.color = desk_wants_color || color;
+	macbox_color.color = !fbdev_wants_gray && (desk_wants_color || color);
 	uint32 pc = (uint32)saved + 66; // EmulOpTrampoline, as for the close box
 	macbox_color.ret = ReadMacInt32(pc);
 	macbox_color.device = handle;
-	macbox_color.depth = desk_depth;
+	macbox_color.depth = fbdev_wants_gray ? bits : desk_depth;
 	WriteMacInt32(pc, (uint32)macbox_set_color);
 	return true;
 }
