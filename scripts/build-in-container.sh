@@ -257,5 +257,19 @@ cd "$ROOT"
 find . -print0 | cpio --null -o -H newc 2>/dev/null > "$WORK/initramfs.cpio"
 python3 "$SRC/scripts/initramfs-pack.py" "$WORK/initramfs.cpio" "$OUT/initramfs.cpio.gz"
 rm -f "$WORK/initramfs.cpio"
+# Without root= the rootfs is tmpfs: every file takes whole 4 KB pages
+# (short symlinks live in the inode). Kernel patch 0216 caps it at the RAM
+# managed when it is mounted, before the initrd is freed: on a 32 MB QEMU
+# q800 32768K less the compressed initrd less about 4765K for the kernel
+# and its tables (measured in December 2026). Warn when the files leave
+# less than 1 MB of that for what the boot writes to /.
+init_kb=$(( $(stat -c %s "$OUT/initramfs.cpio.gz") / 1024 ))
+tmpfs_kb=$(find . -type f -printf '%s\n' |
+    awk '{ p += int(($1 + 4095) / 4096) } END { print p * 4 }')
+cap_kb=$(( 32768 - 4765 - init_kb ))
+echo "initramfs: $init_kb KB compressed, $tmpfs_kb KB of file pages unpacked, rootfs cap at 32 MB about $cap_kb KB"
+if [ $(( tmpfs_kb + 1024 )) -gt "$cap_kb" ]; then
+    echo "WARNING: the initramfs unpacks to $tmpfs_kb KB of files, within 1 MB of the $cap_kb KB rootfs cap of a 32 MB QEMU q800: it may not boot there" >&2
+fi
 
 ls -l "$OUT"
