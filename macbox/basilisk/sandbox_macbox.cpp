@@ -83,6 +83,7 @@ using std::vector;
 #include "user_macbox.h"
 #include "sandbox_macbox.h"
 #include "macbox_exit.h"
+#include "fb_map.h"
 
 extern int PtySpawnShell(int rows, int cols, pid_t *pid, char *slave, size_t slave_len);	// pty_macbox.cpp
 extern void RtbPrepare(void);		// rtb_macbox.cpp: the Remote Toolbox socket, made while root
@@ -1463,8 +1464,8 @@ static int ask_user(void)
 	if (s.map == MAP_FAILED) { log_msg("Linux Terminal: cannot map the screen: %s", strerror(errno)); return 0; }
 	s.base = s.map + (fix.smem_start & 4095);
 	s.w = var.xres; s.h = var.yres; s.stride = fix.line_length;
-	s.bpp = var.bits_per_pixel;
-	if (s.bpp == 16 && var.green.length == 5) s.bpp = 15;
+	// 15 for 5-5-5; 32 for a 24 bpp screen with 4-byte pixels (fb_map.h)
+	s.bpp = fb_draw_bpp(var.bits_per_pixel, var.green.length, fix.line_length, var.xres);
 	if (fix.visual == FB_VISUAL_PSEUDOCOLOR || fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR ||
 	    s.bpp <= 8) {
 		s.white = 0;					// Mac colour tables: 0 is white,
