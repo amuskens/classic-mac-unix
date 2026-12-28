@@ -4,7 +4,7 @@
 # video that lost bank A, an SE/30 whose command line Penguin emptied and
 # whose saved boot log had wrapped, and tools/cards/mock-root.py's Quadra
 # for the card section. The Mac boot volume copy needs a real HFS volume and
-# is checked in QEMU instead (docs/hardware-support.md, "For testers").
+# is checked in QEMU instead (tools/cards/report-qemu.py).
 #   tools/cards/test-report.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."

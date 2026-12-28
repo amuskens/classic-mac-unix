@@ -1,6 +1,6 @@
 #!/bin/sh
 # copland-report: one text report about this Mac for a tester to send back
-# (docs/hardware-support.md, "For testers"). No network or Docker is needed
+# (docs/cards-runbook.md, "The hardware report"). No network or Docker is needed
 # to get it off the Mac.
 #
 #   copland-report               write the report and save its copies
