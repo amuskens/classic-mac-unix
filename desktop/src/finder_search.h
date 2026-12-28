@@ -17,6 +17,9 @@
 
 static FidxIndex ixslot[2];	/* the newest map and, while still shown, the one before */
 static int ixcur, ix_stale = 1, ix_watch = -1;
+/* The same inotify descriptor also watches desk's folder for the quiet
+ * hint's removal (finder.c, finder_quiet_ms): quiet_gone says it went. */
+static int quiet_wd = -1, quiet_gone;
 static unsigned ix_gen;		/* bumps with each new map */
 static char ix_file[FIND_PATH], ix_pidfile[FIND_PATH];
 static void index_init(void)
@@ -47,6 +50,10 @@ static int index_event(void)
 		for (char *p = buf; p < buf + n;) {
 			struct inotify_event *ev = (void *)p;
 			p += sizeof *ev + ev->len;
+			if (quiet_wd >= 0 && ev->wd == quiet_wd) {
+				if (ev->len && !strcmp(ev->name, "quiet")) quiet_gone = 1;
+				continue;
+			}
 			if (ev->len && !strcmp(ev->name, "index")) any = 1;
 		}
 #endif
