@@ -210,12 +210,27 @@ a Mac that is not one of the three. Its steps:
    under 64 MB anyway.
 3. **Desktop settings** (`/run/copland/desk.env`), which `S49desktop`
    reads by name, never by sourcing:
-   - `DESK_GRAYSCALE=1` on a Duo whose screen is the 640x400 GSC panel at
-     4 or 8 bits. Without it, the 16-grey panel would show the 16-colour
-     palette. A monitor on a MiniDock is not the panel, even though macfb
-     names every Duo 230 screen outside NuBus slot space "GSC", so the
-     size decides. The boot splash, painted before S05 runs, still uses
-     the colour palette.
+   - `DESK_GRAYSCALE=1` on a grey panel, at 4 or 8 bits. Without it the
+     panel would show the 16-colour palette. macfb names screens by
+     model, so the rules are:
+     - "GSC" at 640x400: the Duo 210/230 and PowerBook 160/165/180
+       panels. macfb calls any screen of those models "GSC", a MiniDock
+       or external monitor too, so the size decides.
+     - "GSC" at 640x480 on a PowerBook 150, which has no external video.
+     - "CSC" at 640x400 on a Duo 250 or 280. The colour 270c and 280c
+       are "CSC" too, so the model name decides.
+
+     The PowerBook 190 and 520 share their model number with their
+     colour versions and get no greys. A grey monitor on a NuBus card
+     cannot be told apart at all: `copland.grays` on the kernel command
+     line asks for greys on any 2, 4 or 8 bpp screen, and `copland.colors`
+     turns the automatic choice off. Both count only on a trusted command
+     line (`doas boot-cmdline accept` after changing Penguin's prefs).
+     `macbox-start` passes the setting to a full-screen Mac as
+     `MACBOX_GRAYS=1`, which switches it to Grays once it has started.
+     The boot splash, painted before S05 runs, still uses the colour
+     palette. Tested only with `tools/overnight/test-s05.sh` fixtures and
+     in QEMU, not on a PowerBook.
    - `DESK_NO_INDEX=1` up to 12 MB of MemTotal. `S49desktop` then starts
      desk with a copy of `/etc/desk/session` without `deskindex`, in
      root's `/run/desk/session`. Finder search still works by walking
