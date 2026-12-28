@@ -116,7 +116,11 @@ check "Duo 250 on a dock monitor (640x480): no greys" '! grey /t/d250m'
 mk /t/d270 "PowerBook Duo 270c" 68030 68882 20 8 640x400 "CSC" t
 COPLAND_TEST_ROOT=/t/d270 sh /S05 > /dev/null 2>&1
 check "Duo 270c (colour CSC): no greys" '! grey /t/d270'
-mk /t/d280c "PowerBook Duo 280c" 68040 68040 20 8 640x480 "CSC" u
+mk /t/d280 "PowerBook Duo 280" 68040 68040 20 4 640x400 "CSC" 2
+COPLAND_TEST_ROOT=/t/d280 sh /S05 > /dev/null 2>&1
+check "Duo 280: greys on its CSC panel" 'grey /t/d280'
+# (the same size and depth as the grey 280: only the model tells them apart)
+mk /t/d280c "PowerBook Duo 280c" 68040 68040 20 4 640x400 "CSC" u
 COPLAND_TEST_ROOT=/t/d280c sh /S05 > /dev/null 2>&1
 check "Duo 280c (colour CSC): no greys" '! grey /t/d280c'
 mk /t/vx "IIvx" 68030 68882 20 8 640x480 "Brazil" v
