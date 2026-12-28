@@ -28,9 +28,10 @@ every Mac's mapping of the same video memory see each other's stores
 in every mode.  The kernel's own mapping (ioremap, used by fbcon and
 the panic and poweroff messages) stays uncached: its stores do not
 update the data cache, so with wt a line a process has cached can stay
-stale until that process rewrites it.  desk repaints the whole screen
-when it gets the VT back, so this only matters if something draws on
-the console while desk owns the screen.
+stale until it leaves the cache or the process stores to it.  fbcon
+does not draw while the VT is in KD_GRAPHICS, as it is while desk or a
+full-screen Mac owns the screen, so this only matters for a write() to
+/dev/fb0, or the console once desk has given it back.
 
 Only offsets inside smem are affected; mmio, and anything past the
 video memory, go through fb_io_mmap() as before.  On a 68020/030 the
@@ -107,7 +108,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
 + * the same video memory see one another's stores, but the kernel's
 + * own mapping (fbcon, the panic and poweroff messages) is uncached
 + * and its stores leave any line a process holds stale until that
-+ * process rewrites it (desk repaints on a VT switch).  Copyback is
++ * line leaves the cache (fbcon is silent in KD_GRAPHICS).  Copyback is
 + * never offered: the CRTC reads memory, not the cache.  On a 68020 or
 + * 68030 the parameter is ignored.
 + */
