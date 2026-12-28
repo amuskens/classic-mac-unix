@@ -221,11 +221,11 @@ take them away again, and the boot stays trusted:
 | `nubus.populate_procfs=1 cardreport` | the card report (above) |
 | `mac5380=-1,-1,-1,-1,-1,0` | SCSI pseudo-DMA off: polled transfers, slow but exact (docs/duo-230.md) |
 | `video=macfb:vidtest` | macfb's experimental palette code for the LC and Color Classic |
-| `console=ttyS0,9600`, `,19200`, `,38400`, `,57600`, `,115200` | another serial console speed; `console=ttyS0` may also be left out |
+| `console=ttyS0,38400` | the serial console at 38400, the speed of the ttyS0 login; `console=ttyS0` may also be left out. Other speeds count as a change |
 | `copland.safe` | safe mode: the text console and its login only, no desktop and no Mac |
 
 Everything else counts as a change, and so do these words with other
-values, quotes, a repeated word or the recorded words in another order.
+values, quotes, a recorded word repeated or the recorded words in another order.
 rcS prints the diagnostic words it accepted (`rcS: diagnostic words on
 the command line (trusted): ...`), and `boot-cmdline` shows them later.
 If the boot is untrusted anyway, the screen and the serial port show the

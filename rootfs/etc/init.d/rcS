@@ -44,7 +44,7 @@ mkdir -p -m 0755 /run/macbox && chown 0:0 /run/macbox && chmod 0755 /run/macbox
 # prefs is not trusted: no automatic login, no "rootshell", no macbox until
 # an administrator accepts the new line (docs/accounts.md, "Boot volume").
 # A few diagnostic words that testers type into Penguin's prefs (the card
-# report, pseudo-DMA off, macfb's vidtest, the serial speed, safe mode) do
+# report, pseudo-DMA off, macfb's vidtest, the serial console, safe mode) do
 # not count as a change: boot-cmdline check holds the list.
 if [ -f /etc/boot-cmdline ]; then
     want=$(tr -s ' \t\n' '   ' < /etc/boot-cmdline | sed 's/^ //; s/ $//')

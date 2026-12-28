@@ -19,7 +19,7 @@
 DIAGNOSTIC='nubus.populate_procfs=1 cardreport
 mac5380=-1,-1,-1,-1,-1,0
 video=macfb:vidtest
-console=ttyS0 console=ttyS0,9600 console=ttyS0,19200 console=ttyS0,38400 console=ttyS0,57600 console=ttyS0,115200
+console=ttyS0 console=ttyS0,38400
 copland.safe'
 
 # check EXPECTED RUNNING: the recorded words, in order, must equal the
