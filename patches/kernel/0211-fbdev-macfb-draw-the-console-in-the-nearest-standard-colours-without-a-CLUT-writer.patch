@@ -59,25 +59,23 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  
  #include <asm/setup.h>
  #include <asm/macintosh.h>
-@@ -140,6 +142,12 @@
+@@ -140,6 +142,12 @@ static int vidtest;
+ static int macfb_gray;
  static bool macfb_greys;	/* grey panel or macfb:gray */
  
- /*
++/*
 + * Pixel values for fbcon's 16 console colours on a frame buffer without
 + * a CLUT writer (STATIC_PSEUDOCOLOR), see macfb_console_colours().
 + */
 +static u8 macfb_console_map[16];
 +
-+/*
+ /*
   * Unlike the Valkyrie, the DAFB cannot set individual colormap
   * registers.  Therefore, we do what the MacOS driver does (no
-  * kidding!) and simply set them one by one until we hit the one we
-@@ -498,21 +506,195 @@
- 	}
- 
+@@ -501,19 +509,193 @@ static int macfb_setcolreg(unsigned regno, unsigned red, unsigned green,
  	return 0;
-+}
-+
+ }
+ 
 +/*
 + * The colours Mac OS most likely left in the DAC, by index: Apple's
 + * standard colour table for the depth (the 8-bit one is the 6x6x6 cube
@@ -131,9 +129,9 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
 +			rgb[0] = rgb[1] = rgb[2] = 0;
 +		}
 +	}
- }
- 
- /*
++}
++
++/*
 + * fbcon draws with its colour numbers as pixel values and loads its
 + * palette through fb_set_cmap(). Without a CLUT writer that load cannot
 + * reach the DAC, so the text came out in whatever Mac OS has at those
@@ -239,7 +237,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
 +	cfb_imageblit(info, &img);
 +}
 +
-+/*
+ /*
   * Same as the fb_setcolreg loop in fb_set_cmap(), except that a frame
   * buffer without a CLUT writer (visual STATIC_PSEUDOCOLOR, see
   * macfb_init) fails with -EINVAL. Before, FBIOPUTCMAP returned 0 and
@@ -269,7 +267,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  
  	for (i = 0; i < cmap->len; i++)
  		if (macfb_setcolreg(cmap->start + i, cmap->red[i],
-@@ -539,7 +721,11 @@
+@@ -540,7 +722,11 @@ void macfb_poweroff(void)
  	    info->var.xres < r.width || info->var.yres < r.height)
  		return;
  
@@ -282,7 +280,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  	if (info->var.bits_per_pixel <= 8) {
  		ink = (1U << info->var.bits_per_pixel) - 1;
  	} else {
-@@ -552,7 +738,7 @@
+@@ -553,7 +739,7 @@ void macfb_poweroff(void)
  	r.dy = (info->var.yres - r.height) / 2;
  	for (i = 0; i < 4; i++) {
  		r.color = i % 2 ? 0 : ink;
@@ -291,7 +289,7 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  		r.dx += 2;
  		r.dy += 2;
  		r.width -= 4;
-@@ -563,14 +749,18 @@
+@@ -564,7 +750,7 @@ void macfb_poweroff(void)
  	glyph.dy = (info->var.yres - 16) / 2;
  	for (i = 0; text[i]; i++, glyph.dx += 8) {
  		glyph.data = font_vga_8x16.data + 16 * text[i];
@@ -300,19 +298,18 @@ diff --git a/drivers/video/fbdev/macfb.c b/drivers/video/fbdev/macfb.c
  	}
  #endif
  }
- 
+@@ -628,7 +814,9 @@ static int macfb_mmap(struct fb_info *info, struct vm_area_struct *vma)
  static const struct fb_ops macfb_ops = {
  	.owner		= THIS_MODULE,
--	FB_DEFAULT_IOMEM_OPS,
-+	__FB_DEFAULT_IOMEM_OPS_RDWR,
+ 	__FB_DEFAULT_IOMEM_OPS_RDWR,
+-	__FB_DEFAULT_IOMEM_OPS_DRAW,
 +	.fb_fillrect	= macfb_fillrect,
 +	.fb_copyarea	= cfb_copyarea,
 +	.fb_imageblit	= macfb_imageblit,
-+	__FB_DEFAULT_IOMEM_OPS_MMAP,
+ 	.fb_mmap	= macfb_mmap,
  	.fb_setcolreg	= macfb_setcolreg,
  	.fb_setcmap	= macfb_setcmap,
- };
-@@ -1117,6 +1307,17 @@
+@@ -1176,6 +1364,17 @@ static int __init macfb_init(void)
  	fb_info.fix		= macfb_fix;
  	fb_info.pseudo_palette	= pseudo_palette;
  
