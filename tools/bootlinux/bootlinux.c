@@ -96,14 +96,28 @@ int main(void)
             LaunchParamBlockRec lp;
 #ifdef REQUIRE_32BIT
             /* In 24-bit mode Penguin may mistake NuBus mappings for
-             * memory on Macs with more than 8 MB installed. Stay in
-             * Finder so this very startup disk can be configured. */
+             * memory on Macs with more than 8 MB installed, and the extra
+             * memory chunks then overwrite the kernel command line in its
+             * bootinfo: Linux gets an empty line with no root= and stops
+             * before /init or rcS could explain (the disk boots without a
+             * ramdisk; docs/se30-boot.md, "16 MB with mac_ram="). Stay in
+             * Finder so this very startup disk can be configured. Like the
+             * installer's check (tools/installer/core.c), tell a Mac that
+             * only has 32-bit addressing switched off from one whose ROM
+             * needs MODE32. */
             long addressing = 0;
-            if (Gestalt(gestaltAddressingModeAttr, &addressing) != noErr ||
-                !(addressing & (1L << gestalt32BitAddressing))) {
-                complain("Copland needs 32-bit addressing. On a stock IIcx, "
-                         "install MODE32 7.5 on this startup disk. Turn on "
-                         "32-bit addressing in the Memory control panel and restart.", 0);
+            if (Gestalt(gestaltAddressingModeAttr, &addressing) != noErr)
+                addressing = 0;
+            if (!(addressing & (1L << gestalt32BitAddressing))) {
+                if (addressing & (1L << gestalt32BitCapable))
+                    complain("Copland needs 32-bit addressing. Turn it on in "
+                             "the Memory control panel and restart.", 0);
+                else
+                    complain("Copland needs 32-bit addressing. On an SE/30, "
+                             "II, IIx or IIcx, install MODE32 7.5 on this "
+                             "startup disk, turn on 32-bit addressing in the "
+                             "Memory control panel and restart. Do not start "
+                             "Penguin by hand in 24-bit mode.", 0);
                 break;
             }
 #endif
