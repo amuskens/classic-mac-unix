@@ -278,6 +278,56 @@ so it is the part that leaves room for the initramfs to grow. Disk-root boots lo
 branch's bench disk booted to the shell from ext2 at 16 MB in QEMU
 without any initrd line in the log.
 
+## Fixed: 32 MB q800 stopped unpacking the initramfs with "write error"
+
+By late December 2026 every `-kernel -initrd` boot at 32 MB without
+`root=` (`scripts/run-qemu.sh`, `scripts/qemu-test.py --ram 32`) stopped
+with `Initramfs unpacking failed: write error` and came up without
+`/sbin/init`, always at the same file. The test above used the bench
+kernel, whose built-in `root=` makes the rootfs ramfs. Without `root=`
+the kernel makes it tmpfs, and tmpfs caps itself at half of the RAM
+managed when it is mounted, with the initrd still reserved: 19592K on a
+32 MB q800 with main's 8.6 MB initramfs, so a 9.6 MB cap. The files need
+17.0 MB on tmpfs (`Shmem` after boot; short symlinks live in the inode
+there and take no page), so the write past the cap got ENOSPC. It was not
+a shortage of RAM: the failure point did not move between boots, and
+`initramfs_options=size=50%` reproduces it on the fixed kernel.
+
+Fix: patches/kernel/0216 mounts the rootfs of Mac kernels with
+`size=100%` unless `initramfs_options=` is given. That is 100% of the RAM
+managed at mount, so the initrd pages freed after the unpack (8.4 MB
+here) stay outside the cap, and a runaway writer to `/` still gets ENOSPC
+first. ramfs ignores the option, so `root=` boots are unchanged, and
+disk-root boots on real Macs load no initrd.
+
+`build-in-container.sh` now prints the initramfs's file pages and the
+estimated 32 MB cap (32768K, less the compressed initrd, less about 4765K
+for the kernel and its tables), and warns when the files come within
+1 MB of it:
+
+    initramfs: 8411 KB compressed, 16964 KB of file pages unpacked, rootfs cap at 32 MB about 19592 KB
+
+Tested in QEMU q800 only, with `scripts/qemu-test.py` (no `root=`):
+
+| kernel and initramfs | 28 MB | 32 MB | 64 MB |
+|---|---|---|---|
+| main (no 0216), 8.6 MB initramfs | | write error 2 of 2 | boots |
+| main, developer probes left out (7.2 MB) | | write error 5 of 5 | |
+| 0216 at `size=90%` | write error | boots 6 of 6 | boots |
+| 0216 at `size=90%`, `initramfs_options=size=50%` | | write error | |
+| 0216 (`size=100%`) | | boots 3 of 3 | boots |
+
+At 32 MB the booted system had 7.6 MB free (`MemFree`) and no OOM kill
+in `dmesg`. 28 MB still fails on the cap: 15548K managed is less than the
+files, even at 100%. Not run on a real Mac: real Macs boot
+from disk and unpack no initramfs, and the rescue ramdisk on Linux Boot
+needs more RAM than the 8 to 20 MB Macs have, with or without this fix.
+
+Room left: the files leave about 2.6 MB under the cap at 32 MB. The
+developer probes built from `macbox/*.c` (fbprobe, futextest,
+mountgrant-probe, personality_test, speedprobe: 2.9 MB unpacked, 1.4 MB
+compressed) are the largest things in the initramfs that no boot needs.
+
 ## Kernel BUG in tmpfs directories on the Quadra profile
 
 Seen on a Quadra 610 at 17111 s of uptime (kernel 6.18.68 #31,

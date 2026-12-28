@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Mon, 28 Dec 2026 16:00:00 +0100
+Subject: [PATCH] fs: mac: let the tmpfs rootfs of an initramfs boot use all
+ managed RAM
+
+Without root= on the command line init_rootfs() makes the rootfs tmpfs,
+and tmpfs sizes itself at half of totalram_pages() when it is mounted.
+That is before the initrd is freed: a 32 MB QEMU q800 with the 8.6 MB
+initramfs has 19592K managed, so the rootfs stops at about 9.6 MB. The
+initramfs unpacks to 17.0 MB on tmpfs (Shmem after boot), and every
+32 MB boot stopped at the same file with "Initramfs unpacking failed:
+write error" (ENOSPC) and came up without /sbin/init. Patch 0175 was
+tested with root= built in, where the rootfs is ramfs and has no limit,
+so it did not show this.
+
+On Mac kernels mount the rootfs with "size=100%" unless
+initramfs_options= is given: 19.1 MB at 32 MB. The percentage is of the
+RAM managed at mount, without the initrd, so once the initrd is freed
+its pages (8.4 MB here) stay outside the cap and a runaway writer to /
+still gets ENOSPC before it takes the last pages. 90% would leave the
+current initramfs 0.6 MB of room at 32 MB. ramfs ignores the option, so
+root= boots are unchanged, and disk-root boots on real Macs load no
+initrd.
+---
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -74,6 +74,19 @@
+ }
+ 
+ __setup("initramfs_options=", initramfs_options_setup);
++
++/*
++ * Mac kernels: without root= the rootfs is tmpfs, whose default size is
++ * half of the RAM managed when it is mounted, with the initrd still
++ * reserved.  On a 32 MB Mac that is about 9.6 MB, less than the
++ * initramfs unpacks to, and the unpack stops with ENOSPC ("write error").
++ * Let it use all of that: the whole system lives there, and the initrd
++ * pages freed after the unpack stay outside the cap, so a runaway writer
++ * still gets ENOSPC before it takes the last pages.  initramfs_options=
++ * still overrides it, and ramfs (root= given) ignores it.  Writable: the
++ * tmpfs option parser cuts the string in place.
++ */
++static char __initdata rootfs_mac_options[] = "size=100%";
+ 
+ static u64 event;
+ static DEFINE_XARRAY_FLAGS(mnt_id_xa, XA_FLAGS_ALLOC);
+@@ -6141,8 +6154,11 @@
+ 	struct vfsmount *mnt;
+ 	struct mount *m;
+ 	struct path root;
++	char *options = initramfs_options;
+ 
+-	mnt = vfs_kern_mount(&rootfs_fs_type, 0, "rootfs", initramfs_options);
++	if (IS_ENABLED(CONFIG_MAC) && !options)
++		options = rootfs_mac_options;
++	mnt = vfs_kern_mount(&rootfs_fs_type, 0, "rootfs", options);
+ 	if (IS_ERR(mnt))
+ 		panic("Can't create rootfs");
+ 
