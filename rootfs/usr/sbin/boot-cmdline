@@ -1,20 +1,70 @@
 #!/bin/sh
-# boot-cmdline [show|accept]: the kernel command line this system expects
-# (/etc/boot-cmdline, written by scripts/make-hda.sh). rcS compares it with
-# /proc/cmdline at every boot (docs/accounts.md, "Boot volume").
+# boot-cmdline [show|check|accept]: the kernel command line this system
+# expects (/etc/boot-cmdline, written by scripts/make-hda.sh). rcS compares
+# it with /proc/cmdline at every boot (docs/accounts.md, "Boot volume").
 #   boot-cmdline          show both
+#   boot-cmdline check [EXPECTED RUNNING]
+#                         exit 0 if RUNNING (default /proc/cmdline) is the
+#                         EXPECTED line (default /etc/boot-cmdline) with at
+#                         most the diagnostic words below added or taken
+#                         away; print those words. Exit 1 otherwise.
 #   doas boot-cmdline accept   make the running command line the expected one
+#
+# The diagnostic words testers are asked to type into Penguin's prefs
+# (docs/cards-runbook.md). They only report, slow something down or turn
+# something off; none of them changes what runs as root, the root file
+# system or the Mac's privileges. Everything else that differs (init=,
+# rdinit=, root=, rootshell, lsm=, MACBOX_*=, quotes, a new order of the
+# recorded words...) still makes the boot untrusted. Keep this list short.
+DIAGNOSTIC='nubus.populate_procfs=1 cardreport
+mac5380=-1,-1,-1,-1,-1,0
+video=macfb:vidtest
+console=ttyS0 console=ttyS0,38400
+copland.grays copland.colors
+copland.safe'
+
+# check EXPECTED RUNNING: the recorded words, in order, must equal the
+# running words, in order, once every diagnostic word is left out of both.
+check() {
+    awk -v diag="$DIAGNOSTIC" '
+        BEGIN { n = split(diag, d, /[ \n]+/); for (i = 1; i <= n; i++) ok[d[i]] = 1 }
+        FILENAME == ARGV[1] { for (i = 1; i <= NF; i++) want[++nw] = $i; if (index($0, "\"")) wq = 1; next }
+        { for (i = 1; i <= NF; i++) have[++nh] = $i; if (index($0, "\"")) hq = 1 }
+        END {
+            same = (nw == nh)
+            for (i = 1; same && i <= nw; i++) same = (want[i] == have[i])
+            if (same) exit 0
+            # A quote can join words into one value: no diagnostics then.
+            if (wq || hq) exit 1
+            a = 0; b = 0
+            for (i = 1; i <= nw; i++) if (!(want[i] in ok)) w[++a] = want[i]; else inw[want[i]] = 1
+            for (i = 1; i <= nh; i++) if (!(have[i] in ok)) h[++b] = have[i]; else inh[have[i]] = 1
+            if (a != b) exit 1
+            for (i = 1; i <= a; i++) if (w[i] != h[i]) exit 1
+            for (i = 1; i <= nh; i++) { x = have[i]; if ((x in inh) && !(x in inw) && !(x in seen)) { added = added " +" x; seen[x] = 1 } }
+            for (i = 1; i <= nw; i++) { x = want[i]; if ((x in inw) && !(x in inh) && !(x in seen)) { taken = taken " -" x; seen[x] = 1 } }
+            print substr(added taken, 2)
+            exit 0
+        }' "$1" "$2"
+}
+
 case ${1:-show} in
 show)
     echo "expected: $(cat /etc/boot-cmdline 2>/dev/null || echo '(none: not a disk boot)')"
     echo "running:  $(cat /proc/cmdline)"
-    [ -e /run/cmdline-untrusted ] && echo "differs: automatic login, rootshell and the Mac are off for this boot"
+    if [ -e /run/cmdline-untrusted ]; then
+        echo "differs: automatic login, rootshell and the Mac are off for this boot"
+    elif [ -f /etc/boot-cmdline ] && words=$(check /etc/boot-cmdline /proc/cmdline) && [ -n "$words" ]; then
+        echo "diagnostic words (trusted): $words"
+    fi
     exit 0;;
+check)
+    check "${2:-/etc/boot-cmdline}" "${3:-/proc/cmdline}";;
 accept)
     [ "$(id -u)" = 0 ] || { echo "boot-cmdline: run it with doas" >&2; exit 1; }
     [ -f /etc/boot-cmdline ] || { echo "boot-cmdline: not a disk boot" >&2; exit 1; }
     cat /proc/cmdline > /etc/boot-cmdline.new && mv /etc/boot-cmdline.new /etc/boot-cmdline &&
         echo "boot-cmdline: accepted; restart to use it";;
 *)
-    echo "usage: boot-cmdline [show|accept]" >&2; exit 2;;
+    echo "usage: boot-cmdline [show|check|accept]" >&2; exit 2;;
 esac
