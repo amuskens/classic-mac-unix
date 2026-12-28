@@ -367,6 +367,11 @@ starts cold:
 
     CLASSIC_FIREWIRE=/path/disk.img classic tcg-hd
 
+`CLASSIC_FIREWIRE_BUS=auto` gives it the first device on this Mac's own
+FireWire bus instead (`/dev/fw1` that one; root must first
+`chown mac /dev/fw1`). `CLASSIC_FIREWIRE_DELAY` is the reserve of audio on
+the way to the device in ms, 6 unless given.
+
 `CLASSIC_FIREWIRE_WRITABLE=on` lets the Mac write to it. The saved states
 cannot take the card. No PowerPC build has been made with it yet: the
 sysroot was not in the build volume on 24 December 2026.

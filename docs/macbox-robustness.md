@@ -96,6 +96,10 @@ So:
   - macfb reports "800x600x24, linelength=3328", which is 32-bit xRGB
     pixels, the Mac's own 32-bit layout. macbox logs "24 bpp, 3328
     bytes/row" and offers VDEPTH_32BIT.
+  - Since `fb_map.h`, full-screen macbox draws such a screen as 32 bpp
+    (rows of at least four bytes a pixel), as desk does. It therefore also
+    offers the shadow depths below it (1 to 8 bits, video_shadow.cpp), and
+    the Linux Terminal's question box draws 4-byte pixels there.
   - Plain system753.dsk comes up in grays (out/d24/s1.png, grey Apple logo).
   - A copy patched by `mac-display-colors.py --colors` comes up in colour
     (out/d24c/s1.png). The Apple logo colours are 00bb00 ffff00 ff6600

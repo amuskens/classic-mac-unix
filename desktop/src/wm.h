@@ -119,7 +119,26 @@ extern Surface *wm_screen;
 /* A tagged direct pixel is covered by the cursor/outline when its
  * indexed companion changes from WM_DIRECT to black or white. */
 #define WM_DIRECT 254
+/* The colour of each WM_DIRECT pixel of a 16, 24 or 32 bpp screen
+ * (wm_truecolor is its depth, 0 on indexed screens). wm.c allocates the
+ * plane when the first direct-colour window draws and frees it when the
+ * last one goes: 0x8000 | RGB555 in wm_rgb16 at 16 bpp, 0x1000000 | RGB
+ * in wm_rgb at 24 and 32. 0 is no colour. */
+extern int wm_truecolor;
 extern uint32_t *wm_rgb;
+extern uint16_t *wm_rgb16;
+static inline uint32_t wm_rgb555_to_rgb(unsigned c)
+{
+	uint32_t v = ((c & 0x7c00) << 9) | ((c & 0x3e0) << 6) | ((c & 31) << 3);
+	return v | ((v >> 5) & 0x070707);
+}
+/* 0, or 0x1000000 | RGB, whichever plane holds it. */
+static inline uint32_t wm_direct_rgb(size_t pos)
+{
+	if (wm_rgb) return wm_rgb[pos];
+	if (wm_rgb16 && wm_rgb16[pos]) return 0x1000000 | wm_rgb555_to_rgb(wm_rgb16[pos]);
+	return 0;
+}
 extern int wm_ptr_x, wm_ptr_y;
 
 /* DOCK_OFF: no Dock at all; launches show the progress dialog. */

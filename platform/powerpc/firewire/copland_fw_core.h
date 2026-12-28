@@ -28,6 +28,10 @@ CoplandFw *copland_fw_new(int (*memory)(void *, uint32_t, void *, size_t, int),
                           uint64_t (*clock_ns)(void *), void *opaque);
 void copland_fw_free(CoplandFw *fw);
 int copland_fw_open_disk(CoplandFw *fw, const char *path, int writable);
+/* a device on this computer's own FireWire bus: /dev/fwN, or "auto" */
+void copland_fw_open_bus(CoplandFw *fw, const char *path, unsigned delay_ms);
+/* a stand-in for an audio interface, to test with */
+void copland_fw_test_audio(CoplandFw *fw);
 void copland_fw_reset(CoplandFw *fw);
 uint32_t copland_fw_read(CoplandFw *fw, uint32_t offset);
 void copland_fw_write(CoplandFw *fw, uint32_t offset, uint32_t value);

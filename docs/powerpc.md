@@ -71,7 +71,7 @@ shutdown. The kernel can see the Mac's own disks; see [Drivers](#drivers).
    the disc and hold **C** while starting up. Release it at the GRUB menu.
 3. Let the six-second countdown start the desktop. Open Terminal and try
    `uname -a`. Use the desktop shutdown command to finish.
-4. For troubleshooting, select the second menu entry for a local root
+4. For troubleshooting, select the last menu entry for a local root
    shell. Try `cat /proc/cpuinfo`, `cat /proc/fb`, `dmesg | tail` and
    `poweroff`. Photograph boot messages if the machine stops.
 
@@ -96,6 +96,12 @@ system has no modules. The list is the second half of
 | Graphics | Rage, Rage 128, Radeon, GeForce, Voodoo and Matrox, off unless chosen |
 | PowerBook and power | fans and temperature, CPU speed, battery, backlight, trackpad, CardBus, media bay |
 | Other | USB 2.0, FireWire, Bluetooth, USB serial and printers |
+
+**FireWire devices.** `fw-probe` in the root shell of the diagnostic entry
+lists what is plugged in, and for a Digi 002 or 003 a few of its registers.
+It writes nothing to a device. Passing such a device on to Mac OS 9 is
+described in
+[platform/powerpc/firewire](../platform/powerpc/firewire/README.md).
 
 **The Mac's own disks.** Nothing in the live system mounts a disk or writes
 to one, and only root can open them. The root shell on the diagnostic entry
