@@ -24,7 +24,7 @@ Checks per boot, from the serial console:
   untrusted: the banner, /run/cmdline-untrusted (seen as the login
              prompt on ttyS0, since rootshell is refused), no desk
 """
-import argparse, gzip, os, re, socket, stat, subprocess, sys, threading, time
+import argparse, gzip, os, re, socket, stat, subprocess, sys, tempfile, threading, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", default="out/trusted-cmdline")
@@ -88,7 +88,9 @@ def step(name, ok, detail=""):
 def boot(tag, line):
     d = f"{OUT}/{tag}"
     os.makedirs(d, exist_ok=True)
-    ser, log = f"{d}/ser.sock", f"{d}/serial.log"
+    # A Unix socket path must fit in 104 bytes on macOS (sun_path), which a
+    # deep worktree's out/ can exceed: keep the socket in a short temp dir.
+    ser, log = os.path.join(tempfile.mkdtemp(prefix="tcq"), "ser.sock"), f"{d}/serial.log"
     for p in (ser, log):
         if os.path.exists(p): os.unlink(p)
     drives = []
@@ -108,6 +110,9 @@ def boot(tag, line):
         try:
             sk = socket.socket(socket.AF_UNIX); sk.connect(ser); break
         except OSError: sk = None; time.sleep(0.2)
+    if sk is None:
+        q.kill(); q.wait()
+        sys.exit(f"{tag}: cannot connect to QEMU's serial socket {ser}")
     def drain():
         while True:
             try:
