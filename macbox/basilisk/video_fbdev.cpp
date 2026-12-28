@@ -44,6 +44,7 @@ using std::vector;
 #include "snapshot_screen.h"
 #include "user_macbox.h"
 #include "video_shadow.h"
+#include "fb_map.h"
 
 static bool offscreen = false;
 static uint8 *off_screen;
@@ -72,7 +73,7 @@ static void offscreen_shot(void)
 static int fb_fd = -1;
 static uint8 *fb_base;
 static size_t fb_map_len;
-static size_t fb_slack;		// --headless cold boot: mapped after the screen
+static size_t fb_slack;		// spare room mapped after the screen (fb_map.h)
 static struct fb_var_screeninfo fb_var;
 static struct fb_fix_screeninfo fb_fix;
 static int tty_fd = -1;
@@ -416,14 +417,15 @@ bool VideoInit(bool classic)
 		fprintf(stderr, "macbox: restore: frame buffer layout differs from the snapshot's\n");
 		return false;
 	}
-	fb_base = (uint8 *)mmap(fixed ? (void *)(fix_addr & ~4095) : NULL, fb_map_len, PROT_READ | PROT_WRITE,
-	                        MAP_SHARED | (fixed ? MAP_FIXED : 0), fb_fd, 0);
+	// with spare room after it: Mac OS writes past the end of the screen
+	fb_base = (uint8 *)fb_map_slack(fb_fd, fb_map_len, 65536, fixed ? (void *)(uintptr)(fix_addr & ~4095) : NULL,
+	                                &fb_slack);
 	if (fb_base == MAP_FAILED) { perror("macbox: fb mmap"); return false; }
 	}
 	uint8 *screen = fb_base + (fb_fix.smem_start & 4095);
 
-	int bpp = fb_var.bits_per_pixel;
-	if (bpp == 16 && fb_var.green.length == 5) bpp = 15;
+	// (a 24 bpp screen with 4-byte pixels is Millions: 32)
+	int bpp = fb_draw_bpp(fb_var.bits_per_pixel, fb_var.green.length, fb_fix.line_length, fb_var.xres);
 	video_mode mode;
 	mode.x = fb_var.xres;
 	mode.y = fb_var.yres;
@@ -433,8 +435,11 @@ bool VideoInit(bool classic)
 	mode.user_data = 0;
 	vector<video_mode> modes;
 	modes.push_back(mode);		// (the first mode: snapshots save its index)
-	printf("macbox: screen %dx%d, %d bpp, %d bytes/row, at 0x%08x (%.16s)\n",
-	       mode.x, mode.y, bpp, mode.bytes_per_row, (unsigned)Host2MacAddr(screen), fb_fix.id);
+	printf("macbox: screen %dx%d, %d bpp, %d bytes/row, at 0x%08x (%.16s), %u KB spare after it\n",
+	       mode.x, mode.y, bpp, mode.bytes_per_row, (unsigned)Host2MacAddr(screen), fb_fix.id,
+	       (unsigned)(fb_slack >> 10));
+	if (fb_var.bits_per_pixel == 24 && bpp == 32)
+		printf("macbox: the frame buffer reports %d bpp: drawn as %d bpp\n", fb_var.bits_per_pixel, bpp);
 	// (palette loading is still tried on a card that only probably has none)
 	bool clut_doubtful = false;
 	if (fb_fix.visual == FB_VISUAL_STATIC_PSEUDOCOLOR) {
@@ -454,7 +459,8 @@ bool VideoInit(bool classic)
 	// as before.
 	if ((bpp == 8 && !fb_no_clut && !clut_doubtful && fb_fix.visual == FB_VISUAL_PSEUDOCOLOR) ||
 	    bpp == 15 || bpp == 16 || bpp == 32) {
-		shadow_surface surface = { screen, fb_fix.line_length, fb_var.xres, fb_var.yres, fb_var.bits_per_pixel };
+		shadow_surface surface = { screen, fb_fix.line_length, fb_var.xres, fb_var.yres,
+		                           (uint32)(bpp == 15 ? 16 : bpp) };
 		ShadowInit(surface, mode, modes, NULL);
 	}
 

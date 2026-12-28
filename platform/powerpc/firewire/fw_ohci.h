@@ -2,9 +2,9 @@
  *  fw_ohci.h - an OHCI 1394 (FireWire) controller for the PowerPC Mac
  *
  *  The registers, the PHY, bus resets with their self-ID packets, and the
- *  four asynchronous DMA contexts, written from the 1394 Open Host
- *  Controller Interface specification 1.1 and IEEE 1394a. The isochronous
- *  contexts have registers but move no data.
+ *  four asynchronous and eight isochronous DMA contexts, written from the
+ *  1394 Open Host Controller Interface specification 1.1 and IEEE 1394a.
+ *  Isochronous reception has no dual-buffer mode.
  *
  *  It shows itself as a plain PCI card (Texas Instruments TSB12LV26), so
  *  that Mac OS 9's driver, which matches any controller of PCI class
@@ -33,6 +33,9 @@ struct FwContext {
 	uint32_t command_ptr;
 	uint32_t last;          // descriptor whose branch is read again on wake; 0: none
 	uint32_t match;         // isochronous receive only
+	// Isochronous only; `last` is then the address of the pointer itself
+	uint32_t used;          // buffer fill: bytes in the current buffer
+	uint64_t start;         // nothing happens up to and including this cycle
 };
 
 class FwOhci : public FwHost {
@@ -63,7 +66,8 @@ public:
 
 	struct Stats {
 		uint32_t bus_resets, requests, responses, no_node, to_host, to_host_physical,
-		         dropped, dma_errors, unknown_tcode, iso_starts;
+		         dropped, dma_errors, unknown_tcode, iso_starts,
+		         iso_sent, iso_received, iso_dropped, iso_lost_cycles;
 	};
 
 private:
@@ -89,6 +93,8 @@ private:
 	bool read_pending_;
 	uint64_t read_since_ns_;
 	uint64_t cycle_base_ns_, last_seconds_;
+	uint64_t iso_cycle_;        // the last bus cycle that was carried out
+	uint64_t listening_;        // what the device was last told of the Mac's channels
 	FwContext as_[4], it_[N_IT], ir_[N_IR];
 
 public:
@@ -102,7 +108,7 @@ private:
 	void SoftReset();
 	void UpdateIrq();
 	void Raise(uint32_t bits) { int_event_ |= bits; UpdateIrq(); }
-	void Unrecoverable(FwContext &c);
+	void Unrecoverable(FwContext &c, unsigned event = 6 /* evt_descriptor_read */);
 	uint32_t CycleTimer();
 	uint8_t PhyRead(unsigned reg);
 	void PhyWrite(unsigned reg, uint8_t v);
@@ -117,6 +123,20 @@ private:
 	unsigned Send(unsigned which, const uint32_t *h, unsigned nh, uint8_t *data, unsigned len);
 	bool Receive(unsigned which, const uint32_t *h, unsigned nh, const void *data, unsigned len, unsigned event);
 	uint32_t Room(const FwContext &c);
+
+	uint64_t CycleCount();
+	void IsoSet(FwContext &c, uint32_t v, uint32_t match_enable);
+	void IsoClear(FwContext &c, uint32_t v, uint32_t match_enable, uint32_t &events, unsigned n);
+	void Listen();
+	void RunCycles();
+	bool Cycle(uint64_t cycle, bool lost);
+	bool Due(FwContext &c, uint32_t match_enable, uint32_t match, uint64_t cycle);
+	bool Follow(FwContext &c, uint32_t pointer);
+	void IsoSkip(unsigned n);
+	void IsoTransmit(unsigned n, uint32_t timer);
+	void IsoArrived(uint64_t cycle, uint32_t timer, const FwIsoPacket &p);
+	void IsoPacketPerBuffer(unsigned n, uint32_t stamp, const FwIsoPacket &p);
+	void IsoBufferFill(unsigned n, uint32_t stamp, const FwIsoPacket &p);
 };
 
 #endif

@@ -83,6 +83,15 @@ static void sound_init(void)
 		quadra_pcm = open("/dev/quadra-pcm", O_WRONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
 }
 
+/* Nothing plays the clients' sound: no /dev/quadra-pcm (patch 0082 drives
+ * only the Quadra 610 and 800, so every 68030 is silent) and no audio
+ * bridge (copland-audio). DESK_WELCOME tells clients, so that MacBox does
+ * not run the Mac Sound Manager's mixer for blocks that are thrown away. */
+static int sound_no_output(void)
+{
+	return quadra_pcm < 0 && !sound.enabled;
+}
+
 static void sound_disconnect(uint32_t now)
 {
 	if (sound.fd >= 0) close(sound.fd);

@@ -307,10 +307,28 @@ static void check_prefill(Client *a, Client *b)
 	puts("PASS: prefill, early mixer run and sound hold");
 }
 
+/* What DESK_WELCOME tells clients about sound output (sound_no_output). */
+static void check_no_output(void)
+{
+	int saved_pcm = quadra_pcm, saved_enabled = sound.enabled;
+	quadra_pcm = -1;
+	sound.enabled = 0;
+	assert(sound_no_output());	/* a 68030: no Quadra speaker, no bridge */
+	quadra_pcm = 7;
+	assert(!sound_no_output());	/* Quadra 610/800 speaker */
+	quadra_pcm = -1;
+	sound.enabled = 1;
+	assert(!sound_no_output());	/* copland-audio bridge (QEMU) */
+	quadra_pcm = saved_pcm;
+	sound.enabled = saved_enabled;
+	puts("PASS: no sound output reported only without a speaker and a bridge");
+}
+
 int main(void)
 {
 	int fd[2];
 	Client a = {.pid = 1, .verified_mac = 1}, b = {.pid = 2, .verified_mac = 1};
+	check_no_output();
 	clients[0] = &a;
 	clients[1] = &b;
 	front.cl = &a;

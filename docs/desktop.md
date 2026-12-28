@@ -75,8 +75,11 @@ more room. The consequences:
   LC II's RAM, and copying it costs about as much as drawing. The desktop
   draws straight into the frame buffer, each pixel once (section 3).
 * **Indexed native controls** use one palette. Compact Macs can dither to
-  one bit. Direct-color DAFB screens retain a parallel RGB plane for Mac
-  windows, so the desktop palette does not limit QuickDraw colors.
+  one bit. Direct-color screens retain a parallel RGB plane for Mac
+  windows, so the desktop palette does not limit QuickDraw colors. It
+  exists only while a Thousands or Millions Mac window does, at 2 bytes a
+  pixel on a 16-bit screen (RGB555 as the Mac drew it) and 4 on a 24 or
+  32-bit one: 3.8 MB at 1152x870 in Millions, none with no such Mac.
 * **No floating point.** Everything is integer: clock hands use a 60-entry
   sine table.
 * **Idle costs nothing.** A blocked `poll()` and no timers unless a window
@@ -1638,6 +1641,13 @@ version and driver compatible with the Mac. Raw MacBox volumes, CDs,
 multiple bootable partitions on a target and HFS+ are outside this check.
 Refresh repeats the checks on devices Linux has already discovered.
 
+On a Duo in a Duo Dock or MiniDock whose SCSI port is a chip in the dock,
+Linux registers the dock bus first, so the built-in bus is not `host0`.
+The panel finds the built-in bus by its platform name (`mac_scsi.0`)
+and does not list disks on the dock bus. PRAM records only a SCSI ID, so
+a built-in disk whose ID a dock disk also uses is not listed either.
+This was tested only against a fake sysfs tree, not on a docked Duo.
+
 Install the matching kernel with `CONFIG_NVRAM=y` and the desktop image.
 Only the active administrator's helper opens `/dev/nvram`. It rechecks the
 target and old preference, writes the four-byte startup record at 0x78,
@@ -1905,6 +1915,53 @@ again afterwards. In one of four runs, the second revoke went past
 desk's 300 ms limit. Its window still updated after it went back to the
 desktop. On the 68040 the frame buffer mapping is uncached, so the
 Quadra's gain is still to be measured.
+
+##### The console Mac full screen at 1 bit (not working yet)
+
+Round 5 of the 68030 work (December 2026) tried to make direct drawing the
+normal way for the console Mac on a 1-bit screen such as the SE/30's. On
+main this never happens: the console Mac's window is 504×298 (the screen
+less the menu bar), Control-Command-F keeps that size, and a Space was
+granted only to a Mac with a close box, which the console Mac lacks. So
+desk never offers it the frame buffer.
+
+The branch `desktop/fullscreen-direct` (not merged) adds three changes:
+
+- `/etc/macbox/console-space` (boot word `macspace`) lets the console Mac
+  start full screen in a Space of its own (`/etc/macbox/no-console-space`
+  turns it off).
+- desk rests while a Mac draws directly: its next look is 5 s away, with no
+  1 s ceiling (off: `/etc/desk/no-direct-rest`).
+- desk tells a screen-sized Mac that it may draw directly at 1 bit
+  (`DESK_WINDOW` `direct_bits`), and macbox sets the screen to 1 bit at the
+  first Finder idle point (off: `/etc/macbox/no-direct-depth`). Without
+  this, the console Mac starts at its window's 8 bits, which never matches
+  the 1-bit frame buffer, so macbox refuses the offer (format).
+
+Speedometer 4.02 CPU, visible, in Snow (SE/30 model, 16 MB, model time):
+
+| Variant | Score |
+|---|---|
+| Window (today's default) | 0.224, 0.224, 0.224 |
+| Space, Mac at 8 bits, no direct drawing | 0.226, 0.224, 0.225 |
+| Space, Mac at 1 bit, direct drawing | no score: the screen froze (5 of 5 runs) |
+
+The Space by itself gains nothing measurable. With direct drawing, macbox
+logs `screen depth 1 bpp (shadow screen)`, `direct drawing on (1 bpp, 64
+bytes/row, 512x342, shadow screen, 1 times)` and `desktop grays at 1 bpp:
+SetDepth result 0`. The screen shows Speedometer's splash and then its
+registration notice, both drawn directly. After that the screen and the
+pointer never change again, and neither log says why. Either input stops
+reaching the Mac or the Mac stops drawing.
+
+Open questions, in order: whether desk's 5 s rest causes the freeze (a run
+with `/etc/desk/no-direct-rest` and desk's log kept on disk is prepared but
+not yet run); whether input still reaches macbox while it is frozen; and
+whether a change made since #87, when 1-bit direct drawing worked in Snow,
+breaks it together with `ShadowHold`: the tick-paced interrupt, the quiet
+input scan or the wait pace. Until this is fixed, do not combine
+`/etc/desk/direct-fb` with a console Mac set to 1 bit by hand in Monitors:
+it is likely to freeze the same way.
 
 #### Sound in a MacBox Space
 
