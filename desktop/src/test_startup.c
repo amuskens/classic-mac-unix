@@ -1,5 +1,7 @@
-/* Host tests of the Startup Disk media checks. Only anonymous files are used. */
+/* Host tests of the Startup Disk media checks. Only anonymous files and a
+ * fake sysfs tree in a temporary directory are used. */
 #include "startup_media.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,6 +187,111 @@ static void test_pram(int fd)
 	same_pram(fd, original, 256);
 }
 
+/* A fake sysfs laid out as Linux does it: class/scsi_host/hostN and
+ * block/sdX/device are links into devices/platform/BUS/hostN. */
+static char sysfs[PATH_MAX];
+
+static void run(const char *cmd)
+{
+	char line[PATH_MAX * 2];
+	snprintf(line, sizeof line, "cd '%s' && %s", sysfs, cmd);
+	CHECK(system(line) == 0);
+}
+
+static void reset(void)
+{
+	run("rm -rf class block devices && mkdir -p class/scsi_host block");
+}
+
+static void host(const char *bus, int n)
+{
+	char cmd[512];
+	snprintf(cmd, sizeof cmd, "mkdir -p devices/platform/%s/host%d/scsi_host/host%d && "
+	         "ln -s ../../devices/platform/%s/host%d/scsi_host/host%d class/scsi_host/host%d",
+	         bus, n, n, bus, n, n, n);
+	run(cmd);
+}
+
+static void disk(char drive, const char *bus, int n, int id, int lun)
+{
+	char cmd[512];
+	snprintf(cmd, sizeof cmd, "d=devices/platform/%s/host%d/target%d:0:%d/%d:0:%d:%d && "
+	         "mkdir -p $d/block/sd%c && ln -s ../$d/block/sd%c block/sd%c && "
+	         "ln -s ../.. $d/block/sd%c/device",
+	         bus, n, n, id, n, id, lun, drive, drive, drive, drive);
+	run(cmd);
+}
+
+static void test_bus(void)
+{
+	char drives[7];
+	int dock;
+	snprintf(sysfs, sizeof sysfs, "%s/startup-sysfs-XXXXXX",
+	         getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+	CHECK(mkdtemp(sysfs));
+
+	/* No SCSI host at all. */
+	reset();
+	CHECK(startup_bus(sysfs, &dock) == -1 && dock == -1);
+	CHECK(startup_drives(sysfs, drives) == -1);
+
+	/* A Quadra: one ESP bus. */
+	reset();
+	host("mac_esp.0", 0);
+	disk('a', "mac_esp.0", 0, 0, 0);
+	disk('b', "mac_esp.0", 0, 3, 0);
+	disk('c', "mac_esp.0", 0, 4, 1);
+	CHECK(startup_bus(sysfs, &dock) == 0 && dock == -1);
+	CHECK(startup_scsi_id(sysfs, 'a', 0) == 0 && startup_scsi_id(sysfs, 'b', 0) == 3);
+	CHECK(startup_scsi_id(sysfs, 'c', 0) == -1);
+	CHECK(startup_scsi_id(sysfs, 'a', 1) == -1);
+	CHECK(startup_drives(sysfs, drives) == 0);
+	CHECK(!memcmp(drives, "a\0\0b\0\0\0", 7));
+
+	/* A Quadra 950's second ESP bus, or any unknown bus, is refused. */
+	host("mac_esp.1", 1);
+	CHECK(startup_bus(sysfs, &dock) == -1);
+	CHECK(startup_drives(sysfs, drives) == -1);
+	reset();
+	host("mac_scsi.0", 0);
+	run("mkdir -p devices/virtual/host1/scsi_host/host1 && "
+	    "ln -s ../../devices/virtual/host1/scsi_host/host1 class/scsi_host/host1");
+	CHECK(startup_bus(sysfs, &dock) == -1);
+
+	/* An undocked Duo: the built-in 5380 is host0. */
+	reset();
+	host("mac_scsi.0", 0);
+	disk('a', "mac_scsi.0", 0, 0, 0);
+	CHECK(startup_bus(sysfs, &dock) == 0 && dock == -1);
+	CHECK(startup_drives(sysfs, drives) == 0 && drives[0] == 'a');
+
+	/* A docked Duo: the dock bus mac_scsi.1 registers first and takes
+	 * host0, so the built-in bus is host1. Dock disks are not offered,
+	 * and neither is a built-in disk whose ID a dock disk also uses. */
+	reset();
+	host("mac_scsi.1", 0);
+	host("mac_scsi.0", 1);
+	disk('a', "mac_scsi.1", 0, 3, 0);
+	disk('b', "mac_scsi.1", 0, 5, 0);
+	disk('c', "mac_scsi.0", 1, 0, 0);
+	disk('d', "mac_scsi.0", 1, 5, 0);
+	disk('e', "mac_scsi.0", 1, 6, 1);
+	CHECK(startup_bus(sysfs, &dock) == 1 && dock == 0);
+	CHECK(startup_scsi_id(sysfs, 'c', 1) == 0 && startup_scsi_id(sysfs, 'd', 1) == 5);
+	CHECK(startup_scsi_id(sysfs, 'a', 1) == -1 && startup_scsi_id(sysfs, 'c', 0) == -1);
+	CHECK(startup_scsi_id(sysfs, 'a', 0) == 3 && startup_scsi_id(sysfs, 'e', 1) == -1);
+	CHECK(startup_drives(sysfs, drives) == 1);
+	CHECK(!memcmp(drives, "c\0\0\0\0\0\0", 7));
+
+	/* Two dock buses are not a layout this code knows. */
+	host("mac_scsi.1", 2);
+	CHECK(startup_bus(sysfs, &dock) == -1);
+
+	char cmd[PATH_MAX + 16];
+	snprintf(cmd, sizeof cmd, "rm -rf '%s'", sysfs);
+	CHECK(system(cmd) == 0);
+}
+
 int main(void)
 {
 	FILE *file = tmpfile();
@@ -192,6 +299,7 @@ int main(void)
 	test_map(fileno(file));
 	test_pram(fileno(file));
 	CHECK(!fclose(file));
-	puts("Startup Disk map and PRAM tests passed");
+	test_bus();
+	puts("Startup Disk map, PRAM and bus tests passed");
 	return 0;
 }
