@@ -25,6 +25,7 @@ enum {
 enum { FW_LOCK_MASK_SWAP = 1, FW_LOCK_COMPARE_SWAP = 2, FW_LOCK_FETCH_ADD = 3 };
 
 #define FW_MAX_PAYLOAD  2048u               // S400
+#define FW_MAX_ISO      4096u               // isochronous, S400
 #define FW_CSR_BASE     0xfffff0000000ull   // initial register space
 #define FW_CONFIG_ROM   0xfffff0000400ull
 
@@ -44,6 +45,14 @@ public:
 	virtual int HostWrite(uint64_t offset, const void *buf, size_t len) = 0;
 };
 
+// One isochronous packet. Data is in bus order; len does not count padding.
+struct FwIsoPacket {
+	uint8_t channel, tag, sy;
+	uint8_t speed;          // 0: S100, 1: S200, 2: S400
+	uint16_t len;           // at most FW_MAX_ISO
+	const void *data;
+};
+
 class FwNode {
 public:
 	virtual ~FwNode() {}
@@ -58,6 +67,20 @@ public:
 	// Work that a write started. Called after the write has been acknowledged.
 	// Returns true if it did something.
 	virtual bool Poll(FwHost &host) { (void)host; return false; }
+
+	// Isochronous traffic. `cycle` is what the cycle timer reads at the
+	// start of the bus cycle (seconds, 8 kHz cycles, no ticks). Cycles come
+	// in order, a few at a time, somewhat later than they are due.
+	// IsoActive: the device sends, whether or not a context of the Mac runs.
+	virtual bool IsoActive() const { return false; }
+	virtual void IsoReceive(uint32_t cycle, const FwIsoPacket &p) { (void)cycle; (void)p; }
+	// The device's n-th packet of this cycle, its data put into buf
+	// (FW_MAX_ISO bytes) or left where p->data points; false: no more.
+	virtual bool IsoSend(uint32_t cycle, unsigned n, FwIsoPacket *p, void *buf)
+	{ (void)cycle; (void)n; (void)p; (void)buf; return false; }
+	// The channels the Mac's receive contexts are running for (bit n: channel
+	// n). Called at a tick when the set has changed, and after an Attach().
+	virtual void IsoListen(uint64_t channels) { (void)channels; }
 };
 
 static inline uint32_t fw_be32(const void *p)
