@@ -34,8 +34,10 @@ fi
 
 # 4. no 68k script, card, prefs file or doc asks for another ttyS0 speed.
 #    platform/powerpc is another machine and is checked only for 38400 too.
+#    test-boot-cmdline.sh names other speeds to check that they are refused.
 bad=$(git grep -n -I -E 'console=ttyS[01],[0-9]+' -- rootfs scripts tools docs \
-        platform config ':!tools/serial/check-speed.sh' |
+        platform config ':!tools/serial/check-speed.sh' \
+        ':!tools/accounts/test-boot-cmdline.sh' |
       grep -v -E 'console=ttyS[01],38400([^0-9]|$)')
 [ -z "$bad" ] && pass "every console=ttyS0,N says 38400" ||
     { fail "other console speeds:"; echo "$bad"; }
