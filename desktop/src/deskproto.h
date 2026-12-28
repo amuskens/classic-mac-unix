@@ -297,6 +297,8 @@ struct desk_welcome {
 	uint16_t menubar_h;
 	uint16_t screen_bits;	/* physical desktop, independent of Mac screen depth */
 	uint16_t screen_gray;	/* monochrome hardware or requested grayscale output */
+	uint16_t no_sound_out;	/* no speaker and no audio bridge: a Mac's sound is not heard
+				 * (zero from a desktop that predates the field) */
 };
 
 struct desk_new_window {
