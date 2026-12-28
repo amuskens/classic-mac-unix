@@ -1,6 +1,6 @@
 --- a/arch/powerpc/include/uapi/asm/kvm.h
 +++ b/arch/powerpc/include/uapi/asm/kvm.h
-@@ -635,6 +635,26 @@
+@@ -635,6 +635,28 @@
  #define KVM_REG_PPC_DEXCR	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xc6)
  #define KVM_REG_PPC_HASHKEYR	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xc7)
  #define KVM_REG_PPC_HASHPKEYR	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xc8)
@@ -19,6 +19,8 @@
 + */
 +#define KVM_REG_PPC_MAGIC_PAGE	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf00)
 +#define KVM_REG_PPC_MAGIC_PATCH0	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf01)
++#define KVM_REG_PPC_MAGIC_PATCH1	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf02)
++#define KVM_REG_PPC_MAGIC_PATCH2	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf03)
 +#define KVM_REG_PPC_MAGIC_PATCH3	(KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf04)
 +#define KVM_PPC_MAGIC_ENABLE	0x1	/* set by the host (armed) */
 +#define KVM_PPC_MAGIC_ACTIVE	0x2	/* live: magic_page_pa/ea are set */
@@ -100,11 +102,10 @@
  			kvmppc_mmu_switch_segments(vcpu, old_msr,
  						   kvmppc_get_msr(vcpu));
  		else
-@@ -1078,15 +1080,223 @@
- 		u64 msr = kvmppc_get_msr(vcpu);
+@@ -1079,14 +1081,228 @@
  
  		kvmppc_set_msr(vcpu, msr & ~MSR_SE);
-+	}
+ 	}
 +}
 +
 +#ifdef CONFIG_PPC_BOOK3S_32
@@ -133,8 +134,8 @@
 +	kvmppc_mmu_map_segment(vcpu, kvmppc_get_pc(vcpu));
 +	if (vcpu->arch.magic_page_pa && !(kvmppc_get_msr(vcpu) & MSR_PR))
 +		kvmppc_mmu_map_segment(vcpu, vcpu->arch.magic_page_pa);
-+}
-+
+ }
+ 
 +static u64 kvmppc_magic_get(struct kvm_vcpu *vcpu)
 +{
 +	if (!(vcpu->arch.magic_flags & KVM_PPC_MAGIC_ENABLE))
@@ -164,11 +165,11 @@
 +		/* 0 also drops a page the guest mapped by hypercall. */
 +		vcpu->arch.magic_page_pa = 0;
 +		vcpu->arch.magic_page_ea = 0;
- 	}
++	}
 +	kvmppc_magic_flush(vcpu);
 +	return 0;
- }
- 
++}
++
 +static int kvmppc_magic_set_range(struct kvm_vcpu *vcpu, int n, u64 val)
 +{
 +	u32 start = val >> 32;
@@ -267,7 +268,7 @@
 +	struct kvm_host_map map;
 +	__be32 *word;
 +	u64 range = 0;
-+	u32 new;
++	u32 new, old;
 +	int i;
 +
 +	if ((a->magic_flags & (KVM_PPC_MAGIC_ENABLE | KVM_PPC_MAGIC_PATCH)) !=
@@ -298,11 +299,17 @@
 +	if (kvm_vcpu_map(vcpu, pc >> PAGE_SHIFT, &map))
 +		goto out;
 +	word = map.hva + (pc & ~PAGE_MASK);
-+	/* Leave a word that changed since it trapped, as a loader might. */
-+	if (be32_to_cpu(*word) == inst) {
++	/*
++	 * Leave a word that changed since it trapped, as a loader might. One
++	 * cmpxchg compares and stores, so that a QEMU thread writing guest
++	 * RAM at the same time is not overwritten. This vCPU runs no guest
++	 * code before it returns, so activating after the store still makes
++	 * the page live before the patched word can run.
++	 */
++	old = (__force u32)cpu_to_be32(inst);
++	if (cmpxchg((u32 *)word, old, (__force u32)cpu_to_be32(new)) == old) {
 +		if (!(a->magic_flags & KVM_PPC_MAGIC_ACTIVE))
 +			kvmppc_magic_activate(vcpu);
-+		*word = cpu_to_be32(new);
 +		flush_icache_range((ulong)word, (ulong)word + sizeof(*word));
 +		vcpu->stat.magic_patches++;
 +	}
@@ -324,7 +331,7 @@
  
  	/*
  	 * shadow_srr1 only contains valid flags if we came here via a program
-@@ -1122,6 +1332,9 @@
+@@ -1122,6 +1338,9 @@
  			r = RESUME_GUEST_NV;
  		else
  			r = RESUME_GUEST;
@@ -334,11 +341,10 @@
  		break;
  	case EMULATE_AGAIN:
  		r = RESUME_GUEST;
-@@ -1548,7 +1761,16 @@
- 	switch (id) {
+@@ -1549,6 +1768,15 @@
  	case KVM_REG_PPC_DEBUG_INST:
  		*val = get_reg_val(id, KVMPPC_INST_SW_BREAKPOINT);
-+		break;
+ 		break;
 +#ifdef CONFIG_PPC_BOOK3S_32
 +	case KVM_REG_PPC_MAGIC_PAGE:
 +		*val = get_reg_val(id, kvmppc_magic_get(vcpu));
@@ -346,15 +352,16 @@
 +	case KVM_REG_PPC_MAGIC_PATCH0 ... KVM_REG_PPC_MAGIC_PATCH3:
 +		*val = get_reg_val(id, vcpu->arch.magic_patch[id -
 +						KVM_REG_PPC_MAGIC_PATCH0]);
- 		break;
++		break;
 +#endif
  	case KVM_REG_PPC_HIOR:
  		*val = get_reg_val(id, to_book3s(vcpu)->hior);
  		break;
-@@ -1658,6 +1880,15 @@
+@@ -1657,7 +1885,16 @@
+ 	case KVM_REG_PPC_HIOR:
  		to_book3s(vcpu)->hior = set_reg_val(id, *val);
  		to_book3s(vcpu)->hior_explicit = true;
- 		break;
++		break;
 +#ifdef CONFIG_PPC_BOOK3S_32
 +	case KVM_REG_PPC_MAGIC_PAGE:
 +		r = kvmppc_magic_set(vcpu, set_reg_val(id, *val));
@@ -362,7 +369,7 @@
 +	case KVM_REG_PPC_MAGIC_PATCH0 ... KVM_REG_PPC_MAGIC_PATCH3:
 +		r = kvmppc_magic_set_range(vcpu, id - KVM_REG_PPC_MAGIC_PATCH0,
 +					   set_reg_val(id, *val));
-+		break;
+ 		break;
 +#endif
  	case KVM_REG_PPC_VTB:
  		to_book3s(vcpu)->vtb = set_reg_val(id, *val);

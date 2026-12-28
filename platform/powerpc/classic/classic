@@ -19,7 +19,8 @@ kvm_ready() {
         echo "KVM requires the experimental kernel and copland_kvm=1." >&2
         return 1
     fi
-    timeout 20 /usr/bin/kvm-smoke || {
+    # Only the core cases: the session does not use the magic page yet.
+    timeout 20 /usr/bin/kvm-smoke --core || {
         echo "KVM probe failed. Use classic 92 or classic tcg-hd." >&2
         return 1
     }

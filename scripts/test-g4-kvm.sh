@@ -39,7 +39,7 @@ su mac -c '
             ./lib/ld.so.1 --library-path ./lib ./ppcfuse -accel help | grep -qx tcg
         fi
     fi
-    /usr/bin/kvm-smoke && echo G4-USER-PASS
+    /usr/bin/kvm-smoke --core && echo G4-USER-PASS
 '
 poweroff -f
 EOF

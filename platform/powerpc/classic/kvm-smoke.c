@@ -351,6 +351,31 @@ static int set_magic(int cpu)
     return 0;
 }
 
+/*
+ * KVM_RUN with a 120 s alarm. Nested under TCG on a busy host one run of a
+ * loop can take longer, so the run goes on while the guest's loop counter
+ * (CTR) moves, up to 480 s in all. A guest that hangs stops the counter.
+ */
+static int run_watched(int cpu)
+{
+    struct kvm_regs regs;
+    if (ioctl(cpu, KVM_GET_REGS, &regs) < 0) return -1;
+    uint64_t ctr = regs.ctr;
+    for (int restarts = 0;; restarts++) {
+        alarm(120);
+        int rc = ioctl(cpu, KVM_RUN, 0);
+        alarm(0);
+        if (rc == 0 || errno != EINTR || restarts == 3) return rc;
+        if (ioctl(cpu, KVM_GET_REGS, &regs) < 0 || regs.ctr == ctr) {
+            errno = EINTR;
+            return -1;
+        }
+        printf("  still running after %d s, ctr %#llx\n", 120 * (restarts + 1),
+               (unsigned long long)regs.ctr);
+        ctr = regs.ctr;
+    }
+}
+
 static int mmu_run(int test, uint32_t iterations, uint64_t *stats)
 {
     int kvm, vm, cpu, size, statfd, rc;
@@ -409,9 +434,7 @@ static int mmu_run(int test, uint32_t iterations, uint64_t *stats)
     regs.gpr[3] = iterations;
     regs.gpr[4] = test;
     CHECK(ioctl(cpu, KVM_SET_REGS, &regs));
-    alarm(120); /* nested under TCG every exit is slow */
-    rc = ioctl(cpu, KVM_RUN, 0);
-    alarm(0);
+    rc = run_watched(cpu);
     uint32_t got = 0;
     if (rc == 0 && run->exit_reason == KVM_EXIT_MMIO && run->mmio.is_write)
         got = (uint32_t)run->mmio.data[0] << 24 | run->mmio.data[1] << 16 |
@@ -527,8 +550,8 @@ static int guest(const char *name, const uint32_t *code, size_t words,
  * in a 512 KB VM with the page at MAGIC_PAGE (0xffffc000, where lwz rD,d(0)
  * reaches it with d = 0xc000 + the field's offset). IBAT0 maps the code
  * and DBAT0 all of RAM one to one, and SR15 holds VSID 0x10f. Nothing is
- * mapped at the page's address, so a load from it that the page does not
- * catch exits to user space, which returns MMIO_WORD. A store to 0x100004
+ * mapped at the page's address but in tests 19 and 20, so a load from it
+ * that the page does not catch exits to user space, which returns MMIO_WORD. A store to 0x100004
  * stops the guest so that the host can act, and the guest reports
  * 0x600d0000 | test, or 0x0bad0000 | check at 0x100000.
  */
@@ -566,6 +589,7 @@ __asm__(
     "	cmpwi 4,5\n beq .Lx_bounds\n cmpwi 4,15\n beq .Lx_noact\n"
     "	cmpwi 4,6\n beq .Lx_armed\n cmpwi 4,10\n beq .Lx_changed\n"
     "	cmpwi 4,16\n beq .Lx_fp\n cmpwi 4,17\n beq .Lx_poff\n"
+    "	cmpwi 4,19\n beq .Lx_stale\n cmpwi 4,20\n beq .Lx_stale\n"
     "	li 9,0\n b .Lx_fail\n"
     /*
      * Values set through trapped mtspr read back through the page in real
@@ -720,7 +744,12 @@ __asm__(
     "	li 3,0\n li 6,0x7800\n mtlr 6\n blrl\n"
     "	li 9,101\n cmpw 3,5\n bne .Lx_fail\n"
     "	bdnz .Lxc_loop\n b .Lx_pass\n"
-    /* The patched mfmsr matches the trapped one with the FPU in use. */
+    /*
+     * The patched mfmsr matches the trapped one with the FPU in use. KVM PR
+     * loads the FPU at the mtmsr and at every KVM_RUN while MSR_FP is set,
+     * so no fadd here takes the FP unavailable exit: only a reschedule of
+     * the vCPU thread inside KVM_RUN gives the FPU up in between.
+     */
     ".Lx_fp:\n"
     "	ori 6,22,0x2000\n mtmsr 6\n fmr 1,1\n"
     ".Lxf_loop:\n"
@@ -738,6 +767,23 @@ __asm__(
     "	bl poff_site\n li 9,172\n cmpw 3,5\n bne .Lx_fail\n"
     "	li 7,7\n bl .Lx_sync\n"
     "	bl poff_site\n" MEXPECT(3, 0x4d4d494f, 173)
+    "	b .Lx_pass\n"
+    /*
+     * Tests 19 and 20 put RAM at the page's address, as the ROM is on the
+     * Mac. A real-mode load from it before the page is live gets RAM, then
+     * the page goes live by a trap in an activating range (19) or by SET at
+     * the sync (20), and the next load must get the page, not a stale
+     * mapping of the RAM.
+     */
+    ".Lx_stale:\n"
+    "	lis 5,0x1111\n ori 5,5,19\n mtspr 272,5\n"
+    "	lwz 14," MP(0x24) "(0)\n" MEXPECT(14, 0x5e5e4024, 191)
+    "	cmpwi 25,20\n beq .Lxs_set\n"
+    "	bl bnd_start\n b .Lxs_live\n"
+    ".Lxs_set:\n"
+    "	li 7,20\n bl .Lx_sync\n"
+    ".Lxs_live:\n"
+    "	lwz 14," MP(0x24) "(0)\n li 9,192\n cmpw 14,5\n bne .Lx_fail\n"
     "	b .Lx_pass\n"
     "bnd_a:\n"
     "	mfspr 3,272\n"
@@ -879,9 +925,7 @@ static int mvm_go(struct mvm *m, int (*sync)(struct mvm *, uint32_t))
 {
     struct kvm_run *run = m->run;
     for (;;) {
-        alarm(120); /* nested under TCG every exit is slow */
-        int rc = ioctl(m->cpu, KVM_RUN, 0);
-        alarm(0);
+        int rc = run_watched(m->cpu);
         if (rc < 0) {
             printf("  KVM_RUN: %s\n", strerror(errno));
             return 1;
@@ -1226,6 +1270,50 @@ static int magic_site(int test, uint32_t n, uint64_t *stats)
     return rc;
 }
 
+static int sync_on(struct mvm *m, uint32_t code)
+{
+    return code != 20 || set_reg(m->cpu, KVM_REG_PPC_MAGIC_PAGE, MAGIC_ON) < 0;
+}
+
+/*
+ * Tests 19 (activation by a trap) and 20 (SET): RAM at the page's address
+ * that holds its own address, read in real mode before the page is live.
+ */
+static int magic_stale(int test, uint32_t n, uint64_t *stats)
+{
+    struct mvm m;
+    uint64_t value = 0;
+    uint32_t b = 0x8060c02c; /* bnd_start: mfsprg r3,1 as lwz r3,sprg1 */
+    uint32_t *under = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (under == MAP_FAILED) return 1;
+    for (uint32_t i = 0; i < 0x400; i++) under[i] = 0x5e5e4000 | i * 4;
+    int rc = mvm_open(&m, test, n);
+    if (!rc) {
+        struct kvm_userspace_memory_region slot = {
+            .slot = 2, .guest_phys_addr = MAGIC_PAGE, .memory_size = 0x1000,
+            .userspace_addr = (uintptr_t)under
+        };
+        rc = ioctl(m.vm, KVM_SET_USER_MEMORY_REGION, &slot) < 0;
+    }
+    if (!rc && test == 19)
+        rc = set_range(&m, 0, at(bnd_start), at(bnd_end), 1) ||
+             set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, ARMED) < 0;
+    if (!rc) rc = mvm_go(&m, sync_on) || mvm_expect(&m, 0x600d0000 | test) ||
+                  mvm_stats(&m, stats) || magic_get(&m, &value) ||
+                  need(m.mmio_reads == 0, "a load reached user space");
+    if (!rc && test == 19)
+        rc = need(value == (ARMED | MAGIC_ACTIVE), "the page is not active") ||
+             words(&m, bnd_start, &b, 1, "site in the range") ||
+             need(stats[4] == 1, "magic_patches is not 1");
+    if (!rc && test == 20)
+        rc = need(value == MAGIC_ON, "the page is not set") ||
+             need(stats[4] == 0, "something was patched");
+    mvm_close(&m);
+    munmap(under, 0x1000);
+    return rc;
+}
+
 /* mmu_test 1 with the page set must keep the shadow segments of each mode. */
 static int magic_modes(void)
 {
@@ -1272,6 +1360,8 @@ static int test_magic(void)
     rc |= magic_case("changed word is not patched", magic_changed, 10, 1, -1, 0);
     rc |= magic_case("patched mfmsr with the FPU in use", magic_site, 16, 1, 1, 1.0);
     rc |= magic_case("turning a patched page off", magic_site, 17, 0, -1, 0);
+    rc |= magic_case("RAM under the page is dropped at activation", magic_stale, 19, 0, -1, 0);
+    rc |= magic_case("RAM under the page is dropped at SET", magic_stale, 20, 0, -1, 0);
     return rc;
 }
 
