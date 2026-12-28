@@ -20,12 +20,16 @@ take 6.5 ms even at 100 ns a poll (an SCC read on the Mac I/O bus is
 slower than that); a working SCC never reaches the limit.  The writes
 to a working SCC are the same as before.
 
-pmac_zilog: wait at most 20 ms (4000 polls of 5 us, two characters at
-1200 baud), then drop the character, set PMACZILOG_FLAG_CONS_STUCK and
-log once (printk_deferred: this runs inside the console's write).  While
-the flag is set each character gets one look and is dropped if the
-buffer is still full, so a dead port costs about nothing per printk;
-the first character that goes out clears the flag.
+pmac_zilog: look at most 20000 times, 5 us apart (100 ms), then drop
+the character, set PMACZILOG_FLAG_CONS_STUCK and log once
+(printk_deferred: this runs inside the console's write).  The console
+registers before calibrate_delay() and replays the boot log while
+udelay() still spins for next to nothing, so the bound is counted in
+SCC reads and set high enough for that phase too: 20000 reads take
+about 5 ms even at a quarter of a microsecond a read, two characters
+at 4800 baud.  While the flag is set each character gets one look and
+is dropped if the buffer is still full, so a dead port costs about
+nothing per printk; the first character that goes out clears the flag.
 
 This bounds only the polled console paths.  A tty write to a dead port
 (/dev/console when console=ttyS0 comes last on the command line) still
@@ -35,13 +39,13 @@ command line of such Macs to avoid.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  arch/m68k/kernel/head.S         |   38 +++++++++++++++++++++++++++++++++-----
- drivers/tty/serial/pmac_zilog.c |   29 +++++++++++++++++++++++++++--
+ drivers/tty/serial/pmac_zilog.c |   31 +++++++++++++++++++++++++++++--
  drivers/tty/serial/pmac_zilog.h |    1 +
- 3 files changed, 61 insertions(+), 7 deletions(-)
+ 3 files changed, 64 insertions(+), 6 deletions(-)
 
 --- a/arch/m68k/kernel/head.S
 +++ b/arch/m68k/kernel/head.S
-@@ -3018,18 +3018,42 @@
+@@ -3218,18 +3218,42 @@
  
  #ifdef CONFIG_MAC
  	is_not_mac(5f)
@@ -89,7 +93,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  #endif	/* MAC_USE_SCC_B */
  	jra	L(serial_putc_done)
  5:
-@@ -3845,6 +3869,10 @@
+@@ -4045,6 +4069,10 @@
  	.long	0
  L(mac_sccbase):
  	.long	0
@@ -100,30 +104,24 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  #endif /* CONFIG_MAC */
  
  #if defined (CONFIG_APOLLO)
---- a/drivers/tty/serial/pmac_zilog.h
-+++ b/drivers/tty/serial/pmac_zilog.h
-@@ -47,6 +47,7 @@
- #define PMACZILOG_FLAG_IS_OPEN		0x00002000
- #define PMACZILOG_FLAG_IS_EXTCLK	0x00008000
- #define PMACZILOG_FLAG_BREAK		0x00010000
-+#define PMACZILOG_FLAG_CONS_STUCK	0x00020000
- 
- 	unsigned char			parity_mask;
- 	unsigned char			prev_status;
 --- a/drivers/tty/serial/pmac_zilog.c
 +++ b/drivers/tty/serial/pmac_zilog.c
-@@ -1855,15 +1855,40 @@
+@@ -1855,15 +1855,44 @@
  }
  
  #ifdef CONFIG_SERIAL_PMACZILOG_CONSOLE
 +
 +/*
-+ * How long the console waits for the transmit buffer: 20 ms, two
-+ * characters at 1200 baud.  An SCC that never drains (unpowered on a
++ * How many times the console looks at the transmit buffer before it
++ * gives up on a character: an SCC that never drains (unpowered on a
 + * PowerBook, hidden behind the IIfx SCC IOP) would otherwise stop every
-+ * printk, and so the boot, for good.
++ * printk, and so the boot, for good.  With udelay(5) between looks that
++ * is 100 ms.  The console registers before calibrate_delay(), though,
++ * and replays the boot log while udelay() still spins for next to
++ * nothing; then the bound is 20000 SCC reads, about 5 ms at a quarter
++ * of a microsecond a read, still two characters at 4800 baud.
 + */
-+#define PMZ_CONSOLE_TX_POLLS	(20000 / 5)
++#define PMZ_CONSOLE_TX_POLLS	20000
  
  static void pmz_console_putchar(struct uart_port *port, unsigned char ch)
  {
@@ -155,3 +153,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  	write_zsdata(uap, ch);
  }
  
+--- a/drivers/tty/serial/pmac_zilog.h
++++ b/drivers/tty/serial/pmac_zilog.h
+@@ -47,6 +47,7 @@
+ #define PMACZILOG_FLAG_IS_OPEN		0x00002000
+ #define PMACZILOG_FLAG_IS_EXTCLK	0x00008000
+ #define PMACZILOG_FLAG_BREAK		0x00010000
++#define PMACZILOG_FLAG_CONS_STUCK	0x00020000
+ 
+ 	unsigned char			parity_mask;
+ 	unsigned char			prev_status;

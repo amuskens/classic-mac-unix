@@ -1,7 +1,7 @@
 From: apple-linux <apple-linux@localhost>
 Subject: [PATCH] TEST ONLY: m68k: mac: an SCC that never drains
 
-Never in patches/kernel/. For tools/scc-dead-test/run.sh, on top of
+Never in patches/kernel/. For tools/scc-dead-test/qemu-test.py, on top of
 patches/kernel/0200: head.S serial_putc polls a zeroed word instead of
 the SCC's RR0, and pmz_console_putchar() sees a transmit buffer that
 never empties, as on a PowerBook whose SCC is unpowered or a IIfx whose
