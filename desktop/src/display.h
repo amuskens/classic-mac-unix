@@ -20,6 +20,7 @@ typedef struct {
 
 void display_init(Display *d, int bits, int gray, int reverse);
 void display_present(const Display *d, const Surface *src, uint8_t *dst, int stride, Rect r);
+extern int display_runs;	/* 1-bit: reuse the byte of a repeated group of eight pixels */
 
 /* macfb's 16-bit layout is xRGB1555. Ignore the compositor tag. */
 static inline uint16_t display_rgb555(uint32_t rgb)

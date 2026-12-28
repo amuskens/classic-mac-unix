@@ -14,7 +14,9 @@
  *    resident page, once, and nothing else;
  *  - else up to 4 pages: CPUSHP for each resident page it touches, once;
  *  - else one CPUSHA; also when start + len wraps past 4 GB;
- *  - a physical address keeps the line offset within its page.
+ *  - a physical address keeps the line offset within its page;
+ *  - physical page 0 is a resident page like any other (the MacBox TT
+ *    window at 0, patches 0185/0186): "not resident" is V2P_040_NONE.
  * make -C tools/speed test
  */
 #include <stdint.h>
@@ -31,6 +33,7 @@ typedef uint32_t ulong32;
 
 /* --- mocks --------------------------------------------------------- */
 static int resident_mode;	/* 0 all, 1 none, 2 odd pages only, 3 TT hit */
+#define V2P_040_NONE 1u		/* not resident; physical 0 is a valid page */
 static ulong32 phys_of(ulong32 vpage)	/* a page-aligned physical page, never 0 */
 {
 	return ((vpage >> PAGE_SHIFT) * 7919u % 4096u + 1) << PAGE_SHIFT;
@@ -39,9 +42,9 @@ static ulong32 virt_to_phys_040(ulong32 vaddr)
 {
 	ulong32 vpage = vaddr & PAGE_MASK;
 	switch (resident_mode) {
-	case 1: return 0;
-	case 2: return (vpage >> PAGE_SHIFT) & 1 ? phys_of(vpage) : 0;
-	case 3: return vpage;			/* transparent translation */
+	case 1: return V2P_040_NONE;
+	case 2: return (vpage >> PAGE_SHIFT) & 1 ? phys_of(vpage) : V2P_040_NONE;
+	case 3: return vpage;			/* transparent translation, page 0 too */
 	default: return phys_of(vpage);
 	}
 }
@@ -57,7 +60,7 @@ static void push(int op, ulong32 pa)
 /* --- copy of the kernel function ------------------------------------- */
 static void kflush(ulong32 start, ulong32 len)
 {
-	ulong32 last, addr, paddr = 0;
+	ulong32 last, addr, paddr = V2P_040_NONE;
 
 	if (!len)
 		return;
@@ -70,10 +73,10 @@ static void kflush(ulong32 start, ulong32 len)
 		for (addr = start & ~(ulong32)15; ; addr += 16) {
 			if (addr == (start & ~(ulong32)15) || !(addr & ~PAGE_MASK)) {
 				paddr = virt_to_phys_040(addr);
-				if (!paddr)
+				if (paddr == V2P_040_NONE)
 					n_skip++;
 			}
-			if (paddr)
+			if (paddr != V2P_040_NONE)
 				push(OP_LINE, paddr | (addr & ~PAGE_MASK));
 			if (addr >= (last & ~(ulong32)15))
 				return;
@@ -84,7 +87,7 @@ static void kflush(ulong32 start, ulong32 len)
 		n_page++;
 		for (addr = start & PAGE_MASK; ; addr += PAGE_SIZE) {
 			paddr = virt_to_phys_040(addr);
-			if (paddr)
+			if (paddr != V2P_040_NONE)
 				push(OP_PAGE, paddr);
 			else
 				n_skip++;
@@ -106,7 +109,7 @@ static void fail(ulong32 s, ulong32 l, const char *why)
 		printf("FAIL start %08x len %08x mode %d: %s\n", s, l, resident_mode, why);
 }
 
-static int resident(ulong32 vaddr) { return virt_to_phys_040(vaddr) != 0; }
+static int resident(ulong32 vaddr) { return virt_to_phys_040(vaddr) != V2P_040_NONE; }
 
 static void check(ulong32 s, ulong32 l)
 {
@@ -179,6 +182,13 @@ int main(void)
 	nlog = 0; kflush(0x01800010, 20);
 	if (nlog != 2 || log_[0].pa != 0x01800010 || log_[1].pa != 0x01800020)
 		fail(0x01800010, 20, "TT window lines");
+	/* the window at 0: low memory lines and pages are pushed at physical 0 */
+	nlog = 0; kflush(0x100, 32);
+	if (nlog != 2 || log_[0].pa != 0x100 || log_[1].pa != 0x110)
+		fail(0x100, 32, "TT window at 0: lines of page 0");
+	nlog = 0; kflush(0x800, 8192);
+	if (nlog != 3 || log_[0].op != OP_PAGE || log_[0].pa != 0)
+		fail(0x800, 8192, "TT window at 0: page 0 pushed");
 	printf("kflush: %u ranges checked (lines %u, pages %u, all %u, skipped pages %u): %s\n",
 	       total, n_line, n_page, n_all, n_skip, failures ? "FAILED" : "passed");
 	return failures != 0;
