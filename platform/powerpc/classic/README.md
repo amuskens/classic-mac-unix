@@ -169,9 +169,9 @@ combines the default session with the option described above.
 
 1. Boot the default once. Check colours, USB input and the OS 9 window.
    Use `g4-info` to confirm the address and new SSH host key.
-2. Close Classic, run `kvm-smoke` as mac and look for five `ok` lines
-   and `KVM PASS`. Then run `classic kvm-92` or `classic kvm` and check
-   OpenBIOS, OS 9 startup, keyboard and mouse.
+2. Close Classic, run `kvm-smoke` as mac and look for `ok` on every line,
+   `KVM PASS` and `MAGIC PASS`. Then run `classic kvm-92` or `classic
+   kvm` and check OpenBIOS, OS 9 startup, keyboard and mouse.
    This profile uses the locked CD. The kernel grants only the desktop
    user access to /dev/kvm when `copland_kvm=1` is on the command line.
 3. For the installed system choose the MacBench desktop-only option.
@@ -581,21 +581,54 @@ with `CLASSIC_PPC` set to a QEMU without `qemu-kvm-magic-page.patch`,
 QEMU rejects the property and the session fails, so set
 `CLASSIC_MAGIC=0` with such a QEMU.
 
-`kvm-smoke time [N]` times N (10^6 unless given) trapped and N patched
-`mfsprg` in timebase ticks. `test-g4-kvm.sh` also runs `kvm-magic-test`
-with the firmware `kvm-magic-fw.S`. It checks patching, a save and
-restore into the same page, into another page and into a QEMU without
-the property, the reset after each, the undo in the vectors' range after
-a range that runs past the end of RAM (a second build of the firmware,
-`kvm-magic-fw-low.elf`), a decoy word outside the ranges that no reset
-may change, the `magic-patch` ranges, and TCG refusing the state and the
-property. Any `KVM PR magic page:` error from QEMU fails it. An archive
-without `/opt/classic/ppc` skips it. Give the script a kernel without the
-patch as a third argument for a second boot, in which the property must
-stop QEMU.
+`kvm-smoke` runs the core cases and then the magic page cases. It exits
+1 if a core case fails and 2 if only magic page cases fail. `--core` and
+`--magic` run one group. `kvm-smoke time [N]` is not a test. It times N
+(10^6 unless given) trapped and N patched `mfsprg` in timebase ticks.
 
-Nested on the M1 (Homebrew QEMU 11.1.3, `-M mac99,via=pmu -cpu G4`), with
-QEMU 7.2.20 for PowerPC and stand-in empty disks, no Apple software:
+`test-g4-kvm.sh` also runs `kvm-magic-test` with the firmware
+`kvm-magic-fw.S`. It checks patching, a save and restore into the same
+page, into another page and into a QEMU without the property, the reset
+after each, the undo in the vectors' range after a range that runs past
+the end of RAM (a second build of the firmware, `kvm-magic-fw-low.elf`),
+a decoy word outside the ranges that no reset may change, the
+`magic-patch` ranges, and TCG refusing the state and the property. Any
+`KVM PR magic page:` error from QEMU fails it. An archive without
+`/opt/classic/ppc` skips it. Give the script a kernel without the patch
+as a third argument for a second boot, in which the property must stop
+QEMU.
+
+Nested on the M1 (Homebrew QEMU 11.1.3, `-M mac99,via=pmu -cpu G4`),
+`kvm-smoke` passes every case. Its old cases keep their exits per
+iteration. A loop of the 17 patched forms compares the page with
+trapping:
+
+| Exits per iteration | Without patching | With |
+|---|---:|---:|
+| 17 SPRG, SRR, DAR, DSISR and MSR accesses: all / emulated | 17.31 / 17.00 | 0.00 / 0.00 |
+
+Mode switches with the page on still take 6.0 emulated exits and no
+storage fault. Kernels with one part of the patch taken out each fail:
+
+| Taken out | Fails |
+|---|---|
+| No critical section for a host page | timer interrupt with r1 = 0 and the page |
+| Segment sets kept with a host page | mode switches with the page (4 storage faults) |
+| Map hypercall refused | map hypercall refused |
+| Flush when QEMU sets the page | turning the page off (both cases), RAM under the page dropped at SET |
+| Flush when a trap turns the page on | RAM under the page dropped at activation |
+| Data translation test (split real mode) | allow list bounds |
+| Range test | allow list bounds and five other cases |
+| Word comparison | changed word is not patched |
+| Page off until the first patch | armed page, a range without ACTIVATES |
+| Activation only by a patchable trap | armed page |
+
+Taking out the PR test of the patch path fails nothing. A user-mode trap
+never reaches that path, so the test is a second guard. The rows come
+from the kernel of the commit that added each part.
+
+The next checks used QEMU 7.2.20 for PowerPC inside the nested guest,
+with stand-in empty disks and no Apple software:
 
 | Check | Kernel with the page | Kernel without it |
 |---|---|---|
@@ -609,30 +642,9 @@ QEMU 7.2.20 for PowerPC and stand-in empty disks, no Apple software:
 per trapped `mfsprg` and 8 to 9 per patched one in two nested runs on a
 busy host. That shows the patch at work, not what a G4 gains.
 
-Run these on the Quicksilver, one benchmark at a time, booted with
-`copland_kvm=1` from the disc that `build-g4-experimental.sh`,
-`pack-g4-experimental.sh` and `make-g4-kvm-cd.sh` make:
-
-1. As mac, run `kvm-smoke`. Every case must be `ok`, with `KVM PASS` and
-   `MAGIC PASS`. Note the magic page cases' exits per iteration. Then
-   run `kvm-smoke time`.
-2. Run `CLASSIC_MAGIC=0 classic kvm-92` with the kvmstat logger every
-   second and timestamped markers. Run MacBench 5 Processor and then
-   Floating Point and note the scores. Close the session.
-3. Run `classic kvm-92`, with the page, with the same logging and tests.
-   Also log `magic_patches`; about 150 to 230 are expected after MacBench.
-4. Repeat steps 2 and 3 once in the other order. Then make one cold run
-   of `CLASSIC_MAGIC=0 classic kvm-hd` and one of `classic kvm-hd`.
-5. The page passes if emulated exits per second in the benchmark phase
-   fall by at least 85%, `pf_storage` does not rise, the idle Finder
-   still takes timer interrupts (the cursor blinks and the clock moves)
-   and the scores rise.
-6. Choose Special > Restart in a session with the page. Mac OS must start
-   again and reach the Finder.
-7. Optional: save a state with the page on, as described above but with
-   `-cpu host,magic-page=0xffffc000`, in a spare copy of `92kvm`. It must
-   restore with `classic kvm-92`, and a manual TCG `-loadvm kvm` of the
-   same file must stop with the message.
+The G4 sequence is in
+[Queued G4 runs](../../../docs/powerpc-kvm-profile.md#queued-g4-runs).
+Nothing here has run on the G4, and Mac OS 9 has never run with the page.
 
 ### Where the time goes under KVM
 
