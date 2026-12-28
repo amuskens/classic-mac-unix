@@ -147,8 +147,14 @@ All cards of one build have the same files. `cards.txt` and
   ([desktop-portability.md](desktop-portability.md)).
 - **Boot Linux.** The 32-bit-checking launcher from
   [iicx-test.md](iicx-test.md). It stops in Mac OS unless 32-bit
-  addressing is on. That matters only on the IIcx, whose ROM is not
-  32-bit clean; on the Quadra and the Duo it changes nothing.
+  addressing is on. Its alert says to turn 32-bit addressing on in the
+  Memory control panel, or, when this Mac cannot (no MODE32), to install
+  MODE32 7.5 first. That matters on the SE/30, II, IIx and IIcx, whose
+  ROMs are not 32-bit clean: in 24-bit mode with more than 8 MB Penguin
+  would hand Linux an empty command line (no `root=`), and the kernel
+  stops before Copland's `/init` could explain
+  ([se30-boot.md](se30-boot.md), "16 MB with mac_ram="). On the Quadra
+  and the Duo it changes nothing.
 - **Startup volume.** The Memory and Monitors control panels are enabled.
   Display Preferences is left alone (`SCREEN=none`), so each Mac starts
   Linux at the depth Monitors chose.
