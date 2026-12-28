@@ -32,6 +32,8 @@ fi
 source "$SRC/scripts/busybox-common.sh"
 make -C "$SRC/desktop" -j"$JOBS" DESK_CROSS="$CROSS_COMPILE" CPUFLAGS=-mcpu=powerpc \
     OBJ="$WORK/desktop" OUT="$ROOT/usr/bin"
+"${CROSS_COMPILE}gcc" -O2 -Wall -mcpu=powerpc -static -s -o "$ROOT/usr/bin/fw-probe" \
+    "$SRC/platform/powerpc/firewire/fw-probe.c"
 mkdir -p "$ROOT"/{dev,proc,sys,tmp,run,root,mnt,var/log,etc/desk,usr/share/desktop}
 chmod 1777 "$ROOT/tmp"
 cp "$SRC"/rootfs/etc/{group,passwd,os-release} "$ROOT/etc/"

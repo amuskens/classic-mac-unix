@@ -49,7 +49,7 @@ REALGCC=powerpc-linux-gnu-gcc /work/musl/bin/musl-gcc -mlong-double-64 -static -
 install -m600 /access/shadow "$ROOT/etc/shadow"
 install -m755 "$SRC/rootfs/etc/udhcpc.script" "$ROOT/etc/udhcpc.script"
 install -m755 "$SRC/rootfs/usr/bin/deskstat" "$ROOT/usr/bin/"
-install -m755 "$SRC/platform/powerpc/g4-info" "$ROOT/usr/bin/"
+install -m755 "$SRC/platform/powerpc/g4-info" "$SRC/platform/powerpc/pci-report" "$ROOT/usr/bin/"
 sed -i 's|::askfirst:/bin/sh|::askfirst:/bin/login|' "$ROOT/etc/inittab"
 if [ -d /access/apps ]; then
     mkdir -p "$ROOT/home/mac/Classic Apps"
