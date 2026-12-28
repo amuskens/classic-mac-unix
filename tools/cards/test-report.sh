@@ -145,7 +145,7 @@ check "model ID missing" 'has $r "Gestalt model ID: not in the kernel log"'
 check "no palette" 'has $r "Palette: none."'
 check "no fb" 'has $r "No frame buffer"'
 check "no boots log" 'has $r "(no record yet)"'
-check "no Penguin clock" 'has $r "Penguin'"'"'s clock reading is not in the kernel log"'
+check "no Penguin clock" 'has $r "Penguin passed no Mac clock reading"'
 check "not a disk boot" 'has $r "(none: not a disk boot)"'
 check "no ADB backend" 'has $r "Backend: none found"'
 check "no memory lines" 'has $r "  (none found)"'
@@ -154,10 +154,11 @@ check "no build ID" 'has $r "(no build ID: not a card image)"'
 
 # Built-in parameters appended to Penguin's line
 echo "root=/dev/sda5 desktop mac_ram=16M" > $d/proc/cmdline
-echo "[    0.000000] Built-in parameters appended: mac_ram=16M" > $d/var/log/dmesg.boot
+printf '[    0.000000] Built-in parameters appended: mac_ram=16M\n[    0.000000]  Boottime: 0x0 GMTBias: 0x0\n' > $d/var/log/dmesg.boot
 COPLAND_REPORT_ROOT=$d COPLAND_REPORT_DMESG=$d/now.dmesg sh /bin2/copland-report -o /t/se2.txt
 check "appended part" 'has /t/se2.txt "Built into the kernel and appended: mac_ram=16M"'
 check "Penguin part" 'has /t/se2.txt "So Penguin passed: root=/dev/sda5 desktop"'
+check "a 0 Mac clock is no reading" 'has /t/se2.txt "Penguin passed no Mac clock reading" && ! has /t/se2.txt "1904-01-01"'
 
 # --- Quadra with a card in slot E (mock-root.py): nubus-report runs on the fake root
 d=/t/q610; mkdir -p $d/var/log; cp $d/dmesg $d/var/log/dmesg.boot

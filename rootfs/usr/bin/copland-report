@@ -16,7 +16,7 @@
 #     volume is mounted read-write for a moment and unmounted again.
 # S11report runs it at boot when "cardreport" is on the command line.
 #
-# It reads the boot log that S01bootlog saved (/var/log/dmesg.boot): the
+# It reads the boot log that S06bootlog saved (/var/log/dmesg.boot): the
 # kernel keeps only 16 KB of messages and the first ones (model, memory,
 # video) are the ones a report needs.
 #
@@ -207,13 +207,14 @@ summary() {
     pl=$(klines 'Boottime:' | tail -1)
     pb=$(echo "$pl" | sed -n 's/.*Boottime: *0x\([0-9a-fA-F]*\).*/\1/p')
     pg=$(echo "$pl" | sed -n 's/.*GMTBias: *0x\([0-9a-fA-F]*\).*/\1/p')
-    if [ -n "$pb" ]; then
+    # 0: no clock reading (QEMU passes none)
+    if [ -n "$pb" ] && [ "$((0x$pb))" != 0 ]; then
         # Mac clock: seconds since 1904-01-01 local time
         pu=$((0x$pb - 2082844800))
         echo "  Mac clock at Penguin: $(date -u -d "@$pu" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$pu") (Mac local time)"
         [ -z "$bt" ] || echo "  Linux boot time minus the Mac clock at Penguin: $((bt - pu)) s (a few seconds is normal)"
     else
-        echo "  Penguin's clock reading is not in the kernel log."
+        echo "  Penguin passed no Mac clock reading (none in the kernel log, or 0)."
     fi
     if [ -n "$pg" ]; then
         g=$((0x$pg & 0xFFFFFF)); [ $g -lt 8388608 ] || g=$((g - 16777216))
@@ -258,7 +259,7 @@ kernel_logs() {
             echo "  (it starts after the kernel's first lines: the 16 KB log had already wrapped)"
         cat "$bootlog"
     else
-        echo "  (not saved at this boot: S01bootlog did not run)"
+        echo "  (not saved at this boot: S06bootlog did not run)"
     fi
     section "Kernel log now (last 150 lines)"
     tail -150 "$tmp/now"

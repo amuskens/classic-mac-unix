@@ -217,7 +217,7 @@ macfb, ADB and SCSI lines, the command line set up with the image against
 the running one, the Linux clock against the Mac clock Penguin read, the
 boots and shutdowns Linux recorded, `nubus-report`, and lines for the
 tester to fill in (the desktop, Restart, Shut Down). The kernel log saved
-at boot (`/var/log/dmesg.boot`, by `S01bootlog`) and the current one
+at boot (`/var/log/dmesg.boot`, by `S06bootlog`) and the current one
 follow.
 
     copland-report                  # into ~/Mac/copland-report.txt

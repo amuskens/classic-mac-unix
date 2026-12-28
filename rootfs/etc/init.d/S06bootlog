@@ -6,6 +6,9 @@
 # dmesg.boot.0. Readable by everyone, as dmesg itself is.
 # Also one "boot" line in /var/log/boots.log; the shutdown script adds a
 # "shutdown" line, so two boots in a row show a boot that never shut down.
+# It runs after S05machine: a card's first boot clears /var/log there (logs
+# from wherever the image was made), and that is the boot a tester's first
+# report is about. Nothing before it adds kernel messages.
 [ -w /var/log ] || exit 0
 umask 022
 [ ! -f /var/log/dmesg.boot ] || mv -f /var/log/dmesg.boot /var/log/dmesg.boot.0
