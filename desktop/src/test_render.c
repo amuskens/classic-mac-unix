@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include "printconf.h"
 #include "wm.h"
+#include "restrict.h"
 #include "finder.h"
 #include "mission.h"
 #include "dockprefs.h"
@@ -72,6 +73,15 @@ void plat_event(Win *w, struct desk_event *ev)
 	}
 }
 void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
+/* The registered applications plat_apps reports (appreg.h). */
+static const char *test_apps[4];
+static int ntest_apps;
+int plat_apps(char names[][32], int max)
+{
+	int n = ntest_apps < max ? ntest_apps : max;
+	for (int k = 0; k < n; k++) snprintf(names[k], 32, "%s", test_apps[k]);
+	return n;
+}
 static int forced_id, force_count, force_error;
 int plat_app_pid(const Win *w) { return (int)(uintptr_t)w->cl; }
 int plat_force_quit(const Win *w)
@@ -116,8 +126,16 @@ int plat_mouse_pending(void)
 	}
 	return pending_mouse;
 }
+/* Once armed, the next poll's start runs this, as the Mac would if it
+ * preempted the desktop there (check_move_hold) */
+static void (*preempt_poll)(void);
 uint32_t plat_now_us(void)
 {
+	if (preempt_poll) {
+		void (*f)(void) = preempt_poll;
+		preempt_poll = NULL;
+		f();
+	}
 	if (fake_poll_clock) return fake_poll_clock += 70000;
 	struct timeval tv;
 	gettimeofday(&tv, NULL);
@@ -205,6 +223,185 @@ static void check_layout_changes(Win *app, const struct desk_shape *restore)
 	check_consistent("palette over guest document");
 	wm_shape(app, restore);
 	check_consistent("restored guest layout");
+}
+
+/* Window moves and closes (docs/desktop.md): while the Mac is inside a
+ * Window Manager call, or before the shape it sent at the end of one has
+ * come, its pixels are not copied; then the shape's own repaint shows the
+ * old place as the Copland desktop and the new one from the buffer. */
+static void fill_guest(Win *app, Rect r, uint8_t c)
+{
+	for (int y = r.y0; y < r.y1; y++)
+		memset(app->buf + y * app->stride + r.x0, c, r.x1 - r.x0);
+}
+
+static Win *race_app;
+static struct desk_wm_sync *race_sync;
+static void mac_enters_call(void)
+{
+	/* SizeWindow: the Mac erases the window before it draws it again */
+	race_sync->busy = 1;
+	fill_guest(race_app, (Rect){ 400, 200, 600, 300 }, C_BLUE);
+}
+
+static void check_move_hold(Win *app, const struct desk_shape *restore, uint32_t *t)
+{
+	uint8_t *pix = scr.pix;
+	const int W = scr.stride;
+	struct desk_wm_sync sync = { 0, 0 };
+	Rect a = { 100, 200, 300, 300 }, b = { 400, 200, 600, 300 };
+	/* the Copland desktop at both places, before the window is there */
+	uint8_t desk_a = pix[250 * W + 200], desk_b = pix[250 * W + 500];
+	struct desk_shape at_a = { .count = 1, .rects = {{100, 200, 300, 300}}, .serial = 1 };
+	struct desk_shape at_b = { .count = 1, .rects = {{400, 200, 600, 300}}, .serial = 2 };
+	app->wm_sync = &sync;
+	sync.shape = 1;
+	fill_guest(app, a, C_FACE1);
+	wm_shape(app, &at_a);
+	CHECK(pix[250 * W + 200] == C_FACE1 && pix[250 * W + 500] == desk_b, "window at its first place");
+	/* MoveWindow starts: the Mac paints the old place with its desktop
+	 * (blue here) and the window at the new one */
+	sync.busy = 1;
+	fill_guest(app, a, C_BLUE);
+	fill_guest(app, b, C_FACE1);
+	app->next_poll = 0;
+	uint32_t polls = app->polls;
+	wm_tick(*t += 100);
+	CHECK(app->polls == polls && pix[250 * W + 200] == C_FACE1,
+	      "no poll while the Mac is inside a window call (window still shows itself)");
+	CHECK(app->next_poll && (int32_t)(app->next_poll - *t) <= 10, "a held poll looks again soon (%d ms)",
+	      (int)(app->next_poll - *t));
+	/* the call has returned and its shape is on its way */
+	sync.busy = 0;
+	sync.shape = 2;
+	app->next_poll = 0;
+	wm_tick(*t += 5);
+	CHECK(app->polls == polls && pix[250 * W + 200] == C_FACE1, "no poll before the call's shape has come");
+	wm_shape(app, &at_b);
+	CHECK(pix[250 * W + 200] == desk_a && pix[250 * W + 500] == C_FACE1,
+	      "the shape shows the old place as the Copland desktop, the new one as the window");
+	check_consistent("window moved");
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(app->polls == polls + 1 && !app->holding, "polling again after the shape");
+	/* closing: the Mac erases the window inside CloseWindow */
+	sync.busy = 1;
+	fill_guest(app, b, C_BLUE);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1, "a closing window keeps its pixels while the Mac closes it");
+	sync.busy = 0;
+	sync.shape = 3;
+	struct desk_shape none = { .count = 0, .serial = 3 };
+	wm_shape(app, &none);
+	CHECK(pix[250 * W + 500] == desk_b, "the closed window's place shows the Copland desktop");
+	check_consistent("window closed");
+	/* a Mac stuck inside a call is shown after WM_HOLD_MS */
+	sync.shape = 4;
+	struct desk_shape again = at_b;
+	again.serial = 4;
+	fill_guest(app, b, C_FACE1);
+	wm_shape(app, &again);
+	sync.busy = 1;
+	fill_guest(app, b, C_BLACK);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1, "held at the start of a stuck call");
+	app->next_poll = 0;
+	wm_tick(*t += WM_HOLD_MS);
+	CHECK(pix[250 * W + 500] == C_BLACK && app->hold_capped, "shown after %d ms inside one call", WM_HOLD_MS);
+	app->next_poll = 0;
+	fill_guest(app, b, C_FACE1);
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1, "and polled normally while it stays there");
+	sync.busy = 0;
+	/* A close followed by the next window, which GetNewDialog does not
+	 * announce: macbox keeps the list's emptying back for a while
+	 * (DESK_WM_GAP) and the old window stays as it was meanwhile */
+	sync.shape = 5;
+	struct desk_shape at_a5 = at_a;
+	at_a5.serial = 5;
+	fill_guest(app, a, C_FACE1);
+	fill_guest(app, b, C_FACE1);
+	wm_shape(app, &at_a5);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 200] == C_FACE1 && !app->holding, "a window before it closes");
+	sync.busy = DESK_WM_GAP;
+	fill_guest(app, a, C_BLUE);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	app->next_poll = 0;
+	wm_tick(*t += WM_HOLD_MS);
+	CHECK(pix[250 * W + 200] == C_FACE1 && app->holding && !app->hold_capped,
+	      "held past %d ms while the Mac waits for the next window", WM_HOLD_MS);
+	/* the next dialog comes at b */
+	fill_guest(app, b, C_FACE1);
+	sync.busy = 0;
+	sync.shape = 6;
+	struct desk_shape at_b6 = at_b;
+	at_b6.serial = 6;
+	wm_shape(app, &at_b6);
+	CHECK(pix[250 * W + 200] == desk_a && pix[250 * W + 500] == C_FACE1 && !app->holding,
+	      "the next window replaces the closed one without an empty desktop between");
+	/* ... or none comes: the empty shape after the wait, and the cap */
+	sync.busy = DESK_WM_GAP;
+	fill_guest(app, b, C_BLUE);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1 && app->holding, "held while the list is empty");
+	app->next_poll = 0;
+	wm_tick(*t += WM_GAP_MS);
+	CHECK(pix[250 * W + 500] == C_BLUE && app->hold_capped, "shown after %d ms of an empty list", WM_GAP_MS);
+	sync.busy = 0;
+	sync.shape = 7;
+	struct desk_shape none7 = { .count = 0, .serial = 7 };
+	wm_shape(app, &none7);
+	CHECK(pix[250 * W + 500] == desk_b && !app->holding, "then closed");
+	/* A poll the Mac preempts as it enters a call: the call's shape
+	 * repaints the whole window, even the part whose place stays */
+	Rect pal = { 100, 200, 200, 250 }, pal2 = { 100, 260, 200, 300 };
+	struct desk_shape two = { .count = 2, .rects = {{400, 200, 600, 300}, {100, 200, 200, 250}}, .serial = 8 };
+	fill_guest(app, a, C_BLUE);
+	fill_guest(app, b, C_FACE1);
+	fill_guest(app, pal, C_RED);
+	sync.shape = 8;
+	wm_shape(app, &two);
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(pix[250 * W + 500] == C_FACE1 && pix[220 * W + 150] == C_RED && !app->poll_raced,
+	      "a window and a palette");
+	race_app = app;
+	race_sync = &sync;
+	preempt_poll = mac_enters_call;
+	polls = app->polls;
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	preempt_poll = NULL;
+	CHECK(app->polls == polls + 1 && app->poll_raced, "a poll the Mac preempted is noticed");
+	app->next_poll = 0;
+	wm_tick(*t += 20);
+	CHECK(app->polls == polls + 1, "and held after it");
+	/* the call ends: the window is drawn again, the palette has moved */
+	fill_guest(app, b, C_FACE1);
+	fill_guest(app, pal, C_BLUE);
+	fill_guest(app, pal2, C_RED);
+	struct desk_shape moved = { .count = 2, .rects = {{400, 200, 600, 300}, {100, 260, 200, 300}}, .serial = 9 };
+	sync.busy = 0;
+	sync.shape = 9;
+	wm_shape(app, &moved);
+	CHECK(pix[250 * W + 500] == C_FACE1 && pix[280 * W + 150] == C_RED && pix[220 * W + 150] == desk_a &&
+	      !app->poll_raced, "the call's shape repaints the window the preempted poll copied");
+	check_consistent("after a preempted poll");
+	printf("Window move hold: %u holds, %u past the cap, %u preempted polls\n", app->holds, app->holds_capped,
+	       app->poll_races);
+	app->wm_sync = NULL;
+	fill_guest(app, a, C_RED);
+	fill_guest(app, b, C_RED);
+	struct desk_shape back = *restore;
+	back.serial = 10;
+	wm_shape(app, &back);
+	check_consistent("restored after the move test");
 }
 
 /* Fake the PMMU results independently of the platform. A 4 KiB page
@@ -367,6 +564,33 @@ static void test_visible_mac(uint32_t *clock)
 	wm_tick(start = t += 100);
 	CHECK(w->next_poll - start < 200, "no-display-share keeps twice the poll cost (%u ms)", w->next_poll - start);
 	wm_display_share = WM_DISPLAY_SHARE;
+
+	/* A shadow screen (1, 2 or 4 bits: the SE/30) converts every pixel
+	 * it presents. Two small changes far apart, as a counter and a
+	 * dialog: present each, not the 444x306 box around both
+	 * (docs/known-issues.md). */
+	wm_direct_fb = 0;
+	gfx_fill(&ms, rect_make(20, 40, 64, 16), C_BLUE);
+	gfx_fill(&ms, rect_make(400, 330, 64, 16), C_BLUE);
+	wo_lo = 5; wo_hi = 44;
+	submitted = 0;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	/* (A compared row's changed span is rounded out to whole words.) */
+	CHECK(submitted >= 2 * 64 * 16 && submitted <= 2 * 96 * 16,
+	      "two changes far apart present about their own pixels (%u)", submitted);
+	check_consistent("shadow screen: two changes far apart");
+	/* One shape keeps one rectangle: a filled circle-like stair. */
+	for (int y = 0; y < 48; y++) {
+		int half = y < 24 ? y + 8 : 55 - y;
+		gfx_fill(&ms, rect_make(200 - half, 150 + y, 2 * half, 1), C_RED);
+	}
+	submitted = 0;
+	w->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(submitted <= 96 * 48, "one drawn shape is presented as one box (%u)", submitted);
+	check_consistent("shadow screen: one shape");
+	wo_lo = wo_hi = 0;
 
 	wm_direct_fb = was_fb;
 	wm_destroy(w);
@@ -1207,6 +1431,27 @@ static void test_apple_menu(const char *dir, uint32_t *clock)
 	CHECK(!count_ev(desk, DESK_EV_MENU, -1, -1) && ncommands == n, "no Recent submenus when they are off");
 	panels_set_pref(P_SUBMENUS, 1);
 	CHECK(panels_set_pref(P_RECENT_DOCS, 9) < 0, "values out of range are refused");
+	/* Registered applications (appreg.h) after Clock, before Read Me:
+	 * rows 9 and 10 below About, 16 pixels each. */
+	test_apps[0] = "Hello";
+	test_apps[1] = "Sketch Pad";
+	ntest_apps = 2;
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 188, &t);
+	shot(dir, "08p-registered-apps");
+	n = ncommands;
+	wm_button(0, 0, ++t);
+	for (int k = 0; k < 12; k++) wm_tick(t += 40);
+	CHECK(ncommands == n+1 && commands[n] == CMD_NATIVE + 1, "a registered application by its index");
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 204, &t);
+	n = ncommands;
+	wm_button(0, 0, ++t);
+	for (int k = 0; k < 12; k++) wm_tick(t += 40);
+	CHECK(ncommands == n+1 && commands[n] == CMD_README, "Read Me follows them");
+	ntest_apps = 0;
 	*clock = t;
 }
 
@@ -1674,6 +1919,108 @@ static void test_mission_panel(const char *dir, uint32_t *clock)
 /* Finder drag image: System 7 outlines of each icon and name follow the
  * pointer, a folder window that would receive the drop gets a frame, and
  * Option adds a copy badge. Everything comes off again on release. */
+/* Expedition's fixed tile comes after Terminal's (workspace.h). With no
+ * window it starts Expedition; its windows, whatever page title they
+ * show, go to that tile and add none of their own. left is the Dock's
+ * left edge on a W x H screen with the Dock showing over windows. */
+static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	int W = scr.w, H = scr.h;
+	uint8_t *pix = scr.pix;
+	int term_x = left + 5 + 2*42 + 21, web_x = left + 5 + 3*42 + 21;
+	ncommands = 0;
+	move_to(web_x, H-25, &t);
+	check_dock_name(web_x, 3, "Expedition");
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(ncommands == 1 && commands[0] == CMD_BROWSER, "Expedition tile starts Expedition");
+	move_to(term_x, H-25, &t);
+	check_dock_name(term_x, 3, "Terminal");
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(ncommands == 2 && commands[1] == CMD_TERMINAL, "Terminal tile still starts Terminal");
+	move_to(20, 40, &t);
+	/* The globe: the equator in the grid colour, the sea beside the
+	 * middle meridian. The tile rests seven pixels above the edge. */
+	int top = H - 7 - 32, x0 = web_x - 16;
+	CHECK(pix[(top+16)*W + x0+16] == C_BLUE && pix[(top+13)*W + x0+19] == C_FACE2 &&
+	      pix[(top+16)*W + x0] == C_GRAY2, "Expedition globe in colour");
+	int saved_bits = gfx_screen_bits;
+	gfx_screen_bits = 1;
+	wm_redraw_all();
+	int only_bw = 1;
+	for (int y = top; y < top+32; y++)
+		for (int x = x0; x < x0+32; x++)
+			if (pix[y*W+x] != C_BLACK && pix[y*W+x] != C_WHITE) only_bw = 0;
+	CHECK(only_bw && pix[(top+16)*W + x0+16] == C_BLACK && pix[(top+13)*W + x0+19] == C_WHITE,
+	      "Expedition globe in black and white");
+	shot(dir, "12b-dock-expedition-1bit");
+	gfx_screen_bits = saved_bits;
+	wm_redraw_all();
+	/* The server keeps the Expedition role on a zoomable window with or
+	 * without a resize box, as it does Terminal's, and never on its own. */
+	CHECK(wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_BROWSER) &&
+	      wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER) &&
+	      wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_TERMINAL) &&
+	      wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER) &&
+	      wm_zoom_flags(DESK_WF_ZOOM) && wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_GROW),
+	      "zoomable windows keep their role, with or without a resize box");
+	CHECK(!wm_zoom_flags(DESK_WF_BROWSER) && !wm_zoom_flags(DESK_WF_GROW | DESK_WF_BROWSER) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_TERMINAL) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_POLL) && !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_RAW) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_DESKTOP) && !wm_zoom_flags(DESK_WF_ZOOM | WM_BOOT_MAC),
+	      "no other flag rides along with a zoomable window");
+	/* A window titled by its page belongs to the tile. */
+	int flags = DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER;
+	/* Expedition restricts its connection before it opens that window
+	 * (restrict.h): the restriction must let these flags through, or the
+	 * tile would never find the window. */
+	CHECK(desk_restrict_window(flags, 0) && wm_zoom_flags(flags),
+	      "a restricted connection may open Expedition's window, and the server keeps its role");
+	CHECK(desk_restrict_window(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_TERMINAL, 0) &&
+	      !wm_zoom_flags(DESK_WF_ZOOM | DESK_WF_BROWSER | DESK_WF_TERMINAL),
+	      "two roles at once pass the restriction but the server keeps neither");
+	Win *page = wm_create(300, 160, 60, 60, "A Page", flags, guest, W, NULL, WK_CLIENT);
+	int now_left = W/2;
+	while (now_left > 0 && pix[(H-47)*W+now_left-1] == C_BLACK) now_left--;
+	CHECK(now_left == left, "an Expedition window adds no Dock tile of its own");
+	CHECK(pix[(H-6)*W + web_x] == C_BLACK, "Expedition tile shows a running window");
+	check_consistent("Expedition window");
+	shot(dir, "12c-dock-expedition");
+	Win *desk = desktop_win();
+	wm_select(desk);
+	move_to(web_x, H-25, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	CHECK(wm_front() == page && ncommands == 2, "Expedition tile brings its window forward");
+	/* The tile's menu: from the bottom the window, the Dock's hiding,
+	 * Close Window, Minimize, New Window (16 pixels a row). */
+	move_to(web_x, H-25, &t);
+	wm_button(1, 1, ++t);
+	wm_button(1, 0, ++t);
+	move_to(web_x, H-154, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int j = 0; j < 4; j++) wm_tick(t += 42);
+	CHECK(ncommands == 3 && commands[2] == CMD_BROWSER, "Expedition's Dock menu opens a new window");
+	check_consistent("Expedition Dock menu");
+	wm_select(desk);
+	move_to(web_x, H-25, &t);
+	wm_button(1, 1, ++t);
+	wm_button(1, 0, ++t);
+	move_to(web_x, H-58, &t);
+	wm_button(0, 1, ++t);
+	wm_button(0, 0, ++t);
+	for (int j = 0; j < 4; j++) wm_tick(t += 42);
+	CHECK(wm_front() == page, "Expedition's Dock menu lists its windows");
+	move_to(20, 40, &t);
+	wm_destroy(page);
+	wm_redraw_all();
+	check_consistent("Expedition window closed");
+	*clock = t;
+}
+
 /* With a window open the Dock hides. Touching the bottom edge slides it
  * up over about 150 ms; moving away slides it down again. Each frame
  * repaints only the Dock's own columns. */
@@ -1851,7 +2198,7 @@ static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 	check_consistent("window enters Dock");
 	wm_move(w,W/2-50,H-90);
 	CHECK(scr.pix[top] == C_RED, "window occupies hidden Dock area");
-	move_to(W/2,H-1,&t);
+	move_to(10,H-1,&t);	/* off the tiles: a hovered tile grows over the Dock's top edge */
 	CHECK(scr.pix[top] == C_BLACK, "edge reveal while overlapping");
 	move_to(20,40,&t);
 	CHECK(scr.pix[top] == C_RED, "overlap hides Dock after leaving edge");
@@ -2098,6 +2445,182 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	*timer = t;
 }
 
+enum { FRAME_TEST_MS = 21 };
+
+/* The minimised start (docs/performance-030.md): a minimise paints the
+ * screen once and its zoom is spaced by what a step costs.
+ * One minimise: the pixels presented by the key itself, the steps drawn
+ * during the zoom, and how long the outline stayed. */
+static void minimise_once(uint32_t *clock, unsigned *key_pixels, int *steps, int *lasted)
+{
+	uint32_t t = *clock;
+	static uint8_t content[300 * 200];
+	memset(content, C_GRAY2, sizeof content);
+	Win *w = wm_create(300, 200, 180, 120, "Zoom", 0, content, 300, NULL, WK_CLIENT);
+	for (int i = 0; i < 12; i++) wm_tick(t += FRAME_TEST_MS);	/* its opening zoom */
+	check_consistent("before the minimise");
+	submitted = 0;
+	wm_key(50, 1, 0, DESK_MOD_META, ++t);
+	wm_key(50, 0, 0, DESK_MOD_META, ++t);
+	CHECK(w->minimized, "Command-M minimises the window");
+	*key_pixels = submitted;
+	/* Every later presentation is a step of the zoom or its end. */
+	*steps = 0;
+	*lasted = 0;
+	uint32_t start = t;
+	for (int i = 0; i < 40; i++) {
+		int wait = wm_timeout(t);
+		if (wait < 0 || wait > 1000) break;	/* nothing left to animate */
+		t += wait > 0 ? wait : 1;
+		submitted = 0;
+		wm_tick(t);
+		if (submitted) {
+			++*steps;
+			*lasted = (int)(t - start);
+		}
+	}
+	check_consistent("after the minimise");
+	wm_destroy(w);
+	for (int i = 0; i < 3; i++) wm_tick(t += 100);
+	*clock = t;
+}
+
+static void test_minimise_start(uint32_t *clock)
+{
+	enum { FULL = 7 };	/* a fast display draws at least this many steps */
+	int W = scr.w, H = scr.h;
+	uint8_t *deskbuf = malloc(W * H);
+	memset(deskbuf, C_GRAY3, W * H);
+	Win *desk = wm_create(W, H-20, 0, 20, "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER,
+	                      deskbuf, W, NULL, WK_CLIENT);
+	int effects = wm_effects, pacing = wm_zoom_pacing;
+	wm_effects = 1;
+	unsigned old_px, new_px;
+	int steps, lasted;
+
+	wm_zoom_pacing = 0;
+	minimise_once(clock, &old_px, &steps, &lasted);
+	CHECK(steps >= FULL, "without pacing the zoom draws every frame (%d)", steps);
+	int old_steps = steps;
+
+	wm_zoom_pacing = 1;
+	minimise_once(clock, &new_px, &steps, &lasted);
+	printf("minimise: %u pixels presented by the key, %u with one paint; %d and %d zoom steps\n",
+	       old_px, new_px, old_steps, steps);
+	CHECK(new_px >= (unsigned)(W * H) && new_px < old_px,
+	      "a minimise paints the screen once (%u pixels, %u before)", new_px, old_px);
+	CHECK(new_px < (unsigned)(W * H) + (unsigned)(W * H) / 20,
+	      "a minimise presents little beyond the one screen (%u of %d)", new_px, W * H);
+	CHECK(steps == old_steps && lasted >= 150 && lasted <= 260,
+	      "a fast display still draws every frame (%d steps, %d ms)", steps, lasted);
+
+	/* A display where every reading of the clock is 70 ms later: a step
+	 * costs 70 ms, so a second one may not come before 280 ms, after the
+	 * zoom's end. The zoom that finds this out draws one step and ends on
+	 * time; the next one is a single picture that stays as long. */
+	fake_poll_clock = 1;
+	minimise_once(clock, &new_px, &steps, &lasted);
+	CHECK(steps <= 3 && lasted >= 150 && lasted <= 260,
+	      "a zoom that turns out slow stops drawing steps (%d steps, %d ms)", steps, lasted);
+	minimise_once(clock, &new_px, &steps, &lasted);
+	printf("minimise on a slow display: %d step, %d ms\n", steps, lasted);
+	CHECK(steps == 1 && lasted >= 150 && lasted <= 260,
+	      "a slow display shows one picture and takes it off on time (%d steps, %d ms)", steps, lasted);
+	fake_poll_clock = 0;
+	/* With the real clock again, the window's opening zoom is one picture
+	 * that measures itself as fast: the minimise after it is a full zoom. */
+	minimise_once(clock, &new_px, &steps, &lasted);
+	CHECK(steps == old_steps, "a display that got fast again zooms in full (%d steps)", steps);
+
+	/* The off switch gives the old animation whatever the cost. */
+	wm_zoom_pacing = 0;
+	fake_poll_clock = 1;
+	minimise_once(clock, &new_px, &steps, &lasted);
+	fake_poll_clock = 0;
+	CHECK(steps == old_steps, "the off switch draws every frame on a slow display (%d steps)", steps);
+
+	wm_effects = effects;
+	wm_zoom_pacing = pacing;
+	wm_destroy(desk);
+	free(deskbuf);
+}
+
+/* A native client's own menus (DESK_MENU) after Edit, by mouse and by key. */
+static int bar_ink_from(int x0)
+{
+	uint8_t bg = gfx_platinum && gfx_screen_bits > 1 ? C_GRAY2 : C_WHITE;
+	for (int x = x0; x < 400; x++)
+		for (int y = 3; y < 16; y++)
+			if (scr.pix[y * scr.stride + x] != bg) return x;
+	return -1;
+}
+static void pick_row(int title_x, int row, uint32_t *t)
+{
+	move_to(title_x, 9, t);
+	wm_button(0, 1, ++*t);
+	move_to(title_x + 20, MENUBAR_H + row * 16 + 8, t);
+	wm_button(0, 0, ++*t);
+	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
+}
+static void test_app_menus(const char *dir, Win *w, uint32_t *t)
+{
+	CHECK(bar_ink_from(125) < 0, "no application menu before the client sends one");
+	struct desk_menu m = {.h = {DESK_MENU, sizeof m, w->id}, .index = 0, .n = 6, .title = "Clock"};
+	m.items[0] = (struct desk_menu_item){"Show Seconds", 1, 'S', DESK_MI_ENABLED | DESK_MI_CHECKED};
+	m.items[1] = (struct desk_menu_item){"-", 0, 0, 0};
+	m.items[2] = (struct desk_menu_item){"Reset", 2, 'R', 0};
+	m.items[3] = (struct desk_menu_item){"Today", 3, 't', DESK_MI_ENABLED};
+	m.items[4] = (struct desk_menu_item){"Leave", 4, 'Q', DESK_MI_ENABLED};
+	m.items[5] = (struct desk_menu_item){"Too big", DESK_MENU_APP, 'B', DESK_MI_ENABLED};
+	wm_set_menu(w, &m);
+	int x = bar_ink_from(125);
+	CHECK(x > 0, "the client's menu title follows Edit");
+	check_consistent("after DESK_MENU");
+	nev = 0;
+	move_to(x + 4, 9, t);
+	wm_button(0, 1, ++*t);
+	move_to(x + 24, MENUBAR_H + 8, t);
+	shot(dir, "02c-app-menu");
+	wm_button(0, 0, ++*t);
+	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 1, 0) == 1, "a menu pick sends the item's command");
+	pick_row(x + 4, 2, t);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 2, -1), "a dimmed item sends nothing");
+	pick_row(x + 4, 5, t);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + DESK_MENU_APP, -1) && !count_ev(w, DESK_EV_MENU, DESK_MENU_APP, -1),
+	      "a command out of range is dimmed");
+	wm_key(31, 1, 's', DESK_MOD_META, ++*t);
+	wm_key(31, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 1, -1) == 2, "Command-S picks Show Seconds");
+	wm_key(19, 1, 'r', DESK_MOD_META, ++*t);
+	wm_key(19, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 2, -1) && !count_ev(w, DESK_EV_KEY, 19, -1),
+	      "the key of a dimmed item is consumed");
+	wm_key(20, 1, 't', DESK_MOD_META, ++*t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 3, -1) == 1, "a lower-case key works as upper case");
+	int c0 = closes;
+	wm_key(16, 1, 'q', DESK_MOD_META, ++*t);
+	wm_key(16, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(closes == c0 + 1 && !count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 4, -1),
+	      "Command-Q stays Quit");
+	/* Changed while open: the open menu stays as it was until it closes. */
+	move_to(x + 4, 9, t);
+	wm_button(0, 1, ++*t);
+	m.items[2].flags = DESK_MI_ENABLED;
+	wm_set_menu(w, &m);
+	move_to(x + 24, MENUBAR_H + 2 * 16 + 8, t);
+	wm_button(0, 0, ++*t);
+	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 2, -1), "an item enabled while its menu was open waits for the next opening");
+	pick_row(x + 4, 2, t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 2, -1) == 1, "and then it works");
+	m.n = 0;
+	wm_set_menu(w, &m);
+	CHECK(bar_ink_from(125) < 0, "n = 0 removes the menu");
+	check_consistent("after removing the menu");
+	nev = 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -2231,6 +2754,7 @@ int main(int argc, char **argv)
 	move_to(85, 9, &t); wm_button(0, 1, ++t);
 	move_to(100, 156, &t); wm_button(0, 0, ++t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_SHOWCLIP, "Show Clipboard works without an editor");
+	test_app_menus(dir, clock, &t);
 	have_text = ncommands = nev = 0;
 	closes = 0;
 	check_consistent("after native Quit");
@@ -2622,6 +3146,7 @@ int main(int argc, char **argv)
 	wm_set_palette(app, C_RED, 1, desk_palette[C_RED]);
 	CHECK(wm_active_mac() == app, "restored app takes foreground priority");
 	check_layout_changes(app, &shape);
+	check_move_hold(app, &shape, &t);
 	move_to(90, 62, &t);
 	nev = 0;
 	wm_motion_report(&batch, 8, 2, ++t);
@@ -3187,7 +3712,7 @@ int main(int argc, char **argv)
 	wm_pin(&pin);
 	int border = scr.w/2;
 	while (border > 0 && pix[(scr.h-47)*W+border-1] == C_BLACK) border--;
-	int px = border + 5 + 3*42 + 21 - 16;
+	int px = border + 5 + 4*42 + 21 - 16;	/* the first pin, after the four fixed tiles */
 	uint8_t *row = pix + (scr.h-8)*W + px;
 	CHECK(row[0] == C_BLACK && row[1] == C_WHITE && row[30] == C_BLACK &&
 	      row[31] == C_GRAY2, "large Dock icon detail and mask");
@@ -3257,6 +3782,7 @@ int main(int argc, char **argv)
 		CHECK(pix[dock_top] == (k ? C_BLACK : C_WHITE), "Dock menu toggles visibility");
 		check_consistent("Dock menu changes hiding mode");
 	}
+	test_dock_expedition(dir, guest, left, &t);
 	/* Only six rows fit above the Dock. Keep the final commands, with
 	 * arrows on the same rows throughout both pages. */
 	move_to(10, 40, &t);
@@ -3304,7 +3830,7 @@ int main(int argc, char **argv)
 	wm_key(32, 1, 0, DESK_MOD_META | DESK_MOD_ALT, ++t);
 	check_consistent("auto-hide");
 	CHECK(pix[dock_top] == C_WHITE, "Command-Option-D enables automatic hiding");
-	move_to(W/2, H-1, &t);
+	move_to(10, H-1, &t);	/* off the tiles, as above */
 	check_consistent("edge reveal");
 	CHECK(pix[dock_top] == C_BLACK, "bottom edge reveals Dock");
 	move_to(20, 40, &t);
@@ -3509,6 +4035,7 @@ int main(int argc, char **argv)
 	}
 	printf("poll: %u polls, %u us average (host)\n", mac->polls, mac->poll_us / mac->polls);
 	(void)t0;
+	test_minimise_start(&t);
 	printf("%s (%d failures)\n", fails ? "FAILED" : "ok", fails);
 	return fails != 0;
 }

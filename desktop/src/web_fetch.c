@@ -15,6 +15,11 @@
  *	error TEXT		in place of all that: why there is no reply
  *
  * A file:// address is read here, with no helper.
+ *
+ * When Expedition is confined (web_confine.c) this process can neither
+ * start a program nor signal one: the helper is then started, waited for
+ * and ended by the starter, which is asked over a socket. The reply still
+ * comes straight from the helper, by the pipe made here.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -23,12 +28,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "web.h"
+#include "web_confine.h"
+#include "web_policy.h"
 
 #define HELPER "/usr/libexec/expedition-fetch"
+/* f->pid of a helper that is the starter's child, not ours */
+#define STARTERS (-2)
 
 static int fail(WebFetch *f, const char *why)
 {
@@ -42,22 +52,35 @@ static int hex(int c)
 	return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
 }
 
-static int read_file(WebFetch *f, const char *url)
+int web_file_path(const char *url, char *path, size_t size)
 {
-	char path[WEB_URL_MAX];
 	const char *p = url + 7;	/* after file:// */
 	size_t n = 0;
+	if (strncasecmp(url, "file://", 7) || !size) return -1;
 	p += strcspn(p, "/");	/* a host name means this computer */
-	for (; *p && *p != '?' && *p != '#' && n + 1 < sizeof path; p++) {
+	for (; *p && *p != '?' && *p != '#' && n + 1 < size; p++) {
 		if (*p == '%' && hex(p[1]) >= 0 && hex(p[2]) >= 0) {
 			path[n++] = (char)(hex(p[1]) << 4 | hex(p[2]));
 			p += 2;
 		} else path[n++] = *p;
 	}
 	path[n] = 0;
-	if (strlen(path) != n) return fail(f, "The file's name is not valid.");
+	return strlen(path) == n ? 0 : -1;
+}
+
+static int read_file(WebFetch *f, const char *url)
+{
+	char path[WEB_URL_MAX];
+	if (web_file_path(url, path, sizeof path)) return fail(f, "The file's name is not valid.");
 	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	struct stat st;
+	/* Confined, Expedition is refused every file outside a few folders,
+	 * whoever may read it. */
+	if (fd < 0 && errno == EACCES && web_confine_state() != WEB_UNCONFINED)
+		return fail(f, "Expedition may open files only in the folder Expedition in your Downloads and in "
+			       "/usr/share/doc. This file is somewhere else, or you may not read it. A file elsewhere "
+			       "that is not hidden opens if Expedition is started with it: double-click it in Finder, or "
+			       "deskweb FILE in Terminal.");
 	if (fd < 0) return fail(f, errno == ENOENT ? "There is no file with that name." :
 				errno == EACCES ? "You may not read that file." : "The file could not be opened.");
 	if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
@@ -86,21 +109,47 @@ static int read_file(WebFetch *f, const char *url)
 	return 0;
 }
 
-/* ~/.config/expedition/cookies, in folders only the user can read. */
-static const char *cookie_jar(void)
+static const char *helper = HELPER;
+static int helper_there;
+static char jar[512];
+
+/* Once, before anything is confined: is there a helper, and the cookie
+ * jar ~/.config/expedition-cookies/cookies in a folder only the user can
+ * read. The jar has a folder of its own because the helper is allowed to
+ * write there and nowhere else. One kept beside the bookmarks by an
+ * earlier Expedition is moved, but only by the start that makes the
+ * folder: the old place is one the confined deskweb can write, and a jar
+ * that a page left there later must not become the jar. */
+void web_fetch_init(void)
 {
-	static char path[512];
-	const char *home = getenv("HOME");
-	if (!home || home[0] != '/' || strlen(home) > 400) return NULL;
-	snprintf(path, sizeof path, "%s/.config", home);
-	mkdir(path, 0700);
-	snprintf(path, sizeof path, "%s/.config/expedition", home);
-	if (mkdir(path, 0700) && errno != EEXIST) return NULL;
-	snprintf(path, sizeof path, "%s/.config/expedition/cookies", home);
-	return path;
+	char dir[480], old[480];
+	struct stat st;
+	const char *home = getenv("HOME"), *other = getenv("EXPEDITION_FETCH");
+	if (other && other[0]) helper = other;
+	helper_there = !access(helper, X_OK);
+	jar[0] = 0;
+	if (!home || home[0] != '/' || strlen(home) > 400) return;
+	snprintf(dir, sizeof dir, "%s/.config", home);
+	mkdir(dir, 0700);
+	snprintf(dir, sizeof dir, "%s/" WEB_COOKIE_DIR, home);
+	int first = !mkdir(dir, 0700);
+	if (!first && errno != EEXIST) return;
+	snprintf(jar, sizeof jar, "%s/cookies", dir);
+	snprintf(old, sizeof old, "%s/.config/expedition/cookies", home);
+	if (first && !lstat(old, &st) && S_ISREG(st.st_mode) && rename(old, jar)) { /* it stays */ }
 }
 
-int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max)
+const char *web_fetch_helper(void)
+{
+	return helper_there ? helper : NULL;
+}
+
+const char *web_fetch_jar(void)
+{
+	return jar[0] ? jar : NULL;
+}
+
+int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies)
 {
 	memset(f, 0, sizeof *f);
 	f->pid = f->fd = -1;
@@ -112,35 +161,41 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 	if (scheme != WEB_HTTP && scheme != WEB_HTTPS) return fail(f, "Expedition cannot open this kind of address.");
 	size_t post_n = post ? strlen(post) : 0;
 	if (post_n > 60000) return fail(f, "The form holds more than Expedition can send.");
-	const char *helper = getenv("EXPEDITION_FETCH");
-	if (!helper || !helper[0]) helper = HELPER;
-	if (access(helper, X_OK))
+	/* Not confined when it should be: nothing from the network is read. */
+	if (web_confine_state() == WEB_CONFINE_FAILED) return fail(f, web_confine_notice());
+	if (!helper_there)
 		return fail(f, "The part of Expedition that reaches the network (expedition-fetch) is not installed on this system.");
+	int confined = web_confine_state() == WEB_CONFINED;
 	int out[2], in[2] = { -1, -1 };
-	if (pipe(out)) return fail(f, "The network helper could not be started.");
-	if (post && pipe(in)) {
+	if (pipe2(out, O_CLOEXEC)) return fail(f, "The network helper could not be started.");
+	if (post && pipe2(in, O_CLOEXEC)) {
 		close(out[0]);
 		close(out[1]);
 		return fail(f, "The network helper could not be started.");
 	}
-	const char *jar = cookie_jar();
-	pid_t pid = fork();
-	if (pid < 0) {
+	/* Confined, the starter runs it, with these pipes; it is told which
+	 * use of the cookie jar is wanted, never where the jar is. */
+	pid_t pid = !confined ? fork() : web_launch(url, accept, cookies, in[0], out[1]) ? -1 : STARTERS;
+	if (pid == -1) {
 		close(out[0]);
 		close(out[1]);
 		if (post) close(in[0]), close(in[1]);
 		return fail(f, "The network helper could not be started.");
 	}
-	if (!pid) {
+	if (!pid && !confined) {
 		const char *argv[10];
+		/* without the jar the helper sends no cookies and keeps none */
+		const char *with = cookies != WEB_NO_COOKIES && jar[0] ? jar : NULL;
 		int n = 0, null = open("/dev/null", O_RDWR);
 		dup2(post ? in[0] : null, 0);
 		dup2(out[1], 1);
 		for (int fd = 3; fd < 64; fd++) close(fd);
 		argv[n++] = helper;
 		if (accept) argv[n++] = "-a", argv[n++] = accept;
-		if (jar) argv[n++] = "-j", argv[n++] = jar;
+		if (with) argv[n++] = "-j", argv[n++] = with;
 		if (post) argv[n++] = "-p";
+		/* the jar is for this host: the helper goes to no other with it */
+		else if (with && cookies == WEB_COOKIES_HOST) argv[n++] = "-s";
 		argv[n++] = url;
 		argv[n] = NULL;
 		execv(helper, (char *const *)argv);
@@ -154,7 +209,6 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 		close(in[1]);
 	}
 	fcntl(out[0], F_SETFL, fcntl(out[0], F_GETFL) | O_NONBLOCK);
-	fcntl(out[0], F_SETFD, FD_CLOEXEC);
 	f->pid = pid;
 	f->fd = out[0];
 	return 0;
@@ -174,20 +228,27 @@ static void read_head(WebFetch *f)
 		} else if (len > 6 && !memcmp(line, "stage ", 6)) snprintf(f->stage, sizeof f->stage, "%.*s", (int)len - 6, line + 6);
 		else if (len > 7 && !memcmp(line, "status ", 7)) f->status = atoi(line + 7);
 		else if (len > 4 && !memcmp(line, "url ", 4) && len - 4 < sizeof f->url) snprintf(f->url, sizeof f->url, "%.*s", (int)len - 4, line + 4);
+		else if (len > 6 && !memcmp(line, "moved ", 6) && len - 6 < sizeof f->moved) snprintf(f->moved, sizeof f->moved, "%.*s", (int)len - 6, line + 6);
 		else if (len > 5 && !memcmp(line, "type ", 5)) snprintf(f->type, sizeof f->type, "%.*s", (int)len - 5, line + 5);
 		else if (len > 6 && !memcmp(line, "error ", 6)) snprintf(f->error, sizeof f->error, "%.*s", (int)len - 6, line + 6);
 	}
 }
 
+static int ended;	/* how the last helper ended: its wait status */
+
 static void reap(WebFetch *f, int kill_it)
 {
 	if (f->fd >= 0) close(f->fd);
 	f->fd = -1;
-	if (f->pid > 0) {
+	if (f->pid > 0 || f->pid == STARTERS) {
 		int status = 0;
-		if (kill_it) kill(f->pid, SIGKILL);
-		while (waitpid(f->pid, &status, 0) < 0 && errno == EINTR) ;
+		if (f->pid == STARTERS) status = web_launch_reap(kill_it);
+		else {
+			if (kill_it) kill(f->pid, SIGKILL);
+			while (waitpid(f->pid, &status, 0) < 0 && errno == EINTR) ;
+		}
 		if (!kill_it && !(WIFEXITED(status) && !WEXITSTATUS(status))) f->truncated = 1;
+		ended = status;
 	}
 	f->pid = -1;
 }
@@ -229,7 +290,11 @@ int web_fetch_read(WebFetch *f)
 	}
 	read_head(f);
 	f->done = 1;
-	if (!f->head && !f->error[0]) snprintf(f->error, sizeof f->error, "The network helper stopped before it had an answer.");
+	/* (signal 31 is the confinement ending a helper that made a system
+	 * call its starter's list lacks, before it could say so) */
+	if (!f->head && !f->error[0])
+		snprintf(f->error, sizeof f->error, "The network helper stopped before it had an answer (%s %d).",
+			 WIFSIGNALED(ended) ? "signal" : "status", WIFSIGNALED(ended) ? WTERMSIG(ended) : WEXITSTATUS(ended));
 	if (f->error[0]) f->truncated = 0;
 	return 1;
 }

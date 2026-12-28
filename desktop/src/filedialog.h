@@ -16,6 +16,23 @@
 
 #define FDLG_MAX 4		/* dialogs open at once (one per Mac) */
 #define FDLG_PLACES 8
+/* The question that grants a place takes no answer until it has been on
+ * the screen for FDLG_ARM_MS: what the user typed or clicked for the Mac
+ * just before it came is not an answer. Counted to the event's time_ms,
+ * from plat_now_ms() when the question was put up or, if that is later,
+ * from when its window last came to be in front and painted
+ * (wm_shown_since): the time starts again when the question was hidden. */
+#define FDLG_ARM_MS 1000
+
+/* The words of that question for ROOM pixels of bold text, in FIRST and
+ * SECOND: "Allow WHO to use "PLACE"?" on one line if it fits (1 is
+ * returned, SECOND is empty), else the place on a line of its own (2).
+ * Nothing is left to be cut off at the edge, where the user could not
+ * tell what is missing: a WHO too long for its line is left out ("this
+ * Mac"), and a place's name too long for its line ends in three dots,
+ * before the closing mark and the question mark. */
+#define FDLG_QUESTION 120
+int fdlg_question(const char *who, const char *place, int room, char first[FDLG_QUESTION], char second[FDLG_QUESTION]);
 
 /* A place beyond the shared folder that the dialog offers (grants.c): the
  * user's home folders, another volume. The Mac sees a granted place as
@@ -31,7 +48,8 @@ typedef struct {
 /* Open a dialog over OWNER (the Mac's window) for the client COOKIE.
  * ROOT is the Mac's shared folder (absolute). PLACES are the NPLACES other
  * places the user may choose in, and WHO names the Mac in the question
- * that grants one ("Photoshop", "Mac OS"). 0, or an errno value:
+ * that grants one ("Photoshop", "Mac OS"; grants_who; fdlg_question says
+ * when it is left out). 0, or an errno value:
  * EBUSY (this Mac has one open, or too many), EINVAL (malformed request),
  * ENOENT (the shared folder cannot be read as the session's user). */
 int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, void *cookie,
@@ -73,6 +91,11 @@ void plat_file_answer(void *cookie, uint32_t id, int status, int replacing, uint
  * Mac may have it): record the grant and mount the place, or what is new
  * in it, in the Mac of COOKIE. 0, or -1: the dialog then does not answer. */
 int plat_file_grant(void *cookie, const char *name);
+/* The user said no when the Mac of COOKIE looked into the place NAME by
+ * itself (DESK_FILE_PLACE): the platform does not let that Mac ask about
+ * it again while it is connected. Not called when the question went away
+ * unanswered. */
+void plat_file_deny(void *cookie, const char *name);
 /* The history of choices, a small text file in the session user's home.
  * WRITE 0: read it into TEXT (SIZE bytes, at most 4096); the count, or -1
  * if there is none. WRITE 1: replace it with the SIZE bytes of TEXT; 0 or

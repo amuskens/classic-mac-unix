@@ -35,7 +35,7 @@ if os.path.exists(ovl): os.unlink(ovl)
 subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.disk), ovl], check=True)
 
 qemu = subprocess.Popen(
-    ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram),
+    ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram),
      "-kernel", a.kernel, "-initrd", a.initrd,
      "-append", f"console=tty0 console=ttyS0 macbox {a.append}".strip(),
      "-display", "none", "-serial", "stdio", "-g", "800x600x8",

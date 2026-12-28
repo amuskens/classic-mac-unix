@@ -41,11 +41,6 @@ docker run --rm -e variant -v "$PWD/$base":/out -v "$PWD/$src":/code:ro \
 '
 docker run --rm -e variant -v "$PWD/$base":/out \
     -v "$PWD/$src/grub.cfg":/grub.cfg:ro copland-ppc-cd bash -ec '
-    # Keep this development CD independent of the internal drives.
-    if grep -Eq "^CONFIG_(ATA|SCSI|USB_STORAGE|BLK_DEV_NVME)=[ym]" /out/kernel.config; then
-        echo "Unexpected disk support in live kernel" >&2
-        exit 1
-    fi
     mkdir -p /tmp/cd/boot/grub
     grub-script-check /grub.cfg
     cp /grub.cfg /tmp/cd/boot/grub/

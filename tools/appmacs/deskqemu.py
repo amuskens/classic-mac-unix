@@ -72,11 +72,13 @@ class Desk:
         title = f"Copland OS - Linux Finder ({geometry})" if hfs else "Copland OS - Integrated desktop"
         if audio_socket:
             title += " - Audio"
-        audio = []
+        # Silent unless a test records the sound to a file: QEMU on macOS
+        # would otherwise play the guest's sound through CoreAudio.
+        audio = ["-audio", "none"]
         if audio_wav:
             audio = ["-audiodev", "wav,id=asc,path=" + os.path.abspath(audio_wav).replace(",", ",,")]
         self.qemu = subprocess.Popen(
-            ["qemu-system-m68k", "-M", "q800,audiodev=asc" if audio else "q800", *audio, "-m", str(ram), "-kernel", kernel, *(["-initrd", initrd] if initrd else []),
+            ["qemu-system-m68k", "-M", "q800,audiodev=asc" if audio_wav else "q800", *audio, "-m", str(ram), "-kernel", kernel, *(["-initrd", initrd] if initrd else []),
              "-append", consoles + append, "-g", geometry,
              *(["-icount", icount] if icount else []),
              "-chardev", f"socket,id=s0,path={self.ser_path},server=on,wait=off,logfile={self.out}/serial.log",

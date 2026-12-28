@@ -66,6 +66,9 @@ grep -qw nomacvirq /proc/cmdline && export MACBOX_VIRQ=0
 # "nomactickvirq": a POSIX timer times the Mac's 60 Hz interrupt, as before
 # patch 0151 (MACBOX_TICK_VIRQ=0, docs/kernel-personality.md section 2.10).
 grep -qw nomactickvirq /proc/cmdline && export MACBOX_TICK_VIRQ=0
+# "nomactimerbound": the Time Manager reads the clock on every tick
+# (MACBOX_TIMER_BOUND=0, docs/performance-030.md).
+grep -qw nomactimerbound /proc/cmdline && export MACBOX_TIMER_BOUND=0
 # Small machines (LC II, 10 MB): every thread reserves RLIMIT_STACK (8 MB) of
 # address space, which a 10 MB machine refuses ("tick thread: Cannot allocate
 # memory"), and the Mac RAM from the prefs must fit: use at most half of

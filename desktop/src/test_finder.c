@@ -2,6 +2,7 @@
 #include "finder.h"
 #include "finder_mac.h"
 #include "finder_types.h"
+#include "appreg.h"
 #include "gfx.h"
 #include <assert.h>
 #include <errno.h>
@@ -60,6 +61,34 @@ static void test_associations(const char *home)
 	assert(!find_handler_write(home, &other, "preview"));
 	assert(!find_handler_read(home, &other, id) && !strcmp(id, "preview"));
 	assert(find_handler_write(home, &other, "previewer") && errno == EINVAL);
+	/* Web pages go to Expedition, by their name; .htm and .html keep
+	 * separate Open with choices. A Mac TEXT file is text whatever its
+	 * name (MacRoman, CR line ends), so it keeps TEXT's default. */
+	FindType page, text;
+	assert(find_type(&page, "index.HTML", "????") && page.kind == FIND_HTML && !strcmp(page.label, ".html"));
+	assert(find_type(&other, "old.htm", "") && other.kind == FIND_HTML && strcmp(other.key, page.key));
+	assert(find_type(&text, "notes", "TEXT") && text.kind == FIND_TEXT);
+	assert(find_type(&other, "Home Page.html", "TEXT") && other.kind == FIND_TEXT && !strcmp(other.key, text.key));
+	assert(find_type(&other, "old.HTM", "TEXT") && other.kind == FIND_TEXT);
+	assert(find_type(&other, "page.html.txt", "????") && other.kind == FIND_TEXT);
+	assert(find_type(&other, "style.css", "????") && other.kind == FIND_OTHER);
+	assert(!find_type(&other, ".html", "????"));
+	assert(!find_handler_read(home, &page, id) && !id[0]);	/* Automatic: Expedition */
+	assert(!find_handler_write(home, &page, "web"));
+	assert(!find_handler_read(home, &page, id) && !strcmp(id, "web"));
+	assert(!find_handler_write(home, &page, "viewer"));
+	assert(!find_handler_read(home, &page, id) && !strcmp(id, "viewer"));
+	assert(find_handler_write(home, &page, "webby") && errno == EINVAL);
+	/* Open with lists exactly Finder's own handlers before the
+	 * applications, and each of them can be saved. */
+	static const char *const own[] = {"viewer", "preview", "web"};
+	assert(FIND_BUILTIN_HANDLERS == sizeof own / sizeof *own);
+	for (int k = 0; k < FIND_BUILTIN_HANDLERS; k++) {
+		assert(!strcmp(find_builtin_handlers[k][0], own[k]) && *find_builtin_handlers[k][1]);
+		assert(!find_handler_write(home, &page, own[k]));
+		assert(!find_handler_read(home, &page, id) && !strcmp(id, own[k]));
+	}
+	assert(!find_handler_write(home, &page, ""));
 
 	assert(!mkdir("Applications", 0700));
 	put("Applications/Game", 7);
@@ -500,6 +529,86 @@ static void test_ops(const char *tmp)
 	find_progress = NULL;
 }
 
+static void text(const char *path, const char *body, mode_t mode)
+{
+	FILE *f = fopen(path, "w");
+	assert(f && fputs(body, f) >= 0 && !fclose(f) && !chmod(path, mode));
+}
+
+/* The registry of native applications (appreg.h), owned by this user here
+ * as it is by root on a Mac. */
+static void test_registry(const char *home)
+{
+	char dir[FIND_PATH], prog[FIND_PATH], desc[FIND_PATH * 2], names[APPREG_MAX][APPREG_NAME];
+	AppEntry a;
+	snprintf(dir, sizeof dir, "%s/apps", home);
+	snprintf(prog, sizeof prog, "%s/hello-bin", home);
+	assert(!mkdir(dir, 0755));
+	appreg_dir = dir;
+	appreg_owner = getuid();
+	text(prog, "#!/bin/sh\n", 0755);
+	snprintf(desc, sizeof desc, "%s/Hello", dir);
+	char body[FIND_PATH + 128];
+	snprintf(body, sizeof body, "# the SDK example\nexec %s\nopen TEXT .md\n  open PICT\nfuture key ignored\n", prog);
+	text(desc, body, 0644);
+	assert(!appreg_get("Hello", &a) && !strcmp(a.name, "Hello") && !strcmp(a.exec, prog));
+	assert(a.nopen == 3 && !strcmp(a.open[0], "TEXT") && !strcmp(a.open[1], ".md") && a.menu);
+	/* Documents, as Finder groups them: a Mac type decides. */
+	assert(appreg_opens(&a, "notes.txt", "????") && appreg_opens(&a, "Notes.TEXT", "\0\0\0\0"));
+	assert(appreg_opens(&a, "Letter", "TEXT") && appreg_opens(&a, "README.MD", "    "));
+	assert(!appreg_opens(&a, "picture.md", "JPEG") && appreg_opens(&a, "x.jpg", "PICT"));
+	assert(!appreg_opens(&a, "movie.mov", "????") && !appreg_opens(&a, ".md", "????"));
+	/* A helper kept out of the Apple menu, and the order case ignored. */
+	snprintf(desc, sizeof desc, "%s/archiver", dir);
+	snprintf(body, sizeof body, "exec %s\nmenu no\n", prog);
+	text(desc, body, 0644);
+	snprintf(desc, sizeof desc, "%s/Zebra Paint", dir);
+	snprintf(body, sizeof body, "exec %s\n", prog);
+	text(desc, body, 0644);
+	assert(appreg_list(names, APPREG_MAX, 0) == 3 && !strcmp(names[0], "archiver") &&
+	       !strcmp(names[1], "Hello") && !strcmp(names[2], "Zebra Paint"));
+	assert(appreg_list(names, APPREG_MAX, 1) == 2 && !strcmp(names[0], "Hello"));
+	assert(appreg_list(names, 1, 0) == 1);
+	assert(!appreg_get("Zebra Paint", &a) && !a.nopen);
+	/* What it does not trust or cannot read. */
+	assert(!chmod(desc, 0664) && appreg_get("Zebra Paint", &a) < 0 && errno == EPERM);
+	assert(appreg_list(names, APPREG_MAX, 0) == 2);
+	assert(!unlink(desc) && !symlink("Hello", desc) && appreg_get("Zebra Paint", &a) < 0 && errno == EPERM);
+	assert(!unlink(desc));
+	static const char *const bad[] = {"exec bin/hello\n", "open TEX\n", "open .a/b\n", "menu maybe\n",
+	                                  "open .md\n", "exec /a b\n", "exec \x01/x\n"};
+	for (unsigned k = 0; k < sizeof bad / sizeof *bad; k++) {
+		text(desc, bad[k], 0644);
+		assert(appreg_get("Zebra Paint", &a) < 0 && errno == EINVAL);
+		assert(!unlink(desc));
+	}
+	snprintf(body, sizeof body, "exec %s/missing\n", home);
+	text(desc, body, 0644);
+	assert(appreg_get("Zebra Paint", &a) < 0 && errno == ENOENT);
+	assert(!chmod(prog, 0644) && appreg_get("Hello", &a) < 0 && errno == EPERM);
+	assert(!chmod(prog, 0775) && appreg_get("Hello", &a) < 0 && errno == EPERM);
+	assert(!chmod(prog, 0755) && !appreg_get("Hello", &a));
+	assert(!chmod(dir, 0775) && appreg_get("Hello", &a) < 0 && errno == EPERM && !chmod(dir, 0755));
+	appreg_owner = getuid() + 1;
+	assert(appreg_get("Hello", &a) < 0 && errno == EPERM && !appreg_list(names, APPREG_MAX, 0));
+	appreg_owner = getuid();
+	static const char *const names_bad[] = {"", ".rsrc", "-x", " x", "x ", "a/b", "tab\there",
+	                                        "0123456789012345678901234567890123", "caf\xc3\xa9"};
+	for (unsigned k = 0; k < sizeof names_bad / sizeof *names_bad; k++)
+		assert(!appreg_name_ok(names_bad[k]) && appreg_get(names_bad[k], &a) < 0);
+	assert(appreg_name_ok("Sketch Pad 2.0"));
+	/* Open with stores a native choice by name only. */
+	FindType md;
+	char id[264];
+	assert(find_type(&md, "a.md", "????"));
+	assert(!find_handler_write(home, &md, "native/Hello"));
+	assert(!find_handler_read(home, &md, id) && !strcmp(id, "native/Hello"));
+	assert(find_handler_write(home, &md, "native/../x") < 0 && find_handler_write(home, &md, "native/.x") < 0);
+	assert(!find_handler_write(home, &md, ""));
+	appreg_dir = APPREG_DIR;
+	appreg_owner = 0;
+}
+
 int main(void)
 {
 	char tmp[] = "/tmp/deskfinder.XXXXXX";
@@ -515,6 +624,7 @@ int main(void)
 	test_partition(tmp);
 	test_stage();
 	test_associations(tmp);
+	test_registry(tmp);
 	test_ops(tmp);
 	put(src, 1);
 	put(".rsrc/Read Me", 2);

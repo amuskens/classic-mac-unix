@@ -63,7 +63,9 @@ typedef struct {
 	void *lzw;
 	uint8_t *own;			/* a buffer in..end points into */
 	int predictor, bpp, rowbytes, have, pos, err;
-	uint8_t *row, *prev;
+	long room;			/* bytes the two rows have room for: grows to rowbytes */
+	int ended;			/* a short row was read: the stream's last */
+	uint8_t *row, *prev;		/* this row and the one before it */
 } PdfStream;
 
 /* Open a stream's data for reading through its filters. o is a P_STREAM,

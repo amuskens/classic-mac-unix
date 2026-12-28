@@ -5,8 +5,12 @@ SCSI disk image (Apple partition map, Apple driver, 512-byte blocks) that a
 real 68k Mac boots from a BlueSCSI at SCSI ID 0. Mac OS 7.5.3 starts, a
 Startup Items launcher starts Penguin 19, Penguin boots Linux with its root
 filesystem on an ext2 partition of the same disk, and rcS starts macbox on
-the System 7.5.3 partition. No initramfs is used on this path; the
-initramfs build for `qemu -kernel` keeps working.
+the System 7.5.3 partition. No initramfs is used on this path (Penguin's Ram Disk option is off), so
+an 8 MB SE/30 or a 12 MB Duo never unpacks one; the initramfs build for
+`qemu -kernel` keeps working. The rescue `initrd.gz` on Linux Boot is the
+full initramfs and needs about 17 MB for its unpacked files, so it only
+unpacks on machines of 28 MB or more (docs/known-issues.md, "32 MB q800
+panicked while unpacking the initramfs").
 
 Tested: the whole chain on QEMU q800 with the **real Quadra ROM**
 (`images/quadra.rom`, F1ACAD13) to the Finder inside macbox, and Mac OS ->
@@ -46,7 +50,7 @@ in the serial log when both extra disks precede the HDA.
 sda1  Apple_partition_map  Apple                63 blocks
 sda2  Apple_Driver43       Macintosh            32 blocks   SCSI driver (copied from ~/repo/macemu/MacOS81.hda)
 sda3  Apple_HFS            MacOS             224 MB         System 7.5.3 (BOOTVOL, default images/system753.dsk): the real Mac's boot volume; root only
-sda4  Apple_HFS            Linux Boot         16 MB         Penguin, vmlinux (stripped ELF), initrd.gz (rescue ramdisk)
+sda4  Apple_HFS            Linux Boot         16 MB         Penguin, vmlinux (stripped ELF), initrd.gz (rescue ramdisk, not loaded)
 sda5  Apple_UNIX_SVR2      Copland-<hex>      64 MB         ext2, filesystem label aux68root
 sda6  Linux_macbox         Mac               224 MB         System 7.5.3 (MACVOL): macbox's disk, written by the user's Mac
 total 529 MB; partitions start on 1 MB boundaries

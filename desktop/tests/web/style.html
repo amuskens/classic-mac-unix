@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Styles</title>
+<style>
+:root { --accent: #cc0000; --none: none; }
+.gone, #away { display: none }
+nav ul { list-style: none; padding: 0 }
+nav li { display: inline }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0) }
+.card > .title { font-weight: bold; color: var(--accent) }
+.card .deep { font-style: italic }
+h2 + p { text-align: center }
+p.note:not(.keep) { display: var(--none) }
+a[href^="https://ads."] { display: none }
+li:nth-child(2) { text-transform: uppercase }
+.big { font-size: 2em }
+.pale { color: #fefefe }
+.dark { background: #000; color: #fff }
+@media (max-width: 400px) { .wide-only { display: none } }
+@media (min-width: 401px) { .narrow-only { display: none } }
+@media print { .screen { display: none } }
+.lose { display: none !important }
+#keep.lose { display: block }
+a.plain { text-decoration: none }
+.right { text-align: right }
+</style>
+</head>
+<body bgcolor="#ffffff">
+<nav><ul><li><a href="/a">Alpha</a></li> <li><a href="/b">beta</a></li> <li><a href="/c">Gamma</a></li></ul></nav>
+<p class="gone">gone by class</p>
+<p id="away">gone by id</p>
+<p><span class="sr-only">screen reader only</span>Seen text</p>
+<div class="card"><span class="title">Card title</span> <span><span class="deep">deep</span></span></div>
+<div class="title">Not a card title</div>
+<h2>Heading</h2>
+<p>Centred after heading</p>
+<p>Not centred</p>
+<p class="note">hidden note</p>
+<p class="note keep">kept note</p>
+<a href="https://ads.example/x">advert</a> <a href="https://example.org/">real link</a>
+<p class="big">Large words</p>
+<p class="pale">Pale words</p>
+<p class="dark">Dark words</p>
+<p class="wide-only">wide only</p>
+<p class="narrow-only">narrow only</p>
+<p class="screen">screen words</p>
+<p class="lose">lost words</p>
+<p class="lose" id="keep">lost despite id</p>
+<p style="display:none">inline hidden</p>
+<p style="color: red; font-weight: bold">inline red</p>
+<p><a class="plain" href="/p">plain link</a></p>
+<p class="right">right words</p>
+<p><font color="green" size="6">Old green</font></p>
+</body>
+</html>

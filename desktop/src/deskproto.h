@@ -23,7 +23,9 @@
 #include <stdint.h>
 #include "../../macbox/sf_layout.h"
 
-#define DESK_PROTO_VERSION 1
+/* 2: desk_shape carries a serial; DESK_SYNC_WANT and DESK_SYNC (macbox and
+ * the desktop are built and shipped together; nothing checks the number) */
+#define DESK_PROTO_VERSION 2
 #define DESK_SOCKET_DEFAULT "/run/desk/socket"
 #define DESK_MAX_MSG 1024
 #define DESK_TITLE_LEN 48
@@ -61,6 +63,10 @@ enum {
 	DESK_DIRECT_STATE,	/* desk_direct: the client's direct drawing state (see DESK_DIRECT) */
 	DESK_FILE_LAYOUT,	/* desk_file_layout: an application's customised dialog, before its
 				 * DESK_FILE_ASK (same id) and again whenever its items change */
+	DESK_SYNC_WANT,		/* desk_hdr: an app Mac asks for its window's sync page (DESK_SYNC) */
+	DESK_RESTRICT,		/* desk_hdr: from now on this connection has one plain window and the
+				 * clipboard, and nothing else (rules: restrict.h). There is no way back. */
+	DESK_MENU,		/* desk_menu: one of a native window's own menus, after Edit */
 	/* server -> client */
 	DESK_WELCOME = 64,	/* desk_welcome */
 	DESK_WINDOW,		/* desk_window, with the buffer fd */
@@ -71,6 +77,7 @@ enum {
 	DESK_FILE_ANSWER,	/* desk_file_answer: the user's choice in a native Open or Save dialog */
 	DESK_DIRECT,		/* desk_direct (+ two fds when on): draw straight into the frame buffer, or stop */
 	DESK_FILE_HIT,		/* desk_file_hit: the dialog opened, or the user used one of the application's items */
+	DESK_SYNC,		/* desk_hdr + the fd of a page holding a struct desk_wm_sync */
 };
 
 /* window flags */
@@ -97,6 +104,9 @@ enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_D
 #define DESK_WF_APP 0x08       /* app Mac, invisible until the first shape */
 #define DESK_WF_FBSTRIDE 0x10000 /* request only: a screen-sized 8-bit raw window gets the
 				  * frame buffer's stride, so that it can draw there directly */
+#define DESK_WF_BROWSER 0x20000 /* an Expedition window: it belongs to the Dock's Expedition
+				 * tile, whatever page title it shows */
+/* 0x400 is WM_BOOT_MAC (wm.h), which the server sets itself. */
 
 #define DESK_DOCK_TRASH 0xffff
 #define DESK_DOCK_CONTEXT 1 /* value: reveal a pin or confirm emptying Trash */
@@ -163,6 +173,34 @@ struct desk_edit_state {
 	uint32_t mask;
 };
 
+/*
+ * A native window's own menus (docs/sdk.md), shown after Edit while the
+ * window is in front. Send one desk_menu per menu, again whenever an item
+ * changes, and with n = 0 to remove it. A pick arrives as DESK_EV_MENU
+ * with code DESK_MENU_APP + the item's cmd. key: Command and that letter
+ * or digit (upper case). The desktop ignores the keys of its own commands
+ * (DESK_MENU_RESERVED), and the menus of Finder windows and Macs.
+ */
+#define DESK_MENUS 3
+#define DESK_MENU_ITEMS 20
+#define DESK_MENU_LABEL 32
+#define DESK_MENU_TITLE 16
+#define DESK_MENU_APP 0x4000
+#define DESK_MENU_RESERVED "QWZXCVA"
+enum { DESK_MI_ENABLED = 1, DESK_MI_CHECKED = 2 };
+struct desk_menu_item {
+	char label[DESK_MENU_LABEL];	/* MacRoman; "-" is a separator line */
+	uint16_t cmd;			/* 0 .. DESK_MENU_APP - 1 */
+	uint8_t key, flags;		/* DESK_MI_* */
+};
+struct desk_menu {
+	struct desk_hdr h;
+	uint8_t index, n;		/* 0 .. DESK_MENUS - 1; items in use */
+	char title[DESK_MENU_TITLE];
+	uint16_t reserved;
+	struct desk_menu_item items[DESK_MENU_ITEMS];
+};
+
 /* Unsigned 8-bit mono at 22050 Hz. Capture is requested only during
  * an active read. The server independently checks focus and permission. */
 #define DESK_FRAMES 368
@@ -180,6 +218,31 @@ struct desk_shape {
 	struct desk_hdr h;
 	uint16_t count, closing;
 	struct desk_rect rects[DESK_RECTS];
+	uint32_t serial;	/* counts the shapes the client sent (desk_wm_sync.shape) */
+};
+
+/* Window moves and closes (docs/desktop.md, "Window moves and closes").
+ * An app Mac moves, closes and reorders its windows itself, and its screen
+ * shows the result (the old place painted with the Mac's desktop) before
+ * the desktop has the new shape. The page DESK_SYNC hands over (one page,
+ * a sealed memfd the server maps read-only and the client writes) says
+ * when pixels and shape belong together:
+ *   busy   nonzero while the Mac is inside a Window Manager call that
+ *          moves, sizes, shows, hides, reorders or closes windows
+ *          (macbox/basilisk/wm_sync_macbox.cpp); DESK_WM_GAP after such
+ *          a call emptied the application's window list, while the client
+ *          waits to see whether its next window comes before it sends the
+ *          empty shape (an installer closing one dialog and opening the
+ *          next, which NewWindow and GetNewDialog do not announce);
+ *   shape  the serial of the last desk_shape the client sent, written
+ *          before it is sent.
+ * The server does not copy the window's pixels while busy is set or its
+ * last shape's serial is not shape (at most WM_HOLD_MS in a row, or
+ * WM_GAP_MS when busy is DESK_WM_GAP). */
+#define DESK_WM_GAP 2
+struct desk_wm_sync {
+	uint32_t busy;
+	uint32_t shape;
 };
 
 /* Sent only when the state changes. busy = 1: Mac OS has not reached an

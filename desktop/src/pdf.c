@@ -11,11 +11,12 @@
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
+#include "bounds.h"
 #include "inflate.h"
 #include "lzw.h"
 #include "pdf.h"
 
-enum { MAX_OBJECTS = 2000000, MAX_DEPTH = 24 };
+enum { MAX_OBJECTS = 2000000, MAX_DEPTH = 24, MAX_WORK = 1 << 30 };
 
 typedef struct {
 	uint32_t off;		/* in the file, or the number of the object stream */
@@ -298,10 +299,11 @@ static int grow(Pdf *pdf, int n)
 	return 0;
 }
 
-/* The newest section of the table is read first and wins. */
-static void set(Pdf *pdf, int num, int type, uint32_t off, int idx, int force)
+/* The newest section of the table is read first and wins. num is a
+ * number from the file, or the sum of two. */
+static void set(Pdf *pdf, int64_t num, int type, uint32_t off, int idx, int force)
 {
-	if (num < 0 || grow(pdf, num + 1)) return;
+	if (num < 0 || num >= MAX_OBJECTS || grow(pdf, (int)num + 1)) return;
 	if (pdf->x[num].type && !force) return;
 	pdf->x[num].type = type;
 	pdf->x[num].off = off;
@@ -342,25 +344,43 @@ static int parse_at(Pdf *pdf, size_t off, int num, PdfObj *o)
 	return 1;
 }
 
+/* The unpacked object stream number num, or NULL. The pointer is good
+ * until the next call.
+ *
+ * Reading a stream resolves references (its /Length, its filters), and
+ * one to an object kept in another object stream comes back here and
+ * grows the list, which moves it. So the new entry is filled in only at
+ * the end, through the list as it is then, and nothing here keeps a
+ * pointer into the list across those calls. Until then the entry has no
+ * data, which makes a stream that needs itself come to nothing. */
 static ObjStm *objstm(Pdf *pdf, int num)
 {
 	for (int i = 0; i < pdf->nos; i++)
 		if (pdf->os[i].num == num) return pdf->os[i].buf ? &pdf->os[i] : NULL;
-	ObjStm *os = realloc(pdf->os, (pdf->nos + 1) * sizeof *os);
-	if (!os) return NULL;
-	pdf->os = os;
-	os = &os[pdf->nos++];
-	memset(os, 0, sizeof *os);
-	os->num = num;
+	ObjStm *list = realloc(pdf->os, (pdf->nos + 1) * sizeof *list);
+	if (!list) return NULL;
+	pdf->os = list;
+	int at = pdf->nos++;
+	memset(&list[at], 0, sizeof *list);
+	list[at].num = num;
 	PdfObj s, v;
+	size_t n = 0;
 	if (num < 0 || num >= pdf->nx || pdf->x[num].type != 1 || !parse_at(pdf, pdf->x[num].off, num, &s) || s.type != P_STREAM) return NULL;
 	if (!pdf_get(pdf, &s, "First", &v) || v.type != P_INT || v.num < 0) return NULL;
-	os->first = v.num;
 	if (pdf->used >= pdf->max_work) return NULL;
-	os->buf = pdf_stream_all(pdf, &s, &os->n, pdf->max_work - pdf->used);
-	if (!os->buf) return NULL;
-	if ((size_t)os->first > os->n) os->first = os->n;
-	pdf->used += os->n;
+	uint8_t *buf = pdf_stream_all(pdf, &s, &n, pdf->max_work - pdf->used);
+	if (!buf) return NULL;
+	/* The object streams it needed were read meanwhile and count too:
+	 * a chain of them must not hold the allowance once each. */
+	if (pdf->used >= pdf->max_work || n > pdf->max_work - pdf->used) {
+		free(buf);
+		return NULL;
+	}
+	ObjStm *os = &pdf->os[at];
+	os->first = (size_t)v.num > n ? (int)n : v.num;
+	os->buf = buf;
+	os->n = n;
+	pdf->used += n;
 	return os;
 }
 
@@ -382,7 +402,7 @@ static int load(Pdf *pdf, int num, PdfObj *o)
 				if (!(p = pdf_token(p, end, &a)) || !(p = pdf_token(p, end, &b))) break;
 				if (a.type != P_INT || b.type != P_INT) break;
 				if (a.num != num || (i != x->idx && x->idx != 0xffff)) continue;
-				if (b.num >= 0 && (size_t)os->first + b.num < os->n)
+				if (b.num >= 0 && (size_t)b.num < os->n - os->first)
 					ok = pdf_token(os->buf + os->first + b.num, os->buf + os->n, o) != NULL;
 				break;
 			}
@@ -414,7 +434,9 @@ static uint8_t *read_all(PdfStream *s, size_t *n, size_t max)
 		got += r;
 		if (got >= max) break;
 		if (got == cap) {
-			uint8_t *more = realloc(buf, cap *= 2);
+			/* No further than max: twice a large size wraps to nothing. */
+			cap = cap > max / 2 ? max : cap * 2;
+			uint8_t *more = realloc(buf, cap);
 			if (!more) break;
 			buf = more;
 		}
@@ -426,8 +448,9 @@ static uint8_t *read_all(PdfStream *s, size_t *n, size_t max)
 /* The filters that are small enough to undo in one go. */
 static uint8_t *unwrap(int id, const uint8_t *in, size_t n, size_t *outn, size_t max)
 {
-	size_t cap = id == 3 ? n / 5 * 4 + 8 : id == 4 ? n / 2 + 2 : n * 2 + 256, got = 0;
-	if (cap > max + 256) cap = max + 256;
+	/* max is at most MAX_WORK, so nothing here can wrap. */
+	size_t lim = max + 256, cap = id == 3 ? n / 5 * 4 + 8 : id == 4 ? n / 2 + 2 : n < lim ? n * 2 + 256 : lim, got = 0;
+	if (cap > lim) cap = lim;
 	uint8_t *out = malloc(cap);
 	if (!out) return NULL;
 	if (id == 3) {		/* ASCII85 */
@@ -473,7 +496,7 @@ static uint8_t *unwrap(int id, const uint8_t *in, size_t n, size_t *outn, size_t
 			int c = in[i++], run = c < 128 ? c + 1 : 257 - c;
 			if (got + run > max) break;
 			if (got + run > cap) {
-				cap = cap * 2 < max + 256 ? cap * 2 : max + 256;
+				cap = cap * 2 < lim ? cap * 2 : lim;
 				uint8_t *more = realloc(out, cap);
 				if (!more) break;
 				out = more;
@@ -525,6 +548,41 @@ static long raw_fill(PdfStream *s, uint8_t *out, long n)
 	return got;
 }
 
+/* The next row of a stream with a predictor, as it is stored: up to
+ * rowbytes bytes into s->row. Returns how many there were.
+ *
+ * The two rows are as long as the file says, up to a quarter of the
+ * reader's allowance each, but a stream may hold far less than one row
+ * and a page may name thousands of such streams. So the rows are given
+ * room as bytes really arrive, twice as much each time, and nothing is
+ * cleared or gone over beyond what was read. The row before the first
+ * reads as zeros. */
+static long row_fill(PdfStream *s)
+{
+	long got = 0;
+	while (got < s->rowbytes) {
+		if (got == s->room) {
+			/* A row is a quarter of a gigabyte at most (see
+			 * pdf_stream_open), so twice the room fits a long. */
+			long room = s->room ? s->room * 2 : 4096;
+			if (room > s->rowbytes) room = s->rowbytes;
+			uint8_t *row = realloc(s->row, room), *prev = row ? realloc(s->prev, room) : NULL;
+			if (row) s->row = row;
+			if (prev) s->prev = prev;
+			if (!row || !prev) {
+				s->err = 1;
+				return 0;
+			}
+			memset(prev + s->room, 0, room - s->room);
+			s->room = room;
+		}
+		long r = raw_fill(s, s->row + got, s->room - got);
+		got += r;
+		if (got < s->room) break;
+	}
+	return got;
+}
+
 long pdf_stream_read(PdfStream *s, uint8_t *out, long n)
 {
 	if (n <= 0 || s->err) return 0;
@@ -533,16 +591,20 @@ long pdf_stream_read(PdfStream *s, uint8_t *out, long n)
 	while (done < n) {
 		if (s->pos == s->have) {
 			int tag = 0, bpp = s->bpp;
-			uint8_t *row = s->row, *prev = s->prev, t;
+			uint8_t t;
+			if (s->ended) break;
 			if (s->predictor >= 10) {
 				if (raw_fill(s, &t, 1) != 1) break;
 				tag = t;
 			}
-			long got = raw_fill(s, row, s->rowbytes);
+			long got = row_fill(s);
 			if (got <= 0) break;
-			memset(row + got, 0, s->rowbytes - got);
+			/* A short row is the stream's last: the row kept for the
+			 * next one holds only what was read. */
+			if (got < s->rowbytes) s->ended = 1;
+			uint8_t *row = s->row, *prev = s->prev;
 			if (s->predictor == 2) tag = 1;
-			for (int i = 0; i < s->rowbytes; i++) {
+			for (long i = 0; i < got; i++) {
 				int a = i >= bpp ? row[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0, add = 0;
 				if (tag == 1) add = a;
 				else if (tag == 2) add = b;
@@ -553,7 +615,7 @@ long pdf_stream_read(PdfStream *s, uint8_t *out, long n)
 				}
 				row[i] += add;
 			}
-			memcpy(prev, row, s->rowbytes);
+			memcpy(prev, row, got);
 			s->have = got;
 			s->pos = 0;
 		}
@@ -626,7 +688,11 @@ int pdf_stream_open(Pdf *pdf, const PdfObj *o, PdfStream *s)
 			if (s->predictor == 2 && bpc != 8) s->predictor = 1;
 			s->rowbytes = (colors * bpc * columns + 7) / 8;
 			s->bpp = (colors * bpc + 7) / 8;
-			if (s->predictor > 1 && (!(s->row = calloc(1, s->rowbytes)) || !(s->prev = calloc(1, s->rowbytes)))) goto fail;
+			/* Two rows are kept: they come out of the reader's
+			 * allowance, a quarter each at most, not out of whatever
+			 * the file asks (64 MB). pdf_stream_read gives them room
+			 * as the stream's bytes arrive. */
+			if (s->predictor > 1 && s->rowbytes > pdf->max_work / 4) goto fail;
 		}
 		if (last) break;
 		/* More filters follow: undo this one whole. What is left is
@@ -694,8 +760,11 @@ static uint32_t be(const uint8_t *p, int n)
 }
 
 /* One section of the table at off. Returns where the one before it is,
- * or -1. */
-static long read_xref(Pdf *pdf, size_t off)
+ * or -1. stream_only: the section is the one a table's /XRefStm names,
+ * which can only be a stream. A stream names no further one, so this
+ * goes one level deep and no deeper; a table whose /XRefStm led to a
+ * table again (itself, say) went on until the stack ran out. */
+static long read_xref(Pdf *pdf, size_t off, int stream_only)
 {
 	const uint8_t *end = pdf->d + pdf->n, *p;
 	PdfObj a, b, c, o, v;
@@ -703,6 +772,7 @@ static long read_xref(Pdf *pdf, size_t off)
 	if (off >= pdf->n) return -1;
 	p = skip_ws(pdf->d + off, end);
 	if (end - p > 4 && !memcmp(p, "xref", 4)) {
+		if (stream_only) return -1;
 		p += 4;
 		for (;;) {
 			if (!(p = pdf_token(p, end, &a))) return -1;
@@ -712,13 +782,13 @@ static long read_xref(Pdf *pdf, size_t off)
 			for (int i = 0; i < b.num; i++) {
 				if (!(p = pdf_token(p, end, &o)) || !(p = pdf_token(p, end, &v)) || !(p = pdf_token(p, end, &c))) return -1;
 				if (o.type != P_INT || c.type != P_OP) return -1;
-				set(pdf, a.num + i, *c.p == 'n' ? 1 : 3, o.num, 0, 0);
+				set(pdf, (int64_t)a.num + i, *c.p == 'n' ? 1 : 3, o.num, 0, 0);
 			}
 		}
 		if (!pdf_token(p, end, &o) || o.type != P_DICT) return -1;
 		trailer(pdf, &o);
 		/* A file for old and new readers keeps more in a stream. */
-		if (pdf_get_raw(&o, "XRefStm", &v) && v.type == P_INT && v.num > 0) read_xref(pdf, v.num);
+		if (pdf_get_raw(&o, "XRefStm", &v) && v.type == P_INT && v.num > 0) read_xref(pdf, v.num, 1);
 		if (pdf_get_raw(&o, "Prev", &v) && v.type == P_INT) prev = v.num;
 		return prev;
 	}
@@ -742,10 +812,10 @@ static long read_xref(Pdf *pdf, size_t off)
 			count = pdf_int(&v);
 		} else if (section)
 			break;
-		for (int i = 0; i < count && (size_t)(q - buf) + step <= n; i++, q += step) {
+		for (int i = 0; i < count && span_ok(q - buf, step, n); i++, q += step) {
 			int type = w[0] ? be(q, w[0]) : 1;
 			uint32_t f2 = be(q + w[0] + (w[1] > 4 ? w[1] - 4 : 0), w[1] > 4 ? 4 : w[1]), f3 = be(q + w[0] + w[1], w[2]);
-			set(pdf, first + i, type == 1 ? 1 : type == 2 ? 2 : 3, f2, type == 2 && f3 < 0xffff ? f3 : 0xffff, 0);
+			set(pdf, (int64_t)first + i, type == 1 ? 1 : type == 2 ? 2 : 3, f2, type == 2 && f3 < 0xffff ? f3 : 0xffff, 0);
 		}
 	}
 	free(buf);
@@ -786,8 +856,10 @@ static void rebuild(Pdf *pdf)
 			if (!os) continue;
 			const uint8_t *p = os->buf, *end = os->buf + os->first;
 			PdfObj a, b;
+			/* The numbers are the file's: one below zero is no place in
+			 * the table to look at. */
 			while ((p = pdf_token(p, end, &a)) && (p = pdf_token(p, end, &b)) && a.type == P_INT && b.type == P_INT)
-				if (a.num >= count || !pdf->x[a.num].type) set(pdf, a.num, 2, num, 0xffff, 0);
+				if (a.num >= 0 && (a.num >= count || !pdf->x[a.num].type)) set(pdf, a.num, 2, num, 0xffff, 0);
 		}
 	}
 	for (const uint8_t *t = d; (t = memmem(t, d + n - t, "trailer", 7)); t += 7)
@@ -943,7 +1015,8 @@ Pdf *pdf_open(const uint8_t *d, size_t n, long max_work, const char **err)
 	if (!pdf) return NULL;
 	pdf->d = d;
 	pdf->n = n;
-	pdf->max_work = max_work < (256L << 10) ? 256L << 10 : max_work;
+	/* At most a gigabyte, so that sizes worked out from it fit 32 bits. */
+	pdf->max_work = max_work < (256L << 10) ? 256L << 10 : max_work > MAX_WORK ? MAX_WORK : max_work;
 	if (grow(pdf, 1)) goto fail;
 	pdf->nx = 0;
 	/* The table is found from the end of the file. */
@@ -953,7 +1026,7 @@ Pdf *pdf_open(const uint8_t *d, size_t n, long max_work, const char **err)
 	PdfObj v;
 	if (sx && pdf_token(sx + 9, d + n, &v) && v.type == P_INT) {
 		long off = v.num;
-		for (int i = 0; i < 64 && off >= 0; i++) off = read_xref(pdf, off);
+		for (int i = 0; i < 64 && off >= 0; i++) off = read_xref(pdf, off, 0);
 	}
 	if (!usable(pdf)) {
 		rebuild(pdf);

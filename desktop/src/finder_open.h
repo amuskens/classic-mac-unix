@@ -4,8 +4,10 @@
 struct OpenWith {
 	FindType type;
 	UiState ui;
-	int count, choice, original;
+	int count, capacity, choice, original;
 	char automatic[96];
+	const char *doc;	/* the document's name and Mac type, for native handlers */
+	char doc_type[4];
 	const char **labels;
 	char **ids;
 };
@@ -63,6 +65,10 @@ static int handler_path(const char *id, char *path, MacInfo *m)
 {
 	int profile = !strncmp(id, "profile/", 8);
 	struct stat st;
+	if (!strncmp(id, "native/", 7)) {
+		AppEntry a;
+		return !appreg_get(id + 7, &a) && a.nopen && !find_join(path, appreg_dir, id + 7);
+	}
 	if (find_join(path, profile ? PROFILES : APPS, id + (profile ? 8 : 4)) || lstat(path, &st))
 		return 0;
 	if (!profile && S_ISLNK(st.st_mode)) {
@@ -74,6 +80,7 @@ static int handler_path(const char *id, char *path, MacInfo *m)
 
 static int add_handler(OpenWith *o, const char *id, const char *label)
 {
+	if (o->count >= o->capacity) return -1;
 	char *name = strdup(label), *key = strdup(id);
 	if (!name || !key) { free(name); free(key); return -1; }
 	o->labels[o->count] = name;
@@ -90,15 +97,28 @@ static int catalog_handlers(OpenWith *o, const char *saved, char *player)
 	scan(&apps);
 	int best = 0, rc = -1;
 	if (o) {
-		o->labels = calloc(apps.count + 4, sizeof *o->labels);
-		o->ids = calloc(apps.count + 4, sizeof *o->ids);
+		/* Automatic, Finder's own handlers, every application, and the
+		 * saved choice when it is no longer there. */
+		o->capacity = 1 + FIND_BUILTIN_HANDLERS + apps.count + 1;
+		o->labels = calloc(o->capacity, sizeof *o->labels);
+		o->ids = calloc(o->capacity, sizeof *o->ids);
 		if (!o->labels || !o->ids || !(o->ids[0] = strdup(""))) goto done;
 		o->labels[0] = o->automatic;
 		o->count = 1;
-		if (add_handler(o, "viewer", "Text Viewer") || add_handler(o, "preview", "Preview")) goto done;
+		for (int k = 0; k < FIND_BUILTIN_HANDLERS; k++)
+			if (add_handler(o, find_builtin_handlers[k][0], find_builtin_handlers[k][1])) goto done;
 	}
 	for (int j = 0; j < apps.count; j++) {
 		Item *a = apps.items + j;
+		if (a->shortcut && below(a->shortcut, appreg_dir)) {
+			/* A native application lists only the documents it declares. */
+			AppEntry n;
+			char id[APPREG_NAME + 8];
+			if (!o || appreg_get(a->name, &n) || !appreg_opens(&n, o->doc, o->doc_type)) continue;
+			snprintf(id, sizeof id, "native/%s", n.name);
+			if (add_handler(o, id, n.name)) goto done;
+			continue;
+		}
 		int profile = !!a->shortcut;
 		if (profile && !document_profile(a->shortcut, &a->st, a->mac.creator)) continue;
 		char id[264], title[256];
@@ -134,6 +154,22 @@ done:
 	return rc;
 }
 
+/* Automatic's registered application for a document (appreg.h): the
+ * first by name that declares it, as "native/NAME" in id. */
+static int native_default(const char *name, const char type[4], char id[264])
+{
+	char apps[APPREG_MAX][APPREG_NAME];
+	int n = appreg_list(apps, APPREG_MAX, 0);
+	for (int k = 0; k < n; k++) {
+		AppEntry a;
+		if (!appreg_get(apps[k], &a) && appreg_opens(&a, name, type)) {
+			snprintf(id, 264, "native/%s", a.name);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static int simple_text(const FindType *type, const char *path)
 {
 	return type->kind == FIND_TEXT && below(path, share);
@@ -146,17 +182,22 @@ static void prepare_open_with(View *v, const char *p, const Item *i)
 	OpenWith *o = v->open_with = calloc(1, sizeof *o);
 	if (!o) return;
 	o->type = type;
+	o->doc = base(p);
+	memcpy(o->doc_type, i->mac.type, 4);
 	char saved[264], player[264] = "";
 	int bad = find_handler_read(home, &type, saved);
 	if (catalog_handlers(o, saved, player)) { free_open_with(v); return; }
+	o->doc = NULL;	/* (p is the caller's) */
 	const char *def = "Text Viewer";
 	if (type.kind == FIND_MOVIE) {
 		def = "MoviePlayer missing";
-		for (int k = 2; *player && k < o->count; k++)
+		for (int k = 1 + FIND_BUILTIN_HANDLERS; *player && k < o->count; k++)
 			if (!strcmp(o->ids[k], player)) def = o->labels[k];
 	}
+	else if (type.kind == FIND_HTML) def = "Expedition";
 	else if (simple_text(&type, p)) def = "SimpleText";
 	else if (preview_file_kind(p, i->mac.type)) def = "Preview";
+	else if (native_default(base(p), i->mac.type, player)) def = player + 7;
 	else if (i->st.st_size > 1024*1024 || (!i->st.st_size && (i->mac.size || below(p, share))))
 		def = "Get Info";
 	snprintf(o->automatic, sizeof o->automatic, "Automatic (%.70s)", def);

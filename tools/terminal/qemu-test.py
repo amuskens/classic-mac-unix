@@ -62,7 +62,7 @@ def step(name, ok, detail=""):
 ovl = f"{OUT}/disk-overlay.qcow2"
 subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.disk), ovl], check=True)
 qemu = subprocess.Popen(
-    ["qemu-system-m68k", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", a.initrd,
+    ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", a.initrd,
      # --recolour: a root shell on the serial console stands in for Mac code
      # setting the palette (only macbox, or root, may open /dev/fb0)
      "-append", "console=tty0 console=ttyS0 macbox" + (" rootshell" if a.recolour else ""), "-display", "none", "-g", "800x600x8",

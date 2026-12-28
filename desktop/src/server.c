@@ -59,8 +59,11 @@
 #include "filedialog.h"
 #include "grants.h"
 #include "route.h"
+#include "appreg.h"
+#include "restrict.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
+#include "pin.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
@@ -80,6 +83,9 @@ typedef struct Client {
 	char name[32];
 	int nwins;
 	int mac;		/* has a raw-input window: a macbox (see new_window) */
+	int restricted;		/* sent DESK_RESTRICT (restrict.h): for good */
+	int opened;		/* windows it has ever opened */
+	unsigned restrict_refused;
 	int verified_mac, manage_nice, launch_nice, applied_nice, policy;
 	int was_front, was_exclusive, was_full, was_playing, on_sound_rung;
 	/* The sound rung (mac_priority.h): until when desk counts the Mac as
@@ -96,6 +102,9 @@ typedef struct Client {
 	ClipPeer clip;		/* the session clipboard's view of it (clip.c) */
 	RoutePeer route;	/* its requests to open documents in app Macs (route.c) */
 	int places_mounted;	/* its granted places were mounted when it connected (grants.c) */
+	PlaceAsks asks;		/* a Mac's requests about places: their rate, the user's refusals */
+	int named;		/* its DESK_HELLO came: the name stays */
+	uint32_t file_refused;	/* its file dialog requests that were refused, for the log */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -386,6 +395,130 @@ int plat_mouse_pending(void)
 static int sound_priority_switch(void)
 {
 	return !getenv("DESK_NO_SOUND_PRIORITY") && access("/etc/desk/no-sound-priority", F_OK) != 0;
+}
+
+/* Keep the code that draws the screen in memory, within a budget (pin.h).
+ * DESK_NO_PIN or /etc/desk/no-pin leaves it all to the kernel. */
+extern void desk_pin_text_begin(void), desk_pin_text_end(void);
+extern const char desk_pin_data_begin[], desk_pin_data_end[];
+static long meminfo_kb(const char *key);
+static void pin_hot(void)
+{
+	if (getenv("DESK_NO_PIN") || access("/etc/desk/no-pin", F_OK) == 0) {
+		LOG("pin: off");
+		return;
+	}
+	long total = meminfo_kb("MemTotal"), page = sysconf(_SC_PAGESIZE);
+	size_t budget = pin_budget(total);
+	if (page <= 0) budget = 0;
+	struct pin_range part[2];
+	part[0] = pin_pages((uintptr_t)desk_pin_text_begin, (uintptr_t)desk_pin_text_end, page, budget);
+	part[1] = pin_pages((uintptr_t)desk_pin_data_begin, (uintptr_t)desk_pin_data_end, page,
+	                    budget - part[0].len);
+	for (int i = 0; i < 2; i++)
+		if (part[i].len && mlock((void *)part[i].start, part[i].len)) {
+			LOG("pin: %s: %s", i ? "tables" : "code", strerror(errno));
+			part[i].len = 0;
+		}
+	LOG("pin: %lu K of code and %lu K of tables kept in memory (budget %lu K of %ld K)",
+	    (unsigned long)part[0].len / 1024, (unsigned long)part[1].len / 1024,
+	    (unsigned long)budget / 1024, total);
+}
+
+/* What a change of the front window read back from the disk: a way to see
+ * whether the pin holds the right pages. With DESK_PIN_TRACE or
+ * /etc/desk/pin-trace, desk notes which pages of its own program file
+ * are in memory (mincore(); the answer is the same for every process
+ * that runs the file, so the Finder's misses show too) when a key or the
+ * mouse arrives, before acting on it and at most once a second. Three
+ * seconds after the front window changes it logs the pages that came in
+ * since the last note, as offsets into the file's image and page counts.
+ * mincore() looks every page up in the page cache: a note or a report
+ * of the 380 pages costs 0.15 to 0.3 s on a 16 MHz 68030, which is why
+ * this is a diagnostic with a switch of its own (the session starts
+ * desk with -v) and not the way desk chooses what to lock. A miss brings its neighbours along (the kernel reads up to 32
+ * pages around it), so one line is one miss or a few. */
+extern char __executable_start[], _edata[];
+static struct {
+	int on, pending, front;
+	uint32_t noted, due;
+	unsigned char *seen, *now;
+	size_t pages, page;
+	uintptr_t base;
+	long majflt;
+} pin_trace;
+
+static long major_faults(void)
+{
+	struct rusage ru;
+	return getrusage(RUSAGE_SELF, &ru) ? 0 : ru.ru_majflt;
+}
+
+/* mincore() refuses a range with a hole (between the program's code and
+ * its data): halve it until the hole is alone, and call that page absent. */
+static void pin_resident(uintptr_t base, size_t pages, unsigned char *vec)
+{
+	if (!pages || !mincore((void *)base, pages * pin_trace.page, vec)) return;
+	if (pages == 1) {
+		vec[0] = 0;
+		return;
+	}
+	size_t half = pages / 2;
+	pin_resident(base, half, vec);
+	pin_resident(base + half * pin_trace.page, pages - half, vec + half);
+}
+
+static void pin_trace_tick(int input)
+{
+	if (!pin_trace.on) return;
+	uint32_t now = now_ms();
+	Win *f = wm_front();
+	int front = f ? f->id : 0;
+	if (!pin_trace.seen) {
+		long page = sysconf(_SC_PAGESIZE);
+		if (page <= 0) { pin_trace.on = 0; return; }
+		pin_trace.page = page;
+		pin_trace.base = (uintptr_t)__executable_start & ~(uintptr_t)(page - 1);
+		pin_trace.pages = ((uintptr_t)_edata - pin_trace.base + page - 1) / page;
+		pin_trace.seen = malloc(2 * pin_trace.pages);
+		if (!pin_trace.seen) { pin_trace.on = 0; return; }
+		pin_trace.now = pin_trace.seen + pin_trace.pages;
+		pin_trace.front = front;
+		pin_trace.noted = now - 1000;
+		input = 1;
+	}
+	if (pin_trace.pending) {
+		if ((int32_t)(now - pin_trace.due) < 0) return;
+		pin_trace.pending = 0;
+		pin_trace.front = front;
+		pin_resident(pin_trace.base, pin_trace.pages, pin_trace.now);
+		int in = 0, lines = 0;
+		for (size_t i = 0; i < pin_trace.pages; i++)
+			in += (pin_trace.now[i] & 1) && !(pin_trace.seen[i] & 1);
+		LOG("pin trace: front window changed: %d of %lu pages read back, %ld major faults in desk",
+		    in, (unsigned long)pin_trace.pages, major_faults() - pin_trace.majflt);
+		for (size_t i = 0; i < pin_trace.pages && lines < 40; i++) {
+			if (!(pin_trace.now[i] & 1) || (pin_trace.seen[i] & 1)) continue;
+			size_t j = i;
+			while (j < pin_trace.pages && (pin_trace.now[j] & 1) && !(pin_trace.seen[j] & 1)) j++;
+			LOG("pin trace:   +%#lx, %lu pages", (unsigned long)(i * pin_trace.page), (unsigned long)(j - i));
+			lines++;
+			i = j;
+		}
+		input = 1;
+	}
+	if (front != pin_trace.front) {
+		/* The change has been painted already: the note from before it
+		 * is the one to compare with. */
+		pin_trace.pending = 1;
+		pin_trace.due = now + 3000;
+		return;
+	}
+	if (input && (uint32_t)(now - pin_trace.noted) >= 1000) {
+		pin_trace.noted = now;
+		pin_trace.majflt = major_faults();
+		pin_resident(pin_trace.base, pin_trace.pages, pin_trace.seen);
+	}
 }
 
 /* Quiet front Mac (wm.c). Read at startup and again, at most once a
@@ -1477,11 +1610,51 @@ static void destroy_client_window(Win *w)
 		    w->title, w->polls, w->poll_us / w->polls, w->poll_rows, w->page_polls, w->clean_polls, w->direct_rows);
 	uint8_t *buf = w->buf;
 	size_t size = w->buf_size;
+	void *sync = (void *)w->wm_sync;
+	if (w->holds)
+		LOG("window \"%s\": %u polls held for a window move or close, %u of them past %d ms",
+		    w->title, w->holds, w->holds_capped, WM_HOLD_MS);
+	if (w->poll_races)
+		LOG("window \"%s\": %u polls overlapped the start of a window call", w->title, w->poll_races);
 	if (w->cl)
 		w->cl->nwins--;
 	wm_destroy(w);
 	if (buf)
 		munmap(buf, size);
+	if (sync)
+		munmap(sync, 4096);
+}
+
+/* An app Mac's sync page (deskproto.h, struct desk_wm_sync): one sealed
+ * page, read-only here, written by macbox */
+static void sync_page(Client *c, Win *w)
+{
+	if (w->wm_sync) {
+		send_error(c, EBUSY, "the window has its sync page");
+		return;
+	}
+	int fd = memfd_create("desk-sync", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0 || ftruncate(fd, 4096) < 0 ||
+	    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+		send_error(c, errno, "memfd");
+		if (fd >= 0) close(fd);
+		return;
+	}
+	void *p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		send_error(c, errno, "mmap");
+		close(fd);
+		return;
+	}
+	struct desk_hdr r = { DESK_SYNC, sizeof r, w->id };
+	if (send_msg(c, &r, sizeof r, fd)) {
+		munmap(p, 4096);
+		close(fd);
+		return;
+	}
+	close(fd);
+	w->wm_sync = p;
+	VLOG("app %s: sync page", w->title);
 }
 
 static void client_gone(int slot)
@@ -1593,6 +1766,31 @@ static int collect_pages(Win *w, uint32_t *bits)
 	return n;
 }
 
+/* A restricted connection asked for what it gave up (restrict.h). Its own
+ * code never does, so after a few the connection is closed: every refusal
+ * is a line in the log, and the log is kept in memory. The caller looks
+ * at restrict_spent() once it is done with the message. */
+static void restrict_refuse(Client *c, unsigned type, const char *why)
+{
+	c->restrict_refused++;
+	LOG("refused message %u from %s (pid %d), which restricted its connection: %s (%u refused)",
+	    type, c->name, (int)c->pid, why, c->restrict_refused);
+	send_error(c, EPERM, "restricted");
+}
+
+/* Has the restricted client in this slot been refused once too often? Then
+ * it is gone when this returns 1, its window with it. */
+static int restrict_spent(int slot)
+{
+	Client *c = clients[slot];
+	if (!c->restricted || !desk_restrict_drop(c->restrict_refused))
+		return 0;
+	LOG("closed the connection of %s (pid %d): it restricted itself and then sent %u messages it may not send",
+	    c->name, (int)c->pid, c->restrict_refused);
+	client_gone(slot);
+	return 1;
+}
+
 static void new_window(Client *c, struct desk_new_window *m)
 {
 	int w = m->w, h = m->h_;
@@ -1603,6 +1801,14 @@ static void new_window(Client *c, struct desk_new_window *m)
 	 * another window (with several Macs on the desktop, sandbox.md 3) */
 	if (c->mac) {
 		send_error(c, EPERM, "a Mac has one window");
+		return;
+	}
+	/* A client that restricted itself (Expedition, which a page may have
+	 * taken over) has one framed window for as long as it is connected:
+	 * no frameless or raw window, and no second one that comes to the
+	 * front by itself and takes the keys meant for another window. */
+	if (c->restricted && !desk_restrict_window(m->flags, c->opened)) {
+		restrict_refuse(c, DESK_NEW_WINDOW, c->opened ? "it has had its one window" : "not a window it may have");
 		return;
 	}
 	int dedicated = m->flags & DESK_WF_SPACE;
@@ -1640,11 +1846,7 @@ static void new_window(Client *c, struct desk_new_window *m)
 	int bytes = format == DESK_WF_RGB32 ? 4 : format ? 2 : 1;
 	/* A zoomable client keeps a fixed stride and a sparse sealed mapping.
 	 * Only pages drawn into by the client need physical memory. */
-	int zoom = m->flags == DESK_WF_ZOOM || m->flags == (DESK_WF_ZOOM | DESK_WF_GROW) ||
-	           m->flags == (DESK_WF_ZOOM | DESK_WF_FINDER) ||
-	           m->flags == (DESK_WF_ZOOM | DESK_WF_TERMINAL) ||
-	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_FINDER) ||
-	           m->flags == (DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_TERMINAL);
+	int zoom = wm_zoom_flags(m->flags);
 	int stride = ((zoom ? screen.w : w) * bytes + 3) & ~3;
 	/* A screen-sized Mac may later draw straight into the frame buffer
 	 * (direct drawing): give it the frame buffer's rows. */
@@ -1697,10 +1899,11 @@ static void new_window(Client *c, struct desk_new_window *m)
 	win->buf_size = size;
 	if (use_dirty_pages && (flags & DESK_WF_POLL)) win->dirty_pages = collect_pages;
 	c->nwins++;
+	c->opened++;
 	if (flags & DESK_WF_RAW)
 		c->mac = 1;
 	mac_priority_init(c, flags);
-	if (c->verified_mac)
+	if (c->verified_mac && place_offer_due(&c->asks, now_ms()))
 		mount_granted_places(c);
 	struct desk_window r;
 	memset(&r, 0, sizeof r);
@@ -1761,12 +1964,13 @@ static void clip_message_in(Client *c, const void *msg, size_t n)
 {
 	int err = clip_set(&c->clip, msg, n, client_front(c), now_ms());
 	if (err) {
-		/* log the first refusals of each client, then every 100th */
-		if (c->clip.refused <= 5 || c->clip.refused % 100 == 0)
+		/* log the first refusals of each client, then every 100th; of a
+		 * restricted one, which a page may drive, ever fewer */
+		if (c->clip.confined ? desk_restrict_logs(c->clip.refused) : c->clip.refused <= 5 || c->clip.refused % 100 == 0)
 			LOG("refused the clipboard from %s (pid %d%s): %s (%u refused)", c->name, c->pid,
-			    c->clip.is_mac ? ", a Mac" : "",
+			    c->clip.is_mac ? ", a Mac" : c->clip.confined ? ", restricted" : "",
 			    err == EPERM ? "its window is not in front" : err == EBUSY ? "too often" :
-			    err == EMSGSIZE ? "too large" : err == EPROTONOSUPPORT ? "unknown type" : "malformed",
+			    err == EMSGSIZE ? "too large" : err == EPROTONOSUPPORT ? "a type it may not set" : "malformed",
 			    c->clip.refused);
 		send_error(c, err, "clipboard refused");
 		return;
@@ -1946,10 +2150,11 @@ static int mac_grant_key(Client *c, char key[GRANT_KEY], char *root, size_t size
 	       grants_key(sess_uid, instance, key) && mac_share_root(c, root, size) == 0;
 }
 
-/* When a Mac connects, and again whenever it asks for a dialog (a disk
- * may have come since): the places it was granted before are mounted, and
- * the others are offered as closed folders, which bring the question when
- * the Mac looks into one. */
+/* When a Mac connects, and again when it has asked for an Open or Save
+ * dialog (a disk may have come since; place_offer_due says how often):
+ * the places it was granted before are mounted, and the others are
+ * offered as closed folders, which bring the question when the Mac looks
+ * into one. */
 static void mount_granted_places(Client *c)
 {
 	char key[GRANT_KEY], root[DESK_FILE_REL];
@@ -1972,18 +2177,15 @@ static void mount_granted_places(Client *c)
 }
 
 /* The places the dialog offers the Mac of C, and how the question names it */
-static int file_places(Client *c, FilePlace *out, char *who, size_t who_size)
+static int file_places(Client *c, FilePlace *out, char who[PLACE_WHO])
 {
 	char key[GRANT_KEY], root[DESK_FILE_REL];
 	Place places[PLACE_MAX];
 	if (!sess_uid || !mac_grant_key(c, key, root, sizeof root))
 		return 0;
-	/* an application in its own Mac by its profile's name; any other Mac
-	 * by its window's, since a grant covers every application in it */
-	if (!strncmp(key, "p-", 2))
-		snprintf(who, who_size, "%s", key + 2);
-	else
-		snprintf(who, who_size, "%.30s", c->name[0] ? c->name : "this Mac");
+	/* by its key, which is the kernel's word; what the Mac calls itself
+	 * only where the key says nothing, and marked (grants_who) */
+	grants_who(key, c->named ? c->name : "", who);
 	int n = places_list(sess_home, places, FDLG_PLACES < PLACE_MAX ? FDLG_PLACES : PLACE_MAX);
 	for (int i = 0; i < n; i++) {
 		memset(&out[i], 0, sizeof out[i]);
@@ -2027,6 +2229,19 @@ int plat_file_grant(void *cookie, const char *name)
 	return -1;
 }
 
+/* The user said no when this client's Mac looked into the place NAME:
+ * the desktop keeps that, since the Mac's own list of what it asked about
+ * is in memory that Mac code can write (file_ask). */
+void plat_file_deny(void *cookie, const char *name)
+{
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i] && clients[i] == cookie) {
+			place_ask_refused(&clients[i]->asks, name);
+			LOG("places: the user did not allow %s (pid %d) to use \"%s\"; it is not asked about again "
+			    "until that Mac restarts", clients[i]->name, clients[i]->pid, name);
+		}
+}
+
 /* In the child that reads a folder for the dialog */
 int plat_file_user(void)
 {
@@ -2055,12 +2270,46 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 		why = "its window is full screen";
 	else if (mac_share_root(c, root, sizeof root) < 0)
 		why = "no shared folder record";
+	else if (fdlg_for_owner(w))
+		why = "busy";
+	else if (m->kind == DESK_FILE_PLACE) {
+		/* The Mac looked into a place it does not have, which any
+		 * program in it can do at any time and as often as it likes
+		 * (macbox's own "asked once" list is the Mac's to change). A
+		 * place the user said no to is not asked about again, and no
+		 * more than PLACE_ASK_N requests in PLACE_ASK_MS are looked
+		 * at. Checked before anything is mounted or drawn. */
+		int no = memchr(m->name, 0, sizeof m->name) ? place_ask_check(&c->asks, m->name, now_ms()) : EINVAL;
+		if (no == EPERM) {
+			/* (it can ask as fast as the socket takes it: a line
+			 * for the 1st, 2nd, 4th... time, like the two below) */
+			if (place_log_due(&c->asks.again))
+				VLOG("places: %s (pid %d) looks into \"%s\" again: the user said no (%u times)",
+				     c->name, c->pid, m->name, c->asks.again);
+			file_answer_to(c, m->id, DESK_FILE_CANCELLED, 0, 0, "");
+			return;
+		}
+		if (no == EBUSY) {
+			if (!(c->asks.limited & (c->asks.limited - 1)))		/* the 1st, 2nd, 4th, 8th... */
+				LOG("places: %s (pid %d) asks too often (over %d requests in %d s, %u refused); "
+				    "no question", c->name, c->pid, PLACE_ASK_N, PLACE_ASK_MS / 1000, c->asks.limited);
+			file_answer_to(c, m->id, DESK_FILE_REFUSED, 0, 0, "");
+			return;
+		}
+		if (no)
+			why = "malformed";
+	}
 	FilePlace places[FDLG_PLACES];
-	char who[40] = "";
-	if (!why && c->verified_mac)
-		mount_granted_places(c);
-	int nplaces = why ? 0 : file_places(c, places, who, sizeof who);
+	char who[PLACE_WHO] = "";
+	int nplaces = why ? 0 : file_places(c, places, who);
 	int err = why ? 0 : fdlg_open(m, root, w, c, places, nplaces, who);
+	/* Offering the Mac the places that are new takes a child of root's
+	 * for each (grants_offer), and desk waits for it: only for a dialog
+	 * that was opened, and not more often than PLACE_OFFER_MS, or a Mac
+	 * could hold the desktop up with requests. Not for the question by
+	 * itself: the place it is about was offered. */
+	if (!why && !err && m->kind != DESK_FILE_PLACE && c->verified_mac && place_offer_due(&c->asks, now_ms()))
+		mount_granted_places(c);
 	if (!why && !err && m->kind == DESK_FILE_PLACE)
 		LOG("places: %s (pid %d) looks into \"%.31s\", request %u", c->name, c->pid, m->name, m->id);
 	else if (!why && !err) {
@@ -2071,7 +2320,9 @@ static void file_ask(Client *c, const struct desk_file_ask *m, ssize_t n)
 	if (err)
 		why = err == EBUSY ? "busy" : err == ENOENT ? "the shared folder cannot be read" : "malformed";
 	if (why) {
-		LOG("native file dialog for %s (pid %d) refused: %s; the Mac shows its own", c->name, c->pid, why);
+		if (place_log_due(&c->file_refused))
+			LOG("native file dialog for %s (pid %d) refused: %s; the Mac shows its own (%u refused so far)",
+			    c->name, c->pid, why, c->file_refused);
 		if (n == sizeof *m)
 			file_answer_to(c, m->id, DESK_FILE_REFUSED, 0, 0, "");
 	}
@@ -2090,6 +2341,7 @@ static void client_message(int slot)
 		struct desk_context context;
 		struct desk_drag_image drag;
 		struct desk_edit_state edit;
+		struct desk_menu menu;
 		struct desk_title title;
 		struct desk_palette pal;
 		struct desk_clip clip;
@@ -2112,13 +2364,40 @@ static void client_message(int slot)
 	}
 	if (n < (ssize_t)sizeof m.h || m.h.len != n)
 		return;
+	/* Before anything of the message is looked at: this process is root. */
+	if (c->restricted && !desk_restrict_may(m.h.type)) {
+		restrict_refuse(c, m.h.type, "not a message it may send");
+		restrict_spent(slot);
+		return;
+	}
 	Win *w;
 	switch (m.h.type) {
+	case DESK_RESTRICT:
+		if (n == sizeof m.h && !c->restricted) {
+			c->restricted = c->clip.confined = 1;
+			c->clip.want = 0;
+			LOG("client %s (pid %d) restricted its connection", c->name, (int)c->pid);
+		}
+		break;
 	case DESK_HELLO:
 		if (n < (ssize_t)sizeof m.hello)
 			break;
 		m.hello.name[sizeof m.hello.name - 1] = 0;
-		snprintf(c->name, sizeof c->name, "%s", m.hello.name);
+		/* The name is taken once, before the client's first window, and
+		 * without control characters: it is written to the log, and
+		 * a private MacBox is named by it in the question that grants
+		 * a place. Mac code shares macbox's socket and could send
+		 * another DESK_HELLO. */
+		if (!c->named && !c->nwins) {
+			int k = 0;
+			for (const char *s = m.hello.name; *s && k < (int)sizeof c->name - 1; s++)
+				if ((unsigned char)*s >= 0x20 && *s != 0x7f)
+					c->name[k++] = *s;
+			c->name[k] = 0;
+			if (!k)
+				strcpy(c->name, "?");
+		}
+		c->named = 1;
 		{
 			struct desk_welcome r;
 			memset(&r, 0, sizeof r);
@@ -2143,6 +2422,9 @@ static void client_message(int slot)
 	case DESK_NEW_WINDOW:
 		if (n >= (ssize_t)sizeof m.nw)
 			new_window(c, &m.nw);
+		/* (a window it may not have counts as well) */
+		if (restrict_spent(slot))
+			return;
 		break;
 	case DESK_CONTEXT:
 		if (n == sizeof m.context && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_FINDER))
@@ -2156,6 +2438,10 @@ static void client_message(int slot)
 		if (n == sizeof m.edit && !c->mac && (w = client_win(c, m.h.win)) &&
 		    !(w->flags & (DESK_WF_FINDER | DESK_WF_RAW)))
 			w->edit_mask = m.edit.mask;
+		break;
+	case DESK_MENU:
+		if (n == sizeof m.menu && !c->mac && (w = client_win(c, m.h.win)))
+			wm_set_menu(w, &m.menu);
 		break;
 	case DESK_DIRECT_STATE:
 		if (n == sizeof m.direct && c->mac && (w = client_win(c, m.h.win))) {
@@ -2202,7 +2488,13 @@ static void client_message(int slot)
 		clip_message_in(c, &m, n);
 		break;
 	case DESK_CLIP_GET:
-		if (!clip_may_read(&c->clip)) {
+		if (c->clip.confined && !clip_may_read(&c->clip, client_front(c))) {
+			if (desk_restrict_logs(++c->clip.refused))
+				LOG("refused to show the clipboard to %s (pid %d), which restricted its connection: its "
+				    "window is not in front, or the user has not used it (%u refused)", c->name, c->pid,
+				    c->clip.refused);
+			send_error(c, EPERM, "the clipboard is read from the front window");
+		} else if (!clip_may_read(&c->clip, client_front(c))) {
 			LOG("refused to show the clipboard to %s (pid %d): a Mac reads it only when "
 			    "its window comes to the front", c->name, c->pid);
 			send_error(c, EPERM, "a Mac may not read the clipboard");
@@ -2212,6 +2504,10 @@ static void client_message(int slot)
 			send_msg(c, (void *)cm, len, -1);
 		}
 		break;
+	case DESK_SYNC_WANT:
+		if (n == sizeof m.h && c->mac && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_APP))
+			sync_page(c, w);
+		break;
 	case DESK_CLIP_WANT:
 		c->clip.want = 1;
 		break;
@@ -2219,6 +2515,7 @@ static void client_message(int slot)
 	case DESK_SHAPE:
 		if (n == sizeof(struct desk_shape) && (w = client_win(c, m.h.win)) && (w->flags & DESK_WF_APP)) {
 			const struct desk_shape *shape = &m.shape;
+			w->shape_serial = shape->serial;	/* (also one not used: no hold for it) */
 			if (shape->count > DESK_RECTS || w->phase == WM_CLOSING || w->phase == WM_PRELOADING) break;
 			clip_quiet = 1;
 			wm_shape(w, shape);
@@ -2455,6 +2752,18 @@ static pid_t spawn_argv(char *const argv[])
 		_exit(127);
 	}
 	return pid;
+}
+
+/* The Apple menu's registered applications, as it last listed them. */
+static char native_apps[APPREG_MAX][APPREG_NAME];
+static int native_count;
+
+int plat_apps(char names[][32], int max)
+{
+	native_count = appreg_list(native_apps, APPREG_MAX, 1);
+	int n = native_count < max ? native_count : max;
+	memcpy(names, native_apps, n * sizeof native_apps[0]);
+	return n;
 }
 
 static pid_t spawn(const char *cmd)
@@ -2998,6 +3307,19 @@ void plat_command(int cmd)
 	case CMD_README:
 		spawn("desktext -t 'Read Me' /usr/share/desk/readme.txt");
 		break;
+	case CMD_NATIVE ... CMD_NATIVE + APPREG_MAX - 1: {
+		/* Check the entry again: it may have changed since the menu opened. */
+		AppEntry a;
+		const char *name = native_apps[cmd - CMD_NATIVE];
+		if (cmd - CMD_NATIVE >= native_count || appreg_get(name, &a)) {
+			wm_note("Applications", "This application is no longer installed.", 260, 62, -1, -1);
+			break;
+		}
+		char *argv[] = { a.exec, NULL };
+		spawn_argv(argv);
+		VLOG("started \"%s\" (%s)", a.name, a.exec);
+		break;
+	}
 	case CMD_MACOS: {
 		hide_boot_mac = 0; /* explicit request during boot */
 		/* the console Mac (macbox-start): the Mac window without a close
@@ -3255,6 +3577,13 @@ int desk_server_main(int argc, char **argv)
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
 	wm_quiet_front = quiet_front_switch();
 	display_switches();
+	/* The minimised start (docs/performance-030.md): each part has its
+	 * own switch. */
+	wm_zoom_pacing = !getenv("DESK_NO_ZOOM_PACING") && access("/etc/desk/no-zoom-pacing", F_OK) != 0;
+	display_runs = !getenv("DESK_NO_PRESENT_RUNS") && access("/etc/desk/no-present-runs", F_OK) != 0;
+	if (!wm_zoom_pacing || !display_runs)
+		LOG("minimised start: zoom pacing %s, 1-bit runs %s", wm_zoom_pacing ? "on" : "off",
+		    display_runs ? "on" : "off");
 	/* Direct drawing hands a Mac the frame buffer descriptor, which desk
 	 * cannot take back from a Mac that misbehaves: opt in only
 	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */
@@ -3262,6 +3591,8 @@ int desk_server_main(int argc, char **argv)
 	               !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
+	pin_hot();
+	pin_trace.on = getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
 	if (session)
 		run_session(session);
@@ -3283,6 +3614,7 @@ int desk_server_main(int argc, char **argv)
 	while (!quit_flag) {
 		update_mac_priority();
 		update_quiet_hint(0);
+		pin_trace_tick(0);
 		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
@@ -3304,11 +3636,18 @@ int desk_server_main(int argc, char **argv)
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
+		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
 		/* Service physical events before reaping children, reading
 		 * /proc, encoding remote pixels or processing client redraws. */
 		uint32_t input_checked = now_ms();
+		if (r > 0 && pin_trace.on)
+			for (int i = 0; i < ninputs; i++)
+				if (pf[1 + i].revents) {
+					pin_trace_tick(1);
+					break;
+				}
 		if (r > 0) dispatch_input(pf + 1);
 		if (child_flag) {
 			child_flag = 0;

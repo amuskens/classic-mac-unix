@@ -26,7 +26,7 @@ if [ -n "$BASE2" ]; then
   qemu-img create -q -f qcow2 -b "$BASE2" -F "$(qemu-img info --output=json "$BASE2" | sed -n 's/.*"format": "\([a-z0-9]*\)".*/\1/p' | head -1)" "$WORK/tools-ov.qcow2"
   DRIVES="$DRIVES -drive file=$WORK/tools-ov.qcow2,if=ide,index=2,format=qcow2"
 fi
-exec taskpolicy -b nice -n 20 qemu-system-ppc ${FW:+-L "$FW"} \
+exec taskpolicy -b nice -n 20 qemu-system-ppc -audio none ${FW:+-L "$FW"} \
   -accel tcg,thread=single,tb-size=256 -M mac99,via=pmu -cpu "$CPU" \
   -m 128 -g 640x480x32 -boot c -nic none -display none -serial null \
   -monitor none -qmp unix:"$WORK/qmp.sock",server=on,wait=off \

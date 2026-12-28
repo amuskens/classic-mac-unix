@@ -82,7 +82,10 @@ uint8 *ScratchMem;
 // kernel booted with macbox_tt=16M@BASE, the top of Mac RAM, the ROM and
 // the PVSR trampolines live in a 16 MB block that the CPU maps with a
 // transparent translation register while this process runs: no ATC
-// misses there. Zero when not in use. pvsr_macbox.cpp reads these.
+// misses there. With macbox_tt=16M@0 (patches 0185/0186: the kernel moved
+// to physical 16 MB) the block is at 0 and holds all of a Mac of up to
+// 14 MB. macbox_tt_size is zero when not in use (base 0 is a real
+// window: test the size). pvsr_macbox.cpp reads these.
 uint32 macbox_tt_base, macbox_tt_size;
 static int tt_fd = -1;
 static uint32 tt_want_base = 0x1000000;
@@ -284,6 +287,8 @@ extern void OpenDocPrepare(void);
 extern bool SfEmulOp(uint16 opcode, M68kRegisters *r);		// sf_macbox.cpp: native file dialogs
 extern void SfIdlePoint(M68kRegisters *r);
 extern bool SysErrEmulOp(uint16 opcode, M68kRegisters *r);	// syserr_macbox.cpp: the Mac's system errors
+extern bool WmSyncEmulOp(uint16 opcode, M68kRegisters *r);	// wm_sync_macbox.cpp: window moves and closes
+extern void WmSyncIdlePoint(M68kRegisters *r);
 extern void SysErrIdlePoint(M68kRegisters *r);
 extern void SfPrepare(void);
 /*
@@ -337,7 +342,8 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	if ((uint16)opcode >= M68K_EMUL_OP_MAX &&
 	    (PtyEmulOp((uint16)opcode, r) || RtbEmulOp((uint16)opcode, r) ||
 	     PrintEmulOp((uint16)opcode, r) || OpenDocEmulOp((uint16)opcode, r) ||
-	     SfEmulOp((uint16)opcode, r) || SysErrEmulOp((uint16)opcode, r))) {
+	     SfEmulOp((uint16)opcode, r) || SysErrEmulOp((uint16)opcode, r) ||
+	     WmSyncEmulOp((uint16)opcode, r))) {
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -359,6 +365,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		if (desk_window_mode) DeskIdlePoint(r);
 		OpenDocIdlePoint(r);	// close requests have priority over documents
 		SfIdlePoint(r);
+		if (desk_window_mode) WmSyncIdlePoint(r);
 		SysErrIdlePoint(r);
 		QdProbeIdlePoint(r);
 		GestaltReportIdlePoint(r);
@@ -683,9 +690,10 @@ static void tick_kick(void)
 	pthread_mutex_unlock(&tick_thread_lock);
 }
 
-// Called from the input thread about every 100 ms (video_fbdev.cpp): if
-// the tick thread's heartbeat has not moved for TICK_WATCHDOG_NS, interrupt
-// its sleep. Its loop then recomputes the deadline from a fresh read.
+// Called from the input thread every 100 ms (video_fbdev.cpp, video_desk.cpp;
+// 500 ms for a whole Mac under desk that has had no input for 1 s while
+// its ticks run): if the tick thread's heartbeat has not moved for
+// TICK_WATCHDOG_NS, interrupt its sleep. Its loop then recomputes the deadline from a fresh read.
 void macbox_tick_watchdog(void)
 {
 	static uint32 last_hb;
@@ -2021,6 +2029,18 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		             (unsigned)ReadMacInt32(0x400 + 4 * 0x5a), (unsigned)ROMBaseMac, (unsigned)ROMSize);
 		write(2, buf, n);
 	}
+	{
+		// The 60 Hz handler's clock reads (timer_bound.h): interrupts
+		// that found an active task, how many of them read the clock
+		// or skipped the read, and tasks fired.
+		extern bool timer_bound_enabled;
+		extern uint32 timer_bound_calls, timer_bound_reads, timer_bound_skips, timer_bound_fired;
+		n = snprintf(buf, sizeof buf, "  time manager: clock bound %s, interrupts with a task %u,"
+		             " clock reads %u, skipped %u, tasks fired %u\n",
+		             timer_bound_enabled ? "on" : "off", timer_bound_calls, timer_bound_reads,
+		             timer_bound_skips, timer_bound_fired);
+		write(2, buf, n);
+	}
 	if (input_wait_enabled) {
 		n = snprintf(buf, sizeof buf, "  idle batches %u, periods %u, quiet waits %u\n",
 		             idle_batches, idle_periods, quiet_waits);
@@ -2277,17 +2297,33 @@ int main(int argc, char **argv)
 	// MacBox TT window: open the device before Landlock and the
 	// namespaces. Not on a restore (the snapshot maps RAM itself), not
 	// with MACBOX_TT=0. No device (kernel without macbox_tt=): silent.
+	// The window at 0 (macbox_tt=16M@0) fits any Mac of up to 14 MB, so
+	// the first Mac to start would take it: only a Mac that box-resolve
+	// sized for it gets it (MACBOX_TT_LOW=1 from macbox-app and
+	// macbox-local; never the console Mac, the installer or a Mac sized
+	// by hand).
 	if (const char *tt = getenv("MACBOX_TT"); (!tt || strcmp(tt, "0")) && !snapshot_restoring()) {
 		tt_fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);
 		if (tt_fd < 0 && errno != ENOENT && errno != ENODEV && errno != ENXIO)
 			printf("macbox: TT window not used: /dev/macbox-tt: %s\n", strerror(errno));
 		if (FILE *f = tt_fd >= 0 ? fopen("/proc/m68k_atc", "r") : NULL) {
 			char line[96];
-			unsigned long v;
-			while (fgets(line, sizeof line, f))
-				if (sscanf(line, "macbox_tt_base %lx", &v) == 1 && v)
-					tt_want_base = v;
+			unsigned long v, base = 0, size = ~0ul;	// no size line: a kernel before 0186
+			while (fgets(line, sizeof line, f)) {
+				if (sscanf(line, "macbox_tt_base %lx", &v) == 1)
+					base = v;
+				if (sscanf(line, "macbox_tt_size %lu", &v) == 1)
+					size = v;
+			}
 			fclose(f);
+			if (size == ~0ul ? base : size)
+				tt_want_base = base;
+			const char *low = getenv("MACBOX_TT_LOW");
+			if (size && size != ~0ul && !base && (!low || strcmp(low, "1"))) {
+				printf("macbox: TT window not used: the window at 0 is only for the Mac box-resolve sized for it (MACBOX_TT_LOW=1)\n");
+				close(tt_fd);
+				tt_fd = -1;
+			}
 		}
 	} else if (tt && !strcmp(tt, "0"))
 		printf("macbox: TT window off (MACBOX_TT=0)\n");
@@ -2322,8 +2358,10 @@ int main(int argc, char **argv)
 		tt_fd = -1;
 		MacboxSandboxMacOnlyFd(-1);
 	}
-	// Mac RAM + ROM at address 0, contiguous
-	void *mem = mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
+	// Mac RAM + ROM at address 0, contiguous. With the window at 0 all of
+	// it is in the window: no ordinary pages (a 0-length mmap would fail).
+	void *mem = macbox_tt_size && !macbox_tt_base ? (void *)0 :
+	            mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
 	                 PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	if (mem == MAP_FAILED) {
 		fprintf(stderr, "macbox: cannot map %u KB at address 0: %s\n"
@@ -2383,9 +2421,10 @@ int main(int argc, char **argv)
 		// The TT maps all 16 MB. Past the PVSR area an access reads
 		// zeroes where it was a bus error without the window.
 		const uint32 used = RAMSize + ROM_MAX_SIZE + 0x10000, end = macbox_tt_base + macbox_tt_size;
-		printf("macbox: TT window %#x-%#x: Mac RAM %u-%u MB, ROM and PVSR without ATC misses;"
+		printf("macbox: TT window %#x-%#x: Mac RAM %u-%u MB%s, ROM and PVSR without ATC misses;"
 		       " %#x-%#x is zeroed memory, not a bus error\n",
-		       macbox_tt_base, end - 1, macbox_tt_base >> 20, RAMSize >> 20, used, end - 1);
+		       macbox_tt_base, end - 1, macbox_tt_base >> 20, RAMSize >> 20,
+		       macbox_tt_base ? "" : " (all of it: low memory and system heap too)", used, end - 1);
 	}
 
 	CPUIs68060 = false;
@@ -2597,6 +2636,19 @@ int main(int argc, char **argv)
 			access("/etc/macbox/no-wait-pace", F_OK) != 0;
 		if (input_wait_enabled && !wait_pace_enabled)
 			printf("macbox: wait pace off; idle waits as before\n");
+	}
+
+	// The Time Manager's clock bound (timer_bound.h): the 60 Hz handler
+	// reads the realtime clock only when a task may be due. It needs
+	// the periods the interrupt claims, so not with elapsed ticks off.
+	// Off: MACBOX_TIMER_BOUND=0 or /etc/macbox/no-timer-bound.
+	{
+		extern bool timer_bound_enabled;	// timer.cpp
+		const char *tb = getenv("MACBOX_TIMER_BOUND");
+		timer_bound_enabled = pending_ticks.elapsed && (!tb || strcmp(tb, "0")) &&
+			access("/etc/macbox/no-timer-bound", F_OK) != 0;
+		if (!timer_bound_enabled)
+			printf("macbox: timer clock bound off; the Time Manager reads the clock on every tick\n");
 	}
 
 	// Virtual interrupts without a signal (patches/kernel/0150): the

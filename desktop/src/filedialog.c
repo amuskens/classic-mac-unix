@@ -86,7 +86,7 @@ typedef struct Dlg {
 	int nplaces;
 	int place;		/* the place shown: -1 the shared folder */
 	char skip[256];		/* a folder of Home not shown there: the shared folder itself */
-	char who[40];		/* whom a grant is for, in the question */
+	char who[48];		/* whom a grant is for, in the question */
 	char rel[DESK_FILE_REL];	/* the folder shown, relative to the place */
 	char prompt[128], name[32];
 	char app[32];		/* the application's name: the history's key */
@@ -101,6 +101,7 @@ typedef struct Dlg {
 	UiState ui;
 	int whole;		/* the name field's text is selected (typing replaces it) */
 	int confirm;		/* ASK_REPLACE the file called name, ASK_ALLOW the place, ... */
+	uint32_t asked_ms;	/* ASK_ALLOW: when the question was put up (plat_now_ms) */
 	/* Where Standard File's items 1 to 12 are (it[0] unused; an empty
 	 * rectangle: not there), and the items an application added to its
 	 * customised dialog (fdlg_layout) */
@@ -728,8 +729,9 @@ static int alert_controls(const Dlg *d, UiControl *c)
 	int n = 0, by = a.y1 - 32;
 	switch (d->confirm) {
 	case ASK_ALLOW:
-		c[n++] = (UiControl){DENY, UI_BUTTON, rect_make(a.x1 - 196, by, 96, 20), "Don't Allow"};
-		c[n++] = (UiControl){ALLOW, UI_BUTTON, rect_make(a.x1 - 86, by, 70, 20), "Allow", .flags = UI_DEFAULT};
+		/* Don't Allow is the default; no key allows (fdlg_event) */
+		c[n++] = (UiControl){DENY, UI_BUTTON, rect_make(a.x1 - 196, by, 96, 20), "Don't Allow", .flags = UI_DEFAULT};
+		c[n++] = (UiControl){ALLOW, UI_BUTTON, rect_make(a.x1 - 86, by, 70, 20), "Allow"};
 		break;
 	case ASK_REPLACE:
 		c[n++] = (UiControl){KEEP, UI_BUTTON, rect_make(a.x1 - 176, by, 70, 20), "Cancel", .flags = UI_DEFAULT};
@@ -830,20 +832,44 @@ static void edit_text(Surface *s, Rect f, const char *text, int active, int all)
 	gfx_set_clip(s, clip);
 }
 
+int fdlg_question(const char *who, const char *place, int room, char first[FDLG_QUESTION], char second[FDLG_QUESTION])
+{
+	second[0] = 0;
+	for (int plain = 0; plain < 2; plain++) {
+		const char *w = plain ? "this Mac" : who;
+		snprintf(first, FDLG_QUESTION, "Allow %s to use \"%s\"?", w, place);
+		if (gfx_text_width(first, 1) <= room)
+			return 1;
+		snprintf(first, FDLG_QUESTION, "Allow %s to use", w);
+		if (gfx_text_width(first, 1) <= room)
+			break;
+	}
+	int n = strlen(place);
+	snprintf(second, FDLG_QUESTION, "\"%s\"?", place);
+	while (n > 1 && gfx_text_width(second, 1) > room)
+		snprintf(second, FDLG_QUESTION, "\"%.*s...\"?", --n, place);
+	return 2;
+}
+
 static void draw_alert(Surface *s, Dlg *d)
 {
 	Rect a = alert_rect(d);
-	char line[120];
+	char line[FDLG_QUESTION];
 	gfx_frame(s, rect_inset(a, -1), C_BLACK);
 	box_border(s, a);
 	gfx_set_clip(s, rect_inset(a, 6));
 	switch (d->confirm) {
 	case ASK_ALLOW: {
 		const FilePlace *pl = &d->places[d->place];
-		snprintf(line, sizeof line, "Allow %s to use \"%s\"?", d->who, pl->name);
+		char second[FDLG_QUESTION];
+		/* (the text is clipped 6 pixels inside the box) */
+		int x = a.x0 + 64, y = a.y0 + 26;
+		int lines = fdlg_question(d->who, pl->name, a.x1 - 6 - x, line, second);
 		caution(s, a.x0 + 16, a.y0 + 14);
-		gfx_text(s, a.x0 + 64, a.y0 + 26, line, C_BLACK, 1);
-		wm_draw_text_block(s, a.x0 + 64, a.y0 + 34, a.x1 - a.x0 - 80,
+		gfx_text(s, x, y, line, C_BLACK, 1);
+		if (lines > 1)
+			gfx_text(s, x, y += FONT_HEIGHT, second, C_BLACK, 1);
+		wm_draw_text_block(s, x, y + 8, a.x1 - a.x0 - 80,
 				   pl->readonly ? "It can then open the files on that disk, until you take this back."
 				   : pl->home ? "It can then open and change the files in your home folders, until you take this back."
 				   : "It can then open and change the files on that disk, until you take this back.",
@@ -1034,6 +1060,28 @@ static void up_to(Dlg *d, int levels)
 	d->ui.focus = home_focus(d);
 }
 
+/* Put up the question that grants the place shown */
+static void ask_allow(Dlg *d)
+{
+	d->confirm = ASK_ALLOW;
+	d->ui = (UiState){0};
+	d->asked_ms = plat_now_ms();
+}
+
+/* The user said no to it. 1 if the dialog answered (d is gone). */
+static int refuse_place(Dlg *d)
+{
+	if (d->kind == DESK_FILE_PLACE) {
+		/* the Mac asked by itself: it is not to ask again */
+		plat_file_deny(d->cookie, d->places[d->place].name);
+		finish(d, DESK_FILE_CANCELLED, 0, 0, "");
+		return 1;
+	}
+	d->confirm = 0;
+	d->ui = (UiState){ .focus = home_focus(d) };
+	return 0;
+}
+
 /* Before a file in another place is answered: the Mac must have the
  * place. Asks the user the first time (0: the question is up, or it could
  * not be given); otherwise the platform mounts what is new in it. */
@@ -1043,8 +1091,7 @@ static int place_ready(Dlg *d, int allowed)
 		return 1;
 	FilePlace *pl = &d->places[d->place];
 	if (!pl->granted && !allowed) {
-		d->confirm = ASK_ALLOW;
-		d->ui = (UiState){0};
+		ask_allow(d);
 		return 0;
 	}
 	if (plat_file_grant(d->cookie, pl->name) != 0) {
@@ -1197,10 +1244,50 @@ void fdlg_event(Win *w, struct desk_event *e)
 		return;
 	int key = e->kind == DESK_EV_KEY && e->value;
 	int cmd = key && (e->mods & DESK_MOD_META);
+	if (d->confirm == ASK_ALLOW) {
+		/* The question that grants a place. A Mac can bring it at a
+		 * moment of its choosing (DESK_FILE_PLACE, or a dialog that
+		 * starts in a place) while the user types or clicks in the
+		 * Mac, so a key or a click meant for the Mac must not answer
+		 * it. Nothing counts until the question has been on the screen
+		 * for a second: a second after it was put up, and a second
+		 * after its window last came to be in front and painted
+		 * (wm_shown_since), whichever is later. That is not when the
+		 * Mac asked. The window zooms open first; and a click in the
+		 * Mac's window puts that window in front of the question, the
+		 * next one brings the question back (plat_event), and the one
+		 * after that would land on a question nobody has looked at.
+		 * The same after the overview, a private panel or a dark
+		 * screen. The second is counted to the event's own time: the
+		 * kernel's where the input device gives it, so a key pressed
+		 * before the question came counts for nothing however late it
+		 * is read. No key allows: Return, Enter and Escape refuse,
+		 * when newly pressed. Allow takes a click, pressed and let go
+		 * on the button, both after that second (a press that came
+		 * too early never reaches the controls, so its release does
+		 * nothing). */
+		int input = e->kind == DESK_EV_KEY || e->kind == DESK_EV_MOUSE_DOWN || e->kind == DESK_EV_MOUSE_UP ||
+			    e->kind == DESK_EV_MOUSE_MOVE || e->kind == DESK_EV_SCROLL;
+		uint32_t since;
+		if (input && (!wm_shown_since(d->win, &since) || (int32_t)(e->time_ms - since) < FDLG_ARM_MS ||
+			      (int32_t)(e->time_ms - d->asked_ms) < FDLG_ARM_MS)) {
+			/* nor does a press held from before the question
+			 * was hidden count when it is let go */
+			if (d->ui.pressed) {
+				d->ui.pressed = 0;
+				draw(d);
+			}
+			return;
+		}
+		if (e->kind == DESK_EV_KEY) {
+			if (e->value == 1 && (e->ch == 27 || (e->ch == '.' && cmd) || e->code == 28 || e->code == 96) &&
+			    !refuse_place(d))
+				draw(d);
+			return;
+		}
+	}
 	if (key && (e->ch == 27 || (e->ch == '.' && cmd))) {
-		if (d->kind == DESK_FILE_PLACE)
-			finish(d, DESK_FILE_CANCELLED, 0, 0, "");
-		else if (d->confirm) {
+		if (d->confirm) {
 			d->confirm = 0;
 			d->ui = (UiState){ .focus = home_focus(d) };
 			draw(d);
@@ -1320,12 +1407,7 @@ void fdlg_event(Win *w, struct desk_event *e)
 		if (choose(d, 1)) return;
 		break;
 	case DENY:
-		if (d->kind == DESK_FILE_PLACE) {
-			finish(d, DESK_FILE_CANCELLED, 0, 0, "");
-			return;
-		}
-		d->confirm = 0;
-		d->ui = (UiState){ .focus = home_focus(d) };
+		if (refuse_place(d)) return;
 		break;
 	case CANCEL:
 		finish(d, DESK_FILE_CANCELLED, 0, 0, "");
@@ -1445,7 +1527,7 @@ int fdlg_open(const struct desk_file_ask *ask, const char *root, Win *owner, voi
 			return 0;
 		}
 		d->place = at;
-		d->confirm = ASK_ALLOW;
+		ask_allow(d);
 		d->W = 330;
 		d->H = 122;
 		uint8_t *q = calloc(d->W, d->H);

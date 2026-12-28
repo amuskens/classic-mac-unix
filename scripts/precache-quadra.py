@@ -59,7 +59,7 @@ def boot(disk, cmdline, prepare, apps, test_hfs=None, *, kernel=DEFAULT_KERNEL):
         if test_hfs:
             extra = ["-drive", f"file={test_hfs},format=raw,if=none,id=ext,snapshot=on",
                      "-device", "scsi-hd,drive=ext,scsi-id=5"]
-        q = subprocess.Popen(["qemu-system-m68k", "-M", "q800", "-m", "48",
+        q = subprocess.Popen(["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", "48",
                               "-kernel", str(kernel), "-append", cmdline,
                               "-display", "none", "-g", "640x480x8", "-monitor", "none",
                               "-serial", f"unix:{path},server=on,wait=on",

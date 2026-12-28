@@ -1,12 +1,15 @@
 /*
  * test_pdf.c - host test of the PDF reader and renderer (pdf.h) and of
  * Preview showing pages: test_pdf PDFS [SHOTS]. Reads desktop/tests/pdfs,
- * which tools/mkpdfs.py wrote.
+ * which tools/mkpdfs.py wrote. The hostile files at the end are written
+ * here, object by object.
  */
 #define _GNU_SOURCE
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "preview.h"
 
 static int failures;
@@ -261,6 +264,306 @@ static void damage(void)
 	printf("damaged PDFs: %d of %d still opened\n", opened, total);
 }
 
+/* ------------------------------------------------------- hostile files */
+
+typedef struct {
+	uint8_t d[32768];
+	size_t n, off[12];
+} Mk;
+
+static void mk(Mk *m, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	m->n += vsnprintf((char *)m->d + m->n, sizeof m->d - m->n, fmt, ap);
+	va_end(ap);
+}
+
+/* "num 0 obj", and where it is. */
+static void mk_obj(Mk *m, int num)
+{
+	m->off[num] = m->n;
+	mk(m, "%d 0 obj\n", num);
+}
+
+/* Open a copy of exactly the file's size, so that the sanitizer sees a
+ * read past its end. The copy is the caller's to free after pdf_close. */
+static Pdf *mk_open_with(const Mk *m, uint8_t **copy, const char *name, long max_work)
+{
+	const char *err = NULL;
+	*copy = malloc(m->n);
+	memcpy(*copy, m->d, m->n);
+	Pdf *pdf = pdf_open(*copy, m->n, max_work, &err);
+	CHECK(pdf && pdf_pages(pdf) == 1, "%s: %s", name, pdf ? "not one page" : err);
+	return pdf;
+}
+
+static Pdf *mk_open(const Mk *m, uint8_t **copy, const char *name)
+{
+	return mk_open_with(m, copy, name, 1 << 20);
+}
+
+static const char page_tree[] = "<< /Type /Catalog /Pages 2 0 R >>", pages[] = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+static const char red[] = "1 0 0 rg 0 0 100 100 re f\n";
+
+/* An object stream whose /Length is an object held in a second object
+ * stream. Opening the first makes room for it in the list of open
+ * streams, reads its /Length, which opens the second and moves the list,
+ * and then went on writing through the pointer it had into the old list:
+ * a write to freed memory, and the first stream's objects (here the whole
+ * page tree) were lost. */
+static void nested_object_streams(void)
+{
+	const char *name = "nested object streams";
+	static Mk m;
+	char inner[512], pairs[64];
+	uint8_t *copy;
+	Pic p;
+	memset(&m, 0, sizeof m);
+	int a = snprintf(inner, sizeof inner, "%s ", page_tree), b = a + snprintf(inner + a, sizeof inner - a, "%s ", pages);
+	int len = b + snprintf(inner + b, sizeof inner - b, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 8 0 R >>");
+	int first = snprintf(pairs, sizeof pairs, "1 0 2 %d 3 %d ", a, b);
+	mk(&m, "%%PDF-1.5\n");
+	mk_obj(&m, 4);
+	mk(&m, "<< /Type /ObjStm /N 3 /First %d /Length 5 0 R >>\nstream\n%s%s\nendstream\nendobj\n", first, pairs, inner);
+	mk_obj(&m, 6);
+	mk(&m, "<< /Type /ObjStm /N 1 /First 4 /Length 8 >>\nstream\n5 0 %-4d\nendstream\nendobj\n", first + len);
+	mk_obj(&m, 8);
+	mk(&m, "<< /Length %d >>\nstream\n%sendstream\nendobj\n", (int)sizeof red - 1, red);
+	mk_obj(&m, 7);
+	mk(&m, "<< /Type /XRef /Size 9 /W [1 2 1] /Root 1 0 R /Length 36 >>\nstream\n");
+	/* Objects 1 to 3 are in stream 4, object 5 (the length) in stream 6. */
+	const int kind[9] = { 0, 2, 2, 2, 1, 2, 1, 1, 1 }, where[9] = { 0, 4, 4, 4, 0, 6, 0, 0, 0 }, index[9] = { 0, 0, 1, 2 };
+	for (int i = 0; i < 9; i++) {
+		unsigned v = kind[i] == 1 ? (unsigned)m.off[i] : where[i];
+		m.d[m.n++] = kind[i];
+		m.d[m.n++] = v >> 8;
+		m.d[m.n++] = v;
+		m.d[m.n++] = index[i];
+	}
+	mk(&m, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", (int)m.off[7]);
+	Pdf *pdf = mk_open(&m, &copy, name);
+	if (pdf && !page_of(pdf, name, 0, 0, &p, NULL)) {
+		AT(&p, 50, 50, RED);
+		pic_free(&p);
+	}
+	pdf_close(pdf);
+	free(copy);
+}
+
+/* A file with no table, so that every "n g obj" is looked for, and an
+ * object stream that lists objects with negative numbers. Those were
+ * looked up in the table before its start. */
+static void negative_object_numbers(void)
+{
+	const char *name = "negative object numbers";
+	static Mk m;
+	uint8_t *copy;
+	memset(&m, 0, sizeof m);
+	mk(&m, "%%PDF-1.5\n1 0 obj\n%s\nendobj\n2 0 obj\n%s\nendobj\n", page_tree, pages);
+	mk(&m, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n");
+	mk(&m, "4 0 obj\n<< /Type /ObjStm /N 3 /First 24 /Length 28 >>\nstream\n-3 0 -1000000000 0 9 0   null\nendstream\nendobj\n");
+	Pdf *pdf = mk_open(&m, &copy, name);
+	pdf_close(pdf);
+	free(copy);
+}
+
+static uint32_t adler32(const uint8_t *p, size_t n)
+{
+	uint32_t a = 1, b = 0;
+	for (size_t i = 0; i < n; i++) a = (a + p[i]) % 65521, b = (b + a) % 65521;
+	return b << 16 | a;
+}
+
+/* data as a zlib stream of one stored block. Returns its length. */
+static int zstore(uint8_t *z, const uint8_t *data, int len)
+{
+	int n = 0;
+	z[n++] = 0x78, z[n++] = 0x01, z[n++] = 1;
+	z[n++] = len, z[n++] = len >> 8, z[n++] = ~len, z[n++] = ~len >> 8;
+	memcpy(z + n, data, len);
+	n += len;
+	uint32_t sum = adler32(data, len);
+	z[n++] = sum >> 24, z[n++] = sum >> 16, z[n++] = sum >> 8, z[n++] = sum;
+	return n;
+}
+
+/* `count` object streams of 60000 bytes behind Flate, the first holding
+ * the page tree, each but the last naming its /Filter by an object held
+ * in the next. Is the file opened? The next stream is read while this one
+ * is, and each was once allowed what was left when it began: twenty of
+ * them held twenty times the allowance. */
+static int chained_object_streams(int count, long max_work)
+{
+	enum { EACH = 60000, MOST = 8 };
+	if (count > MOST) count = MOST;
+	size_t cap = (size_t)count * (EACH + 512) + 4096, n = 0, off[31] = { 0 };
+	uint8_t *d = malloc(cap), *data = malloc(EACH), *z = malloc(EACH + 16);
+	n += (size_t)snprintf((char *)d + n, cap - n, "%%PDF-1.5\n");
+	for (int k = 0; k < count; k++) {
+		char head[256], objs[200];
+		int first, a;
+		if (!k) {
+			int o2 = snprintf(objs, sizeof objs, "%s ", page_tree), o3 = o2 + snprintf(objs + o2, sizeof objs - o2, "%s ", pages);
+			snprintf(objs + o3, sizeof objs - o3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>");
+			first = snprintf(head, sizeof head, "1 0 2 %d 3 %d ", o2, o3);
+		} else {
+			snprintf(objs, sizeof objs, "/FlateDecode");
+			first = snprintf(head, sizeof head, "%d 0 ", 20 + k);
+		}
+		a = first + snprintf(head + first, sizeof head - first, "%s", objs);
+		memset(data, ' ', EACH);
+		memcpy(data, head, (size_t)a);
+		int zn = zstore(z, data, EACH);
+		off[10 + k] = n;
+		n += (size_t)snprintf((char *)d + n, cap - n, "%d 0 obj\n<< /Type /ObjStm /N %d /First %d /Length %d /Filter ", 10 + k, k ? 1 : 3, first, zn);
+		n += (size_t)(k < count - 1 ? snprintf((char *)d + n, cap - n, "%d 0 R", 21 + k) : snprintf((char *)d + n, cap - n, "/FlateDecode"));
+		n += (size_t)snprintf((char *)d + n, cap - n, " >>\nstream\n");
+		memcpy(d + n, z, (size_t)zn);
+		n += (size_t)zn;
+		n += (size_t)snprintf((char *)d + n, cap - n, "\nendstream\nendobj\n");
+	}
+	off[30] = n;
+	n += (size_t)snprintf((char *)d + n, cap - n, "30 0 obj\n<< /Type /XRef /Size 31 /W [1 4 1] /Root 1 0 R /Length 186 >>\nstream\n");
+	/* 1 to 3 are in stream 10; the filter's name 20+k is in stream 10+k */
+	for (int i = 0; i < 31; i++) {
+		int kind = i == 30 || (i >= 10 && i < 10 + count) ? 1 : (i >= 1 && i <= 3) || (i > 20 && i < 20 + count) ? 2 : 0;
+		uint32_t v = kind == 1 ? (uint32_t)off[i] : kind == 2 ? (i <= 3 ? 10 : (uint32_t)i - 10) : 0;
+		d[n++] = (uint8_t)kind, d[n++] = v >> 24, d[n++] = v >> 16, d[n++] = v >> 8, d[n++] = v;
+		d[n++] = i == 2 ? 1 : i == 3 ? 2 : 0;
+	}
+	n += (size_t)snprintf((char *)d + n, cap - n, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", (int)off[30]);
+	uint8_t *copy = malloc(n);
+	memcpy(copy, d, n);
+	const char *err = NULL;
+	Pdf *pdf = pdf_open(copy, n, max_work, &err);
+	int opened = pdf && pdf_pages(pdf) == 1;
+	pdf_close(pdf);
+	free(copy), free(d), free(data), free(z);
+	return opened;
+}
+
+/* A page of 100 x 100 whose contents are object 4, named `times` times:
+ * data (the rows as stored, each with its filter byte) behind Flate and a
+ * PNG predictor over rows of `columns` pixels of `colors` 16-bit
+ * components. */
+static void predictor_pdf(Mk *m, int columns, int colors, const uint8_t *data, int len, int times)
+{
+	static uint8_t z[16384];
+	int n = zstore(z, data, len);
+	memset(m, 0, sizeof *m);
+	mk(m, "%%PDF-1.4\n1 0 obj\n%s\nendobj\n2 0 obj\n%s\nendobj\n", page_tree, pages);
+	mk(m, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [");
+	for (int i = 0; i < times; i++) mk(m, "4 0 R ");
+	mk(m, "] >>\nendobj\n");
+	mk(m, "4 0 obj\n<< /Length %d /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns %d /Colors %d /BitsPerComponent 16 >> >>\nstream\n", n,
+	   columns, colors);
+	memcpy(m->d + m->n, z, n);
+	m->n += n;
+	mk(m, "\nendstream\nendobj\n");
+}
+
+/* A page whose contents are stored with a PNG predictor over rows of
+ * `columns` 32-colour, 16-bit pixels. The reader keeps two rows of that
+ * size; a million columns are 64 MB each, whatever memory the reader was
+ * allowed, and it cleared and copied all of them. Such a stream is now
+ * refused, which leaves the page white; the same data in rows it can
+ * afford paints the page red. The row is its filter byte (0: none) and
+ * then the page's contents, cut short. */
+static void predictor_rows(int columns, int want)
+{
+	const char *name = columns > 1000 ? "predictor rows of 64 MB" : "predictor rows";
+	static Mk m;
+	uint8_t *copy, row[64] = { 0 };
+	Pic p;
+	memcpy(row + 1, red, sizeof red - 1);
+	predictor_pdf(&m, columns, 32, row, sizeof red, 1);
+	Pdf *pdf = mk_open(&m, &copy, name);
+	if (pdf && !page_of(pdf, name, 0, 0, &p, NULL)) {
+		AT(&p, 50, 50, want);
+		pic_free(&p);
+	}
+	pdf_close(pdf);
+	free(copy);
+}
+
+/* Rows of 5000 bytes, more than the rows are first given room for. The
+ * first is blanks and at its end "paint the page green"; the second says
+ * "as the row above" but for two bytes, which make it "paint the page
+ * red". So the page is red only if the end of the row above was kept. */
+static void predictor_long_rows(void)
+{
+	const char *name = "predictor rows of 5000 bytes";
+	enum { ROW = 5000 };
+	static Mk m;
+	static uint8_t rows[2 * (ROW + 1)];
+	uint8_t *copy, *one = rows + 1, *two = rows + ROW + 2;
+	Pic p;
+	int at = ROW - (int)sizeof red;
+	memset(rows, 0, sizeof rows);
+	memset(one, ' ', ROW);
+	memcpy(one + at, "0 1 0 rg 0 0 100 100 re f\n", sizeof red - 1);
+	rows[ROW + 1] = 2;	/* Up */
+	two[at] = '1' - '0';
+	two[at + 2] = (uint8_t)('0' - '1');
+	predictor_pdf(&m, ROW / 2, 1, rows, sizeof rows, 1);
+	Pdf *pdf = mk_open(&m, &copy, name);
+	if (pdf && !page_of(pdf, name, 0, 0, &p, NULL)) {
+		AT(&p, 50, 50, RED);
+		pic_free(&p);
+	}
+	pdf_close(pdf);
+	free(copy);
+}
+
+/* A page that names one stream of 27 bytes 2000 times as its contents,
+ * with predictor rows of 2 MB: a quarter of the 8 MB Preview may give.
+ * Each time the stream was opened two such rows were cleared, and for
+ * its one short row all of them gone over and copied: 12 KB that cost
+ * 24 GB of memory traffic. Now what is done follows what is read. */
+static void predictor_many_short_rows(void)
+{
+	const char *name = "2000 short predictor rows";
+	static Mk m;
+	uint8_t *copy, row[64] = { 0 };
+	Pic p;
+	memcpy(row + 1, red, sizeof red - 1);
+	predictor_pdf(&m, 32768, 32, row, sizeof red, 2000);
+	clock_t t0 = clock();
+	Pdf *pdf = mk_open_with(&m, &copy, name, 8 << 20);
+	if (pdf && !page_of(pdf, name, 0, 0, &p, NULL)) {
+		AT(&p, 50, 50, RED);
+		pic_free(&p);
+	}
+	double took = (double)(clock() - t0) / CLOCKS_PER_SEC;
+	CHECK(took < 1.0, "%s: %d bytes took %.1f s", name, (int)m.n, took);
+	pdf_close(pdf);
+	free(copy);
+}
+
+/* A table whose trailer names itself as its /XRefStm, the stream that a
+ * file for old and new readers keeps beside its table. Reading the table
+ * read that "stream", which was the table, and so on until the stack ran
+ * out. Only a stream is read there now, and the file opens by its table. */
+static void table_names_itself(void)
+{
+	const char *name = "a table that is its own /XRefStm";
+	static Mk m;
+	uint8_t *copy;
+	memset(&m, 0, sizeof m);
+	mk(&m, "%%PDF-1.5\n");
+	mk_obj(&m, 1), mk(&m, "%s\nendobj\n", page_tree);
+	mk_obj(&m, 2), mk(&m, "%s\nendobj\n", pages);
+	mk_obj(&m, 3), mk(&m, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n");
+	int at = m.n;
+	mk(&m, "xref\n0 4\n0000000000 65535 f \n");
+	for (int i = 1; i < 4; i++) mk(&m, "%010d 00000 n \n", (int)m.off[i]);
+	mk(&m, "trailer\n<< /Size 4 /Root 1 0 R /XRefStm %d >>\nstartxref\n%d\n%%%%EOF\n", at, at);
+	Pdf *pdf = mk_open(&m, &copy, name);
+	pdf_close(pdf);
+	free(copy);
+}
+
 static void shot(const Preview *p, const char *name)
 {
 	if (!shots) return;
@@ -386,6 +689,16 @@ int main(int argc, char **argv)
 	text();
 	refused();
 	damage();
+	nested_object_streams();
+	CHECK(chained_object_streams(3, 256L << 10), "three object streams in a chain, 180 KB of a 256 KB allowance: not opened");
+	CHECK(!chained_object_streams(8, 256L << 10), "eight object streams in a chain held 480 KB of a 256 KB allowance");
+	CHECK(chained_object_streams(8, 1L << 20), "eight object streams in a chain, 480 KB of 1 MB: not opened");
+	negative_object_numbers();
+	predictor_rows(100, RED);
+	predictor_rows(1000000, WHITE);
+	predictor_long_rows();
+	predictor_many_short_rows();
+	table_names_itself();
 	viewer();
 	printf("test_pdf: %d failures\n", failures);
 	return failures != 0;
