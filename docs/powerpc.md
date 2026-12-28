@@ -97,6 +97,12 @@ system has no modules. The list is the second half of
 | PowerBook and power | fans and temperature, CPU speed, battery, backlight, trackpad, CardBus, media bay |
 | Other | USB 2.0, FireWire, Bluetooth, USB serial and printers |
 
+**FireWire devices.** `fw-probe` in the root shell of the diagnostic entry
+lists what is plugged in, and for a Digi 002 or 003 a few of its registers.
+It writes nothing to a device. Passing such a device on to Mac OS 9 is
+described in
+[platform/powerpc/firewire](../platform/powerpc/firewire/README.md).
+
 **The Mac's own disks.** Nothing in the live system mounts a disk or writes
 to one, and only root can open them. The root shell on the diagnostic entry
 and on the serial port can: treat it with the care a Mac with data on it

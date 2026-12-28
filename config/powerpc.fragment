@@ -145,6 +145,9 @@ CONFIG_SCSI_QLOGIC_1280=y
 CONFIG_FUSION=y
 CONFIG_FUSION_SPI=y
 # FireWire: ports and disks
+# The FireWire port of the Mac in QEMU wants a tick every millisecond. Without
+# this, timers go off with the 250 Hz clock.
+CONFIG_HIGH_RES_TIMERS=y
 CONFIG_FIREWIRE=y
 CONFIG_FIREWIRE_OHCI=y
 CONFIG_FIREWIRE_SBP2=y
