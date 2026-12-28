@@ -1,0 +1,509 @@
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1307,7 +1307,26 @@
+     bool pre_2_10_migration;
+     bool pre_3_0_migration;
+     int32_t mig_slb_nr;
++
++    /*
++     * A KVM PR magic page set by the host for a guest with no paravirtual
++     * code (Mac OS 9): the magic-page and magic-patch properties, what to
++     * put to arm it, and the page and ranges as KVM last reported them.
++     */
++    uint32_t magic_page;
++    char *magic_patch_str;
++    uint32_t magic_arm;
++    uint64_t magic_ranges[4];
++    uint32_t magic_state;
++    uint64_t magic_patch[4];
++    bool magic_loaded;          /* magic_state and magic_patch from a snapshot */
+ };
++
++/* KVM_REG_PPC_MAGIC_PAGE flags and the MAGIC_PATCHn flag, as in the kernel */
++#define PPC_MAGIC_ENABLE    0x1
++#define PPC_MAGIC_ACTIVE    0x2
++#define PPC_MAGIC_PATCH     0x4
++#define PPC_MAGIC_ACTIVATES 0x1
+ 
+ 
+ PowerPCCPUClass *ppc_cpu_class_by_pvr(uint32_t pvr);
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -6678,6 +6678,80 @@
+ }
+ 
+ 
++/*
++ * magic-page=ADDR gives a KVM PR guest with no paravirtual code (Mac OS 9)
++ * a magic page at effective = physical address ADDR, 0 for none.
++ * magic-patch lists the guest-physical ranges in which KVM patches
++ * supervisor real-mode SPR accesses into loads and stores from the page:
++ * START-END in hex, END exclusive, with + for a range whose first patch
++ * makes the page live, joined by ':'. The default suits Mac OS 9.2.1 with
++ * 128 MB. "none" turns patching off, and then the page never goes live.
++ */
++#define PPC_MAGIC_DEFAULT_PATCH "f10000-f28000+:0-3000"
++
++static bool ppc_cpu_magic_realize(PowerPCCPU *cpu, Error **errp)
++{
++    const char *s = cpu->magic_patch_str ?: PPC_MAGIC_DEFAULT_PATCH;
++    uint32_t page = cpu->magic_page;
++    int n = 0;
++
++    memset(cpu->magic_ranges, 0, sizeof(cpu->magic_ranges));
++    cpu->magic_arm = 0;
++    if (!page) {
++        if (cpu->magic_patch_str) {
++            error_setg(errp, "magic-patch needs magic-page");
++            return false;
++        }
++        return true;
++    }
++    if (!kvm_enabled()) {
++        error_setg(errp, "magic-page needs KVM PR");
++        return false;
++    }
++    if (page & 0xfff) {
++        error_setg(errp, "magic-page must be a page address");
++        return false;
++    }
++    cpu->magic_arm = page | PPC_MAGIC_ENABLE;
++    if (!strcmp(s, "none")) {
++        return true;
++    }
++    /* lwz rD,d(0) reaches only 0-0x7fff and 0xffff8000-0xffffffff. */
++    if (page > 0x7000 && page < 0xffff8000) {
++        error_setg(errp, "magic-page 0x%" PRIx32 " is out of reach of the"
++                   " patched loads: use up to 0x7000 or from 0xffff8000,"
++                   " or magic-patch=none", page);
++        return false;
++    }
++    cpu->magic_arm |= PPC_MAGIC_PATCH;
++    while (*s) {
++        const char *p;
++        uint64_t start, end;
++        bool activates;
++
++        if (n == ARRAY_SIZE(cpu->magic_ranges) ||
++            qemu_strtou64(s, &p, 16, &start) < 0 || *p != '-' ||
++            qemu_strtou64(p + 1, &p, 16, &end) < 0) {
++            goto bad;
++        }
++        activates = *p == '+';
++        p += activates;
++        if ((*p && *p != ':') || (start & 3) || (end & 3) || end <= start ||
++            end > UINT32_MAX) {
++            goto bad;
++        }
++        cpu->magic_ranges[n++] = start << 32 | end |
++                                 (activates ? PPC_MAGIC_ACTIVATES : 0);
++        s = *p ? p + 1 : p;
++    }
++    return true;
++
++bad:
++    error_setg(errp, "magic-patch '%s': expected up to 4 ranges"
++               " START-END[+] in hex, 4-aligned, joined by ':'", s);
++    return false;
++}
++
+ static void ppc_cpu_realize(DeviceState *dev, Error **errp)
+ {
+     CPUState *cs = CPU(dev);
+@@ -6694,6 +6768,10 @@
+         cpu->vcpu_id = cs->cpu_index;
+     }
+ 
++    if (!ppc_cpu_magic_realize(cpu, errp)) {
++        goto unrealize;
++    }
++
+     if (tcg_enabled()) {
+         if (ppc_fixup_cpu(cpu) != 0) {
+             error_setg(errp, "Unable to emulate selected CPU with TCG");
+@@ -7219,6 +7297,8 @@
+                      false),
+     DEFINE_PROP_BOOL("pre-3.0-migration", PowerPCCPU, pre_3_0_migration,
+                      false),
++    DEFINE_PROP_UINT32("magic-page", PowerPCCPU, magic_page, 0),
++    DEFINE_PROP_STRING("magic-patch", PowerPCCPU, magic_patch_str),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+--- a/target/ppc/kvm.c
++++ b/target/ppc/kvm.c
+@@ -49,6 +49,9 @@
+ #include "qemu/mmap-alloc.h"
+ #include "elf.h"
+ #include "sysemu/kvm_int.h"
++#include "exec/address-spaces.h"
++#include "qemu/cacheflush.h"
++#include "qemu/rcu.h"
+ 
+ #define PROC_DEVTREE_CPU      "/proc/device-tree/cpus/"
+ 
+@@ -89,6 +92,7 @@
+ static int cap_large_decr;
+ static int cap_fwnmi;
+ static int cap_rpt_invalidate;
++static int cap_magic_page = -1; /* KVM_REG_PPC_MAGIC_PAGE; -1: not probed */
+ 
+ static uint32_t debug_inst_opcode;
+ 
+@@ -467,6 +471,228 @@
+     }
+ }
+ 
++/*
++ * The KVM PR magic page of kvm-pr-magic-page.patch, which the host sets
++ * for a guest with no paravirtual code. The kernel patches supervisor
++ * real-mode SPR accesses in the given ranges into loads and stores from
++ * the page on their first trap, and the first one in a range marked
++ * ACTIVATES makes the page live.
++ */
++#define KVM_REG_PPC_MAGIC_PAGE (KVM_REG_PPC | KVM_REG_SIZE_U64 | 0xf00)
++#define KVM_REG_PPC_MAGIC_PATCH(n) \
++    (KVM_REG_PPC | KVM_REG_SIZE_U64 | (0xf01 + (n)))
++
++bool kvmppc_has_magic_page(void)
++{
++    return cap_magic_page > 0;
++}
++
++/* The kernel's table: what traps, the load or store, the field. */
++static const struct {
++    uint32_t match, op, offset;
++} kvmppc_magic_insns[] = {
++    { 0x7c0000a6, 0x80000000, 0x5c },   /* mfmsr */
++    { 0x7c1042a6, 0x80000000, 0x24 },   /* mfsprg0 */
++    { 0x7c1043a6, 0x90000000, 0x24 },   /* mtsprg0 */
++    { 0x7c1142a6, 0x80000000, 0x2c },
++    { 0x7c1143a6, 0x90000000, 0x2c },
++    { 0x7c1242a6, 0x80000000, 0x34 },
++    { 0x7c1243a6, 0x90000000, 0x34 },
++    { 0x7c1342a6, 0x80000000, 0x3c },
++    { 0x7c1343a6, 0x90000000, 0x3c },
++    { 0x7c1a02a6, 0x80000000, 0x44 },   /* mfsrr0 */
++    { 0x7c1a03a6, 0x90000000, 0x44 },   /* mtsrr0 */
++    { 0x7c1b02a6, 0x80000000, 0x4c },
++    { 0x7c1b03a6, 0x90000000, 0x4c },
++    { 0x7c1302a6, 0x80000000, 0x54 },   /* mfdar */
++    { 0x7c1303a6, 0x90000000, 0x54 },   /* mtdar */
++    { 0x7c1202a6, 0x80000000, 0x60 },   /* mfdsisr */
++    { 0x7c1203a6, 0x90000000, 0x60 },   /* mtdsisr */
++};
++#define KVMPPC_MAGIC_RX 0x03e00000      /* rD or rS */
++
++/* The instruction that a word patched for this page replaced, or itself. */
++static uint32_t kvmppc_magic_original(uint32_t page, uint32_t word)
++{
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(kvmppc_magic_insns); i++) {
++        if ((word & ~KVMPPC_MAGIC_RX) == (kvmppc_magic_insns[i].op |
++            ((page + kvmppc_magic_insns[i].offset) & 0xffff))) {
++            return kvmppc_magic_insns[i].match | (word & KVMPPC_MAGIC_RX);
++        }
++    }
++    return word;
++}
++
++/*
++ * Turn every word in the ranges that is patched for this page back into
++ * its instruction. After a reset the firmware runs with the page off.
++ */
++static int kvmppc_magic_unpatch(uint32_t page, const uint64_t *ranges,
++                                unsigned *count)
++{
++    AddressSpace *as = &address_space_memory;
++    int i;
++
++    for (i = 0; i < 4; i++) {
++        hwaddr addr = ranges[i] >> 32, end = ranges[i] & ~3ULL;
++
++        while (ranges[i] && addr < end) {
++            hwaddr len = end - addr, xlat, off;
++            MemoryRegion *mr;
++            bool direct;
++            uint8_t *p;
++
++            WITH_RCU_READ_LOCK_GUARD() {
++                mr = address_space_translate(as, addr, &xlat, &len, true,
++                                             MEMTXATTRS_UNSPECIFIED);
++                direct = memory_access_is_direct(mr, true);
++            }
++            if (!direct) {
++                error_report("KVM PR magic page: 0x%" HWADDR_PRIx
++                             " is not RAM", addr);
++                return -EFAULT;
++            }
++            /* The map can be shorter than asked for: take what it gives. */
++            p = address_space_map(as, addr, &len, true,
++                                  MEMTXATTRS_UNSPECIFIED);
++            if (!p || len < 4) {
++                if (p) {
++                    address_space_unmap(as, p, len, true, 0);
++                }
++                error_report("KVM PR magic page: cannot map 0x%"
++                             HWADDR_PRIx, addr);
++                return -EFAULT;
++            }
++            len &= ~(hwaddr)3;
++            for (off = 0; off < len; off += 4) {
++                uint32_t word = ldl_be_p(p + off);
++                uint32_t orig = kvmppc_magic_original(page, word);
++
++                if (orig != word) {
++                    stl_be_p(p + off, orig);
++                    (*count)++;
++                }
++            }
++            flush_idcache_range((uintptr_t)p, (uintptr_t)p, len);
++            address_space_unmap(as, p, len, true, len);
++            addr += len;
++        }
++    }
++    return 0;
++}
++
++/* The ranges first, then the page: the kernel flushes at the page. */
++static int kvmppc_magic_set(CPUState *cs, uint64_t page,
++                            const uint64_t *ranges)
++{
++    int i, ret;
++
++    for (i = 0; i < 4; i++) {
++        uint64_t range = ranges[i];
++
++        ret = kvm_set_one_reg(cs, KVM_REG_PPC_MAGIC_PATCH(i), &range);
++        if (ret) {
++            return ret;
++        }
++    }
++    return kvm_set_one_reg(cs, KVM_REG_PPC_MAGIC_PAGE, &page);
++}
++
++/*
++ * At reset, undo the patches and arm the page again (or turn it off).
++ * The unpatch uses the page and ranges the kernel has, which a snapshot
++ * may have set, not the properties. A full put after a snapshot load
++ * restores the page and ranges it holds, the page live; any other full
++ * put leaves the kernel as it is, so that it never drops a live page
++ * without undoing the patches. The callers ignore the return code, so
++ * the errors are reported here.
++ */
++static void kvmppc_magic_put(PowerPCCPU *cpu, int level)
++{
++    CPUState *cs = CPU(cpu);
++    uint64_t page = 0, ranges[4] = { 0 };
++    unsigned count = 0;
++    int i, ret;
++
++    if (cap_magic_page <= 0) {
++        return;
++    }
++    if (level == KVM_PUT_RESET_STATE) {
++        ret = kvm_get_one_reg(cs, KVM_REG_PPC_MAGIC_PAGE, &page);
++        for (i = 0; !ret && (page & PPC_MAGIC_ACTIVE) && i < 4; i++) {
++            ret = kvm_get_one_reg(cs, KVM_REG_PPC_MAGIC_PATCH(i), &ranges[i]);
++        }
++        if (!ret && (page & PPC_MAGIC_ACTIVE)) {
++            ret = kvmppc_magic_unpatch(page & ~0xfffULL, ranges, &count);
++        }
++        if (ret) {
++            error_report("KVM PR magic page: patches not undone at reset: %s",
++                         strerror(-ret));
++        }
++        trace_kvm_magic_page_reset(page, count);
++        cpu->magic_loaded = false;
++        if (!page && !cpu->magic_arm) {
++            return;
++        }
++        ret = kvmppc_magic_set(cs, cpu->magic_arm, cpu->magic_ranges);
++        if (ret) {
++            error_report("KVM PR magic page: cannot arm 0x%" PRIx32 ": %s",
++                         cpu->magic_arm, strerror(-ret));
++        }
++    } else if (level == KVM_PUT_FULL_STATE && cpu->magic_loaded) {
++        cpu->magic_loaded = false;
++        ret = kvmppc_magic_set(cs, cpu->magic_state, cpu->magic_patch);
++        if (ret) {
++            error_report("KVM PR magic page: cannot restore 0x%" PRIx32 ": %s",
++                         cpu->magic_state, strerror(-ret));
++        }
++    }
++}
++
++/* The page and, while it is live, the ranges, for a snapshot. */
++static void kvmppc_magic_get(PowerPCCPU *cpu)
++{
++    CPUState *cs = CPU(cpu);
++    uint64_t page;
++    int i;
++
++    if (cap_magic_page <= 0 ||
++        kvm_get_one_reg(cs, KVM_REG_PPC_MAGIC_PAGE, &page)) {
++        return;
++    }
++    cpu->magic_state = page;
++    for (i = 0; (page & PPC_MAGIC_ACTIVE) && i < 4; i++) {
++        kvm_get_one_reg(cs, KVM_REG_PPC_MAGIC_PATCH(i), &cpu->magic_patch[i]);
++    }
++}
++
++/* Probe the kernel once and arm the page, which reset arms again. */
++static int kvmppc_magic_init(PowerPCCPU *cpu)
++{
++    CPUState *cs = CPU(cpu);
++    uint64_t page;
++    int ret;
++
++    if (cap_magic_page < 0) {
++        cap_magic_page = !kvm_get_one_reg(cs, KVM_REG_PPC_MAGIC_PAGE, &page);
++    }
++    if (!cpu->magic_page) {
++        return 0;
++    }
++    if (!cap_magic_page) {
++        error_report("magic-page: this kernel has no KVM PR magic page");
++        return -ENOTSUP;
++    }
++    ret = kvmppc_magic_set(cs, cpu->magic_arm, cpu->magic_ranges);
++    if (ret) {
++        error_report("magic-page: KVM refused 0x%" PRIx32 ": %s",
++                     cpu->magic_arm, strerror(-ret));
++    }
++    return ret;
++}
++
+ int kvm_arch_init_vcpu(CPUState *cs)
+ {
+     PowerPCCPU *cpu = POWERPC_CPU(cs);
+@@ -508,6 +734,9 @@
+     kvm_get_one_reg(cs, KVM_REG_PPC_DEBUG_INST, &debug_inst_opcode);
+     kvmppc_hw_debug_points_init(cenv);
+ 
++    if (!ret) {
++        ret = kvmppc_magic_init(cpu);
++    }
+     return ret;
+ }
+ 
+@@ -961,6 +1190,8 @@
+         kvm_put_one_spr(cs, KVM_REG_PPC_HIOR, SPR_HIOR);
+     }
+ 
++    kvmppc_magic_put(cpu, level);
++
+     if (cap_one_reg) {
+         int i;
+ 
+@@ -1268,6 +1499,8 @@
+     if (cap_hior) {
+         kvm_get_one_spr(cs, KVM_REG_PPC_HIOR, SPR_HIOR);
+     }
++
++    kvmppc_magic_get(cpu);
+ 
+     if (cap_one_reg) {
+         int i;
+--- a/target/ppc/kvm_ppc.h
++++ b/target/ppc/kvm_ppc.h
+@@ -14,6 +14,7 @@
+ #ifdef CONFIG_KVM
+ 
+ uint32_t kvmppc_get_tbfreq(void);
++bool kvmppc_has_magic_page(void);
+ uint64_t kvmppc_get_clockfreq(void);
+ bool kvmppc_get_host_model(char **buf);
+ bool kvmppc_get_host_serial(char **buf);
+@@ -93,6 +94,11 @@
+ static inline uint32_t kvmppc_get_tbfreq(void)
+ {
+     return 0;
++}
++
++static inline bool kvmppc_has_magic_page(void)
++{
++    return false;
+ }
+ 
+ static inline bool kvmppc_get_host_model(char **buf)
+--- a/target/ppc/machine.c
++++ b/target/ppc/machine.c
+@@ -7,6 +7,7 @@
+ #include "mmu-hash64.h"
+ #include "migration/cpu.h"
+ #include "qapi/error.h"
++#include "qemu/error-report.h"
+ #include "qemu/main-loop.h"
+ #include "kvm_ppc.h"
+ #include "power8-pmu.h"
+@@ -671,6 +672,49 @@
+     }
+ };
+ 
++/*
++ * A KVM PR magic page that was live (kvm.c). Its guest has patched code,
++ * which reads the page and so runs only on KVM with the page. A guest
++ * without a live page writes no subsection, and its stream loads in a
++ * QEMU without this code.
++ */
++static bool kvm_magic_page_needed(void *opaque)
++{
++    PowerPCCPU *cpu = opaque;
++
++    return cpu->magic_state & PPC_MAGIC_ACTIVE;
++}
++
++static int kvm_magic_page_post_load(void *opaque, int version_id)
++{
++    PowerPCCPU *cpu = opaque;
++
++    if (!kvm_enabled()) {
++        error_report("snapshot needs KVM with the PR magic page");
++        return -ENOTSUP;
++    }
++    if (!kvmppc_has_magic_page()) {
++        error_report("snapshot needs KVM with the PR magic page:"
++                     " this kernel has none");
++        return -ENOTSUP;
++    }
++    cpu->magic_loaded = true;
++    return 0;
++}
++
++static const VMStateDescription vmstate_kvm_magic_page = {
++    .name = "cpu/kvm-magic-page",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = kvm_magic_page_needed,
++    .post_load = kvm_magic_page_post_load,
++    .fields = (VMStateField[]) {
++        VMSTATE_UINT32(magic_state, PowerPCCPU),
++        VMSTATE_UINT64_ARRAY(magic_patch, PowerPCCPU, 4),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ const VMStateDescription vmstate_ppc_cpu = {
+     .name = "cpu",
+     .version_id = 5,
+@@ -722,6 +766,7 @@
+         &vmstate_tlbemb,
+         &vmstate_tlbmas,
+         &vmstate_compat,
++        &vmstate_kvm_magic_page,
+         NULL
+     }
+ };
+--- a/target/ppc/trace-events
++++ b/target/ppc/trace-events
+@@ -3,6 +3,7 @@
+ # kvm.c
+ kvm_failed_spr_set(int spr, const char *msg) "Warning: Unable to set SPR %d to KVM: %s"
+ kvm_failed_spr_get(int spr, const char *msg) "Warning: Unable to retrieve SPR %d from KVM: %s"
++kvm_magic_page_reset(uint64_t page, unsigned count) "magic page 0x%" PRIx64 " at reset: %u words unpatched"
+ kvm_failed_fpscr_set(const char *msg) "Unable to set FPSCR to KVM: %s"
+ kvm_failed_fp_set(const char *fpname, int fpnum, const char *msg) "Unable to set %s%d to KVM: %s"
+ kvm_failed_vscr_set(const char *msg) "Unable to set VSCR to KVM: %s"

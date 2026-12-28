@@ -1,0 +1,239 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# kvm-magic-test [old]: QEMU's magic-page property on this kernel, with the
+# firmware kvm-magic-fw.elf (see kvm-magic-fw.S) and HMP on a FIFO.
+#
+# With no argument the kernel must have the KVM PR magic page: patching,
+# migration (as loadvm uses it) into the same page, into another page and
+# into a QEMU without the property, the unpatch at reset, and TCG refusing
+# both the property and the stream. With "old" the kernel lacks it: the
+# property stops QEMU, and without it the firmware runs as before.
+#
+# MAGIC_PPC, MAGIC_LIB and MAGIC_FW say where QEMU, its libraries and the
+# firmware are. Prints MAGIC QEMU PASS or MAGIC QEMU FAIL.
+set -u
+# A write to a QEMU that has gone must fail, not end this script.
+trap '' PIPE
+ppc=${MAGIC_PPC:-/opt/classic/ppc}
+lib=${MAGIC_LIB:-/opt/classic/lib}
+fw=${MAGIC_FW:-/kvm-magic-fw.elf}
+P1=0xffffc000
+P2=0xffffd000
+RES=0x100000
+w=$(mktemp -d)
+fail=0
+qpid=
+out=
+
+qemu() {
+    "$lib/ld.so.1" --library-path "$lib" "$ppc" -M mac99,via=pmu -bios "$fw" \
+        -display none -vga none -serial null -nic none "$@"
+}
+ok() { echo "  ok: $1"; }
+bad() { echo "  FAILED: $1"; fail=1; }
+
+# start NAME ARGS: a QEMU with HMP on stdio, fed through a FIFO on fd 3.
+start() {
+    out=$w/$1.out
+    shift
+    rm -f "$w/in"
+    mkfifo "$w/in"
+    qemu "$@" -monitor stdio <"$w/in" >"$out" 2>&1 &
+    qpid=$!
+    exec 3>"$w/in"
+}
+cmd() { echo "$*" >&3; }
+# finish [quit]: end the QEMU, by quit or by kill after 30 s.
+finish() {
+    cmd quit 2>/dev/null
+    exec 3>&-
+    i=0
+    while kill -0 "$qpid" 2>/dev/null && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    kill -9 "$qpid" 2>/dev/null
+    wait "$qpid" 2>/dev/null
+    qpid=
+}
+# reply PATTERN COMMAND: run an HMP command and print the first line of its
+# reply that matches the sed pattern, with \1 printed. Waits up to 120 s.
+reply() {
+    n=$(wc -l <"$out")
+    cmd "$2"
+    i=0
+    while [ $i -lt 1200 ]; do
+        v=$(tail -n +$((n + 1)) "$out" | tr -d '\r' | sed -n "s/$1/\1/p" | head -n 1)
+        if [ -n "$v" ]; then echo "$v"; return 0; fi
+        kill -0 "$qpid" 2>/dev/null || return 1
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+# peek ADDR: the 32-bit word of guest memory at ADDR, in hex.
+peek() { reply ".*0*$(printf %x "$1"): \(0x[0-9a-f]*\).*" "xp /1wx $1"; }
+# await ADDR MIN SECONDS: wait until the word at ADDR is at least MIN.
+await() {
+    t=0
+    while [ $t -lt "$3" ]; do
+        v=$(peek "$1") || return 1
+        [ $((v)) -ge "$2" ] && return 0
+        sleep 1
+        t=$((t + 1))
+    done
+    return 1
+}
+# status TEXT SECONDS: wait until info status has TEXT.
+status() {
+    t=0
+    while [ $t -lt "$2" ]; do
+        v=$(reply '.*VM status: \(.*\)' 'info status') || return 1
+        case "$v" in *"$1"*) return 0 ;; esac
+        sleep 1
+        t=$((t + 1))
+    done
+    return 1
+}
+
+# The 17 words of the body's phase 1 loop at 0xf10044: the instruction, and
+# the load or store a patch makes of it (high half, field offset).
+ORIG="7c1043a6 7ff143a6 7cb243a6 7cd343a6 7cfa03a6 7d1b03a6 7d5303a6 7d7203a6
+7d9042a6 7db142a6 7dd242a6 7df342a6 7e1a02a6 7e3b02a6 7e5302a6 7c1202a6 7e6000a6"
+PATCH="9000:24 93e0:2c 90a0:34 90c0:3c 90e0:44 9100:4c 9140:54 9160:60
+8180:24 81a0:2c 81c0:34 81e0:3c 8200:44 8220:4c 8240:54 8000:60 8260:5c"
+# body PAGE|orig [N]: the loop's first N words (all 17 if not given) must be
+# patched for PAGE, and the others original.
+body() {
+    page=$1
+    n=${2:-17}
+    a=$((0xf10044))
+    i=0
+    set -- $PATCH
+    for o in $ORIG; do
+        e=$1
+        shift
+        want=$o
+        if [ "$page" != orig ] && [ $i -lt "$n" ]; then
+            want=$(printf %x $((0x${e%:*} << 16 | ((page + 0x${e#*:}) & 0xffff))))
+        fi
+        v=$(peek $a) || return 1
+        [ "$v" = "0x$want" ] || { echo "  word $(printf %#x $a) is $v, expected 0x$want"; return 1; }
+        a=$((a + 4))
+        i=$((i + 1))
+    done
+}
+# clean: the firmware ran phase 1, reported no error and found the body as
+# it should be at its last start.
+clean() {
+    e=$(peek $((RES + 8))) && n=$(peek $((RES + 0x18))) && b=$(peek $((RES + 0x1c))) ||
+        return 1
+    [ $((e)) -eq 0 ] && [ $((n)) -eq 64 ] && [ $((b)) -eq 0 ] && return 0
+    echo "  errors $e, phase 1 iterations $n, wrong words at start $b"
+    return 1
+}
+# running: phase 2 goes on.
+running() {
+    c1=$(peek $((RES + 0x10))) && sleep 3 && c2=$(peek $((RES + 0x10))) &&
+        [ $((c2)) -gt $((c1)) ] && return 0
+    echo "  phase 2 counter ${c1:-?} then ${c2:-?}"
+    return 1
+}
+# migrated NAME CPU: a new QEMU takes the stream and runs on.
+migrated() {
+    start "$1" -accel kvm -cpu "$2" -incoming "exec:cat $w/m1"
+    status running 300
+}
+# reset: system_reset, and the firmware's second start reaches phase 2.
+reset() {
+    cmd system_reset
+    await $((RES + 4)) 2 300 && await $((RES + 0x10)) 1 300
+}
+# refused TEXT ARGS: QEMU exits with an error that contains TEXT.
+refused() {
+    text=$1
+    shift
+    qemu "$@" -monitor none </dev/null >"$w/refused.out" 2>&1 &
+    p=$!
+    i=0
+    while kill -0 $p 2>/dev/null && [ $i -lt 1800 ]; do sleep 0.1; i=$((i + 1)); done
+    if kill -0 $p 2>/dev/null; then
+        kill -9 $p
+        wait $p
+        echo "  still running after 180 s"
+        return 1
+    fi
+    wait $p && { echo "  exited 0"; return 1; }
+    grep -q "$text" "$w/refused.out" && return 0
+    sed 's/^/  | /' "$w/refused.out"
+    return 1
+}
+
+if [ "${1:-}" = old ]; then
+    echo "magic page, kernel without it:"
+    if refused 'this kernel has no KVM PR magic page' -accel kvm -cpu host,magic-page=$P1; then
+        ok "magic-page stops QEMU"
+    else bad "magic-page stops QEMU"; fi
+    start plain -accel kvm -cpu host
+    if await $((RES + 0x10)) 1 300 && clean && running && body orig; then
+        ok "without it the firmware runs as before"
+    else bad "without it the firmware runs as before"; fi
+    finish
+else
+    echo "magic page, QEMU:"
+    start src -accel kvm -cpu host,magic-page=$P1
+    if await $((RES + 0x10)) 1 300 && clean && running && body $P1; then
+        ok "patched for $P1, no error"
+    else bad "patched for $P1, no error"; fi
+    cmd "migrate \"exec:cat > $w/m1\""
+    if status postmigrate 300; then ok "state saved"; else bad "state saved"; fi
+    finish
+
+    if migrated same host,magic-page=$P1 && clean && running && body $P1; then
+        ok "restored into the same page, page live"
+    else bad "restored into the same page, page live"; fi
+    if reset && clean && running && body $P1; then
+        ok "reset: patches undone, patched again"
+    else bad "reset: patches undone, patched again"; fi
+    finish
+
+    if migrated other host,magic-page=$P2 && clean && running; then
+        ok "restored into magic-page=$P2, page live at $P1"
+    else bad "restored into magic-page=$P2, page live at $P1"; fi
+    if reset && clean && running && body $P2; then
+        ok "reset: $P1 patches undone, patched for $P2"
+    else bad "reset: $P1 patches undone, patched for $P2"; fi
+    finish
+
+    if migrated none host && clean && running; then
+        ok "restored without magic-page, page live"
+    else bad "restored without magic-page, page live"; fi
+    if reset && clean && running && body orig; then
+        ok "reset: patches undone, page off"
+    else bad "reset: patches undone, page off"; fi
+    finish
+
+    start ranges -accel kvm -cpu host,magic-page=$P1,magic-patch=f10044-f10064+
+    if await $((RES + 0x10)) 1 300 && clean && running && body $P1 8; then
+        ok "magic-patch: only the words in the range patched"
+    else bad "magic-patch: only the words in the range patched"; fi
+    finish
+    start nopatch -accel kvm -cpu host,magic-page=$P1,magic-patch=none
+    if await $((RES + 0x10)) 1 300 && clean && running && body orig; then
+        ok "magic-patch=none: nothing patched"
+    else bad "magic-patch=none: nothing patched"; fi
+    finish
+    if refused 'expected up to 4 ranges' -accel kvm -cpu host,magic-page=$P1,magic-patch=f10000-f00000 &&
+        refused 'out of reach' -accel kvm -cpu host,magic-page=0x10000 &&
+        refused 'must be a page address' -accel kvm -cpu host,magic-page=0xffffc004; then
+        ok "bad properties refused"
+    else bad "bad properties refused"; fi
+
+    if refused 'snapshot needs KVM with the PR magic page' -accel tcg -cpu G4 \
+        -incoming "exec:cat $w/m1"; then
+        ok "TCG refuses the state"
+    else bad "TCG refuses the state"; fi
+    if refused 'magic-page needs KVM PR' -accel tcg -cpu G4,magic-page=$P1; then
+        ok "TCG refuses magic-page"
+    else bad "TCG refuses magic-page"; fi
+fi
+rm -rf "$w"
+if [ $fail = 0 ]; then echo "MAGIC QEMU PASS"; else echo "MAGIC QEMU FAIL"; fi
+exit $fail
