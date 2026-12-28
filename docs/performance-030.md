@@ -448,9 +448,16 @@ m68k:68030`), and they run in every macbox test above.
 | `mac_irqdebug` (kernel) | off | the VIA1 timer and ADB interrupts go through `note_interrupt()` again, as before patch 0141 |
 | `timekeeping_tick_fastpath=0` (kernel) | on | every tick takes the NO_HZ doubling loop in `__timekeeping_advance()` again, as before patch 0142 (also at run time in `/sys/module/kernel/parameters/timekeeping_tick_fastpath`) |
 | `MACBOX_VIRQ=0` / `/etc/macbox/no-virq` / `nomacvirq` | on | the Mac's interrupt signal always runs macbox's handler, as before patch 0150 |
+| `MACBOX_TICK_VIRQ=0` / `/etc/macbox/no-tick-virq` / `nomactickvirq` | on | a POSIX timer times the Mac's 60 Hz interrupt, as before patch 0151 |
 | `MACBOX_TIMER_BOUND=0` / `/etc/macbox/no-timer-bound` / `nomactimerbound` | on | the Time Manager's 60 Hz handler reads the clock on every interrupt with an active task again (see "The Time Manager's clock read" below) |
 | `MACBOX_QUIET_SCAN=0` / `/etc/macbox/no-quiet-scan` | on | a whole Mac's input thread scans every 100 ms even when nothing has come from desk for a second (see "The input thread of a quiet Mac") |
 | `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
+| `timekeeping_shadow_full=1` (kernel) | off | every tick copies the whole shadow timekeeper again, as before patch 0176 (also at run time); see "The lean tick" below |
+| `hrtimer_lowres_skip=0` (kernel) | on | every tick reads the clock and walks the hrtimer queues again, as before patch 0177 (also at run time) |
+| `cgroup_cputime=on` (kernel) | off (portable), on (quadra) | cgroup base CPU time accounting again, as before patch 0178 ([sched-overhead.md](sched-overhead.md)) |
+| `fair_server=on` (kernel) | lazy | the fair server starts with the first fair task again, as before patch 0179 ([sched-overhead.md](sched-overhead.md)) |
+| `tcp_orphan_timer=on` (kernel) | off | the 100 ms TCP orphan count timer again, as before patch 0180 |
+| `MACBOX_LEAN_IRQ=0` / `/etc/macbox/no-lean-irq` / `nomacleanirq` | on | the level-1 EMUL_OP calls every interrupt routine and tests every flag again; see "The lean tick" below |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
@@ -1225,3 +1232,91 @@ than one bit (only the zoom pacing and the single paint apply there).
 Host tests: `make -C desktop test` (`test_display` compares the run copy
 with the plain one, `test_render` the minimise, `test_pin` the budget).
 Results: `out/030-round4/c5/`.
+
+## The lean tick (patches 0176-0180, the lean level-1 handler)
+
+Round 5's design (`out/030-round5/DESIGN.md`) took the Mac thread's 60 Hz
+tick apart from Snow profiles: about 40,000 kernel cycles and 4,000 cycles of
+MacBox's own code per tick, 17% of the scored window. These changes take out
+the parts of it that do nothing on a uniprocessor 68030 with no real-time
+tasks, no cgroup statistics reader and, most ticks, no timer due. Each has an
+off switch, and none changes what the Mac or Linux sees.
+
+| patch / file | what | off switch |
+|---|---|---|
+| 0176 | `__timekeeping_advance()` copies only the fields a plain tick changes to the real timekeeper, and recomputes the ktime bases only when their second moved, instead of `timekeeping_update_from_shadow()`'s full copy and two 64-bit multiplies. A tick that sets a clock (leap second), adjtimex and every other caller keep the full copy | `timekeeping_shadow_full=1` (kernel, also at run time in `/sys/module/kernel/parameters/`) |
+| 0177 | the periodic tick's `hrtimer_run_queues()` returns without reading the clock or walking the queues when no hrtimer is due within three ticks; `expires_next` is kept exact in low-resolution mode for that | `hrtimer_lowres_skip=0` (kernel, also at run time) |
+| 0178 | no cgroup base CPU time accounting (see [sched-overhead.md](sched-overhead.md)) | `cgroup_cputime=on` (kernel) |
+| 0179 | the fair server runs only beside a real-time or deadline task (see [sched-overhead.md](sched-overhead.md)) | `fair_server=on` (kernel) |
+| 0180 | no TCP orphan count timer on a uniprocessor kernel: `tcp_too_many_orphans()` reads the one counter | `tcp_orphan_timer=on` (kernel) |
+| `third_party/basilisk/src/emul_op.cpp`, `macbox/basilisk/audio_macbox.cpp`, `nubus_pt.cpp`, `third_party/basilisk/src/timer.cpp` | the level-1 interrupt EMUL_OP: no `AudioInterrupt()` call with sound off, `AudioInterrupt()` returns before building a block when nothing plays or records, no `NubusPassthroughInterrupt()` call without a slot interrupt, no test of the seven other interrupt flags when only the 60 Hz one is set; `TimerInterrupt()` keeps the earliest Time Manager task between ticks while the queue does not change | `MACBOX_LEAN_IRQ=0`, `/etc/macbox/no-lean-irq` or the boot word `nomacleanirq` |
+
+`timekeeping_shadow_check=1` (kernel, also at run time) is a test aid for
+0176: after every fast update it recomputes the bases the old way and
+compares the two timekeepers byte for byte, and warns once if they differ.
+
+0177 cannot skip a tick while a POSIX timer is due every tick, which is how
+the Mac's interrupt was paced before the tick-paced interrupt (C2,
+`perf/030-tick-paced-virq`). Without C2 it saves almost nothing; its figures
+below are its own ledger lines, not its share of the score.
+
+Snow SE/30, 16 MB, faithful-ADB snowdrive, Speedometer 4.02 CPU, snow-bench
+n=1 per run, runs alternated, model time. These are not real-Mac figures.
+"all off" is the same kernel and the same initramfs, booted with
+`timekeeping_shadow_full=1 hrtimer_lowres_skip=0 cgroup_cputime=on
+fair_server=on tcp_orphan_timer=on nomacleanirq` (macbox reads the last
+word from `/proc/cmdline`): every item off through its own switch, the
+patched code still in the kernel. Branch at 2db209a (on main babda42), without C2:
+
+| | all off | lean tick | difference | Welch t |
+|---|---|---|---:|---:|
+| visible | 0.224, 0.222, 0.221: 0.2223 (sd 0.0015) | 0.225, 0.224, 0.227: 0.2253 (sd 0.0015) | +0.0030 (+1.3%) | 2.4 |
+| minimised | 0.191, 0.191, 0.165: 0.1823 (sd 0.0150) | 0.202, 0.191, 0.192: 0.1950 (sd 0.0061) | +0.0127 | 1.4 |
+
+The visible gain is within the ~0.007 run-to-run noise of earlier rounds at
+n=3; the minimised one rests on the one low "all off" run (0.165), and
+without it the two sides differ by 0.004. The profile ledger (the Mac
+thread's kernel cycles per 60 Hz tick, visible, three runs a side,
+`out/030-round5/tick/ledger/`) shows where it comes from:
+
+| step | all off | lean tick | difference | item |
+|---|---:|---:|---:|---|
+| timekeeping advance (+ its `memcpy`) | 7,630 | 6,643 | -987 | 0176 |
+| clocksource reads (`mac_read_clk`) | 852 | 675 | -177 | 0177 |
+| process accounting, cgroup rstat | 2,192 | 1,185 | -1,007 | 0178 |
+| scheduler tick (`update_curr`, fair server) | 4,830 | 4,038 | -792 | 0179 |
+| hrtimer queues, POSIX timer re-arm | 7,467 | 7,111 | -356 | 0177 |
+| ... `__hrtimer_next_event_base`, `ktime_lowres_none_due` | 0 | 772 | +772 | 0177 |
+| timer-wheel softirq | 839 | 276 | -563 | 0180 |
+| everything else | 15,489 | 15,380 | -109 | |
+| **total** | **39,299** | **36,080** | **-3,219** | |
+
+-3,219 cycles of a 260,469-cycle tick is 1.2% of the window, +0.0028 on
+0.222: the measured +0.0030. Without C2 the Mac's POSIX timer is due every
+tick, so 0177 never skips and its recompute of `expires_next` after each run
+costs about 250 cycles a tick net; with C2 most ticks have nothing due and
+the design ledger expects -1,200 to -1,600. MacBox's own code in the Mac
+thread is 3,588 and 3,598 cycles a tick: `AudioInterrupt()` (203) and
+`NubusPassthroughInterrupt()` (122 to 14) drop out of the profile, and the
+rest moves within the sampling noise, so the lean level-1 handler is not
+visible in these runs.
+
+QEMU (q800, `-icount shift=6`, 128 MB, `-audio none`; function only, QEMU
+timings are not a 68k Mac's): `clock-probe.sh` 120 s gives Mac Ticks
+60.14-60.18/s (100.0% of 60.15) with the kernel timer agreeing, lean and
+all off; `timekeeping_shadow_check=1` reported no difference for about four
+minutes including a `settimeofday()` of +1 h and back. TIMER softirqs fell
+from 10.4/s to 1.7/s (0180). Sleeps of 5 ms to 0.5 s with
+`hrtimer_lowres_skip` 1 and 0 (two rounds each, totals over `/proc/uptime`)
+with the Macs stopped by SIGSTOP: the averages differ by at most 3.7 ms, in
+both directions and as much for the short sleeps, where the skip cannot apply,
+as for the long ones; no lateness of a tick (16.7 ms) appears, and none after
+a clock set of +1 h. Every sleep there took about 55-65 ms longer than asked:
+the shell loop's own cost under `-icount`, so the test bounds a systematic
+lateness at a few milliseconds, not below. Merged head 4823124: Mac Ticks
+60.16/s, kernel timer 60.06/s, VERDICT agree; TIMER softirqs 1.85/s;
+`macbox-main` usage 0; no warning with `timekeeping_shadow_check=1`.
+Not tested: adjtimex (BusyBox's applet crashes in this image, so the
+frequency-adjust path of 0176 ran only in its full-copy branch by code
+reading), the TCP orphan path (the test made no orphan), a real Mac.
+Results: `out/030-round5/tick/`.

@@ -1,0 +1,494 @@
+Subject: [PATCH] PCI: add card passthrough for a host without an IOMMU (pci_pt=)
+
+drivers/pci/pci-pt.c gives one process (QEMU) a PCI card's registers, ROM
+and interrupt, for Mac OS 9 under KVM on a Power Mac G4. The G4 has no
+general IOMMU, so bus mastering stays off and the interface has no way to
+turn it on. See the comment at the top of pci-pt.c and Copland
+docs/pci-passthrough.md. scripts/test-pci-pt.py tests it.
+---
+--- a/drivers/pci/Kconfig
++++ b/drivers/pci/Kconfig
+@@ -92,6 +92,16 @@
+ 
+ 	  When in doubt, say N.
+ 
++config PCI_PASSTHROUGH_NOIOMMU
++	bool "PCI card passthrough without an IOMMU, bus mastering off"
++	depends on MMU
++	help
++	  Hand PCI cards chosen with pci_pt=vendor:device on the kernel
++	  command line to one user process each, for a virtual machine on a
++	  host without an IOMMU. The process gets the card's registers, ROM
++	  and interrupt through /dev/pci-pt-<address> (CAP_SYS_RAWIO). It
++	  cannot turn bus mastering on. Say N unless you need it.
++
+ config PCI_PF_STUB
+ 	tristate "PCI PF Stub driver"
+ 	depends on PCI_IOV
+--- a/drivers/pci/Makefile
++++ b/drivers/pci/Makefile
+@@ -25,6 +25,7 @@
+ obj-$(CONFIG_PCI_LABEL)		+= pci-label.o
+ obj-$(CONFIG_X86_INTEL_MID)	+= pci-mid.o
+ obj-$(CONFIG_PCI_SYSCALL)	+= syscall.o
++obj-$(CONFIG_PCI_PASSTHROUGH_NOIOMMU) += pci-pt.o
+ obj-$(CONFIG_PCI_STUB)		+= pci-stub.o
+ obj-$(CONFIG_PCI_PF_STUB)	+= pci-pf-stub.o
+ obj-$(CONFIG_PCI_ECAM)		+= ecam.o
+--- /dev/null
++++ b/drivers/pci/pci-pt.c
+@@ -0,0 +1,454 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PCI card passthrough for a host without an IOMMU: hand one card to one
++ * user process, with bus mastering off.
++ *
++ * Built for Mac OS 9 under KVM on a Power Mac G4, see Copland
++ * docs/pci-passthrough.md. The shape follows drivers/nubus/nubus-pt.c.
++ * Cards are chosen on the kernel command line by vendor and device ID, e.g.
++ * pci_pt=11af:0001 (up to four, separated by commas). This driver registers
++ * before the ordinary ones, so none of them binds to a chosen card.
++ *
++ * /dev/pci-pt-<address> (mode 0600, opening needs CAP_SYS_RAWIO, one opener
++ * at a time) is split into regions, numbered as in VFIO. Region n starts at
++ * file offset n << 40:
++ *
++ *  0-5  the BARs. pread and pwrite take 1, 2 or 4 aligned bytes and make one
++ *       bus access of that size. Bytes keep the card's order: byte 0 of the
++ *       buffer is the byte at the lowest PCI address. A memory BAR that
++ *       fills whole pages can be mapped, uncached, for loads and stores.
++ *  6    the expansion ROM, read only. Some cards share one address decoder
++ *       between ROM and BARs: read it before the card is in use.
++ *  7    config space, read only. The process has to emulate writes.
++ *  8    the interrupt. pread of 4 bytes gives the number of interrupts so
++ *       far, in the host's byte order. It blocks until that differs from the
++ *       last value read. pwrite of 4 bytes: 1 unmasks, 0 masks. poll() works.
++ *       The interrupt is level triggered and only the card's own driver can
++ *       quiet it, so each one leaves the interrupt masked until the process
++ *       unmasks it.
++ *
++ * Bus mastering is turned off when the driver takes the card and again at
++ * each open, and this interface has no way to turn it on. A card that
++ * masters the bus here can write any physical memory. Root can still turn
++ * it on through sysfs.
++ *
++ * A PCI 2.3 card can be masked and identified at the card, so it may share
++ * its interrupt line. For an older card the line itself has to be disabled,
++ * which would silence any other device on it. Then open fails with EBUSY if
++ * the line is shared. pci_pt.exclusive=1 forces that method, for a card whose
++ * PCI 2.3 bits lie.
++ */
++
++#include <linux/capability.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/pci.h>
++#include <linux/poll.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "pci_pt."
++
++#define REGION_SHIFT	40
++#define REGION_ROM	6
++#define REGION_CONFIG	7
++#define REGION_IRQ	8
++#define MAX_CARDS	4
++
++static struct pci_device_id pci_pt_ids[MAX_CARDS + 1];
++static bool exclusive;
++module_param(exclusive, bool, 0444);
++MODULE_PARM_DESC(exclusive, "never share the interrupt line");
++
++static int __init pci_pt_setup(char *str)
++{
++	unsigned int vendor, device;
++	int n = 0;
++	char *id;
++
++	while ((id = strsep(&str, ",")) && n < MAX_CARDS) {
++		if (sscanf(id, "%4x:%4x", &vendor, &device) != 2 || !vendor) {
++			pr_warn("pci-pt: ignoring '%s', want vendor:device\n", id);
++			continue;
++		}
++		pci_pt_ids[n].vendor = vendor;
++		pci_pt_ids[n].device = device;
++		pci_pt_ids[n].subvendor = PCI_ANY_ID;
++		pci_pt_ids[n].subdevice = PCI_ANY_ID;
++		n++;
++	}
++	return 1;
++}
++__setup("pci_pt=", pci_pt_setup);
++
++struct pci_pt {
++	struct miscdevice misc;
++	char name[32];
++	struct pci_dev *pdev;
++	void __iomem *bar[PCI_STD_NUM_BARS];
++	bool in_use;
++	struct mutex lock;	/* in_use, ROM reads */
++	bool line;		/* mask the line, not the card */
++	spinlock_t irq_lock;	/* irq_masked, irq_count */
++	bool irq_masked;
++	u32 irq_count, irq_seen;
++	wait_queue_head_t wait;
++};
++
++static struct pci_pt *to_pt(struct file *file)
++{
++	return container_of(file->private_data, struct pci_pt, misc);
++}
++
++static irqreturn_t pci_pt_interrupt(int irq, void *data)
++{
++	struct pci_pt *pt = data;
++	irqreturn_t ret = IRQ_NONE;
++
++	spin_lock(&pt->irq_lock);
++	if (pt->line) {
++		disable_irq_nosync(irq);
++		ret = IRQ_HANDLED;
++	} else if (!pt->irq_masked && pci_check_and_mask_intx(pt->pdev)) {
++		ret = IRQ_HANDLED;
++	}
++	if (ret == IRQ_HANDLED) {
++		pt->irq_masked = true;
++		pt->irq_count++;
++		wake_up_interruptible(&pt->wait);
++	}
++	spin_unlock(&pt->irq_lock);
++	return ret;
++}
++
++static void pci_pt_irq_control(struct pci_pt *pt, bool on)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&pt->irq_lock, flags);
++	if (on && pt->irq_masked) {
++		if (pt->line) {
++			pt->irq_masked = false;
++			enable_irq(pt->pdev->irq);
++		} else if (pci_check_and_unmask_intx(pt->pdev)) {
++			pt->irq_masked = false;
++		} else {
++			/* Still asserted: that is the next interrupt. */
++			pt->irq_count++;
++			wake_up_interruptible(&pt->wait);
++		}
++	} else if (!on && !pt->irq_masked) {
++		if (pt->line)
++			disable_irq_nosync(pt->pdev->irq);
++		else
++			pci_intx(pt->pdev, 0);
++		pt->irq_masked = true;
++	}
++	spin_unlock_irqrestore(&pt->irq_lock, flags);
++}
++
++static int pci_pt_open(struct inode *inode, struct file *file)
++{
++	struct pci_pt *pt = to_pt(file);
++	int err = 0;
++
++	if (!capable(CAP_SYS_RAWIO))
++		return -EPERM;
++	mutex_lock(&pt->lock);
++	if (pt->in_use) {
++		err = -EBUSY;
++		goto out;
++	}
++	pci_clear_master(pt->pdev);
++	pt->irq_masked = true;
++	pt->irq_seen = pt->irq_count;
++	if (pt->pdev->irq) {
++		err = request_irq(pt->pdev->irq, pci_pt_interrupt,
++				  pt->line ? IRQF_NO_AUTOEN : IRQF_SHARED,
++				  pt->name, pt);
++		if (err) {
++			pci_err(pt->pdev, "cannot get IRQ %d%s: %d\n", pt->pdev->irq,
++				pt->line ? " for this card alone" : "", err);
++			goto out;
++		}
++	}
++	pt->in_use = true;
++out:
++	mutex_unlock(&pt->lock);
++	return err;
++}
++
++static int pci_pt_release(struct inode *inode, struct file *file)
++{
++	struct pci_pt *pt = to_pt(file);
++
++	/* Mappings hold the file, so they are gone by now. */
++	pci_pt_irq_control(pt, false);
++	if (pt->pdev->irq)
++		free_irq(pt->pdev->irq, pt);
++	pci_clear_master(pt->pdev);
++	mutex_lock(&pt->lock);
++	pt->in_use = false;
++	mutex_unlock(&pt->lock);
++	return 0;
++}
++
++static ssize_t pci_pt_irq_read(struct pci_pt *pt, struct file *file,
++			       char __user *buf, size_t count)
++{
++	u32 n;
++	int err;
++
++	if (count != sizeof(n))
++		return -EINVAL;
++	if (!pt->pdev->irq)
++		return -ENXIO;
++	while ((n = READ_ONCE(pt->irq_count)) == pt->irq_seen) {
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		err = wait_event_interruptible(pt->wait,
++				READ_ONCE(pt->irq_count) != pt->irq_seen);
++		if (err)
++			return err;
++	}
++	if (copy_to_user(buf, &n, sizeof(n)))
++		return -EFAULT;
++	pt->irq_seen = n;
++	return sizeof(n);
++}
++
++static ssize_t pci_pt_rom_read(struct pci_pt *pt, char __user *buf,
++			       size_t count, u64 off)
++{
++	void __iomem *rom;
++	size_t size;
++	ssize_t ret = 0;
++	void *copy;
++
++	count = min_t(size_t, count, PAGE_SIZE);
++	copy = kmalloc(count, GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++	mutex_lock(&pt->lock);
++	rom = pci_map_rom(pt->pdev, &size);
++	if (!rom) {
++		ret = -ENXIO;
++	} else {
++		if (off < size) {
++			ret = min_t(u64, count, size - off);
++			memcpy_fromio(copy, rom + off, ret);
++		}
++		pci_unmap_rom(pt->pdev, rom);
++	}
++	mutex_unlock(&pt->lock);
++	if (ret > 0 && copy_to_user(buf, copy, ret))
++		ret = -EFAULT;
++	kfree(copy);
++	return ret;
++}
++
++/* One access of 1, 2 or 4 bytes that stays inside the region */
++static bool pci_pt_access_ok(size_t count, u64 off, u64 size)
++{
++	return (count == 1 || count == 2 || count == 4) && !(off & (count - 1)) &&
++	       off < size && count <= size - off;
++}
++
++static ssize_t pci_pt_read(struct file *file, char __user *buf, size_t count,
++			   loff_t *ppos)
++{
++	struct pci_pt *pt = to_pt(file);
++	unsigned int region = *ppos >> REGION_SHIFT;
++	u64 off = *ppos & (BIT_ULL(REGION_SHIFT) - 1);
++	union { u8 b; __le16 w; __le32 l; } v;
++	void __iomem *p;
++	u16 w;
++	u32 l;
++
++	if (region == REGION_IRQ)
++		return pci_pt_irq_read(pt, file, buf, count);
++	if (region == REGION_ROM)
++		return pci_pt_rom_read(pt, buf, count, off);
++	if (region == REGION_CONFIG) {
++		if (!pci_pt_access_ok(count, off, pt->pdev->cfg_size))
++			return -EINVAL;
++		if (count == 1) {
++			pci_read_config_byte(pt->pdev, off, &v.b);
++		} else if (count == 2) {
++			pci_read_config_word(pt->pdev, off, &w);
++			v.w = cpu_to_le16(w);
++		} else {
++			pci_read_config_dword(pt->pdev, off, &l);
++			v.l = cpu_to_le32(l);
++		}
++	} else if (region < PCI_STD_NUM_BARS && pt->bar[region]) {
++		if (!pci_pt_access_ok(count, off, pci_resource_len(pt->pdev, region)))
++			return -EINVAL;
++		p = pt->bar[region] + off;
++		if (count == 1)
++			v.b = ioread8(p);
++		else if (count == 2)
++			v.w = cpu_to_le16(ioread16(p));
++		else
++			v.l = cpu_to_le32(ioread32(p));
++	} else {
++		return -ENXIO;
++	}
++	return copy_to_user(buf, &v, count) ? -EFAULT : count;
++}
++
++static ssize_t pci_pt_write(struct file *file, const char __user *buf,
++			    size_t count, loff_t *ppos)
++{
++	struct pci_pt *pt = to_pt(file);
++	unsigned int region = *ppos >> REGION_SHIFT;
++	u64 off = *ppos & (BIT_ULL(REGION_SHIFT) - 1);
++	union { u8 b; __le16 w; __le32 l; u32 n; } v;
++	void __iomem *p;
++
++	if (region == REGION_CONFIG || region == REGION_ROM)
++		return -EPERM;
++	if (region == REGION_IRQ) {
++		if (count != sizeof(v.n))
++			return -EINVAL;
++		if (!pt->pdev->irq)
++			return -ENXIO;
++		if (copy_from_user(&v, buf, count))
++			return -EFAULT;
++		pci_pt_irq_control(pt, v.n != 0);
++		return count;
++	}
++	if (region >= PCI_STD_NUM_BARS || !pt->bar[region])
++		return -ENXIO;
++	if (!pci_pt_access_ok(count, off, pci_resource_len(pt->pdev, region)))
++		return -EINVAL;
++	if (copy_from_user(&v, buf, count))
++		return -EFAULT;
++	p = pt->bar[region] + off;
++	if (count == 1)
++		iowrite8(v.b, p);
++	else if (count == 2)
++		iowrite16(le16_to_cpu(v.w), p);
++	else
++		iowrite32(le32_to_cpu(v.l), p);
++	return count;
++}
++
++static __poll_t pci_pt_poll(struct file *file, poll_table *wait)
++{
++	struct pci_pt *pt = to_pt(file);
++
++	poll_wait(file, &pt->wait, wait);
++	return READ_ONCE(pt->irq_count) != pt->irq_seen ? EPOLLIN | EPOLLRDNORM : 0;
++}
++
++static int pci_pt_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct pci_pt *pt = to_pt(file);
++	unsigned int region = vma->vm_pgoff >> (REGION_SHIFT - PAGE_SHIFT);
++	unsigned long pgoff = vma->vm_pgoff & (BIT(REGION_SHIFT - PAGE_SHIFT) - 1);
++	unsigned long pages = vma_pages(vma), size;
++	resource_size_t start;
++
++	if (region >= PCI_STD_NUM_BARS || !pt->bar[region] ||
++	    !(pci_resource_flags(pt->pdev, region) & IORESOURCE_MEM))
++		return -EINVAL;
++	/* A smaller BAR may share its page with another card. */
++	start = pci_resource_start(pt->pdev, region);
++	if (!PAGE_ALIGNED(start) || !PAGE_ALIGNED(pci_resource_len(pt->pdev, region)))
++		return -EINVAL;
++	size = pci_resource_len(pt->pdev, region) >> PAGE_SHIFT;
++	if (pages > size || pgoff > size - pages)
++		return -EINVAL;
++	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
++	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
++	return io_remap_pfn_range(vma, vma->vm_start, (start >> PAGE_SHIFT) + pgoff,
++				  pages << PAGE_SHIFT, vma->vm_page_prot);
++}
++
++static const struct file_operations pci_pt_fops = {
++	.owner		= THIS_MODULE,
++	.open		= pci_pt_open,
++	.release	= pci_pt_release,
++	.read		= pci_pt_read,
++	.write		= pci_pt_write,
++	.poll		= pci_pt_poll,
++	.mmap		= pci_pt_mmap,
++	.llseek		= noop_llseek,
++};
++
++static int pci_pt_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++{
++	struct pci_pt *pt;
++	int i, err;
++
++	if (pdev->hdr_type != PCI_HEADER_TYPE_NORMAL ||
++	    (pdev->class >> 16) == PCI_BASE_CLASS_BRIDGE) {
++		pci_err(pdev, "a bridge cannot be passed through\n");
++		return -EINVAL;
++	}
++	pt = devm_kzalloc(&pdev->dev, sizeof(*pt), GFP_KERNEL);
++	if (!pt)
++		return -ENOMEM;
++	pci_clear_master(pdev);
++	err = pcim_enable_device(pdev);
++	if (err)
++		return err;
++	err = pci_request_regions(pdev, "pci-pt");
++	if (err)
++		return err;
++	for (i = 0; i < PCI_STD_NUM_BARS; i++) {
++		if (!pci_resource_len(pdev, i))
++			continue;
++		pt->bar[i] = pcim_iomap(pdev, i, 0);
++		if (!pt->bar[i]) {
++			pci_err(pdev, "cannot map BAR %d\n", i);
++			return -ENOMEM;
++		}
++	}
++	pt->pdev = pdev;
++	pt->line = exclusive || !pci_intx_mask_supported(pdev);
++	if (!pt->line)
++		pci_intx(pdev, 0);
++	mutex_init(&pt->lock);
++	spin_lock_init(&pt->irq_lock);
++	init_waitqueue_head(&pt->wait);
++	snprintf(pt->name, sizeof(pt->name), "pci-pt-%s", pci_name(pdev));
++	pt->misc.minor = MISC_DYNAMIC_MINOR;
++	pt->misc.name = pt->name;
++	pt->misc.fops = &pci_pt_fops;
++	pt->misc.mode = 0600;
++	pt->misc.parent = &pdev->dev;
++	err = misc_register(&pt->misc);
++	if (err)
++		return err;
++	pci_info(pdev, "passed through as /dev/%s, IRQ %d masked at the %s, bus mastering off\n",
++		 pt->name, pdev->irq, pt->line ? "line" : "card");
++	return 0;
++}
++
++static struct pci_driver pci_pt_driver = {
++	.name		= "pci-pt",
++	.id_table	= pci_pt_ids,
++	.probe		= pci_pt_probe,
++	/* An open file refers to the card, so it cannot be unbound. */
++	.driver.suppress_bind_attrs = true,
++};
++
++static int __init pci_pt_init(void)
++{
++	if (!pci_pt_ids[0].vendor)
++		return 0;
++	return pci_register_driver(&pci_pt_driver);
++}
++/* After PCI has been scanned, before the ordinary drivers register */
++fs_initcall(pci_pt_init);

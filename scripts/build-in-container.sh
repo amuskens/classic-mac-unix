@@ -86,6 +86,7 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
             -e 's/^CONFIG_HZ=.*$/CONFIG_HZ=100/' \
             -e 's/^CONFIG_CC_OPTIMIZE_FOR_SIZE=y$/CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y/' \
             -e '/^CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE=/d' \
+            -e 's/^CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON=n$/CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON=y/' \
             "$KFRAG" > "$WORK/kernel.fragment.quadra"
         KFRAG=$WORK/kernel.fragment.quadra
     fi

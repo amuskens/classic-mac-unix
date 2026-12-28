@@ -46,24 +46,6 @@ static int open_block(const char *path, uint64_t *bytes)
 	return fd;
 }
 
-/* Linux assigns drive letters in probe order. Only handle a single
- * built-in Macintosh SCSI bus, channel zero, LUN zero. */
-static int scsi_id(char drive)
-{
-	char path[64];
-	snprintf(path, sizeof path, "/sys/block/sd%c/device", drive);
-	int id, lun;
-	char tail;
-	char *resolved = realpath(path, NULL);
-	if (!resolved) return -1;
-	const char *address = strrchr(resolved, '/');
-	if ((!strstr(resolved, "/platform/mac_esp.0/host0/") &&
-	     !strstr(resolved, "/platform/mac_scsi.0/host0/")) ||
-	    !address || sscanf(address, "/0:0:%d:%d%c", &id, &lun, &tail) != 2 || lun) id = -1;
-	free(resolved);
-	return id >= 0 && id <= 6 ? id : -1;
-}
-
 /* Only an unprivileged child parses the HFS catalog and resource forks.
  * The whole-disk descriptor is already closed and PRAM is not open yet. */
 static int check_slice(char drive, int part, StartupSlice slice, StartupTarget *target)
@@ -135,19 +117,16 @@ static int probe(char drive, StartupTarget *target)
 
 static int perform(const Request *req, StartupList *list)
 {
-	if (!access("/sys/class/scsi_host/host1", F_OK)) return NO_BUS;
-	char drives[7] = {0};
+	/* Only handle the single built-in Macintosh SCSI bus, channel zero,
+	 * LUN zero. */
+	char drives[7];
+	int host = startup_drives("/sys", drives);
+	if (host < 0) return NO_BUS;
 	int save = req->target.id != -1;
-	for (char drive = 'a'; drive <= 'z'; drive++) {
-		int id = scsi_id(drive);
-		if (id < 0) continue;
-		if (drives[id]) return NO_BUS;
-		drives[id] = drive;
-	}
 	for (int id = 0; id < 7; id++) {
 		if (!drives[id] || (save && id != req->target.id)) continue;
 		StartupTarget disk = {.id=id};
-		if (probe(drives[id], &disk) && scsi_id(drives[id]) == id)
+		if (probe(drives[id], &disk) && startup_scsi_id("/sys", drives[id], host) == id)
 			list->targets[list->count++] = disk;
 	}
 	if (!list->count) return save ? CHANGED_DISK : NO_DISK;
