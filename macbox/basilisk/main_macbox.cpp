@@ -29,6 +29,7 @@
 #include "tick_clock.h"
 #include "wait_pace.h"
 #include "fpe_frame.h"
+#include "buserr_frame.h"
 #include "host_fpu.h"
 #include "fast_tp.h"
 #include "desk_busy.h"
@@ -82,7 +83,10 @@ uint8 *ScratchMem;
 // kernel booted with macbox_tt=16M@BASE, the top of Mac RAM, the ROM and
 // the PVSR trampolines live in a 16 MB block that the CPU maps with a
 // transparent translation register while this process runs: no ATC
-// misses there. Zero when not in use. pvsr_macbox.cpp reads these.
+// misses there. With macbox_tt=16M@0 (patches 0185/0186: the kernel moved
+// to physical 16 MB) the block is at 0 and holds all of a Mac of up to
+// 14 MB. macbox_tt_size is zero when not in use (base 0 is a real
+// window: test the size). pvsr_macbox.cpp reads these.
 uint32 macbox_tt_base, macbox_tt_size;
 static int tt_fd = -1;
 static uint32 tt_want_base = 0x1000000;
@@ -144,11 +148,31 @@ struct macbox_virq_t {
 alignas(4) static macbox_virq_t macbox_virq;
 static bool virq_on;			// registered with the kernel
 
+/*
+ *  The tick-paced virq (patches/kernel/0151, docs/kernel-personality.md
+ *  section 2.10): the kernel is the 60 Hz timer. Its own tick counts the
+ *  timer's expiries and, where it finds the Mac thread running in user
+ *  mode, does the timer signal's work with no signal at all; a Mac thread
+ *  that sleeps, is in a system call or holds SIG_IRQ still gets SIG_IRQ
+ *  as SI_TIMER with the expiries it stands for in si_overrun, so
+ *  sigirq_handler, the pauses and the waits are unchanged. The POSIX
+ *  timer is then disarmed; it stays the timer everywhere else. Layout as
+ *  struct m68k_macos_tick.
+ */
+struct macbox_tick_t {
+	uint32 n_frame;			// expiries taken with no signal: level-1 frame pushed
+	uint32 n_counted;		// expiries counted only (IPL raised, A7 off the Mac stack)
+	uint32 n_signal;		// expiries SIG_IRQ carried
+};
+alignas(4) static macbox_tick_t macbox_tick;
+static bool tick_virq_on;		// the kernel's tick is the 60 Hz timer
+
 #define PR_M68K_MACOS			0x4d61634f
 #define PR_M68K_MACOS_ENABLE	1
 #define PR_M68K_MACOS_DISABLE	2
 #define PR_M68K_MACOS_TRAPS		4
 #define PR_M68K_MACOS_VIRQ		6	// patches/kernel/0150
+#define PR_M68K_MACOS_TICK		7	// patches/kernel/0151
 #define M68K_MACOS_F_ALINE		0x1
 #define M68K_MACOS_F_PRIV		0x2
 #define M68K_MACOS_F_STATS		0x4
@@ -1760,8 +1784,9 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc)
 // Not when the fault is in the system error code itself (low memory $BFF
 // bit 7), when the vector or stack is unusable, or when the same pc keeps
 // faulting: then macbox ends with the report below, as before.
-static bool mac_bus_error(greg_t *g, uint32 addr)
+static bool mac_bus_error(ucontext_t *uc, uint32 addr)
 {
+	greg_t *g = uc->uc_mcontext.gregs;
 	uint32 pc = g[R_PC];
 	uint32 handler = ReadMacInt32(0x08);
 	uint32 a7 = g[R_A7];
@@ -1799,6 +1824,12 @@ static bool mac_bus_error(greg_t *g, uint32 addr)
 	g[R_A7] = a7;
 	EmulatedSR |= 0x2000;		// supervisor
 	g[R_PC] = handler;
+	// 68020/030: Linux would return through the saved format $A/$B frame,
+	// which reruns the faulting data cycle instead of starting at the
+	// handler. Return with format 0, as Linux does to enter a signal
+	// handler (buserr_frame.h).
+	uc->__glibc_reserved1[mac_format_slot] =
+		macbox_buserr_formatvec(uc->__glibc_reserved1[mac_format_slot], CPUType);
 	if (++count <= 20) {
 		char buf[160];
 		int n = snprintf(buf, sizeof buf, "macbox: bus error at pc %08x, address %08x -> Mac exception vector 08 (%08x)\n",
@@ -1812,8 +1843,9 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 {
 	greg_t *g = GREGS(uc);
 	uint32 pc = g[R_PC];
-	// a fault (not kill -SEGV) in Mac code: Mac OS handles it as a bus error
-	if (si->si_code > 0 && mac_bus_error(g, (uint32)si->si_addr))
+	// a fault (not kill -SEGV) in Mac code, or a bus error from a NuBus
+	// passthrough card: Mac OS handles it as a bus error
+	if (si->si_code > 0 && mac_bus_error((ucontext_t *)uc, (uint32)si->si_addr))
 		return;
 	char buf[512];
 	int n = snprintf(buf, sizeof buf,
@@ -1969,6 +2001,13 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		n = snprintf(buf, sizeof buf, "  virq: SIG_IRQ taken by the kernel %u, left to the handler %u\n",
 		             __atomic_load_n(&macbox_virq.n_virq, __ATOMIC_RELAXED),
 		             __atomic_load_n(&macbox_virq.n_fallback, __ATOMIC_RELAXED));
+		write(2, buf, n);
+	}
+	if (tick_virq_on) {
+		n = snprintf(buf, sizeof buf, "  tick-paced virq: expiries taken without a signal %u, counted without a frame %u, carried by SIG_IRQ %u\n",
+		             __atomic_load_n(&macbox_tick.n_frame, __ATOMIC_RELAXED),
+		             __atomic_load_n(&macbox_tick.n_counted, __ATOMIC_RELAXED),
+		             __atomic_load_n(&macbox_tick.n_signal, __ATOMIC_RELAXED));
 		write(2, buf, n);
 	}
 	{
@@ -2267,17 +2306,33 @@ int main(int argc, char **argv)
 	// MacBox TT window: open the device before Landlock and the
 	// namespaces. Not on a restore (the snapshot maps RAM itself), not
 	// with MACBOX_TT=0. No device (kernel without macbox_tt=): silent.
+	// The window at 0 (macbox_tt=16M@0) fits any Mac of up to 14 MB, so
+	// the first Mac to start would take it: only a Mac that box-resolve
+	// sized for it gets it (MACBOX_TT_LOW=1 from macbox-app and
+	// macbox-local; never the console Mac, the installer or a Mac sized
+	// by hand).
 	if (const char *tt = getenv("MACBOX_TT"); (!tt || strcmp(tt, "0")) && !snapshot_restoring()) {
 		tt_fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);
 		if (tt_fd < 0 && errno != ENOENT && errno != ENODEV && errno != ENXIO)
 			printf("macbox: TT window not used: /dev/macbox-tt: %s\n", strerror(errno));
 		if (FILE *f = tt_fd >= 0 ? fopen("/proc/m68k_atc", "r") : NULL) {
 			char line[96];
-			unsigned long v;
-			while (fgets(line, sizeof line, f))
-				if (sscanf(line, "macbox_tt_base %lx", &v) == 1 && v)
-					tt_want_base = v;
+			unsigned long v, base = 0, size = ~0ul;	// no size line: a kernel before 0186
+			while (fgets(line, sizeof line, f)) {
+				if (sscanf(line, "macbox_tt_base %lx", &v) == 1)
+					base = v;
+				if (sscanf(line, "macbox_tt_size %lu", &v) == 1)
+					size = v;
+			}
 			fclose(f);
+			if (size == ~0ul ? base : size)
+				tt_want_base = base;
+			const char *low = getenv("MACBOX_TT_LOW");
+			if (size && size != ~0ul && !base && (!low || strcmp(low, "1"))) {
+				printf("macbox: TT window not used: the window at 0 is only for the Mac box-resolve sized for it (MACBOX_TT_LOW=1)\n");
+				close(tt_fd);
+				tt_fd = -1;
+			}
 		}
 	} else if (tt && !strcmp(tt, "0"))
 		printf("macbox: TT window off (MACBOX_TT=0)\n");
@@ -2312,8 +2367,10 @@ int main(int argc, char **argv)
 		tt_fd = -1;
 		MacboxSandboxMacOnlyFd(-1);
 	}
-	// Mac RAM + ROM at address 0, contiguous
-	void *mem = mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
+	// Mac RAM + ROM at address 0, contiguous. With the window at 0 all of
+	// it is in the window: no ordinary pages (a 0-length mmap would fail).
+	void *mem = macbox_tt_size && !macbox_tt_base ? (void *)0 :
+	            mmap((void *)0, macbox_tt_size ? macbox_tt_base : RAMSize + ROM_MAX_SIZE,
 	                 PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	if (mem == MAP_FAILED) {
 		fprintf(stderr, "macbox: cannot map %u KB at address 0: %s\n"
@@ -2373,9 +2430,10 @@ int main(int argc, char **argv)
 		// The TT maps all 16 MB. Past the PVSR area an access reads
 		// zeroes where it was a bus error without the window.
 		const uint32 used = RAMSize + ROM_MAX_SIZE + 0x10000, end = macbox_tt_base + macbox_tt_size;
-		printf("macbox: TT window %#x-%#x: Mac RAM %u-%u MB, ROM and PVSR without ATC misses;"
+		printf("macbox: TT window %#x-%#x: Mac RAM %u-%u MB%s, ROM and PVSR without ATC misses;"
 		       " %#x-%#x is zeroed memory, not a bus error\n",
-		       macbox_tt_base, end - 1, macbox_tt_base >> 20, RAMSize >> 20, used, end - 1);
+		       macbox_tt_base, end - 1, macbox_tt_base >> 20, RAMSize >> 20,
+		       macbox_tt_base ? "" : " (all of it: low memory and system heap too)", used, end - 1);
 	}
 
 	CPUIs68060 = false;
@@ -2629,6 +2687,45 @@ int main(int argc, char **argv)
 				printf("macbox: virq on: the kernel delivers the Mac's interrupts without a signal frame\n");
 			else
 				printf("macbox: virq not available (%s); SIG_IRQ runs its handler\n", strerror(errno));
+		}
+	}
+	// The tick-paced virq (patches/kernel/0151): the kernel's own tick
+	// times the 60 Hz interrupt in place of the POSIX timer, with the
+	// timer's interval, and takes it without a signal while the Mac runs.
+	// Off: MACBOX_TICK_VIRQ=0, /etc/macbox/no-tick-virq or the boot word
+	// nomactickvirq (macbox-start); a kernel without 0151 says EINVAL and
+	// the POSIX timer stays.
+	if (virq_on && tick_signal) {
+		const char *tv = getenv("MACBOX_TICK_VIRQ");
+		if ((tv && !strcmp(tv, "0")) || access("/etc/macbox/no-tick-virq", F_OK) == 0)
+			printf("macbox: tick-paced virq off; a POSIX timer times the 60 Hz interrupt\n");
+		else {
+			// The kernel counts the expiries from the last jiffy before
+			// the call: its first tick adds a whole jiffy, read from no
+			// clock. Start the wait deadlines (wait_phase) a jiffy back
+			// too, or on a 60 Hz kernel each falls a jiffy after the tick
+			// it waits for; at 100 Hz they can now fall a jiffy early,
+			// where a wait only ends sooner (wait_pace.h, TickPhase).
+			struct timespec res;
+			int64 jiffy = clock_getres(CLOCK_MONOTONIC, &res) == 0 && !res.tv_sec ? res.tv_nsec : 0;
+			int64 origin = mono_ns() - jiffy;
+			tick_virq_on = prctl(PR_M68K_MACOS, PR_M68K_MACOS_TICK, tick_interval.interval,
+			                     (unsigned long)&macbox_tick, 0) == 0;
+			if (tick_virq_on) {
+				struct itimerspec off;
+				memset(&off, 0, sizeof off);
+				if (timer_settime(tick_timer, 0, &off, NULL) < 0) {
+					// two timers would double the Ticks: keep the POSIX one
+					perror("macbox: tick-paced virq: disarming the POSIX timer");
+					prctl(PR_M68K_MACOS, PR_M68K_MACOS_TICK, 0, 0, 0);
+					tick_virq_on = false;
+				} else {
+					tick_phase_origin = origin;
+					printf("macbox: tick-paced virq on: the kernel's tick times the 60 Hz interrupt\n");
+				}
+			} else
+				printf("macbox: tick-paced virq not available (%s); a POSIX timer times the 60 Hz interrupt\n",
+				       strerror(errno));
 		}
 	}
 

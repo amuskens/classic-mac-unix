@@ -78,6 +78,7 @@ static size_t desk_size;
 static uint32 desk_depth;
 bool desk_color_pending;			// DeskStartColor has not looked yet (main_macbox.cpp)
 static bool desk_wants_color;		// a colour desktop: start in Colors, not Grays
+bool fbdev_wants_gray;			// full screen on a grey panel: Grays (video_fbdev.cpp)
 static bool desk_wants_native;		// start at the window's own depth
 static int desk_native_again;		// times a snapshot asked for it after the first look
 static uint32 desk_w, desk_h, desk_stride;
@@ -914,10 +915,26 @@ static void *desk_input_func(void *arg)
 	// pass (30 ticks are due in 500 ms): the tick watchdog then gets its
 	// 100 ms checks even when the stall begins in a quiet spell.
 	// MACBOX_QUIET_SCAN=0 or /etc/macbox/no-quiet-scan turns it off.
-	enum { QUIET_SCAN_TICKS = 60, QUIET_SCAN_MS = 500 };
+	// After QUIET_LONG_TICKS (5 s) with nothing from desk the scan slows
+	// again, to quiet_long_ms (2 s), bounded by CrashQuietMs(): the restart
+	// keys, an error box and the hang watchdog still get their checks on
+	// time; the tick watchdog's first look at a stall that begins in such a
+	// spell comes up to 2 s later instead of 0.5 s (docs/background-wakes.md).
+	// MACBOX_QUIET_SCAN_MS=500 or /etc/macbox/no-quiet-wakes keeps 500 ms.
+	enum { QUIET_SCAN_TICKS = 60, QUIET_SCAN_MS = 500, QUIET_LONG_TICKS = 300 };
+	extern int CrashQuietMs(int max_ms);
 	const char *qs = getenv("MACBOX_QUIET_SCAN");
 	const bool quiet_scan = !shapes && (!qs || strcmp(qs, "0")) &&
 		access("/etc/macbox/no-quiet-scan", F_OK) != 0;
+	int quiet_long_ms = 2000;
+	if (const char *ql = getenv("MACBOX_QUIET_SCAN_MS"))
+		quiet_long_ms = atoi(ql);
+	if (access("/etc/macbox/no-quiet-wakes", F_OK) == 0)
+		quiet_long_ms = QUIET_SCAN_MS;
+	if (quiet_long_ms < QUIET_SCAN_MS)
+		quiet_long_ms = QUIET_SCAN_MS;
+	if (quiet_long_ms > 5000)
+		quiet_long_ms = 5000;
 	uint32 last_msg = macbox_tick_count(), last_pass = last_msg;
 	while (!desk_cancel) {
 		// During a motion burst, give ADB the next position without walking
@@ -944,8 +961,11 @@ static void *desk_input_func(void *arg)
 		// scans can wait while the Mac thread itself is parked.
 		int interval = MacboxLongWait() ? 150 :
 			shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100;
-		if (quiet_scan && interval == 100 && ticking && now - last_msg >= QUIET_SCAN_TICKS)
+		if (quiet_scan && interval == 100 && ticking && now - last_msg >= QUIET_SCAN_TICKS) {
 			interval = QUIET_SCAN_MS;
+			if (quiet_long_ms > QUIET_SCAN_MS && now - last_msg >= QUIET_LONG_TICKS)
+				interval = CrashQuietMs(quiet_long_ms);
+		}
 		if (poll(&pf, 1, interval) <= 0) {
 			moves = 0;
 			continue;
@@ -1163,6 +1183,9 @@ bool DeskVideoInit(bool classic)
 		fprintf(stderr, "macbox: no answer from the desktop\n");
 		return false;
 	}
+	extern void AudioDeskNoOutput(void);	// audio_macbox.cpp
+	if (wel.no_sound_out)
+		AudioDeskNoOutput();
 
 	// Mac screen size: MACBOX_DESKTOP_SIZE=WxH, else the "screen win/W/H"
 	// pref, else 512x384 (the LC II's own screen); at most what fits
@@ -1378,8 +1401,8 @@ bool DeskStartColor(M68kRegisters *saved)
 		desk_color_pending = false;
 		macbox_color.ret = 0;		// (DeskSnapshotNative may ask for another look)
 		macbox_color.done = 0;
-		printf("macbox: desktop %s at %u bpp: SetDepth result %d\n", macbox_color.color ? "color" : "grays",
-		       desk_depth, macbox_color.result);
+		printf("macbox: %s %s at %u bpp: SetDepth result %d\n", fbdev_wants_gray ? "screen" : "desktop",
+		       macbox_color.color ? "color" : "grays", macbox_color.depth, macbox_color.result);
 		return false;
 	}
 	// Startup extensions can visit idle before Display Manager has
@@ -1396,7 +1419,9 @@ bool DeskStartColor(M68kRegisters *saved)
 	const uint32 base = ReadMacInt32(pixmap);
 	const uint16 bits = ReadMacInt16(pixmap + 32), color = ReadMacInt16(device + 20) & 1;
 	bool fix;
-	if (base == Host2MacAddr(desk_buf) && bits == desk_depth)
+	if (fbdev_wants_gray)			// full screen on a grey panel, in Colors
+		fix = color && bits >= 2 && bits <= 8;
+	else if (base == Host2MacAddr(desk_buf) && bits == desk_depth)
 		fix = desk_wants_color && !color;	// the window's depth, in Grays
 	else					// this monitor at a lower depth (its shadow screen)
 		fix = desk_wants_native && ShadowDepth() && bits == ShadowDepth() && base != Host2MacAddr(desk_buf);
@@ -1404,11 +1429,11 @@ bool DeskStartColor(M68kRegisters *saved)
 		desk_color_pending = false;
 		return false;
 	}
-	macbox_color.color = desk_wants_color || color;
+	macbox_color.color = !fbdev_wants_gray && (desk_wants_color || color);
 	uint32 pc = (uint32)saved + 66; // EmulOpTrampoline, as for the close box
 	macbox_color.ret = ReadMacInt32(pc);
 	macbox_color.device = handle;
-	macbox_color.depth = desk_depth;
+	macbox_color.depth = fbdev_wants_gray ? bits : desk_depth;
 	WriteMacInt32(pc, (uint32)macbox_set_color);
 	return true;
 }

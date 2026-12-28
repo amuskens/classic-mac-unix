@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <string.h>
 #include "wm.h"
+#include "display.h"
 #include "controls.h"
 #include "deskdirty.h"
 #include "sync_row.h"
@@ -436,8 +437,25 @@ enum { ZOOM_STEPS = 7, TRAIL = 3, FRAME_MS = 21, FLASH_MS = 42 };
 static struct {
 	Rect from, to;
 	int step, reveal_id, expand_id;
-	uint32_t next;
+	uint32_t next;	/* when the step after this one is due */
+	uint32_t wake;	/* when to draw again: next, or later on a slow display */
 } motion;
+/* A zoom on a slow display (docs/performance-030.md, "The minimised start").
+ * One step of the outlines (three rectangles off, three on) costs about
+ * 0.1 s on a 16 MHz 68030 with a 1-bit screen, five frame times, so the
+ * animation took the whole processor for its 0.2 s and more. With pacing,
+ * the steps are drawn no closer together than ZOOM_SHARE times what the
+ * last one cost, measured with the clock: drawing gets a quarter of the
+ * time at most and the frames in between are skipped. The zoom still ends
+ * on time. When not even a second step would fit, it starts as one
+ * picture of the middle of the zoom and stays until the end. Nothing here
+ * names a machine or a depth: a fast display draws every frame as before.
+ * 0 (DESK_NO_ZOOM_PACING, /etc/desk/no-zoom-pacing) gives the old zoom
+ * and the old order of a minimise. */
+int wm_zoom_pacing = 1;
+enum { ZOOM_SHARE = 4, ZOOM_ALL_MS = (ZOOM_STEPS + TRAIL - 1) * FRAME_MS };
+static uint32_t zoom_cost_us;	/* the latest step: outlines off and on */
+static int paint_hold;		/* a paint of the whole screen follows */
 static struct {
 	int left, row, panel, cmd;
 	uint32_t next;
@@ -456,6 +474,7 @@ static struct {
 static void dock_track(uint32_t now);
 static void dock_dismiss(void);
 static void motion_finish(void);
+static int zoom_paced(void);
 static void motion_begin(Rect from, Rect to, int reveal_id, int expand_id);
 static void motion_start(Rect from, Rect to, int reveal_id);
 static int ol_drawn;
@@ -904,21 +923,18 @@ static int app_contains(Win *w, int x, int y)
 	return 0;
 }
 
+int wm_truecolor;
 uint32_t *wm_rgb;
+uint16_t *wm_rgb16;
+static int direct_plane_failed;
 
 /* The same conversion for exposure and for polling shared Mac pixels.
  * Low-depth hardware uses the desktop color cube and neutral ramp. */
 static uint32_t direct_pixel(Win *w, const uint8_t *row, int i)
 {
-	uint32_t v;
 	if (w->flags & DESK_WF_RGB32)
-		v = ((const volatile uint32_t *)row)[i] & 0xffffff;
-	else {
-		unsigned c = ((const volatile uint16_t *)row)[i];
-		v = ((c & 0x7c00) << 9) | ((c & 0x3e0) << 6) | ((c & 31) << 3);
-		v |= (v >> 5) & 0x070707;
-	}
-	return v;
+		return ((const volatile uint32_t *)row)[i] & 0xffffff;
+	return wm_rgb555_to_rgb(((const volatile uint16_t *)row)[i]);
 }
 static uint8_t indexed_color(uint32_t v)
 {
@@ -933,12 +949,61 @@ static uint8_t indexed_color(uint32_t v)
 	}
 	return k;
 }
+
+/* A screen-sized plane costs 2 or 4 bytes a pixel (3.9 MB at 1152x870 in
+ * Millions), which an 8-20 MB Mac misses while no Mac draws in direct
+ * colour. Without the memory, direct windows use the colour cube. */
+static int direct_plane(void)
+{
+	if (wm_rgb || wm_rgb16) return 1;
+	if (!wm_truecolor || direct_plane_failed || !wm_screen) return 0;
+	size_t n = (size_t)wm_screen->w * wm_screen->h;
+	if (wm_truecolor == 16) wm_rgb16 = calloc(n, sizeof *wm_rgb16);
+	else wm_rgb = calloc(n, sizeof *wm_rgb);
+	if (wm_rgb || wm_rgb16) return 1;
+	direct_plane_failed = 1;
+	fprintf(stderr, "desk: no memory for direct colour (%zu KB): using 256 colours\n",
+	        n * (wm_truecolor == 16 ? 2 : 4) / 1024);
+	return 0;
+}
+
+/* After the last direct-colour window has gone and been painted over. */
+static void direct_plane_release(void)
+{
+	if (!wm_truecolor) return;	/* (tests set wm_rgb themselves) */
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->flags & (DESK_WF_RGB16 | DESK_WF_RGB32)) return;
+	free(wm_rgb);
+	free(wm_rgb16);
+	wm_rgb = NULL;
+	wm_rgb16 = NULL;
+	direct_plane_failed = 0;
+}
+
 static int direct_row(Win *w, int y, int x0, int x1)
 {
 	const uint8_t *row = w->buf + (y - image_top(w)) * w->stride;
 	uint8_t *dst = wm_screen->pix + y * wm_screen->stride;
-	uint32_t *rgb = wm_rgb ? wm_rgb + y * wm_screen->w : NULL;
 	int changed = 0;
+	direct_plane();
+	if (wm_rgb16) {
+		/* RGB555 kept as it is: a 16-bit Mac's pixels reach a 16-bit
+		 * screen unchanged (test_display) */
+		uint16_t *rgb = wm_rgb16 + y * wm_screen->w;
+		int rgb32 = w->flags & DESK_WF_RGB32;
+		for (int x = x0; x < x1; x++) {
+			int i = x - w->content.x0;
+			uint16_t v = 0x8000 | (rgb32 ? display_rgb555(((const volatile uint32_t *)row)[i])
+			                             : ((const volatile uint16_t *)row)[i] & 0x7fff);
+			if (rgb[x] == v && dst[x] == WM_DIRECT)
+				continue;
+			rgb[x] = v;
+			dst[x] = WM_DIRECT;
+			changed = 1;
+		}
+		return changed;
+	}
+	uint32_t *rgb = wm_rgb ? wm_rgb + y * wm_screen->w : NULL;
 	for (int x = x0; x < x1; x++) {
 		int i = x - w->content.x0;
 		uint32_t v = direct_pixel(w, row, i);
@@ -1343,6 +1408,9 @@ static void clear_direct(Rect r)
 	if (wm_rgb)
 		for (int y = r.y0; y < r.y1; y++)
 			memset(wm_rgb + y * wm_screen->w + r.x0, 0, (r.x1 - r.x0) * sizeof *wm_rgb);
+	if (wm_rgb16)
+		for (int y = r.y0; y < r.y1; y++)
+			memset(wm_rgb16 + y * wm_screen->w + r.x0, 0, (r.x1 - r.x0) * sizeof *wm_rgb16);
 }
 
 static void draw_piece(Piece *p, Rect clip, Dock *dock)
@@ -1417,7 +1485,7 @@ static void paint_layers(Rect r, Dock *dock)
 
 static void paint(Rect r)
 {
-	if (private_panel || startup || fullscreen) return;
+	if (private_panel || startup || fullscreen || paint_hold) return;
 	if (!rect_empty(rect_isect(r,dock_area())) && show_dock()) {
 		Dock d;
 		dock_layout(&d);
@@ -2076,10 +2144,12 @@ void wm_destroy(Win *w)
 		send_simple(wm_front(), DESK_EV_ACTIVATE);
 	}
 	if (!rect_empty(w->origin)) motion_start(closing, w->origin, 0);
+	int direct = w->flags & (DESK_WF_RGB16 | DESK_WF_RGB32);
 	free(w);
 	update_cursor_visibility();
 	appmenu_update();
 	if (redraw) wm_redraw_all();
+	if (direct && !overview) direct_plane_release();
 }
 
 void wm_select(Win *w)
@@ -2664,7 +2734,14 @@ static void apple_menu(void)
 		if (prefs_recent_limit(0))
 			m->items[n++] = (MenuItem){"Recent Documents", CMD_RECENT_DOCS, recent.n[0] > 0};
 	}
-	for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; i++) m->items[n++] = tail[i];
+	/* Registered applications follow the built-in ones, before Read Me. */
+	static char apps[16][32];
+	int napps = plat_apps(apps, 16);
+	for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; i++) {
+		if (tail[i].cmd == CMD_README)
+			for (int k = 0; k < napps; k++) m->items[n++] = (MenuItem){apps[k], CMD_NATIVE + k, 1};
+		m->items[n++] = tail[i];
+	}
 	m->n = n;
 }
 
@@ -2870,8 +2947,8 @@ static uint8_t edge_color(uint8_t index, int x, int y, int kind)
 	if (kind == OK_DOT) return ((x+y) & 1) ? C_WHITE : C_BLACK;
 	if (kind == OK_SOLID) return gfx_screen_bits > 1 && gfx_platinum ? C_HILITE : C_BLACK;
 	if (kind != OK_ZOOM) return badge_color(kind, x, y);
-	if (index == WM_DIRECT && wm_rgb) {
-		uint32_t rgb = wm_rgb[y * wm_screen->w + x];
+	if (index == WM_DIRECT) {
+		uint32_t rgb = wm_direct_rgb((size_t)y * wm_screen->w + x);
 		if (rgb) return (rgb & 0x8000) ? C_BLACK : C_WHITE;
 	}
 	return desk_palette[index][1] >= 128 ? C_BLACK : C_WHITE;
@@ -2888,21 +2965,39 @@ static void outline_io(int restore)
 		for (int i = 0; i < n; i++)
 			k += (st[i].x1 - st[i].x0) * (st[i].y1 - st[i].y0);
 	Surface *s = wm_screen;
+	/* A zoom's ink depends only on the pixel under it (unless a Mac in
+	 * direct colour is on the screen): one table for the call, and no
+	 * address arithmetic or call for each pixel. */
+	uint8_t ink[256];
+	int inked = 0;
 	for (int j = 0; j < n; j++) {
 		int i = restore ? n-1-j : j;
-		int size = (st[i].x1 - st[i].x0) * (st[i].y1 - st[i].y0);
+		int w = st[i].x1 - st[i].x0;
+		int size = w * (st[i].y1 - st[i].y0);
 		if (restore) k -= size;
-		int pos = k;
-		for (int y = st[i].y0; y < st[i].y1; y++)
-			for (int x = st[i].x0; x < st[i].x1; x++, pos++) {
-				uint8_t *p = s->pix + y * s->stride + x;
-				if (restore)
-					*p = ol_save[pos];
-				else {
-					ol_save[pos] = *p;
-					*p = edge_color(*p, x, y, sk[i]);
+		uint8_t *save = ol_save + k;
+		int table = !restore && sk[i] == OK_ZOOM && !wm_rgb && !wm_rgb16;
+		if (table && !inked) {
+			for (int c = 0; c < 256; c++) ink[c] = edge_color(c, 0, 0, OK_ZOOM);
+			inked = 1;
+		}
+		for (int y = st[i].y0; y < st[i].y1; y++, save += w) {
+			uint8_t *p = s->pix + y * s->stride + st[i].x0;
+			if (restore) {
+				if (w >= 16) memcpy(p, save, w);
+				else for (int x = 0; x < w; x++) p[x] = save[x];
+			} else if (table) {
+				for (int x = 0; x < w; x++) {
+					save[x] = p[x];
+					p[x] = ink[p[x]];
+				}
+			} else {
+				for (int x = 0; x < w; x++) {
+					save[x] = p[x];
+					p[x] = edge_color(p[x], st[i].x0 + x, y, sk[i]);
 				}
 			}
+		}
 		if (!restore) k += size;
 	}
 	ol_drawn = !restore;
@@ -3078,6 +3173,26 @@ static void motion_start(Rect from, Rect to, int reveal_id)
 	motion_begin(from, to, reveal_id, 0);
 }
 
+/* The quick outline of a Mac taking the screen without effects keeps its
+ * own timing (three frames a step). */
+static int zoom_paced(void)
+{
+	return wm_zoom_pacing && !(motion.expand_id && !wm_effects);
+}
+
+/* When to draw the next step: when it is due, or later if the last step
+ * was dear, but never after the zoom should have ended. */
+static uint32_t zoom_wake(uint32_t now)
+{
+	uint32_t wake = motion.next;
+	if (!zoom_paced()) return wake;
+	uint32_t pace = now + ZOOM_SHARE * (zoom_cost_us / 1000);
+	uint32_t end = motion.next + (ZOOM_STEPS + TRAIL - 1 - motion.step) * FRAME_MS;
+	if ((int32_t)(pace - wake) > 0) wake = pace;
+	if ((int32_t)(wake - end) > 0) wake = end;
+	return wake;
+}
+
 static void motion_begin(Rect from, Rect to, int reveal_id, int expand_id)
 {
 	if (fullscreen) return;
@@ -3091,7 +3206,16 @@ static void motion_begin(Rect from, Rect to, int reveal_id, int expand_id)
 	motion.expand_id = expand_id;
 	motion.step = 1;
 	motion.next = 0;
+	/* Too slow for a second step: one picture, the middle of the zoom. */
+	int one = zoom_paced() && ZOOM_SHARE * (zoom_cost_us / 1000) >= ZOOM_ALL_MS;
+	if (one) motion.step = (ZOOM_STEPS + TRAIL) / 2;
+	uint32_t t0 = plat_now_us();
 	outline_show(rect_union(from, to));
+	/* A step takes the outlines off and draws them again. The picture has
+	 * a step's three rectangles, so it keeps the cost up to date (a
+	 * display that got faster zooms in full again); the first frame of a
+	 * full zoom has one, enough to start from. */
+	if (one || !zoom_cost_us) zoom_cost_us = 2 * (plat_now_us() - t0);
 }
 
 static Win *window_at(int x, int y);
@@ -3704,12 +3828,20 @@ static void minimize_window(Win *w)
 	Rect from = window_area(w);
 	w->minimized = 1;
 	w->shaded = 0;
-	motion_start(from, icon_area(w), 0);
+	/* The old order drew the first outline, then painted the Dock under
+	 * it (outline off and on), then the whole screen with the Dock again
+	 * (off and on once more): five outline passes and two Dock paints
+	 * before the first frame. Now the screen is painted once and the zoom
+	 * starts on the finished picture. */
+	if (!wm_zoom_pacing) motion_start(from, icon_area(w), 0);
 	Win *next = wm_front();
 	if (next) send_simple(next, DESK_EV_ACTIVATE);
+	paint_hold = wm_zoom_pacing;
 	update_cursor_visibility();
 	appmenu_update();
+	paint_hold = 0;
 	wm_redraw_all();
+	if (wm_zoom_pacing) motion_start(from, icon_area(w), 0);
 }
 
 static void apply_size(Win *w)
@@ -3770,6 +3902,8 @@ static void flash_finish(void)
 	if (menu_front_id != (wm_front() ? wm_front()->id : 0)) return;
 	if (app >= 0) {
 		app_pick(wm_front(), app);
+	} else if (cmd >= CMD_NATIVE && cmd < CMD_NATIVE + 16) {
+		plat_command(cmd);	/* (above F_NEW: not a Finder or an Edit command) */
 	} else if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
 		native_edit(wm_front(), cmd);
 	} else if (cmd >= F_NEW && cmd <= F_EMPTY_NOW) {	/* every Finder command but F_OPEN_RECENT (below) */
@@ -4088,10 +4222,12 @@ static void magnify(void)
 	for (int j = 0; j < h; j++) {
 		uint8_t *row = sample + j*w;
 		memcpy(row, wm_screen->pix + (y+j)*wm_screen->stride + x, w);
-		if (wm_rgb) {
-			uint32_t *rgb = wm_rgb + (y+j)*wm_screen->w + x;
-			for (int i = 0; i < w; i++)
-				if (row[i] == WM_DIRECT && rgb[i]) row[i] = indexed_color(rgb[i] & 0xffffff);
+		if (wm_rgb || wm_rgb16) {
+			size_t pos = (size_t)(y+j)*wm_screen->w + x;
+			for (int i = 0; i < w; i++) {
+				uint32_t rgb = row[i] == WM_DIRECT ? wm_direct_rgb(pos + i) : 0;
+				if (rgb) row[i] = indexed_color(rgb & 0xffffff);
+			}
 		}
 	}
 	clear_direct(screen_rect());
@@ -4960,7 +5096,7 @@ static int timeout(uint32_t now)
 		if (d < t) t = d < 0 ? 0 : d;
 	}
 	if (motion.step) {
-		int d = motion.next ? (int)(motion.next - now) : 0;
+		int d = motion.next ? (int)(motion.wake - now) : 0;
 		if (d < t) t = d < 0 ? 0 : d;
 	}
 	if (sliding && t > 16) t = 16;
@@ -5062,18 +5198,25 @@ void wm_tick(uint32_t now)
 	if (flash.left && (int)(now - flash.next) >= 0) flash_step(now);
 	if (private_panel) return;
 	ov_tick(now);
-	if (motion.step && (!motion.next || (int)(now - motion.next) >= 0)) {
-		if (!motion.next) motion.next = now + FRAME_MS;
-		else {
+	if (motion.step && (!motion.next || (int)(now - motion.wake) >= 0)) {
+		if (!motion.next) {
+			/* A zoom that started as one picture of step N keeps the
+			 * time of the steps before it: every zoom lasts the same. */
+			motion.next = now + motion.step * FRAME_MS;
+			motion.wake = zoom_wake(now);
+		} else {
 			/* Skip missed frames on slow displays without blocking input. */
 			unsigned advance = 1 + (now - motion.next) / FRAME_MS;
 			unsigned frames = advance * (motion.expand_id && !wm_effects ? 3 : 1);
 			if (motion.step + frames >= ZOOM_STEPS + TRAIL) motion_finish();
 			else {
+				uint32_t t0 = plat_now_us();
 				outline_hide();
 				motion.step += frames;
 				outline_show(rect_union(motion.from, motion.to));
+				zoom_cost_us = plat_now_us() - t0;
 				motion.next += advance * FRAME_MS;
+				motion.wake = zoom_wake(now);
 			}
 		}
 	}

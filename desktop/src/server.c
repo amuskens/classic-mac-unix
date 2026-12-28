@@ -59,9 +59,11 @@
 #include "filedialog.h"
 #include "grants.h"
 #include "route.h"
+#include "appreg.h"
 #include "restrict.h"
 #include "launch_boost.h"
 #include "mac_priority.h"
+#include "pin.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
@@ -132,7 +134,7 @@ static int fb_fd = -1, tty_fd = -1;
 static struct fb_var_screeninfo fb_var;
 static struct fb_fix_screeninfo fb_fix;
 static uint8_t *fb_map, *shadow;
-static size_t fb_map_len;
+static size_t fb_map_len, fb_offset;
 static int fb_bpp;
 static Surface screen;
 static int verbose, hide_boot_mac, use_dirty_pages;
@@ -201,7 +203,7 @@ static int set_palette(const uint8_t (*brand)[3])
 	uint16_t r[256], g[256], b[256];
 	int count = brand ? 16 : fb_bpp <= 8 ? 1 << fb_bpp : 256;
 	for (int i = 0; i < count; i++) {
-		const uint8_t *rgb = brand ? brand[i] : wm_rgb ? desk_palette[i] : display.rgb[i];
+		const uint8_t *rgb = brand ? brand[i] : wm_truecolor ? desk_palette[i] : display.rgb[i];
 		r[i] = rgb[0] * 0x0101;
 		g[i] = rgb[1] * 0x0101;
 		b[i] = rgb[2] * 0x0101;
@@ -237,9 +239,15 @@ static int put_cmap(const uint8_t (*rgb)[3])
  * palettes and packed displays use the normal conversion path throughout. */
 int plat_startup_palette(const uint8_t (*rgb)[3])
 {
-	if (!wm_rgb && (fb_bpp != 8 || display.gray || fb_fix.visual != FB_VISUAL_PSEUDOCOLOR))
+	if (!wm_truecolor && (fb_bpp != 8 || display.gray || fb_fix.visual != FB_VISUAL_PSEUDOCOLOR))
 		return 0;
 	return set_palette(rgb);
+}
+
+/* The first visible pixel. */
+static uint8_t *fb_pixels(void)
+{
+	return fb_map + (fb_fix.smem_start & 4095) + fb_offset;
 }
 
 static int fb_init(const char *dev)
@@ -265,8 +273,8 @@ static int fb_init(const char *dev)
 			return -1;
 		}
 		if (fb_fix.line_length < fb_var.xres * (fb_bpp == 16 ? 2 : 4)) return -1;
-		wm_rgb = calloc((size_t)fb_var.xres * fb_var.yres, sizeof *wm_rgb);
-		if (!wm_rgb) return -1;
+		/* wm.c allocates the direct-colour plane when a Mac needs it */
+		wm_truecolor = fb_bpp;
 	} else if (fb_bpp == 1 || fb_bpp == 2 || fb_bpp == 4 || fb_bpp == 8) {
 		if (fb_fix.line_length < (fb_var.xres * fb_bpp + 7) / 8) return -1;
 		const char *gray = getenv("DESK_GRAYSCALE");
@@ -285,6 +293,17 @@ static int fb_init(const char *dev)
 		return -1;
 	}
 	gfx_screen_bits = fb_bpp;
+	/* The visible screen starts at the panning offset, if a driver has
+	 * one (macfb does not), and must fit in the memory it reports. */
+	if ((fb_var.xoffset * fb_bpp) % 8) {
+		LOG("x offset %u at %d bpp: unsupported framebuffer layout", fb_var.xoffset, fb_bpp);
+		return -1;
+	}
+	fb_offset = (size_t)fb_var.yoffset * fb_fix.line_length + fb_var.xoffset * fb_bpp / 8;
+	if (fb_offset + (size_t)fb_fix.line_length * fb_var.yres > fb_fix.smem_len) {
+		LOG("framebuffer memory (%u bytes) is smaller than the screen", fb_fix.smem_len);
+		return -1;
+	}
 	/* smem_start may not be page aligned (DAFB): map from the page start */
 	fb_map_len = ((fb_fix.smem_start & 4095) + fb_fix.smem_len + 4095) & ~4095UL;
 	fb_map = mmap(NULL, fb_map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
@@ -294,7 +313,7 @@ static int fb_init(const char *dev)
 	}
 	/* PowerPC maps it cache-inhibited: fills there avoid dcbz (gfx.h) */
 	gfx_set_uncached(fb_map, fb_map_len);
-	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+	uint8_t *pix = fb_pixels();
 	if (fb_bpp == 8 && !display.gray && !display.console) {
 		surface_init(&screen, pix, fb_var.xres, fb_var.yres, fb_fix.line_length);
 		wm_direct_fb = 1;
@@ -320,18 +339,21 @@ void plat_present(Rect r)
 	if (!shadow || energy_level == 2) return;
 	/* (wm.c takes the screen back before it draws; this catches the rest) */
 	wm_direct_stop();
-	uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+	uint8_t *pix = fb_pixels();
 	if (fb_bpp == 16) {
-		display_present_rgb555(&screen, wm_rgb, colors, pix, fb_fix.line_length, r);
+		display_present_rgb555(&screen, wm_rgb16, colors, pix, fb_fix.line_length, r);
 		return;
 	}
-	if (wm_rgb) {
+	if (wm_truecolor) {
 		for (int y = r.y0; y < r.y1; y++) {
 			uint32_t *d = (uint32_t *)(pix + y * fb_fix.line_length);
 			const uint8_t *s = shadow + y * screen.w;
-			const uint32_t *rgb = wm_rgb + y * screen.w;
-			for (int x = r.x0; x < r.x1; x++)
-				d[x] = s[x] == WM_DIRECT && rgb[x] ? rgb[x] & 0xffffff : colors[s[x]];
+			const uint32_t *rgb = wm_rgb ? wm_rgb + y * screen.w : NULL;
+			if (!rgb)
+				for (int x = r.x0; x < r.x1; x++) d[x] = colors[s[x]];
+			else
+				for (int x = r.x0; x < r.x1; x++)
+					d[x] = s[x] == WM_DIRECT && rgb[x] ? rgb[x] & 0xffffff : colors[s[x]];
 		}
 		return;
 	}
@@ -393,6 +415,130 @@ int plat_mouse_pending(void)
 static int sound_priority_switch(void)
 {
 	return !getenv("DESK_NO_SOUND_PRIORITY") && access("/etc/desk/no-sound-priority", F_OK) != 0;
+}
+
+/* Keep the code that draws the screen in memory, within a budget (pin.h).
+ * DESK_NO_PIN or /etc/desk/no-pin leaves it all to the kernel. */
+extern void desk_pin_text_begin(void), desk_pin_text_end(void);
+extern const char desk_pin_data_begin[], desk_pin_data_end[];
+static long meminfo_kb(const char *key);
+static void pin_hot(void)
+{
+	if (getenv("DESK_NO_PIN") || access("/etc/desk/no-pin", F_OK) == 0) {
+		LOG("pin: off");
+		return;
+	}
+	long total = meminfo_kb("MemTotal"), page = sysconf(_SC_PAGESIZE);
+	size_t budget = pin_budget(total);
+	if (page <= 0) budget = 0;
+	struct pin_range part[2];
+	part[0] = pin_pages((uintptr_t)desk_pin_text_begin, (uintptr_t)desk_pin_text_end, page, budget);
+	part[1] = pin_pages((uintptr_t)desk_pin_data_begin, (uintptr_t)desk_pin_data_end, page,
+	                    budget - part[0].len);
+	for (int i = 0; i < 2; i++)
+		if (part[i].len && mlock((void *)part[i].start, part[i].len)) {
+			LOG("pin: %s: %s", i ? "tables" : "code", strerror(errno));
+			part[i].len = 0;
+		}
+	LOG("pin: %lu K of code and %lu K of tables kept in memory (budget %lu K of %ld K)",
+	    (unsigned long)part[0].len / 1024, (unsigned long)part[1].len / 1024,
+	    (unsigned long)budget / 1024, total);
+}
+
+/* What a change of the front window read back from the disk: a way to see
+ * whether the pin holds the right pages. With DESK_PIN_TRACE or
+ * /etc/desk/pin-trace, desk notes which pages of its own program file
+ * are in memory (mincore(); the answer is the same for every process
+ * that runs the file, so the Finder's misses show too) when a key or the
+ * mouse arrives, before acting on it and at most once a second. Three
+ * seconds after the front window changes it logs the pages that came in
+ * since the last note, as offsets into the file's image and page counts.
+ * mincore() looks every page up in the page cache: a note or a report
+ * of the 380 pages costs 0.15 to 0.3 s on a 16 MHz 68030, which is why
+ * this is a diagnostic with a switch of its own (the session starts
+ * desk with -v) and not the way desk chooses what to lock. A miss brings its neighbours along (the kernel reads up to 32
+ * pages around it), so one line is one miss or a few. */
+extern char __executable_start[], _edata[];
+static struct {
+	int on, pending, front;
+	uint32_t noted, due;
+	unsigned char *seen, *now;
+	size_t pages, page;
+	uintptr_t base;
+	long majflt;
+} pin_trace;
+
+static long major_faults(void)
+{
+	struct rusage ru;
+	return getrusage(RUSAGE_SELF, &ru) ? 0 : ru.ru_majflt;
+}
+
+/* mincore() refuses a range with a hole (between the program's code and
+ * its data): halve it until the hole is alone, and call that page absent. */
+static void pin_resident(uintptr_t base, size_t pages, unsigned char *vec)
+{
+	if (!pages || !mincore((void *)base, pages * pin_trace.page, vec)) return;
+	if (pages == 1) {
+		vec[0] = 0;
+		return;
+	}
+	size_t half = pages / 2;
+	pin_resident(base, half, vec);
+	pin_resident(base + half * pin_trace.page, pages - half, vec + half);
+}
+
+static void pin_trace_tick(int input)
+{
+	if (!pin_trace.on) return;
+	uint32_t now = now_ms();
+	Win *f = wm_front();
+	int front = f ? f->id : 0;
+	if (!pin_trace.seen) {
+		long page = sysconf(_SC_PAGESIZE);
+		if (page <= 0) { pin_trace.on = 0; return; }
+		pin_trace.page = page;
+		pin_trace.base = (uintptr_t)__executable_start & ~(uintptr_t)(page - 1);
+		pin_trace.pages = ((uintptr_t)_edata - pin_trace.base + page - 1) / page;
+		pin_trace.seen = malloc(2 * pin_trace.pages);
+		if (!pin_trace.seen) { pin_trace.on = 0; return; }
+		pin_trace.now = pin_trace.seen + pin_trace.pages;
+		pin_trace.front = front;
+		pin_trace.noted = now - 1000;
+		input = 1;
+	}
+	if (pin_trace.pending) {
+		if ((int32_t)(now - pin_trace.due) < 0) return;
+		pin_trace.pending = 0;
+		pin_trace.front = front;
+		pin_resident(pin_trace.base, pin_trace.pages, pin_trace.now);
+		int in = 0, lines = 0;
+		for (size_t i = 0; i < pin_trace.pages; i++)
+			in += (pin_trace.now[i] & 1) && !(pin_trace.seen[i] & 1);
+		LOG("pin trace: front window changed: %d of %lu pages read back, %ld major faults in desk",
+		    in, (unsigned long)pin_trace.pages, major_faults() - pin_trace.majflt);
+		for (size_t i = 0; i < pin_trace.pages && lines < 40; i++) {
+			if (!(pin_trace.now[i] & 1) || (pin_trace.seen[i] & 1)) continue;
+			size_t j = i;
+			while (j < pin_trace.pages && (pin_trace.now[j] & 1) && !(pin_trace.seen[j] & 1)) j++;
+			LOG("pin trace:   +%#lx, %lu pages", (unsigned long)(i * pin_trace.page), (unsigned long)(j - i));
+			lines++;
+			i = j;
+		}
+		input = 1;
+	}
+	if (front != pin_trace.front) {
+		/* The change has been painted already: the note from before it
+		 * is the one to compare with. */
+		pin_trace.pending = 1;
+		pin_trace.due = now + 3000;
+		return;
+	}
+	if (input && (uint32_t)(now - pin_trace.noted) >= 1000) {
+		pin_trace.noted = now;
+		pin_trace.majflt = major_faults();
+		pin_resident(pin_trace.base, pin_trace.pages, pin_trace.seen);
+	}
 }
 
 /* Quiet front Mac (wm.c). Read at startup and again, at most once a
@@ -638,7 +784,8 @@ static unsigned direct_page_offset(void)
 
 static int direct_fb_ok(void)
 {
-	if (fb_fd < 0 || display.console)
+	/* A Mac maps the frame buffer from its start: no panning offset */
+	if (fb_fd < 0 || display.console || fb_offset)
 		return 0;
 	if (fb_bpp == 8)
 		return !(fb_fix.smem_start & 4095) && wm_direct_fb && !display.gray &&
@@ -740,7 +887,7 @@ void plat_direct_revoke(Win *w)
 	 * own copy of the screen is older than what the Mac drew. Read the
 	 * frame buffer back, so that anything presented meanwhile is current. */
 	if (fb_bpp == 1 && shadow && fb_map) {
-		const uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
+		const uint8_t *pix = fb_pixels();
 		for (int y = 0; y < screen.h; y++) {
 			const uint8_t *row = pix + (size_t)y * fb_fix.line_length;
 			uint8_t *d = shadow + (size_t)y * screen.w;
@@ -830,7 +977,7 @@ static void display_draw(void)
 	gfx_text(&s, 14, 126, "Applies when you start a Mac or app.", C_BLACK, 0);
 	char mode[48];
 	if (fb_bpp == 16) strcpy(mode, "Desktop: thousands of colors");
-	else if (wm_rgb) strcpy(mode, "Desktop: millions of colors");
+	else if (wm_truecolor) strcpy(mode, "Desktop: millions of colors");
 	else if (fb_bpp == 1) strcpy(mode, "Desktop: black and white");
 	else snprintf(mode, sizeof mode, "Desktop: %d %s", 1 << fb_bpp, display.gray ? "grays" : "colors");
 	gfx_text(&s, 14, 145, mode, C_GRAY5, 0);
@@ -2283,6 +2430,7 @@ static void client_message(int slot)
 			r.depth = mac_depth;
 			r.screen_bits = fb_bpp;
 			r.screen_gray = display.gray;
+			r.no_sound_out = sound_no_output();
 			r.menubar_h = MENUBAR_H;
 			send_msg(c, &r, sizeof r, -1);
 			if (desk_prefs.h.type) {
@@ -2626,6 +2774,18 @@ static pid_t spawn_argv(char *const argv[])
 		_exit(127);
 	}
 	return pid;
+}
+
+/* The Apple menu's registered applications, as it last listed them. */
+static char native_apps[APPREG_MAX][APPREG_NAME];
+static int native_count;
+
+int plat_apps(char names[][32], int max)
+{
+	native_count = appreg_list(native_apps, APPREG_MAX, 1);
+	int n = native_count < max ? native_count : max;
+	memcpy(names, native_apps, n * sizeof native_apps[0]);
+	return n;
 }
 
 static pid_t spawn(const char *cmd)
@@ -3049,11 +3209,15 @@ static unsigned sharing_status(void)
 }
 
 /* Energy Saver. Dimming uses a darker colour table; off uses a black
- * table, FBIOBLANK or black pixels, and no presents until it ends. */
+ * table, FBIOBLANK or black pixels, and no presents until it ends. A
+ * screen whose colour table Linux cannot set (STATIC_PSEUDOCOLOR, macfb
+ * without a palette writer, or a true-colour one) and macfb, which has no
+ * FBIOBLANK, get black pixels. energy_blank: 1 FBIOBLANK, 2 black pixels
+ * over an 8-bit screen the desktop draws on directly, repainted at wake. */
 static int energy_blank;
 static int energy_palette(int num, int den)
 {
-	if (fb_fix.visual != FB_VISUAL_PSEUDOCOLOR || display.console || wm_rgb) return 0;
+	if (fb_fix.visual != FB_VISUAL_PSEUDOCOLOR || display.console || wm_truecolor) return 0;
 	uint16_t r[256], g[256], b[256];
 	int count = fb_bpp <= 8 ? 1 << fb_bpp : 256;
 	for (int i = 0; i < count; i++) {
@@ -3073,9 +3237,16 @@ void plat_energy(int level)
 		else if (!ioctl(fb_fd, FBIOBLANK, FB_BLANK_NORMAL)) energy_blank = 1;
 		else {
 			energy_blank = 0;
-			uint8_t *pix = fb_map + (fb_fix.smem_start & 4095);
-			if (wm_rgb) gfx_memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
-			else if (shadow) {
+			uint8_t *pix = fb_pixels();
+			if (wm_truecolor) gfx_memset(pix, 0, (size_t)fb_fix.line_length * screen.h);
+			else if (!shadow) {
+				/* No copy of the screen to present from: black, the
+				 * desktop's own index for it, which is the Mac
+				 * palette's on a card Linux cannot reprogram */
+				for (int y = 0; y < screen.h; y++)
+					gfx_memset(pix + (size_t)y * fb_fix.line_length, C_BLACK, screen.w);
+				energy_blank = 2;
+			} else {
 				/* One black row, read for every row of the screen. */
 				uint8_t *row = malloc(screen.w);
 				if (row) {
@@ -3089,9 +3260,11 @@ void plat_energy(int level)
 			}
 		}
 	} else {
-		if (energy_blank) ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
-		energy_blank = 0;
+		if (energy_blank == 1) ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
 		if (energy_level) set_palette(NULL);
+		/* (energy_set presents from the shadow; without one, repaint) */
+		if (energy_blank == 2) wm_redraw_all();
+		energy_blank = 0;
 	}
 	energy_level = level;
 	LOG("energy saver: screen %s", level == 2 ? "off" : level ? "dimmed" : "on");
@@ -3169,6 +3342,19 @@ void plat_command(int cmd)
 	case CMD_README:
 		spawn("desktext -t 'Read Me' /usr/share/desk/readme.txt");
 		break;
+	case CMD_NATIVE ... CMD_NATIVE + APPREG_MAX - 1: {
+		/* Check the entry again: it may have changed since the menu opened. */
+		AppEntry a;
+		const char *name = native_apps[cmd - CMD_NATIVE];
+		if (cmd - CMD_NATIVE >= native_count || appreg_get(name, &a)) {
+			wm_note("Applications", "This application is no longer installed.", 260, 62, -1, -1);
+			break;
+		}
+		char *argv[] = { a.exec, NULL };
+		spawn_argv(argv);
+		VLOG("started \"%s\" (%s)", a.name, a.exec);
+		break;
+	}
 	case CMD_MACOS: {
 		hide_boot_mac = 0; /* explicit request during boot */
 		/* the console Mac (macbox-start): the Mac window without a close
@@ -3426,6 +3612,13 @@ int desk_server_main(int argc, char **argv)
 	use_dirty_pages = !getenv("DESK_NO_PMMU") && access("/etc/desk/no-pmmu", F_OK) != 0;
 	wm_quiet_front = quiet_front_switch();
 	display_switches();
+	/* The minimised start (docs/performance-030.md): each part has its
+	 * own switch. */
+	wm_zoom_pacing = !getenv("DESK_NO_ZOOM_PACING") && access("/etc/desk/no-zoom-pacing", F_OK) != 0;
+	display_runs = !getenv("DESK_NO_PRESENT_RUNS") && access("/etc/desk/no-present-runs", F_OK) != 0;
+	if (!wm_zoom_pacing || !display_runs)
+		LOG("minimised start: zoom pacing %s, 1-bit runs %s", wm_zoom_pacing ? "on" : "off",
+		    display_runs ? "on" : "off");
 	/* Direct drawing hands a Mac the frame buffer descriptor, which desk
 	 * cannot take back from a Mac that misbehaves: opt in only
 	 * (docs/desktop.md "Direct drawing"). no-direct-fb still wins. */
@@ -3433,6 +3626,8 @@ int desk_server_main(int argc, char **argv)
 	               !getenv("DESK_NO_DIRECT_FB") && access("/etc/desk/no-direct-fb", F_OK) != 0;
 	if (boot) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
+	pin_hot();
+	pin_trace.on = getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
 	LOG("running, socket %s, rss %ld K", sock_path, rss_kb(getpid()));
 	if (session)
 		run_session(session);
@@ -3454,6 +3649,7 @@ int desk_server_main(int argc, char **argv)
 	while (!quit_flag) {
 		update_mac_priority();
 		update_quiet_hint(0);
+		pin_trace_tick(0);
 		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
@@ -3475,11 +3671,18 @@ int desk_server_main(int argc, char **argv)
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
+		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
 		int r = poll(pf, n+1, timeout);
 		/* Service physical events before reaping children, reading
 		 * /proc, encoding remote pixels or processing client redraws. */
 		uint32_t input_checked = now_ms();
+		if (r > 0 && pin_trace.on)
+			for (int i = 0; i < ninputs; i++)
+				if (pf[1 + i].revents) {
+					pin_trace_tick(1);
+					break;
+				}
 		if (r > 0) dispatch_input(pf + 1);
 		if (child_flag) {
 			child_flag = 0;

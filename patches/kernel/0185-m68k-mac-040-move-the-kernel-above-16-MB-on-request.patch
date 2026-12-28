@@ -1,0 +1,433 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Thu, 24 Dec 2026 12:00:00 +0100
+Subject: [PATCH] m68k: mac: 040: move the kernel above 16 MB on request
+
+A 68040 transparent translation (TT) register maps logical = physical
+in blocks of 16 MB.  A MacBox puts Mac RAM at logical 0 (low memory
+globals are absolute), so a TT can cover a Mac's low memory, system
+heap and application only if physical 0 is free for it.  Physical
+0-5 MB holds the kernel, which is why the window of patch 0102 at
+16 MB can only cover the top 14 MB of a 30 MB Mac.
+
+With "macbox_tt=16M@0" on the command line (the boot loader's, or
+CONFIG_BOOTPARAM_STRING when CONFIG_BOOTPARAM is set; ended by NUL,
+space or ","), head.S moves the kernel to physical 16 MB at __start,
+after the CPU and machine types are known and before the console, the
+serial port or any mapping is set up.  It checks first:
+
+ - a Mac with a 68040 (not 68060);
+ - the first memory chunk starts at physical 0 and has at least 32 MB,
+   and no other chunk starts below 16 MB;
+ - the image starts at physical 0, and the image plus the bootinfo
+   behind _end end below 16 MB, so the copy cannot overlap;
+ - no initrd (no BI_RAMDISK record, or one of size 0), or one at or
+   above 16 MB + the copied length + 1 MB (room for the page tables
+   head.S allocates behind the bootinfo).
+
+Then, interrupts already masked and the MMU off, it copies physical
+0.._end+bootinfo to +16 MB with a move.l loop, pushes the caches, adds
+16 MB to the stack pointer and jumps into the copy (everything before
+the MMU is on is position independent).  The copy rewrites the first
+memory chunk to start at 16 MB, 16 MB shorter, and sets
+m68k_mac_kernel_moved.  Everything else follows from that chunk:
+L(phys_kernel_start), the initial mapping, m68k_memoffset and memblock
+(motorola.c paging_init()).  Physical 0-16 MB is never Linux memory:
+not in memblock, not in mem_map, pfn_valid() false.  Patch 0186 gives
+it to one MacBox.
+
+If a check fails the kernel stays where it is and records a reason.
+config_mac() prints one line either way:
+
+  m68k: kernel moved to physical 16 MB; 0-16 MB kept for one MacBox
+  m68k: kernel not moved: RAM under 32 MB
+
+Without the parameter nothing is printed and nothing changes.  Nothing
+after boot needs physical 0 on a 68040 Mac: the VBR is the kernel's,
+mac_reset() on the 040 goes through the ROM, the Quadra 610 has no bus
+master DMA into low RAM and video RAM is separate.  "m68k_ktt=wt"
+(0101) is "not applicable (RAM layout)" with the kernel moved, and
+"mac_ram=" (0091) acts only on a chunk at 0.
+
+QEMU q800 loads the ELF at its addresses, puts the bootinfo behind
+_end and the initrd at the top of RAM, so QEMU runs the relocation
+itself.  Where Penguin puts the initrd on a real Mac is to be checked
+in the boot log; a low one gives "the initrd lies below ...".
+
+New option M68K_MAC_KERNEL_MOVE (depends on M68K_MACBOX_TT, default y).
+
+Tested on QEMU q800 only (no real Mac): without the parameter the boot
+is unchanged; with it (at 48 and 80 MB) the moved line, MemTotal 16 MB
+lower and the window of 0186 at 0, personality_test and tlb-torture
+pass; with m68k_ktt=wt "not applicable (RAM layout)"; at 24 MB "kernel
+not moved: RAM under 32 MB".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/arch/m68k/Kconfig.cpu b/arch/m68k/Kconfig.cpu
+index 6c1b906..0a1ee23 100644
+--- a/arch/m68k/Kconfig.cpu
++++ b/arch/m68k/Kconfig.cpu
+@@ -370,6 +370,20 @@ config M68K_MACBOX_TT
+ 	  boot parameter nothing is reserved and nothing changes.  Only
+ 	  ever active on a 68040.
+ 
++config M68K_MAC_KERNEL_MOVE
++	bool "Mac 68040: move the kernel above 16 MB on request"
++	depends on M68K_MACBOX_TT
++	default y
++	help
++	  With "macbox_tt=16M@0" on the command line, on a 68040 Mac with
++	  at least 32 MB in one chunk from physical 0, the kernel moves
++	  itself to physical 16 MB at its first instruction, before it maps
++	  anything, and physical 0-16 MB is kept out of Linux memory for
++	  the MacBox transparent translation window: a Mac of up to 14 MB
++	  then runs without address translation cache misses at all.
++	  Without that parameter nothing moves and nothing changes.  If
++	  the move is not possible the kernel boots as usual and logs why.
++
+ config M68K_MACOS_PERSONALITY
+ 	bool "Classic Mac OS process personality (A-line/SR fast path)"
+ 	depends on MMU_MOTOROLA
+diff --git a/arch/m68k/include/asm/mac_kernel_move.h b/arch/m68k/include/asm/mac_kernel_move.h
+new file mode 100644
+index 0000000..cab12a2
+--- /dev/null
++++ b/arch/m68k/include/asm/mac_kernel_move.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _M68K_MAC_KERNEL_MOVE_H
++#define _M68K_MAC_KERNEL_MOVE_H
++
++/*
++ * "macbox_tt=16M@0" on a 68040 Mac: head.S moves the kernel from physical
++ * 0 to physical 16 MB before it maps anything, so that physical 0-16 MB
++ * can serve one MacBox as a transparent translation window
++ * (arch/m68k/mac/macbox_tt.c).  Shared by head.S and C.
++ */
++
++#define KMOVE_OFFSET	0x01000000	/* the kernel moves up by 16 MB */
++#define KMOVE_MARGIN	0x00100000	/* room for head.S's page tables */
++
++/* m68k_mac_kernel_move_reason */
++#define KMOVE_NONE	0	/* not asked for */
++#define KMOVE_GO	1	/* moved */
++#define KMOVE_NOT040	2	/* not a 68040 */
++#define KMOVE_LAYOUT	3	/* RAM is not one chunk from physical 0 */
++#define KMOVE_SMALL	4	/* RAM under 32 MB */
++#define KMOVE_KPOS	5	/* the kernel is not at physical 0 */
++#define KMOVE_BIG	6	/* the kernel and its bootinfo reach 16 MB */
++#define KMOVE_INITRD	7	/* the initrd lies too low */
++
++#ifndef __ASSEMBLY__
++#ifdef CONFIG_M68K_MAC_KERNEL_MOVE
++/* head.S: KMOVE_OFFSET once moved, else 0; and the reason code */
++extern unsigned long m68k_mac_kernel_moved;
++extern unsigned long m68k_mac_kernel_move_reason;
++static inline unsigned long mac_kernel_moved(void)
++{
++	return m68k_mac_kernel_moved;
++}
++#else
++static inline unsigned long mac_kernel_moved(void)
++{
++	return 0;
++}
++#endif
++#endif /* !__ASSEMBLY__ */
++
++#endif /* _M68K_MAC_KERNEL_MOVE_H */
+diff --git a/arch/m68k/kernel/head.S b/arch/m68k/kernel/head.S
+index f686f55..748af2b 100644
+--- a/arch/m68k/kernel/head.S
++++ b/arch/m68k/kernel/head.S
+@@ -257,6 +257,7 @@
+ #include <asm/bootinfo-atari.h>
+ #include <asm/bootinfo-hp300.h>
+ #include <asm/bootinfo-mac.h>
++#include <asm/mac_kernel_move.h>
+ #include <asm/bootinfo-q40.h>
+ #include <asm/bootinfo-virt.h>
+ #include <asm/bootinfo-vme.h>
+@@ -289,6 +290,10 @@
+ .globl m68k_init_mapped_size
+ .globl m68k_pgtable_cachemode
+ .globl m68k_supervisor_cachemode
++#ifdef CONFIG_M68K_MAC_KERNEL_MOVE
++.globl m68k_mac_kernel_moved
++.globl m68k_mac_kernel_move_reason
++#endif
+ #ifdef CONFIG_MVME16x
+ .globl mvme_bdid
+ #endif
+@@ -751,6 +756,57 @@ L(save_cachetype):
+  */
+ 	movew	#0x2700,%sr
+ 
++#ifdef CONFIG_M68K_MAC_KERNEL_MOVE
++/*
++ * "macbox_tt=16M@0" on a 68040 Mac: move the kernel from physical 0 to
++ * physical 16 MB, so that the block at 0-16 MB can be given to one MacBox
++ * as a transparent translation window (arch/m68k/mac/macbox_tt.c).  Mac
++ * RAM starts at logical 0 in a MacBox and a 68040 TT maps logical =
++ * physical, so only physical 0 can hold all of a Mac's RAM.
++ *
++ * Nothing has been mapped yet and the MMU is off, so everything up to
++ * here is position independent: the image, its data and bss, and the
++ * bootinfo behind _end are copied 16 MB up, the stack follows, and the
++ * copy continues from the next instruction.  The first memory chunk then
++ * starts at 16 MB and everything else (L(phys_kernel_start), the initial
++ * mapping, m68k_memoffset, memblock) follows from it; physical 0-16 MB is
++ * never Linux memory.  If any check fails the kernel stays where it is
++ * and m68k_mac_kernel_move_reason says why (config_mac() prints it).
++ */
++	is_not_mac(L(kmove_done))
++	jbsr	L(kmove_check)
++	lea	%pc@(m68k_mac_kernel_move_reason),%a0
++	movel	%d0,%a0@
++	cmpl	#KMOVE_GO,%d0
++	jne	L(kmove_done)
++
++	/* d1: end of the bootinfo, rounded up; the image starts at 0 */
++	lsrl	#2,%d1
++	subal	%a0,%a0
++	movel	#KMOVE_OFFSET,%a1
++1:	movel	%a0@+,%a1@+
++	subql	#1,%d1
++	jne	1b
++	.chip	68040
++	nop
++	cpusha	%bc
++	nop
++	.chip	68k
++	addl	#KMOVE_OFFSET,%sp
++	lea	%pc@(L(kmove_moved)),%a0
++	addl	#KMOVE_OFFSET,%a0
++	jmp	%a0@
++
++L(kmove_moved):
++	/* running in the copy: %pc@ now names the copy's data */
++	get_bi_record	BI_MEMCHUNK
++	addl	#KMOVE_OFFSET,%a0@
++	subl	#KMOVE_OFFSET,%a0@(4)
++	lea	%pc@(m68k_mac_kernel_moved),%a0
++	movel	#KMOVE_OFFSET,%a0@
++L(kmove_done):
++#endif /* CONFIG_M68K_MAC_KERNEL_MOVE */
++
+ /*
+    If running on an Atari, determine the I/O base of the
+    serial port and test if we are running on a Medusa or Hades.
+@@ -1545,6 +1601,150 @@ func_start	get_bi_record,%d1
+ 4:
+ func_return	get_bi_record
+ 
++#ifdef CONFIG_M68K_MAC_KERNEL_MOVE
++/*
++ * kmove_check: may the kernel move to physical 16 MB (see __start)?
++ * Only on a 68040 Mac (the caller checked the Mac), MMU off.
++ * Returns: d0: 0 if "macbox_tt=16M@0" is not on the command line,
++ *              KMOVE_GO if the move can be made, else a reason code
++ *          d1: (KMOVE_GO) bytes to copy from physical 0: the image and
++ *              the bootinfo behind it, rounded up to 16 bytes
++ */
++L(kmove_check):
++	moveml	%d2-%d3/%a0-%a3,%sp@-
++
++	/* the token on the boot loader's line (unless CONFIG_BOOTPARAM
++	 * replaces that line) or in the built-in one
++	 */
++#if !defined(CONFIG_BOOTPARAM) || defined(CONFIG_BOOTPARAM_APPEND)
++	get_bi_record	BI_COMMAND_LINE
++	tstl	%d0
++	jmi	1f
++	lea	%a0@(-BIR_DATA,%d0:l),%a1	/* end of the record */
++	jbsr	L(kmove_find)
++	tstl	%d0
++	jne	2f
++1:
++#endif
++#ifdef CONFIG_BOOTPARAM
++	lea	%pc@(L(kmove_bootparam)),%a0
++	movel	#-1,%a1				/* NUL-terminated */
++	jbsr	L(kmove_find)
++	tstl	%d0
++	jne	2f
++#endif
++	moveq	#0,%d0
++	jra	L(kmove_check_ret)
++
++2:	moveq	#KMOVE_NOT040,%d0
++	is_not_040_or_060(L(kmove_check_ret))
++	is_060(L(kmove_check_ret))
++
++	/* the first memory chunk starts at 0 and has at least 32 MB */
++	get_bi_record	BI_MEMCHUNK
++	moveq	#KMOVE_LAYOUT,%d0
++	tstl	%a0@
++	jne	L(kmove_check_ret)
++	moveq	#KMOVE_SMALL,%d0
++	cmpl	#2*KMOVE_OFFSET,%a0@(4)
++	jcs	L(kmove_check_ret)
++	movel	%a0,%a2				/* that chunk */
++
++	/* no other chunk below 16 MB; find the end of the bootinfo */
++	lea	%pc@(_end),%a0
++3:	movew	%a0@(BIR_TAG),%d2
++	jeq	5f
++	cmpw	#BI_MEMCHUNK,%d2
++	jne	4f
++	lea	%a0@(BIR_DATA),%a1
++	cmpal	%a1,%a2
++	jeq	4f
++	moveq	#KMOVE_LAYOUT,%d0
++	cmpl	#KMOVE_OFFSET,%a1@
++	jcs	L(kmove_check_ret)
++4:	moveq	#0,%d2
++	movew	%a0@(BIR_SIZE),%d2
++	addal	%d2,%a0
++	jra	3b
++5:	lea	%a0@(BIR_DATA+15),%a0		/* past the BI_LAST record */
++	movel	%a0,%d1
++	andw	#-16,%d1
++
++	/* the image starts at physical 0 (the start of that chunk) */
++	moveq	#KMOVE_KPOS,%d0
++	lea	%pc@(_stext),%a0
++	subl	#_stext,%a0
++	addl	#PAGE_OFFSET,%a0
++	movel	%a0,%d2
++	jne	L(kmove_check_ret)
++
++	/* image and bootinfo end below 16 MB: the copy cannot overlap */
++	moveq	#KMOVE_BIG,%d0
++	cmpl	#KMOVE_OFFSET,%d1
++	jhi	L(kmove_check_ret)
++
++	/* an initrd lies clear of the copy and of head.S's page tables */
++	get_bi_record	BI_RAMDISK
++	tstl	%d0
++	jmi	6f
++	tstl	%a0@(4)				/* size 0: a record without an initrd */
++	jeq	6f
++	movel	%d1,%d3
++	addl	#KMOVE_OFFSET+KMOVE_MARGIN,%d3
++	moveq	#KMOVE_INITRD,%d0
++	cmpl	%a0@,%d3
++	jhi	L(kmove_check_ret)
++6:	moveq	#KMOVE_GO,%d0
++
++L(kmove_check_ret):
++	moveml	%sp@+,%d2-%d3/%a0-%a3
++	rts
++
++/*
++ * kmove_find: is "macbox_tt=16M@0" a word of the line at a0 (up to a NUL
++ * or a1)?  It starts the line or follows a space, and ends at a NUL, a
++ * space or a ",".  Returns d0 = 1 if so, else 0.
++ */
++L(kmove_find):
++	moveml	%d1/%a0/%a2-%a4,%sp@-
++	movel	%a0,%a2				/* start of the line */
++1:	cmpal	%a1,%a0
++	jcc	5f
++	tstb	%a0@
++	jeq	5f
++	cmpal	%a2,%a0
++	jeq	2f
++	cmpib	#0x20,%a0@(-1)			/* after a space */
++	jne	4f
++2:	lea	%pc@(L(kmove_token)),%a3
++	movel	%a0,%a4
++3:	moveb	%a3@+,%d1
++	jeq	6f				/* all of the token matched */
++	cmpb	%a4@+,%d1
++	jeq	3b
++4:	addql	#1,%a0
++	jra	1b
++6:	moveb	%a4@,%d1			/* ends at NUL, space or "," */
++	jeq	7f
++	cmpib	#0x20,%d1
++	jeq	7f
++	cmpib	#0x2c,%d1
++	jne	4b
++7:	moveq	#1,%d0
++	jra	8f
++5:	moveq	#0,%d0
++8:	moveml	%sp@+,%d1/%a0/%a2-%a4
++	rts
++
++L(kmove_token):
++	.asciz	"macbox_tt=16M@0"
++#ifdef CONFIG_BOOTPARAM
++L(kmove_bootparam):
++	.asciz	CONFIG_BOOTPARAM_STRING
++#endif
++	.even
++#endif /* CONFIG_M68K_MAC_KERNEL_MOVE */
++
+ 
+ /*
+  *	MMU Initialization Begins Here
+@@ -3870,6 +4070,12 @@ __FINIT
+ 
+ availmem:
+ 	.long	0
++#ifdef CONFIG_M68K_MAC_KERNEL_MOVE
++m68k_mac_kernel_moved:		/* KMOVE_OFFSET once moved, else 0 */
++	.long	0
++m68k_mac_kernel_move_reason:	/* enum in asm/macintosh.h */
++	.long	0
++#endif
+ m68k_pgtable_cachemode:
+ 	.long	0
+ m68k_supervisor_cachemode:
+diff --git a/arch/m68k/mac/config.c b/arch/m68k/mac/config.c
+index e7a8344..7dc444f 100644
+--- a/arch/m68k/mac/config.c
++++ b/arch/m68k/mac/config.c
+@@ -47,6 +47,7 @@
+ #include <asm/mac_oss.h>
+ #include <asm/mac_psc.h>
+ #include <asm/config.h>
++#include <asm/mac_kernel_move.h>
+ 
+ #include "mac.h"
+ 
+@@ -169,6 +170,28 @@ static void __init mac_check_memory(void)
+ 	m68k_memory[0].size = mac_ram_size;
+ }
+ 
++/* head.S, "macbox_tt=16M@0": one line on what it did */
++static void __init mac_report_kernel_move(void)
++{
++#ifdef CONFIG_M68K_MAC_KERNEL_MOVE
++	static const char *const why[] __initconst = {
++		[KMOVE_NOT040]	= "needs a 68040",
++		[KMOVE_LAYOUT]	= "RAM is not one chunk from physical 0",
++		[KMOVE_SMALL]	= "RAM under 32 MB",
++		[KMOVE_KPOS]	= "the kernel is not at physical 0",
++		[KMOVE_BIG]	= "the kernel and bootinfo reach 16 MB",
++		[KMOVE_INITRD]	= "the initrd lies below 16 MB + kernel + 1 MB",
++	};
++	unsigned long r = m68k_mac_kernel_move_reason;
++
++	if (m68k_mac_kernel_moved)
++		pr_info("m68k: kernel moved to physical 16 MB; 0-16 MB kept for one MacBox\n");
++	else if (r != KMOVE_NONE)
++		pr_info("m68k: kernel not moved: %s\n",
++			r < ARRAY_SIZE(why) && why[r] ? why[r] : "unknown reason");
++#endif
++}
++
+ void __init config_mac(void)
+ {
+ 	if (!MACH_IS_MAC)
+@@ -191,6 +214,7 @@ void __init config_mac(void)
+ 	mac_identify();
+ 	mac_report_hardware();
+ 	mac_check_memory();
++	mac_report_kernel_move();
+ 
+ 	/*
+ 	 * AFAIK only the IIci takes a cache card.  The IIfx has onboard

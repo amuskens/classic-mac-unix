@@ -105,6 +105,7 @@ enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_PREFS = 80 /* + PANEL_* (panels.h) */,
        CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_RECENT = 300 /* + 32 * (1 for applications) + index (handled in wm.c) */,
+       CMD_NATIVE = 1900 /* + index: a registered application in the Apple menu (appreg.h) */,
        CMD_APP = 2000 /* + menu * DESK_MENU_ITEMS + item: a native window's own menus (wm.c) */ };
 
 extern Win *wm_wins[MAX_WINDOWS];	/* front to back */
@@ -118,7 +119,26 @@ extern Surface *wm_screen;
 /* A tagged direct pixel is covered by the cursor/outline when its
  * indexed companion changes from WM_DIRECT to black or white. */
 #define WM_DIRECT 254
+/* The colour of each WM_DIRECT pixel of a 16, 24 or 32 bpp screen
+ * (wm_truecolor is its depth, 0 on indexed screens). wm.c allocates the
+ * plane when the first direct-colour window draws and frees it when the
+ * last one goes: 0x8000 | RGB555 in wm_rgb16 at 16 bpp, 0x1000000 | RGB
+ * in wm_rgb at 24 and 32. 0 is no colour. */
+extern int wm_truecolor;
 extern uint32_t *wm_rgb;
+extern uint16_t *wm_rgb16;
+static inline uint32_t wm_rgb555_to_rgb(unsigned c)
+{
+	uint32_t v = ((c & 0x7c00) << 9) | ((c & 0x3e0) << 6) | ((c & 31) << 3);
+	return v | ((v >> 5) & 0x070707);
+}
+/* 0, or 0x1000000 | RGB, whichever plane holds it. */
+static inline uint32_t wm_direct_rgb(size_t pos)
+{
+	if (wm_rgb) return wm_rgb[pos];
+	if (wm_rgb16 && wm_rgb16[pos]) return 0x1000000 | wm_rgb555_to_rgb(wm_rgb16[pos]);
+	return 0;
+}
 extern int wm_ptr_x, wm_ptr_y;
 
 /* DOCK_OFF: no Dock at all; launches show the progress dialog. */
@@ -136,6 +156,7 @@ typedef struct {
 #define MISSION_DEFAULTS ((MissionSettings){MISSION_AUTO, 26, 512})
 extern MissionSettings wm_mission;
 extern int wm_effects;
+extern int wm_zoom_pacing; /* space a zoom's steps by what they cost; a minimise paints once (default on) */
 extern int wm_dock_slide;	/* animate automatic Dock hiding (default on) */
 extern int wm_space_outline; /* outline transitions on low-overhead images */
 extern int wm_direct_fb; /* screen is a writable indexed framebuffer */
@@ -221,6 +242,9 @@ void plat_event(Win *w, struct desk_event *ev);
 int plat_app_pid(const Win *w);
 int plat_force_quit(const Win *w);
 void plat_command(int cmd);
+/* The registered applications the Apple menu lists (appreg_list), read as
+ * the menu opens. CMD_NATIVE + k picks names[k] of the last such call. */
+int plat_apps(char names[][32], int max);
 int plat_copy_text(const char *text, size_t n);
 const uint8_t *plat_paste_text(size_t *n);
 void wm_panel_item(const struct desk_apple_item *item);

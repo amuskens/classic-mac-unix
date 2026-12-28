@@ -73,6 +73,15 @@ void plat_event(Win *w, struct desk_event *ev)
 	}
 }
 void plat_command(int cmd) { if (ncommands < 16) commands[ncommands++] = cmd; }
+/* The registered applications plat_apps reports (appreg.h). */
+static const char *test_apps[4];
+static int ntest_apps;
+int plat_apps(char names[][32], int max)
+{
+	int n = ntest_apps < max ? ntest_apps : max;
+	for (int k = 0; k < n; k++) snprintf(names[k], 32, "%s", test_apps[k]);
+	return n;
+}
 static int forced_id, force_count, force_error;
 int plat_app_pid(const Win *w) { return (int)(uintptr_t)w->cl; }
 int plat_force_quit(const Win *w)
@@ -1422,6 +1431,27 @@ static void test_apple_menu(const char *dir, uint32_t *clock)
 	CHECK(!count_ev(desk, DESK_EV_MENU, -1, -1) && ncommands == n, "no Recent submenus when they are off");
 	panels_set_pref(P_SUBMENUS, 1);
 	CHECK(panels_set_pref(P_RECENT_DOCS, 9) < 0, "values out of range are refused");
+	/* Registered applications (appreg.h) after Clock, before Read Me:
+	 * rows 9 and 10 below About, 16 pixels each. */
+	test_apps[0] = "Hello";
+	test_apps[1] = "Sketch Pad";
+	ntest_apps = 2;
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 188, &t);
+	shot(dir, "08p-registered-apps");
+	n = ncommands;
+	wm_button(0, 0, ++t);
+	for (int k = 0; k < 12; k++) wm_tick(t += 40);
+	CHECK(ncommands == n+1 && commands[n] == CMD_NATIVE + 1, "a registered application by its index");
+	move_to(13, 10, &t);
+	wm_button(0, 1, ++t);
+	move_to(70, 204, &t);
+	n = ncommands;
+	wm_button(0, 0, ++t);
+	for (int k = 0; k < 12; k++) wm_tick(t += 40);
+	CHECK(ncommands == n+1 && commands[n] == CMD_README, "Read Me follows them");
+	ntest_apps = 0;
 	*clock = t;
 }
 
@@ -2415,6 +2445,106 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	*timer = t;
 }
 
+enum { FRAME_TEST_MS = 21 };
+
+/* The minimised start (docs/performance-030.md): a minimise paints the
+ * screen once and its zoom is spaced by what a step costs.
+ * One minimise: the pixels presented by the key itself, the steps drawn
+ * during the zoom, and how long the outline stayed. */
+static void minimise_once(uint32_t *clock, unsigned *key_pixels, int *steps, int *lasted)
+{
+	uint32_t t = *clock;
+	static uint8_t content[300 * 200];
+	memset(content, C_GRAY2, sizeof content);
+	Win *w = wm_create(300, 200, 180, 120, "Zoom", 0, content, 300, NULL, WK_CLIENT);
+	for (int i = 0; i < 12; i++) wm_tick(t += FRAME_TEST_MS);	/* its opening zoom */
+	check_consistent("before the minimise");
+	submitted = 0;
+	wm_key(50, 1, 0, DESK_MOD_META, ++t);
+	wm_key(50, 0, 0, DESK_MOD_META, ++t);
+	CHECK(w->minimized, "Command-M minimises the window");
+	*key_pixels = submitted;
+	/* Every later presentation is a step of the zoom or its end. */
+	*steps = 0;
+	*lasted = 0;
+	uint32_t start = t;
+	for (int i = 0; i < 40; i++) {
+		int wait = wm_timeout(t);
+		if (wait < 0 || wait > 1000) break;	/* nothing left to animate */
+		t += wait > 0 ? wait : 1;
+		submitted = 0;
+		wm_tick(t);
+		if (submitted) {
+			++*steps;
+			*lasted = (int)(t - start);
+		}
+	}
+	check_consistent("after the minimise");
+	wm_destroy(w);
+	for (int i = 0; i < 3; i++) wm_tick(t += 100);
+	*clock = t;
+}
+
+static void test_minimise_start(uint32_t *clock)
+{
+	enum { FULL = 7 };	/* a fast display draws at least this many steps */
+	int W = scr.w, H = scr.h;
+	uint8_t *deskbuf = malloc(W * H);
+	memset(deskbuf, C_GRAY3, W * H);
+	Win *desk = wm_create(W, H-20, 0, 20, "Finder", DESK_WF_DESKTOP | DESK_WF_FINDER,
+	                      deskbuf, W, NULL, WK_CLIENT);
+	int effects = wm_effects, pacing = wm_zoom_pacing;
+	wm_effects = 1;
+	unsigned old_px, new_px;
+	int steps, lasted;
+
+	wm_zoom_pacing = 0;
+	minimise_once(clock, &old_px, &steps, &lasted);
+	CHECK(steps >= FULL, "without pacing the zoom draws every frame (%d)", steps);
+	int old_steps = steps;
+
+	wm_zoom_pacing = 1;
+	minimise_once(clock, &new_px, &steps, &lasted);
+	printf("minimise: %u pixels presented by the key, %u with one paint; %d and %d zoom steps\n",
+	       old_px, new_px, old_steps, steps);
+	CHECK(new_px >= (unsigned)(W * H) && new_px < old_px,
+	      "a minimise paints the screen once (%u pixels, %u before)", new_px, old_px);
+	CHECK(new_px < (unsigned)(W * H) + (unsigned)(W * H) / 20,
+	      "a minimise presents little beyond the one screen (%u of %d)", new_px, W * H);
+	CHECK(steps == old_steps && lasted >= 150 && lasted <= 260,
+	      "a fast display still draws every frame (%d steps, %d ms)", steps, lasted);
+
+	/* A display where every reading of the clock is 70 ms later: a step
+	 * costs 70 ms, so a second one may not come before 280 ms, after the
+	 * zoom's end. The zoom that finds this out draws one step and ends on
+	 * time; the next one is a single picture that stays as long. */
+	fake_poll_clock = 1;
+	minimise_once(clock, &new_px, &steps, &lasted);
+	CHECK(steps <= 3 && lasted >= 150 && lasted <= 260,
+	      "a zoom that turns out slow stops drawing steps (%d steps, %d ms)", steps, lasted);
+	minimise_once(clock, &new_px, &steps, &lasted);
+	printf("minimise on a slow display: %d step, %d ms\n", steps, lasted);
+	CHECK(steps == 1 && lasted >= 150 && lasted <= 260,
+	      "a slow display shows one picture and takes it off on time (%d steps, %d ms)", steps, lasted);
+	fake_poll_clock = 0;
+	/* With the real clock again, the window's opening zoom is one picture
+	 * that measures itself as fast: the minimise after it is a full zoom. */
+	minimise_once(clock, &new_px, &steps, &lasted);
+	CHECK(steps == old_steps, "a display that got fast again zooms in full (%d steps)", steps);
+
+	/* The off switch gives the old animation whatever the cost. */
+	wm_zoom_pacing = 0;
+	fake_poll_clock = 1;
+	minimise_once(clock, &new_px, &steps, &lasted);
+	fake_poll_clock = 0;
+	CHECK(steps == old_steps, "the off switch draws every frame on a slow display (%d steps)", steps);
+
+	wm_effects = effects;
+	wm_zoom_pacing = pacing;
+	wm_destroy(desk);
+	free(deskbuf);
+}
+
 /* A native client's own menus (DESK_MENU) after Edit, by mouse and by key. */
 static int bar_ink_from(int x0)
 {
@@ -3140,6 +3270,88 @@ int main(int argc, char **argv)
 		free(wm_rgb);
 		wm_rgb = NULL;
 	}
+
+	/* A true-colour screen (wm_truecolor): the direct-colour plane exists
+	 * only while a direct-colour window does, at 2 bytes a pixel at 16 bpp,
+	 * and a 16-bit Mac's pixels are kept as they are. */
+	for (int depth = 16; depth <= 32; depth += 16)
+		for (int bytes = 2; bytes <= 4; bytes += 2) {
+			uint32_t buf[64 * 64] = {0};
+			int flags = DESK_WF_RAW | DESK_WF_POLL | (bytes == 2 ? DESK_WF_RGB16 : DESK_WF_RGB32);
+			int offset = 8*64 + 12;
+			if (bytes == 2) ((uint16_t *)buf)[offset] = 0x7c00;
+			else buf[offset] = 0xffff0000;
+			wm_truecolor = depth;
+			wm_redraw_all();
+			CHECK(!wm_rgb && !wm_rgb16, "no direct-colour plane without a direct window");
+			Win *rgb = wm_create(60, 64, 150, 100, "Color", flags, (uint8_t *)buf, 64*bytes, NULL, WK_CLIENT);
+			wm_redraw_all();
+			int pos = (rgb->content.y0 + 8)*W + rgb->content.x0 + 12;
+			CHECK(depth == 16 ? wm_rgb16 && !wm_rgb && wm_rgb16[pos] == 0xfc00
+			                  : wm_rgb && !wm_rgb16 && wm_rgb[pos] == 0x1ff0000,
+			      "plane allocated at the screen's depth");
+			CHECK(pix[pos] == WM_DIRECT && wm_direct_rgb(pos) == 0x1ff0000, "direct red read back");
+			Win *other = wm_create(60, 64, 300, 100, "Second", flags, (uint8_t *)buf, 64*bytes, NULL, WK_CLIENT);
+			wm_destroy(rgb);
+			CHECK(wm_rgb || wm_rgb16, "plane kept while a direct window remains");
+			wm_destroy(other);
+			CHECK(!wm_rgb && !wm_rgb16, "plane freed with the last direct window");
+			wm_truecolor = 0;
+		}
+	wm_redraw_all();
+	check_consistent("true-colour plane released");
+
+	/* A window's opening zoom over a direct-colour Mac: each edge pixel
+	 * contrasts with the Mac's own colour under it, also with the 16 bpp
+	 * plane (edge_color per pixel, not the palette's guess for WM_DIRECT). */
+	for (int depth = 16; depth <= 32; depth += 16) {
+		static uint16_t mac16[64 * 64];
+		static uint32_t mac32[64 * 64];
+		static uint8_t native[200 * 150];
+		/* the colour the palette alone would get wrong */
+		int bright = desk_palette[WM_DIRECT][1] < 128;
+		for (int i = 0; i < 64 * 64; i++) {
+			mac16[i] = bright ? 0x7fff : 0;
+			mac32[i] = bright ? 0xffffff : 0;
+		}
+		memset(native, C_WHITE, sizeof native);
+		uint8_t ink = bright ? C_BLACK : C_WHITE;
+		wm_truecolor = depth;
+		int flags = DESK_WF_RAW | DESK_WF_POLL | (depth == 16 ? DESK_WF_RGB16 : DESK_WF_RGB32);
+		Win *mac = wm_create(64, 64, 300, 200, "Mac", flags,
+		                     depth == 16 ? (uint8_t *)mac16 : (uint8_t *)mac32, depth == 16 ? 128 : 256,
+		                     NULL, WK_CLIENT);
+		wm_redraw_all();
+		Rect c = mac->content;
+		move_to(c.x0 + 32, c.y0 + 32, &t);
+		int effects = wm_effects;
+		wm_effects = 1;
+		Win *front = wm_create(200, 150, 220, 160, "Native", 0, native, 200, NULL, WK_CLIENT);
+		int edge = 0, wrong = 0;
+		for (int step = 0; step < 4; step++) {
+			for (int y = c.y0; y < c.y1; y++)
+				for (int x = c.x0; x < c.x1; x++) {
+					uint8_t p = pix[y * W + x];
+					/* (the pointer, at the zoom's start, has both inks) */
+					if (p == WM_DIRECT || (x >= wm_ptr_x - 2 && x < wm_ptr_x + 20 &&
+					                       y >= wm_ptr_y - 2 && y < wm_ptr_y + 24))
+						continue;
+					edge++;
+					wrong += p != ink;
+				}
+			wm_tick(t += 25);
+		}
+		CHECK(edge && !wrong, "zoom edges over a %d bpp direct Mac contrast with it (%d of %d wrong)",
+		      depth, wrong, edge);
+		wm_effects = effects;
+		for (int k = 0; k < 40; k++) wm_tick(t += 25);
+		wm_destroy(front);
+		wm_destroy(mac);
+		CHECK(!wm_rgb && !wm_rgb16, "plane freed after the zoom test");
+		wm_truecolor = 0;
+	}
+	wm_redraw_all();
+	check_consistent("zoom over direct colour");
 
 	/* Spaces share the desktop and retain individual window focus. */
 	uint8_t *deskbuf = calloc(W, H);
@@ -3905,6 +4117,7 @@ int main(int argc, char **argv)
 	}
 	printf("poll: %u polls, %u us average (host)\n", mac->polls, mac->poll_us / mac->polls);
 	(void)t0;
+	test_minimise_start(&t);
 	printf("%s (%d failures)\n", fails ? "FAILED" : "ok", fails);
 	return fails != 0;
 }

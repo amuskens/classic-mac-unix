@@ -306,6 +306,8 @@ fi
 # (macbox's MACBOX_ settings from the kernel command line first, as
 # macbox-run; never the desktop ones)
 for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$'); do export "$v"; done
+# set only from box-resolve's answer below, never from the command line
+unset MACBOX_TT_LOW
 unset MACBOX_APP_NAP MACBOX_PRELOAD MACBOX_DESKTOP MACBOX_DESKTOP_DEPTH MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
 # /run/macbox-switches: MACBOX_TT and MACBOX_KFLUSH without a reboot (docs/quadra-mmu.md)
 if [ -f /run/macbox-switches ] && [ ! -L /run/macbox-switches ] &&
@@ -324,6 +326,22 @@ if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
     title=$app; [ $n = 1 ] || title="$app $n"
     export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_TITLE="$title" MACBOX_DESKTOP_CLOSE=shutdown
 fi
+# What a desktop Mac at DEPTH bpp costs besides its RAM, in KB: its
+# window, as big as the screen up to 1280x1024 (desk caps app windows
+# there), and at Thousands or Millions on a 16 or 32 bpp screen the
+# desktop's direct-colour plane for the whole screen, which desk makes
+# when the first such Mac draws (desktop/src/wm.c). 1152x870 at Millions
+# is about 7.6 MB, 640x480 at 256 colours 300 KB.
+screen_kb() {
+    awk -v d="$1" -v fb="$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" \
+        -v sbpp="$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)" 'BEGIN {
+        n = split(fb, s, ","); w = s[1] + 0; h = s[2] + 0
+        if (n != 2 || w <= 0 || h <= 0) { w = 640; h = 480 }
+        ww = w > 1280 ? 1280 : w; wh = h > 1024 ? 1024 : h
+        kb = ww * wh * d / 8 / 1024
+        if (d >= 16 && sbpp >= 16) kb += w * h * (sbpp == 16 ? 2 : 4) / 1024
+        print int(kb + 0.5) }'
+}
 if [ -n "$desk" ]; then
     size=0:0
     if grep -qw finder-hfs /proc/cmdline; then
@@ -331,6 +349,9 @@ if [ -n "$desk" ]; then
         size=$(su "$caller" -c "/usr/bin/desk app-size $conf") || size=0:0
     fi
     settings=$(/usr/bin/desk box-resolve "$uid" "p-$app" 0 "$size") || die "invalid MacBox settings"
+    # "RAM DEPTH tt": sized for the TT window; only then may macbox take a
+    # window at physical 0 (docs/quadra-mmu.md)
+    case "$settings" in *" tt") settings=${settings% tt}; export MACBOX_TT_LOW=1;; esac
     ram=${settings% *}
     export MACBOX_DESKTOP_DEPTH=${settings#* }
     display="--ramsize $ram"
@@ -365,9 +386,16 @@ if [ -n "$acap" ]; then
     if [ -n "$desk" ]; then mram=$ram
     elif [ -n "$pram" ] && [ "$pram" -le "$acap" ]; then mram=$pram
     else mram=$acap; fi
+    # A desktop Mac: also what its screen costs beyond a 640x480 window
+    # at its depth, which the 1.5 MB was measured with.
+    need=$((mram * 1024 + 1536))
+    if [ -n "$desk" ]; then
+        extra=$(( $(screen_kb "$MACBOX_DESKTOP_DEPTH") - 640 * 480 * MACBOX_DESKTOP_DEPTH / 8192 ))
+        [ "$extra" -le 0 ] || need=$((need + extra))
+    fi
     avail=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)
-    if [ -n "$avail" ] && [ "$avail" -lt $((mram * 1024 + 1536)) ]; then
-        die "not enough free memory for a ${mram} MB Mac (${avail} KB available, $((mram * 1024 + 1536)) KB needed)"
+    if [ -n "$avail" ] && [ "$avail" -lt "$need" ]; then
+        die "not enough free memory for a ${mram} MB Mac (${avail} KB available, $need KB needed)"
     fi
 fi
 # Separate snapshots even if several component sets use the same disk slot.
@@ -403,6 +431,7 @@ cleanup
 
 grep -qw nomacpers /proc/cmdline && export MACBOX_PERSONALITY=0
 grep -qw nomacvirq /proc/cmdline && export MACBOX_VIRQ=0
+grep -qw nomactickvirq /proc/cmdline && export MACBOX_TICK_VIRQ=0
 grep -qw nomactimerbound /proc/cmdline && export MACBOX_TIMER_BOUND=0
 ulimit -s 512
 log=/var/log/macbox-app-$caller-$app-$n.log
@@ -479,8 +508,11 @@ if [ -n "$prepare" ]; then
     if complete; then report "Cached"; exit 0; fi
     # Reserve guest RAM, display storage and Linux headroom. Reserve
     # twice the RAM size for the save, plus the layer and free space.
+    # (at least depth * 96 KB, the old allowance for the display)
     avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
-    [ "${avail:-0}" -ge $((ram * 1024 + MACBOX_DESKTOP_DEPTH * 96 + 4096)) ] || defer "low memory"
+    scr=$(screen_kb "$MACBOX_DESKTOP_DEPTH")
+    [ "$scr" -ge $((MACBOX_DESKTOP_DEPTH * 96)) ] || scr=$((MACBOX_DESKTOP_DEPTH * 96))
+    [ "${avail:-0}" -ge $((ram * 1024 + scr + 4096)) ] || defer "low memory"
     free=$(df -Pk "$top" | awk 'END {print $4}')
     need=$((ram * 2048 + 4096))
     [ "${free:-0}" -ge $((need + 8192)) ] || defer "low disk space"

@@ -12,7 +12,7 @@ available if a guest fails. This build targets 768 MiB and New World boot.
 The PM 7100 has a different boot path and hardware.
 
 The G4 runs PowerPC Linux. GRUB loads the kernel and initramfs into RAM.
-The live kernel build excludes internal disk drivers. Each window uses a
+Nothing mounts or writes to the Mac's own disks. Each window uses a
 new copy of its QCOW2 disk in /dev/shm. Closing the window discards the
 copy. Run one guest at a time. After closing the window use one of these
 commands in the Copland terminal or as mac over SSH.
@@ -357,6 +357,24 @@ It uses only KVM, requests the host CPU and skips saved TCG state.
 Use `classic 92` for the existing TCG snapshot. The experimental RAM
 archive contains the PPC profile only. The earlier Photoshop-only CD cannot
 activate KVM or load a replacement kernel over SSH.
+
+### FireWire disk
+
+`G4_FIREWIRE=1` builds QEMU with the PCI card in
+[platform/powerpc/firewire](../firewire/README.md). It needs
+`g++-powerpc-linux-gnu` in the build image. Then, for a session that
+starts cold:
+
+    CLASSIC_FIREWIRE=/path/disk.img classic tcg-hd
+
+`CLASSIC_FIREWIRE_BUS=auto` gives it the first device on this Mac's own
+FireWire bus instead (`/dev/fw1` that one; root must first
+`chown mac /dev/fw1`). `CLASSIC_FIREWIRE_DELAY` is the reserve of audio on
+the way to the device in ms, 6 unless given.
+
+`CLASSIC_FIREWIRE_WRITABLE=on` lets the Mac write to it. The saved states
+cannot take the card. No PowerPC build has been made with it yet: the
+sysroot was not in the build volume on 24 December 2026.
 
 ### Mac OS 9 under KVM
 
