@@ -117,9 +117,10 @@ word each to the line: `m68k_fbcache=ser`, `m68k_fbcache=nonser` and
    record the median.
 6. **Look at it** (5 min, with `wt` above all). Drag windows over the Mac and
    over each other. Open desk's menus over a drawing Mac. Use the Finder
-   (open folders, drag a selection rectangle, rename an icon) and switch to
-   a VT and back (Control-Alt-F2, then F1). Watch for pixels that stay wrong
-   after the Mac or desk redraws them.
+   (open folders, drag a selection rectangle, rename an icon). Watch for
+   pixels that stay wrong after the Mac or desk redraws them. (A VT switch
+   is no test here: desk grabs the keyboard, and the kernel console does
+   not draw while desk holds it in graphics mode.)
 
 | Mode | fbprobe read / read-hot / sync-same / blind (ns/lw) | Graphics visible (median of 5) | desk share | CPU visible (median of 5) | Graphics in a Space (median of 3) | Visual faults |
 |---|---|---|---|---|---|---|

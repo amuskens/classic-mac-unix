@@ -27,6 +27,11 @@ console it checks:
 Times are QEMU times. They say nothing about a 68k Mac.
 """
 import argparse, os, re, socket, subprocess, sys, threading, time
+# mac gets the test password in a copy of the initramfs: the desktop's
+# first-password step is tools/accounts/first-password-test.py's subject
+# (docs/accounts.md, "Tests")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "accounts"))
+from testpassword import initrd_with_password  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", default="out/quiet-host")
@@ -93,7 +98,7 @@ def boot():
         if os.path.exists(p): os.unlink(p)
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", os.path.abspath(a.disk), ovl], check=True)
     qemu = subprocess.Popen(
-        ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", a.initrd,
+        ["qemu-system-m68k", "-audio", "none", "-M", "q800", "-m", str(a.ram), "-kernel", a.kernel, "-initrd", initrd_with_password(a.initrd, OUT),
          "-append", append, "-display", "none", "-g", "800x600x8",
          "-chardev", f"socket,id=s0,path={SER},server=on,wait=off,logfile={OUT}/serial.log",
          "-serial", "chardev:s0", "-monitor", f"unix:{MON},server,nowait",

@@ -8,7 +8,7 @@
 # Both are static musl binaries: glibc's static getpwnam/getspnam need NSS
 # modules loaded at run time (and glibc no longer has crypt), musl reads
 # /etc/passwd, /etc/group and /etc/shadow itself and has crypt() built in.
-# Also much smaller (doas ~100 KB, passwd ~9 KB; a static glibc program is ~500 KB).
+# Also much smaller (doas ~100 KB, passwd ~17 KB; a static glibc program is ~500 KB).
 set -euo pipefail
 : "${WORK:?}" "${OUT:?}" "${SRC:?}"
 JOBS=${JOBS:-4}

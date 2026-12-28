@@ -199,8 +199,16 @@ BAD='Oops|BUG|WARNING|bad page|segfault|SCSI.*(error|timeout|reset)|Dayna|I/O er
 
 session_user() { sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null; }
 user=$(session_user)
-# Never as root: an empty or root session user means no user commands
-as_user() { [ -n "$user" ] && [ "$user" != root ] || return 1; su "$user" -c "$1"; }
+# Never as root: an empty or root session user means no user commands.
+# Nor as a user who has no password yet: the desktop asks for it first
+# (docs/accounts.md, "First password"; a card for unattended nights gets
+# one with make-hda.sh's MAC_PASSWORD_HASH).
+. /usr/share/copland/no-password.sh
+as_user() {
+    [ -n "$user" ] && [ "$user" != root ] || return 1
+    ! no_password "$user" || return 1
+    su "$user" -c "$1"
+}
 desk_up() { [ -S /run/desk/socket ] && pidof desk > /dev/null; }
 # The desktop server: the oldest process named desk (its clients fork from it)
 desk_pid() { pidof desk | tr ' ' '\n' | sort -n | head -1; }

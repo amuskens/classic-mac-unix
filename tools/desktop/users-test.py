@@ -48,13 +48,21 @@ def check_session(user):
 def exercise():
     assert d.wait_for(lambda: 'rcS: done' in d.log_text(), 90, .5)
     d.serial().sendall(b'\n')
+    # The image's mac has no password: the desktop asks for one first, and
+    # nothing runs as mac until then (docs/accounts.md, "First password").
+    assert d.wait_for(lambda: 'first password' in d.desk_log(), 30, 1)
     time.sleep(2)
+    d.screen('first-password')
+    assert not d.sh("ps -o user,args | grep -v grep | grep '^mac'").strip()
+    enter('short', 'short')
+    enter('testpass', 'testpass')
+    assert d.wait_for(lambda: 'yes' in d.sh('pidof deskfinder >/dev/null && echo yes'), 60, 2)
+    check_session('mac')
+    time.sleep(3)
     d.ptr_home()
     d.point_to_panel("Users")
     d.release()
     time.sleep(.5)
-    d.click(330, 402)
-    enter('testpass', 'testpass')
     d.click(240, 402)
     enter('alice', 'testpass', 'passtest', 'passtest')
     d.screen('created')
@@ -72,17 +80,17 @@ def exercise():
         assert d.sh("""grep -q '^alice:!' /etc/shadow && echo disabled || echo enabled""").strip() == expected
         print('alice', expected)
     d.key('ret')
-    special(4)
+    special(5)
     enter('wrong')
     locked = d.screen('wrong')
     d.key('esc')
     assert d.screen() == locked
     enter('testpass')
     assert d.screen() != locked
-    special(5)
+    special(6)
     enter('alice', 'passtest')
     check_session('alice')
-    special(6)
+    special(7)
     d.key('ret', 1)
     d.screen('login')
     assert d.sh('test ! -S /run/desk/socket && echo gone').strip() == 'gone'
@@ -98,7 +106,7 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp, socket.socket(socket.AF_UNI
     listener.listen()
     threading.Thread(target=bridge, args=(listener,), daemon=True).start()
     d = Desk('out/users-test', [], geometry='800x600x8', append='desktop rootshell',
-             audio_socket=path)
+             audio_socket=path, test_password=False)
     try:
         exercise()
     except Exception:

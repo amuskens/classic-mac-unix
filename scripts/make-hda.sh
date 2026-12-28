@@ -76,6 +76,11 @@
 #   MAC_APPS  0: do not install Linux Terminal and Linux Toolbox into the
 #             macbox volume (default 1; scripts/install-mac-apps.sh)
 #   REMOTE_KEY  optional Ed25519 public key for mac (run scripts/build-remote.sh first)
+#   MAC_PASSWORD_HASH  optional password for mac, as an SHA-256 crypt hash
+#             ('$5$...', e.g. from "openssl passwd -5"). Without it mac has
+#             none, and the desktop asks for one, full screen, at the first
+#             boot (docs/accounts.md, "First password"): set it for disks
+#             that boot unattended (--overnight cards, remote test disks).
 #   E2FSCK    static m68k e2fsck for the root (default out/e2fsck/e2fsck,
 #             built by scripts/build.sh); /init runs "e2fsck -p" on it
 #   CARD      universal image (scripts/make-universal.sh): this card's id,
@@ -163,6 +168,10 @@ fi
 if [ -n "${OVERNIGHT:-}" ]; then
     [ -f "$OVERNIGHT" ] || { echo "make-hda: no $OVERNIGHT" >&2; exit 1; }
 fi
+if [ -n "${MAC_PASSWORD_HASH:-}" ]; then
+    [[ $MAC_PASSWORD_HASH =~ ^\$5\$(rounds=[0-9]+\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{43}$ ]] ||
+        { echo "make-hda: MAC_PASSWORD_HASH: an SHA-256 crypt hash (\$5\$...)" >&2; exit 1; }
+fi
 if [ -n "${PHOTOSHOP_MB:-}" ]; then
     [[ -n ${APPBASE:-} && $PHOTOSHOP_MB =~ ^[1-9][0-9]?$ && $PHOTOSHOP_MB -ge 8 ]] || {
         echo "make-hda: PHOTOSHOP_MB needs APPBASE and 8-99 MB" >&2; exit 1;
@@ -208,6 +217,7 @@ fi
 cp "$e2fsck" "$work/e2fsck"
 cp desktop/blue-ridge-{640,800}.idx "$work/"
 [ -z "${OVERNIGHT:-}" ] || cp "$OVERNIGHT" "$work/overnight.conf"
+[ -z "${MAC_PASSWORD_HASH:-}" ] || printf '%s\n' "$MAC_PASSWORD_HASH" > "$work/mac-password-hash"
 if [ -n "${REMOTE_KEY:-}" ]; then
     ssh-keygen -lf "$REMOTE_KEY" >/dev/null
     awk 'NR != 1 || $1 != "ssh-ed25519" || $2 !~ /^[A-Za-z0-9+\/=]+$/ {exit 1}
@@ -317,6 +327,13 @@ docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e
   printf "%s\n" "$CMDLINE" > etc/boot-cmdline
   chmod 0644 etc/macbox/bootvol etc/boot-cmdline
   [ "$ROOTSHELL" = 1 ] || rm -f etc/rootshell
+  # a password for mac chosen when the disk is made (only if it has none)
+  if [ -f /w/mac-password-hash ]; then
+    h=$(cat /w/mac-password-hash)
+    awk -F: -v OFS=: -v h="$h" "\$1 == \"mac\" && \$2 == \"\" { \$2 = h } { print }" etc/shadow > etc/shadow.new
+    cat etc/shadow.new > etc/shadow && rm etc/shadow.new
+    grep -q "^mac:\\\$5\\\$" etc/shadow || { echo "make-hda: could not set the password of mac" >&2; exit 1; }
+  fi
   [ -n "$RAMSIZE" ] && sed -i "s|^ramsize .*|ramsize $RAMSIZE|" etc/macbox/prefs
   printf "/dev/root\t/\text2\trw,noatime\t0 1\n" > etc/fstab
   if [ -n "$CARD" ]; then

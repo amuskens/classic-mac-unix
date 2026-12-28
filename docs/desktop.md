@@ -381,7 +381,7 @@ for user space` names the mode in use:
 |---|---|---|
 | `ser` (default) | cache-inhibited, serialized: every access is its own bus cycle and waits for the one before | nothing new. This is every earlier kernel |
 | `nonser` | cache-inhibited, not serialized (as Amiga Zorro III frame buffers): the 040 runs on past a store | a card that relies on strict ordering of writes to video memory. DAFB's registers are not in video memory and are not part of this mapping |
-| `wt` | cachable, write-through: reads can hit the data cache, every store still reaches video memory | stale lines: the kernel's own mapping (fbcon, the panic and power-off messages) is uncached and does not update the cache, so after the kernel draws while desk owns the screen, a comparing copy can read an old value and skip a store, leaving wrong pixels until that area is redrawn. desk repaints the whole screen when it gets the VT back. desk and every Mac stay coherent with each other, because the 040's caches are physically tagged |
+| `wt` | cachable, write-through: reads can hit the data cache, every store still reaches video memory | stale lines: the kernel's own mapping (fbcon, the panic and power-off messages) is uncached and does not update the cache, so after the kernel writes video memory while desk runs, a comparing copy can read an old value and skip a store, leaving wrong pixels until that line leaves the 4 KB data cache or the area changes again. While desk (or a full-screen Mac) holds the console in graphics mode the kernel console does not draw, so the writers left are a `write()` to `/dev/fb0` and the console once desk has given it back. desk does not repaint by itself after either, and it grabs the keyboard, so Control-Alt-F*n* does not switch VTs under it. desk and every Mac stay coherent with each other, because the 040's caches are physically tagged |
 
 Copyback is never offered, because the display controller reads memory and
 not the cache. On a 68020/030 the parameter is ignored and logged. Any offset past the
@@ -1065,6 +1065,15 @@ merged, docs/accounts.md) does this much:
 * `desk` still runs as root and opens `/dev/fb0` and the input devices
   itself. `S49desktop` starts it with `-u USER`, the user `/etc/autologin`
   names (no user, or root: the desktop does not start).
+* If USER has no password (the image's `mac` at the first boot, or an
+  account made with `passwd -d`), desk first shows the full-screen
+  first-password step and starts nothing as USER: no socket, no session
+  file, no preloading, Remote Access off, and the console login on tty1
+  waits (`/run/desk/first-password`; if desk ends first, autologin asks
+  for the password on tty1 before it logs in). Once the password is set, desk execs
+  itself with the same arguments and the session starts. Log In and Switch
+  User to such an account do the same (docs/accounts.md, "First password,
+  and doas").
 * The socket is `/run/desk/socket`, 0600 and owned by USER, in root's
   `/run/desk` (0755). The server checks `SO_PEERCRED` and accepts USER, its
   own uid and root, and refuses non-root peers whose cgroup is a Mac's box
@@ -1114,8 +1123,10 @@ processes. Shut Down and Restart in the desktop's menu run as root today
 | `desktop macbox` | Linux Finder with the console Mac running in the background |
 | `desktop macbox showmac` | show the console Mac window from startup |
 
-S49desktop waits up to 10 s for the desktop's socket; macbox also retries for
-20 s. `/etc/desk/session` lists the programs the desktop starts.
+S49desktop waits up to 10 s for the desktop's socket (not while desk asks
+for a first password); macbox also retries for 20 s. `/etc/desk/session`
+lists the programs the desktop starts, after the first password if the
+user has none.
 
 ### Linux Finder
 

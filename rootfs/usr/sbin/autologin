@@ -10,7 +10,43 @@
 # by make-hda.sh only with ROOTSHELL=1). When rcS found a kernel command line
 # that differs from the one the disk was set up with (/run/cmdline-untrusted),
 # there is neither a root shell nor an automatic login (docs/accounts.md).
+#
+# While the desktop asks for the session user's first password
+# (/run/desk/first-password, root's, from S49desktop and desk), the login
+# on tty1 waits: its /etc/profile would start the user's Mac, and nothing
+# runs as a user without a password until it is set. If desk ended before
+# that (S49desktop writes "console" into the marker), this asks for the
+# password here, as root, on the screen's keyboard, then logs in. During a
+# shutdown it only waits. The serial port still logs in; there passwd
+# cannot set a first password (docs/accounts.md, "First password, and doas").
 tty=$(tty)
+# The first password of USER, typed twice on this terminal (tty1), set as
+# root with the desktop's rules: 8 to 64 letters, digits and symbols.
+first_password() {
+    printf '\nThe desktop stopped before %s had a password.\n' "$1"
+    id -Gn "$1" 2>/dev/null | grep -qw admin &&
+        printf '%s is an administrator: this password guards the system.\n' "$1"
+    printf 'Choose it here: 8 to 64 characters, not shown as you type.\n\n'
+    stty -echo 2>/dev/null
+    printf 'New password: '; IFS= read -r p1; echo
+    printf 'Verify password: '; IFS= read -r p2; echo
+    stty echo 2>/dev/null
+    case $p1 in
+    "") echo "Type a new password, then type it again." ;;
+    *[!\ -~]*) echo "Use only letters, digits and symbols." ;;
+    *)  if [ ${#p1} -lt 8 ]; then echo "Use at least 8 characters."
+        elif [ ${#p1} -gt 64 ]; then echo "Use at most 64 characters."
+        elif [ "$p1" != "$p2" ]; then echo "The two passwords differ. Type both again."
+        elif printf '%s:%s\n' "$1" "$p1" | /bin/busybox chpasswd -c sha256 >/dev/null; then
+            echo "The password is set."
+        elif awk '$2 == "/" && $4 ~ /^ro/ { f = 1 } END { exit !f }' /proc/mounts; then
+            echo "The system disk is read-only, so no password can be saved."
+        else echo "The password could not be saved. Try again."
+        fi ;;
+    esac
+    p1= p2=
+    sleep 1
+}
 if [ -e /run/cmdline-untrusted ]; then
     echo "autologin: the kernel command line was changed; log in by name"
     exec /bin/login
@@ -27,6 +63,18 @@ user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
 if [ -n "$user" ]; then
     uid=$(awk -F: -v u="$user" '$1 == u { print $3 }' /etc/passwd)
     if [ -n "$uid" ] && [ "$uid" != 0 ]; then
+        if [ "$tty" = /dev/tty1 ]; then
+            . /usr/share/copland/no-password.sh
+            mark=/run/desk/first-password
+            while [ -f "$mark" ]; do
+                if [ "$(cat "$mark" 2>/dev/null)" != console ] || [ -e /run/desk/shutdown ]; then
+                    sleep 2
+                    continue
+                fi
+                no_password "$user" && first_password "$user"
+                no_password "$user" || rm -f "$mark"
+            done
+        fi
         exec /bin/login -f "$user"
     fi
     echo "autologin: no user \"$user\" (or it is root); asking instead"

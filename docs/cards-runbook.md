@@ -25,7 +25,8 @@ On every machine, in Mac OS, before you start Penguin:
 4. **IIcx only:** install MODE32 7.5 and turn 32-bit addressing on in the
    Memory control panel (section 4.2).
 5. **Kernel command line:** add `nubus.populate_procfs=1 cardreport`
-   (section 5).
+   (section 5). These and a few other diagnostic words keep the desktop
+   and MacBox on; any other change turns them off for that boot.
 6. Boot, then send back what section 6 lists.
 
 ## 2. What Linux does with cards
@@ -239,6 +240,33 @@ when Linux's shutdown script reaches its end. Two `boot` lines in a row
 mean that boot ended in a crash, a hang or a power cut. A `shutdown` line
 followed by a Mac that did not switch off or restart means the last,
 hardware, step failed.
+
+### Diagnostic words that keep the boot trusted
+
+A disk made by `make-hda.sh` records its command line in
+`/etc/boot-cmdline`. When Penguin's line differs, rcS treats the boot as
+untrusted: no automatic login, no desktop and no MacBox until
+`doas boot-cmdline accept` (docs/accounts.md, "Boot volume"). The words
+below are the exception. Add any of them, anywhere in Penguin's line, or
+take them away again, and the boot stays trusted:
+
+| words | what they do |
+|---|---|
+| `nubus.populate_procfs=1 cardreport` | the card report (above) |
+| `mac5380=-1,-1,-1,-1,-1,0` | SCSI pseudo-DMA off: polled transfers, slow but exact (docs/duo-230.md) |
+| `video=macfb:vidtest` | macfb's experimental palette code for the LC and Color Classic |
+| `console=ttyS0,38400` | the serial console at 38400, the speed of the ttyS0 login; `console=ttyS0` may also be left out. Other speeds count as a change |
+| `copland.grays`, `copland.colors` | greys, or colours, on a 2, 4 or 8 bpp screen whatever S05machine guessed (docs/universal-image.md) |
+| `copland.safe` | safe mode: the text console and its login only, no desktop and no Mac |
+
+Everything else counts as a change, and so do these words with other
+values, quotes, a recorded word repeated or the recorded words in another order.
+rcS prints the diagnostic words it accepted (`rcS: diagnostic words on
+the command line (trusted): ...`), and `boot-cmdline` shows them later.
+If the boot is untrusted anyway, the screen and the serial port show the
+expected and the running line. Log in by name, put the line back in
+Penguin's prefs and restart, or, if the change is yours, run
+`doas boot-cmdline accept` and restart.
 
 ## 6. What to send back
 
