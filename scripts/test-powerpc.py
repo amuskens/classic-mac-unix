@@ -33,7 +33,7 @@ with log.open('wb') as trace, subprocess.Popen(
         send(b'\x01c')
         monitor('screendump out/powerpc/finder.ppm')
         # From the 800x600 screen centre to the Terminal icon.
-        monitor('mouse_move 17 55')
+        monitor('mouse_move -4 55')
         for _ in range(4):
             monitor('mouse_move 0 55')
         monitor('mouse_button 1')
