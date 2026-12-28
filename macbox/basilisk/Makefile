@@ -97,10 +97,11 @@ clean:
 
 # Host tests: plain C pieces built with the host's compiler (HOSTCC)
 HOSTCC ?= cc
-host-test: $(OBJ)/test_host_fpu $(OBJ)/test_fast_tp $(OBJ)/test_desk_busy $(OBJ)/test_fb_map
+host-test: $(OBJ)/test_host_fpu $(OBJ)/test_fast_tp $(OBJ)/test_desk_busy $(OBJ)/test_buserr_frame $(OBJ)/test_fb_map
 	$(OBJ)/test_host_fpu
 	$(OBJ)/test_fast_tp
 	$(OBJ)/test_desk_busy
+	$(OBJ)/test_buserr_frame
 	$(OBJ)/test_fb_map
 	sh ../test_crash_cause.sh ../../rootfs/usr/sbin/macbox-crash-cause
 	sh ../test_desk_app_end.sh ../../rootfs/usr/bin/desk-app
@@ -113,12 +114,15 @@ $(OBJ)/test_desk_busy: test_desk_busy.c desk_busy.h
 $(OBJ)/test_host_fpu: test_host_fpu.c host_fpu.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_host_fpu.c
+$(OBJ)/test_buserr_frame: test_buserr_frame.c buserr_frame.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_buserr_frame.c
 $(OBJ)/test_fb_map: test_fb_map.c fb_map.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_fb_map.c
 .PHONY: host-test
 $(OBJ)/pvsr_macbox.o: pvsr_sites.h
-$(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h wait_pace.h fpe_frame.h host_fpu.h desk_busy.h
+$(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h wait_pace.h fpe_frame.h buserr_frame.h host_fpu.h desk_busy.h
 $(OBJ)/timer.o: tick_clock.h timer_bound.h
 $(OBJ)/adb.o $(OBJ)/video_desk.o: $(B)/include/adb.h
 
