@@ -117,7 +117,15 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
             grep -qx "$line" .config || echo "kconfig: $line did not stick ($(grep "^$sym=" .config || echo unset))"
         fi
     done || true
-    make -j"$JOBS" vmlinux
+    # Build ID: "#ID" in uname -v, /proc/version, the rcS banner and the
+    # "Kernel 6.18.68 #ID" line of every oops and panic (patch 0201), so a
+    # tester's photo of a crash names the vmlinux that decodes it
+    # (out/kernels/ID/). Taken from what goes into the kernel, so an
+    # unchanged kernel keeps its ID and is not relinked.
+    kbuild_id=${profile:0:1}$( { cat "${KPATCHES[@]}" "$KFRAG"; echo "$KERNEL_VERSION $profile ${M68K_HZ:-}"; } 2>/dev/null | sha256sum | cut -c1-8)
+    make -j"$JOBS" KBUILD_BUILD_VERSION="$kbuild_id" vmlinux
+    # the ID the vmlinux carries (the one above unless make had nothing to do)
+    kbuild_id=$(sed -n 's/^#define UTS_VERSION "#\([^ "]*\).*/\1/p' include/generated/utsversion.h)
     if [ -n "${KERNEL_EXTRA:-}" ]; then
         cp vmlinux "$OUT/vmlinux-test"
         echo "kernel: test kernel (KERNEL_EXTRA=$KERNEL_EXTRA) in out/vmlinux-test"
@@ -127,6 +135,17 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
     m68k-linux-gnu-strip -o "$OUT/vmlinux.stripped" vmlinux
     gzip -9c "$OUT/vmlinux.stripped" > "$OUT/vmlinux.gz"
     cp .config "$OUT/kernel.config"
+    # Keep every kernel's symbols: out/kernels/ID/ (about 2.5 MB each).
+    if [ -n "$kbuild_id" ]; then
+        mkdir -p "$OUT/kernels/$kbuild_id"
+        gzip -9c vmlinux > "$OUT/kernels/$kbuild_id/vmlinux.gz"
+        gzip -9c System.map > "$OUT/kernels/$kbuild_id/System.map.gz"
+        cp .config "$OUT/kernels/$kbuild_id/kernel.config"
+        echo "$kbuild_id" > "$OUT/kernel.id"
+        echo "kernel: build ID $kbuild_id (out/kernels/$kbuild_id)"
+    else
+        echo "kernel: no build ID in include/generated/utsversion.h" >&2
+    fi
 fi
 
 # --------------------------------------------------------------- busybox
