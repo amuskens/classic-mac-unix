@@ -7,19 +7,26 @@
  * At each start it checks the test body at PA 0xf10000, which is in the
  * default range that activates the page: every word must be 0 (the first
  * start) or the original instruction (after QEMU undid the patches at
- * reset). Then it puts reporting stubs on the exception vectors, copies
- * the body there and runs it. The body sets SPRG0-3, SRR0/1, DAR and DSISR
- * with mtspr and reads them and the MSR back with mfspr and mfmsr, in a
- * loop with a running sum (phase 1). It then spins reading them, counting
+ * reset). Assembled with --defsym LOW=1 (kvm-magic-fw-low.elf) it uses
+ * PA 0x2000 instead, in the range of the vectors, which QEMU must also
+ * undo at a reset. Then it puts reporting stubs on the exception vectors,
+ * copies the body there and runs it. The body sets SPRG0-3, SRR0/1, DAR
+ * and DSISR with mtspr and reads them and the MSR back with mfspr and
+ * mfmsr, in a loop with a running sum (phase 1). It then spins reading them, counting
  * its iterations (phase 2). Under KVM with magic-page every one of these
  * words traps once and becomes a load or store from the page.
+ *
+ * At PA 0xf30000, outside every range the test gives, the first start
+ * leaves a decoy: the word that mfsprg0 r0 becomes for page 0xffffc000.
+ * A reset that undoes patches outside the ranges changes it.
  *
  * The results, at PA 0x100000:
  *   +0x00 0x4d465731 ("MFW1") once started
  *   +0x04 starts
  *   +0x08 error bits, kept over a reset: 0x1 a value read back wrong in
  *         phase 1, 0x2 the sum wrong, 0x4 phase 2 read a wrong value,
- *         0x8 the body held other words at a start, 0x10 an exception
+ *         0x8 the body held other words at a start, 0x10 an exception,
+ *         0x20 the decoy changed
  *   +0x0c the vector of an exception, and +0x14 its SRR0
  *   +0x10 phase 2 iterations, +0x18 phase 1 iterations, both per start
  *   +0x1c words in the body that were neither 0 nor the original
@@ -30,6 +37,7 @@
 	.set RES, 0x10		/* result block: lis rX,RES */
 	.set BODY, 0xf1		/* lis rX,BODY: 0xf10000 */
 	.set LOOPS, 64
+	.set DECOY, 0xf3	/* lis rX,DECOY: 0xf30000 */
 
 	.org 0
 	.long 0
@@ -51,7 +59,11 @@ _start:
 	bl 1f
 1:	mflr 6			/* 6: body in ROM */
 	addi 6,6,body - 1b
+.ifdef LOW
+	li 5,0x2000		/* 5: body in RAM */
+.else
 	lis 5,BODY		/* 5: body in RAM */
+.endif
 	li 4,(body_end - body) / 4
 	mtctr 4
 	li 7,0			/* words that are neither 0 nor original */
@@ -71,8 +83,22 @@ _start:
 	lwz 3,8(20)
 	ori 3,3,0x8
 	stw 3,8(20)
+	/* The decoy: put it there at the first start, check it later. */
+4:	lis 3,DECOY
+	lwz 4,0(3)
+	lis 8,0x8000
+	ori 8,8,0xc024		/* lwz 0,-0x3fdc(0) */
+	cmpwi 4,0
+	bne 25f
+	stw 8,0(3)
+	b 26f
+25:	cmpw 4,8
+	beq 26f
+	lwz 3,8(20)
+	ori 3,3,0x20
+	stw 3,8(20)
 	/* A stub on each vector from 0x200 to 0x1700, its number in it. */
-4:	bl 5f
+26:	bl 5f
 5:	mflr 9
 	addi 9,9,stub - 5b
 	li 10,0x200
@@ -130,7 +156,7 @@ stub:
 12:	b 12b
 stub_end:
 
-/* Position independent, run from 0xf10000. */
+/* Position independent, run from 0xf10000 (0x2000 with LOW). */
 body:
 	lis 20,RES
 	li 22,0x1000		/* the MSR set above */

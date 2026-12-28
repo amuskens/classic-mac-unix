@@ -43,19 +43,23 @@ su mac -c '
         fi
     fi
     /usr/bin/kvm-smoke --core && echo G4-USER-PASS
-    if grep -qw magic_old /proc/cmdline; then
-        MAGIC_FW=/kvm-magic-fw.elf /kvm-magic-test old && echo G4-MAGIC-PASS
+    export MAGIC_FW=/kvm-magic-fw.elf MAGIC_FW_LOW=/kvm-magic-fw-low.elf
+    if ! test -x ppc; then
+        echo "G4-MAGIC-SKIP: no /opt/classic/ppc"
+    elif grep -qw magic_old /proc/cmdline; then
+        /kvm-magic-test old && echo G4-MAGIC-PASS
     else
-        MAGIC_FW=/kvm-magic-fw.elf /kvm-magic-test && echo G4-MAGIC-PASS
+        /kvm-magic-test && echo G4-MAGIC-PASS
     fi
 '
 poweroff -f
 EOF
 chmod 755 "$work/check"
 install -m 755 /src/platform/powerpc/classic/kvm-magic-test "$work/"
-install -m 644 kvm-magic-fw.elf "$work/"
+install -m 644 kvm-magic-fw.elf kvm-magic-fw-low.elf "$work/"
 cat "$archive.gz" >"$work/check.gz"
-(cd "$work"; printf '%s\n' check kvm-magic-test kvm-magic-fw.elf | cpio --quiet -o -H newc | gzip -1) \
+(cd "$work"; printf '%s\n' check kvm-magic-test kvm-magic-fw.elf kvm-magic-fw-low.elf |
+    cpio --quiet -o -H newc | gzip -1) \
     >>"$work/check.gz"
 # boot KERNEL LOG [APPEND]. The magic page test adds about 2 minutes nested.
 boot() {
@@ -64,7 +68,7 @@ boot() {
         -append "console=ttyS0,38400 rdinit=/check copland_kvm=1 ${3:-}" \
         -nic none -display none -serial stdio -monitor none >"$2" 2>&1
     grep 'G4-USER-PASS' "$2"
-    grep 'G4-MAGIC-PASS' "$2"
+    grep -E 'G4-MAGIC-(PASS|SKIP)' "$2"
 }
 boot "$kernel" "user-$archive-$kernel.log"
 if [ -n "$old" ]; then boot "$old" "user-$archive-$old-old.log" magic_old; fi

@@ -5,18 +5,24 @@
 #
 # With no argument the kernel must have the KVM PR magic page: patching,
 # migration (as loadvm uses it) into the same page, into another page and
-# into a QEMU without the property, the unpatch at reset, and TCG refusing
-# both the property and the stream. With "old" the kernel lacks it: the
-# property stops QEMU, and without it the firmware runs as before.
+# into a QEMU without the property, the unpatch at reset in each range and
+# nowhere else (kvm-magic-fw-low.elf runs the body among the vectors, and
+# both firmwares keep a decoy word outside the ranges), and TCG refusing
+# both the property and the stream. Any "KVM PR magic page:" error from
+# QEMU fails the test. With "old" the kernel lacks it: the property stops
+# QEMU, and without it the firmware runs as before.
 #
-# MAGIC_PPC, MAGIC_LIB and MAGIC_FW say where QEMU, its libraries and the
-# firmware are. Prints MAGIC QEMU PASS or MAGIC QEMU FAIL.
+# MAGIC_PPC, MAGIC_LIB, MAGIC_FW and MAGIC_FW_LOW say where QEMU, its
+# libraries and the two firmwares are. Prints MAGIC QEMU PASS or MAGIC QEMU
+# FAIL.
 set -u
 # A write to a QEMU that has gone must fail, not end this script.
 trap '' PIPE
 ppc=${MAGIC_PPC:-/opt/classic/ppc}
 lib=${MAGIC_LIB:-/opt/classic/lib}
 fw=${MAGIC_FW:-/kvm-magic-fw.elf}
+fwlow=${MAGIC_FW_LOW:-/kvm-magic-fw-low.elf}
+bios=$fw
 P1=0xffffc000
 P2=0xffffd000
 RES=0x100000
@@ -26,7 +32,7 @@ qpid=
 out=
 
 qemu() {
-    "$lib/ld.so.1" --library-path "$lib" "$ppc" -M mac99,via=pmu -bios "$fw" \
+    "$lib/ld.so.1" --library-path "$lib" "$ppc" -M mac99,via=pmu -bios "${bios:-$fw}" \
         -display none -vga none -serial null -nic none "$@"
 }
 ok() { echo "  ok: $1"; }
@@ -43,7 +49,8 @@ start() {
     exec 3>"$w/in"
 }
 cmd() { echo "$*" >&3; }
-# finish [quit]: end the QEMU, by quit or by kill after 30 s.
+# finish: end the QEMU, by quit or by kill after 30 s. An error it
+# reported about the magic page fails the test.
 finish() {
     cmd quit 2>/dev/null
     exec 3>&-
@@ -52,6 +59,10 @@ finish() {
     kill -9 "$qpid" 2>/dev/null
     wait "$qpid" 2>/dev/null
     qpid=
+    if grep -q 'KVM PR magic page:' "$out"; then
+        tr -d '\r' <"$out" | grep 'KVM PR magic page:' | sed 's/^/  | /'
+        bad "no magic page error from QEMU ($(basename "$out" .out))"
+    fi
 }
 # reply PATTERN COMMAND: run an HMP command and print the first line of its
 # reply that matches the sed pattern, with \1 printed. Waits up to 120 s.
@@ -93,18 +104,20 @@ status() {
     return 1
 }
 
-# The 17 words of the body's phase 1 loop at 0xf10044: the instruction, and
+# The 17 words of the body's phase 1 loop at 0x44 into the body (0xf10044,
+# or 0x2044 with kvm-magic-fw-low.elf): the instruction, and
 # the load or store a patch makes of it (high half, field offset).
 ORIG="7c1043a6 7ff143a6 7cb243a6 7cd343a6 7cfa03a6 7d1b03a6 7d5303a6 7d7203a6
 7d9042a6 7db142a6 7dd242a6 7df342a6 7e1a02a6 7e3b02a6 7e5302a6 7c1202a6 7e6000a6"
 PATCH="9000:24 93e0:2c 90a0:34 90c0:3c 90e0:44 9100:4c 9140:54 9160:60
 8180:24 81a0:2c 81c0:34 81e0:3c 8200:44 8220:4c 8240:54 8000:60 8260:5c"
 # body PAGE|orig [N]: the loop's first N words (all 17 if not given) must be
-# patched for PAGE, and the others original.
+# patched for PAGE, and the others original. LOOP is where the loop is.
+LOOP=0xf10044
 body() {
     page=$1
     n=${2:-17}
-    a=$((0xf10044))
+    a=$((LOOP))
     i=0
     set -- $PATCH
     for o in $ORIG; do
@@ -202,13 +215,27 @@ else
     else bad "reset: $P1 patches undone, patched for $P2"; fi
     finish
 
-    if migrated none host && clean && running; then
-        ok "restored without magic-page, page live"
-    else bad "restored without magic-page, page live"; fi
+    if migrated none host && clean && running &&
+        grep -q 'magic-page is off, but the state has a live page' "$out"; then
+        ok "restored without magic-page, page live, with a warning"
+    else bad "restored without magic-page, page live, with a warning"; fi
     if reset && clean && running && body orig; then
         ok "reset: patches undone, page off"
     else bad "reset: patches undone, page off"; fi
     finish
+
+    # The vectors' range too, after one that runs past the end of RAM
+    # (128 MB): a reset undoes the patches in the third range as well.
+    bios=$fwlow LOOP=0x2044
+    start low -accel kvm -cpu host,magic-page=$P1,magic-patch=f10000-f28000+:7ff0000-8100000:0-3000+
+    if await $((RES + 0x10)) 1 300 && clean && running && body $P1; then
+        ok "body at 0x2000 patched"
+    else bad "body at 0x2000 patched"; fi
+    if reset && clean && running && body $P1; then
+        ok "reset: patches at 0x2000 undone, patched again"
+    else bad "reset: patches at 0x2000 undone, patched again"; fi
+    finish
+    bios=$fw LOOP=0xf10044
 
     start ranges -accel kvm -cpu host,magic-page=$P1,magic-patch=f10044-f10064+
     if await $((RES + 0x10)) 1 300 && clean && running && body $P1 8; then

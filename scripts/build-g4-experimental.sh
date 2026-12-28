@@ -94,6 +94,8 @@ powerpc-linux-gnu-gcc -Wall -O2 -mcpu=7450 -static -s "$src/finder-time.c" -o "$
 # Firmware for the magic page test in test-g4-kvm.sh.
 powerpc-linux-gnu-as -o "$scratch/fw.o" "$src/kvm-magic-fw.S"
 powerpc-linux-gnu-ld -N -Ttext=0xfff00000 -e _start -o "$out/kvm-magic-fw.elf" "$scratch/fw.o"
+powerpc-linux-gnu-as --defsym LOW=1 -o "$scratch/fw.o" "$src/kvm-magic-fw.S"
+powerpc-linux-gnu-ld -N -Ttext=0xfff00000 -e _start -o "$out/kvm-magic-fw-low.elf" "$scratch/fw.o"
 rm "$scratch/fw.o"
 install "$src/fast" "$src/classic" "$src/classic-time" "$out/"
 cd /work/linux-6.18.68
