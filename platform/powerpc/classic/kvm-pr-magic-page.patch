@@ -29,7 +29,15 @@
   * This is all GPRs, all VSX regs and a subset of SPRs
 --- a/arch/powerpc/include/asm/kvm_host.h
 +++ b/arch/powerpc/include/asm/kvm_host.h
-@@ -799,6 +799,10 @@
+@@ -122,6 +122,7 @@
+ 	u64 queue_intr;
+ 	u64 ld_slow;
+ 	u64 st_slow;
++	u64 magic_patches;
+ #endif
+ 	u64 pthru_all;
+ 	u64 pthru_host;
+@@ -799,6 +800,10 @@
  	unsigned long magic_page_pa; /* phys addr to map the magic page to */
  	unsigned long magic_page_ea; /* effect. addr to map the magic page to */
  	bool disable_kernel_nx;
@@ -42,7 +50,15 @@
  	int irq_cpu_id;
 --- a/arch/powerpc/kvm/book3s.c
 +++ b/arch/powerpc/kvm/book3s.c
-@@ -118,8 +118,11 @@
+@@ -81,6 +81,7 @@
+ 	STATS_DESC_COUNTER(VCPU, queue_intr),
+ 	STATS_DESC_COUNTER(VCPU, ld_slow),
+ 	STATS_DESC_COUNTER(VCPU, st_slow),
++	STATS_DESC_COUNTER(VCPU, magic_patches),
+ 	STATS_DESC_COUNTER(VCPU, pthru_all),
+ 	STATS_DESC_COUNTER(VCPU, pthru_host),
+ 	STATS_DESC_COUNTER(VCPU, pthru_bad_aff)
+@@ -118,8 +119,11 @@
  	/*
  	 * The critical word lives in the magic page. A guest that never
  	 * mapped it cannot be in a critical section, whatever r1 holds.
@@ -84,7 +100,7 @@
  			kvmppc_mmu_switch_segments(vcpu, old_msr,
  						   kvmppc_get_msr(vcpu));
  		else
-@@ -1078,8 +1080,84 @@
+@@ -1078,15 +1080,223 @@
  		u64 msr = kvmppc_get_msr(vcpu);
  
  		kvmppc_set_msr(vcpu, msr & ~MSR_SE);
@@ -151,8 +167,8 @@
  	}
 +	kvmppc_magic_flush(vcpu);
 +	return 0;
-+}
-+
+ }
+ 
 +static int kvmppc_magic_set_range(struct kvm_vcpu *vcpu, int n, u64 val)
 +{
 +	u32 start = val >> 32;
@@ -164,12 +180,161 @@
 +		return -EINVAL;
 +	vcpu->arch.magic_patch[n] = val;
 +	return 0;
- }
++}
++
++/*
++ * Patch on trap. With PATCH set, a supervisor real-mode mfmsr, or an
++ * mfspr or mtspr of SPRG0-3, SRR0/1, DAR or DSISR, that traps inside one
++ * of the host's ranges is rewritten into lwz or stw rX,d(0), where d is
++ * the address of the field in the page. That reaches the page in real
++ * and in translated mode, because the page's effective address is its
++ * physical address. Every path that reads or writes these registers uses
++ * the shared page, so the load or store does what the emulation did. The
++ * guest never stores to the msr field: no replacement writes it.
++ */
++#define KVM_MAGIC_LO(field) \
++	(offsetof(struct kvm_vcpu_arch_shared, field) + sizeof(u32))
++#define KVM_MAGIC_LWZ	0x80000000	/* lwz rD,d(0) */
++#define KVM_MAGIC_STW	0x90000000	/* stw rS,d(0) */
++#define KVM_MAGIC_RX	0x03e00000	/* rD or rS */
++
++static const struct {
++	u32 match;	/* the instruction with rD or rS clear */
++	u32 op;
++	u32 offset;	/* of the 32-bit field in the page */
++} kvmppc_magic_insns[] = {
++	{ 0x7c0000a6, KVM_MAGIC_LWZ, KVM_MAGIC_LO(msr) },	/* mfmsr */
++	{ 0x7c1042a6, KVM_MAGIC_LWZ, KVM_MAGIC_LO(sprg0) },	/* mfsprg0 */
++	{ 0x7c1043a6, KVM_MAGIC_STW, KVM_MAGIC_LO(sprg0) },	/* mtsprg0 */
++	{ 0x7c1142a6, KVM_MAGIC_LWZ, KVM_MAGIC_LO(sprg1) },
++	{ 0x7c1143a6, KVM_MAGIC_STW, KVM_MAGIC_LO(sprg1) },
++	{ 0x7c1242a6, KVM_MAGIC_LWZ, KVM_MAGIC_LO(sprg2) },
++	{ 0x7c1243a6, KVM_MAGIC_STW, KVM_MAGIC_LO(sprg2) },
++	{ 0x7c1342a6, KVM_MAGIC_LWZ, KVM_MAGIC_LO(sprg3) },
++	{ 0x7c1343a6, KVM_MAGIC_STW, KVM_MAGIC_LO(sprg3) },
++	{ 0x7c1a02a6, KVM_MAGIC_LWZ, KVM_MAGIC_LO(srr0) },	/* mfsrr0 */
++	{ 0x7c1a03a6, KVM_MAGIC_STW, KVM_MAGIC_LO(srr0) },	/* mtsrr0 */
++	{ 0x7c1b02a6, KVM_MAGIC_LWZ, KVM_MAGIC_LO(srr1) },
++	{ 0x7c1b03a6, KVM_MAGIC_STW, KVM_MAGIC_LO(srr1) },
++	{ 0x7c1302a6, KVM_MAGIC_LWZ, KVM_MAGIC_LO(dar) },	/* mfdar */
++	{ 0x7c1303a6, KVM_MAGIC_STW, KVM_MAGIC_LO(dar) },	/* mtdar */
++	{ 0x7c1202a6, KVM_MAGIC_LWZ,				/* mfdsisr */
++	  offsetof(struct kvm_vcpu_arch_shared, dsisr) },
++	{ 0x7c1203a6, KVM_MAGIC_STW,				/* mtdsisr */
++	  offsetof(struct kvm_vcpu_arch_shared, dsisr) },
++};
++
++/* The load or store that replaces inst, or 0 if inst is not in the table. */
++static u32 kvmppc_magic_replacement(u32 page, u32 inst)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(kvmppc_magic_insns); i++)
++		if ((inst & ~KVM_MAGIC_RX) == kvmppc_magic_insns[i].match)
++			return kvmppc_magic_insns[i].op | (inst & KVM_MAGIC_RX) |
++			       ((page + kvmppc_magic_insns[i].offset) & 0xffff);
++	return 0;
++}
++
++/* Make an armed page live, before the first patched word can run. */
++static void kvmppc_magic_activate(struct kvm_vcpu *vcpu)
++{
++	vcpu->arch.magic_page_pa = vcpu->arch.magic_host_page;
++	vcpu->arch.magic_page_ea = vcpu->arch.magic_host_page;
++	vcpu->arch.magic_flags |= KVM_PPC_MAGIC_ACTIVE;
++	kvmppc_magic_flush(vcpu);
++}
++
++/*
++ * Called after inst at pc was emulated, with the MSR it trapped with.
++ *
++ * Only supervisor real mode (PR, IR and DR all 0) is patched, where pc is
++ * the guest-physical address of the word. In split real mode (IR = 0,
++ * DR = 1) pc can carry SPLIT_HACK_OFFS, and translated sites would need
++ * the guest's translation, so both keep trapping.
++ *
++ * A word patched here and run later with PR = 1 would no longer trap:
++ * with DR = 0 it would read the page, whose physical override does not
++ * check PR, and with DR = 1 the user mapping. The ranges must hold only
++ * code that runs these instructions in supervisor mode. Mac OS 9's
++ * nanokernel range also holds code that runs with PR = 1, but none of
++ * its table words was seen at PR = 1.
++ */
++static void kvmppc_magic_try_patch(struct kvm_vcpu *vcpu, ulong pc, ulong msr,
++				   u32 inst)
++{
++	struct kvm_vcpu_arch *a = &vcpu->arch;
++	struct kvm_host_map map;
++	__be32 *word;
++	u64 range = 0;
++	u32 new;
++	int i;
++
++	if ((a->magic_flags & (KVM_PPC_MAGIC_ENABLE | KVM_PPC_MAGIC_PATCH)) !=
++	    (KVM_PPC_MAGIC_ENABLE | KVM_PPC_MAGIC_PATCH))
++		return;
++	if (msr & (MSR_PR | MSR_IR | MSR_DR))
++		return;
++	/* Only a word from the table patches, or activates the page. */
++	new = kvmppc_magic_replacement(a->magic_host_page, inst);
++	if (!new)
++		return;
++	for (i = 0; i < ARRAY_SIZE(a->magic_patch); i++) {
++		u32 start = a->magic_patch[i] >> 32;
++		u32 end = a->magic_patch[i] & ~3ULL;
++
++		if (a->magic_patch[i] && pc >= start && pc < end) {
++			range = a->magic_patch[i];
++			break;
++		}
++	}
++	if (!range)
++		return;
++	if (!(a->magic_flags & KVM_PPC_MAGIC_ACTIVE) &&
++	    !(range & KVM_PPC_MAGIC_RANGE_ACTIVATES))
++		return;
++
++	kvm_vcpu_srcu_read_lock(vcpu);
++	if (kvm_vcpu_map(vcpu, pc >> PAGE_SHIFT, &map))
++		goto out;
++	word = map.hva + (pc & ~PAGE_MASK);
++	/* Leave a word that changed since it trapped, as a loader might. */
++	if (be32_to_cpu(*word) == inst) {
++		if (!(a->magic_flags & KVM_PPC_MAGIC_ACTIVE))
++			kvmppc_magic_activate(vcpu);
++		*word = cpu_to_be32(new);
++		flush_icache_range((ulong)word, (ulong)word + sizeof(*word));
++		vcpu->stat.magic_patches++;
++	}
++	kvm_vcpu_unmap(vcpu, &map);
++out:
++	kvm_vcpu_srcu_read_unlock(vcpu);
++}
 +#endif /* CONFIG_PPC_BOOK3S_32 */
- 
++
  static int kvmppc_exit_pr_progint(struct kvm_vcpu *vcpu, unsigned int exit_nr)
  {
-@@ -1548,7 +1626,16 @@
+ 	enum emulation_result er;
+ 	ulong flags;
+ 	ppc_inst_t last_inst;
+ 	int emul, r;
++	/* Emulation moves the PC, and may change the MSR. */
++	ulong __maybe_unused pc = kvmppc_get_pc(vcpu);
++	ulong __maybe_unused msr = kvmppc_get_msr(vcpu);
+ 
+ 	/*
+ 	 * shadow_srr1 only contains valid flags if we came here via a program
+@@ -1122,6 +1332,9 @@
+ 			r = RESUME_GUEST_NV;
+ 		else
+ 			r = RESUME_GUEST;
++#ifdef CONFIG_PPC_BOOK3S_32
++		kvmppc_magic_try_patch(vcpu, pc, msr, ppc_inst_val(last_inst));
++#endif
+ 		break;
+ 	case EMULATE_AGAIN:
+ 		r = RESUME_GUEST;
+@@ -1548,7 +1761,16 @@
  	switch (id) {
  	case KVM_REG_PPC_DEBUG_INST:
  		*val = get_reg_val(id, KVMPPC_INST_SW_BREAKPOINT);
@@ -186,7 +351,7 @@
  	case KVM_REG_PPC_HIOR:
  		*val = get_reg_val(id, to_book3s(vcpu)->hior);
  		break;
-@@ -1658,6 +1745,15 @@
+@@ -1658,6 +1880,15 @@
  		to_book3s(vcpu)->hior = set_reg_val(id, *val);
  		to_book3s(vcpu)->hior_explicit = true;
  		break;

@@ -139,7 +139,8 @@ powerpc-linux-gnu-gcc -Wall -O2 -static -s /src/platform/powerpc/classic/kvm-smo
 printf '%s\n' 'dir /dev 755 0 0' 'nod /dev/console 600 0 0 c 5 1' \
     "file /init $out/probe/init 755 0 0" >probe.list
 /work/linux-6.18.68/usr/gen_init_cpio probe.list | gzip -1 >probe.gz
-timeout 300 /work/build-arm/qemu-system-ppc -L "$lab/classic" \
+# With the magic page cases the probe took 283 s on a busy M1 (228 s without).
+timeout 600 /work/build-arm/qemu-system-ppc -L "$lab/classic" \
     -M mac99,via=pmu -cpu G4 -m 256 -kernel vmlinux -initrd probe.gz \
     -append console=ttyS0,38400 -nic none -display none -serial stdio -monitor none \
     >probe.log 2>&1

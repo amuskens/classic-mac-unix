@@ -546,8 +546,12 @@ static int guest(const char *name, const uint32_t *code, size_t words,
     " mfspr 14," #spr "\n li 9," #id "\n cmpw 14," #reg "\n bne .Lx_fail\n"
 #define MMIO_WORD 0x4d4d494fu /* "MMIO" */
 extern const uint32_t magic_guest[], magic_guest_sc[], magic_guest_end[];
+extern const uint32_t patch_body[], patch_body_end[], user_site[], fp_site[], fp_site_end[];
+extern const uint32_t bnd_a[], bnd_start[], bnd_d[], bnd_e[], bnd_p[], bnd_end[], poff_site[];
 __asm__(
     "	.pushsection .text\n	.balign 4\n	.globl magic_guest, magic_guest_sc, magic_guest_end\n"
+    "	.globl patch_body, patch_body_end, user_site, fp_site, fp_site_end\n"
+    "	.globl bnd_a, bnd_start, bnd_d, bnd_e, bnd_p, bnd_end, poff_site\n"
     "magic_guest:\n"
     "	li 5,2\n mtspr 529,5\n li 5,3\n mtspr 528,5\n"   /* IBAT0 128 KB */
     "	li 5,2\n mtspr 537,5\n li 5,0xf\n mtspr 536,5\n" /* DBAT0 512 KB */
@@ -558,6 +562,10 @@ __asm__(
     "	cmpwi 4,1\n beq .Lx_match\n cmpwi 4,12\n beq .Lx_match\n"
     "	cmpwi 4,13\n beq .Lx_bat\n cmpwi 4,7\n beq .Lx_off\n"
     "	cmpwi 4,8\n beq .Lx_hc\n cmpwi 4,14\n beq .Lx_hc\n"
+    "	cmpwi 4,3\n beq .Lx_patch\n cmpwi 4,4\n beq .Lx_user\n"
+    "	cmpwi 4,5\n beq .Lx_bounds\n cmpwi 4,15\n beq .Lx_noact\n"
+    "	cmpwi 4,6\n beq .Lx_armed\n cmpwi 4,10\n beq .Lx_changed\n"
+    "	cmpwi 4,16\n beq .Lx_fp\n cmpwi 4,17\n beq .Lx_poff\n"
     "	li 9,0\n b .Lx_fail\n"
     /*
      * Values set through trapped mtspr read back through the page in real
@@ -630,6 +638,121 @@ __asm__(
     "	lis 6,3\n lwz 14,0x24(6)\n li 9,85\n cmpw 14,5\n bne .Lx_fail\n"
     "	lwz 14," MP(0x24) "(0)\n" MEXPECT(14, 0x4d4d494f, 86)
     "	b .Lx_pass\n"
+    /*
+     * Patch on trap: every row of the table, with r0 and r31 among the
+     * registers, in a loop that checks each value and a running sum.
+     */
+    ".Lx_patch:\n"
+    "	lis 24,0x1234\n ori 24,24,0x5670\n li 28,0\n li 29,0\n"
+    ".Lxp_loop:\n"
+    "	addi 24,24,1\n mr 0,24\n addi 31,24,0x100\n addi 5,24,0x200\n addi 6,24,0x300\n"
+    "	addi 7,24,0x400\n addi 8,24,0x500\n addi 10,24,0x600\n addi 11,24,0x700\n"
+    "patch_body:\n"
+    "	mtspr 272,0\n mtspr 273,31\n mtspr 274,5\n mtspr 275,6\n"
+    "	mtspr 26,7\n mtspr 27,8\n mtspr 19,10\n mtspr 18,11\n"
+    "	mfspr 12,272\n mfspr 13,273\n mfspr 14,274\n mfspr 15,275\n"
+    "	mfspr 16,26\n mfspr 17,27\n mfspr 18,19\n mfspr 0,18\n mfmsr 19\n"
+    "patch_body_end:\n"
+    "	li 9,31\n cmpw 12,24\n bne .Lx_fail\n li 9,32\n cmpw 13,31\n bne .Lx_fail\n"
+    "	li 9,33\n cmpw 14,5\n bne .Lx_fail\n li 9,34\n cmpw 15,6\n bne .Lx_fail\n"
+    "	li 9,35\n cmpw 16,7\n bne .Lx_fail\n li 9,36\n cmpw 17,8\n bne .Lx_fail\n"
+    "	li 9,37\n cmpw 18,10\n bne .Lx_fail\n li 9,38\n cmpw 0,11\n bne .Lx_fail\n"
+    "	li 9,39\n cmpw 19,22\n bne .Lx_fail\n"
+    "	add 28,28,12\n add 28,28,13\n add 28,28,14\n add 28,28,15\n add 28,28,16\n"
+    "	add 28,28,17\n add 28,28,18\n add 28,28,0\n add 28,28,19\n"
+    "	add 29,29,24\n add 29,29,31\n add 29,29,5\n add 29,29,6\n add 29,29,7\n"
+    "	add 29,29,8\n add 29,29,10\n add 29,29,11\n add 29,29,22\n"
+    "	li 9,40\n cmpw 28,29\n bne .Lx_fail\n"
+    "	bdnz .Lxp_loop\n b .Lx_pass\n"
+    /*
+     * User mode: a load of the page's address through the guest PTE gets
+     * RAM, and a table word in an allowed range takes the program check.
+     */
+    ".Lx_user:\n"
+    USER(.Lxu_load, .Lxu_back)
+    ".Lxu_load:\n"
+    "	lwz 7," MP(0x24) "(0)\n li 0,0\n sc\n"
+    ".Lxu_back:\n"
+    "	mtmsr 22\n" MEXPECT(7, 0x5e5e0024, 51)
+    USER(user_site, .Lxu_fail)
+    "user_site:\n"
+    "	mfspr 3,272\n li 0,0\n sc\n"
+    ".Lxu_fail:\n"
+    "	li 9,52\n b .Lx_fail\n"
+    /*
+     * Sites just outside the range, and inside it with IR = 1 and in split
+     * real mode (IR = 0, DR = 1), keep trapping.
+     */
+    ".Lx_bounds:\n"
+    "	bl bnd_a\n bl bnd_end\n"
+    "	mtmsr 20\n bl bnd_d\n mtmsr 22\n"
+    "	mtmsr 23\n bl bnd_e\n mtmsr 22\n"
+    "	bdnz .Lx_bounds\n b .Lx_pass\n"
+    /* A trap in a range without ACTIVATES leaves an armed page off. */
+    ".Lx_noact:\n"
+    "	lis 5,0x1111\n ori 5,5,15\n mtspr 272,5\n"
+    "	bl bnd_a\n"
+    "	lwz 14," MP(0x24) "(0)\n" MEXPECT(14, 0x4d4d494f, 151)
+    "	b .Lx_pass\n"
+    /*
+     * An armed page is not there until a table word traps in an activating
+     * range. mfpvr there traps too, but does not activate it.
+     */
+    ".Lx_armed:\n"
+    "	lis 5,0x1111\n ori 5,5,6\n mtspr 272,5\n"
+    "	lwz 14," MP(0x24) "(0)\n" MEXPECT(14, 0x4d4d494f, 61)
+    "	bl bnd_p\n"
+    "	lwz 14," MP(0x24) "(0)\n" MEXPECT(14, 0x4d4d494f, 62)
+    "	bl bnd_start\n"
+    "	lwz 14," MP(0x24) "(0)\n li 9,63\n cmpw 14,5\n bne .Lx_fail\n"
+    "	b .Lx_pass\n"
+    /*
+     * With the page at 0x7000, code run from it is not the word in RAM
+     * behind it. The word that trapped is mfsprg r3,0 and the RAM word is
+     * mfsprg r4,0, so the RAM word must stay.
+     */
+    ".Lx_changed:\n"
+    "	lis 5,0x1111\n ori 5,5,10\n mtspr 272,5\n"
+    "	lis 6,0x7c70\n ori 6,6,0x42a6\n stw 6,0x7800(0)\n"
+    "	lis 6,0x4e80\n ori 6,6,0x20\n stw 6,0x7804(0)\n"
+    "	li 6,0x7800\n dcbst 0,6\n sync\n icbi 0,6\n isync\n"
+    ".Lxc_loop:\n"
+    "	li 3,0\n li 6,0x7800\n mtlr 6\n blrl\n"
+    "	li 9,101\n cmpw 3,5\n bne .Lx_fail\n"
+    "	bdnz .Lxc_loop\n b .Lx_pass\n"
+    /* The patched mfmsr matches the trapped one with the FPU in use. */
+    ".Lx_fp:\n"
+    "	ori 6,22,0x2000\n mtmsr 6\n fmr 1,1\n"
+    ".Lxf_loop:\n"
+    "	mfmsr 14\n"
+    "fp_site:\n"
+    "	mfmsr 15\n"
+    "fp_site_end:\n"
+    "	li 9,161\n cmpw 14,15\n bne .Lx_fail\n"
+    "	li 6,0x3000\n li 9,162\n cmpw 15,6\n bne .Lx_fail\n"
+    "	fadd 1,1,1\n bdnz .Lxf_loop\n b .Lx_pass\n"
+    /* A patched load reaches no page once the host turns it off. */
+    ".Lx_poff:\n"
+    "	lis 5,0x1111\n ori 5,5,17\n mtspr 272,5\n"
+    "	bl poff_site\n li 9,171\n cmpw 3,5\n bne .Lx_fail\n"
+    "	bl poff_site\n li 9,172\n cmpw 3,5\n bne .Lx_fail\n"
+    "	li 7,7\n bl .Lx_sync\n"
+    "	bl poff_site\n" MEXPECT(3, 0x4d4d494f, 173)
+    "	b .Lx_pass\n"
+    "bnd_a:\n"
+    "	mfspr 3,272\n"
+    "bnd_start:\n"
+    "	mfspr 3,273\n blr\n"
+    "bnd_d:\n"
+    "	mfspr 3,274\n blr\n"
+    "bnd_e:\n"
+    "	mfspr 3,275\n blr\n"
+    "bnd_p:\n"
+    "	mfspr 3,287\n blr\n"
+    "bnd_end:\n"
+    "	mfspr 3,26\n blr\n"
+    "poff_site:\n"
+    "	mfspr 3,272\n blr\n"
     ".Lx_sync:\n"
     "	lis 15,0x10\n stw 7,4(15)\n blr\n"
     ".Lx_pass:\n"
@@ -956,6 +1079,153 @@ static int magic_interface(void)
     return rc;
 }
 
+/* Words in guest RAM against what they must be. */
+static int words(struct mvm *m, const uint32_t *label, const uint32_t *expect, size_t n,
+                 const char *what)
+{
+    int rc = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t got = m->ram[(at(label) + 4 * i) / 4];
+        if (got != expect[i]) {
+            printf("  %s: word %#x is %#x, expected %#x\n", what, (unsigned)(at(label) + 4 * i),
+                   (unsigned)got, (unsigned)expect[i]);
+            rc = 1;
+        }
+    }
+    return rc;
+}
+
+static int set_range(struct mvm *m, int n, uint32_t start, uint32_t end, int activates)
+{
+    return set_reg(m->cpu, KVM_REG_PPC_MAGIC_PATCH(n),
+                   (uint64_t)start << 32 | end | (activates ? MAGIC_ACTIVATES : 0)) < 0;
+}
+
+#define ARMED (MAGIC_PAGE | MAGIC_ENABLE | MAGIC_PATCH)
+
+/* Test 3, with PATCH, and test 18, the same loop without it for comparison. */
+static int magic_patch(int test, uint32_t n, uint64_t *stats)
+{
+    /* The 17 words of patch_body as lwz and stw from the page at 0xffffc000. */
+    static const uint32_t patched[] = {
+        0x9000c024, 0x93e0c02c, 0x90a0c034, 0x90c0c03c, 0x90e0c044, 0x9100c04c,
+        0x9140c054, 0x9160c060, 0x8180c024, 0x81a0c02c, 0x81c0c034, 0x81e0c03c,
+        0x8200c044, 0x8220c04c, 0x8240c054, 0x8000c060, 0x8260c05c
+    };
+    struct mvm m;
+    uint64_t page = test == 3 ? ARMED : MAGIC_PAGE | MAGIC_ENABLE, value = 0;
+    int rc = mvm_open(&m, 3, n) || set_range(&m, 0, at(patch_body), at(patch_body_end), 1) ||
+             set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, page) < 0;
+    if (!rc) rc = mvm_go(&m, NULL) || mvm_expect(&m, 0x600d0003) || mvm_stats(&m, stats) ||
+                  magic_get(&m, &value) || need(m.mmio_reads == 0, "a page load reached user space");
+    if (!rc && test == 3)
+        rc = need(value == (page | MAGIC_ACTIVE), "the page is not active") ||
+             words(&m, patch_body, patched, COUNT(patched), "patched loop") ||
+             need(stats[4] == COUNT(patched), "magic_patches is not 17");
+    if (!rc && test != 3)
+        rc = need(value == page, "the page changed") ||
+             words(&m, patch_body, patch_body, COUNT(patched), "loop without PATCH");
+    mvm_close(&m);
+    return rc;
+}
+
+/* Test 4: page active and patching, a guest PTE for the page's address. */
+static int magic_user(int test, uint32_t n, uint64_t *stats)
+{
+    struct mvm m;
+    int rc = mvm_open(&m, test, n);
+    if (!rc) map_page(m.ram, 0x10f, MAGIC_PAGE, 0x3c000);
+    rc = rc || set_range(&m, 0, at(user_site), at(user_site) + 4, 1) ||
+         set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, ARMED | MAGIC_ACTIVE) < 0 ||
+         mvm_go(&m, NULL) || mvm_expect(&m, 0x700) || mvm_stats(&m, stats) ||
+         words(&m, user_site, user_site, 1, "user mode site") ||
+         need(stats[4] == 0, "something was patched");
+    mvm_close(&m);
+    return rc;
+}
+
+/* Tests 5 (bounds, IR = 1, split real mode), 15 (no ACTIVATES) and 6 (armed). */
+static int magic_bounds(int test, uint32_t n, uint64_t *stats)
+{
+    struct mvm m;
+    uint64_t value = 0;
+    uint32_t b = 0x8060c02c; /* bnd_start: mfsprg r3,1 as lwz r3,sprg1 */
+    int rc = mvm_open(&m, test, n) ||
+             set_range(&m, 0, at(bnd_start), at(bnd_end), test != 15) ||
+             set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, ARMED) < 0;
+    if (!rc && test == 5) {
+        /*
+         * Split real mode runs bnd_e at pc | 0xfb000000. Map RAM there too and
+         * allow that range, so that a kernel that took the PC for the
+         * physical address would patch the word.
+         */
+        struct kvm_userspace_memory_region alias = {
+            .slot = 1, .guest_phys_addr = 0xfb000000, .memory_size = MAGIC_RAM,
+            .userspace_addr = (uintptr_t)m.ram
+        };
+        rc = ioctl(m.vm, KVM_SET_USER_MEMORY_REGION, &alias) < 0 ||
+             set_range(&m, 1, 0xfb000000 | at(bnd_start), 0xfb000000 | at(bnd_end), 1);
+    }
+    if (!rc) rc = mvm_go(&m, NULL) || mvm_expect(&m, 0x600d0000 | test) ||
+                  mvm_stats(&m, stats) || magic_get(&m, &value);
+    if (rc) goto out;
+    rc = words(&m, bnd_a, bnd_a, 1, "START - 4") || words(&m, bnd_end, bnd_end, 1, "END") ||
+         words(&m, bnd_d, bnd_d, 1, "IR = 1 site") || words(&m, bnd_e, bnd_e, 1, "split real site") ||
+         words(&m, bnd_p, bnd_p, 1, "mfpvr site");
+    if (test == 15)
+        rc |= need(value == ARMED, "the page is active") ||
+              words(&m, bnd_start, bnd_start, 1, "range without ACTIVATES") ||
+              need(stats[4] == 0, "something was patched") ||
+              need(m.mmio_reads == 1, "the armed page caught a load");
+    else
+        rc |= need(value == (ARMED | MAGIC_ACTIVE), "the page is not active") ||
+              words(&m, bnd_start, &b, 1, "site in the range") ||
+              need(stats[4] == 1, "magic_patches is not 1") ||
+              need(m.mmio_reads == (test == 6 ? 2u : 0u), "wrong loads reached user space");
+out:
+    mvm_close(&m);
+    return rc;
+}
+
+/* Test 10: the page at 0x7000, over RAM that holds a different word. */
+static int magic_changed(int test, uint32_t n, uint64_t *stats)
+{
+    struct mvm m;
+    static const uint32_t ram_word = 0x7c9042a6; /* mfsprg r4,0 */
+    int rc = mvm_open(&m, test, n);
+    if (!rc) {
+        m.ram[0x7800 / 4] = ram_word;
+        __builtin___clear_cache((char *)m.ram + 0x7800, (char *)m.ram + 0x7804);
+    }
+    rc = rc || set_range(&m, 0, 0x7000, 0x8000, 1) ||
+         set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, 0x7000 | MAGIC_ENABLE | MAGIC_ACTIVE | MAGIC_PATCH) < 0 ||
+         mvm_go(&m, NULL) || mvm_expect(&m, 0x600d0000 | test) || mvm_stats(&m, stats) ||
+         need(m.ram[0x7800 / 4] == ram_word, "the RAM word was patched") ||
+         need(stats[4] == 0, "something was patched");
+    mvm_close(&m);
+    return rc;
+}
+
+/* Tests 16 (lazy FP) and 17 (off after patching), each with one site. */
+static int magic_site(int test, uint32_t n, uint64_t *stats)
+{
+    struct mvm m;
+    uint64_t value = 1;
+    const uint32_t *site = test == 16 ? fp_site : poff_site;
+    uint32_t patched = test == 16 ? 0x81e0c05c : 0x8060c024;
+    int rc = mvm_open(&m, test, n) || set_range(&m, 0, at(site), at(site) + 4, 1) ||
+             set_reg(m.cpu, KVM_REG_PPC_MAGIC_PAGE, ARMED) < 0 ||
+             mvm_go(&m, sync_off) || mvm_expect(&m, 0x600d0000 | test) ||
+             mvm_stats(&m, stats) || magic_get(&m, &value) ||
+             words(&m, site, &patched, 1, "site") ||
+             need(stats[4] == 1, "magic_patches is not 1");
+    if (!rc && test == 17)
+        rc = need(value == 0, "the page is still set") ||
+             need(m.mmio_reads == 1, "the patched load after the page was off did not reach user space");
+    mvm_close(&m);
+    return rc;
+}
+
 /* mmu_test 1 with the page set must keep the shadow segments of each mode. */
 static int magic_modes(void)
 {
@@ -993,6 +1263,15 @@ static int test_magic(void)
     rc |= magic_case("map hypercall refused", magic_hypercall, 8, 0, -1, 0);
     rc |= magic_case("map hypercall without a host page", magic_hypercall, 14, 0, -1, 0);
     rc |= magic_modes();
+    rc |= magic_case("patch on trap", magic_patch, 3, 1, 1, 0.0);
+    rc |= magic_case("the same loop without PATCH", magic_patch, 18, 1, -1, 0);
+    rc |= magic_case("user mode is not patched", magic_user, 4, 0, -1, 0);
+    rc |= magic_case("allow list bounds and translated sites", magic_bounds, 5, 1, 1, 8.0);
+    rc |= magic_case("a range without ACTIVATES", magic_bounds, 15, 0, -1, 0);
+    rc |= magic_case("armed page is out of the way", magic_bounds, 6, 0, -1, 0);
+    rc |= magic_case("changed word is not patched", magic_changed, 10, 1, -1, 0);
+    rc |= magic_case("patched mfmsr with the FPU in use", magic_site, 16, 1, 1, 1.0);
+    rc |= magic_case("turning a patched page off", magic_site, 17, 0, -1, 0);
     return rc;
 }
 
