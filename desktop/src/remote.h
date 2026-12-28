@@ -63,10 +63,8 @@ static void remote_strip(void)
 		int pos = rf.y*screen.w + rf.x;
 		uint8_t pixel = screen.pix[rf.y*screen.stride+rf.x];
 		uint32_t v = rf.lut[pixel];
-		if (wm_rgb && pixel == WM_DIRECT && wm_rgb[pos]) {
-			uint32_t c = wm_rgb[pos];
-			v = remote_pixel((uint8_t[]){c>>16,c>>8,c});
-		}
+		uint32_t c = pixel == WM_DIRECT ? wm_direct_rgb(pos) : 0;
+		if (c) v = remote_pixel((uint8_t[]){c>>16,c>>8,c});
 		for (int k = 0; k < rf.bytes; k++)
 			rf.out[rf.size++] = v >> (8*(rf.be ? rf.bytes-1-k : k));
 		if (++rf.x == rf.frame.x1) {
