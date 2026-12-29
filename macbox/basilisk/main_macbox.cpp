@@ -247,6 +247,8 @@ extern bool DeskQuietTarget(void);
 extern bool DeskDocumentTargetFront(void);
 extern bool DeskIdleContext(void);
 extern void DeskBusy(void);
+#include "../../desktop/src/deskproto.h"	// (DESK_LS_*, for DeskLaunchProgress)
+extern void DeskLaunchProgress(int stage, uint32 done, uint32 total);
 extern void DeskIdleAgain(void);
 static void note_idle_point(void);
 extern unsigned MacboxIdlePeriods(unsigned maximum, int32 period);
@@ -350,6 +352,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	}
 	EmulOp((uint16)opcode, r);
 	if ((uint16)opcode == M68K_EMUL_OP_INSTALL_DRIVERS) {
+		DeskLaunchProgress(DESK_LS_BOOT, DESK_BOOT_ROM, DESK_BOOT_STEPS);	// the ROM is done
 		PtyInstallDriver();
 		RtbInstallDriver();				// Remote Toolbox
 		PrintInstallDriver();			// PDF Printer bridge

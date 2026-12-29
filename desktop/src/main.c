@@ -33,6 +33,8 @@ int desk_preview_main(int argc, char **argv);
 int desk_web_main(int argc, char **argv);
 int console_font_main(int argc, char **argv);
 int deskindex_main(int argc, char **argv);
+int launch_progress_main(int argc, char **argv);
+void launch_copy_progress(void);
 
 int main(int argc, char **argv)
 {
@@ -50,6 +52,7 @@ int main(int argc, char **argv)
 	if (!strcmp(name, "netmount") && argc == 1) return netmount_main();
 	if (!strcmp(name, "stage-app") || !strcmp(name, "stage-folder")) {
 		if (argc != 3) return 1;
+		if (!strcmp(name, "stage-folder")) launch_copy_progress();
 		if (!find_stage(argv[1], argv[2], !strcmp(name, "stage-folder"))) return 0;
 		if (errno == EFBIG && !strcmp(name, "stage-folder"))
 			fprintf(stderr, "The application and its files exceed the %d MiB staging limit.\n", FIND_STAGE_MIB);
@@ -71,6 +74,7 @@ int main(int argc, char **argv)
 			                "a read-only HFS volume or its blessed System Folder.\n");
 		return 1;
 	}
+	if (!strcmp(name, "launch-progress")) return launch_progress_main(argc, argv);
 	if (!strcmp(name, "install-catalog")) return argc == 2 ? mac_install_catalog(argv[1]) : 1;
 	if (!strcmp(name, "install-icons")) return argc == 2 ? mac_install_icons(argv[1]) : 1;
 	if (!strcmp(name, "app-size")) return argc == 2 ? mac_app_size(argv[1]) : 1;

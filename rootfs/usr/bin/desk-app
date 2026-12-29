@@ -38,7 +38,8 @@ if [ "$route" = main ]; then
     else
         target=$(awk '$1 == "startupapp" {print $2; exit}' "/etc/macbox/apps/$app")
     fi
-    if out=$(desk-main "$target" 2>&1); then exit 0; fi
+    if out=$(desk-main "$target" 2>&1); then desk launch-progress end 2>/dev/null; exit 0; fi
+    desk launch-progress fail 2>/dev/null
     printf '%s\n' "$out" | desktext -t "$app" -w 420 -h 140 /proc/self/fd/0
     exit 1
 fi
@@ -68,8 +69,13 @@ if [ -n "$doc" ]; then
     esac
     set -- "$@" --open "$rel"
 fi
+# The Opening dialog (docs/desktop.md): the Mac reports its own stages.
+desk launch-progress start 2>/dev/null
 out=$(doas -n /usr/sbin/macbox-app "$@" 2>&1)
 rc=$?
+# Ended: a dialog still up has nothing more to wait for. The alert below
+# says why, if anything went wrong.
+desk launch-progress end 2>/dev/null
 # Lines that begin "ID: | " are the Mac's own output (Mac code can print
 # anything): they never decide what is shown, and never make the message
 lines=$(printf '%s\n' "$out" | sed 's/^macbox-app: //')

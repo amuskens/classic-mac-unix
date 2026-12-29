@@ -99,6 +99,8 @@ int find_name_ok(const char *name);
 extern char find_trashed[FIND_PATH];
 /* Called after every block a copy writes. Nonzero cancels (ECANCELED). */
 extern int (*find_progress)(long long bytes);
+/* find_stage: the bytes it expects to copy, when find_progress is set */
+extern unsigned long long find_stage_bytes;
 
 /* finder_ops.c */
 int find_name_cmp(const char *a, const char *b);

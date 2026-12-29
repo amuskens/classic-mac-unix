@@ -84,6 +84,8 @@ void wm_set_dock_mode(int mode)
 {
 	if (mode < DOCK_ALWAYS || mode > DOCK_OFF) return;
 	int was_off = autohide == DOCK_OFF;
+	/* The Opening dialog sits above the Dock's place, or lower without one. */
+	if (wm_screen && was_off != (mode == DOCK_OFF)) paint(launch_rect());
 	autohide = mode;
 	if (mode == DOCK_WINDOWS || mode == DOCK_OVERLAP) last_hiding = mode;
 	if (!wm_screen) return;
@@ -91,7 +93,6 @@ void wm_set_dock_mode(int mode)
 	sliding = slide_hiding = dock_slide = 0;
 	dock_refresh_hover();
 	paint(dock_area());
-	/* A launch in progress moves between the Dock and the dialog. */
 	if (was_off != (mode == DOCK_OFF)) paint(launch_rect());
 	update_cursor_visibility();
 }

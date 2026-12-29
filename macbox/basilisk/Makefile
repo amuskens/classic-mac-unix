@@ -87,7 +87,7 @@ $(OBJ)/fast_tp.o $(OBJ)/main_macbox.o: fast_tp.h
 $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(LOCAL:%=$(OBJ)/%.o): snapshot.h snapshot_format.h $(B)/include/video.h
 
 # desktop window mode (docs/desktop.md)
-$(OBJ)/audio_macbox.o $(OBJ)/video_desk.o: ../../desktop/src/deskproto.h
+$(OBJ)/audio_macbox.o $(OBJ)/video_desk.o $(OBJ)/main_macbox.o $(OBJ)/appmac_macbox.o $(OBJ)/snapshot_macbox.o: ../../desktop/src/deskproto.h
 $(OBJ)/video_shadow.o: video_shadow.h shadow_expand.h ../../desktop/src/sync_row.h
 $(OBJ)/video_desk.o $(OBJ)/video_fbdev.o: video_shadow.h
 $(OBJ)/video_fbdev.o $(OBJ)/sandbox_macbox.o: fb_map.h

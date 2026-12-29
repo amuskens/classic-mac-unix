@@ -118,6 +118,7 @@ run() {
                     if [ -n "$ready" ]; then rm -f "$ready"; fi
                 }
                 trap cleanup_stage EXIT
+                # (it reports its bytes to the Opening dialog)
                 desk stage-folder "$file" "$stage/$folder"
                 ready=$(mktemp)
                 file=$stage/$folder/$name
@@ -143,6 +144,10 @@ set +e
 ( set -e; run "$@" ) > "$log" 2>&1
 rc=$?
 if [ "$rc" != 0 ]; then
-    { echo "Could not open ${2##*/}."; tail -5 "$log"; } | desktext -t "Finder" -w 420 -h 120 /proc/self/fd/0
+    # The Opening dialog (docs/desktop.md) says it when it is still up;
+    # else, or with no dialog, a note does.
+    if ! desk launch-progress fail "$(tail -n 1 "$log" | cut -c1-79)" 2>/dev/null; then
+        { echo "Could not open ${2##*/}."; tail -5 "$log"; } | desktext -t "Finder" -w 420 -h 120 /proc/self/fd/0
+    fi
 fi
 exit "$rc"
