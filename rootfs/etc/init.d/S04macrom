@@ -13,7 +13,7 @@
 # a read-only descriptor for the volume, never a kernel mount), checks the
 # ROM's checksum and class, and installs classes A to C root-owned, 0444.
 # The outcome is in /run/copland/rom (state=installed, unusable, damaged,
-# absent, untrusted or error); the desktop words its "Mac OS cannot start"
+# absent, untrusted or error); the desktop words its "The Bluebox cannot start"
 # note from it. Nothing is done once a ROM is installed, or on a boot whose
 # command line rcS does not trust. Never stops the boot.
 #

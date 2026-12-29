@@ -249,7 +249,7 @@ int main(int argc, char **argv)
 	      "kept while off: %s", c[row].items[c[row].value]);
 	edit.shared = 1;
 	n = controls(c);
-	CHECK(c[row].flags & UI_DISABLED, "the main Mac's apps have no scanner of their own");
+	CHECK(c[row].flags & UI_DISABLED, "the Bluebox's apps have no scanner of their own");
 	edit.shared = 0;
 	click(16 + 57, 223 + SCANNER_ROW + 12);	/* Use Defaults */
 	CHECK(!scanner_addr[0], "Use Defaults chooses None");

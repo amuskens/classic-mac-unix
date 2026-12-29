@@ -18,7 +18,7 @@ of each kind; emulated time, `out/snow-bench/quiet-front-impl/`):
 | branch | 0.038, 0.039, 0.039 | 0.046, 0.047, 0.046 | 6.1% |
 
 The bench image needs one change on main since #72: S05machine gives a
-machine with 12 MB of MemTotal no console Mac, and the 16 MB SE/30 has
+machine with 12 MB of MemTotal no Bluebox, and the 16 MB SE/30 has
 12.1 MB. Every image above had that cap moved to 11 MB.
 
 From the earlier Quadra runs, desk took 126 to 134 jiffies of a CPU test

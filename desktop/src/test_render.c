@@ -1187,7 +1187,7 @@ static void test_force_quit(const char *dir, uint32_t *clock)
 	const int chord = DESK_MOD_ALT | DESK_MOD_META;
 	uint8_t buf[160*90];
 	memset(buf, C_WHITE, sizeof buf);
-	Win *console = wm_create(160, 90, 60, 75, "Mac OS", DESK_WF_RAW | DESK_WF_NOCLOSE,
+	Win *console = wm_create(160, 90, 60, 75, "Bluebox", DESK_WF_RAW | DESK_WF_NOCLOSE,
 	                         buf, 160, (struct Client *)12, WK_CLIENT);
 	Win *folder = wm_create(160, 90, 100, 110, "Home", DESK_WF_FINDER,
 	                        buf, 160, (struct Client *)13, WK_CLIENT);
@@ -1198,7 +1198,7 @@ static void test_force_quit(const char *dir, uint32_t *clock)
 	wm_key(28, 1, 0, 0, ++t);
 	wm_key(28, 1, 0, 0, ++t);
 	CHECK(!force_count && count_ev(dialog, DESK_EV_KEY, 28, 1) == 1,
-	      "empty Force Quit protects Finder dialogs, console Mac and snapshot jobs");
+	      "empty Force Quit protects Finder dialogs, Bluebox and snapshot jobs");
 	wm_key(28, 0, 0, 0, ++t);
 	Win *editor = wm_create(160, 90, 271, 126, "Editor", 0, buf, 160, (struct Client *)15, WK_CLIENT);
 	Win *second = wm_create(160, 90, 320, 175, "Second Window", 0, buf, 160, editor->cl, WK_CLIENT);
@@ -2351,7 +2351,7 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	CHECK(system->content.x0 == 80 && system->content.y0 == 80,
 	      "a smaller full-system Mac returns to a centered frame");
 	wm_destroy(system);
-	Win *mac = wm_create(320,210,140,130,"Mac OS",raw,guest,800,NULL,WK_CLIENT);
+	Win *mac = wm_create(320,210,140,130,"Bluebox",raw,guest,800,NULL,WK_CLIENT);
 	Rect saved = mac->content;
 	int x = saved.x0+28, y = saved.y0-11;
 	nev = 0;
@@ -3012,7 +3012,7 @@ int main(int argc, char **argv)
 	check_consistent("after native Quit");
 	int MW = 320, MH = 240;
 	uint8_t *mbuf = calloc(MW, MH);
-	Win *mac = wm_create(MW, MH, 420, 200, "Mac OS", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE,
+	Win *mac = wm_create(MW, MH, 420, 200, "Bluebox", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE,
 			     mbuf, MW, NULL, WK_CLIENT);
 	CHECK(wm_front() == mac, "new window is in front");
 	/* the "Mac" draws: gray desktop and a menu bar, inverted palette order */

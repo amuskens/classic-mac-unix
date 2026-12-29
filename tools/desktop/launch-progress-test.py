@@ -4,7 +4,7 @@
   python3 tools/desktop/launch-progress-test.py [--out out/launch-progress-qemu]
       [--kernel out/vmlinux] [--initrd out/initramfs.cpio.gz]
 
-Boots `desktop macbox rootshell` on a q800 (muted) with the console Mac's
+Boots `desktop macbox rootshell` on a q800 (muted) with the Bluebox's
 disk and the app base disk (as tools/appmacs/desktop-test.py), pins the
 SimpleText profile first in the Dock and restarts the Finder, then:
 

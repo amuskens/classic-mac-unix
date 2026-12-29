@@ -381,7 +381,7 @@ static Menu menus[] = {
 	{ NULL, { { "About This Computer...", CMD_ABOUT, 1 }, { "-", 0, 0 },
 		  { "Control Panels", CMD_CONTROLS, 1 }, { "-", 0, 0 },
 		  { "Terminal", CMD_TERMINAL, 1 }, { "Expedition", CMD_BROWSER, 1 }, { "Clock", CMD_CLOCK, 1 },
-		  { "Read Me", CMD_README, 1 }, { "Mac OS", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 10 },
+		  { "Read Me", CMD_README, 1 }, { "Bluebox", CMD_MACOS, 1 }, { "System Profiler...", CMD_PROFILER, 1 } }, 10 },
 	{ "File", { { "Close Window", CMD_CLOSE, 1 }, { "-", 0, 0 }, { "Quit", CMD_QUIT, 1 } }, 3 },
 	{ "Edit", { { "Undo", F_UNDO, 0 }, { "-", 0, 0 },
 		    { "Cut", F_CUT, 0 }, { "Copy", F_COPY, 0 }, { "Paste", F_PASTE, 0 },
@@ -2604,7 +2604,7 @@ static void menu_close(void)
 }
 
 /* The order of the Application menu and of Command-Tab: the Macs (raw
- * windows: the console Mac, macbox-run's Macs, app Macs, titled with the
+ * windows: the Bluebox, macbox-run's Macs, app Macs, titled with the
  * instance's or the application's name) first, then the desktop's other
  * windows; each group in the order the windows were opened. Unlike the
  * front-to-back order this does not change when a window comes forward,
@@ -2862,7 +2862,7 @@ static void apple_menu(void)
 	static const MenuItem tail[] = {
 		{"-", 0, 0}, {"Terminal", CMD_TERMINAL, 1}, {"Expedition", CMD_BROWSER, 1}, {"Clock", CMD_CLOCK, 1},
 		{"Read Me", CMD_README, 1},
-		{"Mac OS", CMD_MACOS, 1}, {"System Profiler...", CMD_PROFILER, 1}};
+		{"Bluebox", CMD_MACOS, 1}, {"System Profiler...", CMD_PROFILER, 1}};
 	Menu *m = &menus[0];
 	int n = 0;
 	/* "About Expedition..." first, as a Mac has the front application's */

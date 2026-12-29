@@ -103,7 +103,7 @@ class Qemu:
         return until_prompt()
 
     def shot(self, name):
-        """Screenshot of QEMU's frame buffer (the console Mac's screen)."""
+        """Screenshot of QEMU's frame buffer (the Bluebox's screen)."""
         p = f"{self.out}/{name}"
         self.monitor(f"screendump {p}.ppm")
         time.sleep(1)

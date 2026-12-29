@@ -387,7 +387,7 @@ a Mac that is not one of the three. Its steps:
    (measured: 12 MB in QEMU gives 7856 KB, 20 MB gives 15964 KB, a 16 MB
    SE/30 in Snow 12392 KB).
 
-   | MemTotal | For example | Tier | Console Mac | App Macs | Macs at once | Finder indexer | Swap file | `COPLAND_IDLE_PREPARE` |
+   | MemTotal | For example | Tier | Bluebox | App Macs | Macs at once | Finder indexer | Swap file | `COPLAND_IDLE_PREPARE` |
    |---|---|---|---|---|---|---|---|---|
    | up to 12 MB | the 12 MB Duo (about 8 MB), the 16 MB SE/30 (about 12 MB) | `tiny` | none (desktop only) | 2 MB | 1 | off | 16 MB | 0 |
    | 13 to 24 MB | the 20 MB IIcx (about 16 MB) | `small` | 4 MB, alone | 2 MB | 2 | on, paused while a Mac starts | 16 MB | 0 |
@@ -396,7 +396,7 @@ a Mac that is not one of the three. Its steps:
 
    "Macs at once" (`COPLAND_MACS_MAX`): `macbox-app` and `macbox-local`
    refuse one Mac more, and on the small tier an app Mac while the console
-   Mac runs; `macbox-start` refuses the console Mac while another Mac
+   Mac runs; `macbox-start` refuses the Bluebox while another Mac
    runs, each with a message that names the Mac to quit. Within the count
    a Mac starts only while there is memory for it
    ([low-ram.md](low-ram.md): the rule, the reserve, the swap file and the
@@ -487,7 +487,7 @@ The owner's answers of 2026-12-21, and what the image does with them.
 | Mac | RAM | MemTotal (expected) | Desktop | Mac OS in MacBox |
 |---|---|---|---|---|
 | Quadra 610 | as before | over 56 MB | yes | as before |
-| IIcx | 20 MB (the 2026-12-29 boot log: "memory size 0x14", "15948K/20480K available") | 16352 KB | yes, with the Finder indexer | two 2 MB app Macs at once, or the 4 MB console Mac alone ([low-ram.md](low-ram.md)) |
+| IIcx | 20 MB (the 2026-12-29 boot log: "memory size 0x14", "15948K/20480K available") | 16352 KB | yes, with the Finder indexer | two 2 MB app Macs at once, or the 4 MB Bluebox alone ([low-ram.md](low-ram.md)) |
 | Duo 230 | 12 MB | about 8 MB | yes, without the indexer, print service or AppleTalk printers | **none**: too little RAM, and no FPU (below) |
 
 Measured in emulators, not on the Macs:
@@ -506,9 +506,9 @@ Measured in emulators, not on the Macs:
 - **20 MB (QEMU q800, MemTotal 15964 KB, class `other`).** All tests
   passed; the 2 MB SimpleText Mac took its snapshot and restored. With
   SimpleText running, `MemAvailable` was 7.8 MB and `macbox-start`
-  refused the console Mac ("this Mac has RAM for one Mac at a time; quit
+  refused the Bluebox ("this Mac has RAM for one Mac at a time; quit
   SimpleText-1 first"; the message now leaves out the "-1"). With the
-  console Mac running, SimpleText was refused, and desk-app showed the
+  Bluebox running, SimpleText was refused, and desk-app showed the
   reason in a note
   (`out/universal-image/depth-8/one-mac-refusal-8bpp-20MB.png`).
 - **16 MB SE/30 in Snow (68030, MemTotal 12392 KB).** See "Checked in

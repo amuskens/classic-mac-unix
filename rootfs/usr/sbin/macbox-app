@@ -225,7 +225,7 @@ fi
 
 # The base disks: only ever read (every launch runs on a delta), but macbox
 # opens them as root, so they must be root's and nobody else's to write,
-# and never the console Mac's disk or the volume Linux booted from
+# and never the Bluebox's disk or the volume Linux booted from
 console_disk=$(awk '$1 == "disk" { sub(/^\*/, "", $2); print $2; exit }' /etc/macbox/prefs 2>/dev/null)
 bootvol=$(cat /etc/macbox/bootvol 2>/dev/null)
 ndisks=0
@@ -235,7 +235,7 @@ for DISK in $(awk '$1 == "disk" { sub(/^\*/, "", $2); print $2 }' "$conf"); do
     [ ! -L "$DISK" ] || die "$app: disk $DISK is a symbolic link"
     [ "$(stat -c %u "$DISK")" = 0 ] || die "$app: disk $DISK must belong to root"
     case $(stat -c %A "$DISK") in ????????w?) die "$app: disk $DISK can be written by others";; esac
-    [ "$DISK" != "$console_disk" ] || die "$app: $DISK is the console Mac's disk; app Macs need a base disk of their own"
+    [ "$DISK" != "$console_disk" ] || die "$app: $DISK is the Bluebox's disk; app Macs need a base disk of their own"
     [ -z "$bootvol" ] || [ "$(readlink -f "$DISK")" != "$(readlink -f "$bootvol")" ] || die "$app: $DISK is the Mac boot volume"
 done
 [ $ndisks -gt 0 ] || die "$conf names no disk"
@@ -297,17 +297,17 @@ if [ -n "$mmax" ] && [ "$(macs_running)" -ge "$mmax" ]; then
     done
     sp=$(cat /run/macbox/supervisor.pid 2>/dev/null)
     [ -n "$sp" ] && grep -q macbox-supervise "/proc/$sp/cmdline" 2>/dev/null &&
-        names="${names:+$names, }the Mac OS desktop"
-    [ "$mmax" = 1 ] && [ "$names" = "the Mac OS desktop" ] &&
-        die "this Mac has RAM for one Mac at a time; shut down the Mac OS desktop first"
+        names="${names:+$names, }the Bluebox"
+    [ "$mmax" = 1 ] && [ "$names" = "the Bluebox" ] &&
+        die "this Mac has RAM for one Mac at a time; shut down the Bluebox first"
     die "this Mac has RAM for $(macs_max_words) at a time; quit ${names:-another Mac} first"
 fi
-# The console Mac (4 MB, a full System with the Finder) needs the room of
+# The Bluebox (4 MB, a full System with the Finder) needs the room of
 # both app Macs on the small tier: no app Mac beside it
 if [ "$(mem_env COPLAND_MEM_TIER)" = small ]; then
     sp=$(cat /run/macbox/supervisor.pid 2>/dev/null)
     [ -n "$sp" ] && grep -q macbox-supervise "/proc/$sp/cmdline" 2>/dev/null &&
-        die "this Mac has RAM for the Mac OS desktop or app Macs, not both; shut down the Mac OS desktop first"
+        die "this Mac has RAM for the Bluebox or app Macs, not both; shut down the Bluebox first"
 fi
 
 # Without --screen the Mac draws in memory (screenshots through its control

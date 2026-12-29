@@ -54,7 +54,7 @@ case $card in ''|*[!A-Za-z0-9_-]*) card=x;; esac
 # RAM caps by MemTotal, which is about 3.5 to 4 MB less than the RAM
 # installed (docs/universal-image.md, "MacBox sizing"; docs/low-ram.md):
 # a 12 MB Duo has about 8 MB, a 16 MB SE/30 about 12 MB, a 20 MB IIcx
-# about 16 MB. Console 0 = no console Mac; an empty value = the profile's
+# about 16 MB. Console 0 = no Bluebox; an empty value = the profile's
 # own size. Stable per machine because the RAM size is part of a
 # snapshot's binding.
 #  - tier "tiny" (up to 12 MB): one 2 MB app Mac at a time, no console
@@ -64,7 +64,7 @@ case $card in ''|*[!A-Za-z0-9_-]*) card=x;; esac
 #    (QEMU: 2.1 MB available with the desktop up, a 2 MB Mac needs about
 #    3.5 MB); the 16 MB SE/30 has room for one.
 #  - tier "small" (13 to 24 MB, the IIcx): two 2 MB app Macs at once, or
-#    the 4 MB console Mac; the indexer stops while a Mac starts
+#    the 4 MB Bluebox; the indexer stops while a Mac starts
 #    (index_pause 1).
 # Within the count, every launcher admits a Mac only while MemAvailable
 # (plus half the free swap) covers what it needs and mem_reserve KB more

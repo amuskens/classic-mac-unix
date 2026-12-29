@@ -103,7 +103,7 @@ done
 term=
 grep -q '^nolinuxterminal[[:space:]]' "$conf" || term="--nolinuxterminal true"
 # Disks: must exist. Block devices get the same Shutdown Check treatment as
-# the console Mac (macbox-start): mounted on a fresh folder only root can
+# the Bluebox (macbox-start): mounted on a fresh folder only root can
 # enter (never in /tmp, where a user could plant a link), nosuid/nodev/noexec.
 for DISK in $(awk '$1 == "disk" { sub(/^\*/, "", $2); print $2 }' "$conf"); do
     [ -e "$DISK" ] || die "$name: no disk $DISK"
@@ -121,7 +121,7 @@ for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$')
 # A window of the native desktop if it runs for this Mac's user: the socket
 # is theirs, in root's /run/desk (desk makes both; nobody else can make
 # names in /run/desk). macbox connects while it is still root, as the
-# console Mac does (docs/sandbox.md, section 3).
+# Bluebox does (docs/sandbox.md, section 3).
 # (title and close box are always these: not from the kernel command line)
 unset MACBOX_DESKTOP MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE
 if ! awk '$1 == "#@desktop" && $2 == "no" { f = 1 } END { exit !f }' "$conf" &&

@@ -22,7 +22,7 @@ MAC_FIXED_KB=1536
 mem_env() { awk -F= -v k="$1" '$1 == k { print $2; exit }' /run/copland/macbox.env 2>/dev/null; }
 mem_info() { awk -v k="$1:" '$1 == k { print $2; exit }' /proc/meminfo 2>/dev/null; }
 # The running Macs: every process named macbox that runs /usr/bin/macbox
-# (the console Mac, app Macs, private Macs and their hidden boots; the
+# (the Bluebox, app Macs, private Macs and their hidden boots; the
 # rule of macbox-pid, without a fork per process, which costs seconds on
 # a 68030: pidof, the shell's read and test -ef are all in BusyBox)
 macs_running() {

@@ -1062,7 +1062,7 @@ is for. A Mac whose task fires on every tick (a period of 66 ms or less)
 reads the clock as often as before.
 
 QEMU q800 (68040, 128 MB, the same two images, function only; QEMU timings
-are not a real Mac's), `clock-probe.sh -n 60` on the console Mac with
+are not a real Mac's), `clock-probe.sh -n 60` on the Bluebox with
 Speedometer waiting at its first window:
 
 | | bound on | `nomactimerbound` |
@@ -1075,7 +1075,7 @@ Speedometer waiting at its first window:
 | Time Manager tasks fired | 0 | 0 |
 
 Not tested: a Time Manager task that fires, inside a guest. Neither the
-Snow test nor the QEMU console Mac fired one, so the firing path (the same
+Snow test nor the QEMU Bluebox fired one, so the firing path (the same
 loop as before, entered after a read) is covered by the host test's model
 only. Not measured: a real Mac, a Quadra build, or an app Mac started from
 the Finder (quadra-speed.md found a task that is always overdue at the idle

@@ -164,7 +164,7 @@ for f in etc/macbox/prefs etc/macbox/local etc/macbox/apps/* etc/macbox/instance
     [ -f "$f" ] && sed -i 's/^nosound .*/nosound true/' "$f"
 done
 grep -q '^nosound true' etc/macbox/prefs
-# Since #72, S05machine gives a machine of 12 MB or less no console Mac,
+# Since #72, S05machine gives a machine of 12 MB or less no Bluebox,
 # and the 16 MB SE/30 has 12.1 MB of MemTotal. Lower that cap to 11 MB
 # in the bench's initramfs only, so that Speedometer still opens.
 m=etc/init.d/S05machine

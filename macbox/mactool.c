@@ -16,7 +16,7 @@
  * They talk to one of the calling user's Macs through its Unix socket:
  * $MACBOX_TOOLBOX if set ("off": none), else
  * /run/macbox/<uid>/$MACBOX_INSTANCE/toolbox, else the only Mac of the user
- * that runs (with several, the console Mac "main"). In a Mac's Linux
+ * that runs (with several, the Bluebox "main"). In a Mac's Linux
  * Terminal both are set to that Mac.
  * maccopy and macpaste use the native desktop's session clipboard instead
  * (/run/desk/socket, or $DESK_SOCKET; docs/desktop.md "Clipboard") when the

@@ -29,7 +29,7 @@ Finder's **Special** menu includes three session commands.
 
 Save work before switching users or logging out. Disconnect mounted
 shares in **Go > Network** and quit visible Mac apps first. Finder asks
-the hidden console Mac to shut down normally. A new desktop starts with
+the hidden Bluebox to shut down normally. A new desktop starts with
 the selected Linux account's home directory and group memberships.
 
 The screen lock applies to the running desktop. Rebooting still uses

@@ -42,7 +42,7 @@ What a Mac needs, in KB:
 
 | Start | Need | 2 MB Mac |
 |---|---|---|
-| cold boot (no snapshot yet, a private Mac, the console Mac) | RAM + 1536 | 3584 |
+| cold boot (no snapshot yet, a private Mac, the Bluebox) | RAM + 1536 | 3584 |
 | clone of a snapshot | RAM / 2 + 1536 | 2560 |
 
 A clone maps the snapshot's RAM `MAP_PRIVATE` over address 0. Pages it
@@ -65,7 +65,7 @@ check at all before this change. On the IIcx one started with 5 MB.
 If memory still runs out, the kernel's OOM killer now ends a Mac first:
 
 - every macbox that `macbox-app` and `macbox-local` start has
-  `oom_score_adj` 1000, the console Mac 800;
+  `oom_score_adj` 1000, the Bluebox 800;
 - desk has -800 (`S49desktop`), and its programs inherit it: the Finder,
   the indexer, desk's SSH server, Terminal;
 - the SSH watch of `S50remote` and its server have -800.

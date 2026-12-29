@@ -66,7 +66,7 @@ fi
     # -800 still lets the killer pick one of them if it alone holds most
     # of the RAM (docs/low-ram.md, "Out of memory")
     echo -800 > /proc/self/oom_score_adj 2>/dev/null
-    # Keep the autostart console Mac available for Toolbox requests.
+    # Keep the autostart Bluebox available for Toolbox requests.
     if grep -qw macbox /proc/cmdline && ! grep -qw showmac /proc/cmdline; then
         export DESK_HIDE_BOOT_MAC=1
     fi

@@ -85,7 +85,7 @@ int grants_key(unsigned uid, const char *instance, char key[GRANT_KEY])
 		snprintf(key, GRANT_KEY, "i-%s", instance + n);
 		return 1;
 	}
-	/* the console Mac ("main") and macbox-run instances, by name; never
+	/* the Bluebox ("main") and macbox-run instances, by name; never
 	 * one that could be taken for a profile or a private MacBox */
 	if (!strncmp(instance, "p-", 2) || !strncmp(instance, "i-", 2) || !strncmp(instance, "app", 3) ||
 	    !strncmp(instance, "box", 3))
@@ -99,7 +99,7 @@ void grants_who(const char *key, const char *title, char who[PLACE_WHO])
 	if (!strncmp(key, "p-", 2) && key[2])
 		snprintf(who, PLACE_WHO, "%s", key + 2);
 	else if (!strcmp(key, "main"))
-		snprintf(who, PLACE_WHO, "Mac OS");
+		snprintf(who, PLACE_WHO, "Bluebox");
 	else if (!strncmp(key, "i-", 2)) {
 		char t[PLACE_WHO_TITLE + 1];
 		int n = 0;

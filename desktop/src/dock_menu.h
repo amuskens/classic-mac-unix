@@ -79,7 +79,7 @@ static void dock_open(void)
 		}
 		if (w && !w->minimized) dock_add("Minimize", D_MIN);
 		if (w && closable(w))
-			dock_add(w->flags & WM_BOOT_MAC ? "Hide Console" :
+			dock_add(w->flags & WM_BOOT_MAC ? "Hide Bluebox" :
 			         w->flags & DESK_WF_RAW ? "Shut Down MacBox" : "Close Window", D_CLOSE);
 	}
 	dock_add("-", 0);

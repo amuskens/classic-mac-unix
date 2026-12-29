@@ -37,7 +37,7 @@ docker run --rm -v "$PWD/out:/out" -w "/$tmp" -e HASH="$hash" -e NOSWAP="${NOSWA
     # one launch of each profile unless /etc/macbox/allow-duplicates):
     # the same SimpleText, each with its own snapshot
     for p in Notes Notes2; do cp -p "$profile" "etc/macbox/apps/$p"; done
-    # the console Mac is not used; its disk must not be the app disk
+    # the Bluebox is not used; its disk must not be the app disk
     sed -i "s|^disk .*|disk /dev/sdz|" etc/macbox/prefs
     sed -i "/macbox-local --prepare/d" etc/desk/session
     touch etc/desk/low-overhead
