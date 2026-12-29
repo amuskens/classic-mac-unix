@@ -40,6 +40,7 @@ ap.add_argument("--boardid", default="1234", help="sRsrcBoardId, hex")
 ap.add_argument("--pram", help="sPRAMInit vendor bytes, hex (up to 6)")
 ap.add_argument("--modes", help="video modes 0x80, 0x81, ...: BPP:ROWBYTES,...")
 ap.add_argument("--driver-hex", help="68k code after a DRVR header, hex")
+ap.add_argument("--size", default="640x480", help="the video modes' width x height")
 a = ap.parse_args()
 cat, typ, drsw, drhw = (int(x, 16) for x in (a.cat, a.type, a.drsw, a.drhw))
 func = a.func or f"Test_{cat:x}_{typ:x}_{drsw:x}_{drhw:x}"
@@ -85,9 +86,10 @@ if a.driver_hex:
     drvr = pos; pos += 8
     ent(drvr, 2, drvr_code); end(drvr + 4)        # 2 = sMacOS68020
 modes = []
+mw, mh = (int(x) for x in a.size.split("x"))
 for i, m in enumerate(a.modes.split(",") if a.modes else []):
     bpp, row = (int(x) for x in m.split(":"))
-    vp = struct.pack(">IH4HHHIIIHHHHI", 0, row, 0, 0, 480, 640, 0, 0, 0, 72 << 16, 72 << 16,
+    vp = struct.pack(">IH4HHHIIIHHHHI", 0, row, 0, 0, mh, mw, 0, 0, 0, 72 << 16, 72 << 16,
                      16 if bpp > 8 else 0, bpp, 3 if bpp > 8 else 1, 8 if bpp > 8 else bpp, 0)
     params = block(vp)
     mdir = pos; pos += 12
