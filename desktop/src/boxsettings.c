@@ -7,6 +7,10 @@
 #include "deskc.h"
 #include "finder.h"
 #include "filedialog.h"
+#include "scanners.h"
+#ifndef SCANNER_ROOT		/* (test_boxsettings.c names a made-up /sys) */
+#define SCANNER_ROOT ""
+#endif
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -325,6 +329,59 @@ int box_finder(int argc, char **argv)
 	puts(load(file, 0).finder ? "finder" : "shell");
 	return 0;
 }
+/* The scanner of a private MacBox (docs/scsi-passthrough.md): its SCSI
+ * address in "UID-KEY-scanner", or "" for none. Not part of the numbers
+ * in "UID-KEY", which older launchers read. */
+static void scanner_load(const char *file, char *addr, size_t max)
+{
+	char name[64], text[32] = "";
+	addr[0] = 0;
+	snprintf(name, sizeof name, "%s-scanner", file);
+	int dir = settings_directory();
+	if (dir < 0)
+		return;
+	int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	close(dir);
+	if (fd < 0)
+		return;
+	ssize_t n = read(fd, text, sizeof text - 1);
+	close(fd);
+	text[n > 0 ? n : 0] = 0;
+	text[strcspn(text, "\n")] = 0;
+	if (scanner_addr_ok(text))
+		snprintf(addr, max, "%.23s", text);
+}
+static int scanner_store(const char *file, const char *addr)
+{
+	char name[64], text[32];
+	snprintf(name, sizeof name, "%s-scanner", file);
+	snprintf(text, sizeof text, "%s\n", addr[0] ? addr : "none");
+	return settings_save(name, text);
+}
+/* desk box-scanner UID KEY (root, macbox-local and macbox-app): the
+ * macbox options that give this private MacBox its scanner, if one is
+ * chosen and connected now ("--scsi4 /dev/sg1"), else nothing */
+int box_scanner(int argc, char **argv)
+{
+	if (argc != 3 || getuid() || !valid_key(argv[2]))
+		return 1;
+	char file[48], addr[24];
+	snprintf(file, sizeof file, "%u-%s", (unsigned)strtoul(argv[1], NULL, 10), argv[2]);
+	if (load(file, 0).shared)
+		return 0;
+	scanner_load(file, addr, sizeof addr);
+	if (!addr[0])
+		return 0;
+	Scanner list[SCANNERS_MAX];
+	int n = scanner_list("", list, SCANNERS_MAX);
+	for (int i = 0; i < n; i++)
+		if (!strcmp(list[i].addr, addr)) {
+			printf("--scsi%d /dev/sg%d\n", scanner_mac_id(list[i].target), list[i].sg);
+			return 0;
+		}
+	fprintf(stderr, "MacBox: the scanner chosen in MacBox Settings (SCSI %s) is not connected\n", addr);
+	return 0;
+}
 int box_request(int argc, char **argv)
 {
 	int route = !strcmp(argv[0], "box-route");
@@ -369,17 +426,17 @@ int box_request(int argc, char **argv)
 	return 0;
 }
 
-enum { W = 394, H0 = 262, FINDER_ROW = 28 };
-static int H = H0;	/* + FINDER_ROW for a private installation */
+enum { W = 394, H0 = 262, FINDER_ROW = 28, SCANNER_ROW = 30 };
+static int H = H0;	/* + SCANNER_ROW for an application, + FINDER_ROW for a private installation */
 static Win *panel;
 static Options edit;
 static Partition partition;
-static int personal, editable, can_share, typing, base, minimum, finder_row;
+static int personal, editable, can_share, typing, base, minimum, finder_row, scanner_row;
 static char file[48], label[DESK_TITLE_LEN], digits[4];
 static char previous[sizeof digits];
 static int selected, undo, previous_typing;
 static const char *error;
-enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, PRIORITY, FINDER, EXTENSIONS, RESET, CANCEL, SAVE,
+enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, PRIORITY, SCANNER, FINDER, EXTENSIONS, RESET, CANCEL, SAVE,
        EXT_LIST, EXT_ADD, EXT_REMOVE, EXT_DONE, NCONTROLS };
 static UiState ui;
 
@@ -402,6 +459,50 @@ static const char *ext_on_items[EXT_MAX], *ext_add_items[EXT_MAX];
 static int ext_view, ext_non, ext_nadd, ext_sel = -1, ext_first, ext_failed, ext_bad;
 static char ext_key[20], ext_note[120];
 static Options defaults;
+
+/* The Scanner row: None, each device that may be given, and the saved
+ * one if it is not connected now (kept until another choice is saved) */
+static Scanner scanners[SCANNERS_MAX];
+static int nscanners, scanner_missing;
+static char scanner_addr[24], scanner_saved[24];
+static char scanner_text[SCANNERS_MAX + 2][64];
+static const char *scanner_items[SCANNERS_MAX + 2];
+static int scanner_count(void) { return 1 + nscanners + scanner_missing; }
+static void scanners_refresh(void)
+{
+	nscanners = scanner_list(SCANNER_ROOT, scanners, SCANNERS_MAX);
+	snprintf(scanner_text[0], sizeof scanner_text[0], "None");
+	for (int i = 0; i < nscanners; i++)
+		snprintf(scanner_text[1 + i], sizeof scanner_text[0], "%.40s (ID %d)",
+		         scanners[i].name, scanners[i].target);
+	scanner_missing = 0;
+	if (scanner_addr[0]) {
+		scanner_missing = 1;
+		for (int i = 0; i < nscanners; i++)
+			if (!strcmp(scanners[i].addr, scanner_addr)) scanner_missing = 0;
+		unsigned h, c, t, l;
+		if (scanner_missing && sscanf(scanner_addr, "%u:%u:%u:%u", &h, &c, &t, &l) == 4)
+			snprintf(scanner_text[1 + nscanners], sizeof scanner_text[0],
+			         "SCSI ID %u (not connected)", t);
+	}
+	for (int i = 0; i < scanner_count(); i++) scanner_items[i] = scanner_text[i];
+}
+static int scanner_value(void)
+{
+	if (!scanner_addr[0]) return 0;
+	for (int i = 0; i < nscanners; i++)
+		if (!strcmp(scanners[i].addr, scanner_addr)) return 1 + i;
+	return 1 + nscanners;
+}
+static void scanner_choose(int value)
+{
+	if (value >= 1 && value <= nscanners)
+		snprintf(scanner_addr, sizeof scanner_addr, "%s", scanners[value - 1].addr);
+	else if (value == 0)
+		scanner_addr[0] = 0;
+	/* (the not-connected item keeps the saved address) */
+	scanners_refresh();
+}
 static void panel_defaults(void)
 {
 	/* A redraw, including every motion in the depth menu, should never
@@ -520,13 +621,16 @@ static int controls(UiControl *c)
 	                     .flags=off, .items=labels[personal], .count=4};
 	c[n++] = (UiControl){PRIORITY, UI_POPUP, rect_make(102,124,224,24),
 	                     .value=edit.priority, .flags=off, .items=priorities[personal], .count=3};
-	int dy = finder_row ? FINDER_ROW : 0;
+	int sy = scanner_row ? SCANNER_ROW : 0, dy = sy + (finder_row ? FINDER_ROW : 0);
+	if (scanner_row)
+		c[n++] = (UiControl){SCANNER, UI_POPUP, rect_make(102,154,224,24), .value=scanner_value(),
+		                     .flags=off, .items=scanner_items, .count=scanner_count()};
 	if (finder_row) {
 		/* The extensions belong to the private disk: none with the main Mac */
 		int bw = gfx_text_width("Extensions...", 1) + 24, bx = W - 16 - bw;
-		c[n++] = (UiControl){FINDER, UI_CHECK, rect_make(102,154,bx-8-102,20), "Start with the Finder",
+		c[n++] = (UiControl){FINDER, UI_CHECK, rect_make(102,154+sy,bx-8-102,20), "Start with the Finder",
 		                     edit.finder, off};
-		c[n++] = (UiControl){EXTENSIONS, UI_BUTTON, rect_make(bx,153,bw,22), "Extensions...",
+		c[n++] = (UiControl){EXTENSIONS, UI_BUTTON, rect_make(bx,153+sy,bw,22), "Extensions...",
 		                     .flags=edit.shared ? UI_DISABLED : 0};
 	}
 	c[n++] = (UiControl){RESET, UI_BUTTON, rect_make(16,223+dy,114,24),
@@ -757,9 +861,11 @@ static void draw(void)
 	gfx_text(&s, 296, 78, "MB", ink, 0);
 	gfx_text(&s, 16, 110, "Color depth", ink, 1);
 	gfx_text(&s, 16, 140, "CPU priority", ink, 1);
-	int dy = finder_row ? FINDER_ROW : 0;
+	int sy = scanner_row ? SCANNER_ROW : 0, dy = sy + (finder_row ? FINDER_ROW : 0);
+	if (scanner_row)
+		gfx_text(&s, 16, 170, "Scanner", ink, 1);
 	if (finder_row)
-		gfx_text(&s, 16, 168, "System", ink, 1);
+		gfx_text(&s, 16, 168 + sy, "System", ink, 1);
 	gfx_hline(&s, 16, W - 16, 154 + dy, C_GRAY3);
 	Options eff = resolve(edit, defaults, base, minimum, partition);
 	if (edit.shared) {
@@ -787,6 +893,8 @@ static void draw(void)
 	const char *note = error		     ? error
 			   : !editable		     ? "Administrator access required."
 			   : edit.shared	     ? "Opens inside the Mac OS window."
+			   : scanner_row && scanner_missing && scanner_value() == 1 + nscanners
+						     ? "Switch the scanner on before Linux starts."
 			   : edit.finder	     ? "The Finder starts first: slower, uses more memory."
 			   : eff.ram > host_mb() / 2 ? "Warning: this uses over half of Linux memory."
 			   : priority == BOX_FOREGROUND ? "Save to favor the front MacBox immediately."
@@ -806,9 +914,12 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	/* Installed applications and local copies (i- keys) run in a private
 	 * Mac that can start without the Finder; let the user keep it */
 	finder_row = req && req->key[0] == 'i';
+	/* A private MacBox can be given a scanner; the main Mac's is set in
+	 * /etc/macbox/prefs (docs/scsi-passthrough.md) */
+	scanner_row = req != NULL;
 	ext_view = 0;
 	snprintf(ext_key, sizeof ext_key, "%s", finder_row ? req->key : "");
-	H = H0 + (finder_row ? FINDER_ROW : 0);
+	H = H0 + (scanner_row ? SCANNER_ROW : 0) + (finder_row ? FINDER_ROW : 0);
 	uint8_t *buf = calloc(W, H);
 	if (!buf)
 		return;
@@ -836,6 +947,12 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 		minimum = 4;
 	}
 	edit = load(file, req ? req->legacy_ram : 0);
+	if (req)
+		scanner_load(file, scanner_saved, sizeof scanner_saved);
+	else
+		scanner_saved[0] = 0;
+	snprintf(scanner_addr, sizeof scanner_addr, "%s", scanner_saved);
+	scanners_refresh();
 	if (edit.ram < minimum)
 		edit.ram = 0;
 	if (!can_share)
@@ -854,6 +971,7 @@ void box_event(Win *w, struct desk_event *e)
 		return;
 	if (e->kind == DESK_EV_ACTIVATE && personal) {
 		panel_defaults();
+		scanners_refresh();	/* a scanner switched on or off meanwhile */
 		/* The Mac may have quit while another window was in front */
 		if (ext_view) {
 			ext_note[0] = 0;
@@ -917,6 +1035,7 @@ void box_event(Win *w, struct desk_event *e)
 		break;
 	case DEPTH: edit.depth = ui.value ? 8 << (ui.value-1) : 0; break;
 	case PRIORITY: edit.priority = ui.value; break;
+	case SCANNER: scanner_choose(ui.value); break;
 	case FINDER: edit.finder = ui.value; break;
 	case EXTENSIONS:
 		ext_open(1);
@@ -924,12 +1043,14 @@ void box_event(Win *w, struct desk_event *e)
 	case RESET:
 		edit = (Options){0};
 		typing = 0;
+		scanner_choose(0);
 		break;
 	case SAVE:
 		if (typing && (edit.ram < minimum || !valid_ram(edit.ram)))
 			error = minimum == 2 ? "Choose 2 to 128 MB or the default."
 					     : "Choose 4 to 128 MB or the default.";
-		else if (save(file, edit))
+		else if (save(file, edit) ||
+		         (scanner_row && strcmp(scanner_addr, scanner_saved) && scanner_store(file, scanner_addr)))
 			error = "Cannot save settings. Check the system disk.";
 		else {
 			if (!personal)

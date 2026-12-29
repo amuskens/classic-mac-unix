@@ -7,6 +7,7 @@ void box_priority_changed(void);
 int box_request(int argc, char **argv);
 int box_resolve(int argc, char **argv);
 int box_finder(int argc, char **argv);
+int box_scanner(int argc, char **argv);	/* desk box-scanner UID KEY */
 int box_screen_depth(void);
 int box_depth(void);
 int box_set_depth(int depth);
