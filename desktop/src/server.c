@@ -3076,6 +3076,7 @@ static int session_admin(void)
 	return !sess_uid;
 }
 
+#include "power_screen.h"
 #include "users.h"
 static int users_active(void) { return users.page != 0; }
 
@@ -3560,17 +3561,17 @@ static void on_fatal(int sig)
 	raise(sig);
 }
 
-/* Only the kernel can say when the disks and hardware have stopped. */
+/* Only the kernel can say when the disks and hardware have stopped.
+ * A Shut Down or Restart chosen here put the screen up already
+ * (power_start): leave it as it is, so it does not flicker. A shutdown
+ * from elsewhere (a shell) draws it now, without the pole. */
 static void shutdown_screen(void)
 {
+	if (power_shown.on) return;
 	Rect full = rect_make(0, 0, screen.w, screen.h);
-	const char *message = "Please wait while Copland shuts down...";
 	set_palette(NULL);
 	gfx_set_clip(&screen, full);
-	gfx_fill(&screen, full, C_WHITE);
-	about_emblem(&screen, (screen.w - 64) / 2, screen.h / 2 - 112);
-	gfx_text(&screen, (screen.w - gfx_text_width(message, 1)) / 2,
-		 screen.h / 2 + 4, message, C_BLACK, 1);
+	power_draw(&screen, 0, -1);
 	plat_present(full);
 }
 
