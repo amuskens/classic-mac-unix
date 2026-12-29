@@ -48,6 +48,16 @@ These rules apply to every agent, including subagents.
   locally.
 - Run benchmarks on a real Mac one at a time. Two agents must not measure
   on the same machine at once.
+- Hold the Quadra lock for anything that touches the real Quadra 610
+  (`ssh quadra`, copying files, installs, reboots, benchmarks, even a
+  quick look). Only one agent holds it at a time:
+  `tools/quadra/quadra-lock acquire BRANCH "what for" -l MINUTES`, then
+  `renew BRANCH` before the lease runs out and `release BRANCH` when
+  done, or wrap the work in `tools/quadra/quadra-lock run BRANCH "what
+  for" -- CMD...`. If it is busy, `quadra-lock status` says who holds it
+  and why: work in QEMU or Snow meanwhile, or wait with `-w SECONDS`.
+  Never break another agent's lock unless its lease has expired; only
+  the owner uses `quadra-lock break`.
 - New code is GPL version 2 or later. Do not copy in code under GPL
   version 3 only or any licence incompatible with GPL version 2. Record
   any outside code in [COPYRIGHT.md](COPYRIGHT.md) (see
