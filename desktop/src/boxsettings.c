@@ -6,7 +6,11 @@
 #include "controls.h"
 #include "deskc.h"
 #include "finder.h"
+#include "filedialog.h"
 #include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <fcntl.h>
@@ -375,8 +379,28 @@ static char file[48], label[DESK_TITLE_LEN], digits[4];
 static char previous[sizeof digits];
 static int selected, undo, previous_typing;
 static const char *error;
-enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, PRIORITY, FINDER, RESET, CANCEL, SAVE };
+enum { PRIVATE = 1, SHARED, AUTOMATIC, CUSTOM, MEMORY, DEPTH, PRIORITY, FINDER, EXTENSIONS, RESET, CANCEL, SAVE,
+       EXT_LIST, EXT_ADD, EXT_REMOVE, EXT_DONE, NCONTROLS };
 static UiState ui;
+
+/* Startup extensions of a private installation (docs/control-panels.md,
+ * "Startup extensions"). The panel shows them in a second view of the
+ * same window. /usr/bin/macbox-extensions reads and changes the System
+ * Folder as the session's user: desk never parses HFS itself. */
+#ifndef EXT_HELPER		/* (test_boxsettings.c names a stand-in) */
+#define EXT_HELPER "/usr/bin/macbox-extensions"
+#endif
+enum { EXT_MAX = 64, EXT_ROWS = 6 };
+typedef struct {
+	char name[32];		/* the guest's name, MacRoman, as gfx_text draws it */
+	char show[48];		/* in the + menu */
+	char op;		/* '+' from the disabled folder, '=' from ~/Mac/Extensions */
+	char hex[192];		/* the helper's name for it */
+} ExtItem;
+static ExtItem ext_on[EXT_MAX], ext_add[EXT_MAX];
+static const char *ext_on_items[EXT_MAX], *ext_add_items[EXT_MAX];
+static int ext_view, ext_non, ext_nadd, ext_sel = -1, ext_first, ext_failed, ext_bad;
+static char ext_key[20], ext_note[120];
 static Options defaults;
 static void panel_defaults(void)
 {
@@ -470,6 +494,16 @@ static int controls(UiControl *c)
 		{"Inherit", "Balanced", "Favor foreground"}
 	};
 	int n = 0, dim = editable ? 0 : UI_DISABLED;
+	if (ext_view) {
+		c[n++] = (UiControl){EXT_LIST, UI_LIST, rect_make(16, 64, W-32, EXT_ROWS*20+2), .value=ext_sel,
+		                     .items=ext_on_items, .count=ext_non, .first=&ext_first};
+		c[n++] = (UiControl){EXT_ADD, UI_POPUP, rect_make(16, 196, 48, 22), "+", -1,
+		                     ext_failed ? UI_DISABLED : 0, .items=ext_add_items, .count=ext_nadd};
+		c[n++] = (UiControl){EXT_REMOVE, UI_BUTTON, rect_make(72, 196, 36, 22), "-",
+		                     .flags=ext_failed || ext_sel < 0 || ext_sel >= ext_non ? UI_DISABLED : 0};
+		c[n++] = (UiControl){EXT_DONE, UI_BUTTON, rect_make(292, H-39, 84, 24), "Done", .flags=UI_DEFAULT};
+		return n;
+	}
 	if (personal) {
 		c[n++] = (UiControl){PRIVATE, UI_RADIO, rect_make(16,30,149,20), "Private MacBox",
 		                     !edit.shared, .group=1};
@@ -487,20 +521,211 @@ static int controls(UiControl *c)
 	c[n++] = (UiControl){PRIORITY, UI_POPUP, rect_make(102,124,224,24),
 	                     .value=edit.priority, .flags=off, .items=priorities[personal], .count=3};
 	int dy = finder_row ? FINDER_ROW : 0;
-	if (finder_row)
-		c[n++] = (UiControl){FINDER, UI_CHECK, rect_make(102,154,240,20), "Start with the Finder",
+	if (finder_row) {
+		/* The extensions belong to the private disk: none with the main Mac */
+		int bw = gfx_text_width("Extensions...", 1) + 24, bx = W - 16 - bw;
+		c[n++] = (UiControl){FINDER, UI_CHECK, rect_make(102,154,bx-8-102,20), "Start with the Finder",
 		                     edit.finder, off};
+		c[n++] = (UiControl){EXTENSIONS, UI_BUTTON, rect_make(bx,153,bw,22), "Extensions...",
+		                     .flags=edit.shared ? UI_DISABLED : 0};
+	}
 	c[n++] = (UiControl){RESET, UI_BUTTON, rect_make(16,223+dy,114,24),
 	                     personal ? "Use Defaults" : "Reset", .flags=dim};
 	c[n++] = (UiControl){CANCEL, UI_BUTTON, rect_make(198,223+dy,78,24), "Cancel"};
 	c[n++] = (UiControl){SAVE, UI_BUTTON, rect_make(292,223+dy,84,24), "Save", .flags=dim | UI_DEFAULT};
 	return n;
 }
+/* The disk macbox-local boots a private installation from: the fixed
+ * base, or the second SCSI disk with finder-hfs on the command line */
+static const char *ext_base(void)
+{
+#ifdef EXT_BASE
+	return EXT_BASE;
+#endif
+	char cmd[1024] = "";
+	FILE *f = fopen("/proc/cmdline", "re");
+	if (f) {
+		if (!fgets(cmd, sizeof cmd, f)) cmd[0] = 0;
+		fclose(f);
+	}
+	for (char *p = cmd, *w; (w = strsep(&p, " \n"));)
+		if (!strcmp(w, "finder-hfs")) return "/dev/sdb";
+	return "/var/lib/macbox/appbase.dsk";
+}
+
+/* Run the helper with OP (apply) or without (list) and keep its output
+ * in OUT. desk runs as root: the child opens the base read-only, as
+ * macbox-local does, then becomes the session's user. Returns the
+ * helper's exit status (docs: 2 running, 3 no disk, 4 refused), -1. */
+static int ext_run(const char *op, char *out, size_t max)
+{
+	int p[2];
+	out[0] = 0;
+	if (pipe(p)) return -1;
+	fcntl(p[0], F_SETFD, FD_CLOEXEC);
+	fcntl(p[1], F_SETFD, FD_CLOEXEC);
+	pid_t pid = fork();
+	if (!pid) {
+		int fd = open(ext_base(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0 || dup2(fd, 0) < 0 || dup2(p[1], 1) < 0 || dup2(p[1], 2) < 0 || plat_file_user())
+			_exit(3);
+		/* The helper runs as the user, who may trace it: it gets none
+		 * of the desktop's descriptors, close-on-exec or not */
+		for (int i = 3; i < 1024; i++) close(i);
+		execl(EXT_HELPER, "macbox-extensions", op ? "apply" : "list", ext_key + 2, op, (char *)NULL);
+		_exit(127);
+	}
+	close(p[1]);
+	if (pid < 0) {
+		close(p[0]);
+		return -1;
+	}
+	/* A short wait: the helper reads a few catalog nodes. Never hold
+	 * the desktop for good on a stuck disk. */
+	size_t n = 0;
+	for (;;) {
+		struct pollfd pf = {p[0], POLLIN, 0};
+		if (poll(&pf, 1, 30000) <= 0) {
+			kill(pid, SIGKILL);
+			break;
+		}
+		ssize_t got = read(p[0], out + n, max - 1 - n);
+		if (got < 0 && errno == EINTR) continue;
+		if (got <= 0) break;
+		n += got;
+		if (n == max - 1) break;
+	}
+	out[n] = 0;
+	close(p[0]);
+	int status;
+	pid_t r;
+	do r = waitpid(pid, &status, 0); while (r < 0 && errno == EINTR);
+	return r == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int ext_unhex(const char *hex, char *out, size_t max)
+{
+	size_t n = strlen(hex);
+	if (!n || n % 2 || n / 2 >= max) return -1;
+	for (size_t i = 0; i < n; i += 2) {
+		unsigned v;
+		if (sscanf(hex + i, "%2x", &v) != 1 || !v) return -1;
+		out[i / 2] = (char)v;
+	}
+	out[n / 2] = 0;
+	return 0;
+}
+
+/* The helper's message for STATUS, or ours when it gave none */
+static void ext_message(int status, const char *out)
+{
+	const char *m = strstr(out, "macbox-extensions: ");
+	ext_bad = 1;
+	if (status == 2)
+		snprintf(ext_note, sizeof ext_note, "Quit %s to change its extensions.", label);
+	else if (m) {
+		snprintf(ext_note, sizeof ext_note, "%s", m + 19);
+		ext_note[strcspn(ext_note, "\n")] = 0;
+	} else
+		snprintf(ext_note, sizeof ext_note, "Cannot read the extensions of this MacBox.");
+}
+
+static void ext_load(void)
+{
+	static char out[24576];
+	ext_non = ext_nadd = 0;
+	ext_failed = 1;
+	int status = ext_run(NULL, out, sizeof out);
+	if (status) {
+		ext_message(status, out);
+		ext_sel = -1;
+		return;
+	}
+	ext_failed = 0;
+	for (char *p = out, *line; (line = strsep(&p, "\n"));) {
+		char kind[4], hex[sizeof ext_on[0].hex], type[9], creator[9], mac[65] = "", name[sizeof ext_on[0].name];
+		int fields = sscanf(line, "%3s %191s %8s %8s %64s", kind, hex, type, creator, mac);
+		int on = !strcmp(kind, "on"), off = !strcmp(kind, "off"), add = !strcmp(kind, "new");
+		/* A file in ~/Mac/Extensions comes with the MacRoman name it gets */
+		if (fields != (add ? 5 : 4) || !(on || off || add) ||
+		    ext_unhex(add ? mac : hex, name, sizeof name)) continue;
+		ExtItem *it = on ? (ext_non < EXT_MAX ? &ext_on[ext_non++] : NULL)
+		                 : (ext_nadd < EXT_MAX ? &ext_add[ext_nadd++] : NULL);
+		if (!it) continue;
+		strcpy(it->hex, hex);
+		it->op = on ? '-' : off ? '+' : '=';
+		strcpy(it->name, name);
+		snprintf(it->show, sizeof it->show, add ? "%s (Mac folder)" : "%s", name);
+	}
+	for (int i = 0; i < ext_non; i++) ext_on_items[i] = ext_on[i].name;
+	for (int i = 0; i < ext_nadd; i++) ext_add_items[i] = ext_add[i].show;
+	if (ext_sel >= ext_non) ext_sel = ext_non - 1;
+	if (!ext_note[0]) {
+		ext_bad = 0;
+		snprintf(ext_note, sizeof ext_note, ext_non == 1 ? "1 extension loads at startup."
+		                                                  : "%d extensions load at startup.", ext_non);
+	}
+}
+
+static void ext_change(const ExtItem *it)
+{
+	static char out[2048];
+	char op[sizeof it->hex + 1], name[sizeof it->name];
+	snprintf(op, sizeof op, "%c%s", it->op, it->hex);
+	strcpy(name, it->name);		/* (the list is read again below) */
+	int added = it->op != '-';
+	int status = ext_run(op, out, sizeof out);
+	ext_bad = 0;
+	if (status)
+		ext_message(status, out);
+	else
+		snprintf(ext_note, sizeof ext_note, added ? "Added. It loads when %s next starts."
+		                                          : "Removed. Restart %s to unload it.", label);
+	ext_load();
+	for (int i = 0; added && !status && i < ext_non; i++)
+		if (!strcmp(ext_on[i].name, name)) ext_sel = i;
+}
+
+static void draw_ext(Surface *s)
+{
+	gfx_set_clip(s, rect_make(16, 0, W - 32, 26));
+	gfx_text(s, 16, 19, label, C_BLACK, 1);
+	gfx_set_clip(s, rect_make(0, 0, W, H));
+	gfx_text(s, 16, 43, "Extensions this MacBox loads when it starts:", C_GRAY5, 0);
+	gfx_hline(s, 16, W - 16, 56, C_GRAY3);
+	gfx_set_clip(s, rect_make(116, 196, W - 132, 22));
+	gfx_text(s, 116, 211, "Add from the System Folder or Mac/Extensions", C_GRAY5, 0);
+	gfx_set_clip(s, rect_make(16, 226, W - 32, 22));
+	gfx_text(s, 16, 240, ext_note, ext_bad ? C_RED : C_BLACK, 0);
+	gfx_set_clip(s, rect_make(0, 0, W, H));
+	UiControl c[NCONTROLS];
+	int n = controls(c);
+	ui_draw(s, &ui, c, n);
+	wm_damage(panel, rect_make(0, 0, W, H));
+}
+
+static void ext_open(int on)
+{
+	ext_view = on;
+	ui = (UiState){0};
+	ext_note[0] = 0;
+	ext_sel = -1;
+	ext_first = 0;
+	if (on) {
+		ext_load();
+		ui.focus = EXT_LIST;
+	}
+}
+
 static void draw(void)
 {
 	Surface s;
 	surface_init(&s, panel->buf, W, H, W);
 	gfx_fill(&s, rect_make(0, 0, W, H), C_WHITE);
+	if (ext_view) {
+		draw_ext(&s);
+		return;
+	}
 	char line[100];
 	gfx_set_clip(&s, rect_make(16, 0, W - 32, 26));
 	gfx_text(&s, 16, 19, personal ? label : "MacBox defaults", C_BLACK, 1);
@@ -512,7 +737,7 @@ static void draw(void)
 	gfx_hline(&s, 16, W - 16, 56, C_GRAY3);
 	int ink = edit.shared || !editable ? C_GRAY4 : C_BLACK;
 	gfx_text(&s, 16, 78, "Memory", ink, 1);
-	UiControl c[SAVE];
+	UiControl c[NCONTROLS];
 	int n = controls(c);
 	Rect r = memory_field;
 	int active = memory_active();
@@ -581,6 +806,8 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	/* Installed applications and local copies (i- keys) run in a private
 	 * Mac that can start without the Finder; let the user keep it */
 	finder_row = req && req->key[0] == 'i';
+	ext_view = 0;
+	snprintf(ext_key, sizeof ext_key, "%s", finder_row ? req->key : "");
 	H = H0 + (finder_row ? FINDER_ROW : 0);
 	uint8_t *buf = calloc(W, H);
 	if (!buf)
@@ -627,6 +854,11 @@ void box_event(Win *w, struct desk_event *e)
 		return;
 	if (e->kind == DESK_EV_ACTIVATE && personal) {
 		panel_defaults();
+		/* The Mac may have quit while another window was in front */
+		if (ext_view) {
+			ext_note[0] = 0;
+			ext_load();
+		}
 		draw();
 		return;
 	}
@@ -634,7 +866,7 @@ void box_event(Win *w, struct desk_event *e)
 		panel = NULL;
 		return;
 	}
-	UiControl c[SAVE];
+	UiControl c[NCONTROLS];
 	int n = controls(c);
 	UiState before = ui;
 	int hit = ui_event(&ui, c, n, rect_make(0,0,W,H), e);
@@ -643,6 +875,22 @@ void box_event(Win *w, struct desk_event *e)
 		surface_init(&s, panel->buf, W, H, W);
 		Rect dirty = ui_update_popup(&s, &before, &ui, c, n);
 		if (!rect_empty(dirty)) wm_damage(panel, dirty);
+		return;
+	}
+	if (ext_view) {
+		int key = !hit && e->kind == DESK_EV_KEY && e->value == 1 ? e->ch : 0;
+		if (hit == EXT_DONE || key == 27)
+			ext_open(0);
+		else if (hit == EXT_LIST)
+			ext_sel = ui.value;
+		else if (hit == EXT_ADD && ui.value >= 0 && ui.value < ext_nadd)
+			ext_change(&ext_add[ui.value]);
+		else if ((hit == EXT_REMOVE || key == 8 || key == 127) &&
+		         !ext_failed && ext_sel >= 0 && ext_sel < ext_non)
+			ext_change(&ext_on[ext_sel]);
+		else if (!hit)
+			return;
+		draw();
 		return;
 	}
 	if (hit == CANCEL || (!hit && e->kind == DESK_EV_KEY && e->value == 1 && e->ch == 27)) {
@@ -670,6 +918,9 @@ void box_event(Win *w, struct desk_event *e)
 	case DEPTH: edit.depth = ui.value ? 8 << (ui.value-1) : 0; break;
 	case PRIORITY: edit.priority = ui.value; break;
 	case FINDER: edit.finder = ui.value; break;
+	case EXTENSIONS:
+		ext_open(1);
+		break;
 	case RESET:
 		edit = (Options){0};
 		typing = 0;
