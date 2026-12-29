@@ -8,18 +8,27 @@ it (arch/m68k/include/asm/uaccess.h):
     of the next instruction (__put_user_asm's "2b"): a 68040 may report a
     store that fails in its write-back buffers with the PC of the
     instruction after it;
-  - every fixup lands inside mactrap.
+  - every fixup lands inside mactrap;
+  - on a kernel with 68020/030 support (patch 0235), a NOP follows every
+    MOVES store: a 68030 runs the instructions after a store while the
+    write is on the bus and reports a fault at the first one that has not
+    run, so without the NOP the frame's PC can be past both entries.
+    The check applies when --sync is given or when any store in mactrap
+    is followed by a NOP; then every store must be.
 
 QEMU and Snow restart the faulting instruction, so this case cannot be
 forced in an emulator; this static check is what covers it.
 
-usage: tools/speed/check-mactrap-extable.py [out/vmlinux]
+usage: tools/speed/check-mactrap-extable.py [--sync] [out/vmlinux]
 Runs m68k-linux-gnu-objdump/nm; outside the build container it re-runs
 itself in the apple-linux-build image. Exit 0 = all entries present.
 """
 import os, re, shutil, struct, subprocess, sys
 
-vmlinux = sys.argv[1] if len(sys.argv) > 1 else "out/vmlinux"
+args = sys.argv[1:]
+want_sync = "--sync" in args
+args = [a for a in args if a != "--sync"]
+vmlinux = args[0] if args else "out/vmlinux"
 OBJDUMP, NM = "m68k-linux-gnu-objdump", "m68k-linux-gnu-nm"
 
 if not shutil.which(OBJDUMP):
@@ -27,7 +36,8 @@ if not shutil.which(OBJDUMP):
     rel = os.path.relpath(os.path.abspath(vmlinux), here)
     sys.exit(subprocess.call(["docker", "run", "--rm", "-v", f"{here}:/src", "-w", "/src",
                               "apple-linux-build", "python3",
-                              "tools/speed/check-mactrap-extable.py", rel]))
+                              "tools/speed/check-mactrap-extable.py"]
+                             + (["--sync"] if want_sync else []) + [rel]))
 
 syms = []
 for line in subprocess.check_output([NM, "-n", vmlinux], text=True).splitlines():
@@ -63,13 +73,25 @@ for o in range(ext[4], ext[4] + ext[5], 8):
     if start <= insn < end:
         table[insn] = fixup
 
+def is_store(op, args):
+    if not op.startswith("moves"):
+        return False
+    src, dst = [x.strip() for x in args.split(",", 1)]
+    return "@" in dst and "@" not in src
+
+stores = [i for i, (a, op, ar) in enumerate(insns) if is_store(op, ar)]
+synced = [i for i in stores if i + 1 < len(insns) and insns[i + 1][1] == "nop"]
+sync = want_sync or bool(synced)
+
 bad = 0
 nload = nstore = 0
 for i, (addr, op, args) in enumerate(insns):
     if not op.startswith("moves"):
         continue
-    src, dst = [x.strip() for x in args.split(",", 1)]
-    store = "@" in dst and "@" not in src
+    store = is_store(op, args)
+    if store and sync and i not in synced:
+        print(f"NO NOP   {addr:#x} {op} {args}: next insn is {insns[i + 1][1]}, not nop")
+        bad += 1
     need = [addr] + ([insns[i + 1][0]] if store else [])
     if store:
         nstore += 1
@@ -88,7 +110,8 @@ for i, (addr, op, args) in enumerate(insns):
         else:
             print(f"ok       {addr:#x} {op:7} {args:28} {what:5} {where:18} -> {f:#x}")
 print(f"mactrap {start:#x}-{end:#x}: {nload} MOVES loads, {nstore} MOVES stores, "
-      f"{len(table)} __ex_table entries; {bad} missing")
+      f"{len(table)} __ex_table entries; {bad} missing"
+      + (f"; {len(synced)} stores followed by a NOP" if sync else ""))
 if nload + nstore == 0:
     print("no MOVES in mactrap: kernel without patch 0070?")
     sys.exit(1)
